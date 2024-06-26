@@ -10,16 +10,17 @@ replace_dbs = false
 sync_chunk_size = 1_0000
 
 #项目设置
-project_path = "D:/downloads/Projects12.1.SP4"
-#included_projects = ["KMX", "sch", "REF", "PDM", "SPDM", "LCS", "MSPProject"]
-included_projects = ["AvevaMarineSample"]
+project_path = "D:/AVEVA/Projects/E3D2.1"
+included_projects = ["AvevaMarineSample", "AvevaCatalogue", "SCB", "ZDJ"]
+#project_dirs = ["AvevaMarineSample"]
+
 mdb_name = "ALL"
 project_name = "AvevaMarineSample"
 project_code = 1516
 module = "DESI"
 #是否生成模型数据
-gen_model = false
-gen_mesh = false
+gen_model = true
+gen_mesh = true
 replace_mesh = true
 save_db = true
 apply_boolean_operation = true
@@ -55,8 +56,10 @@ batch_insert_sql_cnt = 100 #mysql 批量插入的数量
 
 
 #版本数据库服务配置
-v_ip = "127.0.0.1"
-v_port = "9001"
+v_ip = "localhost"
+#v_port = "8004"
+#v_port = "8003"
+v_port = "8008"
 v_user = "root"
 v_password = "root"
 pe_chunk = 500
@@ -87,7 +90,7 @@ only_rebuild_pdms_element = false
 
 debug_refno_types = ["CATA", "LOOP", "PRIM"]
 #debug_refno_types = ["LOOP"]
-included_db_files = ["kmx6814_0001"]
+#included_db_files = ["ams1112_0001"]
 #included_db_files = ["acp7002_0001"]
 #manual_db_nums = [7999, 7997, 1112, 8000]
 #manual_db_nums = [7326]
@@ -98,9 +101,9 @@ puhua_database_ip = ""
 puhua_database_user = ""
 puhua_database_password = ""
 
-room_key_word = ["-RM","-R"]   # 2016  K-R-K100   (-R-)
+room_keyword = "-RM"   # 2016  K-R-K100   (-R-)
 
-debug_root_refnos = ["23198/361031"]
+debug_root_refnos = ["=24381/35855", "=24383/71551", "=24381/95690"]
 #manual_sync_refnos = ["17496/269319"]
 # debug_root_refnos = ["24383/66457", "24381/34110"]
 #debug_root_refnos = ["17496/172806"]
