@@ -7539,6 +7539,29 @@ mod tests {
         })
         .expect_err("bad reason rejected");
         assert_eq!(bad_reason.code, "bad_request");
+
+        // 真的查询串走一遍 axum 提取器：身份三格 flatten 在旁边，布尔 / 整数格照样解得出。
+        let Query(page) = Query::<DatacenterDeletesReq>::try_from_uri(
+            &"http://local/api/v1/datacenter/deletes?project=P&unassigned=true&dbnum=7997&limit=200"
+                .parse()
+                .expect("uri"),
+        )
+        .expect("deletes query parses");
+        assert_eq!(
+            (page.unassigned, page.dbnum, page.limit),
+            (Some(true), Some(7997), Some(200))
+        );
+        assert_eq!(page.identity.project.as_deref(), Some("P"));
+        let Query(tree) = Query::<DatacenterDeleteTreeReq>::try_from_uri(
+            &"http://local/api/v1/datacenter/deletes/tree?dbnum=7997&reason=renamed"
+                .parse()
+                .expect("uri"),
+        )
+        .expect("tree query parses");
+        assert_eq!(
+            (tree.dbnum, tree.reason.as_deref()),
+            (Some(7997), Some("renamed"))
+        );
     }
 
     fn roots(names: &[&str]) -> Vec<String> {
