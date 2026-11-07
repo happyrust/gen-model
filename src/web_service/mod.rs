@@ -812,6 +812,11 @@ async fn serve_with_ready(
             "/api/v1/datacenter/deletes",
             get(handlers::datacenter_deletes),
         )
+        // 同一张表按 SITE → ZONE 计数（模型中心「待删除节点」页签，spec §4.14.1）；单元一级仍走上一条。
+        .route(
+            "/api/v1/datacenter/deletes/tree",
+            get(handlers::datacenter_delete_tree),
+        )
         .route("/api/v1/dbnums", get(handlers::dbnums))
         .route(
             "/api/v1/dbnums/{dbnum}/data",

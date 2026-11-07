@@ -10,7 +10,12 @@
 //! `status`）。最新 issue #1 要求写事件前先确认版本行存在，因此新写入正常恒为 `published=true`；
 //! 这两格继续兼容旧数据和异常诊断。过滤条件全是字面量（refno 先解成 [`RefU64`] 再渲成 `pe:⟨…⟩`、`reason` 只认两个
 //! 枚举、时间先解成 `DateTime<Utc>` 再渲成 `d'…'`、其余是整数），没有拼进去的原文字串。
+//!
+//! 模型中心「待删除节点」页签（gen-model #94）另有一条按 SITE → ZONE 计数的聚合
+//! [`delete_record_tree`]（`GET /api/v1/datacenter/deletes/tree`，spec §4.14.1）：单元一级仍走
+//! [`list_delete_records`]（按 ZONE 或「未归属区域」筛、分页），不另开接口。
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
@@ -29,6 +34,8 @@ pub const MAX_LIMIT: usize = 5000;
 /// `published` 联查一次问几条 `datacenter_version` 行。
 const PUBLISHED_LOOKUP_CHUNK: usize = 200;
 const DATACENTER_VERSION: &str = "datacenter_version";
+/// 聚合时一次点查几个 ZONE 的 `pe` 行。
+const ZONE_LOOKUP_CHUNK: usize = 200;
 
 /// 记录首次发生的事件：交付单元自身被删 / 自身改了位号。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -61,6 +68,9 @@ impl DeleteReason {
 pub struct DeleteRecordFilter {
     /// 只要 `zone_refno` 在其中的行（走 `idx_datacenter_delete_zone`）。空 = 不按 ZONE 筛。
     pub zone_refnos: Vec<RefU64>,
+    /// 只要 `zone_refno` 为空（owner 链上找不到 ZONE）的行：[`delete_record_tree`] 的「未归属区域」。
+    /// 与 `zone_refnos` 同给时两个条件 AND 在一起、恒为空（HTTP 口直接回 400）。
+    pub zone_unassigned: bool,
     pub dbnum: Option<u32>,
     pub reason: Option<DeleteReason>,
     /// 只要 `sesno >= since_sesno` 的行（发生在这一版及之后）。sesno 是各库自己的会话号，只有和
@@ -100,6 +110,9 @@ impl DeleteRecordFilter {
                 .collect::<Vec<_>>()
                 .join(", ");
             conditions.push(format!("zone_refno IN [{zones}]"));
+        }
+        if self.zone_unassigned {
+            conditions.push("zone_refno = NONE".to_string());
         }
         if let Some(dbnum) = self.dbnum {
             conditions.push(format!("dbnum = {dbnum}"));
@@ -146,6 +159,14 @@ impl DeleteRecordFilter {
     pub(crate) fn count_sql(&self) -> String {
         format!(
             "SELECT count() AS n FROM {DATACENTER_DELETE}{} GROUP ALL;",
+            self.where_clause()
+        )
+    }
+
+    /// 过滤后按 ZONE 计数（不分页）；`zone_refno` 为空的行自成一组，那一组的行里没有 `zone_refno`。
+    pub(crate) fn zone_count_sql(&self) -> String {
+        format!(
+            "SELECT zone_refno, count() AS n FROM {DATACENTER_DELETE}{} GROUP BY zone_refno;",
             self.where_clause()
         )
     }
@@ -306,6 +327,219 @@ async fn published_status_of(
     Ok(out)
 }
 
+/// `GET /api/v1/datacenter/deletes/tree` 的响应：按 SITE → ZONE 计数（spec §4.14.1）。
+/// 不变式：`total = Σ sites[].count + unassigned`，一行都不漏。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteRecordTree {
+    /// 过滤后的总行数。
+    pub total: usize,
+    /// `zone_refno` 为空（owner 链上找不到 ZONE）的行数：「未归属区域」。
+    pub unassigned: usize,
+    /// 按 `site_name` 排、没名字的在后、同名按 refno；认不出 SITE 的那一组（`site_refno = null`）垫底。
+    pub sites: Vec<DeleteTreeSite>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteTreeSite {
+    /// ZONE 的 owner（`noun = SITE`）`a/b`；`null` = 这一组 ZONE 认不出所属 SITE（`pe` 里没有 ZONE 那一行，
+    /// 或它的 owner 不是 SITE）。
+    pub site_refno: Option<String>,
+    /// SITE 的 `NAME`（含首位 `/`）；无名或认不出为 `null`。
+    pub site_name: Option<String>,
+    /// SITE 在 `pe` 里已软删（墓碑行，名字是删前的）。
+    pub site_deleted: bool,
+    /// 名下 ZONE 计数之和。
+    pub count: usize,
+    /// 排序同 SITE。
+    pub zones: Vec<DeleteTreeZone>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteTreeZone {
+    /// 交付删除记录上的 `zone_refno` `a/b`；按它调 `GET /api/v1/datacenter/deletes?zone_refno=` 取单元。
+    pub zone_refno: String,
+    /// ZONE 的 `NAME`（含首位 `/`）；`pe` 里没有这一行或无名为 `null`。
+    pub zone_name: Option<String>,
+    /// ZONE 在 `pe` 里已软删：整块删掉的 ZONE 墓碑行仍留着删前的 `NAME` 与 owner。
+    pub zone_deleted: bool,
+    pub count: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct ZoneCountRow {
+    #[serde(default)]
+    zone_refno: Option<RefnoEnum>,
+    n: usize,
+}
+
+/// ZONE 的 `pe` 行，连同沿 `owner` 记录链接带出的上一级。
+#[derive(Debug, Deserialize)]
+struct ZoneRow {
+    id: RefnoEnum,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    deleted: Option<bool>,
+    #[serde(default)]
+    owner: Option<RefnoEnum>,
+    #[serde(default)]
+    owner_noun: Option<String>,
+    #[serde(default)]
+    owner_name: Option<String>,
+    #[serde(default)]
+    owner_deleted: Option<bool>,
+}
+
+/// 按 SITE → ZONE 聚合的待删计数。只读：一条 `GROUP BY zone_refno` 计数，再分块点查这些 ZONE 的
+/// `pe` 行带出名字与 owner（SITE）。ZONE / SITE 名字只能从 `pe` 读：整块删掉的 ZONE 在当前文件里
+/// 已经没有了，`pe` 的墓碑行还留着删前的 `NAME` 与 owner。只用 `filter` 的 WHERE 部分，`start` /
+/// `limit` 不参与（聚合不分页）。
+pub async fn delete_record_tree(
+    db: &Surreal<Any>,
+    filter: &DeleteRecordFilter,
+) -> anyhow::Result<DeleteRecordTree> {
+    let counts: Vec<ZoneCountRow> = db
+        .query(filter.zone_count_sql())
+        .await
+        .context("按 ZONE 计数 datacenter_delete 传输失败")?
+        .check()
+        .context("按 ZONE 计数 datacenter_delete 语句失败")?
+        .take(0)
+        .context("解 datacenter_delete 按 ZONE 的计数")?;
+    let mut unassigned = 0;
+    let mut zone_counts = Vec::new();
+    for row in counts {
+        match row.zone_refno {
+            Some(zone) => zone_counts.push((zone.refno(), row.n)),
+            None => unassigned += row.n,
+        }
+    }
+    let zones = zone_rows_of(db, zone_counts.iter().map(|(zone, _)| *zone)).await?;
+    Ok(assemble_tree(zone_counts, unassigned, &zones))
+}
+
+/// ZONE 的 `pe` 行（显式 record id 点查，软删行照样在场）；`pe` 里没有的 ZONE 不在结果里。
+async fn zone_rows_of(
+    db: &Surreal<Any>,
+    zones: impl Iterator<Item = RefU64>,
+) -> anyhow::Result<HashMap<RefU64, ZoneRow>> {
+    let mut distinct = HashSet::new();
+    let zones = zones
+        .filter(|zone| distinct.insert(*zone))
+        .collect::<Vec<_>>();
+    let mut out = HashMap::new();
+    for chunk in zones.chunks(ZONE_LOOKUP_CHUNK) {
+        let keys = chunk
+            .iter()
+            .map(RefU64::to_pe_key)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let rows: Vec<ZoneRow> = db
+            .query(format!(
+                "SELECT id, name, deleted, owner, owner.noun AS owner_noun, owner.name AS owner_name, \
+                 owner.deleted AS owner_deleted FROM [{keys}] WHERE record::exists(id);"
+            ))
+            .await
+            .context("读 ZONE 的 pe 行传输失败")?
+            .check()
+            .context("读 ZONE 的 pe 行语句失败")?
+            .take(0)
+            .context("解 ZONE 的 pe 行")?;
+        for row in rows {
+            out.insert(row.id.refno(), row);
+        }
+    }
+    Ok(out)
+}
+
+/// 计数 + ZONE 行 → 树。ZONE 的 owner 只有 `noun = SITE` 才认作 SITE，其余（含 `pe` 里没有 ZONE
+/// 那一行）都归 `site_refno = null` 那一组。
+fn assemble_tree(
+    zone_counts: Vec<(RefU64, usize)>,
+    unassigned: usize,
+    zone_rows: &HashMap<RefU64, ZoneRow>,
+) -> DeleteRecordTree {
+    struct SiteAcc {
+        name: Option<String>,
+        deleted: bool,
+        count: usize,
+        zones: Vec<(RefU64, DeleteTreeZone)>,
+    }
+    let non_empty = |name: &Option<String>| name.clone().filter(|name| !name.is_empty());
+    let mut total = unassigned;
+    let mut sites: HashMap<Option<RefU64>, SiteAcc> = HashMap::new();
+    for (zone, count) in zone_counts {
+        total += count;
+        let row = zone_rows.get(&zone);
+        let site = row
+            .filter(|row| row.owner_noun.as_deref() == Some("SITE"))
+            .and_then(|row| row.owner.as_ref().map(RefnoEnum::refno));
+        let acc = sites.entry(site).or_insert_with(|| SiteAcc {
+            name: site.and(row).and_then(|row| non_empty(&row.owner_name)),
+            deleted: site.and(row).and_then(|row| row.owner_deleted) == Some(true),
+            count: 0,
+            zones: Vec::new(),
+        });
+        acc.count += count;
+        acc.zones.push((
+            zone,
+            DeleteTreeZone {
+                zone_refno: zone.to_pdms_str(),
+                zone_name: row.and_then(|row| non_empty(&row.name)),
+                zone_deleted: row.and_then(|row| row.deleted) == Some(true),
+                count,
+            },
+        ));
+    }
+    let mut sites = sites.into_iter().collect::<Vec<_>>();
+    sites.sort_by(|(a_refno, a), (b_refno, b)| {
+        a_refno
+            .is_none()
+            .cmp(&b_refno.is_none())
+            .then_with(|| by_name_then_refno(&a.name, *a_refno, &b.name, *b_refno))
+    });
+    let sites = sites
+        .into_iter()
+        .map(|(site, mut acc)| {
+            acc.zones.sort_by(|(a_refno, a), (b_refno, b)| {
+                by_name_then_refno(&a.zone_name, Some(*a_refno), &b.zone_name, Some(*b_refno))
+            });
+            DeleteTreeSite {
+                site_refno: site.map(|site| site.to_pdms_str()),
+                site_name: acc.name,
+                site_deleted: acc.deleted,
+                count: acc.count,
+                zones: acc.zones.into_iter().map(|(_, zone)| zone).collect(),
+            }
+        })
+        .collect();
+    DeleteRecordTree {
+        total,
+        unassigned,
+        sites,
+    }
+}
+
+/// 有名字的在前、按名字排，同名（或都没名字）按 refno 数值排。
+fn by_name_then_refno(
+    a_name: &Option<String>,
+    a_refno: Option<RefU64>,
+    b_name: &Option<String>,
+    b_refno: Option<RefU64>,
+) -> Ordering {
+    match (a_name, b_name) {
+        (Some(a), Some(b)) => a.cmp(b),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+    .then_with(|| {
+        a_refno
+            .map(|refno| refno.0)
+            .cmp(&b_refno.map(|refno| refno.0))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,6 +617,34 @@ mod tests {
             Some(DeleteReason::Deleted)
         );
         assert_eq!(DeleteReason::parse("dropped"), None);
+    }
+
+    /// 「未归属区域」是 `zone_refno = NONE`；按 ZONE 计数与分页口共用同一个 WHERE。
+    #[test]
+    fn unassigned_and_zone_count_sql_share_the_where() {
+        let unassigned = DeleteRecordFilter {
+            zone_unassigned: true,
+            dbnum: Some(7997),
+            ..Default::default()
+        };
+        assert_eq!(
+            unassigned.count_sql(),
+            "SELECT count() AS n FROM datacenter_delete WHERE zone_refno = NONE AND dbnum = 7997 GROUP ALL;"
+        );
+        let renamed = DeleteRecordFilter {
+            dbnum: Some(7997),
+            reason: Some(DeleteReason::Renamed),
+            ..Default::default()
+        };
+        assert_eq!(
+            renamed.zone_count_sql(),
+            "SELECT zone_refno, count() AS n FROM datacenter_delete WHERE dbnum = 7997 \
+             AND reason = 'renamed' GROUP BY zone_refno;"
+        );
+        assert_eq!(
+            DeleteRecordFilter::default().zone_count_sql(),
+            "SELECT zone_refno, count() AS n FROM datacenter_delete GROUP BY zone_refno;"
+        );
     }
 
     async fn seeded() -> Surreal<Any> {
@@ -649,5 +911,184 @@ mod tests {
             .await
             .expect("no bounds");
         assert_eq!(unbounded.total, 4, "不带时间界时，没有时刻的行照常出");
+    }
+
+    /// 按 SITE → ZONE 计数（spec §4.14.1，#94）：SITE 从 ZONE 的 owner 链接带出；整块删掉的 ZONE / SITE
+    /// 墓碑行仍给出删前的名字与归属；`zone_refno` 为空的行进「未归属区域」，按 `zone_unassigned` 分页取得回；
+    /// `pe` 里没有那一行的 ZONE 归 `site_refno = null` 那一组垫底。`total` 恒为各 SITE 之和加未归属。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tree_counts_by_site_and_zone() {
+        let db = connect("mem://").await.expect("mem boots");
+        db.use_ns("dc_delete").use_db("tree").await.expect("use db");
+        db.query(crate::fast_model::pdms_inst::INST_RELATE_INDEX_SQL)
+            .await
+            .expect("schema transport")
+            .check()
+            .expect("schema");
+        // SITE 2 下 ZONE 5（在）与 ZONE 6（墓碑）；SITE 10 与它的 ZONE 11 都是墓碑；ZONE 99 在 pe 里没有行。
+        let pe = format!(
+            "CREATE {s2} SET noun = 'SITE', name = '/1PTU-PIPE';\n\
+             CREATE {z5} SET noun = 'ZONE', name = '/1PTU-PIPE-Z1', owner = {s2};\n\
+             CREATE {z6} SET noun = 'ZONE', name = '/1PTU-PIPE-Z2', owner = {s2}, deleted = true;\n\
+             CREATE {s10} SET noun = 'SITE', name = '/0AUX', deleted = true;\n\
+             CREATE {z11} SET noun = 'ZONE', name = '/0AUX-Z1', owner = {s10}, deleted = true;",
+            s2 = refu(2).to_pe_key(),
+            z5 = refu(5).to_pe_key(),
+            z6 = refu(6).to_pe_key(),
+            s10 = refu(10).to_pe_key(),
+            z11 = refu(11).to_pe_key(),
+        );
+        db.query(pe)
+            .await
+            .expect("pe transport")
+            .check()
+            .expect("pe");
+        let rows = [
+            (31u64, "/A-1", "BRAN", Some(5u64), 7997u32, 10u32, "renamed"),
+            (32, "/A-2", "BRAN", Some(5), 7997, 11, "deleted"),
+            (33, "/A-3", "SUPPO", Some(5), 7997, 12, "deleted"),
+            (41, "/B-1", "BRAN", Some(6), 7997, 13, "deleted"),
+            (42, "/B-2", "EQUI", Some(6), 7997, 14, "deleted"),
+            (51, "/C-1", "HANG", Some(11), 7997, 15, "deleted"),
+            (61, "/D-1", "BRAN", Some(99), 7997, 16, "deleted"),
+            (71, "/E-1", "EQUI", None, 7997, 17, "deleted"),
+            (81, "/F-1", "BRAN", None, 8000, 3, "deleted"),
+        ];
+        for (n, name, noun, zone, dbnum, sesno, reason) in rows {
+            db.query(render_datacenter_delete_insert_ignore(
+                &DatacenterDeleteRecord {
+                    refno: refu(n),
+                    name,
+                    noun,
+                    zone: zone.map(refu),
+                    dbnum,
+                    sesno,
+                    sesno_time: None,
+                    reason,
+                },
+            ))
+            .await
+            .expect("insert ignore transport")
+            .check()
+            .expect("insert ignore");
+        }
+
+        let tree = delete_record_tree(&db, &DeleteRecordFilter::default())
+            .await
+            .expect("tree");
+        assert_eq!(
+            serde_json::to_value(&tree).expect("tree json"),
+            serde_json::json!({
+                "total": 9,
+                "unassigned": 2,
+                "sites": [
+                    { "site_refno": "7997/10", "site_name": "/0AUX", "site_deleted": true, "count": 1,
+                      "zones": [{ "zone_refno": "7997/11", "zone_name": "/0AUX-Z1", "zone_deleted": true, "count": 1 }] },
+                    { "site_refno": "7997/2", "site_name": "/1PTU-PIPE", "site_deleted": false, "count": 5,
+                      "zones": [
+                        { "zone_refno": "7997/5", "zone_name": "/1PTU-PIPE-Z1", "zone_deleted": false, "count": 3 },
+                        { "zone_refno": "7997/6", "zone_name": "/1PTU-PIPE-Z2", "zone_deleted": true, "count": 2 }
+                      ] },
+                    { "site_refno": null, "site_name": null, "site_deleted": false, "count": 1,
+                      "zones": [{ "zone_refno": "7997/99", "zone_name": null, "zone_deleted": false, "count": 1 }] }
+                ]
+            }),
+            "按名字排、认不出 SITE 的垫底；墓碑 ZONE / SITE 带删前的名字"
+        );
+        assert_eq!(
+            tree.total,
+            tree.sites.iter().map(|site| site.count).sum::<usize>() + tree.unassigned,
+            "一行都不漏"
+        );
+
+        let one_db = delete_record_tree(
+            &db,
+            &DeleteRecordFilter {
+                dbnum: Some(7997),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("tree by dbnum");
+        assert_eq!((one_db.total, one_db.unassigned), (8, 1));
+
+        let renamed = delete_record_tree(
+            &db,
+            &DeleteRecordFilter {
+                reason: Some(DeleteReason::Renamed),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("tree by reason");
+        assert_eq!((renamed.total, renamed.unassigned), (1, 0));
+        assert_eq!(renamed.sites.len(), 1);
+        assert_eq!(renamed.sites[0].site_name.as_deref(), Some("/1PTU-PIPE"));
+        assert_eq!(
+            renamed.sites[0]
+                .zones
+                .iter()
+                .map(|zone| (zone.zone_refno.as_str(), zone.count))
+                .collect::<Vec<_>>(),
+            vec![("7997/5", 1)]
+        );
+
+        let unassigned = list_delete_records(
+            &db,
+            &DeleteRecordFilter {
+                zone_unassigned: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("unassigned page");
+        assert_eq!(
+            unassigned
+                .items
+                .iter()
+                .map(|row| (row.name.as_str(), row.dbnum))
+                .collect::<Vec<_>>(),
+            vec![("/E-1", 7997), ("/F-1", 8000)],
+            "「未归属区域」展开就是 zone_refno 为空的行"
+        );
+        assert_eq!(unassigned.total, tree.unassigned);
+
+        let tombstone_zone = list_delete_records(
+            &db,
+            &DeleteRecordFilter {
+                zone_refnos: vec![refu(6)],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("tombstone zone page");
+        assert_eq!(
+            tombstone_zone
+                .items
+                .iter()
+                .map(|row| row.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/B-1", "/B-2"],
+            "墓碑 ZONE 照样按 zone_refno 展开到单元"
+        );
+
+        let fresh = connect("mem://").await.expect("mem boots");
+        fresh
+            .use_ns("dc_delete")
+            .use_db("fresh")
+            .await
+            .expect("use db");
+        let empty = delete_record_tree(&fresh, &DeleteRecordFilter::default())
+            .await
+            .expect("tree on a fresh db");
+        assert_eq!(
+            empty,
+            DeleteRecordTree {
+                total: 0,
+                unassigned: 0,
+                sites: Vec::new(),
+            },
+            "表还不存在的新库稳定回空树"
+        );
     }
 }

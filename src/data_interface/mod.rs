@@ -124,7 +124,8 @@ pub mod data_face_signature;
 /// 机器级写者锁：按端点 + namespace + database 一台库只许一个写者（2026-09-10 数据窗口计划 §2）。
 pub mod database_writer_lock;
 
-/// 交付删除记录（`datacenter_delete`）的只读读者：`GET /api/v1/datacenter/deletes` 的数据面（spec §4.14）。
+/// 交付删除记录（`datacenter_delete`）的只读读者：`GET /api/v1/datacenter/deletes{,/tree}` 的数据面
+/// （spec §4.14 / §4.14.1）。
 pub mod datacenter_delete_reader;
 pub mod fast_delete;
 

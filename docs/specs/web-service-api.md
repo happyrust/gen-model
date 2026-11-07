@@ -2816,6 +2816,7 @@ plant-ui「房间」页签与「查看所属房间」在服务供数下只问这
   | 参数 | 类型 | 含义 |
   |---|---|---|
   | `zone_refno` | `a/b[,a/b…]` | 只要 `zone_refno` 在其中的行（走 `idx_datacenter_delete_zone`）。`a_b` 也收。缺省不按 ZONE 筛 |
+  | `unassigned` | bool | `true` = 只要 `zone_refno` 为 `null`（owner 链上找不到 ZONE）的行，即 §4.14.1 的「未归属区域」。**不能与 `zone_refno` 同用**（→ 400）。缺省 `false` |
   | `dbnum` | int | 只要这个库的行 |
   | `reason` | `deleted` \| `renamed` | 大小写不敏感；缺省两种都要 |
   | `since_sesno` | int | 只要 `sesno >= since_sesno`（发生在这一版及之后）的行。**须同时给 `dbnum`**：sesno 是各库自己的会话号，跨库比大小没有意义，缺 `dbnum` → 400 |
@@ -2868,9 +2869,44 @@ GET /api/v1/datacenter/deletes?dbnum=7997&from=2026-09-22T16:00:00Z
   改回原名这条路由不判——调用方自己比对再跳过，判据是**待删位号推出的 `instance_code` == 该单元当前 `NAME` 推出的 `instance_code`**
   （即本次要发布的那个）。**别拿 `datacenter_version` 行上的 `instance_code` 比**：那是上次提资的值，普通改名（以 X 提资后改成 Y、还没再提资）
   时它仍是 X，会把该删的 X 误判成改回原名跳过。
-- 错误：400 `bad_request`（`zone_refno` 解不出 refno、`reason` 不是两个枚举之一、带 `since_sesno` 没带 `dbnum`、`from` / `to` 解不出或
-  `from >= to`、数字参数非数字）、422 `identity_mismatch`（§3）；
+- 错误：400 `bad_request`（`zone_refno` 解不出 refno、`unassigned=true` 又带了 `zone_refno`、`reason` 不是两个枚举之一、带 `since_sesno`
+  没带 `dbnum`、`from` / `to` 解不出或 `from >= to`、数字 / 布尔参数写不对）、422 `identity_mismatch`（§3）；
   库读不到按 §3 统一信封。
+
+### 4.14.1 `GET /api/v1/datacenter/deletes/tree` — 交付删除记录按 SITE → ZONE 计数（2026-11-07，gen-model #94）
+
+- 模型中心「待删除节点」页签（plant3d-web 模型树第三个页签、plant-ui「待删除」面板）的第一、二层：每个 SITE、它下面每个 ZONE 还有多少条
+  交付删除记录没被消费（rs-server 在中台 `remove-apply` 成功后删行，§4.14）。**只读**，读的是 §4.14 同一张表；鉴权 / 身份同 §4.14。
+- 单元一级**不在这里**：展开 ZONE 调 §4.14 `?zone_refno={zone_refno}`，展开「未归属区域」调 §4.14 `?unassigned=true`，并带上本次的
+  `dbnum` / `reason`——同一个 WHERE，各级计数与展开出来的行数一致。
+- 查询串：`dbnum`（int，只要这个库的行）、`reason`（`deleted` | `renamed`，大小写不敏感，缺省两种都要）。时间范围 / `since_sesno` 不进聚合。
+- 做法：一条 `SELECT zone_refno, count() AS n FROM datacenter_delete … GROUP BY zone_refno`，再按 200 个一块点查这些 ZONE 的 `pe` 行
+  （`name`、`deleted`，以及沿 `owner` 链接带出的 `noun` / `name` / `deleted`）。名字只能从 `pe` 读：整块删掉的 ZONE 在当前文件里已经没有了，
+  `pe` 的墓碑行还留着删前的 `NAME` 与 owner。owner 的 noun 是 `SITE` 才认作所属 SITE。
+- 响应（`DeleteRecordTree`）：
+
+```json
+{ "total": 9, "unassigned": 2,
+  "sites": [
+    { "site_refno": "24381/2", "site_name": "/1PTU-PIPE", "site_deleted": false, "count": 5,
+      "zones": [
+        { "zone_refno": "24381/5", "zone_name": "/1PTU-PIPE-Z1", "zone_deleted": false, "count": 3 },
+        { "zone_refno": "24381/6", "zone_name": "/1PTU-PIPE-Z2", "zone_deleted": true, "count": 2 } ] },
+    { "site_refno": null, "site_name": null, "site_deleted": false, "count": 2,
+      "zones": [ { "zone_refno": "24381/99", "zone_name": null, "zone_deleted": false, "count": 2 } ] } ] }
+```
+
+  | 字段 | 含义 |
+  |---|---|
+  | `total` | 过滤后的总行数。恒等于 `Σ sites[].count + unassigned`：一行都不漏 |
+  | `unassigned` | `zone_refno` 为 `null`（owner 链上找不到 ZONE）的行数——「未归属区域」，展开用 §4.14 `?unassigned=true` |
+  | `sites[].site_refno` / `site_name` | ZONE 的 owner（`noun = SITE`）`a/b` 与 `NAME`。`site_refno = null` 的那一组是**认不出所属 SITE 的 ZONE**（`pe` 里没有这个 ZONE 的行，或它的 owner 不是 SITE），排在最后 |
+  | `sites[].site_deleted` / `zones[].zone_deleted` | 那一行在 `pe` 里已软删（墓碑）：名字是删前的，模型树里已经看不到它 |
+  | `sites[].count` | 名下 ZONE 计数之和 |
+  | `zones[].zone_refno` / `zone_name` / `count` | 记录上的 `zone_refno`（`a/b`，原样拿去调 §4.14）、ZONE 的 `NAME`（`pe` 里没有为 `null`）、这个 ZONE 的行数 |
+
+  排序：SITE 与 ZONE 都按名字排（有名字的在前），同名或都没名字按 refno 数值；没有任何行时 `sites` 为空数组（表还不存在的新库同样）。
+- 错误：400 `bad_request`（`reason` 不是两个枚举之一、`dbnum` 非数字）、422 `identity_mismatch`（§3）；库读不到按 §3 统一信封。
 
 ### 4.15 版本视图与历史投影（ADR-081）
 
