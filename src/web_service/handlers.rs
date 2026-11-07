@@ -5676,6 +5676,10 @@ pub struct DatacenterDeletesReq {
     /// 逗号分隔的 ZONE refno（`a/b` / `a_b`）：只要 `zone_refno` 在其中的行。缺省不按 ZONE 筛。
     #[serde(default)]
     pub zone_refno: Option<String>,
+    /// `true` = 只要 `zone_refno` 为空（找不到所属 ZONE）的行，即 `deletes/tree` 的「未归属区域」。
+    /// 不能与 `zone_refno` 同用。
+    #[serde(default)]
+    pub unassigned: Option<bool>,
     #[serde(default)]
     pub dbnum: Option<u32>,
     /// `deleted` | `renamed`（大小写不敏感）。缺省两种都要。
@@ -5727,12 +5731,25 @@ fn datacenter_deletes_time_bound(
         })
 }
 
-/// 查询串 → 校验过的过滤条件。refno 解不出 / `reason` 不是两个枚举之一 / `since_sesno` 没带
-/// `dbnum` / `from`、`to` 解不出或 `from >= to` → 400 `bad_request`。
+/// `reason` 查询参数：缺省 / 空串 = 两种都要，别的字串 → 400 `bad_request`。
+fn datacenter_deletes_reason(
+    raw: Option<&str>,
+) -> Result<Option<crate::data_interface::datacenter_delete_reader::DeleteReason>, ApiError> {
+    use crate::data_interface::datacenter_delete_reader::DeleteReason;
+    match raw.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(raw) => DeleteReason::parse(raw).map(Some).ok_or_else(|| {
+            ApiError::bad_request(format!("reason 只认 deleted / renamed，收到 {raw}"))
+        }),
+    }
+}
+
+/// 查询串 → 校验过的过滤条件。refno 解不出 / `unassigned` 与 `zone_refno` 同给 / `reason` 不是两个
+/// 枚举之一 / `since_sesno` 没带 `dbnum` / `from`、`to` 解不出或 `from >= to` → 400 `bad_request`。
 pub(super) fn datacenter_deletes_filter(
     req: &DatacenterDeletesReq,
 ) -> Result<crate::data_interface::datacenter_delete_reader::DeleteRecordFilter, ApiError> {
-    use crate::data_interface::datacenter_delete_reader::{DeleteReason, DeleteRecordFilter};
+    use crate::data_interface::datacenter_delete_reader::DeleteRecordFilter;
     let mut zone_refnos = Vec::new();
     for raw in req
         .zone_refno
@@ -5748,12 +5765,13 @@ pub(super) fn datacenter_deletes_filter(
             .ok_or_else(|| ApiError::bad_request(format!("zone_refno 不是合法的 refno: {raw}")))?;
         zone_refnos.push(refno);
     }
-    let reason = match req.reason.as_deref().map(str::trim) {
-        None | Some("") => None,
-        Some(raw) => Some(DeleteReason::parse(raw).ok_or_else(|| {
-            ApiError::bad_request(format!("reason 只认 deleted / renamed，收到 {raw}"))
-        })?),
-    };
+    let zone_unassigned = req.unassigned.unwrap_or(false);
+    if zone_unassigned && !zone_refnos.is_empty() {
+        return Err(ApiError::bad_request(
+            "unassigned=true 取的是找不到所属 ZONE 的行，不能再带 zone_refno",
+        ));
+    }
+    let reason = datacenter_deletes_reason(req.reason.as_deref())?;
     if req.since_sesno.is_some() && req.dbnum.is_none() {
         return Err(ApiError::bad_request(
             "since_sesno 须与 dbnum 同用：sesno 是各库自己的会话号",
@@ -5770,6 +5788,7 @@ pub(super) fn datacenter_deletes_filter(
     }
     Ok(DeleteRecordFilter {
         zone_refnos,
+        zone_unassigned,
         dbnum: req.dbnum,
         reason,
         since_sesno: req.since_sesno,
@@ -5799,6 +5818,50 @@ pub async fn datacenter_deletes(
     .await
     .map_err(ApiError::from_domain)?;
     Ok(Json(page))
+}
+
+/// `GET /api/v1/datacenter/deletes/tree` 的查询串（spec §4.14.1）：只收库与原因，时间 / 会话起点不进聚合。
+#[derive(Debug, Default, Deserialize)]
+pub struct DatacenterDeleteTreeReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    #[serde(default)]
+    pub dbnum: Option<u32>,
+    /// `deleted` | `renamed`（大小写不敏感）。缺省两种都要。
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+pub(super) fn datacenter_delete_tree_filter(
+    req: &DatacenterDeleteTreeReq,
+) -> Result<crate::data_interface::datacenter_delete_reader::DeleteRecordFilter, ApiError> {
+    Ok(
+        crate::data_interface::datacenter_delete_reader::DeleteRecordFilter {
+            dbnum: req.dbnum,
+            reason: datacenter_deletes_reason(req.reason.as_deref())?,
+            ..Default::default()
+        },
+    )
+}
+
+/// GET /api/v1/datacenter/deletes/tree — 交付删除记录按 SITE → ZONE 计数（spec §4.14.1；模型中心
+/// 「待删除节点」页签，gen-model #94）。
+///
+/// 只读。单元一级不在这里：展开 ZONE 走 `datacenter/deletes?zone_refno=`，展开「未归属区域」走
+/// `datacenter/deletes?unassigned=true`，同带本次的 `dbnum` / `reason`，各级计数与展开出来的行同一个口径。
+pub async fn datacenter_delete_tree(
+    State(state): State<AppState>,
+    Query(req): Query<DatacenterDeleteTreeReq>,
+) -> Result<Json<crate::data_interface::datacenter_delete_reader::DeleteRecordTree>, ApiError> {
+    resolve_identity(&state, &req.identity)?;
+    let filter = datacenter_delete_tree_filter(&req)?;
+    let tree = crate::data_interface::datacenter_delete_reader::delete_record_tree(
+        &aios_core::SUL_DB,
+        &filter,
+    )
+    .await
+    .map_err(ApiError::from_domain)?;
+    Ok(Json(tree))
 }
 
 /// GET /api/v1/dbnums — 映射 `dbnum_statuses`（spec §4.7）。
@@ -7323,6 +7386,7 @@ mod tests {
             full,
             DeleteRecordFilter {
                 zone_refnos: vec![RefU64((7997u64 << 32) | 5), RefU64((7997u64 << 32) | 6)],
+                zone_unassigned: false,
                 dbnum: Some(7997),
                 reason: Some(DeleteReason::Renamed),
                 since_sesno: Some(12),
@@ -7412,6 +7476,69 @@ mod tests {
             "{}",
             empty_interval.message
         );
+    }
+
+    /// 「待删除节点」页签的两处查询串（spec §4.14 / §4.14.1，#94）：`unassigned=true` 落到
+    /// `zone_unassigned`、与 `zone_refno` 同给 → 400；树只收 `dbnum` / `reason`，`reason` 同一道校验。
+    #[test]
+    fn datacenter_delete_tree_and_unassigned_filters() {
+        use crate::data_interface::datacenter_delete_reader::{DeleteReason, DeleteRecordFilter};
+
+        let unassigned = datacenter_deletes_filter(&DatacenterDeletesReq {
+            unassigned: Some(true),
+            dbnum: Some(7997),
+            ..Default::default()
+        })
+        .expect("unassigned ok");
+        assert_eq!(
+            unassigned,
+            DeleteRecordFilter {
+                zone_unassigned: true,
+                dbnum: Some(7997),
+                ..Default::default()
+            }
+        );
+        let not_unassigned = datacenter_deletes_filter(&DatacenterDeletesReq {
+            unassigned: Some(false),
+            zone_refno: Some("7997/5".into()),
+            ..Default::default()
+        })
+        .expect("unassigned=false is the default");
+        assert!(!not_unassigned.zone_unassigned);
+
+        let both = datacenter_deletes_filter(&DatacenterDeletesReq {
+            unassigned: Some(true),
+            zone_refno: Some("7997/5".into()),
+            ..Default::default()
+        })
+        .expect_err("unassigned with zone_refno rejected");
+        assert_eq!(both.status, StatusCode::BAD_REQUEST);
+        assert!(both.message.contains("zone_refno"), "{}", both.message);
+
+        let tree = datacenter_delete_tree_filter(&DatacenterDeleteTreeReq {
+            dbnum: Some(7997),
+            reason: Some(" Deleted ".into()),
+            ..Default::default()
+        })
+        .expect("tree ok");
+        assert_eq!(
+            tree,
+            DeleteRecordFilter {
+                dbnum: Some(7997),
+                reason: Some(DeleteReason::Deleted),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            datacenter_delete_tree_filter(&DatacenterDeleteTreeReq::default()).expect("empty ok"),
+            DeleteRecordFilter::default()
+        );
+        let bad_reason = datacenter_delete_tree_filter(&DatacenterDeleteTreeReq {
+            reason: Some("dropped".into()),
+            ..Default::default()
+        })
+        .expect_err("bad reason rejected");
+        assert_eq!(bad_reason.code, "bad_request");
     }
 
     fn roots(names: &[&str]) -> Vec<String> {
