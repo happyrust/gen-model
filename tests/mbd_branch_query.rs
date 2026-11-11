@@ -630,3 +630,123 @@ fn a_duct_branch_is_refused_although_it_now_derives_implied_straights() {
         "pipe branch {PIPE_BRAN} came back empty"
     );
 }
+
+/// WELD 的 `dtxr` 沿目录链读（`SPRE → SPCO.DETA → SDTE.RTEX`，PML `dtxr of $!mem`），不按属性名读。
+///
+/// `DTXR` 是 E3D 查询时现算的伪属性，WELD 的模板里没有：按属性读是 `UnknownAttribute`，「可选属性」的读法把它读成
+/// 没有、不报错。2026-11-11 之前就是这么读的——AMS 全部 2425 条管道 BRAN 的 1234 条 WELD 的 `dtxr` 全空，413 条车间焊
+/// 成了现场焊（仪表管上的焊口号写成 `M#`，该是 `A#`），全库唯一的调整焊认不出来。
+///
+/// `/Copy-of-1RCV0215-33.4-NMC-R80-R422]R522-OLD`（24383/76302，EM4）：打头的 WELD 24383/76303 的 SPCO
+/// `/NMC/CPW00201:TW,25` 的 DETA 是 `/00WC000-D`（`FIELD AND ADJUST WELD`，全库唯一的调整焊）；其余六条 WELD 的 SPCO
+/// `/NMC/CPW00105:SW,25` 指到 `/00WD000-D`（`SHOP WELD`）。
+#[test]
+fn weld_detail_text_comes_from_the_catalogue_detail_not_from_a_design_attribute() {
+    const ADJUST_BRAN: RefNo = RefNo::new(24383, 76302);
+    const ADJUST_WELD: &str = "24383_76303";
+    const SHOP_WELD: &str = "24383_76307";
+    let Some((db, templates)) = fixtures() else {
+        return;
+    };
+    let set = open_set(&db, &templates);
+
+    // 前提：这条属性在 WELD 的模板里就是没有。哪天 e3d-io 的模板里有了它，这个测试该重看。
+    let direct = set.element(RefNo::new(24383, 76303)).get_string("DTXR");
+    assert!(
+        matches!(
+            direct,
+            Err(e3d_io::db_element::DbElementError::UnknownAttribute { .. })
+        ),
+        "DTXR is expected to be a pseudo attribute absent from the WELD template, got {direct:?}"
+    );
+
+    let query =
+        branch_query(&set, ADJUST_BRAN).expect("BRAN 24383/76302 yields a member node view");
+    let welds: Vec<(&str, Option<&str>)> = query
+        .members
+        .iter()
+        .filter(|member| member.noun.as_deref() == Some("WELD"))
+        .map(|member| (member.refno.as_str(), member.dtxr.as_deref()))
+        .collect();
+    eprintln!("welds: {welds:?}");
+    assert_eq!(
+        welds.len(),
+        7,
+        "the branch has seven WELD members: {welds:?}"
+    );
+    assert_eq!(
+        welds
+            .iter()
+            .find(|(refno, _)| *refno == ADJUST_WELD)
+            .and_then(|(_, dtxr)| *dtxr),
+        Some("FIELD AND ADJUST WELD")
+    );
+    for (refno, dtxr) in welds.iter().filter(|(refno, _)| *refno != ADJUST_WELD) {
+        assert_eq!(*dtxr, Some("SHOP WELD"), "{refno}");
+    }
+    // 只有 WELD 给：PML 的车间焊 / 调整焊 / 管段切分都只对 WELD 读 `dtxr`。
+    assert!(
+        query
+            .members
+            .iter()
+            .filter(|member| member.noun.as_deref() != Some("WELD"))
+            .all(|member| member.dtxr.is_none()),
+        "only WELD members carry dtxr"
+    );
+    assert!(
+        !query
+            .issues
+            .iter()
+            .any(|issue| issue.rule_id.as_deref() == Some("adapter.member_field_unreadable")),
+        "no field of this branch is unreadable: {:?}",
+        query.issues
+    );
+
+    // 端到端：焊点标记按 `dtxr` 分车间焊 / 现场焊，调整焊出符号（类别「调整焊」）与主尺寸上的「+N」（「调整焊附加长度」）。
+    let data = layout_pipe(&set, ADJUST_BRAN, "24383_76302").expect("layout");
+    let weld_type = |refno: &str| {
+        data.primitives
+            .iter()
+            .find_map(|primitive| match primitive {
+                MbdPrimitive::WeldMark {
+                    object_refno,
+                    weld_type,
+                    ..
+                } if object_refno.as_deref() == Some(refno) => weld_type.clone(),
+                _ => None,
+            })
+    };
+    assert_eq!(weld_type(SHOP_WELD).as_deref(), Some("shop"));
+    assert_eq!(weld_type(ADJUST_WELD).as_deref(), Some("field"));
+    let symbol_lines = data
+        .primitives
+        .iter()
+        .filter(|primitive| {
+            matches!(
+                primitive,
+                MbdPrimitive::AidLine { function, object_refno, .. }
+                    if function.as_deref() == Some("调整焊")
+                        && object_refno.as_deref() == Some(ADJUST_WELD)
+            )
+        })
+        .count();
+    assert_eq!(symbol_lines, 4, "the adjust weld symbol is four aid lines");
+    let plus_texts: Vec<&str> = data
+        .primitives
+        .iter()
+        .filter_map(|primitive| match primitive {
+            MbdPrimitive::AidText { function, text, .. }
+                if function.as_deref() == Some("调整焊附加长度") =>
+            {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    // AMS 的字典里没有 `:PIPE-ADLONGTH`：附加长度是 PML 的缺省 50（`isoadjustweld.pmlobj:190`）。
+    assert_eq!(
+        plus_texts,
+        [" +50"],
+        "one adjust-length text on the main dimension"
+    );
+}

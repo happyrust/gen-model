@@ -352,18 +352,17 @@ pub fn branch_query_with_diameters(
         let pos = world.map(|matrix| matrix.w_axis.truncate());
         // P1 / P2 / P3：isoDim 的手柄判定与 TEE 补点要它们；解不出的号就不填。
         let ppoints = catalogue_ppoints(&member, &resolver)?;
-        // 焊缝：DTXR 含 SHOP 为车间焊（isobran.getwelds L4211-4216）；编号是项目 UDA :ZD_WLDN（L4665），
-        // 字典里没有这个 UDA 就当没有。
+        // 焊缝：DTXR 含 SHOP 为车间焊（isobran.getwelds L4211-4216）——它是伪属性，按属性名读不到，在 `fields` 里沿
+        // 目录链读（`SPRE → DETA → RTEX`）；编号是项目 UDA :ZD_WLDN（L4665），字典里没有这个 UDA 就当没有。
         // 调整焊的附加长度是另一个 UDA `:PIPE-ADLONGTH`（isoadjustweld.pmlobj L187-193，mm）；
         // 缺省 50 由求解器套，宿主只给库里存的原值（UDA 未定义与「值就是 50」在这里不可区分）。
-        let (dtxr, weld_number, adjust_len) = if noun == "WELD" {
+        let (weld_number, adjust_len) = if noun == "WELD" {
             (
-                optional_text(&member, "DTXR")?,
                 optional_text(&member, ":ZD_WLDN")?,
                 optional_double(&member, ":PIPE-ADLONGTH")?,
             )
         } else {
-            (None, None, None)
+            (None, None)
         };
         // 位号标签（isoTag / isobran.gettags，plant-mbd ADR-0009）要的文本：库里存的 NAME 原文；ATTA 的 STEX
         // （SITE 名含 INST 的是仪表支架，PML 走所属支架 :ZD_BZBM 那条路，`fields` 读成 `atta_support`、不给 STEX）；
@@ -461,7 +460,6 @@ pub fn branch_query_with_diameters(
             ppoints,
             arrive_ppoint,
             leave_ppoint,
-            dtxr,
             adjust_len,
             weld_number,
             name,
@@ -469,6 +467,7 @@ pub fn branch_query_with_diameters(
             connection,
             ..BranchMember::default()
         };
+        // `dtxr` 与 M2a / M2b 的字段一起由 `fields` 给。
         extra.apply(&mut branch_member);
         members.push(branch_member);
 
