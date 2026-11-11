@@ -313,6 +313,15 @@ fn branch_query_with(
         }
         Err(error) => return Err(error.into()),
     };
+    // 交给求解器的 Head / Tail 同样要世界系：PML 一律 `hpos / hdir / tpos / tdir of bran wrt/*`（isobran L1493-1494、
+    // L4237 / L4255，isoDim L468 / L473，isoTag L21 / L25），求解器拿它们当 Head / Tail 虚拟成员的坐标，与成员同系。
+    // 2026-11-12 之前给的是原值：属主链不是单位阵的 BRAN（AMS 有 4 个 ZONE 带 POS / ORI，名下 340 条——
+    // `/1RX02-LCT` 抬高 80、`/Copy-of-2#主泵辅助管线` 绕 Z 转 120°…）Head / Tail 就落在别处，首末尺寸点、连接标签
+    // 里写的坐标、Tail 的取舍都跟着错。属主链是单位阵时两者相同。
+    let head_world = head_pos.map(|pos| world_point(container_world, pos));
+    let head_dir_world = head_dir.map(|dir| world_direction(container_world, dir));
+    let tail_world = tail_pos.map(|pos| world_point(container_world, pos));
+    let tail_dir_world = tail_dir.map(|dir| world_direction(container_world, dir));
 
     // 隐式管身的起点：上一站的离开点（Head 从 HPOS 起步；HDIR 缺时只判长度不判共轴）。
     let mut last_leave: Option<(String, RoutePoint, bool)> = head_pos.map(|pos| {
@@ -571,7 +580,7 @@ fn branch_query_with(
     }
     fields::assign_navigation(&mut members, &slot_from);
 
-    let (head_pos, head_dir) = match (head_pos, head_dir) {
+    let (head_pos, head_dir) = match (head_world, head_dir_world) {
         (Some(pos), Some(dir)) => (Some(pos), Some(dir)),
         _ => {
             // 兜底：首个带到达方向的成员——它的 apos 就是 Head 侧管身的终点，
@@ -674,8 +683,8 @@ fn branch_query_with(
             members,
             head_pos,
             head_dir,
-            tail_pos,
-            tail_dir,
+            tail_pos: tail_world,
+            tail_dir: tail_dir_world,
             volume_center: None,
             name,
             label_bore_text,
@@ -1054,6 +1063,22 @@ fn station_label(end: &RouteEnd) -> String {
             wire_refno(member.refno())
         }
     }
+}
+
+/// 存在 BRAN 标架里的点（`HPOS` / `TPOS`）折进世界系。属主链是单位阵时原样给：不经一次乘法，数值逐位不变。
+fn world_point(world: DMat4, local: [f64; 3]) -> [f64; 3] {
+    if world == DMat4::IDENTITY {
+        return local;
+    }
+    world.transform_point3(DVec3::from_array(local)).to_array()
+}
+
+/// 同 [`world_point`]，方向（`HDIR` / `TDIR`）：只转不平移。
+fn world_direction(world: DMat4, local: [f64; 3]) -> [f64; 3] {
+    if world == DMat4::IDENTITY {
+        return local;
+    }
+    world.transform_vector3(DVec3::from_array(local)).to_array()
 }
 
 /// 可选的文本属性：字典里没有（UDA 未定义）或没写都算没有；读库出错照常上抛。
