@@ -6,11 +6,12 @@
 //!
 //! 状态语义（D6）：
 //! - `200` + `MbdV2PipeData`：可解的 BRAN，哪怕零尺寸也 200——抑制原因在 `issues` 里，前端尺寸面板按
-//!   `rule_id / object_refno / isoline_idx` 定位；不用 422 把诊断吞掉。
+//!   `rule_id / object_refno / isoline_idx` 定位；不用 422 把诊断吞掉。空支管（库里一个成员都没有）也是 200：
+//!   零图元 + 求解器的 `data.empty_branch`（`mbd::branch_query` 模块文档「空支管」）。
 //! - `400 bad_request`：refno 写法不对（接受 `24383/99996`、`24383_99996`、带 `=` 前缀）。
 //! - `404 not_found`：refno 在所钉会话里不存在。
 //! - `422 precondition`：不是派生隐式管身的路由容器（HVAC 下的 BRAN、PIPE、ZONE…），或整条 BRAN
-//!   建不起成员结点视图（根错误，`detail.issues` 带定位）。
+//!   建不起成员结点视图（根错误，`detail.issues` 带定位：成员都因缺几何被跳过、或连 Head 都建不起来）。
 //! - `500 internal`：读库出错。
 //!
 //! 数据时点：目标库按 ADR-054 取**文件最新会话**（每次请求新开 `DbSet`）；`E3dModelService` 本身

@@ -14,7 +14,8 @@ use std::sync::Arc;
 
 use aios_database::data_interface::direct_store::TEMPLATE_DIR_ENV;
 use aios_database::mbd::{
-    BranchQueryError, branch_query, branch_query_with_diameters, layout_pipe,
+    BranchQueryError, EmptyVerdict, branch_query, branch_query_for_layout,
+    branch_query_with_diameters, empty_view_verdict, layout_object_refno, layout_pipe,
 };
 use e3d_io::db_element::{DbFilePin, DbSet, template_file_for};
 use e3d_io::refno::RefNo;
@@ -598,6 +599,118 @@ fn real_branch_carries_tag_texts_and_lays_out_labels() {
             .count()
             == 2,
         "Head 与 Tail 各一条坐标标签"
+    );
+}
+
+/// 成员视图为空的两种情形不是一回事：库里就没有成员的是空支管（没有东西可标，出图入口照常给空视图）；库里有成员、
+/// 一个都没进视图的是根错误（视图不可信）。没有成员但头尾之间画得出一根隐式管身的，视图不空。
+#[test]
+fn an_empty_view_is_an_empty_branch_only_when_the_database_has_no_members() {
+    assert_eq!(empty_view_verdict(0, 0), EmptyVerdict::EmptyBranch);
+    assert_eq!(empty_view_verdict(3, 0), EmptyVerdict::AllSkipped);
+    assert_eq!(empty_view_verdict(0, 1), EmptyVerdict::NotEmpty);
+    assert_eq!(empty_view_verdict(3, 5), EmptyVerdict::NotEmpty);
+}
+
+/// AMS 里测试留下的空支管 `/test-inc`（库里没有成员，HPOS = TPOS = 0 0 0）。2026-11-11 之前它在端点上是 422
+/// 「every branch member was skipped for missing geometry」——没有成员被跳过，是根本没有成员。
+const EMPTY_BRAN: RefNo = RefNo::new(24383, 101220);
+
+/// 钉着 ams7999 的库；[`EMPTY_BRAN`] 不在了、或有了成员，就跳过（`None`）。
+fn empty_branch_set() -> Option<Arc<DbSet>> {
+    let (db, templates) = fixtures()?;
+    let set = open_set(&db, &templates);
+    let element = set.element(EMPTY_BRAN);
+    let members = match element.exists() {
+        Ok(true) => element.members().map(|members| members.count()).ok(),
+        _ => None,
+    };
+    if members != Some(0) {
+        eprintln!(
+            "SKIP: {EMPTY_BRAN} is no longer an empty BRAN in this database ({members:?} members)"
+        );
+        return None;
+    }
+    Some(set)
+}
+
+/// 空支管的数据包：零图元，求解器的 `data.empty_branch`，宿主照填读取版本。
+fn assert_empty_branch_package(data: &plant_mbd::MbdV2PipeData) {
+    assert_eq!(data.branch_refno, "24383_101220");
+    assert!(data.primitives.is_empty());
+    assert!(
+        data.issues
+            .iter()
+            .any(|issue| issue.id == "data.empty_branch"),
+        "{:?}",
+        data.issues
+    );
+    assert!(
+        data.meta.source_version.is_some(),
+        "host stamps the source version"
+    );
+}
+
+/// 只要成员序的入口（中心线）：空支管仍是根错误，话说的是「没有成员」，不是「成员都被跳过」。
+#[test]
+fn an_empty_branch_is_a_root_error_that_says_it_has_no_members() {
+    let Some(set) = empty_branch_set() else {
+        return;
+    };
+    let error = branch_query(&set, EMPTY_BRAN).expect_err("member-order callers get a root error");
+    let BranchQueryError::RootError { issues, .. } = &error else {
+        panic!("got {error:?}");
+    };
+    let rules: Vec<&str> = issues
+        .iter()
+        .filter_map(|issue| issue.rule_id.as_deref())
+        .collect();
+    assert!(
+        rules.contains(&"adapter.branch_has_no_members"),
+        "{rules:?}"
+    );
+    assert!(
+        !rules.contains(&"adapter.no_members_with_geometry"),
+        "{rules:?}"
+    );
+}
+
+/// 出图入口：空支管照常给一份没有成员的视图。
+#[test]
+fn an_empty_branch_gives_the_layout_entry_an_empty_view() {
+    let Some(set) = empty_branch_set() else {
+        return;
+    };
+    let view = branch_query_for_layout(&set, EMPTY_BRAN)
+        .expect("the layout entry gets an empty view")
+        .result;
+    assert_eq!(view.branch_refno, "24383_101220");
+    assert!(view.members.is_empty());
+}
+
+/// `/pipe` 别名：空支管是一份空包（端点 200），不是 422。
+#[test]
+fn the_pipe_alias_answers_an_empty_package_for_an_empty_branch() {
+    let Some(set) = empty_branch_set() else {
+        return;
+    };
+    let data =
+        layout_pipe(&set, EMPTY_BRAN, "24383_101220").expect("an empty package, not an error");
+    assert_empty_branch_package(&data);
+}
+
+/// 统一端点：同上。
+#[test]
+fn the_object_entry_answers_an_empty_package_for_an_empty_branch() {
+    let Some(set) = empty_branch_set() else {
+        return;
+    };
+    let data = layout_object_refno(&set, EMPTY_BRAN, "24383_101220")
+        .expect("an empty package, not an error");
+    assert_empty_branch_package(&data);
+    assert_eq!(
+        data.annotation_type,
+        Some(plant_mbd::AnnotationType::Em4Pipe)
     );
 }
 

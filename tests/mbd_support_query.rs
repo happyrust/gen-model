@@ -11,18 +11,24 @@ mod mbd_db;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
-use aios_database::mbd::object::{MbdTypeRules, classify_with, layout_classified};
+use aios_database::mbd::object::{
+    MbdTypeRules, RULE_SUPPORT_EMPTY_PACKAGE, classify_with, layout_classified,
+    support_empty_package_issue,
+};
 use aios_database::mbd::support_geometry::{cut_ring, pad_section};
 use aios_database::mbd::support_query::{
-    CutlSource, SupportQueryError, cutl_note, locate_base, named_exactly, named_with_prefix,
-    query_support, resolve_cutl,
+    CutlSource, SupportQueryError, checks_href_naming, cutl_note, empty_package_note,
+    href_naming_note, locate_base, named_exactly, named_with_prefix, no_spre_note, query_support,
+    resolve_cutl,
 };
 use aios_database::options::{MbdTypeRuleConfig, MbdTypeRulesConfig, default_mbd_type_rules};
 use e3d_io::db_element::DbSet;
 use e3d_io::refno::RefNo;
 use glam::{DVec2, DVec3};
 use plant_mbd::support::view::{SupportMember, SupportQueryResult};
-use plant_mbd::{AnnotationType, MbdV2PipeData};
+use plant_mbd::{
+    AnnotationType, IssueCategory, IssueSeverity, MbdPrimitive, MbdV2Issue, MbdV2PipeData,
+};
 
 fn d2(x: f64, y: f64) -> DVec2 {
     DVec2::new(x, y)
@@ -202,6 +208,139 @@ fn cutl_prefers_the_attribute_and_falls_back_to_the_end_distance() {
     );
 }
 
+/// 没有 `SPRE` 的型钢（E3D 只画中心线）：每个支架一句话，点名是哪几根；多于六根只列前六根。
+#[test]
+fn sections_without_spre_are_named_in_one_note() {
+    assert_eq!(no_spre_note(&[]), None);
+    let note = no_spre_note(&["1_10".to_string(), "1_11".to_string()]).expect("note");
+    assert!(
+        note.starts_with("2 根型钢") && note.contains("没有 SPRE（Nulref）：1_10、1_11。"),
+        "{note}"
+    );
+    let many: Vec<String> = (0..8).map(|k| format!("1_{k}")).collect();
+    let note = no_spre_note(&many).expect("note");
+    assert!(
+        note.starts_with("8 根型钢") && note.contains("1_4、1_5 等。") && !note.contains("1_6"),
+        "{note}"
+    );
+}
+
+/// EM4 按名字找管道附件（PML `matchwild(name, suppname + '*')`）：HANG 的 HREF 指着的 ATTA 里，名字不以支架名开头的
+/// 才点名；都合约定、或一个都没指到，不出声。
+#[test]
+fn href_targets_named_off_the_support_are_called_out() {
+    let names = [
+        "/1WCC-R330.016A".to_string(),
+        "/R330.016B".to_string(),
+        "=24383/5".to_string(),
+    ];
+    let note = href_naming_note("/1WCC-R330.016", &names).expect("note");
+    assert!(
+        note.contains("2 个 ATTA（/R330.016B、=24383/5）")
+            && note.contains("不以支架名 /1WCC-R330.016 开头")
+            && !note.contains("/1WCC-R330.016A"),
+        "{note}"
+    );
+    assert_eq!(href_naming_note("/1WCC-R330.016", &names[..1]), None);
+    assert_eq!(href_naming_note("/1WCC-R330.016", &[]), None);
+}
+
+/// HREF 的名字只在 EM4、而且按名字一个管道附件都没找到时才核对：EM9 两类从 HREF 找，找到了的不必再说。
+#[test]
+fn href_naming_is_checked_only_for_em4_supports_without_named_attas() {
+    assert!(checks_href_naming(AnnotationType::Em4Supp, 0));
+    assert!(!checks_href_naming(AnnotationType::Em4Supp, 2));
+    assert!(!checks_href_naming(AnnotationType::Em9PipeSupp, 0));
+    assert!(!checks_href_naming(AnnotationType::Em9InstSupp, 0));
+}
+
+/// 支架整包没有图元时宿主补的清点：子树里各类型的个数（首次出现的顺序），型钢（SCTN 与 GENSEC）几根、其中有截面点
+/// 的几根，板、HANG 下的吊挂件、管道附件各几个。
+#[test]
+fn the_inventory_note_counts_what_the_support_holds() {
+    let view: SupportQueryResult = serde_json::from_value(serde_json::json!({
+        "subject_refno": "1_1", "subject_noun": "STRU",
+        "members": [
+            { "refno": "1_2", "noun": "FRMW" },
+            { "refno": "1_3", "noun": "SCTN", "owner_noun": "FRMW", "has_spref": false,
+              "section": { "posstart": [0.0, 0.0, 0.0], "posend": [0.0, 0.0, 500.0] } },
+            { "refno": "1_4", "noun": "GENSEC", "owner_noun": "FRMW", "has_spref": true,
+              "section": { "posstart": [0.0, 0.0, 0.0], "posend": [0.0, 0.0, 500.0],
+                           "section_points": [[1.0, 1.0, 0.0], [-1.0, 1.0, 0.0], [-1.0, -1.0, 0.0]] } },
+            { "refno": "1_8", "noun": "SCTN", "owner_noun": "FRMW", "has_spref": true,
+              "section": { "posstart": [0.0, 0.0, 0.0], "posend": [500.0, 0.0, 0.0],
+                           "section_points": [[0.0, 1.0, 1.0], [0.0, -1.0, 1.0], [0.0, -1.0, -1.0]] } },
+            { "refno": "1_5", "noun": "HANG" },
+            { "refno": "1_6", "noun": "PCLA", "owner_noun": "HANG", "has_spref": false },
+            { "refno": "1_7", "noun": "HELE", "owner_noun": "HANG", "has_spref": true }
+        ],
+        "pipe_attas": [{ "refno": "1_20", "pos": [0.0, 0.0, 0.0], "has_geometry": false }]
+    }))
+    .unwrap();
+    let note = empty_package_note(&view);
+    assert!(
+        note.contains("支架的子树里有 FRMW×1、SCTN×2、GENSEC×1、HANG×1、PCLA×1、HELE×1")
+            && note.contains("型钢（SCTN / GENSEC）3 根（有截面点的 2 根）")
+            && note.contains("板（PANE）0 块")
+            && note.contains("HANG 下的吊挂件 2 个（有 SPRE 的 1 个）")
+            && note.contains("管道附件 1 个"),
+        "{note}"
+    );
+    let bare: SupportQueryResult = serde_json::from_value(serde_json::json!({
+        "subject_refno": "1_1", "subject_noun": "REST"
+    }))
+    .unwrap();
+    assert!(
+        empty_package_note(&bare).contains("支架的子树是空的"),
+        "{}",
+        empty_package_note(&bare)
+    );
+}
+
+/// 数据包没有图元、求解器也没说「没有构件」：补一条 Info，话就是那句清点。
+#[test]
+fn an_empty_support_package_gets_the_inventory_as_an_info_issue() {
+    let data = MbdV2PipeData::empty("1_1", "1_1");
+    let issue =
+        support_empty_package_issue(&data, "清点".to_string()).expect("empty package is explained");
+    assert_eq!(issue.rule_id.as_deref(), Some(RULE_SUPPORT_EMPTY_PACKAGE));
+    assert_eq!(issue.severity, IssueSeverity::Info);
+    assert_eq!(issue.category, IssueCategory::Data);
+    assert_eq!(issue.message, "清点");
+    assert_eq!(issue.refno.as_deref(), Some("1_1"));
+}
+
+/// 求解器已经说了「没有构件」（`support.no_parts`）：不重复。
+#[test]
+fn the_inventory_is_not_repeated_after_the_solver_reported_no_parts() {
+    let mut data = MbdV2PipeData::empty("1_1", "1_1");
+    data.issues.push(MbdV2Issue {
+        id: "1_1:support.no_parts:0".to_string(),
+        severity: IssueSeverity::Info,
+        category: IssueCategory::Data,
+        message: "the support has no element that becomes a part".to_string(),
+        refno: Some("1_1".to_string()),
+        isoline_idx: None,
+        object_refno: None,
+        rule_id: Some("support.no_parts".to_string()),
+    });
+    assert!(support_empty_package_issue(&data, "清点".to_string()).is_none());
+}
+
+/// 有图元的包不补清点。
+#[test]
+fn a_package_with_primitives_gets_no_inventory() {
+    let mut drawn = MbdV2PipeData::empty("1_1", "1_1");
+    drawn.primitives.push(MbdPrimitive::aid_line(
+        "1_1:aid".to_string(),
+        None,
+        None,
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+    ));
+    assert!(support_empty_package_issue(&drawn, "清点".to_string()).is_none());
+}
+
 // ---- AMS 样本 ------------------------------------------------------------------------------------
 
 const SAMPLE_DBS: [&str; 4] = [
@@ -316,6 +455,11 @@ fn assert_laid_out(data: &MbdV2PipeData) {
     );
     assert!(
         !rules.iter().any(|rule| rule == "layout.not_implemented"),
+        "{rules:?}"
+    );
+    // 有图元的包不带「整包没有图元」的清点。
+    assert!(
+        !rules.iter().any(|rule| rule == RULE_SUPPORT_EMPTY_PACKAGE),
         "{rules:?}"
     );
     let coverage = data.meta.coverage.as_ref().expect("coverage declared");
@@ -634,8 +778,89 @@ fn ams_centreline_support_without_spre() {
     }
     let attas: Vec<&str> = view.pipe_attas.iter().map(|a| a.refno.as_str()).collect();
     assert_eq!(attas, ["24384_2794", "24384_2795"]);
+    // 视图点一句是哪三根没有 SPRE，只点一次。
+    let notes: Vec<&String> = view
+        .issues
+        .iter()
+        .filter(|issue| issue.contains("没有 SPRE（Nulref）"))
+        .collect();
+    assert_eq!(notes.len(), 1, "{:?}", view.issues);
+    assert!(
+        notes[0].starts_with("3 根型钢") && notes[0].contains("24384_50、24384_51、24384_52"),
+        "{}",
+        notes[0]
+    );
     // 没有截面的型钢求解器跳过；管道附件照出「管道信息」。
     assert_laid_out(&data);
+}
+
+/// 子树里只有空的 FRMW 与 HANG 的支架 /1WCC-R522.010：没有型钢、板、吊挂件，按名字也找不到管道附件。数据包没有
+/// 图元，宿主补一条清点（`adapter.support_empty_package`），不是一声不响的空包。
+#[test]
+fn ams_skeleton_support_says_what_it_holds() {
+    let Some(set) = sample_set() else {
+        return;
+    };
+    let (annotation_type, view, data) = read(&set, r(24383, 69355));
+    assert_eq!(annotation_type, AnnotationType::Em4Supp);
+    assert_eq!(view.supp_name.as_deref(), Some("/1WCC-R522.010"));
+    assert_eq!(
+        nouns(&view),
+        BTreeMap::from([("FRMW".to_string(), 1), ("HANG".to_string(), 1)])
+    );
+    assert!(view.pipe_attas.is_empty());
+    assert!(data.primitives.is_empty(), "{:?}", primitive_kinds(&data));
+    let inventory: Vec<&MbdV2Issue> = data
+        .issues
+        .iter()
+        .filter(|issue| issue.rule_id.as_deref() == Some(RULE_SUPPORT_EMPTY_PACKAGE))
+        .collect();
+    assert_eq!(inventory.len(), 1, "{:?}", rule_ids(&data));
+    assert_eq!(inventory[0].severity, IssueSeverity::Info);
+    assert!(
+        inventory[0]
+            .message
+            .contains("支架的子树里有 FRMW×1、HANG×1")
+            && inventory[0].message.contains("型钢（SCTN / GENSEC）0 根")
+            && inventory[0].message.contains("管道附件 0 个"),
+        "{}",
+        inventory[0].message
+    );
+}
+
+/// /1WCC-R330.016 的 HANG 夹着 ATTA /R330.016A：名字不以支架名开头，EM4 按名字找不到它，视图点一句。
+#[test]
+fn ams_hanger_href_to_an_atta_named_off_the_support_is_called_out() {
+    let Some(set) = sample_set() else {
+        return;
+    };
+    let (_, view, _) = read(&set, r(24383, 70776));
+    assert_eq!(view.supp_name.as_deref(), Some("/1WCC-R330.016"));
+    assert!(view.pipe_attas.is_empty());
+    let notes: Vec<&String> = view
+        .issues
+        .iter()
+        .filter(|issue| issue.contains("HANG 的 HREF 指着"))
+        .collect();
+    assert_eq!(notes.len(), 1, "{:?}", view.issues);
+    assert!(
+        notes[0].contains("（/R330.016A）") && notes[0].contains("不以支架名 /1WCC-R330.016 开头"),
+        "{}",
+        notes[0]
+    );
+
+    // /1WCC-R320.012 的 HANG 同样指着名字不合约定的 ATTA（/R320.012B），但按名字找到了别的管道附件：不出这句话。
+    let (_, found, _) = read(&set, r(24383, 69823));
+    assert_eq!(found.supp_name.as_deref(), Some("/1WCC-R320.012"));
+    assert!(!found.pipe_attas.is_empty());
+    assert!(
+        !found
+            .issues
+            .iter()
+            .any(|issue| issue.contains("HANG 的 HREF 指着")),
+        "{:?}",
+        found.issues
+    );
 }
 
 #[test]
@@ -661,6 +886,21 @@ fn ams_hvac_support_reads_fitting_end_plates() {
         assert!(!sctn.has_spref, "SPRE dangles in 5052");
         assert!(sctn.section.is_some());
     }
+    // 悬空的 SPRE 逐根留话（截面目录链断在哪），不算「没有 SPRE（Nulref）」。
+    assert!(
+        !view.issues.iter().any(|issue| issue.contains("Nulref")),
+        "{:?}",
+        view.issues
+    );
+    assert_eq!(
+        view.issues
+            .iter()
+            .filter(|issue| issue.contains("SPRE 悬空"))
+            .count(),
+        2,
+        "{:?}",
+        view.issues
+    );
     // 悬空的 SPRE 不是 unset：PML getvolume 照收这两根型钢。
     assert!(view.bbox.is_some());
     assert_eq!(view.pipe_attas.len(), 1);

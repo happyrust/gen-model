@@ -34,7 +34,10 @@ use plant_mbd::{
 };
 
 use branch_query::BranchReadVersion;
-pub use branch_query::{BranchQueryError, branch_query, branch_query_with_diameters, wire_refno};
+pub use branch_query::{
+    BranchQueryError, EmptyBranch, EmptyVerdict, branch_query, branch_query_for_layout,
+    branch_query_with_diameters, empty_view_verdict, wire_refno,
+};
 pub use civil_faces::{CivilFaceError, civil_candidate, locate_candidates};
 pub use civil_query::{CivilMode, CivilQueryError, DoorRule, query_civil, query_civil_with};
 pub use equipment_query::{EquipmentQueryError, query_equipment};
@@ -59,12 +62,14 @@ pub const SOURCE_TO_DESIGN_MM_TO_M: [f64; 16] = [
 ///
 /// `meta.source_version` 由宿主填：读的是哪一库、哪一会话只有宿主知道，求解器是纯库，
 /// 离线 CLI 照旧缺省。
+///
+/// 空支管（库里没有成员）不是错误：视图照给，求解器答零图元 + `data.empty_branch`（[`branch_query_for_layout`]）。
 pub fn layout_pipe(
     set: &Arc<DbSet>,
     refno: RefNo,
     input_refno: &str,
 ) -> Result<MbdV2PipeData, BranchQueryError> {
-    let queried = branch_query_with_diameters(set, refno)?;
+    let queried = branch_query_for_layout(set, refno)?;
     let query = queried.result;
     let branch_refno = query.branch_refno.clone();
     let source = InMemoryDataSource {
