@@ -9,18 +9,19 @@
 mod mbd_db;
 
 use std::f64::consts::FRAC_PI_2;
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use aios_database::fast_model::e3d_model_service::parse_refno;
 use aios_database::mbd::civil_faces::{
     CorridorHit, LOCATE_CORRIDOR_HALF_WIDTH_MM, LOCATE_RAY_MM, SectionBox, candidate_aabb,
     civil_candidate, curved_wall, locate_candidates, prism_faces, ray_corridors,
-    section_wall_faces, snap_to_integer,
+    section_wall_faces, snap_to_integer, stwall_without_solid,
 };
 use aios_database::mbd::equipment_query::query_equipment;
 use aios_database::mbd::host::{self, Aabb};
 use aios_database::mbd::{EquipmentQueryError, SOURCE_TO_DESIGN_MM_TO_M};
-use e3d_io::db_element::DbSet;
+use e3d_io::db_element::{DbFilePin, DbSet, template_file_for};
 use e3d_io::refno::RefNo;
 use e3d_model::discretise::FilletVertex;
 use e3d_model::section::{SectionCutPlane, SectionCuts};
@@ -855,4 +856,105 @@ fn locate_candidates_search_every_pinned_design_db() {
         })
         .collect();
     assert!(keys.windows(2).all(|pair| pair[0] < pair[1]), "{keys:?}");
+}
+
+/// 没有 `SPRE` 的 STWALL 在 E3D 里没有实体，不参与找墙（PML `markCivil.getDataOfCivil` L443-447 读不出 `prop thk` 就
+/// 返回，`mbdlocation.getconindir` L726 / L766 只认有 `profiles` / `arcs` 的墙板）。
+///
+/// AMS 的 MDB 里有三面：AvevaCatalogue 的设计库 acp7009 里 `TPWL /Concrete_Template_World › TMPL /Y-Wall` 下的
+/// 15201/379-381，一个 Y 形墙的设计模板，摆在世界原点。2026-11-12 之前它们按 `DESP [300, 2000]` 出面、进了找墙候选，
+/// 34 台放在原点附近的设备把 15201/379 当成东西向定位墙（写着 `/Y` 的「定位墙体」）。24381/101930 是其中一台。
+#[test]
+fn stwalls_without_a_section_are_not_locating_walls() {
+    // 设备在 7997；模板墙在 AvevaCatalogue 的 DESI 库 acp7009（MDB /ALL 里有它，服务端一并钉进来）。
+    let Some(set) = mbd_db::open(&["ams7997_0001"]) else {
+        return;
+    };
+    let template_db = Path::new(mbd_db::ACP000).join("acp7009_0001");
+    if !template_db.is_file() {
+        eprintln!("SKIP: {template_db:?} not present");
+        return;
+    }
+    set.add_db(DbFilePin {
+        file: template_db,
+        template: template_file_for(&mbd_db::template_dir(), "DESI").expect("DESI template"),
+        db_type: Some("DESI".to_string()),
+        sesno: None,
+    })
+    .expect("pin acp7009");
+
+    // 前提：三面墙都是没有 SPRE 的 STWALL，属主是模板 `/Y-Wall`。
+    for word1 in [379, 380, 381] {
+        let wall = set.element(r(15201, word1));
+        assert_eq!(wall.element_type().unwrap().trim(), "STWALL");
+        assert!(
+            host::optional_element(&wall, "SPRE").unwrap().is_none(),
+            "15201/{word1} has no SPRE"
+        );
+        assert_eq!(
+            wall.owner()
+                .unwrap()
+                .unwrap()
+                .stored_name()
+                .unwrap()
+                .as_deref(),
+            Some("/Y-Wall")
+        );
+        assert!(stwall_without_solid(&wall), "15201/{word1}");
+    }
+    // 有截面的 STWALL（24381/37115）、别的类型（CWALL 24381/37114）都不算。
+    assert!(!stwall_without_solid(&set.element(r(24381, 37115))));
+    assert!(!stwall_without_solid(&set.element(r(24381, 37114))));
+    // 这条判据只管找墙：墙板自己的面（土建视图的 DESP 退路）照旧读得出。
+    let own = civil_candidate(&set, r(15201, 379)).expect("the wall still yields faces from DESP");
+    assert_eq!(own.faces.len(), 2);
+    assert_eq!(own.thickness, Some(300.0));
+
+    let view = query_equipment(&set, r(24381, 101930)).expect("EQUI 24381/101930");
+    eprintln!("{}", summary(&view));
+    let base = DVec3::from_array(view.elconn_pos.or(view.origin).expect("a base point"));
+    assert!(
+        base.truncate().length() < 1.0,
+        "the premise: this equipment sits at the world origin in plan, base {base:?}"
+    );
+    // 三面墙的 SPAMAP 盒都碰得到这台设备的走廊，一面都不进候选，也不留话。
+    let found = locate_candidates(&set, base).expect("candidates");
+    assert_eq!(found.no_solid, ["15201_379", "15201_380", "15201_381"]);
+    assert!(
+        found
+            .candidates
+            .iter()
+            .chain(&view.civil_candidates)
+            .all(|candidate| !candidate.refno.starts_with("15201_")),
+        "{}",
+        summary(&view)
+    );
+    assert!(
+        !found
+            .issues
+            .iter()
+            .chain(&view.issues)
+            .any(|issue| issue.contains("15201_")),
+        "{:?}",
+        view.issues
+    );
+    // 求解器：原先东西向取的是贴在基准点上的 15201/379（距离 0，定位尺寸判退化）；它不在了，射线继续往外，找到
+    // 7997 里真正的墙板（GWALL 24381/44626），定位尺寸画得出来。脚下的楼板照旧。
+    let (notes, rules) = solve(&view, AnnotationType::Em9Equi);
+    let locate = notes
+        .iter()
+        .find(|note| note.starts_with("locate:"))
+        .expect("locate note");
+    assert!(
+        !locate.contains("15201_")
+            && locate.contains("ew=24381_44626")
+            && locate.contains("floor=24381_"),
+        "{locate}"
+    );
+    assert!(
+        !rules
+            .iter()
+            .any(|rule| rule.starts_with("locate.dimension_degenerate")),
+        "{rules:?}"
+    );
 }

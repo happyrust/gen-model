@@ -940,3 +940,76 @@ fn endpoint_layouts_carry_primitives() {
         assert!(data.meta.source_version.is_some());
     }
 }
+
+/// 楼板旁的墙不收没有 `SPRE` 的 STWALL（E3D 里没有实体，`civil_faces::stwall_without_solid`）。
+///
+/// AMS 的 MDB 里有三面：AvevaCatalogue 设计库 acp7009 里 `TPWL /Concrete_Template_World › TMPL /Y-Wall` 下的
+/// 15201/379-381，摆在世界原点。1112 的楼板 17496/100380（`/1RS-WF03-F-C-F002`，围着原点 ±5100 的一块板）的盒子罩着
+/// 它们：2026-11-12 之前三面都进了「板上的墙」，出了 15 条量模板墙的尺寸。
+#[test]
+fn floor_walls_leave_out_stwalls_without_a_section() {
+    use e3d_io::db_element::{DbFilePin, template_file_for};
+    use std::path::Path;
+
+    let Some(set) = mbd_db::open_with_uda(&["ams1112_0001"]) else {
+        return;
+    };
+    let template_db = Path::new(mbd_db::ACP000).join("acp7009_0001");
+    if !template_db.is_file() {
+        eprintln!("SKIP: {template_db:?} not present");
+        return;
+    }
+    set.add_db(DbFilePin {
+        file: template_db,
+        template: template_file_for(&mbd_db::template_dir(), "DESI").expect("DESI template"),
+        db_type: Some("DESI".to_string()),
+        sesno: None,
+    })
+    .expect("pin acp7009");
+    // 前提：模板墙的 SPAMAP 盒就在这块板的盒子里（外扩 5 mm）。
+    let floor_box = host::spamap_index(&set, 1112)
+        .expect("SPAMAP reads")
+        .expect("1112 has a SPAMAP table")
+        .get(r(17496, 100380))
+        .expect("the floor has a SPAMAP entry");
+    let wall_box = host::spamap_index(&set, 7009)
+        .expect("SPAMAP reads")
+        .expect("7009 has a SPAMAP table")
+        .get(r(15201, 379))
+        .expect("the template wall has a SPAMAP entry");
+    assert!(
+        floor_box.intersects(&wall_box),
+        "the premise: floor {floor_box:?} holds the template wall {wall_box:?}"
+    );
+
+    let view = query(&set, r(17496, 100380), CivilMode::Civil);
+    assert!(
+        view.walls
+            .iter()
+            .all(|wall| !wall.refno.starts_with("15201_")),
+        "{:?}",
+        view.walls
+            .iter()
+            .map(|wall| wall.refno.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !view.issues.iter().any(|issue| issue.contains("15201_")),
+        "{:?}",
+        view.issues
+    );
+    // 板自己照常出图，图元里不再有量模板墙的。
+    let data = solve(&view, AnnotationType::Civil);
+    assert_laid_out(&data);
+    let on_template = data
+        .primitives
+        .iter()
+        .filter(|primitive| {
+            serde_json::to_value(primitive)
+                .expect("primitive serialises")
+                .to_string()
+                .contains("15201_")
+        })
+        .count();
+    assert_eq!(on_template, 0, "no primitive refers to a template wall");
+}
