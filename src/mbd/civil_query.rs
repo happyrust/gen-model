@@ -49,7 +49,8 @@
 //!
 //! - 墙（PML `coll all (wall gwall stwall) within volume 楼板 5`）：楼板的 SPAMAP 盒（E3D 的 `volume`）各向外扩
 //!   5 mm，在 `DbSet` 登记的全部 DESI 库的 SPAMAP 里收 WALL / GWALL / STWALL（按库号、refno），再拿墙自己的几何
-//!   包围盒复测一遍（求解器 `getonwallindices` 的第一条判据就是它，曲墙的 SPAMAP 盒松得多）。墙在不在这块板上
+//!   包围盒复测一遍（求解器 `getonwallindices` 的第一条判据就是它，曲墙的 SPAMAP 盒松得多）。没有 `SPRE` 的 STWALL
+//!   不收（E3D 里没有实体，[`stwall_without_solid`]）。墙在不在这块板上
 //!   （标高、墙底端点）由求解器判。建筑另给每面墙上的门：名下的 FITT 按 [`DoorRule`]（`DbOption.toml` 的
 //!   `[mbd_civil]`）判——AMS 的门没有 PURP = DOOR，缺省认 SPRE 所在 SPEC 为 `/DOOR-SPEC` 或名字合 `-M\d+`；判成门的
 //!   `purpose` 交 `DOOR`（求解器只认它）。
@@ -85,7 +86,7 @@ use regex::Regex;
 
 use super::civil_faces::{
     CIVIL_CANDIDATE_NOUNS, CivilFaceError, CivilShape, civil_shape_of, design_dbs, main_piece,
-    merged_ring, shape_aabb, tidy, uda_number,
+    merged_ring, shape_aabb, stwall_without_solid, tidy, uda_number,
 };
 use super::host::{self, Aabb, noun_of, soft};
 use super::wire_refno;
@@ -1451,6 +1452,13 @@ fn floor_walls(
     let mut walls = Vec::new();
     for refno in spamap_hits(set, &probe, &FLOOR_WALL_NOUNS, issues) {
         let wall = set.element(refno);
+        // 没有 `SPRE` 的 STWALL 在 E3D 里没有实体，不算板上的墙，也不留话（`stwall_without_solid`，与找墙同一条）。
+        // PML 的 `getDataOfCivil` 在它上面什么都不读就返回（L443-447）：建筑这边它过不了 L1823 的
+        // `name of site` 过滤（AMS 的三面在模板世界里，没有 SITE）；土建这边 L2948-2963 拿着空的 `lines` / `arcs`
+        // 往下走会报错。两边都不会拿它出尺寸。
+        if stwall_without_solid(&wall) {
+            continue;
+        }
         let mut notes = Vec::new();
         let (element, shape) = match element_view(&wall, &mut notes) {
             Ok((element, Some(shape))) => (element, shape),
