@@ -55,6 +55,10 @@
 //! [`super::support_query::query_support`]）。只有归属的占位视图（[`stub_source`]）只留给要「只看归属」的调用方。
 //! `meta.source_version`：管道取 BRAN 的读取版本（所在库与读过的各库，与 `layout_pipe` 同一口径），其余类型取
 //! 归属对象所在的库。
+//!
+//! 没有东西可标不是错误：空支管（库里没有成员）视图照给，求解器答零图元 + `data.empty_branch`
+//! （[`super::branch_query_for_layout`]）；支架整包没有图元时宿主补一条清点子树的说明
+//! （[`support_empty_package_issue`]）。
 
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
@@ -64,16 +68,19 @@ use e3d_io::refno::RefNo;
 use e3d_model::category::{RouteDiscipline, route_discipline};
 use e3d_model::udet::UdetCatalog;
 use plant_mbd::{
-    AnnotationType, CivilQueryResult, EquipmentQueryResult, InMemoryMbdSource, MbdV2PipeData,
-    MbdV2Subject, ObjectLayoutRequest, SupportQueryResult, layout_object,
+    AnnotationType, CivilQueryResult, EquipmentQueryResult, InMemoryMbdSource, IssueCategory,
+    IssueSeverity, MbdV2Issue, MbdV2PipeData, MbdV2Subject, ObjectLayoutRequest,
+    SupportQueryResult, layout_object,
 };
 
 use super::civil_query::{CivilMode, CivilQueryError, DoorRule, query_civil_with};
 use super::equipment_query::{EquipmentQueryError, query_equipment};
 use super::host::{self, ChainLink, HostError, noun_of, soft};
-use super::support_query::{SupportQueryError, name_index, named_exactly, query_support};
+use super::support_query::{
+    SupportQueryError, empty_package_note, name_index, named_exactly, query_support,
+};
 use super::{
-    BranchQueryError, SOURCE_TO_DESIGN_MM_TO_M, branch_query_with_diameters, pipe_source_version,
+    BranchQueryError, SOURCE_TO_DESIGN_MM_TO_M, branch_query_for_layout, pipe_source_version,
     wire_refno,
 };
 use crate::options::{
@@ -1027,8 +1034,8 @@ pub fn layout_classified(
     );
     if classified.kind == SubjectKind::Pipe {
         // 管道也走统一入口：EM9 的仪表管规则与表单缺省（字高比例 3.0 等）由标注类型带进去，
-        // `/pipe/{refno}` 别名照旧按 EM4 出图。
-        let queried = branch_query_with_diameters(set, classified.subject_refno)
+        // `/pipe/{refno}` 别名照旧按 EM4 出图。空支管不是错误，视图照给（`branch_query_for_layout`）。
+        let queried = branch_query_for_layout(set, classified.subject_refno)
             .map_err(ObjectQueryError::Pipe)?;
         let source = InMemoryMbdSource {
             branches: vec![queried.result],
@@ -1042,6 +1049,8 @@ pub fn layout_classified(
         data.meta.source_version = Some(pipe_source_version(queried.source_version));
         return Ok(data);
     }
+    // 支架整包没有图元时要补的那句清点，趁视图还在手里先写好。
+    let mut support_inventory = None;
     let source = match classified.kind {
         SubjectKind::Equipment => InMemoryMbdSource {
             equipments: vec![equipment_view(set, classified)?],
@@ -1051,10 +1060,14 @@ pub fn layout_classified(
             civils: vec![civil_view(set, classified)?],
             ..InMemoryMbdSource::default()
         },
-        SubjectKind::Support => InMemoryMbdSource {
-            supports: vec![support_view(set, classified)?],
-            ..InMemoryMbdSource::default()
-        },
+        SubjectKind::Support => {
+            let view = support_view(set, classified)?;
+            support_inventory = Some(empty_package_note(&view));
+            InMemoryMbdSource {
+                supports: vec![view],
+                ..InMemoryMbdSource::default()
+            }
+        }
         _ => stub_source(classified),
     };
     let mut data =
@@ -1062,8 +1075,46 @@ pub fn layout_classified(
             refno: classified.subject_refno,
             message,
         })?;
+    if let Some(inventory) = support_inventory
+        && let Some(issue) = support_empty_package_issue(&data, inventory)
+    {
+        data.issues.push(issue);
+    }
     data.meta.source_version = Some(host::source_version(set, classified.subject_refno.dbno())?);
     Ok(data)
+}
+
+/// 支架整包没有图元时宿主补的说明（Info）的规则号。
+pub const RULE_SUPPORT_EMPTY_PACKAGE: &str = "adapter.support_empty_package";
+/// 求解器「支架没有一个元素成构件」的规则号（plant-mbd `support::em9::RULE_NO_PARTS`）：它已经把话说了。
+const RULE_SUPPORT_NO_PARTS: &str = "support.no_parts";
+
+/// 支架的数据包一个图元都没有、求解器又没说「没有构件」（[`RULE_SUPPORT_NO_PARTS`]）时，补一条 Info：`inventory` 是
+/// [`empty_package_note`] 清点的子树。有图元、或求解器已经说了，给 `None`。
+///
+/// 2026-11-11 全量扫描里 AMS 有 197 条这样的空包（EM4：型钢都没有截面 146 条、子树里没有可标注的构件 44 条；EM9
+/// 仪表管支架：REST 下只有一个管夹 6 条、空 REST 1 条——最后这条求解器已有 `support.no_parts`），页面上是「什么都
+/// 没有、也没有一句原因」。
+pub fn support_empty_package_issue(data: &MbdV2PipeData, inventory: String) -> Option<MbdV2Issue> {
+    if !data.primitives.is_empty()
+        || data
+            .issues
+            .iter()
+            .any(|issue| issue.rule_id.as_deref() == Some(RULE_SUPPORT_NO_PARTS))
+    {
+        return None;
+    }
+    let subject = data.branch_refno.clone();
+    Some(MbdV2Issue {
+        id: format!("{subject}:{RULE_SUPPORT_EMPTY_PACKAGE}:0"),
+        severity: IssueSeverity::Info,
+        category: IssueCategory::Data,
+        message: inventory,
+        refno: Some(subject),
+        isoline_idx: None,
+        object_refno: None,
+        rule_id: Some(RULE_SUPPORT_EMPTY_PACKAGE.to_string()),
+    })
 }
 
 /// 设备的真视图：[`query_equipment`] 读归属 EQUI，判型的 `notes` 排在读取器的问题之前（统一端点与

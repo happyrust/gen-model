@@ -38,6 +38,13 @@
 //! 下发；整条 BRAN 没有任何带几何的成员、或连近似 Head 都建不起来 → [`BranchQueryError::RootError`]
 //! （宿主映射 422）。refno 不存在 → `NotFound`（404）；不是派生隐式管身的路由容器 →
 //! `NotRouteContainer`（422）；是风管那一支 → `NotPipeRoute`（422）。
+//!
+//! **空支管**（库里一个成员都没有，头尾之间也合成不出隐式管身——AMS 里是 `HPOS = TPOS = 0 0 0` 的测试支管）与
+//! 「成员都因缺几何被跳过」是两回事（[`empty_view_verdict`]）：后者是视图不可信的根错误；前者没有东西可标，求解器
+//! 对空视图有现成的答复（零图元 + `data.empty_branch`）。出图入口走 [`branch_query_for_layout`]（[`EmptyBranch::View`]），
+//! 空支管照常给一份没有成员的视图、端点回 200；只要成员序的调用方（中心线）走 [`branch_query_with_diameters`]
+//! （[`EmptyBranch::RootError`]），空支管仍是根错误，规则号 `adapter.branch_has_no_members`。2026-11-11 之前两种情形
+//! 都报「every branch member was skipped for missing geometry」，空支管上这句话是错的（没有成员被跳过）。
 
 mod fields;
 
@@ -181,9 +188,57 @@ pub struct BranchReadVersion {
     pub databases: Vec<DatabaseReadVersion>,
 }
 
+/// 空支管怎么答（模块文档「空支管」）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmptyBranch {
+    /// 根错误（`adapter.branch_has_no_members`）：要成员序的调用方用。
+    RootError,
+    /// 照常给一份没有成员的视图：出图入口用，求解器对空视图出 `data.empty_branch`。
+    View,
+}
+
+/// 成员视图为空时是哪一种情形（纯逻辑）。`e3d_members` 是库里 BRAN 的成员数，`view_members` 是视图里的成员数
+/// （含合成的隐式管身）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmptyVerdict {
+    /// 视图里有成员。
+    NotEmpty,
+    /// 库里就没有成员，头尾之间也没有画得出的隐式管身：空支管，没有东西可标。
+    EmptyBranch,
+    /// 库里有成员，一个都没进视图（都因缺几何被跳过）：视图不可信，根错误。
+    AllSkipped,
+}
+
+pub fn empty_view_verdict(e3d_members: usize, view_members: usize) -> EmptyVerdict {
+    if view_members > 0 {
+        EmptyVerdict::NotEmpty
+    } else if e3d_members == 0 {
+        EmptyVerdict::EmptyBranch
+    } else {
+        EmptyVerdict::AllSkipped
+    }
+}
+
+/// 一条 BRAN 的成员结点视图与读取版本；空支管是根错误（[`EmptyBranch::RootError`]）。
 pub fn branch_query_with_diameters(
     set: &Arc<DbSet>,
     refno: RefNo,
+) -> Result<BranchQueryWithDiameters, BranchQueryError> {
+    branch_query_with(set, refno, EmptyBranch::RootError)
+}
+
+/// 出图入口用的 [`branch_query_with_diameters`]：空支管照常给一份没有成员的视图（[`EmptyBranch::View`]）。
+pub fn branch_query_for_layout(
+    set: &Arc<DbSet>,
+    refno: RefNo,
+) -> Result<BranchQueryWithDiameters, BranchQueryError> {
+    branch_query_with(set, refno, EmptyBranch::View)
+}
+
+fn branch_query_with(
+    set: &Arc<DbSet>,
+    refno: RefNo,
+    empty_branch: EmptyBranch,
 ) -> Result<BranchQueryWithDiameters, BranchQueryError> {
     let container = set.element(refno);
     if !container.exists()? {
@@ -293,7 +348,9 @@ pub fn branch_query_with_diameters(
 
     // 文件原序（PML `coll all bran mem`），站点与穿过件混排；隐式管身插在前一站之后。
     // order = 输出序列下标（含合成管身）。
+    let mut e3d_members = 0usize;
     for member in container.members()? {
+        e3d_members += 1;
         let object_refno = wire_refno(member.refno());
         let noun = member.element_type()?;
         let station = station_index.get(&refno_key(member.refno())).copied();
@@ -537,8 +594,11 @@ pub fn branch_query_with_diameters(
         }
     };
 
+    let verdict = empty_view_verdict(e3d_members, members.len());
+    // 空支管交给求解器答（`data.empty_branch`）时不要 Head：没有成员，也就没有要从 Head 起算的东西。
+    let empty_view = verdict == EmptyVerdict::EmptyBranch && empty_branch == EmptyBranch::View;
     let mut root_errors = Vec::new();
-    if head_pos.is_none() {
+    if head_pos.is_none() && !empty_view {
         root_errors.push(root_error_issue(
             &branch_refno,
             &branch_refno,
@@ -546,13 +606,21 @@ pub fn branch_query_with_diameters(
             "branch has neither HPOS/HDIR nor a member arrive port to seed Head",
         ));
     }
-    if members.is_empty() {
-        root_errors.push(root_error_issue(
+    match verdict {
+        EmptyVerdict::NotEmpty => {}
+        EmptyVerdict::AllSkipped => root_errors.push(root_error_issue(
             &branch_refno,
             &branch_refno,
             "adapter.no_members_with_geometry",
             "every branch member was skipped for missing geometry",
-        ));
+        )),
+        EmptyVerdict::EmptyBranch if empty_view => {}
+        EmptyVerdict::EmptyBranch => root_errors.push(root_error_issue(
+            &branch_refno,
+            &branch_refno,
+            "adapter.branch_has_no_members",
+            "the branch has no members and no tube between its head and tail: there is nothing to dimension",
+        )),
     }
     if !root_errors.is_empty() {
         root_errors.extend(issues);
