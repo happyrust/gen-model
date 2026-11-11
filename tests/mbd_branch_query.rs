@@ -983,3 +983,19 @@ fn head_and_tail_are_given_in_world_coordinates_not_in_the_owner_frame() {
         "head_dir {head_dir:?} runs along the Head tube {along:?}"
     );
 }
+
+/// 焊口号 UDA `:ZD_WLDN` 给三种成员读：WELD、ATTA（护板 / 支腿 / 挡块的焊点，一串号）、KD 管件 PCOM（`;` 分开的几个号）
+/// ——PML `isobran.getwelds` L4597-4717，求解器三种都从 `weld_number` 领号。AMS 的字典里没有这个 UDA（全库 WELD 1234、
+/// ATTA 6701、PCOM 5，读出来都是「模板里没有」），真库守不住「读没读」，这里只守住读哪几种。
+#[test]
+fn weld_numbers_are_read_for_welds_attas_and_kd_components() {
+    use aios_database::mbd::branch_query::carries_weld_number;
+    for noun in ["WELD", "ATTA", "PCOM"] {
+        assert!(carries_weld_number(noun), "{noun} carries a weld number");
+    }
+    for noun in [
+        "TUBI", "FTUB", "ELBO", "BEND", "TEE", "OLET", "VALV", "BRAN",
+    ] {
+        assert!(!carries_weld_number(noun), "{noun} has no weld number");
+    }
+}
