@@ -324,16 +324,34 @@ fn direct_read_agrees_with_the_surreal_era_field_fixture() {
     );
     assert!(compared >= 20);
 
-    // Head 也要对上（fixture 的 Head 是 BRAN 真实 HPOS/HDIR）。
+    // Head 也要对上。fixture 的 Head 是 Surreal 时期导出的 `HPOS` **原值**（BRAN 的属主系）：这条 BRAN 在 ZONE
+    // `/1RX02-LCT`（POS 0 0 80）下，原值比世界系低 80——fixture 里 Head 的 Z 是 −3060，紧接着的首根 FTUB 的到达点是
+    // −2980。宿主交给求解器的 Head 是世界系（PML `hpos of bran wrt/*`），与成员同系：原值加 ZONE 的 POS，也就是首根
+    // FTUB 的到达点。ZONE 没有转角，HDIR 两系相同。
     let head = file.cases[0]
         .members
         .iter()
         .find(|m| m.kind == MemberKind::Head)
         .expect("fixture Head");
+    let zone_offset = zone_pos(&set, BRAN);
+    assert_eq!(
+        zone_offset,
+        [0.0, 0.0, 80.0],
+        "ZONE /1RX02-LCT sits 80 mm up"
+    );
     let hpos = query.head_pos.expect("direct HPOS");
     assert!(
-        (v(head.arrive_pos.unwrap()) - v(hpos)).length() <= 1.0,
-        "HPOS differs"
+        (v(head.arrive_pos.unwrap()) + v(zone_offset) - v(hpos)).length() <= 1.0,
+        "HPOS differs: fixture (owner frame) {:?} + ZONE POS {zone_offset:?} vs direct {hpos:?}",
+        head.arrive_pos
+    );
+    let first_tube = surreal
+        .get("24383_99997")
+        .expect("the fixture starts with FTUB 24383_99997");
+    assert!(
+        (v(first_tube.arrive_pos.unwrap()) - v(hpos)).length() <= 1.0,
+        "Head sits on the first tube's arrive point: {:?} vs {hpos:?}",
+        first_tube.arrive_pos
     );
     assert!(
         angle_deg(head.leave_dir.unwrap(), query.head_dir.unwrap()) <= 0.1,
@@ -861,5 +879,107 @@ fn weld_detail_text_comes_from_the_catalogue_detail_not_from_a_design_attribute(
         plus_texts,
         [" +50"],
         "one adjust-length text on the main dimension"
+    );
+}
+
+/// BRAN 所在 ZONE 的 `POS`（BRAN → PIPE → ZONE，属主系原值）。
+fn zone_pos(set: &Arc<DbSet>, bran: RefNo) -> [f64; 3] {
+    let pipe = set
+        .element(bran)
+        .owner()
+        .expect("read the BRAN owner")
+        .expect("a BRAN has an owner");
+    let zone = pipe
+        .owner()
+        .expect("read the PIPE owner")
+        .expect("a PIPE has an owner");
+    assert_eq!(zone.element_type().expect("ZONE noun").trim(), "ZONE");
+    zone.get_position("POS")
+        .expect("read ZONE POS")
+        .expect("a ZONE has POS")
+}
+
+/// 交给求解器的 Head / Tail 是世界系（PML `hpos / hdir / tpos / tdir of bran wrt/*`），与成员同一个系。
+///
+/// `HPOS / HDIR / TPOS / TDIR` 存在 BRAN 的属主系里。属主链是单位阵时两个系相同；AMS 有 4 个 ZONE 带 `POS` / `ORI`
+/// （名下 340 条管道 BRAN），2026-11-12 之前宿主把原值交了出去，这些 BRAN 的 Head / Tail 就落在别处：
+///
+/// - 24383/76302 在 ZONE `/1RCV-漳州改进方案-OLD-备用`（POS −300 −300 0）下：世界系的 Head 正落在打头的 WELD
+///   24383/76303 上（全库唯一的调整焊就焊在管口），原值偏出 424 mm；
+/// - ams7997 的 24381/147888 在 ZONE `/Copy-of-2#主泵辅助管线`（绕 Z 转 120°）下：原值离真正的管口二十多米。
+#[test]
+fn head_and_tail_are_given_in_world_coordinates_not_in_the_owner_frame() {
+    const SHIFTED_BRAN: RefNo = RefNo::new(24383, 76302);
+    let Some((db, templates)) = fixtures() else {
+        return;
+    };
+    let set = open_set(&db, &templates);
+    let offset = zone_pos(&set, SHIFTED_BRAN);
+    assert_eq!(
+        offset,
+        [-300.0, -300.0, 0.0],
+        "the premise: this BRAN's ZONE is displaced"
+    );
+    let bran = set.element(SHIFTED_BRAN);
+    let raw = |attribute: &str| {
+        v(bran
+            .get_position(attribute)
+            .expect("read the raw attribute")
+            .expect("the BRAN stores it"))
+    };
+    let query = branch_query(&set, SHIFTED_BRAN).expect("member node view");
+    let head = v(query.head_pos.expect("head_pos"));
+    let tail = v(query.tail_pos.expect("tail_pos"));
+    assert!(
+        (head - (raw("HPOS") + v(offset))).length() < 1e-6,
+        "head_pos {head:?} is HPOS {:?} folded into world",
+        raw("HPOS")
+    );
+    assert!(
+        (tail - (raw("TPOS") + v(offset))).length() < 1e-6,
+        "tail_pos {tail:?} is TPOS {:?} folded into world",
+        raw("TPOS")
+    );
+    // 与成员同系：打头的 WELD 就在管口上。
+    let first = &query.members[0];
+    assert_eq!(first.refno, "24383_76303");
+    assert!(
+        (v(first.pos.expect("the WELD has an origin")) - head).length() < 0.01,
+        "the first WELD sits on the head: {:?} vs {head:?}",
+        first.pos
+    );
+
+    // 带转角的 ZONE：方向也要转。Head 起的那根隐式管身是宿主按世界系合成的，起点就是世界系的 Head，走向与 HDIR 同向。
+    if !Path::new(AMS7997).is_file() {
+        eprintln!("SKIP the rotated ZONE: {AMS7997} not present");
+        return;
+    }
+    let set = open_ams7997(&templates);
+    let query = branch_query(&set, PIPE_BRAN).expect("member node view");
+    let head = v(query.head_pos.expect("head_pos"));
+    let head_dir = v(query.head_dir.expect("head_dir"));
+    let raw_head = v(set
+        .element(PIPE_BRAN)
+        .get_position("HPOS")
+        .expect("read HPOS")
+        .expect("the BRAN stores HPOS"));
+    assert!(
+        (raw_head - head).length() > 1_000.0,
+        "the premise: under the rotated ZONE the raw HPOS {raw_head:?} is far from the world head {head:?}"
+    );
+    let head_tube = query
+        .members
+        .iter()
+        .find(|member| member.refno.starts_with("Head~"))
+        .expect("this branch starts with an implied tube from Head");
+    assert!(
+        (v(head_tube.start) - head).length() < 1e-6,
+        "head_pos {head:?} is where the Head tube starts {:?}",
+        head_tube.start
+    );
+    let along = (v(head_tube.end) - v(head_tube.start)).normalize();
+    assert!(
+        head_dir.dot(along) > 0.999_9,
+        "head_dir {head_dir:?} runs along the Head tube {along:?}"
     );
 }
