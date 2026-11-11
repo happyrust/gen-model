@@ -633,8 +633,9 @@ fn support_box(aabb: Aabb) -> SupportBox {
     }
 }
 
-/// `DTXR`：`SPRE` 是 SPCO 时取它 `DETA` 的 `RTEX`；空串与 `unset` 按没有。
-fn detail_text(spre: &DbElement) -> Result<Option<String>, DbElementError> {
+/// `DTXR`：`SPRE` 是 SPCO 时取它 `DETA` 的 `RTEX`；空串与 `unset` 按没有。管道视图读 WELD 的 `DTXR` 也走这里
+/// （`branch_query::fields`）：`DTXR` 是查询时现算的伪属性，设计元素的模板里没有它，按属性直接读是读不到的。
+pub(crate) fn detail_text(spre: &DbElement) -> Result<Option<String>, DbElementError> {
     if soft(noun_of(spre))?.as_deref() != Some("SPCO") {
         return Ok(None);
     }
