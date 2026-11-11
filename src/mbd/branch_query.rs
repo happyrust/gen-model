@@ -422,13 +422,16 @@ fn branch_query_with(
         // 目录链读（`SPRE → DETA → RTEX`）；编号是项目 UDA :ZD_WLDN（L4665），字典里没有这个 UDA 就当没有。
         // 调整焊的附加长度是另一个 UDA `:PIPE-ADLONGTH`（isoadjustweld.pmlobj L187-193，mm）；
         // 缺省 50 由求解器套，宿主只给库里存的原值（UDA 未定义与「值就是 50」在这里不可区分）。
-        let (weld_number, adjust_len) = if noun == "WELD" {
-            (
-                optional_text(&member, ":ZD_WLDN")?,
-                optional_double(&member, ":PIPE-ADLONGTH")?,
-            )
+        // 焊口号不只 WELD 有：ATTA 与 KD 管件（PCOM）的焊点也从各自的 `:ZD_WLDN` 领号（[`carries_weld_number`]）。
+        let weld_number = if carries_weld_number(&noun) {
+            optional_text(&member, ":ZD_WLDN")?
         } else {
-            (None, None)
+            None
+        };
+        let adjust_len = if noun == "WELD" {
+            optional_double(&member, ":PIPE-ADLONGTH")?
+        } else {
+            None
         };
         // 位号标签（isoTag / isobran.gettags，plant-mbd ADR-0009）要的文本：库里存的 NAME 原文；ATTA 的 STEX
         // （SITE 名含 INST 的是仪表支架，PML 走所属支架 :ZD_BZBM 那条路，`fields` 读成 `atta_support`、不给 STEX）；
@@ -1063,6 +1066,14 @@ fn station_label(end: &RouteEnd) -> String {
             wire_refno(member.refno())
         }
     }
+}
+
+/// 哪些成员读焊口号 UDA `:ZD_WLDN`（PML `isobran.getwelds`，普通管道的编号一支）：WELD 自己（L4665）；ATTA——护板 /
+/// 支腿 / 挡块的焊点，一个 ATTA 一串号 `A1-3` / `M1;M2`（L4597-4649、L4693-4717）；KD 管件 PCOM——一个件几个焊口，
+/// `;` 分开（L4669-4691）。求解器 `welds::number_welds` 三种都从 `weld_number` 领（plant-mbd 字段字典
+/// 「`weld_number`(ATTA / PCOM)」）。2026-11-12 之前只给 WELD 读，另两种的焊点在带这个 UDA 的项目上永远没有编号。
+pub fn carries_weld_number(noun: &str) -> bool {
+    matches!(noun, "WELD" | "ATTA" | "PCOM")
 }
 
 /// 存在 BRAN 标架里的点（`HPOS` / `TPOS`）折进世界系。属主链是单位阵时原样给：不经一次乘法，数值逐位不变。
