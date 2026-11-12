@@ -2452,7 +2452,9 @@ pub struct MbdTypeRuleConfig {
 ///
 /// 决定（plant3d-web#103）：ELEC 站点的 BRAN 维持 `em4_pipe`，HVACEQUI / ELECEQUI 维持 `em4_equi`，不收窄成不可
 /// 标注。getmbdtype 给它们的 ELEC / HVACEQUI / ELECEQUI 对应 EM5（暖通）/ EM8（电气）窗体，那是 MBD 模块之外的
-/// 非目标；AMS 的 EM4 管道金样 `24383_99996` 就在 `/1RX-ELECBJ` 站点下，是真管道，收窄会把它拒掉。
+/// 非目标。当初另一条理由「AMS 的 EM4 管道金样 `24383_99996` 在 ELEC 站点下、是真管道」与数据不符：它由 10 根
+/// `/ACP1000-Ventilated` 的 FTUB 组成，是一条通风电缆桥架（2026-11-12 核对）。AMS 里 ELEC 站点下的 BRAN 全是电缆
+/// 桥架，照这张表按 EM4 管道出图；桥架要不要按管道标、按什么判，还没有定，定了之前这张表不动。
 pub fn default_mbd_type_rules() -> MbdTypeRulesConfig {
     let words = |items: &[&str]| {
         items
