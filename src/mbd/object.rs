@@ -57,7 +57,8 @@
 //! `meta.source_version`：管道取 BRAN 的读取版本（所在库与读过的各库，与 `layout_pipe` 同一口径），其余类型取
 //! 归属对象所在的库。
 //!
-//! 设备的基准点离自己的几何超过 5 m 时宿主在数据包里补一条 warning（[`equipment_base_far_issue`]），图元不动。
+//! 设备的基准点离自己的几何超过 1 m 时，新版求解器（plant-mbd `495aecd` 起）不画从它量起的定位类图元，自己点名；
+//! 它没点名（配旧版求解器）时宿主在数据包里补一条 warning（[`equipment_base_far_issue`]），一台设备只留一条。
 //!
 //! 没有东西可标不是错误：空支管（库里没有成员）视图照给，求解器答零图元 + `data.empty_branch`
 //! （[`super::branch_query_for_layout`]）；支架整包没有图元、求解器又没说为什么空时宿主补一条清点子树的说明
@@ -1098,6 +1099,7 @@ pub fn layout_classified(
     {
         data.issues.push(issue);
     }
+    let far_base = equipment_base_far_unsaid(&data, far_base);
     data.issues.extend(far_base);
     data.meta.source_version = Some(host::source_version(set, classified.subject_refno.dbno())?);
     if let Some(view) = source.supports.first() {
@@ -1205,15 +1207,18 @@ pub fn equipment_view(
 
 /// 设备标注的基准点离设备几何太远时宿主补的说明（Warning）的规则号（[`equipment_base_far_issue`]）。
 pub const RULE_EQUIPMENT_BASE_FAR_FROM_GEOMETRY: &str = "adapter.equipment_base_far_from_geometry";
-/// 基准点离设备包围盒超过这么远（mm）才点名。
-pub const EQUIPMENT_BASE_FAR_MM: f64 = 5000.0;
+/// 基准点离设备包围盒超过这么远（mm）才点名（决定 #34，与求解器 `equipment.base_far_from_geometry` 同一阈值）。
+pub const EQUIPMENT_BASE_FAR_MM: f64 = 1000.0;
+/// 求解器自己的「基准点离设备本体太远」（plant-mbd `equipment::RULE_BASE_FAR_FROM_GEOMETRY`，`495aecd` 起有）：
+/// 它出了，宿主那条就不补（[`equipment_base_far_unsaid`]）。按字面比，旧版求解器里没有这个常量。
+pub const RULE_SOLVER_EQUIPMENT_BASE_FAR: &str = "equipment.base_far_from_geometry";
 
 /// 设备的基准点（第一个 ELCONN，否则设备原点）离自己几何的包围盒超过 [`EQUIPMENT_BASE_FAR_MM`] 时补一条 Warning，
-/// 写明距离与基准点取的是什么；图元不动——设备名、坐标块、定位尺寸、偏转角照 PML 都从基准点量。没超过、基准点或
-/// 包围盒缺一个（求解器另有说明）给 `None`。
+/// 写明距离与基准点取的是什么；图元不动——旧版求解器的设备名、坐标块、定位尺寸、偏转角照 PML 都从基准点量。没超过、
+/// 基准点或包围盒缺一个（求解器另有说明）给 `None`。
 ///
-/// AMS 全部 1163 台设备里超过 5 m 的 68 台，全是仪表站点里没有 ELCONN 的 EM9 设备（5.9–27.7 m，65 台名字是复制件、
-/// 3 台无名，23 台原点正好在世界原点），标注围着原点摆、离设备十几二十米；1–5 m 的 20 台、最远的 4.95 m 不点名
+/// AMS 全部 1163 台设备里超过 1 m 的 88 台；超过 5 m 的 68 台全是仪表站点里没有 ELCONN 的 EM9 设备（5.9–27.7 m，
+/// 65 台名字是复制件、3 台无名，23 台原点正好在世界原点），标注围着原点摆、离设备十几二十米；1–5 m 的 20 台
 /// （2026-11-12 核对：这 68 台的实体图元在 SPAMAP 里都有条目，e3d-model 给它们建的网格也都在包围盒里）。
 pub fn equipment_base_far_issue(view: &EquipmentQueryResult) -> Option<MbdV2Issue> {
     let offset = base_offset(view).filter(|offset| offset.distance_mm > EQUIPMENT_BASE_FAR_MM)?;
@@ -1237,6 +1242,19 @@ pub fn equipment_base_far_issue(view: &EquipmentQueryResult) -> Option<MbdV2Issu
         object_refno: None,
         rule_id: Some(RULE_EQUIPMENT_BASE_FAR_FROM_GEOMETRY.to_string()),
     })
+}
+
+/// 宿主那条 [`equipment_base_far_issue`] 还要不要补：数据包里求解器已经点了名（[`RULE_SOLVER_EQUIPMENT_BASE_FAR`]，
+/// 它同时不画从基准点量起的定位类图元）就不补，一台设备只留一条；旧版求解器不说，照补。
+pub fn equipment_base_far_unsaid(
+    data: &MbdV2PipeData,
+    issue: Option<MbdV2Issue>,
+) -> Option<MbdV2Issue> {
+    let said = data
+        .issues
+        .iter()
+        .any(|said| said.rule_id.as_deref() == Some(RULE_SOLVER_EQUIPMENT_BASE_FAR));
+    issue.filter(|_| !said)
 }
 
 /// 土建 / 建筑的真视图：[`query_civil_with`] 按标注类型取数（建筑只给 NXTR、楼板旁的墙带门，门规则取
