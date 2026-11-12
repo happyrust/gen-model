@@ -57,7 +57,7 @@
 //! 归属对象所在的库。
 //!
 //! 没有东西可标不是错误：空支管（库里没有成员）视图照给，求解器答零图元 + `data.empty_branch`
-//! （[`super::branch_query_for_layout`]）；支架整包没有图元时宿主补一条清点子树的说明
+//! （[`super::branch_query_for_layout`]）；支架整包没有图元、求解器又没说为什么空时宿主补一条清点子树的说明
 //! （[`support_empty_package_issue`]）。
 
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -1088,19 +1088,26 @@ pub fn layout_classified(
 pub const RULE_SUPPORT_EMPTY_PACKAGE: &str = "adapter.support_empty_package";
 /// 求解器「支架没有一个元素成构件」的规则号（plant-mbd `support::em9::RULE_NO_PARTS`）：它已经把话说了。
 const RULE_SUPPORT_NO_PARTS: &str = "support.no_parts";
+/// 求解器「整包没有图元」的说明（plant-mbd `support::plane_layout::RULE_NOTHING_TO_ANNOTATE`，`d31a989` 起有）：
+/// 能用的构件几个、因缺几何跳过几个、点附件几个，同样是在说为什么空。按字面比，旧版求解器里没有这个常量。
+const RULE_SUPPORT_NOTHING_TO_ANNOTATE: &str = "support.nothing_to_annotate";
 
-/// 支架的数据包一个图元都没有、求解器又没说「没有构件」（[`RULE_SUPPORT_NO_PARTS`]）时，补一条 Info：`inventory` 是
-/// [`empty_package_note`] 清点的子树。有图元、或求解器已经说了，给 `None`。
+/// 支架的数据包一个图元都没有、求解器又没说为什么空（[`RULE_SUPPORT_NO_PARTS`] /
+/// [`RULE_SUPPORT_NOTHING_TO_ANNOTATE`]）时，补一条 Info：`inventory` 是 [`empty_package_note`] 清点的子树。有图元、
+/// 或求解器已经说了，给 `None`——一个空包只留一条「为什么空」。
 ///
 /// 2026-11-11 全量扫描里 AMS 有 197 条这样的空包（EM4：型钢都没有截面 146 条、子树里没有可标注的构件 44 条；EM9
 /// 仪表管支架：REST 下只有一个管夹 6 条、空 REST 1 条——最后这条求解器已有 `support.no_parts`），页面上是「什么都
-/// 没有、也没有一句原因」。
+/// 没有、也没有一句原因」。新版求解器对前 196 条也出了 `support.nothing_to_annotate`，这句清点只在配旧版求解器
+/// （现网 `47eb83e` 没有那条说明）时出。
 pub fn support_empty_package_issue(data: &MbdV2PipeData, inventory: String) -> Option<MbdV2Issue> {
     if !data.primitives.is_empty()
-        || data
-            .issues
-            .iter()
-            .any(|issue| issue.rule_id.as_deref() == Some(RULE_SUPPORT_NO_PARTS))
+        || data.issues.iter().any(|issue| {
+            matches!(
+                issue.rule_id.as_deref(),
+                Some(RULE_SUPPORT_NO_PARTS | RULE_SUPPORT_NOTHING_TO_ANNOTATE)
+            )
+        })
     {
         return None;
     }
