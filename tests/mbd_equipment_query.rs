@@ -18,17 +18,22 @@ use aios_database::mbd::civil_faces::{
     civil_candidate, curved_wall, locate_candidates, prism_faces, ray_corridors,
     section_wall_faces, snap_to_integer, stwall_without_solid,
 };
-use aios_database::mbd::equipment_query::query_equipment;
+use aios_database::mbd::equipment_query::{base_offset, query_equipment};
 use aios_database::mbd::host::{self, Aabb};
-use aios_database::mbd::{EquipmentQueryError, SOURCE_TO_DESIGN_MM_TO_M};
+use aios_database::mbd::object::{
+    MbdTypeRules, RULE_EQUIPMENT_BASE_FAR_FROM_GEOMETRY, equipment_base_far_issue,
+};
+use aios_database::mbd::{
+    EquipmentQueryError, SOURCE_TO_DESIGN_MM_TO_M, classify_with, equipment_view, layout_classified,
+};
 use e3d_io::db_element::{DbFilePin, DbSet, template_file_for};
 use e3d_io::refno::RefNo;
 use e3d_model::discretise::FilletVertex;
 use e3d_model::section::{SectionCutPlane, SectionCuts};
 use glam::{DMat4, DVec3};
 use plant_mbd::{
-    AnnotationType, CivilCandidate, EquipmentQueryResult, InMemoryMbdSource, ObjectLayoutRequest,
-    layout_object,
+    AnnotationType, CivilCandidate, EquipmentQueryResult, InMemoryMbdSource, IssueSeverity,
+    ObjectLayoutRequest, SourceBox, layout_object,
 };
 
 fn v(x: f64, y: f64, z: f64) -> DVec3 {
@@ -956,5 +961,150 @@ fn stwalls_without_a_section_are_not_locating_walls() {
             .iter()
             .any(|rule| rule.starts_with("locate.dimension_degenerate")),
         "{rules:?}"
+    );
+}
+
+/// 只有基准点、包围盒的设备视图（`bbox` 从 `min` 到 `min + size`）。
+fn placed(
+    origin: [f64; 3],
+    elconn: Option<[f64; 3]>,
+    min: [f64; 3],
+    size: f64,
+) -> EquipmentQueryResult {
+    EquipmentQueryResult {
+        subject_refno: "1_1".to_string(),
+        subject_noun: "EQUI".to_string(),
+        origin: Some(origin),
+        elconn_pos: elconn,
+        bbox: Some(SourceBox {
+            min,
+            max: [min[0] + size, min[1] + size, min[2] + size],
+        }),
+        ..EquipmentQueryResult::default()
+    }
+}
+
+/// 基准点（第一个 ELCONN，否则原点）离包围盒超过 5 m 才点名，写明距离（0.1 m）与基准点取的是什么；盒内、刚好 5 m、
+/// 缺基准点或包围盒都不点名。
+#[test]
+fn a_base_point_far_from_the_equipment_box_is_called_out() {
+    // 24381/103159 的形状：原点在世界原点，包围盒在 (9719.8, 11944.3, 18745.1) 起 100 mm 见方，相距 24.26 m。
+    let copy = placed([0.0; 3], None, [9719.8, 11944.3, 18745.1], 100.0);
+    let offset = base_offset(&copy).expect("offset");
+    assert!(!offset.from_elconn);
+    assert!((offset.distance_mm - 24259.42).abs() < 0.01, "{offset:?}");
+    let issue = equipment_base_far_issue(&copy).expect("far base is called out");
+    assert_eq!(
+        issue.rule_id.as_deref(),
+        Some(RULE_EQUIPMENT_BASE_FAR_FROM_GEOMETRY)
+    );
+    assert_eq!(issue.severity, IssueSeverity::Warning);
+    assert_eq!(issue.refno.as_deref(), Some("1_1"));
+    assert!(
+        issue.message.contains("设备原点") && issue.message.contains("24.3 m"),
+        "{}",
+        issue.message
+    );
+
+    // 阈值：刚好 5 m 不点名，过了就点名。
+    assert!(equipment_base_far_issue(&placed([0.0; 3], None, [5000.0, 0.0, 0.0], 10.0)).is_none());
+    let just_over = placed([0.0; 3], None, [5000.2, 0.0, 0.0], 10.0);
+    assert!(
+        equipment_base_far_issue(&just_over)
+            .expect("past 5 m")
+            .message
+            .contains("5.0 m")
+    );
+    // 基准点在盒里、或只离 4.95 m（AMS 1–5 m 里最远的那台）都不点名。
+    assert!(
+        equipment_base_far_issue(&placed([0.0; 3], None, [-10.0, -10.0, -10.0], 20.0)).is_none()
+    );
+    assert!(equipment_base_far_issue(&placed([0.0; 3], None, [4950.0, 0.0, 0.0], 10.0)).is_none());
+
+    // 有 ELCONN 就从它量：原点离盒很远而 ELCONN 在盒边上，不点名；反过来点名并写明是 ELCONN。
+    let near_elconn = placed(
+        [0.0; 3],
+        Some([9719.8, 11944.3, 18745.1]),
+        [9719.8, 11944.3, 18745.1],
+        100.0,
+    );
+    assert!(equipment_base_far_issue(&near_elconn).is_none());
+    let far_elconn = placed(
+        [9719.8, 11944.3, 18745.1],
+        Some([0.0; 3]),
+        [9719.8, 11944.3, 18745.1],
+        100.0,
+    );
+    let issue = equipment_base_far_issue(&far_elconn).expect("far ELCONN");
+    assert!(issue.message.contains("ELCONN"), "{}", issue.message);
+    // 非有限的 ELCONN 不算，退到原点（与求解器同一口径）。
+    let nan_elconn = placed(
+        [0.0; 3],
+        Some([f64::NAN, 0.0, 0.0]),
+        [9719.8, 11944.3, 18745.1],
+        100.0,
+    );
+    assert!(!base_offset(&nan_elconn).expect("offset").from_elconn);
+
+    // 缺包围盒或基准点：求解器另有说明，这里不点名。
+    let mut no_box = copy.clone();
+    no_box.bbox = None;
+    assert!(base_offset(&no_box).is_none() && equipment_base_far_issue(&no_box).is_none());
+    let mut no_base = copy.clone();
+    no_base.origin = None;
+    assert!(base_offset(&no_base).is_none() && equipment_base_far_issue(&no_base).is_none());
+}
+
+/// 真库：复制进来、没摆位的设备 24381/103159（原点在世界原点，几何在 24 m 外）。统一入口出的包与直接交求解器的
+/// 逐字段相同，只在最后多这一条 warning；4.95 m 的 24381/31010 不点名。
+#[test]
+fn ams_copied_equipment_far_from_its_origin_is_called_out() {
+    let Some(set) = sample_set() else {
+        return;
+    };
+    let rules = MbdTypeRules::defaults();
+    let classified = classify_with(&set, r(24381, 103159), &rules).expect("classifies");
+    let data = layout_classified(&set, &classified, "24381_103159").expect("lays out");
+    let view = equipment_view(&set, &classified).expect("view");
+    assert_eq!(view.elconn_pos, None);
+    assert_eq!(view.origin, Some([0.0, 0.0, 0.0]));
+    let request = ObjectLayoutRequest::new(
+        classified.annotation_type,
+        "24381_103159",
+        classified.subject_wire_refno(),
+        classified.subject_noun.clone(),
+        SOURCE_TO_DESIGN_MM_TO_M,
+    );
+    let solved = layout_object(
+        &request,
+        &InMemoryMbdSource {
+            equipments: vec![view],
+            ..InMemoryMbdSource::default()
+        },
+    )
+    .expect("layout");
+    assert_eq!(data.primitives, solved.primitives);
+    assert_eq!(data.issues.len(), solved.issues.len() + 1);
+    assert_eq!(data.issues[..solved.issues.len()], solved.issues[..]);
+    let added = data.issues.last().expect("one more issue");
+    assert_eq!(
+        added.rule_id.as_deref(),
+        Some(RULE_EQUIPMENT_BASE_FAR_FROM_GEOMETRY)
+    );
+    assert!(added.message.contains("24.3 m"), "{}", added.message);
+
+    let classified = classify_with(&set, r(24381, 31010), &rules).expect("classifies");
+    let data = layout_classified(&set, &classified, "24381_31010").expect("lays out");
+    let view = equipment_view(&set, &classified).expect("view");
+    let offset = base_offset(&view).expect("offset");
+    assert!(
+        offset.distance_mm > 4900.0 && offset.distance_mm < 5000.0,
+        "{offset:?}"
+    );
+    assert!(
+        !data
+            .issues
+            .iter()
+            .any(|issue| issue.rule_id.as_deref() == Some(RULE_EQUIPMENT_BASE_FAR_FROM_GEOMETRY))
     );
 }

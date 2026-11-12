@@ -13,6 +13,9 @@
 //! - `civil_candidates`：基准点（ELCONN，否则原点）五条射线上的墙板（[`locate_candidates`]：搜 `DbSet` 里全部 DESI
 //!   库的 SPAMAP，墙在 7997、设备在 7999 也找得到）。
 //!
+//! 基准点离包围盒多远另算（[`base_offset`]）：远过 5 m 时统一入口在数据包里多一条 warning
+//! （`object::RULE_EQUIPMENT_BASE_FAR_FROM_GEOMETRY`），图元照 PML 不动。
+//!
 //! 错误：EQUI 本身不在所钉会话里 → [`EquipmentQueryError::NotFound`]；读库出错原样上抛；其余（包围盒、单个管口、单个
 //! 候选、读不动的 SPAMAP）降级成 `issues` 里的一句话，求解器逐条转成 `data.view_issue`。
 
@@ -119,6 +122,32 @@ pub fn query_equipment(
         view.issues.extend(found.issues);
     }
     Ok(view)
+}
+
+/// 设备标注的基准点离自己的几何多远（[`base_offset`]）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BaseOffset {
+    /// 基准点取的是第一个 ELCONN（否则是设备原点）。
+    pub from_elconn: bool,
+    /// 基准点到设备包围盒的距离（mm，盒内为 0）。
+    pub distance_mm: f64,
+}
+
+/// 基准点（PML markEqui L110：第一个 ELCONN 的位置，没有就取设备原点；求解器 `layout_equipment` 同一口径，只认有限
+/// 的坐标）到设备包围盒（`bbox`，EQUI 与全部后代在 SPAMAP 里的盒之并）的距离。基准点或包围盒缺一个给 `None`。
+pub fn base_offset(view: &EquipmentQueryResult) -> Option<BaseOffset> {
+    let finite = |point: [f64; 3]| Some(DVec3::from_array(point)).filter(|point| point.is_finite());
+    let elconn = view.elconn_pos.and_then(finite);
+    let base = elconn.or_else(|| view.origin.and_then(finite))?;
+    let bbox = view.bbox?;
+    let (min, max) = (DVec3::from_array(bbox.min), DVec3::from_array(bbox.max));
+    if !(min.is_finite() && max.is_finite()) {
+        return None;
+    }
+    Some(BaseOffset {
+        from_elconn: elconn.is_some(),
+        distance_mm: base.max(min).min(max).distance(base),
+    })
 }
 
 /// 三根轴各自归一；有一根退化就不给。
