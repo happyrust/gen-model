@@ -599,12 +599,21 @@ fn floor_38695_negatives_and_room_r301() {
         .find(|m| m.noun == "NRTO")
         .expect("NRTO");
     assert!(nrto.lines.len() > 12, "{}", nrto.lines.len());
-    // 房间 /1RX-RM03-R301：SBFR -VOLU 下两块 PANE，各给下表面——一块在 z = −20，一块在 z = 2705。
-    let room = view
+    // 房间 /1RX-RM03-R301：SBFR -VOLU 下两块 PANE，各给下表面——一块在 z = −20，一块在 z = 2705。第一个标注点在
+    // z = 2705，离这块板的板顶（80）超过 1000，不归这块板（决定 #3 选 B）；土建里归 17496/100202，房间号写在那块板上。
+    assert!(
+        !view
+            .rooms
+            .iter()
+            .any(|room| room.frmw_name == "/1RX-RM03-R301"),
+        "R301 belongs to another floor"
+    );
+    let owner = query(&set, r(17496, 100202), CivilMode::Civil);
+    let room = owner
         .rooms
         .iter()
         .find(|room| room.frmw_name == "/1RX-RM03-R301")
-        .expect("room R301 above the floor");
+        .expect("room R301 on the floor it belongs to");
     let mut levels: Vec<f64> = room.panes.iter().map(|face| face.vertices[0][2]).collect();
     levels.sort_by(f64::total_cmp);
     assert_eq!(levels.len(), 2);
@@ -612,7 +621,7 @@ fn floor_38695_negatives_and_room_r301() {
         (levels[0] + 20.0).abs() < 0.01 && (levels[1] - 2705.0).abs() < 0.01,
         "{levels:?}"
     );
-    let data = solve(&view, AnnotationType::Civil);
+    let data = solve(&owner, AnnotationType::Civil);
     assert_laid_out(&data);
     assert!(
         data.primitives.iter().any(|primitive| {
@@ -863,6 +872,41 @@ fn pfit_sleeves_hang_on_the_slab_face_not_on_their_pos() {
         }
     }
     assert!(largest_offset > 100.0, "{largest_offset}");
+}
+
+/// 房间号每个房间只归一块楼板（决定 #3 选 B，裁决 D-CIVIL-017，plant3d-web#125）：R212 原先四块建筑楼板都收进来，
+/// 现在只留在 24381/39088（板顶盖住它、板顶标高离房间最近）；土建楼板另算，同一个房间在土建里归 17496/99203。
+/// R101 同理：建筑归 24381/39796，土建归 17496/99813。与 solver2 按同一组板算的 `b4-6-assign` 一致。
+#[test]
+fn each_room_stays_on_the_one_floor_it_belongs_to() {
+    let Some(set) = sample_set() else {
+        return;
+    };
+    let has = |floor: RefNo, mode: CivilMode, room: &str| {
+        query(&set, floor, mode)
+            .rooms
+            .iter()
+            .any(|kept| kept.frmw_name == room)
+    };
+    let r212 = "/1RX-RM02-R212";
+    for (floor, owns) in [
+        (r(24381, 38695), false),
+        (r(24381, 39088), true),
+        (r(24381, 39170), false),
+        (r(24381, 39319), false),
+    ] {
+        assert_eq!(has(floor, CivilMode::Arch, r212), owns, "{floor}");
+    }
+    assert!(has(r(17496, 99203), CivilMode::Civil, r212));
+    assert!(!has(r(17496, 108516), CivilMode::Civil, r212));
+    let r101 = "/1RX-RM01-R101";
+    assert!(has(r(24381, 39796), CivilMode::Arch, r101));
+    assert!(has(r(17496, 99813), CivilMode::Civil, r101));
+    assert!(!has(r(17496, 100019), CivilMode::Civil, r101));
+    // 一块板都不盖住的房间归平面上最近的那块，候选只算同一个查询也收这个房间的板：R511 归 17496/79785、R221 归
+    // 17496/98660——近处还有不收它们的同类楼板，算进来就会被抢走。
+    assert!(has(r(17496, 79785), CivilMode::Civil, "/1RX-RM05-R511"));
+    assert!(has(r(17496, 98660), CivilMode::Civil, "/1RX-RM02-R221"));
 }
 
 #[test]

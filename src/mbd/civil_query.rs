@@ -59,6 +59,8 @@
 //!   `purpose` 交 `DOOR`（求解器只认它）。
 //! - 房间（`getrooms`）：楼板盒的顶面再抬 1000 mm，收属主是 SBFR 的 PANE，按所在 FRMW 归并；FRMW 名含 `-ARCH-` /
 //!   `-RM` / `-R-` 且名下有 SBFR 才算（`floorRoom` L45-52），FRMW 名下每块 PANE 给中心较低的那张面（`getdrawpoints`）。
+//!   每个房间只归一块楼板（决定 #3 选 B，裁决 D-CIVIL-017）：`rooms` 只留按求解器 `plant_mbd::civil::rooms` 归这块板
+//!   的（[`owned_rooms`]）。
 //!
 //! # 问题
 //!
@@ -80,6 +82,7 @@ use e3d_model::profile::{ProfileError, loop_extent, loop_profile, sjus_drop};
 use e3d_model::transform::{local_matrix, world_matrix};
 use e3d_model::{CataloguePoint, catalogue_point_set, model_catalogue_member};
 use glam::{DMat3, DMat4, DVec2, DVec3};
+use plant_mbd::civil::rooms::{FloorTop, assign_room, floor_top, room_marks};
 use plant_mbd::geom::{ProfileSegment, profile_from_vertices, regularize_vertices};
 use plant_mbd::{
     AnnotationType, CivilElement, CivilFace, CivilMember, CivilQueryResult, CivilRoom,
@@ -320,7 +323,8 @@ pub fn query_civil_with(
         match floor_volume(set, &subject, shape.as_ref()) {
             Some(volume) => {
                 view.walls = floor_walls(set, volume, mode, doors, &mut view.issues);
-                view.rooms = floor_rooms(set, volume, &mut view.issues);
+                let rooms = floor_rooms(set, volume, &mut view.issues);
+                view.rooms = owned_rooms(set, &view, volume, mode, rooms);
             }
             None => view.issues.push(format!(
                 "{label} 在 SPAMAP 里没有包围盒、面也读不出，附近的墙与房间没找"
@@ -1569,22 +1573,34 @@ fn doors_on(wall: &DbElement, doors: &DoorRule, issues: &mut Vec<String>) -> Vec
     members
 }
 
-/// 楼板附近的房间（见模块文档「楼板」）。
-fn floor_rooms(set: &Arc<DbSet>, volume: Aabb, issues: &mut Vec<String>) -> Vec<CivilRoom> {
-    let probe = Aabb::new(volume.min, volume.max + DVec3::Z * ROOM_RISE_MM);
+/// 楼板收房间的空间查询盒（`getrooms` L2093-2102）：楼板体积的顶面再抬 [`ROOM_RISE_MM`]。
+fn room_probe(volume: Aabb) -> Aabb {
+    Aabb::new(volume.min, volume.max + DVec3::Z * ROOM_RISE_MM)
+}
+
+/// 房间 PANE（属主是 SBFR）所在的房间 FRMW；别的 PANE 给 `None`。
+fn room_pane_of(pane: &DbElement) -> Result<Option<DbElement>, DbElementError> {
+    let Some(owner) = soft(pane.owner())?.flatten() else {
+        return Ok(None);
+    };
+    if soft(noun_of(&owner))?.as_deref() != Some("SBFR") {
+        return Ok(None);
+    }
+    host::ancestor_of_type(pane, "FRMW")
+}
+
+/// 楼板附近的房间与各自的 FRMW（见模块文档「楼板」）。
+fn floor_rooms(
+    set: &Arc<DbSet>,
+    volume: Aabb,
+    issues: &mut Vec<String>,
+) -> Vec<(DbElement, CivilRoom)> {
+    let probe = room_probe(volume);
     let mut frames = Vec::new();
     let mut seen = HashSet::new();
     for refno in spamap_hits(set, &probe, &["PANE"], issues) {
         let pane = set.element(refno);
-        let frame = (|| -> Result<Option<DbElement>, DbElementError> {
-            let Some(owner) = soft(pane.owner())?.flatten() else {
-                return Ok(None);
-            };
-            if soft(noun_of(&owner))?.as_deref() != Some("SBFR") {
-                return Ok(None);
-            }
-            host::ancestor_of_type(&pane, "FRMW")
-        })();
+        let frame = room_pane_of(&pane);
         match frame {
             Ok(Some(frame)) => {
                 if seen.insert(frame.refno()) {
@@ -1599,9 +1615,9 @@ fn floor_rooms(set: &Arc<DbSet>, volume: Aabb, issues: &mut Vec<String>) -> Vec<
         }
     }
     let mut rooms = Vec::new();
-    for frame in &frames {
-        match room_view(frame, issues) {
-            Ok(Some(room)) => rooms.push(room),
+    for frame in frames {
+        match room_view(&frame, issues) {
+            Ok(Some(room)) => rooms.push((frame, room)),
             Ok(None) => {}
             Err(error) => issues.push(format!(
                 "房间 {} 读不成，跳过：{error}",
@@ -1610,6 +1626,103 @@ fn floor_rooms(set: &Arc<DbSet>, volume: Aabb, issues: &mut Vec<String>) -> Vec<
         }
     }
     rooms
+}
+
+/// 房间归属（决定 #3 选 B，plant3d-web#125，裁决 D-CIVIL-017；规则在求解器 `plant_mbd::civil::rooms`）：弧形、L 形、
+/// 叠放的楼板，同一个房间会被几块板的空间查询同时收进来，各写一遍房间号。`floor` 收到的每个房间，候选楼板 = 与
+/// `floor` 同类（按判型规则，建筑、土建分开）、同一个查询（[`room_probe`]）也会收进这个房间的全部楼板，含 `floor`
+/// 自己；交 [`assign_room`]，只留归 `floor` 的。视图契约不变：别的板的房间不出现在 `rooms` 里，不留话。
+///
+/// 候选从房间 PANE 的 SPAMAP 盒反查（盒底放低 [`ROOM_RISE_MM`]，一次请求一趟），每块邻板要判型、读它自己的板面求
+/// [`floor_top`]（[`neighbour_floor`]）；读不成、没有板顶的不当候选（求解器同样不在它上面写房间号）。
+fn owned_rooms(
+    set: &Arc<DbSet>,
+    floor: &CivilQueryResult,
+    volume: Aabb,
+    mode: CivilMode,
+    rooms: Vec<(DbElement, CivilRoom)>,
+) -> Vec<CivilRoom> {
+    let rooms: Vec<(CivilRoom, Vec<Aabb>)> = rooms
+        .into_iter()
+        .map(|(frame, room)| {
+            let boxes = room_pane_boxes(set, &frame);
+            (room, boxes)
+        })
+        .collect();
+    let mut candidates: Vec<(Aabb, FloorTop)> = Vec::new();
+    if let Some(top) = floor_top(floor) {
+        candidates.push((room_probe(volume), top));
+    }
+    let reach = rooms
+        .iter()
+        .flat_map(|(_, boxes)| boxes.iter().copied())
+        .reduce(|a, b| a.union(&b));
+    if let Some(reach) = reach {
+        let reach = Aabb::new(reach.min - DVec3::Z * ROOM_RISE_MM, reach.max);
+        for refno in spamap_hits(set, &reach, &["FLOOR"], &mut Vec::new()) {
+            if wire_refno(refno) != floor.subject_refno
+                && let Some(neighbour) = neighbour_floor(set, refno, mode)
+            {
+                candidates.push(neighbour);
+            }
+        }
+    }
+    rooms
+        .into_iter()
+        .filter(|(room, boxes)| {
+            let Some(marks) = room_marks(room) else {
+                return false;
+            };
+            let tops: Vec<FloorTop> = candidates
+                .iter()
+                .filter(|(probe, _)| boxes.iter().any(|pane| pane.intersects(probe)))
+                .map(|(_, top)| top.clone())
+                .collect();
+            assign_room(&marks, &tops).is_some_and(|owner| owner.refno == floor.subject_refno)
+        })
+        .map(|(room, _)| room)
+        .collect()
+}
+
+/// 房间（FRMW）里会被楼板的房间查询收到的 PANE 的 SPAMAP 盒（[`room_pane_of`] 认的是这个房间的）；走到一半读不动的
+/// 只用已收到的，没有 SPAMAP 条目的不算（查询本来就收不到）。
+fn room_pane_boxes(set: &Arc<DbSet>, frame: &DbElement) -> Vec<Aabb> {
+    let mut panes = Vec::new();
+    let _ = descendants_of(frame, &["PANE"], &mut panes, 0);
+    panes
+        .iter()
+        .filter(|pane| {
+            room_pane_of(pane)
+                .is_ok_and(|room| room.is_some_and(|room| room.refno() == frame.refno()))
+        })
+        .filter_map(|pane| {
+            host::spamap_index(set, pane.db_no())
+                .ok()
+                .flatten()?
+                .get(pane.refno())
+        })
+        .collect()
+}
+
+/// 一块邻板：与 `mode` 同类（按判型规则 [`super::object::classify`]）时给它收房间的查询盒与板顶；不同类、读不成、
+/// 没有板顶给 `None`。
+fn neighbour_floor(set: &Arc<DbSet>, refno: RefNo, mode: CivilMode) -> Option<(Aabb, FloorTop)> {
+    let classified = super::object::classify(set, refno).ok()?;
+    if classified.kind != super::object::SubjectKind::Civil
+        || CivilMode::of(classified.annotation_type) != mode
+    {
+        return None;
+    }
+    let element = set.element(refno);
+    let (civil, shape) = element_view(&element, &mut Vec::new()).ok()?;
+    let volume = floor_volume(set, &element, shape.as_ref())?;
+    let view = CivilQueryResult {
+        subject_refno: wire_refno(refno),
+        subject_noun: "FLOOR".to_string(),
+        element: civil,
+        ..CivilQueryResult::default()
+    };
+    Some((room_probe(volume), floor_top(&view)?))
 }
 
 /// PML `floorRoom`：名字含 `-ARCH-` / `-RM` / `-R-`、名下有 SBFR 的 FRMW；名下全部 PANE 各给中心较低的那张面。
