@@ -47,10 +47,13 @@
 //!
 //! # 楼板：附近的墙与房间
 //!
-//! - 墙（PML `coll all (wall gwall stwall) within volume 楼板 5`）：楼板的 SPAMAP 盒（E3D 的 `volume`）各向外扩
+//! - 墙（PML `getonwallindices` L1823 `coll all (wall gwall stwall) with (not(matchwild(name of site,'/MDS*')))
+//!   within volume 楼板 5`）：楼板的 SPAMAP 盒（E3D 的 `volume`）各向外扩
 //!   5 mm，在 `DbSet` 登记的全部 DESI 库的 SPAMAP 里收 WALL / GWALL / STWALL（按库号、refno），再拿墙自己的几何
 //!   包围盒复测一遍（求解器 `getonwallindices` 的第一条判据就是它，曲墙的 SPAMAP 盒松得多）。没有 `SPRE` 的 STWALL
-//!   不收（E3D 里没有实体，[`stwall_without_solid`]）。墙在不在这块板上
+//!   不收（E3D 里没有实体，[`stwall_without_solid`]）。建筑楼板照 L1823 的 SITE 条件不收 SITE 名以 `/MDS` 开头、
+//!   没有 SITE 的墙（[`floor_wall_site_admits`]）；PML 的土建窗体走的也是这一句（`.draw` → `getwallsonfloor` L3266，
+//!   那里收墙的 L2942、L3204 两段都在 `$( … $)` 注释块里），宿主暂时只在建筑楼板上筛。墙在不在这块板上
 //!   （标高、墙底端点）由求解器判。建筑另给每面墙上的门：名下的 FITT 按 [`DoorRule`]（`DbOption.toml` 的
 //!   `[mbd_civil]`）判——AMS 的门没有 PURP = DOOR，缺省认 SPRE 所在 SPEC 为 `/DOOR-SPEC` 或名字合 `-M\d+`；判成门的
 //!   `purpose` 交 `DOOR`（求解器只认它）。
@@ -102,6 +105,8 @@ pub const ARCH_MEMBER_NOUNS: [&str; 1] = ["NXTR"];
 pub const FLOOR_WALL_NOUNS: [&str; 3] = ["WALL", "GWALL", "STWALL"];
 /// `within volume 楼板 5`（L1823）。
 pub const FLOOR_WALL_PAD_MM: f64 = 5.0;
+/// 建筑楼板收墙不收的 SITE 名前缀（L1823 `with (not(matchwild(name of site,'/MDS*')))`，标准件 / 模板站点）。
+pub const FLOOR_WALL_EXCLUDED_SITE_PREFIX: &str = "/MDS";
 /// 房间：楼板体积的顶面再抬这么高（`getrooms` L2093-2102）。
 pub const ROOM_RISE_MM: f64 = 1000.0;
 /// 房间 FRMW 名的关键字（`floorRoom` L45）。
@@ -1452,10 +1457,21 @@ fn floor_walls(
     let mut walls = Vec::new();
     for refno in spamap_hits(set, &probe, &FLOOR_WALL_NOUNS, issues) {
         let wall = set.element(refno);
+        // 建筑楼板：SITE 名以 `/MDS` 开头、或没有 SITE 的墙不收，也不留话（PML 在收集这一步就筛掉了）。
+        match floor_wall_site_passes(mode, &wall) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                issues.push(format!(
+                    "楼板旁的墙 {} 读不出所在 SITE，跳过：{error}",
+                    wire_refno(refno)
+                ));
+                continue;
+            }
+        }
         // 没有 `SPRE` 的 STWALL 在 E3D 里没有实体，不算板上的墙，也不留话（`stwall_without_solid`，与找墙同一条）。
-        // PML 的 `getDataOfCivil` 在它上面什么都不读就返回（L443-447）：建筑这边它过不了 L1823 的
-        // `name of site` 过滤（AMS 的三面在模板世界里，没有 SITE）；土建这边 L2948-2963 拿着空的 `lines` / `arcs`
-        // 往下走会报错。两边都不会拿它出尺寸。
+        // PML 的 `getDataOfCivil` 在它上面什么都不读就返回（L443-447），`getonwallindices` 只收读出了 `lines` 的墙
+        // （L1846），不会拿它出尺寸。
         if stwall_without_solid(&wall) {
             continue;
         }
@@ -1497,6 +1513,36 @@ fn floor_walls(
         });
     }
     walls
+}
+
+/// 墙所在 SITE 在 PML `name of site` 里的名字：没有 SITE 是 `None`（PML 取不到）；SITE 没存名时是 E3D 给无名元素
+/// 显示的 `=w0/w1`。
+pub fn floor_wall_site(wall: &DbElement) -> Result<Option<String>, DbElementError> {
+    let Some(site) = host::ancestor_of_type(wall, "SITE")? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        soft(site.stored_name())?
+            .flatten()
+            .unwrap_or_else(|| equals_refno(site.refno())),
+    ))
+}
+
+/// PML 建筑楼板收板旁的墙时的 SITE 条件（`getonwallindices` L1823 `with (not(matchwild(name of site,'/MDS*')))`）：
+/// SITE 名以 [`FLOOR_WALL_EXCLUDED_SITE_PREFIX`] 开头的（标准件 / 模板站点）不收；没有 SITE 的（模板世界里的墙）
+/// `name of site` 取不到，按读代码推断同样不收（`site` 为 `None`）。大小写原样比（求解器 `kd_points::matchwild` 同一
+/// 口径）。
+pub fn floor_wall_site_admits(site: Option<&str>) -> bool {
+    site.is_some_and(|name| !name.starts_with(FLOOR_WALL_EXCLUDED_SITE_PREFIX))
+}
+
+/// 楼板旁的墙过不过 SITE 条件：建筑楼板按 [`floor_wall_site_admits`] 判这面墙的 [`floor_wall_site`]；土建楼板宿主
+/// 暂时不筛，一律过（见模块文档「楼板」）。
+pub fn floor_wall_site_passes(mode: CivilMode, wall: &DbElement) -> Result<bool, DbElementError> {
+    if mode != CivilMode::Arch {
+        return Ok(true);
+    }
+    Ok(floor_wall_site_admits(floor_wall_site(wall)?.as_deref()))
 }
 
 /// 墙名下（任意深度）按门规则判成门的 FITT（建筑 `drawarchdoor`）。
