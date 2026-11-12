@@ -1259,6 +1259,28 @@ pub fn stwall_without_solid(element: &DbElement) -> bool {
         && matches!(section_catalogue(element), Ok(SectionChain::NoSpre))
 }
 
+/// 没有 `SPRE` 的 STWALL 或 WALL：墙身是 `SPRE` 的目录截面沿轴线 / SPINE 扫出来的，没有就没有实体。这样的墙作为土建
+/// 归属对象时不标（`object::layout_classified`）：PML 土建窗体在 STWALL 上读不出 `prop thk` 就返回（`getDataOfCivil`
+/// L443-447），在 WALL 上 `prop thk` 不带 handle、直接报错（L527），都不出图（读代码推断）。找墙与楼板旁的墙仍只按
+/// [`stwall_without_solid`] 挡 STWALL。
+///
+/// AMS 的 MDB 里只有模板世界的三面 STWALL（15201/379-381）没有 `SPRE`，62 堵 WALL 都有（2026-11-12 全库核对）。
+/// 读不出类型或截面链按「不是」，交给后面的读取器照旧留话。
+pub fn wall_without_solid(element: &DbElement) -> bool {
+    let Ok(Some(noun)) = soft(noun_of(element)) else {
+        return false;
+    };
+    lacks_solid(&noun, || {
+        matches!(section_catalogue(element), Ok(SectionChain::NoSpre))
+    })
+}
+
+/// [`wall_without_solid`] 的判据：类型（[`noun_of`] 的写法）是 STWALL / WALL，且截面链是「没有 `SPRE`」（只对这两类
+/// 才去读截面链）。
+pub fn lacks_solid(noun: &str, no_spre: impl FnOnce() -> bool) -> bool {
+    matches!(noun, "STWALL" | "WALL") && no_spre()
+}
+
 /// 沿基准点 `base`（世界 mm）的五条射线收找墙候选，见模块文档「收候选」。只有读库出错才 `Err`。
 pub fn locate_candidates(
     set: &Arc<DbSet>,

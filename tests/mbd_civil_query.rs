@@ -16,12 +16,12 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use aios_database::mbd::civil_faces::{
-    SectionBox, civil_candidate, civil_candidates_of, civil_shape_of, main_piece,
-    sloped_wall_faces, straight_wall_faces, wall_pieces,
+    SectionBox, civil_candidate, civil_candidates_of, civil_shape_of, lacks_solid, main_piece,
+    sloped_wall_faces, straight_wall_faces, wall_pieces, wall_without_solid,
 };
 use aios_database::mbd::civil_query::{CivilMode, DoorRule, abakt_names, query_civil_with};
 use aios_database::mbd::host;
-use aios_database::mbd::object::MbdTypeRules;
+use aios_database::mbd::object::{MbdTypeRules, RULE_CIVIL_WALL_WITHOUT_SOLID};
 use aios_database::mbd::{SOURCE_TO_DESIGN_MM_TO_M, classify_with, layout_classified};
 use aios_database::options::MbdCivilConfig;
 use e3d_io::db_element::DbSet;
@@ -30,7 +30,7 @@ use e3d_model::section::{SectionCutPlane, SectionCuts, SpinePath, SpineSegment};
 use glam::{DMat4, DVec3};
 use plant_mbd::{
     AnnotationType, CivilElement, CivilFace, CivilMember, CivilQueryResult, InMemoryMbdSource,
-    MbdV2PipeData, ObjectLayoutRequest, layout_object,
+    IssueSeverity, MbdV2PipeData, ObjectLayoutRequest, layout_object,
 };
 
 // ---- 不开库 --------------------------------------------------------------------------------------
@@ -1012,4 +1012,95 @@ fn floor_walls_leave_out_stwalls_without_a_section() {
         })
         .count();
     assert_eq!(on_template, 0, "no primitive refers to a template wall");
+}
+
+/// 没有截面的墙的判据：STWALL / WALL 且截面链是「没有 `SPRE`」；别的墙板类型不看截面链。AMS 里没有缺截面的 WALL，
+/// 这一支只有这里守着。
+#[test]
+fn only_stwalls_and_walls_without_spre_lack_a_solid() {
+    assert!(lacks_solid("STWALL", || true));
+    assert!(lacks_solid("WALL", || true));
+    assert!(!lacks_solid("STWALL", || false));
+    assert!(!lacks_solid("WALL", || false));
+    for noun in ["GWALL", "FLOOR", "SCTN"] {
+        assert!(
+            !lacks_solid(noun, || panic!("{noun}: section chain is not read")),
+            "{noun}"
+        );
+    }
+}
+
+/// 1112 加上 AvevaCatalogue 的设计库 acp7009（模板世界 TPWL 下有三面没有 `SPRE` 的 STWALL 15201/379-381）。
+fn set_with_template_world() -> Option<Arc<DbSet>> {
+    use e3d_io::db_element::{DbFilePin, template_file_for};
+    use std::path::Path;
+
+    let set = mbd_db::open_with_uda(&["ams1112_0001"])?;
+    let template_db = Path::new(mbd_db::ACP000).join("acp7009_0001");
+    if !template_db.is_file() {
+        eprintln!("SKIP: {template_db:?} not present");
+        return None;
+    }
+    set.add_db(DbFilePin {
+        file: template_db,
+        template: template_file_for(&mbd_db::template_dir(), "DESI").expect("DESI template"),
+        db_type: Some("DESI".to_string()),
+        sesno: None,
+    })
+    .expect("pin acp7009");
+    Some(set)
+}
+
+/// 没有截面的 STWALL 被直接打开：照 PML 不标，回空包与一条 Info，不再按 DESP 矩形凭空标一堵墙（2026-11-12 之前
+/// 15201/379 出 35 个图元：厚度、标高、局部坐标系）。有截面的 STWALL 与 WALL 照常出图。
+#[test]
+fn a_wall_without_a_section_opened_directly_is_an_empty_package() {
+    let Some(set) = set_with_template_world() else {
+        return;
+    };
+    let rules = MbdTypeRules::defaults();
+    for word1 in [379, 380, 381] {
+        let wall = set.element(r(15201, word1));
+        assert!(wall_without_solid(&wall), "15201/{word1}");
+        let classified = classify_with(&set, r(15201, word1), &rules).expect("classifies");
+        // 模板世界里没有 SITE：缺省表里不带 SITE 关键字的土建规则收下它。
+        assert_eq!(classified.annotation_type, AnnotationType::Civil);
+        let input = format!("15201_{word1}");
+        let data = layout_classified(&set, &classified, &input).expect("lays out");
+        assert!(
+            data.primitives.is_empty(),
+            "{input}: {:?}",
+            primitive_counts(&data)
+        );
+        assert_eq!(data.issues.len(), 1, "{input}: {:?}", rule_counts(&data));
+        let issue = &data.issues[0];
+        assert_eq!(
+            issue.rule_id.as_deref(),
+            Some(RULE_CIVIL_WALL_WITHOUT_SOLID)
+        );
+        assert_eq!(issue.severity, IssueSeverity::Info);
+        assert!(issue.message.contains("没有截面"), "{}", issue.message);
+        assert_eq!(issue.refno.as_deref(), Some(input.as_str()));
+        assert_eq!(data.annotation_type, Some(AnnotationType::Civil));
+        let subject = data.subject.as_ref().expect("subject");
+        assert_eq!(
+            (subject.refno.as_str(), subject.noun.as_str()),
+            (input.as_str(), "STWALL")
+        );
+        assert_eq!(data.branch_refno, input);
+        assert_eq!(data.meta.layout_mode.as_deref(), Some("civil"));
+        assert_eq!(data.meta.coverage.as_deref(), Some(&[][..]));
+        assert_eq!(data.meta.source_to_design, Some(SOURCE_TO_DESIGN_MM_TO_M));
+        assert!(data.meta.source_version.is_some());
+    }
+
+    // 有截面的 STWALL、WALL 不受影响。
+    for (refno, noun) in [(r(17496, 106424), "STWALL"), (r(17496, 106207), "WALL")] {
+        assert!(!wall_without_solid(&set.element(refno)), "{refno}");
+        let classified = classify_with(&set, refno, &rules).expect("classifies");
+        assert_eq!(classified.subject_noun, noun);
+        let data = layout_classified(&set, &classified, &refno.to_string()).expect("lays out");
+        assert_laid_out(&data);
+        assert!(!has_rule(&data, RULE_CIVIL_WALL_WITHOUT_SOLID), "{refno}");
+    }
 }
