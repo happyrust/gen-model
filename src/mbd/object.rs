@@ -52,7 +52,8 @@
 //! [`layout_pipe`]，不判型、按 EM4 出图。设备两类读真视图（[`equipment_view`]：
 //! [`super::equipment_query::query_equipment`] + 判型说明）进 `layout_object`，土建 / 建筑同样（[`civil_view`]：
 //! [`super::civil_query::query_civil_with`]，按标注类型取土建或建筑的数），支架三类同样（[`support_view`]：
-//! [`super::support_query::query_support`]）。只有归属的占位视图（[`stub_source`]）只留给要「只看归属」的调用方。
+//! [`super::support_query::query_support`]；EM4 支架按 HANG 的 HREF 补取管道附件时宿主另补一条 info，点名认了哪几个，
+//! [`support_pipe_atta_by_href_issue`]）。只有归属的占位视图（[`stub_source`]）只留给要「只看归属」的调用方。
 //! `meta.source_version`：管道取 BRAN 的读取版本（所在库与读过的各库，与 `layout_pipe` 同一口径），其余类型取
 //! 归属对象所在的库。
 //!
@@ -82,7 +83,8 @@ use super::civil_query::{CivilMode, CivilQueryError, DoorRule, query_civil_with}
 use super::equipment_query::{EquipmentQueryError, base_offset, query_equipment};
 use super::host::{self, ChainLink, HostError, noun_of, soft};
 use super::support_query::{
-    SupportQueryError, empty_package_note, name_index, named_exactly, query_support,
+    SupportQueryError, empty_package_note, href_fallback_note, name_index, named_exactly,
+    query_support,
 };
 use super::{
     BranchQueryError, SOURCE_TO_DESIGN_MM_TO_M, branch_query_for_layout, pipe_source_version,
@@ -1098,6 +1100,12 @@ pub fn layout_classified(
     }
     data.issues.extend(far_base);
     data.meta.source_version = Some(host::source_version(set, classified.subject_refno.dbno())?);
+    if let Some(view) = source.supports.first() {
+        data.issues.extend(support_pipe_atta_by_href_issue(
+            classified.annotation_type,
+            view,
+        ));
+    }
     Ok(data)
 }
 
@@ -1254,6 +1262,34 @@ pub fn support_view(
     classified: &Classified,
 ) -> Result<SupportQueryResult, ObjectQueryError> {
     Ok(query_support(set, classified)?)
+}
+
+/// EM4 支架的管道附件按 HANG 的 HREF 补取时宿主补的说明（Info）的规则号（[`support_pipe_atta_by_href_issue`]）。
+pub const RULE_SUPPORT_PIPE_ATTA_BY_HREF: &str = "adapter.support_pipe_atta_by_href";
+
+/// EM4 支架按名字一个管道附件都没取到、改按 HANG 的 `HREF` 补取了（`support_query` 模块文档「管道附件」）时补一条
+/// Info，点名认了哪几个（[`href_fallback_note`]）；别的支架、别的类型给 `None`。这是对 PML 的放宽：PML 只认名字
+/// （`suiSupport.addattatopartobjects`，`suiSupport.pmlobj:3712-3713`），在没有管道附件的支架上出错停画（读代码推断），
+/// 补取之后管道信息、中心标识与找墙照常出。
+///
+/// AMS 的 2207 个 EM4 支架里补取的 59 个（118 个可标注候选），HREF 所指的 ATTA 都读得到 SPREF、都在 BRAN 下（51 个
+/// 认 1 个、5 个认 2 个、2 个认 4 个、1 个认 5 个）；133 个无名支架的 HANG 都没有指着 ATTA（2026-11-12 核对）。
+pub fn support_pipe_atta_by_href_issue(
+    annotation_type: AnnotationType,
+    view: &SupportQueryResult,
+) -> Option<MbdV2Issue> {
+    let message = href_fallback_note(annotation_type, view)?;
+    let subject = view.subject_refno.clone();
+    Some(MbdV2Issue {
+        id: format!("{subject}:{RULE_SUPPORT_PIPE_ATTA_BY_HREF}:0"),
+        severity: IssueSeverity::Info,
+        category: IssueCategory::Data,
+        message,
+        refno: Some(subject),
+        isoline_idx: None,
+        object_refno: None,
+        rule_id: Some(RULE_SUPPORT_PIPE_ATTA_BY_HREF.to_string()),
+    })
 }
 
 /// 归属对象的占位视图：只有 refno / noun / NAME，判型的 `notes` 进 `issues`。设备、土建、支架都已走真视图
