@@ -59,6 +59,8 @@
 //! 没有东西可标不是错误：空支管（库里没有成员）视图照给，求解器答零图元 + `data.empty_branch`
 //! （[`super::branch_query_for_layout`]）；支架整包没有图元、求解器又没说为什么空时宿主补一条清点子树的说明
 //! （[`support_empty_package_issue`]）。
+//!
+//! 没有截面的 STWALL / WALL 作为土建归属对象时不交求解器，回空包和一条说明（[`RULE_CIVIL_WALL_WITHOUT_SOLID`]）。
 
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
@@ -68,11 +70,12 @@ use e3d_io::refno::RefNo;
 use e3d_model::category::{RouteDiscipline, route_discipline};
 use e3d_model::udet::UdetCatalog;
 use plant_mbd::{
-    AnnotationType, CivilQueryResult, EquipmentQueryResult, InMemoryMbdSource, IssueCategory,
-    IssueSeverity, MbdV2Issue, MbdV2PipeData, MbdV2Subject, ObjectLayoutRequest,
-    SupportQueryResult, layout_object,
+    AnnotationType, CivilQueryResult, EquipmentQueryResult, GeometrySpace, InMemoryMbdSource,
+    IssueCategory, IssueSeverity, MbdV2Issue, MbdV2Meta, MbdV2PipeData, MbdV2Subject,
+    ObjectLayoutRequest, SupportQueryResult, layout_object,
 };
 
+use super::civil_faces::wall_without_solid;
 use super::civil_query::{CivilMode, CivilQueryError, DoorRule, query_civil_with};
 use super::equipment_query::{EquipmentQueryError, query_equipment};
 use super::host::{self, ChainLink, HostError, noun_of, soft};
@@ -1049,6 +1052,11 @@ pub fn layout_classified(
         data.meta.source_version = Some(pipe_source_version(queried.source_version));
         return Ok(data);
     }
+    if classified.annotation_type == AnnotationType::Civil
+        && wall_without_solid(&set.element(classified.subject_refno))
+    {
+        return wall_without_solid_package(set, classified, input_refno);
+    }
     // 支架整包没有图元时要补的那句清点，趁视图还在手里先写好。
     let mut support_inventory = None;
     let source = match classified.kind {
@@ -1122,6 +1130,49 @@ pub fn support_empty_package_issue(data: &MbdV2PipeData, inventory: String) -> O
         object_refno: None,
         rule_id: Some(RULE_SUPPORT_EMPTY_PACKAGE.to_string()),
     })
+}
+
+/// 没有截面的墙（[`wall_without_solid`]）作为土建归属对象时宿主回的空包里那条 Info 的规则号。
+pub const RULE_CIVIL_WALL_WITHOUT_SOLID: &str = "adapter.civil_wall_without_solid";
+
+/// 没有截面（`SPRE` 没设）的 STWALL / WALL 作为土建归属对象（[`wall_without_solid`]）：不交求解器，回一个空包——信封
+/// 与求解器的非管道包同样写（`annotation_type`、`subject`、`meta.layout_mode` = 标注类型、`meta.coverage` 声明了但
+/// 是空的），带一条 Info 说明为什么不标。
+///
+/// 交给求解器的话，墙面是 [`super::civil_faces::civil_shape_of`] 在这种墙上退回的 DESP 矩形，会按一堵凭空的墙标出
+/// 厚度、标高与局部坐标系（AMS 的模板墙 15201/379 原先出 35 个图元）；PML 土建窗体在这种墙上什么都不画。建筑窗体本来
+/// 就不标墙（求解器答空包 + `civil.arch_floor_only`），不走这里。
+fn wall_without_solid_package(
+    set: &Arc<DbSet>,
+    classified: &Classified,
+    input_refno: &str,
+) -> Result<MbdV2PipeData, ObjectQueryError> {
+    let subject = classified.subject_wire_refno();
+    let mut data = MbdV2PipeData::empty(input_refno, subject.clone());
+    data.annotation_type = Some(classified.annotation_type);
+    data.subject = Some(classified.subject());
+    data.meta = MbdV2Meta {
+        geometry_space: GeometrySpace::SourceMm,
+        source_to_design: Some(SOURCE_TO_DESIGN_MM_TO_M),
+        layout_mode: Some(classified.annotation_type.wire_name().to_string()),
+        coverage: Some(Vec::new()),
+        ..MbdV2Meta::default()
+    };
+    data.issues.push(MbdV2Issue {
+        id: format!("{subject}:{RULE_CIVIL_WALL_WITHOUT_SOLID}:0"),
+        severity: IssueSeverity::Info,
+        category: IssueCategory::Data,
+        message: format!(
+            "{} {subject} 没有截面（SPRE 没设）：在 E3D 里没有实体，不标——PML 土建窗体在这种墙上读不出厚度，不出图",
+            classified.subject_noun
+        ),
+        refno: Some(subject.clone()),
+        isoline_idx: None,
+        object_refno: None,
+        rule_id: Some(RULE_CIVIL_WALL_WITHOUT_SOLID.to_string()),
+    });
+    data.meta.source_version = Some(host::source_version(set, classified.subject_refno.dbno())?);
+    Ok(data)
 }
 
 /// 设备的真视图：[`query_equipment`] 读归属 EQUI，判型的 `notes` 排在读取器的问题之前（统一端点与
