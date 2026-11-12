@@ -904,7 +904,7 @@ fn arch_floor_carries_the_doors_of_its_walls() {
     );
 }
 
-/// 建筑楼板收板旁的墙的 SITE 条件（PML `getonwallindices` L1823 `not(matchwild(name of site,'/MDS*'))`）：标准件 /
+/// 楼板收板旁的墙的 SITE 条件（PML `getonwallindices` L1823 `not(matchwild(name of site,'/MDS*'))`）：标准件 /
 /// 模板站点（名字以 `/MDS` 开头）的墙不收，没有 SITE 的墙不收；没存名的 SITE（`=w0/w1`）与别的站点照收。
 #[test]
 fn the_floor_wall_site_condition_follows_pml() {
@@ -919,9 +919,10 @@ fn the_floor_wall_site_condition_follows_pml() {
 
 /// 判据用的 SITE 名在真库上：模板世界里的墙（acp7009 的 15201/379，属主链上没有 SITE）取不到；`/MDS/TEMPLATES` 站点
 /// 下的元素（7329 的 STRU 23713/2345——AMS 的 `/MDS…` 站点下一块墙板都没有，拿同一站点的别的元素核对）取到站点名，
-/// 两者在建筑楼板上都判「不收」，土建楼板宿主暂时不筛。建筑楼板 24381/38695 旁的 62 面墙都在设计站点里，照旧全收。
+/// 两者在建筑与土建楼板上都判「不收」（PML 两个窗体收板旁的墙是同一句）。建筑楼板 24381/38695 旁的 62 面墙都在设计站点里，
+/// 照旧全收。
 #[test]
-fn arch_floor_walls_leave_out_mds_and_siteless_walls() {
+fn floor_walls_leave_out_mds_and_siteless_walls() {
     use e3d_io::db_element::{DbFilePin, template_file_for};
     use std::path::Path;
 
@@ -930,9 +931,12 @@ fn arch_floor_walls_leave_out_mds_and_siteless_walls() {
         let site = floor_wall_site(&mds).expect("reads");
         assert_eq!(site.as_deref(), Some("/MDS/TEMPLATES"));
         assert!(!floor_wall_site_admits(site.as_deref()));
-        assert!(!floor_wall_site_passes(CivilMode::Arch, &mds).expect("reads"));
-        // 土建楼板宿主暂时不筛。
-        assert!(floor_wall_site_passes(CivilMode::Civil, &mds).expect("reads"));
+        for mode in [CivilMode::Arch, CivilMode::Civil] {
+            assert!(
+                !floor_wall_site_passes(mode, &mds).expect("reads"),
+                "{mode:?}"
+            );
+        }
     }
     if let Some(set) = mbd_db::open_with_uda(&["ams1112_0001"]) {
         let template_db = Path::new(mbd_db::ACP000).join("acp7009_0001");
@@ -949,12 +953,19 @@ fn arch_floor_walls_leave_out_mds_and_siteless_walls() {
             let site = floor_wall_site(&template).expect("reads");
             assert_eq!(site, None);
             assert!(!floor_wall_site_admits(site.as_deref()));
-            assert!(!floor_wall_site_passes(CivilMode::Arch, &template).expect("reads"));
-            assert!(floor_wall_site_passes(CivilMode::Civil, &template).expect("reads"));
             let designed = set.element(r(17496, 106424));
             let site = floor_wall_site(&designed).expect("reads");
             assert_eq!(site.as_deref(), Some("/1RS-CIVI"));
-            assert!(floor_wall_site_passes(CivilMode::Arch, &designed).expect("reads"));
+            for mode in [CivilMode::Arch, CivilMode::Civil] {
+                assert!(
+                    !floor_wall_site_passes(mode, &template).expect("reads"),
+                    "{mode:?}"
+                );
+                assert!(
+                    floor_wall_site_passes(mode, &designed).expect("reads"),
+                    "{mode:?}"
+                );
+            }
         }
     }
 
