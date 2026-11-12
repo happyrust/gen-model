@@ -21,7 +21,8 @@ use aios_database::mbd::civil_faces::{
 use aios_database::mbd::equipment_query::{base_offset, query_equipment};
 use aios_database::mbd::host::{self, Aabb};
 use aios_database::mbd::object::{
-    MbdTypeRules, RULE_EQUIPMENT_BASE_FAR_FROM_GEOMETRY, equipment_base_far_issue,
+    MbdTypeRules, RULE_EQUIPMENT_BASE_FAR_FROM_GEOMETRY, RULE_SOLVER_EQUIPMENT_BASE_FAR,
+    equipment_base_far_issue, equipment_base_far_unsaid,
 };
 use aios_database::mbd::{
     EquipmentQueryError, SOURCE_TO_DESIGN_MM_TO_M, classify_with, equipment_view, layout_classified,
@@ -32,8 +33,8 @@ use e3d_model::discretise::FilletVertex;
 use e3d_model::section::{SectionCutPlane, SectionCuts};
 use glam::{DMat4, DVec3};
 use plant_mbd::{
-    AnnotationType, CivilCandidate, EquipmentQueryResult, InMemoryMbdSource, IssueSeverity,
-    ObjectLayoutRequest, SourceBox, layout_object,
+    AnnotationType, CivilCandidate, EquipmentQueryResult, InMemoryMbdSource, IssueCategory,
+    IssueSeverity, MbdV2Issue, MbdV2PipeData, ObjectLayoutRequest, SourceBox, layout_object,
 };
 
 fn v(x: f64, y: f64, z: f64) -> DVec3 {
@@ -984,7 +985,7 @@ fn placed(
     }
 }
 
-/// 基准点（第一个 ELCONN，否则原点）离包围盒超过 5 m 才点名，写明距离（0.1 m）与基准点取的是什么；盒内、刚好 5 m、
+/// 基准点（第一个 ELCONN，否则原点）离包围盒超过 1 m 才点名，写明距离（0.1 m）与基准点取的是什么；盒内、刚好 1 m、
 /// 缺基准点或包围盒都不点名。
 #[test]
 fn a_base_point_far_from_the_equipment_box_is_called_out() {
@@ -1006,20 +1007,21 @@ fn a_base_point_far_from_the_equipment_box_is_called_out() {
         issue.message
     );
 
-    // 阈值：刚好 5 m 不点名，过了就点名。
-    assert!(equipment_base_far_issue(&placed([0.0; 3], None, [5000.0, 0.0, 0.0], 10.0)).is_none());
-    let just_over = placed([0.0; 3], None, [5000.2, 0.0, 0.0], 10.0);
+    // 阈值：刚好 1 m 不点名，过了就点名；4.95 m（AMS 1–5 m 里最远的那台）也点名。
+    assert!(equipment_base_far_issue(&placed([0.0; 3], None, [1000.0, 0.0, 0.0], 10.0)).is_none());
+    let just_over = placed([0.0; 3], None, [1000.2, 0.0, 0.0], 10.0);
     assert!(
         equipment_base_far_issue(&just_over)
-            .expect("past 5 m")
+            .expect("past 1 m")
             .message
-            .contains("5.0 m")
+            .contains("1.0 m")
     );
-    // 基准点在盒里、或只离 4.95 m（AMS 1–5 m 里最远的那台）都不点名。
+    assert!(equipment_base_far_issue(&placed([0.0; 3], None, [4950.0, 0.0, 0.0], 10.0)).is_some());
+    // 基准点在盒里、或只离 0.5 m，不点名。
     assert!(
         equipment_base_far_issue(&placed([0.0; 3], None, [-10.0, -10.0, -10.0], 20.0)).is_none()
     );
-    assert!(equipment_base_far_issue(&placed([0.0; 3], None, [4950.0, 0.0, 0.0], 10.0)).is_none());
+    assert!(equipment_base_far_issue(&placed([0.0; 3], None, [500.0, 0.0, 0.0], 10.0)).is_none());
 
     // 有 ELCONN 就从它量：原点离盒很远而 ELCONN 在盒边上，不点名；反过来点名并写明是 ELCONN。
     let near_elconn = placed(
@@ -1055,8 +1057,34 @@ fn a_base_point_far_from_the_equipment_box_is_called_out() {
     assert!(base_offset(&no_base).is_none() && equipment_base_far_issue(&no_base).is_none());
 }
 
+/// 新版求解器（plant-mbd `495aecd` 起）自己点了名（`equipment.base_far_from_geometry`）时宿主那条不补，一台设备只留
+/// 一条；旧版求解器不说时照补，别的诊断不算点名。
+#[test]
+fn the_solver_s_own_far_base_warning_replaces_the_host_one() {
+    let host = equipment_base_far_issue(&placed([0.0; 3], None, [9719.8, 11944.3, 18745.1], 100.0));
+    assert!(host.is_some());
+    let note = |rule: &str| MbdV2Issue {
+        id: format!("1_1:{rule}:0"),
+        severity: IssueSeverity::Warning,
+        category: IssueCategory::Data,
+        message: "far".to_string(),
+        refno: Some("1_1".to_string()),
+        isoline_idx: None,
+        object_refno: None,
+        rule_id: Some(rule.to_string()),
+    };
+    let mut said = MbdV2PipeData::empty("1_1", "1_1");
+    said.issues.push(note(RULE_SOLVER_EQUIPMENT_BASE_FAR));
+    assert_eq!(equipment_base_far_unsaid(&said, host.clone()), None);
+    let mut other = MbdV2PipeData::empty("1_1", "1_1");
+    other.issues.push(note("equipment.elconn_missing"));
+    assert_eq!(equipment_base_far_unsaid(&other, host.clone()), host);
+    assert_eq!(equipment_base_far_unsaid(&other, None), None);
+}
+
 /// 真库：复制进来、没摆位的设备 24381/103159（原点在世界原点，几何在 24 m 外）。统一入口出的包与直接交求解器的
-/// 逐字段相同，只在最后多这一条 warning；4.95 m 的 24381/31010 不点名。
+/// 逐字段相同；求解器自己点了名（`495aecd` 起）就只有它那一条，旧版求解器不说时最后多宿主这一条。4.95 m 的
+/// 24381/31010 也过了 1 m，同样恰好一条。两版求解器都要跑。
 #[test]
 fn ams_copied_equipment_far_from_its_origin_is_called_out() {
     let Some(set) = sample_set() else {
@@ -1084,14 +1112,21 @@ fn ams_copied_equipment_far_from_its_origin_is_called_out() {
     )
     .expect("layout");
     assert_eq!(data.primitives, solved.primitives);
-    assert_eq!(data.issues.len(), solved.issues.len() + 1);
-    assert_eq!(data.issues[..solved.issues.len()], solved.issues[..]);
-    let added = data.issues.last().expect("one more issue");
-    assert_eq!(
-        added.rule_id.as_deref(),
-        Some(RULE_EQUIPMENT_BASE_FAR_FROM_GEOMETRY)
-    );
-    assert!(added.message.contains("24.3 m"), "{}", added.message);
+    if far_base_notes(&solved) == 1 {
+        eprintln!("solver calls the far base out itself; the host adds nothing");
+        assert_eq!(data.issues, solved.issues);
+    } else {
+        eprintln!("solver says nothing; the host warning is the one note");
+        assert_eq!(data.issues.len(), solved.issues.len() + 1);
+        assert_eq!(data.issues[..solved.issues.len()], solved.issues[..]);
+        let added = data.issues.last().expect("one more issue");
+        assert_eq!(
+            added.rule_id.as_deref(),
+            Some(RULE_EQUIPMENT_BASE_FAR_FROM_GEOMETRY)
+        );
+        assert!(added.message.contains("24.3 m"), "{}", added.message);
+    }
+    assert_eq!(far_base_notes(&data), 1);
 
     let classified = classify_with(&set, r(24381, 31010), &rules).expect("classifies");
     let data = layout_classified(&set, &classified, "24381_31010").expect("lays out");
@@ -1101,10 +1136,18 @@ fn ams_copied_equipment_far_from_its_origin_is_called_out() {
         offset.distance_mm > 4900.0 && offset.distance_mm < 5000.0,
         "{offset:?}"
     );
-    assert!(
-        !data
-            .issues
-            .iter()
-            .any(|issue| issue.rule_id.as_deref() == Some(RULE_EQUIPMENT_BASE_FAR_FROM_GEOMETRY))
-    );
+    assert_eq!(far_base_notes(&data), 1, "{:?}", data.issues);
+}
+
+/// 数据包里「基准点离设备太远」的条数（求解器的与宿主的合计）。
+fn far_base_notes(data: &MbdV2PipeData) -> usize {
+    data.issues
+        .iter()
+        .filter(|issue| {
+            matches!(
+                issue.rule_id.as_deref(),
+                Some(RULE_EQUIPMENT_BASE_FAR_FROM_GEOMETRY | RULE_SOLVER_EQUIPMENT_BASE_FAR)
+            )
+        })
+        .count()
 }

@@ -13,8 +13,8 @@
 //! - `civil_candidates`：基准点（ELCONN，否则原点）五条射线上的墙板（[`locate_candidates`]：搜 `DbSet` 里全部 DESI
 //!   库的 SPAMAP，墙在 7997、设备在 7999 也找得到）。
 //!
-//! 基准点离包围盒多远另算（[`base_offset`]）：远过 5 m 时统一入口在数据包里多一条 warning
-//! （`object::RULE_EQUIPMENT_BASE_FAR_FROM_GEOMETRY`），图元照 PML 不动。
+//! 基准点离包围盒多远另算（[`base_offset`]）：远过 1 m 时新版求解器不画定位类图元、自己点名，旧版求解器不说时统一
+//! 入口在数据包里补一条 warning（`object::RULE_EQUIPMENT_BASE_FAR_FROM_GEOMETRY`）。
 //!
 //! 错误：EQUI 本身不在所钉会话里 → [`EquipmentQueryError::NotFound`]；读库出错原样上抛；其余（包围盒、单个管口、单个
 //! 候选、读不动的 SPAMAP）降级成 `issues` 里的一句话，求解器逐条转成 `data.view_issue`。
