@@ -327,6 +327,33 @@ fn the_inventory_is_not_repeated_after_the_solver_reported_no_parts() {
     assert!(support_empty_package_issue(&data, "清点".to_string()).is_none());
 }
 
+/// 新版求解器（plant-mbd `d31a989` 起）对空包自己说明了为什么空（`support.nothing_to_annotate`）：宿主不再补清点，
+/// 一个空包只留一条「为什么空」。别的 Info 不算说明，照补。
+#[test]
+fn the_inventory_is_not_repeated_after_the_solver_said_why_the_package_is_empty() {
+    let solver_note = |rule: &str| MbdV2Issue {
+        id: format!("1_1:{rule}"),
+        severity: IssueSeverity::Info,
+        category: IssueCategory::Other,
+        message: "the support produced no primitive".to_string(),
+        refno: Some("1_1".to_string()),
+        isoline_idx: None,
+        object_refno: None,
+        rule_id: Some(rule.to_string()),
+    };
+    let mut explained = MbdV2PipeData::empty("1_1", "1_1");
+    explained
+        .issues
+        .push(solver_note("support.nothing_to_annotate"));
+    assert!(support_empty_package_issue(&explained, "清点".to_string()).is_none());
+
+    let mut unrelated = MbdV2PipeData::empty("1_1", "1_1");
+    unrelated
+        .issues
+        .push(solver_note("support.pipe_od_missing"));
+    assert!(support_empty_package_issue(&unrelated, "清点".to_string()).is_some());
+}
+
 /// 有图元的包不补清点。
 #[test]
 fn a_package_with_primitives_gets_no_inventory() {
@@ -795,7 +822,9 @@ fn ams_centreline_support_without_spre() {
 }
 
 /// 子树里只有空的 FRMW 与 HANG 的支架 /1WCC-R522.010：没有型钢、板、吊挂件，按名字也找不到管道附件。数据包没有
-/// 图元，宿主补一条清点（`adapter.support_empty_package`），不是一声不响的空包。
+/// 图元，里面有且只有一条「为什么空」，不是一声不响的空包，也不是宿主、求解器各说一遍：新版求解器（plant-mbd
+/// `d31a989` 起）自己出 `support.nothing_to_annotate`，宿主就不补清点；旧版求解器（现网 `47eb83e`）不说，宿主补一条
+/// 清点（`adapter.support_empty_package`）。用例对编进来的那一版求解器各走一支，两版都要跑。
 #[test]
 fn ams_skeleton_support_says_what_it_holds() {
     let Some(set) = sample_set() else {
@@ -810,22 +839,45 @@ fn ams_skeleton_support_says_what_it_holds() {
     );
     assert!(view.pipe_attas.is_empty());
     assert!(data.primitives.is_empty(), "{:?}", primitive_kinds(&data));
-    let inventory: Vec<&MbdV2Issue> = data
+    let why_empty: Vec<&MbdV2Issue> = data
         .issues
         .iter()
-        .filter(|issue| issue.rule_id.as_deref() == Some(RULE_SUPPORT_EMPTY_PACKAGE))
+        .filter(|issue| {
+            matches!(
+                issue.rule_id.as_deref(),
+                Some(
+                    RULE_SUPPORT_EMPTY_PACKAGE | "support.nothing_to_annotate" | "support.no_parts"
+                )
+            )
+        })
         .collect();
-    assert_eq!(inventory.len(), 1, "{:?}", rule_ids(&data));
-    assert_eq!(inventory[0].severity, IssueSeverity::Info);
+    assert_eq!(why_empty.len(), 1, "{:?}", rule_ids(&data));
+    assert_eq!(why_empty[0].severity, IssueSeverity::Info);
+    let solver_explained = data
+        .issues
+        .iter()
+        .any(|issue| issue.rule_id.as_deref() == Some("support.nothing_to_annotate"));
+    let inventory = empty_package_note(&view);
     assert!(
-        inventory[0]
-            .message
-            .contains("支架的子树里有 FRMW×1、HANG×1")
-            && inventory[0].message.contains("型钢（SCTN / GENSEC）0 根")
-            && inventory[0].message.contains("管道附件 0 个"),
-        "{}",
-        inventory[0].message
+        inventory.contains("支架的子树里有 FRMW×1、HANG×1")
+            && inventory.contains("型钢（SCTN / GENSEC）0 根")
+            && inventory.contains("管道附件 0 个"),
+        "{inventory}"
     );
+    if solver_explained {
+        eprintln!("solver explains the empty package; the host inventory stays out");
+        assert_eq!(
+            why_empty[0].rule_id.as_deref(),
+            Some("support.nothing_to_annotate")
+        );
+    } else {
+        eprintln!("solver says nothing; the host inventory is the one explanation");
+        assert_eq!(
+            why_empty[0].rule_id.as_deref(),
+            Some(RULE_SUPPORT_EMPTY_PACKAGE)
+        );
+        assert_eq!(why_empty[0].message, inventory);
+    }
 }
 
 /// /1WCC-R330.016 的 HANG 夹着 ATTA /R330.016A：名字不以支架名开头，EM4 按名字找不到它，视图点一句。

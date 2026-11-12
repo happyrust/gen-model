@@ -61,7 +61,8 @@
 //!
 //! - 型钢没有 `SPRE`（Nulref）：[`no_spre_note`]，每个支架一句、点名是哪几根。
 //! - EM4 按名字一个管道附件都没找到，而 HANG 的 `HREF` 指着名字不以支架名开头的 ATTA：[`href_naming_note`]。
-//! - 整包没有图元时入口补的清点（[`empty_package_note`]，`object::support_empty_package_issue`）。
+//! - 整包没有图元、求解器又没说为什么空时入口补的清点（[`empty_package_note`]，
+//!   `object::support_empty_package_issue`）。
 //!
 //! 错误：归属对象不在所钉会话 → [`SupportQueryError::NotFound`]；读归属本身出错原样上抛；单个构件 / 附件 / 墙板 /
 //! 找墙读不成都降级成 `issues` 里的一句话（入口逐条转成 `data.view_issue`），不让整个对象 500。
@@ -842,9 +843,9 @@ pub fn href_naming_note(support_name: &str, href_atta_names: &[String]) -> Optio
     ))
 }
 
-/// 支架整包没有图元时宿主补的那句话（[`super::object::support_empty_package_issue`]）：子树里有什么。只摆库里的
-/// 事实——各类型的个数，型钢几根、其中有截面点的几根，板几块，HANG 下的吊挂件几个、其中有 SPRE 的几个，管道附件
-/// 几个；为什么出不了图元由求解器的诊断说。
+/// 支架整包没有图元、求解器又没说为什么空时宿主补的那句话（[`super::object::support_empty_package_issue`]）：
+/// 子树里有什么。只摆库里的事实——各类型的个数，型钢几根、其中有截面点的几根，板几块，HANG 下的吊挂件几个、其中
+/// 有 SPRE 的几个，管道附件几个；为什么出不了图元由求解器的诊断说。
 pub fn empty_package_note(view: &SupportQueryResult) -> String {
     let mut nouns: Vec<(&str, usize)> = Vec::new();
     for member in &view.members {
