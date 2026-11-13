@@ -825,3 +825,62 @@ async fn room_startup_audit_regression_final_record_failure_rolls_back_the_clear
 async fn room_startup_audit_regression_successful_clear_invalidates_both_credentials() {
     assert_room_clear_atomic_with_fault("").await;
 }
+
+#[tokio::test]
+async fn room_rebuild_regression_clear_wipes_room_panel_anchor_atomically() {
+    let db = surrealdb::engine::any::connect("mem://")
+        .await
+        .expect("isolated mem database");
+    db.use_ns("room_rebuild_regression")
+        .use_db("clear_panel_anchor")
+        .await
+        .expect("fixture ns/db");
+    db.query(
+        "CREATE pe:room; CREATE pe:panel; CREATE pe:member; \
+         RELATE pe:panel->room_relate:edge->pe:member; \
+         RELATE pe:room->room_panel_relate:edge->pe:panel; \
+         CREATE room_panel_anchor:panel SET room_code = '1RX-R144', min_z = -20.0, max_z = 2705.0, generation = 'g1'; \
+         CREATE dbnum_watermark:7000 SET applied_sesno=10, model_sesno=10, \
+           model_room_generation='g1', model_room_stray_generations=[];",
+    )
+    .await
+    .expect("fixture transport")
+    .check()
+    .expect("fixture statements");
+
+    assert_eq!(count(&db, "room_panel_anchor").await, 1);
+    super::clear_room_rebuild_edges_on(&db)
+        .await
+        .expect("clear succeeds");
+    assert_eq!(count(&db, "room_panel_anchor").await, 0);
+    assert_eq!(count(&db, "room_relate").await, 0);
+    assert_eq!(count(&db, "room_panel_relate").await, 0);
+}
+
+#[test]
+fn room_rebuild_regression_rebuild_wires_initialization_coordinator_and_anchor_sync() {
+    let source = include_str!("handlers.rs");
+    let rebuild = source
+        .split_once("async fn run_rooms_rebuild(")
+        .expect("rebuild body exists")
+        .1;
+    let end = rebuild
+        .find("\n}\r\n")
+        .or_else(|| rebuild.find("\n}\n"))
+        .unwrap_or(rebuild.len());
+    let body = &rebuild[..end];
+    assert!(
+        body.contains("initialization.fail_startup_rooms(\"blocked\""),
+        "重建失败必须回写 InitializationCoordinator 的 blocked 状态: {body}"
+    );
+    let clear = body
+        .find("clear_room_rebuild_edges_on(")
+        .expect("清边存在");
+    let sync = body
+        .find("sync_room_anchors_best_effort(&outcome.model)")
+        .expect("清边后必须同步房间面板锚点");
+    let settle = body
+        .find("initialization.settle_startup_rooms()")
+        .expect("重建成功必须 settle_startup_rooms 解开 model_ready 门");
+    assert!(clear < sync && sync < settle, "{body}");
+}

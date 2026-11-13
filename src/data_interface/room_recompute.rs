@@ -1886,22 +1886,42 @@ fn debt_sweep_dbnums_per_tick() -> usize {
         .unwrap_or(2)
 }
 
+fn sweep_guard_skip_reason(paused: bool, edge_recompute_in_flight: bool) -> Option<&'static str> {
+    if paused {
+        return Some("队列处于暂停状态");
+    }
+    if edge_recompute_in_flight {
+        return Some("整库房间重建在飞");
+    }
+    None
+}
+
 /// 一个 tick 做的事：取欠账名单 → 逐个库补 → 记下这一 tick 的结果。
 ///
 /// 门（与既有各条同源，不新造判据）：
+/// * 队列暂停或整库重建 `edge_recompute_in_flight` 时让位跳过；
 /// * `owed_dbnums_in_scope()` 回 `None` = 这一面不作数（开关关着 / 非落盘 / 常驻参照没装上），直接跳过；
 /// * 单库的 `try_lock_dbnum_task` 拿不到 = 那个库有任务在飞，跳过它（那个任务自己会处理）。
 ///
 /// 单库失败不中断整轮：记进 `note_recompute_attempt`，名单上留着，下一 tick 再来。
 async fn sweep_once() -> SweepOutcome {
+    if let Some(reason) = sweep_guard_skip_reason(
+        crate::data_interface::batch_scheduler::BatchScheduler::global().is_paused(),
+        crate::fast_model::room_resident::progress().edge_recompute_in_flight,
+    ) {
+        return SweepOutcome::skipped(reason);
+    }
     let Some(owed) = owed_dbnums_in_scope().await else {
         return SweepOutcome::skipped("不作数（开关关着 / 非落盘 / 常驻参照没装上）");
     };
     if owed.is_empty() {
         return SweepOutcome::skipped("零欠账");
     }
+    let total_owed = owed.len();
     let limit = debt_sweep_dbnums_per_tick();
     let mut swept = Vec::new();
+    let mut stamped_count = 0usize;
+    let mut attempted_count = 0usize;
     for dbnum in owed.into_iter().take(limit) {
         // 有任务在飞的库跳过：那个任务自己会按任务路径处理，两边不抢。
         let Ok(_guard) = crate::data_interface::batch_worker::try_lock_dbnum_task(dbnum) else {
@@ -1912,7 +1932,11 @@ async fn sweep_once() -> SweepOutcome {
             }));
             continue;
         };
+        attempted_count += 1;
         let stamped = recompute_dbnum_room_edges_now(dbnum, "debt_sweep").await;
+        if stamped {
+            stamped_count += 1;
+        }
         swept.push(serde_json::json!({
             "dbnum": dbnum,
             "scope": "whole_library",
@@ -1922,6 +1946,9 @@ async fn sweep_once() -> SweepOutcome {
     SweepOutcome {
         skipped_reason: None,
         swept,
+        continue_immediately: total_owed > limit
+            && attempted_count > 0
+            && stamped_count == attempted_count,
     }
 }
 
@@ -1931,6 +1958,7 @@ async fn sweep_once() -> SweepOutcome {
 struct SweepOutcome {
     skipped_reason: Option<&'static str>,
     swept: Vec<serde_json::Value>,
+    continue_immediately: bool,
 }
 
 impl SweepOutcome {
@@ -1938,6 +1966,7 @@ impl SweepOutcome {
         Self {
             skipped_reason: Some(reason),
             swept: Vec::new(),
+            continue_immediately: false,
         }
     }
 }
@@ -1953,6 +1982,9 @@ static LAST_SWEEP: std::sync::LazyLock<std::sync::Mutex<serde_json::Value>> =
         }))
     });
 
+static DEBT_SWEEP_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
 /// `/health.room_build.debt_sweep` 那一格。
 pub(crate) fn debt_sweep_health() -> serde_json::Value {
     LAST_SWEEP
@@ -1961,18 +1993,41 @@ pub(crate) fn debt_sweep_health() -> serde_json::Value {
         .unwrap_or_else(|_| serde_json::json!({ "in_flight": false, "last_swept": [], "skipped": "账本锁坏了" }))
 }
 
+/// 模型任务结束或常驻换代后立即唤醒跨库欠账清扫器，免等 60s 周期轮询。
+pub(crate) fn trigger_immediate_debt_sweep() {
+    if !crate::options::room_membership()
+        || !crate::options::store_mode().is_durable()
+        || crate::fast_model::room_resident::current_for_calculation().is_err()
+    {
+        return;
+    }
+    if tokio::runtime::Handle::try_current().is_ok() {
+        ensure_debt_sweep_started();
+    }
+    DEBT_SWEEP_NOTIFY.notify_one();
+}
+
 /// 起清扫器（只起一次）。形状照 `native_runtime` 的 `OnceLock` 那套。
 pub(crate) fn ensure_debt_sweep_started() {
     static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     STARTED.get_or_init(|| {
         tokio::spawn(async {
-            let interval = debt_sweep_interval();
+            let mut immediate_followup = false;
             loop {
-                tokio::time::sleep(interval).await;
+                if immediate_followup {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                } else {
+                    let interval = debt_sweep_interval();
+                    tokio::select! {
+                        _ = tokio::time::sleep(interval) => {}
+                        _ = DEBT_SWEEP_NOTIFY.notified() => {}
+                    }
+                }
                 if let Ok(mut book) = LAST_SWEEP.lock() {
                     book["in_flight"] = serde_json::json!(true);
                 }
                 let outcome = sweep_once().await;
+                immediate_followup = outcome.continue_immediately;
                 if let Ok(mut book) = LAST_SWEEP.lock() {
                     book["in_flight"] = serde_json::json!(false);
                     book["last_tick_at"] = serde_json::json!(chrono::Local::now().to_rfc3339());
@@ -2036,6 +2091,23 @@ mod tests {
         assert_eq!(health["last_tick_at"], serde_json::Value::Null);
         assert_eq!(health["last_swept"], serde_json::json!([]));
         assert_eq!(health["skipped"], serde_json::json!("还没跑过"));
+    }
+
+    #[test]
+    fn debt_sweep_guards_skip_when_paused_or_edge_recompute_in_flight() {
+        assert_eq!(sweep_guard_skip_reason(false, false), None);
+        assert_eq!(sweep_guard_skip_reason(true, false), Some("队列处于暂停状态"));
+        assert_eq!(
+            sweep_guard_skip_reason(false, true),
+            Some("整库房间重建在飞")
+        );
+        assert_eq!(
+            sweep_guard_skip_reason(true, true),
+            Some("队列处于暂停状态")
+        );
+        // 在未装常驻模型的纯单测进程内调用不会污染 LAST_SWEEP。
+        trigger_immediate_debt_sweep();
+        assert_eq!(debt_sweep_health()["skipped"], serde_json::json!("还没跑过"));
     }
 
     fn entry(noun: &str, kind: ChangeKind, id: u32) -> LedgerEntry {

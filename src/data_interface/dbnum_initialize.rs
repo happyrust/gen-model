@@ -368,6 +368,10 @@ pub(crate) async fn initialize(
             .unwrap_or_else(|| "未盖".to_owned()),
     );
 
+    if request.db_type.eq_ignore_ascii_case("DESI") {
+        crate::data_interface::room_recompute::trigger_immediate_debt_sweep();
+    }
+
     Ok(InitializationOutcome {
         elements: pe_count,
         confirmed_empty,
