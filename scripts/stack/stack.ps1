@@ -31,6 +31,10 @@ param(
     [switch]$WhatIf,
     [switch]$DryRun,
     [switch]$NoInit,
+    # 房间参照模型有缺口（degraded）时仍继续初始化。缺省遇到缺口就停下。
+    [switch]$AllowDegradedRooms,
+    # status 把同一份结果写成 JSON（在原有字段上多一个 rooms；没有房间状态时 rooms 为 null）。
+    [switch]$Json,
     [int]$Seconds = 120,
     [int]$Level = 2,
     [string]$Node = '',
@@ -929,7 +933,9 @@ function Invoke-StackHttp([string]$Method, [string]$Url, [string]$BodyJson = '',
         $request.Timeout = $TimeoutSec * 1000
         $request.ReadWriteTimeout = $TimeoutSec * 1000
         # 老的 .NET 发 POST 时会先问一句「可以发吗」再等回话，白等几百毫秒；关掉。
+        # 每次命令只发寥寥几个管理请求，关掉 Keep-Alive 免得 .NET 复用刚被服务端收起的空闲连接报 KeepAliveFailure。
         try { $request.ServicePoint.Expect100Continue = $false } catch { }
+        try { $request.KeepAlive = $false } catch { }
         if ($BodyJson) {
             $bytes = [System.Text.Encoding]::UTF8.GetBytes($BodyJson)
             $request.ContentType = 'application/json'
@@ -2135,6 +2141,116 @@ function Test-ServiceHealth($Cfg, [string]$Name) {
     return $out
 }
 
+function ConvertTo-RoomCount($Value) {
+    if ($null -eq $Value -or "$Value" -eq '') { return 0 }
+    $n = 0
+    if ([int]::TryParse([string]$Value, [ref]$n)) { return $n }
+    return 0
+}
+
+# 从 /api/v1/health 里抽出房间参照模型现在处于哪一步。
+# 没有 room_build.resident（老的健康检查、测试里的最小假数据）时 Status = unknown，
+# 不当成「正在初始化」或「被挡住」——那两种只有后端明确报了才算。
+function Get-RoomInitState($Health) {
+    $out = @{
+        Status = 'unknown'; Phase = ''; Generation = ''; Rooms = 0; PanelsReady = 0; PanelsTotal = 0
+        EdgeRecomputeInFlight = $false; Reason = ''; Problems = @(); OwedDbnums = @(); Present = $false
+        ExplicitLoading = $false; ExplicitBlocked = $false; DbnumsDone = 0; DbnumsTotal = 0
+    }
+    if ($null -eq $Health) { return $out }
+    $roomBuild = Get-Prop $Health 'room_build'
+    $resident = Get-Prop $roomBuild 'resident'
+    $init = Get-Prop $Health 'initialization'
+    $bootstrap = Get-Prop $init 'room_bootstrap'
+    $out.Present = ($null -ne $resident)
+    $problems = New-Object System.Collections.ArrayList
+    foreach ($p in @(Get-Prop $resident 'problems')) {
+        if ($null -ne $p -and "$p" -ne '') { [void]$problems.Add([string]$p) }
+    }
+    $out.Problems = @($problems.ToArray())
+    $owed = New-Object System.Collections.ArrayList
+    foreach ($item in @(Get-Prop (Get-Prop $roomBuild 'alignment_debt') 'owed_dbnums')) {
+        if ($null -eq $item) { continue }
+        $n = Get-Prop $item 'dbnum'
+        if ($null -eq $n -or "$n" -eq '') { continue }
+        $parsed = 0
+        if ([int]::TryParse([string]$n, [ref]$parsed)) { [void]$owed.Add($parsed) }
+    }
+    $out.OwedDbnums = @($owed.ToArray())
+    $progress = Get-Prop $resident 'progress'
+    $out.EdgeRecomputeInFlight = ((Get-Prop $progress 'edge_recompute_in_flight') -eq $true)
+    $out.DbnumsDone = ConvertTo-RoomCount (Get-Prop $progress 'dbnums_done')
+    $out.DbnumsTotal = ConvertTo-RoomCount (Get-Prop $progress 'dbnums_total')
+    $out.Rooms = ConvertTo-RoomCount (Get-Prop $resident 'rooms')
+    $out.PanelsReady = ConvertTo-RoomCount (Get-Prop $resident 'panels_ready')
+    $out.PanelsTotal = ConvertTo-RoomCount (Get-Prop $resident 'registered_panels')
+    $out.Phase = [string](Get-Prop $resident 'phase')
+    if (-not $out.Phase) { $out.Phase = [string](Get-Prop $bootstrap 'stage') }
+    if (-not $out.Phase) { $out.Phase = [string](Get-Prop $progress 'phase') }
+    $out.Generation = [string](Get-Prop $resident 'generation')
+    $reason = ''
+    $lastFailure = Get-Prop $resident 'last_failure'
+    if ($null -ne $lastFailure) { $reason = [string](Get-Prop $lastFailure 'reason') }
+    if (-not $reason) {
+        foreach ($sample in @(Get-Prop $bootstrap 'failure_samples')) {
+            if ($null -ne $sample -and "$sample" -ne '') { $reason = [string]$sample; break }
+        }
+    }
+    if (-not $reason -and $problems.Count -gt 0) { $reason = [string]$problems[0] }
+    if (-not $reason) { $reason = [string](Get-Prop $resident 'reason') }
+    $out.Reason = $reason
+    $residentStatus = [string](Get-Prop $resident 'status')
+    $bootStatus = [string](Get-Prop $bootstrap 'status')
+    $pending = ((Get-Prop $init 'startup_rooms_pending') -eq $true)
+    $out.ExplicitBlocked = ($residentStatus -eq 'blocked' -or $bootStatus -eq 'blocked')
+    $out.ExplicitLoading = ($residentStatus -eq 'loading' -or $bootStatus -eq 'initializing' -or $pending)
+    $known = @('ready', 'loading', 'degraded', 'blocked', 'unsupported', 'disabled')
+    if ($known -contains $residentStatus) { $out.Status = $residentStatus }
+    elseif ($bootStatus -eq 'blocked') { $out.Status = 'blocked' }
+    elseif ($bootStatus -eq 'initializing') { $out.Status = 'loading' }
+    elseif ($bootStatus -eq 'partial') { $out.Status = 'degraded' }
+    elseif ($bootStatus -eq 'ready') { $out.Status = 'ready' }
+    elseif ($pending) { $out.Status = 'loading' }
+    return $out
+}
+
+function Copy-RoomOntoStorageVersion($Out, $Health) {
+    $room = Get-RoomInitState $Health
+    $Out.RoomStatus = $room.Status
+    $Out.RoomPhase = $room.Phase
+    $Out.RoomReason = $room.Reason
+    $Out.RoomGeneration = $room.Generation
+    $Out.Rooms = $room.Rooms
+    $Out.RoomPanelsReady = $room.PanelsReady
+    $Out.RoomPanelsTotal = $room.PanelsTotal
+    $Out.RoomProblems = @($room.Problems)
+    $Out.RoomOwedDbnums = @($room.OwedDbnums)
+    $Out.RoomExplicitLoading = [bool]$room.ExplicitLoading
+    $Out.RoomExplicitBlocked = [bool]$room.ExplicitBlocked
+    $Out.RoomPresent = [bool]$room.Present
+    $Out.RoomEdgeInFlight = [bool]$room.EdgeRecomputeInFlight
+}
+
+# 库版本还没对上时，房间参照模型若明确在加载或已被挡住，改写 Kind。
+# 没报房间状态的老应答不会进到这里（Explicit* 都是 false）。
+function Update-StorageVersionRoomKind($Out) {
+    if ($Out.CaughtUp) { return }
+    if ($Out.Kind -eq 'setup' -or $Out.Kind -eq 'upgrading' -or $Out.Kind -eq 'upgrade-failed') { return }
+    if ($Out.RoomExplicitBlocked) {
+        $Out.Kind = 'room-blocked'
+        $why = [string]$Out.RoomReason
+        if (-not $why) { $why = '没有给出原因' }
+        $Out.Text = "$($Out.Text)；房间参照模型初始化未通过（$why）"
+        return
+    }
+    if ($Out.RoomExplicitLoading -and $null -eq $Out.Stored) {
+        $Out.Kind = 'room-loading'
+        $phaseNote = ''
+        if ($Out.RoomPhase) { $phaseNote = "（阶段 $($Out.RoomPhase)）" }
+        $Out.Text = "$($Out.Text)；后端正在初始化房间参照模型$phaseNote"
+    }
+}
+
 # 把后端健康检查里和库版本有关的几格归成一种情况。这个函数不碰系统（测试直接喂假数据）。
 # $Health 是 /api/v1/health 解析出来的对象（$null = 后端没有应答）。Kind：
 #   ok             库里的版本记录和程序要的一致
@@ -2149,14 +2265,25 @@ function Test-ServiceHealth($Cfg, [string]$Name) {
 #   upgrade-failed 上一次升级没有全部成功
 #   setup          后端在设置模式（配置还没填完）
 #   unknown        后端没有应答，或者它还没核对过库版本
-# 等得到的只有：starting、upgrading、unknown，和 awaiting-model 里「后端还在忙」的那一半。别的等多久都不会变。
+#   room-loading   还没有版本记录，房间参照模型明确还在初始化（resident=loading、room_bootstrap=initializing，
+#                  或 startup_rooms_pending）。等得到，和 starting 一样接着看。
+#   room-blocked   房间参照模型明确没通过（resident=blocked 或 room_bootstrap=blocked）。等多久都不会变。
+# 等得到的只有：starting、room-loading、upgrading、unknown，和 awaiting-model 里「后端还在忙」的那一半。
+# 没报 room_build 的老应答不会被改成 room-loading / room-blocked。
 # 这些是 2026-11-12 在沙箱里对着后端 0.1.44（r4、r5 两个构建）一种一种看出来的，见 output\stack-fix-20261112。
 function Get-StorageVersionKind($Health) {
-    $out = @{ Kind = 'unknown'; Known = $false; CaughtUp = $false; Text = '后端没有应答'; Stored = $null; Expected = $null; ModelReady = $false; InitStatus = ''; Watch = @(); Idle = $false; UpgradeDone = 0; UpgradeTotal = 0 }
+    $out = @{
+        Kind = 'unknown'; Known = $false; CaughtUp = $false; Text = '后端没有应答'; Stored = $null; Expected = $null
+        ModelReady = $false; InitStatus = ''; Watch = @(); Idle = $false; UpgradeDone = 0; UpgradeTotal = 0
+        RoomStatus = 'unknown'; RoomPhase = ''; RoomReason = ''; RoomGeneration = ''; Rooms = 0
+        RoomPanelsReady = 0; RoomPanelsTotal = 0; RoomProblems = @(); RoomOwedDbnums = @()
+        RoomExplicitLoading = $false; RoomExplicitBlocked = $false; RoomPresent = $false; RoomEdgeInFlight = $false
+    }
     if ($null -eq $Health) { return $out }
+    Copy-RoomOntoStorageVersion $out $Health
     if ([string](Get-Prop $Health 'mode') -eq 'setup') { $out.Kind = 'setup'; $out.Text = '后端在设置模式（配置还没填完）'; return $out }
     $sv = Get-Prop $Health 'storage_version'
-    if ($null -eq $sv) { $out.Text = '后端还没核对过库版本'; return $out }
+    if ($null -eq $sv) { $out.Text = '后端还没核对过库版本'; Update-StorageVersionRoomKind $out; return $out }
     $out.Known = $true
     $out.CaughtUp = ((Get-Prop $sv 'caught_up') -eq $true)
     $out.Stored = Get-Prop $sv 'stored'
@@ -2182,6 +2309,7 @@ function Get-StorageVersionKind($Health) {
     }
     elseif ([long]$out.Stored -lt [long]$out.Expected) { $out.Kind = 'old' }
     else { $out.Kind = 'newer' }
+    Update-StorageVersionRoomKind $out
     return $out
 }
 
@@ -2194,6 +2322,16 @@ function Get-StorageVersionState($Cfg) {
 # 库版本没对上的时候，一句话的「下一步」（状态表里用）。
 function Get-StorageVersionHint($Sv) {
     if ($Sv.Kind -eq 'starting') { return '库是新的，后端做完启动时自己会写版本记录：过一会儿再运行 stack up，它只把 rs-server 补起来' }
+    if ($Sv.Kind -eq 'room-loading') {
+        $phase = [string](Get-Prop $Sv 'RoomPhase')
+        if ($phase) { return "后端正在初始化房间参照模型（阶段 $phase），完成后才能进行下一步：过一会儿再运行 stack up" }
+        return '后端正在初始化房间参照模型，完成后才能进行下一步：过一会儿再运行 stack up'
+    }
+    if ($Sv.Kind -eq 'room-blocked') {
+        $why = [string](Get-Prop $Sv 'RoomReason')
+        if (-not $why) { $why = '没有给出原因' }
+        return "房间参照模型初始化未通过（$why）。必须先通过房间初始化才能继续：运行 stack rooms-rebuild，或打开部署面板 / 运维页重新初始化房间模型"
+    }
     if ($Sv.Kind -eq 'awaiting-model') { return '库里还没有版本记录，后端要等第一次初始化完成才写：先初始化要用的库（stack init <库号>），做完再运行 stack up' }
     if ($Sv.Kind -eq 'upgrading') { return '后端正在做库的升级：等它做完再运行 stack up' }
     if ($Sv.Kind -eq 'setup') { return '先在后端的向导页里把配置填完，再运行 stack up' }
@@ -2219,6 +2357,23 @@ function Show-StorageVersionAdvice($Cfg, $Sv) {
         Say '  这是哪种情况：库是新的，还没有版本记录；后端的启动还没做完——做完的时候它自己会写上（样例工程十来秒，大的工程要久一些）。' $c
         Say '  下一步：过一会儿再运行 stack up（双击「开始」），它只把 rs-server 补起来，别的服务不动。' $c
         Say '          每次都等不到：在 stack.toml 里加一节 [timeouts]，写 storage_version_sec = 600，让它多等一会儿。' $c
+        return
+    }
+    if ($Sv.Kind -eq 'room-loading') {
+        $phase = [string](Get-Prop $Sv 'RoomPhase')
+        if (-not $phase) { $phase = '（阶段还没报）' } else { $phase = "阶段 $phase" }
+        Say "  这是哪种情况：后端正在初始化房间参照模型（$phase）。房间参照模型完成之前，库版本记录还不会写上，下一步也先别做。" $c
+        Say '  下一步：等它做完再运行 stack up（双击「开始」），它只把 rs-server 补起来。进度看 stack status，或运维页。' $c
+        Say '          一直停在这一步：运行 stack rooms-rebuild 重新初始化房间模型，或打开部署面板 / 运维页看卡在哪一段。' $c
+        return
+    }
+    if ($Sv.Kind -eq 'room-blocked') {
+        $why = [string](Get-Prop $Sv 'RoomReason')
+        if (-not $why) { $why = '没有给出原因' }
+        Say "  这是哪种情况：房间参照模型初始化未通过（$why）。必须先通过房间初始化才能继续；再等也不会自己变好。" $c
+        $problems = @((Get-Prop $Sv 'RoomProblems') | Where-Object { $_ })
+        if ($problems.Count -gt 0) { Say "          后端还报了：$($problems -join '；')" $c }
+        Say '  下一步：运行 stack rooms-rebuild 重新初始化房间模型，或打开部署面板 / 运维页重新初始化房间模型。' $c
         return
     }
     $watch = @($Sv.Watch | Where-Object { $null -ne $_ })
@@ -2848,10 +3003,104 @@ function Get-NotEnqueuedDbnums($Warnings, [int[]]$Requested) {
     return $out
 }
 
+# 房间参照模型还在算的时候先等它。返回等完之后的房间状态（ready / degraded / blocked / unsupported / unknown…）。
+# 明确被挡住的不等；到 $Cfg.Timeouts.InitSec 还在加载就停。
+function Wait-RoomInitReady($Cfg) {
+    $started = Get-Date
+    $deadline = $started.AddSeconds([int]$Cfg.Timeouts.InitSec)
+    $lastNote = ''
+    $said = $false
+    while ($true) {
+        $r = Invoke-StackHttp 'GET' ((Get-BackendUrl $Cfg) + '/api/v1/health') '' 8
+        $room = Get-RoomInitState (ConvertFrom-JsonSafe $r.Body)
+        if ($room.ExplicitBlocked -or $room.Status -eq 'blocked') { return $room }
+        $waiting = ($room.ExplicitLoading -or $room.Status -eq 'loading' -or $room.EdgeRecomputeInFlight)
+        if (-not $waiting) { return $room }
+        $phaseText = '（阶段还没报）'
+        $note = [string]$room.Phase
+        if ($room.EdgeRecomputeInFlight) { $note = "edge-recompute $($room.DbnumsDone)/$($room.DbnumsTotal)" }
+        if ($note) { $phaseText = "（阶段 $note）" }
+        if (-not $said -or $note -ne $lastNote) {
+            Say "  后端正在初始化房间参照模型$phaseText，完成后才能初始化库。最多等 $($Cfg.Timeouts.InitSec) 秒…" 'Yellow'
+            $said = $true
+            $lastNote = $note
+        }
+        if ((Get-Date) -ge $deadline) {
+            Stop-Stack "等了 $($Cfg.Timeouts.InitSec) 秒，房间参照模型还在初始化$phaseText，先不执行库初始化" 4
+        }
+        Start-Sleep -Seconds 2
+    }
+}
+
+# 库初始化做完之后，看这几个库的房间归属有没有被后端自动盖上。
+# 还欠着账就再等一会儿（缺省 30 秒；测试可把 $script:StackRoomDebtWaitSec 设短）。
+function Confirm-RoomAlignment($Cfg, [int[]]$Dbnums) {
+    $budget = 30
+    # 测试可以把 $script:StackRoomDebtWaitSec 设成更短的秒数，免得「还欠着账」那一条真等 30 秒。
+    if (Test-Path 'variable:StackRoomDebtWaitSec') {
+        $candidate = $StackRoomDebtWaitSec
+        if ($null -ne $candidate -and "$candidate" -ne '') { $budget = [int]$candidate }
+    }
+    $deadline = (Get-Date).AddSeconds($budget)
+    while ($true) {
+        $r = Invoke-StackHttp 'GET' ((Get-BackendUrl $Cfg) + '/api/v1/health') '' 8
+        $room = Get-RoomInitState (ConvertFrom-JsonSafe $r.Body)
+        $rows = Get-DbnumRows $Cfg
+        $check = @($Dbnums)
+        if ($null -ne $rows) {
+            $readyNums = New-Object System.Collections.ArrayList
+            foreach ($db in @($Dbnums)) {
+                $row = Get-DbnumRow $rows $db
+                if ($null -ne $row -and (Get-Prop $row 'initialized') -eq $true) { [void]$readyNums.Add([int]$db) }
+            }
+            $check = @($readyNums.ToArray())
+        }
+        $still = New-Object System.Collections.ArrayList
+        foreach ($db in @($check)) {
+            if (@($room.OwedDbnums) -contains [int]$db) { [void]$still.Add([int]$db) }
+        }
+        $waiting = $false
+        if ($room.Status -eq 'loading' -or $room.ExplicitLoading -or $room.EdgeRecomputeInFlight) { $waiting = $true }
+        if (($room.Status -eq 'ready' -or $room.Status -eq 'degraded') -and $still.Count -gt 0) { $waiting = $true }
+        if ($waiting) {
+            if ((Get-Date) -ge $deadline) {
+                if ($still.Count -gt 0) {
+                    Say "  注意：房间归属还没对齐，这些库仍在欠账里：$($still -join '、')。" 'Yellow'
+                } else {
+                    Say "  注意：等了 $budget 秒，房间参照模型还在初始化（阶段 $($room.Phase)），库本身已经初始化完了。" 'Yellow'
+                }
+                return
+            }
+            Start-Sleep -Seconds 2
+            continue
+        }
+        if ($room.Status -eq 'ready' -or $room.Status -eq 'degraded') {
+            $gen = [string]$room.Generation
+            if (-not $gen) { $gen = '（没有）' }
+            Say "  ✓ 房间归属自动计算已对齐（房间数 $($room.Rooms)，代号 $gen）" 'Green'
+            if ($room.Status -eq 'degraded') {
+                $probs = @($room.Problems | Where-Object { $_ }) -join '；'
+                if (-not $probs) { $probs = [string]$room.Reason }
+                if (-not $probs) { $probs = '后端没有给出具体缺口' }
+                Say "  注意：房间模型仍有缺口（$probs）。" 'Yellow'
+            }
+            return
+        }
+        if ($room.Status -eq 'blocked' -or $room.ExplicitBlocked) {
+            $why = [string]$room.Reason
+            if (-not $why) { $why = '没有给出原因' }
+            Say "  ✗ 库初始化做完了，但房间参照模型未通过（$why）。请运行 stack rooms-rebuild 重新初始化房间模型。" 'Red'
+            return
+        }
+        return
+    }
+}
+
 # 初始化点名的库：解析这些库的全部元素进数据库，并生成它们的模型（后端里这是一件事，分不开）。
 # 系统库和字典库按后端的设计会一并处理。已经初始化过的库不重复做。
 # 后端没有入队的库（库文件不在、不在执行范围里）记在 $script:InitSkipped 里：不等它们，由调用方把退出码定成 4。
-function Invoke-Init($Cfg, $State, [int[]]$Dbnums) {
+# -AllowDegradedRooms：房间模型有缺口时仍继续。命令行上的同名开关由 init / up 传进来。
+function Invoke-Init($Cfg, $State, [int[]]$Dbnums, [switch]$AllowDegradedRooms) {
     $script:InitSkipped = @()
     if (@($Dbnums).Count -eq 0) { return }
     if ($Cfg.Guard.ProtectPorts -contains $Cfg.Backend.Port) { Stop-Stack '后端端口在受保护名单里，不向它发初始化请求' 2 }
@@ -2881,7 +3130,29 @@ function Invoke-Init($Cfg, $State, [int[]]$Dbnums) {
     if ($need.Count -eq 0) {
         Say '  都已经初始化过了，不重复做。'
     } else {
+        $roomGate = Wait-RoomInitReady $Cfg
+        if ($roomGate.ExplicitBlocked -or $roomGate.Status -eq 'blocked') {
+            $why = [string]$roomGate.Reason
+            if (-not $why) { $why = '没有给出原因' }
+            Say "  ✗ 房间参照模型初始化未通过（$why）。" 'Red'
+            foreach ($p in @($roomGate.Problems)) { if ($p) { Say "    · $p" 'Red' } }
+            Say '  请先排查问题后运行 stack rooms-rebuild 重新初始化房间模型。' 'Yellow'
+            Stop-Stack '房间模型初始化未通过，禁止执行库初始化' 4
+        }
+        if ($roomGate.Status -eq 'degraded' -and -not $AllowDegradedRooms) {
+            Say '  房间模型存在缺口，未确认前不初始化库。' 'Yellow'
+            foreach ($p in @($roomGate.Problems)) { if ($p) { Say "    · $p" 'Yellow' } }
+            if (@($roomGate.Problems).Count -eq 0 -and $roomGate.Reason) { Say "    · $($roomGate.Reason)" 'Yellow' }
+            Say '  运行 stack rooms-rebuild 重新初始化房间模型，或确认缺口无影响后加 -AllowDegradedRooms 继续。' 'Yellow'
+            Stop-Stack '房间模型存在缺口，未确认前禁止执行库初始化' 4
+        }
+        if ($roomGate.Status -eq 'unsupported') {
+            Say '  提示：空间与房间计算已关闭（AIOS_SPATIAL_COMPUTE=0），本次仅生成模型、不计算房间归属。' 'Yellow'
+        }
         $body = '{"project":"' + $Cfg.Project.Name + '","dbnums":[' + ($need -join ',') + ']}'
+        if ($AllowDegradedRooms) {
+            $body = '{"project":"' + $Cfg.Project.Name + '","dbnums":[' + ($need -join ',') + '],"allow_degraded_rooms":true}'
+        }
         $r = Invoke-StackHttp 'POST' ((Get-BackendUrl $Cfg) + '/api/v1/update/execute') $body 120
         if (-not $r.Ok) { Stop-Stack "后端没有接受初始化请求（$($r.Error)）：$(Limit-Text $r.Body 300)" 4 }
         $j = ConvertFrom-JsonSafe $r.Body
@@ -2924,6 +3195,7 @@ function Invoke-Init($Cfg, $State, [int[]]$Dbnums) {
                 $row = Get-DbnumRow $rows $db
                 Say "    库 $db：数据到会话 $(Get-Prop $row 'applied_sesno')（库文件最新 $(Get-Prop $row 'file_latest_sesno')）；模型 $(Get-Prop $row 'model_verdict')；现在从 $(Get-Prop $row 'model_source') 取模型"
             }
+            Confirm-RoomAlignment $Cfg $Dbnums
             return
         }
         # 点名的库里有一个以失败收场：不用等到超时，马上把后端给的原因说出来。
@@ -3097,7 +3369,7 @@ function Invoke-Up($Cfg) {
     if ($NoInit) {
         if ($Cfg.Init.Dbnums.Count -gt 0) { Say "按 -NoInit 不初始化（配置里点名的库 $($Cfg.Init.Dbnums -join '、') 这次不做）" }
     } elseif ($Cfg.Init.Dbnums.Count -gt 0) {
-        Invoke-Init $Cfg $state $Cfg.Init.Dbnums
+        Invoke-Init $Cfg $state $Cfg.Init.Dbnums -AllowDegradedRooms:$AllowDegradedRooms
         # rs-server 刚才因为库版本没对上而没起：点了名的库初始化完之后，版本记录可能已经写上了
         # （配了 watch_dbnums 的新库就是这样）。再看一眼，对上了就把它补起来，省得再运行一次。
         $rsTitle = Get-ServiceTitle 'rs_server'
@@ -3147,12 +3419,14 @@ function Show-Urls($Cfg) {
 # 等后端的库版本一致。返回 Get-StorageVersionState 的那个归类，另加 WaitedSec（等了几秒）。
 # 只在「等得到」的时候等：
 #   · 全新的库、后端还在做启动：缺省配置下后端做完启动时自己写，样例工程十来秒；
+#   · 房间参照模型还在初始化（room-loading）：做完才会往下写版本记录；
 #   · 后端的启动做完了、还在忙（有库在初始化）：做完会写；
 #   · 后端正在做库的升级。
 # 等不到的情形马上回去，不白等：
-#   · 后端在设置模式；版本记录比程序要的旧或新；上一次升级失败；
+#   · 后端在设置模式；版本记录比程序要的旧或新；上一次升级失败；房间参照模型初始化未通过（room-blocked）；
 #   · 没有版本记录而模型面已经就绪（连看到 5 次才算数——版本记录和「就绪」是前后脚写的，别抢在它中间下结论）；
 #   · 没有版本记录、后端的启动做完了、却闲着（连着 10 次都没有在排在跑的任务）：它在等库被初始化，光等不会有。
+# room-loading 和 starting 一样接着看，直到房间初始化结束或到点。
 function Wait-StorageVersion($Cfg, $State) {
     $started = Get-Date
     $deadline = $started.AddSeconds($Cfg.Timeouts.StorageVersionSec)
@@ -3163,7 +3437,7 @@ function Wait-StorageVersion($Cfg, $State) {
         $sv = Get-StorageVersionState $Cfg
         $sv.WaitedSec = [int]((Get-Date) - $started).TotalSeconds
         if ($sv.Kind -eq 'ok') { return $sv }
-        if ($sv.Kind -eq 'setup' -or $sv.Kind -eq 'old' -or $sv.Kind -eq 'newer' -or $sv.Kind -eq 'upgrade-failed') { return $sv }
+        if ($sv.Kind -eq 'setup' -or $sv.Kind -eq 'old' -or $sv.Kind -eq 'newer' -or $sv.Kind -eq 'upgrade-failed' -or $sv.Kind -eq 'room-blocked') { return $sv }
         if ($sv.Kind -ne $lastKind) { $settled = 0; $lastKind = $sv.Kind }
         if ($sv.Kind -eq 'no-record') {
             $settled += 1
@@ -3359,9 +3633,80 @@ function Invoke-Down($Cfg, [bool]$OnlyTell, [bool]$ForceBusy = $false) {
 
 # ─────────────────────────── 命令：status / doctor / smoke / watch / config ───────────────────────────
 
+function Show-RoomStatusLine($Room) {
+    $bits = New-Object System.Collections.ArrayList
+    [void]$bits.Add("房间参照模型：$($Room.Status)")
+    if ($Room.Phase) { [void]$bits.Add("阶段 $($Room.Phase)") }
+    [void]$bits.Add("房间 $($Room.Rooms)")
+    [void]$bits.Add("面板 $($Room.PanelsReady)/$($Room.PanelsTotal)")
+    if ($Room.Generation) { [void]$bits.Add("代号 $($Room.Generation)") }
+    if ($Room.EdgeRecomputeInFlight) { [void]$bits.Add("边还在重算 $($Room.DbnumsDone)/$($Room.DbnumsTotal)") }
+    if ($Room.Reason -and $Room.Status -ne 'ready' -and $Room.Status -ne 'loading') { [void]$bits.Add("原因 $($Room.Reason)") }
+    $color = 'Green'
+    if ($Room.Status -eq 'loading' -or $Room.Status -eq 'degraded' -or $Room.Status -eq 'unsupported') { $color = 'Yellow' }
+    elseif ($Room.Status -eq 'blocked') { $color = 'Red' }
+    elseif ($Room.Status -eq 'disabled' -or $Room.Status -eq 'unknown') { $color = 'DarkGray' }
+    Say ('  ' + ($bits -join '；')) $color
+}
+
+# status -Json 用。services 是原来状态表里的那些格；rooms 是加上去的，没有房间状态时为 null。
+function New-StackStatusDocument($Cfg, $Rows, $Health) {
+    $services = New-Object System.Collections.ArrayList
+    foreach ($row in @($Rows)) {
+        if ($null -eq $row) { continue }
+        [void]$services.Add([ordered]@{
+            name = [string]$row.Name
+            title = [string]$row.Title
+            state = [string]$row.State
+            port = [int]$row.Port
+            pid = [int]$row.Pid
+            version = [string]$row.Version
+            detail = [string]$row.Detail
+            reason = [string]$row.Reason
+            next = [string]$row.Next
+            checked = [string]$row.Checked
+            log = [string]$row.Log
+            mem_gb = $row.MemGb
+        })
+    }
+    $room = Get-RoomInitState $Health
+    $rooms = $null
+    if ($room.Present) {
+        $rooms = [ordered]@{
+            status = [string]$room.Status
+            phase = [string]$room.Phase
+            generation = [string]$room.Generation
+            rooms = [int]$room.Rooms
+            panels_ready = [int]$room.PanelsReady
+            registered_panels = [int]$room.PanelsTotal
+            edge_recompute_in_flight = [bool]$room.EdgeRecomputeInFlight
+            reason = [string]$room.Reason
+            problems = @($room.Problems)
+            owed_dbnums = @($room.OwedDbnums)
+            dbnums_done = [int]$room.DbnumsDone
+            dbnums_total = [int]$room.DbnumsTotal
+        }
+    }
+    return [ordered]@{
+        name = [string]$Cfg.Name
+        services = @($services.ToArray())
+        rooms = $rooms
+    }
+}
+
+function Write-StackStatusJson($Document) {
+    $text = $Document | ConvertTo-Json -Depth 8
+    try { [Console]::Out.WriteLine($text) } catch { Write-Output $text }
+    Write-StackLog $text
+}
+
 function Invoke-Status($Cfg) {
     $state = Read-StackState $Cfg
-    Say "stack status —— $($Cfg.Name)（$((Get-Date).ToString('HH:mm:ss'))；可提交内存余量 $(Get-CommitFreeGb) GB）"
+    $emitJson = $false
+    if (Test-Path 'variable:Json') { $emitJson = [bool]$Json }
+    if (-not $emitJson) {
+        Say "stack status —— $($Cfg.Name)（$((Get-Date).ToString('HH:mm:ss'))；可提交内存余量 $(Get-CommitFreeGb) GB）"
+    }
     # status 不占运行目录的锁，所以认领只在这一次运行里算数，不写状态文件。
     [void](Invoke-Adopt $Cfg $state $false)
     # 程序在跑、只是还没占上端口的（刚在向导页里点了「重启」的后端）：等它几秒，占上了就认领，免得白报一次「不在了」。
@@ -3371,8 +3716,22 @@ function Invoke-Status($Cfg) {
     }
     $rows = @()
     foreach ($name in (Get-ServiceNames $Cfg)) { $rows += (Get-ServiceState $Cfg $state $name) }
-    Show-StatusTable $rows
+    $healthJson = $null
+    foreach ($row in @($rows)) {
+        if ($row.Name -eq 'backend' -and $row.State -eq 'ok') {
+            $probed = Test-ServiceHealth $Cfg 'backend'
+            $healthJson = $probed.Json
+        }
+    }
     $bad = @($rows | Where-Object { $_.State -ne 'ok' })
+    if ($emitJson) {
+        Write-StackStatusJson (New-StackStatusDocument $Cfg $rows $healthJson)
+        if ($bad.Count -gt 0) { return 1 }
+        return 0
+    }
+    Show-StatusTable $rows
+    $roomLine = Get-RoomInitState $healthJson
+    if ($roomLine.Present) { Show-RoomStatusLine $roomLine }
     # 不正常的逐个说清楚：是哪个、查的是什么、结果、它自己最后输出了什么、下一步。
     foreach ($row in $bad) {
         if ($row.State -ne 'bad') { continue }
@@ -3717,6 +4076,88 @@ function Invoke-Watch($Cfg, [int]$WatchSeconds) {
     return 0
 }
 
+function Format-RoomStage($Room) {
+    $stage = [string]$Room.Phase
+    if ($Room.EdgeRecomputeInFlight -or $stage -eq 'edge-recompute') {
+        if (-not $stage) { $stage = 'edge-recompute' }
+        return "$stage $($Room.DbnumsDone)/$($Room.DbnumsTotal)"
+    }
+    return $stage
+}
+
+# 让后端把房间参照模型重算一遍，并等到就绪（或带着缺口就绪）且边重算已经停。
+# 409 updating：已经在跑，接着看进度。409 unsupported：空间计算被关掉，直接停。
+function Invoke-RoomsRebuild($Cfg, $State) {
+    if ($null -eq $State) { $State = @{} }
+    $health = Test-ServiceHealth $Cfg 'backend'
+    if (-not $health.Ok) {
+        $why = [string]$health.Reason
+        if (-not $why) { $why = '没有应答' }
+        Stop-Stack "后端不在正常状态（$why），没法重建房间模型。先运行 stack status 看后端，或 stack up 把它起好" 4
+    }
+    if ([string](Get-Prop $health.Json 'mode') -eq 'setup') {
+        Stop-Stack '后端在设置模式（配置还不完整），先在向导页里填完，再运行 stack rooms-rebuild' 4
+    }
+    Say '重建房间参照模型'
+    $r = Invoke-StackHttp 'POST' ((Get-BackendUrl $Cfg) + '/api/v1/rooms/rebuild') '{}' 60
+    $j = ConvertFrom-JsonSafe $r.Body
+    if ($r.Status -eq 409) {
+        $code = [string](Get-Prop $j 'code')
+        $msg = [string](Get-Prop $j 'message')
+        if ($code -eq 'unsupported') {
+            if (-not $msg) { $msg = 'AIOS_SPATIAL_COMPUTE=0 关掉了空间与房间计算' }
+            Stop-Stack "空间与房间计算已关闭（AIOS_SPATIAL_COMPUTE=0），没法重建房间模型。$msg" 4
+        }
+        if ($code -eq 'updating') {
+            if (-not $msg) { $msg = '已经有一次重建在跑' }
+            Say "  房间模型正在重建（后端说已经在跑：$msg），接着看进度。" 'Yellow'
+        } else {
+            Stop-Stack "后端拒绝重建房间模型（HTTP 409 $code）：$(Limit-Text $r.Body 300)" 4
+        }
+    } elseif (-not $r.Ok) {
+        Stop-Stack "后端没有接受房间重建（$($r.Error)）：$(Limit-Text $r.Body 300)" 4
+    } else {
+        $acceptedPhase = [string](Get-Prop $j 'phase')
+        if ($acceptedPhase) { Say "  已请求重建房间模型（阶段 $acceptedPhase）" }
+        else { Say '  已请求重建房间模型（后端已接受）' }
+    }
+    $started = Get-Date
+    $deadline = $started.AddSeconds([int]$Cfg.Timeouts.InitSec)
+    $lastStage = ''
+    while ($true) {
+        $hr = Invoke-StackHttp 'GET' ((Get-BackendUrl $Cfg) + '/api/v1/health') '' 8
+        $room = Get-RoomInitState (ConvertFrom-JsonSafe $hr.Body)
+        $stage = Format-RoomStage $room
+        if ($stage -and $stage -ne $lastStage) {
+            Say "  房间重建：$stage"
+            $lastStage = $stage
+        }
+        if ($room.ExplicitBlocked -or $room.Status -eq 'blocked') {
+            $why = [string]$room.Reason
+            if (-not $why) { $why = '没有给出原因' }
+            foreach ($p in @($room.Problems)) { if ($p) { Say "    · $p" 'Red' } }
+            Stop-Stack "房间模型重建没有通过：$why" 4
+        }
+        if (($room.Status -eq 'ready' -or $room.Status -eq 'degraded') -and -not $room.EdgeRecomputeInFlight) {
+            $gen = [string]$room.Generation
+            if (-not $gen) { $gen = '（没有）' }
+            Say "  ✓ 房间模型已就绪（房间数 $($room.Rooms)，面板 $($room.PanelsReady)/$($room.PanelsTotal)，代号 $gen）" 'Green'
+            if ($room.Status -eq 'degraded') {
+                $probs = @($room.Problems | Where-Object { $_ }) -join '；'
+                if (-not $probs) { $probs = [string]$room.Reason }
+                if ($probs) { Say "  注意：仍有缺口：$probs" 'Yellow' }
+            }
+            return 0
+        }
+        if ((Get-Date) -ge $deadline) {
+            $logHint = ''
+            if ($State.ContainsKey('backend') -and $State['backend'].log) { $logHint = " 日志：$($State['backend'].log)。" }
+            Stop-Stack "等了 $($Cfg.Timeouts.InitSec) 秒，房间模型还没重建完（阶段 $($room.Phase)）。$logHint" 4
+        }
+        Start-Sleep -Seconds 2
+    }
+}
+
 # 命令 init：初始化点名的库。服务要先起好（数据库和后端是本套的、而且正常）。
 function Invoke-InitCommand($Cfg, [int[]]$Dbnums) {
     Say "stack init —— $($Cfg.Name)：库 $(@($Dbnums) -join '、')"
@@ -3732,7 +4173,7 @@ function Invoke-InitCommand($Cfg, [int[]]$Dbnums) {
             return 4
         }
     }
-    Invoke-Init $Cfg $state $Dbnums
+    Invoke-Init $Cfg $state $Dbnums -AllowDegradedRooms:$AllowDegradedRooms
     $skipped = @($script:InitSkipped | Where-Object { $null -ne $_ })
     if ($skipped.Count -eq 0) {
         Say '初始化做完了。在 plant3d-web 里刷新一下就能看到这些库的模型；stack smoke 可以再核一遍。' 'Green'
@@ -3849,16 +4290,26 @@ stack $script:StackVersion —— 读一份配置，把数据库、后端、rs-s
             已经在跑的不动；再跑一遍不会多起进程。
             缺省不初始化任何库、不生成模型；配置里 [init] dbnums 点了名才初始化那几个库。
               -NoInit      配置里点了名也不初始化，只起服务
+              -AllowDegradedRooms
+                           房间模型有缺口时仍按配置初始化。缺省遇到缺口就停下（退出码 4）
   down      倒着停：前端、rs-server、后端、数据库。只停本套自己起的。
             数据库和 nginx 先请它们自己退出（数据库发 Ctrl+C，nginx 用 -s quit），等不到再直接结束；
             后端和 rs-server 没有自己退出的入口，是直接结束的。所以后端正在忙（有库在初始化、在做增量、
             库在升级、生成好的模型还没写完）或者问不到它忙不忙的时候，down 什么都不停，说明原因后退出（退出码 6）。
               -Force       后端正在忙也照停（它手上的活会停在半截，下次起来重做）
               -WhatIf      只列出会停哪些进程、怎么停，不真停（也可以写 -DryRun）
-  status    一张表：每个服务的状态、端口、进程号、起的时间、内存、版本；不正常的说出原因和下一步
+  status    一张表：每个服务的状态、端口、进程号、起的时间、内存、版本；不正常的说出原因和下一步。
+            后端在跑、并且报了房间参照模型时，表下面多一行房间状态。
+              -Json        同一份结果写成 JSON（原有字段都在，另加 rooms；没报房间状态时 rooms 为 null）
   init      初始化点名的库：stack init 7997 8000（库号用空格或逗号隔开）。
             初始化 = 把这个库的全部元素解析进数据库，并生成这个库的模型；后端会把系统库和字典库
             一并处理。已经初始化过的库不重复做。服务要先起好。
+            房间参照模型还在初始化时会先等；没通过，或有缺口又没加 -AllowDegradedRooms，就不初始化。
+            做完之后核对房间归属是不是已经自动盖上。
+              -AllowDegradedRooms  同 up：确认缺口无影响后继续
+  rooms-rebuild
+            让后端重新计算房间参照模型，并等到就绪或报出失败。
+            已经有一次在跑时接着看进度。空间计算被关掉（AIOS_SPATIAL_COMPUTE=0）时说明原因并退出。
   smoke     冒烟，三层：
               第 0 层  各个服务在跑并通过检查；后端健康、读得到工程目录、库版本一致；
                        plant-ui 首页；rs-server 的接口和元数据网页
@@ -3895,8 +4346,10 @@ stack $script:StackVersion —— 读一份配置，把数据库、后端、rs-s
   · rs-server：后端健康、库版本一致之后才起；关掉它的自动升级；给它一个干净的运行目录；
     它的配置以后端那份为底生成，MySQL 和数据中心平台几项留空；
     再给 plant-ui 网页版写一份配置，让网页版找得到它。
-    库版本只在等得到的时候等（全新的库后端做完启动时自己写；或者后端正在升级）。等不到的——
-    库里有数据却没有版本记录、版本记录比程序旧——马上说出是哪种情况、在哪做什么，不白等。
+    库版本只在等得到的时候等（全新的库后端做完启动时自己写；房间参照模型还在初始化；或者后端正在升级）。
+    等不到的——库里有数据却没有版本记录、版本记录比程序旧、房间参照模型初始化未通过——马上说出是哪种情况、在哪做什么，不白等。
+  · 初始化库之前先看房间参照模型：还在算就等，没通过或有缺口就停下（-AllowDegradedRooms 才继续有缺口的那种）。
+    做完之后核对房间归属是不是已经自动盖上。要重算：stack rooms-rebuild。
   · 每个服务的环境变量由入口明确给出（stack config 能看到全部），不带调用方环境里的东西。
   · 数据库账号口令沿用后端配置模板里现有的那一对，经环境变量递给数据库；不打印、不上命令行、
     不写进状态文件和日志。
@@ -3943,8 +4396,8 @@ try {
         Show-Help
         exit 0
     }
-    if ('up', 'down', 'status', 'init', 'smoke', 'doctor', 'watch', 'config', 'prepare', '__spawn' -notcontains $commandName) {
-        Write-Host "不认识的命令「$Command」。可用的命令：up、down、status、init、smoke、doctor、watch、config、prepare、help。" -ForegroundColor Red
+    if ('up', 'down', 'status', 'init', 'rooms-rebuild', 'smoke', 'doctor', 'watch', 'config', 'prepare', '__spawn' -notcontains $commandName) {
+        Write-Host "不认识的命令「$Command」。可用的命令：up、down、status、init、rooms-rebuild、smoke、doctor、watch、config、prepare、help。" -ForegroundColor Red
         exit 2
     }
     # 命令后面不带名字的参数：只有 init 收（库号）。别的命令多出来的、还有不认识的开关，都报错，不悄悄吞掉。
@@ -3958,7 +4411,7 @@ try {
     }
     if ($commandName -ne '__spawn' -and $Service) { $extra += "-Service $Service" }
     if ($extra.Count -gt 0) {
-        Write-Host "不认识的参数：$($extra -join ' ')。认识的有 -Config、-WhatIf（-DryRun）、-NoInit、-Level、-Node、-Force、-Seconds；init 后面跟库号。用法见 stack help。" -ForegroundColor Red
+        Write-Host "不认识的参数：$($extra -join ' ')。认识的有 -Config、-WhatIf（-DryRun）、-NoInit、-AllowDegradedRooms、-Json、-Level、-Node、-Force、-Seconds；init 后面跟库号。用法见 stack help。" -ForegroundColor Red
         exit 2
     }
     if ($commandName -eq 'init' -and $initDbnums.Count -eq 0) {
@@ -4013,6 +4466,7 @@ try {
     elseif ($commandName -eq 'status') { $outcome = Invoke-Status $cfg }
     elseif ($commandName -eq 'doctor') { $outcome = Invoke-Doctor $cfg }
     elseif ($commandName -eq 'init') { $outcome = Invoke-InitCommand $cfg $initDbnums }
+    elseif ($commandName -eq 'rooms-rebuild') { $outcome = Invoke-RoomsRebuild $cfg (Read-StackState $cfg) }
     elseif ($commandName -eq 'smoke') { $outcome = Invoke-Smoke $cfg $Level $Node ([bool]$Force) }
     elseif ($commandName -eq 'watch') { $outcome = Invoke-Watch $cfg $Seconds }
     elseif ($commandName -eq 'config') { $outcome = Invoke-ShowConfig $cfg }
