@@ -224,7 +224,7 @@ function clearLogs() {
 // 操作
 // =========================================================================
 const JOB_NAME = { up: '一键启动', down: '全部停止', start: '启动', stop: '停止', restart: '重启', init: '生成模型', doctor: '自检',
-  configure: '保存配置', preview_update: '更新预览', incremental_update: '增量更新' };
+  configure: '保存配置', preview_update: '更新预览', incremental_update: '增量更新', rebuild_rooms: '重新初始化房间模型' };
 // 一次请求为什么没成：服务器给了说法就用它的，没给就报状态码，连不上就说连不上哪一台
 function errWhy(e) {
   if (e && e.status) return /^HTTP \d+$/.test(e.message) ? '服务器返回 ' + e.message : e.message;
@@ -245,6 +245,16 @@ async function runJob(kind, args, confirmReq) {
     }
     return null;
   }
+}
+async function confirmRebuildRooms() {
+  const ok = await askConfirm({
+    title: '重新初始化房间模型？',
+    body: '会重新读取房间数据、预热网格，并重算房间关系。进行期间不能生成模型，做完才能继续。',
+    okLabel: '重新初始化',
+    danger: true
+  });
+  if (!ok) return;
+  await runJob('rebuild_rooms', {}, true);
 }
 async function confirmDown() {
   const st = lastStatus;

@@ -390,6 +390,8 @@ struct Worker {
     backend_ok: bool,
     paused: Option<bool>,
     caught_up: bool,
+    /// 最近一次健康接口里的房间参照。后端不在时清空，门禁不拿过期的「未通过」挡人。
+    room: crate::json::RoomSnap,
     /// 盘上有没有 `pause_mark_path` 那个记号（本线程最后一次写 / 删的结果）。
     pause_mark: bool,
 }
@@ -437,6 +439,7 @@ impl Worker {
             backend_ok: false,
             paused: None,
             caught_up: false,
+            room: crate::json::RoomSnap::default(),
             pause_mark: false,
         }
     }
@@ -535,7 +538,8 @@ impl Worker {
                 self.run_job(JobKind::Down, args, false, false, Vec::new());
             }
             Command::Doctor => self.run_job(JobKind::Doctor, vec!["doctor".into()], false, false, Vec::new()),
-            Command::Init(dbs) => self.begin_init(dbs),
+            Command::Init { dbnums, allow_degraded_rooms } => self.begin_init(dbnums, allow_degraded_rooms),
+            Command::RebuildRooms => self.begin_rebuild_rooms(),
             Command::Configure(form) => self.configure(form),
             Command::ListDbnums => {
                 self.dbnums_until = Instant::now() + Duration::from_secs(600);
@@ -742,13 +746,17 @@ try {{
         self.run_ps_script_job(JobKind::Restart(svc), &format!("restart-{name}"), ps, false);
     }
 
-    fn begin_init(&mut self, dbs: Vec<u32>) {
+    fn begin_init(&mut self, dbs: Vec<u32>, allow_degraded_rooms: bool) {
         if dbs.is_empty() {
             self.notice(NoticeKind::Warning, "生成模型", "没有勾选库：不生成。");
             return;
         }
         if !self.backend_ok {
             self.notice(NoticeKind::Warning, "生成模型", "后端没在跑，先一键启动。");
+            return;
+        }
+        if let Some(msg) = self.room.init_block(allow_degraded_rooms) {
+            self.fail_job(JobKind::Init, msg);
             return;
         }
         if self.job.is_some() {
@@ -769,11 +777,117 @@ try {{
         let repause = was_paused || self.pending_initial_pause;
         self.pending_initial_pause = false;
         let list = dbs.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("、");
-        self.job_line(format!("生成模型：只给库 {list}（stack init：解析进数据库并生成模型）"));
+        self.job_line(format!("生成模型：只给库 {list}（stack init：解析进数据库并生成模型；房间关系随生成自动计算）"));
+        if allow_degraded_rooms {
+            self.job_line("已确认忽略房间模型缺口，继续生成（stack init -AllowDegradedRooms）");
+        }
         let mut args = vec!["init".to_string()];
         args.extend(dbs.iter().map(|d| d.to_string()));
+        if allow_degraded_rooms {
+            args.push("-AllowDegradedRooms".into());
+        }
         self.dbnums_until = Instant::now() + Duration::from_secs(900);
         self.run_job(JobKind::Init, args, repause, false, dbs);
+    }
+
+    /// 没真正跑起来就结束：界面收到 `JobFinished`，不用再配一条提示。
+    fn fail_job(&mut self, kind: JobKind, message: &str) {
+        let id = self.next_job;
+        self.next_job += 1;
+        self.send(UiEvent::JobFinished { id, kind, exit_code: 1, message: message.into() });
+    }
+
+    fn begin_rebuild_rooms(&mut self) {
+        if !self.backend_ok {
+            self.fail_job(JobKind::RebuildRooms, "后端没在跑，先一键启动。");
+            return;
+        }
+        if self.job.is_some() {
+            self.notice(NoticeKind::Warning, "另一个任务在跑", "等它结束再重新初始化房间模型。");
+            return;
+        }
+        if let Err(e) = self.ours_on_port(Svc::Backend) {
+            self.fail_job(JobKind::RebuildRooms, &format!("{e:#}"));
+            return;
+        }
+        let port = self.port(Svc::Backend);
+        let id = self.next_job;
+        self.next_job += 1;
+        self.send(UiEvent::JobStarted { id, kind: JobKind::RebuildRooms });
+        let posted = http::post(port, "/api/v1/rooms/rebuild", "{}", Duration::from_secs(20));
+        match posted {
+            Ok(r) if r.ok() => {
+                self.job_line("已请求重新初始化房间模型（POST /api/v1/rooms/rebuild）");
+                let before_gen = self.room.generation.clone();
+                self.job = Some(Job { id, kind: JobKind::RebuildRooms, started: Instant::now(), lines: Vec::new(), log: None, repause_after: false, fresh: false, dbs: Vec::new(), census_noted: false });
+                self.spawn_room_watch(id, port, before_gen);
+            }
+            Ok(r) => {
+                let message = crate::json::conflict_message(&r.body);
+                self.job_line(message.clone());
+                self.send(UiEvent::JobFinished { id, kind: JobKind::RebuildRooms, exit_code: 1, message });
+            }
+            Err(e) => {
+                let message = format!("POST /api/v1/rooms/rebuild 失败：{e:#}");
+                self.job_line(message.clone());
+                self.send(UiEvent::JobFinished { id, kind: JobKind::RebuildRooms, exit_code: 1, message });
+            }
+        }
+    }
+
+    /// 每 1.5 秒看一次健康接口，把阶段写进任务日志，直到房间模型落到就绪 / 有缺口，或未通过。
+    fn spawn_room_watch(&self, id: u64, port: u16, before_gen: String) {
+        let tx = self.me.clone();
+        let _ = std::thread::Builder::new().name(format!("room-rebuild-{id}")).spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(45 * 60);
+            let mut last = String::new();
+            let mut seen_busy = false;
+            let mut polls = 0u32;
+            let mut misses = 0u32;
+            loop {
+                std::thread::sleep(Duration::from_millis(1500));
+                if Instant::now() > deadline {
+                    let _ = tx.send(Msg::JobLine(id, "房间模型初始化超时（45 分钟内没有完成）".into()));
+                    let _ = tx.send(Msg::JobDone(id, 1));
+                    return;
+                }
+                let room = match http::get(port, "/api/v1/health", Duration::from_secs(8)) {
+                    Ok(r) => r.json().map(|j| crate::json::RoomSnap::from_health(&j)),
+                    Err(_) => None,
+                };
+                let Some(room) = room else {
+                    misses += 1;
+                    if misses == 1 || misses % 10 == 0 {
+                        let _ = tx.send(Msg::JobLine(id, "房间模型：健康接口暂时没应答，继续等".into()));
+                    }
+                    continue;
+                };
+                misses = 0;
+                polls += 1;
+                let line = room.stage_line();
+                if line != last {
+                    last = line.clone();
+                    let _ = tx.send(Msg::JobLine(id, line));
+                }
+                let busy = room.status == "loading" || room.edge;
+                if busy {
+                    seen_busy = true;
+                }
+                if room.status == "blocked" || room.status == "unsupported" {
+                    let why = if room.error.is_empty() { room.stage_line() } else { room.error.clone() };
+                    let _ = tx.send(Msg::JobLine(id, why));
+                    let _ = tx.send(Msg::JobDone(id, 1));
+                    return;
+                }
+                let settled = matches!(room.status.as_str(), "ready" | "degraded") && !room.edge;
+                let moved = seen_busy || (!before_gen.is_empty() && room.generation != before_gen) || polls >= 3;
+                if settled && moved {
+                    let _ = tx.send(Msg::JobLine(id, room.summary_line()));
+                    let _ = tx.send(Msg::JobDone(id, 0));
+                    return;
+                }
+            }
+        });
     }
 
     fn configure(&mut self, form: ProjectForm) {
@@ -954,6 +1068,13 @@ try {{
         let Some(job) = self.job.take() else { return };
         let secs = job.started.elapsed().as_secs_f64();
         let last = job.lines.iter().rev().find(|l| !l.trim().is_empty() && !l.starts_with("（stderr）")).cloned().unwrap_or_default();
+        if job.kind == JobKind::RebuildRooms {
+            let message = if last.is_empty() { if code == 0 { "房间模型初始化结束".into() } else { "房间模型初始化失败".into() } } else { last };
+            self.job_line(format!("重新初始化房间模型结束：退出码 {code}，用时 {secs:.1} 秒"));
+            self.send(UiEvent::JobFinished { id, kind: job.kind, exit_code: code, message });
+            self.poll();
+            return;
+        }
         self.job_line(format!("stack {} 结束：退出码 {code}，用时 {secs:.1} 秒", job.kind.label()));
         match job.kind {
             JobKind::Up | JobKind::Start(_) | JobKind::Restart(_) => {
@@ -1152,15 +1273,22 @@ try {{
             job.census_noted = true;
             self.job_line("生成期间后端健康接口的按库统计（dbnum_consistency）没在限时内算完：库在忙，面板这段时间不把它当降级");
         }
-        let backend = backend_json.as_ref().filter(|_| backend_up).map(|j| BackendHealth {
-            status: if quiet { "ok".into() } else { j.get("status").text() },
-            degraded_sections: if quiet { Vec::new() } else { j.get("degraded_sections").arr().iter().map(|v| v.text()).collect() },
-            mdb_closure_status: j.at(&["mdb_closure", "status"]).str().unwrap_or("ok").to_string(),
-            worker_alive: j.get("worker_alive").bool().unwrap_or(false),
-            worker_idle_secs: j.get("worker_idle_secs").u64().unwrap_or(0),
-            requests_total: None,
-            queue_paused: j.get("queue_paused").bool().unwrap_or(false),
-            storage_caught_up: j.at(&["storage_version", "caught_up"]).bool().unwrap_or(false),
+        let room = backend_json.as_ref().map(crate::json::RoomSnap::from_health).unwrap_or_default();
+        self.room = if backend_up { room.clone() } else { crate::json::RoomSnap::default() };
+        let backend = backend_json.as_ref().filter(|_| backend_up).map(|j| {
+            let mut health = BackendHealth {
+                status: if quiet { "ok".into() } else { j.get("status").text() },
+                degraded_sections: if quiet { Vec::new() } else { j.get("degraded_sections").arr().iter().map(|v| v.text()).collect() },
+                mdb_closure_status: j.at(&["mdb_closure", "status"]).str().unwrap_or("ok").to_string(),
+                worker_alive: j.get("worker_alive").bool().unwrap_or(false),
+                worker_idle_secs: j.get("worker_idle_secs").u64().unwrap_or(0),
+                requests_total: None,
+                queue_paused: j.get("queue_paused").bool().unwrap_or(false),
+                storage_caught_up: j.at(&["storage_version", "caught_up"]).bool().unwrap_or(false),
+                ..Default::default()
+            };
+            room.apply(&mut health);
+            health
         });
         self.backend_ok = backend_up;
         self.paused = backend.as_ref().map(|b| b.queue_paused);

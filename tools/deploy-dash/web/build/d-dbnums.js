@@ -62,10 +62,31 @@ function toggleAllDbnums(on) {
   }
   syncDbnumSel();
 }
+function roomGateText() {
+  const b = lastStatus && lastStatus.backend;
+  const status = (b && b.room_status) || '';
+  const edge = !!(b && b.room_edge_recompute_in_flight);
+  const allow = !!(byId('room-allow-degraded') && byId('room-allow-degraded').checked);
+  if (status === 'loading' || edge) return '房间参照模型正在初始化中，请等待完成后再生成模型';
+  if (status === 'blocked') return '房间参照模型初始化未通过，请先执行「重新初始化房间模型」';
+  if (status === 'degraded' && !allow) return '房间参照模型存在缺口，请先重新初始化房间模型或勾选确认忽略缺口继续';
+  return '';
+}
 function syncDbnumSel() {
   const n = selectedDbnums.size;
+  const b = lastStatus && lastStatus.backend;
+  const status = (b && b.room_status) || '';
+  const degraded = status === 'degraded';
+  const hard = status === 'loading' || status === 'blocked' || !!(b && b.room_edge_recompute_in_flight);
+  const gate = roomGateText();
+  setHidden('dbnum-room-gate', !(hard || degraded));
+  const gateEl = byId('dbnum-room-gate');
+  gateEl.classList.toggle('bad', status === 'blocked');
+  gateEl.classList.toggle('warn', degraded);
+  setText('dbnum-room-gate-text', gate || (degraded ? '房间参照模型存在缺口。勾选确认后可以继续生成。' : ''));
+  setHidden('room-allow-wrap', !degraded);
   setText('dbnum-sel-count', n ? `已选 ${n} 个库` : '');
-  setOff('btn-dbnums-run', n === 0, n === 0 ? '先勾选至少一个库' : '');
+  setOff('btn-dbnums-run', n === 0 || !!gate, n === 0 ? '先勾选至少一个库' : gate);
   const rows = dbnumRows();
   const sel = rows.filter(r => r.classList.contains('selected')).length;
   const all = byId('dbnum-all');
@@ -76,13 +97,20 @@ function syncDbnumSel() {
 async function triggerDbnums() {
   const arr = [...selectedDbnums];
   if (!arr.length) return;
+  const gate = roomGateText();
+  if (gate) { toast(gate, gate.indexOf('未通过') >= 0 ? 'bad' : 'warn'); return; }
+  const b = lastStatus && lastStatus.backend;
+  const degraded = b && b.room_status === 'degraded';
+  const allow = !!(byId('room-allow-degraded') && byId('room-allow-degraded').checked);
   const shown = arr.slice().sort((a, b) => a - b);
   const ok = await askConfirm({
     title: `生成 ${arr.length} 个库的模型？`,
-    body: '库号：' + shown.slice(0, 40).join('、') + (shown.length > 40 ? ` 等 ${shown.length} 个` : ''),
+    body: '库号：' + shown.slice(0, 40).join('、') + (shown.length > 40 ? ` 等 ${shown.length} 个` : '') + '\n生成模型时会自动计算房间关系。',
     okLabel: '开始生成'
   });
   if (!ok) return;
-  const res = await runJob('init', { dbnums: arr }, false);
+  const args = { dbnums: arr };
+  if (degraded && allow) args.allow_degraded_rooms = true;
+  const res = await runJob('init', args, true);
   if (res) switchView('overview');
 }

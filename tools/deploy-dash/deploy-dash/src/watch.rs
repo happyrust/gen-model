@@ -242,7 +242,8 @@ impl Watcher {
             Command::StartService(s) => ("启动服务", Some(JobKind::Start(*s))),
             Command::StopService { svc, .. } => ("停止服务", Some(JobKind::Stop(*svc))),
             Command::RestartService(s) => ("重启服务", Some(JobKind::Restart(*s))),
-            Command::Init(_) => ("生成模型", Some(JobKind::Init)),
+            Command::Init { .. } => ("生成模型", Some(JobKind::Init)),
+            Command::RebuildRooms => ("重新初始化房间模型", Some(JobKind::RebuildRooms)),
             Command::Doctor => ("自检", Some(JobKind::Doctor)),
             Command::Configure(_) => ("改配置", Some(JobKind::Configure)),
             Command::PreviewUpdate(_) | Command::IncrementalUpdate(_) => ("增量更新", None),
@@ -479,7 +480,7 @@ impl Watcher {
 }
 
 fn backend_health(j: &Json) -> BackendHealth {
-    BackendHealth {
+    let mut health = BackendHealth {
         status: j.get("status").text(),
         degraded_sections: j.get("degraded_sections").arr().iter().map(|v| v.text()).collect(),
         mdb_closure_status: j.at(&["mdb_closure", "status"]).str().unwrap_or("ok").to_string(),
@@ -488,7 +489,10 @@ fn backend_health(j: &Json) -> BackendHealth {
         requests_total: None,
         queue_paused: j.get("queue_paused").bool().unwrap_or(false),
         storage_caught_up: j.at(&["storage_version", "caught_up"]).bool().unwrap_or(false),
-    }
+        ..Default::default()
+    };
+    crate::json::RoomSnap::from_health(j).apply(&mut health);
+    health
 }
 
 /// `/api/v1/queue` 的 rows（或任务列表）→ 后端任务磁贴的行；不是在跑 / 排队的数进 held。

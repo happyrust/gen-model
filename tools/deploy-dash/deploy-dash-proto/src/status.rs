@@ -159,6 +159,60 @@ pub struct BackendHealth {
     /// 队列暂停 = 增量同步关。
     pub queue_paused: bool,
     pub storage_caught_up: bool,
+    /// 房间参照模型（`/api/v1/health` 的 `room_build.resident.status`）。
+    /// `ready` / `loading` / `degraded` / `blocked` / `unsupported` / `disabled`；空串 = 老代理没报，或健康接口里没有这一节。
+    /// 缺省不写出：老快照往返仍和原文一致。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub room_status: String,
+    /// 当前加载或重算阶段，如 `source-snapshot`、`mesh-warm`、`edge-recompute`。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub room_phase: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub room_rooms: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub room_panels_ready: u32,
+    /// `resident.registered_panels`。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub room_panels_total: u32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub room_edge_recompute_in_flight: bool,
+    /// `alignment_debt.owed_dbnums` 的个数；没有债是 0。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub room_owed_dbnums: u32,
+    /// 最多 16 条。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub room_problems: Vec<String>,
+    /// `last_failure.reason`，或 `unsupported` 的 `reason`，或 `blocked` 时的第一条问题。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub room_error: String,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+impl BackendHealth {
+    /// 生成模型之前的房间门禁。空状态（老后端没报）放行。
+    pub fn room_init_block(&self, allow_degraded: bool) -> Option<&'static str> {
+        room_init_block(&self.room_status, self.room_edge_recompute_in_flight, allow_degraded)
+    }
+}
+
+/// 同 [`BackendHealth::room_init_block`]。`edge` 为真时按「正在重算」挡，不论 `status` 写的是什么。
+pub fn room_init_block(status: &str, edge: bool, allow_degraded: bool) -> Option<&'static str> {
+    if status == "loading" || edge {
+        Some("房间参照模型正在初始化中，请等待完成后再生成模型")
+    } else if status == "blocked" {
+        Some("房间参照模型初始化未通过，请先执行「重新初始化房间模型」")
+    } else if status == "degraded" && !allow_degraded {
+        Some("房间参照模型存在缺口，请先重新初始化房间模型或勾选确认忽略缺口继续")
+    } else {
+        None
+    }
 }
 
 /// 后端任务（面板 `model::BackendJobs`）。

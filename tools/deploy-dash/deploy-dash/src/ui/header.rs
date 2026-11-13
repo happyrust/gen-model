@@ -307,6 +307,7 @@ impl DashApp {
                         .item(PopupMenuItem::new("增量更新…").disabled(!backend_up || busy).on_click(act(|a, w, c| a.open_db_dialog(DialogKind::Update, w, c))))
                 };
                 let menu = menu
+                    .item(PopupMenuItem::new("重新初始化房间模型…").disabled(!backend_up || busy).on_click(act(|a, w, c| a.confirm_rebuild_rooms(w, c))))
                     .item(PopupMenuItem::new("自检").disabled(!configured || busy).on_click(act(|a, w, c| {
                         a.run_doctor(c);
                         a.config_step = 1;

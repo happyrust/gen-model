@@ -534,6 +534,18 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
 .doc-notes{margin:8px 0 0;padding:0;list-style:none;font-size:12px;color:var(--ink2)}
 .doc-notes li{padding:1px 0}
 @media (max-width:820px){.log-line{gap:2px}}
+.room-body{display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;padding:12px 16px}
+.room-meta{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+.room-line{font-size:13px;color:var(--ink)}
+.room-sub{font-size:12px;color:var(--muted)}
+.room-err{font-size:12px;color:var(--bad-text);white-space:pre-wrap}
+.room-err.warn{color:var(--warn-text)}
+.st-pill.ok{background:var(--ok-bg);color:var(--ok-ink)}
+.st-pill.busy{background:var(--accent-bg);color:var(--accent-text)}
+.room-gate{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin:0 16px 12px;padding:10px 12px;border-radius:var(--radius);background:var(--soft);font-size:13px;color:var(--ink2)}
+.room-gate.bad{background:var(--bad-bg);color:var(--bad-ink)}
+.room-gate.warn{background:var(--warn-bg);color:var(--warn-ink)}
+.room-allow{display:flex;align-items:center;gap:8px;font-size:13px}
 </style>
 </head>
 <body>
@@ -713,6 +725,26 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
       </div>
     </section>
 
+    <section class="panel-card" id="room-card" aria-label="房间模型">
+      <div class="card-head">
+        <div class="card-head-left">
+          <h2 class="card-title">房间模型</h2>
+          <span id="room-counts" class="card-note"></span>
+        </div>
+        <div class="card-tools">
+          <button class="btn-sm" id="btn-room-rebuild" onclick="confirmRebuildRooms()" aria-disabled="true">重新初始化房间模型…</button>
+        </div>
+      </div>
+      <div class="room-body">
+        <span class="st-pill off" id="room-badge">未知</span>
+        <div class="room-meta">
+          <div class="room-line" id="room-line">还没有房间模型状态</div>
+          <div class="room-sub" id="room-phase"></div>
+          <div class="room-err" id="room-error"></div>
+        </div>
+      </div>
+    </section>
+
     <section class="panel-card log-card" id="log-card" aria-label="日志">
       <div class="card-head">
         <div class="log-left">
@@ -758,6 +790,12 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
         <button class="primary" id="btn-dbnums-run" onclick="triggerDbnums()" aria-disabled="true" data-tip="先勾选至少一个库">生成所选库的模型…</button>
       </div>
     </div>
+    <div class="room-gate hidden" id="dbnum-room-gate">
+      <div id="dbnum-room-gate-text"></div>
+      <label class="room-allow hidden" id="room-allow-wrap"><input type="checkbox" id="room-allow-degraded" onchange="syncDbnumSel()">已知悉房间模型缺口，允许继续生成模型</label>
+      <button class="btn-sm" id="btn-dbnum-rebuild" onclick="confirmRebuildRooms()">重新初始化房间模型…</button>
+    </div>
+    <p class="card-note" id="dbnum-room-note">生成模型时会自动计算房间关系。</p>
     <div class="table-scroll tall">
       <table class="data-table">
         <thead><tr>
@@ -1971,6 +2009,13 @@ function deriveProblems(st, trend, live) {
         act: st.urls && st.urls.backend ? { label: '打开后端设置页', href: st.urls.backend } : null });
     }
   }
+  if (be && be.state === 'ok' && bh && bh.room_status === 'blocked') {
+    const detail = bh.room_error || (bh.room_problems && bh.room_problems[0]) || '请先重新初始化房间模型';
+    out.push({ rank: 4, sev: 'bad', key: 'room-blocked', svc: 'backend', text: `房间模型未通过 · ${detail}`, sub: '生成模型之前要先重新初始化房间模型', act: { label: '重新初始化房间模型', run: () => confirmRebuildRooms() } });
+  } else if (be && be.state === 'ok' && bh && bh.room_status === 'degraded') {
+    const detail = (bh.room_problems && bh.room_problems[0]) || bh.room_error || (bh.room_owed_dbnums ? `还欠 ${bh.room_owed_dbnums} 个库` : '房间数据有缺口');
+    out.push({ rank: 5, sev: 'warn', key: 'room-degraded', svc: 'backend', text: `房间模型有缺口 · ${detail}`, sub: '可以重新初始化，或在生成模型时确认忽略缺口', act: { label: '重新初始化房间模型', run: () => confirmRebuildRooms() } });
+  }
   // P8 后端任务失败
   const fails = (st.jobs_summary && st.jobs_summary.failures_24h) || [];
   if (fails.length) {
@@ -2010,7 +2055,7 @@ function deriveOverall(st, problems) {
   if ((job && ['down', 'stop'].includes(job.kind)) || /(^|\W)down(\W|$)/.test(lockCmd)) return { key: 'stopping', word: '停止中', icon: '', tone: 'busy', count };
   if (!en.some(hasProc)) return { key: 'stopped', word: '已停止', icon: 'square', tone: 'off', count };
   const red = problems.some(p => p.sev === 'bad');
-  const degraded = problems.some(p => p.key === 'degraded');
+  const degraded = problems.some(p => p.key === 'degraded' || p.key === 'room-degraded');
   if (en.length && okN === en.length && !degraded && !red) return { key: 'ok', word: '全部正常', icon: 'check', tone: 'ok', count };
   return { key: 'partial', word: '部分异常', icon: red ? 'x' : 'alert', tone: red ? 'bad' : 'warn', count };
 }
@@ -2119,6 +2164,7 @@ function renderStatus(st) {
   renderJobBanner(job);
   renderKpis(st, ctx);
   renderServices(st, ctx);
+  renderRoom(st);
   renderFooter(st);
   renderFleetSidebar();
   Tip.sync();
@@ -2163,6 +2209,7 @@ function renderEmpty(cs) {
     ? '<tr><td colspan="8"><span class="skel skel-bar"></span></td></tr>'.repeat(4)
     : '<tr><td colspan="8" class="empty-cell">还没有拿到过这台服务器的状态</td></tr>';
   if (tbody._h !== html) { tbody.innerHTML = html; tbody._h = html; }
+  renderRoom(null);
   setText('top-host', activeBase ? hostOf(activeBase) : location.host);
   setHidden('top-proj', true);
   setText('foot-left', '运行目录 —');
@@ -2170,6 +2217,44 @@ function renderEmpty(cs) {
   renderFleetSidebar();
 }
 
+function roomWord(status) {
+  return { ready: '已就绪', loading: '初始化中', degraded: '有缺口', blocked: '未通过', unsupported: '不支持', disabled: '已关闭' }[status] || '未知';
+}
+function roomPhaseWord(phase) {
+  return { 'startup-pending': '等待启动', 'spatial-tree': '空间树', 'source-snapshot': '读取房间数据', 'mesh-warm': '预热网格', 'edge-recompute': '重算房间关系' }[phase] || phase || '';
+}
+function renderRoom(st) {
+  const b = st && st.backend;
+  const status = (b && b.room_status) || '';
+  const badge = byId('room-badge');
+  const err = byId('room-error');
+  if (!status) {
+    badge.className = 'st-pill off';
+    badge.textContent = '未知';
+    setText('room-counts', '');
+    setText('room-line', st ? '健康接口没有房间模型状态' : '还没有房间模型状态');
+    setText('room-phase', '');
+    err.textContent = '';
+    err.className = 'room-err';
+    setOff('btn-room-rebuild', true, st ? '后端没有报告房间模型' : '');
+    return;
+  }
+  const edge = !!b.room_edge_recompute_in_flight;
+  const tone = status === 'ready' ? 'ok' : (status === 'loading' || edge) ? 'busy' : status === 'blocked' ? 'bad' : (status === 'degraded' || status === 'unsupported') ? 'warn' : 'off';
+  badge.className = 'st-pill ' + tone;
+  badge.textContent = roomWord(status);
+  const rooms = b.room_rooms || 0, ready = b.room_panels_ready || 0, total = b.room_panels_total || 0;
+  setText('room-counts', `${rooms} 间房 · ${ready}/${total} 块面板`);
+  const phase = roomPhaseWord(edge ? 'edge-recompute' : (b.room_phase || ''));
+  setText('room-line', status === 'ready' ? `就绪 ${rooms} 间房` : (status === 'loading' || edge) ? (phase ? `初始化中 · ${phase}` : '初始化中') : roomWord(status));
+  setText('room-phase', (status === 'loading' || edge) && phase ? `当前阶段：${phase}` : '');
+  const detail = b.room_error || ((b.room_problems && b.room_problems[0]) || '');
+  err.textContent = (status === 'blocked' || status === 'degraded' || status === 'unsupported') ? detail : '';
+  err.className = 'room-err' + (status === 'degraded' ? ' warn' : '');
+  const up = (st.services || []).some(s => s.name === 'backend' && s.state === 'ok');
+  const busy = !!activeJob(st);
+  setOff('btn-room-rebuild', !up || busy, !up ? '后端没在跑' : (busy ? '有任务在跑' : ''));
+}
 function renderTop(st) {
   const name = (st.stack && st.stack.name) || '';
   const host = byId('top-host');
@@ -2966,7 +3051,7 @@ function clearLogs() {
 // 操作
 // =========================================================================
 const JOB_NAME = { up: '一键启动', down: '全部停止', start: '启动', stop: '停止', restart: '重启', init: '生成模型', doctor: '自检',
-  configure: '保存配置', preview_update: '更新预览', incremental_update: '增量更新' };
+  configure: '保存配置', preview_update: '更新预览', incremental_update: '增量更新', rebuild_rooms: '重新初始化房间模型' };
 // 一次请求为什么没成：服务器给了说法就用它的，没给就报状态码，连不上就说连不上哪一台
 function errWhy(e) {
   if (e && e.status) return /^HTTP \d+$/.test(e.message) ? '服务器返回 ' + e.message : e.message;
@@ -2987,6 +3072,16 @@ async function runJob(kind, args, confirmReq) {
     }
     return null;
   }
+}
+async function confirmRebuildRooms() {
+  const ok = await askConfirm({
+    title: '重新初始化房间模型？',
+    body: '会重新读取房间数据、预热网格，并重算房间关系。进行期间不能生成模型，做完才能继续。',
+    okLabel: '重新初始化',
+    danger: true
+  });
+  if (!ok) return;
+  await runJob('rebuild_rooms', {}, true);
 }
 async function confirmDown() {
   const st = lastStatus;
@@ -3110,10 +3205,31 @@ function toggleAllDbnums(on) {
   }
   syncDbnumSel();
 }
+function roomGateText() {
+  const b = lastStatus && lastStatus.backend;
+  const status = (b && b.room_status) || '';
+  const edge = !!(b && b.room_edge_recompute_in_flight);
+  const allow = !!(byId('room-allow-degraded') && byId('room-allow-degraded').checked);
+  if (status === 'loading' || edge) return '房间参照模型正在初始化中，请等待完成后再生成模型';
+  if (status === 'blocked') return '房间参照模型初始化未通过，请先执行「重新初始化房间模型」';
+  if (status === 'degraded' && !allow) return '房间参照模型存在缺口，请先重新初始化房间模型或勾选确认忽略缺口继续';
+  return '';
+}
 function syncDbnumSel() {
   const n = selectedDbnums.size;
+  const b = lastStatus && lastStatus.backend;
+  const status = (b && b.room_status) || '';
+  const degraded = status === 'degraded';
+  const hard = status === 'loading' || status === 'blocked' || !!(b && b.room_edge_recompute_in_flight);
+  const gate = roomGateText();
+  setHidden('dbnum-room-gate', !(hard || degraded));
+  const gateEl = byId('dbnum-room-gate');
+  gateEl.classList.toggle('bad', status === 'blocked');
+  gateEl.classList.toggle('warn', degraded);
+  setText('dbnum-room-gate-text', gate || (degraded ? '房间参照模型存在缺口。勾选确认后可以继续生成。' : ''));
+  setHidden('room-allow-wrap', !degraded);
   setText('dbnum-sel-count', n ? `已选 ${n} 个库` : '');
-  setOff('btn-dbnums-run', n === 0, n === 0 ? '先勾选至少一个库' : '');
+  setOff('btn-dbnums-run', n === 0 || !!gate, n === 0 ? '先勾选至少一个库' : gate);
   const rows = dbnumRows();
   const sel = rows.filter(r => r.classList.contains('selected')).length;
   const all = byId('dbnum-all');
@@ -3124,14 +3240,21 @@ function syncDbnumSel() {
 async function triggerDbnums() {
   const arr = [...selectedDbnums];
   if (!arr.length) return;
+  const gate = roomGateText();
+  if (gate) { toast(gate, gate.indexOf('未通过') >= 0 ? 'bad' : 'warn'); return; }
+  const b = lastStatus && lastStatus.backend;
+  const degraded = b && b.room_status === 'degraded';
+  const allow = !!(byId('room-allow-degraded') && byId('room-allow-degraded').checked);
   const shown = arr.slice().sort((a, b) => a - b);
   const ok = await askConfirm({
     title: `生成 ${arr.length} 个库的模型？`,
-    body: '库号：' + shown.slice(0, 40).join('、') + (shown.length > 40 ? ` 等 ${shown.length} 个` : ''),
+    body: '库号：' + shown.slice(0, 40).join('、') + (shown.length > 40 ? ` 等 ${shown.length} 个` : '') + '\n生成模型时会自动计算房间关系。',
     okLabel: '开始生成'
   });
   if (!ok) return;
-  const res = await runJob('init', { dbnums: arr }, false);
+  const args = { dbnums: arr };
+  if (degraded && allow) args.allow_degraded_rooms = true;
+  const res = await runJob('init', args, true);
   if (res) switchView('overview');
 }
 

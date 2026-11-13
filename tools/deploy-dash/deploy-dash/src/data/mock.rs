@@ -121,6 +121,8 @@ enum Payload {
     Init(Vec<u32>),
     Update(Vec<u32>),
     Preview(Vec<u32>),
+    /// 重新初始化房间模型走到第几步（0 起）。
+    Rebuild(u8),
 }
 
 struct Job {
@@ -159,6 +161,15 @@ struct Sim {
     last_metrics: Instant,
     last_jobs: Instant,
     start_fixture: Fixture,
+    room_status: String,
+    room_phase: String,
+    room_rooms: u32,
+    room_panels_ready: u32,
+    room_panels_total: u32,
+    room_edge: bool,
+    room_owed: u32,
+    room_problems: Vec<String>,
+    room_error: String,
 }
 
 const BOOT: [f64; 4] = [1.6, 3.2, 2.0, 1.4];
@@ -200,6 +211,15 @@ impl Sim {
             last_metrics: now - Duration::from_secs(10),
             last_jobs: now - Duration::from_secs(10),
             start_fixture: opts.start,
+            room_status: "ready".into(),
+            room_phase: String::new(),
+            room_rooms: 12,
+            room_panels_ready: 40,
+            room_panels_total: 40,
+            room_edge: false,
+            room_owed: 0,
+            room_problems: Vec::new(),
+            room_error: String::new(),
         }
     }
 
@@ -340,7 +360,20 @@ impl Sim {
             }
             Command::Doctor => (JobKind::Doctor, Vec::new(), Payload::Doctor),
             Command::Configure(form) => (JobKind::Configure, Vec::new(), Payload::Configure(form)),
-            Command::Init(dbs) => (JobKind::Init, Vec::new(), Payload::Init(dbs)),
+            Command::Init { dbnums, allow_degraded_rooms } => {
+                if let Some(msg) = room_init_block(&self.room_status, self.room_edge, allow_degraded_rooms) {
+                    self.send(UiEvent::JobStarted { id, kind: JobKind::Init });
+                    self.send(UiEvent::JobFinished { id, kind: JobKind::Init, exit_code: 1, message: msg.into() });
+                    return;
+                }
+                (JobKind::Init, Vec::new(), Payload::Init(dbnums))
+            }
+            Command::RebuildRooms => {
+                self.room_status = "loading".into();
+                self.room_phase = "source-snapshot".into();
+                self.room_edge = false;
+                (JobKind::RebuildRooms, Vec::new(), Payload::Rebuild(0))
+            }
             Command::PreviewUpdate(dbs) => (JobKind::Update, Vec::new(), Payload::Preview(dbs)),
             Command::IncrementalUpdate(dbs) => (JobKind::Update, Vec::new(), Payload::Update(dbs)),
             _ => return,
@@ -350,9 +383,13 @@ impl Sim {
             Payload::Doctor => Some(now + Duration::from_millis(1600)),
             Payload::Configure(_) => Some(now + Duration::from_millis(700)),
             Payload::Init(_) | Payload::Update(_) | Payload::Preview(_) => Some(now + Duration::from_millis(600)),
+            Payload::Rebuild(_) => Some(now + Duration::from_millis(400)),
         };
         let label = kind.label();
         self.send(UiEvent::JobStarted { id, kind });
+        if matches!(payload, Payload::Rebuild(_)) {
+            self.log(LogSource::Job, "房间模型：source-snapshot 文件 1/2，网格 0/4".into());
+        }
         if kind.is_lifecycle() {
             let word = if kind.is_stopping() { "down" } else { "up" };
             self.log(LogSource::Job, format!("{word}：开始「{label}」（进程 {}，模拟）", std::process::id()));
@@ -441,8 +478,72 @@ impl Sim {
                 self.notice(NoticeKind::Success, "已提交增量更新", format!("库 {list}"));
                 self.send(UiEvent::JobFinished { id: job.id, kind: job.kind, exit_code: 0, message: String::new() });
             }
+            Payload::Rebuild(step) => {
+                if let Some(next) = self.rebuild_tick(step) {
+                    job.payload = Payload::Rebuild(next);
+                    job.step_until = Some(now + Duration::from_millis(400));
+                    self.push_snapshot();
+                    self.job = Some(job);
+                } else {
+                    let message = "房间模型已就绪：12 间房 · 40/40 块面板".into();
+                    self.send(UiEvent::JobFinished { id: job.id, kind: job.kind, exit_code: 0, message });
+                    self.push_snapshot();
+                }
+            }
             Payload::None => {}
         }
+    }
+
+    fn rebuild_tick(&mut self, step: u8) -> Option<u8> {
+        match step {
+            0 => {
+                self.room_status = "loading".into();
+                self.room_phase = "mesh-warm".into();
+                self.room_edge = false;
+                self.log(LogSource::Job, "房间模型：mesh-warm 网格 2/4".into());
+                Some(1)
+            }
+            1 => {
+                self.room_status = "loading".into();
+                self.room_phase = "edge-recompute".into();
+                self.room_edge = true;
+                self.log(LogSource::Job, "房间模型：edge-recompute 1/4".into());
+                Some(2)
+            }
+            2 => {
+                self.log(LogSource::Job, "房间模型：edge-recompute 4/4".into());
+                Some(3)
+            }
+            _ => {
+                self.reset_room();
+                self.log(LogSource::Job, "房间模型已就绪：12 间房 · 40/40 块面板".into());
+                None
+            }
+        }
+    }
+
+    fn reset_room(&mut self) {
+        self.room_status = "ready".into();
+        self.room_phase.clear();
+        self.room_rooms = 12;
+        self.room_panels_ready = 40;
+        self.room_panels_total = 40;
+        self.room_edge = false;
+        self.room_owed = 0;
+        self.room_problems.clear();
+        self.room_error.clear();
+    }
+
+    fn apply_room(&self, h: &mut BackendHealth) {
+        h.room_status = self.room_status.clone();
+        h.room_phase = self.room_phase.clone();
+        h.room_rooms = self.room_rooms;
+        h.room_panels_ready = self.room_panels_ready;
+        h.room_panels_total = self.room_panels_total;
+        h.room_edge_recompute_in_flight = self.room_edge;
+        h.room_owed_dbnums = self.room_owed;
+        h.room_problems = self.room_problems.clone();
+        h.room_error = self.room_error.clone();
     }
 
     fn begin_step(&mut self, step: Step) -> f64 {
@@ -631,6 +732,7 @@ impl Sim {
 
     fn apply_fixture(&mut self, f: Fixture) {
         self.job = None;
+        self.reset_room();
         self.paused = false;
         self.failures.clear();
         self.queue.clear();
@@ -828,15 +930,20 @@ impl Sim {
             });
         }
         let lifecycle = self.job.as_ref().filter(|j| j.kind.is_lifecycle());
-        let backend = (self.svcs[1].state == SvcState::Ok).then(|| BackendHealth {
-            status: "ok".into(),
-            degraded_sections: Vec::new(),
-            mdb_closure_status: "ok".into(),
-            worker_alive: true,
-            worker_idle_secs: if self.queue.is_empty() { 4 } else { 0 },
-            requests_total: Some(self.requests),
-            queue_paused: self.paused,
-            storage_caught_up: true,
+        let backend = (self.svcs[1].state == SvcState::Ok).then(|| {
+            let mut health = BackendHealth {
+                status: "ok".into(),
+                degraded_sections: Vec::new(),
+                mdb_closure_status: "ok".into(),
+                worker_alive: true,
+                worker_idle_secs: if self.queue.is_empty() { 4 } else { 0 },
+                requests_total: Some(self.requests),
+                queue_paused: self.paused,
+                storage_caught_up: true,
+                ..Default::default()
+            };
+            self.apply_room(&mut health);
+            health
         });
         let snap = StackSnapshot {
             generated_at: SystemTime::now(),

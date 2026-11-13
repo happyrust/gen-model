@@ -80,8 +80,18 @@ impl Render for DialogView {
             );
         }
 
+        let room = a.st.snapshot.as_ref().and_then(|s| s.backend.as_ref());
+        let room_status = room.map(|b| b.room_status.clone()).unwrap_or_default();
+        let room_edge = room.is_some_and(|b| b.room_edge_recompute_in_flight);
+        let allow = a.allow_degraded_rooms;
+        let degraded = room_status == "degraded";
+        let hard = room_status == "loading" || room_status == "blocked" || room_edge;
+        let gate = crate::model::room_init_block(&room_status, room_edge, allow);
+        let room_detail = room
+            .map(|b| if !b.room_error.is_empty() { b.room_error.clone() } else { b.room_problems.first().cloned().unwrap_or_default() })
+            .unwrap_or_default();
         let body_note = match kind {
-            DialogKind::Init => "每个库要解析全部元素并生成模型，大库要几个小时、占用大量内存。超过 10 分钟面板只是不再等，后端里照常跑。",
+            DialogKind::Init => "每个库要解析全部元素并生成模型，大库要几个小时、占用大量内存。超过 10 分钟面板只是不再等，后端里照常跑。生成模型时会自动计算房间关系。",
             DialogKind::Update => "只列已经初始化的库，必须明确勾选；先预览变化，再更新有变化的库。",
         };
         let n = picked.len();
@@ -93,9 +103,10 @@ impl Render for DialogView {
             DialogKind::Init => {
                 let w = weak.clone();
                 let dbs = picked.clone();
-                footer = footer.child(Button::new("dlg-init").primary().label(format!("初始化 {n} 个库")).disabled(n == 0).on_click(move |_, window, cx| {
+                footer = footer.child(Button::new("dlg-init").primary().label(format!("初始化 {n} 个库")).disabled(n == 0 || hard || (degraded && !allow)).on_click(move |_, window, cx| {
                     let dbs = dbs.clone();
-                    let _ = w.update(cx, |app, _| app.cmd(Command::Init(dbs)));
+                    let allow_flag = degraded && allow;
+                    let _ = w.update(cx, |app, _| app.cmd(Command::Init { dbnums: dbs, allow_degraded_rooms: allow_flag }));
                     window.close_dialog(cx);
                 }));
             }
@@ -121,6 +132,38 @@ impl Render for DialogView {
             .gap_4()
             .child(div().text_xs().text_color(t.muted).child(body_note))
             .child(list)
+            .when(kind == DialogKind::Init && (hard || degraded), |this| {
+                let tone = if room_status == "blocked" { t.bad_text } else if degraded { t.warn_text } else { t.accent };
+                let text = if room_detail.is_empty() { gate.unwrap_or("").to_string() } else { format!("{} {}", gate.unwrap_or(""), room_detail) };
+                let w_box = weak.clone();
+                let w_btn = weak.clone();
+                this.child(
+                    v_flex()
+                        .w_full()
+                        .gap_2()
+                        .p_3()
+                        .rounded(t.radius)
+                        .bg(t.soft)
+                        .child(div().text_xs().text_color(tone).child(text.trim().to_string()))
+                        .when(degraded, |row| {
+                            row.child(
+                                Checkbox::new("dlg-allow-degraded")
+                                    .label("已知悉房间模型缺口，允许继续生成模型")
+                                    .checked(allow)
+                                    .on_click(move |checked: &bool, _, cx| {
+                                        let checked = *checked;
+                                        let _ = w_box.update(cx, |app, cx| {
+                                            app.allow_degraded_rooms = checked;
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                        })
+                        .child(Button::new("dlg-rebuild").outline().label("重新初始化房间模型").on_click(move |_, window, cx| {
+                            let _ = w_btn.update(cx, |app, cx| app.confirm_rebuild_rooms(window, cx));
+                        })),
+                )
+            })
             .when_some(preview, |this, rows| {
                 this.child(
                     v_flex().gap_1().p_3().rounded(t.radius).bg(t.soft).children(rows.into_iter().map(|(db, c)| {

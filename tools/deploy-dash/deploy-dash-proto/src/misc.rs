@@ -226,6 +226,8 @@ pub mod error_code {
     pub const SERVICES_RUNNING: &str = "services_running";
     /// 409：后端没在跑（队列开关这类要后端的操作）。
     pub const BACKEND_DOWN: &str = "backend_down";
+    /// 409：房间参照模型还没就绪（正在初始化、未通过，或有缺口但没确认忽略）。
+    pub const ROOM_GATE: &str = "room_gate";
     /// 409：后端（采样器）不接这个命令，`message` 是它给的原因。
     pub const REJECTED: &str = "rejected";
     /// 413：请求体太大。
