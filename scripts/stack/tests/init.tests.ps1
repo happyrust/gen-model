@@ -24,7 +24,15 @@ function Get-DbnumRows($Cfg) {
     }
     return $rows
 }
+$script:InitHealthBody = '{"status":"ok"}'
+$script:InitHealthQueue = $null
 function Invoke-StackHttp([string]$Method, [string]$Url, [string]$BodyJson = '', [int]$TimeoutSec = 5) {
+    if ($Url -match '/api/v1/health') {
+        $body = $script:InitHealthBody
+        if ($null -eq $body) { $body = '{"status":"ok"}' }
+        if ($null -ne $script:InitHealthQueue -and $script:InitHealthQueue.Count -gt 0) { $body = [string]$script:InitHealthQueue.Dequeue() }
+        return @{ Ok = $true; Status = 200; Body = $body; Bytes = $body.Length; Error = '' }
+    }
     if ($Method -eq 'POST') { [void]$script:InitPosted.Add($BodyJson); $script:InitRequested = $true }
     return @{ Ok = $true; Status = 200; Body = $script:InitReply; Bytes = $script:InitReply.Length; Error = '' }
 }
@@ -33,6 +41,15 @@ $initState = @{ backend = @{ pid = 400; log = 'backend.log' } }
 function Reset-Init {
     $script:InitSaid.Clear(); $script:InitPosted.Clear()
     $script:InitSleeps = 0; $script:InitRequested = $false
+    $script:InitHealthBody = '{"status":"ok"}'
+    $script:InitHealthQueue = $null
+    $script:StackRoomDebtWaitSec = $null
+}
+function New-HealthQueue([string[]]$Bodies) {
+    $q = New-Object System.Collections.Queue
+    foreach ($b in @($Bodies)) { $q.Enqueue($b) }
+    # 函数返回值会把队列展开成一条条字符串，逗号把它包成一个元素。
+    return ,$q
 }
 function Get-InitSaid { return ($script:InitSaid -join "`n") }
 $noFile = 'dbnum=6003: 在执行范围内，但本次扫描没有找到它的候选文件，没有可入队的批次'
@@ -92,4 +109,102 @@ Test '都入队了：照常等到做完，没有「没入队」这回事；上�
     Assert-Equal 0 @($script:InitSkipped).Count '没有没入队的'
     Assert-Match (Get-InitSaid) '✓ 初始化完成' '做完了'
     Assert-Match (Get-InitSaid) '后端提示：生成器身份核对' '别的提示照常显示'
+}
+
+$readyRoom = '{"status":"ok","room_build":{"resident":{"status":"ready","generation":"gen-a","rooms":6,"registered_panels":6,"panels_ready":6,"problems":[]}}}'
+$blockedRoom = '{"status":"ok","room_build":{"resident":{"status":"blocked","phase":"mesh-warm","rooms":1,"registered_panels":2,"panels_ready":0,"problems":["面板没对齐"],"last_failure":{"reason":"面板没对齐","at":"2026-11-14T00:00:00Z"}}}}'
+$degradedRoom = '{"status":"ok","room_build":{"resident":{"status":"degraded","generation":"g1","rooms":3,"registered_panels":4,"panels_ready":2,"problems":["缺两块面板"]}}}'
+$loadingRoom = '{"status":"ok","room_build":{"resident":{"status":"loading","phase":"spatial-tree","rooms":0,"registered_panels":0,"panels_ready":0,"problems":[],"progress":{"phase":"spatial-tree","edge_recompute_in_flight":false}}}}'
+$edgeRoom = '{"status":"ok","room_build":{"resident":{"status":"ready","generation":"gen-a","rooms":6,"registered_panels":6,"panels_ready":6,"problems":[],"progress":{"edge_recompute_in_flight":true,"dbnums_done":1,"dbnums_total":4}}}}'
+$unsupportedRoom = '{"status":"ok","room_build":{"resident":{"status":"unsupported","reason":"AIOS_SPATIAL_COMPUTE=0","rooms":0,"registered_panels":0,"panels_ready":0,"problems":[]}}}'
+
+Test '房间初始化没通过：不发库初始化请求' {
+    Reset-Init
+    $script:InitDbnums = @(7352)
+    $script:InitHealthBody = $blockedRoom
+    Assert-StackError { Invoke-Init $initCfg $initState @(7352) } 4 '房间模型初始化未通过' '挡住了' | Out-Null
+    Assert-Equal 0 @($script:InitPosted).Count '没有发初始化请求'
+    Assert-Match (Get-InitSaid) '面板没对齐' '把失败原因打出来了'
+    Assert-Match (Get-InitSaid) 'stack rooms-rebuild' '指了重新初始化的命令'
+}
+
+Test '房间模型有缺口、没有确认：不发库初始化请求' {
+    Reset-Init
+    $script:InitDbnums = @(7352)
+    $script:InitHealthBody = $degradedRoom
+    Assert-StackError { Invoke-Init $initCfg $initState @(7352) } 4 '房间模型存在缺口' '缺口拦住了' | Out-Null
+    Assert-Equal 0 @($script:InitPosted).Count '没有发初始化请求'
+    Assert-Match (Get-InitSaid) '缺两块面板' '列出了缺口'
+    Assert-Match (Get-InitSaid) 'AllowDegradedRooms' '说了确认之后怎么继续'
+}
+
+Test '房间模型有缺口、加了 -AllowDegradedRooms：继续，并把开关传给后端' {
+    Reset-Init
+    $script:InitDbnums = @(7352)
+    $script:InitBecomeReady = @(7352)
+    $script:InitReply = '{"enqueued":[{"dbnum":7352}],"warnings":[]}'
+    $script:InitHealthBody = $degradedRoom
+    Invoke-Init $initCfg $initState @(7352) -AllowDegradedRooms
+    Assert-Equal 1 @($script:InitPosted).Count '发了初始化请求'
+    Assert-Match $script:InitPosted[0] '"allow_degraded_rooms":true' '请求里带了确认'
+    Assert-Match $script:InitPosted[0] '"dbnums":\[7352\]' '库号还在'
+    Assert-Match (Get-InitSaid) '✓ 初始化完成' '库初始化做完了'
+    Assert-Match (Get-InitSaid) '房间归属自动计算已对齐（房间数 3，代号 g1）' '缺口但不欠账，仍然报对齐'
+    Assert-Match (Get-InitSaid) '仍有缺口' '同时说了还有缺口'
+}
+
+Test '房间还在初始化：等到就绪再发库初始化请求' {
+    Reset-Init
+    $script:InitDbnums = @(7352)
+    $script:InitBecomeReady = @(7352)
+    $script:InitReply = '{"enqueued":[{"dbnum":7352}],"warnings":[]}'
+    $script:InitHealthQueue = New-HealthQueue @($loadingRoom, $edgeRoom, $readyRoom)
+    $script:InitHealthBody = $readyRoom
+    Invoke-Init $initCfg $initState @(7352)
+    Assert-Equal 1 @($script:InitPosted).Count '等完才发了一次'
+    Assert-NotMatch $script:InitPosted[0] 'allow_degraded_rooms' '没确认缺口时不带这个字段'
+    Assert-Match (Get-InitSaid) '阶段 spatial-tree' '等的时候说了阶段'
+    Assert-Match (Get-InitSaid) 'edge-recompute 1/4' '边还在重算时也接着等'
+    Assert-Match (Get-InitSaid) '房间归属自动计算已对齐（房间数 6，代号 gen-a）' '就绪之后报了对齐'
+    Assert-True ($script:InitSleeps -ge 2) "加载和边重算各等了一圈（$($script:InitSleeps)）"
+}
+
+Test '空间计算关掉：照常初始化，并说明这次不算房间' {
+    Reset-Init
+    $script:InitDbnums = @(7352)
+    $script:InitBecomeReady = @(7352)
+    $script:InitReply = '{"enqueued":[{"dbnum":7352}],"warnings":[]}'
+    $script:InitHealthBody = $unsupportedRoom
+    Invoke-Init $initCfg $initState @(7352)
+    Assert-Equal 1 @($script:InitPosted).Count '发了初始化请求'
+    Assert-Match (Get-InitSaid) 'AIOS_SPATIAL_COMPUTE=0' '说了空间计算关着'
+    Assert-Match (Get-InitSaid) '✓ 初始化完成' '库初始化做完了'
+    Assert-NotMatch (Get-InitSaid) '房间归属自动计算已对齐' '不算房间，就不报对齐'
+}
+
+Test '房间归属还欠着账：先等自动盖章，盖上了再报对齐' {
+    Reset-Init
+    $script:InitDbnums = @(7352)
+    $script:InitBecomeReady = @(7352)
+    $script:InitReply = '{"enqueued":[{"dbnum":7352}],"warnings":[]}'
+    $owing = '{"status":"ok","room_build":{"resident":{"status":"ready","generation":"gen-b","rooms":2,"registered_panels":2,"panels_ready":2,"problems":[]},"alignment_debt":{"resident_generation":"gen-b","owed_dbnums":[{"dbnum":7352}]}}}'
+    $clear = '{"status":"ok","room_build":{"resident":{"status":"ready","generation":"gen-b","rooms":2,"registered_panels":2,"panels_ready":2,"problems":[]},"alignment_debt":null}}'
+    $script:InitHealthQueue = New-HealthQueue @($clear, $owing, $clear)
+    $script:InitHealthBody = $clear
+    Invoke-Init $initCfg $initState @(7352)
+    Assert-Match (Get-InitSaid) '房间归属自动计算已对齐（房间数 2，代号 gen-b）' '欠账盖上之后报对齐'
+    Assert-NotMatch (Get-InitSaid) '仍在欠账里' '盖上了就不报警'
+}
+
+Test '房间归属的欠账一直在：说出来，不把库初始化说成失败' {
+    Reset-Init
+    $script:StackRoomDebtWaitSec = 0
+    $script:InitDbnums = @(7352)
+    $script:InitBecomeReady = @(7352)
+    $script:InitReply = '{"enqueued":[{"dbnum":7352}],"warnings":[]}'
+    $owing = '{"status":"ok","room_build":{"resident":{"status":"degraded","generation":"gen-b","rooms":2,"registered_panels":2,"panels_ready":1,"problems":["还差一块"]},"alignment_debt":{"resident_generation":"gen-b","owed_dbnums":[{"dbnum":7352}]}}}'
+    $script:InitHealthBody = $owing
+    Invoke-Init $initCfg $initState @(7352) -AllowDegradedRooms
+    Assert-Match (Get-InitSaid) '✓ 初始化完成' '库本身做完了'
+    Assert-Match (Get-InitSaid) '仍在欠账里：7352' '点了还欠着的库号'
 }
