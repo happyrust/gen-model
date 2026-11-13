@@ -620,6 +620,17 @@
   `the_task_probe_reads_the_cached_watch_dir_plan`（探针只读 `latest_for`）。
 - **计划**：`docs/plans/2026-10-15-watch-root-scan-healthy-skip-plan.md`。
 
+## 0.1.45 — 2026-11-13
+
+### 房间欠账清扫器（#153）：没新会话的库也按 tick 补跨库房间陈旧；跨仓 `is_current` 护栏改去空白比对
+
+- **为什么**：房间定义（`FRMW` / `PANE`）在库 A、房里的设备在库 B 是常态（AMS 样例工程就是这样分的）。库 A 的地板轮廓挪走之后，A 这一窗正常做完、房间拓扑按新位置重建，A 还把 B 命中的元素连同祖先链停进了 B 的停放槽；但库 B 没有新会话、没有任务，没人读那个槽，库上 `room_relate` 边一直指着已经不在这间房里的设备。发现机制其实两层都有——电平型（A 的常驻重建让 `input_version` 变，全 MDB 每个库的 `model_room_generation` 同时不再等于常驻代号）与边沿型（`room_reverse::park` 的停放槽）——两层都只在「目标库有任务」时才被读，缺的只是**一个不依赖会话的驱动**。
+- **改**：新增周期清扫器（`src/data_interface/room_recompute.rs` 的 `sweep_once` / `ensure_debt_sweep_started`，在 `web_service::serve_with_ready` 里起一次）。每个 tick 从新加的 `owed_dbnums_in_scope() -> Option<Vec<u32>>` 取「期望集内还欠着的库」，逐个跑既有的 `recompute_dbnum_room_edges_now(dbnum, "debt_sweep")`。名单函数与 `alignment_debt_health` 同一判法（含「期望集内、水位行还没建」那一类），但只回名单，不从 JSON 反解。门与既有各条同源、不新造判据：名单回 `None`（开关关着 / 非落盘 / 常驻参照没装上）跳过；单库 `try_lock_dbnum_task` 拿不到 = 那个库有任务在飞，跳过它交给任务路径。旋钮 `AIOS_ROOM_DEBT_SWEEP_SECS`（缺省 60）、`AIOS_ROOM_DEBT_SWEEP_DBNUMS_PER_TICK`（缺省 2），0 与非数字退回缺省；29 库规模约 15 分钟收敛。走的是电平型持久水位行那一路，**不读进程内停放槽**——进程重启后停放物没了照样补得回来。
+- **读数面**：`/health.room_build.debt_sweep` = `{in_flight, last_tick_at, last_swept, skipped}`；`last_swept[].scope` 区分「整库补的」与「有任务在飞、交给它自己」，`skipped` 是整轮跳过时的原因。没跑过（`"还没跑过"`）≠ 零欠账，两者不混。
+- **验证**：新增 `debt_sweep_knobs_default_and_override`（缺省 / 覆盖 / 0 / 非数字四个边界）、`debt_sweep_health_reports_never_ran`；`cargo test --offline room_recompute::` 21 过 / 0 败。全量 `cargo test --offline --all-targets` 3484 过 / 0 败。回放 `t4-room-panel-xdb` / `t4-room-rename-xdb` 待跑（这一版只有单测）。
+- **没做**：同步语义没做到——票面要求的「那一窗做完之后受影响成员不管在哪个库就是新的」仍需方案 S（抽 `recompute_targeted_for_library` 共用，让 A 的定向重算直接跨库重算，而不是停放）。这一版先把「一直陈旧」压到「最多一个 tick 周期」，票保持开启。
+- **顺带修**：`tests/refno_native_guards.rs` 里 `is_current` 的两处断言改成去空白比对。`direct_tree::is_current` 早被 rustfmt 拆成 `self.reader` / `.view()` / `.is_ok_and(...)` 三行（`f888e9dc2` 起），逐字匹配 `"self.reader.view()"` 从那时起就红，护栏没跟上。语义没放松：链里少一环照样红。
+
 ## 0.1.44 — 2026-10-26
 
 ### 增量更新自动化测试案例集合（L2 回放夹具 + 登记表 + 预算门）并入发布线；单元回执房间「后」赛跑（#71）、规划器根枚举（#68）、Meta 批次房间半边（#69）、目录核对分域（#67）、房间快照整表扫（#66）、新旧判据冻结锚（#65）修复；本地发布包出厂改 rocksdb
