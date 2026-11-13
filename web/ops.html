@@ -162,6 +162,22 @@ body{
 .init-choice:hover{border-color:var(--hover-edge);background:var(--hover-bg)}
 .init-choice:has(input:checked){border-color:var(--blue);background:var(--tint-blue);color:var(--blue)}
 .init-choice input{margin:0}.init-picker-foot{border-top:1px solid var(--line);padding-top:12px}
+#room-resident.st-loading{border-color:var(--go-edge)}
+#room-resident.st-ready{border-color:var(--green)}
+#room-resident.st-degraded{border-color:var(--warn-edge)}
+#room-resident.st-blocked{border-color:var(--red)}
+.room-resident-body{padding:0 18px 14px;display:flex;flex-direction:column;gap:8px}
+.room-resident-body:empty{display:none}
+.room-resident-line{font-size:13px;line-height:20px;color:var(--t1)}
+.room-resident-meta{font-size:12px;line-height:18px;color:var(--t2)}
+.room-resident-meta.red{color:var(--red)}
+.room-resident-meta.amber{color:var(--amber)}
+.room-bar{height:6px;border-radius:99px;background:var(--track);overflow:hidden}
+.room-bar>span{display:block;height:100%;width:0;background:var(--blue)}
+.room-bar.ind>span{width:35%;animation:room-ind 1.2s ease-in-out infinite}
+@keyframes room-ind{from{margin-left:-35%}to{margin-left:100%}}
+@media(prefers-reduced-motion:reduce){.room-bar.ind>span{animation:none;width:100%;opacity:.45}}
+.room-problems{max-height:120px;overflow:auto;margin:0;padding-left:18px;font-size:12px;line-height:18px;color:var(--t2)}
 
 /* ── kpi ────────────────────────────────────────────────── */
 .kpi{display:flex;padding:10px 0 12px}
@@ -458,6 +474,21 @@ button:focus-visible,a:focus-visible,select:focus-visible,summary:focus-visible{
       <span class="since" id="v-tsince"></span>
     </div>
   </div>
+  </div>
+
+  <div class="panel" id="room-resident">
+    <div class="panel-head">
+      <div style="min-width:0">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span class="t">房间常驻模型</span>
+          <span class="chip sm mut" id="room-resident-badge">读取中</span>
+          <span class="n" id="room-resident-count">—</span>
+        </div>
+        <div class="sub" id="room-resident-summary">正在读取 /health → room_build.resident。房间模型就绪后，初始化库生成模型时会自动计算房间归属。</div>
+      </div>
+      <span class="src">GET /health → room_build</span>
+    </div>
+    <div class="room-resident-body" id="room-resident-body"></div>
   </div>
 
   <div class="ctl">
@@ -771,10 +802,41 @@ async function post(path, body){
     try{ data = text ? JSON.parse(text) : null; }catch{ /* 非 JSON 错误体照原文报 */ }
     if(!r.ok){
       // 服务端统一错误信封：{ code, message, detail }
-      throw new Error(data?.message ? `${data.code ?? r.status}: ${data.message}` : `HTTP ${r.status} ${text.slice(0, 200)}`);
+      throw new Error(explainApiError(data, r.status, text));
     }
     return data;
   } finally { clearTimeout(timer); }
+}
+
+function explainApiError(data, status, text){
+  const code = data && data.code;
+  const zh = {
+    room_init_loading: "房间模型仍在初始化，这一轮结束前不能执行库初始化。",
+    room_init_blocked: "房间模型初始化未通过，必须先重新初始化房间模型，才能执行库初始化。",
+    room_init_degraded: "房间模型有缺口。确认执行时会附带 allow_degraded_rooms=true；若仍被拒绝，请先看房间卡上的缺口再重试。",
+    updating: "房间模型正在初始化，请等这一轮结束再重新初始化。",
+    unsupported: "空间与房间计算已关闭，不能重新初始化房间模型。",
+  }[code];
+  if(zh) return `${code}: ${zh}${data && data.message ? "（" + data.message + "）" : ""}`;
+  if(data && data.message) return `${data.code ?? status}: ${data.message}`;
+  return `HTTP ${status} ${String(text || "").slice(0, 200)}`;
+}
+function roomResident(){
+  return (S.health && S.health.room_build && S.health.room_build.resident) || {};
+}
+function roomRebuildInFlight(){
+  const resident = roomResident();
+  const progress = resident.progress || {};
+  return resident.status === "loading" || progress.edge_recompute_in_flight === true;
+}
+function degradedAckNote(){
+  return roomResident().status === "degraded"
+    ? " 房间模型当前有缺口：确认后请求会带 allow_degraded_rooms=true，缺口不会因此补齐。"
+    : "";
+}
+function ackDegraded(ctx){
+  if(roomResident().status === "degraded" && ctx && ctx.body) ctx.body.allow_degraded_rooms = true;
+  return ctx;
 }
 
 /* ── write actions ──────────────────────────────────────── */
@@ -788,11 +850,14 @@ const ACTIONS = {
             run:async () => `队列已恢复（paused = ${(await post("/queue/resume")).paused}）。` },
   execute:{ label:"立即执行", req:"POST /api/v1/update/execute", cls:"go",
             hint:"全范围扫描 + 入队数据批次，顺带清掉连败账；推的是应用水位，不承诺模型追平",
-            run:async () => enqueueReceipt(await post("/update/execute", {})) },
+            resolve:async () => ackDegraded({
+              note:"全范围扫描 + 入队数据批次，顺带清掉连败账；推的是应用水位，不承诺模型追平。" + degradedAckNote(),
+              body:{} }),
+            run:async (ctx) => enqueueReceipt(await post("/update/execute", (ctx && ctx.body) || {})) },
   initialize:{ label:"初始化该库", req:"POST /api/v1/update/execute", cls:"go",
             hint:"只初始化当前选中的新 dbnum；数据、模型阶段依次推进（房间归属随根算）",
-            resolve:async (dbnum) => ({
-              note:`初始化 dbnum ${dbnum}：只提交该库，数据完成后继续模型生成（房间边随模型块落库）。`,
+            resolve:async (dbnum) => ackDegraded({
+              note:`初始化 dbnum ${dbnum}：只提交该库，数据完成后继续模型生成（房间边随模型块落库）。${degradedAckNote()}`,
               body:{ dbnums:[Number(dbnum)] } }),
             run:async (ctx) => enqueueReceipt(await post("/update/execute", ctx.body)) },
   // 数据库架构版本一键升级：缺省 = 当前 MDB 的全部设计库，显式输入 = 这个范围的子集。
@@ -830,10 +895,10 @@ const ACTIONS = {
               const dbnums = [...new Set(requested)].filter(dbnum => waiting.has(dbnum)).sort((a,b) => a-b);
               if(!dbnums.length) throw new Error("所选库已不再等待初始化，请刷新后重新选择");
               if(dbnums.length !== new Set(requested).size) throw new Error("部分所选库状态已变化，请刷新后重新选择");
-              return {
-                note:`将初始化 ${dbnums.length} 个 dbnum：${dbnums.join("、")}。请求只含这些库，watch-dbnums 仍保持放开。`,
+              return ackDegraded({
+                note:`将初始化 ${dbnums.length} 个 dbnum：${dbnums.join("、")}。请求只含这些库，watch-dbnums 仍保持放开。${degradedAckNote()}`,
                 body:{ dbnums }
-              };
+              });
             },
             run:async (ctx) => {
               const receipt = enqueueReceipt(await post("/update/execute", ctx.body));
@@ -853,13 +918,28 @@ const ACTIONS = {
   // 看模型那栏还落后，会以为没生效。
   rerun:{  label:"重扫这个库", req:"POST /api/v1/update/execute", cls:"warn",
             hint:"只推这一个 dbnum 的应用水位；顺带清掉它的连败账，park 立即解除；不承诺模型追平",
-            resolve:async (dbnum) => ({
+            resolve:async (dbnum) => ackDegraded({
               note:`只推 dbnum ${dbnum} 的数据面：清掉它的连败账（park 立即解除）后重新扫描入队。`
                  + `三件事先说清——SYS meta（SYST/DICT/GLB/GLOB）不是可勾选对象、永远随批；`
                  + `这是从应用水位重扫而不是重放那段窗口，文件没长出新会话的话确定性失败会原样再来一遍；`
-                 + `它只推应用水位，模型那一枚凭证要等窗口尾事务之后的前移与按需 ensure，这里不承诺。`,
+                 + `它只推应用水位，模型那一枚凭证要等窗口尾事务之后的前移与按需 ensure，这里不承诺。`
+                 + degradedAckNote(),
               body:{ dbnums:[Number(dbnum)] } }),
             run:async (ctx) => enqueueReceipt(await post("/update/execute", ctx.body)) },
+  rebuildRooms:{ label:"重新初始化房间模型", req:"POST /api/v1/rooms/rebuild", cls:"warn",
+            hint:"重新扫描全部设计库的房间面板，并重算已有房间归属边；进行中时不能再提交",
+            resolve:async () => {
+              if(roomRebuildInFlight()) throw new Error("房间模型正在初始化（含房间边重算），这一轮结束前不能再提交。");
+              return {
+                note:"确定重新初始化房间模型？这将重新扫描全部设计库的房间面板并重算已有房间归属边。",
+                body:{}
+              };
+            },
+            run:async () => {
+              const r = await post("/rooms/rebuild", {});
+              const phase = r && r.phase ? ` · 阶段 ${r.phase}` : "";
+              return `202 已接受重新初始化房间模型${phase}。进度看 /health → room_build.resident；房间边重算期间 edge_recompute_in_flight 为真，直到它变回 false。`;
+            } },
   // 「重试模型死信」按钮随第二条异步账退役（2026-09-10，ADR-072 D5）：模型随 dbnum 任务
   // 同步生成、没有队列死信可复活，`POST /update/pending-units/retry` 端点已删；一个根生成
   // 失败到顶记在 /dbnums 的 model_dead_roots 里，要重来就「重扫这个库」。
@@ -940,11 +1020,17 @@ function renderActions(m){
         // 自动初始化关闭且有新库等待时，隐藏无子集的全范围执行。空 body 是显式操作员
         // 指令，会把所有新库一并放行；跟旁边的精确多选同时出现很容易点错。
         : (waitingInit.length ? "" : btn("execute", live)));
+    const rebuilding = roomRebuildInFlight();
+    const rebuildTitle = rebuilding
+      ? "房间模型正在初始化（含房间边重算），这一轮结束前不能再提交"
+      : ACTIONS.rebuildRooms.req + " — " + ACTIONS.rebuildRooms.hint;
+    const rebuildBtn = `<button class="btn ${ACTIONS.rebuildRooms.cls}" data-act="rebuildRooms"${live && !rebuilding ? "" : " disabled"} title="${esc(rebuildTitle)}">${esc(rebuilding ? "房间模型初始化中…" : ACTIONS.rebuildRooms.label)}</button>`;
     row.innerHTML = btn("pause", live && !paused) + btn("resume", live && paused)
       + currentDbButton
       + (FOCUS_DBNUM == null && waitingInit.length
           ? `<button class="btn go" type="button" data-init-open${live ? "" : " disabled"} title="多选等待手动初始化的 dbnum；不会收窄监听范围">选择初始化库 <span class="hint">${waitingInit.length}</span></button>`
           : "")
+      + rebuildBtn
       + `<span class="hint">${S.act.busy ? "处理中…" : "点一下亮出请求，再点确认才发"}</span>`;
   }
   // 回执留 25 秒，别在墙上一直挂着。
@@ -1528,6 +1614,7 @@ function render(){
   }
 
   renderUpgrade(m);
+  renderRoomResident(m);
   renderKpi(m);
   renderQueue(m, now);
   renderFailures(m);
@@ -1543,6 +1630,145 @@ function render(){
   const diagnosticNote = document.querySelector("#diagnostic-fold .fold-note");
   if(diagnosticNote) diagnosticNote.textContent = m.blockedPhase || m.parked.length || m.failures.length
     ? "存在阻断或失败 · 展开查看原因" : "水位明细 · 服务状态";
+}
+
+function roomBar(done, total){
+  const t = Number(total);
+  if(!Number.isFinite(t) || t <= 0) return `<div class="room-bar ind"><span></span></div>`;
+  const d = Number(done);
+  const pct = Math.max(0, Math.min(100, ((Number.isFinite(d) ? d : 0) / t) * 100));
+  return `<div class="room-bar"><span style="width:${pct.toFixed(1)}%"></span></div>`;
+}
+function roomPhaseText(resident){
+  const progress = resident.progress || {};
+  const edge = progress.edge_recompute_in_flight === true;
+  const phase = edge ? "edge-recompute" : (resident.phase || progress.phase || "");
+  if(phase === "startup-pending") return "等待启动评估";
+  if(phase === "spatial-tree") return "装载空间树";
+  if(phase === "source-snapshot") return `扫描房间拓扑与面板 ${n(progress.files_done)}/${n(progress.files_total)}`;
+  if(phase === "mesh-warm"){
+    const failed = Number(progress.meshes_failed) || 0;
+    return `预热房间面板网格 ${n(progress.meshes_done)}/${n(progress.meshes_total)}${failed ? `，失败 ${n(failed)}` : ""}`;
+  }
+  if(phase === "edge-recompute") return `房间边重算进行中 · 重算各库房间归属边 ${n(progress.dbnums_done)}/${n(progress.dbnums_total)}`;
+  return phase ? String(phase) : "正在初始化房间模型";
+}
+function roomProgressBar(resident){
+  const progress = resident.progress || {};
+  const edge = progress.edge_recompute_in_flight === true;
+  const phase = edge ? "edge-recompute" : (resident.phase || progress.phase || "");
+  if(phase === "source-snapshot") return roomBar(progress.files_done, progress.files_total);
+  if(phase === "mesh-warm") return roomBar(progress.meshes_done, progress.meshes_total);
+  if(phase === "edge-recompute") return roomBar(progress.dbnums_done, progress.dbnums_total);
+  return roomBar(null, null);
+}
+function roomDebtText(debt){
+  if(!debt) return "对齐欠账：无";
+  const owed = Array.isArray(debt.owed_dbnums) ? debt.owed_dbnums : [];
+  const list = owed.slice(0, 8).map(item => {
+    const dbnum = item && item.dbnum != null ? item.dbnum : item;
+    const why = item && item.owed != null && item.owed !== true && item.owed !== false ? String(item.owed) : "";
+    return why ? `${dbnum}（${why}）` : String(dbnum);
+  }).join("、");
+  const more = owed.length > 8 ? ` 等 ${owed.length} 个` : "";
+  const outside = debt.owed_outside_scope ? " · 含范围外欠账" : "";
+  const gen = debt.resident_generation ? ` · 代号 ${String(debt.resident_generation).slice(0, 8)}` : "";
+  return owed.length ? `对齐欠账 ${owed.length} 个库：${list}${more}${outside}${gen}` : `对齐欠账：无${outside}${gen}`;
+}
+function roomSkippedText(skipped){
+  if(skipped == null || skipped === false) return "";
+  if(Array.isArray(skipped)) return skipped.length ? ` · 跳过 ${skipped.length}` : "";
+  if(typeof skipped === "number") return skipped ? ` · 跳过 ${n(skipped)}` : "";
+  if(typeof skipped === "object"){
+    const count = Object.keys(skipped).length;
+    return count ? ` · 跳过 ${count}` : "";
+  }
+  return skipped ? " · 有跳过" : "";
+}
+function roomSweepText(sweep){
+  if(!sweep) return "自动清扫：还没有记录";
+  const when = sweep.last_tick_at ? stamp(sweep.last_tick_at) : "—";
+  const swept = Array.isArray(sweep.last_swept) ? sweep.last_swept : [];
+  const brief = swept.slice(0, 6).map(item => [item.dbnum, item.scope, item.verdict].filter(part => part != null && part !== "").join(" ")).join("；");
+  return `自动清扫 ${when}${sweep.in_flight ? " · 本轮进行中" : ""}${brief ? " · 最近：" + brief : ""}${roomSkippedText(sweep.skipped)}`;
+}
+function renderRoomResident(m){
+  const card = $("room-resident");
+  const badge = $("room-resident-badge");
+  const count = $("room-resident-count");
+  const summary = $("room-resident-summary");
+  const body = $("room-resident-body");
+  const build = m.h && m.h.room_build;
+  const resident = build && build.resident;
+  if(!m.h){
+    card.className = "panel";
+    badge.className = "chip sm mut"; badge.textContent = "未连接";
+    count.textContent = "—";
+    summary.textContent = "读不到 /health，房间模型状态未知。";
+    body.innerHTML = "";
+    return;
+  }
+  if(!resident){
+    card.className = "panel";
+    badge.className = "chip sm mut"; badge.textContent = "未回报";
+    count.textContent = "—";
+    summary.textContent = "这份 /health 还没有 room_build.resident。";
+    body.innerHTML = "";
+    return;
+  }
+  const progress = resident.progress || {};
+  const edge = progress.edge_recompute_in_flight === true;
+  const init = m.init || {};
+  const startupHold = init.startup_rooms_pending === true && resident.status === "disabled";
+  const busy = resident.status === "loading" || edge || startupHold;
+  const chips = {
+    ready:["green","已就绪"], loading:["blue","初始化中"], degraded:["amber","有缺口"],
+    blocked:["red","未通过"], unsupported:["mut","已关闭"], disabled:["mut","未启用"],
+  };
+  const chip = chips[resident.status] || ["mut", resident.status || "未知"];
+  card.className = "panel st-" + (busy ? "loading" : (resident.status || "unknown"));
+  badge.className = "chip sm " + chip[0];
+  badge.textContent = chip[1];
+  const rooms = resident.rooms != null ? `${n(resident.rooms)} 间房` : "房间数未回报";
+  const panels = `${n(resident.panels_ready)}/${n(resident.registered_panels)} 块面板`;
+  const missing = Number(resident.missing_panels) > 0 ? ` · 缺 ${n(resident.missing_panels)}` : "";
+  const generation = resident.generation ? ` · 代号 ${String(resident.generation).slice(0, 8)}` : "";
+  count.textContent = `${rooms} · 面板 ${panels}${missing}`;
+  const phase = busy ? roomPhaseText(startupHold && !resident.phase && !edge ? { progress, phase:"startup-pending", status:"loading" } : resident) : "";
+  if(edge){
+    summary.textContent = phase;
+  }else if(resident.status === "ready"){
+    summary.textContent = `房间模型已就绪${generation}。后续初始化库生成模型时将自动计算房间归属。`;
+  }else if(resident.status === "unsupported"){
+    summary.textContent = `空间与房间计算已关闭（${resident.reason || "未说明原因"}），生成模型时不会计算房间归属。`;
+  }else if(resident.status === "disabled" && !startupHold){
+    summary.textContent = "房间模型未启用，生成模型时不会计算房间归属。";
+  }else if(resident.status === "blocked"){
+    summary.textContent = "房间模型初始化未通过。库初始化在门禁放开前会被拒绝。";
+  }else if(resident.status === "degraded"){
+    summary.textContent = `房间模型有缺口：${rooms}，就绪面板 ${panels}。执行库初始化前需要确认 allow_degraded_rooms。`;
+  }else if(busy){
+    summary.textContent = phase || "正在初始化房间模型。";
+  }else{
+    summary.textContent = `房间模型状态 ${resident.status || "未知"}。`;
+  }
+  const chunks = [];
+  if(busy) chunks.push(`<div class="room-resident-line">${esc(phase || "正在初始化房间模型")}</div>${roomProgressBar(edge ? Object.assign({}, resident, { phase:"edge-recompute" }) : resident)}`);
+  const showIssues = resident.status === "blocked" || resident.status === "degraded";
+  if(showIssues && resident.last_failure && resident.last_failure.reason){
+    chunks.push(`<div class="room-resident-meta ${resident.status === "blocked" ? "red" : "amber"}">最近失败 ${esc(stamp(resident.last_failure.at))}：${esc(resident.last_failure.reason)}</div>`);
+  }
+  const problems = showIssues && Array.isArray(resident.problems) ? resident.problems : [];
+  if(problems.length){
+    chunks.push(`<ul class="room-problems">${problems.map(item => `<li>${esc(item)}</li>`).join("")}</ul>`);
+  }
+  const missingDbnums = Array.isArray(resident.missing_dbnums) ? resident.missing_dbnums : [];
+  if(showIssues && missingDbnums.length){
+    chunks.push(`<div class="room-resident-meta">缺面板的库：${esc(missingDbnums.join("、"))}</div>`);
+  }
+  chunks.push(`<div class="room-resident-meta">${esc(roomDebtText(build.alignment_debt))}</div>`);
+  chunks.push(`<div class="room-resident-meta">${esc(roomSweepText(build.debt_sweep))}</div>`);
+  body.innerHTML = chunks.join("");
 }
 
 function renderDbnumEntry(m){

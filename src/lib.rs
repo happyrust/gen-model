@@ -511,7 +511,33 @@ async fn initialize_resident_rooms_at_startup(db_option: &DbOption) {
     }
     room_resident::record_startup_init(result.as_ref()).await;
     if let Ok(outcome) = &result {
+        crate::fast_model::room_anchor_sync::sync_room_anchors_best_effort(&outcome.model).await;
         crate::data_interface::room_recompute::check_and_init_rooms_at_startup(outcome).await;
+    }
+}
+
+/// 启动房间常驻模型准备与初始化门收口（`run_cli` 与 `run_read_through_core` 共用）。
+async fn prepare_and_settle_startup_rooms(
+    db_option: &DbOption,
+    initialization: &crate::data_interface::initialization_phase::InitializationCoordinator,
+    rooms_required: bool,
+) -> bool {
+    prepare_room_resident_at_startup(db_option).await;
+    if !rooms_required {
+        return true;
+    }
+    match crate::fast_model::room_resident::current_for_calculation() {
+        Ok(_) => {
+            initialization.settle_startup_rooms();
+            true
+        }
+        Err(error) => {
+            let reason = crate::fast_model::room_resident::last_failure()
+                .map(|failure| failure.reason)
+                .unwrap_or_else(|| error.to_string());
+            initialization.fail_startup_rooms("blocked", reason);
+            false
+        }
     }
 }
 
@@ -1241,6 +1267,12 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
     ));
     startup_step_done("tag-summary", stage, "spawned 后台任务自报耗时");
 
+    let rooms_required = crate::options::room_membership();
+    if rooms_required {
+        initialization.begin_startup_rooms();
+        crate::fast_model::room_resident::mark_loading("startup-pending");
+    }
+
     // 先把健康接口起起来，再做 watcher 的首次全目录扫描。扫描慢或阻断时，外部仍能
     // 从 /health 看到初始化快照，而不是只能等到扫描结束才连得上服务。
     #[cfg(feature = "http_api")]
@@ -1279,7 +1311,8 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
         "spatial-room",
         "装载空间树并预建常驻房间参照模型（正门多半是同进程复用，近零耗时）",
     );
-    prepare_room_resident_at_startup(&db_option).await;
+    let _room_bootstrap_ready =
+        prepare_and_settle_startup_rooms(&db_option, initialization, rooms_required).await;
     startup_step_done("spatial-room", stage, "");
 
     // 设备派生量（`cal_equi` 的 world transform + `nearest_relate` 最近楼板）。
@@ -2475,6 +2508,17 @@ async fn run_read_through_core(db_option: DbOption) -> anyhow::Result<()> {
         })?;
     let manager = Arc::new(manager);
     startup_step_done("mdb", stage, &format!("mdb={}", db_option.mdb_name));
+    let initialization =
+        crate::data_interface::initialization_phase::InitializationCoordinator::global();
+    let rooms_required = crate::options::room_membership();
+    // Startup prepares reference inputs only. Whole-database generation is an
+    // explicit model/rebuild operation, never implied by enabling room queries.
+    initialization.configure_model_bootstrap(false);
+    initialization.mark_data_ready_without_manifest();
+    if rooms_required {
+        initialization.begin_startup_rooms();
+        crate::fast_model::room_resident::mark_loading("startup-pending");
+    }
     let stage = startup_step_begin(
         "http",
         &format!(
@@ -2513,31 +2557,13 @@ async fn run_read_through_core(db_option: DbOption) -> anyhow::Result<()> {
         &format!("routes={}", directory.stats().routes),
     );
 
-    let initialization =
-        crate::data_interface::initialization_phase::InitializationCoordinator::global();
-    let rooms_required = crate::options::room_membership();
-    // Startup prepares reference inputs only. Whole-database generation is an
-    // explicit model/rebuild operation, never implied by enabling room queries.
-    initialization.configure_model_bootstrap(false);
-    initialization.mark_data_ready_without_manifest();
-    if rooms_required {
-        initialization.begin_startup_rooms();
-    }
     let stage = startup_step_begin(
         "spatial-room",
         &format!("装载空间树并预建常驻房间参照模型 room_membership={rooms_required}"),
     );
-    prepare_room_resident_at_startup(&db_option).await;
-    startup_step_done("spatial-room", stage, "");
     let room_bootstrap_ready =
-        !rooms_required || crate::fast_model::room_resident::current_for_calculation().is_ok();
-    if rooms_required {
-        if room_bootstrap_ready {
-            initialization.settle_startup_rooms();
-        } else {
-            initialization.fail_startup_rooms("blocked", "room reference model is unavailable");
-        }
-    }
+        prepare_and_settle_startup_rooms(&db_option, initialization, rooms_required).await;
+    startup_step_done("spatial-room", stage, "");
     if room_bootstrap_ready {
         let _ = initialization.open_model_phase();
         let _ = initialization.mark_model_ready();

@@ -62,6 +62,30 @@
   .radio-line { display: flex; align-items: flex-start; gap: 8px; margin: 8px 0;
                 font-weight: 400; font-size: 14px; cursor: pointer; }
   .radio-line input { margin-top: 4px; }
+  .room-gate { border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin: 0 0 16px; background: #f8fafc; }
+  .room-gate.is-loading { border-color: #93c5fd; background: #eff6ff; }
+  .room-gate.is-blocked { border-color: #fca5a5; background: #fef2f2; }
+  .room-gate.is-degraded { border-color: #fdba74; background: #fff7ed; }
+  .room-gate.is-ready { border-color: #86efac; background: #f0fdf4; }
+  .room-gate.is-muted { border-color: var(--line); background: #f8fafc; }
+  .room-gate-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .room-badge { display: inline-block; border-radius: 999px; padding: 2px 10px; font-size: 12px; font-weight: 700; background: var(--chip); color: var(--muted); }
+  .room-badge.loading { background: #dbeafe; color: #1d4ed8; }
+  .room-badge.blocked { background: #fee2e2; color: var(--bad); }
+  .room-badge.degraded { background: #ffedd5; color: var(--warn); }
+  .room-badge.ready { background: #dcfce7; color: var(--ok); }
+  .room-badge.muted { background: var(--chip); color: var(--muted); }
+  #room-gate-summary { margin-top: 8px; font-size: 14px; }
+  #room-gate-progress { margin-top: 8px; }
+  #room-gate-progress[hidden], #room-gate-problems[hidden], #room-gate-ack[hidden] { display: none; }
+  .room-phase { font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+  .room-bar { height: 8px; border-radius: 999px; background: #e5e7eb; overflow: hidden; }
+  .room-bar > span { display: block; height: 100%; width: 0; background: var(--accent); }
+  .room-bar.ind > span { width: 35%; animation: room-ind 1.2s ease-in-out infinite; }
+  @keyframes room-ind { from { margin-left: -35%; } to { margin-left: 100%; } }
+  #room-gate-problems { max-height: 140px; overflow: auto; margin-top: 8px; font-size: 12.5px; }
+  #room-gate-problems ul { margin: 4px 0 0; padding-left: 18px; }
+  #room-gate-ack { margin-top: 10px; }
 </style>
 </head>
 <body>
@@ -177,14 +201,14 @@
   <!-- ④ 生成与监听 + 保存重启 -->
   <section class="card" id="step4" hidden>
     <h2>④ 生成与监听，然后保存</h2>
-    <label>初始化档位 <span class="hint">决定 gen_model / gen_mesh；改主意随时回这页重选</span></label>
+    <label>初始化档位 <span class="hint">决定 gen_model / gen_mesh。默认会解析数据、生成三维模型，并在生成时自动计算房间归属；改主意随时回这页重选</span></label>
     <div class="radio-line">
-      <input type="radio" name="tier" id="tier-data" value="data" checked>
-      <div><b>只导数据（快）</b><br><span class="hint">先把库导进来，三维模型以后再补生成。首次全量通常几分钟到几十分钟。</span></div>
+      <input type="radio" name="tier" id="tier-data" value="data">
+      <div><b>只导数据（快）</b><br><span class="hint">只把库解析进来，不生成三维模型，也不计算房间归属。首次全量通常几分钟到几十分钟。</span></div>
     </div>
     <div class="radio-line">
-      <input type="radio" name="tier" id="tier-full" value="full">
-      <div><b>导数据 + 生成模型与网格（慢，一步到位）</b><br><span class="hint">首次全量按库规模可能要数小时，期间可正常浏览已完成部分。</span></div>
+      <input type="radio" name="tier" id="tier-full" value="full" checked>
+      <div><b>导数据 + 生成三维模型 + 自动计算房间归属</b><br><span class="hint">初始化库会解析数据、生成三维模型，并在生成模型时自动计算房间归属。首次全量按库规模可能要数小时，期间可正常浏览已完成部分。</span></div>
     </div>
     <div class="row">
       <div>
@@ -203,6 +227,19 @@
   <!-- ⑤ 初始化 -->
   <section class="card" id="step5" hidden>
     <h2>⑤ 初始化数据库</h2>
+    <div class="room-gate" id="room-gate-card">
+      <div class="room-gate-head">
+        <span class="room-badge" id="room-gate-badge">读取中</span>
+        <button type="button" id="btn-rebuild-rooms" disabled>重新初始化房间模型</button>
+      </div>
+      <div id="room-gate-summary">正在读取房间模型状态…</div>
+      <div id="room-gate-progress" hidden></div>
+      <div id="room-gate-problems" hidden></div>
+      <label class="radio-line" id="room-gate-ack" hidden>
+        <input type="checkbox" id="chk-allow-degraded-rooms">
+        <span>已知悉上述房间模型缺口，允许继续初始化数据库</span>
+      </label>
+    </div>
     <div id="init-note"></div>
     <div class="row" style="align-items:center">
       <div><button id="btn-load-dbnums">刷新库列表</button>
@@ -232,10 +269,19 @@ const S = { state: null, cfg: null, effective: null, step: 1, storeTestOk: false
 function overlay(msg) { $("overlay").style.display = msg ? "flex" : "none"; if (msg) $("overlay-msg").innerHTML = msg; }
 function note(el, cls, html) { el.innerHTML = '<div class="note ' + cls + '">' + html + "</div>"; }
 
+function roomConflictText(body) {
+  const code = body && body.code;
+  if (code === "room_init_loading") return "房间模型仍在初始化，请等这一轮结束再执行库初始化或完成向导。";
+  if (code === "room_init_blocked") return "房间模型初始化未通过，必须先通过房间初始化才能执行库初始化或完成向导。";
+  if (code === "room_init_degraded") return "房间模型有缺口。请勾选「已知悉上述房间模型缺口，允许继续初始化数据库」后再继续。";
+  if (code === "updating") return "房间模型正在初始化，请等这一轮结束再试。" + (body.message ? "（" + body.message + "）" : "");
+  if (code === "unsupported") return "空间与房间计算已关闭，不能重新初始化房间模型。" + (body.message ? "（" + body.message + "）" : "");
+  return "";
+}
 async function api(path, options) {
   const response = await fetch(path, Object.assign({ cache: "no-store" }, options || {}));
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(body.message || (path + " -> " + response.status));
+  if (!response.ok) throw new Error(roomConflictText(body) || body.message || (path + " -> " + response.status));
   return body;
 }
 
@@ -249,6 +295,12 @@ function goto(step) {
     el.classList.toggle("done", n < step);
   });
   window.scrollTo(0, 0);
+  if (step === 5 && S.state && S.state.mode === "normal") {
+    setStep5Locks("pending");
+    armRoomWatch(0);
+  } else {
+    stopRoomWatch();
+  }
 }
 
 function val(id) { return $(id).value.trim(); }
@@ -323,7 +375,9 @@ function fillForm(v) {
   $(persisted.includes("mem") ? "store-mem" : "store-rocksdb").checked = true;
   renderEffectiveStore();
   updateStoreUi();
-  if (v.gen_model === true || v.gen_mesh === true) $("tier-full").checked = true; else $("tier-data").checked = true;
+  // 配置里两档都显式关掉才回到「只导数据」；缺省与未写键都走完整档：解析、三维模型、房间归属。
+  if (v.gen_model === false && v.gen_mesh === false) $("tier-data").checked = true;
+  else $("tier-full").checked = true;
   $("f-project_search_paths").value = (v.project_search_paths || []).join("\n");
   if (v.project_name) renderProjects([{ name: v.project_name, e3d_shape: true, db_files: null }], v.project_name);
 }
@@ -570,6 +624,289 @@ async function saveAndRestart() {
   } catch (e) { overlay(null); alert("保存失败：" + e.message); }
 }
 
+// ---------- ⑤ 房间门禁 ----------
+// 进入第⑤步后单独一条 setTimeout 链看 /health：上一拍回来才排下一拍。
+// 执行初始化那条水位链仍只拉一次 /dbnums，这里只复用 refreshRoomGate，不另开重叠的 health 请求。
+const Room = { gen: 0, timer: null, inflight: null, health: null, rebuild: null };
+
+function stopRoomWatch() {
+  Room.gen++;
+  if (Room.timer) clearTimeout(Room.timer);
+  Room.timer = null;
+}
+function roomSnap(health) {
+  const build = health && health.room_build;
+  const resident = (build && build.resident) || null;
+  const progress = (resident && resident.progress) || {};
+  const init = (health && health.initialization) || {};
+  const status = resident && resident.status ? String(resident.status) : "";
+  const edge = progress.edge_recompute_in_flight === true;
+  const startupHold = init.startup_rooms_pending === true && status === "disabled";
+  return {
+    known: !!resident,
+    resident: resident || {},
+    progress: progress,
+    init: init,
+    status: status,
+    edge: edge,
+    loading: status === "loading" || edge || startupHold,
+  };
+}
+function rebuildHolding(snap) {
+  const job = Room.rebuild;
+  if (!job) return false;
+  if (snap && snap.loading) return true;
+  if (!job.sawBusy && Date.now() - job.since < 8000) return true;
+  return false;
+}
+function roomDegradedAcked() {
+  return roomSnap(Room.health).status === "degraded" && $("chk-allow-degraded-rooms").checked;
+}
+function step5Writable() {
+  const snap = roomSnap(Room.health);
+  if (!snap.known || snap.loading || snap.status === "blocked") return false;
+  if (snap.status === "degraded") return $("chk-allow-degraded-rooms").checked;
+  return snap.status === "ready" || snap.status === "unsupported" || snap.status === "disabled";
+}
+function roomGateBlockReason() {
+  const snap = roomSnap(Room.health);
+  if (!snap.known) return "正在读取房间模型状态，请稍候。";
+  if (snap.loading) return "房间模型仍在初始化，完成后才能预览、执行库初始化或完成向导。";
+  if (snap.status === "blocked") return "房间模型初始化未通过，必须先通过房间初始化才能执行库初始化或完成向导。";
+  if (snap.status === "degraded") return "房间模型有缺口。请勾选「已知悉上述房间模型缺口，允许继续初始化数据库」后再继续。";
+  return "房间门禁尚未放行。";
+}
+function setStep5Locks(mode) {
+  const preview = $("btn-preview");
+  const execute = $("btn-execute");
+  const finish = $("btn-finish");
+  const rebuild = $("btn-rebuild-rooms");
+  const lockNext = mode === "pending" || mode === "loading" || mode === "blocked" || mode === "degraded-locked" || mode === "unknown";
+  preview.disabled = lockNext;
+  execute.disabled = lockNext;
+  finish.disabled = lockNext;
+  rebuild.disabled = mode === "pending" || mode === "loading" || mode === "unsupported";
+  rebuild.textContent = mode === "loading" ? "初始化中…" : "重新初始化房间模型";
+}
+function roomCount(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+}
+function roomBar(done, total) {
+  const t = Number(total);
+  if (!Number.isFinite(t) || t <= 0) return '<div class="room-bar ind"><span></span></div>';
+  const d = Number(done);
+  const pct = Math.max(0, Math.min(100, ((Number.isFinite(d) ? d : 0) / t) * 100));
+  return '<div class="room-bar"><span style="width:' + pct.toFixed(1) + '%"></span></div>';
+}
+function roomPhaseText(snap) {
+  const p = snap.progress || {};
+  if (snap.edge || snap.resident.phase === "edge-recompute" || p.phase === "edge-recompute") {
+    return "房间边重算进行中 · 重算各库房间归属边 " + roomCount(p.dbnums_done) + "/" + roomCount(p.dbnums_total);
+  }
+  const phase = snap.resident.phase || p.phase || "";
+  if (phase === "startup-pending" || (snap.loading && !phase)) return "等待启动评估";
+  if (phase === "spatial-tree") return "装载空间树";
+  if (phase === "source-snapshot") {
+    return "扫描房间拓扑与面板 " + roomCount(p.files_done) + "/" + roomCount(p.files_total);
+  }
+  if (phase === "mesh-warm") {
+    let text = "预热房间面板网格 " + roomCount(p.meshes_done) + "/" + roomCount(p.meshes_total);
+    if (roomCount(p.meshes_failed)) text += "，失败 " + roomCount(p.meshes_failed);
+    return text;
+  }
+  return phase || "正在初始化房间模型";
+}
+function roomProgressBar(snap) {
+  const p = snap.progress || {};
+  if (snap.edge || snap.resident.phase === "edge-recompute" || p.phase === "edge-recompute") {
+    return roomBar(p.dbnums_done, p.dbnums_total);
+  }
+  const phase = snap.resident.phase || p.phase || "";
+  if (phase === "mesh-warm") return roomBar(p.meshes_done, p.meshes_total);
+  if (phase === "source-snapshot") return roomBar(p.files_done, p.files_total);
+  return roomBar(null, null);
+}
+function paintRoomProblems(items) {
+  const el = $("room-gate-problems");
+  const list = items || [];
+  el.hidden = !list.length;
+  el.innerHTML = list.length ? "<ul>" + list.map((item) => "<li>" + esc(item) + "</li>").join("") + "</ul>" : "";
+}
+function paintRoomGateError(err) {
+  $("room-gate-card").className = "room-gate is-blocked";
+  $("room-gate-badge").className = "room-badge blocked";
+  $("room-gate-badge").textContent = "读取失败";
+  $("room-gate-summary").textContent = "读不到房间模型状态：" + (err && err.message ? err.message : err);
+  $("room-gate-progress").hidden = true;
+  paintRoomProblems([]);
+  $("room-gate-ack").hidden = true;
+  setStep5Locks("pending");
+}
+function paintRoomGate(health) {
+  const snap = roomSnap(health);
+  const card = $("room-gate-card");
+  const badge = $("room-gate-badge");
+  const summary = $("room-gate-summary");
+  const progress = $("room-gate-progress");
+  const ack = $("room-gate-ack");
+  const hold = rebuildHolding(snap);
+  if (!snap.known) {
+    card.className = "room-gate";
+    badge.className = "room-badge muted";
+    badge.textContent = "未回报";
+    summary.textContent = "尚未读到房间模型状态，不能判断房间门禁。";
+    progress.hidden = true;
+    paintRoomProblems([]);
+    ack.hidden = true;
+    setStep5Locks("unknown");
+    return;
+  }
+  const resident = snap.resident;
+  const problems = Array.isArray(resident.problems) ? resident.problems : [];
+  if (snap.status !== "degraded") {
+    $("chk-allow-degraded-rooms").checked = false;
+    ack.hidden = true;
+  } else {
+    ack.hidden = false;
+  }
+  if (hold || snap.loading) {
+    card.className = "room-gate is-loading";
+    badge.className = "room-badge loading";
+    badge.textContent = "初始化中";
+    const label = hold && !snap.loading ? "已接受重新初始化，正在进入扫描房间拓扑与面板…" : roomPhaseText(snap);
+    summary.textContent = "正在初始化房间模型，完成后才能继续。";
+    progress.hidden = false;
+    progress.innerHTML = '<div class="room-phase">' + esc(label) + "</div>" + (snap.loading ? roomProgressBar(snap) : roomBar(null, null));
+    paintRoomProblems(problems);
+    setStep5Locks("loading");
+    return;
+  }
+  progress.hidden = true;
+  progress.innerHTML = "";
+  if (snap.status === "blocked") {
+    const reason = resident.last_failure && resident.last_failure.reason;
+    card.className = "room-gate is-blocked";
+    badge.className = "room-badge blocked";
+    badge.textContent = "未通过";
+    summary.innerHTML = (reason ? "<b>" + esc(reason) + "</b><br>" : "") +
+      "房间模型初始化未通过，必须先通过房间初始化才能执行库初始化或完成向导。";
+    paintRoomProblems(problems);
+    setStep5Locks("blocked");
+    return;
+  }
+  if (snap.status === "degraded") {
+    card.className = "room-gate is-degraded";
+    badge.className = "room-badge degraded";
+    badge.textContent = "有缺口";
+    summary.textContent = roomCount(resident.rooms) + " 间房，就绪面板 " +
+      roomCount(resident.panels_ready) + "/" + roomCount(resident.registered_panels);
+    paintRoomProblems(problems);
+    setStep5Locks(roomDegradedAcked() ? "open" : "degraded-locked");
+    return;
+  }
+  if (snap.status === "unsupported") {
+    card.className = "room-gate is-muted";
+    badge.className = "room-badge muted";
+    badge.textContent = "已关闭";
+    summary.textContent = "空间与房间计算已关闭（" + (resident.reason || "未说明原因") + "），本次豁免房间门禁，但生成模型时不会计算房间归属";
+    paintRoomProblems([]);
+    setStep5Locks("unsupported");
+    return;
+  }
+  if (snap.status === "disabled") {
+    card.className = "room-gate is-muted";
+    badge.className = "room-badge muted";
+    badge.textContent = "未启用";
+    summary.textContent = "房间模型未启用，本次豁免房间门禁，生成模型时不会计算房间归属。";
+    paintRoomProblems([]);
+    setStep5Locks("unsupported");
+    return;
+  }
+  if (snap.status === "ready") {
+    const generation = String(resident.generation || "");
+    card.className = "room-gate is-ready";
+    badge.className = "room-badge ready";
+    badge.textContent = "已就绪";
+    summary.innerHTML = "房间模型已就绪 · " + roomCount(resident.rooms) + " 间房 · " +
+      roomCount(resident.panels_ready) + "/" + roomCount(resident.registered_panels) + " 块面板 · 代号 " +
+      esc(generation ? generation.slice(0, 8) : "—") +
+      '<div class="hint">后续初始化库生成模型时将自动计算房间归属</div>';
+    paintRoomProblems([]);
+    setStep5Locks("open");
+    return;
+  }
+  card.className = "room-gate is-blocked";
+  badge.className = "room-badge blocked";
+  badge.textContent = "未知";
+  summary.textContent = "房间模型状态无法识别（" + (snap.status || "空") + "），先不要执行库初始化。";
+  paintRoomProblems(problems);
+  setStep5Locks("blocked");
+}
+function refreshRoomGate() {
+  if (Room.inflight) return Room.inflight;
+  Room.inflight = (async () => {
+    try {
+      const health = await api("/api/v1/health");
+      Room.health = health;
+      paintRoomGate(health);
+      return health;
+    } finally {
+      Room.inflight = null;
+    }
+  })();
+  return Room.inflight;
+}
+function armRoomWatch(delay) {
+  if (Room.timer) clearTimeout(Room.timer);
+  const gen = ++Room.gen;
+  const run = async () => {
+    Room.timer = null;
+    if (gen !== Room.gen || S.step !== 5 || !S.state || S.state.mode !== "normal") return;
+    try {
+      await refreshRoomGate();
+    } catch (err) {
+      paintRoomGateError(err);
+    }
+    if (gen !== Room.gen || S.step !== 5) return;
+    const snap = roomSnap(Room.health);
+    if (Room.rebuild && snap.loading) Room.rebuild.sawBusy = true;
+    if (!Room.health || snap.loading || rebuildHolding(snap)) {
+      Room.timer = setTimeout(run, 2500);
+      return;
+    }
+    if (Room.rebuild) {
+      Room.rebuild = null;
+      loadDbnums().catch((err) => note($("dbnums-out"), "bad", err.message));
+    }
+  };
+  Room.timer = setTimeout(run, delay);
+}
+async function rebuildRooms() {
+  if ($("btn-rebuild-rooms").disabled) return;
+  if (!confirm("确定重新初始化房间模型？这将重新扫描全部设计库的房间面板并重算已有房间归属边。")) return;
+  setStep5Locks("loading");
+  $("room-gate-summary").textContent = "正在提交重新初始化…";
+  try {
+    await api("/api/v1/rooms/rebuild", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    Room.rebuild = { since: Date.now(), sawBusy: false };
+    $("room-gate-card").className = "room-gate is-loading";
+    $("room-gate-badge").className = "room-badge loading";
+    $("room-gate-badge").textContent = "初始化中";
+    $("room-gate-summary").textContent = "已接受重新初始化，正在扫描房间拓扑与面板…";
+    armRoomWatch(0);
+  } catch (err) {
+    Room.rebuild = null;
+    if (Room.health) paintRoomGate(Room.health);
+    else paintRoomGateError(err);
+    alert(err.message || String(err));
+  }
+}
+
 // ---------- ⑤ 初始化 ----------
 function rowSync(row) {
   if (row.model_verdict === "in_sync") return true;
@@ -606,6 +943,7 @@ async function loadDbnums() {
   return rows;
 }
 async function previewInit() {
+  if (!step5Writable()) return note($("preview-out"), "warn", roomGateBlockReason());
   note($("preview-out"), "", "预览中…");
   try {
     const out = await api("/api/v1/update/preview", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
@@ -619,12 +957,15 @@ async function previewInit() {
 }
 async function executeInit() {
   if (!S.selected.size) return alert("先勾选要初始化的库");
+  if (!step5Writable()) return alert(roomGateBlockReason());
   const dbnums = [...S.selected];
+  const payload = { dbnums: dbnums };
+  if (roomDegradedAcked()) payload.allow_degraded_rooms = true;
   note($("exec-out"), "", "已提交，入队中…");
   try {
     await api("/api/v1/update/execute", {
       method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ dbnums }),
+      body: JSON.stringify(payload),
     });
     note($("exec-out"), "ok", "已入队：" + dbnums.join(", ") + "。下方水位会自动刷新，全部「已同步」即完成。");
     // 每拍只拉一次 /dbnums（loadDbnums 画表并交回行），上一拍回来才排下一拍：setInterval 不等
@@ -634,12 +975,15 @@ async function executeInit() {
     const tick = async () => {
       S.pollTimer = null;
       let rows = [];
+      try { await refreshRoomGate(); } catch (_) { /* 门禁下一拍再读，水位照旧 */ }
       try {
         rows = (await loadDbnums()).filter((r) => dbnums.includes(r.dbnum));
       } catch (_) { /* 下一轮再试 */ }
       if (generation !== S.pollGen) return;
       if (rows.length && rows.every(rowSync)) {
-        note($("exec-out"), "ok", "勾选的 " + rows.length + " 库全部同步完成 ✅ 可以「完成向导」了。");
+        const gateOpen = step5Writable();
+        note($("exec-out"), gateOpen ? "ok" : "warn", "勾选的 " + rows.length + " 库全部同步完成。" +
+          (gateOpen ? "可以「完成向导」了。" : roomGateBlockReason()));
         return;
       }
       S.pollTimer = setTimeout(tick, 4000);
@@ -663,7 +1007,17 @@ async function finish() {
       goto(1);
       return;
     }
-    await api("/api/v1/setup/complete", { method: "POST" });
+    if (!step5Writable()) {
+      alert(roomGateBlockReason());
+      return;
+    }
+    const completeBody = {};
+    if (roomDegradedAcked()) completeBody.allow_degraded_rooms = true;
+    await api("/api/v1/setup/complete", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(completeBody),
+    });
     if (S.pollTimer) clearTimeout(S.pollTimer);
     S.pollTimer = null;
     S.pollGen++;
@@ -680,6 +1034,8 @@ $("btn-load-dbnums").addEventListener("click", () => loadDbnums().catch((e) => n
 $("btn-preview").addEventListener("click", previewInit);
 $("btn-execute").addEventListener("click", executeInit);
 $("btn-finish").addEventListener("click", finish);
+$("btn-rebuild-rooms").addEventListener("click", rebuildRooms);
+$("chk-allow-degraded-rooms").addEventListener("change", () => { if (Room.health) paintRoomGate(Room.health); });
 ["f-v_ip", "f-v_port"].forEach((id) => $(id).addEventListener("input", () => { S.storeTestOk = false; }));
 document.querySelectorAll('input[name="store-mode"]').forEach((r) =>
   r.addEventListener("change", () => { S.storeTestOk = false; updateStoreUi(); }));

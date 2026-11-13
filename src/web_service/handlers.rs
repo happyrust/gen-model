@@ -682,6 +682,8 @@ fn room_feature_status(store_connected: bool, worker_alive: bool) -> Value {
     if !store_connected {
         return json!({"status": "degraded", "reason": "process store unavailable"});
     }
+    let initialization =
+        crate::data_interface::initialization_phase::InitializationCoordinator::global().snapshot();
     // `Degraded`（ADR-073 D8–D11）：模型在、计算器照常冻，只是 `problems` 点名的面板 / 库不在
     // 承诺内——它是 available 的一个分档，不是 unavailable；读者判「房间也一致」要并读 `problems`。
     let (generation, problems) = match crate::fast_model::room_resident::lifecycle() {
@@ -700,12 +702,35 @@ fn room_feature_status(store_connected: bool, worker_alive: bool) -> Value {
             return json!({"status": "unavailable", "reason": reason});
         }
         ResidentLifecycle::Disabled { source } => {
+            if source == crate::fast_model::room_resident::STARTUP_NOT_EVALUATED_SOURCE
+                && initialization.startup_rooms_pending
+            {
+                return json!({"status": "initializing", "reason": "startup-pending"});
+            }
             return json!({"status": "unavailable", "reason": source});
         }
     };
 
-    let initialization =
-        crate::data_interface::initialization_phase::InitializationCoordinator::global().snapshot();
+    match initialization.room_bootstrap.status {
+        "initializing" => {
+            return json!({
+                "status": "initializing",
+                "reason": "startup room bootstrap not settled",
+                "generation": generation,
+                "room_bootstrap": initialization.room_bootstrap,
+            });
+        }
+        "blocked" | "partial" => {
+            return json!({
+                "status": "unavailable",
+                "reason": format!("room bootstrap {}", initialization.room_bootstrap.status),
+                "generation": generation,
+                "room_bootstrap": initialization.room_bootstrap,
+            });
+        }
+        _ => {}
+    }
+
     let executor = if crate::options::data_face().is_read_through() {
         match initialization.room_bootstrap.status {
             "ready" => "memory",
@@ -726,6 +751,13 @@ fn room_feature_status(store_connected: bool, worker_alive: bool) -> Value {
                 });
             }
         }
+    } else if initialization.startup_rooms_pending {
+        return json!({
+            "status": "initializing",
+            "reason": "startup room bootstrap not settled",
+            "generation": generation,
+            "room_bootstrap": initialization.room_bootstrap,
+        });
     } else if worker_alive {
         "durable"
     } else {
@@ -745,6 +777,192 @@ fn room_feature_status(store_connected: bool, worker_alive: bool) -> Value {
             "executor": executor,
             "problems": problems,
         })
+    }
+}
+
+/// 房间初始化硬门（`POST /api/v1/update/execute` 与 `POST /api/v1/setup/complete` 共用）：
+/// - `Ready` / `Unsupported` / 房间能力关闭 → 放行；
+/// - `Degraded` → `allow_degraded = true` 显式确认后放行，否则 409 `room_init_degraded`；
+/// - `Loading`（或启动期 `startup_rooms_pending` 尚未评估）→ 409 `room_init_loading`；
+/// - `Blocked` → 409 `room_init_blocked`。
+pub(crate) fn check_room_init_gate(allow_degraded: bool) -> Result<(), ApiError> {
+    use crate::fast_model::room_resident::{
+        self, ResidentLifecycle, STARTUP_NOT_EVALUATED_SOURCE,
+    };
+
+    if !crate::options::room_membership() {
+        return Ok(());
+    }
+    match room_resident::lifecycle() {
+        ResidentLifecycle::Ready { .. } | ResidentLifecycle::Unsupported { .. } => Ok(()),
+        ResidentLifecycle::Degraded { problems, .. } => {
+            if allow_degraded {
+                Ok(())
+            } else {
+                Err(ApiError::coded(
+                    StatusCode::CONFLICT,
+                    "room_init_degraded",
+                    format!(
+                        "房间参照模型存在 {} 项缺口，请先重新初始化房间模型或勾选确认已知悉缺口后继续",
+                        problems.len()
+                    ),
+                )
+                .with_detail(json!({
+                    "status": "degraded",
+                    "problems": problems,
+                })))
+            }
+        }
+        ResidentLifecycle::Loading { phase, .. } => Err(ApiError::coded(
+            StatusCode::CONFLICT,
+            "room_init_loading",
+            format!("房间参照模型正在初始化（阶段：{phase}），请等待完成后再继续"),
+        )
+        .with_detail(json!({
+            "status": "loading",
+            "phase": phase,
+            "progress": room_resident::progress(),
+        }))),
+        ResidentLifecycle::Disabled { source }
+            if source == STARTUP_NOT_EVALUATED_SOURCE
+                && crate::data_interface::initialization_phase::InitializationCoordinator::global()
+                    .startup_rooms_pending() =>
+        {
+            Err(ApiError::coded(
+                StatusCode::CONFLICT,
+                "room_init_loading",
+                "房间参照模型尚未开始评估，请稍候",
+            )
+            .with_detail(json!({
+                "status": "loading",
+                "phase": "startup-pending",
+            })))
+        }
+        ResidentLifecycle::Disabled { .. } => Ok(()),
+        ResidentLifecycle::Blocked { problems } => {
+            let last_failure = room_resident::last_failure();
+            let reason = last_failure
+                .as_ref()
+                .map(|failure| failure.reason.clone())
+                .or_else(|| problems.first().cloned())
+                .unwrap_or_else(|| "房间参照模型初始化失败".to_string());
+            Err(ApiError::coded(
+                StatusCode::CONFLICT,
+                "room_init_blocked",
+                format!(
+                    "房间参照模型初始化未通过：{reason}。请先修复问题并点击「重新初始化房间模型」"
+                ),
+            )
+            .with_detail(json!({
+                "status": "blocked",
+                "problems": problems,
+                "last_failure": last_failure,
+            })))
+        }
+    }
+}
+
+/// 供 `GET /api/v1/setup/state` 返回的房间门禁摘要。
+pub(crate) fn room_gate_summary_json(mode: &str) -> Value {
+    use crate::fast_model::room_resident::{
+        self, ResidentLifecycle, STARTUP_NOT_EVALUATED_SOURCE,
+    };
+
+    let required = crate::options::room_membership();
+    if mode != "normal" {
+        return json!({
+            "required": required,
+            "status": "pending_setup",
+            "passed": false,
+            "degraded": false,
+            "problems": Vec::<String>::new(),
+            "reason": "设置模式下尚未启动房间参照模型评估",
+        });
+    }
+    if !required {
+        return json!({
+            "required": false,
+            "status": "disabled",
+            "passed": true,
+            "degraded": false,
+            "problems": Vec::<String>::new(),
+            "reason": crate::options::room_membership_off_reason(),
+        });
+    }
+    match room_resident::lifecycle() {
+        ResidentLifecycle::Ready { .. } => json!({
+            "required": true,
+            "status": "ready",
+            "passed": true,
+            "degraded": false,
+            "problems": Vec::<String>::new(),
+            "reason": Value::Null,
+        }),
+        ResidentLifecycle::Unsupported { reason } => json!({
+            "required": false,
+            "status": "unsupported",
+            "passed": true,
+            "degraded": false,
+            "problems": Vec::<String>::new(),
+            "reason": reason,
+        }),
+        ResidentLifecycle::Degraded { problems, .. } => {
+            let count = problems.len();
+            json!({
+                "required": true,
+                "status": "degraded",
+                "passed": false,
+                "degraded": true,
+                "problems": problems,
+                "reason": format!("房间参照模型存在 {count} 项缺口，需重新初始化或确认缺口后继续"),
+            })
+        }
+        ResidentLifecycle::Loading { phase, .. } => json!({
+            "required": true,
+            "status": "loading",
+            "passed": false,
+            "degraded": false,
+            "problems": Vec::<String>::new(),
+            "reason": format!("房间参照模型正在初始化（阶段：{phase}）"),
+        }),
+        ResidentLifecycle::Blocked { problems } => {
+            let reason = room_resident::last_failure()
+                .map(|failure| failure.reason)
+                .or_else(|| problems.first().cloned())
+                .unwrap_or_else(|| "房间参照模型初始化失败".to_string());
+            json!({
+                "required": true,
+                "status": "blocked",
+                "passed": false,
+                "degraded": false,
+                "problems": problems,
+                "reason": reason,
+            })
+        }
+        ResidentLifecycle::Disabled { source } => {
+            let startup_pending = source == STARTUP_NOT_EVALUATED_SOURCE
+                && crate::data_interface::initialization_phase::InitializationCoordinator::global()
+                    .startup_rooms_pending();
+            if startup_pending {
+                json!({
+                    "required": true,
+                    "status": "loading",
+                    "passed": false,
+                    "degraded": false,
+                    "problems": Vec::<String>::new(),
+                    "reason": "房间参照模型尚未开始评估",
+                })
+            } else {
+                json!({
+                    "required": false,
+                    "status": "disabled",
+                    "passed": true,
+                    "degraded": false,
+                    "problems": Vec::<String>::new(),
+                    "reason": source,
+                })
+            }
+        }
     }
 }
 
@@ -775,7 +993,10 @@ fn require_room_resident_ready() -> Result<(), ApiError> {
 ///   就位，守卫活到函数末尾（收尾之后）——它 `Drop` 的那一刻才是准入闸重开的那一刻（正常
 ///   返回与 panic 展开同一条路，手工成对在展开的路上到不了）；那一刻库上的账（边 + 水位 +
 ///   记录）必须已经一致，不然第二趟能踩着一个「说已最新」的记录清账。
-pub async fn rooms_rebuild(State(_state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+pub async fn rooms_rebuild(
+    State(_state): State<AppState>,
+    _body: axum::body::Bytes,
+) -> Result<impl IntoResponse, ApiError> {
     use crate::fast_model::room_resident as resident;
     if resident::ResidentInputs::configured().is_none() {
         return Err(ApiError::coded(
@@ -822,7 +1043,7 @@ pub(crate) async fn clear_room_rebuild_edges_on(
 ) -> Result<surrealdb::Response, surrealdb::Error> {
     // One request is not one transaction: failure of either invalidation must
     // roll back both edge deletes, otherwise old credentials can certify empty edges.
-    db.query("BEGIN TRANSACTION; DELETE room_relate; DELETE room_panel_relate; UPDATE dbnum_watermark SET model_room_generation = NONE, model_room_stray_generations = []; UPSERT room_build:main SET room_update_record = NONE, room_updated_at = NONE; COMMIT TRANSACTION;")
+    db.query("BEGIN TRANSACTION; DELETE room_relate; DELETE room_panel_relate; DELETE room_panel_anchor; UPDATE dbnum_watermark SET model_room_generation = NONE, model_room_stray_generations = []; UPSERT room_build:main SET room_update_record = NONE, room_updated_at = NONE; COMMIT TRANSACTION;")
         .await
         .and_then(|response| response.check())
 }
@@ -832,6 +1053,11 @@ pub(crate) async fn clear_room_rebuild_edges_on(
 /// 清边成功后未完成的逐库欠账靠 `model_room_generation` 与常驻代号的不等兜底。
 async fn run_rooms_rebuild() {
     use crate::fast_model::room_resident as resident;
+    let initialization =
+        crate::data_interface::initialization_phase::InitializationCoordinator::global();
+    if initialization.startup_rooms_pending() {
+        initialization.begin_startup_rooms();
+    }
     let outcome = match resident::rebuild_resident_model().await {
         Ok(outcome) => outcome,
         Err(error) => {
@@ -839,6 +1065,7 @@ async fn run_rooms_rebuild() {
                 "[房间重建] 常驻参照模型重建失败（旧边原样保留，生成按 blocked 拒）: {error:#}"
             );
             resident::record_startup_init(Err(&error)).await;
+            initialization.fail_startup_rooms("blocked", format!("{error:#}"));
             return;
         }
     };
@@ -864,6 +1091,7 @@ async fn run_rooms_rebuild() {
             false
         }
     };
+    crate::fast_model::room_anchor_sync::sync_room_anchors_best_effort(&outcome.model).await;
     let cleared = crate::data_interface::room_reverse::clear_all();
     if cleared > 0 {
         println!("[房间重建] 清掉停放链 {cleared} 条");
@@ -877,6 +1105,13 @@ async fn run_rooms_rebuild() {
     // （2026-10-15，`room_resident::RoomRebuildFlight`）。
     let _flight = resident::start_edge_recompute(dbnums.len());
     resident::record_startup_init(Ok(&outcome)).await;
+    initialization.settle_startup_rooms();
+    if crate::options::data_face().is_read_through() {
+        let _ = initialization.open_model_phase();
+        let _ = initialization.mark_model_ready();
+    } else {
+        crate::data_interface::batch_scheduler::BatchScheduler::global().wake();
+    }
     // 逐库整库重算房间边。生命周期已 `Ready`，这段不进 `ensure_ready` 的拦截面；
     // 进度只走 `progress` 槽的 `edge-recompute` 相位。
     // 全表清边失败时仍逐库尝试恢复，但不能把本轮盖成「最新」：未枚举到的旧根没有逐库重算兜底。
@@ -2499,6 +2734,9 @@ pub struct ExecuteReq {
     /// 范围外的请求直接拒（回执 warnings）。
     #[serde(default)]
     pub dbnums: Option<Vec<u32>>,
+    /// 房间参照模型处于 `Degraded`（存在缺口）时，操作员显式勾选确认已知悉缺口后放行。
+    #[serde(default)]
+    pub allow_degraded_rooms: bool,
 }
 
 /// POST /api/v1/update/execute — 扫描 + 入队，202 返回入队回执（ADR-011 §12）。
@@ -2511,6 +2749,7 @@ pub async fn update_execute(
     body: Option<Json<ExecuteReq>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let req = body.map(|b| b.0).unwrap_or_default();
+    check_room_init_gate(req.allow_degraded_rooms)?;
     let identity = resolve_identity(&state, &req.base)?;
     if crate::options::data_face().is_read_through() {
         crate::data_interface::batch_scheduler::BatchScheduler::global().arm_auto_work();
@@ -3967,9 +4206,25 @@ pub async fn model_generate(
         ),
         Err(_) => None,
     };
+    let target_dbnum = route.as_ref().map(|route| route.dbnum);
     let memory_only_dbnum = route
         .filter(|route| !route.is_database())
         .map(|route| route.dbnum);
+    if crate::options::room_membership()
+        && let Some(dbnum) = target_dbnum
+    {
+        let refresh =
+            crate::fast_model::model_db_adapter::refresh_room_reference_before_task(dbnum).await;
+        if matches!(
+            refresh,
+            crate::fast_model::room_resident::RoomReferenceRefresh::Rebuilt {
+                generation_changed: true,
+                ..
+            }
+        ) {
+            crate::data_interface::room_recompute::trigger_immediate_debt_sweep();
+        }
+    }
     require_room_resident_ready()?;
     if let Some(dbnum) = memory_only_dbnum
         && let Some(task) = crate::data_interface::task_registry::TaskRegistry::global()
@@ -4006,8 +4261,23 @@ pub async fn model_generate(
             .await
             .map_err(|error| anyhow::anyhow!("direct generation-root task failed: {error}"))??;
             root_log.finish(format!("refno={refno} generation_roots={}", roots.len()));
-            mgr.ensure_model_scope_generated_from_roots(refno, roots, force)
-                .await
+            let result = mgr
+                .ensure_model_scope_generated_from_roots(refno, roots, force)
+                .await?;
+            let generated_refnos: Vec<e3d_io::refno::RefNo> = result
+                .generation_roots
+                .iter()
+                .filter_map(|root| crate::fast_model::e3d_model_service::parse_refno(root).ok())
+                .collect();
+            let _ = crate::fast_model::model_write_behind::flush_roots(
+                &generated_refnos,
+                crate::fast_model::model_write_behind::FlushBudget {
+                    max_attempts_per_root: 3,
+                    deadline: Duration::from_secs(10),
+                },
+            )
+            .await;
+            Ok(result)
         };
         let result = match memory_only_dbnum {
             Some(dbnum) => {
@@ -4328,8 +4598,25 @@ async fn generate_group_scope(
             for (route, batch_roots) in jobs {
                 let mgr = mgr.clone();
                 let generate = async move {
-                    mgr.ensure_model_scope_generated_from_roots(refno, batch_roots, false)
-                        .await
+                    let result = mgr
+                        .ensure_model_scope_generated_from_roots(refno, batch_roots, false)
+                        .await?;
+                    let generated_refnos: Vec<e3d_io::refno::RefNo> = result
+                        .generation_roots
+                        .iter()
+                        .filter_map(|root| {
+                            crate::fast_model::e3d_model_service::parse_refno(root).ok()
+                        })
+                        .collect();
+                    let _ = crate::fast_model::model_write_behind::flush_roots(
+                        &generated_refnos,
+                        crate::fast_model::model_write_behind::FlushBudget {
+                            max_attempts_per_root: 3,
+                            deadline: Duration::from_secs(10),
+                        },
+                    )
+                    .await;
+                    Ok(result)
                 };
                 outcomes.push(if route.is_database() {
                     generate.await
@@ -7572,6 +7859,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// 内嵌运维面板必须包含常驻房间模型状态卡、房间重建入口与降级放行确认字段。
+    #[test]
+    fn the_embedded_ops_panel_wires_room_resident_rebuild_and_degraded_ack() {
+        for marker in [
+            "room-resident",
+            "/api/v1/rooms/rebuild",
+            "allow_degraded_rooms",
+        ] {
+            assert!(
+                OPS_PANEL_EMBEDDED.contains(marker),
+                "web/ops.html 缺常驻房间接线：{marker}"
+            );
+        }
+    }
+
     /// `/health` 的 `sul_db` 字段：形状 + 探活纪律。
     ///
     /// `connected` 必须来自**带超时**的现场探活——WS 死连接上的查询会无限挂起，
@@ -10336,5 +10638,80 @@ mod tests {
             "命中 0 个的三条必须两边都是空（E3D 回 None）"
         );
         eprintln!("27 条规则组的成员集合与 E3D `Q ALL` 逐条一致；空的三条：{empties:?}");
+    }
+
+    #[test]
+    fn update_execute_enforces_room_init_gate_before_enqueuing() {
+        let source = include_str!("handlers.rs");
+        let body = source
+            .split_once("pub async fn update_execute(")
+            .expect("update_execute exists")
+            .1
+            .split_once("pub struct TaskListQuery")
+            .expect("TaskListQuery follows")
+            .0;
+        let gate = body
+            .find("check_room_init_gate(req.allow_degraded_rooms)?;")
+            .expect("update_execute must check room init gate");
+        let identity = body
+            .find("resolve_identity(&state, &req.base)?;")
+            .expect("resolve_identity follows");
+        let scan = body
+            .find(".enqueue_manual_update(")
+            .expect("enqueue_manual_update follows");
+        assert!(gate < identity && identity < scan, "{body}");
+    }
+
+    #[test]
+    fn check_room_init_gate_matrix_covers_loading_blocked_degraded_and_ready() {
+        use crate::fast_model::room_resident::{
+            ResidentLifecycle, STARTUP_NOT_EVALUATED_SOURCE, TestLifecycleScope,
+        };
+
+        let scope = TestLifecycleScope::enter();
+        if !crate::options::room_membership() {
+            return;
+        }
+
+        scope.set(ResidentLifecycle::Loading {
+            phase: "startup-pending".into(),
+            started_at: String::new(),
+        });
+        let err = check_room_init_gate(true).expect_err("loading blocks even with allow_degraded");
+        assert_eq!(err.code, "room_init_loading");
+
+        scope.set(ResidentLifecycle::Blocked {
+            problems: vec!["broken room source".into()],
+        });
+        let err = check_room_init_gate(true).expect_err("blocked blocks even with allow_degraded");
+        assert_eq!(err.code, "room_init_blocked");
+
+        scope.set(ResidentLifecycle::Degraded {
+            generation: "g1".into(),
+            problems: vec!["missing desi".into()],
+        });
+        let err = check_room_init_gate(false).expect_err("degraded requires explicit ack");
+        assert_eq!(err.code, "room_init_degraded");
+        assert!(check_room_init_gate(true).is_ok());
+
+        scope.set(ResidentLifecycle::Ready {
+            generation: "g1".into(),
+            completed_at: String::new(),
+        });
+        assert!(check_room_init_gate(false).is_ok());
+
+        let coordinator =
+            crate::data_interface::initialization_phase::InitializationCoordinator::global();
+        let was_pending = coordinator.startup_rooms_pending();
+        coordinator.begin_startup_rooms();
+        scope.set(ResidentLifecycle::Disabled {
+            source: STARTUP_NOT_EVALUATED_SOURCE.into(),
+        });
+        let err = check_room_init_gate(false)
+            .expect_err("startup_rooms_pending + startup-not-evaluated must block");
+        assert_eq!(err.code, "room_init_loading");
+        if !was_pending {
+            coordinator.settle_startup_rooms();
+        }
     }
 }

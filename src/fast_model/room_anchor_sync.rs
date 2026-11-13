@@ -1,0 +1,479 @@
+//! 跨库房间与面板拓扑锚点同步（`room_panel_anchor` + `room_panel_relate`）。
+//!
+//! 解决场景：房间定义所在的库（如 7997）尚未执行属性解析入库（`pe` 无 FRMW/SBFR/PANE 行、
+//! `inst_relate` 无面板行），而常驻房间参照模型（`ResidentRoomModel`）已从 E3D 源文件建成；
+//! 此时构件库（如 8000）生成模型并写入 `room_relate` 后，SurrealQL 的 `fn::room_code`、
+//! `fn::room_height`、`fn::room_top_height` 可无缝回退读取 `room_panel_anchor` 上的房间码与面板标高。
+//!
+//! **关键不变量**：
+//! - 绝不向 `pe` 或 `inst_relate` 写入任何伪造行，保证未初始化库的 `baseline_counts_on` 仍为 `(0, 0)`，
+//!   且 `room_recompute` 的 `has_durable` 判据不受污染。
+//! - 一旦房间库完成正常解析与模型入库（含 `/BPENCODEID` UDA 覆盖），SurrealQL 函数优先读取活表
+//!   `pe` 与 `inst_relate`。
+
+use std::collections::{BTreeMap, HashMap};
+
+use aios_core::RefnoEnum;
+use anyhow::Context;
+use surrealdb::Surreal;
+use surrealdb::engine::any::Any;
+
+use crate::data_interface::dbnum_state::escape_surql_str;
+use crate::fast_model::room_resident::ResidentRoomModel;
+use crate::fast_model::room_topology::RoomHierarchy;
+
+const STATEMENTS_PER_TX: usize = 64;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct AnchorSyncStats {
+    pub rooms: usize,
+    pub panels: usize,
+    pub generation: String,
+}
+
+/// 按项目层级口径从房间节点名与房间号计算标准 `room_code`（与 `fn_query_room_code*.surql` 同源）。
+///
+/// - `Hd`：`"/1RX-RM01-R144-VOLU"` 取首段 `"1RX"`；4 位房间号原样、5 位（如 `"R0144"`）去掉第二位，
+///   拼为 `"1RX-R144"`；其它长度或空前缀回 `None`。
+/// - `Hh`：直接取非空 `room_num`（与 `fn_query_room_code_hh.surql` 的 `fn::room_num_of` 一致）。
+pub(crate) fn compute_room_code(
+    hierarchy: RoomHierarchy,
+    room_name: &str,
+    room_num: &str,
+) -> Option<String> {
+    match hierarchy {
+        RoomHierarchy::Hd => {
+            let stripped = room_name.strip_prefix('/').unwrap_or(room_name);
+            let prefix = stripped.split('-').next().unwrap_or("").trim();
+            if prefix.is_empty() {
+                return None;
+            }
+            let chars: Vec<char> = room_num.chars().collect();
+            let normalized = match chars.len() {
+                4 => room_num.to_string(),
+                5 => {
+                    let mut code = String::with_capacity(4);
+                    code.push(chars[0]);
+                    code.extend(&chars[2..]);
+                    code
+                }
+                _ => return None,
+            };
+            Some(format!("{prefix}-{normalized}"))
+        }
+        RoomHierarchy::Hh => {
+            if room_num.is_empty() {
+                None
+            } else {
+                Some(room_num.to_string())
+            }
+        }
+    }
+}
+
+fn record_id_of(refno: RefnoEnum) -> String {
+    let pe_key = refno.to_pe_key();
+    pe_key
+        .strip_prefix("pe:")
+        .unwrap_or(&pe_key)
+        .trim_start_matches('⟨')
+        .trim_end_matches('⟩')
+        .to_string()
+}
+
+fn format_opt_str(value: Option<&str>) -> String {
+    match value {
+        Some(text) => format!("'{}'", escape_surql_str(text)),
+        None => "NONE".to_string(),
+    }
+}
+
+fn format_opt_f32(value: Option<f32>) -> String {
+    match value {
+        Some(v) if v.is_finite() => format!("{v:?}"),
+        _ => "NONE".to_string(),
+    }
+}
+
+fn build_anchor_statement_blocks(
+    model: &ResidentRoomModel,
+    hierarchy: RoomHierarchy,
+    room_names: &HashMap<RefnoEnum, &str>,
+    panel_owners: &BTreeMap<RefnoEnum, (RefnoEnum, &str)>,
+    escaped_gen: &str,
+) -> Vec<String> {
+    let mut statements = Vec::with_capacity(model.map.rooms.len() + panel_owners.len());
+    for room in &model.map.rooms {
+        let room_key = room.room.to_pe_key();
+        let mut room_lines = vec![format!("DELETE {room_key}->room_panel_relate;")];
+        let mut relation_rows = Vec::new();
+        for panel in &room.panels {
+            if panel_owners.get(panel).map(|(owner, _)| *owner) != Some(room.room) {
+                continue;
+            }
+            let panel_key = panel.to_pe_key();
+            room_lines.push(format!("DELETE {panel_key}<-room_panel_relate;"));
+            relation_rows.push(format!(
+                "{{ id: room_panel_relate:{}_{panel}, in: {room_key}, out: {panel_key}, room_num: '{}' }}",
+                room.room,
+                escape_surql_str(&room.room_num),
+            ));
+        }
+        if !relation_rows.is_empty() {
+            room_lines.push(format!(
+                "INSERT RELATION INTO room_panel_relate [{}];",
+                relation_rows.join(",")
+            ));
+        }
+        statements.push(room_lines.join("\n"));
+    }
+
+    for (&panel, &(room_refno, room_num)) in panel_owners {
+        let room_name = room_names.get(&room_refno).copied().unwrap_or("");
+        let room_code = compute_room_code(hierarchy, room_name, room_num);
+        let (min_z, max_z) = match model.panels.get(&panel) {
+            Some(resident) => (
+                Some(resident.world_aabb.mins.z),
+                Some(resident.world_aabb.maxs.z),
+            ),
+            None => (None, None),
+        };
+        let panel_id = record_id_of(panel);
+        statements.push(format!(
+            "UPSERT room_panel_anchor:⟨{}⟩ SET \
+             panel_refno = '{}', \
+             room_refno = '{}', \
+             room_name = '{}', \
+             room_num = '{}', \
+             room_code = {}, \
+             min_z = {}, \
+             max_z = {}, \
+             generation = '{}';",
+            escape_surql_str(&panel_id),
+            escape_surql_str(&panel.to_string()),
+            escape_surql_str(&room_refno.to_string()),
+            escape_surql_str(room_name),
+            escape_surql_str(room_num),
+            format_opt_str(room_code.as_deref()),
+            format_opt_f32(min_z),
+            format_opt_f32(max_z),
+            escaped_gen,
+        ));
+    }
+    statements
+}
+
+/// 将 `model` 的在册房间→面板拓扑与面板标高幂等同步到指定库（测试可传独立 `mem://`）。
+pub(crate) async fn sync_room_anchors_with_hierarchy_on(
+    db: &Surreal<Any>,
+    model: &ResidentRoomModel,
+    hierarchy: RoomHierarchy,
+) -> anyhow::Result<AnchorSyncStats> {
+    let generation = model.input_version();
+    let escaped_gen = escape_surql_str(&generation);
+
+    let room_names: HashMap<RefnoEnum, &str> = model
+        .groups
+        .iter()
+        .map(|group| (group.room, group.name.as_str()))
+        .collect();
+
+    // 与 `ResidentRoomModel::assemble` 同一归属优先级：同一面板首次出现的在册房间为准。
+    let mut panel_owners: BTreeMap<RefnoEnum, (RefnoEnum, &str)> = BTreeMap::new();
+    for room in &model.map.rooms {
+        for panel in &room.panels {
+            panel_owners
+                .entry(*panel)
+                .or_insert((room.room, room.room_num.as_str()));
+        }
+    }
+
+    let statements = build_anchor_statement_blocks(model, hierarchy, &room_names, &panel_owners, &escaped_gen);
+
+    for chunk in statements.chunks(STATEMENTS_PER_TX) {
+        let mut tx = String::from("BEGIN TRANSACTION;\n");
+        for stmt in chunk {
+            tx.push_str(stmt);
+            tx.push('\n');
+        }
+        tx.push_str("COMMIT TRANSACTION;");
+        db.query(tx)
+            .await
+            .context("room_panel_anchor 事务送达失败")?
+            .check()
+            .context("room_panel_anchor 事务提交失败")?;
+    }
+
+    let cleanup_sql = if panel_owners.is_empty() {
+        "DELETE room_panel_anchor;".to_string()
+    } else {
+        format!("DELETE room_panel_anchor WHERE generation != '{escaped_gen}';")
+    };
+    db.query(cleanup_sql)
+        .await
+        .context("清理过期 room_panel_anchor 送达失败")?
+        .check()
+        .context("清理过期 room_panel_anchor 执行失败")?;
+
+    Ok(AnchorSyncStats {
+        rooms: model.map.rooms.len(),
+        panels: panel_owners.len(),
+        generation,
+    })
+}
+
+/// 按当前构建配置的 [`RoomHierarchy`] 同步房间与面板锚点。
+pub(crate) async fn sync_room_anchors_on(
+    db: &Surreal<Any>,
+    model: &ResidentRoomModel,
+) -> anyhow::Result<AnchorSyncStats> {
+    let Some(hierarchy) = RoomHierarchy::configured() else {
+        return Ok(AnchorSyncStats {
+            rooms: 0,
+            panels: 0,
+            generation: model.input_version(),
+        });
+    };
+    sync_room_anchors_with_hierarchy_on(db, model, hierarchy).await
+}
+
+/// 进程主库（`SUL_DB`）尽力同步入口：未连接库（纯单元测试 / read-through 镜像未连）时静默跳过，
+/// 其它错误告警不阻断常驻房间模型就绪。
+pub(crate) async fn sync_room_anchors_best_effort(model: &ResidentRoomModel) {
+    if let Err(error) = sync_room_anchors_on(&aios_core::SUL_DB, model).await {
+        let rendered = format!("{error:#}");
+        if rendered.contains("Connection uninitialised") {
+            return;
+        }
+        eprintln!(
+            "[房间锚点] room_panel_anchor 同步未落库（常驻模型照常就绪）: {rendered}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fast_model::room_model::room_panel_map_from_groups;
+    use crate::fast_model::room_resident::{MeshCache, ResidentForm, ResidentManifest};
+    use crate::fast_model::room_topology::RoomGroup;
+    use aios_core::{GeomInstQuery, ModelHashInst};
+    use bevy_transform::components::Transform;
+    use parry3d::bounding_volume::Aabb;
+    use parry3d::math::Point;
+    use std::sync::Arc;
+
+    fn sample_inst(refno: RefnoEnum, min_z: f32, max_z: f32) -> GeomInstQuery {
+        GeomInstQuery {
+            refno,
+            old_refno: None,
+            owner: RefnoEnum::default(),
+            world_aabb: Aabb::new(Point::new(0.0, 0.0, min_z), Point::new(1000.0, 1000.0, max_z)),
+            world_trans: Transform::IDENTITY,
+            insts: vec![ModelHashInst {
+                geo_hash: "box".into(),
+                transform: Transform::IDENTITY,
+                ..Default::default()
+            }],
+            has_neg: false,
+            generic: "PANE".into(),
+            pts: None,
+            date: None,
+        }
+    }
+
+    #[test]
+    fn compute_room_code_matches_hd_and_hh_rules() {
+        assert_eq!(
+            compute_room_code(RoomHierarchy::Hd, "/1RX-RM01-R144-VOLU", "R144").as_deref(),
+            Some("1RX-R144")
+        );
+        assert_eq!(
+            compute_room_code(RoomHierarchy::Hd, "/1RX-RM01-R0144-VOLU", "R0144").as_deref(),
+            Some("1RX-R144")
+        );
+        assert_eq!(
+            compute_room_code(RoomHierarchy::Hd, "2AB-FL02-R301", "R301").as_deref(),
+            Some("2AB-R301")
+        );
+        assert_eq!(
+            compute_room_code(RoomHierarchy::Hd, "/1RX-RM01-VOLU", "VOLU12"),
+            None
+        );
+        assert_eq!(compute_room_code(RoomHierarchy::Hd, "/", "R144"), None);
+        assert_eq!(
+            compute_room_code(RoomHierarchy::Hh, "/ANY-SBFR", "R301").as_deref(),
+            Some("R301")
+        );
+        assert_eq!(compute_room_code(RoomHierarchy::Hh, "/ANY-SBFR", ""), None);
+    }
+
+    #[test]
+    fn each_room_delete_and_insert_is_kept_in_one_atomic_statement_block() {
+        let room = RefnoEnum::from("24381_100");
+        let panel_a = RefnoEnum::from("24381_101");
+        let panel_b = RefnoEnum::from("24381_102");
+        let groups = vec![RoomGroup {
+            room,
+            name: "/1RX-RM01-R144-VOLU".into(),
+            panels: vec![panel_a, panel_b],
+        }];
+        let map = room_panel_map_from_groups(
+            vec![(room, "R144".to_string(), vec![panel_a, panel_b])],
+            |_| true,
+        );
+        let model = ResidentRoomModel::assemble(
+            ResidentManifest {
+                form: ResidentForm::Published,
+                key: "k-atomic".into(),
+            },
+            groups,
+            map,
+            vec![sample_inst(panel_a, 0.0, 2500.0)],
+            Arc::new(MeshCache::default()),
+        );
+        let room_names: HashMap<RefnoEnum, &str> =
+            model.groups.iter().map(|g| (g.room, g.name.as_str())).collect();
+        let mut panel_owners: BTreeMap<RefnoEnum, (RefnoEnum, &str)> = BTreeMap::new();
+        for r in &model.map.rooms {
+            for p in &r.panels {
+                panel_owners.entry(*p).or_insert((r.room, r.room_num.as_str()));
+            }
+        }
+        let blocks = build_anchor_statement_blocks(
+            &model,
+            RoomHierarchy::Hd,
+            &room_names,
+            &panel_owners,
+            "gen-1",
+        );
+        // 1 combined room block + 2 UPSERT blocks
+        assert_eq!(blocks.len(), 3);
+        assert!(blocks[0].contains(&format!("DELETE {}->room_panel_relate;", room.to_pe_key())));
+        assert!(blocks[0].contains(&format!("DELETE {}<-room_panel_relate;", panel_a.to_pe_key())));
+        assert!(blocks[0].contains(&format!("DELETE {}<-room_panel_relate;", panel_b.to_pe_key())));
+        assert!(blocks[0].contains("INSERT RELATION INTO room_panel_relate ["));
+    }
+
+    #[tokio::test]
+    async fn sync_room_anchors_populates_anchors_and_prunes_stale_without_touching_pe_or_inst_relate()
+    {
+        let db = surrealdb::engine::any::connect("mem://")
+            .await
+            .expect("mem boots");
+        db.use_ns("test")
+            .use_db("room_anchor_sync")
+            .await
+            .expect("select db");
+
+        let room = RefnoEnum::from("24381_100");
+        let panel_a = RefnoEnum::from("24381_101");
+        let panel_b = RefnoEnum::from("24381_102");
+        let groups_v1 = vec![RoomGroup {
+            room,
+            name: "/1RX-RM01-R144-VOLU".into(),
+            panels: vec![panel_a, panel_b],
+        }];
+        let map_v1 = room_panel_map_from_groups(
+            vec![(room, "R144".to_string(), vec![panel_a, panel_b])],
+            |_| true,
+        );
+        let model_v1 = ResidentRoomModel::assemble(
+            ResidentManifest {
+                form: ResidentForm::Published,
+                key: "k1".into(),
+            },
+            groups_v1,
+            map_v1,
+            vec![sample_inst(panel_a, -20.0, 2705.0)],
+            Arc::new(MeshCache::default()),
+        );
+
+        let stats = sync_room_anchors_with_hierarchy_on(&db, &model_v1, RoomHierarchy::Hd)
+            .await
+            .expect("sync v1");
+        assert_eq!(stats.rooms, 1);
+        assert_eq!(stats.panels, 2);
+
+        // Critical invariant: `pe` and `inst_relate` remain completely untouched!
+        assert_eq!(
+            crate::data_interface::dbnum_initialize::baseline_counts_on(&db, 7997)
+                .await
+                .unwrap(),
+            (0, 0)
+        );
+        #[derive(serde::Deserialize)]
+        struct CountRow {
+            count: u64,
+        }
+        let mut counts = db
+            .query(
+                "SELECT count() AS count FROM pe GROUP ALL; \
+                 SELECT count() AS count FROM inst_relate GROUP ALL; \
+                 SELECT count() AS count FROM room_panel_relate GROUP ALL; \
+                 SELECT room_code, min_z, max_z FROM ONLY room_panel_anchor:⟨24381_101⟩; \
+                 SELECT room_code, min_z, max_z FROM ONLY room_panel_anchor:⟨24381_102⟩;",
+            )
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let pe_n: Vec<CountRow> = counts.take(0).unwrap();
+        let inst_n: Vec<CountRow> = counts.take(1).unwrap();
+        let rel_n: Vec<CountRow> = counts.take(2).unwrap();
+        let anchor_a: Option<serde_json::Value> = counts.take(3).unwrap();
+        let anchor_b: Option<serde_json::Value> = counts.take(4).unwrap();
+        assert_eq!(pe_n.first().map_or(0, |r| r.count), 0);
+        assert_eq!(inst_n.first().map_or(0, |r| r.count), 0);
+        assert_eq!(rel_n.first().map_or(0, |r| r.count), 2);
+        let anchor_a = anchor_a.expect("panel_a anchor exists");
+        assert_eq!(anchor_a["room_code"], "1RX-R144");
+        assert_eq!(anchor_a["min_z"], -20.0);
+        assert_eq!(anchor_a["max_z"], 2705.0);
+        let anchor_b = anchor_b.expect("missing-geom panel_b still gets room_code anchor");
+        assert_eq!(anchor_b["room_code"], "1RX-R144");
+        assert!(anchor_b["min_z"].is_null());
+
+        // Generation v2 drops `panel_b`: stale `room_panel_anchor:⟨24381_102⟩` must be deleted!
+        let groups_v2 = vec![RoomGroup {
+            room,
+            name: "/1RX-RM01-R205-VOLU".into(),
+            panels: vec![panel_a],
+        }];
+        let map_v2 =
+            room_panel_map_from_groups(vec![(room, "R205".to_string(), vec![panel_a])], |_| true);
+        let model_v2 = ResidentRoomModel::assemble(
+            ResidentManifest {
+                form: ResidentForm::Published,
+                key: "k2".into(),
+            },
+            groups_v2,
+            map_v2,
+            vec![sample_inst(panel_a, 100.0, 3200.0)],
+            Arc::new(MeshCache::default()),
+        );
+        sync_room_anchors_with_hierarchy_on(&db, &model_v2, RoomHierarchy::Hd)
+            .await
+            .expect("sync v2");
+
+        let mut after = db
+            .query(
+                "SELECT count() AS count FROM room_panel_relate GROUP ALL; \
+                 SELECT room_code, min_z, max_z FROM ONLY room_panel_anchor:⟨24381_101⟩; \
+                 SELECT * FROM ONLY room_panel_anchor:⟨24381_102⟩;",
+            )
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let rel_n2: Vec<CountRow> = after.take(0).unwrap();
+        let anchor_a2: Option<serde_json::Value> = after.take(1).unwrap();
+        let anchor_b2: Option<serde_json::Value> = after.take(2).unwrap();
+        assert_eq!(rel_n2.first().map_or(0, |r| r.count), 1);
+        let anchor_a2 = anchor_a2.expect("updated anchor_a");
+        assert_eq!(anchor_a2["room_code"], "1RX-R205");
+        assert_eq!(anchor_a2["min_z"], 100.0);
+        assert_eq!(anchor_a2["max_z"], 3200.0);
+        assert!(anchor_b2.is_none(), "stale anchor_b must be pruned");
+    }
+}
