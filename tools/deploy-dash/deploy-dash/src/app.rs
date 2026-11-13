@@ -115,6 +115,8 @@ pub struct DashApp {
     pub(crate) picked: BTreeSet<u32>,
     /// 控制条上的「生成模型」勾选：缺省不勾；勾上才打开选库的抽屉。
     pub(crate) gen_checked: bool,
+    /// 房间模型有缺口时，确认仍继续生成。
+    pub(crate) allow_degraded_rooms: bool,
     /// 正在生成的库（最近一次「生成」点名的）。
     pub(crate) generating: Vec<u32>,
     pub(crate) preview: Option<Vec<(u32, u32)>>,
@@ -290,6 +292,7 @@ impl DashApp {
             dbnums: Vec::new(),
             picked: BTreeSet::new(),
             gen_checked: false,
+            allow_degraded_rooms: false,
             generating: Vec::new(),
             preview: None,
             sheet: None,
@@ -717,7 +720,27 @@ impl DashApp {
                 self.open_config_sheet(window, cx);
             }
             Fix::OpenLogsDir => self.open_folder(format!("{}\\logs", self.root_dir()), window, cx),
+            Fix::RebuildRooms => self.confirm_rebuild_rooms(window, cx),
         }
+    }
+
+    /// 重新读房间数据、预热网格、重算房间关系。进行中不能生成模型。
+    pub(crate) fn confirm_rebuild_rooms(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let this = this.clone();
+            alert
+                .title("重新初始化房间模型？")
+                .description("会重新读取房间数据、预热网格，并重算房间关系。进行期间不能生成模型，做完才能继续。")
+                .show_cancel(true)
+                .ok_text("重新初始化")
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("取消")
+                .on_ok(move |_, _, cx| {
+                    let _ = this.update(cx, |app, _| app.cmd(Command::RebuildRooms));
+                    true
+                })
+        });
     }
 
     pub(crate) fn root_dir(&self) -> String {
@@ -1139,9 +1162,16 @@ impl DashApp {
         if !self.gen_checked || self.picked.is_empty() {
             return;
         }
+        let room = self.st.snapshot.as_ref().and_then(|s| s.backend.as_ref());
+        let status = room.map(|b| b.room_status.as_str()).unwrap_or("");
+        let edge = room.is_some_and(|b| b.room_edge_recompute_in_flight);
+        let allow = status == "degraded" && self.allow_degraded_rooms;
+        if crate::model::room_init_block(status, edge, allow).is_some() {
+            return;
+        }
         let dbs: Vec<u32> = self.picked.iter().copied().collect();
         self.generating = dbs.clone();
-        self.cmd(Command::Init(dbs));
+        self.cmd(Command::Init { dbnums: dbs, allow_degraded_rooms: allow });
         cx.notify();
     }
 

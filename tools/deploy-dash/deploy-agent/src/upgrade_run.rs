@@ -676,6 +676,7 @@ mod tests {
                 requests_total: None,
                 queue_paused: false,
                 storage_caught_up,
+                ..Default::default()
             }),
             backend_config_generated: true,
             drift: vec![],

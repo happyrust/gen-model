@@ -114,7 +114,8 @@ pub fn to_command(cmd: BackendCommand) -> Option<Command> {
         BackendCommand::StartService(s) => Command::StartService(svc_of(s)?),
         BackendCommand::StopService { svc, force } => Command::StopService { svc: svc_of(svc)?, force },
         BackendCommand::RestartService(s) => Command::RestartService(svc_of(s)?),
-        BackendCommand::Init(dbs) => Command::Init(dbs),
+        BackendCommand::Init { dbnums, allow_degraded_rooms } => Command::Init { dbnums, allow_degraded_rooms },
+        BackendCommand::RebuildRooms => Command::RebuildRooms,
         BackendCommand::Doctor => Command::Doctor,
         BackendCommand::Configure(p) => Command::Configure(model::ProjectForm {
             e3d_root: p.e3d_root,
@@ -197,6 +198,7 @@ fn job_kind(k: model::JobKind) -> agent::JobKind {
         model::JobKind::Upgrade => agent::JobKind::Upgrade,
         model::JobKind::Rollback => agent::JobKind::Rollback,
         model::JobKind::UpgradeAgent => agent::JobKind::UpgradeAgent,
+        model::JobKind::RebuildRooms => agent::JobKind::RebuildRooms,
     }
 }
 
@@ -221,6 +223,15 @@ fn stack_state(s: model::StackSnapshot) -> agent::StackState {
             requests_total: b.requests_total,
             queue_paused: b.queue_paused,
             storage_caught_up: b.storage_caught_up,
+            room_status: b.room_status,
+            room_phase: b.room_phase,
+            room_rooms: b.room_rooms,
+            room_panels_ready: b.room_panels_ready,
+            room_panels_total: b.room_panels_total,
+            room_edge_recompute_in_flight: b.room_edge_recompute_in_flight,
+            room_owed_dbnums: b.room_owed_dbnums,
+            room_problems: b.room_problems,
+            room_error: b.room_error,
         }),
         backend_config_generated: s.backend_config_generated,
         drift: s.drift.into_iter().map(|d| proto::DriftItem { key: d.key, want: d.want, have: d.have }).collect(),
@@ -515,7 +526,10 @@ mod tests {
         assert!(matches!(to_command(BackendCommand::Down { force: true }), Some(Command::Down { force: true })));
         assert!(matches!(to_command(BackendCommand::StopService { svc: proto::SvcName::Backend, force: false }), Some(Command::StopService { svc: model::Svc::Backend, force: false })));
         assert!(matches!(to_command(BackendCommand::RestartService(proto::SvcName::RsServer)), Some(Command::RestartService(model::Svc::RsServer))));
-        assert!(matches!(to_command(BackendCommand::Init(vec![7997])), Some(Command::Init(v)) if v == [7997]));
+        assert!(matches!(
+            to_command(BackendCommand::Init { dbnums: vec![7997], allow_degraded_rooms: true }),
+            Some(Command::Init { dbnums, allow_degraded_rooms: true }) if dbnums == [7997]
+        ));
         assert!(matches!(to_command(BackendCommand::Configure(p)), Some(Command::Configure(f)) if f.code == "1516" && f.e3d_version == "e3d31"));
         assert!(matches!(to_command(BackendCommand::InjectFault(proto::FaultName::FieldIncident)), Some(Command::InjectFault(Fault::FieldIncident))));
         assert!(matches!(to_command(BackendCommand::Fixture(proto::FixtureName::RunningHealthy)), Some(Command::Fixture(Fixture::RunningHealthy))));

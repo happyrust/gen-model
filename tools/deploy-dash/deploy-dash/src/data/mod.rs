@@ -32,8 +32,11 @@ pub enum Command {
     StartService(Svc),
     StopService { svc: Svc, force: bool },
     RestartService(Svc),
-    /// 生成模型：只给点名的库（= `stack init <库号…>`：解析进数据库并生成模型，后端里分不开）。
-    Init(Vec<u32>),
+    /// 生成模型：只给点名的库（= `stack init <库号…> [-AllowDegradedRooms]`：解析进数据库并生成模型）。
+    /// `allow_degraded_rooms` 为真时，房间参照有缺口也继续，并给 stack 加上 `-AllowDegradedRooms`。
+    Init { dbnums: Vec<u32>, allow_degraded_rooms: bool },
+    /// 重新初始化房间参照模型（`POST /api/v1/rooms/rebuild`）。
+    RebuildRooms,
     Doctor,
     Configure(ProjectForm),
     ListDbnums,

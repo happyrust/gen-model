@@ -114,8 +114,10 @@ pub enum BackendCommand {
     StartService(SvcName),
     StopService { svc: SvcName, force: bool },
     RestartService(SvcName),
-    /// 生成模型：只给点名的库（= `stack init <库号…>`）。
-    Init(Vec<u32>),
+    /// 生成模型：只给点名的库（= `stack init <库号…> [-AllowDegradedRooms]`）。
+    Init { dbnums: Vec<u32>, allow_degraded_rooms: bool },
+    /// 重新初始化房间参照模型（`POST /api/v1/rooms/rebuild`）。
+    RebuildRooms,
     Doctor,
     Configure(ProjectForm),
     ListDbnums,
@@ -146,6 +148,8 @@ pub enum JobKind {
     Upgrade,
     Rollback,
     UpgradeAgent,
+    /// 重新初始化房间参照模型。
+    RebuildRooms,
 }
 
 impl JobKind {
@@ -164,6 +168,7 @@ impl JobKind {
             JobKind::Upgrade => "升级".into(),
             JobKind::Rollback => "回到上一版".into(),
             JobKind::UpgradeAgent => "升级代理".into(),
+            JobKind::RebuildRooms => "重新初始化房间模型".into(),
         }
     }
 
@@ -195,6 +200,7 @@ impl JobKind {
             JobKind::Upgrade => proto::JobKindName::Upgrade,
             JobKind::Rollback => proto::JobKindName::Rollback,
             JobKind::UpgradeAgent => proto::JobKindName::UpgradeAgent,
+            JobKind::RebuildRooms => proto::JobKindName::RebuildRooms,
         }
     }
 

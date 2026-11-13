@@ -421,6 +421,7 @@ impl DashApp {
             .and_then(|s| s.svc(svc))
             .and_then(|s| std::path::Path::new(&s.log).parent().map(|p| p.display().to_string()))
             .unwrap_or_default();
+        let backend_up = self.st.backend_up();
         let more = Button::new(("row-more", i))
             .small()
             .ghost()
@@ -449,6 +450,12 @@ impl DashApp {
                 }));
             if let Some(u) = url.clone().filter(|u| !u.is_empty()) {
                 menu = menu.separator().item(PopupMenuItem::new("打开网页").icon(IconName::ExternalLink).disabled(!running).on_click(move |_, _, cx| cx.open_url(&u)));
+            }
+            if svc == Svc::Backend {
+                let w = weak.clone();
+                menu = menu.separator().item(PopupMenuItem::new("重新初始化房间模型…").disabled(!backend_up || busy).on_click(move |_, window, cx| {
+                    let _ = w.update(cx, |app, cx| app.confirm_rebuild_rooms(window, cx));
+                }));
             }
             menu
         });
