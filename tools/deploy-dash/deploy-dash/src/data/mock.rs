@@ -2,6 +2,7 @@
 //! 起服务按 数据库 → 后端 → rs-server → 前端 一步步来；CPU、内存、磁盘在动；四个服务各自在写日志；
 //! 后端在跑队列；可以注入故障。不绑定任何端口：显示的端口是启动时从 5390–5490 里挑的、监听表里没人用的。
 //! 随机数用固定种子，自检截图可重现（DASHBOARD-DESIGN 3.4）。
+use std::borrow::Cow;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -63,8 +64,8 @@ impl StackDriver for MockDriver {
         }
     }
 
-    fn source_label(&self) -> &'static str {
-        "模拟数据"
+    fn source_label(&self) -> Cow<'static, str> {
+        Cow::Borrowed("模拟数据")
     }
 }
 
@@ -814,7 +815,7 @@ impl Sim {
             services.push(ServiceSnap {
                 svc,
                 enabled: true,
-                state: if self.configured { s.state } else { SvcState::Stopped },
+                state: s.state,
                 reason_code: s.reason,
                 reason,
                 checked,
@@ -846,6 +847,7 @@ impl Sim {
             name: "plant-stack".into(),
             root: self.root.clone(),
             project: if self.configured { self.project.clone() } else { None },
+            project_defaults: None,
             urls: Urls {
                 frontend: format!("http://127.0.0.1:{}/", self.ports[3]),
                 backend: format!("http://127.0.0.1:{}/", self.ports[1]),

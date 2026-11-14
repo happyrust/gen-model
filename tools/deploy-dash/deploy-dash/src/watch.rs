@@ -14,6 +14,7 @@
 //! log_dir = "C:/ams-deploy/backend/logs"
 //! log_suffix = ".serve.out.log"     # 取这个目录里名字这样结尾、最新的那个文件的尾巴
 //! ```
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -179,12 +180,16 @@ impl StackDriver for WatchDriver {
         }
     }
 
-    fn source_label(&self) -> &'static str {
-        "只看（不是发布包的部署）"
+    fn source_label(&self) -> Cow<'static, str> {
+        Cow::Borrowed("只看（不是发布包的部署）")
     }
 
     fn is_real(&self) -> bool {
         true
+    }
+
+    fn can_stop_single_service(&self) -> bool {
+        false
     }
 }
 
@@ -359,6 +364,7 @@ impl Watcher {
             name: self.spec.name.clone(),
             root: self.spec.root.display().to_string(),
             project,
+            project_defaults: None,
             urls,
             lock: LockInfo::default(),
             backend: health,

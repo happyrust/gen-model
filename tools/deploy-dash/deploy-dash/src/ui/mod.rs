@@ -10,3 +10,5 @@ pub mod marks;
 pub mod services;
 pub mod sheets;
 pub mod tokens;
+#[cfg(feature = "remote")]
+pub mod upgrade;

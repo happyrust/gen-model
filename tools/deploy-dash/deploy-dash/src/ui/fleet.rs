@@ -2,12 +2,12 @@
 //! 服务器抽屉（表 + 表单、测试连接、删除确认）、连不上的横幅、第一次连接时的骨架。
 //! 都是组件函数：输入是 `fleet_state` 算好的视图数据，点击统一回调 [`FleetAction`]；状态归面板（`app.rs`），这里不存东西。
 //! 每个能点的控件都有读得出的名字（AccessKit），agent-desktop 按名字点：「服务器 <名> 切到」「服务器 添加」……
-#![allow(dead_code)]
 
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::form::{field, v_form};
 use gpui_kit::component::input::{Input, InputContentType, InputState};
 use gpui_kit::component::kbd::Kbd;
@@ -23,7 +23,7 @@ use gpui_kit::*;
 use crate::client_store::DEFAULT_PORT;
 use crate::fleet_state::{
     Banner, BarView, DrawerRow, DrawerView, Field, FormInput, FormMode, Health, LIST_W, Level, ListMode, RAIL_W, RowView, ServerId,
-    TestState, Tone, probe_text,
+    TestState, Tone, UpgradeBadge, probe_text,
 };
 use crate::ui::format;
 use crate::ui::kpi::TILE_H;
@@ -44,7 +44,9 @@ pub const BAR_H: f32 = 32.0;
 
 const SHORTCUT_KEYS: [&str; 9] = ["ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7", "ctrl-8", "ctrl-9"];
 const TOKEN_HINT_NEW: &str = "在服务器上运行 deploy-dash --agent show-token 抄下来";
-const TOKEN_HINT_SAVED: &str = "已保存，重新输入可替换";
+const TOKEN_HINT_SAVED: &str = "已保存，留空不改，重新输入可替换";
+const UPGRADE_KEY_HINT_NEW: &str = "在服务器上运行 deploy-dash --agent upgrade-key 生成，可空";
+const UPGRADE_KEY_HINT_SAVED: &str = "已保存，留空不改，重新输入可替换";
 
 /// `Ctrl+B` 折叠列表、`Ctrl+1…9` 直达、列表里 ↑ ↓ 切换。面板起来时 `cx.bind_keys(fleet::key_bindings())`。
 pub fn key_bindings() -> Vec<KeyBinding> {
@@ -71,6 +73,9 @@ pub enum FleetAction {
     ToggleList,
     /// 打开服务器抽屉。
     OpenServers,
+    /// 打开升级抽屉（U4）。
+    #[cfg(feature = "remote")]
+    OpenUpgrade,
     /// 抽屉里开始添加（抽屉没开时先打开）。
     Add,
     /// 开始编辑（横幅上的「编辑服务器…」也是它；抽屉没开时先打开）。
@@ -79,6 +84,10 @@ pub enum FleetAction {
     Delete(ServerId),
     /// 上移（-1）/ 下移（+1）。
     Move(ServerId, i32),
+    /// 切换编辑中表单的「自动升级」勾选。
+    SetAutoUpgrade(bool),
+    /// 清除已存升级密钥。
+    ClearUpgradeKey,
     Test,
     Save,
     CancelEdit,
@@ -178,8 +187,40 @@ fn full_list(t: &Tokens, rows: &[RowView], hover: bool, focus: Option<&FocusHand
         .into_any_element()
 }
 
+fn pill(text: String, bg: Hsla, fg: Hsla) -> AnyElement {
+    div()
+        .px_1p5()
+        .py_0p5()
+        .rounded(px(4.))
+        .bg(bg)
+        .text_color(fg)
+        .text_size(px(10.))
+        .line_height(px(13.))
+        .whitespace_nowrap()
+        .child(text)
+        .into_any_element()
+}
+
 fn full_row(t: &Tokens, r: &RowView, hover: bool, on: &OnFleet) -> AnyElement {
     let tip = r.tip.clone();
+    let mut badges: Vec<AnyElement> = Vec::new();
+    if let Some(b) = &r.upgrade_badge {
+        let (text, bg, fg) = match b {
+            UpgradeBadge::Latest => ("最新".to_string(), t.ok.opacity(0.14), t.ok),
+            UpgradeBadge::Behind(n) => (format!("可升 {n} 项"), t.accent.opacity(0.14), t.accent),
+            UpgradeBadge::Unsupported => ("不支持升级".to_string(), t.soft, t.muted),
+            UpgradeBadge::Disabled => ("没开升级".to_string(), t.soft, t.muted),
+            UpgradeBadge::Unmanaged => ("非发布包".to_string(), t.soft, t.muted),
+            UpgradeBadge::KeyMismatch => ("密钥不对".to_string(), t.bad.opacity(0.14), t.bad_text),
+        };
+        badges.push(pill(text, bg, fg));
+    }
+    if r.modified_files > 0 {
+        badges.push(pill(format!("改过 {} 文件", r.modified_files), t.warn_fill.opacity(0.16), t.warn_text));
+    }
+    if r.auto_upgrade {
+        badges.push(pill("自动".to_string(), t.soft, t.ink2));
+    }
     v_flex()
         .id(("fleet-row", r.id as usize))
         .role(Role::Button)
@@ -223,6 +264,7 @@ fn full_row(t: &Tokens, r: &RowView, hover: bool, on: &OnFleet) -> AnyElement {
                 .child(div().flex_1().min_w_0().text_xs().text_color(t.muted).truncate().child(r.address.clone()))
                 .children(r.shortcut.and_then(shortcut_label).map(|k| div().flex_shrink_0().text_xs().text_color(t.muted).child(k))),
         )
+        .when(!badges.is_empty(), |this| this.child(h_flex().gap_1().pl_6().pt_0p5().flex_wrap().children(badges)))
         .into_any_element()
 }
 
@@ -278,7 +320,7 @@ fn rail_item(t: &Tokens, r: &RowView, hover: bool, on: &OnFleet) -> AnyElement {
 
 // ───────────────────────── 顶部汇总条 ─────────────────────────
 
-/// 顶部跨机汇总条（A 和 B 之间，高 32）：左边各类几台；中间点名最要紧的问题和「切到」；右边「服务器…」。
+/// 顶部跨机汇总条（A 和 B 之间，高 32）：左边各类几台；中间点名最要紧的问题和「切到」；右边「升级…」「服务器…」。
 /// 都正常时中间空着，整条安静。
 pub fn summary_bar(t: &Tokens, bar: &BarView, hover: bool, on: &OnFleet) -> AnyElement {
     let mut left = h_flex().gap_2().items_center().flex_shrink_0();
@@ -324,6 +366,30 @@ pub fn summary_bar(t: &Tokens, bar: &BarView, hover: bool, on: &OnFleet) -> AnyE
                 )
             })
     });
+    let mut right = h_flex().gap_1p5().items_center().flex_shrink_0();
+    #[cfg(feature = "remote")]
+    {
+        right = right.child(
+            Button::new("fleet-open-upgrade")
+                .ghost()
+                .xsmall()
+                .icon(IconName::RotateCw)
+                .label("升级…")
+                .accessibility_label("软件 升级")
+                .when(hover, |b| b.tooltip("批量升级发布包与代理、查看历史和回滚"))
+                .on_click(click(on, FleetAction::OpenUpgrade)),
+        );
+    }
+    right = right.child(
+        Button::new("fleet-open-servers")
+            .ghost()
+            .xsmall()
+            .icon(IconName::Settings2)
+            .label("服务器…")
+            .accessibility_label("服务器 管理")
+            .when(hover, |b| b.tooltip("添加、编辑、删除服务器"))
+            .on_click(click(on, FleetAction::OpenServers)),
+    );
     h_flex()
         .id("fleet-summary")
         .w_full()
@@ -336,16 +402,7 @@ pub fn summary_bar(t: &Tokens, bar: &BarView, hover: bool, on: &OnFleet) -> AnyE
         .border_color(t.line)
         .child(left)
         .child(div().flex_1().min_w_0().overflow_hidden().children(middle))
-        .child(
-            Button::new("fleet-open-servers")
-                .ghost()
-                .xsmall()
-                .icon(IconName::Settings2)
-                .label("服务器…")
-                .accessibility_label("服务器 管理")
-                .when(hover, |b| b.tooltip("添加、编辑、删除服务器"))
-                .on_click(click(on, FleetAction::OpenServers)),
-        )
+        .child(right)
         .into_any_element()
 }
 
@@ -432,12 +489,13 @@ pub fn first_connect_skeleton(t: &Tokens) -> AnyElement {
 // ───────────────────────── 服务器抽屉 ─────────────────────────
 
 /// 抽屉里的表单：输入框状态建在面板里，抽屉每次重建时还在（同 `ConfigForm`）。
-/// 令牌框是密码框（显示成圆点），从不填进已保存的令牌，也没有「显示明文」的按钮。
+/// 令牌和升级密钥都是密码框（显示成圆点），从不回显已保存的明文。
 pub struct ServerForm {
     pub name: Entity<InputState>,
     pub address: Entity<InputState>,
     pub port: Entity<InputState>,
     pub token: Entity<InputState>,
+    pub upgrade_key: Entity<InputState>,
     pub note: Entity<InputState>,
 }
 
@@ -452,19 +510,28 @@ impl ServerForm {
             address: input(window, cx, "主机名或 IP，可以带 :端口"),
             port: input(window, cx, &DEFAULT_PORT.to_string()),
             token: cx.new(|cx| InputState::new(window, cx).masked(true).placeholder(TOKEN_HINT_NEW)),
+            upgrade_key: cx.new(|cx| InputState::new(window, cx).masked(true).placeholder(UPGRADE_KEY_HINT_NEW)),
             note: input(window, cx, "可空"),
         }
     }
 
-    /// 读出表单（令牌原样交给 `fleet_state::validate_form`，不进日志）。
-    pub fn read(&self, cx: &App) -> FormInput {
+    /// 读出表单（令牌和升级密钥原样交给 `fleet_state::validate_form`，不进日志）。
+    pub fn read(&self, auto_upgrade: bool, cx: &App) -> FormInput {
         let v = |s: &Entity<InputState>| s.read(cx).value().to_string();
-        FormInput { name: v(&self.name), address: v(&self.address), port: v(&self.port), token: v(&self.token), note: v(&self.note) }
+        FormInput {
+            name: v(&self.name),
+            address: v(&self.address),
+            port: v(&self.port),
+            token: v(&self.token),
+            upgrade_key: v(&self.upgrade_key),
+            auto_upgrade,
+            note: v(&self.note),
+        }
     }
 
-    /// 开始添加（`None`）或编辑：填名称、地址、端口、备注；令牌框永远清空，只换提示。
-    pub fn load(&self, entry: Option<(&str, &str, u16, &str, bool)>, window: &mut Window, cx: &mut App) {
-        let (name, address, port, note, has_token) = entry.unwrap_or(("", "", DEFAULT_PORT, "", false));
+    /// 开始添加（`None`）或编辑：填名称、地址、端口、备注；令牌和升级密钥框永远清空，只换提示。
+    pub fn load(&self, entry: Option<(&str, &str, u16, &str, bool, bool)>, window: &mut Window, cx: &mut App) {
+        let (name, address, port, note, has_token, has_upgrade_key) = entry.unwrap_or(("", "", DEFAULT_PORT, "", false, false));
         let port = if port == DEFAULT_PORT { String::new() } else { port.to_string() };
         for (state, value) in [(&self.name, name.to_string()), (&self.address, address.to_string()), (&self.port, port), (&self.note, note.to_string())] {
             state.update(cx, |s, cx| s.set_value(value, window, cx));
@@ -473,11 +540,16 @@ impl ServerForm {
             s.set_value("", window, cx);
             s.set_placeholder(if has_token { TOKEN_HINT_SAVED } else { TOKEN_HINT_NEW }, window, cx);
         });
+        self.upgrade_key.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.set_placeholder(if has_upgrade_key { UPGRADE_KEY_HINT_SAVED } else { UPGRADE_KEY_HINT_NEW }, window, cx);
+        });
     }
 
-    /// 保存或取消之后清掉令牌框：明文不在界面状态里多留。
+    /// 保存或取消之后清掉令牌与升级密钥框：明文不在界面状态里多留。
     pub fn clear_token(&self, window: &mut Window, cx: &mut App) {
         self.token.update(cx, |s, cx| s.set_value("", window, cx));
+        self.upgrade_key.update(cx, |s, cx| s.set_value("", window, cx));
     }
 }
 
@@ -626,9 +698,34 @@ fn form_field(t: &Tokens, view: &DrawerView, which: Field, label: &'static str, 
 }
 
 fn form_block(t: &Tokens, view: &DrawerView, form: &ServerForm, on: &OnFleet) -> AnyElement {
-    let has_token = matches!(view.mode, FormMode::Editing { has_token: true, .. });
+    let (has_token, has_upgrade_key) = match view.mode {
+        FormMode::Editing { has_token, has_upgrade_key, .. } => (has_token, has_upgrade_key),
+        _ => (false, false),
+    };
     let title = if matches!(view.mode, FormMode::Adding) { "添加服务器" } else { "编辑服务器" };
-    let token_hint = if has_token { "已保存的令牌从不显示；留空就不改，重新输入就替换" } else { TOKEN_HINT_NEW };
+    let token_hint = if has_token { TOKEN_HINT_SAVED } else { TOKEN_HINT_NEW };
+    let key_hint = match (has_upgrade_key, &view.editing_key_id) {
+        (true, Some(kid)) => format!("已保存升级密钥（指纹 {kid}）；留空不改，重新输入可替换"),
+        (true, None) => UPGRADE_KEY_HINT_SAVED.to_string(),
+        _ => UPGRADE_KEY_HINT_NEW.to_string(),
+    };
+    let on_auto = on.clone();
+    let on_clear_key = on.clone();
+    let upgrade_control = h_flex()
+        .w_full()
+        .gap_2()
+        .items_center()
+        .child(div().flex_1().min_w_0().child(Input::new(&form.upgrade_key).content_type(InputContentType::Password).aria_label("服务器 升级密钥")))
+        .when(has_upgrade_key, |this| {
+            this.child(
+                Button::new("fleet-clear-upgrade-key")
+                    .ghost()
+                    .xsmall()
+                    .label("清除密钥")
+                    .accessibility_label("服务器 清除升级密钥")
+                    .on_click(move |_, window, cx| on_clear_key(FleetAction::ClearUpgradeKey, window, cx)),
+            )
+        });
     let fields = v_form()
         .child(form_field(t, view, Field::Name, "名称", true, None, Input::new(&form.name).aria_label("服务器 名称")))
         .child(form_field(t, view, Field::Address, "地址", true, Some("主机名或 IP；第一版走 http".into()), Input::new(&form.address).aria_label("服务器 地址")))
@@ -650,6 +747,16 @@ fn form_block(t: &Tokens, view: &DrawerView, form: &ServerForm, on: &OnFleet) ->
             Some(token_hint.into()),
             Input::new(&form.token).content_type(InputContentType::Password).aria_label("服务器 令牌"),
         ))
+        .child(form_field(t, view, Field::UpgradeKey, "升级密钥", false, Some(key_hint), upgrade_control))
+        .child(
+            field().label_indent(false).child(
+                Checkbox::new("fleet-auto-upgrade")
+                    .label("允许后台自动升级（监听到稳定新包时自动推给这台）")
+                    .accessibility_label("服务器 自动升级")
+                    .checked(view.auto_upgrade)
+                    .on_click(move |checked: &bool, window, cx| on_auto(FleetAction::SetAutoUpgrade(*checked), window, cx)),
+            ),
+        )
         .child(form_field(t, view, Field::Note, "备注", false, None, Input::new(&form.note).aria_label("服务器 备注")));
     let testing = view.test == TestState::Running;
     let result: Option<AnyElement> = match &view.test {
@@ -707,7 +814,6 @@ fn form_block(t: &Tokens, view: &DrawerView, form: &ServerForm, on: &OnFleet) ->
 }
 
 /// 服务器抽屉（右侧 `Sheet`，520 px）的内容：上半服务器表，下半添加 / 编辑表单。
-/// 面板在 `ui\sheets.rs` 的 `SheetKind::Servers` 那一支里调它（见 `remote\fleet-ui\PATCH-R13-app.md`）。
 pub fn servers_drawer(t: &Tokens, view: &DrawerView, form: &ServerForm, hover: bool, on: &OnFleet) -> AnyElement {
     let editing = match view.mode {
         FormMode::Editing { id, .. } => Some(id),
@@ -744,10 +850,12 @@ pub fn servers_drawer(t: &Tokens, view: &DrawerView, form: &ServerForm, hover: b
         _ => form_block(t, view, form, on),
     };
     v_flex()
+        .id("servers-drawer-body")
         .w_full()
         .gap_5()
         .pt_1()
         .pb_6()
+        .overflow_y_scroll()
         .child(server_table(t, &view.rows, editing, hover, on))
         .children(notes)
         .child(lower)

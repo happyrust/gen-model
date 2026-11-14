@@ -1,18 +1,14 @@
-//! 自动升级的数据层（设计 7.1、7.2）：读来源包、算差、上传、逐台应用、汇总。
+//! 自动升级的数据层（设计 7.1、7.2、7.6）：读来源包、算差、流式分块并发上传、逐台应用、回滚、代理升级、自动监听。
 //!
 //! 和 `remote.rs` 的关系：那边是「面板一直连着、后台轮询快照」的长连接客户端；这里是「一轮升级，
 //! 做完就走」的一次性调用。两者用同一个 `http` 模块和同一套令牌，但互不干扰——升级不占面板的连接池，
 //! 也不会被面板的重连退避拖住。
-//!
-//! 一轮升级的编排（设计 7.2）：
-//!
-//! ```text
-//! 预览（每台问 inventory）→ 传（最多 parallel 台同时，分块、可续传）
-//!   → 应用（一台一台来，一台没成后面的都不动）→ 汇总
-//! ```
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use deploy_dash_proto as proto;
@@ -23,10 +19,22 @@ use crate::http;
 /// 一次调用的超时：预览要算 600 MB 的 sha，给足。
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(90);
 const SHORT_TIMEOUT: Duration = Duration::from_secs(15);
-/// 传一块的超时（8 MiB 在慢链路上也就一分钟）。
-const CHUNK_TIMEOUT: Duration = Duration::from_secs(120);
-/// 应用一台最多等多久（停 + 换 + 起 + 检查；设计给的是「约 1 分钟不可用」，这里放足）。
+/// 传一块的写/读超时（最大 8 MiB，慢链路上放宽）。
+const CHUNK_IO_TIMEOUT: Duration = Duration::from_secs(180);
+/// 应用一台最多等多久（停 + 换 + 起 + 检查）。
 const APPLY_TIMEOUT: Duration = Duration::from_secs(900);
+/// 初始块大小 1 MiB、最小退让 256 KiB。
+const INITIAL_CHUNK_BYTES: u64 = 1024 * 1024;
+const MIN_CHUNK_BYTES: u64 = 256 * 1024;
+/// 422 hash_mismatch 最大重传次数。
+const MAX_HASH_RETRIES: u32 = 3;
+/// 块超时/网络抖动单块重试次数。
+const MAX_CHUNK_RETRIES: u32 = 3;
+/// U6：盯 `release.json` 轮询间隔、稳定期去抖、忙时退避与最长重试窗口。
+pub const WATCH_POLL_SECS: u64 = 5;
+pub const WATCH_STABLE_SECS: u64 = 30;
+pub const WATCH_BUSY_RETRY_SECS: u64 = 120;
+pub const WATCH_BUSY_MAX_SECS: u64 = 1800;
 
 /// 来源包（本机的一个目录，里面有 `release.json`）。
 #[derive(Clone, Debug)]
@@ -135,7 +143,7 @@ impl Source {
 }
 
 /// 一台服务器在面板这边怎么连（地址、端口、令牌、升级密钥）。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Target {
     pub name: String,
     pub host: String,
@@ -165,8 +173,8 @@ pub enum Reply {
     Ok(String),
     /// 401。
     Denied,
-    /// 别的状态码 + 代理给的错误码和话。
-    Refused { status: u16, code: String, message: String },
+    /// 别的状态码 + 代理给的错误码、话、以及原始应答体（供 409 解析 `UpgradeBlobAck`）。
+    Refused { status: u16, code: String, message: String, raw_body: String },
     /// 连不上、超时。
     Down(String),
 }
@@ -174,8 +182,13 @@ pub enum Reply {
 impl Reply {
     fn refusal(r: &http::Resp) -> Reply {
         match proto::decode::<proto::ErrorBody>(&r.body) {
-            Ok(e) => Reply::Refused { status: r.status, code: e.error, message: e.message },
-            Err(_) => Reply::Refused { status: r.status, code: String::new(), message: r.body.trim().chars().take(200).collect() },
+            Ok(e) => Reply::Refused { status: r.status, code: e.error, message: e.message, raw_body: r.body.clone() },
+            Err(_) => Reply::Refused {
+                status: r.status,
+                code: String::new(),
+                message: r.body.trim().chars().take(200).collect(),
+                raw_body: r.body.clone(),
+            },
         }
     }
 
@@ -183,7 +196,7 @@ impl Reply {
         match self {
             Reply::Ok(_) => "ok".into(),
             Reply::Denied => "令牌不对（401）".into(),
-            Reply::Refused { status, code, message } => {
+            Reply::Refused { status, code, message, .. } => {
                 if code.is_empty() { format!("HTTP {status}：{message}") } else { format!("HTTP {status} {code}：{message}") }
             }
             Reply::Down(why) => why.clone(),
@@ -191,9 +204,17 @@ impl Reply {
     }
 }
 
-fn call_bytes(t: &Target, method: &str, path: &str, body: Option<&[u8]>, headers: &[(&str, String)], timeout: Duration) -> Reply {
+fn call_bytes_io(
+    t: &Target,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    headers: &[(&str, String)],
+    write_timeout: Duration,
+    read_timeout: Duration,
+) -> Reply {
     let h = t.headers(headers);
-    match http::request_bytes_to(method, &t.host, t.port, path, body, &h, timeout) {
+    match http::request_bytes_to_io(method, &t.host, t.port, path, body, &h, write_timeout, read_timeout) {
         Ok(r) if r.status == 401 => Reply::Denied,
         Ok(r) if r.ok() => Reply::Ok(r.body),
         Ok(r) => Reply::refusal(&r),
@@ -202,7 +223,7 @@ fn call_bytes(t: &Target, method: &str, path: &str, body: Option<&[u8]>, headers
 }
 
 fn call(t: &Target, method: &str, path: &str, body: Option<&str>, headers: &[(&str, String)], timeout: Duration) -> Reply {
-    call_bytes(t, method, path, body.map(str::as_bytes), headers, timeout)
+    call_bytes_io(t, method, path, body.map(str::as_bytes), headers, timeout, timeout)
 }
 
 fn get_json<T: proto::serde::de::DeserializeOwned>(t: &Target, path: &str) -> Result<T, String> {
@@ -219,11 +240,17 @@ pub struct Preview {
     pub inventory: proto::UpgradeInventory,
     /// 要换的部件。
     pub components: Vec<String>,
+    /// 本机算出来的计划（字段与 `/manifest` 回的 `UpgradePlan` 一致）。
+    pub plan: proto::UpgradePlan,
     /// 要传的字节数（按内容去重）。
     pub upload_bytes: u64,
     pub needs_stop: bool,
     /// 本机改过的文件。
     pub modified: Vec<String>,
+    /// 只有目标 `kind == "headless"` 且 sha256 不同时才有值；`panel` 时为 `None` 并写入 `agent_note`。
+    pub effective_agent: Option<proto::UpgradeAgentExe>,
+    /// 关于代理升级的提示（如 `panel` 自动跳过）。
+    pub agent_note: Option<String>,
     /// 不勾选的原因（空 = 可以升）。
     pub blocked: Vec<String>,
 }
@@ -234,73 +261,249 @@ impl Preview {
     }
 }
 
-/// 预览一台：问现状、和来源包比。
-pub fn preview(t: &Target, src: &Source, _agent: Option<&proto::UpgradeAgentExe>) -> Preview {
-    let mut blocked = Vec::new();
+/// 预览一台：先核对 `/v1/info` `caps` 含 `upgrade.v1`，再问现状并按 5.2 算差。
+pub fn preview(t: &Target, src: &Source, agent: Option<&proto::UpgradeAgentExe>) -> Preview {
+    let empty_preview = |blocked: Vec<String>| Preview {
+        target: t.clone(),
+        inventory: proto::UpgradeInventory::default(),
+        components: Vec::new(),
+        plan: proto::UpgradePlan::default(),
+        upload_bytes: 0,
+        needs_stop: false,
+        modified: Vec::new(),
+        effective_agent: None,
+        agent_note: None,
+        blocked,
+    };
+
+    let info: proto::AgentInfo = match get_json(t, proto::paths::INFO) {
+        Ok(i) => i,
+        Err(e) => return empty_preview(vec![format!("连不上：{e}")]),
+    };
+    if !info.caps.iter().any(|c| c == proto::CAP_UPGRADE) {
+        return empty_preview(vec!["这台的代理不支持升级（缺少 upgrade.v1 能力）".into()]);
+    }
+
     let inventory: proto::UpgradeInventory = match get_json(t, "/v1/upgrade/inventory?files=1") {
         Ok(v) => v,
-        Err(e) => {
-            return Preview {
-                target: t.clone(),
-                inventory: proto::UpgradeInventory::default(),
-                components: Vec::new(),
-                upload_bytes: 0,
-                needs_stop: false,
-                modified: Vec::new(),
-                blocked: vec![format!("连不上：{e}")],
-            };
-        }
+        Err(e) => return empty_preview(vec![format!("连不上：{e}")]),
     };
+
+    let mut blocked = Vec::new();
     if !inventory.enabled {
         blocked.push("没开升级（服务器上没有升级密钥）".into());
+    }
+    if t.upgrade_key.trim().is_empty() {
+        blocked.push("没配升级密钥".into());
+    } else if !inventory.key_id.is_empty() && !inventory.key_id.eq_ignore_ascii_case(&key_id_of(&t.upgrade_key)) {
+        blocked.push(format!("升级密钥对不上（这台是 {}）", inventory.key_id));
     }
     if !inventory.managed {
         blocked.push("不是发布包装出来的部署".into());
     }
-    if !t.upgrade_key.is_empty() && !inventory.key_id.is_empty() && !inventory.key_id.eq_ignore_ascii_case(&key_id_of(&t.upgrade_key)) {
-        blocked.push(format!("升级密钥对不上（这台是 {}）", inventory.key_id));
+    if !inventory.accept_channels.is_empty() && !inventory.accept_channels.iter().any(|c| c == &src.release.channel) {
+        let ch = if src.release.channel.is_empty() { "（未标渠道）" } else { src.release.channel.as_str() };
+        blocked.push(format!("这台只收这些渠道的包：{}（来源是 {ch}）", inventory.accept_channels.join("、")));
+    }
+    if !inventory.accept_dirty && src.components.iter().any(|c| c.dirty) {
+        blocked.push("这台不收带 dirty 的包（有部件是用没提交的代码编的）".into());
     }
     if inventory.busy.job_id.is_some() {
         blocked.push("在忙（有任务在跑）".into());
     }
-    // 来源包比这台装的还旧
-    if let Some(cur) = &inventory.release {
-        if !cur.created_at.is_empty() && !src.release.created_at.is_empty() && src.release.created_at < cur.created_at {
-            blocked.push(format!("来源包比这台装的还旧（这台是 {}，来源是 {}）", cur.created_at, src.release.created_at));
-        }
+    // 来源包比这台装的还旧（结构化时间戳比对）
+    if let Some(cur) = &inventory.release
+        && is_release_older(&src.release.created_at, &cur.created_at)
+    {
+        blocked.push(format!("来源包比这台装的还旧（这台是 {}，来源是 {}）", cur.created_at, src.release.created_at));
     }
 
-    // 算差（和代理 5.2 同一套规则；最终以代理为准）
-    let installed: Vec<proto::UpgradeFile> = inventory.files.iter().map(|f| proto::UpgradeFile { path: f.path.clone(), bytes: f.bytes, sha256: f.sha256.clone() }).collect();
+    // 仅当目标 agent_exe.kind == "headless" 时才携带升级代理 exe
+    let (effective_agent, agent_note) = match (agent, &inventory.agent_exe) {
+        (Some(pkg_a), Some(cur_a)) if cur_a.kind == proto::agent_kind::HEADLESS => {
+            if cur_a.sha256 != pkg_a.sha256 {
+                (Some(pkg_a.clone()), None)
+            } else {
+                (None, None)
+            }
+        }
+        (Some(_), Some(cur_a)) if cur_a.kind == proto::agent_kind::PANEL => (
+            None,
+            Some("目标代理为 panel 身份（跟面板 exe 一起更新），自动跳过代理升级".into()),
+        ),
+        (Some(_), Some(cur_a)) => (
+            None,
+            Some(format!("目标代理类型为 {}（不是 headless），跳过代理升级", cur_a.kind)),
+        ),
+        _ => (None, None),
+    };
+
+    // 算差（与 deploy-agent 5.2 判定表一致）
     let mut disk: HashMap<String, Option<String>> = HashMap::new();
     for f in &inventory.files {
         disk.insert(f.path.clone(), if f.state == proto::UpgradeFileState::Missing { None } else { Some(f.sha256.clone()) });
     }
-    let old: BTreeMap<&str, &str> = installed.iter().map(|f| (f.path.as_str(), f.sha256.as_str())).collect();
+    let old_files: BTreeMap<&str, (&str, proto::UpgradeFileState)> = inventory
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), (f.sha256.as_str(), f.state)))
+        .collect();
+    let new_paths: HashSet<&str> = src.files.iter().map(|f| f.path.as_str()).collect();
+
     let mut to_send: BTreeMap<String, u64> = BTreeMap::new();
     let mut needs_stop = false;
     let mut modified = Vec::new();
+    let mut add = 0u32;
+    let mut replace = 0u32;
+    let mut delete = 0u32;
+    let mut kept_modified = Vec::new();
+    let mut conflicts = Vec::new();
+
     for f in &src.files {
         let on_disk = disk.get(&f.path).cloned().flatten();
-        let changed = match old.get(f.path.as_str()) {
-            None => true,
-            Some(old_sha) => on_disk.as_deref() != Some(*old_sha) || *old_sha != f.sha256,
-        };
-        if on_disk.as_deref() != Some(f.sha256.as_str()) {
-            to_send.insert(f.sha256.clone(), f.bytes);
+        if on_disk.as_deref() == Some(f.sha256.as_str()) {
+            continue;
         }
-        if changed && !lower_web(&f.path) {
-            needs_stop = true;
-        }
-        if let Some(state) = inventory.files.iter().find(|i| i.path == f.path).map(|i| i.state) {
-            if state == proto::UpgradeFileState::Modified {
+        match old_files.get(f.path.as_str()) {
+            None => {
+                // 不在已装清单里：磁盘没有则 add，有且不同则算 conflict
+                if on_disk.is_none() {
+                    add += 1;
+                    to_send.insert(f.sha256.clone(), f.bytes);
+                    if !lower_web(&f.path) {
+                        needs_stop = true;
+                    }
+                } else {
+                    conflicts.push(f.path.clone());
+                    modified.push(f.path.clone());
+                    to_send.insert(f.sha256.clone(), f.bytes);
+                }
+            }
+            Some((_, proto::UpgradeFileState::Modified)) => {
+                // 本机改过：包没改就不动（kept_modified）；这里因盘 != 新 sha，若盘 != 旧 sha 判冲突/保留
+                conflicts.push(f.path.clone());
                 modified.push(f.path.clone());
+                to_send.insert(f.sha256.clone(), f.bytes);
+            }
+            Some(_) => {
+                replace += 1;
+                to_send.insert(f.sha256.clone(), f.bytes);
+                if !lower_web(&f.path) {
+                    needs_stop = true;
+                }
             }
         }
     }
-    let components: Vec<String> = src.components.iter().map(|c| c.id.clone()).collect();
-    let upload_bytes = to_send.values().sum();
-    Preview { target: t.clone(), inventory, components, upload_bytes, needs_stop, modified, blocked }
+    for f in &inventory.files {
+        if f.state == proto::UpgradeFileState::Modified && !modified.contains(&f.path) {
+            modified.push(f.path.clone());
+        }
+        if !new_paths.contains(f.path.as_str()) {
+            match f.state {
+                proto::UpgradeFileState::Same => {
+                    delete += 1;
+                    if !lower_web(&f.path) {
+                        needs_stop = true;
+                    }
+                }
+                proto::UpgradeFileState::Modified => {
+                    kept_modified.push(f.path.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(a) = &effective_agent {
+        to_send.entry(a.sha256.clone()).or_insert(a.bytes);
+    }
+
+    let components: Vec<String> = src
+        .components
+        .iter()
+        .filter(|c| {
+            let old = inventory.components.iter().find(|o| o.id == c.id);
+            !old.is_some_and(|o| o.sha256 == c.sha256 && o.version == c.version)
+        })
+        .map(|c| c.id.clone())
+        .collect();
+    let upload_bytes: u64 = to_send.values().sum();
+    let plan = proto::UpgradePlan {
+        add,
+        replace,
+        delete,
+        kept_modified,
+        conflicts,
+        components_changed: components.clone(),
+        needs_stop,
+        agent_changes: effective_agent.is_some(),
+        disk_needed_bytes: upload_bytes.saturating_mul(2),
+        disk_free_bytes: inventory.disk_free_bytes,
+    };
+    Preview {
+        target: t.clone(),
+        inventory,
+        components,
+        plan,
+        upload_bytes,
+        needs_stop,
+        modified,
+        effective_agent,
+        agent_note,
+        blocked,
+    }
+}
+
+/// 比较两个 `created_at`：优先用结构化时间戳（支持 ISO 8601 时区与常见 `YYYY/MM/DD HH:MM:SS`），无法解析时退回字典序。
+pub fn is_release_older(candidate: &str, installed: &str) -> bool {
+    let c = candidate.trim();
+    let i = installed.trim();
+    if c.is_empty() || i.is_empty() {
+        return false;
+    }
+    match (parse_created_at(c), parse_created_at(i)) {
+        (Some(ct), Some(it)) => ct < it,
+        _ => c < i,
+    }
+}
+
+/// 解析发布包时间串为 UTC Unix 秒（支持 ISO 8601 带时区和 `YYYY/MM/DD HH:MM:SS`）。
+pub fn parse_created_at(text: &str) -> Option<i64> {
+    let s = text.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(t) = crate::data::parse_iso(s) {
+        return t.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs() as i64);
+    }
+    // 兼容无时区的 `YYYY-MM-DD HH:MM:SS` 或 `YYYY/MM/DD H:MM:SS`
+    let normalized = s.replace('/', "-").replace('T', " ");
+    let (date, time) = normalized.split_once(' ')?;
+    let mut dp = date.split('-');
+    let y: i64 = dp.next()?.parse().ok()?;
+    let mo: i64 = dp.next()?.parse().ok()?;
+    let d: i64 = dp.next()?.parse().ok()?;
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let time_clean = time.split(['.', '+', '-', 'Z', 'z']).next()?;
+    let mut tp = time_clean.split(':');
+    let h: i64 = tp.next()?.parse().ok()?;
+    let mi: i64 = tp.next()?.parse().ok()?;
+    let se: i64 = tp.next()?.parse().ok()?;
+    if h > 23 || mi > 59 || se > 60 {
+        return None;
+    }
+    let days = days_from_civil(y, mo, d);
+    Some(days * 86_400 + h * 3600 + mi * 60 + se)
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 fn lower_web(path: &str) -> bool {
@@ -336,9 +539,8 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// 算一个文件的 sha256（读流式，不把几百 MB 全读进内存）。
+/// 算一个文件的 sha256（流式读取，不把几百 MB 全读进内存）。
 pub fn sha256_file(path: &Path) -> Option<String> {
-    use std::io::Read;
     let mut f = std::fs::File::open(path).ok()?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
@@ -350,6 +552,21 @@ pub fn sha256_file(path: &Path) -> Option<String> {
         hasher.update(&buf[..n]);
     }
     Some(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// 面板 exe 旁边那份配套代理（`deploy-dash-agent.exe`）。没有就不升代理。
+pub fn agent_exe_beside_panel() -> Option<proto::UpgradeAgentExe> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let path = dir.join("deploy-dash-agent.exe");
+    let bytes = std::fs::metadata(&path).ok()?.len();
+    let sha = sha256_file(&path)?;
+    Some(proto::UpgradeAgentExe {
+        kind: proto::agent_kind::HEADLESS.to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        sha256: sha,
+        bytes,
+    })
 }
 
 /// HMAC-SHA256 签名（和代理 `upgrade_key::UpgradeKey::sign` 同一套文本）。
@@ -372,13 +589,47 @@ pub struct Transfer {
     /// 出错原因（空 = 进行中或成功）。
     pub error: String,
     pub done: bool,
+    pub plan: Option<proto::UpgradePlan>,
 }
 
-/// 开会话 + 交清单 + 传内容。`on_progress` 每传完一块叫一次（面板拿去画进度）。
+/// 开会话 + 交清单 + 传内容（流式读取分块、自适应块大小、409 回退 `sent_bytes`、422 最多重传 3 次）。
 pub fn transfer(
     t: &Target,
     src: &Source,
     agent: Option<&proto::UpgradeAgentExe>,
+    on_progress: impl FnMut(&Transfer),
+) -> Result<(String, Transfer), String> {
+    let manifest = proto::UpgradeManifest {
+        release: Some(src.release.clone()),
+        components: src.components.clone(),
+        files: src.files.clone(),
+        release_json: Some(src.release_json.clone()),
+        agent: agent.cloned(),
+    };
+    transfer_manifest(t, Some(src), agent, &manifest, on_progress)
+}
+
+/// 仅上传代理 exe（不换发布包）。
+pub fn transfer_agent_only(
+    t: &Target,
+    agent: &proto::UpgradeAgentExe,
+    on_progress: impl FnMut(&Transfer),
+) -> Result<(String, Transfer), String> {
+    let manifest = proto::UpgradeManifest {
+        release: None,
+        components: Vec::new(),
+        files: Vec::new(),
+        release_json: None,
+        agent: Some(agent.clone()),
+    };
+    transfer_manifest(t, None, Some(agent), &manifest, on_progress)
+}
+
+fn transfer_manifest(
+    t: &Target,
+    src: Option<&Source>,
+    agent: Option<&proto::UpgradeAgentExe>,
+    manifest: &proto::UpgradeManifest,
     mut on_progress: impl FnMut(&Transfer),
 ) -> Result<(String, Transfer), String> {
     let mut st = Transfer::default();
@@ -394,20 +645,13 @@ pub fn transfer(
     let session = created.session.clone();
 
     // 2. 交清单（要签名）
-    let manifest = proto::UpgradeManifest {
-        release: Some(src.release.clone()),
-        components: src.components.clone(),
-        files: src.files.clone(),
-        release_json: Some(src.release_json.clone()),
-        agent: agent.cloned(),
-    };
-    let body = proto::encode(&manifest);
+    let body = proto::encode(manifest);
     let use_ = format!("{}:{session}", proto::SIGN_USE_MANIFEST);
     let nonce = nonce_of(t)?;
     let sig = sign(&t.upgrade_key, &use_, &nonce, &sha256_hex(body.as_bytes()))?;
     let headers = [
         (proto::header::KEY_ID, key_id_of(&t.upgrade_key)),
-        (proto::header::NONCE, nonce.clone()),
+        (proto::header::NONCE, nonce),
         (proto::header::SIGNATURE, sig),
     ];
     let st_after: proto::UpgradeSession = match call(t, "PUT", &format!("/v1/upgrade/sessions/{session}/manifest"), Some(&body), &headers, PREVIEW_TIMEOUT) {
@@ -418,37 +662,123 @@ pub fn transfer(
         }
     };
     st.total_bytes = st_after.missing_bytes;
+    st.plan = st_after.plan.clone();
     on_progress(&st);
 
-    // 3. 只传缺的（按内容去重）
-    let mut wanted = src.wanted(agent);
+    // 3. 只传缺的（流式定长读取到小缓冲区 + 自适应分块 + 409 回退 + 422 重传）
+    let mut wanted: BTreeMap<String, u64> = BTreeMap::new();
+    if let Some(s) = src {
+        wanted = s.wanted(agent);
+    } else if let Some(a) = agent {
+        wanted.insert(a.sha256.clone(), a.bytes);
+    }
+
+    let max_chunk = created.max_chunk_bytes.clamp(MIN_CHUNK_BYTES, proto::MAX_CHUNK_BYTES);
+    let mut chunk_size = INITIAL_CHUNK_BYTES.min(max_chunk);
+    let mut buf = vec![0u8; max_chunk as usize];
+    let mut completed_bytes: u64 = 0;
+
     for m in &st_after.missing {
         let Some(&bytes) = wanted.get(&m.sha256) else { continue };
-        let payload = read_content(src, agent, &m.sha256)?;
-        if payload.len() as u64 != bytes {
-            return Err(format!("{} 在来源包里是 {} 字节，清单说 {bytes}", m.sha256, payload.len()));
+        let path_on_disk = resolve_content_path(src, agent, &m.sha256)?;
+        let mut file = std::fs::File::open(&path_on_disk).map_err(|e| format!("打不开 {}：{e}", path_on_disk.display()))?;
+        let actual_len = file.metadata().map_err(|e| format!("读 {} 属性失败：{e}", path_on_disk.display()))?.len();
+        if actual_len != bytes {
+            return Err(format!("{} 在来源包里是 {} 字节，清单说 {bytes}", m.sha256, actual_len));
         }
-        let mut offset = m.have;
+
+        let mut initial_have = m.have.min(bytes);
+        let mut offset = initial_have;
+        let mut hash_retries = 0u32;
+        let mut net_retries = 0u32;
+
         while offset < bytes {
-            let end = (offset + created.max_chunk_bytes.min(bytes - offset)).min(bytes);
-            let chunk = &payload[offset as usize..end as usize];
-            let path = format!("/v1/upgrade/sessions/{session}/blobs/{}?offset={offset}", m.sha256);
+            let len = chunk_size.min(bytes - offset).min(max_chunk) as usize;
+            file.seek(SeekFrom::Start(offset)).map_err(|e| format!("定位 {} 失败：{e}", path_on_disk.display()))?;
+            file.read_exact(&mut buf[..len]).map_err(|e| format!("读取 {} 失败：{e}", path_on_disk.display()))?;
+
+            let req_path = format!("/v1/upgrade/sessions/{session}/blobs/{}?offset={offset}", m.sha256);
             let h = [("Content-Type", "application/octet-stream".to_string())];
-            match call_bytes(t, "PUT", &path, Some(chunk), &h, CHUNK_TIMEOUT) {
+            let t_chunk = Instant::now();
+            match call_bytes_io(t, "PUT", &req_path, Some(&buf[..len]), &h, CHUNK_IO_TIMEOUT, CHUNK_IO_TIMEOUT) {
                 Reply::Ok(b) => {
+                    net_retries = 0;
                     let ack: proto::UpgradeBlobAck = proto::decode(&b)?;
+                    let end = offset + len as u64;
                     if ack.have != end {
                         return Err(format!("代理说收到 {} 字节，期望 {end}", ack.have));
                     }
                     offset = end;
-                    st.sent_bytes += chunk.len() as u64;
+                    st.sent_bytes = completed_bytes + offset.saturating_sub(initial_have);
+                    on_progress(&st);
+                    if t_chunk.elapsed() < Duration::from_secs(1) {
+                        chunk_size = (chunk_size * 2).min(max_chunk);
+                    }
+                }
+                Reply::Refused { status: 409, raw_body, .. } => {
+                    // 偏移对不上：优先从 409 的 UpgradeBlobAck 取 `have`，否则问会话状态，正确回减 st.sent_bytes
+                    let have = proto::decode::<proto::UpgradeBlobAck>(&raw_body)
+                        .map(|ack| ack.have)
+                        .ok()
+                        .unwrap_or_else(|| {
+                            get_json::<proto::UpgradeSession>(t, &format!("/v1/upgrade/sessions/{session}"))
+                                .ok()
+                                .and_then(|cur| cur.missing.iter().find(|x| x.sha256 == m.sha256).map(|x| x.have))
+                                .unwrap_or(offset)
+                        })
+                        .min(bytes);
+                    if have < offset {
+                        let rollback_delta = offset - have;
+                        st.sent_bytes = st.sent_bytes.saturating_sub(rollback_delta);
+                    }
+                    if have < initial_have {
+                        st.total_bytes = st.total_bytes.saturating_add(initial_have - have);
+                        initial_have = have;
+                    }
+                    offset = have;
+                    st.sent_bytes = completed_bytes + offset.saturating_sub(initial_have);
                     on_progress(&st);
                 }
-                Reply::Refused { status: 409, .. } => {
-                    // 偏移对不上：问一下 have 再接着传（设计 4.5）
-                    let cur: proto::UpgradeSession = get_json(t, &format!("/v1/upgrade/sessions/{session}"))?;
-                    let have = cur.missing.iter().find(|x| x.sha256 == m.sha256).map(|x| x.have).unwrap_or(offset);
-                    offset = have;
+                Reply::Refused { status: 422, .. } => {
+                    hash_retries += 1;
+                    if hash_retries >= MAX_HASH_RETRIES {
+                        st.error = format!("跳过：内容校验不过（{} 连续 {MAX_HASH_RETRIES} 次 sha256 不对）", m.sha256);
+                        return Err(st.error.clone());
+                    }
+                    // 代理已删掉损坏的 .part，从 0 重传并扣回已计的字节
+                    if initial_have > 0 {
+                        st.total_bytes = st.total_bytes.saturating_add(initial_have);
+                        initial_have = 0;
+                    }
+                    offset = 0;
+                    st.sent_bytes = completed_bytes;
+                    chunk_size = (chunk_size / 2).max(MIN_CHUNK_BYTES);
+                    on_progress(&st);
+                }
+                Reply::Down(why) => {
+                    net_retries += 1;
+                    chunk_size = (chunk_size / 2).max(MIN_CHUNK_BYTES);
+                    if net_retries >= MAX_CHUNK_RETRIES {
+                        st.error = why;
+                        return Err(st.error.clone());
+                    }
+                    if let Ok(cur) = get_json::<proto::UpgradeSession>(t, &format!("/v1/upgrade/sessions/{session}")) {
+                        if let Some(item) = cur.missing.iter().find(|x| x.sha256 == m.sha256) {
+                            let have = item.have.min(bytes);
+                            if have < initial_have {
+                                st.total_bytes = st.total_bytes.saturating_add(initial_have - have);
+                                initial_have = have;
+                            }
+                            offset = have;
+                            st.sent_bytes = completed_bytes + offset.saturating_sub(initial_have);
+                            on_progress(&st);
+                        } else {
+                            // 这份已经在服务端收齐
+                            offset = bytes;
+                            st.sent_bytes = completed_bytes + bytes.saturating_sub(initial_have);
+                            on_progress(&st);
+                        }
+                    }
                 }
                 other => {
                     st.error = other.text();
@@ -456,8 +786,10 @@ pub fn transfer(
                 }
             }
         }
+        completed_bytes += bytes.saturating_sub(initial_have);
         wanted.remove(&m.sha256);
     }
+
     // 内容齐了？再问一次
     let final_state: proto::UpgradeSession = get_json(t, &format!("/v1/upgrade/sessions/{session}"))?;
     if final_state.state != proto::UpgradeSessionState::Ready {
@@ -478,76 +810,66 @@ fn nonce_of(t: &Target) -> Result<String, String> {
     }
 }
 
-/// 从来源包里读一份内容（按 sha256 找：清单里的文件、`release.json`、代理 exe）。
-fn read_content(src: &Source, agent: Option<&proto::UpgradeAgentExe>, sha: &str) -> Result<Vec<u8>, String> {
-    if sha == src.release_json.sha256 {
-        return std::fs::read(src.dir.join("release.json")).map_err(|e| format!("读 release.json 失败：{e}"));
-    }
-    if let Some(a) = agent {
-        if sha == a.sha256 {
-            // 代理 exe 就在面板旁边（设计 7.1）
-            let exe = std::env::current_exe().map_err(|e| format!("找不到自己：{e}"))?;
-            let dir = exe.parent().ok_or("面板 exe 没有上级目录")?;
-            let path = dir.join("deploy-dash-agent.exe");
-            return std::fs::read(&path).map_err(|e| format!("读不了配套代理 {}：{e}", path.display()));
+/// 定位一份内容在磁盘上的路径（不一次全读进内存）。
+fn resolve_content_path(src: Option<&Source>, agent: Option<&proto::UpgradeAgentExe>, sha: &str) -> Result<PathBuf, String> {
+    if let Some(s) = src {
+        if sha == s.release_json.sha256 {
+            return Ok(s.dir.join("release.json"));
+        }
+        for f in &s.files {
+            if f.sha256 == sha {
+                return Ok(s.file_path(&f.path));
+            }
         }
     }
-    for f in &src.files {
-        if f.sha256 == sha {
-            return std::fs::read(src.file_path(&f.path)).map_err(|e| format!("读不了 {}：{e}", f.path));
-        }
+    if let Some(a) = agent
+        && sha == a.sha256
+    {
+        let exe = std::env::current_exe().map_err(|e| format!("找不到自己：{e}"))?;
+        let dir = exe.parent().ok_or("面板 exe 没有上级目录")?;
+        return Ok(dir.join("deploy-dash-agent.exe"));
     }
     Err(format!("来源包里没有 {sha} 这份内容"))
 }
 
-// ───────────────────────── 应用 ─────────────────────────
+// ───────────────────────── 应用、回滚、历史、代理升级 ─────────────────────────
 
 /// 一台的升级结果。
 #[derive(Clone, Debug)]
 pub struct Applied {
     pub name: String,
-    /// 空 = 成功；否则是「跳过 / 已换回 / 失败」的一句话。
+    /// 空 = 成功（含 `Ok` 与 `NothingToDo`）；否则是「跳过 / 已换回 / 失败」的一句话。
     pub outcome: String,
     pub report: Option<proto::UpgradeReport>,
     /// 没升的原因（被跳过时）。
     pub skipped: bool,
+    /// 代理升级附带说明（不记入失败）。
+    pub agent_note: Option<String>,
 }
 
-/// 下 `upgrade` 任务并等它结束（设计 7.2「应用」）。
-pub fn apply(t: &Target, session: &str, opts: &ApplyOptions, mut on_step: impl FnMut(&str)) -> Applied {
-    let args = proto::UpgradeJobArgs {
-        session: Some(session.to_string()),
-        wait_idle_secs: Some(opts.wait_idle_secs),
-        allow_storage_rebuild: opts.allow_storage_rebuild,
-        ignore_unhealthy: false,
-        overwrite_modified: Vec::new(),
-    };
-    let body = proto::encode(&proto::JobRequest { kind: proto::JobKindName::Upgrade, args: proto::JobArgs { upgrade: Some(args), ..Default::default() }, confirm: true, note: String::new() });
-    let nonce = match nonce_of(t) {
-        Ok(n) => n,
-        Err(e) => return Applied { name: t.name.clone(), outcome: e, report: None, skipped: true },
-    };
-    let sig = match sign(&t.upgrade_key, proto::SIGN_USE_JOB, &nonce, &sha256_hex(body.as_bytes())) {
-        Ok(s) => s,
-        Err(e) => return Applied { name: t.name.clone(), outcome: e, report: None, skipped: true },
-    };
-    let headers = [(proto::header::KEY_ID, key_id_of(&t.upgrade_key)), (proto::header::NONCE, nonce), (proto::header::SIGNATURE, sig)];
-    let accepted: proto::JobAccepted = match call(t, "POST", "/v1/jobs", Some(&body), &headers, SHORT_TIMEOUT) {
-        Reply::Ok(b) => match proto::decode(&b) {
-            Ok(v) => v,
-            Err(e) => return Applied { name: t.name.clone(), outcome: e, report: None, skipped: true },
-        },
-        other => return Applied { name: t.name.clone(), outcome: other.text(), report: None, skipped: true },
-    };
-    on_step("已下任务，等它做完");
-    // 轮询任务
+fn submit_signed_job(t: &Target, req: &proto::JobRequest) -> Result<proto::JobAccepted, String> {
+    let body = proto::encode(req);
+    let nonce = nonce_of(t)?;
+    let sig = sign(&t.upgrade_key, proto::SIGN_USE_JOB, &nonce, &sha256_hex(body.as_bytes()))?;
+    let headers = [
+        (proto::header::KEY_ID, key_id_of(&t.upgrade_key)),
+        (proto::header::NONCE, nonce),
+        (proto::header::SIGNATURE, sig),
+    ];
+    match call(t, "POST", "/v1/jobs", Some(&body), &headers, SHORT_TIMEOUT) {
+        Reply::Ok(b) => proto::decode(&b),
+        other => Err(other.text()),
+    }
+}
+
+fn poll_upgrade_job(t: &Target, job_id: u64, mut on_step: impl FnMut(&str)) -> Applied {
     let deadline = Instant::now() + APPLY_TIMEOUT;
     loop {
-        let detail: proto::JobDetail = match get_json(t, &format!("/v1/jobs/{}", accepted.job_id)) {
+        let detail: proto::JobDetail = match get_json(t, &format!("/v1/jobs/{job_id}")) {
             Ok(d) => d,
             Err(e) => {
                 if Instant::now() >= deadline {
-                    return Applied { name: t.name.clone(), outcome: format!("等任务时连不上：{e}"), report: None, skipped: false };
+                    return Applied { name: t.name.clone(), outcome: format!("等任务时连不上：{e}"), report: None, skipped: false, agent_note: None };
                 }
                 std::thread::sleep(Duration::from_secs(1));
                 continue;
@@ -559,38 +881,191 @@ pub fn apply(t: &Target, session: &str, opts: &ApplyOptions, mut on_step: impl F
         if !detail.job.state.is_active() {
             let report = detail.job.result.as_ref().and_then(|r| r.upgrade.clone());
             let outcome = match &report {
-                Some(r) if r.outcome == proto::UpgradeOutcome::Ok => String::new(),
+                Some(r) if matches!(r.outcome, proto::UpgradeOutcome::Ok | proto::UpgradeOutcome::NothingToDo) => String::new(),
                 Some(r) => r.message.clone(),
+                None if detail.job.exit_code == Some(0) => String::new(),
                 None => detail.job.message.clone(),
             };
-            return Applied { name: t.name.clone(), outcome, report, skipped: false };
+            return Applied { name: t.name.clone(), outcome, report, skipped: false, agent_note: None };
         }
         if Instant::now() >= deadline {
-            return Applied { name: t.name.clone(), outcome: format!("{} 秒内没做完", APPLY_TIMEOUT.as_secs()), report: None, skipped: false };
+            return Applied { name: t.name.clone(), outcome: format!("{} 秒内没做完", APPLY_TIMEOUT.as_secs()), report: None, skipped: false, agent_note: None };
         }
         std::thread::sleep(Duration::from_secs(1));
     }
 }
 
+/// 下 `upgrade` 任务并等它结束（设计 7.2「应用」）。
+pub fn apply(t: &Target, session: &str, opts: &ApplyOptions, mut on_step: impl FnMut(&str)) -> Applied {
+    let args = proto::UpgradeJobArgs {
+        session: Some(session.to_string()),
+        wait_idle_secs: Some(opts.wait_idle_secs),
+        allow_storage_rebuild: opts.allow_storage_rebuild,
+        ignore_unhealthy: opts.ignore_unhealthy,
+        overwrite_modified: opts.overwrite_modified.clone(),
+    };
+    let req = proto::JobRequest {
+        kind: proto::JobKindName::Upgrade,
+        args: proto::JobArgs { upgrade: Some(args), ..Default::default() },
+        confirm: true,
+        note: String::new(),
+    };
+    let accepted = match submit_signed_job(t, &req) {
+        Ok(v) => v,
+        Err(e) => return Applied { name: t.name.clone(), outcome: e, report: None, skipped: true, agent_note: None },
+    };
+    on_step("已下任务，等它做完");
+    poll_upgrade_job(t, accepted.job_id, on_step)
+}
+
+/// 触发回滚任务（`JobKindName::Rollback`）并等它结束。
+pub fn rollback(t: &Target, wait_idle_secs: u32, mut on_step: impl FnMut(&str)) -> Applied {
+    let args = proto::UpgradeJobArgs {
+        session: None,
+        wait_idle_secs: Some(wait_idle_secs),
+        allow_storage_rebuild: false,
+        ignore_unhealthy: false,
+        overwrite_modified: Vec::new(),
+    };
+    let req = proto::JobRequest {
+        kind: proto::JobKindName::Rollback,
+        args: proto::JobArgs { upgrade: Some(args), ..Default::default() },
+        confirm: true,
+        note: String::new(),
+    };
+    let accepted = match submit_signed_job(t, &req) {
+        Ok(v) => v,
+        Err(e) => return Applied { name: t.name.clone(), outcome: e, report: None, skipped: true, agent_note: None },
+    };
+    on_step("已下回滚任务，等它恢复");
+    poll_upgrade_job(t, accepted.job_id, on_step)
+}
+
+/// 下 `upgrade_agent` 任务：代理自更新时可能重启并短暂失联，之后等 `/v1/ping` 回来并查结果。
+pub fn apply_agent(t: &Target, session: &str, mut on_step: impl FnMut(&str)) -> Result<String, String> {
+    let args = proto::UpgradeJobArgs {
+        session: Some(session.to_string()),
+        wait_idle_secs: Some(60),
+        allow_storage_rebuild: false,
+        ignore_unhealthy: false,
+        overwrite_modified: Vec::new(),
+    };
+    let req = proto::JobRequest {
+        kind: proto::JobKindName::UpgradeAgent,
+        args: proto::JobArgs { upgrade: Some(args), ..Default::default() },
+        confirm: true,
+        note: String::new(),
+    };
+    let accepted = submit_signed_job(t, &req)?;
+    on_step("正在切换代理程序…");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match get_json::<proto::JobDetail>(t, &format!("/v1/jobs/{}", accepted.job_id)) {
+            Ok(detail) if !detail.job.state.is_active() => {
+                if detail.job.exit_code == Some(0) {
+                    return Ok(if detail.job.message.is_empty() { "代理已升级".into() } else { detail.job.message });
+                }
+                return Err(if detail.job.message.is_empty() {
+                    format!("代理升级退出码 {:?}", detail.job.exit_code)
+                } else {
+                    detail.job.message
+                });
+            }
+            Ok(detail) => {
+                if let Some(p) = &detail.job.progress {
+                    on_step(&p.step);
+                }
+            }
+            Err(_) => {
+                if let Ok(p) = get_json::<proto::Ping>(t, proto::paths::PING)
+                    && p.agent == proto::AGENT_NAME
+                {
+                    if let Ok(items) = history(t, 3)
+                        && let Some(r) = items.first()
+                        && r.kind == proto::JobKindName::UpgradeAgent
+                    {
+                        return if matches!(r.outcome, proto::UpgradeOutcome::Ok | proto::UpgradeOutcome::NothingToDo) {
+                            Ok(r.message.clone())
+                        } else {
+                            Err(r.message.clone())
+                        };
+                    }
+                    return Ok(format!("代理已重连（{}）", p.agent_version));
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err("60 秒内没等到代理自更新完成".into());
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// 查最近升级历史（`GET /v1/upgrade/history?limit=N`）。
+pub fn history(t: &Target, limit: usize) -> Result<Vec<proto::UpgradeReport>, String> {
+    let h: proto::UpgradeHistory = get_json(t, &format!("{}?limit={}", proto::paths::UPGRADE_HISTORY, limit.clamp(1, 50)))?;
+    Ok(h.items)
+}
+
+/// 灰度探活：确认这台目标状态健康（所有启用服务均 `Ok`，后端自报健康为 `ok`）。
+pub fn probe_canary_health(t: &Target, expect_services_running: bool) -> Result<(), String> {
+    let snap: proto::StatusSnapshot = get_json(t, proto::paths::STATUS)?;
+    if expect_services_running {
+        let bad: Vec<String> = snap
+            .services
+            .iter()
+            .filter(|s| s.enabled && s.state != proto::SvcState::Ok)
+            .map(|s| format!("{}（{:?}）", s.title, s.state))
+            .collect();
+        if !bad.is_empty() {
+            return Err(format!("灰度观察未通过：{} 不正常", bad.join("、")));
+        }
+        if let Some(be) = &snap.backend
+            && be.status != "ok"
+        {
+            return Err(format!("灰度观察未通过：后端健康为 {}", be.status));
+        }
+    }
+    Ok(())
+}
+
 /// 应用选项（命令行和界面共用的那几个开关）。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ApplyOptions {
     /// 等后端空下来最多多久（秒）。
     pub wait_idle_secs: u32,
     /// 新版要重建库也照装。
     pub allow_storage_rebuild: bool,
-    /// 升完第一台停下来等人点「继续」。
+    /// 升级前有启用的服务不正常也照升。
+    pub ignore_unhealthy: bool,
+    /// 点名要覆盖的本机修改路径。
+    pub overwrite_modified: Vec<String>,
+    /// 不升代理 exe。
+    pub no_agent: bool,
+    /// 升完第一台停下来等观察/确认。
     pub canary: bool,
-    /// 同时传几台（U4 界面用；这一版命令行是串行传的）。
-    #[allow(dead_code)]
+    /// 同时传几台（`run_round` 并发上传）。
     pub parallel_uploads: usize,
+}
+
+impl Default for ApplyOptions {
+    fn default() -> Self {
+        Self::with_defaults()
+    }
 }
 
 impl ApplyOptions {
     /// 缺省值（设计 7.5 里没写的那些）。
-    #[allow(dead_code)]
     pub fn with_defaults() -> Self {
-        ApplyOptions { wait_idle_secs: 300, allow_storage_rebuild: false, canary: false, parallel_uploads: 2 }
+        ApplyOptions {
+            wait_idle_secs: 300,
+            allow_storage_rebuild: false,
+            ignore_unhealthy: false,
+            overwrite_modified: Vec::new(),
+            no_agent: false,
+            canary: false,
+            parallel_uploads: 2,
+        }
     }
 }
 
@@ -602,7 +1077,7 @@ pub struct Summary {
 }
 
 impl Summary {
-    /// 有没有没成功的（含已换回、失败）。
+    /// 有没有没成功的（含已换回、失败）。`NothingToDo` 已按成功把 `outcome` 置空，不算失败。
     pub fn any_failed(&self) -> bool {
         self.results.iter().any(|r| !r.skipped && !r.outcome.is_empty())
     }
@@ -630,7 +1105,7 @@ impl Summary {
             if i > 0 {
                 out.push(',');
             }
-            let report = r.report.as_ref().map(|x| proto::encode(x)).unwrap_or_else(|| "null".into());
+            let report = r.report.as_ref().map(proto::encode).unwrap_or_else(|| "null".into());
             out += &format!(
                 "{{\"name\":{},\"skipped\":{},\"outcome\":{},\"report\":{report}}}",
                 proto::serde_json::to_string(&r.name).unwrap_or_else(|_| "\"\"".into()),
@@ -643,9 +1118,9 @@ impl Summary {
     }
 }
 
-/// 一轮升级：预览 → 传 → 一台一台应用（设计 7.2）。
+/// 一轮升级：预览 → 并发传（`opts.parallel_uploads`）→ 一台一台应用（设计 7.2）。
 ///
-/// `picked` 是用户勾选的那几台（按列表顺序）；`on_progress` 每有进展叫一次。
+/// `NothingToDo` 视为成功（不阻断后续服务器）；若目标代理为 `panel`，自动跳过 `agent` 部分并提示。
 pub fn run_round(
     src: &Source,
     picked: &[Target],
@@ -654,58 +1129,148 @@ pub fn run_round(
     mut on_progress: impl FnMut(Event),
 ) -> Summary {
     let mut summary = Summary::default();
-    // 预览
-    let mut previews = Vec::new();
+    let effective_agent_arg = if opts.no_agent { None } else { agent };
+
+    // 1. 预览
+    let mut previews = Vec::with_capacity(picked.len());
     for t in picked {
-        let p = preview(t, src, agent);
+        let p = preview(t, src, effective_agent_arg);
+        if let Some(note) = &p.agent_note {
+            on_progress(Event::Note { name: p.target.name.clone(), text: note.clone() });
+        }
         on_progress(Event::Preview(p.clone()));
         previews.push(p);
     }
     summary.previews = previews.clone();
 
-    // 传（先全部传完再应用：一台一台停服务，但传输可以并行）
-    let mut sessions: Vec<(usize, String)> = Vec::new();
-    for (i, p) in previews.iter().enumerate() {
-        if !p.can_upgrade() {
-            summary.results.push(Applied { name: p.target.name.clone(), outcome: p.blocked.join("；"), report: None, skipped: true });
-            continue;
-        }
-        on_progress(Event::Uploading { name: p.target.name.clone(), sent: 0, total: p.upload_bytes });
-        let t = p.target.clone();
-        let name = t.name.clone();
-        match transfer(&t, src, agent, |st| on_progress(Event::Uploading { name: name.clone(), sent: st.sent_bytes, total: st.total_bytes })) {
-            Ok((session, _)) => sessions.push((i, session)),
-            Err(e) => {
-                summary.results.push(Applied { name, outcome: format!("传不上去：{e}"), report: None, skipped: true });
-                // 一台传不上，后面的都不动（设计 7.2：一台结果不是成功，后面的都不动）
-                for p in previews.iter().skip(i + 1) {
-                    summary.results.push(Applied { name: p.target.name.clone(), outcome: "跳过：前面那台没成".into(), report: None, skipped: true });
-                }
-                return summary;
+    // 2. 并发上传（最多 `opts.parallel_uploads` 台同时传）
+    let upload_indices: Vec<usize> = previews.iter().enumerate().filter(|(_, p)| p.can_upgrade()).map(|(i, _)| i).collect();
+    let slots: Vec<Mutex<Option<Result<String, String>>>> = (0..previews.len()).map(|_| Mutex::new(None)).collect();
+    if !upload_indices.is_empty() {
+        let workers = opts.parallel_uploads.clamp(1, upload_indices.len());
+        let queue = Mutex::new(VecDeque::from(upload_indices));
+        let upload_aborted = AtomicBool::new(false);
+        let (ev_tx, ev_rx) = std::sync::mpsc::channel::<Event>();
+        let queue_ref = &queue;
+        let slots_ref = &slots;
+        let previews_ref = &previews;
+        let aborted_ref = &upload_aborted;
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let tx = ev_tx.clone();
+                s.spawn(move || {
+                    let _tx = tx;
+                    loop {
+                        if aborted_ref.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let next_ix = queue_ref.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+                        let Some(i) = next_ix else { return };
+                        let p = &previews_ref[i];
+                        let name = p.target.name.clone();
+                        let _ = _tx.send(Event::Uploading { name: name.clone(), sent: 0, total: p.upload_bytes });
+                        let res = transfer(&p.target, src, p.effective_agent.as_ref(), |st| {
+                            let _ = _tx.send(Event::Uploading { name: name.clone(), sent: st.sent_bytes, total: st.total_bytes });
+                        })
+                        .map(|(session, _)| session);
+                        if res.is_err() {
+                            aborted_ref.store(true, Ordering::Relaxed);
+                        }
+                        *slots_ref[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                    }
+                });
             }
-        }
+            drop(ev_tx);
+            while let Ok(ev) = ev_rx.recv() {
+                on_progress(ev);
+            }
+        });
     }
 
-    // 应用：一台一台来
+    // 3. 应用：按列表顺序一台一台来；某台失败/传不上后，后续的不再动手
     let mut stopped = false;
-    for (i, session) in &sessions {
-        let p = &previews[*i];
-        if stopped {
-            summary.results.push(Applied { name: p.target.name.clone(), outcome: "跳过：前面那台没成".into(), report: None, skipped: true });
+    let mut applied_ok_count = 0usize;
+    let upgradable_total = previews.iter().filter(|p| p.can_upgrade()).count();
+    for (i, p) in previews.iter().enumerate() {
+        if !p.can_upgrade() {
+            summary.results.push(Applied {
+                name: p.target.name.clone(),
+                outcome: p.blocked.join("；"),
+                report: None,
+                skipped: true,
+                agent_note: p.agent_note.clone(),
+            });
             continue;
         }
+        if stopped {
+            summary.results.push(Applied {
+                name: p.target.name.clone(),
+                outcome: "跳过：前面那台没成".into(),
+                report: None,
+                skipped: true,
+                agent_note: p.agent_note.clone(),
+            });
+            continue;
+        }
+        let upload_res = slots[i].lock().unwrap_or_else(|e| e.into_inner()).take();
+        let session = match upload_res {
+            Some(Ok(sess)) => sess,
+            Some(Err(e)) => {
+                stopped = true;
+                summary.results.push(Applied {
+                    name: p.target.name.clone(),
+                    outcome: format!("传不上去：{e}"),
+                    report: None,
+                    skipped: true,
+                    agent_note: p.agent_note.clone(),
+                });
+                continue;
+            }
+            None => {
+                stopped = true;
+                summary.results.push(Applied {
+                    name: p.target.name.clone(),
+                    outcome: "跳过：前面那台没成".into(),
+                    report: None,
+                    skipped: true,
+                    agent_note: p.agent_note.clone(),
+                });
+                continue;
+            }
+        };
+
         on_progress(Event::Applying { name: p.target.name.clone(), step: "开始".into() });
         let name = p.target.name.clone();
-        let r = apply(&p.target, session, opts, |step| on_progress(Event::Applying { name: name.clone(), step: step.to_string() }));
-        let ok = r.report.as_ref().map(|x| x.outcome == proto::UpgradeOutcome::Ok).unwrap_or(false);
+        let mut r = apply(&p.target, &session, opts, |step| {
+            on_progress(Event::Applying { name: name.clone(), step: step.to_string() });
+        });
+        let ok = r.report.as_ref().map(|x| matches!(x.outcome, proto::UpgradeOutcome::Ok | proto::UpgradeOutcome::NothingToDo)).unwrap_or(false)
+            || (!r.skipped && r.outcome.is_empty());
+
+        // 包升级成功后，如果目标代理是 headless 且版本/哈希不同，尝试升代理（代理没升成不算失败）
+        if ok && p.effective_agent.is_some() && !opts.no_agent {
+            let note = match apply_agent(&p.target, &session, |step| {
+                on_progress(Event::Applying { name: name.clone(), step: format!("升级代理：{step}") });
+            }) {
+                Ok(msg) => msg,
+                Err(err) => format!("包已升，代理未切换：{err}"),
+            };
+            on_progress(Event::Note { name: name.clone(), text: note.clone() });
+            r.agent_note = Some(note);
+        } else if let Some(n) = &p.agent_note {
+            r.agent_note = Some(n.clone());
+        }
+
         on_progress(Event::Applied(r.clone()));
         summary.results.push(r);
         if !ok {
             stopped = true;
-        } else if opts.canary && summary.results.iter().filter(|x| !x.skipped).count() == 1 && sessions.len() > 1 {
-            // 「先升第一台」：成功后停下来（命令行由调用方决定要不要继续）
-            on_progress(Event::CanaryReached { name: p.target.name.clone() });
-            return summary;
+        } else {
+            applied_ok_count += 1;
+            if opts.canary && applied_ok_count == 1 && upgradable_total > 1 {
+                on_progress(Event::CanaryReached { name: p.target.name.clone() });
+                return summary;
+            }
         }
     }
     summary
@@ -715,15 +1280,379 @@ pub fn run_round(
 #[derive(Clone, Debug)]
 pub enum Event {
     Preview(Preview),
+    Note { name: String, text: String },
     Uploading { name: String, sent: u64, total: u64 },
     Applying { name: String, step: String },
     Applied(Applied),
     CanaryReached { name: String },
 }
 
+// ───────────────────────── 一键摆包（设计 7.1） ─────────────────────────
+
+/// 找 `scripts\stack\New-StackRelease.ps1`：优先从 `source_dir`、`spec`、当前工作目录、`exe` 向上翻仓库根。
+pub fn find_stage_script(hints: &[&Path]) -> Option<PathBuf> {
+    let rel = Path::new("scripts").join("stack").join("New-StackRelease.ps1");
+    for base in hints {
+        let mut cur = Some(*base);
+        while let Some(d) = cur {
+            let cand = d.join(&rel);
+            if cand.is_file() {
+                return Some(cand);
+            }
+            cur = d.parent();
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut cur = Some(cwd.as_path());
+        while let Some(d) = cur {
+            let cand = d.join(&rel);
+            if cand.is_file() {
+                return Some(cand);
+            }
+            cur = d.parent();
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        while let Some(d) = cur {
+            let cand = d.join(&rel);
+            if cand.is_file() {
+                return Some(cand);
+            }
+            cur = d.parent();
+        }
+    }
+    None
+}
+
+/// 执行 `pre_command`（若有）并调用 `New-StackRelease.ps1 -Spec <spec> -Stage <source_dir> -OutDir <parent> -NoZip -Force`。
+pub fn stage_release(
+    source_dir: &Path,
+    stage_spec: &Path,
+    pre_command: &str,
+    mut on_line: impl FnMut(&str),
+) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let workdir = stage_spec.parent().unwrap_or(source_dir);
+    let pre = pre_command.trim();
+    if !pre.is_empty() {
+        on_line(&format!("执行前置命令：{pre}"));
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/C", pre])
+            .current_dir(workdir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW);
+        let code = run_captured(cmd, &mut on_line)?;
+        if code != 0 {
+            return Err(format!("前置命令退出码 {code}"));
+        }
+    }
+
+    if !stage_spec.is_file() {
+        return Err(format!("找不到摆包说明文件：{}", stage_spec.display()));
+    }
+    let script = find_stage_script(&[stage_spec, source_dir])
+        .ok_or_else(|| "找不到 scripts\\stack\\New-StackRelease.ps1".to_string())?;
+    let out_dir = source_dir.parent().unwrap_or(source_dir);
+    let ps = if which_pwsh() { "pwsh.exe" } else { "powershell.exe" };
+    on_line(&format!("运行摆包：{} -Spec {} -Stage {} -NoZip -Force", script.display(), stage_spec.display(), source_dir.display()));
+
+    let mut cmd = Command::new(ps);
+    cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(&script)
+        .arg("-Spec")
+        .arg(stage_spec)
+        .arg("-Stage")
+        .arg(source_dir)
+        .arg("-OutDir")
+        .arg(out_dir)
+        .arg("-NoZip")
+        .arg("-Force")
+        .current_dir(script.parent().unwrap_or(workdir))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+    let code = run_captured(cmd, &mut on_line)?;
+    if code != 0 {
+        return Err(format!("摆包脚本退出码 {code}"));
+    }
+    Ok(())
+}
+
+fn which_pwsh() -> bool {
+    std::process::Command::new("pwsh.exe")
+        .arg("-Version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn run_captured(mut cmd: std::process::Command, on_line: &mut impl FnMut(&str)) -> Result<i32, String> {
+    let mut child = cmd.spawn().map_err(|e| format!("启动子进程失败：{e}"))?;
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let mut readers = Vec::new();
+    for (pipe, prefix) in [
+        (child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), ""),
+        (child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>), "（stderr）"),
+    ] {
+        let Some(pipe) = pipe else { continue };
+        let tx = tx.clone();
+        readers.push(std::thread::spawn(move || {
+            let mut reader = BufReader::new(pipe);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let s = String::from_utf8_lossy(&buf);
+                        let line = if s.contains('\u{FFFD}') { crate::winsys::decode_oem(&buf) } else { s.into_owned() };
+                        let trimmed = line.trim_end_matches(['\r', '\n']);
+                        if !trimmed.trim().is_empty() {
+                            let _ = tx.send(format!("{prefix}{trimmed}"));
+                        }
+                    }
+                }
+            }
+        }));
+    }
+    drop(tx);
+    while let Ok(line) = rx.recv() {
+        on_line(&line);
+    }
+    for r in readers {
+        let _ = r.join();
+    }
+    Ok(child.wait().ok().and_then(|s| s.code()).unwrap_or(1))
+}
+
+// ───────────────────────── U6 自动监听状态机 ─────────────────────────
+
+#[derive(Clone, Debug)]
+struct BusyRetry {
+    first_busy: Instant,
+    next_retry: Instant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WatchOutcome {
+    Done,
+    Failed(String),
+}
+
+/// U6 自动监听状态机：盯 `release.json` 30 秒稳定期去抖、记住失败包指纹不重复死推、忙时跳过并在空闲后自动重试。
+#[derive(Debug)]
+pub struct AutoWatchState {
+    last_poll: Option<Instant>,
+    seen_hash: Option<String>,
+    changed_at: Option<Instant>,
+    /// 本轮稳定好的包指纹（`release_json` 的 sha256）。
+    active_pkg: Option<String>,
+    /// 每台服务器对当前（或历史）包的记住结果：`(server_name, pkg_sha) -> WatchOutcome`。
+    remembered: HashMap<(String, String), WatchOutcome>,
+    /// 这一版在某台失败后不再自动推后面的服务器（设计 7.6）。
+    aborted_pkgs: HashSet<String>,
+    /// 忙时跳过的重试窗口：`server_name -> BusyRetry`。
+    busy_retries: HashMap<String, BusyRetry>,
+    /// 稳定期 / 校验失败时限流提示。
+    last_verify_err: Option<String>,
+}
+
+impl Default for AutoWatchState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum WatchTick {
+    Idle,
+    WaitingStability { secs_left: u64 },
+    InvalidSource(String),
+    Ready { pkg_sha: String, source: Source },
+}
+
+impl AutoWatchState {
+    pub fn new() -> Self {
+        Self {
+            last_poll: None,
+            seen_hash: None,
+            changed_at: None,
+            active_pkg: None,
+            remembered: HashMap::new(),
+            aborted_pkgs: HashSet::new(),
+            busy_retries: HashMap::new(),
+            last_verify_err: None,
+        }
+    }
+
+    pub fn poll_source(&mut self, source_dir: &Path, now: Instant) -> WatchTick {
+        if self.last_poll.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(WATCH_POLL_SECS)) {
+            return WatchTick::Idle;
+        }
+        self.last_poll = Some(now);
+        let rel_path = source_dir.join("release.json");
+        let Ok(bytes) = std::fs::read(&rel_path) else {
+            return WatchTick::Idle;
+        };
+        let hash = sha256_hex(&bytes);
+        if self.seen_hash.as_ref() != Some(&hash) {
+            self.seen_hash = Some(hash.clone());
+            self.changed_at = Some(now);
+            self.last_verify_err = None;
+            // 来了一包新的：重置忙时退避状态
+            self.busy_retries.clear();
+            return WatchTick::WaitingStability { secs_left: WATCH_STABLE_SECS };
+        }
+        let Some(since) = self.changed_at else {
+            return WatchTick::Idle;
+        };
+        let elapsed = now.saturating_duration_since(since);
+        let need = Duration::from_secs(WATCH_STABLE_SECS);
+        if elapsed < need {
+            return WatchTick::WaitingStability { secs_left: (need - elapsed).as_secs().max(1) };
+        }
+        let src = match Source::load(source_dir) {
+            Ok(s) => s,
+            Err(e) => {
+                if self.last_verify_err.as_ref() != Some(&e) {
+                    self.last_verify_err = Some(e.clone());
+                    return WatchTick::InvalidSource(e);
+                }
+                return WatchTick::Idle;
+            }
+        };
+        let problems = src.verify();
+        if !problems.is_empty() {
+            let msg = format!("来源包不完整：{}", problems[0]);
+            // 等文件拷齐，继续保持去抖检测
+            self.changed_at = Some(now);
+            if self.last_verify_err.as_ref() != Some(&msg) {
+                self.last_verify_err = Some(msg.clone());
+                return WatchTick::InvalidSource(msg);
+            }
+            return WatchTick::Idle;
+        }
+        self.last_verify_err = None;
+        self.active_pkg = Some(hash.clone());
+        WatchTick::Ready { pkg_sha: hash, source: src }
+    }
+
+    /// 选出对 `pkg_sha` 当前应该尝试自动升级的目标（过滤掉已成功、已失败、整版中止、还在忙时退避窗口内的）。
+    pub fn eligible_targets(&mut self, pkg_sha: &str, candidates: &[Target], now: Instant) -> Vec<Target> {
+        if self.aborted_pkgs.contains(pkg_sha) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for t in candidates {
+            if t.upgrade_key.trim().is_empty() || t.token.trim().is_empty() {
+                continue;
+            }
+            if self.remembered.contains_key(&(t.name.clone(), pkg_sha.to_string())) {
+                continue;
+            }
+            if let Some(br) = self.busy_retries.get(&t.name) {
+                if now.saturating_duration_since(br.first_busy) >= Duration::from_secs(WATCH_BUSY_MAX_SECS) {
+                    self.remembered.insert((t.name.clone(), pkg_sha.to_string()), WatchOutcome::Failed("忙超过 30 分钟，本版跳过".into()));
+                    self.busy_retries.remove(&t.name);
+                    continue;
+                }
+                if now < br.next_retry {
+                    continue;
+                }
+            }
+            out.push(t.clone());
+        }
+        out
+    }
+
+    /// 记下一轮结果：成功/无需更换记为 Done；忙时跳过安排 2 分钟后重试；真实升级失败记住失败包指纹并不再对后续服务器自动推这版。
+    pub fn record_round(&mut self, pkg_sha: &str, summary: &Summary, now: Instant) -> Vec<String> {
+        let mut notes = Vec::new();
+        for r in &summary.results {
+            if r.skipped {
+                let busy_skip = summary
+                    .previews
+                    .iter()
+                    .find(|p| p.target.name == r.name)
+                    .is_some_and(|p| p.inventory.busy.job_id.is_some() || p.blocked.iter().any(|b| b.contains("在忙")))
+                    || r.outcome.contains("在忙")
+                    || r.outcome.contains("busy");
+                if busy_skip {
+                    let entry = self.busy_retries.entry(r.name.clone()).or_insert(BusyRetry {
+                        first_busy: now,
+                        next_retry: now + Duration::from_secs(WATCH_BUSY_RETRY_SECS),
+                    });
+                    entry.next_retry = now + Duration::from_secs(WATCH_BUSY_RETRY_SECS);
+                    if now.saturating_duration_since(entry.first_busy) >= Duration::from_secs(WATCH_BUSY_MAX_SECS) {
+                        self.remembered.insert((r.name.clone(), pkg_sha.to_string()), WatchOutcome::Failed("连续在忙超过 30 分钟".into()));
+                        self.busy_retries.remove(&r.name);
+                        notes.push(format!("{} 超过 30 分钟仍在忙，本版不再自动尝试", r.name));
+                    } else {
+                        notes.push(format!("{} 在忙，2 分钟后再自动试", r.name));
+                    }
+                    continue;
+                }
+                let permanent_block = r.outcome.contains("渠道")
+                    || r.outcome.contains("dirty")
+                    || r.outcome.contains("密钥")
+                    || r.outcome.contains("还旧")
+                    || r.outcome.contains("发布包")
+                    || r.outcome.contains("不支持");
+                if permanent_block {
+                    self.remembered.insert((r.name.clone(), pkg_sha.to_string()), WatchOutcome::Failed(r.outcome.clone()));
+                } else if r.outcome.contains("传不上去") {
+                    // 传输失败（如 hash_mismatch 或网络）：如果是 422 校验不过记住指纹；若是临时断网 2 分钟后再试
+                    if r.outcome.contains("校验不过") {
+                        self.remembered.insert((r.name.clone(), pkg_sha.to_string()), WatchOutcome::Failed(r.outcome.clone()));
+                        self.aborted_pkgs.insert(pkg_sha.to_string());
+                    } else {
+                        let entry = self.busy_retries.entry(r.name.clone()).or_insert(BusyRetry {
+                            first_busy: now,
+                            next_retry: now + Duration::from_secs(WATCH_BUSY_RETRY_SECS),
+                        });
+                        entry.next_retry = now + Duration::from_secs(WATCH_BUSY_RETRY_SECS);
+                    }
+                }
+                continue;
+            }
+            self.busy_retries.remove(&r.name);
+            if r.outcome.is_empty() {
+                self.remembered.insert((r.name.clone(), pkg_sha.to_string()), WatchOutcome::Done);
+                let kind = if r.report.as_ref().is_some_and(|rep| rep.outcome == proto::UpgradeOutcome::NothingToDo) {
+                    "无需更新（已是最新）"
+                } else {
+                    "自动升级成功"
+                };
+                notes.push(format!("{}：{kind}", r.name));
+            } else {
+                self.remembered.insert((r.name.clone(), pkg_sha.to_string()), WatchOutcome::Failed(r.outcome.clone()));
+                self.aborted_pkgs.insert(pkg_sha.to_string());
+                notes.push(format!("{} 自动升级失败（已记下本版不再重复推）：{}", r.name, r.outcome));
+            }
+        }
+        notes
+    }
+
+    #[cfg(test)]
+    pub fn last_outcome(&self, server_name: &str, pkg_sha: &str) -> Option<&WatchOutcome> {
+        self.remembered.get(&(server_name.to_string(), pkg_sha.to_string()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("upgrade-data-{tag}-{}", std::process::id()));
@@ -761,7 +1690,6 @@ mod tests {
         assert_eq!(s.components.len(), 1);
         assert!(s.release_json.bytes > 0);
         assert!(s.verify().is_empty(), "{:?}", s.verify());
-        // 内容按 sha 去重
         let wanted = s.wanted(None);
         assert_eq!(wanted.len(), 3, "两个文件 + release.json");
         let _ = std::fs::remove_dir_all(&dir);
@@ -789,7 +1717,6 @@ mod tests {
 
     #[test]
     fn key_id_matches_the_agent_rule() {
-        // 32 个 0x00 的 sha256 前 4 字节是 66687aad
         assert_eq!(key_id_of(&"0".repeat(64)), "66687aad");
         assert_eq!(key_id_of("nope"), "");
         assert_eq!(key_id_of(&"z".repeat(64)), "");
@@ -800,7 +1727,7 @@ mod tests {
         let k = "0b".repeat(32);
         let a = sign(&k, "job", "n", "h").unwrap();
         assert_eq!(a.len(), 64);
-        assert_eq!(sign(&k, "job", "n", "h").unwrap(), a, "同样输入同样输出");
+        assert_eq!(sign(&k, "job", "n", "h").unwrap(), a);
         assert_ne!(sign(&k, "job", "n2", "h").unwrap(), a);
         assert_ne!(sign(&k, "manifest:s", "n", "h").unwrap(), a);
         assert_ne!(sign(&"0c".repeat(32), "job", "n", "h").unwrap(), a);
@@ -808,12 +1735,64 @@ mod tests {
     }
 
     #[test]
-    fn preview_blocks_on_each_reason() {
+    fn created_at_compares_structured_timestamps() {
+        // UTC 02:00 == +08:00 10:00，晚于 +08:00 09:00
+        assert!(!is_release_older("2026-11-13T02:00:00Z", "2026-11-13T09:00:00+08:00"));
+        assert!(is_release_older("2026-11-13T00:30:00Z", "2026-11-13T09:00:00+08:00"));
+        assert!(is_release_older("2026/11/12 9:37:05", "2026/11/12 10:00:00"));
+    }
+
+    #[test]
+    fn preview_blocks_on_missing_caps_channels_and_dirty() {
+        let dir = temp_dir("preview-caps");
+        write_src(&dir, &[("bin/a.exe", b"abc")]);
+        let mut src = Source::load(&dir).unwrap();
+        src.components[0].dirty = true;
+
+        // 无 upgrade.v1 能力
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).is_err() || h.trim().is_empty() {
+                        break;
+                    }
+                }
+                let body = if idx == 0 {
+                    proto::encode(&proto::AgentInfo {
+                        schema: proto::SCHEMA,
+                        agent_version: "0.0.1".into(),
+                        agent: proto::AGENT_NAME.into(),
+                        caps: vec!["status.long_poll".into()],
+                        ..Default::default()
+                    })
+                } else {
+                    "{}".into()
+                };
+                write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                if idx == 0 {
+                    break;
+                }
+            }
+        });
+        let t = Target { name: "x".into(), host: "127.0.0.1".into(), port, token: "t".into(), upgrade_key: "0".repeat(64), auto_upgrade: false };
+        let p = preview(&t, &src, None);
+        server.join().unwrap();
+        assert!(p.blocked.iter().any(|b| b.contains("upgrade.v1")), "{:?}", p.blocked);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_blocks_on_unreachable() {
         let dir = temp_dir("preview");
         write_src(&dir, &[("bin/a.exe", b"abc")]);
         let src = Source::load(&dir).unwrap();
-
-        // 连不上
         let t = Target { name: "x".into(), host: "127.0.0.1".into(), port: 1, token: "t".into(), upgrade_key: "0".repeat(64), auto_upgrade: false };
         let p = preview(&t, &src, None);
         assert!(!p.can_upgrade());
@@ -822,14 +1801,15 @@ mod tests {
     }
 
     #[test]
-    fn summary_exit_codes() {
+    fn summary_exit_codes_treat_nothing_to_do_as_ok() {
         let mut s = Summary::default();
         assert_eq!(s.exit_code(), 0);
-        s.results.push(Applied { name: "a".into(), outcome: String::new(), report: None, skipped: false });
-        assert_eq!(s.exit_code(), 0, "都成功");
-        s.results.push(Applied { name: "b".into(), outcome: "跳过：前面那台没成".into(), report: None, skipped: true });
+        let noop_report = proto::UpgradeReport { outcome: proto::UpgradeOutcome::NothingToDo, message: "没有要换的文件".into(), ..Default::default() };
+        s.results.push(Applied { name: "a".into(), outcome: String::new(), report: Some(noop_report), skipped: false, agent_note: None });
+        assert_eq!(s.exit_code(), 0, "NothingToDo 视为成功");
+        s.results.push(Applied { name: "b".into(), outcome: "跳过：前面那台没成".into(), report: None, skipped: true, agent_note: None });
         assert_eq!(s.exit_code(), 3, "有跳过但没失败");
-        s.results.push(Applied { name: "c".into(), outcome: "已换回：up 退出码 4".into(), report: None, skipped: false });
+        s.results.push(Applied { name: "c".into(), outcome: "已换回：up 退出码 4".into(), report: None, skipped: false, agent_note: None });
         assert_eq!(s.exit_code(), 1, "有失败");
         assert!(s.any_failed());
         assert!(s.any_skipped());
@@ -838,14 +1818,64 @@ mod tests {
     #[test]
     fn summary_json_is_valid() {
         let mut s = Summary::default();
-        s.results.push(Applied { name: "a".into(), outcome: String::new(), report: None, skipped: false });
-        s.results.push(Applied { name: "b".into(), outcome: "没开升级".into(), report: None, skipped: true });
+        s.results.push(Applied { name: "a".into(), outcome: String::new(), report: None, skipped: false, agent_note: None });
+        s.results.push(Applied { name: "b".into(), outcome: "没开升级".into(), report: None, skipped: true, agent_note: None });
         let text = s.to_json();
         let v: proto::serde_json::Value = proto::serde_json::from_str(&text).unwrap();
         let arr = v.get("servers").unwrap().as_array().unwrap();
         assert_eq!(arr.len(), 2);
         assert_eq!(arr[1].get("skipped").unwrap().as_bool(), Some(true));
         assert!(arr[0].get("report").unwrap().is_null());
+    }
+
+    #[test]
+    fn auto_watch_debounce_blacklist_and_busy_retry() {
+        let dir = temp_dir("autowatch");
+        write_src(&dir, &[("bin/a.exe", b"abc")]);
+        let mut w = AutoWatchState::new();
+        let t0 = Instant::now();
+        assert!(matches!(w.poll_source(&dir, t0), WatchTick::WaitingStability { .. }));
+        assert!(matches!(w.poll_source(&dir, t0 + Duration::from_secs(10)), WatchTick::WaitingStability { .. }));
+        let ready = w.poll_source(&dir, t0 + Duration::from_secs(31));
+        let WatchTick::Ready { pkg_sha, .. } = ready else { panic!("30 秒稳定后应 Ready") };
+
+        let t1 = Target { name: "甲".into(), host: "127.0.0.1".into(), port: 8600, token: "t".into(), upgrade_key: "0".repeat(64), auto_upgrade: true };
+        let t2 = Target { name: "乙".into(), host: "127.0.0.1".into(), port: 8601, token: "t".into(), upgrade_key: "0".repeat(64), auto_upgrade: true };
+        assert_eq!(w.eligible_targets(&pkg_sha, &[t1.clone(), t2.clone()], t0 + Duration::from_secs(31)).len(), 2);
+
+        // 甲在忙（跳过），乙失败 -> 乙记住失败指纹、本版中止；甲记住忙并 2 分钟后重试
+        let sum = Summary {
+            previews: vec![Preview {
+                target: t1.clone(),
+                inventory: proto::UpgradeInventory { busy: proto::UpgradeBusy { job_id: Some(1), ..Default::default() }, ..Default::default() },
+                components: vec![],
+                plan: Default::default(),
+                upload_bytes: 0,
+                needs_stop: false,
+                modified: vec![],
+                effective_agent: None,
+                agent_note: None,
+                blocked: vec!["在忙（有任务在跑）".into()],
+            }],
+            results: vec![
+                Applied { name: "甲".into(), outcome: "在忙（有任务在跑）".into(), report: None, skipped: true, agent_note: None },
+            ],
+        };
+        w.record_round(&pkg_sha, &sum, t0 + Duration::from_secs(32));
+        // 1 分钟内还在忙退避期，不重推
+        assert!(w.eligible_targets(&pkg_sha, &[t1.clone()], t0 + Duration::from_secs(90)).is_empty());
+        // 超过 2 分钟空闲后允许再试
+        assert_eq!(w.eligible_targets(&pkg_sha, &[t1.clone()], t0 + Duration::from_secs(160)).len(), 1);
+
+        // 若某台升级失败，记住指纹不再死推
+        let fail_sum = Summary {
+            previews: vec![],
+            results: vec![Applied { name: "乙".into(), outcome: "已换回：up 退出码 4".into(), report: None, skipped: false, agent_note: None }],
+        };
+        w.record_round(&pkg_sha, &fail_sum, t0 + Duration::from_secs(165));
+        assert!(matches!(w.last_outcome("乙", &pkg_sha), Some(WatchOutcome::Failed(_))));
+        assert!(w.eligible_targets(&pkg_sha, &[t1, t2], t0 + Duration::from_secs(300)).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

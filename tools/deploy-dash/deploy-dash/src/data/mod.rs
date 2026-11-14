@@ -7,8 +7,57 @@ pub mod stack;
 /// 自动升级的数据层（设计 7.2）：预览、传、逐台应用。和 `remote` 一样只在 `remote` 特性下编。
 #[cfg(feature = "remote")] pub mod upgrade;
 
+use std::borrow::Cow;
+use std::time::{Duration, SystemTime};
+
 use crate::events::UiEvent;
 use crate::model::{ProjectForm, Svc};
+
+/// ISO 8601 带时区（`2026-11-12T19:20:03+08:00`、`…03.120Z`）→ `SystemTime`，认不出是 None。
+pub fn parse_iso(s: &str) -> Option<SystemTime> {
+    let s = s.trim();
+    let b = s.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let num = |from: usize, to: usize| s.get(from..to)?.parse::<i64>().ok();
+    let (y, mo, d, h, mi, se) = (num(0, 4)?, num(5, 7)?, num(8, 10)?, num(11, 13)?, num(14, 16)?, num(17, 19)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 60 {
+        return None;
+    }
+    let mut i = 19;
+    let mut nanos = 0u32;
+    if b.get(i) == Some(&b'.') {
+        let start = i + 1;
+        i = start;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        let digits: String = s[start..i].chars().take(9).collect();
+        nanos = format!("{digits:0<9}").parse().ok()?;
+    }
+    let tz = &s[i..];
+    let offset = match tz {
+        "Z" | "z" => 0,
+        _ if tz.len() == 6 && (tz.starts_with('+') || tz.starts_with('-')) && tz.as_bytes()[3] == b':' => {
+            let v = tz.get(1..3)?.parse::<i64>().ok()? * 3600 + tz.get(4..6)?.parse::<i64>().ok()? * 60;
+            if tz.starts_with('-') { -v } else { v }
+        }
+        _ => return None,
+    };
+    let secs = days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + se - offset;
+    u64::try_from(secs).ok().map(|v| std::time::UNIX_EPOCH + Duration::new(v, nanos))
+}
+
+/// 公历日期 → 1970-01-01 起的天数（Howard Hinnant 的算法）。
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
 
 pub trait StackDriver: Send {
     /// 起后台线程，按节奏推事件：快照、指标、后端任务、日志、任务进度。
@@ -18,10 +67,14 @@ pub trait StackDriver: Send {
     /// 面板退出时调用。`keep_services` 为真时服务留着（DESIGN-REVIEW 乙15 的缺省）。
     fn shutdown(&mut self, keep_services: bool);
     /// 显示在顶栏和状态栏的数据来源说明，例如「模拟数据」。
-    fn source_label(&self) -> &'static str;
+    fn source_label(&self) -> Cow<'static, str>;
     /// 真实服务（stack）还是模拟数据。界面据此藏起只有模拟才有的菜单项。
     fn is_real(&self) -> bool {
         false
+    }
+    /// 是否开放单服务停止/重启控制。
+    fn can_stop_single_service(&self) -> bool {
+        true
     }
 }
 
