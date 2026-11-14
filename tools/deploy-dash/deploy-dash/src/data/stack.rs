@@ -506,6 +506,8 @@ struct PollSync {
     backend_ok: bool,
     paused: Option<bool>,
     caught_up: bool,
+    /// 最近一次健康接口里的房间参照。后端不在时清空，门禁不拿过期的「未通过」挡人。
+    room: crate::json::RoomSnap,
 }
 
 impl SharedPollState {
@@ -534,6 +536,7 @@ impl SharedPollState {
                 backend_ok: false,
                 paused: None,
                 caught_up: false,
+                room: crate::json::RoomSnap::default(),
             }),
         }
     }
@@ -566,8 +569,6 @@ struct Worker {
     backend_ok: bool,
     paused: Option<bool>,
     caught_up: bool,
-    /// 最近一次健康接口里的房间参照。后端不在时清空，门禁不拿过期的「未通过」挡人。
-    room: crate::json::RoomSnap,
     /// 盘上有没有 `pause_mark_path` 那个记号（本线程最后一次写 / 删的结果）。
     pause_mark: bool,
 }
@@ -593,13 +594,16 @@ impl Worker {
             backend_ok: false,
             paused: None,
             caught_up: false,
-            room: crate::json::RoomSnap::default(),
             pause_mark: false,
         }
     }
 
     fn wake_poll(&self) {
         let _ = self.shared.poll_wake.send(());
+    }
+
+    fn room(&self) -> crate::json::RoomSnap {
+        self.shared.inner.lock().unwrap_or_else(|e| e.into_inner()).room.clone()
     }
 
     /// 上一个驱动留下了「等着暂停」：接着等后端写上库版本记录再暂停（`PollStatus` 到时做）。
@@ -929,7 +933,7 @@ try {{
             self.notice(NoticeKind::Warning, "生成模型", "后端没在跑，先一键启动。");
             return;
         }
-        if let Some(msg) = self.room.init_block(allow_degraded_rooms) {
+        if let Some(msg) = self.room().init_block(allow_degraded_rooms) {
             self.fail_job(JobKind::Init, msg);
             return;
         }
@@ -980,7 +984,7 @@ try {{
             self.notice(NoticeKind::Warning, "另一个任务在跑", "等它结束再重新初始化房间模型。");
             return;
         }
-        if let Err(e) = self.ours_on_port(Svc::Backend) {
+        if let Err(e) = ours_on_port(&self.root, &self.cfg, Svc::Backend) {
             self.fail_job(JobKind::RebuildRooms, &format!("{e:#}"));
             return;
         }
@@ -992,8 +996,8 @@ try {{
         match posted {
             Ok(r) if r.ok() => {
                 self.job_line("已请求重新初始化房间模型（POST /api/v1/rooms/rebuild）");
-                let before_gen = self.room.generation.clone();
-                self.job = Some(Job { id, kind: JobKind::RebuildRooms, started: Instant::now(), lines: Vec::new(), log: None, repause_after: false, fresh: false, dbs: Vec::new(), census_noted: false });
+                let before_gen = self.room().generation;
+                self.job = Some(Job { id, kind: JobKind::RebuildRooms, started: Instant::now(), lines: Vec::new(), log: None, repause_after: false, fresh: false, dbs: Vec::new() });
                 self.spawn_room_watch(id, port, before_gen);
             }
             Ok(r) => {
@@ -1253,7 +1257,7 @@ try {{
             let message = if last.is_empty() { if code == 0 { "房间模型初始化结束".into() } else { "房间模型初始化失败".into() } } else { last };
             self.job_line(format!("重新初始化房间模型结束：退出码 {code}，用时 {secs:.1} 秒"));
             self.send(UiEvent::JobFinished { id, kind: job.kind, exit_code: code, message });
-            self.poll();
+            self.wake_poll();
             return;
         }
         self.job_line(format!("stack {} 结束：退出码 {code}，用时 {secs:.1} 秒", job.kind.label()));
@@ -1629,7 +1633,6 @@ impl Poller {
             }
         }
         let room = backend_json.as_ref().map(crate::json::RoomSnap::from_health).unwrap_or_default();
-        self.room = if backend_up { room.clone() } else { crate::json::RoomSnap::default() };
         let backend = backend_json.as_ref().filter(|_| backend_up).map(|j| {
             let mut health = BackendHealth {
                 status: if quiet { "ok".into() } else { j.get("status").text() },
@@ -1653,6 +1656,7 @@ impl Poller {
             s.backend_ok = backend_up;
             s.paused = paused;
             s.caught_up = self.caught_up;
+            s.room = if backend_up { room } else { crate::json::RoomSnap::default() };
         }
         let _ = self.cmd_tx.send(Msg::PollStatus { backend_ok: backend_up, paused, caught_up: self.caught_up });
 
