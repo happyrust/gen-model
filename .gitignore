@@ -125,6 +125,8 @@ __pycache__/
 #   - increment-test 里已策展的那组记录（新截图默认不入库）
 /output/*
 !/output/*.py
+# 下划线开头的是一次性商务/探针脚本。上一条把 output 里的 py 都放行了，这里再收回。
+/output/_*.py
 !/output/noun_layout.json
 !/output/increment-test/
 /output/increment-test/*
@@ -153,3 +155,23 @@ __pycache__/
 /shot.png
 # run_ams_gui.bat 每次启动都重写这份 stderr 抓取，上面那条 `*.log` 盖不住 `.log.err`
 /scripts/e3d/*.log.err
+
+# 架构评审生成物：archify 每次重跑都会盖掉，不反映仓库状态
+/.archify/
+# 一次性架构评审 HTML，看完即弃
+/architect-opt/
+
+# 本机运维草稿与健康快照，不入库
+/.ops-check.js
+/.v0-health.json
+
+# 内含本机库口令，禁止入库
+/scripts/snapshot-surql-before.ps1
+
+# 尚未跟踪的规划目录和门禁产物。已跟踪的 .planning/**/.gate-result.json
+# （例如 2026-08-31 那组）不能用同一条通用规则忽略，否则会算进
+# 「已跟踪却被忽略」；这四条只盖住目前多出来的未跟踪路径。
+/.planning/2026-10-15-room-startup-alignment-check/
+/.planning/2026-10-27-incremental-audit-next-steps/
+/.planning/2026-10-28-storage-version-closure/
+/.planning/2026-11-08-projection-store-root-only/.gate-result.json
