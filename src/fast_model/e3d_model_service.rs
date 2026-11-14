@@ -2172,10 +2172,18 @@ impl E3dModelService {
     /// not stop a never-parsed project from generating.
     pub async fn from_current() -> anyhow::Result<Self> {
         let option = aios_core::get_db_option();
-        let (pins, locator, project_files, mdb_dbnums) = current_mdb_source_inventory()?;
+        let (pins, locator, project_files, mdb_dbnums, uda, schema) =
+            tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                let (pins, locator, project_files, mdb_dbnums) = current_mdb_source_inventory()?;
+                let uda = current_uda_catalog();
+                let schema = DirectSchema::open_from_env()?;
+                Ok((pins, locator, project_files, mdb_dbnums, uda, schema))
+            })
+            .await
+            .context("E3dModelService::from_current blocking task failed")??;
         Ok(Self {
-            uda: current_uda_catalog(),
-            schema: DirectSchema::open_from_env()?,
+            uda,
+            schema,
             // CATA identity stays with the project-aware locator (see `build_set`
             // and `model_target`); the pins carry the design-side files only, as
             // the watermark pins did before.
@@ -2201,28 +2209,43 @@ impl E3dModelService {
         Self::from_frozen_sources(std::slice::from_ref(source), false).await
     }
 
-    /// Initialization pins the entire resolver inventory before the manifest
-    /// becomes active. A dependency can never fall back to a later session.
-    pub async fn from_initialization_sources(
+    fn apply_frozen_source_pin(
+        service: &mut Self,
         source: &crate::data_interface::frozen_source::FrozenSource,
+    ) -> anyhow::Result<()> {
+        let pin = service
+            .pins
+            .iter_mut()
+            .find(|pin| pin.dbnum == source.dbnum())
+            .with_context(|| format!("current MDB has no DESI dbnum {}", source.dbnum()))?;
+        anyhow::ensure!(
+            pin.db_type.eq_ignore_ascii_case(source.db_type()),
+            "frozen source type {} differs from MDB pin {}",
+            source.db_type(),
+            pin.db_type
+        );
+        pin.file = source.path().to_path_buf();
+        pin.sesno = Some(source.target_sesno());
+        Ok(())
+    }
+
+    fn apply_initialization_dependencies(
+        mut service: Self,
+        source: &crate::data_interface::frozen_source::FrozenSource,
+        source_token: &str,
         dependencies: &[String],
+        verified_map: &HashMap<String, (crate::data_interface::frozen_source::FrozenSource, String)>,
     ) -> anyhow::Result<Self> {
-        use crate::data_interface::frozen_source::FrozenSource;
-        let mut service = Self::from_frozen_source(source).await?;
         let mut files = HashMap::new();
-        let mut tokens = vec![source.commit_token_json()?];
+        let mut tokens = vec![source_token.to_string()];
         let target_dbnum = source.dbnum() as u32;
         for token in dependencies.iter().chain(tokens.clone().iter()) {
-            let frozen = FrozenSource::from_commit_token_json(token)?.reopen_verified()?;
-            // 摘要故意记 sha256(commit_token_json) 而不是现场身份（2026-10-24 起是冻结锚 `model_file_identity`，
-            // 此前是 `model_file_identity_digest` 路径 + 长度 + 修改时间 + 会话）：token 里全是冻结那一刻的值，同一份 token 之后重开、文件被 SAVEWORK
-            // 追加过也算得出同一个数（`initialization_target_tests::initialization_target_survives_append_…`），
-            // `room_resident` 的 room-input-cache 就靠它让没变的文件只付重开校验的钱。它与
-            // `room_read_through::target_current` 现场重算的公式对不上没关系：初始化的回执不进投影
-            // （ADR-077 D5），`target_current` 只会看到按需 / 批次那条路写的、按现场公式记的回执。
+            let (frozen, token_digest) = verified_map
+                .get(token)
+                .with_context(|| "verified initialization dependency missing")?;
             service.frozen_file_digests.insert(
                 (frozen.dbnum() as u32, frozen.target_sesno()),
-                hex::encode(Sha256::digest(frozen.commit_token_json()?.as_bytes())),
+                token_digest.clone(),
             );
             let project = service
                 .locator
@@ -2259,6 +2282,57 @@ impl E3dModelService {
         Ok(service)
     }
 
+    /// Initialization pins the entire resolver inventory before the manifest
+    /// becomes active. A dependency can never fall back to a later session.
+    pub async fn from_initialization_sources(
+        source: &crate::data_interface::frozen_source::FrozenSource,
+        dependencies: &[String],
+    ) -> anyhow::Result<Self> {
+        use crate::data_interface::frozen_source::FrozenSource;
+        let source_token = source.commit_token_json()?;
+        let mut unique_tokens = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for token in dependencies.iter().chain(std::iter::once(&source_token)) {
+            if seen.insert(token.clone()) {
+                unique_tokens.push(token.clone());
+            }
+        }
+        let verify_tasks = unique_tokens.into_iter().map(|token| {
+            crate::data_interface::increment_manager::remote_io(move || {
+                let frozen = FrozenSource::from_commit_token_json(&token)?.reopen_verified()?;
+                // 摘要故意记 sha256(commit_token_json) 而不是现场身份（2026-10-24 起是冻结锚 `model_file_identity`，
+                // 此前是 `model_file_identity_digest` 路径 + 长度 + 修改时间 + 会话）：token 里全是冻结那一刻的值，同一份 token 之后重开、文件被 SAVEWORK
+                // 追加过也算得出同一个数（`initialization_target_tests::initialization_target_survives_append_…`），
+                // `room_resident` 的 room-input-cache 就靠它让没变的文件只付重开校验的钱。它与
+                // `room_read_through::target_current` 现场重算的公式对不上没关系：初始化的回执不进投影
+                // （ADR-077 D5），`target_current` 只会看到按需 / 批次那条路写的、按现场公式记的回执。
+                let digest = hex::encode(Sha256::digest(frozen.commit_token_json()?.as_bytes()));
+                Ok::<_, anyhow::Error>((token, frozen, digest))
+            })
+        });
+        let (verified_list, mut service) = futures::future::try_join(
+            futures::future::try_join_all(verify_tasks),
+            Self::from_current(),
+        )
+        .await?;
+        let verified_map: HashMap<String, (FrozenSource, String)> = verified_list
+            .into_iter()
+            .map(|(token, frozen, digest)| (token, (frozen, digest)))
+            .collect();
+        let verified_source = verified_map
+            .get(&source_token)
+            .map(|(frozen, _)| frozen.clone())
+            .context("verified initialization source missing")?;
+        Self::apply_frozen_source_pin(&mut service, &verified_source)?;
+        Self::apply_initialization_dependencies(
+            service,
+            &verified_source,
+            &source_token,
+            dependencies,
+            &verified_map,
+        )
+    }
+
     pub fn initialization_target_hash(&self, dbnum: u32, session: u32) -> anyhow::Result<String> {
         let target = self.model_target(dbnum, session, &self.dependency_sessions)?;
         Ok(hex::encode(Sha256::digest(serde_json::to_vec(&Some(
@@ -2274,36 +2348,31 @@ impl E3dModelService {
         sources: &[crate::data_interface::frozen_source::FrozenSource],
         published_only: bool,
     ) -> anyhow::Result<Self> {
-        let sources = sources
-            .iter()
-            .map(|source| source.reopen_verified())
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let mut service = Self::from_current().await?;
+        let reopen_tasks = sources.iter().cloned().map(|source| {
+            crate::data_interface::increment_manager::remote_io(move || {
+                let verified = source.reopen_verified()?;
+                let token = verified.commit_token_json()?;
+                Ok::<_, anyhow::Error>((verified, token))
+            })
+        });
+        let (verified_pairs, mut service) = futures::future::try_join(
+            futures::future::try_join_all(reopen_tasks),
+            Self::from_current(),
+        )
+        .await?;
         if published_only {
-            let published = sources
+            let published = verified_pairs
                 .iter()
-                .map(|source| source.dbnum())
+                .map(|(source, _)| source.dbnum())
                 .collect::<std::collections::HashSet<_>>();
             service.pins.retain(|pin| {
                 !pin.db_type.eq_ignore_ascii_case("DESI") || published.contains(&pin.dbnum)
             });
         }
-        let mut tokens = Vec::with_capacity(sources.len());
-        for source in &sources {
-            let pin = service
-                .pins
-                .iter_mut()
-                .find(|pin| pin.dbnum == source.dbnum())
-                .with_context(|| format!("current MDB has no DESI dbnum {}", source.dbnum()))?;
-            anyhow::ensure!(
-                pin.db_type.eq_ignore_ascii_case(source.db_type()),
-                "frozen source type {} differs from MDB pin {}",
-                source.db_type(),
-                pin.db_type
-            );
-            pin.file = source.path().to_path_buf();
-            pin.sesno = Some(source.target_sesno());
-            tokens.push(source.commit_token_json()?);
+        let mut tokens = Vec::with_capacity(verified_pairs.len());
+        for (source, token) in &verified_pairs {
+            Self::apply_frozen_source_pin(&mut service, source)?;
+            tokens.push(token.clone());
         }
         tokens.sort_unstable();
         service.generation_identity =
@@ -3778,26 +3847,339 @@ impl E3dModelService {
             None => set,
         };
         let set = Arc::new(set);
-        for pin in &self.pins {
-            // CATA identity belongs to the project-aware locator.  Preloading a
-            // watermark path here can shadow the resolver with a same-dbnum file
-            // from another project (for example APS7600 vs ZDJ7600).
-            if pin.db_type.eq_ignore_ascii_case("CATA") {
-                continue;
-            }
-            let sesno = if pin.dbnum == target_dbnum as i32 {
-                target_sesno
-            } else {
-                pin.sesno
-            };
-            set.add_db(DbFilePin {
-                file: pin.file.clone(),
-                template: template_file_for(self.schema.template_dir(), &pin.db_type)?,
-                db_type: Some(pin.db_type.clone()),
-                sesno,
-            })?;
-        }
+        // 先把 ~28 个成员 pin 解析成 `DbFilePin`（纯内存），再并发 `add_db`：
+        // `OpenDb::open` 的远端开库是大头且不碰共享态，`dbs` 写锁只罩住登记那一下。
+        // MDB 成员 dbnum 唯一，并发登记不存在「同号后写覆盖」的顺序问题。
+        // CATA identity belongs to the project-aware locator.  Preloading a
+        // watermark path here can shadow the resolver with a same-dbnum file
+        // from another project (for example APS7600 vs ZDJ7600).
+        let pins_to_open = self
+            .pins
+            .iter()
+            .filter(|pin| !pin.db_type.eq_ignore_ascii_case("CATA"))
+            .map(|pin| {
+                let sesno = if pin.dbnum == target_dbnum as i32 {
+                    target_sesno
+                } else {
+                    pin.sesno
+                };
+                anyhow::Ok(DbFilePin {
+                    file: pin.file.clone(),
+                    template: template_file_for(self.schema.template_dir(), &pin.db_type)?,
+                    db_type: Some(pin.db_type.clone()),
+                    sesno,
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        use rayon::prelude::*;
+        pins_to_open
+            .into_par_iter()
+            .map(|pin| set.add_db(pin))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(set)
+    }
+
+    /// Build one shared `DbSet` containing every pinned DESI database for
+    /// `room_topology::load_room_groups_from_files` so cache-missed files open
+    /// the DESI inputs once instead of reopening every MDB file per DESI.
+    pub(crate) fn build_topology_set(&self) -> anyhow::Result<Arc<DbSet>> {
+        let set = DbSet::with_attlib_file_and_resolver(
+            self.schema.template_dir().join("attlib.dat"),
+            Box::new(E3dDbResolver {
+                locator: self.locator.clone(),
+                project_files: self.project_files.clone(),
+                mdb_dbnums: self.mdb_dbnums.clone(),
+                target_dbnum: 0,
+                preferred_project: None,
+                template_dir: self.schema.template_dir().to_path_buf(),
+                sessions: self.dependency_sessions.clone(),
+            }),
+        )?;
+        let set = if crate::options::model_element_cache() {
+            set.with_element_cache_limit(crate::options::model_element_cache_max_entries())
+        } else {
+            set
+        };
+        let set = Arc::new(set);
+        let pins_to_open = self
+            .pins
+            .iter()
+            .filter(|pin| pin.db_type.eq_ignore_ascii_case("DESI"))
+            .map(|pin| {
+                anyhow::Ok(DbFilePin {
+                    file: pin.file.clone(),
+                    template: template_file_for(self.schema.template_dir(), &pin.db_type)?,
+                    db_type: Some(pin.db_type.clone()),
+                    sesno: pin.sesno,
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        use rayon::prelude::*;
+        shadowed_header_pool().install(|| {
+            pins_to_open
+                .into_par_iter()
+                .map(|pin| set.add_db(pin))
+                .collect::<Result<Vec<_>, _>>()
+        })?;
+        Ok(set)
+    }
+}
+
+/// Lightweight hash planner for `room_resident::preload_panel_projection`:
+/// computes the exact same SHA-256 hash as
+/// [`E3dModelService::initialization_target_hash`] from frozen tokens and
+/// `DICT` identities without constructing `E3dModelService` or opening
+/// unrelated MDB files when `room-input-cache` hits.
+pub(crate) struct InitializationTargetPlanner {
+    base_pins: Vec<DbPin>,
+    base_locator: InMemoryCataLocator,
+    template_attlib_digest: String,
+    generator_fingerprint: String,
+    tessellation_profile: String,
+    cata_targets: BTreeMap<u32, ModelFileTarget>,
+    dict_targets: BTreeMap<u32, ModelFileTarget>,
+}
+
+impl InitializationTargetPlanner {
+    pub(crate) fn prepare(
+        model_target_tokens: &[String],
+        dict_identities: &HashMap<u32, String>,
+    ) -> anyhow::Result<Self> {
+        let option = aios_core::get_db_option();
+        let (pins, files, _, _, _) = build_base_mdb_sources_from_membership(option)?;
+        let base_pins: Vec<DbPin> = pins
+            .into_iter()
+            .filter(|pin| !pin.db_type.eq_ignore_ascii_case("CATA"))
+            .collect();
+        let base_locator = InMemoryCataLocator::from_parts(HashMap::new(), files);
+        let schema = DirectSchema::open_from_env()?;
+        Self::from_parts(
+            base_pins,
+            base_locator,
+            schema.template_dir(),
+            model_target_tokens,
+            dict_identities,
+        )
+    }
+
+    pub(crate) fn from_parts(
+        mut base_pins: Vec<DbPin>,
+        base_locator: InMemoryCataLocator,
+        template_dir: &Path,
+        model_target_tokens: &[String],
+        dict_identities: &HashMap<u32, String>,
+    ) -> anyhow::Result<Self> {
+        use crate::data_interface::frozen_source::FrozenSource;
+        let template_attlib_digest =
+            model_file_identity_digest(&template_dir.join("attlib.dat"), 0)?;
+        let generator_fingerprint =
+            crate::fast_model::generator_identity::generator_fingerprint().to_string();
+        let tessellation_profile = "e3d-default-v1".to_string();
+        let mut cata_targets = BTreeMap::new();
+        let mut zero_session_digests = HashMap::new();
+        for token in model_target_tokens {
+            let frozen = FrozenSource::from_commit_token_json(token)?;
+            let dbnum = frozen.dbnum() as u32;
+            let sesno = frozen.target_sesno();
+            let _ = base_locator
+                .file_of(dbnum)
+                .context("frozen dependency is no longer in MDB")?;
+            let token_digest = hex::encode(Sha256::digest(token.as_bytes()));
+            if sesno == 0 {
+                zero_session_digests.insert(dbnum, token_digest.clone());
+            }
+            if frozen.db_type().eq_ignore_ascii_case("CATA") {
+                cata_targets.insert(
+                    dbnum,
+                    ModelFileTarget {
+                        dbnum,
+                        db_type: frozen.db_type().to_string(),
+                        file: plain_file_path(frozen.path()),
+                        session: sesno,
+                        digest: token_digest,
+                    },
+                );
+            }
+            if let Some(pin) = base_pins.iter_mut().find(|p| p.dbnum == frozen.dbnum()) {
+                pin.file = frozen.path().to_path_buf();
+                pin.sesno = Some(sesno);
+            }
+        }
+        let mut dict_targets = BTreeMap::new();
+        for pin in base_pins
+            .iter()
+            .filter(|pin| pin.db_type.eq_ignore_ascii_case("DICT"))
+        {
+            let dbnum = pin.dbnum as u32;
+            let digest = if let Some(digest) = zero_session_digests.get(&dbnum) {
+                digest.clone()
+            } else if let Some(digest) = dict_identities.get(&dbnum) {
+                digest.clone()
+            } else {
+                crate::data_interface::frozen_source::model_file_identity(&pin.file, None)?
+            };
+            dict_targets.insert(
+                dbnum,
+                ModelFileTarget {
+                    dbnum,
+                    db_type: pin.db_type.clone(),
+                    file: plain_file_path(&pin.file),
+                    session: 0,
+                    digest,
+                },
+            );
+        }
+        Ok(Self {
+            base_pins,
+            base_locator,
+            template_attlib_digest,
+            generator_fingerprint,
+            tessellation_profile,
+            cata_targets,
+            dict_targets,
+        })
+    }
+
+    pub(crate) fn target_hash(
+        &self,
+        source: &crate::data_interface::frozen_source::FrozenSource,
+        source_token: &str,
+    ) -> anyhow::Result<String> {
+        let dbnum = source.dbnum() as u32;
+        let design_pin = self
+            .base_pins
+            .iter()
+            .find(|pin| pin.dbnum == source.dbnum())
+            .with_context(|| format!("current MDB has no source file for dbnum {dbnum}"))?;
+        anyhow::ensure!(
+            design_pin.db_type.eq_ignore_ascii_case(source.db_type()),
+            "frozen source type {} differs from MDB pin {}",
+            source.db_type(),
+            design_pin.db_type
+        );
+        let (project, _) = self
+            .base_locator
+            .file_of(dbnum)
+            .context("frozen dependency is no longer in MDB")?;
+        let design = ModelFileTarget {
+            dbnum,
+            db_type: design_pin.db_type.clone(),
+            file: plain_file_path(source.path()),
+            session: source.target_sesno(),
+            digest: hex::encode(Sha256::digest(source_token.as_bytes())),
+        };
+        let mut catalogue = self.cata_targets.clone();
+        for (dbnum, target) in &self.dict_targets {
+            catalogue.insert(*dbnum, target.clone());
+        }
+        let target = ModelTarget {
+            project,
+            design,
+            catalogue: catalogue.into_values().collect(),
+            template_attlib_digest: self.template_attlib_digest.clone(),
+            generator_fingerprint: self.generator_fingerprint.clone(),
+            tessellation_profile: self.tessellation_profile.clone(),
+        };
+        Ok(hex::encode(Sha256::digest(serde_json::to_vec(&Some(
+            target,
+        ))?)))
+    }
+}
+
+/// Shared round-level verified initialization inventory: verifies shared
+/// dependencies (`CATA`/`DICT`/non-DESI) once concurrently and lets each
+/// missing-cache room file construct an [`E3dModelService`] without reopening
+/// all dependencies per file.
+pub(crate) struct VerifiedInitializationInventory {
+    uda: Option<Arc<e3d_io::uda_catalog::UdaCatalog>>,
+    base_pins: Vec<DbPin>,
+    base_locator: InMemoryCataLocator,
+    mdb_dbnums: MdbMemberDbnums,
+    mesh_dir: PathBuf,
+    dependencies: Vec<String>,
+    verified_deps: HashMap<String, (crate::data_interface::frozen_source::FrozenSource, String)>,
+}
+
+impl VerifiedInitializationInventory {
+    pub(crate) async fn prepare(dependencies: &[String]) -> anyhow::Result<Self> {
+        use crate::data_interface::frozen_source::FrozenSource;
+        let mut unique_tokens = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for token in dependencies {
+            if seen.insert(token.clone()) {
+                unique_tokens.push(token.clone());
+            }
+        }
+        let verify_tasks = unique_tokens.into_iter().map(|token| {
+            crate::data_interface::increment_manager::remote_io(move || {
+                let frozen = FrozenSource::from_commit_token_json(&token)?.reopen_verified()?;
+                let digest = hex::encode(Sha256::digest(frozen.commit_token_json()?.as_bytes()));
+                Ok::<_, anyhow::Error>((token, frozen, digest))
+            })
+        });
+        let (verified_list, base_service) = futures::future::try_join(
+            futures::future::try_join_all(verify_tasks),
+            E3dModelService::from_current(),
+        )
+        .await?;
+        let verified_deps = verified_list
+            .into_iter()
+            .map(|(token, frozen, digest)| (token, (frozen, digest)))
+            .collect();
+        Ok(Self {
+            uda: base_service.uda,
+            base_pins: base_service.pins,
+            base_locator: base_service.locator,
+            mdb_dbnums: base_service.mdb_dbnums,
+            mesh_dir: base_service.mesh_dir,
+            dependencies: dependencies.to_vec(),
+            verified_deps,
+        })
+    }
+
+    pub(crate) async fn service_for_source(
+        &self,
+        source: &crate::data_interface::frozen_source::FrozenSource,
+    ) -> anyhow::Result<E3dModelService> {
+        let source_token = source.commit_token_json()?;
+        let verified_source = match self.verified_deps.get(&source_token) {
+            Some((verified, _)) => verified.clone(),
+            None => {
+                let owned = source.clone();
+                crate::data_interface::increment_manager::remote_io(move || owned.reopen_verified())
+                    .await?
+            }
+        };
+        let schema = tokio::task::spawn_blocking(DirectSchema::open_from_env)
+            .await
+            .context("DirectSchema::open_from_env task failed")??;
+        let mut service = E3dModelService {
+            schema,
+            pins: self.base_pins.clone(),
+            locator: self.base_locator.clone(),
+            project_files: Arc::new(HashMap::new()),
+            mdb_dbnums: self.mdb_dbnums.clone(),
+            dependency_sessions: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            mesh_dir: self.mesh_dir.clone(),
+            generation_identity: None,
+            frozen_file_digests: BTreeMap::new(),
+            uda: self.uda.clone(),
+        };
+        E3dModelService::apply_frozen_source_pin(&mut service, &verified_source)?;
+        let mut verified_map = self.verified_deps.clone();
+        verified_map
+            .entry(source_token.clone())
+            .or_insert_with(|| {
+                let digest = hex::encode(Sha256::digest(source_token.as_bytes()));
+                (verified_source.clone(), digest)
+            });
+        E3dModelService::apply_initialization_dependencies(
+            service,
+            &verified_source,
+            &source_token,
+            &self.dependencies,
+            &verified_map,
+        )
     }
 }
 
@@ -3857,13 +4239,80 @@ fn mdb_member_dbnums(
     })
 }
 
-fn current_mdb_source_inventory() -> anyhow::Result<(
+static SHADOWED_HEADER_CACHE: once_cell::sync::Lazy<
+    dashmap::DashMap<
+        PathBuf,
+        (
+            u64,
+            Option<std::time::SystemTime>,
+            Option<crate::data_interface::db_file_header::DbFileHeader>,
+        ),
+    >,
+> = once_cell::sync::Lazy::new(dashmap::DashMap::new);
+
+fn shadowed_header_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::env::var("AIOS_REMOTE_IO_PERMITS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(16)
+            .clamp(1, 32);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|index| format!("shadowed-hdr-{index}"))
+            .build()
+            .expect("build shadowed header thread pool")
+    })
+}
+
+fn read_shadowed_header_cached_with_hit(
+    shadowed: &Path,
+) -> (
+    Option<crate::data_interface::db_file_header::DbFileHeader>,
+    bool,
+) {
+    let Ok(meta) = std::fs::metadata(shadowed) else {
+        SHADOWED_HEADER_CACHE.remove(shadowed);
+        return (None, false);
+    };
+    let len = meta.len();
+    let modified = meta.modified().ok();
+    if let Some(hit) = SHADOWED_HEADER_CACHE.get(shadowed)
+        && hit.0 == len
+        && hit.1 == modified
+    {
+        return (hit.2.clone(), true);
+    }
+    let header = crate::data_interface::db_file_header::DbFileHeader::read(shadowed).ok();
+    SHADOWED_HEADER_CACHE.insert(shadowed.to_path_buf(), (len, modified, header.clone()));
+    (header, false)
+}
+
+fn read_shadowed_headers_parallel(
+    paths: &[PathBuf],
+) -> HashMap<PathBuf, Option<crate::data_interface::db_file_header::DbFileHeader>> {
+    if paths.is_empty() {
+        return HashMap::new();
+    }
+    use rayon::prelude::*;
+    shadowed_header_pool().install(|| {
+        paths
+            .par_iter()
+            .map(|path| (path.clone(), read_shadowed_header_cached_with_hit(path).0))
+            .collect()
+    })
+}
+
+fn build_base_mdb_sources_from_membership(
+    option: &aios_core::options::DbOption,
+) -> anyhow::Result<(
     Vec<DbPin>,
-    InMemoryCataLocator,
-    ProjectDbFiles,
+    HashMap<u32, (String, String, PathBuf)>,
+    HashMap<(String, u32), ProjectDbFile>,
     MdbMemberDbnums,
+    Arc<mdb_membership::MdbMembership>,
 )> {
-    let option = aios_core::get_db_option();
     let project = option.project_name.clone();
     let mdb = option.mdb_name.clone();
     let membership = mdb_membership::get(&project, &mdb)
@@ -3879,11 +4328,6 @@ fn current_mdb_source_inventory() -> anyhow::Result<(
              模型生成里引用到解析不出的库照旧一律报错"
         );
     }
-    // 与上面成员清单的 `get()` 同一口径：拿最近一次权威解析（startup / SYST 刷新 /
-    // 重挂 / 兜底都会刷新 `latest` 缓存）的监控目录计划。这里不是重做时刻，
-    // `plan_watch_dirs` 会把搜索根真扫一遍——探针路径上每任务一次的远程 IO。
-    let watch_dirs = crate::data_interface::mdb_closure::latest_for(option).watch_dir_plan();
-    crate::data_interface::project_paths::record_watch_dir_owners(&watch_dirs);
     let mut files = HashMap::new();
     let mut project_files = HashMap::new();
     let mut pins = Vec::new();
@@ -3903,27 +4347,6 @@ fn current_mdb_source_inventory() -> anyhow::Result<(
                 project: source_project.clone(),
                 path: path.clone(),
             });
-        for shadowed in &item.shadowed {
-            let Ok(header) = crate::data_interface::db_file_header::DbFileHeader::read(shadowed)
-            else {
-                continue;
-            };
-            if header.dbnum != item.dbnum as i32 || !header.db_type.eq_ignore_ascii_case(db_type) {
-                continue;
-            }
-            let Some(shadowed_project) =
-                crate::data_interface::project_paths::project_of_path(shadowed)
-            else {
-                continue;
-            };
-            project_files
-                .entry(project_db_key(&shadowed_project, item.dbnum))
-                .or_insert_with(|| ProjectDbFile {
-                    db_type: header.db_type,
-                    project: shadowed_project,
-                    path: shadowed.clone(),
-                });
-        }
         files.insert(
             item.dbnum,
             (db_type.to_string(), source_project, path.clone()),
@@ -3935,6 +4358,88 @@ fn current_mdb_source_inventory() -> anyhow::Result<(
             sesno: None,
         });
     }
+    Ok((pins, files, project_files, mdb_dbnums, membership))
+}
+
+fn build_base_mdb_sources(
+    option: &aios_core::options::DbOption,
+) -> anyhow::Result<(
+    Vec<DbPin>,
+    HashMap<u32, (String, String, PathBuf)>,
+    HashMap<(String, u32), ProjectDbFile>,
+    MdbMemberDbnums,
+    Arc<mdb_membership::MdbMembership>,
+)> {
+    let watch_dirs = crate::data_interface::mdb_closure::latest_for(option).watch_dir_plan();
+    crate::data_interface::project_paths::record_watch_dir_owners(&watch_dirs);
+    build_base_mdb_sources_from_membership(option)
+}
+
+fn merge_shadowed_project_files(
+    project_files: &mut HashMap<(String, u32), ProjectDbFile>,
+    membership: &mdb_membership::MdbMembership,
+    shadowed_headers: &HashMap<PathBuf, Option<crate::data_interface::db_file_header::DbFileHeader>>,
+    mut project_of: impl FnMut(&Path) -> Option<String>,
+) {
+    for item in membership.model_databases() {
+        if item.path.is_none() {
+            continue;
+        }
+        let Some(db_type) = styp_name(item.styp) else {
+            continue;
+        };
+        for shadowed in &item.shadowed {
+            let Some(Some(header)) = shadowed_headers.get(shadowed) else {
+                continue;
+            };
+            if header.dbnum != item.dbnum as i32 || !header.db_type.eq_ignore_ascii_case(db_type) {
+                continue;
+            }
+            let Some(shadowed_project) = project_of(shadowed) else {
+                continue;
+            };
+            project_files
+                .entry(project_db_key(&shadowed_project, item.dbnum))
+                .or_insert_with(|| ProjectDbFile {
+                    db_type: header.db_type.clone(),
+                    project: shadowed_project,
+                    path: shadowed.clone(),
+                });
+        }
+    }
+}
+
+fn current_mdb_source_inventory() -> anyhow::Result<(
+    Vec<DbPin>,
+    InMemoryCataLocator,
+    ProjectDbFiles,
+    MdbMemberDbnums,
+)> {
+    let option = aios_core::get_db_option();
+    // 与下面成员清单的 `get()` 同一口径：拿最近一次权威解析（startup / SYST 刷新 /
+    // 重挂 / 兜底都会刷新 `latest` 缓存）的监控目录计划。这里不是重做时刻，
+    // `plan_watch_dirs` 会把搜索根真扫一遍——探针路径上每任务一次的远程 IO。
+    let watch_dirs = crate::data_interface::mdb_closure::latest_for(option).watch_dir_plan();
+    crate::data_interface::project_paths::record_watch_dir_owners(&watch_dirs);
+    let (pins, files, mut project_files, mdb_dbnums, membership) =
+        build_base_mdb_sources_from_membership(option)?;
+
+    let mut seen_shadowed = std::collections::HashSet::new();
+    let unique_shadowed: Vec<PathBuf> = membership
+        .model_databases()
+        .filter(|item| item.path.is_some() && styp_name(item.styp).is_some())
+        .flat_map(|item| item.shadowed.iter())
+        .filter(|path| seen_shadowed.insert((*path).clone()))
+        .cloned()
+        .collect();
+    let shadowed_headers = read_shadowed_headers_parallel(&unique_shadowed);
+    merge_shadowed_project_files(
+        &mut project_files,
+        &membership,
+        &shadowed_headers,
+        crate::data_interface::project_paths::project_of_path,
+    );
+
     Ok((
         pins,
         InMemoryCataLocator::from_parts(HashMap::new(), files),
@@ -3944,17 +4449,20 @@ fn current_mdb_source_inventory() -> anyhow::Result<(
 }
 
 pub(crate) fn current_mdb_sources() -> anyhow::Result<(Vec<DbPin>, InMemoryCataLocator)> {
-    let (pins, locator, _, _) = current_mdb_source_inventory()?;
-    Ok((pins, locator))
+    let (pins, files, _, _, _) = build_base_mdb_sources(aios_core::get_db_option())?;
+    Ok((pins, InMemoryCataLocator::from_parts(HashMap::new(), files)))
 }
 
 /// [`E3dModelService::design_sources`] 的纯核：MDB 的设计成员，各带生成此刻读的会话
 /// （`session` 即 `source_session`：钉住的照钉、没钉的问文件最新）；问不出的交 `None`，不中断。
 fn design_members(
     pins: &[DbPin],
-    mut session: impl FnMut(&DbPin) -> anyhow::Result<u32>,
+    session: impl Fn(&DbPin) -> anyhow::Result<u32> + Sync,
 ) -> Vec<(u32, PathBuf, Option<u32>)> {
-    pins.iter()
+    // 会话解析要逐成员开库文件问最新会话：远端共享上一轮实测 ~2s/成员串行。
+    // `par_iter` 的 collect 保持 pins 顺序，产物与串行版逐字一致。
+    use rayon::prelude::*;
+    pins.par_iter()
         .filter(|pin| pin.db_type.eq_ignore_ascii_case("DESI"))
         .map(|pin| (pin.dbnum as u32, pin.file.clone(), session(pin).ok()))
         .collect()
@@ -11177,15 +11685,22 @@ mod tests {
             pin(7351, "CATA", None),
             pin(8002, "DESI", None),
         ];
-        let mut asked = Vec::new();
+        let mut asked = std::sync::Mutex::new(Vec::new());
         let members = design_members(&pins, |pin| {
-            asked.push(pin.dbnum);
+            asked
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(pin.dbnum);
             match (pin.sesno, pin.dbnum) {
                 (Some(sesno), _) => Ok(sesno),
                 (None, 8000) => Ok(42),
                 (None, dbnum) => anyhow::bail!("dbnum {dbnum} 的库文件被占用"),
             }
         });
+        let mut asked = asked
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        asked.sort_unstable();
         assert_eq!(asked, vec![8000, 8001, 8002], "只问设计成员");
         assert_eq!(
             members,
@@ -11330,5 +11845,369 @@ mod tests {
             "the least recently used window goes first"
         );
         assert_eq!(cache.len(), WindowPlanCache::CAPACITY);
+    }
+
+    #[test]
+    fn shadowed_header_cache_hits_invalidates_and_preserves_deterministic_order() {
+        use crate::data_interface::mdb_membership::{
+            CATA_STYP, DESI_STYP, MdbDatabase, MdbMembership,
+        };
+        use std::io::Write;
+        use std::time::{Duration, SystemTime};
+
+        fn write_synth_db(
+            path: &Path,
+            dbnum: u32,
+            db_type: &str,
+            sesno: u32,
+            extra_pages: usize,
+            mtime: SystemTime,
+        ) {
+            const WORDS_PER_PAGE: usize = 64;
+            const PAGE_BYTES: usize = WORDS_PER_PAGE * 4;
+            let mut pages = vec![vec![0u8; PAGE_BYTES]; 4 + extra_pages];
+            let put = |page: &mut [u8], off: usize, v: u32| {
+                page[off..off + 4].copy_from_slice(&v.to_be_bytes());
+            };
+            put(&mut pages[0], 0x04, 2);
+            put(&mut pages[0], 0x08, dbnum);
+            put(&mut pages[0], 0x20, e3d_attlib::db1_hash(db_type));
+            put(&mut pages[0], 0x28, 1);
+            put(&mut pages[0], 0x2C, 1);
+            put(&mut pages[0], 0x30, 1);
+            put(&mut pages[0], 0x34, WORDS_PER_PAGE as u32);
+            put(&mut pages[0], 0x38, 1);
+
+            put(&mut pages[1], 0x00, 3);
+            put(&mut pages[1], 0x04, u32::MAX);
+            put(&mut pages[1], 0x0C, sesno);
+            put(&mut pages[1], 0x1C, 2);
+            put(&mut pages[1], 0x20, 1);
+
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            let mut file = std::fs::File::create(path).unwrap();
+            for page in &pages {
+                file.write_all(page).unwrap();
+            }
+            file.flush().unwrap();
+            file.set_modified(mtime).unwrap();
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut clock = SystemTime::now();
+        let primary_7000 = tmp.path().join("AMS").join("ams7000_0001");
+        let shadow_acp_first = tmp.path().join("ACP").join("acp7000_0001");
+        let shadow_acp_second = tmp.path().join("ACP").join("acp7000_0002");
+        let shadow_wrong_dbnum = tmp.path().join("ACP").join("acp7999_0001");
+        let shadow_wrong_type = tmp.path().join("SCB").join("scb7000_0001");
+        let shadow_bad = tmp.path().join("ACP").join("bad_shadow");
+        let primary_7001 = tmp.path().join("AMS").join("ams7001_0001");
+        let shadow_7001_scb = tmp.path().join("SCB").join("scb7001_0001");
+
+        write_synth_db(&primary_7000, 7000, "CATA", 10, 0, clock);
+        write_synth_db(&shadow_acp_first, 7000, "CATA", 12, 0, clock);
+        write_synth_db(&shadow_acp_second, 7000, "CATA", 11, 0, clock);
+        write_synth_db(&shadow_wrong_dbnum, 7999, "CATA", 5, 0, clock);
+        write_synth_db(&shadow_wrong_type, 7000, "DESI", 5, 0, clock);
+        std::fs::write(&shadow_bad, b"not-a-db").unwrap();
+        write_synth_db(&primary_7001, 7001, "DESI", 20, 0, clock);
+        write_synth_db(&shadow_7001_scb, 7001, "DESI", 21, 0, clock);
+
+        // First read -> miss; second read -> hit (including negative cache for invalid file).
+        let (hdr1, hit1) = read_shadowed_header_cached_with_hit(&shadow_acp_first);
+        assert!(!hit1);
+        let hdr1 = hdr1.expect("valid header");
+        assert_eq!(hdr1.dbnum, 7000);
+        assert_eq!(hdr1.db_type, "CATA");
+        assert_eq!(hdr1.latest_sesno(), 12);
+
+        let (hdr2, hit2) = read_shadowed_header_cached_with_hit(&shadow_acp_first);
+        assert!(hit2, "unchanged shadowed file must hit cache");
+        let hdr2 = hdr2.unwrap();
+        assert_eq!(
+            (hdr2.dbnum, hdr2.db_type.as_str(), hdr2.latest_sesno()),
+            (7000, "CATA", 12)
+        );
+
+        let (bad1, bad_hit1) = read_shadowed_header_cached_with_hit(&shadow_bad);
+        assert!(!bad_hit1);
+        assert!(bad1.is_none());
+        let (bad2, bad_hit2) = read_shadowed_header_cached_with_hit(&shadow_bad);
+        assert!(bad_hit2, "unchanged invalid shadowed file caches None");
+        assert!(bad2.is_none());
+
+        // Parallel read with duplicates resolves all entries accurately and preserves deterministic order.
+        let unique_paths = vec![
+            shadow_acp_first.clone(),
+            shadow_acp_second.clone(),
+            shadow_wrong_dbnum.clone(),
+            shadow_wrong_type.clone(),
+            shadow_bad.clone(),
+            shadow_7001_scb.clone(),
+        ];
+        let headers = read_shadowed_headers_parallel(&unique_paths);
+        assert_eq!(headers.len(), unique_paths.len());
+
+        let membership = MdbMembership::test_with_databases(
+            "AMS",
+            "/ALL",
+            vec![
+                MdbDatabase {
+                    dbnum: 7000,
+                    styp: CATA_STYP,
+                    proj: 0,
+                    declared_project_code: None,
+                    name: "*AMS/7000".into(),
+                    path: Some(primary_7000.clone()),
+                    project: Some("AMS".into()),
+                    shadowed: vec![
+                        shadow_wrong_dbnum.clone(),
+                        shadow_wrong_type.clone(),
+                        shadow_bad.clone(),
+                        shadow_acp_first.clone(),
+                        shadow_acp_second.clone(),
+                        shadow_acp_first.clone(),
+                    ],
+                },
+                MdbDatabase {
+                    dbnum: 7001,
+                    styp: DESI_STYP,
+                    proj: 0,
+                    declared_project_code: None,
+                    name: "*AMS/7001".into(),
+                    path: Some(primary_7001.clone()),
+                    project: Some("AMS".into()),
+                    shadowed: vec![shadow_7001_scb.clone()],
+                },
+            ],
+        );
+
+        let mut project_files = HashMap::from([
+            (
+                project_db_key("AMS", 7000),
+                ProjectDbFile {
+                    db_type: "CATA".into(),
+                    project: "AMS".into(),
+                    path: primary_7000.clone(),
+                },
+            ),
+            (
+                project_db_key("AMS", 7001),
+                ProjectDbFile {
+                    db_type: "DESI".into(),
+                    project: "AMS".into(),
+                    path: primary_7001.clone(),
+                },
+            ),
+        ]);
+        merge_shadowed_project_files(&mut project_files, &membership, &headers, |p| {
+            let s = p.to_string_lossy();
+            if s.contains("ACP") {
+                Some("ACP".into())
+            } else if s.contains("SCB") {
+                Some("SCB".into())
+            } else if s.contains("AMS") {
+                Some("AMS".into())
+            } else {
+                None
+            }
+        });
+        assert_eq!(
+            project_files.get(&project_db_key("ACP", 7000)),
+            Some(&ProjectDbFile {
+                db_type: "CATA".into(),
+                project: "ACP".into(),
+                path: shadow_acp_first.clone(),
+            }),
+            "first matching shadowed file in item.shadowed order must win"
+        );
+        assert!(
+            project_files.get(&project_db_key("SCB", 7000)).is_none(),
+            "shadowed file with mismatched db_type must be ignored"
+        );
+        assert_eq!(
+            project_files.get(&project_db_key("SCB", 7001)),
+            Some(&ProjectDbFile {
+                db_type: "DESI".into(),
+                project: "SCB".into(),
+                path: shadow_7001_scb.clone(),
+            })
+        );
+
+        // Invalidation when len changes.
+        clock += Duration::from_secs(2);
+        write_synth_db(&shadow_acp_first, 7000, "CATA", 13, 1, clock);
+        let (hdr3, hit3) = read_shadowed_header_cached_with_hit(&shadow_acp_first);
+        assert!(!hit3, "len change must invalidate shadowed header cache");
+        assert_eq!(hdr3.unwrap().latest_sesno(), 13);
+        assert!(read_shadowed_header_cached_with_hit(&shadow_acp_first).1);
+
+        // Invalidation when only modified time changes (same len).
+        clock += Duration::from_secs(2);
+        write_synth_db(&shadow_acp_first, 7000, "DESI", 14, 1, clock);
+        let (hdr4, hit4) = read_shadowed_header_cached_with_hit(&shadow_acp_first);
+        assert!(!hit4, "mtime change must invalidate shadowed header cache");
+        let hdr4 = hdr4.unwrap();
+        assert_eq!(hdr4.db_type, "DESI");
+        assert_eq!(hdr4.latest_sesno(), 14);
+        assert!(read_shadowed_header_cached_with_hit(&shadow_acp_first).1);
+
+        // Deleting file removes stale cache entry.
+        std::fs::remove_file(&shadow_acp_first).unwrap();
+        let (hdr5, hit5) = read_shadowed_header_cached_with_hit(&shadow_acp_first);
+        assert!(!hit5);
+        assert!(hdr5.is_none());
+        assert!(SHADOWED_HEADER_CACHE.get(&shadow_acp_first).is_none());
+
+        for path in unique_paths {
+            SHADOWED_HEADER_CACHE.remove(&path);
+        }
+    }
+
+    #[test]
+    fn initialization_target_planner_matches_service_hash_and_invalidates_on_dependency_change() {
+        use crate::data_interface::frozen_source::FrozenSource;
+
+        let pack = e3d_io::schema::SchemaPack::open_version(
+            &e3d_io::bundled_schema_root(),
+            "e3d31",
+        )
+        .expect("bundled e3d31 schema");
+        let template_dir = pack
+            .attlib()
+            .expect("bundled attlib")
+            .parent()
+            .expect("template dir")
+            .to_path_buf();
+        let schema = DirectSchema::open(&template_dir).expect("open bundled template dir");
+
+        let desi_source = FrozenSource::synthetic(r"C:\fixture\ams7997_0001", 7997, "DESI", 74);
+        let desi_token = desi_source.commit_token_json().unwrap();
+        let cata_source = FrozenSource::synthetic(r"C:\fixture\ams7000_0001", 7000, "CATA", 12);
+        let cata_token = cata_source.commit_token_json().unwrap();
+        // sesno=0 exercises deterministic token digest in both `model_target` and planner
+        // without requiring a physical dabacon DICT file on disk.
+        let dict_source = FrozenSource::synthetic(r"C:\fixture\ams5100_0001", 5100, "DICT", 0);
+        let dict_token = dict_source.commit_token_json().unwrap();
+
+        let files = HashMap::from([
+            (
+                7997,
+                (
+                    "DESI".to_string(),
+                    "AMS".to_string(),
+                    desi_source.path().to_path_buf(),
+                ),
+            ),
+            (
+                7000,
+                (
+                    "CATA".to_string(),
+                    "AMS".to_string(),
+                    cata_source.path().to_path_buf(),
+                ),
+            ),
+            (
+                5100,
+                (
+                    "DICT".to_string(),
+                    "AMS".to_string(),
+                    dict_source.path().to_path_buf(),
+                ),
+            ),
+        ]);
+        let base_pins = vec![
+            DbPin {
+                dbnum: 7997,
+                db_type: "DESI".into(),
+                file: desi_source.path().to_path_buf(),
+                sesno: None,
+            },
+            DbPin {
+                dbnum: 5100,
+                db_type: "DICT".into(),
+                file: dict_source.path().to_path_buf(),
+                sesno: None,
+            },
+        ];
+
+        let dependencies = vec![cata_token.clone(), dict_token.clone()];
+        let mut verified_map = HashMap::new();
+        for (token, frozen) in [
+            (&desi_token, &desi_source),
+            (&cata_token, &cata_source),
+            (&dict_token, &dict_source),
+        ] {
+            let digest = hex::encode(Sha256::digest(frozen.commit_token_json().unwrap().as_bytes()));
+            verified_map.insert(token.clone(), (frozen.clone(), digest));
+        }
+        let mut service = E3dModelService {
+            schema,
+            pins: base_pins.clone(),
+            locator: InMemoryCataLocator::from_parts(HashMap::new(), files.clone()),
+            project_files: Arc::new(HashMap::new()),
+            mdb_dbnums: None,
+            dependency_sessions: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            mesh_dir: std::env::temp_dir(),
+            generation_identity: None,
+            frozen_file_digests: BTreeMap::new(),
+            uda: None,
+        };
+        E3dModelService::apply_frozen_source_pin(&mut service, &desi_source).unwrap();
+        let service = E3dModelService::apply_initialization_dependencies(
+            service,
+            &desi_source,
+            &desi_token,
+            &dependencies,
+            &verified_map,
+        )
+        .unwrap();
+        let service_hash = service.initialization_target_hash(7997, 74).unwrap();
+
+        let planner = InitializationTargetPlanner::from_parts(
+            base_pins.clone(),
+            InMemoryCataLocator::from_parts(HashMap::new(), files.clone()),
+            &template_dir,
+            &dependencies,
+            &HashMap::new(),
+        )
+        .unwrap();
+        let planner_hash = planner.target_hash(&desi_source, &desi_token).unwrap();
+        assert_eq!(
+            planner_hash, service_hash,
+            "lightweight planner must match E3dModelService::initialization_target_hash bit-for-bit"
+        );
+
+        let cata_v2 = FrozenSource::synthetic(r"C:\fixture\ams7000_0001", 7000, "CATA", 13);
+        let cata_v2_token = cata_v2.commit_token_json().unwrap();
+        let planner_cata_v2 = InitializationTargetPlanner::from_parts(
+            base_pins.clone(),
+            InMemoryCataLocator::from_parts(HashMap::new(), files.clone()),
+            &template_dir,
+            &[cata_v2_token, dict_token],
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_ne!(
+            planner_cata_v2.target_hash(&desi_source, &desi_token).unwrap(),
+            service_hash,
+            "CATA dependency change must invalidate initialization_target_hash"
+        );
+
+        let planner_dict_v2 = InitializationTargetPlanner::from_parts(
+            base_pins,
+            InMemoryCataLocator::from_parts(HashMap::new(), files),
+            &template_dir,
+            &[cata_token],
+            &HashMap::from([(5100, "dict-identity-v2".to_string())]),
+        )
+        .unwrap();
+        assert_ne!(
+            planner_dict_v2.target_hash(&desi_source, &desi_token).unwrap(),
+            service_hash,
+            "DICT identity change must invalidate initialization_target_hash"
+        );
     }
 }
