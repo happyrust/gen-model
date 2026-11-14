@@ -1,4 +1,4 @@
-// 单个服务的启停。做完时的提示和版本刷新由 onJobFinished 统一处理
+// 单个服务的启停（对齐 /v1/info 能力约束；结果与版本刷新由 onJobFinished 统一处理）
 function svcLabel(svc) {
   const s = ((lastStatus && lastStatus.services) || []).find(x => x.name === svc);
   return { s, label: (s && s.title) || svc };
@@ -7,6 +7,10 @@ async function startSingleService(svc) {
   await runJob('start', { service: svc }, false);
 }
 async function stopSingleService(svc) {
+  if (!canStopSingleService()) {
+    toast(singleStopDisabledTip(), 'bad');
+    return;
+  }
   const { label } = svcLabel(svc);
   const ok = await askConfirm({
     title: `停止 ${label}？`,
@@ -20,10 +24,16 @@ async function stopSingleService(svc) {
 // 好好跑着的服务重启前问一句；已经坏了或停着的直接重启，不问
 async function restartSingleService(svc) {
   const { s, label } = svcLabel(svc);
+  const running = !!s && hasProc(s);
+  if (running && !canStopSingleService()) {
+    toast(singleStopDisabledTip(), 'bad');
+    return;
+  }
   const healthy = !!s && (s.state === 'ok' || s.state === 'waiting');
   if (healthy) {
     const ok = await askConfirm({ title: `重启 ${label}？`, body: '重启期间这个服务会短暂中断。', okLabel: '重启' });
     if (!ok) return;
   }
-  await runJob('restart', { service: svc }, true);
+  const confirm = s ? hasProc(s) : true;
+  await runJob('restart', { service: svc }, confirm);
 }

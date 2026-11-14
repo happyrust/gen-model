@@ -1,23 +1,32 @@
 let loopsStarted = false;
+let probeTickCounter = 0;
+
 function startLoops() {
   restartStatusPoll();
   if (!loopsStarted) {
     loopsStarted = true;
     pollLogs();
     setInterval(tick, 1000);
-    setInterval(probeAllSites, 10000);
+    setInterval(() => {
+      if (document.hidden && (++probeTickCounter % 6 !== 0)) return;
+      probeAllSites();
+    }, 10000);
   }
+  loadAgentInfo();
   loadServiceVersions(true);
 }
 
-// 列表里的按钮统一用事件委托：行会被重画，监听挂在不动的容器上
+// 列表与浮层里的按钮统一用事件委托：消除内联字符串拼接与重画丢监听
 function bindUi() {
   byId('fleet-rows').addEventListener('click', e => {
+    const edit = e.target.closest('[data-edit]');
+    if (edit) { openEditServerModal(edit.dataset.edit); return; }
     const del = e.target.closest('[data-del]');
     if (del) { removeSavedServer(del.dataset.del); return; }
     const main = e.target.closest('.site-main');
     if (main && (main.dataset.base || '') !== (activeBase || '')) switchTargetServer(main.dataset.base || '');
   });
+
   byId('services-tbody').addEventListener('click', e => {
     const up = e.target.closest('[data-up]');
     if (up) { openUpgradeModal(up.dataset.up); return; }
@@ -31,10 +40,40 @@ function bindUi() {
     }
     const log = e.target.closest('[data-log]');
     if (log) { focusLog(log.dataset.log); return; }
-    // 点行的空白处：下面的日志切到这个服务
     const tr = e.target.closest('tr.svc-row');
     if (tr && !e.target.closest('button, a, input') && !String(window.getSelection && window.getSelection()).trim()) setLogSource(tr.dataset.svc);
   });
+
+  byId('pop').addEventListener('click', e => {
+    const btn = e.target.closest('[data-pop-act]');
+    if (!btn || btn.getAttribute('aria-disabled') === 'true') return;
+    const act = btn.dataset.popAct;
+    const svc = btn.dataset.svc;
+    if (act === 'log') focusLog(svc);
+    else if (act === 'start') startSingleService(svc);
+    else if (act === 'restart') restartSingleService(svc);
+    else if (act === 'stop') stopSingleService(svc);
+    else if (act === 'upgrade') openUpgradeModal(svc);
+    else if (act === 'goto-config') switchView('config');
+    else if (act === 'problem') runProblemAct(Number(btn.dataset.idx));
+  });
+
+  byId('hero-chips').addEventListener('click', e => {
+    const chip = e.target.closest('[data-chip]');
+    if (!chip) return;
+    const what = chip.dataset.chip;
+    if (what === 'drift') openDriftList(chip);
+    else if (what === 'doctor') showJob(chip.dataset.job);
+    else if (what === 'notices') openNoticeList(chip);
+  });
+
+  byId('kpi-job-f2').addEventListener('click', e => {
+    const btn = e.target.closest('[data-act="fails"]');
+    if (btn) openFailList(btn);
+  });
+
+  byId('up-key-input').addEventListener('input', onUpgradeKeyInput);
+
   const dbBody = byId('dbnums-body');
   dbBody.addEventListener('click', e => {
     const tr = e.target.closest('tr.pick');
@@ -44,11 +83,21 @@ function bindUi() {
     const tr = e.target.closest('tr.pick');
     if (tr && e.target.matches('input[type="checkbox"]')) toggleDb(tr.dataset.db, e.target.checked);
   });
+
   byId('jobs-body').addEventListener('click', e => {
     const el = e.target.closest('[data-job]');
     if (el && !String(window.getSelection && window.getSelection()).trim()) viewJobOut(el.dataset.job);
   });
+
   byId('log-view').addEventListener('scroll', onLogScroll, { passive: true });
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+      tick();
+      probeAllSites();
+      if (!needsToken) refreshNow();
+    }
+  });
 }
 
 applySidebarState(localStorage.getItem(SIDEBAR_KEY) === '1');
@@ -57,6 +106,6 @@ histLoad();
 bindUi();
 renderServerSelect();
 renderAll();
-renderLogs();
+renderLogs(false);
 probeAllSites();
 startLoops();

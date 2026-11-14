@@ -1,12 +1,14 @@
-
 // =========================================================================
-// 日志：只取尾部，跟着追；往上翻就停止跟随，右下角给「回到最新」
+// 日志：支持 all（合并 7 源）、stack 与单服务；搜索防抖；reset 保留当次返回行
 // =========================================================================
 const LOG_KEEP = 800, LOG_TAIL = 300;
-const LOG_SRC_NAME = { database: '数据库', backend: '后端', rs_server: 'rs-server', frontend: '前端', job: '任务', agent: '面板' };
+const LOG_ALL_SOURCES = ['database', 'backend', 'rs_server', 'frontend', 'job', 'stack', 'agent'];
+const LOG_SRC_NAME = { all: '全部', database: '数据库', backend: '后端', rs_server: 'rs-server', frontend: '前端', job: '任务', stack: 'stack', agent: '面板' };
 let logEpoch = 0, logLoaded = false, logErr = '';
 let logFollow = true, logUnseen = 0, logUid = 0, logAbort = null, logFile = '', logCleared = false;
 let logDom = { key: '', upto: 0, rows: false };
+let allLogCursors = {};
+let logSearchTimer = 0;
 
 function logLv(ln) {
   const l = String(ln.level || '').toLowerCase();
@@ -27,7 +29,6 @@ function hlText(text, q) {
   }
   return out + esc(text.slice(i));
 }
-// 正文自己以级别词开头（「WARN …」「ERROR …」）而且和这一行的级别是同一个词时，正文里那个词不再重复显示；不一样就原样留着
 const LOG_LV_WORD = { err: 'ERROR', warn: 'WARN', info: 'INFO' };
 const LOG_LV_SAME = { err: /^(?:ERROR|ERR)$/, warn: /^(?:WARN|WARNING)$/, info: /^INFO$/ };
 function logText(ln, lv) {
@@ -35,34 +36,41 @@ function logText(ln, lv) {
   const m = /^\[?([A-Za-z]{3,7})\]?:?[ \t]+/.exec(text);
   return m && LOG_LV_SAME[lv].test(m[1].toUpperCase()) ? text.slice(m[0].length) : text;
 }
-// 时间和级别后面各带一个空格：复制出去的文本才不会粘在一起
 function logRowHtml(ln, q) {
   if (ln.gap) return `<div class="log-gap" data-i="${ln.i}">… 中间有 ${ln.gap} 行没取 …</div>`;
   const lv = logLv(ln);
+  const srcHtml = logSource === 'all' ? `<span class="src">${esc(LOG_SRC_NAME[ln.src] || ln.src || '')}</span>` : '';
   return `<div class="log-line${lv === 'info' ? '' : ' ' + lv}" data-i="${ln.i}"><span class="t">${esc(ln.t || '')} </span>`
-    + `<span class="lv">${LOG_LV_WORD[lv]} </span><span class="x">${hlText(logText(ln, lv), q)}</span></div>`;
+    + srcHtml + `<span class="lv">${LOG_LV_WORD[lv]} </span><span class="x">${hlText(logText(ln, lv), q)}</span></div>`;
 }
 function renderLogJump() {
   const show = !logFollow && logDom.rows;
   setHidden('log-jump', !show);
   if (show) setHtml('log-jump', icon('down', 'sm') + (logUnseen > 0 ? `回到最新 · 新 ${logUnseen} 行` : '回到最新'));
 }
+function onLogSearchInput() {
+  clearTimeout(logSearchTimer);
+  const q = (byId('log-search').value || '').trim();
+  if (!q) { renderLogs(); return; }
+  logSearchTimer = setTimeout(() => renderLogs(), 180);
+}
 function renderLogs(incremental) {
   const view = byId('log-view');
   if (!view) return;
   const q = (byId('log-search').value || '').trim().toLowerCase();
-  const key = `${logEpoch}|${logLevel}|${q}`;
+  const key = `${logEpoch}|${logSource}|${logLevel}|${q}`;
   const total = logLines.reduce((n, ln) => n + (ln.gap ? 0 : 1), 0);
   const show = ln => {
     if (ln.gap) return !q && logLevel === 'all';
     const lv = logLv(ln);
     if (logLevel === 'warn' && lv === 'info') return false;
     if (logLevel === 'err' && lv !== 'err') return false;
-    return !q || String(ln.text || '').toLowerCase().includes(q);
+    if (!q) return true;
+    const srcLabel = ln.src ? (LOG_SRC_NAME[ln.src] || ln.src) : '';
+    return String(ln.text || '').toLowerCase().includes(q) || srcLabel.toLowerCase().includes(q);
   };
   let appended = 0, done = false;
   if (incremental === true && logDom.rows && logDom.key === key && logLines.length) {
-    // 只追加新行、从顶上删掉超出的旧行：不重排整个列表，选中的文字和滚动位置都不受影响
     const fresh = logLines.filter(ln => ln.i > logDom.upto && show(ln));
     if (fresh.length) view.insertAdjacentHTML('beforeend', fresh.map(ln => logRowHtml(ln, q)).join(''));
     const minI = logLines[0].i;
@@ -91,7 +99,7 @@ function renderLogs(incremental) {
   }
   const shown = logDom.rows ? view.querySelectorAll('.log-line').length : 0;
   setText('log-count', !total ? '' : shown === total ? `${total} 行` : `${shown} / ${total} 行`);
-  setTip(byId('log-count'), total ? `页面里只留最近 ${LOG_KEEP} 行。` + (logFile ? `\n完整日志在服务器上：${logFile}` : '') : '');
+  setTip(byId('log-count'), total ? `页面里只留最近 ${LOG_KEEP} 行。` + (logFile && logSource !== 'all' ? `\n完整日志在服务器上：${logFile}` : '') : '');
   if (logDom.rows) {
     if (logFollow) { view.scrollTop = view.scrollHeight; logUnseen = 0; }
     else logUnseen += appended;
@@ -115,65 +123,121 @@ function jumpLogBottom() {
   v.focus({ preventScroll: true });
 }
 
+async function pollAllLogSources(epoch, base, swEp, signal) {
+  const heads = (lastStatus && lastStatus.log_heads) || {};
+  const initPass = Object.keys(allLogCursors).length === 0;
+  let anyMore = false, anyNew = false, resetOccurred = false;
+  const targets = LOG_ALL_SOURCES.filter(src => {
+    const cur = allLogCursors[src];
+    if (cur === undefined || cur < 0) return true;
+    if (typeof heads[src] === 'number') return heads[src] > cur;
+    return !initPass;
+  });
+  for (const src of targets) {
+    if (epoch !== logEpoch || base !== activeBase || swEp !== switchEpoch) return { aborted: true };
+    let after = allLogCursors[src];
+    const q = `/v1/logs?source=${encodeURIComponent(src)}`;
+    if (after === undefined || after < 0) {
+      const probe = await api(`${q}&after=0&max=1&wait=0`, { signal }, base);
+      if (epoch !== logEpoch || base !== activeBase || swEp !== switchEpoch) return { aborted: true };
+      after = Math.max(0, (probe.newest || 0) - 120);
+    }
+    const res = await api(`${q}&after=${after}&max=200&wait=0`, { signal }, base);
+    if (epoch !== logEpoch || base !== activeBase || swEp !== switchEpoch) return { aborted: true };
+    const newest = res.newest || 0;
+    const lines = res.lines || [];
+    let next = typeof res.next === 'number' ? res.next : after;
+    if (res.reset) {
+      logLines = logLines.filter(ln => ln.src !== src);
+      resetOccurred = true;
+    }
+    if (lines.length) anyNew = true;
+    for (const ln of lines) {
+      const entry = Object.assign({ src }, ln);
+      logPush(entry);
+    }
+    if (newest - next > LOG_KEEP) next = newest - 120;
+    allLogCursors[src] = next;
+    if (res.more) anyMore = true;
+  }
+  if (anyNew || resetOccurred) {
+    logLines.sort((a, b) => String(a.t || '').localeCompare(String(b.t || '')) || (a.i - b.i));
+    if (logLines.length > LOG_KEEP) logLines.splice(0, logLines.length - LOG_KEEP);
+    if (anyNew) logCleared = false;
+  }
+  const first = !logLoaded, hadErr = !!logErr;
+  logLoaded = true; logErr = '';
+  if (first || hadErr || resetOccurred) renderLogs(false);
+  else if (anyNew) renderLogs(false);
+  return { aborted: false, more: anyMore };
+}
+
 async function pollLogs() {
   for (;;) {
     if (logPaused || needsToken) { await sleep(400); continue; }
-    const epoch = logEpoch;
-    const q = `/v1/logs?source=${encodeURIComponent(logSource)}`;
+    if (document.hidden && logLoaded) { await sleep(2000); continue; }
+    const epoch = logEpoch, base = activeBase, swEp = switchEpoch;
     const ctl = new AbortController();
     logAbort = ctl;
     const timer = setTimeout(() => ctl.abort(), 15000);
     let more = false;
     try {
-      if (logAfter < 0) {
-        // 先问一句最新编号，只从尾部往回取几百行（after=0 会从最旧的一行给起）
-        const probe = await api(`${q}&after=0&max=1&wait=0`, { signal: ctl.signal });
-        if (epoch !== logEpoch) continue;
-        logAfter = Math.max(0, (probe.newest || 0) - LOG_TAIL);
+      if (logSource === 'all') {
+        const r = await pollAllLogSources(epoch, base, swEp, ctl.signal);
+        if (r.aborted) continue;
+        more = !!r.more;
+      } else {
+        const q = `/v1/logs?source=${encodeURIComponent(logSource)}`;
+        if (logAfter < 0) {
+          const probe = await api(`${q}&after=0&max=1&wait=0`, { signal: ctl.signal }, base);
+          if (epoch !== logEpoch || base !== activeBase || swEp !== switchEpoch) continue;
+          logAfter = Math.max(0, (probe.newest || 0) - LOG_TAIL);
+        }
+        const waitSec = (!logLoaded || document.hidden) ? 0 : 2;
+        const res = await api(`${q}&after=${logAfter}&max=200&wait=${waitSec}`, { signal: ctl.signal }, base);
+        if (epoch !== logEpoch || base !== activeBase || swEp !== switchEpoch) continue;
+        const newest = res.newest || 0;
+        logFile = res.file || '';
+        const lines = res.lines || [];
+        let next = typeof res.next === 'number' ? res.next : logAfter;
+        const before = logUid;
+        const wasReset = !!res.reset;
+        if (wasReset) {
+          // 保留本次已取回的行，不再丢弃重拉
+          logLines = [];
+          if (res.dropped > 0) logPush({ gap: res.dropped });
+        } else if (res.dropped > 0 && logLines.length) {
+          logPush({ gap: res.dropped });
+        }
+        for (const ln of lines) logPush(ln);
+        if (newest - next > LOG_KEEP) {
+          logPush({ gap: newest - LOG_TAIL - next });
+          next = newest - LOG_TAIL;
+        }
+        logAfter = next;
+        more = !!res.more;
+        const first = !logLoaded, hadErr = !!logErr;
+        logLoaded = true; logErr = '';
+        if (lines.length) logCleared = false;
+        if (logLines.length > LOG_KEEP) logLines.splice(0, logLines.length - LOG_KEEP);
+        if (wasReset || first || hadErr) renderLogs(false);
+        else if (logUid !== before) renderLogs(true);
       }
-      const res = await api(`${q}&after=${logAfter}&max=200&wait=${logLoaded ? 2 : 0}`, { signal: ctl.signal });
-      if (epoch !== logEpoch) continue;
-      const newest = res.newest || 0;
-      logFile = res.file || '';
-      if (res.reset) {
-        // 编号对不上了（面板程序重启过，或日志换了文件）：清掉，重新只取尾部
-        logLines = [];
-        logAfter = Math.max(0, newest - LOG_TAIL);
-        logLoaded = false;
-        renderLogs();
-        continue;
-      }
-      let next = typeof res.next === 'number' ? res.next : logAfter;
-      const lines = res.lines || [];
-      const before = logUid;
-      if (res.dropped > 0 && logLines.length) logPush({ gap: res.dropped });
-      for (const ln of lines) logPush(ln);
-      if (newest - next > LOG_KEEP) {   // 落后太多（比如暂停了很久）：不一页页追，直接跳到尾部
-        logPush({ gap: newest - LOG_TAIL - next });
-        next = newest - LOG_TAIL;
-      }
-      logAfter = next;
-      more = !!res.more;
-      const first = !logLoaded, hadErr = !!logErr;
-      logLoaded = true; logErr = '';
-      if (lines.length) logCleared = false;
-      if (logLines.length > LOG_KEEP) logLines.splice(0, logLines.length - LOG_KEEP);
-      if (first || hadErr) renderLogs();
-      else if (logUid !== before) renderLogs(true);
     } catch (e) {
-      if (epoch !== logEpoch) continue;
+      if (epoch !== logEpoch || base !== activeBase || swEp !== switchEpoch) continue;
       if (!(e && e.status === 401)) {
         logErr = e && e.status ? (/^HTTP \d+$/.test(e.message) ? '服务器返回 ' + e.message : e.message) : '连不上';
-        if (!logLines.length) renderLogs();
+        if (!logLines.length) renderLogs(false);
       }
       await sleep(3000);
       continue;
     } finally {
       clearTimeout(timer);
     }
-    if (!more) await sleep(250);
+    if (!more) await sleep(logSource === 'all' ? 1200 : 250);
   }
 }
+
 function setPillState(groupSel, attr, val) {
   document.querySelectorAll(groupSel + ' .pill-btn').forEach(b => {
     const on = b.dataset[attr] === val;
@@ -181,9 +245,8 @@ function setPillState(groupSel, attr, val) {
     b.setAttribute('aria-pressed', on ? 'true' : 'false');
   });
 }
-// 换来源、换服务器、换令牌：手上的行作废，路上的请求作废，重新从尾部取
 function resetLogs() {
-  logAfter = -1; logLines = []; logEpoch++; logLoaded = false; logErr = ''; logFile = ''; logCleared = false;
+  logAfter = -1; allLogCursors = {}; logLines = []; logEpoch++; logLoaded = false; logErr = ''; logFile = ''; logCleared = false;
   logFollow = true; logUnseen = 0;
   if (logAbort) { try { logAbort.abort(); } catch (_) {} }
 }
@@ -192,11 +255,10 @@ function setLogSource(src) {
   logSource = src;
   setPillState('#log-sources', 'src', src);
   resetLogs();
-  if (logPaused) togglePauseLog();   // 暂停着换来源会一直空着，所以换来源就恢复
-  renderLogs();
-  if (lastStatus) renderStatus(lastStatus);   // 服务表里高亮的那一行跟着换
+  if (logPaused) togglePauseLog();
+  renderLogs(false);
+  if (lastStatus) renderStatus(lastStatus);
 }
-// 「看日志」：切到这个服务的日志，并把日志区滚到眼前
 function focusLog(src) {
   if (curView !== 'overview') switchView('overview');
   setLogSource(src);
@@ -206,7 +268,7 @@ function focusLog(src) {
 function setLogLevel(lv) {
   logLevel = lv;
   setPillState('#log-levels', 'lv', lv);
-  renderLogs();
+  renderLogs(false);
 }
 function togglePauseLog() {
   logPaused = !logPaused;
@@ -217,28 +279,29 @@ function togglePauseLog() {
 }
 function clearLogs() {
   logLines = []; logUnseen = 0; logCleared = true;
-  renderLogs();
+  renderLogs(false);
 }
 
 // =========================================================================
 // 操作
 // =========================================================================
 const JOB_NAME = { up: '一键启动', down: '全部停止', start: '启动', stop: '停止', restart: '重启', init: '生成模型', doctor: '自检',
-  configure: '保存配置', preview_update: '更新预览', incremental_update: '增量更新' };
-// 一次请求为什么没成：服务器给了说法就用它的，没给就报状态码，连不上就说连不上哪一台
+  configure: '保存配置', preview_update: '更新预览', incremental_update: '增量更新', upgrade: '升级', rollback: '回到上一版', upgrade_agent: '升级代理' };
 function errWhy(e) {
   if (e && e.status) return /^HTTP \d+$/.test(e.message) ? '服务器返回 ' + e.message : e.message;
   return '连不上 ' + (activeBase ? hostOf(activeBase) : location.host);
 }
 function actErrText(what, e) { return cjkSpace(`${what}没做成`) + `：${errWhy(e)}`; }
-// 发起一个任务。成功返回应答；没做成就提示一次并返回 null（不抛异常）。任务做完时的提示由 onJobFinished 统一给
 async function runJob(kind, args, confirmReq) {
+  const base = activeBase, ep = switchEpoch;
   try {
-    const res = await api('/v1/jobs', { method: 'POST', body: JSON.stringify({ kind, args: args || {}, confirm: !!confirmReq, note: 'web-dashboard' }) });
+    const res = await api('/v1/jobs', { method: 'POST', body: JSON.stringify({ kind, args: args || {}, confirm: !!confirmReq, note: 'web-dashboard' }) }, base);
+    if (base !== activeBase || ep !== switchEpoch) return null;
     const id = res.job_id != null ? res.job_id : (res.job && res.job.id != null ? res.job.id : res.id);
     if (id != null) myJobs.add(String(id));
     return res;
   } catch (e) {
+    if (base !== activeBase || ep !== switchEpoch) return null;
     if (!(e && e.status === 401)) {
       const svc = args && args.service ? ' ' + svcLabel(args.service).label : '';
       toast(actErrText((JOB_NAME[kind] || kind) + svc, e), 'bad');
@@ -260,31 +323,47 @@ async function confirmDown() {
   if (!ok) return;
   await runJob('down', { force: false }, true);
 }
-async function refreshNow() {
-  try { await api('/v1/refresh', { method: 'POST', body: '{}' }); } catch (_) {}
+async function refreshNow(overrideBase = null) {
+  try {
+    await api('/v1/refresh', { method: 'POST', body: '{}', silentAuth: true }, overrideBase !== null ? overrideBase : activeBase);
+  } catch (_) {}
 }
 async function toggleQueue() {
   const bh = lastStatus && lastStatus.backend;
   if (!bh) return;
   const pausing = !bh.queue_paused;
+  const base = activeBase, ep = switchEpoch;
   try {
-    const res = await api(pausing ? '/v1/queue/pause' : '/v1/queue/resume', { method: 'POST', body: '{}' });
+    const res = await api(pausing ? '/v1/queue/pause' : '/v1/queue/resume', { method: 'POST', body: '{}' }, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
     if (res && res.pending) toast(pausing ? '已经请求暂停增量同步，后端应答后生效' : '已经请求恢复增量同步，后端应答后生效', 'info');
-    refreshNow();
+    refreshNow(base);
   } catch (e) {
+    if (base !== activeBase || ep !== switchEpoch) return;
     if (!(e && e.status === 401)) toast(actErrText(pausing ? '暂停增量同步' : '恢复增量同步', e), 'bad');
   }
 }
 function openFrontend() {
   const st = lastStatus;
-  let url = st && st.urls && st.urls.frontend;
+  let url = safeUrl(st && st.urls && st.urls.frontend);
   if (!url) {
     const fe = ((st && st.services) || []).find(s => s.name === 'frontend');
     let host = location.hostname;
-    if (activeBase) { try { host = new URL(activeBase).hostname; } catch (_) {} }
-    url = `${location.protocol}//${host}:${(fe && fe.port) || 3100}/`;
+    let proto = location.protocol;
+    if (activeBase) {
+      try {
+        const u = new URL(activeBase);
+        host = u.hostname;
+        proto = u.protocol;
+      } catch (_) {}
+    }
+    url = safeUrl(`${proto}//${host}:${(fe && fe.port) || 3100}/`);
   }
-  window.open(url, '_blank', 'noopener');
+  if (!url) {
+    toast('前端链接无效或不安全', 'bad');
+    return;
+  }
+  window.open(url, '_blank', 'noopener,noreferrer');
 }
 
 const VIEWS = ['overview', 'dbnums', 'config', 'jobs'];
