@@ -6,6 +6,8 @@ pub mod attribute_history;
 pub mod cancel;
 pub mod e3d_mesh_store;
 pub mod e3d_model_service;
+/// 持久库里一根的投影按需装回内存（刚体前移 / 单元增量的冷根）。不把整片作用域装进内存。
+pub(crate) mod durable_root_hydrate;
 /// 单个构件的模型版本表：同一条链、只认它自己，并排给所属单元那一列。
 pub mod element_versions;
 #[cfg(feature = "legacy_model")]
