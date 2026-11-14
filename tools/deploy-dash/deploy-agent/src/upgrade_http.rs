@@ -8,11 +8,16 @@
 //! - 下升级任务：令牌 + 签名（用途 `job`），由 `server::submit_job` 那一层判。
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
 use deploy_dash_proto as proto;
 
+use crate::http::Request;
 use crate::server::Shared;
 use crate::upgrade_key::{self, Nonces, SignError, SignHeaders};
 use crate::upgrade_store::{self as store, SessionState};
@@ -26,13 +31,58 @@ const SESSION_TTL_SECS: i64 = 24 * 3600;
 
 /// 代理这头升级相关的东西（跟着 `Shared` 走）。
 pub struct UpgradeHub {
-    pub nonces: std::sync::Mutex<Nonces>,
+    pub nonces: Mutex<Nonces>,
+    session_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    blob_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl UpgradeHub {
     pub fn new() -> UpgradeHub {
-        UpgradeHub { nonces: std::sync::Mutex::new(Nonces::new()) }
+        UpgradeHub {
+            nonces: Mutex::new(Nonces::new()),
+            session_locks: Mutex::new(HashMap::new()),
+            blob_locks: Mutex::new(HashMap::new()),
+        }
     }
+
+    pub(crate) fn lock_session(&self, id: &str) -> Arc<Mutex<()>> {
+        let mut map = self.session_locks.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() > 256 {
+            map.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        map.entry(id.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+    }
+
+    pub(crate) fn lock_blob(&self, sha: &str) -> Arc<Mutex<()>> {
+        let mut map = self.blob_locks.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() > 256 {
+            map.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        map.entry(sha.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+    }
+}
+
+/// 代理自更新交接单（`<根>\run\gui\upgrade\handover.json`）。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct AgentHandover {
+    pub job_id: u64,
+    pub session: String,
+    pub kind: proto::JobKindName,
+    pub from_version: String,
+    pub from_sha256: String,
+    pub to_version: String,
+    pub to_sha256: String,
+    pub listen: String,
+    pub started_at: String,
+    pub by: String,
+    pub from_ip: String,
+    pub key_id: String,
+    pub old_pid: u32,
+    pub files_report: Option<proto::UpgradeReport>,
+}
+
+pub fn handover_path(root: &Path) -> PathBuf {
+    store::upgrade_dir(root).join("handover.json")
 }
 
 /// 现在有没有开升级：只看密钥文件在不在（设计 5.9）。每次现读，换了密钥立刻生效。
@@ -52,17 +102,30 @@ fn new_session_id() -> String {
     format!("u{stamp}-{:02x}{:02x}", b[0], b[1])
 }
 
-fn session_of(sh: &Shared, id: &str) -> Option<SessionState> {
-    let s = SessionState::load(&sh.cfg.root, id)?;
+pub(crate) fn session_of(sh: &Shared, id: &str) -> Option<SessionState> {
+    if !store::valid_session_id(id) {
+        return None;
+    }
+    let mut s = SessionState::load(&sh.cfg.root, id)?;
     // 24 小时没动静就过期（设计 4.4）
     if is_expired(&s) {
+        if matches!(s.state, proto::UpgradeSessionState::Open | proto::UpgradeSessionState::Ready) {
+            s.state = proto::UpgradeSessionState::Expired;
+            let _ = s.save(&sh.cfg.root);
+        }
         return None;
     }
     Some(s)
 }
 
-fn is_expired(s: &SessionState) -> bool {
-    // 时刻是 ISO 8601 带时区；只做粗判：解析失败就当没过期（宁可多留，不误删）。
+pub(crate) fn is_expired(s: &SessionState) -> bool {
+    if s.state == proto::UpgradeSessionState::Expired {
+        return true;
+    }
+    if s.state == proto::UpgradeSessionState::Applying {
+        return false;
+    }
+    // 时刻是 ISO 8601 带时区；解析失败就当没过期（宁可多留，不误删）。
     match parse_iso(&s.updated_at) {
         Some(t) => {
             let age = std::time::SystemTime::now().duration_since(t).map(|d| d.as_secs() as i64).unwrap_or(0);
@@ -73,22 +136,51 @@ fn is_expired(s: &SessionState) -> bool {
 }
 
 fn parse_iso(text: &str) -> Option<std::time::SystemTime> {
-    // 只认我们自己写出去的形状：2026-11-13T03:12:00+08:00
+    // 认 2026-11-13T03:12:00+08:00、-05:00、Z（带或不带小数秒）
     let t = text.trim();
     let (date, rest) = t.split_once('T')?;
-    let (time, _tz) = rest.split_once('+').or_else(|| rest.split_once('-'))?;
+    let (time_part, offset_secs): (&str, i64) = if let Some(stripped) = rest.strip_suffix('Z').or_else(|| rest.strip_suffix('z')) {
+        (stripped, 0)
+    } else {
+        let tz_pos = rest.rfind(['+', '-'])?;
+        let time_part = &rest[..tz_pos];
+        let tz_str = &rest[tz_pos..];
+        let sign: i64 = if tz_str.starts_with('-') { -1 } else { 1 };
+        let tz_digits = &tz_str[1..];
+        let (tz_h, tz_m): (i64, i64) = if let Some((h, m)) = tz_digits.split_once(':') {
+            (h.parse().ok()?, m.parse().ok()?)
+        } else if tz_digits.len() == 4 {
+            (tz_digits[..2].parse().ok()?, tz_digits[2..].parse().ok()?)
+        } else if tz_digits.len() == 2 {
+            (tz_digits.parse().ok()?, 0)
+        } else {
+            return None;
+        };
+        if !(0..=23).contains(&tz_h) || !(0..=59).contains(&tz_m) {
+            return None;
+        }
+        (time_part, sign * (tz_h * 3600 + tz_m * 60))
+    };
     let mut d = date.split('-');
     let y: i64 = d.next()?.parse().ok()?;
     let mo: i64 = d.next()?.parse().ok()?;
     let da: i64 = d.next()?.parse().ok()?;
-    let mut hms = time.split(':');
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&da) {
+        return None;
+    }
+    let mut hms = time_part.split(':');
     let h: i64 = hms.next()?.parse().ok()?;
     let mi: i64 = hms.next()?.parse().ok()?;
     let s: i64 = hms.next()?.split('.').next()?.parse().ok()?;
-    // 简化：按 UTC 算（只用来判 24 小时，时区误差 8 小时不影响判断）
+    if !(0..=23).contains(&h) || !(0..=59).contains(&mi) || !(0..=60).contains(&s) {
+        return None;
+    }
     let days = days_from_civil(y, mo, da);
-    let secs = days * 86400 + h * 3600 + mi * 60 + s;
-    Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs.max(0) as u64))
+    let secs = days * 86400 + h * 3600 + mi * 60 + s - offset_secs;
+    if secs < 0 {
+        return None;
+    }
+    Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs as u64))
 }
 
 /// Howard Hinnant 的 days_from_civil。
@@ -134,17 +226,17 @@ pub(crate) fn inventory(sh: &Shared, want_files: bool) -> Response {
         }
     }
     let agent_exe = agent_exe_info(sh);
-    let busy = {
-        let stack = sh.stack();
-        let (running, queued) = stack.as_ref().map(|s| backend_load(s)).unwrap_or((0, 0));
-        proto::UpgradeBusy {
-            job_id: sh.active_job_id(),
-            backend_running: running,
-            backend_queued: queued,
-            stack_lock: stack.as_ref().map(|s| if s.lock.held { s.lock.command.clone() } else { String::new() }).unwrap_or_default(),
-        }
+    let (running, queued) = sh.backend_load();
+    let stack = sh.stack();
+    let busy = proto::UpgradeBusy {
+        job_id: sh.active_job_id(),
+        backend_running: running,
+        backend_queued: queued,
+        stack_lock: stack.as_ref().map(|s| if s.lock.held { s.lock.command.clone() } else { String::new() }).unwrap_or_default(),
     };
-    let services_running = sh.stack().map(|s| s.services.iter().any(|sv| sv.state == proto::SvcState::Ok)).unwrap_or(false);
+    let services_running = stack.as_ref().map(|s| s.services.iter().any(|sv| sv.state == proto::SvcState::Ok || sv.pid != 0)).unwrap_or(false);
+    let can_rollback = crate::upgrade_apply::last_committed_upgrade(root).is_some();
+    let last = read_last_history(root);
     json_ok(
         200,
         &proto::UpgradeInventory {
@@ -163,20 +255,20 @@ pub(crate) fn inventory(sh: &Shared, want_files: bool) -> Response {
             disk_free_bytes: store::disk_free_bytes(root),
             busy,
             services_running,
-            can_rollback: store::upgrade_dir(root).join("history.jsonl").exists(),
-            last: None,
+            can_rollback,
+            last,
         },
     )
 }
 
-fn backend_load(s: &crate::backend::StackState) -> (u32, u32) {
-    // 快照里没有队列明细，只有 health；用不了就报 0（面板自己的预览里还有一份，以面板的为准时不影响）。
-    let _ = s;
-    (0, 0)
+fn read_last_history(root: &Path) -> Option<proto::UpgradeReport> {
+    let path = store::upgrade_dir(root).join("history.jsonl");
+    let text = std::fs::read_to_string(path).ok()?;
+    text.lines().rev().find_map(|l| serde_json::from_str::<proto::UpgradeReport>(l.trim()).ok())
 }
 
 /// 代理自己的 exe：种类（headless / panel）、版本、sha256、字节数。
-fn agent_exe_info(sh: &Shared) -> proto::UpgradeAgentExe {
+pub(crate) fn agent_exe_info(sh: &Shared) -> proto::UpgradeAgentExe {
     let path = std::env::current_exe().ok();
     let kind = if sh.cfg.headless { proto::agent_kind::HEADLESS } else { proto::agent_kind::PANEL };
     let (sha256, bytes) = path.as_ref().map(|p| (store::file_sha256(p).unwrap_or_default(), std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))).unwrap_or_default();
@@ -200,7 +292,7 @@ pub(crate) fn nonce(sh: &Shared) -> Response {
 }
 
 /// `POST /v1/upgrade/sessions`
-pub(crate) fn open_session(sh: &Shared) -> Response {
+pub(crate) fn open_session(sh: &Shared, req: &Request) -> Response {
     let root = &sh.cfg.root;
     match key_of(root) {
         Ok(None) => return err_upgrade(403, proto::upgrade_error_code::UPGRADE_DISABLED, SignError::Disabled.message()),
@@ -226,9 +318,12 @@ pub(crate) fn open_session(sh: &Shared) -> Response {
         created_at: now_iso(),
         updated_at: now_iso(),
     };
+    let s_lock = sh.upgrade.lock_session(&id);
+    let _g = s_lock.lock().unwrap_or_else(|e| e.into_inner());
     if let Err(e) = state.save(root) {
         return err_upgrade(500, "internal", format!("建会话目录失败：{e}"));
     }
+    sh.audit_upgrade(req, "upgrade.session_open", serde_json::json!({ "session": id }), "ok");
     let expires = std::time::SystemTime::now() + std::time::Duration::from_secs(SESSION_TTL_SECS as u64);
     json_ok(
         201,
@@ -247,9 +342,11 @@ fn supersede_open_sessions(sh: &Shared, keep: &str) {
     let Ok(entries) = std::fs::read_dir(&dir) else { return };
     for e in entries.flatten() {
         let id = e.file_name().to_string_lossy().to_string();
-        if id == keep {
+        if id == keep || !store::valid_session_id(&id) {
             continue;
         }
+        let s_lock = sh.upgrade.lock_session(&id);
+        let _g = s_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(mut s) = SessionState::load(&sh.cfg.root, &id) {
             if matches!(s.state, proto::UpgradeSessionState::Open | proto::UpgradeSessionState::Ready) {
                 s.state = proto::UpgradeSessionState::Superseded;
@@ -262,6 +359,11 @@ fn supersede_open_sessions(sh: &Shared, keep: &str) {
 
 /// `GET /v1/upgrade/sessions/<id>`
 pub(crate) fn get_session(sh: &Shared, id: &str) -> Response {
+    if !store::valid_session_id(id) {
+        return err_upgrade(400, proto::error_code::BAD_REQUEST, format!("会话号不合法：{id}"));
+    }
+    let s_lock = sh.upgrade.lock_session(id);
+    let _g = s_lock.lock().unwrap_or_else(|e| e.into_inner());
     match session_of(sh, id) {
         Some(s) => json_ok(200, &session_view(sh, &s)),
         None => err_upgrade(404, proto::upgrade_error_code::SESSION_STATE, format!("没有这个会话，或者它已经过期：{id}")),
@@ -283,7 +385,11 @@ fn session_view(_sh: &Shared, s: &SessionState) -> proto::UpgradeSession {
 }
 
 /// `PUT /v1/upgrade/sessions/<id>/manifest`（要签名）
-pub(crate) fn put_manifest(sh: &Shared, headers: Option<&SignHeaders>, id: &str, body: &[u8]) -> Response {
+pub(crate) fn put_manifest(sh: &Shared, req: &Request, headers: Option<&SignHeaders>, id: &str, body: &[u8]) -> Response {
+    if !store::valid_session_id(id) {
+        sh.audit_upgrade(req, "upgrade.manifest", serde_json::json!({ "session": id }), "bad_request");
+        return err_upgrade(400, proto::error_code::BAD_REQUEST, format!("会话号不合法：{id}"));
+    }
     let root = &sh.cfg.root;
     let key = match key_of(root) {
         Ok(k) => k,
@@ -297,14 +403,15 @@ pub(crate) fn put_manifest(sh: &Shared, headers: Option<&SignHeaders>, id: &str,
             Err(_) => return err_upgrade(500, "internal", "随机数池拿不到"),
         };
         if let Err(e) = upgrade_key::verify_request(key.as_ref(), &mut nonces, headers, &use_, &hash) {
-            let status = if e == SignError::Disabled { 403 } else { 403 };
-            sh.audit_upgrade("upgrade.manifest", serde_json::json!({ "session": id }), e.code());
-            return err_upgrade(status, e.code(), e.message());
+            sh.audit_upgrade(req, "upgrade.manifest", serde_json::json!({ "session": id }), e.code());
+            return err_upgrade(403, e.code(), e.message());
         }
     }
-    let mut state = match SessionState::load(root, id) {
+    let s_lock = sh.upgrade.lock_session(id);
+    let _g = s_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = match session_of(sh, id) {
         Some(s) => s,
-        None => return err_upgrade(404, proto::upgrade_error_code::SESSION_STATE, format!("没有这个会话：{id}")),
+        None => return err_upgrade(404, proto::upgrade_error_code::SESSION_STATE, format!("没有这个会话，或者它已经过期：{id}")),
     };
     if !matches!(state.state, proto::UpgradeSessionState::Open) {
         return err_upgrade(409, proto::upgrade_error_code::SESSION_STATE, format!("会话现在是 {}，不能再交清单", state_label(state.state)));
@@ -313,14 +420,15 @@ pub(crate) fn put_manifest(sh: &Shared, headers: Option<&SignHeaders>, id: &str,
         Ok(m) => m,
         Err(e) => return err_upgrade(400, proto::upgrade_error_code::BAD_MANIFEST, format!("清单认不出来：{e}")),
     };
-    // 路径把关（设计 5.1）：整份拒绝
-    if let Err(e) = store::check_manifest_paths(&manifest.files) {
-        sh.audit_upgrade("upgrade.manifest", serde_json::json!({ "session": id }), "bad_manifest");
+    // 路径与哈希把关（设计 5.1）：整份拒绝
+    if let Err(e) = store::check_manifest_paths(&manifest) {
+        sh.audit_upgrade(req, "upgrade.manifest", serde_json::json!({ "session": id }), "bad_manifest");
         return err_upgrade(400, proto::upgrade_error_code::BAD_MANIFEST, e);
     }
     // 渠道和 dirty（设计 5.9）
     if let Some(rel) = &manifest.release {
         if !sh.cfg.upgrade.accept_channels.is_empty() && !sh.cfg.upgrade.accept_channels.iter().any(|c| c == &rel.channel) {
+            sh.audit_upgrade(req, "upgrade.manifest", serde_json::json!({ "session": id }), proto::upgrade_error_code::CHANNEL_REFUSED);
             return err_upgrade(
                 403,
                 proto::upgrade_error_code::CHANNEL_REFUSED,
@@ -329,6 +437,7 @@ pub(crate) fn put_manifest(sh: &Shared, headers: Option<&SignHeaders>, id: &str,
         }
     }
     if !sh.cfg.upgrade.accept_dirty && manifest.components.iter().any(|c| c.dirty) {
+        sh.audit_upgrade(req, "upgrade.manifest", serde_json::json!({ "session": id }), proto::upgrade_error_code::CHANNEL_REFUSED);
         return err_upgrade(403, proto::upgrade_error_code::CHANNEL_REFUSED, "这台不收带 dirty 的包（有部件是用没提交的代码编的）");
     }
     // 代理 exe 种类要对（设计 4.8）
@@ -387,10 +496,15 @@ pub(crate) fn put_manifest(sh: &Shared, headers: Option<&SignHeaders>, id: &str,
     if let Err(e) = state.save(root) {
         return err_upgrade(500, "internal", format!("存会话失败：{e}"));
     }
-    if let Ok(text) = serde_json::to_string_pretty(&manifest) {
-        let _ = std::fs::write(store::session_dir(root, id).join("manifest.json"), text);
+    if let Ok(text) = serde_json::to_string_pretty(&manifest)
+        && let Ok(sdir) = store::session_dir(root, id)
+    {
+        let tmp = sdir.join("manifest.json.tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, sdir.join("manifest.json"));
+        }
     }
-    sh.audit_upgrade("upgrade.manifest", serde_json::json!({ "session": id, "files": manifest.files.len() }), "accepted");
+    sh.audit_upgrade(req, "upgrade.manifest", serde_json::json!({ "session": id, "files": manifest.files.len() }), "accepted");
     json_ok(200, &session_view(sh, &state))
 }
 
@@ -433,11 +547,26 @@ fn state_label(s: proto::UpgradeSessionState) -> &'static str {
 }
 
 /// `PUT /v1/upgrade/sessions/<id>/blobs/<sha256>?offset=<n>`（只要令牌）
-pub(crate) fn put_blob(sh: &Shared, id: &str, sha: &str, offset: u64, body: &[u8]) -> Response {
+pub(crate) fn put_blob(sh: &Shared, req: &Request, id: &str, sha: &str, offset: u64, body: &[u8]) -> Response {
+    if !store::valid_session_id(id) {
+        return err_upgrade(400, proto::error_code::BAD_REQUEST, format!("会话号不合法：{id}"));
+    }
+    if !store::valid_sha256(sha) {
+        return err_upgrade(400, proto::error_code::BAD_REQUEST, format!("sha256 不合法：{sha}"));
+    }
+    if body.len() as u64 > proto::MAX_CHUNK_BYTES {
+        return err_upgrade(413, "payload_too_large", format!("一块最多 {} 字节", proto::MAX_CHUNK_BYTES));
+    }
+    // 严格锁序：session_lock -> blob_lock，避免并发 upload 交错写 .part 或覆盖 state.json
+    let s_lock = sh.upgrade.lock_session(id);
+    let _sg = s_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let b_lock = sh.upgrade.lock_blob(sha);
+    let _bg = b_lock.lock().unwrap_or_else(|e| e.into_inner());
+
     let root = &sh.cfg.root;
-    let mut state = match SessionState::load(root, id) {
+    let mut state = match session_of(sh, id) {
         Some(s) => s,
-        None => return err_upgrade(404, proto::upgrade_error_code::SESSION_STATE, format!("没有这个会话：{id}")),
+        None => return err_upgrade(404, proto::upgrade_error_code::SESSION_STATE, format!("没有这个会话，或者它已经过期：{id}")),
     };
     if !matches!(state.state, proto::UpgradeSessionState::Open | proto::UpgradeSessionState::Ready) {
         return err_upgrade(409, proto::upgrade_error_code::SESSION_STATE, format!("会话现在是 {}，不能传内容", state_label(state.state)));
@@ -446,9 +575,6 @@ pub(crate) fn put_blob(sh: &Shared, id: &str, sha: &str, offset: u64, body: &[u8
     let Some(&want) = wanted.get(sha) else {
         return err_upgrade(404, proto::upgrade_error_code::NOT_IN_MANIFEST, format!("这份内容不在会话的清单里：{sha}"));
     };
-    if body.len() as u64 > proto::MAX_CHUNK_BYTES {
-        return err_upgrade(413, "payload_too_large", format!("一块最多 {} 字节", proto::MAX_CHUNK_BYTES));
-    }
     // 已经收齐过的内容：直接算完
     if store::blob_len(root, sha) == Some(want) {
         state.have.insert(sha.to_string(), want);
@@ -460,22 +586,34 @@ pub(crate) fn put_blob(sh: &Shared, id: &str, sha: &str, offset: u64, body: &[u8
             &proto::UpgradeBlobAck { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), sha256: sha.to_string(), have: want, complete: true },
         );
     }
-    if offset + body.len() as u64 > want {
+    let Some(end) = offset.checked_add(body.len() as u64) else {
+        return err_upgrade(400, "bad_request", "offset 溢出");
+    };
+    if end > want {
         return err_upgrade(400, "bad_request", format!("这一块超过了清单里的字节数（{want}）"));
     }
-    // 偏移必须等于已经收到的字节数（设计 4.5）：对不上就回 409 + have，客户端从 have 接着传。
+    // 偏移必须等于已经收到的字节数（设计 4.5）：对不上就回 409，同时兼容 ErrorBody 与 UpgradeBlobAck。
     let cur = store::blob_part_len(root, sha);
     if offset != cur {
         return json_ok(
             409,
-            &proto::UpgradeBlobAck { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), sha256: sha.to_string(), have: cur, complete: false },
+            &serde_json::json!({
+                "schema": proto::SCHEMA,
+                "agent_version": AGENT_VERSION,
+                "error": proto::upgrade_error_code::OFFSET_MISMATCH,
+                "message": format!("偏移不对：已收到 {cur} 字节，请从 {cur} 接着传"),
+                "busy_job_id": serde_json::Value::Null,
+                "sha256": sha,
+                "have": cur,
+                "complete": false,
+            }),
         );
     }
     let have = match store::append_blob(root, sha, offset, body) {
         Ok(h) => h,
         Err(e) => return err_upgrade(500, "internal", format!("写内容失败：{e}")),
     };
-    if have != offset + body.len() as u64 {
+    if have != end {
         return err_upgrade(500, "internal", "写进去的字节数不对");
     }
     state.have.insert(sha.to_string(), have);
@@ -486,8 +624,9 @@ pub(crate) fn put_blob(sh: &Shared, id: &str, sha: &str, offset: u64, body: &[u8
             Ok(false) => {}
             Err(e) if e == "hash_mismatch" => {
                 state.have.insert(sha.to_string(), 0);
+                state.updated_at = now_iso();
                 let _ = state.save(root);
-                sh.audit_upgrade("upgrade.blob", serde_json::json!({ "session": id, "sha256": sha }), "hash_mismatch");
+                sh.audit_upgrade(req, "upgrade.blob", serde_json::json!({ "session": id, "sha256": sha }), "hash_mismatch");
                 return err_upgrade(422, proto::upgrade_error_code::HASH_MISMATCH, "收齐了但 sha256 不对，这份已经删掉，请重传");
             }
             Err(e) => return err_upgrade(500, "internal", e),
@@ -517,7 +656,6 @@ pub(crate) fn history(sh: &Shared, limit: usize) -> Response {
 /// 升级请求的签名校验（`POST /v1/jobs` 用；设计 4.6 三种任务都要签名）。
 ///
 /// U2 接上三个升级任务时才用到；留在这里是因为它和 `put_manifest` 的验签共用一套规则。
-#[allow(dead_code)]
 pub(crate) fn verify_job_signature(sh: &Shared, headers: Option<&SignHeaders>, body: &[u8]) -> Result<(), SignError> {
     let key = key_of(&sh.cfg.root).unwrap_or(None);
     let hash = upgrade_key::body_sha256(body);
@@ -591,14 +729,7 @@ pub fn allowed_method(segs: &[&str]) -> Option<&'static str> {
     })
 }
 
-/// 一条内容在会话里的字节数（U2 的错误体用）。
-#[allow(dead_code)]
-pub(crate) fn expected_bytes(sh: &Shared, id: &str, sha: &str) -> Option<u64> {
-    SessionState::load(&sh.cfg.root, id).and_then(|s| s.wanted().get(sha).copied())
-}
-
-/// 密钥指纹（U2 写升级报告时用；审计里只记这个，不记密钥）。
-#[allow(dead_code)]
+/// 密钥指纹（写升级报告时用；审计里只记这个，不记密钥）。
 pub(crate) fn key_fingerprint(sh: &Shared) -> String {
     key_of(&sh.cfg.root).ok().flatten().map(|k| k.key_id()).unwrap_or_default()
 }
@@ -615,19 +746,124 @@ pub struct JobOutcome {
     pub exit_code: i32,
     pub message: String,
     pub report: Option<proto::UpgradeReport>,
+    pub cancelled: bool,
+    pub handed_over: bool,
 }
 
-/// 把 `Shared` 包成状态机要的 `Env`：快照来自共享状态，停起走 `stack_cli`，增量同步走后端。
-struct SharedEnv {
-    sh: std::sync::Arc<Shared>,
+/// 把 `Shared` 包成状态机要的 `Env`：快照来自共享状态，停起走 `stack_cli`（mock 时走 `MockBackend`），增量同步走后端。
+pub(crate) struct SharedEnv {
+    sh: Arc<Shared>,
+    job_id: u64,
+    cancel_flag: Option<Arc<AtomicBool>>,
+    started: Instant,
+    mock_fail: Option<String>,
+    mock_busy_secs: u32,
+    mock_up_count: AtomicUsize,
+    mock_rolled_back: AtomicBool,
+}
+
+impl SharedEnv {
+    pub(crate) fn for_recover(sh: Arc<Shared>) -> Self {
+        Self {
+            sh,
+            job_id: 0,
+            cancel_flag: None,
+            started: Instant::now(),
+            mock_fail: None,
+            mock_busy_secs: 0,
+            mock_up_count: AtomicUsize::new(0),
+            mock_rolled_back: AtomicBool::new(false),
+        }
+    }
+
+    fn for_job(sh: Arc<Shared>, job_id: u64) -> Self {
+        let cancel_flag = sh.job_cancel_flag(job_id);
+        let (mock_fail, mock_busy_secs) = if sh.mock {
+            crate::config::read_mock_upgrade_opts(&sh.cfg.toml_path())
+        } else {
+            (None, 0)
+        };
+        Self {
+            sh,
+            job_id,
+            cancel_flag,
+            started: Instant::now(),
+            mock_fail,
+            mock_busy_secs,
+            mock_up_count: AtomicUsize::new(0),
+            mock_rolled_back: AtomicBool::new(false),
+        }
+    }
 }
 
 impl crate::upgrade_run::Env for SharedEnv {
     fn snapshot(&self) -> Option<crate::backend::StackState> {
-        self.sh.stack()
+        let mut snap = self.sh.stack()?;
+        if self.sh.mock {
+            if self.mock_busy_secs > 0 && self.started.elapsed() < Duration::from_secs(self.mock_busy_secs as u64) {
+                if let Some(b) = snap.backend.as_mut() {
+                    b.worker_idle_secs = 0;
+                }
+            }
+            if self.mock_up_count.load(Ordering::SeqCst) > 0 && !self.mock_rolled_back.load(Ordering::SeqCst) {
+                if self.mock_fail.as_deref() == Some("check") {
+                    if let Some(b) = snap.backend.as_mut() {
+                        b.status = "degraded".into();
+                    }
+                    if let Some(be) = snap.services.iter_mut().find(|s| s.svc == proto::SvcName::Backend) {
+                        be.state = proto::SvcState::Bad;
+                    }
+                } else if self.mock_fail.as_deref() == Some("storage") {
+                    if let Some(b) = snap.backend.as_mut() {
+                        b.storage_caught_up = false;
+                    }
+                }
+            }
+        }
+        Some(snap)
     }
 
     fn stack(&self, args: &[&str], on_line: &mut dyn FnMut(&str)) -> anyhow::Result<crate::stack_cli::StackRun> {
+        if self.sh.mock && !crate::stack_cli::script_of(&self.sh.cfg.root).is_file() {
+            let cmd = args.first().copied().unwrap_or("");
+            if cmd == "down" {
+                if self.mock_fail.as_deref() == Some("down") {
+                    let msg = "mock_upgrade_fail = down：模拟停服务失败".to_string();
+                    on_line(&msg);
+                    return Ok(crate::stack_cli::StackRun { code: 4, lines: vec![msg] });
+                }
+                self.sh.backend_send(crate::backend::BackendCommand::Down { force: false });
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while Instant::now() < deadline {
+                    if self.sh.stack().is_some_and(|s| s.services.iter().all(|sv| sv.pid == 0 && sv.state != proto::SvcState::Ok)) {
+                        on_line("mock stack down: done");
+                        return Ok(crate::stack_cli::StackRun { code: 0, lines: vec!["mock stack down: done".into()] });
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                anyhow::bail!("模拟环境停服务超时");
+            } else if cmd == "up" {
+                let n = self.mock_up_count.fetch_add(1, Ordering::SeqCst);
+                if n == 0 && self.mock_fail.as_deref() == Some("up") {
+                    let msg = "mock_upgrade_fail = up：模拟起服务失败".to_string();
+                    on_line(&msg);
+                    return Ok(crate::stack_cli::StackRun { code: 4, lines: vec![msg] });
+                }
+                if n > 0 {
+                    self.mock_rolled_back.store(true, Ordering::SeqCst);
+                }
+                self.sh.backend_send(crate::backend::BackendCommand::Up);
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while Instant::now() < deadline {
+                    if self.sh.stack().is_some_and(|s| s.services.iter().filter(|sv| sv.enabled).all(|sv| sv.state == proto::SvcState::Ok)) {
+                        on_line("mock stack up: done");
+                        return Ok(crate::stack_cli::StackRun { code: 0, lines: vec!["mock stack up: done".into()] });
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                anyhow::bail!("模拟环境起服务超时");
+            }
+        }
         crate::stack_cli::run(&self.sh.cfg.root, args, on_line)
     }
 
@@ -644,7 +880,10 @@ impl crate::upgrade_run::Env for SharedEnv {
             if self.sh.stack().and_then(|s| s.backend.map(|b| b.queue_paused)) == Some(want) {
                 return Some(true);
             }
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            if self.is_cancelled() {
+                return Some(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
         Some(false)
     }
@@ -656,31 +895,50 @@ impl crate::upgrade_run::Env for SharedEnv {
     fn sleep(&self, d: std::time::Duration) {
         std::thread::sleep(d);
     }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel_flag.as_ref().is_some_and(|f| f.load(Ordering::SeqCst))
+    }
+
+    fn set_cancellable(&self, cancellable: bool) {
+        if self.job_id > 0 {
+            self.sh.set_job_cancellable(self.job_id, cancellable);
+        }
+    }
+
+    fn mock_fail_step(&self) -> Option<&str> {
+        self.mock_fail.as_deref()
+    }
 }
 
 /// 跑一个升级类任务（`upgrade` / `rollback` / `upgrade_agent`）。**同步阻塞**，由后台线程调。
-pub(crate) fn run_job(sh: &std::sync::Arc<Shared>, id: u64, jr: &proto::JobRequest) -> JobOutcome {
+pub(crate) fn run_job(sh: &Arc<Shared>, id: u64, jr: &proto::JobRequest) -> JobOutcome {
     let root = &sh.cfg.root;
     let args = jr.args.upgrade.clone().unwrap_or_default();
     let label = crate::jobs::label_for(jr.kind, jr.args.service);
-
-    if jr.kind == proto::JobKindName::UpgradeAgent {
-        let msg = "升级代理自己的 exe 这一版还没接上（U5）：包可以升，代理要换请手工替换".to_string();
-        sh.push_job_line(&msg);
-        return JobOutcome { exit_code: 2, message: msg, report: None };
-    }
-
     let session = args.session.clone().unwrap_or_default();
-    let manifest = if jr.kind == proto::JobKindName::Upgrade {
+    let manifest = if matches!(jr.kind, proto::JobKindName::Upgrade | proto::JobKindName::UpgradeAgent) {
+        let s_lock = sh.upgrade.lock_session(&session);
+        let _g = s_lock.lock().unwrap_or_else(|e| e.into_inner());
         SessionState::load(root, &session).and_then(|s| s.manifest.clone())
     } else {
         None
     };
+
+    if jr.kind == proto::JobKindName::UpgradeAgent {
+        let Some(agent_exe) = manifest.as_ref().and_then(|m| m.agent.clone()) else {
+            let msg = "会话清单里没有代理 exe（agent），不能升级代理".to_string();
+            sh.push_job_line(&msg);
+            return JobOutcome { exit_code: 2, message: msg, report: None, cancelled: false, handed_over: false };
+        };
+        return perform_agent_self_update(sh, id, &session, jr.kind, &agent_exe, None, None, None);
+    }
+
     let p = crate::upgrade_run::Plan {
         root: root.clone(),
         session: if session.is_empty() { format!("rb-{id}") } else { session.clone() },
         kind: jr.kind,
-        manifest,
+        manifest: manifest.clone(),
         wait_idle_secs: args.wait_idle_secs.unwrap_or(300),
         allow_storage_rebuild: args.allow_storage_rebuild,
         ignore_unhealthy: args.ignore_unhealthy,
@@ -692,16 +950,527 @@ pub(crate) fn run_job(sh: &std::sync::Arc<Shared>, id: u64, jr: &proto::JobReque
         key_id: key_fingerprint(sh),
     };
     sh.push_job_line(&format!("{label}开始：会话 {session}"));
-    let env = SharedEnv { sh: sh.clone() };
-    let out = crate::upgrade_run::run(&p, &env);
+    let env = SharedEnv::for_job(sh.clone(), id);
+    let has_pkg_files = jr.kind == proto::JobKindName::Rollback
+        || manifest.as_ref().is_some_and(|m| !m.files.is_empty() || m.release_json.is_some());
+
+    let out = if has_pkg_files {
+        crate::upgrade_run::run(&p, &env)
+    } else {
+        crate::upgrade_run::Outcome {
+            report: proto::UpgradeReport {
+                id: format!("{:04}-{session}", crate::upgrade_apply::next_seq(root)),
+                kind: jr.kind,
+                session: session.clone(),
+                outcome: proto::UpgradeOutcome::NothingToDo,
+                started_at: now_iso(),
+                finished_at: now_iso(),
+                message: "包文件清单为空".into(),
+                by: p.by.clone(),
+                from_ip: p.from_ip.clone(),
+                key_id: p.key_id.clone(),
+                ..Default::default()
+            },
+            lines: Vec::new(),
+            cancelled: false,
+        }
+    };
+    if out.cancelled {
+        return JobOutcome { exit_code: 1, message: out.report.message.clone(), report: Some(out.report), cancelled: true, handed_over: false };
+    }
     let exit_code = match out.report.outcome {
         proto::UpgradeOutcome::Ok | proto::UpgradeOutcome::NothingToDo => 0,
         proto::UpgradeOutcome::RolledBack => 1,
         _ => 2,
     };
-    JobOutcome { exit_code, message: out.report.message.clone(), report: Some(out.report) }
+    if jr.kind == proto::JobKindName::Upgrade
+        && exit_code == 0
+        && let Some(agent_exe) = manifest.as_ref().and_then(|m| m.agent.as_ref())
+    {
+        let mine = agent_exe_info(sh);
+        if agent_exe.sha256 != mine.sha256 {
+            return perform_agent_self_update(sh, id, &session, jr.kind, agent_exe, Some(out.report), None, None);
+        }
+    }
+    JobOutcome { exit_code, message: out.report.message.clone(), report: Some(out.report), cancelled: false, handed_over: false }
 }
 
+/// 代理自更新闭环（设计第 6 节）：复制 `.new` → 试跑 `--self-test` → 写 `handover.json` → 改名 `.old`/`.exe` →
+/// 释放端口与互斥量 → 拉起带 `--takeover` 的新进程 → 20 秒内 ping 核对；失败完整回退。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn perform_agent_self_update(
+    sh: &Arc<Shared>,
+    job_id: u64,
+    session: &str,
+    kind: proto::JobKindName,
+    agent: &proto::UpgradeAgentExe,
+    files_report: Option<proto::UpgradeReport>,
+    cur_exe_override: Option<PathBuf>,
+    spawn_args_override: Option<Vec<std::ffi::OsString>>,
+) -> JobOutcome {
+    let root = &sh.cfg.root;
+    let started_at = files_report.as_ref().map(|r| r.started_at.clone()).filter(|s| !s.is_empty()).unwrap_or_else(now_iso);
+    let mine = agent_exe_info(sh);
+    let seq = crate::upgrade_apply::next_seq(root);
+    let report_id = format!("{seq:04}-{session}");
+    let make_report = |outcome: proto::UpgradeOutcome, failed_step: &str, msg: String, rollback: Option<proto::UpgradeRollbackResult>| {
+        let mut r = files_report.clone().unwrap_or_default();
+        r.id = report_id.clone();
+        r.kind = kind;
+        r.session = session.to_string();
+        r.outcome = outcome;
+        r.started_at = started_at.clone();
+        r.finished_at = now_iso();
+        r.failed_step = failed_step.to_string();
+        r.message = msg;
+        r.rollback = rollback;
+        r.by = sh.client_of(job_id).unwrap_or_default();
+        r.from_ip = sh.from_of(job_id).unwrap_or_default();
+        r.key_id = key_fingerprint(sh);
+        r
+    };
+
+    if agent.kind != mine.kind {
+        let msg = format!("代理种类不匹配：清单是 {}，正在跑的是 {}", agent.kind, mine.kind);
+        sh.push_job_line(&msg);
+        let rep = make_report(proto::UpgradeOutcome::Failed, proto::failed_step::PREFLIGHT, msg.clone(), None);
+        let _ = crate::upgrade_apply::append_history(root, &rep);
+        return JobOutcome { exit_code: 2, message: msg, report: Some(rep), cancelled: false, handed_over: false };
+    }
+
+    let cur_exe = match cur_exe_override {
+        Some(p) => p,
+        None => match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                let msg = format!("定位当前代理 exe 失败：{e}");
+                sh.push_job_line(&msg);
+                let rep = make_report(proto::UpgradeOutcome::Failed, proto::failed_step::PREFLIGHT, msg.clone(), None);
+                let _ = crate::upgrade_apply::append_history(root, &rep);
+                return JobOutcome { exit_code: 2, message: msg, report: Some(rep), cancelled: false, handed_over: false };
+            }
+        },
+    };
+    let cur_sha = store::file_sha256(&cur_exe).unwrap_or_default();
+    if cur_sha == agent.sha256 {
+        let msg = format!("代理已经是最新版本（{}）", agent.version);
+        sh.push_job_line(&msg);
+        if let Some(mut r) = files_report {
+            r.message = format!("{}；{msg}", r.message);
+            return JobOutcome { exit_code: 0, message: r.message.clone(), report: Some(r), cancelled: false, handed_over: false };
+        }
+        let rep = make_report(proto::UpgradeOutcome::NothingToDo, proto::failed_step::NONE, msg.clone(), None);
+        let _ = crate::upgrade_apply::append_history(root, &rep);
+        return JobOutcome { exit_code: 0, message: msg, report: Some(rep), cancelled: false, handed_over: false };
+    }
+
+    let blob = store::blobs_dir(root).join(&agent.sha256);
+    if !blob.is_file() {
+        let msg = format!("内容库缺少新代理 exe：{}", agent.sha256);
+        sh.push_job_line(&msg);
+        let rep = make_report(proto::UpgradeOutcome::Failed, proto::failed_step::AGENT_TRIAL, msg.clone(), None);
+        let _ = crate::upgrade_apply::append_history(root, &rep);
+        return JobOutcome { exit_code: 2, message: msg, report: Some(rep), cancelled: false, handed_over: false };
+    }
+
+    let Some(cur_name) = cur_exe.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        let msg = "代理 exe 文件名无效".to_string();
+        let rep = make_report(proto::UpgradeOutcome::Failed, proto::failed_step::PREFLIGHT, msg.clone(), None);
+        let _ = crate::upgrade_apply::append_history(root, &rep);
+        return JobOutcome { exit_code: 2, message: msg, report: Some(rep), cancelled: false, handed_over: false };
+    };
+    let new_exe = cur_exe.with_file_name(format!("{cur_name}.new"));
+    let old_exe = cur_exe.with_file_name(format!("{cur_name}.old"));
+    let _ = std::fs::remove_file(&new_exe);
+    if let Err(e) = std::fs::copy(&blob, &new_exe) {
+        let msg = format!("复制新代理到 {} 失败：{e}", new_exe.display());
+        sh.push_job_line(&msg);
+        let rep = make_report(proto::UpgradeOutcome::Failed, proto::failed_step::AGENT_TRIAL, msg.clone(), None);
+        let _ = crate::upgrade_apply::append_history(root, &rep);
+        return JobOutcome { exit_code: 2, message: msg, report: Some(rep), cancelled: false, handed_over: false };
+    }
+    if store::file_sha256(&new_exe).ok().as_deref() != Some(agent.sha256.as_str()) {
+        let _ = std::fs::remove_file(&new_exe);
+        let msg = "新代理复制到 .new 后 sha256 校验失败，已删除".to_string();
+        sh.push_job_line(&msg);
+        let rep = make_report(proto::UpgradeOutcome::Failed, proto::failed_step::AGENT_TRIAL, msg.clone(), None);
+        let _ = crate::upgrade_apply::append_history(root, &rep);
+        return JobOutcome { exit_code: 2, message: msg, report: Some(rep), cancelled: false, handed_over: false };
+    }
+
+    // 2. 试跑 --self-test（10 秒超时）
+    sh.push_job_line(&format!("试跑新代理：{} --self-test", new_exe.display()));
+    if let Err(why) = trial_self_test(&new_exe, &agent.version) {
+        let _ = std::fs::remove_file(&new_exe);
+        let msg = format!("新代理试跑 --self-test 没过（{why}），未替换");
+        sh.push_job_line(&msg);
+        let rep = make_report(proto::UpgradeOutcome::Failed, proto::failed_step::AGENT_TRIAL, msg.clone(), None);
+        let _ = crate::upgrade_apply::append_history(root, &rep);
+        return JobOutcome { exit_code: 2, message: msg, report: Some(rep), cancelled: false, handed_over: false };
+    }
+
+    // 3. 写 handover.json
+    let ho = AgentHandover {
+        job_id,
+        session: session.to_string(),
+        kind,
+        from_version: AGENT_VERSION.to_string(),
+        from_sha256: cur_sha,
+        to_version: agent.version.clone(),
+        to_sha256: agent.sha256.clone(),
+        listen: sh.listen_addr().to_string(),
+        started_at: started_at.clone(),
+        by: sh.client_of(job_id).unwrap_or_default(),
+        from_ip: sh.from_of(job_id).unwrap_or_default(),
+        key_id: key_fingerprint(sh),
+        old_pid: std::process::id(),
+        files_report: files_report.clone(),
+    };
+    let ho_path = handover_path(root);
+    let ho_tmp = ho_path.with_extension("json.tmp");
+    if let Some(p) = ho_path.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    if let Err(e) = serde_json::to_string_pretty(&ho)
+        .map_err(std::io::Error::other)
+        .and_then(|t| std::fs::write(&ho_tmp, t))
+        .and_then(|()| std::fs::rename(&ho_tmp, &ho_path))
+    {
+        let _ = std::fs::remove_file(&new_exe);
+        let _ = std::fs::remove_file(&ho_tmp);
+        let msg = format!("写交接单失败：{e}");
+        sh.push_job_line(&msg);
+        let rep = make_report(proto::UpgradeOutcome::Failed, proto::failed_step::AGENT_HANDOVER, msg.clone(), None);
+        let _ = crate::upgrade_apply::append_history(root, &rep);
+        return JobOutcome { exit_code: 2, message: msg, report: Some(rep), cancelled: false, handed_over: false };
+    }
+
+    // 4. 改名备份旧 .exe 并换上新 .exe
+    let _ = std::fs::remove_file(&old_exe);
+    if let Err(e) = std::fs::rename(&cur_exe, &old_exe) {
+        let _ = std::fs::remove_file(&new_exe);
+        let _ = std::fs::remove_file(&ho_path);
+        let msg = format!("备份旧代理 exe 为 .old 失败：{e}");
+        sh.push_job_line(&msg);
+        let rep = make_report(proto::UpgradeOutcome::Failed, proto::failed_step::AGENT_HANDOVER, msg.clone(), None);
+        let _ = crate::upgrade_apply::append_history(root, &rep);
+        return JobOutcome { exit_code: 2, message: msg, report: Some(rep), cancelled: false, handed_over: false };
+    }
+    if let Err(e) = std::fs::rename(&new_exe, &cur_exe) {
+        let _ = std::fs::rename(&old_exe, &cur_exe);
+        let _ = std::fs::remove_file(&new_exe);
+        let _ = std::fs::remove_file(&ho_path);
+        let msg = format!("替换代理 exe 失败（已恢复原名）：{e}");
+        sh.push_job_line(&msg);
+        let rep = make_report(
+            proto::UpgradeOutcome::RolledBack,
+            proto::failed_step::AGENT_HANDOVER,
+            msg.clone(),
+            Some(proto::UpgradeRollbackResult { ok: true, message: "替换失败，已保留旧代理".into() }),
+        );
+        let _ = crate::upgrade_apply::append_history(root, &rep);
+        return JobOutcome { exit_code: 1, message: msg, report: Some(rep), cancelled: false, handed_over: false };
+    }
+
+    // 5. 释放监听端口与单实例锁，拉起带 --takeover 的新代理
+    sh.push_job_line("已替换代理 exe，正在释放端口并拉起新代理进行交接...");
+    sh.begin_handover_release();
+
+    let spawn_args: Vec<std::ffi::OsString> = match spawn_args_override {
+        Some(mut a) => {
+            a.push("--takeover".into());
+            a.push(std::process::id().to_string().into());
+            a
+        }
+        None => build_takeover_args(std::env::args_os().skip(1), std::process::id()),
+    };
+
+    let spawned = spawn_detached(&cur_exe, &spawn_args);
+    let mut handover_err: Option<String> = None;
+    match spawned {
+        Ok(mut child) => {
+            let ping_addr = ping_target_addr(sh.listen_addr());
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut ok = false;
+            while Instant::now() < deadline {
+                if let Ok(Some(st)) = child.try_wait() {
+                    handover_err = Some(format!("新代理进程提前退出（退出码 {:?}）", st.code()));
+                    break;
+                }
+                if probe_new_agent_ping(ping_addr, &agent.version) {
+                    ok = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            if ok {
+                sh.push_job_line("新代理已就绪并接管端口，旧代理即将退出");
+                sh.trigger_handover_shutdown();
+                return JobOutcome { exit_code: 0, message: "新代理已接管".into(), report: None, cancelled: false, handed_over: true };
+            }
+            if handover_err.is_none() {
+                handover_err = Some("新代理 20 秒内未应答 /v1/ping".into());
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        Err(e) => {
+            handover_err = Some(format!("拉起新代理失败：{e}"));
+        }
+    }
+
+    // 6. 交接失败：换回旧 exe 并重新接管端口与互斥量
+    let why = handover_err.unwrap_or_else(|| "交接失败".into());
+    let _ = std::fs::remove_file(&new_exe);
+    let _ = std::fs::rename(&cur_exe, &new_exe);
+    let restore_ok = std::fs::rename(&old_exe, &cur_exe).is_ok();
+    let _ = std::fs::remove_file(&new_exe);
+    let _ = std::fs::remove_file(&ho_path);
+    sh.rollback_handover_rebind();
+
+    let msg = if restore_ok {
+        format!("代理交接失败（{why}），已换回旧代理并重新接管端口")
+    } else {
+        format!("代理交接失败（{why}），且回退原 exe 失败，请人工处理")
+    };
+    sh.push_job_line(&msg);
+    let outcome = if restore_ok { proto::UpgradeOutcome::RolledBack } else { proto::UpgradeOutcome::Failed };
+    let rep = make_report(
+        outcome,
+        proto::failed_step::AGENT_HANDOVER,
+        msg.clone(),
+        Some(proto::UpgradeRollbackResult { ok: restore_ok, message: msg.clone() }),
+    );
+    let _ = crate::upgrade_apply::append_history(root, &rep);
+    JobOutcome { exit_code: if restore_ok { 1 } else { 2 }, message: msg, report: Some(rep), cancelled: false, handed_over: false }
+}
+
+fn trial_self_test(exe: &Path, expect_version: &str) -> Result<(), String> {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--self-test")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("启动试跑失败：{e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out = child.wait_with_output().map_err(|e| format!("读取输出失败：{e}"))?;
+                if !status.success() {
+                    let err = crate::token::decode_console(&out.stderr);
+                    return Err(format!("退出码 {:?} {}", status.code(), err.trim()));
+                }
+                if !expect_version.is_empty() {
+                    let combined = format!("{}\n{}", crate::token::decode_console(&out.stdout), crate::token::decode_console(&out.stderr));
+                    if !combined.contains(expect_version) {
+                        return Err(format!("输出中未包含期望版本 {expect_version}：{}", combined.trim()));
+                    }
+                }
+                return Ok(());
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("试跑超时（10 秒）".into());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("等待试跑失败：{e}")),
+        }
+    }
+}
+
+pub(crate) fn build_takeover_args<I>(orig_args: I, old_pid: u32) -> Vec<std::ffi::OsString>
+where
+    I: IntoIterator<Item = std::ffi::OsString>,
+{
+    let mut out = Vec::new();
+    let mut skip_next = false;
+    for arg in orig_args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == "--takeover" {
+            skip_next = true;
+            continue;
+        }
+        out.push(arg);
+    }
+    out.push("--takeover".into());
+    out.push(old_pid.to_string().into());
+    out
+}
+
+fn spawn_detached(exe: &Path, args: &[std::ffi::OsString]) -> std::io::Result<std::process::Child> {
+    let mk = |flags: u32| {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | flags);
+        }
+        #[cfg(not(windows))]
+        let _ = flags;
+        cmd
+    };
+    #[cfg(windows)]
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    #[cfg(not(windows))]
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0;
+
+    mk(CREATE_BREAKAWAY_FROM_JOB).spawn().or_else(|_| mk(0).spawn())
+}
+
+fn ping_target_addr(listen: std::net::SocketAddr) -> std::net::SocketAddr {
+    if listen.ip().is_unspecified() {
+        if listen.is_ipv6() {
+            std::net::SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), listen.port())
+        } else {
+            std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), listen.port())
+        }
+    } else {
+        listen
+    }
+}
+
+fn probe_new_agent_ping(addr: std::net::SocketAddr, expect_version: &str) -> bool {
+    use std::io::{Read, Write};
+    let Ok(mut s) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(800)) else {
+        return false;
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_millis(800)));
+    let _ = s.set_write_timeout(Some(Duration::from_millis(800)));
+    let req = format!("GET /v1/ping HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    if s.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = Vec::new();
+    if s.read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&buf[..split]);
+    if !head.lines().next().is_some_and(|l| l.contains(" 200 ")) {
+        return false;
+    }
+    let body = String::from_utf8_lossy(&buf[split + 4..]);
+    let Ok(ping) = proto::decode::<proto::Ping>(&body) else {
+        return false;
+    };
+    ping.agent == proto::AGENT_NAME && (expect_version.is_empty() || ping.agent_version == expect_version)
+}
+
+/// 启动时交接收尾的结果。
+pub(crate) struct HandoverDone {
+    pub report: proto::UpgradeReport,
+    pub message: String,
+    /// 现在跑的确实是交接单里说的新版。
+    pub ok: bool,
+    /// 可以删的旧代理 exe（`<exe>.old`）。只有 `ok` 时才给；由调用方过一会儿再删。
+    pub stale_old: Option<PathBuf>,
+}
+
+/// 启动时处理 `handover.json` 交接收尾（新进程 `--takeover` 闭环）。
+///
+/// 先核对**正在跑的 exe 的 sha256 是不是交接单里的新版**，对上了才报成功、才允许删 `<exe>.old`。
+/// 对不上（换名被退回、换到一半断电后起来的还是旧版）就报失败，`<exe>.old` 留着不动：它可能是唯一的回退副本。
+pub(crate) fn complete_handover_on_startup(root: &Path, table: &mut crate::jobs::JobTable) -> Option<HandoverDone> {
+    complete_handover_with(root, table, std::env::current_exe().ok())
+}
+
+/// 没有交接单时旁边剩下的 `<exe>.old`：上一次交接已经收完尾，只是当时没删掉。
+pub(crate) fn leftover_old_exe(root: &Path) -> Option<PathBuf> {
+    if handover_path(root).exists() {
+        return None;
+    }
+    let cur = std::env::current_exe().ok()?;
+    let old = old_exe_of(&cur)?;
+    old.is_file().then_some(old)
+}
+
+fn old_exe_of(cur: &Path) -> Option<PathBuf> {
+    let name = cur.file_name()?.to_string_lossy().into_owned();
+    Some(cur.with_file_name(format!("{name}.old")))
+}
+
+pub(crate) fn complete_handover_with(root: &Path, table: &mut crate::jobs::JobTable, cur_exe: Option<PathBuf>) -> Option<HandoverDone> {
+    let ho_path = handover_path(root);
+    let text = std::fs::read_to_string(&ho_path).ok()?;
+    let ho: AgentHandover = serde_json::from_str(&text).ok()?;
+
+    let cur_sha = cur_exe.as_deref().and_then(|p| store::file_sha256(p).ok()).unwrap_or_default();
+    let ok = !cur_sha.is_empty() && cur_sha == ho.to_sha256;
+    let (outcome, exit_code, msg) = if ok {
+        let m = match &ho.files_report {
+            Some(fr) if !fr.message.is_empty() => format!("{}；代理已升级（{} → {}）", fr.message, ho.from_version, ho.to_version),
+            _ => format!("代理已升级并接管：{} → {}", ho.from_version, ho.to_version),
+        };
+        (proto::UpgradeOutcome::Ok, 0, m)
+    } else if cur_sha == ho.from_sha256 {
+        (
+            proto::UpgradeOutcome::RolledBack,
+            1,
+            format!("代理升级没有完成（{} → {}）：现在跑的还是旧版 exe，交接单作废", ho.from_version, ho.to_version),
+        )
+    } else {
+        (
+            proto::UpgradeOutcome::Failed,
+            2,
+            format!(
+                "代理升级没有完成（{} → {}）：现在跑的 exe 既不是交接单里的旧版也不是新版，旁边的 .old 没有动，请人工核对",
+                ho.from_version, ho.to_version
+            ),
+        )
+    };
+    let _ = std::fs::remove_file(&ho_path);
+
+    let mut rep = ho.files_report.clone().unwrap_or_default();
+    // 同一次任务里已经换过文件的，沿用那份报告的编号（和 applied\<编号> 目录对得上）；只升代理的才新取一个。
+    if rep.id.is_empty() {
+        rep.id = format!("{:04}-{}", crate::upgrade_apply::next_seq(root), ho.session);
+    }
+    rep.kind = ho.kind;
+    rep.session = ho.session.clone();
+    rep.outcome = outcome;
+    if rep.started_at.is_empty() {
+        rep.started_at = ho.started_at.clone();
+    }
+    rep.finished_at = now_iso();
+    rep.failed_step = if ok { String::new() } else { proto::failed_step::AGENT_HANDOVER.to_string() };
+    rep.message = msg.clone();
+    rep.rollback = (!ok).then(|| proto::UpgradeRollbackResult { ok: outcome == proto::UpgradeOutcome::RolledBack, message: msg.clone() });
+    rep.by = ho.by.clone();
+    rep.from_ip = ho.from_ip.clone();
+    rep.key_id = ho.key_id.clone();
+
+    table.complete_handover(ho.job_id, exit_code, msg.clone(), Some(rep.clone()));
+    if store::valid_session_id(&ho.session)
+        && let Some(mut s) = SessionState::load(root, &ho.session)
+    {
+        s.state = if ok { proto::UpgradeSessionState::Done } else { proto::UpgradeSessionState::Failed };
+        s.updated_at = now_iso();
+        let _ = s.save(root);
+    }
+    let _ = crate::upgrade_apply::append_history(root, &rep);
+    let stale_old = if ok { cur_exe.as_deref().and_then(old_exe_of).filter(|p| p.is_file()) } else { None };
+    Some(HandoverDone { report: rep, message: msg, ok, stale_old })
+}
 /// 便于单测：`token::base64url` 的转发（测试里要造 Bearer）。
 pub fn base64url(bytes: &[u8]) -> String {
     token::base64url(bytes)
@@ -757,14 +1526,154 @@ mod tests {
 
     #[test]
     fn iso_parse_round_trip() {
-        let t = parse_iso("2026-11-13T03:12:00+08:00").unwrap();
-        let secs = t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-        // 2026-11-13T03:12:00Z（只判 24 小时用，时区误差不影响）
-        assert_eq!(secs, 1794539520, "2026-11-13T03:12:00Z");
+        let t_pos = parse_iso("2026-11-13T03:12:00+08:00").unwrap();
+        let secs_pos = t_pos.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        // 2026-11-13T03:12:00+08:00 == 2026-11-12T19:12:00Z
+        assert_eq!(secs_pos, 1794539520 - 8 * 3600);
+
+        let t_neg = parse_iso("2026-11-12T14:12:00-05:00").unwrap();
+        assert_eq!(t_neg.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(), 1794539520 - 8 * 3600);
+
+        let t_z = parse_iso("2026-11-12T19:12:00Z").unwrap();
+        assert_eq!(t_z.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(), 1794539520 - 8 * 3600);
+
         assert!(parse_iso("garbage").is_none());
         assert!(parse_iso("2026-11-13").is_none(), "没有 T 不算");
     }
 
+    #[test]
+    fn build_takeover_args_strips_old_takeover_and_appends_new_pid() {
+        let args = build_takeover_args(
+            ["--mock", "--takeover", "123", "--root", "D:\\r"].into_iter().map(Into::into),
+            456,
+        );
+        assert_eq!(
+            args,
+            vec![
+                std::ffi::OsString::from("--mock"),
+                "--root".into(),
+                "D:\\r".into(),
+                "--takeover".into(),
+                "456".into(),
+            ]
+        );
+    }
+
+    /// 备一个「重启后」的现场：一个被标成 lost 的交接任务、一个 applying 的会话、一张交接单、三份 exe。
+    /// 返回（根，任务号，正在跑的 exe，`.old`）。`running` 决定正在跑的那份内容是新版、旧版还是别的。
+    fn handover_scene(tag: &str, running: &[u8], files_report: Option<proto::UpgradeReport>) -> (PathBuf, u64, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("upgrade-handover-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("run/gui/jobs")).unwrap();
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+
+        let (mut table, _) = crate::jobs::JobTable::load(dir.join("run/gui/jobs"));
+        let id = table.create_local(crate::jobs::NewJob {
+            kind: proto::JobKindName::UpgradeAgent,
+            args: proto::JobArgs::default(),
+            label: "升级代理".into(),
+            by: "TEST\\u".into(),
+            from: "127.0.0.1".into(),
+            confirm: true,
+            note: String::new(),
+            chain: vec![],
+        });
+        drop(table);
+
+        let sess = SessionState { id: "u-ho1".into(), state: proto::UpgradeSessionState::Applying, ..Default::default() };
+        sess.save(&dir).unwrap();
+
+        let exe = dir.join("bin").join("agent.exe");
+        let old = dir.join("bin").join("agent.exe.old");
+        std::fs::write(&exe, running).unwrap();
+        std::fs::write(&old, b"old-agent").unwrap();
+
+        let ho = AgentHandover {
+            job_id: id,
+            session: "u-ho1".into(),
+            kind: proto::JobKindName::UpgradeAgent,
+            from_version: "0.1.0".into(),
+            from_sha256: sha256_hex(b"old-agent"),
+            to_version: "0.1.1".into(),
+            to_sha256: sha256_hex(b"new-agent"),
+            listen: "127.0.0.1:8600".into(),
+            started_at: now_iso(),
+            by: "TEST\\u".into(),
+            from_ip: "127.0.0.1".into(),
+            key_id: "12345678".into(),
+            old_pid: 99999,
+            files_report,
+        };
+        let hp = handover_path(&dir);
+        std::fs::create_dir_all(hp.parent().unwrap()).unwrap();
+        std::fs::write(&hp, serde_json::to_string_pretty(&ho).unwrap()).unwrap();
+        (dir, id, exe, old)
+    }
+
+    #[test]
+    fn complete_handover_finishes_job_session_and_history() {
+        let (dir, id, exe, old) = handover_scene("ok", b"new-agent", None);
+        let (mut table2, _) = crate::jobs::JobTable::load(dir.join("run/gui/jobs"));
+        assert_eq!(table2.get(id).unwrap().state, proto::JobState::Lost);
+        let done = complete_handover_with(&dir, &mut table2, Some(exe)).unwrap();
+        assert!(done.ok);
+        assert_eq!(done.report.outcome, proto::UpgradeOutcome::Ok);
+        assert!(done.message.contains("0.1.0 → 0.1.1"), "{}", done.message);
+        assert_eq!(done.stale_old.as_deref(), Some(old.as_path()), "对上了才把 .old 交出去删");
+        assert!(old.is_file(), "这个函数自己不删 .old：旧进程可能还在等新进程应答，要留给它回退用");
+        assert_eq!(table2.get(id).unwrap().state, proto::JobState::Done);
+        assert_eq!(table2.get(id).unwrap().exit_code, Some(0));
+        assert_eq!(SessionState::load(&dir, "u-ho1").unwrap().state, proto::UpgradeSessionState::Done);
+        assert!(!handover_path(&dir).exists(), "交接单应被清理");
+        assert!(store::upgrade_dir(&dir).join("history.jsonl").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handover_is_not_reported_as_success_when_the_running_exe_is_still_the_old_one() {
+        // 换名被退回（或换到一半断电后起来的还是旧版），交接单却还在：不能报成功，也不能删 .old。
+        let (dir, id, exe, old) = handover_scene("stale", b"old-agent", None);
+        let (mut table2, _) = crate::jobs::JobTable::load(dir.join("run/gui/jobs"));
+        let done = complete_handover_with(&dir, &mut table2, Some(exe)).unwrap();
+        assert!(!done.ok);
+        assert_eq!(done.report.outcome, proto::UpgradeOutcome::RolledBack);
+        assert_eq!(done.report.failed_step, proto::failed_step::AGENT_HANDOVER);
+        assert!(done.stale_old.is_none(), "没对上就不交出 .old");
+        assert!(old.is_file(), ".old 原样留着");
+        assert_eq!(table2.get(id).unwrap().exit_code, Some(1), "任务不能记成 0");
+        assert_eq!(SessionState::load(&dir, "u-ho1").unwrap().state, proto::UpgradeSessionState::Failed);
+        assert!(!handover_path(&dir).exists(), "交接单作废，下次启动不再重复报");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 既不是旧版也不是新版：算失败，要人看。
+        let (dir, id, exe, old) = handover_scene("unknown", b"something-else", None);
+        let (mut table2, _) = crate::jobs::JobTable::load(dir.join("run/gui/jobs"));
+        let done = complete_handover_with(&dir, &mut table2, Some(exe)).unwrap();
+        assert_eq!(done.report.outcome, proto::UpgradeOutcome::Failed);
+        assert!(done.stale_old.is_none() && old.is_file());
+        assert_eq!(table2.get(id).unwrap().exit_code, Some(2));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 连正在跑的 exe 都读不到：一样不报成功。
+        let (dir, _id, _exe, old) = handover_scene("noexe", b"new-agent", None);
+        let (mut table2, _) = crate::jobs::JobTable::load(dir.join("run/gui/jobs"));
+        let done = complete_handover_with(&dir, &mut table2, None).unwrap();
+        assert!(!done.ok && done.stale_old.is_none() && old.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handover_report_keeps_the_id_of_the_file_upgrade_it_belongs_to() {
+        // 同一次任务先换了文件（applied\0001-u-ho1），再交接代理：报告编号要和那个目录对得上，不能再取下一个号。
+        let files = proto::UpgradeReport { id: "0001-u-ho1".into(), message: "换了 3 个文件".into(), ..Default::default() };
+        let (dir, _id, exe, _old) = handover_scene("seq", b"new-agent", Some(files));
+        std::fs::create_dir_all(store::upgrade_dir(&dir).join("applied").join("0001-u-ho1")).unwrap();
+        let (mut table2, _) = crate::jobs::JobTable::load(dir.join("run/gui/jobs"));
+        let done = complete_handover_with(&dir, &mut table2, Some(exe)).unwrap();
+        assert_eq!(done.report.id, "0001-u-ho1");
+        assert!(done.message.starts_with("换了 3 个文件"), "{}", done.message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn fresh_sessions_are_not_expired() {
         let s = SessionState { updated_at: now_iso(), ..Default::default() };

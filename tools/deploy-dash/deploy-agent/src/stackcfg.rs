@@ -239,11 +239,28 @@ fn set_toml_section_kv(src: &str, section: &str, key: &str, value_literal: &str)
     out
 }
 
+fn check_toml_safe_str(field: &str, val: &str) -> Result<(), String> {
+    if val.len() > 260 {
+        return Err(format!("{field} 太长（超过 260 个字符）"));
+    }
+    if val.chars().any(|c| c.is_control() || c == '"' || c == '\\') {
+        return Err(format!("{field} 不能包含引号、反斜杠或控制字符"));
+    }
+    Ok(())
+}
+
 pub fn update_services_toml(stack_toml: &Path, u: &ServicesPortUpdate) -> Result<(), String> {
+    update_services_toml_with_agent_port(stack_toml, u, None)
+}
+
+pub fn update_services_toml_with_agent_port(stack_toml: &Path, u: &ServicesPortUpdate, agent_port: Option<u16>) -> Result<(), String> {
     let ports = [("database", u.database), ("backend", u.backend), ("rs_server", u.rs_server), ("frontend", u.frontend)];
     for (name, p) in ports {
         if p == 0 {
             return Err(format!("{name} 端口不能为 0"));
+        }
+        if agent_port == Some(p) {
+            return Err(format!("{name} 端口 {p} 与代理监听端口冲突，不能占用"));
         }
     }
     for i in 0..ports.len() {
@@ -253,29 +270,36 @@ pub fn update_services_toml(stack_toml: &Path, u: &ServicesPortUpdate) -> Result
             }
         }
     }
+    let def_path = stack_toml.with_file_name("stack.default.toml");
     let src = if stack_toml.is_file() {
         std::fs::read_to_string(stack_toml).map_err(|e| format!("读取 stack.toml 失败: {e}"))?
+    } else if def_path.is_file() {
+        std::fs::read_to_string(&def_path).map_err(|e| format!("读取 stack.default.toml 失败: {e}"))?
     } else {
-        let def = stack_toml.with_file_name("stack.default.toml");
-        if def.is_file() {
-            std::fs::read_to_string(&def).map_err(|e| format!("读取 stack.default.toml 失败: {e}"))?
-        } else {
-            return Err("找不到 stack.toml 或 stack.default.toml".into());
-        }
+        return Err("找不到 stack.toml 或 stack.default.toml".into());
     };
-    let protect = crate::config::stack_protect_ports(stack_toml);
+    let mut protect = crate::config::stack_protect_ports(stack_toml);
+    if def_path.is_file() {
+        for p in crate::config::stack_protect_ports(&def_path) {
+            if !protect.contains(&p) {
+                protect.push(p);
+            }
+        }
+    }
     for (name, p) in ports {
         if protect.contains(&p) {
             return Err(format!("{name} 端口 {p} 在保护名单 protect_ports 里，不能占用"));
         }
     }
-    let mut next = src;
+    let mut next = src.trim_start_matches('\u{feff}').to_string();
     for (sec, p) in ports {
         next = set_toml_section_kv(&next, sec, "port", &p.to_string());
     }
     next = set_toml_section_kv(&next, "listen", "loopback_only", if u.loopback_only { "true" } else { "false" });
-    if let Some(name) = u.stack_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if !name.chars().any(|c| c.is_control() || c == '"') {
+    if let Some(raw) = u.stack_name.as_deref() {
+        let name = raw.trim();
+        if !name.is_empty() {
+            check_toml_safe_str("stack_name", name)?;
             next = set_toml_section_kv(&next, "stack", "name", &format!("\"{name}\""));
         }
     }
@@ -296,14 +320,21 @@ pub fn update_services_toml(stack_toml: &Path, u: &ServicesPortUpdate) -> Result
 }
 
 pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String> {
-    let Ok(raw) = std::fs::read_to_string(stack_toml) else { return Ok(()) };
-    let Ok(t) = raw.trim_start_matches('\u{feff}').parse::<toml::Table>() else { return Ok(()) };
+    if !stack_toml.is_file() {
+        return Ok(());
+    }
+    let raw = std::fs::read_to_string(stack_toml).map_err(|e| format!("读取 stack.toml 失败: {e}"))?;
+    let t = raw.trim_start_matches('\u{feff}').parse::<toml::Table>().map_err(|e| format!("解析 stack.toml 失败: {e}"))?;
     let sec = |name: &str| t.get(name).and_then(|v| v.as_table());
     let loopback = sec("listen").and_then(|l| l.get("loopback_only")).and_then(|v| v.as_bool()).unwrap_or(false);
     let bind_host = if loopback { "127.0.0.1" } else { "0.0.0.0" };
-    let db_port = sec("database").and_then(|s| s.get("port")).and_then(|v| v.as_integer()).unwrap_or(8009);
-    let be_port = sec("backend").and_then(|s| s.get("port")).and_then(|v| v.as_integer()).unwrap_or(8022);
-    let rs_port = sec("rs_server").and_then(|s| s.get("port")).and_then(|v| v.as_integer()).unwrap_or(9098);
+    let port_of = |name: &str, default: i64| -> Result<u16, String> {
+        let p = sec(name).and_then(|s| s.get("port")).and_then(|v| v.as_integer()).unwrap_or(default);
+        u16::try_from(p).ok().filter(|&v| v > 0).ok_or_else(|| format!("{name}.port 非法（{p}）"))
+    };
+    let db_port = port_of("database", 8009)?;
+    let be_port = port_of("backend", 8022)?;
+    let rs_port = port_of("rs_server", 9098)?;
 
     let proj = sec("project");
     let e3d_root = proj.map(|p| text(p.get("e3d_root")).replace('\\', "/")).unwrap_or_default();
@@ -312,14 +343,29 @@ pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String>
     let proj_mdb = proj.map(|p| text(p.get("mdb"))).filter(|s| !s.is_empty()).unwrap_or_else(|| "ALL".into());
     let e3d_ver = proj.map(|p| text(p.get("e3d_version"))).unwrap_or_default();
 
+    if !e3d_root.is_empty() {
+        check_toml_safe_str("project.e3d_root", &e3d_root)?;
+    }
+    if !proj_name.is_empty() {
+        check_toml_safe_str("project.name", &proj_name)?;
+    }
+    if !proj_code.is_empty() && !proj_code.trim().chars().all(|c| c.is_ascii_digit()) {
+        return Err("project.code 必须为整数".into());
+    }
+    check_toml_safe_str("project.mdb", &proj_mdb)?;
+    if !e3d_ver.is_empty() {
+        check_toml_safe_str("project.e3d_version", &e3d_ver)?;
+    }
+
     let be_path = root.join("work/backend/DbOption.toml");
     if be_path.is_file() {
         let mut s = std::fs::read_to_string(&be_path).map_err(|e| format!("读取 backend DbOption.toml 失败: {e}"))?;
         if !e3d_root.is_empty() { s = set_toml_top_level_kv(&s, "project_path", &format!("\"{e3d_root}\"")); }
         if !proj_name.is_empty() { s = set_toml_top_level_kv(&s, "project_name", &format!("\"{proj_name}\"")); }
         if !proj_code.is_empty() {
-            s = set_toml_top_level_kv(&s, "project_code", &proj_code);
-            s = set_toml_top_level_kv(&s, "surreal_ns", &format!("\"{proj_code}\""));
+            let code_trimmed = proj_code.trim();
+            s = set_toml_top_level_kv(&s, "project_code", code_trimmed);
+            s = set_toml_top_level_kv(&s, "surreal_ns", &format!("\"{code_trimmed}\""));
         }
         s = set_toml_top_level_kv(&s, "mdb_name", &format!("\"{proj_mdb}\""));
         if !e3d_ver.is_empty() { s = set_toml_top_level_kv(&s, "e3d_version", &format!("\"{e3d_ver}\"")); }
@@ -335,8 +381,9 @@ pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String>
         if !e3d_root.is_empty() { s = set_toml_top_level_kv(&s, "project_path", &format!("\"{e3d_root}\"")); }
         if !proj_name.is_empty() { s = set_toml_top_level_kv(&s, "project_name", &format!("\"{proj_name}\"")); }
         if !proj_code.is_empty() {
-            s = set_toml_top_level_kv(&s, "project_code", &proj_code);
-            s = set_toml_top_level_kv(&s, "surreal_ns", &format!("\"{proj_code}\""));
+            let code_trimmed = proj_code.trim();
+            s = set_toml_top_level_kv(&s, "project_code", code_trimmed);
+            s = set_toml_top_level_kv(&s, "surreal_ns", &format!("\"{code_trimmed}\""));
         }
         s = set_toml_top_level_kv(&s, "mdb_name", &format!("\"{proj_mdb}\""));
         if !e3d_ver.is_empty() { s = set_toml_top_level_kv(&s, "e3d_version", &format!("\"{e3d_ver}\"")); }
@@ -387,5 +434,42 @@ mod tests {
         assert!(check_project(&ProjectForm { code: "15a".into(), ..ok.clone() }).is_err());
         assert!(check_project(&ProjectForm { name: "x\"y".into(), ..ok.clone() }).is_err());
         assert!(check_project(&ProjectForm { e3d_root: "D:\\a\nb".into(), ..ok }).is_err());
+    }
+
+    #[test]
+    fn update_services_toml_rejects_backslash_injection_default_protect_and_agent_port() {
+        let dir = std::env::temp_dir().join(format!("deploy-agent-stackcfg-upd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let def = dir.join("stack.default.toml");
+        let toml_p = dir.join("stack.toml");
+        std::fs::write(&def, "[guard]\nprotect_ports = [9999]\n[database]\nport = 8009\n[backend]\nport = 8022\n[rs_server]\nport = 9098\n[frontend]\nport = 3100\n").unwrap();
+
+        let base = ServicesPortUpdate { database: 18009, backend: 18022, rs_server: 19098, frontend: 13100, loopback_only: true, stack_name: Some("s1".into()), reset_work: false };
+        // stack_name 含反斜杠或引号：不能静默跳过，直接回 Err
+        let inj = ServicesPortUpdate { stack_name: Some("bad\\".into()), ..base.clone() };
+        assert!(update_services_toml_with_agent_port(&toml_p, &inj, Some(8600)).unwrap_err().contains("反斜杠"));
+        let quote_inj = ServicesPortUpdate { stack_name: Some("a\"b".into()), ..base.clone() };
+        assert!(update_services_toml_with_agent_port(&toml_p, &quote_inj, Some(8600)).is_err());
+
+        // stack.default.toml 的 protect_ports 也要拦截
+        let prot_hit = ServicesPortUpdate { database: 9999, ..base.clone() };
+        assert!(update_services_toml_with_agent_port(&toml_p, &prot_hit, Some(8600)).unwrap_err().contains("protect_ports"));
+
+        // 代理监听端口冲突拦截
+        let agent_hit = ServicesPortUpdate { frontend: 8600, ..base.clone() };
+        assert!(update_services_toml_with_agent_port(&toml_p, &agent_hit, Some(8600)).unwrap_err().contains("冲突"));
+
+        // 正常写入并同步 work/backend/DbOption.toml
+        std::fs::create_dir_all(dir.join("work/backend")).unwrap();
+        std::fs::write(dir.join("work/backend/DbOption.toml"), "v_port = 8009\n").unwrap();
+        update_services_toml_with_agent_port(&toml_p, &base, Some(8600)).unwrap();
+        assert!(std::fs::read_to_string(&toml_p).unwrap().contains("name = \"s1\""));
+        assert!(std::fs::read_to_string(dir.join("work/backend/DbOption.toml")).unwrap().contains("v_port = 18009"));
+
+        // sync_work_dboptions 拦截非法 project 字段
+        std::fs::write(&toml_p, "[project]\nname = \"evil\\\\\"\ncode = \"abc\"\n").unwrap();
+        assert!(sync_work_dboptions(&dir, &toml_p).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

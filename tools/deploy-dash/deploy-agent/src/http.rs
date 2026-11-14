@@ -2,6 +2,7 @@
 //! 每个连接只处理一个请求，应答写完就 `Connection: close`（面板的 `http.rs` 本来就是 close）。
 //! 不支持请求体分块（`Transfer-Encoding`）——客户端都是自己人，体都很小。
 
+use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -59,20 +60,54 @@ impl Request {
 pub struct Response {
     pub status: u16,
     pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
+    pub body: Cow<'static, [u8]>,
+}
+
+pub trait IntoHtmlBody {
+    fn into_html_bytes(self) -> Cow<'static, [u8]>;
+}
+
+impl IntoHtmlBody for &'static str {
+    fn into_html_bytes(self) -> Cow<'static, [u8]> {
+        Cow::Borrowed(self.as_bytes())
+    }
+}
+
+impl IntoHtmlBody for &'static [u8] {
+    fn into_html_bytes(self) -> Cow<'static, [u8]> {
+        Cow::Borrowed(self)
+    }
+}
+
+impl IntoHtmlBody for Cow<'static, [u8]> {
+    fn into_html_bytes(self) -> Cow<'static, [u8]> {
+        self
+    }
+}
+
+impl IntoHtmlBody for Vec<u8> {
+    fn into_html_bytes(self) -> Cow<'static, [u8]> {
+        Cow::Owned(self)
+    }
+}
+
+impl IntoHtmlBody for String {
+    fn into_html_bytes(self) -> Cow<'static, [u8]> {
+        Cow::Owned(self.into_bytes())
+    }
 }
 
 impl Response {
     pub fn json(status: u16, body: String) -> Self {
-        Self { status, headers: vec![("Content-Type".into(), "application/json; charset=utf-8".into())], body: body.into_bytes() }
+        Self { status, headers: vec![("Content-Type".into(), "application/json; charset=utf-8".into())], body: Cow::Owned(body.into_bytes()) }
     }
 
-    pub fn html(status: u16, body: &'static str) -> Self {
-        Self { status, headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())], body: body.as_bytes().to_vec() }
+    pub fn html(status: u16, body: impl IntoHtmlBody) -> Self {
+        Self { status, headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())], body: body.into_html_bytes() }
     }
 
     pub fn empty(status: u16) -> Self {
-        Self { status, headers: Vec::new(), body: Vec::new() }
+        Self { status, headers: Vec::new(), body: Cow::Borrowed(&[]) }
     }
 
     pub fn with_header(mut self, k: &str, v: &str) -> Self {
@@ -91,17 +126,18 @@ pub enum ReadError {
 }
 
 pub async fn read_request(stream: &mut TcpStream, peer: SocketAddr, local: SocketAddr, timeout: Duration) -> Result<Request, ReadError> {
-    match tokio::time::timeout(timeout, read_inner(stream, peer, local)).await {
-        Ok(r) => r,
-        Err(_) => Err(ReadError::Gone),
-    }
+    read_inner(stream, peer, local, timeout).await
 }
 
-async fn read_inner(stream: &mut TcpStream, peer: SocketAddr, local: SocketAddr) -> Result<Request, ReadError> {
+async fn read_inner(stream: &mut TcpStream, peer: SocketAddr, local: SocketAddr, timeout: Duration) -> Result<Request, ReadError> {
     let mut buf: Vec<u8> = Vec::with_capacity(2048);
     let mut chunk = [0u8; 4096];
+    let head_deadline = tokio::time::Instant::now() + timeout;
     let (head_len, mut req) = loop {
-        let n = stream.read(&mut chunk).await.map_err(|_| ReadError::Gone)?;
+        let n = match tokio::time::timeout_at(head_deadline, stream.read(&mut chunk)).await {
+            Ok(Ok(n)) => n,
+            _ => return Err(ReadError::Gone),
+        };
         if n == 0 {
             return Err(ReadError::Gone);
         }
@@ -132,17 +168,37 @@ async fn read_inner(stream: &mut TcpStream, peer: SocketAddr, local: SocketAddr)
     if req.header("transfer-encoding").is_some() {
         return Err(ReadError::Status(411, "请求体不支持分块，请带 Content-Length"));
     }
-    let len: usize = match req.header("content-length") {
-        None => 0,
-        Some(v) => v.parse().map_err(|_| ReadError::Status(400, "Content-Length 不是数字"))?,
+    let mut cl_iter = req.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("content-length"));
+    let len: usize = match (cl_iter.next(), cl_iter.next()) {
+        (None, _) => 0,
+        (Some(_), Some(_)) => return Err(ReadError::Status(400, "重复的 Content-Length 头")),
+        (Some((_, v)), None) => v.parse().map_err(|_| ReadError::Status(400, "Content-Length 不是数字"))?,
     };
     let limit = body_limit_for(&req.path);
     if len > limit {
         return Err(ReadError::Status(413, "请求体太大"));
     }
+    let is_upload = limit > MAX_BODY;
+    let body_max_deadline = if is_upload {
+        tokio::time::Instant::now() + (timeout * 10).max(Duration::from_secs(300))
+    } else {
+        head_deadline
+    };
     let mut body = buf.split_off(head_len);
     while body.len() < len {
-        let n = stream.read(&mut chunk).await.map_err(|_| ReadError::Gone)?;
+        let now = tokio::time::Instant::now();
+        if now >= body_max_deadline {
+            return Err(ReadError::Gone);
+        }
+        let step_deadline = if is_upload {
+            (now + timeout).min(body_max_deadline)
+        } else {
+            body_max_deadline
+        };
+        let n = match tokio::time::timeout_at(step_deadline, stream.read(&mut chunk)).await {
+            Ok(Ok(n)) => n,
+            _ => return Err(ReadError::Gone),
+        };
         if n == 0 {
             return Err(ReadError::Gone);
         }
@@ -174,14 +230,15 @@ pub async fn write_response(stream: &mut TcpStream, resp: &Response) -> std::io:
     Ok(())
 }
 
-/// 出错应答写完后，把对方还在发的东西读掉（最多 1 秒、1 MB）再关：
+/// 出错应答写完后，把对方还在发的东西读掉（最多 2 秒 / 单次静默 250ms / 16 MiB）再关：
 /// 直接关一个还有没读的数据的连接，Windows 会发 RST，对方可能连应答都收不到。
 pub async fn linger(stream: &mut TcpStream) {
     let mut sink = [0u8; 8192];
     let mut total = 0usize;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-    while total < 1024 * 1024 {
-        match tokio::time::timeout_at(deadline, stream.read(&mut sink)).await {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while total < 16 * 1024 * 1024 {
+        let idle = (tokio::time::Instant::now() + Duration::from_millis(250)).min(deadline);
+        match tokio::time::timeout_at(idle, stream.read(&mut sink)).await {
             Ok(Ok(n)) if n > 0 => total += n,
             _ => break,
         }
@@ -319,5 +376,27 @@ mod tests {
         assert_eq!(body_limit_for("/v1/services/upgrade"), MAX_BODY);
         assert_eq!(body_limit_for("/v1/services/upload/x"), MAX_BODY);
         assert_eq!(MAX_SERVICE_UPLOAD_BODY, 4 * 1024 * 1024, "网页一块 2 MiB，留一倍余量");
+    }
+
+    #[test]
+    fn html_response_borrows_static_without_copying() {
+        let r = Response::html(200, "<h1>ok</h1>");
+        assert!(matches!(r.body, Cow::Borrowed(_)));
+        assert_eq!(r.body.as_ref(), b"<h1>ok</h1>");
+    }
+
+    #[tokio::test]
+    async fn duplicate_content_length_is_rejected_with_400() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut s, peer) = listener.accept().await.unwrap();
+            let local = s.local_addr().unwrap();
+            read_request(&mut s, peer, local, Duration::from_secs(2)).await
+        });
+        let mut cli = TcpStream::connect(addr).await.unwrap();
+        cli.write_all(b"POST /v1/jobs HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}").await.unwrap();
+        let res = srv.await.unwrap();
+        assert!(matches!(res, Err(ReadError::Status(400, _))));
     }
 }

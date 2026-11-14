@@ -52,6 +52,8 @@ pub struct Outcome {
     pub report: proto::UpgradeReport,
     /// 给任务输出用的行（已经按顺序）。
     pub lines: Vec<String>,
+    /// 是否在 `wait_idle` 安全阶段被取消。
+    pub cancelled: bool,
 }
 
 /// 运行时的外部依赖：快照、停起、增量同步开关、日志。
@@ -68,6 +70,16 @@ pub trait Env {
     fn line(&self, text: &str);
     /// 睡觉（单测可以缩到 0）。
     fn sleep(&self, d: Duration);
+    /// 是否收到取消请求（仅 `wait_idle` 可安全中断）。
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+    /// 标记当前是否处于可安全取消的等待空闲阶段。
+    fn set_cancellable(&self, _cancellable: bool) {}
+    /// mock 模式测试注入的故障点（如 `"swap"`）。
+    fn mock_fail_step(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// 检查的结论。
@@ -92,16 +104,18 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
 
     // ── 1. 看一眼（preflight） ──
     let snap0 = env.snapshot();
-    let services_running = snap0.as_ref().map(|s| s.services.iter().any(|sv| sv.state == proto::SvcState::Ok)).unwrap_or(false);
+    let services_running = snap0.as_ref().map(|s| s.services.iter().any(|sv| sv.state == proto::SvcState::Ok || sv.pid != 0)).unwrap_or(false);
     let queue_paused = snap0.as_ref().and_then(|s| s.backend.as_ref().map(|b| b.queue_paused)).unwrap_or(false);
     let unhealthy: Vec<String> = snap0
         .as_ref()
         .map(|s| s.services.iter().filter(|sv| sv.enabled && sv.state != proto::SvcState::Ok).map(|sv| format!("{}（{}）", sv.svc.title(), if sv.reason.is_empty() { "不正常" } else { &sv.reason })).collect())
         .unwrap_or_default();
+    let pre_seq = apply::next_seq(&p.root);
+    let pre_id = format!("{pre_seq:04}-{}", p.session);
     if services_running && !unhealthy.is_empty() && !p.ignore_unhealthy {
         let msg = format!("升级前就有服务不正常：{}。没动手（确认要升就带 ignore_unhealthy）", unhealthy.join("、"));
         say(env, &mut lines, msg.clone());
-        return Outcome { report: report_of(p, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::PREFLIGHT, msg, false, None, 0, 0, 0, vec![], vec![]), lines };
+        return Outcome { report: report_of(p, &pre_id, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::PREFLIGHT, msg, false, None, 0, 0, 0, vec![], vec![]), lines, cancelled: false };
     }
 
     // 判一遍（文件可能又被谁动过，以现在为准）
@@ -120,17 +134,18 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
     if p.kind == proto::JobKindName::Upgrade && decision.nothing_to_do() {
         let msg = "没有要换的文件：这一版和装的一样".to_string();
         say(env, &mut lines, msg.clone());
-        return Outcome { report: report_of(p, started_at, proto::UpgradeOutcome::NothingToDo, proto::failed_step::NONE, msg, services_running, None, 0, 0, 0, vec![], vec![]), lines };
+        return Outcome { report: report_of(p, &pre_id, started_at, proto::UpgradeOutcome::NothingToDo, proto::failed_step::NONE, msg, services_running, None, 0, 0, 0, vec![], vec![]), lines, cancelled: false };
     }
 
     // 应用目录
     let seq = apply::next_seq(&p.root);
+    let applied_id = format!("{seq:04}-{}", p.session);
     let applied = match Applied::create(&p.root, seq, &p.session) {
         Ok(a) => a,
         Err(e) => {
             let msg = format!("建应用目录失败：{e}");
             say(env, &mut lines, msg.clone());
-            return Outcome { report: report_of(p, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::PREFLIGHT, msg, services_running, None, 0, 0, 0, vec![], vec![]), lines };
+            return Outcome { report: report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::PREFLIGHT, msg, services_running, None, 0, 0, 0, vec![], vec![]), lines, cancelled: false };
         }
     };
     let mut journal_begin = JournalLine {
@@ -145,25 +160,47 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
     if let Err(e) = applied.append(journal_begin) {
         let msg = format!("写换文件日志失败：{e}。什么都没动");
         say(env, &mut lines, msg.clone());
-        return Outcome { report: report_of(p, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::PREFLIGHT, msg, services_running, None, 0, 0, 0, vec![], vec![]), lines };
+        return Outcome { report: report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::PREFLIGHT, msg, services_running, None, 0, 0, 0, vec![], vec![]), lines, cancelled: false };
     }
 
     let mut downtime: Option<Instant> = None;
 
     // ── 2. 要停服务时：先关增量同步，再等后端空下来 ──
     if needs_stop && services_running {
+        env.set_cancellable(true);
         if !queue_paused {
             match env.set_increments(false) {
                 Some(true) => say(env, &mut lines, "先把增量同步关上（升级完会恢复成原来的样子）".into()),
                 _ => say(env, &mut lines, "增量同步没关成：继续（后端可能还有活）".into()),
             }
         }
-        if let Some(msg) = wait_idle(env, p.wait_idle_secs) {
-            // 等不到：把增量同步恢复成原样，什么都没动
+        if env.is_cancelled() {
+            env.set_cancellable(false);
             restore_increments(env, queue_paused);
-            let text = format!("后端一直在忙（{msg}），没动手");
+            let text = "已取消升级（等待后端空闲阶段取消，尚未停止服务，已恢复增量同步）".to_string();
+            let _ = applied.append(JournalLine { op: apply::op::ABORTED.into(), why: text.clone(), ..Default::default() });
             say(env, &mut lines, text.clone());
-            return Outcome { report: report_of(p, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::WAIT_IDLE, text, services_running, None, 0, 0, 0, vec![], vec![]), lines };
+            let report = report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::WAIT_IDLE, text, services_running, None, 0, 0, 0, vec![], vec![]);
+            return Outcome { report, lines, cancelled: true };
+        }
+        match wait_idle(env, p.wait_idle_secs, p.ignore_unhealthy) {
+            WaitIdle::Ready => {}
+            WaitIdle::Cancelled => {
+                restore_increments(env, queue_paused);
+                let text = "已取消升级（等待后端空闲阶段取消，尚未停止服务，已恢复增量同步）".to_string();
+                let _ = applied.append(JournalLine { op: apply::op::ABORTED.into(), why: text.clone(), ..Default::default() });
+                say(env, &mut lines, text.clone());
+                let report = report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::WAIT_IDLE, text, services_running, None, 0, 0, 0, vec![], vec![]);
+                return Outcome { report, lines, cancelled: true };
+            }
+            WaitIdle::Busy(msg) => {
+                // 等不到：把增量同步恢复成原样，什么都没动
+                restore_increments(env, queue_paused);
+                let text = format!("后端一直在忙（{msg}），没动手");
+                let _ = applied.append(JournalLine { op: apply::op::ABORTED.into(), why: text.clone(), ..Default::default() });
+                say(env, &mut lines, text.clone());
+                return Outcome { report: report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::WAIT_IDLE, text, services_running, None, 0, 0, 0, vec![], vec![]), lines, cancelled: false };
+            }
         }
         say(env, &mut lines, "后端空下来了".into());
 
@@ -177,14 +214,16 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
             Ok(r) => {
                 restore_increments(env, queue_paused);
                 let text = format!("停不下来：stack down 退出码 {}（{}），什么都没换", r.code, r.last());
+                let _ = applied.append(JournalLine { op: apply::op::ABORTED.into(), why: text.clone(), ..Default::default() });
                 say(env, &mut lines, text.clone());
-                return Outcome { report: report_of(p, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::DOWN, text, services_running, None, 0, 0, 0, vec![], vec![]), lines };
+                return Outcome { report: report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::DOWN, text, services_running, None, 0, 0, 0, vec![], vec![]), lines, cancelled: false };
             }
             Err(e) => {
                 restore_increments(env, queue_paused);
                 let text = format!("停不下来：{e:#}，什么都没换");
+                let _ = applied.append(JournalLine { op: apply::op::ABORTED.into(), why: text.clone(), ..Default::default() });
                 say(env, &mut lines, text.clone());
-                return Outcome { report: report_of(p, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::DOWN, text, services_running, None, 0, 0, 0, vec![], vec![]), lines };
+                return Outcome { report: report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::DOWN, text, services_running, None, 0, 0, 0, vec![], vec![]), lines, cancelled: false };
             }
         }
         if let Err(e) = applied.append(JournalLine { op: apply::op::STOPPED.into(), ..Default::default() }) {
@@ -193,45 +232,72 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
     }
 
     // ── 4. 换文件 ──
-    let swap = if p.kind == proto::JobKindName::Rollback { do_rollback(p, env, &mut lines) } else { do_upgrade(p, env, &mut lines, &applied, &decision) };
-    if let Err(msg) = swap {
-        // 换文件中途失败：先换回
-        let (restored, errs) = apply::rollback(&p.root, &applied);
-        if let Err(e) = applied.append(JournalLine { op: apply::op::ROLLBACK_BEGIN.into(), why: msg.clone(), ..Default::default() }) {
-            say(env, &mut lines, format!("写日志失败（rollback_begin）：{e}"));
+    let swap: Result<u32, String> = if p.kind == proto::JobKindName::Rollback {
+        do_rollback(p, env, &mut lines)
+    } else {
+        do_upgrade(p, env, &mut lines, &applied, &decision).map(|()| 0)
+    };
+    let restored_on_rollback = match swap {
+        Ok(n) => n,
+        Err(msg) => {
+            if p.kind == proto::JobKindName::Rollback {
+                let _ = applied.append(JournalLine { op: apply::op::ABORTED.into(), why: msg.clone(), ..Default::default() });
+                if services_running {
+                    let _ = restart_and_check(p, env, &mut lines);
+                }
+                restore_increments(env, queue_paused);
+                let text = format!("回滚换文件没成功：{msg}");
+                say(env, &mut lines, text.clone());
+                let downtime_ms = downtime.map(|t| t.elapsed().as_millis() as u64);
+                let mut report = report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::SWAP, text, services_running, downtime_ms, 0, 0, 0, vec![], vec![]);
+                report.from = installed.as_ref().and_then(|i| i.release.clone());
+                if let Err(e) = apply::append_history(&p.root, &report) {
+                    say(env, &mut lines, format!("写升级历史失败：{e}"));
+                }
+                return Outcome { report, lines, cancelled: false };
+            }
+            // 换文件中途失败：先换回
+            let (restored, errs) = apply::rollback(&p.root, &applied);
+            if let Err(e) = applied.append(JournalLine { op: apply::op::ROLLBACK_BEGIN.into(), why: msg.clone(), ..Default::default() }) {
+                say(env, &mut lines, format!("写日志失败（rollback_begin）：{e}"));
+            }
+            let ok = errs.is_empty();
+            let _ = applied.append(JournalLine { op: apply::op::ROLLED_BACK.into(), ok, ..Default::default() });
+            // 服务原来在跑就拉起来
+            let mut recover_ok = ok;
+            if services_running {
+                recover_ok &= restart_and_check(p, env, &mut lines);
+            }
+            restore_increments(env, queue_paused);
+            let outcome = if recover_ok { proto::UpgradeOutcome::RolledBack } else { proto::UpgradeOutcome::Failed };
+            let text = if recover_ok {
+                format!("已换回：{msg}（恢复 {restored} 个文件）")
+            } else {
+                format!("没能恢复成升级前的样子：{msg}；换回时出错：{}", errs.join("；"))
+            };
+            say(env, &mut lines, text.clone());
+            let downtime_ms = downtime.map(|t| t.elapsed().as_millis() as u64);
+            let mut report = report_of(p, &applied_id, started_at, outcome, proto::failed_step::SWAP, text, services_running, downtime_ms, 0, 0, 0, vec![], vec![]);
+            report.from = installed.as_ref().and_then(|i| i.release.clone());
+            report.to = p.manifest.as_ref().and_then(|m| m.release.clone());
+            report.rollback = Some(proto::UpgradeRollbackResult {
+                ok: recover_ok,
+                message: if recover_ok { format!("已换回旧文件（恢复 {restored} 个）") } else { format!("换回没成：{}", errs.join("；")) },
+            });
+            // 换文件失败也要落历史：面板的「上一次结果」靠它，不然这条失败在界面上不存在
+            if let Err(e) = apply::append_history(&p.root, &report) {
+                say(env, &mut lines, format!("写升级历史失败：{e}"));
+            }
+            return Outcome { report, lines, cancelled: false };
         }
-        let ok = errs.is_empty();
-        let _ = applied.append(JournalLine { op: apply::op::ROLLED_BACK.into(), ok, ..Default::default() });
-        // 服务原来在跑就拉起来
-        let mut recover_ok = ok;
-        if services_running {
-            recover_ok &= restart_and_check(p, env, &mut lines);
-        }
-        restore_increments(env, queue_paused);
-        let outcome = if recover_ok { proto::UpgradeOutcome::RolledBack } else { proto::UpgradeOutcome::Failed };
-        let text = if recover_ok {
-            format!("已换回：{msg}（恢复 {restored} 个文件）")
-        } else {
-            format!("没能恢复成升级前的样子：{msg}；换回时出错：{}", errs.join("；"))
-        };
-        say(env, &mut lines, text.clone());
-        let downtime_ms = downtime.map(|t| t.elapsed().as_millis() as u64);
-        let mut report = report_of(p, started_at, outcome, proto::failed_step::SWAP, text, services_running, downtime_ms, 0, 0, 0, vec![], vec![]);
-        report.from = installed.as_ref().and_then(|i| i.release.clone());
-        report.to = p.manifest.as_ref().and_then(|m| m.release.clone());
-        report.rollback = Some(proto::UpgradeRollbackResult {
-            ok: recover_ok,
-            message: if recover_ok { format!("已换回旧文件（恢复 {restored} 个）") } else { format!("换回没成：{}", errs.join("；")) },
-        });
-        // 换文件失败也要落历史：面板的「上一次结果」靠它，不然这条失败在界面上不存在
-        if let Err(e) = apply::append_history(&p.root, &report) {
-            say(env, &mut lines, format!("写升级历史失败：{e}"));
-        }
-        return Outcome { report, lines };
-    }
+    };
 
     // 换了几个
-    let (added, replaced, deleted) = (decision.add.len() as u32, decision.replace.len() as u32, decision.delete.len() as u32);
+    let (added, replaced, deleted) = if p.kind == proto::JobKindName::Rollback {
+        (0, restored_on_rollback, 0)
+    } else {
+        (decision.add.len() as u32, decision.replace.len() as u32, decision.delete.len() as u32)
+    };
     if let Err(e) = applied.append(JournalLine { op: apply::op::SWAPPED.into(), ..Default::default() }) {
         say(env, &mut lines, format!("写日志失败（swapped）：{e}"));
     }
@@ -246,11 +312,17 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
             Ok(r) if r.ok() => say(env, &mut lines, "服务起来了".into()),
             Ok(r) => {
                 let why = format!("起不来：stack up 退出码 {}（{}）", r.code, r.last());
-                return rollback_and_report(p, env, &mut lines, applied, services_running, queue_paused, downtime, proto::failed_step::UP, why);
+                if p.kind == proto::JobKindName::Rollback {
+                    return rollback_failed_after_swap(p, env, &mut lines, &applied, &applied_id, services_running, queue_paused, downtime, proto::failed_step::UP, why);
+                }
+                return rollback_and_report(p, env, &mut lines, applied, &applied_id, services_running, queue_paused, downtime, proto::failed_step::UP, why);
             }
             Err(e) => {
                 let why = format!("起不来：{e:#}");
-                return rollback_and_report(p, env, &mut lines, applied, services_running, queue_paused, downtime, proto::failed_step::UP, why);
+                if p.kind == proto::JobKindName::Rollback {
+                    return rollback_failed_after_swap(p, env, &mut lines, &applied, &applied_id, services_running, queue_paused, downtime, proto::failed_step::UP, why);
+                }
+                return rollback_and_report(p, env, &mut lines, applied, &applied_id, services_running, queue_paused, downtime, proto::failed_step::UP, why);
             }
         }
         if let Err(e) = applied.append(JournalLine { op: apply::op::STARTED.into(), ..Default::default() }) {
@@ -262,20 +334,29 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
     match check_services(p, env, needs_stop && services_running) {
         Check::Ok => {}
         Check::Unhealthy(why) => {
-            return rollback_and_report(p, env, &mut lines, applied, services_running, queue_paused, downtime, proto::failed_step::CHECK, format!("检查没过：{why}"));
+            let msg = format!("检查没过：{why}");
+            if p.kind == proto::JobKindName::Rollback {
+                return rollback_failed_after_swap(p, env, &mut lines, &applied, &applied_id, services_running, queue_paused, downtime, proto::failed_step::CHECK, msg);
+            }
+            return rollback_and_report(p, env, &mut lines, applied, &applied_id, services_running, queue_paused, downtime, proto::failed_step::CHECK, msg);
         }
         Check::Storage(why) => {
             if !p.allow_storage_rebuild {
+                let msg = format!("这一版要重建库（{why}），没装；要装请勾上「新版要重建库也照装」");
+                if p.kind == proto::JobKindName::Rollback {
+                    return rollback_failed_after_swap(p, env, &mut lines, &applied, &applied_id, services_running, queue_paused, downtime, proto::failed_step::STORAGE, msg);
+                }
                 return rollback_and_report(
                     p,
                     env,
                     &mut lines,
                     applied,
+                    &applied_id,
                     services_running,
                     queue_paused,
                     downtime,
                     proto::failed_step::STORAGE,
-                    format!("这一版要重建库（{why}），没装；要装请勾上「新版要重建库也照装」"),
+                    msg,
                 );
             }
             say(env, &mut lines, format!("库版本对不上（{why}），按 allow_storage_rebuild 留下新版；之后照「升级数据库」走"));
@@ -300,7 +381,7 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
         }
     );
     say(env, &mut lines, text.clone());
-    let mut report = report_of(p, started_at, proto::UpgradeOutcome::Ok, proto::failed_step::NONE, text, services_running, downtime_ms, added, replaced, deleted, kept, conflicts);
+    let mut report = report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Ok, proto::failed_step::NONE, text, services_running, downtime_ms, added, replaced, deleted, kept, conflicts);
     report.from = installed.as_ref().and_then(|i| i.release.clone());
     report.to = p.manifest.as_ref().and_then(|m| m.release.clone());
     if let Err(e) = apply::append_history(&p.root, &report) {
@@ -311,11 +392,11 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
         say(env, &mut lines, format!("清掉 {} 份更早的备份", removed.len()));
     }
     let _ = t0;
-    Outcome { report, lines }
+    Outcome { report, lines, cancelled: false }
 }
 
 /// 换文件（`upgrade`）：add / replace / delete / conflict。
-fn do_upgrade(p: &Plan, _env: &dyn Env, lines: &mut Vec<String>, applied: &Applied, decision: &store::Decision) -> Result<(), String> {
+fn do_upgrade(p: &Plan, env: &dyn Env, lines: &mut Vec<String>, applied: &Applied, decision: &store::Decision) -> Result<(), String> {
     let Some(m) = &p.manifest else { return Err("没有清单".into()) };
     let by_path: std::collections::HashMap<&str, &proto::UpgradeFile> = m.files.iter().map(|f| (f.path.as_str(), f)).collect();
     // 每份内容要被放几次：最后一次用挪，前面复制
@@ -340,6 +421,9 @@ fn do_upgrade(p: &Plan, _env: &dyn Env, lines: &mut Vec<String>, applied: &Appli
         apply::replace_file(&p.root, applied, path, &f.sha256, last)?;
         lines.push(format!("换掉 {path}"));
     }
+    if env.mock_fail_step() == Some("swap") {
+        return Err("模拟换文件中途失败（mock_upgrade_fail = swap）".into());
+    }
     for path in &decision.add {
         let f = by_path.get(path.as_str()).ok_or_else(|| format!("{path} 不在清单里"))?;
         let last = {
@@ -363,8 +447,8 @@ fn do_upgrade(p: &Plan, _env: &dyn Env, lines: &mut Vec<String>, applied: &Appli
     Ok(())
 }
 
-/// 换回（`rollback` 任务）：照最近一次成功的升级的日志倒着做。
-fn do_rollback(p: &Plan, _env: &dyn Env, lines: &mut Vec<String>) -> Result<(), String> {
+/// 换回（`rollback` 任务）：照最近一次成功的升级的日志倒着做，并在旧升级目录写入 `ROLLED_BACK` 标记。
+fn do_rollback(p: &Plan, _env: &dyn Env, lines: &mut Vec<String>) -> Result<u32, String> {
     let Some(prev) = apply::last_committed_upgrade(&p.root) else {
         return Err("没有能换回去的备份".into());
     };
@@ -373,7 +457,38 @@ fn do_rollback(p: &Plan, _env: &dyn Env, lines: &mut Vec<String>) -> Result<(), 
     if !errs.is_empty() {
         return Err(format!("换回时有 {} 个文件没成：{}", errs.len(), errs.join("；")));
     }
-    Ok(())
+    if let Err(e) = prev.mark_rolled_back() {
+        return Err(format!("写回滚标记失败：{e}"));
+    }
+    Ok(restored)
+}
+
+/// `Rollback` 换回文件后在 `up` / `check` / `storage` 失败：停在旧版、恢复增量同步、不伪造「恢复 0 个文件」或 `RolledBack`。
+#[allow(clippy::too_many_arguments)]
+fn rollback_failed_after_swap(
+    p: &Plan,
+    env: &dyn Env,
+    lines: &mut Vec<String>,
+    applied: &Applied,
+    applied_id: &str,
+    services_running: bool,
+    queue_paused: bool,
+    downtime: Option<Instant>,
+    step: &str,
+    why: String,
+) -> Outcome {
+    restore_increments(env, queue_paused);
+    let text = format!("回到上一版已还原旧文件，但{why}；按策略停在旧版不反复切换，请人工排查");
+    env.line(&text);
+    lines.push(text.clone());
+    let _ = applied.append(JournalLine { op: apply::op::ABORTED.into(), why: text.clone(), ..Default::default() });
+    let downtime_ms = downtime.map(|t| t.elapsed().as_millis() as u64);
+    let mut report = report_of(p, applied_id, applied.started_at(), proto::UpgradeOutcome::Failed, step, text, services_running, downtime_ms, 0, 0, 0, vec![], vec![]);
+    report.rollback = None;
+    if let Err(e) = apply::append_history(&p.root, &report) {
+        env.line(&format!("写升级历史失败：{e}"));
+    }
+    Outcome { report, lines: lines.clone(), cancelled: false }
 }
 
 /// 换回 + 起服务 + 再检查 + 写报告（`up` / 检查没过时走这里）。
@@ -383,6 +498,7 @@ fn rollback_and_report(
     env: &dyn Env,
     lines: &mut Vec<String>,
     applied: Applied,
+    applied_id: &str,
     services_running: bool,
     queue_paused: bool,
     downtime: Option<Instant>,
@@ -409,13 +525,13 @@ fn rollback_and_report(
     lines.push(text.clone());
     let outcome = if recover_ok { proto::UpgradeOutcome::RolledBack } else { proto::UpgradeOutcome::Failed };
     let downtime_ms = downtime.map(|t| t.elapsed().as_millis() as u64);
-    let mut report = report_of(p, String::new(), outcome, step, text, services_running, downtime_ms, 0, 0, 0, vec![], vec![]);
+    let mut report = report_of(p, applied_id, String::new(), outcome, step, text, services_running, downtime_ms, 0, 0, 0, vec![], vec![]);
     report.started_at = applied.started_at();
     report.rollback = Some(proto::UpgradeRollbackResult { ok: recover_ok, message: if recover_ok { "已换回旧文件并恢复服务".into() } else { "换回没成".into() } });
     if let Err(e) = apply::append_history(&p.root, &report) {
         env.line(&format!("写升级历史失败：{e}"));
     }
-    Outcome { report, lines: lines.clone() }
+    Outcome { report, lines: lines.clone(), cancelled: false }
 }
 
 /// 把服务拉起来再检查一遍（换回之后用）。返回成没成。
@@ -437,25 +553,46 @@ fn restart_and_check(p: &Plan, env: &dyn Env, lines: &mut Vec<String>) -> bool {
     matches!(check_services(p, env, true), Check::Ok | Check::Storage(_))
 }
 
-/// 等后端空下来（跑的和排的都是 0）。等不到返回原因。
-fn wait_idle(env: &dyn Env, secs: u32) -> Option<String> {
+enum WaitIdle {
+    Ready,
+    Busy(String),
+    Cancelled,
+}
+
+struct CancelGuard<'a>(&'a dyn Env);
+impl Drop for CancelGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set_cancellable(false);
+    }
+}
+
+/// 等后端空下来（跑的和排的都是 0）。支持 `ignore_unhealthy` 与安全取消。
+fn wait_idle(env: &dyn Env, secs: u32, ignore_unhealthy: bool) -> WaitIdle {
+    env.set_cancellable(true);
+    let _guard = CancelGuard(env);
     let deadline = Instant::now() + Duration::from_secs(secs.max(1) as u64);
     loop {
+        if env.is_cancelled() {
+            return WaitIdle::Cancelled;
+        }
         if let Some(s) = env.snapshot() {
             let backend_ok = s.backend.as_ref().map(|b| b.status == "ok").unwrap_or(false);
+            if !backend_ok && ignore_unhealthy {
+                return WaitIdle::Ready;
+            }
             let idle = s.backend.as_ref().map(|b| b.worker_idle_secs > 0).unwrap_or(true);
             if backend_ok && idle {
-                return None;
+                return WaitIdle::Ready;
             }
         } else {
             // 没有快照：不知道忙不忙，别白等
-            return None;
+            return WaitIdle::Ready;
         }
         if Instant::now() >= deadline {
             let why = env.snapshot().and_then(|s| s.backend.map(|b| format!("后端 {} 秒没闲下来", b.worker_idle_secs))).unwrap_or_else(|| "后端一直不闲".into());
-            return Some(why);
+            return WaitIdle::Busy(why);
         }
-        env.sleep(Duration::from_millis(500));
+        env.sleep(Duration::from_millis(250));
     }
 }
 
@@ -510,6 +647,7 @@ fn restore_increments(env: &dyn Env, was_paused: bool) {
 #[allow(clippy::too_many_arguments)]
 fn report_of(
     p: &Plan,
+    applied_id: &str,
     started_at: String,
     outcome: proto::UpgradeOutcome,
     failed_step: &str,
@@ -523,7 +661,7 @@ fn report_of(
     conflicts: Vec<String>,
 ) -> proto::UpgradeReport {
     proto::UpgradeReport {
-        id: format!("{seq:04}-{session}", seq = apply::next_seq(&p.root), session = p.session),
+        id: applied_id.to_string(),
         kind: p.kind,
         session: p.session.clone(),
         outcome,
@@ -547,7 +685,7 @@ fn report_of(
 
 /// 崩溃恢复（设计 5.6）：扫一遍 `applied\*\journal.jsonl`，没有结果的照日志换回。
 ///
-/// 返回（做了哪些，报告列表）——调用方拿去写通知。
+/// 返回报告列表——调用方拿去写代理日志、通知。
 pub fn recover(root: &Path, env: &dyn Env) -> Vec<proto::UpgradeReport> {
     let mut out = Vec::new();
     for applied in apply::list_applied(root) {
@@ -562,10 +700,35 @@ pub fn recover(root: &Path, env: &dyn Env) -> Vec<proto::UpgradeReport> {
         let first = lines.first().cloned().unwrap_or_default();
         if kind == proto::JobKindName::Rollback.as_str() {
             // 换回做到一半：接着做完，不往回走
-            let (restored, errs) = apply::rollback(root, &applied);
+            let (restored, errs) = if let Some(prev) = apply::last_committed_upgrade(root) {
+                let res = apply::rollback(root, &prev);
+                if res.1.is_empty() {
+                    let _ = prev.mark_rolled_back();
+                }
+                res
+            } else {
+                apply::rollback(root, &applied)
+            };
             let ok = errs.is_empty();
             let _ = applied.append(JournalLine { op: apply::op::ROLLED_BACK.into(), ok, ..Default::default() });
-            env.line(&format!("代理上次退出时「回到上一版」还没做完：接着做完，恢复 {restored} 个文件{}", if ok { "" } else { "（有文件没成）" }));
+            let msg = format!(
+                "代理上次退出时「回到上一版」还没做完：接着做完，恢复 {restored} 个文件{}",
+                if ok { "" } else { "（有文件没成）" }
+            );
+            env.line(&msg);
+            let report = proto::UpgradeReport {
+                id: applied.dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                kind: proto::JobKindName::Rollback,
+                session: applied.session(),
+                outcome: if ok { proto::UpgradeOutcome::Ok } else { proto::UpgradeOutcome::Failed },
+                started_at: applied.started_at(),
+                finished_at: crate::timefmt::now_iso(),
+                stopped_services: first.services_running,
+                message: msg,
+                ..Default::default()
+            };
+            let _ = apply::append_history(root, &report);
+            out.push(report);
             continue;
         }
         // 升级做到一半：换回、恢复服务
@@ -688,7 +851,6 @@ mod tests {
     /// 假环境：快照按「已经起了几次服务」取（0 = 升级前，1 = 换完起来之后，2 = 换回之后）。
     /// 这样测试能表达「换完起不来、换回又好了」。
     struct FakeEnv {
-        root: PathBuf,
         /// `states[i]`：第 i 次 `up` 之后的快照；超出就用最后一个。
         states: Vec<StackState>,
         up_calls: RefCell<usize>,
@@ -696,18 +858,19 @@ mod tests {
         lines: RefCell<Vec<String>>,
         increments: RefCell<Vec<bool>>,
         stack_calls: RefCell<Vec<String>>,
+        cancelled: RefCell<bool>,
     }
 
     impl FakeEnv {
-        fn new(root: &Path, states: Vec<StackState>, stack_codes: Vec<i32>) -> FakeEnv {
+        fn new(_root: &Path, states: Vec<StackState>, stack_codes: Vec<i32>) -> FakeEnv {
             FakeEnv {
-                root: root.to_path_buf(),
                 states,
                 up_calls: RefCell::new(0),
                 stack_codes: RefCell::new(stack_codes),
                 lines: RefCell::new(Vec::new()),
                 increments: RefCell::new(Vec::new()),
                 stack_calls: RefCell::new(Vec::new()),
+                cancelled: RefCell::new(false),
             }
         }
     }
@@ -740,6 +903,9 @@ mod tests {
             self.lines.borrow_mut().push(text.to_string());
         }
         fn sleep(&self, _d: Duration) {}
+        fn is_cancelled(&self) -> bool {
+            *self.cancelled.borrow()
+        }
     }
 
     fn plan(root: &Path, files: &[(&str, &[u8])], kind: proto::JobKindName) -> Plan {
@@ -990,7 +1156,65 @@ mod tests {
         let env2 = FakeEnv::new(&root, vec![snap(healthy(), "ok", true, 5)], vec![0, 0]);
         let out = run(&rb, &env2);
         assert_eq!(out.report.outcome, proto::UpgradeOutcome::Ok, "{}", out.report.message);
+        assert_eq!(out.report.id, "0002-u-test", "report.id 不得错位 +1");
         assert_eq!(std::fs::read(root.join("bin").join("a.exe")).unwrap(), b"old", "旧版回来了");
+        assert!(apply::last_committed_upgrade(&root).is_none(), "已消费的旧升级应带 ROLLED_BACK 标记");
+        // 二次回滚必须拒绝（没有备份）
+        let env3 = FakeEnv::new(&root, vec![snap(healthy(), "ok", true, 5)], vec![0, 0]);
+        let out2 = run(&rb, &env3);
+        assert_eq!(out2.report.outcome, proto::UpgradeOutcome::Failed);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn report_id_matches_created_seq_and_rollback_up_fail_does_not_forge_zero_files() {
+        let root = temp_root("rb-fail-up");
+        std::fs::write(root.join("release.json"), br#"{"name":"pkg","version":"v1","channel":"rc","created_at":"x","files":[]}"#).unwrap();
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(root.join("bin").join("a.exe"), b"old").unwrap();
+
+        let up = plan(&root, &[("bin/a.exe", b"new")], proto::JobKindName::Upgrade);
+        let env = FakeEnv::new(&root, vec![snap(healthy(), "ok", true, 5)], vec![0, 0]);
+        let up_out = run(&up, &env);
+        assert_eq!(up_out.report.id, "0001-u-test");
+
+        let mut rb = plan(&root, &[], proto::JobKindName::Rollback);
+        rb.manifest = None;
+        // down=0，up=4 失败
+        let env2 = FakeEnv::new(&root, vec![snap(healthy(), "ok", true, 5)], vec![0, 4]);
+        let out = run(&rb, &env2);
+        assert_eq!(out.report.id, "0002-u-test");
+        assert_eq!(out.report.outcome, proto::UpgradeOutcome::Failed);
+        assert_eq!(out.report.failed_step, proto::failed_step::UP);
+        assert!(out.report.rollback.is_none());
+        assert!(!out.report.message.contains("恢复 0 个文件"), "不得伪造恢复 0 文件：{}", out.report.message);
+        assert!(recover(&root, &env2).is_empty(), "失败的 rollback 不应在重启后被重复 recover");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ignore_unhealthy_with_down_backend_does_not_wait_300s_and_cancel_works_in_wait_idle() {
+        let root = temp_root("wait-idle-unhealthy");
+        std::fs::write(root.join("release.json"), br#"{"name":"pkg","version":"v1","channel":"rc","created_at":"x","files":[]}"#).unwrap();
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(root.join("bin").join("a.exe"), b"old").unwrap();
+
+        let mut p = plan(&root, &[("bin/a.exe", b"new")], proto::JobKindName::Upgrade);
+        p.ignore_unhealthy = true;
+        p.wait_idle_secs = 300;
+        let down_backend = vec![svc(proto::SvcName::Database, proto::SvcState::Ok), svc(proto::SvcName::Backend, proto::SvcState::Bad)];
+        let mut s = snap(down_backend, "down", true, 0);
+        s.backend = None;
+        let env = FakeEnv::new(&root, vec![s, snap(healthy(), "ok", true, 5)], vec![0, 0]);
+        let t0 = Instant::now();
+        let out = run(&p, &env);
+        assert_eq!(out.report.outcome, proto::UpgradeOutcome::Ok, "{}", out.report.message);
+        assert!(t0.elapsed() < Duration::from_secs(2), "ignore_unhealthy 且后端 down 时不能盲等 300s");
+
+        // 测试 wait_idle 可安全取消
+        let env_cancel = FakeEnv::new(&root, vec![snap(healthy(), "ok", true, 0)], vec![]);
+        *env_cancel.cancelled.borrow_mut() = true;
+        assert!(matches!(wait_idle(&env_cancel, 10, false), WaitIdle::Cancelled));
         let _ = std::fs::remove_dir_all(&root);
     }
 }
