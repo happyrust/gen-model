@@ -75,12 +75,77 @@ pub fn source_file_of(dbnum: u32) -> anyhow::Result<(String, PathBuf)> {
 /// 启动复核（09-04 审核 #7）要把这两栏分开陈述——把「不在 MDB」记进 `unreadable`，
 /// 水位表里只要留着一行历史库，`/health.startup.reconcile.result` 就一辈子出不来 `ok`。
 pub fn source_file_lookup(dbnum: u32) -> anyhow::Result<Option<(String, PathBuf)>> {
-    let (pins, _) = current_mdb_sources()?;
+    let pins = cached_mdb_pins()?;
     Ok(pins
-        .into_iter()
+        .iter()
         .find(|pin| pin.dbnum == dbnum as i32)
-        .map(|pin| (pin.db_type, pin.file)))
+        .map(|pin| (pin.db_type.clone(), pin.file.clone())))
 }
+
+/// `current_mdb_sources` 会把成员清单展开成针脚，顺带读影子文件头。只有在 `mdb_membership`
+/// 登记表里显式绑定了该 `(project, mdb)`、且 `Arc` 实例未换时，针脚列表才不会变；
+/// 当 `mdb_membership::get` 返回 `None`（未绑定 / 测试 / 启动前）时，每次现算不缓存，
+/// 防止跨配置、跨测试或盘上文件增减时错命中旧列表。持有 `Arc<MdbMembership>` 并用
+/// `Arc::ptr_eq` 判等也能避免旧 `Arc` 释放后地址复用造成的 ABA 错命中。
+/// 类型过滤仍留在 [`mdb_design_dbnums`]，与 `dbnum_of_root` 共用 [`is_element_db`]。
+fn cached_mdb_pins() -> anyhow::Result<std::sync::Arc<Vec<DbPin>>> {
+    let option = aios_core::get_db_option();
+    let project = option.project_name.clone();
+    let mdb = option.mdb_name.clone();
+    let Some(membership) = crate::data_interface::mdb_membership::get(&project, &mdb) else {
+        if let Some(slot) = MDB_PINS.get() {
+            let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard
+                .as_ref()
+                .is_some_and(|hit| hit.project == project && hit.mdb == mdb)
+            {
+                *guard = None;
+            }
+        }
+        let (pins, _) = current_mdb_sources()?;
+        return Ok(std::sync::Arc::new(pins));
+    };
+    let slot = MDB_PINS.get_or_init(|| std::sync::Mutex::new(None));
+    {
+        let guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(hit) = guard.as_ref() {
+            if std::sync::Arc::ptr_eq(&hit.membership, &membership)
+                && hit.project == project
+                && hit.mdb == mdb
+            {
+                return Ok(hit.pins.clone());
+            }
+        }
+    }
+    let (pins, _) = current_mdb_sources()?;
+    let pins = std::sync::Arc::new(pins);
+    let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(hit) = guard.as_ref() {
+        if std::sync::Arc::ptr_eq(&hit.membership, &membership)
+            && hit.project == project
+            && hit.mdb == mdb
+        {
+            return Ok(hit.pins.clone());
+        }
+    }
+    *guard = Some(MdbPinCache {
+        membership,
+        project,
+        mdb,
+        pins: pins.clone(),
+    });
+    Ok(pins)
+}
+
+struct MdbPinCache {
+    membership: std::sync::Arc<crate::data_interface::mdb_membership::MdbMembership>,
+    project: String,
+    mdb: String,
+    pins: std::sync::Arc<Vec<DbPin>>,
+}
+
+static MDB_PINS: std::sync::OnceLock<std::sync::Mutex<Option<MdbPinCache>>> =
+    std::sync::OnceLock::new();
 
 /// 当前 MDB 声明的元素库（DESI / ISOD）库号（升序、去重）。
 ///
@@ -91,9 +156,9 @@ pub fn source_file_lookup(dbnum: u32) -> anyhow::Result<Option<(String, PathBuf)
 /// 类型集与 [`dbnum_of_root`] 同一把尺子（[`is_element_db`]，切片 W4 / §9 Q5）：分母与「根归哪个库」
 /// 不能各认一套类型，否则 ISOD 的根定得出库、却永远不在「该有凭证」的名单里。
 pub fn mdb_design_dbnums() -> anyhow::Result<Vec<u32>> {
-    let (pins, _) = current_mdb_sources()?;
+    let pins = cached_mdb_pins()?;
     let mut dbnums: Vec<u32> = pins
-        .into_iter()
+        .iter()
         .filter(|pin| is_element_db(&pin.db_type))
         .filter_map(|pin| u32::try_from(pin.dbnum).ok())
         .collect();
@@ -548,5 +613,74 @@ mod tests {
         let after = FileStamp::of(&file).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_ne!(before, after, "追加保存必须让缓存失效");
+    }
+
+    #[test]
+    fn cached_mdb_pins_skips_cache_when_unbound_and_invalidates_on_reinstall() {
+        use crate::data_interface::mdb_membership::{
+            self, DESI_STYP, MdbDatabase, MdbMembership, REGISTRY_TEST_LOCK, RegistryRestore,
+        };
+
+        let _lock = REGISTRY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let option = aios_core::get_db_option();
+        let project = option.project_name.clone();
+        let mdb = option.mdb_name.clone();
+        let normalized_mdb = format!("/{}", mdb.trim_start_matches('/'));
+        let _restore = RegistryRestore::capture(&project, &mdb);
+
+        let db = |dbnum: u32, name: &str| MdbDatabase {
+            dbnum,
+            styp: DESI_STYP,
+            proj: 0,
+            declared_project_code: None,
+            name: name.to_string(),
+            path: Some(PathBuf::from(format!("T:/synthetic/{name}"))),
+            project: Some(project.clone()),
+            shadowed: Vec::new(),
+        };
+
+        mdb_membership::install(MdbMembership::test_with_databases(
+            &project,
+            &normalized_mdb,
+            vec![db(1000, "desi1000")],
+        ));
+        let first = cached_mdb_pins().expect("first bound lookup");
+        assert_eq!(
+            first.iter().map(|p| p.dbnum).collect::<Vec<_>>(),
+            vec![1000]
+        );
+        let first_again = cached_mdb_pins().expect("cached bound lookup");
+        assert!(std::sync::Arc::ptr_eq(&first, &first_again));
+
+        // 重新绑定后 Arc 实例改变，缓存必须失效并返回新清单
+        mdb_membership::install(MdbMembership::test_with_databases(
+            &project,
+            &normalized_mdb,
+            vec![db(2000, "desi2000")],
+        ));
+        let replaced = cached_mdb_pins().expect("rebound lookup");
+        assert_eq!(
+            replaced.iter().map(|p| p.dbnum).collect::<Vec<_>>(),
+            vec![2000]
+        );
+        assert!(!std::sync::Arc::ptr_eq(&first, &replaced));
+
+        // 卸载后 mdb_membership::get 返回 None：不得再命中旧缓存
+        mdb_membership::uninstall(&project, &mdb);
+        let unbound_result = cached_mdb_pins();
+        if let Ok(unbound_pins) = unbound_result {
+            assert!(!std::sync::Arc::ptr_eq(&replaced, &unbound_pins));
+        }
+        let guard = MDB_PINS
+            .get()
+            .expect("cache slot")
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(
+            guard.is_none(),
+            "未绑定时不得保留旧缓存条目，防止 token == None 错命中"
+        );
     }
 }

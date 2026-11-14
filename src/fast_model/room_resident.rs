@@ -5386,8 +5386,8 @@ mod tests {
                 "data_interface/batch_worker.rs::execute_model_only_body",
                 "data_interface/dbnum_initialize.rs::model_half_inner",
                 "data_interface/model_dbnum_ensure.rs::start_with_purpose",
+                "data_interface/on_demand_model.rs::align_room_reference_before_generate",
                 "fast_model/model_db_adapter.rs::refresh_room_reference_before_task",
-                "web_service/handlers.rs::model_generate",
             ],
             "开工前对齐的生产调用点变了：新调用点先确认它（与它的调用方）不在 lock_spatial_serial 之内，再进这张表"
         );

@@ -4165,6 +4165,28 @@ pub async fn model_ensure(
     model_generate(state, req).await
 }
 
+/// 等本次真正生成的根（连同房间边）落盘。缓存命中的根不在名单里，直接返回。
+async fn flush_newly_generated_roots(roots: &[String]) {
+    if roots.is_empty() {
+        return;
+    }
+    let generated_refnos: Vec<e3d_io::refno::RefNo> = roots
+        .iter()
+        .filter_map(|root| crate::fast_model::e3d_model_service::parse_refno(root).ok())
+        .collect();
+    if generated_refnos.is_empty() {
+        return;
+    }
+    let _ = crate::fast_model::model_write_behind::flush_roots(
+        &generated_refnos,
+        crate::fast_model::model_write_behind::FlushBudget {
+            max_attempts_per_root: 3,
+            deadline: Duration::from_secs(10),
+        },
+    )
+    .await;
+}
+
 /// POST /api/v1/model/generate — 对节点范围内全部生成根生成最新模型（同步，spec §4.5；旧名 `/model/ensure`，ADR-086 D4）。
 /// 服务端自己解根、判新旧（`force = false` 时凭证当前的根直接命中）、删旧、重算；客户端只说「生成这个范围」。
 pub async fn model_generate(
@@ -4212,25 +4234,12 @@ pub async fn model_generate(
         ),
         Err(_) => None,
     };
-    let target_dbnum = route.as_ref().map(|route| route.dbnum);
     let memory_only_dbnum = route
         .filter(|route| !route.is_database())
         .map(|route| route.dbnum);
-    if crate::options::room_membership()
-        && let Some(dbnum) = target_dbnum
-    {
-        let refresh =
-            crate::fast_model::model_db_adapter::refresh_room_reference_before_task(dbnum).await;
-        if matches!(
-            refresh,
-            crate::fast_model::room_resident::RoomReferenceRefresh::Rebuilt {
-                generation_changed: true,
-                ..
-            }
-        ) {
-            crate::data_interface::room_recompute::trigger_immediate_debt_sweep();
-        }
-    }
+    // 房间参照不在这里对齐：缓存命中不生成，付文件版本探针会把
+    // `generate_cached_ms` 抬过回归线。真正生成前由
+    // `align_room_reference_before_generate` 对齐，换代时同样立刻扫房间债。
     require_room_resident_ready()?;
     if let Some(dbnum) = memory_only_dbnum
         && let Some(task) = crate::data_interface::task_registry::TaskRegistry::global()
@@ -4270,19 +4279,7 @@ pub async fn model_generate(
             let result = mgr
                 .ensure_model_scope_generated_from_roots(refno, roots, force)
                 .await?;
-            let generated_refnos: Vec<e3d_io::refno::RefNo> = result
-                .generation_roots
-                .iter()
-                .filter_map(|root| crate::fast_model::e3d_model_service::parse_refno(root).ok())
-                .collect();
-            let _ = crate::fast_model::model_write_behind::flush_roots(
-                &generated_refnos,
-                crate::fast_model::model_write_behind::FlushBudget {
-                    max_attempts_per_root: 3,
-                    deadline: Duration::from_secs(10),
-                },
-            )
-            .await;
+            flush_newly_generated_roots(&result.generated_root_refnos).await;
             Ok(result)
         };
         let result = match memory_only_dbnum {
@@ -4607,21 +4604,7 @@ async fn generate_group_scope(
                     let result = mgr
                         .ensure_model_scope_generated_from_roots(refno, batch_roots, false)
                         .await?;
-                    let generated_refnos: Vec<e3d_io::refno::RefNo> = result
-                        .generation_roots
-                        .iter()
-                        .filter_map(|root| {
-                            crate::fast_model::e3d_model_service::parse_refno(root).ok()
-                        })
-                        .collect();
-                    let _ = crate::fast_model::model_write_behind::flush_roots(
-                        &generated_refnos,
-                        crate::fast_model::model_write_behind::FlushBudget {
-                            max_attempts_per_root: 3,
-                            deadline: Duration::from_secs(10),
-                        },
-                    )
-                    .await;
+                    flush_newly_generated_roots(&result.generated_root_refnos).await;
                     Ok(result)
                 };
                 outcomes.push(if route.is_database() {
@@ -4782,6 +4765,7 @@ fn group_generate_receipt(
             .collect(),
         cached_root_count: tally.cached_root_count,
         generated_root_count: tally.generated_root_count,
+        generated_root_refnos: Vec::new(),
         failed_root_count: tally.failed_roots.len(),
         failed_roots: tally.failed_roots,
     };
