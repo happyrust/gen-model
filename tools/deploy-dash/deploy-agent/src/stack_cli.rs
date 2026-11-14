@@ -10,8 +10,12 @@
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use crate::token::decode_console;
+
+pub const DEFAULT_STACK_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -57,9 +61,13 @@ impl StackRun {
 
 /// 跑一次：`powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <根>\stack.ps1 <args...> -Config <根>\stack.toml`
 ///
-/// 每读到一行就交给 `on_line`（调用方拿去写任务输出）；返回退出码和全部行。
+/// 每读到一行就交给 `on_line`（实时流式回调，加互斥保护）；超过缺省超时强杀并返回错误。
 /// 起不了 PowerShell 是 `Err`；脚本自己非 0 退出是 `Ok`（`code` 里带着）。
-pub fn run(root: &Path, args: &[&str], mut on_line: impl FnMut(&str)) -> anyhow::Result<StackRun> {
+pub fn run(root: &Path, args: &[&str], on_line: impl FnMut(&str)) -> anyhow::Result<StackRun> {
+    run_with_timeout(root, args, DEFAULT_STACK_TIMEOUT, on_line)
+}
+
+pub fn run_with_timeout(root: &Path, args: &[&str], timeout: Duration, mut on_line: impl FnMut(&str)) -> anyhow::Result<StackRun> {
     let script = script_of(root);
     if !script.is_file() {
         anyhow::bail!("包里没有 stack.ps1（{}）", script.display());
@@ -85,14 +93,21 @@ pub fn run(root: &Path, args: &[&str], mut on_line: impl FnMut(&str)) -> anyhow:
         let _ = flags;
         c
     };
-    let mut child = build(CREATE_BREAKAWAY_FROM_JOB).spawn().or_else(|_| build(0).spawn()).map_err(|e| anyhow::anyhow!("起不了 PowerShell（{}）：{e}", ps.display()))?;
+    let mut child = build(CREATE_BREAKAWAY_FROM_JOB)
+        .spawn()
+        .or_else(|_| build(0).spawn())
+        .map_err(|e| anyhow::anyhow!("起不了 PowerShell（{}）：{e}", ps.display()))?;
 
-    // 输出：stdout 和 stderr 各一个线程，按到达顺序推进同一个 Vec（锁很短）。
-    let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    // 输出：stdout 和 stderr 各一个读线程，经 mpsc 实时投递并在互斥保护下同步回调 `on_line`。
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (tx, rx) = mpsc::channel::<String>();
     let mut readers = Vec::new();
-    for (pipe, is_err) in [(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), false), (child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>), true)] {
+    for (pipe, is_err) in [
+        (child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), false),
+        (child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>), true),
+    ] {
         let Some(pipe) = pipe else { continue };
-        let sink = lines.clone();
+        let tx = tx.clone();
         readers.push(std::thread::spawn(move || {
             let mut reader = BufReader::new(pipe);
             let mut buf = Vec::new();
@@ -106,23 +121,73 @@ pub fn run(root: &Path, args: &[&str], mut on_line: impl FnMut(&str)) -> anyhow:
                             continue;
                         }
                         let text = if is_err { format!("（stderr）{text}") } else { text };
-                        if let Ok(mut v) = sink.lock() {
-                            v.push(text);
+                        if tx.send(text).is_err() {
+                            break;
                         }
                     }
                 }
             }
         }));
     }
-    let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
-    for r in readers {
-        let _ = r.join();
+    drop(tx);
+
+    let started = Instant::now();
+    let mut exit_code: Option<i32> = None;
+    let mut exited_at: Option<Instant> = None;
+    let mut timed_out = false;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(line) => {
+                if let Ok(mut guard) = lines.lock() {
+                    on_line(&line);
+                    guard.push(line);
+                }
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if exit_code.is_none() {
+            if let Ok(Some(status)) = child.try_wait() {
+                exit_code = Some(status.code().unwrap_or(1));
+                exited_at = Some(Instant::now());
+            } else if started.elapsed() >= timeout {
+                timed_out = true;
+                let msg = format!("（超时）stack {} 超过 {} 秒未结束，强行终止进程", args.join(" "), timeout.as_secs());
+                if let Ok(mut guard) = lines.lock() {
+                    on_line(&msg);
+                    guard.push(msg);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        } else if exited_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(500)) {
+            // 进程已退出，若子孙继承了管道句柄导致管道久不关闭，不无限卡死读线程
+            break;
+        }
+    }
+    while let Ok(line) = rx.try_recv() {
+        if let Ok(mut guard) = lines.lock() {
+            on_line(&line);
+            guard.push(line);
+        }
+    }
+    if exit_code.is_none() && !timed_out {
+        exit_code = child.wait().ok().and_then(|s| s.code());
+    }
+    if exited_at.is_none() || readers.iter().all(|r| r.is_finished()) {
+        for r in readers {
+            if r.is_finished() {
+                let _ = r.join();
+            }
+        }
+    }
+    if timed_out {
+        anyhow::bail!("stack {} 执行超时（>{} 秒），已强行终止", args.join(" "), timeout.as_secs());
     }
     let all = lines.lock().map(|v| v.clone()).unwrap_or_default();
-    for l in &all {
-        on_line(l);
-    }
-    Ok(StackRun { code, lines: all })
+    Ok(StackRun { code: exit_code.unwrap_or(1), lines: all })
 }
 
 #[cfg(test)]
@@ -167,6 +232,43 @@ mod tests {
         let r = run(&dir, &["down"], |_| {}).unwrap();
         assert_eq!(r.code, 6, "脚本非 0 退出要如实回");
         assert!(!r.ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streams_lines_in_realtime_and_kills_on_timeout() {
+        let dir = std::env::temp_dir().join(format!("stack-cli-stream-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 先输出第一行，然后睡 1.2 秒再输出第二行，验证第一行在子进程结束前就已回调
+        std::fs::write(
+            dir.join("stack.ps1"),
+            "param([Parameter(Position=0)][string]$Command = 'help', [string]$Config = '')\r\nWrite-Output 'line-first'\r\nStart-Sleep -Milliseconds 1200\r\nWrite-Output 'line-second'\r\n",
+        )
+        .unwrap();
+        let mut first_seen_at = None;
+        let t0 = Instant::now();
+        let r = run_with_timeout(&dir, &["up"], Duration::from_secs(10), |line| {
+            if line == "line-first" && first_seen_at.is_none() {
+                first_seen_at = Some(t0.elapsed());
+            }
+        })
+        .unwrap();
+        let total = t0.elapsed();
+        assert_eq!(r.code, 0);
+        assert!(first_seen_at.is_some(), "应收到第一行");
+        assert!(first_seen_at.unwrap() + Duration::from_millis(400) < total, "第一行应在子进程睡完前实时回调：first={:?}, total={total:?}", first_seen_at);
+
+        // 超时强杀
+        std::fs::write(
+            dir.join("stack.ps1"),
+            "param([Parameter(Position=0)][string]$Command = 'help', [string]$Config = '')\r\nWrite-Output 'stuck'\r\nStart-Sleep -Seconds 30\r\n",
+        )
+        .unwrap();
+        let t1 = Instant::now();
+        let err = run_with_timeout(&dir, &["up"], Duration::from_millis(500), |_| {}).unwrap_err().to_string();
+        assert!(err.contains("超时"), "{err}");
+        assert!(t1.elapsed() < Duration::from_secs(5), "超时应很快强杀返回：{:?}", t1.elapsed());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

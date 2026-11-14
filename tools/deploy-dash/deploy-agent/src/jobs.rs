@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use deploy_dash_proto as proto;
@@ -39,6 +41,15 @@ pub struct JobRec {
     preview: Option<Vec<PreviewRow>>,
     last_exit: Option<i32>,
     first_message: String,
+    cancellable: bool,
+    cancel_flag: Option<Arc<AtomicBool>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelRequest {
+    NotFound,
+    NotSupported,
+    Requested,
 }
 
 /// 新任务的描述（HTTP 层校验过的）。
@@ -171,18 +182,26 @@ impl JobTable {
     pub fn create(&mut self, mut new: NewJob) -> (u64, BackendCommand) {
         let mut chain: VecDeque<BackendCommand> = std::mem::take(&mut new.chain).into();
         let first = chain.pop_front().unwrap_or(BackendCommand::RefreshNow);
-        let id = self.create_with(new, chain, true);
+        let id = self.create_with(new, chain, true, true, None);
         (id, first)
     }
 
     /// 收下一个由代理自己跑的任务（升级类）：不交给后端，`awaiting_start` 是假。
     ///
-    /// 返回编号。调用方在后台线程里跑完再 [`JobTable::finish_local`]。
+    /// 返回编号。调用方在后台线程里跑完再 [`JobTable::finish_local`] 或 [`JobTable::finish_cancelled`]。
     pub fn create_local(&mut self, new: NewJob) -> u64 {
-        self.create_with(new, VecDeque::new(), false)
+        let flag = Some(Arc::new(AtomicBool::new(false)));
+        self.create_with(new, VecDeque::new(), false, true, flag)
     }
 
-    fn create_with(&mut self, new: NewJob, chain: VecDeque<BackendCommand>, awaiting_start: bool) -> u64 {
+    fn create_with(
+        &mut self,
+        new: NewJob,
+        chain: VecDeque<BackendCommand>,
+        awaiting_start: bool,
+        set_active: bool,
+        cancel_flag: Option<Arc<AtomicBool>>,
+    ) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         let log_path = self.log_path(id);
@@ -219,12 +238,40 @@ impl JobTable {
             preview: None,
             last_exit: None,
             first_message: String::new(),
+            cancellable: false,
+            cancel_flag,
         };
         self.jobs.insert(id, rec);
-        self.active = Some(id);
+        if set_active {
+            self.active = Some(id);
+        }
         self.trim();
         self.persist(id);
         id
+    }
+
+    pub fn cancel_flag(&self, id: u64) -> Option<Arc<AtomicBool>> {
+        self.jobs.get(&id).and_then(|r| r.cancel_flag.clone())
+    }
+
+    pub fn set_cancellable(&mut self, id: u64, yes: bool) {
+        if let Some(rec) = self.jobs.get_mut(&id) {
+            rec.cancellable = yes && rec.info.state.is_active() && rec.cancel_flag.is_some();
+        }
+    }
+
+    pub fn request_cancel(&mut self, id: u64) -> CancelRequest {
+        let Some(rec) = self.jobs.get(&id) else {
+            return CancelRequest::NotFound;
+        };
+        if rec.info.state.is_active()
+            && rec.cancellable
+            && let Some(flag) = &rec.cancel_flag
+        {
+            flag.store(true, Ordering::SeqCst);
+            return CancelRequest::Requested;
+        }
+        CancelRequest::NotSupported
     }
 
     /// 代理自己跑的任务结束了：写结果（含升级报告）。
@@ -236,6 +283,30 @@ impl JobTable {
         self.finalize(id, JobState::Done, Some(exit_code), message);
     }
 
+    /// 代理自己跑的任务在安全阶段被取消。
+    pub fn finish_cancelled(&mut self, id: u64, message: String, report: Option<proto::UpgradeReport>) {
+        {
+            let Some(rec) = self.jobs.get_mut(&id) else { return };
+            rec.info.result = report.map(|r| JobResult { exit_code: 1, message: message.clone(), doctor: None, preview: None, upgrade: Some(r) });
+        }
+        self.finalize(id, JobState::Cancelled, None, message);
+    }
+
+    /// `--takeover` 接管成功后把原本标为 `lost` 的交接任务收尾为 `done`。
+    pub fn complete_handover(&mut self, id: u64, exit_code: i32, message: String, report: Option<proto::UpgradeReport>) {
+        let Some(rec) = self.jobs.get_mut(&id) else { return };
+        rec.awaiting_start = false;
+        rec.cancellable = false;
+        rec.info.state = JobState::Done;
+        rec.info.exit_code = Some(exit_code);
+        rec.info.message = message.clone();
+        rec.info.finished_at = Some(timefmt::now_iso());
+        rec.info.progress = None;
+        rec.info.result = Some(JobResult { exit_code, message, doctor: None, preview: None, upgrade: report });
+        self.last_finished = Some(id);
+        self.persist(id);
+    }
+
     /// 更新进度（升级类任务的「换文件」那一步是文件数）。
     pub fn set_progress(&mut self, id: u64, done: u32, total: u32, step: String) {
         let Some(rec) = self.jobs.get_mut(&id) else { return };
@@ -245,24 +316,30 @@ impl JobTable {
         rec.info.progress = Some(JobProgress { done, total, step });
     }
 
-    /// 后端说某个任务开始了。返回挂到的代理任务编号（后端自己起的任务也建一个，`by = agent`）。
+    /// 后端说某个任务开始了。当本地升级任务活跃时不得覆盖 `self.active`。
     pub fn on_started(&mut self, backend_id: u64, kind: JobKind) -> u64 {
         let target = self.active.filter(|id| self.jobs.get(id).is_some_and(|r| r.awaiting_start));
         let id = match target {
             Some(id) => id,
             None => {
+                let active_local = self.active.is_some_and(|aid| self.jobs.get(&aid).is_some_and(|r| !r.awaiting_start));
                 let args = JobArgs { service: kind.service(), ..Default::default() };
-                let (id, _) = self.create(NewJob {
-                    kind: kind.wire(),
-                    args,
-                    label: kind.label(),
-                    by: "agent".into(),
-                    from: String::new(),
-                    confirm: false,
-                    note: String::new(),
-                    chain: vec![BackendCommand::RefreshNow],
-                });
-                id
+                self.create_with(
+                    NewJob {
+                        kind: kind.wire(),
+                        args,
+                        label: kind.label(),
+                        by: "agent".into(),
+                        from: String::new(),
+                        confirm: false,
+                        note: String::new(),
+                        chain: Vec::new(),
+                    },
+                    VecDeque::new(),
+                    false,
+                    !active_local,
+                    None,
+                )
             }
         };
         self.by_backend.insert(backend_id, id);
@@ -302,14 +379,19 @@ impl JobTable {
         Finish::Done(id)
     }
 
-    /// 后端发了一条提示。正在等开始的任务遇到非「成功」的提示 → 当作后端不接（`rejected`）。返回被拒的任务编号。
+    /// 后端发了一条提示。仅严重错误或明确的指令拒绝通知才将正在等开始的任务拒单（`rejected`），不因普通 `Info`/`Warning` 误杀。
     pub fn on_notice(&mut self, kind: NoticeKind, title: &str, message: &str) -> Option<u64> {
-        if kind == NoticeKind::Success {
-            return None;
-        }
         let id = self.active?;
         let rec = self.jobs.get(&id)?;
         if !rec.awaiting_start {
+            return None;
+        }
+        let is_refusal = match kind {
+            NoticeKind::Error => true,
+            NoticeKind::Warning => is_job_rejection_warning(&rec.info, title, message),
+            NoticeKind::Success | NoticeKind::Info | NoticeKind::Unknown => false,
+        };
+        if !is_refusal {
             return None;
         }
         let text = if message.is_empty() { title.to_string() } else { format!("{title}：{message}") };
@@ -401,28 +483,34 @@ impl JobTable {
     fn finalize(&mut self, id: u64, state: JobState, exit_code: Option<i32>, message: String) {
         let Some(rec) = self.jobs.get_mut(&id) else { return };
         rec.awaiting_start = false;
+        rec.cancellable = false;
         rec.chain.clear();
         rec.info.state = state;
         rec.info.exit_code = exit_code;
         rec.info.message = message.clone();
         rec.info.finished_at = Some(timefmt::now_iso());
         rec.info.progress = None;
-        rec.info.result = exit_code.map(|code| JobResult {
-            exit_code: code,
-            message,
-            doctor: rec.doctor.take(),
-            preview: rec.preview.take(),
-            // 升级类任务的报告由代理在执行器里写（设计 4.6）；这里收尾时沿用已经放进去的那份。
-            upgrade: rec.info.result.as_ref().and_then(|r| r.upgrade.clone()),
-        });
+        if let Some(code) = exit_code {
+            rec.info.result = Some(JobResult {
+                exit_code: code,
+                message,
+                doctor: rec.doctor.take(),
+                preview: rec.preview.take(),
+                // 升级类任务的报告由代理在执行器里写（设计 4.6）；这里收尾时沿用已经放进去的那份。
+                upgrade: rec.info.result.as_ref().and_then(|r| r.upgrade.clone()),
+            });
+        }
         if let Some(mut f) = rec.file.take() {
             let _ = f.flush();
         }
         self.by_backend.retain(|_, v| *v != id);
-        if self.active == Some(id) {
+        let was_active = self.active == Some(id);
+        if was_active {
             self.active = None;
         }
-        self.last_finished = Some(id);
+        if self.active.is_none() || was_active {
+            self.last_finished = Some(id);
+        }
         self.persist(id);
     }
 
@@ -480,8 +568,60 @@ impl JobRec {
             preview: None,
             last_exit: None,
             first_message: String::new(),
+            cancellable: false,
+            cancel_flag: None,
         }
     }
+}
+
+fn is_job_rejection_warning(job: &JobInfo, title: &str, message: &str) -> bool {
+    if !job.label.is_empty() && title == job.label {
+        return true;
+    }
+    let combined = format!("{title} {message}");
+    ["不能", "另一个任务", "没在跑", "没有勾选", "不支持", "拒绝", "失败"]
+        .iter()
+        .any(|kw| combined.contains(kw))
+}
+
+/// 清理超过保留期（7 天）的旧任务日志与结果文件（始终保留最新 `keep_min` 个任务编号）。
+pub fn gc(dir: &Path, keep_min: usize, retention: Duration) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut ids = std::collections::BTreeSet::new();
+    let mut entries = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_file() {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().into_owned();
+        if let Some(id_str) = name.strip_suffix(".result.json").or_else(|| name.strip_suffix(".log"))
+            && let Ok(id) = id_str.parse::<u64>()
+        {
+            ids.insert(id);
+            entries.push((Some(id), p));
+        } else if name.ends_with(".tmp") {
+            entries.push((None, p));
+        }
+    }
+    let keep_ids: std::collections::HashSet<u64> = ids.into_iter().rev().take(keep_min).collect();
+    let mut removed = 0usize;
+    for (id_opt, p) in entries {
+        if id_opt.is_some_and(|id| keep_ids.contains(&id)) {
+            continue;
+        }
+        let old = std::fs::metadata(&p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|d| d >= retention);
+        if old && std::fs::remove_file(&p).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 fn level_word(level: LogLevel) -> &'static str {
@@ -695,8 +835,60 @@ mod tests {
         drop(t);
         let (t, _) = JobTable::load(dir.clone());
         let (lines, used) = t.recent_output(RESTORE_OUTPUT_LINES);
-        assert_eq!((lines.len(), used), (RESTORE_OUTPUT_LINES, 1), "最新那个就有 1000 行：只取它最后 800 行");
+        assert_eq!(lines.len(), RESTORE_OUTPUT_LINES);
+        assert_eq!(used, 1);
         assert_eq!((lines[0].text.as_str(), lines[799].text.as_str()), ("新-201", "新-1000"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn on_started_does_not_clobber_active_local_upgrade_job() {
+        let dir = temp_dir("local-active");
+        let (mut t, _) = JobTable::load(dir.clone());
+        let up_id = t.create_local(new_job(JobKindName::Upgrade, vec![]));
+        assert_eq!(t.active_id(), Some(up_id));
+
+        // 后端自发任务到达：不得覆盖 active_id
+        let spont_id = t.on_started(99, JobKind::Doctor);
+        assert_ne!(spont_id, up_id);
+        assert_eq!(t.active_id(), Some(up_id), "本地升级任务仍是 active");
+        assert_eq!(t.on_finished(99, 0, "ok"), Finish::Done(spont_id));
+        assert_eq!(t.active_id(), Some(up_id), "自发任务结束不能清掉本地升级任务的 active");
+        t.finish_local(up_id, 0, "升级完成".into(), None);
+        assert!(t.active_id().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ordinary_info_and_warning_do_not_misreject_queued_job() {
+        let dir = temp_dir("notice-filter");
+        let (mut t, _) = JobTable::load(dir.clone());
+        let (id, _) = t.create(new_job(JobKindName::Doctor, vec![BackendCommand::Doctor]));
+        assert_eq!(t.on_notice(NoticeKind::Info, "提示", "普通信息"), None);
+        assert_eq!(t.on_notice(NoticeKind::Warning, "磁盘告警", "D 盘剩余偏低"), None);
+        assert_eq!(t.get(id).unwrap().state, JobState::Queued);
+        assert_eq!(t.on_notice(NoticeKind::Error, "队列错误", "启动被拒"), Some(id));
+        assert_eq!(t.get(id).unwrap().state, JobState::Rejected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jobs_gc_keeps_newest_and_removes_expired_old_files() {
+        let dir = temp_dir("gc");
+        std::fs::create_dir_all(&dir).unwrap();
+        let old_time = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 3600);
+        for i in 1..=5 {
+            let log = dir.join(format!("{i}.log"));
+            let res = dir.join(format!("{i}.result.json"));
+            std::fs::write(&log, "x").unwrap();
+            std::fs::write(&res, "{}").unwrap();
+            std::fs::OpenOptions::new().write(true).open(&log).unwrap().set_modified(old_time).unwrap();
+            std::fs::OpenOptions::new().write(true).open(&res).unwrap().set_modified(old_time).unwrap();
+        }
+        let removed = gc(&dir, 2, Duration::from_secs(7 * 24 * 3600));
+        assert_eq!(removed, 6, "保留最新 2 个编号（4、5），删掉 1..=3 共 6 个文件");
+        assert!(!dir.join("1.log").exists());
+        assert!(dir.join("4.log").exists() && dir.join("5.result.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -849,14 +849,18 @@ async fn cors_headers_only_in_token_mode_and_follow_cors_origins() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// 网页面板老的推程序接口挂在「升级已开」后面：没有升级密钥回 403 upgrade_disabled 并记审计；比对路径只要令牌。
+/// 推包接口挂在「升级已开 + `svc_push` HMAC-SHA256 验签」后面：无密钥 403 upgrade_disabled，有密钥无签名 403 upgrade_signature，带合法 svc_push 签名才放行；compare-path 拦截越界与盘符根目录。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn old_service_push_routes_need_upgrade_enabled() {
+    use deploy_agent::upgrade_key::{self, UpgradeKey};
+
     let root = temp_root("svcpush");
+    let outside = temp_root("svcpush-out");
     let h = start_mock(&root, FixtureName::Stopped).await;
     let addr = h.local_addr();
     for (m, path) in [
-        ("PUT", "/v1/services/upload?service=backend&file=a.exe&offset=0"),
+        ("PUT", "/v1/services/upload?service=backend&rel_path=a.exe&offset=0&total=1"),
+        ("POST", "/v1/services/compare-path"),
         ("POST", "/v1/services/stage-clear"),
         ("POST", "/v1/services/upgrade"),
         ("POST", "/v1/services/rollback"),
@@ -864,15 +868,204 @@ async fn old_service_push_routes_need_upgrade_enabled() {
         let r = call(addr, m, path, Some(TOKEN), Some("{}"), None).await;
         assert_eq!((r.status, r.error()), (403, "upgrade_disabled".to_string()), "{m} {path}：{}", r.body);
     }
-    assert_ne!(post(addr, "/v1/services/compare-path", "{}").await.status, 403, "比对路径不换东西，只要令牌");
     let audit = std::fs::read_to_string(root.join("logs").join("gui").join("agent-audit.jsonl")).unwrap();
     assert!(audit.contains("\"services.push\""), "挡下的也进审计");
 
-    // 开了升级（有升级密钥）：交给原来的处理
-    let key = deploy_agent::upgrade_key::UpgradeKey::generate().unwrap();
-    deploy_agent::upgrade_key::write_key(&root, &key, false).unwrap();
-    let r = post(addr, "/v1/services/stage-clear", "{}").await;
-    assert_ne!(r.status, 403, "{}", r.body);
+    // 开了升级（有升级密钥）但没带签名头：必须 403 upgrade_signature
+    let key = UpgradeKey::generate().unwrap();
+    upgrade_key::write_key(&root, &key, false).unwrap();
+    for (m, path) in [
+        ("PUT", "/v1/services/upload?service=backend&rel_path=a.exe&offset=0&total=1"),
+        ("POST", "/v1/services/compare-path"),
+        ("POST", "/v1/services/stage-clear"),
+        ("POST", "/v1/services/upgrade"),
+        ("POST", "/v1/services/rollback"),
+    ] {
+        let r = call(addr, m, path, Some(TOKEN), Some("{}"), None).await;
+        assert_eq!((r.status, r.error()), (403, proto::upgrade_error_code::UPGRADE_SIGNATURE.to_string()), "无签名必须被拦：{m} {path}：{}", r.body);
+    }
+
+    // 签错用途（用 "job" 而不是 "svc_push"）也必须拒
+    let sign_call = |method: &str, path: &str, use_: &str, body: &str| {
+        let key = key.clone();
+        let method = method.to_string();
+        let path = path.to_string();
+        let use_ = use_.to_string();
+        let body = body.to_string();
+        async move {
+            let nr = post(addr, "/v1/upgrade/nonce", "").await;
+            let nonce: proto::UpgradeNonce = nr.json();
+            let hash = upgrade_key::body_sha256(body.as_bytes());
+            let sig = key.sign(&use_, &nonce.nonce, &hash);
+            let extra_owned = [
+                (proto::header::KEY_ID, key.key_id()),
+                (proto::header::NONCE, nonce.nonce),
+                (proto::header::SIGNATURE, sig),
+            ];
+            let refs: Vec<(&str, &str)> = extra_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            call_h(addr, &method, &path, Some(TOKEN), Some(&body), None, &refs).await
+        }
+    };
+
+    let bad_use = sign_call("POST", "/v1/services/stage-clear", proto::SIGN_USE_JOB, r#"{"service":"backend"}"#).await;
+    assert_eq!((bad_use.status, bad_use.error()), (403, proto::upgrade_error_code::UPGRADE_SIGNATURE.to_string()));
+
+    let no_backup = sign_call("POST", "/v1/services/rollback", proto::SIGN_USE_SVC_PUSH, r#"{"service":"backend"}"#).await;
+    assert_eq!((no_backup.status, no_backup.error()), (409, proto::upgrade_error_code::NOTHING_TO_ROLLBACK.to_string()), "没有备份可换回是 409：{}", no_backup.body);
+
+    // 合法 svc_push 签名：PUT upload 与 POST stage-clear 均成功
+    let payload = "MZ-aios-database 0.1.45 (built 2026-11-13 +08:00)";
+    let up_path = format!("/v1/services/upload?service=backend&rel_path=aios-database.exe&offset=0&total={}&reset=1&finalize=1", payload.len());
+    let up_r = sign_call("PUT", &up_path, proto::SIGN_USE_SVC_PUSH, payload).await;
+    assert_eq!(up_r.status, 200, "{}", up_r.body);
+
+    let clr_r = sign_call("POST", "/v1/services/stage-clear", proto::SIGN_USE_SVC_PUSH, r#"{"service":"backend"}"#).await;
+    assert_eq!(clr_r.status, 200, "{}", clr_r.body);
+
+    // compare-path：根内合法目录返回 candidate（不写进 staged），根外与盘符根目录被拒 400
+    std::fs::create_dir_all(root.join("pkg/bin")).unwrap();
+    std::fs::write(root.join("pkg/bin/aios-database.exe"), payload).unwrap();
+    std::fs::write(outside.join("aios-database.exe"), payload).unwrap();
+
+    let cmp_ok_body = serde_json::json!({ "service": "backend", "path": root.join("pkg").display().to_string(), "stage": false }).to_string();
+    let cmp_ok = sign_call("POST", "/v1/services/compare-path", proto::SIGN_USE_SVC_PUSH, &cmp_ok_body).await;
+    assert_eq!(cmp_ok.status, 200, "{}", cmp_ok.body);
+    let v: serde_json::Value = serde_json::from_str(&cmp_ok.body).unwrap();
+    assert!(v["services"][0]["staged"].is_null(), "stage=false 不得污染 staged");
+    assert_eq!(v["services"][0]["candidate"]["version"], "0.1.45");
+
+    let cmp_out_body = serde_json::json!({ "service": "backend", "path": outside.display().to_string(), "stage": false }).to_string();
+    let cmp_out = sign_call("POST", "/v1/services/compare-path", proto::SIGN_USE_SVC_PUSH, &cmp_out_body).await;
+    assert_eq!(cmp_out.status, 400, "越界路径必须拒绝：{}", cmp_out.body);
+
+    #[cfg(windows)]
+    {
+        let cmp_drive = sign_call("POST", "/v1/services/compare-path", proto::SIGN_USE_SVC_PUSH, r#"{"path":"C:\\","stage":false}"#).await;
+        assert_eq!(cmp_drive.status, 400, "盘符根目录必须拒绝：{}", cmp_drive.body);
+    }
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn config_services_checks_unready_busy_toml_injection_and_agent_port() {
+    let root = temp_root("cfgsvc");
+    let script = Script::default();
+    let mut cfg = test_config(&root);
+    cfg.listen = "127.0.0.1:0".parse().unwrap();
+    let h = start_agent(cfg, Box::new(ScriptedBackend(script.clone()))).await.unwrap();
+    let addr = h.local_addr();
+
+    // 还没收到第一份快照时，PUT /v1/config/services 与 PUT /v1/config/project 都保守回 409
+    let port_body = format!(r#"{{"database":18009,"backend":18022,"rs_server":19098,"frontend":13100,"loopback_only":true,"stack_name":"ok"}}"#);
+    let r = call(addr, "PUT", "/v1/config/services", Some(TOKEN), Some(&port_body), None).await;
+    assert_eq!((r.status, r.error()), (409, "services_running".to_string()), "无快照保守拒绝：{}", r.body);
+
+    let proj_body = r#"{"e3d_root":"D:/AVEVA","name":"P","dir":"","code":"1516","mdb":"ALL","e3d_version":"e3d31","confirm":true}"#;
+    let r = call(addr, "PUT", "/v1/config/project", Some(TOKEN), Some(proj_body), None).await;
+    assert_eq!((r.status, r.error()), (409, "services_running".to_string()), "无快照禁止 Configure：{}", r.body);
+
+    // 喂入全停快照
+    let mut st = stack_state(false);
+    for sv in &mut st.services {
+        sv.pid = 0;
+        sv.state = SvcState::Stopped;
+    }
+    script.push(BackendEvent::Snapshot(Box::new(st)));
+    wait_ready(addr).await;
+
+    std::fs::write(root.join("stack.default.toml"), "[guard]\nprotect_ports = [29999]\n").unwrap();
+
+    // stack_name 含反斜杠注入 -> 400
+    let inj = r#"{"database":18009,"backend":18022,"rs_server":19098,"frontend":13100,"stack_name":"evil\\"}"#;
+    assert_eq!(call(addr, "PUT", "/v1/config/services", Some(TOKEN), Some(inj), None).await.status, 400);
+
+    // 与代理监听端口冲突 -> 400
+    let conflict_agent = format!(r#"{{"database":18009,"backend":18022,"rs_server":19098,"frontend":{}}}"#, addr.port());
+    assert_eq!(call(addr, "PUT", "/v1/config/services", Some(TOKEN), Some(&conflict_agent), None).await.status, 400);
+
+    // 与 stack.default.toml 的 protect_ports 冲突 -> 400
+    let prot_hit = r#"{"database":29999,"backend":18022,"rs_server":19098,"frontend":13100}"#;
+    assert_eq!(call(addr, "PUT", "/v1/config/services", Some(TOKEN), Some(prot_hit), None).await.status, 400);
+
+    // 有活跃任务时 -> 409 busy
+    let job_r = post(addr, "/v1/jobs", r#"{"kind":"doctor"}"#).await;
+    assert_eq!(job_r.status, 202);
+    let busy_r = call(addr, "PUT", "/v1/config/services", Some(TOKEN), Some(&port_body), None).await;
+    assert_eq!((busy_r.status, busy_r.error()), (409, "busy".to_string()), "{}", busy_r.body);
+
+    // 结束任务后修改成功
+    let jid = job_r.json::<proto::JobAccepted>().job_id;
+    script.push(BackendEvent::JobStarted { id: 1, kind: deploy_agent::JobKind::Doctor });
+    script.push(BackendEvent::JobFinished { id: 1, kind: deploy_agent::JobKind::Doctor, exit_code: 0, message: "ok".into() });
+    let _ = wait_job(addr, jid, 5).await;
+
+    let ok_r = call(addr, "PUT", "/v1/config/services", Some(TOKEN), Some(&port_body), None).await;
+    assert_eq!(ok_r.status, 200, "{}", ok_r.body);
+    assert!(std::fs::read_to_string(root.join("stack.toml")).unwrap().contains("18022"));
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_mode_single_service_stop_checks_dependents_and_caps_match() {
+    let root = temp_root("deps-stop");
+    let (h, script) = start_scripted(&root).await;
+    let addr = h.local_addr();
+
+    let info: proto::AgentInfo = get(addr, "/v1/info").await.json();
+    for cap in ["config.services", "services.versions", "services.push", "jobs.cancel", "jobs.stop_single", proto::CAP_UPGRADE] {
+        assert!(info.caps.iter().any(|c| c == cap), "缺少能力 {cap}：{:?}", info.caps);
+    }
+
+    // 真实模式下 database 与 backend 都在跑：不带 force 停 database 必须被 dependents 检查拦下 (409)
+    let r = post(addr, "/v1/jobs", r#"{"kind":"stop","args":{"service":"database","force":false},"confirm":true}"#).await;
+    assert_eq!((r.status, r.error()), (409, "services_running".to_string()), "{}", r.body);
+
+    // 带 force: true 放行
+    let r = post(addr, "/v1/jobs", r#"{"kind":"stop","args":{"service":"database","force":true},"confirm":true}"#).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let id = r.json::<proto::JobAccepted>().job_id;
+    script.push(BackendEvent::JobStarted { id: 1, kind: deploy_agent::JobKind::Stop(SvcName::Database) });
+    script.push(BackendEvent::JobFinished { id: 1, kind: deploy_agent::JobKind::Stop(SvcName::Database), exit_code: 0, message: "ok".into() });
+    let _ = wait_job(addr, id, 5).await;
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unauthorized_flood_does_not_stall_and_queue_ignores_info_warning() {
+    let root = temp_root("flood-queue");
+    let mut cfg = test_config(&root);
+    cfg.unauthorized_burst = 3;
+    cfg.unauthorized_delay = Duration::from_millis(20);
+    cfg.unauthorized_slow_delay = Duration::from_secs(2);
+    let (h, script) = start_scripted_with(cfg).await;
+    let addr = h.local_addr();
+
+    // 连续 10 次错令牌（远超 burst=3），总耗时必须远小于 2s（绝不触发 2s 睡眠阻塞槽位）
+    let t0 = Instant::now();
+    for _ in 0..10 {
+        let r = call(addr, "GET", "/v1/info", Some("wrong-token"), None, None).await;
+        assert_eq!(r.status, 401);
+    }
+    assert!(t0.elapsed() < Duration::from_millis(1200), "超限流阈值后不应睡眠 2s：{:?}", t0.elapsed());
+
+    // queue/pause 期间来普通 Info 和普通 Warning 不得误杀成 409 rejected
+    let waiter = tokio::spawn(async move { post(addr, "/v1/queue/pause", "").await });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    script.push(BackendEvent::Notice { kind: NoticeKind::Info, title: "提示".into(), message: "普通信息".into() });
+    script.push(BackendEvent::Notice { kind: NoticeKind::Warning, title: "磁盘偏低".into(), message: "注意空间".into() });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let mut paused_st = stack_state(true);
+    paused_st.backend.as_mut().unwrap().queue_paused = true;
+    script.push(BackendEvent::Snapshot(Box::new(paused_st)));
+    let qr = waiter.await.unwrap();
+    assert_eq!(qr.status, 200, "普通 Info/Warning 不应误杀 queue/pause：{}", qr.body);
+    assert_eq!(qr.json::<proto::QueueSwitch>().paused, Some(true));
+
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }

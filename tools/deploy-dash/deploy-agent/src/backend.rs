@@ -36,8 +36,8 @@ pub trait AgentBackend: Send + 'static {
     fn is_mock(&self) -> bool {
         false
     }
-    /// 能不能单独停一个服务（`stop`、运行中的 `restart`）。stack 0.4.0 的 `-Service` 只给它内部用，
-    /// 包真实驱动的适配器应当返回 false：代理对这两种请求直接回 501，不再交给后端。模拟后端能做。
+    /// 能不能单独停一个服务（`stop`、运行中的 `restart`）。
+    /// 模拟后端与受控 `dependents` 检查下的真实驱动适配器都可返回 true；返回 false 时代理对单服务停/重启回 501。
     fn can_stop_single_service(&self) -> bool {
         true
     }

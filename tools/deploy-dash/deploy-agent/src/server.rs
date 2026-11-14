@@ -5,6 +5,8 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -17,22 +19,22 @@ use proto::{
 };
 use serde::Serialize;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Semaphore, mpsc as tokio_mpsc, oneshot, watch};
 
 use crate::audit::{self, AuditEntry, AuditLog};
 use crate::backend::{AgentBackend, BackendCommand, BackendEvent, EventSink, EventStream};
 use crate::config::AgentConfig;
 use crate::http::{self, ReadError, Request, Response};
-use crate::jobs::{self, Finish, JobTable, NewJob};
+use crate::jobs::{self, CancelRequest, Finish, JobTable, NewJob};
 use crate::ring::{Ring, Window};
 use crate::state::{self, Extras, Snap};
 use crate::tail::FileTail;
 use crate::token::{self, TokenHash};
 use crate::upgrade_apply;
 use crate::upgrade_http::{self as upgrade, UpgradeHub, UpgradeRoute};
-use crate::upgrade_key::SignHeaders;
+use crate::upgrade_key::{self, SignHeaders};
 use crate::upgrade_store as store;
-use crate::{AGENT_VERSION, fsx, stackcfg, svc_upgrade, timefmt};
+use crate::{AGENT_VERSION, fsx, stackcfg, svc_upgrade, sys, timefmt};
 
 const MAX_CONNECTIONS: usize = 128;
 const NOTICE_RING: usize = 200;
@@ -98,13 +100,19 @@ pub fn redact(text: String, keywords: &[String]) -> String {
     }
 }
 
-// ───────────────────────── 鉴权 ─────────────────────────
+// ───────────────────────── 鉴权与限流 ─────────────────────────
+
+struct AuthBucket {
+    tokens: f64,
+    last: Instant,
+    recent: VecDeque<Instant>,
+}
 
 struct AuthState {
     path: std::path::PathBuf,
     hash: Option<TokenHash>,
     mtime: Option<SystemTime>,
-    failures: HashMap<IpAddr, VecDeque<Instant>>,
+    failures: HashMap<IpAddr, AuthBucket>,
 }
 
 impl AuthState {
@@ -117,30 +125,49 @@ impl AuthState {
         }
     }
 
-    /// 记一次 401，返回这一分钟里这个来源的次数。
-    fn record_failure(&mut self, ip: IpAddr) -> usize {
+    /// 记一次 401（按来源 IP 轻量令牌桶限流）：返回（一分钟内次数, 是否仍在桶内允许短延迟）。
+    /// 超出桶容量后不再睡眠阻塞连接槽位，立即返回 401。
+    fn record_failure(&mut self, ip: IpAddr, burst: u32) -> (usize, bool) {
         let now = Instant::now();
-        let q = self.failures.entry(ip).or_default();
-        while q.front().is_some_and(|t| now.duration_since(*t) > Duration::from_secs(60)) {
-            q.pop_front();
+        let cap = (burst.max(1)) as f64;
+        let rate = cap / 60.0;
+        let b = self.failures.entry(ip).or_insert_with(|| AuthBucket {
+            tokens: cap,
+            last: now,
+            recent: VecDeque::new(),
+        });
+        let elapsed = now.duration_since(b.last).as_secs_f64();
+        b.last = now;
+        b.tokens = (b.tokens + elapsed * rate).min(cap);
+        let has_token = b.tokens >= 1.0;
+        if has_token {
+            b.tokens -= 1.0;
         }
-        q.push_back(now);
-        let n = q.len();
+        while b.recent.front().is_some_and(|t| now.duration_since(*t) > Duration::from_secs(60)) {
+            b.recent.pop_front();
+        }
+        b.recent.push_back(now);
+        let n = b.recent.len();
         if self.failures.len() > 4096 {
-            self.failures.retain(|_, q| q.back().is_some_and(|t| now.duration_since(*t) <= Duration::from_secs(60)));
+            self.failures.retain(|_, b| b.recent.back().is_some_and(|t| now.duration_since(*t) <= Duration::from_secs(60)));
         }
-        n
+        (n, has_token)
     }
+}
+
+enum ListenCtrl {
+    Release(oneshot::Sender<()>),
+    Rebind(SocketAddr, oneshot::Sender<Result<SocketAddr, String>>),
 }
 
 // ───────────────────────── 共享状态 ─────────────────────────
 
 pub(crate) struct Shared {
     pub(crate) cfg: AgentConfig,
-    addr: SocketAddr,
+    addr: Mutex<SocketAddr>,
     instance: String,
     started_at: String,
-    mock: bool,
+    pub(crate) mock: bool,
     can_stop_single: bool,
     label: &'static str,
     backend: Mutex<Box<dyn AgentBackend>>,
@@ -154,12 +181,20 @@ pub(crate) struct Shared {
     auth: Mutex<AuthState>,
     submit: tokio::sync::Mutex<()>,
     stack_tail: Mutex<FileTail>,
-    /// 自动升级的一次性随机数池（设计 4.3）。
+    /// 自动升级的一次性随机数池与会话/分片锁（设计 4.3）。
     pub(crate) upgrade: UpgradeHub,
     svc_upgrade: Arc<svc_upgrade::SvcUpgradeManager>,
+    instance_guard: Mutex<Option<sys::InstanceGuard>>,
+    listen_ctrl_tx: tokio_mpsc::UnboundedSender<ListenCtrl>,
+    shutdown_tx: watch::Sender<bool>,
+    rt_handle: tokio::runtime::Handle,
 }
 
 impl Shared {
+    pub(crate) fn listen_addr(&self) -> SocketAddr {
+        *lock(&self.addr)
+    }
+
     pub(crate) fn backend_send(&self, cmd: BackendCommand) {
         lock(&self.backend).send(cmd);
     }
@@ -169,12 +204,59 @@ impl Shared {
         lock(&self.jobs).active_info().map(|i| i.id)
     }
 
+    pub(crate) fn backend_load(&self) -> (u32, u32) {
+        let s = read(&self.snap);
+        if !s.stack.as_ref().is_some_and(|st| st.backend_ok()) {
+            return (0, 0);
+        }
+        let Some(bj) = &s.backend_jobs else {
+            return (0, 0);
+        };
+        let running = bj.rows.iter().filter(|r| r.state == proto::QueueState::Running).count() as u32;
+        let queued = bj.rows.iter().filter(|r| r.state == proto::QueueState::Queued).count() as u32;
+        (running, queued)
+    }
+
+    pub(crate) fn set_job_cancellable(&self, id: u64, yes: bool) {
+        lock(&self.jobs).set_cancellable(id, yes);
+    }
+
+    pub(crate) fn job_cancel_flag(&self, id: u64) -> Option<Arc<AtomicBool>> {
+        lock(&self.jobs).cancel_flag(id)
+    }
+
+    pub(crate) fn begin_handover_release(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.listen_ctrl_tx.send(ListenCtrl::Release(tx)).is_ok() {
+            let _ = self.rt_handle.block_on(async { tokio::time::timeout(Duration::from_secs(5), rx).await });
+        }
+        let _ = lock(&self.instance_guard).take();
+    }
+
+    pub(crate) fn rollback_handover_rebind(&self) {
+        if self.cfg.single_instance && lock(&self.instance_guard).is_none() {
+            if let Ok(Some(g)) = sys::acquire_single_instance(&sys::instance_mutex_name(&self.cfg.root)) {
+                *lock(&self.instance_guard) = Some(g);
+            }
+        }
+        let (tx, rx) = oneshot::channel();
+        if self.listen_ctrl_tx.send(ListenCtrl::Rebind(self.cfg.listen, tx)).is_ok() {
+            if let Ok(Ok(Ok(new_addr))) = self.rt_handle.block_on(async { tokio::time::timeout(Duration::from_secs(5), rx).await }) {
+                *lock(&self.addr) = new_addr;
+            }
+        }
+    }
+
+    pub(crate) fn trigger_handover_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
     /// 升级类动作进审计（和 `audit` 同一份文件，字段一致）。
-    pub(crate) fn audit_upgrade(&self, action: &str, args: serde_json::Value, result: &str) {
+    pub(crate) fn audit_upgrade(&self, req: &Request, action: &str, args: serde_json::Value, result: &str) {
         let entry = AuditEntry {
             t: timefmt::now_iso(),
-            from_ip: String::new(),
-            client: String::new(),
+            from_ip: req.peer.ip().to_string(),
+            client: audit::clean_client(req.header(proto::HEADER_CLIENT)),
             action: action.to_string(),
             args,
             job_id: None,
@@ -217,7 +299,7 @@ impl Shared {
     }
 
     pub(crate) fn agent_log(&self, level: LogLevel, text: impl Into<String>) {
-        let text = text.into();
+        let text = redact(text.into(), &self.cfg.redact_keywords);
         lock(&self.logs).push(LogSourceName::Agent, timefmt::now_hms(), level, text.clone());
         let word = match level {
             LogLevel::Warn => "WARN",
@@ -458,12 +540,55 @@ impl AgentHandle {
     }
 }
 
-/// 起代理：令牌、监听、任务表读回、后端、事件泵。返回后就已经在接连接了。
-pub async fn start_agent(config: AgentConfig, mut backend: Box<dyn AgentBackend>) -> anyhow::Result<AgentHandle> {
+/// 起代理：令牌、监听、任务表读回、交接单恢复、崩溃恢复 `recover()`、后端、事件泵。返回后就已经在接连接了。
+pub async fn start_agent(config: AgentConfig, backend: Box<dyn AgentBackend>) -> anyhow::Result<AgentHandle> {
+    start_agent_with_guard(config, backend, None).await
+}
+
+pub(crate) async fn start_agent_with_guard(
+    config: AgentConfig,
+    mut backend: Box<dyn AgentBackend>,
+    instance_guard: Option<sys::InstanceGuard>,
+) -> anyhow::Result<AgentHandle> {
     let (_token, created, acl_note) = token::ensure(&config.token_path(), config.protect_token_file)?;
-    let listener = TcpListener::bind(config.listen).await.map_err(|e| anyhow::anyhow!("听不了 {}：{e}", config.listen))?;
+    let takeover = crate::has_takeover_flag() || crate::handover_pending(&config.root);
+    let listener = if takeover {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match TcpListener::bind(config.listen).await {
+                Ok(l) => break l,
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => return Err(anyhow::anyhow!("听不了 {}：{e}", config.listen)),
+            }
+        }
+    } else {
+        TcpListener::bind(config.listen).await.map_err(|e| anyhow::anyhow!("听不了 {}：{e}", config.listen))?
+    };
     let addr = listener.local_addr()?;
-    let (table, job_notes) = JobTable::load(config.jobs_dir());
+    let (mut table, mut job_notes) = JobTable::load(config.jobs_dir());
+    let handover_done = upgrade::complete_handover_on_startup(&config.root, &mut table);
+    if let Some(ref done) = handover_done {
+        job_notes.push(done.message.clone());
+    }
+    // 旁边的旧代理 exe：交接对上了的，等旧进程那 20 秒的应答等待过去再删（它交接失败要拿 .old 换回来）；
+    // 没有交接单却还剩着的，是上次没删掉的，直接删。
+    let stale_old = match &handover_done {
+        Some(done) => done.stale_old.clone().map(|p| (p, Duration::from_secs(30))),
+        None => upgrade::leftover_old_exe(&config.root).map(|p| (p, Duration::ZERO)),
+    };
+    if let Some((old, wait)) = stale_old {
+        std::thread::spawn(move || {
+            std::thread::sleep(wait);
+            for _ in 0..60 {
+                if std::fs::remove_file(&old).is_ok() || !old.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        });
+    }
     let (restored, restored_jobs) = table.recent_output(jobs::RESTORE_OUTPUT_LINES);
     let (sink, stream) = EventSink::channel();
     let mock = backend.is_mock();
@@ -473,10 +598,11 @@ pub async fn start_agent(config: AgentConfig, mut backend: Box<dyn AgentBackend>
     let (seq_tx, _) = watch::channel(0u64);
     let (log_tx, _) = watch::channel(0u64);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (listen_ctrl_tx, listen_ctrl_rx) = tokio_mpsc::unbounded_channel();
     let instance = format!("{}-{}", timefmt::stamp(SystemTime::now()), std::process::id());
     let auth = AuthState { path: config.token_path(), hash: None, mtime: None, failures: HashMap::new() };
     let shared = Arc::new(Shared {
-        addr,
+        addr: Mutex::new(addr),
         instance,
         started_at: timefmt::now_iso(),
         mock,
@@ -495,6 +621,10 @@ pub async fn start_agent(config: AgentConfig, mut backend: Box<dyn AgentBackend>
         stack_tail: Mutex::new(FileTail::new(config.root.join("logs").join("stack"))),
         upgrade: UpgradeHub::new(),
         svc_upgrade: Arc::new(svc_upgrade::SvcUpgradeManager::new(config.root.clone())),
+        instance_guard: Mutex::new(instance_guard),
+        listen_ctrl_tx,
+        shutdown_tx: shutdown_tx.clone(),
+        rt_handle: tokio::runtime::Handle::current(),
         cfg: config,
     });
     lock(&shared.auth).refresh();
@@ -504,6 +634,19 @@ pub async fn start_agent(config: AgentConfig, mut backend: Box<dyn AgentBackend>
     }
     for n in job_notes {
         shared.agent_log(LogLevel::Info, n);
+    }
+    if let Some(done) = handover_done {
+        let (kind, title) = match done.report.outcome {
+            proto::UpgradeOutcome::Ok => (NoticeKind::Success, "代理已升级"),
+            proto::UpgradeOutcome::RolledBack => (NoticeKind::Warning, "代理升级没有完成，还是旧版"),
+            _ => (NoticeKind::Error, "代理升级没有完成"),
+        };
+        if !done.ok {
+            shared.agent_log(LogLevel::Error, format!("代理交接收尾：{}", done.message));
+        }
+        let mut ring = lock(&shared.notices);
+        let n = ring.newest() + 1;
+        ring.push(Notice { n, at: timefmt::now_iso(), kind, title: title.into(), message: done.message });
     }
     if !restored.is_empty() {
         let count = restored.len();
@@ -525,14 +668,61 @@ pub async fn start_agent(config: AgentConfig, mut backend: Box<dyn AgentBackend>
         Some(_) => shared.agent_log(LogLevel::Warn, "mock_ping_schema 只在模拟数据时有效：这是真实后端，不理它"),
         None => {}
     }
+
+    // 先起事件泵，让快照通道处于活跃状态；在开始接 HTTP 连接前执行崩溃恢复 `recover()` 与 7 天清理 GC
     let pump = tokio::spawn(pump(shared.clone(), stream, shutdown_rx.clone()));
-    let accept = tokio::spawn(accept_loop(shared.clone(), listener, shutdown_rx));
+    let recover_sh = shared.clone();
+    let recovered = tokio::task::spawn_blocking(move || {
+        svc_upgrade::recover_interrupted_frontend_swap(&recover_sh.cfg.root, |line| recover_sh.agent_log(LogLevel::Warn, line));
+        let env = upgrade::SharedEnv::for_recover(recover_sh.clone());
+        crate::upgrade_run::recover(&recover_sh.cfg.root, &env)
+    })
+    .await;
+    match recovered {
+        // 恢复那一步自己崩了：磁盘可能停在半新半旧。不能当没事——记日志、发通知，让人知道要看。
+        // 照样起来接请求：代理不起来的话，远程连看都看不到，也没法再下一次换回。
+        Err(e) => {
+            let msg = format!("启动时的升级中断恢复没有跑完（{e}）：安装目录可能停在半新半旧，请核对 run\\gui\\upgrade\\applied 下最近一次的日志，必要时再下一次「换回」");
+            shared.agent_log(LogLevel::Error, msg.clone());
+            let mut ring = lock(&shared.notices);
+            let n = ring.newest() + 1;
+            ring.push(Notice { n, at: timefmt::now_iso(), kind: NoticeKind::Error, title: "升级中断恢复没有跑完".into(), message: msg });
+        }
+        Ok(reports) => {
+            for report in reports {
+                let (level, kind, title) = match report.outcome {
+                    proto::UpgradeOutcome::Ok | proto::UpgradeOutcome::NothingToDo => (LogLevel::Info, NoticeKind::Success, "升级中断恢复完成"),
+                    proto::UpgradeOutcome::RolledBack => (LogLevel::Warn, NoticeKind::Warning, "升级中断已换回"),
+                    _ => (LogLevel::Error, NoticeKind::Error, "升级中断恢复失败"),
+                };
+                shared.agent_log(level, format!("崩溃恢复（{}）：{}", report.id, report.message));
+                let mut ring = lock(&shared.notices);
+                let n = ring.newest() + 1;
+                ring.push(Notice { n, at: timefmt::now_iso(), kind, title: title.into(), message: report.message });
+            }
+        }
+    }
+    let gc_sh = shared.clone();
+    if let Ok(gc_res) = tokio::task::spawn_blocking(move || {
+        let (rs, rb) = store::gc(&gc_sh.cfg.root, store::RETENTION);
+        let rj = jobs::gc(&gc_sh.cfg.jobs_dir(), jobs::KEEP_IN_MEMORY, store::RETENTION);
+        (rs, rb, rj)
+    })
+    .await
+    {
+        if gc_res.0 + gc_res.1 + gc_res.2 > 0 {
+            shared.agent_log(LogLevel::Info, format!("启动清理 7 天前过期数据：会话 {} 个、内容库 {} 个、旧任务文件 {} 个", gc_res.0, gc_res.1, gc_res.2));
+        }
+    }
+
+    let accept = tokio::spawn(accept_loop(shared.clone(), listener, listen_ctrl_rx, shutdown_rx));
     Ok(AgentHandle { addr, shared, shutdown_tx, tasks: vec![pump, accept] })
 }
 
 async fn pump(sh: Arc<Shared>, mut stream: EventStream, mut shutdown: watch::Receiver<bool>) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut ticks = 0u64;
     loop {
         tokio::select! {
             ev = stream.recv() => {
@@ -547,17 +737,62 @@ async fn pump(sh: Arc<Shared>, mut stream: EventStream, mut shutdown: watch::Rec
                     sh.publish();
                 }
             }
-            _ = tick.tick() => sh.tick(),
-            _ = shutdown.changed() => break,
+            _ = tick.tick() => {
+                ticks += 1;
+                let s = sh.clone();
+                let do_gc = ticks % 3600 == 0;
+                let _ = tokio::task::spawn_blocking(move || {
+                    s.tick();
+                    if do_gc {
+                        let _ = store::gc(&s.cfg.root, store::RETENTION);
+                        let _ = jobs::gc(&s.cfg.jobs_dir(), jobs::KEEP_IN_MEMORY, store::RETENTION);
+                    }
+                }).await;
+            }
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
         }
     }
 }
 
-async fn accept_loop(sh: Arc<Shared>, listener: TcpListener, mut shutdown: watch::Receiver<bool>) {
+async fn accept_loop(
+    sh: Arc<Shared>,
+    initial_listener: TcpListener,
+    mut ctrl_rx: tokio_mpsc::UnboundedReceiver<ListenCtrl>,
+    mut shutdown: watch::Receiver<bool>,
+) {
     let sem = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let mut listener: Option<TcpListener> = Some(initial_listener);
     loop {
         tokio::select! {
-            r = listener.accept() => match r {
+            ctrl = ctrl_rx.recv() => match ctrl {
+                Some(ListenCtrl::Release(ack)) => {
+                    listener.take();
+                    let _ = ack.send(());
+                }
+                Some(ListenCtrl::Rebind(addr, ack)) => {
+                    match TcpListener::bind(addr).await {
+                        Ok(l) => {
+                            let local = l.local_addr().unwrap_or(addr);
+                            listener = Some(l);
+                            let _ = ack.send(Ok(local));
+                        }
+                        Err(e) => {
+                            let _ = ack.send(Err(e.to_string()));
+                        }
+                    }
+                }
+                None => {}
+            },
+            r = async {
+                match listener.as_ref() {
+                    Some(l) => l.accept().await,
+                    None => std::future::pending().await,
+                }
+            } => match r {
                 Ok((stream, peer)) => {
                     let Ok(permit) = sem.clone().try_acquire_owned() else {
                         drop(stream);
@@ -574,14 +809,18 @@ async fn accept_loop(sh: Arc<Shared>, listener: TcpListener, mut shutdown: watch
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             },
-            _ = shutdown.changed() => break,
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
         }
     }
 }
 
 async fn handle_conn(sh: Arc<Shared>, mut stream: TcpStream, peer: SocketAddr) {
     let _ = stream.set_nodelay(true);
-    let local = stream.local_addr().unwrap_or(sh.addr);
+    let local = stream.local_addr().unwrap_or_else(|_| sh.listen_addr());
     let req = match http::read_request(&mut stream, peer, local, Duration::from_secs(30)).await {
         Ok(r) => r,
         Err(ReadError::Gone) => return,
@@ -596,7 +835,9 @@ async fn handle_conn(sh: Arc<Shared>, mut stream: TcpStream, peer: SocketAddr) {
             return;
         }
     };
-    let resp = cors(&sh, &req, route(&sh, &req).await);
+    let cors_origin = req.header("origin").map(str::to_string);
+    let resp = route(&sh, req).await;
+    let resp = cors_with_origin(&sh, cors_origin.as_deref(), resp);
     let _ = http::write_response(&mut stream, &resp).await;
 }
 
@@ -668,9 +909,11 @@ fn allowed(segs: &[&str]) -> Option<&'static str> {
     })
 }
 
-async fn route(sh: &Arc<Shared>, req: &Request) -> Response {
-    let segs: Vec<&str> = req.path.trim_end_matches('/').split('/').filter(|s| !s.is_empty()).collect();
-    let m = req.method.as_str();
+async fn route(sh: &Arc<Shared>, mut req: Request) -> Response {
+    let segs_owned: Vec<String> = req.path.trim_end_matches('/').split('/').filter(|s| !s.is_empty()).map(str::to_string).collect();
+    let segs: Vec<&str> = segs_owned.iter().map(String::as_str).collect();
+    let m = req.method.clone();
+    let m = m.as_str();
     if m == "OPTIONS" {
         return Response::empty(204);
     }
@@ -680,87 +923,78 @@ async fn route(sh: &Arc<Shared>, req: &Request) -> Response {
     if segs.as_slice() == ["v1", "ping"] && m == "GET" {
         return json(200, &Ping { agent: proto::AGENT_NAME.into(), agent_version: AGENT_VERSION.into(), schema: sh.ping_schema() });
     }
-    if !authorized(sh, req) {
-        return unauthorized(sh, req).await;
+    if !authorized_async(sh, &req).await {
+        return unauthorized(sh, &req).await;
     }
     if is_service_push(m, &segs) {
-        if let Some(r) = service_push_disabled(sh, req) {
+        if let Some(r) = verify_service_push(sh, &req).await {
             return r;
         }
     }
     let mock = sh.mock;
     match (m, segs.as_slice()) {
         ("GET", ["v1", "info"]) => h_info(sh),
-        ("GET", ["v1", "status"]) => h_status(sh, req).await,
-        ("GET", ["v1", "logs"]) => h_logs(sh, req, None).await,
-        ("GET", ["v1", "logs", src]) => h_logs(sh, req, Some(*src)).await,
-        ("GET", ["v1", "notices"]) => h_notices(sh, req),
-        ("GET", ["v1", "jobs"]) => h_jobs_list(sh, req),
-        ("POST", ["v1", "jobs"]) => match parse_body::<JobRequest>(req) {
-            Ok(jr) => submit_job(sh, req, jr).await,
+        ("GET", ["v1", "status"]) => h_status(sh, &req).await,
+        ("GET", ["v1", "logs"]) => h_logs(sh, &req, None).await,
+        ("GET", ["v1", "logs", src]) => h_logs(sh, &req, Some(*src)).await,
+        ("GET", ["v1", "notices"]) => h_notices(sh, &req),
+        ("GET", ["v1", "jobs"]) => h_jobs_list(sh, &req),
+        ("POST", ["v1", "jobs"]) => match parse_body::<JobRequest>(&req) {
+            Ok(jr) => submit_job(sh, &req, jr).await,
             Err(r) => r,
         },
         ("GET", ["v1", "jobs", id]) => h_job(sh, id),
-        ("GET", ["v1", "jobs", id, "output"]) => h_job_output(sh, req, id),
-        ("POST", ["v1", "jobs", id, "cancel"]) => h_job_cancel(sh, req, id),
-        ("POST", ["v1", "queue", "pause"]) => h_queue(sh, req, false).await,
-        ("POST", ["v1", "queue", "resume"]) => h_queue(sh, req, true).await,
+        ("GET", ["v1", "jobs", id, "output"]) => h_job_output(sh, &req, id).await,
+        ("POST", ["v1", "jobs", id, "cancel"]) => h_job_cancel(sh, &req, id),
+        ("POST", ["v1", "queue", "pause"]) => h_queue(sh, &req, false).await,
+        ("POST", ["v1", "queue", "resume"]) => h_queue(sh, &req, true).await,
         ("GET", ["v1", "dbnums"]) => h_dbnums(sh).await,
-        ("GET", ["v1", "config"]) => h_config(sh),
-        ("PUT", ["v1", "config", "project"]) => match parse_body::<ConfigureRequest>(req) {
+        ("GET", ["v1", "config"]) => h_config(sh).await,
+        ("PUT", ["v1", "config", "project"]) => match parse_body::<ConfigureRequest>(&req) {
             Ok(c) => {
                 let jr = JobRequest { kind: JobKindName::Configure, args: JobArgs { project: Some(c.project), ..Default::default() }, confirm: c.confirm, note: c.note };
-                submit_job(sh, req, jr).await
+                submit_job(sh, &req, jr).await
             }
             Err(r) => r,
         },
-        ("PUT", ["v1", "config", "services"]) => match parse_body::<stackcfg::ServicesPortUpdate>(req) {
-            Ok(u) => {
-                if sh.stack().as_ref().is_some_and(|s| s.any_running()) {
-                    sh.audit(req, "config.services", serde_json::Value::Null, None, None, "services_running");
-                    return err(409, code::SERVICES_RUNNING, "有服务在运行：先全部停止，才能修改服务端口");
-                }
-                if let Err(msg) = stackcfg::update_services_toml(&sh.cfg.stack_toml_path(), &u) {
-                    sh.audit(req, "config.services", serde_json::Value::Null, None, None, "bad_request");
-                    return err(400, code::BAD_REQUEST, msg);
-                }
-                sh.audit(req, "config.services", serde_json::json!({"database": u.database, "backend": u.backend, "rs_server": u.rs_server, "frontend": u.frontend, "loopback_only": u.loopback_only}), None, None, "ok");
-                sh.backend_send(BackendCommand::RefreshNow);
-                json(200, &OkResponse { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), ok: true })
-            }
-            Err(r) => r,
-        },
+        ("PUT", ["v1", "config", "services"]) => h_config_services(sh, &req).await,
         ("GET", ["v1", "services", "versions"]) => h_services_versions(sh).await,
-        ("PUT", ["v1", "services", "upload"]) => h_services_upload(sh, req).await,
-        ("POST", ["v1", "services", "compare-path"]) => h_services_compare_path(sh, req).await,
-        ("POST", ["v1", "services", "stage-clear"]) => h_services_stage_clear(sh, req).await,
-        ("POST", ["v1", "services", "upgrade"]) => h_services_upgrade(sh, req).await,
-        ("POST", ["v1", "services", "rollback"]) => h_services_rollback(sh, req).await,
-        ("GET", ["v1", "fs", "probe"]) => h_probe(req).await,
+        ("PUT", ["v1", "services", "upload"]) => h_services_upload(sh, &mut req).await,
+        ("POST", ["v1", "services", "compare-path"]) => h_services_compare_path(sh, &req).await,
+        ("POST", ["v1", "services", "stage-clear"]) => h_services_stage_clear(sh, &req).await,
+        ("POST", ["v1", "services", "upgrade"]) => h_services_upgrade(sh, &req).await,
+        ("POST", ["v1", "services", "rollback"]) => h_services_rollback(sh, &req).await,
+        ("GET", ["v1", "fs", "probe"]) => h_probe(&req).await,
         ("POST", ["v1", "refresh"]) => {
             sh.backend_send(BackendCommand::RefreshNow);
             json(202, &OkResponse { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), ok: true })
         }
-        ("POST", ["v1", "debug", "fault"]) if mock => match parse_body::<DebugFault>(req) {
-            Ok(f) if f.fault != FaultName::Unknown => h_debug(sh, req, "debug.fault", serde_json::json!({ "fault": f.fault }), BackendCommand::InjectFault(f.fault)).await,
+        ("POST", ["v1", "debug", "fault"]) if mock => match parse_body::<DebugFault>(&req) {
+            Ok(f) if f.fault != FaultName::Unknown => h_debug(sh, &req, "debug.fault", serde_json::json!({ "fault": f.fault }), BackendCommand::InjectFault(f.fault)).await,
             Ok(_) => err(400, code::BAD_REQUEST, "fault 只认 rs_server_exit、field_incident"),
             Err(r) => r,
         },
-        ("POST", ["v1", "debug", "fixture"]) if mock => match parse_body::<DebugFixture>(req) {
-            Ok(f) if f.fixture != FixtureName::Unknown => h_debug(sh, req, "debug.fixture", serde_json::json!({ "fixture": f.fixture }), BackendCommand::Fixture(f.fixture)).await,
+        ("POST", ["v1", "debug", "fixture"]) if mock => match parse_body::<DebugFixture>(&req) {
+            Ok(f) if f.fixture != FixtureName::Unknown => h_debug(sh, &req, "debug.fixture", serde_json::json!({ "fixture": f.fixture }), BackendCommand::Fixture(f.fixture)).await,
             Ok(_) => err(400, code::BAD_REQUEST, "fixture 只认 unconfigured、stopped、running_healthy"),
             Err(r) => r,
         },
         (_, ["v1", "debug", ..]) if !mock => err(404, code::NOT_FOUND, "没有这个端点"),
         // 自动升级（设计第 4 节）：现状、随机数、会话与清单、传内容、历史
-        (_, ["v1", "upgrade", ..]) => match upgrade::parse_route(m, &segs, |k| req.query(k).map(|s| s.to_string())) {
-            Some(Ok(r)) => handle_upgrade(sh, req, r),
-            Some(Err(msg)) => err(400, code::BAD_REQUEST, msg),
-            None => match allowed(&segs) {
-                Some(allow) => err(405, code::METHOD_NOT_ALLOWED, format!("这个端点只认 {allow}")).with_header("Allow", allow),
-                None => err(404, code::NOT_FOUND, "没有这个端点"),
-            },
-        },
+        (_, ["v1", "upgrade", ..]) => {
+            let route_res = upgrade::parse_route(m, &segs, |k| req.query(k).map(|s| s.to_string()));
+            match route_res {
+                Some(Ok(r)) => {
+                    let owned_r = OwnedUpgradeRoute::from(r);
+                    handle_upgrade(sh, &mut req, owned_r).await
+                }
+                Some(Err(msg)) => err(400, code::BAD_REQUEST, msg),
+                None => match allowed(&segs) {
+                    Some(allow) => err(405, code::METHOD_NOT_ALLOWED, format!("这个端点只认 {allow}")).with_header("Allow", allow),
+                    None => err(404, code::NOT_FOUND, "没有这个端点"),
+                },
+            }
+        }
         (_, s) => match allowed(s) {
             Some(allow) => err(405, code::METHOD_NOT_ALLOWED, format!("这个端点只认 {allow}")).with_header("Allow", allow),
             None => err(404, code::NOT_FOUND, "没有这个端点"),
@@ -768,50 +1002,116 @@ async fn route(sh: &Arc<Shared>, req: &Request) -> Response {
     }
 }
 
-/// 升级端点：鉴权（令牌已在上层查过）+ 分发。交清单要签名；其余只要令牌。
-fn handle_upgrade(sh: &Arc<Shared>, req: &Request, r: UpgradeRoute<'_>) -> Response {
-    let headers = SignHeaders::from_headers(|name| req.header(name).map(|s| s.to_string()));
-    match r {
-        UpgradeRoute::Inventory { files } => upgrade::inventory(sh, files),
-        UpgradeRoute::Nonce => upgrade::nonce(sh),
-        UpgradeRoute::OpenSession => upgrade::open_session(sh),
-        UpgradeRoute::GetSession { id } => upgrade::get_session(sh, id),
-        UpgradeRoute::PutManifest { id } => upgrade::put_manifest(sh, headers.as_ref(), id, &req.body),
-        UpgradeRoute::PutBlob { id, sha, offset } => upgrade::put_blob(sh, id, sha, offset, &req.body),
-        UpgradeRoute::History { limit } => upgrade::history(sh, limit),
+enum OwnedUpgradeRoute {
+    Inventory { files: bool },
+    Nonce,
+    OpenSession,
+    GetSession { id: String },
+    PutManifest { id: String },
+    PutBlob { id: String, sha: String, offset: u64 },
+    History { limit: usize },
+}
+
+impl<'a> From<UpgradeRoute<'a>> for OwnedUpgradeRoute {
+    fn from(r: UpgradeRoute<'a>) -> Self {
+        match r {
+            UpgradeRoute::Inventory { files } => Self::Inventory { files },
+            UpgradeRoute::Nonce => Self::Nonce,
+            UpgradeRoute::OpenSession => Self::OpenSession,
+            UpgradeRoute::GetSession { id } => Self::GetSession { id: id.to_string() },
+            UpgradeRoute::PutManifest { id } => Self::PutManifest { id: id.to_string() },
+            UpgradeRoute::PutBlob { id, sha, offset } => Self::PutBlob { id: id.to_string(), sha: sha.to_string(), offset },
+            UpgradeRoute::History { limit } => Self::History { limit },
+        }
     }
 }
 
-fn authorized(sh: &Shared, req: &Request) -> bool {
+/// 升级端点：鉴权（令牌已在上层查过）+ 分发（全部放进 `spawn_blocking` 避免阻塞 2 线程 tokio）。
+async fn handle_upgrade(sh: &Arc<Shared>, req: &mut Request, r: OwnedUpgradeRoute) -> Response {
+    let headers = SignHeaders::from_headers(|name| req.header(name).map(|s| s.to_string()));
+    let body = std::mem::take(&mut req.body);
+    let req_meta = Request {
+        method: req.method.clone(),
+        path: req.path.clone(),
+        query: Vec::new(),
+        headers: req.headers.clone(),
+        body: Vec::new(),
+        peer: req.peer,
+        local: req.local,
+    };
+    let s = sh.clone();
+    tokio::task::spawn_blocking(move || match r {
+        OwnedUpgradeRoute::Inventory { files } => upgrade::inventory(&s, files),
+        OwnedUpgradeRoute::Nonce => upgrade::nonce(&s),
+        OwnedUpgradeRoute::OpenSession => upgrade::open_session(&s, &req_meta),
+        OwnedUpgradeRoute::GetSession { id } => upgrade::get_session(&s, &id),
+        OwnedUpgradeRoute::PutManifest { id } => upgrade::put_manifest(&s, &req_meta, headers.as_ref(), &id, &body),
+        OwnedUpgradeRoute::PutBlob { id, sha, offset } => upgrade::put_blob(&s, &req_meta, &id, &sha, offset, &body),
+        OwnedUpgradeRoute::History { limit } => upgrade::history(&s, limit),
+    })
+    .await
+    .unwrap_or_else(|e| err(500, code::INTERNAL, format!("升级处理异常：{e}")))
+}
+
+async fn authorized_async(sh: &Arc<Shared>, req: &Request) -> bool {
     // 免令牌模式只放行只读接口；写接口（任务、配置、推程序、升级）照旧要令牌。
     if sh.cfg.no_auth && req.method == "GET" {
         return true;
     }
-    let presented = req.header("authorization").and_then(|v| {
-        let (scheme, rest) = v.trim().split_once(' ')?;
-        scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
-    });
-    let mut a = lock(&sh.auth);
-    a.refresh();
-    match a.hash {
-        // 没带也照样算一次哈希、比一次，耗时和带了错的一样
-        Some(h) => h.matches(presented.unwrap_or("")) && presented.is_some_and(|p| !p.is_empty()),
-        None => false,
-    }
+    let auth_hdr = req.header("authorization").map(str::to_string);
+    let s = sh.clone();
+    tokio::task::spawn_blocking(move || {
+        let presented = auth_hdr.as_deref().and_then(|v| {
+            let (scheme, rest) = v.trim().split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
+        });
+        let mut a = lock(&s.auth);
+        a.refresh();
+        match a.hash {
+            // 没带也照样算一次哈希、比一次，耗时和带了错的一样
+            Some(h) => h.matches(presented.unwrap_or("")) && presented.is_some_and(|p| !p.is_empty()),
+            None => false,
+        }
+    })
+    .await
+    .unwrap_or(false)
 }
 
-/// 401：不区分「没带」和「错了」；每次延迟一下，同一来源一分钟超过 20 次就延迟 2 秒；记审计（刷屏时每 20 次记一次）。
+/// 401：按来源 IP 轻量令牌桶限流；桶内短延迟（<= 300ms），超阈值立即返回 401，绝不在持有连接槽位时 sleep 2s。
 async fn unauthorized(sh: &Arc<Shared>, req: &Request) -> Response {
-    let count = lock(&sh.auth).record_failure(req.peer.ip());
+    let (count, should_delay) = lock(&sh.auth).record_failure(req.peer.ip(), sh.cfg.unauthorized_burst);
     let burst = sh.cfg.unauthorized_burst as usize;
-    let delay = if count > burst { sh.cfg.unauthorized_slow_delay } else { sh.cfg.unauthorized_delay };
     if count <= burst || count % 20 == 0 {
-        sh.audit(req, "auth.401", serde_json::json!({ "method": req.method, "path": req.path, "count_1min": count }), None, None, "unauthorized");
-        if count == 1 || count % 20 == 0 {
-            sh.agent_log(LogLevel::Warn, format!("{} 的请求令牌不对或没带（一分钟内第 {count} 次）：{} {}", req.peer.ip(), req.method, req.path));
-        }
+        let s = sh.clone();
+        let audit_args = serde_json::json!({ "method": req.method, "path": req.path, "count_1min": count });
+        let req_peer = req.peer;
+        let client = audit::clean_client(req.header(proto::HEADER_CLIENT));
+        let msg_log = if count == 1 || count % 20 == 0 {
+            Some(format!("{} 的请求令牌不对或没带（一分钟内第 {count} 次）：{} {}", req.peer.ip(), req.method, req.path))
+        } else {
+            None
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            let entry = AuditEntry {
+                t: timefmt::now_iso(),
+                from_ip: req_peer.ip().to_string(),
+                client,
+                action: "auth.401".to_string(),
+                args: audit_args,
+                job_id: None,
+                confirm: None,
+                result: "unauthorized".to_string(),
+            };
+            let _ = s.audit.append(&entry);
+            if let Some(m) = msg_log {
+                s.agent_log(LogLevel::Warn, m);
+            }
+        })
+        .await;
     }
-    tokio::time::sleep(delay).await;
+    if should_delay && !sh.cfg.unauthorized_delay.is_zero() {
+        tokio::time::sleep(sh.cfg.unauthorized_delay.min(Duration::from_millis(300))).await;
+    }
     let msg = if sh.cfg.no_auth { "免令牌模式只开放查看：这个操作要带令牌" } else { "令牌不对或没带" };
     err(401, code::UNAUTHORIZED, msg).with_header("WWW-Authenticate", "Bearer realm=\"deploy-agent\"")
 }
@@ -821,11 +1121,11 @@ const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, X-Client, X-Upgra
 
 /// 跨源（CORS）应答头只在令牌模式下给：免令牌模式下别的网页不能借浏览器读这台。
 /// `cors_origins` 为空时放行任何来源（请求照样要带令牌）；配了就只认名单里的来源，回显它并带 `Vary: Origin`。
-fn cors(sh: &Shared, req: &Request, resp: Response) -> Response {
+fn cors_with_origin(sh: &Shared, origin: Option<&str>, resp: Response) -> Response {
     if sh.cfg.no_auth {
         return resp;
     }
-    let Some(origin) = req.header("origin").map(str::trim).filter(|o| !o.is_empty()) else {
+    let Some(origin) = origin.map(str::trim).filter(|o| !o.is_empty()) else {
         return resp;
     };
     let allow = if sh.cfg.cors_origins.is_empty() {
@@ -842,21 +1142,55 @@ fn cors(sh: &Shared, req: &Request, resp: Response) -> Response {
     if allow == "*" { resp } else { resp.with_header("Vary", "Origin") }
 }
 
-/// 网页面板老的推程序接口：能把服务的程序换掉，所以挂在「升级已开」（服务器上有升级密钥）后面。
-/// 比对路径（compare-path）只读文件、不换东西，只要令牌。
+/// 网页面板老的推程序写入与服务端路径对比接口：全部挂在「升级已开 + `svc_push` HMAC-SHA256 验签」后面。
 fn is_service_push(m: &str, segs: &[&str]) -> bool {
-    matches!((m, segs), ("PUT", ["v1", "services", "upload"]) | ("POST", ["v1", "services", "stage-clear" | "upgrade" | "rollback"]))
+    matches!(
+        (m, segs),
+        ("PUT", ["v1", "services", "upload"])
+            | ("POST", ["v1", "services", "compare-path" | "stage-clear" | "upgrade" | "rollback"])
+    )
 }
 
-fn service_push_disabled(sh: &Shared, req: &Request) -> Option<Response> {
-    let c = proto::upgrade_error_code::UPGRADE_DISABLED;
-    match crate::upgrade_key::read_key(&sh.cfg.root) {
-        Ok(Some(_)) => None,
-        Ok(None) => {
-            sh.audit(req, "services.push", serde_json::json!({ "method": req.method, "path": req.path }), None, None, c);
-            Some(err_upgrade(403, c, "这台没开升级（服务器上没有升级密钥）：先在服务器上跑 deploy-dash-agent upgrade-key --root <根>，才能推程序、升级、换回"))
+async fn verify_service_push(sh: &Arc<Shared>, req: &Request) -> Option<Response> {
+    let headers = SignHeaders::from_headers(|name| req.header(name).map(|s| s.to_string()));
+    let body_hash = upgrade_key::body_sha256(&req.body);
+    let s = sh.clone();
+    let method = req.method.clone();
+    let path = req.path.clone();
+    let peer_ip = req.peer.ip().to_string();
+    let client = audit::clean_client(req.header(proto::HEADER_CLIENT));
+    let res = tokio::task::spawn_blocking(move || {
+        let key = match upgrade_key::read_key(&s.cfg.root) {
+            Ok(k) => k,
+            Err(e) => return Err((500u16, proto::upgrade_error_code::UPGRADE_DISABLED, format!("读不了升级密钥：{e:#}"))),
+        };
+        let mut nonces = s.upgrade.nonces.lock().map_err(|_| (500u16, code::INTERNAL, "随机数池拿不到".to_string()))?;
+        if let Err(e) = upgrade_key::verify_request(key.as_ref(), &mut nonces, headers.as_ref(), proto::SIGN_USE_SVC_PUSH, &body_hash) {
+            let entry = AuditEntry {
+                t: timefmt::now_iso(),
+                from_ip: peer_ip,
+                client,
+                action: "services.push".to_string(),
+                args: serde_json::json!({ "method": method, "path": path }),
+                job_id: None,
+                confirm: None,
+                result: e.code().to_string(),
+            };
+            let _ = s.audit.append(&entry);
+            let msg = if e == upgrade_key::SignError::Disabled {
+                "这台没开升级（服务器上没有升级密钥）：先在服务器上跑 deploy-dash-agent upgrade-key --root <根>，才能推程序、对比路径、升级、换回".to_string()
+            } else {
+                e.message().to_string()
+            };
+            return Err((403u16, e.code(), msg));
         }
-        Err(e) => Some(err_upgrade(500, c, format!("读不了升级密钥：{e:#}"))),
+        Ok(())
+    })
+    .await;
+    match res {
+        Ok(Ok(())) => None,
+        Ok(Err((st, c, msg))) => Some(err_upgrade(st, c, msg)),
+        Err(e) => Some(err(500, code::INTERNAL, format!("验签异常：{e}"))),
     }
 }
 
@@ -866,7 +1200,22 @@ fn h_info(sh: &Shared) -> Response {
     let stack = read(&sh.snap).stack.as_ref().map(|s| (s.name.clone(), s.root.clone(), s.stack_version.clone()));
     let (name, root, stack_version) = stack.unwrap_or_else(|| (String::new(), sh.cfg.root.display().to_string(), String::new()));
     let mut caps: Vec<String> = [
-        "status.long_poll", "status.summary", "logs", "logs.wait", "notices", "jobs", "jobs.output", "queue", "dbnums", "config", "config.project", "fs.probe",
+        "status.long_poll",
+        "status.summary",
+        "logs",
+        "logs.wait",
+        "notices",
+        "jobs",
+        "jobs.output",
+        "jobs.cancel",
+        "queue",
+        "dbnums",
+        "config",
+        "config.project",
+        "config.services",
+        "services.versions",
+        "services.push",
+        "fs.probe",
         "refresh",
         // 自动升级（设计 4.1）：有这一项 = 代理有 /v1/upgrade/* 的端点；开没开看 inventory 的 enabled。
         proto::CAP_UPGRADE,
@@ -874,6 +1223,9 @@ fn h_info(sh: &Shared) -> Response {
     .iter()
     .map(|s| s.to_string())
     .collect();
+    if sh.can_stop_single {
+        caps.push("jobs.stop_single".to_string());
+    }
     if sh.mock {
         caps.extend(["debug.fault".to_string(), "debug.fixture".to_string()]);
     }
@@ -888,7 +1240,7 @@ fn h_info(sh: &Shared) -> Response {
             root,
             stack_version,
             agent_started_at: sh.started_at.clone(),
-            listen: sh.addr.to_string(),
+            listen: sh.listen_addr().to_string(),
             caps,
             backend: sh.label.into(),
             mock: sh.mock,
@@ -1044,7 +1396,7 @@ fn h_job(sh: &Shared, id: &str) -> Response {
     }
 }
 
-fn h_job_output(sh: &Shared, req: &Request, id: &str) -> Response {
+async fn h_job_output(sh: &Arc<Shared>, req: &Request, id: &str) -> Response {
     let id = match job_id(id) {
         Ok(v) => v,
         Err(r) => return r,
@@ -1057,7 +1409,11 @@ fn h_job_output(sh: &Shared, req: &Request, id: &str) -> Response {
         Ok(v) => v.map(|m| m as usize).unwrap_or(proto::LOGS_MAX_DEFAULT).clamp(1, proto::LOGS_MAX_LIMIT),
         Err(r) => return r,
     };
-    let Some((state, w)) = lock(&sh.jobs).output(id, after, max) else { return err(404, code::NOT_FOUND, format!("没有任务 {id}")) };
+    let s = sh.clone();
+    let res = tokio::task::spawn_blocking(move || lock(&s.jobs).output(id, after, max)).await;
+    let Ok(Some((state, w))) = res else {
+        return err(404, code::NOT_FOUND, format!("没有任务 {id}"));
+    };
     let (h, lines) = lines_of(w);
     json(
         200,
@@ -1080,8 +1436,19 @@ fn h_job_cancel(sh: &Shared, req: &Request, id: &str) -> Response {
         Ok(v) => v,
         Err(r) => return r,
     };
-    sh.audit(req, "job.cancel", serde_json::json!({}), Some(id), None, "not_supported");
-    err(501, code::NOT_SUPPORTED, "这一版不能取消任务（后端接口里没有取消；up 按设计本来就不许取消）")
+    let res = lock(&sh.jobs).request_cancel(id);
+    match res {
+        CancelRequest::NotFound => err(404, code::NOT_FOUND, format!("没有任务 {id}")),
+        CancelRequest::Requested => {
+            sh.audit(req, "job.cancel", serde_json::json!({}), Some(id), None, "accepted");
+            sh.agent_log(LogLevel::Info, format!("任务 {id} 收到安全阶段取消请求"));
+            json(202, &OkResponse { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), ok: true })
+        }
+        CancelRequest::NotSupported => {
+            sh.audit(req, "job.cancel", serde_json::json!({}), Some(id), None, "not_supported");
+            err(501, code::NOT_SUPPORTED, "当前阶段不支持取消任务（仅升级类任务在等待后端空闲阶段可取消；up 按设计本来就不许取消）")
+        }
+    }
 }
 
 /// 哪些任务算危险操作（设计第 10 节第 9 条）：`down`（含 `-Force`）、`stop`、运行中的 `restart`、`init`、`configure`。
@@ -1150,9 +1517,14 @@ async fn submit_job(sh: &Arc<Shared>, req: &Request, jr: JobRequest) -> Response
         sh.audit(req, &action, args, None, Some(false), "confirm_required");
         return err(409, code::CONFIRM_REQUIRED, format!("「{label}」是危险操作，请求里要带 \"confirm\": true（界面上先弹确认框）"));
     }
-    if jr.kind == JobKindName::Configure && stack.as_ref().is_some_and(|s| s.any_running()) {
+    if jr.kind == JobKindName::Configure && stack.as_ref().is_none_or(|s| s.any_running()) {
+        let msg = if stack.is_none() {
+            "代理刚起，还没采到第一份服务状态：暂时不能修改工程配置"
+        } else {
+            "有服务在运行：先全部停止，才能改工程配置"
+        };
         sh.audit(req, &action, args, None, Some(jr.confirm), "services_running");
-        return err(409, code::SERVICES_RUNNING, "有服务在运行：先全部停止，才能改工程配置");
+        return err(409, code::SERVICES_RUNNING, msg);
     }
     let stops_one = match (jr.kind, jr.args.service) {
         (JobKindName::Stop, _) => true,
@@ -1163,20 +1535,58 @@ async fn submit_job(sh: &Arc<Shared>, req: &Request, jr: JobRequest) -> Response
         sh.audit(req, &action, args, None, Some(jr.confirm), "not_supported");
         return err(501, code::NOT_SUPPORTED, format!("stack 现在不能单独停{}（-Service 只给它内部用）。要停就「全部停止…」。", jr.args.service.unwrap_or(SvcName::Unknown).title()));
     }
+    if stops_one
+        && !sh.mock
+        && !jr.args.force.unwrap_or(false)
+        && let Some(svc) = jr.args.service
+        && let Some(st) = stack.as_ref()
+    {
+        let running_deps: Vec<&str> = state::dependents(svc)
+            .iter()
+            .filter(|d| st.running(**d))
+            .map(|d| d.title())
+            .collect();
+        if !running_deps.is_empty() {
+            sh.audit(req, &action, args, None, Some(jr.confirm), "services_running");
+            return err(
+                409,
+                code::SERVICES_RUNNING,
+                format!("还有依赖{}的上游服务在运行（{}）：请先停止它们，或传 force: true 强制执行", svc.title(), running_deps.join("、")),
+            );
+        }
+    }
     if jr.kind == JobKindName::Init && !sh.mock && !stack.as_ref().is_some_and(|s| s.backend_ok()) {
         sh.audit(req, &action, args, None, Some(jr.confirm), "backend_down");
         return err(409, code::BACKEND_DOWN, "后端没在跑：先一键启动，再生成模型");
     }
-    // 升级类：要升级密钥的签名（设计 4.6），再交给代理自己跑
+    // 升级类：要升级密钥的签名（设计 4.6），再校验参数与会话状态
     if jr.kind.is_upgrade() {
         let headers = SignHeaders::from_headers(|name| req.header(name).map(|s| s.to_string()));
-        if let Err(e) = upgrade::verify_job_signature(sh, headers.as_ref(), &req.body) {
-            sh.audit(req, &action, args, None, Some(jr.confirm), e.code());
-            return err(403, e.code(), e.message());
+        let sig_res = {
+            let s = sh.clone();
+            let body = req.body.clone();
+            tokio::task::spawn_blocking(move || upgrade::verify_job_signature(&s, headers.as_ref(), &body)).await
+        };
+        match sig_res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                sh.audit(req, &action, args, None, Some(jr.confirm), e.code());
+                return err(403, e.code(), e.message());
+            }
+            Err(e) => return err(500, code::INTERNAL, format!("验签异常：{e}")),
         }
-        if let Err(msg) = check_upgrade_args(sh, &jr) {
-            sh.audit(req, &action, args, None, Some(jr.confirm), "bad_request");
-            return err(400, code::BAD_REQUEST, msg);
+        let chk_res = {
+            let s = sh.clone();
+            let jr_c = jr.clone();
+            tokio::task::spawn_blocking(move || check_upgrade_args(&s, &jr_c)).await
+        };
+        match chk_res {
+            Ok(Ok(())) => {}
+            Ok(Err((st, ec, msg))) => {
+                sh.audit(req, &action, args, None, Some(jr.confirm), ec);
+                return err(st, ec, msg);
+            }
+            Err(e) => return err(500, code::INTERNAL, format!("校验升级参数异常：{e}")),
         }
     }
     let _g = sh.submit.lock().await;
@@ -1191,10 +1601,9 @@ async fn submit_job(sh: &Arc<Shared>, req: &Request, jr: JobRequest) -> Response
         note: jr.note.chars().take(500).collect(),
         chain,
     };
-    // 升级类不进后端命令链：建一个「代理自己跑」的任务；别的照旧交给后端。
-    // `create` / `create_local` 都要 `&mut`，所以分两条路各自建，别把 `new` 挪两次。
-    let created: Result<(u64, Option<BackendCommand>), u64> = {
-        let mut table = lock(&sh.jobs);
+    let s = sh.clone();
+    let created: Result<(u64, Option<BackendCommand>), u64> = tokio::task::spawn_blocking(move || {
+        let mut table = lock(&s.jobs);
         match table.active_id() {
             Some(b) => Err(b),
             None if is_upgrade => {
@@ -1206,9 +1615,13 @@ async fn submit_job(sh: &Arc<Shared>, req: &Request, jr: JobRequest) -> Response
                 Ok((id, Some(first)))
             }
         }
-    };
+    })
+    .await
+    .map_err(|e| err(500, code::INTERNAL, format!("建任务异常：{e}")))
+    .unwrap_or(Err(0));
     let (id, first) = match created {
         Ok(v) => v,
+        Err(0) => return err(500, code::INTERNAL, "建任务失败"),
         Err(b) => {
             sh.audit(req, &action, args, None, Some(jr.confirm), "busy");
             return busy(b);
@@ -1226,31 +1639,40 @@ async fn submit_job(sh: &Arc<Shared>, req: &Request, jr: JobRequest) -> Response
 }
 
 /// 升级类任务的参数把关（设计 4.6）。
-fn check_upgrade_args(sh: &Shared, jr: &JobRequest) -> Result<(), String> {
+fn check_upgrade_args(sh: &Shared, jr: &JobRequest) -> Result<(), (u16, &'static str, String)> {
     let Some(u) = jr.args.upgrade.as_ref() else {
-        return Err("要给 args.upgrade（session 等）".into());
+        return Err((400, code::BAD_REQUEST, "要给 args.upgrade（session 等）".into()));
     };
     match jr.kind {
         JobKindName::Upgrade | JobKindName::UpgradeAgent => {
             let Some(session) = u.session.as_deref().filter(|s| !s.is_empty()) else {
-                return Err("要给 args.upgrade.session（会话号）".into());
+                return Err((400, code::BAD_REQUEST, "要给 args.upgrade.session（会话号）".into()));
             };
-            let Some(st) = store::SessionState::load(&sh.cfg.root, session) else {
-                return Err(format!("没有这个会话：{session}"));
+            if !store::valid_session_id(session) {
+                return Err((400, code::BAD_REQUEST, format!("会话号不合法：{session}")));
+            }
+            let s_lock = sh.upgrade.lock_session(session);
+            let _g = s_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(st) = upgrade::session_of(sh, session) else {
+                return Err((400, code::BAD_REQUEST, format!("没有这个会话，或者它已经过期：{session}")));
             };
             if st.state != proto::UpgradeSessionState::Ready {
-                return Err(format!("会话 {session} 现在不是 ready（是 {:?}）：内容还没传齐", st.state));
+                return Err((400, code::BAD_REQUEST, format!("会话 {session} 现在不是 ready（是 {:?}）：内容还没传齐", st.state)));
             }
             if jr.kind == JobKindName::UpgradeAgent {
-                let m = st.manifest.as_ref().ok_or("会话里没有清单")?;
-                if m.agent.is_none() {
-                    return Err("会话的清单里没有代理 exe（agent），不能升级代理".into());
+                let m = st.manifest.as_ref().ok_or((400u16, code::BAD_REQUEST, "会话里没有清单".to_string()))?;
+                let Some(a) = m.agent.as_ref() else {
+                    return Err((400, code::BAD_REQUEST, "会话的清单里没有代理 exe（agent），不能升级代理".into()));
+                };
+                let mine = upgrade::agent_exe_info(sh);
+                if a.kind != mine.kind {
+                    return Err((409, proto::upgrade_error_code::AGENT_KIND_MISMATCH, format!("清单里代理种类是 {}，当前运行的是 {}", a.kind, mine.kind)));
                 }
             }
         }
         JobKindName::Rollback => {
             if upgrade_apply::last_committed_upgrade(&sh.cfg.root).is_none() {
-                return Err("没有能换回去的备份".into());
+                return Err((409, proto::upgrade_error_code::NOTHING_TO_ROLLBACK, "没有能换回去的备份".into()));
             }
         }
         _ => {}
@@ -1258,31 +1680,66 @@ fn check_upgrade_args(sh: &Shared, jr: &JobRequest) -> Result<(), String> {
     Ok(())
 }
 
-/// 起一个后台线程跑升级任务（状态机是同步阻塞的）。
+/// 起一个后台线程跑升级任务（状态机是同步阻塞的），同步维护 SessionState（Applying -> Done/Failed/Ready）。
 fn spawn_upgrade_job(sh: Arc<Shared>, id: u64, jr: JobRequest) {
     let _ = std::thread::Builder::new().name(format!("upgrade-job-{id}")).spawn(move || {
+        let session = jr.args.upgrade.as_ref().and_then(|u| u.session.clone());
+        if let Some(ref sid) = session
+            && store::valid_session_id(sid)
+        {
+            let s_lock = sh.upgrade.lock_session(sid);
+            let _g = s_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut st) = store::SessionState::load(&sh.cfg.root, sid) {
+                st.state = proto::UpgradeSessionState::Applying;
+                st.updated_at = timefmt::now_iso();
+                let _ = st.save(&sh.cfg.root);
+            }
+        }
         let out = upgrade::run_job(&sh, id, &jr);
-        // 线程里结束任务、发通知、重新发布快照
-        lock(&sh.jobs).finish_local(id, out.exit_code, out.message.clone(), out.report.clone());
-        if let Some(r) = &out.report {
-            let (kind, title) = match r.outcome {
-                proto::UpgradeOutcome::Ok | proto::UpgradeOutcome::NothingToDo => (NoticeKind::Success, "升级完成"),
-                proto::UpgradeOutcome::RolledBack => (NoticeKind::Warning, "已换回"),
-                _ => (NoticeKind::Error, "升级失败"),
-            };
-            let n = {
+        if out.handed_over {
+            // 新进程通过 handover.json 接管任务与会话状态收尾
+            return;
+        }
+        if let Some(ref sid) = session
+            && store::valid_session_id(sid)
+        {
+            let s_lock = sh.upgrade.lock_session(sid);
+            let _g = s_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut st) = store::SessionState::load(&sh.cfg.root, sid) {
+                st.state = if out.cancelled {
+                    proto::UpgradeSessionState::Ready
+                } else if out.exit_code == 0 {
+                    proto::UpgradeSessionState::Done
+                } else {
+                    proto::UpgradeSessionState::Failed
+                };
+                st.updated_at = timefmt::now_iso();
+                let _ = st.save(&sh.cfg.root);
+            }
+        }
+        if out.cancelled {
+            lock(&sh.jobs).finish_cancelled(id, out.message.clone(), out.report.clone());
+            let mut ring = lock(&sh.notices);
+            let n = ring.newest() + 1;
+            ring.push(Notice { n, at: timefmt::now_iso(), kind: NoticeKind::Info, title: "升级已取消".into(), message: out.message });
+        } else {
+            lock(&sh.jobs).finish_local(id, out.exit_code, out.message.clone(), out.report.clone());
+            if let Some(r) = &out.report {
+                let (kind, title) = match r.outcome {
+                    proto::UpgradeOutcome::Ok | proto::UpgradeOutcome::NothingToDo => (NoticeKind::Success, "升级完成"),
+                    proto::UpgradeOutcome::RolledBack => (NoticeKind::Warning, "已换回"),
+                    _ => (NoticeKind::Error, "升级失败"),
+                };
                 let mut ring = lock(&sh.notices);
                 let n = ring.newest() + 1;
                 ring.push(Notice { n, at: timefmt::now_iso(), kind, title: title.into(), message: r.message.clone() });
-                n
-            };
-            let _ = n;
+            }
         }
         sh.publish();
     });
 }
 
-/// `POST /v1/queue/pause|resume`：等后端确认（快照里的 `queue_paused` 变过来）最多 20 秒；后端发了警告就是没切成。
+/// `POST /v1/queue/pause|resume`：等后端确认（快照里的 `queue_paused` 变过来）最多 20 秒；仅严重错误/队列拒绝通知才判 `rejected`。
 async fn h_queue(sh: &Arc<Shared>, req: &Request, on: bool) -> Response {
     let action = if on { "queue.resume" } else { "queue.pause" };
     let stack = sh.stack();
@@ -1309,7 +1766,16 @@ async fn h_queue(sh: &Arc<Shared>, req: &Request, on: bool) -> Response {
             sh.audit(req, action, serde_json::json!({}), None, None, "ok");
             return json(200, &QueueSwitch { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), paused, pending: false });
         }
-        let refused = lock(&sh.notices).query(Some(mark), 50).items.into_iter().map(|(_, n)| n).find(|n| matches!(n.kind, NoticeKind::Warning | NoticeKind::Error));
+        let refused = lock(&sh.notices)
+            .query(Some(mark), 50)
+            .items
+            .into_iter()
+            .map(|(_, n)| n)
+            .find(|n| {
+                n.kind == NoticeKind::Error
+                    || (n.kind == NoticeKind::Warning
+                        && (n.title.contains("增量同步") || n.title.contains("队列") || n.message.contains("拒绝")))
+            });
         if let Some(n) = refused {
             sh.audit(req, action, serde_json::json!({}), None, None, "rejected");
             return err(409, code::REJECTED, format!("{}：{}", n.title, n.message));
@@ -1355,10 +1821,63 @@ async fn h_dbnums(sh: &Arc<Shared>) -> Response {
     )
 }
 
-fn h_config(sh: &Shared) -> Response {
+async fn h_config(sh: &Arc<Shared>) -> Response {
+    let s = sh.clone();
+    match tokio::task::spawn_blocking(move || {
+        let stack = s.stack();
+        let path = if s.mock { s.cfg.run_dir().join("（mock 不读 stack.toml）") } else { s.cfg.stack_toml_path() };
+        stackcfg::summary(&path, &s.cfg.root, stack.as_ref(), &s.cfg.browse_roots, AGENT_VERSION)
+    })
+    .await
+    {
+        Ok(cfg) => json(200, &cfg),
+        Err(e) => err(500, code::INTERNAL, format!("读取配置失败：{e}")),
+    }
+}
+
+async fn h_config_services(sh: &Arc<Shared>, req: &Request) -> Response {
+    let u: stackcfg::ServicesPortUpdate = match parse_body(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let _g = sh.submit.lock().await;
+    if let Some(id) = sh.active_job_id() {
+        sh.audit(req, "config.services", serde_json::Value::Null, None, None, "busy");
+        return busy(id);
+    }
     let stack = sh.stack();
-    let path = if sh.mock { sh.cfg.run_dir().join("（mock 不读 stack.toml）") } else { sh.cfg.stack_toml_path() };
-    json(200, &stackcfg::summary(&path, &sh.cfg.root, stack.as_ref(), &sh.cfg.browse_roots, AGENT_VERSION))
+    if stack.as_ref().is_none_or(|s| s.any_running()) {
+        let msg = if stack.is_none() {
+            "代理刚起，还没采到第一份服务状态：暂时不能修改服务端口"
+        } else {
+            "有服务在运行：先全部停止，才能修改服务端口"
+        };
+        sh.audit(req, "config.services", serde_json::Value::Null, None, None, "services_running");
+        return err(409, code::SERVICES_RUNNING, msg);
+    }
+    let toml_path = sh.cfg.stack_toml_path();
+    let agent_port = sh.listen_addr().port();
+    let u_c = u.clone();
+    let res = tokio::task::spawn_blocking(move || stackcfg::update_services_toml_with_agent_port(&toml_path, &u_c, Some(agent_port))).await;
+    match res {
+        Ok(Ok(())) => {
+            sh.audit(
+                req,
+                "config.services",
+                serde_json::json!({"database": u.database, "backend": u.backend, "rs_server": u.rs_server, "frontend": u.frontend, "loopback_only": u.loopback_only}),
+                None,
+                None,
+                "ok",
+            );
+            sh.backend_send(BackendCommand::RefreshNow);
+            json(200, &OkResponse { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), ok: true })
+        }
+        Ok(Err(msg)) => {
+            sh.audit(req, "config.services", serde_json::Value::Null, None, None, "bad_request");
+            err(400, code::BAD_REQUEST, msg)
+        }
+        Err(e) => err(500, code::INTERNAL, format!("保存端口配置失败：{e}")),
+    }
 }
 
 async fn h_probe(req: &Request) -> Response {
@@ -1456,7 +1975,7 @@ async fn h_services_versions(sh: &Arc<Shared>) -> Response {
     }
 }
 
-async fn h_services_upload(sh: &Arc<Shared>, req: &Request) -> Response {
+async fn h_services_upload(sh: &Arc<Shared>, req: &mut Request) -> Response {
     let service = req.query("service").unwrap_or("").to_string();
     if !svc_upgrade::is_valid_service(&service) {
         return err(400, code::BAD_REQUEST, "service 必须是 database、backend、rs_server、frontend 之一");
@@ -1480,7 +1999,7 @@ async fn h_services_upload(sh: &Arc<Shared>, req: &Request) -> Response {
     let finalize = matches!(req.query("finalize"), Some("1") | Some("true"));
 
     let mgr = sh.svc_upgrade.clone();
-    let body = req.body.clone();
+    let body = std::mem::take(&mut req.body);
     let svc_c = service.clone();
     let rel_c = rel_path.clone();
     let out = tokio::task::spawn_blocking(move || mgr.upload_chunk(&svc_c, &rel_c, offset, total, reset, finalize, &body)).await;
@@ -1496,6 +2015,32 @@ async fn h_services_upload(sh: &Arc<Shared>, req: &Request) -> Response {
     }
 }
 
+fn allowed_compare_roots(sh: &Shared) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = sh
+        .cfg
+        .browse_roots
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    if let Some(e3d_root) = sh
+        .stack()
+        .and_then(|s| s.project)
+        .map(|p| p.e3d_root)
+        .filter(|s| !s.trim().is_empty())
+    {
+        roots.push(PathBuf::from(e3d_root.trim()));
+    } else if let Ok(text) = std::fs::read_to_string(sh.cfg.stack_toml_path())
+        && let Ok(t) = text.trim_start_matches('\u{feff}').parse::<toml::Table>()
+        && let Some(e3d_root) = t.get("project").and_then(|p| p.get("e3d_root")).and_then(|v| v.as_str())
+        && !e3d_root.trim().is_empty()
+    {
+        roots.push(PathBuf::from(e3d_root.trim()));
+    }
+    roots
+}
+
 async fn h_services_compare_path(sh: &Arc<Shared>, req: &Request) -> Response {
     let body: ComparePathBody = match parse_body(req) {
         Ok(b) => b,
@@ -1505,10 +2050,15 @@ async fn h_services_compare_path(sh: &Arc<Shared>, req: &Request) -> Response {
         return err(400, code::BAD_REQUEST, msg);
     }
     let mgr = sh.svc_upgrade.clone();
+    let s = sh.clone();
     let svc_opt = body.service.clone();
     let path = body.path.clone();
     let stage = body.stage;
-    let out = tokio::task::spawn_blocking(move || mgr.compare_local_path(svc_opt.as_deref(), &path, stage)).await;
+    let out = tokio::task::spawn_blocking(move || {
+        let extra = allowed_compare_roots(&s);
+        mgr.compare_local_path_with_roots(svc_opt.as_deref(), &path, stage, &extra)
+    })
+    .await;
     match out {
         Ok(Ok(services)) => {
             if stage {
@@ -1600,6 +2150,11 @@ async fn h_services_rollback(sh: &Arc<Shared>, req: &Request) -> Response {
             json(200, &ServiceUpgradeOpResponse { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), ok: true, entry, logs })
         }
         Ok(Err(e)) => {
+            if e.downcast_ref::<svc_upgrade::NothingToRollback>().is_some() {
+                let c = proto::upgrade_error_code::NOTHING_TO_ROLLBACK;
+                sh.audit(req, "services.rollback", serde_json::json!({ "service": body.service }), None, Some(true), c);
+                return err_upgrade(409, c, format!("{e}"));
+            }
             sh.audit(req, "services.rollback", serde_json::json!({ "service": body.service }), None, Some(true), "failed");
             err(400, code::BAD_REQUEST, format!("{e}"))
         }

@@ -19,6 +19,9 @@ use sha2::{Digest, Sha256};
 
 use crate::timefmt;
 
+pub const MAX_STAGE_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_SCAN_FILES: usize = 20_000;
+
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
@@ -26,6 +29,86 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub const ALL_SERVICES: [&str; 4] = ["database", "backend", "rs_server", "frontend"];
+
+/// 没有能换回去的备份（从没升过，或者那份备份已经换回过一次）。接口据此回 409，不是 400。
+#[derive(Debug)]
+pub struct NothingToRollback(pub String);
+
+impl std::fmt::Display for NothingToRollback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NothingToRollback {}
+
+/// 是不是符号链接 / 联接点（不跟着走）。
+fn is_reparse(p: &Path) -> bool {
+    let Ok(md) = fs::symlink_metadata(p) else { return false };
+    if md.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// 启动时收拾「换前端目录换到一半」留下的现场。
+///
+/// 换前端是两步改名（`www` → `.www-old-<pid>`，`.www-new-<pid>` → `www`）。两步之间断电，`www` 就没了。
+/// 这里：`www` 不在而有 `.www-old-*`，就把最新的那个改回 `www`；`www` 在的话，把剩下的临时目录删掉。
+pub fn recover_interrupted_frontend_swap(root: &Path, mut log: impl FnMut(String)) {
+    let mgr = SvcUpgradeManager::new(root.to_path_buf());
+    let Ok(target) = mgr.checked_target("frontend") else { return };
+    let Some(parent) = target.parent() else { return };
+    let Ok(rd) = fs::read_dir(parent) else { return };
+    let mut olds: Vec<(SystemTime, PathBuf)> = Vec::new();
+    let mut news: Vec<PathBuf> = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let p = entry.path();
+        let is_tmp = |prefix: &str| name.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
+        if !p.is_dir() || is_reparse(&p) {
+            continue;
+        }
+        if is_tmp(".www-old-") {
+            let at = entry.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
+            olds.push((at, p));
+        } else if is_tmp(".www-new-") {
+            news.push(p);
+        }
+    }
+    if !target.exists() {
+        olds.sort();
+        match olds.pop() {
+            Some((_, old)) => match fs::rename(&old, &target) {
+                Ok(()) => log(format!("上次换前端目录换到一半就断了：已把 {} 改回 {}", old.display(), target.display())),
+                Err(e) => {
+                    log(format!("上次换前端目录换到一半就断了，想把 {} 改回 {} 没成：{e}（请手工改名）", old.display(), target.display()));
+                    return;
+                }
+            },
+            None => {
+                if !news.is_empty() {
+                    log(format!("前端目录 {} 不在，旁边只有没换上去的临时目录（不一定完整，没有动）：请重新升级前端", target.display()));
+                }
+                return;
+            }
+        }
+    }
+    for leftover in olds.into_iter().map(|(_, p)| p).chain(news) {
+        match fs::remove_dir_all(&leftover) {
+            Ok(()) => log(format!("清掉了上次换前端目录剩下的临时目录 {}", leftover.display())),
+            Err(e) => log(format!("上次换前端目录剩下的临时目录 {} 没删掉：{e}", leftover.display())),
+        }
+    }
+}
 
 pub fn is_valid_service(name: &str) -> bool {
     ALL_SERVICES.contains(&name)
@@ -82,6 +165,8 @@ pub struct ServiceVersionEntry {
     pub title: String,
     pub installed: ArtifactVersionInfo,
     pub staged: Option<ArtifactVersionInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<ArtifactVersionInfo>,
     pub diff: Option<VersionDiff>,
     pub backup: BackupInfo,
 }
@@ -158,7 +243,7 @@ impl SvcUpgradeManager {
         };
         let toml_path = self.root.join("stack.toml");
         if let Ok(text) = fs::read_to_string(&toml_path)
-            && let Ok(val) = text.parse::<toml::Value>()
+            && let Ok(val) = text.trim_start_matches('\u{feff}').parse::<toml::Value>()
         {
             let key = match svc {
                 "frontend" => "root",
@@ -175,10 +260,38 @@ impl SvcUpgradeManager {
         self.root.join(default_rel)
     }
 
+    /// 要动手换的目标：必须落在安装根里面。
+    ///
+    /// `stack.toml` 里的 `exe` / `root` 可以写绝对路径或带 `..`；看版本时照它读没关系，
+    /// 但换文件、换回时不能跟着它写到安装根外面去（也不认经联接点绕出去的）。
+    pub fn checked_target(&self, svc: &str) -> anyhow::Result<PathBuf> {
+        let target = self.target_path_for(svc);
+        let outside = || anyhow::anyhow!("{} 的目标路径 {} 不在安装根 {} 里面：不动手（请核对 stack.toml）", service_title(svc), target.display(), self.root.display());
+        if target.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(outside());
+        }
+        let root = fs::canonicalize(&self.root).map_err(|e| anyhow::anyhow!("安装根 {} 解析不了：{e}", self.root.display()))?;
+        // 目标可能还不存在：往上找到第一个存在的上级，按它解析后的真实位置判。
+        let mut probe: &Path = &target;
+        let canon = loop {
+            if probe.exists() {
+                break fs::canonicalize(probe).map_err(|e| anyhow::anyhow!("{} 解析不了：{e}", probe.display()))?;
+            }
+            match probe.parent() {
+                Some(p) if !p.as_os_str().is_empty() => probe = p,
+                _ => return Err(outside()),
+            }
+        };
+        if !canon.starts_with(&root) || (canon == root && probe == target.as_path()) {
+            return Err(outside());
+        }
+        Ok(target)
+    }
+
     fn release_component_hint(&self, svc: &str, sha256: &str) -> Option<(String, String, String, String)> {
         let path = self.root.join("release.json");
         let text = fs::read_to_string(path).ok()?;
-        let val: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let val: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
         let want_id = match svc {
             "database" => "database",
             "backend" => "backend",
@@ -302,6 +415,7 @@ impl SvcUpgradeManager {
             title: service_title(svc).to_string(),
             installed,
             staged,
+            candidate: None,
             diff,
             backup,
         }
@@ -315,6 +429,7 @@ impl SvcUpgradeManager {
         if !is_valid_service(svc) {
             anyhow::bail!("不支持的服务：{svc}");
         }
+        let _guard = self.op_lock.lock().map_err(|_| anyhow::anyhow!("暂存锁异常"))?;
         let dir = self.svc_staging_dir(svc);
         if dir.exists() {
             fs::remove_dir_all(&dir)?;
@@ -337,7 +452,16 @@ impl SvcUpgradeManager {
         if !is_valid_service(svc) {
             anyhow::bail!("不支持的服务：{svc}");
         }
+        let total = total.ok_or_else(|| anyhow::anyhow!("缺少 total 参数（文件总字节数）"))?;
+        if total == 0 || total > MAX_STAGE_BYTES {
+            anyhow::bail!("total 必须大于 0 且不超过 {} MiB", MAX_STAGE_BYTES / (1024 * 1024));
+        }
+        let end = offset.checked_add(data.len() as u64).ok_or_else(|| anyhow::anyhow!("offset + 分块大小溢出"))?;
+        if end > total {
+            anyhow::bail!("offset ({offset}) + 分块大小 ({}) 超过 total ({total})", data.len());
+        }
         let safe_rel = sanitize_rel_path(rel_path)?;
+        let _guard = self.op_lock.lock().map_err(|_| anyhow::anyhow!("暂存锁异常"))?;
         let stage_dir = self.svc_staging_dir(svc);
         if reset && stage_dir.exists() {
             fs::remove_dir_all(&stage_dir)?;
@@ -348,15 +472,13 @@ impl SvcUpgradeManager {
             fs::create_dir_all(parent)?;
         }
         let mut f = fs::OpenOptions::new().create(true).read(true).write(true).open(&file_path)?;
-        if offset == 0 && total == Some(data.len() as u64) {
+        if offset == 0 {
             f.set_len(0)?;
         }
         f.seek(SeekFrom::Start(offset))?;
         f.write_all(data)?;
-        if let Some(t) = total
-            && offset + (data.len() as u64) >= t
-        {
-            f.set_len(t)?;
+        if end == total {
+            f.set_len(total)?;
         }
         f.flush()?;
         drop(f);
@@ -370,13 +492,13 @@ impl SvcUpgradeManager {
     }
 
     /// 暂存完成：如有 `.zip` 则解压，定位目标构件，探测版本与 SHA-256 并写入 `staged.json`。
-    pub fn finalize_stage(&self, svc: &str, hint_rel: Option<&Path>) -> anyhow::Result<()> {
+    fn finalize_stage(&self, svc: &str, hint_rel: Option<&Path>) -> anyhow::Result<()> {
         let stage_dir = self.svc_staging_dir(svc);
         let raw_dir = stage_dir.join("raw");
         if !raw_dir.exists() {
             anyhow::bail!("没有上传内容");
         }
-        let files = collect_files(&raw_dir);
+        let files = collect_files_capped(&raw_dir, MAX_SCAN_FILES)?;
         if files.is_empty() {
             anyhow::bail!("暂存区为空");
         }
@@ -398,6 +520,7 @@ impl SvcUpgradeManager {
             }
             fs::create_dir_all(&extracted)?;
             extract_zip(&zip_path, &extracted)?;
+            let _ = collect_files_capped(&extracted, MAX_SCAN_FILES)?;
             search_root = extracted;
         }
 
@@ -428,9 +551,37 @@ impl SvcUpgradeManager {
 
     /// 对比服务器本地或共享路径：支持传单个文件/目录或整包目录；若 `stage = true` 同时拷贝进暂存区。
     pub fn compare_local_path(&self, svc_opt: Option<&str>, raw_path: &str, stage: bool) -> anyhow::Result<Vec<ServiceVersionEntry>> {
+        self.compare_local_path_with_roots(svc_opt, raw_path, stage, &[])
+    }
+
+    pub fn compare_local_path_with_roots(
+        &self,
+        svc_opt: Option<&str>,
+        raw_path: &str,
+        stage: bool,
+        extra_roots: &[PathBuf],
+    ) -> anyhow::Result<Vec<ServiceVersionEntry>> {
         let src = PathBuf::from(raw_path.trim());
         if !src.exists() {
             anyhow::bail!("路径不存在：{}", src.display());
+        }
+        let canon_src = fs::canonicalize(&src).map_err(|e| anyhow::anyhow!("路径无法解析：{}（{e}）", src.display()))?;
+        if canon_src.parent().is_none() {
+            anyhow::bail!("不允许对盘符根目录进行枚举或对比：{}", src.display());
+        }
+        let mut allowed_canons = Vec::new();
+        for cand_root in std::iter::once(&self.root).chain(extra_roots.iter()) {
+            if let Ok(cr) = fs::canonicalize(cand_root)
+                && cr.parent().is_some()
+            {
+                allowed_canons.push(cr);
+            }
+        }
+        if !allowed_canons.iter().any(|ar| canon_src.starts_with(ar)) {
+            anyhow::bail!("路径 {} 不在允许的安装根或已配置工程根目录范围内", src.display());
+        }
+        if canon_src.is_dir() {
+            let _ = collect_files_capped(&canon_src, MAX_SCAN_FILES)?;
         }
         let targets: Vec<&str> = match svc_opt {
             Some(s) if is_valid_service(s) => vec![s],
@@ -438,15 +589,26 @@ impl SvcUpgradeManager {
             None => ALL_SERVICES.to_vec(),
         };
 
+        let _stage_guard = if stage {
+            Some(self.op_lock.lock().map_err(|_| anyhow::anyhow!("暂存锁异常"))?)
+        } else {
+            None
+        };
+
         let mut out = Vec::with_capacity(targets.len());
         for svc in targets {
-            let candidate = if let Some(s) = resolve_candidate_in_path(svc, &src) {
+            let candidate = if let Some(s) = resolve_candidate_in_path(svc, &canon_src) {
                 s
             } else if svc_opt.is_some() {
                 anyhow::bail!("在 {} 中找不到 {} 的目标文件", src.display(), service_title(svc));
             } else {
                 continue;
             };
+            // 候选是目录里面找出来的：它自己可能是指到别处的链接，按解析后的真实位置再判一次。
+            let canon_cand = fs::canonicalize(&candidate).map_err(|e| anyhow::anyhow!("路径无法解析：{}（{e}）", candidate.display()))?;
+            if !allowed_canons.iter().any(|ar| canon_cand.starts_with(ar)) {
+                anyhow::bail!("{} 实际指向 {}，不在允许的安装根或已配置工程根目录范围内", candidate.display(), canon_cand.display());
+            }
             if stage {
                 self.stage_from_local(svc, &candidate)?;
                 out.push(self.entry_for(svc));
@@ -459,7 +621,8 @@ impl SvcUpgradeManager {
                     service: svc.to_string(),
                     title: service_title(svc).to_string(),
                     installed,
-                    staged: Some(cand_info),
+                    staged: self.load_staged(svc),
+                    candidate: Some(cand_info),
                     diff,
                     backup: self.load_backup(svc),
                 });
@@ -481,7 +644,7 @@ impl SvcUpgradeManager {
         if svc == "frontend" {
             if candidate.is_dir() {
                 let dest = raw_dir.join("www");
-                copy_dir_all(candidate, &dest)?;
+                copy_dir_no_reparse(candidate, &dest)?;
             } else {
                 let name = candidate.file_name().ok_or_else(|| anyhow::anyhow!("无效文件名"))?;
                 fs::copy(candidate, raw_dir.join(name))?;
@@ -493,7 +656,7 @@ impl SvcUpgradeManager {
         self.finalize_stage(svc, candidate.file_name().map(Path::new))
     }
 
-    /// 执行单服务升级：停服务 → 备份旧版本 → 替换新文件 → 重启并校验健康（失败则自动回滚）。
+    /// 执行单服务升级：停服务（含依赖它的上游服务）→ 备份旧版本 → 替换新文件 → 重启并校验健康（失败则自动回滚；健康检查通过后再清理暂存）。
     pub fn apply_upgrade<F>(&self, svc: &str, force: bool, auto_start: bool, mut on_log: F) -> anyhow::Result<ServiceVersionEntry>
     where
         F: FnMut(&str),
@@ -501,6 +664,7 @@ impl SvcUpgradeManager {
         if !is_valid_service(svc) {
             anyhow::bail!("不支持的服务：{svc}");
         }
+        let svc_enum = deploy_dash_proto::SvcName::parse(svc).ok_or_else(|| anyhow::anyhow!("不支持的服务：{svc}"))?;
         let _guard = self.op_lock.lock().map_err(|_| anyhow::anyhow!("升级锁异常"))?;
 
         let stage_dir = self.svc_staging_dir(svc);
@@ -512,14 +676,36 @@ impl SvcUpgradeManager {
             anyhow::bail!("暂存文件不存在：{}", staged_artifact.display());
         }
 
-        let target = self.target_path_for(svc);
+        let target = self.checked_target(svc)?;
         let title = service_title(svc);
         on_log(&format!("[升级 {title}] 准备从暂存版本 {} ({}) 更新 {}", meta.info.version, meta.info.short_sha, target.display()));
 
         let has_stack_ps1 = self.root.join("stack.ps1").is_file() && self.root.join("stack.toml").is_file();
+        let mut stopped_dependents = Vec::new();
         let was_running = if has_stack_ps1 {
+            for &dep in crate::state::dependents(svc_enum) {
+                on_log(&format!("[升级 {title}] 1/4 检查并停止上游依赖服务 {}...", dep.title()));
+                match self.ps_stop_service(dep.as_str(), force, &mut on_log) {
+                    Ok(true) => stopped_dependents.push(dep),
+                    Ok(false) => {}
+                    Err(e) => {
+                        for &prev in stopped_dependents.iter().rev() {
+                            let _ = self.ps_start_service(prev.as_str(), &mut on_log);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
             on_log(&format!("[升级 {title}] 1/4 检查并停止运行中的 {title}..."));
-            self.ps_stop_service(svc, force, &mut on_log)?
+            match self.ps_stop_service(svc, force, &mut on_log) {
+                Ok(w) => w,
+                Err(e) => {
+                    for &prev in stopped_dependents.iter().rev() {
+                        let _ = self.ps_start_service(prev.as_str(), &mut on_log);
+                    }
+                    return Err(e);
+                }
+            }
         } else {
             on_log(&format!("[升级 {title}] 1/4 离线目录无 stack.ps1，跳过停服务步骤"));
             false
@@ -534,40 +720,78 @@ impl SvcUpgradeManager {
             on_log(&format!("[升级 {title}] 已备份旧版 {} ({}) 到 {}", installed_before.version, installed_before.short_sha, backup_dir.display()));
         }
 
-        // 3/4 替换文件
+        // 3/4 替换文件（此时不清理 stage_dir，等健康检查通过再清）
         on_log(&format!("[升级 {title}] 3/4 写入新版本文件到 {}...", target.display()));
         if let Err(e) = replace_artifact(svc, &staged_artifact, &target) {
-            on_log(&format!("[升级 {title}] 写入失败：{e}，尝试恢复备份..."));
+            on_log(&format!("[升级 {title}] 写入失败：{e}，尝试恢复..."));
             if has_backup {
                 let _ = restore_from_backup(svc, &backup_dir, &target);
+            } else {
+                let _ = remove_artifact(svc, &target);
+            }
+            self.invalidate_cache(&target);
+            if has_stack_ps1 && was_running {
+                if self.ps_start_service(svc, &mut on_log).is_ok() {
+                    for &dep in stopped_dependents.iter().rev() {
+                        let _ = self.ps_start_service(dep.as_str(), &mut on_log);
+                    }
+                }
             }
             return Err(e);
         }
         self.invalidate_cache(&target);
-        if let Err(e) = fs::remove_dir_all(&stage_dir) {
-            on_log(&format!("[升级 {title}] 清理暂存目录警告：{e}"));
-        }
 
         // 4/4 按需启动并校验健康
-        if has_stack_ps1 && (auto_start || was_running) {
+        if has_stack_ps1 && (auto_start || was_running || !stopped_dependents.is_empty()) {
             on_log(&format!("[升级 {title}] 4/4 启动 {title} 并等待健康检查..."));
-            if let Err(e) = self.ps_start_service(svc, &mut on_log) {
-                on_log(&format!("[升级 {title}] 新版本启动/健康检查失败：{e}，正在自动回滚到旧版本..."));
+            let mut start_err: Option<anyhow::Error> = None;
+            if auto_start || was_running {
+                if let Err(e) = self.ps_start_service(svc, &mut on_log) {
+                    start_err = Some(e);
+                }
+            }
+            let mut started_deps = Vec::new();
+            if start_err.is_none() {
+                for &dep in stopped_dependents.iter().rev() {
+                    on_log(&format!("[升级 {title}] 4/4 恢复启动依赖服务 {}...", dep.title()));
+                    if let Err(e) = self.ps_start_service(dep.as_str(), &mut on_log) {
+                        start_err = Some(e);
+                        break;
+                    }
+                    started_deps.push(dep);
+                }
+            }
+            if let Some(e) = start_err {
+                on_log(&format!("[升级 {title}] 新版本启动/健康检查失败：{e}，正在回退..."));
+                for &dep in started_deps.iter().rev() {
+                    let _ = self.ps_stop_service(dep.as_str(), true, &mut on_log);
+                }
+                let _ = self.ps_stop_service(svc, true, &mut on_log);
                 if has_backup {
-                    let _ = self.ps_stop_service(svc, true, &mut on_log);
                     if let Err(re) = restore_from_backup(svc, &backup_dir, &target) {
                         anyhow::bail!("新版本启动失败（{e}），且回滚文件也失败：{re}");
                     }
                     self.invalidate_cache(&target);
-                    if was_running {
-                        let _ = self.ps_start_service(svc, &mut on_log);
+                    if was_running && self.ps_start_service(svc, &mut on_log).is_ok() {
+                        for &dep in stopped_dependents.iter().rev() {
+                            let _ = self.ps_start_service(dep.as_str(), &mut on_log);
+                        }
                     }
                     anyhow::bail!("新版本启动失败（{e}），已自动回滚到上一版本");
+                } else {
+                    if let Err(de) = remove_artifact(svc, &target) {
+                        on_log(&format!("[升级 {title}] 删除失败的新文件警告：{de}"));
+                    }
+                    self.invalidate_cache(&target);
+                    anyhow::bail!("新版本启动失败（{e}），原无旧版备份，已删除刚写入的目标文件");
                 }
-                return Err(e);
             }
         } else {
             on_log(&format!("[升级 {title}] 4/4 文件替换完成（服务当前保持停止状态）"));
+        }
+
+        if let Err(e) = fs::remove_dir_all(&stage_dir) {
+            on_log(&format!("[升级 {title}] 清理暂存目录警告：{e}"));
         }
 
         on_log(&format!("[升级 {title}] ✓ 升级完成"));
@@ -582,16 +806,24 @@ impl SvcUpgradeManager {
         if !is_valid_service(svc) {
             anyhow::bail!("不支持的服务：{svc}");
         }
+        let svc_enum = deploy_dash_proto::SvcName::parse(svc).ok_or_else(|| anyhow::anyhow!("不支持的服务：{svc}"))?;
         let _guard = self.op_lock.lock().map_err(|_| anyhow::anyhow!("回滚锁异常"))?;
         let backup_dir = self.svc_backup_dir(svc);
         if !backup_dir.join("backup.json").is_file() {
-            anyhow::bail!("{} 没有可回滚的上一版本备份", service_title(svc));
+            return Err(NothingToRollback(format!("{} 没有可回滚的上一版本备份（没升过，或者那份备份已经换回过一次）", service_title(svc))).into());
         }
-        let target = self.target_path_for(svc);
+        let target = self.checked_target(svc)?;
         let title = service_title(svc);
         let has_stack_ps1 = self.root.join("stack.ps1").is_file() && self.root.join("stack.toml").is_file();
 
+        let mut stopped_dependents = Vec::new();
         let was_running = if has_stack_ps1 {
+            for &dep in crate::state::dependents(svc_enum) {
+                on_log(&format!("[回滚 {title}] 1/3 停止上游依赖服务 {}...", dep.title()));
+                if self.ps_stop_service(dep.as_str(), true, &mut on_log)? {
+                    stopped_dependents.push(dep);
+                }
+            }
             on_log(&format!("[回滚 {title}] 1/3 停止运行中的 {title}..."));
             self.ps_stop_service(svc, true, &mut on_log)?
         } else {
@@ -601,10 +833,21 @@ impl SvcUpgradeManager {
         on_log(&format!("[回滚 {title}] 2/3 从备份还原文件到 {}...", target.display()));
         restore_from_backup(svc, &backup_dir, &target)?;
         self.invalidate_cache(&target);
+        // 这份备份用掉了：文件已经换回去，再换一次只会把同一份内容再盖一遍。
+        // 改个名留着（下次升级备份时整目录会被换掉），`backup.json` 不在 = 没有可换回的。
+        if let Err(e) = fs::rename(backup_dir.join("backup.json"), backup_dir.join("backup.consumed.json")) {
+            on_log(&format!("[回滚 {title}] 备份标记成「已用过」没成：{e}"));
+        }
 
-        if has_stack_ps1 && (auto_start || was_running) {
-            on_log(&format!("[回滚 {title}] 3/3 重新启动 {title}..."));
-            self.ps_start_service(svc, &mut on_log)?;
+        if has_stack_ps1 && (auto_start || was_running || !stopped_dependents.is_empty()) {
+            if auto_start || was_running {
+                on_log(&format!("[回滚 {title}] 3/3 重新启动 {title}..."));
+                self.ps_start_service(svc, &mut on_log)?;
+            }
+            for &dep in stopped_dependents.iter().rev() {
+                on_log(&format!("[回滚 {title}] 3/3 恢复启动依赖服务 {}...", dep.title()));
+                self.ps_start_service(dep.as_str(), &mut on_log)?;
+            }
         }
         on_log(&format!("[回滚 {title}] ✓ 回滚完成"));
         Ok(self.entry_for(svc))
@@ -861,7 +1104,14 @@ fn probe_frontend_dir(root: &Path, dir: &Path) -> ArtifactVersionInfo {
         }
     }
 
-    let mut files = collect_files(dir);
+    let mut files = match collect_files_capped(dir, MAX_SCAN_FILES) {
+        Ok(f) => f,
+        Err(e) => {
+            info.exists = false;
+            info.note = format!("{e}");
+            return info;
+        }
+    };
     files.sort();
     let mut total_bytes = 0u64;
     let mut max_mtime = 0u64;
@@ -934,12 +1184,7 @@ fn probe_binary_file(svc: &str, root: &Path, path: &Path, len: u64, mtime_secs: 
     info.sha256 = hex_lower(&hasher.finalize());
     info.short_sha = short_sha(&info.sha256);
 
-    // 若从二进制扫描还没拿到完整版本信息，安全地运行 --version / version（绝不运行 rs-server.exe）
-    if (info.version.is_empty() || (svc == "database" && !info.version.contains('+')) || (svc == "backend" && info.built_at.is_empty()))
-        && matches!(svc, "database" | "backend")
-    {
-        probe_cli_version(svc, path, &mut info);
-    }
+    // 严禁执行任何本地或上传二进制；版本完全依靠纯只读字节扫描提取
     if svc == "rs_server" && info.version.is_empty() && !info.commit.is_empty() {
         info.version = format!("rs-server {}", info.commit);
     }
@@ -986,18 +1231,30 @@ fn scan_binary_window(svc: &str, win: &[u8], info: &mut ArtifactVersionInfo) {
             }
         }
         "database" => {
-            // `functionsquery2.1.4surrealdb` 或 `+20250317.45013fc9`
+            // `functionsquery2.1.4surrealdb` 或 `2.1.4+20250317.45013fc9`
             if info.version.is_empty()
                 && let Some(pos) = find_bytes(win, b"surrealdb")
             {
-                let start = pos.saturating_sub(32);
+                let start = pos.saturating_sub(48);
                 let slice = &win[start..pos];
                 for i in 0..slice.len() {
                     if slice[i..].starts_with(b"2.1.") {
-                        let ver: String = slice[i..].iter().take_while(|b| b.is_ascii_digit() || **b == b'.').map(|&b| b as char).collect();
-                        if ver.len() >= 5 {
-                            info.version = ver;
-                            break;
+                        let base_len = slice[i..].iter().take_while(|b| b.is_ascii_digit() || **b == b'.').count();
+                        if base_len >= 5 {
+                            let mut total_len = base_len;
+                            if slice.get(i + base_len) == Some(&b'+') {
+                                let meta_len = slice[i + base_len + 1..]
+                                    .iter()
+                                    .take_while(|b| b.is_ascii_alphanumeric() || **b == b'.' || **b == b'-')
+                                    .count();
+                                if meta_len > 0 {
+                                    total_len += 1 + meta_len;
+                                }
+                            }
+                            if let Ok(ver) = std::str::from_utf8(&slice[i..i + total_len]) {
+                                info.version = ver.to_string();
+                                break;
+                            }
                         }
                     }
                 }
@@ -1051,42 +1308,6 @@ fn extract_backend_build_id(slice: &[u8]) -> Option<String> {
     }
     let rest = std::str::from_utf8(&slice[plus..end]).ok()?;
     Some(format!("{ver}{rest}"))
-}
-
-fn probe_cli_version(svc: &str, exe: &Path, info: &mut ArtifactVersionInfo) {
-    let arg = match svc {
-        "database" => "version",
-        "backend" => "--version",
-        _ => return,
-    };
-    let mut cmd = Command::new(exe);
-    cmd.arg(arg).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    let Ok(mut child) = cmd.spawn() else { return };
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(3) {
-        if let Ok(Some(_)) = child.try_wait() {
-            if let Ok(out) = child.wait_with_output() {
-                let s = String::from_utf8_lossy(&out.stdout);
-                let line = s.lines().next().unwrap_or("").trim();
-                if svc == "database" && !line.is_empty() {
-                    let v = line.split(" for ").next().unwrap_or(line).trim();
-                    info.version = v.to_string();
-                } else if svc == "backend" && let Some(rest) = line.strip_prefix("aios-database ") {
-                    if let Some((v, built)) = rest.split_once("(built ") {
-                        info.version = v.trim().to_string();
-                        info.built_at = built.trim_end_matches(')').trim().to_string();
-                    } else {
-                        info.version = rest.trim().to_string();
-                    }
-                }
-            }
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let _ = child.kill();
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -1151,7 +1372,7 @@ fn sanitize_rel_path(raw: &str) -> anyhow::Result<PathBuf> {
     Ok(out)
 }
 
-fn collect_files(dir: &Path) -> Vec<PathBuf> {
+fn collect_files_capped(dir: &Path, max_files: usize) -> anyhow::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(cur) = stack.pop() {
@@ -1161,11 +1382,26 @@ fn collect_files(dir: &Path) -> Vec<PathBuf> {
             if p.is_dir() {
                 stack.push(p);
             } else if p.is_file() {
+                if out.len() >= max_files {
+                    anyhow::bail!("目录 {} 下文件数超过单次扫描上限（{max_files}）", dir.display());
+                }
                 out.push(p);
             }
         }
     }
-    out
+    Ok(out)
+}
+
+fn remove_artifact(svc: &str, target: &Path) -> anyhow::Result<()> {
+    if !target.exists() {
+        return Ok(());
+    }
+    if svc == "frontend" {
+        fs::remove_dir_all(target)?;
+    } else {
+        fs::remove_file(target)?;
+    }
+    Ok(())
 }
 
 fn copy_dir_all(src: &Path, dst: &Path) -> anyhow::Result<()> {
@@ -1176,6 +1412,28 @@ fn copy_dir_all(src: &Path, dst: &Path) -> anyhow::Result<()> {
         let dp = dst.join(entry.file_name());
         if sp.is_dir() {
             copy_dir_all(&sp, &dp)?;
+        } else {
+            fs::copy(&sp, &dp)?;
+        }
+    }
+    Ok(())
+}
+
+/// 从服务器上别的目录往暂存区拷：遇到符号链接 / 联接点就停，不跟着走到允许范围外面去。
+fn copy_dir_no_reparse(src: &Path, dst: &Path) -> anyhow::Result<()> {
+    if is_reparse(src) {
+        anyhow::bail!("{} 是符号链接 / 联接点，不拷", src.display());
+    }
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let sp = entry.path();
+        let dp = dst.join(entry.file_name());
+        if is_reparse(&sp) {
+            anyhow::bail!("{} 是符号链接 / 联接点，不拷", sp.display());
+        }
+        if sp.is_dir() {
+            copy_dir_no_reparse(&sp, &dp)?;
         } else {
             fs::copy(&sp, &dp)?;
         }
@@ -1255,7 +1513,7 @@ fn locate_staged_artifact(svc: &str, search_root: &Path) -> anyhow::Result<PathB
         if search_root.join("dist").join("index.html").is_file() {
             return Ok(search_root.join("dist"));
         }
-        for f in collect_files(search_root) {
+        for f in collect_files_capped(search_root, MAX_SCAN_FILES)? {
             if f.file_name().is_some_and(|n| n.eq_ignore_ascii_case("index.html"))
                 && let Some(p) = f.parent()
             {
@@ -1271,7 +1529,7 @@ fn locate_staged_artifact(svc: &str, search_root: &Path) -> anyhow::Result<PathB
         "rs_server" => "rs-server.exe",
         _ => "",
     };
-    let exes: Vec<PathBuf> = collect_files(search_root)
+    let exes: Vec<PathBuf> = collect_files_capped(search_root, MAX_SCAN_FILES)?
         .into_iter()
         .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")))
         .collect();
@@ -1448,13 +1706,283 @@ mod tests {
         assert_eq!(rolled.installed.version, "0.1.44");
 
         // 上传前端多文件并升级
-        mgr.upload_chunk("frontend", "index.html", 0, None, true, false, b"<div id=\"app\">v2</div>").unwrap();
-        let fe_staged = mgr.upload_chunk("frontend", "version.json", 0, None, false, true, br#"{"version":"0.2.11","commit":"bbbb2222"}"#).unwrap().unwrap();
+        let idx_bytes = b"<div id=\"app\">v2</div>";
+        let ver_bytes = br#"{"version":"0.2.11","commit":"bbbb2222"}"#;
+        mgr.upload_chunk("frontend", "index.html", 0, Some(idx_bytes.len() as u64), true, false, idx_bytes).unwrap();
+        let fe_staged = mgr.upload_chunk("frontend", "version.json", 0, Some(ver_bytes.len() as u64), false, true, ver_bytes).unwrap().unwrap();
         assert_eq!(fe_staged.diff.as_ref().unwrap().status, "update_available");
         let fe_up = mgr.apply_upgrade("frontend", false, false, |l| logs.push(l.to_string())).unwrap();
         assert_eq!(fe_up.installed.version, "0.2.11");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn target_path_strips_bom_and_upload_rejects_sparse_or_oversize() {
+        let root = fresh_dir("bom-sparse");
+        fs::write(root.join("stack.toml"), "\u{feff}[backend]\nexe = \"custom/my-be.exe\"\n").unwrap();
+        let mgr = SvcUpgradeManager::new(root.clone());
+        assert_eq!(mgr.target_path_for("backend"), root.join("custom/my-be.exe"));
+
+        assert!(mgr.upload_chunk("backend", "a.exe", 0, None, true, true, b"x").is_err(), "缺少 total 必须拒绝");
+        assert!(mgr.upload_chunk("backend", "a.exe", 0, Some(0), true, true, b"").is_err(), "total=0 必须拒绝");
+        assert!(mgr.upload_chunk("backend", "a.exe", 0, Some(MAX_STAGE_BYTES + 1), true, false, b"x").is_err(), "超过 MAX_STAGE_BYTES 必须拒绝");
+        assert!(mgr.upload_chunk("backend", "a.exe", 10, Some(5), true, false, b"x").is_err(), "offset+len > total 必须拒绝");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compare_path_uses_candidate_when_unstaged_and_blocks_outside_or_drive_root() {
+        let root = fresh_dir("cmp-sec");
+        let outside = fresh_dir("cmp-outside");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::create_dir_all(root.join("pkg/bin")).unwrap();
+        let old_be = b"MZ-aios-database 0.1.44 (built 2026-11-12 +08:00)";
+        let new_be = b"MZ-aios-database 0.1.45 (built 2026-11-13 +08:00)";
+        fs::write(root.join("bin/aios-database.exe"), old_be).unwrap();
+        fs::write(root.join("pkg/bin/aios-database.exe"), new_be).unwrap();
+        fs::write(outside.join("aios-database.exe"), new_be).unwrap();
+
+        let mgr = SvcUpgradeManager::new(root.clone());
+        // stage: false 时不能污染 staged，应填入 candidate
+        let res = mgr.compare_local_path(Some("backend"), &root.join("pkg").display().to_string(), false).unwrap();
+        assert_eq!(res.len(), 1);
+        assert!(res[0].staged.is_none(), "stage=false 不得填入 staged");
+        assert!(res[0].candidate.as_ref().is_some_and(|c| c.version == "0.1.45"));
+
+        // 越界路径与盘符根目录必须拒绝
+        assert!(mgr.compare_local_path(Some("backend"), &outside.display().to_string(), false).is_err());
+        #[cfg(windows)]
+        assert!(mgr.compare_local_path(Some("backend"), "C:\\", false).is_err());
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn apply_upgrade_handles_dependents_keeps_stage_on_fail_and_deletes_unbacked_new_target() {
+        let root = fresh_dir("deps-fail");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        // 目标 rs-server.exe 原本不存在（has_backup == false），且有假 stack.ps1 让启动失败
+        fs::write(root.join("stack.toml"), "[database]\n[backend]\n[rs_server]\n[frontend]\n").unwrap();
+        let fake_ps1 = r#"param([string]$Mode = '')
+function Get-StackConfig($p) { return @{ Root = (Split-Path $p -Parent); RunDir = (Join-Path (Split-Path $p -Parent) 'run'); LogsDir = (Join-Path (Split-Path $p -Parent) 'logs'); Guard = @{ ProtectPorts = @() }; Database = @{ DataDir = (Join-Path (Split-Path $p -Parent) 'data') }; Frontend = @{ Kind = 'static' } } }
+function New-Dir($d) { [IO.Directory]::CreateDirectory($d) | Out-Null }
+function Enter-StackLock($c) {}
+function Read-StackState($c) { return @{} }
+function Invoke-Adopt($c, $s, $a, $n) { return $null }
+function Get-ServiceState($c, $s, $n) { return @{ State = 'ok' } }
+function Initialize-RsServerFiles($c) {}
+function Start-StackService($c, $s, $n, $a, $b) { throw 'boom start fail' }
+function Wait-ServiceReady($c, $s, $n, $a, $b) {}
+function Update-PlantUiWebConfig($c) {}
+function Say($m, $c) { Write-Output $m }
+function Stop-Stack($m, $c) { throw $m }
+"#;
+        fs::write(root.join("stack.ps1"), fake_ps1).unwrap();
+
+        let mgr = SvcUpgradeManager::new(root.clone());
+        let rs_bytes = b"MZ-dummy-rs-server";
+        mgr.upload_chunk("rs_server", "rs-server.exe", 0, Some(rs_bytes.len() as u64), true, true, rs_bytes).unwrap();
+        let err = mgr.apply_upgrade("rs_server", false, true, |_| {}).unwrap_err().to_string();
+        assert!(err.contains("原无旧版备份"), "{err}");
+        assert!(!root.join("bin/rs-server.exe").exists(), "无备份启动失败后应删除新写入的文件");
+        assert!(mgr.load_staged("rs_server").is_some(), "启动失败后不得清理 stage_dir");
+
+        // 再测 database 升级时先停 dependents（frontend, rs_server, backend）再停 database，启动时反序恢复
+        let root2 = fresh_dir("deps-order");
+        fs::create_dir_all(root2.join("bin")).unwrap();
+        let db_old = b"MZ-functionsquery2.1.3surrealdb";
+        let db_new = b"MZ-functionsquery2.1.4+20250317.45013fc9surrealdb";
+        fs::write(root2.join("bin/surreal.exe"), db_old).unwrap();
+        fs::write(root2.join("stack.toml"), "[database]\n[backend]\n[rs_server]\n[frontend]\n").unwrap();
+        let fake_ps1_ok = r#"param([string]$Mode = '')
+$script:RootDir = Split-Path $MyInvocation.MyCommand.Path -Parent
+function Get-StackConfig($p) { return @{ Root = $script:RootDir; RunDir = (Join-Path $script:RootDir 'run'); LogsDir = (Join-Path $script:RootDir 'logs'); Guard = @{ ProtectPorts = @() }; Database = @{ DataDir = (Join-Path $script:RootDir 'data') }; Frontend = @{ Kind = 'static' } } }
+function New-Dir($d) { [IO.Directory]::CreateDirectory($d) | Out-Null }
+function Enter-StackLock($c) {}
+function Save-StackState($c, $s) {}
+function Read-StackState($c) { return @{ frontend = @{ pid = 0 }; rs_server = @{ pid = 0 }; backend = @{ pid = 0 }; database = @{ pid = 0 } } }
+function Invoke-Adopt($c, $s, $a, $n) { return $null }
+function Test-RecordedProcess($c, $n, $r) { return @{ Unreadable = $false; Ours = $false } }
+function Get-ServiceState($c, $s, $n) { return @{ State = 'ok' } }
+function Initialize-BackendFiles($c) {}
+function Initialize-RsServerFiles($c) {}
+function Initialize-FrontendFiles($c) {}
+function Start-StackService($c, $s, $n, $a, $b) { [IO.File]::AppendAllText((Join-Path $script:RootDir 'seq.log'), "start:$n`n") }
+function Wait-ServiceReady($c, $s, $n, $a, $b) {}
+function Update-PlantUiWebConfig($c) {}
+function Say($m, $c) { Write-Output $m }
+function Stop-Stack($m, $c) { throw $m }
+"#;
+        // 把 stop 也记入 seq.log：在 Read-StackState 返回存在并走 Ours=false 删除之前先写 stop:<name>
+        let fake_ps1_stop = fake_ps1_ok.replace("function Invoke-Adopt($c, $s, $a, $n) { return $null }", "function Invoke-Adopt($c, $s, $a, $n) { [IO.File]::AppendAllText((Join-Path $script:RootDir 'seq.log'), \"stop:$($n[0])`n\"); return $null }");
+        fs::write(root2.join("stack.ps1"), fake_ps1_stop).unwrap();
+        let mgr2 = SvcUpgradeManager::new(root2.clone());
+        mgr2.upload_chunk("database", "surreal.exe", 0, Some(db_new.len() as u64), true, true, db_new).unwrap();
+        let res = mgr2.apply_upgrade("database", false, true, |_| {}).unwrap();
+        assert_eq!(res.installed.version, "2.1.4+20250317.45013fc9");
+        assert!(mgr2.load_staged("database").is_none(), "成功后才清理 stage_dir");
+        let seq_log = fs::read_to_string(root2.join("seq.log")).unwrap();
+        let seq: Vec<&str> = seq_log.lines().collect();
+        assert_eq!(
+            seq,
+            vec![
+                "stop:frontend",
+                "stop:rs_server",
+                "stop:backend",
+                "stop:database",
+                "start:database",
+                "start:backend",
+                "start:rs_server",
+                "start:frontend",
+            ],
+            "应当先按 dependents 停上游，升级后反序恢复：{seq:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn rollback_uses_the_backup_once() {
+        let root = fresh_dir("rb-once");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let old_be = b"MZ-aios-database 0.1.44 (built 2026-11-12 +08:00)";
+        let new_be = b"MZ-aios-database 0.1.45 (built 2026-11-13 +08:00)";
+        fs::write(root.join("bin/aios-database.exe"), old_be).unwrap();
+        let mgr = SvcUpgradeManager::new(root.clone());
+
+        let never = mgr.rollback("backend", false, |_| {}).unwrap_err();
+        assert!(never.downcast_ref::<NothingToRollback>().is_some(), "没升过：{never}");
+
+        mgr.upload_chunk("backend", "aios-database.exe", 0, Some(new_be.len() as u64), true, true, new_be).unwrap();
+        mgr.apply_upgrade("backend", false, false, |_| {}).unwrap();
+        assert!(mgr.load_backup("backend").exists);
+
+        let rolled = mgr.rollback("backend", false, |_| {}).unwrap();
+        assert_eq!(rolled.installed.version, "0.1.44");
+        assert!(!rolled.backup.exists, "换回以后这份备份就用掉了");
+
+        // 中间有人把目标改了：第二次换回不能再拿同一份备份盖上去。
+        fs::write(root.join("bin/aios-database.exe"), b"MZ-touched-by-hand").unwrap();
+        let again = mgr.rollback("backend", false, |_| {}).unwrap_err();
+        assert!(again.downcast_ref::<NothingToRollback>().is_some(), "第二次换回要拒：{again}");
+        assert_eq!(fs::read(root.join("bin/aios-database.exe")).unwrap(), b"MZ-touched-by-hand", "目标没被再盖一遍");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn upgrade_refuses_a_target_outside_the_install_root() {
+        let root = fresh_dir("tgt-root");
+        let outside = fresh_dir("tgt-outside");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let victim = outside.join("victim.exe");
+        fs::write(&victim, b"do-not-touch").unwrap();
+        let new_be = b"MZ-aios-database 0.1.45 (built 2026-11-13 +08:00)";
+        let mgr = SvcUpgradeManager::new(root.clone());
+
+        // 绝对路径指到根外
+        let abs = victim.display().to_string().replace('\\', "\\\\");
+        fs::write(root.join("stack.toml"), format!("[backend]\nexe = \"{abs}\"\n")).unwrap();
+        mgr.upload_chunk("backend", "aios-database.exe", 0, Some(new_be.len() as u64), true, true, new_be).unwrap();
+        let e = mgr.apply_upgrade("backend", false, false, |_| {}).unwrap_err().to_string();
+        assert!(e.contains("不在安装根"), "{e}");
+        assert_eq!(fs::read(&victim).unwrap(), b"do-not-touch");
+        assert!(mgr.checked_target("backend").is_err());
+
+        // 相对路径带 ..
+        let name = outside.file_name().unwrap().to_string_lossy().into_owned();
+        fs::write(root.join("stack.toml"), format!("[backend]\nexe = \"../{name}/victim.exe\"\n")).unwrap();
+        let e = mgr.apply_upgrade("backend", false, false, |_| {}).unwrap_err().to_string();
+        assert!(e.contains("不在安装根"), "{e}");
+        assert_eq!(fs::read(&victim).unwrap(), b"do-not-touch");
+
+        // 目标就是安装根本身（frontend root = "."）也不行
+        fs::write(root.join("stack.toml"), "[frontend]\nroot = \".\"\n").unwrap();
+        assert!(mgr.checked_target("frontend").is_err());
+
+        // 根里面的正常路径照常（文件还不存在也行）
+        fs::write(root.join("stack.toml"), "[backend]\nexe = \"custom/sub/my-be.exe\"\n").unwrap();
+        assert_eq!(mgr.checked_target("backend").unwrap(), root.join("custom/sub/my-be.exe"));
+        mgr.apply_upgrade("backend", false, false, |_| {}).unwrap();
+        assert_eq!(fs::read(root.join("custom/sub/my-be.exe")).unwrap(), new_be);
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(windows)]
+    fn junction(link: &Path, target: &Path) {
+        let st = Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target).stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap();
+        assert!(st.success(), "建联接点失败：{} -> {}", link.display(), target.display());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn compare_and_stage_do_not_follow_junctions_out_of_the_allowed_roots() {
+        let root = fresh_dir("junc-root");
+        let outside = fresh_dir("junc-outside");
+        fs::create_dir_all(outside.join("bin")).unwrap();
+        fs::write(outside.join("bin/aios-database.exe"), b"MZ-aios-database 0.1.45 (built 2026-11-13 +08:00)").unwrap();
+        fs::write(outside.join("secret.txt"), b"secret").unwrap();
+        let mgr = SvcUpgradeManager::new(root.clone());
+
+        // 包目录里的 bin 是个联接点，指到根外：候选文件实际在根外，对比和暂存都要拒。
+        fs::create_dir_all(root.join("pkg")).unwrap();
+        junction(&root.join("pkg").join("bin"), &outside.join("bin"));
+        let pkg = root.join("pkg").display().to_string();
+        assert!(mgr.compare_local_path(Some("backend"), &pkg, false).is_err(), "对比不能读根外的文件");
+        assert!(mgr.compare_local_path(Some("backend"), &pkg, true).is_err());
+        assert!(mgr.load_staged("backend").is_none(), "根外的文件不能进暂存区");
+
+        // 前端目录本身在根里，里面夹着一个指到根外的联接点：暂存时不跟着拷。
+        fs::create_dir_all(root.join("web/www")).unwrap();
+        fs::write(root.join("web/www/index.html"), "<div id=\"app\">v2</div>").unwrap();
+        junction(&root.join("web").join("www").join("leak"), &outside);
+        let e = mgr.compare_local_path(Some("frontend"), &root.join("web").display().to_string(), true).unwrap_err().to_string();
+        assert!(e.contains("联接点"), "{e}");
+        assert!(mgr.load_staged("frontend").is_none());
+        assert!(!mgr.svc_staging_dir("frontend").join("raw/www/leak/secret.txt").exists(), "根外的文件没被拷进来");
+
+        // 先拆联接点再删目录，免得顺着删到根外。
+        let _ = fs::remove_dir(root.join("pkg").join("bin"));
+        let _ = fs::remove_dir(root.join("web").join("www").join("leak"));
+        let _ = fs::remove_dir_all(&root);
+        assert!(outside.join("secret.txt").is_file());
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn interrupted_frontend_swap_is_put_back_on_startup() {
+        // 两步改名之间断电：www 没了，旧的在 .www-old-<pid>，新的在 .www-new-<pid>。
+        let root = fresh_dir("fe-swap");
+        fs::create_dir_all(root.join(".www-old-4321")).unwrap();
+        fs::write(root.join(".www-old-4321/index.html"), "old").unwrap();
+        fs::create_dir_all(root.join(".www-new-4321")).unwrap();
+        fs::write(root.join(".www-new-4321/index.html"), "new").unwrap();
+        fs::create_dir_all(root.join(".www-old-notapid")).unwrap();
+        let mut lines = Vec::new();
+        recover_interrupted_frontend_swap(&root, |l| lines.push(l));
+        assert_eq!(fs::read_to_string(root.join("www/index.html")).unwrap(), "old", "旧目录改回来了：{lines:?}");
+        assert!(!root.join(".www-old-4321").exists() && !root.join(".www-new-4321").exists(), "临时目录收拾掉了");
+        assert!(root.join(".www-old-notapid").is_dir(), "不是我们起的名字不碰");
+        assert!(lines.iter().any(|l| l.contains("改回")), "{lines:?}");
+
+        // 正常的现场：什么都不做、什么都不说。
+        let mut quiet = Vec::new();
+        recover_interrupted_frontend_swap(&root, |l| quiet.push(l));
+        assert!(quiet.is_empty(), "{quiet:?}");
+        assert_eq!(fs::read_to_string(root.join("www/index.html")).unwrap(), "old");
+
+        // www 不在、只剩没换上去的新目录：不知道完不完整，不动它，只说一声。
+        let root2 = fresh_dir("fe-swap-new-only");
+        fs::create_dir_all(root2.join(".www-new-77")).unwrap();
+        let mut warn = Vec::new();
+        recover_interrupted_frontend_swap(&root2, |l| warn.push(l));
+        assert!(!root2.join("www").exists() && root2.join(".www-new-77").is_dir());
+        assert_eq!(warn.len(), 1, "{warn:?}");
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root2);
     }
 
     #[test]

@@ -380,6 +380,8 @@ pub const SIGN_PREFIX: &str = "aios-upgrade-v1";
 pub const SIGN_USE_MANIFEST: &str = "manifest";
 /// 用途：下任务。
 pub const SIGN_USE_JOB: &str = "job";
+/// 用途：网页面板推包写入（`/v1/services/*`）。
+pub const SIGN_USE_SVC_PUSH: &str = "svc_push";
 
 /// 传内容的请求体上限（只有 `PUT …/blobs/<sha256>` 这一条路由是它，别的仍是 1 MiB）。
 pub const MAX_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
