@@ -40,8 +40,9 @@ class GenModelClient:
         base_url: str,
         identity: ProjectIdentity,
         *,
-        timeout: float = 30.0,
+        timeout: float = 130.0,
     ) -> None:
+        # 服务端按需生成等待预算为 120s，客户端默认超时须 >= 130s。
         self.base_url = base_url.rstrip("/")
         self.identity = identity
         self.timeout = timeout
@@ -54,7 +55,11 @@ class GenModelClient:
         body: Mapping[str, Any] | None = None,
         query: Mapping[str, Any] | None = None,
     ) -> Any:
-        query_items = {k: v for k, v in (query or {}).items() if v is not None}
+        query_items = {
+            k: ("true" if v else "false") if isinstance(v, bool) else v
+            for k, v in (query or {}).items()
+            if v is not None
+        }
         url = f"{self.base_url}{path}"
         if query_items:
             url += "?" + urlencode(query_items)
@@ -109,30 +114,52 @@ class GenModelClient:
             body["dbnums"] = list(dbnums)
         return self._request("POST", "/api/v1/update/execute", body=body)
 
-    def pending_units(self) -> Any:
+    def tasks(
+        self,
+        *,
+        state: str | None = None,
+        kind: str | None = None,
+        limit: int | None = None,
+        before: str | None = None,
+    ) -> Any:
         return self._request(
-            "GET", "/api/v1/update/pending-units", query=self.identity.as_dict()
-        )
-
-    def retry_pending_unit(self, target_refno: str, action: str | None = None) -> Any:
-        body: dict[str, Any] = {**self.identity.as_dict(), "target_refno": target_refno}
-        if action is not None:
-            body["action"] = action
-        return self._request("POST", "/api/v1/update/pending-units/retry", body=body)
-
-    def tasks(self, *, state: str | None = None, kind: str | None = None, limit: int | None = None) -> Any:
-        return self._request(
-            "GET", "/api/v1/tasks", query={"state": state, "kind": kind, "limit": limit}
+            "GET",
+            "/api/v1/tasks",
+            query={"state": state, "kind": kind, "limit": limit, "before": before},
         )
 
     def task(self, task_id: str) -> Any:
         return self._request("GET", f"/api/v1/tasks/{quote(task_id, safe='')}")
 
-    def ensure_model(self, refno: str, *, force: bool = False) -> Any:
+    def task_changes(
+        self,
+        task_id: str,
+        *,
+        cursor: int | None = None,
+        limit: int | None = None,
+    ) -> Any:
+        return self._request(
+            "GET",
+            f"/api/v1/tasks/{quote(task_id, safe='')}/changes",
+            query={"cursor": cursor, "limit": limit},
+        )
+
+    def generate_model(self, refno: str, *, force: bool = False) -> Any:
         return self._request(
             "POST",
-            "/api/v1/model/ensure",
+            "/api/v1/model/generate",
             body={**self.identity.as_dict(), "refno": refno, "force": force},
+        )
+
+    def ensure_model(self, refno: str, *, force: bool = False) -> Any:
+        """向后兼容包装：服务端 `/api/v1/model/ensure` 已废弃，直接调用 `/api/v1/model/generate`。"""
+        return self.generate_model(refno, force=force)
+
+    def ensure_dbnum_models(self, dbnum: int) -> Any:
+        return self._request(
+            "POST",
+            f"/api/v1/dbnums/{dbnum}/model/ensure",
+            body=self.identity.as_dict(),
         )
 
     def rebuild_dbnum_models(self, dbnum: int) -> Any:
@@ -141,6 +168,94 @@ class GenModelClient:
             f"/api/v1/dbnums/{dbnum}/model/rebuild",
             body=self.identity.as_dict(),
         )
+
+    def dbnum_model_roots(
+        self,
+        dbnum: int,
+        *,
+        task_id: str | None = None,
+        ready: bool | None = None,
+    ) -> Any:
+        return self._request(
+            "GET",
+            f"/api/v1/dbnums/{dbnum}/model/roots",
+            query={
+                **self.identity.as_dict(),
+                "task_id": task_id,
+                "ready": ready,
+            },
+        )
+
+    def delete_dbnum_models(
+        self,
+        dbnum: int,
+        *,
+        purge_meshes: bool = False,
+        confirm: int | None = None,
+    ) -> Any:
+        query: dict[str, Any] = {
+            **self.identity.as_dict(),
+            "confirm": dbnum if confirm is None else confirm,
+        }
+        if purge_meshes:
+            query["purge_meshes"] = True
+        return self._request(
+            "DELETE",
+            f"/api/v1/dbnums/{dbnum}/model",
+            query=query,
+        )
+
+    def delete_model_subtree(
+        self,
+        refno: str,
+        *,
+        purge_meshes: bool = False,
+        confirm: str | None = None,
+    ) -> Any:
+        query: dict[str, Any] = {
+            **self.identity.as_dict(),
+            "refno": refno,
+            "confirm": refno if confirm is None else confirm,
+        }
+        if purge_meshes:
+            query["purge_meshes"] = True
+        return self._request(
+            "DELETE",
+            "/api/v1/model/subtree",
+            query=query,
+        )
+
+    def node_model_status(self, refno: str) -> Any:
+        return self._request(
+            "GET",
+            "/api/v1/node/model-status",
+            query={**self.identity.as_dict(), "refno": refno},
+        )
+
+    def model_records(
+        self,
+        generation_root: str | None = None,
+        *,
+        generation_roots: Iterable[str] | None = None,
+        limit: int | None = None,
+        cursor: int | None = None,
+    ) -> Any:
+        body: dict[str, Any] = self.identity.as_dict()
+        if generation_root is not None and generation_roots is not None:
+            raise ValueError("generation_root and generation_roots are mutually exclusive")
+        if generation_root is not None:
+            body["generation_root"] = generation_root
+        elif generation_roots is not None:
+            if isinstance(generation_roots, (str, bytes, bytearray)):
+                raise TypeError("generation_roots must be an iterable of str, not a single str/bytes")
+            body["generation_roots"] = list(generation_roots)
+        else:
+            raise ValueError("one of generation_root or generation_roots is required")
+        if limit is not None:
+            body["limit"] = limit
+        if cursor is not None:
+            body["cursor"] = cursor
+        return self._request("POST", "/api/v1/model/records", body=body)
 
     def dbnums(self) -> Any:
         return self._request("GET", "/api/v1/dbnums", query=self.identity.as_dict())
@@ -161,21 +276,18 @@ class GenModelClient:
             query={**self.identity.as_dict(), "confirm": dbnum if confirm is None else confirm},
         )
 
+    def reinitialize_dbnum(self, dbnum: int) -> Any:
+        return self._request(
+            "POST",
+            f"/api/v1/dbnums/{dbnum}/data/reinitialize",
+            body=self.identity.as_dict(),
+        )
+
     def prune_above_preview(self, dbnum: int, watermark: int) -> Any:
         return self._request(
             "GET",
             f"/api/v1/dbnums/{dbnum}/data/above/{watermark}",
             query=self.identity.as_dict(),
-        )
-
-    def prune_above(self, dbnum: int, watermark: int, *, confirm: str | None = None) -> Any:
-        return self._request(
-            "DELETE",
-            f"/api/v1/dbnums/{dbnum}/data/above/{watermark}",
-            query={
-                **self.identity.as_dict(),
-                "confirm": confirm or f"{dbnum}:{watermark}",
-            },
         )
 
     def queue(self) -> Any:
@@ -228,6 +340,7 @@ class GenModelClient:
         interval: float = 0.5,
         terminal_states: tuple[str, ...] = (
             "succeeded",
+            "partial",
             "completed",
             "yielded",
             "failed",

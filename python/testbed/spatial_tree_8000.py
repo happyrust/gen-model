@@ -539,6 +539,7 @@ class Driver:
                 for path in (pysrc, rust_debug)
                 if path.exists()
             )
+            worker_env.setdefault("RUST_MIN_STACK", "16777216")
             proc = subprocess.run(
                 command, cwd=str(REPO_ROOT), capture_output=True, text=True,
                 encoding="utf-8", errors="replace", timeout=timeout,

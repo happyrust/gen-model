@@ -87,7 +87,7 @@ pub mod frozen_source;
 
 /// dbnum 任务收尾的一笔控制面事务：数据 / 模型 / 房间水位 + 写入标记，事实全来自任务内存
 /// （ADR-071 D3）。
-pub(crate) mod task_end;
+pub mod task_end;
 
 /// 一个 dbnum 任务这一版攒下的副作用集合（空间刷新 / 删除、房间清边）——内存里的那本，
 /// 替掉「文件轮次」那一行的写进去又读回来（ADR-071 D1）。
@@ -165,9 +165,10 @@ pub mod sync_publisher;
 pub mod helper;
 
 /// 清理模型「一并删网格文件」那一格：一片范围引用过的内容寻址几何（`inst_geo` 行 + `.mesh`）
-/// 的收集与删除。只给 `on_demand_model::clear_model_scope` / `fast_delete::wipe_dbnum_model_face` 用，
-/// HTTP 层只传 `ClearGeometry` 开关。
-pub(crate) mod mesh_purge;
+/// 的收集与删除。已是 `pub mod`：`on_demand_model::clear_model_scope` /
+/// `fast_delete::wipe_dbnum_model_face` 与外部绑定 `aios-py`（`model.delete_subtree` /
+/// `model.delete_dbnum`）都调用它；HTTP 层只传 `ClearGeometry` 开关。
+pub mod mesh_purge;
 
 pub mod cata_closure;
 /// 依赖闭包的进程级解析缓存（plan 2026-09-15）：目录元素解析一次、跨调用复用；RocksDB 仍是唯一事实。

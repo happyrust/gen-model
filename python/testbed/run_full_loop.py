@@ -9,6 +9,7 @@ SurrealDB（testbed/.surreal/pytest-ams）、项目副本里的单实例锁—�
     .venv\\Scripts\\python.exe testbed\\run_full_loop.py                 # 全链路
     .venv\\Scripts\\python.exe testbed\\run_full_loop.py --parse-only    # 只测解析层
     .venv\\Scripts\\python.exe testbed\\run_full_loop.py --force-baseline
+    .venv\\Scripts\\python.exe testbed\\run_full_loop.py --force          # full_init(force=True)，默认不跳过活服务探测
 
 前置（README 有全套步骤）：
     1. .\\testbed\\Sync-TestbedProjects.ps1     # 项目副本就位（一次性/重灌）
@@ -19,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import socket
 import sys
 import time
@@ -54,10 +56,17 @@ def main() -> int:
     parser.add_argument("--parse-only", action="store_true", help="只跑解析层就退出")
     parser.add_argument("--force-baseline", action="store_true",
                         help="已有水位也强制重跑一遍基线")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="传给 full_init(force=True)，跳过同工程活服务探测；默认 False",
+    )
     args = parser.parse_args()
 
     db_file = TESTBED / "projects" / "AvevaMarineSample" / "ams000" / f"ams{args.dbnum}_0001"
 
+    # 必须在加载 aios_db 之前抬高 Rust 线程栈，否则 full_init 可能在深递归上溢出。
+    os.environ.setdefault("RUST_MIN_STACK", "16777216")
     import aios_db
 
     aios_db.set_config(str(CONFIG))
@@ -95,7 +104,7 @@ def main() -> int:
     check("SurrealDB(8019) 可达", True)
 
     started = time.time()
-    aios_db.full_init(cwd=str(REPO_ROOT))
+    aios_db.full_init(cwd=str(REPO_ROOT), force=args.force)
     check("full_init", True, f"{time.time() - started:.1f}s（锁在项目副本根，与在跑服务无关）")
 
     # ── 3. 基线（首次入库；CATA 按需，不整库预热） ──────────────────────────

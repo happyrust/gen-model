@@ -103,6 +103,24 @@ impl<V: Clone> HistoricalInputLru<V> {
         }
     }
 
+    /// 清空全部缓存条（在锁外 drop `OnceCell`，释放其中 `DbSet` 持有的源文件句柄）。
+    pub fn clear(&self) -> usize {
+        let mut recency = self.lock_recency();
+        recency.entries.clear();
+        let keys: Vec<HistoricalInputKey> =
+            self.cells.iter().map(|entry| entry.key().clone()).collect();
+        let mut removed = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some((_, cell)) = self.cells.remove(&key) {
+                removed.push(cell);
+            }
+        }
+        drop(recency);
+        let count = removed.len();
+        drop(removed);
+        count
+    }
+
     fn lock_recency(&self) -> std::sync::MutexGuard<'_, Recency> {
         self.recency.lock().unwrap_or_else(PoisonError::into_inner)
     }

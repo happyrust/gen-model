@@ -1970,6 +1970,40 @@ pub(crate) fn forget_generation_input(dbnum: u32) -> usize {
     removed.len()
 }
 
+/// 释放模型生成输入缓存与窗口计划缓存里持有的 `DbSet`（共享盘失联 / 重挂时调用，
+/// 避免 Windows SMB2 客户端把已断开的文件句柄钉在内核缓存里导致重连后读到陈旧会话）。
+pub fn forget_all_cached_db_handles() -> usize {
+    let mut dropped_total = 0usize;
+    if let Some(cache) = GENERATION_INPUT_CACHE.get() {
+        let removed: Vec<GenerationInput> = {
+            let mut guard = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.entries.drain().map(|(_, (value, _))| value).collect()
+        };
+        dropped_total += removed.len();
+        drop(removed);
+    }
+    if let Some(cache) = HISTORICAL_INPUT_CACHE.get() {
+        dropped_total += cache.clear();
+    }
+    if let Some(cache) = WINDOW_PLAN_CACHE.get() {
+        let removed: Vec<Arc<WindowPlanSets>> = {
+            let mut guard = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .entries
+                .drain()
+                .map(|(_, cached)| cached.sets)
+                .collect()
+        };
+        dropped_total += removed.len();
+        drop(removed);
+    }
+    dropped_total
+}
+
 fn db_generation_lock(dbnum: u32) -> Arc<Mutex<()>> {
     DB_GENERATION_LOCKS
         .get_or_init(dashmap::DashMap::new)
@@ -3702,6 +3736,11 @@ impl E3dModelService {
         target_dbnum: u32,
         target_sesno: Option<u32>,
     ) -> anyhow::Result<Arc<DbSet>> {
+        // 只拒目标会话。其它 pin 不扫：DICT 哨兵可以合法带会话 0，当前 MDB pin 则是 None。
+        anyhow::ensure!(
+            target_sesno != Some(0),
+            "build_set 拒绝打开会话 0（dbnum={target_dbnum}）：E3D 文件会话从 1 起算，Some(0) 多半是未盖水位误传"
+        );
         let preferred_project = self
             .locator
             .file_of(target_dbnum)
