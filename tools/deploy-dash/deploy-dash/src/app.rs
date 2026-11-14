@@ -1,57 +1,83 @@
 //! 根视图：组装各区块、收事件、发命令、开抽屉和对话框。各区块的渲染在 `ui/` 下的文件里。
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
-use gpui_kit::component::button::{ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::dialog::DialogFooter;
+use gpui_kit::component::empty::{Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::select::SelectState;
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::{
-    IndexPath, Placement, Theme, ThemeMode, TitleBar, WindowExt as _, h_flex, resizable_panel,
-    v_flex, v_resizable,
+    Icon, IconName, IndexPath, Placement, ResizableState, Theme, ThemeMode, TitleBar, WindowExt as _, h_flex,
+    resizable_panel, v_flex, v_resizable,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::data::{Command, Fault, Fixture, StackDriver};
+use crate::client_store::{self, ClientStore, PanelSettings, ServerEntry, ServerList, StoredToken};
+#[cfg(feature = "remote")]
+use crate::data::remote::{self, AgentClient, AgentClientOptions, AgentHandle, ConnState, Focus, Token};
+use crate::data::{Command, Fault, StackDriver};
 use crate::events::{LogLevel, LogLine, NoticeKind, UiEvent};
+#[cfg(feature = "remote")]
+use crate::fleet_state::{Probe, Reported};
+use crate::fleet_state::{self, BannerKind, Failure, Field, FleetState, FormMode, LOCAL_NAME, ServerId, TestState};
 use crate::model::*;
 use crate::state::{DashState, Fix, LOG_VIEW_CAP, LogFilter, LogStore, RunningJob};
 use crate::ui::dialogs::{DialogKind, DialogView};
+use crate::ui::fleet::{self, FleetAction, OnFleet, ServerForm};
 use crate::ui::sheets::{SheetKind, SheetView};
 use crate::ui::tokens::Tokens;
-
-use std::collections::HashMap;
-use std::time::SystemTime;
-
-use crate::client_store::{self, ClientStore, PanelSettings, ServerEntry, ServerList, StoredToken};
-use crate::data::remote::{self, AgentClient, AgentClientOptions, AgentHandle, ConnState, Focus, Token};
-use crate::fleet_state::{self, BannerKind, Failure, Field, FleetState, FormMode, LOCAL_NAME, Probe, Reported, ServerId, TestState};
-use crate::ui::fleet::{self, FleetAction, OnFleet, ServerForm};
+#[cfg(feature = "remote")]
+use crate::ui::upgrade::UpgradeUiState;
 
 pub const WINDOW_TITLE: &str = "AIOS 部署面板（GPUI 原型）";
 pub const WINDOW_TITLE_REAL: &str = "AIOS 部署面板（真实服务）";
 pub const PANEL_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+gpui_kit::actions!(dash, [FocusLogSearch, ClearOrClose, RefreshDashboard]);
+
+#[cfg(feature = "remote")]
+pub(crate) type AppAgentHandle = AgentHandle;
+#[cfg(not(feature = "remote"))]
+pub struct AppAgentHandle;
+
+/// 无服务器（或删掉最后一台）时占位的空驱动，避免留下孤儿后台线程。
+struct NullDriver;
+
+impl StackDriver for NullDriver {
+    fn start(&mut self, _tx: async_channel::Sender<UiEvent>) {}
+    fn send(&self, _cmd: Command) {}
+    fn shutdown(&mut self, _wait: bool) {}
+    fn source_label(&self) -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("未选择")
+    }
+    fn is_real(&self) -> bool {
+        false
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AppOptions {
     pub work_dir: PathBuf,
-    pub log_dir: PathBuf,
     pub shots_dir: PathBuf,
     pub selftest: bool,
-    pub start: Fixture,
+    pub selftest_exit: Arc<AtomicI32>,
     /// 演示用：`--scenario incident` 时数据层起来后马上注入的故障。
     pub initial_fault: Option<Fault>,
     pub dark: bool,
     /// 真实服务（stack）；自检时走真实模式的那套脚本。
     pub real: bool,
+    /// 本机安装根目录（供首启代理失败后重新拉起使用）。
+    pub local_root: Option<PathBuf>,
     pub title: &'static str,
 }
 
@@ -65,12 +91,16 @@ pub struct ConfigForm {
     pub version: Entity<SelectState<Vec<SharedString>>>,
 }
 
-/// 没选中的那几台：各自的数据层、面板状态、日志。选中的那台的在 `DashApp.driver` / `st` / `logs`，切换时对调，
-/// 所以 `ui\` 下所有读 `self.st`、`self.driver` 的地方都不用改。
+/// 没选中的那几台：各自的数据层、面板状态、日志与选库生成状态。
 pub(crate) struct ServerSlot {
     pub(crate) driver: Box<dyn StackDriver>,
     pub(crate) st: DashState,
     pub(crate) logs: LogStore,
+    pub(crate) dbnums: Vec<DbnumRow>,
+    pub(crate) picked: BTreeSet<u32>,
+    pub(crate) gen_checked: bool,
+    pub(crate) generating: Vec<u32>,
+    pub(crate) preview: Option<Vec<(u32, u32)>>,
 }
 
 /// 服务器抽屉里表单那一半的状态（行来自 `FleetState::drawer_rows`）。
@@ -79,16 +109,29 @@ pub(crate) struct DrawerState {
     pub(crate) errors: Vec<(Field, String)>,
     pub(crate) test: TestState,
     pub(crate) test_endpoint: String,
+    pub(crate) auto_upgrade: bool,
+    pub(crate) clear_upgrade_key: bool,
+    #[cfg_attr(not(feature = "remote"), allow(dead_code))]
+    pub(crate) test_gen: u64,
 }
 
 impl DrawerState {
     pub(crate) fn closed() -> Self {
-        Self { mode: FormMode::Closed, errors: Vec::new(), test: TestState::Idle, test_endpoint: String::new() }
+        Self {
+            mode: FormMode::Closed,
+            errors: Vec::new(),
+            test: TestState::Idle,
+            test_endpoint: String::new(),
+            auto_upgrade: false,
+            clear_upgrade_key: false,
+            test_gen: 0,
+        }
     }
 }
 
 /// 远程时配置抽屉「探测」的结果（R10）：问的是服务器上的路径，不是这台电脑的。
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(not(feature = "remote"), allow(dead_code))]
 pub(crate) enum RootProbe {
     Idle,
     Running,
@@ -101,6 +144,8 @@ pub struct DashApp {
     pub(crate) driver: Box<dyn StackDriver>,
     pub(crate) st: DashState,
     pub(crate) logs: LogStore,
+    /// 桌面面板自身的 tracing 日志（独立于所选服务器，切台不丢失）。
+    pub(crate) panel_logs: LogStore,
     pub(crate) log_view: Rc<RefCell<Vec<LogLine>>>,
     pub(crate) log_state: Entity<MessageScrollerState>,
     pub(crate) log_filter: LogFilter,
@@ -124,18 +169,25 @@ pub struct DashApp {
     pub(crate) dark: bool,
     pub(crate) dropped: Arc<AtomicU64>,
     pub(crate) report: Vec<String>,
+    pub(crate) selftest_failed: bool,
     pub(crate) mem_mb: f64,
     pub(crate) upper_h: f32,
+    pub(crate) split_state: Entity<ResizableState>,
+    pub(crate) main_focus: FocusHandle,
+    pub(crate) allow_close: bool,
+    pub(crate) closing_after_stop: bool,
     // ── 多服务器（R13）──
     pub(crate) fleet: FleetState,
-    /// `driver` / `st` / `logs` 现在属于哪一台。
+    /// `driver` / `st` / `logs` 现在属于哪一台（空机群时为 `ServerId::MAX`）。
     pub(crate) current: ServerId,
     pub(crate) parked: HashMap<ServerId, ServerSlot>,
     /// servers.toml 里的那几台（本机那一项不在里面）。令牌在 `StoredToken` 里，只在建 `AgentClient` 时取出来。
     pub(crate) entries: HashMap<ServerId, ServerEntry>,
     /// 经代理的那几台（含本机经代理时）的只读句柄：连接状态、下次重试、摘要、焦点、探测。
-    pub(crate) handles: HashMap<ServerId, AgentHandle>,
+    #[cfg_attr(not(feature = "remote"), allow(dead_code))]
+    pub(crate) handles: HashMap<ServerId, AppAgentHandle>,
     /// 后台那几台上次收的摘要的 `seq`（变了才算新数据）。
+    #[cfg_attr(not(feature = "remote"), allow(dead_code))]
     pub(crate) summary_seq: HashMap<ServerId, u64>,
     pub(crate) store: Option<ClientStore>,
     pub(crate) panel: PanelSettings,
@@ -145,7 +197,10 @@ pub struct DashApp {
     pub(crate) drawer: DrawerState,
     pub(crate) list_focus: FocusHandle,
     pub(crate) root_probe: RootProbe,
+    #[cfg(feature = "remote")]
+    pub(crate) upgrade: UpgradeUiState,
     /// 自检时弹过的提示标题（核对「开面板不弹已连上」用；平时不记）。
+    #[cfg(feature = "remote")]
     pub(crate) notice_titles: Vec<String>,
     _subs: Vec<Subscription>,
 }
@@ -156,7 +211,7 @@ impl DashApp {
     pub fn new(
         opts: AppOptions,
         mut driver: Box<dyn StackDriver>,
-        local_handle: Option<AgentHandle>,
+        local_handle: Option<AppAgentHandle>,
         ui_rx: async_channel::Receiver<UiEvent>,
         ui_tx: async_channel::Sender<UiEvent>,
         dropped: Arc<AtomicU64>,
@@ -177,15 +232,36 @@ impl DashApp {
             version: cx.new(|cx| SelectState::new(vec![SharedString::from("e3d31"), SharedString::from("e3d210")], Some(IndexPath::new(0)), window, cx)),
         };
         cx.bind_keys(fleet::key_bindings());
+        cx.bind_keys([
+            KeyBinding::new("ctrl-f", FocusLogSearch, None),
+            KeyBinding::new("escape", ClearOrClose, None),
+            KeyBinding::new("f5", RefreshDashboard, None),
+        ]);
         // 自检用自己的目录，不碰 %LOCALAPPDATA%\AiosDeployDash
         let store = if opts.selftest { Some(ClientStore::at(opts.work_dir.join("client-store"))) } else { ClientStore::user_default() };
         let panel = store.as_ref().map(|s| s.load_panel()).unwrap_or_default();
         let loaded = store.as_ref().map(|s| s.load_servers()).unwrap_or_default();
+        if !opts.selftest
+            && let Some(s) = &store
+        {
+            if panel.rewrite {
+                let _ = s.save_panel(&panel.value);
+            }
+            if loaded.rewrite {
+                let _ = s.save_servers(&loaded.value);
+            }
+        }
         let mut store_notes = panel.notes.clone();
         store_notes.extend(loaded.notes.iter().cloned());
+        if !cfg!(feature = "remote") && !loaded.value.servers.is_empty() {
+            store_notes.push("当前编译未开启 remote 特性，已忽略远程服务器列表。".into());
+        }
         let server_form = ServerForm::new(window, cx);
         let search = input(window, cx, "搜索日志");
         let log_state = cx.new(|cx| MessageScrollerState::new(0, cx));
+        let split_state = cx.new(|_| ResizableState::default());
+        #[cfg(feature = "remote")]
+        let upgrade = UpgradeUiState::new(&panel.value.upgrade, window, cx);
         let mut subs = Vec::new();
         subs.push(cx.observe(&search, |this, s, cx| {
             let q = s.read(cx).value().to_lowercase();
@@ -202,7 +278,14 @@ impl DashApp {
             async {}
         }));
 
-        // 事件泵：后台 → 通道 → 每 16 ms 左右批量交给界面（deploy-ui 已验证的写法）
+        // 窗口关闭拦截（乙15）：本地服务运行中提醒确认
+        let weak_close = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let Some(app_entity) = weak_close.upgrade() else { return true };
+            app_entity.update(cx, |app, cx| app.should_close_window(window, cx))
+        });
+
+        // 事件泵：面板自身日志 / 全局通知 → 每 16 ms 左右批量交给界面
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(first) = ui_rx.recv().await {
                 cx.background_executor().timer(Duration::from_millis(16)).await;
@@ -213,20 +296,30 @@ impl DashApp {
                         Err(_) => break,
                     }
                 }
-                if this.update_in(cx, |app, window, cx| app.on_events(batch, window, cx)).is_err() {
+                if this.update_in(cx, |app, window, cx| app.on_panel_events(batch, window, cx)).is_err() {
                     break;
                 }
             }
         })
         .detach();
 
-        // 每秒走一下：「更新于 N 秒前」、计时器、面板自己的内存
-        cx.spawn(async move |this, cx| {
+        // 每秒走一下：「更新于 N 秒前」、计时器、面板内存、灰度观察与每 5 秒一次的 U6 自动监听
+        cx.spawn_in(window, async move |this, cx| {
+            let mut ticks = 0u64;
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
-                let ok = this.update(cx, |app, cx| {
+                ticks = ticks.wrapping_add(1);
+                let ok = this.update_in(cx, |app, window, cx| {
                     app.mem_mb = crate::winsys::process_memory_mb().0;
                     app.mirror_fleet();
+                    app.check_closing_after_stop(window);
+                    #[cfg(feature = "remote")]
+                    {
+                        app.tick_upgrade_soak(window, cx);
+                        if ticks % crate::data::upgrade::WATCH_POLL_SECS == 0 {
+                            app.tick_auto_watch(window, cx);
+                        }
+                    }
                     cx.notify();
                 });
                 if ok.is_err() {
@@ -240,11 +333,11 @@ impl DashApp {
         let now = Instant::now();
         let mut fleet = FleetState::default();
         let mut parked: HashMap<ServerId, ServerSlot> = HashMap::new();
-        let mut entries: HashMap<ServerId, ServerEntry> = HashMap::new();
-        let mut handles: HashMap<ServerId, AgentHandle> = HashMap::new();
+        let entries: HashMap<ServerId, ServerEntry> = HashMap::new();
+        let mut handles: HashMap<ServerId, AppAgentHandle> = HashMap::new();
         // main.rs 交来的那一台：真实模式是本机，否则是模拟数据。远程客户端（exe 旁没有 stack.ps1）列表里已有服务器时，
         // 不再列一台「模拟数据」充数；两样都没有才是今天的模拟面板。
-        if opts.real || opts.selftest || loaded.value.servers.is_empty() {
+        if !cfg!(feature = "remote") || opts.real || opts.selftest || loaded.value.servers.is_empty() {
             let id = fleet.add(if opts.real { LOCAL_NAME } else { "模拟数据" }, "127.0.0.1", true, now);
             let (tx, rx) = async_channel::bounded(200_000);
             driver.start(tx);
@@ -252,22 +345,34 @@ impl DashApp {
                 driver.send(Command::InjectFault(f));
             }
             pump_server(id, rx, window, cx);
-            parked.insert(id, ServerSlot { driver, st: DashState::default(), logs: LogStore::default() });
+            parked.insert(id, empty_slot(driver));
             if let Some(h) = local_handle {
                 handles.insert(id, h);
             }
         } else {
             driver.shutdown(true);
         }
+
+        #[cfg(feature = "remote")]
+        let mut entries = entries;
+        #[cfg(feature = "remote")]
         for entry in loaded.value.servers {
             let id = fleet.add(&entry.name, &entry.endpoint(), false, now);
+            fleet.set_auto_upgrade(id, entry.auto_upgrade);
             let (slot, handle) = connect_remote(id, &entry, Focus::Background, window, cx);
             parked.insert(id, slot);
             handles.insert(id, handle);
             entries.insert(id, entry);
         }
-        let first = fleet.select_initial(panel.value.selected.as_deref()).map(|sw| sw.to).expect("至少有一台");
-        let slot = parked.remove(&first).expect("每台都有 slot");
+
+        let (first, slot) = if let Some(sw) = fleet.select_initial(panel.value.selected.as_deref())
+            && let Some(slot) = parked.remove(&sw.to)
+        {
+            (sw.to, slot)
+        } else {
+            (ServerId::MAX, empty_slot(Box::new(NullDriver)))
+        };
+        #[cfg(feature = "remote")]
         for (id, h) in &handles {
             h.set_focus(if *id == first { Focus::Selected } else { Focus::Background });
         }
@@ -280,6 +385,7 @@ impl DashApp {
             driver: slot.driver,
             st: slot.st,
             logs: slot.logs,
+            panel_logs: LogStore::default(),
             log_view: Rc::new(RefCell::new(Vec::new())),
             log_state,
             log_filter: LogFilter::default(),
@@ -289,18 +395,23 @@ impl DashApp {
             form,
             config_step: 0,
             form_errors: Vec::new(),
-            dbnums: Vec::new(),
-            picked: BTreeSet::new(),
-            gen_checked: false,
+            dbnums: slot.dbnums,
+            picked: slot.picked,
+            gen_checked: slot.gen_checked,
             allow_degraded_rooms: false,
-            generating: Vec::new(),
-            preview: None,
+            generating: slot.generating,
+            preview: slot.preview,
             sheet: None,
             dark,
             dropped,
             report: Vec::new(),
+            selftest_failed: false,
             mem_mb: 0.0,
             upper_h: 0.0,
+            split_state,
+            main_focus: cx.focus_handle(),
+            allow_close: false,
+            closing_after_stop: false,
             fleet,
             current: first,
             parked,
@@ -314,6 +425,9 @@ impl DashApp {
             drawer: DrawerState::closed(),
             list_focus: cx.focus_handle(),
             root_probe: RootProbe::Idle,
+            #[cfg(feature = "remote")]
+            upgrade,
+            #[cfg(feature = "remote")]
             notice_titles: Vec::new(),
             _subs: subs,
         };
@@ -324,7 +438,14 @@ impl DashApp {
                 let result = if real { crate::selftest::run_real(this.clone(), cx).await } else { crate::selftest::run(this.clone(), cx).await };
                 if let Err(e) = result {
                     tracing::error!(target: "app", "自检中断：{e:#}");
-                    let _ = this.update(cx, |app, _| app.write_report(&format!("自检中断：{e:#}")));
+                    let _ = this.update(cx, |app, _| {
+                        app.selftest_failed = true;
+                        app.write_report(&format!("自检中断：{e:#}"));
+                    });
+                }
+                let failed = this.update(cx, |app, _| app.selftest_failed).unwrap_or(true);
+                if failed {
+                    let _ = this.update(cx, |app, _| app.opts.selftest_exit.store(1, Ordering::Relaxed));
                 }
                 let _ = cx.update(|_, cx| cx.quit());
             })
@@ -342,9 +463,135 @@ impl DashApp {
         !self.opts.selftest
     }
 
+    /// 当前正在编辑中的服务器已存升级密钥指纹（仅在编辑模式下读取）。
+    pub(crate) fn drawer_editing_key_id(&self) -> Option<String> {
+        #[cfg(feature = "remote")]
+        if let FormMode::Editing { id, has_upgrade_key: true, .. } = self.drawer.mode
+            && let Some(e) = self.entries.get(&id)
+            && let Some(sec) = e.upgrade_key.secret()
+        {
+            return Some(crate::data::upgrade::key_id_of(sec.expose()));
+        }
+        None
+    }
+
+    // ───────────────────────── 窗口关闭拦截 ─────────────────────────
+
+    fn local_services_running(&self) -> bool {
+        if !self.current_is_remote()
+            && self.st.snapshot.as_ref().is_some_and(|s| s.services.iter().any(|x| x.pid != 0))
+        {
+            return true;
+        }
+        for (id, slot) in &self.parked {
+            let is_local = self.fleet.get(*id).is_some_and(|s| s.local);
+            if is_local && slot.st.snapshot.as_ref().is_some_and(|s| s.services.iter().any(|x| x.pid != 0)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn stop_local_services_before_close(&mut self) {
+        self.closing_after_stop = true;
+        if !self.current_is_remote()
+            && self.st.snapshot.as_ref().is_some_and(|s| s.services.iter().any(|x| x.pid != 0))
+        {
+            self.driver.send(Command::Down { force: false });
+        }
+        for (id, slot) in &mut self.parked {
+            let is_local = self.fleet.get(*id).is_some_and(|s| s.local);
+            if is_local && slot.st.snapshot.as_ref().is_some_and(|s| s.services.iter().any(|x| x.pid != 0)) {
+                slot.driver.send(Command::Down { force: false });
+            }
+        }
+    }
+
+    fn check_closing_after_stop(&mut self, window: &mut Window) {
+        if self.closing_after_stop && !self.local_services_running() {
+            self.closing_after_stop = false;
+            self.allow_close = true;
+            window.remove_window();
+        }
+    }
+
+    fn should_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.opts.selftest || self.allow_close {
+            return true;
+        }
+        if !self.local_services_running() {
+            return true;
+        }
+        if window.has_active_dialog(cx) {
+            return false;
+        }
+        let weak = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let w_cancel = weak.clone();
+            let w_keep = weak.clone();
+            let w_stop = weak.clone();
+            alert
+                .title("本机还有服务在运行，要一起停止吗？")
+                .description("可以直接关掉面板让服务继续在后台运行，也可以先把本机全部服务停掉再退出。")
+                .footer(
+                    DialogFooter::new()
+                        .child(Button::new("close-cancel").ghost().label("取消").on_click(move |_, window, cx| {
+                            let _ = w_cancel.update(cx, |app, _| app.closing_after_stop = false);
+                            window.close_dialog(cx);
+                        }))
+                        .child(Button::new("close-keep").outline().label("留着服务并关闭").on_click(move |_, window, cx| {
+                            let _ = w_keep.update(cx, |app, _| app.allow_close = true);
+                            window.close_dialog(cx);
+                            window.remove_window();
+                        }))
+                        .child(Button::new("close-stop").danger().label("全部停止并关闭").on_click(move |_, window, cx| {
+                            let _ = w_stop.update(cx, |app, cx| {
+                                app.stop_local_services_before_close();
+                                cx.notify();
+                            });
+                            window.close_dialog(cx);
+                            window.push_notification(Notification::info("正在停止本机全部服务，停好后会自动关闭窗口。").title("正在停止服务"), cx);
+                        })),
+                )
+        });
+        false
+    }
+
     // ───────────────────────── 事件 ─────────────────────────
 
+    fn on_panel_events(&mut self, batch: Vec<UiEvent>, window: &mut Window, cx: &mut Context<Self>) {
+        let mut new_panel_lines = Vec::new();
+        for ev in batch {
+            match ev {
+                UiEvent::LogLines(lines) => new_panel_lines.extend(lines),
+                UiEvent::Notice { kind, title, message } => self.push_notice(kind, title, message, window, cx),
+                _ => {}
+            }
+        }
+        if !new_panel_lines.is_empty() {
+            self.append_panel_logs(new_panel_lines, cx);
+        }
+        cx.notify();
+    }
+
+    fn push_notice(&mut self, kind: NoticeKind, title: String, message: String, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(feature = "remote")]
+        if self.opts.selftest {
+            self.notice_titles.push(title.clone());
+        }
+        let note = match kind {
+            NoticeKind::Info => Notification::info(message),
+            NoticeKind::Success => Notification::success(message),
+            NoticeKind::Warning => Notification::warning(message),
+            NoticeKind::Error => Notification::error(message),
+        };
+        window.push_notification(note.title(title), cx);
+    }
+
     fn on_server_events(&mut self, id: ServerId, batch: Vec<UiEvent>, window: &mut Window, cx: &mut Context<Self>) {
+        if id != self.current && !self.parked.contains_key(&id) {
+            return;
+        }
         let now = Instant::now();
         let fresh = batch.iter().any(|e| matches!(e, UiEvent::Snapshot(_)));
         let failed = batch.iter().rev().find_map(|e| match e {
@@ -352,9 +599,11 @@ impl DashApp {
             _ => None,
         });
         if id == self.current {
-            let batch = if self.has_handle(id) { batch.into_iter().filter(|e| !is_connection_notice(e)).collect() } else { batch };
+            #[cfg(feature = "remote")]
+            let batch: Vec<UiEvent> = if self.has_handle(id) { batch.into_iter().filter(|e| !is_connection_notice(e)).collect() } else { batch };
             self.on_events(batch, window, cx);
-            self.align_job_starts(now, SystemTime::now());
+            #[cfg(feature = "remote")]
+            self.align_job_starts(now);
         } else if let Some(slot) = self.parked.get_mut(&id) {
             feed_background(slot, batch, now);
         }
@@ -377,8 +626,8 @@ impl DashApp {
         self.handles.contains_key(&id)
     }
 
-    /// 每秒一次：连接状态照各台 `AgentClient` 的判定（它自己数失败、按 `fleet_state::backoff` 退避）；
-    /// 后台那几台的摘要从句柄里读（它们只拉 `summary=1`，不推快照事件）。
+    /// 每秒一次：连接状态照各台 `AgentClient` 的判定；后台那几台的摘要从句柄里读。
+    #[cfg(feature = "remote")]
     pub(crate) fn mirror_fleet(&mut self) {
         let now = Instant::now();
         let wall = SystemTime::now();
@@ -391,22 +640,33 @@ impl DashApp {
                 let rtt = h.agent().map(|a| a.rtt_ms.min(u32::MAX as u64) as u32);
                 self.fleet.on_summary(*id, summary_from_proto(&s), now, wall, rtt);
             }
-            self.fleet.on_reported(*id, reported_of(h.state()), h.retry_in(), now, wall);
+            self.fleet.on_reported_at(*id, reported_of(h.state()), h.retry_in(), h.last_contact(), now, wall);
         }
-        self.align_job_starts(now, wall);
+        self.align_job_starts(now);
     }
 
-    /// 经代理的那几台：正在跑的任务的「用时」从代理任务表里的开始时刻算（再开面板时 `JobStarted` 是面板这次才看到它）。
-    fn align_job_starts(&mut self, now: Instant, wall: SystemTime) {
+    #[cfg(not(feature = "remote"))]
+    pub(crate) fn mirror_fleet(&mut self) {}
+
+    /// 经代理的那几台：正在跑的任务的「用时」从代理任务表里的开始时刻算（用服务端时钟偏移校准跨机时钟差）。
+    #[cfg(feature = "remote")]
+    fn align_job_starts(&mut self, now: Instant) {
         for (id, h) in &self.handles {
-            let st = if *id == self.current { &mut self.st } else if let Some(slot) = self.parked.get_mut(id) { &mut slot.st } else { continue };
+            let st = if *id == self.current {
+                &mut self.st
+            } else if let Some(slot) = self.parked.get_mut(id) {
+                &mut slot.st
+            } else {
+                continue;
+            };
             if st.job.is_none() {
                 continue;
             }
+            let server_wall = st.server_now();
             if let Some(job) = h.summary().and_then(|s| s.job)
                 && let Some(started) = job.started_at.as_deref().and_then(crate::state::parse_iso)
             {
-                st.align_job_start(job.id, started, now, wall);
+                st.align_job_start(job.id, started, now, server_wall);
             }
         }
     }
@@ -441,18 +701,7 @@ impl DashApp {
                     self.on_job_finished(kind, exit_code, &message, window, cx);
                 }
                 UiEvent::LogLines(lines) => new_lines.extend(lines),
-                UiEvent::Notice { kind, title, message } => {
-                    if self.opts.selftest {
-                        self.notice_titles.push(title.clone());
-                    }
-                    let note = match kind {
-                        NoticeKind::Info => Notification::info(message),
-                        NoticeKind::Success => Notification::success(message),
-                        NoticeKind::Warning => Notification::warning(message),
-                        NoticeKind::Error => Notification::error(message),
-                    };
-                    window.push_notification(note.title(title), cx);
-                }
+                UiEvent::Notice { kind, title, message } => self.push_notice(kind, title, message, window, cx),
                 UiEvent::Doctor(report) => {
                     self.st.doctor_running = false;
                     self.form_errors = report
@@ -465,7 +714,12 @@ impl DashApp {
                     }
                     self.st.doctor = Some(report);
                 }
-                UiEvent::DownBusy { reasons } => self.confirm_force_stop(reasons, window, cx),
+                UiEvent::DownBusy { reasons } => {
+                    if self.closing_after_stop {
+                        self.closing_after_stop = false;
+                    }
+                    self.confirm_force_stop(reasons, window, cx);
+                }
                 UiEvent::Dbnums(rows) => self.dbnums = rows,
                 UiEvent::UpdatePreview(rows) => self.preview = Some(rows),
             }
@@ -477,10 +731,17 @@ impl DashApp {
     }
 
     fn on_job_finished(&mut self, kind: JobKind, code: i32, message: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // 无论成败或被拒绝（含 Commander::not_started），绝不让检查步骤无限转圈
+        if matches!(kind, JobKind::Doctor | JobKind::Configure) {
+            self.st.doctor_running = false;
+        }
         match (kind, code) {
             (JobKind::Configure, 0) => {
-                self.st.doctor = None;
-                self.cmd(Command::Doctor);
+                // 远端代理已在 JobFinished 前把 result.doctor 推过来了，不必重复跑第二次 Doctor
+                if self.st.doctor.is_none() {
+                    self.st.doctor_running = true;
+                    self.cmd(Command::Doctor);
+                }
             }
             (JobKind::Doctor, _) | (JobKind::Init, 0) | (JobKind::Update, 0) => {}
             (_, 6) => {}
@@ -497,29 +758,48 @@ impl DashApp {
     // ───────────────────────── 日志 ─────────────────────────
 
     fn append_logs(&mut self, lines: Vec<LogLine>, cx: &mut Context<Self>) {
-        let old_len = self.log_view.borrow().len();
-        let mut added = 0usize;
-        {
-            let mut view = self.log_view.borrow_mut();
-            for line in lines {
-                if self.log_filter.matches(&line) {
-                    if self.log_paused {
-                        self.log_pending += 1;
-                    } else {
-                        view.push(line.clone());
-                        added += 1;
-                    }
+        let mut to_view = Vec::new();
+        for line in lines {
+            if self.log_filter.matches(&line) {
+                if self.log_paused {
+                    self.log_pending += 1;
+                } else {
+                    to_view.push(line.clone());
                 }
-                self.logs.push(line);
             }
+            self.logs.push(line);
         }
-        if added == 0 {
+        self.push_lines_to_view(to_view, cx);
+    }
+
+    fn append_panel_logs(&mut self, lines: Vec<LogLine>, cx: &mut Context<Self>) {
+        let mut to_view = Vec::new();
+        for line in lines {
+            if self.log_filter.matches(&line) {
+                if self.log_paused {
+                    self.log_pending += 1;
+                } else {
+                    to_view.push(line.clone());
+                }
+            }
+            self.panel_logs.push(line);
+        }
+        self.push_lines_to_view(to_view, cx);
+    }
+
+    fn push_lines_to_view(&mut self, lines: Vec<LogLine>, cx: &mut Context<Self>) {
+        if lines.is_empty() {
             return;
         }
+        let old_len = self.log_view.borrow().len();
+        let added = lines.len();
         let (trim, new_len) = {
             let mut v = self.log_view.borrow_mut();
+            v.extend(lines);
             let trim = v.len().saturating_sub(LOG_VIEW_CAP);
-            v.drain(..trim);
+            if trim > 0 {
+                v.drain(..trim);
+            }
             (trim, v.len())
         };
         self.log_state.update(cx, |s, cx| {
@@ -535,7 +815,7 @@ impl DashApp {
     }
 
     pub(crate) fn rebuild_log_view(&mut self, cx: &mut Context<Self>) {
-        let lines = self.logs.collect(&self.log_filter, LOG_VIEW_CAP);
+        let lines = self.logs.collect_merged(&self.panel_logs, &self.log_filter, LOG_VIEW_CAP);
         let n = lines.len();
         *self.log_view.borrow_mut() = lines;
         self.log_pending = 0;
@@ -744,13 +1024,38 @@ impl DashApp {
     }
 
     pub(crate) fn root_dir(&self) -> String {
-        self.st.snapshot.as_ref().map(|s| s.root.clone()).unwrap_or_default()
+        self.st
+            .snapshot
+            .as_ref()
+            .map(|s| s.root.clone())
+            .filter(|r| !r.is_empty())
+            .or_else(|| {
+                if !self.current_is_remote() {
+                    self.opts.local_root.as_ref().map(|p| p.display().to_string())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default()
     }
 
-    /// 模拟数据下运行目录不存在，不开资源管理器，只告诉人会打开哪里。
+    /// 远程节点、模拟数据与本机缺目录各自给出清晰提示；本机存在才调用 `explorer.exe`。
     pub(crate) fn open_folder(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.current_is_remote() {
+            window.push_notification(
+                Notification::info(format!("该目录在远程服务器上（{path}），不能在本机资源管理器中直接打开。")).title("远程目录"),
+                cx,
+            );
+            return;
+        }
+        if path.trim().is_empty() {
+            window.push_notification(Notification::info("还没有拿到运行目录路径。".to_string()).title("打开文件夹"), cx);
+            return;
+        }
         if std::path::Path::new(&path).is_dir() {
             let _ = std::process::Command::new("explorer.exe").arg(&path).spawn();
+        } else if self.driver.is_real() {
+            window.push_notification(Notification::warning(format!("本机找不到这个目录：{path}")).title("目录不存在"), cx);
         } else {
             window.push_notification(Notification::info(format!("会打开 {path}（模拟数据，这个目录不存在）")).title("打开文件夹"), cx);
         }
@@ -769,8 +1074,7 @@ impl DashApp {
 
     // ───────────────────────── 多服务器 ─────────────────────────
 
-    /// 换到另一台：选中那台的 driver / st / logs 和后台那台对调；焦点跟着走（选中的拉全量和日志，别的只拉摘要）。
-    /// 跟着服务器走的抽屉（配置、服务详情、后端任务、生成模型）收起；服务器抽屉留着。
+    /// 换到另一台：选中那台的 slot 和后台那台对调；保留各自 dbnums/picked/generating。
     pub(crate) fn switch_to(&mut self, to: ServerId, window: &mut Window, cx: &mut Context<Self>) {
         if to == self.current {
             return;
@@ -780,24 +1084,32 @@ impl DashApp {
             driver: std::mem::replace(&mut self.driver, slot.driver),
             st: std::mem::replace(&mut self.st, slot.st),
             logs: std::mem::replace(&mut self.logs, slot.logs),
+            dbnums: std::mem::replace(&mut self.dbnums, slot.dbnums),
+            picked: std::mem::replace(&mut self.picked, slot.picked),
+            gen_checked: std::mem::replace(&mut self.gen_checked, slot.gen_checked),
+            generating: std::mem::replace(&mut self.generating, slot.generating),
+            preview: std::mem::replace(&mut self.preview, slot.preview),
         };
         let from = std::mem::replace(&mut self.current, to);
-        self.parked.insert(from, old);
-        if let Some(h) = self.handles.get(&from) {
-            h.set_focus(Focus::Background);
+        if from != ServerId::MAX {
+            self.parked.insert(from, old);
+        } else {
+            let mut old_drv = old.driver;
+            old_drv.shutdown(true);
         }
-        if let Some(h) = self.handles.get(&to) {
-            h.set_focus(Focus::Selected);
+        #[cfg(feature = "remote")]
+        {
+            if let Some(h) = self.handles.get(&from) {
+                h.set_focus(Focus::Background);
+            }
+            if let Some(h) = self.handles.get(&to) {
+                h.set_focus(Focus::Selected);
+            }
         }
         self.root_probe = RootProbe::Idle;
         if matches!(self.sheet, Some(SheetKind::Config | SheetKind::Service(_) | SheetKind::Jobs | SheetKind::Generate)) {
             self.close_sheet(window, cx);
         }
-        self.dbnums.clear();
-        self.picked.clear();
-        self.gen_checked = false;
-        self.generating.clear();
-        self.preview = None;
         self.form_errors.clear();
         self.config_step = 0;
         self.rebuild_log_view(cx);
@@ -824,7 +1136,7 @@ impl DashApp {
         }
     }
 
-    fn save_panel(&mut self) {
+    pub(crate) fn save_panel(&mut self) {
         if let Some(store) = &self.store
             && let Err(e) = store.save_panel(&self.panel)
         {
@@ -857,15 +1169,23 @@ impl DashApp {
                     self.open_sheet(SheetKind::Servers, window, cx);
                 }
             }
+            #[cfg(feature = "remote")]
+            FleetAction::OpenUpgrade => self.open_upgrade_sheet(window, cx),
             FleetAction::Add => {
                 self.drawer = DrawerState { mode: FormMode::Adding, ..DrawerState::closed() };
                 self.server_form.load(None, window, cx);
                 self.fleet_action(FleetAction::OpenServers, window, cx);
             }
             FleetAction::Edit(id) => {
-                let Some(e) = self.entries.get(&id) else { return };
-                self.drawer = DrawerState { mode: FormMode::Editing { id, has_token: e.token.is_saved() }, ..DrawerState::closed() };
-                self.server_form.load(Some((&e.name, &e.address, e.port, &e.note, e.token.is_saved())), window, cx);
+                let Some(e) = self.entries.get(&id).cloned() else { return };
+                let has_token = e.token.is_saved();
+                let has_key = e.upgrade_key.is_saved();
+                self.drawer = DrawerState {
+                    mode: FormMode::Editing { id, has_token, has_upgrade_key: has_key },
+                    auto_upgrade: e.auto_upgrade,
+                    ..DrawerState::closed()
+                };
+                self.server_form.load(Some((&e.name, &e.address, e.port, &e.note, has_token, has_key)), window, cx);
                 self.fleet_action(FleetAction::OpenServers, window, cx);
             }
             FleetAction::Delete(id) => self.delete_server(id, window, cx),
@@ -874,7 +1194,23 @@ impl DashApp {
                     self.save_servers(window, cx);
                 }
             }
-            FleetAction::Test => self.test_server(window, cx),
+            FleetAction::SetAutoUpgrade(on) => {
+                self.drawer.auto_upgrade = on;
+            }
+            FleetAction::ClearUpgradeKey => {
+                self.drawer.clear_upgrade_key = true;
+                if let FormMode::Editing { id, has_token, .. } = self.drawer.mode {
+                    self.drawer.mode = FormMode::Editing { id, has_token, has_upgrade_key: false };
+                }
+                self.server_form.upgrade_key.update(cx, |s, cx| {
+                    s.set_value("", window, cx);
+                    s.set_placeholder("已标记清除，保存后生效", window, cx);
+                });
+            }
+            FleetAction::Test => {
+                #[cfg(feature = "remote")]
+                self.test_server(window, cx);
+            }
             FleetAction::Save => self.save_server(window, cx),
             FleetAction::CancelEdit => {
                 self.drawer = DrawerState::closed();
@@ -882,6 +1218,7 @@ impl DashApp {
             }
             FleetAction::Retry(id) => {
                 self.fleet.retry(id, Instant::now());
+                #[cfg(feature = "remote")]
                 if let Some(h) = self.handles.get(&id) {
                     h.retry_now();
                 }
@@ -889,12 +1226,17 @@ impl DashApp {
                     self.cmd(Command::RefreshNow);
                 }
             }
-            FleetAction::Relaunch(id) => self.relaunch_local(id, window, cx),
+            FleetAction::Relaunch(id) => {
+                #[cfg(feature = "remote")]
+                self.relaunch_local(id, window, cx);
+                let _ = id;
+            }
         }
         cx.notify();
     }
 
     fn delete_server(&mut self, id: ServerId, window: &mut Window, cx: &mut Context<Self>) {
+        let was_current = id == self.current;
         let switch = self.fleet.remove(id);
         self.entries.remove(&id);
         self.summary_seq.remove(&id);
@@ -905,6 +1247,27 @@ impl DashApp {
         }
         if let Some(mut slot) = self.parked.remove(&id) {
             slot.driver.shutdown(true);
+        } else if was_current && switch.is_none() {
+            // 删掉最后一台（也是当前选中）：立刻关掉驱动，进入无服务器空态，不再留下孤儿线程
+            let mut old = std::mem::replace(&mut self.driver, Box::new(NullDriver));
+            old.shutdown(true);
+            self.current = ServerId::MAX;
+            self.st = DashState::default();
+            self.logs = LogStore::default();
+            self.dbnums.clear();
+            self.picked.clear();
+            self.gen_checked = false;
+            self.generating.clear();
+            self.preview = None;
+            self.form_errors.clear();
+            self.config_step = 0;
+            self.root_probe = RootProbe::Idle;
+            self.rebuild_log_view(cx);
+            self.panel.selected = None;
+            self.save_panel();
+            if matches!(self.sheet, Some(SheetKind::Config | SheetKind::Service(_) | SheetKind::Jobs | SheetKind::Generate)) {
+                self.close_sheet(window, cx);
+            }
         }
         if matches!(self.drawer.mode, FormMode::Editing { id: editing, .. } if editing == id) {
             self.drawer = DrawerState::closed();
@@ -913,11 +1276,11 @@ impl DashApp {
         self.save_servers(window, cx);
     }
 
-    /// 「保存」：先在界面上检查，过了才写 servers.toml（令牌 DPAPI 加密）。地址或令牌变了就换一个新的 AgentClient。
+    /// 「保存」：先在界面上检查，过了才写 servers.toml（令牌与升级密钥 DPAPI 加密）。地址或令牌变了就换一个新的 AgentClient。
     fn save_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let input = self.server_form.read(cx);
+        let input = self.server_form.read(self.drawer.auto_upgrade, cx);
         let editing = match self.drawer.mode {
-            FormMode::Editing { id, has_token } => Some((id, has_token)),
+            FormMode::Editing { id, has_token, .. } => Some((id, has_token)),
             _ => None,
         };
         let others = self.fleet.other_names(editing.map(|e| e.0));
@@ -934,6 +1297,7 @@ impl DashApp {
         let id = match editing {
             None => {
                 let id = self.fleet.add(&form.name, &endpoint, false, now);
+                self.fleet.set_auto_upgrade(id, form.auto_upgrade);
                 let entry = ServerEntry {
                     name: form.name,
                     address: form.address,
@@ -941,9 +1305,8 @@ impl DashApp {
                     token: form.token.map(StoredToken::Present).unwrap_or_default(),
                     note: form.note,
                     order: 0,
-                    // 新加的服务器先不带升级密钥、不自动升；在服务器抽屉里填
-                    upgrade_key: StoredToken::None,
-                    auto_upgrade: false,
+                    upgrade_key: form.upgrade_key.map(StoredToken::Present).unwrap_or_default(),
+                    auto_upgrade: form.auto_upgrade,
                 };
                 self.entries.insert(id, entry);
                 id
@@ -954,11 +1317,26 @@ impl DashApp {
                 e.address = form.address;
                 e.port = form.port;
                 e.note = form.note;
+                e.auto_upgrade = form.auto_upgrade;
                 if let Some(t) = form.token {
                     e.token = StoredToken::Present(t);
                 }
+                if let Some(k) = form.upgrade_key {
+                    e.upgrade_key = StoredToken::Present(k);
+                } else if self.drawer.clear_upgrade_key {
+                    e.upgrade_key = StoredToken::None;
+                }
                 let name = e.name.clone();
+                self.fleet.set_auto_upgrade(id, e.auto_upgrade);
                 let moved = self.fleet.update(id, &name, &endpoint, now);
+                if id == self.current {
+                    self.panel.selected = Some(name.clone());
+                    self.save_panel();
+                    #[cfg(feature = "remote")]
+                    if let Some(h) = self.handles.get(&id) {
+                        h.set_display_name(&name);
+                    }
+                }
                 if !moved && !token_changed {
                     self.save_servers(window, cx);
                     self.drawer = DrawerState::closed();
@@ -969,13 +1347,38 @@ impl DashApp {
                 id
             }
         };
-        self.reconnect(id, window, cx);
+        #[cfg(feature = "remote")]
+        {
+            if self.current == ServerId::MAX {
+                if let Some(sw) = self.fleet.select(id) {
+                    let _ = sw;
+                    self.current = id;
+                    let entry = self.entries.get(&id).cloned();
+                    if let Some(entry) = entry {
+                        let (slot, handle) = connect_remote(id, &entry, Focus::Selected, window, cx);
+                        self.handles.insert(id, handle);
+                        let mut old = std::mem::replace(&mut self.driver, slot.driver);
+                        old.shutdown(true);
+                        self.st = slot.st;
+                        self.logs = slot.logs;
+                        self.rebuild_log_view(cx);
+                        self.panel.selected = Some(entry.name);
+                        self.save_panel();
+                    }
+                }
+            } else {
+                self.reconnect(id, window, cx);
+            }
+        }
+        #[cfg(not(feature = "remote"))]
+        let _ = id;
         self.save_servers(window, cx);
         self.drawer = DrawerState::closed();
         self.server_form.clear_token(window, cx);
     }
 
     /// 给这台换一个新的数据层（新加的、改了地址或令牌的）。选中的那台就地换掉，状态和日志清空。
+    #[cfg(feature = "remote")]
     fn reconnect(&mut self, id: ServerId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = self.entries.get(&id).cloned() else { return };
         let focus = if id == self.current { Focus::Selected } else { Focus::Background };
@@ -987,6 +1390,11 @@ impl DashApp {
             old.shutdown(true);
             self.st = slot.st;
             self.logs = slot.logs;
+            self.dbnums = slot.dbnums;
+            self.picked = slot.picked;
+            self.gen_checked = slot.gen_checked;
+            self.generating = slot.generating;
+            self.preview = slot.preview;
             self.rebuild_log_view(cx);
         } else if let Some(mut old) = self.parked.insert(id, slot) {
             old.driver.shutdown(true);
@@ -994,16 +1402,16 @@ impl DashApp {
     }
 
     /// 「测试连接」：不建 AgentClient，问一次 `/v1/ping` 和 `/v1/info`（后台线程），结果分三种失败说清楚。
+    #[cfg(feature = "remote")]
     fn test_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let input = self.server_form.read(cx);
-        let (address, port_in_address) = match fleet_state::parse_address(&input.address) {
+        let input = self.server_form.read(self.drawer.auto_upgrade, cx);
+        let (address, port) = match fleet_state::validate_endpoint(&input.address, &input.port) {
             Ok(found) => found,
-            Err(e) => {
-                self.drawer.errors = vec![(Field::Address, e)];
+            Err(errs) => {
+                self.drawer.errors = errs;
                 return;
             }
         };
-        let port = input.port.trim().parse::<u16>().ok().filter(|p| *p > 0).or(port_in_address).unwrap_or(client_store::DEFAULT_PORT);
         let typed = input.token.trim();
         let saved = match self.drawer.mode {
             FormMode::Editing { id, .. } => self.entries.get(&id).and_then(|e| e.token.secret()).map(|s| s.expose().to_string()),
@@ -1011,6 +1419,8 @@ impl DashApp {
         };
         let token = Token::new(if typed.is_empty() { saved.unwrap_or_default() } else { typed.to_string() });
         self.drawer.errors.clear();
+        self.drawer.test_gen = self.drawer.test_gen.wrapping_add(1);
+        let test_gen = self.drawer.test_gen;
         self.drawer.test = TestState::Running;
         self.drawer.test_endpoint = client_store::endpoint(&address, port);
         cx.spawn_in(window, async move |this, cx| {
@@ -1028,6 +1438,9 @@ impl DashApp {
                 Err(other) => Probe::WrongAddress(format!("{other:?}")),
             };
             let _ = this.update(cx, |app, cx| {
+                if app.drawer.test_gen != test_gen || app.sheet != Some(SheetKind::Servers) || matches!(app.drawer.mode, FormMode::Closed) {
+                    return;
+                }
                 app.drawer.test = TestState::Done(probe);
                 cx.notify();
             });
@@ -1035,26 +1448,51 @@ impl DashApp {
         .detach();
     }
 
-    /// 本机那一项「重新拉起代理」：后台线程跑 `ensure_local_agent`（最多等 10 秒），好了叫醒数据层马上重连。
+    /// 本机那一项「重新拉起代理」：后台线程跑 `ensure_local_agent`，成功后按新端口/令牌重建 `AgentClient`。
+    #[cfg(feature = "remote")]
     fn relaunch_local(&mut self, id: ServerId, window: &mut Window, cx: &mut Context<Self>) {
-        let root = std::path::PathBuf::from(self.root_dir());
-        if root.as_os_str().is_empty() {
-            window.push_notification(Notification::warning("还不知道本机的运行目录（从没连上过代理）：关掉面板再开一次。".to_string()), cx);
+        let root_str = self.root_dir();
+        let root = if !root_str.is_empty() {
+            PathBuf::from(root_str)
+        } else if let Some(r) = &self.opts.local_root {
+            r.clone()
+        } else {
+            window.push_notification(Notification::warning("还不知道本机的安装目录：关掉面板再开一次。".to_string()), cx);
             return;
-        }
+        };
         cx.spawn_in(window, async move |this, cx| {
             let result = cx.background_executor().spawn(async move { remote::ensure_local_agent(&root) }).await;
-            let _ = this.update_in(cx, |app, window, cx| {
-                match result {
-                    Ok(_) => app.fleet_action(FleetAction::Retry(id), window, cx),
-                    Err(e) => window.push_notification(Notification::error(e).title("没拉起本机的代理"), cx),
+            let _ = this.update_in(cx, |app, window, cx| match result {
+                Ok(agent) => {
+                    let mut opts = AgentClientOptions::local(&agent);
+                    opts.backoff = fleet_state::backoff;
+                    let client = AgentClient::new(opts);
+                    let handle = client.handle();
+                    let focus = if id == app.current { Focus::Selected } else { Focus::Background };
+                    handle.set_focus(focus);
+                    let mut driver: Box<dyn StackDriver> = Box::new(client);
+                    let (tx, rx) = async_channel::bounded(200_000);
+                    driver.start(tx);
+                    pump_server(id, rx, window, cx);
+                    app.handles.insert(id, handle);
+                    app.fleet.reset_conn(id, Instant::now());
+                    if id == app.current {
+                        std::mem::replace(&mut app.driver, driver).shutdown(true);
+                        app.cmd(Command::RefreshNow);
+                    } else if let Some(slot) = app.parked.get_mut(&id) {
+                        std::mem::replace(&mut slot.driver, driver).shutdown(true);
+                    } else {
+                        driver.shutdown(true);
+                    }
                 }
+                Err(e) => window.push_notification(Notification::error(e).title("没拉起本机的代理"), cx),
             });
         })
         .detach();
     }
 
-    /// 自检「本机经代理」：把选中的本机那一台的数据层换成连 `127.0.0.1:<port>` 的 `AgentClient`（和真实模式同一条路，只是代理跑的是 mock）。
+    /// 自检「本机经代理」：把选中的本机那一台的数据层换成连 `127.0.0.1:<port>` 的 `AgentClient`。
+    #[cfg(feature = "remote")]
     pub(crate) fn attach_local_agent(&mut self, port: u16, token: &str, window: &mut Window, cx: &mut Context<Self>) {
         let mut opts = AgentClientOptions::new(LOCAL_NAME, "127.0.0.1", port, Token::new(token));
         opts.backoff = fleet_state::backoff;
@@ -1074,7 +1512,6 @@ impl DashApp {
     }
 
     /// 选中那台连不上时的横幅。「重新拉起代理」只给经代理的本机那一台（直接管 stack 时没有代理可拉）。
-    /// 本机的代理没了，自动重试等不回它（没人会再拉起来），横幅直说，让人点「重新拉起代理」；倒计时照旧是真的。
     pub(crate) fn connection_banner(&self, now: Instant, data_clock: Option<&str>) -> Option<fleet_state::Banner> {
         let mut b = self.fleet.banner(now, data_clock)?;
         b.relaunch = b.relaunch && self.has_handle(self.current);
@@ -1098,7 +1535,7 @@ impl DashApp {
     }
 
     /// 远程时配置抽屉的「探测」（R10）：问代理服务器上这个路径在不在、是不是目录、读不读得了。
-    /// `probe_path` 是阻塞的（最多十几秒），放后台任务里调；结果写在输入框下面。
+    #[cfg(feature = "remote")]
     pub(crate) fn probe_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let path = self.form_value(&self.form.root, cx);
         if path.is_empty() {
@@ -1128,6 +1565,9 @@ impl DashApp {
         .detach();
         cx.notify();
     }
+
+    #[cfg(not(feature = "remote"))]
+    pub(crate) fn probe_root(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
 
     /// 给 `ui\fleet.rs` 的组件的回调：点击都转到 `fleet_action`。
     pub(crate) fn fleet_handler(&self, cx: &mut Context<Self>) -> OnFleet {
@@ -1187,6 +1627,8 @@ impl DashApp {
             SheetKind::Jobs => ("后端任务".to_string(), px(560.)),
             SheetKind::Generate => ("生成模型".to_string(), px(660.)),
             SheetKind::Servers => ("服务器".to_string(), px(520.)),
+            #[cfg(feature = "remote")]
+            SheetKind::Upgrade => ("软件升级与历史回滚".to_string(), px(740.)),
         };
         let weak = cx.entity().downgrade();
         window.open_sheet_at(Placement::Right, cx, move |sheet, _, _| {
@@ -1220,13 +1662,64 @@ impl DashApp {
         cx.notify();
     }
 
+    fn fill_config_form(&self, p: &ProjectInfo, window: &mut Window, cx: &mut Context<Self>) {
+        let pairs = [
+            (&self.form.root, p.e3d_root.clone()),
+            (&self.form.name, p.name.clone()),
+            (&self.form.dir, p.dir.clone()),
+            (&self.form.code, p.code.clone()),
+            (&self.form.mdb, p.mdb.clone()),
+        ];
+        for (state, value) in pairs {
+            state.update(cx, |s, cx| s.set_value(value, window, cx));
+        }
+        if !p.e3d_version.is_empty() {
+            let target = SharedString::from(p.e3d_version.clone());
+            self.form.version.update(cx, |s, cx| s.set_selected_value(&target, window, cx));
+        }
+    }
+
     pub(crate) fn open_config_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.root_probe = RootProbe::Idle;
-        if let Some(p) = self.st.snapshot.as_ref().and_then(|s| s.project.clone()) {
-            let pairs = [(&self.form.root, p.e3d_root), (&self.form.name, p.name), (&self.form.dir, p.dir), (&self.form.code, p.code), (&self.form.mdb, p.mdb)];
-            for (state, value) in pairs {
-                state.update(cx, |s, cx| s.set_value(value, window, cx));
-            }
+        let prefill = self
+            .st
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.project.as_ref().or(s.project_defaults.as_ref()))
+            .cloned();
+        if let Some(p) = &prefill {
+            self.fill_config_form(p, window, cx);
+        }
+        #[cfg(feature = "remote")]
+        if prefill.is_none()
+            && let Some(h) = self.handles.get(&self.current).cloned()
+        {
+            let server = self.current;
+            cx.spawn_in(window, async move |this, cx| {
+                if let Ok(cfg) = cx.background_executor().spawn(async move { h.config_summary() }).await
+                    && let Some(p) = cfg.project
+                {
+                    let info = ProjectInfo {
+                        e3d_root: p.e3d_root,
+                        name: p.name,
+                        dir: p.dir,
+                        code: p.code,
+                        e3d_version: p.e3d_version,
+                        mdb: p.mdb,
+                    };
+                    let _ = this.update_in(cx, |app, window, cx| {
+                        if app.current == server
+                            && app.sheet == Some(SheetKind::Config)
+                            && app.form_value(&app.form.root, cx).is_empty()
+                            && app.form_value(&app.form.name, cx).is_empty()
+                        {
+                            app.fill_config_form(&info, window, cx);
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
         }
         self.open_sheet(SheetKind::Config, window, cx);
     }
@@ -1340,6 +1833,19 @@ impl DashApp {
     }
 }
 
+fn empty_slot(driver: Box<dyn StackDriver>) -> ServerSlot {
+    ServerSlot {
+        driver,
+        st: DashState::default(),
+        logs: LogStore::default(),
+        dbnums: Vec::new(),
+        picked: BTreeSet::new(),
+        gen_checked: false,
+        generating: Vec::new(),
+        preview: None,
+    }
+}
+
 /// 每台服务器一个事件泵：事件带上是哪一台，再交给面板（写法同原来的泵：每 16 ms 左右一批）。
 fn pump_server(id: ServerId, rx: async_channel::Receiver<UiEvent>, window: &mut Window, cx: &mut Context<DashApp>) {
     cx.spawn_in(window, async move |this, cx| {
@@ -1361,8 +1867,6 @@ fn pump_server(id: ServerId, rx: async_channel::Receiver<UiEvent>, window: &mut 
 }
 
 /// 后台那几台的事件：喂它自己的 DashState（列表和汇总要用）；对话框、通知都是选中那台的事。
-/// 日志照收进它自己的 LogStore：后台不拉日志，但刚切走时还在路上的那一批（例如第一次选中补的 800 行）
-/// 丢了就补不回来了（代理那边的游标已经往前走了）。
 fn feed_background(slot: &mut ServerSlot, batch: Vec<UiEvent>, now: Instant) {
     let st = &mut slot.st;
     for ev in batch {
@@ -1378,12 +1882,28 @@ fn feed_background(slot: &mut ServerSlot, batch: Vec<UiEvent>, now: Instant) {
             UiEvent::HistorySeed(seed) => st.on_seed(&seed, now),
             UiEvent::JobStarted { id, kind } => {
                 st.job = Some(RunningJob { id, kind, started: now, step_started: [None; 4], step_done: [None; 4], restart_stopped: false });
+                if kind == JobKind::Doctor {
+                    st.doctor_running = true;
+                }
             }
-            UiEvent::JobFinished { id, .. } => {
+            UiEvent::JobFinished { id, kind, .. } => {
                 if st.job.as_ref().is_some_and(|j| j.id == id) {
                     st.job = None;
                 }
+                if matches!(kind, JobKind::Doctor | JobKind::Configure) {
+                    st.doctor_running = false;
+                }
+                if kind == JobKind::Init {
+                    slot.generating.clear();
+                    slot.picked.clear();
+                }
             }
+            UiEvent::Doctor(report) => {
+                st.doctor_running = false;
+                st.doctor = Some(report);
+            }
+            UiEvent::Dbnums(rows) => slot.dbnums = rows,
+            UiEvent::UpdatePreview(rows) => slot.preview = Some(rows),
             _ => {}
         }
     }
@@ -1395,6 +1915,7 @@ fn field_key(field: &str) -> Option<&'static str> {
         "project.name" => Some("name"),
         "project.dir" => Some("dir"),
         "project.code" => Some("code"),
+        "project.e3d_version" => Some("version"),
         "project.mdb" => Some("mdb"),
         _ => None,
     }
@@ -1411,55 +1932,112 @@ impl Render for DashApp {
         let hover = self.hover_ui();
         let upper = crate::ui::kpi::TILE_H + 12.0 + crate::ui::services::TABLE_H;
         if self.upper_h == 0.0 {
-            self.upper_h = upper;
+            self.upper_h = upper + 12.0;
         }
-        // 经代理（或多台）时，选中那台连不上用 fleet 的横幅（点名哪台、什么原因、重试 / 编辑服务器… / 重新拉起代理）；
-        // 只有一台本机直连 stack 时照旧是「拿不到状态」横幅
-        let data_clock = self.st.snapshot.as_ref().map(|s| crate::ui::format::clock(s.generated_at));
-        let fleet_banner = self
-            .connection_banner(now, data_clock.as_deref())
-            .filter(|_| self.fleet.len() > 1 || self.has_handle(self.current))
-            .map(|b| fleet::unreachable_banner(&t, self.current, &b, &on));
-        let banner = fleet_banner.or_else(|| self.render_error_banner(&t, now, cx));
-        let dim = self.st.stale(now) || self.st.snapshot_failures >= 2 || self.fleet.selected_down(now);
-        let skeleton = self.fleet.needs_skeleton() && self.st.snapshot.is_none();
-        let upper_view = v_flex()
-            .id("upper")
-            .size_full()
-            .overflow_y_scroll()
-            .gap_3()
-            .when(dim, |this| this.opacity(fleet::DIM_OPACITY))
-            .when(skeleton, |this| this.child(fleet::first_connect_skeleton(&t)))
-            .when(!skeleton, |this| {
-                this.child(self.render_kpis(&t, now, wide, cx)).child(
-                    h_flex()
-                        .w_full()
-                        .gap_3()
-                        .items_start()
-                        .child(div().flex_1().min_w_0().child(self.render_services(&t, now, narrow, window, cx)))
-                        .when(wide, |this| this.child(div().w(px(layout.main_w * 0.30)).child(self.render_jobs_panel(&t, now, cx)))),
+
+        let main: AnyElement = if self.fleet.is_empty() {
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(self.render_empty_fleet(&t, cx))
+                .child(self.render_status_bar(&t, cx))
+                .into_any_element()
+        } else {
+            let data_clock = self.st.snapshot.as_ref().map(|s| crate::ui::format::clock(s.generated_at));
+            let fleet_banner = self
+                .connection_banner(now, data_clock.as_deref())
+                .filter(|_| self.fleet.len() > 1 || self.has_handle(self.current))
+                .map(|b| fleet::unreachable_banner(&t, self.current, &b, &on));
+            let banner = fleet_banner.or_else(|| self.render_error_banner(&t, now, cx));
+            let dim = self.st.stale(now) || self.st.snapshot_failures >= 2 || self.fleet.selected_down(now);
+            let skeleton = self.fleet.needs_skeleton() && self.st.snapshot.is_none();
+            let table_w = if wide {
+                (layout.main_w - 32.0) * 0.70 - 12.0
+            } else {
+                layout.main_w - 32.0
+            };
+            let upper_view = v_flex()
+                .id("upper")
+                .size_full()
+                .overflow_y_scroll()
+                .gap_3()
+                .when(dim, |this| this.opacity(fleet::DIM_OPACITY))
+                .when(skeleton, |this| this.child(fleet::first_connect_skeleton(&t)))
+                .when(!skeleton, |this| {
+                    this.child(self.render_kpis(&t, now, wide, cx)).child(
+                        h_flex()
+                            .w_full()
+                            .gap_3()
+                            .items_start()
+                            .child(div().flex_1().min_w_0().child(self.render_services(&t, now, table_w, narrow, window, cx)))
+                            .when(wide, |this| this.child(div().w(px(layout.main_w * 0.30)).child(self.render_jobs_panel(&t, now, cx)))),
+                    )
+                });
+            let logs = self.render_logs(&t, narrow, cx);
+            let weak = cx.entity().downgrade();
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(self.render_header(&t, now, narrow, window, cx))
+                .child(self.render_controls(&t, cx))
+                .when_some(banner, |this, b| this.child(b))
+                .child(
+                    div().flex_1().min_h_0().px_4().pt_3().pb_3().child(
+                        v_resizable("dash-split")
+                            .with_state(&self.split_state)
+                            .on_resize(move |state, _, cx| {
+                                if let Some(first) = state.read(cx).sizes().first() {
+                                    let h = first.as_f32();
+                                    let _ = weak.update(cx, |app, _| app.upper_h = h);
+                                }
+                            })
+                            .child(
+                                resizable_panel()
+                                    .size(px(self.upper_h))
+                                    .size_range(px(120.)..px(upper + 120.0))
+                                    .child(div().size_full().pb_3().child(upper_view)),
+                            )
+                            .child(resizable_panel().size_range(px(140.)..Pixels::MAX).child(logs)),
+                    ),
                 )
-            });
-        let logs = self.render_logs(&t, narrow, cx);
-        let main = v_flex()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .child(self.render_header(&t, now, narrow, window, cx))
-            .child(self.render_controls(&t, cx))
-            .when_some(banner, |this, b| this.child(b))
-            .child(
-                div().flex_1().min_h_0().px_4().pt_3().pb_3().child(
-                    v_resizable("dash-split")
-                        .child(resizable_panel().size(px(upper + 12.0)).size_range(px(120.)..px(upper + 12.0)).fixed().child(div().size_full().pb_3().child(upper_view)))
-                        .child(resizable_panel().child(logs)),
-                ),
-            )
-            .child(self.render_status_bar(&t, cx));
+                .child(self.render_status_bar(&t, cx))
+                .into_any_element()
+        };
+
         v_flex()
+            .key_context("DashMain")
+            .track_focus(&self.main_focus)
             .size_full()
             .bg(t.page)
             .text_color(t.ink)
+            .on_action(cx.listener(|this, _: &FocusLogSearch, window, cx| {
+                this.search.update(cx, |s, cx| s.focus(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &RefreshDashboard, _, cx| {
+                this.fleet.retry(this.current, Instant::now());
+                #[cfg(feature = "remote")]
+                if let Some(h) = this.handles.get(&this.current) {
+                    h.retry_now();
+                }
+                this.cmd(Command::RefreshNow);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ClearOrClose, window, cx| {
+                if window.has_active_dialog(cx) {
+                    window.close_dialog(cx);
+                } else if this.sheet.is_some() {
+                    this.close_sheet(window, cx);
+                } else if !this.log_filter.search.is_empty() {
+                    this.search.update(cx, |s, cx| s.set_value("", window, cx));
+                    this.log_filter.search.clear();
+                    this.rebuild_log_view(cx);
+                } else if this.log_filter.source != 0 || this.log_filter.min_level.is_some() || this.st.selected.is_some() {
+                    this.log_filter.min_level = None;
+                    this.set_log_source(0, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &fleet::ToggleServerList, window, cx| this.fleet_action(FleetAction::ToggleList, window, cx)))
             .on_action(cx.listener(|this, _: &fleet::PrevServer, window, cx| this.step_server(-1, window, cx)))
             .on_action(cx.listener(|this, _: &fleet::NextServer, window, cx| this.step_server(1, window, cx)))
@@ -1486,9 +2064,38 @@ impl Render for DashApp {
 }
 
 impl DashApp {
+    fn render_empty_fleet(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                Empty::new()
+                    .header(
+                        EmptyHeader::new()
+                            .media(EmptyMedia::new().with_variant(EmptyMediaVariant::Icon).child(Icon::new(IconName::Settings2)))
+                            .title(EmptyTitle::new().child("还没有配置服务器"))
+                            .description(EmptyDescription::new().child("添加一台远程服务器，或带 --real / --mock 重新打开面板。")),
+                    )
+                    .content(
+                        EmptyContent::new().child(
+                            Button::new("empty-add-server")
+                                .primary()
+                                .icon(IconName::Plus)
+                                .label("添加服务器…")
+                                .on_click(cx.listener(|this, _, window, cx| this.fleet_action(FleetAction::Add, window, cx))),
+                        ),
+                    ),
+            )
+            .border_b_1()
+            .border_color(t.line)
+            .into_any_element()
+    }
+
     fn render_title_bar(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         // 经代理、还没拿到过快照的那台（连不上、正在连）不知道配没配置，不写「未配置」
-        let unknown = if self.has_handle(self.current) { "—" } else { "未配置" };
+        let unknown = if self.fleet.is_empty() || self.has_handle(self.current) { "—" } else { "未配置" };
         let name = self.st.snapshot.as_ref().map(|s| s.name.clone()).unwrap_or_else(|| unknown.into());
         let root = self.root_dir();
         TitleBar::new().child(
@@ -1513,16 +2120,12 @@ impl DashApp {
                             this.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
                         }),
                 )
-                .child(
-                    gpui_kit::component::tag::Tag::secondary()
-                        .outline()
-                        .child(self.driver.source_label()),
-                )
+                .child(gpui_kit::component::tag::Tag::secondary().outline().child(self.driver.source_label()))
                 .child(div().flex_1())
                 .child(
-                    gpui_kit::component::button::Button::new("theme")
+                    Button::new("theme")
                         .ghost()
-                        .icon(if self.dark { gpui_kit::component::IconName::Sun } else { gpui_kit::component::IconName::Moon })
+                        .icon(if self.dark { IconName::Sun } else { IconName::Moon })
                         .accessibility_label(if self.dark { "切到浅色" } else { "切到深色" })
                         .when(self.hover_ui(), |b| b.tooltip(if self.dark { "切到浅色" } else { "切到深色" }))
                         .on_click(cx.listener(|this, _, window, cx| this.toggle_theme(window, cx))),
@@ -1544,14 +2147,16 @@ impl DashApp {
                 "运行目录 {} · stack {} · 面板 {} · 后端 {} · 起停时每 1 秒、平时每 2 秒刷新{agent}",
                 s.root, s.stack_version, PANEL_VERSION, s.backend_exe_note
             ),
+            None if self.fleet.is_empty() => format!("面板 {PANEL_VERSION} · 没有服务器"),
             None => format!("面板 {PANEL_VERSION} · 正在读取状态{agent}"),
         };
-        let dropped = self.dropped.load(std::sync::atomic::Ordering::Relaxed);
+        let dropped = self.dropped.load(Ordering::Relaxed);
+        let total_logs = self.logs.kept() + self.panel_logs.kept();
         let right = format!(
             "{} · 面板内存 {:.0} MB · 日志 {} 行{}",
             self.driver.source_label(),
             self.mem_mb,
-            crate::ui::format::thousands(self.logs.kept() as u64),
+            crate::ui::format::thousands(total_logs as u64),
             if dropped > 0 { format!("（通道丢弃 {dropped}）") } else { String::new() }
         );
         StatusBar::new()
@@ -1561,9 +2166,7 @@ impl DashApp {
     }
 }
 
-/// `AgentClient` 借 `Notice` 报的连接状态（见 agent-client 的 `PATCH-events.md`）：第一次连上、连不上、令牌被拒、版本对不上。
-/// 选中那台的横幅都说了（带真的倒计时和该点的按钮），再弹一条是重复；「连不上」那条还说「过一会儿自动重试」，
-/// 对本机那台不对（代理没了不会自己回来）。只留「又连上」。
+#[cfg(feature = "remote")]
 fn is_connection_notice(ev: &UiEvent) -> bool {
     match ev {
         UiEvent::Notice { kind: NoticeKind::Info, title, .. } => title.starts_with("已连上 "),
@@ -1572,7 +2175,7 @@ fn is_connection_notice(ev: &UiEvent) -> bool {
     }
 }
 
-/// `AgentClient` 的原因以「连不上 主机:端口: 」开头；横幅和测试结果自己会说是哪一台，去掉这一截免得说两遍。
+#[cfg(feature = "remote")]
 fn bare_reason(reason: String) -> String {
     match reason.strip_prefix("连不上 ").and_then(|r| r.split_once(": ")) {
         Some((who, rest)) if !who.contains(' ') && !rest.is_empty() => rest.to_string(),
@@ -1580,6 +2183,7 @@ fn bare_reason(reason: String) -> String {
     }
 }
 
+#[cfg(feature = "remote")]
 fn reported_of(state: ConnState) -> Reported {
     match state {
         ConnState::Connecting => Reported::Connecting,
@@ -1590,7 +2194,7 @@ fn reported_of(state: ConnState) -> Reported {
     }
 }
 
-/// 后台那几台的 `summary=1`。`stack.first_run`、`stack.lock_command` 是 agent-server 22:02 只加的字段，老代理不发（读成 false / 空串）。
+#[cfg(feature = "remote")]
 fn summary_from_proto(s: &deploy_dash_proto::StatusSummary) -> fleet_state::Summary {
     use deploy_dash_proto as proto;
     let mut services = [None; 4];
@@ -1632,8 +2236,7 @@ fn summary_from_proto(s: &deploy_dash_proto::StatusSummary) -> fleet_state::Summ
     }
 }
 
-/// 建一台远程服务器的数据层：退避用 `fleet_state::backoff`（全项目一份）；令牌只在这里从 `Secret` 交给 `Token`。
-/// 令牌解不开或没填也照建（拿空令牌连，代理回 401，列表里显示「令牌不对」，点编辑重新输入）。
+#[cfg(feature = "remote")]
 fn connect_remote(id: ServerId, entry: &ServerEntry, focus: Focus, window: &mut Window, cx: &mut Context<DashApp>) -> (ServerSlot, AgentHandle) {
     let token = Token::new(entry.token.secret().map(|s| s.expose()).unwrap_or_default());
     let mut opts = AgentClientOptions::new(entry.name.clone(), entry.address.clone(), entry.port, token);
@@ -1645,5 +2248,5 @@ fn connect_remote(id: ServerId, entry: &ServerEntry, focus: Focus, window: &mut 
     let (tx, rx) = async_channel::bounded(200_000);
     driver.start(tx);
     pump_server(id, rx, window, cx);
-    (ServerSlot { driver, st: DashState::default(), logs: LogStore::default() }, handle)
+    (empty_slot(driver), handle)
 }

@@ -4,7 +4,10 @@
 //!
 //! 另两种走法（J3）：`--selftest --selftest-via-agent` 先起一台 mock 代理、把本机那一台换成经代理，再走同一套已知答案；
 //! `--selftest --selftest-fleet` 走多服务器：本机（模拟数据）+ 两台 mock 代理 + 一台连不上，三种宽度 × 亮暗截图。
-use std::path::{Path, PathBuf};
+#[cfg(feature = "remote")]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(feature = "remote")]
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -12,12 +15,20 @@ use gpui_kit::component::{Theme, ThemeMode, WindowExt as _};
 use gpui_kit::*;
 
 use crate::app::DashApp;
+#[cfg(feature = "remote")]
 use crate::data::remote::Focus;
 use crate::data::{Command, Fault, Fixture};
+#[cfg(feature = "remote")]
 use crate::events::LogSource;
-use crate::fleet_state::{self, BannerKind, Health, ListMode, Probe, ServerId, TestState, Tier};
+#[cfg(feature = "remote")]
+use crate::fleet_state::{BannerKind, Health, ListMode, Probe, ServerId, TestState, Tier};
+#[cfg(feature = "remote")]
+use crate::fleet_state;
 use crate::model::{JobKind, Svc, SvcState};
-use crate::state::{LogFilter, Overall, RowKind};
+#[cfg(feature = "remote")]
+use crate::state::LogFilter;
+use crate::state::{Overall, RowKind};
+#[cfg(feature = "remote")]
 use crate::ui::fleet::FleetAction;
 use crate::winsys;
 
@@ -46,34 +57,54 @@ async fn shot(this: &WeakEntity<DashApp>, cx: &mut AsyncWindowContext, path: Pat
     this.update_in(cx, |_, window, cx| window.clear_notifications(cx))?;
     sleep(cx, 350).await;
     let p = path.clone();
-    let msg = cx
+    let (msg, ok) = cx
         .background_executor()
         .spawn(async move {
             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             match winsys::own_main_window() {
                 Some(w) => match winsys::capture_window_png(w.hwnd, &p) {
-                    Ok((w, h, m)) => format!("截图 {name} {w}x{h}（{m}）"),
-                    Err(e) => format!("截图 {name} 失败：{e}"),
+                    Ok((w, h, m)) => (format!("截图 {name} {w}x{h}（{m}）"), true),
+                    Err(e) => (format!("截图 {name} 失败：{e}"), false),
                 },
-                None => format!("截图 {name} 失败：找不到主窗口"),
+                None => (format!("截图 {name} 失败：找不到主窗口"), false),
             }
         })
         .await;
-    this.update(cx, |app, _| app.note(msg))?;
+    this.update(cx, |app, _| {
+        if !ok {
+            app.selftest_failed = true;
+        }
+        app.note(msg);
+    })?;
     Ok(())
 }
 
 fn check(app: &mut DashApp, label: &str, ok: bool, detail: String) {
+    if !ok {
+        app.selftest_failed = true;
+    }
     app.note(format!("{} {label}：{detail}", if ok { "通过" } else { "不符" }));
 }
 
 pub async fn run(this: WeakEntity<DashApp>, cx: &mut AsyncWindowContext) -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(feature = "remote")]
     if args.iter().any(|a| a == "--selftest-fleet") {
         return run_fleet(this, cx).await;
     }
+    #[cfg(not(feature = "remote"))]
+    if args.iter().any(|a| a == "--selftest-fleet" || a == "--selftest-via-agent") {
+        this.update(cx, |app, _| {
+            app.selftest_failed = true;
+            app.write_report("未启用 remote 特性，不支持 --selftest-fleet / --selftest-via-agent");
+        })?;
+        return Ok(());
+    }
     // 本机经代理：代理活到这次自检结束（local 丢掉时结束它、删掉它的根）
+    #[cfg(feature = "remote")]
     let mut local = if args.iter().any(|a| a == "--selftest-via-agent") { Some(attach_mock_agent(&this, cx).await?) } else { None };
+    #[cfg(not(feature = "remote"))]
+    let local: Option<()> = None;
     let shots = this.update(cx, |app, _| app.opts.shots_dir.clone())?;
     std::fs::create_dir_all(&shots).ok();
     let started = Instant::now();
@@ -216,11 +247,15 @@ pub async fn run(this: WeakEntity<DashApp>, cx: &mut AsyncWindowContext) -> anyh
     let via_agent = local.is_some();
     this.update(cx, |app, _| {
         check(app, "现场注入 rs-server 退出", flipped, "全部正常 → 部分异常".to_string());
+        #[cfg(feature = "remote")]
         if via_agent {
             let popped = app.notice_titles.iter().filter(|t| t.starts_with("已连上 ")).count();
             check(app, "本机经代理：开面板不弹「已连上」", popped == 0, format!("弹过 {} 条提示，其中「已连上」{popped} 条", app.notice_titles.len()));
         }
+        #[cfg(not(feature = "remote"))]
+        let _ = via_agent;
     })?;
+    #[cfg(feature = "remote")]
     if let Some((_, agent)) = local.as_mut() {
         polish_checks(&this, cx, agent, &shots).await?;
     }
@@ -236,13 +271,14 @@ pub async fn run(this: WeakEntity<DashApp>, cx: &mut AsyncWindowContext) -> anyh
 
 // ───────────────────────── 多服务器（J3）─────────────────────────
 
-/// 两台 mock 代理的端口（派工指定，只听 127.0.0.1），和一个没人听的端口（「连不上」那台）。
+#[cfg(feature = "remote")]
 const PORT_B: u16 = 18601;
+#[cfg(feature = "remote")]
 const PORT_C: u16 = 18602;
+#[cfg(feature = "remote")]
 const PORT_NOBODY: u16 = 18609;
 
-/// 自检起的 mock 代理：`deploy-dash.exe --agent --mock`，只听 127.0.0.1。令牌在它自己的根里，只读进内存交给面板；
-/// 丢掉时结束进程、连根删掉。面板进程意外退出时由 Job 一起结束。
+#[cfg(feature = "remote")]
 struct MockAgent {
     child: std::process::Child,
     root: PathBuf,
@@ -250,6 +286,7 @@ struct MockAgent {
     scenario: Option<&'static str>,
 }
 
+#[cfg(feature = "remote")]
 impl MockAgent {
     fn spawn(job: &winsys::Job, root: PathBuf, port: u16, scenario: Option<&'static str>, ping_schema: Option<u32>) -> anyhow::Result<Self> {
         let gui = root.join("run").join("gui");
@@ -286,7 +323,6 @@ impl MockAgent {
         let _ = self.child.wait();
     }
 
-    /// 同根、同端口、同令牌再起一次（「停一台再起来」）。
     fn restart(&mut self, job: &winsys::Job) -> anyhow::Result<()> {
         self.kill();
         self.child = Self::start(&self.root, self.port, self.scenario)?;
@@ -295,6 +331,7 @@ impl MockAgent {
     }
 }
 
+#[cfg(feature = "remote")]
 impl Drop for MockAgent {
     fn drop(&mut self) {
         self.kill();
@@ -302,6 +339,7 @@ impl Drop for MockAgent {
     }
 }
 
+#[cfg(feature = "remote")]
 async fn wait_agent(cx: &mut AsyncWindowContext, agent: &MockAgent, timeout: Duration) -> bool {
     let t = Instant::now();
     while t.elapsed() < timeout {
@@ -313,7 +351,7 @@ async fn wait_agent(cx: &mut AsyncWindowContext, agent: &MockAgent, timeout: Dur
     false
 }
 
-/// 比 `wait_until` 细（每 5 毫秒看一次），回来的是从 `since` 起用了多久：量切换耗时用。
+#[cfg(feature = "remote")]
 async fn wait_fast(this: &WeakEntity<DashApp>, cx: &mut AsyncWindowContext, since: Instant, timeout: Duration, f: impl Fn(&DashApp) -> bool) -> anyhow::Result<Option<Duration>> {
     loop {
         if this.update(cx, |app, _| f(app))? {
@@ -326,11 +364,12 @@ async fn wait_fast(this: &WeakEntity<DashApp>, cx: &mut AsyncWindowContext, sinc
     }
 }
 
+#[cfg(feature = "remote")]
 fn ms(d: Duration) -> u128 {
     d.as_millis()
 }
 
-/// 「本机经代理」：在 18601 起一台 mock 代理（缺省「未配置」），把本机那一台换成连它。
+#[cfg(feature = "remote")]
 async fn attach_mock_agent(this: &WeakEntity<DashApp>, cx: &mut AsyncWindowContext) -> anyhow::Result<(winsys::Job, MockAgent)> {
     if winsys::listening_ports().contains(&PORT_B) {
         anyhow::bail!("端口 {PORT_B} 有人在听，不起 mock 代理");
@@ -351,10 +390,7 @@ async fn attach_mock_agent(this: &WeakEntity<DashApp>, cx: &mut AsyncWindowConte
     Ok((job, agent))
 }
 
-/// J3 之后的打磨（J4 实测 8.4 节）：本机经 mock 代理时，
-/// ① 起停任务跑到一半「再开面板」，「用时」从代理任务表里的开始时刻算；
-/// ② 结束本机代理：「启动中 N 秒」「用时」定格、「一键启动」不转圈；
-/// ③ 横幅直说「本机代理不在了」并给「重新拉起代理」（不点：它会拉起真实模式的代理）；不弹「过一会儿自动重试」那条。
+#[cfg(feature = "remote")]
 async fn polish_checks(this: &WeakEntity<DashApp>, cx: &mut AsyncWindowContext, agent: &mut MockAgent, shots: &Path) -> anyhow::Result<()> {
     this.update(cx, |app, _| app.cmd(Command::Fixture(Fixture::Stopped)))?;
     wait_until(this, cx, Duration::from_secs(10), |a| a.st.overall(Instant::now()) == Overall::Stopped && a.st.job.is_none()).await?;
@@ -363,7 +399,6 @@ async fn polish_checks(this: &WeakEntity<DashApp>, cx: &mut AsyncWindowContext, 
     wait_until(this, cx, Duration::from_secs(8), |a| a.st.lifecycle_job().is_some()).await?;
     sleep(cx, 2500).await;
 
-    // ① 「再开面板」：换一个新的数据层连同一个代理（状态清空），它第一次看到的任务早就开始了
     let token = agent.token();
     this.update_in(cx, |app, window, cx| app.attach_local_agent(agent.port, &token, window, cx))?;
     let seen = wait_until(this, cx, Duration::from_secs(8), |a| a.st.lifecycle_job().is_some() && a.st.job_progress(Instant::now()).is_some()).await?;
@@ -375,7 +410,6 @@ async fn polish_checks(this: &WeakEntity<DashApp>, cx: &mut AsyncWindowContext, 
         check(app, "再开面板后「用时」从任务开始算", fine, format!("任务开始 {:.1} 秒了，顶栏「用时」{:.1} 秒", since_up.as_secs_f64(), shown.as_secs_f64()));
     })?;
 
-    // ② 结束本机代理，等判成拿不到状态
     agent.kill();
     let t_kill = Instant::now();
     let lost = wait_until(this, cx, Duration::from_secs(20), |a| a.st.snapshot_failures >= 2 && a.fleet.selected_down(Instant::now())).await?;
@@ -404,6 +438,7 @@ async fn polish_checks(this: &WeakEntity<DashApp>, cx: &mut AsyncWindowContext, 
     Ok(())
 }
 
+#[cfg(feature = "remote")]
 fn fill_server(app: &DashApp, name: &str, address: &str, port: u16, token: &str, window: &mut Window, cx: &mut Context<DashApp>) {
     let f = &app.server_form;
     let port = port.to_string();
@@ -412,7 +447,7 @@ fn fill_server(app: &DashApp, name: &str, address: &str, port: u16, token: &str,
     }
 }
 
-/// 点「测试连接」，等结果；回来的是结果和抽屉里显示的那句话。
+#[cfg(feature = "remote")]
 async fn test_probe(this: &WeakEntity<DashApp>, cx: &mut AsyncWindowContext) -> anyhow::Result<(Option<Probe>, String)> {
     this.update_in(cx, |app, window, cx| app.fleet_action(FleetAction::Test, window, cx))?;
     wait_until(this, cx, Duration::from_secs(20), |a| !matches!(a.drawer.test, TestState::Running)).await?;
@@ -422,27 +457,34 @@ async fn test_probe(this: &WeakEntity<DashApp>, cx: &mut AsyncWindowContext) -> 
     })
 }
 
-/// 选中那台日志里不是面板自己写的行（服务、任务）。
+#[cfg(feature = "remote")]
 fn agent_lines(app: &DashApp) -> usize {
     app.logs.collect(&LogFilter::default(), usize::MAX).iter().filter(|l| !matches!(l.source, LogSource::Panel)).count()
 }
 
+#[cfg(feature = "remote")]
 fn id_of(app: &DashApp, name: &str) -> Option<ServerId> {
     app.fleet.servers().iter().find(|s| s.name == name).map(|s| s.id)
 }
 
-/// 多服务器：本机（模拟数据）+ 乙、丙两台 mock 代理 + 连不上的丁。J2 的验收逐条在这里核，截图三种宽度 × 亮暗。
+#[cfg(feature = "remote")]
 pub async fn run_fleet(this: WeakEntity<DashApp>, cx: &mut AsyncWindowContext) -> anyhow::Result<()> {
     let (work, shots, n0) = this.update(cx, |app, _| (app.opts.work_dir.clone(), app.opts.shots_dir.clone(), app.fleet.len()))?;
     std::fs::create_dir_all(&shots).ok();
     let started = Instant::now();
     if n0 != 1 {
-        this.update(cx, |app, _| app.write_report("工作目录里已经有服务器列表：多服务器自检要一个新的 --work-dir"))?;
+        this.update(cx, |app, _| {
+            app.selftest_failed = true;
+            app.write_report("工作目录里已经有服务器列表：多服务器自检要一个新的 --work-dir");
+        })?;
         return Ok(());
     }
     let busy = winsys::listening_ports();
     if let Some(p) = [PORT_B, PORT_C, PORT_NOBODY].into_iter().find(|p| busy.contains(p)) {
-        this.update(cx, |app, _| app.write_report(&format!("端口 {p} 有人在听：不起 mock 代理，多服务器自检没跑")))?;
+        this.update(cx, |app, _| {
+            app.selftest_failed = true;
+            app.write_report(&format!("端口 {p} 有人在听：不起 mock 代理，多服务器自检没跑"));
+        })?;
         return Ok(());
     }
     let job = winsys::Job::kill_on_close()?;
@@ -458,7 +500,7 @@ pub async fn run_fleet(this: WeakEntity<DashApp>, cx: &mut AsyncWindowContext) -
     })?;
     sleep(cx, 1500).await;
 
-    // 1 「测试连接」认出老代理：18602 上起一台 /v1/ping 报协议 0 的 mock 代理，测完结束、删根
+    // 1 「测试连接」认出老代理
     let old_text = {
         let old = MockAgent::spawn(&job, roots.join("old"), PORT_C, Some("healthy"), Some(0))?;
         let up = wait_agent(cx, &old, Duration::from_secs(15)).await;
@@ -477,12 +519,15 @@ pub async fn run_fleet(this: WeakEntity<DashApp>, cx: &mut AsyncWindowContext) -
     let c = MockAgent::spawn(&job, roots.join("c"), PORT_C, Some("healthy"), None)?;
     let up = wait_agent(cx, &b, Duration::from_secs(15)).await && wait_agent(cx, &c, Duration::from_secs(15)).await;
     if !up {
-        this.update(cx, |app, _| app.write_report("两台 mock 代理 15 秒内没都起来，多服务器自检没跑完"))?;
+        this.update(cx, |app, _| {
+            app.selftest_failed = true;
+            app.write_report("两台 mock 代理 15 秒内没都起来，多服务器自检没跑完");
+        })?;
         return Ok(());
     }
     let (tb, tc) = (b.token(), c.token());
 
-    // 3 添加乙：「测试连接」对、错令牌、错地址各一句；最后存对的。再加丙、丁（没人听的端口）
+    // 3 添加乙、丙、丁
     this.update_in(cx, |app, window, cx| fill_server(app, "乙", "127.0.0.1", PORT_B, &tb, window, cx))?;
     let (ok, ok_text) = test_probe(&this, cx).await?;
     shot(&this, cx, name("light-1440-drawer-test-ok")).await?;
@@ -511,11 +556,14 @@ pub async fn run_fleet(this: WeakEntity<DashApp>, cx: &mut AsyncWindowContext) -
     })?;
     let ids = this.update(cx, |app, _| (id_of(app, "乙"), id_of(app, "丙"), id_of(app, "丁"), app.drawer.errors.clone()))?;
     let (Some(id_b), Some(id_c), Some(id_d)) = (ids.0, ids.1, ids.2) else {
-        this.update(cx, |app, _| app.write_report(&format!("服务器没存上：{:?}", ids.3.iter().map(|(_, m)| m.as_str()).collect::<Vec<_>>())))?;
+        this.update(cx, |app, _| {
+            app.selftest_failed = true;
+            app.write_report(&format!("服务器没存上：{:?}", ids.3.iter().map(|(_, m)| m.as_str()).collect::<Vec<_>>()));
+        })?;
         return Ok(());
     };
 
-    // 4 乙、丙连上（后台只拉摘要），丁判连不上
+    // 4 乙、丙连上，丁连不上
     let settled = wait_until(&this, cx, Duration::from_secs(20), move |a| {
         let now = Instant::now();
         a.fleet.health(id_b, now) == Some(Health::Ok) && a.fleet.health(id_c, now) == Some(Health::Ok) && a.fleet.health(id_d, now) == Some(Health::Down)
@@ -539,7 +587,7 @@ pub async fn run_fleet(this: WeakEntity<DashApp>, cx: &mut AsyncWindowContext) -
         check(app, "后台的只拉摘要", bb && bc, format!("乙 {bb}、丙 {bc}（有摘要、没有完整快照、句柄焦点在后台）"));
     })?;
 
-    // 5 丙注入故障：切到丙、注入「rs-server 退出」，再切回本机
+    // 5 丙注入故障
     this.update_in(cx, |app, window, cx| app.fleet_action(FleetAction::Select(id_c), window, cx))?;
     wait_until(&this, cx, Duration::from_secs(5), move |a| a.current == id_c && a.st.snapshot.is_some()).await?;
     this.update(cx, |app, cx| app.inject(Fault::RsServerExit, cx))?;
@@ -547,7 +595,7 @@ pub async fn run_fleet(this: WeakEntity<DashApp>, cx: &mut AsyncWindowContext) -
     this.update_in(cx, |app, window, cx| app.fleet_action(FleetAction::Select(local), window, cx))?;
     sleep(cx, 1500).await;
 
-    // 6 汇总条点名丙；「切到」换过去（换的只是看哪一份）
+    // 6 汇总条点名丙；切到丙
     let worst = this.update(cx, |app, _| {
         let now = Instant::now();
         let text = app.fleet.counts(now).text();
@@ -571,7 +619,6 @@ pub async fn run_fleet(this: WeakEntity<DashApp>, cx: &mut AsyncWindowContext) -
         sleep(cx, 1000).await;
         shot(&this, cx, name("light-1440-switched-to-bad")).await?;
     }
-    // 第一次选中乙：完整快照要现拉（焦点切到选中时代理马上补一份）
     let t = Instant::now();
     this.update_in(cx, |app, window, cx| app.fleet_action(FleetAction::Select(id_b), window, cx))?;
     let swap = t.elapsed();
@@ -581,7 +628,7 @@ pub async fn run_fleet(this: WeakEntity<DashApp>, cx: &mut AsyncWindowContext) -
         check(app, "第一次选中乙，100 毫秒内有完整数据", fine, format!("换数据源 {} 毫秒，完整快照到 {} 毫秒", ms(swap), data.map(ms).unwrap_or(u128::MAX)));
     })?;
 
-    // 7 连不上的丁：横幅 + 骨架
+    // 7 连不上的丁
     this.update_in(cx, |app, window, cx| app.fleet_action(FleetAction::Select(id_d), window, cx))?;
     sleep(cx, 1200).await;
     this.update(cx, |app, _| {
@@ -591,7 +638,7 @@ pub async fn run_fleet(this: WeakEntity<DashApp>, cx: &mut AsyncWindowContext) -
     })?;
     shot(&this, cx, name("light-1440-never-connected")).await?;
 
-    // 8 停乙：2 次失败后出横幅、旧数据变暗；再起来自动恢复。先等乙自己的日志接上（经代理拉的服务、任务日志）
+    // 8 停乙再恢复
     this.update_in(cx, |app, window, cx| app.fleet_action(FleetAction::Select(id_b), window, cx))?;
     wait_until(&this, cx, Duration::from_secs(5), move |a| a.current == id_b && a.st.snapshot.is_some()).await?;
     let logs_in = wait_until(&this, cx, Duration::from_secs(10), |a| agent_lines(a) >= 20).await?;
@@ -618,7 +665,7 @@ pub async fn run_fleet(this: WeakEntity<DashApp>, cx: &mut AsyncWindowContext) -
     sleep(cx, 1200).await;
     shot(&this, cx, name("light-1440-recovered")).await?;
 
-    // 9 三种宽度 × 亮暗（选中本机，汇总条点名丙）
+    // 9 三种宽度 × 亮暗
     this.update_in(cx, |app, window, cx| app.fleet_action(FleetAction::Select(local), window, cx))?;
     sleep(cx, 800).await;
     for (theme, dark) in [("light", false), ("dark", true)] {
@@ -636,7 +683,6 @@ pub async fn run_fleet(this: WeakEntity<DashApp>, cx: &mut AsyncWindowContext) -
                     let v = window.viewport_size();
                     (v.width.as_f32(), v.height.as_f32())
                 })?;
-                // 本机 150% 缩放放不下 1920 宽时，退到 1680×1050（计划 J3）
                 if attempt == 0 && w >= 1920.0 && vw < 1900.0 {
                     size_wh = (1680.0, 1050.0);
                     continue;
@@ -659,7 +705,7 @@ pub async fn run_fleet(this: WeakEntity<DashApp>, cx: &mut AsyncWindowContext) -
         }
     }
 
-    // 10 远程配置的「探测」（R10）：乙切到「未配置」，配置抽屉里问代理服务器上的路径
+    // 10 远程配置的「探测」（R10）
     this.update_in(cx, |app, window, cx| {
         app.dark = false;
         Theme::change(ThemeMode::Light, Some(window), cx);
@@ -697,7 +743,7 @@ pub async fn run_fleet(this: WeakEntity<DashApp>, cx: &mut AsyncWindowContext) -
     })?;
     sleep(cx, 900).await;
 
-    // 11 Ctrl+B：收起再展开，记进 panel.toml；删丁：servers.toml 只剩乙、丙，令牌不落明文
+    // 11 Ctrl+B + 删丁
     this.update_in(cx, |app, window, cx| app.fleet_action(FleetAction::ToggleList, window, cx))?;
     sleep(cx, 700).await;
     shot(&this, cx, name("light-1440-rail-ctrl-b")).await?;
@@ -740,7 +786,6 @@ fn svc_ok(app: &DashApp, svc: Svc) -> bool {
 }
 
 /// 真实模式（`--real --selftest`）：照 APS 测试的步骤点一遍，每一步截一张 `aps-*.png`。
-/// 动作都是直接调面板的方法（和点按钮走同一条路），不动鼠标、不抢焦点。
 pub async fn run_real(this: WeakEntity<DashApp>, cx: &mut AsyncWindowContext) -> anyhow::Result<()> {
     let shots = this.update(cx, |app, _| app.opts.shots_dir.clone())?;
     std::fs::create_dir_all(&shots).ok();
@@ -753,7 +798,7 @@ pub async fn run_real(this: WeakEntity<DashApp>, cx: &mut AsyncWindowContext) ->
         app.note(format!("打开时整体状态 {o:?}；数据来源 {}", app.driver.source_label()));
     })?;
 
-    // 01 配置：工程是 APS；控制条上「生成模型」缺省不勾
+    // 01 配置
     this.update_in(cx, |app, window, cx| {
         app.config_step = 0;
         app.open_config_sheet(window, cx);
@@ -775,7 +820,7 @@ pub async fn run_real(this: WeakEntity<DashApp>, cx: &mut AsyncWindowContext) ->
     })?;
     sleep(cx, 500).await;
 
-    // 02 启动中：一键启动（stack up -NoInit），数据库起好、后面的还在起时截图
+    // 02 启动中
     let t_up = Instant::now();
     this.update_in(cx, |app, window, cx| app.start_from_sheet(window, cx))?;
     let mid = wait_until(&this, cx, Duration::from_secs(60), |a| svc_ok(a, Svc::Database) && a.st.lifecycle_job().is_some()).await?;
@@ -787,7 +832,6 @@ pub async fn run_real(this: WeakEntity<DashApp>, cx: &mut AsyncWindowContext) ->
     shot(&this, cx, name("02-starting")).await?;
     let up = wait_until(&this, cx, Duration::from_secs(240), |a| a.st.job.is_none() && Svc::ALL.iter().all(|s| svc_ok(a, *s))).await?;
     let up_secs = t_up.elapsed().as_secs_f64();
-    // 全新部署：库版本记录写上之后面板把队列暂停（增量同步缺省关）
     let paused = wait_until(&this, cx, Duration::from_secs(60), |a| incr(a) == Some(false)).await?;
     this.update(cx, |app, _| {
         let (ok, all) = app.st.counts();
@@ -795,7 +839,7 @@ pub async fn run_real(this: WeakEntity<DashApp>, cx: &mut AsyncWindowContext) ->
         check(app, "全新部署：增量同步缺省关", paused, format!("queue_paused → 增量同步 {:?}", incr(app)));
     })?;
 
-    // 03 运行中（没有生成）：读一次库列表，确认一个库都没生成
+    // 03 运行中
     this.update(cx, |app, _| app.cmd(Command::ListDbnums))?;
     let listed = wait_until(&this, cx, Duration::from_secs(60), |a| !a.dbnums.is_empty()).await?;
     sleep(cx, 1500).await;
@@ -807,7 +851,7 @@ pub async fn run_real(this: WeakEntity<DashApp>, cx: &mut AsyncWindowContext) ->
     })?;
     shot(&this, cx, name("03-running")).await?;
 
-    // 04 勾上「生成模型」并选一个小库（优先 7352：有 E3D 基准，库文件 144 KB）
+    // 04 勾上「生成模型」并选一个小库
     this.update_in(cx, |app, window, cx| app.toggle_generate(true, window, cx))?;
     wait_until(&this, cx, Duration::from_secs(60), |a| !a.dbnums.is_empty()).await?;
     sleep(cx, 1200).await;
@@ -825,7 +869,10 @@ pub async fn run_real(this: WeakEntity<DashApp>, cx: &mut AsyncWindowContext) ->
         pick
     })?;
     let Some(target) = target else {
-        this.update(cx, |app, _| app.write_report("没有可生成的库，自检中止"))?;
+        this.update(cx, |app, _| {
+            app.selftest_failed = true;
+            app.write_report("没有可生成的库，自检中止");
+        })?;
         return Ok(());
     };
     sleep(cx, 800).await;
@@ -840,7 +887,7 @@ pub async fn run_real(this: WeakEntity<DashApp>, cx: &mut AsyncWindowContext) ->
     this.update(cx, |app, _| check(app, "生成中", running, format!("库 {target}")))?;
     shot(&this, cx, name("05-generating")).await?;
 
-    // 06 生成完：只有选中的库生成了
+    // 06 生成完
     let done = wait_until(&this, cx, Duration::from_secs(900), |a| a.st.job.is_none() && a.dbnums.iter().any(|r| r.dbnum == target && r.initialized)).await?;
     let gen_secs = t_gen.elapsed().as_secs_f64();
     sleep(cx, 6000).await;
@@ -867,7 +914,7 @@ pub async fn run_real(this: WeakEntity<DashApp>, cx: &mut AsyncWindowContext) ->
     this.update(cx, |app, _| check(app, "增量同步关", off, format!("queue_paused = {}", incr(app).map(|v| !v).map(|v| v.to_string()).unwrap_or_default())))?;
     shot(&this, cx, name("08-incr-off")).await?;
 
-    // 09 全部停止（后端闲着，down 不用 -Force；万一说忙就强停）
+    // 09 全部停止
     let t_down = Instant::now();
     this.update(cx, |app, _| app.cmd(Command::Down { force: false }))?;
     let mut stopped = wait_until(&this, cx, Duration::from_secs(120), |a| a.st.job.is_none() && a.st.overall(Instant::now()) == Overall::Stopped).await?;

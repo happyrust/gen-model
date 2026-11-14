@@ -380,6 +380,8 @@ pub const SIGN_PREFIX: &str = "aios-upgrade-v1";
 pub const SIGN_USE_MANIFEST: &str = "manifest";
 /// 用途：下任务。
 pub const SIGN_USE_JOB: &str = "job";
+/// 用途：网页面板推包写入（`/v1/services/*`）。
+pub const SIGN_USE_SVC_PUSH: &str = "svc_push";
 
 /// 传内容的请求体上限（只有 `PUT …/blobs/<sha256>` 这一条路由是它，别的仍是 1 MiB）。
 pub const MAX_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
@@ -422,6 +424,38 @@ pub mod upgrade_error_code {
     pub const AGENT_KIND_MISMATCH: &str = "agent_kind_mismatch";
 }
 
+/// 单服务推包（`/v1/services/*` 的写接口）签名用的「用途」：把方法、路径、查询串都绑进去。
+///
+/// 形状：`svc_push:<METHOD> <路径>`，有查询参数时再接 `?k=v&k=v`。
+/// - 方法大写；路径去掉末尾的 `/`。
+/// - 查询参数按（键，值）的字节序排序；键和值都按 RFC 3986 编码
+///   （只留 `A-Z a-z 0-9 - _ . ~`，其余字节写成大写的 `%XX`）。
+///
+/// 这样同一份签名不能挪到另一条路由，也不能换 `service`、`rel_path`、`offset` 这些
+/// 决定「写到哪」的参数。两头各自从**解码后的**参数重新拼，不依赖对方发来的原始写法。
+pub fn svc_push_use(method: &str, path: &str, query: &[(String, String)]) -> String {
+    fn enc(s: &str, out: &mut String) {
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+    }
+    let mut pairs: Vec<(&str, &str)> = query.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    pairs.sort();
+    let trimmed = path.trim_end_matches('/');
+    let mut out = format!("{SIGN_USE_SVC_PUSH}:{} {}", method.to_ascii_uppercase(), if trimmed.is_empty() { "/" } else { trimmed });
+    for (i, (k, v)) in pairs.iter().enumerate() {
+        out.push(if i == 0 { '?' } else { '&' });
+        enc(k, &mut out);
+        out.push('=');
+        enc(v, &mut out);
+    }
+    out
+}
+
 /// 把签名文本拼起来（`aios-upgrade-v1\n<用途>\n<随机数>\n<请求体 sha256>`，末尾没有换行）。
 /// 用途传 [`SIGN_USE_JOB`]，或 `format!("{SIGN_USE_MANIFEST}:{session}")`。
 pub fn sign_text(use_: &str, nonce: &str, body_sha256: &str) -> String {
@@ -438,6 +472,21 @@ mod tests {
         assert_eq!(t, "aios-upgrade-v1\njob\nab12\ncd34");
         assert!(!t.ends_with('\n'));
         assert_eq!(t.lines().count(), 4);
+    }
+
+    #[test]
+    fn svc_push_use_binds_method_path_and_sorted_query() {
+        let q = |pairs: &[(&str, &str)]| -> Vec<(String, String)> { pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() };
+        assert_eq!(svc_push_use("post", "/v1/services/upgrade/", &[]), "svc_push:POST /v1/services/upgrade");
+        let a = svc_push_use("PUT", "/v1/services/upload", &q(&[("service", "backend"), ("rel_path", "bin/a b.exe"), ("offset", "0")]));
+        assert_eq!(a, "svc_push:PUT /v1/services/upload?offset=0&rel_path=bin%2Fa%20b.exe&service=backend");
+        let b = svc_push_use("PUT", "/v1/services/upload", &q(&[("offset", "0"), ("service", "backend"), ("rel_path", "bin/a b.exe")]));
+        assert_eq!(a, b, "参数顺序不影响");
+        assert_ne!(a, svc_push_use("PUT", "/v1/services/upload", &q(&[("service", "database"), ("rel_path", "bin/a b.exe"), ("offset", "0")])), "换服务签名就变");
+        assert_ne!(svc_push_use("POST", "/v1/services/upgrade", &[]), svc_push_use("POST", "/v1/services/rollback", &[]), "换路由签名就变");
+        let c = svc_push_use("PUT", "/v1/services/upload", &q(&[("rel_path", "工程&x=1\n")]));
+        assert_eq!(c, "svc_push:PUT /v1/services/upload?rel_path=%E5%B7%A5%E7%A8%8B%26x%3D1%0A");
+        assert!(!c.contains('\n'), "用途里不能有换行（签名文本按行分）");
     }
 
     #[test]

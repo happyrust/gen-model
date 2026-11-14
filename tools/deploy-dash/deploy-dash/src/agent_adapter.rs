@@ -3,7 +3,6 @@
 //! 面板那套 Worker，它推的 `UiEvent` 一条条转成 `BackendEvent` 交给代理，代理收到的 `BackendCommand` 转回 `Command`。
 //! 两边的枚举同名同序（对照表在 `deploy-agent\src\backend.rs`），这里只换载荷类型：`SharedString` → `String`、
 //! `Svc` → `SvcName`、`Instant` 去掉。
-#![allow(dead_code)]
 
 use std::time::{Duration, Instant};
 
@@ -75,7 +74,7 @@ impl AgentBackend for AgentAdapter {
     }
 
     fn label(&self) -> &'static str {
-        self.driver.source_label()
+        if self.driver.is_real() { "真实服务（stack）" } else { "模拟数据" }
     }
 
     fn is_mock(&self) -> bool {
@@ -83,7 +82,7 @@ impl AgentBackend for AgentAdapter {
     }
 
     fn can_stop_single_service(&self) -> bool {
-        true
+        self.driver.can_stop_single_service()
     }
 }
 

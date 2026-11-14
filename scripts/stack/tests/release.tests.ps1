@@ -364,3 +364,41 @@ Test '压缩：zip、校验值文件、另存的清单都对；已经有同名�
     $r3 = Invoke-Release $fake @('-OutDir', $fake.Out, '-Force')
     Assert-Equal 0 $r3.Code "加 -Force：退出码（$($r3.Text)）"
 }
+
+Test '部署工具打包：未配置保持服务包旧布局；配置 deploy_dash_exe 与 deploy_agent_exe 时写入根目录、VC++ DLL 与 agent 指纹' {
+    # 1. 未配置：根目录不出现工具与 VC++ DLL，manifest 无 agent / deploy_tools
+    $fakePlain = New-FakeRelease
+    $rp = Invoke-Release $fakePlain
+    Assert-Equal 0 $rp.Code "纯服务包退出码（$($rp.Text)）"
+    $plainFiles = Get-StageFiles $rp.Stage
+    Assert-True ($plainFiles -notcontains 'deploy-dash.exe') '未配置时不打 deploy-dash.exe'
+    Assert-True ($plainFiles -notcontains 'deploy-dash-agent.exe') '未配置时不打 deploy-dash-agent.exe'
+    Assert-True ($plainFiles -notcontains 'vcruntime140.dll') '未配置时根目录不带 VC++ DLL'
+    Assert-True ($null -eq $rp.Manifest.PSObject.Properties['agent']) '未配置时清单无 agent 字段'
+
+    # 2. 配置 deploy_dash_exe 与 deploy_agent_exe：双 exe 与 VC++ DLL 落根目录，agent 元数据符合 UpgradeManifest
+    $fake = New-FakeRelease
+    Write-TestFile (Join-Path $fake.Src 'deploy-dash.exe') 'fake deploy-dash binary'
+    Write-TestFile (Join-Path $fake.Src 'deploy-dash-agent.exe') 'fake deploy-dash-agent binary'
+    $fake.Spec.sources['deploy_dash_exe'] = (Join-Path $fake.Src 'deploy-dash.exe')
+    $fake.Spec.sources['deploy_agent_exe'] = (Join-Path $fake.Src 'deploy-dash-agent.exe')
+    $fake.Spec['deploy_agent_version'] = '0.1.0'
+    $r = Invoke-Release $fake
+    Assert-Equal 0 $r.Code "带工具包退出码（$($r.Text)）"
+    $files = Get-StageFiles $r.Stage
+    foreach ($must in 'deploy-dash.exe', 'deploy-dash-agent.exe', 'vcruntime140.dll', 'msvcp140.dll') {
+        Assert-True ($files -contains $must) "根目录包含 $must"
+    }
+    $m = $r.Manifest
+    Assert-True ($null -ne $m.agent) '清单包含 agent 对象'
+    Assert-Equal 'headless' $m.agent.kind 'agent.kind 为 headless'
+    Assert-Equal '0.1.0' $m.agent.version 'agent.version 对齐'
+    $agentHash = Get-RelHash (Join-Path $r.Stage 'deploy-dash-agent.exe')
+    $dashHash = Get-RelHash (Join-Path $r.Stage 'deploy-dash.exe')
+    Assert-Equal $agentHash $m.agent.sha256 'agent.sha256 与文件一致'
+    Assert-Equal (Get-Item -LiteralPath (Join-Path $r.Stage 'deploy-dash-agent.exe')).Length ([int64]$m.agent.bytes) 'agent.bytes 与文件一致'
+    $compAgent = @($m.components | Where-Object { $_.id -eq 'deploy-agent' })[0]
+    $compDash = @($m.components | Where-Object { $_.id -eq 'deploy-dash' })[0]
+    Assert-True ($null -ne $compAgent -and $compAgent.sha256 -eq $agentHash) 'components 自动补入 deploy-agent 指纹'
+    Assert-True ($null -ne $compDash -and $compDash.sha256 -eq $dashHash) 'components 自动补入 deploy-dash 指纹'
+}

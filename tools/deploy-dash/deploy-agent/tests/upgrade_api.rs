@@ -766,3 +766,400 @@ async fn real_upgrade_that_cannot_start_rolls_back() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn path_traversal_rejected_dual_offset_mismatch_and_audit_ip_client() {
+    let root = temp_root("trav-dual");
+    write_installed_pkg(&root);
+    let key = UpgradeKey::generate().unwrap();
+    upgrade_key::write_key(&root, &key, false).unwrap();
+    let h = start(test_config(&root)).await;
+    let addr = h.local_addr();
+
+    // session_id 与 sha256 路径穿越拒绝
+    assert_eq!(get(addr, "/v1/upgrade/sessions/..").await.status, 400);
+    assert_eq!(get(addr, "/v1/upgrade/sessions/bad:id").await.status, 400);
+    assert_eq!(submit_manifest(addr, "..", &key, "{}").await.status, 400);
+    let session = open_session(addr).await;
+    assert_eq!(raw_call(addr, "PUT", &format!("/v1/upgrade/sessions/{session}/blobs/.."), &[], Some(b"x".to_vec())).await.status, 400);
+    assert_eq!(
+        post_signed_job(addr, &key, r#"{"kind":"upgrade","confirm":true,"args":{"upgrade":{"session":"../evil"}}}"#).await.status,
+        400
+    );
+
+    // 409 offset_mismatch 同时兼容 ErrorBody 和 UpgradeBlobAck
+    let payload = b"hello-offset-mismatch";
+    let body = manifest_json(&[("www/m.js", payload)], Some(("v2", "rc")));
+    assert_eq!(submit_manifest(addr, &session, &key, &body).await.status, 200);
+    assert_eq!(put_chunk(addr, &session, payload, &payload[..5], 0).await.status, 200);
+    let r = put_chunk(addr, &session, payload, &payload[..5], 0).await;
+    assert_eq!(r.status, 409);
+    let err_b: proto::ErrorBody = r.json();
+    assert_eq!(err_b.error, proto::upgrade_error_code::OFFSET_MISMATCH);
+    assert!(!err_b.message.is_empty());
+    let ack: proto::UpgradeBlobAck = r.json();
+    assert_eq!((ack.have, ack.complete, ack.sha256.as_str()), (5, false, sha(payload).as_str()));
+
+    // audit_upgrade 必须记录 from_ip 和 client
+    let audit = std::fs::read_to_string(root.join("logs").join("gui").join("agent-audit.jsonl")).unwrap();
+    let man_entry: serde_json::Value = audit
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v["action"] == "upgrade.manifest")
+        .expect("应有 upgrade.manifest 审计");
+    assert_eq!(man_entry["from_ip"], "127.0.0.1");
+    assert_eq!(man_entry["client"], "TEST-PC\\tester");
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_blob_uploads_are_serialized_safely() {
+    let root = temp_root("conc-blob");
+    write_installed_pkg(&root);
+    let key = UpgradeKey::generate().unwrap();
+    upgrade_key::write_key(&root, &key, false).unwrap();
+    let h = start(test_config(&root)).await;
+    let addr = h.local_addr();
+
+    let payload: Vec<u8> = (0..128 * 1024).map(|i| (i % 241) as u8).collect();
+    let half = payload.len() / 2;
+    let body = manifest_json(&[("www/conc.bin", &payload)], Some(("v2", "rc")));
+    let session = open_session(addr).await;
+    assert_eq!(submit_manifest(addr, &session, &key, &body).await.status, 200);
+
+    // 并发发送 8 个 offset=0 的前半分块：有且仅有一个成功（200），其余全部干净收到 409 offset_mismatch，不会写花 .part 或丢失 state
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let ses = session.clone();
+        let pl = payload.clone();
+        tasks.push(tokio::spawn(async move { put_chunk(addr, &ses, &pl, &pl[..half], 0).await }));
+    }
+    let mut ok_200 = 0usize;
+    let mut conflict_409 = 0usize;
+    for t in tasks {
+        let r = t.await.unwrap();
+        if r.status == 200 {
+            ok_200 += 1;
+        } else if r.status == 409 {
+            conflict_409 += 1;
+            let ack: proto::UpgradeBlobAck = r.json();
+            assert_eq!(ack.have, half as u64);
+        } else {
+            panic!("非预期状态码 {}: {}", r.status, r.body);
+        }
+    }
+    assert_eq!((ok_200, conflict_409), (1, 7));
+
+    // 从 half 续传后半段：完整校验通过并进入 Ready
+    let r = put_chunk(addr, &session, &payload, &payload[half..], half as u64).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let ack: proto::UpgradeBlobAck = r.json();
+    assert!(ack.complete);
+    let s: proto::UpgradeSession = get(addr, &format!("/v1/upgrade/sessions/{session}")).await.json();
+    assert_eq!(s.state, proto::UpgradeSessionState::Ready);
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crash_recover_wired_on_startup_and_second_rollback_rejected_409() {
+    use deploy_agent::upgrade_apply::{self, Applied, JournalLine};
+    use deploy_agent::upgrade_store as store;
+
+    let root = fake_stack_root("recover-rb", false);
+    let key = UpgradeKey::generate().unwrap();
+    upgrade_key::write_key(&root, &key, false).unwrap();
+
+    // 启动前先制造一个未完成的 applied（假装上次替换到一半崩溃）
+    let crashed = Applied::create(&root, 1, "u-crashed").unwrap();
+    crashed
+        .append(JournalLine {
+            op: upgrade_apply::op::BEGIN.into(),
+            kind: "upgrade".into(),
+            session: "u-crashed".into(),
+            services_running: false,
+            ..Default::default()
+        })
+        .unwrap();
+    let half_bytes = b"crashed-half-backend";
+    let half_sha = sha(half_bytes);
+    std::fs::create_dir_all(store::blobs_dir(&root)).unwrap();
+    std::fs::write(store::blobs_dir(&root).join(&half_sha), half_bytes).unwrap();
+    upgrade_apply::replace_file(&root, &crashed, "bin/aios-database.exe", &half_sha, true).unwrap();
+    assert_eq!(std::fs::read(root.join("bin/aios-database.exe")).unwrap(), half_bytes);
+
+    // 起代理：start_agent 必须自动接线调用 recover()，写日志/历史/通知并把文件回滚回 old-backend
+    let h = start_static(&root).await;
+    let addr = h.local_addr();
+    assert_eq!(std::fs::read(root.join("bin/aios-database.exe")).unwrap(), b"old-backend");
+
+    let logs: proto::LogsResponse = get(addr, "/v1/logs?source=agent&after=0").await.json();
+    assert!(logs.lines.iter().any(|l| l.text.contains("崩溃恢复")), "{:?}", logs.lines);
+    let notices: proto::NoticesResponse = get(addr, "/v1/notices?after=0").await.json();
+    assert!(notices.notices.iter().any(|n| n.title.contains("中断")), "{:?}", notices.notices);
+    let hist: proto::UpgradeHistory = get(addr, "/v1/upgrade/history").await.json();
+    assert_eq!(hist.items.len(), 1);
+    assert_eq!(hist.items[0].outcome, proto::UpgradeOutcome::RolledBack);
+
+    // 未完成任务恢复后没有有效已提交备份：此刻直接 rollback 必须回 409 nothing_to_rollback
+    let rb_empty = post_signed_job(addr, &key, r#"{"kind":"rollback","confirm":true,"args":{"upgrade":{}}}"#).await;
+    assert_eq!((rb_empty.status, rb_empty.error()), (409, proto::upgrade_error_code::NOTHING_TO_ROLLBACK.to_string()));
+
+    // 正常升级一次 -> Done + inventory.last 有值 + can_rollback == true
+    let new_bytes = b"new-backend-v2";
+    let body = manifest_json(&[("bin/aios-database.exe", new_bytes)], Some(("v2", "rc")));
+    let session = open_session(addr).await;
+    assert_eq!(submit_manifest(addr, &session, &key, &body).await.status, 200);
+    assert!(put_blob(addr, &session, new_bytes).await.status == 200);
+    let job_body = format!(r#"{{"kind":"upgrade","confirm":true,"args":{{"upgrade":{{"session":"{session}","wait_idle_secs":2}}}}}}"#);
+    let acc: proto::JobAccepted = post_signed_job(addr, &key, &job_body).await.json();
+    let done = wait_job_done(addr, acc.job_id, 30).await;
+    assert_eq!(done.job.exit_code, Some(0), "{}", done.job.message);
+    assert_eq!(std::fs::read(root.join("bin/aios-database.exe")).unwrap(), new_bytes);
+
+    let s_after: proto::UpgradeSession = get(addr, &format!("/v1/upgrade/sessions/{session}")).await.json();
+    assert_eq!(s_after.state, proto::UpgradeSessionState::Done);
+    let inv: proto::UpgradeInventory = get(addr, "/v1/upgrade/inventory").await.json();
+    assert!(inv.can_rollback);
+    assert!(inv.last.is_some());
+
+    // 第一次回滚：成功回到 old-backend，消费备份并写入 ROLLED_BACK 标记
+    let rb1 = post_signed_job(addr, &key, r#"{"kind":"rollback","confirm":true,"args":{"upgrade":{"wait_idle_secs":2}}}"#).await;
+    assert_eq!(rb1.status, 202, "{}", rb1.body);
+    let rb1_id = rb1.json::<proto::JobAccepted>().job_id;
+    let rb1_done = wait_job_done(addr, rb1_id, 30).await;
+    assert_eq!(rb1_done.job.exit_code, Some(0), "{}", rb1_done.job.message);
+    assert_eq!(std::fs::read(root.join("bin/aios-database.exe")).unwrap(), b"old-backend");
+
+    let inv2: proto::UpgradeInventory = get(addr, "/v1/upgrade/inventory").await.json();
+    assert!(!inv2.can_rollback, "唯一备份已被消费");
+
+    // 二次空回滚：必须被 check_upgrade_args 拦截返回 409 nothing_to_rollback
+    let rb2 = post_signed_job(addr, &key, r#"{"kind":"rollback","confirm":true,"args":{"upgrade":{}}}"#).await;
+    assert_eq!((rb2.status, rb2.error()), (409, proto::upgrade_error_code::NOTHING_TO_ROLLBACK.to_string()), "{}", rb2.body);
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_upgrade_in_wait_idle_and_mock_upgrade_fail_and_busy() {
+    let root = temp_root("cancel-mockfail");
+    write_installed_pkg(&root);
+    let key = UpgradeKey::generate().unwrap();
+    upgrade_key::write_key(&root, &key, false).unwrap();
+
+    // 先从 Stopped 起服务（队列为空，确保只有 mock_upgrade_busy_secs 控制忙碌）
+    let cfg = test_config(&root);
+    std::fs::create_dir_all(cfg.run_dir()).unwrap();
+    std::fs::write(cfg.toml_path(), "mock_upgrade_busy_secs = 15\n").unwrap();
+    let backend = MockBackend::new(MockOptions { start: FixtureName::Stopped, ..Default::default() });
+    let h = start_agent(cfg, Box::new(backend)).await.unwrap();
+    let addr = h.local_addr();
+    wait_ready(addr).await;
+
+    let up_r = raw_call(addr, "POST", "/v1/jobs", &[], Some(br#"{"kind":"up","args":{"no_init":true}}"#.to_vec())).await;
+    assert_eq!(up_r.status, 202, "{}", up_r.body);
+    let up_id = up_r.json::<proto::JobAccepted>().job_id;
+    let up_done = wait_job_done(addr, up_id, 20).await;
+    assert_eq!(up_done.job.exit_code, Some(0));
+
+    let new_bytes = b"mock-new-backend";
+    let body = manifest_json(&[("bin/aios-database.exe", new_bytes)], Some(("v2", "rc")));
+    let session = open_session(addr).await;
+    assert_eq!(submit_manifest(addr, &session, &key, &body).await.status, 200);
+    assert_eq!(put_blob(addr, &session, new_bytes).await.status, 200);
+
+    // 下升级任务，在 wait_idle 阶段发起 cancel（mock_upgrade_busy_secs = 15 使其停在 wait_idle）
+    let job_body = format!(r#"{{"kind":"upgrade","confirm":true,"args":{{"upgrade":{{"session":"{session}","wait_idle_secs":20}}}}}}"#);
+    let r = post_signed_job(addr, &key, &job_body).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let jid = r.json::<proto::JobAccepted>().job_id;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let cancel_r = raw_call(addr, "POST", &format!("/v1/jobs/{jid}/cancel"), &[], Some(b"{}".to_vec())).await;
+    assert_eq!(cancel_r.status, 202, "wait_idle 阶段应允许取消：{}", cancel_r.body);
+
+    let done = wait_job_done(addr, jid, 10).await;
+    assert_eq!(done.job.state, proto::JobState::Cancelled, "{:?}", done.job);
+    assert_eq!(std::fs::read(root.join("bin/aios-database.exe")).unwrap(), b"old-backend-bytes", "取消后文件不得被修改");
+    let s: proto::UpgradeSession = get(addr, &format!("/v1/upgrade/sessions/{session}")).await.json();
+    assert_eq!(s.state, proto::UpgradeSessionState::Ready, "取消后会话保持 ready 可重试");
+
+    // 取消已结束的任务 -> 501
+    let cancel_again = raw_call(addr, "POST", &format!("/v1/jobs/{jid}/cancel"), &[], Some(b"{}".to_vec())).await;
+    assert_eq!(cancel_again.status, 501);
+
+    // 动态修改 agent.toml 为 mock_upgrade_fail = "swap"（无需重启代理，下一个任务即生效）
+    std::fs::write(root.join("run/gui/agent.toml"), "mock_upgrade_fail = \"swap\"\nmock_upgrade_busy_secs = 0\n").unwrap();
+    let r2 = post_signed_job(addr, &key, &job_body).await;
+    assert_eq!(r2.status, 202, "{}", r2.body);
+    let jid2 = r2.json::<proto::JobAccepted>().job_id;
+    let done2 = wait_job_done(addr, jid2, 30).await;
+    let rep2 = done2.job.result.as_ref().and_then(|r| r.upgrade.as_ref()).expect("应有报告");
+    assert_eq!(rep2.outcome, proto::UpgradeOutcome::RolledBack, "{:?}", rep2);
+    assert_eq!(rep2.failed_step, proto::failed_step::SWAP);
+    assert_eq!(std::fs::read(root.join("bin/aios-database.exe")).unwrap(), b"old-backend-bytes", "swap 失败回滚旧版");
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+struct ChildGuard(Option<std::process::Child>);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upgrade_agent_trial_fail_and_live_takeover_self_update() {
+    // 1. 先测试新代理 --self-test 试跑失败保护（agent_trial）
+    let root_fail = temp_root("self-trial-fail");
+    write_installed_pkg(&root_fail);
+    let key = UpgradeKey::generate().unwrap();
+    upgrade_key::write_key(&root_fail, &key, false).unwrap();
+    let h = start(test_config(&root_fail)).await;
+    let addr = h.local_addr();
+
+    let bad_exe = b"not-a-valid-pe-binary";
+    let bad_sha = sha(bad_exe);
+    let bad_manifest = format!(
+        r#"{{"release":null,"components":[],"files":[],"release_json":null,"agent":{{"kind":"headless","version":"9.9.9","sha256":"{bad_sha}","bytes":{}}}}}"#,
+        bad_exe.len()
+    );
+    let sess_bad = open_session(addr).await;
+    assert_eq!(submit_manifest(addr, &sess_bad, &key, &bad_manifest).await.status, 200);
+    assert_eq!(put_blob(addr, &sess_bad, bad_exe).await.status, 200);
+    let j_bad = format!(r#"{{"kind":"upgrade_agent","confirm":true,"args":{{"upgrade":{{"session":"{sess_bad}"}}}}}}"#);
+    let r = post_signed_job(addr, &key, &j_bad).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let jid_bad = r.json::<proto::JobAccepted>().job_id;
+    let done_bad = wait_job_done(addr, jid_bad, 20).await;
+    let rep_bad = done_bad.job.result.as_ref().and_then(|r| r.upgrade.as_ref()).expect("应有失败报告");
+    assert_eq!(rep_bad.outcome, proto::UpgradeOutcome::Failed);
+    assert_eq!(rep_bad.failed_step, proto::failed_step::AGENT_TRIAL);
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root_fail);
+
+    // 2. 真进程自更新闭环：拉起复制出来的 deploy-agent-dev.exe，上传带不同 sha256 的有效 PE 副本，走完整 --self-test -> handover.json -> --takeover 交接
+    let dev_bin = PathBuf::from(env!("CARGO_BIN_EXE_deploy-agent-dev"));
+    let root = temp_root("self-live");
+    write_installed_pkg(&root);
+    let key2 = UpgradeKey::generate().unwrap();
+    upgrade_key::write_key(&root, &key2, false).unwrap();
+    let mut cfg2 = test_config(&root);
+    cfg2.headless = false; // deploy-agent-dev 的 agent_exe.kind 是 panel
+    let _ = cfg2;
+    let running_exe = root.join("bin").join("deploy-agent-live.exe");
+    std::fs::copy(&dev_bin, &running_exe).unwrap();
+
+    // 构造合法的 v2 PE（在末尾追加 8 字节 overlay 数据：保持 PE 可执行与 --self-test 有效，同时改变 sha256）
+    let mut v2_bytes = std::fs::read(&dev_bin).unwrap();
+    v2_bytes.extend_from_slice(b"TAKEOVER");
+    let v2_sha = sha(&v2_bytes);
+
+    let probe_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe_listener.local_addr().unwrap().port();
+    drop(probe_listener);
+    let live_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    let child = std::process::Command::new(&running_exe)
+        .args(["--mock", "--fixture", "running_healthy", "--root"])
+        .arg(&root)
+        .args(["--listen", &live_addr.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut _guard = ChildGuard(Some(child));
+
+    // 等真代理进程就绪
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(r) = tokio::time::timeout(Duration::from_secs(1), get(live_addr, "/v1/status")).await
+            && r.status == 200
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "deploy-agent-live.exe 未在 10 秒内就绪");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let inv: proto::UpgradeInventory = get(live_addr, "/v1/upgrade/inventory").await.json();
+    let my_kind = inv.agent_exe.unwrap().kind;
+    let manifest = format!(
+        r#"{{"release":null,"components":[],"files":[],"release_json":null,"agent":{{"kind":"{my_kind}","version":"{}","sha256":"{v2_sha}","bytes":{}}}}}"#,
+        deploy_agent::AGENT_VERSION,
+        v2_bytes.len()
+    );
+    let session = open_session(live_addr).await;
+    assert_eq!(submit_manifest(live_addr, &session, &key2, &manifest).await.status, 200);
+    // 分 4 MiB 块上传 v2_bytes
+    let chunk = 4 * 1024 * 1024;
+    let mut off = 0usize;
+    while off < v2_bytes.len() {
+        let end = (off + chunk).min(v2_bytes.len());
+        let ack: proto::UpgradeBlobAck = put_chunk(live_addr, &session, &v2_bytes, &v2_bytes[off..end], off as u64).await.json();
+        off = end;
+        assert_eq!(ack.have, off as u64);
+    }
+
+    let job_body = format!(r#"{{"kind":"upgrade_agent","confirm":true,"args":{{"upgrade":{{"session":"{session}"}}}}}}"#);
+    let r = post_signed_job(live_addr, &key2, &job_body).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let jid = r.json::<proto::JobAccepted>().job_id;
+
+    // 轮询直到新进程接管端口并把交接任务标为 Done
+    let ho_deadline = Instant::now() + Duration::from_secs(30);
+    let final_job = loop {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if let Ok(Ok(res)) = tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(live_addr)).await {
+            drop(res);
+            let jr = get(live_addr, &format!("/v1/jobs/{jid}")).await;
+            if jr.status == 200 {
+                let detail: proto::JobDetail = jr.json();
+                if !detail.job.state.is_active() {
+                    break detail;
+                }
+            }
+        }
+        assert!(Instant::now() < ho_deadline, "自更新 --takeover 30 秒内未完成");
+    };
+    assert_eq!(final_job.job.state, proto::JobState::Done, "{:?}", final_job.job);
+    assert_eq!(final_job.job.exit_code, Some(0));
+    assert_eq!(deploy_agent::upgrade_store::file_sha256(&running_exe).unwrap(), v2_sha, "磁盘上的 exe 必须已替换为 v2");
+    assert!(!deploy_agent::upgrade_http::handover_path(&root).exists(), "handover.json 应已清理");
+
+    // 通过旧端口清理接管后的新进程（按根路径通过 taskkill 或留给 Drop，但旧进程已退出，新进程持有同一实例锁；用 wmic/powershell 或 ping 确认新进程活着然后从 PID 杀掉）
+    drop(_guard);
+    // 确保新进程也退出再清理目录
+    #[cfg(windows)]
+    {
+        let pat = running_exe.display().to_string().replace('\'', "''");
+        let root_pat = root.display().to_string().replace('\'', "''");
+        let _ = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "Get-CimInstance Win32_Process | Where-Object {{ $_.ExecutablePath -ieq '{pat}' -or ($_.Name -ieq 'deploy-agent-live.exe' -and $_.CommandLine -like '*{root_pat}*') }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
+                ),
+            ])
+            .env_remove("PSModulePath")
+            .output();
+    }
+    for _ in 0..10 {
+        if std::fs::remove_dir_all(&root).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}

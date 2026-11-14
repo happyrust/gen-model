@@ -1,7 +1,7 @@
-//! 右侧抽屉（DASHBOARD-DESIGN 第 9 节、7.1）：配置工程、服务详情、后端任务。
+//! 右侧抽屉（DASHBOARD-DESIGN 第 9 节、7.1）：配置工程、服务详情、后端任务、生成模型、服务器、批量升级。
 //! `open_sheet_at` 的构建闭包可能被反复调用、内容不会自己刷新，所以抽屉里放一个观察面板的视图：
 //! 面板一通知，抽屉跟着重画（服务详情里的走势、检查结果都是活的）。
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -32,6 +32,9 @@ pub enum SheetKind {
     Generate,
     /// 服务器：添加、编辑、删除、测试连接（多服务器，R13）。
     Servers,
+    /// 批量升级与历史回滚（U4）。
+    #[cfg(feature = "remote")]
+    Upgrade,
 }
 
 pub struct SheetView {
@@ -59,6 +62,8 @@ impl Render for SheetView {
             SheetKind::Jobs => a.jobs_sheet(&t, weak, cx),
             SheetKind::Generate => a.generate_sheet(&t, weak, cx),
             SheetKind::Servers => a.servers_sheet(&t, weak, cx),
+            #[cfg(feature = "remote")]
+            SheetKind::Upgrade => a.upgrade_sheet(&t, weak, cx),
         }
     }
 }
@@ -159,7 +164,7 @@ impl DashApp {
                 .child(self.field(t, "version", "E3D 版本", None, div().w(px(220.)).child(Select::new(&self.form.version).disabled(locked)).into_any_element()))
                 .child(self.field(t, "mdb", "MDB", Some("缺省 ALL：全部"), Input::new(&self.form.mdb).disabled(locked).into_any_element()))
                 .into_any_element()
-        } else if self.st.doctor_running || self.st.doctor.is_none() {
+        } else if self.st.doctor_running {
             v_flex()
                 .w_full()
                 .gap_3()
@@ -169,8 +174,7 @@ impl DashApp {
                 .child(div().text_sm().child("检查中…"))
                 .child(div().text_xs().text_color(t.muted).child("第一次在这台机器上运行时，杀毒软件要先扫一遍程序，可能要几十秒。"))
                 .into_any_element()
-        } else {
-            let report = self.st.doctor.clone().unwrap_or_else(|| crate::model::DoctorReport { can_start: false, problems: Vec::new(), notes: Vec::new() });
+        } else if let Some(report) = self.st.doctor.clone() {
             let mut col = v_flex().w_full().gap_3();
             if report.can_start {
                 col = col.child(
@@ -202,6 +206,16 @@ impl DashApp {
                 v_flex().gap_1().children(report.notes.iter().map(|n| div().text_xs().text_color(t.muted).font_features(tnum()).child(format!("· {n}")))),
             ));
             col.into_any_element()
+        } else {
+            v_flex()
+                .w_full()
+                .gap_3()
+                .py_6()
+                .items_center()
+                .child(Icon::new(IconName::CircleX).size_6().text_color(t.bad_text))
+                .child(div().text_sm().child("检查未完成或被中止"))
+                .child(div().text_xs().text_color(t.muted).child("请查看通知或日志；点「返回修改」调整配置后再试。"))
+                .into_any_element()
         };
 
         let can_start = self.st.doctor.as_ref().is_some_and(|d| d.can_start) && !self.st.doctor_running;
@@ -229,7 +243,7 @@ impl DashApp {
             .gap_5()
             .pt_1()
             .child(stepper)
-            .child(div().flex_1().min_h_0().child(body))
+            .child(div().id("cfg-body").flex_1().min_h_0().overflow_y_scroll().pr_1().child(body))
             .child(div().pt_3().pb_4().border_t_1().border_color(t.line).child(footer))
             .into_any_element()
     }
@@ -242,8 +256,8 @@ impl DashApp {
         let reason = snap.as_ref().map(|s| s.reason_code.phrase()).unwrap_or_default();
         let pid = snap.as_ref().map(|s| s.pid).unwrap_or(0);
         let busy = self.st.job.is_some();
-        // 和服务行一样：stack 还没有公开的 -Service，真实模式下在跑的服务不能单独重启、停止
-        let single_ok = !self.driver.is_real();
+        // 统一由数据层驱动判定是否允许单服务停/重启
+        let single_ok = self.driver.can_stop_single_service();
         let w0 = weak.clone();
         let w1 = weak.clone();
         let w2 = weak.clone();
@@ -297,7 +311,7 @@ impl DashApp {
             v_flex()
                 .gap_1p5()
                 .child(state_body)
-                .child(div().text_xs().text_color(t.muted).child("stack 还不能单独停、单独重启在跑的服务：要停就用顶栏「全部停止…」，要重启就全部停止后再「一键启动」。"))
+                .child(div().text_xs().text_color(t.muted).child("当前模式不能单独停、单独重启在跑的服务：要停就用顶栏「全部停止…」，要重启就全部停止后再「一键启动」。"))
                 .into_any_element()
         } else {
             state_body
@@ -395,14 +409,24 @@ impl DashApp {
             });
 
         let urls = self.st.snapshot.as_ref().map(|s| s.urls.clone()).unwrap_or_default();
+        let setup_url = if urls.backend.trim().is_empty() {
+            String::new()
+        } else {
+            format!("{}/setup.html", urls.backend.trim_end_matches('/'))
+        };
         let links: Vec<(String, String)> = match svc {
             Svc::Frontend => vec![("打开前端网页".into(), urls.frontend.clone())],
-            Svc::Backend => vec![("打开后端设置页".into(), format!("{}setup.html", urls.backend)), ("打开运维面板".into(), urls.ops.clone())],
+            Svc::Backend => vec![("打开后端设置页".into(), setup_url), ("打开运维面板".into(), urls.ops.clone())],
             _ => Vec::new(),
-        };
+        }
+        .into_iter()
+        .filter(|(_, u)| !u.trim().is_empty())
+        .collect();
 
         v_flex()
-            .w_full()
+            .id("svc-sheet-body")
+            .size_full()
+            .overflow_y_scroll()
             .gap_5()
             .pb_6()
             .child(head)
@@ -436,11 +460,12 @@ impl DashApp {
         let up = self.st.backend_up();
         let jobs = self.st.backend_jobs.as_ref().filter(|_| up);
         let urls = self.st.snapshot.as_ref().map(|s| s.urls.clone()).unwrap_or_default();
+        let now_server = self.st.server_now();
         let Some(j) = jobs else {
             return v_flex().py_6().items_center().child(div().text_sm().text_color(t.muted).child("后端没在跑，没有任务可看。")).into_any_element();
         };
         let rows = v_flex().w_full().children(j.rows.iter().map(|r| {
-            let since = SystemTime::now().duration_since(r.since).map(format::duration).unwrap_or_default();
+            let since = now_server.duration_since(r.since).map(format::duration).unwrap_or_default();
             h_flex()
                 .h_10()
                 .gap_3()
@@ -464,16 +489,20 @@ impl DashApp {
                 .child(div().text_sm().text_color(t.bad_text).child(f.message.clone()))
         }));
         v_flex()
-            .w_full()
+            .id("jobs-sheet-body")
+            .size_full()
+            .overflow_y_scroll()
             .gap_5()
             .pb_6()
             .child(section(t, &format!("在跑 {} · 排队 {} · 积压 {}", j.running(), j.queued(), j.held), rows))
             .child(section(t, &format!("失败 {} · 近 24 小时", j.failures_24h.len()), failures))
-            .child(
-                Link::new("jobs-ops")
-                    .href(urls.ops.clone())
-                    .child(h_flex().gap_1().items_center().text_sm().child("打开运维面板（重试、暂停出队、看完整回执）").child(Icon::new(IconName::ExternalLink).size_3p5())),
-            )
+            .when(!urls.ops.trim().is_empty(), |this| {
+                this.child(
+                    Link::new("jobs-ops")
+                        .href(urls.ops.clone())
+                        .child(h_flex().gap_1().items_center().text_sm().child("打开运维面板（重试、暂停出队、看完整回执）").child(Icon::new(IconName::ExternalLink).size_3p5())),
+                )
+            })
             .into_any_element()
     }
 
@@ -488,6 +517,8 @@ impl DashApp {
             test: self.drawer.test.clone(),
             test_endpoint: self.drawer.test_endpoint.clone(),
             notes: self.store_notes.clone(),
+            editing_key_id: self.drawer_editing_key_id(),
+            auto_upgrade: self.drawer.auto_upgrade,
         };
         crate::ui::fleet::servers_drawer(t, &view, &self.server_form, self.hover_ui(), &on)
     }

@@ -25,11 +25,21 @@ pub struct MockOptions {
     pub ports: [u16; 4],
     /// 快照里显示的运行目录。
     pub root: String,
+    /// 模拟升级失败注入（`"down"` / `"swap"` / `"up"` / `"check"` / `"storage"`）。
+    pub upgrade_fail: Option<String>,
+    /// 模拟后端在启动后前 N 秒处于忙碌状态（`worker_idle_secs = 0`）。
+    pub upgrade_busy_secs: u32,
 }
 
 impl Default for MockOptions {
     fn default() -> Self {
-        Self { start: FixtureName::Unconfigured, ports: [5391, 5392, 5393, 5394], root: "D:\\<根>".into() }
+        Self {
+            start: FixtureName::Unconfigured,
+            ports: [5391, 5392, 5393, 5394],
+            root: "D:\\<根>".into(),
+            upgrade_fail: None,
+            upgrade_busy_secs: 0,
+        }
     }
 }
 
@@ -175,6 +185,9 @@ struct Sim {
     room_owed: u32,
     room_problems: Vec<String>,
     room_error: String,
+    upgrade_fail: Option<String>,
+    upgrade_busy_until: Option<Instant>,
+    injected_up_fail_once: bool,
 }
 
 const BOOT: [f64; 4] = [1.6, 3.2, 2.0, 1.4];
@@ -229,6 +242,9 @@ impl Sim {
             room_owed: 0,
             room_problems: Vec::new(),
             room_error: String::new(),
+            upgrade_fail: opts.upgrade_fail.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()),
+            upgrade_busy_until: (opts.upgrade_busy_secs > 0).then(|| now + Duration::from_secs(opts.upgrade_busy_secs as u64)),
+            injected_up_fail_once: false,
         }
     }
 
@@ -320,10 +336,23 @@ impl Sim {
         let now = Instant::now();
         let (kind, steps, payload) = match cmd {
             BackendCommand::Up => {
+                if self.upgrade_fail.as_deref() == Some("up") && !self.injected_up_fail_once {
+                    self.injected_up_fail_once = true;
+                    self.log(LogSourceName::Job, "up：模拟启动失败（mock_upgrade_fail = up）".into());
+                    self.send(BackendEvent::JobStarted { id, kind: JobKind::Up });
+                    self.send(BackendEvent::JobFinished { id, kind: JobKind::Up, exit_code: 4, message: "模拟启动失败（mock_upgrade_fail = up）".into() });
+                    return;
+                }
                 let steps: Vec<Step> = SvcName::ALL.iter().filter(|s| self.svcs[ix(**s)].state != SvcState::Ok).map(|&s| Step::Start(s)).collect();
                 (JobKind::Up, steps, Payload::None)
             }
             BackendCommand::Down { force } => {
+                if self.upgrade_fail.as_deref() == Some("down") {
+                    self.log(LogSourceName::Job, "down：模拟停服务失败（mock_upgrade_fail = down）".into());
+                    self.send(BackendEvent::JobStarted { id, kind: JobKind::Down });
+                    self.send(BackendEvent::JobFinished { id, kind: JobKind::Down, exit_code: 4, message: "模拟停服务失败（mock_upgrade_fail = down）".into() });
+                    return;
+                }
                 if !force && self.backend_busy() {
                     let reasons = self.busy_reasons();
                     self.log(LogSourceName::Job, format!("down：后端正在忙（{}），什么都没停；要停加 -Force", reasons.join("；")));
@@ -909,7 +938,7 @@ impl Sim {
             services.push(ServiceState {
                 svc,
                 enabled: true,
-                state: if self.configured { s.state } else { SvcState::Stopped },
+                state: s.state,
                 reason_code: s.reason,
                 reason,
                 checked,
@@ -923,16 +952,19 @@ impl Sim {
             });
         }
         let lifecycle = self.job.as_ref().filter(|j| j.kind.is_lifecycle());
+        let mock_busy = self.upgrade_busy_until.is_some_and(|u| Instant::now() < u);
+        let mock_check_fail = self.upgrade_fail.as_deref() == Some("check") && self.svcs[1].state == SvcState::Ok;
+        let mock_storage_fail = self.upgrade_fail.as_deref() == Some("storage");
         let backend = (self.svcs[1].state == SvcState::Ok).then(|| {
             let mut health = BackendHealth {
-                status: "ok".into(),
-                degraded_sections: Vec::new(),
+                status: if mock_check_fail { "degraded".into() } else { "ok".into() },
+                degraded_sections: if mock_check_fail { vec!["mock_upgrade_fail".into()] } else { Vec::new() },
                 mdb_closure_status: "ok".into(),
                 worker_alive: true,
-                worker_idle_secs: if self.queue.is_empty() { 4 } else { 0 },
+                worker_idle_secs: if !mock_busy && self.queue.is_empty() { 4 } else { 0 },
                 requests_total: Some(self.requests),
                 queue_paused: self.paused,
-                storage_caught_up: true,
+                storage_caught_up: !mock_storage_fail,
                 ..Default::default()
             };
             self.apply_room(&mut health);

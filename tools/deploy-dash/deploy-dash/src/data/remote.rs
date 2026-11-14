@@ -14,8 +14,9 @@
 //! - 令牌只进 `Authorization` 头：不进日志、不进事件文字，`Debug` 打成 `••••`。
 //! - `shutdown` 只停自己的线程：代理和服务都归服务器。
 //! - 主机写 IP 或计算机名（`http://` 前缀可有可无）；`https://` 这一版不认（加密连接是第二版的事），直接说明白。
-#![allow(dead_code)]
+#![cfg_attr(any(test, feature = "headless-agent"), allow(dead_code))]
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::os::windows::process::CommandExt;
@@ -76,10 +77,6 @@ pub struct Token(String);
 impl Token {
     pub fn new(text: impl Into<String>) -> Self {
         Self(text.into().trim().to_string())
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
     }
 
     fn bearer(&self) -> String {
@@ -200,18 +197,42 @@ impl AgentHandle {
         lock(&self.sh.summary).clone()
     }
 
+    /// 最近一次真正收到代理 HTTP 成功应答的 `(Instant, SystemTime)`（失连期间不变）。
+    pub fn last_contact(&self) -> Option<(Instant, SystemTime)> {
+        *lock(&self.sh.last_contact)
+    }
+
+    /// 重命名服务器时同步更新显示标签。
+    pub fn set_display_name(&self, name: &str) {
+        *lock(&self.sh.display_name) = name.to_string();
+    }
+
     pub fn focus(&self) -> Focus {
         self.sh.focus()
     }
 
-    /// 切到选中时马上补一份完整快照，日志从游标接着拉（落下太多就只补最后 800 行）。
+    /// 切到选中时马上补一份完整快照并唤醒状态线程立刻拉日志（落下太多就只补最后 800 行）。
     pub fn set_focus(&self, focus: Focus) {
         let was = self.sh.focus.swap(focus as u8, Ordering::Relaxed);
         if was != focus as u8 && focus == Focus::Selected {
             self.sh.refocused.store(true, Ordering::Relaxed);
+            if let Some(w) = &*lock(&self.sh.wake_tx) {
+                let _ = w.send(());
+            }
             if let Some(tx) = &self.tx {
                 let _ = tx.send(Msg::FullStatus);
             }
+        }
+    }
+
+    /// 问一次 `/v1/config` 拿 `[project]` 默认预填值（阻塞，放到后台任务里调）。
+    pub fn config_summary(&self) -> Result<proto::ConfigSummary, String> {
+        match self.link.fetch::<proto::ConfigSummary>(proto::paths::CONFIG, SHORT) {
+            Ok(c) => Ok(c),
+            Err(Reply::Refused(r)) => Err(if r.message.is_empty() { format!("代理回 {}", r.text()) } else { r.message }),
+            Err(Reply::Denied) => Err(format!("{} 拒绝了令牌", self.link.name)),
+            Err(Reply::Down(why)) => Err(format!("连不上 {}：{why}", self.link.name)),
+            Err(Reply::Ok(_)) => Err("/v1/config 的应答认不出来".into()),
         }
     }
 
@@ -252,30 +273,24 @@ fn query_escape(s: &str) -> String {
 pub struct AgentClient {
     link: Arc<Link>,
     shared: Arc<Shared>,
-    sources: Vec<LogSourceName>,
     backoff: Backoff,
-    label: &'static str,
     cmd_tx: Option<mpsc::Sender<Msg>>,
     cmd_rx: Option<mpsc::Receiver<Msg>>,
-    wake_tx: Option<mpsc::Sender<()>>,
     threads: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl AgentClient {
     pub fn new(opts: AgentClientOptions) -> Self {
-        // `StackDriver::source_label` 要 `&'static str`：每台服务器建一次，漏这一小段字符串
-        let label: &'static str = Box::leak(format!("经代理 · {}", opts.name).into_boxed_str());
+        let display_name = opts.name.clone();
         let link = Link { name: opts.name, host: opts.host, port: opts.port, token: opts.token, client: client_id() };
         let (cmd_tx, cmd_rx) = mpsc::channel();
+        let shared = Arc::new(Shared::new(display_name, opts.log_sources));
         Self {
             link: Arc::new(link),
-            shared: Arc::new(Shared::default()),
-            sources: opts.log_sources,
+            shared,
             backoff: opts.backoff,
-            label,
             cmd_tx: Some(cmd_tx),
             cmd_rx: Some(cmd_rx),
-            wake_tx: None,
             threads: Vec::new(),
         }
     }
@@ -284,6 +299,7 @@ impl AgentClient {
         AgentHandle { sh: self.shared.clone(), tx: self.cmd_tx.clone(), link: self.link.clone() }
     }
 
+    #[cfg(test)]
     pub fn state(&self) -> ConnState {
         lock(&self.shared.state).clone()
     }
@@ -294,15 +310,15 @@ impl StackDriver for AgentClient {
         let Some(cmd_rx) = self.cmd_rx.take() else { return };
         let out = Out { ui: events, link: self.link.clone(), sh: self.shared.clone() };
         let (wake_tx, wake_rx) = mpsc::channel();
-        let poller = Poller::new(out.clone(), wake_rx, self.sources.clone(), self.backoff);
+        *lock(&self.shared.wake_tx) = Some(wake_tx.clone());
+        let poller = Poller::new(out.clone(), wake_rx, self.backoff);
         if let Ok(t) = std::thread::Builder::new().name("agent-status".into()).spawn(move || poller.run()) {
             self.threads.push(t);
         }
-        let commander = Commander { out, wake: wake_tx.clone(), next_local: LOCAL_JOB_BASE };
+        let commander = Commander { out, wake: wake_tx, next_local: LOCAL_JOB_BASE };
         if let Ok(t) = std::thread::Builder::new().name("agent-command".into()).spawn(move || commander.run(cmd_rx)) {
             self.threads.push(t);
         }
-        self.wake_tx = Some(wake_tx);
     }
 
     fn send(&self, cmd: Command) {
@@ -318,7 +334,9 @@ impl StackDriver for AgentClient {
         if let Some(tx) = self.cmd_tx.take() {
             let _ = tx.send(Msg::Quit);
         }
-        self.wake_tx = None;
+        if let Some(w) = lock(&self.shared.wake_tx).take() {
+            let _ = w.send(());
+        }
         let until = Instant::now() + Duration::from_millis(500);
         for t in self.threads.drain(..) {
             while !t.is_finished() && Instant::now() < until {
@@ -330,13 +348,17 @@ impl StackDriver for AgentClient {
         }
     }
 
-    fn source_label(&self) -> &'static str {
-        self.label
+    fn source_label(&self) -> Cow<'static, str> {
+        Cow::Owned(format!("经代理 · {}", lock(&self.shared.display_name)))
     }
 
     /// 代理 `/v1/info` 说是模拟数据才算假；还没问到时当真（先藏起只有模拟才有的菜单项）。
     fn is_real(&self) -> bool {
         self.shared.mode.load(Ordering::Relaxed) != MODE_MOCK
+    }
+
+    fn can_stop_single_service(&self) -> bool {
+        self.shared.can_stop_single.load(Ordering::Relaxed)
     }
 }
 
@@ -345,6 +367,9 @@ impl Drop for AgentClient {
         self.shared.stop.store(true, Ordering::Relaxed);
         if let Some(tx) = self.cmd_tx.take() {
             let _ = tx.send(Msg::Quit);
+        }
+        if let Some(w) = lock(&self.shared.wake_tx).take() {
+            let _ = w.send(());
         }
     }
 }
@@ -516,14 +541,13 @@ struct Refusal {
     /// `ErrorBody::error`（如 `busy`）；对方不是代理的错误体时是空串。
     code: String,
     message: String,
-    busy_job_id: Option<u64>,
 }
 
 impl Refusal {
     fn of(r: &http::Resp) -> Self {
         match proto::decode::<proto::ErrorBody>(&r.body) {
-            Ok(e) => Self { status: r.status, code: e.error, message: e.message, busy_job_id: e.busy_job_id },
-            Err(_) => Self { status: r.status, code: String::new(), message: r.body.trim().chars().take(200).collect(), busy_job_id: None },
+            Ok(e) => Self { status: r.status, code: e.error, message: e.message },
+            Err(_) => Self { status: r.status, code: String::new(), message: r.body.trim().chars().take(200).collect() },
         }
     }
 
@@ -653,13 +677,24 @@ impl JobTracker {
     }
 }
 
+#[derive(Default)]
+struct LogCursors {
+    instance: String,
+    cursors: HashMap<LogSourceName, u64>,
+}
+
 struct Shared {
     stop: AtomicBool,
     mode: AtomicU8,
+    can_stop_single: AtomicBool,
     focus: AtomicU8,
     /// 刚从后台切回选中：日志游标落下太多时只补最后 800 行。
     refocused: AtomicBool,
+    display_name: Mutex<String>,
+    sources: Vec<LogSourceName>,
+    wake_tx: Mutex<Option<mpsc::Sender<()>>>,
     state: Mutex<ConnState>,
+    last_contact: Mutex<Option<(Instant, SystemTime)>>,
     retry_at: Mutex<Option<Instant>>,
     agent: Mutex<Option<AgentProbe>>,
     summary: Mutex<Option<proto::StatusSummary>>,
@@ -667,22 +702,37 @@ struct Shared {
     /// 最近一份完整快照（304 时重发；命令线程看服务在不在跑）。
     last: Mutex<Option<proto::StatusSnapshot>>,
     dbnums_until: Mutex<Option<Instant>>,
+    log_cursors: Mutex<LogCursors>,
+    log_pull_lock: Mutex<()>,
 }
 
 impl Default for Shared {
     fn default() -> Self {
+        Self::new(String::new(), Vec::new())
+    }
+}
+
+impl Shared {
+    fn new(display_name: String, sources: Vec<LogSourceName>) -> Self {
         Self {
             stop: AtomicBool::new(false),
             mode: AtomicU8::new(MODE_UNKNOWN),
+            can_stop_single: AtomicBool::new(true),
             focus: AtomicU8::new(Focus::Selected as u8),
             refocused: AtomicBool::new(false),
+            display_name: Mutex::new(display_name),
+            sources,
+            wake_tx: Mutex::new(None),
             state: Mutex::new(ConnState::Connecting),
+            last_contact: Mutex::new(None),
             retry_at: Mutex::new(None),
             agent: Mutex::new(None),
             summary: Mutex::new(None),
             jobs: Mutex::new(JobTracker::default()),
             last: Mutex::new(None),
             dbnums_until: Mutex::new(None),
+            log_cursors: Mutex::new(LogCursors::default()),
+            log_pull_lock: Mutex::new(()),
         }
     }
 }
@@ -793,6 +843,10 @@ impl Out {
                 None => DoctorReport { can_start: code == 0, problems: Vec::new(), notes: vec![message.clone()].into_iter().filter(|m| !m.is_empty()).collect() },
             };
             self.send(UiEvent::Doctor(report));
+        } else if kind == JobKind::Configure
+            && let Some(d) = res.and_then(|r| r.doctor.as_ref())
+        {
+            self.send(UiEvent::Doctor(doctor_of(d)));
         }
         if let Some(rows) = res.and_then(|r| r.preview.as_ref()) {
             self.send(UiEvent::UpdatePreview(rows.iter().map(|r| (r.dbnum, r.changes)).collect()));
@@ -843,6 +897,59 @@ impl Out {
         self.send(UiEvent::Dbnums(list.dbnums.iter().map(dbnum_of).collect()));
         Some(list.seq)
     }
+
+    /// 按快照里每个来源的最新行号补日志；第一次选中、或者从后台切回来落下太多时只要最后 800 行
+    /// （从哪一行起按 `fleet_state::backfill_after`，全项目一份）。`Poller` 与 `Commander::full_status` 共用。
+    fn pull_logs(&self, snap: &proto::StatusSnapshot) {
+        let _guard = lock(&self.sh.log_pull_lock);
+        let jump = self.sh.refocused.swap(false, Ordering::Relaxed);
+        let sources = self.sh.sources.clone();
+        for src in sources {
+            let Some(source) = log_source_of(src) else { continue };
+            let head = snap.log_heads.get(src.as_str()).copied().unwrap_or(0);
+            let cursor = {
+                let mut lc = lock(&self.sh.log_cursors);
+                if lc.instance != snap.instance {
+                    lc.instance = snap.instance.clone();
+                    lc.cursors.clear();
+                }
+                lc.cursors.get(&src).copied()
+            };
+            let tail = crate::fleet_state::backfill_after(head, 1);
+            let mut after = match cursor {
+                Some(c) if head > c && jump => c.max(tail),
+                Some(c) if head > c => c,
+                Some(_) => continue,
+                None if head == 0 => {
+                    lock(&self.sh.log_cursors).cursors.insert(src, 0);
+                    continue;
+                }
+                None => tail,
+            };
+            for _ in 0..LOG_ROUNDS {
+                let path = format!("{}?source={}&after={after}&max={}&wait=0", proto::paths::LOGS, src.as_str(), proto::LOGS_MAX_DEFAULT);
+                let Ok(resp) = self.link.fetch::<proto::LogsResponse>(&path, SHORT) else { break };
+                if resp.instance != snap.instance {
+                    break;
+                }
+                let mut lines = Vec::with_capacity(resp.lines.len() + 1);
+                if resp.reset && cursor.is_some() && resp.dropped > 0 {
+                    let time = resp.lines.first().map(|l| l.t.clone()).unwrap_or_default();
+                    let text = format!("（代理那边这个来源的缓冲转过一圈了：中间少了 {} 行）", resp.dropped);
+                    lines.push(LogLine { time: time.into(), source, level: LogLevel::Warn, text: text.into() });
+                }
+                lines.extend(resp.lines.iter().map(|l| log_of(src, source, l)));
+                if !lines.is_empty() {
+                    self.send(UiEvent::LogLines(lines));
+                }
+                lock(&self.sh.log_cursors).cursors.insert(src, resp.next);
+                if !resp.more || resp.next <= after {
+                    break;
+                }
+                after = resp.next;
+            }
+        }
+    }
 }
 
 // ───────────────────────── 状态线程 ─────────────────────────
@@ -850,7 +957,6 @@ impl Out {
 struct Poller {
     out: Out,
     wake: mpsc::Receiver<()>,
-    sources: Vec<LogSourceName>,
     backoff: Backoff,
     /// 连续失败次数（不论哪种）。
     fails: u32,
@@ -861,17 +967,15 @@ struct Poller {
     ever_connected: bool,
     instance: String,
     seq: Option<u64>,
-    cursors: HashMap<LogSourceName, u64>,
     notice_at: Option<u64>,
     dbnums_seq: Option<u64>,
 }
 
 impl Poller {
-    fn new(out: Out, wake: mpsc::Receiver<()>, sources: Vec<LogSourceName>, backoff: Backoff) -> Self {
+    fn new(out: Out, wake: mpsc::Receiver<()>, backoff: Backoff) -> Self {
         Self {
             out,
             wake,
-            sources,
             backoff,
             fails: 0,
             denied: 0,
@@ -880,7 +984,6 @@ impl Poller {
             ever_connected: false,
             instance: String::new(),
             seq: None,
-            cursors: HashMap::new(),
             notice_at: None,
             dbnums_seq: None,
         }
@@ -923,6 +1026,8 @@ impl Poller {
         if self.greeted.is_none() {
             let probe = greet(&self.out.link)?;
             self.out.sh.mode.store(if probe.info.mock { MODE_MOCK } else { MODE_REAL }, Ordering::Relaxed);
+            let single_ok = probe.info.caps.is_empty() || probe.info.caps.iter().any(|c| c == "jobs.stop_single");
+            self.out.sh.can_stop_single.store(single_ok, Ordering::Relaxed);
             *lock(&self.out.sh.agent) = Some(probe.clone());
             self.greeted = Some(probe);
         }
@@ -977,6 +1082,7 @@ impl Poller {
         self.denied = 0;
         self.not_ready_since = None;
         *lock(&self.out.sh.retry_at) = None;
+        *lock(&self.out.sh.last_contact) = Some((Instant::now(), SystemTime::now()));
         let (agent_version, mock, rtt_ms) = self.greeted.as_ref().map(|g| (g.info.agent_version.clone(), g.info.mock, g.rtt_ms)).unwrap_or_default();
         let was = self.out.sh.set_state(ConnState::Connected { agent_version: agent_version.clone(), mock, rtt_ms });
         if matches!(was, ConnState::Connected { .. }) {
@@ -1044,7 +1150,11 @@ impl Poller {
             tracing::info!(target: "app", "{} 的代理重启过：日志、提示从头接", self.name());
         }
         self.instance = instance.to_string();
-        self.cursors.clear();
+        {
+            let mut lc = lock(&self.out.sh.log_cursors);
+            lc.instance = self.instance.clone();
+            lc.cursors.clear();
+        }
         self.notice_at = None;
         self.dbnums_seq = None;
     }
@@ -1054,7 +1164,7 @@ impl Poller {
         self.seq = Some(snap.seq);
         self.out.snapshot(&snap);
         self.track_jobs(snap.job.as_ref());
-        self.pull_logs(&snap);
+        self.out.pull_logs(&snap);
         self.pull_notices(snap.notice_seq);
         self.pull_dbnums(snap.dbnums_seq);
     }
@@ -1067,11 +1177,11 @@ impl Poller {
         *lock(&self.out.sh.summary) = Some(s);
     }
 
-    /// 304：代理确认这段时间没变。重发上一份，界面不至于把数据当成过时的；顺带看看有没有错过结束的任务。
+    /// 304：代理确认这段时间没变。仅刷新快照确认时间，不再把旧指标/旧队列长度重复压入 `Series` 伪造当前采样。
     fn unchanged(&mut self) {
         let last = lock(&self.out.sh.last).clone();
         if let Some(snap) = last {
-            self.out.snapshot(&snap);
+            self.out.send(UiEvent::Snapshot(Box::new(snapshot_of(&snap))));
             self.track_jobs(snap.job.as_ref());
         }
     }
@@ -1088,50 +1198,6 @@ impl Poller {
             let active = job.is_some_and(|j| j.id == id && j.state.is_active());
             if !active {
                 self.out.settle(id, kind);
-            }
-        }
-    }
-
-    /// 按快照里每个来源的最新行号补日志；第一次选中、或者从后台切回来落下太多时只要最后 800 行
-    /// （从哪一行起按 `fleet_state::backfill_after`，全项目一份）。日志拿不到不算断开，下一份快照再补。
-    fn pull_logs(&mut self, snap: &proto::StatusSnapshot) {
-        let jump = self.out.sh.refocused.swap(false, Ordering::Relaxed);
-        for src in self.sources.clone() {
-            let Some(source) = log_source_of(src) else { continue };
-            let head = snap.log_heads.get(src.as_str()).copied().unwrap_or(0);
-            let cursor = self.cursors.get(&src).copied();
-            let tail = crate::fleet_state::backfill_after(head, 1);
-            let mut after = match cursor {
-                Some(c) if head > c && jump => c.max(tail),
-                Some(c) if head > c => c,
-                Some(_) => continue,
-                None if head == 0 => {
-                    self.cursors.insert(src, 0);
-                    continue;
-                }
-                None => tail,
-            };
-            for _ in 0..LOG_ROUNDS {
-                let path = format!("{}?source={}&after={after}&max={}&wait=0", proto::paths::LOGS, src.as_str(), proto::LOGS_MAX_DEFAULT);
-                let Ok(resp) = self.out.link.fetch::<proto::LogsResponse>(&path, SHORT) else { break };
-                if resp.instance != self.instance {
-                    break;
-                }
-                let mut lines = Vec::with_capacity(resp.lines.len() + 1);
-                if resp.reset && cursor.is_some() && resp.dropped > 0 {
-                    let time = resp.lines.first().map(|l| l.t.clone()).unwrap_or_default();
-                    let text = format!("（代理那边这个来源的缓冲转过一圈了：中间少了 {} 行）", resp.dropped);
-                    lines.push(LogLine { time: time.into(), source, level: LogLevel::Warn, text: text.into() });
-                }
-                lines.extend(resp.lines.iter().map(|l| log_of(src, source, l)));
-                if !lines.is_empty() {
-                    self.out.send(UiEvent::LogLines(lines));
-                }
-                self.cursors.insert(src, resp.next);
-                if !resp.more || resp.next <= after {
-                    break;
-                }
-                after = resp.next;
             }
         }
     }
@@ -1239,12 +1305,13 @@ impl Commander {
         }
     }
 
-    /// 切到选中时补一份完整快照（不等状态线程那个可能还挂着的摘要长轮询）。
+    /// 切到选中时补一份完整快照并立刻刷新日志（不等状态线程那个可能还挂着的摘要长轮询）。
     fn full_status(&mut self) {
         if let Ok(snap) = self.out.link.fetch::<proto::StatusSnapshot>(proto::paths::STATUS, SHORT)
             && snap.schema == proto::SCHEMA
         {
             self.out.snapshot(&snap);
+            self.out.pull_logs(&snap);
         }
     }
 
@@ -1281,9 +1348,12 @@ impl Commander {
         }
     }
 
-    /// 任务没开始：弹提示（同 stack.rs）。「保存配置」例外：配置抽屉等的是这个任务的结束，照 stack.rs 合成一对开始 / 结束。
+    /// 任务没开始：弹提示（同 stack.rs）。「保存配置」「自检」例外：配置抽屉等的是它们的结束，照 stack.rs 合成一对开始 / 结束（确保复位 `doctor_running`）。
     fn not_started(&mut self, kind: JobKind, notice: NoticeKind, title: String, message: String) {
-        if kind == JobKind::Configure {
+        if matches!(kind, JobKind::Configure | JobKind::Doctor) {
+            if kind == JobKind::Doctor {
+                self.out.notice(notice, title, message.clone());
+            }
             let id = self.next_local;
             self.next_local += 1;
             self.out.send(UiEvent::JobStarted { id, kind });
@@ -1441,6 +1511,7 @@ fn snapshot_of(s: &proto::StatusSnapshot) -> StackSnapshot {
             mdb: p.mdb.clone(),
             e3d_version: p.e3d_version.clone(),
         }),
+        project_defaults: None,
         urls: Urls { frontend: s.urls.frontend.clone(), backend: s.urls.backend.clone(), ops: s.urls.ops.clone() },
         lock: LockInfo { held: s.lock.held, command: s.lock.command.clone(), pid: s.lock.pid, since: s.lock.since.clone() },
         backend: s.backend.as_ref().map(|b| BackendHealth {
@@ -2542,7 +2613,7 @@ mod tests {
         let notices: proto::NoticesResponse = proto::decode(fx::NOTICES).unwrap();
         assert_eq!(notices.notices.iter().map(|n| notice_kind_of(n.kind)).collect::<Vec<_>>(), [NoticeKind::Warning, NoticeKind::Success]);
 
-        // 任务结果：down 退出码 6 → JobFinished + DownBusy；configure 收尾（自检由界面再发）；preview 带预览；被拒的 stop 不出事件
+        // 任务结果：down 退出码 6 → JobFinished + DownBusy；configure 带 doctor 时一并推 UiEvent::Doctor；preview 带预览；被拒的 stop 不出事件
         let (tx, rx) = async_channel::bounded(100);
         let link = Link { name: "夹具".into(), host: "127.0.0.1".into(), port: 1, token: Token::new(TEST_TOKEN), client: client_id() };
         let out = Out { ui: tx, link: Arc::new(link), sh: Arc::new(Shared::default()) };
@@ -2564,13 +2635,14 @@ mod tests {
                 _ => "other".into(),
             });
         }
-        assert_eq!(tags, ["start 17", "finish 17 6", "busy 1", "start 20", "finish 20 4", "start 19", "preview 2", "finish 19 0"]);
+        assert_eq!(tags, ["start 17", "finish 17 6", "busy 1", "start 20", "doctor", "finish 20 4", "start 19", "preview 2", "finish 19 0"]);
 
         let debug: proto::DebugResponse = proto::decode(fx::DEBUG_RESPONSE).unwrap();
         let seed = seed_of(debug.history_seed.as_ref().expect("夹具带历史"));
         assert!(seed.states.iter().any(|s| !s.is_empty()));
         let busy = Refusal::of(&http::Resp { status: 409, body: fx::ERROR_BUSY.to_string() });
-        assert_eq!((busy.code.as_str(), busy.busy_job_id), (proto::error_code::BUSY, Some(17)));
+        assert_eq!((busy.status, busy.code.as_str()), (409, proto::error_code::BUSY));
+        assert!(!busy.message.is_empty(), "错误体里的说明带出来了");
         let dbnums: proto::DbnumList = proto::decode(fx::DBNUMS).unwrap();
         assert!(dbnums.dbnums.iter().map(dbnum_of).any(|r| r.dbnum > 0));
         let accepted: proto::JobAccepted = proto::decode(fx::JOB_ACCEPTED).unwrap();

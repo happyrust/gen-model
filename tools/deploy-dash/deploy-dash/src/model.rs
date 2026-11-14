@@ -68,6 +68,7 @@ pub enum ReasonCode {
     NotRunning,
     HealthFailed,
     PortTaken,
+    #[cfg_attr(not(feature = "remote"), allow(dead_code))]
     Unreadable,
     WaitingStorageVersion,
 }
@@ -125,7 +126,9 @@ pub struct Urls {
 pub struct LockInfo {
     pub held: bool,
     pub command: String,
+    #[cfg_attr(not(feature = "remote"), allow(dead_code))]
     pub pid: u32,
+    #[cfg_attr(not(feature = "remote"), allow(dead_code))]
     pub since: String,
 }
 
@@ -216,6 +219,7 @@ pub struct Guard {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "remote"), allow(dead_code))]
 pub struct DriftItem {
     pub key: String,
     pub want: String,
@@ -232,10 +236,12 @@ pub struct StackSnapshot {
     pub name: String,
     pub root: String,
     pub project: Option<ProjectInfo>,
+    pub project_defaults: Option<ProjectInfo>,
     pub urls: Urls,
     pub lock: LockInfo,
     pub backend: Option<BackendHealth>,
     pub backend_config_generated: bool,
+    #[cfg_attr(not(feature = "remote"), allow(dead_code))]
     pub drift: Vec<DriftItem>,
     pub guard: Guard,
     pub backend_exe_note: String,
@@ -311,6 +317,7 @@ pub struct BackendJobs {
     pub rows: Vec<QueueRow>,
     pub held: u32,
     pub failures_24h: Vec<FailureRow>,
+    #[cfg_attr(not(feature = "remote"), allow(dead_code))]
     pub upgrade: Option<(u32, u32)>,
 }
 
@@ -375,10 +382,13 @@ pub enum JobKind {
     Configure,
     Update,
     /// 自动升级（设计 4.6）：把会话里传好的文件换上去。
+    #[cfg_attr(not(feature = "remote"), allow(dead_code))]
     Upgrade,
     /// 回到上一版。
+    #[cfg_attr(not(feature = "remote"), allow(dead_code))]
     Rollback,
     /// 换代理自己的 exe。
+    #[cfg_attr(not(feature = "remote"), allow(dead_code))]
     UpgradeAgent,
     /// 重新初始化房间参照模型。
     RebuildRooms,
@@ -406,11 +416,6 @@ impl JobKind {
     /// 起停类任务：期间顶栏显示进度。
     pub fn is_lifecycle(self) -> bool {
         matches!(self, JobKind::Up | JobKind::Down | JobKind::Start(_) | JobKind::Stop(_) | JobKind::Restart(_))
-    }
-
-    /// 升级类任务（要升级密钥的签名，同一时刻只许一件会改程序的事在做）。
-    pub fn is_upgrade(self) -> bool {
-        matches!(self, JobKind::Upgrade | JobKind::Rollback | JobKind::UpgradeAgent)
     }
 
     pub fn is_stopping(self) -> bool {

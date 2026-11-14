@@ -89,18 +89,38 @@ fn is_device_name(seg: &str) -> bool {
         || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit() && stem.as_bytes()[3] != b'0')
 }
 
-/// 整份清单的路径把关。返回第一处不合格（设计 5.1：整份拒绝）。
-pub fn check_manifest_paths(files: &[proto::UpgradeFile]) -> Result<(), String> {
+/// 校验会话号：非空、<= 64 字符、只允许 `[A-Za-z0-9_-]`，拦截 `..`、`\`、`/`、`:`。
+pub fn valid_session_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// 校验 SHA-256：64 位小写十六进制。
+pub fn valid_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// 整份清单的路径与哈希把关（含 `files`、`release_json.sha256`、`agent.sha256`）。返回第一处不合格（设计 5.1：整份拒绝）。
+pub fn check_manifest_paths(manifest: &proto::UpgradeManifest) -> Result<(), String> {
     let mut seen: HashMap<String, &str> = HashMap::new();
-    for f in files {
+    for f in &manifest.files {
         check_rel_path(&f.path).map_err(|e| format!("{}：{e}", f.path))?;
         let lower = f.path.to_ascii_lowercase();
         if let Some(prev) = seen.insert(lower, &f.path) {
             return Err(format!("{} 和 {prev} 不分大小写时相同", f.path));
         }
-        if f.sha256.len() != 64 || !f.sha256.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) {
+        if !valid_sha256(&f.sha256) {
             return Err(format!("{}：sha256 要是 64 位小写十六进制", f.path));
         }
+    }
+    if let Some(rj) = &manifest.release_json
+        && !valid_sha256(&rj.sha256)
+    {
+        return Err("release_json.sha256 要是 64 位小写十六进制".into());
+    }
+    if let Some(a) = &manifest.agent
+        && !valid_sha256(&a.sha256)
+    {
+        return Err("agent.sha256 要是 64 位小写十六进制".into());
     }
     Ok(())
 }
@@ -309,8 +329,11 @@ pub fn sessions_dir(root: &Path) -> PathBuf {
     upgrade_dir(root).join("sessions")
 }
 
-pub fn session_dir(root: &Path, id: &str) -> PathBuf {
-    sessions_dir(root).join(id)
+pub fn session_dir(root: &Path, id: &str) -> Result<PathBuf, String> {
+    if !valid_session_id(id) {
+        return Err(format!("会话号不合法（只允许 1–64 个 [A-Za-z0-9_-]）：{id}"));
+    }
+    Ok(sessions_dir(root).join(id))
 }
 
 /// 已装清单（`<根>\release.json` 的 `files`）。读不懂就是 `None`（= 不是发布包装出来的部署）。
@@ -465,14 +488,18 @@ pub struct SessionState {
 
 impl SessionState {
     pub fn load(root: &Path, id: &str) -> Option<SessionState> {
-        let text = std::fs::read_to_string(session_dir(root, id).join("state.json")).ok()?;
+        let dir = session_dir(root, id).ok()?;
+        let text = std::fs::read_to_string(dir.join("state.json")).ok()?;
         serde_json::from_str(&text).ok()
     }
 
     pub fn save(&self, root: &Path) -> std::io::Result<()> {
-        let dir = session_dir(root, &self.id);
+        let dir = session_dir(root, &self.id).map_err(std::io::Error::other)?;
         std::fs::create_dir_all(&dir)?;
-        std::fs::write(dir.join("state.json"), serde_json::to_string_pretty(self)?)?;
+        let tmp = dir.join("state.json.tmp");
+        let text = serde_json::to_string_pretty(self)?;
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, dir.join("state.json"))?;
         Ok(())
     }
 
@@ -521,6 +548,9 @@ impl SessionState {
 /// 把一块内容写到 `.part`，返回收到的总字节数。
 pub fn append_blob(root: &Path, sha: &str, offset: u64, chunk: &[u8]) -> std::io::Result<u64> {
     use std::io::{Seek, SeekFrom, Write};
+    if !valid_sha256(sha) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "sha256 不合法"));
+    }
     let dir = blobs_dir(root);
     std::fs::create_dir_all(&dir)?;
     let part = dir.join(format!("{sha}.part"));
@@ -537,11 +567,17 @@ pub fn append_blob(root: &Path, sha: &str, offset: u64, chunk: &[u8]) -> std::io
 
 /// `.part` 的当前大小。
 pub fn blob_part_len(root: &Path, sha: &str) -> u64 {
+    if !valid_sha256(sha) {
+        return 0;
+    }
     std::fs::metadata(blobs_dir(root).join(format!("{sha}.part"))).map(|m| m.len()).unwrap_or(0)
 }
 
 /// 收齐后核对 sha256；对了就改名就位，不对就删掉 `.part`。
 pub fn finish_blob(root: &Path, sha: &str, expect_bytes: u64) -> Result<bool, String> {
+    if !valid_sha256(sha) {
+        return Err("sha256 不合法".into());
+    }
     let dir = blobs_dir(root);
     let part = dir.join(format!("{sha}.part"));
     let done = dir.join(sha);
@@ -567,7 +603,91 @@ pub fn finish_blob(root: &Path, sha: &str, expect_bytes: u64) -> Result<bool, St
 
 /// 内容库里的字节数（已收齐的）。
 pub fn blob_len(root: &Path, sha: &str) -> Option<u64> {
+    if !valid_sha256(sha) {
+        return None;
+    }
     std::fs::metadata(blobs_dir(root).join(sha)).ok().map(|m| m.len())
+}
+
+/// 升级目录 7 天保留时间（设计 5.8）。
+pub const RETENTION: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+
+/// 清理超过保留期（7 天）的已结束会话及未被未结束会话引用的内容库文件。
+/// 返回（删掉的会话数, 删掉的内容库文件数）。
+pub fn gc(root: &Path, retention: std::time::Duration) -> (usize, usize) {
+    let mut removed_sessions = 0usize;
+    let mut removed_blobs = 0usize;
+    let mut live_shas = std::collections::HashSet::new();
+
+    if let Ok(rd) = std::fs::read_dir(sessions_dir(root)) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let id = entry.file_name().to_string_lossy().to_string();
+            if !valid_session_id(&id) {
+                continue;
+            }
+            let state_path = path.join("state.json");
+            let age_exceeded = std::fs::metadata(&state_path)
+                .or_else(|_| std::fs::metadata(&path))
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|d| d >= retention);
+            match SessionState::load(root, &id) {
+                Some(s) => {
+                    let ended = matches!(
+                        s.state,
+                        proto::UpgradeSessionState::Done
+                            | proto::UpgradeSessionState::Failed
+                            | proto::UpgradeSessionState::Superseded
+                            | proto::UpgradeSessionState::Expired
+                    );
+                    if (ended || age_exceeded) && age_exceeded {
+                        if std::fs::remove_dir_all(&path).is_ok() {
+                            removed_sessions += 1;
+                        }
+                    } else {
+                        for sha in s.wanted().into_keys() {
+                            live_shas.insert(sha);
+                        }
+                    }
+                }
+                None => {
+                    if age_exceeded && std::fs::remove_dir_all(&path).is_ok() {
+                        removed_sessions += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(rd) = std::fs::read_dir(blobs_dir(root)) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let sha = name.strip_suffix(".part").unwrap_or(&name);
+            if live_shas.contains(sha) {
+                continue;
+            }
+            let old = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|d| d >= retention);
+            if old && std::fs::remove_file(&path).is_ok() {
+                removed_blobs += 1;
+            }
+        }
+    }
+
+    (removed_sessions, removed_blobs)
 }
 
 /// 磁盘剩余空间（根所在的那个盘）。
@@ -654,11 +774,92 @@ mod tests {
 
     #[test]
     fn manifest_rejects_duplicates_and_bad_sha() {
-        assert!(check_manifest_paths(&[f("a/b", &hex('a'))]).is_ok());
-        let dup = check_manifest_paths(&[f("Bin/X", &hex('a')), f("bin/x", &hex('b'))]).unwrap_err();
+        let m_ok = proto::UpgradeManifest { files: vec![f("a/b", &hex('a'))], ..Default::default() };
+        assert!(check_manifest_paths(&m_ok).is_ok());
+        let m_dup = proto::UpgradeManifest { files: vec![f("Bin/X", &hex('a')), f("bin/x", &hex('b'))], ..Default::default() };
+        let dup = check_manifest_paths(&m_dup).unwrap_err();
         assert!(dup.contains("不分大小写"), "{dup}");
-        let bad = check_manifest_paths(&[f("a", "ABC")]).unwrap_err();
+        let m_bad = proto::UpgradeManifest { files: vec![f("a", "ABC")], ..Default::default() };
+        let bad = check_manifest_paths(&m_bad).unwrap_err();
         assert!(bad.contains("64 位"), "{bad}");
+
+        let m_bad_rj = proto::UpgradeManifest {
+            files: vec![],
+            release_json: Some(proto::UpgradeReleaseJson { bytes: 10, sha256: "../evil".into() }),
+            ..Default::default()
+        };
+        assert!(check_manifest_paths(&m_bad_rj).unwrap_err().contains("release_json"));
+
+        let m_bad_agent = proto::UpgradeManifest {
+            files: vec![],
+            agent: Some(proto::UpgradeAgentExe { kind: "headless".into(), version: "0.1.0".into(), sha256: "BAD".into(), bytes: 10 }),
+            ..Default::default()
+        };
+        assert!(check_manifest_paths(&m_bad_agent).unwrap_err().contains("agent"));
+    }
+
+    #[test]
+    fn session_id_and_sha256_reject_traversal() {
+        assert!(valid_session_id("u20261113-031200-a1b2"));
+        assert!(!valid_session_id(""));
+        assert!(!valid_session_id(&"a".repeat(65)));
+        for bad in ["..", "../x", "a/b", "a\\b", "C:x", "a.b"] {
+            assert!(!valid_session_id(bad), "{bad:?} 应被拒绝");
+            assert!(session_dir(Path::new("D:\\r"), bad).is_err());
+        }
+        assert!(valid_sha256(&hex('f')));
+        assert!(!valid_sha256(&"A".repeat(64)));
+        assert!(!valid_sha256("../evil"));
+    }
+
+    #[test]
+    fn gc_removes_expired_ended_sessions_and_unreferenced_blobs() {
+        let dir = std::env::temp_dir().join(format!("upgrade-gc-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(blobs_dir(&dir)).unwrap();
+
+        let live_sha = hex('1');
+        let dead_sha = hex('2');
+        let part_sha = hex('3');
+        std::fs::write(blobs_dir(&dir).join(&live_sha), b"live").unwrap();
+        std::fs::write(blobs_dir(&dir).join(&dead_sha), b"dead").unwrap();
+        std::fs::write(blobs_dir(&dir).join(format!("{part_sha}.part")), b"part").unwrap();
+
+        // 8 天前的时间戳
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 24 * 3600);
+        for p in [
+            blobs_dir(&dir).join(&live_sha),
+            blobs_dir(&dir).join(&dead_sha),
+            blobs_dir(&dir).join(format!("{part_sha}.part")),
+        ] {
+            std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_modified(old_time).unwrap();
+        }
+
+        let live_sess = SessionState {
+            id: "u-live".into(),
+            state: proto::UpgradeSessionState::Open,
+            manifest: Some(proto::UpgradeManifest { files: vec![f("a", &live_sha)], ..Default::default() }),
+            ..Default::default()
+        };
+        live_sess.save(&dir).unwrap();
+
+        let dead_sess = SessionState {
+            id: "u-dead".into(),
+            state: proto::UpgradeSessionState::Done,
+            ..Default::default()
+        };
+        dead_sess.save(&dir).unwrap();
+        let dead_state = session_dir(&dir, "u-dead").unwrap().join("state.json");
+        std::fs::OpenOptions::new().write(true).open(&dead_state).unwrap().set_modified(old_time).unwrap();
+
+        let (rs, rb) = gc(&dir, RETENTION);
+        assert_eq!((rs, rb), (1, 2));
+        assert!(blobs_dir(&dir).join(&live_sha).exists(), "仍被活跃会话引用的 blob 保留");
+        assert!(!blobs_dir(&dir).join(&dead_sha).exists());
+        assert!(!blobs_dir(&dir).join(format!("{part_sha}.part")).exists());
+        assert!(SessionState::load(&dir, "u-live").is_some());
+        assert!(SessionState::load(&dir, "u-dead").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

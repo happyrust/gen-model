@@ -144,9 +144,25 @@ fn tmp_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// 定位 `SystemRoot\System32` 下的系统工具，避免依赖 PATH 劫持。
+fn sys32(exe: &str) -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("C:\\Windows"))
+        .join("System32")
+        .join(exe)
+}
+
 /// 当前账户的 SID（`whoami /user /fo csv /nh` 的第二列），拿不到就是 None。
 pub fn current_user_sid() -> Option<String> {
-    let out = Command::new("whoami").args(["/user", "/fo", "csv", "/nh"]).output().ok()?;
+    let mut cmd = Command::new(sys32("whoami.exe"));
+    cmd.args(["/user", "/fo", "csv", "/nh"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -174,19 +190,58 @@ pub fn protect_file(path: &Path) -> anyhow::Result<String> {
             })
         })
         .ok_or_else(|| anyhow::anyhow!("认不出当前账户"))?;
-    let out = Command::new("icacls").args(icacls_args(path, &account)).output()?;
+    let mut cmd = Command::new(sys32("icacls.exe"));
+    cmd.args(icacls_args(path, &account));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output()?;
     if !out.status.success() {
         anyhow::bail!("icacls 退出码 {:?}：{}", out.status.code(), decode_console(&out.stdout).trim());
     }
     Ok(format!("ACL 只给当前账户（{account}）"))
 }
 
-/// 控制台程序的输出：先当 UTF-8，不是就按系统代码页的常见情形（GBK）粗略保留可读部分。
+/// 控制台程序的输出：先当 UTF-8，不是就按系统代码页（CP936 / GBK 与 ACP）解码。
 pub fn decode_console(bytes: &[u8]) -> String {
-    match std::str::from_utf8(bytes) {
-        Ok(s) => s.to_string(),
-        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
     }
+    #[cfg(windows)]
+    {
+        if let Some(s) = decode_codepage(bytes, 936).or_else(|| decode_codepage(bytes, 0)) {
+            return s;
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(windows)]
+fn decode_codepage(bytes: &[u8], code_page: u32) -> Option<String> {
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    let Ok(len) = i32::try_from(bytes.len()) else { return None };
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MultiByteToWideChar(code_page: u32, flags: u32, mb: *const u8, cb_mb: i32, wc: *mut u16, cch_wc: i32) -> i32;
+    }
+    const MB_ERR_INVALID_CHARS: u32 = 0x0000_0008;
+    let flags = if code_page == 936 { MB_ERR_INVALID_CHARS } else { 0 };
+    // SAFETY: 仅按 bytes 长度只读转换为 UTF-16。
+    let needed = unsafe { MultiByteToWideChar(code_page, flags, bytes.as_ptr(), len, std::ptr::null_mut(), 0) };
+    if needed <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; needed as usize];
+    let written = unsafe { MultiByteToWideChar(code_page, flags, bytes.as_ptr(), len, wide.as_mut_ptr(), needed) };
+    if written <= 0 {
+        return None;
+    }
+    wide.truncate(written as usize);
+    Some(String::from_utf16_lossy(&wide))
 }
 
 #[cfg(test)]
@@ -265,5 +320,13 @@ mod tests {
         assert_eq!(text, "True 1", "ACL 应当不继承、只有一条：{text}；{}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(read(&path).unwrap(), t);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn decode_console_handles_utf8_and_cp936() {
+        assert_eq!(decode_console("正常UTF8".as_bytes()), "正常UTF8");
+        // GBK/CP936 "测试" = B2 E2 CA D4
+        assert_eq!(decode_console(&[0xB2, 0xE2, 0xCA, 0xD4]), "测试");
     }
 }

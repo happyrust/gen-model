@@ -162,30 +162,36 @@ pub fn netsh_command_line_scoped(port: u16, program: &Path, remote: &RemoteIp) -
     format!("netsh {}", args.join(" "))
 }
 
+/// 删旧同名规则的命令行（重建前清旧同名规则）。
+pub fn netsh_delete_rule_line() -> String {
+    format!("netsh advfirewall firewall delete rule name=\"{RULE_NAME}\"")
+}
+
 /// 查规则用的那一行（验收时看「只有代理端口」）。
 pub fn netsh_show_rule_line() -> String {
     format!("netsh advfirewall firewall show rule name=\"{RULE_NAME}\"")
 }
 
-/// 提权跑 netsh 的 PowerShell 脚本：UAC 被拒（1223）或 netsh 失败时以非 0 退出。对方地址只放本网段。
+/// 提权跑 netsh 的 PowerShell 脚本：先删旧同名规则再新建；UAC 被拒（1223）或 netsh 失败时以非 0 退出。对方地址只放本网段。
 pub fn elevated_netsh_script(port: u16, program: &Path) -> String {
     elevated_netsh_script_scoped(port, program, &RemoteIp::default())
 }
 
 /// 同上，对方地址由 `remote` 定。
 pub fn elevated_netsh_script_scoped(port: u16, program: &Path, remote: &RemoteIp) -> String {
-    let line = netsh_command_line_scoped(port, program, remote);
-    let arg_list = line.trim_start_matches("netsh ").to_string();
+    let add_line = netsh_command_line_scoped(port, program, remote);
+    let del_line = netsh_delete_rule_line();
+    let cmd_args = format!("/c {del_line} >nul 2>&1 & {add_line}");
     format!(
         "$ErrorActionPreference = 'Stop'\r\n\
          try {{\r\n\
-         \x20   $p = Start-Process -FilePath 'netsh.exe' -ArgumentList {} -Verb RunAs -Wait -PassThru -WindowStyle Hidden\r\n\
+         \x20   $p = Start-Process -FilePath 'cmd.exe' -ArgumentList {} -Verb RunAs -Wait -PassThru -WindowStyle Hidden\r\n\
          \x20   exit $p.ExitCode\r\n\
          }} catch {{\r\n\
          \x20   Write-Output $_.Exception.Message\r\n\
          \x20   exit 1223\r\n\
          }}\r\n",
-        ps_quote(&arg_list)
+        ps_quote(&cmd_args)
     )
 }
 
@@ -198,6 +204,7 @@ pub fn execute_open_firewall(port: u16, program: &Path) -> Outcome {
 pub fn execute_open_firewall_scoped(port: u16, program: &Path, remote: &RemoteIp) -> Outcome {
     let script = elevated_netsh_script_scoped(port, program, remote);
     let out = windows_powershell_command(&script).output();
+    let manual_cmd = format!("{}\r\n{}", netsh_delete_rule_line(), netsh_command_line_scoped(port, program, remote));
     match out {
         Ok(o) if o.status.success() => Outcome::Done(format!(
             "已放行 TCP {port} 入站（Domain、Private，对方地址 {remote}），程序 {}。核对：{}",
@@ -205,10 +212,10 @@ pub fn execute_open_firewall_scoped(port: u16, program: &Path, remote: &RemoteIp
             netsh_show_rule_line()
         )),
         Ok(o) => Outcome::Manual {
-            reason: format!("没做成（退出码 {:?}：{}）。请在「以管理员身份运行」的命令行窗口里跑下面这一行", o.status.code(), token::decode_console(&o.stdout).trim()),
-            command: netsh_command_line_scoped(port, program, remote),
+            reason: format!("没做成（退出码 {:?}：{}）。请在「以管理员身份运行」的命令行窗口里跑下面这几行", o.status.code(), token::decode_console(&o.stdout).trim()),
+            command: manual_cmd,
         },
-        Err(e) => Outcome::Manual { reason: format!("起不了 PowerShell：{e}"), command: netsh_command_line_scoped(port, program, remote) },
+        Err(e) => Outcome::Manual { reason: format!("起不了 PowerShell：{e}"), command: manual_cmd },
     }
 }
 
@@ -234,9 +241,49 @@ pub fn autostart_script(exe: &Path, args: &[String], workdir: &Path) -> String {
     )
 }
 
-/// 删掉登录自启。
+/// 降级方案：当前用户无权建计划任务时，在用户「启动」目录创建快捷方式。
+pub fn startup_shortcut_script(exe: &Path, args: &[String], workdir: &Path) -> String {
+    let arg_line = args.iter().map(|a| win_quote(a)).collect::<Vec<_>>().join(" ");
+    format!(
+        "$ErrorActionPreference = 'Stop'\r\n\
+         $startup = [Environment]::GetFolderPath('Startup')\r\n\
+         $lnk = Join-Path $startup {lnk_name}\r\n\
+         $ws = New-Object -ComObject WScript.Shell\r\n\
+         $sc = $ws.CreateShortcut($lnk)\r\n\
+         $sc.TargetPath = {exe}\r\n\
+         $sc.Arguments = {args}\r\n\
+         $sc.WorkingDirectory = {dir}\r\n\
+         $sc.Description = {desc}\r\n\
+         $sc.WindowStyle = 7\r\n\
+         $sc.Save()\r\n\
+         Write-Output \"已创建启动目录快捷方式：$lnk\"\r\n",
+        lnk_name = ps_quote(&format!("{TASK_NAME}.lnk")),
+        exe = ps_quote(&exe.display().to_string()),
+        args = ps_quote(&arg_line),
+        dir = ps_quote(&workdir.display().to_string()),
+        desc = ps_quote("部署面板的 stack 代理：当前账户登录时在后台起（不提权）"),
+    )
+}
+
+/// 删掉登录自启（同时清理计划任务和启动目录快捷方式）。
 pub fn uninstall_autostart_script() -> String {
-    format!("$ErrorActionPreference = 'Stop'\r\nUnregister-ScheduledTask -TaskName {} -Confirm:$false\r\nWrite-Output '已删掉登录自启'\r\n", ps_quote(TASK_NAME))
+    format!(
+        "$ErrorActionPreference = 'Stop'\r\n\
+         $removed = $false\r\n\
+         try {{\r\n\
+         \x20   Unregister-ScheduledTask -TaskName {name} -Confirm:$false -ErrorAction Stop\r\n\
+         \x20   $removed = $true\r\n\
+         }} catch {{}}\r\n\
+         $lnk = Join-Path ([Environment]::GetFolderPath('Startup')) {lnk}\r\n\
+         if (Test-Path -LiteralPath $lnk) {{\r\n\
+         \x20   Remove-Item -LiteralPath $lnk -Force\r\n\
+         \x20   $removed = $true\r\n\
+         }}\r\n\
+         if (-not $removed) {{ throw '没有找到计划任务或启动目录快捷方式' }}\r\n\
+         Write-Output '已删掉登录自启'\r\n",
+        name = ps_quote(TASK_NAME),
+        lnk = ps_quote(&format!("{TASK_NAME}.lnk")),
+    )
 }
 
 /// 代理登录自启时的命令行参数：`--agent --root <根> [--listen <地址>]`（给 deploy-dash.exe 用）。
@@ -279,7 +326,8 @@ pub fn wants_apply(apply: bool, dry_run: bool) -> Result<bool, String> {
 pub fn open_firewall_preview(port: u16, program: &Path, remote: &RemoteIp) -> String {
     let scope = if remote.is_local_subnet() { format!("本网段（{remote}）") } else { format!(" {remote}") };
     format!(
-        "（只打印，没执行）要在「以管理员身份运行」的窗口里跑的是：\n{}\n\n对方地址只放{scope}；要换网段用 --remote-ip <网段>。\n{APPLY_HINT}（会弹 UAC）。",
+        "（只打印，没执行）要在「以管理员身份运行」的窗口里跑的是：\n{}\n{}\n\n对方地址只放{scope}；要换网段用 --remote-ip <网段>。\n{APPLY_HINT}（会弹 UAC）。",
+        netsh_delete_rule_line(),
         netsh_command_line_scoped(port, program, remote)
     )
 }
@@ -287,7 +335,7 @@ pub fn open_firewall_preview(port: u16, program: &Path, remote: &RemoteIp) -> St
 /// `install-autostart` 只打印时的全文。
 pub fn install_autostart_preview(cfg: &AgentConfig, program: &Path, listen_explicit: bool) -> String {
     format!(
-        "（只打印，没执行）要在普通（不提权）的 Windows PowerShell 窗口里、用平时起停服务的那个账户跑的是：\n{}\n\n{APPLY_HINT}。",
+        "（只打印，没执行）要在普通（不提权）的 Windows PowerShell 窗口里、用平时起停服务的那个账户跑的是：\n{}\n\n{APPLY_HINT}（无权建计划任务时将自动降级写入用户启动目录快捷方式）。",
         autostart_script(program, &agent_args(cfg, listen_explicit), &cfg.root).trim_end()
     )
 }
@@ -302,13 +350,30 @@ pub fn open_firewall(port: u16, program: &Path, remote: &RemoteIp, apply: bool) 
     print_or_apply(apply, || open_firewall_preview(port, program, remote), || execute_open_firewall_scoped(port, program, remote))
 }
 
-/// `install-autostart` 子命令：缺省打印，`apply` 时执行（不提权）。退出码同上。
+/// `install-autostart` 子命令：缺省打印，`apply` 时执行（不提权，无权时降级启动目录快捷方式）。退出码同上。
 pub fn install_autostart(cfg: &AgentConfig, program: &Path, listen_explicit: bool, apply: bool) -> i32 {
     print_or_apply(
         apply,
         || install_autostart_preview(cfg, program, listen_explicit),
-        || execute_powershell(&autostart_script(program, &agent_args(cfg, listen_explicit), &cfg.root)),
+        || execute_install_autostart(cfg, program, listen_explicit),
     )
+}
+
+pub fn execute_install_autostart(cfg: &AgentConfig, program: &Path, listen_explicit: bool) -> Outcome {
+    let args = agent_args(cfg, listen_explicit);
+    match execute_powershell(&autostart_script(program, &args, &cfg.root)) {
+        Outcome::Done(msg) => Outcome::Done(msg),
+        Outcome::Manual { reason, command } => {
+            let shortcut = startup_shortcut_script(program, &args, &cfg.root);
+            match execute_powershell(&shortcut) {
+                Outcome::Done(s_msg) => Outcome::Done(format!("计划任务创建受限（{reason}），已降级：{s_msg}")),
+                Outcome::Manual { reason: s_reason, .. } => Outcome::Manual {
+                    reason: format!("{reason}；启动目录快捷方式降级也失败：{s_reason}"),
+                    command,
+                },
+            }
+        }
+    }
 }
 
 /// `uninstall-autostart` 子命令：缺省打印，`apply` 时执行。退出码同上。
@@ -424,9 +489,21 @@ mod tests {
     fn elevation_script_quotes_for_powershell() {
         let s = elevated_netsh_script(8600, Path::new("D:\\it's\\deploy-dash.exe"));
         assert!(s.contains("-Verb RunAs"));
+        assert!(s.contains("delete rule name=\"AIOS 部署代理\""), "重建前先删旧规则：{s}");
         assert!(s.contains("program=\"D:\\it''s\\deploy-dash.exe\""), "{s}");
         assert!(s.contains("remoteip=localsubnet"), "{s}");
         assert!(s.contains("exit 1223"));
+    }
+
+    #[test]
+    fn startup_shortcut_script_quotes_paths_and_sets_minimized() {
+        let cfg = AgentConfig::new("D:\\<根> 1");
+        let args = agent_args(&cfg, false);
+        let s = startup_shortcut_script(Path::new("D:\\it's\\deploy-dash.exe"), &args, &cfg.root);
+        assert!(s.contains("GetFolderPath('Startup')"), "{s}");
+        assert!(s.contains("AIOS 部署代理.lnk"), "{s}");
+        assert!(s.contains("$sc.TargetPath = 'D:\\it''s\\deploy-dash.exe'"), "{s}");
+        assert!(s.contains("$sc.WindowStyle = 7"), "{s}");
     }
 
     #[test]
@@ -476,7 +553,7 @@ mod tests {
         let cfg = AgentConfig::new("D:\\<根>");
         let auto = install_autostart_preview(&cfg, &exe, false);
         assert!(auto.contains("Register-ScheduledTask -TaskName 'AIOS 部署代理'") && auto.contains("-RunLevel Limited"), "{auto}");
-        assert!(auto.ends_with(&format!("{APPLY_HINT}。")), "{auto}");
+        assert!(auto.contains(APPLY_HINT), "{auto}");
         let un = uninstall_autostart_preview();
         assert!(un.contains("Unregister-ScheduledTask -TaskName 'AIOS 部署代理'") && un.contains(APPLY_HINT), "{un}");
     }

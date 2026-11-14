@@ -587,3 +587,92 @@ jobs:
           # 7 天足够取件；30 天会在 Free plan 的 10 GB 账户额度里长期占着 25 MB/轮，
           # 而这份额度与 cargo 缓存共用（见上面 Restore cargo cache 的注释）。
           retention-days: 7
+
+  # deploy-dash 部署面板与 stack 脚本门禁（不拉私有 vendor 仓，独立于主仓 nightly 构建）：
+  #   1. Node.js 校验 web/build 源码与内嵌 dashboard.html 一致性，以及 web-walk.js 语法；
+  #   2. Rust stable 校验 tools/deploy-dash 工作空间（proto / agent / dash / headless-agent）编译与全部单测；
+  #      工作目录落在 gen-model 之外（${{ github.workspace }}）并覆写 RUSTFLAGS / CARGO_TARGET_DIR，
+  #      避免受根 .cargo/config.toml 中 nightly 专属 `-Z threads=8` 影响；
+  #   3. 运行 scripts/stack/tests/Run-StackTests.ps1（含 __lib 导出契约与打包回归测试）。
+  deploy-dash-checks:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      RUST_TOOLCHAIN: stable
+      RUSTFLAGS: -C link-arg=/DEBUG:NONE
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target-deploy-dash
+    defaults:
+      run:
+        working-directory: ${{ github.workspace }}
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: gen-model
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify embedded web dashboard and JS syntax
+        shell: pwsh
+        working-directory: gen-model
+        run: |
+          node --check tools/deploy-dash/tests/web-walk.js
+          if ($LASTEXITCODE -ne 0) { throw "web-walk.js syntax check failed ($LASTEXITCODE)" }
+          node tools/deploy-dash/web/build/build.js --check
+          if ($LASTEXITCODE -ne 0) { throw "dashboard.html consistency check failed ($LASTEXITCODE)" }
+          node tools/deploy-dash/tests/web-unit.js
+          if ($LASTEXITCODE -ne 0) { throw "web panel unit checks failed ($LASTEXITCODE)" }
+
+      - name: Install Rust stable
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
+          rustup default $env:RUST_TOOLCHAIN
+          rustc --version
+          cargo --version
+
+      - name: Restore deploy-dash cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\.cargo\registry
+            ~\.cargo\git
+            target-deploy-dash
+          key: cargo-deploy-dash-${{ hashFiles('gen-model/tools/deploy-dash/Cargo.lock') }}
+          restore-keys: |
+            cargo-deploy-dash-
+
+      - name: Check deploy-dash workspace (all targets and headless-agent)
+        shell: pwsh
+        run: |
+          cargo check --locked --manifest-path gen-model\tools\deploy-dash\Cargo.toml --workspace --all-targets
+          if ($LASTEXITCODE -ne 0) { throw "deploy-dash cargo check --workspace failed ($LASTEXITCODE)" }
+          cargo check --locked --manifest-path gen-model\tools\deploy-dash\Cargo.toml -p deploy-dash --bin deploy-dash-agent --features headless-agent
+          if ($LASTEXITCODE -ne 0) { throw "deploy-dash-agent cargo check failed ($LASTEXITCODE)" }
+
+      - name: Test deploy-dash workspace
+        shell: pwsh
+        run: |
+          cargo test --locked --manifest-path gen-model\tools\deploy-dash\Cargo.toml --workspace
+          if ($LASTEXITCODE -ne 0) { throw "deploy-dash cargo test failed ($LASTEXITCODE)" }
+
+      - name: Run stack tests and PowerShell syntax checks
+        shell: pwsh
+        working-directory: gen-model
+        run: |
+          $psFiles = @(Get-ChildItem -LiteralPath 'tools\deploy-dash\tests' -Recurse -Filter '*.ps1' -File)
+          foreach ($f in $psFiles) {
+            $tokens = $null; $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errors)
+            if (@($errors).Count -gt 0) {
+              $msg = ($errors | ForEach-Object { "line $($_.Extent.StartLineNumber): $($_.Message)" }) -join '; '
+              throw "PowerShell syntax error in $($f.FullName): $msg"
+            }
+          }
+          pwsh -NoProfile -File scripts\stack\tests\Run-StackTests.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Run-StackTests.ps1 (pwsh) failed ($LASTEXITCODE)" }
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\stack\tests\Run-StackTests.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Run-StackTests.ps1 (powershell 5.1) failed ($LASTEXITCODE)" }

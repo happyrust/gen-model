@@ -75,6 +75,7 @@ pub enum NoticeKind {
 
 pub enum UiEvent {
     Snapshot(Box<StackSnapshot>),
+    #[cfg_attr(not(feature = "remote"), allow(dead_code))]
     SnapshotFailed { reason: String },
     Metrics(Box<MetricSample>),
     BackendJobs(Box<BackendJobs>),

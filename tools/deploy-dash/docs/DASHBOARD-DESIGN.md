@@ -1,10 +1,12 @@
 # 部署监控面板设计（gpui-kit）
 
+> **落地状态**：已完成设计并迁入主仓 `tools/deploy-dash/`（桌面面板 `tools/deploy-dash/deploy-dash/`、代理与内置 Web 控制台 `tools/deploy-dash/deploy-agent/`、协议 `tools/deploy-dash/deploy-dash-proto/`）。
+
 - 作者：dash（部署监控面板）；2026-11-12 15:40 第一版
-- 设计方法：`ref\dashboard-design-skill\`（GitHub `abdiraimov-otabek/dashboard-design-skill`，提交 `463b8fdf62c640180ec1ba731f3616c2319bf68c`，2026-11-09，MIT 许可，版本 2.1.0）。照它的七步做（第 3–16 节标了步号），对照表在第 13 节。
-- 视觉规范：gpui-kit 自带的规范性设计指南 `spike\ref\gpui-kit\skills\gpui-kit-design-guides\references\design-guides.md`。skill 自己说「项目自己的设计体系优先于 skill 的默认风格」，所以**信息怎么组织听 skill，长什么样听 gpui-kit 指南**（第 1 节）。
-- 依据：`spike\deploy-ui\src\`、`DESIGN-REVIEW.md`（15:13 版）第 2.4/2.6/4.2/4.4/5 节、`output\nsh-wizard-20261112\REVIEW.md` 第 4.1/4.4 节和 A4/B3/B10/B14、gen-model 的 `scripts\stack\stack.ps1`（0.4.0）、`scripts\stack\*.example.toml`、`package\stack.default.toml`、`web\setup.html`、`src\web_service\{mod.rs,handlers.rs}`、原始计划 `2026-11-12-nsh.md`。都是只读查看，没有运行任何会改状态的命令。
-- 本文是正式实现（DESIGN-REVIEW 4.2 乙路）的界面设计起点；面板原型 `spike\deploy-dash\` 按本文实现。
+- 设计方法：`dashboard-design-skill`（GitHub `abdiraimov-otabek/dashboard-design-skill`，提交 `463b8fdf62c640180ec1ba731f3616c2319bf68c`，2026-11-09，MIT 许可，版本 2.1.0）。照它的七步做（第 3–16 节标了步号），对照表在第 13 节。
+- 视觉规范：gpui-kit 自带的规范性设计指南（上游 `gpui-kit/skills/gpui-kit-design-guides/references/design-guides.md`）。skill 自己说「项目自己的设计体系优先于 skill 的默认风格」，所以**信息怎么组织听 skill，长什么样听 gpui-kit 指南**（第 1 节）。
+- 依据：早期界面原型（由 `deploy-ui` 演化而来）、`DESIGN-REVIEW.md`（15:13 版）第 2.4/2.6/4.2/4.4/5 节、gen-model 的 `scripts\stack\stack.ps1`（0.4.0）、`scripts\stack\*.example.toml`、`package\stack.default.toml`、`web\setup.html`、`src\web_service\{mod.rs,handlers.rs}`。都是只读查看，没有运行任何会改状态的命令。
+- 本文是正式实现（DESIGN-REVIEW 4.2 乙路）的界面设计起点；正式面板实现位于 `tools/deploy-dash/deploy-dash/`。
 
 ---
 
@@ -474,7 +476,7 @@ F  | 运行目录 D:\AIOS · stack 0.4.0 · 面板 0.1.0 · 后端 0.1.44（子�
 
 ## 12. 组件对照表（区块 → gpui-kit 组件）
 
-模块路径相对 `spike\ref\gpui-kit\crates\component\src\`（gpui-kit main `b003decb`）。每一个都在源码里确认过存在；导入前缀 `gpui_kit::component::`。
+模块路径相对上游 `gpui-kit/crates/component/src/`（gpui-kit main `b003decb`）。每一个都在源码里确认过存在；导入前缀 `gpui_kit::component::`。
 
 | 区块 / 用途 | 组件 | 模块路径 |
 |---|---|---|
@@ -682,7 +684,7 @@ pub enum Command {
 
 ## 15. 代码怎么拆
 
-原型 `spike\deploy-dash\src\` 就按正式实现的边界拆，不再堆成一个 55 KB 的 `app.rs`：
+面板代码 `tools/deploy-dash/deploy-dash/src/` 按正式实现的边界拆，不再堆成一个 55 KB 的 `app.rs`：
 
 ```
 main.rs             入口：参数、单实例、tracing、开窗口（照 deploy-ui）
@@ -788,7 +790,7 @@ events.rs ui_layer.rs winsys.rs child.rs backend.rs   从 deploy-ui 抄来（和
 
 ---
 
-## 附：原型落地时的调整（2026-11-12 16:30，`spike\deploy-dash\`）
+## 附：原型落地与正式迁入主仓的调整（`tools/deploy-dash/deploy-dash/`）
 
 照本文做原型时，有几处和上面的组件对照、尺寸不一样，原因都写在这里；正式实现以这一节为准。
 

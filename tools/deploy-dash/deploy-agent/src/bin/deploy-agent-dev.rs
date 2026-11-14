@@ -50,6 +50,8 @@ struct Args {
     apply: bool,
     remote_ip: Option<RemoteIp>,
     ping_schema: Option<u32>,
+    self_test: bool,
+    takeover: Option<u32>,
 }
 
 /// 解析的结果：照常跑，或者只要看用法。
@@ -73,6 +75,8 @@ fn parse_from(argv: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
         apply: false,
         remote_ip: None,
         ping_schema: None,
+        self_test: false,
+        takeover: None,
     };
     let mut dry_run = false;
     let mut it = argv.into_iter();
@@ -82,6 +86,11 @@ fn parse_from(argv: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
             "--mock" => a.mock = true,
             "--apply" => a.apply = true,
             "--dry-run" => dry_run = true,
+            "--self-test" => a.self_test = true,
+            "--takeover" => {
+                let v = value("--takeover")?;
+                a.takeover = Some(v.parse().map_err(|_| format!("--takeover {v} 不是进程号"))?);
+            }
             "--root" => a.root = Some(PathBuf::from(value("--root")?)),
             "--listen" => {
                 let v = value("--listen")?;
@@ -158,6 +167,10 @@ fn exit_code(c: i32) -> u8 {
 }
 
 fn run(a: Args) -> anyhow::Result<u8> {
+    if a.self_test {
+        println!("deploy-agent-dev {}", deploy_agent::AGENT_VERSION);
+        return Ok(0);
+    }
     let program = || a.program.clone().or_else(|| std::env::current_exe().ok()).unwrap_or_else(|| PathBuf::from("deploy-dash.exe"));
     match a.sub.as_deref() {
         None => {
@@ -236,6 +249,8 @@ mod tests {
         assert!(parse("show-token --root D:\\r --ping-schema 0").is_err());
         assert!(parse("--mock --root D:\\r --ping-schema -1").is_err());
         assert!(matches!(parse("--help"), Ok(Parsed::Help)));
+        assert!(args("--self-test").self_test);
+        assert_eq!(args("--mock --root D:\\r --takeover 1234").takeover, Some(1234));
         assert!(USAGE.contains("--apply") && USAGE.contains("--remote-ip") && USAGE.contains("--ping-schema") && USAGE.contains("mock_ping_schema"));
     }
 }

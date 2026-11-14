@@ -34,13 +34,20 @@ struct Cols {
     pid: f32,
     up: f32,
     beat: f32,
+    show_extras: bool,
+    compact_ticks: bool,
 }
 
-fn cols(narrow: bool) -> Cols {
-    if narrow {
-        Cols { name: 150., status: 160., ticks: 150., cpu: 116., mem: 128., port: 0., pid: 0., up: 92., beat: 0. }
+fn cols(table_w: f32, narrow: bool) -> Cols {
+    if narrow || table_w < 1140.0 {
+        // 1280 宽或展开左侧栏时，主表可能只有 ~980–1060 px，收窄列宽保证右侧「重启 / 看日志 / ⋮」不被裁切
+        if table_w < 1060.0 {
+            Cols { name: 128., status: 132., ticks: 118., cpu: 96., mem: 104., port: 0., pid: 0., up: 76., beat: 0., show_extras: false, compact_ticks: true }
+        } else {
+            Cols { name: 142., status: 152., ticks: 144., cpu: 110., mem: 120., port: 0., pid: 0., up: 86., beat: 0., show_extras: false, compact_ticks: true }
+        }
     } else {
-        Cols { name: 136., status: 172., ticks: 180., cpu: 124., mem: 136., port: 56., pid: 64., up: 100., beat: 44. }
+        Cols { name: 136., status: 172., ticks: 176., cpu: 120., mem: 132., port: 56., pid: 64., up: 96., beat: 40., show_extras: true, compact_ticks: false }
     }
 }
 
@@ -113,7 +120,7 @@ pub fn status_chip(t: &Tokens, kind: RowKind, phrase: &str, starting_for: Option
     }
 }
 
-fn head(t: &Tokens, c: &Cols, narrow: bool) -> AnyElement {
+fn head(t: &Tokens, c: &Cols) -> AnyElement {
     let cell = |w: f32, text: &'static str, right: bool| {
         div().w(px(w)).flex_shrink_0().whitespace_nowrap().when(right, |d| d.text_right()).child(text)
     };
@@ -132,16 +139,16 @@ fn head(t: &Tokens, c: &Cols, narrow: bool) -> AnyElement {
         .child(cell(c.ticks, "近 15 分钟", false))
         .child(cell(c.cpu, "CPU", false))
         .child(cell(c.mem, "内存", false))
-        .when(!narrow, |this| this.child(cell(c.port, "端口", true)).child(cell(c.pid, "进程号", true)))
+        .when(c.show_extras, |this| this.child(cell(c.port, "端口", true)).child(cell(c.pid, "进程号", true)))
         .child(cell(c.up, "已运行", true))
-        .when(!narrow, |this| this.child(cell(c.beat, "心跳", false)))
+        .when(c.show_extras, |this| this.child(cell(c.beat, "心跳", false)))
         .child(div().flex_1())
         .into_any_element()
 }
 
 impl DashApp {
-    pub(crate) fn render_services(&self, t: &Tokens, now: Instant, narrow: bool, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let c = cols(narrow);
+    pub(crate) fn render_services(&self, t: &Tokens, now: Instant, table_w: f32, narrow: bool, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let c = cols(table_w, narrow);
         let mut table = v_flex()
             .w_full()
             .h(px(TABLE_H))
@@ -149,12 +156,12 @@ impl DashApp {
             .border_color(t.line)
             .rounded(t.radius_lg)
             .overflow_hidden()
-            .child(head(t, &c, narrow));
+            .child(head(t, &c));
         for (k, svc) in Svc::ALL.iter().copied().enumerate() {
             if k > 0 {
                 table = table.child(div().h(px(1.)).w_full().bg(t.line));
             }
-            table = table.child(self.render_row(t, now, svc, &c, narrow, cx));
+            table = table.child(self.render_row(t, now, svc, &c, cx));
         }
         if self.st.overall(now) != Overall::Unconfigured {
             return table.into_any_element();
@@ -196,7 +203,7 @@ impl DashApp {
             .into_any_element()
     }
 
-    fn render_row(&self, t: &Tokens, now: Instant, svc: Svc, c: &Cols, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(&self, t: &Tokens, now: Instant, svc: Svc, c: &Cols, cx: &mut Context<Self>) -> AnyElement {
         let i = svc.index();
         let snap = self.st.snapshot.as_ref().and_then(|s| s.svc(svc)).cloned();
         let kind = self.st.row_kind(svc);
@@ -217,7 +224,7 @@ impl DashApp {
         let waiting_for = self.st.waiting_since[i].map(|t0| clock.saturating_duration_since(t0));
         let line_color = if selected { t.accent } else { t.spark };
 
-        // 名称（窄窗口时端口、进程号并进第二行）
+        // 名称（无端口/进程号列时并进第二行）
         let name = h_flex()
             .w(px(c.name))
             .flex_shrink_0()
@@ -237,14 +244,14 @@ impl DashApp {
             .child(
                 v_flex()
                     .min_w_0()
-                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).whitespace_nowrap().child(svc.title()))
-                    .when(narrow, |this| {
+                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).whitespace_nowrap().truncate().child(svc.title()))
+                    .when(!c.show_extras, |this| {
                         let pid_text = if pid == 0 { format::NONE.to_string() } else { pid.to_string() };
                         this.child(div().text_xs().text_color(t.muted).font_features(tnum()).whitespace_nowrap().child(format!("{port} · {pid_text}")))
                     }),
             );
 
-        let ticks = self.st.rows[i].buckets(now, if narrow { 24 } else { 30 });
+        let ticks = self.st.rows[i].buckets(now, if c.compact_ticks { 22 } else { 30 });
         let bad_for = self.st.rows[i].bad_duration(now);
         let tick_tip = if bad_for >= Duration::from_secs(1) { format!("近 15 分钟：异常约 {}；每格 30 秒，取那段时间最差的状态", format::duration(bad_for)) } else { "近 15 分钟没有异常；每格 30 秒，空心 = 那段时间面板还没开".to_string() };
         let hover = self.hover_ui();
@@ -262,14 +269,16 @@ impl DashApp {
         let mem_over = svc == Svc::Backend && mem_limit > 0.0 && mem_now.is_some_and(|m| m > mem_limit);
         let cores = self.st.metrics.as_ref().map(|m| m.cores).unwrap_or(0);
         let metric = |id: (&'static str, usize), w: f32, series: Vec<Option<f64>>, color: Hsla, value: Option<String>, value_color: Hsla, refs: Vec<(f64, Hsla)>, tip: String| {
+            let num_w = if w < 105.0 { 42.0 } else { 48.0 };
+            let spark_w = (w - num_w - 8.0).max(24.0);
             h_flex()
                 .id(id)
                 .w(px(w))
                 .flex_shrink_0()
                 .gap_2()
                 .items_center()
-                .child(div().w(px(w - 56.)).h(px(22.)).child(marks::spark(series, color, None, refs)))
-                .child(div().w(px(48.)).text_right().text_sm().font_features(tnum()).text_color(value_color).whitespace_nowrap().child(value.unwrap_or_else(|| format::NONE.into())))
+                .child(div().w(px(spark_w)).h(px(22.)).child(marks::spark(series, color, None, refs)))
+                .child(div().w(px(num_w)).text_right().text_sm().font_features(tnum()).text_color(value_color).whitespace_nowrap().child(value.unwrap_or_else(|| format::NONE.into())))
                 .when(hover, |this| this.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
         };
         let cpu_el = metric(
@@ -305,7 +314,7 @@ impl DashApp {
             .text_sm()
             .font_features(tnum())
             .whitespace_nowrap()
-            .child(uptime.map(|d| if narrow { format::duration_short(d) } else { format::duration(d) }).unwrap_or_else(|| format::NONE.into()))
+            .child(uptime.map(|d| if !c.show_extras { format::duration_short(d) } else { format::duration(d) }).unwrap_or_else(|| format::NONE.into()))
             .when(hover, |this| this.tooltip(move |window, cx| Tooltip::new(up_tip.clone()).build(window, cx)));
 
         let beat: AnyElement = match (snap.as_ref().map(|s| s.state), self.st.last_ok[i]) {
@@ -340,12 +349,12 @@ impl DashApp {
             .child(ticks_el)
             .child(cpu_el)
             .child(mem_el)
-            .when(!narrow, |this| {
+            .when(c.show_extras, |this| {
                 this.child(div().w(px(c.port)).flex_shrink_0().text_right().text_sm().text_color(t.muted).font_features(tnum()).child(port.to_string()))
                     .child(div().w(px(c.pid)).flex_shrink_0().text_right().text_sm().text_color(t.muted).font_features(tnum()).child(if pid == 0 { format::NONE.to_string() } else { pid.to_string() }))
             })
             .child(up_el)
-            .when(!narrow, |this| this.child(div().w(px(c.beat)).flex_shrink_0().flex().items_center().child(beat)))
+            .when(c.show_extras, |this| this.child(div().w(px(c.beat)).flex_shrink_0().flex().items_center().child(beat)))
             .child(div().flex_1().min_w_0().child(ops))
             .into_any_element()
     }
@@ -354,8 +363,8 @@ impl DashApp {
         let i = svc.index();
         let busy = self.st.job.is_some();
         let name = svc.title();
-        // stack 还没有公开的 -Service：真实模式下在跑的服务不能单独重启、停止，按钮不出，菜单项置灰
-        let single_ok = !self.driver.is_real();
+        // 统一由数据层驱动判定是否允许单服务停/重启
+        let single_ok = self.driver.can_stop_single_service();
         let primary: Option<AnyElement> = match kind {
             RowKind::Bad if single_ok || pid == 0 => Some(
                 Button::new(("row-restart", i))
@@ -429,36 +438,36 @@ impl DashApp {
             .accessibility_label(format!("{name} 更多"))
             .when(self.hover_ui(), |b| b.tooltip(format!("{name} 更多")))
             .dropdown_menu(move |menu, _, _| {
-            let w1 = weak.clone();
-            let w2 = weak.clone();
-            let w3 = weak.clone();
-            let w4 = weak.clone();
-            let dir = log_dir.clone();
-            let mut menu = menu
-                .item(PopupMenuItem::new("详情…").on_click(move |_, window, cx| {
-                    let _ = w1.update(cx, |app, cx| app.open_service_sheet(svc, window, cx));
-                }))
-                .item(PopupMenuItem::new("看日志").on_click(move |_, _, cx| {
-                    let _ = w2.update(cx, |app, cx| app.view_logs(svc, cx));
-                }))
-                .item(PopupMenuItem::new(if single_ok { "停止…" } else { "停止…（stack 不能单独停，用「全部停止…」）" }).disabled(!running || busy || !single_ok).on_click(move |_, window, cx| {
-                    let _ = w3.update(cx, |app, cx| app.confirm_stop(svc, window, cx));
-                }))
-                .item(PopupMenuItem::new("打开日志所在文件夹").on_click(move |_, window, cx| {
-                    let d = dir.clone();
-                    let _ = w4.update(cx, |app, cx| app.open_folder(d, window, cx));
-                }));
-            if let Some(u) = url.clone().filter(|u| !u.is_empty()) {
-                menu = menu.separator().item(PopupMenuItem::new("打开网页").icon(IconName::ExternalLink).disabled(!running).on_click(move |_, _, cx| cx.open_url(&u)));
-            }
-            if svc == Svc::Backend {
-                let w = weak.clone();
-                menu = menu.separator().item(PopupMenuItem::new("重新初始化房间模型…").disabled(!backend_up || busy).on_click(move |_, window, cx| {
-                    let _ = w.update(cx, |app, cx| app.confirm_rebuild_rooms(window, cx));
-                }));
-            }
-            menu
-        });
+                let w1 = weak.clone();
+                let w2 = weak.clone();
+                let w3 = weak.clone();
+                let w4 = weak.clone();
+                let dir = log_dir.clone();
+                let mut menu = menu
+                    .item(PopupMenuItem::new("详情…").on_click(move |_, window, cx| {
+                        let _ = w1.update(cx, |app, cx| app.open_service_sheet(svc, window, cx));
+                    }))
+                    .item(PopupMenuItem::new("看日志").on_click(move |_, _, cx| {
+                        let _ = w2.update(cx, |app, cx| app.view_logs(svc, cx));
+                    }))
+                    .item(PopupMenuItem::new(if single_ok { "停止…" } else { "停止…（当前模式不能单独停，用「全部停止…」）" }).disabled(!running || busy || !single_ok).on_click(move |_, window, cx| {
+                        let _ = w3.update(cx, |app, cx| app.confirm_stop(svc, window, cx));
+                    }))
+                    .item(PopupMenuItem::new("打开日志所在文件夹").on_click(move |_, window, cx| {
+                        let d = dir.clone();
+                        let _ = w4.update(cx, |app, cx| app.open_folder(d, window, cx));
+                    }));
+                if let Some(u) = url.clone().filter(|u| !u.is_empty()) {
+                    menu = menu.separator().item(PopupMenuItem::new("打开网页").icon(IconName::ExternalLink).disabled(!running).on_click(move |_, _, cx| cx.open_url(&u)));
+                }
+                if svc == Svc::Backend {
+                    let w = weak.clone();
+                    menu = menu.separator().item(PopupMenuItem::new("重新初始化房间模型…").disabled(!backend_up || busy).on_click(move |_, window, cx| {
+                        let _ = w.update(cx, |app, cx| app.confirm_rebuild_rooms(window, cx));
+                    }));
+                }
+                menu
+            });
         h_flex()
             .w_full()
             .justify_end()

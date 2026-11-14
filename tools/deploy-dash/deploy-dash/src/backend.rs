@@ -1,10 +1,6 @@
 //! 模拟内置后端：独立线程上的 tokio 多线程运行时，一个只监听 127.0.0.1 的小 HTTP 服务，
-//! 加上不停产生日志和服务状态的任务。界面进程内（`BackendHandle`）和 `--serve` 子进程
-//! （`run_serve_mode`）共用同一个 `serve()`。
-//! 从 deploy-ui 原样沿用，面板只用到 `--serve`；`ServiceState`、`ServiceStatus` 原来在 deploy-ui 的 events.rs 里。
-#![allow(dead_code)]
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+//! 加上不停产生日志和服务状态的任务。`--serve` 子进程（`run_serve_mode`）调用 `serve()`。
+use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,15 +18,6 @@ pub enum ServiceState {
 }
 
 impl ServiceState {
-    pub fn parse(s: &str) -> Self {
-        match s {
-            "Running" => Self::Running,
-            "Starting" => Self::Starting,
-            "Degraded" => Self::Degraded,
-            _ => Self::Stopped,
-        }
-    }
-
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Stopped => "Stopped",
@@ -84,56 +71,6 @@ impl Shared {
             requests: AtomicU64::new(0),
             started: Instant::now(),
             stop: Notify::new(),
-        }
-    }
-}
-
-/// 界面进程内的后端：自己的线程 + 自己的 tokio 运行时，和 GPUI 的前台/后台执行器互不干扰。
-pub struct BackendHandle {
-    stop_tx: watch::Sender<bool>,
-    thread: Option<std::thread::JoinHandle<anyhow::Result<()>>>,
-    pub shared: Arc<Shared>,
-    pub port: u16,
-}
-
-impl BackendHandle {
-    pub fn start(cfg: BackendConfig) -> anyhow::Result<Self> {
-        let listener = bind_loopback(cfg.port)?;
-        let shared = Arc::new(Shared::new(cfg.port));
-        let (stop_tx, stop_rx) = watch::channel(false);
-        let port = cfg.port;
-        let thread_shared = shared.clone();
-        let thread = std::thread::Builder::new()
-            .name("backend-runtime".into())
-            .spawn(move || -> anyhow::Result<()> {
-                let rt = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .thread_name("backend-worker")
-                    .enable_all()
-                    .build()?;
-                let result = rt.block_on(serve(cfg, listener, stop_rx, thread_shared));
-                rt.shutdown_timeout(Duration::from_secs(2));
-                result
-            })?;
-        Ok(Self { stop_tx, thread: Some(thread), shared, port })
-    }
-
-    /// 发停止信号并等后台线程退出（会阻塞，放到 GPUI 的后台执行器上调用）。
-    pub fn stop(mut self) -> anyhow::Result<Duration> {
-        let t = Instant::now();
-        let _ = self.stop_tx.send(true);
-        if let Some(thread) = self.thread.take() {
-            thread.join().map_err(|_| anyhow::anyhow!("后端线程 panic"))??;
-        }
-        Ok(t.elapsed())
-    }
-}
-
-impl Drop for BackendHandle {
-    fn drop(&mut self) {
-        let _ = self.stop_tx.send(true);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
         }
     }
 }
@@ -325,41 +262,4 @@ fn status_body(shared: &Shared) -> String {
         s += &format!("svc\t{}\t{}\t{}\t{}\n", svc.name, svc.state.as_str(), svc.port, svc.detail);
     }
     s
-}
-
-/// 解析 `/status` 的返回：(首行摘要, 服务列表)。
-pub fn parse_status(body: &str) -> (String, Vec<ServiceStatus>) {
-    let mut lines = body.lines();
-    let summary = lines.next().unwrap_or_default().to_string();
-    let services = lines
-        .filter_map(|l| {
-            let mut f = l.split('\t');
-            if f.next()? != "svc" {
-                return None;
-            }
-            Some(ServiceStatus {
-                name: f.next()?.to_string(),
-                state: ServiceState::parse(f.next()?),
-                port: f.next()?.parse().unwrap_or(0),
-                detail: f.next().unwrap_or_default().to_string(),
-            })
-        })
-        .collect();
-    (summary, services)
-}
-
-/// 阻塞式小 HTTP GET（界面轮询状态用，放在后台执行器上跑）。
-pub fn http_get(port: u16, path: &str, timeout: Duration) -> anyhow::Result<String> {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut s = TcpStream::connect_timeout(&addr, timeout)?;
-    s.set_read_timeout(Some(timeout))?;
-    s.set_write_timeout(Some(timeout))?;
-    write!(s, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?;
-    let mut buf = Vec::new();
-    s.read_to_end(&mut buf)?;
-    let text = String::from_utf8_lossy(&buf).into_owned();
-    if !text.starts_with("HTTP/1.1 200") {
-        anyhow::bail!("HTTP 状态异常：{}", text.lines().next().unwrap_or_default());
-    }
-    Ok(text.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default())
 }

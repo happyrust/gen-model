@@ -20,10 +20,10 @@
 | 没有的值 | `null` 或空串，**不用 0 冒充**（进程不在时 `cpu_pct` 是 `null`、`pid` 是 0） |
 | 未知字段 | 客户端一律忽略（serde 缺省就是） |
 | 未知取值 | proto 的每个枚举都有 `Unknown` 兜底（`#[serde(other)]`），新代理多出来的取值不会让老面板整份解析失败 |
-| 鉴权 | 除 `GET /v1/ping` 外都要 `Authorization: Bearer <令牌>`。不带、带错一律 401，不区分 |
+| 鉴权 | 除 `GET /v1/ping`、`OPTIONS` 与内嵌面板静态页外都要 `Authorization: Bearer <令牌>`。不带、带错一律 401，不区分（`no_auth = true` 时仅只读 `GET` 放行，写接口仍须令牌）。涉及升级与程序推送的接口还须校验 `upgrade.key` HMAC-SHA256 签名头（见第 6.8 节） |
 | 客户端标识 | `X-Client: <计算机名>\<用户名>`：只进审计和任务的 `by`，不参与鉴权；代理去掉控制字符、截到 128 个字 |
 | `Host` | 代理按它拼快照里的网页地址（第 3.3 节）；没有就用连接的本地地址 |
-| 请求体 | 最大 1 MB，必须带 `Content-Length`；**不收分块**（`Transfer-Encoding` → 411）。请求头最大 16 KB（→ 431） |
+| 请求体 | 缺省上限 1 MiB；`PUT /v1/upgrade/sessions/<id>/blobs/<sha256>` 上限 **8 MiB**；`PUT /v1/services/upload` 上限 **4 MiB**。必须带唯一 `Content-Length`（重复 `Content-Length` → 400）；**不收分块**（`Transfer-Encoding` → 411）。请求头最大 16 KB（→ 431） |
 | 缓存 | 应答都带 `Cache-Control: no-store` |
 
 ### 1.1 状态码
@@ -31,17 +31,21 @@
 | 码 | 什么时候 |
 |---|---|
 | 200 | 正常 |
-| 202 | 收下了（任务、`/v1/refresh`、队列开关没等到确认） |
+| 201 | 创建成功（`POST /v1/upgrade/sessions`） |
+| 202 | 收下了（任务、`/v1/refresh`、队列开关没等到确认、等待后端空闲阶段取消任务） |
 | 304 | `GET /v1/status?since=<seq>` 等满长轮询、`seq` 还没变（**没有体**） |
-| 400 | 请求认不出、参数不对（`bad_request`） |
+| 400 | 请求认不出、参数不对（`bad_request`、`bad_manifest`） |
 | 401 | 令牌不对或没带（`unauthorized`），带 `WWW-Authenticate: Bearer realm="deploy-agent"` |
-| 404 | 没有这个端点 / 任务（`not_found`）；非 mock 身份下的 `/v1/debug/*` 也是 404 |
+| 403 | 升级/推包被拒绝：未生成升级密钥（`upgrade_disabled`）、指纹不匹配（`upgrade_key_mismatch`）、随机数失效（`upgrade_nonce`）、签名错误（`upgrade_signature`）、渠道或 `dirty` 策略拒绝（`channel_refused`） |
+| 404 | 没有这个端点 / 任务（`not_found`）；非 mock 身份下的 `/v1/debug/*` 也是 404；会话不存在或过期（`session_state`）；内容不在清单中（`not_in_manifest`） |
 | 405 | 端点在、方法不对（`method_not_allowed`），带 `Allow` |
-| 409 | 忙（`busy`，带 `busy_job_id`）、危险操作没带 `confirm`（`confirm_required`）、有服务在跑不许改配置（`services_running`）、后端没在跑（`backend_down`）、后端拒绝（`rejected`） |
+| 409 | 忙（`busy`，带 `busy_job_id`）、危险操作没带 `confirm`（`confirm_required`）、有服务在跑或状态未就绪不许改配置（`services_running`）、后端没在跑（`backend_down`）、后端拒绝（`rejected`）、非发布包（`not_managed`）、会话状态不符（`session_state`）、分块偏移不匹配（`offset_mismatch`，同时返回 `have` 与 `ErrorBody` 字段）、无备份可回滚（`nothing_to_rollback`）、代理种类不匹配（`agent_kind_mismatch`） |
 | 411 / 413 / 431 | 分块请求体 / 体太大 / 头太大 |
-| 501 | 这一版做不了（`not_supported`）：单独停一个服务（后端不支持时）、取消任务 |
+| 422 | 升级分块收齐但 SHA-256 校验失败（`hash_mismatch`），服务端会删除 `.part` |
+| 501 | 这一版不支持（`not_supported`）：后端不支持单独停服务时，或非可安全中断阶段的取消任务 |
 | 503 | 代理刚起、还没有第一份快照（`not_ready`） |
 | 504 | `/v1/fs/probe` 5 秒没探完（掉线的网络盘） |
+| 507 | 磁盘空间不足（`disk_full`） |
 
 ### 1.2 错误体 `ErrorBody`
 
@@ -51,7 +55,7 @@
 { "schema": 1, "agent_version": "0.1.0", "error": "busy", "message": "另一个任务（17）在跑，等它结束再操作", "busy_job_id": 17 }
 ```
 
-`error` 取值见 `deploy_dash_proto::error_code`：`unauthorized`、`bad_request`、`not_found`、`method_not_allowed`、`busy`、`confirm_required`、`services_running`、`backend_down`、`rejected`、`payload_too_large`、`headers_too_large`、`not_supported`、`not_ready`、`internal`。`message` 是给人看的中文，可以直接显示。〔出入〕设计稿 409 的体只有 `{ "busy_job_id" }`，这里统一成 `ErrorBody`。
+`error` 取值见 `deploy_dash_proto::error_code`（`unauthorized`、`bad_request`、`not_found`、`method_not_allowed`、`busy`、`confirm_required`、`services_running`、`backend_down`、`rejected`、`payload_too_large`、`headers_too_large`、`not_supported`、`not_ready`、`internal`）及 `deploy_dash_proto::upgrade_error_code`（`upgrade_disabled`、`upgrade_key_mismatch`、`upgrade_nonce`、`upgrade_signature`、`channel_refused`、`bad_manifest`、`not_managed`、`session_state`、`not_in_manifest`、`offset_mismatch`、`hash_mismatch`、`disk_full`、`nothing_to_rollback`、`agent_kind_mismatch`）。`message` 是给人看的中文，可以直接显示。`409 offset_mismatch` 同时返回 `ErrorBody` 字段和 `UpgradeBlobAck` 字段（`have`、`complete`、`sha256`、`schema`、`agent_version`）。〔出入〕设计稿 409 的体只有 `{ "busy_job_id" }`，这里统一成 `ErrorBody`。
 
 ### 1.3 游标（日志、提示、任务输出共用）
 
@@ -86,11 +90,25 @@
 | `GET /v1/jobs?limit=20` | 最近的任务（新的在前，重启后读回） | `JobList` | `jobs.json` |
 | `GET /v1/jobs/<id>` | 一个任务 | `JobDetail`（任务字段平铺在顶层） | `job.json` |
 | `GET /v1/jobs/<id>/output?after=&max=` | 任务输出增量 | `JobOutput` | `job-output.json` |
-| `POST /v1/jobs/<id>/cancel` | 取消 | 这一版一律 501 | — |
+| `POST /v1/jobs/<id>/cancel` | 取消（仅升级类任务在 `wait_idle` 阶段可取消，其余 501） | 202 `OkResponse` / 501 | — |
 | `POST /v1/queue/pause`、`/v1/queue/resume` | 增量同步关 / 开 | `QueueSwitch` | `queue-switch.json` |
 | `GET /v1/dbnums` | 库列表 | `DbnumList` | `dbnums.json` |
 | `GET /v1/config` | 配置摘要（白名单字段） | `ConfigSummary` | `config.json` |
 | `PUT /v1/config/project` | 改 `[project]`，然后自动 `doctor` | 202 `JobAccepted` | `configure-request.json`（请求） |
+| `PUT /v1/config/services` | 改服务端口与 `loopback_only` / `stack.name`，同步 `work\*\DbOption.toml` | 200 `OkResponse` | — |
+| `GET /v1/services/versions` | 查询四服务已安装 / 暂存 / 备份版本 | JSON | — |
+| `PUT /v1/services/upload` | 分块推包到单服务暂存区（上限 4 MiB，**要 `svc_push` HMAC 签名**） | JSON | — |
+| `POST /v1/services/compare-path` | 对比服务端允许目录内路径版本，可选暂存（**要 `svc_push` HMAC 签名**） | JSON | — |
+| `POST /v1/services/stage-clear` | 清空单服务暂存区（**要 `svc_push` HMAC 签名**） | 200 `OkResponse` | — |
+| `POST /v1/services/upgrade` | 应用单服务升级并健康检查（失败回滚，**要 `svc_push` HMAC 签名**） | JSON | — |
+| `POST /v1/services/rollback` | 回滚单服务到最近一次备份（**要 `svc_push` HMAC 签名**） | JSON | — |
+| `GET /v1/upgrade/inventory?files=0\|1` | 自动升级：查看当前已装版本、文件清单与密钥指纹 | `UpgradeInventory` | `upgrade-inventory.json` |
+| `POST /v1/upgrade/nonce` | 自动升级：领一次性随机数（两分钟有效） | `UpgradeNonce` | `upgrade-nonce.json` |
+| `POST /v1/upgrade/sessions` | 自动升级：开一个会话 | 201 `UpgradeSessionCreated` | `upgrade-session-created.json` |
+| `GET /v1/upgrade/sessions/<id>` | 自动升级：查看会话状态与缺失列表 | `UpgradeSession` | `upgrade-session.json` |
+| `PUT /v1/upgrade/sessions/<id>/manifest` | 自动升级：交清单（**要 `manifest:<id>` HMAC 签名**） | `UpgradeSession` | `upgrade-manifest.json`、`upgrade-session.json` |
+| `PUT /v1/upgrade/sessions/<id>/blobs/<sha256>?offset=<n>` | 自动升级：分块传内容（上限 **8 MiB**） | `UpgradeBlobAck` | `upgrade-blob-ack.json` |
+| `GET /v1/upgrade/history?limit=10` | 自动升级：最近升级 / 换回历史 | `UpgradeHistory` | `upgrade-history.json` |
 | `GET /v1/fs/probe?path=` | 探服务器上的一个路径 | `FsProbe` | `fs-probe.json` |
 | `POST /v1/refresh` | 马上采一次样（`Command::RefreshNow`）〔新增〕 | 202 `OkResponse` | `refresh.json` |
 | `POST /v1/debug/fault` | 注入故障（**只 mock**） | `DebugResponse` | `debug-fault.json`（请求）、`debug-response.json` |
@@ -116,7 +134,7 @@
 
 `AgentInfo`：`agent`、`instance`（这次运行的标识，`<启动时刻>-<进程号>`；变了 = 代理重启过）、`name`、`root`、`stack_version`、`agent_started_at`、`listen`（实际在听的地址）、`caps`、`backend`（「真实服务（stack）」/「模拟数据」，同 `StackDriver::source_label`）、`mock`。
 
-`caps` 现有：`status.long_poll`、`status.summary`、`logs`、`logs.wait`、`notices`、`jobs`、`jobs.output`、`queue`、`dbnums`、`config`、`config.project`、`fs.probe`、`refresh`；mock 身份另有 `debug.fault`、`debug.fixture`。老面板据此知道新代理多了什么。
+`caps` 现有：`status.long_poll`、`status.summary`、`logs`、`logs.wait`、`notices`、`jobs`、`jobs.output`、`jobs.cancel`、`queue`、`dbnums`、`config`、`config.project`、`config.services`、`services.versions`、`services.push`、`fs.probe`、`refresh`、`upgrade.v1`；当后端支持单服务停起时含 `jobs.stop_single`；mock 身份另有 `debug.fault`、`debug.fixture`。老面板据此知道新代理多了什么。
 
 ### 3.3 `GET /v1/status?since=<seq>&summary=0|1`
 
@@ -202,20 +220,24 @@
 | `configure` | `{ "project": { … } }` | `Configure`，成功后接着 `Doctor` | **是** |
 | `preview_update` | `{ "dbnums": […] }` | `PreviewUpdate`〔新增〕 | 否 |
 | `incremental_update` | `{ "dbnums": […] }` | `IncrementalUpdate`〔新增〕 | 否 |
+| `upgrade` | `{ "upgrade": { "session": "…", … } }` | 代理自跑（**要 `job` HMAC 签名**） | **是** |
+| `rollback` | `{ "upgrade": { … } }` | 代理自跑（**要 `job` HMAC 签名**） | **是** |
+| `upgrade_agent` | `{ "upgrade": { "session": "…", … } }` | 代理自跑（**要 `job` HMAC 签名**） | **是** |
 
 `args` 没用到的字段不写（序列化时省掉）。`note` 原样进审计（截到 500 字）。
 
-危险操作名单按设计第 10 节第 9 条：`down`、`down -Force`、`stop`、运行中的 `restart`、`init`、`configure`；`up`、`start`、`doctor`、队列开关只记审计。**没带 `confirm: true` 回 409 `confirm_required`**〔出入：设计 4.4 写的是 400，按派工改成 409〕，也进审计（`result = confirm_required`）。
+危险操作名单按设计第 10 节第 9 条：`down`、`down -Force`、`stop`、运行中的 `restart`、`init`、`configure`、`upgrade`、`rollback`、`upgrade_agent`；`up`、`start`、`doctor`、队列开关只记审计。**没带 `confirm: true` 回 409 `confirm_required`**〔出入：设计 4.4 写的是 400，按派工改成 409〕，也进审计（`result = confirm_required`）。
 
 代理先在自己这里判断，判过了才交给后端（`BackendCommand`），顺序：
 
 1. 参数不对 → 400 `bad_request`（例如 `init` 的库号列表是空的、`start` 没给 `service`、`kind` 不认识、`project` 里有引号 / 控制字符、`dir` 不是一段名字、`code` 不是整数）。
 2. 危险操作没带 `confirm` → 409 `confirm_required`。
-3. `configure` 时有服务在跑（任一 `pid` 不是 0）→ 409 `services_running`。
-4. `stop`、运行中的 `restart`，而后端不能单独停一个服务（`AgentBackend::can_stop_single_service()` 为 false，真实的 stack 0.4.0 就是）→ 501 `not_supported`。
+3. `configure` 时尚未采到首份快照或有服务在跑（任一 `pid` 不是 0）→ 409 `services_running`。
+4. `stop`、运行中的 `restart`：后端声明不支持单服务停止（`AgentBackend::can_stop_single_service()` 为 false）→ 501 `not_supported`；真实模式下若后端支持单服务停止但依赖该服务的上游服务（`dependents(svc)`）仍在运行且未传 `force: true` → 409 `services_running`。
 5. 真实后端、`init` 时后端没在跑 → 409 `backend_down`。
-6. 同一时刻只跑一个任务：已有 `queued` / `running` 的 → 409 `busy`，带 `busy_job_id`。
-7. 收下：代理编号（重启后接着编）、写结果文件、交给后端、记审计 → **202 `JobAccepted`** `{ job_id, job }`。
+6. 升级类任务（`upgrade`、`rollback`、`upgrade_agent`）：先校验 `X-Upgrade-*` HMAC 签名（`403`），再检查参数 / 会话就绪（`400`）或回滚备份是否存在（`409 nothing_to_rollback`）。
+7. 同一时刻只跑一个任务：已有 `queued` / `running` 的 → 409 `busy`，带 `busy_job_id`。
+8. 收下：代理编号（重启后接着编）、写结果文件、交给后端（或起后台线程执行升级）、记审计 → **202 `JobAccepted`** `{ job_id, job }`。
 
 ### 5.2 任务的状态
 
@@ -225,7 +247,7 @@
 | `running` | 后端发了 `JobStarted` |
 | `done` | 后端发了 `JobFinished`：看 `exit_code`（`down` 后端在忙时是 6、什么都没停，原因在 `busy_reasons[]`；`doctor` 有问题时是 4，报告在 `result.doctor`） |
 | `rejected` | 后端没接：没开始就发了非「成功」的提示（例如「另一个任务在跑」「不能单独重启」），原因在 `message`，`exit_code` 是 `null` |
-| `cancelled` | 预留（这一版没有取消） |
+| `cancelled` | 已取消（仅升级类任务在 `wait_idle` 等待后端空闲阶段取消时落此状态，已恢复增量同步） |
 | `lost` | 代理重启过、不知道结果；或者收下 120 秒后端还没开始 |
 
 〔出入〕设计只有 `running` / `done` / `cancelled` / `lost`；`queued`、`rejected` 是代理把「HTTP 当场回答」和后端的事件流对上时要的。
@@ -241,7 +263,7 @@
 - `GET /v1/jobs/<id>`：`JobDetail` = `schema` + `agent_version` + 任务字段平铺（同设计 4.4 的样例）。代理内存里留最近 50 个，更老的 404。
 - `GET /v1/jobs?limit=20`：`JobList { jobs[] }`，新的在前，`limit` 1–50。
 - `GET /v1/jobs/<id>/output?after=&max=`：`JobOutput { job_id, state, from, next, reset, more, lines[] }`，游标同 1.3（`after` 缺省 0 = 从头）。读回的老任务第一次被问到时从文件里读。
-- `POST /v1/jobs/<id>/cancel`：这一版一律 501（后端接口里没有取消；`up` 按设计本来就不许取消），也进审计。
+- `POST /v1/jobs/<id>/cancel`：仅升级类任务（`upgrade`、`rollback`、`upgrade_agent`）在等待后端空闲（`wait_idle`）这一安全可中断阶段可取消（只要令牌、不要签名，恢复增量同步并标 `cancelled`，回 202 `OkResponse`）；其余任务或已进入停服/换文件阶段一律回 501 `not_supported`（`up` 按设计本来就不许取消），均进审计。
 
 落盘：`<根>\run\gui\jobs\<编号>.log`（一行一条：`HH:MM:SS.mmm<Tab>级别<Tab>正文`）和 `<编号>.result.json`（就是 `JobInfo`，收下时写一份、每次状态变化重写，先写 `.tmp` 再改名）。代理重启后读回最近 50 个，还是 `queued` / `running` 的标成 `lost`。〔出入〕设计写的文件名是 `<编号>-<命令>.out.log`，按派工用 `<编号>.log`。
 
@@ -280,9 +302,9 @@
 
 ### 6.2 `GET /v1/dbnums`
 
-`DbnumList { at, seq, dbnums[] }`，一行 `{ dbnum, initialized, db_type, name, file_size, pieces }`（`pieces` 数不出来是 `null`）。一分钟内拿过就直接给（顺手让后端再要一次）；从没拿到过就让后端去要、最多等 10 秒（真实后端没在跑时不等，回空列表、`at: null`）。数据库口令只在代理里用。
+`DbnumList { at, seq, dbnums[] }`，一行 `{ dbnum, initialized, db_type, name, file_size, pieces }`（`pieces` 数不出来是 `null`）。一分钟内拿过就直接回缓存（不重复向后端请求）；超过一分钟或从没拿到过才让后端去要，从没拿到过时最多等 10 秒（真实后端没在跑时不等，回空列表、`at: null`）。数据库口令只在代理里用。
 
-### 6.3 `GET /v1/config`、`PUT /v1/config/project`
+### 6.3 `GET /v1/config`、`PUT /v1/config/project`、`PUT /v1/config/services`
 
 `GET /v1/config` → `ConfigSummary`：`project`、`project_defaults`（现在总是 `null`）、`services[] { name, enabled, port }`、`listen { loopback_only }`、`guard { min_commit_free_gb, abort_commit_free_gb, max_backend_gb, min_disk_free_gb, protect_ports[] }`、`init { dbnums[], auto_new }`、`backend_config { generated, drift[] }`、`fs { browse_roots[] }`。有 `stack.toml` 就读它的白名单字段（`[backend.env]`、`[rs_server.env]`、`config_set` 一概不读不发）；没有（mock、还没配置）就从快照里凑。
 
@@ -293,6 +315,12 @@
 ```
 
 走 5.1 的同一条路（任务 `configure`），回 202 `JobAccepted`。
+
+`PUT /v1/config/services` 修改四服务端口、监听方式与站点名，请求体 `{ database, backend, rs_server, frontend, loopback_only?, stack_name?, reset_work? }`：
+
+- 代理先拿 `submit` 锁：尚未采到第一份快照或有服务在跑 → 409 `services_running`；已有活跃任务 → 409 `busy`。
+- 校验四端口非 0、互不重复、不与代理自身监听端口冲突、不在 `stack.toml` 与 `stack.default.toml` 的 `protect_ports` 中；`stack_name` 不得含 `"`、`\` 或控制字符（违反一律回 400 `bad_request`，不静默跳过）。
+- 写入 `stack.toml`（无则从 `stack.default.toml` 生成），按 `reset_work` 清理或同步更新 `work\backend\DbOption.toml` 与 `work\rs-server\DbOption.toml`，发 `RefreshNow` 并回 200 `OkResponse`。
 
 ### 6.4 `GET /v1/fs/probe?path=<路径>`
 
@@ -315,6 +343,32 @@
 
 起来时 `agent.log` 记一句「模拟：/v1/ping 报协议 0（…）」。缺省文件不写这一项。
 
+### 6.8 自动升级（`/v1/upgrade/*`）
+
+- 鉴权：除 `Bearer` 令牌外，**交清单**（`PUT /v1/upgrade/sessions/<id>/manifest`）与**下升级任务**（`POST /v1/jobs` 的 `upgrade` / `rollback` / `upgrade_agent`）必须附带三个签名头：`X-Upgrade-Key-Id`、`X-Upgrade-Nonce`、`X-Upgrade-Signature`。
+- 签名文本四行（末尾无换行）：`aios-upgrade-v1\n<用途>\n<nonce>\n<请求体原始字节小写 sha256>`，算法为 `HMAC-SHA256(32字节密钥, 文本)` 输出小写 hex。用途：`manifest:<会话号>`、`job`、以及单服务推包 `svc_push:<METHOD> <路径>[?k=v&k=v]`（方法大写；路径去掉末尾 `/`；查询参数解码后按键排序，键和值按 RFC 3986 重新编码——只留 `A-Z a-z 0-9 - _ . ~`，其余字节写成大写 `%XX`；没有查询参数就不带 `?`）。
+- 会话号只允许 1–64 个 `[A-Za-z0-9_-]`；内容散列只允许 64 位小写 hex；所有清单文件路径必须通过安全校验且校验 `release_json.sha256`、`agent.sha256`。
+- `PUT /v1/upgrade/sessions/<id>/blobs/<sha256>?offset=<n>` 单块上限 **8 MiB**（`MAX_CHUNK_BYTES`）；`offset` 不等于服务端已收字节数时回 `409 offset_mismatch`（体同时包含 `ErrorBody` 字段与 `UpgradeBlobAck` 字段 `have` / `complete` / `sha256`）；收齐但 SHA-256 不对回 `422 hash_mismatch` 并删除 `.part`；磁盘不足回 `507 disk_full`。
+- 升级过程记录写 `applied\<seq>-<session>\journal.jsonl`（每步先写并 `fsync` 再落盘）；代理崩溃重启时自动执行崩溃恢复（未完成 `upgrade` 回滚并恢复服务、未完成 `rollback` 接着完成）；回滚成功后写入 `ROLLED_BACK` 标记消费该备份，无备份回滚返回 `409 nothing_to_rollback`。
+- `upgrade_agent`（及含 `agent` 的混合升级）在复制并校验 `.new` 后执行 `--self-test` 试跑（10 秒超时），写 `handover.json`、改名 `.old`、释放端口与单实例互斥量并拉起带 `--takeover <old_pid>` 的新进程；20 秒内新进程 `/v1/ping` 应答则旧进程退出，否则杀死新进程并完整回退。新进程启动时先核对**正在跑的 exe 的 sha256 是不是交接单里的新版**：对上才报成功、才（等旧进程的 20 秒过去后）删 `<exe>.old`；对不上（换名被退回、换到一半断电）报失败并保留 `<exe>.old`。同一次任务里已换过文件的，报告沿用那次的编号。
+- mock 模式下支持 `agent.toml` 动态开关 `mock_upgrade_fail`（`down` / `swap` / `up` / `check` / `storage`）与 `mock_upgrade_busy_secs`。
+
+### 6.9 单服务版本对比与推送升级（`/v1/services/*`）
+
+- 读操作：`GET /v1/services/versions`（只需 Bearer 令牌），纯只读二进制扫描版本与 SHA-256（**严禁执行任何本地或上传二进制**）。
+- 写入操作（需开启 `upgrade.key` 且全部校验 `X-Upgrade-*` HMAC-SHA256，用途见 6.8：`svc_push:<METHOD> <路径>[?k=v&k=v]`（方法大写；路径去掉末尾 `/`；查询参数解码后按键排序，键和值按 RFC 3986 重新编码——只留 `A-Z a-z 0-9 - _ . ~`，其余字节写成大写 `%XX`；没有查询参数就不带 `?`）。签名因此绑着路由和 `service` / `rel_path` / `offset` / `total` / `reset` / `finalize`，换一个就 `403 upgrade_signature`；同名查询参数出现两次回 `400`）：
+  - `PUT /v1/services/upload`：单块上限 **4 MiB**；必须提供 `total > 0`、`offset + body.len() <= total` 且 `total <= 512 MiB`。
+  - `POST /v1/services/compare-path`：路径必须位于 `root` 或显式配置的工程根/浏览根目录内，禁止盘符根目录枚举，单次扫描上限 20,000 文件；`stage: false` 时候选结果放在 `candidate` 字段，不污染 `staged`。
+  - `POST /v1/services/stage-clear`、`POST /v1/services/upgrade`、`POST /v1/services/rollback`：升级时按 `dependents(svc)` 停靠上游并在健康检查通过后恢复启动及清理暂存目录；无旧备份且启动失败时删除新写入目标。
+  - 换文件、换回的目标必须落在安装根里面（`stack.toml` 里的绝对路径、带 `..` 的路径、经联接点绕出去的都不动手）；`compare-path` 找到的候选按解析后的真实位置再判一次允许范围，暂存时遇到符号链接 / 联接点就停。
+  - `POST /v1/services/rollback` 成功后那份备份就用掉了；没有备份（没升过，或已换回过一次）回 `409 nothing_to_rollback`。
+  - 换前端目录是两步改名；代理启动时若发现 `www` 不在而旁边有 `.www-old-<pid>`，会把它改回 `www`。
+
+### 6.10 免令牌模式与跨源（`no_auth` / `cors_origins`）
+
+- `agent.toml` 中 `no_auth = true`（缺省 `false`）：仅放行只读 `GET` 接口；写接口（`POST` / `PUT` 等）仍强制要求 `Bearer` 令牌。免令牌模式下**不输出任何 CORS 应答头**（含 `OPTIONS`）。
+- 令牌模式下按 `cors_origins` 控制跨源：空列表放行所有 `Origin`（`*`）；非空列表仅对命中来源回显 `Access-Control-Allow-Origin` 并带 `Vary: Origin`。允许的请求头含 `Authorization, Content-Type, X-Client, X-Upgrade-Key-Id, X-Upgrade-Nonce, X-Upgrade-Signature`。
+
 ---
 
 ## 7. 安全（服务端）
@@ -322,7 +376,7 @@
 - **监听**：`<根>\run\gui\agent.toml` 的 `listen`，**缺省 `127.0.0.1:8600`**；远程要显式改成 `0.0.0.0:8600` 或某块网卡的地址（命令行 `--listen` 优先）。端口不许在保护名单里（本机已知别人的端口 + stack.toml `[guard] protect_ports`）。按安装根取名的单实例互斥量 `Local\AiosDeployDashAgent-<根路径 SHA-256 前 16 位>`，第二个实例退出码 2。
 - **防火墙、登录自启**（安装类子命令，不过网）：`open-firewall`、`install-autostart`、`uninstall-autostart` **缺省只打印**要执行的命令（`--dry-run` 同义），加 `--apply` 才执行。`open-firewall` 的规则只放入站 TCP 本端口、只限代理的 exe、只在 Domain / Private，对方地址缺省本网段 `remoteip=localsubnet`；`--remote-ip <网段>` 可以换成具体的地址、网段、范围，`any`、`/0`、比 IPv4 /8（IPv6 /7）还宽的都不收——没有「不限地址」。
 - **令牌**：第一次起来时生成（32 字节系统随机数，base64url 不带 `=`，43 个字），写 `<根>\run\gui\agent.token`：先建空文件、`icacls /inheritance:r /grant:r *<当前账户 SID>:(F)`，再写内容、改名就位〔出入：设计写 `:R`；这里给当前账户 `(F)`，换令牌要改写文件；别的账户一样没有任何权限〕。内存里只留 SHA-256，比较是常量时间（`subtle`）。令牌文件换了（`rotate-token`）代理自己重读，旧令牌立刻 401。令牌不进日志、不进审计、`Debug` 打成 `••••`。
-- **401**：每次延迟 300 毫秒；同一来源一分钟超过 20 次就延迟 2 秒。记审计（刷屏时每 20 次记一次）。
+- **401**：按来源 IP 轻量令牌桶限流（桶内短延迟、超阈值后立即拒绝不阻塞连接槽位），记审计（刷屏时每 20 次记一次）。
 - **审计**：`<根>\logs\gui\agent-audit.jsonl`，一行一个 JSON `{ t, from_ip, client, action, args, job_id, confirm, result }`；满 10 MB 改名 `.1`（盖掉旧的 `.1`）。`action`：`job.<kind>`（含被 400 / 409 / 501 挡下的，`result` 写原因）、`job.cancel`、`queue.pause` / `queue.resume`、`debug.fault` / `debug.fixture`、`auth.401`。`args` 是请求里的 `args`（没有口令）。
 - **能做的事的上限**：只会把白名单命令交给后端（第 5 节那张表）、读白名单文件、探路径（不列目录）、转发队列开关。没有「执行任意命令」「读任意文件」「写任意配置」的接口。
 - 代理自己的日志：`<根>\logs\gui\agent.log`（满 10 MB 改名 `.1`），也进 `agent` 日志来源。
@@ -331,7 +385,7 @@
 
 ## 8. 代理侧接口（不过网，给面板的适配器看）
 
-`deploy_agent::AgentBackend` 和面板的 `StackDriver` 一一对应：`start(sink: EventSink)` ↔ `start(events)`，`send(BackendCommand)` ↔ `send(Command)`，`shutdown()` ↔ `shutdown(keep_services)`（服务一律留着），`label()` ↔ `source_label()`，`is_mock()` ↔ `!is_real()`；另有带缺省实现的 `can_stop_single_service()`（缺省 true；包真实驱动的适配器应返回 false）。`BackendEvent` 与 `UiEvent` 同名同序，`BackendCommand` 与 `Command` 同名同序，`deploy_agent::JobKind` 对 `model::JobKind`。入口：`run_agent(AgentConfig, Box<dyn AgentBackend>)`（阻塞，已有实例时返回 `AlreadyRunning`），`start_agent(…)`（异步，返回 `AgentHandle`，单测和嵌入用）。
+`deploy_agent::AgentBackend` 和面板的 `StackDriver` 一一对应：`start(sink: EventSink)` ↔ `start(events)`，`send(BackendCommand)` ↔ `send(Command)`，`shutdown()` ↔ `shutdown(keep_services)`（服务一律留着），`label()` ↔ `source_label()`，`is_mock()` ↔ `!is_real()`；另有带缺省实现的 `can_stop_single_service()`（缺省 true；真实驱动适配器在受控 `dependents` 检查下同样可放开）。`BackendEvent` 与 `UiEvent` 同名同序，`BackendCommand` 与 `Command` 同名同序，`deploy_agent::JobKind` 对 `model::JobKind`。入口：`run_agent(AgentConfig, Box<dyn AgentBackend>)`（阻塞，已有实例时返回 `AlreadyRunning`），`start_agent(…)`（异步，返回 `AgentHandle`，单测和嵌入用）。
 
 ---
 
@@ -348,8 +402,8 @@
 | 7 | 任务状态 `running` / `done` / `cancelled` / `lost` | 多 `queued`、`rejected` | 代理先收下、再看后端接不接 |
 | 8 | `PUT /v1/config/project` 回自动 `doctor` 的 `job_id` | 同一个任务号，`configure` 两步做完才结束，报告在 `result.doctor`；请求体多 `confirm` | 一个确认框对一个任务 |
 | 9 | 任务输出 `run\gui\jobs\<编号>-<命令>.out.log` | `<编号>.log` + `<编号>.result.json` | 派工单 |
-| 10 | `POST /v1/jobs/<id>/cancel` 能取消（`up` 除外） | 一律 501 | 后端接口（`StackDriver`）里没有取消 |
-| 11 | `stop` / `restart` 等丙路 `-Service`，没有前回 501 | 后端声明不能单独停时 501；模拟后端能做 | 由 `can_stop_single_service()` 决定 |
+| 10 | `POST /v1/jobs/<id>/cancel` 能取消（`up` 除外） | 仅升级类任务在 `wait_idle` 等待空闲阶段可取消，其余回 501 | `wait_idle` 可安全回退队列开关，其余阶段不可中断 |
+| 11 | `stop` / `restart` 等丙路 `-Service`，没有前回 501 | 由 `can_stop_single_service()` 决定；真实模式可放开但受 `dependents` 运行检查保护 | 安全停服且保留兼容 |
 | 12 | 没有 | 新增 `/v1/notices`、快照 `notice_seq` | `UiEvent::Notice` 要有去处 |
 | 13 | 没有 | 新增 `/v1/refresh` | `Command::RefreshNow` |
 | 14 | 只有 `/v1/debug/fault` | 新增 `/v1/debug/fixture`；两者应答带 `history_seed` | `Command::Fixture`、`UiEvent::HistorySeed`（自检要可重现） |
