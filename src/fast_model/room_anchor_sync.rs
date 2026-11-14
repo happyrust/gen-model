@@ -163,6 +163,42 @@ fn build_anchor_statement_blocks(
     statements
 }
 
+fn synced_generation_slot() -> &'static std::sync::Mutex<Option<String>> {
+    static SYNCED_GENERATION: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
+        std::sync::OnceLock::new();
+    SYNCED_GENERATION.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// 作废进程内最近一次已同步到 `SUL_DB` 的常驻房间代号缓存（整库清边 / 清库 / 回退时调用）。
+pub(crate) fn invalidate_synced_generation() {
+    if let Ok(mut guard) = synced_generation_slot().lock() {
+        *guard = None;
+    }
+}
+
+fn is_generation_synced(generation: &str) -> bool {
+    synced_generation_slot()
+        .lock()
+        .is_ok_and(|guard| guard.as_deref() == Some(generation))
+}
+
+fn mark_generation_synced(generation: String) {
+    if let Ok(mut guard) = synced_generation_slot().lock() {
+        *guard = Some(generation);
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ExistingPanelRelateRow {
+    id: surrealdb::sql::Thing,
+    #[serde(rename = "in")]
+    in_thing: Option<surrealdb::sql::Thing>,
+    #[serde(rename = "out")]
+    out_thing: Option<surrealdb::sql::Thing>,
+    #[serde(default)]
+    room_num: Option<String>,
+}
+
 /// 将 `model` 的在册房间→面板拓扑与面板标高幂等同步到指定库（测试可传独立 `mem://`）。
 pub(crate) async fn sync_room_anchors_with_hierarchy_on(
     db: &Surreal<Any>,
@@ -205,7 +241,7 @@ pub(crate) async fn sync_room_anchors_with_hierarchy_on(
     }
 
     let cleanup_sql = if panel_owners.is_empty() {
-        "DELETE room_panel_anchor;".to_string()
+        "DELETE room_panel_anchor; DELETE room_panel_relate;".to_string()
     } else {
         format!("DELETE room_panel_anchor WHERE generation != '{escaped_gen}';")
     };
@@ -215,11 +251,68 @@ pub(crate) async fn sync_room_anchors_with_hierarchy_on(
         .check()
         .context("清理过期 room_panel_anchor 执行失败")?;
 
+    if !panel_owners.is_empty() {
+        // 清理已从在册房间中删除或改名退册的旧 `room_panel_relate` 边：上面循环只对仍在
+        // `model.map.rooms` 里的房间/面板执行过删插，整间房退册后必须由这里补清，确保与从零初始化一致。
+        let expected_edges: HashMap<String, (String, String, &str)> = panel_owners
+            .iter()
+            .map(|(&panel, &(room_refno, room_num))| {
+                (
+                    format!("{room_refno}_{panel}"),
+                    (record_id_of(room_refno), record_id_of(panel), room_num),
+                )
+            })
+            .collect();
+        let existing_rows: Vec<ExistingPanelRelateRow> = db
+            .query("SELECT id, in, out, room_num FROM room_panel_relate;")
+            .await
+            .context("查询现有 room_panel_relate 失败")?
+            .check()
+            .context("查询现有 room_panel_relate 语句失败")?
+            .take(0)
+            .context("解码现有 room_panel_relate 失败")?;
+        let stale_deletes: Vec<String> = existing_rows
+            .into_iter()
+            .filter_map(|row| {
+                let id_raw = row.id.id.to_raw();
+                let keep = row.id.tb == "room_panel_relate"
+                    && expected_edges.get(&id_raw).is_some_and(|(in_id, out_id, room_num)| {
+                        row.in_thing
+                            .as_ref()
+                            .is_some_and(|t| t.tb == "pe" && t.id.to_raw() == *in_id)
+                            && row
+                                .out_thing
+                                .as_ref()
+                                .is_some_and(|t| t.tb == "pe" && t.id.to_raw() == *out_id)
+                            && row.room_num.as_deref() == Some(*room_num)
+                    });
+                (!keep).then(|| format!("DELETE {};", row.id))
+            })
+            .collect();
+        for chunk in stale_relate_chunks(&stale_deletes) {
+            let mut tx = String::from("BEGIN TRANSACTION;\n");
+            for stmt in chunk {
+                tx.push_str(stmt);
+                tx.push('\n');
+            }
+            tx.push_str("COMMIT TRANSACTION;");
+            db.query(tx)
+                .await
+                .context("清理过期 room_panel_relate 事务送达失败")?
+                .check()
+                .context("清理过期 room_panel_relate 事务提交失败")?;
+        }
+    }
+
     Ok(AnchorSyncStats {
         rooms: model.map.rooms.len(),
         panels: panel_owners.len(),
         generation,
     })
+}
+
+fn stale_relate_chunks(statements: &[String]) -> impl Iterator<Item = &[String]> {
+    statements.chunks(STATEMENTS_PER_TX)
 }
 
 /// 按当前构建配置的 [`RoomHierarchy`] 同步房间与面板锚点。
@@ -238,16 +331,25 @@ pub(crate) async fn sync_room_anchors_on(
 }
 
 /// 进程主库（`SUL_DB`）尽力同步入口：未连接库（纯单元测试 / read-through 镜像未连）时静默跳过，
-/// 其它错误告警不阻断常驻房间模型就绪。
+/// 其它错误告警不阻断常驻房间模型就绪；若本进程已成功同步过同一代 `input_version()` 且未作废则直接跳过。
 pub(crate) async fn sync_room_anchors_best_effort(model: &ResidentRoomModel) {
-    if let Err(error) = sync_room_anchors_on(&aios_core::SUL_DB, model).await {
-        let rendered = format!("{error:#}");
-        if rendered.contains("Connection uninitialised") {
-            return;
+    let generation = model.input_version();
+    if is_generation_synced(&generation) {
+        return;
+    }
+    match sync_room_anchors_on(&aios_core::SUL_DB, model).await {
+        Ok(stats) => {
+            mark_generation_synced(stats.generation);
         }
-        eprintln!(
-            "[房间锚点] room_panel_anchor 同步未落库（常驻模型照常就绪）: {rendered}"
-        );
+        Err(error) => {
+            let rendered = format!("{error:#}");
+            if rendered.contains("Connection uninitialised") {
+                return;
+            }
+            eprintln!(
+                "[房间锚点] room_panel_anchor 同步未落库（常驻模型照常就绪）: {rendered}"
+            );
+        }
     }
 }
 
@@ -475,5 +577,127 @@ mod tests {
         assert_eq!(anchor_a2["min_z"], 100.0);
         assert_eq!(anchor_a2["max_z"], 3200.0);
         assert!(anchor_b2.is_none(), "stale anchor_b must be pruned");
+    }
+
+    #[tokio::test]
+    async fn sync_room_anchors_prunes_stale_room_panel_relate_when_room_is_removed_or_renamed() {
+        let db = surrealdb::engine::any::connect("mem://")
+            .await
+            .expect("mem boots");
+        db.use_ns("test")
+            .use_db("room_anchor_prune_relate")
+            .await
+            .expect("select db");
+
+        let room_a = RefnoEnum::from("24381_200");
+        let panel_a = RefnoEnum::from("24381_201");
+        let room_b = RefnoEnum::from("24381_210");
+        let panel_b = RefnoEnum::from("24381_211");
+        let model_v1 = ResidentRoomModel::assemble(
+            ResidentManifest {
+                form: ResidentForm::Published,
+                key: "k-rel-1".into(),
+            },
+            vec![
+                RoomGroup {
+                    room: room_a,
+                    name: "/1RX-RM01-R144-VOLU".into(),
+                    panels: vec![panel_a],
+                },
+                RoomGroup {
+                    room: room_b,
+                    name: "/1RX-RM02-R205-VOLU".into(),
+                    panels: vec![panel_b],
+                },
+            ],
+            room_panel_map_from_groups(
+                vec![
+                    (room_a, "R144".to_string(), vec![panel_a]),
+                    (room_b, "R205".to_string(), vec![panel_b]),
+                ],
+                |_| true,
+            ),
+            vec![
+                sample_inst(panel_a, 0.0, 2500.0),
+                sample_inst(panel_b, 0.0, 2500.0),
+            ],
+            Arc::new(MeshCache::default()),
+        );
+        sync_room_anchors_with_hierarchy_on(&db, &model_v1, RoomHierarchy::Hd)
+            .await
+            .expect("sync v1");
+
+        // 模拟 room_a 被删除或改名不再匹配 room_key_word：只剩 room_b。
+        let model_v2 = ResidentRoomModel::assemble(
+            ResidentManifest {
+                form: ResidentForm::Published,
+                key: "k-rel-2".into(),
+            },
+            vec![RoomGroup {
+                room: room_b,
+                name: "/1RX-RM02-R205-VOLU".into(),
+                panels: vec![panel_b],
+            }],
+            room_panel_map_from_groups(vec![(room_b, "R205".to_string(), vec![panel_b])], |_| {
+                true
+            }),
+            vec![sample_inst(panel_b, 0.0, 2500.0)],
+            Arc::new(MeshCache::default()),
+        );
+        sync_room_anchors_with_hierarchy_on(&db, &model_v2, RoomHierarchy::Hd)
+            .await
+            .expect("sync v2");
+
+        #[derive(serde::Deserialize)]
+        struct RelRow {
+            id: surrealdb::sql::Thing,
+            room_num: String,
+        }
+        let rows: Vec<RelRow> = db
+            .query("SELECT id, room_num FROM room_panel_relate;")
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert_eq!(rows.len(), 1, "retiring room_a must prune its room_panel_relate edge");
+        assert_eq!(rows[0].id.id.to_raw(), "24381_210_24381_211");
+        assert_eq!(rows[0].room_num, "R205");
+
+        // 所有房间清空时：room_panel_relate 与 room_panel_anchor 同步归零。
+        let model_empty = ResidentRoomModel::assemble(
+            ResidentManifest {
+                form: ResidentForm::Published,
+                key: "k-rel-empty".into(),
+            },
+            vec![],
+            room_panel_map_from_groups(vec![], |_| true),
+            vec![],
+            Arc::new(MeshCache::default()),
+        );
+        sync_room_anchors_with_hierarchy_on(&db, &model_empty, RoomHierarchy::Hd)
+            .await
+            .expect("sync empty");
+        let remaining: Vec<RelRow> = db
+            .query("SELECT id, room_num FROM room_panel_relate;")
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert!(remaining.is_empty(), "empty room model must leave zero room_panel_relate");
+    }
+
+    #[test]
+    fn synced_generation_cache_tracks_and_invalidates_generation() {
+        invalidate_synced_generation();
+        assert!(!is_generation_synced("gen-alpha"));
+        mark_generation_synced("gen-alpha".to_string());
+        assert!(is_generation_synced("gen-alpha"));
+        assert!(!is_generation_synced("gen-beta"));
+        invalidate_synced_generation();
+        assert!(!is_generation_synced("gen-alpha"));
     }
 }

@@ -858,7 +858,7 @@ impl Service {
 
     /// 最近一条落在 `dbnum` 且右端 == `end` 的数据批次任务。
     pub fn latest_task(&self, dbnum: u32, end: u32) -> Option<Value> {
-        let list = self.get("tasks?limit=20")?;
+        let list = self.get("tasks?limit=50&kind=data_batch")?;
         let tasks = list.get("tasks")?.as_array()?;
         let entry = tasks.iter().find(|task| {
             task.get("dbnum").and_then(Value::as_u64) == Some(dbnum as u64)
@@ -875,7 +875,7 @@ impl Service {
     /// 对账轮会反复重跑同一个右端——`AIOS_WATCH_RECONCILE_SECS` 调短时 `/tasks` 里几乎总有一条在跑的，
     /// 只看「最新一条」就永远等不到终态（2026-10-26 实跑踩过，用例整窗超时）。
     pub fn latest_terminal_task(&self, dbnum: u32, end: u32) -> Option<Value> {
-        let list = self.get("tasks?limit=20")?;
+        let list = self.get("tasks?limit=50&kind=data_batch")?;
         let tasks = list.get("tasks")?.as_array()?;
         let entry = tasks.iter().find(|task| {
             task.get("dbnum").and_then(Value::as_u64) == Some(dbnum as u64)

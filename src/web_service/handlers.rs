@@ -1043,9 +1043,14 @@ pub(crate) async fn clear_room_rebuild_edges_on(
 ) -> Result<surrealdb::Response, surrealdb::Error> {
     // One request is not one transaction: failure of either invalidation must
     // roll back both edge deletes, otherwise old credentials can certify empty edges.
-    db.query("BEGIN TRANSACTION; DELETE room_relate; DELETE room_panel_relate; DELETE room_panel_anchor; UPDATE dbnum_watermark SET model_room_generation = NONE, model_room_stray_generations = []; UPSERT room_build:main SET room_update_record = NONE, room_updated_at = NONE; COMMIT TRANSACTION;")
+    let res = db
+        .query("BEGIN TRANSACTION; DELETE room_relate; DELETE room_panel_relate; DELETE room_panel_anchor; UPDATE dbnum_watermark SET model_room_generation = NONE, model_room_stray_generations = []; UPSERT room_build:main SET room_update_record = NONE, room_updated_at = NONE; COMMIT TRANSACTION;")
         .await
-        .and_then(|response| response.check())
+        .and_then(|response| response.check())?;
+    if std::ptr::eq(db, &*aios_core::SUL_DB) {
+        crate::fast_model::room_anchor_sync::invalidate_synced_generation();
+    }
+    Ok(res)
 }
 
 /// 「重新生成房间」的后台本体。全表清边与凭据作废在同一事务中，失败一起回滚；
@@ -1091,6 +1096,7 @@ async fn run_rooms_rebuild() {
             false
         }
     };
+    crate::fast_model::room_anchor_sync::invalidate_synced_generation();
     crate::fast_model::room_anchor_sync::sync_room_anchors_best_effort(&outcome.model).await;
     let cleared = crate::data_interface::room_reverse::clear_all();
     if cleared > 0 {
