@@ -567,6 +567,35 @@ pub(crate) async fn durable_records_of_root(
     Ok(records)
 }
 
+/// 与 [`durable_records_of_root`] 同一批行，只返回行数。
+///
+/// 缓存命中要的是「画得出来的有几条」，不是行本身。整根投影再 `.len()` 会把包围盒和
+/// 世界变换都解出来，冷启动后每次 `/model/generate` 都付这一笔。
+pub(crate) async fn durable_renderable_count(
+    db: &Surreal<Any>,
+    root: RefnoEnum,
+) -> anyhow::Result<usize> {
+    #[derive(serde::Deserialize)]
+    struct CountRow {
+        n: i64,
+    }
+    let packed = root.refno().0;
+    let owner = root.to_pe_key();
+    let mut response = db
+        .query(durable_count_sql(packed, &owner))
+        .await?
+        .check()?;
+    let mut total = 0usize;
+    for index in 0..2 {
+        let rows: Vec<CountRow> = response.take(index)?;
+        total += rows
+            .into_iter()
+            .map(|row| usize::try_from(row.n).unwrap_or(0))
+            .sum::<usize>();
+    }
+    Ok(total)
+}
+
 /// 冷读要不要先读行上的扁平副本（A6，2026-11-10）。缺省开；环境变量 `AIOS_MODEL_RECORDS_FLAT_READ=0` 退回逐条解引用的
 /// 旧写法。两种写法回的内容相同（`flat_and_dereferencing_cold_reads_return_the_same_rows` + 真库逐条对拍），开关只为
 /// 两件事：在同一个二进制上量前后差；出了意外不必重编就能退回。进程启动后读一次。
@@ -751,7 +780,6 @@ fn durable_records_sql(packed: u64, owner: &str) -> String {
 
 /// 一根名下两张表各有多少行：两路作用域并起来、只数 id、不分页，`inst_relate` 一句、`tubi_relate` 一句。
 /// 冷读翻页的真库只读对拍拿它当准数（`model_record_reader_bench`）——谓词与翻页那一句同一份（[`durable_scope_reads`]）。
-#[cfg(test)]
 pub(super) fn durable_count_sql(packed: u64, owner: &str) -> String {
     ["inst_relate", "tubi_relate"]
         .map(|table| {
