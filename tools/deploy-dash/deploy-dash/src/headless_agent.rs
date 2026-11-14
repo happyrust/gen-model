@@ -1,15 +1,13 @@
 //! 不带界面库的代理 exe：`deploy-dash.exe --agent` 里「真实后端」那一半（代理库 + stack 驱动），不链 GPUI 的窗口和绘制。
 //! 给起不了面板 exe 的老系统用（Windows Server 2012 R2 这类：系统里没有面板 exe 要的 Win10 函数）。
 //!
-//! deploy-dash-agent.exe --root <离线包解开的目录> [--listen 127.0.0.1:8600] [--mock]
+//! deploy-dash-agent.exe --root <离线包解开的目录> [--listen 127.0.0.1:8600] [--mock] [--no-auth]
+//! deploy-dash-agent.exe --root <根> --takeover <旧进程PID> [--listen …]   自更新接管模式（U5）
+//! deploy-dash-agent.exe --self-test [--root <根>] [--listen …]           快速健康校验（U5 试跑用）
 //! deploy-dash-agent.exe show-token|rotate-token --root <根>
+//! deploy-dash-agent.exe upgrade-key --root <根> [--rotate|--disable|--id]
 //!
-//! 只看驱动（`--watch`：按 <目录>\watch.toml 看一套不是发布包装的部署，会改东西的请求一律拒绝）还没有单测、没交付，
-//! 关在特性 `watch-driver` 后面（缺省关）：缺省编出来的 exe 不认 `--watch`，`watch.rs` 也不编进去。
-//! 它和面板 `deploy-dash.exe upgrade --watch`（盯来源包自动升级）不是一回事。
-//!
-//! 退出码：0 正常；1 出错；2 这个根上已经有一个代理。安装类子命令（防火墙、登录自启）只在面板 exe 的 `--agent` 里。
-//! 模块原样引面板的源文件；没用上的那部分不进可执行文件（导入表里只有代理路径真正调到的系统函数）。
+//! 退出码：0 正常；1 出错；2 这个根上已经有一个代理（或接管超时）。
 #![allow(dead_code)]
 
 mod agent_adapter;
@@ -31,6 +29,7 @@ mod ui {
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tracing_subscriber::Layer as _;
 use tracing_subscriber::filter::LevelFilter;
@@ -40,8 +39,12 @@ use crate::data::mock::{MockDriver, MockOptions};
 use crate::data::stack::{StackCliDriver, StackOptions};
 use crate::data::{Fixture, StackDriver};
 
+const TAKEOVER_WAIT_SECS: u64 = 15;
+
 const USAGE_BASE: &str = "用法：
-  deploy-dash-agent --root <离线包解开的目录> [--listen 127.0.0.1:8600] [--mock] [--no-auth]
+  deploy-dash-agent --root <离线包解开的目录> [--listen 127.0.0.1:8600] [--mock] [--no-auth] [--takeover <旧PID>]
+  deploy-dash-agent --self-test [--root <根>] [--listen 127.0.0.1:8600]
+  deploy-dash-agent --version
   deploy-dash-agent show-token|rotate-token --root <根>
   deploy-dash-agent upgrade-key --root <根> [--rotate|--disable|--id]   升级密钥（设计 5.9）
   --no-auth 免令牌：只开放查看，改动照旧要令牌；只在受控内网用";
@@ -60,6 +63,78 @@ fn main() {
     std::process::exit(run());
 }
 
+#[derive(Debug, Default)]
+struct ParsedArgs {
+    root: Option<PathBuf>,
+    listen: Option<String>,
+    mock: bool,
+    no_auth: bool,
+    self_test: bool,
+    version: bool,
+    takeover: Option<u32>,
+    sub: Option<String>,
+    key_rotate: bool,
+    key_disable: bool,
+    key_id_only: bool,
+    #[cfg(feature = "watch-driver")]
+    watch: bool,
+}
+
+fn parse_args(raw: &[String]) -> Result<Option<ParsedArgs>, String> {
+    let mut a = ParsedArgs::default();
+    let mut it = raw.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--root" => {
+                let Some(v) = it.next() else { return Err("--root 后面要给目录".into()) };
+                a.root = Some(PathBuf::from(v));
+            }
+            "--listen" => {
+                let Some(v) = it.next() else { return Err("--listen 后面要给「地址:端口」".into()) };
+                a.listen = Some(v.clone());
+            }
+            "--takeover" => {
+                let Some(v) = it.next() else { return Err("--takeover 后面要给旧代理 PID".into()) };
+                let pid: u32 = v.parse().map_err(|_| format!("--takeover 的 PID 要是正整数，收到 {v:?}"))?;
+                if pid == 0 {
+                    return Err("--takeover 的 PID 不能为 0".into());
+                }
+                a.takeover = Some(pid);
+            }
+            "--mock" => a.mock = true,
+            "--no-auth" => a.no_auth = true,
+            "--self-test" => a.self_test = true,
+            "--version" | "-V" => a.version = true,
+            #[cfg(feature = "watch-driver")]
+            "--watch" => a.watch = true,
+            "--rotate" => a.key_rotate = true,
+            "--disable" => a.key_disable = true,
+            "--id" => a.key_id_only = true,
+            "show-token" | "rotate-token" | "upgrade-key" if a.sub.is_none() => a.sub = Some(arg.clone()),
+            "-h" | "--help" => return Ok(None),
+            other => return Err(format!("不认识的参数 {other}")),
+        }
+    }
+    if (a.key_rotate || a.key_disable || a.key_id_only) && a.sub.as_deref() != Some("upgrade-key") {
+        return Err("--rotate、--disable、--id 只给 upgrade-key 子命令使用".into());
+    }
+    if a.takeover.is_some() && a.sub.is_some() {
+        return Err("--takeover 不能和子命令一起用".into());
+    }
+    Ok(Some(a))
+}
+
+fn cleanup_old_exe() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(name) = exe.file_name().and_then(|n| n.to_str())
+    {
+        let old = exe.with_file_name(format!("{name}.old"));
+        if old.exists() {
+            let _ = std::fs::remove_file(&old);
+        }
+    }
+}
+
 fn run() -> i32 {
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 
@@ -67,46 +142,58 @@ fn run() -> i32 {
     // stack.ps1 停数据库时发的 Ctrl+C 就没人理。恢复缺省处理，之后起的进程不再继承。
     let ctrl_c_kept = if unsafe { SetConsoleCtrlHandler(None, 0) } != 0 { None } else { Some(std::io::Error::last_os_error()) };
 
-    let (mut root, mut listen, mut mock, mut no_auth, mut sub) = (None, None, false, false, None);
-    // upgrade-key 的三个开关（设计 5.9）
-    let (mut key_rotate, mut key_disable, mut key_id_only) = (false, false, false);
-    #[cfg(feature = "watch-driver")]
-    let mut watch = false;
-    let mut it = std::env::args().skip(1);
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--root" => root = it.next().map(PathBuf::from),
-            "--listen" => listen = Some(it.next().unwrap_or_default()),
-            "--mock" => mock = true,
-            "--no-auth" => no_auth = true,
-            #[cfg(feature = "watch-driver")]
-            "--watch" => watch = true,
-            "--rotate" if sub.as_deref() == Some("upgrade-key") => key_rotate = true,
-            "--disable" if sub.as_deref() == Some("upgrade-key") => key_disable = true,
-            "--id" if sub.as_deref() == Some("upgrade-key") => key_id_only = true,
-            "show-token" | "rotate-token" | "upgrade-key" if sub.is_none() => sub = Some(arg),
-            "-h" | "--help" => {
-                println!("{}", usage());
-                return 0;
-            }
-            other => {
-                eprintln!("不认识的参数 {other}\n{}", usage());
-                return 1;
-            }
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let args = match parse_args(&raw) {
+        Ok(Some(a)) => a,
+        Ok(None) => {
+            println!("{}", usage());
+            return 0;
         }
-    }
-    let Some(root) = root else {
-        eprintln!("要给 --root <离线包解开的目录>\n{}", usage());
-        return 1;
+        Err(e) => {
+            eprintln!("{e}\n{}", usage());
+            return 1;
+        }
     };
-    let root = canonical_root(&root);
-    let listen = match listen.as_deref().map(str::parse::<std::net::SocketAddr>).transpose() {
+
+    if args.version {
+        println!("deploy-dash-agent {}", env!("CARGO_PKG_VERSION"));
+        return 0;
+    }
+
+    let listen = match args.listen.as_deref().map(str::parse::<std::net::SocketAddr>).transpose() {
         Ok(l) => l,
         Err(_) => {
             eprintln!("--listen 要写成「地址:端口」，例如 127.0.0.1:8600");
             return 1;
         }
     };
+
+    if args.self_test {
+        if let Some(r) = &args.root {
+            let root = canonical_root(r);
+            match deploy_agent::AgentConfig::load(&root, listen) {
+                Ok(cfg) => {
+                    let protect = deploy_agent::config::stack_protect_ports(&cfg.stack_toml_path());
+                    if let Err(e) = cfg.check_listen(&protect) {
+                        eprintln!("自检未通过：{e:#}");
+                        return 1;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("自检读不了配置：{e:#}");
+                    return 1;
+                }
+            }
+        }
+        println!("ok deploy-dash-agent {}", env!("CARGO_PKG_VERSION"));
+        return 0;
+    }
+
+    let Some(root) = args.root else {
+        eprintln!("要给 --root <离线包解开的目录>\n{}", usage());
+        return 1;
+    };
+    let root = canonical_root(&root);
     let mut cfg = match deploy_agent::AgentConfig::load(&root, listen) {
         Ok(c) => c,
         Err(e) => {
@@ -116,10 +203,10 @@ fn run() -> i32 {
     };
     // 不带界面库的代理：清单里的 agent_exe.kind 是 headless（能单独升）；面板 exe 的 --agent 身份是 panel。
     cfg.headless = true;
-    if no_auth {
+    if args.no_auth {
         cfg.no_auth = true;
     }
-    match sub.as_deref() {
+    match args.sub.as_deref() {
         Some("show-token") => {
             return match deploy_agent::install::show_token(&cfg) {
                 Ok(t) => {
@@ -144,12 +231,14 @@ fn run() -> i32 {
                 }
             };
         }
-        Some("upgrade-key") => return upgrade_key_command(&root, key_rotate, key_disable, key_id_only),
+        Some("upgrade-key") => return upgrade_key_command(&root, args.key_rotate, args.key_disable, args.key_id_only),
         _ => {}
     }
 
+    cleanup_old_exe();
+
     #[cfg(feature = "watch-driver")]
-    let watched: Option<Box<dyn StackDriver>> = if watch {
+    let watched: Option<Box<dyn StackDriver>> = if args.watch {
         match watch::load(&root) {
             Ok(spec) => Some(Box::new(watch::WatchDriver::new(spec))),
             Err(e) => {
@@ -162,13 +251,13 @@ fn run() -> i32 {
     };
     #[cfg(not(feature = "watch-driver"))]
     let watched: Option<Box<dyn StackDriver>> = None;
-    let what = if mock { "模拟数据" } else { "真实服务（stack）" };
+    let what = if args.mock { "模拟数据" } else { "真实服务（stack）" };
     #[cfg(feature = "watch-driver")]
     let what = if watched.is_some() { "只看（watch.toml）" } else { what };
 
     let driver: Box<dyn StackDriver> = if let Some(d) = watched {
         d
-    } else if mock {
+    } else if args.mock {
         Box::new(MockDriver::new(MockOptions { start: Fixture::Unconfigured, ports: MockDriver::pick_ports(), root: root.display().to_string() }))
     } else {
         // 同面板 exe：stack 命令的输出放 run\gui\jobs\stack\，run\gui\jobs\ 下是代理自己的 <编号>.log / .result.json
@@ -185,6 +274,50 @@ fn run() -> i32 {
     if let Some(e) = ctrl_c_kept {
         tracing::warn!(target: "app", "恢复 Ctrl+C 的缺省处理没成（{e}）：stack 停数据库时它可能收不到 Ctrl+C，会等满 30 秒再被直接结束");
     }
+
+    let _takeover_guard = if let Some(old_pid) = args.takeover {
+        let protect = deploy_agent::config::stack_protect_ports(&cfg.stack_toml_path());
+        if let Err(e) = cfg.check_listen(&protect) {
+            eprintln!("{e:#}");
+            return 1;
+        }
+        tracing::info!(target: "app", "接管模式（--takeover {old_pid}）：等待旧代理释放互斥量与端口 {}…", cfg.listen);
+        let deadline = Instant::now() + Duration::from_secs(TAKEOVER_WAIT_SECS);
+        let mutex_name = deploy_agent::sys::instance_mutex_name(&cfg.root);
+        let guard = loop {
+            match deploy_agent::sys::acquire_single_instance(&mutex_name) {
+                Ok(Some(g)) => break g,
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+                Ok(None) => {
+                    eprintln!("接管超时：旧代理（PID {old_pid}）在 {TAKEOVER_WAIT_SECS} 秒内未释放单实例互斥量");
+                    return 2;
+                }
+                Err(e) => {
+                    eprintln!("拿单实例互斥量失败：{e}");
+                    return 1;
+                }
+            }
+        };
+        // 再等旧代理释放监听端口
+        loop {
+            match std::net::TcpListener::bind(cfg.listen) {
+                Ok(probe) => {
+                    drop(probe);
+                    break;
+                }
+                Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+                Err(e) => {
+                    eprintln!("接管超时：旧代理（PID {old_pid}）在 {TAKEOVER_WAIT_SECS} 秒内未释放端口 {}：{e}", cfg.listen);
+                    return 1;
+                }
+            }
+        }
+        cfg.single_instance = false;
+        Some(guard)
+    } else {
+        None
+    };
+
     match deploy_agent::run_agent(cfg, Box::new(adapter)) {
         Ok(()) => 0,
         Err(e) if e.downcast_ref::<deploy_agent::AlreadyRunning>().is_some() => {
@@ -280,5 +413,22 @@ fn upgrade_key_command(root: &Path, rotate: bool, disable: bool, id_only: bool) 
             eprintln!("{e:#}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_takeover_self_test_and_rejects_unknown() {
+        let ok = parse_args(&["--root".into(), "D:\\r".into(), "--takeover".into(), "1234".into()]).unwrap().unwrap();
+        assert_eq!(ok.takeover, Some(1234));
+        let st = parse_args(&["--self-test".into()]).unwrap().unwrap();
+        assert!(st.self_test);
+        assert!(parse_args(&["unknown-pos".into()]).unwrap_err().contains("不认识的参数"));
+        assert!(parse_args(&["--takeover".into(), "0".into()]).unwrap_err().contains("不能为 0"));
+        assert!(parse_args(&["upgrade-key".into(), "--root".into(), "D:\\r".into(), "--rotate".into()]).unwrap().is_some());
+        assert!(parse_args(&["--rotate".into()]).unwrap_err().contains("upgrade-key"));
     }
 }

@@ -6,7 +6,7 @@
 //! - 写：先写同目录的临时文件再改名；原文件读不懂时先备份成 `*.broken`；`schema` 比本面板新、或者读不出来时不改写。
 //! - 令牌用 DPAPI（当前用户范围）加密，存成 `dpapi:<base64>`；换电脑或换用户解不开，那一台标成「要重新输入」。
 //!   内存里是 [`Secret`]：没有 `Display`，`Debug` 只打 `••••`，丢掉时清零。提示文字里从不出现令牌。
-#![allow(dead_code)]
+#![cfg_attr(any(test, not(feature = "remote"), feature = "headless-agent"), allow(dead_code))]
 
 use std::ffi::c_void;
 use std::fmt;
@@ -42,10 +42,6 @@ impl Secret {
     /// 只给两处用：发请求时拼 `Authorization` 头、DPAPI 加密。
     pub fn expose(&self) -> &str {
         &self.0
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
     }
 }
 
@@ -157,6 +153,26 @@ pub struct ServerList {
     pub servers: Vec<ServerEntry>,
 }
 
+/// `panel.toml` 里的 `[upgrade]` 一节（自动升级设置，设计 7.1）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpgradeSettings {
+    pub source_dir: String,
+    pub stage_spec: String,
+    pub pre_command: String,
+    pub parallel_uploads: u32,
+}
+
+impl Default for UpgradeSettings {
+    fn default() -> Self {
+        Self {
+            source_dir: String::new(),
+            stage_spec: String::new(),
+            pre_command: String::new(),
+            parallel_uploads: 2,
+        }
+    }
+}
+
 /// `panel.toml`：面板设置。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PanelSettings {
@@ -164,6 +180,8 @@ pub struct PanelSettings {
     pub list_collapsed: Option<bool>,
     /// 上次选中的服务器（名字；名字在列表里唯一）。
     pub selected: Option<String>,
+    /// 自动升级设置（来源包目录、摆包说明、摆包前命令、并发上传数）。
+    pub upgrade: UpgradeSettings,
 }
 
 /// 读的结果：读不懂的地方变成提示，不会失败。
@@ -198,6 +216,7 @@ impl ClientStore {
         std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|v| Self::at(PathBuf::from(v).join(DIR_NAME)))
     }
 
+    #[cfg(test)]
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -513,6 +532,13 @@ fn render_panel(s: &PanelSettings) -> String {
     if let Some(name) = &s.selected {
         out += &format!("selected = {}\n", quote(name));
     }
+    if s.upgrade != UpgradeSettings::default() {
+        out += "\n[upgrade]\n";
+        out += &format!("source_dir = {}\n", quote(&s.upgrade.source_dir));
+        out += &format!("stage_spec = {}\n", quote(&s.upgrade.stage_spec));
+        out += &format!("pre_command = {}\n", quote(&s.upgrade.pre_command));
+        out += &format!("parallel_uploads = {}\n", s.upgrade.parallel_uploads.clamp(1, 16));
+    }
     out
 }
 
@@ -539,6 +565,30 @@ fn parse_panel(text: &str) -> Loaded<PanelSettings> {
         Some((_, line)) => {
             out.notes.push(format!("{PANEL_FILE} 第 {line} 行：selected 要用引号写成服务器名字"));
             out.damaged = true;
+        }
+    }
+    for sec in doc.sections.iter().filter(|s| s.head == Head::Table("upgrade".into())) {
+        for (key, slot) in [
+            ("source_dir", &mut out.value.upgrade.source_dir),
+            ("stage_spec", &mut out.value.upgrade.stage_spec),
+            ("pre_command", &mut out.value.upgrade.pre_command),
+        ] {
+            match sec.get(key) {
+                Some((Val::Str(s), _)) => *slot = s.trim().to_string(),
+                Some((_, line)) => {
+                    out.notes.push(format!("{PANEL_FILE} 第 {line} 行：{key} 要用引号写成文字"));
+                    out.damaged = true;
+                }
+                None => {}
+            }
+        }
+        match sec.get("parallel_uploads") {
+            Some((Val::Int(n), _)) if (1..=16).contains(n) => out.value.upgrade.parallel_uploads = *n as u32,
+            Some((_, line)) => {
+                out.notes.push(format!("{PANEL_FILE} 第 {line} 行：parallel_uploads 要是 1–16 的整数，按 2 处理"));
+                out.damaged = true;
+            }
+            None => {}
         }
     }
     out
@@ -820,6 +870,7 @@ unsafe extern "system" {
 }
 
 /// DPAPI 加密（当前用户范围、不弹任何界面）。
+#[cfg(test)]
 pub fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
     dpapi_protect_with(plain, ENTROPY)
 }
@@ -839,6 +890,7 @@ pub fn dpapi_protect_with(plain: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>,
 }
 
 /// DPAPI 解密。换了电脑、换了用户、密文被改过都会失败。
+#[cfg(test)]
 pub fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
     dpapi_unprotect_with(cipher, ENTROPY)
 }
@@ -1125,13 +1177,27 @@ mod tests {
         let missing = store.load_panel();
         assert!(missing.notes.is_empty() && !missing.damaged);
         assert_eq!(missing.value, PanelSettings::default());
-        let s = PanelSettings { list_collapsed: Some(true), selected: Some("服务器 \"乙\"".into()) };
+        let s = PanelSettings { list_collapsed: Some(true), selected: Some("服务器 \"乙\"".into()), ..Default::default() };
         store.save_panel(&s).unwrap();
         assert_eq!(store.load_panel().value, s);
         std::fs::write(store.panel_path(), "schema = 1\nlist_collapsed = \"yes\"\nselected = 3\n").unwrap();
         let bad = store.load_panel();
         assert!(bad.damaged && bad.notes.len() == 2);
         assert_eq!(bad.value, PanelSettings::default());
+
+        // [upgrade] 段往返和老文件兼容
+        let up = PanelSettings {
+            list_collapsed: Some(false),
+            selected: Some("乙".into()),
+            upgrade: UpgradeSettings {
+                source_dir: "D:\\pkg\\v2".into(),
+                stage_spec: "D:\\spec.json".into(),
+                pre_command: "pwsh -Command echo ok".into(),
+                parallel_uploads: 3,
+            },
+        };
+        store.save_panel(&up).unwrap();
+        assert_eq!(store.load_panel().value, up);
     }
 
     #[test]

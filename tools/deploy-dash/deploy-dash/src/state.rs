@@ -1,11 +1,14 @@
 //! 面板状态：最新快照、最近 15 分钟的历史、正在跑的任务、选中的服务；
 //! 行状态、整体状态、问题列表都由这里的纯函数算（DASHBOARD-DESIGN 3.3、10.1）。界面只管画。
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::events::{LogLevel, LogLine};
 use crate::model::*;
 use crate::fleet_state::Summary;
+
+static NEXT_LOG_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const WINDOW: Duration = Duration::from_secs(15 * 60);
 pub const STALE_AFTER: Duration = Duration::from_secs(15);
@@ -41,10 +44,6 @@ impl Series {
                 self.pts.push_back((t, *v));
             }
         }
-    }
-
-    pub fn last(&self) -> Option<f64> {
-        self.pts.back().and_then(|p| p.1)
     }
 
     /// 把最近 15 分钟切成 n 段，每段取平均。段里没有点、或只有「当时没有进程」，就是 None（画成缺口，不画成 0）。
@@ -214,24 +213,23 @@ impl LogFilter {
 /// 每个来源一个环形缓冲（各 5,000 行），话多的后端挤不掉 rs-server 那几行错误（DASHBOARD-DESIGN 8.1）。
 pub struct LogStore {
     rings: [VecDeque<(u64, LogLine)>; 6],
-    next_seq: u64,
     pub total: u64,
 }
 
 impl Default for LogStore {
     fn default() -> Self {
-        Self { rings: Default::default(), next_seq: 0, total: 0 }
+        Self { rings: Default::default(), total: 0 }
     }
 }
 
 impl LogStore {
     pub fn push(&mut self, line: LogLine) {
+        let seq = NEXT_LOG_SEQ.fetch_add(1, Ordering::Relaxed);
         let ring = &mut self.rings[line.source.filter_index() - 1];
-        ring.push_back((self.next_seq, line));
+        ring.push_back((seq, line));
         if ring.len() > LOG_RING_CAP {
             ring.pop_front();
         }
-        self.next_seq += 1;
         self.total += 1;
     }
 
@@ -240,12 +238,29 @@ impl LogStore {
     }
 
     /// 按筛选条件合并各来源，按到达顺序，最多 `cap` 行（取最新的）。
+    #[cfg(feature = "remote")]
     pub fn collect(&self, filter: &LogFilter, cap: usize) -> Vec<LogLine> {
         let mut picked: Vec<&(u64, LogLine)> = self
             .rings
             .iter()
             .enumerate()
             .filter(|(i, _)| filter.source == 0 || filter.source == i + 1)
+            .flat_map(|(_, r)| r.iter())
+            .filter(|(_, l)| filter.matches(l))
+            .collect();
+        picked.sort_by_key(|(seq, _)| *seq);
+        let skip = picked.len().saturating_sub(cap);
+        picked.into_iter().skip(skip).map(|(_, l)| l.clone()).collect()
+    }
+
+    /// 合并服务器日志与独立面板日志，按全局到达序号排序，最多 `cap` 行。
+    pub fn collect_merged(&self, extra: &LogStore, filter: &LogFilter, cap: usize) -> Vec<LogLine> {
+        let mut picked: Vec<&(u64, LogLine)> = self
+            .rings
+            .iter()
+            .chain(extra.rings.iter())
+            .enumerate()
+            .filter(|(i, _)| filter.source == 0 || filter.source == (i % 6) + 1)
             .flat_map(|(_, r)| r.iter())
             .filter(|(_, l)| filter.matches(l))
             .collect();
@@ -299,7 +314,6 @@ pub struct Problem {
     pub rank: u8,
     /// 只标在磁贴上、不改变顶栏结论的提醒（琥珀的磁盘、内存）。
     pub machine_only: bool,
-    pub svc: Option<Svc>,
     pub text: String,
     pub fix: Fix,
     pub fix_label: String,
@@ -313,7 +327,6 @@ pub enum StepState {
 }
 
 pub struct JobProgress {
-    pub kind: JobKind,
     pub elapsed: Duration,
     pub steps: Vec<(Svc, StepState, Option<Duration>)>,
 }
@@ -330,6 +343,8 @@ pub struct DiskEval {
     pub delta_15m: Option<f64>,
     /// 手上的历史有几分钟（不到 15 分钟时，「近 N 分钟」照实写 N）。
     pub span_minutes: f64,
+    /// 当前是否切换展示系统盘告警。
+    pub is_sys: bool,
 }
 
 pub struct MemEval {
@@ -347,6 +362,8 @@ pub struct MemEval {
 pub struct DashState {
     pub snapshot: Option<StackSnapshot>,
     pub snapshot_at: Option<Instant>,
+    /// 收到最新快照时的本机墙上时刻（配合 `snapshot.generated_at` 校准跨机时钟差）。
+    pub snapshot_wall: Option<SystemTime>,
     pub snapshot_failures: u32,
     pub last_failure: Option<String>,
     pub metrics: Option<MetricSample>,
@@ -354,6 +371,7 @@ pub struct DashState {
     pub cpu: [Series; 4],
     pub mem: [Series; 4],
     pub disk: Series,
+    pub sys_disk: Series,
     pub commit: Series,
     pub queue: Series,
     pub rows: [StateHist; 4],
@@ -427,6 +445,7 @@ impl DashState {
         }
         self.snapshot = Some(snap);
         self.snapshot_at = Some(now);
+        self.snapshot_wall = Some(SystemTime::now());
         self.snapshot_failures = 0;
         for svc in Svc::ALL {
             let k = self.row_kind(svc);
@@ -441,6 +460,9 @@ impl DashState {
             self.mem[i].push(at, m.per_svc[i].map(|p| p.mem_gb));
         }
         self.disk.push(at, Some(m.disk.free_gb));
+        if m.sys_disk.total_gb > 0.0 || !m.sys_disk.drive.is_empty() {
+            self.sys_disk.push(at, Some(m.sys_disk.free_gb));
+        }
         self.commit.push(at, Some(m.commit_free_gb));
         self.metrics = Some(m);
     }
@@ -539,6 +561,7 @@ impl DashState {
 
     /// 再开面板时任务早就在跑了：`JobStarted` 记的是面板这次看到它的时刻，「用时」改从任务真正开始的时刻算
     /// （代理任务表里的 `started_at`）。只往前挪；各步的起点不知道，不动。
+    #[cfg(any(test, feature = "remote"))]
     pub fn align_job_start(&mut self, id: u64, started_at: SystemTime, now: Instant, wall: SystemTime) {
         let Some(job) = self.job.as_mut().filter(|j| j.id == id) else { return };
         let Ok(ago) = wall.duration_since(started_at) else { return };
@@ -604,7 +627,6 @@ impl DashState {
                         sev: Sev::Red,
                         rank: 10,
                         machine_only: false,
-                        svc: Some(svc),
                         text: format!("{} 异常 · {phrase}", svc.title()),
                         fix: Fix::Restart(svc),
                         fix_label: format!("重启 {}", svc.title()),
@@ -614,7 +636,6 @@ impl DashState {
                     sev: Sev::Amber,
                     rank: 50,
                     machine_only: false,
-                    svc: Some(svc),
                     text: format!("{} 等待 · {}", svc.title(), ReasonCode::WaitingStorageVersion.phrase()),
                     fix: Fix::ViewSvc(svc),
                     fix_label: "看原因".into(),
@@ -629,7 +650,6 @@ impl DashState {
                         sev: Sev::Amber,
                         rank: 30,
                         machine_only: false,
-                        svc: Some(svc),
                         text: format!("后端降级 · {what}"),
                         fix: Fix::ViewSvc(svc),
                         fix_label: "看原因".into(),
@@ -645,7 +665,7 @@ impl DashState {
                 (Sev::Amber, Some(m)) => format!("磁盘偏低 · 约 {m} 分钟到红线"),
                 (Sev::Amber, None) => format!("磁盘偏低 · {} {}", d.drive, crate::ui::format::gb(free)),
             };
-            out.push(Problem { sev, rank: if sev == Sev::Red { 20 } else { 70 }, machine_only: sev == Sev::Amber, svc: None, text, fix: Fix::OpenLogsDir, fix_label: "打开日志目录".into() });
+            out.push(Problem { sev, rank: if sev == Sev::Red { 20 } else { 70 }, machine_only: sev == Sev::Amber, text, fix: Fix::OpenLogsDir, fix_label: "打开日志目录".into() });
         }
         let m = self.mem_eval();
         if let (Some(sev), Some(c)) = (m.sev, m.commit) {
@@ -653,7 +673,6 @@ impl DashState {
                 sev,
                 rank: if sev == Sev::Red { 21 } else { 71 },
                 machine_only: sev == Sev::Amber,
-                svc: None,
                 text: format!("内存{} · 可提交 {}", if sev == Sev::Red { "吃紧" } else { "偏低" }, crate::ui::format::gb(c)),
                 fix: Fix::ViewJobs,
                 fix_label: "看后端任务".into(),
@@ -666,7 +685,6 @@ impl DashState {
                 sev: Sev::Red,
                 rank: 22,
                 machine_only: false,
-                svc: Some(Svc::Backend),
                 text: format!("后端内存超线 · {}", crate::ui::format::gb(b)),
                 fix: Fix::ViewSvc(Svc::Backend),
                 fix_label: "看后端".into(),
@@ -680,7 +698,6 @@ impl DashState {
                 sev: Sev::Red,
                 rank: 40,
                 machine_only: false,
-                svc: None,
                 text: format!("后端任务失败 {} · 近 24 小时", j.failures_24h.len()),
                 fix: Fix::ViewJobs,
                 fix_label: "看失败".into(),
@@ -693,7 +710,6 @@ impl DashState {
                 sev: Sev::Amber,
                 rank: 60,
                 machine_only: false,
-                svc: None,
                 text: format!("自检 {} 项不过", d.problems.len()),
                 fix: Fix::ViewDoctor,
                 fix_label: "看自检结果".into(),
@@ -709,20 +725,24 @@ impl DashState {
             Some(m) => (m.disk.drive.clone(), Some(m.disk.free_gb), m.disk.total_gb),
             None => (String::new(), None, 0.0),
         };
-        let mut minutes_to_red = None;
-        let mut delta_15m = None;
-        let mut span_minutes = 0.0;
-        if let Some((first, last, minutes)) = self.disk.span(now) {
-            span_minutes = minutes;
-            delta_15m = Some(last - first);
-            if first - last > 1.0 && minutes > 1.0 {
-                let slope = (first - last) / minutes;
-                let left = (last - red_line) / slope;
-                if left > 0.0 && left < 360.0 {
-                    minutes_to_red = Some(left.round() as u32);
+        let eval_series = |series: &Series, red: f64| -> (Option<u32>, Option<f64>, f64) {
+            let mut minutes_to_red = None;
+            let mut delta_15m = None;
+            let mut span_minutes = 0.0;
+            if let Some((first, last, minutes)) = series.span(now) {
+                span_minutes = minutes;
+                delta_15m = Some(last - first);
+                if first - last > 1.0 && minutes > 1.0 {
+                    let slope = (first - last) / minutes;
+                    let left = (last - red) / slope;
+                    if left > 0.0 && left < 360.0 {
+                        minutes_to_red = Some(left.round() as u32);
+                    }
                 }
             }
-        }
+            (minutes_to_red, delta_15m, span_minutes)
+        };
+        let (minutes_to_red, delta_15m, span_minutes) = eval_series(&self.disk, red_line);
         let sev = free.and_then(|f| {
             if f < red_line {
                 Some(Sev::Red)
@@ -732,21 +752,33 @@ impl DashState {
                 None
             }
         });
-        // 系统盘同样算（红线 1.5 GB、琥珀 5 GB）；它更糟时磁贴改报系统盘
+        // 系统盘同样算（红线 1.5 GB、琥珀 5 GB）；它更糟时磁贴改报系统盘并切到系统盘走势
         if let Some(m) = &self.metrics {
             let sys = &m.sys_disk;
+            let (sys_m, sys_d, sys_span) = eval_series(&self.sys_disk, 1.5);
             let sys_sev = if sys.free_gb < 1.5 {
                 Some(Sev::Red)
-            } else if sys.free_gb < 5.0 {
+            } else if sys.free_gb < 5.0 || sys_m.is_some_and(|min| min <= 60) {
                 Some(Sev::Amber)
             } else {
                 None
             };
             if sys_sev > sev {
-                return DiskEval { drive: sys.drive.clone(), free: Some(sys.free_gb), total: sys.total_gb, red_line: 1.5, amber_below: 5.0, sev: sys_sev, minutes_to_red: None, delta_15m: None, span_minutes: 0.0 };
+                return DiskEval {
+                    drive: sys.drive.clone(),
+                    free: Some(sys.free_gb),
+                    total: sys.total_gb,
+                    red_line: 1.5,
+                    amber_below: 5.0,
+                    sev: sys_sev,
+                    minutes_to_red: sys_m,
+                    delta_15m: sys_d,
+                    span_minutes: sys_span,
+                    is_sys: true,
+                };
             }
         }
-        DiskEval { drive, free, total, red_line, amber_below: 10.0, sev, minutes_to_red, delta_15m, span_minutes }
+        DiskEval { drive, free, total, red_line, amber_below: 10.0, sev, minutes_to_red, delta_15m, span_minutes, is_sys: false }
     }
 
     pub fn mem_eval(&self) -> MemEval {
@@ -801,7 +833,19 @@ impl DashState {
             };
             steps.push((svc, state, dur));
         }
-        Some(JobProgress { kind: job.kind, elapsed: now.saturating_duration_since(job.started), steps })
+        Some(JobProgress { elapsed: now.saturating_duration_since(job.started), steps })
+    }
+
+    /// 以最近一份快照的 `generated_at` 偏移量校准的服务端当前墙上时刻，消除跨机时钟偏差。
+    pub fn server_now(&self) -> SystemTime {
+        let wall = SystemTime::now();
+        match (self.snapshot.as_ref(), self.snapshot_wall) {
+            (Some(s), Some(sw)) => {
+                let elapsed = wall.duration_since(sw).unwrap_or_default();
+                s.generated_at + elapsed
+            }
+            _ => wall,
+        }
     }
 
     pub fn uptime(&self, svc: Svc) -> Option<Duration> {
@@ -809,7 +853,7 @@ impl DashState {
         if s.pid == 0 {
             return None;
         }
-        SystemTime::now().duration_since(s.started_at?).ok()
+        self.server_now().duration_since(s.started_at?).ok()
     }
 
     /// 整套已运行多久：最早起的那个服务算起。
@@ -824,52 +868,8 @@ impl DashState {
     }
 }
 
-/// ISO 8601 带时区（`2026-11-12T19:20:03+08:00`、`…03.120Z`）→ `SystemTime`，认不出是 None。
-/// 和 `data::remote` 里读代理时间的写法一样（那个不公开）；面板用它读代理任务表里的 `started_at`。
-pub fn parse_iso(s: &str) -> Option<SystemTime> {
-    let s = s.trim();
-    let b = s.as_bytes();
-    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') || b[13] != b':' || b[16] != b':' {
-        return None;
-    }
-    let num = |from: usize, to: usize| s.get(from..to)?.parse::<i64>().ok();
-    let (y, mo, d, h, mi, se) = (num(0, 4)?, num(5, 7)?, num(8, 10)?, num(11, 13)?, num(14, 16)?, num(17, 19)?);
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 60 {
-        return None;
-    }
-    let mut i = 19;
-    let mut nanos = 0u32;
-    if b.get(i) == Some(&b'.') {
-        let start = i + 1;
-        i = start;
-        while i < b.len() && b[i].is_ascii_digit() {
-            i += 1;
-        }
-        let digits: String = s[start..i].chars().take(9).collect();
-        nanos = format!("{digits:0<9}").parse().ok()?;
-    }
-    let tz = &s[i..];
-    let offset = match tz {
-        "Z" | "z" => 0,
-        _ if tz.len() == 6 && (tz.starts_with('+') || tz.starts_with('-')) && tz.as_bytes()[3] == b':' => {
-            let v = tz.get(1..3)?.parse::<i64>().ok()? * 3600 + tz.get(4..6)?.parse::<i64>().ok()? * 60;
-            if tz.starts_with('-') { -v } else { v }
-        }
-        _ => return None,
-    };
-    let secs = days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + se - offset;
-    u64::try_from(secs).ok().map(|v| std::time::UNIX_EPOCH + Duration::new(v, nanos))
-}
-
-/// 公历日期 → 1970-01-01 起的天数（Howard Hinnant 的算法）。
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
+#[cfg(any(test, feature = "remote"))]
+pub use crate::data::parse_iso;
 
 #[cfg(test)]
 mod tests {

@@ -7,7 +7,7 @@
 //! - 汇总：几台正常 / 异常 / 连不上 / 已停止……；跨机点名「最要紧的问题」，优先级同 DASHBOARD-DESIGN 3.3。
 //! - 宽度分档（设计 5.2）：只有一台时不显示列表；窗口不到 1440 折成图标栏；`Ctrl+B` 手动折叠优先。
 //! - 切换服务器：日志换代（带旧代号回来的行一律丢掉），每个来源从那台缓冲的最后 800 行补起。
-#![allow(dead_code)]
+#![cfg_attr(any(test, not(feature = "remote"), feature = "headless-agent"), allow(dead_code))]
 
 use std::cmp::Reverse;
 use std::fmt;
@@ -29,8 +29,10 @@ pub const SILENCE_LIMIT: Duration = Duration::from_secs(30);
 pub const RETRY_STEPS: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(15)];
 pub const AUTH_FAILS_TO_STOP: u32 = 3;
 /// 非选中的服务器多久拉一次摘要。
+#[cfg(test)]
 pub const SUMMARY_EVERY: Duration = Duration::from_secs(5);
 /// 窗口不在前台时选中的那台多久拉一次。
+#[cfg(test)]
 pub const BACKGROUND_EVERY: Duration = Duration::from_secs(5);
 /// 切换服务器时每个日志来源补多少行。
 pub const LOG_BACKFILL: u64 = 800;
@@ -96,6 +98,7 @@ pub fn backoff(failures: u32, denied: u32) -> Option<Duration> {
 }
 
 /// 后台线程用：上一个请求结束后隔多久发下一个。停止自动重试时是 None。
+#[cfg(test)]
 pub fn next_delay(plan: PollPlan, failures: u32, stopped: bool) -> Option<Duration> {
     if stopped {
         None
@@ -148,6 +151,7 @@ impl Conn {
         }
     }
 
+    #[cfg(test)]
     pub fn begin(&mut self, now: Instant) {
         self.in_flight = Some(now);
     }
@@ -204,6 +208,7 @@ impl Conn {
     }
 
     /// 这台现在该不该发下一个请求。
+    #[cfg(test)]
     pub fn due(&self, now: Instant, plan: PollPlan) -> bool {
         if self.in_flight.is_some() || self.stopped {
             return false;
@@ -226,12 +231,31 @@ pub enum Reported {
 }
 
 impl Conn {
-    /// 照数据层的判定显示，不自己再数一遍；`retry_in` 是它说的下次重试还有多久（None = 停了，等人点「重试」）。
-    pub fn mirror(&mut self, reported: Reported, retry_in: Option<Duration>, now: Instant, wall: SystemTime) {
+    /// 照数据层的判定显示，不自己再数一遍；`retry_in` 是它说的下次重试还有多久（None = 停了，等人点「重试」），
+    /// 并接收数据层最近一次真实 HTTP 应答时刻，区分真正连通与失连期间。
+    pub fn mirror_at(
+        &mut self,
+        reported: Reported,
+        retry_in: Option<Duration>,
+        real_contact: Option<(Instant, SystemTime)>,
+        now: Instant,
+        wall: SystemTime,
+    ) {
         match reported {
             Reported::Connecting => {}
             Reported::Connected { agent_version, rtt_ms } => {
-                self.contact(now, wall, Some(rtt_ms));
+                let (c_now, c_wall) = real_contact.unwrap_or((now, wall));
+                if self.last_contact.is_none() || real_contact.is_none() || self.last_ok_at != Some(c_wall) {
+                    self.contact(c_now, c_wall, Some(rtt_ms));
+                } else {
+                    self.in_flight = None;
+                    self.failures = 0;
+                    self.auth_failures = 0;
+                    self.last_failure = None;
+                    self.next_try = None;
+                    self.stopped = false;
+                    self.rtt_ms = Some(rtt_ms);
+                }
                 self.agent_version = Some(agent_version);
             }
             Reported::Down(failure) => {
@@ -246,12 +270,17 @@ impl Conn {
                 self.stopped = retry_in.is_none();
                 self.next_try = retry_in.map(|d| now + d);
                 self.last_failure = Some(failure);
+                if let Some((c_now, c_wall)) = real_contact {
+                    self.last_contact = Some(c_now);
+                    self.last_ok_at = Some(c_wall);
+                }
             }
         }
     }
 }
 
 /// 拉一台服务器的方式。
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PollPlan {
     /// 只要摘要（`summary=1`）。
@@ -264,6 +293,7 @@ pub struct PollPlan {
     pub every: Duration,
 }
 
+#[cfg(test)]
 pub fn poll_plan(selected: bool, window_active: bool) -> PollPlan {
     match (selected, window_active) {
         (true, true) => PollPlan { summary_only: false, logs: true, long_poll: true, every: Duration::ZERO },
@@ -573,6 +603,7 @@ impl Counts {
         }
     }
 
+    #[cfg(test)]
     pub fn total(&self) -> usize {
         self.ok + self.warn + self.bad + self.down + self.stopped + self.starting + self.stopping + self.unconfigured + self.connecting
     }
@@ -623,6 +654,17 @@ pub struct BarView {
 
 // ───────────────────────── 列表、横幅、抽屉 ─────────────────────────
 
+/// 左侧服务器行上的升级状态徽标（设计 7.4）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpgradeBadge {
+    Latest,
+    Behind(usize),
+    Unsupported,
+    Disabled,
+    Unmanaged,
+    KeyMismatch,
+}
+
 /// 左侧列表的一行。
 #[derive(Clone, Debug, PartialEq)]
 pub struct RowView {
@@ -641,6 +683,9 @@ pub struct RowView {
     /// 悬停提示：名字、地址、状态、快捷键。
     pub tip: String,
     pub local: bool,
+    pub upgrade_badge: Option<UpgradeBadge>,
+    pub modified_files: usize,
+    pub auto_upgrade: bool,
 }
 
 /// 图标栏里每台显示的那个字：名字的首字；几台首字相同时取各自和别人不一样的那个字
@@ -745,7 +790,7 @@ pub struct DrawerRow {
 pub enum FormMode {
     Closed,
     Adding,
-    Editing { id: ServerId, has_token: bool },
+    Editing { id: ServerId, has_token: bool, has_upgrade_key: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -766,6 +811,10 @@ pub struct DrawerView {
     pub test_endpoint: String,
     /// 读 `servers.toml` 时的提示（坏行、解不开的令牌）。
     pub notes: Vec<String>,
+    /// 编辑中服务器已存升级密钥的指纹（仅展示前 8 位，不回显密钥）。
+    pub editing_key_id: Option<String>,
+    /// 编辑/新增表单中的「自动升级」勾选值。
+    pub auto_upgrade: bool,
 }
 
 // ───────────────────────── 表单 ─────────────────────────
@@ -776,16 +825,19 @@ pub enum Field {
     Address,
     Port,
     Token,
+    UpgradeKey,
     Note,
 }
 
-/// 表单里填的原样文字。令牌只在这里过一下：`Debug` 不打它。
+/// 表单里填的原样文字。令牌和升级密钥只在这里过一下：`Debug` 不打它们。
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct FormInput {
     pub name: String,
     pub address: String,
     pub port: String,
     pub token: String,
+    pub upgrade_key: String,
+    pub auto_upgrade: bool,
     pub note: String,
 }
 
@@ -796,6 +848,8 @@ impl fmt::Debug for FormInput {
             .field("address", &self.address)
             .field("port", &self.port)
             .field("token", &if self.token.is_empty() { "" } else { "••••" })
+            .field("upgrade_key", &if self.upgrade_key.is_empty() { "" } else { "••••" })
+            .field("auto_upgrade", &self.auto_upgrade)
             .field("note", &self.note)
             .finish()
     }
@@ -809,6 +863,9 @@ pub struct ValidForm {
     pub port: u16,
     /// 新输入的令牌；None = 留着已保存的那个。
     pub token: Option<Secret>,
+    /// 新输入的升级密钥（64 位十六进制）；None = 留着已保存的那个。
+    pub upgrade_key: Option<Secret>,
+    pub auto_upgrade: bool,
     pub note: String,
 }
 
@@ -859,6 +916,35 @@ pub fn parse_address(text: &str) -> Result<(String, Option<u16>), String> {
     Ok((format!("{scheme}{host}"), port))
 }
 
+/// 校验「地址」和「端口」输入框（保存与测试连接共用同一套规则）。
+pub fn validate_endpoint(address_raw: &str, port_raw: &str) -> Result<(String, u16), Vec<(Field, String)>> {
+    let mut errors = Vec::new();
+    let (address, port_in_address) = match parse_address(address_raw) {
+        Ok(found) => found,
+        Err(e) => {
+            errors.push((Field::Address, e));
+            (String::new(), None)
+        }
+    };
+    let port = if port_raw.trim().is_empty() {
+        port_in_address.unwrap_or(DEFAULT_PORT)
+    } else {
+        match parse_port(port_raw) {
+            Ok(p) => {
+                if let Some(q) = port_in_address.filter(|q| *q != p) {
+                    errors.push((Field::Port, format!("地址里写了端口 {q}，和这一栏的 {p} 不一样")));
+                }
+                p
+            }
+            Err(e) => {
+                errors.push((Field::Port, e));
+                DEFAULT_PORT
+            }
+        }
+    };
+    if errors.is_empty() { Ok((address, port)) } else { Err(errors) }
+}
+
 /// 检查表单。`other_names` 是别的服务器的名字（编辑时不含它自己）；`has_saved_token`：编辑的那台已经存过令牌，令牌框可以空着。
 pub fn validate_form(input: &FormInput, other_names: &[&str], has_saved_token: bool) -> Result<ValidForm, Vec<(Field, String)>> {
     let mut errors = Vec::new();
@@ -872,27 +958,11 @@ pub fn validate_form(input: &FormInput, other_names: &[&str], has_saved_token: b
     } else if other_names.iter().any(|n| n.trim().to_lowercase() == name.to_lowercase()) {
         errors.push((Field::Name, format!("已经有一台叫「{name}」了")));
     }
-    let (address, port_in_address) = match parse_address(&input.address) {
-        Ok(found) => found,
-        Err(e) => {
-            errors.push((Field::Address, e));
-            (String::new(), None)
-        }
-    };
-    let port = if input.port.trim().is_empty() {
-        port_in_address.unwrap_or(DEFAULT_PORT)
-    } else {
-        match parse_port(&input.port) {
-            Ok(p) => {
-                if let Some(q) = port_in_address.filter(|q| *q != p) {
-                    errors.push((Field::Port, format!("地址里写了端口 {q}，和这一栏的 {p} 不一样")));
-                }
-                p
-            }
-            Err(e) => {
-                errors.push((Field::Port, e));
-                DEFAULT_PORT
-            }
+    let (address, port) = match validate_endpoint(&input.address, &input.port) {
+        Ok(v) => v,
+        Err(mut e) => {
+            errors.append(&mut e);
+            (String::new(), DEFAULT_PORT)
         }
     };
     let typed = input.token.trim();
@@ -910,11 +980,24 @@ pub fn validate_form(input: &FormInput, other_names: &[&str], has_saved_token: b
     } else {
         Some(Secret::new(typed))
     };
+    let key_typed = input.upgrade_key.trim();
+    let upgrade_key = if key_typed.is_empty() {
+        None
+    } else if key_typed.len() != 64 || !key_typed.chars().all(|c| c.is_ascii_hexdigit()) {
+        errors.push((Field::UpgradeKey, "升级密钥要是 64 位十六进制（在服务器上运行 upgrade-key 生成）".into()));
+        None
+    } else {
+        Some(Secret::new(key_typed.to_ascii_lowercase()))
+    };
     let note = input.note.split_whitespace().collect::<Vec<_>>().join(" ");
     if note.chars().count() > 100 {
         errors.push((Field::Note, "备注最多 100 个字".into()));
     }
-    if errors.is_empty() { Ok(ValidForm { name, address, port, token, note }) } else { Err(errors) }
+    if errors.is_empty() {
+        Ok(ValidForm { name, address, port, token, upgrade_key, auto_upgrade: input.auto_upgrade, note })
+    } else {
+        Err(errors)
+    }
 }
 
 // ───────────────────────── 宽度分档 ─────────────────────────
@@ -1039,6 +1122,9 @@ pub struct Server {
     pub summary: Option<Summary>,
     /// 各服务进入「等待」的时刻（等太久算琥珀）。
     pub waiting_since: [Option<Instant>; 4],
+    pub upgrade_badge: Option<UpgradeBadge>,
+    pub modified_files: usize,
+    pub auto_upgrade: bool,
 }
 
 impl Server {
@@ -1089,16 +1175,8 @@ impl FleetState {
         &self.servers
     }
 
-    pub fn selected(&self) -> Option<ServerId> {
-        self.selected
-    }
-
     pub fn selected_server(&self) -> Option<&Server> {
         self.selected.and_then(|id| self.get(id))
-    }
-
-    pub fn log_epoch(&self) -> u64 {
-        self.log_epoch
     }
 
     pub fn len(&self) -> usize {
@@ -1130,7 +1208,18 @@ impl FleetState {
     pub fn add(&mut self, name: &str, endpoint: &str, local: bool, now: Instant) -> ServerId {
         let id = self.next_id;
         self.next_id += 1;
-        let server = Server { id, name: name.to_string(), endpoint: endpoint.to_string(), local, conn: Conn::new(now), summary: None, waiting_since: [None; 4] };
+        let server = Server {
+            id,
+            name: name.to_string(),
+            endpoint: endpoint.to_string(),
+            local,
+            conn: Conn::new(now),
+            summary: None,
+            waiting_since: [None; 4],
+            upgrade_badge: None,
+            modified_files: 0,
+            auto_upgrade: false,
+        };
         if local {
             let at = self.servers.iter().take_while(|s| s.local).count();
             self.servers.insert(at, server);
@@ -1138,6 +1227,19 @@ impl FleetState {
             self.servers.push(server);
         }
         id
+    }
+
+    pub fn set_auto_upgrade(&mut self, id: ServerId, auto: bool) {
+        if let Some(s) = self.get_mut(id) {
+            s.auto_upgrade = auto;
+        }
+    }
+
+    pub fn set_upgrade_state(&mut self, id: ServerId, badge: Option<UpgradeBadge>, modified_files: usize) {
+        if let Some(s) = self.get_mut(id) {
+            s.upgrade_badge = badge;
+            s.modified_files = modified_files;
+        }
     }
 
     /// 删一台。删的是选中的那台时改选它后面那台（没有就前面那台）。
@@ -1217,10 +1319,12 @@ impl FleetState {
     }
 
     /// 日志回来时：是选中的那台、而且是这一代的，才收。
+    #[cfg(test)]
     pub fn accept_logs(&self, id: ServerId, epoch: u64) -> bool {
         self.selected == Some(id) && epoch == self.log_epoch
     }
 
+    #[cfg(test)]
     pub fn on_attempt(&mut self, id: ServerId, now: Instant) {
         if let Some(s) = self.get_mut(id) {
             s.conn.begin(now);
@@ -1228,6 +1332,7 @@ impl FleetState {
     }
 
     /// 有回应但没有新摘要（304「没有变化」、ping 通了）。
+    #[cfg(test)]
     pub fn on_contact(&mut self, id: ServerId, now: Instant, wall: SystemTime, rtt_ms: Option<u32>) {
         if let Some(s) = self.get_mut(id) {
             s.conn.contact(now, wall, rtt_ms);
@@ -1255,12 +1360,26 @@ impl FleetState {
     }
 
     /// 数据层（`AgentClient`）自己判定、自己退避时：照它报的显示。
+    #[cfg(test)]
     pub fn on_reported(&mut self, id: ServerId, reported: Reported, retry_in: Option<Duration>, now: Instant, wall: SystemTime) {
+        self.on_reported_at(id, reported, retry_in, None, now, wall);
+    }
+
+    pub fn on_reported_at(
+        &mut self,
+        id: ServerId,
+        reported: Reported,
+        retry_in: Option<Duration>,
+        real_contact: Option<(Instant, SystemTime)>,
+        now: Instant,
+        wall: SystemTime,
+    ) {
         if let Some(s) = self.get_mut(id) {
-            s.conn.mirror(reported, retry_in, now, wall);
+            s.conn.mirror_at(reported, retry_in, real_contact, now, wall);
         }
     }
 
+    #[cfg(test)]
     pub fn set_agent_version(&mut self, id: ServerId, version: &str) {
         if let Some(s) = self.get_mut(id) {
             s.conn.agent_version = Some(version.to_string());
@@ -1326,6 +1445,9 @@ impl FleetState {
                     initial,
                     tip: format!("{} · {} · {state}{keys}", s.name, s.endpoint),
                     local: s.local,
+                    upgrade_badge: s.upgrade_badge.clone(),
+                    modified_files: s.modified_files,
+                    auto_upgrade: s.auto_upgrade,
                 }
             })
             .collect()
@@ -1409,11 +1531,13 @@ impl FleetState {
         self.selected_server().is_some_and(|s| s.conn.link(now) == Link::Down)
     }
 
+    #[cfg(test)]
     pub fn plan_for(&self, id: ServerId, window_active: bool) -> PollPlan {
         poll_plan(self.selected == Some(id), window_active)
     }
 
     /// 现在该发请求的服务器和各自的拉法（界面线程自己掐表时用）。
+    #[cfg(test)]
     pub fn due(&self, now: Instant, window_active: bool) -> Vec<(ServerId, PollPlan)> {
         self.servers
             .iter()
@@ -1761,7 +1885,7 @@ mod tests {
     }
 
     fn input(name: &str, address: &str, port: &str, token: &str) -> FormInput {
-        FormInput { name: name.into(), address: address.into(), port: port.into(), token: token.into(), note: "  二楼\n机房  ".into() }
+        FormInput { name: name.into(), address: address.into(), port: port.into(), token: token.into(), note: "  二楼\n机房  ".into(), ..Default::default() }
     }
 
     #[test]
@@ -1892,5 +2016,27 @@ mod tests {
         assert!(f.get(a).unwrap().conn.in_flight.is_some());
         f.on_contact(a, t0 + secs(1), SystemTime::now(), Some(4));
         assert_eq!(f.get(a).unwrap().conn.rtt_ms, Some(4));
+    }
+
+    #[test]
+    fn upgrade_key_validation_and_mirror_at_preserves_last_ok_at() {
+        let mut inp = input("乙", "b.example", "", "tok");
+        inp.upgrade_key = "ABCDEF".into();
+        let errs = validate_form(&inp, &[], false).unwrap_err();
+        assert_eq!(errs.iter().map(|(f, _)| *f).collect::<Vec<_>>(), [Field::UpgradeKey]);
+        inp.upgrade_key = "A".repeat(64);
+        inp.auto_upgrade = true;
+        let ok = validate_form(&inp, &[], false).unwrap();
+        assert_eq!(ok.upgrade_key.as_ref().map(|s| s.expose()), Some("a".repeat(64).as_str()));
+        assert!(ok.auto_upgrade);
+
+        let t0 = Instant::now();
+        let w0 = SystemTime::now() - secs(120);
+        let mut c = Conn::new(t0);
+        c.mirror_at(Reported::Connected { agent_version: "0.1.0".into(), rtt_ms: 5 }, None, Some((t0, w0)), t0 + secs(10), SystemTime::now());
+        assert_eq!(c.last_ok_at, Some(w0));
+        // 失连时不覆盖真实 last_ok_at
+        c.mirror_at(Reported::Down(Failure::Unreachable("超时".into())), Some(secs(2)), Some((t0, w0)), t0 + secs(20), SystemTime::now());
+        assert_eq!(c.last_ok_at, Some(w0));
     }
 }

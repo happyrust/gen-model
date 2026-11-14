@@ -9,12 +9,15 @@
 //!   全新部署（运行目录里还没有数据库数据）第一次起好、库版本记录写上之后，面板把队列暂停：增量同步缺省是关的。
 //! - 生成模型 = `stack init`：初始化一个库就是解析进数据库并生成它的模型（后端里分不开），走同一条批次队列；
 //!   队列暂停着时先临时恢复，`init` 结束再暂停回去。
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write as _};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Proc, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW};
@@ -24,6 +27,7 @@ use crate::events::{LogLine, LogSource, NoticeKind, UiEvent, guess_level};
 use crate::http;
 use crate::json::Json;
 use crate::model::*;
+use crate::data::parse_iso;
 use crate::winsys;
 
 pub struct StackOptions {
@@ -36,12 +40,22 @@ pub struct StackOptions {
 pub struct StackCliDriver {
     opts: Option<StackOptions>,
     tx: Option<Sender<Msg>>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
+    poll_wake: Arc<Mutex<Option<Sender<()>>>>,
+    db_wake: Arc<Mutex<Option<Sender<DbnumsReq>>>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl StackCliDriver {
     pub fn new(opts: StackOptions) -> Self {
-        Self { opts: Some(opts), tx: None, thread: None }
+        Self {
+            opts: Some(opts),
+            tx: None,
+            stop: Arc::new(AtomicBool::new(false)),
+            poll_wake: Arc::new(Mutex::new(None)),
+            db_wake: Arc::new(Mutex::new(None)),
+            threads: Vec::new(),
+        }
     }
 }
 
@@ -49,30 +63,57 @@ impl StackDriver for StackCliDriver {
     fn start(&mut self, events: async_channel::Sender<UiEvent>) {
         let Some(opts) = self.opts.take() else { return };
         let (tx, rx) = mpsc::channel();
+        let (poll_wake_tx, poll_wake_rx) = mpsc::channel();
+        let (db_tx, db_rx) = mpsc::channel();
         self.tx = Some(tx.clone());
-        self.thread = std::thread::Builder::new()
+        *self.poll_wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(poll_wake_tx.clone());
+        *self.db_wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(db_tx.clone());
+
+        let shared = Arc::new(SharedPollState::new(opts.root.clone(), self.stop.clone(), poll_wake_tx, db_tx));
+        let stop_db = self.stop.clone();
+        let ui_db = events.clone();
+        let shared_db = shared.clone();
+        if let Ok(t) = std::thread::Builder::new()
+            .name("stack-dbnums".into())
+            .spawn(move || dbnums_loop(shared_db, ui_db, db_rx, stop_db))
+        {
+            self.threads.push(t);
+        }
+
+        let stop_poll = self.stop.clone();
+        let ui_poll = events.clone();
+        let tx_poll = tx.clone();
+        let shared_poll = shared.clone();
+        if let Ok(t) = std::thread::Builder::new()
+            .name("stack-poll".into())
+            .spawn(move || poll_loop(shared_poll, ui_poll, tx_poll, poll_wake_rx, stop_poll))
+        {
+            self.threads.push(t);
+        }
+
+        let stop_cmd = self.stop.clone();
+        if let Ok(t) = std::thread::Builder::new()
             .name("stack-driver".into())
             .spawn(move || {
-                let mut w = Worker::new(opts, events, tx);
+                let mut w = Worker::new(opts, events, tx, shared);
                 w.resume_pause_mark();
+                w.sync_pause_mark();
+                w.wake_poll();
                 loop {
-                    let wait = w.next_poll_in();
-                    match rx.recv_timeout(wait) {
+                    if stop_cmd.load(Ordering::Relaxed) || w.ui.is_closed() {
+                        return;
+                    }
+                    match rx.recv_timeout(Duration::from_millis(500)) {
                         Ok(Msg::Quit) | Err(RecvTimeoutError::Disconnected) => return,
                         Ok(msg) => w.handle(msg),
                         Err(RecvTimeoutError::Timeout) => {}
                     }
                     w.sync_pause_mark();
-                    if w.ui.is_closed() {
-                        return;
-                    }
-                    if w.last_poll.elapsed() >= w.poll_every() {
-                        w.poll();
-                    }
-                    w.sync_pause_mark();
                 }
             })
-            .ok();
+        {
+            self.threads.push(t);
+        }
     }
 
     fn send(&self, cmd: Command) {
@@ -81,18 +122,31 @@ impl StackDriver for StackCliDriver {
         }
     }
 
-    /// 服务归 stack 管，面板关了它们照常跑（下次打开面板接着看）；正在跑的 stack 命令也让它跑完。
+    /// 服务归 stack 管，面板关了它们照常跑；停止标志设上后快速收尾，绝不卡死 UI 主线程。
     fn shutdown(&mut self, _keep_services: bool) {
+        self.stop.store(true, Ordering::Relaxed);
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(Msg::Quit);
         }
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        if let Some(w) = self.poll_wake.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = w.send(());
+        }
+        if let Some(d) = self.db_wake.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = d.send(DbnumsReq { force_names: false, cfg: StackToml::default() });
+        }
+        let until = Instant::now() + Duration::from_millis(400);
+        for t in self.threads.drain(..) {
+            while !t.is_finished() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if t.is_finished() {
+                let _ = t.join();
+            }
         }
     }
 
-    fn source_label(&self) -> &'static str {
-        "真实服务（stack）"
+    fn source_label(&self) -> Cow<'static, str> {
+        Cow::Borrowed("真实服务（stack）")
     }
 
     fn is_real(&self) -> bool {
@@ -104,6 +158,7 @@ enum Msg {
     Cmd(Command),
     JobLine(u64, String),
     JobDone(u64, i32),
+    PollStatus { backend_ok: bool, paused: Option<bool>, caught_up: bool },
     Quit,
 }
 
@@ -138,11 +193,51 @@ fn strip_comment(line: &str) -> &str {
 
 fn toml_value(raw: &str) -> String {
     let v = raw.trim();
-    if (v.starts_with('"') && v.ends_with('"') && v.len() >= 2) || (v.starts_with('\'') && v.ends_with('\'') && v.len() >= 2) {
+    if v.starts_with('"') && v.ends_with('"') && v.len() >= 2 {
+        let inner = &v[1..v.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else if v.starts_with('\'') && v.ends_with('\'') && v.len() >= 2 {
         v[1..v.len() - 1].to_string()
     } else {
         v.to_string()
     }
+}
+
+fn toml_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn parse_stack_toml(path: &Path) -> StackToml {
@@ -214,16 +309,17 @@ fn parse_stack_toml(path: &Path) -> StackToml {
     t
 }
 
-/// 只改 [project] 一节里的几个键（保留注释和别的行）。
+/// 只改 [project] 一节里的几个键（保留注释和别的行；支持 dir、转义、含 # 的值和原子替换）。
 fn write_project(path: &Path, form: &ProjectForm) -> anyhow::Result<()> {
     let text = std::fs::read_to_string(path)?;
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     let wanted: Vec<(&str, String)> = vec![
-        ("e3d_root", format!("\"{}\"", form.e3d_root.replace('\\', "/"))),
-        ("name", format!("\"{}\"", form.name)),
-        ("code", form.code.clone()),
-        ("e3d_version", format!("\"{}\"", form.e3d_version)),
-        ("mdb", format!("\"{}\"", if form.mdb.trim().is_empty() { "ALL" } else { form.mdb.trim() })),
+        ("e3d_root", toml_quote(&form.e3d_root.replace('\\', "/"))),
+        ("name", toml_quote(&form.name)),
+        ("dir", toml_quote(&form.dir)),
+        ("code", form.code.trim().to_string()),
+        ("e3d_version", toml_quote(&form.e3d_version)),
+        ("mdb", toml_quote(if form.mdb.trim().is_empty() { "ALL" } else { form.mdb.trim() })),
     ];
     let start = lines.iter().position(|l| strip_comment(l).trim() == "[project]").ok_or_else(|| anyhow::anyhow!("stack.toml 里没有 [project] 一节"))?;
     let end = lines.iter().skip(start + 1).position(|l| strip_comment(l).trim().starts_with('[')).map(|p| p + start + 1).unwrap_or(lines.len());
@@ -231,10 +327,12 @@ fn write_project(path: &Path, form: &ProjectForm) -> anyhow::Result<()> {
         let found = (start + 1..end).find(|&i| strip_comment(&lines[i]).split_once('=').is_some_and(|(k, _)| k.trim() == key));
         match found {
             Some(i) => {
-                let comment = lines[i].find('#').filter(|_| strip_comment(&lines[i]).len() < lines[i].len()).map(|p| lines[i][p..].to_string());
+                // 使用 strip_comment 的长度定位真正的行尾注释，不误截断引号内部的 `#`
+                let code_len = strip_comment(&lines[i]).len();
+                let comment = (code_len < lines[i].len()).then(|| lines[i][code_len..].trim_start().to_string());
                 lines[i] = match comment {
-                    Some(c) => format!("{key} = {value}   {c}"),
-                    None => format!("{key} = {value}"),
+                    Some(c) if !c.is_empty() => format!("{key} = {value}   {c}"),
+                    _ => format!("{key} = {value}"),
                 };
             }
             None => lines.insert(start + 1, format!("{key} = {value}")),
@@ -242,8 +340,30 @@ fn write_project(path: &Path, form: &ProjectForm) -> anyhow::Result<()> {
     }
     let mut out = lines.join("\r\n");
     out.push_str("\r\n");
-    std::fs::write(path, out)?;
-    Ok(())
+    let bak = path.with_file_name("stack.toml.bak");
+    let _ = std::fs::copy(path, &bak);
+    let tmp = path.with_file_name(format!("stack.toml.{}.tmp", std::process::id()));
+    let written = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(out.as_bytes())?;
+        f.sync_all()
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    let mut last_err = None;
+    for attempt in 0..6u64 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(Duration::from_millis(30 * (attempt + 1)));
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")).into())
 }
 
 // ───────────────────────── 运行目录里的东西 ─────────────────────────
@@ -346,8 +466,6 @@ struct Job {
     /// 这次 up 是全新部署（运行目录里还没有数据库数据）。
     fresh: bool,
     dbs: Vec<u32>,
-    /// 生成期间「按库统计超时不算降级」已经在任务日志里说过一次。
-    census_noted: bool,
 }
 
 struct Health {
@@ -363,28 +481,86 @@ fn pause_mark_path(root: &Path) -> PathBuf {
     root.join("run").join("gui").join("pause-pending")
 }
 
+struct DbnumsReq {
+    force_names: bool,
+    cfg: StackToml,
+}
+
+struct SharedPollState {
+    root: PathBuf,
+    cfg_path: PathBuf,
+    stack_version: String,
+    stop: Arc<AtomicBool>,
+    poll_wake: Sender<()>,
+    db_tx: Sender<DbnumsReq>,
+    db_busy: AtomicBool,
+    inner: Mutex<PollSync>,
+}
+
+struct PollSync {
+    cfg: StackToml,
+    active_job: Option<JobKind>,
+    census_noted: bool,
+    jobs_stale: bool,
+    dbnums_until: Instant,
+    backend_ok: bool,
+    paused: Option<bool>,
+    caught_up: bool,
+}
+
+impl SharedPollState {
+    fn new(root: PathBuf, stop: Arc<AtomicBool>, poll_wake: Sender<()>, db_tx: Sender<DbnumsReq>) -> Self {
+        let cfg_path = root.join("stack.toml");
+        let cfg = parse_stack_toml(&cfg_path);
+        let stack_version = std::fs::read_to_string(root.join("stack.ps1"))
+            .ok()
+            .and_then(|t| t.lines().find_map(|l| l.trim().strip_prefix("$script:StackVersion = ").map(|v| v.trim_matches('\'').to_string())))
+            .unwrap_or_default();
+        let now = Instant::now();
+        Self {
+            root,
+            cfg_path,
+            stack_version,
+            stop,
+            poll_wake,
+            db_tx,
+            db_busy: AtomicBool::new(false),
+            inner: Mutex::new(PollSync {
+                cfg,
+                active_job: None,
+                census_noted: false,
+                jobs_stale: false,
+                dbnums_until: now,
+                backend_ok: false,
+                paused: None,
+                caught_up: false,
+            }),
+        }
+    }
+
+    fn trigger_dbnums(&self, force_names: bool) {
+        if self.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if !force_names && self.db_busy.load(Ordering::Relaxed) {
+            return;
+        }
+        let cfg = self.inner.lock().unwrap_or_else(|e| e.into_inner()).cfg.clone();
+        self.db_busy.store(true, Ordering::Relaxed);
+        let _ = self.db_tx.send(DbnumsReq { force_names, cfg });
+    }
+}
+
 struct Worker {
     root: PathBuf,
     cfg_path: PathBuf,
     jobs_dir: PathBuf,
     ui: async_channel::Sender<UiEvent>,
     me: Sender<Msg>,
+    shared: Arc<SharedPollState>,
     cfg: StackToml,
-    stack_version: String,
-    web_version: String,
     job: Option<Job>,
     next_job: u64,
-    last_poll: Instant,
-    last_jobs: Instant,
-    jobs_stale: bool,
-    last_failures: Instant,
-    failures: Vec<FailureRow>,
-    cpu_prev: HashMap<u32, (Instant, u64)>,
-    tails: [Option<Tail>; 4],
-    names: HashMap<u32, Vec<String>>,
-    names_at: Option<Instant>,
-    dbnums_until: Instant,
-    last_dbnums: Instant,
     pending_initial_pause: bool,
     initial_pause_tries: u32,
     backend_ok: bool,
@@ -395,20 +571,10 @@ struct Worker {
 }
 
 impl Worker {
-    fn new(opts: StackOptions, ui: async_channel::Sender<UiEvent>, me: Sender<Msg>) -> Self {
+    fn new(opts: StackOptions, ui: async_channel::Sender<UiEvent>, me: Sender<Msg>, shared: Arc<SharedPollState>) -> Self {
         let cfg_path = opts.root.join("stack.toml");
         let cfg = parse_stack_toml(&cfg_path);
-        let stack_version = std::fs::read_to_string(opts.root.join("stack.ps1"))
-            .ok()
-            .and_then(|t| t.lines().find_map(|l| l.trim().strip_prefix("$script:StackVersion = ").map(|v| v.trim_matches('\'').to_string())))
-            .unwrap_or_default();
-        let web_version = std::fs::read_to_string(opts.root.join("www").join("version.json"))
-            .ok()
-            .and_then(|t| Json::parse(&t).ok())
-            .map(|j| j.get("version").text())
-            .unwrap_or_default();
         let _ = std::fs::create_dir_all(&opts.jobs_dir);
-        let now = Instant::now();
         tracing::info!(target: "app", "真实模式：运行目录 {}，配置 {}", opts.root.display(), cfg_path.display());
         Self {
             root: opts.root,
@@ -416,22 +582,10 @@ impl Worker {
             jobs_dir: opts.jobs_dir,
             ui,
             me,
+            shared,
             cfg,
-            stack_version,
-            web_version,
             job: None,
             next_job: 1,
-            last_poll: now - Duration::from_secs(60),
-            last_jobs: now - Duration::from_secs(60),
-            jobs_stale: false,
-            last_failures: now - Duration::from_secs(60),
-            failures: Vec::new(),
-            cpu_prev: HashMap::new(),
-            tails: [None, None, None, None],
-            names: HashMap::new(),
-            names_at: None,
-            dbnums_until: now,
-            last_dbnums: now - Duration::from_secs(60),
             pending_initial_pause: false,
             initial_pause_tries: 0,
             backend_ok: false,
@@ -441,15 +595,11 @@ impl Worker {
         }
     }
 
-    fn poll_every(&self) -> Duration {
-        if self.job.as_ref().is_some_and(|j| j.kind.is_lifecycle()) { Duration::from_millis(1000) } else { Duration::from_millis(2000) }
+    fn wake_poll(&self) {
+        let _ = self.shared.poll_wake.send(());
     }
 
-    fn next_poll_in(&self) -> Duration {
-        self.poll_every().saturating_sub(self.last_poll.elapsed()).max(Duration::from_millis(50))
-    }
-
-    /// 上一个驱动留下了「等着暂停」：接着等后端写上库版本记录再暂停（`poll` 里那段照旧做）。
+    /// 上一个驱动留下了「等着暂停」：接着等后端写上库版本记录再暂停（`PollStatus` 到时做）。
     fn resume_pause_mark(&mut self) {
         if !pause_mark_path(&self.root).is_file() {
             return;
@@ -516,13 +666,38 @@ impl Worker {
                 self.job_line(text);
             }
             Msg::JobDone(id, code) => self.job_done(id, code),
+            Msg::PollStatus { backend_ok, paused, caught_up } => {
+                self.backend_ok = backend_ok;
+                self.paused = paused;
+                self.caught_up = caught_up;
+                self.cfg = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner()).cfg.clone();
+                if self.pending_initial_pause && backend_ok && caught_up {
+                    self.initial_pause_tries += 1;
+                    if self.paused == Some(true) {
+                        self.pending_initial_pause = false;
+                    } else {
+                        match self.queue_switch(false) {
+                            Ok(()) => {
+                                self.pending_initial_pause = false;
+                                self.job_line("全新部署：库版本记录写上之后把队列暂停——增量同步缺省是关的（写进库里的 queue_control:main，重启后也保持）");
+                                self.wake_poll();
+                            }
+                            Err(e) if self.initial_pause_tries > 30 => {
+                                self.pending_initial_pause = false;
+                                self.notice(NoticeKind::Error, "增量同步没能关上", format!("{e:#}；请手动把「增量同步」关掉"));
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+            }
             Msg::Quit => {}
         }
     }
 
     fn command(&mut self, cmd: Command) {
         match cmd {
-            Command::RefreshNow => self.poll(),
+            Command::RefreshNow => self.wake_poll(),
             Command::Up => self.begin_up(JobKind::Up),
             Command::StartService(svc) => self.begin_start_service(svc),
             Command::RestartService(svc) => self.begin_restart_service(svc),
@@ -538,8 +713,11 @@ impl Worker {
             Command::Init(dbs) => self.begin_init(dbs),
             Command::Configure(form) => self.configure(form),
             Command::ListDbnums => {
-                self.dbnums_until = Instant::now() + Duration::from_secs(600);
-                self.push_dbnums(true);
+                {
+                    let mut s = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    s.dbnums_until = Instant::now() + Duration::from_secs(600);
+                }
+                self.shared.trigger_dbnums(true);
             }
             Command::SetIncrements(on) => self.set_increments(on),
             Command::PreviewUpdate(_) | Command::IncrementalUpdate(_) => {
@@ -547,10 +725,6 @@ impl Worker {
             }
             Command::InjectFault(_) | Command::Fixture(_) => {}
         }
-    }
-
-    fn backend_like_running(&self, svc: Svc) -> bool {
-        read_state(&self.root).get(NAMES[svc.index()]).and_then(|r| winsys::proc_sample(r.pid)).is_some_and(|s| s.alive)
     }
 
     fn begin_up(&mut self, kind: JobKind) {
@@ -772,7 +946,7 @@ try {{
         self.job_line(format!("生成模型：只给库 {list}（stack init：解析进数据库并生成模型）"));
         let mut args = vec!["init".to_string()];
         args.extend(dbs.iter().map(|d| d.to_string()));
-        self.dbnums_until = Instant::now() + Duration::from_secs(900);
+        self.shared.inner.lock().unwrap_or_else(|e| e.into_inner()).dbnums_until = Instant::now() + Duration::from_secs(900);
         self.run_job(JobKind::Init, args, repause, false, dbs);
     }
 
@@ -791,9 +965,10 @@ try {{
         match result {
             Ok(()) => {
                 self.cfg = parse_stack_toml(&self.cfg_path);
+                self.shared.inner.lock().unwrap_or_else(|e| e.into_inner()).cfg = self.cfg.clone();
                 self.job_line(format!("已写入 {} 的 [project]", self.cfg_path.display()));
                 self.send(UiEvent::JobFinished { id, kind: JobKind::Configure, exit_code: 0, message: "配置已保存".into() });
-                self.poll();
+                self.wake_poll();
             }
             Err(e) => self.send(UiEvent::JobFinished { id, kind: JobKind::Configure, exit_code: 4, message: format!("{e:#}") }),
         }
@@ -813,35 +988,27 @@ try {{
                 // 人已经自己拍板，全新部署那次「自动关上」就不再做
                 self.pending_initial_pause = false;
                 self.job_line(if on { "增量同步开：后端队列恢复出队，文件变了就处理" } else { "增量同步关：后端队列暂停出队（写进库里，重启后也保持），文件变化先攒着" });
-                self.poll();
+                self.wake_poll();
             }
             Err(e) => self.notice(NoticeKind::Error, "增量同步没切换", format!("{e:#}")),
         }
     }
 
-    /// 端口上在听的进程就是 stack 记下的那个（数据库、后端、rs-server 自己听端口）。
-    /// 往库里写、按账号读库之前都先核对：别的会话的服务占着同一个端口时，绝不去碰它。
-    fn ours_on_port(&self, svc: Svc) -> anyhow::Result<()> {
-        let port = self.port(svc);
-        let recorded = read_state(&self.root).get(NAMES[svc.index()]).map(|r| r.pid).unwrap_or(0);
-        match winsys::listening_port_owners().get(&port).copied() {
-            Some(pid) if pid == recorded && recorded != 0 => Ok(()),
-            Some(pid) => anyhow::bail!("端口 {port} 上在听的是进程 {pid}，不是这套 stack 起的{}（记录里是 {recorded}），不去碰它", svc.title()),
-            None => anyhow::bail!("端口 {port} 上没有进程在听"),
-        }
-    }
-
     fn queue_switch(&mut self, on: bool) -> anyhow::Result<()> {
         let path = if on { "/api/v1/queue/resume" } else { "/api/v1/queue/pause" };
-        self.ours_on_port(Svc::Backend)?;
+        ours_on_port(&self.root, &self.cfg, Svc::Backend)?;
         let r = http::post(self.port(Svc::Backend), path, "{}", Duration::from_secs(10))?;
         if !r.ok() {
             anyhow::bail!("POST {path} 回 HTTP {}：{}", r.status, r.body.chars().take(200).collect::<String>());
         }
         let paused = r.json().and_then(|j| j.get("paused").bool()).unwrap_or(!on);
         self.paused = Some(paused);
-        // 后端任务磁贴里的「已暂停出队」跟着开关一起变，不等两秒一次的节奏
-        self.jobs_stale = true;
+        {
+            let mut s = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            s.paused = Some(paused);
+            // 后端任务磁贴里的「已暂停出队」跟着开关一起变，不等两秒一次的节奏
+            s.jobs_stale = true;
+        }
         tracing::info!(target: "app", "POST {path} → paused={paused}");
         Ok(())
     }
@@ -910,10 +1077,11 @@ try {{
         if let Some(f) = log.as_mut() {
             let _ = writeln!(f, "{header}");
         }
+        let mut readers = Vec::new();
         for (pipe, is_err) in [(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), false), (child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>), true)] {
             let Some(pipe) = pipe else { continue };
             let tx = self.me.clone();
-            let _ = std::thread::Builder::new().name(format!("stack-job-{id}")).spawn(move || {
+            if let Ok(handle) = std::thread::Builder::new().name(format!("stack-job-{id}")).spawn(move || {
                 let mut reader = BufReader::new(pipe);
                 let mut buf = Vec::new();
                 loop {
@@ -932,19 +1100,27 @@ try {{
                         }
                     }
                 }
-            });
+            }) {
+                readers.push(handle);
+            }
         }
         let tx = self.me.clone();
         let _ = std::thread::Builder::new().name(format!("stack-wait-{id}")).spawn(move || {
             let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
-            // 等读输出的线程把最后几行交出来
-            std::thread::sleep(Duration::from_millis(300));
+            for r in readers {
+                let _ = r.join();
+            }
             let _ = tx.send(Msg::JobDone(id, code));
         });
         self.job_line(format!("{label}（进程 PowerShell 5.1，输出也写到 {}）", log_path.display()));
         self.send(UiEvent::JobStarted { id, kind });
-        self.job = Some(Job { id, kind, started: Instant::now(), lines: Vec::new(), log, repause_after, fresh, dbs, census_noted: false });
-        self.poll();
+        {
+            let mut s = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            s.active_job = Some(kind);
+            s.census_noted = false;
+        }
+        self.job = Some(Job { id, kind, started: Instant::now(), lines: Vec::new(), log, repause_after, fresh, dbs });
+        self.wake_poll();
     }
 
     fn job_done(&mut self, id: u64, code: i32) {
@@ -952,6 +1128,11 @@ try {{
             return;
         }
         let Some(job) = self.job.take() else { return };
+        {
+            let mut s = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            s.active_job = None;
+            s.census_noted = false;
+        }
         let secs = job.started.elapsed().as_secs_f64();
         let last = job.lines.iter().rev().find(|l| !l.trim().is_empty() && !l.starts_with("（stderr）")).cloned().unwrap_or_default();
         self.job_line(format!("stack {} 结束：退出码 {code}，用时 {secs:.1} 秒", job.kind.label()));
@@ -966,12 +1147,7 @@ try {{
                 self.send(UiEvent::DownBusy { reasons: if reasons.is_empty() { vec![last.clone()] } else { reasons } });
             }
             JobKind::Doctor => {
-                let problems = job
-                    .lines
-                    .iter()
-                    .filter(|l| l.trim_start().starts_with('✗'))
-                    .map(|l| DoctorProblem { what: l.trim().trim_start_matches('✗').trim().to_string(), checked: String::new(), result: String::new(), next: "照上面的说明改好，再「保存并检查」".into(), field: String::new() })
-                    .collect();
+                let problems = doctor_problems_from_lines(&job.lines);
                 let notes = job.lines.iter().filter(|l| l.trim_start().starts_with('·')).map(|l| l.trim().trim_start_matches('·').trim().to_string()).collect();
                 self.send(UiEvent::Doctor(DoctorReport { can_start: code == 0, problems, notes }));
             }
@@ -986,93 +1162,258 @@ try {{
                 if code == 0 {
                     self.notice(NoticeKind::Success, "生成模型完成", format!("库 {list}，用时 {secs:.0} 秒"));
                 }
-                self.dbnums_until = Instant::now() + Duration::from_secs(600);
-                self.names_at = None;
-                self.push_dbnums(true);
+                self.shared.inner.lock().unwrap_or_else(|e| e.into_inner()).dbnums_until = Instant::now() + Duration::from_secs(600);
+                self.shared.trigger_dbnums(true);
             }
             _ => {}
         }
         let message = if code == 0 { format!("{}，用时 {secs:.0} 秒", job.kind.label()) } else { last };
         self.send(UiEvent::JobFinished { id, kind: job.kind, exit_code: code, message });
-        self.poll();
+        self.wake_poll();
     }
+}
 
-    // ───────── 轮询 ─────────
+// ───────── 自检解析 ─────────
 
-    fn health(&self, svc: Svc) -> Health {
-        let port = self.port(svc);
-        let fail = |reason: String| Health { ok: false, version: String::new(), reason, json: None };
-        match svc {
-            Svc::Database => match http::get(port, "/version", Duration::from_millis(1500)) {
-                Ok(r) if r.ok() && r.body.contains("2.1.") => Health { ok: true, version: r.body.trim().to_string(), reason: String::new(), json: None },
-                Ok(r) => fail(format!("/version 回 HTTP {}：{}", r.status, r.body.trim().chars().take(80).collect::<String>())),
-                Err(e) => fail(format!("没有应答（{e:#}）")),
-            },
-            Svc::Backend => match http::get(port, "/api/v1/health", Duration::from_secs(5)) {
-                Ok(r) => match r.json() {
-                    Some(j) => {
-                        let setup = j.get("mode").str() == Some("setup");
-                        let connected = j.at(&["sul_db", "connected"]).bool() == Some(true);
-                        let version = j.get("version").text();
-                        if setup || connected {
-                            Health { ok: true, version, reason: String::new(), json: Some(j) }
-                        } else {
-                            Health { ok: false, version, reason: "后端有应答，但还没连上数据库".into(), json: Some(j) }
-                        }
+fn doctor_field_for(what: &str, checked: &str, next: &str) -> String {
+    let all = format!("{what}\n{checked}\n{next}");
+    if all.contains("[project] e3d_root") || all.contains("E3D 工程根目录") {
+        "project.e3d_root".into()
+    } else if all.contains("[project] dir") {
+        "project.dir".into()
+    } else if all.contains("[project] code") || all.contains("项目编码") {
+        "project.code".into()
+    } else if all.contains("[project] mdb") {
+        "project.mdb".into()
+    } else if all.contains("[project] e3d_version") || all.contains("e3d_version") || all.contains("E3D 版本") {
+        "project.e3d_version".into()
+    } else if all.contains("[project] name") || all.contains("工程根目录下没有这个项目") || all.contains("项目文件夹") {
+        "project.name".into()
+    } else {
+        String::new()
+    }
+}
+
+fn doctor_problems_from_lines(lines: &[String]) -> Vec<DoctorProblem> {
+    let mut problems = Vec::new();
+    let mut cur: Option<DoctorProblem> = None;
+    let flush = |problems: &mut Vec<DoctorProblem>, cur: &mut Option<DoctorProblem>| {
+        if let Some(mut p) = cur.take() {
+            if p.next.is_empty() {
+                p.next = "照上面的说明改好，再「保存并检查」".into();
+            }
+            if p.field.is_empty() {
+                p.field = doctor_field_for(&p.what, &p.checked, &p.next);
+            }
+            problems.push(p);
+        }
+    };
+    for raw in lines {
+        let t = raw.trim();
+        if let Some(rest) = t.strip_prefix('✗') {
+            flush(&mut problems, &mut cur);
+            cur = Some(DoctorProblem {
+                what: rest.trim().to_string(),
+                checked: String::new(),
+                result: String::new(),
+                next: String::new(),
+                field: String::new(),
+            });
+        } else if let Some(p) = cur.as_mut() {
+            if let Some(rest) = t.strip_prefix("查的是：") {
+                p.checked = rest.trim().to_string();
+            } else if let Some(rest) = t.strip_prefix("结果：") {
+                p.result = rest.trim().to_string();
+            } else if let Some(rest) = t.strip_prefix("下一步：") {
+                p.next = rest.trim().to_string();
+            }
+        }
+    }
+    flush(&mut problems, &mut cur);
+    problems
+}
+
+/// 端口上在听的进程就是 stack 记下的那个（数据库、后端、rs-server 自己听端口）。
+/// 往库里写、按账号读库之前都先核对：别的会话的服务占着同一个端口时，绝不去碰它。
+fn ours_on_port(root: &Path, cfg: &StackToml, svc: Svc) -> anyhow::Result<()> {
+    let port = cfg.ports[svc.index()];
+    let recorded = read_state(root).get(NAMES[svc.index()]).map(|r| r.pid).unwrap_or(0);
+    match winsys::listening_port_owners().get(&port).copied() {
+        Some(pid) if pid == recorded && recorded != 0 => Ok(()),
+        Some(pid) => anyhow::bail!("端口 {port} 上在听的是进程 {pid}，不是这套 stack 起的{}（记录里是 {recorded}），不去碰它", svc.title()),
+        None => anyhow::bail!("端口 {port} 上没有进程在听"),
+    }
+}
+
+fn parse_backend_time(obj: &Json, keys: &[&str]) -> Option<SystemTime> {
+    for k in keys {
+        let val = obj.get(k);
+        if let Some(s) = val.str()
+            && let Some(t) = parse_iso(s)
+        {
+            return Some(t);
+        }
+        if let Some(n) = val.u64() {
+            // 大于 1e12 按毫秒算，否则按秒算
+            let secs = if n >= 1_000_000_000_000 { n / 1000 } else { n };
+            if secs > 946_684_800 {
+                return Some(std::time::UNIX_EPOCH + Duration::from_secs(secs));
+            }
+        }
+    }
+    None
+}
+
+// ───────────────────────── 独立轮询与库列表采集线程 ─────────────────────────
+
+fn check_health(cfg: &StackToml, web_version: &str, svc: Svc) -> Health {
+    let port = cfg.ports[svc.index()];
+    let fail = |reason: String| Health { ok: false, version: String::new(), reason, json: None };
+    match svc {
+        Svc::Database => match http::get(port, "/version", Duration::from_millis(1500)) {
+            Ok(r) if r.ok() && r.body.contains("2.1.") => Health { ok: true, version: r.body.trim().to_string(), reason: String::new(), json: None },
+            Ok(r) => fail(format!("/version 回 HTTP {}：{}", r.status, r.body.trim().chars().take(80).collect::<String>())),
+            Err(e) => fail(format!("没有应答（{e:#}）")),
+        },
+        Svc::Backend => match http::get(port, "/api/v1/health", Duration::from_secs(5)) {
+            Ok(r) => match r.json() {
+                Some(j) => {
+                    let setup = j.get("mode").str() == Some("setup");
+                    let connected = j.at(&["sul_db", "connected"]).bool() == Some(true);
+                    let version = j.get("version").text();
+                    if setup || connected {
+                        Health { ok: true, version, reason: String::new(), json: Some(j) }
+                    } else {
+                        Health { ok: false, version, reason: "后端有应答，但还没连上数据库".into(), json: Some(j) }
                     }
-                    None => fail(format!("应答不是健康检查的格式（HTTP {}）", r.status)),
-                },
-                Err(e) => fail(format!("没有应答（{e:#}）")),
-            },
-            Svc::RsServer => match http::get(port, "/api/metadata/meta", Duration::from_secs(3)) {
-                Ok(r) if r.ok() => {
-                    let v = r.json().map(|j| j.get("version").text()).unwrap_or_default();
-                    Health { ok: true, version: format!("rs-server {v}"), reason: String::new(), json: None }
                 }
-                Ok(r) => fail(format!("/api/metadata/meta 回 HTTP {}", r.status)),
-                Err(e) => fail(format!("没有应答（{e:#}）")),
+                None => fail(format!("应答不是健康检查的格式（HTTP {}）", r.status)),
             },
-            Svc::Frontend => match http::get(port, "/", Duration::from_secs(3)) {
-                Ok(r) if r.ok() && r.body.contains("id=\"app\"") => Health { ok: true, version: format!("plant3d-web {}（nginx）", self.web_version), reason: String::new(), json: None },
-                Ok(r) => fail(format!("首页回 HTTP {}", r.status)),
-                Err(e) => fail(format!("没有应答（{e:#}）")),
-            },
+            Err(e) => fail(format!("没有应答（{e:#}）")),
+        },
+        Svc::RsServer => match http::get(port, "/api/metadata/meta", Duration::from_secs(3)) {
+            Ok(r) if r.ok() => {
+                let v = r.json().map(|j| j.get("version").text()).unwrap_or_default();
+                Health { ok: true, version: format!("rs-server {v}"), reason: String::new(), json: None }
+            }
+            Ok(r) => fail(format!("/api/metadata/meta 回 HTTP {}", r.status)),
+            Err(e) => fail(format!("没有应答（{e:#}）")),
+        },
+        Svc::Frontend => match http::get(port, "/", Duration::from_secs(3)) {
+            Ok(r) if r.ok() && r.body.contains("id=\"app\"") => Health { ok: true, version: format!("plant3d-web {web_version}（nginx）"), reason: String::new(), json: None },
+            Ok(r) => fail(format!("首页回 HTTP {}", r.status)),
+            Err(e) => fail(format!("没有应答（{e:#}）")),
+        },
+    }
+}
+
+fn checked_text(svc: Svc, port: u16) -> String {
+    match svc {
+        Svc::Database => format!("GET http://127.0.0.1:{port}/version 要回 2.1.x 的版本号"),
+        Svc::Backend => format!("GET http://127.0.0.1:{port}/api/v1/health 要有应答，并且已经连上数据库"),
+        Svc::RsServer => format!("GET http://127.0.0.1:{port}/api/metadata/meta 要有应答"),
+        Svc::Frontend => format!("GET http://127.0.0.1:{port}/ 要回 plant3d-web 首页"),
+    }
+}
+
+struct Poller {
+    shared: Arc<SharedPollState>,
+    ui: async_channel::Sender<UiEvent>,
+    cmd_tx: Sender<Msg>,
+    cpu_prev: HashMap<u32, (Instant, u64)>,
+    tails: [Option<Tail>; 4],
+    last_jobs: Instant,
+    last_failures: Instant,
+    failures: Vec<FailureRow>,
+    queue_since: HashMap<(u32, String), SystemTime>,
+    last_dbnums: Instant,
+    backend_ok: bool,
+    caught_up: bool,
+}
+
+impl Poller {
+    fn new(shared: Arc<SharedPollState>, ui: async_channel::Sender<UiEvent>, cmd_tx: Sender<Msg>) -> Self {
+        let past = Instant::now() - Duration::from_secs(60);
+        Self {
+            shared,
+            ui,
+            cmd_tx,
+            cpu_prev: HashMap::new(),
+            tails: [None, None, None, None],
+            last_jobs: past,
+            last_failures: past,
+            failures: Vec::new(),
+            queue_since: HashMap::new(),
+            last_dbnums: past,
+            backend_ok: false,
+            caught_up: false,
         }
     }
 
-    fn checked_text(svc: Svc, port: u16) -> String {
-        match svc {
-            Svc::Database => format!("GET http://127.0.0.1:{port}/version 要回 2.1.x 的版本号"),
-            Svc::Backend => format!("GET http://127.0.0.1:{port}/api/v1/health 要有应答，并且已经连上数据库"),
-            Svc::RsServer => format!("GET http://127.0.0.1:{port}/api/metadata/meta 要有应答"),
-            Svc::Frontend => format!("GET http://127.0.0.1:{port}/ 要回 plant3d-web 首页"),
+    fn send(&self, ev: UiEvent) {
+        if !self.shared.stop.load(Ordering::Relaxed) {
+            let _ = self.ui.try_send(ev);
         }
     }
 
-    fn poll(&mut self) {
+    fn poll_once(&mut self) {
         let t0 = Instant::now();
-        self.last_poll = t0;
-        self.cfg = parse_stack_toml(&self.cfg_path);
-        self.web_version = std::fs::read_to_string(self.root.join("www").join("version.json"))
+        let cfg = parse_stack_toml(&self.shared.cfg_path);
+        let default_cfg = parse_stack_toml(&self.shared.root.join("stack.default.toml"));
+        let project_defaults = default_cfg.present.then_some(default_cfg.project);
+        let (active_job, jobs_stale, dbnums_until) = {
+            let mut s = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            s.cfg = cfg.clone();
+            (s.active_job, s.jobs_stale, s.dbnums_until)
+        };
+        let web_version = std::fs::read_to_string(self.shared.root.join("www").join("version.json"))
             .ok()
             .and_then(|t| Json::parse(&t).ok())
             .map(|j| j.get("version").text())
             .unwrap_or_default();
-        let state = read_state(&self.root);
+        let state = read_state(&self.shared.root);
         let owners = winsys::listening_port_owners();
         let cores = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1);
+
+        // 并行问四个服务的健康检查（最慢不超过 5 秒）
+        let mut healths: [Option<Health>; 4] = [None, None, None, None];
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for svc in Svc::ALL {
+                let i = svc.index();
+                let port = cfg.ports[i];
+                let want = cfg.enabled[i] && owners.contains_key(&port);
+                if want {
+                    let cfg_ref = &cfg;
+                    let wv = web_version.as_str();
+                    handles.push((i, scope.spawn(move || check_health(cfg_ref, wv, svc))));
+                }
+            }
+            for (i, h) in handles {
+                healths[i] = h.join().ok();
+            }
+        });
+        if self.shared.stop.load(Ordering::Relaxed) {
+            return;
+        }
+
         let mut services = Vec::with_capacity(4);
         let mut per_svc: [Option<ProcMetric>; 4] = [None; 4];
         let mut backend_json: Option<Json> = None;
         for svc in Svc::ALL {
             let i = svc.index();
             let name = NAMES[i];
-            let port = self.port(svc);
-            let enabled = self.cfg.enabled[i];
+            let port = cfg.ports[i];
+            let enabled = cfg.enabled[i];
             let rec = state.get(name).cloned();
             let sample = rec.as_ref().and_then(|r| winsys::proc_sample(r.pid)).filter(|s| s.alive);
             let listener = owners.get(&port).copied();
-            let health = if enabled && listener.is_some() { self.health(svc) } else { Health { ok: false, version: String::new(), reason: "端口上没有进程在听".into(), json: None } };
+            let health = healths[i].take().unwrap_or_else(|| Health {
+                ok: false,
+                version: String::new(),
+                reason: "端口上没有进程在听".into(),
+                json: None,
+            });
             if svc == Svc::Backend {
                 backend_json = health.json.clone();
             }
@@ -1129,7 +1470,7 @@ try {{
                 state: state_v,
                 reason_code,
                 reason,
-                checked: Self::checked_text(svc, port),
+                checked: checked_text(svc, port),
                 next,
                 port,
                 pid,
@@ -1139,18 +1480,32 @@ try {{
                 log: rec.map(|r| r.log).unwrap_or_default(),
             });
         }
+
         let backend_up = services[Svc::Backend.index()].state == SvcState::Ok;
-        // 面板自己发起的生成期间库很忙，健康接口里按库统计那一格常在限时内算不完（后端注释：它是仪表、不是健康闸门）。
-        // 只有这一格时不算降级；别的格、或者不在生成时，照后端说的显示。
-        let generating = self.job.as_ref().is_some_and(|j| j.kind == JobKind::Init);
+        let generating = active_job == Some(JobKind::Init);
         let census_only = |j: &Json| {
             let d = j.get("degraded_sections").arr();
             !d.is_empty() && d.iter().all(|v| v.text() == "dbnum_consistency")
         };
         let quiet = generating && backend_json.as_ref().is_some_and(census_only);
-        if quiet && let Some(job) = self.job.as_mut().filter(|j| !j.census_noted) {
-            job.census_noted = true;
-            self.job_line("生成期间后端健康接口的按库统计（dbnum_consistency）没在限时内算完：库在忙，面板这段时间不把它当降级");
+        if quiet {
+            let need_note = {
+                let mut s = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if !s.census_noted {
+                    s.census_noted = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if need_note {
+                self.send(UiEvent::LogLines(vec![LogLine {
+                    time: winsys::local_time_hms().into(),
+                    source: LogSource::Job,
+                    level: crate::events::LogLevel::Info,
+                    text: "生成期间后端健康接口的按库统计（dbnum_consistency）没在限时内算完：库在忙，面板这段时间不把它当降级".into(),
+                }]));
+            }
         }
         let backend = backend_json.as_ref().filter(|_| backend_up).map(|j| BackendHealth {
             status: if quiet { "ok".into() } else { j.get("status").text() },
@@ -1163,62 +1518,50 @@ try {{
             storage_caught_up: j.at(&["storage_version", "caught_up"]).bool().unwrap_or(false),
         });
         self.backend_ok = backend_up;
-        self.paused = backend.as_ref().map(|b| b.queue_paused);
+        let paused = backend.as_ref().map(|b| b.queue_paused);
         self.caught_up = backend.as_ref().is_some_and(|b| b.storage_caught_up);
-
-        // 全新部署：库版本记录写上之后把队列暂停——增量同步缺省是关的
-        if self.pending_initial_pause && backend_up && self.caught_up {
-            self.initial_pause_tries += 1;
-            if self.paused == Some(true) {
-                self.pending_initial_pause = false;
-            } else {
-                match self.queue_switch(false) {
-                    Ok(()) => {
-                        self.pending_initial_pause = false;
-                        self.job_line("全新部署：库版本记录写上之后把队列暂停——增量同步缺省是关的（写进库里的 queue_control:main，重启后也保持）");
-                    }
-                    Err(e) if self.initial_pause_tries > 30 => {
-                        self.pending_initial_pause = false;
-                        self.notice(NoticeKind::Error, "增量同步没能关上", format!("{e:#}；请手动把「增量同步」关掉"));
-                    }
-                    Err(_) => {}
-                }
-            }
+        {
+            let mut s = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            s.backend_ok = backend_up;
+            s.paused = paused;
+            s.caught_up = self.caught_up;
         }
+        let _ = self.cmd_tx.send(Msg::PollStatus { backend_ok: backend_up, paused, caught_up: self.caught_up });
 
-        let lifecycle = self.job.as_ref().filter(|j| j.kind.is_lifecycle());
-        let be_port = self.port(Svc::Backend);
-        let fe_port = self.port(Svc::Frontend);
+        let lifecycle = active_job.filter(|k| k.is_lifecycle());
+        let be_port = cfg.ports[Svc::Backend.index()];
+        let fe_port = cfg.ports[Svc::Frontend.index()];
         let snap = StackSnapshot {
             generated_at: SystemTime::now(),
             elapsed_ms: t0.elapsed().as_millis() as u64,
-            stack_version: self.stack_version.clone(),
-            first_run: !self.cfg.present || self.cfg.project.name.is_empty(),
-            name: if self.cfg.name.is_empty() { "stack".into() } else { self.cfg.name.clone() },
-            root: self.cfg.root.display().to_string(),
-            project: self.cfg.present.then(|| self.cfg.project.clone()),
+            stack_version: self.shared.stack_version.clone(),
+            first_run: !cfg.present || cfg.project.name.is_empty(),
+            name: if cfg.name.is_empty() { "stack".into() } else { cfg.name.clone() },
+            root: cfg.root.display().to_string(),
+            project: cfg.present.then(|| cfg.project.clone()),
+            project_defaults,
             urls: Urls {
                 frontend: format!("http://127.0.0.1:{fe_port}/"),
                 backend: format!("http://127.0.0.1:{be_port}/"),
                 ops: format!("http://127.0.0.1:{be_port}/ops.html"),
             },
             lock: match lifecycle {
-                Some(j) => LockInfo { held: true, command: if j.kind.is_stopping() { "down".into() } else { "up".into() }, pid: std::process::id(), since: String::new() },
+                Some(k) => LockInfo { held: true, command: if k.is_stopping() { "down".into() } else { "up".into() }, pid: std::process::id(), since: String::new() },
                 None => LockInfo::default(),
             },
             backend,
-            backend_config_generated: self.root.join("work").join("backend").join("DbOption.toml").is_file(),
+            backend_config_generated: self.shared.root.join("work").join("backend").join("DbOption.toml").is_file(),
             drift: Vec::new(),
-            guard: self.cfg.guard,
+            guard: cfg.guard,
             backend_exe_note: backend_json.as_ref().map(|j| j.get("version").text()).filter(|v| !v.is_empty()).map(|v| format!("{v}（离线包）")).unwrap_or_else(|| "离线包".into()),
             services,
         };
         self.send(UiEvent::Snapshot(Box::new(snap)));
 
         let (commit, mem_total) = winsys::memory_status_gb();
-        let (free, total) = winsys::disk_free_gb(&self.root).unwrap_or((0.0, 0.0));
+        let (free, total) = winsys::disk_free_gb(&self.shared.root).unwrap_or((0.0, 0.0));
         let (sys_free, sys_total) = winsys::disk_free_gb(Path::new("C:\\")).unwrap_or((0.0, 0.0));
-        let drive = self.root.display().to_string().chars().take(2).collect::<String>();
+        let drive = self.shared.root.display().to_string().chars().take(2).collect::<String>();
         self.send(UiEvent::Metrics(Box::new(MetricSample {
             at: Instant::now(),
             per_svc,
@@ -1229,41 +1572,68 @@ try {{
             cores,
         })));
 
-        if backend_up && (self.jobs_stale || self.last_jobs.elapsed() >= Duration::from_secs(2)) {
-            self.push_backend_jobs();
+        if backend_up && (jobs_stale || self.last_jobs.elapsed() >= Duration::from_secs(2)) {
+            self.shared.inner.lock().unwrap_or_else(|e| e.into_inner()).jobs_stale = false;
+            self.push_backend_jobs(&cfg);
         }
-        if backend_up && Instant::now() < self.dbnums_until && self.last_dbnums.elapsed() >= Duration::from_secs(5) {
-            self.push_dbnums(false);
+        if backend_up && Instant::now() < dbnums_until && self.last_dbnums.elapsed() >= Duration::from_secs(5) {
+            self.last_dbnums = Instant::now();
+            self.shared.trigger_dbnums(false);
         }
         self.tail_logs(&state);
     }
 
-    fn push_backend_jobs(&mut self) {
+    fn push_backend_jobs(&mut self, cfg: &StackToml) {
         self.last_jobs = Instant::now();
-        self.jobs_stale = false;
-        let port = self.port(Svc::Backend);
+        let port = cfg.ports[Svc::Backend.index()];
         let Some(q) = http::get(port, "/api/v1/queue", Duration::from_secs(4)).ok().and_then(|r| r.json()) else { return };
         if self.last_failures.elapsed() >= Duration::from_secs(10) {
             self.last_failures = Instant::now();
             if let Some(f) = http::get(port, "/api/v1/batch-failures?limit=50", Duration::from_secs(4)).ok().and_then(|r| r.json()) {
                 let day = Duration::from_secs(24 * 3600);
+                let now = SystemTime::now();
                 self.failures = f
                     .get("records")
                     .arr()
                     .iter()
                     .map(|r| FailureRow {
-                        at: SystemTime::now(),
+                        at: parse_backend_time(r, &["at", "timestamp", "time"]).unwrap_or(now),
                         dbnum: r.get("dbnum").u64().unwrap_or(0) as u32,
                         message: [r.get("message"), r.get("error"), r.get("reason")].iter().map(|v| v.text()).find(|s| !s.is_empty()).unwrap_or_else(|| "后端没有给出原因".into()),
                     })
-                    .filter(|r| SystemTime::now().duration_since(r.at).unwrap_or_default() < day)
+                    .filter(|r| now.duration_since(r.at).unwrap_or_default() < day)
                     .collect();
             }
         }
+        let q_rows = q.get("rows").arr();
+        let need_tasks = q_rows.iter().any(|r| {
+            matches!(r.get("state").str(), Some("running"))
+                && !r.get("task_id").text().is_empty()
+                && parse_backend_time(r, &["since", "started_at", "queued_at", "created_at"]).is_none()
+        });
+        let task_starts: HashMap<String, SystemTime> = if need_tasks {
+            http::get(port, "/api/v1/tasks?state=running&limit=50", Duration::from_secs(3))
+                .ok()
+                .and_then(|r| r.json())
+                .map(|j| {
+                    let list = if j.arr().is_empty() { j.get("tasks").arr() } else { j.arr() };
+                    list.iter()
+                        .filter_map(|t| {
+                            let id = t.get("task_id").text();
+                            let at = parse_backend_time(t, &["started_at", "stage_started_at", "created_at"])?;
+                            (!id.is_empty()).then_some((id, at))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
+
+        let now = SystemTime::now();
+        let mut seen_keys: Vec<(u32, String)> = Vec::with_capacity(q_rows.len());
         let mut held = 0;
-        let rows = q
-            .get("rows")
-            .arr()
+        let rows = q_rows
             .iter()
             .filter_map(|r| {
                 let state = match r.get("state").str().unwrap_or("") {
@@ -1274,8 +1644,15 @@ try {{
                         return None;
                     }
                 };
+                let dbnum = r.get("dbnum").u64().unwrap_or(0) as u32;
+                let task_id = r.get("task_id").text();
+                let key = (dbnum, if task_id.is_empty() { format!("{:?}", state) } else { task_id.clone() });
+                seen_keys.push(key.clone());
+                let since = parse_backend_time(r, &["since", "started_at", "queued_at", "created_at"])
+                    .or_else(|| task_starts.get(&task_id).copied())
+                    .unwrap_or_else(|| *self.queue_since.entry(key).or_insert(now));
                 Some(QueueRow {
-                    dbnum: r.get("dbnum").u64().unwrap_or(0) as u32,
+                    dbnum,
                     state,
                     intent: match r.get("intent").str().unwrap_or("") {
                         "initialize" => "初始化".to_string(),
@@ -1285,88 +1662,25 @@ try {{
                         other => other.to_string(),
                     },
                     phase: r.get("phase").text(),
-                    since: SystemTime::now(),
+                    since,
                 })
             })
             .collect();
-        self.send(UiEvent::BackendJobs(Box::new(BackendJobs { at: Instant::now(), paused: q.get("paused").bool().unwrap_or(false), rows, held, failures_24h: self.failures.clone(), upgrade: None })));
-    }
-
-    fn push_dbnums(&mut self, force_names: bool) {
-        self.last_dbnums = Instant::now();
-        if !self.backend_ok {
-            return;
-        }
-        let port = self.port(Svc::Backend);
-        let Some(d) = http::get(port, "/api/v1/dbnums", Duration::from_secs(20)).ok().and_then(|r| r.json()) else { return };
-        if force_names || self.names_at.is_none_or(|t| t.elapsed() > Duration::from_secs(300)) {
-            if let Some(t) = http::get(port, "/api/v1/tree/roots?nouns=SITE,APPLDW", Duration::from_secs(30)).ok().and_then(|r| r.json()) {
-                self.names.clear();
-                for n in t.get("nodes").arr() {
-                    let Some(db) = n.get("dbnum").u64() else { continue };
-                    let name = n.get("name").text();
-                    if !name.is_empty() {
-                        self.names.entry(db as u32).or_default().push(name);
-                    }
-                }
-                self.names_at = Some(Instant::now());
-            }
-        }
-        let pieces = self.count_pieces();
-        let rows = d
-            .get("dbnums")
-            .arr()
-            .iter()
-            .filter(|r| r.get("excluded").bool() != Some(true))
-            .map(|r| {
-                let dbnum = r.get("dbnum").u64().unwrap_or(0) as u32;
-                let names = self.names.get(&dbnum).cloned().unwrap_or_default();
-                let name = match names.len() {
-                    0 => String::new(),
-                    1 | 2 => names.join("、"),
-                    n => format!("{} 等 {n} 个", names[..2].join("、")),
-                };
-                DbnumRow {
-                    dbnum,
-                    initialized: r.get("initialized").bool().unwrap_or(false),
-                    db_type: r.get("db_type").text(),
-                    name,
-                    file_size: r.get("file_size").u64().unwrap_or(0),
-                    pieces: pieces.as_ref().map(|m| m.get(&dbnum).copied().unwrap_or(0)),
-                }
-            })
-            .collect();
-        self.send(UiEvent::Dbnums(rows));
-    }
-
-    /// 已生成的件数：库里 `inst_relate` 按库号数（只读查询）。
-    fn count_pieces(&self) -> Option<HashMap<u32, u64>> {
-        self.ours_on_port(Svc::Database).ok()?;
-        let (user, pass) = db_credentials(&self.root)?;
-        let auth = format!("Basic {}", base64(format!("{user}:{pass}").as_bytes()));
-        let ns = self.cfg.project.code.clone();
-        let db = self.cfg.project.name.clone();
-        let r = http::request_with(
-            "POST",
-            self.port(Svc::Database),
-            "/sql",
-            Some("SELECT dbnum, count() AS n FROM inst_relate GROUP BY dbnum;"),
-            &[("Authorization", auth), ("surreal-ns", ns), ("surreal-db", db), ("Content-Type", "text/plain".into())],
-            Duration::from_secs(10),
-        )
-        .ok()?;
-        let j = r.json()?;
-        let first = j.arr().first()?;
-        if first.get("status").str() != Some("OK") {
-            return None;
-        }
-        Some(first.get("result").arr().iter().filter_map(|row| Some((row.get("dbnum").u64()? as u32, row.get("n").u64()?))).collect())
+        self.queue_since.retain(|k, _| seen_keys.contains(k));
+        self.send(UiEvent::BackendJobs(Box::new(BackendJobs {
+            at: Instant::now(),
+            paused: q.get("paused").bool().unwrap_or(false),
+            rows,
+            held,
+            failures_24h: self.failures.clone(),
+            upgrade: None,
+        })));
     }
 
     fn tail_logs(&mut self, state: &HashMap<String, Rec>) {
         for svc in Svc::ALL {
             let i = svc.index();
-            let dir = self.root.join("logs").join(NAMES[i]);
+            let dir = self.shared.root.join("logs").join(NAMES[i]);
             let recorded = state.get(NAMES[i]).map(|r| PathBuf::from(&r.log)).filter(|p| p.is_file());
             let Some(path) = recorded.or_else(|| newest_log(&dir)) else { continue };
             let Ok(meta) = std::fs::metadata(&path) else { continue };
@@ -1408,6 +1722,138 @@ try {{
     }
 }
 
+fn poll_loop(
+    shared: Arc<SharedPollState>,
+    ui: async_channel::Sender<UiEvent>,
+    cmd_tx: Sender<Msg>,
+    wake_rx: std::sync::mpsc::Receiver<()>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut poller = Poller::new(shared.clone(), ui, cmd_tx);
+    loop {
+        if stop.load(Ordering::Relaxed) || poller.ui.is_closed() {
+            return;
+        }
+        poller.poll_once();
+        let every = {
+            let s = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if s.active_job.is_some_and(|k| k.is_lifecycle()) { Duration::from_millis(1000) } else { Duration::from_millis(2000) }
+        };
+        match wake_rx.recv_timeout(every) {
+            Ok(()) => {
+                while wake_rx.try_recv().is_ok() {}
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+struct BusyClear<'a>(&'a AtomicBool);
+impl Drop for BusyClear<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+fn dbnums_loop(
+    shared: Arc<SharedPollState>,
+    ui: async_channel::Sender<UiEvent>,
+    rx: std::sync::mpsc::Receiver<DbnumsReq>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut names: HashMap<u32, Vec<String>> = HashMap::new();
+    let mut names_at: Option<Instant> = None;
+    while let Ok(mut req) = rx.recv() {
+        while let Ok(more) = rx.try_recv() {
+            req.force_names |= more.force_names;
+            req.cfg = more.cfg;
+        }
+        let _clear = BusyClear(&shared.db_busy);
+        if stop.load(Ordering::Relaxed) || ui.is_closed() {
+            return;
+        }
+        let backend_ok = shared.inner.lock().unwrap_or_else(|e| e.into_inner()).backend_ok;
+        if !backend_ok {
+            continue;
+        }
+        let port = req.cfg.ports[Svc::Backend.index()];
+        let Some(d) = http::get(port, "/api/v1/dbnums", Duration::from_secs(20)).ok().and_then(|r| r.json()) else {
+            continue;
+        };
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if req.force_names || names_at.is_none_or(|t| t.elapsed() > Duration::from_secs(300)) {
+            if let Some(t) = http::get(port, "/api/v1/tree/roots?nouns=SITE,APPLDW", Duration::from_secs(30)).ok().and_then(|r| r.json()) {
+                names.clear();
+                for n in t.get("nodes").arr() {
+                    let Some(db) = n.get("dbnum").u64() else { continue };
+                    let name = n.get("name").text();
+                    if !name.is_empty() {
+                        names.entry(db as u32).or_default().push(name);
+                    }
+                }
+                names_at = Some(Instant::now());
+            }
+        }
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let pieces = count_pieces(&shared.root, &req.cfg);
+        let rows = d
+            .get("dbnums")
+            .arr()
+            .iter()
+            .filter(|r| r.get("excluded").bool() != Some(true))
+            .map(|r| {
+                let dbnum = r.get("dbnum").u64().unwrap_or(0) as u32;
+                let db_names = names.get(&dbnum).cloned().unwrap_or_default();
+                let name = match db_names.len() {
+                    0 => String::new(),
+                    1 | 2 => db_names.join("、"),
+                    n => format!("{} 等 {n} 个", db_names[..2].join("、")),
+                };
+                DbnumRow {
+                    dbnum,
+                    initialized: r.get("initialized").bool().unwrap_or(false),
+                    db_type: r.get("db_type").text(),
+                    name,
+                    file_size: r.get("file_size").u64().unwrap_or(0),
+                    pieces: pieces.as_ref().map(|m| m.get(&dbnum).copied().unwrap_or(0)),
+                }
+            })
+            .collect();
+        if !stop.load(Ordering::Relaxed) {
+            let _ = ui.try_send(UiEvent::Dbnums(rows));
+        }
+    }
+}
+
+/// 已生成的件数：库里 `inst_relate` 按库号数（只读查询）。
+fn count_pieces(root: &Path, cfg: &StackToml) -> Option<HashMap<u32, u64>> {
+    ours_on_port(root, cfg, Svc::Database).ok()?;
+    let (user, pass) = db_credentials(root)?;
+    let auth = format!("Basic {}", base64(format!("{user}:{pass}").as_bytes()));
+    let ns = cfg.project.code.clone();
+    let db = cfg.project.name.clone();
+    let r = http::request_with(
+        "POST",
+        cfg.ports[Svc::Database.index()],
+        "/sql",
+        Some("SELECT dbnum, count() AS n FROM inst_relate GROUP BY dbnum;"),
+        &[("Authorization", auth), ("surreal-ns", ns), ("surreal-db", db), ("Content-Type", "text/plain".into())],
+        Duration::from_secs(10),
+    )
+    .ok()?;
+    let j = r.json()?;
+    let first = j.arr().first()?;
+    if first.get("status").str() != Some("OK") {
+        return None;
+    }
+    Some(first.get("result").arr().iter().filter_map(|row| Some((row.get("dbnum").u64()? as u32, row.get("n").u64()?))).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1415,6 +1861,7 @@ mod tests {
     #[test]
     fn reads_the_test_stack_toml_shape() {
         let dir = std::env::temp_dir().join(format!("dash-stack-toml-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("stack.toml");
         std::fs::write(&p, "[project]\ne3d_root = \"D:/AVEVA/Projects/E3D3.1\"   # 注释\nname = \"AvevaPlantSample\"\ncode = 9001\n\n[database]\nport = 18709\n[backend]\nport = 18722\n[rs_server]\nport = 18798\n[frontend]\nkind = \"nginx\"\nport = 18700\n[listen]\nloopback_only = true\n[stack]\nname = \"aps-test\"\nroot = \".\"\n").unwrap();
@@ -1424,14 +1871,57 @@ mod tests {
         assert_eq!(t.project.name, "AvevaPlantSample");
         assert_eq!(t.project.code, "9001");
         assert!(t.loopback_only);
-        write_project(&p, &ProjectForm { e3d_root: "E:\\x".into(), name: "AMS".into(), dir: String::new(), code: "1516".into(), e3d_version: "e3d31".into(), mdb: String::new() }).unwrap();
+        write_project(
+            &p,
+            &ProjectForm {
+                e3d_root: "E:\\x\\proj#1".into(),
+                name: "AMS \"A\"".into(),
+                dir: "AMS_DIR".into(),
+                code: "1516".into(),
+                e3d_version: "e3d31".into(),
+                mdb: "ALL".into(),
+            },
+        )
+        .unwrap();
         let t = parse_stack_toml(&p);
-        assert_eq!(t.project.e3d_root, "E:/x");
+        assert_eq!(t.project.e3d_root, "E:/x/proj#1");
+        assert_eq!(t.project.name, "AMS \"A\"");
+        assert_eq!(t.project.dir, "AMS_DIR");
         assert_eq!(t.project.code, "1516");
         assert_eq!(t.project.mdb, "ALL");
+        assert!(dir.join("stack.toml.bak").is_file(), "应写备份文件");
+        let leftovers = std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp")).count();
+        assert_eq!(leftovers, 0);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(base64(b"ab:c"), "YWI6Yw==");
         assert_eq!(clean_line("\u{1b}[32mok\u{1b}[0m\r"), "ok");
+    }
+
+    #[test]
+    fn doctor_problems_extract_fields_and_details() {
+        let lines = vec![
+            "  · 数据库程序：2.1.4".into(),
+            "  ✗ E3D 工程根目录不在".into(),
+            "      查的是：配置 [project] e3d_root 指的目录在不在".into(),
+            "      结果：没有这个目录：D:\\missing".into(),
+            "      下一步：核对路径".into(),
+            "  ✗ 工程根目录下没有这个项目".into(),
+            "      查的是：配置 [project] name 在工程根目录下有没有同名文件夹".into(),
+        ];
+        let probs = doctor_problems_from_lines(&lines);
+        assert_eq!(probs.len(), 2);
+        assert_eq!(probs[0].field, "project.e3d_root");
+        assert_eq!(probs[0].result, "没有这个目录：D:\\missing");
+        assert_eq!(probs[0].next, "核对路径");
+        assert_eq!(probs[1].field, "project.name");
+    }
+
+    #[test]
+    fn parses_real_backend_timestamps() {
+        let j = Json::parse(r#"{"at":"2026-11-12T18:40:00+08:00","started_at":"2026-11-12T19:18:00+08:00"}"#).unwrap();
+        let a = parse_backend_time(&j, &["at"]).unwrap();
+        let b = parse_backend_time(&j, &["since", "started_at"]).unwrap();
+        assert!(b > a);
     }
 
     fn fresh_root(name: &str) -> PathBuf {
@@ -1444,7 +1934,10 @@ mod tests {
     fn worker_at(root: &Path) -> Worker {
         let (ui, _) = async_channel::unbounded();
         let (me, _) = mpsc::channel();
-        Worker::new(StackOptions { root: root.to_path_buf(), jobs_dir: root.join("jobs") }, ui, me)
+        let (pw, _) = mpsc::channel();
+        let (dt, _) = mpsc::channel();
+        let shared = Arc::new(SharedPollState::new(root.to_path_buf(), Arc::new(AtomicBool::new(false)), pw, dt));
+        Worker::new(StackOptions { root: root.to_path_buf(), jobs_dir: root.join("jobs") }, ui, me, shared)
     }
 
     #[test]
