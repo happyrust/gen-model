@@ -5073,9 +5073,17 @@ pub async fn dbnums(
             .get()
             .await
             .map_err(ApiError::from_domain)?;
-        let skeleton = service.metadata().map_err(ApiError::from_domain)?;
-        let mut dbnums = skeleton_dbnums(skeleton.databases());
-        annotate_ref0s(&mut dbnums, |dbnum| skeleton.ref0s_of(dbnum));
+        let (skeleton, mut dbnums) = tokio::task::spawn_blocking(move || {
+            let skeleton = service.metadata()?;
+            let mut dbnums = skeleton_dbnums_with_sizes(skeleton.databases(), |database| {
+                skeleton.file_size_of(database.dbnum)
+            });
+            annotate_ref0s(&mut dbnums, |dbnum| skeleton.ref0s_of(dbnum));
+            Ok::<_, anyhow::Error>((skeleton, dbnums))
+        })
+        .await
+        .map_err(|error| ApiError::from_domain(anyhow::anyhow!("skeleton dbnums task failed: {error}")))?
+        .map_err(ApiError::from_domain)?;
         // 这一份不带身份参数：**不扫项目目录、不碰源文件**，所以付不起整项目扫描的代价。
         // 但队列面板拿的正是它（1–5 秒一拍），而库行三枚按钮据 `initialized` 判灰——少了
         // 那一格，「重算模型（整库）」「清理模型（整库）」永远停在「尚未初始化」。
@@ -5145,10 +5153,20 @@ pub async fn dbnums(
             .get()
             .await
             .map_err(ApiError::from_domain)?;
-        let skeleton = service.metadata().map_err(ApiError::from_domain)?;
-        let mut dbnums = Vec::new();
-        append_cold_read_through_dbnums(&mut dbnums, skeleton.databases());
-        annotate_ref0s(&mut dbnums, |dbnum| skeleton.ref0s_of(dbnum));
+        let (skeleton, dbnums) = tokio::task::spawn_blocking(move || {
+            let skeleton = service.metadata()?;
+            let mut dbnums = Vec::new();
+            append_cold_read_through_dbnums_with_sizes(&mut dbnums, skeleton.databases(), |database| {
+                skeleton.file_size_of(database.dbnum)
+            });
+            annotate_ref0s(&mut dbnums, |dbnum| skeleton.ref0s_of(dbnum));
+            Ok::<_, anyhow::Error>((skeleton, dbnums))
+        })
+        .await
+        .map_err(|error| {
+            ApiError::from_domain(anyhow::anyhow!("cold read-through dbnums task failed: {error}"))
+        })?
+        .map_err(ApiError::from_domain)?;
         return Ok(Json(json!({
             "dbnums": dbnums,
             "warnings": skeleton.problems(),
@@ -5258,70 +5276,109 @@ fn append_cold_read_through_dbnums(
     rows: &mut Vec<Value>,
     databases: &[crate::data_interface::direct_tree::TreeDatabase],
 ) {
+    append_cold_read_through_dbnums_with_sizes(rows, databases, |database| {
+        std::fs::metadata(&database.file)
+            .map(|metadata| metadata.len())
+            .ok()
+    });
+}
+
+fn append_cold_read_through_dbnums_with_sizes(
+    rows: &mut Vec<Value>,
+    databases: &[crate::data_interface::direct_tree::TreeDatabase],
+    file_size_of: impl Fn(&crate::data_interface::direct_tree::TreeDatabase) -> Option<u64> + Sync,
+) {
+    use rayon::prelude::*;
+
     let mut present = rows
         .iter()
         .filter_map(|row| row.get("dbnum").and_then(Value::as_u64))
         .collect::<std::collections::HashSet<_>>();
-    for database in databases {
-        if !present.insert(u64::from(database.dbnum)) {
-            continue;
-        }
-        let cold_state = crate::data_interface::dbnum_state::DbnumState {
-            dbnum: database.dbnum,
-            ..Default::default()
-        };
-        let model = crate::data_interface::dbnum_consistency::verdict(
-            &cold_state,
-            &crate::data_interface::dbnum_consistency::RootCensus::default(),
-            crate::options::DataFace::ReadThrough,
-        )
-        .columns();
-        let file_size = std::fs::metadata(&database.file)
-            .map(|metadata| metadata.len())
-            .unwrap_or_default();
-        rows.push(json!({
-            "dbnum": database.dbnum,
-            "db_type": database.db_type,
-            "file_name": database.file.file_name().and_then(|name| name.to_str()).unwrap_or_default(),
-            "file_path": database.file.display().to_string(),
-            "file_size": file_size,
-            "file_latest_sesno": database.sesno,
-            "applied_sesno": 0,
-            "initialized": false,
-            "blocked": false,
-            // 读透形态不做增量摄入，没有「排除」可言（引导形状在这一档同样恒为 false）。
-            "excluded": false,
-            "excluded_reason": Value::Null,
-            "excluded_detail": Value::Null,
-            "not_in_project": false,
-            "model_sesno": model.model_sesno,
-            "model_sesno_time": model.model_sesno_time,
-            "model_verdict": model.model_verdict,
-            "model_verdict_reason": model.model_verdict_reason,
-            "model_caught_up_roots": model.model_caught_up_roots,
-            "model_chasing_roots": model.model_chasing_roots,
-            "model_dead_roots": model.model_dead_roots,
-            "model_lazy_roots": model.model_lazy_roots,
-            "cache_epoch": 0,
-            "cached_pe_rows": 0,
-            // 冷行 = 读透形态从未摄入的库：模型只在进程内投影里。
-            "model_source": crate::data_interface::model_read_route::ModelReadSource::Memory.as_str(),
-            "model_source_reason": crate::data_interface::model_read_route::MemoryReason::ReadThrough.as_str()
-        }));
-    }
-    rows.sort_by_key(|row| row.get("dbnum").and_then(Value::as_u64).unwrap_or_default());
-}
-
-fn skeleton_dbnums(databases: &[crate::data_interface::direct_tree::TreeDatabase]) -> Vec<Value> {
-    let mut rows = databases
+    let missing: Vec<&crate::data_interface::direct_tree::TreeDatabase> = databases
         .iter()
+        .filter(|database| present.insert(u64::from(database.dbnum)))
+        .collect();
+    let cold_rows: Vec<Value> = missing
+        .par_iter()
         .map(|database| {
+            let cold_state = crate::data_interface::dbnum_state::DbnumState {
+                dbnum: database.dbnum,
+                ..Default::default()
+            };
+            let model = crate::data_interface::dbnum_consistency::verdict(
+                &cold_state,
+                &crate::data_interface::dbnum_consistency::RootCensus::default(),
+                crate::options::DataFace::ReadThrough,
+            )
+            .columns();
+            let file_size = file_size_of(database).unwrap_or_else(|| {
+                std::fs::metadata(&database.file)
+                    .map(|metadata| metadata.len())
+                    .unwrap_or_default()
+            });
             json!({
                 "dbnum": database.dbnum,
                 "db_type": database.db_type,
                 "file_name": database.file.file_name().and_then(|name| name.to_str()).unwrap_or_default(),
                 "file_path": database.file.display().to_string(),
-                "file_size": std::fs::metadata(&database.file).map(|metadata| metadata.len()).unwrap_or_default(),
+                "file_size": file_size,
+                "file_latest_sesno": database.sesno,
+                "applied_sesno": 0,
+                "initialized": false,
+                "blocked": false,
+                // 读透形态不做增量摄入，没有「排除」可言（引导形状在这一档同样恒为 false）。
+                "excluded": false,
+                "excluded_reason": Value::Null,
+                "excluded_detail": Value::Null,
+                "not_in_project": false,
+                "model_sesno": model.model_sesno,
+                "model_sesno_time": model.model_sesno_time,
+                "model_verdict": model.model_verdict,
+                "model_verdict_reason": model.model_verdict_reason,
+                "model_caught_up_roots": model.model_caught_up_roots,
+                "model_chasing_roots": model.model_chasing_roots,
+                "model_dead_roots": model.model_dead_roots,
+                "model_lazy_roots": model.model_lazy_roots,
+                "cache_epoch": 0,
+                "cached_pe_rows": 0,
+                // 冷行 = 读透形态从未摄入的库：模型只在进程内投影里。
+                "model_source": crate::data_interface::model_read_route::ModelReadSource::Memory.as_str(),
+                "model_source_reason": crate::data_interface::model_read_route::MemoryReason::ReadThrough.as_str()
+            })
+        })
+        .collect();
+    rows.extend(cold_rows);
+    rows.sort_by_key(|row| row.get("dbnum").and_then(Value::as_u64).unwrap_or_default());
+}
+
+fn skeleton_dbnums(databases: &[crate::data_interface::direct_tree::TreeDatabase]) -> Vec<Value> {
+    skeleton_dbnums_with_sizes(databases, |database| {
+        std::fs::metadata(&database.file)
+            .map(|metadata| metadata.len())
+            .ok()
+    })
+}
+
+fn skeleton_dbnums_with_sizes(
+    databases: &[crate::data_interface::direct_tree::TreeDatabase],
+    file_size_of: impl Fn(&crate::data_interface::direct_tree::TreeDatabase) -> Option<u64> + Sync,
+) -> Vec<Value> {
+    use rayon::prelude::*;
+
+    let mut rows = databases
+        .par_iter()
+        .map(|database| {
+            let file_size = file_size_of(database).unwrap_or_else(|| {
+                std::fs::metadata(&database.file)
+                    .map(|metadata| metadata.len())
+                    .unwrap_or_default()
+            });
+            json!({
+                "dbnum": database.dbnum,
+                "db_type": database.db_type,
+                "file_name": database.file.file_name().and_then(|name| name.to_str()).unwrap_or_default(),
+                "file_path": database.file.display().to_string(),
+                "file_size": file_size,
                 "file_latest_sesno": database.sesno,
                 "not_in_project": false,
             })
