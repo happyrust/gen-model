@@ -1152,8 +1152,16 @@ fn is_service_push(m: &str, segs: &[&str]) -> bool {
 }
 
 async fn verify_service_push(sh: &Arc<Shared>, req: &Request) -> Option<Response> {
+    // 同名参数出现两次时，签名看到的和处理函数取到的可能不是同一个：直接拒。
+    for (i, (k, _)) in req.query.iter().enumerate() {
+        if req.query[..i].iter().any(|(p, _)| p == k) {
+            return Some(err(400, code::BAD_REQUEST, format!("查询参数 {k} 重复了")));
+        }
+    }
     let headers = SignHeaders::from_headers(|name| req.header(name).map(|s| s.to_string()));
     let body_hash = upgrade_key::body_sha256(&req.body);
+    // 用途里带上方法、路径、查询串：签名不能挪到别的路由，也不能换 service / rel_path / offset 这些参数。
+    let sign_use = proto::svc_push_use(&req.method, &req.path, &req.query);
     let s = sh.clone();
     let method = req.method.clone();
     let path = req.path.clone();
@@ -1165,7 +1173,7 @@ async fn verify_service_push(sh: &Arc<Shared>, req: &Request) -> Option<Response
             Err(e) => return Err((500u16, proto::upgrade_error_code::UPGRADE_DISABLED, format!("读不了升级密钥：{e:#}"))),
         };
         let mut nonces = s.upgrade.nonces.lock().map_err(|_| (500u16, code::INTERNAL, "随机数池拿不到".to_string()))?;
-        if let Err(e) = upgrade_key::verify_request(key.as_ref(), &mut nonces, headers.as_ref(), proto::SIGN_USE_SVC_PUSH, &body_hash) {
+        if let Err(e) = upgrade_key::verify_request(key.as_ref(), &mut nonces, headers.as_ref(), &sign_use, &body_hash) {
             let entry = AuditEntry {
                 t: timefmt::now_iso(),
                 from_ip: peer_ip,

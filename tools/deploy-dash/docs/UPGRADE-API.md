@@ -19,9 +19,9 @@
 | `PUT /v1/upgrade/sessions/<id>/blobs/<sha256>` | 必须 | 否（按签名清单 SHA-256 校验） | **8 MiB** | 分块断点上传文件内容 |
 | `POST /v1/jobs`（`upgrade` / `rollback` / `upgrade_agent`） | 必须 | 必须（用途 `job`） | 1 MiB | 且请求体必须含 `"confirm": true` |
 | `GET /v1/services/versions` | 必须（`--no-auth` 允许 `GET`） | 否 | — | 四服务版本探测 |
-| `POST /v1/services/compare-path` | 必须 | 按安全策略（用途 `svc_push`） | 1 MiB | 本地/共享路径版本对比 |
-| `PUT /v1/services/upload` | 必须 | 必须（用途 `svc_push`） | **4 MiB** | Web 分块上传单服务文件 |
-| `POST /v1/services/{stage-clear,upgrade,rollback}` | 必须 | 必须（用途 `svc_push`） | 1 MiB | 清暂存、应用升级、回滚单服务 |
+| `POST /v1/services/compare-path` | 必须 | 按安全策略（用途 `svc_push:<METHOD> <路径>[?查询串]`，见 2.1） | 1 MiB | 本地/共享路径版本对比 |
+| `PUT /v1/services/upload` | 必须 | 必须（用途 `svc_push:<METHOD> <路径>[?查询串]`，见 2.1） | **4 MiB** | Web 分块上传单服务文件 |
+| `POST /v1/services/{stage-clear,upgrade,rollback}` | 必须 | 必须（用途 `svc_push:<METHOD> <路径>[?查询串]`，见 2.1） | 1 MiB | 清暂存、应用升级、回滚单服务 |
 
 统一错误返回体（`ErrorBody`）：
 
@@ -64,7 +64,9 @@ X-Upgrade-Signature: <signature>
    `<use_>` 枚举取值：
    - 交升级清单（`PUT /v1/upgrade/sessions/<id>/manifest`）：`manifest:<session_id>`
    - 下发升级类任务（`POST /v1/jobs`）：`job`
-   - Web 单服务推送（`/v1/services/*`）：`svc_push`
+   - Web 单服务推送（`/v1/services/*` 的写接口）：`svc_push:<METHOD> <路径>[?k=v&k=v]`（方法大写；路径去掉末尾 `/`；查询参数解码后按键排序，键和值按 RFC 3986 重新编码——只留 `A-Z a-z 0-9 - _ . ~`，其余字节写成大写 `%XX`；没有查询参数就不带 `?`）。
+     例：`svc_push:PUT /v1/services/upload?finalize=0&offset=0&rel_path=rs-server.exe&reset=1&service=rs_server&total=3145728`、`svc_push:POST /v1/services/upgrade`。
+     代理从它实际收到的请求按同一规则重拼，所以一份签名不能挪到另一条路由，也不能换 `service`、`rel_path`、`offset` 等参数；同名查询参数出现两次直接回 `400`。
 
 6. **签名 `X-Upgrade-Signature`**：计算 `HMAC-SHA256(key_32_bytes, utf8(sign_text))`，输出 64 位小写十六进制。代理使用常量时间比对验证。
 
@@ -236,11 +238,11 @@ X-Upgrade-Signature: <signature>
 | 方法与路径 | 用途与参数 | 鉴权与签名 |
 |---|---|---|
 | `GET /v1/services/versions` | 查询四服务当前已安装版本、暂存区与备份信息 | Bearer（`--no-auth` 允许 GET） |
-| `POST /v1/services/compare-path` | 请求体 `{ "service": "rs_server"\|null, "path": "...", "stage": false\|true }`，服务端路径探测（禁用 UNC/设备路径） | Bearer + 签名（用途 `svc_push`） |
-| `PUT /v1/services/upload` | 查询参数 `service`, `rel_path`（或 `filename`）, `offset`, `total`, `reset`, `finalize`；体为原始二进制（块上限 4 MiB） | Bearer + 签名（用途 `svc_push`） |
-| `POST /v1/services/stage-clear` | 请求体 `{ "service": "rs_server" }`，清空该服务暂存区 | Bearer + 签名（用途 `svc_push`） |
-| `POST /v1/services/upgrade` | 请求体 `{ "service": "rs_server", "force": false, "auto_start": true }`，执行 `停服务 -> 备份 -> 原子替换 -> 启动校验`（失败自动回滚） | Bearer + 签名（用途 `svc_push`） |
-| `POST /v1/services/rollback` | 请求体 `{ "service": "rs_server", "auto_start": true }`，从 `run\gui\svc-backup\<svc>` 还原上一版本；成功后该备份即用掉，没有备份回 `409 nothing_to_rollback` | Bearer + 签名（用途 `svc_push`） |
+| `POST /v1/services/compare-path` | 请求体 `{ "service": "rs_server"\|null, "path": "...", "stage": false\|true }`，服务端路径探测（禁用 UNC/设备路径） | Bearer + 签名（用途 `svc_push:<METHOD> <路径>[?查询串]`，见 2.1） |
+| `PUT /v1/services/upload` | 查询参数 `service`, `rel_path`（或 `filename`）, `offset`, `total`, `reset`, `finalize`；体为原始二进制（块上限 4 MiB） | Bearer + 签名（用途 `svc_push:<METHOD> <路径>[?查询串]`，见 2.1） |
+| `POST /v1/services/stage-clear` | 请求体 `{ "service": "rs_server" }`，清空该服务暂存区 | Bearer + 签名（用途 `svc_push:<METHOD> <路径>[?查询串]`，见 2.1） |
+| `POST /v1/services/upgrade` | 请求体 `{ "service": "rs_server", "force": false, "auto_start": true }`，执行 `停服务 -> 备份 -> 原子替换 -> 启动校验`（失败自动回滚） | Bearer + 签名（用途 `svc_push:<METHOD> <路径>[?查询串]`，见 2.1） |
+| `POST /v1/services/rollback` | 请求体 `{ "service": "rs_server", "auto_start": true }`，从 `run\gui\svc-backup\<svc>` 还原上一版本；成功后该备份即用掉，没有备份回 `409 nothing_to_rollback` | Bearer + 签名（用途 `svc_push:<METHOD> <路径>[?查询串]`，见 2.1） |
 
 > 注：以上写操作在服务端没有 `upgrade.key` 时统一返回 `403 upgrade_disabled` 并记审计；缺签名头、错 `key_id`、过期/重放 `nonce` 或签名不对时均返回 `403` 及对应升级签名错误码。
 

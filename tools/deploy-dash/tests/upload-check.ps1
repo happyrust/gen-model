@@ -61,7 +61,24 @@ function GetNonce {
     ($r.Content | ConvertFrom-Json).nonce
 }
 
-function SignedHeaders([byte[]]$bodyBytes, [string]$use = 'svc_push', [string]$overrideKeyId = '', [string]$overrideSig = '') {
+# 推包签名的「用途」：svc_push:<METHOD> <路径>[?k=v&k=v]；参数按键排序，值按 RFC 3986 编码。
+# 代理从它实际收到的请求按同一规则重拼，所以签名换不了路由，也换不了 service / rel_path / offset 这些参数。
+function PushUse([string]$method, [string]$path, [System.Collections.IDictionary]$query = @{}) {
+    $use = 'svc_push:' + $method.ToUpperInvariant() + ' ' + $path.TrimEnd('/')
+    $keys = @($query.Keys | ForEach-Object { [string]$_ })
+    [Array]::Sort($keys, [StringComparer]::Ordinal)
+    $i = 0
+    foreach ($k in $keys) {
+        $use += $(if ($i -eq 0) { '?' } else { '&' }) + [uri]::EscapeDataString($k) + '=' + [uri]::EscapeDataString([string]$query[$k])
+        $i++
+    }
+    $use
+}
+function UploadQuery([string]$svc, [long]$off, [long]$total, [int]$reset, [int]$fin) {
+    [ordered]@{ service = $svc; rel_path = 'rs-server.exe'; offset = "$off"; total = "$total"; reset = "$reset"; finalize = "$fin" }
+}
+
+function SignedHeaders([byte[]]$bodyBytes, [string]$use, [string]$overrideKeyId = '', [string]$overrideSig = '') {
     $nonce = GetNonce
     $bodySha = Sha256Hex $bodyBytes
     $text = "aios-upgrade-v1`n$use`n$nonce`n$bodySha"
@@ -84,8 +101,8 @@ function SignedHeaders([byte[]]$bodyBytes, [string]$use = 'svc_push', [string]$o
 $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
 function Bytes([int]$n) { $b = [byte[]]::new($n); $rng.GetBytes($b); , $b }
 
-function PutChunk([long]$off, [long]$total, [int]$reset, [int]$fin, [byte[]]$body, [hashtable]$headers) {
-    $qs = "service=$Service&rel_path=rs-server.exe&offset=$off&total=$total&reset=$reset&finalize=$fin"
+function PutChunk([long]$off, [long]$total, [int]$reset, [int]$fin, [byte[]]$body, [hashtable]$headers, [string]$svc = $Service) {
+    $qs = "service=$svc&rel_path=rs-server.exe&offset=$off&total=$total&reset=$reset&finalize=$fin"
     $r = Invoke-WebRequest -Method PUT -Uri "$base/v1/services/upload?$qs" -Headers $headers -Body $body -ContentType 'application/octet-stream' -UseBasicParsing -SkipHttpErrorCheck
     $j = try { $r.Content | ConvertFrom-Json } catch { $null }
     [pscustomobject]@{ s = [int]$r.StatusCode; err = $j.error; msg = $j.message }
@@ -96,7 +113,7 @@ $probeBody = Bytes 64
 $rNoSigUpload = PutChunk 0 64 1 0 $probeBody (BaseHeaders)
 Check '负向：不带签名头调用 PUT /v1/services/upload 回 403' ($rNoSigUpload.s -eq 403) "HTTP $($rNoSigUpload.s) $($rNoSigUpload.err)"
 
-$badSigHeaders = SignedHeaders $probeBody 'svc_push' '' ('0' * 64)
+$badSigHeaders = SignedHeaders $probeBody (PushUse 'PUT' '/v1/services/upload' (UploadQuery $Service 0 64 1 0)) '' ('0' * 64)
 $rBadSigUpload = PutChunk 0 64 1 0 $probeBody $badSigHeaders
 Check '负向：错误签名调用 PUT /v1/services/upload 回 403' ($rBadSigUpload.s -eq 403) "HTTP $($rBadSigUpload.s) $($rBadSigUpload.err)"
 
@@ -107,10 +124,22 @@ $rNoSigUp = Invoke-WebRequest -Method POST -Uri "$base/v1/services/upgrade" -Hea
 $jNoSigUp = try { $rNoSigUp.Content | ConvertFrom-Json } catch { $null }
 Check '负向：不带签名头调用 POST /v1/services/upgrade 回 403' ($rNoSigUp.StatusCode -eq 403) "HTTP $($rNoSigUp.StatusCode) $($jNoSigUp.error)"
 
-$badUpHeaders = SignedHeaders $upPayloadBytes 'svc_push' '' ('0' * 64)
+$upUse = PushUse 'POST' '/v1/services/upgrade'
+$badUpHeaders = SignedHeaders $upPayloadBytes $upUse '' ('0' * 64)
 $rBadSigUp = Invoke-WebRequest -Method POST -Uri "$base/v1/services/upgrade" -Headers $badUpHeaders -Body $upPayloadBytes -ContentType 'application/json' -UseBasicParsing -SkipHttpErrorCheck
 $jBadSigUp = try { $rBadSigUp.Content | ConvertFrom-Json } catch { $null }
 Check '负向：错误签名调用 POST /v1/services/upgrade 回 403' ($rBadSigUp.StatusCode -eq 403) "HTTP $($rBadSigUp.StatusCode) $($jBadSigUp.error)"
+
+# 签名绑着方法、路径、查询串：合法签名换一个 service、换一条路由、或用不带路径的旧用途，都必须 403。
+$otherSvc = if ($Service -eq 'backend') { 'database' } else { 'backend' }
+$rSwapSvc = PutChunk 0 64 1 0 $probeBody (SignedHeaders $probeBody (PushUse 'PUT' '/v1/services/upload' (UploadQuery $Service 0 64 1 0))) $otherSvc
+Check "负向：给 $Service 签的上传改投 $otherSvc 回 403" ($rSwapSvc.s -eq 403) "HTTP $($rSwapSvc.s) $($rSwapSvc.err)"
+$rSwapFin = PutChunk 0 64 1 1 $probeBody (SignedHeaders $probeBody (PushUse 'PUT' '/v1/services/upload' (UploadQuery $Service 0 64 1 0)))
+Check '负向：签的是 finalize=0，发出去改成 finalize=1 回 403' ($rSwapFin.s -eq 403) "HTTP $($rSwapFin.s) $($rSwapFin.err)"
+$rCross = Invoke-WebRequest -Method POST -Uri "$base/v1/services/rollback" -Headers (SignedHeaders $upPayloadBytes $upUse) -Body $upPayloadBytes -ContentType 'application/json' -UseBasicParsing -SkipHttpErrorCheck
+Check '负向：upgrade 的签名拿去调 rollback 回 403' ($rCross.StatusCode -eq 403) "HTTP $($rCross.StatusCode)"
+$rBare = PutChunk 0 64 1 0 $probeBody (SignedHeaders $probeBody 'svc_push')
+Check '负向：不带方法和路径的旧用途 svc_push 回 403' ($rBare.s -eq 403) "HTTP $($rBare.s) $($rBare.err)"
 
 # ── 2. 正向分块上传（svc_push 签名） ──
 $MiB = 1024 * 1024
@@ -118,10 +147,10 @@ $total = 3 * $MiB
 $b1 = Bytes (2 * $MiB)
 $b2 = Bytes (1 * $MiB)
 
-$r1 = PutChunk 0 $total 1 0 $b1 (SignedHeaders $b1 'svc_push')
+$r1 = PutChunk 0 $total 1 0 $b1 (SignedHeaders $b1 (PushUse 'PUT' '/v1/services/upload' (UploadQuery $Service 0 $total 1 0)))
 Check '第一块 2 MiB（带 svc_push 签名）收下' ($r1.s -eq 200) "HTTP $($r1.s) $($r1.err) $($r1.msg)"
 
-$r2 = PutChunk (2 * $MiB) $total 0 1 $b2 (SignedHeaders $b2 'svc_push')
+$r2 = PutChunk (2 * $MiB) $total 0 1 $b2 (SignedHeaders $b2 (PushUse 'PUT' '/v1/services/upload' (UploadQuery $Service (2 * $MiB) $total 0 1)))
 Check '第二块 1 MiB + 收尾 finalize（带 svc_push 签名）' ($r2.s -eq 200) "HTTP $($r2.s) $($r2.err) $($r2.msg)"
 
 $v = Invoke-WebRequest -Uri "$base/v1/services/versions" -Headers (BaseHeaders) -UseBasicParsing -SkipHttpErrorCheck
@@ -138,14 +167,14 @@ $cmpTarget = Join-Path $Root 'bin\rs-server.exe'
 if (Test-Path -LiteralPath $cmpTarget) {
     $cmpBody = ([ordered]@{ service = $Service; path = $cmpTarget; stage = $false } | ConvertTo-Json -Compress)
     $cmpBytes = [Text.Encoding]::UTF8.GetBytes($cmpBody)
-    $cmpResp = Invoke-WebRequest -Method POST -Uri "$base/v1/services/compare-path" -Headers (SignedHeaders $cmpBytes 'svc_push') -Body $cmpBytes -ContentType 'application/json' -UseBasicParsing -SkipHttpErrorCheck
+    $cmpResp = Invoke-WebRequest -Method POST -Uri "$base/v1/services/compare-path" -Headers (SignedHeaders $cmpBytes (PushUse 'POST' '/v1/services/compare-path')) -Body $cmpBytes -ContentType 'application/json' -UseBasicParsing -SkipHttpErrorCheck
     Check 'compare-path（带 svc_push 签名）正常返回' ($cmpResp.StatusCode -eq 200) "HTTP $($cmpResp.StatusCode)"
 }
 
 # ── 3. 应用升级（需要 fake-stack.ps1） ──
 $stackPs1 = Join-Path $Root 'stack.ps1'
 if ((Test-Path -LiteralPath $stackPs1) -and (Select-String -LiteralPath $stackPs1 -SimpleMatch 'deploy-dash-fake-stack' -Quiet)) {
-    $a = Invoke-WebRequest -Method POST -Uri "$base/v1/services/upgrade" -Headers (SignedHeaders $upPayloadBytes 'svc_push') -Body $upPayloadBytes -ContentType 'application/json' -UseBasicParsing -SkipHttpErrorCheck
+    $a = Invoke-WebRequest -Method POST -Uri "$base/v1/services/upgrade" -Headers (SignedHeaders $upPayloadBytes $upUse) -Body $upPayloadBytes -ContentType 'application/json' -UseBasicParsing -SkipHttpErrorCheck
     $aj = try { $a.Content | ConvertFrom-Json } catch { $null }
     $logs = @($aj.logs)
     function At([string]$pat) { for ($i = 0; $i -lt $logs.Count; $i++) { if ($logs[$i] -match $pat) { return $i } }; -1 }
@@ -172,11 +201,11 @@ if ((Test-Path -LiteralPath $stackPs1) -and (Select-String -LiteralPath $stackPs
 
 # ── 4. 超上限 413 与清理暂存（带 svc_push 签名） ──
 $bigBody = Bytes (5 * $MiB)
-$r3 = PutChunk 0 (5 * $MiB) 1 0 $bigBody (SignedHeaders $bigBody 'svc_push')
+$r3 = PutChunk 0 (5 * $MiB) 1 0 $bigBody (SignedHeaders $bigBody (PushUse 'PUT' '/v1/services/upload' (UploadQuery $Service 0 (5 * $MiB) 1 0)))
 Check '一块 5 MiB 超上限 413' ($r3.s -eq 413) "HTTP $($r3.s) $($r3.err)"
 
 $clrBodyBytes = [Text.Encoding]::UTF8.GetBytes('{"service":"' + $Service + '"}')
-$c = Invoke-WebRequest -Method POST -Uri "$base/v1/services/stage-clear" -Headers (SignedHeaders $clrBodyBytes 'svc_push') -Body $clrBodyBytes -ContentType 'application/json' -UseBasicParsing -SkipHttpErrorCheck
+$c = Invoke-WebRequest -Method POST -Uri "$base/v1/services/stage-clear" -Headers (SignedHeaders $clrBodyBytes (PushUse 'POST' '/v1/services/stage-clear')) -Body $clrBodyBytes -ContentType 'application/json' -UseBasicParsing -SkipHttpErrorCheck
 Check '清掉暂存（带 svc_push 签名）' ($c.StatusCode -eq 200) "HTTP $($c.StatusCode)"
 
 if ($ok) {

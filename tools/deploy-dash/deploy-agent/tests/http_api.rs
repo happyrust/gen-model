@@ -907,19 +907,56 @@ async fn old_service_push_routes_need_upgrade_enabled() {
         }
     };
 
+    // 推包签名的用途：方法 + 路径 + 排序后的查询串（测试里的参数值都不需要转义）。
+    let pu = |m: &str, p: &str| -> String {
+        let (path, q) = p.split_once('?').unwrap_or((p, ""));
+        let pairs: Vec<(String, String)> = q
+            .split('&')
+            .filter(|s| !s.is_empty())
+            .map(|kv| {
+                let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+                (k.to_string(), v.to_string())
+            })
+            .collect();
+        proto::svc_push_use(m, path, &pairs)
+    };
+
     let bad_use = sign_call("POST", "/v1/services/stage-clear", proto::SIGN_USE_JOB, r#"{"service":"backend"}"#).await;
     assert_eq!((bad_use.status, bad_use.error()), (403, proto::upgrade_error_code::UPGRADE_SIGNATURE.to_string()));
 
-    let no_backup = sign_call("POST", "/v1/services/rollback", proto::SIGN_USE_SVC_PUSH, r#"{"service":"backend"}"#).await;
+    // 签名绑着方法、路径、查询串：同一份签名换个参数、换条路由都不认。
+    let payload0 = "MZ-x";
+    let signed_for = format!("/v1/services/upload?service=backend&rel_path=aios-database.exe&offset=0&total={}&reset=1&finalize=1", payload0.len());
+    for tampered in [
+        signed_for.replace("service=backend", "service=database"),
+        signed_for.replace("rel_path=aios-database.exe", "rel_path=other.exe"),
+        signed_for.replace("finalize=1", "finalize=0"),
+        signed_for.replace("&reset=1", ""),
+        format!("{signed_for}&filename=x.exe"),
+    ] {
+        let r = sign_call("PUT", &tampered, &pu("PUT", &signed_for), payload0).await;
+        assert_eq!((r.status, r.error()), (403, proto::upgrade_error_code::UPGRADE_SIGNATURE.to_string()), "改了查询串必须被拦：{tampered}：{}", r.body);
+    }
+    let cross = sign_call("POST", "/v1/services/rollback", &pu("POST", "/v1/services/upgrade"), r#"{"service":"backend"}"#).await;
+    assert_eq!((cross.status, cross.error()), (403, proto::upgrade_error_code::UPGRADE_SIGNATURE.to_string()), "upgrade 的签名不能拿去 rollback：{}", cross.body);
+    let no_backup = sign_call("POST", "/v1/services/rollback", &pu("POST", "/v1/services/rollback"), r#"{"service":"backend"}"#).await;
     assert_eq!((no_backup.status, no_backup.error()), (409, proto::upgrade_error_code::NOTHING_TO_ROLLBACK.to_string()), "没有备份可换回是 409：{}", no_backup.body);
+    let bare = sign_call("POST", "/v1/services/stage-clear", proto::SIGN_USE_SVC_PUSH, r#"{"service":"backend"}"#).await;
+    assert_eq!((bare.status, bare.error()), (403, proto::upgrade_error_code::UPGRADE_SIGNATURE.to_string()), "不带方法和路径的旧用途不认：{}", bare.body);
+    let dup = format!("{signed_for}&service=database");
+    let dup_r = sign_call("PUT", &dup, &pu("PUT", &dup), payload0).await;
+    assert_eq!(dup_r.status, 400, "同名参数重复直接拒：{}", dup_r.body);
+    let order = "/v1/services/upload?finalize=1&reset=1&total=4&offset=0&rel_path=aios-database.exe&service=backend";
+    let order_r = sign_call("PUT", order, &pu("PUT", &signed_for), payload0).await;
+    assert_eq!(order_r.status, 200, "参数换个顺序签名照认：{}", order_r.body);
 
     // 合法 svc_push 签名：PUT upload 与 POST stage-clear 均成功
     let payload = "MZ-aios-database 0.1.45 (built 2026-11-13 +08:00)";
     let up_path = format!("/v1/services/upload?service=backend&rel_path=aios-database.exe&offset=0&total={}&reset=1&finalize=1", payload.len());
-    let up_r = sign_call("PUT", &up_path, proto::SIGN_USE_SVC_PUSH, payload).await;
+    let up_r = sign_call("PUT", &up_path, &pu("PUT", &up_path), payload).await;
     assert_eq!(up_r.status, 200, "{}", up_r.body);
 
-    let clr_r = sign_call("POST", "/v1/services/stage-clear", proto::SIGN_USE_SVC_PUSH, r#"{"service":"backend"}"#).await;
+    let clr_r = sign_call("POST", "/v1/services/stage-clear", &pu("POST", "/v1/services/stage-clear"), r#"{"service":"backend"}"#).await;
     assert_eq!(clr_r.status, 200, "{}", clr_r.body);
 
     // compare-path：根内合法目录返回 candidate（不写进 staged），根外与盘符根目录被拒 400
@@ -928,19 +965,19 @@ async fn old_service_push_routes_need_upgrade_enabled() {
     std::fs::write(outside.join("aios-database.exe"), payload).unwrap();
 
     let cmp_ok_body = serde_json::json!({ "service": "backend", "path": root.join("pkg").display().to_string(), "stage": false }).to_string();
-    let cmp_ok = sign_call("POST", "/v1/services/compare-path", proto::SIGN_USE_SVC_PUSH, &cmp_ok_body).await;
+    let cmp_ok = sign_call("POST", "/v1/services/compare-path", &pu("POST", "/v1/services/compare-path"), &cmp_ok_body).await;
     assert_eq!(cmp_ok.status, 200, "{}", cmp_ok.body);
     let v: serde_json::Value = serde_json::from_str(&cmp_ok.body).unwrap();
     assert!(v["services"][0]["staged"].is_null(), "stage=false 不得污染 staged");
     assert_eq!(v["services"][0]["candidate"]["version"], "0.1.45");
 
     let cmp_out_body = serde_json::json!({ "service": "backend", "path": outside.display().to_string(), "stage": false }).to_string();
-    let cmp_out = sign_call("POST", "/v1/services/compare-path", proto::SIGN_USE_SVC_PUSH, &cmp_out_body).await;
+    let cmp_out = sign_call("POST", "/v1/services/compare-path", &pu("POST", "/v1/services/compare-path"), &cmp_out_body).await;
     assert_eq!(cmp_out.status, 400, "越界路径必须拒绝：{}", cmp_out.body);
 
     #[cfg(windows)]
     {
-        let cmp_drive = sign_call("POST", "/v1/services/compare-path", proto::SIGN_USE_SVC_PUSH, r#"{"path":"C:\\","stage":false}"#).await;
+        let cmp_drive = sign_call("POST", "/v1/services/compare-path", &pu("POST", "/v1/services/compare-path"), r#"{"path":"C:\\","stage":false}"#).await;
         assert_eq!(cmp_drive.status, 400, "盘符根目录必须拒绝：{}", cmp_drive.body);
     }
 
