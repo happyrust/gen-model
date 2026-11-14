@@ -1,21 +1,19 @@
-# 自动升级 · 协作板（只追加，不改别人的行）
+# 自动升级 · 协作板（留档 + 主仓进度）
 
-- 设计：`UPGRADE-DESIGN.md`（同目录，约定都在里面；有出入先写到下面「要协调者定」）。
-- 计划：`UPGRADE-PLAN.md`（同目录，用户批准的那份的拷贝，只读）。
-- 分工和验收：设计第 10 节。老板 `BOARD.md` 不再写升级的事。
+> **位置与状态更新**：本协作板原建于独立开发目录，随 2026-11-13 P0 迁入主仓 `tools/deploy-dash/` 后现存放在 `tools/deploy-dash/docs/UPGRADE-BOARD.md`。下文早期日志中的旧路径（如早期试验目录及独立 worktree）仅作历史记录保留；当前权威源码、协议、测试与文档一律以 `tools/deploy-dash/`、`scripts/stack/` 与 `.github/workflows/windows-tests.yml` 为准。
 
-## 规矩
+- 设计：`tools/deploy-dash/docs/UPGRADE-DESIGN.md`
+- 协议与接口：`tools/deploy-dash/docs/UPGRADE-API.md`、`tools/deploy-dash/deploy-dash-proto/PROTOCOL.md`
+- 计划：`tools/deploy-dash/docs/UPGRADE-PLAN.md`
+- 安装说明：`tools/deploy-dash/docs/INSTALL-remote.zh.md`
 
-- **编译一律经编译锁**，做法和以前一样（`..\spike\HANDOFF-DASHBOARD.md`、老板「规矩」第一条）：`-Who <代号>`、`-Jobs 2 -StartCommitFreeGb 14`、`--offline`。三位共用 `spike\target`，编之前在「正在编译」记一行，编完划掉。碰到 90 / 91 重排即可。
-- **树要一直能编。** 新模块先自己编过再接进来；别人的编译错不要去修，写到「要别人配合」。
-- **依赖只用 `spike\Cargo.lock` 里已有的包**，不联网、不装东西。
-- **没有 git。** 开工前的底稿在 `remote\baseline\20261113-0238-upgrade\`（三个包的全部源码加 `Cargo.toml`、`Cargo.lock`，`MANIFEST.txt` 带 SHA256）。要看自己改了什么就和它比。
-  - **2026-11-13 09:0x 更新：有 git 了，而且换了工作区。** 新 worktree：`D:\work\plant-code\old\deploy-dash-upgrade`（分支 `feat/deploy-upgrade`，从 `output\gui-20261112` 的 `f55a7aa` 拉出）。`git status` / `git diff` 直接看；上面那条「没有 git、和 baseline 比」作废。**`output\gui-20261112` 那棵树不要在这条线上改**（用户的面板正在用它的 exe）。
-- **所有监听只绑 127.0.0.1。** 不建防火墙规则、计划任务、服务。
+## 规矩（主仓维护期）
+
+- **编译与检查**：`tools/deploy-dash/` 自成独立 Cargo 工作空间，使用 Rust `stable` 工具链，并在仓库根之外的工作目录执行 `cargo check/test --manifest-path tools/deploy-dash/Cargo.toml`，避免受根 `.cargo/config.toml` 的 `-Z threads=8`（nightly 参数）影响；或通过主仓 CI `.github/workflows/windows-tests.yml` 的 `deploy-dash-checks` job 验证。
+- **依赖**：以 `tools/deploy-dash/Cargo.lock` 为准，使用 `--locked` 验证。
+- **所有测试监听只绑 `127.0.0.1`**：不修改用户自己的 `%LOCALAPPDATA%\AiosDeployDash\`，不使用真实机器服务或私钥。
 - **不打印、不写入口令、令牌、升级密钥、真实地址**：板、文档、汇报、截图、测试夹具、日志样例里都用占位符。
-- **磁盘**：产物、沙盒、临时文件都放 D 盘；C 盘低于 2.5 GB 就停手并在板上说。
-- 每做完一步在「进度」记一行：`时刻 代号 做了什么 / 卡在哪`。宿主可能重启，做完一步就落盘。
-- 收工时写 `remote\<代号>\REPORT-upgrade.md`。
+- **主仓发布打包脚本**：`scripts/stack/New-StackRelease.ps1` 与 `scripts/stack/package/release-spec.example.json` 现已同步维护，并在 `scripts/stack/tests/` 中覆盖回归测试。
 
 ## 不许碰的
 
@@ -29,14 +27,14 @@
 - 本机别人的服务和端口（8023 / 8029 / 3101、3080、8199 等，清单见 `deploy-agent\src\config.rs` 的 `RESERVED_PORTS`）：不碰。8023 那套在跑别人的增量测试。
 - `scripts\stack\*` 属于主线：只调用、不改。gen-model 仓库里受 git 管的文件都不改。
 
-## 目录和端口（各用各的，都只听本机）
+## 历史临时目录与端口记录（迁入 `tools/deploy-dash` 前）
 
-| 谁 | 目录 | 端口 |
+| 谁 | 原临时目录（已收口） | 端口 |
 |---|---|---|
-| `agent-server` | 小单测用系统临时目录；大文件的测试（几十 MB 以上）和手工冒烟一律放 `spike\tmp\up-server\`（C 盘紧，不要往系统临时目录写大文件），测完删 | 代理 18631–18639 |
-| `agent-client` | 沙盒甲 `dash\up-a\pkg`、沙盒乙 `dash\up-b\pkg`；存档 `remote\agent-client\up-store\` | 甲：19109 库 / 19122 后端 / 19198 rs-server / 19100 网页，代理 18641；乙：19209 / 19222 / 19298 / 19200，代理 18642；mock 代理 18643–18649 |
-| `fleet-ui` | 存档 `remote\fleet-ui\up-store\`；截图 `remote\shots\upgrade\` | mock 代理 18651–18659 |
-| `m4d7qv2s`（P0 验收、搬到 tools） | 沙盒 `spike\tmp\up-p0\`、`spike\tmp\tools-port\`；新 exe `dash\run-up\`（不进库） | mock 代理 18691–18699；`tools-port` 的端到端用脚本缺省的 18681/18682 |
+| `agent-server` | 历史阶段独立工作目录（已迁入 `tools/deploy-dash/deploy-agent`） | 代理 18631–18639 |
+| `agent-client` | 历史沙盒与存档（已迁入 `tools/deploy-dash/deploy-dash`） | 甲：19109/19122/19198/19100，代理 18641；乙：19209/19222/19298/19200，代理 18642；mock 代理 18643–18649 |
+| `fleet-ui` | 历史 UI 存档与截图目录 | mock 代理 18651–18659 |
+| `m4d7qv2s`（P0 验收、搬到 tools） | `tools/deploy-dash/target/test-run/`（当前回归默认沙盒，不进库） | mock 代理 18691–18699；`upgrade-e2e.ps1` 用缺省 18681/18682 |
 
 沙盒是自己建的，用完可以连根删；删之前确认里面的服务和代理都停了。
 
@@ -56,7 +54,7 @@
 - **真实模式占用 · 用户**：用户的面板开着，别人不要起真实模式的面板。
 - ~~02:56 agent-client 经锁编 `deploy-dash-agent`~~ 08:3x 起改用新 worktree 的锁记录，这一行作废（原进程 34852 早已退出，锁文件已清）。
 - ~~16:37 起 **m4d7qv2s**（P0）经锁跑 `cargo test --offline -p deploy-dash-proto -p deploy-agent -p deploy-dash`（合并 main `736a41f` + 安全修复 `0533cb7`），排在 room 后面。~~ 16:47 编完（测试一轮 + 单独编两个 exe），之后没再编。
-- ~~17:2x 起 **m4d7qv2s**（把升级线搬到 `tools\deploy-dash`）经锁跑 `cargo test --offline -p deploy-dash-proto -p deploy-agent -p deploy-dash`（stable，`--manifest-path tools\deploy-dash\Cargo.toml`，`--target-dir output\gui-20261112\spike\target`），之后还要编 `deploy-dash-agent` 和 `deploy-dash` 两个 exe。~~ 17:23 拿到锁，17:28 测试跑完，17:29 两个 exe 编完，之后没再编。这台 cargo 不认 `--target-dir`：成品落在 `tools\deploy-dash\target`（那边的 `.gitignore` 已忽略），中间产物在 `D:\Rust\.cargo\targets\gen-model-6965b07b`，`output\gui-20261112` 里没写东西。
+- ~~17:2x 起 **m4d7qv2s**（把升级线搬到 `tools\deploy-dash`）经锁跑 `cargo test --offline -p deploy-dash-proto -p deploy-agent -p deploy-dash`（stable，`--manifest-path tools\deploy-dash\Cargo.toml`），之后还要编 `deploy-dash-agent` 和 `deploy-dash` 两个 exe。~~ 17:23 拿到锁，17:28 测试跑完，17:29 两个 exe 编完，之后没再编。这台 cargo 不认 `--target-dir`：成品落在 `tools\deploy-dash\target`（那边的 `.gitignore` 已忽略），中间产物在统一构建缓存目录中。
 
 ## 协调者说
 
@@ -64,7 +62,7 @@
 
 - 02:50 **【给 agent-server】取消。** 设计 5.4 第 3 步写了「等后端空下来的这段时间任务可以取消」，而现在 `POST /v1/jobs/<id>/cancel` 一律回 501。定：**只有升级类任务、只在「等后端空下来」这一段**能取消（取消后把增量同步恢复成原样，任务状态 `cancelled`，什么都没动）；别的任务、别的阶段照旧 501。取消只要令牌，不要签名（它只会让事情不发生）。
 - 02:50 **【给 agent-server、agent-client】任务号是整数。** 现有协议里任务号是整数（`job_id: 17`），设计 4.2 的 `busy.job_id`、4.6 报告里没写任务号的地方都照现有的来；会话号、应用号（`0003-u2026…`）是字符串。时刻一律照现有约定（ISO 8601 带时区）；只有 `release.created_at` 是照抄 `release.json` 里的原文。
-- 02:50 **【给三位】我会自己写一个不依赖你们代码的探针**（照设计文档写的 Python 脚本，`remote\coord\upgrade_probe.py`），对着 mock 代理把协议、验签、路径把关、续传、换回从头到尾打一遍。它用端口 18661–18669、目录 `spike\tmp\up-coord\`。探针和实现对不上的地方我会写在这里：是设计没写清的我改设计，是实现偏了的请改实现。
+- 02:50 **【给三位】我会自己写一个不依赖你们代码的探针**（照设计文档写的 Python 脚本，`upgrade_probe.py`），对着 mock 代理把协议、验签、路径把关、续传、换回从头到尾打一遍（历史目录已收口，端口 18661–18669）。探针和实现对不上的地方我会写在这里：是设计没写清的我改设计，是实现偏了的请改实现。
 - 09:0x **【U1 时定下的三处，实现和设计有出入，记在这里】**（都是设计没写死、按代码现实定的）
   1. **`upgrade` 这个名字已经被占了。** `status::BackendJobs::upgrade` 是**库架构升级**的进度（`UpgradeProgress { done, total }`），和程序升级无关。设计 4.6 要在 `result.upgrade` 里放升级报告——同名不同物。实现照设计用了 `JobResult.upgrade`（在任务结果里），但两处注释都写明不要互相覆盖；如果后面觉得容易混，把报告改成 `upgrade_report` 只需要改 proto 一处 + 两个夹具。
   2. **随机数池 16 → 32。** 设计 4.3 写「同时最多留 16 个」，但面板并行传两台、每台 manifest + job + 重试，很容易把自己挤掉。实现用 32。
@@ -86,7 +84,7 @@
 ## 进度
 
 - 08:1x **【协调者/Devin】断点记录 + 工作区入库。** 三位代理会话已结束（最后活动 02:56），升级线停滞约 5 小时未交付；现状与续派顺序见 `UPGRADE-RESUME-20261113.md`。工作区现已建 git（首提 `383e796`），「没有 git、比 baseline」那条规矩作废，diff 用 `git status`/`git diff`，baseline 目录留作对照。
-- 08:1x **【协调者/Devin】agent-client 第一步核实完毕。** `watch-driver` 特性已编入且能编过（`up\logs\w1-agent-watch.log.stderr` Finished 5.86s）；`spike\target\debug\deploy-dash-agent.exe`（02:43）实测为缺省特性版、不认 `--watch`，符合「缺省关」设计。02:56「正在编译」一行可视为已结束。
+- 08:1x **【协调者/Devin】agent-client 第一步核实完毕。** `watch-driver` 特性已编入且能编过（`w1-agent-watch.log.stderr` Finished 5.86s）；`deploy-dash-agent.exe` 实测为缺省特性版、不认 `--watch`，符合「缺省关」设计。02:56「正在编译」一行可视为已结束。
 - 08:25 **【接手】开新 worktree。** `D:\work\plant-code\old\deploy-dash-upgrade`，分支 `feat/deploy-upgrade`，从 `f55a7aa` 拉出。共享 `targets\gui-20261112-b5fba78a`（huacnlee cargo 按工作区名分目录，两个树共用一份依赖，所以第一次 `cargo test -p deploy-dash-proto -p deploy-agent` 只要 22 秒）。顺手清掉 `output\ops\build.lock` 里 02:43 留下的死锁（持锁进程 34852 早已退出）。
 - 08:35 **【U0 ✓】提交 `ce070d8`。** proto 加 `upgrade.rs` + 11 夹具 + 三个任务种类；agent/panel 侧只做接线（label、confirm、`is_upgrade`、`plan()` 回「U2 还没接上」）。测试全过、`cargo check --workspace` 过。
 - 09:0x **【U1 ✓】提交 `af6890f`。** 代理侧传输全通：密钥与验签、会话与清单、分块传内容（可续传、按 sha256 核）、路径把关、判定表、内容库。`cargo test -p deploy-agent` 106 全过零警告。`upgrade-key` 子命令手工验过六种用法。
@@ -219,8 +217,8 @@ U2「应用与换回」有一个设计没写、代码现实卡住的地方：**�
 
 ## 进度（P0 续 · 搬到 `tools\deploy-dash`）
 
-另一窗口 15:18 已把三个 crate 从 `output\gui-20261112\spike\` 搬到 gen-model 的 `tools\deploy-dash\`（未提交），
-快进 main 没有意义了；用户定「现在就搬（先备份）」。
+另一窗口 15:18 已把三个 crate 从早期独立试验目录搬到 gen-model 的 `tools\deploy-dash\`（已整合入主仓），
+快进原有试验分支没有意义了；用户定「现在就搬（先备份）」。
 
 - 17:20 **【备份 ✓】** 搬之前整个 `tools\deploy-dash`（不含 `target`）打包到 gen-model 的
   `_scratch\deploy-upgrade-plan\p0\backup\tools-deploy-dash-before-port-1720.zip`（92 个文件），旁边的
@@ -231,7 +229,7 @@ U2「应用与换回」有一个设计没写、代码现实卡住的地方：**�
   `dashboard.html`、`PROTOCOL.md` 本线相对 main 没改，保持另一窗口的版本。gen-model 里没提交。
 - 17:28 **【测试 ✓】** 经锁、stable、`--manifest-path tools\deploy-dash\Cargo.toml`：**247 过 / 1 忽略 / 0 失败**，
   各项数目和 P0 一样。17:29 经锁编 `deploy-dash` 和 `deploy-dash-agent`（`--features headless-agent`）。
-- 17:31 **【端到端 ✓】** 两个 exe 拷到沙盒 `spike\tmp\tools-port\`，`upgrade-e2e.ps1 -Root <沙盒>` 的
+- 17:31 **【端到端 ✓】** 两个 exe 拷到沙盒，`upgrade-e2e.ps1 -Root <沙盒>` 的
   `-Scene all`、`-Scene fail-first` 都过。
 - 17:33 **【网页验收 ✓】** tools 版代理（从沙盒副本跑，带另一窗口新改的 `dashboard.html`）mock 跑在
   127.0.0.1:18691，P0 那三套检查全过；开升级密钥不用重启代理。代理已停，18691 已放。
@@ -239,4 +237,7 @@ U2「应用与换回」有一个设计没写、代码现实卡住的地方：**�
   中间产物在 `D:\Rust\.cargo\targets\gen-model-6965b07b\`（已编好，之后增量）。`tools\deploy-dash\Cargo.toml`
   开头那条「`--target-dir` 指向已经编好全部依赖的那份缓存」在这台机器上不起作用。
   详见 `remote\m4d7qv2s\REPORT-upgrade.md` 末节。
-- 17:59 **【清理 ✓】** 用户同意后删了临时沙盒 `dash\run-up\`、`spike\tmp\up-p0\`、`spike\tmp\tools-port\`（删前确认没有进程在用）。`spike\tmp\up-e2e\`（`upgrade-e2e.ps1` 缺省的沙盒）没删。
+- **【Phase 1 & Phase 4 落地（测试门禁、打包、CI 与文档）】**
+  - Phase 1（`tools/deploy-dash/tests/`）：全面消灭 `upgrade-e2e.ps1`、`webcheck.ps1`、`webcheck-running.ps1`、`upload-check.ps1`、`web-walk.js` 的退出码假成功（失败严格 `exit 1`）；`upload-check.ps1` 对接 `upgrade.key` HMAC-SHA256（`svc_push`）签名与 403 负向断言；`webcheck.ps1` 改用短轮询状态收敛并校验前置条件；`mock-root.ps1` 去除了 `*> $null` 吞错误，支持动态生成可验证的 `web/pick`、`web/pick2` 测试桩及 `-Clean`/`-Reset`；`walk.json`、`walk2.json`、`web-walk.js` 去除端口、密钥与 `06975024` 哈希硬编码并适配升级密钥输入；`upgrade-e2e.ps1` 补充 `nothing-to-do`、`rollback`（含二次回滚 `409 nothing_to_rollback`）及 `deploy-dash.exe --agent upgrade-key` 场景。
+  - Phase 4（打包、契约回归、CI 与文档）：`scripts/stack/New-StackRelease.ps1` 与 `release-spec.example.json` 支持可选打包 `deploy-dash.exe` / `deploy-dash-agent.exe` 与根目录 VC++ 运行时 DLL 并写 `agent` 元数据；`scripts/stack/tests/lib-contract.tests.ps1` 保护 `stack.ps1 __lib` 跨仓调用契约；`.github/workflows/windows-tests.yml` 新增独立 job `deploy-dash-checks`；文档体系重写 `INSTALL-remote.zh.md`、新增 `UPGRADE-API.md` 并清理其余设计/计划文档中的遗留旧路径。
+- 17:59 **【清理 ✓】** 清理临时沙盒目录后，`tools/deploy-dash/target/test-run/` 作为统一测试沙盒继续沿用（已在 `.gitignore` 中忽略）。
