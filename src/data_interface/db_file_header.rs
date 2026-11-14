@@ -240,6 +240,18 @@ pub fn latest_sesno(path: impl AsRef<Path>) -> anyhow::Result<u32> {
     Ok(engine.session().sesno)
 }
 
+/// 一次 `ReadOnlyEngine::open` 同时读出第 0 页基础头与最新会话号，供事件快道对
+/// 范围内/系统/目录库做无缓存核对（绕开 SMB 元数据缓存与避免二次开文件）。
+pub fn read_basic_and_latest_sesno(path: impl AsRef<Path>) -> anyhow::Result<(DbBasicInfo, u32)> {
+    let path = path.as_ref();
+    let engine = ReadOnlyEngine::open(path)
+        .map_err(|error| anyhow::anyhow!("打开库文件 {} 失败: {error}", path.display()))?;
+    Ok((
+        DbBasicInfo::from_descriptor(engine.descriptor()),
+        engine.session().sesno,
+    ))
+}
+
 /// 指定会话的会话页（`PdmsIO::get_ses_data(sesno)` 的替身）。会话不在链上是 `Err`。
 pub fn session_at(path: impl AsRef<Path>, sesno: u32) -> anyhow::Result<SessionStamp> {
     let path = path.as_ref();

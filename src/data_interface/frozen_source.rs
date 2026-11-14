@@ -462,13 +462,28 @@ impl FrozenSource {
 /// 下一次按需核对再算一遍两页 sha256 而已。
 const IDENTITY_CACHE_CAP: usize = 4096;
 
+fn model_file_identity_cache() -> &'static Mutex<HashMap<(StableFileId, u32), String>> {
+    static CACHE: OnceLock<Mutex<HashMap<(StableFileId, u32), String>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+pub(crate) fn remember_model_file_identity(frozen: &FrozenSource) -> String {
+    let digest = frozen.identity_digest();
+    let cache = model_file_identity_cache();
+    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if guard.len() >= IDENTITY_CACHE_CAP {
+        guard.clear();
+    }
+    guard.insert((frozen.file_id.clone(), frozen.target_sesno), digest.clone());
+    digest
+}
+
 /// 按路径与会话取模型输入文件的身份摘要（[`FrozenSource::identity_digest`]，ADR-089 D2），进程内缓存。
 ///
 /// `session == None` 取文件此刻的最新会话（字典项：会话位固定 0、身份按文件记）。锚是不变量——同一文件世代里一个
 /// 已提交会话的 session page / index root 从不改写——所以缓存可以一直留着；键带稳定文件 id，路径被换成另一个文件
 /// 自然未命中。请求的会话超过文件最新会话（文件被回拨）由 [`FrozenSource::capture_at`] 报错，调用方按过期处理。
 pub fn model_file_identity(path: &Path, session: Option<u32>) -> anyhow::Result<String> {
-    static CACHE: OnceLock<Mutex<HashMap<(StableFileId, u32), String>>> = OnceLock::new();
     let metadata = std::fs::metadata(path)
         .with_context(|| format!("read model input identity {}", path.display()))?;
     let file_id = StableFileId::from_metadata(&metadata)?;
@@ -476,7 +491,7 @@ pub fn model_file_identity(path: &Path, session: Option<u32>) -> anyhow::Result<
         Some(session) => session,
         None => DbFileHeader::read(path)?.latest_session.sesno,
     };
-    let cache = CACHE.get_or_init(Default::default);
+    let cache = model_file_identity_cache();
     if let Some(hit) = cache
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -490,13 +505,7 @@ pub fn model_file_identity(path: &Path, session: Option<u32>) -> anyhow::Result<
         "dabacon 文件 {} 在取身份时被替换",
         path.display()
     );
-    let digest = frozen.identity_digest();
-    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    if guard.len() >= IDENTITY_CACHE_CAP {
-        guard.clear();
-    }
-    guard.insert((file_id, session), digest.clone());
-    Ok(digest)
+    Ok(remember_model_file_identity(&frozen))
 }
 
 fn target_anchor(path: &Path, target_sesno: u32) -> anyhow::Result<TargetAnchorV1> {

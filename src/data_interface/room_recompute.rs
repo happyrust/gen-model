@@ -345,9 +345,28 @@ async fn collect_alignment_debt() -> Option<AlignmentDebtSnapshot> {
     let expected: Option<BTreeSet<u32>> = rooms
         .expected_dbnums()
         .map(|dbnums| dbnums.iter().copied().collect());
-    let states = crate::data_interface::dbnum_state::DbnumState::list_registered()
-        .await
-        .ok()?;
+    // 水位列表走 Surreal；共享盘或库抖动时这一读会挂住，把 /health 和欠账清扫一起拖死。
+    // 两秒封顶，超时和读失败都不当成「零欠账」，并写明是哪一种。
+    let states = match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        crate::data_interface::dbnum_state::DbnumState::list_registered(),
+    )
+    .await
+    {
+        Ok(Ok(states)) => states,
+        Ok(Err(error)) => {
+            log::warn!(
+                "房间欠账评估读已注册水位列表失败，这一轮不点名欠账: {error:#}"
+            );
+            return None;
+        }
+        Err(elapsed) => {
+            log::warn!(
+                "房间欠账评估读已注册水位列表超时（2 秒），这一轮不点名欠账: {elapsed}"
+            );
+            return None;
+        }
+    };
     let store = ModelMemoryStore::global();
     Some(evaluate_alignment_debt(&resident, expected, states, |dbnum| {
         store.stray_generations_written(dbnum)
