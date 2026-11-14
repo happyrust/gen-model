@@ -1,11 +1,11 @@
 #!/usr/bin/env python
-"""空间树一致性闭环——沙箱验收探针（V2 快照生命周期 + 崩溃注入烟测）。
+"""空间树一致性闭环——沙箱验收探针（单文件快照生命周期 + 崩溃注入烟测）。
 
 方案 docs/plans/2026-08-12-spatial-tree-consistency-closure-plan.md §8 的沙箱可测子集，
 每个场景一个子进程 = 一次「服务重启」：
 
-  A 无快照首启      -> 指针重建 + 发布 V2（verdict=rebuilt，entries==usable）
-  B 正常重启        -> V2 快路径复用（verdict=reused，SHA 未变、无漂移）
+  A 无快照首启      -> 指针重建 + 发布 V4（verdict=rebuilt，entries==usable）
+  B 正常重启        -> 快路径复用（verdict=reused，SHA 未变、无漂移、epoch/水位数对一致）
   C 截断快照        -> 校验失败自动重建（verdict=rebuilt，条目收敛）
   D 删除快照        -> 自动重建（快照重新在场）
   E 注入 rename 前崩溃（AIOS_FAILPOINT=spatial_snapshot_tmp_written）
@@ -48,23 +48,43 @@ print("STATUS::" + json.dumps(status, ensure_ascii=False))
 """
 
 
-def run_child(env_extra=None):
+CHILD_TIMEOUT_SECS = 600
+
+
+def run_child(env_extra=None, timeout=CHILD_TIMEOUT_SECS):
     env = os.environ.copy()
+    env.setdefault("RUST_MIN_STACK", "16777216")
     env.pop("AIOS_FAILPOINT", None)
     env["PYTHONIOENCODING"] = "utf-8"
     if env_extra:
         env.update(env_extra)
+    command = [sys.executable, "-c", CHILD_CODE, str(CONFIG), str(WORK)]
     started = time.time()
-    proc = subprocess.run(
-        [sys.executable, "-c", CHILD_CODE, str(CONFIG), str(WORK)],
-        cwd=str(PY_DIR),
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=600,
-    )
+    try:
+        proc = subprocess.run(
+            command,
+            cwd=str(PY_DIR),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as error:
+        stdout = error.stdout or ""
+        stderr = error.stderr or ""
+        if isinstance(stdout, bytes):
+            stdout = stdout.decode("utf-8", "replace")
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode("utf-8", "replace")
+        raise RuntimeError(
+            f"子进程在 {timeout:.0f}s 内没有结束（subprocess.TimeoutExpired）。\n"
+            f"command: {command}\n"
+            f"cwd: {PY_DIR}\n"
+            f"--- stdout（尾部） ---\n{stdout[-4000:]}\n"
+            f"--- stderr（尾部） ---\n{stderr[-4000:]}"
+        ) from error
     elapsed = time.time() - started
     status = None
     for line in (proc.stdout or "").splitlines():
@@ -90,7 +110,7 @@ def main():
     for stale in WORK.glob("accel_tree*"):
         stale.unlink()
 
-    # A 无快照首启：指针重建 + 发布 V2。
+    # A 无快照首启：指针重建 + 发布单文件快照（V4）。
     proc, status, elapsed = run_child()
     expect(proc.returncode == 0 and status is not None, f"A 首启完成（{elapsed:.1f}s）", proc)
     expect(
@@ -105,8 +125,8 @@ def main():
         proc,
     )
     expect(
-        status["format_version"] == 2 and status["snapshot_sha256"],
-        "A 发布 V2（format_version=2 + 哈希在场）",
+        status["format_version"] == 4 and status["snapshot_sha256"],
+        "A 发布 V4（format_version=4 + 哈希在场）",
         proc,
     )
     expect(SNAPSHOT.is_file(), "A 快照文件已落盘", proc)
@@ -125,7 +145,18 @@ def main():
     expect(status["entries"] == baseline_entries, "B 条目数与首启一致", proc)
     expect(status["snapshot_sha256"] == baseline_sha, "B 快照哈希未变（没有重建重写）", proc)
     expect(status["drift"] is False, "B 指纹无漂移", proc)
-    expect(status["pending"] == 0, "B 无待重放空间意图", proc)
+    expect(
+        status["file_epoch"] == status["db_epoch"] and status["db_epoch"] is not None,
+        f"B 快照/库 epoch 一致（file={status['file_epoch']}, db={status['db_epoch']}）",
+        proc,
+    )
+    expect(
+        status["snapshot_watermarks"] == status["db_watermarks"]
+        and status["snapshot_watermarks"] is not None,
+        "B 快照/库水位数对一致",
+        proc,
+    )
+    expect("pending" not in status, "B 不包含已退役的 pending 字段", proc)
 
     # C 截断快照：校验失败自动重建。
     data = SNAPSHOT.read_bytes()

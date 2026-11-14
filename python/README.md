@@ -30,19 +30,28 @@ $env:VIRTUAL_ENV = (Resolve-Path .venv).Path
 | 层 | 入口 | 能做什么 | 锁 | 与在跑服务共存 |
 |---|---|---|---|---|
 | 解析层 | `aios_db.parse.*` | 纯文件解析 | 无 | ✔ 完全共存 |
-| 连接层 | `aios_db.connect()` | 只读查询 + `model.export_obj` + 窗口/队列/空间/房间观察（`incr.resolve_window` / `incr.queue_status` / `spatial.tree_status|tree_dump` / `room.code|nodes|names`） | 无 | ✔ 可边跑边查 |
-| 执行层 | `aios_db.full_init()` | 增量 apply / 模型生成 / 基线（`sync.baseline`） / 空间树落盘（`spatial.persist|rebuild`），以及测试支撑面（`model.delete_subtree`） | 拿单实例锁 | ✖ 必须先停服务 |
+| 连接层 | `aios_db.connect()` | 只读查询 + 模型状态/记录/历史/导出（`model.node_status|records|dbnum_roots|gen_history|query_history|drop_history|export_obj|export_glb`）+ 窗口/队列/空间/房间观察（`incr.resolve_window` / `incr.queue_status` / `spatial.tree_status|tree_dump` / `room.code|nodes|names`）+ 丢掉缓存的源文件句柄（`incr.release_source_handles`，不写库） | 无 | ✔ 可边跑边查 |
+| 执行层 | `aios_db.full_init()` | 增量 apply / 范围或整库模型生成与等待（`model.ensure|generate|gen|gen_dbnum|ensure_dbnum|apply_window|backfill_lod1|wait_durable`） / 基线（`sync.baseline`） / 空间树落盘（`spatial.persist|rebuild`），以及清理/测试支撑面（`model.delete_subtree|delete_dbnum`） | 按运行目录拿单实例锁 + 机器级写者锁（`mem` 不拿） | ✖ 非 `mem` 必须先停服务 |
 
 - **`aios_db.set_config(path)` 必须最先调用**（解析层深处也读全局 DbOption，
   配置是进程级 OnceCell，第一次被读走后不可更换）。
-- mutating 函数在未 `full_init` 时直接抛 `RuntimeError`（硬守护）；`full_init`
-  拿的是与服务同一把项目锁，服务在跑时会直接失败——这是防线不是缺陷。
-- 锁只按「项目根」隔离，**挡不住两个部署包写同一个工程**（各持各的锁）。所以
-  `full_init` 拿锁后还会探本机 `http_api_addr` / 8022 / 9099 的
-  `/api/v1/health`：`project` 相同且**同一个 SurrealDB**（`sul_db.endpoint`
-  + `namespace` 都对上，localhost↔127.0.0.1 归一）才拒绝——同名工程各写各的库
-  （比如 pytest 的一次性内存实例）会被放行。老版本服务端（≤0.1.18）的 /health
-  不报端点，分不清就按最坏情况拦；确认无害时用 `full_init(..., force=True)` 跳过。
+- mutating 函数在未 `full_init` 时直接抛 `RuntimeError`（硬守护）；连接层只读函数在未 `connect`
+  时抛 `RuntimeError`。
+- **单实例锁与写者锁机制**：
+  - 单实例锁（`.gen-model.instance.lock`）按**运行目录（进程 CWD）**隔离，而非项目根（支持多实例
+    用各自运行目录并排运行）；在 `mem` 模式（`store_mode = "mem"` / `AIOS_STORE_MODE=mem`）下
+    持久层位于进程内 `kv-mem`，不共享库，因此整个跳过单实例锁与写者锁。
+  - 非 `mem` 模式下，拿运行目录锁后还会获取按 SurrealDB `(endpoint, namespace, database)` 隔离的
+    **机器级写者锁**（`acquire_database_writer_lock`），防止两个运行目录并发写同一台库。
+  - 此外，`full_init` 还会探本机 `http_api_addr` / `8022` / `9099` 的 `/api/v1/health`：
+    `project` 相同且**同一个 SurrealDB**（`sul_db.endpoint` + `namespace` 都对上，
+    `localhost`↔`127.0.0.1` 归一）才拒绝——同名工程各写各的库（比如 pytest 的一次性内存实例）
+    会被放行；老版本服务端（≤0.1.18）不报端点时按最坏情况拦。`full_init(..., force=True)` 仅
+    跳过 `/health` 探测，不跳过单实例锁与写者锁。
+- **`full_init` 的前置段与 `run_cli` 同序**：函数自检与增量状态表 → `inst_relate` 索引回填 →
+  恢复队列暂停标志 → 把库里上一进程没补齐的范围重生成留痕（`model_scope_regen`）装进本进程登记表
+  （只装载、不续跑；失败只告警，读透形态跳过）→ 初始化 manager → 装载空间树并预建常驻房间参照模型。
+  最后一步可能按库内记录触发房间边重算（**写库、可能耗时较长**），不是只读动作。
 - refno 输出统一 `a_b` 形态（与库内 `pe:` record id 一致，拿到即可拼 SurrealQL）；
   输入宽容 `a/b` / `a_b` / `pe:a_b` / `=a/b`。
 
@@ -57,8 +66,10 @@ aios_db.set_config(str(repo / "DbOption"))     # ① 永远第一句
 
 # ── 解析层：不连库 ────────────────────────────────────────────────
 f = r"D:/AVEVA/Projects/E3D3.1/AvevaMarineSample/ams000/ams7997_0001"
-aios_db.parse.header(f)                        # 头/最新会话
-aios_db.parse.sessions(f)                      # 会话页列表
+aios_db.parse.header(f)                        # 6 键：{db_type, dbnum, latest_sesno,
+                                               #   latest_ses_time, latest_ses_pageno, file_size}
+aios_db.parse.sessions(f)                      # 会话页列表（含 sesno/pgno/end_pgno/index_root_pageno/
+                                               #   claim_pageno(恒None)/user/comments/date）
 aios_db.parse.net_window(f, 100, 102, detail=True)        # 唯一的窗口口径：语义净窗口（两端
                                                # 属性 diff，过滤原样重写；生产预览/
                                                # 执行同实现，e3d-io 底座）
@@ -76,13 +87,28 @@ aios_db.db.query("SELECT count() FROM pe WHERE dbnum=7997 GROUP ALL;")
 aios_db.db.by_name("/-RX-CUP-001FA")           # → ["24381_100677"]
 aios_db.db.watermark(7997)
 aios_db.db.preview_manual_update()
+aios_db.model.node_status("24381/100677")      # 节点模型状态与生成预检（同 /api/v1/node/model-status）
+aios_db.model.records("24381/100677")          # 分页模型记录（同 POST /api/v1/model/records；批量上限 64 根）
+aios_db.model.dbnum_roots(7997)                # 整库生成根诊断快照（同 GET /dbnums/7997/model/roots）
 aios_db.model.export_obj("24381_100677", "out_obj")  # 导 OBJ 目视（连接层即可）
+glb_bytes = aios_db.model.export_glb("1")      # .mesh -> GLB 二进制（可选 out_path / lod=0|1）
+snap = aios_db.model.gen_history(8000, "24384/23257", sesno=573)
+aios_db.model.query_history(snap["snapshot_key"], "attributes", {"refno": "24384/23262"})
 
 # ── 执行层：mutating（先停服务）──────────────────────────────────
-aios_db.full_init(cwd=str(repo))               # 拿单实例锁 + run_cli 前置段
+aios_db.full_init(cwd=str(repo))               # 拿单实例锁 + 写者锁 + run_cli 前置段（含常驻房间模型与空间树，可能重算房间边、写库）
 aios_db.incr.apply_file(f)                     # 增量窗口（默认水位+1..=最新）
-aios_db.model.ensure("24381_100677", force=True)   # 单根重生成（房间归属随根在任务内算，ADR-073）
-aios_db.sync.baseline(7999)                    # 从未解析过的库补全量基线
+aios_db.model.ensure("24381_100677", force=True)   # 单根生成（向后兼容入口）
+aios_db.model.generate(["24381/100677"], force=True)  # 范围生成（同 POST /model/generate，支持容器/分组，多根按根去重）
+aios_db.model.gen_dbnum(7997)                  # 整库生成并等待落盘（wait_until_model_rows_are_durable）
+aios_db.model.ensure_dbnum(7997, force=False)  # memory-routed 整库生成；database-routed 需 force=True 重建
+aios_db.model.apply_window(7997, 100, 102)     # 增量窗口模型生成（E3dModelService::apply_window）
+aios_db.model.backfill_lod1([7997])            # 补全 LOD1 粗网格（写 meshes_dir()/lod1-v1/，不检查 AIOS_MESH_LOD1 开关）
+aios_db.model.wait_durable(7997)               # 等待模型行落盘（非持久介质下补刷 persist_dbnum）
+aios_db.sync.baseline(7999)                    # 从未解析过的库补全量基线（with_model=True 同步双 lane 生模型）
+# sync.baseline 返回 {dbnum, planned_roots, elements, ..., units_succeeded, model}：
+# planned_roots 为向后兼容保留键名，值恒等于 elements（该 dbnum 的 pe 行数含 WORL，并非生成根数）；
+# model 为 TaskModelOutcome 摘要（all_roots_ok/dead_roots/catalogue_sessions/room_generation 等）或 None。
 # 文件被还原（F6 回退）不再需要手动动作（ADR-021）：扫描/手动入队会自动排一条
 # 整库重建批次，worker 复核后清空该库并按首次导入重新解析（sync.realign 已移除）。
 
@@ -93,7 +119,8 @@ aios_db.spatial.persist()                      # 树脏了就落盘（force=True
 # 观察面（连接层即可，服务在跑也能用）：
 aios_db.incr.resolve_window(f)                 # 预览下一增量窗口（不执行）
 aios_db.incr.queue_status()                    # 本进程队列 {paused, rows}；row.intent=apply_window|reinitialize
-aios_db.spatial.tree_status()                  # 空间树指纹 {entries, drift, startup_verdict, …}
+aios_db.incr.release_source_handles()          # 丢掉缓存的源文件句柄 {tree, attr, read_view, model_input, total}
+aios_db.spatial.tree_status()                  # 空间树 16 键指纹 {state, ready, entries, drift, startup_verdict, …}
 aios_db.room.code("24381_100677")              # 房间编码（无归属 None）
 aios_db.room.names("24381_100677")             # 穿越的房间号列表
 ```
@@ -157,9 +184,10 @@ DbOption 是进程级 OnceCell，一个进程只能有一份配置：conftest �
 
 专为测试补的导出（生产脚本一般用不到）：
 
-- `model.delete_subtree(refnos)`——DeleteCleanup 同一入口的级联删除；
+- `model.delete_subtree(refnos, chunk_size=100, purge_meshes=False)`——对齐 HTTP `DELETE /api/v1/model/subtree` 与 `AiosDBManager::clear_model_scope`。入口过 `require_model_generation()` 初始化门，**有意比 HTTP 严**（HTTP 该接口入口不查）；`refnos` 不能为空（与 `generate` 一致）。两段式：先对全部 refno 做 `GPWL`/`GPSET` 分组拒绝、经 `DirectTreeService` 解生成根、按 `model_read_route` 定路由并查同库整库任务冲突，全部通过才开始删（任何一个被拒都一个不删）；取树 / 解根失败（树不可用、元素不存在、OWNER 环、IO 失败）直接报错，与 HTTP 同口径，不回退空根集。删除段逐个清理并撤掉被覆盖的 `model_scope_regen` 留痕（`full_init` 已把库里旧留痕装进登记表，服务进程留下的也撤得掉）；中途失败时异常信息列出此前已删除的 refno。`chunk_size` 仅校验 `> 0` 作兼容保留；`purge_meshes=True` 一并清理孤儿 `.mesh` 与 `inst_geo` 行，回执另有 `mesh_files_failed_detail`（`[{mesh_id, reason}]`），删失败的网格逐条打印告警；
+- `model.delete_dbnum(dbnum, purge_meshes=False)`——对齐 HTTP `DELETE /api/v1/dbnums/{dbnum}/model` 与 `fast_delete::wipe_dbnum_model_face`，整库清理指定 dbnum 的模型面。同样有意比 HTTP 多过一道初始化门。回执 `database`：`model_face`（库是权威面，清了库上模型面）/ `residue`（基线未落，清了库里残留模型行）/ `untouched`（库上一行没动，只作废进程内投影；已落盘旧行不擦，`dbnum_roots` 的 `durable_ready_total` 可能仍非零，与 HTTP 一致）。生成占用冲突的报错以 `model_face_generation_busy:` 开头，可据此重试。`purge_meshes=True` 时同样带 `mesh_files_failed_detail` 并逐条告警；
 - `model.update_aabbs(..., durable=True)`——生产直写事务路径（指针 + epoch 同事务；房间归属随该库任务的房间段整库算，ADR-072 D4 / D5）；
-- `spatial.tree_status()`——空间树九键指纹（/health `spatial_tree` 同源）；
+- `spatial.tree_status()`——空间树 16 键状态快照（`/health` `spatial_tree` 同源，含 `state` / `ready` / `entries` / `drift` / `snapshot_watermarks` / `db_watermarks` 等）；
 - `spatial.tree_dump()`——内存树逐条导出（refno/noun/mins/maxs），值级校验
   「树 == 已提交指针」用（`testbed/spatial_tree_8000.py` 的每窗断言就是它）。
 

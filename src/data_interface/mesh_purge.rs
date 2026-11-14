@@ -57,8 +57,8 @@ use crate::fast_model::model_memory_store::{
 
 /// 清理 / 先删时要不要连几何（`inst_geo` 行 + `.mesh`）一起清。
 ///
-/// 名义上 `pub`：它出现在 `clear_model_scope` / `wipe_dbnum_model_face` 这两个 `pub fn` 的签名里；模块本身
-/// 是 `pub(crate)`，仓外拿不到它。
+/// `pub`：它出现在 `clear_model_scope` / `wipe_dbnum_model_face` 这两个 `pub fn` 的签名里；模块也是 `pub`，
+/// 仓外的 Python 绑定（`model.delete_subtree` / `model.delete_dbnum`）直接用它传开关。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClearGeometry {
     /// 只删产物行（`purge_meshes` 不勾时的老口径）。
@@ -82,8 +82,8 @@ impl ClearGeometry {
     }
 }
 
-/// 删完之后的账。失败的逐条点名（键 + 原因），不静默。名义上 `pub` 的理由同 [`ClearGeometry`]
-/// （`clear_model_scope` 的返回值、`ModelFaceWipeResult::geometry`）。
+/// 删完之后的账。失败的逐条点名（键 + 原因），不静默。`pub` 的理由同 [`ClearGeometry`]
+/// （`clear_model_scope` 的返回值、`ModelFaceWipeResult::geometry`）；Python 绑定按字段展开成回执。
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MeshPurgeReport {
     /// 真从盘上摘掉的 `.mesh`。

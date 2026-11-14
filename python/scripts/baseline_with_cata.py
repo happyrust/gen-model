@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -115,6 +116,11 @@ def main() -> int:
     parser.add_argument("--cross-project", action="store_true",
                         help="eager 依赖范围扩大到 included_projects 全部项目（注意 dbnum 碰撞）")
     parser.add_argument("--dry-run", action="store_true", help="只发现和出计划，不写库")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="传给 full_init(force=True)，跳过同工程活服务探测；默认 False",
+    )
     parser.add_argument("--repo", type=Path, default=REPO_ROOT,
                         help="gen-model 仓库根（resource/surreal 按此 cwd 解析）")
     args = parser.parse_args()
@@ -125,6 +131,8 @@ def main() -> int:
     config_path = config_path.resolve()
     assert config_path.exists(), f"配置不存在: {config_path}"
 
+    # 必须在加载 aios_db 之前抬高 Rust 线程栈，否则 full_init 可能在深递归上溢出。
+    os.environ.setdefault("RUST_MIN_STACK", "16777216")
     import aios_db
 
     aios_db.set_config(str(config_path.with_suffix("")))
@@ -185,7 +193,7 @@ def main() -> int:
 
     print("\n[执行] full_init（拿项目单实例锁，连接配置指定的 SurrealDB）…")
     started = time.time()
-    aios_db.full_init(cwd=str(args.repo))
+    aios_db.full_init(cwd=str(args.repo), force=args.force)
     print(f"[执行] full_init 完成（{time.time() - started:.1f}s）")
 
     reports = []

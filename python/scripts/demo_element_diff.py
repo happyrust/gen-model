@@ -26,6 +26,8 @@ if len(sys.argv) < 3:
     print(__doc__)
     sys.exit(2)
 db_file, refno = sys.argv[1], sys.argv[2]
+# net_window 的 op["refno"] 是 a_b。传入 a/b 时先收成同一形状再比对。
+refno_key = refno.replace("/", "_")
 
 # 1. 文件侧：最新版本（最新索引里没有 = 元素已被删，本身就是重要结论）
 try:
@@ -55,7 +57,7 @@ if len(sys.argv) >= 5:
     hits = 0
     for sesno, ops in sorted(window.items(), key=lambda kv: int(kv[0])):
         for op in ops:
-            if op["refno"] != refno:
+            if str(op["refno"]).replace("/", "_") != refno_key:
                 continue
             hits += 1
             print(f"会话 {sesno}: {op['op']}")

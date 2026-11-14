@@ -1,10 +1,12 @@
 from typing import Any
 
 def tree_status() -> dict[str, Any]:
-    """空间树状态：原样透出 /health spatial_tree 那份渲染（连接层只读）。
+    """空间树状态（16 键）：原样透出 /health spatial_tree 那份渲染（连接层只读）。
 
-    键面以 Rust 侧渲染半边为唯一权威（形状钉也在那边），这里不复述全集。
-    稳定核：entries / file_epoch / db_epoch / drift / startup_verdict。
+    键面以 Rust 侧渲染半边（aabb_tree::render_spatial_tree_status）为唯一权威：
+    state / ready / startup_verdict / format_version / entries / usable_pointer_rows /
+    invalid_pointer_rows / file_epoch / db_epoch / drift / snapshot_watermarks /
+    db_watermarks / snapshot_sha256 / last_verified_at / last_rebuild_attempts / last_error。
     指纹现读现比：没有任务在飞而 drift=true，就是静默漂移。
     """
 
