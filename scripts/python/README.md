@@ -5,7 +5,7 @@
 
 ## 接口
 
-- `GenModelClient`：覆盖健康检查、查询、preview/execute、任务、队列、模型生成、pending unit、DBNUM 状态与清理接口。
+- `GenModelClient`：覆盖健康检查、查询、preview/execute、任务（含 `changes` 与 `before` 翻页）、队列、模型生成（`generate_model` / `ensure_model`、整库 `ensure_dbnum_models` / `rebuild_dbnum_models`、`node_model_status`、`model_records`）、DBNUM 状态、重新解析（`reinitialize_dbnum`）与清理/预览（`fast_delete_dbnum`、`prune_above_preview`）接口。（已退役的 `/update/pending-units` 族与 `DELETE /data/above/{watermark}` 已移除。）
 - `RustTools`：调用 `net_window_probe`（生产收集器在窗口上看到的操作流；不带 `--tty` 只记账，带 `--tty` 由现场 `Q TYPE` 逐 refno 判死活）、`l3_suite`，也可用上下文管理器启动并自动关闭 `aios-database`。
   （`incr_fold_probe` 是 old-pdms-io 逐会话回放，`shadow_collector_parity` 是拿 old-pdms-io 当参照臂的对拍，2026-09-04 一并删除。）
 - `E3dTtyRunner`：复制 E3D macro 到证据目录，移除会关闭 TTY 的 `FINISH/QUIT`，重定向 `ALPHA LOG`，再交给 Rust `l3_suite`。

@@ -38,7 +38,15 @@ def main() -> None:
     conn = websocket.create_connection(ws_url, timeout=10)
     conn.send(json.dumps({"type": "subscribe", "topics": ["tasks"]}))
     conn.send(json.dumps({"type": "ping"}))
-    reply = json.loads(conn.recv())
+    # 订阅后服务可能先推一帧 tasks，pong 排在后面。设上限，避免一直等到超时。
+    reply = None
+    for _ in range(32):
+        frame = json.loads(conn.recv())
+        if frame.get("type") == "pong":
+            reply = frame
+            break
+    else:
+        raise AssertionError("在 32 帧内没有收到 type=pong（前面的 tasks 推送已被忽略）")
     conn.close()
     print(f"/ws: 订阅成功，ping -> {reply['type']}")
     assert reply["type"] == "pong"

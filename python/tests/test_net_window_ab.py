@@ -39,6 +39,7 @@ import json
 import os
 import shutil
 import struct
+import sys
 import tempfile
 import time
 import zipfile
@@ -548,6 +549,14 @@ def issue019_execution(binding):
             "final_sha": final_spec["sha256"],
         }
     finally:
+        # 先丢掉缓存的源文件句柄再还原。正常 Drop 会立刻 CloseHandle。
+        # 释放失败不跳过还原；文件若仍被占，下面的 os.replace 照旧抛 OSError，不吞掉。
+        pending = sys.exc_info()[1]
+        release_error = None
+        try:
+            binding.incr.release_source_handles()
+        except Exception as error:
+            release_error = error
         try:
             if pristine.exists():
                 os.replace(pristine, DB_FILE)
@@ -561,6 +570,8 @@ def issue019_execution(binding):
         _reset_arm(binding, restore_ref0s, original_latest, None)
         assert _watermark(binding) == original_latest
         shutil.rmtree(scratch, ignore_errors=True)
+        if release_error is not None and pending is None:
+            raise release_error
 
     assert result is not None
     return result

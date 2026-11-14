@@ -29,7 +29,7 @@ use super::dbnum_state::{DbnumState, WATERMARK_TABLE, escape_surql_str};
 /// 本任务模型阶段的结果。房间归属开关开启时，`all_roots_ok` 里的「成功」含该根的房间
 /// 归属；开关关闭时模型根不计算房间，几何持久化成功即可参与模型水位收尾。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct TaskModelOutcome {
+pub struct TaskModelOutcome {
     /// 这一版要生成的根全部落库成功；失败时保持模型水位。
     pub all_roots_ok: bool,
     /// 永久放弃的根数（写进 `model_dead_roots`，供 `/dbnums` 观测）。
@@ -47,7 +47,7 @@ pub(crate) struct TaskModelOutcome {
 
 /// 收尾那一笔对 `dbnum_watermark.model_room_generation` 的处置（ADR-073 D14）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) enum RoomGenerationStamp {
+pub enum RoomGenerationStamp {
     /// 本任务说不了「整库的房间边对齐到哪一代」（普通增量窗口只重算被触到的根）：那一格原样。
     #[default]
     Untouched,

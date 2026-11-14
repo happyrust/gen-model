@@ -388,6 +388,33 @@ pub fn invalidate_cached(project: &str, mdb: &str, dbnum: u32) -> anyhow::Result
     Ok(())
 }
 
+/// 释放进程内所有共享读视图已打开的库文件句柄（在共享盘失联 / 重挂时调用，
+/// 避免 Windows 内核文件缓存因旧句柄未关闭而继续返回断线前的内容）。
+pub fn invalidate_all() -> anyhow::Result<usize> {
+    let snapshot: Vec<Arc<MdbReadProvider>> = providers()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("MDB provider lock poisoned"))?
+        .values()
+        .cloned()
+        .collect();
+    let mut dropped = 0usize;
+    let mut old_stores = Vec::new();
+    for provider in snapshot {
+        let mut current = provider
+            .current
+            .lock()
+            .map_err(|_| anyhow::anyhow!("MDB view lock poisoned"))?;
+        let opened: HashSet<u32> = current.set.db_numbers().into_iter().collect();
+        if !opened.is_empty() {
+            dropped += opened.len();
+            old_stores.push(current.clone());
+            provider.replace_changed(&mut current, &opened)?;
+        }
+    }
+    drop(old_stores);
+    Ok(dropped)
+}
+
 /// Observability only. Health must not create a provider or check source files.
 pub fn cache_stats(project: &str, mdb: &str) -> (Vec<i32>, usize) {
     let provider = providers().lock().ok().and_then(|providers| {
@@ -404,4 +431,118 @@ pub fn cache_stats(project: &str, mdb: &str) -> (Vec<i32>, usize) {
                 .map(|view| (view.opened_dbnums(), view.cached_elements()))
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data_interface::mdb_membership::MdbDatabase;
+
+    fn write_synthetic_session_db(
+        dir: &std::path::Path,
+        name: &str,
+        dbnum: u32,
+        sesno: u32,
+        extra_pages: usize,
+    ) -> std::path::PathBuf {
+        const WORDS_PER_PAGE: u32 = 64;
+        const PAGE_BYTES: usize = WORDS_PER_PAGE as usize * 4;
+        let put = |page: &mut [u8], off: usize, val: u32| {
+            page[off..off + 4].copy_from_slice(&val.to_be_bytes());
+        };
+        let word0 = (dbnum & 0x1FFF) | (1 << 13) | ((dbnum & 0x3E000) << 13);
+        let mut pages = vec![vec![0_u8; PAGE_BYTES]; 4];
+        put(&mut pages[0], 0x04, 2);
+        put(&mut pages[0], 0x08, dbnum);
+        put(&mut pages[0], 0x20, e3d_attlib::db1_hash("DESI"));
+        put(&mut pages[0], 0x28, 1);
+        put(&mut pages[0], 0x2C, 1);
+        put(&mut pages[0], 0x30, 1);
+        put(&mut pages[0], 0x34, WORDS_PER_PAGE);
+        put(&mut pages[0], 0x38, word0);
+        put(&mut pages[1], 0x00, 3);
+        put(&mut pages[1], 0x04, u32::MAX);
+        put(&mut pages[1], 0x0C, sesno);
+        put(&mut pages[1], 0x1C, 2);
+        put(&mut pages[1], 0x20, 1);
+        put(&mut pages[2], 0x00, 5);
+        for (index, value) in [13_387_743_u32, 0, 2, 2, 0, 53].into_iter().enumerate() {
+            put(&mut pages[2], (index + 1) * 4, value);
+        }
+        for (index, value) in [word0, 42_u32, 3, (20_u32 << 12) | 1].into_iter().enumerate() {
+            put(&mut pages[2], (7 + index) * 4, value);
+        }
+        put(&mut pages[3], 0x00, 7);
+        for (index, value) in [11_u32, word0, 42, 0x000A_AA01, 0, 0, 0, 0, 0, 0, 0]
+            .into_iter()
+            .enumerate()
+        {
+            put(&mut pages[3], 40 + index * 4, value);
+        }
+        let mut bytes = pages.concat();
+        bytes.extend(std::iter::repeat_n(0_u8, PAGE_BYTES * extra_pages));
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).expect("write synthetic session db");
+        path
+    }
+
+    #[test]
+    fn invalidate_all_drops_opened_db_slots_across_providers() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dbnum = 9191_u32;
+        let path = write_synthetic_session_db(tmp.path(), &format!("tst{dbnum}_0001"), dbnum, 10, 0);
+        let mdb_dbs = vec![MdbDatabase {
+            dbnum,
+            styp: 1,
+            proj: 0,
+            declared_project_code: None,
+            name: format!("/TST/D{dbnum}"),
+            path: Some(path),
+            project: Some("invalidate-all-test".into()),
+            shadowed: Vec::new(),
+        }];
+        let pack = e3d_io::schema::SchemaPack::open_version(
+            e3d_io::bundled_schema_root(),
+            "e3d31",
+        )
+        .expect("bundled schema pack");
+        let templates = pack
+            .attlib()
+            .expect("attlib")
+            .parent()
+            .expect("template dir")
+            .to_path_buf();
+        let schema = Arc::new(DirectSchema::open(&templates).expect("schema opens"));
+        let directory = MdbRouteDirectory::from_databases(
+            "invalidate-all-test",
+            "ALL",
+            &mdb_dbs,
+            &templates,
+        );
+        let provider = MdbReadProvider::install_for_tests(
+            "invalidate-all-test",
+            "ALL",
+            Arc::new(MdbMembership::default()),
+            schema,
+            directory,
+        )
+        .expect("install test provider");
+
+        let v1 = provider.view().expect("v1");
+        let word0 = (dbnum & 0x1FFF) | (1 << 13) | ((dbnum & 0x3E000) << 13);
+        let refno = RefU64::from_two_nums(word0, 42);
+        v1.element(refno).expect("element").parsed().expect("parsed");
+
+        let opened = provider.view().expect("view after read");
+        assert_eq!(opened.opened_dbnums(), vec![9191]);
+
+        let dropped = invalidate_all().expect("invalidate_all");
+        assert!(dropped >= 1, "invalidate_all must drop the opened dbnum");
+        let after = provider.view().expect("view after invalidate_all");
+        assert!(after.opened_dbnums().is_empty(), "all opened File slots must be cleared");
+        assert_eq!(after.epoch, opened.epoch + 1);
+
+        let mut providers_guard = providers().lock().expect("lock providers");
+        providers_guard.remove(&("invalidate-all-test".to_string(), "ALL".to_string()));
+    }
 }

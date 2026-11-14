@@ -23,3 +23,11 @@ def queue_resume() -> bool:
 
 def queue_status() -> dict[str, Any]:
     """队列状态快照（连接层只读）：{paused, epoch_id, blocked_by_phase, shadowed, rows}；row 含 phase/epoch_id/intent。"""
+
+def release_source_handles() -> dict[str, int]:
+    """释放进程内读缓存与模型生成输入持有的源文件句柄（连接层即可用，不拿锁）。
+
+    依次清 DirectTree、ElementAttribute、MdbRead 与模型 DbSet 缓存，返回
+    `{tree, attr, read_view, model_input, total}`。Windows 上替换仍被打开的库文件前调用，
+    避免 PermissionError [WinError 5]。
+    """

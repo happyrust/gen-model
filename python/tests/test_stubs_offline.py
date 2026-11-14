@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import ast
+import inspect
 import re
 from pathlib import Path
 
@@ -23,9 +24,85 @@ PKG = Path(__file__).resolve().parents[1] / "pysrc" / "aios_db"
 SUBMODULES = ["db", "incr", "model", "parse", "room", "spatial", "sync"]
 
 
-def _stub_functions(pyi: Path) -> set[str]:
+def _stub_defs(pyi: Path) -> dict[str, ast.FunctionDef]:
     tree = ast.parse(pyi.read_text(encoding="utf-8"))
-    return {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
+    return {
+        node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)
+    }
+
+
+def _stub_functions(pyi: Path) -> set[str]:
+    return set(_stub_defs(pyi))
+
+
+def _stub_arg_names(node: ast.FunctionDef) -> list[str]:
+    args = node.args
+    return [arg.arg for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs)]
+
+
+_EMPTY = inspect.Parameter.empty
+
+
+def _stub_params(
+    node: ast.FunctionDef,
+) -> list[tuple[str, inspect._ParameterKind, object]]:
+    args = node.args
+    pos_args = [*args.posonlyargs, *args.args]
+    num_required = len(pos_args) - len(args.defaults)
+    pos_defaults = [_EMPTY] * num_required + [
+        ast.literal_eval(d) for d in args.defaults
+    ]
+    params: list[tuple[str, inspect._ParameterKind, object]] = []
+    posonly_count = len(args.posonlyargs)
+    for idx, (arg, default) in enumerate(zip(pos_args, pos_defaults)):
+        kind = (
+            inspect.Parameter.POSITIONAL_ONLY
+            if idx < posonly_count
+            else inspect.Parameter.POSITIONAL_OR_KEYWORD
+        )
+        params.append((arg.arg, kind, default))
+    for arg, default_node in zip(args.kwonlyargs, args.kw_defaults):
+        default = _EMPTY if default_node is None else ast.literal_eval(default_node)
+        params.append((arg.arg, inspect.Parameter.KEYWORD_ONLY, default))
+    return params
+
+
+def _runtime_params(
+    qualified_name: str,
+    fn,
+) -> list[tuple[str, inspect._ParameterKind, object]]:
+    # pyo3 导出函数都带 `__text_signature__`；取不到说明签名丢了，参数比对会被整段跳过，必须报红。
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError) as error:
+        pytest.fail(
+            f"{qualified_name} 取不到运行时签名（pyo3 导出函数应带 __text_signature__）: {error}"
+        )
+    return [(p.name, p.kind, p.default) for p in sig.parameters.values()]
+
+
+def _assert_params_match(qualified_name: str, pyi_name: str, fn, node: ast.FunctionDef):
+    rt_params = _runtime_params(qualified_name, fn)
+    stub_params = _stub_params(node)
+    assert [p[0] for p in rt_params] == [p[0] for p in stub_params], (
+        f"{qualified_name} 参数名与 {pyi_name} 存根不一致: "
+        f"runtime={[p[0] for p in rt_params]} vs stub={[p[0] for p in stub_params]}"
+    )
+    for (r_name, r_kind, r_def), (s_name, s_kind, s_def) in zip(rt_params, stub_params):
+        assert r_kind == s_kind, (
+            f"{qualified_name}.{r_name} 参数类型(kind)与 {pyi_name} 不一致: "
+            f"runtime={r_kind.name} vs stub={s_kind.name}"
+        )
+        if r_def is _EMPTY or s_def is _EMPTY:
+            assert r_def is s_def, (
+                f"{qualified_name}.{r_name} 默认值存在性与 {pyi_name} 不一致: "
+                f"runtime={r_def!r} vs stub={s_def!r}"
+            )
+        else:
+            assert type(r_def) is type(s_def) and r_def == s_def, (
+                f"{qualified_name}.{r_name} 默认值与 {pyi_name} 不一致: "
+                f"runtime={r_def!r} ({type(r_def).__name__}) vs stub={s_def!r} ({type(s_def).__name__})"
+            )
 
 
 def _runtime_functions(module) -> set[str]:
@@ -44,20 +121,113 @@ def test_py_typed_marker_present():
 def test_submodule_stub_matches_runtime(configured, name):
     pyi = PKG / f"{name}.pyi"
     assert pyi.exists(), f"子模块 {name} 缺存根 {pyi.name}"
-    runtime = _runtime_functions(getattr(configured, name))
-    stub = _stub_functions(pyi)
+    mod = getattr(configured, name)
+    runtime = _runtime_functions(mod)
+    stub_defs = _stub_defs(pyi)
+    stub = set(stub_defs)
     assert stub == runtime, (
         f"{name}.pyi 与运行时不一致——"
         f"存根缺 {sorted(runtime - stub)}，存根多 {sorted(stub - runtime)}"
     )
+    for fn_name, node in stub_defs.items():
+        _assert_params_match(f"{name}.{fn_name}", pyi.name, getattr(mod, fn_name), node)
+
+
+def test_updated_stubs_cover_new_and_fixed_contracts():
+    model_defs = _stub_defs(PKG / "model.pyi")
+    for expected in [
+        "generate",
+        "ensure_dbnum",
+        "dbnum_roots",
+        "apply_window",
+        "backfill_lod1",
+        "wait_durable",
+        "node_status",
+        "records",
+        "export_glb",
+    ]:
+        assert expected in model_defs, f"model.pyi 缺少 {expected}"
+
+    assert _stub_arg_names(model_defs["delete_subtree"]) == [
+        "refnos",
+        "chunk_size",
+        "purge_meshes",
+    ]
+    assert (
+        ast.unparse(model_defs["delete_subtree"].returns) == "dict[str, Any]"
+    ), "delete_subtree 存根应返回 dict[str, Any]"
+    assert "delete_dbnum" in model_defs, "model.pyi 缺少 delete_dbnum"
+    assert [
+        (name, kind.name, default)
+        for name, kind, default in _stub_params(model_defs["delete_dbnum"])
+    ] == [
+        ("dbnum", "POSITIONAL_OR_KEYWORD", _EMPTY),
+        ("purge_meshes", "POSITIONAL_OR_KEYWORD", False),
+    ]
+    assert (
+        ast.unparse(model_defs["delete_dbnum"].returns) == "dict[str, Any]"
+    ), "delete_dbnum 存根应返回 dict[str, Any]"
+    assert _stub_arg_names(model_defs["gen_dbnum"]) == ["dbnum", "timeout_secs"]
+    assert [
+        (name, kind.name, default)
+        for name, kind, default in _stub_params(model_defs["gen_history"])
+    ] == [
+        ("dbnum", "POSITIONAL_OR_KEYWORD", _EMPTY),
+        ("refno", "POSITIONAL_OR_KEYWORD", _EMPTY),
+        ("sesno", "KEYWORD_ONLY", None),
+        ("time", "KEYWORD_ONLY", None),
+    ]
+    model_text = (PKG / "model.pyi").read_text(encoding="utf-8")
+    assert "64" in model_text
+    assert "300" in model_text
+    assert "AIOS_MESH_LOD1" in model_text
+    assert "暂受主仓" not in model_text
+    assert "clear_model_scope" in model_text
+    assert "wipe_dbnum_model_face" in model_text
+    assert "mesh_files_failed_detail" in model_text
+    assert "model_face_generation_busy:" in model_text
+    for database in ('"model_face"', '"residue"', '"untouched"'):
+        assert database in model_text, f"model.pyi 未说明 delete_dbnum 的 database={database}"
+    assert "比 HTTP 严" in ast.get_docstring(model_defs["delete_subtree"])
+
+    sync_defs = _stub_defs(PKG / "sync.pyi")
+    assert _stub_arg_names(sync_defs["baseline"]) == ["dbnum", "project", "with_model"]
+    sync_text = (PKG / "sync.pyi").read_text(encoding="utf-8")
+    assert "TaskModelOutcome" in sync_text
+    assert "all_roots_ok" in sync_text
+    assert "字符串形式的 dbnum" in sync_text
+
+    parse_text = (PKG / "parse.pyi").read_text(encoding="utf-8")
+    assert "latest_ses_pageno" in parse_text
+    assert "claim_pageno" in parse_text
+
+    spatial_text = (PKG / "spatial.pyi").read_text(encoding="utf-8")
+    assert "16" in spatial_text or "db_watermarks" in spatial_text
+
+    incr_defs = _stub_defs(PKG / "incr.pyi")
+    assert "release_source_handles" in incr_defs
+    assert _stub_arg_names(incr_defs["release_source_handles"]) == []
+    assert (
+        ast.unparse(incr_defs["release_source_handles"].returns) == "dict[str, int]"
+    )
+    incr_text = (PKG / "incr.pyi").read_text(encoding="utf-8")
+    assert "read_view" in incr_text and "model_input" in incr_text
+
+    init_text = (PKG / "__init__.pyi").read_text(encoding="utf-8")
+    assert "运行目录" in init_text
+    assert "房间边重算" in init_text
 
 
 def test_toplevel_stub_matches_runtime(configured):
-    stub = _stub_functions(PKG / "__init__.pyi")
+    pyi = PKG / "__init__.pyi"
+    stub_defs = _stub_defs(pyi)
+    stub = set(stub_defs)
     runtime = {
         name for name in configured.__all__ if callable(getattr(configured, name))
     }
     assert stub == runtime, f"缺 {sorted(runtime - stub)}，多 {sorted(stub - runtime)}"
+    for fn_name, node in stub_defs.items():
+        _assert_params_match(fn_name, pyi.name, getattr(configured, fn_name), node)
 
 
 def test_stub_reexports_every_submodule(configured):

@@ -1,7 +1,7 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # 在线档 pytest 专用配置（python/tests/）
 #
-# 从 testbed/DbOption-pytest.toml 拷贝（2026-08-12），差异只有四处：
+# 从 testbed/DbOption-pytest.toml 拷贝（2026-08-12），差异只有五处：
 #   1. v_port=8071：conftest 自起的一次性内存 SurrealDB（bin/surreal.exe），
 #      进程退出即全部丢弃——不碰 8009 正式库、也不碰 8019 testbed 库；
 #   2. room_key_word=["ZZ-R-"]：历史上只匹配合成夹具那一间房（/ZZ-R-K100）；
@@ -10,7 +10,12 @@
 #   3. meshes_path 指向 tests/.meshes（.gitignore 排除），测试 mesh 产物
 #      不混入 testbed/仓库 assets；
 #   4. room_incremental=true：沿用生产直写事务的开关形态（逐目标的房间待办行
-#      随 ADR-072 D5 退役，这一键如今只影响直写事务本身，不再发布房间任务）。
+#      随 ADR-072 D5 退役，这一键如今只影响直写事务本身，不再发布房间任务）；
+#   5. block_file_identity_conflicts=true：test_rollback_reinit.py 钉的是身份
+#      歧义（类型变更）严格 fail-closed 阻断的契约，而 src/options.rs 的默认
+#      已改为「仅记录并跳过」，这里必须显式开严格阻断。
+# 拷贝之后 testbed 那份又加了 data_incremental / model_incremental 与
+# model_concurrency_mode 等六个模型调度键，本文件未跟进，这些键取代码默认值。
 #
 # project_path 沿用 testbed 项目副本：full_init 的单实例锁与 manager 目录解析
 # 需要它（已被 run_full_loop.py 验证可用）。测试期间勿并行跑 testbed 脚本。
@@ -103,6 +108,8 @@ http_api_cors = ["*"]
 
 startup_autorun = false
 room_incremental = true
+# 身份歧义严格阻断（默认 false 只记录并跳过）：test_rollback_reinit.py 验的是阻断契约
+block_file_identity_conflicts = true
 
 #调试选项
 save_model_mesh_to_graph_db = true
