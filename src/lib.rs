@@ -2221,6 +2221,12 @@ pub async fn attach_store_connected() -> anyhow::Result<()> {
     ensure_store_connected(&db_option).await
 }
 
+/// 旁路入口（python 调试 `full_init`）：按 `run_cli` 同序装载空间树并预建常驻房间参照模型。
+pub async fn attach_room_resident_prepared() {
+    let db_option = get_db_option_ext().inner;
+    prepare_room_resident_at_startup(&db_option).await;
+}
+
 /// 一个库的文件变了（会话前进 / 回滚 / 换文件）：只动**这个 dbnum** 的模型
 /// （`docs/plans/2026-09-12-lazy-startup-dev-plan.md` L4 / §3.4，母计划不变量 7）。
 ///

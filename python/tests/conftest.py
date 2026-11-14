@@ -136,7 +136,19 @@ def _restore_net_ab_source(preloaded: tuple[Path, Path] | None) -> None:
     if preloaded is None:
         return
     db_file, backup = preloaded
+    # 仅在本进程已经导入 aios_db 时放句柄。释放失败不跳过还原；
+    # 文件若仍被占，os.replace 照旧抛 PermissionError。
+    pending = sys.exc_info()[1]
+    release_error = None
+    aios_db = sys.modules.get("aios_db")
+    if aios_db is not None:
+        try:
+            aios_db.incr.release_source_handles()
+        except Exception as error:
+            release_error = error
     os.replace(backup, db_file)
+    if release_error is not None and pending is None:
+        raise release_error
 
 
 def _port_in_use(port: int) -> bool:

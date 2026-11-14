@@ -865,12 +865,47 @@ pub struct ElementAttributeProvider {
     reload: Arc<Mutex<()>>,
 }
 
+type ElementAttributeSlotWeak = std::sync::Weak<RwLock<Option<Arc<ElementAttributeService>>>>;
+
+fn registered_attribute_slots() -> &'static std::sync::Mutex<Vec<ElementAttributeSlotWeak>> {
+    static SLOTS: std::sync::OnceLock<std::sync::Mutex<Vec<ElementAttributeSlotWeak>>> =
+        std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+static ATTR_INVALIDATION_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub async fn invalidate_all() -> usize {
+    ATTR_INVALIDATION_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let slots: Vec<Arc<RwLock<Option<Arc<ElementAttributeService>>>>> = {
+        let mut guard = registered_attribute_slots()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|weak| weak.strong_count() > 0);
+        guard.iter().filter_map(|weak| weak.upgrade()).collect()
+    };
+    let mut cleared = 0usize;
+    for slot in slots {
+        let old = slot.write().await.take();
+        if old.is_some() {
+            cleared += 1;
+        }
+        drop(old);
+    }
+    cleared
+}
+
 impl ElementAttributeProvider {
     pub fn new(project: impl Into<String>, mdb: impl Into<String>) -> Self {
+        let service = Arc::new(RwLock::new(None));
+        if let Ok(mut slots) = registered_attribute_slots().lock() {
+            slots.retain(|weak| weak.strong_count() > 0);
+            slots.push(Arc::downgrade(&service));
+        }
         Self {
             project: project.into(),
             mdb: mdb.into(),
-            service: Arc::new(RwLock::new(None)),
+            service,
             reload: Arc::new(Mutex::new(())),
         }
     }
@@ -895,6 +930,9 @@ impl ElementAttributeProvider {
                 return Ok(service);
             }
         }
+        let stale = self.service.write().await.take();
+        drop(stale);
+        let gen_before = ATTR_INVALIDATION_GEN.load(std::sync::atomic::Ordering::Acquire);
         let project = self.project.clone();
         let mdb = self.mdb.clone();
         let (service, rx) =
@@ -907,7 +945,9 @@ impl ElementAttributeProvider {
             service.spool.clone(),
             rx,
         ));
-        *self.service.write().await = Some(service.clone());
+        if ATTR_INVALIDATION_GEN.load(std::sync::atomic::Ordering::Acquire) == gen_before {
+            *self.service.write().await = Some(service.clone());
+        }
         Ok(service)
     }
 
@@ -2350,5 +2390,156 @@ mod tests {
             after_attributes.database_opens,
             stats.summary()
         );
+    }
+
+    #[tokio::test]
+    async fn element_attribute_provider_drops_stale_service_when_is_current_false_and_invalidate_all_clears_slot() {
+        use crate::data_interface::direct_store::DirectSchema;
+        use crate::data_interface::mdb_membership::MdbDatabase;
+        use crate::data_interface::mdb_route_directory::MdbRouteDirectory;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dbnum = 9221_u32;
+        const WORDS_PER_PAGE: u32 = 64;
+        const PAGE_BYTES: usize = WORDS_PER_PAGE as usize * 4;
+        let db_path = tmp.path().join(format!("tst{dbnum}_0001"));
+        {
+            let put = |page: &mut [u8], off: usize, val: u32| {
+                page[off..off + 4].copy_from_slice(&val.to_be_bytes());
+            };
+            let word0 = (dbnum & 0x1FFF) | (1 << 13) | ((dbnum & 0x3E000) << 13);
+            let mut pages = vec![vec![0_u8; PAGE_BYTES]; 4];
+            put(&mut pages[0], 0x04, 2);
+            put(&mut pages[0], 0x08, dbnum);
+            put(&mut pages[0], 0x20, e3d_attlib::db1_hash("DESI"));
+            put(&mut pages[0], 0x28, 1);
+            put(&mut pages[0], 0x2C, 1);
+            put(&mut pages[0], 0x30, 1);
+            put(&mut pages[0], 0x34, WORDS_PER_PAGE);
+            put(&mut pages[0], 0x38, word0);
+            put(&mut pages[1], 0x00, 3);
+            put(&mut pages[1], 0x04, u32::MAX);
+            put(&mut pages[1], 0x0C, 10);
+            put(&mut pages[1], 0x1C, 2);
+            put(&mut pages[1], 0x20, 1);
+            put(&mut pages[2], 0x00, 5);
+            for (index, value) in [13_387_743_u32, 0, 2, 2, 0, 53].into_iter().enumerate() {
+                put(&mut pages[2], (index + 1) * 4, value);
+            }
+            for (index, value) in [word0, 42_u32, 3, (20_u32 << 12) | 1].into_iter().enumerate() {
+                put(&mut pages[2], (7 + index) * 4, value);
+            }
+            put(&mut pages[3], 0x00, 7);
+            for (index, value) in [11_u32, word0, 42, 0x000A_AA01, 0, 0, 0, 0, 0, 0, 0]
+                .into_iter()
+                .enumerate()
+            {
+                put(&mut pages[3], 40 + index * 4, value);
+            }
+            std::fs::write(&db_path, pages.concat()).expect("write synthetic db");
+        }
+
+        let pack = e3d_io::schema::SchemaPack::open_version(
+            e3d_io::bundled_schema_root(),
+            "e3d31",
+        )
+        .expect("bundled schema pack");
+        let templates = pack
+            .attlib()
+            .expect("attlib")
+            .parent()
+            .expect("template dir")
+            .to_path_buf();
+        let schema = Arc::new(DirectSchema::open(&templates).expect("schema opens"));
+        let dbs = vec![MdbDatabase {
+            dbnum,
+            styp: 1,
+            proj: 0,
+            declared_project_code: None,
+            name: format!("/TST/D{dbnum}"),
+            path: Some(db_path.clone()),
+            project: Some("attr-provider-drop-test".into()),
+            shadowed: Vec::new(),
+        }];
+        let directory = MdbRouteDirectory::from_databases(
+            "attr-provider-drop-test",
+            "ALL",
+            &dbs,
+            &templates,
+        );
+        let membership = Arc::new(MdbMembership::test_with_databases(
+            "attr-provider-drop-test",
+            "ALL",
+            dbs,
+        ));
+        let reader = MdbReadProvider::install_for_tests(
+            "attr-provider-drop-test",
+            "ALL",
+            membership.clone(),
+            schema.clone(),
+            directory,
+        )
+        .expect("install test provider");
+        let store = reader.view().expect("view");
+        let word0 = (dbnum & 0x1FFF) | (1 << 13) | ((dbnum & 0x3E000) << 13);
+        let refno = RefU64::from_two_nums(word0, 42);
+        store.element(refno).expect("element").parsed().expect("warm open");
+        assert_eq!(store.opened_dbnums(), vec![9221]);
+
+        let catalog = super::super::uda_catalog_provider::UdaCatalogProvider::shared(&membership, schema);
+        let spool = Arc::new(MirrorSpool::open(tmp.path().join("spool"), 1024 * 1024).expect("spool"));
+        let (backup_tx, _backup_rx) = mpsc::channel(4);
+        let snapshot_epoch = store.epoch;
+        let svc = Arc::new(ElementAttributeService {
+            project: "attr-provider-drop-test".into(),
+            mdb: "/ALL".into(),
+            store,
+            reader: reader.clone(),
+            catalog: catalog.clone(),
+            membership: membership.clone(),
+            backup_tx: backup_tx.clone(),
+            spool: spool.clone(),
+            stats: Arc::new(QueueStats::default()),
+            snapshot_epoch,
+        });
+        let provider = ElementAttributeProvider::new("attr-provider-drop-test", "ALL");
+        *provider.service.write().await = Some(svc.clone());
+        let weak_svc = Arc::downgrade(&svc);
+        drop(svc);
+        assert_eq!(weak_svc.strong_count(), 1);
+
+        std::fs::remove_file(&db_path).expect("remove db file to simulate share disconnect");
+        assert!(
+            !weak_svc.upgrade().unwrap().is_current().unwrap_or(false),
+            "removed file makes is_current() false"
+        );
+
+        let mut provider = provider;
+        provider.project = "nonexistent-share-offline-project".into();
+        let err = provider.get().await.err().expect("open must fail when file/project unavailable");
+        let _ = err;
+        assert!(provider.service.read().await.is_none(), "stale attribute service slot must be cleared on failed open");
+        assert_eq!(weak_svc.strong_count(), 0, "stale ElementAttributeService (and its DbSet File handles) must be dropped immediately");
+        let _ = crate::data_interface::mdb_read_store::invalidate_all();
+
+        let store2 = reader.view().expect("view2");
+        let svc2 = Arc::new(ElementAttributeService {
+            project: "attr-provider-drop-test".into(),
+            mdb: "/ALL".into(),
+            store: store2,
+            reader: reader.clone(),
+            catalog,
+            membership,
+            backup_tx,
+            spool,
+            stats: Arc::new(QueueStats::default()),
+            snapshot_epoch,
+        });
+        *provider.service.write().await = Some(svc2.clone());
+        let weak_svc2 = Arc::downgrade(&svc2);
+        drop(svc2);
+        assert!(invalidate_all().await >= 1);
+        assert!(provider.service.read().await.is_none());
+        assert_eq!(weak_svc2.strong_count(), 0);
     }
 }
