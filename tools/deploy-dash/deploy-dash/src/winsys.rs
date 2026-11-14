@@ -1,17 +1,17 @@
 //! Windows 小工具：父控制台、单实例、Job Object、监听端口表、进程内存、窗口截图、
-//! 目录对话框自动化（自检用）、OEM 代码页解码、本地时间。
+//! OEM 代码页解码、本地时间、错误弹窗。
 //! 从 deploy-ui 沿用；面板加了：截图按 DWM 可见边框裁剪、本地时区偏移。
-#![allow(dead_code)]
+#![cfg_attr(feature = "headless-agent", allow(dead_code))]
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::path::Path;
 use std::ptr::{null, null_mut};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HWND,
-    INVALID_HANDLE_VALUE, LPARAM, RECT, SYSTEMTIME,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, GENERIC_READ, GENERIC_WRITE,
+    GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, NO_ERROR, RECT, SYSTEMTIME,
 };
 use windows_sys::Win32::Globalization::{GetOEMCP, MultiByteToWideChar};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -44,10 +44,9 @@ use windows_sys::Win32::System::ProcessStatus::{
 use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, GetCurrentProcessId};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GetClassNameW, GetDlgCtrlID, GetForegroundWindow,
-    GetParent, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IDCANCEL, IDOK, IsIconic,
-    IsWindow, IsWindowVisible, PW_RENDERFULLCONTENT, PostMessageW, SW_RESTORE, SW_SHOWNOACTIVATE,
-    SendMessageW, SetForegroundWindow, ShowWindow, WM_COMMAND, WM_SETTEXT,
+    EnumWindows, GetClassNameW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, MB_ICONERROR, MB_OK, MessageBoxW, PW_RENDERFULLCONTENT, SW_RESTORE,
+    SW_SHOWNOACTIVATE, SetForegroundWindow, ShowWindow,
 };
 use windows_sys::core::BOOL;
 
@@ -192,9 +191,11 @@ pub fn activate_window_by_title(title: &str) -> Activation {
 }
 
 /// 设了 KILL_ON_JOB_CLOSE 的 Job：句柄关掉（包括本进程崩溃、被结束）时，里面的子进程一起被结束。
+#[cfg_attr(not(feature = "remote"), allow(dead_code))]
 pub struct Job(HANDLE);
 unsafe impl Send for Job {}
 unsafe impl Sync for Job {}
+#[cfg_attr(not(feature = "remote"), allow(dead_code))]
 impl Job {
     pub fn kill_on_close() -> anyhow::Result<Self> {
         unsafe {
@@ -246,31 +247,58 @@ pub fn listening_port_owners() -> std::collections::HashMap<u16, u32> {
     let mut ports = std::collections::HashMap::new();
     for af in [AF_INET as u32, AF_INET6 as u32] {
         let mut size = 0u32;
-        unsafe { GetExtendedTcpTable(null_mut(), &mut size, 0, af, TCP_TABLE_OWNER_PID_LISTENER, 0) };
-        if size == 0 {
+        let probe_rc = unsafe { GetExtendedTcpTable(null_mut(), &mut size, 0, af, TCP_TABLE_OWNER_PID_LISTENER, 0) };
+        if size == 0 || (probe_rc != ERROR_INSUFFICIENT_BUFFER && probe_rc != NO_ERROR) {
             continue;
         }
-        let mut buf = vec![0u8; size as usize + 4096];
-        let mut size = buf.len() as u32;
-        let rc = unsafe {
-            GetExtendedTcpTable(buf.as_mut_ptr() as *mut c_void, &mut size, 0, af, TCP_TABLE_OWNER_PID_LISTENER, 0)
-        };
-        if rc != 0 {
+        let mut buf = vec![0u8; (size as usize).max(4) + 4096];
+        let mut ok = false;
+        for _ in 0..8 {
+            let mut cap = buf.len() as u32;
+            let rc = unsafe {
+                GetExtendedTcpTable(buf.as_mut_ptr() as *mut c_void, &mut cap, 0, af, TCP_TABLE_OWNER_PID_LISTENER, 0)
+            };
+            if rc == NO_ERROR {
+                ok = true;
+                break;
+            }
+            if rc == ERROR_INSUFFICIENT_BUFFER {
+                let next_len = (cap as usize).max(buf.len().saturating_mul(2)).saturating_add(4096);
+                buf.resize(next_len, 0);
+            } else {
+                break;
+            }
+        }
+        if !ok || buf.len() < 4 {
             continue;
         }
         let n = u32::from_ne_bytes(buf[0..4].try_into().unwrap()) as usize;
         if af == AF_INET as u32 {
             let base = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+            let row_sz = size_of::<MIB_TCPROW_OWNER_PID>();
+            let Some(end) = n.checked_mul(row_sz).and_then(|bytes| base.checked_add(bytes)) else {
+                continue;
+            };
+            if end > buf.len() {
+                continue;
+            }
             for i in 0..n {
-                let off = base + i * size_of::<MIB_TCPROW_OWNER_PID>();
+                let off = base + i * row_sz;
                 let row: MIB_TCPROW_OWNER_PID =
                     unsafe { std::ptr::read_unaligned(buf.as_ptr().add(off) as *const _) };
                 ports.entry(u16::from_be(row.dwLocalPort as u16)).or_insert(row.dwOwningPid);
             }
         } else {
             let base = std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
+            let row_sz = size_of::<MIB_TCP6ROW_OWNER_PID>();
+            let Some(end) = n.checked_mul(row_sz).and_then(|bytes| base.checked_add(bytes)) else {
+                continue;
+            };
+            if end > buf.len() {
+                continue;
+            }
             for i in 0..n {
-                let off = base + i * size_of::<MIB_TCP6ROW_OWNER_PID>();
+                let off = base + i * row_sz;
                 let row: MIB_TCP6ROW_OWNER_PID =
                     unsafe { std::ptr::read_unaligned(buf.as_ptr().add(off) as *const _) };
                 ports.entry(u16::from_be(row.dwLocalPort as u16)).or_insert(row.dwOwningPid);
@@ -411,33 +439,12 @@ pub fn top_windows() -> Vec<WinInfo> {
     v
 }
 
-pub fn child_windows(parent: usize) -> Vec<WinInfo> {
-    let mut v: Vec<WinInfo> = Vec::new();
-    unsafe { EnumChildWindows(parent as HWND, Some(collect_window), &mut v as *mut _ as LPARAM) };
-    v
-}
-
-const CONSOLE_CLASSES: [&str; 2] = ["ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS"];
-
-/// 桌面上当前可见的控制台窗口（检查起子进程时有没有黑窗闪一下）。
-pub fn visible_console_windows() -> HashSet<usize> {
-    top_windows()
-        .into_iter()
-        .filter(|w| w.visible && CONSOLE_CLASSES.contains(&w.class.as_str()))
-        .map(|w| w.hwnd)
-        .collect()
-}
-
 /// 本进程的 GPUI 主窗口（类名 Zed::Window）。
 pub fn own_main_window() -> Option<WinInfo> {
     let pid = unsafe { GetCurrentProcessId() };
     top_windows()
         .into_iter()
         .find(|w| w.pid == pid && w.visible && w.class == "Zed::Window")
-}
-
-pub fn main_window_minimized() -> bool {
-    own_main_window().is_some_and(|w| unsafe { IsIconic(w.hwnd as HWND) } != 0)
 }
 
 /// 自检测帧率前用：主窗口被最小化了就不抢焦点地还原。返回是否做了还原。
@@ -451,37 +458,47 @@ pub fn restore_main_window_no_activate() -> bool {
     }
 }
 
-/// 当前前台窗口的进程号和类名（不取标题，避免把用户别的窗口内容写进日志）。
-pub fn foreground_window() -> (u32, String) {
-    let h = unsafe { GetForegroundWindow() };
-    if h.is_null() {
-        return (0, String::new());
+/// 无控制台（windows_subsystem = "windows"）下的友好错误弹窗。
+pub fn show_error_box(title: &str, text: &str) {
+    let w_title = to_wide(title);
+    let w_text = to_wide(text);
+    unsafe {
+        MessageBoxW(null_mut(), w_text.as_ptr(), w_title.as_ptr(), MB_OK | MB_ICONERROR);
     }
-    let info = win_info(h);
-    (info.pid, info.class)
 }
 
-fn window_rect(hwnd: usize) -> RECT {
-    let mut r: RECT = unsafe { std::mem::zeroed() };
-    unsafe { GetWindowRect(hwnd as HWND, &mut r) };
-    r
-}
-
-fn ctrl_chain(hwnd: usize) -> String {
-    let mut parts = Vec::new();
-    let mut h = hwnd as HWND;
-    for _ in 0..4 {
-        if h.is_null() {
-            break;
+struct ScreenDc(HDC);
+impl Drop for ScreenDc {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { ReleaseDC(null_mut(), self.0) };
         }
-        let info = win_info(h);
-        parts.push(format!("{}#{:#x}", info.class, unsafe { GetDlgCtrlID(h) }));
-        h = unsafe { GetParent(h) };
     }
-    parts.join(" ← ")
 }
 
-unsafe fn read_bits(dc: HDC, bmp: HBITMAP, w: i32, h: i32) -> Vec<u8> {
+struct MemDc(HDC);
+impl Drop for MemDc {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { DeleteDC(self.0) };
+        }
+    }
+}
+
+struct BitmapGuard(HBITMAP);
+impl Drop for BitmapGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { DeleteObject(self.0 as *mut c_void) };
+        }
+    }
+}
+
+unsafe fn read_bits(dc: HDC, bmp: HBITMAP, w: i32, h: i32) -> anyhow::Result<Vec<u8>> {
+    let len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .context("截图尺寸溢出")?;
     let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
     info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
     info.bmiHeader.biWidth = w;
@@ -489,11 +506,14 @@ unsafe fn read_bits(dc: HDC, bmp: HBITMAP, w: i32, h: i32) -> Vec<u8> {
     info.bmiHeader.biPlanes = 1;
     info.bmiHeader.biBitCount = 32;
     info.bmiHeader.biCompression = BI_RGB;
-    let mut buf = vec![0u8; (w * h * 4) as usize];
-    unsafe {
+    let mut buf = vec![0u8; len];
+    let lines = unsafe {
         GetDIBits(dc, bmp, 0, h as u32, buf.as_mut_ptr() as *mut c_void, &mut info, DIB_RGB_COLORS)
     };
-    buf
+    if lines == 0 {
+        bail!("GetDIBits 失败：{}", unsafe { GetLastError() });
+    }
+    Ok(buf)
 }
 
 /// 窗口截图存 PNG：先 PrintWindow(PW_RENDERFULLCONTENT)（被遮挡也能截），几乎全黑再退回屏幕拷贝。
@@ -505,25 +525,49 @@ pub fn capture_window_png(hwnd: usize, path: &Path) -> anyhow::Result<(u32, u32,
             bail!("GetWindowRect 失败：{}", GetLastError());
         }
         let (w, h) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
-        let screen = GetDC(null_mut());
-        let mem = CreateCompatibleDC(screen);
-        let bmp = CreateCompatibleBitmap(screen, w, h);
-        let old = SelectObject(mem, bmp);
-        let ok = PrintWindow(hwnd, mem, PW_RENDERFULLCONTENT);
-        SelectObject(mem, old);
-        let mut pixels = read_bits(mem, bmp, w, h);
+        let raw_screen = GetDC(null_mut());
+        if raw_screen.is_null() {
+            bail!("GetDC 失败：{}", GetLastError());
+        }
+        let screen = ScreenDc(raw_screen);
+
+        let raw_mem = CreateCompatibleDC(screen.0);
+        if raw_mem.is_null() {
+            bail!("CreateCompatibleDC 失败：{}", GetLastError());
+        }
+        let mem = MemDc(raw_mem);
+
+        let raw_bmp = CreateCompatibleBitmap(screen.0, w, h);
+        if raw_bmp.is_null() {
+            bail!("CreateCompatibleBitmap 失败：{}", GetLastError());
+        }
+        let bmp = BitmapGuard(raw_bmp);
+
+        let old = SelectObject(mem.0, bmp.0);
+        if old.is_null() || old as isize == -1 {
+            bail!("SelectObject 失败：{}", GetLastError());
+        }
+        let ok = PrintWindow(hwnd, mem.0, PW_RENDERFULLCONTENT);
+        SelectObject(mem.0, old);
+        let mut pixels = read_bits(mem.0, bmp.0, w, h)?;
         let mut method = "PrintWindow";
         let dark = pixels.chunks_exact(4).filter(|p| p[0] as u32 + p[1] as u32 + p[2] as u32 <= 12).count();
         if ok == 0 || dark * 100 > (w * h) as usize * 97 {
-            let old = SelectObject(mem, bmp);
-            BitBlt(mem, 0, 0, w, h, screen, r.left, r.top, SRCCOPY);
-            SelectObject(mem, old);
-            pixels = read_bits(mem, bmp, w, h);
+            let old2 = SelectObject(mem.0, bmp.0);
+            if old2.is_null() || old2 as isize == -1 {
+                bail!("SelectObject（屏幕拷贝）失败：{}", GetLastError());
+            }
+            let copied = BitBlt(mem.0, 0, 0, w, h, screen.0, r.left, r.top, SRCCOPY);
+            SelectObject(mem.0, old2);
+            if copied == 0 {
+                bail!("BitBlt 失败：{}", GetLastError());
+            }
+            pixels = read_bits(mem.0, bmp.0, w, h)?;
             method = "屏幕拷贝";
         }
-        DeleteObject(bmp);
-        DeleteDC(mem);
-        ReleaseDC(null_mut(), screen);
+        drop(bmp);
+        drop(mem);
+        drop(screen);
         for px in pixels.chunks_exact_mut(4) {
             px.swap(0, 2);
             px[3] = 255;
@@ -556,79 +600,13 @@ pub fn capture_window_png(hwnd: usize, path: &Path) -> anyhow::Result<(u32, u32,
     }
 }
 
-/// 自检用：等本进程弹出的系统目录对话框（类名 #32770），截图后把路径填进「文件夹」框并按确定。
-/// 选择对话框本身是系统的 IFileOpenDialog，GPUI 通过 `cx.prompt_for_paths` 调起。
-pub fn automate_folder_dialog(target: &str, shot: Option<&Path>, timeout: Duration) -> anyhow::Result<String> {
-    let pid = unsafe { GetCurrentProcessId() };
-    let deadline = Instant::now() + timeout;
-    let dlg = loop {
-        if let Some(w) = top_windows()
-            .into_iter()
-            .find(|w| w.pid == pid && w.visible && w.class == "#32770")
-        {
-            break w;
-        }
-        if Instant::now() > deadline {
-            bail!("{} 秒内没等到目录对话框", timeout.as_secs());
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    };
-    std::thread::sleep(Duration::from_millis(800));
-    let mut log = format!("对话框标题「{}」", dlg.title);
-    if let Some(p) = shot {
-        match capture_window_png(dlg.hwnd, p) {
-            Ok((w, h, m)) => log += &format!("，截图 {w}x{h}（{m}）"),
-            Err(e) => log += &format!("，截图失败：{e}"),
-        }
-    }
-    let children = child_windows(dlg.hwnd);
-    // 地址栏里也可能有 Edit；「文件夹:」输入框是对话框底部那个，取位置最靠下的可见 Edit
-    let Some(edit) = children
-        .iter()
-        .filter(|c| c.class == "Edit" && c.visible)
-        .max_by_key(|c| window_rect(c.hwnd).top)
-    else {
-        let tree: Vec<String> = children
-            .iter()
-            .filter(|c| c.visible)
-            .map(|c| format!("{}#{:#x}", c.class, unsafe { GetDlgCtrlID(c.hwnd as HWND) }))
-            .collect();
-        unsafe { PostMessageW(dlg.hwnd as HWND, WM_COMMAND, IDCANCEL as usize, 0) };
-        bail!("{log}；找不到「文件夹」输入框（已按取消），可见子窗口：{}", tree.join(", "));
-    };
-    log += &format!("，输入框 {}", ctrl_chain(edit.hwnd));
-    let wide = to_wide(target);
-    unsafe {
-        SendMessageW(edit.hwnd as HWND, WM_SETTEXT, 0, wide.as_ptr() as LPARAM);
-        PostMessageW(dlg.hwnd as HWND, WM_COMMAND, IDOK as usize, 0);
-    }
-    for round in 0..3 {
-        for _ in 0..20 {
-            std::thread::sleep(Duration::from_millis(150));
-            if unsafe { IsWindow(dlg.hwnd as HWND) } == 0 {
-                return Ok(log + &format!("，按了 {} 次确定后关闭", round + 1));
-            }
-        }
-        unsafe { PostMessageW(dlg.hwnd as HWND, WM_COMMAND, IDOK as usize, 0) };
-    }
-    unsafe { PostMessageW(dlg.hwnd as HWND, WM_COMMAND, IDCANCEL as usize, 0) };
-    bail!("{log}，按确定后对话框仍未关闭（已按取消）")
-}
-
-pub fn oem_code_page() -> u32 {
-    unsafe { GetOEMCP() }
-}
-
 /// 按系统 OEM 代码页（中文系统默认 936；开了「UTF-8 全球语言支持」则是 65001）解码子进程输出。
 pub fn decode_oem(bytes: &[u8]) -> String {
-    decode_cp(bytes, unsafe { GetOEMCP() })
-}
-
-pub fn decode_cp(bytes: &[u8], cp: u32) -> String {
     if bytes.is_empty() {
         return String::new();
     }
     unsafe {
+        let cp = GetOEMCP();
         let n = MultiByteToWideChar(cp, 0, bytes.as_ptr(), bytes.len() as i32, null_mut(), 0);
         if n <= 0 {
             return String::from_utf8_lossy(bytes).into_owned();

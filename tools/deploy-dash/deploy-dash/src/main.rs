@@ -8,19 +8,20 @@
 //! deploy-dash.exe --dark                                  深色打开
 //! deploy-dash.exe --selftest --work-dir <目录> --shots-dir <目录>   自动走一遍并截图，写报告后退出（真实模式下走 APS 那套）
 //! deploy-dash.exe --serve --port <端口>                   无窗口跑模拟后端（从 deploy-ui 沿用）
-//! deploy-dash.exe --agent --root <根> [--listen 127.0.0.1:8600] [--mock]   无窗口跑 stack 代理（本机模式下面板会自动拉起它）
+//! deploy-dash.exe --agent --root <根> [--listen 127.0.0.1:8600] [--mock] [--no-auth] [--takeover <PID>]   无窗口跑 stack 代理
 //! deploy-dash.exe --agent show-token|rotate-token --root <根>
+//! deploy-dash.exe --agent upgrade-key --root <根> [--rotate|--disable|--id]
 //! deploy-dash.exe --agent open-firewall [--remote-ip <网段>]|install-autostart --root <根> [--apply]   安装类缺省只打印，--apply 才执行
 //! deploy-dash.exe --agent uninstall-autostart [--apply]
 //! deploy-dash.exe --direct                                 不经代理、面板直接管 stack（逃生口，第二版删）
-//! deploy-dash.exe upgrade --source <目录> (--all | --servers <名字>) [--canary] [--yes] [--json]   自动升级（命令行）
+//! deploy-dash.exe upgrade --source <目录> (--all | --servers <名字>) [--canary] [--yes] [--json] [--watch]   自动升级（命令行）
+//! deploy-dash.exe --self-test [--agent --root <根>]       快速健康校验并退出（供自更新试跑）
 //! deploy-dash.exe --version
 #![windows_subsystem = "windows"]
 
 #[cfg(feature = "remote")] mod agent_adapter;
 mod app;
 mod backend;
-mod child;
 mod client_store;
 mod data;
 mod events;
@@ -36,9 +37,11 @@ mod ui_layer;
 mod winsys;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+#[cfg(feature = "remote")]
+use std::time::Instant;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
@@ -46,7 +49,7 @@ use tracing_subscriber::Layer as _;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt as _;
 
-use crate::app::{AppOptions, DashApp, WINDOW_TITLE, WINDOW_TITLE_REAL};
+use crate::app::{AppAgentHandle, AppOptions, DashApp, WINDOW_TITLE, WINDOW_TITLE_REAL};
 use crate::data::mock::{MockDriver, MockOptions};
 use crate::data::stack::{StackCliDriver, StackOptions};
 use crate::data::{Fault, Fixture, StackDriver};
@@ -54,13 +57,31 @@ use crate::data::{Fault, Fixture, StackDriver};
 use crate::data::remote::{AgentClient, AgentClientOptions, Token};
 
 const INSTANCE_MUTEX: &str = "Local\\AiosDeployDashSpike";
-const INSTANCE_MUTEX_REAL: &str = "Local\\AiosDeployDashReal";
+#[cfg(feature = "remote")]
+const TAKEOVER_WAIT_SECS: u64 = 15;
+
+const USAGE: &str = "用法：
+  deploy-dash.exe [--real --stack-root <目录> | --mock] [--scenario healthy|incident|stopped] [--dark] [--direct]
+  deploy-dash.exe --selftest [--selftest-via-agent | --selftest-fleet] [--work-dir <目录>] [--shots-dir <目录>]
+  deploy-dash.exe --serve --port <端口> [--log-dir <目录>] [--exit-on-stdin-eof]
+  deploy-dash.exe --agent --root <根> [--listen 127.0.0.1:8600] [--mock] [--no-auth] [--takeover <旧PID>]
+  deploy-dash.exe --agent show-token|rotate-token --root <根>
+  deploy-dash.exe --agent upgrade-key --root <根> [--rotate|--disable|--id]
+  deploy-dash.exe --agent open-firewall|install-autostart|uninstall-autostart [--root <根>] [--remote-ip <网段>] [--apply|--dry-run]
+  deploy-dash.exe upgrade --source <目录> (--all | --servers <名字,名字>) [--canary] [--yes] [--json] [--watch]
+  deploy-dash.exe --self-test [--agent --root <根>]
+  deploy-dash.exe --version";
 
 #[derive(Default, Debug)]
+#[cfg_attr(not(feature = "remote"), allow(dead_code))]
 struct Args {
     serve: bool,
     version: bool,
+    help: bool,
+    self_test: bool,
     selftest: bool,
+    selftest_via_agent: bool,
+    selftest_fleet: bool,
     exit_on_stdin_eof: bool,
     no_single_instance: bool,
     dark: bool,
@@ -79,6 +100,11 @@ struct Args {
     agent_cmd: Option<String>,
     root: Option<PathBuf>,
     listen: Option<String>,
+    no_auth: bool,
+    takeover: Option<u32>,
+    key_rotate: bool,
+    key_disable: bool,
+    key_id_only: bool,
     dry_run: bool,
     /// 安装类子命令真执行（缺省只打印）。
     apply: bool,
@@ -98,40 +124,84 @@ fn real_config_root(exe_dir: &Path) -> Option<PathBuf> {
     })
 }
 
-fn parse_args() -> Args {
+fn parse_args_from(raw: &[String]) -> Result<Args, String> {
     let mut a = Args::default();
-    let mut it = std::env::args().skip(1);
+    let mut it = raw.iter();
+    let next_val = |flag: &str, it: &mut std::slice::Iter<'_, String>| -> Result<String, String> {
+        it.next().cloned().ok_or_else(|| format!("{flag} 后面缺少参数值"))
+    };
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--serve" => a.serve = true,
-            "--version" => a.version = true,
+            "--version" | "-V" => a.version = true,
+            "-h" | "--help" => a.help = true,
+            "--self-test" => a.self_test = true,
             "--selftest" => a.selftest = true,
+            "--selftest-via-agent" => a.selftest_via_agent = true,
+            "--selftest-fleet" => a.selftest_fleet = true,
             "--exit-on-stdin-eof" => a.exit_on_stdin_eof = true,
             "--no-single-instance" => a.no_single_instance = true,
             "--dark" => a.dark = true,
             "--real" => a.real = true,
             "--mock" => a.mock = true,
-            "--port" => a.port = it.next().and_then(|v| v.parse().ok()),
-            "--log-dir" => a.log_dir = it.next().map(PathBuf::from),
-            "--work-dir" => a.work_dir = it.next().map(PathBuf::from),
-            "--shots-dir" => a.shots_dir = it.next().map(PathBuf::from),
-            "--stack-root" => a.stack_root = it.next().map(PathBuf::from),
-            "--scenario" => a.scenario = it.next(),
-            "--exit-after" => a.exit_after = it.next().and_then(|v| v.parse().ok()),
+            "--port" => {
+                let v = next_val("--port", &mut it)?;
+                let p: u16 = v.parse().map_err(|_| format!("--port 要是 1–65535 的整数，收到 {v:?}"))?;
+                a.port = Some(p);
+            }
+            "--log-dir" => a.log_dir = Some(PathBuf::from(next_val("--log-dir", &mut it)?)),
+            "--work-dir" => a.work_dir = Some(PathBuf::from(next_val("--work-dir", &mut it)?)),
+            "--shots-dir" => a.shots_dir = Some(PathBuf::from(next_val("--shots-dir", &mut it)?)),
+            "--stack-root" => a.stack_root = Some(PathBuf::from(next_val("--stack-root", &mut it)?)),
+            "--scenario" => a.scenario = Some(next_val("--scenario", &mut it)?),
+            "--exit-after" => {
+                let v = next_val("--exit-after", &mut it)?;
+                let secs: u64 = v.parse().map_err(|_| format!("--exit-after 要是非负整数，收到 {v:?}"))?;
+                a.exit_after = Some(secs);
+            }
             "--agent" => a.agent = true,
-            "--root" => a.root = it.next().map(PathBuf::from),
-            "--listen" => a.listen = it.next(),
+            "--root" => a.root = Some(PathBuf::from(next_val("--root", &mut it)?)),
+            "--listen" => a.listen = Some(next_val("--listen", &mut it)?),
+            "--no-auth" => a.no_auth = true,
+            "--takeover" => {
+                let v = next_val("--takeover", &mut it)?;
+                let pid: u32 = v.parse().map_err(|_| format!("--takeover 后面要是正整数 PID，收到 {v:?}"))?;
+                if pid == 0 {
+                    return Err("--takeover 的 PID 不能为 0".into());
+                }
+                a.takeover = Some(pid);
+            }
+            "--rotate" => a.key_rotate = true,
+            "--disable" => a.key_disable = true,
+            "--id" => a.key_id_only = true,
             "--dry-run" => a.dry_run = true,
             "--apply" => a.apply = true,
-            "--remote-ip" => a.remote_ip = Some(it.next().unwrap_or_default()),
+            "--remote-ip" => a.remote_ip = Some(next_val("--remote-ip", &mut it)?),
             "--direct" => a.direct = true,
-            "show-token" | "rotate-token" | "open-firewall" | "install-autostart" | "uninstall-autostart" if a.agent_cmd.is_none() => {
-                a.agent_cmd = Some(arg.clone())
+            "show-token" | "rotate-token" | "open-firewall" | "install-autostart" | "uninstall-autostart" | "upgrade-key" if a.agent_cmd.is_none() => {
+                a.agent_cmd = Some(arg.clone());
             }
-            _ => {}
+            other => return Err(format!("不认识的参数：{other}")),
         }
     }
-    a
+    if let Some(sub) = &a.agent_cmd
+        && !a.agent
+    {
+        return Err(format!("子命令 {sub} 必须配合 --agent 使用"));
+    }
+    if (a.key_rotate || a.key_disable || a.key_id_only) && a.agent_cmd.as_deref() != Some("upgrade-key") {
+        return Err("--rotate、--disable、--id 只给 --agent upgrade-key 使用".into());
+    }
+    if a.takeover.is_some() && (!a.agent || a.agent_cmd.is_some()) {
+        return Err("--takeover 只给 --agent 守护进程模式使用".into());
+    }
+    if a.no_auth && !a.agent {
+        return Err("--no-auth 只给 --agent 使用".into());
+    }
+    if a.real && a.mock {
+        return Err("--real 和 --mock 不能同时使用".into());
+    }
+    Ok(a)
 }
 
 /// 缺省放在 exe 旁边的 logs；装在只读目录时退回 %LOCALAPPDATA%（deploy-ui 的做法）。
@@ -149,16 +219,47 @@ fn open_log(dir: &Path, name: &str) -> std::io::Result<std::fs::File> {
     std::fs::OpenOptions::new().create(true).append(true).open(dir.join(name))
 }
 
+fn open_log_with_fallback(primary: &Path, name: &str) -> Option<(std::fs::File, PathBuf)> {
+    if let Ok(f) = open_log(primary, name) {
+        return Some((f, primary.join(name)));
+    }
+    let local = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("AiosDeployDashSpike")
+        .join("logs");
+    if let Ok(f) = open_log(&local, name) {
+        return Some((f, local.join(name)));
+    }
+    let tmp = std::env::temp_dir().join("AiosDeployDashSpike").join("logs");
+    open_log(&tmp, name).ok().map(|f| (f, tmp.join(name)))
+}
+
 /// 离线包目录的规范写法（去掉 `\\?\`）。面板、代理、`--direct` 的互斥量都用它，同一个根才对得上同一个名字。
 fn canonical_root(root: &Path) -> PathBuf {
     std::fs::canonicalize(root).map(|p| PathBuf::from(p.display().to_string().trim_start_matches(r"\\?\"))).unwrap_or_else(|_| root.to_path_buf())
 }
 
+/// 按规范化 `stack_root` 区分的桌面面板单实例互斥量名称，不同安装根可各自开一个面板。
+fn gui_mutex_name(stack_root: Option<&Path>) -> String {
+    match stack_root {
+        Some(root) => {
+            let canon = canonical_root(root);
+            let text = canon.display().to_string().replace('/', "\\").trim_start_matches(r"\\?\").to_lowercase();
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in text.as_bytes() {
+                h ^= u64::from(*b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            format!("Local\\AiosDeployDashReal-{h:016x}")
+        }
+        None => INSTANCE_MUTEX.to_string(),
+    }
+}
+
 /// 真实模式（R5）：缺省经本机代理（没在跑就隐藏拉起，关面板时它留着）；`--direct` 时照旧直接管 stack（计划待定 1 的逃生口）。
-/// 代理拉不起来时不自动回落：弹提示写清原因，驱动仍是 `AgentClient`（顶栏走「拿不到状态」横幅），修好后点横幅上的「重新拉起代理」，不用重开面板。
-/// 经代理时连同本机那台的 `AgentHandle` 一起交给面板（服务器列表、横幅、「重新拉起代理」要用）。
 #[cfg_attr(not(feature = "remote"), allow(unused_variables))]
-fn local_driver(root: &Path, args: &Args, work_dir: &Path, tx: &async_channel::Sender<events::UiEvent>) -> (Box<dyn StackDriver>, Option<data::remote::AgentHandle>) {
+fn local_driver(root: &Path, args: &Args, work_dir: &Path, tx: &async_channel::Sender<events::UiEvent>) -> (Box<dyn StackDriver>, Option<AppAgentHandle>) {
     #[cfg(feature = "remote")]
     if !args.direct {
         let mut opts = match data::remote::ensure_local_agent(root) {
@@ -184,6 +285,89 @@ fn local_driver(root: &Path, args: &Args, work_dir: &Path, tx: &async_channel::S
     }
     tracing::info!(target: "app", "启动：PID {}，参数 {:?}，真实模式（直接管 stack），离线包目录 {}", std::process::id(), args, root.display());
     (Box::new(StackCliDriver::new(StackOptions { root: root.to_path_buf(), jobs_dir: work_dir.join("jobs") })), None)
+}
+
+#[cfg(feature = "remote")]
+fn cleanup_old_exe() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(name) = exe.file_name().and_then(|n| n.to_str())
+    {
+        let old = exe.with_file_name(format!("{name}.old"));
+        if old.exists() {
+            let _ = std::fs::remove_file(&old);
+        }
+    }
+}
+
+#[cfg(feature = "remote")]
+fn upgrade_key_command(root: &Path, rotate: bool, disable: bool, id_only: bool) -> i32 {
+    use deploy_agent::upgrade_key;
+    if [rotate, disable, id_only].iter().filter(|b| **b).count() > 1 {
+        eprintln!("--rotate、--disable、--id 只能给一个");
+        return 1;
+    }
+    if disable {
+        return match upgrade_key::disable(root) {
+            Ok(true) => {
+                println!("已删掉升级密钥：这台不再接受升级（交清单、下升级任务都会回 403 upgrade_disabled）");
+                0
+            }
+            Ok(false) => {
+                println!("本来就没开升级（没有 {}）", upgrade_key::key_path(root).display());
+                0
+            }
+            Err(e) => {
+                eprintln!("删不掉 {}：{e}", upgrade_key::key_path(root).display());
+                1
+            }
+        };
+    }
+    let existing = match upgrade_key::read_key(root) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("{e:#}");
+            return 1;
+        }
+    };
+    if id_only {
+        return match existing {
+            Some(k) => {
+                println!("{}", k.key_id());
+                0
+            }
+            None => {
+                println!("（没开升级：没有 {}）", upgrade_key::key_path(root).display());
+                1
+            }
+        };
+    }
+    if existing.is_some() && !rotate {
+        eprintln!("这台已经有一把升级密钥了（指纹 {}）。要换一把加 --rotate（旧的立刻作废），只看指纹加 --id", existing.as_ref().map(|k| k.key_id()).unwrap_or_default());
+        return 1;
+    }
+    let key = match upgrade_key::UpgradeKey::generate() {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("{e:#}");
+            return 1;
+        }
+    };
+    match upgrade_key::write_key(root, &key, true) {
+        Ok(acl) => {
+            println!(
+                "{}升级密钥（{}）：\n{}\n\n指纹 {}；面板里把这一把填进去（令牌另外填）。密钥只显示这一次，别外传。\n不用重启代理：它每次验签都重新看文件。",
+                if rotate { "已换新" } else { "已生成" },
+                acl,
+                key.to_hex(),
+                key.key_id()
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("{e:#}");
+            1
+        }
+    }
 }
 
 /// `--agent` 身份：无窗口的 stack 代理（REMOTE-ACCESS-DESIGN 3.2、R1 / R5）。退出码：0 正常；1 出错；2 这个根上已经有一个代理。
@@ -224,11 +408,6 @@ fn agent_main(args: &Args, exe_dir: &Path) -> i32 {
         return install::uninstall_autostart(apply);
     }
 
-    let Some(root) = args.root.clone().or_else(|| real_config_root(exe_dir)) else {
-        eprintln!("--agent 要给 --root <离线包解开的目录>（或者 exe 旁边有 deploy-dash.real.toml）");
-        return 1;
-    };
-    let root = canonical_root(&root);
     let listen = match args.listen.as_deref().map(str::parse::<std::net::SocketAddr>).transpose() {
         Ok(l) => l,
         Err(_) => {
@@ -236,13 +415,43 @@ fn agent_main(args: &Args, exe_dir: &Path) -> i32 {
             return 1;
         }
     };
-    let cfg = match deploy_agent::AgentConfig::load(&root, listen) {
+
+    if args.self_test {
+        if let Some(r) = args.root.clone().or_else(|| real_config_root(exe_dir)) {
+            let root = canonical_root(&r);
+            match deploy_agent::AgentConfig::load(&root, listen) {
+                Ok(cfg) => {
+                    let protect = deploy_agent::config::stack_protect_ports(&cfg.stack_toml_path());
+                    if let Err(e) = cfg.check_listen(&protect) {
+                        eprintln!("自检未通过：{e:#}");
+                        return 1;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("自检读不了配置：{e:#}");
+                    return 1;
+                }
+            }
+        }
+        println!("ok deploy-dash --agent {}", env!("CARGO_PKG_VERSION"));
+        return 0;
+    }
+
+    let Some(root) = args.root.clone().or_else(|| real_config_root(exe_dir)) else {
+        eprintln!("--agent 要给 --root <离线包解开的目录>（或者 exe 旁边有 deploy-dash.real.toml）");
+        return 1;
+    };
+    let root = canonical_root(&root);
+    let mut cfg = match deploy_agent::AgentConfig::load(&root, listen) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("读不了代理配置：{e:#}");
             return 1;
         }
     };
+    if args.no_auth {
+        cfg.no_auth = true;
+    }
     let program = std::env::current_exe().unwrap_or_else(|_| exe_dir.join("deploy-dash.exe"));
     match args.agent_cmd.as_deref() {
         Some("show-token") => {
@@ -269,6 +478,7 @@ fn agent_main(args: &Args, exe_dir: &Path) -> i32 {
                 }
             };
         }
+        Some("upgrade-key") => return upgrade_key_command(&root, args.key_rotate, args.key_disable, args.key_id_only),
         Some("open-firewall") => return install::open_firewall(cfg.listen.port(), &program, &remote, apply),
         Some("install-autostart") => return install::install_autostart(&cfg, &program, listen.is_some(), apply),
         Some(other) => {
@@ -277,6 +487,8 @@ fn agent_main(args: &Args, exe_dir: &Path) -> i32 {
         }
         None => {}
     }
+
+    cleanup_old_exe();
 
     let driver: Box<dyn StackDriver> = if args.mock {
         let start = match args.scenario.as_deref() {
@@ -291,7 +503,6 @@ fn agent_main(args: &Args, exe_dir: &Path) -> i32 {
     };
     let adapter = agent_adapter::AgentAdapter::new(driver);
     // 进程自己的 tracing（Worker 的说明、出错）：写 <根>\logs\gui\agent-worker.log，并经 UiLayer 进代理的 agent 日志来源。
-    // 不写 agent.log：那是代理服务层自己按行追加、满了改名的文件（write_agent_log 保持缺省 true），两个写者会打架。
     if let Ok(file) = open_log(&cfg.log_dir(), "agent-worker.log") {
         let subscriber = tracing_subscriber::registry()
             .with(tracing_subscriber::fmt::layer().with_writer(Mutex::new(file)).with_ansi(false).with_filter(LevelFilter::INFO))
@@ -303,6 +514,49 @@ fn agent_main(args: &Args, exe_dir: &Path) -> i32 {
     if let Some(e) = ctrl_c_kept {
         tracing::warn!(target: "app", "恢复 Ctrl+C 的缺省处理没成（{e}）：stack 停数据库时它可能收不到 Ctrl+C，会等满 30 秒再被直接结束");
     }
+
+    let _takeover_guard = if let Some(old_pid) = args.takeover {
+        let protect = deploy_agent::config::stack_protect_ports(&cfg.stack_toml_path());
+        if let Err(e) = cfg.check_listen(&protect) {
+            eprintln!("{e:#}");
+            return 1;
+        }
+        tracing::info!(target: "app", "接管模式（--takeover {old_pid}）：等待旧代理释放互斥量与端口 {}…", cfg.listen);
+        let deadline = Instant::now() + Duration::from_secs(TAKEOVER_WAIT_SECS);
+        let mutex_name = deploy_agent::sys::instance_mutex_name(&cfg.root);
+        let guard = loop {
+            match deploy_agent::sys::acquire_single_instance(&mutex_name) {
+                Ok(Some(g)) => break g,
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+                Ok(None) => {
+                    eprintln!("接管超时：旧代理（PID {old_pid}）在 {TAKEOVER_WAIT_SECS} 秒内未释放单实例互斥量");
+                    return 2;
+                }
+                Err(e) => {
+                    eprintln!("拿单实例互斥量失败：{e}");
+                    return 1;
+                }
+            }
+        };
+        loop {
+            match std::net::TcpListener::bind(cfg.listen) {
+                Ok(probe) => {
+                    drop(probe);
+                    break;
+                }
+                Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+                Err(e) => {
+                    eprintln!("接管超时：旧代理（PID {old_pid}）在 {TAKEOVER_WAIT_SECS} 秒内未释放端口 {}：{e}", cfg.listen);
+                    return 1;
+                }
+            }
+        }
+        cfg.single_instance = false;
+        Some(guard)
+    } else {
+        None
+    };
+
     match deploy_agent::run_agent(cfg, Box::new(adapter)) {
         Ok(()) => 0,
         Err(e) if e.downcast_ref::<deploy_agent::AlreadyRunning>().is_some() => {
@@ -318,20 +572,42 @@ fn agent_main(args: &Args, exe_dir: &Path) -> i32 {
 }
 
 fn main() {
-    // 命令行子命令先分派（不开窗口、不挂控制台）：`upgrade …`
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    #[cfg(feature = "remote")]
     if argv.first().map(String::as_str) == Some("upgrade") {
         winsys::attach_parent_console();
-        let code = upgrade_cli::run(&argv[1..]);
-        std::process::exit(code);
+        #[cfg(feature = "remote")]
+        {
+            let code = upgrade_cli::run(&argv[1..]);
+            std::process::exit(code);
+        }
+        #[cfg(not(feature = "remote"))]
+        {
+            eprintln!("这个 deploy-dash 编译时没带 remote 特性，没有 upgrade 子命令");
+            std::process::exit(1);
+        }
     }
 
-    let args = parse_args();
-    let console = if args.serve || args.version || args.agent { winsys::attach_parent_console() } else { "界面模式，不挂控制台" };
+    let args = match parse_args_from(&argv) {
+        Ok(a) => a,
+        Err(msg) => {
+            winsys::attach_parent_console();
+            eprintln!("{msg}\n\n{USAGE}");
+            std::process::exit(1);
+        }
+    };
+    let console = if args.serve || args.version || args.help || args.agent || args.self_test {
+        winsys::attach_parent_console()
+    } else {
+        "界面模式，不挂控制台"
+    };
     let exe = std::env::current_exe().unwrap_or_default();
     let exe_dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
     let log_dir = args.log_dir.clone().unwrap_or_else(|| default_log_dir(&exe_dir));
+
+    if args.help {
+        println!("{USAGE}");
+        return;
+    }
 
     if args.version {
         println!("deploy-dash {}（gpui-kit main b003decb / gpui-pre 0.3.12）", env!("CARGO_PKG_VERSION"));
@@ -351,13 +627,25 @@ fn main() {
         std::process::exit(1);
     }
 
+    if args.self_test {
+        println!("ok deploy-dash {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
     if args.serve {
         let port = args.port.unwrap_or(5390);
-        let file = open_log(&log_dir, &format!("serve-{port}.log")).expect("打开日志文件");
-        let subscriber = tracing_subscriber::registry()
-            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stdout).with_ansi(false).with_filter(LevelFilter::INFO))
-            .with(tracing_subscriber::fmt::layer().with_writer(Mutex::new(file)).with_ansi(false).with_filter(LevelFilter::INFO));
-        tracing::subscriber::set_global_default(subscriber).ok();
+        let file_opt = open_log_with_fallback(&log_dir, &format!("serve-{port}.log"));
+        if let Some((file, _)) = file_opt {
+            let subscriber = tracing_subscriber::registry()
+                .with(tracing_subscriber::fmt::layer().with_writer(std::io::stdout).with_ansi(false).with_filter(LevelFilter::INFO))
+                .with(tracing_subscriber::fmt::layer().with_writer(Mutex::new(file)).with_ansi(false).with_filter(LevelFilter::INFO));
+            tracing::subscriber::set_global_default(subscriber).ok();
+        } else {
+            eprintln!("警告：无法打开日志文件（{}），仅输出到标准输出", log_dir.display());
+            let subscriber = tracing_subscriber::registry()
+                .with(tracing_subscriber::fmt::layer().with_writer(std::io::stdout).with_ansi(false).with_filter(LevelFilter::INFO));
+            tracing::subscriber::set_global_default(subscriber).ok();
+        }
         let cfg = backend::BackendConfig { port, log_interval: Duration::from_millis(200), log_batch: 1, log_total: None };
         if let Err(e) = backend::run_serve_mode(cfg, args.exit_on_stdin_eof) {
             tracing::error!(target: "backend", "后端退出：{e:#}");
@@ -369,10 +657,11 @@ fn main() {
     let stack_root = if args.mock { None } else { args.stack_root.clone().or_else(|| real_config_root(&exe_dir)) };
     let real = stack_root.is_some();
     let title = if real { WINDOW_TITLE_REAL } else { WINDOW_TITLE };
+    let mutex_name = gui_mutex_name(stack_root.as_deref());
     let _instance = if args.no_single_instance {
         None
     } else {
-        match winsys::acquire_single_instance(if real { INSTANCE_MUTEX_REAL } else { INSTANCE_MUTEX }) {
+        match winsys::acquire_single_instance(&mutex_name) {
             Ok(Some(guard)) => Some(guard),
             Ok(None) => {
                 winsys::attach_parent_console();
@@ -393,11 +682,23 @@ fn main() {
 
     let (tx, rx) = async_channel::bounded(200_000);
     let dropped = Arc::new(AtomicU64::new(0));
-    let file = open_log(&log_dir, "deploy-dash.log").expect("打开日志文件");
-    let subscriber = tracing_subscriber::registry()
-        .with(tracing_subscriber::fmt::layer().with_writer(Mutex::new(file)).with_ansi(false).with_filter(LevelFilter::INFO))
-        .with(ui_layer::UiLayer::new(tx.clone(), dropped.clone()).with_filter(LevelFilter::INFO));
-    tracing::subscriber::set_global_default(subscriber).ok();
+    let log_file = open_log_with_fallback(&log_dir, "deploy-dash.log");
+    let effective_log_dir = log_file.as_ref().and_then(|(_, p)| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| log_dir.clone());
+    if let Some((file, _)) = log_file {
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_subscriber::fmt::layer().with_writer(Mutex::new(file)).with_ansi(false).with_filter(LevelFilter::INFO))
+            .with(ui_layer::UiLayer::new(tx.clone(), dropped.clone()).with_filter(LevelFilter::INFO));
+        tracing::subscriber::set_global_default(subscriber).ok();
+    } else {
+        let subscriber = tracing_subscriber::registry()
+            .with(ui_layer::UiLayer::new(tx.clone(), dropped.clone()).with_filter(LevelFilter::INFO));
+        tracing::subscriber::set_global_default(subscriber).ok();
+        let _ = tx.try_send(events::UiEvent::Notice {
+            kind: events::NoticeKind::Warning,
+            title: "日志文件未打开".into(),
+            message: format!("无法写入 {}，本次运行仅在界面日志区保留输出。", log_dir.display()),
+        });
+    }
 
     let (start, extra) = match args.scenario.as_deref() {
         Some("healthy") => (Fixture::RunningHealthy, None),
@@ -407,15 +708,16 @@ fn main() {
     };
     let work_dir = args.work_dir.clone().unwrap_or_else(|| exe_dir.clone());
     std::fs::create_dir_all(&work_dir).ok();
+    let selftest_exit = Arc::new(AtomicI32::new(0));
     let opts = AppOptions {
         shots_dir: args.shots_dir.clone().unwrap_or_else(|| work_dir.join("shots")),
         work_dir: work_dir.clone(),
-        log_dir: log_dir.clone(),
         selftest: args.selftest,
-        start,
+        selftest_exit: selftest_exit.clone(),
         initial_fault: if real { None } else { extra },
         dark: args.dark,
         real,
+        local_root: stack_root.as_deref().map(canonical_root),
         title,
     };
     // `--direct` 时占住代理的互斥量，活到面板退出；互斥量按根路径取名，所以和代理一样先规范化路径
@@ -445,6 +747,8 @@ fn main() {
     };
     let focus_window = !args.selftest;
     let exit_after = args.exit_after;
+    let exit_flag = selftest_exit.clone();
+    let log_dir_for_err = effective_log_dir;
 
     gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
@@ -455,10 +759,20 @@ fn main() {
             focus: focus_window,
             ..TitleBar::window_options()
         };
-        gpui_kit::open_window(options, cx, move |window, cx| {
+        if let Err(e) = gpui_kit::open_window(options, cx, move |window, cx| {
             cx.new(|cx| DashApp::new(opts, driver, local_handle, rx, tx, dropped, window, cx))
-        })
-        .expect("打开窗口");
+        }) {
+            let msg = format!("打不开程序窗口：{e:#}\n\n日志目录：{}", log_dir_for_err.display());
+            tracing::error!(target: "app", "{msg}");
+            winsys::attach_parent_console();
+            eprintln!("{msg}");
+            if focus_window {
+                winsys::show_error_box("AIOS 部署面板", &msg);
+            }
+            exit_flag.store(1, Ordering::Relaxed);
+            cx.quit();
+            return;
+        }
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -473,4 +787,54 @@ fn main() {
             .detach();
         }
     });
+
+    let code = selftest_exit.load(Ordering::Relaxed);
+    if code != 0 {
+        std::process::exit(code);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{Args, INSTANCE_MUTEX, gui_mutex_name, parse_args_from};
+
+    fn parse(s: &str) -> Result<Args, String> {
+        parse_args_from(&s.split_whitespace().map(str::to_string).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn parses_agent_subcommands_takeover_and_self_test() {
+        let uk = parse("--agent upgrade-key --root D:\\pkg --rotate").unwrap();
+        assert!(uk.agent && uk.key_rotate && uk.agent_cmd.as_deref() == Some("upgrade-key"));
+
+        let tk = parse("--agent --root D:\\pkg --takeover 4321 --no-auth").unwrap();
+        assert!(tk.agent && tk.no_auth && tk.takeover == Some(4321));
+
+        let st = parse("--self-test").unwrap();
+        assert!(st.self_test);
+
+        let sf = parse("--selftest --selftest-fleet --work-dir D:\\w --shots-dir D:\\s").unwrap();
+        assert!(sf.selftest && sf.selftest_fleet);
+    }
+
+    #[test]
+    fn rejects_unknown_positional_args_and_invalid_combinations() {
+        assert!(parse("--agent bogus-cmd --root D:\\pkg").unwrap_err().contains("不认识的参数"));
+        assert!(parse("--unknown-flag").unwrap_err().contains("不认识的参数"));
+        assert!(parse("--agent --takeover 0 --root D:\\pkg").unwrap_err().contains("不能为 0"));
+        assert!(parse("upgrade-key --root D:\\pkg").unwrap_err().contains("--agent"));
+        assert!(parse("--real --mock").unwrap_err().contains("不能同时"));
+    }
+
+    #[test]
+    fn real_mutex_name_varies_by_canonical_root() {
+        let a = gui_mutex_name(Some(Path::new("D:\\stack-a")));
+        let b = gui_mutex_name(Some(Path::new("d:/STACK-A")));
+        let c = gui_mutex_name(Some(Path::new("D:\\stack-b")));
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(gui_mutex_name(None), INSTANCE_MUTEX);
+    }
 }

@@ -92,6 +92,8 @@ struct AgentToml {
     redact_keywords: Option<Vec<String>>,
     audit_rotate_mb: Option<u64>,
     mock_ping_schema: Option<u32>,
+    mock_upgrade_fail: Option<String>,
+    mock_upgrade_busy_secs: Option<u32>,
     no_auth: Option<bool>,
     cors_origins: Option<Vec<String>>,
     upgrade: UpgradeToml,
@@ -213,6 +215,9 @@ impl AgentConfig {
     /// 端口能不能用：不许是 0、不许是别人的端口。
     pub fn check_listen(&self, extra_protected: &[u16]) -> anyhow::Result<()> {
         let port = self.listen.port();
+        if port == 0 {
+            anyhow::bail!("监听端口不能是 0（请指定具体端口，缺省是 {}）", proto::DEFAULT_PORT);
+        }
         if RESERVED_PORTS.contains(&port) || extra_protected.contains(&port) {
             anyhow::bail!("端口 {port} 是这台机器上别的服务的（在保护名单里），代理不能听它；换一个，缺省是 {}", proto::DEFAULT_PORT);
         }
@@ -253,6 +258,19 @@ impl AgentConfig {
     pub fn stack_toml_path(&self) -> PathBuf {
         self.root.join("stack.toml")
     }
+}
+
+/// 从 `agent.toml` 现读模拟升级测试开关（只在 mock 下有效，运行中改了下一个任务就生效）。
+pub fn read_mock_upgrade_opts(agent_toml: &Path) -> (Option<String>, u32) {
+    let Ok(text) = std::fs::read_to_string(agent_toml) else {
+        return (None, 0);
+    };
+    let Ok(t) = toml::from_str::<AgentToml>(text.trim_start_matches('\u{feff}')) else {
+        return (None, 0);
+    };
+    let fail = t.mock_upgrade_fail.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+    let busy = t.mock_upgrade_busy_secs.unwrap_or(0);
+    (fail, busy)
 }
 
 /// 读 `stack.toml` 里 `[guard] protect_ports`（没有就是空）。
@@ -301,6 +319,20 @@ mod tests {
         let cfg = AgentConfig::load(&root, None).unwrap();
         assert!(cfg.no_auth);
         assert_eq!(cfg.cors_origins, vec!["http://panel.example:8600".to_string(), "https://ops.example".to_string()], "去掉空白、末尾斜杠和空项");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn check_listen_rejects_port_zero_and_reads_mock_upgrade_opts() {
+        let root = std::env::temp_dir().join(format!("deploy-agent-config-port0-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut cfg = AgentConfig::new(&root);
+        cfg.listen = "127.0.0.1:0".parse().unwrap();
+        assert!(cfg.check_listen(&[]).unwrap_err().to_string().contains("不能是 0"));
+
+        std::fs::create_dir_all(cfg.run_dir()).unwrap();
+        std::fs::write(cfg.toml_path(), "mock_upgrade_fail = \"UP\"\nmock_upgrade_busy_secs = 7\n").unwrap();
+        assert_eq!(read_mock_upgrade_opts(&cfg.toml_path()), (Some("up".into()), 7));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -65,7 +65,11 @@ pub mod op {
     pub const ROLLBACK_BEGIN: &str = "rollback_begin";
     /// 换回做完（`ok` 说成没成）。
     pub const ROLLED_BACK: &str = "rolled_back";
+    /// 未动文件前中止（等待空闲超时/取消、down 失败）或换回后启停失败不再二次回滚。
+    pub const ABORTED: &str = "aborted";
 }
+
+pub const ROLLED_BACK_MARKER: &str = "ROLLED_BACK";
 
 /// 一次应用在磁盘上的目录：`<根>\run\gui\upgrade\applied\<序号>-<会话号>\`
 #[derive(Clone, Debug)]
@@ -120,13 +124,23 @@ impl Applied {
         std::fs::read_to_string(self.journal_path()).map(|t| t.lines().filter_map(|l| serde_json::from_str(l.trim()).ok()).collect()).unwrap_or_default()
     }
 
-    /// 这次应用有没有结果：最后一行是 `commit`，或者是成功的 `rolled_back`。
+    /// 这次应用有没有结果：最后一行是 `commit`、`aborted`，或者是成功的 `rolled_back`。
     pub fn finished(&self) -> bool {
         match self.read().last() {
-            Some(l) if l.op == op::COMMIT => true,
+            Some(l) if l.op == op::COMMIT || l.op == op::ABORTED => true,
             Some(l) if l.op == op::ROLLED_BACK => l.ok,
             _ => false,
         }
+    }
+
+    /// 该次升级备份是否已被 `rollback` 消费。
+    pub fn is_rolled_back(&self) -> bool {
+        self.dir.join(ROLLED_BACK_MARKER).is_file()
+    }
+
+    /// 在被回滚的旧升级目录下写入 `ROLLED_BACK` 标记，防止二次消费。
+    pub fn mark_rolled_back(&self) -> std::io::Result<()> {
+        std::fs::write(self.dir.join(ROLLED_BACK_MARKER), crate::timefmt::now_iso())
     }
 
     /// 是不是一次「升级」的日志（崩溃恢复据此决定是换回还是接着换回）。
@@ -410,15 +424,26 @@ pub fn list_applied(root: &Path) -> Vec<Applied> {
     out
 }
 
-/// 最近一次成功的升级（「回到上一版」用）。
+/// 最近一次未消费的成功升级（「回到上一版」用），跳过存在 `ROLLED_BACK` 标记的目录。
 pub fn last_committed_upgrade(root: &Path) -> Option<Applied> {
-    list_applied(root).into_iter().find(|a| a.kind() == proto::JobKindName::Upgrade.as_str() && a.finished() && a.read().last().map(|l| l.op == op::COMMIT).unwrap_or(false))
+    list_applied(root).into_iter().find(|a| {
+        !a.is_rolled_back()
+            && a.kind() == proto::JobKindName::Upgrade.as_str()
+            && a.finished()
+            && a.read().last().map(|l| l.op == op::COMMIT).unwrap_or(false)
+    })
 }
 
-/// 保留最近 `keep` 次成功的升级的备份，更早的连目录删掉（设计 5.8）。
+/// 保留最近 `keep` 次成功的 `Upgrade`（不含 `Rollback`）备份，更早的连目录删掉（设计 5.8）。
 pub fn prune_backups(root: &Path, keep: u32) -> Vec<PathBuf> {
-    let mut committed: Vec<Applied> =
-        list_applied(root).into_iter().filter(|a| a.read().last().map(|l| l.op == op::COMMIT).unwrap_or(false)).collect();
+    let mut committed: Vec<Applied> = list_applied(root)
+        .into_iter()
+        .filter(|a| {
+            a.kind() == proto::JobKindName::Upgrade.as_str()
+                && !a.is_rolled_back()
+                && a.read().last().map(|l| l.op == op::COMMIT).unwrap_or(false)
+        })
+        .collect();
     let mut removed = Vec::new();
     while committed.len() > keep.max(1) as usize {
         let oldest = committed.pop().expect("长度大于 keep");
@@ -670,6 +695,9 @@ mod tests {
         // 没走完
         let found = last_committed_upgrade(&root).unwrap();
         assert!(found.dir.file_name().unwrap().to_string_lossy().starts_with("0001"), "只认走完的那次");
+        // 写入 ROLLED_BACK 标记后应跳过
+        found.mark_rolled_back().unwrap();
+        assert!(last_committed_upgrade(&root).is_none(), "已回滚消费的目录应跳过");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -681,11 +709,16 @@ mod tests {
             a.append(JournalLine { op: op::BEGIN.into(), kind: "upgrade".into(), ..Default::default() }).unwrap();
             a.append(JournalLine { op: op::COMMIT.into(), ..Default::default() }).unwrap();
         }
+        // 加入一个 rollback 提交：不应挤占 Upgrade 备份保留名额
+        let rb = Applied::create(&root, 5, "rb-1").unwrap();
+        rb.append(JournalLine { op: op::BEGIN.into(), kind: "rollback".into(), ..Default::default() }).unwrap();
+        rb.append(JournalLine { op: op::COMMIT.into(), ..Default::default() }).unwrap();
+
         let removed = prune_backups(&root, 2);
         assert_eq!(removed.len(), 2);
-        assert_eq!(list_applied(&root).len(), 2);
         let names: Vec<String> = list_applied(&root).iter().map(|a| a.dir.file_name().unwrap().to_string_lossy().to_string()).collect();
-        assert!(names.iter().all(|n| n.starts_with("0003") || n.starts_with("0004")), "{names:?}");
+        assert!(names.iter().any(|n| n.starts_with("0003")) && names.iter().any(|n| n.starts_with("0004")), "{names:?}");
+        assert!(names.iter().any(|n| n.starts_with("0005")), "rollback 记录不计入也不误删：{names:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

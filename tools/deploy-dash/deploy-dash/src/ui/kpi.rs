@@ -1,6 +1,6 @@
 //! 四个指标磁贴（DASHBOARD-DESIGN 4.2 C）：服务、后端任务、磁盘、内存。只报数，不驱动图表；
 //! 四个磁贴内容量一样：标签行、大数、标记行、底部行。宽屏另有右侧的后端任务栏。
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tooltip::Tooltip;
@@ -117,6 +117,11 @@ impl DashApp {
             })
             .collect();
         let bad: Vec<Svc> = Svc::ALL.iter().copied().filter(|s| self.st.row_kind(*s) == RowKind::Bad).collect();
+        let warn_svc: Vec<Svc> = Svc::ALL
+            .iter()
+            .copied()
+            .filter(|s| matches!(self.st.row_kind(*s), RowKind::Degraded | RowKind::WaitingLong))
+            .collect();
         let (value, suffix) = match overall {
             Overall::Unconfigured => (format::NONE.to_string(), "未配置".to_string()),
             Overall::Loading => (format::NONE.to_string(), String::new()),
@@ -125,9 +130,15 @@ impl DashApp {
         let foot_left = if let Some(first) = bad.first() {
             let text = if bad.len() > 1 { format!("{} 等 {} 个异常", first.title(), bad.len()) } else { format!("{} 异常", first.title()) };
             flag(t, Sev::Red, text)
+        } else if let Some(first) = warn_svc.first() {
+            let suffix = if self.st.row_kind(*first) == RowKind::Degraded { "降级" } else { "等待超时" };
+            let text = if warn_svc.len() > 1 { format!("{} 等 {} 个{suffix}", first.title(), warn_svc.len()) } else { format!("{} {suffix}", first.title()) };
+            flag(t, Sev::Amber, text)
         } else {
             match overall {
                 Overall::AllOk => muted(t, "全部正常"),
+                Overall::Partial { red: true } => flag(t, Sev::Red, "运行环境异常".into()),
+                Overall::Partial { red: false } => flag(t, Sev::Amber, "需要关注".into()),
                 Overall::Stopped => muted(t, "已停止"),
                 Overall::Unconfigured => muted(t, "还没有服务"),
                 Overall::Starting => muted(t, "启动中"),
@@ -208,7 +219,8 @@ impl DashApp {
 
     fn tile_disk(&self, t: &Tokens, now: Instant) -> AnyElement {
         let d = self.st.disk_eval(now);
-        let series = self.st.disk.buckets(now, 90);
+        // 告警切到系统盘时，走势曲线与标题同步切到系统盘，不把 C: 文字和 D: 曲线混画
+        let series = if d.is_sys { self.st.sys_disk.buckets(now, 90) } else { self.st.disk.buckets(now, 90) };
         let color = match d.sev {
             Some(Sev::Red) => t.bad,
             Some(Sev::Amber) => t.warn_text,
@@ -233,13 +245,35 @@ impl DashApp {
             Some(f) if d.total > 0.0 => format!("已用 {:.0}%", (1.0 - f / d.total) * 100.0),
             _ => String::new(),
         };
-        let sys = self.st.metrics.as_ref().map(|m| format!("；系统盘 {} 可用 {}（红线 1.5 GB）", m.sys_disk.drive, format::gb(m.sys_disk.free_gb))).unwrap_or_default();
-        let tip = format!("运行目录所在盘的可用空间；虚线是红线（[guard] min_disk_free_gb）{sys}；「多久到红线」按近 15 分钟的下降速度算，下降不到 1 GB 时不算");
+        let other_disk = if d.is_sys {
+            self.st
+                .metrics
+                .as_ref()
+                .map(|m| format!("；运行盘 {} 可用 {}", m.disk.drive, format::gb(m.disk.free_gb)))
+                .unwrap_or_default()
+        } else {
+            self.st
+                .metrics
+                .as_ref()
+                .map(|m| format!("；系统盘 {} 可用 {}（红线 1.5 GB）", m.sys_disk.drive, format::gb(m.sys_disk.free_gb)))
+                .unwrap_or_default()
+        };
+        let label = if d.is_sys {
+            if d.drive.is_empty() { "系统盘".into() } else { format!("系统盘 {}", d.drive) }
+        } else if d.drive.is_empty() {
+            "磁盘".into()
+        } else {
+            format!("磁盘 {}", d.drive)
+        };
+        let tip = format!(
+            "{}可用空间；虚线是红线（[guard] min_disk_free_gb / 系统盘 1.5 GB）{other_disk}；「多久到红线」按近 15 分钟的下降速度算，下降不到 1 GB 时不算",
+            if d.is_sys { "系统盘的" } else { "运行目录所在盘的" }
+        );
         tile(
             t,
             "tile-disk",
             Tile {
-                label: if d.drive.is_empty() { "磁盘".into() } else { format!("磁盘 {}", d.drive) },
+                label,
                 meta: format!("红线 {}", format::gb(d.red_line)),
                 value: d.free.map(format::gb).unwrap_or_else(|| format::NONE.into()),
                 suffix: "可用".into(),
@@ -296,10 +330,11 @@ impl DashApp {
     pub(crate) fn render_jobs_panel(&self, t: &Tokens, _now: Instant, cx: &mut Context<Self>) -> AnyElement {
         let up = self.st.backend_up();
         let jobs = self.st.backend_jobs.as_ref().filter(|_| up);
+        let now_server = self.st.server_now();
         let mut rows: Vec<AnyElement> = Vec::new();
         if let Some(j) = jobs {
             for r in j.rows.iter().take(3) {
-                let since = SystemTime::now().duration_since(r.since).map(format::duration_short).unwrap_or_default();
+                let since = now_server.duration_since(r.since).map(format::duration_short).unwrap_or_default();
                 let state = if r.state == QueueState::Running { "在跑" } else { "排队" };
                 rows.push(
                     h_flex()

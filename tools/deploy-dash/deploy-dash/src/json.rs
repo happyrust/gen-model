@@ -1,6 +1,6 @@
 //! 极简 JSON 读取：面板读后端接口和 stack 的状态文件用。
 //! 不引 serde_json：给 deploy-dash 加依赖有让已编好的依赖跟着重编的风险。
-#![allow(dead_code)]
+#![cfg_attr(feature = "headless-agent", allow(dead_code))]
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Json {
@@ -39,6 +39,7 @@ impl Json {
         path.iter().fold(self, |v, k| v.get(k))
     }
 
+    #[cfg(test)]
     pub fn is_null(&self) -> bool {
         matches!(self, Json::Null)
     }
@@ -67,10 +68,6 @@ impl Json {
             Json::Str(s) => s.trim().parse().ok(),
             _ => None,
         }
-    }
-
-    pub fn i64(&self) -> Option<i64> {
-        self.f64().map(|v| v as i64)
     }
 
     pub fn u64(&self) -> Option<u64> {
@@ -395,25 +392,6 @@ pub fn conflict_message(body: &str) -> String {
         .unwrap_or_else(|| body.chars().take(200).collect())
 }
 
-/// 拼 JSON 字符串字面量（发请求时用）。
-pub fn quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,7 +405,6 @@ mod tests {
         assert_eq!(v.get("x").f64(), Some(-150.0));
         assert_eq!(v.get("s").str(), Some("a\"b中"));
         assert!(v.get("missing").is_null());
-        assert_eq!(quote("a\"b"), "\"a\\\"b\"");
     }
 
     #[test]

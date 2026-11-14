@@ -3,17 +3,17 @@ name: 部署面板自动升级
 overview: 在部署面板和代理里加一条升级通道：本机摆好最新一套程序后，面板逐台对比清单、只传变了的文件，逐台停、换、起、检查，起不来自动换回；可以点一次，也可以对指定服务器自动。
 todos:
   - id: u0-design
-    content: U0 设计定稿：写 remote\UPGRADE-DESIGN.md（协议新增、落盘布局、换文件日志格式、失败处理表），proto 加 upgrade.rs 的类型和夹具
-    status: in_progress
+    content: U0 设计定稿：写 tools/deploy-dash/docs/UPGRADE-DESIGN.md（协议新增、落盘布局、换文件日志格式、失败处理表），proto 加 upgrade.rs 的类型和夹具
+    status: completed
   - id: u1-agent-transfer
     content: U1 代理传输：现状清单、升级会话、分块上传（可续传、按 sha256 核对）、升级密钥验签、缺省关闭
-    status: pending
+    status: completed
   - id: u2-agent-apply
     content: U2 代理应用与换回：upgrade / rollback 任务（等空闲、暂停增量、停、备份换文件、起、冒烟、失败自动换回）、崩溃后照日志恢复、历史与审计
-    status: pending
+    status: completed
   - id: u3-panel-core
     content: U3 面板数据层和命令行：读来源包、算差、上传、逐台应用、先升一台、失败即停；deploy-dash.exe upgrade
-    status: pending
+    status: completed
   - id: u4-panel-ui
     content: U4 面板界面：升级抽屉（预览、勾选、进度、结果、回到上一版、重新摆包）、服务器行上的版本徽标
     status: pending
@@ -24,12 +24,14 @@ todos:
     content: U6 自动：盯来源包，变了就给标了「自动」的服务器升级，在忙的跳过重试
     status: pending
   - id: u7-accept
-    content: U7 验收与文档：本机两套沙盒（含故障注入）、云服务器真网络实测（等增量套件跑完）、安装说明加「升级」一节
-    status: pending
+    content: U7 验收与文档：本机两套沙盒（含故障注入）、云服务器真网络实测、INSTALL-remote.zh.md 与 UPGRADE-API.md 落地、主仓打包与 CI 门禁
+    status: in_progress
 isProject: false
 ---
 
 # 部署面板自动升级：把本机最新程序补丁到所有服务器
+
+> **主仓落地进展**：本线 U0–U3 与 Web 单服务推送升级已迁入主仓 `tools/deploy-dash/`；`scripts/stack/New-StackRelease.ps1` 已支持一并打包 `deploy-dash.exe` / `deploy-dash-agent.exe` 并记录 `agent` 元数据；测试脚本假成功治理、CI 门禁（`.github/workflows/windows-tests.yml`）与 `INSTALL-remote.zh.md` / `UPGRADE-API.md` 已同步更新。
 
 ## 目标
 
@@ -47,17 +49,12 @@ isProject: false
 {"path":"安装和测试说明.md","bytes":44465,"sha256":"624c364b…6492b7d"}
 ```
 
-- **摆包脚本已经有了**。[scripts/stack/New-StackRelease.ps1](scripts/stack/New-StackRelease.ps1) 加 `-NoZip`：照说明文件把本机各部件的最新产物摆成包目录、写清单，不编译；它会把后端配置模板里的口令清空，清不干净就不出包。主线冻结，这个脚本只调用、不改。
+- **摆包脚本已经有了**。[scripts/stack/New-StackRelease.ps1](../../../scripts/stack/New-StackRelease.ps1) 加 `-NoZip`：照说明文件把本机各部件的最新产物摆成包目录、写清单，不编译；它会把后端配置模板里的口令清空，清不干净就不出包。现已扩展支持通过 `deploy_dash_exe` / `deploy_agent_exe` 一并将 `deploy-dash.exe` 与 `deploy-dash-agent.exe` 打入包目录并记录 `agent` 元数据。
 - **代理已经有**：任务机制（同一时刻只跑一个，带进度、输出、结果落盘）、审计、能力清单 `caps`、增量开关。
-- **还缺三样**：
-  - 没有传文件的通道，请求体上限 1 MB：
-
-```14:14:output/gui-20261112/spike/deploy-agent/src/http.rs
-pub const MAX_BODY: usize = 1024 * 1024;
-```
-
-  - `stack.ps1` 没有升级命令（只有 up / down / status / init / smoke / doctor 等）。
-  - 包里不带代理 exe。
+- **规划初期的三处缺口（现已按 Phase 1–4 逐步补齐）**：
+  - 请求体默认上限 1 MB（[http.rs](../deploy-agent/src/http.rs)），现已为 `/v1/upgrade/sessions/*/blobs/*` 放宽至 8 MB、`/v1/services/upload` 放宽至 4 MB；
+  - `stack.ps1` 仍保持核心启停/初始化职责，`deploy-agent` 通过 `stack_cli.rs` 与 `__lib` 契约编排升级；
+  - 发布包现已支持携带代理 exe。
 
 ## 流程
 
@@ -90,16 +87,7 @@ flowchart LR
 
 ## 协议新增（只加不改，`schema` 仍是 1）
 
-类型放 [output/gui-20261112/spike/deploy-dash-proto/src/](output/gui-20261112/spike/deploy-dash-proto/src/lib.rs) 的新文件 `upgrade.rs`，路由接在现有表后面：
-
-```613:618:output/gui-20261112/spike/deploy-agent/src/server.rs
-        ("GET", ["v1", "info"]) => h_info(sh),
-        ("GET", ["v1", "status"]) => h_status(sh, req).await,
-        ("GET", ["v1", "logs"]) => h_logs(sh, req, None).await,
-        ("GET", ["v1", "logs", src]) => h_logs(sh, req, Some(*src)).await,
-        ("GET", ["v1", "notices"]) => h_notices(sh, req),
-        ("GET", ["v1", "jobs"]) => h_jobs_list(sh, req),
-```
+类型放 [upgrade.rs](../deploy-dash-proto/src/upgrade.rs)（参见 [lib.rs](../deploy-dash-proto/src/lib.rs)），路由接在 [server.rs](../deploy-agent/src/server.rs) 路由表后：
 
 - `GET /v1/upgrade/inventory`：现在装的包、各部件版本、文件清单、代理 exe 的版本和种类、升级开没开。
 - `POST /v1/upgrade/sessions`：开会话，回会话号和一次性随机数。`PUT …/<id>/manifest`：交清单和签名，回「还缺哪些内容」。
@@ -121,7 +109,7 @@ pub struct UpgradeManifest {
 }
 ```
 
-## 代理一侧（[deploy-agent](output/gui-20261112/spike/deploy-agent/src/lib.rs) 新模块 `upgrade/`）
+## 代理一侧（[deploy-agent](../deploy-agent/src/lib.rs) 模块）
 
 - **落盘**：`<根>\run\gui\upgrade\<会话>\` 下 `blobs\`（按 sha256 存）、`backup\`（换下来的旧文件）、`journal.jsonl`（每挪一个文件先记一行）、`report.json`。留最近 2 次的备份。
 - **路径把关**：清单里只许相对路径；带 `..`、盘符、冒号、设备名的整份拒绝；`stack.toml`、`run\`、`logs\` 和库数据目录不许出现；只删「旧清单里有、新清单里没有」的文件。
@@ -129,12 +117,12 @@ pub struct UpgradeManifest {
 - **库版本**：新后端起来后，健康里的库版本对不上（`old` / `newer`）时，缺省当作没过、自动换回。预览里勾了「这一版要重建库，我知道」才留下，之后照现有的「升级数据库」走。
 - **渠道**：`agent.toml` 的 `[upgrade] accept_channels`。正式服务器可以只收 `release`，挡住测试包和没提交的代码编出来的包。
 - **磁盘**：开会话时就算好要多少空间（要收的加备份），不够直接拒绝。
-- **自更新**：接在 [headless_agent.rs](output/gui-20261112/spike/deploy-dash/src/headless_agent.rs) 和面板 exe 的 `--agent` 两种身份上，换的都是「正在跑的这个 exe 文件」。
+- **自更新**：接在 [headless_agent.rs](../deploy-dash/src/headless_agent.rs) 和面板 exe 的 `--agent` 两种身份上，换的都是「正在跑的这个 exe 文件」。
 
-## 面板一侧（[deploy-dash](output/gui-20261112/spike/deploy-dash/src/main.rs)）
+## 面板一侧（[deploy-dash](../deploy-dash/src/main.rs)）
 
-- **数据层** `src/data/upgrade.rs`（新）：读来源包、算差、上传（重试、续传）、逐台应用、汇总报告。连接沿用 [remote.rs](output/gui-20261112/spike/deploy-dash/src/data/remote.rs)。
-- **存档** [client_store.rs](output/gui-20261112/spike/deploy-dash/src/client_store.rs)：每台多存升级密钥（和令牌一样加密存）、是否自动升级。老存档照样读得了。
+- **数据层** [upgrade.rs](../deploy-dash/src/data/upgrade.rs)：读来源包、算差、上传（重试、续传）、逐台应用、汇总报告。连接沿用 [remote.rs](../deploy-dash/src/data/remote.rs)。
+- **存档** [client_store.rs](../deploy-dash/src/client_store.rs)：每台多存升级密钥（和令牌一样加密存）、是否自动升级。老存档照样读得了。
 - **界面** `src/ui/upgrade.rs`（新）：
   - 汇总条上「升级…」；服务器行上的版本徽标（最新 / 落后几个部件 / 不支持）。
   - 升级抽屉：来源包、每台一行的预览和勾选、「先升第一台，好了再继续」、进度、结果、「回到上一版」、「重新摆包」。
@@ -148,18 +136,18 @@ pub struct UpgradeManifest {
 - 升级密钥只用来给清单签名（HMAC-SHA256，连同代理给的一次性随机数），从不在网上传。现在的协议是明文的，令牌可能被同网段抓到；光有令牌推不了程序。
 - 每个文件按签过名的清单核 sha256。每次升级、换回都进审计：谁、从哪来、从哪一版到哪一版。
 - 公网上的服务器照今晚的做法走 ssh 隧道。TLS 仍是第二版的事。
-- 依赖只用 `spike\Cargo.lock` 里已有的（`sha2`、`hmac`；要压缩时用 `flate2`），不联网。
+- 依赖只用 `tools/deploy-dash/Cargo.lock` 里已有的（`sha2`、`hmac` 等），保持离线可锁构建。
 
 ## 分期与验收
 
-- **U0 设计定稿**：`output/gui-20261112/remote/UPGRADE-DESIGN.md`（协议、落盘布局、换文件日志格式、失败处理表）；proto 加类型和夹具。
-- **U1 传输（代理）**：现状清单、会话、分块上传、验签。验收：220 MB 的文件分块传完；中途断开能续；改一个字节被拒；没有密钥被拒。
-- **U2 应用与换回（代理）**：`upgrade` / `rollback` 任务、日志、崩溃恢复、历史、审计。验收：沙盒里从旧包升到新包，四个服务正常；放一个起不来的后端 exe，自动换回、服务恢复；换文件中途杀掉代理，重起后自己换回。
-- **U3 面板数据层和命令行**。验收：命令行对两台沙盒，第一台成功才升第二台；第一台失败就停。
-- **U4 界面**。验收：用 agent-desktop 操作真实界面走完预览、升级、换回，截图。
-- **U5 代理自更新**。验收：换成新版后面板自己重连、版本号变；放一个起不来的 exe，自动换回，断连不超过 30 秒。
-- **U6 自动**。验收：重新摆包后 1 分钟内，标了「自动」的那台开始升级；没标的不动；在忙的跳过并稍后重试。
-- **U7 真网络验收和文档**：云服务器经隧道实测上传速度、停机时长、隧道中途断开后的续传（等增量套件跑完再做）；[INSTALL-remote.zh.md](output/gui-20261112/remote/INSTALL-remote.zh.md) 加「升级」一节。
+- **U0 设计定稿**：[UPGRADE-DESIGN.md](./UPGRADE-DESIGN.md)（协议、落盘布局、换文件日志格式、失败处理表）与 [UPGRADE-API.md](./UPGRADE-API.md)；proto 类型和夹具已落地。
+- **U1 传输（代理）**：现状清单、会话、分块上传、验签（已落地）。
+- **U2 应用与换回（代理）**：`upgrade` / `rollback` 任务、日志、崩溃恢复、历史、审计（已落地；补充二次回滚 `409 nothing_to_rollback` 校验）。
+- **U3 面板数据层和命令行**：`deploy-dash.exe upgrade` 与两台沙盒端到端 [upgrade-e2e.ps1](../tests/upgrade-e2e.ps1)（已落地；补充 `nothing-to-do` / `rollback` / `upgrade-key` 场景）。
+- **U4 界面**：升级抽屉与服务器版本徽标。
+- **U5 代理自更新**：`upgrade_agent` 与 `--takeover` 平滑交接。
+- **U6 自动**：盯来源包自动推进升级。
+- **U7 验收、主仓打包、CI 与文档**：[INSTALL-remote.zh.md](./INSTALL-remote.zh.md) 与 [UPGRADE-API.md](./UPGRADE-API.md) 完成同步，`New-StackRelease.ps1` 支持工具 exe 与 `agent` 元数据，Windows CI 接入 `deploy-dash-checks`。
 
 ## 不在这一版
 

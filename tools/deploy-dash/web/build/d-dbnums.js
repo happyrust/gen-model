@@ -1,17 +1,16 @@
 let dbnumsErr = '';
 async function loadDbnums() {
-  const base = activeBase;
+  const base = activeBase, ep = switchEpoch;
   if (!dbnumsList.length) byId('dbnums-body').innerHTML = '<tr><td colspan="6" class="empty-cell">正在读取…</td></tr>';
   try {
-    const res = await api('/v1/dbnums');
-    if (base !== activeBase) return;
+    const res = await api('/v1/dbnums', {}, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
     dbnumsList = res.dbnums || [];
     dbnumsErr = '';
-    // 列表里已经没有的库，从已选里去掉
     const have = new Set(dbnumsList.map(d => d.dbnum));
     for (const n of [...selectedDbnums]) if (!have.has(n)) selectedDbnums.delete(n);
   } catch (e) {
-    if (base !== activeBase) return;
+    if (base !== activeBase || ep !== switchEpoch) return;
     if (e && e.status === 401) return;
     dbnumsErr = errWhy(e);
   }
@@ -42,7 +41,6 @@ function markDbRow(tr, on) {
   const cb = tr.querySelector('input');
   if (cb) cb.checked = on;
 }
-// 勾选只改这一行，不重画整张表
 function toggleDb(key, on) {
   const d = dbnumsList.find(x => String(x.dbnum) === String(key));
   if (!d) return;
@@ -52,7 +50,6 @@ function toggleDb(key, on) {
   if (tr) markDbRow(tr, on);
   syncDbnumSel();
 }
-// 表头的全选：只作用于当前筛出来的这些行
 function toggleAllDbnums(on) {
   for (const tr of dbnumRows()) {
     const d = dbnumsList.find(x => String(x.dbnum) === tr.dataset.db);
@@ -85,8 +82,12 @@ function syncDbnumSel() {
   gateEl.classList.toggle('warn', degraded);
   setText('dbnum-room-gate-text', gate || (degraded ? '房间参照模型存在缺口。勾选确认后可以继续生成。' : ''));
   setHidden('room-allow-wrap', !degraded);
-  setText('dbnum-sel-count', n ? `已选 ${n} 个库` : '');
-  setOff('btn-dbnums-run', n === 0 || !!gate, n === 0 ? '先勾选至少一个库' : gate);
+  const cntEl = byId('dbnum-sel-count');
+  if (cntEl) {
+    cntEl.textContent = n > 200 ? `已选 ${n} 个库（单次上限 200）` : (n ? `已选 ${n} 个库` : '');
+    cntEl.className = 'card-note' + (n > 200 ? ' field-msg err' : '');
+  }
+  setOff('btn-dbnums-run', n === 0 || n > 200 || !!gate, n === 0 ? '先勾选至少一个库' : (n > 200 ? '单次最多 200 个库，请取消多余勾选' : gate));
   const rows = dbnumRows();
   const sel = rows.filter(r => r.classList.contains('selected')).length;
   const all = byId('dbnum-all');
@@ -96,7 +97,14 @@ function syncDbnumSel() {
 }
 async function triggerDbnums() {
   const arr = [...selectedDbnums];
-  if (!arr.length) return;
+  if (arr.length < 1) {
+    toast('请先勾选至少 1 个设计库', 'bad');
+    return;
+  }
+  if (arr.length > 200) {
+    toast(`单次最多生成 200 个库的模型（当前已选 ${arr.length} 个），请取消部分勾选后再试`, 'bad');
+    return;
+  }
   const gate = roomGateText();
   if (gate) { toast(gate, gate.indexOf('未通过') >= 0 ? 'bad' : 'warn'); return; }
   const b = lastStatus && lastStatus.backend;

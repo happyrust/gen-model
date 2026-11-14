@@ -284,6 +284,11 @@ impl DashApp {
         let backend_up = self.st.backend_up();
         let configured = self.st.snapshot.as_ref().is_some_and(|s| !s.first_run);
         let urls = self.st.snapshot.as_ref().map(|s| s.urls.clone()).unwrap_or_default();
+        let setup_url = if urls.backend.trim().is_empty() {
+            String::new()
+        } else {
+            format!("{}/setup.html", urls.backend.trim_end_matches('/'))
+        };
         let frontend_ok = self.st.snapshot.as_ref().and_then(|s| s.svc(Svc::Frontend)).is_some_and(|f| f.state == crate::model::SvcState::Ok);
         let busy = self.st.job.is_some();
         let real = self.driver.is_real();
@@ -316,17 +321,20 @@ impl DashApp {
                     .item(PopupMenuItem::new("改配置…").on_click(act(|a, w, c| {
                         a.config_step = 0;
                         a.open_config_sheet(w, c);
-                    })))
+                    })));
+                #[cfg(feature = "remote")]
+                let menu = menu.item(PopupMenuItem::new("升级…").on_click(act(|a, w, c| a.open_upgrade_sheet(w, c))));
+                let menu = menu
                     .separator()
-                    .item(PopupMenuItem::new("打开前端网页").icon(IconName::ExternalLink).disabled(!frontend_ok).on_click({
+                    .item(PopupMenuItem::new("打开前端网页").icon(IconName::ExternalLink).disabled(!frontend_ok || urls.frontend.trim().is_empty()).on_click({
                         let u = urls.frontend.clone();
                         move |_, _, cx| cx.open_url(&u)
                     }))
-                    .item(PopupMenuItem::new("打开后端设置页").icon(IconName::ExternalLink).disabled(!backend_up).on_click({
-                        let u = format!("{}setup.html", urls.backend);
+                    .item(PopupMenuItem::new("打开后端设置页").icon(IconName::ExternalLink).disabled(!backend_up || setup_url.is_empty()).on_click({
+                        let u = setup_url.clone();
                         move |_, _, cx| cx.open_url(&u)
                     }))
-                    .item(PopupMenuItem::new("打开运维面板").icon(IconName::ExternalLink).disabled(!backend_up).on_click({
+                    .item(PopupMenuItem::new("打开运维面板").icon(IconName::ExternalLink).disabled(!backend_up || urls.ops.trim().is_empty()).on_click({
                         let u = urls.ops.clone();
                         move |_, _, cx| cx.open_url(&u)
                     }))

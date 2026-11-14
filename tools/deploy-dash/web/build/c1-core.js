@@ -1,12 +1,32 @@
 // =========================================================================
-// 小工具
+// 小工具、安全校验、浮层、全局状态与 API 封装
 // =========================================================================
-const SIDEBAR_KEY = 'aios_dash_sidebar_collapsed';
-const HIST_KEY_PREFIX = 'aios_dash_hist:';
-
 function byId(id) { return document.getElementById(id); }
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+}
+function safeUrl(raw) {
+  const s = String(raw == null ? '' : raw).trim();
+  // 反斜杠一律不收：浏览器把 `/\evil.com` 里的 `\` 当 `/`，等于 `//evil.com`，会跳到别的站。
+  if (!s || /[\x00-\x20\x7f\\]/.test(s)) return '';
+  if (/^https?:\/\//i.test(s)) {
+    try {
+      const u = new URL(s);
+      return (u.protocol === 'http:' || u.protocol === 'https:') ? s : '';
+    } catch (_) {
+      return '';
+    }
+  }
+  if (s.startsWith('/') && !s.startsWith('//')) {
+    // 相对路径：照浏览器的规则解析一遍，落点必须还在本页这个源上；用解析后的写法，不用原始字符串。
+    try {
+      const u = new URL(s, location.origin);
+      return u.origin === location.origin ? u.pathname + u.search + u.hash : '';
+    } catch (_) {
+      return '';
+    }
+  }
+  return '';
 }
 function icon(name, cls) {
   return `<svg class="ico${cls ? ' ' + cls : ''}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
@@ -22,9 +42,13 @@ function fmtDateTime(s) {
   const d = new Date(t);
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${fmtClock(t)}`;
 }
-// 时长按决策需要的精度：2 小时 14 分
+// 时长按决策需要的精度：2 小时 14 分；轻微负时间差（时钟微偏）钳位为 0 秒
 function fmtDur(ms) {
-  if (!(ms >= 0)) return '—';
+  if (typeof ms !== 'number' || !isFinite(ms)) return '—';
+  if (ms < 0) {
+    if (ms < -90000) return '—';
+    ms = 0;
+  }
   const s = Math.floor(ms / 1000);
   if (s < 60) return `${s} 秒`;
   const m = Math.floor(s / 60);
@@ -49,7 +73,6 @@ function fmtAgo(ms) {
   return `${Math.floor(m / 60)} 小时前`;
 }
 function fmtGb(n) { if (typeof n !== 'number' || !isFinite(n)) return '—'; return n >= 100 ? String(Math.round(n)) : n.toFixed(1); }
-// 内存只有这一个写法，卡片和表格用同一个，同一个采样值不会显示成两个数
 function fmtMem(gb) { if (typeof gb !== 'number' || !isFinite(gb)) return '—'; return gb < 1 ? `${Math.round(gb * 1024)} MB` : `${gb.toFixed(1)} GB`; }
 function fmtPct(p) { if (typeof p !== 'number' || !isFinite(p)) return '—'; return (p < 10 ? p.toFixed(1) : String(Math.round(p))) + '%'; }
 function fmtFileSize(b) {
@@ -142,7 +165,6 @@ const Tip = (() => {
   }, true);
   return {
     hide,
-    // 重画之后：锚点没了就收起，文字变了就跟着变
     sync() {
       if (!cur) return;
       if (!document.contains(cur)) { hide(); return; }
@@ -156,7 +178,7 @@ const Tip = (() => {
 })();
 
 // =========================================================================
-// 弹出层：行菜单、问题列表、失败列表都用它
+// 弹出层：行菜单、问题列表、失败列表、通知列表都用它
 // =========================================================================
 const Pop = (() => {
   let anchor = null;
@@ -236,7 +258,8 @@ function toast(msg, kind, opts) {
   const t = document.createElement('div');
   t.className = 'toast ' + k;
   t.setAttribute('role', k === 'bad' ? 'alert' : 'status');
-  t.innerHTML = icon(k === 'bad' ? 'alert' : k === 'ok' ? 'check' : 'info') + `<span class="toast-text">${esc(text)}</span>`;
+  const ic = k === 'bad' || k === 'warn' ? 'alert' : k === 'ok' ? 'check' : 'info';
+  t.innerHTML = icon(ic) + `<span class="toast-text">${esc(text)}</span>`;
   if (opts && opts.actionLabel) {
     const a = document.createElement('button');
     a.className = 'btn-sm';
@@ -258,7 +281,7 @@ function toast(msg, kind, opts) {
 }
 
 // =========================================================================
-// 弹窗：打开时把焦点放进去，Tab 圈在里面，Esc 关最上面那个，关掉后焦点回到原处
+// 弹窗与确认框
 // =========================================================================
 const modalStack = [];
 function focusables(root) {
@@ -307,7 +330,6 @@ document.addEventListener('keydown', e => {
   }
 });
 
-// 确认框：代替 confirm。返回 Promise<boolean>；也接受一句话的字符串
 let confirmResolve = null;
 function askConfirm(opts) {
   if (typeof opts === 'string') opts = { body: opts };
@@ -337,24 +359,32 @@ function cancelConfirm() { settleConfirm(false); }
 // =========================================================================
 // 页面状态
 // =========================================================================
-let token = localStorage.getItem(TOKEN_KEY) || '';   // 只是「当前面板」这一台的令牌；别的服务器的令牌在已存列表里
 let lastSeq = 0;
+let lastInstance = '';
+let lastNoticeSeq = 0;
+let noticeReady = false;
+let noticeFetching = false;
+let recentNotices = [];
 let lastStatus = null;
+let agentInfo = null;
 let logSource = 'backend';
 let logLevel = 'all';
-let logAfter = -1;          // -1：还没定位到日志尾部
+let logAfter = -1;
 let logLines = [];
 let logPaused = false;
 let dbnumsList = [];
 let selectedDbnums = new Set();
 let svcVersions = {};       // name -> ServiceVersionEntry
+let svcCompareMap = {};     // name -> { artifact, diff }（仅路径对比 stage:false 临时态，绝不写进 staged）
 let localComparisons = {};  // name -> { artifact, diff, kind, file, files }
+let upgradeInventory = {};  // base -> UpgradeInventory
+let upgradeKeys = {};       // base -> 64位十六进制密钥（仅存内存，不写 localStorage）
 let upgradeModalSvc = 'backend';
 let upgradeBusy = false;
 let fleetCache = {};        // base -> { name, health, word, full }
 let curView = 'overview';
 let needsToken = false;
-let clockOffset = 0;        // 服务器钟和浏览器钟差得太多时才用（毫秒）
+let clockOffset = 0;
 function srvNow() { return Date.now() - clockOffset; }
 
 // =========================================================================
@@ -378,7 +408,6 @@ function toggleTheme() {
 function openTokenModal(msg) {
   const m = byId('token-modal');
   byId('token-err').textContent = msg || '';
-  // 已经开着就不再动输入框：后台请求接连 401 时不能把用户正在输入的内容冲掉
   if (!m.classList.contains('hidden')) return;
   const input = byId('token-input');
   input.value = getActiveToken();
@@ -392,6 +421,9 @@ function saveToken() {
   else { token = val; localStorage.setItem(TOKEN_KEY, val); }
   closeTokenModal();
   lastSeq = 0;
+  lastInstance = '';
+  lastNoticeSeq = 0;
+  noticeReady = false;
   resetLogs();
   needsToken = false;
   conn = newConn();
@@ -401,17 +433,19 @@ function saveToken() {
 }
 
 // =========================================================================
-// 接口
+// HTTP API（统一带 X-Client: web-dashboard）
 // =========================================================================
 async function api(path, opts = {}, overrideBase = null, overrideToken = null) {
-  const base = overrideBase !== null ? normalizeServerBase(overrideBase) : activeBase;
-  const tok = overrideToken !== null ? overrideToken : (base ? ((loadSavedServers().find(x => x.base === base) || {}).token || '') : token);
-  const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
+  let base = overrideBase !== null ? normalizeServerBase(overrideBase) : activeBase;
+  if (base === location.origin) base = '';
+  const tok = overrideToken !== null ? overrideToken : getTokenForBase(base);
+  const headers = Object.assign({ 'Content-Type': 'application/json', 'X-Client': 'web-dashboard' }, opts.headers || {});
   if (tok) headers['Authorization'] = 'Bearer ' + tok;
-  const resp = await fetch((base || '') + path, Object.assign({}, opts, { headers }));
+  const fetchOpts = Object.assign({}, opts, { headers });
+  delete fetchOpts.silentAuth;
+  const resp = await fetch((base || '') + path, fetchOpts);
   if (resp.status === 401) {
-    // 只有「当前正在管的这一台」要令牌才弹窗；请求发出去之后又切了服务器的，不算
-    if (overrideBase === null && base === activeBase) {
+    if (!opts.silentAuth && base === activeBase) {
       needsToken = true;
       renderConn();
       openTokenModal('令牌无效或已过期，请重新输入');
@@ -428,181 +462,8 @@ async function api(path, opts = {}, overrideBase = null, overrideToken = null) {
     const err = new Error(data.message || data.error || ('HTTP ' + resp.status));
     err.status = resp.status;
     err.code = data.error || '';
+    err.data = data;
     throw err;
   }
   return data;
-}
-
-// =========================================================================
-// 服务器下拉、站点侧栏
-// =========================================================================
-function renderServerSelect() {
-  const sel = byId('target-server-select');
-  if (sel) {
-    const bases = loadSavedServers().map(x => x.base).filter(b => b && b !== location.origin);
-    if (activeBase && !bases.includes(activeBase)) bases.push(activeBase);
-    let html = `<option value="">当前面板 (${esc(location.host)})</option>`;
-    for (const b of bases) html += `<option value="${esc(b)}">${esc(hostOf(b))}</option>`;
-    html += '<option value="__add__">+ 指定服务器 IP…</option>';
-    sel.innerHTML = html;
-    sel.value = activeBase || '';
-    setTip(sel.parentElement, '现在管的是 ' + (activeBase ? hostOf(activeBase) : '当前面板 ' + location.host));
-  }
-  const lbl = byId('cfg-target-label');
-  if (lbl) lbl.textContent = activeBase ? hostOf(activeBase) : '当前面板 (' + location.host + ')';
-  renderFleetSidebar();
-}
-
-function applySidebarState(collapsed) {
-  const sb = byId('fleet-sidebar');
-  if (!sb) return;
-  sb.classList.toggle('collapsed', collapsed);
-  const b = byId('btn-sidebar-toggle');
-  b.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
-  setTip(b, (collapsed ? '展开站点列表' : '收起站点列表') + '（Ctrl+B）');
-}
-function toggleSidebar() {
-  const sb = byId('fleet-sidebar');
-  if (!sb) return;
-  const collapsed = !sb.classList.contains('collapsed');
-  applySidebarState(collapsed);
-  localStorage.setItem(SIDEBAR_KEY, collapsed ? '1' : '0');
-}
-document.addEventListener('keydown', e => {
-  if ((e.ctrlKey || e.metaKey) && String(e.key || '').toLowerCase() === 'b' && !/INPUT|TEXTAREA|SELECT/.test((document.activeElement || {}).tagName)) {
-    e.preventDefault();
-    toggleSidebar();
-  }
-});
-
-// 一台站点好不好：和结论栏用同一个判定函数，侧栏和结论栏不会各说各的
-function summarizeSiteHealth(st) {
-  return siteInfo(deriveOverall(st, deriveProblems(st, null)), st);
-}
-function siteList() {
-  return [{ base: '', isCurrent: true }].concat(
-    loadSavedServers().filter(x => x.base && x.base !== location.origin).map(x => ({ base: x.base, isCurrent: false }))
-  );
-}
-function renderFleetSidebar() {
-  const box = byId('fleet-rows');
-  if (!box) return;
-  const html = siteList().map(item => {
-    const isSel = (activeBase || '') === item.base;
-    let info = fleetCache[item.base];
-    if (isSel && activeSiteInfo) info = activeSiteInfo;   // 当前这一台：直接用结论栏刚算出来的那一份
-    info = info || {};
-    const h = info.health || 'connecting';
-    const word = info.word || '连接中';
-    const addr = item.isCurrent ? location.host : hostOf(item.base);
-    const title = info.name || (item.isCurrent ? '当前站点' : addr);
-    const mark = h === 'ok' ? '<span class="dot ok"></span>' : h === 'bad' ? icon('x', 'sm') : h === 'warn' ? icon('alert', 'sm')
-      : h === 'stopped' ? icon('square', 'sm') : h === 'busy' ? '<span class="spin"></span>' : icon('dashed', 'sm');
-    const tone = h === 'ok' ? ' ok' : h === 'bad' ? ' bad' : h === 'warn' ? ' warn' : '';
-    const wcls = h === 'bad' ? ' w-bad' : h === 'warn' ? ' w-warn' : '';
-    const b = esc(item.base);
-    const tip = esc(`${title}\n${addr}\n${info.full || word}`);
-    return `<div class="site-row${isSel ? ' active' : ''}">`
-      + `<button type="button" class="site-main" data-base="${b}"${isSel ? ' aria-current="true"' : ''} data-tip="${tip}">`
-      + `<span class="site-mark${tone}">${mark}</span>`
-      + `<span class="site-text"><span class="site-line"><span class="site-name">${esc(title)}</span><span class="site-word${wcls}">${esc(word)}</span></span>`
-      + `<span class="site-sub">${esc(addr)}</span></span></button>`
-      + (item.isCurrent ? '' : `<button type="button" class="site-del" data-del="${b}" aria-label="从列表移除 ${esc(addr)}" data-tip="从列表移除">${icon('x', 'sm')}</button>`)
-      + '</div>';
-  }).join('');
-  if (box._h !== html) { box.innerHTML = html; box._h = html; }
-}
-async function removeSavedServer(base) {
-  const ok = await askConfirm({
-    title: `从列表移除 ${hostOf(base)}？`,
-    body: '只是不再在这里显示，那台服务器不受影响。保存在这个浏览器里的令牌会一起删掉。',
-    okLabel: '移除'
-  });
-  if (!ok) return;
-  const list = loadSavedServers().filter(x => x.base !== base);
-  localStorage.setItem(SERVERS_KEY, JSON.stringify(list));
-  delete fleetCache[base];
-  if (activeBase === base) switchTargetServer('');
-  else renderServerSelect();
-}
-async function probeAllSites() {
-  const targets = [{ base: '', tok: localStorage.getItem(TOKEN_KEY) || '' }].concat(
-    loadSavedServers().filter(x => x.base && x.base !== location.origin).map(x => ({ base: x.base, tok: x.token || '' }))
-  );
-  await Promise.all(targets.map(async t => {
-    const keep = (fleetCache[t.base] || {}).name || '';
-    try {
-      const headers = {};
-      if (t.tok) headers['Authorization'] = 'Bearer ' + t.tok;
-      const resp = await fetch((t.base || '') + '/v1/status?since=0', { headers, signal: timeoutSignal(4000) });
-      if (!resp.ok) {
-        const word = resp.status === 401 ? '未授权' : 'HTTP ' + resp.status;
-        fleetCache[t.base] = { name: keep, health: 'bad', word, full: word };
-        return;
-      }
-      fleetCache[t.base] = summarizeSiteHealth(await resp.json());
-    } catch (_) {
-      fleetCache[t.base] = { name: keep, health: 'bad', word: '离线', full: '连不上' };
-    }
-  }));
-  renderFleetSidebar();
-}
-
-// 换一台服务器：旧的那台在路上的请求全部作废，界面回到「正在读取」
-function switchTargetServer(base, tok) {
-  histSave();   // 先把旧的这一台的历史存好，再换目标
-  activeBase = normalizeServerBase(base);
-  if (activeBase && tok !== undefined) saveServerEntry(activeBase, tok);
-  localStorage.setItem(ACTIVE_SERVER_KEY, activeBase);
-  lastSeq = 0; lastStatus = null;
-  resetLogs();
-  svcVersions = {}; localComparisons = {};
-  setText('pkg-cmp-summary', '');
-  needsToken = false;
-  conn = newConn();
-  myJobs.clear(); jobWatchReady = false; lastJobId = null; doctorFinding = null; stateSince = {};
-  selectedDbnums = new Set(); dbnumsList = [];
-  histLoad();
-  renderServerSelect();
-  renderAll();
-  renderLogs();
-  restartStatusPoll();
-  refreshNow();
-  loadConfig();
-  loadServiceVersions(true);
-  if (curView === 'dbnums') loadDbnums();
-  if (curView === 'jobs') loadJobs();
-}
-function onServerSelectChange(val) {
-  if (val === '__add__') {
-    renderServerSelect();
-    promptAddServer();
-    return;
-  }
-  switchTargetServer(val);
-}
-
-// 「指定服务器」弹窗（代替两次 prompt；令牌用密码框，不明文显示）
-function promptAddServer() {
-  byId('server-host').value = activeBase ? hostOf(activeBase) : '';
-  byId('server-token').value = '';
-  byId('server-err').textContent = '';
-  showModal('server-modal', '#server-host');
-}
-function closeServerModal() { hideModal('server-modal'); }
-function submitServerModal() {
-  const raw = byId('server-host').value.trim();
-  if (!raw) {
-    byId('server-err').textContent = '先填地址';
-    byId('server-host').focus();
-    return;
-  }
-  const b = normalizeServerBase(raw);
-  const tok = byId('server-token').value.trim();
-  closeServerModal();
-  if (!b) { switchTargetServer(''); return; }
-  // 令牌留空：这台以前存过令牌就沿用，不拿空串覆盖
-  const known = loadSavedServers().find(x => x.base === b);
-  if (tok || !known) switchTargetServer(b, tok);
-  else switchTargetServer(b);
 }

@@ -1,10 +1,15 @@
 # 部署面板自动升级 · 设计（U0）
 
-2026-11-13，协调者写。计划是用户批准过的《部署面板自动升级：把本机最新程序补丁到所有服务器》（U0–U7）。这份文档把计划里没写死的地方写死，是三位代理共用的约定：线上的字段名、文件怎么判、失败了怎么办，都以这里为准。写的时候发现和计划有出入的地方列在第 9 节。
+> **当前落地状态（主仓 `tools/deploy-dash/`）**：
+> - **U0–U3 已落地**：`deploy-dash-proto/src/upgrade.rs`、`deploy-agent` 传输/验签/事务替换/回滚/崩溃恢复、`deploy-dash` 升级数据层与 `deploy-dash.exe upgrade` CLI，以及内置 Web 控制台单服务推送均已迁入主仓。
+> - **Phase 1 & 4（测试、打包与文档）同步推进**：`scripts/stack/New-StackRelease.ps1` 已扩展支持打入 `deploy-dash.exe` / `deploy-dash-agent.exe` 并写 `agent` 指纹；`tools/deploy-dash/docs/UPGRADE-API.md` 已定稿；端到端、Web 走查及 CI 门禁已接入 `.github/workflows/windows-tests.yml`。
+> - **进行中 / 待补齐**：Web 服务推送 `svc_push` HMAC 签名对接、`NothingToDo` 客户端判定及二次回滚 `409 nothing_to_rollback` 闭环、以及 `U4/U5/U6/U7` 后续收尾。
 
-读法：第 1–3 节人人要读；第 4 节是协议（agent-server 实现，agent-client 调用）；第 5、6 节是代理一侧（agent-server）；第 7 节是面板一侧（agent-client、fleet-ui）；第 8 节是失败处理表；第 10 节是分工、顺序和验收。
+2026-11-13，协调者写。计划是用户批准过的《部署面板自动升级：把本机最新程序补丁到所有服务器》（U0–U7）。这份文档把计划里没写死的地方写死，是设计阶段共用的约定：线上的字段名、文件怎么判、失败了怎么办，都以这里为准；接口契约现已同步整理到 `tools/deploy-dash/docs/UPGRADE-API.md`。写的时候发现和计划有出入的地方列在第 9 节。
 
-哪里写得不对、实现不了、或者两条互相打架：不要自己悄悄改，写到 `UPGRADE-BOARD.md` 的「要协调者定」，我来改这份文档。字段只加不改这条规矩照旧（`schema` 仍是 1）。
+读法：第 1–3 节人人要读；第 4 节是协议（`deploy-agent` 实现，`deploy-dash` 调用）；第 5、6 节是代理一侧（`deploy-agent`）；第 7 节是面板一侧（`deploy-dash`）；第 8 节是失败处理表；第 10 节是分工、顺序和验收。
+
+哪里写得不对、实现不了、或者两条互相打架：不要自己悄悄改，先对齐 `UPGRADE-BOARD.md` 与 `UPGRADE-API.md`。字段只加不改这条规矩照旧（`schema` 仍是 1）。
 
 ## 1. 一次升级从头到尾
 
@@ -421,7 +426,7 @@ mock_upgrade_fail = ""     # 或 "down" / "swap" / "up" / "check" / "storage"：
 mock_upgrade_busy_secs = 0 # 假装后端要忙这么多秒才空下来
 ```
 
-mock 根目录下要先有一份小的假包（十几个文件、带 `release.json`），`deploy-agent-dev` 给一个参数生成它。
+mock 根目录下要先有一份测试夹具（`tools/deploy-dash/tests/mock-root.ps1` 自动构造假 `stack.ps1` 与可验证的 `rs-server.exe` 测试桩，也可搭配 `deploy-agent-dev` 生成 mock 环境）。
 
 ## 6. 代理自更新（`upgrade_agent` 任务）
 
@@ -455,7 +460,7 @@ pre_command = ""         # 摆包前先跑的一条命令（比如你自己的�
 parallel_uploads = 2
 ```
 
-「重新摆包」：有 `pre_command` 先跑它；再调 `scripts\stack\New-StackRelease.ps1 -Spec <stage_spec> -OutDir <source_dir 的上一级> -NoZip -Force`（这个脚本属于主线，只调用、不改；参数以脚本现在的为准）。两步的输出都显示在升级抽屉里，退出码不是 0 就停下并显示最后几行。脚本的确切用法由 agent-client 读脚本定，写进 `UPGRADE-API.md`。
+「重新摆包」：有 `pre_command` 先跑它；再调 `scripts\stack\New-StackRelease.ps1 -Spec <stage_spec> -OutDir <source_dir 的上一级> -NoZip -Force`（现已支持通过 `deploy_dash_exe` / `deploy_agent_exe` 一并打入工具与 `agent` 元数据）。两步的输出都显示在升级抽屉里，退出码不是 0 就停下并显示最后几行。脚本与协议的确切用法见 `tools/deploy-dash/docs/UPGRADE-API.md`。
 
 **配套的代理 exe**：面板 exe 旁边的 `deploy-dash-agent.exe`。清单里的 `agent` 就是它（种类 `headless`）。服务器上跑的是 `panel` 种类的代理（面板 exe 自己的 `--agent` 身份）时，这一版不给它升代理，预览里写「这台的代理就是面板程序，跟面板一起换」。
 
@@ -470,7 +475,7 @@ parallel_uploads = 2
 - **代理**：包升完以后，这台的代理 exe 和配套的不一样、又是 `headless` 种类，就接着下 `upgrade_agent`。代理没升成不算这台失败，但结果里要写出来。
 - 面板中途关了或断了：代理那头照样做完。面板再连上时读任务和历史，把结果补上。
 
-数据层给界面用的类型和函数由 agent-client 先出一份骨架（能编过，函数体可以先空着），写成 `remote\agent-client\UPGRADE-API.md`，fleet-ui 照它接。
+数据层给界面用的类型和函数及 HTTP 接口规范见 `tools/deploy-dash/docs/UPGRADE-API.md`，界面层照它接。
 
 ### 7.3 存档
 
@@ -542,19 +547,20 @@ deploy-dash.exe upgrade --source <目录> (--all | --servers <名字,名字>)
 3. **本机改过的文件不覆盖。** 计划只说预览里标出来。清单里有 `config/DbOption.factory.toml`，服务器上的库口令就写在它里面，所以定成缺省保留、点名才覆盖（5.2）。
 4. **服务器上已经有的内容不重传。** 计划说「只传服务器上没有的内容」，这里把「有」定得更宽：磁盘上任何路径有同样的内容都算（4.4）。
 5. **升级前服务不正常就不动手**（5.4 第 1 步），计划没写。不然升完检查不过、换回之后还是不过，分不清是谁的问题。
-6. **debug 版里给 sha2 开优化。** 交付的 exe 一直是 debug 版，不开的话 600 MB 要算半分钟。在 `spike\Cargo.toml` 的 `[profile.dev.package]` 加 `sha2 = { opt-level = 3 }`（由 agent-server 加；会让依赖它的包重编一次）。
+6. **debug 版里给 sha2 开优化（按需）。** 交付的 exe 若需算大文件散列，可在 `tools/deploy-dash/Cargo.toml` 的 `[profile.dev.package]` 评估 `sha2 = { opt-level = 3 }`（或者使用 release 构建）。
 
-## 10. 分工、顺序、验收
+## 10. 分工、顺序与验收
 
-板：`remote\UPGRADE-BOARD.md`（规矩、端口、进度都在那里）。老板 `BOARD.md` 不再往里写升级的事。
+协作板：`tools/deploy-dash/docs/UPGRADE-BOARD.md`（现已汇总迁入主仓）。
 
-| 代号 | 活 | 能改的文件 |
+| 模块/环节 | 负责内容 | 主要文件路径 |
 |---|---|---|
-| `agent-server` | U0 的协议类型和夹具；U1 传输；U2 应用与换回；U5 自更新的库里那部分；mock 支持（5.10） | `deploy-dash-proto\**`、`deploy-agent\**`、`spike\Cargo.toml` 里 sha2 那一行 |
-| `agent-client` | 把写了一半的「只看」驱动关到特性开关后面；U3 数据层和命令行；U5 两个入口接 `--takeover` 和 `upgrade-key`；U6 的数据层；U7 的本机两套沙盒和云服务器实测、安装说明 | `deploy-dash\src\data\upgrade.rs`（新）、`data\mod.rs`、`data\remote.rs`、`data\stack.rs`、`agent_adapter.rs`、`headless_agent.rs`、`watch.rs`、`main.rs`、`http.rs`、`deploy-dash\Cargo.toml` |
-| `fleet-ui` | U4 界面；存档两项；U6 的开关和触发；界面自检场景和截图 | `client_store.rs`、`fleet_state.rs`、`ui\upgrade.rs`（新）、`ui\fleet.rs`、`ui\sheets.rs`、`ui\header.rs`、`ui\mod.rs`、`app.rs`、`state.rs`、`selftest.rs` |
+| 服务端协议与传输/应用 | U0 协议类型与夹具；U1 传输与验签；U2 应用与换回；U5 自更新底层；mock 支持（5.10） | `tools/deploy-dash/deploy-dash-proto/**`、`tools/deploy-dash/deploy-agent/**` |
+| 面板数据层与 CLI | U3 数据层和 `deploy-dash.exe upgrade`；U5 两入口接 `--takeover` 与 `upgrade-key`；U6 数据层；打包与说明 | `tools/deploy-dash/deploy-dash/src/{data/upgrade.rs, upgrade_cli.rs, headless_agent.rs, main.rs, http.rs}` |
+| 面板与 Web 界面 | U4 界面；存档两项；U6 开关和触发；Web 分段组装与走查 | `tools/deploy-dash/deploy-dash/src/{client_store.rs, fleet_state.rs, ui/**}`、`tools/deploy-dash/web/build/**` |
+| 打包、测试门禁、CI 与文档 | 测试脚本修复、主仓打包携带工具、stack `__lib` 回归、Windows CI、文档体系重整 | `tools/deploy-dash/tests/**`、`tools/deploy-dash/docs/**`、`scripts/stack/**`、`.github/workflows/windows-tests.yml` |
 
-顺序：agent-server 先交「协议类型可编」（板上记一行），agent-client 和 fleet-ui 等这一行再用类型；agent-client 先交数据层骨架和 `UPGRADE-API.md`（板上记一行），fleet-ui 等这一行再接数据层。等的时候做不依赖别人的部分，不要空转。
+（注：原 `UPGRADE-DESIGN.md` 为早期多会话设计契约，现全部源码已整合至主仓 `tools/deploy-dash/` 下统一维护。）
 
 验收（每条都要有实际跑出来的证据，写进各自的汇报）：
 

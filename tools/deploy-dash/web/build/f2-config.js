@@ -1,0 +1,321 @@
+// =========================================================================
+// 工程配置、端口校验与保存/重新部署
+// =========================================================================
+let lastConfigGuard = null;
+
+function setSelectValueWithFallback(id, val, defVal) {
+  const sel = byId(id);
+  if (!sel) return;
+  const v = String(val || defVal || '');
+  if (v && ![...sel.options].some(o => o.value === v)) {
+    const opt = document.createElement('option');
+    opt.value = v;
+    opt.textContent = v;
+    sel.appendChild(opt);
+  }
+  sel.value = v;
+}
+
+function renderConfigExtras(cfg) {
+  const bc = (cfg && cfg.backend_config) || {};
+  const generated = !!(bc.generated || (lastStatus && lastStatus.backend_config_generated));
+  const anyRun = !!(lastStatus && (lastStatus.services || []).some(s => s.pid > 0 || s.state === 'ok'));
+  setHidden('cfg-lock-banner', !generated && !anyRun);
+  if (generated || anyRun) {
+    const parts = [];
+    if (generated) {
+      parts.push('后端配置（work/backend/DbOption.toml）已生成并处于默认锁定状态：仅保存 stack.toml 不会自动重新生成已存在的 DbOption.toml；如需同步端口/工程参数或重新部署，请点「保存并重新部署」。');
+    }
+    if (anyRun) {
+      parts.push('当前有服务在运行：「只保存」会被代理拒绝，请先「全部停止」或直接使用「保存并重新部署」。');
+    }
+    setText('cfg-lock-text', parts.join(' '));
+  }
+
+  const drift = (Array.isArray(bc.drift) && bc.drift.length) ? bc.drift : ((lastStatus && lastStatus.drift) || []);
+  setHidden('cfg-drift-box', !drift.length);
+  if (drift.length) {
+    setHtml('cfg-drift-body', drift.map(d =>
+      `<tr><td class="cell-mono">${esc(d.key)}</td><td class="cell-mono">${esc(d.want)}</td><td class="cell-mono">${esc(d.have)}</td></tr>`
+    ).join(''));
+  }
+
+  const g = (cfg && cfg.guard) || (lastStatus && lastStatus.guard) || null;
+  setHidden('cfg-guard-box', !g);
+  if (g) {
+    const items = [
+      ['开工内存线', g.min_commit_free_gb > 0 ? `${fmtGb(g.min_commit_free_gb)} GB` : '未配'],
+      ['收摊内存线', g.abort_commit_free_gb > 0 ? `${fmtGb(g.abort_commit_free_gb)} GB` : '未配'],
+      ['后端上限', g.max_backend_gb > 0 ? `${fmtGb(g.max_backend_gb)} GB` : '未配'],
+      ['磁盘红线', `${fmtGb(g.min_disk_free_gb > 0 ? g.min_disk_free_gb : 2)} GB`],
+      ['保护端口', Array.isArray(g.protect_ports) && g.protect_ports.length ? g.protect_ports.join(', ') : '无']
+    ];
+    setHtml('cfg-guard-grid', items.map(([k, v]) =>
+      `<div class="cfg-guard-item"><span class="k">${esc(k)}</span><span class="v">${esc(v)}</span></div>`
+    ).join(''));
+  }
+}
+
+async function loadConfig() {
+  const base = activeBase, ep = switchEpoch;
+  const msg = byId('cfg-msg');
+  try {
+    const res = await api('/v1/config', {}, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
+    const p = res.project || {};
+    byId('cfg-e3d-root').value = p.e3d_root || '';
+    byId('cfg-name').value = p.name || '';
+    byId('cfg-dir').value = p.dir || '';
+    byId('cfg-code').value = p.code || '';
+    setSelectValueWithFallback('cfg-version', p.e3d_version, 'e3d31');
+    byId('cfg-mdb').value = p.mdb || 'ALL';
+    const svcs = {};
+    for (const s of (res.services || [])) svcs[s.name] = s.port;
+    byId('cfg-port-db').value = svcs.database || 8009;
+    byId('cfg-port-be').value = svcs.backend || 8022;
+    byId('cfg-port-rs').value = svcs.rs_server || 9098;
+    byId('cfg-port-fe').value = svcs.frontend || 3100;
+    byId('cfg-loopback').value = String(!!(res.listen && res.listen.loopback_only));
+    lastConfigGuard = res.guard || null;
+    renderConfigExtras(res);
+    msg.textContent = '';
+  } catch (e) {
+    if (base !== activeBase || ep !== switchEpoch) return;
+    if (e && e.status === 401) return;
+    msg.className = 'form-msg field-msg err';
+    msg.textContent = '读取失败: ' + errWhy(e);
+  }
+}
+
+function readConfigForm() {
+  return {
+    e3d_root: byId('cfg-e3d-root').value.trim(),
+    name: byId('cfg-name').value.trim(),
+    dir: byId('cfg-dir').value.trim(),
+    code: byId('cfg-code').value.trim(),
+    e3d_version: (byId('cfg-version').value || '').trim() || 'e3d31',
+    mdb: byId('cfg-mdb').value.trim() || 'ALL'
+  };
+}
+
+function readServicesForm() {
+  return {
+    database: Number(byId('cfg-port-db').value),
+    backend: Number(byId('cfg-port-be').value),
+    rs_server: Number(byId('cfg-port-rs').value),
+    frontend: Number(byId('cfg-port-fe').value),
+    loopback_only: byId('cfg-loopback').value === 'true'
+  };
+}
+
+function validateProjectAndPorts(proj, svcs, requireProject, guardObj) {
+  if (requireProject) {
+    if (!proj.e3d_root || !proj.name || !proj.code) {
+      return '请填写 E3D 根目录、工程名称与工程代号';
+    }
+  }
+  const fields = [
+    ['E3D 根目录', proj.e3d_root],
+    ['工程名称', proj.name],
+    ['工程子目录', proj.dir],
+    ['工程代号', proj.code],
+    ['MDB 名称', proj.mdb],
+    ['E3D 版本', proj.e3d_version]
+  ];
+  if (svcs && svcs.stack_name) fields.push(['站点名称', svcs.stack_name]);
+  for (const [label, val] of fields) {
+    const v = String(val || '');
+    if (v.length > 260) return `${label} 不能超过 260 个字符`;
+    if (/["\x00-\x1f\x7f]/.test(v)) return `${label} 不能包含双引号或控制字符`;
+  }
+  if (proj.dir) {
+    if (/[\\/:]/.test(proj.dir) || proj.dir === '.' || proj.dir === '..') {
+      return '工程子目录只能是一段文件夹名称，不能含斜杠、冒号或 . / ..';
+    }
+  }
+  if (proj.code && !/^\d+$/.test(proj.code)) {
+    return '工程代号必须是整数';
+  }
+  for (const [label, val] of [['工程名称', proj.name], ['MDB 名称', proj.mdb], ['E3D 版本', proj.e3d_version]]) {
+    if (/[\\/]/.test(String(val || ''))) return `${label} 不能包含斜杠`;
+  }
+  const ports = [
+    ['数据库', svcs.database],
+    ['后端', svcs.backend],
+    ['rs-server', svcs.rs_server],
+    ['前端', svcs.frontend]
+  ];
+  const seen = new Map();
+  const prot = new Set((guardObj && Array.isArray(guardObj.protect_ports)) ? guardObj.protect_ports : []);
+  for (const [label, p] of ports) {
+    if (!Number.isInteger(p) || p < 1 || p > 65535) {
+      return `${label}端口必须是 1 到 65535 之间的整数`;
+    }
+    if (seen.has(p)) {
+      return `${seen.get(p)}端口与${label}端口不能重复（${p}）`;
+    }
+    seen.set(p, label);
+    if (prot.has(p)) {
+      return `${label}端口 ${p} 在保护名单 protect_ports 中，不能使用`;
+    }
+  }
+  return '';
+}
+
+async function waitJobDone(jobId, timeoutMs = 120000, overrideBase = null, overrideToken = null, expectedEp = null) {
+  if (!jobId) throw new Error('服务器未返回任务编号');
+  const end = Date.now() + timeoutMs;
+  const apiOpts = overrideToken !== null ? { silentAuth: true } : {};
+  while (Date.now() < end) {
+    if (expectedEp !== null && expectedEp !== switchEpoch) {
+      throw new Error('已切换服务器，等待任务已中止');
+    }
+    const res = await api('/v1/jobs/' + encodeURIComponent(jobId), apiOpts, overrideBase, overrideToken);
+    const j = res.job || res;
+    if (j && j.state && j.state !== 'running' && j.state !== 'queued') {
+      if (j.state !== 'done') {
+        throw new Error(j.message || `任务 #${jobId} 状态异常: ${j.state}`);
+      }
+      if (j.exit_code !== 0) {
+        let extra = '';
+        if (Array.isArray(j.busy_reasons) && j.busy_reasons.length) {
+          extra = '：' + j.busy_reasons.join('；');
+        } else if (j.result && j.result.doctor && Array.isArray(j.result.doctor.problems) && j.result.doctor.problems.length) {
+          extra = '：' + j.result.doctor.problems.map(p => p.what + (p.result ? `(${p.result})` : '')).join('；');
+        } else {
+          try {
+            const out = await api(`/v1/jobs/${encodeURIComponent(jobId)}/output?after=0&max=20`, apiOpts, overrideBase, overrideToken);
+            const tail = (out.lines || []).slice(-3).map(x => typeof x === 'string' ? x : (x && x.text) || '').filter(Boolean);
+            if (tail.length) extra = '：' + tail.join(' | ');
+          } catch (_) {}
+        }
+        const err = new Error((j.message || `任务 #${jobId} 失败（退出码 ${j.exit_code}）`) + extra);
+        err.job = j;
+        throw err;
+      }
+      return j;
+    }
+    await sleep(1000);
+  }
+  throw new Error('等待后台任务超时');
+}
+
+async function saveConfigOnly() {
+  const msg = byId('cfg-msg');
+  const proj = readConfigForm();
+  const svcs = readServicesForm();
+  const vErr = validateProjectAndPorts(proj, svcs, true, lastConfigGuard);
+  if (vErr) {
+    msg.className = 'form-msg field-msg err';
+    msg.textContent = vErr;
+    return;
+  }
+  const ok = await askConfirm({
+    title: '保存工程与端口配置？',
+    body: '将写入 stack.toml 并运行自检（要求所有服务当前已停止）。',
+    okLabel: '保存配置'
+  });
+  if (!ok) return;
+
+  const base = activeBase, ep = switchEpoch;
+  try {
+    msg.className = 'form-msg';
+    msg.textContent = '1/2 正在保存工程配置并自检…';
+    const res = await api('/v1/config/project', {
+      method: 'PUT',
+      body: JSON.stringify(Object.assign({}, proj, { confirm: true, note: 'web-dashboard' }))
+    }, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
+    const jid = res.job_id != null ? res.job_id : (res.job && res.job.id != null ? res.job.id : res.id);
+    if (jid) await waitJobDone(jid, 60000, base, null, ep);
+    if (base !== activeBase || ep !== switchEpoch) return;
+
+    msg.textContent = '2/2 正在保存服务端口…';
+    await api('/v1/config/services', {
+      method: 'PUT',
+      body: JSON.stringify(svcs)
+    }, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
+    msg.className = 'form-msg field-msg ok';
+    msg.textContent = '工程与端口配置已保存并同步到底层配置';
+    refreshNow(base);
+    loadConfig();
+  } catch (e) {
+    if (base !== activeBase || ep !== switchEpoch) return;
+    msg.className = 'form-msg field-msg err';
+    msg.textContent = '保存失败: ' + e.message;
+  }
+}
+
+async function saveAndRedeploy() {
+  const msg = byId('cfg-msg');
+  const btn = byId('btn-save-redeploy');
+  const proj = readConfigForm();
+  const svcs = readServicesForm();
+  const vErr = validateProjectAndPorts(proj, svcs, true, lastConfigGuard);
+  if (vErr) {
+    msg.className = 'form-msg field-msg err';
+    msg.textContent = vErr;
+    return;
+  }
+  const ok = await askConfirm({
+    title: '保存并重新部署？',
+    body: '会先停止所有在运行的服务，写入工程和端口配置并自检，然后重新启动全套服务。',
+    okLabel: '保存并重新部署',
+    danger: true
+  });
+  if (!ok) return;
+
+  const base = activeBase, ep = switchEpoch;
+  btn.disabled = true;
+  try {
+    const st = await api('/v1/status', {}, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
+    const anyUp = (st.services || []).some(s => s.pid > 0 || s.state === 'ok');
+    if (anyUp) {
+      msg.className = 'form-msg';
+      msg.textContent = '1/4 正在停止运行中的服务…';
+      const dj = await api('/v1/jobs', {
+        method: 'POST',
+        body: JSON.stringify({ kind: 'down', args: { force: false }, confirm: true, note: 'web-redeploy' })
+      }, base);
+      if (base !== activeBase || ep !== switchEpoch) return;
+      await waitJobDone(dj.job_id != null ? dj.job_id : (dj.job && dj.job.id != null ? dj.job.id : dj.id), 90000, base, null, ep);
+      if (base !== activeBase || ep !== switchEpoch) return;
+    }
+    msg.className = 'form-msg';
+    msg.textContent = '2/4 正在保存工程配置并自检…';
+    const cj = await api('/v1/config/project', {
+      method: 'PUT',
+      body: JSON.stringify(Object.assign({}, proj, { confirm: true, note: 'web-redeploy' }))
+    }, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
+    await waitJobDone(cj.job_id != null ? cj.job_id : (cj.job && cj.job.id != null ? cj.job.id : cj.id), 90000, base, null, ep);
+    if (base !== activeBase || ep !== switchEpoch) return;
+
+    msg.textContent = '3/4 正在保存服务端口并同步底层配置…';
+    await api('/v1/config/services', {
+      method: 'PUT',
+      body: JSON.stringify(svcs)
+    }, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
+
+    msg.textContent = '4/4 正在重新启动全栈服务…';
+    const uj = await api('/v1/jobs', {
+      method: 'POST',
+      body: JSON.stringify({ kind: 'up', args: {}, confirm: false, note: 'web-redeploy' })
+    }, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
+    const uid = uj.job_id != null ? uj.job_id : (uj.job && uj.job.id != null ? uj.job.id : uj.id);
+    if (uid != null) myJobs.add(String(uid));
+    msg.className = 'form-msg field-msg ok';
+    msg.textContent = '已触发重新部署启动，请查看概览状态';
+    switchView('overview');
+  } catch (e) {
+    if (base !== activeBase || ep !== switchEpoch) return;
+    msg.className = 'form-msg field-msg err';
+    msg.textContent = '重新部署失败: ' + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+}

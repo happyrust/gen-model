@@ -46,6 +46,7 @@ smol = { opt-level = 3 }
 gpui-pre = { opt-level = 3 }
 gpui-pre-platform = { opt-level = 3 }
 gpui-pre-sum-tree = { opt-level = 3 }
+sha2 = { opt-level = 3 }
 
 [profile.release]
 strip = "symbols"

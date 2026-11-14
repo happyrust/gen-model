@@ -16,6 +16,8 @@
       这样换新一版、解压覆盖时不会把用户改过的配置盖掉。
   开始.cmd / start.cmd   停止.cmd / stop.cmd   状态.cmd / status.cmd
   安装和测试说明.md / README.txt   release.json
+  （可选，配了 sources.deploy_dash_exe / deploy_agent_exe 时）：
+    deploy-dash.exe  deploy-dash-agent.exe  VC++ 运行时的 DLL（随工具目录提供；缺省在包根目录，可用 deploy_tools_dir 调整）
   bin\        surreal.exe  aios-database.exe  rs-server.exe  VC++ 运行时的 DLL   nginx\nginx.exe  nginx\conf\mime.types
   config\     DbOption.factory.toml（后端配置的模板）
   resource\   后端的 resource     schema\   E3D 库结构定义     web\   plant-ui 网页版     www\   plant3d-web 的构建产物
@@ -41,7 +43,12 @@ $stageMarker = '.stack-release-stage'
 function Fail([string]$Message) { Write-Host "✗ $Message" -ForegroundColor Red; exit 2 }
 function Step([string]$Message) { Write-Host $Message }
 function Opt($Object, [string]$Name, $Default = $null) {
-    if ($null -ne $Object -and $null -ne $Object.PSObject.Properties[$Name] -and $null -ne $Object.$Name) { return $Object.$Name }
+    if ($null -eq $Object) { return $Default }
+    if ($Object -is [System.Collections.IDictionary]) {
+        if ($Object.Contains($Name) -and $null -ne $Object[$Name]) { return $Object[$Name] }
+        return $Default
+    }
+    if ($null -ne $Object.PSObject.Properties[$Name] -and $null -ne $Object.$Name) { return $Object.$Name }
     return $Default
 }
 function New-Folder([string]$Path) { [void][System.IO.Directory]::CreateDirectory($Path) }
@@ -67,6 +74,19 @@ function Get-Source([string]$Key, [switch]$Optional) {
     if (-not $value) { if ($Optional) { return '' }; Fail "说明文件的 sources 里缺 $Key" }
     if (-not (Test-Path -LiteralPath $value)) { Fail "sources.$Key 指的东西不存在：$value" }
     return (Resolve-Path -LiteralPath $value).Path
+}
+
+function Get-ExeVersionString([string]$ExePath, [string]$Fallback = '') {
+    if ($ExePath -and (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
+        try {
+            $vi = (Get-Item -LiteralPath $ExePath).VersionInfo
+            foreach ($cand in @($vi.ProductVersion, $vi.FileVersion)) {
+                $t = "$cand".Trim()
+                if ($t) { return $t }
+            }
+        } catch { }
+    }
+    return $Fallback
 }
 
 # ───────────── 摆包的目录：只动自己建的 ─────────────
@@ -116,13 +136,50 @@ if ($rsExe) { Copy-One $rsExe 'bin\rs-server.exe' }
 Copy-One (Get-Source 'nginx_exe') 'bin\nginx\nginx.exe'
 Copy-One (Get-Source 'nginx_mime_types') 'bin\nginx\conf\mime.types'
 
+# 部署工具（可选，向后兼容）：deploy-dash.exe 与 deploy-dash-agent.exe
+$deployDashExe = Get-Source 'deploy_dash_exe' -Optional
+$deployAgentExe = Get-Source 'deploy_agent_exe' -Optional
+$deployToolsDir = ([string](Opt $s 'deploy_tools_dir' '')).Trim().TrimStart('/', '\').TrimEnd('/', '\').Replace('/', '\')
+if ($deployToolsDir -and ($deployToolsDir -match '(^|[\\/])\.\.([\\/]|$)' -or $deployToolsDir -match ':')) {
+    Fail "deploy_tools_dir 只能写包内相对子目录（或留空放根目录），现在是「$deployToolsDir」"
+}
+function Get-ToolRel([string]$FileName) {
+    if ($deployToolsDir) { return "$deployToolsDir\$FileName" }
+    return $FileName
+}
+$deployDashRel = ''
+$deployAgentRel = ''
+if ($deployDashExe) {
+    $deployDashRel = Get-ToolRel 'deploy-dash.exe'
+    Copy-One $deployDashExe $deployDashRel
+}
+if ($deployAgentExe) {
+    $deployAgentRel = Get-ToolRel 'deploy-dash-agent.exe'
+    Copy-One $deployAgentExe $deployAgentRel
+}
+if ($deployDashRel -or $deployAgentRel) {
+    $pickedTools = @($deployDashRel, $deployAgentRel) | Where-Object { $_ } | ForEach-Object { $_.Replace('\', '/') }
+    Step "  部署工具：$($pickedTools -join '、')"
+}
+
 # VC++ 运行时：从打包机的 System32 拷到程序旁边（和 New-LocalRelease.ps1 同一份名单），目标机不用另装。
+# 当打包了部署工具到根目录（或非 bin\ 子目录）时，也一并随工具目录提供 VC++ 运行时 DLL（可通过 copy_vc_runtime_to_tools_dir 关掉）。
 $vcNames = 'concrt140.dll', 'msvcp140.dll', 'msvcp140_1.dll', 'msvcp140_2.dll', 'msvcp140_atomic_wait.dll', 'msvcp140_codecvt_ids.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'vcruntime140_threads.dll'
+$vcToToolsRaw = Opt $s 'copy_vc_runtime_to_tools_dir' $null
+if ($null -eq $vcToToolsRaw) { $vcToToolsRaw = Opt $s 'copy_vc_runtime_to_root' $null }
+$hasDeployTools = [bool]($deployDashExe -or $deployAgentExe)
+$copyVcToTools = $hasDeployTools -and ($deployToolsDir -ine 'bin') -and ($(if ($null -ne $vcToToolsRaw) { [bool]$vcToToolsRaw } else { $true }))
+$toolVcDlls = @()
 $vcVersion = ''
 foreach ($dll in $vcNames) {
     $from = Join-Path $env:SystemRoot "System32\$dll"
     if (-not (Test-Path -LiteralPath $from)) { Fail "这台打包机上没有 $from。先装 VC++ 2015–2022 运行时（x64）再打包" }
     Copy-One $from "bin\$dll"
+    if ($copyVcToTools) {
+        $toolDllRel = Get-ToolRel $dll
+        Copy-One $from $toolDllRel
+        $toolVcDlls += $toolDllRel.Replace('\', '/')
+    }
     if (-not $vcVersion) { $vcVersion = [string](Get-Item -LiteralPath $from).VersionInfo.FileVersion }
 }
 $vcInstaller = Get-Source 'vc_redist_installer' -Optional
@@ -275,8 +332,48 @@ foreach ($pair in @(@('stack.cmd', 'stack.cmd'), @('stack-up.cmd', 'start.cmd'),
 Write-Text 'stack.default.toml' (Read-Text (Join-Path $here 'package\stack.default.toml')) $utf8Bom
 Write-Text 'stack.example.toml' (Read-Text (Join-Path $here 'stack.example.toml')) $utf8Bom
 
+# 合并部署工具部件元数据（若 spec.components 未显式列出或未补 path 时自动填充）
 $created = Get-Date
-$components = @(Opt $s 'components' @())
+$rawComponents = @(Opt $s 'components' @())
+$componentsList = New-Object System.Collections.ArrayList
+foreach ($c in $rawComponents) {
+    $d = [ordered]@{}
+    if ($c -is [System.Collections.IDictionary]) {
+        foreach ($k in $c.Keys) { $d[$k] = $c[$k] }
+    } else {
+        foreach ($p in $c.PSObject.Properties) { $d[$p.Name] = $p.Value }
+    }
+    [void]$componentsList.Add([pscustomobject]$d)
+}
+
+function Ensure-ToolComponent([string[]]$Ids, [string]$DefaultId, [string]$DefaultTitle, [string]$RelPath, [string]$ExeSource, [string]$SpecVer) {
+    if (-not $RelPath) { return }
+    $unixRel = $RelPath.Replace('\', '/')
+    $hit = $null
+    foreach ($c in $componentsList) {
+        if ($Ids -contains [string](Opt $c 'id' '')) { $hit = $c; break }
+    }
+    $fallbackVer = if ($SpecVer) { $SpecVer } else { '0.1.0' }
+    $ver = Get-ExeVersionString $ExeSource $fallbackVer
+    if ($null -eq $hit) {
+        [void]$componentsList.Add([pscustomobject][ordered]@{
+            id      = $DefaultId
+            title   = $DefaultTitle
+            version = $ver
+            path    = $unixRel
+            source  = 'gen-model/tools/deploy-dash'
+            dirty   = $false
+        })
+    } else {
+        if (-not (Opt $hit 'path' '')) { Add-Member -InputObject $hit -NotePropertyName 'path' -NotePropertyValue $unixRel -Force }
+        if (-not (Opt $hit 'version' '')) { Add-Member -InputObject $hit -NotePropertyName 'version' -NotePropertyValue $ver -Force }
+    }
+}
+
+Ensure-ToolComponent @('deploy-dash', 'deploy_dash', 'panel') 'deploy-dash' '部署面板 deploy-dash' $deployDashRel $deployDashExe ([string](Opt $s 'deploy_dash_version' ''))
+Ensure-ToolComponent @('deploy-agent', 'deploy_agent', 'deploy-dash-agent', 'deploy_dash_agent', 'agent') 'deploy-agent' '无界面代理 deploy-dash-agent' $deployAgentRel $deployAgentExe ([string](Opt $s 'deploy_agent_version' ''))
+$components = $componentsList.ToArray()
+
 $notIncluded = @(Opt $s 'not_included_fixes' @())
 $componentLines = @()
 foreach ($c in $components) {
@@ -350,7 +447,7 @@ foreach ($file in @(Get-ChildItem -LiteralPath $stage -Recurse -File -Force)) {
     $relative = $file.FullName.Substring($stage.Length + 1)
     if ($relative -eq $stageMarker) { continue }
     if ($file.Name -like 'DbOption*.toml' -and $relative -ne 'config\DbOption.factory.toml') { $bad += $relative }
-    elseif ($file.Name -like '.env*' -or $file.Name -like '*.pem' -or $file.Name -like '*.pfx' -or $file.Name -like 'id_rsa*' -or $file.Name -like '*.key') { $bad += $relative }
+    elseif ($file.Name -like '.env*' -or $file.Name -like '*.pem' -or $file.Name -like '*.pfx' -or $file.Name -like 'id_rsa*' -or $file.Name -like '*.key' -or $file.Name -ieq 'agent.token') { $bad += $relative }
     elseif ($relative -like 'web\config.json') { $bad += $relative }
     # 用户自己的配置不进包：进了包，换新一版时解压就会把用户改过的那份盖掉。
     elseif ($relative -eq 'stack.toml') { $bad += $relative }
@@ -375,11 +472,42 @@ foreach ($f in $files) { $byPath[$f.path] = $f }
 $componentDocs = @()
 foreach ($c in $components) {
     $entry = [ordered]@{}
-    foreach ($p in $c.PSObject.Properties) { $entry[$p.Name] = $p.Value }
+    if ($c -is [System.Collections.IDictionary]) {
+        foreach ($k in $c.Keys) { $entry[$k] = $c[$k] }
+    } else {
+        foreach ($p in $c.PSObject.Properties) { $entry[$p.Name] = $p.Value }
+    }
     $main = [string](Opt $c 'path' '')
     if ($main -and $byPath.ContainsKey($main)) { $entry['bytes'] = $byPath[$main].bytes; $entry['sha256'] = $byPath[$main].sha256 }
     $componentDocs += $entry
 }
+
+# 兼容 deploy-dash-proto::UpgradeManifest::agent（kind/version/sha256/bytes）
+$agentDoc = $null
+if ($deployAgentRel) {
+    $agentUnix = $deployAgentRel.Replace('\', '/')
+    $agentFile = $byPath[$agentUnix]
+    $agentComp = $componentDocs | Where-Object { $_['id'] -in @('deploy-agent', 'deploy_agent', 'deploy-dash-agent', 'deploy_dash_agent', 'agent') } | Select-Object -First 1
+    $agentVer = ''
+    if ($null -ne $agentComp -and $agentComp.Contains('version') -and $agentComp['version']) { $agentVer = [string]$agentComp['version'] }
+    if (-not $agentVer) { $agentVer = Get-ExeVersionString $deployAgentExe ([string](Opt $s 'deploy_agent_version' '0.1.0')) }
+    $agentDoc = [ordered]@{
+        kind    = [string](Opt $s 'deploy_agent_kind' 'headless')
+        version = $agentVer
+        sha256  = [string]$agentFile.sha256
+        bytes   = [int64]$agentFile.bytes
+    }
+}
+
+$vcRuntimeDoc = [ordered]@{
+    version        = $vcVersion
+    app_local_dlls = $vcNames
+    installer      = $(if ($vcInstaller) { 'redist/VC_redist.x64.exe' } else { '' })
+}
+if ($toolVcDlls.Count -gt 0) {
+    $vcRuntimeDoc['tools_app_local_dlls'] = $toolVcDlls
+}
+
 $manifest = [ordered]@{
     schema = 1
     name = $name
@@ -389,7 +517,7 @@ $manifest = [ordered]@{
     entry = [ordered]@{ script = 'stack.ps1'; version = $entryVersion; config = 'stack.toml'; default_config = 'stack.default.toml'; config_note = '包里只带 stack.default.toml；stack.toml 在第一次「开始」时照它生成，是用户自己的，不在包里' }
     default_ports = Opt $s 'default_ports'
     components = $componentDocs
-    vc_runtime = [ordered]@{ version = $vcVersion; app_local_dlls = $vcNames; installer = $(if ($vcInstaller) { 'redist/VC_redist.x64.exe' } else { '' }) }
+    vc_runtime = $vcRuntimeDoc
     release_note = [string](Opt $s 'release_note' '')
     supersedes = @(Opt $s 'supersedes' @())
     included_note = [string](Opt $s 'included_note' '')
@@ -406,6 +534,21 @@ $manifest = [ordered]@{
     notes = @(Opt $s 'notes' @())
     totals = [ordered]@{ files = $files.Count + 1; bytes_without_manifest = $totalBytes }
     files = $files
+}
+if ($null -ne $agentDoc) {
+    $manifest['agent'] = $agentDoc
+}
+if ($deployDashRel -or $deployAgentRel) {
+    $toolsMeta = [ordered]@{}
+    if ($deployDashRel) {
+        $u = $deployDashRel.Replace('\', '/')
+        $toolsMeta['deploy_dash'] = [ordered]@{ path = $u; bytes = $byPath[$u].bytes; sha256 = $byPath[$u].sha256 }
+    }
+    if ($deployAgentRel) {
+        $u = $deployAgentRel.Replace('\', '/')
+        $toolsMeta['deploy_agent'] = [ordered]@{ path = $u; kind = $agentDoc.kind; version = $agentDoc.version; bytes = $byPath[$u].bytes; sha256 = $byPath[$u].sha256 }
+    }
+    $manifest['deploy_tools'] = $toolsMeta
 }
 $manifestText = ($manifest | ConvertTo-Json -Depth 8) + "`n"
 [System.IO.File]::WriteAllText((Join-Path $stage 'release.json'), $manifestText, $utf8NoBom)
