@@ -623,6 +623,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "web-walk.js syntax check failed ($LASTEXITCODE)" }
           node tools/deploy-dash/web/build/build.js --check
           if ($LASTEXITCODE -ne 0) { throw "dashboard.html consistency check failed ($LASTEXITCODE)" }
+          node tools/deploy-dash/tests/web-unit.js
+          if ($LASTEXITCODE -ne 0) { throw "web panel unit checks failed ($LASTEXITCODE)" }
 
       - name: Install Rust stable
         shell: pwsh

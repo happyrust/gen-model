@@ -5163,7 +5163,31 @@ function setUploadProgress(pct, text) {
 // =========================================================================
 // 带 HMAC-SHA256 ("svc_push") 签名的分块上传、推送升级与回滚
 // =========================================================================
-async function buildSvcPushHeaders(bodyBytes, base, ep) {
+// 推包签名的「用途」：svc_push:<METHOD> <路径>[?k=v&k=v]。
+// 查询参数先解码、按键排序，再按 RFC 3986 重新编码（只留 A-Z a-z 0-9 - _ . ~，其余写成大写 %XX）。
+// 代理那头用同一条规则从它收到的请求重拼，所以签名换不了路由，也换不了 service / rel_path / offset 这些参数。
+function svcPushUse(method, urlPath) {
+  const s = String(urlPath || '');
+  const qi = s.indexOf('?');
+  let path = (qi < 0 ? s : s.slice(0, qi)).replace(/\/+$/, '');
+  if (!path) path = '/';
+  const enc = (v) => {
+    const bytes = new TextEncoder().encode(String(v));
+    let out = '';
+    for (const b of bytes) {
+      const unreserved = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b === 45 || b === 95 || b === 46 || b === 126;
+      out += unreserved ? String.fromCharCode(b) : '%' + (b < 16 ? '0' : '') + b.toString(16).toUpperCase();
+    }
+    return out;
+  };
+  const pairs = qi < 0 ? [] : Array.from(new URLSearchParams(s.slice(qi + 1)).entries());
+  pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0)));
+  let use = 'svc_push:' + String(method || '').toUpperCase() + ' ' + path;
+  pairs.forEach((kv, i) => { use += (i === 0 ? '?' : '&') + enc(kv[0]) + '=' + enc(kv[1]); });
+  return use;
+}
+
+async function buildSvcPushHeaders(bodyBytes, base, ep, method, urlPath) {
   if (base !== activeBase || ep !== switchEpoch) {
     throw new Error('已切换服务器，操作已中止');
   }
@@ -5201,7 +5225,7 @@ async function buildSvcPushHeaders(bodyBytes, base, ep) {
     throw new Error('服务器未返回升级一次性随机数');
   }
   const bodySha = sha256Hex(bodyBytes);
-  const signPayload = `aios-upgrade-v1\nsvc_push\n${nonceRes.nonce}\n${bodySha}`;
+  const signPayload = `aios-upgrade-v1\n${svcPushUse(method, urlPath)}\n${nonceRes.nonce}\n${bodySha}`;
   const sig = hmacSha256(keyBytes, signPayload);
   return {
     'X-Upgrade-Key-Id': keyId,
@@ -5217,12 +5241,12 @@ function localKeyIdSafe(id) {
 async function postSvcSigned(path, payloadObj, base, ep) {
   const bodyStr = JSON.stringify(payloadObj || {});
   const bodyBytes = new TextEncoder().encode(bodyStr);
-  const sigHeaders = await buildSvcPushHeaders(bodyBytes, base, ep);
+  const sigHeaders = await buildSvcPushHeaders(bodyBytes, base, ep, 'POST', path);
   return await api(path, { method: 'POST', body: bodyStr, headers: sigHeaders }, base);
 }
 
 async function uploadChunkRaw(urlPath, u8, base, ep) {
-  const sigHeaders = await buildSvcPushHeaders(u8, base, ep);
+  const sigHeaders = await buildSvcPushHeaders(u8, base, ep, 'PUT', urlPath);
   if (base !== activeBase || ep !== switchEpoch) {
     throw new Error('已切换服务器，上传已中止');
   }

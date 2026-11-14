@@ -346,7 +346,7 @@
 ### 6.8 自动升级（`/v1/upgrade/*`）
 
 - 鉴权：除 `Bearer` 令牌外，**交清单**（`PUT /v1/upgrade/sessions/<id>/manifest`）与**下升级任务**（`POST /v1/jobs` 的 `upgrade` / `rollback` / `upgrade_agent`）必须附带三个签名头：`X-Upgrade-Key-Id`、`X-Upgrade-Nonce`、`X-Upgrade-Signature`。
-- 签名文本四行（末尾无换行）：`aios-upgrade-v1\n<用途>\n<nonce>\n<请求体原始字节小写 sha256>`，算法为 `HMAC-SHA256(32字节密钥, 文本)` 输出小写 hex。用途：`manifest:<会话号>`、`job`、以及单服务推包 `svc_push`。
+- 签名文本四行（末尾无换行）：`aios-upgrade-v1\n<用途>\n<nonce>\n<请求体原始字节小写 sha256>`，算法为 `HMAC-SHA256(32字节密钥, 文本)` 输出小写 hex。用途：`manifest:<会话号>`、`job`、以及单服务推包 `svc_push:<METHOD> <路径>[?k=v&k=v]`（方法大写；路径去掉末尾 `/`；查询参数解码后按键排序，键和值按 RFC 3986 重新编码——只留 `A-Z a-z 0-9 - _ . ~`，其余字节写成大写 `%XX`；没有查询参数就不带 `?`）。
 - 会话号只允许 1–64 个 `[A-Za-z0-9_-]`；内容散列只允许 64 位小写 hex；所有清单文件路径必须通过安全校验且校验 `release_json.sha256`、`agent.sha256`。
 - `PUT /v1/upgrade/sessions/<id>/blobs/<sha256>?offset=<n>` 单块上限 **8 MiB**（`MAX_CHUNK_BYTES`）；`offset` 不等于服务端已收字节数时回 `409 offset_mismatch`（体同时包含 `ErrorBody` 字段与 `UpgradeBlobAck` 字段 `have` / `complete` / `sha256`）；收齐但 SHA-256 不对回 `422 hash_mismatch` 并删除 `.part`；磁盘不足回 `507 disk_full`。
 - 升级过程记录写 `applied\<seq>-<session>\journal.jsonl`（每步先写并 `fsync` 再落盘）；代理崩溃重启时自动执行崩溃恢复（未完成 `upgrade` 回滚并恢复服务、未完成 `rollback` 接着完成）；回滚成功后写入 `ROLLED_BACK` 标记消费该备份，无备份回滚返回 `409 nothing_to_rollback`。
@@ -356,7 +356,7 @@
 ### 6.9 单服务版本对比与推送升级（`/v1/services/*`）
 
 - 读操作：`GET /v1/services/versions`（只需 Bearer 令牌），纯只读二进制扫描版本与 SHA-256（**严禁执行任何本地或上传二进制**）。
-- 写入操作（需开启 `upgrade.key` 且全部校验 `X-Upgrade-*` HMAC-SHA256，用途固定 `"svc_push"`）：
+- 写入操作（需开启 `upgrade.key` 且全部校验 `X-Upgrade-*` HMAC-SHA256，用途见 6.8：`svc_push:<METHOD> <路径>[?k=v&k=v]`（方法大写；路径去掉末尾 `/`；查询参数解码后按键排序，键和值按 RFC 3986 重新编码——只留 `A-Z a-z 0-9 - _ . ~`，其余字节写成大写 `%XX`；没有查询参数就不带 `?`）。签名因此绑着路由和 `service` / `rel_path` / `offset` / `total` / `reset` / `finalize`，换一个就 `403 upgrade_signature`；同名查询参数出现两次回 `400`）：
   - `PUT /v1/services/upload`：单块上限 **4 MiB**；必须提供 `total > 0`、`offset + body.len() <= total` 且 `total <= 512 MiB`。
   - `POST /v1/services/compare-path`：路径必须位于 `root` 或显式配置的工程根/浏览根目录内，禁止盘符根目录枚举，单次扫描上限 20,000 文件；`stage: false` 时候选结果放在 `candidate` 字段，不污染 `staged`。
   - `POST /v1/services/stage-clear`、`POST /v1/services/upgrade`、`POST /v1/services/rollback`：升级时按 `dependents(svc)` 停靠上游并在健康检查通过后恢复启动及清理暂存目录；无旧备份且启动失败时删除新写入目标。
