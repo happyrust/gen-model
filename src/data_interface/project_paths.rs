@@ -283,14 +283,32 @@ impl MountState {
     }
 
     pub fn contains(&self, dir: &Path) -> bool {
-        self.mounted.contains_key(&path_key(dir)) || self.identities.contains(&path_identity(dir))
+        self.contains_with(dir, |path| path.is_dir())
+    }
+
+    pub fn contains_with(&self, dir: &Path, is_dir: impl Fn(&Path) -> bool) -> bool {
+        self.mounted.contains_key(&path_key(dir))
+            || (is_dir(dir) && self.identities.contains(&path_identity(dir)))
     }
 
     /// 挂载还没挂上的目录，返回逐目录的失败原因（已挂上的静默跳过）。
     pub fn mount<W: notify::Watcher>(&mut self, watcher: &mut W, dirs: &[PathBuf]) -> Vec<String> {
+        self.mount_with(watcher, dirs, |path| path.is_dir())
+    }
+
+    pub fn mount_with<W: notify::Watcher>(
+        &mut self,
+        watcher: &mut W,
+        dirs: &[PathBuf],
+        is_dir: impl Fn(&Path) -> bool,
+    ) -> Vec<String> {
         let mut failures = Vec::new();
         for dir in dirs {
-            if self.contains(dir) {
+            if self.contains_with(dir, &is_dir) {
+                continue;
+            }
+            if !is_dir(dir) {
+                failures.push(format!("{} -> 目录不可达", dir.display()));
                 continue;
             }
             match watcher.watch(dir.as_path(), notify::RecursiveMode::NonRecursive) {
@@ -311,7 +329,21 @@ impl MountState {
 
     /// `dirs` 里还没挂上的那些。
     pub fn missing(&self, dirs: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
-        dirs.into_iter().filter(|dir| !self.contains(dir)).collect()
+        self.missing_with(dirs, |path| path.is_dir())
+    }
+
+    pub fn missing_with(
+        &self,
+        dirs: impl IntoIterator<Item = PathBuf>,
+        is_dir: impl Fn(&Path) -> bool,
+    ) -> Vec<PathBuf> {
+        dirs.into_iter()
+            .filter(|dir| !self.contains_with(dir, &is_dir))
+            .collect()
+    }
+
+    pub fn lost_dirs(&self) -> &[PathBuf] {
+        &self.lost
     }
 
     /// 复查已挂目录还在不在，把不可达的降级为「失联」并从已挂集合里摘掉。
@@ -320,16 +352,26 @@ impl MountState {
     /// [`Self::missing`] 于是认为它不缺席，重挂轮永远不会回头看它——PollWatcher 那边
     /// 也不保证 root 消失又回来之后还能补发 Create 事件。返回本轮新失联的目录。
     pub fn refresh_health(&mut self, dirs: &[PathBuf]) -> Vec<PathBuf> {
+        self.refresh_health_with(dirs, |dir| dir.is_dir())
+    }
+
+    pub fn refresh_health_with(
+        &mut self,
+        dirs: &[PathBuf],
+        is_dir: impl Fn(&Path) -> bool,
+    ) -> Vec<PathBuf> {
         let mut newly_lost = Vec::new();
         for dir in dirs {
             let key = path_key(dir);
-            if !self.mounted.contains_key(&key) || dir.is_dir() {
+            if !self.mounted.contains_key(&key) || is_dir(dir) {
                 continue;
             }
             if let Some(identity) = self.mounted.remove(&key) {
                 self.identities.remove(&identity);
             }
-            self.lost.push(dir.clone());
+            if !self.lost.iter().any(|existing| path_key(existing) == key) {
+                self.lost.push(dir.clone());
+            }
             newly_lost.push(dir.clone());
         }
         newly_lost
@@ -340,9 +382,17 @@ impl MountState {
     /// 不 unwatch 直接重 watch 的话，PollWatcher 会对同一个目录列两遍，F6 立刻把里面
     /// 每个库都看成「同 dbnum 两个文件」而整库阻断——比漏监听更糟。
     pub fn unwatch_lost<W: notify::Watcher>(&mut self, watcher: &mut W) -> usize {
+        self.unwatch_lost_with(watcher, |dir| dir.is_dir())
+    }
+
+    pub fn unwatch_lost_with<W: notify::Watcher>(
+        &mut self,
+        watcher: &mut W,
+        is_dir: impl Fn(&Path) -> bool,
+    ) -> usize {
         let mut released = 0usize;
         self.lost.retain(|dir| {
-            if !dir.is_dir() {
+            if !is_dir(dir) {
                 return true;
             }
             match watcher.unwatch(dir.as_path()) {
@@ -888,5 +938,99 @@ mod tests {
             mounted.missing(plan_watch_dirs(&option).dirs()).is_empty(),
             "已挂上的目录不能被重复挂载"
         );
+    }
+
+    /// PollWatcher 对不存在/失联目录调 `watch()` 仍会返回 `Ok(())`：
+    /// 多拍断网期间（`is_dir == false` 连续 3 拍且路径仍在 `plan` 中），
+    /// `MountState::mount_with` 必须拒绝不可达目录而不把它插回 `mounted`，
+    /// `refresh_health_with` 也不得往 `lost` 重复塞同一路径；
+    /// 恢复后 `unwatch_lost_with == 1`、`mount_with` 恰好补挂 1 次且 `mounted.len() == 1`。
+    #[test]
+    fn poll_watcher_multi_tick_outage_does_not_remount_until_recovery() {
+        use notify::{Config, PollWatcher};
+
+        let fixture = Fixture::new("poll-multi-tick-outage");
+        let dir = fixture.dir("Proj/proj000");
+        fixture.declare("Proj", &[]);
+        let option = fixture.options("Proj");
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut watcher = PollWatcher::new(
+            move |res| {
+                let _ = tx.send(res);
+            },
+            Config::default().with_poll_interval(std::time::Duration::from_secs(30)),
+        )
+        .expect("create poll watcher");
+        let mut mounted = MountState::new();
+
+        let plan_dirs = plan_watch_dirs(&option).dirs();
+        assert_eq!(plan_dirs.len(), 1);
+        let init_failures = mounted.mount_with(&mut watcher, &plan_dirs, |d| d.is_dir());
+        assert!(init_failures.is_empty(), "{init_failures:?}");
+        assert_eq!(mounted.len(), 1);
+
+        // 连续 3 拍断网：dir 仍在 plan_dirs 中，但 is_dir 返回 false。
+        for tick in 0..3 {
+            let newly_lost = mounted.refresh_health_with(&plan_dirs, |_| false);
+            if tick == 0 {
+                assert_eq!(newly_lost.len(), 1);
+            } else {
+                assert!(newly_lost.is_empty(), "第 {tick} 拍不应重复报新失联");
+            }
+            assert_eq!(mounted.len(), 0, "断网第 {tick} 拍 mounted 必须保持为 0");
+            assert_eq!(
+                mounted.lost_dirs().len(),
+                1,
+                "断网第 {tick} 拍 lost 不能重复堆积同一目录"
+            );
+            assert_eq!(
+                mounted.unwatch_lost_with(&mut watcher, |_| false),
+                0,
+                "未恢复前不得解除旧监听"
+            );
+
+            // 即使直接拿未过滤的 missing 调 mount_with，也必须被 is_dir 拦截。
+            let raw_missing = mounted.missing_with(plan_dirs.clone(), |_| false);
+            assert_eq!(raw_missing.len(), 1);
+            let failures = mounted.mount_with(&mut watcher, &raw_missing, |_| false);
+            assert_eq!(failures.len(), 1, "不可达目录必须返回失败");
+            assert!(
+                failures[0].contains("目录不可达"),
+                "失败原因应明确不可达: {failures:?}"
+            );
+            assert_eq!(
+                mounted.len(),
+                0,
+                "PollWatcher::watch 虽返回 Ok(())，不可达目录绝不能进 mounted"
+            );
+            assert_eq!(mounted.lost_dirs().len(), 1);
+        }
+
+        // 恢复：先 unwatch_lost_with 解除 1 个旧监听，再 mount_with 补挂 1 个。
+        assert_eq!(mounted.unwatch_lost_with(&mut watcher, |d| d.is_dir()), 1);
+        assert!(mounted.lost_dirs().is_empty());
+
+        let missing: Vec<PathBuf> = mounted
+            .missing_with(plan_dirs.clone(), |d| d.is_dir())
+            .into_iter()
+            .filter(|d| d.is_dir())
+            .collect();
+        assert_eq!(missing.len(), 1);
+
+        let before = mounted.len();
+        let recover_failures = mounted.mount_with(&mut watcher, &missing, |d| d.is_dir());
+        assert!(recover_failures.is_empty(), "{recover_failures:?}");
+        assert_eq!(mounted.len() - before, 1);
+        assert_eq!(mounted.len(), 1);
+        assert!(
+            mounted
+                .missing_with(plan_dirs, |d| d.is_dir())
+                .into_iter()
+                .filter(|d| d.is_dir())
+                .collect::<Vec<_>>()
+                .is_empty()
+        );
+        let _ = dir;
     }
 }

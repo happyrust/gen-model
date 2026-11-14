@@ -18,10 +18,11 @@
 //! 依赖缓存 `CataDepCache` / `preload_cata_for_roots`、env 开关 `AIOS_CATA_CLOSURE_MODE`、
 //! 开/关几何冒烟 `geo_smoke_digest`（`bin/cata_smoke`）。目录行进库只有 `cata_dependency` 一个出口。
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use aios_core::SUL_DB;
 use aios_core::options::DbOption;
@@ -138,6 +139,54 @@ static DEPENDENCY_MANIFEST: Lazy<RwLock<Vec<CataDependencyFile>>> =
 static DEPENDENCY_IDENTITY_MANIFEST: Lazy<RwLock<Vec<DependencyIdentityFile>>> =
     Lazy::new(|| RwLock::new(Vec::new()));
 static DEPENDENCY_MANIFEST_VERSION: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static PRECOMPUTED_LOCATOR_FINGERPRINTS: RefCell<Option<HashMap<PathBuf, String>>> =
+        const { RefCell::new(None) };
+}
+
+/// Scoped override for `locator_fingerprint(path)` so synchronous manifest
+/// installation inside `EPOCH_ACTIVATION_GATE` performs O(1) in-memory lookups
+/// instead of blocking on hundreds of SMB stats.
+pub(crate) struct PrecomputedFingerprintsGuard {
+    prev: Option<HashMap<PathBuf, String>>,
+}
+
+impl PrecomputedFingerprintsGuard {
+    pub(crate) fn enter(map: HashMap<PathBuf, String>) -> Self {
+        let prev = PRECOMPUTED_LOCATOR_FINGERPRINTS.with(|cell| cell.borrow_mut().replace(map));
+        Self { prev }
+    }
+}
+
+impl Drop for PrecomputedFingerprintsGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        PRECOMPUTED_LOCATOR_FINGERPRINTS.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+pub(crate) fn dependency_manifest_fingerprints_snapshot() -> HashMap<PathBuf, String> {
+    let mut out = HashMap::new();
+    for entry in DEPENDENCY_MANIFEST
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+    {
+        out.insert(entry.path.clone(), entry.fingerprint.clone());
+    }
+    for entry in DEPENDENCY_IDENTITY_MANIFEST
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+    {
+        out.entry(entry.path.clone())
+            .or_insert_with(|| entry.fingerprint.clone());
+    }
+    out
+}
 
 pub fn install_dependency_manifest(
     entries: impl IntoIterator<Item = (String, u32, PathBuf)>,
@@ -745,6 +794,17 @@ fn scan_db_header(path: &Path) -> Option<crate::data_interface::db_file_header::
 }
 
 fn locator_fingerprint(path: &Path) -> String {
+    if let Some(hit) = PRECOMPUTED_LOCATOR_FINGERPRINTS.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|map| map.get(path).cloned())
+    }) {
+        return hit;
+    }
+    compute_locator_fingerprint(path)
+}
+
+fn compute_locator_fingerprint(path: &Path) -> String {
     let leaf = file_fingerprint(path);
     match crate::data_interface::extract_family::parent_path_of(path)
         .filter(|parent| parent.is_file())
@@ -754,19 +814,128 @@ fn locator_fingerprint(path: &Path) -> String {
     }
 }
 
+fn locator_fingerprint_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::env::var("AIOS_REMOTE_IO_PERMITS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(16)
+            .clamp(1, 32);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|index| format!("cata-fp-{index}"))
+            .build()
+            .expect("build cata fingerprint thread pool")
+    })
+}
+
+pub(crate) fn locator_fingerprints_for_paths(
+    paths: &[PathBuf],
+    known_existing: Option<&HashSet<PathBuf>>,
+    known_file_fingerprints: Option<&HashMap<PathBuf, String>>,
+) -> HashMap<PathBuf, String> {
+    use rayon::prelude::*;
+
+    let mut resolved = HashMap::with_capacity(paths.len());
+    let mut uncovered: Vec<(PathBuf, Option<String>)> = Vec::new();
+    let mut seen = HashSet::with_capacity(paths.len());
+
+    for path in paths {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let known_leaf = known_file_fingerprints.and_then(|map| map.get(path).cloned());
+        let parent_opt = crate::data_interface::extract_family::parent_path_of(path);
+        match (known_leaf, parent_opt) {
+            (Some(leaf), None) => {
+                resolved.insert(path.clone(), leaf);
+            }
+            (Some(leaf), Some(parent)) => {
+                if let Some(parent_fp) = known_file_fingerprints.and_then(|map| map.get(&parent)) {
+                    resolved.insert(path.clone(), format!("{leaf}|{parent_fp}"));
+                } else if known_existing.is_some_and(|existing| !existing.contains(&parent)) {
+                    resolved.insert(path.clone(), leaf);
+                } else {
+                    uncovered.push((path.clone(), Some(leaf)));
+                }
+            }
+            (None, _) => {
+                uncovered.push((path.clone(), None));
+            }
+        }
+    }
+
+    if !uncovered.is_empty() {
+        let compute_one = |(path, known_leaf): (PathBuf, Option<String>)| {
+            let fp = match known_leaf {
+                Some(leaf) => {
+                    match crate::data_interface::extract_family::parent_path_of(&path)
+                        .filter(|parent| parent.is_file())
+                    {
+                        Some(parent) => format!("{leaf}|{}", file_fingerprint(&parent)),
+                        None => leaf,
+                    }
+                }
+                None => {
+                    let leaf = file_fingerprint(&path);
+                    match crate::data_interface::extract_family::parent_path_of(&path) {
+                        Some(parent) => {
+                            if let Some(parent_fp) =
+                                known_file_fingerprints.and_then(|map| map.get(&parent))
+                            {
+                                format!("{leaf}|{parent_fp}")
+                            } else if known_existing
+                                .is_some_and(|existing| !existing.contains(&parent))
+                            {
+                                leaf
+                            } else if parent.is_file() {
+                                format!("{leaf}|{}", file_fingerprint(&parent))
+                            } else {
+                                leaf
+                            }
+                        }
+                        None => leaf,
+                    }
+                }
+            };
+            (path, fp)
+        };
+
+        if uncovered.len() <= 2 {
+            for item in uncovered {
+                let (path, fp) = compute_one(item);
+                resolved.insert(path, fp);
+            }
+        } else {
+            let computed: Vec<(PathBuf, String)> = locator_fingerprint_pool()
+                .install(|| uncovered.into_par_iter().map(compute_one).collect());
+            resolved.extend(computed);
+        }
+    }
+
+    resolved
+}
+
+pub(crate) fn metadata_modified_ms(meta: &std::fs::Metadata) -> Option<u128> {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+}
+
+pub(crate) fn format_file_fingerprint(size: u64, modified_ms: Option<u128>) -> String {
+    format!("{size}:{}", modified_ms.unwrap_or(0))
+}
+
 /// 文件指纹（size + mtime 毫秒）；无法取得时为空串（视为始终“脏”，强制重扫）。
 fn file_fingerprint(path: &Path) -> String {
     let Ok(meta) = std::fs::metadata(path) else {
         return String::new();
     };
     let size = meta.len();
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    format!("{size}:{mtime}")
+    let modified_ms = metadata_modified_ms(&meta);
+    format_file_fingerprint(size, modified_ms)
 }
 
 /// 每 dbnum 的 `ref0` 扫描缓存条目。
@@ -2488,6 +2657,116 @@ mod tests {
         assert!(
             !allow.contains("PSTR"),
             "PSTR 是属性名不是 noun，写进名单等于没写"
+        );
+    }
+
+    #[test]
+    fn precomputed_fingerprints_guard_and_batch_lookup_match_locator_fingerprint() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let leaf_with_parent = tmp.path().join("ams7355_0001");
+        let parent_file = tmp.path().join("ams7355");
+        let standalone_leaf = tmp.path().join("ams8000_0001");
+        let missing_parent = tmp.path().join("ams8000");
+        std::fs::write(&leaf_with_parent, b"leaf-data-1").expect("write leaf 1");
+        std::fs::write(&parent_file, b"parent-data-1").expect("write parent 1");
+        std::fs::write(&standalone_leaf, b"leaf-data-2").expect("write leaf 2");
+
+        let meta_fp = |p: &Path| {
+            let meta = std::fs::metadata(p).expect("metadata");
+            format_file_fingerprint(meta.len(), metadata_modified_ms(&meta))
+        };
+
+        let known_existing = HashSet::from([
+            leaf_with_parent.clone(),
+            parent_file.clone(),
+            standalone_leaf.clone(),
+        ]);
+        let known_file_fingerprints = HashMap::from([
+            (leaf_with_parent.clone(), meta_fp(&leaf_with_parent)),
+            (parent_file.clone(), meta_fp(&parent_file)),
+            (standalone_leaf.clone(), meta_fp(&standalone_leaf)),
+        ]);
+
+        let expected_with_parent = locator_fingerprint(&leaf_with_parent);
+        let expected_standalone = locator_fingerprint(&standalone_leaf);
+
+        let batch = locator_fingerprints_for_paths(
+            &[leaf_with_parent.clone(), standalone_leaf.clone()],
+            Some(&known_existing),
+            Some(&known_file_fingerprints),
+        );
+        assert_eq!(batch.get(&leaf_with_parent), Some(&expected_with_parent));
+        assert_eq!(batch.get(&standalone_leaf), Some(&expected_standalone));
+
+        // Now create `missing_parent` on disk AFTER `known_existing` was captured:
+        // when `known_existing` is supplied and omits `missing_parent`, batch lookup
+        // must NOT stat the missing parent on disk.
+        std::fs::write(&missing_parent, b"late-parent").expect("write late parent");
+        let no_stat_batch = locator_fingerprints_for_paths(
+            &[standalone_leaf.clone()],
+            Some(&known_existing),
+            Some(&known_file_fingerprints),
+        );
+        assert_eq!(
+            no_stat_batch.get(&standalone_leaf),
+            Some(&expected_standalone)
+        );
+        // Without `known_existing`, disk probe sees the newly created parent.
+        let disk_batch = locator_fingerprints_for_paths(
+            &[standalone_leaf.clone()],
+            None,
+            Some(&known_file_fingerprints),
+        );
+        assert_eq!(
+            disk_batch.get(&standalone_leaf),
+            Some(&locator_fingerprint(&standalone_leaf))
+        );
+
+        // PrecomputedFingerprintsGuard overrides locator_fingerprint on the current thread
+        // and restores previous state on drop.
+        let sentinel = "999:123456".to_string();
+        {
+            let _guard = PrecomputedFingerprintsGuard::enter(HashMap::from([(
+                standalone_leaf.clone(),
+                sentinel.clone(),
+            )]));
+            assert_eq!(locator_fingerprint(&standalone_leaf), sentinel);
+            // Uncovered path still falls back cleanly to disk computation.
+            assert_eq!(locator_fingerprint(&leaf_with_parent), expected_with_parent);
+        }
+        assert_ne!(locator_fingerprint(&standalone_leaf), sentinel);
+
+        // Verify dependency_manifest_fingerprints_snapshot reflects installed manifests
+        // under the guard without overwriting unrelated manifests permanently.
+        let before_dep = dependency_manifest_snapshot();
+        let before_id = dependency_identity_manifest_snapshot();
+        {
+            let _guard = PrecomputedFingerprintsGuard::enter(batch.clone());
+            install_dependency_manifest(vec![(
+                "TestProj".to_string(),
+                8000,
+                standalone_leaf.clone(),
+            )]);
+            install_dependency_identity_manifest(vec![(
+                "TestProj".to_string(),
+                7355,
+                "CATA".to_string(),
+                leaf_with_parent.clone(),
+            )]);
+        }
+        let fp_snap = dependency_manifest_fingerprints_snapshot();
+        assert_eq!(fp_snap.get(&standalone_leaf), Some(&expected_standalone));
+        assert_eq!(fp_snap.get(&leaf_with_parent), Some(&expected_with_parent));
+
+        install_dependency_manifest(
+            before_dep
+                .into_iter()
+                .map(|entry| (entry.project, entry.dbnum, entry.path)),
+        );
+        install_dependency_identity_manifest(
+            before_id
+                .into_iter()
+                .map(|entry| (entry.project, entry.dbnum, entry.db_type, entry.path)),
         );
     }
 }

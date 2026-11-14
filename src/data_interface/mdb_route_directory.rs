@@ -160,6 +160,22 @@ fn is_dependency_route_type(db_type: &str) -> bool {
         .any(|wanted| wanted.eq_ignore_ascii_case(db_type))
 }
 
+fn dependency_header_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::env::var("AIOS_REMOTE_IO_PERMITS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(16)
+            .clamp(1, 32);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|index| format!("dep-dir-hdr-{index}"))
+            .build()
+            .expect("build dependency header thread pool")
+    })
+}
+
 fn project_db_key(project: &str, dbnum: u32) -> (String, u32) {
     (project.trim().to_ascii_lowercase(), dbnum)
 }
@@ -496,36 +512,70 @@ impl MdbRouteDirectory {
     /// 目录遍历口径照 `InMemoryCataLocator::build_from_dir_matching`（深度 8、跳过 `back`/`backup`），
     /// 只是不再逐库扫 ref0。
     pub fn add_dependency_dir(&mut self, project: &str, root_dir: &Path) -> DependencyScan {
-        let mut discovered: Vec<(DbBasicInfo, PathBuf)> = Vec::new();
-        for entry in walkdir::WalkDir::new(root_dir)
-            .max_depth(8)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            if !entry.file_type().is_file() {
-                continue;
+        use rayon::prelude::*;
+
+        let scan_dirs = match super::project_paths::collect_db_dirs_in(root_dir) {
+            Ok(dirs) if !dirs.is_empty() => dirs,
+            _ => vec![root_dir.to_path_buf()],
+        };
+        let mut candidate_paths: Vec<PathBuf> = Vec::new();
+        for dir in scan_dirs {
+            for entry in walkdir::WalkDir::new(&dir)
+                .max_depth(1)
+                .into_iter()
+                .filter_map(Result::ok)
+            {
+                let file_type = entry.file_type();
+                let path = entry.path();
+                if file_type.is_dir() || (file_type.is_symlink() && path.is_dir()) {
+                    continue;
+                }
+                if !file_type.is_file() && !path.is_file() {
+                    continue;
+                }
+                if path.components().any(|component| {
+                    matches!(
+                        component
+                            .as_os_str()
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            .as_str(),
+                        "back" | "backup"
+                    )
+                }) {
+                    continue;
+                }
+                if !super::increment_manager::is_candidate_db_file(path) {
+                    continue;
+                }
+                candidate_paths.push(path.to_path_buf());
             }
-            let path = entry.path();
-            if path.components().any(|component| {
-                matches!(
-                    component
-                        .as_os_str()
-                        .to_string_lossy()
-                        .to_ascii_lowercase()
-                        .as_str(),
-                    "back" | "backup"
-                )
-            }) {
-                continue;
-            }
-            let Some(header) = DbBasicInfo::read(path) else {
-                continue;
-            };
-            if header.db_no == 0 || !is_dependency_route_type(&header.db_type) {
-                continue;
-            }
-            discovered.push((header, path.to_path_buf()));
         }
+        let discovered: Vec<(DbBasicInfo, PathBuf)> = if candidate_paths.len() <= 1 {
+            candidate_paths
+                .into_iter()
+                .filter_map(|path| {
+                    let header = DbBasicInfo::read(&path)?;
+                    if header.db_no == 0 || !is_dependency_route_type(&header.db_type) {
+                        return None;
+                    }
+                    Some((header, path))
+                })
+                .collect()
+        } else {
+            dependency_header_pool().install(|| {
+                candidate_paths
+                    .into_par_iter()
+                    .filter_map(|path| {
+                        let header = DbBasicInfo::read(&path)?;
+                        if header.db_no == 0 || !is_dependency_route_type(&header.db_type) {
+                            return None;
+                        }
+                        Some((header, path))
+                    })
+                    .collect()
+            })
+        };
         let collapsed = super::extract_family::collapse_extract_families(
             discovered
                 .iter()
@@ -1424,6 +1474,48 @@ mod tests {
             ),
             (1, 2, 1)
         );
+    }
+
+    #[test]
+    fn dependency_dir_scans_only_db_subdirs_and_filters_non_candidate_files() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("acp");
+        let db_dir = root.join("acp000");
+        let pic_dir = root.join("amspic");
+        let mac_dir = root.join("amsmac");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&pic_dir).unwrap();
+        std::fs::create_dir_all(&mac_dir).unwrap();
+
+        let valid_cata = write_fake_db(&db_dir, "acp7100_0001", 7_100, "CATA");
+        // Valid E3D header bytes, but non-candidate copy filename: must be rejected before open.
+        let _copy_cata = write_fake_db(&db_dir, "acp7100_0001 copy", 7_100, "CATA");
+        let valid_prop = write_fake_db(&db_dir, "acp7200_0001", 7_200, "PROP");
+        // Inside non-*000 dirs: must not be walked at all.
+        let _in_pic = write_fake_db(&pic_dir, "acp7300_0001", 7_300, "CATA");
+        let _in_mac = write_fake_db(&mac_dir, "acp7400_0001", 7_400, "CATA");
+
+        let mut directory = MdbRouteDirectory::from_databases("ams", "ALL", &[], TEMPLATE_DIR);
+        let scan = directory.add_dependency_dir("acp", &root);
+        assert_eq!(
+            scan,
+            DependencyScan {
+                candidates: 2,
+                added_routes: 2,
+                duplicate_keys: 0,
+            },
+            "{scan:?}"
+        );
+        assert_eq!(directory.route_dbno(7_100).unwrap().path, valid_cata);
+        assert_eq!(directory.route_dbno(7_200).unwrap().path, valid_prop);
+        assert!(matches!(
+            directory.route_dbno(7_300),
+            Err(RouteError::DbNotInMdb { .. })
+        ));
+        assert!(matches!(
+            directory.route_dbno(7_400),
+            Err(RouteError::DbNotInMdb { .. })
+        ));
     }
 
     // ---- 会话世代：四页合成库（描述符 + 会话页 + 索引叶 + 记录），照 refno_native_stage0.rs 的写法 ----

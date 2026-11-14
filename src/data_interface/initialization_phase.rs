@@ -549,12 +549,26 @@ impl InitializationCoordinator {
             .chain(state.blockers.iter().map(|blocker| blocker.phase))
             .min();
         if state.current_phase != previous_phase {
-            // A barrier transition is not complete merely because the current
-            // in-memory rows drained.  The authoritative file snapshot must be
-            // rebuilt before a later phase (or models) can run.
-            state.status = InitializationStatus::Discovering;
-            state.data_ready = false;
-            state.needs_rescan = true;
+            if previous_phase == Some(DataPhase::Design) && state.current_phase.is_none() {
+                state.data_ready = state.blockers.is_empty();
+                state.status = if state.data_ready {
+                    if state.model_ready {
+                        InitializationStatus::ModelReady
+                    } else {
+                        InitializationStatus::DataReady
+                    }
+                } else {
+                    InitializationStatus::Blocked
+                };
+                state.needs_rescan = false;
+            } else {
+                // A barrier transition is not complete merely because the current
+                // in-memory rows drained.  The authoritative file snapshot must be
+                // rebuilt before a later phase (or models) can run.
+                state.status = InitializationStatus::Discovering;
+                state.data_ready = false;
+                state.needs_rescan = true;
+            }
         } else if state.current_phase.is_some_and(|current| {
             state
                 .blockers
@@ -1927,5 +1941,38 @@ mod tests {
             blocker.reason_ref.as_deref(),
             Some("db-20261111-025512-000000")
         );
+    }
+
+    #[test]
+    fn draining_design_phase_settles_without_requesting_rescan_while_meta_barrier_still_rescans() {
+        let meta_to_design = coordinator();
+        let epoch = meta_to_design.begin_discovery();
+        meta_to_design.install_manifest(epoch, [DataPhase::Meta, DataPhase::Design], false, []);
+        meta_to_design.reconcile_pending(epoch, [(DataPhase::Design, false)]);
+        let snap = meta_to_design.snapshot();
+        assert_eq!(snap.current_phase, Some("design"));
+        assert_eq!(snap.status, "discovering");
+        assert!(!snap.data_ready);
+        assert!(meta_to_design.take_rescan_requested());
+
+        let meta_to_none = coordinator();
+        let epoch = meta_to_none.begin_discovery();
+        meta_to_none.install_manifest(epoch, [DataPhase::Meta], false, []);
+        meta_to_none.reconcile_pending(epoch, []);
+        let snap = meta_to_none.snapshot();
+        assert_eq!(snap.current_phase, None);
+        assert_eq!(snap.status, "discovering");
+        assert!(!snap.data_ready);
+        assert!(meta_to_none.take_rescan_requested());
+
+        let design_to_none = coordinator();
+        let epoch = design_to_none.begin_discovery();
+        design_to_none.install_manifest(epoch, [DataPhase::Design], false, []);
+        design_to_none.reconcile_pending(epoch, []);
+        let snap = design_to_none.snapshot();
+        assert_eq!(snap.current_phase, None);
+        assert_eq!(snap.status, "data_ready");
+        assert!(snap.data_ready);
+        assert!(!design_to_none.take_rescan_requested());
     }
 }
