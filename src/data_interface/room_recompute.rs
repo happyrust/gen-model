@@ -258,6 +258,10 @@ pub(crate) async fn durable_alignment(
 /// 欠账清扫器（[`sweep_room_alignment_debt`]）的名单源就是这里的 `owed_dbnums`：它要的是
 /// 「期望集内还欠着的库」那一段，不是给人看的那份 JSON。所以单独给一个函数，避免从 JSON 反解。
 pub(crate) async fn owed_dbnums_in_scope() -> Option<Vec<u32>> {
+    owed_dbnums_for_sweep().await.map(|(_, owed)| owed)
+}
+
+async fn owed_dbnums_for_sweep() -> Option<(String, Vec<u32>)> {
     if !crate::options::store_mode().is_durable() {
         return None;
     }
@@ -265,7 +269,7 @@ pub(crate) async fn owed_dbnums_in_scope() -> Option<Vec<u32>> {
         Ok(Some(rooms)) => rooms,
         Ok(None) | Err(_) => return None,
     };
-    let resident = rooms.resident_generation();
+    let resident = rooms.resident_generation().to_owned();
     let expected: Option<std::collections::BTreeSet<u32>> = rooms
         .expected_dbnums()
         .map(|dbnums| dbnums.iter().copied().collect());
@@ -284,7 +288,7 @@ pub(crate) async fn owed_dbnums_in_scope() -> Option<Vec<u32>> {
         }
         let alignment = DurableAlignment {
             library: state.model_room_generation.clone(),
-            resident: resident.to_owned(),
+            resident: resident.clone(),
             stray: state.model_room_stray_generations.clone(),
             stray_written_here: ModelMemoryStore::global().stray_generations_written(state.dbnum),
         };
@@ -300,7 +304,7 @@ pub(crate) async fn owed_dbnums_in_scope() -> Option<Vec<u32>> {
             // 期望集内、水位行还没建：与 `durable_alignment` 读空行同一判法，欠一次。
             let alignment = DurableAlignment {
                 library: None,
-                resident: resident.to_owned(),
+                resident: resident.clone(),
                 stray: Vec::new(),
                 stray_written_here: ModelMemoryStore::global().stray_generations_written(dbnum),
             };
@@ -309,7 +313,7 @@ pub(crate) async fn owed_dbnums_in_scope() -> Option<Vec<u32>> {
             }
         }
     }
-    Some(owed)
+    Some((resident, owed))
 }
 
 pub(crate) async fn alignment_debt_health() -> Option<serde_json::Value> {
@@ -1671,6 +1675,7 @@ async fn recompute_dbnum_room_edges_now_inner(dbnum: u32) -> bool {
     use crate::fast_model::model_db_adapter::{
         PersistTarget, RootScope, recompute_dbnum_room_edges,
     };
+    let parked_before = crate::data_interface::room_reverse::pending(dbnum);
     let rooms = match crate::fast_model::model_db_adapter::frozen_room_calculator() {
         Ok(Some(rooms)) => rooms,
         Ok(None) => {
@@ -1780,6 +1785,16 @@ async fn recompute_dbnum_room_edges_now_inner(dbnum: u32) -> bool {
                     // 2026-10-15）。
                     crate::fast_model::model_memory_store::ModelMemoryStore::global()
                         .note_room_generation_stamped(dbnum, Some(rooms.resident_generation()));
+                    let (cleared, _) = crate::data_interface::room_reverse::clear_covered_by_stamp(
+                        dbnum,
+                        &parked_before,
+                        rooms.resident_generation(),
+                    );
+                    if cleared > 0 {
+                        println!(
+                            "dbnum={dbnum} 整库房间重算盖章后清理已被覆盖的停放记录 {cleared} 段"
+                        );
+                    }
                     true
                 }
                 Err(error) => {
@@ -1896,14 +1911,89 @@ fn sweep_guard_skip_reason(paused: bool, edge_recompute_in_flight: bool) -> Opti
     None
 }
 
-/// 一个 tick 做的事：取欠账名单 → 逐个库补 → 记下这一 tick 的结果。
+static SWEEP_FAILED_GENERATION: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<u32, String>>,
+> = std::sync::LazyLock::new(std::sync::Mutex::default);
+
+static SWEEP_RR_CURSOR: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(Debug, PartialEq, Eq)]
+struct SweepOrder {
+    ordered: Vec<u32>,
+    failed_this_gen: std::collections::BTreeSet<u32>,
+}
+
+/// 为清扫器编排欠账库优先级并防饿死：
+/// 1. 优先清扫 `room_reverse` 已有跨库停放命中、且本代尚未失败过的库（立即把受影响成员库收敛）；
+/// 2. 其次清扫本代尚未失败过的其他欠账库（按游标轮转，防止在飞锁/局部顺序阻塞后段）；
+/// 3. 最后才是本代已经失败过的欠账库（轮转重试，避免头部坏库饿死其余健康库）。
+fn prioritize_owed_dbnums(
+    owed: &[u32],
+    has_parked: impl Fn(u32) -> bool,
+    failed_this_gen: impl Fn(u32) -> bool,
+    rr_cursor: usize,
+) -> SweepOrder {
+    let mut parked_healthy = Vec::new();
+    let mut other_healthy = Vec::new();
+    let mut failed = Vec::new();
+    let mut failed_set = std::collections::BTreeSet::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for &dbnum in owed {
+        if !seen.insert(dbnum) {
+            continue;
+        }
+        if failed_this_gen(dbnum) {
+            failed_set.insert(dbnum);
+            failed.push(dbnum);
+        } else if has_parked(dbnum) {
+            parked_healthy.push(dbnum);
+        } else {
+            other_healthy.push(dbnum);
+        }
+    }
+    parked_healthy.sort_unstable();
+    other_healthy.sort_unstable();
+    failed.sort_unstable();
+    if !other_healthy.is_empty() {
+        let shift = rr_cursor % other_healthy.len();
+        other_healthy.rotate_left(shift);
+    }
+    if !failed.is_empty() {
+        let shift = rr_cursor % failed.len();
+        failed.rotate_left(shift);
+    }
+    let mut ordered = Vec::with_capacity(seen.len());
+    ordered.extend(parked_healthy);
+    ordered.extend(other_healthy);
+    ordered.extend(failed);
+    SweepOrder {
+        ordered,
+        failed_this_gen: failed_set,
+    }
+}
+
+fn sweep_should_continue_immediately(
+    ordered: &[u32],
+    processed_prefix: usize,
+    attempted_count: usize,
+    failed_this_gen: &std::collections::BTreeSet<u32>,
+) -> bool {
+    attempted_count > 0
+        && ordered
+            .get(processed_prefix..)
+            .is_some_and(|rest| rest.iter().any(|dbnum| !failed_this_gen.contains(dbnum)))
+}
+
+/// 一个 tick 做的事：取欠账名单 → 优先扫跨库命中、跳过失败/在飞库逐个补 → 记下这一 tick 的结果。
 ///
 /// 门（与既有各条同源，不新造判据）：
 /// * 队列暂停或整库重建 `edge_recompute_in_flight` 时让位跳过；
-/// * `owed_dbnums_in_scope()` 回 `None` = 这一面不作数（开关关着 / 非落盘 / 常驻参照没装上），直接跳过；
-/// * 单库的 `try_lock_dbnum_task` 拿不到 = 那个库有任务在飞，跳过它（那个任务自己会处理）。
+/// * `owed_dbnums_for_sweep()` 回 `None` = 这一面不作数（开关关着 / 非落盘 / 常驻参照没装上），直接跳过；
+/// * 单库的 `try_lock_dbnum_task` 拿不到 = 那个库有任务在飞，跳过它并继续尝试名单中后续空闲库。
 ///
-/// 单库失败不中断整轮：记进 `note_recompute_attempt`，名单上留着，下一 tick 再来。
+/// 单库失败不中断整轮，也不饿死后续健康库：记入 `SWEEP_FAILED_GENERATION` 与 `note_recompute_attempt`，
+/// 同一代内退到队尾按正常 60s 节拍重试。
 async fn sweep_once() -> SweepOutcome {
     if let Some(reason) = sweep_guard_skip_reason(
         crate::data_interface::batch_scheduler::BatchScheduler::global().is_paused(),
@@ -1911,19 +2001,35 @@ async fn sweep_once() -> SweepOutcome {
     ) {
         return SweepOutcome::skipped(reason);
     }
-    let Some(owed) = owed_dbnums_in_scope().await else {
+    let Some((resident_gen, owed)) = owed_dbnums_for_sweep().await else {
         return SweepOutcome::skipped("不作数（开关关着 / 非落盘 / 常驻参照没装上）");
     };
     if owed.is_empty() {
         return SweepOutcome::skipped("零欠账");
     }
-    let total_owed = owed.len();
+    let failed_snapshot: std::collections::HashSet<u32> = SWEEP_FAILED_GENERATION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter_map(|(&dbnum, failed_gen)| (failed_gen == &resident_gen).then_some(dbnum))
+        .collect();
+    let rr_cursor = SWEEP_RR_CURSOR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let selection = prioritize_owed_dbnums(
+        &owed,
+        |dbnum| !crate::data_interface::room_reverse::pending(dbnum).is_empty(),
+        |dbnum| failed_snapshot.contains(&dbnum),
+        rr_cursor,
+    );
     let limit = debt_sweep_dbnums_per_tick();
     let mut swept = Vec::new();
-    let mut stamped_count = 0usize;
     let mut attempted_count = 0usize;
-    for dbnum in owed.into_iter().take(limit) {
-        // 有任务在飞的库跳过：那个任务自己会按任务路径处理，两边不抢。
+    let mut processed_prefix = 0usize;
+    for &dbnum in &selection.ordered {
+        if attempted_count >= limit {
+            break;
+        }
+        processed_prefix += 1;
+        // 有任务在飞的库跳过：那个任务自己会按任务路径处理，两边不抢，继续看后续空闲库。
         let Ok(_guard) = crate::data_interface::batch_worker::try_lock_dbnum_task(dbnum) else {
             swept.push(serde_json::json!({
                 "dbnum": dbnum,
@@ -1934,8 +2040,15 @@ async fn sweep_once() -> SweepOutcome {
         };
         attempted_count += 1;
         let stamped = recompute_dbnum_room_edges_now(dbnum, "debt_sweep").await;
-        if stamped {
-            stamped_count += 1;
+        {
+            let mut failed_map = SWEEP_FAILED_GENERATION
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if stamped {
+                failed_map.remove(&dbnum);
+            } else {
+                failed_map.insert(dbnum, resident_gen.clone());
+            }
         }
         swept.push(serde_json::json!({
             "dbnum": dbnum,
@@ -1943,12 +2056,16 @@ async fn sweep_once() -> SweepOutcome {
             "verdict": if stamped { "盖上了" } else { "没盖上（欠账仍在）" },
         }));
     }
+    let continue_immediately = sweep_should_continue_immediately(
+        &selection.ordered,
+        processed_prefix,
+        attempted_count,
+        &selection.failed_this_gen,
+    );
     SweepOutcome {
         skipped_reason: None,
         swept,
-        continue_immediately: total_owed > limit
-            && attempted_count > 0
-            && stamped_count == attempted_count,
+        continue_immediately,
     }
 }
 
@@ -2108,6 +2225,39 @@ mod tests {
         // 在未装常驻模型的纯单测进程内调用不会污染 LAST_SWEEP。
         trigger_immediate_debt_sweep();
         assert_eq!(debt_sweep_health()["skipped"], serde_json::json!("还没跑过"));
+    }
+
+    #[test]
+    fn debt_sweep_prioritizes_parked_hits_and_demotes_failed_dbnums_without_starvation() {
+        let owed = vec![7321, 7324, 7999, 8000, 7326];
+        // 8000 有跨库停放命中，7321 在本代刚失败过。
+        let first = prioritize_owed_dbnums(&owed, |d| d == 8000, |d| d == 7321, 0);
+        assert_eq!(first.ordered, vec![8000, 7324, 7326, 7999, 7321]);
+        assert!(first.failed_this_gen.contains(&7321));
+
+        // 游标前进且没有停放命中时，健康库按游标轮转，失败库仍在末尾。
+        let rotated = prioritize_owed_dbnums(&owed, |_| false, |d| d == 7321, 1);
+        assert_eq!(rotated.ordered, vec![7326, 7999, 8000, 7324, 7321]);
+
+        // 还有未试过的健康库时立即续扫；只剩本代失败库时不立即空转。
+        assert!(sweep_should_continue_immediately(
+            &first.ordered,
+            2,
+            2,
+            &first.failed_this_gen
+        ));
+        assert!(!sweep_should_continue_immediately(
+            &first.ordered,
+            4,
+            2,
+            &first.failed_this_gen
+        ));
+        assert!(!sweep_should_continue_immediately(
+            &first.ordered,
+            2,
+            0,
+            &first.failed_this_gen
+        ));
     }
 
     fn entry(noun: &str, kind: ChangeKind, id: u32) -> LedgerEntry {

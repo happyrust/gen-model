@@ -608,6 +608,9 @@ pub(crate) async fn rollback_to_watermark_on(
         .with_context(|| format!("rollback dbnum {dbnum} watermark and marker"))?
         .check()
         .with_context(|| format!("rollback dbnum {dbnum} watermark and marker statement"))?;
+    if std::ptr::eq(db, &*aios_core::SUL_DB) {
+        crate::fast_model::room_anchor_sync::invalidate_synced_generation();
+    }
 
     Ok(RollbackReport {
         dbnum,
@@ -1406,6 +1409,9 @@ async fn wipe_model_face_ranges_on(
 
     verify_model_face_gone_on(db, dbnum, &ref0s).await?;
     crate::data_interface::dbnum_state::DbnumState::invalidate_mirrored_on(db, dbnum);
+    if std::ptr::eq(db, &*aios_core::SUL_DB) {
+        crate::fast_model::room_anchor_sync::invalidate_synced_generation();
+    }
     Ok(ModelFaceWipeResult {
         dbnum,
         ref0s,
@@ -1772,6 +1778,9 @@ pub(crate) async fn wipe_dbnum_rows_on(
     execute_phase(db, "delete owner relations", &relations).await?;
     execute_phase(db, "delete Ref0 ranges", &ranges).await?;
     execute_transactional_phase(db, "delete dbnum metadata", &metadata).await?;
+    if std::ptr::eq(db, &*aios_core::SUL_DB) {
+        crate::fast_model::room_anchor_sync::invalidate_synced_generation();
+    }
 
     let mut verify = db
         .query(render_verify_query(dbnum, &ref0s))
