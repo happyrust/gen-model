@@ -24,6 +24,7 @@
   <symbol id="i-undo" viewBox="0 0 24 24"><path d="M3 7v6h6M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></symbol>
   <symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16M15 10l-2 2 2 2"/></symbol>
   <symbol id="i-file" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7ZM14 2v4a2 2 0 0 0 2 2h4M16 13H8M16 17H8M10 9H8"/></symbol>
+  <symbol id="i-edit" viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></symbol>
 </svg>
 
 <header class="topbar">
@@ -34,10 +35,10 @@
     <span class="tag-pill hidden" id="top-proj"></span>
   </div>
   <nav class="seg-tabs" id="view-tabs" aria-label="页面">
-    <button class="seg-btn active" data-view="overview" aria-current="page" onclick="switchView('overview', this)">概览与日志</button>
-    <button class="seg-btn" data-view="dbnums" onclick="switchView('dbnums', this)">设计库</button>
-    <button class="seg-btn" data-view="config" onclick="switchView('config', this)">工程配置</button>
-    <button class="seg-btn" data-view="jobs" onclick="switchView('jobs', this)">任务记录</button>
+    <button class="seg-btn active" data-view="overview" aria-current="page" onclick="switchView('overview')">概览与日志</button>
+    <button class="seg-btn" data-view="dbnums" onclick="switchView('dbnums')">设计库</button>
+    <button class="seg-btn" data-view="config" onclick="switchView('config')">工程配置</button>
+    <button class="seg-btn" data-view="jobs" onclick="switchView('jobs')">任务记录</button>
   </nav>
   <div class="top-right">
     <div class="select-wrap"><select id="target-server-select" onchange="onServerSelectChange(this.value)" aria-label="当前管理的服务器"></select></div>
@@ -180,22 +181,24 @@
         <div class="log-left">
           <h2 class="card-title">日志</h2>
           <div class="pill-group" id="log-sources" role="group" aria-label="日志来源">
-            <button class="pill-btn" data-src="database" aria-pressed="false" onclick="setLogSource('database', this)">数据库</button>
-            <button class="pill-btn active" data-src="backend" aria-pressed="true" onclick="setLogSource('backend', this)">后端</button>
-            <button class="pill-btn" data-src="rs_server" aria-pressed="false" onclick="setLogSource('rs_server', this)">rs-server</button>
-            <button class="pill-btn" data-src="frontend" aria-pressed="false" onclick="setLogSource('frontend', this)">前端</button>
-            <button class="pill-btn" data-src="job" aria-pressed="false" onclick="setLogSource('job', this)">任务</button>
-            <button class="pill-btn" data-src="agent" aria-pressed="false" onclick="setLogSource('agent', this)">面板</button>
+            <button class="pill-btn" data-src="all" aria-pressed="false" onclick="setLogSource('all')">全部</button>
+            <button class="pill-btn" data-src="database" aria-pressed="false" onclick="setLogSource('database')">数据库</button>
+            <button class="pill-btn active" data-src="backend" aria-pressed="true" onclick="setLogSource('backend')">后端</button>
+            <button class="pill-btn" data-src="rs_server" aria-pressed="false" onclick="setLogSource('rs_server')">rs-server</button>
+            <button class="pill-btn" data-src="frontend" aria-pressed="false" onclick="setLogSource('frontend')">前端</button>
+            <button class="pill-btn" data-src="job" aria-pressed="false" onclick="setLogSource('job')">任务</button>
+            <button class="pill-btn" data-src="stack" aria-pressed="false" onclick="setLogSource('stack')">stack</button>
+            <button class="pill-btn" data-src="agent" aria-pressed="false" onclick="setLogSource('agent')">面板</button>
           </div>
           <div class="pill-group" id="log-levels" role="group" aria-label="日志级别">
-            <button class="pill-btn active" data-lv="all" aria-pressed="true" onclick="setLogLevel('all', this)">全部</button>
-            <button class="pill-btn" data-lv="warn" aria-pressed="false" onclick="setLogLevel('warn', this)">警告以上</button>
-            <button class="pill-btn" data-lv="err" aria-pressed="false" onclick="setLogLevel('err', this)">错误</button>
+            <button class="pill-btn active" data-lv="all" aria-pressed="true" onclick="setLogLevel('all')">全部</button>
+            <button class="pill-btn" data-lv="warn" aria-pressed="false" onclick="setLogLevel('warn')">警告以上</button>
+            <button class="pill-btn" data-lv="err" aria-pressed="false" onclick="setLogLevel('err')">错误</button>
           </div>
         </div>
         <div class="log-right">
           <span id="log-count" class="log-count"></span>
-          <div class="search-wrap"><svg class="ico" aria-hidden="true"><use href="#i-search"/></svg><input type="search" id="log-search" placeholder="搜索" aria-label="搜索日志" oninput="renderLogs()"></div>
+          <div class="search-wrap"><svg class="ico" aria-hidden="true"><use href="#i-search"/></svg><input type="search" id="log-search" placeholder="搜索" aria-label="搜索日志" oninput="onLogSearchInput()"></div>
           <button class="btn-sm" id="btn-log-pause" aria-pressed="false" onclick="togglePauseLog()">暂停</button>
           <button class="btn-sm ghost" onclick="clearLogs()">清空</button>
         </div>
@@ -243,25 +246,33 @@
       </div>
     </div>
     <div class="box-pad">
+      <div id="cfg-lock-banner" class="cfg-alert hidden" role="status">
+        <svg class="ico sm" aria-hidden="true"><use href="#i-alert"/></svg>
+        <span id="cfg-lock-text"></span>
+      </div>
       <div class="form-cols">
         <fieldset class="form-section">
           <legend>工程参数</legend>
           <div class="form-grid">
-            <label for="cfg-e3d-root">E3D 根目录</label><input type="text" id="cfg-e3d-root" placeholder="如 C:/aios-cloud-test/e3d/E3D3.1">
+            <label for="cfg-e3d-root">E3D 根目录</label><input type="text" id="cfg-e3d-root" placeholder="如 D:/AVEVA/Projects/E3D3.1">
             <label for="cfg-name">工程名称</label><input type="text" id="cfg-name" placeholder="如 AvevaPlantSample">
             <label for="cfg-dir">工程子目录（可选）</label><input type="text" id="cfg-dir" placeholder="留空表示直接使用 E3D 根目录">
             <label for="cfg-code">工程代号</label><input type="text" id="cfg-code" placeholder="如 9002">
-            <label for="cfg-version">E3D 版本</label><input type="text" id="cfg-version" placeholder="如 e3d31 或 e3d21">
+            <label for="cfg-version">E3D 版本</label>
+            <div class="select-wrap"><select id="cfg-version">
+              <option value="e3d31">e3d31</option>
+              <option value="e3d210">e3d210</option>
+            </select></div>
             <label for="cfg-mdb">MDB 名称</label><input type="text" id="cfg-mdb" placeholder="如 ALL">
           </div>
         </fieldset>
         <fieldset class="form-section">
           <legend>服务端口与网络</legend>
           <div class="form-grid">
-            <label for="cfg-port-db">数据库端口</label><input type="number" id="cfg-port-db" min="1" max="65535" placeholder="如 28909">
-            <label for="cfg-port-be">后端端口</label><input type="number" id="cfg-port-be" min="1" max="65535" placeholder="如 28922">
-            <label for="cfg-port-rs">rs-server 端口</label><input type="number" id="cfg-port-rs" min="1" max="65535" placeholder="如 28998">
-            <label for="cfg-port-fe">前端端口</label><input type="number" id="cfg-port-fe" min="1" max="65535" placeholder="如 28900">
+            <label for="cfg-port-db">数据库端口</label><input type="number" id="cfg-port-db" min="1" max="65535" placeholder="如 8009">
+            <label for="cfg-port-be">后端端口</label><input type="number" id="cfg-port-be" min="1" max="65535" placeholder="如 8022">
+            <label for="cfg-port-rs">rs-server 端口</label><input type="number" id="cfg-port-rs" min="1" max="65535" placeholder="如 9098">
+            <label for="cfg-port-fe">前端端口</label><input type="number" id="cfg-port-fe" min="1" max="65535" placeholder="如 3100">
             <label for="cfg-loopback">访问范围</label>
             <div class="select-wrap"><select id="cfg-loopback">
               <option value="false">局域网和公网都能访问</option>
@@ -269,6 +280,19 @@
             </select></div>
           </div>
         </fieldset>
+      </div>
+      <div class="cfg-extra">
+        <div id="cfg-drift-box" class="cfg-section-box hidden">
+          <div class="cfg-section-title">两边配置差异（stack.toml 与后端 DbOption.toml）</div>
+          <table class="cfg-drift-table">
+            <thead><tr><th>配置项</th><th>应当是 (stack.toml)</th><th>现在是 (后端)</th></tr></thead>
+            <tbody id="cfg-drift-body"></tbody>
+          </table>
+        </div>
+        <div id="cfg-guard-box" class="cfg-section-box hidden">
+          <div class="cfg-section-title">护栏线与端口保护（guard）</div>
+          <div id="cfg-guard-grid" class="cfg-guard-grid"></div>
+        </div>
       </div>
       <div class="form-actions">
         <button class="primary" id="btn-save-redeploy" onclick="saveAndRedeploy()">保存并重新部署</button>
@@ -325,10 +349,10 @@
       <div class="form-grid">
         <label for="site-target-host">目标服务器</label>
         <div class="field-row">
-          <input type="text" id="site-target-host" placeholder="留空就是当前面板；或填 IP，如 192.168.1.20:28600">
+          <input type="text" id="site-target-host" placeholder="留空就是当前面板；或填 IP，如 192.168.1.20:8600">
           <button type="button" onclick="connectSiteTarget()">连接并读取</button>
         </div>
-        <label for="site-target-token">目标令牌（可选）</label><input type="password" id="site-target-token" placeholder="目标服务器开了 --no-auth 就留空" autocomplete="off">
+        <label for="site-target-token">目标令牌（可选）</label><input type="password" id="site-target-token" placeholder="仅查看时若对方开了 --no-auth 可留空；写操作仍需令牌且跨域禁用 CORS" autocomplete="off">
         <div id="site-target-msg" class="field-msg" role="status"></div>
         <label for="site-stack-name">站点名称</label><input type="text" id="site-stack-name" placeholder="如 local-site">
         <label for="site-e3d-root">E3D 根目录</label>
@@ -340,7 +364,11 @@
         <label for="site-name">工程名称</label><input type="text" id="site-name" placeholder="如 AvevaPlantSample">
         <label for="site-dir">工程子目录（可选）</label><input type="text" id="site-dir" placeholder="留空表示直接使用 E3D 根目录">
         <label for="site-code">工程代号</label><input type="text" id="site-code" placeholder="如 9002">
-        <label for="site-version">E3D 版本</label><input type="text" id="site-version" placeholder="如 e3d31">
+        <label for="site-version">E3D 版本</label>
+        <div class="select-wrap"><select id="site-version">
+          <option value="e3d31">e3d31</option>
+          <option value="e3d210">e3d210</option>
+        </select></div>
         <label for="site-mdb">MDB 名称</label><input type="text" id="site-mdb" placeholder="如 ALL">
         <label for="site-loopback">访问范围</label>
         <div class="select-wrap"><select id="site-loopback">
@@ -381,7 +409,15 @@
       </div>
     </div>
     <div class="modal-body">
-      <div id="up-diff-banner" class="cmp-diff-banner info" role="status">正在读取服务器上的版本…</div>
+      <div id="up-diff-banner" class="cmp-diff-banner" role="status">正在读取服务器上的版本…</div>
+
+      <div id="up-key-row" class="up-key-box">
+        <div class="up-key-row">
+          <label for="up-key-input">升级密钥</label>
+          <input type="password" id="up-key-input" placeholder="64 位十六进制升级密钥（仅存当前内存，不写入 localStorage）" autocomplete="off" spellcheck="false">
+        </div>
+        <div id="up-key-status" class="field-msg" role="status">正在检查服务端升级状态…</div>
+      </div>
 
       <div class="cmp-grid">
         <div class="cmp-card">
@@ -439,13 +475,13 @@
         <label class="check"><input type="checkbox" id="up-force-stop"><span>若忙则强制停止</span></label>
       </div>
       <button type="button" onclick="closeUpgradeModal()">关闭</button>
-      <button type="button" id="btn-up-stage-only" onclick="pushSelectedToStage(false)">仅推送暂存</button>
+      <button type="button" id="btn-up-stage-only" onclick="pushSelectedToStage()">仅推送暂存</button>
       <button type="button" id="btn-up-apply" class="primary" onclick="pushAndUpgradeSelected()">推送并立即升级…</button>
     </div>
   </div>
 </div>
 
-<!-- 连到另一台服务器 -->
+<!-- 连到另一台服务器 / 编辑服务器 -->
 <div id="server-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="server-modal-title" data-close="closeServerModal">
   <div class="modal">
     <div class="modal-head">
@@ -454,15 +490,19 @@
     </div>
     <div class="modal-body">
       <div class="form-grid">
-        <label for="server-host">地址</label><input type="text" id="server-host" placeholder="如 192.168.1.20 或 192.168.1.20:28600" onkeydown="if(event.key==='Enter')submitServerModal()">
-        <label for="server-token">访问令牌</label><input type="password" id="server-token" placeholder="对方开了 --no-auth 就留空" autocomplete="off" onkeydown="if(event.key==='Enter')submitServerModal()">
+        <label for="server-host">地址</label><input type="text" id="server-host" placeholder="如 192.168.1.20 或 192.168.1.20:8600" onkeydown="if(event.key==='Enter')submitServerModal()">
+        <label for="server-token">访问令牌</label><input type="password" id="server-token" placeholder="仅查看且对方开了 --no-auth 可留空；写操作仍需令牌且禁用 CORS" autocomplete="off" onkeydown="if(event.key==='Enter')submitServerModal()">
         <div id="server-err" class="field-msg err" role="alert"></div>
+        <div id="server-test-msg" class="field-msg" role="status"></div>
       </div>
-      <p class="form-note">不写端口时用 28600。</p>
+      <p class="form-note">只填主机或 IP 且不写端口时默认用 8600（完整 http:// / https:// 或显式 :80/:443 保留原端口）。服务端开启 --no-auth 时仅放行只读 GET，写操作仍需令牌且会禁用跨域 CORS。</p>
     </div>
     <div class="modal-foot">
-      <button onclick="closeServerModal()">取消</button>
-      <button class="primary" onclick="submitServerModal()">连接</button>
+      <div class="grow">
+        <button type="button" id="btn-server-test" onclick="testServerModalConnection()">测试连接</button>
+      </div>
+      <button type="button" onclick="closeServerModal()">取消</button>
+      <button type="button" id="btn-server-submit" class="primary" onclick="submitServerModal()">连接</button>
     </div>
   </div>
 </div>
@@ -501,4 +541,3 @@
 <div id="tip" class="tip hidden" role="tooltip"></div>
 <div id="pop" class="pop hidden"></div>
 <div id="toasts" class="toasts" aria-live="polite"></div>
-

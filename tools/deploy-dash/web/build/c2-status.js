@@ -1,9 +1,8 @@
-
 // =========================================================================
 // 连接状态：新鲜 / 过期 / 拿不到（页级横幅全屏只此一处）
 // =========================================================================
 const STATUS_TIMEOUT = 40000;   // 长轮询最长挂 25 秒，再宽限 15 秒
-const STALE_MS = 40000;
+const STALE_MS = 15000;         // 超过 15 秒没收到回应进入「状态过期」态
 function newConn() { return { since: Date.now(), lastOkAt: 0, fails: 0, lastErr: '' }; }
 let conn = newConn();
 function connState() {
@@ -13,10 +12,6 @@ function connState() {
   if (conn.fails >= 2 || (conn.fails >= 1 && now - conn.lastOkAt > 30000)) return 'error';
   if (now - conn.lastOkAt > STALE_MS) return 'stale';
   return 'ok';
-}
-function setConn(kind, text) {
-  if (kind === 'bad' && /令牌/.test(text || '')) needsToken = true;
-  renderConn();
 }
 function connErrText(e, timedOut) {
   if (timedOut) return `${Math.round(STATUS_TIMEOUT / 1000)} 秒没有回应`;
@@ -63,17 +58,15 @@ function retryNow() {
 }
 
 // =========================================================================
-// 近 15 分钟的历史：页面自己每 5 秒记一个点（代理没有历史接口）。
-// 只记真采到的：连不上、页面没开着的时段留空，不补数。按服务器分开存在 sessionStorage，刷新页面不丢。
+// 近 15 分钟的历史
 // =========================================================================
 const HIST_WIN = 15 * 60 * 1000, HIST_STEP = 5000, TICKS = 30, TICK_MS = 30000;
 const SEV = { ok: 1, off: 2, busy: 3, warn: 4, bad: 5 };
-let hist = [];          // [{t, s:{name:code}, c:{name:cpu%}, m:{name:GB}, d:运行盘可用GB, cf:可提交GB, q:在跑+排队}]
-let histWorst = {};     // 两次采样之间见过的最差状态，短暂的抖动不丢
+let hist = [];
+let histWorst = {};
 let histLastAt = 0, histSavedAt = 0;
-// 起停任务正在处理的服务记成 busy（起停中），不记成异常：一次正常的启动不该在刻度上留一格红
 function tickCode(s, job) {
-  if (s.enabled === false) return '';
+  if (s.enabled === false || s.state === 'disabled') return '';
   if (svcActing(s, job)) return 'busy';
   return s.state === 'ok' ? 'ok' : s.state === 'bad' ? 'bad' : s.state === 'waiting' ? 'warn' : s.state === 'stopped' ? 'off' : '';
 }
@@ -122,7 +115,6 @@ function histSample() {
 }
 window.addEventListener('pagehide', histSave);
 
-// 30 格，每格 30 秒，从现在往回数（最右一格就是最近 30 秒）；格内取最差状态；没有样本的格留空
 function tickCells(pick) {
   const now = Date.now();
   const cells = new Array(TICKS).fill('');
@@ -137,7 +129,6 @@ function tickCells(pick) {
 function ticksHtml(cells) { return cells.map(c => `<i class="tick${c ? ' ' + c : ''}"></i>`).join(''); }
 const TICK_TIP = '每格 30 秒，取这一格里最差的状态。\n绿：正常　琥珀：在等　红：异常　灰：停着　蓝：正在起停\n空格：那段时间这个页面没开着，没有数据。';
 
-// 迷你折线：固定 15 分钟窗口，纵轴从 0 起，参考线（红线、开工线）画在同一个刻度里
 function sparkSvg(points, opts) {
   opts = opts || {};
   const W = 100, H = 24;
@@ -151,7 +142,7 @@ function sparkSvg(points, opts) {
   const y = v => H - 1 - (Math.max(0, v) / max) * (H - 2);
   let d = '', prevT = 0;
   for (const p of pts) {
-    const gap = prevT && p.t - prevT > HIST_STEP * 3.5;   // 中间断过就断开，不连成一条线
+    const gap = prevT && p.t - prevT > HIST_STEP * 3.5;
     d += (d && !gap ? 'L' : 'M') + x(p.t).toFixed(1) + ' ' + y(p.v).toFixed(1);
     prevT = p.t;
   }
@@ -161,7 +152,7 @@ function sparkSvg(points, opts) {
 }
 
 // =========================================================================
-// 判定：问题清单和整体状态（纯函数，按 DASHBOARD-DESIGN.md 第 3、10 节）
+// 判定：问题清单、能力约束与整体状态
 // =========================================================================
 const SVC_ORDER = ['database', 'backend', 'rs_server', 'frontend'];
 function rootDisk(st) {
@@ -175,12 +166,20 @@ function systemDisk(st) {
 function driveLetter(d) { return String((d && d.drive) || '').replace(/[:\\/]+$/, ''); }
 function enabledSvcs(st) { return (st.services || []).filter(s => s.enabled !== false && s.state !== 'disabled'); }
 function hasProc(s) { return s.pid > 0 || s.state === 'ok' || s.state === 'waiting'; }
+function canStopSingleService() {
+  if (!agentInfo) return true;
+  if (agentInfo.mock) return true;
+  const caps = Array.isArray(agentInfo.caps) ? agentInfo.caps : [];
+  return caps.includes('service.stop') || caps.includes('single_stop');
+}
+function singleStopDisabledTip() {
+  const name = (agentInfo && agentInfo.backend) ? agentInfo.backend : '真实 stack';
+  return `当前后端（${name}）不支持单独停止或重启运行中的服务，请使用「全部停止…」`;
+}
 function activeJob(st) {
   const j = st && st.job;
   return j && (j.state === 'running' || j.state === 'queued') ? j : null;
 }
-// 起停任务正在处理的服务：进程刚起来、检查还没过，代理这时报的就是 bad。这段时间它算「启动中」，不算异常、也不算等太久
-// （服务表那一行、问题列表、指标卡、刻度都用这一条，和桌面版 row_kind 一致）。任务一结束，还没好的照常报异常。
 function svcActing(s, job) { return !!svcBusyWord(s, job); }
 function reasonPhrase(s) {
   switch (s.reason_code) {
@@ -197,7 +196,6 @@ function stateWord(state) {
   return ({ ok: '正常', stopped: '已停止', waiting: '等待', bad: '异常', disabled: '未启用', unknown: '未知' })[state] || state || '—';
 }
 
-// 每个服务「这个状态从什么时候开始」：用来算等了多久
 let stateSince = {};
 function noteStateSince(st) {
   const now = Date.now();
@@ -205,7 +203,7 @@ function noteStateSince(st) {
     const prev = stateSince[s.name];
     if (prev && prev.state === s.state) continue;
     let at = now;
-    if (!prev && s.state === 'waiting') {   // 第一眼看到就在等：从进程起来的时刻算
+    if (!prev && s.state === 'waiting') {
       const t = parseTs(s.started_at) + clockOffset;
       if (!isNaN(t) && t <= now) at = t;
     }
@@ -217,7 +215,6 @@ function waitingMs(s) {
   return x && x.state === 'waiting' ? Date.now() - x.at : 0;
 }
 
-// 运行盘可用空间近 15 分钟的走向，只看采到的点。rate：GB/分钟，只在一路下降且降了超过 1 GB 时才算
 function diskTrend() {
   const pts = hist.filter(p => typeof p.d === 'number');
   if (pts.length < 2) return null;
@@ -230,18 +227,23 @@ function diskTrend() {
   return { spanMin, delta, rate: mono && delta < -1 ? -delta / spanMin : 0 };
 }
 
-let doctorFinding = null;   // 最近一次自检没过时记下：{ jobId, n, canStart }
+let doctorFinding = null;
 function deriveProblems(st, trend, live) {
   const out = [], g = st.guard || {};
   const svcTitle = s => s.title || s.name;
   const job = activeJob(st);
-  // P1 服务异常（起停任务正在处理的不算，见 svcActing）
   for (const s of enabledSvcs(st)) {
     if (s.state !== 'bad' || svcActing(s, job)) continue;
-    out.push({ rank: 1, sev: 'bad', key: 'svc:' + s.name, svc: s.name, text: `${svcTitle(s)} 异常 · ${reasonPhrase(s)}`, sub: s.next || s.reason || '',
-      act: { label: `重启 ${svcTitle(s)}`, run: () => restartSingleService(s.name) } });
+    const canFix = !(hasProc(s) && !canStopSingleService());
+    out.push({
+      rank: 1, sev: 'bad', key: 'svc:' + s.name, svc: s.name,
+      text: `${svcTitle(s)} 异常 · ${reasonPhrase(s)}`,
+      sub: s.next || s.reason || '',
+      act: canFix
+        ? { label: `重启 ${svcTitle(s)}`, run: () => restartSingleService(s.name) }
+        : { label: `看 ${svcTitle(s)} 日志`, run: () => focusLog(s.name) }
+    });
   }
-  // P6 磁盘不够
   const root = rootDisk(st);
   if (root && typeof root.free_gb === 'number') {
     const red = g.min_disk_free_gb > 0 ? g.min_disk_free_gb : 2;
@@ -256,7 +258,6 @@ function deriveProblems(st, trend, live) {
     if (sys.free_gb < 1.5) out.push({ rank: 2, sev: 'bad', key: 'sysdisk', text: `系统盘 ${driveLetter(sys)} 只剩 ${fmtGb(sys.free_gb)} GB`, sub: '低于红线 1.5 GB' });
     else if (sys.free_gb < 5) out.push({ rank: 2, sev: 'warn', key: 'sysdisk', text: `系统盘 ${driveLetter(sys)} 只剩 ${fmtGb(sys.free_gb)} GB`, sub: '' });
   }
-  // P7 内存吃紧
   const cf = st.host && st.host.commit_free_gb;
   if (typeof cf === 'number') {
     const abortL = g.abort_commit_free_gb > 0 ? g.abort_commit_free_gb : 0, minL = g.min_commit_free_gb > 0 ? g.min_commit_free_gb : 0;
@@ -268,36 +269,33 @@ function deriveProblems(st, trend, live) {
   if (be && be.pid > 0 && typeof be.mem_gb === 'number' && g.max_backend_gb > 0 && be.mem_gb > g.max_backend_gb) {
     out.push({ rank: 3, sev: 'bad', key: 'bemem', svc: 'backend', text: `后端占用 ${fmtMem(be.mem_gb)}`, sub: `超过上限 ${fmtGb(g.max_backend_gb)} GB` });
   }
-  // P3 后端降级
   const bh = st.backend;
   if (be && be.state === 'ok' && bh) {
     const secs = bh.degraded_sections || [];
     if ((bh.status && bh.status !== 'ok') || secs.length) {
       const closureBad = bh.mdb_closure_status && bh.mdb_closure_status !== 'ok';
       const why = closureBad ? '找不到工程目录' : (secs[0] || bh.status);
+      const beHref = st.urls ? safeUrl(st.urls.backend) : '';
       out.push({ rank: 5, sev: 'warn', key: 'degraded', svc: 'backend', why, text: `后端降级 · ${why}`, sub: secs.length ? '降级项：' + secs.join('、') : '',
-        act: st.urls && st.urls.backend ? { label: '打开后端设置页', href: st.urls.backend } : null });
+        act: beHref ? { label: '打开后端设置页', href: beHref } : null });
     }
   }
-  // P8 后端任务失败
   const fails = (st.jobs_summary && st.jobs_summary.failures_24h) || [];
   if (fails.length) {
+    const opsHref = st.urls ? safeUrl(st.urls.ops) : '';
     out.push({ rank: 6, sev: 'bad', key: 'fails', text: `后端任务近 24 小时失败 ${fails.length} 次`, sub: fails[fails.length - 1].message || '',
-      act: st.urls && st.urls.ops ? { label: '打开运维面板', href: st.urls.ops } : null });
+      act: opsHref ? { label: '打开运维面板', href: opsHref } : null });
   }
   if (live) {
-    // P2 服务等太久
     for (const s of enabledSvcs(st)) {
       const ms = s.state === 'waiting' && !svcActing(s, job) ? waitingMs(s) : 0;
       if (ms > 180000) out.push({ rank: 7, sev: 'warn', key: 'wait:' + s.name, svc: s.name, text: `${svcTitle(s)} 等了 ${fmtDur(ms)}${reasonPhrase(s) ? ' · ' + reasonPhrase(s) : ''}`, sub: s.next || '' });
     }
-    // P9 自检不过
     if (doctorFinding) {
       const id = doctorFinding.jobId;
       out.push({ rank: 8, sev: 'warn', key: 'doctor', text: `自检有 ${doctorFinding.n} 项没过`, sub: '按自检的结论，现在不能启动', act: { label: '看自检结果', run: () => showJob(id) } });
     }
   }
-  // P10 两边配置不一致
   const drift = st.drift || [];
   if (drift.length) {
     out.push({ rank: 9, sev: 'warn', key: 'drift', text: `两边配置不一致 ${drift.length} 项`, sub: drift.map(d => d.key).join('、'), act: { label: '看工程配置', run: () => switchView('config') } });
@@ -313,7 +311,9 @@ function deriveOverall(st, problems) {
   if (st.stack && st.stack.config_valid === false) return { key: 'badconfig', word: '配置不合法', icon: 'x', tone: 'bad', count: '' };
   if (st.stack && st.stack.first_run) return { key: 'unconfigured', word: '未配置', icon: 'dashed', tone: '', count: '' };
   const job = activeJob(st);
-  const lockCmd = !job && st.lock && st.lock.held ? String(st.lock.command || '') : '';
+  const lockCmd = !job
+    ? (st.lock && st.lock.held ? String(st.lock.command || '') : String((st.stack && st.stack.lock_command) || ''))
+    : '';
   if ((job && ['up', 'start', 'restart'].includes(job.kind)) || /(^|\W)up(\W|$)/.test(lockCmd)) return { key: 'starting', word: '启动中', icon: '', tone: 'busy', count };
   if ((job && ['down', 'stop'].includes(job.kind)) || /(^|\W)down(\W|$)/.test(lockCmd)) return { key: 'stopping', word: '停止中', icon: '', tone: 'busy', count };
   if (!en.some(hasProc)) return { key: 'stopped', word: '已停止', icon: 'square', tone: 'off', count };
@@ -334,7 +334,7 @@ function siteInfo(o, st) {
 // 画
 // =========================================================================
 let curProblems = [];
-let activeSiteInfo = null;   // 当前这一台在侧栏里的那一行，和结论栏用同一个判定结果
+let activeSiteInfo = null;
 
 function svcIcon(name) {
   const paths = {
@@ -354,12 +354,13 @@ function kpiTone(id, tone) {
 }
 function setLink(id, url) {
   const a = byId(id);
-  if (url) {
-    if (a.getAttribute('href') !== url) a.setAttribute('href', url);
+  const safe = safeUrl(url);
+  if (safe) {
+    if (a.getAttribute('href') !== safe) a.setAttribute('href', safe);
     a.classList.remove('off');
     a.removeAttribute('aria-disabled');
     a.removeAttribute('tabindex');
-    setTip(a, url);
+    setTip(a, safe);
   } else {
     a.setAttribute('href', '#');
     a.classList.add('off');
@@ -376,8 +377,13 @@ function fmtShortTime(s) {
 }
 function runAct(act) {
   if (!act) return;
-  if (act.href) window.open(act.href, '_blank', 'noopener');
-  else if (act.run) act.run();
+  if (act.href) {
+    const u = safeUrl(act.href);
+    if (u) window.open(u, '_blank', 'noopener,noreferrer');
+    else toast('链接地址不安全或无效', 'bad');
+  } else if (act.run) {
+    act.run();
+  }
 }
 function runProblemAct(i) { runAct((curProblems[i] || {}).act); }
 
@@ -393,8 +399,10 @@ function heroSet(o) {
 function heroFix(act, off, tip) {
   const b = byId('hero-fix-btn');
   if (!act) { b.classList.add('hidden'); b.onclick = null; return; }
+  const hrefSafe = act.href ? safeUrl(act.href) : '';
+  if (act.href && !hrefSafe) { b.classList.add('hidden'); b.onclick = null; return; }
   b.classList.remove('hidden');
-  const html = esc(act.label) + (act.href ? icon('ext', 'sm') : '');
+  const html = esc(act.label) + (hrefSafe ? icon('ext', 'sm') : '');
   if (b._h !== html) { b.innerHTML = html; b._h = html; }
   b.onclick = () => runAct(act);
   setOff('hero-fix-btn', !!off, tip || '');
@@ -433,7 +441,6 @@ function renderStatus(st) {
   Pop.sync();
 }
 
-// 还没拿到过状态：加载中是骨架，拿不到时写明没有数据（不显示 0）
 function renderEmpty(cs) {
   const loading = cs === 'loading';
   const o = cs === 'error' ? { word: '拿不到状态', icon: 'x', tone: 'bad' }
@@ -496,7 +503,6 @@ function renderTop(st) {
 function renderHero(st, ctx) {
   const o = ctx.o;
   heroSet(o);
-  // 最要紧的那一个问题点名，旁边就是修的按钮；其余的收进「另 N 项」
   const top = o.key === 'partial' ? ctx.problems[0] : null;
   const prob = byId('hero-problem');
   const ptext = top ? top.text : '';
@@ -535,7 +541,7 @@ function renderHero(st, ctx) {
   byId('btn-up').classList.toggle('primary', o.key === 'stopped' && !upOff);
   const fe = (st.services || []).find(s => s.name === 'frontend');
   const feOk = !!(fe && fe.state === 'ok') && !ctx.down;
-  setOff('btn-open-web', !feOk, feOk ? ((st.urls && st.urls.frontend) || '') : '前端没在跑');
+  setOff('btn-open-web', !feOk, feOk ? ((st.urls && safeUrl(st.urls.frontend)) || '') : '前端没在跑');
 }
 
 function renderSubRow(st, ctx) {
@@ -554,8 +560,9 @@ function renderSubRow(st, ctx) {
   }
   const chips = [];
   const drift = st.drift || [];
-  if (drift.length) chips.push(`<button type="button" class="chip warn" aria-haspopup="true" aria-expanded="false" onclick="openDriftList(this)">${icon('alert', 'sm')}配置不一致 ${drift.length}</button>`);
-  if (doctorFinding) chips.push(`<button type="button" class="chip warn" onclick="showJob(${Number(doctorFinding.jobId)})">${icon('alert', 'sm')}自检 ${doctorFinding.n} 项</button>`);
+  if (drift.length) chips.push(`<button type="button" class="chip warn" data-chip="drift" aria-haspopup="true" aria-expanded="false">${icon('alert', 'sm')}配置不一致 ${drift.length}</button>`);
+  if (doctorFinding) chips.push(`<button type="button" class="chip warn" data-chip="doctor" data-job="${Number(doctorFinding.jobId)}">${icon('alert', 'sm')}自检 ${doctorFinding.n} 项</button>`);
+  if (recentNotices.length) chips.push(`<button type="button" class="chip" data-chip="notices" aria-haspopup="true" aria-expanded="false">${icon('info', 'sm')}通知 ${recentNotices.length}</button>`);
   if (ctx.extLock) chips.push(`<span class="chip" tabindex="0" data-tip="${esc(ctx.busyTip + '\n等它结束后才能启停。')}">${icon('clock', 'sm')}另一个 ${esc(ctx.extLock.command || '命令')} 在跑</span>`);
   setHtml('hero-chips', chips.join(''));
   setLink('link-web', st.urls && st.urls.frontend);
@@ -564,14 +571,23 @@ function renderSubRow(st, ctx) {
 function openDriftList(anchor) {
   const drift = (lastStatus && lastStatus.drift) || [];
   const rows = drift.map(d => `<div class="pop-row warn">${icon('alert', 'sm')}<span class="pop-row-text">${esc(d.key)}<span class="pop-row-sub">应当是 ${esc(d.want)}，现在是 ${esc(d.have)}</span></span></div>`).join('');
-  Pop.open(anchor, `<div class="pop-title">面板配置和后端配置有 ${drift.length} 项不一致</div>${rows}<div class="pop-sep"></div><button type="button" class="pop-item" onclick="switchView('config')">${icon('file')}去工程配置</button>`, {});
+  Pop.open(anchor, `<div class="pop-title">面板配置和后端配置有 ${drift.length} 项不一致</div>${rows}<div class="pop-sep"></div><button type="button" class="pop-item" data-pop-act="goto-config">${icon('file')}去工程配置</button>`, {});
 }
 function openProblemList(anchor) {
   const rows = curProblems.map((p, i) => `<div class="pop-row ${p.sev}">${icon(p.sev === 'bad' ? 'x' : 'alert', 'sm')}`
     + `<span class="pop-row-text">${esc(p.text)}${p.sub ? `<span class="pop-row-sub">${esc(p.sub)}</span>` : ''}</span>`
-    + (p.act ? `<button type="button" class="btn-sm" data-pop-close onclick="runProblemAct(${i})">${esc(p.act.label)}${p.act.href ? icon('ext', 'sm') : ''}</button>` : '')
+    + (p.act ? `<button type="button" class="btn-sm" data-pop-close data-pop-act="problem" data-idx="${i}">${esc(p.act.label)}${p.act.href ? icon('ext', 'sm') : ''}</button>` : '')
     + '</div>').join('');
   Pop.open(anchor, `<div class="pop-title">现在有 ${curProblems.length} 个问题</div>${rows}`, {});
+}
+function openNoticeList(anchor) {
+  const rows = recentNotices.slice().reverse().slice(0, 20).map(n => {
+    const sev = n.kind === 'error' ? 'bad' : n.kind === 'warning' ? 'warn' : '';
+    const ic = n.kind === 'error' ? 'x' : n.kind === 'warning' ? 'alert' : n.kind === 'success' ? 'check' : 'info';
+    return `<div class="pop-row ${sev}">${icon(ic, 'sm')}<span class="pop-row-text">${esc(fmtShortTime(n.at))}　${esc(n.title || '')}`
+      + (n.message ? `<span class="pop-row-sub">${esc(n.message)}</span>` : '') + '</span></div>';
+  }).join('') || '<div class="pop-row"><span class="pop-row-text">暂无通知</span></div>';
+  Pop.open(anchor, `<div class="pop-title">最近通知（${recentNotices.length}）</div>${rows}`, {});
 }
 
 function renderJobBanner(job) {
@@ -589,15 +605,12 @@ function renderJobBanner(job) {
   const who = jobWho(job);
   setTip(byId('job-banner'), who ? `发起：${who}` : '');
 }
-// 代理给的任务名和结果里，中文和英文、数字常贴在一起（「重启rs-server完成」）：显示时补一个空格，和页面其它地方的写法一致
 function cjkSpace(s) {
   return String(s == null ? '' : s).replace(/([\u4e00-\u9fff])([A-Za-z0-9])/g, '$1 $2').replace(/([A-Za-z0-9])([\u4e00-\u9fff])/g, '$1 $2');
 }
 function jobLabel(j) { return cjkSpace((j && (j.label || JOB_NAME[j.kind] || j.kind)) || ''); }
-// 谁发起的：代理没记到来源时会给一句括号里的说明，那不是名字，不显示
 function jobWho(j) {
-  const by = j.by && !/^[（(]/.test(j.by) ? j.by : '';
-  return [by, j.from].filter(Boolean).join(' · ');
+  return j && j.by && !/^[（(]/.test(j.by) ? j.by : '';
 }
 
 function renderKpis(st, ctx) {
@@ -606,7 +619,6 @@ function renderKpis(st, ctx) {
   const en = enabledSvcs(st);
   const okN = en.filter(s => s.state === 'ok').length;
 
-  // —— 服务：正常数 / 启用数 ——
   setText('kpi-svc-val', unconf ? '—' : `${okN} / ${en.length}`);
   setText('kpi-svc-unit', unconf ? '' : '正常');
   const names = new Set(en.map(s => s.name));
@@ -616,7 +628,6 @@ function renderKpis(st, ctx) {
     return w;
   })));
   setTip(byId('kpi-svc-ticks'), TICK_TIP);
-  // 起停任务正在处理的服务不算异常、不算在等（见 svcActing）：这一格只说它在起停
   const acting = en.filter(s => svcActing(s, ctx.job));
   const idle = s => !acting.includes(s);
   const badSvc = en.filter(s => s.state === 'bad' && idle(s)), waitSvc = en.filter(s => s.state === 'waiting' && idle(s));
@@ -625,7 +636,7 @@ function renderKpis(st, ctx) {
   if (unconf) f1 = '还没配置';
   else if (badSvc.length) { f1 = ttl(badSvc) + ' 异常'; f1tone = 'bad'; }
   else if (acting.length) {
-    const cur = acting.filter(s => svcBusyWord(s, ctx.job) !== '排队');   // 排队的不列，只说正在处理的那个
+    const cur = acting.filter(s => svcBusyWord(s, ctx.job) !== '排队');
     const word = cur.length ? svcBusyWord(cur[0], ctx.job) : '启动中';
     f1 = cur.length === 1 ? `${ttl(cur)} ${word}` : word;
   }
@@ -639,7 +650,6 @@ function renderKpis(st, ctx) {
   setTip(byId('kpi-svc-f2'), '整套一起运行了多久：从最晚起来的那个服务算起');
   kpiTone('kpi-svc', badSvc.length ? 'bad' : '');
 
-  // —— 后端任务：在跑 / 排队 / 近 24 小时失败 ——
   const js = st.jobs_summary;
   if (!js || unconf) {
     setText('kpi-job-val', '—');
@@ -668,11 +678,10 @@ function renderKpis(st, ctx) {
     else if ((js.queued || 0) > 0) jf1 = js.paused ? '排着队，暂停中' : '排着队';
     setHtml('kpi-job-f1', esc(jf1));
     setHtml('kpi-job-f2', fails.length
-      ? `<button type="button" class="flag bad" aria-haspopup="true" aria-expanded="false" onclick="openFailList(this)">${icon('x', 'sm')}失败 ${fails.length}</button>` : '');
+      ? `<button type="button" class="flag bad" data-act="fails" aria-haspopup="true" aria-expanded="false">${icon('x', 'sm')}失败 ${fails.length}</button>` : '');
     kpiTone('kpi-job', fails.length ? 'bad' : '');
   }
 
-  // —— 磁盘：运行目录所在盘还剩多少，离红线多远 ——
   const root = rootDisk(st), sys = systemDisk(st);
   const diskP = ctx.problems.filter(p => p.key === 'disk' || p.key === 'sysdisk');
   if (!root || typeof root.free_gb !== 'number') {
@@ -713,7 +722,6 @@ function renderKpis(st, ctx) {
     kpiTone('kpi-disk', diskP.some(p => p.sev === 'bad') ? 'bad' : (diskP.length ? 'warn' : ''));
   }
 
-  // —— 内存：可提交余量，离开工线 / 收摊线多远 ——
   const cf = st.host && st.host.commit_free_gb;
   const memP = ctx.problems.filter(p => p.key === 'mem' || p.key === 'bemem');
   const minL = g.min_commit_free_gb > 0 ? g.min_commit_free_gb : 0, abortL = g.abort_commit_free_gb > 0 ? g.abort_commit_free_gb : 0;
@@ -756,13 +764,12 @@ function openFailList(anchor) {
   const st = lastStatus;
   const fails = (st && st.jobs_summary && st.jobs_summary.failures_24h) || [];
   const rows = fails.slice().reverse().map(f => `<div class="pop-row bad">${icon('x', 'sm')}<span class="pop-row-text">${esc(fmtShortTime(f.at))}　库 ${esc(f.dbnum)}<span class="pop-row-sub">${esc(f.message || '')}</span></span></div>`).join('');
-  const ops = st && st.urls && st.urls.ops;
+  const ops = safeUrl(st && st.urls && st.urls.ops);
   Pop.open(anchor, `<div class="pop-title">近 24 小时失败 ${fails.length} 次</div>${rows}`
     + (ops ? `<div class="pop-sep"></div><a class="pop-item" href="${esc(ops)}" target="_blank" rel="noopener">${icon('ext')}打开运维面板</a>` : ''), { align: 'end' });
 }
 
 // —— 服务表 ——
-// 起停期间这一行在干什么（协议里没有「启动中」这个状态，从任务推出来）
 function svcBusyWord(s, job) {
   if (!job || s.enabled === false || s.state === 'disabled') return '';
   if (job.service) {
@@ -801,7 +808,7 @@ function svcStateCell(s, ctx, busyWord) {
     const ms = waitingMs(s);
     inner = ms > 180000
       ? `<span class="st-pill warn">${icon('alert')}等待</span><span class="st-why">${esc(reasonPhrase(s) || fmtDur(ms))}</span>`
-      : `${icon('clock')}等待<span class="st-dur">${esc(fmtSpan(ms))}</span>`;   // 中间的「·」由样式加，见 .st-dur
+      : `${icon('clock')}等待<span class="st-dur">${esc(fmtSpan(ms))}</span>`;
   }
   else if (s.state === 'stopped') inner = `<span class="st-pill off">${icon('square')}已停止</span>`;
   else inner = `<span class="st-pill off">${esc(stateWord(s.state))}</span><span class="st-why">${esc(reasonPhrase(s))}</span>`;
@@ -816,7 +823,6 @@ function svcRow(s, st, ctx) {
   const busyWord = svcBusyWord(s, ctx.job);
   const dash = '<span class="dash">—</span>';
 
-  // 进程号单独包一层：手机上地方不够，这一段不显示（样式里的 .svc-pid）
   const port = s.port ? '端口 ' + s.port : '';
   const pid = enabled ? (proc ? 'PID ' + s.pid : 'PID —') : '';
   const subHtml = esc(port) + (pid ? `<span class="svc-pid">${port ? ' · ' : ''}${esc(pid)}</span>` : '') || '—';
@@ -838,11 +844,14 @@ function svcRow(s, st, ctx) {
   const vEntry = svcVersions[s.name];
   const inst = vEntry && vEntry.installed ? vEntry.installed : null;
   const localCmp = localComparisons[s.name];
-  const rawDiff = localCmp ? localCmp.diff : (vEntry ? vEntry.diff : null);
+  const pathCmp = svcCompareMap[s.name];
+  const stagedDiff = vEntry && vEntry.staged ? vEntry.diff : null;
+  const rawDiff = localCmp ? localCmp.diff : (pathCmp ? pathCmp.diff : stagedDiff);
+  const prefix = localCmp ? '本地包：' : (pathCmp ? '路径对比：' : '待推：');
   let badge = '';
   if (rawDiff) {
     const dm = diffUiMeta(rawDiff);
-    badge = `<button type="button" class="ver-badge ${dm.cssCls}" data-up="${n}" data-tip="${esc(dm.summary || dm.label)}">${esc((localCmp ? '本地包：' : '待推：') + dm.label)}</button>`;
+    badge = `<button type="button" class="ver-badge ${dm.cssCls}" data-up="${n}" data-tip="${esc(dm.summary || dm.label)}">${esc(prefix + dm.label)}</button>`;
   } else if (vEntry && vEntry.backup && vEntry.backup.exists) {
     badge = `<button type="button" class="ver-badge" data-up="${n}" data-tip="有一份升级前的备份，可以回滚">可回滚</button>`;
   }
@@ -854,16 +863,17 @@ function svcRow(s, st, ctx) {
   const c6 = `<div class="ver"><div class="ver-line"><span class="ver-main">${esc(verMain)}</span>${badge}</div>`
     + (subParts.length ? `<div class="ver-sub">${esc(subParts.join(' · '))}</div>` : '') + '</div>';
 
-  // 操作：一行一个最可能要点的按钮，其余收进「更多」。停止是破坏性的，不摊在每一行上
+  const canStop = canStopSingleService();
+  const stopBlocked = hasProc(s) && !canStop;
   const off = ctx.busy || ctx.down;
   const offAttr = off ? ` aria-disabled="true" data-tip="${esc(ctx.down ? '现在拿不到状态' : ctx.busyTip)}"` : '';
+  const restartOffAttr = off ? offAttr : (stopBlocked ? ` aria-disabled="true" data-tip="${esc(singleStopDisabledTip())}"` : '');
   let acts = '';
   if (enabled) {
-    // 「日志」只在异常时出现，放最左：主按钮和「更多」在各行的位置对齐，不被它挤动
     if (s.state === 'bad' && !busyWord) acts += `<button type="button" class="btn-sm ghost" data-log="${n}">日志</button>`;
     acts += s.state === 'stopped'
       ? `<button type="button" class="btn-sm" data-act="start" data-svc="${n}"${offAttr}>${icon('play', 'sm')}启动</button>`
-      : `<button type="button" class="btn-sm" data-act="restart" data-svc="${n}"${offAttr}>${icon('restart', 'sm')}重启</button>`;
+      : `<button type="button" class="btn-sm" data-act="restart" data-svc="${n}"${restartOffAttr}>${icon('restart', 'sm')}重启</button>`;
   }
   acts += `<button type="button" class="btn-sm ghost icon-only" data-act="menu" data-svc="${n}" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(title)} 的更多操作">${icon('more')}</button>`;
   const c7 = `<div class="row-acts">${acts}</div>`;
@@ -877,7 +887,6 @@ function svcRow(s, st, ctx) {
     ]
   };
 }
-// 按格子打补丁：只有内容变了的格子才重写，按钮上的焦点和悬停不会被每秒的刷新打断
 function patchRows(tbody, rows) {
   const have = tbody.children;
   let same = have.length === rows.length && !!tbody._rows;
@@ -911,18 +920,24 @@ function openSvcMenu(name, anchor) {
   const s = ((st && st.services) || []).find(x => x.name === name);
   if (!s) return;
   const n = esc(name);
-  const busy = !!(activeJob(st) || (st.lock && st.lock.held)) || connState() === 'error';
-  const off = busy ? ' aria-disabled="true"' : '';
+  const cs = connState();
+  const busy = !!(activeJob(st) || (st.lock && st.lock.held)) || cs === 'error' || cs === 'token';
+  const busyTip = cs === 'token' ? '需要访问令牌' : cs === 'error' ? '现在拿不到状态' : '有任务正在运行';
+  const off = busy ? ` aria-disabled="true" data-tip="${esc(busyTip)}"` : '';
+  const canStop = canStopSingleService();
+  const stopBlocked = hasProc(s) && !canStop;
+  const stopOff = busy ? off : (!canStop ? ` aria-disabled="true" data-tip="${esc(singleStopDisabledTip())}"` : '');
+  const restartOff = busy ? off : (stopBlocked ? ` aria-disabled="true" data-tip="${esc(singleStopDisabledTip())}"` : '');
   const enabled = s.enabled !== false && s.state !== 'disabled';
-  const items = [`<button type="button" class="pop-item" role="menuitem" onclick="focusLog('${n}')">${icon('file')}看日志</button>`];
+  const items = [`<button type="button" class="pop-item" role="menuitem" data-pop-act="log" data-svc="${n}">${icon('file')}看日志</button>`];
   if (enabled) {
     items.push(s.state === 'stopped'
-      ? `<button type="button" class="pop-item" role="menuitem"${off} onclick="startSingleService('${n}')">${icon('play')}启动</button>`
-      : `<button type="button" class="pop-item" role="menuitem"${off} onclick="restartSingleService('${n}')">${icon('restart')}重启</button>`);
-    if (hasProc(s)) items.push(`<button type="button" class="pop-item danger" role="menuitem"${off} onclick="stopSingleService('${n}')">${icon('square')}停止…</button>`);
+      ? `<button type="button" class="pop-item" role="menuitem"${off} data-pop-act="start" data-svc="${n}">${icon('play')}启动</button>`
+      : `<button type="button" class="pop-item" role="menuitem"${restartOff} data-pop-act="restart" data-svc="${n}">${icon('restart')}重启</button>`);
+    if (hasProc(s)) items.push(`<button type="button" class="pop-item danger" role="menuitem"${stopOff} data-pop-act="stop" data-svc="${n}">${icon('square')}停止…</button>`);
   }
   items.push('<div class="pop-sep"></div>');
-  items.push(`<button type="button" class="pop-item" role="menuitem" onclick="openUpgradeModal('${n}')">${icon('upload')}版本与升级…</button>`);
+  items.push(`<button type="button" class="pop-item" role="menuitem" data-pop-act="upgrade" data-svc="${n}">${icon('upload')}版本与升级…</button>`);
   Pop.open(anchor, items.join(''), { align: 'end', role: 'menu' });
 }
 
@@ -931,12 +946,53 @@ function renderFooter(st) {
   const parts = [];
   if (st.stack && st.stack.version) parts.push('stack ' + st.stack.version);
   if (st.agent_version) parts.push('代理 ' + st.agent_version);
+  if (agentInfo && agentInfo.backend) parts.push(agentInfo.backend);
   if (st.backend_exe_note) parts.push(st.backend_exe_note);
   setText('foot-right', parts.join(' · '));
 }
 
 // =========================================================================
-// 状态轮询：长轮询。换服务器、换令牌时旧的请求直接作废，不会把上一台的数据画到这一台上
+// 代理信息（/v1/info）与通知（/v1/notices）
+// =========================================================================
+async function loadAgentInfo() {
+  const base = activeBase, ep = switchEpoch;
+  try {
+    const res = await api('/v1/info', { silentAuth: true }, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
+    if (res && res.schema === 1) {
+      agentInfo = res;
+      if (lastStatus) renderStatus(lastStatus);
+    }
+  } catch (_) {}
+}
+
+async function fetchNotices(base, ep, silentSeed) {
+  if (noticeFetching) return;
+  noticeFetching = true;
+  try {
+    const res = await api(`/v1/notices?after=${lastNoticeSeq}&max=50`, { silentAuth: true }, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
+    if (!res || res.schema !== 1 || !Array.isArray(res.notices)) return;
+    if (res.reset) recentNotices = [];
+    for (const n of res.notices) {
+      if (!recentNotices.some(x => x.n === n.n)) recentNotices.push(n);
+      if (recentNotices.length > 100) recentNotices.shift();
+      if (!silentSeed) {
+        const k = n.kind === 'success' ? 'ok' : n.kind === 'error' ? 'bad' : n.kind === 'warning' ? 'warn' : 'info';
+        const txt = (n.title || '') + (n.message ? '：' + n.message : '');
+        if (txt) toast(txt, k);
+      }
+    }
+    if (typeof res.next === 'number' && res.next > lastNoticeSeq) lastNoticeSeq = res.next;
+    if (lastStatus) renderStatus(lastStatus);
+  } catch (_) {
+  } finally {
+    noticeFetching = false;
+  }
+}
+
+// =========================================================================
+// 状态轮询：长轮询 + instance 变更检测 + schema=1 校验
 // =========================================================================
 let statusEpoch = 0, statusAbort = null;
 function restartStatusPoll() {
@@ -946,26 +1002,44 @@ function restartStatusPoll() {
 }
 async function pollStatus(epoch) {
   while (epoch === statusEpoch) {
-    if (needsToken) return;   // 等用户给了令牌，saveToken 会重新起
+    if (needsToken) return;
+    const base = activeBase, swEp = switchEpoch;
     const ctl = new AbortController();
     statusAbort = ctl;
     let timedOut = false;
     const timer = setTimeout(() => { timedOut = true; ctl.abort(); }, STATUS_TIMEOUT);
     try {
-      const res = await api(`/v1/status?since=${lastSeq}`, { signal: ctl.signal });
+      const path = lastSeq > 0 ? `/v1/status?since=${lastSeq}` : '/v1/status';
+      const res = await api(path, { signal: ctl.signal }, base);
       clearTimeout(timer);
-      if (epoch !== statusEpoch) return;
-      if (!res.notModified && !Array.isArray(res.services)) {
-        const err = new Error('代理返回的内容不认识（可能连到了别的程序，或版本对不上）');
+      if (epoch !== statusEpoch || base !== activeBase || swEp !== switchEpoch) return;
+      if (!res.notModified && (res.schema !== 1 || !Array.isArray(res.services))) {
+        const err = new Error('代理返回的内容或协议版本不兼容（需要 schema = 1）');
         err.unknownShape = true;
         throw err;
       }
       conn.lastOkAt = Date.now(); conn.fails = 0; conn.lastErr = '';
-      if (res.notModified) { histSample(); renderAll(); }
-      else { lastSeq = res.seq || 0; ingestStatus(res); }
+      if (res.notModified) {
+        histSample();
+        renderAll();
+      } else {
+        if (res.instance && lastInstance && res.instance !== lastInstance) {
+          lastSeq = 0;
+          lastNoticeSeq = 0;
+          noticeReady = false;
+          recentNotices = [];
+          resetLogs();
+          renderLogs();
+          loadAgentInfo();
+          toast('代理已重启，正在重新同步状态与日志', 'info');
+        }
+        if (res.instance) lastInstance = res.instance;
+        lastSeq = res.seq || 0;
+        ingestStatus(res, base, swEp);
+      }
     } catch (e) {
       clearTimeout(timer);
-      if (epoch !== statusEpoch) return;
+      if (epoch !== statusEpoch || base !== activeBase || swEp !== switchEpoch) return;
       if (e && e.status === 401) { renderAll(); return; }
       conn.fails++;
       conn.lastErr = connErrText(e, timedOut);
@@ -973,31 +1047,39 @@ async function pollStatus(epoch) {
       await sleep(Math.min(8000, 1500 + conn.fails * 1000));
       continue;
     }
-    await sleep(400);
+    await sleep(document.hidden ? 3000 : 400);
   }
 }
 
-// 一份新快照到了：记历史、看有没有任务刚做完、重画
-const myJobs = new Set();   // 这个页面自己发起的任务号
+const myJobs = new Set();
 let jobWatchReady = false, lastJobId = null;
-function ingestStatus(st) {
+function ingestStatus(st, base, swEp) {
   lastStatus = st;
   const g = parseTs(st.generated_at);
   if (!isNaN(g)) { const off = Date.now() - g; clockOffset = Math.abs(off) > 90000 ? off : 0; }
   noteStateSince(st);
   histNote(st);
   histSample();
+
+  const nSeq = typeof st.notice_seq === 'number' ? st.notice_seq : 0;
+  if (!noticeReady) {
+    noticeReady = true;
+    if (nSeq > 0) fetchNotices(base !== undefined ? base : activeBase, swEp !== undefined ? swEp : switchEpoch, true);
+  } else if (nSeq > lastNoticeSeq) {
+    fetchNotices(base !== undefined ? base : activeBase, swEp !== undefined ? swEp : switchEpoch, false);
+  }
+
   const lj = st.last_job, id = lj ? String(lj.id) : null;
   if (!jobWatchReady) { jobWatchReady = true; lastJobId = id; seedDoctor(); }
   else if (id && id !== lastJobId) { lastJobId = id; onJobFinished(lj); }
   renderAll();
 }
-// 刚连上一台服务器时：看最近一次自检是不是「不能启动」。那之后已经成功起过服务的，旧结论不再算数
+
 async function seedDoctor() {
-  const base = activeBase;
+  const base = activeBase, ep = switchEpoch;
   try {
-    const res = await api('/v1/jobs');
-    if (base !== activeBase) return;
+    const res = await api('/v1/jobs', {}, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
     const jobs = (res.jobs || []).slice().sort((a, b) => Number(b.id) - Number(a.id));
     for (const j of jobs) {
       if (j.state !== 'done') continue;
@@ -1012,27 +1094,68 @@ async function seedDoctor() {
     }
   } catch (_) {}
 }
+
+async function handleBusyStopJob(j, mine) {
+  const base = activeBase, ep = switchEpoch;
+  let reasons = [];
+  try {
+    const full = await api('/v1/jobs/' + encodeURIComponent(j.id), {}, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
+    reasons = (full && Array.isArray(full.busy_reasons)) ? full.busy_reasons : [];
+  } catch (_) {}
+  const isSingle = j.kind === 'stop';
+  const svcName = j.service || (j.args && j.args.service) || '';
+  const targetLabel = isSingle ? `停止 ${svcLabel(svcName).label}` : '全部停止';
+  const reasonText = reasons.length ? ('正在进行：\n' + reasons.map(r => '• ' + r).join('\n') + '\n\n') : '';
+  if (mine) {
+    const ok = await askConfirm({
+      title: '后端正在忙，强行停止？',
+      body: `${reasonText}手上的活会停在半截，下次启动需重做；若正在写库版本记录，强制停止可能导致 rs-server 无法启动。`,
+      okLabel: '强行停止',
+      danger: true
+    });
+    if (base !== activeBase || ep !== switchEpoch || !ok) return;
+    if (isSingle && svcName) await runJob('stop', { service: svcName, force: true }, true);
+    else await runJob('down', { force: true }, true);
+  } else {
+    const summary = reasons.length ? '：' + reasons.join('；') : '';
+    toast(`${targetLabel}未执行（后端正在忙${summary}）`, 'bad', { actionLabel: '看输出', onAction: () => showJob(j.id) });
+  }
+}
+
 function onJobFinished(j) {
   const mine = myJobs.delete(String(j.id));
   const label = jobLabel(j), msg = cjkSpace(j.message || '');
   if (curView === 'jobs') {
     loadJobs();
-    if (selectedJobId === String(j.id)) viewJobOut(j.id);   // 正看着的那个任务刚做完：把它的结果补上
+    if (selectedJobId === String(j.id)) viewJobOut(j.id);
   }
   if (['up', 'down', 'start', 'stop', 'restart'].includes(j.kind)) setTimeout(() => loadServiceVersions(true), 1500);
   if (j.kind === 'doctor') { reportDoctor(j, mine); return; }
+  if ((j.kind === 'down' || j.kind === 'stop') && j.state === 'done' && j.exit_code === 6) {
+    handleBusyStopJob(j, mine);
+    return;
+  }
+  if (j.state === 'rejected') {
+    // 后端拒单原因同时进 /v1/notices；如无新通知再兜底提示一次
+    if (mine && !(lastStatus && lastStatus.notice_seq > lastNoticeSeq)) {
+      toast(cjkSpace(`${label}未执行`) + (msg ? '：' + msg : ''), 'warn');
+    }
+    return;
+  }
   if (j.state === 'done' && !j.exit_code) { if (mine) toast(msg || cjkSpace(`${label}完成`), 'ok'); }
   else if (j.state === 'cancelled') { if (mine) toast(cjkSpace(`${label}已取消`), 'info'); }
   else toast(cjkSpace(`${label}没做成`) + (msg ? '：' + msg : ''), 'bad', { actionLabel: '看输出', onAction: () => showJob(j.id) });
 }
 async function reportDoctor(j, mine) {
+  const base = activeBase, ep = switchEpoch;
   const see = { actionLabel: '看结果', onAction: () => showJob(j.id) };
   try {
-    const full = await api('/v1/jobs/' + j.id);
+    const full = await api('/v1/jobs/' + encodeURIComponent(j.id), {}, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
     const d = full && full.result && full.result.doctor;
     if (!d) { if (mine) toast(j.message || '自检做完了', j.exit_code ? 'bad' : 'ok', see); return; }
     const n = (d.problems || []).length;
-    // 只有「不能启动」才算一个问题挂在页面上；能启动但有要留意的项，只在结果里说
     doctorFinding = d.can_start === false ? { jobId: j.id, n } : null;
     if (mine) {
       if (d.can_start === false) toast(`自检没过：${n} 项要处理，现在不能启动`, 'bad', Object.assign({ sticky: true }, see));
@@ -1041,10 +1164,12 @@ async function reportDoctor(j, mine) {
     }
     if (lastStatus) renderStatus(lastStatus);
   } catch (_) {
+    if (base !== activeBase || ep !== switchEpoch) return;
     if (mine) toast('自检做完了，结果没读回来', 'bad', see);
   }
 }
 function tick() {
+  if (document.hidden) return;
   histSample();
   renderAll();
 }
