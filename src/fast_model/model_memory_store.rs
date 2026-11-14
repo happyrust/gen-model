@@ -1413,8 +1413,7 @@ impl ModelMemoryStore {
     /// observed before its database read. A concurrent generation commit wins and
     /// makes this load retry instead of allowing an older disk image to overwrite it.
     #[must_use = "a stale root load must be retried"]
-    #[cfg(test)]
-    fn restore_root(
+    pub(crate) fn restore_root(
         &self,
         root: RefNo,
         records: Vec<ProjectedGeometry>,

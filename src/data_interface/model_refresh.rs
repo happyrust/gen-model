@@ -79,6 +79,20 @@ pub(crate) fn test_hook_var(name: &str) -> Option<String> {
 /// `AIOS_ALLOW_TEST_HOOKS=1` 才生效（见 [`test_hook_var`]）。
 /// L2 回放拉起的是普通服务进程，`cfg(test)` 在那边是关的，所以和
 /// `AIOS_TEST_DELAY_BEFORE_FROZEN_VERIFY` 一样走环境变量。
+/// 这根是不是被 `AIOS_TEST_FAIL_ROOTS` 点名。便宜路（刚体前移 / 单元增量）也要让开：
+/// 冷根从库里装回来之后如果照样前移，失败注入就打不中生成器，水位会被推过失败窗。
+pub(crate) fn generation_failure_injected(root: &str) -> bool {
+    root_named_in_fail_hook(test_hook_var("AIOS_TEST_FAIL_ROOTS").as_deref(), root)
+}
+
+pub(crate) fn root_named_in_fail_hook(spec: Option<&str>, root: &str) -> bool {
+    spec.is_some_and(|spec| {
+        spec.split(',')
+            .map(str::trim)
+            .any(|name| !name.is_empty() && name == root)
+    })
+}
+
 fn injected_generation_failures(roots: &[String]) -> Vec<RootGenerationFailure> {
     let Some(spec) = test_hook_var("AIOS_TEST_FAIL_ROOTS") else {
         return Vec::new();
@@ -828,6 +842,17 @@ impl ModelRefreshPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_fail_root_hook_matches_trimmed_names_and_ignores_a_blank_list() {
+        assert!(!root_named_in_fail_hook(None, "24384/24776"));
+        assert!(!root_named_in_fail_hook(Some(""), "24384/24776"));
+        assert!(!root_named_in_fail_hook(Some("24384/23257"), "24384/24776"));
+        assert!(root_named_in_fail_hook(
+            Some(" 24384/23257, 24384/24776 "),
+            "24384/24776"
+        ));
+    }
 
     #[test]
     fn a_failed_root_does_not_erase_successful_peers_from_the_report() {
