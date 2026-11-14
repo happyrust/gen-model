@@ -390,6 +390,12 @@ pub fn invalidate_cached(project: &str, mdb: &str, dbnum: u32) -> anyhow::Result
 
 /// 释放进程内所有共享读视图已打开的库文件句柄（在共享盘失联 / 重挂时调用，
 /// 避免 Windows 内核文件缓存因旧句柄未关闭而继续返回断线前的内容）。
+///
+/// `view` 在同一把 `current` 锁里检查已打开的库并调用 `replace_changed` 换槽，
+/// 没有「锁外打开、锁内写回」的窗口，所以这里不加代际。本函数也是持着这把锁，
+/// 把当前槽换成一份去掉已打开库的新视图。调用方已经拿走的 `Arc` 仍由调用方持有，
+/// 要等它自己放下才关掉那些句柄。这之后的第一次 `view` 会按需重新打开库文件：
+/// 清掉的是共享槽，挡不住后续读取重开。
 pub fn invalidate_all() -> anyhow::Result<usize> {
     let snapshot: Vec<Arc<MdbReadProvider>> = providers()
         .lock()
@@ -431,6 +437,83 @@ pub fn cache_stats(project: &str, mdb: &str) -> (Vec<i32>, usize) {
                 .map(|view| (view.opened_dbnums(), view.cached_elements()))
         })
         .unwrap_or_default()
+}
+
+/// 串行化会调用进程级 `invalidate_all` 的测试。
+///
+/// 守卫本身不包着 `MutexGuard`：`#[tokio::test]` 的 future 必须是 `Send`，
+/// 标准库的锁守卫不是。临界区只在改标志时拿锁，测试体里可以跨 `.await` 拿着这个守卫。
+#[cfg(test)]
+#[must_use]
+pub(crate) struct InvalidateAllTestGuard;
+
+#[cfg(test)]
+struct InvalidateAllTestLock {
+    held: std::sync::Mutex<bool>,
+    wake: std::sync::Condvar,
+}
+
+#[cfg(test)]
+static INVALIDATE_ALL_TEST_LOCK: InvalidateAllTestLock = InvalidateAllTestLock {
+    held: std::sync::Mutex::new(false),
+    wake: std::sync::Condvar::new(),
+};
+
+#[cfg(test)]
+pub(crate) fn invalidate_all_test_guard() -> InvalidateAllTestGuard {
+    let mut held = INVALIDATE_ALL_TEST_LOCK
+        .held
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while *held {
+        held = INVALIDATE_ALL_TEST_LOCK
+            .wake
+            .wait(held)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    *held = true;
+    InvalidateAllTestGuard
+}
+
+#[cfg(test)]
+impl Drop for InvalidateAllTestGuard {
+    fn drop(&mut self) {
+        let mut held = INVALIDATE_ALL_TEST_LOCK
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *held = false;
+        INVALIDATE_ALL_TEST_LOCK.wake.notify_one();
+    }
+}
+
+/// 测试结束（含断言失败）时从进程级 provider 表摘掉自己的键。
+#[cfg(test)]
+#[must_use]
+pub(crate) struct RemoveTestProvider {
+    key: (String, String),
+}
+
+#[cfg(test)]
+impl RemoveTestProvider {
+    pub(crate) fn new(project: &str, mdb: &str) -> Self {
+        Self {
+            key: (
+                project.to_string(),
+                mdb.trim_start_matches('/').to_string(),
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for RemoveTestProvider {
+    fn drop(&mut self) {
+        providers()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.key);
+    }
 }
 
 #[cfg(test)]
@@ -488,6 +571,8 @@ mod tests {
 
     #[test]
     fn invalidate_all_drops_opened_db_slots_across_providers() {
+        let _invalidate_all_tests = invalidate_all_test_guard();
+        let _remove_test_provider = RemoveTestProvider::new("invalidate-all-test", "ALL");
         let tmp = tempfile::tempdir().expect("tempdir");
         let dbnum = 9191_u32;
         let path = write_synthetic_session_db(tmp.path(), &format!("tst{dbnum}_0001"), dbnum, 10, 0);
@@ -541,8 +626,5 @@ mod tests {
         let after = provider.view().expect("view after invalidate_all");
         assert!(after.opened_dbnums().is_empty(), "all opened File slots must be cleared");
         assert_eq!(after.epoch, opened.epoch + 1);
-
-        let mut providers_guard = providers().lock().expect("lock providers");
-        providers_guard.remove(&("invalidate-all-test".to_string(), "ALL".to_string()));
     }
 }

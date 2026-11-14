@@ -659,7 +659,10 @@ impl DirectTreeProvider {
 
     pub fn new(project: impl Into<String>, mdb: impl Into<String>) -> Self {
         let service = Arc::new(tokio::sync::RwLock::new(None));
-        if let Ok(mut slots) = registered_tree_slots().lock() {
+        {
+            let mut slots = registered_tree_slots()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             slots.retain(|weak| weak.strong_count() > 0);
             slots.push(Arc::downgrade(&service));
         }
@@ -693,8 +696,11 @@ impl DirectTreeProvider {
             .await
             .context("direct tree 初始化任务异常结束")?
             .map(Arc::new)?;
+        // 代际必须在写锁里再读一次。invalidate_all 先 fetch_add，再抢同一把写锁 take()；
+        // 锁外看到代际没变之后才去等锁，它可能已经把空槽取走，这次写回会把新句柄放回去。
+        let mut slot = self.service.write().await;
         if TREE_INVALIDATION_GEN.load(std::sync::atomic::Ordering::Acquire) == gen_before {
-            *self.service.write().await = Some(service.clone());
+            *slot = Some(service.clone());
         }
         Ok(service)
     }
@@ -1308,6 +1314,12 @@ mod lazy_live_tests {
         use crate::data_interface::mdb_membership::MdbDatabase;
         use crate::data_interface::mdb_route_directory::MdbRouteDirectory;
 
+        let _invalidate_all_tests =
+            crate::data_interface::mdb_read_store::invalidate_all_test_guard();
+        let _remove_test_provider = crate::data_interface::mdb_read_store::RemoveTestProvider::new(
+            "tree-provider-drop-test",
+            "ALL",
+        );
         let tmp = tempfile::tempdir().expect("tempdir");
         let dbnum = 9211_u32;
         const WORDS_PER_PAGE: u32 = 64;
@@ -1416,17 +1428,10 @@ mod lazy_live_tests {
         drop(svc);
         assert_eq!(weak_svc.strong_count(), 1);
 
-        // Remove the test provider from registry via invalidate_cached/install?
-        // Actually `DirectTreeService::open` calls `MdbReadProvider::shared`, which only falls back
-        // to `mdb_membership::resolve` if the key is absent from `providers()`.
-        // Removing it via a new test-only helper on `mdb_read_store` isn't needed: we can
-        // mutate `provider` to point to a nonexistent project after verifying `is_current()`!
-        // First verify `is_current()` returns false when file is removed:
         std::fs::remove_file(&db_path).expect("remove db file to simulate share disconnect");
         assert!(!weak_svc.upgrade().unwrap().is_current(), "removed file makes is_current() false");
 
-        // Now force `DirectTreeService::open` to fail (missing project) while `provider` still
-        // holds the stale `svc`: `get()` must clear `self.service` BEFORE `open()` fails.
+        // `get()` 必须在失败的 open 返回之前丢掉槽里的旧服务。
         let mut provider = provider;
         provider.project = "nonexistent-share-offline-project".into();
         let err = provider.get().await.err().expect("open must fail when file/project unavailable");

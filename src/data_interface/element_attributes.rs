@@ -898,7 +898,10 @@ pub async fn invalidate_all() -> usize {
 impl ElementAttributeProvider {
     pub fn new(project: impl Into<String>, mdb: impl Into<String>) -> Self {
         let service = Arc::new(RwLock::new(None));
-        if let Ok(mut slots) = registered_attribute_slots().lock() {
+        {
+            let mut slots = registered_attribute_slots()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             slots.retain(|weak| weak.strong_count() > 0);
             slots.push(Arc::downgrade(&service));
         }
@@ -940,13 +943,18 @@ impl ElementAttributeProvider {
                 .await
                 .context("element attribute service initialization task failed")??;
         let service = Arc::new(service);
-        tokio::spawn(ElementAttributeService::run_backup_worker(
-            service.stats.clone(),
-            service.spool.clone(),
-            rx,
-        ));
+        // 代际在写锁里再比对，变了就不入槽。回放任务也只在入槽成功后启动：
+        // offer_backup 先把镜像事务写入进程级 spool 目录，再往这个通道丢一个唤醒；
+        // worker 只拿着统计、spool 路径和 rx，不拿库文件句柄。代际已变时丢掉 rx，
+        // 不留下脱离槽位的后台任务；目录里的任务由下一次成功入槽的 worker 整目录重放。
+        let mut slot = self.service.write().await;
         if ATTR_INVALIDATION_GEN.load(std::sync::atomic::Ordering::Acquire) == gen_before {
-            *self.service.write().await = Some(service.clone());
+            tokio::spawn(ElementAttributeService::run_backup_worker(
+                service.stats.clone(),
+                service.spool.clone(),
+                rx,
+            ));
+            *slot = Some(service.clone());
         }
         Ok(service)
     }
@@ -2398,6 +2406,12 @@ mod tests {
         use crate::data_interface::mdb_membership::MdbDatabase;
         use crate::data_interface::mdb_route_directory::MdbRouteDirectory;
 
+        let _invalidate_all_tests =
+            crate::data_interface::mdb_read_store::invalidate_all_test_guard();
+        let _remove_test_provider = crate::data_interface::mdb_read_store::RemoveTestProvider::new(
+            "attr-provider-drop-test",
+            "ALL",
+        );
         let tmp = tempfile::tempdir().expect("tempdir");
         let dbnum = 9221_u32;
         const WORDS_PER_PAGE: u32 = 64;
