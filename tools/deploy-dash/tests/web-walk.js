@@ -1,19 +1,91 @@
-// 部署面板网页走查：node web-walk.js <调试端口> <场景.json> [--run <沙盒目录>] [--shots <截图目录>]
-// 连一个开着远程调试端口的（无头）Chrome，按场景一步步做；除了常规操作，还有 typefile、setfiles、clicktext、clickif、expect、noexceptions。
-// 场景里的 ${RUN} 换成沙盒目录（缺省 <本目录>/../target/test-run）；截图写进 --shots（缺省 <沙盒>/shots）。
-// 单步出错只记下、不中断；typefile 读到的内容只送进页面，不打印。
+// 部署面板网页走查：
+//   node web-walk.js <调试端口> <场景.json> [--run <沙盒目录>] [--shots <截图目录>]
+//                    [--agent-port <端口>] [--mock-root <目录>]
+//                    [--token-file <路径>] [--upgrade-key-file <路径>]
+//                    [--pick1 <路径>] [--pick2 <路径>] [--var KEY=VALUE]
+//
+// 连一个开着远程调试端口的（无头）Chrome，按场景一步步做；
+// 支持常规操作、typefile、typefileif、setfiles、clicktext、clickif、expect、noexceptions。
+// 单步出错记为失败但不中断后续收集；全部断言通过返回退出码 0，有任何失败返回退出码 1。
+// typefile / typefileif 读到的文件内容只送进页面，不打印。
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
+
 const [,, portArg, scenarioPath, ...rest] = process.argv;
-const opt = name => { const i = rest.indexOf(name); return i >= 0 ? rest[i + 1] : undefined; };
+if (!portArg || !scenarioPath) {
+  console.error('用法: node web-walk.js <cdpPort> <scenario.json> [--run dir] [--shots dir] [--agent-port port]');
+  process.exit(2);
+}
+
+const opt = name => {
+  const i = rest.indexOf(name);
+  return i >= 0 ? rest[i + 1] : undefined;
+};
+const varsArg = () => {
+  const map = {};
+  for (let i = 0; i < rest.length; i++) {
+    if (rest[i] === '--var' && rest[i + 1]) {
+      const eq = rest[i + 1].indexOf('=');
+      if (eq > 0) map[rest[i + 1].slice(0, eq)] = rest[i + 1].slice(eq + 1);
+      i++;
+    }
+  }
+  return map;
+};
+
 const runDir = path.resolve(opt('--run') || path.join(__dirname, '..', 'target', 'test-run'));
 const shotsDir = path.resolve(opt('--shots') || path.join(runDir, 'shots'));
+const mockRoot = path.resolve(opt('--mock-root') || path.join(runDir, 'mock'));
+const agentPort = String(opt('--agent-port') || process.env.AGENT_PORT || '18691');
+const agentUrl = `http://127.0.0.1:${agentPort}`;
+const tokenFile = path.resolve(opt('--token-file') || path.join(mockRoot, 'run', 'gui', 'agent.token'));
+const upgradeKeyFile = path.resolve(opt('--upgrade-key-file') || path.join(mockRoot, 'run', 'gui', 'upgrade.key'));
+const pick1 = path.resolve(opt('--pick1') || path.join(runDir, 'web', 'pick', 'rs-server.exe'));
+const pick2 = path.resolve(opt('--pick2') || path.join(runDir, 'web', 'pick2', 'rs-server.exe'));
+
+function sha256File(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return '';
+    return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+  } catch (_) {
+    return '';
+  }
+}
+
+const pick1Sha = sha256File(pick1);
+const pick2Sha = sha256File(pick2);
+
+const vars = Object.assign({
+  RUN: runDir,
+  MOCK_ROOT: mockRoot,
+  AGENT_PORT: agentPort,
+  AGENT_URL: agentUrl,
+  TOKEN_FILE: tokenFile,
+  UPGRADE_KEY_FILE: upgradeKeyFile,
+  PICK1: pick1,
+  PICK2: pick2,
+  PICK1_SHA: pick1Sha,
+  PICK1_SHA8: pick1Sha.slice(0, 8),
+  PICK2_SHA: pick2Sha,
+  PICK2_SHA8: pick2Sha.slice(0, 8)
+}, varsArg());
+
+function substituteVars(rawText) {
+  let out = rawText;
+  for (const [k, v] of Object.entries(vars)) {
+    const escaped = JSON.stringify(String(v)).slice(1, -1);
+    out = out.split('${' + k + '}').join(escaped);
+  }
+  return out;
+}
+
 const base = 'http://127.0.0.1:' + portArg;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const results = [];
 
 async function main() {
-  const steps = JSON.parse(fs.readFileSync(scenarioPath, 'utf8').split('${RUN}').join(JSON.stringify(runDir).slice(1, -1)));
+  const steps = JSON.parse(substituteVars(fs.readFileSync(scenarioPath, 'utf8')));
   const targets = await (await fetch(base + '/json/list')).json();
   let page = targets.find(t => t.type === 'page');
   if (!page) page = await (await fetch(base + '/json/new?about:blank', { method: 'PUT' })).json();
@@ -66,7 +138,7 @@ async function main() {
     if (!e) return null;
     e.scrollIntoView({ block: 'center', inline: 'center' });
     const r = e.getBoundingClientRect();
-    return { x: r.left + r.width / 2, y: r.top + r.height / 2, disabled: !!e.disabled };
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2, disabled: !!e.disabled, value: 'value' in e ? String(e.value || '') : '' };
   })()`;
   const clickAt = async (p) => {
     await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x, y: p.y });
@@ -138,9 +210,50 @@ async function main() {
           await sleep(150);
           break;
         case 'typefile':
-          await send('Input.insertText', { text: fs.readFileSync(s.file, 'utf8').trim() });
-          await sleep(150);
+        case 'typefileif': {
+          const exists = fs.existsSync(s.file);
+          if (!exists) {
+            if (s.op === 'typefileif') { console.log('skip> 文件不在：' + s.file); break; }
+            throw new Error('missing file for ' + s.op + ': ' + s.file);
+          }
+          const secretVal = fs.readFileSync(s.file, 'utf8').trim();
+          if (s.sel) {
+            const p = await evalJs(locate(s.sel, s.text));
+            if (!p) {
+              if (s.op === 'typefileif') { console.log('skip> 输入框不在：' + s.sel); break; }
+              throw new Error('no element: ' + s.sel);
+            }
+            if (s.onlyIfEmpty && p.value.trim().length > 0) {
+              console.log('skip> 输入框已有值：' + s.sel);
+              break;
+            }
+            await clickAt(p);
+            if (s.clear !== false) {
+              await evalJs(`(() => {
+                const all = [...document.querySelectorAll(${JSON.stringify(s.sel)})];
+                const e = all.find(x => x.getClientRects().length > 0);
+                if (e && 'value' in e) {
+                  e.focus();
+                  e.value = '';
+                  e.dispatchEvent(new Event('input', { bubbles: true }));
+                }
+              })()`);
+            }
+          }
+          await send('Input.insertText', { text: secretVal });
+          if (s.sel) {
+            await evalJs(`(() => {
+              const all = [...document.querySelectorAll(${JSON.stringify(s.sel)})];
+              const e = all.find(x => x.getClientRects().length > 0);
+              if (e) {
+                e.dispatchEvent(new Event('input', { bubbles: true }));
+                e.dispatchEvent(new Event('change', { bubbles: true }));
+              }
+            })()`);
+          }
+          await sleep(s.settle ?? 150);
           break;
+        }
         case 'setfiles': {
           const doc = await send('DOM.getDocument', { depth: 0 });
           const q = await send('DOM.querySelector', { nodeId: doc.root.nodeId, selector: s.sel });
@@ -191,6 +304,7 @@ async function main() {
   const failed = results.filter(r => !r.ok).length;
   console.log(`== ${results.length - failed}/${results.length} 通过` + (failed ? `，${failed} 项不符` : ''));
   ws.close();
+  return failed > 0 ? 1 : 0;
 }
 
-main().then(() => process.exit(0), e => { console.error('FAILED: ' + e.message); process.exit(1); });
+main().then(code => process.exit(code), e => { console.error('FAILED: ' + e.message); process.exit(1); });
