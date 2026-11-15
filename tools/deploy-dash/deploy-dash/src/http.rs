@@ -44,7 +44,7 @@ pub fn request_to(method: &str, host: &str, port: u16, path: &str, body: Option<
 
 /// 同 [`request_to`]，但请求体是原始字节——升级传内容（最大 8 MiB 一块）走这条。
 ///
-/// `Content-Type` 由调用方给（传内容时是 `application/octet-stream`）；没给就按 JSON。
+/// `Accept`、`Content-Type` 由调用方给（传内容时是 `application/octet-stream`，探前端首页时是 `text/html`）；没给就按 JSON。
 pub fn request_bytes_to(method: &str, host: &str, port: u16, path: &str, body: Option<&[u8]>, headers: &[(&str, String)], timeout: Duration) -> anyhow::Result<Resp> {
     request_bytes_to_io(method, host, port, path, body, headers, timeout, timeout)
 }
@@ -90,7 +90,10 @@ pub fn request_bytes_to_io(
     }
     s.set_write_timeout(Some(write_left))?;
     let payload = body.unwrap_or(&[]);
-    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\nAccept: application/json\r\nUser-Agent: deploy-dash\r\n");
+    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\nUser-Agent: deploy-dash\r\n");
+    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept")) {
+        head += "Accept: application/json\r\n";
+    }
     for (k, v) in headers {
         head += &format!("{k}: {v}\r\n");
     }
@@ -384,5 +387,38 @@ mod tests {
         assert_eq!(r.json().unwrap().get("host").str(), Some(format!("127.0.0.2:{port}").as_str()));
         let Err(e) = request_to("GET", "127.0.0.2", port, "/", None, &[], Duration::from_secs(5)) else { panic!("监听已关，应当连不上") };
         assert!(format!("{e:#}").starts_with(&format!("连不上 127.0.0.2:{port}")), "{e:#}");
+    }
+
+    /// 调用方给了 Accept 就只发它那一个；没给才按 JSON。
+    #[test]
+    fn caller_accept_replaces_the_json_default() {
+        let listener = TcpListener::bind(("127.0.0.2", 0)).expect("绑 127.0.0.2 上的空闲端口");
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (s, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut accepts = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("accept:") {
+                        accepts.push(v.trim().to_string());
+                    }
+                }
+                let mut s = s;
+                let body = accepts.join("|");
+                write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let html = [("Accept", "text/html".to_string())];
+        let r = request_to("GET", "127.0.0.2", port, "/", None, &html, Duration::from_secs(5)).unwrap();
+        assert_eq!(r.body, "text/html");
+        let r = request_to("GET", "127.0.0.2", port, "/v1/ping", None, &[], Duration::from_secs(5)).unwrap();
+        assert_eq!(r.body, "application/json");
+        server.join().unwrap();
     }
 }

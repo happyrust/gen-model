@@ -176,6 +176,9 @@ struct StackToml {
     enabled: [bool; 4],
     loopback_only: bool,
     guard: Guard,
+    /// [frontend] kind 是 vite-dev（没写时 stack.ps1 也按 vite-dev）；否则是 nginx。
+    frontend_dev: bool,
+    frontend_root: PathBuf,
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -248,6 +251,8 @@ fn parse_stack_toml(path: &Path) -> StackToml {
     let mut seen = [false; 4];
     let mut explicit_off = [false; 4];
     let mut root = ".".to_string();
+    let mut frontend_kind = String::new();
+    let mut frontend_root = String::new();
     for raw in text.lines() {
         let line = strip_comment(raw).trim();
         if line.is_empty() {
@@ -272,6 +277,8 @@ fn parse_stack_toml(path: &Path) -> StackToml {
             ("project", "mdb") => t.project.mdb = v,
             ("project", "e3d_version") => t.project.e3d_version = v,
             ("listen", "loopback_only") => t.loopback_only = v == "true",
+            ("frontend", "kind") => frontend_kind = v,
+            ("frontend", "root") => frontend_root = v,
             ("guard", "min_commit_free_gb") => t.guard.min_commit_free_gb = v.parse().unwrap_or(0.0),
             ("guard", "abort_commit_free_gb") => t.guard.abort_commit_free_gb = v.parse().unwrap_or(0.0),
             ("guard", "max_backend_gb") => t.guard.max_backend_gb = v.parse().unwrap_or(0.0),
@@ -306,6 +313,8 @@ fn parse_stack_toml(path: &Path) -> StackToml {
     } else {
         base.join(&root)
     };
+    t.frontend_dev = matches!(frontend_kind.as_str(), "" | "vite-dev");
+    t.frontend_root = if frontend_root.is_empty() || Path::new(&frontend_root).is_absolute() { PathBuf::from(&frontend_root) } else { t.root.join(&frontend_root) };
     t
 }
 
@@ -1424,12 +1433,23 @@ fn check_health(cfg: &StackToml, web_version: &str, svc: Svc) -> Health {
             Ok(r) => fail(format!("/api/metadata/meta 回 HTTP {}", r.status)),
             Err(e) => fail(format!("没有应答（{e:#}）")),
         },
-        Svc::Frontend => match http::get(port, "/", Duration::from_secs(3)) {
-            Ok(r) if r.ok() && r.body.contains("id=\"app\"") => Health { ok: true, version: format!("plant3d-web {web_version}（nginx）"), reason: String::new(), json: None },
+        // 前端开发服务器（Vite）只在 Accept 含 text/html 或 */* 时回首页，只要 JSON 就回 404。
+        Svc::Frontend => match http::request_with("GET", port, "/", None, &[("Accept", "text/html".into())], Duration::from_secs(3)) {
+            Ok(r) if r.ok() && r.body.contains("id=\"app\"") => {
+                let kind = if cfg.frontend_dev { "开发服务器" } else { "nginx" };
+                Health { ok: true, version: format!("plant3d-web {web_version}（{kind}）"), reason: String::new(), json: None }
+            }
+            Ok(r) if r.ok() => fail("应答不是前端首页（里面没有 id=\"app\"）".into()),
             Ok(r) => fail(format!("首页回 HTTP {}", r.status)),
             Err(e) => fail(format!("没有应答（{e:#}）")),
         },
     }
+}
+
+/// 和 stack.ps1 status 取法一致：nginx 读包里的 www\version.json，开发服务器读前端源码的 package.json。
+fn frontend_version(root: &Path, cfg: &StackToml) -> String {
+    let file = if cfg.frontend_dev { cfg.frontend_root.join("package.json") } else { root.join("www").join("version.json") };
+    std::fs::read_to_string(file).ok().and_then(|t| Json::parse(&t).ok()).map(|j| j.get("version").text()).unwrap_or_default()
 }
 
 fn checked_text(svc: Svc, port: u16) -> String {
@@ -1491,11 +1511,7 @@ impl Poller {
             s.cfg = cfg.clone();
             (s.active_job, s.jobs_stale, s.dbnums_until)
         };
-        let web_version = std::fs::read_to_string(self.shared.root.join("www").join("version.json"))
-            .ok()
-            .and_then(|t| Json::parse(&t).ok())
-            .map(|j| j.get("version").text())
-            .unwrap_or_default();
+        let web_version = frontend_version(&self.shared.root, &cfg);
         let state = read_state(&self.shared.root);
         let owners = winsys::listening_port_owners();
         let cores = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1);
@@ -2006,6 +2022,7 @@ mod tests {
         assert_eq!(t.project.name, "AvevaPlantSample");
         assert_eq!(t.project.code, "9001");
         assert!(t.loopback_only);
+        assert!(!t.frontend_dev);
         write_project(
             &p,
             &ProjectForm {
@@ -2073,6 +2090,46 @@ mod tests {
         let (dt, _) = mpsc::channel();
         let shared = Arc::new(SharedPollState::new(root.to_path_buf(), Arc::new(AtomicBool::new(false)), pw, dt));
         Worker::new(StackOptions { root: root.to_path_buf(), jobs_dir: root.join("jobs") }, ui, me, shared)
+    }
+
+    /// 照 Vite 的规矩回应的前端：Accept 里没有 text/html、*/* 就不回首页。面板要判它正常，版本读源码的 package.json。
+    #[test]
+    fn a_vite_dev_frontend_passes_the_probe() {
+        let root = fresh_root("vite-dev-frontend");
+        std::fs::create_dir_all(root.join("web")).unwrap();
+        std::fs::write(root.join("web").join("package.json"), r#"{"name":"plant3d-web","version":"0.2.10"}"#).unwrap();
+        let p = root.join("stack.toml");
+        std::fs::write(&p, "[frontend]\nroot = \"web\"\nport = 3101\n").unwrap();
+        let mut cfg = parse_stack_toml(&p);
+        assert!(cfg.frontend_dev, "没写 kind 按 vite-dev");
+        assert_eq!(cfg.frontend_root, root.join("web"));
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("绑空闲端口");
+        cfg.ports[Svc::Frontend.index()] = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(s.try_clone().unwrap());
+            let mut accept = String::new();
+            loop {
+                let mut line = String::new();
+                std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("accept:") {
+                    accept = v.trim().to_string();
+                }
+            }
+            let page = accept.is_empty() || accept.contains("text/html") || accept.contains("*/*");
+            let (status, body) = if page { ("200 OK", "<div id=\"app\"></div>") } else { ("404 Not Found", "") };
+            let mut s = s;
+            std::io::Write::write_all(&mut s, format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+        });
+        let h = check_health(&cfg, &frontend_version(&root, &cfg), Svc::Frontend);
+        server.join().unwrap();
+        assert!(h.ok, "{}", h.reason);
+        assert_eq!(h.version, "plant3d-web 0.2.10（开发服务器）");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
