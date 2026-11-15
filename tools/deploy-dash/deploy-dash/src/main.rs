@@ -29,6 +29,7 @@ mod fleet_state;
 mod http;
 mod json;
 mod model;
+mod plant_ui_open;
 mod selftest;
 mod state;
 mod ui;

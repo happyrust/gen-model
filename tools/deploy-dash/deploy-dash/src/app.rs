@@ -31,6 +31,7 @@ use crate::events::{LogLevel, LogLine, NoticeKind, UiEvent};
 use crate::fleet_state::{Probe, Reported};
 use crate::fleet_state::{self, BannerKind, Failure, Field, FleetState, FormMode, LOCAL_NAME, ServerId, TestState};
 use crate::model::*;
+use crate::plant_ui_open::{PlantUiOpener, Verdict as PlantUiVerdict};
 use crate::state::{DashState, Fix, LOG_VIEW_CAP, LogFilter, LogStore, RunningJob};
 use crate::ui::dialogs::{DialogKind, DialogView};
 use crate::ui::fleet::{self, FleetAction, OnFleet, ServerForm};
@@ -202,6 +203,8 @@ pub struct DashApp {
     /// 自检时弹过的提示标题（核对「开面板不弹已连上」用；平时不记）。
     #[cfg(feature = "remote")]
     pub(crate) notice_titles: Vec<String>,
+    /// 单击「启动 rs-server」之后等它起好、替人打开 plant-ui（见 `plant_ui_open`）。
+    plant_ui_open: PlantUiOpener,
     _subs: Vec<Subscription>,
 }
 
@@ -429,6 +432,7 @@ impl DashApp {
             upgrade,
             #[cfg(feature = "remote")]
             notice_titles: Vec::new(),
+            plant_ui_open: PlantUiOpener::default(),
             _subs: subs,
         };
         tracing::info!(target: "app", "面板已打开：数据来源 {}，工作目录 {}", app.driver.source_label(), app.opts.work_dir.display());
@@ -455,6 +459,10 @@ impl DashApp {
     }
 
     pub(crate) fn cmd(&mut self, c: Command) {
+        if matches!(c, Command::StartService(Svc::RsServer)) && self.opts.real && !self.opts.selftest {
+            let local = self.fleet.get(self.current).is_some_and(|s| s.local);
+            self.plant_ui_open.arm(self.current, local);
+        }
         self.driver.send(c);
     }
 
@@ -699,6 +707,9 @@ impl DashApp {
                         self.picked.clear();
                     }
                     self.on_job_finished(kind, exit_code, &message, window, cx);
+                    if let Some(verdict) = self.plant_ui_open.on_job_finished(self.current, kind, exit_code, now) {
+                        self.apply_plant_ui_verdict(verdict, window, cx);
+                    }
                 }
                 UiEvent::LogLines(lines) => new_lines.extend(lines),
                 UiEvent::Notice { kind, title, message } => self.push_notice(kind, title, message, window, cx),
@@ -724,10 +735,27 @@ impl DashApp {
                 UiEvent::UpdatePreview(rows) => self.preview = Some(rows),
             }
         }
+        let rs_server = self.st.snapshot.as_ref().and_then(|s| s.svc(Svc::RsServer).map(|x| (x.state, s.urls.rs_server.as_str())));
+        if let Some(verdict) = self.plant_ui_open.poll(self.current, rs_server, now) {
+            self.apply_plant_ui_verdict(verdict, window, cx);
+        }
         if !new_lines.is_empty() {
             self.append_logs(new_lines, cx);
         }
         cx.notify();
+    }
+
+    /// 自动打开 plant-ui 的结果：开了记一行日志，不开就弹提示说为什么。
+    fn apply_plant_ui_verdict(&mut self, verdict: PlantUiVerdict, window: &mut Window, cx: &mut Context<Self>) {
+        match verdict {
+            PlantUiVerdict::Open(url) => {
+                tracing::info!(target: "app", "rs-server 起好了，在浏览器里打开 plant-ui：{url}");
+                cx.open_url(&url);
+            }
+            PlantUiVerdict::Skip(why) => {
+                self.push_notice(NoticeKind::Info, "plant-ui 没有自动打开".into(), why.into(), window, cx);
+            }
+        }
     }
 
     fn on_job_finished(&mut self, kind: JobKind, code: i32, message: &str, window: &mut Window, cx: &mut Context<Self>) {
