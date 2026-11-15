@@ -251,6 +251,8 @@ pub struct Preview {
     pub effective_agent: Option<proto::UpgradeAgentExe>,
     /// 关于代理升级的提示（如 `panel` 自动跳过）。
     pub agent_note: Option<String>,
+    /// 来源包相对这台已装包的方向（组件 semver 为主，同版本看 sha256）。
+    pub order: proto::ReleaseOrder,
     /// 不勾选的原因（空 = 可以升）。
     pub blocked: Vec<String>,
 }
@@ -273,6 +275,7 @@ pub fn preview(t: &Target, src: &Source, agent: Option<&proto::UpgradeAgentExe>)
         modified: Vec::new(),
         effective_agent: None,
         agent_note: None,
+        order: proto::ReleaseOrder::Newer,
         blocked,
     };
 
@@ -311,11 +314,21 @@ pub fn preview(t: &Target, src: &Source, agent: Option<&proto::UpgradeAgentExe>)
     if inventory.busy.job_id.is_some() {
         blocked.push("在忙（有任务在跑）".into());
     }
-    // 来源包比这台装的还旧（结构化时间戳比对）
-    if let Some(cur) = &inventory.release
-        && is_release_older(&src.release.created_at, &cur.created_at)
-    {
-        blocked.push(format!("来源包比这台装的还旧（这台是 {}，来源是 {}）", cur.created_at, src.release.created_at));
+    // 方向判定：组件 semver 为主，同版本看 sha256（`created_at` 只进文案，不挡升级）
+    let order = match &inventory.release {
+        Some(cur) => proto::compare_release(&src.release, &src.components, cur, &inventory.components),
+        // 这台还没有已装清单（不是发布包的情况前面已经拦下）：当作要装新的
+        None => proto::ReleaseOrder::Newer,
+    };
+    match order {
+        proto::ReleaseOrder::Newer => {}
+        // 同版本、同内容：不拦，照推；代理会回 `nothing_to_do` 且不动服务（e2e 的「再推同版本」就走这条）
+        proto::ReleaseOrder::Same => {}
+        proto::ReleaseOrder::Older => blocked.push(format!(
+            "来源包比这台装的旧（这台是 {}，来源是 {}）",
+            inventory.release.as_ref().map(|r| r.version.clone()).unwrap_or_default(),
+            src.release.version
+        )),
     }
 
     // 仅当目标 agent_exe.kind == "headless" 时才携带升级代理 exe
@@ -449,61 +462,9 @@ pub fn preview(t: &Target, src: &Source, agent: Option<&proto::UpgradeAgentExe>)
         modified,
         effective_agent,
         agent_note,
+        order,
         blocked,
     }
-}
-
-/// 比较两个 `created_at`：优先用结构化时间戳（支持 ISO 8601 时区与常见 `YYYY/MM/DD HH:MM:SS`），无法解析时退回字典序。
-pub fn is_release_older(candidate: &str, installed: &str) -> bool {
-    let c = candidate.trim();
-    let i = installed.trim();
-    if c.is_empty() || i.is_empty() {
-        return false;
-    }
-    match (parse_created_at(c), parse_created_at(i)) {
-        (Some(ct), Some(it)) => ct < it,
-        _ => c < i,
-    }
-}
-
-/// 解析发布包时间串为 UTC Unix 秒（支持 ISO 8601 带时区和 `YYYY/MM/DD HH:MM:SS`）。
-pub fn parse_created_at(text: &str) -> Option<i64> {
-    let s = text.trim();
-    if s.is_empty() {
-        return None;
-    }
-    if let Some(t) = crate::data::parse_iso(s) {
-        return t.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs() as i64);
-    }
-    // 兼容无时区的 `YYYY-MM-DD HH:MM:SS` 或 `YYYY/MM/DD H:MM:SS`
-    let normalized = s.replace('/', "-").replace('T', " ");
-    let (date, time) = normalized.split_once(' ')?;
-    let mut dp = date.split('-');
-    let y: i64 = dp.next()?.parse().ok()?;
-    let mo: i64 = dp.next()?.parse().ok()?;
-    let d: i64 = dp.next()?.parse().ok()?;
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) {
-        return None;
-    }
-    let time_clean = time.split(['.', '+', '-', 'Z', 'z']).next()?;
-    let mut tp = time_clean.split(':');
-    let h: i64 = tp.next()?.parse().ok()?;
-    let mi: i64 = tp.next()?.parse().ok()?;
-    let se: i64 = tp.next()?.parse().ok()?;
-    if h > 23 || mi > 59 || se > 60 {
-        return None;
-    }
-    let days = days_from_civil(y, mo, d);
-    Some(days * 86_400 + h * 3600 + mi * 60 + se)
-}
-
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
 }
 
 fn lower_web(path: &str) -> bool {
@@ -1735,14 +1696,6 @@ mod tests {
     }
 
     #[test]
-    fn created_at_compares_structured_timestamps() {
-        // UTC 02:00 == +08:00 10:00，晚于 +08:00 09:00
-        assert!(!is_release_older("2026-11-13T02:00:00Z", "2026-11-13T09:00:00+08:00"));
-        assert!(is_release_older("2026-11-13T00:30:00Z", "2026-11-13T09:00:00+08:00"));
-        assert!(is_release_older("2026/11/12 9:37:05", "2026/11/12 10:00:00"));
-    }
-
-    #[test]
     fn preview_blocks_on_missing_caps_channels_and_dirty() {
         let dir = temp_dir("preview-caps");
         write_src(&dir, &[("bin/a.exe", b"abc")]);
@@ -1855,6 +1808,7 @@ mod tests {
                 modified: vec![],
                 effective_agent: None,
                 agent_note: None,
+                order: proto::ReleaseOrder::Newer,
                 blocked: vec!["在忙（有任务在跑）".into()],
             }],
             results: vec![

@@ -453,6 +453,18 @@ pub(crate) fn put_manifest(sh: &Shared, req: &Request, headers: Option<&SignHead
     }
     // 判一遍，算 plan（设计 4.4）
     let installed = store::installed_manifest(root);
+    // 方向判定（设计 4.4）：来源比已装的旧就直接拒；同版本同内容放行，由 `upgrade_run` 回 `nothing_to_do`
+    if let (Some(new_rel), Some(cur)) = (&manifest.release, installed.as_ref().and_then(|m| m.release.as_ref())) {
+        let order = proto::compare_release(new_rel, &manifest.components, cur, &installed.as_ref().map(|m| m.components.clone()).unwrap_or_default());
+        if order == proto::ReleaseOrder::Older {
+            sh.audit_upgrade(req, "upgrade.manifest", serde_json::json!({ "session": id }), proto::upgrade_error_code::SESSION_STATE);
+            return err_upgrade(
+                409,
+                proto::upgrade_error_code::SESSION_STATE,
+                format!("来源包比这台装的旧（这台是 {}，来源是 {}）", cur.version, new_rel.version),
+            );
+        }
+    }
     let disk = installed.as_ref().map(|m| store::disk_hashes(root, &m.files)).unwrap_or_default();
     let decision = store::decide(
         installed.as_ref().map(|m| m.files.as_slice()).unwrap_or(&[]),

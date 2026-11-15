@@ -17,6 +17,7 @@ mod common;
 mod jobs;
 mod logs;
 mod misc;
+mod release_order;
 mod status;
 mod upgrade;
 
@@ -24,6 +25,7 @@ pub use common::*;
 pub use jobs::*;
 pub use logs::*;
 pub use misc::*;
+pub use release_order::*;
 pub use status::*;
 pub use upgrade::*;
 
