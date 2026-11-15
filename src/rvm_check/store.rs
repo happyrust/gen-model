@@ -203,6 +203,10 @@ pub struct RunRow {
     pub scope_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_refno: Option<String>,
+    /// 基准的 E3D 版本与项目数据不一致时的那一笔（GitHub #169）。一致、或基准没有版本标记时没有这一格——
+    /// 没有就是「这一批没有版本问题」，查询与界面照旧。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_version: Option<super::baseline::BaselineVersionMismatch>,
 }
 
 /// `rvm_check_mismatch` 的一行。
@@ -369,6 +373,8 @@ pub struct RunFacts {
     /// 这次运行只核对了单元里的一块（批量的 `--scope`，或页面上比的是单元之下的节点；GitHub #130 / #158）。
     /// 整单元运行、比对没跑完时为 `None`。与构件行的 [`ElementFacts::scope`] 同一份。
     pub scope: Option<ElementScope>,
+    /// 基准的 E3D 版本与项目数据不一致时的那一笔（[`RunRow::baseline_version`]；GitHub #169）。
+    pub baseline_version: Option<super::baseline::BaselineVersionMismatch>,
 }
 
 pub const SOURCE_PAGE: &str = "page";
@@ -673,6 +679,7 @@ pub fn build_rows(facts: &RunFacts) -> (RunRow, Vec<MismatchRow>) {
         project_dir_mismatch: facts.project_dir_mismatch.clone(),
         scope_kind: facts.scope.as_ref().map(|scope| scope.kind.clone()),
         scope_refno: facts.scope.as_ref().map(|scope| scope.refno.clone()),
+        baseline_version: facts.baseline_version.clone(),
     };
     (run, rows)
 }
@@ -2189,6 +2196,7 @@ mod tests {
             finished_at: chrono::Local::now(),
             elements: None,
             project_dir_mismatch: None,
+            baseline_version: None,
         }
     }
 
