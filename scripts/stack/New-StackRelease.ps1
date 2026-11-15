@@ -22,6 +22,7 @@
   config\     DbOption.factory.toml（后端配置的模板）
   resource\   后端的 resource     schema\   E3D 库结构定义     web\   plant-ui 网页版     www\   plant3d-web 的构建产物
   rs-server\  resource\  assets\（rs-server 的运行文件；入口起它之前拷进它的运行目录）
+              web\pkg\  web\virtual-hole\（它在根路径上提供的 plant-ui 网页包；rs_server_plant_ui: false 时不带）
   redist\     VC++ 运行时的安装程序（备用）
 #>
 [CmdletBinding()]
@@ -315,6 +316,19 @@ if ($rsExe) {
     }
     if ($surqlCheck.different.Count -gt 0 -and -not [bool](Opt $s 'allow_surql_mismatch' $false)) {
         Fail "后端和 rs-server 的数据库函数库有不一样的文件：$($surqlCheck.different -join '、')。rs-server 后启动，会把后端灌的函数换掉。先把两边对齐（确实要这样出，就在说明文件里写 allow_surql_mismatch: true）"
+    }
+
+    # plant-ui 网页版由 rs-server 在根路径上同源提供：给它单独带一份网页包。只要 pkg\ 和 virtual-hole\（首页和启动配置是
+    # 它自己给的，它的 /assets 归元数据网页）。入口起它之前拷进它的运行目录。不想多带这份（wasm 包约 90 MB），
+    # 在说明文件里写 rs_server_plant_ui: false，入口就借用 web\ 那份。
+    if ([bool](Opt $s 'rs_server_plant_ui' $true)) {
+        $uiSource = Get-Source 'plant_ui_web'
+        if (-not (Test-Path -LiteralPath (Join-Path $uiSource 'pkg\rs-plant.js') -PathType Leaf)) { Fail "sources.plant_ui_web 下面没有 pkg\rs-plant.js（plant-ui 的 wasm 包），rs-server 的根路径会打不开 plant-ui。先编出 plant-ui 的网页包；确实不要这一份，就在说明文件里写 rs_server_plant_ui: false" }
+        $n = Copy-Tree (Join-Path $uiSource 'pkg') 'rs-server\web\pkg'
+        $hole = Join-Path $uiSource 'virtual-hole'
+        $holeNote = '、virtual-hole\'
+        if (Test-Path -LiteralPath $hole -PathType Container) { $n += Copy-Tree $hole 'rs-server\web\virtual-hole' } else { $holeNote = '；来源里没有 virtual-hole\' }
+        Step "  rs-server\web\：$n 个文件（plant-ui 网页包：pkg\$holeNote）"
     }
 }
 
