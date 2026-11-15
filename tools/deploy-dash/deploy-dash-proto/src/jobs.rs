@@ -13,7 +13,7 @@ pub struct JobRequest {
     pub kind: JobKindName,
     #[serde(default)]
     pub args: JobArgs,
-    /// 危险操作（`down`、`stop`、运行中的 `restart`、`init`、`configure`）要 `true`，否则 409 `confirm_required`。
+    /// 危险操作（`down`、`stop`、运行中的 `restart`、`init`、`rebuild_rooms`、`configure`）要 `true`，否则 409 `confirm_required`。
     #[serde(default)]
     pub confirm: bool,
     /// 发起人的备注，原样进审计。
@@ -24,7 +24,8 @@ pub struct JobRequest {
 /// 各 `kind` 的参数，按需填，没用到的不写。
 /// `up`：`no_init`（缺省 true，代理只会跑 `up -NoInit`）；`down`：`force`；
 /// `start` / `stop` / `restart`：`service`（`stop` 还可 `force`）；`init`、`preview_update`、`incremental_update`：`dbnums`；
-/// `configure`：`project`；`upgrade` / `rollback` / `upgrade_agent`：`upgrade`。
+/// `init` 还可 `allow_degraded_rooms`（房间模型有缺口时确认继续，代理会给 `stack init` 加上 `-AllowDegradedRooms`）；
+/// `configure`：`project`；`upgrade` / `rollback` / `upgrade_agent`：`upgrade`；`rebuild_rooms` 没有参数。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -35,6 +36,9 @@ pub struct JobArgs {
     pub service: Option<SvcName>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dbnums: Option<Vec<u32>>,
+    /// `init`：房间参照模型是 `degraded` 时，确认忽略缺口继续生成。缺省当 false。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_degraded_rooms: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<ProjectForm>,
     /// 升级类任务（`upgrade` / `rollback` / `upgrade_agent`）的参数。

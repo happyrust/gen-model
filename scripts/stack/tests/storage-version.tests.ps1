@@ -145,3 +145,94 @@ Test '初始化失败的提示：不写死后端版本、不劝人删数据库�
     Assert-NotMatch $text '删掉文件夹|删除文件夹|删掉 data' '没有劝人删数据库目录'
     Assert-Match $text 'stack init 7352' '下一步是具体的命令'
 }
+
+Test '归类：房间还在初始化、房间初始化没通过；没报房间状态的老应答不变' {
+    $loading = '{"storage_version":{"expected":1,"stored":null,"caught_up":false,"upgrade":{"state":"idle"}},"initialization":{"status":"discovering","model_ready":false},"room_build":{"resident":{"status":"loading","phase":"spatial-tree","rooms":0,"registered_panels":3,"panels_ready":0,"problems":[]}}}'
+    $sv = Get-StorageVersionKind (Health $loading)
+    Assert-Equal 'room-loading' $sv.Kind 'resident=loading、还没有版本记录'
+    Assert-Equal 'spatial-tree' $sv.RoomPhase '阶段带出来了'
+    Assert-Match $sv.Text '正在初始化房间参照模型' '一句话里说了在初始化房间'
+
+    $boot = '{"storage_version":{"expected":1,"stored":null,"caught_up":false,"upgrade":{"state":"idle"}},"initialization":{"status":"model_running","model_ready":false,"room_bootstrap":{"status":"initializing","stage":"source-snapshot"}}}'
+    $sv = Get-StorageVersionKind (Health $boot)
+    Assert-Equal 'room-loading' $sv.Kind 'room_bootstrap=initializing'
+    Assert-Equal 'source-snapshot' $sv.RoomPhase '阶段用 bootstrap.stage'
+
+    $pending = '{"storage_version":{"expected":1,"stored":null,"caught_up":false,"upgrade":{"state":"idle"}},"initialization":{"status":"model_ready","model_ready":true,"startup_rooms_pending":true}}'
+    $sv = Get-StorageVersionKind (Health $pending)
+    Assert-Equal 'room-loading' $sv.Kind 'startup_rooms_pending 也算还在初始化'
+
+    $blocked = '{"storage_version":{"expected":2,"stored":1,"caught_up":false,"upgrade":{"state":"idle"}},"initialization":{"status":"model_ready","model_ready":true},"room_build":{"resident":{"status":"blocked","phase":"mesh-warm","last_failure":{"reason":"面板没对齐","at":"2026-11-14T00:00:00Z"},"problems":["面板没对齐","另一条"]}}}'
+    $sv = Get-StorageVersionKind (Health $blocked)
+    Assert-Equal 'room-blocked' $sv.Kind '有版本记录也对不上时，房间被挡住优先'
+    Assert-Equal '面板没对齐' $sv.RoomReason '原因用 last_failure'
+    Assert-Match $sv.Text '初始化未通过' '一句话里说了没通过'
+
+    $bootBlocked = '{"storage_version":{"expected":1,"stored":null,"caught_up":false},"initialization":{"status":"discovering","room_bootstrap":{"status":"blocked","failure_samples":["引导失败"]}}}'
+    $sv = Get-StorageVersionKind (Health $bootBlocked)
+    Assert-Equal 'room-blocked' $sv.Kind '只有 room_bootstrap=blocked 也算没通过'
+    Assert-Equal '引导失败' $sv.RoomReason '没有 last_failure 时用 failure_samples[0]'
+
+    $sv = Get-StorageVersionKind (Health '{"storage_version":{"expected":1,"stored":null,"caught_up":false,"upgrade":{"state":"idle"}},"initialization":{"status":"discovering","model_ready":false}}')
+    Assert-Equal 'starting' $sv.Kind '没有 room_build 的老应答仍是 starting'
+    Assert-Equal 'unknown' $sv.RoomStatus '房间状态是 unknown'
+
+    $sv = Get-StorageVersionKind (Health '{"storage_version":{"expected":2,"stored":1,"caught_up":false,"upgrade":{"state":"idle"}},"room_build":{"resident":{"status":"loading","phase":"mesh-warm"}}}')
+    Assert-Equal 'old' $sv.Kind '已经有版本记录时，房间还在加载不改成 room-loading'
+
+    $sv = Get-StorageVersionKind (Health '{"storage_version":{"expected":1,"stored":1,"caught_up":true,"upgrade":{"state":"idle"}},"room_build":{"resident":{"status":"blocked","last_failure":{"reason":"x","at":"t"}}}}')
+    Assert-Equal 'ok' $sv.Kind '版本已经对齐时，不改成 room-blocked'
+
+    $sv = Get-StorageVersionKind (Health '{"storage_version":{"expected":2,"stored":1,"caught_up":false,"upgrade":{"state":"running","requested":[1],"done":0}},"room_build":{"resident":{"status":"blocked","problems":["x"]}}}')
+    Assert-Equal 'upgrading' $sv.Kind '正在升级时，不改成 room-blocked'
+
+    $bare = Get-RoomInitState (Health '{"status":"ok"}')
+    Assert-Equal 'unknown' $bare.Status '最小健康检查'
+    Assert-Equal $false $bare.Present '没有 resident'
+    Assert-Equal 0 @($bare.OwedDbnums).Count '没有欠账'
+    Assert-Equal $false $bare.ExplicitLoading '没有被当成正在加载'
+    Assert-Equal $false $bare.ExplicitBlocked '没有被当成被挡住'
+
+    $rich = '{"room_build":{"resident":{"status":"degraded","phase":"edge-recompute","generation":"g9","rooms":9,"registered_panels":11,"panels_ready":7,"problems":["缺口甲"],"reason":"不该用这一条","progress":{"edge_recompute_in_flight":true,"dbnums_done":2,"dbnums_total":5}},"alignment_debt":{"resident_generation":"g9","owed_dbnums":[{"dbnum":7352},{"dbnum":8000}]}}}'
+    $room = Get-RoomInitState (Health $rich)
+    Assert-Equal 'degraded' $room.Status 'resident 的状态优先'
+    Assert-Equal '缺口甲' $room.Reason 'last_failure 没有时用 problems[0]，不用 resident.reason，也不用更早的样本'
+    Assert-Equal @(7352, 8000) @($room.OwedDbnums) '欠账库号'
+    Assert-Equal $true $room.EdgeRecomputeInFlight '边还在重算'
+    Assert-Equal '2/5' "$($room.DbnumsDone)/$($room.DbnumsTotal)" '重算进度'
+    Assert-Equal '9/7/11' "$($room.Rooms)/$($room.PanelsReady)/$($room.PanelsTotal)" '房间数和面板数'
+}
+
+Test '等待：房间还在初始化就接着等；房间初始化没通过一问就回' {
+    $r = Invoke-WaitWith @('room-loading') 1
+    Assert-Equal 'room-loading' $r.Kind '到点仍是 room-loading'
+    Assert-True ($r.Asked -gt 5) "room-loading 是等到点的（问了 $($r.Asked) 次）"
+
+    $r = Invoke-WaitWith @('room-blocked')
+    Assert-Equal 'room-blocked/1' "$($r.Kind)/$($r.Asked)" 'room-blocked 一问就回，不等满'
+}
+
+Test '提示：房间还在初始化、房间初始化没通过，都说得清下一步' {
+    $fakeCfg = @{ Backend = @{ Port = 51022 }; Database = @{ DataDir = 'D:\x\data\surreal' } }
+    Assert-Match (Get-StorageVersionHint @{ Kind = 'room-loading'; RoomPhase = 'mesh-warm' }) '阶段 mesh-warm' '加载的一句话带阶段'
+    Assert-Match (Get-StorageVersionHint @{ Kind = 'room-loading' }) '正在初始化房间参照模型' '没有阶段也能说'
+    Assert-Match (Get-StorageVersionHint @{ Kind = 'room-blocked'; RoomReason = '面板没对齐' }) '面板没对齐' '没通过的一句话带原因'
+    Assert-Match (Get-StorageVersionHint @{ Kind = 'room-blocked'; RoomReason = '面板没对齐' }) 'rooms-rebuild' '指了重建命令'
+
+    $script:SvSaid.Clear()
+    Show-StorageVersionAdvice $fakeCfg @{ Kind = 'room-loading'; RoomPhase = 'source-snapshot'; Text = 'x' }
+    $text = ($script:SvSaid -join "`n")
+    Assert-Match $text '正在初始化房间参照模型' '说明了在初始化'
+    Assert-Match $text 'source-snapshot' '带了阶段'
+    Assert-Match $text '下一步' '说了下一步'
+    Assert-NotMatch $text '删掉文件夹|删除文件夹|删掉 data' '没有劝人删数据库目录'
+
+    $script:SvSaid.Clear()
+    Show-StorageVersionAdvice $fakeCfg @{ Kind = 'room-blocked'; RoomReason = '面板没对齐'; RoomProblems = @('面板没对齐', '另一条'); Text = 'x' }
+    $text = ($script:SvSaid -join "`n")
+    Assert-Match $text '初始化未通过' '说明了没通过'
+    Assert-Match $text '面板没对齐' '打印了失败原因'
+    Assert-Match $text 'stack rooms-rebuild' '修复动作是重建'
+    Assert-Match $text '部署面板' '也指了部署面板'
+    Assert-Match $text '下一步' '说了下一步'
+}

@@ -6,6 +6,7 @@
 //! request performs generation.
 
 use aios_core::{RefnoEnum, SUL_DB};
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 use crate::data_interface::generation_root::{
@@ -55,6 +56,10 @@ pub struct OnDemandModelResult {
     /// 本次确实执行生成的生成根数。
     #[serde(default)]
     pub generated_root_count: usize,
+    /// 本次实际跑过生成的根（`AlreadyAvailable` 不在里面）。不进 HTTP JSON：
+    /// 响应形状保持原契约，只给返回前的落盘确认用。
+    #[serde(skip)]
+    pub generated_root_refnos: Vec<String>,
     /// 本次范围里报错被跳过的生成根数。范围生成逐根记错、其余根照常跑完（不再首错中止整片），
     /// 客户端拿 `failed_root_count > 0` 以 `force = false` 重发同一范围补齐缺口。
     #[serde(default)]
@@ -268,7 +273,7 @@ impl AiosDBManager {
         force: bool,
     ) -> anyhow::Result<OnDemandModelResult> {
         let (root, root_noun) = resolve_generation_root(requested_refno).await?;
-        self.ensure_exact_generation_root(requested_refno, root, &root_noun, force)
+        self.ensure_exact_generation_root(requested_refno, root, &root_noun, force, true)
             .await
     }
 
@@ -282,13 +287,20 @@ impl AiosDBManager {
         root: RefnoEnum,
         root_noun: &str,
         force: bool,
+        align_rooms: bool,
     ) -> anyhow::Result<OnDemandModelResult> {
         // Detached producers must never lose an active transaction or frozen window.
         if super::batch_worker::active_data_window().is_some()
             || super::staging::write_context::active_staging_writes().is_some()
         {
             return self
-                .ensure_exact_generation_root_inner(requested_refno, root, root_noun, force)
+                .ensure_exact_generation_root_inner(
+                    requested_refno,
+                    root,
+                    root_noun,
+                    force,
+                    align_rooms,
+                )
                 .await;
         }
         static FLIGHTS: std::sync::OnceLock<
@@ -308,7 +320,8 @@ impl AiosDBManager {
         let manager = self.clone();
         let noun = root_noun.to_string();
         let future = FLIGHTS.get_or_init(Default::default).run(key, async move {
-            let work = manager.ensure_exact_generation_root_inner(root, root, &noun, force);
+            let work =
+                manager.ensure_exact_generation_root_inner(root, root, &noun, force, align_rooms);
             match memory_scope {
                 Some(dbnum) => super::model_read_route::scope_memory_only(dbnum, work).await,
                 None => work.await,
@@ -353,6 +366,7 @@ impl AiosDBManager {
         root: RefnoEnum,
         root_noun: &str,
         force: bool,
+        align_rooms: bool,
     ) -> anyhow::Result<OnDemandModelResult> {
         crate::data_interface::model_rebuild::reject_ensure_during_rebuild(root).await?;
         let root_refno = root.to_pdms_str();
@@ -407,6 +421,7 @@ impl AiosDBManager {
                 root_noun,
                 cached_status(counts),
                 counts,
+                false,
             ));
         }
 
@@ -421,11 +436,24 @@ impl AiosDBManager {
         // 不再先落 durable pending 行再生成（ADR-072 D5）：`/model/ensure` 是任务之外按根串行的
         // 第二个写者（ADR-071 D5），生成完就地合块落库、盖根凭证；进程在生成中途崩溃，这一根
         // 的凭证没盖，下一次点它（或该库任务的规划器按凭证缺口）照常重生成——没有第二本账要收。
+        // 缓存命中已经在上面返回。只有真要生成时才对齐房间参照，避免每次
+        // `/model/generate` 都付一遍文件版本探针。范围请求会先对齐一次再把
+        // `align_rooms` 传 false，同一请求不重复探针。
+        if align_rooms {
+            align_room_reference_before_generate(root).await;
+        }
         generate_unit_model(self, &root_refno).await?;
 
         let counts = memory_counts(&[root]);
         let status = post_generation_status(counts);
-        Ok(describe(requested_refno, root, root_noun, status, counts))
+        Ok(describe(
+            requested_refno,
+            root,
+            root_noun,
+            status,
+            counts,
+            true,
+        ))
     }
 
     /// 确保一个树节点覆盖的**全部**生成根都与最新已应用数据一致。
@@ -534,6 +562,7 @@ impl AiosDBManager {
             .map(|root| root.noun.clone())
             .unwrap_or_else(|| "SCOPE".to_owned());
         let mut tally = ScopeRootTally::default();
+        let mut rooms_aligned = false;
         // 只写内存的库（plan 2026-09-06 §8 R2）：凭证与计数先看投影，RocksDB 介质下允许命中已落盘根。
         let memory_only = crate::data_interface::model_read_route::memory_only_scope().is_some();
         let read_through = crate::options::data_face().is_read_through();
@@ -609,15 +638,19 @@ impl AiosDBManager {
                 tally.cached += 1;
                 continue;
             }
+            if !rooms_aligned {
+                align_room_reference_before_generate(root.root).await;
+                rooms_aligned = true;
+            }
             match self
-                .ensure_exact_generation_root(root.root, root.root, &root.noun, force)
+                .ensure_exact_generation_root(root.root, root.root, &root.noun, force, false)
                 .await
             {
-                Ok(result) => tally.settled(result.status),
+                Ok(result) => tally.settled(&result),
                 Err(error) => tally.failed(requested_refno, &root, error, force),
             }
         }
-        let (cached_root_count, generated_root_count, failed_roots) =
+        let (cached_root_count, generated_root_count, generated_root_refnos, failed_roots) =
             tally.into_counts(requested_refno, root_count)?;
 
         let counts = counts_with_durable_fallback(&root_refnos, durable_cache_allowed).await?;
@@ -648,6 +681,7 @@ impl AiosDBManager {
             generation_roots,
             cached_root_count,
             generated_root_count,
+            generated_root_refnos,
             failed_root_count: failed_roots.len(),
             failed_roots,
         })
@@ -705,18 +739,21 @@ pub(super) fn try_generation_root(
 struct ScopeRootTally {
     cached: usize,
     generated: usize,
+    generated_roots: Vec<String>,
     failed: Vec<ScopeRootFailure>,
     first_failure: Option<anyhow::Error>,
 }
 
 impl ScopeRootTally {
-    fn settled(&mut self, status: OnDemandModelStatus) {
-        match status {
+    fn settled(&mut self, result: &OnDemandModelResult) {
+        match result.status {
             OnDemandModelStatus::Generated => self.generated += 1,
             OnDemandModelStatus::AlreadyAvailable | OnDemandModelStatus::NoRenderableGeometry => {
                 self.cached += 1
             }
         }
+        self.generated_roots
+            .extend(result.generated_root_refnos.iter().cloned());
     }
 
     /// `forced`：这一轮是强制重生成，它刚把这片范围删过，这一根此刻没有模型。它不可重试的失败
@@ -758,12 +795,12 @@ impl ScopeRootTally {
 
     /// 全灭 = 整个请求失败：与旧的「首错中止」同一口径上抛首错（根锁冲突仍是 409、初始化门仍是 409、
     /// 上游故障仍是它自己的码），失败点名跟着错误日志走。部分失败 = 200 回执点名 `failed_roots`，
-    /// 客户端补齐。返回 `(命中, 生成, 失败点名)`。
+    /// 客户端补齐。返回 `(命中, 生成, 实际生成的根, 失败点名)`。
     fn into_counts(
         self,
         requested_refno: RefnoEnum,
         root_count: usize,
-    ) -> anyhow::Result<(usize, usize, Vec<ScopeRootFailure>)> {
+    ) -> anyhow::Result<(usize, usize, Vec<String>, Vec<ScopeRootFailure>)> {
         if root_count > 0 && self.failed.len() == root_count {
             return Err(self.first_failure.unwrap_or_else(|| {
                 anyhow::anyhow!(
@@ -772,7 +809,12 @@ impl ScopeRootTally {
                 )
             }));
         }
-        Ok((self.cached, self.generated, self.failed))
+        Ok((
+            self.cached,
+            self.generated,
+            self.generated_roots,
+            self.failed,
+        ))
     }
 }
 
@@ -849,12 +891,37 @@ fn post_generation_status(counts: InstanceCounts) -> OnDemandModelStatus {
     }
 }
 
+/// 真要生成之前对齐常驻房间参照（ADR-073 D12）。缓存命中不走这里。
+///
+/// 重建换了代号就立刻扫房间债，与原先 HTTP 入口的行为相同；没换代则不出声。
+async fn align_room_reference_before_generate(root: RefnoEnum) {
+    if !crate::options::room_membership() {
+        return;
+    }
+    let dbnum = crate::data_interface::generation_root::refno_to_e3d(root).dbno();
+    if dbnum == 0 {
+        return;
+    }
+    let refresh =
+        crate::fast_model::model_db_adapter::refresh_room_reference_before_task(dbnum).await;
+    if matches!(
+        refresh,
+        crate::fast_model::room_resident::RoomReferenceRefresh::Rebuilt {
+            generation_changed: true,
+            ..
+        }
+    ) {
+        crate::data_interface::room_recompute::trigger_immediate_debt_sweep();
+    }
+}
+
 fn describe(
     requested_refno: RefnoEnum,
     root: RefnoEnum,
     root_noun: &str,
     status: OnDemandModelStatus,
     counts: InstanceCounts,
+    produced: bool,
 ) -> OnDemandModelResult {
     OnDemandModelResult {
         requested_refno: requested_refno.to_pdms_str(),
@@ -868,6 +935,11 @@ fn describe(
         generation_roots: vec![root.to_pdms_str()],
         cached_root_count: usize::from(status != OnDemandModelStatus::Generated),
         generated_root_count: usize::from(status == OnDemandModelStatus::Generated),
+        generated_root_refnos: if produced {
+            vec![root.to_pdms_str()]
+        } else {
+            Vec::new()
+        },
         failed_root_count: 0,
         failed_roots: Vec::new(),
     }
@@ -924,11 +996,87 @@ async fn generation_source_identity(root: RefnoEnum) -> anyhow::Result<String> {
     tokio::task::spawn_blocking(move || {
         let native = super::generation_root::refno_to_e3d(root);
         let version = super::model_source::root_source_version(native)?;
-        let source = super::frozen_source::FrozenSource::capture(version.file)?;
-        source.commit_token_json()
+        cached_commit_token(&version.file)
     })
     .await?
 }
+
+/// 提交令牌只取决于源文件。文件戳没变就直接交上回读的那一份，不再每次打开文件、
+/// 重算会话页摘要。戳变了（有人写进了新会话）立刻重捕，生成前后的比对仍然看得到。
+fn cached_commit_token(file: &std::path::Path) -> anyhow::Result<String> {
+    let meta = std::fs::metadata(file)
+        .with_context(|| format!("stat 冻结源 {} 失败", file.display()))?;
+    let stamp = (
+        meta.len(),
+        meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+    );
+    let mut cache = COMMIT_TOKENS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((cached_stamp, token)) = cache.get(file) {
+        if *cached_stamp == stamp {
+            return Ok(token.clone());
+        }
+    }
+    drop(cache);
+    let source = super::frozen_source::FrozenSource::capture(file)?;
+    let token = source.commit_token_json()?;
+    let mut cache = COMMIT_TOKENS
+        .get()
+        .expect("commit token cache")
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.insert(file.to_path_buf(), (stamp, token.clone()));
+    Ok(token)
+}
+
+static COMMIT_TOKENS: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<
+            std::path::PathBuf,
+            ((u64, std::time::SystemTime), String),
+        >,
+    >,
+> = std::sync::OnceLock::new();
+
+/// 冷读行数按「库水位 + 这根账本会话 + 账本遗忘世代」缓存。三格不变，库上的几何行就不会变；
+/// 任一格前进（整库追平、按需生成、删子树或清库）就重新数。
+async fn cached_durable_renderable_count(root: RefnoEnum) -> anyhow::Result<usize> {
+    let native = super::generation_root::refno_to_e3d(root);
+    let dbnum = native.dbno();
+    let model_sesno = crate::data_interface::dbnum_state::DbnumState::read(dbnum)
+        .await?
+        .map(|state| state.model_sesno)
+        .unwrap_or(0);
+    let ledger_sesno = crate::data_interface::model_root_ledger::entry(dbnum, root)
+        .map(|entry| entry.source_end_sesno)
+        .unwrap_or(0);
+    let forget_epoch = crate::data_interface::model_root_ledger::forget_epoch();
+    let key = (root.refno().0, model_sesno, ledger_sesno, forget_epoch);
+    if let Some(hit) = DURABLE_COUNTS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&key)
+        .copied()
+    {
+        return Ok(hit);
+    }
+    let count =
+        crate::fast_model::model_record_reader::durable_renderable_count(&SUL_DB, root).await?;
+    DURABLE_COUNTS
+        .get()
+        .expect("durable count cache")
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key, count);
+    Ok(count)
+}
+
+static DURABLE_COUNTS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<(u64, i32, i32, u64), usize>>,
+> = std::sync::OnceLock::new();
 
 fn memory_counts(roots: &[RefnoEnum]) -> InstanceCounts {
     let store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
@@ -989,10 +1137,7 @@ async fn counts_with_durable_fallback(
     }
     let mut durable_total = 0usize;
     for root in cold_roots {
-        durable_total +=
-            crate::fast_model::model_record_reader::durable_records_of_root(&SUL_DB, root)
-                .await?
-                .len();
+        durable_total += cached_durable_renderable_count(root).await?;
     }
     let total = ids.len() + durable_total;
     Ok(InstanceCounts {
@@ -1069,12 +1214,127 @@ mod tests {
             generation_roots: vec!["16192/2".into()],
             cached_root_count: 0,
             generated_root_count: 1,
+            generated_root_refnos: Vec::new(),
             failed_root_count: 0,
             failed_roots: vec![],
         };
         let json = serde_json::to_string(&result).unwrap();
         let roundtrip: OnDemandModelResult = serde_json::from_str(&json).unwrap();
         assert_eq!(roundtrip, result);
+        assert!(
+            !json.contains("generated_root_refnos"),
+            "落盘名单不进响应 JSON: {json}"
+        );
+    }
+
+    /// 缓存命中不列入「本次生成」；真正生成过的根（包括画不出来的终局）才列入，
+    /// 供接口返回前只刷这一批。
+    #[test]
+    fn only_a_produced_root_is_listed_for_the_durable_flush() {
+        let cached = describe(
+            RefnoEnum::from("24384/1"),
+            RefnoEnum::from("24384/1"),
+            "EQUI",
+            OnDemandModelStatus::AlreadyAvailable,
+            InstanceCounts {
+                written: 4,
+                renderable: 4,
+            },
+            false,
+        );
+        assert!(cached.generated_root_refnos.is_empty());
+        let produced = describe(
+            RefnoEnum::from("24384/2"),
+            RefnoEnum::from("24384/2"),
+            "EQUI",
+            OnDemandModelStatus::Generated,
+            InstanceCounts {
+                written: 4,
+                renderable: 4,
+            },
+            true,
+        );
+        assert_eq!(produced.generated_root_refnos, vec!["24384/2".to_string()]);
+        assert!(
+            !serde_json::to_string(&produced)
+                .unwrap()
+                .contains("generated_root_refnos")
+        );
+    }
+
+    /// 房间参照刷新和落盘确认只挂在真正生成的路径上：缓存命中在对齐之前返回，
+    /// HTTP 入口不再无条件刷新，刷盘只吃 `generated_root_refnos`。
+    #[test]
+    fn a_cache_hit_skips_the_room_refresh_and_the_flush_names_only_produced_roots() {
+        let source = include_str!("on_demand_model.rs");
+        let inner = source
+            .split_once("async fn ensure_exact_generation_root_inner(")
+            .expect("inner")
+            .1;
+        let inner = &inner[..inner
+            .find("\n    pub async fn ensure_model_scope_generated(")
+            .expect("next method")];
+        let cache_return = inner
+            .find("cached_status(counts)")
+            .expect("cache hit returns before generation");
+        let align = inner
+            .find("align_room_reference_before_generate(root)")
+            .expect("a miss aligns the room reference");
+        let generate = inner
+            .find("generate_unit_model(")
+            .expect("generation");
+        assert!(
+            cache_return < align && align < generate,
+            "缓存命中必须在房间对齐之前返回，对齐必须早于生成"
+        );
+        let scope = source
+            .split_once("async fn regenerate_scope(")
+            .expect("scope")
+            .1;
+        let scope = &scope[..scope.find("\n    pub async fn ").unwrap_or(scope.len())];
+        let scope_align = scope
+            .find("align_room_reference_before_generate(root.root)")
+            .expect("scope aligns once");
+        let per_root = scope
+            .find("ensure_exact_generation_root(root.root, root.root, &root.noun, force, false)")
+            .expect("scope does not align again per root");
+        assert!(scope_align < per_root);
+
+        let handlers = include_str!("../web_service/handlers.rs");
+        let http = handlers
+            .split_once("pub async fn model_generate(")
+            .expect("http generate")
+            .1;
+        let http = &http[..http.find("\npub async fn ").expect("next handler")];
+        assert!(
+            !http.contains("refresh_room_reference_before_task"),
+            "缓存命中的 HTTP 入口不再先刷新房间参照"
+        );
+        assert!(
+            http.contains("flush_newly_generated_roots(&result.generated_root_refnos)"),
+            "只刷本次实际生成的根"
+        );
+        assert!(
+            !http.contains("flush_roots("),
+            "HTTP 入口不直接把 generation_roots 整表送去刷盘"
+        );
+        let identity = source
+            .split_once("async fn generation_source_identity(")
+            .expect("identity")
+            .1;
+        let identity = &identity[..identity.find("\nfn cached_commit_token(").expect("token cache")];
+        assert!(
+            identity.contains("cached_commit_token("),
+            "缓存命中的版本比对走文件戳缓存，不每次重开源文件"
+        );
+        let token = source
+            .split_once("fn cached_commit_token(")
+            .expect("token")
+            .1;
+        let token = &token[..token.find("\nstatic COMMIT_TOKENS").expect("cache")];
+        let stamp = token.find("cache.get(file)").expect("stamp hit");
+        let capture = token.find("FrozenSource::capture(").expect("recapture");
+        assert!(stamp < capture, "文件戳没变必须在重开文件之前返回");
     }
 
     #[tokio::test]
@@ -1342,8 +1602,10 @@ mod tests {
                 written: 1,
                 renderable: 0,
             },
+            false,
         );
         assert!(!result.model_available);
+        assert!(result.generated_root_refnos.is_empty());
         assert_eq!(result.model_instance_count, 0);
         assert_eq!(result.generated_instance_count, 1);
     }
@@ -1426,6 +1688,20 @@ mod tests {
         assert!(!body.contains("ensure_model_generated(root.root"));
     }
 
+    fn sample_result(root: &str, status: OnDemandModelStatus, produced: bool) -> OnDemandModelResult {
+        describe(
+            RefnoEnum::from(root),
+            RefnoEnum::from(root),
+            "EQUI",
+            status,
+            InstanceCounts {
+                written: 1,
+                renderable: usize::from(status == OnDemandModelStatus::Generated),
+            },
+            produced,
+        )
+    }
+
     /// 测试用生成根都落在 dbnum 6911（`word0 < 0x2000` 时 dbnum 就是 `word0`），不与别的测试共用账本页。
     fn scope_root(id: u32, noun: &str) -> crate::data_interface::generation_root::GenerationRoot {
         crate::data_interface::generation_root::GenerationRoot {
@@ -1447,8 +1723,16 @@ mod tests {
     fn a_partially_failed_scope_still_answers_and_names_the_failed_roots() {
         let requested = RefnoEnum::from("6911/1");
         let mut tally = ScopeRootTally::default();
-        tally.settled(OnDemandModelStatus::Generated);
-        tally.settled(OnDemandModelStatus::NoRenderableGeometry);
+        tally.settled(&sample_result(
+            "6911/9",
+            OnDemandModelStatus::Generated,
+            true,
+        ));
+        tally.settled(&sample_result(
+            "6911/10",
+            OnDemandModelStatus::NoRenderableGeometry,
+            true,
+        ));
         tally.failed(
             requested,
             &scope_root(11, "BRAN"),
@@ -1461,10 +1745,11 @@ mod tests {
             in_progress("6911/12").context("生成根 6911/12"),
             false,
         );
-        let (cached, generated, failed) = tally
+        let (cached, generated, produced, failed) = tally
             .into_counts(requested, 4)
             .expect("部分失败仍回成功回执");
         assert_eq!((cached, generated), (1, 1));
+        assert_eq!(produced, vec!["6911/9".to_string(), "6911/10".to_string()]);
         assert_eq!(
             failed
                 .iter()
@@ -1504,11 +1789,18 @@ mod tests {
         );
 
         let mut cached = ScopeRootTally::default();
-        cached.settled(OnDemandModelStatus::AlreadyAvailable);
-        assert_eq!(cached.into_counts(requested, 1).unwrap(), (1, 0, vec![]));
+        cached.settled(&sample_result(
+            "6911/8",
+            OnDemandModelStatus::AlreadyAvailable,
+            false,
+        ));
+        assert_eq!(
+            cached.into_counts(requested, 1).unwrap(),
+            (1, 0, vec![], vec![])
+        );
         assert_eq!(
             ScopeRootTally::default().into_counts(requested, 0).unwrap(),
-            (0, 0, vec![])
+            (0, 0, vec![], vec![])
         );
     }
 

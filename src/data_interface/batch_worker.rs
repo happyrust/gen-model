@@ -2400,6 +2400,10 @@ async fn execute_frozen_batch(
         result.units.len(),
         result.warnings.len()
     );
+    drop(_task_in_flight);
+    if job.db_type.eq_ignore_ascii_case("DESI") {
+        crate::data_interface::room_recompute::trigger_immediate_debt_sweep();
+    }
     result
 }
 

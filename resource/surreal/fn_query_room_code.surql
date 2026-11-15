@@ -9,23 +9,25 @@ DEFINE FUNCTION fn::single_room_code($pe:record) {
     if $res == NONE {
         return none;
     };
-    // $res.in 是面板 pe。缺面板行（数据残缺、或测试夹具没建面板）时，
-    // `$res.in.owner` 会让整条语句以「Expected a record but found NONE」报错，
-    // 所以面板与面板属主都先单独取出来判空，不在表达式里链式访问。
+    // $res.in 是面板 pe。缺面板行（数据残缺、测试夹具没建面板、或房间库尚未执行属性解析）时，
+    // `$res.in.owner` 会回 NONE；先用未物化的纯记录 id 预取 `room_panel_anchor` 作为无缝回退，
+    // 一旦房间库已入库（pe 面板与属主均在），后面的 `/BPENCODEID` UDA 与实时属主名完全优先。
     let $panel = $res.in;
     if $panel == NONE {
         return none;
     };
+    let $anchor = select * from only type::thing('room_panel_anchor', record::id($panel));
+    let $anchor_code = if $anchor == NONE { none } else { $anchor.room_code };
     // 注意：`$panel.owner` 取到的是**记录 id**（`pe:…`），不是记录本身；
     // 记录 id 上取 `.noun` / `.name` 会回 NONE（mem 引擎实测，会拼出 "NONE-R144"）。
     // 显式 `select * from only` 把整行取出来再用。
     let $owner_id = $panel.owner;
     if $owner_id == NONE {
-        return none;
+        return $anchor_code;
     };
     let $owner = select * from only type::thing('pe', record::id($owner_id));
     if $owner == NONE {
-        return none;
+        return $anchor_code;
     };
     // 先取FRMW上:BPENCODEID的值，没有再从name上取
     let $room_code_uda = fn::get_uda_value($owner.id,'/BPENCODEID')?:'';
@@ -46,7 +48,7 @@ DEFINE FUNCTION fn::single_room_code($pe:record) {
             ($upper_prefix ?: '') ?: $owner_prefix
         } else { $owner_prefix };
     if $prefix == '' {
-        return none;
+        return $anchor_code;
     };
     // 房间号归一：4 位直接用；5 位（如 R0144）去掉第二位，与「1RX-R144」同形。
     // 真库 167407 条边实测全是 4 位，5 位分支是给旧数据/其它项目留的（gen-model 的

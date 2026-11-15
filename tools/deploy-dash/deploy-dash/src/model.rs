@@ -148,6 +148,67 @@ pub struct BackendHealth {
     pub queue_paused: bool,
     /// `storage_version.caught_up`：库版本记录和程序一致（rs-server 等的就是它）。
     pub storage_caught_up: bool,
+    /// 房间参照模型。空串 = 健康接口没报（老后端）。取值同代理协议的 `room_status`。
+    pub room_status: String,
+    pub room_phase: String,
+    pub room_rooms: u32,
+    pub room_panels_ready: u32,
+    pub room_panels_total: u32,
+    pub room_edge_recompute_in_flight: bool,
+    pub room_owed_dbnums: u32,
+    pub room_problems: Vec<String>,
+    pub room_error: String,
+}
+
+impl BackendHealth {
+    pub fn room_known(&self) -> bool {
+        !self.room_status.is_empty()
+    }
+}
+
+/// 同协议里的房间门禁。
+pub fn room_init_block(status: &str, edge: bool, allow_degraded: bool) -> Option<&'static str> {
+    if status == "loading" || edge {
+        Some("房间参照模型正在初始化中，请等待完成后再生成模型")
+    } else if status == "blocked" {
+        Some("房间参照模型初始化未通过，请先执行「重新初始化房间模型」")
+    } else if status == "degraded" && !allow_degraded {
+        Some("房间参照模型存在缺口，请先重新初始化房间模型或勾选确认忽略缺口继续")
+    } else {
+        None
+    }
+}
+
+pub fn room_phase_label(phase: &str) -> String {
+    match phase {
+        "startup-pending" => "等待启动".into(),
+        "spatial-tree" => "空间树".into(),
+        "source-snapshot" => "读取房间数据".into(),
+        "mesh-warm" => "预热网格".into(),
+        "edge-recompute" => "重算房间关系".into(),
+        "" => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// 顶栏和详情里的一行：`就绪 N 间房` / `初始化中 · <阶段>` / `有缺口` / `未通过`。
+pub fn room_headline(status: &str, phase: &str, rooms: u32) -> String {
+    match status {
+        "ready" => format!("就绪 {rooms} 间房"),
+        "loading" => {
+            let p = room_phase_label(phase);
+            if p.is_empty() { "初始化中".into() } else { format!("初始化中 · {p}") }
+        }
+        "degraded" => "有缺口".into(),
+        "blocked" => "未通过".into(),
+        "unsupported" => "不支持".into(),
+        "disabled" => "已关闭".into(),
+        _ => "未知".into(),
+    }
+}
+
+pub fn room_counts(rooms: u32, ready: u32, total: u32) -> String {
+    format!("{rooms} 间房 · {ready}/{total} 块面板")
 }
 
 /// 护栏线（待丙路在 `status -Json` 顶层给 `guard`）。0 = 没配。
@@ -331,6 +392,8 @@ pub enum JobKind {
     /// 换代理自己的 exe。
     #[cfg_attr(not(feature = "remote"), allow(dead_code))]
     UpgradeAgent,
+    /// 重新初始化房间参照模型。
+    RebuildRooms,
 }
 
 impl JobKind {
@@ -348,6 +411,7 @@ impl JobKind {
             JobKind::Upgrade => "升级".into(),
             JobKind::Rollback => "回到上一版".into(),
             JobKind::UpgradeAgent => "升级代理".into(),
+            JobKind::RebuildRooms => "重新初始化房间模型".into(),
         }
     }
 

@@ -792,6 +792,8 @@ async fn setup_state(
         "workspace_dir": workspace.display().to_string(),
         "version": crate::build_info::VERSION,
         "build_id": crate::build_info::BUILD_ID,
+        "spatial_compute_enabled": crate::options::spatial_compute(),
+        "room_gate": super::handlers::room_gate_summary_json(ctx.mode),
     })))
 }
 
@@ -979,12 +981,21 @@ fn spawn_replacement(config_path: &Path) -> anyhow::Result<u32> {
     Ok(child.id())
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct SetupCompleteReq {
+    #[serde(default)]
+    pub allow_degraded_rooms: bool,
+}
+
 async fn setup_complete(
     ConnectInfo(_peer): ConnectInfo<SocketAddr>,
     State(ctx): State<SetupCtx>,
+    body: Option<Json<SetupCompleteReq>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let req = body.map(|b| b.0).unwrap_or_default();
     ensure_completion_ready(ctx.mode, &ctx.config_path)
         .map_err(|error| ApiError::precondition(format!("{error:#}")))?;
+    super::handlers::check_room_init_gate(req.allow_degraded_rooms)?;
     let workspace = ctx.workspace_dir();
     let removed = clear_first_run_marker(&workspace).map_err(|error| {
         ApiError::precondition(format!(
@@ -1219,6 +1230,7 @@ mod tests {
     /// 两种入口都必须由后端兜底拒绝。
     #[tokio::test]
     async fn completion_refuses_setup_mode_and_an_invalid_current_config() {
+        let _lifecycle_scope = crate::fast_model::room_resident::TestLifecycleScope::enter();
         for mode in ["setup", "normal"] {
             let dir = tempfile::tempdir().expect("tempdir");
             let config = dir.path().join("DbOption.toml");
@@ -1238,6 +1250,7 @@ mod tests {
             let result = setup_complete(
                 ConnectInfo("10.30.230.42:41234".parse().unwrap()),
                 State(ctx),
+                None,
             )
             .await;
             assert!(result.is_err(), "mode={mode} 不得完成无效配置");
@@ -1266,6 +1279,7 @@ mod tests {
                 ui_root: dir.path().join("web"),
                 bound_port: Some(9099),
             }),
+            None,
         )
         .await;
         assert!(result.is_ok(), "normal + 有效配置应允许完成：{result:?}");
@@ -1574,6 +1588,23 @@ room_key_word = ["-RM"]
         );
     }
 
+    /// 内嵌向导页必须挂载房间就绪闸卡片、重建按钮、缺口确认复选框及 `/api/v1/rooms/rebuild` 契约。
+    #[test]
+    fn the_embedded_panel_wires_the_room_init_gate_controls_and_endpoints() {
+        for needle in [
+            r#"id="room-gate-card""#,
+            r#"id="btn-rebuild-rooms""#,
+            r#"id="chk-allow-degraded-rooms""#,
+            "/api/v1/rooms/rebuild",
+            "allow_degraded_rooms",
+        ] {
+            assert!(
+                SETUP_PANEL_EMBEDDED.contains(needle),
+                "web/setup.html 缺房间就绪闸接线：{needle}"
+            );
+        }
+    }
+
     /// 向导第②步恢复介质两档选择（ADR-083 修订，2026-10）：external / memory 两个 radio，
     /// 选中档随保存写进 `store_mode`（落规范值），同时展示当前生效档与出处
     /// （环境变量仍能盖文件）。`mem` 不用地址 / `rocksdb` 须通过「测试连接」的联动不变。
@@ -1760,5 +1791,125 @@ room_key_word = ["-RM"]
             mdb_name: Some("ALL".into()),
         });
         assert_eq!(empty["ok"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn setup_complete_and_state_enforce_room_init_gate_and_degraded_ack() {
+        use crate::fast_model::room_resident::{ResidentLifecycle, TestLifecycleScope};
+
+        let scope = TestLifecycleScope::enter();
+        if !crate::options::room_membership() {
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let project_root = dir.path().join("projects");
+        std::fs::create_dir(&project_root).unwrap();
+        let config = dir.path().join("DbOption.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "project_path = {:?}\nv_ip = \"127.0.0.1\"\nv_port = \"8009\"\n",
+                project_root.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        let marker = dir.path().join(FIRST_RUN_MARKER);
+        std::fs::write(&marker, "pending").unwrap();
+        let peer: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        let ctx = SetupCtx {
+            mode: "normal",
+            config_path: config,
+            ui_root: dir.path().join("web"),
+            bound_port: Some(9099),
+        };
+
+        // 1. Loading -> 409 room_init_loading, marker kept
+        scope.set(ResidentLifecycle::Loading {
+            phase: "mesh-warm".into(),
+            started_at: "2026-11-14T00:00:00+08:00".into(),
+        });
+        let state_loading = setup_state(ConnectInfo(peer), State(ctx.clone()))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(state_loading["room_gate"]["status"], json!("loading"));
+        assert_eq!(state_loading["room_gate"]["passed"], json!(false));
+        let err = setup_complete(ConnectInfo(peer), State(ctx.clone()), None)
+            .await
+            .expect_err("loading 必须拒");
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.code, "room_init_loading");
+        assert!(marker.is_file());
+
+        // 2. Blocked -> 409 room_init_blocked even with allow_degraded_rooms=true
+        scope.set(ResidentLifecycle::Blocked {
+            problems: vec!["MDB 找不到 SYS 文件".into()],
+        });
+        let err = setup_complete(
+            ConnectInfo(peer),
+            State(ctx.clone()),
+            Some(Json(SetupCompleteReq {
+                allow_degraded_rooms: true,
+            })),
+        )
+        .await
+        .expect_err("blocked 不得因 allow_degraded_rooms 放行");
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.code, "room_init_blocked");
+        assert!(marker.is_file());
+
+        // 3. Degraded -> 409 room_init_degraded when unconfirmed; accepted when confirmed
+        scope.set(ResidentLifecycle::Degraded {
+            generation: "g-deg".into(),
+            problems: vec!["dbnum=6003 stage=source reason=missing-desi-file".into()],
+        });
+        let state_deg = setup_state(ConnectInfo(peer), State(ctx.clone()))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(state_deg["room_gate"]["status"], json!("degraded"));
+        assert_eq!(state_deg["room_gate"]["degraded"], json!(true));
+        assert_eq!(state_deg["room_gate"]["passed"], json!(false));
+
+        let err = setup_complete(
+            ConnectInfo(peer),
+            State(ctx.clone()),
+            Some(Json(SetupCompleteReq {
+                allow_degraded_rooms: false,
+            })),
+        )
+        .await
+        .expect_err("未确认缺口不得放行 degraded");
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.code, "room_init_degraded");
+        assert!(marker.is_file());
+
+        let ok = setup_complete(
+            ConnectInfo(peer),
+            State(ctx.clone()),
+            Some(Json(SetupCompleteReq {
+                allow_degraded_rooms: true,
+            })),
+        )
+        .await
+        .expect("显式确认缺口后允许完成");
+        assert_eq!(ok.0["first_run_pending"], json!(false));
+        assert!(!marker.exists());
+
+        // 4. Ready -> passes directly without confirmation
+        std::fs::write(&marker, "pending").unwrap();
+        scope.set(ResidentLifecycle::Ready {
+            generation: "g-ready".into(),
+            completed_at: "2026-11-14T00:01:00+08:00".into(),
+        });
+        let state_ready = setup_state(ConnectInfo(peer), State(ctx.clone()))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(state_ready["room_gate"]["status"], json!("ready"));
+        assert_eq!(state_ready["room_gate"]["passed"], json!(true));
+        assert!(setup_complete(ConnectInfo(peer), State(ctx), None).await.is_ok());
+        assert!(!marker.exists());
     }
 }

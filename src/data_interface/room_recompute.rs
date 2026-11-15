@@ -1735,6 +1735,7 @@ async fn recompute_dbnum_room_edges_now_inner(dbnum: u32) -> bool {
     use crate::fast_model::model_db_adapter::{
         PersistTarget, RootScope, recompute_dbnum_room_edges,
     };
+    let parked_before = crate::data_interface::room_reverse::pending(dbnum);
     let rooms = match crate::fast_model::model_db_adapter::frozen_room_calculator() {
         Ok(Some(rooms)) => rooms,
         Ok(None) => {
@@ -1844,6 +1845,16 @@ async fn recompute_dbnum_room_edges_now_inner(dbnum: u32) -> bool {
                     // 2026-10-15）。
                     crate::fast_model::model_memory_store::ModelMemoryStore::global()
                         .note_room_generation_stamped(dbnum, Some(rooms.resident_generation()));
+                    let (cleared, _) = crate::data_interface::room_reverse::clear_covered_by_stamp(
+                        dbnum,
+                        &parked_before,
+                        rooms.resident_generation(),
+                    );
+                    if cleared > 0 {
+                        println!(
+                            "dbnum={dbnum} 整库房间重算盖章后清理已被覆盖的停放记录 {cleared} 段"
+                        );
+                    }
                     true
                 }
                 Err(error) => {
@@ -2097,6 +2108,24 @@ async fn sweep_candidates_with<F, Fut>(
     project: &str,
     owed: Option<Vec<(u32, String)>>,
     limit: usize,
+    recompute: F,
+) -> SweepOutcome
+where
+    F: FnMut(u32) -> Fut,
+    Fut: std::future::Future<Output = LibraryRoomRecomputeOutcome>,
+{
+    sweep_candidates_prioritized(state, registry, project, owed, limit, |_| false, recompute).await
+}
+
+/// 同 [`sweep_candidates_with`]，另按 `has_parked` 把 `room_reverse` 已有跨库停放命中的库提到本拍最前
+/// （组内仍保持轮转顺序）；本拍用满名额后若还有未冷却的候选，`continue_immediately` 置真，免等整拍间隔。
+async fn sweep_candidates_prioritized<F, Fut>(
+    state: &std::sync::Mutex<DebtSweepState>,
+    registry: &crate::data_interface::task_registry::TaskRegistry,
+    project: &str,
+    owed: Option<Vec<(u32, String)>>,
+    limit: usize,
+    has_parked: impl Fn(u32) -> bool,
     mut recompute: F,
 ) -> SweepOutcome
 where
@@ -2137,15 +2166,20 @@ where
         }
         (tick_seq, ordered, cooling)
     };
+    let (mut ordered, rest): (Vec<u32>, Vec<u32>) =
+        ordered.into_iter().partition(|&dbnum| has_parked(dbnum));
+    ordered.extend(rest);
 
     let mut swept = Vec::new();
     let mut attempted = 0usize;
     let mut last_attempted_dbnum = None;
+    let mut processed = 0usize;
 
-    for dbnum in ordered {
+    for &dbnum in &ordered {
         if attempted >= limit {
             break;
         }
+        processed += 1;
         if let Some(&(failures, remaining_ticks)) = cooling.get(&dbnum) {
             swept.push(serde_json::json!({
                 "dbnum": dbnum,
@@ -2195,21 +2229,44 @@ where
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .last_cursor_dbnum = Some(cursor);
     }
+    let continue_immediately = attempted > 0
+        && ordered[processed..]
+            .iter()
+            .any(|dbnum| !cooling.contains_key(dbnum));
 
     SweepOutcome {
         skipped_reason: None,
         swept,
+        continue_immediately,
     }
+}
+
+fn sweep_guard_skip_reason(paused: bool, edge_recompute_in_flight: bool) -> Option<&'static str> {
+    if paused {
+        return Some("队列处于暂停状态");
+    }
+    if edge_recompute_in_flight {
+        return Some("整库房间重建在飞");
+    }
+    None
 }
 
 /// 一个 tick 做的事：取欠账名单 → 逐个库补 → 记下这一 tick 的结果。
 ///
 /// 门（与既有各条同源，不新造判据）：
+/// * 队列暂停或整库重建 `edge_recompute_in_flight` 时让位跳过；
 /// * `collect_alignment_debt()` 回 `None` = 这一面不作数（开关关着 / 非落盘 / 常驻参照没装上），直接跳过；
 /// * 单库的 `try_lock_dbnum_task` 拿不到 = 那个库有任务在飞，跳过它且不占每拍名额。
 ///
 /// 单库失败不中断整轮：记进 `note_recompute_attempt`，按指数退避 + 轮转推进，连续同因失败不刷任务表。
+/// 有跨库停放命中的库排在本拍最前。
 async fn sweep_once() -> SweepOutcome {
+    if let Some(reason) = sweep_guard_skip_reason(
+        crate::data_interface::batch_scheduler::BatchScheduler::global().is_paused(),
+        crate::fast_model::room_resident::progress().edge_recompute_in_flight,
+    ) {
+        return SweepOutcome::skipped(reason);
+    }
     let owed = collect_alignment_debt().await.map(|snapshot| {
         snapshot
             .owed_in_scope
@@ -2219,12 +2276,13 @@ async fn sweep_once() -> SweepOutcome {
     });
     let limit = debt_sweep_dbnums_per_tick();
     let project = aios_core::get_db_option().project_name.clone();
-    sweep_candidates_with(
+    sweep_candidates_prioritized(
         &DEBT_SWEEP_STATE,
         crate::data_interface::task_registry::TaskRegistry::global(),
         &project,
         owed,
         limit,
+        |dbnum| !crate::data_interface::room_reverse::pending(dbnum).is_empty(),
         recompute_dbnum_room_edges_untracked,
     )
     .await
@@ -2236,6 +2294,7 @@ async fn sweep_once() -> SweepOutcome {
 struct SweepOutcome {
     skipped_reason: Option<&'static str>,
     swept: Vec<serde_json::Value>,
+    continue_immediately: bool,
 }
 
 impl SweepOutcome {
@@ -2243,6 +2302,7 @@ impl SweepOutcome {
         Self {
             skipped_reason: Some(reason),
             swept: Vec::new(),
+            continue_immediately: false,
         }
     }
 }
@@ -2287,11 +2347,12 @@ impl Drop for DebtSweepFlightGuard<'_> {
 }
 
 /// 执行一拍并把结果或 panic 留痕写进 `book`（接住 unwind，单拍炸掉不带走整个清扫循环）。
+/// 返回这一拍是否要求立即续扫（panic 时为 `false`，回到正常节拍）。
 async fn run_sweep_tick_in(
     book: &std::sync::Mutex<serde_json::Value>,
     state: &std::sync::Mutex<DebtSweepState>,
     work: impl std::future::Future<Output = SweepOutcome>,
-) {
+) -> bool {
     use futures::FutureExt as _;
     let outcome = {
         let _flight = DebtSweepFlightGuard::enter(book);
@@ -2315,6 +2376,7 @@ async fn run_sweep_tick_in(
                 Some(reason) => serde_json::json!(reason),
                 None => serde_json::Value::Null,
             };
+            outcome.continue_immediately
         }
         Err(payload) => {
             let message = payload
@@ -2330,9 +2392,13 @@ async fn run_sweep_tick_in(
                 "at": now,
                 "message": message,
             });
+            false
         }
     }
 }
+
+static DEBT_SWEEP_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
 
 /// `/health.room_build.debt_sweep` 那一格。
 pub(crate) fn debt_sweep_health() -> serde_json::Value {
@@ -2348,15 +2414,37 @@ pub(crate) fn debt_sweep_health() -> serde_json::Value {
     book
 }
 
+/// 模型任务结束或常驻换代后立即唤醒跨库欠账清扫器，免等 60s 周期轮询。
+pub(crate) fn trigger_immediate_debt_sweep() {
+    if !crate::options::room_membership()
+        || !crate::options::store_mode().is_durable()
+        || crate::fast_model::room_resident::current_for_calculation().is_err()
+    {
+        return;
+    }
+    if tokio::runtime::Handle::try_current().is_ok() {
+        ensure_debt_sweep_started();
+    }
+    DEBT_SWEEP_NOTIFY.notify_one();
+}
+
 /// 起清扫器（只起一次）。形状照 `native_runtime` 的 `OnceLock` 那套。
 pub(crate) fn ensure_debt_sweep_started() {
     static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     STARTED.get_or_init(|| {
         tokio::spawn(async {
-            let interval = debt_sweep_interval();
+            let mut immediate_followup = false;
             loop {
-                tokio::time::sleep(interval).await;
-                run_sweep_tick_in(&LAST_SWEEP, &DEBT_SWEEP_STATE, sweep_once()).await;
+                if immediate_followup {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                } else {
+                    tokio::select! {
+                        _ = tokio::time::sleep(debt_sweep_interval()) => {}
+                        _ = DEBT_SWEEP_NOTIFY.notified() => {}
+                    }
+                }
+                immediate_followup =
+                    run_sweep_tick_in(&LAST_SWEEP, &DEBT_SWEEP_STATE, sweep_once()).await;
             }
         });
     });
@@ -2796,6 +2884,79 @@ mod tests {
             .find("recompute_dbnum_room_edges(")
             .expect("targeted write");
         assert!(lock_pos < write_pos);
+    }
+
+    #[test]
+    fn debt_sweep_guards_skip_when_paused_or_edge_recompute_in_flight() {
+        assert_eq!(sweep_guard_skip_reason(false, false), None);
+        assert_eq!(sweep_guard_skip_reason(true, false), Some("队列处于暂停状态"));
+        assert_eq!(
+            sweep_guard_skip_reason(false, true),
+            Some("整库房间重建在飞")
+        );
+        assert_eq!(
+            sweep_guard_skip_reason(true, true),
+            Some("队列处于暂停状态")
+        );
+        // 在未装常驻模型的纯单测进程内调用不会污染 LAST_SWEEP。
+        trigger_immediate_debt_sweep();
+        assert_eq!(debt_sweep_health()["skipped"], serde_json::json!("还没跑过"));
+    }
+
+    #[tokio::test]
+    async fn debt_sweep_prioritizes_parked_hits_and_continues_while_candidates_remain() {
+        use crate::data_interface::task_registry::TaskRegistry;
+
+        let registry = TaskRegistry::default();
+        let owed: Vec<(u32, String)> = [8890, 8891, 8892, 8893]
+            .into_iter()
+            .map(|dbnum| (dbnum, "欠一次整库重算".to_string()))
+            .collect();
+
+        // 8893 有跨库停放命中：排到本拍最前；名额用满后还有未冷却候选 → 立即续扫。
+        let state = std::sync::Mutex::new(DebtSweepState::default());
+        let tick = sweep_candidates_prioritized(
+            &state,
+            &registry,
+            "P",
+            Some(owed.clone()),
+            2,
+            |dbnum| dbnum == 8893,
+            |dbnum| async move {
+                LibraryRoomRecomputeOutcome {
+                    stamped: false,
+                    detail: format!("dbnum={dbnum} 根清单取不出"),
+                }
+            },
+        )
+        .await;
+        let attempted: Vec<u32> = tick
+            .swept
+            .iter()
+            .filter(|item| item["scope"] == "whole_library")
+            .map(|item| item["dbnum"].as_u64().unwrap() as u32)
+            .collect();
+        assert_eq!(attempted, vec![8893, 8890]);
+        assert!(tick.continue_immediately);
+
+        // 名单一拍扫完：没有剩余候选，不立即空转。
+        let state = std::sync::Mutex::new(DebtSweepState::default());
+        let tick = sweep_candidates_prioritized(
+            &state,
+            &registry,
+            "P",
+            Some(owed[..2].to_vec()),
+            2,
+            |_| false,
+            |_dbnum| async {
+                LibraryRoomRecomputeOutcome {
+                    stamped: true,
+                    detail: "整库重算完成并盖章".to_string(),
+                }
+            },
+        )
+        .await;
+        assert!(!tick.continue_immediately);
     }
 
     fn entry(noun: &str, kind: ChangeKind, id: u32) -> LedgerEntry {

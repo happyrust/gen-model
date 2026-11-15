@@ -8,7 +8,13 @@
 # 函数只假到 svc_upgrade.rs 那两段脚本用得着的程度；那边多用了函数，这里跟着补。
 # 要看「新版本起不来 → 自动换回」：在 <根>\run\fake-stack\fail-ready.txt 里写服务名（一行一个），等就绪那步回退出码 4。
 # 代理用 Windows PowerShell 5.1 跑它：文件存成带 BOM 的 UTF-8，输出只用 ASCII。
-param([Parameter(Position = 0)][string]$Command = 'help', [string]$Config = '', [switch]$NoInit)
+param(
+    [Parameter(Position = 0)][string]$Command = 'help',
+    [string]$Config = '',
+    [switch]$NoInit,
+    [switch]$AllowDegradedRooms,
+    [Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest
+)
 
 $FakeServices = @('database', 'backend', 'rs_server', 'frontend')
 
@@ -87,6 +93,16 @@ function Invoke-StackHttp($Method, $Url, $Body, $TimeoutSec) { [pscustomobject]@
 function Update-PlantUiWebConfig($Cfg) { }
 
 if ($Command -eq '__lib') { return }
+
+if ($Command -eq 'init') {
+    Write-Output 'fake stack: init'
+    if ($AllowDegradedRooms) { Write-Output 'fake stack: AllowDegradedRooms' }
+    exit 0
+}
+if ($Command -eq 'rooms-rebuild') {
+    Write-Output 'fake stack: rooms-rebuild'
+    exit 0
+}
 
 $cfg = Get-StackConfig $(if ($Config) { $Config } else { Join-Path $PSScriptRoot 'stack.toml' })
 Write-Output "fake stack: $Command"

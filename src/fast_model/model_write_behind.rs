@@ -525,6 +525,28 @@ pub(crate) async fn await_roots_durable(
     await_roots_durable_with_progress(dbnum, roots, budget, |_, _| {}).await
 }
 
+/// 按库分组等待按需生成的根（连同其 `room_relate` 边）在持久层落定，供 `POST /api/v1/model/generate`
+/// 在返回 200 前完成房间边落库。预算超时不放弃根，后台 worker 继续按原有节奏重试。
+pub(crate) async fn flush_roots(
+    roots: &[RefNo],
+    budget: FlushBudget,
+) -> BTreeMap<u32, RootsFlushOutcome> {
+    let mut outcomes = BTreeMap::new();
+    if !crate::options::store_mode().is_durable() || roots.is_empty() {
+        return outcomes;
+    }
+    let mut by_dbnum: BTreeMap<u32, Vec<RefNo>> = BTreeMap::new();
+    for root in roots {
+        if root.dbno() != 0 {
+            by_dbnum.entry(root.dbno()).or_default().push(*root);
+        }
+    }
+    for (dbnum, group) in by_dbnum {
+        outcomes.insert(dbnum, await_roots_durable(dbnum, &group, budget).await);
+    }
+    outcomes
+}
+
 /// 同 [`await_roots_durable`]，每次醒来多喊一声 `on_progress(已 ACK, 共几根)`——给任务登记表
 /// 打「刷盘 n / N」用（增量路计划 D6）。喊的是判决那一刻的数，不是承诺。
 pub(crate) async fn await_roots_durable_with_progress(

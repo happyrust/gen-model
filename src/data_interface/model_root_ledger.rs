@@ -23,6 +23,7 @@
 //! 全部同步、无锁等待之外的 I/O，一把 `RwLock` 够用——每根一条小记录，AMS 全量 12 万根量级。
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -129,6 +130,13 @@ struct Ledger {
 }
 
 static LEDGER: LazyLock<RwLock<Ledger>> = LazyLock::new(|| RwLock::new(Ledger::default()));
+static FORGET_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// 删根 / 清库 / 回退时递增的世代号：供只读缓存（如 `DURABLE_COUNTS`）感知删除与清库，
+/// 避免库水位未降或同为 0 时错命中删除前的行数缓存。
+pub(crate) fn forget_epoch() -> u64 {
+    FORGET_EPOCH.load(Ordering::Acquire)
+}
 
 fn read() -> std::sync::RwLockReadGuard<'static, Ledger> {
     LEDGER
@@ -309,6 +317,7 @@ pub fn record_failed_str(
 
 /// 这一根不再是根 / 已被删掉：从账本里摘掉。
 pub fn forget_root(dbnum: u32, root: RefnoEnum) {
+    FORGET_EPOCH.fetch_add(1, Ordering::AcqRel);
     let mut ledger = write();
     if let Some(roots) = ledger.roots.get_mut(&dbnum) {
         roots.remove(&root);
@@ -326,6 +335,7 @@ pub(crate) fn restore(dbnum: u32, root: RefnoEnum, entry: RootEntry) {
 
 /// 整库清空 / 回退 / 重初始化：这个库的账本整页作废。
 pub fn forget_dbnum(dbnum: u32) {
+    FORGET_EPOCH.fetch_add(1, Ordering::AcqRel);
     write().roots.remove(&dbnum);
 }
 

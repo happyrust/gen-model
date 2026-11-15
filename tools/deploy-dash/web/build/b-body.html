@@ -177,6 +177,26 @@
       </div>
     </section>
 
+    <section class="panel-card" id="room-card" aria-label="房间模型">
+      <div class="card-head">
+        <div class="card-head-left">
+          <h2 class="card-title">房间模型</h2>
+          <span id="room-counts" class="card-note"></span>
+        </div>
+        <div class="card-tools">
+          <button class="btn-sm" id="btn-room-rebuild" onclick="confirmRebuildRooms()" aria-disabled="true">重新初始化房间模型…</button>
+        </div>
+      </div>
+      <div class="room-body">
+        <span class="st-pill off" id="room-badge">未知</span>
+        <div class="room-meta">
+          <div class="room-line" id="room-line">还没有房间模型状态</div>
+          <div class="room-sub" id="room-phase"></div>
+          <div class="room-err" id="room-error"></div>
+        </div>
+      </div>
+    </section>
+
     <section class="panel-card log-card" id="log-card" aria-label="日志">
       <div class="card-head">
         <div class="log-left">
@@ -224,6 +244,12 @@
         <button class="primary" id="btn-dbnums-run" onclick="triggerDbnums()" aria-disabled="true" data-tip="先勾选至少一个库">生成所选库的模型…</button>
       </div>
     </div>
+    <div class="room-gate hidden" id="dbnum-room-gate">
+      <div id="dbnum-room-gate-text"></div>
+      <label class="room-allow hidden" id="room-allow-wrap"><input type="checkbox" id="room-allow-degraded" onchange="syncDbnumSel()">已知悉房间模型缺口，允许继续生成模型</label>
+      <button class="btn-sm" id="btn-dbnum-rebuild" onclick="confirmRebuildRooms()">重新初始化房间模型…</button>
+    </div>
+    <p class="card-note" id="dbnum-room-note">生成模型时会自动计算房间关系。</p>
     <div class="table-scroll tall">
       <table class="data-table">
         <thead><tr>
