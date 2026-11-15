@@ -1468,7 +1468,9 @@ mod tests {
         );
 
         let watch_dirs = vec![ams_dir.clone(), acp_dir.clone()];
-        let facts = super::collect_dir_sweep_facts(&watch_dirs, "test").await;
+        let facts = super::collect_dir_sweep_facts(&watch_dirs, "test")
+            .await
+            .expect("目录枚举应当成功");
         assert_eq!(facts.len(), 2);
         // Copy filename filtered out -> only 5 candidates in ams_dir, sorted descending by size.
         assert_eq!(facts[0].candidates.len(), 5);
@@ -1935,6 +1937,189 @@ mod tests {
         );
     }
 
+    /// GitHub #167：文件事件快道只核对本轮变了的那几份文件，它的 blockers / shadowed
+    /// 是**局部清单**。并进活动 epoch 之后，上一轮整面重扫给别的库记的阻断与遮蔽必须
+    /// 原样留着，epoch 也不许换（换 epoch 会让运行中任务的 `job.epoch_id` 对不上，
+    /// 它的 `mark_failed` 从此被静默忽略）。
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn the_fast_path_merges_into_the_active_epoch_instead_of_replacing_its_manifest() {
+        use crate::data_interface::dbnum_state::DbnumState;
+        use crate::data_interface::initialization_phase::{
+            DataPhase, InitializationCoordinator, PhaseBlocker,
+        };
+
+        struct WatchScopeClearGuard;
+        impl Drop for WatchScopeClearGuard {
+            fn drop(&mut self) {
+                watch_scope::clear_for_tests();
+            }
+        }
+
+        let _lease = watch_scope::test_guard();
+        let _clear = WatchScopeClearGuard;
+        watch_scope::set_dbnums_for_tests(vec![7998], watch_scope::Origin::Config);
+
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("increment")
+            .use_db("fast_path_merge_epoch")
+            .await
+            .unwrap();
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ams_dir = tmp.path().join("AvevaMarineSample").join("ams000");
+        std::fs::create_dir_all(&ams_dir).unwrap();
+        let desi_path = write_synthetic_sweep_db(&ams_dir, "ams7998_0001", 7998, "DESI", 2, 256);
+        let desi_size = std::fs::metadata(&desi_path).unwrap().len();
+        db.query(format!(
+            "CREATE dbnum_watermark:7998 SET dbnum = 7998, owner_project = 'AvevaMarineSample', \
+             db_type = 'DESI', file_name = 'ams7998_0001', file_path = '{}', file_size = {desi_size}, \
+             file_latest_sesno = 1, applied_sesno = 1, initialized = true, \
+             confirmed_empty_baseline_sesno = 1, state_revision = 1;",
+            crate::data_interface::dbnum_state::escape_surql_str(&desi_path.display().to_string()),
+        ))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+
+        crate::data_interface::project_paths::record_watch_dir_owners(
+            &crate::data_interface::project_paths::WatchDirPlan {
+                projects: vec![crate::data_interface::project_paths::ProjectWatchDirs {
+                    project: "AvevaMarineSample".into(),
+                    root: Some(tmp.path().join("AvevaMarineSample")),
+                    db_dirs: vec![ams_dir.clone()],
+                    problem: None,
+                }],
+            },
+        );
+
+        // 活动 epoch 里已经有整面重扫装好的清单：别的库一条阻断、一条遮蔽。
+        let coordinator = InitializationCoordinator::global();
+        let epoch = coordinator.begin_discovery();
+        coordinator.install_manifest(
+            epoch,
+            [DataPhase::Design],
+            false,
+            [PhaseBlocker::new(DataPhase::Design, "dbnum=8000 同号多文件")
+                .with_dbnum(8000)
+                .with_project("AvevaMarineSample")],
+        );
+        coordinator.set_shadowed(
+            epoch,
+            vec!["CATA:7001:AvevaCatalogue:C:/x/acp7001_0001".to_string()],
+        );
+
+        let mut mgr = super::offline_manager_for_tests();
+        mgr.db_option.project_name = "AvevaMarineSample".to_string();
+        let scope = UpdateScope::for_tests("/ALL", &[7998]);
+        let verdicts = super::CachedExtractVerdicts::default();
+        let verdict = mgr
+            .sweep_changed_files_on(
+                &db,
+                &scope,
+                &verdicts,
+                "test-fast-path-merge",
+                1,
+                vec![super::FetchedChangedFile {
+                    path: desi_path.clone(),
+                    file_size: desi_size,
+                    modified_ms: None,
+                    info: super::try_parse_db_basic_info(&desi_path),
+                    sesno: Some(Ok(2)),
+                }],
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(verdict, super::DirtySweepVerdict::Done));
+
+        let snapshot = coordinator.snapshot();
+        assert_eq!(
+            snapshot.epoch_id, epoch,
+            "快道不许换 epoch：换掉之后运行中任务的 job.epoch_id 对不上，它的 mark_failed 会被静默忽略"
+        );
+        assert!(
+            snapshot
+                .blockers
+                .contains(&"design: dbnum=8000 同号多文件".to_string()),
+            "别的库的阻断被快道的局部清单顶掉了: {:?}",
+            snapshot.blockers
+        );
+        assert!(
+            snapshot
+                .shadowed
+                .contains(&"CATA:7001:AvevaCatalogue:C:/x/acp7001_0001".to_string()),
+            "别的库的遮蔽被快道的局部清单顶掉了: {:?}",
+            snapshot.shadowed
+        );
+        // 本轮发现的那条行照常入队，并记进活动 epoch 的账。
+        assert!(
+            DbnumState::read_on(&db, 7998)
+                .await
+                .unwrap()
+                .is_some(),
+            "7998 的登记行必须还在"
+        );
+    }
+
+    /// 枚举线程异常退出时，重扫不许把「空候选」当成「这些目录里没有库」：那会装一份
+    /// 空清单、宣告 `data_ready`，把整片库的阻断一起抹掉。这条钉源码——真正让
+    /// `spawn_blocking` panic 需要往 blocking 池里塞一个必 panic 的闭包，代价远大于
+    /// 它证明的东西。
+    #[test]
+    fn a_failed_directory_enumeration_never_installs_an_empty_manifest() {
+        let source = include_str!("increment_manager.rs");
+        let sweep = source
+            .split_once(concat!("async fn ", "sweep_dirs("))
+            .expect("sweep_dirs 未找到")
+            .1
+            .split_once(concat!("async fn ", "sweep_changed_files("))
+            .expect("sweep_dirs 之后应当是 sweep_changed_files")
+            .0;
+        let failure = sweep
+            .find("目录枚举失败，本轮不装清单")
+            .expect("枚举失败必须有单独的处理分支，不能与正常路共用装清单");
+        let bail = sweep[failure..]
+            .find("return Ok(());")
+            .expect("枚举失败要早退");
+        // 正常路的装清单在 `enqueue_discovered` 里，sweep_dirs 这一层能钉的是
+        // 「失败分支必须在入队调用之前早退」——早退之后就走不到装清单那一步。
+        let enqueue = sweep
+            .find("self.enqueue_discovered(")
+            .expect("正常路仍要入队");
+        assert!(
+            failure < enqueue && failure + bail < enqueue,
+            "枚举失败的分支必须在入队（及其后的装清单）之前 return: {sweep}"
+        );
+        assert!(
+            !sweep[failure..failure + bail].contains("begin_discovery()"),
+            "枚举失败不许开新 epoch，否则运行中任务的行全部失效: {}",
+            &sweep[failure..failure + bail]
+        );
+        assert!(
+            sweep[failure..failure + bail].contains("merge_blockers("),
+            "枚举失败要往活动 epoch 追加一条阻断，而不是静默跳过: {}",
+            &sweep[failure..failure + bail]
+        );
+        // 错误不许在 `collect_dir_sweep_facts` 里被吞成空 Vec。
+        let collect = source
+            .split_once(concat!("async fn ", "collect_dir_sweep_facts("))
+            .expect("collect_dir_sweep_facts 未找到")
+            .1
+            .split_once("    // 并发读头 + 单次 metadata")
+            .expect("收集函数边界")
+            .0;
+        assert!(
+            collect.contains("anyhow::bail!("),
+            "线程异常必须上浮成 Err，不能 return Vec::new(): {collect}"
+        );
+        assert!(
+            !collect.contains("本轮按空候选降级"),
+            "空候选冒充完整结论正是这个缺陷: {collect}"
+        );
+    }
+
     #[test]
     fn prefetch_changed_file_reuses_stamp_cached_basic_info_without_reopening_unchanged_files() {
         use std::cell::Cell;
@@ -2012,7 +2197,9 @@ mod tests {
         super::record_candidate_basic_info(&desi_path, meta.len(), meta.modified().ok(), Some(&stale));
 
         // Authoritative full-sweep fact collection must ignore the stale cache and parse DESI:7998 from disk.
-        let facts = super::collect_dir_sweep_facts(std::slice::from_ref(&ams_dir), "test").await;
+        let facts = super::collect_dir_sweep_facts(std::slice::from_ref(&ams_dir), "test")
+            .await
+            .expect("目录枚举应当成功");
         assert_eq!(facts.len(), 1);
         assert_eq!(
             facts[0].candidates[0]
@@ -3869,6 +4056,10 @@ mod tests {
         );
 
         // 正常路：复判 → 装清单 → 入队，命中的 blocker 才进得了清单。
+        //
+        // 2026-11-15（GitHub #167）：装清单这一句不再是无条件的——快道路径改为并入
+        // 活动 epoch（`merge_blockers` / `adopt_rows`），整面重扫才整份替换。两条路都
+        // 必须在入队之前把本轮阻断记进协调器，否则命中的 park blocker 无处可去。
         let install = body
             .find("coordinator.install_manifest(epoch_id, phases, hold, phase_blockers);")
             .expect("装清单");
@@ -5734,7 +5925,14 @@ where
 /// 在 blocking 池里做；逐文件读头与一次 `metadata()` 用 join_all 并发（排序在内存中
 /// 按文件大小降序，大文件优先，不在 `WalkDir::sort_by` 期间重复调 `metadata()`）。
 /// 远程共享盘上这一步是整轮 sweep 最贵的部分，并发度由 `remote_io_permits` 封顶。
-async fn collect_dir_sweep_facts(watch_dirs: &[PathBuf], origin: &str) -> Vec<DirSweepFacts> {
+///
+/// 线程异常退出时**上浮错误**，不再降级成空候选：空候选与「这些目录里确实一个库都
+/// 没有」长得一模一样，重扫会据此装一份空清单、宣告 `data_ready`，把整片库的阻断
+/// 一起抹掉（GitHub #167 同一族）。调用方各自决定降级方式。
+async fn collect_dir_sweep_facts(
+    watch_dirs: &[PathBuf],
+    origin: &str,
+) -> anyhow::Result<Vec<DirSweepFacts>> {
     let dirs = watch_dirs.to_vec();
     let origin_owned = origin.to_string();
     let mut facts = match tokio::task::spawn_blocking(move || {
@@ -5789,8 +5987,7 @@ async fn collect_dir_sweep_facts(watch_dirs: &[PathBuf], origin: &str) -> Vec<Di
     {
         Ok(facts) => facts,
         Err(error) => {
-            println!("[{origin}] 目录枚举线程异常退出，本轮按空候选降级: {error}");
-            return Vec::new();
+            anyhow::bail!("目录枚举线程异常退出（{origin}）: {error}");
         }
     };
     // 并发读头 + 单次 metadata：每个文件一个 remote_io future（permit 排队 + blocking 执行），
@@ -5833,7 +6030,7 @@ async fn collect_dir_sweep_facts(watch_dirs: &[PathBuf], origin: &str) -> Vec<Di
         // 大文件优先，与原遍历序一致，且在内存中排序、零额外 stat。
         dir.candidates.sort_by(|a, b| b.file_size.cmp(&a.file_size));
     }
-    facts
+    Ok(facts)
 }
 
 /// 预取的最新会话号表：键是文件路径，值是 `latest_sesno` 结果（错误串化，
@@ -6303,28 +6500,32 @@ impl AiosDBManager {
 
     /// Build the DICT/CATA ownership manifest and collect directory candidate facts
     /// in a single concurrent SMB pass before any observation write.
+    ///
+    /// 目录枚举线程异常退出时上浮错误，不降级成空清单：空清单会被下游当成
+    /// 「这些目录里一个库都没有」装进去（GitHub #167 同一族）。每个调用方各自
+    /// 决定降级口径——重扫记 blocker 且不装清单、事件探针按空候选跳过。
     async fn catalogue_manifest_for_dirs(
         &self,
         watch_dirs: &[PathBuf],
-    ) -> (
+    ) -> anyhow::Result<(
         HashSet<PathBuf>,
         Vec<crate::data_interface::initialization_phase::PhaseBlocker>,
         Vec<String>,
         Vec<(String, u32, PathBuf)>,
         Vec<(String, u32, String, PathBuf)>,
         Vec<DirSweepFacts>,
-    ) {
-        let dir_facts = collect_dir_sweep_facts(watch_dirs, "sweep").await;
+    )> {
+        let dir_facts = collect_dir_sweep_facts(watch_dirs, "sweep").await?;
         let (selected, blockers, shadowed, cata_dependencies, dependency_identities) =
             catalogue_manifest_from_facts(&self.db_option, &dir_facts);
-        (
+        Ok((
             selected,
             blockers,
             shadowed,
             cata_dependencies,
             dependency_identities,
             dir_facts,
-        )
+        ))
     }
 
     /// Prepare the Catalogue dependency inputs for a direct dbnum initializer.
@@ -6338,8 +6539,10 @@ impl AiosDBManager {
         &self,
     ) -> anyhow::Result<()> {
         let watch_dirs = self.watch_dirs();
-        let (_, blockers, _, cata_dependencies, dependency_identities, dir_facts) =
-            self.catalogue_manifest_for_dirs(&watch_dirs).await;
+        let (_, blockers, _, cata_dependencies, dependency_identities, dir_facts) = self
+            .catalogue_manifest_for_dirs(&watch_dirs)
+            .await
+            .map_err(|error| anyhow::anyhow!("初始化依赖清单目录枚举失败: {error:#}"))?;
         if !blockers.is_empty() {
             let reasons = blockers
                 .iter()
@@ -6659,6 +6862,10 @@ impl AiosDBManager {
         }
         // 单次并发扫盘（WalkDir + remote_io 读头 + 单次 metadata）：CATA/DICT 清单、
         // 抽取家族裁决与主循环共享同一份 `dir_facts`，不再连扫三遍盘。
+        //
+        // 枚举失败时**不装清单、不换 epoch**：装一份空清单等于宣称「这些目录里一个库
+        // 都没有」，`data_ready` 假绿、别的库的阻断一起被抹掉（GitHub #167 同一族）。
+        // 保留上一轮的清单与阻断，只往活动 epoch 追加一条 Meta 阻断说明这一轮没扫成。
         let (
             selected_catalogue_paths,
             mut phase_blockers,
@@ -6666,7 +6873,32 @@ impl AiosDBManager {
             cata_dependencies,
             dependency_identities,
             dir_facts,
-        ) = self.catalogue_manifest_for_dirs(&watch_dirs).await;
+        ) = match self.catalogue_manifest_for_dirs(&watch_dirs).await {
+            Ok(facts) => facts,
+            Err(error) => {
+                let msg = format!(
+                    "[{origin}] 目录枚举失败，本轮不装清单、不改 epoch（沿用上一轮清单）: {error:#}"
+                );
+                log::error!("{msg}");
+                eprintln!("{msg}");
+                sweep_log::note(msg);
+                let coordinator =
+                    crate::data_interface::initialization_phase::InitializationCoordinator::global();
+                let active_epoch = coordinator.snapshot().epoch_id;
+                let added = coordinator.merge_blockers(
+                    active_epoch,
+                    [crate::data_interface::initialization_phase::PhaseBlocker::new(
+                        crate::data_interface::initialization_phase::DataPhase::Meta,
+                        format!("监控目录枚举失败，本轮清单未刷新: {error:#}"),
+                    )],
+                );
+                sweep_log::note(format!(
+                    "[{origin}] 已把本轮枚举失败记进活动 epoch={active_epoch} 的清单（新增 {added} 条）"
+                ));
+                sweep_log::finish(origin, time.elapsed());
+                return Ok(());
+            }
+        };
 
         let mut params: IndexMap<PathBuf, crate::data_interface::batch_scheduler::DiscoveredBatch> =
             IndexMap::new();
@@ -6681,8 +6913,14 @@ impl AiosDBManager {
             crate::data_interface::initialization_phase::DataPhase,
         > = HashMap::new();
         let block_file_identity_conflicts = crate::options::block_file_identity_conflicts();
+        // 抽取家族判决：整面重扫直接算；子集补扫若还有目录没扫到，补一次枚举再算。
+        //
+        // 补枚举失败时**不刷新**缓存判决、沿用上一轮那一份：把这一轮的局部事实当成
+        // 全集，补扫目录里的同号副本与父/别名就会漏判（GitHub #167 同一族——局部
+        // 结果被当成完整结论）。连缓存都没有时退回这一份局部事实，并说清它是局部。
+        let partial_families = || collapse_extract_families_from_facts(&self.db_option, &dir_facts);
         let extract_families = if surface == SweepSurface::Full {
-            collapse_extract_families_from_facts(&self.db_option, &dir_facts)
+            Some(partial_families())
         } else {
             use crate::data_interface::project_paths::path_identity;
             let seen_dirs: HashSet<String> = dir_facts
@@ -6695,29 +6933,60 @@ impl AiosDBManager {
                 .filter(|dir| !seen_dirs.contains(&path_identity(dir)))
                 .collect();
             if missing_dirs.is_empty() {
-                collapse_extract_families_from_facts(&self.db_option, &dir_facts)
+                Some(partial_families())
             } else {
-                let extra_facts = collect_dir_sweep_facts(&missing_dirs, origin).await;
-                collapse_extract_families_from_facts(
-                    &self.db_option,
-                    dir_facts.iter().chain(extra_facts.iter()),
-                )
+                match collect_dir_sweep_facts(&missing_dirs, origin).await {
+                    Ok(extra_facts) => Some(collapse_extract_families_from_facts(
+                        &self.db_option,
+                        dir_facts.iter().chain(extra_facts.iter()),
+                    )),
+                    Err(error) => {
+                        let msg = format!(
+                            "[{origin}] 补扫目录枚举失败，沿用上一轮抽取家族判决、不刷新缓存: {error:#}"
+                        );
+                        log::warn!("{msg}");
+                        eprintln!("{msg}");
+                        sweep_log::note(msg);
+                        None
+                    }
+                }
             }
         };
-        // 事件快道复用这份判决（见 `sweep_changed_files`）：整面重扫刷新一次，
-        // 单文件事件不必为此重走一遍全目录枚举。
-        cache_extract_verdicts(&extract_families);
-        let extract_parents: HashSet<PathBuf> = extract_families
-            .shadowed_parents
-            .into_iter()
-            .chain(extract_families.shadowed_aliases)
-            .collect();
-        let extract_dupes = extract_families.duplicate_keys;
-        let extract_mismatches: HashMap<PathBuf, (u32, u32)> = extract_families
-            .mismatches
-            .into_iter()
-            .map(|row| (row.path, (row.filename_dbnum, row.header_dbnum)))
-            .collect();
+        let (extract_parents, extract_dupes, extract_mismatches) = match extract_families {
+            Some(extract_families) => {
+                // 事件快道复用这份判决（见 `sweep_changed_files`）：整面重扫刷新一次，
+                // 单文件事件不必为此重走一遍全目录枚举。
+                cache_extract_verdicts(&extract_families);
+                let parents: HashSet<PathBuf> = extract_families
+                    .shadowed_parents
+                    .into_iter()
+                    .chain(extract_families.shadowed_aliases)
+                    .collect();
+                let mismatches: HashMap<PathBuf, (u32, u32)> = extract_families
+                    .mismatches
+                    .into_iter()
+                    .map(|row| (row.path, (row.filename_dbnum, row.header_dbnum)))
+                    .collect();
+                (parents, extract_families.duplicate_keys, mismatches)
+            }
+            None => match cached_extract_verdicts() {
+                Some(cached) => (cached.represented, cached.dupes, cached.mismatches),
+                None => {
+                    let partial = partial_families();
+                    let parents: HashSet<PathBuf> = partial
+                        .shadowed_parents
+                        .into_iter()
+                        .chain(partial.shadowed_aliases)
+                        .collect();
+                    let mismatches: HashMap<PathBuf, (u32, u32)> = partial
+                        .mismatches
+                        .into_iter()
+                        .map(|row| (row.path, (row.filename_dbnum, row.header_dbnum)))
+                        .collect();
+                    (parents, partial.duplicate_keys, mismatches)
+                }
+            },
+        };
         // 范围外的库：聚合成一句，别让 258 行「跳过」把重扫日志淹掉。
         let mut out_of_scope: Vec<String> = Vec::new();
         // 被 --debug-dbnum 圈掉的库：**单独的桶、单独的嗓音**。混进 out_of_scope
@@ -7443,6 +7712,7 @@ impl AiosDBManager {
             cata_dependencies,
             dependency_identities,
             precomputed_fingerprints,
+            false,
         );
 
         sweep_log::finish(origin, time.elapsed());
@@ -7660,6 +7930,10 @@ impl AiosDBManager {
         let mut debug_excluded: Vec<String> = Vec::new();
         let mut watch_excluded: Vec<String> = Vec::new();
         let mut awaiting_manual_init: Vec<u32> = Vec::new();
+        // 快道自己那一小份遮蔽名单（被叶子代表的抽取父文件、被精确副本遮蔽的别名）。
+        // 它只覆盖本轮变了的文件，所以调用方必须用 `merge_shadowed` 追加，
+        // 不能整份替换（GitHub #167）。
+        let mut shadowed: Vec<String> = Vec::new();
         let mut manifest_totals = Vec::new();
         let mut catalogue_observed: crate::data_interface::model_coverage::ObservedCatalogueFiles =
             BTreeMap::new();
@@ -7863,6 +8137,12 @@ impl AiosDBManager {
             }
             // 抽取家族判决（整扫缓存的那一份）：被代表的父/别名、名头不符、同号多文件。
             if verdicts.represented.contains(path) {
+                // 与整扫同形状的遮蔽串：这一份文件被叶子/精确副本代表，自己不进数据面。
+                // 记进本轮 `shadowed` 让 `/health` 点得出它，而不是静默跳过。
+                shadowed.push(format!(
+                    "{db_type}:{db_no}:{project}:{}",
+                    path.display()
+                ));
                 continue;
             }
             if let Some((filename_dbnum, header_dbnum)) = verdicts.mismatches.get(path) {
@@ -8387,7 +8667,7 @@ impl AiosDBManager {
                 Self::sweep_holds_rows(),
                 params,
                 phase_blockers,
-                Vec::new(),
+                shadowed,
                 manifest_totals
                     .into_iter()
                     .map(|(phase, _, _)| phase)
@@ -8395,6 +8675,9 @@ impl AiosDBManager {
                 cata_dependencies,
                 dependency_identities,
                 precomputed_fingerprints,
+                // 快道只核对本轮变了的那几份文件，它的 blockers / shadowed 是**局部清单**：
+                // 拿去整份替换会把别的库的账抹掉（GitHub #167），所以并入活动 epoch。
+                true,
             );
         }
 
@@ -8590,6 +8873,7 @@ impl AiosDBManager {
         cata_dependencies: Vec<(String, u32, PathBuf)>,
         dependency_identities: Vec<(String, u32, String, PathBuf)>,
         precomputed_fingerprints: HashMap<PathBuf, String>,
+        merge_into_active: bool,
     ) {
         use crate::data_interface::batch_queue::Enqueued;
         use crate::data_interface::batch_scheduler::BatchScheduler;
@@ -8739,11 +9023,36 @@ impl AiosDBManager {
             crate::data_interface::cata_closure::dependency_manifest_snapshot().len(),
             crate::data_interface::cata_closure::dependency_identity_manifest_snapshot().len()
         ));
-        let epoch_id = coordinator.begin_discovery();
-        let phases = params.values().map(|found| found.phase).collect::<Vec<_>>();
-        coordinator.install_manifest(epoch_id, phases, hold, phase_blockers);
-        coordinator.set_phase_totals(epoch_id, manifest_totals);
-        coordinator.set_shadowed(epoch_id, shadowed);
+        let active_epoch = coordinator.snapshot().epoch_id;
+        // 并入活动 epoch 只对「已经有清单」的进程成立。epoch 0 是启动前的初态，
+        // 那时没有任何清单可并（`merge_blockers` / `adopt_rows` 都拒绝 epoch 0），
+        // 照旧走开 epoch 那条路——否则这一轮发现连阶段计数都不会被记下来。
+        let merge_into_active = merge_into_active && active_epoch != 0;
+        let epoch_id = if merge_into_active {
+            // 快道的清单是**局部**的：它只核对了本轮变了的那几份文件。拿它去
+            // `install_manifest` 等于宣称「别的库这轮都没阻断」——上一轮整面重扫给
+            // 其它库记的阻断与遮蔽就此消失，`data_ready` 假绿（GitHub #167）。
+            // 所以这里只追加，不动别的库的账；行本身照常入队，由 `adopt_rows` 记账。
+            let added_blockers = coordinator.merge_blockers(active_epoch, phase_blockers);
+            let added_shadowed = coordinator.merge_shadowed(active_epoch, shadowed);
+            if added_blockers > 0 || added_shadowed > 0 {
+                sweep_log::note(format!(
+                    "[{origin}] 快道并入活动 epoch={active_epoch}：新增 {added_blockers} 条阻断、\
+                     {added_shadowed} 条遮蔽（别的库的账不动）"
+                ));
+            }
+            active_epoch
+        } else {
+            let epoch_id = coordinator.begin_discovery();
+            let phases = params.values().map(|found| found.phase).collect::<Vec<_>>();
+            coordinator.install_manifest(epoch_id, phases, hold, phase_blockers);
+            coordinator.set_phase_totals(epoch_id, manifest_totals);
+            coordinator.set_shadowed(epoch_id, shadowed);
+            epoch_id
+        };
+        // 并入路的阶段计数只能由 `adopt_rows` 记：`install_manifest` 那一套是整份替换，
+        // 在这里用它会把别的库的 total/pending 一起抹平。
+        let mut adopted = Vec::new();
         for (_path, mut found) in params.drain(..) {
             found.epoch_id = epoch_id;
             let outcome = scheduler.enqueue(registry, &found, hold);
@@ -8753,6 +9062,12 @@ impl AiosDBManager {
                 Enqueued::AlreadyCovered => "已覆盖",
                 Enqueued::BehindRunning => "接在运行批次之后",
             };
+            // 只有真的多出一行才记账：Merged / AlreadyCovered 的行早已在账上。
+            if merge_into_active
+                && matches!(outcome.outcome, Enqueued::New | Enqueued::BehindRunning)
+            {
+                adopted.push((found.phase, hold));
+            }
             let posture = if hold { "，挂起待增量触发" } else { "" };
             println!(
                 "[{origin}] dbnum={} {verb}：sesno {}..={}（task {}，排在第 {} 位{posture}）",
@@ -8762,6 +9077,14 @@ impl AiosDBManager {
                 outcome.info.task_id,
                 outcome.info.position
             );
+        }
+        if merge_into_active {
+            let counted = coordinator.adopt_rows(epoch_id, adopted);
+            if counted > 0 {
+                sweep_log::note(format!(
+                    "[{origin}] 快道并入活动 epoch={epoch_id} 新记账 {counted} 条本轮发现的行"
+                ));
+            }
         }
         // 本轮没再扫到、却还排在队里的行（别的发现轮排的，典型是 `/update/execute` 排的
         // 从未初始化库，而本轮 auto_initialize_new_dbnums 关着不入队）：盖成本轮 epoch，
@@ -9107,12 +9430,22 @@ impl AiosDBManager {
             )
         };
         let targets = if !initialized && !poll_dirs.is_empty() {
-            let dir_facts = collect_dir_sweep_facts(poll_dirs, "header-probe").await;
-            seed_probe_candidates_from_facts(&dir_facts);
-            let reg = LAST_PROBE_CANDIDATES
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            select_header_probe_targets(&reg.entries, poll_dirs, MAX_HEADER_PROBE_PATHS)
+            // 枚举失败就按空候选跳过这一轮探针：探针只影响「哪些文件先读头」，
+            // 不动清单、不动 epoch，不能因为一次线程异常把上一轮的候选表清空
+            // （GitHub #167 同一族：局部/空结果不许冒充完整结论）。
+            match collect_dir_sweep_facts(poll_dirs, "header-probe").await {
+                Ok(dir_facts) => {
+                    seed_probe_candidates_from_facts(&dir_facts);
+                    let reg = LAST_PROBE_CANDIDATES
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    select_header_probe_targets(&reg.entries, poll_dirs, MAX_HEADER_PROBE_PATHS)
+                }
+                Err(error) => {
+                    log::warn!("[header-probe] 目录枚举失败，本轮探针按空候选跳过: {error:#}");
+                    Vec::new()
+                }
+            }
         } else {
             targets
         };
