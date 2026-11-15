@@ -2101,7 +2101,7 @@ async fn ensure_current_inner(
 // ---------------------------------------------------------------------------
 // 房间初始化（第 5 轮 Q17–Q20）：启动最前段建模，MDB 全部 DESI，不看 watch_dbnums。
 // `lib.rs::initialize_resident_rooms_at_startup` 在空间树装载之后、watcher / worker 之前调
-// [`initialize_at_startup`]（P3-b）；门只有 `room_resident_model` 开关与 `spatial_compute`。
+// [`initialize_at_startup`]（P3-b）；门只剩编译期 `project_hd` / `project_hh` 特性。
 // ---------------------------------------------------------------------------
 
 /// 一个 MDB 设计库文件在本次初始化里清单行的去向（摄入形态）。
@@ -2266,7 +2266,7 @@ impl StartupInitOutcome {
 
 /// 启动房间初始化（Q17 (a)）。只做建模与写分片 / 清单，**不写归属边、不写 `resident_reference`**。
 ///
-/// 调用方（`lib.rs::initialize_resident_rooms_at_startup`）只在 `spatial_compute` 开着时调，其余门
+/// 调用方（`lib.rs::initialize_resident_rooms_at_startup`）只在具备编译期 `project_hd` / `project_hh` 特性时调，其余门
 /// 一道不看（Q18 (a)）；`ownership` 是它按 `watch_scope` 算好的「哪些库归文件轮次管」——本模块
 /// 不认识 `watch_scope`。建不起来整份 `Err`（[`ResidentBuildError`] 可 `downcast_ref`），调用方
 /// 记 `resident_blocked`、不动边。
@@ -2778,7 +2778,7 @@ fn try_begin_rebuild_in(
 /// 之前把两张房间边表清掉——`Loading` 还拦着生成，不会有人把新边写进来再被清掉。
 pub(crate) async fn rebuild_resident_model() -> anyhow::Result<StartupInitOutcome> {
     let Some(inputs) = ResidentInputs::configured() else {
-        anyhow::bail!("本进程没有 resident 体制（spatial_compute 关着 / project_hd·hh 特性不在）");
+        anyhow::bail!("本进程没有 resident 体制（编译时没有 project_hd / project_hh 特性）");
     };
     initialize_at_startup(
         crate::options::data_face(),
@@ -2895,7 +2895,7 @@ pub(crate) async fn record_startup_init(result: Result<&StartupInitOutcome, &any
 
 /// 常驻模型的配置输入：层级口径、房间关键字、房间名校验、网格目录。启动段与任务开工前对齐
 /// 共用这一份，免得两处各抄一遍再悄悄分家。`None` = 本进程没有 resident 体制
-/// （`spatial_compute` 关着，或 `project_hd` / `project_hh` 特性都不在）。
+/// （`project_hd` / `project_hh` 特性都不在）。
 pub(crate) struct ResidentInputs {
     pub hierarchy: RoomHierarchy,
     pub room_key_words: Vec<String>,
@@ -2905,9 +2905,6 @@ pub(crate) struct ResidentInputs {
 
 impl ResidentInputs {
     pub(crate) fn configured() -> Option<Self> {
-        if !crate::options::spatial_compute() {
-            return None;
-        }
         let hierarchy = RoomHierarchy::configured()?;
         #[cfg(any(feature = "project_hd", feature = "project_hh"))]
         let match_room_fn = crate::fast_model::room_model::configured_match_room_fn();

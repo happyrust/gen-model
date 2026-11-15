@@ -211,6 +211,10 @@ fn print_store_mode_notices_once() {
         if let Some(notice) = crate::options::meshes_dir_notice() {
             eprintln!("*** {notice} ***");
         }
+        // 空间计算与常驻房间模型现已恒开：外部环境仍设着 AIOS_SPATIAL_COMPUTE 时在分臂前点名。
+        if let Some(notice) = crate::options::retired_spatial_compute_notice() {
+            eprintln!("*** {notice} ***");
+        }
     });
 }
 
@@ -472,8 +476,9 @@ mod process_instance_lock_tests {
 /// 在任务开工时从它冻一份不可变引用）——不是一条流程：不写归属边、不写发布视图 / 分片 / 清单，
 /// 没有启动对比、没有换代（ADR-067 作废）。
 ///
-/// 位置：紧跟空间树装载、排在 watcher / worker **之前**。门只有 `spatial_compute` 与
-/// project_hd / project_hh 特性两道，都在 [`prepare_room_resident_at_startup`] 判；
+/// 位置：紧跟空间树装载、排在 watcher / worker **之前**。门只剩编译期 `project_hd` /
+/// `project_hh` 特性一道（`AIOS_SPATIAL_COMPUTE` 已退役，空间计算恒开），在
+/// [`prepare_room_resident_at_startup`] 判；
 /// `startup_data_ready` / 上弦位 / `startup_autorun` / `model_incremental` 一道都不看：
 /// 房间模型是参照系，不是增量的一部分。建不起来打印原因、记 `resident_blocked`，不拦启动
 /// ——之后每个任务开工冻计算器时拿不到模型，本批每根都算「房间算不出来」= 该根失败（D2）。
@@ -520,12 +525,8 @@ async fn initialize_resident_rooms_at_startup(db_option: &DbOption) {
 async fn prepare_room_resident_at_startup(db_option: &DbOption) {
     use crate::fast_model::room_resident;
 
-    // `room_resident_model` 那道配置门随 ADR-067 作废（ADR-073）：常驻模型是逐根房间归属的
-    // 算法输入，不再单独开关；只剩 `spatial_compute` 与特性两道门。
-    if !crate::options::spatial_compute() {
-        room_resident::mark_unsupported(format!("{}=0", crate::options::SPATIAL_COMPUTE_ENV));
-        return;
-    }
+    // `room_resident_model`（ADR-073）与 `AIOS_SPATIAL_COMPUTE` 均已退役：空间计算恒开，
+    // 常驻模型只剩编译期 `project_hd` / `project_hh` 特性一道门。
     if crate::fast_model::room_topology::RoomHierarchy::configured().is_none() {
         room_resident::mark_unsupported("project_hd/project_hh feature is absent");
         return;
@@ -2041,9 +2042,9 @@ fn print_startup_complete_banner(
         println!("  常驻房间模型：{state}");
     }
     // 非正常运行状态才出声（与 watch_dbnums / model_incremental_types 同一条纪律）：
-    // 算不了房间的进程（AIOS_SPATIAL_COMPUTE=0 / 没编 project_hd）点名原因——「没算房间」与「房间没变」
-    // 在库上长得一模一样，横幅这一行是最先被翻到的证据；退役的 room_membership 键 / AIOS_ROOM_MEMBERSHIP
-    // 还写着也逐条点名（2026-10-23 起房间归属恒开）。
+    // 算不了房间的进程（没编 project_hd / project_hh）点名原因——「没算房间」与「房间没变」
+    // 在库上长得一模一样，横幅这一行是最先被翻到的证据；退役的 room_membership 键 /
+    // AIOS_ROOM_MEMBERSHIP / AIOS_SPATIAL_COMPUTE 还写着也逐条点名（空间计算与房间归属恒开）。
     for notice in crate::options::room_membership_notices() {
         println!("  *** {notice}");
     }
@@ -2764,22 +2765,11 @@ pub async fn run_app(option: Option<DbOptionExt>) -> anyhow::Result<()> {
         "spatial-tree",
         "装载空间树（指纹一致复用，失配/缺失重建；失败降级空树不拦启动）",
     );
-    if crate::options::spatial_compute() {
-        if let Err(error) = crate::fast_model::aabb_tree::load_project_tree_verified().await {
-            eprintln!("空间树启动加载失败（{error:#}），以空树启动，等待后台复检重建");
-        }
-        crate::fast_model::spatial_state::spawn_spatial_revalidator();
-        startup_step_done("spatial-tree", stage, "");
-    } else {
-        println!(
-            "空间计算已关闭（{}=0）：跳过空间树装载、后台复检和后置 AABB，只运行模型生成",
-            crate::options::SPATIAL_COMPUTE_ENV
-        );
-        startup_step_skip(
-            "spatial-tree",
-            &format!("{}=0", crate::options::SPATIAL_COMPUTE_ENV),
-        );
+    if let Err(error) = crate::fast_model::aabb_tree::load_project_tree_verified().await {
+        eprintln!("空间树启动加载失败（{error:#}），以空树启动，等待后台复检重建");
     }
+    crate::fast_model::spatial_state::spawn_spatial_revalidator();
+    startup_step_done("spatial-tree", stage, "");
     // let (tx, mut rx) = mpsc::channel::<i32>();
     run_cli(db_option).await
 }
