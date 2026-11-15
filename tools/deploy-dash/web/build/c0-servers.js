@@ -238,6 +238,7 @@ function switchTargetServer(base, tok) {
   needsToken = false;
   conn = newConn();
   myJobs.clear();
+  dropPlantUiOpens();
   jobWatchReady = false;
   lastJobId = null;
   doctorFinding = null;

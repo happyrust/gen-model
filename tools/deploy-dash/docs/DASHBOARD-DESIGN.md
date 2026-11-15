@@ -219,7 +219,7 @@ F  | 运行目录 D:\AIOS · stack 0.4.0 · 面板 0.1.0 · 后端 0.1.44（子�
 | 增量更新 | 更多菜单 `增量更新…` | 对话框里**必须明确选库号**（只列已初始化的，不给「全部」）→ 先 `POST /api/v1/update/preview` → 再 `POST /api/v1/update/execute`（带 `dbnums`） | 后端正常；**要拍板**（REVIEW A4 建议第一版不做） |
 | 自检 | 更多菜单 `自检`；配置抽屉的第 2 步 | `doctor -Json` | 不在起停中 |
 | 改配置 | 更多菜单 `改配置…`；配置摘要的 `看差异` | 打开配置抽屉 → `configure -Json project.*=…` | 见第 9 节 |
-| 打开网页 | 顶栏 `打开网页 ↗`（前端正常时出现）；控制条（顶栏下面一行）的 `plant3d-web` / `plant-ui` / `后端界面`；行的更多菜单；启动做成的提示里的 `打开 plant-ui` | 打开 `urls.frontend` / `urls.backend` / `urls.ops` / `urls.rs_server`。`plant-ui`：启用了 rs-server 的站点指 `urls.rs_server`（rs-server 在根路径同源提供 plant-ui 网页版），这时 `后端界面`（`urls.backend`，后端自带的 plant-ui 和配置向导）另列；没启用 rs-server 的站点指 `urls.backend`，不另列 | 对应服务正常；`plant-ui` 指 rs-server 时以 rs-server 正常为开关，没起好时置灰、停上去说原因（没在跑 / 在等库版本一致 / 异常）；`打开 plant-ui` 只在一键启动、单独启动或重启 rs-server 做成后出现，不替人自动打开 |
+| 打开网页 | 顶栏 `打开网页 ↗`（前端正常时出现）；控制条（顶栏下面一行）的 `plant3d-web` / `plant-ui` / `后端界面`；行的更多菜单；启动做成的提示里的 `打开 plant-ui` | 打开 `urls.frontend` / `urls.backend` / `urls.ops` / `urls.rs_server`。`plant-ui`：启用了 rs-server 的站点指 `urls.rs_server`（rs-server 在根路径同源提供 plant-ui 网页版），这时 `后端界面`（`urls.backend`，后端自带的 plant-ui 和配置向导）另列；没启用 rs-server 的站点指 `urls.backend`，不另列 | 对应服务正常；`plant-ui` 指 rs-server 时以 rs-server 正常为开关，没起好时置灰、停上去说原因（没在跑 / 在等库版本一致 / 异常）；`打开 plant-ui` 只在一键启动、单独启动或重启 rs-server 做成后出现。单击 rs-server 那一行的 `启动`：做成且 rs-server 显示正常后替人打开一次 `urls.rs_server`（桌面面板用系统浏览器；网页面板在点击时先开等待页，做成后导过去，没做成就在页上写原因）；面板看的不是本机那一台时不开，在提示里说原因。一键启动、重启不自动开（`docs/plans/2026-11-16-deploy-dash-open-plant-ui-after-rs-server-start-plan.md`） |
 | 打开日志目录、运行目录 | 更多菜单；详情抽屉 | 资源管理器打开 | 随时 |
 
 更多菜单（`⋯`）的内容：`初始化库…`、`增量更新…`、`自检`、`改配置…`，分隔线，`打开前端网页 ↗`、`打开后端设置页 ↗`、`打开运维面板 ↗`，分隔线，`打开运行目录`、`打开日志目录`。按 gpui-kit 指南：会弹出对话框或抽屉的项带「…」，外链带 ↗，`Link` 只用于外部网址。
