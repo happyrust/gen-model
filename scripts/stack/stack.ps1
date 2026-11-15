@@ -355,12 +355,12 @@ function Get-StackConfig([string]$Path) {
 
     # rs-server：可选。有 [rs_server] 这一节就算启用，除非写了 enabled = false。
     $rs = Get-Opt $raw 'rs_server'
-    Assert-KnownKeys $rs 'rs_server' @('enabled', 'exe', 'port', 'template_dir', 'work_dir', 'wait_storage_version', 'public_url', 'plant_ui_config', 'cors_origins', 'env')
+    Assert-KnownKeys $rs 'rs_server' @('enabled', 'exe', 'port', 'template_dir', 'work_dir', 'wait_storage_version', 'public_url', 'plant_ui_config', 'plant_ui_web_root', 'cors_origins', 'env')
     foreach ($k in 'enabled', 'wait_storage_version', 'plant_ui_config') { Assert-Type $rs 'rs_server' $k 'bool' }
     $rsEnabled = [bool](Get-Opt $rs 'enabled' ($null -ne $rs))
     if ($rsEnabled) {
         Assert-Required $rs 'rs_server' @('exe', 'port', 'template_dir') '（不想带 rs-server 就写 enabled = false）'
-        foreach ($k in 'exe', 'template_dir', 'work_dir', 'public_url') { Assert-Type $rs 'rs_server' $k 'string' }
+        foreach ($k in 'exe', 'template_dir', 'work_dir', 'public_url', 'plant_ui_web_root') { Assert-Type $rs 'rs_server' $k 'string' }
         Assert-Type $rs 'rs_server' 'port' 'int'
     }
     $rsCors = @()
@@ -368,6 +368,9 @@ function Get-StackConfig([string]$Path) {
         if (-not ($origin -is [string]) -or $origin -notmatch '^https?://[^/\s]+$') { Stop-Stack "配置$(Get-LineText 'rs_server' 'cors_origins')[rs_server] cors_origins 里每一项要写成「http://主机:端口」这样（不带路径），看到的是「$origin」" 2 }
         $rsCors += [string]$origin
     }
+    # 没写是 $null（按 Get-RsServerPlantUiSource 的顺序找），写成 "" 是入口不管这件事。
+    $rsPlantUiWebRoot = Get-Opt $rs 'plant_ui_web_root'
+    if ($null -ne $rsPlantUiWebRoot) { $rsPlantUiWebRoot = Resolve-StackPath ([string]$rsPlantUiWebRoot) $root }
 
     # 前端两种形态：nginx（包里的构建产物 + nginx）和 vite-dev（开发机上的前端开发服务器）。
     $frontend = Get-Opt $raw 'frontend'
@@ -477,6 +480,7 @@ function Get-StackConfig([string]$Path) {
             WaitStorageVersion = [bool](Get-Opt $rs 'wait_storage_version' $true)
             PublicUrl = ([string](Get-Opt $rs 'public_url' '')).TrimEnd('/')
             PlantUiConfig = [bool](Get-Opt $rs 'plant_ui_config' $true)
+            PlantUiWebRoot = $rsPlantUiWebRoot
             CorsOrigins = $rsCors
             Env = ConvertTo-EnvTable (Get-Opt $rs 'env') 'rs_server.env'
         }
@@ -1516,6 +1520,80 @@ function Copy-TreeIfChanged([string]$Source, [string]$Target) {
     return $copied
 }
 
+# rs-server 在根路径上同源提供 plant-ui 网页版（rs-server 仓库的 ADR 0003），网页包（plant-ui 的 web/public）
+# 由环境变量 PLANT_UI_WEB_ROOT 指过去。网页包从哪来，依次看：[rs_server] plant_ui_web_root（写成 "" = 入口不管）→
+# template_dir 下的 web\（发布包给它单独带的一份）→ 后端那份（[backend] plant_ui_web_root；老发布包里只有这一份）。
+# 返回 @{ From = config / template / backend / off / none; Path }。
+function Get-RsServerPlantUiSource($Cfg) {
+    $setting = $Cfg.RsServer.PlantUiWebRoot
+    if ($null -ne $setting) {
+        if (-not $setting) { return @{ From = 'off'; Path = '' } }
+        return @{ From = 'config'; Path = $setting }
+    }
+    if ($Cfg.RsServer.TemplateDir) {
+        $own = Join-Path $Cfg.RsServer.TemplateDir 'web'
+        if (Test-Path -LiteralPath $own -PathType Container) { return @{ From = 'template'; Path = $own } }
+    }
+    if ($Cfg.Backend.PlantUiWebRoot -and (Test-Path -LiteralPath $Cfg.Backend.PlantUiWebRoot -PathType Container)) {
+        return @{ From = 'backend'; Path = $Cfg.Backend.PlantUiWebRoot }
+    }
+    return @{ From = 'none'; Path = '' }
+}
+
+function Test-PlantUiBundle([string]$Dir) {
+    return [bool]($Dir -and (Test-Path -LiteralPath (Join-Path $Dir 'pkg\rs-plant.js') -PathType Leaf))
+}
+
+# rs-server 的根路径算不算 plant-ui：入口给了它网页包，或者它运行目录的 web\ 里本来就有一份。
+function Test-RsServerServesPlantUi($Cfg) {
+    $from = (Get-RsServerPlantUiSource $Cfg).From
+    if ($from -eq 'off') { return $false }
+    if ($from -eq 'none') { return (Test-PlantUiBundle (Join-Path $Cfg.RsServer.WorkDir 'web')) }
+    return $true
+}
+
+# 起 rs-server 之前把 plant-ui 网页包拷进它运行目录的 web\。它从网页根只发 pkg\ 和 virtual-hole\（它的 /assets
+# 归元数据网页），所以只拷这两样。拷一份而不直接指过去：两边可以各自换版本，后端网页目录里入口写的
+# config.json 也不会被它发出去。网页包缺了只提示：元数据、提资这些接口不靠它。
+function Copy-RsServerPlantUi($Cfg) {
+    $source = Get-RsServerPlantUiSource $Cfg
+    $web = Join-Path $Cfg.RsServer.WorkDir 'web'
+    if ($source.From -eq 'off') { return }
+    if ($source.From -eq 'none') {
+        if (-not (Test-PlantUiBundle $web)) { Say "  注意：没找到给 rs-server 的 plant-ui 网页包（$(Join-Path $Cfg.RsServer.TemplateDir 'web') 不在，也没配 [backend] plant_ui_web_root）。rs-server 照常起，但它的根路径打不开 plant-ui" 'Yellow' }
+        return
+    }
+    if (-not (Test-PlantUiBundle $source.Path)) { Say "  注意：$($source.Path) 下面没有 pkg\rs-plant.js，不像 plant-ui 的 web/public。rs-server 照常起，但它的根路径打不开 plant-ui" 'Yellow' }
+    $copied = 0
+    foreach ($sub in 'pkg', 'virtual-hole') { $copied += Copy-TreeIfChanged (Join-Path $source.Path $sub) (Join-Path $web $sub) }
+    if ($copied -gt 0) {
+        $from = @{ config = '[rs_server] plant_ui_web_root'; template = '发布包里给它的那份'; backend = '借用后端那份；发布包里没有 rs-server\web\' }[$source.From]
+        Say "  rs-server 的 plant-ui 网页包已更新：$copied 个文件，来自 $($source.Path)（$from）"
+    }
+}
+
+# rs-server 起好之后看一眼它的根路径能不能打开 plant-ui。只提示、不判失败：元数据、提资这些接口不靠网页包。
+# 返回 skipped（入口没给它网页包：写成 "" 的不查，哪里都没找到的起之前已经提醒过）/ no-entry（这版 rs-server 不提供
+# plant-ui）/ no-bundle（网页包不在它的网页根）/ ok。
+function Show-RsServerPlantUi($Cfg) {
+    if (-not (Test-RsServerServesPlantUi $Cfg)) { return 'skipped' }
+    $base = Get-RsServerUrl $Cfg
+    $config = Invoke-StackHttp 'GET' "$base/config.json"
+    $json = $null
+    if ($config.Ok) { $json = ConvertFrom-JsonSafe $config.Body }
+    if ($null -eq (Get-Prop $json 'data_api_url')) {
+        Say "  注意：这个 rs-server 不提供 plant-ui 网页版（$base/config.json 不是 plant-ui 的启动配置，多半是早于「plant-ui 由 rs-server 提供」的旧版本）。先用后端界面里的 plant-ui：$(Get-BackendUrl $Cfg)/" 'Yellow'
+        return 'no-entry'
+    }
+    $bundle = Invoke-StackHttp 'GET' "$base/pkg/rs-plant.js"
+    if (-not $bundle.Ok) {
+        Say "  注意：rs-server 的首页打得开，但取不到 plant-ui 的网页包（$base/pkg/rs-plant.js：$($bundle.Error)）。网页包要在 $(Join-Path $Cfg.RsServer.WorkDir 'web') 下面（pkg\、virtual-hole\）" 'Yellow'
+        return 'no-bundle'
+    }
+    Say "  ✓ plant-ui 网页版由 rs-server 提供：$base/" 'Green'
+    return 'ok'
+}
+
 # rs-server 的运行目录。它的配置、资源、静态目录全按「当前目录」找，而且会把当前目录下的
 # assets\ 和 target\ 整个对外提供——所以给它一个干净的目录，里面只有它要的东西。
 function Initialize-RsServerFiles($Cfg) {
@@ -1523,6 +1601,7 @@ function Initialize-RsServerFiles($Cfg) {
     foreach ($dir in $work, (Join-Path $work 'target'), (Join-Path $work 'assets')) { New-Dir $dir }
     [void](Copy-TreeIfChanged (Join-Path $Cfg.RsServer.TemplateDir 'resource') (Join-Path $work 'resource'))
     [void](Copy-TreeIfChanged (Join-Path $Cfg.RsServer.TemplateDir 'assets') (Join-Path $work 'assets'))
+    Copy-RsServerPlantUi $Cfg
 
     $configFile = Join-Path $work 'DbOption.toml'
     $backendConfig = $Cfg.Backend.ConfigFile
@@ -1888,6 +1967,8 @@ function Get-ServiceSpec($Cfg, [string]$Name, [switch]$WithSecrets) {
         # 内网是纯 HTTP：登录 cookie 不能带 Secure 标记，否则浏览器不存。
         $set['SESSION_COOKIE_SECURE'] = 'false'
         $set['RUST_BACKTRACE'] = '1'
+        # plant-ui 网页版由它同源提供，网页包是起它之前拷进运行目录 web\ 的那份（Copy-RsServerPlantUi）。
+        if (@('config', 'template', 'backend') -contains (Get-RsServerPlantUiSource $Cfg).From) { $set['PLANT_UI_WEB_ROOT'] = Join-Path $Cfg.RsServer.WorkDir 'web' }
         $origins = Get-RsServerCorsOrigins $Cfg
         $set['CORS_ALLOWED_ORIGINS'] = ($origins -join ',')
         $spec.Hidden['CORS_ALLOWED_ORIGINS'] = "允许从这些页面里调它：回环、机器名、本机各个地址 × 后端和前端的端口，共 $($origins.Count) 项；不逐项显示"
@@ -2431,6 +2512,14 @@ function Invoke-Preflight($Cfg, $State) {
         if (@(Get-ChildItem -LiteralPath (Join-Path $Cfg.RsServer.TemplateDir 'resource\surreal') -Filter '*.surql' -File -ErrorAction SilentlyContinue).Count -eq 0) {
             Add-Problem 'rs-server 的运行文件不在' '配置 [rs_server] template_dir 下面有没有 resource\surreal\*.surql' "没有：$(Join-Path $Cfg.RsServer.TemplateDir 'resource\surreal')" '改成放 rs-server 运行文件（resource、assets）的目录；没有这些脚本它起不来。不用 rs-server 就把 [rs_server] enabled 设成 false'
         }
+        $plantUi = Get-RsServerPlantUiSource $Cfg
+        if ($plantUi.From -eq 'config' -and -not (Test-PlantUiBundle $plantUi.Path)) {
+            Add-Problem 'rs-server 用的 plant-ui 网页包不对' '配置 [rs_server] plant_ui_web_root 下面有没有 pkg\rs-plant.js' "没有：$($plantUi.Path)" '改成 plant-ui 网页产物（web/public）所在的目录；不想让入口管这件事就写成 plant_ui_web_root = ""'
+        } elseif (@('template', 'backend') -contains $plantUi.From -and -not (Test-PlantUiBundle $plantUi.Path)) {
+            Add-Note "rs-server 用的 plant-ui 网页包 $($plantUi.Path) 里没有 pkg\rs-plant.js：rs-server 照常起，但它的根路径打不开 plant-ui"
+        } elseif ($plantUi.From -eq 'none' -and -not (Test-PlantUiBundle (Join-Path $Cfg.RsServer.WorkDir 'web'))) {
+            Add-Note "没有给 rs-server 的 plant-ui 网页包（$(Join-Path $Cfg.RsServer.TemplateDir 'web') 不在，也没配 [backend] plant_ui_web_root）：rs-server 照常起，但它的根路径打不开 plant-ui"
+        }
     }
     # 前端
     if ($Cfg.Frontend.Enabled -and $Cfg.Frontend.Kind -eq 'nginx') {
@@ -2677,6 +2766,7 @@ function Wait-ServiceReady($Cfg, $State, [string]$Name, [int]$Index, [int]$Total
             $extra = ''
             if ($health.Detail) { $extra = "；$($health.Detail)" }
             Say "  ✓ $title 起好了（$seconds 秒）：$($health.Version)$extra" 'Green'
+            if ($Name -eq 'rs_server') { [void](Show-RsServerPlantUi $Cfg) }
             return
         }
         if ((Get-Date) -ge $deadline) {
@@ -3122,7 +3212,7 @@ function Invoke-Up($Cfg) {
     foreach ($name in $names) { $rows += (Get-ServiceState $Cfg $state $name) }
     Show-StatusTable $rows
     Say ''
-    Show-Urls $Cfg
+    Show-Urls $Cfg ($pending -notcontains (Get-ServiceTitle 'rs_server'))
     if ($pending.Count -gt 0) {
         Say "还没起的：$($pending -join '、')（原因和下一步见上面「先不起」那一段）。其余已经起好，可以照常用。" 'Yellow'
         Say '（因为还有服务没起，这次的退出码是 4；双击「开始」的窗口最后一行会用英文说 not everything is running，指的就是这件事。）' 'Yellow'
@@ -3137,10 +3227,16 @@ function Invoke-Up($Cfg) {
     Say '全部起好。看状态：stack status；检查：stack smoke；停：stack down。' 'Green'
 }
 
-function Show-Urls($Cfg) {
+# $RsServerUp：rs-server 这次有没有起（库版本没对上时它先不起，plant-ui 就还指后端自带的那份）。
+function Show-Urls($Cfg, [bool]$RsServerUp = $true) {
     if ($Cfg.Frontend.Enabled) { Say "  plant3d-web      $(Get-FrontendUrl $Cfg)/" }
-    Say "  plant-ui 网页版  $(Get-BackendUrl $Cfg)/        （后端自带；运维页 $(Get-BackendUrl $Cfg)/ops.html）"
-    if ($Cfg.RsServer.Enabled) { Say "  rs-server        $(Get-RsServerUrl $Cfg)/metadata   （元数据网页；接口说明 $(Get-RsServerUrl $Cfg)/api/docs）" }
+    if ($Cfg.RsServer.Enabled -and $RsServerUp -and (Test-RsServerServesPlantUi $Cfg)) {
+        Say "  plant-ui 网页版  $(Get-RsServerUrl $Cfg)/        （rs-server 提供；元数据网页 $(Get-RsServerUrl $Cfg)/metadata，接口说明 $(Get-RsServerUrl $Cfg)/api/docs）"
+        Say "  后端界面        $(Get-BackendUrl $Cfg)/        （后端自带的 plant-ui 和配置向导；运维页 $(Get-BackendUrl $Cfg)/ops.html）"
+    } else {
+        Say "  plant-ui 网页版  $(Get-BackendUrl $Cfg)/        （后端自带；运维页 $(Get-BackendUrl $Cfg)/ops.html）"
+        if ($Cfg.RsServer.Enabled) { Say "  rs-server        $(Get-RsServerUrl $Cfg)/metadata   （元数据网页；接口说明 $(Get-RsServerUrl $Cfg)/api/docs）" }
+    }
     if (-not $Cfg.LoopbackOnly) { Say '  （以上是在这台机器上打开用的地址；从别的机器打开，把 127.0.0.1 换成这台机器的名字或地址）' }
 }
 

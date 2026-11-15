@@ -199,3 +199,121 @@ Test '每个服务的环境变量由入口给定：不带调用方的，口令�
         [Environment]::SetEnvironmentVariable('STACK_TEST_LEAK', $old)
     }
 }
+
+Test 'rs-server 的 plant-ui 网页包：模板目录下有 web\ 就只拷 pkg\、virtual-hole\，环境变量指到运行目录的 web\' {
+    $script:GenSaid.Clear()
+    $env0 = New-GenRoot
+    $own = Join-Path $env0.Root 'rs-server\web'
+    foreach ($rel in 'pkg\rs-plant.js', 'pkg\rs-plant_bg.wasm', 'virtual-hole\worker.js', 'index.html', 'config.json', 'assets\big.bin') { Write-TestFile (Join-Path $own $rel) "假的 $rel" }
+    $cfg = Get-StackConfig $env0.Config
+    Assert-Equal 'template' (Get-RsServerPlantUiSource $cfg).From '网页包来自模板目录下的 web\'
+    Initialize-BackendFiles $cfg
+    Initialize-RsServerFiles $cfg
+    $web = Join-Path $cfg.RsServer.WorkDir 'web'
+    foreach ($rel in 'pkg\rs-plant.js', 'pkg\rs-plant_bg.wasm', 'virtual-hole\worker.js') { Assert-True (Test-Path -LiteralPath (Join-Path $web $rel)) "拷了 $rel" }
+    foreach ($rel in 'index.html', 'config.json', 'assets') { Assert-True (-not (Test-Path -LiteralPath (Join-Path $web $rel))) "没拷 $rel（首页和启动配置 rs-server 自己给，它的 /assets 归元数据网页）" }
+    Assert-Match ($script:GenSaid -join "`n") 'plant-ui 网页包已更新：3 个文件' '说了拷了几个'
+    Assert-Equal $web (Get-ServiceSpec $cfg 'rs_server').Env['PLANT_UI_WEB_ROOT'] '网页根经环境变量给它'
+    $script:GenSaid.Clear()
+    Initialize-RsServerFiles $cfg
+    Assert-NotMatch ($script:GenSaid -join "`n") 'plant-ui' '再来一次：没变就不拷、不说'
+}
+
+Test 'rs-server 的 plant-ui 网页包：没有自己的那份就借用后端那份；都没有就不设环境变量、提醒一句' {
+    $script:GenSaid.Clear()
+    $env0 = New-GenRoot
+    Write-TestFile $env0.Config ([System.IO.File]::ReadAllText($env0.Config).Replace('schema_root = "schema"', "schema_root = `"schema`"`nplant_ui_web_root = `"web`""))
+    Write-TestFile (Join-Path $env0.Root 'web\index.html') '<html></html>'
+    Write-TestFile (Join-Path $env0.Root 'web\pkg\rs-plant.js') '// 假的'
+    $cfg = Get-StackConfig $env0.Config
+    $source = Get-RsServerPlantUiSource $cfg
+    Assert-Equal 'backend' $source.From '借用后端那份'
+    Assert-Equal (Join-Path $env0.Root 'web') $source.Path '后端那份的位置'
+    Initialize-BackendFiles $cfg
+    Initialize-RsServerFiles $cfg
+    Assert-True (Test-Path -LiteralPath (Join-Path $cfg.RsServer.WorkDir 'web\pkg\rs-plant.js')) '拷进了 rs-server 的运行目录'
+    Assert-Match ($script:GenSaid -join "`n") '借用后端那份' '说了是借的后端那份'
+    Assert-Equal (Join-Path $cfg.RsServer.WorkDir 'web') (Get-ServiceSpec $cfg 'rs_server').Env['PLANT_UI_WEB_ROOT'] '环境变量指到运行目录的 web\'
+
+    $script:GenSaid.Clear()
+    $bare = New-GenRoot
+    $cfg2 = Get-StackConfig $bare.Config
+    Assert-Equal 'none' (Get-RsServerPlantUiSource $cfg2).From '两处都没有'
+    Initialize-BackendFiles $cfg2
+    Initialize-RsServerFiles $cfg2
+    Assert-Match ($script:GenSaid -join "`n") '没找到给 rs-server 的 plant-ui 网页包' '提醒了一句'
+    Assert-True (-not (Get-ServiceSpec $cfg2 'rs_server').Env.Contains('PLANT_UI_WEB_ROOT')) '没有网页包就不设环境变量'
+    Assert-Equal 'skipped' (Show-RsServerPlantUi $cfg2) '起好之后不再查、不再重复提醒'
+}
+
+Test '[rs_server] plant_ui_web_root：写了路径就用它；写成 "" 入口不管——不拷、不设环境变量、不查；不是字符串就报错' {
+    $env0 = New-GenRoot
+    Write-TestFile (Join-Path $env0.Root 'rs-server\web\pkg\rs-plant.js') '// 模板目录下那份'
+    Write-TestFile (Join-Path $env0.Root 'ui\pkg\rs-plant.js') '// 配置里写的那份'
+    $text = [System.IO.File]::ReadAllText($env0.Config)
+    Write-TestFile $env0.Config ($text.Replace('template_dir = "rs-server"', "template_dir = `"rs-server`"`nplant_ui_web_root = `"ui`""))
+    $source = Get-RsServerPlantUiSource (Get-StackConfig $env0.Config)
+    Assert-Equal 'config' $source.From '配置里写了就用它，不看模板目录下那份'
+    Assert-Equal (Join-Path $env0.Root 'ui') $source.Path '相对 root 解析'
+
+    Write-TestFile $env0.Config ($text.Replace('template_dir = "rs-server"', "template_dir = `"rs-server`"`nplant_ui_web_root = `"`""))
+    $script:GenSaid.Clear()
+    $cfg = Get-StackConfig $env0.Config
+    Assert-Equal 'off' (Get-RsServerPlantUiSource $cfg).From '写成空串 = 入口不管'
+    Initialize-BackendFiles $cfg
+    Initialize-RsServerFiles $cfg
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $cfg.RsServer.WorkDir 'web'))) '不拷'
+    Assert-True (-not (Get-ServiceSpec $cfg 'rs_server').Env.Contains('PLANT_UI_WEB_ROOT')) '不设环境变量'
+    Assert-Equal 'skipped' (Show-RsServerPlantUi $cfg) '起好之后也不查'
+    Assert-NotMatch ($script:GenSaid -join "`n") 'plant-ui' '一句都不说'
+
+    Write-TestFile $env0.Config ($text.Replace('template_dir = "rs-server"', "template_dir = `"rs-server`"`nplant_ui_web_root = 5"))
+    [void](Assert-StackError { Get-StackConfig $env0.Config } 2 'plant_ui_web_root 要写成带引号的字符串' '写成数字')
+}
+
+Test 'rs-server 起好之后看 plant-ui：旧版没有入口、网页包不在、都好，三种说法；只提示不判失败' {
+    $env0 = New-GenRoot
+    Write-TestFile (Join-Path $env0.Root 'rs-server\web\pkg\rs-plant.js') '// 假的'
+    $cfg = Get-StackConfig $env0.Config
+    $script:GenHttp = @{}
+    function Invoke-StackHttp([string]$Method, [string]$Url, [string]$BodyJson = '', [int]$TimeoutSec = 5) {
+        if ($script:GenHttp.ContainsKey($Url)) { return $script:GenHttp[$Url] }
+        return @{ Ok = $false; Status = 404; Body = ''; Bytes = 0; Error = 'HTTP 404' }
+    }
+    $base = 'http://127.0.0.1:51098'
+    $script:GenSaid.Clear()
+    Assert-Equal 'no-entry' (Show-RsServerPlantUi $cfg) '旧版 rs-server：/config.json 没有'
+    Assert-Match ($script:GenSaid -join "`n") '不提供 plant-ui 网页版.*http://127\.0\.0\.1:51022/' '说了先用后端界面'
+
+    $script:GenHttp["$base/config.json"] = @{ Ok = $true; Status = 200; Body = '{"model_api_url":"http://127.0.0.1:51022","data_api_url":"http://127.0.0.1:51098"}'; Bytes = 80; Error = '' }
+    $script:GenSaid.Clear()
+    Assert-Equal 'no-bundle' (Show-RsServerPlantUi $cfg) '网页包不在它的网页根'
+    Assert-Match ($script:GenSaid -join "`n") 'pkg/rs-plant\.js：HTTP 404' '说了取不到网页包'
+
+    $script:GenHttp["$base/pkg/rs-plant.js"] = @{ Ok = $true; Status = 200; Body = '// js'; Bytes = 5; Error = '' }
+    $script:GenSaid.Clear()
+    Assert-Equal 'ok' (Show-RsServerPlantUi $cfg) '都好'
+    Assert-Match ($script:GenSaid -join "`n") 'plant-ui 网页版由 rs-server 提供：http://127\.0\.0\.1:51098/' '说了地址'
+}
+
+Test '地址清单：rs-server 有网页包且起了，plant-ui 网页版指它的根路径、后端根路径叫「后端界面」；否则还是后端自带的那份' {
+    $env0 = New-GenRoot
+    $cfg = Get-StackConfig $env0.Config
+    $script:GenSaid.Clear()
+    Show-Urls $cfg
+    Assert-Match ($script:GenSaid -join "`n") 'plant-ui 网页版  http://127\.0\.0\.1:51022/ ' '哪里都没有网页包：plant-ui 还指后端'
+
+    Write-TestFile (Join-Path $env0.Root 'rs-server\web\pkg\rs-plant.js') '// 假的'
+    $script:GenSaid.Clear()
+    Show-Urls $cfg
+    $said = $script:GenSaid -join "`n"
+    Assert-Match $said 'plant-ui 网页版  http://127\.0\.0\.1:51098/ ' 'plant-ui 指 rs-server 的根路径'
+    Assert-Match $said '后端界面        http://127\.0\.0\.1:51022/ ' '后端根路径叫后端界面'
+    Assert-NotMatch $said 'rs-server        http' '不再单列 rs-server 一行（元数据网页并进 plant-ui 那行）'
+
+    $script:GenSaid.Clear()
+    Show-Urls $cfg $false
+    $said = $script:GenSaid -join "`n"
+    Assert-Match $said 'plant-ui 网页版  http://127\.0\.0\.1:51022/ ' 'rs-server 这次没起：plant-ui 还指后端'
+    Assert-Match $said 'rs-server        http://127\.0\.0\.1:51098/metadata' 'rs-server 一行照旧'
+}
