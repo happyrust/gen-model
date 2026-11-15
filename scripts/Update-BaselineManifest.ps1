@@ -52,10 +52,19 @@ function Get-Sha256([string]$path) {
     (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
+# 报错一律走这里。为什么不用 `throw` / `Write-Error`：
+#   · `throw` 在 Windows PowerShell 5.1 下经 `&` 调用会变成未捕获异常，退出码不是 1、文本也不进调用方的重定向；
+#   · `Write-Error` 在本脚本 `$ErrorActionPreference = 'Stop'` 下会抛终止性错误，5.1 与 7 的处置还不一样。
+# 直接写原生 stderr 再 `return 1`：两个版本行为逐字相同，调用方（回归脚本、CI）只看退出码与 stderr 文本。
+function Stop-WithError([string]$message) {
+    [Console]::Error.WriteLine($message)
+    return 1
+}
+
 function Write-Manifest([string]$root) {
     $files = Get-BaselineFiles $root
     if ($files.Count -eq 0) {
-        throw "$root 下没有 .rvm 文件：不写空清单（空清单会让核对把「一个基准都没有」当成通过）"
+        return (Stop-WithError "$root 下没有 .rvm 文件：不写空清单（空清单会让核对把「一个基准都没有」当成通过）")
     }
     $lines = $files | ForEach-Object { "$(Get-Sha256 $_.FullName)  $($_.Relative)" }
     $path = Get-ManifestPath $root
@@ -65,9 +74,11 @@ function Write-Manifest([string]$root) {
     return 0
 }
 
+# 读清单：成功返回 @{ Ok = $true; Entries = ... }，失败返回 @{ Ok = $false; Code = 1 }（原因已打印）。
 function Read-Manifest([string]$path) {
     if (-not (Test-Path -LiteralPath $path)) {
-        throw "清单不存在：$path（先跑 -Write）"
+        [void](Stop-WithError "清单不存在：$path（先跑 -Write）")
+        return @{ Ok = $false }
     }
     $entries = @{}
     foreach ($line in [System.IO.File]::ReadAllLines($path)) {
@@ -75,19 +86,23 @@ function Read-Manifest([string]$path) {
         # sha256sum 的两空格分隔；容忍 `*` 二进制标记与多余空白。
         $match = [regex]::Match($line, '^([0-9a-fA-F]{64})\s+\*?(.+)$')
         if (-not $match.Success) {
-            throw "清单行认不出来：$line"
+            [void](Stop-WithError "清单行认不出来：$line")
+            return @{ Ok = $false }
         }
         $entries[$match.Groups[2].Value.Trim()] = $match.Groups[1].Value.ToLowerInvariant()
     }
     if ($entries.Count -eq 0) {
-        throw "清单里一条都没有：$path"
+        [void](Stop-WithError "清单里一条都没有：$path")
+        return @{ Ok = $false }
     }
-    return $entries
+    return @{ Ok = $true; Entries = $entries }
 }
 
 function Test-Manifest([string]$root, [bool]$allowExtra) {
     $path = Get-ManifestPath $root
-    $expected = Read-Manifest $path
+    $manifest = Read-Manifest $path
+    if (-not $manifest.Ok) { return 1 }
+    $expected = $manifest.Entries
     $actual = @{}
     foreach ($file in (Get-BaselineFiles $root)) { $actual[$file.Relative] = $file }
 
@@ -133,10 +148,10 @@ function Test-Manifest([string]$root, [bool]$allowExtra) {
     return 0
 }
 
-$root = (Resolve-Path -LiteralPath $Dir).Path.TrimEnd('\', '/')
-if (-not (Test-Path -LiteralPath $root -PathType Container)) {
-    throw "不是目录：$root"
+if (-not (Test-Path -LiteralPath $Dir -PathType Container)) {
+    exit (Stop-WithError "不是目录：$Dir")
 }
+$root = (Resolve-Path -LiteralPath $Dir).Path.TrimEnd('\', '/')
 
 switch ($Mode) {
     'Write' { exit (Write-Manifest $root) }
