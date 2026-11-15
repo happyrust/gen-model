@@ -382,10 +382,11 @@ impl DashApp {
     pub(crate) fn apply_preview_badges(&mut self, previews: &[Preview]) {
         for p in previews {
             let Some(id) = self.fleet.servers().iter().find(|s| s.name == p.target.name).map(|s| s.id) else { continue };
-            let badge = if !p.inventory.enabled {
-                Some(UpgradeBadge::Disabled)
-            } else if !p.inventory.managed {
+            // `enabled` 现在是「这台能升级」：不是发布包 → Unmanaged；要求密钥却没有 → Disabled
+            let badge = if !p.inventory.managed {
                 Some(UpgradeBadge::Unmanaged)
+            } else if !p.inventory.enabled {
+                Some(UpgradeBadge::Disabled)
             } else if p.blocked.iter().any(|b| b.contains("升级密钥")) {
                 Some(UpgradeBadge::KeyMismatch)
             } else if p.blocked.iter().any(|b| b.contains("不支持") || b.contains("upgrade.v1")) {
@@ -780,11 +781,6 @@ impl DashApp {
 
     fn run_rollback(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
         let tname = target.name.clone();
-        if target.upgrade_key.is_empty() {
-            self.upgrade.op_note = Some((false, format!("{tname}：没配升级密钥")));
-            cx.notify();
-            return;
-        }
         self.upgrade.op_note = Some((true, format!("{tname}：正在执行回滚…")));
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
@@ -815,11 +811,6 @@ impl DashApp {
     }
 
     pub(crate) fn run_agent_upgrade(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
-        if target.upgrade_key.is_empty() {
-            self.upgrade.op_note = Some((false, format!("{}：没配升级密钥", target.name)));
-            cx.notify();
-            return;
-        }
         let Some(agent) = upgrade::agent_exe_beside_panel() else {
             self.upgrade.op_note = Some((false, "面板 exe 旁边找不到 deploy-dash-agent.exe".into()));
             cx.notify();

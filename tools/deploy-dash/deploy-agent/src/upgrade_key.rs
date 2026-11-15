@@ -5,8 +5,12 @@
 //! - 签名：`HMAC-SHA256(密钥, "aios-upgrade-v1\n<用途>\n<随机数>\n<请求体 sha256>")` 的小写十六进制。
 //! - 一次性随机数：两分钟内有效、用一次就作废，同时最多留 [`MAX_NONCES`] 个。
 //!
-//! 开没开升级**只看密钥文件在不在**（设计 5.9）：删掉文件就是关掉，不需要重启代理——
-//! 每次验签都重新看文件，换密钥（`upgrade-key --rotate`）立刻生效。
+//! 开没开升级：密钥文件在不在（有密钥就一定要签名）+ `agent.toml` 的 `[upgrade] require_key`。
+//! 缺省 `require_key = false`：没有密钥也放行，只要有令牌、包比装的新。正式服务器写
+//! `require_key = true` 就恢复成「必须有密钥」。
+//!
+//! 删掉密钥文件 = 关掉签名校验，不需要重启代理——每次验签都重新看文件，换密钥
+//! （`upgrade-key --rotate`）立刻生效。`require_key` 是启动时读进 `AgentConfig` 的，改了要重启。
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -138,6 +142,20 @@ pub fn disable(root: &Path) -> std::io::Result<bool> {
     }
 }
 
+/// `agent.toml` 的 `[upgrade] require_key`（现读；读不到或读不懂都按缺省 `false`）。
+///
+/// 代理内部用的是启动时读进 `AgentConfig` 的那份（`cfg.upgrade.require_key`），两者同一个来源；
+/// 这个函数留给需要现读的场合（脚本、单测）。
+pub fn key_required(root: &Path) -> bool {
+    let path = root.join("run").join("gui").join("agent.toml");
+    let Ok(text) = std::fs::read_to_string(&path) else { return false };
+    let Ok(v) = text.trim_start_matches('\u{feff}').parse::<toml::Table>() else { return false };
+    v.get("upgrade")
+        .and_then(|u| u.get("require_key"))
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false)
+}
+
 /// 一次性随机数的池子。
 #[derive(Debug, Default)]
 pub struct Nonces {
@@ -219,7 +237,7 @@ impl SignError {
 
     pub fn message(&self) -> &'static str {
         match self {
-            SignError::Disabled => "这台没开升级：在服务器上跑 `upgrade-key --root <根>` 生成一把升级密钥",
+            SignError::Disabled => "这台要求升级密钥（[upgrade] require_key = true）但没有：在服务器上跑 `upgrade-key --root <根>` 生成一把",
             SignError::KeyMismatch => "升级密钥对不上（X-Upgrade-Key-Id 不是这台的）",
             SignError::Nonce => "随机数不认识、用过了或者过期了：重新领一个",
             SignError::Signature => "签名不对，或者三个 X-Upgrade-* 头没带全",

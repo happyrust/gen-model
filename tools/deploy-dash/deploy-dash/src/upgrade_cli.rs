@@ -453,21 +453,11 @@ fn load_targets(store: &ClientStore, args: &Args, watch_mode: bool) -> Result<Ve
                 if watch_mode {
                     continue;
                 }
-                eprintln!("「{}」的升级密钥解不开：先在面板里重填", e.name);
+                eprintln!("「{}」的升级密钥解不开：先在面板里重填（或清除，免密钥也能升）", e.name);
                 return Err(2);
             }
-            StoredToken::None => {
-                if args.all {
-                    // `--all` 下缺升级密钥的交由 preview 标记跳过（退出码 3）
-                    String::new()
-                } else {
-                    if watch_mode {
-                        continue;
-                    }
-                    eprintln!("「{}」没配升级密钥：在服务器上跑 `upgrade-key` 生成，再填进面板", e.name);
-                    return Err(2);
-                }
-            }
+            // 没配密钥：免密钥是缺省，用空串继续（这台要求密钥时代理会回 403，预览里会显示原因）
+            StoredToken::None => String::new(),
         };
         targets.push(Target {
             name: e.name.clone(),

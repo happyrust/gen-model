@@ -90,6 +90,25 @@ pub fn key_of(root: &std::path::Path) -> anyhow::Result<Option<upgrade_key::Upgr
     upgrade_key::read_key(root)
 }
 
+/// 取密钥，顺便判「没有密钥时该不该放行」。
+///
+/// - `Ok(Some(k))`：有密钥，请求要带三个 `X-Upgrade-*` 头。
+/// - `Ok(None)`：这台没密钥且 `require_key = false`，放行（只要有令牌）。
+/// - `Err(resp)`：要求密钥却没有（403 `upgrade_disabled`），或者密钥文件读不懂（500）。
+fn key_gate(sh: &Shared) -> Result<Option<upgrade_key::UpgradeKey>, Response> {
+    match key_of(&sh.cfg.root) {
+        Ok(Some(k)) => Ok(Some(k)),
+        Ok(None) => {
+            if sh.cfg.upgrade.require_key {
+                Err(err_upgrade(403, proto::upgrade_error_code::UPGRADE_DISABLED, SignError::Disabled.message()))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(e) => Err(err_upgrade(500, "internal", format!("{e:#}"))),
+    }
+}
+
 fn now_iso() -> String {
     crate::timefmt::now_iso()
 }
@@ -242,7 +261,7 @@ pub(crate) fn inventory(sh: &Shared, want_files: bool) -> Response {
         &proto::UpgradeInventory {
             schema: proto::SCHEMA,
             agent_version: AGENT_VERSION.into(),
-            enabled: key.is_some(),
+            enabled: managed && (!sh.cfg.upgrade.require_key || key.is_some()),
             key_id: key.as_ref().map(|k| k.key_id()).unwrap_or_default(),
             accept_channels: sh.cfg.upgrade.accept_channels.clone(),
             accept_dirty: sh.cfg.upgrade.accept_dirty,
@@ -277,8 +296,9 @@ pub(crate) fn agent_exe_info(sh: &Shared) -> proto::UpgradeAgentExe {
 
 /// `POST /v1/upgrade/nonce`
 pub(crate) fn nonce(sh: &Shared) -> Response {
-    if let Ok(None) = key_of(&sh.cfg.root) {
-        return err_upgrade(403, proto::upgrade_error_code::UPGRADE_DISABLED, SignError::Disabled.message());
+    // 要密钥却没有密钥：403；不要密钥时也照发（面板可能仍然想签名，规则留给交清单那一步）
+    if let Err(resp) = key_gate(sh) {
+        return resp;
     }
     let n = match sh.upgrade.nonces.lock() {
         Ok(mut m) => m.issue(),
@@ -294,10 +314,8 @@ pub(crate) fn nonce(sh: &Shared) -> Response {
 /// `POST /v1/upgrade/sessions`
 pub(crate) fn open_session(sh: &Shared, req: &Request) -> Response {
     let root = &sh.cfg.root;
-    match key_of(root) {
-        Ok(None) => return err_upgrade(403, proto::upgrade_error_code::UPGRADE_DISABLED, SignError::Disabled.message()),
-        Ok(Some(_)) => {}
-        Err(e) => return err_upgrade(500, "internal", format!("{e:#}")),
+    if let Err(resp) = key_gate(sh) {
+        return resp;
     }
     if store::installed_manifest(root).is_none() {
         return err_upgrade(409, proto::upgrade_error_code::NOT_MANAGED, "这台不是发布包装出来的部署（根下没有读得懂的 release.json），升不了");
@@ -391,13 +409,14 @@ pub(crate) fn put_manifest(sh: &Shared, req: &Request, headers: Option<&SignHead
         return err_upgrade(400, proto::error_code::BAD_REQUEST, format!("会话号不合法：{id}"));
     }
     let root = &sh.cfg.root;
-    let key = match key_of(root) {
+    let key = match key_gate(sh) {
         Ok(k) => k,
-        Err(e) => return err_upgrade(500, "internal", format!("{e:#}")),
+        Err(resp) => return resp,
     };
     let use_ = format!("{}:{id}", proto::SIGN_USE_MANIFEST);
     let hash = upgrade_key::body_sha256(body);
-    {
+    // 有密钥就验（缺省不要求密钥、又没有密钥时跳过）
+    if key.is_some() {
         let mut nonces = match sh.upgrade.nonces.lock() {
             Ok(n) => n,
             Err(_) => return err_upgrade(500, "internal", "随机数池拿不到"),
@@ -669,7 +688,13 @@ pub(crate) fn history(sh: &Shared, limit: usize) -> Response {
 ///
 /// U2 接上三个升级任务时才用到；留在这里是因为它和 `put_manifest` 的验签共用一套规则。
 pub(crate) fn verify_job_signature(sh: &Shared, headers: Option<&SignHeaders>, body: &[u8]) -> Result<(), SignError> {
-    let key = key_of(&sh.cfg.root).unwrap_or(None);
+    // 有密钥才验；没有密钥且 require_key = false 时放行
+    let key = match key_of(&sh.cfg.root) {
+        Ok(Some(k)) => Some(k),
+        Ok(None) if !sh.cfg.upgrade.require_key => return Ok(()),
+        Ok(None) => return Err(SignError::Disabled),
+        Err(_) => return Err(SignError::Signature),
+    };
     let hash = upgrade_key::body_sha256(body);
     let mut nonces = sh.upgrade.nonces.lock().map_err(|_| SignError::Signature)?;
     upgrade_key::verify_request(key.as_ref(), &mut nonces, headers, proto::SIGN_USE_JOB, &hash)

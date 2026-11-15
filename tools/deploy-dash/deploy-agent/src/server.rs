@@ -1172,6 +1172,10 @@ async fn verify_service_push(sh: &Arc<Shared>, req: &Request) -> Option<Response
             Ok(k) => k,
             Err(e) => return Err((500u16, proto::upgrade_error_code::UPGRADE_DISABLED, format!("读不了升级密钥：{e:#}"))),
         };
+        // 没有密钥：要密钥才 403，否则放行（令牌已经在这条路由前面验过）
+        if key.is_none() && !s.cfg.upgrade.require_key {
+            return Ok(());
+        }
         let mut nonces = s.upgrade.nonces.lock().map_err(|_| (500u16, code::INTERNAL, "随机数池拿不到".to_string()))?;
         if let Err(e) = upgrade_key::verify_request(key.as_ref(), &mut nonces, headers.as_ref(), &sign_use, &body_hash) {
             let entry = AuditEntry {
@@ -1186,7 +1190,7 @@ async fn verify_service_push(sh: &Arc<Shared>, req: &Request) -> Option<Response
             };
             let _ = s.audit.append(&entry);
             let msg = if e == upgrade_key::SignError::Disabled {
-                "这台没开升级（服务器上没有升级密钥）：先在服务器上跑 deploy-dash-agent upgrade-key --root <根>，才能推程序、对比路径、升级、换回".to_string()
+                "这台要求升级密钥（agent.toml 的 [upgrade] require_key = true），但服务器上没有 upgrade.key：先在服务器上跑 deploy-dash-agent upgrade-key --root <根>".to_string()
             } else {
                 e.message().to_string()
             };
