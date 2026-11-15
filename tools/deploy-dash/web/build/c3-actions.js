@@ -292,12 +292,16 @@ function errWhy(e) {
   return '连不上 ' + (activeBase ? hostOf(activeBase) : location.host);
 }
 function actErrText(what, e) { return cjkSpace(`${what}没做成`) + `：${errWhy(e)}`; }
+function jobIdOf(res) {
+  if (!res) return null;
+  return res.job_id != null ? res.job_id : (res.job && res.job.id != null ? res.job.id : res.id);
+}
 async function runJob(kind, args, confirmReq) {
   const base = activeBase, ep = switchEpoch;
   try {
     const res = await api('/v1/jobs', { method: 'POST', body: JSON.stringify({ kind, args: args || {}, confirm: !!confirmReq, note: 'web-dashboard' }) }, base);
     if (base !== activeBase || ep !== switchEpoch) return null;
-    const id = res.job_id != null ? res.job_id : (res.job && res.job.id != null ? res.job.id : res.id);
+    const id = jobIdOf(res);
     if (id != null) myJobs.add(String(id));
     return res;
   } catch (e) {
