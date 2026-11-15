@@ -157,7 +157,14 @@ impl BaselineVersionCheck {
 }
 
 /// 版本写法归一：`e3d210` / `E3D 2.1` / `2.10` → `e3d210`；`e3d31` / `3.1` → `e3d31`。
+///
 /// 认不出给 `None`（不拿它去比，免得把 `unknown` 当成一个版本）。
+///
+/// 白名单只留真实存在的两代（`210|21|31|310|3`）。GitHub #169：此前 `other` 分支会
+/// 把任何数字串包成 `e3d<数字>`，于是 `E3D 版本: 2`（少写一位）、`e3d2024`（写成了
+/// 年份）、`e3d999` 全都变成一个「版本」，与项目数据一比必然不一致——而这条警告
+/// 说「差异里混进了版本错配」，会把人引到错误的方向。认不出就是认不出，交给
+/// `PROVENANCE.txt` 的下一行或「无法校验」那句话。
 pub fn normalize_e3d_version(raw: &str) -> Option<String> {
     let text = raw.trim().to_ascii_lowercase();
     // 先剥 `e3d` 前缀：`e3d210` 里的 `3` 属于前缀，不能跟 `210` 连成 `3210`。
@@ -180,21 +187,47 @@ pub fn normalize_e3d_version(raw: &str) -> Option<String> {
     match compact.as_str() {
         "210" | "21" => Some("e3d210".to_string()),
         "31" | "310" | "3" => Some("e3d31".to_string()),
-        other => Some(format!("e3d{other}")),
+        _ => None,
     }
 }
 
 /// 当前项目数据用的 E3D 版本（归一后）。配置了 `e3d_version` 就用它，否则与 schema 加载的默认同一口径。
+///
+/// GitHub #169：配置读失败**不再**静默退回默认版本。`DbOption.toml` 读不出来时，
+/// 「项目数据是 3.1」这句话只是猜的——而这条猜出来的版本会拿去和基准比，猜错就
+/// 会把一份本来同版本的基准判成版本错配。读失败时退回默认，但把失败原因说清楚
+/// （走 `log::warn!` + `eprintln!` 双打，与文件里其它「退化要说出来」的地方同口径）。
 pub fn project_e3d_version() -> String {
-    crate::options::configured_e3d_version()
-        .ok()
-        .flatten()
-        .as_deref()
-        .and_then(normalize_e3d_version)
-        .unwrap_or_else(|| {
-            normalize_e3d_version(crate::data_interface::direct_store::DEFAULT_E3D_VERSION)
-                .unwrap_or_else(|| "e3d210".to_string())
-        })
+    let fallback = || {
+        normalize_e3d_version(crate::data_interface::direct_store::DEFAULT_E3D_VERSION)
+            .unwrap_or_else(|| "e3d210".to_string())
+    };
+    match crate::options::configured_e3d_version() {
+        Ok(Some(raw)) => match normalize_e3d_version(&raw) {
+            Some(version) => version,
+            None => {
+                let msg = format!(
+                    "警告：DbOption 里的 e3d_version = {raw:?} 认不出来，基准版本校验按默认 {} 比对——\
+                     这一次的版本结论可能不准（写 e3d210 / e3d31 之一）",
+                    fallback()
+                );
+                log::warn!("{msg}");
+                eprintln!("{msg}");
+                fallback()
+            }
+        },
+        Ok(None) => fallback(),
+        Err(error) => {
+            let msg = format!(
+                "警告：读 DbOption 的 e3d_version 失败（{error}），基准版本校验按默认 {} 比对——\
+                 这一次的版本结论可能不准",
+                fallback()
+            );
+            log::warn!("{msg}");
+            eprintln!("{msg}");
+            fallback()
+        }
+    }
 }
 
 /// 从 `PROVENANCE.txt` 那种人写的说明里读 E3D 版本：认 `E3D 版本: e3d210` / `E3D 版本：e3d210` 这一行。
@@ -219,12 +252,18 @@ fn version_from_provenance_text(text: &str) -> Option<String> {
 }
 
 /// 在 `dir` 里找版本标记：先看本模块写的 JSON，再看人写的 `PROVENANCE.txt`。
+///
+/// GitHub #169：JSON 在、但里面的版本写法认不出来时**继续看 `PROVENANCE.txt`**，不再
+/// 直接返回 `None`。以前 `?` 在那一句上，一份手写坏的 `baseline-provenance.json`
+/// （比如 `"e3d_version": "2"`）会把同目录里明明写对了的 `PROVENANCE.txt` 一起挡掉，
+/// 结论于是从「版本不一致」退化成「没有标记、无法校验」——两种都不是事实。
 pub fn read_marker(dir: &Path) -> Option<BaselineProvenance> {
     let json = dir.join(MARKER_FILE);
     if let Ok(bytes) = std::fs::read(&json)
         && let Ok(mut provenance) = serde_json::from_slice::<BaselineProvenance>(&bytes)
+        && let Some(version) = normalize_e3d_version(&provenance.e3d_version)
     {
-        provenance.e3d_version = normalize_e3d_version(&provenance.e3d_version)?;
+        provenance.e3d_version = version;
         return Some(provenance);
     }
     let text = std::fs::read_to_string(dir.join(PROVENANCE_TXT)).ok()?;
@@ -390,5 +429,112 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    /// GitHub #169：认不出的写法不许被包成 `e3d<数字>`。`2`（少写一位）、`2024`（写成
+    /// 年份）、`999` 都不是版本，包成版本之后与项目数据一比必然不一致——那条警告会说
+    /// 「差异里混进了版本错配」，把人引到错误的方向。
+    #[test]
+    fn only_the_two_real_generations_normalize_to_a_version() {
+        for raw in ["2", "e3d2", "2024", "e3d2024", "999", "e3d999", "0", "1", ""] {
+            assert_eq!(normalize_e3d_version(raw), None, "{raw:?} 不该被认成版本");
+        }
+        // 白名单原样保留：两代的几种写法都认。
+        for (raw, want) in [
+            ("210", "e3d210"),
+            ("21", "e3d210"),
+            ("2.1", "e3d210"),
+            ("2.10", "e3d210"),
+            ("e3d210", "e3d210"),
+            ("E3D 2.1", "e3d210"),
+            ("3", "e3d31"),
+            ("31", "e3d31"),
+            ("310", "e3d31"),
+            ("3.1", "e3d31"),
+            ("e3d31", "e3d31"),
+        ] {
+            assert_eq!(normalize_e3d_version(raw).as_deref(), Some(want), "{raw:?}");
+        }
+    }
+
+    /// GitHub #169：`baseline-provenance.json` 在、但里面的版本写法认不出来时，继续看
+    /// `PROVENANCE.txt`。以前那一句是 `?`，一份手写坏的 JSON 会把同目录里写对了的
+    /// `PROVENANCE.txt` 一起挡掉，结论从「版本不一致」退化成「没有标记、无法校验」。
+    #[test]
+    fn an_unreadable_json_marker_falls_back_to_the_provenance_text() {
+        let dir = temp_dir("bad-json");
+        std::fs::write(
+            dir.join(MARKER_FILE),
+            "{\"e3d_version\": \"2\", \"project\": \"手写坏了\"}",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(PROVENANCE_TXT),
+            "RVM 基准文件来源与版本说明\n\nE3D 版本: e3d210\n导出批次: 20261108-e3d21-full\n",
+        )
+        .unwrap();
+
+        let read = read_marker(&dir).expect("JSON 认不出来时要继续看 PROVENANCE.txt");
+        assert_eq!(read.e3d_version, "e3d210");
+        assert_eq!(read.read_from.as_deref(), Some(PROVENANCE_TXT));
+        assert_eq!(read.batch.as_deref(), Some("20261108-e3d21-full"));
+        assert_eq!(
+            read.project, None,
+            "读到的是 PROVENANCE.txt 那一份，不许把坏 JSON 的字段混进来"
+        );
+
+        // 结论是「不一致」，不是「没有标记」——这两句话对使用者的含义完全不同。
+        let verdict = check(&dir, Some(&dir), "e3d31");
+        assert_eq!(
+            verdict.verdict(),
+            VersionVerdict::Mismatch {
+                baseline: "e3d210".to_string(),
+                project: "e3d31".to_string(),
+            }
+        );
+
+        // 两边都认不出来时仍是「没有标记」，照跑并提示无法校验。
+        std::fs::write(dir.join(MARKER_FILE), "{\"e3d_version\": \"2\"}").unwrap();
+        std::fs::write(dir.join(PROVENANCE_TXT), "E3D 版本: 2\n").unwrap();
+        assert_eq!(read_marker(&dir), None);
+        assert_eq!(
+            check(&dir, Some(&dir), "e3d31").verdict(),
+            VersionVerdict::Unmarked
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GitHub #169：`project_e3d_version` 读的是配置。配置项写了个认不出的值时不许
+    /// 静默退回默认（那会让一份本来同版本的基准被判成版本错配），要说出来。
+    /// 这条钉源码——真正触发要改 `DB_OPTION_FILE` 指向的配置，那是进程级副作用。
+    #[test]
+    fn an_unrecognized_configured_version_is_announced_not_silently_defaulted() {
+        let source = include_str!("baseline.rs");
+        let body = source
+            .split_once("pub fn project_e3d_version() -> String {")
+            .expect("project_e3d_version 未找到")
+            .1
+            .split_once("\n}\n")
+            .expect("函数以 } 收口")
+            .0;
+        assert!(
+            !body.contains(".ok()\n        .flatten()"),
+            "配置读取错误不许被 .ok().flatten() 吞掉: {body}"
+        );
+        assert!(
+            body.contains("Err(error) =>"),
+            "读失败要有单独的分支说出来: {body}"
+        );
+        assert_eq!(
+            body.matches("log::warn!").count(),
+            2,
+            "认不出的值、读失败各要说一次: {body}"
+        );
+        assert_eq!(
+            body.matches("eprintln!").count(),
+            2,
+            "只有 log 的话现场控制台看不见（与 warn_unattributed_once 同一条纪律）: {body}"
+        );
     }
 }
