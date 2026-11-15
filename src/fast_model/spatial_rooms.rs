@@ -59,16 +59,6 @@ pub fn rooms_availability() -> RoomsAvailability {
             model: None,
         };
     }
-    if !crate::options::spatial_compute() {
-        return RoomsAvailability {
-            status: STATUS_DISABLED,
-            reason: Some(format!(
-                "{}=0：空间派生计算关闭，房间模型不装载",
-                crate::options::SPATIAL_COMPUTE_ENV
-            )),
-            model: None,
-        };
-    }
     let (status, reason) = match room_resident::lifecycle() {
         ResidentLifecycle::Disabled { source } => {
             (STATUS_DISABLED, Some(format!("房间模型未启用：{source}")))

@@ -380,8 +380,11 @@ pub fn full_init(
             let db_option = aios_core::get_db_option().clone();
             aios_database::acquire_process_instance_lock(&db_option)
                 .context("获取项目单实例锁失败（服务是不是还在跑？）")?;
-            // 与 run_cli 同款：退役的收集口径开关必须出声，不能只在二进制路径报警。
+            // 与 run_cli 同款：退役的收集口径开关与空间计算开关必须出声，不能只在二进制路径报警。
             if let Some(notice) = aios_database::options::retired_net_window_notice() {
+                eprintln!("{notice}");
+            }
+            if let Some(notice) = aios_database::options::retired_spatial_compute_notice() {
                 eprintln!("{notice}");
             }
             // 同上：配置里的 `watch_dbnums` 在这条路上一样生效，testbed / live A/B

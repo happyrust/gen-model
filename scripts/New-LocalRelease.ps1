@@ -808,13 +808,11 @@ if ($existing) {
     $env:PLANT_UI_WEB_ROOT = Join-Path $root 'web'
     $env:PLANT_ASSET_ROOT = Join-Path $Workspace 'assets'
     $env:AIOS_E3D_SCHEMA_ROOT = Join-Path $root 'schema'
-    # 房间归属默认开（服务缺键即 true，DbOption.toml 也是 true）：AIOS_ROOM_MEMBERSHIP /
-    # AIOS_SKIP_STARTUP_ROOM_BUILD 是「压配置」的一次性覆盖，调用方环境里漏进来会让服务
-    # 静默降级——/health 报 room_membership=false、房间边一条不写。部署包清掉这两个临时
-    # 开关，让配置说了算；要关请在 DbOption.toml 里关。AIOS_SPATIAL_COMPUTE 是能力开关
-    # （机器算不了房间时的主动降级），不动。
+    # 房间归属与空间计算现已恒开：AIOS_ROOM_MEMBERSHIP / AIOS_SKIP_STARTUP_ROOM_BUILD /
+    # AIOS_SPATIAL_COMPUTE 均已退役，部署包启动前清掉这些遗留环境变量，避免残留触发退役告警。
     Remove-Item Env:AIOS_ROOM_MEMBERSHIP -ErrorAction SilentlyContinue
     Remove-Item Env:AIOS_SKIP_STARTUP_ROOM_BUILD -ErrorAction SilentlyContinue
+    Remove-Item Env:AIOS_SPATIAL_COMPUTE -ErrorAction SilentlyContinue
     # 服务不拉库（ADR-074 D2）：本机那台库由上面那段起，这里不再递 AIOS_SURREAL_EXE。
     # 介质随环境变量 AIOS_STORE_MODE 进服务（cmd → 服务两层都继承）；日志里点一句，免得对着配置猜。
     # 上面已经保证它非空（不给 -StoreMode 时按文件 store_mode 或回填 rocksdb），所以这里打出来的

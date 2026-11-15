@@ -35,9 +35,8 @@ plant_ui_web_root = "web"
 # rvm_check_dir = "data/rvm-check"   # 「核对」（RVM 比对）的产物放哪。缺省就是这个：安装文件夹下的 data\rvm-check
 
 # [backend.env]
-# AIOS_SPATIAL_COMPUTE = "0"  # 关掉房间 / 空间树这一整块。缺省是开着的：后端每次启动会在后台给全部设计库
-#                             # 预建一份房间参照模型（不是库的初始化，也不生成构件模型；样例工程约 8 秒）。
-#                             # 关掉之后房间树、按房间查询这些功能不可用。
+# 注：空间树与常驻房间参照模型现已默认恒开（后端每次启动会在后台给全部设计库预建一份房间参照模型，
+#     不是库的初始化，也不生成构件模型；样例工程约 8 秒）。AIOS_SPATIAL_COMPUTE 已退役，不再支持关闭。
 
 [rs_server]
 exe = "bin/rs-server.exe"

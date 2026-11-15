@@ -132,10 +132,10 @@ replace_mesh = true
 room_key_word = ["-RM"]
 
 # 数据与模型增量缺省开启（与代码默认一致）。房间归属计算 2026-10-23 起不再是开关：算得了房间的进程
-#（AIOS_SPATIAL_COMPUTE 开着、编了 project_hd / project_hh，发布包都是）恒开——构件挪了位置，它所属生成根重算时
+#（编了 project_hd / project_hh，发布包都是；AIOS_SPATIAL_COMPUTE 已退役恒开）恒开——构件挪了位置，它所属生成根重算时
 # 顺带重算房间归属、与模型行同一笔事务落库。MDB 声明的设计库缺文件、在册面板缺几何只让房间降级
-#（/health 的 features.room = degraded），不拦模型（ADR-073 D8–D11）。退役的 room_membership 键 / AIOS_ROOM_MEMBERSHIP
-# 写了不生效、只在启动横幅被点名，模板里不再写。
+#（/health 的 features.room = degraded），不拦模型（ADR-073 D8–D11）。退役的 room_membership 键 / AIOS_ROOM_MEMBERSHIP /
+# AIOS_SPATIAL_COMPUTE 写了不生效、只在启动横幅被点名，模板里不再写。
 data_incremental = true
 model_incremental = true
 
