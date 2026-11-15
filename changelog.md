@@ -1,3 +1,57 @@
+## 2026-11-16
+
+### 房间初始化门禁分支并入 refactor，并在合并结果上重跑验收
+
+- **为什么**：`droid/implement-room-init-gate` 的 7 笔（启动房间模型初始化门禁与重建回写、模型生成后自动算房间、
+  锚点同步按代号去重与欠账清扫防饿死、持久模式下冷根按需装回、缓存命中跳过房间参照探针、stack 脚本与部署面板接入）
+  此前只在它自己的工作树里验收过。分叉点 `3cd73328b` 之后 refactor 又走了 31 笔，其中 `286c68011` 退役了
+  `AIOS_SPATIAL_COMPUTE`、`642e30a74`（#167）改了文件事件快道、`bad18ec04` 加了房间面板按冻结源预热，都挨着这条
+  分支改的地方——两边各自通过，不等于合起来通过。
+- **改**：
+  - `14b526a73` 合并：65 个文件（+6648 / -247），没有文本冲突，两边都改过的 17 个文件全部由 git 自动合成。
+  - `23eb10c02` 提示措辞对齐：分支写这些提示时 `AIOS_SPATIAL_COMPUTE` 还能关掉房间计算；合并之后 `unsupported`
+    只剩一个来源——这个后端编译时没带 `project_hd` / `project_hh` 特性。`stack.ps1` 的 init 提示与
+    `rooms-rebuild` 的 409 报错、`web/ops.html`、`web/setup.html` 改成「这个后端算不了房间」并带出后端给的原因，
+    徽标由「已关闭」改为「不支持」；两份 stack 测试与 deploy-dash `json.rs` 的样例同步。只改文案与断言，不改判定逻辑。
+  - `11a19f98f` 编译修复：`Json::is_null` 在 `bc2df737c` 被标成 `#[cfg(test)]`，分支的 `43d093c25` 却在
+    `RoomSnap::from_health` 里正式用它。`cargo test` 下两者都在，298 条全绿；`cargo build` 编面板和无界面代理时报
+    E0599。这个断口从分支并入 refactor 的那一笔（`65221fab2`）起就在，随这次合并进了 refactor；去掉那一行
+    `#[cfg(test)]`。测试全绿不等于程序编得出来——是单独去编这两个可执行文件时才撞见的。
+- **验证**（都在合并结果上跑，cargo 一律经构建锁、`--offline`）：
+  - 库单测 3325 通过 / 0 失败 / 165 忽略；`increment_cases_registry`、`model_impact`、`refno_native_api_contract`、
+    `refno_native_guards` 四个测试目标共 23 条全过。
+  - stack 脚本测试在 PowerShell 7.6.1 与 Windows PowerShell 5.1 下各 98 通过 / 0 失败 / 3 跳过（没给 `-Nginx` 的
+    三条）。
+  - deploy-dash：`cargo test` 298 通过 / 0 失败 / 1 忽略；面板与代理的正式构建通过；用现编的代理跑 `webcheck.ps1`
+    15 项、`webcheck-running.ps1` 5 项全过；`tools/deploy-dash/web/build/build.js --check` 确认 `dashboard.html` 与
+    拼装结果逐字节一致。
+  - 增量回放（`tests/increment_replay`）：仓内 9 个用例过 8 个，第 9 个见下。`ams8000-equi-room-cross` 与
+    `ams8000-equi-rotate-chain` 的 rebuild 对拍里，增量后与整库重建后的房间边逐边相等、模型行逐条相等；三个带预算门
+    的用例 0 fail。跨库房间两例 `t4-room-panel-xdb`、`t4-room-rename-xdb` 通过。
+  - 增量 vs 全新初始化的房间边比对（分支验收时用的那份脚本，未入库）：三个场景两边完全一致（`only_incr=0`、
+    `only_fresh=0`），条数与分支当时的基线相同——面板跨库 @661 `room_relate` 4578 / `room_panel_relate` 236 /
+    `room_panel_anchor` 236；改名只算房间 @665 4578 / 235 / 235；纯模型窗口加设备跨房间 @732 4331 / 232 / 232。
+- **验收里撞见、这次没有动的**：
+  - `t4-whole-library-retry-limit`（#170 的用例）偶发失败，报「任务 state=succeeded，期望 partial」。冷启动后 726 那一批
+    在服务启动期间跑；用例把重扫间隔调到 2 秒，重扫若落在「批次已开跑、数据水位还没盖」之间，会把 726 再发现一次，
+    `batch_queue::enqueue` 把排队中的启动模型恢复行（`model_only`）改写成 `726..=726` 的应用窗口行。那一行随后空跑
+    一遍落 `succeeded`，用例回头取「右端 726 最近一条终态任务」时取到的是它，而不是先前那条 `partial`。后果是多跑
+    一次空批次，整库重建照常排队执行。改写规则不在这次合并的改动里；用例取数的两个函数合并只改了查询参数
+    （`limit=20` → `limit=50&kind=data_batch`），取「最近一条终态」的做法没变。合并后的程序 4 跑 2 败；refactor 较早
+    的一版（`b94eff222`，不含这条分支，也不含 #167 及其后的提交）2 跑 2 过。两次失败恰是第一批最慢的两次
+    （4.6 s / 5.0 s，通过的五次 2.4–4.0 s），各阶段同比变慢，当时本机同时在编译或在跑另一套回放；但那两次对照
+    也是和别的验收并行跑的。样本太少，分不清是合并后更容易撞上，还是负载所致。修法两条待定：用例按等待时抓到的
+    那条任务判定；或 `enqueue` 在运行中的行已冻结到同一右端时按已覆盖处理。
+  - 回放自检 `cases_without_companions_keep_the_single_dbnum_shape` 是红的：`t4-whole-library-retry-limit` 没有伙伴库
+    却用了 `hold_primary`。自检只读用例文件，这次合并没有动自检，也没有动这个用例。
+  - `ams8000-equi-move-chain` 的「727 被 728 追上」一步用了 181.0 s（上限 240 s）：727 那一批失败后，接替它的
+    `727..=728` 任务排着队被 `blocked_by_phase:design` 挡住，等下一轮整面重扫换 epoch 才放行（缺省 300 秒一轮）。
+    按代码读，#167 之前文件事件快道的 `begin_discovery` 会顺手清掉这个阻断；没有拿 #167 之前的程序重跑对照。
+  - 预算门两处 WARN：`generate_cached_ms` 中位数 13.0 ms 与 11.5 ms，不到基线 50 ms 的一半，被判「可能是没干活」。
+    方向与分支的 `9e8d0c8a8`（缓存命中跳过房间参照探针与多余刷盘）一致，基线待确认后重录。
+  - `t4-room-panel-xdb` 的 661 一步有 1 个单元冷根装回失败（读根期间投影 epoch 变了），退回按单元重生成，结果
+    正确。分支此前三次同例运行各有 1 条同样的记录，合并没有改变它。
+
 ## 2026-11-15
 
 ### 基准目录的 sha256 清单生成与核对（GitHub #172 前半）
