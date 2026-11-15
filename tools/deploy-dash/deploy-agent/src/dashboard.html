@@ -186,6 +186,7 @@ button.chip:hover{background:var(--soft-hover)}
 .ext-link{display:inline-flex;align-items:center;gap:4px;padding:4px 6px;border-radius:var(--radius);font-size:12px;color:var(--ink2);text-decoration:none;white-space:nowrap}
 .ext-link:hover{background:var(--soft);color:var(--ink)}
 .ext-link.off{color:var(--muted);pointer-events:none}
+.ext-link.off.why{pointer-events:auto;cursor:default}
 
 .banner{display:flex;align-items:center;gap:10px;min-height:40px;padding:6px 12px;border:1px solid var(--line);border-radius:var(--radius-lg);background:var(--soft)}
 .banner strong{font-weight:500;white-space:nowrap}
@@ -2347,30 +2348,38 @@ function kpiTone(id, tone) {
   const c = byId(id), cls = 'kpi-card' + (tone ? ' ' + tone : '');
   if (c.className !== cls) c.className = cls;
 }
-function setLink(id, url) {
+// why：置灰时停上去看到的原因；给了它，置灰的链接也接鼠标和键盘焦点（点击由 aria-disabled 拦掉）。
+function setLink(id, url, why) {
   const a = byId(id);
   const safe = safeUrl(url);
   if (safe) {
     if (a.getAttribute('href') !== safe) a.setAttribute('href', safe);
-    a.classList.remove('off');
+    a.classList.remove('off', 'why');
     a.removeAttribute('aria-disabled');
     a.removeAttribute('tabindex');
     setTip(a, safe);
   } else {
     a.setAttribute('href', '#');
     a.classList.add('off');
+    a.classList.toggle('why', !!why);
     a.setAttribute('aria-disabled', 'true');
-    a.setAttribute('tabindex', '-1');
-    setTip(a, '');
+    if (why) a.removeAttribute('tabindex'); else a.setAttribute('tabindex', '-1');
+    setTip(a, why || '');
   }
 }
-// plant-ui 网页版：rs-server 起好了就用它根路径上那份（和它的接口同源，提资能用），这时后端根路径另列为「后端界面」；
-// rs-server 没启用或没起好时还是后端自带的那份。
+// plant-ui 网页版：启用了 rs-server 的站点用它根路径上那份（和它的接口同源，提资能用），它没起好时置灰并说原因；
+// 这时后端根路径另列为「后端界面」（后端自带的 plant-ui 和配置向导）。没启用 rs-server 的站点还是后端自带的那份。
 function plantUiLinks(st) {
   const urls = (st && st.urls) || {};
   const rs = ((st && st.services) || []).find(s => s.name === 'rs_server');
-  if (rs && rs.enabled !== false && rs.state === 'ok' && safeUrl(urls.rs_server)) return { plantUi: urls.rs_server, backend: urls.backend || '' };
-  return { plantUi: urls.backend || '', backend: '' };
+  if (!rs || rs.enabled === false || rs.state === 'disabled' || !safeUrl(urls.rs_server)) return { plantUi: urls.backend || '', why: '', backend: '' };
+  const backend = urls.backend || '';
+  if (rs.state === 'ok') return { plantUi: urls.rs_server, why: '', backend };
+  const now = rs.state === 'stopped' ? 'rs-server 没在跑'
+    : rs.state === 'bad' ? `rs-server 异常（${reasonPhrase(rs)}）`
+    : rs.reason_code === 'waiting_storage_version' ? 'rs-server 在等库版本一致'
+    : 'rs-server 还没起好';
+  return { plantUi: '', why: `${now}，起好后才能打开 plant-ui 网页版。后端自带的 plant-ui 在「后端界面」里。`, backend };
 }
 function fmtShortTime(s) {
   const t = parseTs(s);
@@ -2572,7 +2581,7 @@ function renderSubRow(st, ctx) {
   setHtml('hero-chips', chips.join(''));
   setLink('link-web', st.urls && st.urls.frontend);
   const pui = plantUiLinks(st);
-  setLink('link-api', pui.plantUi);
+  setLink('link-api', pui.plantUi, pui.why);
   setLink('link-be', pui.backend);
   byId('link-be').classList.toggle('hidden', !pui.backend);
 }
