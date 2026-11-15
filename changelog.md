@@ -11,6 +11,11 @@
   多出；多出文件默认算失败（回归要的是登记的那一批），`-AllowExtra` 放行。退出码 0 / 1，可直接挂进回归前置。
 - **验证**：在 `baselines\_flat\ams-20261107`（54 个基准）上生成并核对通过；失败路径（缺件 / 改内容 / 多出 /
   `-AllowExtra`）逐个验过。不改任何业务代码。
+- **测试**：`scripts\tests\Run-BaselineManifestTests.ps1` 8 条（不依赖 Pester，与 `scripts\stack\tests` 同一套写法），
+  PowerShell 7.6.1 与 Windows PowerShell 5.1 各 8/8 通过。写测试时暴露出两个只在 5.1 下出现的问题：`throw` 经 `&`
+  调用会变成未捕获异常（退出码不是 1、文本不进重定向），改成直接写原生 stderr 再 `return 1`；测试侧 5.1 在 `Stop`
+  模式下把任何原生命令的 stderr 行当异常抛出，跑脚本本体那一段临时放宽 `$ErrorActionPreference`——同一个坑
+  `Check-LegacyPdmsIo.ps1` 里已记着。
 
 ### 文件事件快道不再用局部清单替换活动 epoch（GitHub #167）
 
