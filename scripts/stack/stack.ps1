@@ -3502,10 +3502,11 @@ function Invoke-Up($Cfg) {
 }
 
 # $RsServerUp：rs-server 这次有没有起（库版本没对上时它先不起，plant-ui 就还指后端自带的那份）。
+# 单列 rs-server 的那行仍指 /metadata：不托管 plant-ui 的旧 rs-server 没有 /meta-data。
 function Show-Urls($Cfg, [bool]$RsServerUp = $true) {
     if ($Cfg.Frontend.Enabled) { Say "  plant3d-web      $(Get-FrontendUrl $Cfg)/" }
     if ($Cfg.RsServer.Enabled -and $RsServerUp -and (Test-RsServerServesPlantUi $Cfg)) {
-        Say "  plant-ui 网页版  $(Get-RsServerUrl $Cfg)/        （rs-server 提供；元数据网页 $(Get-RsServerUrl $Cfg)/metadata，接口说明 $(Get-RsServerUrl $Cfg)/api/docs）"
+        Say "  plant-ui 网页版  $(Get-RsServerUrl $Cfg)/        （rs-server 提供；元数据对比 $(Get-RsServerUrl $Cfg)/meta-data，接口说明 $(Get-RsServerUrl $Cfg)/api/docs）"
         Say "  后端界面        $(Get-BackendUrl $Cfg)/        （后端自带的 plant-ui 和配置向导；运维页 $(Get-BackendUrl $Cfg)/ops.html）"
     } else {
         Say "  plant-ui 网页版  $(Get-BackendUrl $Cfg)/        （后端自带；运维页 $(Get-BackendUrl $Cfg)/ops.html）"

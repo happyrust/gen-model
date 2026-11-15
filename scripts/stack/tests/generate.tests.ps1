@@ -310,6 +310,7 @@ Test '地址清单：rs-server 有网页包且起了，plant-ui 网页版指它�
     Assert-Match $said 'plant-ui 网页版  http://127\.0\.0\.1:51098/ ' 'plant-ui 指 rs-server 的根路径'
     Assert-Match $said '后端界面        http://127\.0\.0\.1:51022/ ' '后端根路径叫后端界面'
     Assert-NotMatch $said 'rs-server        http' '不再单列 rs-server 一行（元数据网页并进 plant-ui 那行）'
+    Assert-Match $said '元数据对比 http://127\.0\.0\.1:51098/meta-data，' '元数据对比走 /meta-data'
 
     $script:GenSaid.Clear()
     Show-Urls $cfg $false
