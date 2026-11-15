@@ -2827,6 +2827,10 @@ mod tests {
         // 不改这个并集的条数。
         // 2026-11-14：e3d-model `1cf69f9`（变截面 SREC 读 DX/DY/DXL/DYL 放样，#65）起 section 读 `DXL` / `DYL`
         // （207）。二者字典 DCHC=4，与已在集合里的 `DX` / `DY` 相同，上面那一列不变。
+        // 2026-11-15：e3d-model `9eb1ec7`（同库跨板 `CMPF.CFRA → COFI` 开孔，#63）起 catalogue 读 `COFI.PFRE`、
+        // increment 读 `CMPF.CFRA`。**并集条数不变（207）**：`PFRE` 与 `CFRA` 早就由 `gen_model` 那一半
+        // （反查级联读 `CMPF.CFRA` / `COFI.PFRE`）进了 `names`，这次只是 `e3d_model` 一半从 204 追到 206
+        // ——`the_generation_read_set_mirrors_e3d_model_and_the_model_side_modules` 钉的是那一半。
         assert_eq!(generation_read_set().len(), 207, "读取集合条数漂移");
     }
 
