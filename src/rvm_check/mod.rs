@@ -1162,11 +1162,16 @@ pub(crate) fn compare_rvms(task_dir: &Path) -> Result<Judgement, String> {
 }
 
 /// 带比对范围的 [`compare_rvms`]：`All` 时走 `compare_rvm_files` 同一条老路径。
+///
+/// 这条路只判色、不做体积复核，所以 `compare.json` 在这里落盘就是最终结论；
+/// [`compare_rvms_with_elements`] 那条路要在体积复核之后再写，不能共用这里的落盘。
 pub(crate) fn compare_rvms_scoped(
     task_dir: &Path,
     scope: &e3d_model::rvm_compare::CompareScope,
 ) -> Result<Judgement, String> {
-    compare_rvm_report(task_dir, scope).map(|report| judge_report_full(&report))
+    let report = compare_rvm_report(task_dir, scope)?;
+    write_compare_report(task_dir, &report)?;
+    Ok(judge_report_full(&report))
 }
 
 /// [`compare_rvms_scoped`] 加构件级结果：同一份报告既判色、也摊成每个构件一条。生成侧的 refno 从
@@ -1202,6 +1207,12 @@ pub(crate) fn compare_rvms_with_elements(
     // 只比 AABB 会判成一致（48 根竖杆端部切口摆反 180° 就是这样漏掉的）。
     // 只在这一条路上做：`compare_rvms_scoped` 的调用方要的是纯 AABB 口径。
     volume::apply_to_report(task_dir, &mut report, &sources);
+    // 落 `compare.json`：**必须**在体积复核之后。复核会把包围盒通过但体积超门限的件从
+    // `exact` 改判成 `off`（GitHub #127 / #171），盘上的报告得与 `element-checks.json` /
+    // `judgement.json` / `run.json` 同一份结论（GitHub #65）。
+    if let Err(message) = write_compare_report(task_dir, &report) {
+        eprintln!("警告：={}：{message}（盘上没有 compare.json）", spec.refno);
+    }
     // 基准与项目数据的 E3D 版本不一致时说出来（GitHub #126）：版本错配的差异会冒充模型差异。
     // 这里只出声、不改判档——版本对不对是人的判断，工具不该替人判模型。
     // 那一笔同时交给调用方留痕（GitHub #169）：只印在 stderr 上的警告滚过去就没了。
@@ -1286,35 +1297,46 @@ pub(crate) fn baseline_is_not_this_unit(baseline: &Path, expected_root: &str) ->
     ))
 }
 
-/// 按文件比对两份 RVM，落 `compare.json`，交回整份报告。
+/// 按文件比对两份 RVM，交回整份报告（**不落盘**）。
+///
+/// `compare.json` 由调用方在**全部改判做完之后**写（见 [`write_compare_report`]）：体积复核
+/// （[`volume::apply_to_report`]）会把 `exact` 改判成 `off`，早先在这里就落盘会让盘上的
+/// `compare.json` 与 `element-checks.json` / `judgement.json` / `run.json` 三份结论相反
+/// （GitHub #65：ams7048 那 5 只在 `compare.json` 里是 `exact`，在另外三份里是 `off`）。
 fn compare_rvm_report(
     task_dir: &Path,
     scope: &e3d_model::rvm_compare::CompareScope,
 ) -> Result<e3d_model::rvm_compare::CompareReport, String> {
     let baseline = task_dir.join("e3d.rvm");
     let generated = task_dir.join("ours").join("generated.rvm");
-    let out = task_dir.join("compare.json");
-    let report = match catch_unwind(AssertUnwindSafe(|| {
+    match catch_unwind(AssertUnwindSafe(|| {
         e3d_model::rvm_compare::compare_rvm_files_scoped(&baseline, &generated, scope)
     })) {
-        Ok(Ok(report)) => report,
-        Ok(Err(error)) => return Err(format!("比对没有跑完：{error:#}")),
-        Err(panic) => return Err(format!("比对时 panic：{}", panic_text(&*panic))),
-    };
-    // 流式落盘、直接从结构体判色：早先先 `to_value` 再 `to_vec_pretty` 再从 `Value` 判，
-    // 80k 件的报告在后端进程里同时活着三份（结构体、Value 树、字节串），近 1 GB。
-    {
-        use std::io::Write;
-        let file = std::fs::File::create(&out)
-            .map_err(|error| format!("建 compare.json 失败：{error}"))?;
-        let mut writer = std::io::BufWriter::new(file);
-        serde_json::to_writer_pretty(&mut writer, &report)
-            .map_err(|error| format!("比对报告无法序列化：{error}"))?;
-        writer
-            .flush()
-            .map_err(|error| format!("写 compare.json 失败：{error}"))?;
+        Ok(Ok(report)) => Ok(report),
+        Ok(Err(error)) => Err(format!("比对没有跑完：{error:#}")),
+        Err(panic) => Err(format!("比对时 panic：{}", panic_text(&*panic))),
     }
-    Ok(report)
+}
+
+/// 把（已经做完体积复核的）比对报告落成 `compare.json`。
+///
+/// 流式落盘、直接从结构体判色：早先先 `to_value` 再 `to_vec_pretty` 再从 `Value` 判，
+/// 80k 件的报告在后端进程里同时活着三份（结构体、Value 树、字节串），近 1 GB。
+pub(crate) fn write_compare_report(
+    task_dir: &Path,
+    report: &e3d_model::rvm_compare::CompareReport,
+) -> Result<(), String> {
+    use std::io::Write;
+    let out = task_dir.join("compare.json");
+    let file = std::fs::File::create(&out)
+        .map_err(|error| format!("建 compare.json 失败：{error}"))?;
+    let mut writer = std::io::BufWriter::new(file);
+    serde_json::to_writer_pretty(&mut writer, report)
+        .map_err(|error| format!("比对报告无法序列化：{error}"))?;
+    writer
+        .flush()
+        .map_err(|error| format!("写 compare.json 失败：{error}"))?;
+    Ok(())
 }
 
 pub(crate) fn driver_for(spec: &RunSpec) -> E3dDriver {
