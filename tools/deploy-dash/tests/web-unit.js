@@ -110,5 +110,59 @@ eq('startedPlantUiAct 停止：不给', ctx.startedPlantUiAct({ kind: 'down' }),
 ctx.lastStatus = { urls, services: [rsSvc('disabled', { enabled: false })] };
 eq('startedPlantUiAct 没启用 rs-server：不给', ctx.startedPlantUiAct({ kind: 'up' }), undefined);
 
+// ── 单击「启动 rs-server」自动打开 plant-ui ──
+for (const name of ['isLoopbackHost', 'plantUiAutoOpenBlocker', 'plantUiAfterStart', 'withPlantUiNote', 'settlePlantUiOpen', 'dropPlantUiOpens']) {
+  vm.runInContext(grab(read('c2-status.js'), name), ctx);
+}
+vm.runInContext(grab(read('c3-actions.js'), 'jobIdOf'), ctx);
+eq('plantUiAutoOpenBlocker 本机打开、看本机', ctx.plantUiAutoOpenBlocker('127.0.0.1', ''), '');
+eq('plantUiAutoOpenBlocker localhost 也算本机', ctx.plantUiAutoOpenBlocker('localhost', ''), '');
+eq('plantUiAutoOpenBlocker IPv6 回环也算本机', ctx.plantUiAutoOpenBlocker('[::1]', 'http://[::1]:8601'), '');
+eq('plantUiAutoOpenBlocker 看的是本机另一个代理', ctx.plantUiAutoOpenBlocker('127.0.0.1', 'http://localhost:8601'), '');
+eq('plantUiAutoOpenBlocker 从别的机器上打开的面板', /别的机器/.test(ctx.plantUiAutoOpenBlocker('10.0.0.5', '')), true);
+eq('plantUiAutoOpenBlocker 看的是另一台服务器', /另一台服务器/.test(ctx.plantUiAutoOpenBlocker('127.0.0.1', 'http://10.0.0.9:8600')), true);
+eq('plantUiAutoOpenBlocker 服务器地址读不懂', /另一台服务器/.test(ctx.plantUiAutoOpenBlocker('127.0.0.1', 'not a url')), true);
+const rsUp = { urls, services: [rsSvc('ok')] };
+eq('plantUiAfterStart 做成了：导到 rs-server', ctx.plantUiAfterStart({ state: 'done', exit_code: 0 }, rsUp).href, 'http://10.0.0.5:9098/');
+eq('plantUiAfterStart 没做成：不导', ctx.plantUiAfterStart({ state: 'done', exit_code: 4 }, rsUp).href, '');
+eq('plantUiAfterStart 没做成：说原因', /没起好/.test(ctx.plantUiAfterStart({ state: 'done', exit_code: 4 }, rsUp).why), true);
+eq('plantUiAfterStart 被拒：说原因', /没执行/.test(ctx.plantUiAfterStart({ state: 'rejected' }, rsUp).why), true);
+eq('plantUiAfterStart 已取消：说原因', /已取消/.test(ctx.plantUiAfterStart({ state: 'cancelled' }, rsUp).why), true);
+eq('plantUiAfterStart 地址不安全：不导', ctx.plantUiAfterStart({ state: 'done', exit_code: 0 }, { urls: { rs_server: 'javascript:alert(1)' } }).href, '');
+eq('withPlantUiNote 没有说明：原样', ctx.withPlantUiNote('启动 rs-server 完成', ''), '启动 rs-server 完成');
+eq('withPlantUiNote 接上说明', ctx.withPlantUiNote('rs-server 已启动。', '没有自动打开'), 'rs-server 已启动。没有自动打开');
+eq('jobIdOf job_id', ctx.jobIdOf({ job_id: 7 }), 7);
+eq('jobIdOf job.id', ctx.jobIdOf({ job: { id: 8 } }), 8);
+eq('jobIdOf 没有回应', ctx.jobIdOf(null), null);
+
+function fakeTab() {
+  const tab = { closed: false, opener: {}, href: '', document: { body: { textContent: '等待' } } };
+  tab.location = { replace: (href) => { tab.href = href; } };
+  return tab;
+}
+ctx.lastStatus = rsUp;
+ctx.plantUiPending = new Map();
+let tab = fakeTab();
+ctx.plantUiPending.set('11', { tab, blocker: '' });
+ctx.settlePlantUiOpen({ id: 11, state: 'done', exit_code: 0 });
+eq('settlePlantUiOpen 做成了：等待页导到 plant-ui', tab.href, 'http://10.0.0.5:9098/');
+eq('settlePlantUiOpen 做成了：断开 opener', tab.opener, null);
+eq('settlePlantUiOpen 只收一次', ctx.plantUiPending.size, 0);
+tab = fakeTab();
+ctx.plantUiPending.set('12', { tab, blocker: '' });
+ctx.settlePlantUiOpen({ id: 12, state: 'done', exit_code: 4 });
+eq('settlePlantUiOpen 没做成：等待页不导', tab.href, '');
+eq('settlePlantUiOpen 没做成：等待页说原因', /没起好/.test(tab.document.body.textContent), true);
+ctx.plantUiPending.set('13', { tab: null, blocker: '面板是从别的机器上打开的' });
+eq('settlePlantUiOpen 别的机器：提示里说原因', /别的机器/.test(ctx.settlePlantUiOpen({ id: 13, state: 'done', exit_code: 0 })), true);
+ctx.plantUiPending.set('14', { tab: null, blocker: '面板是从别的机器上打开的' });
+eq('settlePlantUiOpen 别的机器且没做成：不多说', ctx.settlePlantUiOpen({ id: 14, state: 'done', exit_code: 4 }), '');
+eq('settlePlantUiOpen 不是等着的任务', ctx.settlePlantUiOpen({ id: 99, state: 'done', exit_code: 0 }), '');
+tab = fakeTab();
+ctx.plantUiPending.set('15', { tab, blocker: '' });
+ctx.dropPlantUiOpens();
+eq('dropPlantUiOpens 等待页说原因', /换到了别的服务器/.test(tab.document.body.textContent), true);
+eq('dropPlantUiOpens 清空', ctx.plantUiPending.size, 0);
+
 console.log(failed ? `== ${failed} 条不对` : '== 全部通过');
 process.exit(failed ? 1 : 0);
