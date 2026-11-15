@@ -608,22 +608,30 @@ pub fn apply_file(
     pythonized(py, &value)
 }
 
-/// 扫描 + 入队 + **当场消费到队列为空**（等价一次手动更新执行）。
+/// 扫描 + 入队 + **当场消费到队列为空**（等价一次 `POST /api/v1/update/execute`）。
 ///
-/// 返回 `{ receipt: 入队回执, drained: 消费的批次数 }`。队列处于持久化暂停时
-/// 会先报错（用 `incr.queue_resume()` 解除）。
+/// 返回 `{ receipt: 入队回执, drained: 消费的批次数, catalogue_reconcile, generator_reconcile }`。
+/// 队列处于持久化暂停时会先报错（用 `incr.queue_resume()` 解除）。
+///
+/// `reconcile=True`（缺省，HTTP 执行接口每次都跑）在排空之前同步跑目录版本核对与生成器身份核对，
+/// 它们排出的模型重算随同一次排空做完。两项核对的范围是整个 MDB、不受 `dbnums` 限制；只想动名单里
+/// 的库传 `False`（两项回执为 `null`）。读透形态与 HTTP 同形：不扫描、不排数据批次，只做模型覆盖
+/// 复核并刷新已打开的属性缓存，然后排空，返回 `{ receipt, drained, coverage, attribute_cache }`。
 #[pyfunction]
-#[pyo3(signature = (project=None, mdb=None, dbnums=None))]
+#[pyo3(signature = (project=None, mdb=None, dbnums=None, reconcile=true))]
 pub fn execute_manual(
     py: Python<'_>,
     project: Option<String>,
     mdb: Option<String>,
     dbnums: Option<Vec<u32>>,
+    reconcile: bool,
 ) -> PyResult<Py<PyAny>> {
     ensure_full()?;
     let value = py
         .detach(|| {
             runtime().block_on(async {
+                use aios_database::data_interface::batch_worker::drain_queue_until_empty;
+
                 let mgr = crate::db_api::manager().await?;
                 let scheduler =
                     aios_database::data_interface::batch_scheduler::BatchScheduler::global();
@@ -633,20 +641,96 @@ pub fn execute_manual(
                         "队列处于持久化暂停状态，先调用 aios_db.incr.queue_resume() 解除"
                     );
                 }
+                if aios_database::options::data_face().is_read_through() {
+                    // 读透形态绝不制造数据批次、不推 applied_sesno（同 `sweep_watch_dirs` 的形态门）。
+                    scheduler.arm_auto_work();
+                    aios_database::data_interface::startup_reconcile::reconcile_model_coverage_at_startup()
+                        .await;
+                    let attribute_cache =
+                        match crate::db_api::refresh_element_attributes_if_open().await {
+                            None => Value::Null,
+                            Some(Ok(refreshed)) => serde_json::to_value(&refreshed)?,
+                            Some(Err(error)) => json!({ "error": format!("{error:#}") }),
+                        };
+                    let drained = drain_queue_until_empty(mgr).await;
+                    let (default_project, default_mdb) = crate::db_api::current_identity();
+                    let coverage = aios_database::data_interface::initialization_phase::
+                        InitializationCoordinator::global()
+                        .snapshot()
+                        .startup;
+                    return anyhow::Ok(json!({
+                        "receipt": {
+                            "project": project.unwrap_or(default_project),
+                            "mdb": mdb.unwrap_or(default_mdb),
+                            "namespace": mgr.db_option.surreal_ns,
+                            "data_face": "read-through",
+                            "data_batches": [],
+                            "status": "model_refresh_queued",
+                            "applied_sesno_changed": false,
+                        },
+                        "drained": drained,
+                        "coverage": coverage,
+                        "attribute_cache": attribute_cache,
+                    }));
+                }
                 let project = project.unwrap_or_else(|| mgr.db_option.project_name.clone());
-                let receipt = mgr
+                let mut receipt = mgr
                     .enqueue_manual_update(&project, mdb.as_deref(), dbnums.as_deref())
                     .await;
-                let drained =
-                    aios_database::data_interface::batch_worker::drain_queue_until_empty(mgr).await;
+                scheduler.arm_auto_work();
+                receipt
+                    .warnings
+                    .extend(model_retry_requeue_notice(&receipt.model_retry_released));
+                let (catalogue_reconcile, generator_reconcile) = if reconcile {
+                    let catalogue =
+                        aios_database::data_interface::model_coverage::reconcile_catalogue_versions_now(
+                            EXECUTE_MANUAL_ORIGIN,
+                        )
+                        .await;
+                    let generator =
+                        aios_database::data_interface::generator_reconcile::reconcile_generator_now(
+                            EXECUTE_MANUAL_ORIGIN,
+                        )
+                        .await;
+                    (Some(catalogue), Some(generator))
+                } else {
+                    (None, None)
+                };
+                let drained = drain_queue_until_empty(mgr).await;
                 anyhow::Ok(json!({
                     "receipt": serde_json::to_value(&receipt)?,
                     "drained": drained,
+                    "catalogue_reconcile": catalogue_reconcile,
+                    "generator_reconcile": generator_reconcile,
                 }))
             })
         })
         .map_err(anyhow_to_py)?;
     pythonized(py, &value)
+}
+
+/// `execute_manual` 触发的核对在日志与回执里的 `origin`。
+const EXECUTE_MANUAL_ORIGIN: &str = "incr.execute_manual";
+
+/// 扫描放行了模型侧重试的库（回执 `model_retry_released`），HTTP 执行接口接着把它们的模型补算立即
+/// 重排；那个入口（`manual_update::requeue_released_model_catch_up`）在 src 里是 crate 内可见，绑定
+/// 调不到，只能在回执里点名。
+fn model_retry_requeue_notice(
+    released: &[aios_database::data_interface::batch_scheduler::ModelRetryReleased],
+) -> Option<String> {
+    if released.is_empty() {
+        return None;
+    }
+    let dbnums = released
+        .iter()
+        .map(|released| released.dbnum.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "dbnum {dbnums} 的模型失败账与失败根退避已清（model_retry_released），但 Python 绑定不做 HTTP 执行接口\
+         随后的模型补算立即重排：要马上补算请对在跑服务调 POST /api/v1/update/execute，\
+         或用 model.ensure_dbnum 整库重建（database 路由要 force=True）"
+    ))
 }
 
 // `incr.drain_data`（消化 durable 模型工作单）随第二条异步账退役（ADR-072 D5）：
@@ -706,9 +790,10 @@ pub fn resolve_window(py: Python<'_>, path: PathBuf, skip_cata: bool) -> PyResul
 
 /// 队列状态快照（连接层只读）：先从库同步持久化暂停位，再报进程内调度器状态。
 ///
-/// 返回 `{paused, rows: [{task_id, dbnum, db_type, state, start_sesno,
-/// end_sesno}]}`。注意 `rows` 是**本进程**调度器的队列（服务进程的队列要走
-/// `aios_client.queue()` 问在跑服务）。
+/// 返回 `{paused, epoch_id, blocked_by_phase, blockers, shadowed, rows: [{task_id, dbnum,
+/// db_type, state, start_sesno, end_sesno, ...}]}`；`blockers` 是挡住当前相的结构化阻断（相 + dbnum +
+/// 项目 + 任务 + 失败记录键），与 `GET /api/v1/queue` 同源。注意 `rows` 是**本进程**调度器的队列
+/// （服务进程的队列要走 `aios_client.queue()` 问在跑服务）。
 #[pyfunction]
 pub fn queue_status(py: Python<'_>) -> PyResult<Py<PyAny>> {
     ensure_connected()?;
@@ -729,6 +814,7 @@ pub fn queue_status(py: Python<'_>) -> PyResult<Py<PyAny>> {
                     } else {
                         initialization.current_phase
                     },
+                    "blockers": initialization.blocked_by,
                     "shadowed": initialization.shadowed,
                     "rows": serde_json::to_value(scheduler.snapshot())?,
                 }))
@@ -3500,9 +3586,9 @@ mod tests {
     use super::{
         AggRootOutcome, MAX_MODEL_RECORDS_ROOTS, aggregate_root_outcomes, all_scopes_failed,
         classify_scope_root_outcomes, clean_refno_text, conflict_reason, failed_scope_json,
-        insert_mesh_purge_fields, model_outcome_json, normalize_endpoint, obj_normal,
-        obj_normal_basis, page_records_across_roots, parse_refno_enum, root_failure_is_retryable,
-        rows_drained_beyond_rebuild,
+        insert_mesh_purge_fields, model_outcome_json, model_retry_requeue_notice,
+        normalize_endpoint, obj_normal, obj_normal_basis, page_records_across_roots,
+        parse_refno_enum, root_failure_is_retryable, rows_drained_beyond_rebuild,
     };
     use aios_database::data_interface::batch_scheduler::QueueRow;
     use aios_database::data_interface::direct_store::DirectStoreError;
@@ -3692,6 +3778,67 @@ mod tests {
         assert!(
             tree < attr && attr < read_view && read_view < model_input,
             "释放顺序必须与 increment_manager 失联释放一致: {body}"
+        );
+    }
+
+    #[test]
+    fn execute_manual_follows_the_http_execute_path() {
+        let source = include_str!("exec_api.rs");
+        let body = py_function_body(source, "pub fn execute_manual(");
+        let read_through = body.find("is_read_through()").expect("读透分支");
+        let enqueue = body.find(".enqueue_manual_update(").expect("扫描入队");
+        assert!(
+            read_through < enqueue,
+            "读透形态必须在扫描入队之前分流，不制造数据批次、不推 applied_sesno: {body}"
+        );
+        let catalogue = body
+            .find("reconcile_catalogue_versions_now(")
+            .expect("目录版本核对");
+        let generator = body
+            .find("reconcile_generator_now(")
+            .expect("生成器身份核对");
+        let drain = body.rfind("drain_queue_until_empty(mgr)").expect("排空");
+        assert!(
+            enqueue < catalogue && catalogue < generator && generator < drain,
+            "两项核对排在入队之后、排空之前，它们排出的模型重算随同一次排空做完: {body}"
+        );
+        assert_eq!(
+            body.matches("arm_auto_work()").count(),
+            2,
+            "摄入与读透两条路都要上弦（同 /update/execute）: {body}"
+        );
+        assert!(
+            body.contains("model_retry_requeue_notice(&receipt.model_retry_released)"),
+            "放行重试的库绑定不重排模型补算，回执必须点名: {body}"
+        );
+    }
+
+    #[test]
+    fn model_retry_requeue_notice_names_released_dbnums() {
+        use aios_database::data_interface::batch_scheduler::ModelRetryReleased;
+        assert_eq!(model_retry_requeue_notice(&[]), None);
+        let notice = model_retry_requeue_notice(&[
+            ModelRetryReleased {
+                dbnum: 7997,
+                ..Default::default()
+            },
+            ModelRetryReleased {
+                dbnum: 1112,
+                ..Default::default()
+            },
+        ])
+        .expect("有放行的库就要点名");
+        assert!(notice.contains("7997, 1112"), "{notice}");
+        assert!(notice.contains("/api/v1/update/execute"), "{notice}");
+    }
+
+    #[test]
+    fn queue_status_reports_structured_blockers_like_http_queue() {
+        let source = include_str!("exec_api.rs");
+        let body = py_function_body(source, "pub fn queue_status(");
+        assert!(
+            body.contains("\"blockers\": initialization.blocked_by"),
+            "queue_status 要与 GET /api/v1/queue 一样带结构化阻断: {body}"
         );
     }
 

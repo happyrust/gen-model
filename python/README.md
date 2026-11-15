@@ -98,6 +98,7 @@ aios_db.model.query_history(snap["snapshot_key"], "attributes", {"refno": "24384
 # ── 执行层：mutating（先停服务）──────────────────────────────────
 aios_db.full_init(cwd=str(repo))               # 拿单实例锁 + 写者锁 + run_cli 前置段（含常驻房间模型与空间树，可能重算房间边、写库）
 aios_db.incr.apply_file(f)                     # 增量窗口（默认水位+1..=最新）
+aios_db.incr.execute_manual(dbnums=[7997])     # 扫描 + 入队 + 排空（同 POST /update/execute，先核目录版本与生成器身份；reconcile=False 只动名单里的库）
 aios_db.model.ensure("24381_100677", force=True)   # 单个 refno 生成（向后兼容入口，等价 generate([refno])["results"][0]）
 aios_db.model.generate(["24381/100677"], force=True)  # 范围生成（同 POST /model/generate，支持容器/分组，多根按根去重；单个范围失败记进 failed_scopes）
 aios_db.model.ensure_dbnum(7997, force=False)  # memory-routed 整库生成；database-routed 需 force=True 重建（排空共享队列，不受 timeout_secs 约束）
@@ -116,7 +117,7 @@ aios_db.spatial.persist()                      # 树脏了就落盘（force=True
 
 # 观察面（连接层即可，服务在跑也能用）：
 aios_db.incr.resolve_window(f)                 # 预览下一增量窗口（不执行）
-aios_db.incr.queue_status()                    # 本进程队列 {paused, rows}；row.intent=apply_window|reinitialize
+aios_db.incr.queue_status()                    # 本进程队列 {paused, epoch_id, blocked_by_phase, blockers, shadowed, rows}；row.intent=apply_window|reinitialize
 aios_db.incr.release_source_handles()          # 丢掉缓存的源文件句柄 {tree, attr, read_view, model_input, total}
 aios_db.spatial.tree_status()                  # 空间树 16 键指纹 {state, ready, entries, drift, startup_verdict, …}
 aios_db.room.code("24381_100677")              # 房间编码（无归属 None）
@@ -208,6 +209,16 @@ conftest 用 `tests/DbOption-roomtest`（v_port=8071 的一次性内存实例）
   已不调用的整窗旧形态（ADR-080 改为单元级发布）。范围生成改用 `model.generate`，整库改用
   `model.ensure_dbnum`（database 路由要 `force=True`），增量窗口改用 `incr.apply_file` / `incr.execute_manual`
   （模型在 dbnum 任务内就地生成）。
+- `incr.execute_manual` 对齐 `POST /api/v1/update/execute`：摄入形态扫描入队后在排空前同步跑目录版本核对与生成器
+  身份核对（回执 `catalogue_reconcile` / `generator_reconcile`），它们排出的模型重算随同一次排空做完。两项核对的
+  范围是整个 MDB、不受 `dbnums` 限制：生成器指纹变了（换过 vendor 几何库）的库在
+  `model_rebuild_on_generator_change` 开着时会被整库重排并当场重算，只想动名单里的库传 `reconcile=False`。
+  读透形态与 HTTP 同形：不扫描、不排数据批次、不推 `applied_sesno`，只做模型覆盖复核（回执 `coverage`）并
+  刷新已打开的属性缓存（`attribute_cache`，没打开过为 `None`）。还差 HTTP 的一步：对
+  `receipt.model_retry_released` 里那些库立即重排模型补算（`manual_update::requeue_released_model_catch_up`
+  在 src 里是 crate 内可见），绑定只在 `receipt.warnings` 里点名；要马上补算请对在跑服务调
+  `POST /api/v1/update/execute`，或用 `model.ensure_dbnum` 整库重建。绑定不起批次 worker，执行里的
+  `arm_auto_work` 只让进程状态与服务一致，不放行挂起（`held`）的队列行。
 - 零售组合（`apply_file` / `model.generate`）收工前只需 `spatial.persist()` 把内存树写盘；
   `incr.drain_data` / `incr.drain_side_effects` / `room.drain|enqueue` / `spatial.status|reconcile`
   与 `db.pending_model_units|window_blocks|root_attempts` 随第二条异步账退役（ADR-072 D5）。
