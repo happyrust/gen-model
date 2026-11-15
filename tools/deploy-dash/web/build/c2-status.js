@@ -280,6 +280,13 @@ function deriveProblems(st, trend, live) {
         act: beHref ? { label: '打开后端设置页', href: beHref } : null });
     }
   }
+  if (be && be.state === 'ok' && bh && bh.room_status === 'blocked') {
+    const detail = bh.room_error || (bh.room_problems && bh.room_problems[0]) || '请先重新初始化房间模型';
+    out.push({ rank: 4, sev: 'bad', key: 'room-blocked', svc: 'backend', text: `房间模型未通过 · ${detail}`, sub: '生成模型之前要先重新初始化房间模型', act: { label: '重新初始化房间模型', run: () => confirmRebuildRooms() } });
+  } else if (be && be.state === 'ok' && bh && bh.room_status === 'degraded') {
+    const detail = (bh.room_problems && bh.room_problems[0]) || bh.room_error || (bh.room_owed_dbnums ? `还欠 ${bh.room_owed_dbnums} 个库` : '房间数据有缺口');
+    out.push({ rank: 5, sev: 'warn', key: 'room-degraded', svc: 'backend', text: `房间模型有缺口 · ${detail}`, sub: '可以重新初始化，或在生成模型时确认忽略缺口', act: { label: '重新初始化房间模型', run: () => confirmRebuildRooms() } });
+  }
   const fails = (st.jobs_summary && st.jobs_summary.failures_24h) || [];
   if (fails.length) {
     const opsHref = st.urls ? safeUrl(st.urls.ops) : '';
@@ -318,7 +325,7 @@ function deriveOverall(st, problems) {
   if ((job && ['down', 'stop'].includes(job.kind)) || /(^|\W)down(\W|$)/.test(lockCmd)) return { key: 'stopping', word: '停止中', icon: '', tone: 'busy', count };
   if (!en.some(hasProc)) return { key: 'stopped', word: '已停止', icon: 'square', tone: 'off', count };
   const red = problems.some(p => p.sev === 'bad');
-  const degraded = problems.some(p => p.key === 'degraded');
+  const degraded = problems.some(p => p.key === 'degraded' || p.key === 'room-degraded');
   if (en.length && okN === en.length && !degraded && !red) return { key: 'ok', word: '全部正常', icon: 'check', tone: 'ok', count };
   return { key: 'partial', word: '部分异常', icon: red ? 'x' : 'alert', tone: red ? 'bad' : 'warn', count };
 }
@@ -451,6 +458,7 @@ function renderStatus(st) {
   renderJobBanner(job);
   renderKpis(st, ctx);
   renderServices(st, ctx);
+  renderRoom(st);
   renderFooter(st);
   renderFleetSidebar();
   Tip.sync();
@@ -496,6 +504,7 @@ function renderEmpty(cs) {
     ? '<tr><td colspan="8"><span class="skel skel-bar"></span></td></tr>'.repeat(4)
     : '<tr><td colspan="8" class="empty-cell">还没有拿到过这台服务器的状态</td></tr>';
   if (tbody._h !== html) { tbody.innerHTML = html; tbody._h = html; }
+  renderRoom(null);
   setText('top-host', activeBase ? hostOf(activeBase) : location.host);
   setHidden('top-proj', true);
   setText('foot-left', '运行目录 —');
@@ -503,6 +512,44 @@ function renderEmpty(cs) {
   renderFleetSidebar();
 }
 
+function roomWord(status) {
+  return { ready: '已就绪', loading: '初始化中', degraded: '有缺口', blocked: '未通过', unsupported: '不支持', disabled: '已关闭' }[status] || '未知';
+}
+function roomPhaseWord(phase) {
+  return { 'startup-pending': '等待启动', 'spatial-tree': '空间树', 'source-snapshot': '读取房间数据', 'mesh-warm': '预热网格', 'edge-recompute': '重算房间关系' }[phase] || phase || '';
+}
+function renderRoom(st) {
+  const b = st && st.backend;
+  const status = (b && b.room_status) || '';
+  const badge = byId('room-badge');
+  const err = byId('room-error');
+  if (!status) {
+    badge.className = 'st-pill off';
+    badge.textContent = '未知';
+    setText('room-counts', '');
+    setText('room-line', st ? '健康接口没有房间模型状态' : '还没有房间模型状态');
+    setText('room-phase', '');
+    err.textContent = '';
+    err.className = 'room-err';
+    setOff('btn-room-rebuild', true, st ? '后端没有报告房间模型' : '');
+    return;
+  }
+  const edge = !!b.room_edge_recompute_in_flight;
+  const tone = status === 'ready' ? 'ok' : (status === 'loading' || edge) ? 'busy' : status === 'blocked' ? 'bad' : (status === 'degraded' || status === 'unsupported') ? 'warn' : 'off';
+  badge.className = 'st-pill ' + tone;
+  badge.textContent = roomWord(status);
+  const rooms = b.room_rooms || 0, ready = b.room_panels_ready || 0, total = b.room_panels_total || 0;
+  setText('room-counts', `${rooms} 间房 · ${ready}/${total} 块面板`);
+  const phase = roomPhaseWord(edge ? 'edge-recompute' : (b.room_phase || ''));
+  setText('room-line', status === 'ready' ? `就绪 ${rooms} 间房` : (status === 'loading' || edge) ? (phase ? `初始化中 · ${phase}` : '初始化中') : roomWord(status));
+  setText('room-phase', (status === 'loading' || edge) && phase ? `当前阶段：${phase}` : '');
+  const detail = b.room_error || ((b.room_problems && b.room_problems[0]) || '');
+  err.textContent = (status === 'blocked' || status === 'degraded' || status === 'unsupported') ? detail : '';
+  err.className = 'room-err' + (status === 'degraded' ? ' warn' : '');
+  const up = (st.services || []).some(s => s.name === 'backend' && s.state === 'ok');
+  const busy = !!activeJob(st);
+  setOff('btn-room-rebuild', !up || busy, !up ? '后端没在跑' : (busy ? '有任务在跑' : ''));
+}
 function renderTop(st) {
   const name = (st.stack && st.stack.name) || '';
   const host = byId('top-host');

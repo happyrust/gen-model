@@ -378,19 +378,23 @@ fn section<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
 }
 
 /// lazy-startup L3（`docs/plans/2026-09-12-lazy-startup-dev-plan.md` §3.3）：启动链不再预热元素骨架。
-/// `run_cli` / `run_read_through_core` / `prepare_room_resident_at_startup` 三段里没有
-/// `mdb_memory_store::ensure(`、没有 `scan_elements(`；两条启动链都经 `startup_route_directory` 打
-/// 路由目录横幅（零元素 I/O + 核头），房间屏障的 dbnum 清单来自路由目录而不是元素表。
-/// 2 s 循环的 `refresh_if_stale` / `get` 是 L4 的活，这里不禁。
+/// `run_cli` / `run_read_through_core` / `prepare_and_settle_startup_rooms` /
+/// `prepare_room_resident_at_startup` 四段里没有 `mdb_memory_store::ensure(`、没有 `scan_elements(`、
+/// 没有 `MdbMemoryStore`。两条启动链都调用 `prepare_and_settle_startup_rooms`，该函数内部立刻调用
+/// `prepare_room_resident_at_startup(db_option).await`（去空白比对，换行不放行少一环的调用）。
+/// 两条启动链都经 `startup_route_directory` 打路由目录横幅（零元素 I/O + 核头），房间屏障的
+/// dbnum 清单来自路由目录而不是元素表。2 s 循环的 `refresh_if_stale` / `get` 是 L4 的活，这里不禁。
 #[test]
 fn startup_chain_does_not_prewarm_the_element_skeleton() {
     let code = LIB.replace("\r\n", "\n");
     let run_cli = function_body(&code, "pub async fn run_cli(");
     let core = function_body(&code, "async fn run_read_through_core(");
+    let settle = function_body(&code, "async fn prepare_and_settle_startup_rooms(");
     let rooms = function_body(&code, "async fn prepare_room_resident_at_startup(");
     for (name, body) in [
         ("run_cli", run_cli),
         ("run_read_through_core", core),
+        ("prepare_and_settle_startup_rooms", settle),
         ("prepare_room_resident_at_startup", rooms),
     ] {
         assert!(
@@ -405,7 +409,22 @@ fn startup_chain_does_not_prewarm_the_element_skeleton() {
     }
     assert!(run_cli.contains("startup_route_directory(&db_option)"));
     assert!(core.contains("startup_route_directory(&db_option)"));
-    assert!(core.contains("prepare_room_resident_at_startup(&db_option).await"));
+    // 收口调用可能被 rustfmt 拆行；去空白只忽略空白，参数与 `.await` 少一环仍然失败。
+    let run_cli_flat = without_space(run_cli);
+    let core_flat = without_space(core);
+    let settle_call = "prepare_and_settle_startup_rooms(&db_option,initialization,rooms_required).await";
+    assert!(
+        run_cli_flat.contains(settle_call),
+        "run_cli 必须调用 prepare_and_settle_startup_rooms(&db_option, initialization, rooms_required).await"
+    );
+    assert!(
+        core_flat.contains(settle_call),
+        "run_read_through_core 必须调用 prepare_and_settle_startup_rooms(&db_option, initialization, rooms_required).await"
+    );
+    assert!(
+        without_space(settle).contains("prepare_room_resident_at_startup(db_option).await"),
+        "prepare_and_settle_startup_rooms 必须调用 prepare_room_resident_at_startup(db_option).await"
+    );
 
     let directory = function_body(&code, "fn startup_route_directory(");
     assert!(directory.contains("MdbRouteDirectory::from_membership("));

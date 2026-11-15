@@ -1462,7 +1462,7 @@ fn h_job_cancel(sh: &Shared, req: &Request, id: &str) -> Response {
 /// 哪些任务算危险操作（设计第 10 节第 9 条）：`down`（含 `-Force`）、`stop`、运行中的 `restart`、`init`、`configure`。
 fn needs_confirm(jr: &JobRequest, stack: Option<&crate::backend::StackState>) -> bool {
     match jr.kind {
-        JobKindName::Down | JobKindName::Stop | JobKindName::Init | JobKindName::Configure => true,
+        JobKindName::Down | JobKindName::Stop | JobKindName::Init | JobKindName::RebuildRooms | JobKindName::Configure => true,
         // 升级类都算危险操作（设计 4.6）。
         JobKindName::Upgrade | JobKindName::Rollback | JobKindName::UpgradeAgent => true,
         JobKindName::Restart => match (stack, jr.args.service) {
@@ -1493,7 +1493,11 @@ fn plan(jr: &JobRequest) -> Result<(String, Vec<BackendCommand>), String> {
         JobKindName::Start => vec![BackendCommand::StartService(svc()?)],
         JobKindName::Stop => vec![BackendCommand::StopService { svc: svc()?, force }],
         JobKindName::Restart => vec![BackendCommand::RestartService(svc()?)],
-        JobKindName::Init => vec![BackendCommand::Init(dbnums()?)],
+        JobKindName::Init => {
+            let allow = jr.args.allow_degraded_rooms.unwrap_or(false);
+            vec![BackendCommand::Init { dbnums: dbnums()?, allow_degraded_rooms: allow }]
+        }
+        JobKindName::RebuildRooms => vec![BackendCommand::RebuildRooms],
         JobKindName::Doctor => vec![BackendCommand::Doctor],
         JobKindName::Configure => {
             let p = jr.args.project.clone().ok_or("要给 args.project（[project] 那几项）")?;
@@ -1504,7 +1508,7 @@ fn plan(jr: &JobRequest) -> Result<(String, Vec<BackendCommand>), String> {
         JobKindName::IncrementalUpdate => vec![BackendCommand::IncrementalUpdate(dbnums()?)],
         // 升级类（设计 4.6）：由代理自己跑（不进后端命令链），见 `run_upgrade_job`。
         JobKindName::Upgrade | JobKindName::Rollback | JobKindName::UpgradeAgent => Vec::new(),
-        JobKindName::Unknown => return Err("不认识这个 kind；可选 up、down、start、stop、restart、init、doctor、configure、preview_update、incremental_update、upgrade、rollback、upgrade_agent".into()),
+        JobKindName::Unknown => return Err("不认识这个 kind；可选 up、down、start、stop、restart、init、rebuild_rooms、doctor、configure、preview_update、incremental_update、upgrade、rollback、upgrade_agent".into()),
     };
     Ok((label, chain))
 }
@@ -1563,9 +1567,17 @@ async fn submit_job(sh: &Arc<Shared>, req: &Request, jr: JobRequest) -> Response
             );
         }
     }
-    if jr.kind == JobKindName::Init && !sh.mock && !stack.as_ref().is_some_and(|s| s.backend_ok()) {
+    if matches!(jr.kind, JobKindName::Init | JobKindName::RebuildRooms) && !sh.mock && !stack.as_ref().is_some_and(|s| s.backend_ok()) {
         sh.audit(req, &action, args, None, Some(jr.confirm), "backend_down");
-        return err(409, code::BACKEND_DOWN, "后端没在跑：先一键启动，再生成模型");
+        let message = if jr.kind == JobKindName::RebuildRooms { "后端没在跑：先一键启动，再重新初始化房间模型" } else { "后端没在跑：先一键启动，再生成模型" };
+        return err(409, code::BACKEND_DOWN, message);
+    }
+    if jr.kind == JobKindName::Init {
+        let allow = jr.args.allow_degraded_rooms.unwrap_or(false);
+        if let Some(msg) = stack.as_ref().and_then(|s| s.backend.as_ref()).and_then(|b| b.room_init_block(allow)) {
+            sh.audit(req, &action, args, None, Some(jr.confirm), "room_gate");
+            return err(409, code::ROOM_GATE, msg);
+        }
     }
     // 升级类：要升级密钥的签名（设计 4.6），再校验参数与会话状态
     if jr.kind.is_upgrade() {

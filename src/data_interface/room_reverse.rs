@@ -516,6 +516,38 @@ pub(crate) fn clear_consumed(dbnum: u32, consumed: &[RoomRoots]) -> (usize, usiz
     (before - left, left)
 }
 
+/// 整库房间重算盖章（代号 `stamped_gen`）成功后清理已被本代覆盖的停放记录：
+/// 去掉开工前快照 `before` 中已处理的元素，同时撤掉终点恰为 `stamped_gen` 的段；
+/// 重算期间并发停入的更晚代（`to_generation != stamped_gen`）完整保留。
+pub(crate) fn clear_covered_by_stamp(
+    dbnum: u32,
+    before: &[RoomRoots],
+    stamped_gen: &str,
+) -> (usize, usize) {
+    let mut slots = parked_write();
+    let Some(slot) = slots.get_mut(&dbnum) else {
+        return (0, 0);
+    };
+    let initial = slot.len();
+    slot.retain(|parked| parked.to_generation != stamped_gen);
+    for entry in before {
+        if let Some(parked) = slot.iter_mut().find(|parked| {
+            parked.from_generation == entry.from_generation
+                && parked.to_generation == entry.to_generation
+        }) {
+            parked
+                .elements
+                .retain(|element, _| !entry.elements.contains_key(element));
+        }
+    }
+    slot.retain(|parked| !parked.elements.is_empty());
+    let left = slot.len();
+    if left == 0 {
+        slots.remove(&dbnum);
+    }
+    (initial - left, left)
+}
+
 /// 消费停放物（U3 b 档）：链上各段的元素（带祖先链）与本库 `DbSet@T` 的根清单求交，得要重算的根（去重、按打包
 /// refno 序）。折不出根的元素进第二个返回值（连同停放方带来的祖先链）——那一段的答案对不上本库此刻的根清单（元素 /
 /// 根已删、停放方没取到祖先链、根在生成范围之外），调用方再按 M2 / M2-S 分类，说不了的才退整库；不静默丢。不回库：
@@ -1236,5 +1268,24 @@ mod tests {
             predicate,
             "(aabb.d.mins[0] <= 4 AND aabb.d.maxs[0] >= 1 AND aabb.d.mins[1] <= 5 AND aabb.d.maxs[1] >= 2 AND aabb.d.mins[2] <= 6 AND aabb.d.maxs[2] >= 3)"
         );
+    }
+
+    #[test]
+    fn clear_covered_by_stamp_drops_before_and_stamped_gen_but_keeps_newer_parked_segments() {
+        let db = 9_004;
+        clear(db);
+        park(db, parked("g1", "g2", 7_998, &[(24_387, 1)]));
+        let before = pending(db);
+        // 整库重算期间并发并入 g1->g2 新元素、以及更晚一代 g2->g3：
+        park(db, parked("g1", "g2", 7_998, &[(24_387, 2)]));
+        park(db, parked("g2", "g3", 7_998, &[(24_387, 3)]));
+
+        let (removed, left) = clear_covered_by_stamp(db, &before, "g2");
+        assert_eq!((removed, left), (1, 1));
+        let remaining = pending(db);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].from_generation, "g2");
+        assert_eq!(remaining[0].to_generation, "g3");
+        clear(db);
     }
 }

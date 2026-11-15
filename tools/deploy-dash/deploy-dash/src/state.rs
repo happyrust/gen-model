@@ -306,6 +306,8 @@ pub enum Fix {
     ViewJobs,
     OpenLogsDir,
     ViewDoctor,
+    /// 重新初始化房间参照模型（先弹确认框）。
+    RebuildRooms,
 }
 
 #[derive(Clone, Debug)]
@@ -689,6 +691,43 @@ impl DashState {
                 fix: Fix::ViewSvc(Svc::Backend),
                 fix_label: "看后端".into(),
             });
+        }
+        if self.backend_up()
+            && let Some(b) = snap.backend.as_ref()
+        {
+            if b.room_status == "blocked" {
+                let detail = if !b.room_error.is_empty() {
+                    b.room_error.clone()
+                } else {
+                    b.room_problems.first().cloned().unwrap_or_else(|| "请先重新初始化房间模型".into())
+                };
+                out.push(Problem {
+                    sev: Sev::Red,
+                    rank: 15,
+                    machine_only: false,
+                    text: format!("房间模型未通过 · {detail}"),
+                    fix: Fix::RebuildRooms,
+                    fix_label: "重新初始化房间模型".into(),
+                });
+            } else if b.room_status == "degraded" {
+                let detail = if let Some(p) = b.room_problems.first() {
+                    p.clone()
+                } else if !b.room_error.is_empty() {
+                    b.room_error.clone()
+                } else if b.room_owed_dbnums > 0 {
+                    format!("还欠 {} 个库", b.room_owed_dbnums)
+                } else {
+                    "房间数据有缺口".into()
+                };
+                out.push(Problem {
+                    sev: Sev::Amber,
+                    rank: 35,
+                    machine_only: false,
+                    text: format!("房间模型有缺口 · {detail}"),
+                    fix: Fix::RebuildRooms,
+                    fix_label: "重新初始化房间模型".into(),
+                });
+            }
         }
         if let Some(j) = &self.backend_jobs
             && self.backend_up()

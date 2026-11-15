@@ -368,6 +368,45 @@ impl DashApp {
                 .item("批处理线程", SharedString::from(if b.worker_alive { format!("活着，空闲 {} 秒", b.worker_idle_secs) } else { "没有心跳".to_string() }), 1)
                 .item("HTTP 请求数", SharedString::from(b.requests_total.map(format::thousands).map(|n| format!("{n}（模拟；后端现在没有这项，待接）")).unwrap_or_else(|| "待接".into())), 1);
         }
+        let room_section = (svc == Svc::Backend)
+            .then(|| self.st.snapshot.as_ref().and_then(|s| s.backend.clone()))
+            .flatten()
+            .filter(|b| b.room_known())
+            .map(|b| {
+                let tone = match b.room_status.as_str() {
+                    "blocked" | "unsupported" => t.bad_text,
+                    "degraded" => t.warn_text,
+                    "ready" => t.ok,
+                    _ => t.accent,
+                };
+                let headline = crate::model::room_headline(&b.room_status, &b.room_phase, b.room_rooms);
+                let counts = crate::model::room_counts(b.room_rooms, b.room_panels_ready, b.room_panels_total);
+                let w = weak.clone();
+                let busy = self.st.job.is_some();
+                let up = self.st.backend_up();
+                let mut body = v_flex()
+                    .w_full()
+                    .gap_1p5()
+                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(tone).child(headline))
+                    .child(div().text_xs().text_color(t.muted).font_features(tnum()).child(counts));
+                if !b.room_error.is_empty() {
+                    body = body.child(div().text_xs().text_color(tone).child(b.room_error.clone()));
+                }
+                for p in b.room_problems.iter().take(4) {
+                    body = body.child(div().text_xs().text_color(t.ink2).child(p.clone()));
+                }
+                body = body.child(
+                    Button::new("room-rebuild")
+                        .outline()
+                        .small()
+                        .label("重新初始化房间模型…")
+                        .disabled(busy || !up)
+                        .on_click(move |_, window, cx| {
+                            let _ = w.update(cx, |app, cx| app.confirm_rebuild_rooms(window, cx));
+                        }),
+                );
+                section(t, "房间模型", body)
+            });
 
         let urls = self.st.snapshot.as_ref().map(|s| s.urls.clone()).unwrap_or_default();
         let setup_url = if urls.backend.trim().is_empty() {
@@ -408,6 +447,7 @@ impl DashApp {
                     .child(marks::trend(mem, t.accent, Some(mem_top.max(0.1)), mem_refs, format::gb(mem_top.max(0.1)), t)),
             )
             .child(section(t, "信息", info))
+            .when_some(room_section, |this, s| this.child(s))
             .when(!log_path.is_empty(), |this| this.child(section(t, "日志文件", log_row)))
             .when(!links.is_empty(), |this| {
                 this.child(h_flex().gap_4().children(links.into_iter().enumerate().map(|(k, (label, url))| {
@@ -513,7 +553,16 @@ impl DashApp {
                 let checked = *checked;
                 let _ = w0.update(cx, |app, cx| app.toggle_generate(checked, window, cx));
             });
-        let mut explain = String::from("只给勾选的库生成。生成 = stack init：把这个库解析进数据库，并生成它的模型（后端里这是一件事，分不开）；系统库和字典库后端会一并解析，但不生成模型。");
+        let room = self.st.snapshot.as_ref().and_then(|s| s.backend.as_ref());
+        let room_status = room.map(|b| b.room_status.as_str()).unwrap_or("");
+        let room_edge = room.is_some_and(|b| b.room_edge_recompute_in_flight);
+        let degraded = room_status == "degraded";
+        let hard = room_status == "loading" || room_status == "blocked" || room_edge;
+        let gate = crate::model::room_init_block(room_status, room_edge, self.allow_degraded_rooms);
+        let room_detail = room
+            .map(|b| if !b.room_error.is_empty() { b.room_error.clone() } else { b.room_problems.first().cloned().unwrap_or_default() })
+            .unwrap_or_default();
+        let mut explain = String::from("只给勾选的库生成。生成 = stack init：把这个库解析进数据库，并生成它的模型（后端里这是一件事，分不开）；系统库和字典库后端会一并解析，但不生成模型。生成模型时会自动计算房间关系。");
         if incr == Some(false) {
             explain += "增量同步现在关着：生成要走同一条批次队列，生成期间先临时打开，生成完再关回。";
         }
@@ -644,7 +693,7 @@ impl DashApp {
                     .icon(IconName::Play)
                     .label(format!("生成 {n} 个库的模型"))
                     .accessibility_label(format!("生成 {n} 个库的模型"))
-                    .disabled(!enabled || n == 0 || busy || !backend_up)
+                    .disabled(!enabled || n == 0 || busy || !backend_up || hard || (degraded && !self.allow_degraded_rooms))
                     .on_click(move |_, _, cx| {
                         let _ = w2.update(cx, |app, cx| app.start_generate(cx));
                     }),
@@ -658,6 +707,41 @@ impl DashApp {
             .child(div().text_xs().text_color(t.muted).child(explain))
             .when_some(progress, |this, p| this.child(p))
             .child(list)
+            .when(hard || degraded, |this| {
+                let tone = if room_status == "blocked" { t.bad_text } else if degraded { t.warn_text } else { t.accent };
+                let text = if room_detail.is_empty() { gate.unwrap_or("").to_string() } else { format!("{} {}", gate.unwrap_or(""), room_detail) };
+                let w_box = weak.clone();
+                let w_btn = weak.clone();
+                this.child(
+                    v_flex()
+                        .w_full()
+                        .gap_2()
+                        .child(note(t, IconName::TriangleAlert, text.trim(), tone))
+                        .when(degraded, |row| {
+                            row.child(
+                                Checkbox::new("gen-allow-degraded")
+                                    .label("已知悉房间模型缺口，允许继续生成模型")
+                                    .checked(self.allow_degraded_rooms)
+                                    .on_click(move |checked: &bool, _, cx| {
+                                        let checked = *checked;
+                                        let _ = w_box.update(cx, |app, cx| {
+                                            app.allow_degraded_rooms = checked;
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                        })
+                        .child(
+                            Button::new("gen-rebuild-rooms")
+                                .outline()
+                                .label("重新初始化房间模型")
+                                .disabled(busy || !backend_up)
+                                .on_click(move |_, window, cx| {
+                                    let _ = w_btn.update(cx, |app, cx| app.confirm_rebuild_rooms(window, cx));
+                                }),
+                        ),
+                )
+            })
             .child(div().pt_3().pb_4().border_t_1().border_color(t.line).child(footer))
             .into_any_element()
     }

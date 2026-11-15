@@ -785,4 +785,187 @@ mod tests {
             "deleted 字段为 NONE 的老记录不能被一起滤掉（`!deleted` 会误杀）"
         );
     }
+
+    /// 跨库房间查询闭环：
+    /// (a) 当房间库（如 7997）尚未执行属性与模型入库（`pe` 无面板/FRMW 行、`inst_relate` 无面板行）时，
+    ///     仅凭常驻模型同步的 `room_panel_anchor` + 构件库（如 8000）的 `room_relate`，
+    ///     `fn::room_code`、`fn::room_height`、`fn::room_top_height` 即可返回准确的房间码与标高；
+    /// (b) 一旦 7997 完成入库（包含 `0.0` 标高的 `inst_relate` 以及 `/BPENCODEID` UDA 覆盖），
+    ///     实时 `pe` 与 `inst_relate` 完全优先于锚点回退。
+    #[cfg(feature = "project_hd")]
+    #[tokio::test]
+    async fn uninitialized_room_library_falls_back_to_panel_anchor_and_yields_to_live_pe_when_loaded()
+    {
+        use crate::fast_model::room_anchor_sync::sync_room_anchors_on;
+        use crate::fast_model::room_model::room_panel_map_from_groups;
+        use crate::fast_model::room_resident::{
+            MeshCache, ResidentForm, ResidentManifest, ResidentRoomModel,
+        };
+        use crate::fast_model::room_topology::RoomGroup;
+        use aios_core::{GeomInstQuery, ModelHashInst, RefnoEnum};
+        use bevy_transform::components::Transform;
+        use parry3d::bounding_volume::Aabb;
+        use parry3d::math::Point;
+        use std::sync::Arc;
+        use surrealdb::engine::any::connect;
+
+        let db = connect("mem://").await.expect("mem boots");
+        db.use_ns("test")
+            .use_db("embedded_surql_anchor_fallback")
+            .await
+            .expect("select fixture db");
+        define_embedded_functions_on(&db)
+            .await
+            .expect("embedded load succeeds");
+
+        let room = RefnoEnum::from("24381_100");
+        let panel = RefnoEnum::from("24381_101");
+        let panel_no_geom = RefnoEnum::from("24381_102");
+        let groups = vec![RoomGroup {
+            room,
+            name: "/1RX-RM01-R144-VOLU".into(),
+            panels: vec![panel, panel_no_geom],
+        }];
+        let map = room_panel_map_from_groups(
+            vec![(room, "R144".to_string(), vec![panel, panel_no_geom])],
+            |_| true,
+        );
+        let model = ResidentRoomModel::assemble(
+            ResidentManifest {
+                form: ResidentForm::Published,
+                key: "k-anchor".into(),
+            },
+            groups,
+            map,
+            vec![GeomInstQuery {
+                refno: panel,
+                old_refno: None,
+                owner: room,
+                world_aabb: Aabb::new(
+                    Point::new(0.0, 0.0, -20.0),
+                    Point::new(5000.0, 4000.0, 2705.0),
+                ),
+                world_trans: Transform::IDENTITY,
+                insts: vec![ModelHashInst {
+                    geo_hash: "box".into(),
+                    transform: Transform::IDENTITY,
+                    ..Default::default()
+                }],
+                has_neg: false,
+                generic: "PANE".into(),
+                pts: None,
+                date: None,
+            }],
+            Arc::new(MeshCache::default()),
+        );
+
+        sync_room_anchors_on(&db, &model)
+            .await
+            .expect("sync anchors");
+
+        // (a) 7997 (24381_*) 在 `pe` 与 `inst_relate` 中均 0 行；只写入 8000 (24384_*) 构件及 `room_relate`。
+        db.query(
+            "CREATE pe:⟨24384_500⟩ SET dbnum = 8000, noun = 'TUBI', name = '/8000-T1';
+             CREATE pe:⟨24384_600⟩ SET dbnum = 8000, noun = 'EQUI', name = '/8000-E1';
+             CREATE pe:⟨24384_601⟩ SET dbnum = 8000, noun = 'BOX', name = '';
+             RELATE pe:⟨24384_601⟩->pe_owner->pe:⟨24384_600⟩;
+             CREATE pe:⟨24384_700⟩ SET dbnum = 8000, noun = 'TUBI', name = '/8000-T2';
+             RELATE pe:⟨24381_101⟩->room_relate->pe:⟨24384_500⟩
+                 SET room_num = 'R144', inside_count = 8, center_dist = 120.0;
+             RELATE pe:⟨24381_101⟩->room_relate->pe:⟨24384_601⟩
+                 SET room_num = 'R144', inside_count = 8, center_dist = 80.0;
+             RELATE pe:⟨24381_102⟩->room_relate->pe:⟨24384_700⟩
+                 SET room_num = 'R144', inside_count = 8, center_dist = 90.0;",
+        )
+        .await
+        .expect("8000 fixture transport")
+        .check()
+        .expect("8000 fixture statements");
+
+        let mut phase_a = db
+            .query(
+                "RETURN fn::room_code(pe:⟨24384_500⟩);
+                 RETURN fn::room_code(pe:⟨24384_600⟩);
+                 RETURN fn::room_height(pe:⟨24384_500⟩);
+                 RETURN fn::room_top_height(pe:⟨24384_500⟩);
+                 RETURN fn::room_height(pe:⟨24384_700⟩);",
+            )
+            .await
+            .expect("phase a probes reach db")
+            .check()
+            .expect("phase a probes execute");
+        let leaf_code: Option<serde_json::Value> = phase_a.take(0).unwrap();
+        let equi_code: Option<serde_json::Value> = phase_a.take(1).unwrap();
+        let bottom: Vec<f32> = phase_a.take(2).unwrap();
+        let top: Vec<f32> = phase_a.take(3).unwrap();
+        let missing_geom_bottom: Vec<f32> = phase_a.take(4).unwrap();
+        assert_eq!(first_code(&leaf_code).as_deref(), Some("1RX-R144"));
+        assert_eq!(first_code(&equi_code).as_deref(), Some("1RX-R144"));
+        assert_eq!(bottom, vec![-20.0]);
+        assert_eq!(top, vec![2705.0]);
+        assert!(
+            missing_geom_bottom.is_empty(),
+            "无几何面板的 NONE 必须被滤掉，保证 Vec<f32> 解码成功"
+        );
+
+        // (b1) 7997 入库：实时 `pe` 名称与 `inst_relate`（刻意测 0.0 底标高不被 `??` 误当空值跳过）优先于锚点。
+        db.query(
+            "CREATE pe:⟨24381_100⟩ SET dbnum = 7997, noun = 'FRMW', name = '/2AB-RM01-R144-VOLU';
+             CREATE pe:⟨24381_101⟩ SET dbnum = 7997, noun = 'PANE', name = '', owner = pe:⟨24381_100⟩;
+             CREATE inst_relate:⟨24381_101⟩ SET in = pe:⟨24381_101⟩, dbnum = 7997,
+                 aabb_d = { mins: [0.0, 0.0, 0.0], maxs: [5000.0, 4000.0, 3100.0] };",
+        )
+        .await
+        .expect("7997 live rows transport")
+        .check()
+        .expect("7997 live rows statements");
+
+        let mut phase_b1 = db
+            .query(
+                "RETURN fn::room_code(pe:⟨24384_500⟩);
+                 RETURN fn::room_height(pe:⟨24384_500⟩);
+                 RETURN fn::room_top_height(pe:⟨24384_500⟩);",
+            )
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let live_code: Option<serde_json::Value> = phase_b1.take(0).unwrap();
+        let live_bottom: Vec<f32> = phase_b1.take(1).unwrap();
+        let live_top: Vec<f32> = phase_b1.take(2).unwrap();
+        assert_eq!(
+            first_code(&live_code).as_deref(),
+            Some("2AB-R144"),
+            "7997 入库后实时 pe 属主名优先于 room_panel_anchor"
+        );
+        assert_eq!(
+            live_bottom,
+            vec![0.0],
+            "7997 入库后 inst_relate 的 0.0 标高优先于锚点的 -20.0"
+        );
+        assert_eq!(live_top, vec![3100.0]);
+
+        // (b2) 7997 FRMW 挂 `/BPENCODEID` UDA 时，UDA 完全优先。
+        db.query(
+            "CREATE UDA:⟨bpencodeid⟩ SET NAME = '/BPENCODEID', UHIDE = false;
+             CREATE ATT_UDA:⟨24381_100⟩ SET udas = [{ u: UDA:⟨bpencodeid⟩, v: { UTEXT: 'UDA-R999' } }];",
+        )
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+
+        let mut phase_b2 = db
+            .query("RETURN fn::room_code(pe:⟨24384_500⟩);")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let uda_code: Option<serde_json::Value> = phase_b2.take(0).unwrap();
+        assert_eq!(
+            first_code(&uda_code).as_deref(),
+            Some("UDA-R999"),
+            "/BPENCODEID UDA 优先于属主名与锚点"
+        );
+    }
 }

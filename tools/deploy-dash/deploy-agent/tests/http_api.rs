@@ -1106,3 +1106,135 @@ async fn unauthorized_flood_does_not_stall_and_queue_ignores_info_warning() {
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
+
+fn with_room(status: &str, edge: bool, problems: &[&str]) -> StackState {
+    let mut st = stack_state(true);
+    st.backend = Some(proto::BackendHealth {
+        status: "ok".into(),
+        room_status: status.into(),
+        room_phase: if edge { "edge-recompute".into() } else if status == "loading" { "source-snapshot".into() } else { String::new() },
+        room_rooms: 12,
+        room_panels_ready: 40,
+        room_panels_total: 40,
+        room_edge_recompute_in_flight: edge,
+        room_owed_dbnums: if status == "degraded" { 2 } else { 0 },
+        room_problems: problems.iter().map(|s| (*s).to_string()).collect(),
+        room_error: problems.first().copied().unwrap_or("").into(),
+        ..Default::default()
+    });
+    st
+}
+
+async fn wait_room(addr: SocketAddr, status: &str) -> proto::BackendHealth {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let s: proto::StatusSnapshot = get(addr, "/v1/status").await.json();
+        if let Some(b) = s.backend.clone()
+            && (b.room_status == status || Instant::now() > deadline)
+        {
+            assert_eq!(b.room_status, status, "房间状态没跟上：{}", b.room_status);
+            return b;
+        }
+        if Instant::now() > deadline {
+            panic!("3 秒内没有房间状态 {status}");
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+fn finish_script(script: &Script, kind: deploy_agent::JobKind) {
+    script.push(BackendEvent::JobStarted { id: 1, kind });
+    script.push(BackendEvent::JobFinished { id: 1, kind, exit_code: 0, message: "完成".into() });
+}
+
+/// 房间门禁挡生成模型；`rebuild_rooms` 要确认；健康摘要带上房间字段。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn room_gate_blocks_init_and_rebuild_rooms_is_a_job() {
+    let root = temp_root("room-gate");
+    let (h, script) = start_scripted(&root).await;
+    let addr = h.local_addr();
+
+    let fresh: proto::StatusSnapshot = get(addr, "/v1/status").await.json();
+    assert_eq!(fresh.backend.unwrap().room_status, "", "老快照没有房间字段时是空串");
+
+    let r = post(addr, "/v1/jobs", r#"{"kind":"init","args":{"dbnums":[1112]}}"#).await;
+    assert_eq!((r.status, r.error()), (409, "confirm_required".to_string()));
+    assert!(script.sent().is_empty(), "没确认就不交给后端");
+
+    let r = post(addr, "/v1/jobs", r#"{"kind":"init","args":{"dbnums":[1112]},"confirm":true}"#).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let id = r.json::<proto::JobAccepted>().job_id;
+    assert_eq!(script.sent(), vec![BackendCommand::Init { dbnums: vec![1112], allow_degraded_rooms: false }]);
+    finish_script(&script, deploy_agent::JobKind::Init);
+    assert_eq!(wait_job(addr, id, 5).await.job.exit_code, Some(0));
+
+    script.push(BackendEvent::Snapshot(Box::new(with_room("blocked", false, &["缺房间树"]))));
+    let b = wait_room(addr, "blocked").await;
+    assert_eq!((b.room_rooms, b.room_panels_ready, b.room_panels_total, b.room_error.as_str()), (12, 40, 40, "缺房间树"));
+    let r = post(addr, "/v1/jobs", r#"{"kind":"init","args":{"dbnums":[1112]},"confirm":true}"#).await;
+    assert_eq!((r.status, r.error()), (409, "room_gate".to_string()), "{}", r.body);
+    assert!(r.json::<proto::ErrorBody>().message.contains("未通过"));
+    assert_eq!(script.sent().len(), 1, "未通过时不交给后端");
+
+    script.push(BackendEvent::Snapshot(Box::new(with_room("loading", false, &[]))));
+    wait_room(addr, "loading").await;
+    let r = post(addr, "/v1/jobs", r#"{"kind":"init","args":{"dbnums":[1112]},"confirm":true}"#).await;
+    assert_eq!(r.error(), "room_gate");
+    assert!(r.json::<proto::ErrorBody>().message.contains("正在初始化"));
+
+    script.push(BackendEvent::Snapshot(Box::new(with_room("ready", true, &[]))));
+    wait_room(addr, "ready").await;
+    let r = post(addr, "/v1/jobs", r#"{"kind":"init","args":{"dbnums":[1112]},"confirm":true}"#).await;
+    assert_eq!(r.error(), "room_gate", "边还在重算时也不能生成：{}", r.body);
+
+    script.push(BackendEvent::Snapshot(Box::new(with_room("degraded", false, &["缺 2 个库的房间"]))));
+    let b = wait_room(addr, "degraded").await;
+    assert_eq!(b.room_owed_dbnums, 2);
+    let r = post(addr, "/v1/jobs", r#"{"kind":"init","args":{"dbnums":[1112]},"confirm":true}"#).await;
+    assert_eq!(r.error(), "room_gate");
+    assert!(r.json::<proto::ErrorBody>().message.contains("缺口"));
+    let r = post(addr, "/v1/jobs", r#"{"kind":"init","args":{"dbnums":[1112],"allow_degraded_rooms":true},"confirm":true}"#).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let id = r.json::<proto::JobAccepted>().job_id;
+    assert_eq!(script.sent().last().cloned(), Some(BackendCommand::Init { dbnums: vec![1112], allow_degraded_rooms: true }));
+    finish_script(&script, deploy_agent::JobKind::Init);
+    assert_eq!(wait_job(addr, id, 5).await.job.exit_code, Some(0));
+
+    let r = post(addr, "/v1/jobs", r#"{"kind":"rebuild_rooms"}"#).await;
+    assert_eq!((r.status, r.error()), (409, "confirm_required".to_string()));
+    let r = post(addr, "/v1/jobs", r#"{"kind":"rebuild_rooms","confirm":true}"#).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let id = r.json::<proto::JobAccepted>().job_id;
+    assert_eq!(script.sent().last().cloned(), Some(BackendCommand::RebuildRooms));
+    finish_script(&script, deploy_agent::JobKind::RebuildRooms);
+    assert_eq!(wait_job(addr, id, 5).await.job.exit_code, Some(0));
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 模拟后端自己把房间重算走完，日志里能看到三个阶段。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mock_rebuild_rooms_reports_stages_and_ready_counts() {
+    let root = temp_root("room-mock");
+    let h = start_mock(&root, FixtureName::RunningHealthy).await;
+    let addr = h.local_addr();
+    let b = wait_room(addr, "ready").await;
+    assert_eq!((b.room_rooms, b.room_panels_ready, b.room_panels_total), (12, 40, 40));
+
+    let r = post(addr, "/v1/jobs", r#"{"kind":"rebuild_rooms","confirm":true}"#).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let id = r.json::<proto::JobAccepted>().job_id;
+    let d = wait_job(addr, id, 20).await;
+    assert_eq!((d.job.state, d.job.exit_code), (JobState::Done, Some(0)), "{:?}", d.job);
+    let out: proto::JobOutput = get(addr, &format!("/v1/jobs/{id}/output?after=0")).await.json();
+    let text = out.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(text.contains("source-snapshot"), "{text}");
+    assert!(text.contains("mesh-warm"), "{text}");
+    assert!(text.contains("edge-recompute"), "{text}");
+    let b = wait_room(addr, "ready").await;
+    assert_eq!(b.room_rooms, 12);
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}

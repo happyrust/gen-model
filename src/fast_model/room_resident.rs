@@ -2523,11 +2523,13 @@ pub(crate) enum ResidentLifecycle {
     },
 }
 
+pub(crate) const STARTUP_NOT_EVALUATED_SOURCE: &str = "startup-not-evaluated";
+
 fn lifecycle_slot() -> &'static RwLock<ResidentLifecycle> {
     static STATE: OnceLock<RwLock<ResidentLifecycle>> = OnceLock::new();
     STATE.get_or_init(|| {
         RwLock::new(ResidentLifecycle::Disabled {
-            source: "startup-not-evaluated".to_string(),
+            source: STARTUP_NOT_EVALUATED_SOURCE.to_string(),
         })
     })
 }
@@ -2661,6 +2663,13 @@ fn record_failure(reason: String) {
 /// 计算器照常冻；此前把它也拦住，一处输入缺失就让之后每个任务的全部根判死。
 pub(crate) fn ensure_ready() -> anyhow::Result<()> {
     match lifecycle() {
+        ResidentLifecycle::Disabled { source }
+            if source == STARTUP_NOT_EVALUATED_SOURCE && crate::options::room_membership() =>
+        {
+            anyhow::bail!(
+                "{RESIDENT_MODEL_UPDATING}: room resident model is not ready (loading:{STARTUP_NOT_EVALUATED_SOURCE})"
+            )
+        }
         ResidentLifecycle::Disabled { .. }
         | ResidentLifecycle::Unsupported { .. }
         | ResidentLifecycle::Ready { .. }
@@ -3292,11 +3301,18 @@ pub(crate) async fn refresh_before_task() -> RoomReferenceRefresh {
         Ok(frozen) => frozen,
         Err(error) => return refresh_failed(installed.as_deref(), &error),
     };
+    let lifecycle_degraded = matches!(lifecycle(), ResidentLifecycle::Degraded { .. });
+    let now = Instant::now();
     if let Some(model) = &installed {
         if model.manifest.key == probe.composite {
-            return RoomReferenceRefresh::Unchanged {
-                key: probe.composite,
-            };
+            let has_problems = !model.problems.is_empty() || lifecycle_degraded;
+            // 无缺口直接命中复用；带缺口（如启动期缺 CATA / 缺 DESI，后续外部补齐而 DESI 会话未变）
+            // 在建模冷却期（>= 30s）与退避门放行后允许重探自愈，避免连发任务逐笔重扫。
+            if !has_problems || !degraded_self_heal_due(model.built_at, &probe.composite, now) {
+                return RoomReferenceRefresh::Unchanged {
+                    key: probe.composite,
+                };
+            }
         }
     }
     // 退避（审核 P3-6）：同一 composite 下上一次重建刚失败、冷却期未到 → 这一轮不重建，按上一次的结论继续。
@@ -3325,31 +3341,47 @@ pub(crate) async fn refresh_before_task() -> RoomReferenceRefresh {
         Ok(outcome) => {
             // 建成了：退避账清掉（下一次失败从 1 数起）。
             set_rebuild_backoff(None);
+            crate::fast_model::room_anchor_sync::sync_room_anchors_best_effort(&outcome.model)
+                .await;
             let previous_generation = installed.as_ref().map(|model| model.input_version());
             let generation = outcome.model.input_version();
+            let generation_changed = previous_generation.as_deref() != Some(generation.as_str());
+            let same_key = installed
+                .as_ref()
+                .is_some_and(|model| model.manifest.key == outcome.model.manifest.key);
+            if outcome.model.problems.is_empty() || generation_changed || !same_key {
+                note_degraded_probe_settled();
+            } else {
+                note_degraded_probe_unchanged(&probe.composite, Instant::now());
+            }
             // 在册视图之差用 `install()` 顺手算的那一份（对着被换下的那一代算的——与 `installed` 是同一份：
             // 本函数持 `refresh_lock`，启动段的 `Loading` 在入口已挡开），不再对同两份视图算第二遍（P3-7）。
             let diff = outcome.diff;
             let panels = outcome.panels;
             set_lifecycle(lifecycle_for(&outcome.model));
-            record_generation_swap(GenerationSwapReport {
-                form: outcome.form.as_str().to_string(),
-                key: outcome.model.manifest.key.chars().take(12).collect(),
-                diff: diff.as_ref().map(TopologyDiff::summary),
-                touched_panels: diff
-                    .as_ref()
-                    .map(|diff| diff.touched_panels().len())
-                    .unwrap_or_default(),
-                matched_targets: 0,
-                round_targets: 0,
-                guard_fired: false,
-                note: Some("task-start refresh (ADR-073 D12)".to_string()),
-                at: chrono::Local::now().to_rfc3339(),
-            });
+            if generation_changed
+                || !same_key
+                || lifecycle_degraded != !outcome.model.problems.is_empty()
+            {
+                record_generation_swap(GenerationSwapReport {
+                    form: outcome.form.as_str().to_string(),
+                    key: outcome.model.manifest.key.chars().take(12).collect(),
+                    diff: diff.as_ref().map(TopologyDiff::summary),
+                    touched_panels: diff
+                        .as_ref()
+                        .map(|diff| diff.touched_panels().len())
+                        .unwrap_or_default(),
+                    matched_targets: 0,
+                    round_targets: 0,
+                    guard_fired: false,
+                    note: Some("task-start refresh (ADR-073 D12)".to_string()),
+                    at: chrono::Local::now().to_rfc3339(),
+                });
+            }
             RoomReferenceRefresh::Rebuilt {
                 previous_key: installed.map(|model| model.manifest.key.clone()),
                 key: outcome.model.manifest.key.clone(),
-                generation_changed: previous_generation.as_deref() != Some(generation.as_str()),
+                generation_changed,
                 generation,
                 previous_generation,
                 diff: diff.map(|diff| diff.summary()),
@@ -3640,6 +3672,84 @@ pub(crate) fn resident_health_from(
         "models": models,
         "unwatched_missing_geometry_notice": notice,
     })
+}
+
+#[derive(Debug, Clone)]
+struct DegradedProbeCooldown {
+    key: String,
+    attempts: u32,
+    retry_at: Instant,
+}
+
+fn degraded_probe_slot() -> &'static RwLock<Option<DegradedProbeCooldown>> {
+    static PROBE: OnceLock<RwLock<Option<DegradedProbeCooldown>>> = OnceLock::new();
+    PROBE.get_or_init(|| RwLock::new(None))
+}
+
+fn degraded_self_heal_due(built_at: Instant, key: &str, now: Instant) -> bool {
+    if now.saturating_duration_since(built_at) < REBUILD_BACKOFF_BASE {
+        return false;
+    }
+    let guard = degraded_probe_slot()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
+    match guard.as_ref() {
+        Some(cooldown) if cooldown.key == key => now >= cooldown.retry_at,
+        _ => true,
+    }
+}
+
+fn note_degraded_probe_settled() {
+    *degraded_probe_slot()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+fn note_degraded_probe_unchanged(key: &str, now: Instant) {
+    let mut slot = degraded_probe_slot()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    let attempts = match slot.as_ref() {
+        Some(prev) if prev.key == key => prev.attempts.saturating_add(1),
+        _ => 1,
+    };
+    *slot = Some(DegradedProbeCooldown {
+        key: key.to_string(),
+        attempts,
+        retry_at: now + RebuildBackoff::cooldown(attempts),
+    });
+}
+
+#[cfg(test)]
+pub(crate) struct TestLifecycleScope {
+    restore: ResidentLifecycle,
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl TestLifecycleScope {
+    pub(crate) fn enter() -> Self {
+        static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+        let guard = LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Self {
+            restore: lifecycle(),
+            _guard: guard,
+        }
+    }
+
+    pub(crate) fn set(&self, state: ResidentLifecycle) {
+        set_lifecycle(state);
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestLifecycleScope {
+    fn drop(&mut self) {
+        set_lifecycle(self.restore.clone());
+    }
 }
 
 #[cfg(test)]
@@ -5043,7 +5153,7 @@ mod tests {
     /// 全局 lifecycle 单例，测完复原；本测试二进制里没有别的用例在运行期碰这几个入口。
     #[test]
     fn the_ready_gate_returns_structured_updating_until_the_model_is_ready() {
-        let restore = lifecycle();
+        let _scope = TestLifecycleScope::enter();
 
         mark_loading("mesh-warm");
         let error = ensure_ready().expect_err("loading 必须拦");
@@ -5075,10 +5185,16 @@ mod tests {
 
         mark_disabled("configuration");
         assert!(ensure_ready().is_ok(), "关着 = 没有体制，走今天的路，不拦");
+        if crate::options::room_membership() {
+            mark_disabled(STARTUP_NOT_EVALUATED_SOURCE);
+            let pending_err = ensure_ready().expect_err("启动尚未评估不得冒充已禁用放行");
+            assert!(
+                pending_err.to_string().starts_with(RESIDENT_MODEL_UPDATING),
+                "{pending_err}"
+            );
+        }
         mark_unsupported("project_hd/project_hh feature is absent");
         assert!(ensure_ready().is_ok());
-
-        set_lifecycle(restore);
     }
     /// ADR-073 D12：重建没成时留旧代继续算，`Degraded` 记一条 `stage=refresh` 缺口——同一条只留最新，
     /// 不随每个任务开工一次次堆；代号是计算输入摘要（与 `lifecycle_for` 同一个字串），模型自带的缺口原样在前。
@@ -5397,6 +5513,7 @@ mod tests {
                 "data_interface/batch_worker.rs::execute_model_only_body",
                 "data_interface/dbnum_initialize.rs::model_half_inner",
                 "data_interface/model_dbnum_ensure.rs::start_with_purpose",
+                "data_interface/on_demand_model.rs::align_room_reference_before_generate",
                 "fast_model/model_db_adapter.rs::refresh_room_reference_before_task",
             ],
             "开工前对齐的生产调用点变了：新调用点先确认它（与它的调用方）不在 lock_spatial_serial 之内，再进这张表"
@@ -5495,6 +5612,36 @@ mod tests {
             line.contains("连续失败 2 次") && line.contains("50000ms") && line.contains("blocked"),
             "{line}"
         );
+    }
+
+    #[test]
+    fn degraded_self_heal_respects_built_at_cooldown_and_exponential_probe_backoff() {
+        note_degraded_probe_settled();
+        let built = Instant::now();
+        assert!(
+            !degraded_self_heal_due(built, "k1", built + Duration::from_secs(5)),
+            "刚建完 30s 内连发任务不重复重探"
+        );
+        let t1 = built + REBUILD_BACKOFF_BASE;
+        assert!(
+            degraded_self_heal_due(built, "k1", t1),
+            "过 30s 允许重探自愈"
+        );
+        note_degraded_probe_unchanged("k1", t1);
+        assert!(!degraded_self_heal_due(built, "k1", t1 + Duration::from_secs(10)));
+        let t2 = t1 + REBUILD_BACKOFF_BASE;
+        assert!(degraded_self_heal_due(built, "k1", t2));
+        note_degraded_probe_unchanged("k1", t2);
+        assert!(
+            !degraded_self_heal_due(built, "k1", t2 + REBUILD_BACKOFF_BASE),
+            "第二次无变化重探退避翻倍到 60s"
+        );
+        assert!(degraded_self_heal_due(built, "k1", t2 + REBUILD_BACKOFF_BASE * 2));
+        assert!(
+            degraded_self_heal_due(built, "k2", t2 + Duration::from_secs(1)),
+            "换了 composite 不继承旧键的退避"
+        );
+        note_degraded_probe_settled();
     }
 
     /// 源码钉（审核 P3-6）：退避判在重建之前、只看探针给的 composite；建成了清账、没建成记账；这本账只有

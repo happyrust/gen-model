@@ -50,3 +50,15 @@
 .cfg-drift-table th,.cfg-drift-table td{height:auto;padding:6px 8px;border-bottom:1px solid var(--line);text-align:left}
 .cfg-drift-table tbody tr:last-child td{border-bottom:0}
 @media (max-width:820px){.log-line{gap:2px}.log-line .src{width:54px}}
+.room-body{display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;padding:12px 16px}
+.room-meta{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+.room-line{font-size:13px;color:var(--ink)}
+.room-sub{font-size:12px;color:var(--muted)}
+.room-err{font-size:12px;color:var(--bad-text);white-space:pre-wrap}
+.room-err.warn{color:var(--warn-text)}
+.st-pill.ok{background:var(--ok-bg);color:var(--ok-ink)}
+.st-pill.busy{background:var(--accent-bg);color:var(--accent-text)}
+.room-gate{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin:0 16px 12px;padding:10px 12px;border-radius:var(--radius);background:var(--soft);font-size:13px;color:var(--ink2)}
+.room-gate.bad{background:var(--bad-bg);color:var(--bad-ink)}
+.room-gate.warn{background:var(--warn-bg);color:var(--warn-ink)}
+.room-allow{display:flex;align-items:center;gap:8px;font-size:13px}

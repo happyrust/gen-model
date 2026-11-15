@@ -225,6 +225,8 @@ pub enum JobKindName {
     Rollback,
     /// 换代理自己的 exe。
     UpgradeAgent,
+    /// 重新初始化房间参照模型（`POST /api/v1/rooms/rebuild`）。
+    RebuildRooms,
     #[serde(other)]
     Unknown,
 }
@@ -245,6 +247,7 @@ impl JobKindName {
             JobKindName::Upgrade => "upgrade",
             JobKindName::Rollback => "rollback",
             JobKindName::UpgradeAgent => "upgrade_agent",
+            JobKindName::RebuildRooms => "rebuild_rooms",
             JobKindName::Unknown => "unknown",
         }
     }

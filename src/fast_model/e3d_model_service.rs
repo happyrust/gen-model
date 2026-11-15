@@ -93,6 +93,45 @@ pub struct UnitPublishReport {
     pub receipt_only: Vec<String>,
 }
 
+/// 刚体前移与单元增量共用的「根名 + 本窗基线」。
+trait RepublishNamed {
+    fn republish_root(&self) -> &str;
+    fn republish_baseline(&self) -> u32;
+}
+
+impl RepublishNamed for RigidMotionUnit {
+    fn republish_root(&self) -> &str {
+        &self.root_refno
+    }
+    fn republish_baseline(&self) -> u32 {
+        self.source_start_sesno
+    }
+}
+
+impl RepublishNamed for UnitPublishUnit {
+    fn republish_root(&self) -> &str {
+        &self.root_refno
+    }
+    fn republish_baseline(&self) -> u32 {
+        self.source_start_sesno
+    }
+}
+
+fn republish_specs<'a>(
+    units: impl Iterator<Item = (&'a str, u32)>,
+    target_sesno: u32,
+) -> Vec<crate::fast_model::durable_root_hydrate::RepublishRoot> {
+    units
+        .filter_map(|(root_refno, baseline_sesno)| {
+            Some(crate::fast_model::durable_root_hydrate::RepublishRoot {
+                root: parse_refno(root_refno).ok()?,
+                baseline_sesno,
+                target_sesno,
+            })
+        })
+        .collect()
+}
+
 /// 单元级发布执行体一次吃的一根。`source_start_sesno` 是 `plan_update(S→T)` 的窗口基线 S：局部清单只对
 /// 「投影还停在 S」的根成立——回执已在 T 是重放，既不在 S 也不在 T 是半截状态或别的路径动过它，两者
 /// 都不许把局部清单叠上去（[`republish_gate`]，ADR-080 D4）。
@@ -970,17 +1009,26 @@ impl<'a> UnitDeltaProducer<'a> {
             self.target_sesno,
             &self.target.dependency_sessions,
         )?;
-        let Some(published_target) = old_receipt.model_target.as_ref() else {
+        let published_target = if let Some(published) = old_receipt.model_target.clone() {
+            published
+        } else if old_receipt.published_via == crate::fast_model::durable_root_hydrate::HYDRATED_VIA
+        {
+            self.service.model_target(
+                self.dbnum,
+                old_receipt.source_sesno,
+                &self.target.dependency_sessions,
+            )?
+        } else {
             bail!(
                 "cached receipt of root {root} carries no model target; cannot prove a partial \
                  delta covers the whole root"
             );
         };
         anyhow::ensure!(
-            same_target_outside_the_design_window(published_target, &model_target),
+            same_target_outside_the_design_window(&published_target, &model_target),
             "immutable target of root {root} changed outside the design window (catalogue / \
              template / generator / tessellation); a partial DESI delta cannot cover it: {}",
-            describe_target_difference(published_target, &model_target)
+            describe_target_difference(&published_target, &model_target)
         );
 
         let subplan = restrict_plan_to_root(
@@ -1043,10 +1091,10 @@ impl<'a> UnitDeltaProducer<'a> {
             &self.target.dependency_sessions,
         )?;
         anyhow::ensure!(
-            same_target_outside_the_design_window(published_target, &model_target),
+            same_target_outside_the_design_window(&published_target, &model_target),
             "immutable target of root {root} changed outside the design window during generation \
              (a catalogue dependency first read in this window); a partial DESI delta cannot record it: {}",
-            describe_target_difference(published_target, &model_target)
+            describe_target_difference(&published_target, &model_target)
         );
         removals_trace_back_to_the_plan(&sets, &outcome.removals)?;
         let mut tube_segments = outcome
@@ -2803,6 +2851,31 @@ impl E3dModelService {
         Ok(projection)
     }
 
+    /// 持久介质下，把本窗口里内存投影还不完整的根从库上读回来，挂到当前线程。
+    /// 读穿 / mem 不武装，执行体保持原来的 `projection incomplete`。
+    async fn arm_durable_hydrate(
+        mesh_dir: &Path,
+        units: &[impl RepublishNamed],
+        _target_sesno: u32,
+    ) -> Option<crate::fast_model::durable_root_hydrate::HydrateGuard> {
+        if !crate::fast_model::durable_root_hydrate::enabled() {
+            return None;
+        }
+        let store = ModelMemoryStore::global();
+        let mut wanted = Vec::new();
+        for unit in units {
+            let Ok(root) = parse_refno(unit.republish_root()) else {
+                continue;
+            };
+            if store.root_projection_complete(ProjectionScope::Current, root, mesh_dir) {
+                continue;
+            }
+            wanted.push(root);
+        }
+        let images = crate::fast_model::durable_root_hydrate::load_for_republish(&wanted).await;
+        Some(crate::fast_model::durable_root_hydrate::HydrateGuard::arm(images))
+    }
+
     /// 刚体前移执行体（ADR-066 B6）的**存储半边**：把「只动摆放」的根从整根重算改成「投影记录左乘
     /// Δ + 前移回执到 T」，只左乘并提交进内存投影——**生成服务不碰数据库**（登记 / durable flush 由
     /// 调用方在 batch_worker 里做，见 `run_rigid_motion_units`）。**保守优先**：任一前置不满足就把这根
@@ -2829,6 +2902,7 @@ impl E3dModelService {
     ) -> anyhow::Result<RigidMotionReport> {
         let _generation_guard = db_generation_lock(dbnum).lock_owned().await;
         ensure_not_older_than_persisted(dbnum, target_sesno).await?;
+        let _hydrate = Self::arm_durable_hydrate(self.mesh_dir.as_path(), units, target_sesno).await;
         run_blocking(|| {
             self.republish_roots_by_rigid_motion_on(
                 ModelMemoryStore::global(),
@@ -2861,6 +2935,11 @@ impl E3dModelService {
         // `hydrate_published_dependencies` 已有的键不重开文件。
         let dependency_sessions: DependencySessions =
             Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        crate::fast_model::durable_root_hydrate::install_armed(
+            store,
+            mesh_dir,
+            &republish_specs(units.iter().map(|unit| (unit.root_refno.as_str(), unit.source_start_sesno)), target_sesno),
+        );
         for unit in units {
             let root_refno = &unit.root_refno;
             let anchors = unit.anchors.as_slice();
@@ -2873,14 +2952,23 @@ impl E3dModelService {
                     continue;
                 }
             };
-            // 前置：投影完整（记录数与回执相符、mesh 文件都在）且有旧回执可前移。
-            if !store.root_projection_complete(ProjectionScope::Current, root, mesh_dir) {
-                report
-                    .fallbacks
-                    .push((root_refno.clone(), "projection incomplete".into()));
+            if crate::data_interface::model_refresh::generation_failure_injected(root_refno) {
+                report.fallbacks.push((
+                    root_refno.clone(),
+                    "injected generation failure; falling back to regen".into(),
+                ));
                 continue;
             }
-            let Some(old_receipt) = store.receipt(ProjectionScope::Current, root) else {
+            // 前置：投影完整（记录数与回执相符、mesh 文件都在）且有旧回执可前移。
+            // 持久库上这根已落盘、内存里没有时，`install_armed` 已经尝试装回来；装不上就退回 regen。
+            if !store.root_projection_complete(ProjectionScope::Current, root, mesh_dir) {
+                report.fallbacks.push((
+                    root_refno.clone(),
+                    crate::fast_model::durable_root_hydrate::incomplete_reason(root),
+                ));
+                continue;
+            }
+            let Some(mut old_receipt) = store.receipt(ProjectionScope::Current, root) else {
                 report
                     .fallbacks
                     .push((root_refno.clone(), "no cached receipt".into()));
@@ -2910,11 +2998,20 @@ impl E3dModelService {
                 }
             }
             // 落款先算、先核（便宜，且不动任何记录）：pin@T 的目标与旧回执在设计窗之外逐格相同才往下走。
-            let model_target = match self
-                .hydrate_published_dependencies(&old_receipt, &dependency_sessions)
-                .and_then(|()| self.model_target(dbnum, target_sesno, &dependency_sessions))
-                .and_then(|current| rigid_motion_target_at(&old_receipt, current, target_sesno))
-            {
+            let model_target = match (|| -> anyhow::Result<_> {
+                self.hydrate_published_dependencies(&old_receipt, &dependency_sessions)?;
+                if old_receipt.model_target.is_none()
+                    && old_receipt.published_via == crate::fast_model::durable_root_hydrate::HYDRATED_VIA
+                {
+                    old_receipt.model_target = Some(self.model_target(
+                        dbnum,
+                        old_receipt.source_sesno,
+                        &dependency_sessions,
+                    )?);
+                }
+                let current = self.model_target(dbnum, target_sesno, &dependency_sessions)?;
+                rigid_motion_target_at(&old_receipt, current, target_sesno)
+            })() {
                 Ok(target) => target,
                 Err(error) => {
                     report
@@ -2998,6 +3095,7 @@ impl E3dModelService {
     ) -> anyhow::Result<UnitPublishReport> {
         let _generation_guard = db_generation_lock(dbnum).lock_owned().await;
         ensure_not_older_than_persisted(dbnum, target_sesno).await?;
+        let _hydrate = Self::arm_durable_hydrate(self.mesh_dir.as_path(), units, target_sesno).await;
         run_blocking(|| {
             republish_roots_by_unit_delta_on(
                 ModelMemoryStore::global(),
@@ -5073,6 +5171,16 @@ pub(crate) fn republish_roots_by_unit_delta_on(
     let mut report = UnitPublishReport::default();
     let mut commits = Vec::new();
     let mut landing = Vec::new();
+    crate::fast_model::durable_root_hydrate::install_armed(
+        store,
+        mesh_dir,
+        &republish_specs(
+            units
+                .iter()
+                .map(|unit| (unit.root_refno.as_str(), unit.source_start_sesno)),
+            target_sesno,
+        ),
+    );
     for unit in units {
         let root_refno = &unit.root_refno;
         let root = match parse_refno(root_refno) {
@@ -5084,12 +5192,20 @@ pub(crate) fn republish_roots_by_unit_delta_on(
                 continue;
             }
         };
+        if crate::data_interface::model_refresh::generation_failure_injected(root_refno) {
+            report.fallbacks.push((
+                root_refno.clone(),
+                "injected generation failure; falling back to regen".into(),
+            ));
+            continue;
+        }
         // 前置：投影完整（记录数与回执相符、mesh 文件都在）且有旧回执可对。残缺的根没有「S 上的
         // 全集」可叠——`IncompleteRoot::Discard` 在 `Partial` 下不成立（D2），由整根回退顶上（D8）。
         if !store.root_projection_complete(ProjectionScope::Current, root, mesh_dir) {
-            report
-                .fallbacks
-                .push((root_refno.clone(), "projection incomplete".into()));
+            report.fallbacks.push((
+                root_refno.clone(),
+                crate::fast_model::durable_root_hydrate::incomplete_reason(root),
+            ));
             continue;
         }
         let Some(old_receipt) = store.receipt(ProjectionScope::Current, root) else {

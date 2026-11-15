@@ -1271,7 +1271,11 @@ impl Commander {
                 let running = self.running(svc);
                 self.job(JobKind::Restart(svc), JobKindName::Restart, proto::JobArgs { service: Some(wire_svc(svc)), ..args() }, running)
             }
-            Command::Init(dbs) => self.job(JobKind::Init, JobKindName::Init, proto::JobArgs { dbnums: Some(dbs), ..args() }, true),
+            Command::Init { dbnums, allow_degraded_rooms } => {
+                let allow = allow_degraded_rooms.then_some(true);
+                self.job(JobKind::Init, JobKindName::Init, proto::JobArgs { dbnums: Some(dbnums), allow_degraded_rooms: allow, ..args() }, true)
+            }
+            Command::RebuildRooms => self.job(JobKind::RebuildRooms, JobKindName::RebuildRooms, args(), true),
             Command::Doctor => self.job(JobKind::Doctor, JobKindName::Doctor, args(), false),
             Command::Configure(form) => {
                 let req = proto::ConfigureRequest { project: wire_project(&form), confirm: true, note: String::new() };
@@ -1486,6 +1490,7 @@ fn job_kind_of(kind: JobKindName, svc: Option<proto::SvcName>) -> Option<JobKind
         JobKindName::Upgrade => JobKind::Upgrade,
         JobKindName::Rollback => JobKind::Rollback,
         JobKindName::UpgradeAgent => JobKind::UpgradeAgent,
+        JobKindName::RebuildRooms => JobKind::RebuildRooms,
         JobKindName::Unknown => return None,
     })
 }
@@ -1518,6 +1523,15 @@ fn snapshot_of(s: &proto::StatusSnapshot) -> StackSnapshot {
             requests_total: b.requests_total,
             queue_paused: b.queue_paused,
             storage_caught_up: b.storage_caught_up,
+            room_status: b.room_status.clone(),
+            room_phase: b.room_phase.clone(),
+            room_rooms: b.room_rooms,
+            room_panels_ready: b.room_panels_ready,
+            room_panels_total: b.room_panels_total,
+            room_edge_recompute_in_flight: b.room_edge_recompute_in_flight,
+            room_owed_dbnums: b.room_owed_dbnums,
+            room_problems: b.room_problems.clone(),
+            room_error: b.room_error.clone(),
         }),
         backend_config_generated: s.backend_config_generated,
         drift: s.drift.iter().map(|d| DriftItem { key: d.key.clone(), want: d.want.clone(), have: d.have.clone() }).collect(),
@@ -2448,7 +2462,7 @@ mod tests {
         });
         let (mut c, rx) = client(agent.port);
         collect(&rx, 5.0, |e| matches!(e, UiEvent::Snapshot(_)));
-        c.send(Command::Init(vec![7997, 8000]));
+        c.send(Command::Init { dbnums: vec![7997, 8000], allow_degraded_rooms: false });
         c.send(Command::Configure(ProjectForm { e3d_root: "D:/<工程根>".into(), name: "<项目名>".into(), code: "1516".into(), ..Default::default() }));
         let evs = collect(&rx, 5.0, |e| matches!(e, UiEvent::JobFinished { kind: JobKind::Configure, .. }));
         c.shutdown(true);
