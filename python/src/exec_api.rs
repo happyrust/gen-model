@@ -1600,71 +1600,6 @@ pub fn generate(py: Python<'_>, refnos: Vec<String>, force: bool) -> PyResult<Py
     pythonized(py, &value)
 }
 
-/// 对指定 refno 集使用唯一生产生成器 `e3d-model` 重建网格数据。
-#[pyfunction]
-#[pyo3(name = "gen")]
-pub fn gen_models(py: Python<'_>, refnos: Vec<String>) -> PyResult<()> {
-    ensure_full()?;
-    py.detach(|| {
-        runtime().block_on(async {
-            aios_database::data_interface::initialization_phase::require_model_generation()?;
-            let dbnum =
-                aios_database::fast_model::e3d_model_service::E3dModelService::dbnum_for_roots(
-                    &refnos,
-                )
-                .await?;
-            let service =
-                aios_database::fast_model::e3d_model_service::E3dModelService::from_current()
-                    .await?;
-            service
-                .generate_roots(
-                    dbnum,
-                    &refnos,
-                    aios_database::data_interface::geom_error::GeometryFailurePolicy::Required,
-                )
-                .await?;
-            anyhow::Ok(())
-        })
-    })
-    .map_err(anyhow_to_py)
-}
-
-/// 使用唯一生产生成器 `e3d-model` 执行整库模型生成并等待模型行落盘。
-///
-/// 持久介质下 `generate_and_persist_roots` 已将根交由 write-behind 异步刷盘，这里统一走
-/// `wait_until_model_rows_are_durable` 等待刷盘完成（避免再调 `persist_dbnum` 成为第二写者引发冲突）；
-/// 非持久（mem）介质下由 `wait_until_model_rows_are_durable` 内部调用 `persist_dbnum` 补刷。
-#[pyfunction]
-#[pyo3(signature = (dbnum, timeout_secs=600))]
-pub fn gen_dbnum(py: Python<'_>, dbnum: u32, timeout_secs: u64) -> PyResult<()> {
-    ensure_full()?;
-    py.detach(|| {
-        runtime().block_on(async {
-            aios_database::data_interface::initialization_phase::require_model_generation()?;
-            let service =
-                aios_database::fast_model::e3d_model_service::E3dModelService::from_current()
-                    .await?;
-            let roots = service.generation_roots_of(dbnum).await?;
-            service
-                .generate_and_persist_roots(
-                    dbnum,
-                    &roots,
-                    aios_database::data_interface::geom_error::GeometryFailurePolicy::Required,
-                    // 没有开工时冻住的房间计算器：归属留到 flush 的 room_stage。
-                    None,
-                )
-                .await?;
-            aios_database::fast_model::model_db_adapter::wait_until_model_rows_are_durable(
-                dbnum,
-                Duration::from_secs(timeout_secs.max(1)),
-            )
-            .await?;
-            anyhow::Ok(())
-        })
-    })
-    .map_err(anyhow_to_py)
-}
-
 /// 持久全库重建的 `wait=True` 靠 `drain_queue_until_empty` 等结果，它派发队列里所有能跑的行：
 /// 别的 dbnum 的排队行会被顺带执行；运行中的行说明另有一路排空在进行，两路各算各的独占位。
 /// `held` 行不会被派发，同库排队行由调度器并进这次重建任务（`admission_state = "merged"`）。
@@ -1927,47 +1862,6 @@ pub fn dbnum_roots(
         })
         .map_err(anyhow_to_py)?;
     pythonized(py, &value)
-}
-
-/// 增量窗口模型生成（`E3dModelService::apply_window`）。
-#[pyfunction]
-#[pyo3(signature = (dbnum, base_sesno, target_sesno, wait_durable=false, timeout_secs=300))]
-pub fn apply_window(
-    py: Python<'_>,
-    dbnum: u32,
-    base_sesno: u32,
-    target_sesno: u32,
-    wait_durable: bool,
-    timeout_secs: u64,
-) -> PyResult<Py<PyAny>> {
-    ensure_full()?;
-    let report = py
-        .detach(|| {
-            runtime().block_on(async {
-                aios_database::data_interface::initialization_phase::require_model_generation()?;
-                let service =
-                    aios_database::fast_model::e3d_model_service::E3dModelService::from_current()
-                        .await?;
-                let report = service
-                    .apply_window(
-                        dbnum,
-                        base_sesno,
-                        target_sesno,
-                        aios_database::data_interface::geom_error::GeometryFailurePolicy::Required,
-                    )
-                    .await?;
-                if wait_durable {
-                    aios_database::fast_model::model_db_adapter::wait_until_model_rows_are_durable(
-                        dbnum,
-                        Duration::from_secs(timeout_secs.max(1)),
-                    )
-                    .await?;
-                }
-                anyhow::Ok(report)
-            })
-        })
-        .map_err(anyhow_to_py)?;
-    pythonized(py, &report)
 }
 
 /// 补全指定 dbnum 列表的显示用粗网格（LOD1，写 `meshes_dir()/lod1-v1/`；不写库）。
@@ -3559,11 +3453,8 @@ pub fn register(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     let model = PyModule::new(py, "model")?;
     model.add_function(wrap_pyfunction!(ensure, &model)?)?;
     model.add_function(wrap_pyfunction!(generate, &model)?)?;
-    model.add_function(wrap_pyfunction!(gen_models, &model)?)?;
-    model.add_function(wrap_pyfunction!(gen_dbnum, &model)?)?;
     model.add_function(wrap_pyfunction!(ensure_dbnum, &model)?)?;
     model.add_function(wrap_pyfunction!(dbnum_roots, &model)?)?;
-    model.add_function(wrap_pyfunction!(apply_window, &model)?)?;
     model.add_function(wrap_pyfunction!(backfill_lod1, &model)?)?;
     model.add_function(wrap_pyfunction!(wait_durable, &model)?)?;
     model.add_function(wrap_pyfunction!(node_status, &model)?)?;
@@ -3637,14 +3528,7 @@ mod tests {
     #[test]
     fn python_model_writes_observe_initialization_gates() {
         let source = include_str!("exec_api.rs");
-        for name in [
-            "gen_models",
-            "gen_dbnum",
-            "apply_window",
-            "update_aabbs",
-            "delete_subtree",
-            "delete_dbnum",
-        ] {
+        for name in ["update_aabbs", "delete_subtree", "delete_dbnum"] {
             let body = py_function_body(source, &format!("pub fn {name}("));
             assert!(
                 body.contains("require_model_generation()?"),
@@ -3762,16 +3646,6 @@ mod tests {
         assert!(
             ensure_dbnum_body.contains("data_incremental()"),
             "ensure_dbnum 必须守卫 data_incremental=false 导致无法消费队列的场景: {ensure_dbnum_body}"
-        );
-
-        let gen_dbnum_body = py_function_body(source, "pub fn gen_dbnum(");
-        assert!(
-            gen_dbnum_body.contains("wait_until_model_rows_are_durable("),
-            "gen_dbnum 必须走 wait_until_model_rows_are_durable 避免与 write-behind 冲突: {gen_dbnum_body}"
-        );
-        assert!(
-            !gen_dbnum_body.contains("persist_dbnum("),
-            "gen_dbnum 不得在持久库上直接调 persist_dbnum: {gen_dbnum_body}"
         );
 
         let export_obj_body = py_function_body(source, "pub fn export_obj(");

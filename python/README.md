@@ -21,7 +21,7 @@ $env:VIRTUAL_ENV = (Resolve-Path .venv).Path
 - 实测（2026-08-12，共享 `D:\Rust\target` 缓存已热）：`develop --release` 从改动
   绑定源到装好 1m59s，产物 ~76 MB；两档 pytest 在 release 与 debug 上结果一致、
   耗时也几乎一样（12.4s vs 12.9s）——这套用例是进程启动与建库主导的，布尔运算
-  的 debug/release 差距要跑真实生成（`model.gen*` / 整库）才看得出来。
+  的 debug/release 差距要跑真实生成（`model.generate` / 整库 `ensure_dbnum`）才看得出来。
 - 包装层（`pysrc/aios_db/__init__.py`）在导入扩展前把 PATH 上所有目录注册进 DLL
   搜索路径，让搜索面与主程序 exe 一致，正常情况无需手工干预。
 
@@ -31,7 +31,7 @@ $env:VIRTUAL_ENV = (Resolve-Path .venv).Path
 |---|---|---|---|---|
 | 解析层 | `aios_db.parse.*` | 纯文件解析 | 无 | ✔ 完全共存 |
 | 连接层 | `aios_db.connect()` | 只读查询 + 模型状态/记录/历史/导出（`model.node_status|records|dbnum_roots|gen_history|query_history|drop_history|export_obj|export_glb`）+ 窗口/队列/空间/房间观察（`incr.resolve_window` / `incr.queue_status` / `spatial.tree_status|tree_dump` / `room.code|nodes|names`）+ 丢掉缓存的源文件句柄（`incr.release_source_handles`，不写库） | 无 | ✔ 可边跑边查 |
-| 执行层 | `aios_db.full_init()` | 增量 apply / 范围或整库模型生成与等待（`model.ensure|generate|gen|gen_dbnum|ensure_dbnum|apply_window|backfill_lod1|wait_durable`） / 基线（`sync.baseline`） / 空间树落盘（`spatial.persist|rebuild`），以及清理/测试支撑面（`model.delete_subtree|delete_dbnum`） | 按运行目录拿单实例锁 + 机器级写者锁（`mem` 不拿） | ✖ 非 `mem` 必须先停服务 |
+| 执行层 | `aios_db.full_init()` | 增量 apply / 范围或整库模型生成与等待（`model.ensure|generate|ensure_dbnum|backfill_lod1|wait_durable`） / 基线（`sync.baseline`） / 空间树落盘（`spatial.persist|rebuild`），以及清理/测试支撑面（`model.delete_subtree|delete_dbnum`） | 按运行目录拿单实例锁 + 机器级写者锁（`mem` 不拿） | ✖ 非 `mem` 必须先停服务 |
 
 - **`aios_db.set_config(path)` 必须最先调用**（解析层深处也读全局 DbOption，
   配置是进程级 OnceCell，第一次被读走后不可更换）。
@@ -100,9 +100,7 @@ aios_db.full_init(cwd=str(repo))               # 拿单实例锁 + 写者锁 + r
 aios_db.incr.apply_file(f)                     # 增量窗口（默认水位+1..=最新）
 aios_db.model.ensure("24381_100677", force=True)   # 单个 refno 生成（向后兼容入口，等价 generate([refno])["results"][0]）
 aios_db.model.generate(["24381/100677"], force=True)  # 范围生成（同 POST /model/generate，支持容器/分组，多根按根去重；单个范围失败记进 failed_scopes）
-aios_db.model.gen_dbnum(7997)                  # 整库生成并等待落盘（wait_until_model_rows_are_durable）
 aios_db.model.ensure_dbnum(7997, force=False)  # memory-routed 整库生成；database-routed 需 force=True 重建（排空共享队列，不受 timeout_secs 约束）
-aios_db.model.apply_window(7997, 100, 102)     # 增量窗口模型生成（E3dModelService::apply_window）
 aios_db.model.backfill_lod1([7997])            # 补全 LOD1 粗网格（写 meshes_dir()/lod1-v1/，不检查 AIOS_MESH_LOD1 开关）
 aios_db.model.wait_durable(7997)               # 等待模型行落盘（非持久介质下补刷 persist_dbnum）
 aios_db.sync.baseline(7999)                    # 从未解析过的库补全量基线（with_model=True 同步双 lane 生模型）
@@ -205,7 +203,12 @@ conftest 用 `tests/DbOption-roomtest`（v_port=8071 的一次性内存实例）
 - `model.ensure_dbnum` 的 database 路由（`force=True, wait=True`）在当前线程排空整个共享队列，
   `timeout_secs` 不约束它；队列里有运行中的任务或别的 dbnum 的排队任务时直接报错，先
   `incr.queue_status()` 查看、`incr.execute_manual()` 消化。
-- 零售组合（`apply_file` / `model.gen*`）收工前只需 `spatial.persist()` 把内存树写盘；
+- `model.gen` / `model.gen_dbnum` / `model.apply_window` 已退役，三者都绕过生产生成路径：`gen` 只写进程内
+  模型投影、不看 `model_read_route`；`gen_dbnum` 绕过调度器、不盖 `model_sesno` 水位；`apply_window` 是生产
+  已不调用的整窗旧形态（ADR-080 改为单元级发布）。范围生成改用 `model.generate`，整库改用
+  `model.ensure_dbnum`（database 路由要 `force=True`），增量窗口改用 `incr.apply_file` / `incr.execute_manual`
+  （模型在 dbnum 任务内就地生成）。
+- 零售组合（`apply_file` / `model.generate`）收工前只需 `spatial.persist()` 把内存树写盘；
   `incr.drain_data` / `incr.drain_side_effects` / `room.drain|enqueue` / `spatial.status|reconcile`
   与 `db.pending_model_units|window_blocks|root_attempts` 随第二条异步账退役（ADR-072 D5）。
 - `db.query` 返回干净 JSON（`Thing` 转简单形态），与 HTTP API 字段同源。
