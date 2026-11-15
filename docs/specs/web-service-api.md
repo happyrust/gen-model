@@ -1401,7 +1401,7 @@ plant3d-web 的 `/api/room/*` 与 `/api/room-tree/*` 属于另一套旧后端，
 
 | HTTP | `code` | 何时 |
 |---|---|---|
-| 409 | `unsupported` | 本进程没有房间体制（`spatial_compute` 关着 / `project_hd`·`project_hh` 特性不在） |
+| 409 | `unsupported` | 本进程没有房间体制（编译时没有 `project_hd`·`project_hh` 特性） |
 | 409 | `unsupported` | 房间归属被关（「{原因}，没有可重建的参照模型」） |
 | 409 | `updating` | 房间参照模型正在装载或重建中（`try_begin_rebuild` 拿不到），「等它翻篇再试」 |
 
@@ -2023,7 +2023,7 @@ gen-model-v1 读透形态只存烘好的网格；PLINE 是目录 `SPRF.PSTR`（P
   `degraded_blocked`）。`handlers::SpatialApiError` 仍单独成型，但理由只剩退避时长与统一信封那个固定的 2 秒不同
   （`detail` 与 `Retry-After` 自 2026-09-13 起统一信封也带得动，见 §3 的 `dependency_*`）——客户端按 `code` 分型重试，
   不要当 500。`ReadyEmpty` 放行、直接回空结果
-  （`spatial_state: "ready_empty"`）；`AIOS_SPATIAL_COMPUTE=0` 的进程恒回 503。
+  （`spatial_state: "ready_empty"`）；`AIOS_SPATIAL_COMPUTE` 已退役，空间树恒开装载。
 
 `GET /spatial/nearby` 的 query 参数（全部按字串收、服务端自己解；错误直接是 400 `bad_request`，`message` 直说哪一格错）：
 
@@ -2285,12 +2285,12 @@ query 参数（`?project=&mdb=&namespace=` 身份门同 §4.10）：
 
 ```json
 { "status": "ready | degraded | initializing | disabled | unsupported | failed",
-  "reason": "本进程算不了房间（AIOS_SPATIAL_COMPUTE=0，常驻房间模型不建）：服务端算不出房间归属",
+  "reason": "本进程算不了房间（编译时没有 project_hd / project_hh 特性，常驻房间模型不建）：服务端算不出房间归属",
   "definition_version": "…",
   "rooms": [{ "refno": "17496_8516", "room_num": "A101", "name": "/A101-RM", "dbnum": 17496, "panel_count": 6 }] }
 ```
 
-- `status` 由「本进程算不算得了房间」（`AIOS_SPATIAL_COMPUTE` 与 hd·hh 特性；`room_membership` 2026-10-23 起不再是开关）与常驻房间模型的生命周期折出：算不了 → `disabled`；`Loading` →
+- `status` 由「本进程算不算得了房间」（编译期 `project_hd`·`project_hh` 特性；`room_membership` 2026-10-23 起不再是开关，`AIOS_SPATIAL_COMPUTE` 已退役恒开）与常驻房间模型的生命周期折出：算不了 → `disabled`；`Loading` →
   `initializing`；`Unsupported` → `unsupported`；`Blocked` → `failed`；`Ready` → `ready`；`Degraded` → `degraded`（仍给清单，`reason`
   是 problems 首句——Degraded 的模型照常算房间，ADR-073 D10）。非 `ready` / `degraded` 时 `rooms` 为空、`definition_version` 为 `null`；
   `reason` 没有就不出现。客户端据此整块收起房间过滤并写原因。

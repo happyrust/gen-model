@@ -781,7 +781,7 @@ pub async fn rooms_rebuild(State(_state): State<AppState>) -> Result<impl IntoRe
         return Err(ApiError::coded(
             StatusCode::CONFLICT,
             "unsupported",
-            "本进程没有房间体制（spatial_compute 关着 / project_hd·hh 特性不在）",
+            "本进程没有房间体制（编译时没有 project_hd / project_hh 特性）",
         ));
     }
     if !crate::options::room_membership() {

@@ -138,7 +138,7 @@ pub(crate) async fn lookup(
     tree: Arc<DirectTreeService>,
 ) -> anyhow::Result<Value> {
     ensure!(
-        crate::options::room_membership() && crate::options::spatial_compute(),
+        crate::options::room_membership(),
         RoomNotReady("room calculation is disabled")
     );
     let resolve_tree = tree.clone();
