@@ -208,8 +208,8 @@ fn stack_state(s: model::StackSnapshot) -> agent::StackState {
         name: s.name,
         root: s.root,
         project: s.project.map(|p| proto::ProjectInfo { e3d_root: p.e3d_root, name: p.name, dir: p.dir, code: p.code, mdb: p.mdb, e3d_version: p.e3d_version }),
-        // rs-server 的地址面板不知道，空着让代理按端口补
-        urls: proto::Urls { frontend: s.urls.frontend, backend: s.urls.backend, ops: s.urls.ops, rs_server: String::new() },
+        // rs-server 的地址为空时由代理按端口补
+        urls: proto::Urls { frontend: s.urls.frontend, backend: s.urls.backend, ops: s.urls.ops, rs_server: s.urls.rs_server },
         lock: proto::LockInfo { held: s.lock.held, command: s.lock.command, pid: s.lock.pid, since: s.lock.since },
         backend: s.backend.map(|b| proto::BackendHealth {
             status: b.status,
