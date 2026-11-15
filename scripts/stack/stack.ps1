@@ -3237,7 +3237,9 @@ function Invoke-Init($Cfg, $State, [int[]]$Dbnums, [switch]$AllowDegradedRooms) 
             Stop-Stack '房间模型存在缺口，未确认前禁止执行库初始化' 4
         }
         if ($roomGate.Status -eq 'unsupported') {
-            Say '  提示：空间与房间计算已关闭（AIOS_SPATIAL_COMPUTE=0），本次仅生成模型、不计算房间归属。' 'Yellow'
+            $roomOff = [string]$roomGate.Reason
+            if (-not $roomOff) { $roomOff = '后端没有说明原因' }
+            Say "  提示：这个后端算不了房间（$roomOff），本次仅生成模型、不计算房间归属。" 'Yellow'
         }
         $body = '{"project":"' + $Cfg.Project.Name + '","dbnums":[' + ($need -join ',') + ']}'
         if ($AllowDegradedRooms) {
@@ -4182,7 +4184,7 @@ function Format-RoomStage($Room) {
 }
 
 # 让后端把房间参照模型重算一遍，并等到就绪（或带着缺口就绪）且边重算已经停。
-# 409 updating：已经在跑，接着看进度。409 unsupported：空间计算被关掉，直接停。
+# 409 updating：已经在跑，接着看进度。409 unsupported：这个后端算不了房间（编译时没带房间特性），直接停。
 function Invoke-RoomsRebuild($Cfg, $State) {
     if ($null -eq $State) { $State = @{} }
     $health = Test-ServiceHealth $Cfg 'backend'
@@ -4201,8 +4203,8 @@ function Invoke-RoomsRebuild($Cfg, $State) {
         $code = [string](Get-Prop $j 'code')
         $msg = [string](Get-Prop $j 'message')
         if ($code -eq 'unsupported') {
-            if (-not $msg) { $msg = 'AIOS_SPATIAL_COMPUTE=0 关掉了空间与房间计算' }
-            Stop-Stack "空间与房间计算已关闭（AIOS_SPATIAL_COMPUTE=0），没法重建房间模型。$msg" 4
+            if (-not $msg) { $msg = '后端没有说明原因' }
+            Stop-Stack "这个后端算不了房间，没法重建房间模型：$msg" 4
         }
         if ($code -eq 'updating') {
             if (-not $msg) { $msg = '已经有一次重建在跑' }
@@ -4405,7 +4407,7 @@ stack $script:StackVersion —— 读一份配置，把数据库、后端、rs-s
               -AllowDegradedRooms  同 up：确认缺口无影响后继续
   rooms-rebuild
             让后端重新计算房间参照模型，并等到就绪或报出失败。
-            已经有一次在跑时接着看进度。空间计算被关掉（AIOS_SPATIAL_COMPUTE=0）时说明原因并退出。
+            已经有一次在跑时接着看进度。后端算不了房间（编译时没带房间特性）时说明原因并退出。
   smoke     冒烟，三层：
               第 0 层  各个服务在跑并通过检查；后端健康、读得到工程目录、库版本一致；
                        plant-ui 首页；rs-server 的接口和元数据网页

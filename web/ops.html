@@ -815,7 +815,7 @@ function explainApiError(data, status, text){
     room_init_blocked: "房间模型初始化未通过，必须先重新初始化房间模型，才能执行库初始化。",
     room_init_degraded: "房间模型有缺口。确认执行时会附带 allow_degraded_rooms=true；若仍被拒绝，请先看房间卡上的缺口再重试。",
     updating: "房间模型正在初始化，请等这一轮结束再重新初始化。",
-    unsupported: "空间与房间计算已关闭，不能重新初始化房间模型。",
+    unsupported: "这个后端算不了房间，不能重新初始化房间模型。",
   }[code];
   if(zh) return `${code}: ${zh}${data && data.message ? "（" + data.message + "）" : ""}`;
   if(data && data.message) return `${data.code ?? status}: ${data.message}`;
@@ -1723,7 +1723,7 @@ function renderRoomResident(m){
   const busy = resident.status === "loading" || edge || startupHold;
   const chips = {
     ready:["green","已就绪"], loading:["blue","初始化中"], degraded:["amber","有缺口"],
-    blocked:["red","未通过"], unsupported:["mut","已关闭"], disabled:["mut","未启用"],
+    blocked:["red","未通过"], unsupported:["mut","不支持"], disabled:["mut","未启用"],
   };
   const chip = chips[resident.status] || ["mut", resident.status || "未知"];
   card.className = "panel st-" + (busy ? "loading" : (resident.status || "unknown"));
@@ -1740,7 +1740,7 @@ function renderRoomResident(m){
   }else if(resident.status === "ready"){
     summary.textContent = `房间模型已就绪${generation}。后续初始化库生成模型时将自动计算房间归属。`;
   }else if(resident.status === "unsupported"){
-    summary.textContent = `空间与房间计算已关闭（${resident.reason || "未说明原因"}），生成模型时不会计算房间归属。`;
+    summary.textContent = `这个后端算不了房间（${resident.reason || "未说明原因"}），生成模型时不会计算房间归属。`;
   }else if(resident.status === "disabled" && !startupHold){
     summary.textContent = "房间模型未启用，生成模型时不会计算房间归属。";
   }else if(resident.status === "blocked"){
