@@ -1391,6 +1391,62 @@ struct PanelPreload {
     problems: Vec<String>,
 }
 
+struct PanelPreloadPlanEntry {
+    dbnum: u32,
+    source: crate::data_interface::frozen_source::FrozenSource,
+    panels: BTreeSet<RefnoEnum>,
+    target_hash: String,
+    cached_records: Vec<crate::fast_model::model_memory_store::ProjectedGeometry>,
+    missing_roots: Vec<String>,
+    cached_count: usize,
+}
+
+fn plan_panel_preload_entries<FHash>(
+    tokens: &[String],
+    by_file: &mut BTreeMap<u32, BTreeSet<RefnoEnum>>,
+    cache_dir: &Path,
+    mesh_dir: &Path,
+    mut target_hash_of: FHash,
+) -> anyhow::Result<Vec<PanelPreloadPlanEntry>>
+where
+    FHash: FnMut(&crate::data_interface::frozen_source::FrozenSource, &str) -> anyhow::Result<String>,
+{
+    use crate::data_interface::frozen_source::FrozenSource;
+    use crate::fast_model::model_artifact;
+
+    let mut entries = Vec::new();
+    for token in tokens {
+        let source = FrozenSource::from_commit_token_json(token)?;
+        let dbnum = source.dbnum() as u32;
+        let Some(panels) = by_file.remove(&dbnum) else {
+            continue;
+        };
+        let target_hash = target_hash_of(&source, token)?;
+        let mut cached_records = Vec::new();
+        let mut missing_roots = Vec::new();
+        let mut cached_count = 0usize;
+        for panel in &panels {
+            let root = crate::fast_model::e3d_model_service::parse_refno(&panel.to_string())?;
+            if let Some(commit) = model_artifact::load(cache_dir, mesh_dir, &target_hash, root) {
+                cached_records.extend(commit.upserts);
+                cached_count += 1;
+            } else {
+                missing_roots.push(root.to_string());
+            }
+        }
+        entries.push(PanelPreloadPlanEntry {
+            dbnum,
+            source,
+            panels,
+            target_hash,
+            cached_records,
+            missing_roots,
+            cached_count,
+        });
+    }
+    Ok(entries)
+}
+
 /// 在册面板的几何：磁盘工件命中就用，没命中的按文件调 e3d-model 现生成。
 ///
 /// **一块面板生成失败不再整份 Err**（ADR-073 D9，2026-09-16）：记一条缺口、这块面板没有几何行
@@ -1403,18 +1459,15 @@ async fn preload_panel_projection(
     map: &RoomPanelMap,
     room_files: &BTreeMap<RefnoEnum, u32>,
 ) -> anyhow::Result<PanelPreload> {
-    use crate::data_interface::frozen_source::FrozenSource;
-    use crate::fast_model::{e3d_model_service::E3dModelService, model_artifact};
+    use crate::data_interface::frozen_source::{FrozenSource, remember_model_file_identity};
+    use crate::fast_model::{
+        e3d_model_service::{InitializationTargetPlanner, VerifiedInitializationInventory},
+        model_artifact,
+    };
     let mesh_dir = crate::options::meshes_dir();
     let cache_dir = mesh_dir.join("room-input-cache");
-    let mut dependencies = tokens.to_vec();
-    for pin in crate::fast_model::e3d_model_service::current_mdb_sources()?.0 {
-        if !pin.db_type.eq_ignore_ascii_case("DESI") {
-            dependencies.push(FrozenSource::capture(pin.file)?.commit_token_json()?);
-        }
-    }
-    dependencies.sort();
-    dependencies.dedup();
+
+    // 1. 先在内存中按 `by_file` 找出有在册面板的设计库，若没有任何在册面板直接短路返回。
     let mut by_file = BTreeMap::<u32, BTreeSet<RefnoEnum>>::new();
     for room in &map.rooms {
         let dbnum = room_files
@@ -1425,84 +1478,154 @@ async fn preload_panel_projection(
             .or_default()
             .extend(room.panels.iter().copied());
     }
+    if by_file.is_empty() {
+        return Ok(PanelPreload {
+            records: Vec::new(),
+            problems: Vec::new(),
+        });
+    }
+
+    // 2. 识别依赖集合：非 DESI 的 MDB 成员（CATA/DICT/...）只需要各捕获一次，并发受控进行；
+    // 只有包含在册面板的文件和共享依赖才需要校验，且同一启动轮次内只校验一次，避免 29 次重复 SMB 打开。
+    let non_desi_pins: Vec<_> = crate::fast_model::e3d_model_service::current_mdb_sources()?
+        .0
+        .into_iter()
+        .filter(|pin| !pin.db_type.eq_ignore_ascii_case("DESI"))
+        .collect();
+    let capture_non_desi = non_desi_pins.into_iter().map(|pin| {
+        crate::data_interface::increment_manager::remote_io(move || {
+            let dbnum = pin.dbnum as u32;
+            let is_dict = pin.db_type.eq_ignore_ascii_case("DICT");
+            let frozen = FrozenSource::capture(pin.file)?;
+            let dict_identity = is_dict.then(|| remember_model_file_identity(&frozen));
+            let token = frozen.commit_token_json()?;
+            Ok::<_, anyhow::Error>((dbnum, token, dict_identity))
+        })
+    });
+    let captured_non_desi = futures::future::try_join_all(capture_non_desi).await?;
+    let mut dict_identities = HashMap::new();
+    let mut dependencies = tokens.to_vec();
+    for (dbnum, token, dict_identity) in captured_non_desi {
+        if let Some(identity) = dict_identity {
+            dict_identities.insert(dbnum, identity);
+        }
+        dependencies.push(token);
+    }
+    dependencies.sort();
+    dependencies.dedup();
+
+    // 3. 轻量计算与 `E3dModelService::initialization_target_hash` 逐位一致的哈希，先行检查磁盘缓存。
+    let planner = tokio::task::spawn_blocking(move || {
+        let dependencies_clone = dependencies.clone();
+        let planner =
+            InitializationTargetPlanner::prepare(&dependencies_clone, &dict_identities)?;
+        Ok::<_, anyhow::Error>((planner, dependencies_clone))
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("prepare initialization target planner failed: {error}"))??;
+    let (planner, dependencies) = planner;
+
+    let plan_entries = plan_panel_preload_entries(
+        tokens,
+        &mut by_file,
+        &cache_dir,
+        &mesh_dir,
+        |source, token| planner.target_hash(source, token),
+    )?;
+    anyhow::ensure!(
+        by_file.is_empty(),
+        "room definitions reference an unselected source file"
+    );
+
     let mut records = Vec::new();
     let mut problems = Vec::new();
-    for token in tokens {
-        let source = FrozenSource::from_commit_token_json(token)?.reopen_verified()?;
-        let dbnum = source.dbnum() as u32;
-        let Some(panels) = by_file.remove(&dbnum) else {
-            continue;
-        };
+    let any_missing = plan_entries
+        .iter()
+        .any(|entry| !entry.missing_roots.is_empty());
+    let inventory = if any_missing {
+        Some(VerifiedInitializationInventory::prepare(&dependencies).await?)
+    } else {
+        None
+    };
+
+    for entry in plan_entries {
+        let PanelPreloadPlanEntry {
+            dbnum,
+            source,
+            panels,
+            target_hash: input,
+            cached_records,
+            missing_roots: missing,
+            cached_count: cached,
+        } = entry;
         let started = Instant::now();
-        let service = match E3dModelService::from_initialization_sources(&source, &dependencies)
-            .await
-        {
-            Ok(service) => service,
-            Err(error) => {
-                // 这个文件的 E3D 服务起不来：它的在册面板全部缺几何，一条缺口说清原因。
-                problems.push(format!(
-                    "dbnum={dbnum} panels={} stage=panel-preload reason=e3d-service-unavailable: {error:#}",
-                    panels.len()
-                ));
-                continue;
-            }
-        };
-        let input = service.initialization_target_hash(dbnum, source.target_sesno())?;
-        let mut missing = Vec::new();
-        let mut cached = 0;
         let before = records.len();
-        for panel in &panels {
-            let root = crate::fast_model::e3d_model_service::parse_refno(&panel.to_string())?;
-            if let Some(commit) = model_artifact::load(&cache_dir, &mesh_dir, &input, root) {
-                records.extend(commit.upserts);
-                cached += 1;
-            } else {
-                missing.push(root.to_string());
-            }
-        }
+        records.extend(cached_records);
         let generated = missing.len();
         let mut failed = Vec::<(String, String)>::new();
         if !missing.is_empty() {
+            let verified_inventory = inventory
+                .as_ref()
+                .context("verified initialization inventory missing on cache miss")?;
+            let service = match verified_inventory.service_for_source(&source).await {
+                Ok(service) => service,
+                Err(error) => {
+                    // 这个文件的 E3D 服务起不来：它的在册面板全部缺几何，一条缺口说清原因。
+                    problems.push(format!(
+                        "dbnum={dbnum} panels={} stage=panel-preload reason=e3d-service-unavailable: {error:#}",
+                        panels.len()
+                    ));
+                    continue;
+                }
+            };
+            let service_hash = service.initialization_target_hash(dbnum, source.target_sesno())?;
+            anyhow::ensure!(
+                service_hash == input,
+                "initialization_target_hash mismatch for dbnum={dbnum}: planner={input}, service={service_hash}"
+            );
             let (tx, mut rx) = tokio::sync::mpsc::channel(1);
             let produce = service.generate_frozen_roots(dbnum, &missing, tx);
-            let consume =
-                async {
-                    let mut received = BTreeSet::new();
-                    while let Some(result) = rx.recv().await {
-                        anyhow::ensure!(
-                            received.insert(result.root.to_string()),
-                            "duplicate room panel output"
-                        );
-                        let commit = match result.outcome {
-                            Ok(commit) => commit,
-                            Err(reason) => {
-                                // 这一块面板算不出几何：留痕、不阻断（D9）。
-                                failed.push((result.root.to_string(), reason.to_string()));
-                                continue;
-                            }
-                        };
-                        anyhow::ensure!(
-                            commit.upserts.iter().all(|row| row.dbnum == dbnum
-                                && row.source_sesno == source.target_sesno()),
-                            "room panel output version mismatch"
-                        );
-                        model_artifact::store(&cache_dir, &input, result.root, &commit)?;
-                        records.extend(commit.upserts);
-                    }
-                    // 生产者没交回执的根同样算失败：没有几何行就是缺几何，原因写「没有回执」。
-                    for root in &missing {
-                        if !received.contains(root) {
-                            failed.push((root.clone(), "no generation receipt".to_string()));
+            let consume = async {
+                let mut received = BTreeSet::new();
+                while let Some(result) = rx.recv().await {
+                    anyhow::ensure!(
+                        received.insert(result.root.to_string()),
+                        "duplicate room panel output"
+                    );
+                    let commit = match result.outcome {
+                        Ok(commit) => commit,
+                        Err(reason) => {
+                            // 这一块面板算不出几何：留痕、不阻断（D9）。
+                            failed.push((result.root.to_string(), reason.to_string()));
+                            continue;
                         }
+                    };
+                    anyhow::ensure!(
+                        commit.upserts.iter().all(|row| row.dbnum == dbnum
+                            && row.source_sesno == source.target_sesno()),
+                        "room panel output version mismatch"
+                    );
+                    model_artifact::store(&cache_dir, &input, result.root, &commit)?;
+                    records.extend(commit.upserts);
+                }
+                // 生产者没交回执的根同样算失败：没有几何行就是缺几何，原因写「没有回执」。
+                for root in &missing {
+                    if !received.contains(root) {
+                        failed.push((root.clone(), "no generation receipt".to_string()));
                     }
-                    anyhow::Ok(())
-                };
+                }
+                anyhow::Ok(())
+            };
             futures::future::try_join(produce, consume).await?;
             // Heavy source indexes belong to the producer; room inputs now own
             // lightweight projection rows and immutable mesh references.
             crate::fast_model::e3d_model_service::forget_generation_input(dbnum);
+            let owned_source = source.clone();
+            crate::data_interface::increment_manager::remote_io(move || {
+                owned_source.reopen_verified()
+            })
+            .await?;
         }
-        source.reopen_verified()?;
         failed.sort();
         for (root, reason) in &failed {
             problems.push(format!(
@@ -1518,13 +1641,13 @@ async fn preload_panel_projection(
             started.elapsed().as_millis()
         );
     }
-    anyhow::ensure!(
-        by_file.is_empty(),
-        "room definitions reference an unselected source file"
-    );
-    for token in &dependencies {
-        FrozenSource::from_commit_token_json(token)?.reopen_verified()?;
-    }
+    // 4. 所有共享依赖本轮只需并发校验一次，避免 29 次重复 SMB 打开。
+    let verify_tasks = dependencies.iter().cloned().map(|token| {
+        crate::data_interface::increment_manager::remote_io(move || {
+            FrozenSource::from_commit_token_json(&token)?.reopen_verified()
+        })
+    });
+    futures::future::try_join_all(verify_tasks).await?;
     Ok(PanelPreload { records, problems })
 }
 
@@ -2667,15 +2790,22 @@ fn start_edge_recompute_in(
 /// `room_topology::load_room_groups_from_files` 报数：这一轮要处理几个 MDB 设计库文件。
 /// 进程级快照——换代重建（`ensure_current` / `rebuild_resident_now`）经过同一段时同样报数。
 pub(crate) fn note_source_files_total(total: usize) {
-    progress_slot()
-        .write()
-        .unwrap_or_else(PoisonError::into_inner)
-        .files_total = total;
+    note_source_files_total_in(progress_slot(), total);
+}
+
+fn note_source_files_total_in(progress: &RwLock<ResidentProgress>, total: usize) {
+    let mut slot = progress.write().unwrap_or_else(PoisonError::into_inner);
+    slot.files_total = total;
+    slot.files_done = 0;
 }
 
 /// 每处理完一个源文件推进一格——内存 / 磁盘工件命中与重解析都算处理完。
 pub(crate) fn note_source_file_done() {
-    progress_slot()
+    note_source_file_done_in(progress_slot());
+}
+
+fn note_source_file_done_in(progress: &RwLock<ResidentProgress>) {
+    progress
         .write()
         .unwrap_or_else(PoisonError::into_inner)
         .files_done += 1;
@@ -6132,5 +6262,162 @@ mod tests {
         assert_eq!(map_7001.rooms.len(), 1);
         assert_eq!(map_7001.rooms[0].room, r1);
         assert_eq!(map_7001.all_panels, std::collections::HashSet::from([p1]));
+    }
+
+    #[test]
+    fn panel_preload_plan_skips_service_on_full_cache_hit_and_falls_back_on_miss() {
+        use crate::data_interface::frozen_source::FrozenSource;
+        use crate::fast_model::model_artifact;
+        use crate::fast_model::model_memory_store::{
+            ProjectedGeometry, ProjectedShape, ProjectionCommit, RootReceipt,
+        };
+        use e3d_io::refno::RefNo;
+        use e3d_model::elmodl::GeometryId;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mesh_dir = dir.path().join("meshes");
+        let cache_dir = mesh_dir.join("room-input-cache");
+        std::fs::create_dir_all(&mesh_dir).unwrap();
+
+        let source_hit = FrozenSource::synthetic(r"C:\fixture\ams7001_0001", 7001, "DESI", 12);
+        let token_hit = source_hit.commit_token_json().unwrap();
+        let source_miss = FrozenSource::synthetic(r"C:\fixture\ams7002_0001", 7002, "DESI", 22);
+        let token_miss = source_miss.commit_token_json().unwrap();
+        let source_unused = FrozenSource::synthetic(r"C:\fixture\ams7003_0001", 7003, "DESI", 32);
+        let token_unused = source_unused.commit_token_json().unwrap();
+
+        let mesh_id = "mesh-panel-ok";
+        let mesh_file = mesh_dir.join(format!("{mesh_id}.mesh"));
+        std::fs::write(&mesh_file, b"mesh").unwrap();
+
+        let panel_hit = RefnoEnum::from(RefU64::from_two_nums(24384, 101));
+        let panel_miss = RefnoEnum::from(RefU64::from_two_nums(24384, 202));
+        let root_hit = RefNo::new(24384, 101);
+        let target_hash_hit = "hash-7001-v1".to_string();
+
+        let commit = ProjectionCommit {
+            upserts: vec![ProjectedGeometry {
+                record_id: "g1".into(),
+                geometry_id: GeometryId::Element {
+                    refno: root_hit.to_string(),
+                },
+                source_refno: root_hit,
+                dbnum: 7001,
+                source_sesno: 12,
+                noun: "PANE".into(),
+                mesh_id: mesh_id.into(),
+                world_transform: glam::DMat4::IDENTITY,
+                world_bounds: [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]],
+                ancestors: vec![],
+                shape: ProjectedShape::Baked,
+                tube: None,
+            }],
+            receipt: Some((
+                root_hit,
+                RootReceipt {
+                    source_sesno: 12,
+                    model_target: None,
+                    manifest_hash: target_hash_hit.clone(),
+                    geometry_count: 1,
+                    published_via: "e3d-model".into(),
+                    room: None,
+                },
+            )),
+            ..Default::default()
+        };
+        model_artifact::store(&cache_dir, &target_hash_hit, root_hit, &commit).unwrap();
+
+        let mut by_file = BTreeMap::from([
+            (7001, BTreeSet::from([panel_hit])),
+            (7002, BTreeSet::from([panel_miss])),
+        ]);
+        let mut hashed_dbnums = Vec::new();
+        let entries = plan_panel_preload_entries(
+            &[token_hit.clone(), token_miss, token_unused],
+            &mut by_file,
+            &cache_dir,
+            &mesh_dir,
+            |source, _| {
+                hashed_dbnums.push(source.dbnum());
+                Ok(format!("hash-{}-v1", source.dbnum()))
+            },
+        )
+        .unwrap();
+        assert!(by_file.is_empty());
+        assert_eq!(
+            hashed_dbnums,
+            vec![7001, 7002],
+            "unused DESI file without registered panels must not be hashed or planned"
+        );
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].dbnum, 7001);
+        assert_eq!(entries[0].cached_count, 1);
+        assert!(
+            entries[0].missing_roots.is_empty(),
+            "full cache hit must produce zero missing roots so E3dModelService is skipped"
+        );
+        assert_eq!(entries[0].cached_records.len(), 1);
+
+        assert_eq!(entries[1].dbnum, 7002);
+        assert_eq!(entries[1].cached_count, 0);
+        assert_eq!(entries[1].missing_roots, vec!["24384/202".to_string()]);
+
+        // Changing target hash (simulating dependency change) invalidates cache lookup.
+        let mut by_file_changed = BTreeMap::from([(7001, BTreeSet::from([panel_hit]))]);
+        let entries_changed = plan_panel_preload_entries(
+            &[token_hit.clone()],
+            &mut by_file_changed,
+            &cache_dir,
+            &mesh_dir,
+            |source, _| Ok(format!("hash-{}-v2", source.dbnum())),
+        )
+        .unwrap();
+        assert_eq!(entries_changed[0].cached_count, 0);
+        assert_eq!(
+            entries_changed[0].missing_roots,
+            vec!["24384/101".to_string()],
+            "dependency hash change must miss room-input-cache and fall back to generation"
+        );
+
+        // Removing the referenced .mesh file must invalidate the artifact cache hit.
+        std::fs::remove_file(&mesh_file).unwrap();
+        let mut by_file_missing_mesh = BTreeMap::from([(7001, BTreeSet::from([panel_hit]))]);
+        let entries_missing_mesh = plan_panel_preload_entries(
+            &[token_hit],
+            &mut by_file_missing_mesh,
+            &cache_dir,
+            &mesh_dir,
+            |source, _| Ok(format!("hash-{}-v1", source.dbnum())),
+        )
+        .unwrap();
+        assert_eq!(entries_missing_mesh[0].cached_count, 0);
+        assert_eq!(
+            entries_missing_mesh[0].missing_roots,
+            vec!["24384/101".to_string()],
+            "missing .mesh file must fall back to regeneration"
+        );
+    }
+
+    #[test]
+    fn note_source_files_total_resets_done_counter_for_each_round() {
+        let progress = RwLock::new(ResidentProgress::default());
+        note_source_files_total_in(&progress, 3);
+        note_source_file_done_in(&progress);
+        note_source_file_done_in(&progress);
+        {
+            let snap = progress.read().unwrap();
+            assert_eq!((snap.files_done, snap.files_total), (2, 3));
+        }
+        note_source_files_total_in(&progress, 5);
+        {
+            let snap = progress.read().unwrap();
+            assert_eq!(
+                (snap.files_done, snap.files_total),
+                (0, 5),
+                "starting a new source-snapshot round must reset files_done"
+            );
+        }
+        note_source_file_done_in(&progress);
+        assert_eq!(progress.read().unwrap().files_done, 1);
     }
 }

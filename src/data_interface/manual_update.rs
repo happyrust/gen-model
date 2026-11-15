@@ -3553,6 +3553,156 @@ fn sys_metadata_candidates<'a>(
     ordered.into_iter().map(|(_, cand)| cand).collect()
 }
 
+static CANDIDATE_HEADER_CACHE: Lazy<
+    DashMap<PathBuf, (u64, Option<std::time::SystemTime>, Option<DbBasicInfo>)>,
+> = Lazy::new(DashMap::new);
+
+static CANDIDATE_SESNO_CACHE: Lazy<
+    DashMap<PathBuf, (u64, Option<std::time::SystemTime>, u32)>,
+> = Lazy::new(DashMap::new);
+
+struct CandidateHeaderProbe {
+    file_size: u64,
+    stamp: Option<(u64, Option<std::time::SystemTime>)>,
+    file_modified_at: Option<String>,
+    info: Option<DbBasicInfo>,
+    warning: Option<String>,
+    cache_hit: bool,
+}
+
+fn read_candidate_header_cached(path: &std::path::Path) -> CandidateHeaderProbe {
+    let metadata = path.metadata().ok();
+    if metadata.as_ref().is_some_and(|meta| meta.len() < 60) {
+        CANDIDATE_HEADER_CACHE.remove(path);
+        return CandidateHeaderProbe {
+            file_size: 0,
+            stamp: None,
+            file_modified_at: None,
+            info: None,
+            warning: None,
+            cache_hit: false,
+        };
+    }
+    let stamp = metadata
+        .as_ref()
+        .map(|meta| (meta.len(), meta.modified().ok()));
+    if let Some((len, modified)) = stamp
+        && let Some(hit) = CANDIDATE_HEADER_CACHE.get(path)
+        && hit.0 == len
+        && hit.1 == modified
+    {
+        let file_modified_at = metadata.as_ref().and_then(file_modified_rfc3339);
+        return match &hit.2 {
+            Some(info) => CandidateHeaderProbe {
+                file_size: len,
+                stamp,
+                file_modified_at,
+                info: Some(info.clone()),
+                warning: None,
+                cache_hit: true,
+            },
+            None => CandidateHeaderProbe {
+                file_size: 0,
+                stamp: None,
+                file_modified_at: None,
+                info: None,
+                warning: Some(format!(
+                    "跳过头 60 字节不是 dabacon 描述符页的文件 {}",
+                    path.display()
+                )),
+                cache_hit: true,
+            },
+        };
+    }
+
+    let mut header = [0u8; 60];
+    let header_result = std::fs::File::open(path).and_then(|mut file| {
+        file.read_exact(&mut header)?;
+        Ok(())
+    });
+    if let Err(error) = header_result {
+        CANDIDATE_HEADER_CACHE.remove(path);
+        return CandidateHeaderProbe {
+            file_size: 0,
+            stamp: None,
+            file_modified_at: None,
+            info: None,
+            warning: Some(format!(
+                "跳过无法读取数据库头的文件 {}: {error}",
+                path.display()
+            )),
+            cache_hit: false,
+        };
+    }
+    let Some(info) = DbBasicInfo::from_header_bytes(&header) else {
+        if let Some((len, modified)) = stamp {
+            CANDIDATE_HEADER_CACHE.insert(path.to_path_buf(), (len, modified, None));
+        } else {
+            CANDIDATE_HEADER_CACHE.remove(path);
+        }
+        return CandidateHeaderProbe {
+            file_size: 0,
+            stamp: None,
+            file_modified_at: None,
+            info: None,
+            warning: Some(format!(
+                "跳过头 60 字节不是 dabacon 描述符页的文件 {}",
+                path.display()
+            )),
+            cache_hit: false,
+        };
+    };
+    let file_size = metadata.as_ref().map(|m| m.len()).unwrap_or_default();
+    let file_modified_at = metadata.as_ref().and_then(file_modified_rfc3339);
+    if let Some((len, modified)) = stamp {
+        CANDIDATE_HEADER_CACHE.insert(path.to_path_buf(), (len, modified, Some(info.clone())));
+    }
+    CandidateHeaderProbe {
+        file_size,
+        stamp,
+        file_modified_at,
+        info: Some(info),
+        warning: None,
+        cache_hit: false,
+    }
+}
+
+fn read_candidate_sesno_cached(
+    path: &std::path::Path,
+    hint_stamp: Option<(u64, Option<std::time::SystemTime>)>,
+) -> Result<(u32, bool), String> {
+    let stamp = hint_stamp.or_else(|| {
+        path.metadata()
+            .ok()
+            .map(|meta| (meta.len(), meta.modified().ok()))
+    });
+    if let Some((len, modified)) = stamp
+        && let Some(hit) = CANDIDATE_SESNO_CACHE.get(path)
+        && hit.0 == len
+        && hit.1 == modified
+    {
+        return Ok((hit.2, true));
+    }
+    let fresh_stamp = path
+        .metadata()
+        .ok()
+        .map(|meta| (meta.len(), meta.modified().ok()))
+        .or(stamp);
+    let sesno = match crate::data_interface::db_file_header::latest_sesno(path) {
+        Ok(sesno) => sesno,
+        Err(error) => {
+            CANDIDATE_SESNO_CACHE.remove(path);
+            return Err(format!("{error}"));
+        }
+    };
+    if let Some((len, modified)) = fresh_stamp {
+        CANDIDATE_SESNO_CACHE.insert(path.to_path_buf(), (len, modified, sesno));
+    } else {
+        CANDIDATE_SESNO_CACHE.remove(path);
+    }
+    Ok((sesno, false))
+}
+
 impl AiosDBManager {
     /// Idempotently establish the current-file baseline for one project dbnum.
     ///
@@ -3595,15 +3745,17 @@ impl AiosDBManager {
         // 按 dbnum 点名的入口不设范围门：调用方已经自己决定了要哪个库，
         // 再套一层 MDB 门只会把点名挡掉；`watch_dbnums` / `--debug-dbnum` 两道监听门
         // 同理不生效（`in_scope_with` 对 unrestricted 放行）。
-        let mut scanned = self.scan_project_candidates(
-            project,
-            &project_dir,
-            &UpdateScope::unrestricted(),
-            &mut warnings,
-            // 不设限的点名入口没有「范围外」一说，这份清单必然为空。
-            &mut Vec::new(),
-            &mut duplicate_paths,
-        );
+        let mut scanned = self
+            .scan_project_candidates(
+                project,
+                &project_dir,
+                &UpdateScope::unrestricted(),
+                &mut warnings,
+                // 不设限的点名入口没有「范围外」一说，这份清单必然为空。
+                &mut Vec::new(),
+                &mut duplicate_paths,
+            )
+            .await;
         let candidates = scanned.shift_remove(&dbnum).ok_or_else(|| {
             // 门都不设了还找不到，只剩三种成因：目录里没这个文件、它属于别的项目
             // （跨项目过滤，数据域不是口味）、文件头读不出来（在 warnings 里）。把现场
@@ -3675,14 +3827,16 @@ impl AiosDBManager {
             .ok_or_else(|| anyhow::anyhow!("无法解析项目目录: {project}"))?;
         let mut warnings = Vec::new();
         let mut duplicate_paths = BTreeMap::new();
-        let candidates = self.scan_project_candidates(
-            project,
-            &project_dir,
-            &UpdateScope::unrestricted(),
-            &mut warnings,
-            &mut Vec::new(),
-            &mut duplicate_paths,
-        );
+        let candidates = self
+            .scan_project_candidates(
+                project,
+                &project_dir,
+                &UpdateScope::unrestricted(),
+                &mut warnings,
+                &mut Vec::new(),
+                &mut duplicate_paths,
+            )
+            .await;
         let mut outcomes = Vec::new();
         for cand in sys_metadata_candidates(candidates.values().flatten()) {
             let applied = DbnumState::applied_sesno(cand.db_num).await?;
@@ -3903,8 +4057,9 @@ impl AiosDBManager {
         let scope = self.update_scope(mdb).await?;
 
         warnings.extend(scope.warning().map(str::to_owned));
-        let (by_dbnum, shadowed, phase_blockers) =
-            self.scan_initialization_candidates(project, &scope, &mut warnings);
+        let (by_dbnum, shadowed, phase_blockers) = self
+            .scan_initialization_candidates(project, &scope, &mut warnings)
+            .await;
         warnings.extend(
             phase_blockers
                 .iter()
@@ -4027,7 +4182,11 @@ impl AiosDBManager {
         let Some(project_dir) = resolve_project_root(&self.db_option, project) else {
             anyhow::bail!("无法解析项目目录: {project}");
         };
-        if !project_dir.exists() {
+        let exists_dir = project_dir.clone();
+        let project_exists =
+            crate::data_interface::increment_manager::remote_io(move || exists_dir.exists())
+                .await;
+        if !project_exists {
             anyhow::bail!("项目目录不存在: {}", project_dir.display());
         }
         let scope = self.update_scope(mdb).await?;
@@ -4036,18 +4195,20 @@ impl AiosDBManager {
         // 「上次扫描看到的」：被监听名单排除的库不再被扫，那两格就停在排除之前——现场 1112 / 7999 / 7333
         // 登记的是 739 / 219 / 1724，文件已经到 748 / 236 / 1732，于是本形态与引导形状对同一个库报两个数。
         // 下面逐行改报文件头上此刻的数，与引导形状、节点模型状态同一个出处。
-        let live_files = self.live_member_files(&scope, &mut report.warnings);
+        let live_files = self.live_member_files(&scope, &mut report.warnings).await;
 
         let mut duplicate_paths = BTreeMap::new();
-        let by_dbnum = self.scan_project_candidates(
-            project,
-            &project_dir,
-            &scope,
-            &mut report.warnings,
-            // 状态报告保持只读：范围外 CATA 不在这里落库（预览/入队两条路径会做）。
-            &mut Vec::new(),
-            &mut duplicate_paths,
-        );
+        let by_dbnum = self
+            .scan_project_candidates(
+                project,
+                &project_dir,
+                &scope,
+                &mut report.warnings,
+                // 状态报告保持只读：范围外 CATA 不在这里落库（预览/入队两条路径会做）。
+                &mut Vec::new(),
+                &mut duplicate_paths,
+            )
+            .await;
         let registered = DbnumState::list_registered().await?;
         let registered_dbnums: HashSet<u32> = registered.iter().map(|s| s.dbnum).collect();
         // durable 侧的房间就绪承诺（ADR-073 D14）与盖章之后按另一代写过根的那一格（F3 落库）：与两枚水位同一行读回，
@@ -4347,7 +4508,7 @@ impl AiosDBManager {
     ///
     /// 只在 `scope` 就是配置的那个 MDB 时才答：别的 MDB 的成员绑定不在进程里，拿这一份去答就是张冠李戴。
     /// 读不到不是错：告警记一笔，这一趟那些行照旧报登记表里的观察值。
-    fn live_member_files(
+    async fn live_member_files(
         &self,
         scope: &UpdateScope,
         warnings: &mut Vec<String>,
@@ -4358,28 +4519,51 @@ impl AiosDBManager {
         {
             return HashMap::new();
         }
-        let pins = match crate::fast_model::e3d_model_service::current_mdb_sources() {
-            Ok((pins, _)) => pins,
-            Err(error) => {
+        let pins = match tokio::task::spawn_blocking(
+            crate::fast_model::e3d_model_service::current_mdb_sources,
+        )
+        .await
+        {
+            Ok(Ok((pins, _))) => pins,
+            Ok(Err(error)) => {
                 warnings.push(format!(
                     "读不到当前 MDB 的成员文件清单，本次 file_latest_sesno 报的是登记表里上次扫描的观察值: {error:#}"
                 ));
                 return HashMap::new();
             }
-        };
-        let mut files = HashMap::new();
-        for pin in pins {
-            if !crate::data_interface::model_source::is_element_db(&pin.db_type) {
-                continue;
+            Err(error) => {
+                warnings.push(format!(
+                    "读取当前 MDB 的成员文件清单任务异常，本次 file_latest_sesno 报的是登记表里上次扫描的观察值: {error}"
+                ));
+                return HashMap::new();
             }
-            let Ok(dbnum) = u32::try_from(pin.dbnum) else {
-                continue;
-            };
-            match crate::data_interface::model_source::latest_source_version_of_file(
-                dbnum,
-                &pin.db_type,
-                &pin.file,
-            ) {
+        };
+        let handles = pins
+            .into_iter()
+            .filter(|pin| crate::data_interface::model_source::is_element_db(&pin.db_type))
+            .filter_map(|pin| u32::try_from(pin.dbnum).ok().map(|dbnum| (dbnum, pin)))
+            .map(|(dbnum, pin)| {
+                crate::data_interface::increment_manager::remote_io(move || {
+                    let version = crate::data_interface::model_source::latest_source_version_of_file(
+                        dbnum,
+                        &pin.db_type,
+                        &pin.file,
+                    );
+                    let file_size = if version.is_ok() {
+                        std::fs::metadata(&pin.file)
+                            .map(|metadata| metadata.len())
+                            .unwrap_or_default()
+                    } else {
+                        0
+                    };
+                    (dbnum, pin, version, file_size)
+                })
+            })
+            .collect::<Vec<_>>();
+        let results = futures::future::join_all(handles).await;
+        let mut files = HashMap::new();
+        for (dbnum, pin, version, file_size) in results {
+            match version {
                 Ok(version) => {
                     files.insert(
                         dbnum,
@@ -4392,9 +4576,7 @@ impl AiosDBManager {
                                 .unwrap_or_default()
                                 .to_owned(),
                             file_path: pin.file.display().to_string(),
-                            file_size: std::fs::metadata(&pin.file)
-                                .map(|metadata| metadata.len())
-                                .unwrap_or_default(),
+                            file_size,
                             file_latest_sesno: i32::try_from(version.sesno).unwrap_or(i32::MAX),
                         },
                     );
@@ -4441,7 +4623,7 @@ impl AiosDBManager {
     /// Build one complete manual/preview initialization manifest across every
     /// included project, then resolve DICT/CATA naked-dbnum ownership before
     /// any caller writes observations or enqueues rows.
-    fn scan_initialization_candidates(
+    async fn scan_initialization_candidates(
         &self,
         requested_project: &str,
         scope: &UpdateScope,
@@ -4459,45 +4641,61 @@ impl AiosDBManager {
         {
             projects.insert(0, requested_project.to_string());
         }
-        let mut by_dbnum: IndexMap<u32, Vec<FileCandidate>> = IndexMap::new();
-        let mut blockers = Vec::new();
-        for candidate_project in projects {
+        let project_scans = futures::future::join_all(projects.into_iter().map(|candidate_project| async move {
+            let mut local_warnings = Vec::new();
+            let mut local_blockers = Vec::new();
             let Some(candidate_dir) = resolve_project_root(&self.db_option, &candidate_project)
             else {
                 let message =
                     format!("无法解析闭包项目目录（不在 MDB 闭包里或未定位）: {candidate_project}");
-                warnings.push(message.clone());
-                blockers.push(
+                local_warnings.push(message.clone());
+                local_blockers.push(
                     crate::data_interface::initialization_phase::PhaseBlocker::new(
                         crate::data_interface::initialization_phase::DataPhase::Meta,
                         message,
                     )
-                    .with_project(candidate_project.clone()),
+                    .with_project(candidate_project),
                 );
-                continue;
+                return (local_warnings, local_blockers, IndexMap::new());
             };
-            if !candidate_dir.exists() {
+            let check_dir = candidate_dir.clone();
+            let dir_exists = crate::data_interface::increment_manager::remote_io(move || {
+                check_dir.exists()
+            })
+            .await;
+            if !dir_exists {
                 let message = format!("闭包项目目录不存在: {}", candidate_dir.display());
-                warnings.push(message.clone());
-                blockers.push(
+                local_warnings.push(message.clone());
+                local_blockers.push(
                     crate::data_interface::initialization_phase::PhaseBlocker::new(
                         crate::data_interface::initialization_phase::DataPhase::Meta,
                         message,
                     )
-                    .with_project(candidate_project.clone()),
+                    .with_project(candidate_project),
                 );
-                continue;
+                return (local_warnings, local_blockers, IndexMap::new());
             }
             let mut ignored_out_of_scope = Vec::new();
             let mut project_duplicates = BTreeMap::new();
-            let scanned = self.scan_project_candidates(
-                &candidate_project,
-                &candidate_dir,
-                scope,
-                warnings,
-                &mut ignored_out_of_scope,
-                &mut project_duplicates,
-            );
+            let scanned = self
+                .scan_project_candidates(
+                    &candidate_project,
+                    &candidate_dir,
+                    scope,
+                    &mut local_warnings,
+                    &mut ignored_out_of_scope,
+                    &mut project_duplicates,
+                )
+                .await;
+            (local_warnings, local_blockers, scanned)
+        }))
+        .await;
+
+        let mut by_dbnum: IndexMap<u32, Vec<FileCandidate>> = IndexMap::new();
+        let mut blockers = Vec::new();
+        for (local_warnings, local_blockers, scanned) in project_scans {
+            warnings.extend(local_warnings);
+            blockers.extend(local_blockers);
             for (dbnum, candidates) in scanned {
                 by_dbnum.entry(dbnum).or_default().extend(candidates);
             }
@@ -4590,7 +4788,7 @@ impl AiosDBManager {
     /// （`cata_closure::load_dbnum_files_from_watermark` 的契约）。全新库上手动
     /// 引导（SYS meta 第一遍）往往是唯一跑过的扫描，这里不交出观察记录，
     /// 按需 CATA 就永远解不出依赖（parsed=0），BRAN/HANG 的目录几何生成不出来。
-    fn scan_project_candidates(
+    async fn scan_project_candidates(
         &self,
         project: &str,
         project_dir: &std::path::Path,
@@ -4611,104 +4809,165 @@ impl AiosDBManager {
             return by_dbnum;
         }
 
-        for entry in dirs
-            .iter()
-            .flat_map(|dir| WalkDir::new(dir).max_depth(INGEST_MAX_DEPTH))
-        {
-            let dir_entry = match entry {
-                Ok(e) => e,
-                Err(e) => {
-                    warnings.push(format!("遍历目录失败: {e}"));
+        // 目录枚举挪到 blocking 池（跳过目录与非候选库文件名后再并发读头）。
+        let (walk_warnings, candidate_entries) = match tokio::task::spawn_blocking(move || {
+            let mut walk_warnings = Vec::new();
+            let mut entries = Vec::new();
+            for entry in dirs
+                .iter()
+                .flat_map(|dir| WalkDir::new(dir).max_depth(INGEST_MAX_DEPTH))
+            {
+                let dir_entry = match entry {
+                    Ok(e) => e,
+                    Err(e) => {
+                        walk_warnings.push(format!("遍历目录失败: {e}"));
+                        continue;
+                    }
+                };
+                let file_type = dir_entry.file_type();
+                let path = dir_entry.path();
+                if file_type.is_dir() || (file_type.is_symlink() && path.is_dir()) {
                     continue;
                 }
-            };
-            let path = dir_entry.path();
-            // 黑名单 + AVEVA 库命名白名单合成的同一个谓词，三条自动路径共用它。
-            if path.is_dir() || !is_candidate_db_file(path) {
+                if !is_candidate_db_file(path) {
+                    continue;
+                }
+                let Some(file_name) = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_owned)
+                else {
+                    continue;
+                };
+                entries.push((path.to_path_buf(), file_name));
+            }
+            (walk_warnings, entries)
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(error) => {
+                warnings.push(format!("目录枚举线程异常退出: {error}"));
+                return by_dbnum;
+            }
+        };
+        warnings.extend(walk_warnings);
+
+        // 第一趟并发（remote_io）：metadata + 60 字节基础头；仅对范围内或 CATA 文件再读最新会话号。
+        let header_handles = candidate_entries
+            .into_iter()
+            .map(|(path, file_name)| {
+                crate::data_interface::increment_manager::remote_io(move || {
+                    let probe = read_candidate_header_cached(&path);
+                    (
+                        path,
+                        file_name,
+                        probe.file_size,
+                        probe.stamp,
+                        probe.file_modified_at,
+                        probe.info,
+                        probe.warning,
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        let header_results = futures::future::join_all(header_handles).await;
+
+        struct ScannedHeaderEntry {
+            path: PathBuf,
+            file_name: String,
+            file_size: u64,
+            stamp: Option<(u64, Option<std::time::SystemTime>)>,
+            file_modified_at: Option<String>,
+            db_type: String,
+            db_no: u32,
+            in_scope: bool,
+        }
+
+        let mut need_sesno = Vec::new();
+        for (path, file_name, file_size, stamp, file_modified_at, info, warn) in header_results {
+            if let Some(w) = warn {
+                warnings.push(w);
                 continue;
             }
-
-            let file_name = match path.file_name().and_then(|s| s.to_str()) {
-                Some(name) => name.to_string(),
-                None => continue,
+            let Some(DbBasicInfo { db_type, db_no, .. }) = info else {
+                continue;
             };
-
-            let metadata = path.metadata().ok();
-            if metadata.as_ref().is_some_and(|meta| meta.len() < 60) {
-                // Definitely not a PDMS database. Avoid both the legacy parser's
-                // short-read panic and noisy warnings for tiny config/data files.
+            let in_scope = self.in_scope(scope, project, &db_type, db_no);
+            if !in_scope && !db_type.eq_ignore_ascii_case("CATA") {
                 continue;
             }
-            let mut header = [0u8; 60];
-            let header_result = std::fs::File::open(path).and_then(|mut file| {
-                file.read_exact(&mut header)?;
-                Ok(())
+            need_sesno.push(ScannedHeaderEntry {
+                path,
+                file_name,
+                file_size,
+                stamp,
+                file_modified_at,
+                db_type,
+                db_no,
+                in_scope,
             });
-            if let Err(error) = header_result {
-                warnings.push(format!(
-                    "跳过无法读取数据库头的文件 {}: {error}",
-                    path.display()
-                ));
-                continue;
-            }
-            let Some(DbBasicInfo { db_type, db_no, .. }) = DbBasicInfo::from_header_bytes(&header)
-            else {
-                warnings.push(format!(
-                    "跳过头 60 字节不是 dabacon 描述符页的文件 {}",
-                    path.display()
-                ));
-                continue;
-            };
-            if !self.in_scope(scope, project, &db_type, db_no) {
+        }
+
+        // 第二趟并发（remote_io）：只为入围库与范围外 CATA 读最新会话号。
+        let sesno_handles = need_sesno
+            .into_iter()
+            .map(|entry| {
+                crate::data_interface::increment_manager::remote_io(move || {
+                    let sesno = read_candidate_sesno_cached(&entry.path, entry.stamp)
+                        .map(|(sesno, _)| sesno);
+                    (entry, sesno)
+                })
+            })
+            .collect::<Vec<_>>();
+        let sesno_results = futures::future::join_all(sesno_handles).await;
+
+        for (entry, sesno_res) in sesno_results {
+            if !entry.in_scope {
                 // 范围外 CATA：先收齐全部候选，扫描完成后再复用 watcher 的同项目
                 // duplicate_dbnums 权威判定。不能在这里首见取一，否则第二份同号
                 // 文件会被静默抹掉，手动路径反而登记任意一份。
-                if db_type.eq_ignore_ascii_case("CATA") {
-                    match crate::data_interface::db_file_header::latest_sesno(path) {
-                        Ok(sesno) => out_of_scope_cata.push(FileCandidate {
-                            project: project.to_string(),
-                            path: path.to_path_buf(),
-                            file_name: file_name.clone(),
-                            db_type: db_type.clone(),
-                            db_num: db_no,
-                            file_latest_sesno: sesno as i32,
-                            file_size: metadata.as_ref().map(|m| m.len()).unwrap_or_default(),
-                            file_modified_at: metadata.as_ref().and_then(file_modified_rfc3339),
-                            frozen: None,
-                            extract_parent: None,
-                        }),
-                        Err(error) => warnings.push(format!(
-                            "跳过无法读取最新会话的目录库文件 {}: {error}",
-                            path.display()
-                        )),
-                    }
+                match sesno_res {
+                    Ok(sesno) => out_of_scope_cata.push(FileCandidate {
+                        project: project.to_string(),
+                        path: entry.path,
+                        file_name: entry.file_name,
+                        db_type: entry.db_type,
+                        db_num: entry.db_no,
+                        file_latest_sesno: sesno as i32,
+                        file_size: entry.file_size,
+                        file_modified_at: entry.file_modified_at,
+                        frozen: None,
+                        extract_parent: None,
+                    }),
+                    Err(error) => warnings.push(format!(
+                        "跳过无法读取最新会话的目录库文件 {}: {error}",
+                        entry.path.display()
+                    )),
                 }
                 continue;
             }
 
-            let file_latest_sesno = match crate::data_interface::db_file_header::latest_sesno(path)
-            {
+            let file_latest_sesno = match sesno_res {
                 Ok(sesno) => sesno as i32,
                 Err(error) => {
                     warnings.push(format!(
                         "跳过无法读取最新会话的数据库文件 {}: {error}",
-                        path.display()
+                        entry.path.display()
                     ));
                     continue;
                 }
             };
-            let file_size = metadata.as_ref().map(|m| m.len()).unwrap_or_default();
-            let file_modified_at = metadata.as_ref().and_then(file_modified_rfc3339);
 
-            by_dbnum.entry(db_no).or_default().push(FileCandidate {
+            by_dbnum.entry(entry.db_no).or_default().push(FileCandidate {
                 project: project.to_string(),
-                path: path.to_path_buf(),
-                file_name,
-                db_type,
-                db_num: db_no,
+                path: entry.path,
+                file_name: entry.file_name,
+                db_type: entry.db_type,
+                db_num: entry.db_no,
                 file_latest_sesno,
-                file_size,
-                file_modified_at,
+                file_size: entry.file_size,
+                file_modified_at: entry.file_modified_at,
                 frozen: None,
                 extract_parent: None,
             });
@@ -5079,8 +5338,9 @@ impl AiosDBManager {
         // 不报的话人只能假定它跟预览那次一样。
         receipt.mdb = scope.mdb().to_owned();
 
-        let (by_dbnum, shadowed, manifest_blockers) =
-            self.scan_initialization_candidates(project, &scope, &mut receipt.warnings);
+        let (by_dbnum, shadowed, manifest_blockers) = self
+            .scan_initialization_candidates(project, &scope, &mut receipt.warnings)
+            .await;
         receipt.shadowed = shadowed;
         receipt.warnings.extend(
             manifest_blockers
@@ -10700,6 +10960,145 @@ mod tests {
             .expect_err("文件会话比已应用水位旧，基线必须拒绝");
 
         assert!(format!("{error:#}").contains("回退重建"), "{error:#}");
+    }
+
+    #[test]
+    fn candidate_header_and_sesno_caches_hit_preserve_warnings_and_invalidate_on_stamp_change() {
+        use std::io::Write;
+        use std::time::{Duration, SystemTime};
+
+        fn write_synth_db(
+            path: &std::path::Path,
+            dbnum: u32,
+            db_type: &str,
+            sesno: u32,
+            extra_pages: usize,
+            mtime: SystemTime,
+        ) {
+            const WORDS_PER_PAGE: usize = 64;
+            const PAGE_BYTES: usize = WORDS_PER_PAGE * 4;
+            let mut pages = vec![vec![0u8; PAGE_BYTES]; 4 + extra_pages];
+            let put = |page: &mut [u8], off: usize, v: u32| {
+                page[off..off + 4].copy_from_slice(&v.to_be_bytes());
+            };
+            put(&mut pages[0], 0x04, 2);
+            put(&mut pages[0], 0x08, dbnum);
+            put(&mut pages[0], 0x20, e3d_attlib::db1_hash(db_type));
+            put(&mut pages[0], 0x28, 1);
+            put(&mut pages[0], 0x2C, 1);
+            put(&mut pages[0], 0x30, 1);
+            put(&mut pages[0], 0x34, WORDS_PER_PAGE as u32);
+            put(&mut pages[0], 0x38, 1);
+
+            put(&mut pages[1], 0x00, 3);
+            put(&mut pages[1], 0x04, u32::MAX);
+            put(&mut pages[1], 0x0C, sesno);
+            put(&mut pages[1], 0x1C, 2);
+            put(&mut pages[1], 0x20, 1);
+
+            let mut file = std::fs::File::create(path).unwrap();
+            for page in &pages {
+                file.write_all(page).unwrap();
+            }
+            file.flush().unwrap();
+            file.set_modified(mtime).unwrap();
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut clock = SystemTime::now();
+        let db_path = tmp.path().join("ams8000_0001");
+        let bad60_path = tmp.path().join("ams8001_0001");
+        let short_path = tmp.path().join("ams8002_0001");
+        let missing_path = tmp.path().join("ams8003_0001");
+
+        write_synth_db(&db_path, 8000, "DESI", 7, 0, clock);
+        {
+            let mut bad = std::fs::File::create(&bad60_path).unwrap();
+            bad.write_all(&[0xFFu8; 64]).unwrap();
+            bad.flush().unwrap();
+            bad.set_modified(clock).unwrap();
+        }
+        std::fs::write(&short_path, b"short").unwrap();
+
+        // Header cache: miss -> hit, preserving exact metadata & info.
+        let p1 = read_candidate_header_cached(&db_path);
+        assert!(!p1.cache_hit);
+        assert!(p1.warning.is_none());
+        assert_eq!(p1.file_size, 1024);
+        assert_eq!(
+            p1.info.as_ref().map(|i| (i.db_type.as_str(), i.db_no)),
+            Some(("DESI", 8000))
+        );
+        let p2 = read_candidate_header_cached(&db_path);
+        assert!(p2.cache_hit, "unchanged header must hit cache");
+        assert_eq!(p2.info, p1.info);
+        assert_eq!(p2.file_size, p1.file_size);
+
+        // Non-dabacon >= 60B file: caches None and preserves exact warning message.
+        let bad1 = read_candidate_header_cached(&bad60_path);
+        assert!(!bad1.cache_hit);
+        assert!(bad1.info.is_none());
+        let expected_bad_warn = format!(
+            "跳过头 60 字节不是 dabacon 描述符页的文件 {}",
+            bad60_path.display()
+        );
+        assert_eq!(bad1.warning.as_deref(), Some(expected_bad_warn.as_str()));
+        let bad2 = read_candidate_header_cached(&bad60_path);
+        assert!(bad2.cache_hit, "non-dabacon file caches None");
+        assert_eq!(bad2.warning.as_deref(), Some(expected_bad_warn.as_str()));
+
+        // Short (<60B) file & missing file preserve existing behavior without poisoning cache.
+        let short_probe = read_candidate_header_cached(&short_path);
+        assert!(short_probe.info.is_none() && short_probe.warning.is_none());
+        let miss_probe = read_candidate_header_cached(&missing_path);
+        assert!(
+            miss_probe
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.starts_with("跳过无法读取数据库头的文件"))
+        );
+
+        // Sesno cache: miss -> hit (both with hint_stamp and metadata lookup).
+        assert_eq!(read_candidate_sesno_cached(&db_path, p1.stamp), Ok((7, false)));
+        assert_eq!(read_candidate_sesno_cached(&db_path, p1.stamp), Ok((7, true)));
+        assert_eq!(read_candidate_sesno_cached(&db_path, None), Ok((7, true)));
+
+        // Length + mtime change (E3D append) invalidates both header and sesno caches.
+        clock += Duration::from_secs(2);
+        write_synth_db(&db_path, 8000, "DESI", 8, 1, clock);
+        let p3 = read_candidate_header_cached(&db_path);
+        assert!(!p3.cache_hit, "len change must invalidate header cache");
+        assert_eq!(p3.file_size, 1280);
+        assert_eq!(read_candidate_sesno_cached(&db_path, p3.stamp), Ok((8, false)));
+        assert_eq!(read_candidate_sesno_cached(&db_path, p3.stamp), Ok((8, true)));
+
+        // Same-length mtime-only change invalidates both caches cleanly.
+        clock += Duration::from_secs(2);
+        write_synth_db(&db_path, 8000, "ISOD", 9, 1, clock);
+        let p4 = read_candidate_header_cached(&db_path);
+        assert!(!p4.cache_hit, "mtime change must invalidate header cache");
+        assert_eq!(
+            p4.info.as_ref().map(|i| (i.db_type.as_str(), i.db_no)),
+            Some(("ISOD", 8000))
+        );
+        assert_eq!(read_candidate_sesno_cached(&db_path, p4.stamp), Ok((9, false)));
+        assert_eq!(read_candidate_sesno_cached(&db_path, p4.stamp), Ok((9, true)));
+
+        // Truncating/corrupting file invalidates sesno cache and cleans up stale entry.
+        clock += Duration::from_secs(2);
+        {
+            let mut bad = std::fs::File::create(&db_path).unwrap();
+            bad.write_all(&[0xFFu8; 64]).unwrap();
+            bad.flush().unwrap();
+            bad.set_modified(clock).unwrap();
+        }
+        assert!(read_candidate_sesno_cached(&db_path, None).is_err());
+        assert!(CANDIDATE_SESNO_CACHE.get(&db_path).is_none());
+
+        for path in [&db_path, &bad60_path, &short_path, &missing_path] {
+            CANDIDATE_HEADER_CACHE.remove(path);
+            CANDIDATE_SESNO_CACHE.remove(path);
+        }
     }
 }
 

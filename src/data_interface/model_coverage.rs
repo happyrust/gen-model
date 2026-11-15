@@ -945,18 +945,26 @@ async fn libraries_behind_outside_scope(
         .collect();
     let outside = outside.clone();
     tokio::task::spawn_blocking(move || {
-        let mut latest_by_file: BTreeMap<(u32, PathBuf), Option<u32>> = BTreeMap::new();
+        use rayon::prelude::*;
+
+        let unique_files: BTreeSet<(u32, PathBuf)> = files
+            .iter()
+            .map(|(&(_library, catalogue), file)| (catalogue, file.clone()))
+            .collect();
+        let latest_by_file: BTreeMap<(u32, PathBuf), Option<u32>> = unique_files
+            .into_par_iter()
+            .map(|(catalogue, file)| {
+                let sesno = crate::data_interface::model_source::latest_source_version_of_file(
+                    catalogue, "CATA", &file,
+                )
+                .ok()
+                .map(|version| version.sesno);
+                ((catalogue, file), sesno)
+            })
+            .collect();
         libraries_behind_any_catalogue(&outside, |library, catalogue| {
             let file = files.get(&(library, catalogue))?;
-            *latest_by_file
-                .entry((catalogue, file.clone()))
-                .or_insert_with(|| {
-                    crate::data_interface::model_source::latest_source_version_of_file(
-                        catalogue, "CATA", file,
-                    )
-                    .ok()
-                    .map(|version| version.sesno)
-                })
+            latest_by_file.get(&(catalogue, file.clone())).copied().flatten()
         })
     })
     .await
@@ -987,8 +995,9 @@ async fn reconcile_catalogue_group(
     let latest = {
         let files = files.clone();
         tokio::task::spawn_blocking(move || {
+            use rayon::prelude::*;
             files
-                .into_iter()
+                .into_par_iter()
                 .map(|(dbnum, file)| {
                     let sesno = file.and_then(|file| {
                         crate::data_interface::model_source::latest_source_version_of_file(
