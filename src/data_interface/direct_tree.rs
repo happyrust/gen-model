@@ -44,28 +44,64 @@ pub struct TreeMetadata {
     databases: Vec<TreeDatabase>,
     worlds: HashMap<u32, RefU64>,
     ref0s: HashMap<u32, Vec<u32>>,
+    file_sizes: HashMap<u32, u64>,
     problems: Vec<String>,
 }
+
+fn tree_metadata_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::env::var("AIOS_REMOTE_IO_PERMITS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(16)
+            .clamp(1, 32);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|index| format!("tree-meta-{index}"))
+            .build()
+            .expect("build tree metadata thread pool")
+    })
+}
+
 impl TreeMetadata {
     fn open(membership: &MdbMembership, store: &MdbReadStore) -> anyhow::Result<Self> {
+        use rayon::prelude::*;
+
         let mut result = Self {
             databases: Vec::new(),
             worlds: HashMap::new(),
             ref0s: HashMap::new(),
+            file_sizes: HashMap::new(),
             problems: membership.problems().to_vec(),
         };
-        for db in membership.element_databases() {
-            if db.path.is_none() {
-                continue;
-            }
-            let metadata = store.metadata(db.dbnum)?;
+        let targets: Vec<u32> = membership
+            .element_databases()
+            .filter(|db| db.path.is_some())
+            .map(|db| db.dbnum)
+            .collect();
+        let opened: Vec<(u32, e3d_io::db_element::DbMetadata)> = if targets.len() <= 1 {
+            targets
+                .into_iter()
+                .map(|dbnum| Ok((dbnum, store.metadata(dbnum)?)))
+                .collect::<anyhow::Result<Vec<_>>>()?
+        } else {
+            tree_metadata_pool().install(|| {
+                targets
+                    .par_iter()
+                    .map(|&dbnum| Ok((dbnum, store.metadata(dbnum)?)))
+                    .collect::<anyhow::Result<Vec<_>>>()
+            })?
+        };
+        for (dbnum, metadata) in opened {
             result.worlds.insert(
-                db.dbnum,
+                dbnum,
                 RefU64::from_two_nums(metadata.world.word0, metadata.world.word1),
             );
-            result.ref0s.insert(db.dbnum, metadata.extent_ref0s);
+            result.ref0s.insert(dbnum, metadata.extent_ref0s);
+            result.file_sizes.insert(dbnum, metadata.source.len);
             result.databases.push(TreeDatabase {
-                dbnum: db.dbnum,
+                dbnum,
                 db_type: metadata.db_type,
                 file: metadata.source.file,
                 sesno: metadata.source.sesno,
@@ -78,6 +114,9 @@ impl TreeMetadata {
     }
     pub fn ref0s_of(&self, dbnum: u32) -> Vec<u32> {
         self.ref0s.get(&dbnum).cloned().unwrap_or_default()
+    }
+    pub fn file_size_of(&self, dbnum: u32) -> Option<u64> {
+        self.file_sizes.get(&dbnum).copied()
     }
     /// 这个库的 WORLD 元素；库不在 MDB 里或没有文件时 `None`。
     pub fn world_of(&self, dbnum: u32) -> Option<RefU64> {
@@ -1306,6 +1345,97 @@ mod lazy_live_tests {
             group_scope.members.len(),
             layer.unresolved
         );
+    }
+
+    #[test]
+    fn tree_metadata_open_preserves_declaration_order_and_file_sizes() {
+        use crate::data_interface::direct_store::DirectSchema;
+        use crate::data_interface::mdb_membership::MdbDatabase;
+        use crate::data_interface::mdb_route_directory::MdbRouteDirectory;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let order = [9204_u32, 9201, 9203, 9202];
+        let mut dbs = Vec::new();
+        let mut expected_sizes = HashMap::new();
+        for (idx, &dbnum) in order.iter().enumerate() {
+            const WORDS_PER_PAGE: u32 = 64;
+            const PAGE_BYTES: usize = WORDS_PER_PAGE as usize * 4;
+            let put = |page: &mut [u8], off: usize, val: u32| {
+                page[off..off + 4].copy_from_slice(&val.to_be_bytes());
+            };
+            let word0 = (dbnum & 0x1FFF) | (1 << 13) | ((dbnum & 0x3E000) << 13);
+            let mut pages = vec![vec![0_u8; PAGE_BYTES]; 4];
+            put(&mut pages[0], 0x04, 2);
+            put(&mut pages[0], 0x08, dbnum);
+            put(&mut pages[0], 0x20, e3d_attlib::db1_hash("DESI"));
+            put(&mut pages[0], 0x28, 1);
+            put(&mut pages[0], 0x2C, 1);
+            put(&mut pages[0], 0x30, 1);
+            put(&mut pages[0], 0x34, WORDS_PER_PAGE);
+            put(&mut pages[0], 0x38, word0);
+            put(&mut pages[1], 0x00, 3);
+            put(&mut pages[1], 0x04, u32::MAX);
+            put(&mut pages[1], 0x0C, 10 + idx as u32);
+            put(&mut pages[1], 0x1C, 2);
+            put(&mut pages[1], 0x20, 1);
+            put(&mut pages[2], 0x00, 5);
+            let mut bytes = pages.concat();
+            bytes.extend(std::iter::repeat_n(0_u8, (idx + 1) * 128));
+            let path = tmp.path().join(format!("tst{dbnum}_0001"));
+            std::fs::write(&path, &bytes).expect("write synthetic db");
+            expected_sizes.insert(dbnum, bytes.len() as u64);
+            dbs.push(MdbDatabase {
+                dbnum,
+                styp: 1,
+                proj: 0,
+                declared_project_code: None,
+                name: format!("/TST/D{dbnum}"),
+                path: Some(path),
+                project: Some("tree-meta-order-test".into()),
+                shadowed: Vec::new(),
+            });
+        }
+
+        let pack = e3d_io::schema::SchemaPack::open_version(
+            e3d_io::bundled_schema_root(),
+            "e3d31",
+        )
+        .expect("bundled schema pack");
+        let templates = pack
+            .attlib()
+            .expect("attlib")
+            .parent()
+            .expect("template dir")
+            .to_path_buf();
+        let schema = Arc::new(DirectSchema::open(&templates).expect("schema opens"));
+        let directory = MdbRouteDirectory::from_databases(
+            "tree-meta-order-test",
+            "ALL",
+            &dbs,
+            &templates,
+        );
+        let membership = Arc::new(MdbMembership::test_with_databases(
+            "tree-meta-order-test",
+            "ALL",
+            dbs,
+        ));
+        let provider = MdbReadProvider::install_for_tests(
+            "tree-meta-order-test",
+            "ALL",
+            membership.clone(),
+            schema,
+            directory,
+        )
+        .expect("install test provider");
+        let store = provider.view().expect("view");
+        let metadata = TreeMetadata::open(&membership, &store).expect("open metadata");
+
+        let got_order: Vec<u32> = metadata.databases().iter().map(|db| db.dbnum).collect();
+        assert_eq!(got_order, order);
+        for &dbnum in &order {
+            assert_eq!(metadata.file_size_of(dbnum), Some(expected_sizes[&dbnum]));
+        }
+        assert_eq!(metadata.file_size_of(99999), None);
     }
 
     #[tokio::test]
