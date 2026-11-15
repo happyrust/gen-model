@@ -677,6 +677,12 @@ pub(crate) struct WindowSourceTimings {
     pub roots_t_mode: &'static str,
     /// 对拍用的那一遍全枚举（只在 `incremental+parity` / `parity-mismatch` 时非零），已计在 `roots_t` 里；减掉它就是增量枚举本身的费用。
     pub parity: Duration,
+    /// 三条级联里**问不出会话 / 开不了库**的成员数（GitHub #159）。此前这些失败被 `.ok()` 吞掉，
+    /// 现场只看得见「这次反查没找到引用者」，看不出是几个库根本没参与。这一格随耗时行一起进
+    /// stdout 与回执 warnings，让「反查没跑全」在数字上可见。
+    pub unreadable_members: usize,
+    /// 三条级联里因此判不了、整窗退化的**库**数（同一库多个成员只算一次）。
+    pub unreadable_dbs: usize,
 }
 
 impl WindowSourceTimings {
@@ -684,7 +690,8 @@ impl WindowSourceTimings {
     pub(crate) fn line(&self) -> String {
         format!(
             "ledger={}ms closure={}ms xgeom={}ms index_S={}ms roots_S={}ms[{}] index_T={}ms roots_T={}ms[{} parity={}ms] \
-             nested={}ms changes={}ms rigid={}ms cascades={}ms(s={} c={} d={}) removed={}ms cache={}ms",
+             nested={}ms changes={}ms rigid={}ms cascades={}ms(s={} c={} d={}) removed={}ms cache={}ms \
+             unreadable=[m{} d{}]",
             self.ledger.as_millis(),
             self.closure.as_millis(),
             self.xgeometry.as_millis(),
@@ -704,6 +711,8 @@ impl WindowSourceTimings {
             self.cascade_design_ref.as_millis(),
             self.removed.as_millis(),
             self.cache.as_millis(),
+            self.unreadable_members,
+            self.unreadable_dbs,
         )
     }
 }
@@ -1787,6 +1796,23 @@ impl WindowRootSources {
         timings.cascade_structural = structural_ms;
         timings.cascade_cable = cable_ms;
         timings.cascade_design_ref = design_ref_ms;
+        // GitHub #159：把「几个成员问不出会话 / 开不了库」变成两个可见的数。
+        //
+        // `unreadable_members` 直接数 `design_dbs` 里 `sesno: None` 的那些——那是
+        // `design_members` 当场问不出会话的成员（文件不在、被占、会话头读挂），
+        // 过去被 `.ok()` 吞掉，现场只看得见「这次反查没找到引用者」。再并上两条级联
+        // 自己记下的读不动源，覆盖它们各自额外遇到的开库失败。
+        //
+        // `unreadable_dbs` 是 P4 判不了、整窗退化的库数（`unreadable_dbs` 是它的点名表）。
+        // 这两格与 `cascade_degraded` 是两件事：那一位说「整窗退化了」，这两格说
+        // 「退化是因为几个成员读不动」。
+        {
+            let unresolved_members = design_dbs.iter().filter(|db| db.sesno.is_none()).count();
+            timings.unreadable_members = unresolved_members
+                + structural_connection.unreadable_sources
+                + cable_endpoint.query_failures;
+            timings.unreadable_dbs = design_reference.unreadable_dbs.len();
+        }
         timings.cascades = lap(&mut tick);
         // 覆盖账（计划 D3）：被删单元的 S 端属主链在这里取——两端 `DbSet` 都在手，之后只剩纯比对。
         let removed_units = collect_removed_units(&plan, base);
@@ -2993,6 +3019,25 @@ mod tests {
             cache_stamp: 0,
             index_keys: 1000,
         }
+    }
+
+    /// GitHub #159：窗口规划的耗时行要带「几个成员读不动」这两个数。它们此前根本不存在——
+    /// 成员问不出会话被 `.ok()` 吞掉，现场只看得见「这次反查没找到引用者」，看不出
+    /// 是几个库根本没参与。这一行同时进 stdout 与 `out.warnings`，所以两个计数要在这里。
+    #[test]
+    fn the_timing_line_names_how_many_members_could_not_be_read() {
+        let clean = WindowSourceTimings::default();
+        assert!(clean.line().ends_with("unreadable=[m0 d0]"), "{}", clean.line());
+
+        let degraded = WindowSourceTimings {
+            unreadable_members: 3,
+            unreadable_dbs: 2,
+            ..WindowSourceTimings::default()
+        };
+        let line = degraded.line();
+        assert!(line.ends_with("unreadable=[m3 d2]"), "{line}");
+        assert!(line.contains("cache="), "旧字段一个都不能丢: {line}");
+        assert!(line.contains("cascades="), "旧字段一个都不能丢: {line}");
     }
 
     #[test]

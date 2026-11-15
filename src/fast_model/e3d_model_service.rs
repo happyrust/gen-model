@@ -3871,11 +3871,16 @@ impl E3dModelService {
                 })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
+        // 开库走专用池（与 [`Self::build_topology_set`] 同一份），不占 rayon 全局池：
+        // 全局池上的 `into_par_iter` 会与生成、模型面其它 rayon 任务抢线程，一次窗口规划
+        // 把 ~28 个远端开库摊在全局池上，等于把整条流水线一起拖住（GitHub #159）。
         use rayon::prelude::*;
-        pins_to_open
-            .into_par_iter()
-            .map(|pin| set.add_db(pin))
-            .collect::<Result<Vec<_>, _>>()?;
+        shadowed_header_pool().install(|| {
+            pins_to_open
+                .into_par_iter()
+                .map(|pin| set.add_db(pin))
+                .collect::<Result<Vec<_>, _>>()
+        })?;
         Ok(set)
     }
 
@@ -4461,11 +4466,48 @@ fn design_members(
 ) -> Vec<(u32, PathBuf, Option<u32>)> {
     // 会话解析要逐成员开库文件问最新会话：远端共享上一轮实测 ~2s/成员串行。
     // `par_iter` 的 collect 保持 pins 顺序，产物与串行版逐字一致。
+    //
+    // 问不出的成员交 `None`（调用方按「文件最新」自己开，开不了再记 `unreadable_dbs`），
+    // 但**必须点名**：过去这里 `.ok()` 把原因整个丢掉，现场只看得见「这个库没参与反查」，
+    // 看不出是文件被占、不在盘上还是会话头读挂（GitHub #159）。每个失败成员报一次，
+    // 同一库同一条原因只报一次（逐库循环里会反复进来）。
     use rayon::prelude::*;
     pins.par_iter()
         .filter(|pin| pin.db_type.eq_ignore_ascii_case("DESI"))
-        .map(|pin| (pin.dbnum as u32, pin.file.clone(), session(pin).ok()))
+        .map(|pin| {
+            let resolved = session(pin);
+            if let Err(error) = &resolved {
+                warn_design_member_session_once(pin.dbnum as u32, &pin.file, error);
+            }
+            (pin.dbnum as u32, pin.file.clone(), resolved.ok())
+        })
         .collect()
+}
+
+/// `design_members` 里某个成员问不出会话时的告警，按 `(dbnum, 文件)` 去重。
+///
+/// `log::warn!` + `eprintln!` 双打：只有 log 的话现场控制台看不见（与
+/// [`crate::data_interface::project_paths::warn_unattributed_once`] 同一条纪律）。
+fn warn_design_member_session_once(dbnum: u32, file: &Path, error: &anyhow::Error) {
+    static WARNED: OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    let warned = WARNED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let Ok(mut warned) = warned.lock() else {
+        return;
+    };
+    let key = format!(
+        "{dbnum}:{}",
+        crate::data_interface::project_paths::path_key(file)
+    );
+    if !warned.insert(key) {
+        return;
+    }
+    let msg = format!(
+        "警告：dbnum={dbnum} 的库文件问不出最新会话（{}）: {error:#}——这个库不参与本次反查，\
+         它的引用者可能被漏掉（同库同一条只报一次）",
+        file.display()
+    );
+    log::warn!("{msg}");
+    eprintln!("{msg}");
 }
 
 /// 目录文件的选法（GitHub #47）：生成读哪一份、MDB 声明的是哪一份。与 [`E3dDbResolver`] 同一张 locator、
@@ -5750,6 +5792,84 @@ mod tests {
     use super::*;
     use crate::fast_model::model_memory_store::packed_refno;
     use std::collections::HashMap;
+
+    /// GitHub #159：`build_set` 的开库必须跑在专用池里，不占 rayon 全局池。
+    ///
+    /// 全局池上的 `into_par_iter` 会与生成、模型面其它 rayon 任务抢线程：一次窗口规划
+    /// 把 ~28 个远端开库摊在全局池上，整条流水线跟着被拖住。`build_topology_set` 早就
+    /// 在专用池里做了，`build_set` 漏了——两处必须同一个口径。
+    ///
+    /// 这条钉源码：真跑一次 `build_set` 要一整套 MDB 文件与 schema，代价远大于它证明的东西。
+    #[test]
+    fn build_set_opens_its_databases_on_the_dedicated_pool() {
+        let source = include_str!("e3d_model_service.rs");
+        let body = source
+            .split_once("pub(crate) fn build_set(")
+            .expect("build_set 未找到")
+            .1
+            .split_once("pub(crate) fn build_topology_set(")
+            .expect("build_set 之后应当是 build_topology_set")
+            .0;
+        let par_iter = body
+            .find("into_par_iter()")
+            .expect("开库仍是并发的");
+        let install = body
+            .find("shadowed_header_pool().install(")
+            .expect("开库必须包在专用池的 install 里");
+        assert!(
+            install < par_iter,
+            "专用池的 install 要在 into_par_iter 之前: {body}"
+        );
+        assert_eq!(
+            body.matches("shadowed_header_pool().install(").count(),
+            1,
+            "一处就够，重复包一层只是多一次上下文切换: {body}"
+        );
+    }
+
+    /// GitHub #159：成员问不出会话时不许只交 `None` 了事——现场看见的「这个库没参与反查」
+    /// 说不出原因。告警走 `warn_design_member_session_once`（`log::warn!` + `eprintln!` 双打，
+    /// 按 `(dbnum, 文件)` 去重）。
+    #[test]
+    fn an_unreadable_design_member_is_named_in_the_console() {
+        let source = include_str!("e3d_model_service.rs");
+        let body = source
+            .split_once("fn design_members(")
+            .expect("design_members 未找到")
+            .1
+            .split_once("/// `design_members` 里某个成员问不出会话时的告警")
+            .expect("design_members 边界")
+            .0;
+        assert!(
+            !body.contains("session(pin).ok()"),
+            "读失败不许被 .ok() 直接吞掉: {body}"
+        );
+        assert!(
+            body.contains("warn_design_member_session_once("),
+            "读失败要点名: {body}"
+        );
+        assert!(
+            body.contains("resolved.ok()"),
+            "仍然交 None 给调用方（反查按文件最新自己开）: {body}"
+        );
+
+        let warn = source
+            .split_once("fn warn_design_member_session_once(")
+            .expect("告警函数未找到")
+            .1
+            .split_once("\n}\n")
+            .expect("函数以 } 收口")
+            .0;
+        assert!(warn.contains("log::warn!"), "{warn}");
+        assert!(
+            warn.contains("eprintln!"),
+            "只有 log 的话现场控制台看不见: {warn}"
+        );
+        assert!(
+            warn.contains("path_key("),
+            "去重键要用字面归一的 path_key（Windows 大小写不敏感）: {warn}"
+        );
+    }
 
     /// ADR-084（内存控制计划 P3）：生成输入缓存按**库数**设上限——每库一条（同库换 sesno 替换、不算逐出），
     /// 超过上限时最久没被生成用到的库整份出，**命中也刷新**；0 = 不限；`forget_dbnum` 不计入逐出数；
@@ -11685,7 +11805,8 @@ mod tests {
             pin(7351, "CATA", None),
             pin(8002, "DESI", None),
         ];
-        let mut asked = std::sync::Mutex::new(Vec::new());
+        let asked = std::sync::Mutex::new(Vec::new());
+        let failures = std::sync::Mutex::new(Vec::new());
         let members = design_members(&pins, |pin| {
             asked
                 .lock()
@@ -11694,9 +11815,24 @@ mod tests {
             match (pin.sesno, pin.dbnum) {
                 (Some(sesno), _) => Ok(sesno),
                 (None, 8000) => Ok(42),
-                (None, dbnum) => anyhow::bail!("dbnum {dbnum} 的库文件被占用"),
+                (None, dbnum) => {
+                    failures
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(dbnum);
+                    anyhow::bail!("dbnum {dbnum} 的库文件被占用")
+                }
             }
         });
+        // GitHub #159：失败要被点名，不能只交一个 `None` 了事——现场看见的「这个库没参与反查」
+        // 说不出原因。真正的告警在 `warn_design_member_session_once` 里（这里只钉它被调到）。
+        assert_eq!(
+            failures
+                .into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            vec![8002],
+            "只有问不出的那一个成员记失败"
+        );
         let mut asked = asked
             .into_inner()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
