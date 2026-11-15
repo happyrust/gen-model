@@ -116,7 +116,7 @@ $blockedRoom = '{"status":"ok","room_build":{"resident":{"status":"blocked","pha
 $degradedRoom = '{"status":"ok","room_build":{"resident":{"status":"degraded","generation":"g1","rooms":3,"registered_panels":4,"panels_ready":2,"problems":["缺两块面板"]}}}'
 $loadingRoom = '{"status":"ok","room_build":{"resident":{"status":"loading","phase":"spatial-tree","rooms":0,"registered_panels":0,"panels_ready":0,"problems":[],"progress":{"phase":"spatial-tree","edge_recompute_in_flight":false}}}}'
 $edgeRoom = '{"status":"ok","room_build":{"resident":{"status":"ready","generation":"gen-a","rooms":6,"registered_panels":6,"panels_ready":6,"problems":[],"progress":{"edge_recompute_in_flight":true,"dbnums_done":1,"dbnums_total":4}}}}'
-$unsupportedRoom = '{"status":"ok","room_build":{"resident":{"status":"unsupported","reason":"AIOS_SPATIAL_COMPUTE=0","rooms":0,"registered_panels":0,"panels_ready":0,"problems":[]}}}'
+$unsupportedRoom = '{"status":"ok","room_build":{"resident":{"status":"unsupported","reason":"project_hd/project_hh feature is absent","rooms":0,"registered_panels":0,"panels_ready":0,"problems":[]}}}'
 
 Test '房间初始化没通过：不发库初始化请求' {
     Reset-Init
@@ -169,7 +169,7 @@ Test '房间还在初始化：等到就绪再发库初始化请求' {
     Assert-True ($script:InitSleeps -ge 2) "加载和边重算各等了一圈（$($script:InitSleeps)）"
 }
 
-Test '空间计算关掉：照常初始化，并说明这次不算房间' {
+Test '后端算不了房间：照常初始化，并说明这次不算房间' {
     Reset-Init
     $script:InitDbnums = @(7352)
     $script:InitBecomeReady = @(7352)
@@ -177,9 +177,17 @@ Test '空间计算关掉：照常初始化，并说明这次不算房间' {
     $script:InitHealthBody = $unsupportedRoom
     Invoke-Init $initCfg $initState @(7352)
     Assert-Equal 1 @($script:InitPosted).Count '发了初始化请求'
-    Assert-Match (Get-InitSaid) 'AIOS_SPATIAL_COMPUTE=0' '说了空间计算关着'
+    Assert-Match (Get-InitSaid) '这个后端算不了房间（project_hd/project_hh feature is absent）' '说了算不了房间，并带出后端给的原因'
     Assert-Match (Get-InitSaid) '✓ 初始化完成' '库初始化做完了'
     Assert-NotMatch (Get-InitSaid) '房间归属自动计算已对齐' '不算房间，就不报对齐'
+
+    Reset-Init
+    $script:InitDbnums = @(7352)
+    $script:InitBecomeReady = @(7352)
+    $script:InitReply = '{"enqueued":[{"dbnum":7352}],"warnings":[]}'
+    $script:InitHealthBody = '{"status":"ok","room_build":{"resident":{"status":"unsupported","rooms":0,"registered_panels":0,"panels_ready":0,"problems":[]}}}'
+    Invoke-Init $initCfg $initState @(7352)
+    Assert-Match (Get-InitSaid) '这个后端算不了房间（后端没有说明原因）' '后端没给原因时也说得清'
 }
 
 Test '房间归属还欠着账：先等自动盖章，盖上了再报对齐' {

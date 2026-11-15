@@ -275,7 +275,7 @@ function roomConflictText(body) {
   if (code === "room_init_blocked") return "房间模型初始化未通过，必须先通过房间初始化才能执行库初始化或完成向导。";
   if (code === "room_init_degraded") return "房间模型有缺口。请勾选「已知悉上述房间模型缺口，允许继续初始化数据库」后再继续。";
   if (code === "updating") return "房间模型正在初始化，请等这一轮结束再试。" + (body.message ? "（" + body.message + "）" : "");
-  if (code === "unsupported") return "空间与房间计算已关闭，不能重新初始化房间模型。" + (body.message ? "（" + body.message + "）" : "");
+  if (code === "unsupported") return "这个后端算不了房间，不能重新初始化房间模型。" + (body.message ? "（" + body.message + "）" : "");
   return "";
 }
 async function api(path, options) {
@@ -808,8 +808,8 @@ function paintRoomGate(health) {
   if (snap.status === "unsupported") {
     card.className = "room-gate is-muted";
     badge.className = "room-badge muted";
-    badge.textContent = "已关闭";
-    summary.textContent = "空间与房间计算已关闭（" + (resident.reason || "未说明原因") + "），本次豁免房间门禁，但生成模型时不会计算房间归属";
+    badge.textContent = "不支持";
+    summary.textContent = "这个后端算不了房间（" + (resident.reason || "未说明原因") + "），本次豁免房间门禁，但生成模型时不会计算房间归属";
     paintRoomProblems([]);
     setStep5Locks("unsupported");
     return;

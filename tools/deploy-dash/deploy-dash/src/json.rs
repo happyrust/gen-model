@@ -449,8 +449,11 @@ mod tests {
         assert_eq!(room.error, "空间树写失败");
         assert!(room.init_block(false).unwrap().contains("未通过"));
 
-        let unsupported = r#"{"room_build":{"resident":{"status":"unsupported","reason":"AIOS_SPATIAL_COMPUTE=0"}}}"#;
-        assert_eq!(RoomSnap::from_health(&Json::parse(unsupported).unwrap()).error, "AIOS_SPATIAL_COMPUTE=0");
+        let unsupported = r#"{"room_build":{"resident":{"status":"unsupported","reason":"project_hd/project_hh feature is absent"}}}"#;
+        assert_eq!(
+            RoomSnap::from_health(&Json::parse(unsupported).unwrap()).error,
+            "project_hd/project_hh feature is absent"
+        );
 
         let pending = r#"{"room_build":{"resident":{"status":"disabled","phase":""}},"initialization":{"startup_rooms_pending":true}}"#;
         let room = RoomSnap::from_health(&Json::parse(pending).unwrap());

@@ -62,8 +62,12 @@ Test 'rooms-rebuild：409 updating 接着看进度；unsupported 和设置模式
     Assert-Match (Get-RoomSaid) '房间模型已就绪（房间数 1，面板 1/1，代号 g2）' '最后仍报到就绪'
 
     Reset-Room
-    Add-Http 409 '{"code":"unsupported","message":"spatial off"}'
-    Assert-StackError { Invoke-RoomsRebuild $roomCfg @{} } 4 'AIOS_SPATIAL_COMPUTE=0' '空间计算关掉就停' | Out-Null
+    Add-Http 409 '{"code":"unsupported","message":"本进程没有房间体制（编译时没有 project_hd / project_hh 特性）"}'
+    Assert-StackError { Invoke-RoomsRebuild $roomCfg @{} } 4 '这个后端算不了房间，没法重建房间模型：本进程没有房间体制' '后端算不了房间就停，并带出后端给的原因' | Out-Null
+
+    Reset-Room
+    Add-Http 409 '{"code":"unsupported"}'
+    Assert-StackError { Invoke-RoomsRebuild $roomCfg @{} } 4 '没法重建房间模型：后端没有说明原因' '后端没给原因时也说得清' | Out-Null
 
     Reset-Room
     $script:RoomHealth = @{ Ok = $true; Json = (ConvertFrom-JsonSafe '{"mode":"setup"}'); Reason = '' }
