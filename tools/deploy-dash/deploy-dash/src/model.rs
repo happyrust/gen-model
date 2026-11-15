@@ -117,9 +117,11 @@ pub struct ProjectInfo {
 pub struct Urls {
     /// plant3d-web（nginx 端口）。
     pub frontend: String,
-    /// 后端根路径，也就是 plant-ui 网页版。
+    /// 后端根路径：后端自带的 plant-ui 和配置向导。
     pub backend: String,
     pub ops: String,
+    /// rs-server 根路径：它在这里同源提供 plant-ui 网页版。没启用 rs-server 时为空。
+    pub rs_server: String,
 }
 
 #[derive(Clone, Debug, Default)]

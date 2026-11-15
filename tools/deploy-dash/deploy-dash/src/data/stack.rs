@@ -1531,6 +1531,8 @@ impl Poller {
         let lifecycle = active_job.filter(|k| k.is_lifecycle());
         let be_port = cfg.ports[Svc::Backend.index()];
         let fe_port = cfg.ports[Svc::Frontend.index()];
+        let rs_port = cfg.ports[Svc::RsServer.index()];
+        let rs_on = cfg.enabled[Svc::RsServer.index()];
         let snap = StackSnapshot {
             generated_at: SystemTime::now(),
             elapsed_ms: t0.elapsed().as_millis() as u64,
@@ -1544,6 +1546,7 @@ impl Poller {
                 frontend: format!("http://127.0.0.1:{fe_port}/"),
                 backend: format!("http://127.0.0.1:{be_port}/"),
                 ops: format!("http://127.0.0.1:{be_port}/ops.html"),
+                rs_server: if rs_on { format!("http://127.0.0.1:{rs_port}/") } else { String::new() },
             },
             lock: match lifecycle {
                 Some(k) => LockInfo { held: true, command: if k.is_stopping() { "down".into() } else { "up".into() }, pid: std::process::id(), since: String::new() },

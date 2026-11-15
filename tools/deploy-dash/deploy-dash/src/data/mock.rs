@@ -852,6 +852,7 @@ impl Sim {
                 frontend: format!("http://127.0.0.1:{}/", self.ports[3]),
                 backend: format!("http://127.0.0.1:{}/", self.ports[1]),
                 ops: format!("http://127.0.0.1:{}/ops.html", self.ports[1]),
+                rs_server: format!("http://127.0.0.1:{}/", self.ports[2]),
             },
             lock: match lifecycle {
                 Some(j) => LockInfo {

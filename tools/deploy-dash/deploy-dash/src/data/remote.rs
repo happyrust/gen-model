@@ -1507,7 +1507,7 @@ fn snapshot_of(s: &proto::StatusSnapshot) -> StackSnapshot {
             e3d_version: p.e3d_version.clone(),
         }),
         project_defaults: None,
-        urls: Urls { frontend: s.urls.frontend.clone(), backend: s.urls.backend.clone(), ops: s.urls.ops.clone() },
+        urls: Urls { frontend: s.urls.frontend.clone(), backend: s.urls.backend.clone(), ops: s.urls.ops.clone(), rs_server: s.urls.rs_server.clone() },
         lock: LockInfo { held: s.lock.held, command: s.lock.command.clone(), pid: s.lock.pid, since: s.lock.since.clone() },
         backend: s.backend.as_ref().map(|b| BackendHealth {
             status: b.status.clone(),

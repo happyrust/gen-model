@@ -1,4 +1,4 @@
-//! 部署控制条（顶栏下面一行）：「增量同步」开关、「生成模型」勾选、两个前端的地址。
+//! 部署控制条（顶栏下面一行）：「增量同步」开关、「生成模型」勾选、两个前端（启用了 rs-server 时 plant-ui 指它，另带后端界面）的地址。
 //! 增量同步以后端的 `queue_paused` 为准；生成模型缺省不勾，勾上才打开选库的抽屉。
 //! 每个控件都有读得出来的名字（AccessKit），agent-desktop 能按名字点。
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -9,7 +9,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::DashApp;
-use crate::model::{JobKind, Svc, SvcState};
+use crate::model::{JobKind, ReasonCode, Svc, SvcState};
 use crate::ui::tokens::{Tokens, tnum};
 
 impl DashApp {
@@ -37,17 +37,34 @@ impl DashApp {
             "缺省不生成".to_string()
         };
         let p3d = urls.frontend.clone();
-        let pui = urls.backend.clone();
-        let link = |id: &'static str, title: &'static str, url: String, enabled: bool| {
+        // plant-ui 网页版（与网页面板 plantUiLinks 同一口径）：启用了 rs-server 就指它根路径上那份（和它的接口同源），
+        // 以它正常为开关、没起好时置灰并说原因，这时后端根路径另列「后端界面」；没启用 rs-server 还是后端自带的那份。
+        let rs = snap.and_then(|s| s.svc(Svc::RsServer)).filter(|x| x.enabled && x.state != SvcState::Disabled && !urls.rs_server.is_empty());
+        let via_rs = rs.is_some();
+        let (pui, pui_ok, pui_why) = match rs {
+            Some(x) if x.state == SvcState::Ok => (urls.rs_server.clone(), true, String::new()),
+            Some(x) => (urls.rs_server.clone(), false, rs_down_phrase(x.state, x.reason_code, x.pid)),
+            None => (urls.backend.clone(), svc_ok(Svc::Backend), String::new()),
+        };
+        let backend_ui = urls.backend.clone();
+        let link = |id: &'static str, title: &'static str, url: String, enabled: bool, why: &str| {
             let u = url.clone();
+            let shown = if !enabled && !why.is_empty() {
+                why.to_string()
+            } else if url.is_empty() {
+                "—".to_string()
+            } else {
+                url.trim_end_matches('/').to_string()
+            };
+            let tip = if why.is_empty() { format!("在浏览器里打开 {title}：{url}") } else { format!("{why}，起好后才能打开 {title}") };
             Button::new(id)
                 .ghost()
                 .small()
                 .icon(IconName::ExternalLink)
-                .label(format!("{title}  {}", if url.is_empty() { "—".to_string() } else { url.trim_end_matches('/').to_string() }))
+                .label(format!("{title}  {shown}"))
                 .accessibility_label(format!("打开 {title}"))
                 .disabled(!enabled || url.is_empty())
-                .when(self.hover_ui(), |b| b.tooltip(format!("在浏览器里打开 {title}：{url}")))
+                .when(self.hover_ui(), |b| b.tooltip(tip))
                 .on_click(move |_, _, cx| cx.open_url(&u))
         };
         h_flex()
@@ -79,11 +96,46 @@ impl DashApp {
             )
             .child(div().text_xs().text_color(if generating { t.accent } else { t.muted }).font_features(tnum()).whitespace_nowrap().child(gen_text))
             .child(div().flex_1())
-            .child(link("open-plant3d-web", "plant3d-web", p3d, svc_ok(Svc::Frontend)))
-            .child(link("open-plant-ui", "plant-ui", pui, svc_ok(Svc::Backend)))
+            .child(link("open-plant3d-web", "plant3d-web", p3d, svc_ok(Svc::Frontend), ""))
+            .child(link("open-plant-ui", "plant-ui", pui, pui_ok, &pui_why))
+            .when(via_rs, |this| this.child(link("open-backend-ui", "后端界面", backend_ui, svc_ok(Svc::Backend), "")))
             .when(!self.driver.is_real(), |this| {
                 this.child(h_flex().gap_1().items_center().text_xs().text_color(t.muted).child(Icon::new(IconName::Info).size_3p5()).child("模拟数据"))
             })
             .into_any_element()
+    }
+}
+
+/// rs-server 启用了但没起好时，「plant-ui」置灰要说的原因（和网页面板同一说法）。
+fn rs_down_phrase(state: SvcState, reason: ReasonCode, pid: u32) -> String {
+    match state {
+        SvcState::Stopped => "rs-server 没在跑".to_string(),
+        SvcState::Bad => {
+            let why = match reason {
+                ReasonCode::None if pid == 0 => "进程不在",
+                ReasonCode::None => "检查没通过",
+                r => r.phrase(),
+            };
+            format!("rs-server 异常（{why}）")
+        }
+        _ if reason == ReasonCode::WaitingStorageVersion => "rs-server 在等库版本一致".to_string(),
+        _ => "rs-server 还没起好".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // 不用 super::*：上面 glob 进来的 gpui 带一个同名的 test 宏，#[test] 会递归展开。
+    use super::rs_down_phrase;
+    use crate::model::{ReasonCode, SvcState};
+
+    #[test]
+    fn rs_down_phrase_says_why_plant_ui_is_off() {
+        assert_eq!(rs_down_phrase(SvcState::Stopped, ReasonCode::None, 0), "rs-server 没在跑");
+        assert_eq!(rs_down_phrase(SvcState::Bad, ReasonCode::None, 0), "rs-server 异常（进程不在）");
+        assert_eq!(rs_down_phrase(SvcState::Bad, ReasonCode::None, 42), "rs-server 异常（检查没通过）");
+        assert_eq!(rs_down_phrase(SvcState::Bad, ReasonCode::PortTaken, 0), "rs-server 异常（端口被占）");
+        assert_eq!(rs_down_phrase(SvcState::Waiting, ReasonCode::WaitingStorageVersion, 0), "rs-server 在等库版本一致");
+        assert_eq!(rs_down_phrase(SvcState::Waiting, ReasonCode::None, 0), "rs-server 还没起好");
     }
 }

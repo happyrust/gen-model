@@ -350,6 +350,7 @@ impl Watcher {
             frontend: port_of(Svc::Frontend).map(|p| format!("http://127.0.0.1:{p}/")).unwrap_or_default(),
             backend: port_of(Svc::Backend).map(|p| format!("http://127.0.0.1:{p}/")).unwrap_or_default(),
             ops: port_of(Svc::Backend).map(|p| format!("http://127.0.0.1:{p}/ops.html")).unwrap_or_default(),
+            rs_server: port_of(Svc::RsServer).map(|p| format!("http://127.0.0.1:{p}/")).unwrap_or_default(),
         };
         let disk = disk_info(&self.spec.root);
         let sys_disk = disk_info(Path::new("C:\\"));
