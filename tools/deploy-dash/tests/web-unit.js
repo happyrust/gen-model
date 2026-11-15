@@ -82,7 +82,8 @@ for (const [label, keyLen, msg] of [
   eq('hmacSha256 ' + label, ctx.hmacSha256(key, msg), hmacRef(key, msg));
 }
 
-// ── plant-ui 链接：rs-server 起好了就指它的根路径，后端另列「后端界面」；否则还是后端那份 ──
+// ── plant-ui 链接：启用了 rs-server 就指它的根路径（没起好时置灰说原因），后端另列「后端界面」；没启用还是后端那份 ──
+vm.runInContext(grab(read('c2-status.js'), 'reasonPhrase'), ctx);
 vm.runInContext(grab(read('c2-status.js'), 'plantUiLinks'), ctx);
 vm.runInContext(grab(read('c2-status.js'), 'startedPlantUiAct'), ctx);
 const urls = { backend: 'http://10.0.0.5:8022/', rs_server: 'http://10.0.0.5:9098/' };
@@ -90,9 +91,13 @@ const rsSvc = (state, extra) => Object.assign({ name: 'rs_server', state, enable
 let links = ctx.plantUiLinks({ urls, services: [rsSvc('ok')] });
 eq('plantUiLinks rs-server 起好了：plant-ui 指它', links.plantUi, 'http://10.0.0.5:9098/');
 eq('plantUiLinks rs-server 起好了：后端另列', links.backend, 'http://10.0.0.5:8022/');
-links = ctx.plantUiLinks({ urls, services: [rsSvc('waiting')] });
-eq('plantUiLinks rs-server 没起好：plant-ui 还指后端', links.plantUi, 'http://10.0.0.5:8022/');
-eq('plantUiLinks rs-server 没起好：不另列后端', links.backend, '');
+eq('plantUiLinks rs-server 起好了：不带原因', links.why, '');
+links = ctx.plantUiLinks({ urls, services: [rsSvc('waiting', { reason_code: 'waiting_storage_version' })] });
+eq('plantUiLinks rs-server 没起好：plant-ui 置灰', links.plantUi, '');
+eq('plantUiLinks rs-server 等库版本：说原因', /在等库版本一致/.test(links.why), true);
+eq('plantUiLinks rs-server 没起好：后端界面照样给', links.backend, 'http://10.0.0.5:8022/');
+eq('plantUiLinks rs-server 没在跑：说原因', /没在跑/.test(ctx.plantUiLinks({ urls, services: [rsSvc('stopped')] }).why), true);
+eq('plantUiLinks rs-server 异常：说原因', /异常（进程不在）/.test(ctx.plantUiLinks({ urls, services: [rsSvc('bad', { reason_code: 'not_running' })] }).why), true);
 eq('plantUiLinks rs-server 没启用：plant-ui 指后端', ctx.plantUiLinks({ urls, services: [rsSvc('ok', { enabled: false })] }).plantUi, 'http://10.0.0.5:8022/');
 eq('plantUiLinks rs-server 地址不安全：退回后端', ctx.plantUiLinks({ urls: { backend: urls.backend, rs_server: 'javascript:alert(1)' }, services: [rsSvc('ok')] }).plantUi, 'http://10.0.0.5:8022/');
 eq('plantUiLinks 没有状态', ctx.plantUiLinks(null).plantUi, '');
