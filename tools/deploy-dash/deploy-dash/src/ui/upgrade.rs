@@ -390,7 +390,7 @@ impl DashApp {
                 Some(UpgradeBadge::KeyMismatch)
             } else if p.blocked.iter().any(|b| b.contains("不支持") || b.contains("upgrade.v1")) {
                 Some(UpgradeBadge::Unsupported)
-            } else if p.components.is_empty() && !p.plan.agent_changes {
+            } else if p.order == proto::ReleaseOrder::Same && !p.plan.agent_changes {
                 Some(UpgradeBadge::Latest)
             } else {
                 Some(UpgradeBadge::Behind(p.components.len() + usize::from(p.plan.agent_changes)))
