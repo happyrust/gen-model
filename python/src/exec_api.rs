@@ -3066,10 +3066,46 @@ pub fn export_glb(
     Ok(PyBytes::new(py, &bytes).unbind())
 }
 
+/// 实例变换线性部分（列主序三列）的逆转置，OBJ 导出用它变换法线：非均匀缩放下直接乘线性部分会把法线带偏。
+/// 第二个返回值表示行列式为负：镜像实例的三角形绕向要翻，面才保持朝外。奇异矩阵退回线性部分本身。
+fn obj_normal_basis(linear: [[f32; 3]; 3]) -> ([[f32; 3]; 3], bool) {
+    let cross = |u: [f32; 3], v: [f32; 3]| {
+        [
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        ]
+    };
+    let length = |v: [f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let [a, b, c] = linear;
+    let bc = cross(b, c);
+    let det = a[0] * bc[0] + a[1] * bc[1] + a[2] * bc[2];
+    if !(det.abs() > f32::EPSILON * length(a) * length(b) * length(c)) {
+        return (linear, false);
+    }
+    let over_det = |v: [f32; 3]| v.map(|x| x / det);
+    (
+        [over_det(bc), over_det(cross(c, a)), over_det(cross(a, b))],
+        det < 0.0,
+    )
+}
+
+fn obj_normal(basis: &[[f32; 3]; 3], normal: [f32; 3]) -> [f32; 3] {
+    let v: [f32; 3] = std::array::from_fn(|i| {
+        basis[0][i] * normal[0] + basis[1][i] * normal[1] + basis[2][i] * normal[2]
+    });
+    let length = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if length.is_finite() && length > 0.0 {
+        v.map(|x| x / length)
+    } else {
+        [0.0; 3]
+    }
+}
+
 /// 把一个元素（含子树）的已生成网格导出为 OBJ 目视检查。
 ///
-/// 顶点/法线用 `world_trans × inst.transform` 变换到世界坐标，每个交付单元
-/// 一个 `{refno}.obj`（内部按 geo_hash 分 `o` 组）。**连接层即可用**（读库 +
+/// 顶点用 `world_trans × inst.transform` 变换到世界坐标，法线用它线性部分的逆转置（镜像实例
+/// 同时翻转三角形绕向），每个交付单元一个 `{refno}.obj`（内部按 geo_hash 分 `o` 组）。**连接层即可用**（读库 +
 /// 读 mesh 文件 + 写 `dir`，不碰模型/增量数据）——刻意不设 full_init 门，
 /// 服务在跑时也能导出。前提是模型已生成过（`.mesh` 文件在 meshes 目录里）。
 #[pyfunction]
@@ -3170,6 +3206,10 @@ pub fn export_obj(py: Python<'_>, refno: String, dir: PathBuf) -> PyResult<Py<Py
                             continue;
                         };
                         let matrix = (geom_inst.world_trans * inst.transform).compute_matrix();
+                        let columns = matrix.to_cols_array_2d();
+                        let (normal_basis, mirrored) = obj_normal_basis(std::array::from_fn(|i| {
+                            [columns[i][0], columns[i][1], columns[i][2]]
+                        }));
                         let with_normals = mesh.normals.len() == mesh.vertices.len();
                         obj.push_str(&format!(
                             "o {}_{}\n",
@@ -3182,16 +3222,19 @@ pub fn export_obj(py: Python<'_>, refno: String, dir: PathBuf) -> PyResult<Py<Py
                         }
                         if with_normals {
                             for normal in &mesh.normals {
-                                let d = matrix.transform_vector3(*normal).normalize_or_zero();
-                                obj.push_str(&format!("vn {} {} {}\n", d.x, d.y, d.z));
+                                let [x, y, z] = obj_normal(&normal_basis, normal.to_array());
+                                obj.push_str(&format!("vn {x} {y} {z}\n"));
                             }
                         }
                         for tri in mesh.indices.chunks_exact(3) {
-                            let (a, b, c) = (
+                            let (a, mut b, mut c) = (
                                 tri[0] as usize + vertex_base,
                                 tri[1] as usize + vertex_base,
                                 tri[2] as usize + vertex_base,
                             );
+                            if mirrored {
+                                std::mem::swap(&mut b, &mut c);
+                            }
                             if with_normals {
                                 obj.push_str(&format!("f {a}//{a} {b}//{b} {c}//{c}\n"));
                             } else {
@@ -3566,8 +3609,9 @@ mod tests {
     use super::{
         AggRootOutcome, MAX_MODEL_RECORDS_ROOTS, aggregate_root_outcomes, all_scopes_failed,
         classify_scope_root_outcomes, clean_refno_text, conflict_reason, failed_scope_json,
-        insert_mesh_purge_fields, model_outcome_json, normalize_endpoint, page_records_across_roots,
-        parse_refno_enum, root_failure_is_retryable, rows_drained_beyond_rebuild,
+        insert_mesh_purge_fields, model_outcome_json, normalize_endpoint, obj_normal,
+        obj_normal_basis, page_records_across_roots, parse_refno_enum, root_failure_is_retryable,
+        rows_drained_beyond_rebuild,
     };
     use aios_database::data_interface::batch_scheduler::QueueRow;
     use aios_database::data_interface::direct_store::DirectStoreError;
@@ -3986,6 +4030,51 @@ mod tests {
             .find("model_rebuild::start(")
             .expect("ensure_dbnum 缺 model_rebuild::start");
         assert!(guard < start, "队列检查必须在入队之前");
+    }
+
+    #[test]
+    fn obj_normals_follow_the_inverse_transpose_and_mirrors_flip_winding() {
+        let close = |actual: [f32; 3], expected: [f32; 3]| {
+            actual
+                .iter()
+                .zip(expected)
+                .all(|(a, e)| (a - e).abs() < 1e-5)
+        };
+        let s = 5f32.sqrt();
+        // x 方向拉长 2 倍：平面 x + y = 0 的法线 (1,1,0) 变成 (1,2,0)/√5，直接乘矩阵会得到 (2,1,0)/√5。
+        let (stretched, mirrored) =
+            obj_normal_basis([[2.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        assert!(!mirrored);
+        let normal = obj_normal(&stretched, [1.0, 1.0, 0.0]);
+        assert!(close(normal, [1.0 / s, 2.0 / s, 0.0]), "{normal:?}");
+
+        let (rotated, mirrored) =
+            obj_normal_basis([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]);
+        assert!(!mirrored);
+        let normal = obj_normal(&rotated, [1.0, 0.0, 0.0]);
+        assert!(close(normal, [0.0, 1.0, 0.0]), "{normal:?}");
+
+        let (mirror, mirrored) =
+            obj_normal_basis([[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        assert!(mirrored);
+        let normal = obj_normal(&mirror, [1.0, 0.0, 0.0]);
+        assert!(close(normal, [-1.0, 0.0, 0.0]), "{normal:?}");
+
+        // 整体很小的缩放不能被当成奇异矩阵。
+        let (tiny, _) =
+            obj_normal_basis([[1e-3, 0.0, 0.0], [0.0, 2e-3, 0.0], [0.0, 0.0, 1e-3]]);
+        let normal = obj_normal(&tiny, [1.0, 1.0, 0.0]);
+        assert!(close(normal, [2.0 / s, 1.0 / s, 0.0]), "{normal:?}");
+
+        let (flat, mirrored) = obj_normal_basis([[0.0; 3], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        assert!(!mirrored);
+        assert_eq!(obj_normal(&flat, [1.0, 0.0, 0.0]), [0.0; 3]);
+        assert!(close(obj_normal(&flat, [0.0, 1.0, 0.0]), [0.0, 1.0, 0.0]));
+
+        let source = include_str!("exec_api.rs");
+        let body = py_function_body(source, "pub fn export_obj(");
+        assert!(body.contains("obj_normal(&normal_basis"), "export_obj 的法线要走逆转置");
+        assert!(body.contains("std::mem::swap(&mut b, &mut c)"), "镜像实例要翻绕向");
     }
 
     #[test]
