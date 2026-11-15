@@ -39,7 +39,6 @@ impl Json {
         path.iter().fold(self, |v, k| v.get(k))
     }
 
-    #[cfg(test)]
     pub fn is_null(&self) -> bool {
         matches!(self, Json::Null)
     }
