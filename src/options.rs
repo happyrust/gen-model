@@ -105,8 +105,8 @@ pub struct DbOptionExt {
 
     // `room_incremental`（房间增量阶段的开关）与 `room_resident_model`（常驻房间模型的开关）
     // 两个键随房间流程退役（ADR-073 D7；ADR-067 D9 作废）：房间归属随每个生成根算出、与模型行
-    // 同事务落库，没有独立的房间阶段可开关；常驻房间模型是那一步的算法输入，随 `spatial_compute`
-    // 一道门走。配置里再写这两个键会进「未知键」告警名单。
+    // 同事务落库，没有独立的房间阶段可开关；常驻房间模型是那一步的算法输入，只随编译期
+    // `project_hd` / `project_hh` 特性一道门走。配置里再写这两个键会进「未知键」告警名单。
     /// **已退役（2026-10-23）**：房间归属计算不再是开关，算得了房间的进程恒开（见 [`room_membership`]）。
     /// 键还留在结构里只为了老配置读得进、不进「未知键」告警；写了不生效，启动横幅点名
     /// （[`room_membership_notices`]）。与 `in_memory_db` 同一条先例。
@@ -2281,26 +2281,51 @@ fn normalise_model_incremental_types(configured: Option<&[String]>) -> Vec<Strin
     normalised
 }
 
-/// 临时只跑模型生成时关闭所有空间派生工作，不改 `DbOption.toml`。
+/// 旧环境变量名（`AIOS_SPATIAL_COMPUTE`）。**已退役**：空间树装载、同步、常驻房间模型与后置
+/// AABB 计算现已恒开，不再支持通过环境变量关闭；若外部环境仍设着它，只会在启动提示与横幅中被点名
+/// （[`retired_spatial_compute_notice`] / [`room_membership_notices`]），行为仍按开启执行。
 pub const SPATIAL_COMPUTE_ENV: &str = "AIOS_SPATIAL_COMPUTE";
 
-/// 是否执行空间树装载、同步和后置 AABB 阶段（默认开启）。
+/// 是否执行空间树装载、同步和后置 AABB 阶段（恒开）。
 ///
-/// 关闭只暂停派生数据计算；模型发布仍递增 spatial epoch，使下次重新开启时能发现
-/// 空间快照已经陈旧并从持久化指针重建。
+/// `AIOS_SPATIAL_COMPUTE` 已退役：即便外部启动脚本仍传入 `AIOS_SPATIAL_COMPUTE=0` / `false` / `off`，
+/// 本函数仍恒返回 `true`。
 pub fn spatial_compute() -> bool {
-    effective_spatial_compute(std::env::var(SPATIAL_COMPUTE_ENV).ok().as_deref())
+    true
 }
 
-fn effective_spatial_compute(env_override: Option<&str>) -> bool {
-    env_override.and_then(parse_bool_flag).unwrap_or(true)
+/// 环境变量 [`SPATIAL_COMPUTE_ENV`] 还设着时的一句启动点名；没设回 `None`。
+///
+/// 空间树与常驻房间计算现已恒开，设 `AIOS_SPATIAL_COMPUTE=0` 不再能关停它们；静默吃掉会让部署者
+/// 误以为自己关了空间计算与房间归属，因此必须在启动提示与横幅里点名「已退役、恒开运行」。
+pub fn retired_spatial_compute_notice() -> Option<String> {
+    retired_spatial_compute_notice_for(
+        std::env::var_os(SPATIAL_COMPUTE_ENV).as_deref(),
+        ROOM_HIERARCHY_COMPILED,
+    )
+}
+
+fn retired_spatial_compute_notice_for(
+    env_value: Option<&OsStr>,
+    hierarchy: bool,
+) -> Option<String> {
+    let value = env_value?;
+    let running = if hierarchy {
+        "按开启运行（空间树与常驻房间计算恒开）"
+    } else {
+        "空间树按开启运行（编译时没有 project_hd / project_hh 特性，常驻房间模型不建）"
+    };
+    Some(format!(
+        "⚠ 环境变量 {SPATIAL_COMPUTE_ENV} = {value:?} 已退役（空间树与常驻房间模型现已恒开、\
+         不再是开关，设了不生效）；{running}。请从环境中移除它"
+    ))
 }
 
 // `room_incremental()` 与 `room_resident_model()` 两个开关（各带一个 `AIOS_ROOM_*` 环境变量、
 // 前者还带单测覆盖守卫）曾在这里——ADR-033 三阶段的房间那一档、ADR-067 D9 的常驻模型开关。
 // 随房间流程退役（ADR-073 D7、源码钉 6）：房间归属随每个生成根算出、与模型行同事务落库，
 // 「房间阶段」没了，开关只剩一个永远不被问的布尔；常驻房间模型是逐根计算的算法输入，
-// 只随 `spatial_compute` 与 project_hd / project_hh 特性一道门走。
+// 只随编译期 `project_hd` / `project_hh` 特性一道门走。
 
 /// `DbOption.toml` 里 `spec_value_rules` 的一条：`{ value = 1, keywords = ["PIPE"] }`。
 ///
@@ -2545,17 +2570,17 @@ pub const ROOM_MEMBERSHIP_ENV: &str = "AIOS_ROOM_MEMBERSHIP";
 
 /// 本进程算不算房间归属（ADR-073 D1 的逐根房间归属）。
 ///
-/// **2026-10-23 起不再是开关**：只要这个进程算得了房间（[`room_membership_capable`]：空间计算开着、
-/// 编进了 `project_hd` / `project_hh`）就恒开——一个生成根算完几何，紧接着用常驻房间模型里的面板做点包含
+/// **2026-10-23 起不再是开关**：只要这个进程算得了房间（[`room_membership_capable`]：编译进了
+/// `project_hd` / `project_hh`）就恒开——一个生成根算完几何，紧接着用常驻房间模型里的面板做点包含
 /// 筛选、算出它每个构件属于哪些面板，边与模型行同一笔事务落库；判定点只有一处，任务开工冻房间计算器的
 /// [`crate::fast_model::model_db_adapter::frozen_room_calculator`]。输入不全（缺 DESI 文件、面板缺几何）
 /// 是 `Degraded`，照算（ADR-073 D8–D11）。
 ///
-/// 算不了的进程（`AIOS_SPATIAL_COMPUTE=0`，或编译时没有那两个特性）根本不建常驻房间模型（`Unsupported`），
+/// 算不了的进程（编译时没有 `project_hd` / `project_hh` 特性）根本不建常驻房间模型（`Unsupported`），
 /// 返回 `false`：`frozen_room_calculator` 给 `Ok(None)`，模型根照常落库、`model_sesno` 照常前移，只是不写
 /// 房间边；那段时间里 `model_sesno` 只承诺模型几何，`/health` 的 `room_membership=false` 是判据，启动横幅点名原因
 /// （[`room_membership_off_reason`]）。开着却算不了只会让每个任务都冻不出计算器、全部根按「房间算不出来」判死，
-/// 正是 0.1.25 那次全库瘫痪的形状，所以这两道门留着。
+/// 正是 0.1.25 那次全库瘫痪的形状，所以编译期特性这道门留着；`AIOS_SPATIAL_COMPUTE` 已退役，不再允许关闭空间计算。
 ///
 /// `DbOption.toml` 的 `room_membership` 键与环境变量 [`ROOM_MEMBERSHIP_ENV`]（2026-09-10 ~ 2026-10-22 的总开关）
 /// 已退役：还认得出来（老配置不进「未知键」告警）、写了不生效，只在启动横幅点名（[`room_membership_notices`]）。
@@ -2574,43 +2599,36 @@ pub fn room_membership() -> bool {
 /// 同一对）。
 const ROOM_HIERARCHY_COMPILED: bool = cfg!(any(feature = "project_hd", feature = "project_hh"));
 
-/// 这个进程有没有房间体制可用：空间计算开着（[`spatial_compute`]）、且编进了房间层级特性。两道门
-/// 与启动段 `prepare_room_resident_at_startup` 判 `Unsupported` 的那两道逐字对应。
+/// 这个进程有没有房间体制可用：只看编译时有没有编进房间层级特性（`project_hd` / `project_hh`）。
+/// `AIOS_SPATIAL_COMPUTE` 已退役，空间计算与常驻房间计算对具备特性的构建恒开。
 fn room_membership_capable() -> bool {
-    spatial_compute() && ROOM_HIERARCHY_COMPILED
+    ROOM_HIERARCHY_COMPILED
 }
 
-/// 本进程算不了房间时的原因（给横幅 / `/health` / 拒绝文案用）；算得了是 `None`。两道门与
-/// [`room_membership_capable`] 逐字对应。
-fn room_unavailable_reason_for(spatial: bool, hierarchy: bool) -> Option<String> {
-    if spatial && hierarchy {
-        return None;
-    }
-    Some(if spatial {
-        "编译时没有 project_hd / project_hh 特性".to_string()
-    } else {
-        format!("{SPATIAL_COMPUTE_ENV}=0")
-    })
+/// 本进程算不了房间时的原因（给横幅 / `/health` / 拒绝文案用）；算得了是 `None`。
+/// 与 [`room_membership_capable`] 逐字对应。
+fn room_unavailable_reason_for(hierarchy: bool) -> Option<String> {
+    (!hierarchy).then(|| "编译时没有 project_hd / project_hh 特性".to_string())
 }
 
 /// [`room_membership`] 为 `false` 时给人看的那一句原因（`/health.features.room.reason`、整库房间重算跳过的
-/// 警告、`POST /rooms/rebuild` 的拒绝文案都用它）。单测用 [`RoomMembershipOverride`] 按关时两道门其实都开着，
+/// 警告、`POST /rooms/rebuild` 的拒绝文案都用它）。单测用 [`RoomMembershipOverride`] 按关时编译期特性其实开着，
 /// 那时只给一句没有括号的通用说法。
 pub fn room_membership_off_reason() -> String {
-    match room_unavailable_reason_for(spatial_compute(), ROOM_HIERARCHY_COMPILED) {
+    match room_unavailable_reason_for(ROOM_HIERARCHY_COMPILED) {
         Some(reason) => format!("本进程算不了房间（{reason}，常驻房间模型不建）"),
         None => "本进程算不了房间".to_string(),
     }
 }
 
-/// 启动横幅里关于房间归属要点名的几句；正常运行状态（算得了房间、没有退役键残留）一句不出。与
+/// 启动横幅里关于房间归属与空间计算要点名的几句；正常运行状态（算得了房间、没有退役键/环境变量残留）一句不出。与
 /// [`meshes_dir_notice`] / [`store_mode_notices`] 同一条纪律：写了却不生效的配置必须当场点名——老配置里那句
-/// `room_membership = false` 会让读配置的人得出「没算房间」的相反结论。
+/// `room_membership = false` 或启动环境里那句 `AIOS_SPATIAL_COMPUTE=0` 会让读配置的人得出「没算房间」的相反结论。
 pub fn room_membership_notices() -> Vec<String> {
     room_membership_notices_for(
         load_ext_fields().room_membership,
         std::env::var(ROOM_MEMBERSHIP_ENV).ok().as_deref(),
-        spatial_compute(),
+        std::env::var_os(SPATIAL_COMPUTE_ENV).as_deref(),
         ROOM_HIERARCHY_COMPILED,
     )
 }
@@ -2618,10 +2636,10 @@ pub fn room_membership_notices() -> Vec<String> {
 fn room_membership_notices_for(
     configured: Option<bool>,
     env_override: Option<&str>,
-    spatial: bool,
+    spatial_env: Option<&OsStr>,
     hierarchy: bool,
 ) -> Vec<String> {
-    let unavailable = room_unavailable_reason_for(spatial, hierarchy);
+    let unavailable = room_unavailable_reason_for(hierarchy);
     let running = match &unavailable {
         None => "本进程算得了房间，按开跑".to_string(),
         Some(reason) => format!("本进程算不了房间（{reason}），按关跑"),
@@ -2638,6 +2656,9 @@ fn room_membership_notices_for(
             "⚠ 环境变量 {ROOM_MEMBERSHIP_ENV} = {raw:?} 已退役（2026-10-23 起房间归属恒开、不再是开关，\
              设了不生效）；{running}。请去掉它"
         ));
+    }
+    if let Some(notice) = retired_spatial_compute_notice_for(spatial_env, hierarchy) {
+        notices.push(notice);
     }
     if let Some(reason) = unavailable {
         notices.push(format!(
@@ -4280,13 +4301,12 @@ mod tests {
     }
 
     /// 房间归属不再是开关（2026-10-23）：算得了房间的进程恒开，配置键与环境变量都不再参与裁决；
+    /// `AIOS_SPATIAL_COMPUTE` 也已退役，空间计算恒开，能力门只剩编译期 `project_hd` / `project_hh` 特性。
     /// 退役的键还得留在结构里，老配置才不会进「未知键」告警。
     #[test]
     fn room_membership_is_always_on_for_a_process_that_can_compute_rooms() {
-        assert_eq!(
-            room_membership_capable(),
-            ROOM_HIERARCHY_COMPILED && spatial_compute()
-        );
+        assert!(spatial_compute());
+        assert_eq!(room_membership_capable(), ROOM_HIERARCHY_COMPILED);
         assert!(
             ext_field_names()
                 .iter()
@@ -4295,32 +4315,32 @@ mod tests {
         );
     }
 
-    /// 算不了房间的进程（`AIOS_SPATIAL_COMPUTE=0` / 没编房间层级特性）常驻房间模型根本不建，原因要说得出来；
-    /// 算得了就没有原因。
+    /// 算不了房间的进程（没编房间层级特性 `project_hd` / `project_hh`）常驻房间模型根本不建，原因要说得出来；
+    /// 算得了就没有原因。`AIOS_SPATIAL_COMPUTE` 已退役，不再作为不可用原因出现。
     #[test]
     fn the_room_unavailable_reason_names_which_gate_is_shut() {
-        assert_eq!(room_unavailable_reason_for(true, true), None);
-        let spatial_off = room_unavailable_reason_for(false, true).expect("空间计算关着要有原因");
-        assert!(
-            spatial_off.contains("AIOS_SPATIAL_COMPUTE=0"),
-            "{spatial_off}"
-        );
-        let no_feature = room_unavailable_reason_for(true, false).expect("没编特性要有原因");
+        assert_eq!(room_unavailable_reason_for(true), None);
+        let no_feature = room_unavailable_reason_for(false).expect("没编特性要有原因");
         assert!(no_feature.contains("project_hd"), "{no_feature}");
+        assert!(
+            !no_feature.contains("AIOS_SPATIAL_COMPUTE"),
+            "已退役变量不应再作为房间不可用原因: {no_feature}"
+        );
         assert!(room_membership_off_reason().starts_with("本进程算不了房间"));
     }
 
-    /// 横幅：正常运行不出声；退役的 `room_membership` 键 / `AIOS_ROOM_MEMBERSHIP` 还写着就逐条点名（连实际按哪档跑
-    /// 一起念出来）；算不了房间另点名原因。写了却不生效的配置不许被默默吠掉。
+    /// 横幅：正常运行不出声；退役的 `room_membership` 键 / `AIOS_ROOM_MEMBERSHIP` /
+    /// `AIOS_SPATIAL_COMPUTE` 还写着就逐条点名（连实际按哪档跑一起念出来）；算不了房间另点名原因。
+    /// 写了却不生效的配置不许被默默吞掉。
     #[test]
     fn the_retired_room_membership_switch_is_named_not_swallowed() {
-        assert!(room_membership_notices_for(None, None, true, true).is_empty());
+        assert!(room_membership_notices_for(None, None, None, true).is_empty());
         assert!(
-            room_membership_notices_for(None, Some("  "), true, true).is_empty(),
-            "空白的环境变量不算写了"
+            room_membership_notices_for(None, Some("  "), None, true).is_empty(),
+            "空白的 AIOS_ROOM_MEMBERSHIP 不算写了"
         );
 
-        let from_config = room_membership_notices_for(Some(false), None, true, true);
+        let from_config = room_membership_notices_for(Some(false), None, None, true);
         assert_eq!(from_config.len(), 1, "{from_config:?}");
         assert!(
             from_config[0].contains("room_membership = false"),
@@ -4332,21 +4352,35 @@ mod tests {
             "要把实际跑的那档念出来：{from_config:?}"
         );
 
-        let from_env = room_membership_notices_for(None, Some("0"), true, true);
+        let from_env = room_membership_notices_for(None, Some("0"), None, true);
         assert_eq!(from_env.len(), 1, "{from_env:?}");
         assert!(from_env[0].contains("AIOS_ROOM_MEMBERSHIP"), "{from_env:?}");
 
-        let spatial_off = room_membership_notices_for(None, None, false, true);
-        assert_eq!(spatial_off.len(), 1, "{spatial_off:?}");
+        let from_spatial_env =
+            room_membership_notices_for(None, None, Some(OsStr::new("0")), true);
+        assert_eq!(from_spatial_env.len(), 1, "{from_spatial_env:?}");
         assert!(
-            spatial_off[0].contains("AIOS_SPATIAL_COMPUTE=0"),
-            "{spatial_off:?}"
+            from_spatial_env[0].contains("AIOS_SPATIAL_COMPUTE"),
+            "{from_spatial_env:?}"
+        );
+        assert!(
+            from_spatial_env[0].contains("已退役"),
+            "{from_spatial_env:?}"
+        );
+        assert!(
+            from_spatial_env[0].contains("按开启运行"),
+            "{from_spatial_env:?}"
         );
 
-        let everything = room_membership_notices_for(Some(true), Some("1"), true, false);
-        assert_eq!(everything.len(), 3, "{everything:?}");
+        let everything =
+            room_membership_notices_for(Some(true), Some("1"), Some(OsStr::new("off")), false);
+        assert_eq!(everything.len(), 4, "{everything:?}");
         assert!(everything[0].contains("按关跑"), "{everything:?}");
-        assert!(everything[2].contains("project_hd"), "{everything:?}");
+        assert!(
+            everything[2].contains("AIOS_SPATIAL_COMPUTE") && everything[2].contains("空间树按开启运行"),
+            "{everything:?}"
+        );
+        assert!(everything[3].contains("project_hd"), "{everything:?}");
     }
 
     /// 出厂模板（`scripts/templates/DbOption.factory.toml`，向导与本地发布的起点）不许再写退役的
@@ -4417,11 +4451,46 @@ mod tests {
     }
 
     #[test]
-    fn spatial_compute_defaults_on_and_can_be_disabled_for_model_only_runs() {
-        assert!(effective_spatial_compute(None));
-        assert!(effective_spatial_compute(Some("on")));
-        assert!(!effective_spatial_compute(Some("0")));
-        assert!(effective_spatial_compute(Some("invalid")));
+    fn spatial_compute_is_always_on_and_retired_env_is_named_not_swallowed() {
+        assert!(spatial_compute());
+        assert_eq!(retired_spatial_compute_notice_for(None, true), None);
+        assert_eq!(retired_spatial_compute_notice_for(None, false), None);
+
+        for raw in ["0", "false", "off", "1", ""] {
+            let notice = retired_spatial_compute_notice_for(Some(OsStr::new(raw)), true)
+                .expect("设着 AIOS_SPATIAL_COMPUTE 就要出声点名");
+            assert!(notice.contains(SPATIAL_COMPUTE_ENV), "{notice}");
+            assert!(notice.contains("已退役"), "{notice}");
+            assert!(notice.contains("恒开"), "{notice}");
+            assert!(notice.contains("按开启运行"), "{notice}");
+            assert!(
+                notice.contains(&format!("{:?}", OsStr::new(raw))),
+                "{notice}"
+            );
+            let banner_notices =
+                room_membership_notices_for(None, None, Some(OsStr::new(raw)), true);
+            assert_eq!(banner_notices, vec![notice]);
+        }
+
+        let no_feature = retired_spatial_compute_notice_for(Some(OsStr::new("0")), false)
+            .expect("没编特性也要点名退役环境变量");
+        assert!(no_feature.contains(SPATIAL_COMPUTE_ENV), "{no_feature}");
+        assert!(no_feature.contains("已退役"), "{no_feature}");
+        assert!(no_feature.contains("空间树按开启运行"), "{no_feature}");
+        assert!(no_feature.contains("project_hd"), "{no_feature}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn retired_spatial_compute_probe_reports_a_non_unicode_environment_value() {
+        use std::os::windows::ffi::OsStringExt;
+
+        let raw = OsString::from_wide(&[0xD800]);
+        let notice = retired_spatial_compute_notice_for(Some(raw.as_os_str()), true)
+            .expect("非 Unicode 环境变量也算已设置");
+        assert!(notice.contains(SPATIAL_COMPUTE_ENV), "{notice}");
+        assert!(notice.contains("已退役"), "{notice}");
+        assert!(notice.contains("按开启运行"), "{notice}");
     }
 
     /// 三个 P2 灰度开关（T2.2 XGEOMETRY 门、T2b significant 压过 point、T2c
@@ -5209,6 +5278,48 @@ mod tests {
         assert!(
             full_init.contains(needle),
             "full_init 不得把退役开关静默吃掉"
+        );
+    }
+
+    #[test]
+    fn all_startup_paths_report_the_retired_spatial_compute_switch() {
+        let cli = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"));
+        let py = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/python/src/exec_api.rs"
+        ));
+        let store_notices = cli
+            .split_once("fn print_store_mode_notices_once()")
+            .expect("print_store_mode_notices_once 必须存在")
+            .1
+            .split_once("fn instance_lock_skip_reason(")
+            .expect("print_store_mode_notices_once 结束边界必须存在")
+            .0;
+        let banner = cli
+            .split_once("fn print_startup_complete_banner(")
+            .expect("print_startup_complete_banner 必须存在")
+            .1
+            .split_once("async fn connect_in_memory_store(")
+            .expect("print_startup_complete_banner 结束边界必须存在")
+            .0;
+        let full_init = py
+            .split_once("pub fn full_init(")
+            .expect("full_init 必须存在")
+            .1
+            .split_once("\n#[pyfunction]")
+            .expect("full_init 结束边界必须存在")
+            .0;
+        assert!(
+            store_notices.contains("retired_spatial_compute_notice"),
+            "print_store_mode_notices_once 必须在分臂前把退役 AIOS_SPATIAL_COMPUTE 打成有声告警"
+        );
+        assert!(
+            banner.contains("room_membership_notices"),
+            "启动横幅必须复述 room_membership_notices（含退役 AIOS_SPATIAL_COMPUTE 点名）"
+        );
+        assert!(
+            full_init.contains("retired_spatial_compute_notice"),
+            "full_init 不得把退役 AIOS_SPATIAL_COMPUTE 静默吃掉"
         );
     }
 

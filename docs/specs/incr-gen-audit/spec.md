@@ -189,7 +189,7 @@
 - R-G-7 | 常驻房间模型是算法输入缓存，不是第二份真值；归属入口 MUST 只经 `ResidentRooms::for_membership`。 | `room_resident.rs:1,1828,1931` | 高
 - R-G-8 | 拓扑来源 MUST 是冻结 E3D 文件（hd=`FRMW` 子孙 `PANE`，hh=`SBFR` 直接子 `PANE`），不查库 noun 表；点包含 MUST 用唯一谓词（AABB 八顶点全在内则成员，否则射线奇偶三取二）。 | `room_topology.rs:1,8`；`room_predicate.rs:1,10,31` | 高
 - R-G-9 | 每个 dbnum 任务开工前 MUST 把常驻对齐到此刻文件 composite；一任务 MUST 冻一台 `TaskRoomCalculator`；同一文件版本下重建连续失败 SHOULD 指数退避（30s 起、10min 封顶）。 | ADR-073 D12；`room_resident.rs:2944,3029-3041,3114`；`model_db_adapter.rs:990` | 高
-- R-G-10 | 2026-10-23 起 `room_membership` / `AIOS_ROOM_MEMBERSHIP` MUST 不再裁决；能算房间的进程恒开（`spatial_compute && project_hd|hh`）；写了只点名。 | `options.rs:107-110,2013-2037,2076` | 高
+- R-G-10 | 2026-10-23 起 `room_membership` / `AIOS_ROOM_MEMBERSHIP` MUST 不再裁决；`AIOS_SPATIAL_COMPUTE` 已退役恒开；能算房间的进程恒开（编译期 `project_hd|hh`）；写了只点名。 | `options.rs` | 高
 - R-G-11 | 面板侧变化 MUST 在刷盘 ACK 之后、收尾之前重写边；常路定向（`room_reverse` 三路命中：全局树 + 投影管身 + 库上 `tubi_relate`，`PANE` 剔掉），树不就绪 / 折不出根退整库；跨库命中进程内停放。 | `room_recompute.rs:1,26`；`room_reverse.rs:1,7,24`；ADR-073 D13；`batch_worker.rs:1680` | 高
 - R-G-12 | durable `dbnum_watermark.model_room_generation` MUST 只由能替整库说话的任务盖 `Aligned`；覆盖不全 MUST 不盖。 | ADR-073 D14；`room_recompute.rs:125`；`batch_worker.rs:1703` | 高
 - R-G-13 | 读透点查 MUST 用当前投影现算、不读库存边；输入变了 MUST `RoomNotReady`；无生成根回 `not_computed`。 | `room_read_through.rs:1,18,109` | 高
@@ -292,7 +292,7 @@
 - R-F-11 | 配置文件定位 `DB_OPTION_FILE` > `DbOption[.toml]`（相对 CWD）；扩展表类型错 MUST `Err` 出声；未知键照收。 | `options.rs:690-726,809-813,2897-2924` | 高
 - R-F-12 | `/health.sul_db` MUST 报 `medium=mem|rocksdb`、`endpoint`（`embedded:mem` / `v_ip:v_port`）、`durable` 仅 `rocksdb` 为真。 | `handlers.rs:891-908,1095-1098`；ADR-074 D5 | 高
 - R-F-13 | 仓内 `DbOption*.toml` 夹具与出厂模板 MUST NOT 带未注释 `store_mode =` / `in_memory_db =`。 | `options.rs:3440-3448`；ADR-083 D3 | 高
-- R-F-14 | `AIOS_DATA_READ_MODE` 只认 `direct`；`AIOS_SPATIAL_COMPUTE` 只认 env、默认开；退役只点名不改行为：`AIOS_NET_WINDOW`、`AIOS_MODEL_SKIP_UNREAD_ATTRIBUTE_CHANGES`、`AIOS_SCOPE_CACHE_SECS`、`AIOS_WATERMARK_REALIGN`、`AIOS_ROOM_MEMBERSHIP`。 | `options.rs:1765-1810,1930-1942,2722-2931`；`DbOption.toml:289-301` | 高
+- R-F-14 | `AIOS_DATA_READ_MODE` 只认 `direct`；退役只点名不改行为：`AIOS_NET_WINDOW`、`AIOS_MODEL_SKIP_UNREAD_ATTRIBUTE_CHANGES`、`AIOS_SCOPE_CACHE_SECS`、`AIOS_WATERMARK_REALIGN`、`AIOS_ROOM_MEMBERSHIP`、`AIOS_SPATIAL_COMPUTE`。 | `options.rs`；`DbOption.toml` | 高
 - R-F-15 | 发布包 `Start-AMS.ps1`：给了 `-StoreMode` 就设 `AIOS_STORE_MODE`；不给时文件优先；文件也没写 MUST 回填 `rocksdb`（2026-10-26）。 | ADR-083 D5 修订；`scripts/New-LocalRelease.ps1:591`；`start-local-release.ps1:36`；`docs/database-storage-modes.md:22-27` | 中
 
 ### §I 测试实体（L2 回放 / 登记表 / 预算门）

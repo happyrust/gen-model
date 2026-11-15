@@ -37,7 +37,7 @@ plant_ui_web_root = "D:/work/plant-code/old/plant-ui/web/public"
 watch_dbnums = [7352]          # 只管一个最小的库（库文件 0.4 MB，32 个模型根）
 
 [backend.env]
-AIOS_SPATIAL_COMPUTE = "0"     # 关掉房间 / 空间树：否则后端一启动会去扫 MDB 里全部设计库
+# 空间树与常驻房间模型现已默认恒开（AIOS_SPATIAL_COMPUTE 已退役，不再支持以此关闭）
 # 机器级的「同一个库只许一个写者」锁，缺省放在 %LOCALAPPDATA% 下面；沙箱的放进沙箱目录
 AIOS_WRITER_LOCK_DIR = "D:/work/plant-code/old/gen-model/output/stack-step1-20261111/sandbox/run/writer-locks"
 
