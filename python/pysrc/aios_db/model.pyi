@@ -17,12 +17,6 @@ def generate(refnos: list[str], force: bool = False) -> dict[str, Any]:
     可能已被先删掉，retryable 为 True 的按 failed_scopes 以 force=False 重发即可补齐。
     全部失败才抛 RuntimeError（只传一个 refno 时抛的就是它自己的错误）。"""
 
-def gen(refnos: list[str]) -> None:
-    """对指定 refno 集重建深层网格数据。"""
-
-def gen_dbnum(dbnum: int, timeout_secs: int = 600) -> None:
-    """整库模型生成并等待模型行落盘（持久介质等待 write-behind，非持久介质补刷 persist_dbnum）。"""
-
 def ensure_dbnum(
     dbnum: int,
     force: bool = False,
@@ -44,15 +38,6 @@ def dbnum_roots(
     only_ready: bool = False,
 ) -> dict[str, Any]:
     """查询整库生成根清单与就绪状态（与 GET /api/v1/dbnums/{dbnum}/model/roots 同源，连接层只读）。"""
-
-def apply_window(
-    dbnum: int,
-    base_sesno: int,
-    target_sesno: int,
-    wait_durable: bool = False,
-    timeout_secs: int = 300,
-) -> dict[str, Any]:
-    """增量窗口模型生成（E3dModelService::apply_window）。"""
 
 def backfill_lod1(dbnums: list[int]) -> dict[str, Any]:
     """补全指定 dbnum 列表的显示用粗网格（写 meshes_dir()/lod1-v1/，不写库）。

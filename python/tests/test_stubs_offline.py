@@ -139,7 +139,6 @@ def test_updated_stubs_cover_new_and_fixed_contracts():
         "generate",
         "ensure_dbnum",
         "dbnum_roots",
-        "apply_window",
         "backfill_lod1",
         "wait_durable",
         "node_status",
@@ -167,7 +166,8 @@ def test_updated_stubs_cover_new_and_fixed_contracts():
     assert (
         ast.unparse(model_defs["delete_dbnum"].returns) == "dict[str, Any]"
     ), "delete_dbnum 存根应返回 dict[str, Any]"
-    assert _stub_arg_names(model_defs["gen_dbnum"]) == ["dbnum", "timeout_secs"]
+    for retired in ["gen", "gen_dbnum", "apply_window"]:
+        assert retired not in model_defs, f"model.{retired} 已退役，存根不应再声明"
     assert [
         (name, kind.name, default)
         for name, kind, default in _stub_params(model_defs["gen_history"])
