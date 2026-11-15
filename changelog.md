@@ -1,3 +1,49 @@
+## 2026-11-15
+
+### 文件事件快道不再用局部清单替换活动 epoch（GitHub #167）
+
+- **为什么**：快道只核对本轮变了的那几份文件，却把它的 `blockers` / `shadowed` 整份装进协调器：`begin_discovery`
+  清空 `phases` / `blockers` / `shadowed` 之后 `install_manifest` 整份替换，上一轮整面重扫给**别的库**记的阻断与
+  遮蔽就此消失。`data_ready` 于是假绿，模型门跟着开——一个库的文件事件能让另一个库的阻断凭空不见。
+- **改**：`initialization_phase` 新增 `merge_blockers` / `merge_shadowed`（按 `(phase, dbnum, project, message)` 与
+  字符串去重后追加，重算 `blocked` 计数、当前相、`data_ready` 与状态；只往上收，不替人上弦），并把装清单 / 并入阻断 /
+  收养行三处复制粘贴的屏障算法抽成 `recompute_barrier`。`enqueue_discovered` 新增 `merge_into_active`：快道传 `true`
+  走 merge + `adopt_rows`，不换 epoch（换掉会让运行中任务的 `job.epoch_id` 对不上，它的 `mark_failed` 从此被静默
+  忽略）；快道也不再传空 `shadowed`，本轮被代表的父 / 别名照实记进清单。
+- **同一族的另一半**：`collect_dir_sweep_facts` / `catalogue_manifest_for_dirs` 改为上浮错误。枚举线程异常此前降级成
+  空候选，而空候选与「这些目录里确实一个库都没有」长得一模一样——重扫会据此装一份空清单、宣告 `data_ready`。
+  现在 `sweep_dirs` 枚举失败时不装清单、不换 epoch，只往活动 epoch 追加一条 Meta 阻断；子集补扫失败沿用上一轮抽取家族
+  判决、不刷新缓存；header 探针失败按空候选跳过。
+
+### `AIOS_WATCH_HOT_DIRS` 的告警按前缀去重，部分失效也说（GitHub #160）
+
+`poll_watch_dirs` 每 30s 跑一次，一条写错的前缀一天刷 2880 行。更难发现的是**部分**失效：三条写对、第四条拼错时
+`hot` 非空，一切照常工作，漏掉的那个目录一直在全量轮询里陪跑——不报错，只变慢。新增 `unmatched_prefixes` 挑出没命中的
+前缀，`warn_hot_dirs_once` 用 `path_key` 去重（Windows 大小写不敏感）、`log::warn!` + `eprintln!` 双打。
+
+### rvm-check 基准版本校验补齐：写入、比对、四处留痕（GitHub #169）
+
+- 导出基准时不写标记、生成即比对那条路不校验、算出来的一笔只印在 stderr 上滚过去就没了；`normalize_e3d_version` 还会把
+  `2` / `2024` 包成 `e3d2` / `e3d2024`，让一份本来同版本的基准被判成版本错配。
+- 兜底从 `other => Some(e3d{other})` 改成 `None`，白名单只留 `210|21|31|310|3`；`project_e3d_version` 不再
+  `.ok().flatten()` 吞掉配置读取错误；`read_marker` 在 JSON 版本归一失败时继续看 `PROVENANCE.txt`。
+- `note_baseline_version` 的第一个实参改成产物目录**根**并返回那一笔；`export_all` 每库会话成功后写标记（会话没起来就
+  不写）；`process_root` 的 fused 分支与读文件比对那条路各算一次 `baseline::check`。`RootRecord` / `Summary` /
+  `RunRow` / `RunFacts` 各加一格，`summary.txt` 把警告排在表前。
+
+### 窗口规划并发开库失败不再被静默吞掉（GitHub #159）
+
+`design_members` 把成员会话失败 `.ok()` 成 `None`，`build_set` 的开库跑在 rayon 全局池上（与生成抢线程），耗时行里也
+没有任何数字说得出「这次有几个库没参与」。新增 `WindowSourceTimings::unreadable_members` / `unreadable_dbs`，
+`line()` 末尾加 ` unreadable=[m{} d{}]`（stdout 与回执 warnings 同时可见）；`design_members` 先看 `Err` 再 `ok()`，
+失败走 `warn_design_member_session_once`；`build_set` 的开库包进 `shadowed_header_pool().install(...)`。
+
+### e3d-model #63 / #65 五笔既有修复落到 main，读取集同步
+
+`generation_read_set.json` 的 `e3d_model` 一半从 204 追到 206（`CFRA` / `PFRE`），与 e3d-model
+`data/attribute-read-set.json` 逐名相等；并集条数不变（207）——这两个名字早已由 `gen_model` 那一半（反查级联）进
+`names`。配套的 vendor 提交见 e3d-model `changelog.md`。
+
 ## 2026-11-12
 
 ### 一个元素名下的成员比一笔事务装得下的还多：成员边分几笔写，不再让整库初始化失败（GitHub #155）
