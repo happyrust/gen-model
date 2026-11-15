@@ -85,6 +85,8 @@ pub struct UpgradeUiState {
     pub watch_status: String,
     pub watch_active_pkg: Option<(String, Source)>,
     pub watch_running: bool,
+    /// 本机运行根（`--stack-root` / `deploy-dash.real.toml`）：来源包目录留空时用它。
+    pub stack_root: Option<PathBuf>,
 }
 
 impl UpgradeUiState {
@@ -98,7 +100,7 @@ impl UpgradeUiState {
                 s
             })
         };
-        let source_input = mk(window, cx, "来源包目录（内含 release.json）", &initial.source_dir);
+        let source_input = mk(window, cx, "留空 = 使用本机运行包（自动扫 bin/ www/ config/ …）", &initial.source_dir);
         let stage_spec_input = mk(window, cx, "摆包脚本 New-StackRelease.ps1 或发行说明（可空）", &initial.stage_spec);
         let pre_cmd_input = mk(window, cx, "摆包前先执行的命令（可空，支持 {source}）", &initial.pre_command);
         let mut st = Self {
@@ -132,6 +134,7 @@ impl UpgradeUiState {
             watch_status: "未开启".to_string(),
             watch_active_pkg: None,
             watch_running: false,
+            stack_root: None,
         };
         if !st.source_dir.trim().is_empty() {
             st.reload_source_local();
@@ -141,12 +144,9 @@ impl UpgradeUiState {
 
     pub fn reload_source_local(&mut self) {
         let dir = self.source_dir.trim();
-        if dir.is_empty() {
-            self.source = None;
-            self.source_error = Some("先填或选来源包目录（里面有 release.json）".into());
-            return;
-        }
-        match Source::load(std::path::Path::new(dir)) {
+        let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_else(|| PathBuf::from("."));
+        let explicit = (!dir.is_empty()).then(|| std::path::Path::new(dir));
+        match upgrade::resolve_source(explicit, &exe_dir, self.stack_root.as_deref()) {
             Ok(src) => {
                 let problems = src.verify();
                 if problems.is_empty() {
@@ -187,6 +187,10 @@ fn outcome_label(o: proto::UpgradeOutcome) -> (&'static str, bool) {
 impl DashApp {
     pub(crate) fn open_upgrade_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_sheet(SheetKind::Upgrade, window, cx);
+        // 来源包目录留空时用本机运行根：打开就解析一次
+        if self.upgrade.source.is_none() {
+            self.upgrade.reload_source_local();
+        }
         if self.upgrade.source.is_some() && self.upgrade.previews.is_empty() && self.upgrade.phase != UpgradePhase::Previewing {
             self.refresh_upgrade_previews(window, cx);
         }
@@ -274,7 +278,7 @@ impl DashApp {
         self.sync_upgrade_settings_from_inputs(cx);
         let dir = PathBuf::from(self.upgrade.source_dir.trim());
         if dir.as_os_str().is_empty() {
-            self.upgrade.stage_note = Some((false, "先填来源包目录".into()));
+            self.upgrade.stage_note = Some((false, "摆包要先填来源包目录（留空只影响「用本机运行包」）".into()));
             cx.notify();
             return;
         }
@@ -328,8 +332,12 @@ impl DashApp {
     }
 
     pub(crate) fn refresh_upgrade_previews(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 来源还没读出来（例如首次打开、目录留空）就先解析一次
+        if self.upgrade.source.is_none() {
+            self.upgrade.reload_source_local();
+        }
         let Some(src) = self.upgrade.source.clone() else {
-            self.upgrade.source_error = Some("先选好有效的来源包目录再预览".into());
+            self.upgrade.source_error = Some("读不到来源包：填一个目录，或者让面板在本机运行根里打开".into());
             cx.notify();
             return;
         };
@@ -851,11 +859,18 @@ impl DashApp {
             return;
         }
         let dir = self.upgrade.source_dir.trim();
-        if dir.is_empty() {
-            self.upgrade.watch_status = "未设置来源包目录".into();
-            return;
-        }
-        let path = PathBuf::from(dir);
+        // 留空 = 监听本机运行根（扫出来的合成清单也在那儿）
+        let path = if dir.is_empty() {
+            match self.upgrade.stack_root.clone() {
+                Some(p) => p,
+                None => {
+                    self.upgrade.watch_status = "没设置来源包目录，也没找到本机运行根".into();
+                    return;
+                }
+            }
+        } else {
+            PathBuf::from(dir)
+        };
         let now = Instant::now();
         match self.upgrade.auto_watch.poll_source(&path, now) {
             WatchTick::Idle => {}
@@ -963,6 +978,7 @@ impl DashApp {
                         .child(Tag::info().small().child(format!("{} {}", src.release.name, src.release.version)))
                         .when(!src.release.channel.is_empty(), |r| r.child(Tag::secondary().small().outline().child(src.release.channel.clone())))
                         .child(div().text_color(t.muted).font_features(tnum()).child(format!("{} 个文件 · {}", src.files.len(), mb_text(src.files.iter().map(|f| f.bytes).sum()))))
+                        .child(div().text_color(t.muted).child(format!("来源：{}", src.dir.display())))
                         .when(!src.release.created_at.is_empty(), |r| r.child(div().text_color(t.muted).child(format!("建包 {}", src.release.created_at)))),
                 )
             })

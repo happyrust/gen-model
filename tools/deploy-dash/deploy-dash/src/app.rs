@@ -261,7 +261,11 @@ impl DashApp {
         let log_state = cx.new(|cx| MessageScrollerState::new(0, cx));
         let split_state = cx.new(|_| ResizableState::default());
         #[cfg(feature = "remote")]
-        let upgrade = UpgradeUiState::new(&panel.value.upgrade, window, cx);
+        let mut upgrade = UpgradeUiState::new(&panel.value.upgrade, window, cx);
+        #[cfg(feature = "remote")]
+        {
+            upgrade.stack_root = opts.local_root.clone();
+        }
         let mut subs = Vec::new();
         subs.push(cx.observe(&search, |this, s, cx| {
             let q = s.read(cx).value().to_lowercase();

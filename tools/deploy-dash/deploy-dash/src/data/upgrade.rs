@@ -36,7 +36,7 @@ pub const WATCH_STABLE_SECS: u64 = 30;
 pub const WATCH_BUSY_RETRY_SECS: u64 = 120;
 pub const WATCH_BUSY_MAX_SECS: u64 = 1800;
 
-/// 来源包（本机的一个目录，里面有 `release.json`）。
+/// 来源包（本机的一个目录，里面有 `release.json`；也可以是本机运行根扫出来的合成包）。
 #[derive(Clone, Debug)]
 pub struct Source {
     pub dir: PathBuf,
@@ -45,7 +45,15 @@ pub struct Source {
     pub files: Vec<proto::UpgradeFile>,
     /// `release.json` 文件本身（装好以后原样放到 `<根>\release.json`）。
     pub release_json: proto::UpgradeReleaseJson,
+    /// 清单文件的实际位置。`None` = `<dir>\release.json`；本机运行根扫出来的合成清单放在
+    /// `<根>\run\gui\upgrade\local-release.json`（不覆盖服务器上真有的那份）。
+    pub release_json_file: Option<PathBuf>,
 }
+
+/// 本机运行根里算「包内容」的顶层项（目录或文件）。其余（`run/`、`logs/`、`data/`……）不推。
+pub const LOCAL_WHITELIST: [&str; 9] = ["bin", "www", "web", "schema", "config", "resource", "rs-server", "stack.ps1", "stack.default.toml"];
+/// 本机运行根里明确不推的顶层项（白名单之外的常见目录，写出来是为了文档和单测）。
+pub const LOCAL_EXCLUDED: [&str; 7] = ["run", "logs", "data", "work", "tmp", "stack.toml", "release.json"];
 
 impl Source {
     /// 读一个来源包目录。缺 `release.json`、字段不全、文件对不上都是错误（带原因）。
@@ -102,7 +110,94 @@ impl Source {
             return Err(format!("{} 里的 files 是空的：这个包没有文件清单", path.display()));
         }
         let release_json = proto::UpgradeReleaseJson { bytes: text.len() as u64, sha256: sha256_hex(text.as_bytes()) };
-        Ok(Source { dir, release, components, files, release_json })
+        Ok(Source { dir, release, components, files, release_json, release_json_file: None })
+    }
+
+    /// 扫本机正在跑的那套目录，合成一份来源包（`channel = "local"`）。
+    ///
+    /// 白名单顶层项见 [`LOCAL_WHITELIST`]；`run/`、`logs/`、`data/` 这些运行时目录不推。
+    /// 合成清单写到 `<根>\run\gui\upgrade\local-release.json`（不动 `<根>\release.json`），
+    /// 由它替换服务器上那份 `release.json`，让 `installed_manifest` 拿到新基线、不反复重推。
+    pub fn scan_local(root: impl Into<PathBuf>) -> Result<Source, String> {
+        let root = root.into();
+        if !root.is_dir() {
+            return Err(format!("本机运行根不存在：{}", root.display()));
+        }
+        let mut files: Vec<proto::UpgradeFile> = Vec::new();
+        // 顶层项 -> (字节数合计, 该顶层下所有 (路径, sha256) 排序后拼起来再算的 sha256 依据)
+        let mut groups: Vec<(String, u64, Vec<(String, String)>)> = Vec::new();
+        for top in LOCAL_WHITELIST {
+            let base = root.join(top);
+            if !base.exists() {
+                continue;
+            }
+            let mut group_files: Vec<(String, String)> = Vec::new();
+            let mut bytes_total = 0u64;
+            if base.is_file() {
+                let sha = sha256_file(&base).ok_or_else(|| format!("读不了 {}", base.display()))?;
+                let len = std::fs::metadata(&base).map(|m| m.len()).unwrap_or(0);
+                files.push(proto::UpgradeFile { path: top.to_string(), bytes: len, sha256: sha.clone() });
+                group_files.push((top.to_string(), sha));
+                bytes_total += len;
+            } else {
+                for entry in walk_files(&base)? {
+                    let rel = rel_path_of(&root, &entry)?;
+                    let sha = sha256_file(&entry).ok_or_else(|| format!("读不了 {}", entry.display()))?;
+                    let len = std::fs::metadata(&entry).map(|m| m.len()).unwrap_or(0);
+                    files.push(proto::UpgradeFile { path: rel.clone(), bytes: len, sha256: sha.clone() });
+                    group_files.push((rel, sha));
+                    bytes_total += len;
+                }
+            }
+            group_files.sort();
+            groups.push(((*top).to_string(), bytes_total, group_files));
+        }
+        if files.is_empty() {
+            return Err(format!("{} 里没有可推的内容（白名单：{}）", root.display(), LOCAL_WHITELIST.join("、")));
+        }
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        let components: Vec<proto::UpgradeComponent> = groups
+            .iter()
+            .map(|(id, bytes, group_files)| {
+                let mut hasher = Sha256::new();
+                for (path, sha) in group_files {
+                    hasher.update(path.as_bytes());
+                    hasher.update(b"\0");
+                    hasher.update(sha.as_bytes());
+                    hasher.update(b"\n");
+                }
+                let sha256: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+                proto::UpgradeComponent {
+                    id: id.clone(),
+                    title: id.clone(),
+                    // 本机目录没有发布版本号：留空，方向判定退回 sha256 差异（同内容 = 同版本）
+                    version: String::new(),
+                    path: id.clone(),
+                    sha256,
+                    dirty: true,
+                    bytes: *bytes,
+                }
+            })
+            .collect();
+        let release = proto::UpgradeReleaseId {
+            name: "本机运行包".into(),
+            version: "local".into(),
+            channel: "local".into(),
+            created_at: local_now_iso(),
+        };
+        let text = local_release_json(&release, &components, &files);
+        let json_path = local_release_path(&root);
+        if let Some(dir) = json_path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("建不了 {}：{e}", dir.display()))?;
+        }
+        std::fs::write(&json_path, &text).map_err(|e| format!("写不了 {}：{e}", json_path.display()))?;
+        let release_json = proto::UpgradeReleaseJson { bytes: text.len() as u64, sha256: sha256_hex(text.as_bytes()) };
+        Ok(Source { dir: root, release, components, files, release_json, release_json_file: Some(json_path) })
+    }
+
+    /// 清单文件的实际位置（普通来源包是 `<dir>\release.json`，合成包是 `run\gui\upgrade\local-release.json`）。
+    pub fn release_json_path(&self) -> PathBuf {
+        self.release_json_file.clone().unwrap_or_else(|| self.dir.join("release.json"))
     }
 
     /// 一个文件在来源包里的绝对路径（`path` 是相对路径，用 `/` 分隔）。
@@ -511,6 +606,105 @@ pub fn sha256_file(path: &Path) -> Option<String> {
     Some(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// 递归列出一个目录下的所有文件（不跟符号链接、跳过读不了的项）。
+fn walk_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let entries = std::fs::read_dir(&d).map_err(|e| format!("列不了 {}：{e}", d.display()))?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let md = match std::fs::symlink_metadata(&p) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if md.file_type().is_symlink() {
+                continue;
+            }
+            if md.is_dir() {
+                stack.push(p);
+            } else if md.is_file() {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// `root` 下的相对路径，用 `/` 分隔（和 `release.json` 里的写法一致）。
+fn rel_path_of(root: &Path, full: &Path) -> Result<String, String> {
+    let rel = full.strip_prefix(root).map_err(|_| format!("{} 不在 {} 下面", full.display(), root.display()))?;
+    Ok(rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/"))
+}
+
+/// 合成清单的 JSON（和发布包同一个形状，`channel = "local"`、`dirty = true`）。
+fn local_release_json(rel: &proto::UpgradeReleaseId, comps: &[proto::UpgradeComponent], files: &[proto::UpgradeFile]) -> String {
+    let comps_json: Vec<String> = comps
+        .iter()
+        .map(|c| {
+            format!(
+                r#"{{"id":{},"title":{},"version":{},"path":{},"sha256":{},"dirty":{},"bytes":{}}}"#,
+                json_str(&c.id),
+                json_str(&c.title),
+                json_str(&c.version),
+                json_str(&c.path),
+                json_str(&c.sha256),
+                c.dirty,
+                c.bytes
+            )
+        })
+        .collect();
+    let files_json: Vec<String> = files
+        .iter()
+        .map(|f| format!(r#"{{"path":{},"bytes":{},"sha256":{}}}"#, json_str(&f.path), f.bytes, json_str(&f.sha256)))
+        .collect();
+    format!(
+        r#"{{"name":{},"version":{},"channel":{},"created_at":{},"components":[{}],"files":[{}]}}"#,
+        json_str(&rel.name),
+        json_str(&rel.version),
+        json_str(&rel.channel),
+        json_str(&rel.created_at),
+        comps_json.join(","),
+        files_json.join(",")
+    )
+}
+
+/// JSON 字符串字面量（只处理本模块会写的值：路径、版本、时间）。
+fn json_str(s: &str) -> String {
+    proto::serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+/// 现在的时间，ISO 8601 带本地时区（`2026-11-16T10:00:00+08:00`）。拿不到时区就写 UTC。
+fn local_now_iso() -> String {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => {
+            let secs = d.as_secs() as i64;
+            let (y, mo, da, h, mi, se) = civil_from_secs(secs);
+            format!("{y:04}-{mo:02}-{da:02}T{h:02}:{mi:02}:{se:02}Z")
+        }
+        Err(_) => "1970-01-01T00:00:00Z".to_string(),
+    }
+}
+
+/// Unix 秒 → UTC 年月日时分秒。
+fn civil_from_secs(secs: i64) -> (i64, i64, i64, i64, i64, i64) {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (h, mi, se) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m, d, h, mi, se)
+}
+
 /// 面板 exe 旁边那份配套代理（`deploy-dash-agent.exe`）。没有就不升代理。
 pub fn agent_exe_beside_panel() -> Option<proto::UpgradeAgentExe> {
     let exe = std::env::current_exe().ok()?;
@@ -524,6 +718,70 @@ pub fn agent_exe_beside_panel() -> Option<proto::UpgradeAgentExe> {
         sha256: sha,
         bytes,
     })
+}
+
+/// 从 exe 往上最多找几层 `stack.ps1`。
+const LOCAL_ROOT_UPWARD_LEVELS: usize = 6;
+
+/// 定「本机正在运行的那套目录」，三级：
+///
+/// 1. `--stack-root` / 调用方给的参数（`stack_root_arg`）；
+/// 2. exe 旁边的 `deploy-dash.real.toml` 里的 `stack_root = "…"`（`real_toml` 给了才读）；
+/// 3. 从 `exe_dir` 向上最多 [`LOCAL_ROOT_UPWARD_LEVELS`] 层找 `stack.ps1`。
+///
+/// 都找不到就是 `None`（调用方据此报「要给 --source」）。
+pub fn resolve_local_root(exe_dir: &Path, stack_root_arg: Option<&Path>, real_toml: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = stack_root_arg.filter(|p| !p.as_os_str().is_empty()) {
+        if p.is_dir() {
+            return Some(p.to_path_buf());
+        }
+    }
+    if let Some(toml) = real_toml {
+        if let Some(p) = stack_root_from_real_toml(toml) {
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+    }
+    let mut dir = Some(exe_dir);
+    for _ in 0..LOCAL_ROOT_UPWARD_LEVELS {
+        let Some(d) = dir else { break };
+        if d.join("stack.ps1").is_file() {
+            return Some(d.to_path_buf());
+        }
+        dir = d.parent();
+    }
+    None
+}
+
+/// 读 `deploy-dash.real.toml` 的 `stack_root = "…"`（和 `main.rs` 同一套最简解析）。
+fn stack_root_from_real_toml(path: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(path).ok()?;
+    text.lines().find_map(|l| {
+        let l = l.split('#').next()?.trim();
+        let (k, v) = l.split_once('=')?;
+        (k.trim() == "stack_root").then(|| PathBuf::from(v.trim().trim_matches('"').trim_matches('\'')))
+    })
+}
+
+/// 合成清单放在 `<根>\run\gui\upgrade\local-release.json`。
+pub fn local_release_path(root: &Path) -> PathBuf {
+    root.join("run").join("gui").join("upgrade").join("local-release.json")
+}
+
+/// 解析来源包，三级：`source_dir`（填了就用它）→ 本机运行根（扫出来合成一份）→ 报错。
+///
+/// `exe_dir` 是面板 exe 所在目录，用来定本机运行根（见 [`resolve_local_root`]）。
+pub fn resolve_source(source_dir: Option<&Path>, exe_dir: &Path, stack_root_arg: Option<&Path>) -> Result<Source, String> {
+    if let Some(dir) = source_dir.filter(|d| !d.as_os_str().is_empty()) {
+        return Source::load(dir);
+    }
+    let real_toml = exe_dir.join("deploy-dash.real.toml");
+    let real_toml = real_toml.is_file().then_some(real_toml);
+    let root = resolve_local_root(exe_dir, stack_root_arg, real_toml.as_deref()).ok_or_else(|| {
+        format!("没给来源包目录，也没找到本机运行根（exe 往上 {LOCAL_ROOT_UPWARD_LEVELS} 层没有 stack.ps1）：填一个来源包目录，或用 --stack-root 指定")
+    })?;
+    Source::scan_local(&root)
 }
 
 /// HMAC-SHA256 签名（和代理 `upgrade_key::UpgradeKey::sign` 同一套文本）。
@@ -778,7 +1036,7 @@ fn sign_headers(t: &Target, use_: &str, body: &str) -> Result<Vec<(&'static str,
 fn resolve_content_path(src: Option<&Source>, agent: Option<&proto::UpgradeAgentExe>, sha: &str) -> Result<PathBuf, String> {
     if let Some(s) = src {
         if sha == s.release_json.sha256 {
-            return Ok(s.dir.join("release.json"));
+            return Ok(s.release_json_path());
         }
         for f in &s.files {
             if f.sha256 == sha {
@@ -1457,7 +1715,12 @@ impl AutoWatchState {
             return WatchTick::Idle;
         }
         self.last_poll = Some(now);
-        let rel_path = source_dir.join("release.json");
+        // 普通来源包看 `<dir>\release.json`；本机运行根看扫出来的那份合成清单
+        let rel_path = if source_dir.join("release.json").is_file() {
+            source_dir.join("release.json")
+        } else {
+            local_release_path(source_dir)
+        };
         let Ok(bytes) = std::fs::read(&rel_path) else {
             return WatchTick::Idle;
         };
@@ -1478,7 +1741,12 @@ impl AutoWatchState {
         if elapsed < need {
             return WatchTick::WaitingStability { secs_left: (need - elapsed).as_secs().max(1) };
         }
-        let src = match Source::load(source_dir) {
+        // 本机运行根：每次重新扫一遍（内容可能变了）；普通来源包：读 release.json
+        let src = match if rel_path == source_dir.join("release.json") {
+            Source::load(source_dir)
+        } else {
+            Source::scan_local(source_dir)
+        } {
             Ok(s) => s,
             Err(e) => {
                 if self.last_verify_err.as_ref() != Some(&e) {
@@ -1672,6 +1940,79 @@ mod tests {
         let e = Source::load(&dir).unwrap_err();
         assert!(e.contains("release.json"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_local_takes_whitelisted_tops_and_skips_runtime_dirs() {
+        let root = temp_dir("local-root");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::create_dir_all(root.join("www")).unwrap();
+        std::fs::create_dir_all(root.join("run").join("gui")).unwrap();
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::write(root.join("bin").join("aios-database.exe"), b"backend").unwrap();
+        std::fs::write(root.join("www").join("index.html"), b"<html>").unwrap();
+        std::fs::write(root.join("run").join("gui").join("agent.toml"), b"listen = ''").unwrap();
+        std::fs::write(root.join("logs").join("a.log"), b"noise").unwrap();
+        std::fs::write(root.join("data").join("db.bin"), b"data").unwrap();
+        std::fs::write(root.join("stack.ps1"), b"# stack").unwrap();
+        std::fs::write(root.join("stack.toml"), b"[project]").unwrap();
+        std::fs::write(root.join("release.json"), b"{}").unwrap();
+
+        let s = Source::scan_local(&root).unwrap();
+        let paths: Vec<&str> = s.files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"bin/aios-database.exe"), "{paths:?}");
+        assert!(paths.contains(&"www/index.html"), "{paths:?}");
+        assert!(paths.contains(&"stack.ps1"), "白名单里的顶层文件也要收：{paths:?}");
+        for bad in ["run/gui/agent.toml", "logs/a.log", "data/db.bin", "stack.toml", "release.json"] {
+            assert!(!paths.contains(&bad), "{bad} 不该进清单：{paths:?}");
+        }
+        assert_eq!(s.release.channel, "local");
+        assert!(!s.release.created_at.is_empty(), "合成清单要带 created_at");
+        assert!(s.components.iter().all(|c| c.dirty), "本机扫出来的都是 dirty");
+        assert!(s.verify().is_empty(), "{:?}", s.verify());
+        // 合成清单写在 run/gui/upgrade 下，不碰根上的 release.json
+        let json = local_release_path(&root);
+        assert!(json.is_file(), "合成清单要落盘：{}", json.display());
+        assert_eq!(s.release_json_path(), json);
+        assert_eq!(std::fs::read(root.join("release.json")).unwrap(), b"{}", "根上的 release.json 不许动");
+        let text = std::fs::read_to_string(&json).unwrap();
+        assert!(text.contains("\"channel\":\"local\""), "{text}");
+        assert!(text.contains("bin/aios-database.exe"), "{text}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_local_refuses_an_empty_root() {
+        let root = temp_dir("local-empty");
+        let e = Source::scan_local(&root).unwrap_err();
+        assert!(e.contains("白名单"), "{e}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_local_root_prefers_arg_then_real_toml_then_upward() {
+        let root = temp_dir("resolve-root");
+        let inner = root.join("a").join("b");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(root.join("stack.ps1"), b"# stack").unwrap();
+        let arg = temp_dir("resolve-arg");
+        std::fs::write(arg.join("stack.ps1"), b"# stack").unwrap();
+
+        // 1. 参数优先
+        assert_eq!(resolve_local_root(&inner, Some(&arg), None), Some(arg.clone()));
+        // 2. 没有参数时看 real.toml
+        let toml = root.join("deploy-dash.real.toml");
+        std::fs::write(&toml, format!("stack_root = \"{}\"\n", arg.display())).unwrap();
+        assert_eq!(resolve_local_root(&inner, None, Some(&toml)), Some(arg.clone()));
+        // 3. 都没有时从 exe 往上找 stack.ps1
+        assert_eq!(resolve_local_root(&inner, None, None), Some(root.clone()));
+        // 4. 找不到就是 None
+        let nowhere = temp_dir("resolve-none");
+        assert_eq!(resolve_local_root(&nowhere, None, None), None);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&arg);
+        let _ = std::fs::remove_dir_all(&nowhere);
     }
 
     #[test]
