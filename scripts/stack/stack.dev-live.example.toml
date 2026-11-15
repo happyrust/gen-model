@@ -35,6 +35,8 @@ config_template = "D:/work/plant-code/old/gen-model/scripts/templates/DbOption.f
 resource_dir = "D:/work/plant-code/old/gen-model/resource"
 schema_root = "D:/work/plant-code/old/vendor/e3d-io/schema"
 plant_ui_web_root = "D:/work/plant-code/old/plant-ui/web/public"
+# ↑ 启用了 rs-server 而它的模板目录里没有 web\ 时，它的 plant-ui 网页包也借这一份（拷 pkg\ 和 virtual-hole\ 到它运行目录的 web\）。
+#   要它用别的目录：在 [rs_server] 里写 plant_ui_web_root；写成 "" 是入口不管这件事。
 rvm_check_dir = ""              # 入口不管「核对」的产物目录：现有的配置和已有的产物在哪就在哪，不提醒、不检查
 
 # [backend.env]

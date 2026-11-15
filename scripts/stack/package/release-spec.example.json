@@ -34,6 +34,8 @@
   "backend_config_blank_keys": ["user", "password", "puhua_database_user", "puhua_database_password"],
   "backend_config_keep_keys": ["v_user", "v_password"],
   "rs_server_resource_exclude": ["HOLE_RECORD\\*.json", "metadata_archive\\*", "threed_blueprint\\*"],
+  "_comment_rs_server_plant_ui": "rs_server_plant_ui（可以不写，缺省 true）：带 rs-server 时，从 sources.plant_ui_web 把 pkg/、virtual-hole/ 另拷一份到 rs-server/web/，rs-server 在根路径上提供 plant-ui 网页版要用它（包大约多 91 MB）。plant_ui_web 里没有 pkg/rs-plant.js 时出包失败。写 false 不带这一份，入口起 rs-server 时借后端那份 web/。",
+  "rs_server_plant_ui": true,
   "frontend_exclude": ["incremental-demo\\*", "dimension-kernel-demo.html", "dimension-perf.html", "pms-review-simulator.html", "test-parquet-7997.html"],
   "_comment_redactions": "redactions（可以整个不写）：别的仓库的产物里编进去了不该带出去的字样、这里又改不了源头时，在包里的副本上抹掉。files 是包里的相对路径（正斜杠，可带通配符）。一处都没命中脚本会报错。抹了什么会记进清单。",
   "redactions": [
