@@ -690,6 +690,82 @@ mod tests {
         assert!(hot_dirs_among(&[], &[PathBuf::from("/share")]).is_empty());
     }
 
+    /// GitHub #160：部分失效是最难发现的那一种——`hot` 非空、一切照常跑，只有漏掉的
+    /// 那个目录一直在全量轮询里陪跑。`unmatched_prefixes` 把「哪几条没生效」挑出来，
+    /// 告警才有内容可说。
+    #[test]
+    fn unmatched_prefixes_names_exactly_the_prefixes_that_hit_nothing() {
+        let dirs = vec![
+            PathBuf::from("/share/AvevaMarineSample/ams000"),
+            PathBuf::from("/share/AvevaCatalogue/acp000"),
+        ];
+        // 部分命中：只报没中的那一条。
+        assert_eq!(
+            unmatched_prefixes(
+                &dirs,
+                &[
+                    PathBuf::from("/share/AvevaMarineSample/ams000"),
+                    PathBuf::from("/share/Nope")
+                ]
+            ),
+            vec![PathBuf::from("/share/Nope")]
+        );
+        // 全中：什么都不报。
+        assert!(unmatched_prefixes(
+            &dirs,
+            &[
+                PathBuf::from("/share/AvevaMarineSample"),
+                PathBuf::from("/share/AvevaCatalogue/acp000")
+            ]
+        )
+        .is_empty());
+        // 全不中：全部照实报（调用方那时退回全量）。
+        assert_eq!(
+            unmatched_prefixes(&dirs, &[PathBuf::from("/share/Nope"), PathBuf::from("/x")]),
+            vec![PathBuf::from("/share/Nope"), PathBuf::from("/x")]
+        );
+        // 空前缀表 = 不收窄，没有「没生效的前缀」可言。
+        assert!(unmatched_prefixes(&dirs, &[]).is_empty());
+        // 空目录表：每条前缀都没命中（这是实话，不是错报）。
+        assert_eq!(
+            unmatched_prefixes(&[], &[PathBuf::from("/share")]),
+            vec![PathBuf::from("/share")]
+        );
+    }
+
+    /// 告警按前缀去重：`poll_watch_dirs` 每 30s 一轮，不去重的话一条拼错的前缀
+    /// 一天刷 2880 行。同一个前缀第二次不再打，换一条新前缀照常打。
+    #[test]
+    fn a_hot_dir_warning_is_printed_once_per_prefix() {
+        let prefixes = vec![PathBuf::from("/share/Nope")];
+        let subject = [PathBuf::from("/share/Nope")];
+        assert_eq!(
+            super::warn_hot_dirs_once("测试：前缀没命中", &subject, &prefixes),
+            1,
+            "第一次要报"
+        );
+        assert_eq!(
+            super::warn_hot_dirs_once("测试：前缀没命中", &subject, &prefixes),
+            0,
+            "同一个前缀第二次不许再报"
+        );
+        let other = [PathBuf::from("/share/Other")];
+        assert_eq!(
+            super::warn_hot_dirs_once("测试：前缀没命中", &other, &prefixes),
+            1,
+            "换一条新前缀照常报"
+        );
+        // 大小写不同是同一个前缀（Windows 口径），不许再报一次。
+        assert_eq!(
+            super::warn_hot_dirs_once(
+                "测试：前缀没命中",
+                &[PathBuf::from("/SHARE/nope")],
+                &prefixes
+            ),
+            0
+        );
+    }
+
     #[test]
     fn unreadable_files_are_not_treated_as_e3d_databases() {
         assert!(try_parse_db_basic_info(Path::new("missing-e3d-db")).is_none());
@@ -5474,6 +5550,62 @@ fn hot_dirs_among(watch_dirs: &[PathBuf], prefixes: &[PathBuf]) -> Vec<PathBuf> 
         .collect()
 }
 
+/// `prefixes` 里一个监控目录都没命中的那些（口径同 [`hot_dirs_among`]）。
+///
+/// 收窄配置最典型的失效形态是**部分失效**：写对了三条、第四条拼错（盘符大小写、
+/// 尾部分隔符、`*000` 写成了 `000`）。那时 `hot` 非空，一切照常工作，只是漏掉的那个
+/// 目录一直在全量轮询里陪跑——不报错，只变慢，而慢很难归因到一个前缀的拼写。
+/// 这个函数把「哪几条没生效」挑出来，告警才有内容可说。
+fn unmatched_prefixes(watch_dirs: &[PathBuf], prefixes: &[PathBuf]) -> Vec<PathBuf> {
+    prefixes
+        .iter()
+        .filter(|prefix| {
+            !watch_dirs
+                .iter()
+                .any(|dir| path_starts_with(dir, prefix))
+        })
+        .cloned()
+        .collect()
+}
+
+/// 热目录告警的按前缀去重（GitHub #160）。
+///
+/// `poll_watch_dirs` 每 `AIOS_WATCH_POLL_SECS`（默认 30s）跑一次，不去重的话一条
+/// 写错的前缀一天刷 2880 行，日志里真正的新信息被淹掉。键用
+/// [`crate::data_interface::project_paths::path_key`]（字面归一 + Windows 大小写
+/// 不敏感），同一个前缀只报一次；进程内不重置——配置是环境变量，改它必然重启。
+///
+/// 走 `log::warn!` + `eprintln!` 双打：只有 log 的话现场控制台看不见退化已经发生
+/// （与 [`crate::data_interface::project_paths::warn_unattributed_once`] 同一条纪律）。
+/// 返回这一轮真正新报出来的条数，0 = 全都被去重挡掉（用例据此钉「同一条只报一次」）。
+fn warn_hot_dirs_once(headline: &str, subjects: &[PathBuf], prefixes: &[PathBuf]) -> usize {
+    static WARNED_HOT_MISS: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let warned = WARNED_HOT_MISS.get_or_init(|| std::sync::Mutex::new(HashSet::new()));
+    let Ok(mut warned) = warned.lock() else {
+        return 0;
+    };
+    let fresh: Vec<String> = subjects
+        .iter()
+        .filter(|path| warned.insert(crate::data_interface::project_paths::path_key(path)))
+        .map(|path| path.display().to_string())
+        .collect();
+    if fresh.is_empty() {
+        return 0;
+    }
+    let msg = format!(
+        "[watch] {headline}：{}（AIOS_WATCH_HOT_DIRS={:?}；同一条只报一次）",
+        fresh.join("、"),
+        prefixes
+            .iter()
+            .map(|prefix| prefix.display().to_string())
+            .collect::<Vec<_>>()
+    );
+    log::warn!("{msg}");
+    eprintln!("{msg}");
+    fresh.len()
+}
+
 /// 头 60 字节读不到、或不是 dabacon 描述符页，都是 `None`（`DbBasicInfo::read` 的口径）。
 fn try_parse_db_basic_info(path: &std::path::Path) -> Option<DbBasicInfo> {
     DbBasicInfo::read(path)
@@ -6463,11 +6595,22 @@ impl AiosDBManager {
         }
         let hot = hot_dirs_among(&dirs, &prefixes);
         if hot.is_empty() && !dirs.is_empty() {
-            log::warn!(
-                "[watch] AIOS_WATCH_HOT_DIRS={:?} 没有命中任何监控目录，退回全量轮询: {dirs:?}",
-                std::env::var("AIOS_WATCH_HOT_DIRS").unwrap_or_default()
+            warn_hot_dirs_once(
+                "AIOS_WATCH_HOT_DIRS 一个前缀都没命中任何监控目录，已退回全量轮询",
+                &dirs,
+                &prefixes,
             );
             return dirs;
+        }
+        // 部分命中同样要说：写错一个前缀的人以为自己收窄了那一块，实际它一直在全量
+        // 轮询里陪跑——这不会报错，只会慢，而慢很难归因到拼写（GitHub #160）。
+        let unmatched = unmatched_prefixes(&dirs, &prefixes);
+        if !unmatched.is_empty() {
+            warn_hot_dirs_once(
+                "AIOS_WATCH_HOT_DIRS 里这些前缀没命中任何监控目录（其余前缀照常生效）",
+                &unmatched,
+                &prefixes,
+            );
         }
         hot
     }
