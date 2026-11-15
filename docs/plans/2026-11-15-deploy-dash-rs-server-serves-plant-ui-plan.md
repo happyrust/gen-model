@@ -32,6 +32,7 @@ plant-ui 网页包（本机 plant-ui 检出的 `web/public`）共 19 个文件�
 1. **三维网格会缺。** plant-ui 的 wasm 把资产根写死成 `assets`（本机 plant-ui 检出 `crates/plant-ui-app/src/main.rs:145`，分支 feat/model-load-parity），浏览器会到 rs-server 的 `/assets/meshes/*` 取网格，而那里是元数据网页的目录。结果：由 rs-server 提供的 plant-ui 能打开，树、属性、提资可用，三维网格缺。rs-server 的 ADR 0003 把正解记为「已定、尚未实施」：让 plant-ui 的资产根可配，指到后端的 `/assets`。
    - 2026-11-16 已补上：rs-server 的 `/config.json` 多给一格 `assets_url`（模型服务的 `/assets`），plant-ui 拿它当资产根，沙箱实测网格从后端取到。见 `2026-11-16-deploy-dash-open-plant-ui-after-rs-server-start-plan.md`。
 2. **远程浏览器拿到的模型服务地址不对。** rs-server 的 `/config.json` 里 `model_api_url` 取环境变量 `AIOS_DATABASE_URL`，stack 把它设成回环地址加后端端口（rs-server 自己调后端也用这个值）。从别的机器打开时，浏览器拿到的是回环地址，调不到后端的模型接口。`data_api_url` 按请求来源现算，没有这个问题。只许本机访问（`loopback_only`）的站点不受影响。
+   - 2026-11-16 已补上：rs-server 的 `/config.json` 遇到非本机请求时，把 `model_api_url`、`assets_url` 里的回环或通配主机换成浏览器访问 rs-server 用的主机名，端口不变；本机请求不变。见 rs-server ADR 0003「远程浏览器拿它自己用的主机名」。房间、房间历史、管段直连数据库，远程仍用不了。
 3. **跨域应当没问题，实施时实测。** 按代码看，后端缺省放行所有来源（`src/web_service/mod.rs` 的 build_cors 收到 None 时用 permissive），stack 也没给后端配白名单，所以 rs-server 来源的页面调后端接口不会被拦。
 
 ## 4. 方案
@@ -72,7 +73,7 @@ plant-ui 网页包（本机 plant-ui 检出的 `web/public`）共 19 个文件�
 ### 4.5 不在本计划里（依赖 / 后续）
 
 - 三维网格（限制 1）：改 plant-ui，让 wasm 资产根可配、指到后端 `/assets`；或者让 rs-server 把 `/assets/meshes/*` 转给后端。这属于 plant-ui / rs-server 仓库。
-- 远程浏览器的模型服务地址（限制 2）：推荐在 rs-server 修，让 `/config.json` 像 `data_api_url` 一样按请求来源换掉 `model_api_url` 里的回环主机名（rs-server 仓库小改）。见待定点 3。
+- 远程浏览器的模型服务地址（限制 2）：推荐在 rs-server 修，让 `/config.json` 像 `data_api_url` 一样按请求来源换掉 `model_api_url` 里的回环主机名（rs-server 仓库小改）。见待定点 3。2026-11-16 已按这个做法改好，见限制 2。
 - 在面板的「升级」里单独更换 plant-ui 网页包：以后再议。
 
 ## 5. 改动清单
