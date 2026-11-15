@@ -1,7 +1,7 @@
 # 部署监控面板：rs-server 启动时带上 plant-ui 作为它的前端（开发计划）
 
 - 日期：2026-11-15
-- 状态：已批准（第 9 节五点都按推荐 A），已按第 6 节顺序实施。发布包开关实际叫 `rs_server_plant_ui`。第 7 节的实机沙箱验证、`web-walk.js` 走查断言还没做。
+- 状态：已批准（第 9 节五点都按推荐 A），已按第 6 节顺序实施。发布包开关实际叫 `rs_server_plant_ui`。第 7 节的实机验证已在沙箱做过（结果见第 7 节末尾；桌面界面和登录后的提资没看），走查断言在 `tools/deploy-dash/tests/walk-plantui.json`。
 - 需求原话：在部署监控面板的功能里，对于 rs-server，它的启动需要打开 plant-ui 作为它的前端。
 - 我的理解：rs-server 起来时要把 plant-ui 一起带上——rs-server 的根路径就是能用的 plant-ui 网页版，面板上的「plant-ui」按钮打开的是 rs-server 上的这一份。理解不对请直接在这里批注。
 - 范围：gen-model 的 `scripts/stack/`（stack.ps1、发布包脚本、示例配置、用例）与 `tools/deploy-dash/`（网页面板、桌面面板、文档）。rs-server、plant-ui 两个仓库只读，不在本计划里改。
@@ -111,6 +111,19 @@ plant-ui 网页包（本机 plant-ui 检出的 `web/public`）共 19 个文件�
 4. 网页面板：停掉 rs-server，「plant-ui」置灰并说明原因；再起，可点、指向 rs-server；「后端界面」始终可点；
 5. 桌面面板：同第 4 条；
 6. 老布局（`rs-server\` 下没有 `web\`）：回退用后端那份，并有提示。
+
+实机结果（2026-11-15，沙箱栈：另一组端口，rs-server 按新发布包布局摆，库 7352）：
+
+1. 通过。`stack up` 先初始化，库版本对上后补起 rs-server；日志有「rs-server 的 plant-ui 网页包已更新…（发布包里给它的那份）」「✓ plant-ui 网页版由 rs-server 提供」，rs-server 自己的日志有「plant-ui 网页包：…\work\rs-server\web」，地址表是「plant-ui 网页版」「后端界面」两行。rs-server 的 `/config.json` 里数据库、模型接口都指本套，数据服务同源。
+2. 页面部分通过。无头 Edge 打开 rs-server 根路径：模型树出来、数据源就绪。登录和提资没测：沙箱里普华库连不上。
+3. 通过。起之前、起之后各一条黄字，rs-server 照常起。只删 `work\rs-server\web\pkg` 不够：起之前会从发布包那份拷回来，要连 `rs-server\web\pkg` 一起拿掉。网页包缺的时候，地址表和面板仍指 rs-server（第 9 节选了 A，不探测网页包），靠黄字说明。
+4. 通过（mock 代理）。`deploy-agent-dev --mock --fixture running_healthy` 加 `node tests/web-walk.js <调试端口> tests/walk-plantui.json --agent-port <端口> --mock-root <目录>`，6/6。
+5. 只验了动作：面板的单服务停、起脚本（照 `deploy-dash/src/data/stack.rs` 原样生成）在沙箱上停、起 rs-server 正常；桌面界面没看。
+6. 通过。用面板的单服务启动脚本起 rs-server：「…（借用后端那份；发布包里没有 rs-server\web\）」，起后检查通过。
+
+顺带看到的（不在本计划里）：后端自己现算的 `/config.json` 里 `model_api_url` 是缺省端口，不是它自己的端口（沙箱后端不在缺省端口上）；入口生成的 config.json 会盖掉它，所以平时不显。
+
+沙箱踩过的坑：`[backend] plant_ui_web_root` 别直接指 plant-ui 仓库的 `web/public`，入口会往那里写 config.json；要拷一份。`web/public/assets/meshes` 是指回 gen-model 网格目录的链接，整个拷要排除链接（robocopy `/XJ`）。
 
 ## 8. 风险与回退
 
