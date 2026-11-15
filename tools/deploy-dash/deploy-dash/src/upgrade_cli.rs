@@ -80,12 +80,13 @@ impl Args {
 
     pub fn usage() -> &'static str {
         "用法：
-  deploy-dash.exe upgrade --source <目录> (--all | --servers <名字,名字>)
+  deploy-dash.exe upgrade [--source <目录>] (--all | --servers <名字,名字>)
                           [--canary] [--yes] [--json] [--no-agent]
                           [--allow-storage-rebuild] [--ignore-unhealthy]
                           [--watch] [--store <存档目录>] [--wait-idle <秒>]
 
-  --source                 来源包目录（里面有 release.json）
+  --source                 来源包目录（里面有 release.json）；不给就扫本机正在运行的那套目录
+                           （--stack-root / exe 旁 deploy-dash.real.toml / 从 exe 往上找 stack.ps1）
   --all                    服务器列表里的每一台（--watch 时只处理勾选 auto_upgrade 的）
   --servers a,b            只升这几台（名字）
   --canary                 第一台成功后等 60 秒并二次探活健康后再继续其余服务器
@@ -115,16 +116,25 @@ pub fn run(rest: &[String]) -> i32 {
         println!("{}", Args::usage());
         return 0;
     }
-    let Some(source_dir) = args.source.clone() else {
-        eprintln!("要给 --source <目录>\n\n{}", Args::usage());
-        return 2;
-    };
     if !args.all && args.servers.is_empty() {
         eprintln!("要给 --all 或 --servers <名字,名字>\n\n{}", Args::usage());
         return 2;
     }
     if args.watch && args.json {
         eprintln!("--watch 与 --json 不能同时使用");
+        return 2;
+    }
+    // 来源包：`--source` 给了就用它；没给就扫本机正在运行的那套目录
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_else(|| PathBuf::from("."));
+    let src = match upgrade::resolve_source(args.source.as_deref(), &exe_dir, None) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("来源包读不了：{e}");
+            return 2;
+        }
+    };
+    if let Err(e) = check_source(&src) {
+        eprintln!("{e}");
         return 2;
     }
 
@@ -141,19 +151,7 @@ pub fn run(rest: &[String]) -> i32 {
     };
 
     if args.watch {
-        return run_watch(&args, &source_dir, &store);
-    }
-
-    let src = match Source::load(&source_dir) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("来源包读不了：{e}");
-            return 2;
-        }
-    };
-    if let Err(e) = check_source(&src) {
-        eprintln!("{e}");
-        return 2;
+        return run_watch(&args, &src.dir, &store);
     }
 
     let targets = match load_targets(&store, &args, false) {
