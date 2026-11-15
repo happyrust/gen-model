@@ -1193,6 +1193,7 @@ async function handleBusyStopJob(j, mine) {
 
 function onJobFinished(j) {
   const mine = myJobs.delete(String(j.id));
+  const plantUiNote = settlePlantUiOpen(j);
   const label = jobLabel(j), msg = cjkSpace(j.message || '');
   if (curView === 'jobs') {
     loadJobs();
@@ -1211,11 +1212,12 @@ function onJobFinished(j) {
     }
     return;
   }
-  if (j.state === 'done' && !j.exit_code) { if (mine) toast(msg || cjkSpace(`${label}完成`), 'ok', startedPlantUiAct(j)); }
+  if (j.state === 'done' && !j.exit_code) { if (mine) toast(withPlantUiNote(msg || cjkSpace(`${label}完成`), plantUiNote), 'ok', startedPlantUiAct(j)); }
   else if (j.state === 'cancelled') { if (mine) toast(cjkSpace(`${label}已取消`), 'info'); }
   else toast(cjkSpace(`${label}没做成`) + (msg ? '：' + msg : ''), 'bad', { actionLabel: '看输出', onAction: () => showJob(j.id) });
 }
-// 启动做成之后，提示里带一个「打开 plant-ui」（rs-server 在根路径上提供它）；不替人自动打开。
+// 启动做成之后，提示里带一个「打开 plant-ui」（rs-server 在根路径上提供它）。单击「启动 rs-server」的那一次
+// 另外会自动打开（startSingleService）；全部启动、重启只给这个按钮。
 function startedPlantUiAct(j) {
   const svc = j.service || (j.args && j.args.service) || '';
   if (j.kind !== 'up' && !(['start', 'restart'].includes(j.kind) && svc === 'rs_server')) return undefined;
@@ -1223,6 +1225,73 @@ function startedPlantUiAct(j) {
   const rs = ((st && st.services) || []).find(s => s.name === 'rs_server');
   const href = rs && rs.enabled !== false && rs.state !== 'disabled' ? safeUrl(st.urls && st.urls.rs_server) : '';
   return href ? { actionLabel: '打开 plant-ui', onAction: () => runAct({ href }) } : undefined;
+}
+// 单击「启动 rs-server」之后自动打开 plant-ui，只在浏览器、面板、服务都在这台机器上时开：rs-server 报的是
+// 服务那台机器的本机地址，库账号也只发给本机来源。返回不自动开的原因，'' 表示可以开。
+function plantUiAutoOpenBlocker(pageHost, base) {
+  if (!isLoopbackHost(pageHost)) return '面板是从别的机器上打开的';
+  if (!base) return '';
+  try {
+    return isLoopbackHost(new URL(base).hostname) ? '' : '当前看的是另一台服务器';
+  } catch (_) {
+    return '当前看的是另一台服务器';
+  }
+}
+function isLoopbackHost(host) {
+  const h = String(host || '').toLowerCase();
+  return h === 'localhost' || h === '::1' || h === '[::1]' || /^127\./.test(h);
+}
+// 启动任务结束时等待页该去哪：做成了导到 rs-server 根路径（plant-ui），没做成写一句为什么。
+function plantUiAfterStart(j, st) {
+  if (j.state !== 'done' || j.exit_code) {
+    const what = j.state === 'cancelled' ? '启动已取消' : j.state === 'rejected' ? '启动没执行' : 'rs-server 没起好';
+    return { href: '', why: `${what}，plant-ui 没有打开。回面板看提示和任务输出。` };
+  }
+  const href = safeUrl(st && st.urls && st.urls.rs_server);
+  return href ? { href, why: '' } : { href: '', why: '面板没拿到 rs-server 的地址，plant-ui 没有打开。' };
+}
+function withPlantUiNote(text, note) {
+  return note ? `${text.replace(/[。.]$/, '')}。${note}` : text;
+}
+// 启动任务 id → { tab: 点击时开好的等待页, blocker: 不自动开的原因 }
+const plantUiPending = new Map();
+// 新标签只能在点击的这一拍里开，等任务做完再开会被浏览器当弹窗拦掉，所以先开一张等待页。
+function openPlantUiWaitingTab() {
+  const tab = window.open('', '_blank');
+  if (!tab) return null;
+  try {
+    tab.document.body.style.cssText = 'font:15px/1.7 system-ui,sans-serif;margin:3em;color:#444';
+    tab.document.body.textContent = 'rs-server 正在启动，起好后这页会自动打开 plant-ui……';
+  } catch (_) {}
+  return tab;
+}
+// 启动任务结束：等待页导过去，或者写上为什么没开。没开等待页的（不在这台机器上）返回一句给提示用的说明。
+function settlePlantUiOpen(j) {
+  const p = plantUiPending.get(String(j.id));
+  if (!p) return '';
+  plantUiPending.delete(String(j.id));
+  const next = plantUiAfterStart(j, lastStatus);
+  if (!p.tab) return next.href && p.blocker ? `没有自动打开 plant-ui：${p.blocker}，它的地址和库账号只对服务那台机器有效。` : '';
+  if (p.tab.closed) return '';
+  try {
+    if (next.href) {
+      p.tab.opener = null;
+      p.tab.location.replace(next.href);
+    } else {
+      p.tab.document.body.textContent = next.why;
+    }
+  } catch (_) {}
+  return '';
+}
+// 换服务器之后原来那台的任务结果不会再送到这里：等待页写上原因，不再等。
+function dropPlantUiOpens() {
+  for (const p of plantUiPending.values()) {
+    if (!p.tab || p.tab.closed) continue;
+    try {
+      p.tab.document.body.textContent = '面板换到了别的服务器，这页不再等 rs-server 了。';
+    } catch (_) {}
+  }
+  plantUiPending.clear();
 }
 async function reportDoctor(j, mine) {
   const base = activeBase, ep = switchEpoch;

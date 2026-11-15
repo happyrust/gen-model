@@ -3,8 +3,16 @@ function svcLabel(svc) {
   const s = ((lastStatus && lastStatus.services) || []).find(x => x.name === svc);
   return { s, label: (s && s.title) || svc };
 }
+// 单击「启动 rs-server」：起好后替人打开 plant-ui（全部启动、重启照旧只在提示里给按钮）。
 async function startSingleService(svc) {
-  await runJob('start', { service: svc }, false);
+  const blocker = svc === 'rs_server' ? plantUiAutoOpenBlocker(location.hostname, activeBase) : null;
+  const tab = blocker === '' ? openPlantUiWaitingTab() : null;
+  const id = jobIdOf(await runJob('start', { service: svc }, false));
+  if (id == null) {
+    if (tab) tab.close();
+  } else if (tab || blocker) {
+    plantUiPending.set(String(id), { tab, blocker });
+  }
 }
 async function stopSingleService(svc) {
   if (!canStopSingleService()) {
