@@ -373,6 +373,28 @@ Test '读不到程序路径时（起它的窗口权限更高）不说成「不�
     Assert-NotMatch $info.Reason '被别的进程占着' '没有一口咬定是别人的'
 }
 
+Test '预检：[rs_server] plant_ui_web_root 写了但下面没有网页包算问题；哪里都没有只记一笔、不拦；写成 "" 不说' {
+    Reset-FakeWorld
+    $saved = $cfg.RsServer.PlantUiWebRoot
+    try {
+        $cfg.RsServer.PlantUiWebRoot = Join-Path $root 'no-such-ui'
+        $pre = Invoke-Preflight $cfg @{}
+        $texts = (@($pre.Problems | ForEach-Object { "$($_.What)｜$($_.Result)" }) -join "`n")
+        Assert-Match $texts 'rs-server 用的 plant-ui 网页包不对｜没有：.*no-such-ui' '写错的路径算问题'
+
+        $cfg.RsServer.PlantUiWebRoot = $null
+        $pre = Invoke-Preflight $cfg @{}
+        Assert-NotMatch (@($pre.Problems | ForEach-Object { $_.What }) -join "`n") 'plant-ui 网页包' '不写这一项、哪里都没有：不算问题'
+        Assert-Match (@($pre.Notes) -join "`n") '没有给 rs-server 的 plant-ui 网页包' '记了一笔'
+
+        $cfg.RsServer.PlantUiWebRoot = ''
+        $pre = Invoke-Preflight $cfg @{}
+        Assert-NotMatch ((@($pre.Problems | ForEach-Object { $_.What }) + @($pre.Notes)) -join "`n") 'plant-ui 网页包' '写成 ""：一句都不说'
+    } finally {
+        $cfg.RsServer.PlantUiWebRoot = $saved
+    }
+}
+
 Test 'status：rs-server 因为库版本没起时，说的是哪种情况——等初始化的那一种要看后端闲不闲' {
     Reset-FakeWorld
     Add-FakeProc 400 1 $exeBackend 50 @(51022)

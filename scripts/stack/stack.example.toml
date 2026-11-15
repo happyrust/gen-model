@@ -68,6 +68,10 @@ plant_ui_web_root = "web"                      # 后端自带界面（plant-ui�
 #                               #   不带数据库账号口令（这份文件谁打开网页都拿得到）——网页版这时用它内置的缺省账号连库。
 #                               #   数据库口令改过、网页版因此连不上库时，改成 false：恢复成后端现算的那份（本机打开带账号），
 #                               #   rs-server 的地址改在网页版界面的设置里填
+# plant_ui_web_root = "rs-server/web"  # rs-server 在根路径上同源提供 plant-ui 网页版（http://<这台机器>:端口/），网页包（plant-ui 的
+#                               #   web/public，要有 pkg\rs-plant.js）从这里来：起它之前入口把其中的 pkg\、virtual-hole\ 拷进它运行目录的 web\。
+#                               #   不写：先找 template_dir 下的 web\（发布包里有），再借用 [backend] plant_ui_web_root 那份。
+#                               #   写成 "" = 入口不管这件事（不拷、不设 PLANT_UI_WEB_ROOT，plant-ui 仍由后端自带）
 # cors_origins = []             # 额外允许从哪些页面里调它（"http://主机:端口"）。缺省已经放行：回环、机器名、本机各个地址 × 后端和前端的端口
 #
 # [rs_server.env]               # 要额外传给 rs-server 的环境变量（口令、令牌类的不许放这里；那些写在它的配置文件里）
