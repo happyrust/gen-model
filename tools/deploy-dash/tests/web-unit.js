@@ -82,5 +82,28 @@ for (const [label, keyLen, msg] of [
   eq('hmacSha256 ' + label, ctx.hmacSha256(key, msg), hmacRef(key, msg));
 }
 
+// ── plant-ui 链接：rs-server 起好了就指它的根路径，后端另列「后端界面」；否则还是后端那份 ──
+vm.runInContext(grab(read('c2-status.js'), 'plantUiLinks'), ctx);
+vm.runInContext(grab(read('c2-status.js'), 'startedPlantUiAct'), ctx);
+const urls = { backend: 'http://10.0.0.5:8022/', rs_server: 'http://10.0.0.5:9098/' };
+const rsSvc = (state, extra) => Object.assign({ name: 'rs_server', state, enabled: true }, extra || {});
+let links = ctx.plantUiLinks({ urls, services: [rsSvc('ok')] });
+eq('plantUiLinks rs-server 起好了：plant-ui 指它', links.plantUi, 'http://10.0.0.5:9098/');
+eq('plantUiLinks rs-server 起好了：后端另列', links.backend, 'http://10.0.0.5:8022/');
+links = ctx.plantUiLinks({ urls, services: [rsSvc('waiting')] });
+eq('plantUiLinks rs-server 没起好：plant-ui 还指后端', links.plantUi, 'http://10.0.0.5:8022/');
+eq('plantUiLinks rs-server 没起好：不另列后端', links.backend, '');
+eq('plantUiLinks rs-server 没启用：plant-ui 指后端', ctx.plantUiLinks({ urls, services: [rsSvc('ok', { enabled: false })] }).plantUi, 'http://10.0.0.5:8022/');
+eq('plantUiLinks rs-server 地址不安全：退回后端', ctx.plantUiLinks({ urls: { backend: urls.backend, rs_server: 'javascript:alert(1)' }, services: [rsSvc('ok')] }).plantUi, 'http://10.0.0.5:8022/');
+eq('plantUiLinks 没有状态', ctx.plantUiLinks(null).plantUi, '');
+
+ctx.lastStatus = { urls, services: [rsSvc('ok')] };
+eq('startedPlantUiAct 全部启动做成：给按钮', (ctx.startedPlantUiAct({ kind: 'up' }) || {}).actionLabel, '打开 plant-ui');
+eq('startedPlantUiAct 单独起 rs-server：给按钮', (ctx.startedPlantUiAct({ kind: 'start', service: 'rs_server' }) || {}).actionLabel, '打开 plant-ui');
+eq('startedPlantUiAct 单独起后端：不给', ctx.startedPlantUiAct({ kind: 'start', service: 'backend' }), undefined);
+eq('startedPlantUiAct 停止：不给', ctx.startedPlantUiAct({ kind: 'down' }), undefined);
+ctx.lastStatus = { urls, services: [rsSvc('disabled', { enabled: false })] };
+eq('startedPlantUiAct 没启用 rs-server：不给', ctx.startedPlantUiAct({ kind: 'up' }), undefined);
+
 console.log(failed ? `== ${failed} 条不对` : '== 全部通过');
 process.exit(failed ? 1 : 0);

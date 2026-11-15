@@ -369,6 +369,14 @@ function setLink(id, url) {
     setTip(a, '');
   }
 }
+// plant-ui 网页版：rs-server 起好了就用它根路径上那份（和它的接口同源，提资能用），这时后端根路径另列为「后端界面」；
+// rs-server 没启用或没起好时还是后端自带的那份。
+function plantUiLinks(st) {
+  const urls = (st && st.urls) || {};
+  const rs = ((st && st.services) || []).find(s => s.name === 'rs_server');
+  if (rs && rs.enabled !== false && rs.state === 'ok' && safeUrl(urls.rs_server)) return { plantUi: urls.rs_server, backend: urls.backend || '' };
+  return { plantUi: urls.backend || '', backend: '' };
+}
 function fmtShortTime(s) {
   const t = parseTs(s);
   if (isNaN(t)) return '';
@@ -461,6 +469,8 @@ function renderEmpty(cs) {
   setHtml('hero-chips', '');
   setLink('link-web', '');
   setLink('link-api', '');
+  setLink('link-be', '');
+  byId('link-be').classList.add('hidden');
   renderJobBanner(null);
   for (const k of ['svc', 'job', 'disk', 'mem']) {
     byId(`kpi-${k}-val`).classList.toggle('skel', loading);
@@ -566,7 +576,10 @@ function renderSubRow(st, ctx) {
   if (ctx.extLock) chips.push(`<span class="chip" tabindex="0" data-tip="${esc(ctx.busyTip + '\n等它结束后才能启停。')}">${icon('clock', 'sm')}另一个 ${esc(ctx.extLock.command || '命令')} 在跑</span>`);
   setHtml('hero-chips', chips.join(''));
   setLink('link-web', st.urls && st.urls.frontend);
-  setLink('link-api', st.urls && st.urls.backend);
+  const pui = plantUiLinks(st);
+  setLink('link-api', pui.plantUi);
+  setLink('link-be', pui.backend);
+  byId('link-be').classList.toggle('hidden', !pui.backend);
 }
 function openDriftList(anchor) {
   const drift = (lastStatus && lastStatus.drift) || [];
@@ -1143,9 +1156,18 @@ function onJobFinished(j) {
     }
     return;
   }
-  if (j.state === 'done' && !j.exit_code) { if (mine) toast(msg || cjkSpace(`${label}完成`), 'ok'); }
+  if (j.state === 'done' && !j.exit_code) { if (mine) toast(msg || cjkSpace(`${label}完成`), 'ok', startedPlantUiAct(j)); }
   else if (j.state === 'cancelled') { if (mine) toast(cjkSpace(`${label}已取消`), 'info'); }
   else toast(cjkSpace(`${label}没做成`) + (msg ? '：' + msg : ''), 'bad', { actionLabel: '看输出', onAction: () => showJob(j.id) });
+}
+// 启动做成之后，提示里带一个「打开 plant-ui」（rs-server 在根路径上提供它）；不替人自动打开。
+function startedPlantUiAct(j) {
+  const svc = j.service || (j.args && j.args.service) || '';
+  if (j.kind !== 'up' && !(['start', 'restart'].includes(j.kind) && svc === 'rs_server')) return undefined;
+  const st = lastStatus;
+  const rs = ((st && st.services) || []).find(s => s.name === 'rs_server');
+  const href = rs && rs.enabled !== false && rs.state !== 'disabled' ? safeUrl(st.urls && st.urls.rs_server) : '';
+  return href ? { actionLabel: '打开 plant-ui', onAction: () => runAct({ href }) } : undefined;
 }
 async function reportDoctor(j, mine) {
   const base = activeBase, ep = switchEpoch;
