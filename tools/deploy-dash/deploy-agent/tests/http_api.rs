@@ -849,14 +849,19 @@ async fn cors_headers_only_in_token_mode_and_follow_cors_origins() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// 推包接口挂在「升级已开 + `svc_push` HMAC-SHA256 验签」后面：无密钥 403 upgrade_disabled，有密钥无签名 403 upgrade_signature，带合法 svc_push 签名才放行；compare-path 拦截越界与盘符根目录。
+/// 推包接口挂在「升级密钥（要求时）+ `svc_push` HMAC-SHA256 验签」后面：
+/// `require_key = true` 且无密钥时 403 upgrade_disabled；有密钥无签名 403 upgrade_signature；带合法 svc_push 签名才放行。
+/// 免密钥（缺省）时这些路由不再被签名挡住。compare-path 拦截越界与盘符根目录。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn old_service_push_routes_need_upgrade_enabled() {
     use deploy_agent::upgrade_key::{self, UpgradeKey};
 
     let root = temp_root("svcpush");
     let outside = temp_root("svcpush-out");
-    let h = start_mock(&root, FixtureName::Stopped).await;
+    // 要求密钥、又没有 upgrade.key：五条写接口一律 403 upgrade_disabled
+    let mut cfg = test_config(&root);
+    cfg.upgrade.require_key = true;
+    let h = start_mock_with(cfg, FixtureName::Stopped).await;
     let addr = h.local_addr();
     for (m, path) in [
         ("PUT", "/v1/services/upload?service=backend&rel_path=a.exe&offset=0&total=1"),
@@ -870,6 +875,13 @@ async fn old_service_push_routes_need_upgrade_enabled() {
     }
     let audit = std::fs::read_to_string(root.join("logs").join("gui").join("agent-audit.jsonl")).unwrap();
     assert!(audit.contains("\"services.push\""), "挡下的也进审计");
+    h.shutdown().await;
+
+    // 免密钥（缺省）：同样的请求不再因为「没有密钥」被挡
+    let h = start_mock(&root, FixtureName::Stopped).await;
+    let addr = h.local_addr();
+    let r = call(addr, "POST", "/v1/services/stage-clear", Some(TOKEN), Some("{}"), None).await;
+    assert_ne!(r.error(), "upgrade_disabled", "免密钥时不该回 upgrade_disabled：{}", r.body);
 
     // 开了升级（有升级密钥）但没带签名头：必须 403 upgrade_signature
     let key = UpgradeKey::generate().unwrap();

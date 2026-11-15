@@ -32,23 +32,31 @@ function renderUpgradeKeyStatus() {
   }
   if (!inv.enabled) {
     el.className = 'field-msg warn';
-    el.textContent = '服务端未启用升级（服务器缺少 upgrade.key，请在服务器运行 upgrade-key 后再操作）。';
+    el.textContent = '服务端要求升级密钥（[upgrade] require_key = true），但没有 upgrade.key：先在服务器运行 upgrade-key。';
     return;
   }
   const srvId = (inv.key_id || '').toLowerCase();
+  // 免密钥是缺省：服务端没密钥时留空即可直推
+  if (!srvId) {
+    el.className = 'field-msg ok';
+    el.textContent = raw
+      ? '服务端未设密钥（免密钥模式）：填的密钥不会用于验签，留空即可。'
+      : '✓ 服务端未设密钥（免密钥模式）：可以直接推送，不用填密钥。';
+    return;
+  }
   if (!raw) {
     el.className = 'field-msg';
-    el.textContent = `服务端已启用升级（指纹 ${srvId || '--'}），请填入 64 位十六进制密钥（仅存当前内存）。`;
+    el.textContent = `服务端已设密钥（指纹 ${srvId}），要推送需填入 64 位十六进制密钥（仅存当前内存）。`;
     return;
   }
   const bytes = parseHexKeyBytes(raw);
   if (!bytes) {
     el.className = 'field-msg err';
-    el.textContent = `密钥格式不对：需要 64 位十六进制字符（当前 ${raw.length} 位）；服务端指纹 ${srvId || '--'}`;
+    el.textContent = `密钥格式不对：需要 64 位十六进制字符（当前 ${raw.length} 位）；服务端指纹 ${srvId}`;
     return;
   }
   const localId = sha256Hex(bytes).slice(0, 8);
-  if (srvId && localId !== srvId) {
+  if (localId !== srvId) {
     el.className = 'field-msg err';
     el.textContent = `✕ 指纹不一致：本机输入密钥指纹 ${localId}，服务端为 ${srvId}`;
   } else {

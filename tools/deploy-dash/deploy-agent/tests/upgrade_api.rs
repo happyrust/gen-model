@@ -180,23 +180,58 @@ async fn open_session(addr: SocketAddr) -> String {
 // ───────────────────────── 测试 ─────────────────────────
 
 #[tokio::test]
-async fn without_a_key_everything_upgrade_is_refused() {
+async fn without_a_key_upgrade_is_open_by_default() {
     let root = temp_root("nokey");
     write_installed_pkg(&root);
     let h = start(test_config(&root)).await;
     let addr = h.local_addr();
 
     let inv: proto::UpgradeInventory = get(addr, "/v1/upgrade/inventory").await.json();
-    assert!(!inv.enabled, "没有 upgrade.key 就是没开升级");
+    assert!(inv.managed, "根下有 release.json");
+    assert_eq!(inv.enabled, inv.managed, "免密钥时 enabled 与 managed 一致");
     assert_eq!(inv.key_id, "");
-    assert!(inv.managed);
     assert_eq!(inv.release.as_ref().unwrap().version, "v1");
+
+    // 免密钥：只要令牌就能领随机数、开会话、交清单
+    assert_eq!(post_empty(addr, "/v1/upgrade/nonce").await.status, 200);
+    let session = open_session(addr).await;
+    let body = manifest_json(&[("www/a.js", b"x")], Some(("v2", "rc")));
+    let r = raw_call(addr, "PUT", &format!("/v1/upgrade/sessions/{session}/manifest"), &[], Some(body.into_bytes())).await;
+    assert_eq!(r.status, 200, "免密钥交清单应当收下：{}", r.body);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn require_key_still_refuses_without_a_key() {
+    let root = temp_root("require-key");
+    write_installed_pkg(&root);
+    let mut cfg = test_config(&root);
+    cfg.upgrade.require_key = true;
+    let h = start(cfg).await;
+    let addr = h.local_addr();
+
+    let inv: proto::UpgradeInventory = get(addr, "/v1/upgrade/inventory").await.json();
+    assert!(!inv.enabled, "要求密钥却没有 upgrade.key");
+    assert_eq!(inv.key_id, "");
 
     let r = post_empty(addr, "/v1/upgrade/nonce").await;
     assert_eq!(r.status, 403);
     assert_eq!(r.error(), proto::upgrade_error_code::UPGRADE_DISABLED);
 
     let r = post_empty(addr, "/v1/upgrade/sessions").await;
+    assert_eq!(r.status, 403);
+    assert_eq!(r.error(), proto::upgrade_error_code::UPGRADE_DISABLED);
+
+    // 交清单也拒（会话号合法，只是没密钥）
+    let body = manifest_json(&[("www/a.js", b"x")], Some(("v2", "rc")));
+    let r = raw_call(addr, "PUT", "/v1/upgrade/sessions/u20261113-031200-abcd/manifest", &[], Some(body.into_bytes())).await;
+    assert_eq!(r.status, 403);
+    assert_eq!(r.error(), proto::upgrade_error_code::UPGRADE_DISABLED);
+
+    // 下升级任务同样拒
+    let job = r#"{"kind":"upgrade","confirm":true,"args":{"upgrade":{"session":"u20261113-031200-abcd"}}}"#;
+    let r = raw_call(addr, "POST", "/v1/jobs", &[], Some(job.as_bytes().to_vec())).await;
     assert_eq!(r.status, 403);
     assert_eq!(r.error(), proto::upgrade_error_code::UPGRADE_DISABLED);
 
@@ -212,7 +247,9 @@ async fn not_a_release_package_cannot_open_a_session() {
     let addr = h.local_addr();
 
     let inv: proto::UpgradeInventory = get(addr, "/v1/upgrade/inventory").await.json();
-    assert!(inv.enabled && !inv.managed, "有密钥但根下没有 release.json");
+    assert!(!inv.managed, "根下没有 release.json");
+    assert!(!inv.enabled, "enabled 现在是「能升级」：非发布包就是 false（不管有没有密钥）");
+    assert_eq!(inv.key_id, key.key_id(), "密钥本身还是有的，指纹照报");
 
     let r = post_empty(addr, "/v1/upgrade/sessions").await;
     assert_eq!(r.status, 409);

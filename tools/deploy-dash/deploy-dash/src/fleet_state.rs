@@ -981,10 +981,11 @@ pub fn validate_form(input: &FormInput, other_names: &[&str], has_saved_token: b
         Some(Secret::new(typed))
     };
     let key_typed = input.upgrade_key.trim();
+    // 免密钥是缺省：留空就是不用密钥；填了才校验格式
     let upgrade_key = if key_typed.is_empty() {
         None
     } else if key_typed.len() != 64 || !key_typed.chars().all(|c| c.is_ascii_hexdigit()) {
-        errors.push((Field::UpgradeKey, "升级密钥要是 64 位十六进制（在服务器上运行 upgrade-key 生成）".into()));
+        errors.push((Field::UpgradeKey, "升级密钥要留空，或者填 64 位十六进制（服务器要求密钥时用 upgrade-key 生成）".into()));
         None
     } else {
         Some(Secret::new(key_typed.to_ascii_lowercase()))

@@ -32,10 +32,17 @@ async function buildSvcPushHeaders(bodyBytes, base, ep, method, urlPath) {
   const keySlot = base || '';
   const rawKey = (upgradeKeys[keySlot] || (byId('up-key-input') ? byId('up-key-input').value : '') || '').trim();
   if (rawKey) upgradeKeys[keySlot] = rawKey;
+  const inv = upgradeInventory[keySlot];
+  const invKnown = inv && !inv._err;
+  const srvId = invKnown ? String(inv.key_id || '').toLowerCase() : '';
+  // 免密钥是缺省：服务端没设密钥、也没填密钥时，不签名、不领 nonce
+  if (!rawKey && invKnown && !srvId && inv.enabled) {
+    return {};
+  }
   if (!rawKey) {
     const inp = byId('up-key-input');
     if (inp && !byId('svc-upgrade-modal').classList.contains('hidden')) inp.focus();
-    throw new Error('请先填入 64 位十六进制升级密钥');
+    throw new Error(srvId ? '这台要求升级密钥：请填入 64 位十六进制密钥' : '请先填入 64 位十六进制升级密钥');
   }
   const keyBytes = parseHexKeyBytes(rawKey);
   if (!keyBytes) {
@@ -44,12 +51,11 @@ async function buildSvcPushHeaders(bodyBytes, base, ep, method, urlPath) {
     throw new Error('升级密钥格式错误：需要 64 位十六进制字符');
   }
   const keyId = sha256Hex(keyBytes).slice(0, 8);
-  const inv = upgradeInventory[keySlot];
-  if (inv && !inv._err) {
+  if (invKnown) {
     if (!inv.enabled) {
-      throw new Error('服务器未启用升级（缺少 upgrade.key）');
+      throw new Error('服务端要求升级密钥（[upgrade] require_key = true）但没有 upgrade.key');
     }
-    if (inv.key_id && keyId !== String(inv.key_id).toLowerCase()) {
+    if (srvId && keyId !== srvId) {
       const inp = byId('up-key-input');
       if (inp && !byId('svc-upgrade-modal').classList.contains('hidden')) inp.focus();
       throw new Error(`升级密钥指纹不匹配（输入 ${localKeyIdSafe(keyId)} ≠ 服务端 ${inv.key_id}）`);

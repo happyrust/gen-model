@@ -66,11 +66,14 @@ pub struct UpgradeConfig {
     pub keep_backups: u32,
     /// 升级后检查服务最多等多久（秒）。
     pub check_secs: u32,
+    /// 要不要升级密钥才能推包 / 交清单 / 下升级任务。缺省 false（有令牌就能推）；
+    /// 正式服务器写 `require_key = true` 恢复「必须签名」。
+    pub require_key: bool,
 }
 
 impl Default for UpgradeConfig {
     fn default() -> Self {
-        UpgradeConfig { accept_channels: Vec::new(), accept_dirty: true, keep_backups: 2, check_secs: 90 }
+        UpgradeConfig { accept_channels: Vec::new(), accept_dirty: true, keep_backups: 2, check_secs: 90, require_key: false }
     }
 }
 
@@ -107,6 +110,7 @@ struct UpgradeToml {
     accept_dirty: Option<bool>,
     keep_backups: Option<u32>,
     check_secs: Option<u32>,
+    require_key: Option<bool>,
 }
 
 const DEFAULT_TOML: &str = "# 部署面板 stack 代理的配置（第一次起来时自动写的，可以改，改完重启代理）。\r\n\
@@ -125,7 +129,8 @@ browse_roots = []\r\n\
 # 空 = 任何来源；要收紧就写全来源，例如 [\"http://<面板所在机器>:8600\"]。\r\n\
 cors_origins = []\r\n\
 \r\n\
-# 自动升级（设计 5.9）。开没开只看 run\\gui\\upgrade.key 在不在（upgrade-key 子命令管它）。\r\n\
+# 自动升级（设计 5.9）。缺省不要求升级密钥：有令牌、来源包比装的新的就能推。\r\n\
+# 要恢复「必须签名」（正式服务器建议）：把下面 require_key 改成 true，再在服务器上跑 upgrade-key 生成密钥。\r\n\
 [upgrade]\r\n\
 # 收哪些渠道的包；空 = 什么都收。正式服务器写 [\"release\"]，挡住测试包和没提交的代码编出来的包。\r\n\
 accept_channels = []\r\n\
@@ -134,7 +139,10 @@ accept_dirty = true\r\n\
 # 留最近几次成功升级的备份。\r\n\
 keep_backups = 2\r\n\
 # 升级后检查服务最多等多少秒。\r\n\
-check_secs = 90\r\n";
+check_secs = 90\r\n\
+# 交清单 / 下升级任务 / 网页推包要不要升级密钥的签名。\r\n\
+# false（缺省）= 只要有令牌就能推；true = 必须有 run\\gui\\upgrade.key，且请求带三个 X-Upgrade-* 头。\r\n\
+require_key = false\r\n";
 
 impl AgentConfig {
     /// 全部取缺省值。
@@ -196,6 +204,9 @@ impl AgentConfig {
                 }
                 if let Some(n) = u.check_secs.filter(|n| *n > 0) {
                     cfg.upgrade.check_secs = n;
+                }
+                if let Some(b) = u.require_key {
+                    cfg.upgrade.require_key = b;
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

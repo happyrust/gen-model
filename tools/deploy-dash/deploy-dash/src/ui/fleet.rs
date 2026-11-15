@@ -45,8 +45,8 @@ pub const BAR_H: f32 = 32.0;
 const SHORTCUT_KEYS: [&str; 9] = ["ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7", "ctrl-8", "ctrl-9"];
 const TOKEN_HINT_NEW: &str = "在服务器上运行 deploy-dash --agent show-token 抄下来";
 const TOKEN_HINT_SAVED: &str = "已保存，留空不改，重新输入可替换";
-const UPGRADE_KEY_HINT_NEW: &str = "在服务器上运行 deploy-dash --agent upgrade-key 生成，可空";
-const UPGRADE_KEY_HINT_SAVED: &str = "已保存，留空不改，重新输入可替换";
+const UPGRADE_KEY_HINT_NEW: &str = "可空：留空 = 免密钥推送（服务器要求密钥时才需要填）";
+const UPGRADE_KEY_HINT_SAVED: &str = "已保存，留空不改，重新输入可替换；清除 = 免密钥推送";
 
 /// `Ctrl+B` 折叠列表、`Ctrl+1…9` 直达、列表里 ↑ ↓ 切换。面板起来时 `cx.bind_keys(fleet::key_bindings())`。
 pub fn key_bindings() -> Vec<KeyBinding> {
@@ -209,7 +209,7 @@ fn full_row(t: &Tokens, r: &RowView, hover: bool, on: &OnFleet) -> AnyElement {
             UpgradeBadge::Latest => ("最新".to_string(), t.ok.opacity(0.14), t.ok),
             UpgradeBadge::Behind(n) => (format!("可升 {n} 项"), t.accent.opacity(0.14), t.accent),
             UpgradeBadge::Unsupported => ("不支持升级".to_string(), t.soft, t.muted),
-            UpgradeBadge::Disabled => ("没开升级".to_string(), t.soft, t.muted),
+            UpgradeBadge::Disabled => ("要升级密钥".to_string(), t.soft, t.muted),
             UpgradeBadge::Unmanaged => ("非发布包".to_string(), t.soft, t.muted),
             UpgradeBadge::KeyMismatch => ("密钥不对".to_string(), t.bad.opacity(0.14), t.bad_text),
         };
@@ -747,7 +747,7 @@ fn form_block(t: &Tokens, view: &DrawerView, form: &ServerForm, on: &OnFleet) ->
             Some(token_hint.into()),
             Input::new(&form.token).content_type(InputContentType::Password).aria_label("服务器 令牌"),
         ))
-        .child(form_field(t, view, Field::UpgradeKey, "升级密钥", false, Some(key_hint), upgrade_control))
+        .child(form_field(t, view, Field::UpgradeKey, "升级密钥（可空）", false, Some(key_hint), upgrade_control))
         .child(
             field().label_indent(false).child(
                 Checkbox::new("fleet-auto-upgrade")

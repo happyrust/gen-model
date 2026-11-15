@@ -293,12 +293,8 @@ pub fn preview(t: &Target, src: &Source, agent: Option<&proto::UpgradeAgentExe>)
     };
 
     let mut blocked = Vec::new();
-    if !inventory.enabled {
-        blocked.push("没开升级（服务器上没有升级密钥）".into());
-    }
-    if t.upgrade_key.trim().is_empty() {
-        blocked.push("没配升级密钥".into());
-    } else if !inventory.key_id.is_empty() && !inventory.key_id.eq_ignore_ascii_case(&key_id_of(&t.upgrade_key)) {
+    // 免密钥是缺省：只有「这台要求密钥而面板没填」或者「填了但对不上」才拦
+    if !t.upgrade_key.trim().is_empty() && !inventory.key_id.is_empty() && !inventory.key_id.eq_ignore_ascii_case(&key_id_of(&t.upgrade_key)) {
         blocked.push(format!("升级密钥对不上（这台是 {}）", inventory.key_id));
     }
     if !inventory.managed {
@@ -605,16 +601,9 @@ fn transfer_manifest(
     };
     let session = created.session.clone();
 
-    // 2. 交清单（要签名）
+    // 2. 交清单（有密钥就签名；没密钥且这台不要求时直接交）
     let body = proto::encode(manifest);
-    let use_ = format!("{}:{session}", proto::SIGN_USE_MANIFEST);
-    let nonce = nonce_of(t)?;
-    let sig = sign(&t.upgrade_key, &use_, &nonce, &sha256_hex(body.as_bytes()))?;
-    let headers = [
-        (proto::header::KEY_ID, key_id_of(&t.upgrade_key)),
-        (proto::header::NONCE, nonce),
-        (proto::header::SIGNATURE, sig),
-    ];
+    let headers = sign_headers(t, &format!("{}:{session}", proto::SIGN_USE_MANIFEST), &body)?;
     let st_after: proto::UpgradeSession = match call(t, "PUT", &format!("/v1/upgrade/sessions/{session}/manifest"), Some(&body), &headers, PREVIEW_TIMEOUT) {
         Reply::Ok(b) => proto::decode(&b)?,
         other => {
@@ -771,6 +760,20 @@ fn nonce_of(t: &Target) -> Result<String, String> {
     }
 }
 
+/// 三个签名头：填了密钥就领随机数、签名；没填就返回空（代理在免密钥时本来就不验）。
+fn sign_headers(t: &Target, use_: &str, body: &str) -> Result<Vec<(&'static str, String)>, String> {
+    if t.upgrade_key.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let nonce = nonce_of(t)?;
+    let sig = sign(&t.upgrade_key, use_, &nonce, &sha256_hex(body.as_bytes()))?;
+    Ok(vec![
+        (proto::header::KEY_ID, key_id_of(&t.upgrade_key)),
+        (proto::header::NONCE, nonce),
+        (proto::header::SIGNATURE, sig),
+    ])
+}
+
 /// 定位一份内容在磁盘上的路径（不一次全读进内存）。
 fn resolve_content_path(src: Option<&Source>, agent: Option<&proto::UpgradeAgentExe>, sha: &str) -> Result<PathBuf, String> {
     if let Some(s) = src {
@@ -810,13 +813,7 @@ pub struct Applied {
 
 fn submit_signed_job(t: &Target, req: &proto::JobRequest) -> Result<proto::JobAccepted, String> {
     let body = proto::encode(req);
-    let nonce = nonce_of(t)?;
-    let sig = sign(&t.upgrade_key, proto::SIGN_USE_JOB, &nonce, &sha256_hex(body.as_bytes()))?;
-    let headers = [
-        (proto::header::KEY_ID, key_id_of(&t.upgrade_key)),
-        (proto::header::NONCE, nonce),
-        (proto::header::SIGNATURE, sig),
-    ];
+    let headers = sign_headers(t, proto::SIGN_USE_JOB, &body)?;
     match call(t, "POST", "/v1/jobs", Some(&body), &headers, SHORT_TIMEOUT) {
         Reply::Ok(b) => proto::decode(&b),
         other => Err(other.text()),
@@ -1514,7 +1511,8 @@ impl AutoWatchState {
         }
         let mut out = Vec::new();
         for t in candidates {
-            if t.upgrade_key.trim().is_empty() || t.token.trim().is_empty() {
+            // 免密钥是缺省：只看令牌；要密钥的服务器会在预览里被拦下
+            if t.token.trim().is_empty() {
                 continue;
             }
             if self.remembered.contains_key(&(t.name.clone(), pkg_sha.to_string())) {

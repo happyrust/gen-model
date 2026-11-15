@@ -83,7 +83,8 @@ Check '前置检查：mock 代理可达且带令牌正常' ($info.s -eq 200 -and
 
 $inv = Call GET '/v1/upgrade/inventory'
 $invJ = try { $inv.c | ConvertFrom-Json } catch { $null }
-Check '前置检查：升级密钥处于关闭状态（enabled=false）' ($inv.s -eq 200 -and $null -ne $invJ -and (-not [bool]$invJ.enabled)) "HTTP $($inv.s), enabled=$($invJ.enabled)（若为 true 请先执行不带 -UpgradeKey 的 mock-root.ps1）"
+Check '前置检查：没有升级密钥（key_id 为空）' ($inv.s -eq 200 -and $null -ne $invJ -and -not [string]$invJ.key_id) "HTTP $($inv.s), key_id=$($invJ.key_id)（若不为空请先执行不带 -UpgradeKey 的 mock-root.ps1）"
+Check '前置检查：enabled 与 managed 一致（免密钥是缺省）' ($null -ne $invJ -and [bool]$invJ.enabled -eq [bool]$invJ.managed) "enabled=$($invJ.enabled), managed=$($invJ.managed)"
 
 $st = Call GET '/v1/status?summary=1'
 $stMap = GetSvcStateMap
@@ -134,7 +135,7 @@ Check '不带 Origin 不给 CORS 头' (-not $r.h.ContainsKey('Access-Control-All
 
 $r = Call POST '/v1/services/upgrade' '{}'
 $e = try { ($r.c | ConvertFrom-Json).error } catch { '' }
-Check '没开升级时老的推程序接口 403' ($r.s -eq 403 -and $e -eq 'upgrade_disabled') "HTTP $($r.s) $e"
+Check '免密钥时老的推程序接口不再被 upgrade_disabled 挡' ($e -ne 'upgrade_disabled') "HTTP $($r.s) $e（免密钥是缺省；要恢复必须签名，在服务器 agent.toml 写 [upgrade] require_key = true）"
 
 $r = Call GET '/v1/services/versions'
 Check '版本对比（只读）照常' ($r.s -eq 200) "HTTP $($r.s)"

@@ -6,9 +6,10 @@
 #   nothing-to-do A 已是 v2、B 还是 v1：A 返回 nothing_to_do 不报错也不中断后续 B，B 成功升到 v2，CLI 退出码 0
 #   rollback      先将 A 从 v1 升到 v2，再带签名下发 rollback 恢复 v1（can_rollback 变 false），随后二次回滚必被拒绝 409 nothing_to_rollback
 #   upgrade-key   验证 deploy-dash.exe --agent upgrade-key 的生成 / 重复拒绝 / --id / --rotate / --disable / 互斥开关
-#   suite         依次运行以上 5 个场景（任一场景失败则脚本整体以退出码 1 退出）
+#   no-key        免密钥（缺省）：不生成 upgrade.key，两台都从 v1 升到 v2；再推同版本断言 nothing_to_do 且没动文件
+#   suite         依次运行以上 6 个场景（任一场景失败则脚本整体以退出码 1 退出）
 #
-# 用法：pwsh tests\upgrade-e2e.ps1 [-Scene all|fail-first|nothing-to-do|rollback|upgrade-key|suite]
+# 用法：pwsh tests\upgrade-e2e.ps1 [-Scene all|fail-first|nothing-to-do|rollback|upgrade-key|no-key|suite]
 # 端口缺省 18681–18682。
 param(
     # tools/deploy-dash 目录；沙盒建在 <Root>\target\test-run\up-e2e（target 不进库）
@@ -17,7 +18,7 @@ param(
     [string]$ExeDir = '',
     [int]$PortA = 18681,
     [int]$PortB = 18682,
-    [ValidateSet('all', 'fail-first', 'nothing-to-do', 'rollback', 'upgrade-key', 'suite')]
+    [ValidateSet('all', 'fail-first', 'nothing-to-do', 'rollback', 'upgrade-key', 'no-key', 'suite')]
     [string]$Scene = 'all'
 )
 $ErrorActionPreference = 'Stop'
@@ -126,7 +127,11 @@ function Write-ServersToml([string]$storeDir, [array]$Targets) {
         $lines.Add('address = "127.0.0.1"')
         $lines.Add('port = ' + $t.Port)
         $lines.Add('token = "' + (& $prot $t.Token $tokEnt) + '"')
-        $lines.Add('upgrade_key = "' + (& $prot $t.Key $keyEnt) + '"')
+        if ($t.Key) {
+            $lines.Add('upgrade_key = "' + (& $prot $t.Key $keyEnt) + '"')
+        } else {
+            $lines.Add('upgrade_key = ""')
+        }
         $lines.Add('note = "e2e"')
         $lines.Add('order = ' + $order)
         $order++
@@ -267,14 +272,22 @@ function Run-Scene([string]$sceneName, [string]$work) {
     Say "  A pid=$($pa.Id)$(if ($pb) { "  B pid=$($pb.Id)" })"
 
     try {
-        $keyA = (& $agentExe upgrade-key --root $rootA 2>&1 | Select-String -Pattern '^[0-9a-f]{64}$').ToString().Trim()
-        if ($keyA.Length -ne 64) { throw "A 密钥没生成：$($keyA.Length)" }
+        # no-key 场景：不生成升级密钥（免密钥是缺省）
+        $noKey = ($sceneName -eq 'no-key')
+        $keyA = ''
+        if (-not $noKey) {
+            $keyA = (& $agentExe upgrade-key --root $rootA 2>&1 | Select-String -Pattern '^[0-9a-f]{64}$').ToString().Trim()
+            if ($keyA.Length -ne 64) { throw "A 密钥没生成：$($keyA.Length)" }
+        }
         $tokA = (& $agentExe show-token --root $rootA).Trim()
         $targets = @(@{ Name = '甲'; Port = $PortA; Token = $tokA; Key = $keyA })
 
         if ($needB) {
-            $keyB = (& $agentExe upgrade-key --root $rootB 2>&1 | Select-String -Pattern '^[0-9a-f]{64}$').ToString().Trim()
-            if ($keyB.Length -ne 64) { throw "B 密钥没生成：$($keyB.Length)" }
+            $keyB = ''
+            if (-not $noKey) {
+                $keyB = (& $agentExe upgrade-key --root $rootB 2>&1 | Select-String -Pattern '^[0-9a-f]{64}$').ToString().Trim()
+                if ($keyB.Length -ne 64) { throw "B 密钥没生成：$($keyB.Length)" }
+            }
             $tokB = (& $agentExe show-token --root $rootB).Trim()
             $targets += @{ Name = '乙'; Port = $PortB; Token = $tokB; Key = $keyB }
         }
@@ -282,7 +295,58 @@ function Run-Scene([string]$sceneName, [string]$work) {
         $store = Join-Path $work 'store'
         Write-ServersToml $store $targets
 
-        if ($sceneName -eq 'rollback') {
+        if ($noKey) {
+            # 免密钥：inventory 的 enabled 应等于 managed，key_id 为空
+            $inv0 = Invoke-AgentApi $PortA $tokA 'GET' '/v1/upgrade/inventory'
+            Say "  A inventory: enabled=$($inv0.Json.enabled) managed=$($inv0.Json.managed) key_id='$($inv0.Json.key_id)'"
+            if ([string]$inv0.Json.key_id) { $bad.Add("no-key 场景不该有密钥指纹，实得 '$($inv0.Json.key_id)'") }
+            if ([bool]$inv0.Json.enabled -ne [bool]$inv0.Json.managed) { $bad.Add("enabled 应等于 managed（enabled=$($inv0.Json.enabled) managed=$($inv0.Json.managed)）") }
+
+            Say "== 免密钥跑 upgrade --all --yes --json =="
+            $r1 = Invoke-Cli $panelExe @('upgrade', '--source', $src.Dir, '--all', '--yes', '--json', '--no-agent', '--store', $store, '--wait-idle', '5') $work 'cli-nokey'
+            Say "  第一次退出码=$($r1.Code)"
+            if ($r1.Stderr.Trim()) { Say "  stderr：$($r1.Stderr.Trim())" }
+            if ($r1.Code -ne 0) { $bad.Add("免密钥升级期望退出码 0，实得 $($r1.Code)：$($r1.Stdout)") }
+            $aNow = [IO.File]::ReadAllText((Join-Path $rootA 'bin\aios-database.exe'))
+            $bNow = [IO.File]::ReadAllText((Join-Path $rootB 'bin\aios-database.exe'))
+            if ($aNow -ne 'new-backend-v2') { $bad.Add("免密钥：A 应换成 new-backend-v2，实得「$aNow」") }
+            if ($bNow -ne 'new-backend-v2') { $bad.Add("免密钥：B 应换成 new-backend-v2，实得「$bNow」") }
+            $aHist = Join-Path $rootA 'run\gui\upgrade\history.jsonl'
+            $bHist = Join-Path $rootB 'run\gui\upgrade\history.jsonl'
+            if (-not (Test-Path $aHist) -or -not (Test-Path $bHist)) { $bad.Add('免密钥：两台都该有升级历史') }
+            $histLinesBefore = if (Test-Path $aHist) { @(Get-Content $aHist -Encoding utf8 | Where-Object { $_.Trim() }).Count } else { 0 }
+            $appliedBefore = @(Get-ChildItem (Join-Path $rootA 'run\gui\upgrade\applied') -Directory -ErrorAction SilentlyContinue).Count
+            Say "  A 第一次之后：历史 $histLinesBefore 行，应用目录 $appliedBefore 个"
+
+            # 再推一次同版本：应回 nothing_to_do，且服务没停、文件没动
+            Say "== 再推同版本（应 nothing_to_do） =="
+            $r2 = Invoke-Cli $panelExe @('upgrade', '--source', $src.Dir, '--all', '--yes', '--json', '--no-agent', '--store', $store, '--wait-idle', '5') $work 'cli-nokey-again'
+            Say "  第二次退出码=$($r2.Code)"
+            if ($r2.Stderr.Trim()) { Say "  stderr：$($r2.Stderr.Trim())" }
+            if ($r2.Code -ne 0) { $bad.Add("再推同版本期望退出码 0，实得 $($r2.Code)：$($r2.Stdout)") }
+            $jsonLine2 = ($r2.Stdout -split "`r?`n" | Select-String -Pattern '^\{' | Select-Object -First 1)
+            $parsed2 = if ($jsonLine2) { $jsonLine2.ToString() | ConvertFrom-Json } else { $null }
+            if ($parsed2) {
+                foreach ($s in $parsed2.servers) { Say "    $($s.name): skipped=$($s.skipped) reportOutcome=$($s.report.outcome)" }
+                $wrong = @($parsed2.servers | Where-Object { -not $_.skipped -and $_.report.outcome -ne 'nothing_to_do' })
+                if ($wrong.Count -gt 0) { $bad.Add("同版本再推应全是 nothing_to_do，实得：$(($wrong | ForEach-Object { "$($_.name)=$($_.report.outcome)" }) -join '、')") }
+            } else {
+                $bad.Add("再推同版本 CLI 没输出 JSON：$($r2.Stdout)")
+            }
+            if ([IO.File]::ReadAllText((Join-Path $rootA 'bin\aios-database.exe')) -ne 'new-backend-v2') { $bad.Add('再推同版本后 A 的文件不该变') }
+            # `nothing_to_do` 不写历史、不建应用目录：行数应与第一次之后相同
+            if (Test-Path $aHist) {
+                $linesA = @(Get-Content $aHist -Encoding utf8 | Where-Object { $_.Trim() })
+                Say "  A 历史行数：$($linesA.Count)"
+                if ($linesA.Count -ne $histLinesBefore) {
+                    $bad.Add("nothing_to_do 不该写历史：第一次之后 $histLinesBefore 行，现在 $($linesA.Count) 行")
+                }
+                $aApplied = @(Get-ChildItem (Join-Path $rootA 'run\gui\upgrade\applied') -Directory -ErrorAction SilentlyContinue)
+                if ($aApplied.Count -ne $appliedBefore) { $bad.Add("nothing_to_do 不该建应用目录：之前 $appliedBefore 个，现在 $($aApplied.Count) 个") }
+            } else {
+                $bad.Add('A 缺升级历史')
+            }
+        } elseif ($sceneName -eq 'rollback') {
             # 第一步：先升甲到 v2
             $rUp = Invoke-Cli $panelExe @('upgrade', '--source', $src.Dir, '--servers', '甲', '--yes', '--json', '--no-agent', '--store', $store, '--wait-idle', '5') $work 'cli-rb-up'
             Say "  先升甲 exit=$($rUp.Code)"
@@ -412,7 +476,7 @@ function Run-Scene([string]$sceneName, [string]$work) {
 }
 
 $workRoot = Join-Path $Root 'target\test-run\up-e2e'
-$scenesToRun = if ($Scene -eq 'suite') { @('all', 'fail-first', 'nothing-to-do', 'rollback', 'upgrade-key') } else { @($Scene) }
+$scenesToRun = if ($Scene -eq 'suite') { @('all', 'fail-first', 'nothing-to-do', 'rollback', 'upgrade-key', 'no-key') } else { @($Scene) }
 $allPassed = $true
 $failedScenes = @()
 
