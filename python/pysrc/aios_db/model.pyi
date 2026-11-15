@@ -1,12 +1,21 @@
 from typing import Any
 
 def ensure(refno: str, force: bool = False) -> dict[str, Any]:
-    """按需生成单个构件的模型（向后兼容入口；容器请用 generate；幂等，force 才重生成）。"""
+    """按需生成单个构件的模型（向后兼容入口；幂等，force 才重生成）。
+
+    等价 generate([refno], force)["results"][0]，与 HTTP /model/ensure（/model/generate 的别名）同一条路：
+    e3d-io 骨架解根、按 model_read_route 分派；容器节点与分组按整片范围生成，force=True 先删后生成。
+    失败时抛 RuntimeError。"""
 
 def generate(refnos: list[str], force: bool = False) -> dict[str, Any]:
     """范围按需生成模型（与 HTTP POST /api/v1/model/generate 同源；支持容器节点及分组，force=True 先删后生成）。
 
-    传入多个 refno 时，顶层计数、generation_roots 与 failed_roots 按生成根去重聚合。"""
+    传入多个 refno 时，顶层计数、generation_roots 与 failed_roots 按生成根去重聚合。
+    某个 refno 的范围报错不中止其余范围：requested_refnos 按请求顺序列出全部 refno，
+    results 与顶层计数只含跑完的范围，失败的记进 failed_scopes
+    （[{requested_refno, error, retryable}]，个数见 failed_scope_count）。force=True 时失败的范围
+    可能已被先删掉，retryable 为 True 的按 failed_scopes 以 force=False 重发即可补齐。
+    全部失败才抛 RuntimeError（只传一个 refno 时抛的就是它自己的错误）。"""
 
 def gen(refnos: list[str]) -> None:
     """对指定 refno 集重建深层网格数据。"""
@@ -24,7 +33,10 @@ def ensure_dbnum(
 
     返回统一包含 {task_id, dbnum, expected_roots, state, route, model_source,
     model_source_reason, durable}（state 恒为 TaskState；database 分支另附 admission_state）。
-    database + wait=True 时，若 data_incremental=false 导致队列未被消费将直接报错。"""
+    timeout_secs 只约束 memory 路由的等待。database + wait=True 在当前线程排空共享队列直到重建任务
+    结束，耗时随整库规模、不受 timeout_secs 约束；队列里有运行中的任务或别的 dbnum 的排队任务时直接报错
+    （先 incr.queue_status() 查看、incr.execute_manual() 消化），同库已排队的数据窗口会并进这次重建
+    （admission_state="merged"）；若 data_incremental=false 导致队列未被消费也将直接报错。"""
 
 def dbnum_roots(
     dbnum: int,

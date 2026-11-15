@@ -98,10 +98,10 @@ aios_db.model.query_history(snap["snapshot_key"], "attributes", {"refno": "24384
 # ── 执行层：mutating（先停服务）──────────────────────────────────
 aios_db.full_init(cwd=str(repo))               # 拿单实例锁 + 写者锁 + run_cli 前置段（含常驻房间模型与空间树，可能重算房间边、写库）
 aios_db.incr.apply_file(f)                     # 增量窗口（默认水位+1..=最新）
-aios_db.model.ensure("24381_100677", force=True)   # 单根生成（向后兼容入口）
-aios_db.model.generate(["24381/100677"], force=True)  # 范围生成（同 POST /model/generate，支持容器/分组，多根按根去重）
+aios_db.model.ensure("24381_100677", force=True)   # 单个 refno 生成（向后兼容入口，等价 generate([refno])["results"][0]）
+aios_db.model.generate(["24381/100677"], force=True)  # 范围生成（同 POST /model/generate，支持容器/分组，多根按根去重；单个范围失败记进 failed_scopes）
 aios_db.model.gen_dbnum(7997)                  # 整库生成并等待落盘（wait_until_model_rows_are_durable）
-aios_db.model.ensure_dbnum(7997, force=False)  # memory-routed 整库生成；database-routed 需 force=True 重建
+aios_db.model.ensure_dbnum(7997, force=False)  # memory-routed 整库生成；database-routed 需 force=True 重建（排空共享队列，不受 timeout_secs 约束）
 aios_db.model.apply_window(7997, 100, 102)     # 增量窗口模型生成（E3dModelService::apply_window）
 aios_db.model.backfill_lod1([7997])            # 补全 LOD1 粗网格（写 meshes_dir()/lod1-v1/，不检查 AIOS_MESH_LOD1 开关）
 aios_db.model.wait_durable(7997)               # 等待模型行落盘（非持久介质下补刷 persist_dbnum）
@@ -198,6 +198,13 @@ conftest 用 `tests/DbOption-roomtest`（v_port=8071 的一次性内存实例）
 ## 已知代价与坑
 
 - 长任务（整库生成等）期间 Ctrl+C 不能立刻中断 Rust 侧，只能等当前调用返回。
+- `model.ensure` 与 `model.generate([refno])` 走同一条路（e3d-io 骨架解根 + `model_read_route`）：
+  容器节点会生成整片范围，`force=True` 先删整片范围（含网格）再生成。
+- `model.generate` 传多个 refno 时，单个范围报错不中止其余范围，要看 `failed_scope_count` / `failed_scopes`；
+  `force=True` 下失败的范围可能已被先删掉，`retryable` 为真的用 `force=False` 重发补齐。
+- `model.ensure_dbnum` 的 database 路由（`force=True, wait=True`）在当前线程排空整个共享队列，
+  `timeout_secs` 不约束它；队列里有运行中的任务或别的 dbnum 的排队任务时直接报错，先
+  `incr.queue_status()` 查看、`incr.execute_manual()` 消化。
 - 零售组合（`apply_file` / `model.gen*`）收工前只需 `spatial.persist()` 把内存树写盘；
   `incr.drain_data` / `incr.drain_side_effects` / `room.drain|enqueue` / `spatial.status|reconcile`
   与 `db.pending_model_units|window_blocks|root_attempts` 随第二条异步账退役（ADR-072 D5）。

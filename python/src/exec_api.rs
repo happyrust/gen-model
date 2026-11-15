@@ -802,20 +802,25 @@ pub fn queue_pause(py: Python<'_>) -> PyResult<bool> {
 
 // ── model ───────────────────────────────────────────────────────────────────
 
-/// 按需生成单个构件的模型（向后兼容入口，等价单元素 `ensure_model_generated`；容器请用 `model.generate`）。
+/// 按需生成单个构件的模型（向后兼容入口）：等价 `model.generate([refno], force)` 的 `results[0]`，
+/// 与 HTTP `/model/ensure`（`/model/generate` 的别名）同一条路——e3d-io 骨架解根、按
+/// `model_read_route` 分派；容器节点与 GPWL/GPSET 分组按整片范围生成，`force=True` 先删后生成。
 #[pyfunction]
 #[pyo3(signature = (refno, force=false))]
 pub fn ensure(py: Python<'_>, refno: String, force: bool) -> PyResult<Py<PyAny>> {
     ensure_full()?;
-    let result = py
+    let payload = py
         .detach(|| {
             runtime().block_on(async {
                 let mgr = crate::db_api::manager().await?;
-                mgr.ensure_model_generated(parse_refno(&refno), force).await
+                let tree = crate::db_api::direct_tree().await?;
+                let scope =
+                    execute_single_scope(mgr, &tree, &refno, force, &HashSet::new()).await?;
+                anyhow::Ok(scope.payload)
             })
         })
         .map_err(anyhow_to_py)?;
-    pythonized(py, &result)
+    pythonized(py, &payload)
 }
 
 #[derive(Debug, Clone)]
@@ -1439,12 +1444,45 @@ async fn execute_single_scope(
     })
 }
 
+fn requested_refno_text(raw: &str) -> String {
+    parse_refno_enum(raw).map_or_else(|_| raw.to_owned(), |refno| refno.to_pdms_str())
+}
+
+fn failed_scope_json(raw: &str, error: &anyhow::Error) -> Value {
+    json!({
+        "requested_refno": requested_refno_text(raw),
+        "error": format!("{error:#}"),
+        "retryable": root_failure_is_retryable(error),
+    })
+}
+
+fn all_scopes_failed(failures: Vec<(String, anyhow::Error)>) -> anyhow::Error {
+    let total = failures.len();
+    let mut failures = failures.into_iter();
+    let Some((first_raw, first_error)) = failures.next() else {
+        return anyhow::anyhow!("refnos 不能为空");
+    };
+    if total == 1 {
+        return first_error;
+    }
+    let others = failures
+        .map(|(raw, error)| format!("{}（{error:#}）", requested_refno_text(&raw)))
+        .collect::<Vec<_>>()
+        .join("；");
+    first_error.context(format!(
+        "generate 的 {total} 个 refno 全部失败（其余：{others}）；{} 的错误",
+        requested_refno_text(&first_raw)
+    ))
+}
+
 /// 范围按需生成模型（与 HTTP `POST /api/v1/model/generate` 同源）。
 ///
 /// 通过 `DirectTreeService` 从 e3d-io 骨架解根，按 `model_read_route` 分派到
 /// `scope_memory_only` 或权威库路径，再调用 `ensure_model_scope_generated_from_roots`
 /// （`force=True` 先删后生成；支持容器节点及 GPWL/GPSET 分组）。
 /// 传入多个 refno 时，顶层计数、`generation_roots` 与 `failed_roots` 按生成根去重聚合。
+/// 某个 refno 的范围报错不中止其余范围：它记进 `failed_scopes`，`results` 与顶层计数只含跑完的范围；
+/// 全部失败才抛异常（只传一个 refno 时抛的就是它自己的错误）。
 #[pyfunction]
 #[pyo3(signature = (refnos, force=false))]
 pub fn generate(py: Python<'_>, refnos: Vec<String>, force: bool) -> PyResult<Py<PyAny>> {
@@ -1456,11 +1494,20 @@ pub fn generate(py: Python<'_>, refnos: Vec<String>, force: bool) -> PyResult<Py
                 let mgr = crate::db_api::manager().await?;
                 let tree = crate::db_api::direct_tree().await?;
                 let mut executed = Vec::with_capacity(refnos.len());
+                let mut requested_refnos = Vec::with_capacity(refnos.len());
+                let mut failures = Vec::new();
                 let mut settled_roots: HashSet<String> = HashSet::new();
 
                 for raw in &refnos {
                     let scope =
-                        execute_single_scope(mgr, &tree, raw, force, &settled_roots).await?;
+                        match execute_single_scope(mgr, &tree, raw, force, &settled_roots).await {
+                            Ok(scope) => scope,
+                            Err(error) => {
+                                requested_refnos.push(requested_refno_text(raw));
+                                failures.push((raw.clone(), error));
+                                continue;
+                            }
+                        };
                     for (root, outcome) in &scope.root_outcomes {
                         if matches!(
                             outcome,
@@ -1471,11 +1518,6 @@ pub fn generate(py: Python<'_>, refnos: Vec<String>, force: bool) -> PyResult<Py
                             settled_roots.remove(root);
                         }
                     }
-                    executed.push(scope);
-                }
-
-                let mut requested_refnos = Vec::with_capacity(executed.len());
-                for (raw, scope) in refnos.iter().zip(&executed) {
                     requested_refnos.push(
                         scope
                             .payload
@@ -1484,7 +1526,15 @@ pub fn generate(py: Python<'_>, refnos: Vec<String>, force: bool) -> PyResult<Py
                             .unwrap_or(raw.as_str())
                             .to_string(),
                     );
+                    executed.push(scope);
                 }
+                if executed.is_empty() {
+                    return Err(all_scopes_failed(failures));
+                }
+                let failed_scopes: Vec<Value> = failures
+                    .iter()
+                    .map(|(raw, error)| failed_scope_json(raw, error))
+                    .collect();
 
                 let outcome_refs: Vec<(&[String], &[(String, AggRootOutcome)])> = executed
                     .iter()
@@ -1540,6 +1590,8 @@ pub fn generate(py: Python<'_>, refnos: Vec<String>, force: bool) -> PyResult<Py
                     "generated_root_count": generated_root_count,
                     "failed_root_count": failed_roots.len(),
                     "failed_roots": failed_roots,
+                    "failed_scope_count": failed_scopes.len(),
+                    "failed_scopes": failed_scopes,
                     "results": results,
                 }))
             })
@@ -1613,7 +1665,29 @@ pub fn gen_dbnum(py: Python<'_>, dbnum: u32, timeout_secs: u64) -> PyResult<()> 
     .map_err(anyhow_to_py)
 }
 
+/// 持久全库重建的 `wait=True` 靠 `drain_queue_until_empty` 等结果，它派发队列里所有能跑的行：
+/// 别的 dbnum 的排队行会被顺带执行；运行中的行说明另有一路排空在进行，两路各算各的独占位。
+/// `held` 行不会被派发，同库排队行由调度器并进这次重建任务（`admission_state = "merged"`）。
+fn rows_drained_beyond_rebuild(
+    rows: &[aios_database::data_interface::batch_scheduler::QueueRow],
+    dbnum: u32,
+) -> Vec<String> {
+    rows.iter()
+        .filter(|row| row.state == "running" || (row.state == "queued" && row.dbnum != dbnum))
+        .map(|row| {
+            format!(
+                "task_id={} dbnum={} intent={} state={}",
+                row.task_id, row.dbnum, row.intent, row.state
+            )
+        })
+        .collect()
+}
+
 /// 按 `model_read_route` 触发整库即时生成（memory 路由）或持久全库重建（database 路由 + `force=True`）。
+///
+/// `timeout_secs` 只约束 memory 路由的等待。database 路由 `wait=True` 在当前线程排空共享队列直到
+/// 重建任务结束，耗时随整库规模、不受 `timeout_secs` 约束；队列里有运行中的任务或别的 dbnum 的
+/// 排队任务时直接拒绝，不顺带执行它们。
 #[pyfunction]
 #[pyo3(signature = (dbnum, force=false, wait=true, timeout_secs=600))]
 pub fn ensure_dbnum(
@@ -1649,6 +1723,15 @@ pub fn ensure_dbnum(
                         anyhow::bail!(
                             "队列处于持久化暂停状态，先调用 aios_db.incr.queue_resume() 解除（或传 wait=False 仅入队）"
                         );
+                    }
+                    if wait {
+                        let blockers = rows_drained_beyond_rebuild(&scheduler.snapshot(), dbnum);
+                        if !blockers.is_empty() {
+                            anyhow::bail!(
+                                "dbnum={dbnum} 整库重建的 wait=True 要当场排空整个共享队列，而队列里还有别的任务：{}；等待会顺带执行它们。先用 aios_db.incr.queue_status() 查看，确需执行就先调 aios_db.incr.execute_manual() 消化完再重试，或传 wait=False 只入队",
+                                blockers.join("；")
+                            );
+                        }
                     }
                     let receipt = model_rebuild::start(&mgr, dbnum).await?;
                     if !wait {
@@ -3481,11 +3564,12 @@ pub fn register(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AggRootOutcome, MAX_MODEL_RECORDS_ROOTS, aggregate_root_outcomes,
-        classify_scope_root_outcomes, clean_refno_text, conflict_reason, insert_mesh_purge_fields,
-        model_outcome_json, normalize_endpoint, page_records_across_roots, parse_refno_enum,
-        root_failure_is_retryable,
+        AggRootOutcome, MAX_MODEL_RECORDS_ROOTS, aggregate_root_outcomes, all_scopes_failed,
+        classify_scope_root_outcomes, clean_refno_text, conflict_reason, failed_scope_json,
+        insert_mesh_purge_fields, model_outcome_json, normalize_endpoint, page_records_across_roots,
+        parse_refno_enum, root_failure_is_retryable, rows_drained_beyond_rebuild,
     };
+    use aios_database::data_interface::batch_scheduler::QueueRow;
     use aios_database::data_interface::direct_store::DirectStoreError;
     use aios_database::data_interface::initialization_phase::{
         InitializationCoordinator, InitializationNotReady,
@@ -3784,6 +3868,124 @@ mod tests {
             assert!(root_failure_is_retryable(err), "should be retryable: {err:#}");
         }
         assert!(!root_failure_is_retryable(&anyhow::anyhow!("几何坏了")));
+    }
+
+    fn item_body(body: &str) -> &str {
+        body.split_once("\n}").map_or(body, |(head, _)| head)
+    }
+
+    #[test]
+    fn ensure_is_a_single_scope_generate() {
+        let source = include_str!("exec_api.rs");
+        let ensure = item_body(py_function_body(source, "pub fn ensure("));
+        assert!(ensure.contains("execute_single_scope("), "{ensure}");
+        assert!(
+            !ensure.contains("ensure_model_generated"),
+            "model.ensure 不能回到 Surreal 属主链解根：那条链可能选出更粗的根，并绕过 model_read_route 与房间参照门"
+        );
+    }
+
+    #[test]
+    fn generate_keeps_finished_scopes_when_one_fails() {
+        let source = include_str!("exec_api.rs");
+        let generate = item_body(py_function_body(source, "pub fn generate("));
+        assert!(!generate.contains("&settled_roots).await?"), "{generate}");
+        for required in [
+            "all_scopes_failed(",
+            "\"failed_scopes\"",
+            "\"failed_scope_count\"",
+        ] {
+            assert!(generate.contains(required), "generate 缺 {required}");
+        }
+    }
+
+    #[test]
+    fn single_failed_scope_surfaces_its_own_error() {
+        let error = all_scopes_failed(vec![(
+            "24381_1".into(),
+            anyhow::Error::new(ModelGenerationInProgress {
+                root_refno: "24381/1".into(),
+            }),
+        )]);
+        assert!(error.downcast_ref::<ModelGenerationInProgress>().is_some());
+        assert_eq!(
+            error.chain().count(),
+            1,
+            "单个 refno 失败不应再包一层上下文: {error:#}"
+        );
+    }
+
+    #[test]
+    fn all_failed_scopes_are_named() {
+        let error = all_scopes_failed(vec![
+            ("24381_1".into(), anyhow::anyhow!("几何坏了")),
+            (
+                "pe:24381_2".into(),
+                anyhow::Error::new(ModelGenerationInProgress {
+                    root_refno: "24381/2".into(),
+                }),
+            ),
+        ]);
+        let text = format!("{error:#}");
+        assert!(text.contains("2 个 refno 全部失败"), "{text}");
+        assert!(
+            text.contains("24381/1") && text.contains("几何坏了"),
+            "{text}"
+        );
+        assert!(text.contains("24381/2"), "{text}");
+    }
+
+    #[test]
+    fn failed_scope_entries_carry_retryability() {
+        let busy = failed_scope_json(
+            "pe:24381_2",
+            &anyhow::Error::new(ModelGenerationInProgress {
+                root_refno: "24381/2".into(),
+            }),
+        );
+        assert_eq!(busy["requested_refno"], "24381/2");
+        assert_eq!(busy["retryable"], true);
+        let broken = failed_scope_json("not-a-refno", &anyhow::anyhow!("几何坏了"));
+        assert_eq!(broken["requested_refno"], "not-a-refno");
+        assert_eq!(broken["retryable"], false);
+        assert_eq!(broken["error"], "几何坏了");
+    }
+
+    #[test]
+    fn database_rebuild_wait_refuses_rows_the_drain_would_also_run() {
+        let row = |dbnum: u32, state: &'static str| QueueRow {
+            task_id: format!("task-{dbnum}-{state}"),
+            dbnum,
+            db_type: "DESI".into(),
+            phase: "design",
+            epoch_id: 1,
+            blocked_by_phase: None,
+            intent: "apply_window",
+            reinit_trigger: None,
+            model_start_sesno: None,
+            state,
+            start_sesno: 1,
+            end_sesno: 2,
+        };
+        let quiet = rows_drained_beyond_rebuild(&[row(7997, "queued"), row(8000, "held")], 7997);
+        assert!(quiet.is_empty(), "{quiet:?}");
+        let blockers = rows_drained_beyond_rebuild(
+            &[row(7997, "running"), row(8000, "queued"), row(8001, "held")],
+            7997,
+        );
+        assert_eq!(blockers.len(), 2, "{blockers:?}");
+        assert!(blockers[0].contains("dbnum=7997") && blockers[0].contains("state=running"));
+        assert!(blockers[1].contains("dbnum=8000") && blockers[1].contains("state=queued"));
+
+        let source = include_str!("exec_api.rs");
+        let body = py_function_body(source, "pub fn ensure_dbnum(");
+        let guard = body
+            .find("rows_drained_beyond_rebuild(")
+            .expect("ensure_dbnum 缺队列检查");
+        let start = body
+            .find("model_rebuild::start(")
+            .expect("ensure_dbnum 缺 model_rebuild::start");
+        assert!(guard < start, "队列检查必须在入队之前");
     }
 
     #[test]
