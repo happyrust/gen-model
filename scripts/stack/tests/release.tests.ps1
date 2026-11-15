@@ -50,6 +50,9 @@ function New-FakeRelease([string]$Template = $script:RelTemplate, [bool]$Templat
     Write-TestFile (Join-Path $src 'web\config.json') '{"from":"dev machine"}'
     Write-TestFile (Join-Path $src 'web\config.example.json') '{"example":true}'
     Write-TestFile (Join-Path $src 'web\assets\config\project.json') '{"local":true}'
+    Write-TestFile (Join-Path $src 'web\pkg\rs-plant.js') 'export default function init() {}'
+    Write-TestFile (Join-Path $src 'web\pkg\rs-plant_bg.wasm') 'fake wasm'
+    Write-TestFile (Join-Path $src 'web\virtual-hole\worker.js') 'self.onmessage = null;'
     Write-TestFile (Join-Path $src 'www\index.html') '<html>plant3d-web</html>'
     Write-TestFile (Join-Path $src 'www\assets\index-1.js') 'var a = "FAKE-LIVE-URL"; var b = "FAKE-LIVE-URL";'
     Write-TestFile (Join-Path $src 'www\keep.html') 'keep'
@@ -206,6 +209,31 @@ Test '排除规则：前端的演示页、plant-ui 的本地配置、rs-server �
     Assert-True ($files2 -notcontains 'rs-server/resource/metadata_archive/y.txt') '新名单里的没带'
     # plant-ui 那三样是写死的，不看名单
     Assert-True ($files2 -notcontains 'web/config.json') 'plant-ui 的 config.json 任何时候都不带'
+}
+
+Test 'rs-server 的 plant-ui 网页包：rs-server\web\ 里只有 pkg\ 和 virtual-hole\；写 rs_server_plant_ui: false 就不带；没有 wasm 包不出包' {
+    $fake = New-FakeRelease
+    $r = Invoke-Release $fake
+    Assert-Equal 0 $r.Code "退出码（$($r.Text)）"
+    $files = Get-StageFiles $r.Stage
+    foreach ($kept in 'rs-server/web/pkg/rs-plant.js', 'rs-server/web/pkg/rs-plant_bg.wasm', 'rs-server/web/virtual-hole/worker.js') {
+        Assert-True ($files -contains $kept) "$kept 带了"
+    }
+    Assert-Equal 3 @($files | Where-Object { $_ -like 'rs-server/web/*' }).Count 'rs-server\web\ 里没有别的（首页、启动配置、assets 都不带）'
+    Assert-True ($files -contains 'web/pkg/rs-plant.js') '后端那份 web\ 照旧整个带'
+    Assert-Match $r.Text 'rs-server\\web\\：3 个文件' '说了带了几个'
+
+    $fake2 = New-FakeRelease
+    $fake2.Spec['rs_server_plant_ui'] = $false
+    $r2 = Invoke-Release $fake2
+    Assert-Equal 0 $r2.Code "退出码（$($r2.Text)）"
+    Assert-Equal 0 @(Get-StageFiles $r2.Stage | Where-Object { $_ -like 'rs-server/web/*' }).Count '写了 false：不带'
+
+    $fake3 = New-FakeRelease
+    Remove-Item -LiteralPath (Join-Path $fake3.Src 'web\pkg') -Recurse -Force
+    $r3 = Invoke-Release $fake3
+    Assert-Equal 2 $r3.Code '来源里没有 wasm 包：不出包'
+    Assert-Match $r3.Text 'sources\.plant_ui_web 下面没有 pkg\\rs-plant\.js' '说了缺的是什么'
 }
 
 Test '不该进包的文件：模板之外的 DbOption*.toml、.env、密钥文件——报错，不出包' {
