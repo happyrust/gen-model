@@ -4086,7 +4086,7 @@ function Invoke-Smoke($Cfg, [int]$MaxLevel, [string]$NodeRef, [bool]$ForceNode =
         # 它提供的 plant-ui：网页包认不认启动配置里的 assets_url。不认的旧包页面打得开、树和属性都在，只有三维是空的，
         # 上面几项照过不误（rc1、rc2 就是这样带着旧包发出去的）。入口没给它网页包的（skipped）不列这一项。
         $ui = Get-RsServerPlantUiState $Cfg
-        $uiWhat = 'rs-server 的 plant-ui 网页包认 assets_url'
+        $uiWhat = 'rs-server 的网页包认 assets_url'
         if ($ui.Kind -eq 'old-bundle') {
             Add-Result 0 $uiWhat $false "网页包是旧的：启动配置里 assets_url 是「$($ui.AssetsUrl)」，$($ui.Wasm) 里却没有这个字段名。页面打得开、树和属性都在，三维模型出不来（界面上报「mesh 文件加载失败」）。把 $($ui.BundleDir) 换成新编的 plant-ui 网页包（2026-11-16 的 d2233caa6 起认这一格），再 stack down、stack up"
         } elseif ($ui.Kind -eq 'no-bundle') {
