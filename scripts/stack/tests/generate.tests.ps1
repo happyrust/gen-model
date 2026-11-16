@@ -344,6 +344,115 @@ Test 'rs-server 起好之后看 plant-ui：启动配置带 assets_url、网页�
     Assert-NotMatch ($script:GenSaid -join "`n") '注意' '不下结论，不提醒'
 }
 
+Test '冒烟第 0 层有一项「rs-server 的 plant-ui 网页包认 assets_url」：认的过；旧包、取不到包的不过（退出码 5）；旧版 rs-server、没法看的跳过；入口没给它网页包、rs-server 没起的不列' {
+    $env0 = New-GenRoot
+    $own = Join-Path $env0.Root 'rs-server\web'
+    Write-TestFile (Join-Path $own 'pkg\rs-plant.js') '// 假的'
+    Write-TestFile (Join-Path $own 'pkg\rs-plant_bg.wasm') '假的新包 model_api_url data_api_url assets_url'
+    $cfg = Get-StackConfig $env0.Config
+    Initialize-BackendFiles $cfg
+    Initialize-RsServerFiles $cfg
+    # 让冒烟只剩 rs-server 那一段：服务名单里只有它，起没起由 $script:GenRsState 说了算；进程、端口、状态文件一概不碰，请求全是假的。
+    $script:GenRsState = 'ok'
+    function Read-StackState($Cfg) { return @{} }
+    function Invoke-Adopt($Cfg, $State, [bool]$Persist, [string[]]$Names = @(), [bool]$Quiet = $false) { }
+    function Get-ServiceNames($Cfg) { return @('rs_server') }
+    function Get-ServiceState($Cfg, $State, [string]$Name) { return @{ Name = $Name; Title = 'rs-server'; State = $script:GenRsState; Reason = '没在跑'; Version = '假的'; Detail = '' } }
+    function Test-CorsAllowed([string]$Url, [string]$Origin) { return @{ Ok = $true; Allow = $Origin } }
+    $script:GenHttp = @{}
+    function Invoke-StackHttp([string]$Method, [string]$Url, [string]$BodyJson = '', [int]$TimeoutSec = 5) {
+        if ($script:GenHttp.ContainsKey($Url)) { return $script:GenHttp[$Url] }
+        return @{ Ok = $false; Status = 404; Body = ''; Bytes = 0; Error = 'HTTP 404' }
+    }
+    $base = 'http://127.0.0.1:51098'
+    $plain = '{"model_api_url":"http://127.0.0.1:51022","data_api_url":"http://127.0.0.1:51098"}'
+    $pointed = '{"model_api_url":"http://127.0.0.1:51022","data_api_url":"http://127.0.0.1:51098","assets_url":"http://127.0.0.1:51022/assets"}'
+    $database = '{"stored":1,"expected":1,"upgradeRequired":false,"databases":[]}'
+    $script:GenHttp["$base/api/metadata/database"] = @{ Ok = $true; Status = 200; Body = $database; Bytes = $database.Length; Error = '' }
+    $script:GenHttp["$base/metadata"] = @{ Ok = $true; Status = 200; Body = '<html></html>'; Bytes = 13; Error = '' }
+    $script:GenHttp["$base/pkg/rs-plant.js"] = @{ Ok = $true; Status = 200; Body = '// js'; Bytes = 5; Error = '' }
+    $script:GenHttp["$base/config.json"] = @{ Ok = $true; Status = 200; Body = $pointed; Bytes = $pointed.Length; Error = '' }
+    $item = 'rs-server 的 plant-ui 网页包认 assets_url'
+    $itemPattern = [regex]::Escape($item)
+    # 做一次第 0 层的冒烟。返回 @{ Code 退出码; Line 这一项的那一行（没列就是空串）; All 全部输出 }
+    function Invoke-GenSmoke($Cfg) {
+        $script:GenSaid.Clear()
+        $code = @(Invoke-Smoke $Cfg 0 '' $false)[-1]
+        $line = @($script:GenSaid | Where-Object { $_.Contains($item) }) -join "`n"
+        return @{ Code = $code; Line = $line; All = ($script:GenSaid -join "`n") }
+    }
+
+    # 认 assets_url 的包
+    $r = Invoke-GenSmoke $cfg
+    Assert-Equal 0 $r.Code '认的包：冒烟通过'
+    Assert-Match $r.Line "第 0 层  ✓ $itemPattern" '这一项过了'
+    Assert-Match $r.Line 'assets_url 是「http://127\.0\.0\.1:51022/assets」' '说了启动配置给的是哪里'
+    Assert-Match $r.Line ([regex]::Escape((Join-Path $cfg.RsServer.WorkDir 'web\pkg\rs-plant_bg.wasm'))) '说了看的是哪个文件'
+    Assert-Match $r.All '冒烟通过' '总的结论'
+    Assert-NotMatch $r.All '跳过' '没有跳过的'
+
+    # 旧包：来源换成不认的，入口起 rs-server 之前拷进运行目录
+    Write-TestFile (Join-Path $own 'pkg\rs-plant_bg.wasm') '假的旧包 model_api_url data_api_url'
+    Initialize-RsServerFiles $cfg
+    $r = Invoke-GenSmoke $cfg
+    Assert-Equal 5 $r.Code '旧包：冒烟没过'
+    Assert-Match $r.Line "第 0 层  ✗ $itemPattern" '这一项没过'
+    Assert-Match $r.Line '网页包是旧的' '说了原因'
+    Assert-Match $r.Line 'mesh 文件加载失败' '说了界面上会看到什么'
+    Assert-Match $r.Line ([regex]::Escape((Join-Path $own 'pkg'))) '说了该换哪个目录：入口拷的来源，不是运行目录里的副本'
+    Assert-Match $r.All '冒烟没过：\d+ 项里 1 项不通过' '没过的只有这一项'
+    $script:GenSaid.Clear()
+    Assert-Equal 'old-bundle' (Show-RsServerPlantUi $cfg) '起好之后的提醒下的是同一个结论'
+
+    # 取不到网页包：它的 plant-ui 打不开
+    $script:GenHttp.Remove("$base/pkg/rs-plant.js")
+    $r = Invoke-GenSmoke $cfg
+    Assert-Equal 5 $r.Code '取不到网页包：冒烟没过'
+    Assert-Match $r.Line "第 0 层  ✗ $itemPattern" '这一项没过'
+    Assert-Match $r.Line '取不到网页包（GET http://127\.0\.0\.1:51098/pkg/rs-plant\.js：HTTP 404）' '说了请求的是什么、得到什么'
+    $script:GenHttp["$base/pkg/rs-plant.js"] = @{ Ok = $true; Status = 200; Body = '// js'; Bytes = 5; Error = '' }
+
+    # 旧版 rs-server：根路径上没有 plant-ui，没有网页包可查——跳过，不算没过
+    $script:GenHttp.Remove("$base/config.json")
+    $r = Invoke-GenSmoke $cfg
+    Assert-Equal 0 $r.Code '旧版 rs-server：不算没过'
+    Assert-Match $r.Line "第 0 层  – $itemPattern" '这一项跳过'
+    Assert-Match $r.Line '不提供 plant-ui 网页版.*http://127\.0\.0\.1:51022/' '说了用后端界面里那份'
+    Assert-Match $r.All '有 1 项因为条件不具备跳过了' '总的结论里说了有跳过的'
+
+    # 启动配置里没有 assets_url：网页包认不认都一样（此刻运行目录里是旧包），跳过
+    $script:GenHttp["$base/config.json"] = @{ Ok = $true; Status = 200; Body = $plain; Bytes = $plain.Length; Error = '' }
+    $r = Invoke-GenSmoke $cfg
+    Assert-Equal 0 $r.Code '启动配置里没有 assets_url：不算没过'
+    Assert-Match $r.Line "第 0 层  – $itemPattern" '这一项跳过'
+    Assert-Match $r.Line '启动配置（http://127\.0\.0\.1:51098/config\.json）里没有 assets_url' '说了原因'
+
+    # wasm 不在入口管的那个目录里：没法看，跳过
+    $script:GenHttp["$base/config.json"] = @{ Ok = $true; Status = 200; Body = $pointed; Bytes = $pointed.Length; Error = '' }
+    Remove-Item -LiteralPath (Join-Path $cfg.RsServer.WorkDir 'web\pkg\rs-plant_bg.wasm') -Force
+    $r = Invoke-GenSmoke $cfg
+    Assert-Equal 0 $r.Code 'wasm 不在运行目录里：不算没过'
+    Assert-Match $r.Line "第 0 层  – $itemPattern" '这一项跳过'
+    Assert-Match $r.Line '没法看' '说了没法看'
+
+    # rs-server 没起：它的几项都不查，这一项也不列
+    $script:GenRsState = 'stopped'
+    $r = Invoke-GenSmoke $cfg
+    Assert-Equal 5 $r.Code 'rs-server 没起：冒烟没过（没过的是「在跑并通过检查」）'
+    Assert-Equal '' $r.Line '这一项不列'
+    Assert-NotMatch $r.All '元数据网页' 'rs-server 的别的几项也不查'
+    $script:GenRsState = 'ok'
+
+    # 入口没给它网页包（[rs_server] plant_ui_web_root = ""）：不列这一项，别的几项照查
+    $off = New-GenRoot
+    Write-TestFile $off.Config ([System.IO.File]::ReadAllText($off.Config).Replace('template_dir = "rs-server"', "template_dir = `"rs-server`"`nplant_ui_web_root = `"`""))
+    $r = Invoke-GenSmoke (Get-StackConfig $off.Config)
+    Assert-Equal 0 $r.Code '入口不管网页包：冒烟通过'
+    Assert-Equal '' $r.Line '这一项不列'
+    Assert-Match $r.All 'rs-server 的元数据网页打得开' '别的几项照查'
+    Assert-NotMatch $r.All '跳过' '也不算跳过'
+}
+
 Test '按字节在文件里找字样：开头、结尾、跨在两块之间的都找得到；没有的说没有；空文件、不是 ASCII 的字节都不碍事' {
     $dir = New-TestDir 'scan'
     $needle = [System.Text.Encoding]::ASCII.GetBytes('assets_url')
