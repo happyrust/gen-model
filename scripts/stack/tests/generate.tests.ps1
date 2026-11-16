@@ -296,6 +296,81 @@ Test 'rs-server 起好之后看 plant-ui：旧版没有入口、网页包不在�
     Assert-Match ($script:GenSaid -join "`n") 'plant-ui 网页版由 rs-server 提供：http://127\.0\.0\.1:51098/' '说了地址'
 }
 
+Test 'rs-server 起好之后看 plant-ui：启动配置带 assets_url、网页包却不认（wasm 里没有这个字段名）就提醒是旧包；认的、配置里没有这一格的、wasm 不在的都不提醒' {
+    $env0 = New-GenRoot
+    $own = Join-Path $env0.Root 'rs-server\web'
+    Write-TestFile (Join-Path $own 'pkg\rs-plant.js') '// 假的'
+    Write-TestFile (Join-Path $own 'pkg\rs-plant_bg.wasm') '假的旧包 model_api_url data_api_url'
+    $cfg = Get-StackConfig $env0.Config
+    Initialize-BackendFiles $cfg
+    Initialize-RsServerFiles $cfg
+    $script:GenHttp = @{}
+    function Invoke-StackHttp([string]$Method, [string]$Url, [string]$BodyJson = '', [int]$TimeoutSec = 5) {
+        if ($script:GenHttp.ContainsKey($Url)) { return $script:GenHttp[$Url] }
+        return @{ Ok = $false; Status = 404; Body = ''; Bytes = 0; Error = 'HTTP 404' }
+    }
+    $base = 'http://127.0.0.1:51098'
+    $script:GenHttp["$base/pkg/rs-plant.js"] = @{ Ok = $true; Status = 200; Body = '// js'; Bytes = 5; Error = '' }
+    $plain = '{"model_api_url":"http://127.0.0.1:51022","data_api_url":"http://127.0.0.1:51098"}'
+    $pointed = '{"model_api_url":"http://127.0.0.1:51022","data_api_url":"http://127.0.0.1:51098","assets_url":"http://127.0.0.1:51022/assets"}'
+
+    # 早一点的 rs-server：启动配置里没有 assets_url，网页包认不认都一样，不提醒
+    $script:GenHttp["$base/config.json"] = @{ Ok = $true; Status = 200; Body = $plain; Bytes = $plain.Length; Error = '' }
+    $script:GenSaid.Clear()
+    Assert-Equal 'ok' (Show-RsServerPlantUi $cfg) '启动配置里没有 assets_url'
+    Assert-NotMatch ($script:GenSaid -join "`n") '注意' '不提醒'
+
+    # 启动配置带 assets_url，运行目录里那份 wasm 不认
+    $script:GenHttp["$base/config.json"] = @{ Ok = $true; Status = 200; Body = $pointed; Bytes = $pointed.Length; Error = '' }
+    $script:GenSaid.Clear()
+    Assert-Equal 'old-bundle' (Show-RsServerPlantUi $cfg) '启动配置带 assets_url，网页包不认'
+    $said = $script:GenSaid -join "`n"
+    Assert-Match $said '不认启动配置里的 assets_url（http://127\.0\.0\.1:51022/assets）' '说了是哪一格、指向哪里'
+    Assert-Match $said 'mesh 文件加载失败' '说了界面上会看到什么'
+    Assert-Match $said ([regex]::Escape((Join-Path $own 'pkg'))) '说了该换哪个目录：入口拷的来源（发布包里给它的那份），不是运行目录里的副本'
+    Assert-NotMatch $said '✓' '不再说都好'
+
+    # 来源换成认的包，入口下次起它之前拷过去
+    Write-TestFile (Join-Path $own 'pkg\rs-plant_bg.wasm') '假的新包 model_api_url data_api_url assets_url'
+    Initialize-RsServerFiles $cfg
+    $script:GenSaid.Clear()
+    Assert-Equal 'ok' (Show-RsServerPlantUi $cfg) '换成认 assets_url 的包'
+    Assert-NotMatch ($script:GenSaid -join "`n") '注意' '不提醒'
+
+    # wasm 不在入口管的那个目录里：不下结论
+    Remove-Item -LiteralPath (Join-Path $cfg.RsServer.WorkDir 'web\pkg\rs-plant_bg.wasm') -Force
+    $script:GenSaid.Clear()
+    Assert-Equal 'ok' (Show-RsServerPlantUi $cfg) 'wasm 不在运行目录里'
+    Assert-NotMatch ($script:GenSaid -join "`n") '注意' '不下结论，不提醒'
+}
+
+Test '按字节在文件里找字样：开头、结尾、跨在两块之间的都找得到；没有的说没有；空文件、不是 ASCII 的字节都不碍事' {
+    $dir = New-TestDir 'scan'
+    $needle = [System.Text.Encoding]::ASCII.GetBytes('assets_url')
+    # 一块是 4 MB。字样跨在第一块和第二块之间：前 4 个字节在第一块的末尾。前后紧挨着不是 ASCII 的字节。
+    $bytes = New-Object byte[] (4MB + 4096)
+    [System.Array]::Copy($needle, 0, $bytes, 4MB - 4, $needle.Length)
+    $bytes[4MB - 5] = 0xFF
+    $bytes[4MB - 4 + $needle.Length] = 0x80
+    $straddle = Join-Path $dir 'straddle.bin'
+    [System.IO.File]::WriteAllBytes($straddle, $bytes)
+    Assert-True (Test-FileHasAscii $straddle 'assets_url') '跨在两块之间'
+    Assert-True (-not (Test-FileHasAscii $straddle 'assets_urls')) '多一个字母就不算'
+    Assert-True (-not (Test-FileHasAscii $straddle 'data_api_url')) '没有的字样'
+
+    $head = Join-Path $dir 'head.bin'
+    Write-TestFile $head 'assets_url 在开头，后面是别的'
+    Assert-True (Test-FileHasAscii $head 'assets_url') '在开头'
+    $tail = Join-Path $dir 'tail.bin'
+    Write-TestFile $tail '前面是别的，最后是 assets_url'
+    Assert-True (Test-FileHasAscii $tail 'assets_url') '在结尾'
+    Assert-True (-not (Test-FileHasAscii $tail 'Assets_Url')) '分大小写'
+
+    $empty = Join-Path $dir 'empty.bin'
+    [System.IO.File]::WriteAllBytes($empty, [byte[]]@())
+    Assert-True (-not (Test-FileHasAscii $empty 'assets_url')) '空文件'
+}
+
 Test '地址清单：rs-server 有网页包且起了，plant-ui 网页版指它的根路径、后端根路径叫「后端界面」；否则还是后端自带的那份' {
     $env0 = New-GenRoot
     $cfg = Get-StackConfig $env0.Config

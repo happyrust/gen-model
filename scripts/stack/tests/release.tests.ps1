@@ -51,7 +51,8 @@ function New-FakeRelease([string]$Template = $script:RelTemplate, [bool]$Templat
     Write-TestFile (Join-Path $src 'web\config.example.json') '{"example":true}'
     Write-TestFile (Join-Path $src 'web\assets\config\project.json') '{"local":true}'
     Write-TestFile (Join-Path $src 'web\pkg\rs-plant.js') 'export default function init() {}'
-    Write-TestFile (Join-Path $src 'web\pkg\rs-plant_bg.wasm') 'fake wasm'
+    # 假的 wasm 包：里面带着启动配置的字段名（出包脚本靠 assets_url 这个字样认它是不是新包）。
+    Write-TestFile (Join-Path $src 'web\pkg\rs-plant_bg.wasm') 'fake wasm: model_api_url data_api_url assets_url'
     Write-TestFile (Join-Path $src 'web\virtual-hole\worker.js') 'self.onmessage = null;'
     Write-TestFile (Join-Path $src 'www\index.html') '<html>plant3d-web</html>'
     Write-TestFile (Join-Path $src 'www\assets\index-1.js') 'var a = "FAKE-LIVE-URL"; var b = "FAKE-LIVE-URL";'
@@ -234,6 +235,68 @@ Test 'rs-server 的 plant-ui 网页包：rs-server\web\ 里只有 pkg\ 和 virtu
     $r3 = Invoke-Release $fake3
     Assert-Equal 2 $r3.Code '来源里没有 wasm 包：不出包'
     Assert-Match $r3.Text 'sources\.plant_ui_web 下面没有 pkg\\rs-plant\.js' '说了缺的是什么'
+}
+
+Test 'rs-server 的 plant-ui 网页包认不认 assets_url：wasm 里没有这个字段名就不出包（rs_server_plant_ui: false 也一样），说明文件里放行才照出；不带 rs-server 的包不查；清单里记一笔' {
+    $oldWasm = 'old fake wasm: model_api_url data_api_url'
+    # 缺省那份假 wasm 里有这个字段名
+    $fake = New-FakeRelease
+    $r = Invoke-Release $fake
+    Assert-Equal 0 $r.Code "认 assets_url 的包：退出码（$($r.Text)）"
+    Assert-Equal 'rs-server/web/pkg' $r.Manifest.checks.rs_server_plant_ui.bundle '清单里记了 rs-server 用的是包里哪一份'
+    Assert-True ($r.Manifest.checks.rs_server_plant_ui.knows_assets_url -eq $true) '清单里记了它认 assets_url'
+
+    # 旧包：wasm 里只有早先就有的字段名
+    $old = New-FakeRelease
+    Write-TestFile (Join-Path $old.Src 'web\pkg\rs-plant_bg.wasm') $oldWasm
+    $r2 = Invoke-Release $old
+    Assert-Equal 2 $r2.Code '旧网页包：不出包'
+    Assert-Match $r2.Text '不认 assets_url（pkg\\rs-plant_bg\.wasm 里没有这个字段名）' '说了哪里不对'
+    Assert-Match $r2.Text 'allow_plant_ui_without_assets_url: true' '说了确实要这样出该怎么写'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $r2.Stage 'release.json'))) '没有写清单'
+
+    # 不另带 rs-server\web\ 时，入口借给 rs-server 的是 web\pkg\，同一个来源：照样不出包
+    $old.Spec['rs_server_plant_ui'] = $false
+    $r3 = Invoke-Release $old
+    Assert-Equal 2 $r3.Code 'rs_server_plant_ui: false 而网页包是旧的：不出包'
+    Assert-Match $r3.Text '不认 assets_url' '说了哪里不对'
+
+    # 有 rs-plant.js 却没有 wasm：也算不认
+    $bare = New-FakeRelease
+    Remove-Item -LiteralPath (Join-Path $bare.Src 'web\pkg\rs-plant_bg.wasm') -Force
+    $r4 = Invoke-Release $bare
+    Assert-Equal 2 $r4.Code '没有 wasm：不出包'
+    Assert-Match $r4.Text '不认 assets_url（没有 pkg\\rs-plant_bg\.wasm）' '说了缺的是什么'
+
+    # 说明文件里放行：照出，说一声，清单里照实记
+    $old.Spec['rs_server_plant_ui'] = $true
+    $old.Spec['allow_plant_ui_without_assets_url'] = $true
+    $r5 = Invoke-Release $old
+    Assert-Equal 0 $r5.Code "放行之后的退出码（$($r5.Text)）"
+    Assert-Match $r5.Text '注意：plant-ui 网页包不认 assets_url' '照出，但说了一声'
+    Assert-True ($r5.Manifest.checks.rs_server_plant_ui.knows_assets_url -eq $false) '清单里照实记着不认'
+
+    # 包里不带 rs-server：没有谁下发 assets_url，旧网页包在后端界面里照旧能用，不查
+    $noRs = New-FakeRelease
+    Write-TestFile (Join-Path $noRs.Src 'web\pkg\rs-plant_bg.wasm') $oldWasm
+    $noRs.Spec.sources.Remove('rs_server_exe')
+    $r6 = Invoke-Release $noRs
+    Assert-Equal 0 $r6.Code "不带 rs-server 的包：退出码（$($r6.Text)）"
+    Assert-True ($null -eq $r6.Manifest.checks.rs_server_plant_ui) '清单里这一项是空的'
+}
+
+Test '按字节找字样的那个函数：出包脚本里的和入口里的是同一份（两个脚本各自独立运行，各带一份）' {
+    function Get-FunctionText([string]$File, [string]$Name) {
+        $tokens = $null
+        $errors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($File, [ref]$tokens, [ref]$errors)
+        $found = @($ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq $Name }, $true))
+        Assert-Equal 1 $found.Count "$File 里有且只有一个 $Name"
+        return ($found[0].Extent.Text -replace "`r`n", "`n")
+    }
+    $inRelease = Get-FunctionText $script:RelScript 'Test-FileHasAscii'
+    $inStack = Get-FunctionText $script:StackScript 'Test-FileHasAscii'
+    Assert-True ($inRelease -ceq $inStack) '两份逐字相同'
 }
 
 Test '不该进包的文件：模板之外的 DbOption*.toml、.env、密钥文件——报错，不出包' {

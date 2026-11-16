@@ -128,6 +128,23 @@ function Write-Text([string]$Rel, [string]$Text, $Encoding) {
     [System.IO.File]::WriteAllText($to, ($Text -replace "`r?`n", "`r`n"), $Encoding)
 }
 function Read-Text([string]$Path) { return [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8) }
+# 文件里有没有这段 ASCII 字样。按字节找、一块一块读（wasm 包有 90 多 MB，不整个读进内存）；跨在两块之间的也找得到。
+# stack.ps1 里有同名的一份（两个脚本各自独立运行），改的时候两边一起改。
+function Test-FileHasAscii([string]$Path, [string]$Text) {
+    $latin1 = [System.Text.Encoding]::GetEncoding(28591)
+    $keep = [Math]::Max(0, $Text.Length - 1)
+    $buffer = New-Object byte[] (4MB)
+    $carry = ''
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+        while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            $chunk = $carry + $latin1.GetString($buffer, 0, $read)
+            if ($chunk.IndexOf($Text, [System.StringComparison]::Ordinal) -ge 0) { return $true }
+            if ($chunk.Length -gt $keep) { $carry = $chunk.Substring($chunk.Length - $keep) } else { $carry = $chunk }
+        }
+    } finally { $stream.Dispose() }
+    return $false
+}
 
 # ───────────── 程序 ─────────────
 Copy-One (Get-Source 'database_exe') 'bin\surreal.exe'
@@ -294,6 +311,7 @@ if ($null -ne $fv) {
 
 # ───────────── rs-server 的运行文件 ─────────────
 $surqlCheck = $null
+$plantUiCheck = $null
 if ($rsExe) {
     $rsExclude = @(Opt $s 'rs_server_resource_exclude' @('HOLE_RECORD\*.json', 'metadata_archive\*', 'threed_blueprint\*'))
     $n = Copy-Tree (Get-Source 'rs_server_resource') 'rs-server\resource' $rsExclude
@@ -329,6 +347,27 @@ if ($rsExe) {
         $holeNote = '、virtual-hole\'
         if (Test-Path -LiteralPath $hole -PathType Container) { $n += Copy-Tree $hole 'rs-server\web\virtual-hole' } else { $holeNote = '；来源里没有 virtual-hole\' }
         Step "  rs-server\web\：$n 个文件（plant-ui 网页包：pkg\$holeNote）"
+    }
+
+    # rs-server 给网页的启动配置里带 assets_url：三维网格和自带资源去模型服务的 /assets 取（它自己的 /assets 归元数据网页）。
+    # 不认这一格的旧网页包仍向 rs-server 要 /assets/meshes/…，全是 404：页面打得开、树和属性都在，三维里是空的，
+    # 报「mesh 文件加载失败」。只看 pkg\rs-plant.js 在不在拦不住它（2026-11-16 的 rc1、rc2 带的就是 10-28 的旧包）。
+    # 认不认，看 wasm 里有没有这个字段名（启动配置的字段名明文存在里面）。rs_server_plant_ui: false 时也查：
+    # 入口借给 rs-server 的是 web\pkg\，同一个来源。确实要带旧包出，就在说明文件里写 allow_plant_ui_without_assets_url: true。
+    $uiPkg = Join-Path (Get-Source 'plant_ui_web') 'pkg'
+    if (Test-Path -LiteralPath (Join-Path $uiPkg 'rs-plant.js') -PathType Leaf) {
+        $uiWasm = Join-Path $uiPkg 'rs-plant_bg.wasm'
+        $hasWasm = Test-Path -LiteralPath $uiWasm -PathType Leaf
+        $knowsAssetsUrl = ($hasWasm -and (Test-FileHasAscii $uiWasm 'assets_url'))
+        $plantUiCheck = [ordered]@{ bundle = $(if ([bool](Opt $s 'rs_server_plant_ui' $true)) { 'rs-server/web/pkg' } else { 'web/pkg' }); knows_assets_url = $knowsAssetsUrl }
+        if (-not $knowsAssetsUrl) {
+            $why = 'pkg\rs-plant_bg.wasm 里没有这个字段名'
+            if (-not $hasWasm) { $why = '没有 pkg\rs-plant_bg.wasm' }
+            if (-not [bool](Opt $s 'allow_plant_ui_without_assets_url' $false)) {
+                Fail "sources.plant_ui_web 的 plant-ui 网页包不认 assets_url（$why），是旧包：rs-server 让网页去模型服务的 /assets 取三维网格，旧包仍向 rs-server 自己要，取不到，三维里是空的（「mesh 文件加载失败」）。先用新的 plant-ui 重编网页包（2026-11-16 的 d2233caa6 起认这一格），或把 plant_ui_web 指到新包；确实要带旧包出，就在说明文件里写 allow_plant_ui_without_assets_url: true"
+            }
+            Step "  注意：plant-ui 网页包不认 assets_url（$why）。说明文件里写了 allow_plant_ui_without_assets_url: true，照出；rs-server 提供的 plant-ui 里三维网格出不来"
+        }
     }
 }
 
@@ -537,7 +576,8 @@ $manifest = [ordered]@{
     included_note = [string](Opt $s 'included_note' '')
     not_included_fixes = $notIncluded
     not_included_note = [string](Opt $s 'not_included_note' '')
-    checks = [ordered]@{ surql_libraries = $surqlCheck }
+    # rs_server_plant_ui：rs-server 用的 plant-ui 网页包是包里哪一份、认不认启动配置里的 assets_url（包里不带 rs-server、或来源里没有网页包时是空的）。
+    checks = [ordered]@{ surql_libraries = $surqlCheck; rs_server_plant_ui = $plantUiCheck }
     # 来源里有、这个包里故意没带的文件（前端的调试 / 演示页和演示数据）。
     excluded = [ordered]@{ frontend = $frontendSkipped }
     # 在包里的副本上抹掉的字样（来源没动）。
