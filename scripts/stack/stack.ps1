@@ -1550,6 +1550,24 @@ function Test-PlantUiBundle([string]$Dir) {
     return [bool]($Dir -and (Test-Path -LiteralPath (Join-Path $Dir 'pkg\rs-plant.js') -PathType Leaf))
 }
 
+# 文件里有没有这段 ASCII 字样。按字节找、一块一块读（wasm 包有 90 多 MB，不整个读进内存）；跨在两块之间的也找得到。
+# New-StackRelease.ps1 里有同名的一份（两个脚本各自独立运行），改的时候两边一起改。
+function Test-FileHasAscii([string]$Path, [string]$Text) {
+    $latin1 = [System.Text.Encoding]::GetEncoding(28591)
+    $keep = [Math]::Max(0, $Text.Length - 1)
+    $buffer = New-Object byte[] (4MB)
+    $carry = ''
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+        while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            $chunk = $carry + $latin1.GetString($buffer, 0, $read)
+            if ($chunk.IndexOf($Text, [System.StringComparison]::Ordinal) -ge 0) { return $true }
+            if ($chunk.Length -gt $keep) { $carry = $chunk.Substring($chunk.Length - $keep) } else { $carry = $chunk }
+        }
+    } finally { $stream.Dispose() }
+    return $false
+}
+
 # rs-server 的根路径算不算 plant-ui：入口给了它网页包，或者它运行目录的 web\ 里本来就有一份。
 function Test-RsServerServesPlantUi($Cfg) {
     $from = (Get-RsServerPlantUiSource $Cfg).From
@@ -1580,7 +1598,7 @@ function Copy-RsServerPlantUi($Cfg) {
 
 # rs-server 起好之后看一眼它的根路径能不能打开 plant-ui。只提示、不判失败：元数据、提资这些接口不靠网页包。
 # 返回 skipped（入口没给它网页包：写成 "" 的不查，哪里都没找到的起之前已经提醒过）/ no-entry（这版 rs-server 不提供
-# plant-ui）/ no-bundle（网页包不在它的网页根）/ ok。
+# plant-ui）/ no-bundle（网页包不在它的网页根）/ old-bundle（网页包不认启动配置里的 assets_url，三维网格出不来）/ ok。
 function Show-RsServerPlantUi($Cfg) {
     if (-not (Test-RsServerServesPlantUi $Cfg)) { return 'skipped' }
     $base = Get-RsServerUrl $Cfg
@@ -1595,6 +1613,20 @@ function Show-RsServerPlantUi($Cfg) {
     if (-not $bundle.Ok) {
         Say "  注意：rs-server 的首页打得开，但取不到 plant-ui 的网页包（$base/pkg/rs-plant.js：$($bundle.Error)）。网页包要在 $(Join-Path $Cfg.RsServer.WorkDir 'web') 下面（pkg\、virtual-hole\）" 'Yellow'
         return 'no-bundle'
+    }
+    # 启动配置里带 assets_url（三维网格和自带资源去模型服务的 /assets 取，rs-server 自己的 /assets 归元数据网页），网页包却不认
+    # 这一格：页面打得开、树和属性都在，三维网格仍向 rs-server 要 /assets/meshes/…，全是 404。认不认，看 wasm 里有没有这个
+    # 字段名（启动配置的字段名明文存在里面）。查的是它运行目录里那份（入口拷过去、PLANT_UI_WEB_ROOT 指着的）；wasm 不在那里
+    # （比如 [rs_server.env] 把网页根指到了别处）就不下结论。
+    $assetsUrl = [string](Get-Prop $json 'assets_url')
+    $web = Join-Path $Cfg.RsServer.WorkDir 'web'
+    $wasm = Join-Path $web 'pkg\rs-plant_bg.wasm'
+    if ($assetsUrl -and (Test-Path -LiteralPath $wasm -PathType Leaf) -and -not (Test-FileHasAscii $wasm 'assets_url')) {
+        $source = Get-RsServerPlantUiSource $Cfg
+        $where = Join-Path $web 'pkg'
+        if (@('config', 'template', 'backend') -contains $source.From) { $where = Join-Path $source.Path 'pkg' }
+        Say "  注意：rs-server 用的 plant-ui 网页包是旧的，不认启动配置里的 assets_url（$assetsUrl）：页面打得开、树和属性都在，但三维模型出不来——网格向 rs-server 自己的 /assets/meshes/ 取，取不到，界面上报「mesh 文件加载失败」。把 $where 换成新编的 plant-ui 网页包（2026-11-16 的 d2233caa6 起认这一格），再 stack down、stack up（入口起 rs-server 之前会把它拷进运行目录）；换完浏览器里按 Ctrl+F5 强制刷新一次" 'Yellow'
+        return 'old-bundle'
     }
     Say "  ✓ plant-ui 网页版由 rs-server 提供：$base/" 'Green'
     return 'ok'
