@@ -172,6 +172,7 @@ struct StackToml {
     name: String,
     root: PathBuf,
     project: ProjectInfo,
+    db_host: String,
     ports: [u16; 4],
     enabled: [bool; 4],
     loopback_only: bool,
@@ -179,6 +180,42 @@ struct StackToml {
     /// [frontend] kind 是 vite-dev（没写时 stack.ps1 也按 vite-dev）；否则是 nginx。
     frontend_dev: bool,
     frontend_root: PathBuf,
+}
+
+impl StackToml {
+    fn database_probe_host(&self) -> &str {
+        let h = self.db_host.trim();
+        if h.is_empty() || h == "0.0.0.0" || h == "::" || h.eq_ignore_ascii_case("localhost") {
+            "127.0.0.1"
+        } else {
+            h
+        }
+    }
+
+    fn is_external_db(&self) -> bool {
+        !self.enabled[0] || !is_local_db_host(&self.db_host)
+    }
+}
+
+fn is_local_db_host(raw: &str) -> bool {
+    let h = raw.trim();
+    if h.is_empty()
+        || h.eq_ignore_ascii_case("localhost")
+        || h == "127.0.0.1"
+        || h == "0.0.0.0"
+        || h == "::"
+        || h == "::1"
+        || h == "[::1]"
+    {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        if ip.is_loopback() || ip.is_unspecified() {
+            return true;
+        }
+        return std::net::TcpListener::bind((ip, 0)).is_ok();
+    }
+    false
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -276,6 +313,7 @@ fn parse_stack_toml(path: &Path) -> StackToml {
             ("project", "code") => t.project.code = v,
             ("project", "mdb") => t.project.mdb = v,
             ("project", "e3d_version") => t.project.e3d_version = v,
+            ("database", "host") => t.db_host = v,
             ("listen", "loopback_only") => t.loopback_only = v == "true",
             ("frontend", "kind") => frontend_kind = v,
             ("frontend", "root") => frontend_root = v,
@@ -305,6 +343,9 @@ fn parse_stack_toml(path: &Path) -> StackToml {
     if t.guard.min_disk_free_gb <= 0.0 {
         t.guard.min_disk_free_gb = 2.0;
     }
+    if t.db_host.trim().is_empty() {
+        t.db_host = "127.0.0.1".into();
+    }
     let base = path.parent().unwrap_or(Path::new("."));
     t.root = if Path::new(&root).is_absolute() {
         PathBuf::from(&root)
@@ -322,16 +363,25 @@ fn parse_stack_toml(path: &Path) -> StackToml {
 fn write_project(path: &Path, form: &ProjectForm) -> anyhow::Result<()> {
     let text = std::fs::read_to_string(path)?;
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    let wanted: Vec<(&str, String)> = vec![
+    let mut wanted: Vec<(&str, String)> = vec![
         ("e3d_root", toml_quote(&form.e3d_root.replace('\\', "/"))),
         ("name", toml_quote(&form.name)),
-        ("dir", toml_quote(&form.dir)),
         ("code", form.code.trim().to_string()),
         ("e3d_version", toml_quote(&form.e3d_version)),
         ("mdb", toml_quote(if form.mdb.trim().is_empty() { "ALL" } else { form.mdb.trim() })),
     ];
+    let dir_trimmed = form.dir.trim();
+    if !dir_trimmed.is_empty() {
+        wanted.insert(2, ("dir", toml_quote(dir_trimmed)));
+    }
     let start = lines.iter().position(|l| strip_comment(l).trim() == "[project]").ok_or_else(|| anyhow::anyhow!("stack.toml 里没有 [project] 一节"))?;
-    let end = lines.iter().skip(start + 1).position(|l| strip_comment(l).trim().starts_with('[')).map(|p| p + start + 1).unwrap_or(lines.len());
+    let mut end = lines.iter().skip(start + 1).position(|l| strip_comment(l).trim().starts_with('[')).map(|p| p + start + 1).unwrap_or(lines.len());
+    if dir_trimmed.is_empty() {
+        if let Some(dir_idx) = (start + 1..end).find(|&i| strip_comment(&lines[i]).split_once('=').is_some_and(|(k, _)| k.trim() == "dir")) {
+            lines.remove(dir_idx);
+            end -= 1;
+        }
+    }
     for (key, value) in wanted {
         let found = (start + 1..end).find(|&i| strip_comment(&lines[i]).split_once('=').is_some_and(|(k, _)| k.trim() == key));
         match found {
@@ -768,6 +818,10 @@ $name = '{name}'
 $forceBusy = {force_ps}
 $title = Get-ServiceTitle $name
 Say "停止单个服务：$title"
+if ($name -eq 'database' -and -not (Test-IsManagedDatabase $cfg)) {{
+    Say "  数据库位于远端 $($cfg.Database.Host):$($cfg.Database.Port)，不在本机停止" 'Yellow'
+    exit 0
+}}
 [void](Invoke-Adopt $cfg $state $true @($name))
 if ($name -eq 'backend' -and $state.ContainsKey('backend') -and (Test-RecordedProcess $cfg 'backend' $state['backend']).Ours) {{
     $busy = Get-BackendBusy $cfg
@@ -830,6 +884,12 @@ $name = '{name}'
 $title = Get-ServiceTitle $name
 $port = Get-ServicePort $cfg $name
 Say "启动单个服务：$title（端口 $port）"
+if ($name -eq 'database' -and -not (Test-IsManagedDatabase $cfg)) {{
+    $dbHealth = Test-ServiceHealth $cfg 'database'
+    if ($dbHealth.Ok) {{ Say "  ✓ 远端数据库 $($cfg.Database.Host):$($cfg.Database.Port) 已连通（$($dbHealth.Version)）" 'Green' }}
+    else {{ Stop-Stack "远端数据库 $($cfg.Database.Host):$($cfg.Database.Port) 不可达：$($dbHealth.Reason)" 4 }}
+    exit 0
+}}
 [void](Invoke-Adopt $cfg $state $true @($name))
 $info = Get-ServiceState $cfg $state $name
 if ($info.State -eq 'ok') {{
@@ -854,8 +914,13 @@ if ($info.State -eq 'ok') {{
         New-Dir $cfg.Database.DataDir
     }} elseif ($name -eq 'backend') {{
         Initialize-BackendFiles $cfg
-        $dbState = Get-ServiceState $cfg $state 'database'
-        if ($dbState.State -ne 'ok') {{ Stop-Stack "数据库未正常运行，无法启动后端" 4 }}
+        if (Test-IsManagedDatabase $cfg) {{
+            $dbState = Get-ServiceState $cfg $state 'database'
+            if ($dbState.State -ne 'ok') {{ Stop-Stack "数据库未正常运行，无法启动后端" 4 }}
+        }} else {{
+            $dbHealth = Test-ServiceHealth $cfg 'database'
+            if (-not $dbHealth.Ok) {{ Stop-Stack "远端数据库（$($cfg.Database.Host):$($cfg.Database.Port)）不可达，无法启动后端" 4 }}
+        }}
     }} elseif ($name -eq 'rs_server') {{
         $beState = Get-ServiceState $cfg $state 'backend'
         if ($beState.State -ne 'ok') {{ Stop-Stack "后端未正常运行，无法启动 rs-server" 4 }}
@@ -1404,7 +1469,7 @@ fn check_health(cfg: &StackToml, web_version: &str, svc: Svc) -> Health {
     let port = cfg.ports[svc.index()];
     let fail = |reason: String| Health { ok: false, version: String::new(), reason, json: None };
     match svc {
-        Svc::Database => match http::get(port, "/version", Duration::from_millis(1500)) {
+        Svc::Database => match http::request_to("GET", cfg.database_probe_host(), port, "/version", None, &[], Duration::from_millis(2000)) {
             Ok(r) if r.ok() && r.body.contains("2.1.") => Health { ok: true, version: r.body.trim().to_string(), reason: String::new(), json: None },
             Ok(r) => fail(format!("/version 回 HTTP {}：{}", r.status, r.body.trim().chars().take(80).collect::<String>())),
             Err(e) => fail(format!("没有应答（{e:#}）")),
@@ -1485,9 +1550,9 @@ fn frontend_version(cfg: &StackToml) -> String {
     std::fs::read_to_string(file).ok().and_then(|t| Json::parse(&t).ok()).map(|j| j.get("version").text()).unwrap_or_default()
 }
 
-fn checked_text(svc: Svc, port: u16) -> String {
+fn checked_text(cfg: &StackToml, svc: Svc, port: u16) -> String {
     match svc {
-        Svc::Database => format!("GET http://127.0.0.1:{port}/version 要回 2.1.x 的版本号"),
+        Svc::Database => format!("GET http://{}:{port}/version 要回 2.1.x 的版本号", cfg.database_probe_host()),
         Svc::Backend => format!("GET http://127.0.0.1:{port}/api/v1/health 要有应答，并且已经连上数据库"),
         Svc::RsServer => format!("GET http://127.0.0.1:{port}/api/metadata/meta 要有应答"),
         Svc::Frontend => format!("GET http://127.0.0.1:{port}/ 要回 plant3d-web 首页，并且经它转发的 /api/v1/health 来自本套的后端"),
@@ -1556,7 +1621,8 @@ impl Poller {
             for svc in Svc::ALL {
                 let i = svc.index();
                 let port = cfg.ports[i];
-                let want = cfg.enabled[i] && owners.contains_key(&port);
+                let external_db = svc == Svc::Database && cfg.enabled[0] && cfg.is_external_db();
+                let want = (cfg.enabled[i] && owners.contains_key(&port)) || external_db;
                 if want {
                     let cfg_ref = &cfg;
                     let wv = web_version.as_str();
@@ -1591,9 +1657,21 @@ impl Poller {
             if svc == Svc::Backend {
                 backend_json = health.json.clone();
             }
-            let pid = if sample.is_some() { rec.as_ref().map(|r| r.pid).unwrap_or(0) } else { 0 };
+            let external_db = svc == Svc::Database && cfg.is_external_db();
+            let pid = if !external_db && sample.is_some() { rec.as_ref().map(|r| r.pid).unwrap_or(0) } else { 0 };
             let (state_v, reason_code, reason, next) = if !enabled {
                 (SvcState::Disabled, ReasonCode::None, String::new(), String::new())
+            } else if external_db {
+                if health.ok {
+                    (SvcState::Ok, ReasonCode::None, String::new(), String::new())
+                } else {
+                    (
+                        SvcState::Bad,
+                        ReasonCode::HealthFailed,
+                        format!("远端数据库 {}:{} 不可达：{}", cfg.database_probe_host(), port, health.reason),
+                        "检查远端数据库服务、端口和网络防火墙".into(),
+                    )
+                }
             } else {
                 // nginx 由工作进程听端口，进程号和 stack 记下的主进程不一样，只核对另外三个
                 let foreign = svc != Svc::Frontend && rec.as_ref().zip(listener).is_some_and(|(r, owner)| owner != r.pid);
@@ -1644,7 +1722,7 @@ impl Poller {
                 state: state_v,
                 reason_code,
                 reason,
-                checked: checked_text(svc, port),
+                checked: checked_text(&cfg, svc, port),
                 next,
                 port,
                 pid,
@@ -2016,13 +2094,16 @@ fn dbnums_loop(
 
 /// 已生成的件数：库里 `inst_relate` 按库号数（只读查询）。
 fn count_pieces(root: &Path, cfg: &StackToml) -> Option<HashMap<u32, u64>> {
-    ours_on_port(root, cfg, Svc::Database).ok()?;
+    if !cfg.is_external_db() {
+        ours_on_port(root, cfg, Svc::Database).ok()?;
+    }
     let (user, pass) = db_credentials(root)?;
     let auth = format!("Basic {}", base64(format!("{user}:{pass}").as_bytes()));
     let ns = cfg.project.code.clone();
     let db = cfg.project.name.clone();
-    let r = http::request_with(
+    let r = http::request_to(
         "POST",
+        cfg.database_probe_host(),
         cfg.ports[Svc::Database.index()],
         "/sql",
         Some("SELECT dbnum, count() AS n FROM inst_relate GROUP BY dbnum;"),

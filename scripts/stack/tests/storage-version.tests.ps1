@@ -115,7 +115,7 @@ Test '提示：每种情况都说得出下一步；不劝人删数据库目录�
     $script:SvSaid.Clear()
     Show-StorageVersionAdvice $fakeCfg @{ Kind = 'no-record'; Text = 'x'; Stored = $null; Expected = 1; UpgradeDone = 0; UpgradeTotal = 0; Watch = @() }
     $text = ($script:SvSaid -join "`n")
-    Assert-Match $text 'ops\.html' '说了在哪做升级'
+    Assert-Match $text '升级' '说了在哪做升级'
     Assert-Match $text '全部设计库' '说了升级会动全部设计库'
     Assert-Match $text '清空' '说了会清空重建'
     Assert-Match $text 'enabled = false' '说了不要 rs-server 时怎么办'

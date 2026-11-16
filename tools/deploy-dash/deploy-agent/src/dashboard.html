@@ -872,7 +872,10 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
         <fieldset class="form-section">
           <legend>服务端口与网络</legend>
           <div class="form-grid">
+            <label for="cfg-db-host">数据库 IP</label><input type="text" id="cfg-db-host" placeholder="默认本机 127.0.0.1">
             <label for="cfg-port-db">数据库端口</label><input type="number" id="cfg-port-db" min="1" max="65535" placeholder="如 8009">
+            <label for="cfg-db-user">数据库用户名</label><input type="text" id="cfg-db-user" placeholder="如 root">
+            <label for="cfg-db-pass">数据库密码</label><input type="password" id="cfg-db-pass" autocomplete="new-password" placeholder="留空不修改（或按模板默认）">
             <label for="cfg-port-be">后端端口</label><input type="number" id="cfg-port-be" min="1" max="65535" placeholder="如 8022">
             <label for="cfg-port-rs">rs-server 端口</label><input type="number" id="cfg-port-rs" min="1" max="65535" placeholder="如 9098">
             <label for="cfg-port-fe">前端端口</label><input type="number" id="cfg-port-fe" min="1" max="65535" placeholder="如 3100">
@@ -978,6 +981,9 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
           <option value="true">只有本机（127.0.0.1）</option>
           <option value="false">全部网卡（0.0.0.0，局域网和公网）</option>
         </select></div>
+        <label for="site-db-host">数据库 IP</label><input type="text" id="site-db-host" placeholder="默认本机 127.0.0.1">
+        <label for="site-db-user">数据库用户名</label><input type="text" id="site-db-user" placeholder="如 root">
+        <label for="site-db-pass">数据库密码</label><input type="password" id="site-db-pass" autocomplete="new-password" placeholder="留空保留原有或按模板默认">
         <label id="site-ports-label">服务端口</label>
         <div class="port-grid" role="group" aria-labelledby="site-ports-label">
           <input type="number" id="site-port-db" min="1" max="65535" aria-label="数据库端口" data-tip="数据库端口" placeholder="数据库 8009">
@@ -2310,9 +2316,8 @@ function deriveProblems(st, trend, live) {
     if ((bh.status && bh.status !== 'ok') || secs.length) {
       const closureBad = bh.mdb_closure_status && bh.mdb_closure_status !== 'ok';
       const why = closureBad ? '找不到工程目录' : (secs[0] || bh.status);
-      const beHref = st.urls ? safeUrl(st.urls.backend) : '';
       out.push({ rank: 5, sev: 'warn', key: 'degraded', svc: 'backend', why, text: `后端降级 · ${why}`, sub: secs.length ? '降级项：' + secs.join('、') : '',
-        act: beHref ? { label: '打开后端设置页', href: beHref } : null });
+        act: { label: '看工程配置', run: () => switchView('config') } });
     }
   }
   if (be && be.state === 'ok' && bh && bh.room_status === 'blocked') {
@@ -2324,9 +2329,8 @@ function deriveProblems(st, trend, live) {
   }
   const fails = (st.jobs_summary && st.jobs_summary.failures_24h) || [];
   if (fails.length) {
-    const opsHref = st.urls ? safeUrl(st.urls.ops) : '';
     out.push({ rank: 6, sev: 'bad', key: 'fails', text: `后端任务近 24 小时失败 ${fails.length} 次`, sub: fails[fails.length - 1].message || '',
-      act: opsHref ? { label: '打开运维面板', href: opsHref } : null });
+      act: { label: '看任务记录', run: () => switchView('jobs') } });
   }
   if (live) {
     for (const s of enabledSvcs(st)) {
@@ -2867,9 +2871,8 @@ function openFailList(anchor) {
   const st = lastStatus;
   const fails = (st && st.jobs_summary && st.jobs_summary.failures_24h) || [];
   const rows = fails.slice().reverse().map(f => `<div class="pop-row bad">${icon('x', 'sm')}<span class="pop-row-text">${esc(fmtShortTime(f.at))}　库 ${esc(f.dbnum)}<span class="pop-row-sub">${esc(f.message || '')}</span></span></div>`).join('');
-  const ops = safeUrl(st && st.urls && st.urls.ops);
   Pop.open(anchor, `<div class="pop-title">近 24 小时失败 ${fails.length} 次</div>${rows}`
-    + (ops ? `<div class="pop-sep"></div><a class="pop-item" href="${esc(ops)}" target="_blank" rel="noopener">${icon('ext')}打开运维面板</a>` : ''), { align: 'end' });
+    + `<div class="pop-sep"></div><button type="button" class="pop-item" onclick="Pop.close();switchView('jobs')">${icon('ext')}查看任务记录</button>`, { align: 'end' });
 }
 
 // —— 服务表 ——
@@ -4133,6 +4136,12 @@ async function loadConfig() {
     byId('cfg-mdb').value = p.mdb || 'ALL';
     const svcs = {};
     for (const s of (res.services || [])) svcs[s.name] = s.port;
+    const db = res.database || {};
+    byId('cfg-db-host').value = db.host || '127.0.0.1';
+    byId('cfg-db-user').value = db.user || '';
+    const passEl = byId('cfg-db-pass');
+    passEl.value = '';
+    passEl.placeholder = db.password_set ? '已设置（留空保留原密码）' : '输入数据库密码（如 root）';
     byId('cfg-port-db').value = svcs.database || 8009;
     byId('cfg-port-be').value = svcs.backend || 8022;
     byId('cfg-port-rs').value = svcs.rs_server || 9098;
@@ -4161,13 +4170,20 @@ function readConfigForm() {
 }
 
 function readServicesForm() {
-  return {
+  const dbHost = byId('cfg-db-host').value.trim() || '127.0.0.1';
+  const dbUser = byId('cfg-db-user').value.trim();
+  const dbPass = byId('cfg-db-pass').value;
+  const out = {
     database: Number(byId('cfg-port-db').value),
     backend: Number(byId('cfg-port-be').value),
     rs_server: Number(byId('cfg-port-rs').value),
     frontend: Number(byId('cfg-port-fe').value),
-    loopback_only: byId('cfg-loopback').value === 'true'
+    loopback_only: byId('cfg-loopback').value === 'true',
+    database_host: dbHost
   };
+  if (dbUser) out.database_user = dbUser;
+  if (dbPass) out.database_password = dbPass;
+  return out;
 }
 
 function validateProjectAndPorts(proj, svcs, requireProject, guardObj) {
@@ -4200,6 +4216,19 @@ function validateProjectAndPorts(proj, svcs, requireProject, guardObj) {
   }
   for (const [label, val] of [['工程名称', proj.name], ['MDB 名称', proj.mdb], ['E3D 版本', proj.e3d_version]]) {
     if (/[\\/]/.test(String(val || ''))) return `${label} 不能包含斜杠`;
+  }
+  if (svcs && svcs.database_host != null) {
+    const host = String(svcs.database_host).trim();
+    if (!host) return '数据库 IP 不能为空（默认本机 127.0.0.1）';
+    if (host.length > 253) return '数据库 IP 不能超过 253 个字符';
+    if (/[\s"\\/\x00-\x1f\x7f]/.test(host)) return '数据库 IP 不能包含空白、引号、斜杠或控制字符';
+    if ((host.match(/:/g) || []).length === 1) return '数据库 IP 请只填地址或主机名，端口请在「数据库端口」里填';
+  }
+  for (const [label, val] of [['数据库用户名', svcs && svcs.database_user], ['数据库密码', svcs && svcs.database_password]]) {
+    if (val == null || val === '') continue;
+    const s = String(val);
+    if (s.length > 260) return `${label} 不能超过 260 个字符`;
+    if (/["\\\x00-\x1f\x7f]/.test(s)) return `${label} 不能包含双引号、反斜杠或控制字符`;
   }
   const ports = [
     ['数据库', svcs.database],
@@ -4406,6 +4435,12 @@ function fillSiteFormFromConfig(cfg, st) {
   setSelectValueWithFallback('site-version', p.e3d_version, 'e3d31');
   byId('site-mdb').value = p.mdb || 'ALL';
   byId('site-loopback').value = String(!!(cfg && cfg.listen && cfg.listen.loopback_only));
+  const db = (cfg && cfg.database) || {};
+  byId('site-db-host').value = db.host || '127.0.0.1';
+  byId('site-db-user').value = db.user || '';
+  const passEl = byId('site-db-pass');
+  passEl.value = '';
+  passEl.placeholder = db.password_set ? '已设置（留空保留原密码）' : '输入数据库密码（如 root）';
   byId('site-port-db').value = svcs.database || 8009;
   byId('site-port-be').value = svcs.backend || 8022;
   byId('site-port-rs').value = svcs.rs_server || 9098;
@@ -4472,6 +4507,7 @@ function applySitePreset(mode) {
   if (mode === 'local') {
     byId('site-stack-name').value = 'local-site';
     byId('site-loopback').value = 'true';
+    byId('site-db-host').value = '127.0.0.1';
     byId('site-port-db').value = 8009;
     byId('site-port-be').value = 8022;
     byId('site-port-rs').value = 9098;
@@ -4533,15 +4569,21 @@ async function createAndStartSite() {
     e3d_version: (byId('site-version').value || '').trim() || 'e3d31',
     mdb: byId('site-mdb').value.trim() || 'ALL'
   };
+  const dbHost = byId('site-db-host').value.trim() || '127.0.0.1';
+  const dbUser = byId('site-db-user').value.trim();
+  const dbPass = byId('site-db-pass').value;
   const svcs = {
     database: Number(byId('site-port-db').value),
     backend: Number(byId('site-port-be').value),
     rs_server: Number(byId('site-port-rs').value),
     frontend: Number(byId('site-port-fe').value),
     loopback_only: byId('site-loopback').value === 'true',
+    database_host: dbHost,
     stack_name: byId('site-stack-name').value.trim() || null,
     reset_work: byId('site-reset-work').checked
   };
+  if (dbUser) svcs.database_user = dbUser;
+  if (dbPass) svcs.database_password = dbPass;
   const vErr = validateProjectAndPorts(proj, svcs, true, base === activeBase ? lastConfigGuard : null);
   if (vErr) {
     msg.className = 'form-msg field-msg err';

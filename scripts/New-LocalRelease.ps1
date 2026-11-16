@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     一键产出 AMS 本地运行包（程序 + Web；不带 workspace\）。
 
@@ -469,10 +469,7 @@ if ([string]$backendBuildInfo.build_id -ne [string]$BuildId) {
     throw "后端构建号与发布名不一致：期望 $BuildId，EXE 自报 $($backendBuildInfo.build_id)"
 }
 Write-Step "后端构建身份：$($backendBuildInfo.build_id)"
-# 配置向导页的磁盘副本（exe 内嵌版兜底；磁盘版便于现场热替换——与 ops.html 同一套逻辑）
-$setupHtml = Join-Path $RepoRoot 'web\setup.html'
-if (Test-Path -LiteralPath $setupHtml) { Copy-Item -LiteralPath $setupHtml -Destination (Join-Path $webStage 'setup.html') -Force }
-else { Write-Warn2 "缺 $setupHtml —— 包内只有 exe 内嵌的向导页副本" }
+# 旧内嵌向导页 gen-model/web 已淘汰，由 deploy-dash 与 setup API 承担。
 # 浏览器包必须以当前页面 origin 为服务地址，不能把打包机的 127.0.0.1:9099/8022
 # 烘进发给别人的 ZIP。即使 -SkipBuild 复用旧 Web，也用前端仓当前入口覆盖。
 $browserIndex = Join-Path $PlantUiRoot 'web\public\index.html'
@@ -1164,8 +1161,8 @@ function Invoke-Smoke {
     return $result
 }
 
-# 冒烟第二腿（计划 2026-09-09 向导 §7）：出厂配置 + 哨兵起服务，考「设置模式」面——
-# /api/v1/health 报 mode=setup、/setup.html 200 且含向导标记。这一腿不连库、不扫描，几秒就完。
+# 冒烟第二腿（计划 2026-09-09 向导 §7）：出厂配置起服务，考「设置模式」面——
+# /api/v1/health 报 mode=setup、/api/v1/setup/state 200。这一腿不连库、不扫描，几秒就完。
 function Invoke-SetupSmoke {
     $exe = Join-Path $stage 'aios-database.exe'
     $listener = Get-NetTCPConnection -LocalPort $SmokeHttpPort -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -1202,9 +1199,9 @@ function Invoke-SetupSmoke {
             if ($proc.HasExited) { $result.reason = "backend exited $($proc.ExitCode)"; break }
             try {
                 $h = Invoke-WebRequest -Uri "http://127.0.0.1:$SmokeHttpPort/api/v1/health" -UseBasicParsing -TimeoutSec 3
-                $p = Invoke-WebRequest -Uri "http://127.0.0.1:$SmokeHttpPort/setup.html" -UseBasicParsing -TimeoutSec 3
-                if ($h.StatusCode -eq 200 -and $h.Content.Contains('"mode":"setup"') -and $p.Content.Contains('ams-setup-wizard')) {
-                    $result.status = 'passed'; $result.reason = 'health mode=setup + /setup.html 含向导标记'; break
+                $s = Invoke-WebRequest -Uri "http://127.0.0.1:$SmokeHttpPort/api/v1/setup/state" -UseBasicParsing -TimeoutSec 3
+                if ($h.StatusCode -eq 200 -and $h.Content.Contains('"mode":"setup"') -and $s.StatusCode -eq 200 -and $s.Content.Contains('"mode":"setup"')) {
+                    $result.status = 'passed'; $result.reason = 'health + /api/v1/setup/state 均报 mode=setup'; break
                 }
                 if ($h.StatusCode -eq 200 -and -not $h.Content.Contains('"mode":"setup"')) {
                     $result.reason = '起来了但不在设置模式（出厂配置该判「配置无效」）'; break

@@ -71,6 +71,12 @@ async function loadConfig() {
     byId('cfg-mdb').value = p.mdb || 'ALL';
     const svcs = {};
     for (const s of (res.services || [])) svcs[s.name] = s.port;
+    const db = res.database || {};
+    byId('cfg-db-host').value = db.host || '127.0.0.1';
+    byId('cfg-db-user').value = db.user || '';
+    const passEl = byId('cfg-db-pass');
+    passEl.value = '';
+    passEl.placeholder = db.password_set ? '已设置（留空保留原密码）' : '输入数据库密码（如 root）';
     byId('cfg-port-db').value = svcs.database || 8009;
     byId('cfg-port-be').value = svcs.backend || 8022;
     byId('cfg-port-rs').value = svcs.rs_server || 9098;
@@ -99,13 +105,20 @@ function readConfigForm() {
 }
 
 function readServicesForm() {
-  return {
+  const dbHost = byId('cfg-db-host').value.trim() || '127.0.0.1';
+  const dbUser = byId('cfg-db-user').value.trim();
+  const dbPass = byId('cfg-db-pass').value;
+  const out = {
     database: Number(byId('cfg-port-db').value),
     backend: Number(byId('cfg-port-be').value),
     rs_server: Number(byId('cfg-port-rs').value),
     frontend: Number(byId('cfg-port-fe').value),
-    loopback_only: byId('cfg-loopback').value === 'true'
+    loopback_only: byId('cfg-loopback').value === 'true',
+    database_host: dbHost
   };
+  if (dbUser) out.database_user = dbUser;
+  if (dbPass) out.database_password = dbPass;
+  return out;
 }
 
 function validateProjectAndPorts(proj, svcs, requireProject, guardObj) {
@@ -138,6 +151,19 @@ function validateProjectAndPorts(proj, svcs, requireProject, guardObj) {
   }
   for (const [label, val] of [['工程名称', proj.name], ['MDB 名称', proj.mdb], ['E3D 版本', proj.e3d_version]]) {
     if (/[\\/]/.test(String(val || ''))) return `${label} 不能包含斜杠`;
+  }
+  if (svcs && svcs.database_host != null) {
+    const host = String(svcs.database_host).trim();
+    if (!host) return '数据库 IP 不能为空（默认本机 127.0.0.1）';
+    if (host.length > 253) return '数据库 IP 不能超过 253 个字符';
+    if (/[\s"\\/\x00-\x1f\x7f]/.test(host)) return '数据库 IP 不能包含空白、引号、斜杠或控制字符';
+    if ((host.match(/:/g) || []).length === 1) return '数据库 IP 请只填地址或主机名，端口请在「数据库端口」里填';
+  }
+  for (const [label, val] of [['数据库用户名', svcs && svcs.database_user], ['数据库密码', svcs && svcs.database_password]]) {
+    if (val == null || val === '') continue;
+    const s = String(val);
+    if (s.length > 260) return `${label} 不能超过 260 个字符`;
+    if (/["\\\x00-\x1f\x7f]/.test(s)) return `${label} 不能包含双引号、反斜杠或控制字符`;
   }
   const ports = [
     ['数据库', svcs.database],

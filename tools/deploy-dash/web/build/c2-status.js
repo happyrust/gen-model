@@ -275,9 +275,8 @@ function deriveProblems(st, trend, live) {
     if ((bh.status && bh.status !== 'ok') || secs.length) {
       const closureBad = bh.mdb_closure_status && bh.mdb_closure_status !== 'ok';
       const why = closureBad ? '找不到工程目录' : (secs[0] || bh.status);
-      const beHref = st.urls ? safeUrl(st.urls.backend) : '';
       out.push({ rank: 5, sev: 'warn', key: 'degraded', svc: 'backend', why, text: `后端降级 · ${why}`, sub: secs.length ? '降级项：' + secs.join('、') : '',
-        act: beHref ? { label: '打开后端设置页', href: beHref } : null });
+        act: { label: '看工程配置', run: () => switchView('config') } });
     }
   }
   if (be && be.state === 'ok' && bh && bh.room_status === 'blocked') {
@@ -289,9 +288,8 @@ function deriveProblems(st, trend, live) {
   }
   const fails = (st.jobs_summary && st.jobs_summary.failures_24h) || [];
   if (fails.length) {
-    const opsHref = st.urls ? safeUrl(st.urls.ops) : '';
     out.push({ rank: 6, sev: 'bad', key: 'fails', text: `后端任务近 24 小时失败 ${fails.length} 次`, sub: fails[fails.length - 1].message || '',
-      act: opsHref ? { label: '打开运维面板', href: opsHref } : null });
+      act: { label: '看任务记录', run: () => switchView('jobs') } });
   }
   if (live) {
     for (const s of enabledSvcs(st)) {
@@ -832,9 +830,8 @@ function openFailList(anchor) {
   const st = lastStatus;
   const fails = (st && st.jobs_summary && st.jobs_summary.failures_24h) || [];
   const rows = fails.slice().reverse().map(f => `<div class="pop-row bad">${icon('x', 'sm')}<span class="pop-row-text">${esc(fmtShortTime(f.at))}　库 ${esc(f.dbnum)}<span class="pop-row-sub">${esc(f.message || '')}</span></span></div>`).join('');
-  const ops = safeUrl(st && st.urls && st.urls.ops);
   Pop.open(anchor, `<div class="pop-title">近 24 小时失败 ${fails.length} 次</div>${rows}`
-    + (ops ? `<div class="pop-sep"></div><a class="pop-item" href="${esc(ops)}" target="_blank" rel="noopener">${icon('ext')}打开运维面板</a>` : ''), { align: 'end' });
+    + `<div class="pop-sep"></div><button type="button" class="pop-item" onclick="Pop.close();switchView('jobs')">${icon('ext')}查看任务记录</button>`, { align: 'end' });
 }
 
 // —— 服务表 ——

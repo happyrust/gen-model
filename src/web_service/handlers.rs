@@ -1,6 +1,5 @@
 //! REST handlers：领域结构体 JSON 原样透传，服务层不做二次映射（spec §3）。
 
-use std::borrow::Cow;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -322,12 +321,6 @@ fn realtime_history_health() -> Value {
     })
 }
 
-/// 运维面板的内嵌副本。
-///
-/// 内嵌是为了部署：一个 exe 拷到现场就有面板，不必再同步一个目录，也不会出现
-/// 「后端升了、面板还是上一版」这种两份东西各走各的。
-const OPS_PANEL_EMBEDDED: &str = include_str!("../../web/ops.html");
-
 /// `plant-ui/web/public` 的发布包。资源保持在相邻的 plant-ui 工作树中，由
 /// `build-wasm.ps1` 生成；`include_bytes!` 使最终的 aios-database 不再依赖该目录。
 /// 运行时磁盘副本仍可覆盖这里的编译期快照。
@@ -515,47 +508,6 @@ pub async fn plant_ui_web(
         return web_response(asset.content_type, asset.bytes);
     }
     StatusCode::NOT_FOUND.into_response()
-}
-
-/// 面板正文与它的来源。磁盘副本优先。
-///
-/// 内嵌不能把「换面板不用重编」这条一起收走：现场改一句判决措辞、加一格显示，
-/// 落一个文件刷新就行，而重编一次是分钟级、还得停服务换 exe。所以 `ui_root`
-/// 下真有 `ops.html` 时以它为准——这也让今天靠目录部署的机器行为一字不变。
-///
-/// 每次请求现读而不是启动时定死：热替换的价值全在「不重启」上。
-fn ops_panel_body(ui_root: &std::path::Path) -> (Cow<'static, str>, &'static str) {
-    match std::fs::read_to_string(ui_root.join("ops.html")) {
-        Ok(body) => (Cow::Owned(body), "disk"),
-        Err(_) => (Cow::Borrowed(OPS_PANEL_EMBEDDED), "embedded"),
-    }
-}
-
-/// `GET /ops.html` —— 增量运行监控面板。
-///
-/// `Cache-Control: no-cache` 是内嵌引入的新坑的解药：页面此后跟着 exe 版本走，
-/// 浏览器缓存住旧的，升级完看到的还是上一版——而这一页正是用来回答「现在是什么
-/// 状态」的，它自己过期最要命。`x-ops-panel-source` 让人一眼分得出手上这份是
-/// 内嵌的还是磁盘覆盖的；两份内容不一致时，这是唯一说得清的地方。
-pub async fn ops_panel(State(state): State<AppState>) -> impl IntoResponse {
-    let (body, source) = ops_panel_body(&state.ui_root);
-    (
-        [
-            (
-                axum::http::header::CONTENT_TYPE,
-                axum::http::HeaderValue::from_static("text/html; charset=utf-8"),
-            ),
-            (
-                axum::http::header::CACHE_CONTROL,
-                axum::http::HeaderValue::from_static("no-cache"),
-            ),
-            (
-                axum::http::HeaderName::from_static("x-ops-panel-source"),
-                axum::http::HeaderValue::from_static(source),
-            ),
-        ],
-        body.into_owned(),
-    )
 }
 
 /// GET /api/v1/health
@@ -7856,68 +7808,6 @@ mod tests {
             assert!(
                 body.contains(field),
                 "delete response must expose {field}: {body}"
-            );
-        }
-    }
-
-    /// 面板内嵌进二进制之后，两件事都得钉住。
-    ///
-    /// 一是内嵌的确实是那一页：`include_str!` 指错文件、或者哪天 `web/ops.html`
-    /// 被清空，编译照过，直到有人打开一个白页才发现——而那多半发生在出事的时候。
-    ///
-    /// 二是磁盘副本仍然压过内嵌。这是「换面板不必重编」那条路，也是今天靠目录
-    /// 部署的机器行为不变的保证；反过来写（内嵌优先）会让现场落下去的文件毫无
-    /// 反应，且一点报错都没有。
-    #[test]
-    fn the_embedded_panel_is_real_and_a_disk_copy_still_wins() {
-        for marker in [
-            "<title>AIOS 数据库",
-            "id=\"dbnum-entry\"",
-            "id=\"lanes\"",
-            "/api/v1/queue",
-            "FOCUS_DBNUM",
-            "id=\"init-picker\"",
-            "initializeBatch",
-            "body:{ dbnums }",
-        ] {
-            assert!(
-                OPS_PANEL_EMBEDDED.contains(marker),
-                "内嵌的不是运维面板，缺 {marker}"
-            );
-        }
-
-        let root = std::env::temp_dir().join(format!(
-            "aios-ops-panel-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("temp ui root");
-
-        let (body, source) = ops_panel_body(&root);
-        assert_eq!(source, "embedded");
-        assert_eq!(body, OPS_PANEL_EMBEDDED, "没有磁盘副本时用内嵌那份");
-
-        std::fs::write(root.join("ops.html"), "<html>现场改过的那一版</html>")
-            .expect("write override");
-        let (body, source) = ops_panel_body(&root);
-        assert_eq!(source, "disk", "磁盘副本必须压过内嵌");
-        assert!(body.contains("现场改过的那一版"), "{body}");
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// 内嵌运维面板必须包含常驻房间模型状态卡、房间重建入口与降级放行确认字段。
-    #[test]
-    fn the_embedded_ops_panel_wires_room_resident_rebuild_and_degraded_ack() {
-        for marker in [
-            "room-resident",
-            "/api/v1/rooms/rebuild",
-            "allow_degraded_rooms",
-        ] {
-            assert!(
-                OPS_PANEL_EMBEDDED.contains(marker),
-                "web/ops.html 缺常驻房间接线：{marker}"
             );
         }
     }

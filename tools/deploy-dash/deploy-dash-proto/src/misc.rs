@@ -45,10 +45,32 @@ pub struct ConfigSummary {
     pub project_defaults: Option<ProjectInfo>,
     pub services: Vec<ServiceConfig>,
     pub listen: ListenConfig,
+    #[serde(default)]
+    pub database: DatabaseConfigSummary,
     pub guard: GuardConfig,
     pub init: InitConfig,
     pub backend_config: BackendConfigInfo,
     pub fs: FsConfig,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatabaseConfigSummary {
+    #[serde(default = "default_database_host")]
+    pub host: String,
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub password_set: bool,
+}
+
+impl Default for DatabaseConfigSummary {
+    fn default() -> Self {
+        Self { host: default_database_host(), user: String::new(), password_set: false }
+    }
+}
+
+fn default_database_host() -> String {
+    "127.0.0.1".into()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

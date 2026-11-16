@@ -306,7 +306,7 @@
 
 ### 6.3 `GET /v1/config`、`PUT /v1/config/project`、`PUT /v1/config/services`
 
-`GET /v1/config` → `ConfigSummary`：`project`、`project_defaults`（现在总是 `null`）、`services[] { name, enabled, port }`、`listen { loopback_only }`、`guard { min_commit_free_gb, abort_commit_free_gb, max_backend_gb, min_disk_free_gb, protect_ports[] }`、`init { dbnums[], auto_new }`、`backend_config { generated, drift[] }`、`fs { browse_roots[] }`。有 `stack.toml` 就读它的白名单字段（`[backend.env]`、`[rs_server.env]`、`config_set` 一概不读不发）；没有（mock、还没配置）就从快照里凑。
+`GET /v1/config` → `ConfigSummary`：`project`、`project_defaults`（现在总是 `null`）、`services[] { name, enabled, port }`、`listen { loopback_only }`、`database { host, user, password_set }`、`guard { min_commit_free_gb, abort_commit_free_gb, max_backend_gb, min_disk_free_gb, protect_ports[] }`、`init { dbnums[], auto_new }`、`backend_config { generated, drift[] }`、`fs { browse_roots[] }`。有 `stack.toml` 就读它的白名单字段（`[backend.env]`、`[rs_server.env]`、`config_set` 及数据库明文口令一概不读不发）；没有（mock、还没配置）就从快照里凑。
 
 `PUT /v1/config/project` 的请求体就是 `project` 那个对象，**外加 `confirm`**（和可选的 `note`），样例 `configure-request.json`：
 
@@ -316,7 +316,7 @@
 
 走 5.1 的同一条路（任务 `configure`），回 202 `JobAccepted`。
 
-`PUT /v1/config/services` 修改四服务端口、监听方式与站点名，请求体 `{ database, backend, rs_server, frontend, loopback_only?, stack_name?, reset_work? }`：
+`PUT /v1/config/services` 修改四服务端口、数据库连接（IP / 用户名 / 密码）、监听方式与站点名，请求体 `{ database, backend, rs_server, frontend, loopback_only?, database_host?, database_user?, database_password?, stack_name?, reset_work? }`：
 
 - 代理先拿 `submit` 锁：尚未采到第一份快照或有服务在跑 → 409 `services_running`；已有活跃任务 → 409 `busy`。
 - 校验四端口非 0、互不重复、不与代理自身监听端口冲突、不在 `stack.toml` 与 `stack.default.toml` 的 `protect_ports` 中；`stack_name` 不得含 `"`、`\` 或控制字符（违反一律回 400 `bad_request`，不静默跳过）。

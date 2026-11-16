@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use deploy_dash_proto as proto;
-use proto::{BackendConfigInfo, ConfigSummary, FsConfig, GuardConfig, InitConfig, ListenConfig, ProjectForm, ProjectInfo, ServiceConfig, SvcName};
+use proto::{BackendConfigInfo, ConfigSummary, DatabaseConfigSummary, FsConfig, GuardConfig, InitConfig, ListenConfig, ProjectForm, ProjectInfo, ServiceConfig, SvcName};
 
 use crate::backend::StackState;
 
@@ -44,6 +44,15 @@ fn num(v: Option<&toml::Value>) -> f64 {
     }
 }
 
+fn read_toml_file(path: &Path) -> Option<toml::Table> {
+    std::fs::read_to_string(path).ok()?.trim_start_matches('\u{feff}').parse::<toml::Table>().ok()
+}
+
+fn resolve_cfg_path(root: &Path, raw: &str) -> std::path::PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() { p.to_path_buf() } else { root.join(p) }
+}
+
 fn from_toml(t: &toml::Table, root: &Path) -> ConfigSummary {
     let section = |name: &str| t.get(name).and_then(|v| v.as_table());
     let project = section("project").map(|p| ProjectInfo {
@@ -70,6 +79,35 @@ fn from_toml(t: &toml::Table, root: &Path) -> ConfigSummary {
             ServiceConfig { name: *svc, enabled, port }
         })
         .collect();
+    let db_sec = section("database");
+    let db_host = db_sec.map(|s| text(s.get("host"))).unwrap_or_default().trim().to_string();
+    let db_host = if db_host.is_empty() { "127.0.0.1".into() } else { db_host };
+    let mut db_user = db_sec.map(|s| text(s.get("user"))).unwrap_or_default().trim().to_string();
+    let mut db_pass_set = db_sec.and_then(|s| s.get("password")).and_then(|v| v.as_str()).is_some_and(|v| !v.is_empty());
+    if db_user.is_empty() || !db_pass_set {
+        let be_work = section("backend")
+            .map(|b| text(b.get("work_dir")))
+            .filter(|s| !s.is_empty())
+            .map(|s| resolve_cfg_path(root, &s).join("DbOption.toml"))
+            .unwrap_or_else(|| root.join("work/backend/DbOption.toml"));
+        let tmpl = section("backend")
+            .map(|b| text(b.get("config_template")))
+            .filter(|s| !s.is_empty())
+            .map(|s| resolve_cfg_path(root, &s));
+        for cand in [Some(be_work), tmpl].into_iter().flatten() {
+            if let Some(tbl) = read_toml_file(&cand) {
+                if db_user.is_empty() {
+                    let u = text(tbl.get("v_user")).trim().to_string();
+                    if !u.is_empty() {
+                        db_user = u;
+                    }
+                }
+                if !db_pass_set && tbl.get("v_password").and_then(|v| v.as_str()).is_some_and(|v| !v.is_empty()) {
+                    db_pass_set = true;
+                }
+            }
+        }
+    }
     let guard = section("guard");
     let g = |k: &str| num(guard.and_then(|g| g.get(k)));
     let ints = |v: Option<&toml::Value>| -> Vec<i64> { v.and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_integer()).collect()).unwrap_or_default() };
@@ -82,6 +120,7 @@ fn from_toml(t: &toml::Table, root: &Path) -> ConfigSummary {
         project_defaults: None,
         services,
         listen: ListenConfig { loopback_only: section("listen").and_then(|l| l.get("loopback_only")).and_then(|v| v.as_bool()).unwrap_or(false) },
+        database: DatabaseConfigSummary { host: db_host, user: db_user, password_set: db_pass_set },
         guard: GuardConfig {
             min_commit_free_gb: g("min_commit_free_gb"),
             abort_commit_free_gb: g("abort_commit_free_gb"),
@@ -143,7 +182,7 @@ pub fn check_project(p: &ProjectForm) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct ServicesPortUpdate {
     pub database: u16,
     pub backend: u16,
@@ -155,6 +194,12 @@ pub struct ServicesPortUpdate {
     pub stack_name: Option<String>,
     #[serde(default)]
     pub reset_work: bool,
+    #[serde(default)]
+    pub database_host: Option<String>,
+    #[serde(default)]
+    pub database_user: Option<String>,
+    #[serde(default)]
+    pub database_password: Option<String>,
 }
 
 fn set_toml_top_level_kv(src: &str, key: &str, value_literal: &str) -> String {
@@ -249,6 +294,20 @@ fn check_toml_safe_str(field: &str, val: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn check_toml_host(field: &str, val: &str) -> Result<(), String> {
+    check_toml_safe_str(field, val)?;
+    if val.len() > 253 {
+        return Err(format!("{field} 不能超过 253 个字符"));
+    }
+    if val.chars().any(|c| c.is_whitespace() || c == '/') {
+        return Err(format!("{field} 不能包含空白或斜杠"));
+    }
+    if val.matches(':').count() == 1 {
+        return Err(format!("{field} 请只填 IP 或主机名，不要带端口"));
+    }
+    Ok(())
+}
+
 pub fn update_services_toml(stack_toml: &Path, u: &ServicesPortUpdate) -> Result<(), String> {
     update_services_toml_with_agent_port(stack_toml, u, None)
 }
@@ -270,6 +329,28 @@ pub fn update_services_toml_with_agent_port(stack_toml: &Path, u: &ServicesPortU
             }
         }
     }
+    let db_host = match u.database_host.as_deref().map(str::trim) {
+        Some("") => Some("127.0.0.1".to_string()),
+        Some(h) => {
+            check_toml_host("database.host", h)?;
+            Some(h.to_string())
+        }
+        None => None,
+    };
+    let db_user = match u.database_user.as_deref().map(str::trim) {
+        Some("") | None => None,
+        Some(user) => {
+            check_toml_safe_str("database.user", user)?;
+            Some(user.to_string())
+        }
+    };
+    let db_pass = match u.database_password.as_deref() {
+        Some("") | None => None,
+        Some(pass) => {
+            check_toml_safe_str("database.password", pass)?;
+            Some(pass.to_string())
+        }
+    };
     let def_path = stack_toml.with_file_name("stack.default.toml");
     let src = if stack_toml.is_file() {
         std::fs::read_to_string(stack_toml).map_err(|e| format!("读取 stack.toml 失败: {e}"))?
@@ -294,6 +375,15 @@ pub fn update_services_toml_with_agent_port(stack_toml: &Path, u: &ServicesPortU
     let mut next = src.trim_start_matches('\u{feff}').to_string();
     for (sec, p) in ports {
         next = set_toml_section_kv(&next, sec, "port", &p.to_string());
+    }
+    if let Some(h) = db_host.as_deref() {
+        next = set_toml_section_kv(&next, "database", "host", &format!("\"{h}\""));
+    }
+    if let Some(user) = db_user.as_deref() {
+        next = set_toml_section_kv(&next, "database", "user", &format!("\"{user}\""));
+    }
+    if let Some(pass) = db_pass.as_deref() {
+        next = set_toml_section_kv(&next, "database", "password", &format!("\"{pass}\""));
     }
     next = set_toml_section_kv(&next, "listen", "loopback_only", if u.loopback_only { "true" } else { "false" });
     if let Some(raw) = u.stack_name.as_deref() {
@@ -336,6 +426,19 @@ pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String>
     let be_port = port_of("backend", 8022)?;
     let rs_port = port_of("rs_server", 9098)?;
 
+    let db_sec = sec("database");
+    let db_host = db_sec.map(|d| text(d.get("host"))).unwrap_or_default().trim().to_string();
+    let db_host = if db_host.is_empty() { "127.0.0.1".into() } else { db_host };
+    check_toml_host("database.host", &db_host)?;
+    let db_user = db_sec.map(|d| text(d.get("user"))).unwrap_or_default().trim().to_string();
+    if !db_user.is_empty() {
+        check_toml_safe_str("database.user", &db_user)?;
+    }
+    let db_pass = db_sec.and_then(|d| d.get("password")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if !db_pass.is_empty() {
+        check_toml_safe_str("database.password", &db_pass)?;
+    }
+
     let proj = sec("project");
     let e3d_root = proj.map(|p| text(p.get("e3d_root")).replace('\\', "/")).unwrap_or_default();
     let proj_name = proj.map(|p| text(p.get("name"))).unwrap_or_default();
@@ -369,7 +472,10 @@ pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String>
         }
         s = set_toml_top_level_kv(&s, "mdb_name", &format!("\"{proj_mdb}\""));
         if !e3d_ver.is_empty() { s = set_toml_top_level_kv(&s, "e3d_version", &format!("\"{e3d_ver}\"")); }
+        s = set_toml_top_level_kv(&s, "v_ip", &format!("\"{db_host}\""));
         s = set_toml_top_level_kv(&s, "v_port", &db_port.to_string());
+        if !db_user.is_empty() { s = set_toml_top_level_kv(&s, "v_user", &format!("\"{db_user}\"")); }
+        if !db_pass.is_empty() { s = set_toml_top_level_kv(&s, "v_password", &format!("\"{db_pass}\"")); }
         s = set_toml_top_level_kv(&s, "http_api_addr", &format!("\"{bind_host}:{be_port}\""));
         s = set_toml_top_level_kv(&s, "server_release_ip", &format!("\"{bind_host}:{be_port}\""));
         std::fs::write(&be_path, s.as_bytes()).map_err(|e| format!("写入 backend DbOption.toml 失败: {e}"))?;
@@ -387,7 +493,10 @@ pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String>
         }
         s = set_toml_top_level_kv(&s, "mdb_name", &format!("\"{proj_mdb}\""));
         if !e3d_ver.is_empty() { s = set_toml_top_level_kv(&s, "e3d_version", &format!("\"{e3d_ver}\"")); }
+        s = set_toml_top_level_kv(&s, "v_ip", &format!("\"{db_host}\""));
         s = set_toml_top_level_kv(&s, "v_port", &db_port.to_string());
+        if !db_user.is_empty() { s = set_toml_top_level_kv(&s, "v_user", &format!("\"{db_user}\"")); }
+        if !db_pass.is_empty() { s = set_toml_top_level_kv(&s, "v_password", &format!("\"{db_pass}\"")); }
         s = set_toml_top_level_kv(&s, "http_api_addr", &format!("\"{bind_host}:{be_port}\""));
         s = set_toml_top_level_kv(&s, "server_release_ip", &format!("\"{bind_host}:{rs_port}\""));
         s = set_toml_top_level_kv(&s, "aios_database_url", &format!("\"http://127.0.0.1:{be_port}\""));
@@ -445,12 +554,25 @@ mod tests {
         let toml_p = dir.join("stack.toml");
         std::fs::write(&def, "[guard]\nprotect_ports = [9999]\n[database]\nport = 8009\n[backend]\nport = 8022\n[rs_server]\nport = 9098\n[frontend]\nport = 3100\n").unwrap();
 
-        let base = ServicesPortUpdate { database: 18009, backend: 18022, rs_server: 19098, frontend: 13100, loopback_only: true, stack_name: Some("s1".into()), reset_work: false };
+        let base = ServicesPortUpdate {
+            database: 18009,
+            backend: 18022,
+            rs_server: 19098,
+            frontend: 13100,
+            loopback_only: true,
+            stack_name: Some("s1".into()),
+            reset_work: false,
+            database_host: Some("127.0.0.1".into()),
+            database_user: Some("dbadmin".into()),
+            database_password: Some("supersecret99".into()),
+        };
         // stack_name 含反斜杠或引号：不能静默跳过，直接回 Err
         let inj = ServicesPortUpdate { stack_name: Some("bad\\".into()), ..base.clone() };
         assert!(update_services_toml_with_agent_port(&toml_p, &inj, Some(8600)).unwrap_err().contains("反斜杠"));
         let quote_inj = ServicesPortUpdate { stack_name: Some("a\"b".into()), ..base.clone() };
         assert!(update_services_toml_with_agent_port(&toml_p, &quote_inj, Some(8600)).is_err());
+        let host_inj = ServicesPortUpdate { database_host: Some("127.0.0.1:8009".into()), ..base.clone() };
+        assert!(update_services_toml_with_agent_port(&toml_p, &host_inj, Some(8600)).is_err());
 
         // stack.default.toml 的 protect_ports 也要拦截
         let prot_hit = ServicesPortUpdate { database: 9999, ..base.clone() };
@@ -464,8 +586,29 @@ mod tests {
         std::fs::create_dir_all(dir.join("work/backend")).unwrap();
         std::fs::write(dir.join("work/backend/DbOption.toml"), "v_port = 8009\n").unwrap();
         update_services_toml_with_agent_port(&toml_p, &base, Some(8600)).unwrap();
-        assert!(std::fs::read_to_string(&toml_p).unwrap().contains("name = \"s1\""));
-        assert!(std::fs::read_to_string(dir.join("work/backend/DbOption.toml")).unwrap().contains("v_port = 18009"));
+        let toml_saved = std::fs::read_to_string(&toml_p).unwrap();
+        assert!(toml_saved.contains("name = \"s1\""));
+        assert!(toml_saved.contains("host = \"127.0.0.1\""));
+        assert!(toml_saved.contains("user = \"dbadmin\""));
+        let dbopt_saved = std::fs::read_to_string(dir.join("work/backend/DbOption.toml")).unwrap();
+        assert!(dbopt_saved.contains("v_port = 18009"));
+        assert!(dbopt_saved.contains("v_ip = \"127.0.0.1\""));
+        assert!(dbopt_saved.contains("v_user = \"dbadmin\""));
+        assert!(dbopt_saved.contains("v_password = \"supersecret99\""));
+
+        // GET /v1/config 摘要不得回传明文密码
+        let cfg_sum = summary(&toml_p, &dir, None, &[], "0.1.0");
+        assert_eq!(cfg_sum.database.host, "127.0.0.1");
+        assert_eq!(cfg_sum.database.user, "dbadmin");
+        assert!(cfg_sum.database.password_set);
+        let cfg_json = serde_json::to_string(&cfg_sum).unwrap();
+        assert!(!cfg_json.contains("supersecret99"), "摘要绝不能泄漏数据库密码");
+
+        // 留空密码再保存一次：保留原密码不被清空
+        let keep_pass = ServicesPortUpdate { database_password: None, database_host: Some("10.0.0.8".into()), ..base.clone() };
+        update_services_toml_with_agent_port(&toml_p, &keep_pass, Some(8600)).unwrap();
+        assert!(std::fs::read_to_string(dir.join("work/backend/DbOption.toml")).unwrap().contains("v_password = \"supersecret99\""));
+        assert!(std::fs::read_to_string(dir.join("work/backend/DbOption.toml")).unwrap().contains("v_ip = \"10.0.0.8\""));
 
         // sync_work_dboptions 拦截非法 project 字段
         std::fs::write(&toml_p, "[project]\nname = \"evil\\\\\"\ncode = \"abc\"\n").unwrap();
