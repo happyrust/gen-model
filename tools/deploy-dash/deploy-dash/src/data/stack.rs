@@ -1446,9 +1446,13 @@ fn check_health(cfg: &StackToml, web_version: &str, svc: Svc) -> Health {
     }
 }
 
-/// 和 stack.ps1 status 取法一致：nginx 读包里的 www\version.json，开发服务器读前端源码的 package.json。
-fn frontend_version(root: &Path, cfg: &StackToml) -> String {
-    let file = if cfg.frontend_dev { cfg.frontend_root.join("package.json") } else { root.join("www").join("version.json") };
+/// 和 stack.ps1 status 取法一致：都在 [frontend] root 下读，nginx 读 version.json，开发服务器读 package.json。
+/// 没写 root 就不读：空路径再拼文件名会按进程当前目录去找。
+fn frontend_version(cfg: &StackToml) -> String {
+    if cfg.frontend_root.as_os_str().is_empty() {
+        return String::new();
+    }
+    let file = cfg.frontend_root.join(if cfg.frontend_dev { "package.json" } else { "version.json" });
     std::fs::read_to_string(file).ok().and_then(|t| Json::parse(&t).ok()).map(|j| j.get("version").text()).unwrap_or_default()
 }
 
@@ -1511,7 +1515,7 @@ impl Poller {
             s.cfg = cfg.clone();
             (s.active_job, s.jobs_stale, s.dbnums_until)
         };
-        let web_version = frontend_version(&self.shared.root, &cfg);
+        let web_version = frontend_version(&cfg);
         let state = read_state(&self.shared.root);
         let owners = winsys::listening_port_owners();
         let cores = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1);
@@ -2125,10 +2129,30 @@ mod tests {
             let mut s = s;
             std::io::Write::write_all(&mut s, format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
         });
-        let h = check_health(&cfg, &frontend_version(&root, &cfg), Svc::Frontend);
-        server.join().unwrap();
+        let h = check_health(&cfg, &frontend_version(&cfg), Svc::Frontend);
+        // 先断言再 join：探测没连上时 check_health 只回失败，服务线程还卡在 accept，先 join 会挂住。
         assert!(h.ok, "{}", h.reason);
         assert_eq!(h.version, "plant3d-web 0.2.10（开发服务器）");
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 版本和 stack.ps1 status 一样从 [frontend] root 下取：nginx 读 version.json（root 不必叫 www）；没配前端就不读文件。
+    #[test]
+    fn frontend_version_reads_under_the_frontend_root() {
+        let root = fresh_root("frontend-version");
+        std::fs::create_dir_all(root.join("site")).unwrap();
+        std::fs::write(root.join("site").join("version.json"), r#"{"version":"0.2.11"}"#).unwrap();
+        let p = root.join("stack.toml");
+        std::fs::write(&p, "[frontend]\nkind = \"nginx\"\nroot = \"site\"\nport = 3100\n").unwrap();
+        let cfg = parse_stack_toml(&p);
+        assert!(!cfg.frontend_dev);
+        assert_eq!(frontend_version(&cfg), "0.2.11");
+
+        std::fs::write(&p, "[stack]\nname = \"no-frontend\"\n").unwrap();
+        let cfg = parse_stack_toml(&p);
+        assert!(cfg.frontend_root.as_os_str().is_empty());
+        assert_eq!(frontend_version(&cfg), "");
         let _ = std::fs::remove_dir_all(&root);
     }
 
