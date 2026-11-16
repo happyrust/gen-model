@@ -344,7 +344,7 @@ Test 'rs-server 起好之后看 plant-ui：启动配置带 assets_url、网页�
     Assert-NotMatch ($script:GenSaid -join "`n") '注意' '不下结论，不提醒'
 }
 
-Test '冒烟第 0 层有一项「rs-server 的 plant-ui 网页包认 assets_url」：认的过；旧包、取不到包的不过（退出码 5）；旧版 rs-server、没法看的跳过；入口没给它网页包、rs-server 没起的不列' {
+Test '冒烟第 0 层有一项「rs-server 的网页包认 assets_url」：认的过；旧包、取不到包的不过（退出码 5）；旧版 rs-server、没法看的跳过；入口没给它网页包、rs-server 没起的不列' {
     $env0 = New-GenRoot
     $own = Join-Path $env0.Root 'rs-server\web'
     Write-TestFile (Join-Path $own 'pkg\rs-plant.js') '// 假的'
@@ -372,8 +372,9 @@ Test '冒烟第 0 层有一项「rs-server 的 plant-ui 网页包认 assets_url�
     $script:GenHttp["$base/metadata"] = @{ Ok = $true; Status = 200; Body = '<html></html>'; Bytes = 13; Error = '' }
     $script:GenHttp["$base/pkg/rs-plant.js"] = @{ Ok = $true; Status = 200; Body = '// js'; Bytes = 5; Error = '' }
     $script:GenHttp["$base/config.json"] = @{ Ok = $true; Status = 200; Body = $pointed; Bytes = $pointed.Length; Error = '' }
-    $item = 'rs-server 的 plant-ui 网页包认 assets_url'
+    $item = 'rs-server 的网页包认 assets_url'
     $itemPattern = [regex]::Escape($item)
+    Assert-True ((Get-DisplayWidth $item) -le 40) '这一项的名字不超出结果表里名字那一列（40 格），后面的说明才和别的行对得齐'
     # 做一次第 0 层的冒烟。返回 @{ Code 退出码; Line 这一项的那一行（没列就是空串）; All 全部输出 }
     function Invoke-GenSmoke($Cfg) {
         $script:GenSaid.Clear()
