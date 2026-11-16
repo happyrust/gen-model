@@ -1434,16 +1434,45 @@ fn check_health(cfg: &StackToml, web_version: &str, svc: Svc) -> Health {
             Err(e) => fail(format!("没有应答（{e:#}）")),
         },
         // 前端开发服务器（Vite）只在 Accept 含 text/html 或 */* 时回首页，只要 JSON 就回 404。
-        Svc::Frontend => match http::request_with("GET", port, "/", None, &[("Accept", "text/html".into())], Duration::from_secs(3)) {
-            Ok(r) if r.ok() && r.body.contains("id=\"app\"") => {
-                let kind = if cfg.frontend_dev { "开发服务器" } else { "nginx" };
-                Health { ok: true, version: format!("plant3d-web {web_version}（{kind}）"), reason: String::new(), json: None }
+        Svc::Frontend => {
+            let t0 = Instant::now();
+            match http::request_with("GET", port, "/", None, &[("Accept", "text/html".into())], Duration::from_secs(3)) {
+                Ok(r) if r.ok() && r.body.contains("id=\"app\"") => {
+                    // 合计按 5 秒算（和后端检查同一上限）：转发的健康检查用首页剩下的时间，至少 2 秒。
+                    let left = Duration::from_secs(5).saturating_sub(t0.elapsed()).max(Duration::from_secs(2));
+                    match forwarded_backend_problem(cfg, port, left) {
+                        Some(reason) => fail(reason),
+                        None => {
+                            let kind = if cfg.frontend_dev { "开发服务器" } else { "nginx" };
+                            Health { ok: true, version: format!("plant3d-web {web_version}（{kind}）"), reason: String::new(), json: None }
+                        }
+                    }
+                }
+                Ok(r) if r.ok() => fail("应答不是前端首页（里面没有 id=\"app\"）".into()),
+                Ok(r) => fail(format!("首页回 HTTP {}", r.status)),
+                Err(e) => fail(format!("没有应答（{e:#}）")),
             }
-            Ok(r) if r.ok() => fail("应答不是前端首页（里面没有 id=\"app\"）".into()),
-            Ok(r) => fail(format!("首页回 HTTP {}", r.status)),
-            Err(e) => fail(format!("没有应答（{e:#}）")),
-        },
+        }
     }
+}
+
+/// 和 stack.ps1 status 一样：经前端转发问一次后端健康检查，确认接口请求转给的是本套的后端。
+/// 路径也照它：开发服务器是 /gm/api/v1/health，nginx 是 /api/v1/health；配置向导模式（setup）不核端口。没问题回 None。
+fn forwarded_backend_problem(cfg: &StackToml, port: u16, timeout: Duration) -> Option<String> {
+    let path = if cfg.frontend_dev { "/gm/api/v1/health" } else { "/api/v1/health" };
+    let r = match http::get(port, path, timeout) {
+        Ok(r) => r,
+        Err(e) => return Some(format!("首页有了，但经前端转发的后端健康检查没通（{e:#}）")),
+    };
+    let Some(j) = r.json() else {
+        return Some(format!("首页有了，但经前端转发的后端健康检查没有拿到正常应答（HTTP {}）。多半是后端没在跑", r.status));
+    };
+    let backend = cfg.ports[Svc::Backend.index()];
+    let bind = j.at(&["http", "bind_addr"]).text();
+    if j.get("mode").str() != Some("setup") && !bind.ends_with(&format!(":{backend}")) {
+        return Some(format!("前端把接口请求转给了别的后端（那一个监听「{bind}」），不是本套的 {backend}"));
+    }
+    None
 }
 
 /// 和 stack.ps1 status 取法一致：都在 [frontend] root 下读，nginx 读 version.json，开发服务器读 package.json。
@@ -1461,7 +1490,7 @@ fn checked_text(svc: Svc, port: u16) -> String {
         Svc::Database => format!("GET http://127.0.0.1:{port}/version 要回 2.1.x 的版本号"),
         Svc::Backend => format!("GET http://127.0.0.1:{port}/api/v1/health 要有应答，并且已经连上数据库"),
         Svc::RsServer => format!("GET http://127.0.0.1:{port}/api/metadata/meta 要有应答"),
-        Svc::Frontend => format!("GET http://127.0.0.1:{port}/ 要回 plant3d-web 首页"),
+        Svc::Frontend => format!("GET http://127.0.0.1:{port}/ 要回 plant3d-web 首页，并且经它转发的 /api/v1/health 来自本套的后端"),
     }
 }
 
@@ -2096,6 +2125,42 @@ mod tests {
         Worker::new(StackOptions { root: root.to_path_buf(), jobs_dir: root.join("jobs") }, ui, me, shared)
     }
 
+    /// 仿前端：`/` 照 Vite 的规矩回首页（Accept 里没有 text/html、*/* 就 404），`health_path` 回 `health`，当作经它转发的后端应答。
+    /// 正好接两个请求：先首页，再转发的健康检查。
+    fn fake_frontend(health_path: &'static str, health_status: &'static str, health: &'static str) -> (u16, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("绑空闲端口");
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (s, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(s.try_clone().unwrap());
+                let mut request_line = String::new();
+                std::io::BufRead::read_line(&mut reader, &mut request_line).unwrap();
+                let path = request_line.split_whitespace().nth(1).unwrap_or_default().to_string();
+                let mut accept = String::new();
+                loop {
+                    let mut line = String::new();
+                    std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("accept:") {
+                        accept = v.trim().to_string();
+                    }
+                }
+                let page = accept.is_empty() || accept.contains("text/html") || accept.contains("*/*");
+                let (status, body) = match path.as_str() {
+                    "/" if page => ("200 OK", "<div id=\"app\"></div>"),
+                    p if p == health_path => (health_status, health),
+                    _ => ("404 Not Found", ""),
+                };
+                let mut s = s;
+                std::io::Write::write_all(&mut s, format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+            }
+        });
+        (port, server)
+    }
+
     /// 照 Vite 的规矩回应的前端：Accept 里没有 text/html、*/* 就不回首页。面板要判它正常，版本读源码的 package.json。
     #[test]
     fn a_vite_dev_frontend_passes_the_probe() {
@@ -2108,32 +2173,38 @@ mod tests {
         assert!(cfg.frontend_dev, "没写 kind 按 vite-dev");
         assert_eq!(cfg.frontend_root, root.join("web"));
 
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("绑空闲端口");
-        cfg.ports[Svc::Frontend.index()] = listener.local_addr().unwrap().port();
-        let server = std::thread::spawn(move || {
-            let (s, _) = listener.accept().unwrap();
-            let mut reader = std::io::BufReader::new(s.try_clone().unwrap());
-            let mut accept = String::new();
-            loop {
-                let mut line = String::new();
-                std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
-                if line.trim().is_empty() {
-                    break;
-                }
-                if let Some(v) = line.to_ascii_lowercase().strip_prefix("accept:") {
-                    accept = v.trim().to_string();
-                }
-            }
-            let page = accept.is_empty() || accept.contains("text/html") || accept.contains("*/*");
-            let (status, body) = if page { ("200 OK", "<div id=\"app\"></div>") } else { ("404 Not Found", "") };
-            let mut s = s;
-            std::io::Write::write_all(&mut s, format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
-        });
+        let (port, server) = fake_frontend("/gm/api/v1/health", "200 OK", r#"{"http":{"bind_addr":"0.0.0.0:8022"}}"#);
+        cfg.ports[Svc::Frontend.index()] = port;
         let h = check_health(&cfg, &frontend_version(&cfg), Svc::Frontend);
         // 先断言再 join：探测没连上时 check_health 只回失败，服务线程还卡在 accept，先 join 会挂住。
         assert!(h.ok, "{}", h.reason);
         assert_eq!(h.version, "plant3d-web 0.2.10（开发服务器）");
         server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 经前端转发的健康检查要来自本套的后端（和 stack.ps1 status 一样）：转给了别的后端、转发没拿到 JSON 都判异常；配置向导模式不核端口。
+    #[test]
+    fn the_frontend_must_forward_to_this_stacks_backend() {
+        let root = fresh_root("frontend-forward");
+        let p = root.join("stack.toml");
+        std::fs::write(&p, "[backend]\nport = 18722\n[frontend]\nkind = \"nginx\"\nroot = \"www\"\nport = 3100\n").unwrap();
+        let mut cfg = parse_stack_toml(&p);
+        for (status, health, problem) in [
+            ("200 OK", r#"{"http":{"bind_addr":"0.0.0.0:18722"}}"#, None),
+            ("200 OK", r#"{"mode":"setup","http":{"bind_addr":"0.0.0.0:8022"}}"#, None),
+            ("200 OK", r#"{"http":{"bind_addr":"0.0.0.0:8022"}}"#, Some("转给了别的后端")),
+            ("502 Bad Gateway", "<html>502 Bad Gateway</html>", Some("多半是后端没在跑")),
+        ] {
+            let (port, server) = fake_frontend("/api/v1/health", status, health);
+            cfg.ports[Svc::Frontend.index()] = port;
+            let h = check_health(&cfg, "", Svc::Frontend);
+            match problem {
+                None => assert!(h.ok, "{health}：{}", h.reason),
+                Some(want) => assert!(!h.ok && h.reason.contains(want), "{health}：{}", h.reason),
+            }
+            server.join().unwrap();
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
