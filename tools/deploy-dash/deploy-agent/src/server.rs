@@ -1888,7 +1888,16 @@ async fn h_config_services(sh: &Arc<Shared>, req: &Request) -> Response {
             sh.audit(
                 req,
                 "config.services",
-                serde_json::json!({"database": u.database, "backend": u.backend, "rs_server": u.rs_server, "frontend": u.frontend, "loopback_only": u.loopback_only}),
+                serde_json::json!({
+                    "database": u.database,
+                    "backend": u.backend,
+                    "rs_server": u.rs_server,
+                    "frontend": u.frontend,
+                    "loopback_only": u.loopback_only,
+                    "database_host": u.database_host,
+                    "database_user": u.database_user,
+                    "database_password_updated": u.database_password.as_deref().is_some_and(|p| !p.is_empty()),
+                }),
                 None,
                 None,
                 "ok",

@@ -346,10 +346,17 @@ function Get-StackConfig([string]$Path) {
     Assert-Type $listen 'listen' 'loopback_only' 'bool'
 
     $database = Get-Opt $raw 'database'
-    Assert-KnownKeys $database 'database' @('exe', 'host', 'port', 'data_dir', 'env')
-    Assert-Required $database 'database' @('exe', 'port')
-    foreach ($k in 'exe', 'host', 'data_dir') { Assert-Type $database 'database' $k 'string' }
+    Assert-KnownKeys $database 'database' @('enabled', 'exe', 'host', 'port', 'user', 'password', 'data_dir', 'env')
+    Assert-Type $database 'database' 'enabled' 'bool'
+    foreach ($k in 'exe', 'host', 'user', 'password', 'data_dir') { Assert-Type $database 'database' $k 'string' }
     Assert-Type $database 'database' 'port' 'int'
+    $dbEnabled = [bool](Get-Opt $database 'enabled' $true)
+    $dbHostRaw = [string](Get-Opt $database 'host' '127.0.0.1')
+    if ($dbEnabled -and (Test-IsLocalHost $dbHostRaw)) {
+        Assert-Required $database 'database' @('exe', 'port')
+    } else {
+        Assert-Required $database 'database' @('port')
+    }
 
     $backend = Get-Opt $raw 'backend'
     Assert-KnownKeys $backend 'backend' @('exe', 'port', 'work_dir', 'config_template', 'resource_dir', 'schema_root', 'plant_ui_web_root', 'rvm_check_dir', 'watch_dbnums', 'env', 'config_set')
@@ -454,9 +461,12 @@ function Get-StackConfig([string]$Path) {
         }
         LoopbackOnly = [bool](Get-Opt $listen 'loopback_only' $false)
         Database = @{
-            Exe = Resolve-StackPath ([string]$database['exe']) $root
-            Host = [string](Get-Opt $database 'host' '127.0.0.1')
+            Enabled = $dbEnabled
+            Exe = if ($database['exe']) { Resolve-StackPath ([string]$database['exe']) $root } else { '' }
+            Host = $dbHostRaw
             Port = [int]$database['port']
+            User = [string](Get-Opt $database 'user' '')
+            Password = [string](Get-Opt $database 'password' '')
             DataDir = Resolve-StackPath ([string](Get-Opt $database 'data_dir' 'data/surreal')) $root
             Env = ConvertTo-EnvTable (Get-Opt $database 'env') 'database.env'
         }
@@ -533,8 +543,35 @@ function Get-StackConfig([string]$Path) {
 # 全部可能的服务名，按起的顺序。停的时候倒过来。
 $script:AllServiceNames = @('database', 'backend', 'rs_server', 'frontend')
 
+function Test-IsLocalHost([string]$HostAddr) {
+    $h = if ($null -eq $HostAddr) { '' } else { $HostAddr.Trim() }
+    if (-not $h) { return $true }
+    if (@('127.0.0.1', 'localhost', '0.0.0.0', '::', '::1', '[::1]') -contains $h.ToLowerInvariant()) { return $true }
+    if ($h -ieq [Environment]::MachineName) { return $true }
+    try {
+        $ip = $null
+        if ([System.Net.IPAddress]::TryParse($h, [ref]$ip)) {
+            foreach ($nic in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+                foreach ($uni in $nic.GetIPProperties().UnicastAddresses) {
+                    if ($uni.Address.Equals($ip)) { return $true }
+                }
+            }
+            return $false
+        }
+    } catch { }
+    return $false
+}
+
+function Test-IsManagedDatabase($Cfg) {
+    if ($null -eq $Cfg -or $null -eq $Cfg.Database) { return $true }
+    if ($Cfg.Database.ContainsKey('Enabled') -and -not $Cfg.Database.Enabled) { return $false }
+    return (Test-IsLocalHost $Cfg.Database.Host)
+}
+
 function Get-ServiceNames($Cfg) {
-    $names = @('database', 'backend')
+    $names = @()
+    if (Test-IsManagedDatabase $Cfg) { $names += 'database' }
+    $names += 'backend'
     if ($Cfg.RsServer.Enabled) { $names += 'rs_server' }
     if ($Cfg.Frontend.Enabled) { $names += 'frontend' }
     return ,$names
@@ -1415,6 +1452,15 @@ function Initialize-BackendFiles($Cfg) {
         $keys = Get-BackendConfigKeys $Cfg
         foreach ($key in $keys.Keys) { Set-TomlTopLevelKey $lines $key $keys[$key] }
         $changed = @($keys.Keys)
+        # 账号口令不放进 Get-BackendConfigKeys（避免 stack config 明文回显），只在配置了 [database] user/password 时写入模板。
+        if ($Cfg.Database.User) {
+            Set-TomlTopLevelKey $lines 'v_user' $Cfg.Database.User
+            $changed += 'v_user'
+        }
+        if ($Cfg.Database.Password) {
+            Set-TomlTopLevelKey $lines 'v_password' $Cfg.Database.Password
+            $changed += 'v_password'
+        }
         # 「核对」（RVM 比对）的产物目录：明确写成数据目录下面的那一个。不写的话后端按自己程序所在的位置定
         # （程序目录\output\rvm-check），换一版程序目录之后，以前的产物在界面上就下载不到了。
         if ($Cfg.Backend.RvmCheckDir) {
@@ -1432,6 +1478,18 @@ function Initialize-BackendFiles($Cfg) {
     $addr = Get-TomlTopLevelText $configFile 'http_api_addr'
     if ("$vPort" -ne "$($Cfg.Database.Port)" -or "$vIp" -ne $Cfg.Database.Host) {
         Stop-Stack "后端配置 $configFile 里要连的数据库是 ${vIp}:$vPort，而 stack 配置里是 $($Cfg.Database.Host):$($Cfg.Database.Port)。两边不一致，不起后端。想按 stack 配置重新生成，就先把那份后端配置挪走" 2
+    }
+    if ($Cfg.Database.User) {
+        $vUser = Get-TomlTopLevelText $configFile 'v_user'
+        if ("$vUser" -ne $Cfg.Database.User) {
+            Stop-Stack "后端配置 $configFile 里数据库用户是「$vUser」，而 stack 配置里是「$($Cfg.Database.User)」。两边不一致，不起后端。想按 stack 配置重新生成，就先把那份后端配置挪走" 2
+        }
+    }
+    if ($Cfg.Database.Password) {
+        $vPass = Get-TomlTopLevelText $configFile 'v_password'
+        if ("$vPass" -ne $Cfg.Database.Password) {
+            Stop-Stack "后端配置 $configFile 里的数据库密码与 stack 配置 [database] password 不一致，不起后端。想按 stack 配置重新生成，就先把那份后端配置挪走" 2
+        }
     }
     if (-not "$addr".EndsWith(':' + $Cfg.Backend.Port)) {
         Stop-Stack "后端配置 $configFile 里的监听地址是 $addr，而 stack 配置里后端端口是 $($Cfg.Backend.Port)。两边不一致，不起后端" 2
@@ -1705,11 +1763,14 @@ function Initialize-RsServerFiles($Cfg) {
         Say "  rs-server 的配置已生成：$configFile（库地址、账号、项目照后端那份；MySQL 和数据中心平台几项留空）"
     }
     # 两边必须连同一个库；监听端口必须和 stack 配置一致。
-    foreach ($key in 'v_ip', 'v_port', 'surreal_ns', 'project_name') {
+    foreach ($key in 'v_ip', 'v_port', 'v_user', 'surreal_ns', 'project_name') {
         $a = Get-TomlTopLevelText $configFile $key
         $b = Get-TomlTopLevelText $backendConfig $key
         if ("$a" -ne "$b") { Stop-Stack "rs-server 的配置 $configFile 里 $key 是「$a」，后端配置里是「$b」。两边连的不是同一个库，不起 rs-server。想重新生成，就先把 rs-server 那份配置挪走" 2 }
     }
+    $rsPass = Get-TomlTopLevelText $configFile 'v_password'
+    $bePass = Get-TomlTopLevelText $backendConfig 'v_password'
+    if ("$rsPass" -ne "$bePass") { Stop-Stack "rs-server 的配置 $configFile 里的数据库密码与后端配置不一致，不起 rs-server。想重新生成，就先把 rs-server 那份配置挪走" 2 }
     $addr = Get-TomlTopLevelText $configFile 'server_release_ip'
     if (-not "$addr".EndsWith(':' + $Cfg.RsServer.Port)) {
         Stop-Stack "rs-server 的配置 $configFile 里的监听地址是 $addr，而 stack 配置里它的端口是 $($Cfg.RsServer.Port)。两边不一致，不起 rs-server" 2
@@ -1836,13 +1897,7 @@ http {
             add_header Cache-Control "no-store, no-cache, must-revalidate" always;
         }
 
-        # 接口、校审附件、配置向导页都转给后端
-        location = /setup.html {
-            proxy_pass http://stack_backend;
-            proxy_set_header Host $host;
-            add_header Cache-Control "no-store" always;
-        }
-
+        # 接口与校审附件都转给后端
         # ^~ ：地址以 /api 开头就归这一条，不再去比上面那些按扩展名匹配的规则。
         # 少了它，/api/…/compare.json 这类以 .json、.png 结尾的接口地址会被当成静态文件，回 404。
         location ^~ /api {
@@ -2477,11 +2532,10 @@ function Get-StorageVersionHint($Sv) {
 
 # 库版本没对上、所以先不起 rs-server 的时候，把话说具体：是哪种情况、等不等得到、在哪做什么、做了会怎样。
 function Show-StorageVersionAdvice($Cfg, $Sv) {
-    $ops = (Get-BackendUrl $Cfg) + '/ops.html'
     $c = 'Yellow'
     if ($Sv.Kind -eq 'setup') {
         Say '  这是哪种情况：后端在设置模式（它的配置还不完整），这时候没有库版本可核对。' $c
-        Say "  下一步：浏览器打开 $(Get-BackendUrl $Cfg)/ ，按向导把配置填完；然后再运行 stack up，它会把 rs-server 补起来。" $c
+        Say '  下一步：在部署面板的「工程配置」保存并重新部署（或完善 DbOption.toml）；然后再运行 stack up，它会把 rs-server 补起来。' $c
         return
     }
     if ($Sv.Kind -eq 'unknown') {
@@ -2516,7 +2570,7 @@ function Show-StorageVersionAdvice($Cfg, $Sv) {
     if ($Sv.Kind -eq 'awaiting-model') {
         if (-not $Sv.Idle) {
             Say '  这是哪种情况：库里还没有版本记录；后端的启动做完了，现在还在忙（有库在初始化或生成模型），做完的时候会写上。' $c
-            Say "  下一步：等它做完（进度看运维页 $ops ）再运行 stack up，它只把 rs-server 补起来。" $c
+            Say '  下一步：等它做完（可在部署面板「任务记录」或 stack status 查看进度）再运行 stack up，它只把 rs-server 补起来。' $c
             return
         }
         Say '  这是哪种情况：库里还没有版本记录。后端的启动已经做完、现在闲着，但它管的库的模型面还没有就绪——' $c
@@ -2533,12 +2587,12 @@ function Show-StorageVersionAdvice($Cfg, $Sv) {
     }
     if ($Sv.Kind -eq 'upgrading') {
         Say "  这是哪种情况：后端正在做库的升级（逐个库清空、重新解析、重新生成模型；已完成 $($Sv.UpgradeDone) / $($Sv.UpgradeTotal) 个库）。" $c
-        Say "  下一步：等它做完再运行 stack up。进度看运维页 $ops 。" $c
+        Say '  下一步：等它做完再运行 stack up（可通过 stack status 或部署面板查看状态）。' $c
         return
     }
     if ($Sv.Kind -eq 'upgrade-failed') {
         Say '  这是哪种情况：上一次库升级没有全部成功，版本记录因此没有写上。' $c
-        Say "  下一步：打开运维页 $ops 看是哪几个库、为什么没成；处理之后在那里重新点「升级数据库」。也可以照下面第 2 条另起一个新库。" $c
+        Say '  下一步：查看后端日志（stack status 里有位置）或调用升级接口排查失败库并重新升级；也可以照下面第 2 条另起一个新库。' $c
     } elseif ($Sv.Kind -eq 'no-record') {
         Say '  这是哪种情况：库里已经有数据，却没有版本记录，而后端的启动已经做完——它不会自己补写，再等也没有用。' $c
         Say '          这样的库多半是别的版本的后端用过的数据目录（比如换新一版时接过来的旧 data\surreal），' $c
@@ -2561,10 +2615,10 @@ function Show-StorageVersionAdvice($Cfg, $Sv) {
             Say "    3. 在后端做「升级」这条路眼下走不通：配置里写了只让后端管库 $($watch -join '、')（watch_dbnums），" $c
             Say '       而后端要把这个 MDB 的全部设计库都升级过才写版本记录。要走这条路，先把 watch_dbnums 去掉' $c
             Say '       （stack.toml 的 [backend] 一节和 work\backend\DbOption.toml 里各有一处），stack down、stack up，再照下面做：' $c
-            Say "       浏览器打开运维页 $ops ，点页面顶上数据库架构版本提示里的「升级数据库」——它会把全部设计库逐个清空、重新解析、重新生成模型。" $c
+            Say '       在部署面板或调用后端升级接口执行升级——它会把全部设计库逐个清空、重新解析、重新生成模型。' $c
         } else {
-            Say "    3. 要留着这个库：在后端做「升级」——浏览器打开运维页 $ops ，页面顶上有一条数据库架构版本的提示，点里面的「升级数据库」。" $c
-            Say '       它会把这个 MDB 里的全部设计库（不只是初始化过的那几个）逐个清空、重新解析、重新生成模型；库多、库大的工程要很久、很吃内存。' $c
+            Say '    3. 要留着这个库：在后端做「升级」（通过部署面板或后端升级接口）——它会把这个 MDB 里的全部设计库' $c
+            Say '       （不只是初始化过的那几个）逐个清空、重新解析、重新生成模型；库多、库大的工程要很久、很吃内存。' $c
             Say '       全部做完后端才写版本记录；做完再运行 stack up，它会把 rs-server 补起来。' $c
         }
     }
@@ -2689,7 +2743,14 @@ function Invoke-Preflight($Cfg, $State) {
     function Add-Note([string]$Text) { [void]$notes.Add($Text) }
 
     # 程序
-    $exeChecks = @(@{ What = '数据库程序'; Path = $Cfg.Database.Exe; Key = '[database] exe' }, @{ What = '后端程序'; Path = $Cfg.Backend.Exe; Key = '[backend] exe' })
+    $managedDb = Test-IsManagedDatabase $Cfg
+    $exeChecks = @(@{ What = '后端程序'; Path = $Cfg.Backend.Exe; Key = '[backend] exe' })
+    if ($managedDb) { $exeChecks = @(@{ What = '数据库程序'; Path = $Cfg.Database.Exe; Key = '[database] exe' }) + $exeChecks }
+    else {
+        $dbHealth = Test-ServiceHealth $Cfg 'database'
+        if ($dbHealth.Ok) { Add-Note "远端数据库（$($Cfg.Database.Host):$($Cfg.Database.Port)）：$($dbHealth.Version)" }
+        else { Add-Problem '远端数据库连不上' $dbHealth.Checked $dbHealth.Reason "确认 $($Cfg.Database.Host):$($Cfg.Database.Port) 上的 SurrealDB 2.1.x 已启动且网络防火墙放行" }
+    }
     if ($Cfg.RsServer.Enabled) { $exeChecks += @{ What = 'rs-server 程序'; Path = $Cfg.RsServer.Exe; Key = '[rs_server] exe' } }
     if ($Cfg.Frontend.Enabled -and $Cfg.Frontend.Kind -eq 'nginx') { $exeChecks += @{ What = 'nginx 程序'; Path = $Cfg.Frontend.Exe; Key = '[frontend] exe' } }
     foreach ($c in $exeChecks) {
@@ -2742,7 +2803,8 @@ function Invoke-Preflight($Cfg, $State) {
         elseif (-not (Test-Path -LiteralPath (Join-Path $Cfg.Frontend.Root 'node_modules\vite\bin\vite.js'))) { Add-Problem '前端的依赖没装' '前端目录下有没有 node_modules\vite' "没有：$(Join-Path $Cfg.Frontend.Root 'node_modules\vite')" '在前端目录里装好依赖再来（入口不替人装依赖）' }
     }
     # 拼进命令行的路径
-    $cmdTexts = @($Cfg.Database.Exe, $Cfg.Database.DataDir, $Cfg.Backend.Exe, $Cfg.Root)
+    $cmdTexts = @($Cfg.Backend.Exe, $Cfg.Root)
+    if (Test-IsManagedDatabase $Cfg) { $cmdTexts = @($Cfg.Database.Exe, $Cfg.Database.DataDir) + $cmdTexts }
     if ($Cfg.RsServer.Enabled) { $cmdTexts += @($Cfg.RsServer.Exe) }
     if ($Cfg.Frontend.Enabled -and $Cfg.Frontend.Kind -eq 'nginx') { $cmdTexts += @($Cfg.Frontend.Exe) }
     elseif ($Cfg.Frontend.Enabled) { $cmdTexts += @($Cfg.Frontend.Node, $Cfg.Frontend.Root) }
@@ -2788,7 +2850,7 @@ function Invoke-Preflight($Cfg, $State) {
     # 限时 60 秒：干净机器上第一次执行这两个程序，杀毒软件要先把它们扫一遍（后端两百多 MB），平时一两秒的事会变成几十秒。
     # 超时和「跑不起来」分开说，免得把人带到「程序不对」那条路上去。
     $slowNext = '第一次运行这个程序时，杀毒软件要先把它扫一遍，会慢：再运行一次 stack up（再双击一次「开始」）一般就过了。每次都这样，把安装文件夹加进杀毒软件的排除项'
-    if ($probeDir -and (Test-Path -LiteralPath $Cfg.Database.Exe -PathType Leaf)) {
+    if ($probeDir -and (Test-IsManagedDatabase $Cfg) -and $Cfg.Database.Exe -and (Test-Path -LiteralPath $Cfg.Database.Exe -PathType Leaf)) {
         $v = Invoke-Capture $Cfg $Cfg.Database.Exe 'version' $probeDir 60
         if ($v.TimedOut) { Add-Problem '数据库程序问版本没有答完' "$($Cfg.Database.Exe) version 能不能在 60 秒内结束" '等了 60 秒没有结束（这一次已经停掉）' $slowNext }
         elseif ($v.Text -notmatch '(?<!\d)2\.1\.\d+') { Add-Problem '数据库程序的版本不对' "$($Cfg.Database.Exe) version 的输出里有没有 2.1.x" "输出是「$(Limit-Text $v.Text 100)」" '换成本系统自带的那一份（自家分支的 2.1.4）。装成 3.x 会要求做不可逆的数据迁移，不要照做' }
@@ -3126,7 +3188,7 @@ function Show-InitFailure($Cfg, $Failures) {
         Say "    2. 还不行：在 plant3d-web 里对这个库做一次整库的「清理模型」，再 stack init。" 'Yellow'
         Say "    3. 还不行：换成带这个修复的安装包（原地覆盖，数据不用动，见说明「换新一版」）；或者把 logs\ 和 work\backend\logs\ 带给开发看。" 'Yellow'
     } else {
-        Say "  下一步：看后端的日志（stack status 里有位置），或打开运维页 $(Get-BackendUrl $Cfg)/ops.html 看这个任务的详情。改好之后再运行 stack init。" 'Yellow'
+        Say '  下一步：看后端的日志（stack status 里有位置），或可在部署面板查看任务详情。改好之后再运行 stack init。' 'Yellow'
     }
     Say '  同一次点名的其余库（如果有）后端还在接着做，不受影响；stack status 看得到后端还在不在忙。' 'Yellow'
 }
@@ -3361,7 +3423,7 @@ function Invoke-Init($Cfg, $State, [int[]]$Dbnums, [switch]$AllowDegradedRooms) 
         $guard = Test-Guards $Cfg $State
         if ($guard) { Stop-OnGuard $Cfg $guard }
         if ((Get-Date) -ge $deadline) {
-            Show-Failure $Cfg 'backend' 2 $total "等了 $($Cfg.Timeouts.InitSec) 秒，库 $list 还没初始化完" $State['backend'].log "初始化还在后端里跑着，没有被打断。过一会儿运行 stack smoke 再看，或打开运维页 $(Get-BackendUrl $Cfg)/ops.html 看进度；库大的话把 [timeouts] init_sec 调大"
+            Show-Failure $Cfg 'backend' 2 $total "等了 $($Cfg.Timeouts.InitSec) 秒，库 $list 还没初始化完" $State['backend'].log '初始化还在后端里跑着，没有被打断。过一会儿运行 stack smoke 再看，或可在部署面板看进度；库大的话把 [timeouts] init_sec 调大'
             Stop-Stack "初始化在 $($Cfg.Timeouts.InitSec) 秒内没有完成" 4
         }
         if (((Get-Date) - $lastNote).TotalSeconds -ge 20) {
@@ -3478,9 +3540,14 @@ function Invoke-Up($Cfg) {
         }
         if ($name -eq 'backend') {
             Initialize-BackendFiles $Cfg
-            # 后端要连的那个端口上，必须是本套自己起的那台数据库。
-            $dbState = Get-ServiceState $Cfg $state 'database'
-            if ($dbState.State -ne 'ok') { Stop-Stack "数据库不是正常状态（$($dbState.Reason)），不起后端" 4 }
+            if (Test-IsManagedDatabase $Cfg) {
+                # 后端要连的那个端口上，必须是本套自己起的那台数据库。
+                $dbState = Get-ServiceState $Cfg $state 'database'
+                if ($dbState.State -ne 'ok') { Stop-Stack "数据库不是正常状态（$($dbState.Reason)），不起后端" 4 }
+            } else {
+                $dbHealth = Test-ServiceHealth $Cfg 'database'
+                if (-not $dbHealth.Ok) { Stop-Stack "远端数据库（$($Cfg.Database.Host):$($Cfg.Database.Port)）不可用（$($dbHealth.Reason)），不起后端" 4 }
+            }
         }
         if ($name -eq 'rs_server') {
             # 后端健康、并且库版本一致之后才起它：它一启动就要读库、往库里灌函数；库版本没对上时
@@ -3562,9 +3629,9 @@ function Show-Urls($Cfg, [bool]$RsServerUp = $true) {
     if ($Cfg.Frontend.Enabled) { Say "  plant3d-web      $(Get-FrontendUrl $Cfg)/" }
     if ($Cfg.RsServer.Enabled -and $RsServerUp -and (Test-RsServerServesPlantUi $Cfg)) {
         Say "  plant-ui 网页版  $(Get-RsServerUrl $Cfg)/        （rs-server 提供；元数据对比 $(Get-RsServerUrl $Cfg)/meta-data，接口说明 $(Get-RsServerUrl $Cfg)/api/docs）"
-        Say "  后端界面        $(Get-BackendUrl $Cfg)/        （后端自带的 plant-ui 和配置向导；运维页 $(Get-BackendUrl $Cfg)/ops.html）"
+        Say "  后端界面        $(Get-BackendUrl $Cfg)/        （后端自带的 plant-ui）"
     } else {
-        Say "  plant-ui 网页版  $(Get-BackendUrl $Cfg)/        （后端自带；运维页 $(Get-BackendUrl $Cfg)/ops.html）"
+        Say "  plant-ui 网页版  $(Get-BackendUrl $Cfg)/        （后端自带）"
         if ($Cfg.RsServer.Enabled) { Say "  rs-server        $(Get-RsServerUrl $Cfg)/metadata   （元数据网页；接口说明 $(Get-RsServerUrl $Cfg)/api/docs）" }
     }
     if (-not $Cfg.LoopbackOnly) { Say '  （以上是在这台机器上打开用的地址；从别的机器打开，把 127.0.0.1 换成这台机器的名字或地址）' }
@@ -3665,7 +3732,7 @@ function Invoke-Down($Cfg, [bool]$OnlyTell, [bool]$ForceBusy = $false) {
                 Say '  为什么不停：后端没有「自己退出」的入口，停它只能直接结束进程。正在做的初始化、增量会停在半截，'
                 Say '  下次起来要重做；还没写进数据库的模型要重新生成。'
                 foreach ($line in $noRecord) { Say $line 'Yellow' }
-                Say "  下一步：等它做完再停（进度看运维页 $(Get-BackendUrl $Cfg)/ops.html ，或运行 stack status）；确实要现在停：$stopNow" 'Yellow'
+                Say "  下一步：等它做完再停（运行 stack status 或可在部署面板查看进度）；确实要现在停：$stopNow" 'Yellow'
                 Say '          （双击「停止」的话，窗口最后会用英文问一句要不要照停，输入 Y 回车就是它。）' 'Yellow'
                 return 6
             }
@@ -3869,6 +3936,19 @@ function Invoke-Status($Cfg) {
         [void](Wait-StrayService $Cfg $state $name $false 8)
     }
     $rows = @()
+    if (-not (Test-IsManagedDatabase $Cfg)) {
+        $extDb = Test-ServiceHealth $Cfg 'database'
+        $rows += @{
+            Name = 'database'; Title = '数据库'; Port = $Cfg.Database.Port
+            Pid = 0; Start = ''; MemGb = 0; Log = ''; Ours = $false; Unreadable = $false; Sv = $null
+            Checked = $extDb.Checked
+            Version = $extDb.Version
+            Detail = "远端库 $($Cfg.Database.Host):$($Cfg.Database.Port)"
+            State = if ($extDb.Ok) { 'ok' } else { 'bad' }
+            Reason = if ($extDb.Ok) { '' } else { "远端库不可达：$($extDb.Reason)" }
+            Next = if ($extDb.Ok) { '' } else { "检查 $($Cfg.Database.Host):$($Cfg.Database.Port) 上的数据库服务、端口和防火墙" }
+        }
+    }
     foreach ($name in (Get-ServiceNames $Cfg)) { $rows += (Get-ServiceState $Cfg $state $name) }
     $healthJson = $null
     foreach ($row in @($rows)) {
@@ -4336,6 +4416,15 @@ function Invoke-InitCommand($Cfg, [int[]]$Dbnums) {
     $state = Read-StackState $Cfg
     [void](Invoke-Adopt $Cfg $state $false)
     foreach ($name in 'database', 'backend') {
+        if ($name -eq 'database' -and -not (Test-IsManagedDatabase $Cfg)) {
+            $dbHealth = Test-ServiceHealth $Cfg 'database'
+            if (-not $dbHealth.Ok) {
+                Say "✗ 远端数据库（$($Cfg.Database.Host):$($Cfg.Database.Port)）不在正常状态（$($dbHealth.Reason)），没法初始化。" 'Red'
+                Say '  下一步：检查远端数据库服务与网络连通性，确认正常后再运行 stack init。' 'Yellow'
+                return 4
+            }
+            continue
+        }
         $info = Get-ServiceState $Cfg $state $name
         if ($info.State -ne 'ok') {
             $why = $info.Reason
@@ -4413,7 +4502,13 @@ function Invoke-ShowConfig($Cfg) {
     foreach ($key in $keys.Keys) { Say "      $key = $(Format-TomlLiteral $keys[$key] $false)" }
     if ($Cfg.Backend.RvmCheckDir) { Say "      [rvm_check] work_dir = $(Format-TomlPath $Cfg.Backend.RvmCheckDir)      （「核对」的产物放这里，不跟着程序的位置走）" }
     Say '    （写进文件时保持模板里原来的写法：模板里某个数字带着引号，就继续带引号。）'
-    Say '    账号口令两个键（v_user / v_password）照模板，入口不改也不显示。'
+    if ($Cfg.Database.User -or $Cfg.Database.Password) {
+        $uText = if ($Cfg.Database.User) { $Cfg.Database.User } else { '（照模板）' }
+        $pText = if ($Cfg.Database.Password) { '（已配置，不显示）' } else { '（照模板）' }
+        Say "    数据库账号口令（v_user / v_password）：user = $uText，password = $pText。"
+    } else {
+        Say '    账号口令两个键（v_user / v_password）照模板，入口不改也不显示。'
+    }
     if ($Cfg.RsServer.Enabled) {
         Say ''
         Say "  rs-server 的配置 $(Join-Path $Cfg.RsServer.WorkDir 'DbOption.toml')"

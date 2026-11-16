@@ -409,14 +409,9 @@ impl DashApp {
             });
 
         let urls = self.st.snapshot.as_ref().map(|s| s.urls.clone()).unwrap_or_default();
-        let setup_url = if urls.backend.trim().is_empty() {
-            String::new()
-        } else {
-            format!("{}/setup.html", urls.backend.trim_end_matches('/'))
-        };
         let links: Vec<(String, String)> = match svc {
             Svc::Frontend => vec![("打开前端网页".into(), urls.frontend.clone())],
-            Svc::Backend => vec![("打开后端设置页".into(), setup_url), ("打开运维面板".into(), urls.ops.clone())],
+            Svc::Backend => vec![("打开后端界面".into(), urls.backend.clone())],
             Svc::RsServer => vec![("打开 plant-ui 网页版".into(), urls.rs_server.clone())],
             _ => Vec::new(),
         }

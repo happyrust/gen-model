@@ -1,4 +1,4 @@
-//! 配置向导：`/setup.html` 单文件页 + `/api/v1/setup/*` 读写口 + 「设置模式」最小启动臂。
+//! 配置向导接口（`/api/v1/setup/*`）与「设置模式」最小启动臂。
 //!
 //! 计划与 16 问决策表：`docs/plans/2026-09-09-setup-wizard-web-frontend.md`；口径 ADR-069。
 //! 三句话说清这里的边界：
@@ -25,7 +25,7 @@ use axum::Json;
 use axum::Router;
 use axum::extract::{ConnectInfo, State};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::json;
@@ -39,9 +39,6 @@ pub const FIRST_RUN_MARKER: &str = ".first-run-pending";
 /// 重启交接窗口的环境变量：restart 口 spawn 的子进程带上它，端口绑定与单实例锁
 /// 在这个窗口内重试（父进程退出前那零点几秒的竞态就靠它兜）。
 pub const RESTART_HANDOFF_ENV: &str = "AIOS_RESTART_HANDOFF";
-
-/// 内嵌向导页。磁盘副本（`ui_root/setup.html`）优先，与 ops.html 同一套热替换逻辑。
-const SETUP_PANEL_EMBEDDED: &str = include_str!("../../web/setup.html");
 
 /// setup 路由共享的上下文。刻意与 [`AppState`] 分开：设置模式下 `AppState` 的
 /// db manager / 查询面根本不存在，这张小桌子两种模式都摆得开。
@@ -1012,40 +1009,11 @@ async fn setup_complete(
     Ok(Json(json!({ "first_run_pending": false })))
 }
 
-/// `GET /setup.html`——与 ops.html 同款：磁盘副本优先、内嵌兜底、来源写进响应头。
-async fn setup_panel(State(ctx): State<SetupCtx>) -> Response {
-    let (body, source) = match std::fs::read_to_string(ctx.ui_root.join("setup.html")) {
-        Ok(disk) => (disk, "disk"),
-        Err(_) => (SETUP_PANEL_EMBEDDED.to_string(), "embedded"),
-    };
-    (
-        [
-            (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (
-                axum::http::HeaderName::from_static("x-setup-panel-source"),
-                source,
-            ),
-        ],
-        body,
-    )
-        .into_response()
-}
-
-/// 正常模式的 `/`：哨兵在 → 302 向导；不在 → 原样交给 plant-ui 静态兜底。
-/// 每请求查一次哨兵（一次 `is_file`），删了哨兵不用重启就恢复正常首页。
-pub async fn root_gate(State(state): State<AppState>, request: axum::extract::Request) -> Response {
-    let workspace = workspace_of(&crate::options::active_config_path());
-    if first_run_pending_at(&workspace) {
-        return Redirect::temporary("/setup.html").into_response();
-    }
-    super::handlers::plant_ui_web(State(state), request).await
-}
-
 // ---------------------------------------------------------------------------
 // 路由与两种装配
 // ---------------------------------------------------------------------------
 
-/// setup 面的路由（`/api/v1/setup/*` + `/setup.html`）。自带状态，正常模式下
+/// setup API 路由（`/api/v1/setup/*`）。自带状态，正常模式下
 /// `merge` 进主 app，设置模式下单独成军。
 pub fn router(ctx: SetupCtx) -> Router {
     Router::new()
@@ -1060,7 +1028,6 @@ pub fn router(ctx: SetupCtx) -> Router {
         .route("/api/v1/setup/probe/port", post(setup_probe_port))
         .route("/api/v1/setup/restart", post(setup_restart))
         .route("/api/v1/setup/complete", post(setup_complete))
-        .route("/setup.html", get(setup_panel))
         .with_state(ctx)
 }
 
@@ -1121,17 +1088,16 @@ pub async fn run_setup_mode(reason: String) -> anyhow::Result<()> {
         .merge(
             Router::new()
                 .route("/api/v1/health", get(setup_mode_health))
+                .route("/", get(setup_mode_health))
+                .fallback(get(setup_mode_health))
                 .with_state(reason_static),
-        )
-        .route("/", get(|| async { Redirect::temporary("/setup.html") }))
-        .fallback(get(|| async { Redirect::temporary("/setup.html") }));
+        );
 
     println!("*** 设置模式：{reason_static} ***");
-    let setup_url = format!("http://{}/setup.html", browser_facing(&addr));
     println!(
-        "*** 配置向导：{setup_url} （库、扫描、监听一概没起；配置保存并重启后进入正常服务）***"
+        "*** 设置接口：http://{}/api/v1/setup/state （库、扫描、监听一概没起；通过部署面板或配置 API 保存并重启后进入正常服务）***",
+        browser_facing(&addr)
     );
-    super::maybe_open_plant_ui(&setup_url);
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -1284,57 +1250,6 @@ mod tests {
         .await;
         assert!(result.is_ok(), "normal + 有效配置应允许完成：{result:?}");
         assert!(!marker.exists(), "完成成功后应删除首跑哨兵");
-    }
-
-    /// 前端两道门：`?resume=init` 只有 normal 模式能进入第⑤步；完成按钮还要现场
-    /// 复核一次状态，不能仅凭旧页面内存把 setup 模式画成「完成」。
-    #[test]
-    fn the_wizard_never_resumes_or_completes_initialization_in_setup_mode() {
-        assert!(
-            SETUP_PANEL_EMBEDDED.contains(r#"state.mode === "normal" && (resume === "init""#),
-            "resume=init 必须受 normal 模式约束"
-        );
-        assert!(
-            SETUP_PANEL_EMBEDDED.contains(r#"if (state.mode !== "normal")"#),
-            "finish() 必须重新读取状态并拒绝 setup 模式"
-        );
-    }
-
-    /// 执行初始化之后的水位轮询：每拍只拉一次 `/dbnums`，上一拍回来才排下一拍
-    /// （`docs/plans/2026-09-29-update-scope-reads-the-registered-declaration-fix-plan.md` S6）。
-    /// 此前用 `setInterval` 每 4 秒拉两次（`loadDbnums` 里已经拉过一次），而且不等上一轮返回——
-    /// 服务端慢的时候请求会叠起来，每一次还都要重算一遍本期执行范围。
-    #[test]
-    fn the_init_poll_asks_for_dbnums_once_per_tick_and_never_overlaps() {
-        let body = SETUP_PANEL_EMBEDDED
-            .split_once("async function executeInit(")
-            .expect("executeInit 还在")
-            .1
-            .split_once("async function finish(")
-            .expect("executeInit 收尾在 finish 之前")
-            .0;
-        assert!(
-            !body.contains("setInterval("),
-            "轮询不许用 setInterval：它不等上一拍回来"
-        );
-        assert!(body.contains("setTimeout(tick"), "上一拍回来才排下一拍");
-        assert_eq!(
-            body.matches("loadDbnums()").count(),
-            1,
-            "每拍只拉一次 /dbnums"
-        );
-        assert!(
-            !body.contains(r#"api("/api/v1/dbnums"#),
-            "不许绕过 loadDbnums 再拉一次"
-        );
-        let finish = SETUP_PANEL_EMBEDDED
-            .split_once("async function finish(")
-            .expect("finish 还在")
-            .1;
-        assert!(
-            finish.contains("S.pollGen++"),
-            "完成向导要让在途的那条轮询链自己停下"
-        );
     }
 
     // ---------- 写盘 ----------
@@ -1579,67 +1494,6 @@ room_key_word = ["-RM"]
         unsafe { std::env::remove_var(RESTART_HANDOFF_ENV) };
     }
 
-    /// 内嵌向导页必须带着标记串——冲烟第二腿与磁盘副本替换都靠它认「这是向导页」。
-    #[test]
-    fn the_embedded_panel_carries_the_wizard_marker() {
-        assert!(
-            SETUP_PANEL_EMBEDDED.contains("ams-setup-wizard"),
-            "web/setup.html 必须含 id=\"ams-setup-wizard\" 标记"
-        );
-    }
-
-    /// 内嵌向导页必须挂载房间就绪闸卡片、重建按钮、缺口确认复选框及 `/api/v1/rooms/rebuild` 契约。
-    #[test]
-    fn the_embedded_panel_wires_the_room_init_gate_controls_and_endpoints() {
-        for needle in [
-            r#"id="room-gate-card""#,
-            r#"id="btn-rebuild-rooms""#,
-            r#"id="chk-allow-degraded-rooms""#,
-            "/api/v1/rooms/rebuild",
-            "allow_degraded_rooms",
-        ] {
-            assert!(
-                SETUP_PANEL_EMBEDDED.contains(needle),
-                "web/setup.html 缺房间就绪闸接线：{needle}"
-            );
-        }
-    }
-
-    /// 向导第②步恢复介质两档选择（ADR-083 修订，2026-10）：external / memory 两个 radio，
-    /// 选中档随保存写进 `store_mode`（落规范值），同时展示当前生效档与出处
-    /// （环境变量仍能盖文件）。`mem` 不用地址 / `rocksdb` 须通过「测试连接」的联动不变。
-    #[test]
-    fn the_wizard_offers_two_store_modes_and_persists_the_choice() {
-        for needle in [
-            r#"name="store-mode""#,
-            r#"value="rocksdb""#,
-            r#"value="mem""#,
-            "S.effective = config.effective",
-            r#"e.store_mode === "mem""#,
-            "v.store_mode",
-            "store_mode: storeTier()",
-            r#"id="f-http_public_addr""#,
-            r#"http_public_addr: val("f-http_public_addr")"#,
-        ] {
-            assert!(
-                SETUP_PANEL_EMBEDDED.contains(needle),
-                "web/setup.html 缺接线：{needle}"
-            );
-        }
-        // 退役字面值不许回到页面上当选项——解析层认它们是兼容，UI 只给两档。
-        for forbidden in [
-            r#"value="embedded-mem""#,
-            r#"value="spawned-mem""#,
-            r#"value="spawned-rocksdb""#,
-            r#"value="external""#,
-        ] {
-            assert!(
-                !SETUP_PANEL_EMBEDDED.contains(forbidden),
-                "web/setup.html 不许出现退役介质选项：{forbidden}"
-            );
-        }
-    }
-
     /// 上一条钉的是页面读哪几格，这一条钉服务端真发出这几格——两边只钉一头的话，
     /// 改名字那一下两条都不红，而页面拿到 `undefined`：介质栏画成默认的 `mem`、
     /// 持久化档的预选整条消失，看上去像「文件里那行没写过」。
@@ -1707,14 +1561,13 @@ room_key_word = ["-RM"]
         );
     }
 
-    /// 路由面源码钉：mod.rs 必须把 setup 路由 merge 进主 app、把 `/` 交给 root_gate——
-    /// 少一样，向导在正常模式下就是死的。
+    /// 路由面源码钉：mod.rs 必须把 setup API 路由 merge 进主 app，`/` 交给 plant_ui_web。
     #[test]
     fn the_main_router_wires_setup_routes_and_the_root_gate() {
         let source = include_str!("mod.rs");
         for needle in [
             ".merge(setup::router(",
-            ".route(\"/\", get(setup::root_gate))",
+            ".route(\"/\", get(handlers::plant_ui_web))",
             "into_make_service_with_connect_info",
         ] {
             assert!(source.contains(needle), "mod.rs 缺接线：{needle}");

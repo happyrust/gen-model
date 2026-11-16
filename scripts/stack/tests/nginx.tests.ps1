@@ -105,7 +105,7 @@ Test '真起 nginx：各种地址各自落到哪' {
         }
         Assert-True $ready 'nginx 和假后端都起来了'
 
-        foreach ($path in '/api/v1/rvm-check/runs/x/files/compare.json', '/api/v1/some/picture.png', '/api/v1/a.js', '/api/v1/health', '/files/review/a.png', '/setup.html') {
+        foreach ($path in '/api/v1/rvm-check/runs/x/files/compare.json', '/api/v1/some/picture.png', '/api/v1/a.js', '/api/v1/health', '/files/review/a.png') {
             $r = Invoke-StackHttp 'GET' "$front$path" '' 5
             Assert-Equal "BACKEND $path" $r.Body.Trim() "$path 转给了后端"
         }

@@ -27,7 +27,7 @@ pub mod ptset;
 /// 三维校审域（`/api/review/*`、`/api/users/*`、`/api/auth/*`），自 plant-model-gen 移植；
 /// 契约路径由 plant3d-web 写死，不在 `/api/v1` 下（`docs/plans/2026-09-12-review-backend-port-plan.md`）。
 pub mod review;
-/// 配置向导（`/setup.html` + `/api/v1/setup/*`）与「设置模式」最小启动臂。
+/// 配置向导接口（`/api/v1/setup/*`）与「设置模式」最小启动臂。
 pub mod setup;
 mod ws;
 
@@ -152,8 +152,7 @@ pub struct AppState {
     /// 启动时资源目录是否存在（spec §4.1 的 `static_assets`）。缺失不是故障：
     /// `/assets` 返回 404，REST/WS 照常，这个旗子让 `/health` 能把降级说出来。
     pub static_assets: bool,
-    /// 前端静态根。`/ops.html` 每次请求都在这里找一次磁盘副本，找不到才用内嵌的
-    /// ——所以存的是目录而不是启动时定死的结论，热替换才谈得上「不重启」。
+    /// 前端静态根（磁盘副本优先的那个目录）。
     pub ui_root: PathBuf,
     /// 运行期模型资源根。浏览器包里的 `/assets` 请求仍优先从这里取，以便模型网格
     /// 与站点配置无需重编服务即可更新。
@@ -560,18 +559,6 @@ async fn serve_with_ready(
     // 两者都在 `AppState` 就绪之后才有意义。非落盘形态下它自己会跳（`owed_dbnums_in_scope` 回 `None`）。
     crate::data_interface::room_recompute::ensure_debt_sweep_started();
 
-    // 面板有两份，说清这一次用的是哪一份。两份不一致时人只会相信屏幕上那一份，
-    // 而它到底从哪儿来，只有这里和响应头 `x-ops-panel-source` 讲得出。
-    let panel = ui_root.join("ops.html");
-    if panel.is_file() {
-        println!("运维面板：{}（磁盘副本，优先于内嵌版）", panel.display());
-    } else {
-        println!(
-            "运维面板：内嵌副本（http://{public_addr}/ops.html；在 {} 放一份即可覆盖，不必重编）",
-            panel.display()
-        );
-    }
-
     let app = Router::new()
         .route("/api/v1/health", get(handlers::health))
         .route("/api/v1/update/preview", post(handlers::update_preview))
@@ -810,19 +797,14 @@ async fn serve_with_ready(
             ),
             review::db::ReviewPersistence::Refused(refusal) => review::db::refusal_router(refusal),
         })
-        // 显式路由压过下面的 ServeDir 兜底：磁盘上没有这个文件时也要有面板，
-        // 而它自己会先去 ServeDir 同一个目录里找一次，所以有文件时结果不变。
-        .route("/ops.html", get(handlers::ops_panel))
-        // 首页过首跑闸：哨兵 `.first-run-pending` 在场时 302 到 /setup.html，
-        // 不在场时原样交给 plant-ui 静态兜底（向导完成删哨兵，无需重启即恢复）。
-        .route("/", get(setup::root_gate))
-        // 完整 plant-ui WASM 包编译进当前服务；同路径的磁盘副本仍优先，便于现场替换
-        // 配置、网格和前端包。API 路由都在 fallback 之前注册，不会被静态处理吞掉。
+        // 首页及完整 plant-ui WASM 包均由 plant_ui_web 提供；磁盘副本仍优先。
+        // API 路由都在 fallback 之前注册，不会被静态处理吞掉。
+        .route("/", get(handlers::plant_ui_web))
         .fallback(get(handlers::plant_ui_web))
         .layer(build_cors(cors_origins))
         .layer(TraceLayer::new_for_http())
         .with_state(state);
-    // setup 面（配置读写 / 探测 / 重启 / /setup.html）带自己的小状态，正常模式在这里
+    // setup API（`/api/v1/setup/*`：配置读写 / 探测 / 重启）带自己的小状态，正常模式在这里
     // 合进来；设置模式（lib.rs 最小启动臂）单独用它成军。回环闸在 handler 内按对端判。
     let bound_port = addr
         .parse::<std::net::SocketAddr>()

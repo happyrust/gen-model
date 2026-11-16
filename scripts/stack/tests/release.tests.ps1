@@ -477,9 +477,11 @@ Test '部署工具打包：未配置保持服务包旧布局；配置 deploy_das
     $r = Invoke-Release $fake
     Assert-Equal 0 $r.Code "带工具包退出码（$($r.Text)）"
     $files = Get-StageFiles $r.Stage
-    foreach ($must in 'deploy-dash.exe', 'deploy-dash-agent.exe', 'vcruntime140.dll', 'msvcp140.dll') {
+    foreach ($must in 'deploy-dash.exe', 'deploy-dash-agent.exe', 'deploy-dash.real.toml', 'start-dashboard.cmd', 'stack-dashboard.ps1', 'vcruntime140.dll', 'msvcp140.dll') {
         Assert-True ($files -contains $must) "根目录包含 $must"
     }
+    Assert-True ((Get-Content -LiteralPath (Join-Path $r.Stage 'deploy-dash.real.toml') -Raw) -match 'stack_root\s*=\s*"\."') 'deploy-dash.real.toml 指向包根目录'
+    Assert-True ((Get-Content -LiteralPath (Join-Path $r.Stage '开始.cmd') -Raw) -match 'stack-dashboard\.ps1') '带部署工具时 开始.cmd 拉起控制面板'
     $m = $r.Manifest
     Assert-True ($null -ne $m.agent) '清单包含 agent 对象'
     Assert-Equal 'headless' $m.agent.kind 'agent.kind 为 headless'

@@ -116,13 +116,31 @@ struct Args {
 }
 
 /// exe 旁边的 deploy-dash.real.toml：`stack_root = "…"`（离线包解开的目录），有它就以真实模式打开。
+/// 相对路径（如 `.` / `..`）按 `exe_dir` 拼接，避免从快捷方式或别的工作目录双击时解析跑偏。
 fn real_config_root(exe_dir: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(exe_dir.join("deploy-dash.real.toml")).ok()?;
     text.lines().find_map(|l| {
         let l = l.split('#').next()?.trim();
         let (k, v) = l.split_once('=')?;
-        (k.trim() == "stack_root").then(|| PathBuf::from(v.trim().trim_matches('"').trim_matches('\'')))
+        if k.trim() != "stack_root" {
+            return None;
+        }
+        let raw = PathBuf::from(v.trim().trim_matches('"').trim_matches('\''));
+        Some(if raw.is_relative() { exe_dir.join(raw) } else { raw })
     })
+}
+
+/// 当未显式提供 `deploy-dash.real.toml` 时，若 exe 同级（或上一级，如放在 `agent\` 子目录）就是带 `stack.ps1` 的离线包目录，
+/// 自动进入真实模式管理该目录，避免直接双击 `deploy-dash.exe` 落回模拟演示模式。
+fn sibling_stack_root(exe_dir: &Path) -> Option<PathBuf> {
+    if exe_dir.join("stack.ps1").is_file() {
+        return Some(exe_dir.to_path_buf());
+    }
+    exe_dir.parent().filter(|p| p.join("stack.ps1").is_file()).map(Path::to_path_buf)
+}
+
+fn resolve_stack_root(exe_dir: &Path, auto_sibling: bool) -> Option<PathBuf> {
+    real_config_root(exe_dir).or_else(|| if auto_sibling { sibling_stack_root(exe_dir) } else { None })
 }
 
 fn parse_args_from(raw: &[String]) -> Result<Args, String> {
@@ -418,7 +436,7 @@ fn agent_main(args: &Args, exe_dir: &Path) -> i32 {
     };
 
     if args.self_test {
-        if let Some(r) = args.root.clone().or_else(|| real_config_root(exe_dir)) {
+        if let Some(r) = args.root.clone().or_else(|| resolve_stack_root(exe_dir, true)) {
             let root = canonical_root(&r);
             match deploy_agent::AgentConfig::load(&root, listen) {
                 Ok(cfg) => {
@@ -438,8 +456,8 @@ fn agent_main(args: &Args, exe_dir: &Path) -> i32 {
         return 0;
     }
 
-    let Some(root) = args.root.clone().or_else(|| real_config_root(exe_dir)) else {
-        eprintln!("--agent 要给 --root <离线包解开的目录>（或者 exe 旁边有 deploy-dash.real.toml）");
+    let Some(root) = args.root.clone().or_else(|| resolve_stack_root(exe_dir, true)) else {
+        eprintln!("--agent 要给 --root <离线包解开的目录>（或者 exe 旁边有 deploy-dash.real.toml / stack.ps1）");
         return 1;
     };
     let root = canonical_root(&root);
@@ -655,7 +673,7 @@ fn main() {
         return;
     }
 
-    let stack_root = if args.mock { None } else { args.stack_root.clone().or_else(|| real_config_root(&exe_dir)) };
+    let stack_root = if args.mock { None } else { args.stack_root.clone().or_else(|| resolve_stack_root(&exe_dir, !args.selftest)) };
     let real = stack_root.is_some();
     let title = if real { WINDOW_TITLE_REAL } else { WINDOW_TITLE };
     let mutex_name = gui_mutex_name(stack_root.as_deref());
@@ -837,5 +855,26 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert_eq!(gui_mutex_name(None), INSTANCE_MUTEX);
+    }
+
+    #[test]
+    fn resolves_relative_real_toml_and_sibling_stack_root() {
+        let dir = std::env::temp_dir().join(format!("deploy-dash-main-test-{}", std::process::id()));
+        let sub = dir.join("agent");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&sub).unwrap();
+
+        assert!(super::resolve_stack_root(&dir, true).is_none());
+
+        std::fs::write(dir.join("stack.ps1"), "# test").unwrap();
+        assert_eq!(super::resolve_stack_root(&dir, true), Some(dir.clone()));
+        assert_eq!(super::resolve_stack_root(&sub, true), Some(dir.clone()));
+        assert!(super::resolve_stack_root(&dir, false).is_none());
+
+        std::fs::write(sub.join("deploy-dash.real.toml"), "stack_root = \"..\"\n").unwrap();
+        assert_eq!(super::real_config_root(&sub), Some(sub.join("..")));
+        assert_eq!(super::resolve_stack_root(&sub, false), Some(sub.join("..")));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

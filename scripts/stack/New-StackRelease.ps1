@@ -178,6 +178,17 @@ if ($deployAgentExe) {
 if ($deployDashRel -or $deployAgentRel) {
     $pickedTools = @($deployDashRel, $deployAgentRel) | Where-Object { $_ } | ForEach-Object { $_.Replace('\', '/') }
     Step "  部署工具：$($pickedTools -join '、')"
+    # 让双击 deploy-dash.exe / deploy-dash-agent.exe 直接进入本解压目录的真实模式
+    $relToRoot = if (-not $deployToolsDir) {
+        '.'
+    } else {
+        $depth = ($deployToolsDir -split '[\\/]' | Where-Object { $_ }).Count
+        (@('..') * $depth) -join '/'
+    }
+    $realTomlRel = Get-ToolRel 'deploy-dash.real.toml'
+    $realTomlFull = Join-Path $stage $realTomlRel
+    New-Folder (Split-Path -Parent $realTomlFull)
+    [System.IO.File]::WriteAllText($realTomlFull, "stack_root = `"$relToRoot`"`r`n", $utf8NoBom)
 }
 
 # VC++ 运行时：从打包机的 System32 拷到程序旁边（和 New-LocalRelease.ps1 同一份名单），目标机不用另装。
@@ -376,7 +387,21 @@ $stackPs1 = Read-Text (Join-Path $here 'stack.ps1')
 $entryVersion = ''
 if ($stackPs1 -match "\`$script:StackVersion\s*=\s*'([^']+)'") { $entryVersion = $Matches[1] }
 Write-Text 'stack.ps1' $stackPs1 $utf8Bom
-foreach ($pair in @(@('stack.cmd', 'stack.cmd'), @('stack-up.cmd', 'start.cmd'), @('stack-up.cmd', '开始.cmd'), @('stack-down.cmd', 'stop.cmd'), @('stack-down.cmd', '停止.cmd'), @('stack-status.cmd', 'status.cmd'), @('stack-status.cmd', '状态.cmd'))) {
+$upCmdTemplate = if ($deployAgentRel) { 'stack-dashboard.cmd' } else { 'stack-up.cmd' }
+$cmdPairs = @(
+    @('stack.cmd', 'stack.cmd'),
+    @($upCmdTemplate, 'start.cmd'),
+    @($upCmdTemplate, '开始.cmd'),
+    @('stack-down.cmd', 'stop.cmd'),
+    @('stack-down.cmd', '停止.cmd'),
+    @('stack-status.cmd', 'status.cmd'),
+    @('stack-status.cmd', '状态.cmd')
+)
+if ($deployAgentRel) {
+    Write-Text 'stack-dashboard.ps1' (Read-Text (Join-Path $here 'stack-dashboard.ps1')) $utf8Bom
+    $cmdPairs += ,@('stack-dashboard.cmd', 'start-dashboard.cmd')
+}
+foreach ($pair in $cmdPairs) {
     $text = Read-Text (Join-Path $here $pair[0])
     if ($text -match '[^\x00-\x7F]') { Fail "$($pair[0]) 里有非 ASCII 字符。批处理文件要保持纯 ASCII（cmd 按本机代码页读它）" }
     Write-Text $pair[1] $text $ascii

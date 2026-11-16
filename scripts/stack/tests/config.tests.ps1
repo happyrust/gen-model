@@ -145,3 +145,14 @@ protect_ports = [8009, 8022]
     Assert-True ($origins -contains 'http://127.0.0.1:51100') '前端的地址在跨域白名单里'
     Assert-ConfigError ($text.Replace('cors_origins = ["http://a.example.invalid:8080"]', 'cors_origins = ["a.example.invalid/path"]')) 'cors_origins 里每一项要写成' '跨域来源写得不对'
 }
+
+Test '数据库连接信息：[database] 可配 host / user / password' {
+    $text = Edit-Base 'port = 51009' "host = `"10.0.0.12`"`nport = 51009`nuser = `"ops`"`npassword = `"p@ss123`""
+    $cfg = Get-StackConfig (New-TestConfig $text)
+    Assert-Equal '10.0.0.12' $cfg.Database.Host '数据库 IP'
+    Assert-Equal 'ops' $cfg.Database.User '数据库用户名'
+    Assert-Equal 'p@ss123' $cfg.Database.Password '数据库密码'
+    Assert-ConfigError (Edit-Base 'port = 51009' "port = 51009`nuser = 123") '带引号的字符串' '[database] user 类型不对'
+    Assert-True (-not (Test-IsManagedDatabase $cfg)) '远端 IP 不在本机启动本地数据库'
+    Assert-Equal @('backend') (Get-ServiceNames $cfg) '远端数据库时不把 database 算作本机启停服务'
+}

@@ -206,6 +206,12 @@ fn jobs() {
 fn config_probe_dbnums_queue_refresh() {
     let c: ConfigSummary = round_trip("config.json");
     assert_eq!(c.guard.protect_ports, vec![8023, 8029]);
+    assert_eq!((c.database.host.as_str(), c.database.password_set), ("127.0.0.1", false));
+    // 老代理没有 database 字段时也能反序列化并默认回落到 127.0.0.1
+    let mut legacy: serde_json::Value = serde_json::from_str(fixtures::CONFIG).unwrap();
+    legacy.as_object_mut().unwrap().remove("database");
+    let c_legacy: ConfigSummary = decode(&legacy.to_string()).unwrap();
+    assert_eq!((c_legacy.database.host.as_str(), c_legacy.database.password_set), ("127.0.0.1", false));
     let q: ConfigureRequest = round_trip("configure-request.json");
     assert_eq!((q.project.code.as_str(), q.confirm), ("1516", true));
     let f: FsProbe = round_trip("fs-probe.json");

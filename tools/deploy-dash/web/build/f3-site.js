@@ -22,6 +22,12 @@ function fillSiteFormFromConfig(cfg, st) {
   setSelectValueWithFallback('site-version', p.e3d_version, 'e3d31');
   byId('site-mdb').value = p.mdb || 'ALL';
   byId('site-loopback').value = String(!!(cfg && cfg.listen && cfg.listen.loopback_only));
+  const db = (cfg && cfg.database) || {};
+  byId('site-db-host').value = db.host || '127.0.0.1';
+  byId('site-db-user').value = db.user || '';
+  const passEl = byId('site-db-pass');
+  passEl.value = '';
+  passEl.placeholder = db.password_set ? '已设置（留空保留原密码）' : '输入数据库密码（如 root）';
   byId('site-port-db').value = svcs.database || 8009;
   byId('site-port-be').value = svcs.backend || 8022;
   byId('site-port-rs').value = svcs.rs_server || 9098;
@@ -88,6 +94,7 @@ function applySitePreset(mode) {
   if (mode === 'local') {
     byId('site-stack-name').value = 'local-site';
     byId('site-loopback').value = 'true';
+    byId('site-db-host').value = '127.0.0.1';
     byId('site-port-db').value = 8009;
     byId('site-port-be').value = 8022;
     byId('site-port-rs').value = 9098;
@@ -149,15 +156,21 @@ async function createAndStartSite() {
     e3d_version: (byId('site-version').value || '').trim() || 'e3d31',
     mdb: byId('site-mdb').value.trim() || 'ALL'
   };
+  const dbHost = byId('site-db-host').value.trim() || '127.0.0.1';
+  const dbUser = byId('site-db-user').value.trim();
+  const dbPass = byId('site-db-pass').value;
   const svcs = {
     database: Number(byId('site-port-db').value),
     backend: Number(byId('site-port-be').value),
     rs_server: Number(byId('site-port-rs').value),
     frontend: Number(byId('site-port-fe').value),
     loopback_only: byId('site-loopback').value === 'true',
+    database_host: dbHost,
     stack_name: byId('site-stack-name').value.trim() || null,
     reset_work: byId('site-reset-work').checked
   };
+  if (dbUser) svcs.database_user = dbUser;
+  if (dbPass) svcs.database_password = dbPass;
   const vErr = validateProjectAndPorts(proj, svcs, true, base === activeBase ? lastConfigGuard : null);
   if (vErr) {
     msg.className = 'form-msg field-msg err';

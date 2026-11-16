@@ -296,7 +296,10 @@
         <fieldset class="form-section">
           <legend>服务端口与网络</legend>
           <div class="form-grid">
+            <label for="cfg-db-host">数据库 IP</label><input type="text" id="cfg-db-host" placeholder="默认本机 127.0.0.1">
             <label for="cfg-port-db">数据库端口</label><input type="number" id="cfg-port-db" min="1" max="65535" placeholder="如 8009">
+            <label for="cfg-db-user">数据库用户名</label><input type="text" id="cfg-db-user" placeholder="如 root">
+            <label for="cfg-db-pass">数据库密码</label><input type="password" id="cfg-db-pass" autocomplete="new-password" placeholder="留空不修改（或按模板默认）">
             <label for="cfg-port-be">后端端口</label><input type="number" id="cfg-port-be" min="1" max="65535" placeholder="如 8022">
             <label for="cfg-port-rs">rs-server 端口</label><input type="number" id="cfg-port-rs" min="1" max="65535" placeholder="如 9098">
             <label for="cfg-port-fe">前端端口</label><input type="number" id="cfg-port-fe" min="1" max="65535" placeholder="如 3100">
@@ -402,6 +405,9 @@
           <option value="true">只有本机（127.0.0.1）</option>
           <option value="false">全部网卡（0.0.0.0，局域网和公网）</option>
         </select></div>
+        <label for="site-db-host">数据库 IP</label><input type="text" id="site-db-host" placeholder="默认本机 127.0.0.1">
+        <label for="site-db-user">数据库用户名</label><input type="text" id="site-db-user" placeholder="如 root">
+        <label for="site-db-pass">数据库密码</label><input type="password" id="site-db-pass" autocomplete="new-password" placeholder="留空保留原有或按模板默认">
         <label id="site-ports-label">服务端口</label>
         <div class="port-grid" role="group" aria-labelledby="site-ports-label">
           <input type="number" id="site-port-db" min="1" max="65535" aria-label="数据库端口" data-tip="数据库端口" placeholder="数据库 8009">

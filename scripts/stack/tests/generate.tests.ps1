@@ -176,6 +176,29 @@ Test 'rs-server 的配置：库地址、账号照后端那份；MySQL 和平台�
     Assert-Equal 'http://127.0.0.1:51022' $spec.Env['AIOS_DATABASE_URL'] '后端地址经环境变量给它'
 }
 
+Test '数据库配置写入：stack.toml 的 host / user / password 会写进后端和 rs-server DbOption.toml 且不打印密码' {
+    $script:GenSaid.Clear()
+    $env0 = New-GenRoot ''
+    $raw = [System.IO.File]::ReadAllText($env0.Config).Replace('port = 51009', "host = `"192.168.10.9`"`nport = 51009`nuser = `"dbops`"`npassword = `"topsecret-pw`"")
+    Write-TestFile $env0.Config $raw
+    $cfg = Get-StackConfig $env0.Config
+    Initialize-BackendFiles $cfg
+    Initialize-RsServerFiles $cfg
+    $be = Read-Lines $cfg.Backend.ConfigFile
+    $rs = Read-Lines (Join-Path $cfg.RsServer.WorkDir 'DbOption.toml')
+    Assert-Equal 'v_ip = "192.168.10.9"' (Get-Line $be 'v_ip') '后端 v_ip 写入'
+    Assert-Equal 'v_user = "dbops"' (Get-Line $be 'v_user') '后端 v_user 写入'
+    Assert-Equal 'v_password = "topsecret-pw"' (Get-Line $be 'v_password') '后端 v_password 写入'
+    Assert-Equal 'v_ip = "192.168.10.9"' (Get-Line $rs 'v_ip') 'rs-server v_ip 写入'
+    Assert-Equal 'v_user = "dbops"' (Get-Line $rs 'v_user') 'rs-server v_user 写入'
+    Assert-Equal 'v_password = "topsecret-pw"' (Get-Line $rs 'v_password') 'rs-server v_password 写入'
+    $script:GenSaid.Clear()
+    [void](Invoke-ShowConfig $cfg)
+    $out = $script:GenSaid -join "`n"
+    Assert-Match $out 'dbops' 'stack config 显示用户名'
+    Assert-NotMatch $out 'topsecret-pw' 'stack config 绝不打印数据库密码'
+}
+
 Test '每个服务的环境变量由入口给定：不带调用方的，口令不在里面' {
     $env0 = New-GenRoot
     $cfg = Get-StackConfig $env0.Config

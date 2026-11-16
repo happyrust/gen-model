@@ -124,6 +124,22 @@ fn parse_args(raw: &[String]) -> Result<Option<ParsedArgs>, String> {
     Ok(Some(a))
 }
 
+fn detect_stack_root(exe_dir: &Path) -> Option<PathBuf> {
+    if let Ok(text) = std::fs::read_to_string(exe_dir.join("deploy-dash.real.toml"))
+        && let Some(p) = text.lines().find_map(|l| {
+            let l = l.split('#').next()?.trim();
+            let (k, v) = l.split_once('=')?;
+            (k.trim() == "stack_root").then(|| PathBuf::from(v.trim().trim_matches('"').trim_matches('\'')))
+        })
+    {
+        return Some(if p.is_relative() { exe_dir.join(p) } else { p });
+    }
+    if exe_dir.join("stack.ps1").is_file() {
+        return Some(exe_dir.to_path_buf());
+    }
+    exe_dir.parent().filter(|p| p.join("stack.ps1").is_file()).map(Path::to_path_buf)
+}
+
 fn cleanup_old_exe() {
     if let Ok(exe) = std::env::current_exe()
         && let Some(name) = exe.file_name().and_then(|n| n.to_str())
@@ -168,9 +184,11 @@ fn run() -> i32 {
         }
     };
 
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+
     if args.self_test {
-        if let Some(r) = &args.root {
-            let root = canonical_root(r);
+        if let Some(r) = args.root.clone().or_else(|| exe_dir.as_deref().and_then(detect_stack_root)) {
+            let root = canonical_root(&r);
             match deploy_agent::AgentConfig::load(&root, listen) {
                 Ok(cfg) => {
                     let protect = deploy_agent::config::stack_protect_ports(&cfg.stack_toml_path());
@@ -189,8 +207,8 @@ fn run() -> i32 {
         return 0;
     }
 
-    let Some(root) = args.root else {
-        eprintln!("要给 --root <离线包解开的目录>\n{}", usage());
+    let Some(root) = args.root.clone().or_else(|| exe_dir.as_deref().and_then(detect_stack_root)) else {
+        eprintln!("要给 --root <离线包解开的目录>（或在旁边放 deploy-dash.real.toml / stack.ps1）\n{}", usage());
         return 1;
     };
     let root = canonical_root(&root);
@@ -430,5 +448,20 @@ mod tests {
         assert!(parse_args(&["--takeover".into(), "0".into()]).unwrap_err().contains("不能为 0"));
         assert!(parse_args(&["upgrade-key".into(), "--root".into(), "D:\\r".into(), "--rotate".into()]).unwrap().is_some());
         assert!(parse_args(&["--rotate".into()]).unwrap_err().contains("upgrade-key"));
+    }
+
+    #[test]
+    fn detects_real_toml_or_sibling_stack_root() {
+        let dir = std::env::temp_dir().join(format!("deploy-agent-main-test-{}", std::process::id()));
+        let sub = dir.join("agent");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(detect_stack_root(&dir).is_none());
+        std::fs::write(dir.join("stack.ps1"), "# test").unwrap();
+        assert_eq!(detect_stack_root(&dir), Some(dir.clone()));
+        assert_eq!(detect_stack_root(&sub), Some(dir.clone()));
+        std::fs::write(sub.join("deploy-dash.real.toml"), "stack_root = \"..\"\n").unwrap();
+        assert_eq!(detect_stack_root(&sub), Some(sub.join("..")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

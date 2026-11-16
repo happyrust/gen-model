@@ -27,6 +27,8 @@ e3d_version = "e3d31"                   # 【必填】E3D 版本：e3d31 或 e3d
 exe = "bin/surreal.exe"       # 【必填】数据库程序。要放在 root 下面（见 [guard] require_exe_under_root）
 port = 8009                   # 【必填】
 # host = "127.0.0.1"          # 缺省 127.0.0.1：数据库只给本机的后端和 rs-server 用
+# user = "root"               # 可选：写入后端/rs-server DbOption.toml 的 v_user（不填照模板）
+# password = "root"           # 可选：写入后端/rs-server DbOption.toml 的 v_password（不填照模板）
 # data_dir = "data/surreal"   # 缺省 data/surreal：数据放哪
 
 # ───────────── 后端（aios-database） ─────────────
