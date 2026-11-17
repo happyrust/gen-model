@@ -301,7 +301,7 @@ impl MdbReadProvider {
             .unwrap_or_else(|| {
                 super::mdb_membership::resolve(option, project, mdb).map(Arc::new)
             })?;
-        let schema = Arc::new(DirectSchema::open_from_env()?);
+        let schema = DirectSchema::shared()?;
         let mut directory = MdbRouteDirectory::from_membership(&membership, schema.template_dir());
         // 依赖目录来自 MDB 闭包里的每个项目（ADR-078 D4），不再是 `included_projects`。
         for project in super::project_paths::project_names(option) {
@@ -728,6 +728,11 @@ mod tests {
 
     #[test]
     fn parallel_view_invalidation_updates_only_changed_dbnum_across_concurrent_callers() {
+        // `invalidate_all()` 遍历**全部** provider 并把视图丢掉（见同模块
+        // `invalidate_all_drops_opened_db_slots_across_providers`）：那条测试与本条并行跑时会把
+        // 本条的 `v1` 在断言之前清掉，`Arc::ptr_eq` 与 `opened_dbnums` 一起失真
+        // （2026-11-17 实测，单独跑通过、整个 tests 模块一起跑失败）。两边共用同一把测试锁。
+        let _invalidate_all_tests = invalidate_all_test_guard();
         let tmp = tempfile::tempdir().expect("tempdir");
         let dbnums = [9101_u32, 9102, 9103, 9104];
         let mut paths = HashMap::new();

@@ -302,6 +302,15 @@ fn evaluate_alignment_debt(
     };
     for state in states {
         registered_dbnums.insert(state.dbnum);
+        // Meta 库（SYST/DICT/COMM/MISC/GLB/GLOB）没有模型半边、也没有房间边，判它们「欠一次整库
+        // 重算」是假欠账：`owed_dbnums` / `owed_outside_scope` 会长期挂着这些库，运维看不出真正
+        // 欠账的是哪几个设计库（2026-11-17 现场 17 个 Meta 库全在 outside_scope）。判据与
+        // `batch_worker::room_half_applies` / `model_coverage::meta_library_is_vacuously_current` 同一处。
+        if crate::data_interface::initialization_phase::DataPhase::of_db_type(&state.db_type)
+            == crate::data_interface::initialization_phase::DataPhase::Meta
+        {
+            continue;
+        }
         let alignment = DurableAlignment {
             library: state.model_room_generation,
             resident: resident.to_owned(),
@@ -1035,6 +1044,102 @@ pub(crate) fn startup_full_init_targets(
         .copied()
         .chain(expected_dbnums.iter().copied())
         .collect()
+}
+
+/// 「重新初始化房间模型」（`POST /api/v1/rooms/rebuild`）的逐库清单。
+///
+/// 清边是全表删除（`clear_room_rebuild_edges_on` 那一笔把三张房间表整表清空），所以**凡是库上
+/// 可能有房间边的库，都必须进这一趟的重算**。只拿 MDB 声明的 DESI 库号（`expected_dbnums`）
+/// 会漏掉一批：副本库、只经读透注册过的库、别的会话生成过模型的库——它们的边被删掉以后再也
+/// 没人补，`/health.room_build.alignment_debt.owed_outside_scope` 里会一直挂着，而清扫器
+/// 只补 `owed_in_scope`（2026-11-17 实测）。
+///
+/// 五路来源各有不可替代性：
+/// - `expected_dbnums`：MDB 声明的设计库，本次初始化枚举到的全集（哪怕库上一行都没有）；
+/// - `resident_room_dbnums`：常驻参照模型此刻含房的库（面板来源在哪些文件里）；
+/// - `registered`：`dbnum_watermark` 里有行的库 `(dbnum, db_type)`——凡初始化过的库都在这。
+///   **Meta 库（SYST/DICT/COMM/MISC/GLB/GLOB）在这一路被剔掉**：它们没有模型半边
+///   （`batch_worker::room_half_applies` 同一个判据），本来就没有房间边可算，拉进来只会让
+///   根清单为空、整轮判失败（2026-11-17 现场 17 个 Meta 库）；
+/// - `model_row_dbnums`：`inst_relate` / `tubi_relate` 里有行的库——「已经生成过模型」的持久证据，
+///   不依赖声明也不依赖进程内投影；
+/// - `previous_record_dbnums`：上一笔 `room_update_record` 记过的含房库，防止「边刚被清、模型行
+///   也刚好被清」的库从账面上消失。
+///
+/// **不看 `watch_scope`**（与 [`startup_full_init_targets`] 同一条口径：限定域只是增量监测的范围）。
+pub(crate) fn room_rebuild_targets(
+    expected_dbnums: &[u32],
+    resident_room_dbnums: &BTreeSet<u32>,
+    registered: &[(u32, String)],
+    model_row_dbnums: &[u32],
+    previous_record_dbnums: &[u32],
+) -> BTreeSet<u32> {
+    expected_dbnums
+        .iter()
+        .copied()
+        .chain(resident_room_dbnums.iter().copied())
+        .chain(
+            registered
+                .iter()
+                .filter(|(_, db_type)| {
+                    crate::data_interface::initialization_phase::DataPhase::of_db_type(db_type)
+                        != crate::data_interface::initialization_phase::DataPhase::Meta
+                })
+                .map(|(dbnum, _)| *dbnum),
+        )
+        .chain(model_row_dbnums.iter().copied())
+        .chain(previous_record_dbnums.iter().copied())
+        .filter(|dbnum| *dbnum > 0)
+        .collect()
+}
+
+/// 库上有模型行（`inst_relate` / `tubi_relate`）的 dbnum 清单。
+///
+/// 这是「这个库已经生成过模型」的持久证据：不读 MDB 声明、不读进程内投影，冷重启后照样有。
+/// 「重新初始化房间模型」拿它兜住那些不在 MDB 声明里的库——否则全表清边之后它们的房间边
+/// 永远补不回来（[`room_rebuild_targets`] 的注释里那一类）。
+///
+/// 两句 `GROUP BY` 各走 `idx_inst_relate_dbnum` / `idx_tubi_relate_dbnum`。只在重建入口跑一次，
+/// 不进 `/health`。读失败返回 `Err`：调用方降级为「这一路不作数」并打日志，**不**静默当空集——
+/// 空集会让那些库从目标清单里消失，正是这个函数要防的事。
+pub(crate) async fn dbnums_with_model_rows() -> anyhow::Result<Vec<u32>> {
+    dbnums_with_model_rows_on(&aios_core::SUL_DB).await
+}
+
+/// 同 [`dbnums_with_model_rows`]，读的是 `db`（隔离测试入口）。
+///
+/// 照 `dbnum_state::CURRENT_DATABASE_WATERMARKS` 的同一写法：`GROUP BY dbnum` 取一行一库，
+/// 再按字段解码——`SELECT VALUE ... GROUP BY` 的返回形状随版本变，不赌它。
+pub(crate) async fn dbnums_with_model_rows_on(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+) -> anyhow::Result<Vec<u32>> {
+    #[derive(serde::Deserialize)]
+    struct DbnumRow {
+        dbnum: u32,
+    }
+    let mut response = db
+        .query(
+            "SELECT dbnum FROM inst_relate WHERE dbnum != NONE GROUP BY dbnum; \
+             SELECT dbnum FROM tubi_relate WHERE dbnum != NONE GROUP BY dbnum;",
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("枚举模型行所属库失败: {e}"))?
+        .check()
+        .map_err(|e| anyhow::anyhow!("枚举模型行所属库语句失败: {e}"))?;
+    let insts: Vec<DbnumRow> = response
+        .take(0)
+        .map_err(|e| anyhow::anyhow!("解码 inst_relate 库号失败: {e}"))?;
+    let tubis: Vec<DbnumRow> = response
+        .take(1)
+        .map_err(|e| anyhow::anyhow!("解码 tubi_relate 库号失败: {e}"))?;
+    let mut seen = BTreeSet::new();
+    let mut dbnums = Vec::new();
+    for row in insts.into_iter().chain(tubis) {
+        if seen.insert(row.dbnum) {
+            dbnums.push(row.dbnum);
+        }
+    }
+    Ok(dbnums)
 }
 
 /// 增量监测这一轮**没看**的库（不在 `watch_dbnums` 监听范围内被跳过）在水位记录里的留白。
@@ -1784,6 +1889,7 @@ async fn recompute_dbnum_room_edges_now_inner(dbnum: u32) -> bool {
         Err(_) => true,
     };
     let roots = if !has_projected && !has_durable {
+        // 库上确实没有任何模型行（投影没有、持久层也没有）：本来就没有边要算，空清单是如实。
         Vec::new()
     } else {
         // 覆盖面分母 = 文件侧 DbSet@T ∪ 持久层 pe 的同口径并集（issue #56）：部署包不带
@@ -1799,6 +1905,15 @@ async fn recompute_dbnum_room_edges_now_inner(dbnum: u32) -> bool {
             }
         }
     };
+    // 库上有模型行（投影或持久层），根清单却一根都折不出来：这不是「算齐了」，是「不知道要算什么」。
+    // 空清单会让下面的覆盖面自证 `roots.iter().all(..)` 恒真、把没算的库盖成「已对齐到这一代」，
+    // 而「重新初始化房间模型」刚把它的边整表删过——那批边就永久消失了（2026-11-17）。
+    if roots.is_empty() && (has_projected || has_durable) {
+        let detail = "库上有模型行，但文件侧与 pe 侧都折不出根清单（覆盖面未知），本轮不盖章";
+        eprintln!("dbnum={dbnum} 整库房间重算跳过：{detail}");
+        note_recompute_attempt(dbnum, false, detail.to_string());
+        return false;
+    }
     match recompute_dbnum_room_edges(
         PersistTarget::process(),
         store,
@@ -2456,6 +2571,133 @@ mod tests {
     use crate::fast_model::room_resident::PanelDelta;
     use e3d_model::ledger::{ChangeKind, LedgerEntry};
 
+    /// 「重新初始化房间模型」的逐库清单：五路来源各自都要贡献，去重后按库号升序。
+    ///
+    /// 只拿 MDB 声明（`expected_dbnums`）会漏掉「已经生成过模型、但不在声明里」的库——清边是全表删除，
+    /// 那些库的边被删掉后再也没人补（2026-11-17 实测）。
+    #[test]
+    fn room_rebuild_targets_is_the_union_of_every_source_that_can_own_room_edges() {
+        let expected = vec![8000u32, 8001];
+        let resident: BTreeSet<u32> = [8001u32, 8002].into_iter().collect();
+        let registered = vec![(8002u32, "DESI".to_string()), (8003u32, "DESI".to_string())];
+        let model_rows = vec![8003u32, 9001];
+        let previous = vec![9001u32, 9002];
+
+        let targets = room_rebuild_targets(&expected, &resident, &registered, &model_rows, &previous);
+
+        assert_eq!(
+            targets.into_iter().collect::<Vec<u32>>(),
+            vec![8000, 8001, 8002, 8003, 9001, 9002],
+            "五路并集、去重、升序；集外库（9001 / 9002）必须在内"
+        );
+    }
+
+    /// 每一路单独都能把库带进来——少任何一路，那一类库就会在清边之后永久失联。
+    #[test]
+    fn room_rebuild_targets_admits_each_source_on_its_own() {
+        let empty: BTreeSet<u32> = BTreeSet::new();
+        let only = |targets: BTreeSet<u32>, dbnum: u32| {
+            assert_eq!(
+                targets.into_iter().collect::<Vec<u32>>(),
+                vec![dbnum],
+                "这一路单独也要把库带进来"
+            );
+        };
+        only(room_rebuild_targets(&[7001], &empty, &[], &[], &[]), 7001);
+        only(
+            room_rebuild_targets(&[], &BTreeSet::from([7002u32]), &[], &[], &[]),
+            7002,
+        );
+        only(
+            room_rebuild_targets(&[], &empty, &[(7003, "DESI".to_string())], &[], &[]),
+            7003,
+        );
+        only(room_rebuild_targets(&[], &empty, &[], &[7004], &[]), 7004);
+        only(room_rebuild_targets(&[], &empty, &[], &[], &[7005]), 7005);
+    }
+
+    /// 五路都空就是空集；`0` 不是合法库号，不许混进清单。
+    #[test]
+    fn room_rebuild_targets_drops_the_empty_and_invalid_dbnum() {
+        let empty: BTreeSet<u32> = BTreeSet::new();
+        assert!(room_rebuild_targets(&[], &empty, &[], &[], &[]).is_empty());
+        assert_eq!(
+            room_rebuild_targets(
+                &[0, 7006],
+                &BTreeSet::from([0u32]),
+                &[(0, "DESI".to_string())],
+                &[7006],
+                &[0]
+            )
+            .into_iter()
+            .collect::<Vec<u32>>(),
+            vec![7006]
+        );
+    }
+
+    /// Meta 库（SYST/DICT/COMM/MISC/GLB/GLOB）没有模型半边、也没有房间边，不许进重建清单。
+    ///
+    /// 2026-11-17 现场：29 个期望集之外另有 17 个库挂着欠账，全是 Meta 库。把它们拉进逐库重算，
+    /// 根清单必为空 → 命中「空清单不盖章」的拦截 → 整轮 `all_ok` 永假、`room_update_record`
+    /// 永远写不进去。这一格必须靠 `db_type` 剔掉，而不是靠根清单为空来兜。
+    #[test]
+    fn room_rebuild_targets_skips_meta_libraries_from_the_watermark_route() {
+        let empty: BTreeSet<u32> = BTreeSet::new();
+        let registered = vec![
+            (5100u32, "DICT".to_string()),
+            (8189, "MISC".to_string()),
+            (8190, "COMM".to_string()),
+            (8191, "SYST".to_string()),
+            (9001, "GLB".to_string()),
+            (8000, "DESI".to_string()),
+        ];
+        assert_eq!(
+            room_rebuild_targets(&[], &empty, &registered, &[], &[])
+                .into_iter()
+                .collect::<Vec<u32>>(),
+            vec![8000],
+            "水位这一路只收有模型半边的库"
+        );
+        // 别的路点名 Meta 库时照样收（它们是真的有边/有记录，不该被这一格吞掉）。
+        assert_eq!(
+            room_rebuild_targets(&[8191], &empty, &registered, &[], &[])
+                .into_iter()
+                .collect::<Vec<u32>>(),
+            vec![8000, 8191]
+        );
+    }
+
+    /// 「已经生成过模型」的持久证据按库去重、两张表取并集、空库行（`dbnum = NONE`）不算。
+    ///
+    /// 这一路是「重新初始化房间模型」兜住集外库的唯一依据：它读错形状就等于那些库的边被
+    /// 全表清掉后再也补不回来。
+    #[tokio::test]
+    async fn dbnums_with_model_rows_unions_both_tables_and_skips_empty_rows() {
+        let db = surrealdb::engine::any::connect("mem://")
+            .await
+            .expect("isolated mem database");
+        db.use_ns("room_recompute").use_db("model_rows").await.expect("fixture ns/db");
+        db.query(
+            "CREATE inst_relate:a SET dbnum = 8000; \
+             CREATE inst_relate:b SET dbnum = 8000; \
+             CREATE inst_relate:c SET dbnum = 8001; \
+             CREATE inst_relate:empty SET dbnum = NONE; \
+             CREATE tubi_relate:t SET dbnum = 8001; \
+             CREATE tubi_relate:u SET dbnum = 9002;",
+        )
+        .await
+        .expect("fixture transport")
+        .check()
+        .expect("fixture statements");
+
+        let dbnums = dbnums_with_model_rows_on(&db).await.expect("enumeration succeeds");
+        assert_eq!(
+            dbnums,
+            vec![8000, 8001, 9002],
+            "两张表取并集、按库去重、升序；dbnum 为 NONE 的行不算"
+        );
+    }
+
     /// 清扫器的两个旋钮：缺省 60 s / 2 库；覆盖值（含首尾空白）；非法值（0、负数、非数字、空串）退回缺省。
     ///
     /// 纯函数接收 `Option<&str>`，不在多线程 `cargo test` 里 `set_var` / `remove_var` 改进程环境变量。
@@ -2886,6 +3128,47 @@ mod tests {
         assert!(lock_pos < write_pos);
     }
 
+    /// Meta 库（SYST/DICT/COMM/MISC/GLB/GLOB）没有模型半边、也没有房间边：不许被点名欠账。
+    ///
+    /// 2026-11-17 现场：29 个期望集之外还挂着 17 个库，全是 DICT / MISC / COMM / SYST，
+    /// `owed_outside_scope` 被这些假欠账占满，真正欠账的设计库看不出来。
+    #[test]
+    fn evaluate_alignment_debt_never_owes_for_meta_libraries() {
+        use crate::data_interface::dbnum_state::DbnumState;
+
+        let meta = |dbnum: u32, db_type: &str| DbnumState {
+            dbnum,
+            db_type: db_type.to_string(),
+            model_room_generation: None,
+            ..Default::default()
+        };
+        let snapshot = evaluate_alignment_debt(
+            "gen-now",
+            Some(BTreeSet::from([8000])),
+            vec![
+                meta(5100, "DICT"),
+                meta(8189, "MISC"),
+                meta(8190, "COMM"),
+                meta(8191, "SYST"),
+                // 设计库代号旧：照常欠
+                DbnumState {
+                    dbnum: 8000,
+                    db_type: "DESI".into(),
+                    model_room_generation: Some("gen-old".into()),
+                    ..Default::default()
+                },
+            ],
+            |_| Vec::new(),
+        );
+        let in_scope: Vec<u32> = snapshot.owed_in_scope.iter().map(|d| d.dbnum).collect();
+        let outside: Vec<u32> = snapshot.owed_outside_scope.iter().map(|d| d.dbnum).collect();
+        assert_eq!(in_scope, vec![8000], "设计库照常点名");
+        assert!(
+            outside.is_empty(),
+            "Meta 库没有房间边可算，不许进欠账名单: {outside:?}"
+        );
+    }
+
     #[test]
     fn debt_sweep_guards_skip_when_paused_or_edge_recompute_in_flight() {
         assert_eq!(sweep_guard_skip_reason(false, false), None);
@@ -2908,12 +3191,15 @@ mod tests {
         use crate::data_interface::task_registry::TaskRegistry;
 
         let registry = TaskRegistry::default();
-        let owed: Vec<(u32, String)> = [8890, 8891, 8892, 8893]
+        // dbnum 段与 `debt_sweep_skipped_in_flight_libraries_do_not_consume_tick_limit`（8884/8885/
+        // 8890–8892）错开：两条测试并行跑时都会对库加 `try_lock_dbnum_task`，共用一个库号就会
+        // 互相把对方当成「有任务在飞」而跳过（2026-11-17 实测）。
+        let owed: Vec<(u32, String)> = [8900, 8901, 8902, 8903]
             .into_iter()
             .map(|dbnum| (dbnum, "欠一次整库重算".to_string()))
             .collect();
 
-        // 8893 有跨库停放命中：排到本拍最前；名额用满后还有未冷却候选 → 立即续扫。
+        // 8903 有跨库停放命中：排到本拍最前；名额用满后还有未冷却候选 → 立即续扫。
         let state = std::sync::Mutex::new(DebtSweepState::default());
         let tick = sweep_candidates_prioritized(
             &state,
@@ -2921,7 +3207,7 @@ mod tests {
             "P",
             Some(owed.clone()),
             2,
-            |dbnum| dbnum == 8893,
+            |dbnum| dbnum == 8903,
             |dbnum| async move {
                 LibraryRoomRecomputeOutcome {
                     stamped: false,
@@ -2936,7 +3222,7 @@ mod tests {
             .filter(|item| item["scope"] == "whole_library")
             .map(|item| item["dbnum"].as_u64().unwrap() as u32)
             .collect();
-        assert_eq!(attempted, vec![8893, 8890]);
+        assert_eq!(attempted, vec![8903, 8900]);
         assert!(tick.continue_immediately);
 
         // 名单一拍扫完：没有剩余候选，不立即空转。
