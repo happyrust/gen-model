@@ -1,3 +1,23 @@
+## 0.1.46 — 2026-11-17
+
+### 房间重建清边后的补算面收全（五路并集）、空根清单不再盖章、Meta 库不再判房间欠账；窗口规划与房间收组换缓存/并行读
+
+- **为什么**：「重新初始化房间模型」（`POST /api/v1/rooms/rebuild`）清边是全表删除（三张房间表整表清空），补算却只按 MDB 声明的设计库号（`expected_dbnums`）走。副本库、只经读透注册过的库、别的会话生成过模型的库，边被删掉之后再没人补——`/health.room_build.alignment_debt.owed_outside_scope` 里长期挂着，而清扫器只补 `owed_in_scope`。同一现场还有两个次生问题：库上有模型行却折不出根清单时旧实现把空清单当算齐、盖了「已对齐」章，边永久消失；17 个 Meta 库（SYST/DICT/COMM/MISC/GLB/GLOB）没有模型半边，却长期占满 `owed_outside_scope`，把真正欠账的设计库淹掉。
+- **改**：
+  - `room_recompute::room_rebuild_targets`（新）：逐库重算清单改为五路并集——`expected_dbnums`（MDB 声明）∪ `resident_room_dbnums`（常驻含房）∪ `registered`（`dbnum_watermark` 注册水位）∪ `model_row_dbnums`（`inst_relate` / `tubi_relate` 有行）∪ `previous_record_dbnums`（上一笔 `room_update_record`）。Meta 库在 `registered` 这一路被剔掉，判据与 `batch_worker::room_half_applies` 同源。不看 `watch_scope`，与 `startup_full_init_targets` 同一口径。
+  - `evaluate_alignment_debt`：Meta 库跳过欠账判定（`DataPhase::of_db_type == Meta`），`owed_dbnums` / `owed_outside_scope` 不再被它们占满。
+  - `model_coverage`：`model_coverage_current` 先按水位登记的 `db_type` 判 Meta 早退，再碰 `latest_source_version`——顺序反了 Meta 库的源文件解析先炸（`watch_dbnums` 收窄到 SYST 时模型就绪门永不过）。
+  - 窗口规划：`scan_index_cached`（进程内索引缓存，键 = canonical 路径 + 文件戳 + sesno，6 格）与 `enumerate_from_seeds`；init 枚举出的根集顺手写进窗口规划的根集缓存，首个数据窗 `roots_S` 直接命中；上一窗 `index_T` 当本窗 `index_S` 复用。冻结源加进程内缓存版（按稳定文件身份 + 长度 + mtime 盖戳）。
+  - 房间收组：`room_groups_from_set` 并行读版（每 worker 自开同会话 `DbSet`，索引外成员回落共享 `set`）与 `room_groups_from_file_bounded` 有界收组（`noun_hash` 挑候选 + 成员图 ≤ `panel_depth` 层 BFS，7997 读集从 ~17 万全文件元素缩到候选锥）。小库仍走串行，元素数低于阈值不开并行分段。
+  - 面板工件子树内容签名：DFS 收子树后按每 refno 的 `(page_no, offset_words)` 定序摘要——位置即 E3D 逐元素版本戳；读面越出子树的根不给签名，退回版本键。
+  - 核心 C2/C3 一致性矩阵用例（`docs/specs/core3d-partial-update-test-cases.md`）落进 `model_update_plan`、`helper`、`batch_queue`、`increment_pipeline` 的测试模块。
+- **验证**：`cargo build --release --locked --bin aios-database` 过；`cargo test --lib` 3345 通过 / 0 失败 / 170 忽略。登记表 95 条 = `has` 91 / `todo` 1（INC-I03 真性能缺口）/ `corpus` 2 / `wontfix` 1，`partial` 清零（`docs/plans/2026-11-16-increment-test-completion-spec.md`）。
+- **测试隔离修复**（首轮全量跑出的三条红，都是并行串扰，与生产逻辑无关）：
+  - `model_gate_early_returns_for_meta_before_source_version` 取的是 `DataPhase::Meta` 字面量，而 `model_coverage_current` 里判相走 `meta_library_is_vacuously_current(&state.db_type)`——改判据取 `meta_library_is_vacuously_current(&state.db_type)`。
+  - `debt_sweep_prioritizes_parked_hits_and_continues_while_candidates_remain` 与 `debt_sweep_skipped_in_flight_libraries_do_not_consume_tick_limit` 共用 8890–8893 段库号，并行跑时互相把对方当成「有任务在飞」；后者挪到 8900–8903。
+  - `parallel_view_invalidation_updates_only_changed_dbnum_across_concurrent_callers` 没拿 `invalidate_all_test_guard()`，被同模块的 `invalidate_all_drops_opened_db_slots_across_providers` 在断言前清掉视图；补上同一把锁。
+- **已知问题**：库上确实没有任何模型行的设计库（例如只有 TEXT / ZONE 的库）重建时仍返回「根 0、成员边 0」——如实结果，不是缺陷；「有模型行却折不出根清单」现在记失败且不盖章，该库会在 `alignment_debt` 里持续点名，直到文件或持久层能枚举出根。
+
 ## 2026-11-16
 
 ### 房间初始化门禁分支并入 refactor，并在合并结果上重跑验收

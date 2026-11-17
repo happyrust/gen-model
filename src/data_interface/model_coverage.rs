@@ -548,6 +548,16 @@ fn catalogue_stamps_are_current_only_when_no_stamp_is_behind_its_file() {
 /// ∧ 进程内账本里这个库没有还在赶的根。库里不再有逐根的行可数，也不需要——水位只在这一版的根
 /// 全部落库时才盖，本进程之后又失败的根在账本里。
 pub async fn model_coverage_current(dbnum: u32) -> anyhow::Result<bool> {
+    // Meta 库（SYST/DICT/COMM/MISC/GLB/GLOB）没有模型半边：`watch_dbnums` 收窄到
+    // SYST 这类库时，MDB 成员表里没有它的库文件，`latest_source_version` 只会报
+    // 「没有 dbnum N 的库文件」，空闲轮每轮刷错、模型就绪门永不过。库无模型可
+    // 覆盖——按水位登记的 db_type 判相，Meta 恒真放行。
+    if crate::data_interface::dbnum_state::DbnumState::read(dbnum)
+        .await?
+        .is_some_and(|state| meta_library_is_vacuously_current(&state.db_type))
+    {
+        return Ok(true);
+    }
     let target = tokio::task::spawn_blocking(move || {
         crate::data_interface::model_source::latest_source_version(dbnum)
     })
@@ -560,6 +570,13 @@ pub async fn model_coverage_current(dbnum: u32) -> anyhow::Result<bool> {
         .is_some_and(|sesno| sesno >= target.sesno as i32);
     let chasing = crate::data_interface::model_root_ledger::census(dbnum).chasing;
     Ok(covered && chasing == 0)
+}
+
+/// Meta 库没有模型半边，模型覆盖对它们恒真——与 `room_half_applies` 用同一个
+/// `DataPhase` 判相（SYST/DICT/COMM/MISC/GLB/GLOB）。
+fn meta_library_is_vacuously_current(db_type: &str) -> bool {
+    crate::data_interface::initialization_phase::DataPhase::of_db_type(db_type)
+        == crate::data_interface::initialization_phase::DataPhase::Meta
 }
 
 /// 每个设计库的库级目录落款（`dbnum_watermark.model_catalogue_sessions`，ADR-079）：
@@ -2579,6 +2596,54 @@ mod tests {
         assert!(
             !body.contains("applied_sesno"),
             "数据应用水位不代表模型生成时点（ADR-054）: {body}"
+        );
+    }
+
+    /// Meta 库（SYST/DICT/COMM/MISC/GLB/GLOB）没有模型半边：模型覆盖对它们恒真。
+    /// `watch_dbnums` 收窄到 SYST 时若照常比文件最新会话，`source_file_of` 只会在
+    /// MDB 成员表里扑空、空闲轮每轮报「没有 dbnum N 的库文件」，模型就绪门永不过。
+    #[test]
+    fn meta_db_types_are_vacuously_covered() {
+        for db_type in ["SYST", "DICT", "COMM", "MISC", "GLB", "GLOB"] {
+            assert!(
+                meta_library_is_vacuously_current(db_type),
+                "{db_type} 是 Meta 库，没有模型半边，覆盖恒真"
+            );
+        }
+        for db_type in ["DESI", "CATA", "PDS", ""] {
+            assert!(
+                !meta_library_is_vacuously_current(db_type),
+                "{db_type} 有模型半边（或非 Meta），照常按水位比对"
+            );
+        }
+    }
+
+    /// 同上：`model_coverage_current` 必须先按水位登记的 `db_type` 判 Meta 早退，
+    /// 再碰 `latest_source_version`——顺序反了 Meta 库的源文件解析先炸。
+    #[test]
+    fn model_gate_early_returns_for_meta_before_source_version() {
+        let body = include_str!("model_coverage.rs")
+            .replace("\r\n", "\n")
+            .split_once("pub async fn model_coverage_current(")
+            .expect("model gate exists")
+            .1
+            .split_once("pub(crate) async fn library_catalogue_stamps_on(")
+            .expect("model gate ends before the stamps reader")
+            .0
+            .to_owned();
+        assert!(
+            body.contains("DbnumState::read(dbnum)"),
+            "Meta 判相读水位登记的 db_type: {body}"
+        );
+        let meta_at = body
+            .find("meta_library_is_vacuously_current(&state.db_type)")
+            .expect("Meta 库早退判据缺失");
+        let source_at = body
+            .find("latest_source_version(dbnum)")
+            .expect("源文件比对缺失");
+        assert!(
+            meta_at < source_at,
+            "Meta 早退必须先于 latest_source_version，否则 SYST 先撞「没有 dbnum N 的库文件」"
         );
     }
 
