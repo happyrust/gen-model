@@ -2535,7 +2535,7 @@ function Show-StorageVersionAdvice($Cfg, $Sv) {
     $c = 'Yellow'
     if ($Sv.Kind -eq 'setup') {
         Say '  这是哪种情况：后端在设置模式（它的配置还不完整），这时候没有库版本可核对。' $c
-        Say '  下一步：在部署面板的「工程配置」保存并重新部署（或完善 DbOption.toml）；然后再运行 stack up，它会把 rs-server 补起来。' $c
+        Say '  下一步：在部署面板的「设置」页保存并重新部署（或完善 DbOption.toml）；然后再运行 stack up，它会把 rs-server 补起来。' $c
         return
     }
     if ($Sv.Kind -eq 'unknown') {

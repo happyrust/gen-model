@@ -147,7 +147,7 @@ impl DashApp {
                 .w_full()
                 .gap_4()
                 .when(running, |this| {
-                    this.child(note(t, IconName::Info, "有服务在运行：先全部停止，才能改工程配置。", t.muted))
+                    this.child(note(t, IconName::Info, "有服务在运行：先全部停止，才能改工程参数。", t.muted))
                 })
                 .when(!running && generated, |this| {
                     this.child(note(

@@ -369,7 +369,7 @@ async function saveConfigOnly() {
   const base = activeBase, ep = switchEpoch;
   try {
     msg.className = 'form-msg';
-    msg.textContent = '1/2 正在保存工程配置并自检…';
+    msg.textContent = '1/2 正在保存工程参数并自检…';
     const res = await api('/v1/config/project', {
       method: 'PUT',
       body: JSON.stringify(Object.assign({}, proj, { confirm: true, note: 'web-dashboard' }))
@@ -433,7 +433,7 @@ async function saveAndRedeploy() {
       if (base !== activeBase || ep !== switchEpoch) return;
     }
     msg.className = 'form-msg';
-    msg.textContent = '2/4 正在保存工程配置并自检…';
+    msg.textContent = '2/4 正在保存工程参数并自检…';
     const cj = await api('/v1/config/project', {
       method: 'PUT',
       body: JSON.stringify(Object.assign({}, proj, { confirm: true, note: 'web-redeploy' }))
