@@ -558,7 +558,28 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
 .cfg-drift-table{width:100%;border-collapse:collapse;font-size:12px}
 .cfg-drift-table th,.cfg-drift-table td{height:auto;padding:6px 8px;border-bottom:1px solid var(--line);text-align:left}
 .cfg-drift-table tbody tr:last-child td{border-bottom:0}
-@media (max-width:820px){.log-line{gap:2px}.log-line .src{width:54px}}
+/* 分组按钮那一条吸在滚动区顶上，整条带底色，滚上来的内容不会从按钮旁边露出来。
+   --cfg-top：窄屏时顶栏吸在窗口顶上，按钮条和跳转落点要让开它的高度；宽屏时顶栏在滚动区外面，是 0。
+   --cfg-bar：按钮条自己的高度（一行是 44px，屏幕很窄时按钮会折成两行）。两个值都由 syncCfgOffsets 写入 */
+.cfg-nav-bar{position:sticky;top:var(--cfg-top,0px);z-index:5;margin:-8px -16px 6px;padding:8px 16px;background:var(--page)}
+.cfg-nav{display:flex;width:max-content}
+.cfg-groups{display:flex;flex-direction:column;gap:12px}
+/* 跳过去的分组停在按钮条下面 8px 处 */
+.cfg-group{scroll-margin-top:calc(var(--cfg-top,0px) + var(--cfg-bar,44px) + 8px);padding:14px 16px 16px;border:1px solid var(--line);border-radius:var(--radius-lg);background:var(--page);transition:border-color .3s,box-shadow .3s}
+.cfg-group.flash{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-line)}
+.cfg-group>.form-grid{max-width:640px}
+.cfg-group>.cfg-section-box{margin-top:14px}
+.cfg-group-head{display:flex;align-items:center;gap:10px;margin-bottom:14px}
+.cfg-group-ttl{display:flex;flex-direction:column;min-width:0;flex:1;line-height:1.35}
+.cfg-group-ttl h3{margin:0;font-size:14px;font-weight:500;color:var(--ink)}
+.cfg-group-sub{font-size:12px;color:var(--muted)}
+.cfg-group-state:empty{display:none}
+.cfg-sub-title{margin:16px 0 10px;font-size:12px;font-weight:500;color:var(--ink2)}
+/* 设置页底下垫一段空白，靠后的分组（rs-server、前端）才滚得到按钮条下面。
+   要垫的是 100vh 减去「滚动区以外的高度 + 落点 + 最后一组顶边到页尾」：宽屏是 48 + 26 + 52 + 258 = 384px；
+   窄屏（见下面的 @media）整页一起滚，是 0 + 141 + 314 = 455px 起（页脚文字折行时更多）。各多留 12px */
+#view-config{margin-bottom:max(0px,calc(100vh - 372px))}
+@media (max-width:820px){.log-line{gap:2px}.log-line .src{width:54px}#view-config{margin-bottom:max(0px,calc(100vh - 443px))}}
 .room-body{display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;padding:12px 16px}
 .room-meta{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
 .room-line{font-size:13px;color:var(--ink)}
@@ -601,6 +622,7 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
   <symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16M15 10l-2 2 2 2"/></symbol>
   <symbol id="i-file" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7ZM14 2v4a2 2 0 0 0 2 2h4M16 13H8M16 17H8M10 9H8"/></symbol>
   <symbol id="i-edit" viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2Z"/><circle cx="12" cy="12" r="3"/></symbol>
 </svg>
 
 <header class="topbar">
@@ -613,7 +635,7 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
   <nav class="seg-tabs" id="view-tabs" aria-label="页面">
     <button class="seg-btn active" data-view="overview" aria-current="page" onclick="switchView('overview')">概览与日志</button>
     <button class="seg-btn" data-view="dbnums" onclick="switchView('dbnums')">设计库</button>
-    <button class="seg-btn" data-view="config" onclick="switchView('config')">工程配置</button>
+    <button class="seg-btn" data-view="config" onclick="switchView('config')">设置</button>
     <button class="seg-btn" data-view="jobs" onclick="switchView('jobs')">任务记录</button>
   </nav>
   <div class="top-right">
@@ -837,11 +859,11 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
     </div>
   </section>
 
-  <!-- 工程配置 -->
-  <section id="view-config" class="panel-card hidden" aria-label="工程配置">
+  <!-- 设置：按服务分组，服务菜单里的「设置…」会跳到对应的组 -->
+  <section id="view-config" class="panel-card hidden" aria-label="设置">
     <div class="card-head">
       <div class="card-head-left">
-        <h2 class="card-title">工程配置</h2>
+        <h2 class="card-title">设置</h2>
         <span class="card-note" id="cfg-target-banner">目标服务器 <b id="cfg-target-label">当前面板</b></span>
       </div>
       <div class="card-tools">
@@ -853,9 +875,58 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
         <svg class="ico sm" aria-hidden="true"><use href="#i-alert"/></svg>
         <span id="cfg-lock-text"></span>
       </div>
-      <div class="form-cols">
-        <fieldset class="form-section">
-          <legend>工程参数</legend>
+      <div class="cfg-nav-bar" id="cfg-nav-bar">
+        <nav class="pill-group cfg-nav" id="cfg-nav" aria-label="设置分组">
+          <button type="button" class="pill-btn active" data-cfg-goto="general" aria-pressed="true">通用</button>
+          <button type="button" class="pill-btn" data-cfg-goto="database" aria-pressed="false">数据库</button>
+          <button type="button" class="pill-btn" data-cfg-goto="backend" aria-pressed="false">后端</button>
+          <button type="button" class="pill-btn" data-cfg-goto="rs_server" aria-pressed="false">rs-server</button>
+          <button type="button" class="pill-btn" data-cfg-goto="frontend" aria-pressed="false">前端</button>
+        </nav>
+      </div>
+      <div class="cfg-groups">
+        <section class="cfg-group" id="cfg-grp-general" data-cfg-grp="general" aria-labelledby="cfg-grp-general-t">
+          <header class="cfg-group-head">
+            <span class="svc-ico" aria-hidden="true"><svg class="ico"><use href="#i-gear"/></svg></span>
+            <div class="cfg-group-ttl"><h3 id="cfg-grp-general-t">通用</h3><span class="cfg-group-sub">对整套服务都生效的网络与资源护栏</span></div>
+          </header>
+          <div class="form-grid">
+            <label for="cfg-loopback">访问范围</label>
+            <div class="select-wrap"><select id="cfg-loopback">
+              <option value="false">局域网和公网都能访问</option>
+              <option value="true">只有本机（127.0.0.1）</option>
+            </select></div>
+          </div>
+          <div id="cfg-guard-box" class="cfg-section-box hidden">
+            <div class="cfg-section-title">护栏线与端口保护（guard）</div>
+            <div id="cfg-guard-grid" class="cfg-guard-grid"></div>
+          </div>
+        </section>
+
+        <section class="cfg-group" id="cfg-grp-database" data-cfg-grp="database" aria-labelledby="cfg-grp-database-t">
+          <header class="cfg-group-head">
+            <span class="svc-ico" data-cfg-ico="database" aria-hidden="true"></span>
+            <div class="cfg-group-ttl"><h3 id="cfg-grp-database-t">数据库</h3><span class="cfg-group-sub">SurrealDB 的地址、端口与登录账号；后端和 rs-server 都连它</span></div>
+            <span class="cfg-group-state" id="cfg-state-database"></span>
+          </header>
+          <div class="form-grid">
+            <label for="cfg-db-host">数据库 IP</label><input type="text" id="cfg-db-host" placeholder="默认本机 127.0.0.1">
+            <label for="cfg-port-db">数据库端口</label><input type="number" id="cfg-port-db" min="1" max="65535" placeholder="如 8009">
+            <label for="cfg-db-user">数据库用户名</label><input type="text" id="cfg-db-user" placeholder="如 root">
+            <label for="cfg-db-pass">数据库密码</label><input type="password" id="cfg-db-pass" autocomplete="new-password" placeholder="留空不修改（或按模板默认）">
+          </div>
+        </section>
+
+        <section class="cfg-group" id="cfg-grp-backend" data-cfg-grp="backend" aria-labelledby="cfg-grp-backend-t">
+          <header class="cfg-group-head">
+            <span class="svc-ico" data-cfg-ico="backend" aria-hidden="true"></span>
+            <div class="cfg-group-ttl"><h3 id="cfg-grp-backend-t">后端</h3><span class="cfg-group-sub">gen-model 的端口与工程参数，会写进 work/backend/DbOption.toml</span></div>
+            <span class="cfg-group-state" id="cfg-state-backend"></span>
+          </header>
+          <div class="form-grid">
+            <label for="cfg-port-be">后端端口</label><input type="number" id="cfg-port-be" min="1" max="65535" placeholder="如 8022">
+          </div>
+          <div class="cfg-sub-title">工程参数</div>
           <div class="form-grid">
             <label for="cfg-e3d-root">E3D 根目录</label><input type="text" id="cfg-e3d-root" placeholder="如 D:/AVEVA/Projects/E3D3.1">
             <label for="cfg-name">工程名称</label><input type="text" id="cfg-name" placeholder="如 AvevaPlantSample">
@@ -868,37 +939,36 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
             </select></div>
             <label for="cfg-mdb">MDB 名称</label><input type="text" id="cfg-mdb" placeholder="如 ALL">
           </div>
-        </fieldset>
-        <fieldset class="form-section">
-          <legend>服务端口与网络</legend>
-          <div class="form-grid">
-            <label for="cfg-db-host">数据库 IP</label><input type="text" id="cfg-db-host" placeholder="默认本机 127.0.0.1">
-            <label for="cfg-port-db">数据库端口</label><input type="number" id="cfg-port-db" min="1" max="65535" placeholder="如 8009">
-            <label for="cfg-db-user">数据库用户名</label><input type="text" id="cfg-db-user" placeholder="如 root">
-            <label for="cfg-db-pass">数据库密码</label><input type="password" id="cfg-db-pass" autocomplete="new-password" placeholder="留空不修改（或按模板默认）">
-            <label for="cfg-port-be">后端端口</label><input type="number" id="cfg-port-be" min="1" max="65535" placeholder="如 8022">
-            <label for="cfg-port-rs">rs-server 端口</label><input type="number" id="cfg-port-rs" min="1" max="65535" placeholder="如 9098">
-            <label for="cfg-port-fe">前端端口</label><input type="number" id="cfg-port-fe" min="1" max="65535" placeholder="如 3100">
-            <label for="cfg-loopback">访问范围</label>
-            <div class="select-wrap"><select id="cfg-loopback">
-              <option value="false">局域网和公网都能访问</option>
-              <option value="true">只有本机（127.0.0.1）</option>
-            </select></div>
+          <div id="cfg-drift-box" class="cfg-section-box hidden">
+            <div class="cfg-section-title">两边配置差异（stack.toml 与后端 DbOption.toml）</div>
+            <table class="cfg-drift-table">
+              <thead><tr><th>配置项</th><th>应当是 (stack.toml)</th><th>现在是 (后端)</th></tr></thead>
+              <tbody id="cfg-drift-body"></tbody>
+            </table>
           </div>
-        </fieldset>
-      </div>
-      <div class="cfg-extra">
-        <div id="cfg-drift-box" class="cfg-section-box hidden">
-          <div class="cfg-section-title">两边配置差异（stack.toml 与后端 DbOption.toml）</div>
-          <table class="cfg-drift-table">
-            <thead><tr><th>配置项</th><th>应当是 (stack.toml)</th><th>现在是 (后端)</th></tr></thead>
-            <tbody id="cfg-drift-body"></tbody>
-          </table>
-        </div>
-        <div id="cfg-guard-box" class="cfg-section-box hidden">
-          <div class="cfg-section-title">护栏线与端口保护（guard）</div>
-          <div id="cfg-guard-grid" class="cfg-guard-grid"></div>
-        </div>
+        </section>
+
+        <section class="cfg-group" id="cfg-grp-rs_server" data-cfg-grp="rs_server" aria-labelledby="cfg-grp-rs_server-t">
+          <header class="cfg-group-head">
+            <span class="svc-ico" data-cfg-ico="rs_server" aria-hidden="true"></span>
+            <div class="cfg-group-ttl"><h3 id="cfg-grp-rs_server-t">rs-server</h3><span class="cfg-group-sub">rs-plant 服务（含 plant-ui 网页）的监听端口</span></div>
+            <span class="cfg-group-state" id="cfg-state-rs_server"></span>
+          </header>
+          <div class="form-grid">
+            <label for="cfg-port-rs">rs-server 端口</label><input type="number" id="cfg-port-rs" min="1" max="65535" placeholder="如 9098">
+          </div>
+        </section>
+
+        <section class="cfg-group" id="cfg-grp-frontend" data-cfg-grp="frontend" aria-labelledby="cfg-grp-frontend-t">
+          <header class="cfg-group-head">
+            <span class="svc-ico" data-cfg-ico="frontend" aria-hidden="true"></span>
+            <div class="cfg-group-ttl"><h3 id="cfg-grp-frontend-t">前端</h3><span class="cfg-group-sub">plant3d-web 网页的监听端口</span></div>
+            <span class="cfg-group-state" id="cfg-state-frontend"></span>
+          </header>
+          <div class="form-grid">
+            <label for="cfg-port-fe">前端端口</label><input type="number" id="cfg-port-fe" min="1" max="65535" placeholder="如 3100">
+          </div>
+        </section>
       </div>
       <div class="form-actions">
         <button class="primary" id="btn-save-redeploy" onclick="saveAndRedeploy()">保存并重新部署</button>
@@ -906,7 +976,7 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
         <button class="ghost" onclick="loadConfig()">重新读取</button>
         <span id="cfg-msg" class="form-msg" role="status"></span>
       </div>
-      <p class="form-note">「只保存」要求所有服务已经停止。「保存并重新部署」会先停掉在跑的服务，写入工程和端口配置，再把全套重新启动；改了端口要确认防火墙和云安全组已经放行。</p>
+      <p class="form-note">各组设置一起保存。「只保存」要求所有服务已经停止。「保存并重新部署」会先停掉在跑的服务，写入全部设置，再把全套重新启动；改了端口要确认防火墙和云安全组已经放行。</p>
     </div>
   </section>
 
@@ -2317,7 +2387,7 @@ function deriveProblems(st, trend, live) {
       const closureBad = bh.mdb_closure_status && bh.mdb_closure_status !== 'ok';
       const why = closureBad ? '找不到工程目录' : (secs[0] || bh.status);
       out.push({ rank: 5, sev: 'warn', key: 'degraded', svc: 'backend', why, text: `后端降级 · ${why}`, sub: secs.length ? '降级项：' + secs.join('、') : '',
-        act: { label: '看工程配置', run: () => switchView('config') } });
+        act: { label: '看后端设置', run: () => openServiceConfig('backend') } });
     }
   }
   if (be && be.state === 'ok' && bh && bh.room_status === 'blocked') {
@@ -2344,7 +2414,7 @@ function deriveProblems(st, trend, live) {
   }
   const drift = st.drift || [];
   if (drift.length) {
-    out.push({ rank: 9, sev: 'warn', key: 'drift', text: `两边配置不一致 ${drift.length} 项`, sub: drift.map(d => d.key).join('、'), act: { label: '看工程配置', run: () => switchView('config') } });
+    out.push({ rank: 9, sev: 'warn', key: 'drift', text: `两边配置不一致 ${drift.length} 项`, sub: drift.map(d => d.key).join('、'), act: { label: '看后端设置', run: () => openServiceConfig('backend') } });
   }
   out.sort((a, b) => (a.sev === b.sev ? a.rank - b.rank : (a.sev === 'bad' ? -1 : 1)));
   return out;
@@ -2678,7 +2748,7 @@ function renderSubRow(st, ctx) {
 function openDriftList(anchor) {
   const drift = (lastStatus && lastStatus.drift) || [];
   const rows = drift.map(d => `<div class="pop-row warn">${icon('alert', 'sm')}<span class="pop-row-text">${esc(d.key)}<span class="pop-row-sub">应当是 ${esc(d.want)}，现在是 ${esc(d.have)}</span></span></div>`).join('');
-  Pop.open(anchor, `<div class="pop-title">面板配置和后端配置有 ${drift.length} 项不一致</div>${rows}<div class="pop-sep"></div><button type="button" class="pop-item" data-pop-act="goto-config">${icon('file')}去工程配置</button>`, {});
+  Pop.open(anchor, `<div class="pop-title">面板配置和后端配置有 ${drift.length} 项不一致</div>${rows}<div class="pop-sep"></div><button type="button" class="pop-item" data-pop-act="config" data-svc="backend">${icon('gear')}去后端设置</button>`, {});
 }
 function openProblemList(anchor) {
   const rows = curProblems.map((p, i) => `<div class="pop-row ${p.sev}">${icon(p.sev === 'bad' ? 'x' : 'alert', 'sm')}`
@@ -3043,6 +3113,7 @@ function openSvcMenu(name, anchor) {
     if (hasProc(s)) items.push(`<button type="button" class="pop-item danger" role="menuitem"${stopOff} data-pop-act="stop" data-svc="${n}">${icon('square')}停止…</button>`);
   }
   items.push('<div class="pop-sep"></div>');
+  items.push(`<button type="button" class="pop-item" role="menuitem" data-pop-act="config" data-svc="${n}">${icon('gear')}设置…</button>`);
   items.push(`<button type="button" class="pop-item" role="menuitem" data-pop-act="upgrade" data-svc="${n}">${icon('upload')}版本与升级…</button>`);
   Pop.open(anchor, items.join(''), { align: 'end', role: 'menu' });
 }
@@ -4064,9 +4135,120 @@ async function restartSingleService(svc) {
 }
 
 // =========================================================================
-// 工程配置、端口校验与保存/重新部署
+// 设置（按服务分组）、端口校验与保存/重新部署
 // =========================================================================
 let lastConfigGuard = null;
+
+// 设置页的分组：general 是对整套生效的通用项，其余与服务名一一对应
+const CFG_GROUPS = ['general', 'database', 'backend', 'rs_server', 'frontend'];
+let cfgFlashTimer = 0;
+let cfgSpyLockUntil = 0;
+// 正在进行的那次读取（loadConfig 记下、读完清掉）；没有在读就是 null
+let cfgLoading = null;
+
+function setCfgNavActive(grp) {
+  document.querySelectorAll('#cfg-nav [data-cfg-goto]').forEach(b => {
+    const on = b.dataset.cfgGoto === grp;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+}
+
+// 分组按钮条吸在哪、跳转落在哪，样式里靠两个值算（.cfg-nav-bar 的 top、.cfg-group 的 scroll-margin-top）：
+// --cfg-top：窄屏时顶栏吸在窗口顶上、整页一起滚，要让开它的高度；宽屏时顶栏在滚动区外面，写 0。
+// --cfg-bar：按钮条自己的高度（屏幕很窄时按钮会折行）；设置页没显示时量不到，保留上一次的值
+function syncCfgOffsets() {
+  const view = byId('view-config'), topbar = document.querySelector('.topbar'), bar = byId('cfg-nav-bar');
+  if (!view) return;
+  const stuck = !!topbar && getComputedStyle(topbar).position === 'sticky';
+  view.style.setProperty('--cfg-top', (stuck ? topbar.getBoundingClientRect().height : 0) + 'px');
+  const h = bar ? bar.getBoundingClientRect().height : 0;
+  if (h > 0) view.style.setProperty('--cfg-bar', h + 'px');
+}
+
+// 滚动时分组按钮跟着亮：亮的是顶边已经到了按钮条下沿的最后一组（跳转的落点在按钮条下沿往下 8px，判断线放在 12px）
+function spyConfigGroups() {
+  if (curView !== 'config' || Date.now() < cfgSpyLockUntil) return;
+  const bar = byId('cfg-nav-bar');
+  if (!bar) return;
+  const line = bar.getBoundingClientRect().bottom + 12;
+  let cur = CFG_GROUPS[0];
+  for (const g of CFG_GROUPS) {
+    const el = byId('cfg-grp-' + g);
+    if (el && el.getBoundingClientRect().top <= line) cur = g;
+  }
+  setCfgNavActive(cur);
+}
+
+function initConfigGroups() {
+  document.querySelectorAll('#view-config [data-cfg-ico]').forEach(el => { el.innerHTML = svcIcon(el.dataset.cfgIco); });
+  syncCfgOffsets();
+  let queued = false;
+  const onScroll = () => {
+    if (queued || curView !== 'config') return;
+    queued = true;
+    requestAnimationFrame(() => { queued = false; spyConfigGroups(); });
+  };
+  // 宽屏时滚的是主栏，窄屏时滚的是整页
+  byId('main-col').addEventListener('scroll', onScroll, { passive: true });
+  window.addEventListener('scroll', onScroll, { passive: true });
+  window.addEventListener('resize', () => { syncCfgOffsets(); onScroll(); });
+}
+
+function renderConfigGroupStates(cfgServices) {
+  const enabledOf = {};
+  for (const s of (cfgServices || [])) enabledOf[s.name] = s.enabled !== false;
+  const live = {};
+  for (const s of ((lastStatus && lastStatus.services) || [])) live[s.name] = s;
+  for (const name of CFG_GROUPS.slice(1)) {
+    const el = byId('cfg-state-' + name);
+    if (!el) continue;
+    const s = live[name];
+    let html = '';
+    if (enabledOf[name] === false || (s && (s.enabled === false || s.state === 'disabled'))) html = '<span class="st-pill dis">未启用</span>';
+    else if (s && s.state === 'ok') html = `<span class="st-pill ok">${icon('check')}运行中</span>`;
+    else if (s && s.state === 'stopped') html = `<span class="st-pill off">${icon('square')}已停止</span>`;
+    else if (s && s.state === 'bad') html = `<span class="st-pill bad">${icon('x')}异常</span>`;
+    else if (s && s.state) html = `<span class="st-pill off">${esc(stateWord(s.state))}</span>`;
+    if (el._h !== html) { el.innerHTML = html; el._h = html; }
+  }
+}
+
+// 跳到设置页的某一组（服务名或 general）。设置还在读的话等它读完再滚（最多等 1.5 秒）：
+// 读完以后「有服务在运行」的提示、护栏和不一致表才摆出来，先滚的话落点会被它们顶偏
+function gotoConfigGroup(grp) {
+  let done = false;
+  const go = () => { if (!done) { done = true; scrollToConfigGroup(grp); } };
+  const wait = () => {
+    const pending = cfgLoading;
+    if (!pending) go(); else pending.then(wait);
+  };
+  wait();
+  if (!done) setTimeout(go, 1500);
+}
+
+// 滚到某一组，高亮一下并把焦点放到组里第一个输入框
+function scrollToConfigGroup(grp) {
+  if (!CFG_GROUPS.includes(grp)) grp = 'general';
+  const el = byId('cfg-grp-' + grp);
+  if (!el) return;
+  setCfgNavActive(grp);
+  cfgSpyLockUntil = Date.now() + 900;
+  const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  el.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'start' });
+  document.querySelectorAll('#view-config .cfg-group.flash').forEach(g => g.classList.remove('flash'));
+  el.classList.add('flash');
+  clearTimeout(cfgFlashTimer);
+  cfgFlashTimer = setTimeout(() => el.classList.remove('flash'), 1600);
+  const first = el.querySelector('input:not([type=hidden]), select');
+  if (first) first.focus({ preventScroll: true });
+}
+
+// 服务菜单里的「设置…」入口
+function openServiceConfig(svc) {
+  if (curView !== 'config') switchView('config');
+  requestAnimationFrame(() => gotoConfigGroup(svc));
+}
 
 function setSelectValueWithFallback(id, val, defVal) {
   const sel = byId(id);
@@ -4121,9 +4303,17 @@ function renderConfigExtras(cfg) {
   }
 }
 
-async function loadConfig() {
+// keepMsg 为 true：保存成功后紧接着的那次重新读取，读成功也留着按钮旁的提示（不然「已保存」刚显示就被清掉）
+async function loadConfig(keepMsg) {
   const base = activeBase, ep = switchEpoch;
   const msg = byId('cfg-msg');
+  // 进设置页时：按钮条这时才量得到高度；切页不会把滚动位置归零，分组按钮先按当前位置亮一次
+  syncCfgOffsets();
+  spyConfigGroups();
+  // 记下这次读取：gotoConfigGroup 要等它读完、把提示框摆好再滚
+  let loaded;
+  const mine = new Promise(resolve => { loaded = resolve; });
+  cfgLoading = mine;
   try {
     const res = await api('/v1/config', {}, base);
     if (base !== activeBase || ep !== switchEpoch) return;
@@ -4149,12 +4339,16 @@ async function loadConfig() {
     byId('cfg-loopback').value = String(!!(res.listen && res.listen.loopback_only));
     lastConfigGuard = res.guard || null;
     renderConfigExtras(res);
-    msg.textContent = '';
+    renderConfigGroupStates(res.services);
+    if (keepMsg !== true) msg.textContent = '';
   } catch (e) {
     if (base !== activeBase || ep !== switchEpoch) return;
     if (e && e.status === 401) return;
     msg.className = 'form-msg field-msg err';
     msg.textContent = '读取失败: ' + errWhy(e);
+  } finally {
+    if (cfgLoading === mine) cfgLoading = null;
+    loaded();
   }
 }
 
@@ -4302,9 +4496,9 @@ async function saveConfigOnly() {
     return;
   }
   const ok = await askConfirm({
-    title: '保存工程与端口配置？',
-    body: '将写入 stack.toml 并运行自检（要求所有服务当前已停止）。',
-    okLabel: '保存配置'
+    title: '保存全部设置？',
+    body: '会把各服务分组里的设置一起写入 stack.toml 并运行自检（要求所有服务当前已停止）。',
+    okLabel: '保存设置'
   });
   if (!ok) return;
 
@@ -4328,9 +4522,9 @@ async function saveConfigOnly() {
     }, base);
     if (base !== activeBase || ep !== switchEpoch) return;
     msg.className = 'form-msg field-msg ok';
-    msg.textContent = '工程与端口配置已保存并同步到底层配置';
+    msg.textContent = '设置已保存并同步到底层配置';
     refreshNow(base);
-    loadConfig();
+    loadConfig(true);
   } catch (e) {
     if (base !== activeBase || ep !== switchEpoch) return;
     msg.className = 'form-msg field-msg err';
@@ -5797,6 +5991,7 @@ function bindUi() {
     else if (act === 'restart') restartSingleService(svc);
     else if (act === 'stop') stopSingleService(svc);
     else if (act === 'upgrade') openUpgradeModal(svc);
+    else if (act === 'config') openServiceConfig(svc);
     else if (act === 'goto-config') switchView('config');
     else if (act === 'problem') runProblemAct(Number(btn.dataset.idx));
   });
@@ -5816,6 +6011,12 @@ function bindUi() {
   });
 
   byId('up-key-input').addEventListener('input', onUpgradeKeyInput);
+
+  byId('cfg-nav').addEventListener('click', e => {
+    const btn = e.target.closest('[data-cfg-goto]');
+    if (btn) gotoConfigGroup(btn.dataset.cfgGoto);
+  });
+  initConfigGroups();
 
   const dbBody = byId('dbnums-body');
   dbBody.addEventListener('click', e => {
