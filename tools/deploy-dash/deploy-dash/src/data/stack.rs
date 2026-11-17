@@ -1148,7 +1148,7 @@ try {{
         self.send(UiEvent::JobStarted { id, kind: JobKind::Configure });
         let running = read_state(&self.root).values().any(|r| winsys::proc_sample(r.pid).is_some_and(|s| s.alive));
         let result = if running {
-            Err(anyhow::anyhow!("有服务在运行：先全部停止，才能改工程配置"))
+            Err(anyhow::anyhow!("有服务在运行：先全部停止，才能改工程参数"))
         } else if !self.cfg_path.is_file() {
             Err(anyhow::anyhow!("运行目录里没有 stack.toml：{}", self.cfg_path.display()))
         } else {

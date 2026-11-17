@@ -1535,9 +1535,9 @@ async fn submit_job(sh: &Arc<Shared>, req: &Request, jr: JobRequest) -> Response
     }
     if jr.kind == JobKindName::Configure && stack.as_ref().is_none_or(|s| s.any_running()) {
         let msg = if stack.is_none() {
-            "代理刚起，还没采到第一份服务状态：暂时不能修改工程配置"
+            "代理刚起，还没采到第一份服务状态：暂时不能修改工程参数"
         } else {
-            "有服务在运行：先全部停止，才能改工程配置"
+            "有服务在运行：先全部停止，才能改工程参数"
         };
         sh.audit(req, &action, args, None, Some(jr.confirm), "services_running");
         return err(409, code::SERVICES_RUNNING, msg);
