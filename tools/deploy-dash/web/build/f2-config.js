@@ -1,7 +1,118 @@
 // =========================================================================
-// 工程配置、端口校验与保存/重新部署
+// 设置（按服务分组）、端口校验与保存/重新部署
 // =========================================================================
 let lastConfigGuard = null;
+
+// 设置页的分组：general 是对整套生效的通用项，其余与服务名一一对应
+const CFG_GROUPS = ['general', 'database', 'backend', 'rs_server', 'frontend'];
+let cfgFlashTimer = 0;
+let cfgSpyLockUntil = 0;
+// 正在进行的那次读取（loadConfig 记下、读完清掉）；没有在读就是 null
+let cfgLoading = null;
+
+function setCfgNavActive(grp) {
+  document.querySelectorAll('#cfg-nav [data-cfg-goto]').forEach(b => {
+    const on = b.dataset.cfgGoto === grp;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+}
+
+// 分组按钮条吸在哪、跳转落在哪，样式里靠两个值算（.cfg-nav-bar 的 top、.cfg-group 的 scroll-margin-top）：
+// --cfg-top：窄屏时顶栏吸在窗口顶上、整页一起滚，要让开它的高度；宽屏时顶栏在滚动区外面，写 0。
+// --cfg-bar：按钮条自己的高度（屏幕很窄时按钮会折行）；设置页没显示时量不到，保留上一次的值
+function syncCfgOffsets() {
+  const view = byId('view-config'), topbar = document.querySelector('.topbar'), bar = byId('cfg-nav-bar');
+  if (!view) return;
+  const stuck = !!topbar && getComputedStyle(topbar).position === 'sticky';
+  view.style.setProperty('--cfg-top', (stuck ? topbar.getBoundingClientRect().height : 0) + 'px');
+  const h = bar ? bar.getBoundingClientRect().height : 0;
+  if (h > 0) view.style.setProperty('--cfg-bar', h + 'px');
+}
+
+// 滚动时分组按钮跟着亮：亮的是顶边已经到了按钮条下沿的最后一组（跳转的落点在按钮条下沿往下 8px，判断线放在 12px）
+function spyConfigGroups() {
+  if (curView !== 'config' || Date.now() < cfgSpyLockUntil) return;
+  const bar = byId('cfg-nav-bar');
+  if (!bar) return;
+  const line = bar.getBoundingClientRect().bottom + 12;
+  let cur = CFG_GROUPS[0];
+  for (const g of CFG_GROUPS) {
+    const el = byId('cfg-grp-' + g);
+    if (el && el.getBoundingClientRect().top <= line) cur = g;
+  }
+  setCfgNavActive(cur);
+}
+
+function initConfigGroups() {
+  document.querySelectorAll('#view-config [data-cfg-ico]').forEach(el => { el.innerHTML = svcIcon(el.dataset.cfgIco); });
+  syncCfgOffsets();
+  let queued = false;
+  const onScroll = () => {
+    if (queued || curView !== 'config') return;
+    queued = true;
+    requestAnimationFrame(() => { queued = false; spyConfigGroups(); });
+  };
+  // 宽屏时滚的是主栏，窄屏时滚的是整页
+  byId('main-col').addEventListener('scroll', onScroll, { passive: true });
+  window.addEventListener('scroll', onScroll, { passive: true });
+  window.addEventListener('resize', () => { syncCfgOffsets(); onScroll(); });
+}
+
+function renderConfigGroupStates(cfgServices) {
+  const enabledOf = {};
+  for (const s of (cfgServices || [])) enabledOf[s.name] = s.enabled !== false;
+  const live = {};
+  for (const s of ((lastStatus && lastStatus.services) || [])) live[s.name] = s;
+  for (const name of CFG_GROUPS.slice(1)) {
+    const el = byId('cfg-state-' + name);
+    if (!el) continue;
+    const s = live[name];
+    let html = '';
+    if (enabledOf[name] === false || (s && (s.enabled === false || s.state === 'disabled'))) html = '<span class="st-pill dis">未启用</span>';
+    else if (s && s.state === 'ok') html = `<span class="st-pill ok">${icon('check')}运行中</span>`;
+    else if (s && s.state === 'stopped') html = `<span class="st-pill off">${icon('square')}已停止</span>`;
+    else if (s && s.state === 'bad') html = `<span class="st-pill bad">${icon('x')}异常</span>`;
+    else if (s && s.state) html = `<span class="st-pill off">${esc(stateWord(s.state))}</span>`;
+    if (el._h !== html) { el.innerHTML = html; el._h = html; }
+  }
+}
+
+// 跳到设置页的某一组（服务名或 general）。设置还在读的话等它读完再滚（最多等 1.5 秒）：
+// 读完以后「有服务在运行」的提示、护栏和不一致表才摆出来，先滚的话落点会被它们顶偏
+function gotoConfigGroup(grp) {
+  let done = false;
+  const go = () => { if (!done) { done = true; scrollToConfigGroup(grp); } };
+  const wait = () => {
+    const pending = cfgLoading;
+    if (!pending) go(); else pending.then(wait);
+  };
+  wait();
+  if (!done) setTimeout(go, 1500);
+}
+
+// 滚到某一组，高亮一下并把焦点放到组里第一个输入框
+function scrollToConfigGroup(grp) {
+  if (!CFG_GROUPS.includes(grp)) grp = 'general';
+  const el = byId('cfg-grp-' + grp);
+  if (!el) return;
+  setCfgNavActive(grp);
+  cfgSpyLockUntil = Date.now() + 900;
+  const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  el.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'start' });
+  document.querySelectorAll('#view-config .cfg-group.flash').forEach(g => g.classList.remove('flash'));
+  el.classList.add('flash');
+  clearTimeout(cfgFlashTimer);
+  cfgFlashTimer = setTimeout(() => el.classList.remove('flash'), 1600);
+  const first = el.querySelector('input:not([type=hidden]), select');
+  if (first) first.focus({ preventScroll: true });
+}
+
+// 服务菜单里的「设置…」入口
+function openServiceConfig(svc) {
+  if (curView !== 'config') switchView('config');
+  requestAnimationFrame(() => gotoConfigGroup(svc));
+}
 
 function setSelectValueWithFallback(id, val, defVal) {
   const sel = byId(id);
@@ -56,9 +167,17 @@ function renderConfigExtras(cfg) {
   }
 }
 
-async function loadConfig() {
+// keepMsg 为 true：保存成功后紧接着的那次重新读取，读成功也留着按钮旁的提示（不然「已保存」刚显示就被清掉）
+async function loadConfig(keepMsg) {
   const base = activeBase, ep = switchEpoch;
   const msg = byId('cfg-msg');
+  // 进设置页时：按钮条这时才量得到高度；切页不会把滚动位置归零，分组按钮先按当前位置亮一次
+  syncCfgOffsets();
+  spyConfigGroups();
+  // 记下这次读取：gotoConfigGroup 要等它读完、把提示框摆好再滚
+  let loaded;
+  const mine = new Promise(resolve => { loaded = resolve; });
+  cfgLoading = mine;
   try {
     const res = await api('/v1/config', {}, base);
     if (base !== activeBase || ep !== switchEpoch) return;
@@ -84,12 +203,16 @@ async function loadConfig() {
     byId('cfg-loopback').value = String(!!(res.listen && res.listen.loopback_only));
     lastConfigGuard = res.guard || null;
     renderConfigExtras(res);
-    msg.textContent = '';
+    renderConfigGroupStates(res.services);
+    if (keepMsg !== true) msg.textContent = '';
   } catch (e) {
     if (base !== activeBase || ep !== switchEpoch) return;
     if (e && e.status === 401) return;
     msg.className = 'form-msg field-msg err';
     msg.textContent = '读取失败: ' + errWhy(e);
+  } finally {
+    if (cfgLoading === mine) cfgLoading = null;
+    loaded();
   }
 }
 
@@ -237,9 +360,9 @@ async function saveConfigOnly() {
     return;
   }
   const ok = await askConfirm({
-    title: '保存工程与端口配置？',
-    body: '将写入 stack.toml 并运行自检（要求所有服务当前已停止）。',
-    okLabel: '保存配置'
+    title: '保存全部设置？',
+    body: '会把各服务分组里的设置一起写入 stack.toml 并运行自检（要求所有服务当前已停止）。',
+    okLabel: '保存设置'
   });
   if (!ok) return;
 
@@ -263,9 +386,9 @@ async function saveConfigOnly() {
     }, base);
     if (base !== activeBase || ep !== switchEpoch) return;
     msg.className = 'form-msg field-msg ok';
-    msg.textContent = '工程与端口配置已保存并同步到底层配置';
+    msg.textContent = '设置已保存并同步到底层配置';
     refreshNow(base);
-    loadConfig();
+    loadConfig(true);
   } catch (e) {
     if (base !== activeBase || ep !== switchEpoch) return;
     msg.className = 'form-msg field-msg err';

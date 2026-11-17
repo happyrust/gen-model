@@ -49,7 +49,28 @@
 .cfg-drift-table{width:100%;border-collapse:collapse;font-size:12px}
 .cfg-drift-table th,.cfg-drift-table td{height:auto;padding:6px 8px;border-bottom:1px solid var(--line);text-align:left}
 .cfg-drift-table tbody tr:last-child td{border-bottom:0}
-@media (max-width:820px){.log-line{gap:2px}.log-line .src{width:54px}}
+/* 分组按钮那一条吸在滚动区顶上，整条带底色，滚上来的内容不会从按钮旁边露出来。
+   --cfg-top：窄屏时顶栏吸在窗口顶上，按钮条和跳转落点要让开它的高度；宽屏时顶栏在滚动区外面，是 0。
+   --cfg-bar：按钮条自己的高度（一行是 44px，屏幕很窄时按钮会折成两行）。两个值都由 syncCfgOffsets 写入 */
+.cfg-nav-bar{position:sticky;top:var(--cfg-top,0px);z-index:5;margin:-8px -16px 6px;padding:8px 16px;background:var(--page)}
+.cfg-nav{display:flex;width:max-content}
+.cfg-groups{display:flex;flex-direction:column;gap:12px}
+/* 跳过去的分组停在按钮条下面 8px 处 */
+.cfg-group{scroll-margin-top:calc(var(--cfg-top,0px) + var(--cfg-bar,44px) + 8px);padding:14px 16px 16px;border:1px solid var(--line);border-radius:var(--radius-lg);background:var(--page);transition:border-color .3s,box-shadow .3s}
+.cfg-group.flash{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-line)}
+.cfg-group>.form-grid{max-width:640px}
+.cfg-group>.cfg-section-box{margin-top:14px}
+.cfg-group-head{display:flex;align-items:center;gap:10px;margin-bottom:14px}
+.cfg-group-ttl{display:flex;flex-direction:column;min-width:0;flex:1;line-height:1.35}
+.cfg-group-ttl h3{margin:0;font-size:14px;font-weight:500;color:var(--ink)}
+.cfg-group-sub{font-size:12px;color:var(--muted)}
+.cfg-group-state:empty{display:none}
+.cfg-sub-title{margin:16px 0 10px;font-size:12px;font-weight:500;color:var(--ink2)}
+/* 设置页底下垫一段空白，靠后的分组（rs-server、前端）才滚得到按钮条下面。
+   要垫的是 100vh 减去「滚动区以外的高度 + 落点 + 最后一组顶边到页尾」：宽屏是 48 + 26 + 52 + 258 = 384px；
+   窄屏（见下面的 @media）整页一起滚，是 0 + 141 + 314 = 455px 起（页脚文字折行时更多）。各多留 12px */
+#view-config{margin-bottom:max(0px,calc(100vh - 372px))}
+@media (max-width:820px){.log-line{gap:2px}.log-line .src{width:54px}#view-config{margin-bottom:max(0px,calc(100vh - 443px))}}
 .room-body{display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;padding:12px 16px}
 .room-meta{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
 .room-line{font-size:13px;color:var(--ink)}

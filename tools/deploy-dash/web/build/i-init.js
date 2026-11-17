@@ -54,6 +54,7 @@ function bindUi() {
     else if (act === 'restart') restartSingleService(svc);
     else if (act === 'stop') stopSingleService(svc);
     else if (act === 'upgrade') openUpgradeModal(svc);
+    else if (act === 'config') openServiceConfig(svc);
     else if (act === 'goto-config') switchView('config');
     else if (act === 'problem') runProblemAct(Number(btn.dataset.idx));
   });
@@ -73,6 +74,12 @@ function bindUi() {
   });
 
   byId('up-key-input').addEventListener('input', onUpgradeKeyInput);
+
+  byId('cfg-nav').addEventListener('click', e => {
+    const btn = e.target.closest('[data-cfg-goto]');
+    if (btn) gotoConfigGroup(btn.dataset.cfgGoto);
+  });
+  initConfigGroups();
 
   const dbBody = byId('dbnums-body');
   dbBody.addEventListener('click', e => {

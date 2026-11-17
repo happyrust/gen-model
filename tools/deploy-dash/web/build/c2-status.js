@@ -276,7 +276,7 @@ function deriveProblems(st, trend, live) {
       const closureBad = bh.mdb_closure_status && bh.mdb_closure_status !== 'ok';
       const why = closureBad ? '找不到工程目录' : (secs[0] || bh.status);
       out.push({ rank: 5, sev: 'warn', key: 'degraded', svc: 'backend', why, text: `后端降级 · ${why}`, sub: secs.length ? '降级项：' + secs.join('、') : '',
-        act: { label: '看工程配置', run: () => switchView('config') } });
+        act: { label: '看后端设置', run: () => openServiceConfig('backend') } });
     }
   }
   if (be && be.state === 'ok' && bh && bh.room_status === 'blocked') {
@@ -303,7 +303,7 @@ function deriveProblems(st, trend, live) {
   }
   const drift = st.drift || [];
   if (drift.length) {
-    out.push({ rank: 9, sev: 'warn', key: 'drift', text: `两边配置不一致 ${drift.length} 项`, sub: drift.map(d => d.key).join('、'), act: { label: '看工程配置', run: () => switchView('config') } });
+    out.push({ rank: 9, sev: 'warn', key: 'drift', text: `两边配置不一致 ${drift.length} 项`, sub: drift.map(d => d.key).join('、'), act: { label: '看后端设置', run: () => openServiceConfig('backend') } });
   }
   out.sort((a, b) => (a.sev === b.sev ? a.rank - b.rank : (a.sev === 'bad' ? -1 : 1)));
   return out;
@@ -637,7 +637,7 @@ function renderSubRow(st, ctx) {
 function openDriftList(anchor) {
   const drift = (lastStatus && lastStatus.drift) || [];
   const rows = drift.map(d => `<div class="pop-row warn">${icon('alert', 'sm')}<span class="pop-row-text">${esc(d.key)}<span class="pop-row-sub">应当是 ${esc(d.want)}，现在是 ${esc(d.have)}</span></span></div>`).join('');
-  Pop.open(anchor, `<div class="pop-title">面板配置和后端配置有 ${drift.length} 项不一致</div>${rows}<div class="pop-sep"></div><button type="button" class="pop-item" data-pop-act="goto-config">${icon('file')}去工程配置</button>`, {});
+  Pop.open(anchor, `<div class="pop-title">面板配置和后端配置有 ${drift.length} 项不一致</div>${rows}<div class="pop-sep"></div><button type="button" class="pop-item" data-pop-act="config" data-svc="backend">${icon('gear')}去后端设置</button>`, {});
 }
 function openProblemList(anchor) {
   const rows = curProblems.map((p, i) => `<div class="pop-row ${p.sev}">${icon(p.sev === 'bad' ? 'x' : 'alert', 'sm')}`
@@ -1002,6 +1002,7 @@ function openSvcMenu(name, anchor) {
     if (hasProc(s)) items.push(`<button type="button" class="pop-item danger" role="menuitem"${stopOff} data-pop-act="stop" data-svc="${n}">${icon('square')}停止…</button>`);
   }
   items.push('<div class="pop-sep"></div>');
+  items.push(`<button type="button" class="pop-item" role="menuitem" data-pop-act="config" data-svc="${n}">${icon('gear')}设置…</button>`);
   items.push(`<button type="button" class="pop-item" role="menuitem" data-pop-act="upgrade" data-svc="${n}">${icon('upload')}版本与升级…</button>`);
   Pop.open(anchor, items.join(''), { align: 'end', role: 'menu' });
 }
