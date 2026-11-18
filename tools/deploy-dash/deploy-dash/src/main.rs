@@ -41,8 +41,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-#[cfg(feature = "remote")]
-use std::time::Instant;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
@@ -58,8 +56,6 @@ use crate::data::{Fault, Fixture, StackDriver};
 use crate::data::remote::{AgentClient, AgentClientOptions, Token};
 
 const INSTANCE_MUTEX: &str = "Local\\AiosDeployDashSpike";
-#[cfg(feature = "remote")]
-const TAKEOVER_WAIT_SECS: u64 = 15;
 
 const USAGE: &str = "用法：
   deploy-dash.exe [--real --stack-root <目录> | --mock] [--scenario healthy|incident|stopped] [--dark] [--direct]
@@ -534,49 +530,37 @@ fn agent_main(args: &Args, exe_dir: &Path) -> i32 {
         tracing::warn!(target: "app", "恢复 Ctrl+C 的缺省处理没成（{e}）：stack 停数据库时它可能收不到 Ctrl+C，会等满 30 秒再被直接结束");
     }
 
-    let _takeover_guard = if let Some(old_pid) = args.takeover {
+    let takeover_guard = if let Some(old_pid) = args.takeover {
         let protect = deploy_agent::config::stack_protect_ports(&cfg.stack_toml_path());
         if let Err(e) = cfg.check_listen(&protect) {
             eprintln!("{e:#}");
             return 1;
         }
         tracing::info!(target: "app", "接管模式（--takeover {old_pid}）：等待旧代理释放互斥量与端口 {}…", cfg.listen);
-        let deadline = Instant::now() + Duration::from_secs(TAKEOVER_WAIT_SECS);
-        let mutex_name = deploy_agent::sys::instance_mutex_name(&cfg.root);
-        let guard = loop {
-            match deploy_agent::sys::acquire_single_instance(&mutex_name) {
-                Ok(Some(g)) => break g,
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
-                Ok(None) => {
-                    eprintln!("接管超时：旧代理（PID {old_pid}）在 {TAKEOVER_WAIT_SECS} 秒内未释放单实例互斥量");
-                    return 2;
+        let old_alive = || winsys::proc_sample(old_pid).is_some_and(|s| s.alive);
+        match deploy_agent::wait_for_takeover(&cfg, old_pid, &old_alive) {
+            Ok(g) => {
+                if matches!(g, deploy_agent::TakeoverGuard::Later) {
+                    tracing::warn!(target: "app", "旧代理（PID {old_pid}）让出了端口，单实例互斥量却没放（它自己是接管起来的旧版本，交接时放不掉）：先接管端口，等它退出后补拿");
                 }
-                Err(e) => {
-                    eprintln!("拿单实例互斥量失败：{e}");
-                    return 1;
-                }
+                Some(g)
             }
-        };
-        loop {
-            match std::net::TcpListener::bind(cfg.listen) {
-                Ok(probe) => {
-                    drop(probe);
-                    break;
-                }
-                Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
-                Err(e) => {
-                    eprintln!("接管超时：旧代理（PID {old_pid}）在 {TAKEOVER_WAIT_SECS} 秒内未释放端口 {}：{e}", cfg.listen);
-                    return 1;
-                }
+            Err(deploy_agent::TakeoverFailed(code, msg)) => {
+                tracing::error!(target: "app", "{msg}");
+                eprintln!("{msg}");
+                return code;
             }
         }
-        cfg.single_instance = false;
-        Some(guard)
     } else {
         None
     };
 
-    match deploy_agent::run_agent(cfg, Box::new(adapter)) {
+    // 接管时拿到的互斥量交给服务端保管（握在这里的话下次交接放不掉，这个代理就再也升级不了）
+    let ran = match takeover_guard {
+        Some(g) => deploy_agent::run_agent_after_takeover(cfg, Box::new(adapter), g),
+        None => deploy_agent::run_agent(cfg, Box::new(adapter)),
+    };
+    match ran {
         Ok(()) => 0,
         Err(e) if e.downcast_ref::<deploy_agent::AlreadyRunning>().is_some() => {
             eprintln!("{e}");

@@ -264,6 +264,21 @@ fn upgrade_inventory_and_session() {
     assert_eq!(inv.files[2].state, UpgradeFileState::Missing);
     assert_eq!(inv.agent_exe.as_ref().unwrap().kind, agent_kind::HEADLESS);
     assert_eq!(inv.busy.stack_lock, "");
+    assert_eq!(inv.files[0].installed_sha256, "", "和已装清单一样的不用再给一遍");
+    assert_eq!((inv.files[1].installed_sha256.len(), inv.files[2].installed_sha256.len()), (64, 64));
+    assert_eq!(inv.release_json_sha256.len(), 64);
+
+    // 老代理不给这两个字段：照样读得进来，都是空串
+    let text = std::fs::read_to_string(dir().join("upgrade-inventory.json")).unwrap();
+    let mut old: serde_json::Value = serde_json::from_str(&text).unwrap();
+    old.as_object_mut().unwrap().remove("release_json_sha256");
+    for f in old["files"].as_array_mut().unwrap() {
+        f.as_object_mut().unwrap().remove("installed_sha256");
+    }
+    let old: UpgradeInventory = decode(&old.to_string()).unwrap_or_else(|e| panic!("老代理的库存清单：{e}"));
+    assert_eq!(old.release_json_sha256, "");
+    assert!(old.files.iter().all(|f| f.installed_sha256.is_empty()));
+    assert_eq!(old.files.len(), 3);
 
     let brief: UpgradeInventory = round_trip("upgrade-inventory-brief.json");
     assert!(brief.files.is_empty(), "files=0 时不给文件清单");

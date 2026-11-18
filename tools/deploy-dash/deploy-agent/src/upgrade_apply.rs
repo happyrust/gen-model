@@ -281,7 +281,7 @@ pub fn save_conflict(root: &Path, applied: &Applied, rel: &str, sha: &str) -> Re
 /// 换 `release.json`：旧的挪进备份、新的放上去。先写日志。
 ///
 /// 日志里 `path` 记的是**旧的 sha**（空串 = 当时没有 `release.json`），换回时据此决定「放回旧的」还是「删掉新的」。
-pub fn replace_release_json(root: &Path, applied: &Applied, sha: &str) -> Result<(), String> {
+pub fn replace_release_json(root: &Path, applied: &Applied, sha: &str, last_use: bool) -> Result<(), String> {
     let target = root.join("release.json");
     let old_sha = if target.exists() { store::file_sha256(&target).unwrap_or_default() } else { String::new() };
     applied
@@ -291,10 +291,17 @@ pub fn replace_release_json(root: &Path, applied: &Applied, sha: &str) -> Result
         move_to(&target, &applied.backup_dir().join("release.json")).map_err(|e| format!("旧的 release.json 挪进备份失败：{e}"))?;
     }
     let blob = store::blobs_dir(root).join(sha);
+    if !blob.is_file() {
+        return Err(format!("内容库里没有 {sha}（release.json）"));
+    }
     if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("建目录失败：{e}"))?;
     }
-    move_to(&blob, &target).map_err(|e| format!("放新的 release.json 失败：{e}"))
+    if last_use {
+        move_to(&blob, &target).map_err(|e| format!("放新的 release.json 失败：{e}"))
+    } else {
+        std::fs::copy(&blob, &target).map(|_| ()).map_err(|e| format!("复制新的 release.json 失败：{e}"))
+    }
 }
 
 /// 照日志换回（设计 5.6）。**从后往前读，可以重复做，做几遍结果一样。**
@@ -463,6 +470,29 @@ pub fn append_history(root: &Path, report: &proto::UpgradeReport) -> std::io::Re
     writeln!(f, "{}", serde_json::to_string(report).map_err(std::io::Error::other)?)?;
     f.flush()?;
     f.sync_all()
+}
+
+/// 读 `history.jsonl`：旧的在前，读不懂的行跳过。
+///
+/// 文件只追加，一次升级通常一行。只有「换完文件接着换代理自己」那种会有两行：文件换完时旧代理写一行，
+/// 新代理接管以后再写一行补全的——编号、开始时刻都一样，也都是成功。那是同一次升级，只留后写的那行。
+/// 别的情形（比如失败以后代理重启又收拾了一遍）各是各的事，都留着。
+pub fn read_history(root: &Path) -> Vec<proto::UpgradeReport> {
+    let text = std::fs::read_to_string(store::upgrade_dir(root).join("history.jsonl")).unwrap_or_default();
+    let mut items: Vec<Option<proto::UpgradeReport>> = Vec::new();
+    // 成功的那些：（编号，开始时刻）→ 在 `items` 里的位置
+    let mut ok_at: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
+    for line in text.lines() {
+        let Ok(r) = serde_json::from_str::<proto::UpgradeReport>(line.trim()) else { continue };
+        if r.outcome == proto::UpgradeOutcome::Ok
+            && !r.id.is_empty()
+            && let Some(earlier) = ok_at.insert((r.id.clone(), r.started_at.clone()), items.len())
+        {
+            items[earlier] = None;
+        }
+        items.push(Some(r));
+    }
+    items.into_iter().flatten().collect()
 }
 
 /// 把一个文件写成「旧版」的样子（单测造包用）。
@@ -648,7 +678,7 @@ mod tests {
         std::fs::write(root.join("release.json"), b"old-manifest").unwrap();
         let sha = seed_blob(&root, b"new-manifest");
         let a = Applied::create(&root, 1, "u1").unwrap();
-        replace_release_json(&root, &a, &sha).unwrap();
+        replace_release_json(&root, &a, &sha, true).unwrap();
         assert_eq!(std::fs::read(root.join("release.json")).unwrap(), b"new-manifest");
 
         let (n, errs) = rollback(&root, &a);
@@ -663,7 +693,7 @@ mod tests {
         let root = temp_root("releasejson-new");
         let sha = seed_blob(&root, b"first-manifest");
         let a = Applied::create(&root, 1, "u1").unwrap();
-        replace_release_json(&root, &a, &sha).unwrap();
+        replace_release_json(&root, &a, &sha, true).unwrap();
         assert!(root.join("release.json").exists());
         let (_, errs) = rollback(&root, &a);
         assert!(errs.is_empty(), "{errs:?}");
@@ -732,6 +762,52 @@ mod tests {
         let text = std::fs::read_to_string(store::upgrade_dir(&root).join("history.jsonl")).unwrap();
         assert_eq!(text.lines().count(), 2);
         assert!(text.lines().next().unwrap().contains("0001-u1"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_history_shows_one_item_for_an_upgrade_that_wrote_two_lines() {
+        let root = temp_root("history-read");
+        assert!(read_history(&root).is_empty(), "没有文件就是空的");
+        let rep = |id: &str, started: &str, outcome: proto::UpgradeOutcome, msg: &str| proto::UpgradeReport {
+            id: id.into(),
+            kind: proto::JobKindName::Upgrade,
+            started_at: started.into(),
+            outcome,
+            message: msg.into(),
+            ..Default::default()
+        };
+        let ok = proto::UpgradeOutcome::Ok;
+        // 换完文件旧代理写一行，新代理接管后再写一行补全的：同一次升级
+        append_history(&root, &rep("0001-u1", "t1", ok, "换了 3 个文件")).unwrap();
+        append_history(&root, &rep("0001-u1", "t1", ok, "换了 3 个文件；代理已升级")).unwrap();
+        // 失败以后代理重启又收拾了一遍：编号、开始时刻一样，但是两件事，都留着
+        append_history(&root, &rep("0002-u2", "t2", proto::UpgradeOutcome::Failed, "没能恢复成升级前的样子")).unwrap();
+        append_history(&root, &rep("0002-u2", "t2", proto::UpgradeOutcome::RolledBack, "代理中途退出，已换回")).unwrap();
+        // 只升代理不建应用目录，编号会重：开始时刻不同就是两次
+        append_history(&root, &rep("0003-u3", "t3", ok, "代理已升级并接管：0.1.0 → 0.1.1")).unwrap();
+        append_history(&root, &rep("0003-u3", "t4", ok, "代理已升级并接管：0.1.1 → 0.1.2")).unwrap();
+        // 写坏的半行跳过
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(store::upgrade_dir(&root).join("history.jsonl")).unwrap();
+            writeln!(f, "{{\"id\":\"0004-u4\",\"outco").unwrap();
+        }
+
+        let items = read_history(&root);
+        let seen: Vec<(&str, &str)> = items.iter().map(|r| (r.id.as_str(), r.message.as_str())).collect();
+        assert_eq!(
+            seen,
+            vec![
+                ("0001-u1", "换了 3 个文件；代理已升级"),
+                ("0002-u2", "没能恢复成升级前的样子"),
+                ("0002-u2", "代理中途退出，已换回"),
+                ("0003-u3", "代理已升级并接管：0.1.0 → 0.1.1"),
+                ("0003-u3", "代理已升级并接管：0.1.1 → 0.1.2"),
+            ]
+        );
+        // 文件本身一行没少：只在读的时候合
+        assert_eq!(std::fs::read_to_string(store::upgrade_dir(&root).join("history.jsonl")).unwrap().lines().count(), 7);
         let _ = std::fs::remove_dir_all(&root);
     }
 

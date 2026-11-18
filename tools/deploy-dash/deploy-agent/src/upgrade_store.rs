@@ -7,13 +7,14 @@
 //! ```text
 //! blobs\<sha256>                     收齐并核对过的内容（跨会话共用）
 //! blobs\<sha256>.part                没收完的
+//! blobs\<sha256>.local               正在从盘上别的路径复制过来的（核对过才改名成 <sha256>）
 //! sessions\<会话号>\manifest.json    收下的清单原文
 //! sessions\<会话号>\state.json       会话状态
 //! history.jsonl                      每次升级、换回一行（U2 写）
 //! inventory-cache.json               路径、大小、改动时间 → sha256
 //! ```
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -242,6 +243,128 @@ pub fn needs_stop(d: &Decision) -> bool {
         }
         true
     })
+}
+
+/// 这次换文件要从内容库里取哪些内容：sha256 → 字节数（设计 4.4「只要缺的」）。
+///
+/// - 判成 `add` / `replace` 的路径要新内容；`conflicts` 也要（新版另存一份到 `conflicts\<路径>`）。
+/// - 盘上已经是新内容的、本机改过而包没改的（`kept_modified`）都不动，用不到内容。
+/// - `release.json`：盘上那份不是这个 sha256 才要（`release_json_on_disk` 是盘上那份的 sha256）。
+///
+/// 代理 exe 不算在这里：它不是换文件用的，自更新时单独从内容库取。
+pub fn swap_blobs(manifest: &proto::UpgradeManifest, decision: &Decision, release_json_on_disk: Option<&str>) -> BTreeMap<String, u64> {
+    let by_path: HashMap<&str, &proto::UpgradeFile> = manifest.files.iter().map(|f| (f.path.as_str(), f)).collect();
+    let mut out = BTreeMap::new();
+    for path in decision.add.iter().chain(&decision.replace).chain(&decision.conflicts) {
+        if let Some(f) = by_path.get(path.as_str()) {
+            out.insert(f.sha256.clone(), f.bytes);
+        }
+    }
+    if let Some(rj) = &manifest.release_json
+        && release_json_on_disk != Some(rj.sha256.as_str())
+    {
+        out.insert(rj.sha256.clone(), rj.bytes);
+    }
+    out
+}
+
+/// 清单里这次用不到的内容（sha256）：清单里的全部内容，去掉换文件要的（[`swap_blobs`]）和代理 exe。
+///
+/// 同一份内容只要还有一处要用（别的路径要换、或者它就是代理 exe），就不算用不到。
+pub fn unneeded_blobs(manifest: &proto::UpgradeManifest, decision: &Decision, release_json_on_disk: Option<&str>) -> BTreeSet<String> {
+    let mut keep = swap_blobs(manifest, decision, release_json_on_disk);
+    if let Some(a) = &manifest.agent {
+        keep.insert(a.sha256.clone(), a.bytes);
+    }
+    let mut out = BTreeSet::new();
+    for f in &manifest.files {
+        if !keep.contains_key(&f.sha256) {
+            out.insert(f.sha256.clone());
+        }
+    }
+    if let Some(rj) = &manifest.release_json
+        && !keep.contains_key(&rj.sha256)
+    {
+        out.insert(rj.sha256.clone());
+    }
+    out
+}
+
+/// `<根>\release.json` 这个文件本身的 sha256（没有或读不了就是 `None`）。
+pub fn release_json_sha256(root: &Path) -> Option<String> {
+    file_sha256(&root.join("release.json")).ok()
+}
+
+/// 要的内容盘上别的路径正好有，就在本机复制进内容库，不用再传（设计 4.4：「服务器上任何地方已经有的内容不算缺」）。
+///
+/// - `need`：要的内容（sha256 → 字节数）；已经在内容库里的跳过。
+/// - `disk`：已装清单里每个路径在盘上的实际 sha256（[`disk_hashes`] 的结果，可能来自缓存）。
+///
+/// 复制完重算一遍 sha256，对不上的不留。返回复制成功的那些 sha256。
+pub fn stage_from_disk(root: &Path, need: &BTreeMap<String, u64>, disk: &HashMap<String, Option<String>>) -> Vec<String> {
+    // sha256 → 盘上有这份内容的路径（取排在最前的一个，结果和遍历顺序无关）
+    let mut found: HashMap<&str, &str> = HashMap::new();
+    for (path, sha) in disk {
+        if let Some(sha) = sha {
+            let slot = found.entry(sha.as_str()).or_insert(path.as_str());
+            if path.as_str() < *slot {
+                *slot = path.as_str();
+            }
+        }
+    }
+    let mut staged = Vec::new();
+    for (sha, bytes) in need {
+        if !valid_sha256(sha) || blob_len(root, sha) == Some(*bytes) {
+            continue;
+        }
+        let Some(rel) = found.get(sha.as_str()) else { continue };
+        let Ok(src) = safe_join(root, rel) else { continue };
+        if copy_into_blobs(root, &src, sha, *bytes) {
+            staged.push(sha.clone());
+        }
+    }
+    staged
+}
+
+/// 把盘上的一个文件复制成内容库里的 `<sha256>`：写到临时文件，字节数和 sha256 都对了才改名就位。
+fn copy_into_blobs(root: &Path, src: &Path, sha: &str, bytes: u64) -> bool {
+    // 临时文件名按 sha256 起，两处同时复制同一份会互相踩：一次只让一处复制
+    static STAGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = blobs_dir(root);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    let tmp = dir.join(format!("{sha}.local"));
+    let ok = copy_hashing(src, &tmp).is_ok_and(|(n, h)| n == bytes && h == sha) && std::fs::rename(&tmp, dir.join(sha)).is_ok();
+    if !ok {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    ok
+}
+
+/// 边复制边算 sha256，返回（字节数, sha256）。
+///
+/// 自己读写而不用 `std::fs::copy`：那个会把源文件的改动时间和只读属性一起带过来，
+/// 而内容库里的文件要和传上来的一个样（改动时间是收到的时刻，清理按它算保留期）。
+fn copy_hashing(src: &Path, dst: &Path) -> std::io::Result<(u64, String)> {
+    use std::io::{Read, Write};
+    let mut from = std::fs::File::open(src)?;
+    let mut to = std::fs::File::create(dst)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut total = 0u64;
+    loop {
+        let n = from.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        to.write_all(&buf[..n])?;
+        total += n as u64;
+    }
+    to.flush()?;
+    Ok((total, hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()))
 }
 
 /// 相对路径能不能安全地拼到根下面（动手前再查一次，设计 5.1 末段：每一级目录不能是联接点）。
@@ -484,6 +607,10 @@ pub struct SessionState {
     pub problems: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// 清单里这次用不到、所以不收的内容（sha256）：只出现在「盘上已经是这份内容」或「本机改过、包没改」的文件上，
+    /// 收清单时照 5.2 判出来（[`unneeded_blobs`]）。老版本写的会话没有这个字段 = 空 = 清单里的全都要。
+    #[serde(default)]
+    pub not_needed: BTreeSet<String>,
 }
 
 impl SessionState {
@@ -503,7 +630,7 @@ impl SessionState {
         Ok(())
     }
 
-    /// 清单里所有内容（按 sha256 去重）和字节数。
+    /// 这个会话要收的内容（按 sha256 去重）和字节数：清单里的，去掉这次用不到的（`not_needed`）。
     pub fn wanted(&self) -> BTreeMap<String, u64> {
         let mut out: BTreeMap<String, u64> = BTreeMap::new();
         if let Some(m) = &self.manifest {
@@ -516,6 +643,9 @@ impl SessionState {
             if let Some(a) = &m.agent {
                 out.insert(a.sha256.clone(), a.bytes);
             }
+        }
+        for sha in &self.not_needed {
+            out.remove(sha);
         }
         out
     }
@@ -1021,12 +1151,14 @@ mod tests {
             problems: vec!["提醒一句".into()],
             created_at: "2026-11-13T03:12:00+08:00".into(),
             updated_at: "2026-11-13T03:12:00+08:00".into(),
+            not_needed: [hex('c')].into_iter().collect(),
         };
         s.save(&dir).unwrap();
         let back = SessionState::load(&dir, &s.id).unwrap();
         assert_eq!(back.state, proto::UpgradeSessionState::Open);
         assert_eq!(back.have.values().next(), Some(&7));
         assert_eq!(back.problems, vec!["提醒一句"]);
+        assert!(back.not_needed.contains(&hex('c')), "「用不到的内容」也要存下来");
         assert!(SessionState::load(&dir, "nope").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1072,6 +1204,137 @@ mod tests {
         // 第二次走缓存，结果一样
         let h2 = disk_hashes(&dir, &files);
         assert_eq!(h, h2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fb(path: &str, sha: &str, bytes: u64) -> proto::UpgradeFile {
+        proto::UpgradeFile { path: path.into(), bytes, sha256: sha.into() }
+    }
+
+    fn agent_exe(sha: &str, bytes: u64) -> proto::UpgradeAgentExe {
+        proto::UpgradeAgentExe { kind: "headless".into(), version: "0.1.0".into(), sha256: sha.into(), bytes }
+    }
+
+    #[test]
+    fn swap_blobs_wants_only_what_this_upgrade_puts_in_place() {
+        // 和 decide_covers_the_design_table 同一张表
+        let old = vec![f("same", &hex('1')), f("repl", &hex('2')), f("keepmod", &hex('3')), f("conflict", &hex('4')), f("del", &hex('5')), f("gone", &hex('7'))];
+        let new = vec![
+            fb("same", &hex('1'), 10),
+            fb("repl", &hex('a'), 20),
+            fb("keepmod", &hex('3'), 30),
+            fb("conflict", &hex('b'), 40),
+            fb("added", &hex('c'), 50),
+            fb("gone", &hex('7'), 60),
+        ];
+        let mut disk = HashMap::new();
+        disk.insert("same".to_string(), Some(hex('1')));
+        disk.insert("repl".to_string(), Some(hex('2')));
+        disk.insert("keepmod".to_string(), Some(hex('9'))); // 本机改过，包没改
+        disk.insert("conflict".to_string(), Some(hex('8'))); // 本机改过，包也改了
+        disk.insert("del".to_string(), Some(hex('5')));
+        disk.insert("gone".to_string(), None); // 盘上没了
+        let d = decide(&old, &new, &disk, &[]);
+        let m = proto::UpgradeManifest {
+            files: new,
+            release_json: Some(proto::UpgradeReleaseJson { bytes: 7, sha256: hex('d') }),
+            agent: Some(agent_exe(&hex('e'), 9)),
+            ..Default::default()
+        };
+
+        // 盘上的 release.json 是另一份：新的要
+        let want = swap_blobs(&m, &d, Some(&hex('0')));
+        let expect: BTreeMap<String, u64> = [(hex('a'), 20), (hex('b'), 40), (hex('c'), 50), (hex('7'), 60), (hex('d'), 7)].into_iter().collect();
+        assert_eq!(want, expect, "只要：换的、冲突另存的、新加的、盘上没了要放回去的、新的 release.json");
+        assert!(!want.contains_key(&hex('1')), "盘上已经是这份内容的不要");
+        assert!(!want.contains_key(&hex('3')), "本机改过、包没改的不动，也不要内容");
+        assert!(!want.contains_key(&hex('e')), "代理 exe 不是换文件用的");
+
+        // 盘上的 release.json 已经是这一份：不要
+        assert!(!swap_blobs(&m, &d, Some(&hex('d'))).contains_key(&hex('d')));
+        // 盘上没有 release.json：要
+        assert!(swap_blobs(&m, &d, None).contains_key(&hex('d')));
+
+        let skip = unneeded_blobs(&m, &d, Some(&hex('d')));
+        assert_eq!(skip.into_iter().collect::<Vec<_>>(), vec![hex('1'), hex('3'), hex('d')], "用不到的：没变的、本机改过包没改的、已经一样的 release.json");
+    }
+
+    #[test]
+    fn a_sha_still_used_somewhere_is_not_unneeded() {
+        // 同一份内容：a 盘上已经有（不动），b 是新加的 → 这份内容还是要；
+        // x 没变，但代理 exe 正好和它是同一份内容 → 也还要（自更新从内容库取）。
+        let old = vec![f("a", &hex('1')), f("x", &hex('2'))];
+        let new = vec![f("a", &hex('1')), f("b", &hex('1')), f("x", &hex('2'))];
+        let mut disk = HashMap::new();
+        disk.insert("a".to_string(), Some(hex('1')));
+        disk.insert("x".to_string(), Some(hex('2')));
+        let d = decide(&old, &new, &disk, &[]);
+        assert_eq!(d.add, vec!["b"]);
+        let m = proto::UpgradeManifest { files: new, agent: Some(agent_exe(&hex('2'), 1)), ..Default::default() };
+        assert!(unneeded_blobs(&m, &d, None).is_empty());
+
+        // 只升代理的清单：没有文件，代理 exe 照要
+        let agent_only = proto::UpgradeManifest { agent: Some(agent_exe(&hex('2'), 1)), ..Default::default() };
+        let none = Decision::default();
+        assert!(swap_blobs(&agent_only, &none, Some(&hex('0'))).is_empty());
+        let s = SessionState { not_needed: unneeded_blobs(&agent_only, &none, Some(&hex('0'))), manifest: Some(agent_only), ..Default::default() };
+        assert_eq!(s.wanted().into_keys().collect::<Vec<_>>(), vec![hex('2')]);
+    }
+
+    #[test]
+    fn wanted_leaves_out_what_is_not_needed_and_old_sessions_want_everything() {
+        let m = proto::UpgradeManifest { files: vec![fb("a", &hex('a'), 100), fb("b", &hex('b'), 50)], ..Default::default() };
+        let mut s = SessionState { id: "u-skip".into(), manifest: Some(m), ..Default::default() };
+        assert_eq!(s.wanted().len(), 2, "没标「用不到」的都要");
+        s.not_needed.insert(hex('a'));
+        assert_eq!(s.wanted().into_keys().collect::<Vec<_>>(), vec![hex('b')]);
+        let (missing, bytes) = s.missing();
+        assert_eq!((missing.len(), bytes), (1, 50));
+        s.have.insert(hex('b'), 50);
+        s.refresh_ready();
+        assert_eq!(s.state, proto::UpgradeSessionState::Ready, "要的都齐了就是 ready，用不到的不用等");
+
+        // 老版本写的 state.json 没有 not_needed：读出来是空的 = 全都要
+        let dir = std::env::temp_dir().join(format!("upgrade-oldstate-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sdir = session_dir(&dir, "u-old").unwrap();
+        std::fs::create_dir_all(&sdir).unwrap();
+        std::fs::write(
+            sdir.join("state.json"),
+            r#"{"id":"u-old","state":"open","manifest":null,"have":{},"plan":null,"problems":[],"created_at":"x","updated_at":"x"}"#,
+        )
+        .unwrap();
+        let old = SessionState::load(&dir, "u-old").expect("老格式要读得出来");
+        assert!(old.not_needed.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_from_disk_copies_content_the_disk_already_has() {
+        let dir = std::env::temp_dir().join(format!("upgrade-stage-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("bin").join("a.dll"), b"shared-content").unwrap();
+        std::fs::write(dir.join("bin").join("b.dll"), b"other").unwrap();
+        let sha = file_sha256(&dir.join("bin").join("a.dll")).unwrap();
+        let mut disk = HashMap::new();
+        disk.insert("bin/a.dll".to_string(), Some(sha.clone()));
+        // 缓存说 bin/b.dll 是 9999…，实际不是：复制完重算对不上，不算数
+        disk.insert("bin/b.dll".to_string(), Some(hex('9')));
+
+        let mut need = BTreeMap::new();
+        need.insert(sha.clone(), 14u64);
+        need.insert(hex('9'), 5u64);
+        need.insert(hex('8'), 3u64); // 盘上哪儿都没有
+        let staged = stage_from_disk(&dir, &need, &disk);
+        assert_eq!(staged, vec![sha.clone()]);
+        assert_eq!(blob_len(&dir, &sha), Some(14));
+        assert_eq!(std::fs::read(blobs_dir(&dir).join(&sha)).unwrap(), b"shared-content");
+        assert!(dir.join("bin").join("a.dll").exists(), "是复制，原文件不动");
+        assert_eq!(blob_len(&dir, &hex('9')), None, "对不上的不留");
+        assert!(!blobs_dir(&dir).join(format!("{}.local", hex('9'))).exists(), "临时文件也不留");
+        // 已经在内容库里的不再复制
+        assert!(stage_from_disk(&dir, &need, &disk).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

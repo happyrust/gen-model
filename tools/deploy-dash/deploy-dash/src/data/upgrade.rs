@@ -328,6 +328,21 @@ fn get_json<T: proto::serde::de::DeserializeOwned>(t: &Target, path: &str) -> Re
     }
 }
 
+/// 一台怎么发（设计 7.2「只传这台没有的」）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SendMode {
+    /// 交整份清单，传这台说缺的内容。
+    #[default]
+    Full,
+    /// 文件没有要换的，只是代理 exe 不一样：只发代理 exe。
+    AgentOnly,
+    /// 这台的代理是老版本——清单里的内容它全都要，不管盘上有没有。先只发代理 exe 把它换成新的，
+    /// 换好再交清单，这时只用传有变化的文件。
+    AgentFirst,
+    /// 文件没有要换的，代理也不用换：什么都不发。
+    Nothing,
+}
+
 /// 一台的预览结果（设计 7.2「预览」）。
 #[derive(Clone, Debug)]
 pub struct Preview {
@@ -350,12 +365,164 @@ pub struct Preview {
     pub order: proto::ReleaseOrder,
     /// 不勾选的原因（空 = 可以升）。
     pub blocked: Vec<String>,
+    /// 怎么发（见 [`SendMode`]）。
+    pub send: SendMode,
+    /// 这台的代理是不是「盘上已经有的内容不要」（`/v1/info` 的 `caps` 里有 `upgrade.skip_installed`）。
+    /// 老代理不是：交了整份清单，里面的内容它全都要。
+    pub skips_installed: bool,
+    /// 整份清单的内容（按内容去重）一共多少字节：老代理照整份清单发时要传这么多。
+    pub full_bytes: u64,
 }
 
 impl Preview {
     pub fn can_upgrade(&self) -> bool {
         self.blocked.is_empty()
     }
+
+    /// 「怎么发」的一句说明；照常交清单、没有要特别交代的时候是 `None`。
+    pub fn send_note(&self) -> Option<String> {
+        let mb = |bytes: u64| format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0));
+        match self.send {
+            SendMode::AgentOnly => Some("文件没有要换的，只发代理程序".into()),
+            SendMode::AgentFirst => Some(format!(
+                "这台的代理是老版本，照整份清单发要传 {}；先只发新代理把它换上，再传有变化的文件",
+                mb(self.full_bytes)
+            )),
+            SendMode::Nothing => Some("文件和代理都没有要换的，什么都不用发".into()),
+            SendMode::Full if !self.skips_installed && self.upload_bytes > 0 => Some("这台的代理是老版本，清单里的内容它全都要（盘上已经有的也要传）".into()),
+            SendMode::Full => None,
+        }
+    }
+}
+
+/// 预览里不碰网络的那一半：来源包对着这台的现状，要换什么、怎么发、要传多少。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Diff {
+    add: u32,
+    replace: u32,
+    delete: u32,
+    kept_modified: Vec<String>,
+    conflicts: Vec<String>,
+    /// 本机改过的文件（不管包改没改它）。
+    modified: Vec<String>,
+    needs_stop: bool,
+    send: SendMode,
+    upload_bytes: u64,
+    full_bytes: u64,
+}
+
+/// 照 deploy-agent 的 5.2 判定表算差，再定怎么发、要传多少（设计 7.2）。
+///
+/// - `agent`：这次要给这台换的代理 exe；不用换就是 `None`。
+/// - `skips_installed`：这台的代理会不会只要它盘上没有的内容（[`proto::CAP_UPGRADE_SKIP_INSTALLED`]）。
+///
+/// 要传多少是估的（代理内容库里以前传过的这边看不到），只会估多；实际以交清单时代理回的 `missing_bytes` 为准。
+fn diff_against(src: &Source, inventory: &proto::UpgradeInventory, agent: Option<&proto::UpgradeAgentExe>, skips_installed: bool) -> Diff {
+    let installed: BTreeMap<&str, &proto::UpgradeInventoryFile> = inventory.files.iter().map(|f| (f.path.as_str(), f)).collect();
+    let new_paths: HashSet<&str> = src.files.iter().map(|f| f.path.as_str()).collect();
+    // 盘上（已装清单的那些路径）现在有的内容：要的内容盘上别处正好有，新代理自己复制，不用传
+    let on_disk: HashSet<&str> = inventory
+        .files
+        .iter()
+        .filter(|f| f.state != proto::UpgradeFileState::Missing && !f.sha256.is_empty())
+        .map(|f| f.sha256.as_str())
+        .collect();
+
+    let mut d = Diff::default();
+    // 要换上去（或者另存一份）的内容，按内容去重
+    let mut changed: BTreeMap<&str, u64> = BTreeMap::new();
+    for f in &src.files {
+        match installed.get(f.path.as_str()) {
+            // 不在已装清单里：放上去
+            None => {
+                d.add += 1;
+                changed.insert(&f.sha256, f.bytes);
+                d.needs_stop |= !lower_web(&f.path);
+            }
+            Some(cur) => match cur.state {
+                // 已装清单里有、盘上没了：放回去
+                proto::UpgradeFileState::Missing => {
+                    d.add += 1;
+                    changed.insert(&f.sha256, f.bytes);
+                    d.needs_stop |= !lower_web(&f.path);
+                }
+                // 盘上已经是这份内容
+                _ if cur.sha256 == f.sha256 => {}
+                proto::UpgradeFileState::Modified => {
+                    // 本机改过。包没改它（新旧清单里是同一份）就留着不动，什么都不用传；包也改了才算冲突（新版另存一份，要传）。
+                    // 老代理不报已装清单里记的是什么（`installed_sha256` 是空串）：分不清，按冲突算。
+                    d.modified.push(f.path.clone());
+                    if !cur.installed_sha256.is_empty() && cur.installed_sha256 == f.sha256 {
+                        d.kept_modified.push(f.path.clone());
+                    } else {
+                        d.conflicts.push(f.path.clone());
+                        changed.insert(&f.sha256, f.bytes);
+                    }
+                }
+                _ => {
+                    d.replace += 1;
+                    changed.insert(&f.sha256, f.bytes);
+                    d.needs_stop |= !lower_web(&f.path);
+                }
+            },
+        }
+    }
+    for f in &inventory.files {
+        if f.state == proto::UpgradeFileState::Modified && !d.modified.contains(&f.path) {
+            d.modified.push(f.path.clone());
+        }
+        if !new_paths.contains(f.path.as_str()) {
+            match f.state {
+                proto::UpgradeFileState::Same => {
+                    d.delete += 1;
+                    d.needs_stop |= !lower_web(&f.path);
+                }
+                proto::UpgradeFileState::Modified => d.kept_modified.push(f.path.clone()),
+                _ => {}
+            }
+        }
+    }
+    d.kept_modified.sort();
+    d.conflicts.sort();
+
+    let nothing_to_swap = d.add + d.replace + d.delete == 0;
+    d.send = if nothing_to_swap {
+        if agent.is_some() {
+            SendMode::AgentOnly
+        } else if skips_installed {
+            // 交清单不花上传量，让代理自己判一遍（它回 `nothing_to_do`）
+            SendMode::Full
+        } else {
+            SendMode::Nothing
+        }
+    } else if skips_installed || agent.is_none() {
+        SendMode::Full
+    } else {
+        SendMode::AgentFirst
+    };
+
+    // 带 `upgrade.skip_installed` 的代理收到整份清单后会要的：有变化的内容，加上 `release.json`（盘上那份不是它时；
+    // 老代理不报它的 sha256，当作要传），去掉盘上别处已经有的
+    let mut wanted: BTreeMap<&str, u64> = changed;
+    if inventory.release_json_sha256 != src.release_json.sha256 {
+        wanted.insert(&src.release_json.sha256, src.release_json.bytes);
+    }
+    let agent_sha = agent.map(|a| a.sha256.as_str()).unwrap_or("");
+    let agent_bytes = agent.map(|a| a.bytes).unwrap_or(0);
+    let files_bytes: u64 = wanted.iter().filter(|(sha, _)| !on_disk.contains(*sha) && **sha != agent_sha).map(|(_, bytes)| *bytes).sum();
+    d.full_bytes = src.wanted(agent).values().sum();
+    d.upload_bytes = match d.send {
+        SendMode::Nothing => 0,
+        // 只含代理 exe 的会话：新代理发现盘上有同一份就自己复制，老代理要传
+        SendMode::AgentOnly if skips_installed && on_disk.contains(agent_sha) => 0,
+        SendMode::AgentOnly => agent_bytes,
+        // 先发代理 exe（老代理，照传），换好以后交清单只传有变化的
+        SendMode::AgentFirst => agent_bytes + files_bytes,
+        SendMode::Full if skips_installed => files_bytes + if on_disk.contains(agent_sha) { 0 } else { agent_bytes },
+        // 老代理、这次又不换代理：清单里的内容它全都要
+        SendMode::Full => d.full_bytes,
+    };
+    d
 }
 
 /// 预览一台：先核对 `/v1/info` `caps` 含 `upgrade.v1`，再问现状并按 5.2 算差。
@@ -372,6 +539,9 @@ pub fn preview(t: &Target, src: &Source, agent: Option<&proto::UpgradeAgentExe>)
         agent_note: None,
         order: proto::ReleaseOrder::Newer,
         blocked,
+        send: SendMode::Full,
+        skips_installed: false,
+        full_bytes: 0,
     };
 
     let info: proto::AgentInfo = match get_json(t, proto::paths::INFO) {
@@ -381,6 +551,7 @@ pub fn preview(t: &Target, src: &Source, agent: Option<&proto::UpgradeAgentExe>)
     if !info.caps.iter().any(|c| c == proto::CAP_UPGRADE) {
         return empty_preview(vec!["这台的代理不支持升级（缺少 upgrade.v1 能力）".into()]);
     }
+    let skips_installed = info.caps.iter().any(|c| c == proto::CAP_UPGRADE_SKIP_INSTALLED);
 
     let inventory: proto::UpgradeInventory = match get_json(t, "/v1/upgrade/inventory?files=1") {
         Ok(v) => v,
@@ -442,84 +613,8 @@ pub fn preview(t: &Target, src: &Source, agent: Option<&proto::UpgradeAgentExe>)
         _ => (None, None),
     };
 
-    // 算差（与 deploy-agent 5.2 判定表一致）
-    let mut disk: HashMap<String, Option<String>> = HashMap::new();
-    for f in &inventory.files {
-        disk.insert(f.path.clone(), if f.state == proto::UpgradeFileState::Missing { None } else { Some(f.sha256.clone()) });
-    }
-    let old_files: BTreeMap<&str, (&str, proto::UpgradeFileState)> = inventory
-        .files
-        .iter()
-        .map(|f| (f.path.as_str(), (f.sha256.as_str(), f.state)))
-        .collect();
-    let new_paths: HashSet<&str> = src.files.iter().map(|f| f.path.as_str()).collect();
-
-    let mut to_send: BTreeMap<String, u64> = BTreeMap::new();
-    let mut needs_stop = false;
-    let mut modified = Vec::new();
-    let mut add = 0u32;
-    let mut replace = 0u32;
-    let mut delete = 0u32;
-    let mut kept_modified = Vec::new();
-    let mut conflicts = Vec::new();
-
-    for f in &src.files {
-        let on_disk = disk.get(&f.path).cloned().flatten();
-        if on_disk.as_deref() == Some(f.sha256.as_str()) {
-            continue;
-        }
-        match old_files.get(f.path.as_str()) {
-            None => {
-                // 不在已装清单里：磁盘没有则 add，有且不同则算 conflict
-                if on_disk.is_none() {
-                    add += 1;
-                    to_send.insert(f.sha256.clone(), f.bytes);
-                    if !lower_web(&f.path) {
-                        needs_stop = true;
-                    }
-                } else {
-                    conflicts.push(f.path.clone());
-                    modified.push(f.path.clone());
-                    to_send.insert(f.sha256.clone(), f.bytes);
-                }
-            }
-            Some((_, proto::UpgradeFileState::Modified)) => {
-                // 本机改过：包没改就不动（kept_modified）；这里因盘 != 新 sha，若盘 != 旧 sha 判冲突/保留
-                conflicts.push(f.path.clone());
-                modified.push(f.path.clone());
-                to_send.insert(f.sha256.clone(), f.bytes);
-            }
-            Some(_) => {
-                replace += 1;
-                to_send.insert(f.sha256.clone(), f.bytes);
-                if !lower_web(&f.path) {
-                    needs_stop = true;
-                }
-            }
-        }
-    }
-    for f in &inventory.files {
-        if f.state == proto::UpgradeFileState::Modified && !modified.contains(&f.path) {
-            modified.push(f.path.clone());
-        }
-        if !new_paths.contains(f.path.as_str()) {
-            match f.state {
-                proto::UpgradeFileState::Same => {
-                    delete += 1;
-                    if !lower_web(&f.path) {
-                        needs_stop = true;
-                    }
-                }
-                proto::UpgradeFileState::Modified => {
-                    kept_modified.push(f.path.clone());
-                }
-                _ => {}
-            }
-        }
-    }
-    if let Some(a) = &effective_agent {
-        to_send.entry(a.sha256.clone()).or_insert(a.bytes);
-    }
+    // 算差（与 deploy-agent 5.2 判定表一致），定怎么发、要传多少
+    let diff = diff_against(src, &inventory, effective_agent.as_ref(), skips_installed);
 
     let components: Vec<String> = src
         .components
@@ -530,17 +625,16 @@ pub fn preview(t: &Target, src: &Source, agent: Option<&proto::UpgradeAgentExe>)
         })
         .map(|c| c.id.clone())
         .collect();
-    let upload_bytes: u64 = to_send.values().sum();
     let plan = proto::UpgradePlan {
-        add,
-        replace,
-        delete,
-        kept_modified,
-        conflicts,
+        add: diff.add,
+        replace: diff.replace,
+        delete: diff.delete,
+        kept_modified: diff.kept_modified,
+        conflicts: diff.conflicts,
         components_changed: components.clone(),
-        needs_stop,
+        needs_stop: diff.needs_stop,
         agent_changes: effective_agent.is_some(),
-        disk_needed_bytes: upload_bytes.saturating_mul(2),
+        disk_needed_bytes: diff.upload_bytes.saturating_mul(2),
         disk_free_bytes: inventory.disk_free_bytes,
     };
     Preview {
@@ -548,13 +642,16 @@ pub fn preview(t: &Target, src: &Source, agent: Option<&proto::UpgradeAgentExe>)
         inventory,
         components,
         plan,
-        upload_bytes,
-        needs_stop,
-        modified,
+        upload_bytes: diff.upload_bytes,
+        needs_stop: diff.needs_stop,
+        modified: diff.modified,
         effective_agent,
         agent_note,
         order,
         blocked,
+        send: diff.send,
+        skips_installed,
+        full_bytes: diff.full_bytes,
     }
 }
 
@@ -1384,11 +1481,9 @@ pub fn run_round(
                         let Some(i) = next_ix else { return };
                         let p = &previews_ref[i];
                         let name = p.target.name.clone();
-                        let _ = _tx.send(Event::Uploading { name: name.clone(), sent: 0, total: p.upload_bytes });
-                        let res = transfer(&p.target, src, p.effective_agent.as_ref(), |st| {
-                            let _ = _tx.send(Event::Uploading { name: name.clone(), sent: st.sent_bytes, total: st.total_bytes });
-                        })
-                        .map(|(session, _)| session);
+                        let res = upload_for(src, p, |sent, total| {
+                            let _ = _tx.send(Event::Uploading { name: name.clone(), sent, total });
+                        });
                         if res.is_err() {
                             aborted_ref.store(true, Ordering::Relaxed);
                         }
@@ -1456,26 +1551,8 @@ pub fn run_round(
         };
 
         on_progress(Event::Applying { name: p.target.name.clone(), step: "开始".into() });
-        let name = p.target.name.clone();
-        let mut r = apply(&p.target, &session, opts, |step| {
-            on_progress(Event::Applying { name: name.clone(), step: step.to_string() });
-        });
-        let ok = r.report.as_ref().map(|x| matches!(x.outcome, proto::UpgradeOutcome::Ok | proto::UpgradeOutcome::NothingToDo)).unwrap_or(false)
-            || (!r.skipped && r.outcome.is_empty());
-
-        // 包升级成功后，如果目标代理是 headless 且版本/哈希不同，尝试升代理（代理没升成不算失败）
-        if ok && p.effective_agent.is_some() && !opts.no_agent {
-            let note = match apply_agent(&p.target, &session, |step| {
-                on_progress(Event::Applying { name: name.clone(), step: format!("升级代理：{step}") });
-            }) {
-                Ok(msg) => msg,
-                Err(err) => format!("包已升，代理未切换：{err}"),
-            };
-            on_progress(Event::Note { name: name.clone(), text: note.clone() });
-            r.agent_note = Some(note);
-        } else if let Some(n) = &p.agent_note {
-            r.agent_note = Some(n.clone());
-        }
+        let r = apply_one(src, p, &session, opts, &mut on_progress);
+        let ok = !r.skipped && r.outcome.is_empty();
 
         on_progress(Event::Applied(r.clone()));
         summary.results.push(r);
@@ -1490,6 +1567,150 @@ pub fn run_round(
         }
     }
     summary
+}
+
+/// 上传阶段给一台发的东西（设计 7.2）：照整份清单发、只发代理 exe（`AgentOnly`，以及 `AgentFirst` 的第一步）、或者什么都不发。
+/// 返回会话号；什么都不发时是空串。`on_bytes(已传, 总共)`。
+fn upload_for(src: &Source, p: &Preview, mut on_bytes: impl FnMut(u64, u64)) -> Result<String, String> {
+    match (p.send, p.effective_agent.as_ref()) {
+        (SendMode::Nothing, _) => Ok(String::new()),
+        (SendMode::AgentOnly | SendMode::AgentFirst, Some(a)) => {
+            on_bytes(0, a.bytes);
+            transfer_agent_only(&p.target, a, |st| on_bytes(st.sent_bytes, st.total_bytes)).map(|(session, _)| session)
+        }
+        (SendMode::AgentOnly | SendMode::AgentFirst, None) => Err("预览说要换代理，却没有代理程序可发".into()),
+        (SendMode::Full, agent) => {
+            on_bytes(0, p.upload_bytes);
+            transfer(&p.target, src, agent, |st| on_bytes(st.sent_bytes, st.total_bytes)).map(|(session, _)| session)
+        }
+    }
+}
+
+/// 这台现在跑的代理 exe 是不是 `agent` 这一份（看现状里的 `agent_exe.sha256`）。问不到就是 `None`。
+fn running_agent_is(t: &Target, agent: &proto::UpgradeAgentExe) -> Option<bool> {
+    let inv: proto::UpgradeInventory = get_json(t, "/v1/upgrade/inventory").ok()?;
+    Some(inv.agent_exe.is_some_and(|cur| cur.sha256 == agent.sha256))
+}
+
+/// 等这台跑的代理变成 `agent` 这一份：刚换完会短暂连不上，最多等 `secs` 秒。
+fn wait_agent_is(t: &Target, agent: &proto::UpgradeAgentExe, secs: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if running_agent_is(t, agent) == Some(true) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// 换代理 exe 并核对：下 `upgrade_agent`（`session` 的清单里要有这份代理 exe），再确认这台跑的确实是新的那份。
+///
+/// 只信核对结果：任务说成了但跑的还是旧的，算没换成；等任务时断了线但跑的已经是新的，算换成。
+fn switch_agent(t: &Target, session: &str, agent: &proto::UpgradeAgentExe, on_step: impl FnMut(&str)) -> Result<String, String> {
+    match apply_agent(t, session, on_step) {
+        Ok(msg) if wait_agent_is(t, agent, 30) => Ok(msg),
+        Ok(msg) => Err(format!("换代理的任务说做完了（{msg}），但这台跑的还不是新的那份")),
+        Err(_) if wait_agent_is(t, agent, 5) => Ok(format!("代理已换成这一版（{}）", agent.version)),
+        Err(e) => Err(e),
+    }
+}
+
+/// 应用一台（上传阶段已经做完，`session` 是 [`upload_for`] 给的）：按 `p.send` 走（设计 7.2）。
+fn apply_one(src: &Source, p: &Preview, session: &str, opts: &ApplyOptions, on_progress: &mut dyn FnMut(Event)) -> Applied {
+    let t = &p.target;
+    let name = t.name.clone();
+    let failed = |outcome: String, agent_note: Option<String>| Applied { name: name.clone(), outcome, report: None, skipped: false, agent_note };
+
+    match (p.send, p.effective_agent.as_ref()) {
+        (SendMode::Nothing, _) => Applied {
+            name: name.clone(),
+            outcome: String::new(),
+            // 这台什么都没做，报告是这边照预览写的：和代理回 `nothing_to_do` 时一个样，界面和 `--json` 不用分两种
+            report: Some(proto::UpgradeReport {
+                kind: proto::JobKindName::Upgrade,
+                outcome: proto::UpgradeOutcome::NothingToDo,
+                message: "没有要换的文件：这一版和装的一样".into(),
+                from: p.inventory.release.clone(),
+                to: Some(src.release.clone()),
+                ..Default::default()
+            }),
+            skipped: false,
+            agent_note: p.agent_note.clone(),
+        },
+        (SendMode::AgentOnly, Some(a)) => {
+            match switch_agent(t, session, a, |s| on_progress(Event::Applying { name: name.clone(), step: format!("升级代理：{s}") })) {
+                Ok(msg) => {
+                    on_progress(Event::Note { name: name.clone(), text: msg.clone() });
+                    Applied { name: name.clone(), outcome: String::new(), report: None, skipped: false, agent_note: Some(msg) }
+                }
+                Err(e) => failed(format!("代理没换成：{e}"), None),
+            }
+        }
+        (SendMode::AgentFirst, Some(a)) => {
+            // 1. 先换代理
+            let agent_msg = match switch_agent(t, session, a, |s| on_progress(Event::Applying { name: name.clone(), step: format!("升级代理：{s}") })) {
+                Ok(msg) => msg,
+                Err(e) => {
+                    return failed(format!("代理没换成：{e}。升级包没有动；想不换代理、照整份清单传，就选「不升代理」（--no-agent）再来一次"), None);
+                }
+            };
+            on_progress(Event::Note { name: name.clone(), text: agent_msg.clone() });
+            // 2. 换上的代理得是「只要盘上没有的内容」的版本，不然交了清单又是整包
+            match get_json::<proto::AgentInfo>(t, proto::paths::INFO) {
+                Ok(info) if info.caps.iter().any(|c| c == proto::CAP_UPGRADE_SKIP_INSTALLED) => {}
+                Ok(_) => {
+                    return failed(
+                        "代理换上了，但换上的这一版还是整份清单的内容都要；升级包没有动。想照整份清单传，就选「不升代理」（--no-agent）再来一次".into(),
+                        Some(agent_msg),
+                    );
+                }
+                Err(e) => return failed(format!("代理换上了，之后却连不上：{e}。升级包没有动"), Some(agent_msg)),
+            }
+            // 3. 交清单，只传有变化的（代理已经换好，清单里不再带它）
+            on_progress(Event::Applying { name: name.clone(), step: "代理换好了，交清单、传有变化的文件".into() });
+            let session = match transfer(t, src, None, |st| on_progress(Event::Uploading { name: name.clone(), sent: st.sent_bytes, total: st.total_bytes })) {
+                Ok((session, _)) => session,
+                Err(e) => return Applied { name: name.clone(), outcome: format!("传不上去：{e}"), report: None, skipped: true, agent_note: Some(agent_msg) },
+            };
+            // 4. 应用
+            let mut r = apply(t, &session, opts, |s| on_progress(Event::Applying { name: name.clone(), step: s.to_string() }));
+            r.agent_note = Some(agent_msg);
+            r
+        }
+        (SendMode::AgentOnly | SendMode::AgentFirst, None) => failed("预览说要换代理，却没有代理程序可发".into(), None),
+        (SendMode::Full, agent) => {
+            let mut r = apply(t, session, opts, |s| on_progress(Event::Applying { name: name.clone(), step: s.to_string() }));
+            let ok = !r.skipped && r.outcome.is_empty();
+            match agent {
+                // 清单里带着代理 exe 时，升级任务做完代理会自己换掉自己，这里只核对。没换上才单独再换一次：
+                // 这个会话已经用掉了，要另开一个只含代理 exe 的（它的内容库里已经有，不用再传）。代理没换成不算这次升级失败。
+                Some(a) if ok && !opts.no_agent => {
+                    let note = if wait_agent_is(t, a, 10) {
+                        format!("代理已换成这一版（{}）", a.version)
+                    } else {
+                        let swapped = transfer_agent_only(t, a, |_| {}).and_then(|(agent_session, _)| {
+                            switch_agent(t, &agent_session, a, |s| on_progress(Event::Applying { name: name.clone(), step: format!("升级代理：{s}") }))
+                        });
+                        match swapped {
+                            Ok(msg) => msg,
+                            Err(err) => format!("包已升，代理未切换：{err}"),
+                        }
+                    };
+                    on_progress(Event::Note { name: name.clone(), text: note.clone() });
+                    r.agent_note = Some(note);
+                }
+                _ => {
+                    if let Some(n) = &p.agent_note {
+                        r.agent_note = Some(n.clone());
+                    }
+                }
+            }
+            r
+        }
+    }
 }
 
 /// 一轮升级的进展（界面和命令行都靠它）。
@@ -2149,6 +2370,9 @@ mod tests {
                 agent_note: None,
                 order: proto::ReleaseOrder::Newer,
                 blocked: vec!["在忙（有任务在跑）".into()],
+                send: SendMode::Full,
+                skips_installed: false,
+                full_bytes: 0,
             }],
             results: vec![
                 Applied { name: "甲".into(), outcome: "在忙（有任务在跑）".into(), report: None, skipped: true, agent_note: None },
@@ -2169,6 +2393,156 @@ mod tests {
         assert!(matches!(w.last_outcome("乙", &pkg_sha), Some(WatchOutcome::Failed(_))));
         assert!(w.eligible_targets(&pkg_sha, &[t1, t2], t0 + Duration::from_secs(300)).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn inv_file(path: &str, on_disk: &[u8], state: proto::UpgradeFileState, installed: Option<&[u8]>) -> proto::UpgradeInventoryFile {
+        let missing = state == proto::UpgradeFileState::Missing;
+        proto::UpgradeInventoryFile {
+            path: path.into(),
+            bytes: if missing { 0 } else { on_disk.len() as u64 },
+            sha256: if missing { String::new() } else { sha256_hex(on_disk) },
+            state,
+            installed_sha256: installed.map(sha256_hex).unwrap_or_default(),
+        }
+    }
+
+    fn agent_of(content: &[u8]) -> proto::UpgradeAgentExe {
+        proto::UpgradeAgentExe { kind: proto::agent_kind::HEADLESS.into(), version: "9.9.9".into(), sha256: sha256_hex(content), bytes: content.len() as u64 }
+    }
+
+    #[test]
+    fn same_package_with_a_new_agent_sends_only_the_agent() {
+        use proto::UpgradeFileState::{Modified, Same};
+        let dir = temp_dir("diff-agent-only");
+        write_src(&dir, &[("bin/a.exe", b"abc"), ("config/x.toml", b"template")]);
+        let src = Source::load(&dir).unwrap();
+        // 这台装的就是这一版，config/x.toml 本机改过；代理是老版本（不报已装清单里记的 sha256，也不报 release.json 的）
+        let old_agent_inventory = proto::UpgradeInventory {
+            files: vec![inv_file("bin/a.exe", b"abc", Same, None), inv_file("config/x.toml", b"edited", Modified, None)],
+            ..Default::default()
+        };
+        let agent = agent_of(b"new-agent-exe");
+
+        let d = diff_against(&src, &old_agent_inventory, Some(&agent), false);
+        assert_eq!((d.add, d.replace, d.delete), (0, 0, 0));
+        assert_eq!(d.send, SendMode::AgentOnly);
+        assert_eq!(d.upload_bytes, agent.bytes, "只传代理 exe");
+        assert!(d.full_bytes > agent.bytes, "照整份清单发要多传：{}", d.full_bytes);
+        assert_eq!(d.conflicts, vec!["config/x.toml"], "老代理分不清包改没改它，按冲突算");
+        assert_eq!(d.modified, vec!["config/x.toml"]);
+        assert!(!d.needs_stop);
+
+        // 不换代理（--no-agent，或者它已经是这一份）：老代理什么都不发
+        let d = diff_against(&src, &old_agent_inventory, None, false);
+        assert_eq!((d.send, d.upload_bytes), (SendMode::Nothing, 0));
+
+        // 新代理：交清单不花上传量，让它自己判；它报了已装清单里的 sha256，看得出包没改 config/x.toml
+        let new_agent_inventory = proto::UpgradeInventory {
+            files: vec![inv_file("bin/a.exe", b"abc", Same, None), inv_file("config/x.toml", b"edited", Modified, Some(b"template"))],
+            release_json_sha256: src.release_json.sha256.clone(),
+            ..Default::default()
+        };
+        let d = diff_against(&src, &new_agent_inventory, None, true);
+        assert_eq!((d.send, d.upload_bytes), (SendMode::Full, 0));
+        assert_eq!(d.kept_modified, vec!["config/x.toml"]);
+        assert!(d.conflicts.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_agent_is_sent_only_what_changed() {
+        use proto::UpgradeFileState::{Missing, Modified, Same};
+        let dir = temp_dir("diff-changed");
+        write_src(
+            &dir,
+            &[("bin/a.exe", b"new-backend"), ("bin/b.dll", b"same-dll"), ("www/copy.dll", b"same-dll"), ("www/lost.js", b"lost"), ("config/x.toml", b"template")],
+        );
+        let src = Source::load(&dir).unwrap();
+        let inventory = proto::UpgradeInventory {
+            files: vec![
+                inv_file("bin/a.exe", b"old-backend", Same, None),
+                inv_file("bin/b.dll", b"same-dll", Same, None),
+                inv_file("www/lost.js", b"", Missing, Some(b"lost")),
+                inv_file("config/x.toml", b"edited", Modified, Some(b"template")),
+                inv_file("bin/gone.exe", b"x", Same, None),
+            ],
+            release_json_sha256: "0".repeat(64),
+            ..Default::default()
+        };
+
+        let d = diff_against(&src, &inventory, None, true);
+        // a.exe 换；www/copy.dll 新加（内容盘上别处已经有）；www/lost.js 盘上没了、放回去；gone.exe 删；
+        // config/x.toml 包没改、本机改过，留着
+        assert_eq!((d.add, d.replace, d.delete), (2, 1, 1));
+        assert_eq!(d.kept_modified, vec!["config/x.toml"]);
+        assert!(d.conflicts.is_empty());
+        assert!(d.needs_stop, "换 bin/ 下的文件要停服务");
+        assert_eq!(d.send, SendMode::Full);
+        assert_eq!(d.upload_bytes, (b"new-backend".len() + b"lost".len()) as u64 + src.release_json.bytes, "只传盘上没有的内容和新的 release.json");
+
+        // 连代理一起换：多传一个代理 exe；代理 exe 要是盘上就有（包里带着同一份），不用传
+        let agent = agent_of(b"new-agent-exe");
+        assert_eq!(diff_against(&src, &inventory, Some(&agent), true).upload_bytes, d.upload_bytes + agent.bytes);
+        let shipped = agent_of(b"same-dll");
+        assert_eq!(diff_against(&src, &inventory, Some(&shipped), true).upload_bytes, d.upload_bytes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_agent_gets_the_new_agent_first_and_then_only_what_changed() {
+        use proto::UpgradeFileState::{Modified, Same};
+        let dir = temp_dir("diff-agent-first");
+        write_src(&dir, &[("bin/a.exe", b"new-backend"), ("bin/b.dll", b"same-dll"), ("www/copy.dll", b"same-dll"), ("config/x.toml", b"template")]);
+        let src = Source::load(&dir).unwrap();
+        let inventory = proto::UpgradeInventory {
+            files: vec![
+                inv_file("bin/a.exe", b"old-backend", Same, None),
+                inv_file("bin/b.dll", b"same-dll", Same, None),
+                inv_file("config/x.toml", b"edited", Modified, None),
+            ],
+            ..Default::default()
+        };
+        let agent = agent_of(b"new-agent-exe");
+        let whole_manifest = (b"new-backend".len() + b"same-dll".len() + b"template".len()) as u64 + src.release_json.bytes;
+
+        let d = diff_against(&src, &inventory, Some(&agent), false);
+        assert_eq!(d.send, SendMode::AgentFirst);
+        assert_eq!(d.full_bytes, whole_manifest + agent.bytes);
+        // 代理 exe + 换了的 a.exe + 另存一份的 config/x.toml（老代理分不清，按冲突估）+ release.json；same-dll 盘上有，不传
+        assert_eq!(d.upload_bytes, agent.bytes + (b"new-backend".len() + b"template".len()) as u64 + src.release_json.bytes);
+        assert!(d.upload_bytes < d.full_bytes);
+
+        // 不换代理：老代理照整份清单发，里面的内容（按内容去重）它全都要
+        let d = diff_against(&src, &inventory, None, false);
+        assert_eq!(d.send, SendMode::Full);
+        assert_eq!((d.upload_bytes, d.full_bytes), (whole_manifest, whole_manifest));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn send_note_says_how_it_will_be_sent() {
+        let preview_with = |send: SendMode, skips_installed: bool, upload_bytes: u64| Preview {
+            target: Target::default(),
+            inventory: Default::default(),
+            components: vec![],
+            plan: Default::default(),
+            upload_bytes,
+            needs_stop: false,
+            modified: vec![],
+            effective_agent: None,
+            agent_note: None,
+            order: proto::ReleaseOrder::Newer,
+            blocked: vec![],
+            send,
+            skips_installed,
+            full_bytes: 415 * 1024 * 1024,
+        };
+        assert_eq!(preview_with(SendMode::Full, true, 1024).send_note(), None, "新代理照常交清单，没什么要交代的");
+        assert!(preview_with(SendMode::AgentOnly, false, 1024).send_note().unwrap().contains("只发代理程序"));
+        let first = preview_with(SendMode::AgentFirst, false, 1024).send_note().unwrap();
+        assert!(first.contains("415.0 MB") && first.contains("先只发新代理"), "{first}");
+        assert!(preview_with(SendMode::Nothing, false, 0).send_note().unwrap().contains("什么都不用发"));
+        assert!(preview_with(SendMode::Full, false, 1024).send_note().unwrap().contains("全都要"), "老代理照整份清单发要提醒");
     }
 
     #[test]

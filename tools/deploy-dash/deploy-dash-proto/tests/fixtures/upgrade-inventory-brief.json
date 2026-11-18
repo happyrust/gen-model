@@ -30,5 +30,6 @@
   },
   "services_running": true,
   "can_rollback": false,
-  "last": null
+  "last": null,
+  "release_json_sha256": "a8f3c1d20b9e4675d2a8f3c146750b9ec1d2a8f39e46750bf3c1d2a8750b9e46"
 }

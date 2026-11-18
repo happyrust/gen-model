@@ -100,6 +100,10 @@ pub struct UpgradeInventoryFile {
     /// 磁盘上的实际 sha256（`missing` 时是空串）。
     pub sha256: String,
     pub state: UpgradeFileState,
+    /// 已装清单里记的 sha256。只在 `state` 不是 `same` 时给（`same` 时它就等于 `sha256`）；
+    /// 面板拿它分清「本机改过、包没改」（不用传）和「本机改过、包也改了」（要传）。老代理不给，是空串。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub installed_sha256: String,
 }
 
 /// 这台忙不忙（预览里据此标「在忙」）。
@@ -143,6 +147,9 @@ pub struct UpgradeInventory {
     pub can_rollback: bool,
     /// 最近一次升级或换回的报告。
     pub last: Option<UpgradeReport>,
+    /// `<根>\release.json` 这个文件本身的 sha256：面板拿它算「新的 `release.json` 要不要传」。老代理不给，是空串。
+    #[serde(default)]
+    pub release_json_sha256: String,
 }
 
 /// `POST /v1/upgrade/nonce`：两分钟内有效、用一次就作废。
@@ -390,6 +397,9 @@ pub const MAX_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 pub const CAP_UPGRADE: &str = "upgrade.v1";
 /// 做了压缩再加这一项。
 pub const CAP_UPGRADE_DEFLATE: &str = "upgrade.deflate";
+/// 交清单时只要「这次真要换、盘上又没有」的内容（设计 4.4）：盘上已经是这份内容的文件不用再传。
+/// 没有这一项的老代理会把清单里的内容全要一遍，面板据此换一种传法（先单独升代理）。
+pub const CAP_UPGRADE_SKIP_INSTALLED: &str = "upgrade.skip_installed";
 
 /// `ErrorBody::error` 里和升级有关的取值（其余见 `misc::error_code`）。
 /// 单独一个模块名，避免和 `misc::error_code` 撞名。
