@@ -42,30 +42,31 @@
 
 ## P0：基线与只读核对（不改产品代码）
 
-- [ ] T001 基线快照。记 HEAD、`git status --porcelain` 的行数、plan.md「基线」里列的每个文件的 `git diff --numstat`；把本功能要动的
+- [x] T001 基线快照。记 HEAD、`git status --porcelain` 的行数、plan.md「基线」里列的每个文件的 `git diff --numstat`；把本功能要动的
       现有文件当时的内容各存一份到 `output\spec038\baseline\`（保持相对路径）；写导补丁的小脚本
       `output\spec038\export-patch.ps1`（对着留底用 `git diff --no-index` 逐个文件比，新文件整份算，输出到
       `output\spec038\patches\<阶段>.patch`）。新建证据文档 `docs/evidence/2026-11-19-spec038-room-list.md`，§0 记基线与
       各文件的在飞块（只记文件名与函数名）。
-- [ ] T002 [P] 基线测试留底：`node tools/deploy-dash/tests/web-unit.js`（应 286 过 / 0 败）、
+- [x] T002 [P] 基线测试留底：`node tools/deploy-dash/tests/web-unit.js`（应 286 过 / 0 败）、
       `node tools/deploy-dash/web/build/build.js --check`、面板三个包 `test`（036 收尾时 509 / 0 / 2）、
       `check -p deploy-dash --features gui`、后端 `test --lib spatial_rooms`（记通过 / 失败 / 忽略数）。与此处不符先查原因；
       基线里已经失败的逐条记名，之后不算本功能的回归。
-- [ ] T003 [P] 口径复核。确认环境 (b) 还在（`/api/v1/health` 可读、房间模型就绪）；重跑
+- [x] T003 [P] 口径复核。确认环境 (b) 还在（`/api/v1/health` 可读、房间模型就绪）；重跑
       `output\spec038\caliber-check.ps1 -Reset` 与 `caliber-noun.ps1`：215 间 / 205 间有树 / 树合计 61,952 / 管道分支合计 1,520 /
       去掉管道分支后 205 间全等。数变了（房间模型换过代）以新数为准，同步改 plan.md 与 spec.md 修订 2 里的数字。
-- [ ] T004 [P] 只读核对两个前端的房间清单排序：是否原样沿用后端返回的次序（plant3d-web 的
+- [x] T004 [P] 只读核对两个前端的房间清单排序：是否原样沿用后端返回的次序（plant3d-web 的
       `src/composables/roomTreeNodes.ts` 及它取清单的那一处；另一个前端的位置见 Spec 037）。有前端自己重排 → 记进证据 §1
-      并报用户；本期不改前端。
-- [ ] T005 [P] 读两处模拟数据源的房间状态机（`DEPLOY_DASH_MOCK_ROOM_STEP_MS`、固定场景 `Fixture`），列出它们各能进到哪些房间状态；
+      并报用户；本期不改前端。**结果**：两个前端都自己按自然序重排（`useRoomTree.ts` 的 `compareRoomNum`、
+      `room_tree.rs` 的 `compare_rooms`），plan.md D7 已更正为网页按同一排法排（证据 §1.2；已报用户）。
+- [x] T005 [P] 读两处模拟数据源的房间状态机（`DEPLOY_DASH_MOCK_ROOM_STEP_MS`、固定场景 `Fixture`），列出它们各能进到哪些房间状态；
       「未通过」「0 间房」「后端停止」里缺哪一种，记下来由 T305 补。
-- [ ] T006 [P] 找齐接线点（清单进证据 §1）：穷举 `UiEvent` / `Command` / `BackendEvent` / `BackendCommand` 的 `match`；
+- [x] T006 [P] 找齐接线点（清单进证据 §1）：穷举 `UiEvent` / `Command` / `BackendEvent` / `BackendCommand` 的 `match`；
       钉 `caps`、端点表、状态 fixture 的断言（含有没有逐字节往返的）；`deploy-dash` 对 `deploy-agent` 与协议包的依赖是哪几个
       可选特性、`events.rs` 在不带这些特性时能用哪些类型（决定读取结果的类型放哪、模拟清单能不能两处共用）；
       `deploy-dash/src/http.rs` 的错误长什么样（连接被拒与超时分不分得开）。
-- [ ] T007 [P] 复查：`docs/adr/` 下一个可用编号（预计 ADR-102）；接口文档 §4.13.4 的位置；036 的 T607 升版本号动了哪些文件
+- [x] T007 [P] 复查：`docs/adr/` 下一个可用编号（预计 ADR-102）；接口文档 §4.13.4 的位置；036 的 T607 升版本号动了哪些文件
       （036 证据 10.8）以及当时编发布版用的参数；`CONTEXT.md` 里「房间归属」「房间代号」两条的现有写法。
-- [ ] T008 [P] 找到 036 P5 用的模拟面板起法与无头浏览器脚本（`output\spec036\` 下），确认还能在 18651 上起并截图；
+- [x] T008 [P] 找到 036 P5 用的模拟面板起法与无头浏览器脚本（`output\spec036\` 下），确认还能在 18651 上起并截图；
       不行就记下替代办法。不开桌面窗口。
 
 **阶段门 G0**：证据 §0 – §1 齐；基线数字与 plan.md 一致，或差异已查清；留底与导补丁脚本可用（空跑一次，补丁为空）。
@@ -154,8 +155,9 @@
       `dbnums_loop`，线程体放 `room_list.rs`）；`backend_ok` 为假直接答 `backend_down`，不发请求；否则
       `http::get` 读 `/api/v1/spatial/rooms?member_counts=1`（20 秒超时）后交给 T303；**每个命令必出一个 `UiEvent::Rooms`**
       （忙的时候来的命令并到在飞的那一次）。依赖：T301、T303。
-- [ ] T305 两处模拟（`deploy-agent/src/mock.rs`、`deploy-dash/src/data/mock.rs`，各带五百多行在飞改动）：模拟清单只写一份
-      （放哪按 T006）——固定十几行，含不同库同房间号、名称为空、所在库未知、0 构件、构件数未知；
+- [ ] T305 两处模拟（`deploy-agent/src/mock.rs`、`deploy-dash/src/data/mock.rs`，各带五百多行在飞改动）：模拟清单两处各放一份、
+      内容逐字相同（T006 结论：`deploy-dash` 不带 `remote` 特性时没有 `deploy-agent` 与协议包这两个依赖，反方向会成环，
+      无法共用），并加一条默认特性下跑的对齐测试（两边造出的清单逐行相等，缺省行数与 5000 行各比一次）——固定十几行，含不同库同房间号、名称为空、所在库未知、0 构件、构件数未知；
       `DEPLOY_DASH_MOCK_ROOMS=<n>` 时造 n 行（房间号、库号、数字都由下标算出，可重现）；按模拟当时的房间状态作答
       （忙 → `initializing`，未通过 → `blocked`，后端停止 → `backend_down`，0 间房 → `ok` 且空清单）；T005 发现缺的状态
       在这里补入口。状态里的 `room_generation` 模拟也给，模拟的重新初始化跑完后换一个值。依赖：T301。
@@ -173,7 +175,9 @@
 
 - [ ] T401 新分片 `web/build/d2-rooms.js` 的纯函数，先写单测（`tools/deploy-dash/tests/web-unit.js`，带 +263 的在飞改动，
       只追加一段，不动旧用例）：搜索匹配（四个字段、不分大小写、空词全中）；按库筛（多选、「未知」一项）；只看无构件
-      （只留构件数为 0 的，未知不算）；三者叠加；四种排序正反（未知恒在最后、相等按收到的次序）；摘要（N / M / K / U）；
+      （只留构件数为 0 的，未知不算）；三者叠加；房间号自然序（plan.md D7：`R43` < `R432`、`R2` < `R10`、字母不分大小写、
+      同号按名称再按编号——用两个前端自己的那组例子，后端给的次序打乱了也排得回来）；四种排序正反（未知恒在最后、
+      相等按自然序名次）；摘要（N / M / K / U）；
       库选项（去重、升序、「未知」在最后）；说明文字（plan.md 设计 §6 的表逐行；SC-005 的四句两两不同且非空）；旧清单留不留；
       过期判定；构件数一格（数 / 「未知」/ 「—」）；后端不给构件数时两项功能停用；5000 行筛选加排序的计时守护
       （阈值放宽到 200 毫秒，防抖动误报）。
@@ -181,6 +185,7 @@
       `section#view-rooms`（结构见 plan.md 设计 §6）；房间卡片里 `#room-counts` 改成按钮。`web/build/a2-extra.css`
       （+8/−2 在飞）：可点表头、说明区、「已过期」标记、库筛选弹层、按钮式文字链的样式，尽量用现有类。
 - [ ] T403 `d2-rooms.js`：页面状态（最近一次结果、留着的旧清单、读取中、筛选与排序条件、自动重读用的记号）；
+      收到清单时按自然序排一次、把名次记在行上（D7）；
       `loadRooms(fresh)`（`activeBase` / `switchEpoch` 防串；401 交给现有逻辑；404 当作面板服务太旧；`agentInfo.caps` 已知且
       不含 `rooms` 时不发请求直接写那句话）；`renderRooms()`；库筛选、排序、只看无构件、刷新、重试的事件处理；`resetRooms()`。
       依赖：T401、T402。
