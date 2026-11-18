@@ -26,6 +26,8 @@
 - `src/fast_model/spatial_rooms.rs` 测试段里钉取数写法的源码钉：生产段走图遍历 `->room_relate`，不出现
   `FROM room_relate WHERE in IN`；过滤已删除成员写成 `out.deleted != true`。抽共用拼装函数（T103）之后这几条原样通过；
   新文件同样遵守。T103 动手前逐条读一遍并记下测试名。
+  （P1 实际：钉守的这几件事没变、三条断言原文没改，但语句抽走以后钉的落点跟着换到了 `panel_member_rows_sql`——
+  「原样通过」做不到，理由与改法见 plan.md「有意改动的现有断言」第 6 条。）
 - `src/web_service/room_rebuild_regression_tests.rs` 里钉欠账评估的几条（`AlignmentDebtSnapshot`、
   `alignment_debt_health`、`owed_outside_scope`）：本功能只调用 `owed_dbnums_in_scope()`，不改 `room_recompute.rs`。
 - 不带 `member_counts` 的 `GET /api/v1/spatial/rooms` 响应逐字节不变；路由表（`src/web_service/mod.rs`）不动。
@@ -73,31 +75,37 @@
 
 ## P1：后端按需给构件数
 
-- [ ] T101 `src/fast_model/spatial_tree_view.rs`：`const TUBE_UNIT_NOUNS` 改成 `pub(crate) const`，只改可见性。
-- [ ] T102 新文件 `src/fast_model/spatial_room_counts.rs`，在 `src/fast_model/mod.rs` 登记（该文件带别人的未提交改动，只加一行）。
+- [x] T101 `src/fast_model/spatial_tree_view.rs`：`const TUBE_UNIT_NOUNS` 改成 `pub(crate) const`，只改可见性。
+- [x] T102 新文件 `src/fast_model/spatial_room_counts.rs`，在 `src/fast_model/mod.rs` 登记（该文件带别人的未提交改动，只加一行）。
       先写纯函数与单测：输入「房间及其面板」与「(面板, 成员, 成员 noun) 行」，输出每间房的构件数与四类不计入的合计。
       单测至少：① 同一成员挂在同一间房的两块面板上只算一次；② 同一成员属于两间房时两间各算一次；
       ③ noun 属于 `TUBE_UNIT_NOUNS` 的不计（大小写、首尾空白不敏感）；④ 负实体不计（用 `is_negative_noun`）；
       ⑤ 房间自己的面板作为成员出现时不计；⑥ noun 读不出的不计并进 `missing`；⑦ 没有面板的房间为 0；
       ⑧ 行里出现不属于任何房间的面板时忽略、不崩。依赖：T101。
-- [ ] T103 `src/fast_model/spatial_rooms.rs`：把 `resolve_members_durable` 里逐面板的查询片段抽成共用的拼装函数
+- [x] T103 `src/fast_model/spatial_rooms.rs`：把 `resolve_members_durable` 里逐面板的查询片段抽成共用的拼装函数
       （可选带 `out.noun` 一列），`resolve_members_durable` 改为调用它，行为不变——现有测试与源码钉原样通过。
-- [ ] T104 `spatial_room_counts.rs`：取行（用 T103 的拼装函数；一条语句最多 200 块面板，分块顺序执行；`.check()` 不省）、
+      实际：抽出来的是 `panel_member_rows_sql(panel_keys, with_noun)`；现有 6 条测试原样通过，源码钉的三条断言一字不改、
+      落点改为抽出来的函数，另加逐字相等的用例钉住语句没变（plan.md「有意改动的现有断言」第 6 条）。
+- [x] T104 `spatial_room_counts.rs`：取行（用 T103 的拼装函数；一条语句最多 200 块面板，分块顺序执行；`.check()` 不省）、
       计数、15 秒封顶（`tokio::time::timeout`）；读透形态（`crate::options::data_face().is_read_through()`）直接答
       `unknown`；出错 / 超时答 `failed` 并带原因（原因里不带连接串、账号一类的东西）；记 `elapsed_ms`；欠账库号调
       `crate::data_interface::room_recompute::owed_dbnums_in_scope()`，`None` 原样传成 `null`。不拿任何房间锁或库任务锁。
       依赖：T102、T103。
-- [ ] T105 `spatial_rooms.rs`：`RoomListItem` 加 `member_count: Option<Option<u64>>`、`RoomsResponse` 加
+      实际：多一种 `failed`——读回的行里有记录号解析不了的，整次不给并说明条数（不悄悄丢行）；`excluded` 只在 `ready`
+      时给；先读欠账库号（自带 2 秒封顶），剩下的时间给计数，合计不超过 15 秒（plan.md 设计 §1、§2 已同步）。
+- [x] T105 `spatial_rooms.rs`：`RoomListItem` 加 `member_count: Option<Option<u64>>`、`RoomsResponse` 加
       `member_counts: Option<…>`，都带 `skip_serializing_if`；`room_list_items` / `list_rooms` 里这两处恒为 `None`。
       测试：`list_rooms` 的结果序列化后不含 `member_count`、`member_counts` 两个键（对 JSON 字符串断言）；
       带构件数时 `Some(None)` 序列化成 `null`。
-- [ ] T106 `src/web_service/handlers.rs`（带 +523/−115 的在飞改动，先看 diff）：请求结构 `SpatialRoomsReq`
+- [x] T106 `src/web_service/handlers.rs`（带 +523/−115 的在飞改动，先看 diff）：请求结构 `SpatialRoomsReq`
       （身份 flatten + `member_counts`），`spatial_rooms` 按开关分两路——关：与现在完全相同的路径；开：`list_rooms` 之后
       在 async 里补构件数。开关用 `spatial_query::parse_flag`（与 `tubes` 同一个）。只动 `spatial_rooms` 函数与它的请求结构。
       依赖：T104、T105。
-- [ ] T107 源码钉（放新文件的测试段）：`spatial_room_counts.rs` 生产段含 `TUBE_UNIT_NOUNS` 与 `is_negative_noun`、
+      实际：两路都走 `list_rooms_with_model`（`list_rooms` 是它的薄封装），开了才拿同一代模型的面板去数；
+      非法的开关值答 400（与 `tubes` 一样）。
+- [x] T107 源码钉（放新文件的测试段）：`spatial_room_counts.rs` 生产段含 `TUBE_UNIT_NOUNS` 与 `is_negative_noun`、
       不含字面量 `"BRAN"`；不含 `FROM room_relate WHERE in IN`；含 `owed_dbnums_in_scope`。依赖：T104。
-- [ ] T108 `test --lib spatial_room`（新老都过）与一次后端全量 `test --lib`；数字进证据 §2。依赖：T101 – T107。
+- [x] T108 `test --lib spatial_room`（新老都过）与一次后端全量 `test --lib`；数字进证据 §2。依赖：T101 – T107。
 - [ ] T109 隔离环境实测。先存一份换之前不带参数的 `GET /api/v1/spatial/rooms` 响应；编发布版后端（参数照 T007 查到的），
       旧可执行文件另存，把新的换进环境 (b)，只重启 18222。写 `output\spec038\accept-counts.ps1`（由 `caliber-check.ps1` 改）：
       带 `member_counts=1` 读清单，对有树的 205 间逐间比房间树的 `count`，核对没有面板的 10 间为 0、合计、`excluded`；
@@ -108,43 +116,55 @@
 
 ## P2：协议与面板服务
 
-- [ ] T201 协议包 `src/misc.rs`：`RoomRow`、`RoomsRead`、`RoomList`（字段见 plan.md 设计 §3；缺省给全，少字段也能解析）；
+- [x] T201 协议包 `src/misc.rs`：`RoomRow`、`RoomsRead`、`RoomList`（字段见 plan.md 设计 §3；缺省给全，少字段也能解析）；
       `state` / `counts` 的取值做成常量；`src/lib.rs` 加 `paths::ROOMS`（`/v1/rooms`）并导出新类型。
-- [ ] T202 协议包 `src/status.rs`（带在飞改动）：`BackendHealth` 加 `room_generation: String`（缺省空串、空串不发），
+- [x] T202 协议包 `src/status.rs`（带在飞改动）：`BackendHealth` 加 `room_generation: String`（缺省空串、空串不发），
       放在房间那一组字段里。
-- [ ] T203 [P] 协议包 `tests/fixtures/rooms.json`（一份 `ok`，带各种边角行）与 `tests/fixtures.rs` 的用例：解析与往返；
+- [x] T203 [P] 协议包 `tests/fixtures/rooms.json`（一份 `ok`，带各种边角行）与 `tests/fixtures.rs` 的用例：解析与往返；
       少 `room_generation` 的旧状态 fixture 仍能解析；不认识的 `state` 取值能原样读成字符串。依赖：T201、T202。
-- [ ] T204 面板服务 `src/backend.rs`：`BackendEvent::Rooms(…)` 插在 `Dbnums` 之后，`BackendCommand::ListRooms` 插在
+- [x] T204 面板服务 `src/backend.rs`：`BackendEvent::Rooms(…)` 插在 `Dbnums` 之后，`BackendCommand::ListRooms` 插在
       `ListDbnums` 之后。**与 T301 同一步落地**：面板这边的两个枚举和所有穷举处同时补上臂（先空臂或回 `not_provided`），
       保证 `test --no-run` 与 `check -p deploy-dash --features gui` 都过。依赖：T201、T006。
-- [ ] T205 面板服务 `src/state.rs`：`Snap` 加最近一次读取结果、收到时刻、`rooms_seq`、在飞标记（发出时刻）。
+- [x] T205 面板服务 `src/state.rs`：`Snap` 加最近一次读取结果、收到时刻、`rooms_seq`、在飞标记（发出时刻）。
       不进状态快照的拼装。
-- [ ] T206 新文件 `deploy-agent/src/room_list.rs`（在 `src/lib.rs` 登记）：纯函数「最近一次结果能不能直接用」
+- [x] T206 新文件 `deploy-agent/src/room_list.rs`（在 `src/lib.rs` 登记）：纯函数「最近一次结果能不能直接用」
       （`ok`、不超过 60 秒、代号与状态一致或状态没有代号）加单测；请求处理：判定 → 需要就发 `ListRooms`
       （在飞不重复发；在飞超过 30 秒视为丢了、可再发）→ 用专用通道等到 `rooms_seq` 变化或 25 秒到点 → 拼 `RoomList`。
       等待上限做成可配，测试里调小。依赖：T204、T205。
-- [ ] T207 `src/server.rs` 接线（干净文件）：`Shared` 加专用通道；`BackendEvent::Rooms` 落账（写 `Snap`、`rooms_seq` 加一、
+- [x] T207 `src/server.rs` 接线（干净文件）：`Shared` 加专用通道；`BackendEvent::Rooms` 落账（写 `Snap`、`rooms_seq` 加一、
       通知专用通道、**不发布状态**）；`allowed()` 登记 `["v1", "rooms"]` 只认 GET；`route_authed()` 加这一条，`fresh` 从查询串取；
       `h_info` 的 `caps` 加 `rooms`。依赖：T206。
-- [ ] T208 `tests/http_api.rs` 新用例（用现有的脚本后端 `ScriptedBackend`）：① 首次 `GET /v1/rooms` 发出恰好一个 `ListRooms`，
+- [x] T208 `tests/http_api.rs` 新用例（用现有的脚本后端 `ScriptedBackend`）：① 首次 `GET /v1/rooms` 发出恰好一个 `ListRooms`，
       喂事件后拿到清单；② 一分钟内再读不再发命令；③ `fresh=1` 再发一次；④ 两个并发请求只发一个命令、都拿到结果；
       ⑤ 最近一次不是 `ok` 时下一次读会再发；⑥ 状态里的代号变了以后不复用；⑦ 没有事件时到点回 `error`；
       ⑧ 喂 `Rooms` 事件前后 `/v1/status` 的 `seq` 不变；⑨ 不带令牌 401、`POST` 回 405 且 `Allow: GET`；
       ⑩ `/v1/info` 的 `caps` 含 `rooms`；⑪ `backend_down` / `initializing` / `blocked` / `ok` 且 0 行四种结果原样到达（SC-005）。
       依赖：T207。
-- [ ] T209 [P] `deploy-dash-proto/PROTOCOL.md`：§2 端点表、§3.2 `caps`、§3.3 状态字段、§5.4 两张对照表、§6 新增 `GET /v1/rooms`
+- [x] T209 [P] `deploy-dash-proto/PROTOCOL.md`：§2 端点表、§3.2 `caps`、§3.3 状态字段、§5.4 两张对照表、§6 新增 `GET /v1/rooms`
       一小节（什么时候直接给、等待上限、不进状态）。依赖：T201 – T207。
-- [ ] T210 `test -p deploy-dash-proto -p deploy-agent`；数字进证据 §3。依赖：T201 – T209。
+- [x] T210 `test -p deploy-dash-proto -p deploy-agent`；数字进证据 §3。依赖：T201 – T209。
 
 **阶段门 G2**：协议包与面板服务的测试全过，T208 的 11 条都在；桌面窗口版能编译。导补丁 `p2.patch`。
 
+> **G2 实施记录（2026-11-19，证据 §3）**：协议包 + 面板服务 265 通过 / 0 失败；三个包 539 通过 / 0 失败 / 2 忽略（基线 509 / 0 / 2，
+> 多 30 条）；T208 的 11 条是 `rooms_01` … `rooms_11` 十一个函数；桌面窗口版、只看驱动、不带缺省特性三种组合都能编译。
+> 与任务原文的出入：
+> - T206：「能不能直接用」多一个条件——状态说后端在跑（plan.md D8）；等待上限放在 `deploy-agent/src/config.rs` 的
+>   `AgentConfig.rooms_wait_max`（任务里没列这个文件）。
+> - T204 / T301 / T302 / T306：面板包这边的枚举、适配器、`room_generation` 贯通、远程与只看驱动的作答都在这一步落地（plan.md D9）；
+>   两处模拟与本机取数先放了临时的 `not_provided` 臂，T305 / T304 换掉；`NullDriver` 不改（plan.md D10）。
+> - T209：新小节编号是 6.11（接在末尾，不改已有编号）；另补了文首变更记录、§8 一句、§9 出入表第 26 行。
+> - **留给 T307 的尾巴**：桌面窗口版现在多 11 条「常量没有用到」的警告（面板自己的 `room_list.rs` 里的取值常量，要等 T303 / T304
+>   才有人用）；T307 要核对它回到只有既有的 1 条。
+> - T109（P1 的隔离环境验收）还没做：发布版后端在等机器空档（证据 §2.5），G1 因此还没过；P2 不依赖它，先做。
+
 ## P3：各数据来源
 
-- [ ] T301 面板 `src/data/mod.rs`：`Command::ListRooms`（`ListDbnums` 之后）；`src/events.rs`：`UiEvent::Rooms(…)`
+- [x] T301 面板 `src/data/mod.rs`：`Command::ListRooms`（`ListDbnums` 之后）；`src/events.rs`：`UiEvent::Rooms(…)`
       （`Dbnums` 之后）。读取结果的类型按 T006 的结论放：协议包的类型在 `events.rs` 里能直接用就直接用，否则在新文件
       `deploy-dash/src/room_list.rs` 里放面板自己的一份。`src/agent_adapter.rs` 两个方向各加一臂加单测（照 `Dbnums` 那条）。
       （与 T204 同一步落地。）
-- [ ] T302 状态里的代号贯通：`src/model.rs` 的后端健康信息加 `room_generation`；`src/json.rs` 的 `RoomSnap::apply` 把
+- [x] T302 状态里的代号贯通：`src/model.rs` 的后端健康信息加 `room_generation`；`src/json.rs` 的 `RoomSnap::apply` 把
       `generation` 写进去（`from_health` 已经在读）；`src/agent_adapter.rs` 带进协议；`src/data/remote.rs` 反方向带上。
       单测：健康信息里有 / 没有代号两种。这几份文件都带在飞改动，先看 diff。
 - [ ] T303 新文件 `deploy-dash/src/room_list.rs`：纯函数「后端应答 → 读取结果」加单测，逐条覆盖 plan.md 设计 §5
@@ -161,7 +181,7 @@
       `DEPLOY_DASH_MOCK_ROOMS=<n>` 时造 n 行（房间号、库号、数字都由下标算出，可重现）；按模拟当时的房间状态作答
       （忙 → `initializing`，未通过 → `blocked`，后端停止 → `backend_down`，0 间房 → `ok` 且空清单）；T005 发现缺的状态
       在这里补入口。状态里的 `room_generation` 模拟也给，模拟的重新初始化跑完后换一个值。依赖：T301。
-- [ ] T306 其余来源：`src/data/remote.rs`、`src/watch.rs`、`src/app.rs` 的 `NullDriver` 对 `ListRooms` 回 `not_provided`
+- [x] T306 其余来源：`src/data/remote.rs`、`src/watch.rs`、`src/app.rs` 的 `NullDriver` 对 `ListRooms` 回 `not_provided`
       加一句原因；`app.rs` 两处事件 `match` 对 `Rooms` 不处理。依赖：T301。
 - [ ] T307 三个包 `test`、`check -p deploy-dash --features gui`；数字进证据 §4。依赖：T301 – T306。
 - [ ] T308 隔离环境实测：编发布版面板服务，旧的另存，换进环境 (b)，只重启 18650。① `/v1/rooms` 215 行，逐行与后端一致；
