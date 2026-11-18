@@ -40,7 +40,7 @@
 1. **与他人未提交的改动挨着甚至重叠**。`run_rooms_rebuild` 的重排必然盖住工作区里那段五路并集调用；
    `load_room_groups_from_files` 的策略参数紧挨着并行收集那一块；接口文档 §4.7.3 也是同一段。按块拆不干净。
    处置：动每份文件前先看 `git diff -- <文件>` 里在飞的块，不回退、不改写别人的块；新逻辑放新文件
-   （`src/fast_model/room_reinit.rs`），共享文件只做签名接线；每个阶段门把我的改动导成补丁存到
+   （`src/fast_model/room_load.rs`、`src/fast_model/room_reinit.rs`），共享文件只做签名接线；每个阶段门把我的改动导成补丁存到
    `output\spec036\patches\`（不进库）防丢；提交方式见文末，没有用户明确确认不提交、不推送、不代人提交。
 2. **FR-031 与「逐库重算需要模型就绪」冲突**。逐库重算要冻一台计算器，计算器只在生命周期为就绪 / 有缺口时冻得出来。
    现在的入口就是先立起「重算在飞」守卫、再翻就绪、再逐库算；回归测试钉着「守卫先于逐库循环、活到收尾之后」。
@@ -130,17 +130,19 @@
 - **盘**：只动 `<meshes_dir>/room-input-cache` 里的条目，逐项删除并计数；任何一项删不掉即失败并点名路径。
   目录本身留着；与构件模型共用的 `.mesh` 文件一个不删。
 - **进程**：分组缓存两代（`room_topology` 的 `group_cache`）、已装上的房间模型两代（两种形态都清）、面板网格缓存、
-  停放的反查链（`room_reverse::clear_all`）、面板锚点同步代号、已盖章代号镜像、水位镜像、上一笔更新记录的镜像、
-  开工前对齐的失败退避账。
+  停放的反查链（`room_reverse::clear_all`）、面板锚点同步代号、已盖章代号镜像、水位镜像、上一笔更新记录的镜像。
+  开工前对齐的失败退避账**不清**（2026-11-18 写任务清单时更正）：现有源码钉规定这本账只有 `refresh_before_task` 一处写；
+  退避按文件版本键生效，重新初始化成功后装上的模型与该键一致，这本账不会再被查到，留着无害。
 - **不碰**：构件模型行、空间树、`.mesh` 文件、队列与水位里与房间无关的字段、设计文件读取缓存（前置事实修正第 8 条）。
 
 ### 3. 装载策略、计数与漏斗（FR-010 – FR-015、FR-042）
 
-- 新增 `RoomLoadPolicy { Reuse, Regenerate }`，沿 `rebuild_resident_model` → `initialize_at_startup` →
+- 新增 `RoomLoadPolicy { Reuse, Regenerate }`，沿 `rebuild_resident_model` →
   `initialize_file_backed_at_startup` → `load_file_backed` 传到两处：分组装载（`load_room_groups_from_files` /
   `load_topology_groups_with_cache`）与面板预生成（`preload_panel_projection` / `plan_panel_preload_entries`）。
   `Regenerate` 只跳过**读取**（进程内分组缓存、盘上分组工件、面板的版本键工件与内容签名键工件），**写回照旧**——
-  做完之后缓存里全是本次的条目，之后的启动照常命中。启动与开工前对齐固定传 `Reuse`，行为与今天一致。
+  做完之后缓存里全是本次的条目，之后的启动照常命中。启动入口 `initialize_at_startup` 签名不变、内部固定 `Reuse`
+  （写任务清单时更正：「启动只读缓存」由签名保证），开工前对齐也固定传 `Reuse`，行为与今天一致。
 - 清了缓存还要这个参数的原因：清的是「旧条目」，参数保证的是「本次的结果只来自设计文件」——即使清理之后有别的写入者
   往目录里放了条目，也不会被本次读到；回执里「读缓存得到 0」因此是保证出来的，不是碰巧。
 - 面板网格：`Regenerate` 下每块在册面板都重新生成，写网格文件时与盘上同名文件逐位核对，不符即原子重写（ADR-087 D3）。
@@ -339,8 +341,8 @@
 `src/fast_model/room_rebuild_regression_tests.rs`（四条，闸门与在飞守卫的行为）：原意不变；`try_begin_rebuild_in` 的返回值
 从 bool 改成「被换下的状态」后只改取值写法。
 
-`src/fast_model/room_resident.rs` 里钉着 `refresh_before_task` 函数体的几条源码钉：加「持锁后复查状态」时逐条核对，
-这一处我还没逐条读过，改到哪几条在 tasks.md 里列出。
+`src/fast_model/room_resident.rs` 里钉着 `refresh_before_task` 函数体的几条源码钉：已逐条读过（2026-11-18），一条都不用改；
+加「持锁后复查状态」时要守住的字面量与计数列在 tasks.md「实现时必须守住的现有源码钉」一节。
 
 必须原样继续通过：`…the_flight_is_held_until_the_settle_lands`、`room_update_record_write_failures_are_never_reported_as_done`、
 `…an_empty_root_plan_on_a_library_with_model_rows_is_not_current`、`…the_live_shape_excludes_meta_but_keeps_off_mdb_design_libraries`、
