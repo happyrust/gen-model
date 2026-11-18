@@ -49,13 +49,15 @@
       "path": "config/DbOption.factory.toml",
       "bytes": 9333,
       "sha256": "02bfe0e2a1c4b7d8e9f0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6",
-      "state": "modified"
+      "state": "modified",
+      "installed_sha256": "5b0c9e47a13d62f80e7b4c19d285a6f31c90e7b462f8a13d4c190e7ba6f3d285"
     },
     {
       "path": "www/old-bundle.js",
       "bytes": 0,
       "sha256": "",
-      "state": "missing"
+      "state": "missing",
+      "installed_sha256": "e41f7a902c6b8d3590e41f7a8d352c6b7a90e41f6b8d352c1f7a90e4352c6b8d"
     }
   ],
   "digest": "9c1f4e77d2a0b3586e1c4f7a2d90b3586e1c4f7a2d90b3586e1c4f7a2d90b358",
@@ -68,5 +70,6 @@
   },
   "services_running": true,
   "can_rollback": true,
-  "last": null
+  "last": null,
+  "release_json_sha256": "a8f3c1d20b9e4675d2a8f3c146750b9ec1d2a8f39e46750bf3c1d2a8750b9e46"
 }

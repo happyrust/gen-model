@@ -495,6 +495,9 @@ fn print_preview(p: &upgrade::Preview) {
             mb(p.upload_bytes),
             if p.needs_stop { "要停服务约 1 分钟" } else { "不停服务" }
         );
+        if let Some(n) = p.send_note() {
+            println!("      怎么发：{n}");
+        }
         if let Some(n) = &p.agent_note {
             println!("      提示：{n}");
         }

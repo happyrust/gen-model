@@ -137,6 +137,24 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
         return Outcome { report: report_of(p, &pre_id, started_at, proto::UpgradeOutcome::NothingToDo, proto::failed_step::NONE, msg, services_running, None, 0, 0, 0, vec![], vec![]), lines, cancelled: false };
     }
 
+    // 要换上去的内容得都在内容库里。交清单时盘上已经有的内容不收（设计 4.4），之后文件又被人动过的话，
+    // 这里判出来要换的就可能多出几个：不齐就停在这儿，什么都没动——比停了服务、换到一半才发现好。
+    if p.kind == proto::JobKindName::Upgrade
+        && let Some(m) = &p.manifest
+    {
+        let lacking = lacking_content(&p.root, m, &decision);
+        if !lacking.is_empty() {
+            let shown: Vec<&str> = lacking.iter().take(3).map(String::as_str).collect();
+            let more = if lacking.len() > shown.len() { format!(" 等 {} 份", lacking.len()) } else { String::new() };
+            let msg = format!(
+                "要换上去的内容不齐：内容库里缺 {}{more}。多半是交清单之后这台的文件又变了；什么都没动，重新升级一次就行",
+                shown.join("、")
+            );
+            say(env, &mut lines, msg.clone());
+            return Outcome { report: report_of(p, &pre_id, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::PREFLIGHT, msg, false, None, 0, 0, 0, vec![], vec![]), lines, cancelled: false };
+        }
+    }
+
     // 应用目录
     let seq = apply::next_seq(&p.root);
     let applied_id = format!("{seq:04}-{}", p.session);
@@ -205,27 +223,40 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
         say(env, &mut lines, "后端空下来了".into());
 
         // ── 3. 停 ──
-        downtime = Some(Instant::now());
-        match env.stack(&["down"], &mut |l| {
+        let stop_began = Instant::now();
+        downtime = Some(stop_began);
+        let down_failed = match env.stack(&["down"], &mut |l| {
             env.line(l);
             lines.push(l.to_string());
         }) {
-            Ok(r) if r.ok() => say(env, &mut lines, "服务停了".into()),
-            Ok(r) => {
-                restore_increments(env, queue_paused);
-                let text = format!("停不下来：stack down 退出码 {}（{}），什么都没换", r.code, r.last());
-                let _ = applied.append(JournalLine { op: apply::op::ABORTED.into(), why: text.clone(), ..Default::default() });
-                say(env, &mut lines, text.clone());
-                return Outcome { report: report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::DOWN, text, services_running, None, 0, 0, 0, vec![], vec![]), lines, cancelled: false };
+            Ok(r) if r.ok() => None,
+            Ok(r) => Some(format!("stack down 退出码 {}（{}）", r.code, r.last())),
+            Err(e) => Some(format!("{e:#}")),
+        };
+        if let Some(why) = down_failed {
+            // 文件一个都没换。但 `stack down` 是一个一个停的，报错之前可能已经停掉了几个：
+            // 升级前服务在跑，就先把它们拉回来再报失败，不能把机器留在停了一半的样子（不变量 4）。
+            say(env, &mut lines, format!("停不下来：{why}。什么都没换，把可能已经停掉的服务重新拉起来"));
+            let restored = start_and_check(p, env, &mut lines);
+            // 停服时长是「从开始停到检查通过」：服务确实回来了才有
+            let downtime_ms = restored.is_ok().then(|| stop_began.elapsed().as_millis() as u64);
+            restore_increments(env, queue_paused);
+            let text = match &restored {
+                Ok(()) => format!("停不下来：{why}。什么都没换，服务已经恢复运行、检查通过"),
+                Err(e) => format!("停不下来：{why}。什么都没换；服务没能恢复运行（{e}），可能有停着的，要人处理"),
+            };
+            // 服务拉完才写收尾：在这之前代理被结束的话，下次启动的崩溃恢复会接着把服务拉起来
+            let _ = applied.append(JournalLine { op: apply::op::ABORTED.into(), why: text.clone(), ..Default::default() });
+            say(env, &mut lines, text.clone());
+            let mut report = report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::DOWN, text, services_running, downtime_ms, 0, 0, 0, vec![], vec![]);
+            report.from = installed.as_ref().and_then(|i| i.release.clone());
+            // 动过服务了，这次失败要落历史：面板的「上一次结果」靠它
+            if let Err(e) = apply::append_history(&p.root, &report) {
+                say(env, &mut lines, format!("写升级历史失败：{e}"));
             }
-            Err(e) => {
-                restore_increments(env, queue_paused);
-                let text = format!("停不下来：{e:#}，什么都没换");
-                let _ = applied.append(JournalLine { op: apply::op::ABORTED.into(), why: text.clone(), ..Default::default() });
-                say(env, &mut lines, text.clone());
-                return Outcome { report: report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::DOWN, text, services_running, None, 0, 0, 0, vec![], vec![]), lines, cancelled: false };
-            }
+            return Outcome { report, lines, cancelled: false };
         }
+        say(env, &mut lines, "服务停了".into());
         if let Err(e) = applied.append(JournalLine { op: apply::op::STOPPED.into(), ..Default::default() }) {
             say(env, &mut lines, format!("写日志失败（stopped）：{e}"));
         }
@@ -377,6 +408,9 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
         added + replaced + deleted,
         match downtime_ms {
             Some(ms) => format!("，服务停了 {:.0} 秒", ms as f64 / 1000.0),
+            // 换的是要停服务才能换的文件，赶上服务本来就停着：没停、没起，也就没检查。照实写（设计 5.3），
+            // 不能写成「没停服务」——那是说这次不用停、服务一直在跑。
+            None if needs_stop => "；服务原来就停着，没有起，也没有检查，换上去的程序要等服务启动以后才知道正不正常".into(),
             None => "，没停服务".into(),
         }
     );
@@ -395,16 +429,37 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
     Outcome { report, lines, cancelled: false }
 }
 
+/// 换文件要用的内容（[`store::swap_blobs`]）里，内容库还缺哪些：返回它们对应的路径（`release.json` 就写文件名）。
+fn lacking_content(root: &Path, m: &proto::UpgradeManifest, decision: &store::Decision) -> Vec<String> {
+    let on_disk = store::release_json_sha256(root);
+    let mut out = Vec::new();
+    for (sha, bytes) in store::swap_blobs(m, decision, on_disk.as_deref()) {
+        if store::blob_len(root, &sha) == Some(bytes) {
+            continue;
+        }
+        out.push(m.files.iter().find(|f| f.sha256 == sha).map(|f| f.path.clone()).unwrap_or_else(|| "release.json".to_string()));
+    }
+    out.sort();
+    out
+}
+
 /// 换文件（`upgrade`）：add / replace / delete / conflict。
 fn do_upgrade(p: &Plan, env: &dyn Env, lines: &mut Vec<String>, applied: &Applied, decision: &store::Decision) -> Result<(), String> {
     let Some(m) = &p.manifest else { return Err("没有清单".into()) };
     let by_path: std::collections::HashMap<&str, &proto::UpgradeFile> = m.files.iter().map(|f| (f.path.as_str(), f)).collect();
-    // 每份内容要被放几次：最后一次用挪，前面复制
+    // 每份内容要被用几次：最后一次用挪，前面复制。冲突另存的那一份也算一次（它排在最后、用的是复制），
+    // 免得同一份内容先被挪走、轮到另存时找不到。
     let mut uses: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for path in decision.add.iter().chain(decision.replace.iter()) {
+    for path in decision.add.iter().chain(decision.replace.iter()).chain(decision.conflicts.iter()) {
         if let Some(f) = by_path.get(path.as_str()) {
             *uses.entry(f.sha256.as_str()).or_insert(0) += 1;
         }
+    }
+    // 代理 exe 自更新时还要从内容库取它那一份（`upgrade_http::perform_agent_self_update`）：包里要是也带着同一份内容，这里不能挪走
+    if let Some(a) = &m.agent
+        && let Some(n) = uses.get_mut(a.sha256.as_str())
+    {
+        *n += 1;
     }
 
     for path in &decision.delete {
@@ -439,10 +494,15 @@ fn do_upgrade(p: &Plan, env: &dyn Env, lines: &mut Vec<String>, applied: &Applie
         apply::save_conflict(&p.root, applied, path, &f.sha256)?;
         lines.push(format!("{path} 本机改过，留着本机的；新版另存一份"));
     }
-    // release.json 最后放
+    // release.json 最后放；盘上已经是这一份就不用换（交清单时也没收它的内容，见设计 4.4）
     if let Some(rj) = &m.release_json {
-        apply::replace_release_json(&p.root, applied, &rj.sha256)?;
-        lines.push("换了 release.json".into());
+        if store::release_json_sha256(&p.root).as_deref() == Some(rj.sha256.as_str()) {
+            lines.push("release.json 已经是这一版，不用换".into());
+        } else {
+            let rj_last = m.agent.as_ref().is_none_or(|a| a.sha256 != rj.sha256);
+            apply::replace_release_json(&p.root, applied, &rj.sha256, rj_last)?;
+            lines.push("换了 release.json".into());
+        }
     }
     Ok(())
 }
@@ -551,6 +611,24 @@ fn restart_and_check(p: &Plan, env: &dyn Env, lines: &mut Vec<String>) -> bool {
         }
     }
     matches!(check_services(p, env, true), Check::Ok | Check::Storage(_))
+}
+
+/// 把服务拉起来再检查一遍（`down` 没成之后用）。没成时说出卡在哪。
+///
+/// 和 `restart_and_check` 一个标准：库版本对不上不算没起来（升级前就是这样）。
+fn start_and_check(p: &Plan, env: &dyn Env, lines: &mut Vec<String>) -> Result<(), String> {
+    match env.stack(&["up", "-NoInit"], &mut |l| {
+        env.line(l);
+        lines.push(l.to_string());
+    }) {
+        Ok(r) if r.ok() => {}
+        Ok(r) => return Err(format!("stack up 退出码 {}（{}）", r.code, r.last())),
+        Err(e) => return Err(format!("{e:#}")),
+    }
+    match check_services(p, env, true) {
+        Check::Ok | Check::Storage(_) => Ok(()),
+        Check::Unhealthy(why) => Err(format!("起来以后检查没过：{why}")),
+    }
 }
 
 enum WaitIdle {
@@ -975,21 +1053,119 @@ mod tests {
         std::fs::write(root.join("release.json"), br#"{"name":"pkg","version":"v1","channel":"rc","created_at":"x","files":[]}"#).unwrap();
         std::fs::create_dir_all(root.join("bin")).unwrap();
         std::fs::write(root.join("bin").join("a.exe"), b"old").unwrap();
+        // `bin/b` 在盘上是个文件，新包却要往 `bin/b/` 下面放东西：内容都齐（过得了动手前的检查），
+        // 但换到第二个文件时建不了目录，走换文件中途失败那条路
+        std::fs::write(root.join("bin").join("b"), b"i am a file").unwrap();
 
-        let p = plan(&root, &[("bin/a.exe", b"new-content")], proto::JobKindName::Upgrade);
-        // 把内容库里的那一块删掉：换文件时「放新内容」必然失败，走换文件中途失败那条路
-        let sha = apply::sha256_hex(b"new-content");
-        std::fs::remove_file(store::blobs_dir(&root).join(&sha)).unwrap();
+        let p = plan(&root, &[("bin/a.exe", b"new-content"), ("bin/b/c.exe", b"second")], proto::JobKindName::Upgrade);
 
         let env = FakeEnv::new(&root, vec![snap(healthy(), "ok", true, 5)], vec![0, 0]);
         let out = run(&p, &env);
         assert_eq!(out.report.outcome, proto::UpgradeOutcome::RolledBack, "{}", out.report.message);
         assert_eq!(out.report.failed_step, proto::failed_step::SWAP);
         assert_eq!(std::fs::read(root.join("bin").join("a.exe")).unwrap(), b"old", "旧文件要回来");
+        assert_eq!(std::fs::read(root.join("bin").join("b")).unwrap(), b"i am a file", "挡路的那个文件没被动");
         // 换文件失败也必须落历史：面板的「上一次结果」靠它
         let hist = std::fs::read_to_string(store::upgrade_dir(&root).join("history.jsonl")).expect("换文件失败也要写历史");
         assert!(hist.contains("\"failed_step\":\"swap\""), "{hist}");
         assert!(hist.contains("\"outcome\":\"rolled_back\""), "{hist}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_content_is_caught_before_anything_is_touched() {
+        let root = temp_root("lacking");
+        std::fs::write(root.join("release.json"), br#"{"name":"pkg","version":"v1","channel":"rc","created_at":"x","files":[]}"#).unwrap();
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(root.join("bin").join("a.exe"), b"old").unwrap();
+
+        let p = plan(&root, &[("bin/a.exe", b"new-content"), ("www/index.html", b"<html>")], proto::JobKindName::Upgrade);
+        // 内容库里少了一份（交清单时盘上还是新内容、所以没收，之后文件又被改了，就是这个样子）
+        let sha = apply::sha256_hex(b"new-content");
+        std::fs::remove_file(store::blobs_dir(&root).join(&sha)).unwrap();
+
+        let env = FakeEnv::new(&root, vec![snap(healthy(), "ok", true, 5)], vec![]);
+        let out = run(&p, &env);
+        assert_eq!(out.report.outcome, proto::UpgradeOutcome::Failed, "{}", out.report.message);
+        assert_eq!(out.report.failed_step, proto::failed_step::PREFLIGHT);
+        assert!(out.report.message.contains("bin/a.exe"), "要说清缺的是哪个：{}", out.report.message);
+        assert!(!out.report.message.contains("www/index.html"), "没缺的不该点名：{}", out.report.message);
+        assert!(out.report.message.contains("重新升级一次"), "{}", out.report.message);
+        assert!(env.stack_calls.borrow().is_empty(), "没停服务");
+        assert!(env.increments.borrow().is_empty(), "也没动增量同步");
+        assert!(!out.report.stopped_services);
+        assert_eq!(std::fs::read(root.join("bin").join("a.exe")).unwrap(), b"old", "文件一个都没换");
+        assert!(!root.join("www").join("index.html").exists(), "齐的那个也不先换");
+        assert!(apply::list_applied(&root).is_empty(), "连应用目录都没建，代理重启后没有东西要恢复");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn release_json_already_in_place_is_left_alone_and_needs_no_content() {
+        let root = temp_root("rj-same");
+        // 盘上的 release.json 就是新包那一份；只是有个网页文件被删了，要放回去
+        let page = b"<html>";
+        let page_sha = apply::sha256_hex(page);
+        let rj_text = format!(r#"{{"name":"pkg","version":"v2","channel":"rc","created_at":"x","files":[{{"path":"www/index.html","bytes":6,"sha256":"{page_sha}"}}]}}"#);
+        std::fs::write(root.join("release.json"), &rj_text).unwrap();
+        let rj_sha = apply::sha256_hex(rj_text.as_bytes());
+
+        let mut p = plan(&root, &[("www/index.html", page)], proto::JobKindName::Upgrade);
+        // 清单带着 release.json，但内容库里没有它：盘上已经是这一份，本来就不用收
+        p.manifest.as_mut().unwrap().release_json = Some(proto::UpgradeReleaseJson { bytes: rj_text.len() as u64, sha256: rj_sha });
+
+        let env = FakeEnv::new(&root, vec![snap(healthy(), "ok", true, 5)], vec![]);
+        let out = run(&p, &env);
+        assert_eq!(out.report.outcome, proto::UpgradeOutcome::Ok, "{}", out.report.message);
+        assert_eq!(std::fs::read(root.join("www").join("index.html")).unwrap(), page, "删掉的文件放回去了");
+        assert_eq!(std::fs::read_to_string(root.join("release.json")).unwrap(), rj_text, "release.json 原样留着");
+        assert!(out.lines.iter().any(|l| l.contains("release.json 已经是这一版")), "{:?}", out.lines);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn content_shared_by_a_placed_file_and_a_conflict_copy_is_not_moved_away_early() {
+        let root = temp_root("shared-conflict");
+        // 已装：config/x.toml（本机改过）；新包：config/x.toml 换了新内容，另外新加一个内容相同的 config/y.toml
+        let installed_sha = apply::sha256_hex(b"v1");
+        std::fs::write(
+            root.join("release.json"),
+            format!(r#"{{"name":"pkg","version":"v1","channel":"rc","created_at":"x","files":[{{"path":"config/x.toml","bytes":2,"sha256":"{installed_sha}"}}]}}"#),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(root.join("config").join("x.toml"), b"edited-here").unwrap();
+
+        let p = plan(&root, &[("config/x.toml", b"v2"), ("config/y.toml", b"v2")], proto::JobKindName::Upgrade);
+        let stopped = vec![svc(proto::SvcName::Database, proto::SvcState::Stopped), svc(proto::SvcName::Backend, proto::SvcState::Stopped)];
+        let env = FakeEnv::new(&root, vec![snap(stopped, "down", true, 0)], vec![]);
+        let out = run(&p, &env);
+        assert_eq!(out.report.outcome, proto::UpgradeOutcome::Ok, "{}", out.report.message);
+        assert_eq!(std::fs::read(root.join("config").join("y.toml")).unwrap(), b"v2", "新加的放上了");
+        assert_eq!(std::fs::read(root.join("config").join("x.toml")).unwrap(), b"edited-here", "本机改过的留着");
+        assert_eq!(out.report.conflicts, vec!["config/x.toml"]);
+        let saved = apply::list_applied(&root).into_iter().next().expect("有一次应用").dir.join("conflicts").join("config").join("x.toml");
+        assert_eq!(std::fs::read(&saved).unwrap(), b"v2", "新版另存了一份：{}", saved.display());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn content_that_is_also_the_agent_exe_stays_in_the_store() {
+        let root = temp_root("shared-agent");
+        std::fs::write(root.join("release.json"), br#"{"name":"pkg","version":"v1","channel":"rc","created_at":"x","files":[]}"#).unwrap();
+
+        // 包里带着代理 exe，和这次要推的代理是同一份内容
+        let exe = b"agent-exe-bytes";
+        let sha = apply::sha256_hex(exe);
+        let mut p = plan(&root, &[("www/deploy-dash-agent.exe", exe)], proto::JobKindName::Upgrade);
+        p.manifest.as_mut().unwrap().agent =
+            Some(proto::UpgradeAgentExe { kind: proto::agent_kind::HEADLESS.into(), version: "9.9.9".into(), sha256: sha.clone(), bytes: exe.len() as u64 });
+
+        let env = FakeEnv::new(&root, vec![snap(healthy(), "ok", true, 5)], vec![]);
+        let out = run(&p, &env);
+        assert_eq!(out.report.outcome, proto::UpgradeOutcome::Ok, "{}", out.report.message);
+        assert_eq!(std::fs::read(root.join("www").join("deploy-dash-agent.exe")).unwrap(), exe, "包里那份放上了");
+        assert_eq!(store::blob_len(&root, &sha), Some(exe.len() as u64), "内容库里那份还在：换完文件代理自更新要用");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1098,6 +1274,7 @@ mod tests {
         assert_eq!(out.report.outcome, proto::UpgradeOutcome::Ok, "{}", out.report.message);
         assert!(env.stack_calls.borrow().is_empty(), "只换网页不停服务");
         assert_eq!(out.report.downtime_ms, None);
+        assert!(out.report.message.contains("没停服务"), "{}", out.report.message);
         assert_eq!(std::fs::read(root.join("www").join("index.html")).unwrap(), b"<html>");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1216,6 +1393,90 @@ mod tests {
         let env_cancel = FakeEnv::new(&root, vec![snap(healthy(), "ok", true, 0)], vec![]);
         *env_cancel.cancelled.borrow_mut() = true;
         assert!(matches!(wait_idle(&env_cancel, 10, false), WaitIdle::Cancelled));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 装着旧包、`bin/a.exe` 是旧内容的根。
+    fn root_with_old_exe(tag: &str) -> PathBuf {
+        let root = temp_root(tag);
+        std::fs::write(root.join("release.json"), br#"{"name":"pkg","version":"v1","channel":"rc","created_at":"x","files":[]}"#).unwrap();
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(root.join("bin").join("a.exe"), b"old").unwrap();
+        root
+    }
+
+    #[test]
+    fn down_failing_brings_services_back_and_writes_history() {
+        let root = root_with_old_exe("downfail");
+        let p = plan(&root, &[("bin/a.exe", b"new-content")], proto::JobKindName::Upgrade);
+        // down=1（真机上见过：服务停掉了，最后才报错退出），接着的 up=0
+        let env = FakeEnv::new(&root, vec![snap(healthy(), "ok", true, 5)], vec![1, 0]);
+
+        let out = run(&p, &env);
+        assert_eq!(out.report.outcome, proto::UpgradeOutcome::Failed, "{}", out.report.message);
+        assert_eq!(out.report.failed_step, proto::failed_step::DOWN);
+        assert_eq!(std::fs::read(root.join("bin").join("a.exe")).unwrap(), b"old", "文件一个都没换");
+        let calls = env.stack_calls.borrow().clone();
+        assert_eq!(calls, vec!["down", "up -NoInit"], "停失败以后要把服务拉回来");
+        assert!(out.report.message.contains("服务已经恢复运行"), "{}", out.report.message);
+        assert!(out.report.stopped_services, "动过服务");
+        assert!(out.report.downtime_ms.is_some(), "服务回来了才有停服时长");
+        assert!(out.report.rollback.is_none(), "没换过文件，不算换回");
+        assert_eq!(env.increments.borrow().last(), Some(&true), "增量同步恢复成原来开着的样子");
+        // 动过服务的失败要落历史：面板的「上一次结果」靠它
+        let hist = std::fs::read_to_string(store::upgrade_dir(&root).join("history.jsonl")).expect("停失败也要写历史");
+        assert!(hist.contains("\"failed_step\":\"down\""), "{hist}");
+        // 日志收了尾：代理重启以后不会把它当成没做完的升级再处理一遍
+        assert!(recover(&root, &env).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn down_failing_and_services_not_coming_back_is_said_plainly() {
+        // 起服务也被拒（真机上见过：别的进程占着包里的程序，`stack up` 退出码 4）
+        let root = root_with_old_exe("downfail-upfail");
+        let p = plan(&root, &[("bin/a.exe", b"new-content")], proto::JobKindName::Upgrade);
+        let env = FakeEnv::new(&root, vec![snap(healthy(), "ok", true, 5)], vec![1, 4]);
+        let out = run(&p, &env);
+        assert_eq!(out.report.outcome, proto::UpgradeOutcome::Failed);
+        assert_eq!(out.report.failed_step, proto::failed_step::DOWN);
+        assert!(out.report.message.contains("服务没能恢复运行（stack up 退出码 4"), "{}", out.report.message);
+        assert!(out.report.message.contains("要人处理"), "{}", out.report.message);
+        assert_eq!(out.report.downtime_ms, None, "服务没回来就没有停服时长");
+        assert_eq!(env.stack_calls.borrow().clone(), vec!["down", "up -NoInit"]);
+        assert_eq!(std::fs::read(root.join("bin").join("a.exe")).unwrap(), b"old");
+        assert!(recover(&root, &env).is_empty(), "结果里已经写明要人处理，代理重启后不再自己重试");
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 起来了但检查不过，一样算没恢复
+        let root = root_with_old_exe("downfail-checkfail");
+        let mut p = plan(&root, &[("bin/a.exe", b"new-content")], proto::JobKindName::Upgrade);
+        p.check_secs = 1;
+        let bad = vec![svc(proto::SvcName::Database, proto::SvcState::Ok), svc(proto::SvcName::Backend, proto::SvcState::Bad)];
+        let env = FakeEnv::new(&root, vec![snap(healthy(), "ok", true, 5), snap(bad, "degraded", true, 5)], vec![1, 0]);
+        let out = run(&p, &env);
+        assert_eq!(out.report.outcome, proto::UpgradeOutcome::Failed);
+        assert_eq!(out.report.failed_step, proto::failed_step::DOWN);
+        assert!(out.report.message.contains("起来以后检查没过"), "{}", out.report.message);
+        assert_eq!(out.report.downtime_ms, None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn services_stopped_before_upgrade_are_left_stopped_and_the_report_says_unchecked() {
+        let root = root_with_old_exe("was-stopped");
+        let p = plan(&root, &[("bin/a.exe", b"new-content")], proto::JobKindName::Upgrade);
+        let stopped = vec![svc(proto::SvcName::Database, proto::SvcState::Stopped), svc(proto::SvcName::Backend, proto::SvcState::Stopped)];
+        let env = FakeEnv::new(&root, vec![snap(stopped, "down", true, 0)], vec![]);
+
+        let out = run(&p, &env);
+        assert_eq!(out.report.outcome, proto::UpgradeOutcome::Ok, "{}", out.report.message);
+        assert_eq!(std::fs::read(root.join("bin").join("a.exe")).unwrap(), b"new-content", "文件照换");
+        assert!(env.stack_calls.borrow().is_empty(), "原来就停着：不停也不起");
+        assert!(out.report.message.contains("服务原来就停着，没有起，也没有检查"), "{}", out.report.message);
+        assert!(!out.report.message.contains("没停服务"), "「没停服务」说的是不用停、服务一直在跑，这里不是：{}", out.report.message);
+        assert!(!out.report.stopped_services);
+        assert_eq!(out.report.downtime_ms, None);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

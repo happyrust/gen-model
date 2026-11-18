@@ -586,6 +586,98 @@ async fn info_advertises_the_upgrade_capability() {
     let h = start(test_config(&root)).await;
     let info: proto::AgentInfo = get(h.local_addr(), "/v1/info").await.json();
     assert!(info.caps.iter().any(|c| c == proto::CAP_UPGRADE), "caps 里要有 upgrade.v1：{:?}", info.caps);
+    assert!(info.caps.iter().any(|c| c == proto::CAP_UPGRADE_SKIP_INSTALLED), "caps 里要有 upgrade.skip_installed：{:?}", info.caps);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 设计 4.4：服务器上已经有的内容不算缺。同一份包再推一遍、只是换了代理 exe：只缺代理 exe 那一份。
+#[tokio::test]
+async fn content_already_on_disk_is_not_asked_for() {
+    let root = temp_root("skip-installed");
+    write_installed_pkg(&root);
+    let key = UpgradeKey::generate().unwrap();
+    upgrade_key::write_key(&root, &key, false).unwrap();
+    let h = start(test_config(&root)).await;
+    let addr = h.local_addr();
+
+    // 现状：本机改过的文件带「已装清单里记的 sha256」，没改过的不带；release.json 自己的 sha256 也给
+    let inv: proto::UpgradeInventory = get(addr, "/v1/upgrade/inventory?files=1").await.json();
+    let exe = inv.files.iter().find(|f| f.path == "bin/aios-database.exe").expect("清单里有后端");
+    assert_eq!(exe.state, proto::UpgradeFileState::Same);
+    assert_eq!(exe.installed_sha256, "", "和已装清单一样时不用再给一遍");
+    let conf = inv.files.iter().find(|f| f.path == "config.toml").expect("清单里有配置");
+    assert_eq!(conf.state, proto::UpgradeFileState::Modified);
+    assert_eq!(conf.sha256, sha(b"user-filled-password"), "sha256 是盘上实际的");
+    assert_eq!(conf.installed_sha256, sha(b"template-without-password"), "installed_sha256 是已装清单里记的");
+    let release_json = std::fs::read(root.join("release.json")).unwrap();
+    assert_eq!(inv.release_json_sha256, sha(&release_json));
+
+    // 同一份包（两个文件和已装清单一样，release.json 也是盘上那一份）+ 一个新的代理 exe
+    let agent = b"new-agent-exe-bytes";
+    let body = format!(
+        r#"{{"release":{{"name":"pkg-test","version":"v1","channel":"rc","created_at":"2026-11-12T09:37:05+08:00"}},"components":[],"files":[{{"path":"bin/aios-database.exe","bytes":17,"sha256":"{}"}},{{"path":"config.toml","bytes":25,"sha256":"{}"}}],"release_json":{{"bytes":{},"sha256":"{}"}},"agent":{{"kind":"headless","version":"9.9.9","bytes":{},"sha256":"{}"}}}}"#,
+        sha(b"old-backend-bytes"),
+        sha(b"template-without-password"),
+        release_json.len(),
+        sha(&release_json),
+        agent.len(),
+        sha(agent),
+    );
+    let session = open_session(addr).await;
+    let r = submit_manifest(addr, &session, &key, &body).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let s: proto::UpgradeSession = r.json();
+    let plan = s.plan.as_ref().unwrap();
+    assert_eq!((plan.add, plan.replace, plan.delete), (0, 0, 0), "文件一个都不用换");
+    assert_eq!(plan.kept_modified, vec!["config.toml"]);
+    assert_eq!(s.state, proto::UpgradeSessionState::Open);
+    assert_eq!(s.missing.len(), 1, "只缺代理 exe：{:?}", s.missing);
+    assert_eq!(s.missing[0].sha256, sha(agent));
+    assert_eq!(s.missing_bytes, agent.len() as u64, "要传的就是代理 exe 那几个字节");
+
+    // 用不到的内容传上来也不收，并且说清楚「不用传」
+    let r = put_blob(addr, &session, b"old-backend-bytes").await;
+    assert_eq!(r.status, 404, "{}", r.body);
+    assert_eq!(r.error(), proto::upgrade_error_code::NOT_IN_MANIFEST);
+    assert!(r.body.contains("不用传"), "{}", r.body);
+
+    // 代理 exe 传完就 ready
+    let ack: proto::UpgradeBlobAck = put_blob(addr, &session, agent).await.json();
+    assert!(ack.complete);
+    let s: proto::UpgradeSession = get(addr, &format!("/v1/upgrade/sessions/{session}")).await.json();
+    assert_eq!(s.state, proto::UpgradeSessionState::Ready);
+    assert!(s.missing.is_empty());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 要的内容盘上别的路径正好有：服务器自己复制进内容库，不让面板传。
+#[tokio::test]
+async fn content_found_elsewhere_on_disk_is_copied_locally_instead_of_uploaded() {
+    let root = temp_root("stage-local");
+    write_installed_pkg(&root);
+    let key = UpgradeKey::generate().unwrap();
+    upgrade_key::write_key(&root, &key, false).unwrap();
+    let h = start(test_config(&root)).await;
+    let addr = h.local_addr();
+
+    // 新包多了一个文件，内容和盘上的 bin/aios-database.exe 一模一样
+    let body = manifest_json(
+        &[("bin/aios-database.exe", b"old-backend-bytes"), ("bin/copy-of-backend.exe", b"old-backend-bytes"), ("config.toml", b"template-without-password")],
+        Some(("v2", "rc")),
+    );
+    let session = open_session(addr).await;
+    let r = submit_manifest(addr, &session, &key, &body).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let s: proto::UpgradeSession = r.json();
+    assert_eq!(s.plan.as_ref().unwrap().add, 1, "多出来的那个文件要加");
+    assert!(s.missing.is_empty(), "内容盘上就有，不用传：{:?}", s.missing);
+    assert_eq!(s.missing_bytes, 0);
+    assert_eq!(s.state, proto::UpgradeSessionState::Ready);
+    let blob = root.join("run").join("gui").join("upgrade").join("blobs").join(sha(b"old-backend-bytes"));
+    assert_eq!(std::fs::read(&blob).unwrap(), b"old-backend-bytes", "内容库里那一份是本机复制来的");
+    assert_eq!(std::fs::read(root.join("bin").join("aios-database.exe")).unwrap(), b"old-backend-bytes", "原文件不动");
+
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -621,6 +713,12 @@ async fn blob_route_accepts_more_than_one_megabyte() {
 ///
 /// 这里不真起数据库，只验「代理会不会照设计 5.4 的顺序停、换、起、写日志、换回」。
 fn fake_stack_root(tag: &str, up_fails: bool) -> PathBuf {
+    // 假 stack.ps1：up 按 up_fails 决定退出码；down 一律成功
+    fake_stack_root_with(tag, if up_fails { 4 } else { 0 }, 0)
+}
+
+/// 同上，`up` / `down` 的退出码都能指定。每次调用把命令名记进 `<根>\run\stack-calls.log`，测试拿它看代理到底跑了哪几条。
+fn fake_stack_root_with(tag: &str, up_exit: i32, down_exit: i32) -> PathBuf {
     let root = temp_root(tag);
     std::fs::create_dir_all(root.join("bin")).unwrap();
     std::fs::write(root.join("bin").join("aios-database.exe"), b"old-backend").unwrap();
@@ -634,13 +732,13 @@ fn fake_stack_root(tag: &str, up_fails: bool) -> PathBuf {
         ),
     )
     .unwrap();
-    // 假 stack.ps1：up 按 up_fails 决定退出码；down 一律成功
-    let up_exit = if up_fails { 4 } else { 0 };
     let script = format!(
         "param([Parameter(Position=0)][string]$Command = 'help', [string]$Config = '', [switch]$NoInit)\r\n\
 Write-Output \"fake: $Command\"\r\n\
+$callLog = Join-Path $PSScriptRoot 'run\\stack-calls.log'\r\n\
+if (Test-Path -LiteralPath (Split-Path -Parent $callLog)) {{ Add-Content -LiteralPath $callLog -Value $Command }}\r\n\
 if ($Command -eq 'up') {{ Write-Output 'fake: starting services'; exit {up_exit} }}\r\n\
-if ($Command -eq 'down') {{ Write-Output 'fake: stopping services'; exit 0 }}\r\n\
+if ($Command -eq 'down') {{ Write-Output 'fake: stopping services'; exit {down_exit} }}\r\n\
 exit 0\r\n"
     );
     std::fs::write(root.join("stack.ps1"), script).unwrap();
@@ -801,6 +899,80 @@ async fn real_upgrade_that_cannot_start_rolls_back() {
     assert_eq!(report.failed_step, proto::failed_step::UP);
     assert_eq!(std::fs::read(root.join("bin").join("aios-database.exe")).unwrap(), b"old-backend", "文件换回旧版");
 
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn real_upgrade_whose_down_fails_starts_services_again_and_writes_history() {
+    // 真机上见过：`stack down` 把服务停掉了，最后才报错退出（退出码 1）。文件一个没换，但服务不能就这么停着。
+    let root = fake_stack_root_with("e2e-downfail", 0, 1);
+    let key = UpgradeKey::generate().unwrap();
+    upgrade_key::write_key(&root, &key, false).unwrap();
+    let h = start_static(&root).await;
+    let addr = h.local_addr();
+
+    let new_bytes = b"new-backend-binary";
+    let body = manifest_json(&[("bin/aios-database.exe", new_bytes)], Some(("v2", "rc")));
+    let session = open_session(addr).await;
+    assert_eq!(submit_manifest(addr, &session, &key, &body).await.status, 200);
+    put_blob(addr, &session, new_bytes).await;
+
+    let job_body = format!(r#"{{"kind":"upgrade","confirm":true,"args":{{"upgrade":{{"session":"{session}","wait_idle_secs":2}}}}}}"#);
+    let r = post_signed_job(addr, &key, &job_body).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let accepted: proto::JobAccepted = r.json();
+    let done = wait_job_done(addr, accepted.job_id, 40).await;
+
+    assert_eq!(done.job.exit_code, Some(2), "{}", done.job.message);
+    let report = done.job.result.as_ref().and_then(|r| r.upgrade.clone()).expect("要有升级报告");
+    assert_eq!(report.outcome, proto::UpgradeOutcome::Failed, "{}", report.message);
+    assert_eq!(report.failed_step, proto::failed_step::DOWN);
+    assert!(report.message.contains("服务已经恢复运行"), "{}", report.message);
+    assert!(report.downtime_ms.is_some(), "服务回来了，要有停服时长");
+    assert_eq!(std::fs::read(root.join("bin").join("aios-database.exe")).unwrap(), b"old-backend", "文件一个都没换");
+
+    // 停失败以后，代理真的又跑了一次 up
+    let log = std::fs::read_to_string(root.join("run").join("stack-calls.log")).unwrap_or_default();
+    let calls: Vec<&str> = log.lines().map(str::trim).filter(|l| matches!(*l, "up" | "down")).collect();
+    assert_eq!(calls, vec!["down", "up"], "停失败以后要把服务拉回来：{log}");
+
+    // 这次失败在历史里，也是「上一次结果」
+    let hist: proto::UpgradeHistory = get(addr, "/v1/upgrade/history").await.json();
+    assert_eq!(hist.items.len(), 1);
+    assert_eq!(hist.items[0].failed_step, proto::failed_step::DOWN);
+    let inv: proto::UpgradeInventory = get(addr, "/v1/upgrade/inventory").await.json();
+    assert_eq!(inv.last.map(|r| r.failed_step), Some(proto::failed_step::DOWN.to_string()));
+    assert!(!inv.can_rollback, "没换过文件，没有可回的版本");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn history_shows_one_item_for_an_upgrade_that_also_swapped_the_agent() {
+    let root = temp_root("hist-merge");
+    write_installed_pkg(&root);
+    // 老版本留下的样子：换完文件旧代理写一行，新代理接管后又写一行（编号、开始时刻一样，都是成功）
+    let line = |msg: &str| proto::UpgradeReport {
+        id: "0003-u-x".into(),
+        kind: proto::JobKindName::Upgrade,
+        session: "u-x".into(),
+        outcome: proto::UpgradeOutcome::Ok,
+        started_at: "2026-11-17T20:31:00+08:00".into(),
+        message: msg.into(),
+        ..Default::default()
+    };
+    deploy_agent::upgrade_apply::append_history(&root, &line("升级完成：换了 3 个文件，服务停了 35 秒")).unwrap();
+    deploy_agent::upgrade_apply::append_history(&root, &line("升级完成：换了 3 个文件，服务停了 35 秒；代理已升级（0.1.0 → 0.1.1）")).unwrap();
+
+    let h = start(test_config(&root)).await;
+    let addr = h.local_addr();
+    let hist: proto::UpgradeHistory = get(addr, "/v1/upgrade/history").await.json();
+    assert_eq!(hist.items.len(), 1, "同一次升级只出一条：{:?}", hist.items);
+    assert!(hist.items[0].message.ends_with("代理已升级（0.1.0 → 0.1.1）"), "留的是补全的那条：{}", hist.items[0].message);
+    let inv: proto::UpgradeInventory = get(addr, "/v1/upgrade/inventory").await.json();
+    assert_eq!(inv.last.map(|r| r.message), Some(hist.items[0].message.clone()), "「上一次结果」和历史第一条是同一条");
+
+    h.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -1039,6 +1211,27 @@ async fn cancel_upgrade_in_wait_idle_and_mock_upgrade_fail_and_busy() {
     assert_eq!(rep2.outcome, proto::UpgradeOutcome::RolledBack, "{:?}", rep2);
     assert_eq!(rep2.failed_step, proto::failed_step::SWAP);
     assert_eq!(std::fs::read(root.join("bin/aios-database.exe")).unwrap(), b"old-backend-bytes", "swap 失败回滚旧版");
+
+    // mock_upgrade_fail = "down"：服务停掉以后才报错。代理要把服务拉回来，再报失败；文件不动。
+    // 上一次任务没成，那个会话已经记成 failed，这里新开一个（内容库里已经有这份内容，再传一遍也无妨）。
+    std::fs::write(root.join("run/gui/agent.toml"), "mock_upgrade_fail = \"down\"\nmock_upgrade_busy_secs = 0\n").unwrap();
+    let session3 = open_session(addr).await;
+    assert_eq!(submit_manifest(addr, &session3, &key, &body).await.status, 200);
+    let _ = put_blob(addr, &session3, new_bytes).await;
+    let job_body3 = format!(r#"{{"kind":"upgrade","confirm":true,"args":{{"upgrade":{{"session":"{session3}","wait_idle_secs":20}}}}}}"#);
+    let r3 = post_signed_job(addr, &key, &job_body3).await;
+    assert_eq!(r3.status, 202, "{}", r3.body);
+    let jid3 = r3.json::<proto::JobAccepted>().job_id;
+    let done3 = wait_job_done(addr, jid3, 90).await;
+    let rep3 = done3.job.result.as_ref().and_then(|r| r.upgrade.as_ref()).expect("应有报告");
+    assert_eq!(rep3.outcome, proto::UpgradeOutcome::Failed, "{:?}", rep3);
+    assert_eq!(rep3.failed_step, proto::failed_step::DOWN);
+    assert!(rep3.message.contains("服务已经恢复运行"), "{}", rep3.message);
+    let out3: proto::JobOutput = get(addr, &format!("/v1/jobs/{jid3}/output?after=0")).await.json();
+    assert!(out3.lines.iter().any(|l| l.text.contains("服务已经停掉，最后才报错")), "模拟的是停掉以后才报错：{:?}", out3.lines);
+    let st3: proto::StatusSnapshot = get(addr, "/v1/status").await.json();
+    assert!(st3.services.iter().all(|s| matches!(s.state, proto::SvcState::Ok | proto::SvcState::Disabled)), "停掉的服务都拉回来了：{:?}", st3.services);
+    assert_eq!(std::fs::read(root.join("bin/aios-database.exe")).unwrap(), b"old-backend-bytes", "down 失败什么都没换");
 
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);

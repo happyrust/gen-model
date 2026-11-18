@@ -92,6 +92,7 @@ X-Upgrade-Signature: <signature>
 
 - `files=0`（默认）：不返回文件明细列表，仅返回 `digest`（排序后 `路径\0sha256\n` 聚合哈希）供客户端判断是否发生变化。
 - `files=1`：返回 `files[]`，每项包含磁盘实算 `bytes`、`sha256` 和 `state`（`same` / `modified` / `missing` / `unknown`）。
+- `files[].installed_sha256`：已装清单里记的 sha256，只在 `state` 不是 `same` 时返回；`release_json_sha256`：`<根>\release.json` 文件本身的 sha256。两项只有 `/v1/info` 的 `caps` 含 `upgrade.skip_installed` 的代理返回（老代理没有，读出来是空串），客户端据此算要传多少。
 - 关键状态字段：`enabled`（是否开升级）、`key_id`、`accept_channels`、`accept_dirty`、`managed`（是否存在合法 `release.json`）、`agent_exe`（`kind` 为 `headless` 或 `panel`）、`busy`（当前任务、后端队列与锁状态）、`services_running`、`can_rollback`、`last`（最近报告）。
 
 ### 3.2 `POST /v1/upgrade/nonce`
@@ -154,6 +155,12 @@ X-Upgrade-Signature: <signature>
 4. 磁盘可用空间核对：所需双倍空间（待收内容 + 备份）不足时返回 `507 disk_full`。
 5. 若所有 `missing` 均为空（磁盘或内容库已有全部文件），会话状态直接进入 `ready`。
 
+`missing` 只含**这次真要换、服务器上又没有**的内容（代理 `caps` 含 `upgrade.skip_installed`）：
+- 磁盘上已是新内容的文件、本机改过而包没改的文件（`kept_modified`）、与磁盘一致的 `release.json`，其内容这次用不到，不计入 `missing`；清单里的 `agent` 总是计入（自更新要用）。
+- 需要的内容若内容库已有、或磁盘上别的路径正好有同一份（代理在本机复制入库并复算 SHA-256），不计入 `missing`。
+- 审计 `upgrade.manifest` 记录 `files`、`not_needed`（用不到的内容份数）、`staged_from_disk`（本机复制的份数）、`missing_bytes`。
+- 不带该能力的老代理：清单里的内容全部计入 `missing`（仅内容库里已有的除外），客户端对它另有发法（见 6.3）。
+
 应答 `200 OK`（`UpgradeSession`，`GET /v1/upgrade/sessions/<id>` 同结构）：
 
 ```json
@@ -183,7 +190,7 @@ X-Upgrade-Signature: <signature>
 ### 3.5 `PUT /v1/upgrade/sessions/<id>/blobs/<sha256>?offset=<n>`
 
 上传去重内容块（上限 8 MiB）。
-- `sha256` 不在当前会话清单中 → `404 not_in_manifest`；
+- `sha256` 不在当前会话清单中，或者是这次用不到的内容（见 3.4，消息注明「这次用不到，不用传」） → `404 not_in_manifest`；
 - 会话非 `open` / `ready` 状态 → `409 session_state`；
 - `offset` 与服务端 `.part` 已收字节数不相等 → `409 offset_mismatch`（响应体含 `have`，客户端查询 `have` 续传）；
 - 收齐全部字节后校验 SHA-256：不匹配则删除 `.part` 并回 `422 hash_mismatch`；校验通过落入 `blobs/<sha256>`，当会话全部缺失内容收齐时状态自动流转为 `ready`。
@@ -191,6 +198,8 @@ X-Upgrade-Signature: <signature>
 ### 3.6 `GET /v1/upgrade/history?limit=10`
 
 返回按时间倒序排列的升级与回滚历史 `items[]`（结构同 `UpgradeReport`，`limit` 范围 1–100）。
+
+一次升级一条：换完文件接着换代理的那一次，`history.jsonl` 里有先后两行（`id`、`started_at` 相同，`outcome` 都是 `ok`），这里只返回后写的、补全了代理版本的那一条。
 
 ---
 
@@ -218,9 +227,10 @@ X-Upgrade-Signature: <signature>
 - `kind = "upgrade"`：应用会话并执行 `preflight → 关增量 → 等后端空闲 → stack down → 写 journal.jsonl 备份与替换 → stack up -NoInit → 连续两轮健康与库版本校验 → commit → 恢复增量`。
   - 若仅变更 `web/`、`www/` 或根下的 `.md` / `.txt`，`needs_stop = false`，直接替换不停服；
   - 若文件与当前一致，返回 `outcome: "nothing_to_do"`、`exit_code: 0`；
+  - 预检还会核对要换上去的内容是否都在内容库里：不齐（交清单之后磁盘文件又变了）返回 `outcome: "failed"`、`failed_step: "preflight"`，不停服务、不动任何文件，重新升级一次即可；
   - 任意替换、启动、健康检查或存储版本校验失败（未开启 `allow_storage_rebuild`）时自动按 `journal.jsonl` 倒序回滚并拉起原服务，返回 `outcome: "rolled_back"`（若恢复也失败则为 `"failed"`）。
 - `kind = "rollback"`：`args.upgrade.session` 不填，根据最近一次成功升级日志倒序回滚并恢复服务；回滚消费掉该次升级备份，当无备份可回滚时返回 HTTP **`409` `nothing_to_rollback`**。
-- `kind = "upgrade_agent"`：用于将 `headless` 代理 exe 原地平滑自更新（`.new --version` 试跑校验 → 重命名 `.old` 与新程序 → 带 `--takeover <old_pid>` 启动新进程接管端口与单实例互斥量，失败回退旧 exe）。
+- `kind = "upgrade_agent"`：用于将 `headless` 代理 exe 原地平滑自更新（`.new --version` 试跑校验 → 重命名 `.old` 与新程序 → 带 `--takeover <old_pid>` 启动新进程接管端口与单实例互斥量，失败回退旧 exe）。新进程等旧进程让位最多 15 秒；旧进程是放不掉互斥量的早期版本时（它自己就是接管起来的），新进程在端口让出后先接管、旧进程退出后补拿互斥量（设计第 6 节）。
 
 任务收下后返回 `202 JobAccepted`（`job_id`），客户端轮询 `GET /v1/jobs/<id>` 直到终态。`job.result.upgrade`（`UpgradeReport`）字段要点：
 - `outcome`：`ok` / `nothing_to_do`（任务 `exit_code = 0`）、`rolled_back`（`exit_code = 1`）、`failed`（`exit_code = 2`）
@@ -271,7 +281,12 @@ X-Upgrade-Signature: <signature>
 
 ### 6.3 多机客户端编排流转（`deploy-dash/src/data/upgrade.rs`）
 
-1. **预览（`preview`）**：拉取各台 `inventory?files=1`，检查 `enabled`、`managed`、`key_id`、在忙状态、渠道策略及包新旧时间，与来源包对比计算 `upload_bytes`、`needs_stop`、`modified` 与阻塞原因 `blocked`。
+1. **预览（`preview`）**：拉取各台 `inventory?files=1`，检查 `enabled`、`managed`、`key_id`、在忙状态、渠道策略及包新旧时间，与来源包对比计算 `upload_bytes`、`needs_stop`、`modified` 与阻塞原因 `blocked`。同时定下这台**怎么发**（`Preview.send: SendMode`，`send_note()` 给出一句说明）：
+   - `Full`：交整份清单，传代理说缺的；代理带 `upgrade.skip_installed`（`Preview.skips_installed`）时只缺有变化的内容。
+   - `AgentOnly`：文件没有要换的，只是代理 exe 不同——只开含 `agent` 的会话并下 `upgrade_agent`。
+   - `AgentFirst`：老代理、文件与代理都要换——先只发代理把它换成新的，确认新代理带 `upgrade.skip_installed` 后再交整份清单，只传有变化的文件；代理没换成就停（升级包不动），要整包传需带 `--no-agent` 重来。
+   - `Nothing`：老代理、文件与代理都不用换——什么都不发，结果按 `nothing_to_do` 记。
+   - `Preview.full_bytes` 是整份清单按内容去重后的总字节数（老代理照整份清单发时要传这么多）；`upload_bytes` 是估值，只会估多，实际以交清单时代理返回的 `missing_bytes` 为准。
 2. **传输（`transfer`）**：仅对未被阻塞的目标开会话、用 `upgrade.key` 签名交清单（`manifest:<session>`），按去重 `missing` 分块上传（每块自动适配合并 `max_chunk_bytes`，遇 `409` 查询最新 `have` 断点续传）直到 `state == ready`。
 3. **串行应用（`run_round`）**：
    - 按目标顺序逐台下发 `upgrade` 任务（用途 `job` 签名）并轮询任务直至结束；

@@ -240,6 +240,8 @@ pub(crate) fn inventory(sh: &Shared, want_files: bool) -> Response {
                     bytes: actual.as_ref().map(|_| std::fs::metadata(store::safe_join(root, &f.path).unwrap_or_default()).map(|md| md.len()).unwrap_or(0)).unwrap_or(0),
                     sha256: actual.unwrap_or_default(),
                     state,
+                    // 和已装清单一样时不用再给一遍；不一样时面板要靠它分清「包改没改这个文件」
+                    installed_sha256: if state == proto::UpgradeFileState::Same { String::new() } else { f.sha256.clone() },
                 });
             }
         }
@@ -276,10 +278,12 @@ pub(crate) fn inventory(sh: &Shared, want_files: bool) -> Response {
             services_running,
             can_rollback,
             last,
+            release_json_sha256: store::release_json_sha256(root).unwrap_or_default(),
         },
     )
 }
 
+/// 最近一条历史。只看最后一行就够：同一次升级写了两行的，留的也是后写的那行（见 `upgrade_apply::read_history`）。
 fn read_last_history(root: &Path) -> Option<proto::UpgradeReport> {
     let path = store::upgrade_dir(root).join("history.jsonl");
     let text = std::fs::read_to_string(path).ok()?;
@@ -335,6 +339,7 @@ pub(crate) fn open_session(sh: &Shared, req: &Request) -> Response {
         problems: Vec::new(),
         created_at: now_iso(),
         updated_at: now_iso(),
+        not_needed: Default::default(),
     };
     let s_lock = sh.upgrade.lock_session(&id);
     let _g = s_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -492,9 +497,23 @@ pub(crate) fn put_manifest(sh: &Shared, req: &Request, headers: Option<&SignHead
         &[],
     );
     let needs_stop = store::needs_stop(&decision);
+    // 只要「这次真要换、服务器上又没有」的内容（设计 4.4）：
+    // - 盘上已经是这份内容的文件、本机改过而包没改的文件，这次不动，内容不用收；
+    // - 要的内容盘上别的路径正好有，就在本机复制进内容库；
+    // - 剩下的才算缺（以前传过、还留在内容库里的也不算缺）。
+    let release_json_on_disk = store::release_json_sha256(root);
+    let mut stageable = store::swap_blobs(&manifest, &decision, release_json_on_disk.as_deref());
+    if let Some(a) = &manifest.agent {
+        // 代理 exe 也一样：盘上（包里带的那份）正好是它，就不用传
+        stageable.insert(a.sha256.clone(), a.bytes);
+    }
+    let staged = store::stage_from_disk(root, &stageable, &disk);
+    let not_needed = store::unneeded_blobs(&manifest, &decision, release_json_on_disk.as_deref());
     let (_, missing_bytes) = {
         let mut probe = state.clone();
         probe.manifest = Some(manifest.clone());
+        probe.not_needed = not_needed.clone();
+        probe.have = blob_have(root, &probe);
         probe.missing()
     };
     let disk_free = store::disk_free_bytes(root);
@@ -521,6 +540,7 @@ pub(crate) fn put_manifest(sh: &Shared, req: &Request, headers: Option<&SignHead
     };
     state.manifest = Some(manifest.clone());
     state.plan = Some(plan);
+    state.not_needed = not_needed;
     state.have = blob_have(root, &state);
     state.updated_at = now_iso();
     state.refresh_ready();
@@ -535,7 +555,18 @@ pub(crate) fn put_manifest(sh: &Shared, req: &Request, headers: Option<&SignHead
             let _ = std::fs::rename(&tmp, sdir.join("manifest.json"));
         }
     }
-    sh.audit_upgrade(req, "upgrade.manifest", serde_json::json!({ "session": id, "files": manifest.files.len() }), "accepted");
+    sh.audit_upgrade(
+        req,
+        "upgrade.manifest",
+        serde_json::json!({
+            "session": id,
+            "files": manifest.files.len(),
+            "not_needed": state.not_needed.len(),
+            "staged_from_disk": staged.len(),
+            "missing_bytes": missing_bytes,
+        }),
+        "accepted",
+    );
     json_ok(200, &session_view(sh, &state))
 }
 
@@ -604,7 +635,12 @@ pub(crate) fn put_blob(sh: &Shared, req: &Request, id: &str, sha: &str, offset: 
     }
     let wanted = state.wanted();
     let Some(&want) = wanted.get(sha) else {
-        return err_upgrade(404, proto::upgrade_error_code::NOT_IN_MANIFEST, format!("这份内容不在会话的清单里：{sha}"));
+        let why = if state.not_needed.contains(sha) {
+            format!("这份内容这次用不到（盘上已经有），不用传：{sha}")
+        } else {
+            format!("这份内容不在会话的清单里：{sha}")
+        };
+        return err_upgrade(404, proto::upgrade_error_code::NOT_IN_MANIFEST, why);
     };
     // 已经收齐过的内容：直接算完
     if store::blob_len(root, sha) == Some(want) {
@@ -676,9 +712,8 @@ pub(crate) fn put_blob(sh: &Shared, req: &Request, id: &str, sha: &str, offset: 
 
 /// `GET /v1/upgrade/history?limit=10`
 pub(crate) fn history(sh: &Shared, limit: usize) -> Response {
-    let path = store::upgrade_dir(&sh.cfg.root).join("history.jsonl");
-    let text = std::fs::read_to_string(path).unwrap_or_default();
-    let mut items: Vec<proto::UpgradeReport> = text.lines().filter_map(|l| serde_json::from_str(l.trim()).ok()).collect();
+    // 同一次升级写了两行的（换完文件接着换代理），`read_history` 已经合成一条
+    let mut items = crate::upgrade_apply::read_history(&sh.cfg.root);
     items.reverse(); // 新的在前
     items.truncate(limit.clamp(1, 100));
     json_ok(200, &proto::UpgradeHistory { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), items })
@@ -864,15 +899,18 @@ impl crate::upgrade_run::Env for SharedEnv {
         if self.sh.mock && !crate::stack_cli::script_of(&self.sh.cfg.root).is_file() {
             let cmd = args.first().copied().unwrap_or("");
             if cmd == "down" {
-                if self.mock_fail.as_deref() == Some("down") {
-                    let msg = "mock_upgrade_fail = down：模拟停服务失败".to_string();
-                    on_line(&msg);
-                    return Ok(crate::stack_cli::StackRun { code: 4, lines: vec![msg] });
-                }
+                // `mock_upgrade_fail = "down"` 学真机上见过的样子：服务停掉了，`stack down` 最后才报错退出。
+                // 这样「停失败以后把服务拉回来」那条路在 mock 下也走得到。
+                let fail = self.mock_fail.as_deref() == Some("down");
                 self.sh.backend_send(crate::backend::BackendCommand::Down { force: false });
                 let deadline = Instant::now() + Duration::from_secs(30);
                 while Instant::now() < deadline {
                     if self.sh.stack().is_some_and(|s| s.services.iter().all(|sv| sv.pid == 0 && sv.state != proto::SvcState::Ok)) {
+                        if fail {
+                            let msg = "mock_upgrade_fail = down：模拟停服务失败（服务已经停掉，最后才报错）".to_string();
+                            on_line(&msg);
+                            return Ok(crate::stack_cli::StackRun { code: 4, lines: vec![msg] });
+                        }
                         on_line("mock stack down: done");
                         return Ok(crate::stack_cli::StackRun { code: 0, lines: vec!["mock stack down: done".into()] });
                     }
@@ -1702,13 +1740,20 @@ mod tests {
     #[test]
     fn handover_report_keeps_the_id_of_the_file_upgrade_it_belongs_to() {
         // 同一次任务先换了文件（applied\0001-u-ho1），再交接代理：报告编号要和那个目录对得上，不能再取下一个号。
-        let files = proto::UpgradeReport { id: "0001-u-ho1".into(), message: "换了 3 个文件".into(), ..Default::default() };
-        let (dir, _id, exe, _old) = handover_scene("seq", b"new-agent", Some(files));
+        let files = proto::UpgradeReport { id: "0001-u-ho1".into(), started_at: "2026-11-17T12:00:00+08:00".into(), message: "换了 3 个文件".into(), ..Default::default() };
+        let (dir, _id, exe, _old) = handover_scene("seq", b"new-agent", Some(files.clone()));
         std::fs::create_dir_all(store::upgrade_dir(&dir).join("applied").join("0001-u-ho1")).unwrap();
+        // 文件换完时，旧代理已经把那份报告写进历史了
+        crate::upgrade_apply::append_history(&dir, &files).unwrap();
         let (mut table2, _) = crate::jobs::JobTable::load(dir.join("run/gui/jobs"));
         let done = complete_handover_with(&dir, &mut table2, Some(exe)).unwrap();
         assert_eq!(done.report.id, "0001-u-ho1");
         assert!(done.message.starts_with("换了 3 个文件"), "{}", done.message);
+        // 历史里这次升级只出一条：新代理接管后补全的那行，顶掉旧代理写的那行
+        let hist = crate::upgrade_apply::read_history(&dir);
+        assert_eq!(hist.len(), 1, "{hist:?}");
+        assert_eq!(hist[0].message, done.message);
+        assert_eq!(read_last_history(&dir).map(|r| r.message), Some(done.message.clone()));
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]

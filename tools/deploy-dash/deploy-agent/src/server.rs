@@ -538,6 +538,38 @@ impl AgentHandle {
             let _ = t.await;
         }
     }
+
+    /// 接管时旧代理放不掉单实例互斥量（`takeover::TakeoverGuard::Later`），这边已经先起来了：
+    /// 等旧进程退出、互斥量空出来，就补拿回来交给服务端保管（下次交接照常放得掉）。
+    pub(crate) fn take_instance_guard_later(&self) {
+        let shared = self.shared.clone();
+        std::thread::spawn(move || {
+            let name = sys::instance_mutex_name(&shared.cfg.root);
+            let started = std::time::Instant::now();
+            loop {
+                if lock(&shared.instance_guard).is_some() {
+                    return;
+                }
+                if let Ok(Some(g)) = sys::acquire_single_instance(&name) {
+                    let mut slot = lock(&shared.instance_guard);
+                    if slot.is_none() {
+                        *slot = Some(g);
+                    }
+                    drop(slot);
+                    shared.agent_log(LogLevel::Info, format!("旧代理已退出，单实例互斥量补拿到了（等了 {:.1} 秒）", started.elapsed().as_secs_f32()));
+                    return;
+                }
+                // 旧进程正常一两秒就退出；老不退的（卡死了）慢慢看，反正它占着互斥量，别的代理也起不来
+                std::thread::sleep(if started.elapsed() < Duration::from_secs(60) { Duration::from_millis(200) } else { Duration::from_secs(5) });
+            }
+        });
+    }
+
+    /// 单实例互斥量现在是否在服务端手里（单测用）。
+    #[cfg(test)]
+    pub(crate) fn holds_instance_guard(&self) -> bool {
+        lock(&self.shared.instance_guard).is_some()
+    }
 }
 
 /// 起代理：令牌、监听、任务表读回、交接单恢复、崩溃恢复 `recover()`、后端、事件泵。返回后就已经在接连接了。
@@ -1231,6 +1263,8 @@ fn h_info(sh: &Shared) -> Response {
         "refresh",
         // 自动升级（设计 4.1）：有这一项 = 代理有 /v1/upgrade/* 的端点；开没开看 inventory 的 enabled。
         proto::CAP_UPGRADE,
+        // 交清单时只要「这次真要换、盘上又没有」的内容（设计 4.4）。面板看到它才敢直接交整份清单。
+        proto::CAP_UPGRADE_SKIP_INSTALLED,
     ]
     .iter()
     .map(|s| s.to_string())
