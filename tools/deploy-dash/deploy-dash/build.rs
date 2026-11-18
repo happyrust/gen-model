@@ -16,9 +16,12 @@ fn main() {
     let mut rc = String::from("#pragma code_page(65001)\n");
     // GPUI 的窗口类按资源 ID 1 加载图标（LoadImageW(module, 1, IMAGE_ICON)），资源管理器也取第一个图标
     rc += &format!("1 ICON \"{}\"\n", ico.display().to_string().replace('\\', "/"));
-    rc += r#"1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+    // 版本信息跟 Cargo.toml 的版本号走：资源管理器「详细信息」和出包脚本读的都是这里
+    let ver = std::env::var("CARGO_PKG_VERSION").unwrap();
+    let quad = ["MAJOR", "MINOR", "PATCH"].map(|k| std::env::var(format!("CARGO_PKG_VERSION_{k}")).unwrap()).join(",") + ",0";
+    rc += &r#"1 VERSIONINFO
+FILEVERSION @QUAD@
+PRODUCTVERSION @QUAD@
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -28,9 +31,9 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "AIOS"
             VALUE "FileDescription", "AIOS 部署面板（GPUI 原型）"
-            VALUE "FileVersion", "0.1.0"
+            VALUE "FileVersion", "@VER@"
             VALUE "ProductName", "AIOS 部署面板"
-            VALUE "ProductVersion", "0.1.0"
+            VALUE "ProductVersion", "@VER@"
             VALUE "OriginalFilename", "deploy-dash.exe"
         END
     END
@@ -39,7 +42,9 @@ BEGIN
         VALUE "Translation", 0x804, 1200
     END
 END
-"#;
+"#
+    .replace("@QUAD@", &quad)
+    .replace("@VER@", &ver);
     let rc_path = out.join("app.rc");
     std::fs::write(&rc_path, rc).unwrap();
     embed_resource::compile(&rc_path, embed_resource::NONE)

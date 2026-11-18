@@ -172,7 +172,7 @@ netsh advfirewall firewall show rule name="AIOS 部署代理" verbose
 
 ```powershell
 Invoke-RestMethod http://192.0.2.10:8600/v1/ping
-# 预期：{ "agent": "deploy-dash-agent", "agent_version": "0.1.0", "schema": 1 }
+# 预期：{ "agent": "deploy-dash-agent", "agent_version": "0.1.1", "schema": 1 }
 
 Invoke-RestMethod http://192.0.2.10:8600/v1/info -Headers @{ Authorization = 'Bearer <令牌>' }
 ```
