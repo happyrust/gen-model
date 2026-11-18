@@ -14,11 +14,14 @@ function startLoops() {
   }
   loadAgentInfo();
   loadServiceVersions(true);
+  loadPeerServerVersions(true);
 }
 
 // 列表与浮层里的按钮统一用事件委托：消除内联字符串拼接与重画丢监听
 function bindUi() {
   byId('fleet-rows').addEventListener('click', e => {
+    const share = e.target.closest('[data-share]');
+    if (share) { openShareSitesModal(share.dataset.share); return; }
     const edit = e.target.closest('[data-edit]');
     if (edit) { openEditServerModal(edit.dataset.edit); return; }
     const del = e.target.closest('[data-del]');
@@ -27,9 +30,37 @@ function bindUi() {
     if (main && (main.dataset.base || '') !== (activeBase || '')) switchTargetServer(main.dataset.base || '');
   });
 
+  byId('share-site-list').addEventListener('change', e => {
+    const cb = e.target.closest('[data-share-key]');
+    if (!cb) return;
+    if (cb.checked) shareModalSelected.add(cb.dataset.shareKey);
+    else shareModalSelected.delete(cb.dataset.shareKey);
+    refreshShareOutput();
+  });
+
+  byId('share-lan-chips').addEventListener('click', e => {
+    const chip = e.target.closest('[data-lan-host]');
+    if (!chip) return;
+    byId('share-self-host').value = chip.dataset.lanHost;
+    refreshShareOutput();
+  });
+
+  byId('site-import-preview').addEventListener('change', e => {
+    const cb = e.target.closest('[data-imp-idx]');
+    if (!cb) return;
+    const idx = Number(cb.dataset.impIdx);
+    if (cb.checked) importSelectedIdx.add(idx);
+    else importSelectedIdx.delete(idx);
+    syncImportConfirmButton();
+  });
+
   byId('services-tbody').addEventListener('click', e => {
     const up = e.target.closest('[data-up]');
-    if (up) { openUpgradeModal(up.dataset.up); return; }
+    if (up) {
+      if (up.getAttribute('aria-disabled') === 'true') return;
+      openUpgradeModal(up.dataset.up);
+      return;
+    }
     const act = e.target.closest('[data-act]');
     if (act) {
       const svc = act.dataset.svc, what = act.dataset.act;
@@ -110,6 +141,15 @@ function bindUi() {
       if (!needsToken) refreshNow();
     }
   });
+  window.addEventListener('hashchange', () => {
+    const newTok = consumeUrlHashToken();
+    if (newTok && !activeBase) {
+      token = newTok;
+      needsToken = false;
+      refreshNow();
+    }
+    checkPendingHashImport();
+  });
 }
 
 applySidebarState(localStorage.getItem(SIDEBAR_KEY) === '1');
@@ -121,3 +161,4 @@ renderAll();
 renderLogs(false);
 probeAllSites();
 startLoops();
+checkPendingHashImport();

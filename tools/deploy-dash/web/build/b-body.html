@@ -14,6 +14,7 @@
   <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
   <symbol id="i-folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></symbol>
   <symbol id="i-upload" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/></symbol>
+  <symbol id="i-upgrade" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m16 12-4-4-4 4M12 16V8"/></symbol>
   <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.4" fill="currentColor" stroke="none"/></symbol>
   <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></symbol>
   <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
@@ -25,6 +26,9 @@
   <symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16M15 10l-2 2 2 2"/></symbol>
   <symbol id="i-file" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7ZM14 2v4a2 2 0 0 0 2 2h4M16 13H8M16 17H8M10 9H8"/></symbol>
   <symbol id="i-edit" viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></symbol>
+  <symbol id="i-share" viewBox="0 0 24 24"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.59 13.51 6.83 3.98M15.41 6.51l-6.82 3.98"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></symbol>
   <symbol id="i-gear" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2Z"/><circle cx="12" cy="12" r="3"/></symbol>
 </svg>
 
@@ -53,11 +57,14 @@
 <aside id="fleet-sidebar" class="sidebar" aria-label="站点列表">
   <div class="sidebar-head">
     <span class="sidebar-title">站点</span>
-    <button class="icon-btn sm" id="btn-sidebar-toggle" onclick="toggleSidebar()" aria-label="收起或展开站点列表" data-tip="收起或展开（Ctrl+B）"><svg class="ico" aria-hidden="true"><use href="#i-sidebar"/></svg></button>
+    <div class="sidebar-head-acts">
+      <button class="icon-btn sm" id="btn-sidebar-share" onclick="openShareSitesModal()" aria-label="分享站点配置" data-tip="生成站点分享链接"><svg class="ico" aria-hidden="true"><use href="#i-share"/></svg></button>
+      <button class="icon-btn sm" id="btn-sidebar-toggle" onclick="toggleSidebar()" aria-label="收起或展开站点列表" data-tip="收起或展开（Ctrl+B）"><svg class="ico" aria-hidden="true"><use href="#i-sidebar"/></svg></button>
+    </div>
   </div>
   <div class="sidebar-rows" id="fleet-rows"></div>
   <div class="sidebar-foot">
-    <button class="sidebar-add-btn" onclick="openSiteModal()" aria-label="添加或创建站点"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg><span class="lbl">添加站点…</span></button>
+    <button class="sidebar-add-btn" onclick="openImportSitesModal()" aria-label="连接或导入站点" data-tip="粘贴分享链接快速导入站点，或手动填 IP 连接"><svg class="ico" aria-hidden="true"><use href="#i-link"/></svg><span class="lbl">连接 / 导入站点…</span></button>
   </div>
 </aside>
 <main class="main-col" id="main-col">
@@ -148,10 +155,11 @@
           <span id="pkg-cmp-summary" class="card-note"></span>
         </div>
         <div class="card-tools">
+          <div class="select-wrap cmp-srv-wrap"><select id="cmp-server-select" onchange="onCompareServerChange(this.value)" aria-label="对比其他服务器版本"></select></div>
           <input type="file" id="pkg-compare-dir" class="hidden" webkitdirectory multiple onchange="handleComparePackageDir(this.files)">
           <button class="btn-sm ghost" onclick="document.getElementById('pkg-compare-dir').click()" data-tip="选一个本地发布包目录，和服务器上装的版本逐个对比"><svg class="ico sm" aria-hidden="true"><use href="#i-folder"/></svg>对比本地包…</button>
           <button class="btn-sm ghost" onclick="openUpgradeModal('backend')"><svg class="ico sm" aria-hidden="true"><use href="#i-upload"/></svg>版本推送…</button>
-          <button class="btn-sm ghost icon-only" onclick="loadServiceVersions(false)" aria-label="刷新版本信息" data-tip="刷新版本信息"><svg class="ico sm" aria-hidden="true"><use href="#i-restart"/></svg></button>
+          <button class="btn-sm ghost icon-only" onclick="refreshVersionsAndPeer()" aria-label="刷新版本信息" data-tip="刷新当前与对比服务器的版本信息"><svg class="ico sm" aria-hidden="true"><use href="#i-restart"/></svg></button>
         </div>
       </div>
       <div class="table-scroll">
@@ -492,6 +500,17 @@
       </div>
     </div>
     <div class="modal-body">
+      <div class="up-srv-bar" id="up-srv-bar">
+        <div class="up-srv-item">
+          <label for="up-target-srv-select">目标服务器（待升级）</label>
+          <div class="select-wrap cmp-srv-wrap"><select id="up-target-srv-select" onchange="onModalTargetServerChange(this.value)" aria-label="当前要升级的目标服务器"></select></div>
+        </div>
+        <div class="up-srv-item" id="up-peer-wrap">
+          <label for="up-peer-select">对比参考</label>
+          <div class="select-wrap cmp-srv-wrap"><select id="up-peer-select" onchange="onCompareServerChange(this.value)" aria-label="对比其他服务器版本"></select></div>
+        </div>
+      </div>
+
       <div id="up-diff-banner" class="cmp-diff-banner" role="status">正在读取服务器上的版本…</div>
 
       <div id="up-key-row" class="up-key-box">
@@ -504,7 +523,7 @@
 
       <div class="cmp-grid">
         <div class="cmp-card">
-          <h4><span>服务器上现在的版本</span><span id="up-cur-tag" class="tag-pill">—</span></h4>
+          <h4><span id="up-cur-title">服务器上现在的版本</span><span id="up-cur-tag" class="tag-pill">—</span></h4>
           <div class="cmp-kv">
             <span class="k">版本号</span><span class="v" id="up-cur-ver">--</span>
             <span class="k">构建 / Commit</span><span class="v" id="up-cur-build">--</span>
@@ -515,7 +534,7 @@
           </div>
         </div>
         <div class="cmp-card">
-          <h4><span>要推送的新版本</span><span id="up-new-tag" class="tag-pill">未选择</span></h4>
+          <h4><span id="up-new-title">要推送的新版本</span><span id="up-new-tag" class="tag-pill">未选择</span></h4>
           <div class="cmp-kv">
             <span class="k">版本号</span><span class="v" id="up-new-ver">--</span>
             <span class="k">构建 / Commit</span><span class="v" id="up-new-build">--</span>
@@ -528,7 +547,7 @@
       </div>
 
       <div class="up-source">
-        <div class="up-source-title" id="up-source-title">新版本从哪来：从本机选文件上传，或填服务器上的路径</div>
+        <div class="up-source-title" id="up-source-title">新版本从哪来：从本机选文件上传、填服务器路径，或选择另一台服务器对比版本</div>
         <div class="up-row">
           <input type="file" id="up-file-single" class="hidden" accept=".exe,.zip" onchange="onPickSingleUpgradeFile(this.files)">
           <input type="file" id="up-file-dir" class="hidden" webkitdirectory multiple onchange="onPickFrontendDir(this.files)">
@@ -582,11 +601,15 @@
   <div class="modal">
     <div class="modal-head">
       <h2 id="server-modal-title">连到另一台服务器</h2>
-      <button class="icon-btn" onclick="closeServerModal()" aria-label="关闭"><svg class="ico" aria-hidden="true"><use href="#i-x"/></svg></button>
+      <div class="modal-head-tools">
+        <button type="button" class="btn-sm" id="btn-server-to-import" onclick="switchManualToImportModal()"><svg class="ico sm" aria-hidden="true"><use href="#i-link"/></svg>粘贴分享链接导入…</button>
+        <button class="icon-btn" onclick="closeServerModal()" aria-label="关闭"><svg class="ico" aria-hidden="true"><use href="#i-x"/></svg></button>
+      </div>
     </div>
     <div class="modal-body">
       <div class="form-grid">
         <label for="server-host">地址</label><input type="text" id="server-host" placeholder="如 192.168.1.20 或 192.168.1.20:8600" onkeydown="if(event.key==='Enter')submitServerModal()">
+        <label for="server-name">备注名称（可选）</label><input type="text" id="server-name" placeholder="如 二号车间生产服（留空自动取远端站点名）" maxlength="64" onkeydown="if(event.key==='Enter')submitServerModal()">
         <label for="server-token">访问令牌</label><input type="password" id="server-token" placeholder="仅查看且对方开了 --no-auth 可留空；写操作仍需令牌且禁用 CORS" autocomplete="off" onkeydown="if(event.key==='Enter')submitServerModal()">
         <div id="server-err" class="field-msg err" role="alert"></div>
         <div id="server-test-msg" class="field-msg" role="status"></div>
@@ -599,6 +622,80 @@
       </div>
       <button type="button" onclick="closeServerModal()">取消</button>
       <button type="button" id="btn-server-submit" class="primary" onclick="submitServerModal()">连接</button>
+    </div>
+  </div>
+</div>
+
+<!-- 分享服务器站点配置 -->
+<div id="site-share-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="site-share-title" data-close="closeShareSitesModal">
+  <div class="modal modal-lg">
+    <div class="modal-head">
+      <h2 id="site-share-title">分享服务器站点配置</h2>
+      <button class="icon-btn" onclick="closeShareSitesModal()" aria-label="关闭"><svg class="ico" aria-hidden="true"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="modal-body">
+      <div class="share-sel-bar">
+        <span>勾选要同步给客户机面板的服务器站点</span>
+        <div>
+          <button type="button" class="link-btn" onclick="toggleAllShareSites(true)">全选</button>
+          <button type="button" class="link-btn" onclick="toggleAllShareSites(false)">清空</button>
+        </div>
+      </div>
+      <div id="share-site-list" class="share-list" role="group" aria-label="可分享站点列表"></div>
+
+      <div id="share-loopback-box" class="share-loopback-box hidden">
+        <label for="share-self-host">当前面板正通过本机回环地址打开，请确认客户机访问本机的局域网地址</label>
+        <input type="text" id="share-self-host" placeholder="如 192.168.1.20:8600" oninput="onShareSelfHostInput()">
+        <div id="share-lan-chips" class="share-lan-chips"></div>
+        <div id="share-listen-warn" class="field-msg warn hidden"></div>
+      </div>
+
+      <label class="check"><input type="checkbox" id="share-with-token" checked onchange="refreshShareOutput()"><span>包含访问令牌（方便客户机导入后免输密码直接管理）</span></label>
+      <div id="share-sec-note" class="cfg-alert"><svg class="ico sm" aria-hidden="true"><use href="#i-alert"/></svg><span>链接内含服务器管理权限访问令牌，请仅通过可信渠道发给团队成员；取消勾选则仅分享地址与名称（64 位升级签名密钥永不导出）。</span></div>
+
+      <div class="form-grid">
+        <label for="share-client-origin">客户机面板入口</label>
+        <input type="text" id="share-client-origin" value="http://127.0.0.1:8600" placeholder="默认 http://127.0.0.1:8600" oninput="refreshShareOutput()">
+        <label for="share-link-out">生成结果预览</label>
+        <div class="share-out-row">
+          <input type="text" id="share-link-out" class="share-out-input" readonly onclick="this.select()" aria-label="分享链接预览">
+        </div>
+      </div>
+      <div id="share-msg" class="field-msg" role="status"></div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" onclick="closeShareSitesModal()">关闭</button>
+      <button type="button" id="btn-copy-share-code" onclick="copyShareOutput('code')"><svg class="ico sm" aria-hidden="true"><use href="#i-copy"/></svg>复制通用口令</button>
+      <button type="button" id="btn-copy-share-link" class="primary" onclick="copyShareOutput('link')"><svg class="ico sm" aria-hidden="true"><use href="#i-copy"/></svg>复制客户机导入链接</button>
+    </div>
+  </div>
+</div>
+
+<!-- 连接 / 快速导入站点配置 -->
+<div id="site-import-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="site-import-title" data-close="closeImportSitesModal">
+  <div class="modal modal-lg">
+    <div class="modal-head">
+      <h2 id="site-import-title">快速同步 / 导入服务器站点</h2>
+      <div class="modal-head-tools">
+        <button type="button" class="btn-sm" onclick="switchImportToManualAdd()"><svg class="ico sm" aria-hidden="true"><use href="#i-plus"/></svg>手动填单台 IP…</button>
+        <button class="icon-btn" onclick="closeImportSitesModal()" aria-label="关闭"><svg class="ico" aria-hidden="true"><use href="#i-x"/></svg></button>
+      </div>
+    </div>
+    <div class="modal-body">
+      <div class="share-top-bar">
+        <span class="modal-desc">粘贴同事发来的分享链接、口令或带令牌地址，自动解析并检测连通性后一键加入左侧站点列表。</span>
+      </div>
+      <textarea id="site-import-input" class="share-textarea" rows="3" aria-label="分享链接或站点配置输入" placeholder="支持粘贴：&#10;1) 面板分享链接 http://127.0.0.1:8600/#import=… 或口令 aios-site://…&#10;2) 单台服务器链接 http://192.168.1.20:8600/#token=… 或每行一条 IP:端口" oninput="onImportInputChanged()"></textarea>
+      <div id="site-import-msg" class="field-msg" role="status"></div>
+      <div id="site-import-preview" class="share-list hidden" role="group" aria-label="待导入站点预览"></div>
+    </div>
+    <div class="modal-foot">
+      <div class="grow">
+        <label class="check"><input type="checkbox" id="site-import-switch" checked><span>导入后立即切换到目标站点</span></label>
+      </div>
+      <button type="button" id="btn-import-reprobe" class="hidden" onclick="probeImportCandidates()">重测连通</button>
+      <button type="button" onclick="closeImportSitesModal()">取消</button>
+      <button type="button" id="btn-site-import-confirm" class="primary" onclick="confirmImportSites()" disabled>导入选中站点</button>
     </div>
   </div>
 </div>

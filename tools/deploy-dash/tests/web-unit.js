@@ -482,6 +482,284 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     vm.runInContext(grab(read('g-upgrade-open.js'), 'renderReleaseHistoryHtml'), ctx);
     const histHtml = ctx.renderReleaseHistoryHtml([{ outcome: 'ok', started_at: '2026-11-18 08:00:00', from: { version: 'v1' }, to: { version: 'v2' }, message: '换了 3 个文件' }]);
     eq('renderReleaseHistoryHtml 展示版本变迁与结果', /成功/.test(histHtml) && /v1 → v2/.test(histHtml) && /换了 3 个文件/.test(histHtml), true);
+
+    // ── Spec 039：服务表「版本」列规范化去重、行内升级图标与状态联动 ──
+    const headCss = read('a-head.html');
+    const c2Src = read('c2-status.js');
+    const initSrc = read('i-init.js');
+    eq('b-body.html 提供 #i-upgrade 升级图标符号', /<symbol id="i-upgrade"/.test(body), true);
+    eq('a-head.html 定义 .ver-up-btn 与单行省略 .ver-sub', /\.icon-btn\.sm\.ver-up-btn\{/.test(headCss) && /\.ver-sub\{[^}]*white-space:nowrap;overflow:hidden;text-overflow:ellipsis/.test(headCss), true);
+
+    Object.assign(ctx, {
+      esc: s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+      icon: (n, sz) => `<i:${n}${sz ? ':' + sz : ''}>`,
+      hasProc: s => s.pid > 0 || s.state === 'ok' || s.state === 'waiting'
+    });
+    for (const fn of ['splitCleanServiceVersion', 'compactServiceBuildTag', 'normalizeServiceVersionCell', 'describeCandidateComparison', 'renderServiceVersionCell']) {
+      vm.runInContext(grab(c2Src, fn), ctx);
+    }
+
+    // 四类真实线上返回：主副行零重复、主版本干净提纯
+    const dbVm = ctx.normalizeServiceVersionCell(
+      { name: 'database', title: '数据库', pid: 73424, state: 'ok', version: 'surrealdb-2.1.4+20250317.45013fc9' },
+      { installed: { exists: true, version: '2.1.4', build_id: null, short_sha: 'b3ed7518', bytes: Math.round(43.9 * 1048576) } }
+    );
+    eq('database 版本提纯：主版本 2.1.4 + 构建号归副行', dbVm.main + ' | ' + dbVm.sub, '2.1.4 | 20250317.45013fc9 · #b3ed7518 · 43.9 MB');
+    eq('database 悬停提示保留完整原始版本串', /surrealdb-2.1.4\+20250317\.45013fc9/.test(dbVm.tip), true);
+
+    const beVm = ctx.normalizeServiceVersionCell(
+      { name: 'backend', title: '后端', pid: 70336, state: 'ok', version: '0.1.46' },
+      { installed: { exists: true, version: '0.1.46', build_id: '0.1.46+gd2806fde20d5.1794904792.dirty', short_sha: '8ae74f53', bytes: Math.round(229.1 * 1048576) } }
+    );
+    eq('backend 版本去重：不重复 0.1.46+ 且收敛超长构建串', beVm.main + ' | ' + beVm.sub, '0.1.46 | gd2806fd·dirty · #8ae74f53 · 229.1 MB');
+    eq('backend 悬停提示保留完整 build_id', /0\.1\.46\+gd2806fde20d5\.1794904792\.dirty/.test(beVm.tip), true);
+
+    const rsVm = ctx.normalizeServiceVersionCell(
+      { name: 'rs_server', title: 'rs-server', pid: 43332, state: 'ok', version: 'rs-server 7a07673-dirty' },
+      { installed: { exists: true, version: 'rs-server 7a07673-dirty', build_id: 'rs-server 7a07673-dirty', short_sha: '8764d775', bytes: Math.round(41.2 * 1048576) } }
+    );
+    eq('rs_server 版本去重：主副行不再重复 7a07673-dirty', rsVm.main + ' | ' + rsVm.sub, '7a07673-dirty | #8764d775 · 41.2 MB');
+
+    const feVm = ctx.normalizeServiceVersionCell(
+      { name: 'frontend', title: '前端', pid: 32604, state: 'ok', version: 'plant3d-web 0.2.11（nginx）' },
+      { installed: { exists: true, version: '0.2.11', build_id: '0.2.11 (be2b5b92)', short_sha: '6e9c6994', bytes: 40 * 1048576 } }
+    );
+    eq('frontend 版本提纯：剥离中文/英文括号（nginx）且不重复 0.2.11', feVm.main + ' | ' + feVm.sub, '0.2.11 | be2b5b92 · #6e9c6994 · 40.0 MB');
+
+    // 常态、对比新版本、版本一致、较旧候选包、可回滚、换包待重启、未安装、离线禁用态渲染
+    const normalCell = ctx.renderServiceVersionCell(
+      { name: 'rs_server', title: 'rs-server', pid: 43332, state: 'ok', version: 'rs-server 7a07673-dirty' },
+      { installed: { exists: true, version: 'rs-server 7a07673-dirty', build_id: 'rs-server 7a07673-dirty', short_sha: '8764d775', bytes: 42 * 1048576 }, backup: { exists: false } },
+      null, null, { down: false, cs: 'ok' }
+    );
+    eq('常态（已安装且无差异）不展示升级图标，保持干净版本号', !/ver-up-btn|<i:upgrade/.test(normalCell) && /7a07673-dirty/.test(normalCell), true);
+
+    const upCell = ctx.renderServiceVersionCell(
+      { name: 'backend', title: '后端', pid: 70336, state: 'ok', version: '0.1.46' },
+      { installed: { exists: true, version: '0.1.46', short_sha: '8ae74f53', bytes: 200 * 1048576 }, backup: { exists: true } },
+      { diff: { status: 'update_available', label: '可升级 → 0.1.47', summary: '检测到新版本 0.1.47' } },
+      null, { down: false, cs: 'ok' }
+    );
+    eq('可升级差异态渲染带升级图标的胶囊且不重复并排两个升级按钮', /class="ver-badge upgrade" data-up="backend"[^>]*><i:upgrade:sm><span>本地包：可升级 → 0\.1\.47<\/span><\/button>/.test(upCell) && !/ver-up-btn/.test(upCell), true);
+
+    const sameCell = ctx.renderServiceVersionCell(
+      { name: 'backend', title: '后端', pid: 70336, state: 'ok', version: '0.1.46' },
+      { installed: { exists: true, version: '0.1.46', short_sha: '8ae74f53', bytes: 200 * 1048576 }, backup: { exists: false } },
+      { diff: { status: 'up_to_date', label: '版本一致', summary: 'SHA-256 完全一致' } },
+      null, { down: false, cs: 'ok' }
+    );
+    eq('版本一致态仅渲染安静「一致」胶囊，不展示升级图标', /ver-badge same[^>]*>一致<\/button>/.test(sameCell) && !/ver-up-btn|<i:upgrade/.test(sameCell), true);
+
+    const olderCandCell = ctx.renderServiceVersionCell(
+      { name: 'backend', title: '后端', pid: 70336, state: 'ok', version: '0.1.48' },
+      { installed: { exists: true, version: '0.1.48', sha256: 'aaaa1111', short_sha: 'aaaa1111', bytes: 200 * 1048576 }, backup: { exists: false } },
+      { artifact: { exists: true, version: '0.1.46', sha256: 'bbbb2222', short_sha: 'bbbb2222', bytes: 198 * 1048576 } },
+      null, { down: false, cs: 'ok' }
+    );
+    eq('候选包版本低于当前线上时不展示向上升级图标', /ver-badge changed/.test(olderCandCell) && !/<i:upgrade/.test(olderCandCell), true);
+
+    const rbCell = ctx.renderServiceVersionCell(
+      { name: 'frontend', title: '前端', pid: 32604, state: 'ok', version: '0.2.11' },
+      { installed: { exists: true, version: '0.2.11', short_sha: '6e9c6994', bytes: 40 * 1048576 }, backup: { exists: true } },
+      null, null, { down: false, cs: 'ok' }
+    );
+    eq('仅有备份时展示「可回滚」胶囊，不额外展示升级图标', />可回滚<\/button>/.test(rbCell) && !/ver-up-btn|<i:upgrade/.test(rbCell), true);
+
+    const mismatchCell = ctx.renderServiceVersionCell(
+      { name: 'backend', title: '后端', pid: 70336, state: 'ok', version: '0.1.45' },
+      { installed: { exists: true, version: '0.1.46', short_sha: '8ae74f53', bytes: 200 * 1048576 }, backup: { exists: false } },
+      null, null, { down: false, cs: 'ok' }
+    );
+    eq('本机运行版本与磁盘版本不一致时显示「待重启」胶囊且不挂升级图标', /ver-badge changed[^>]*>待重启<\/button>/.test(mismatchCell) && /磁盘 0\.1\.46/.test(mismatchCell) && !/ver-up-btn|<i:upgrade/.test(mismatchCell), true);
+
+    const remoteDbCell = ctx.renderServiceVersionCell(
+      { name: 'database', title: '数据库', pid: 0, state: 'ok', version: 'surrealdb-2.1.5' },
+      { installed: { exists: true, version: '2.1.4', short_sha: 'b3ed7518', bytes: 44 * 1048576 }, backup: { exists: false } },
+      null, null, { down: false, cs: 'ok' }
+    );
+    eq('远程数据库 pid=0 时不误报本机「待重启」', !/待重启/.test(remoteDbCell), true);
+
+    const uninstCell = ctx.renderServiceVersionCell(
+      { name: 'rs_server', title: 'rs-server', pid: 0, state: 'stopped', version: '' },
+      { installed: { exists: false, version: '' }, backup: { exists: false } },
+      null, null, { down: false, cs: 'ok' }
+    );
+    eq('未安装需要首次部署时显示 —、未安装及带 #i-upgrade 的首次部署按钮', /<span class="ver-main"[^>]*>—<\/span>/.test(uninstCell) && />未安装<\/div>/.test(uninstCell) && /ver-up-btn[^>]*首次部署推送[^>]*><i:upgrade:sm><\/button>/.test(uninstCell), true);
+
+    const downCell = ctx.renderServiceVersionCell(
+      { name: 'backend', title: '后端', pid: 0, state: 'stopped', version: '' },
+      { installed: { exists: false, version: '' }, backup: { exists: false } },
+      null, null, { down: true, cs: 'token' }
+    );
+    eq('缺令牌/离线态时未安装行的升级图标置 aria-disabled 且提示需要访问令牌', /ver-up-btn" data-up="backend" aria-disabled="true"[^>]*data-tip="需要访问令牌"/.test(downCell), true);
+    eq('i-init.js 对 aria-disabled="true" 的 [data-up] 点击做拦截', /if \(up\.getAttribute\('aria-disabled'\) === 'true'\) return;/.test(initSrc), true);
+
+    // ── Spec 039 Iteration 2：对比待升级服务器版本号与双端详情直显 ──
+    ctx.hostOf = u => String(u || '').replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+    vm.runInContext(grab(read('g2-upgrade-cmp.js'), 'resolveEffectivePeerServer'), ctx);
+    const effSingle = ctx.resolveEffectivePeerServer('', '', [{ base: 'http://10.0.0.12:8600' }], 'http://10.0.0.5:8600');
+    eq('本机视角仅有 1 台远端服务器时自动配对为待升级服', effSingle && effSingle.base + '|' + effSingle.role + '|' + effSingle.host, 'http://10.0.0.12:8600|target|10.0.0.12:8600');
+    const effRemote = ctx.resolveEffectivePeerServer('http://10.0.0.12:8600', '', [{ base: 'http://10.0.0.12:8600' }], 'http://10.0.0.5:8600');
+    eq('远端待升级服务器视角默认自动对比本机面板', effRemote && effRemote.base + '|' + effRemote.selectVal + '|' + effRemote.role + '|' + effRemote.host, '|__local__|ref|10.0.0.5:8600');
+    eq('显式选不对比时返回 null', ctx.resolveEffectivePeerServer('http://10.0.0.12:8600', '__none__', [{ base: 'http://10.0.0.12:8600' }], 'http://10.0.0.5:8600'), null);
+
+    // 1) 本机视角（0.1.46）对比远端待升级服务器（10.0.0.12:8600，0.1.44）：两行锁定，主行不重复 0.1.46
+    const peerTargetCtx = {
+      base: 'http://10.0.0.12:8600',
+      host: '10.0.0.12:8600',
+      role: 'target',
+      loading: false,
+      err: '',
+      services: {
+        backend: { installed: { exists: true, version: '0.1.44', build_id: '0.1.44+g91ab02c', sha256: '3f91a02caaaa', short_sha: '3f91a02c', bytes: 220 * 1048576 } }
+      },
+      runServices: {
+        backend: { name: 'backend', pid: 1200, state: 'ok', version: '0.1.44' }
+      }
+    };
+    const peerTargetCell = ctx.renderServiceVersionCell(
+      { name: 'backend', title: '后端', pid: 64860, state: 'ok', version: '0.1.46' },
+      { installed: { exists: true, version: '0.1.46', build_id: '0.1.46+gd2806fde20d5.1794904792.dirty', sha256: '8ae74f53bbbb', short_sha: '8ae74f53', bytes: 229 * 1048576 }, backup: { exists: false } },
+      null, null, { down: false, cs: 'ok' }, peerTargetCtx
+    );
+    eq('本机对比待升级服：主行显示 0.1.46 + 胶囊「待升级服 0.1.44」不重复自身版本', /<span>待升级服 0\.1\.44<\/span>/.test(peerTargetCell) && !/ver-cmp/.test(peerTargetCell), true);
+    eq('本机对比待升级服：第二行单行内嵌目标服地址、版本号、构建号与短哈希', /#8ae74f53 · <span class="cmp-seg">待升级服 10\.0\.0\.12:8600: 0\.1\.44 · g91ab02c · #3f91a02c · 220\.0 MB<\/span>/.test(peerTargetCell), true);
+
+    // 2) 远端待升级服视角（0.1.44）自动对比本机面板（0.1.46）
+    const peerRefCtx = {
+      base: '',
+      host: '127.0.0.1:8600',
+      role: 'ref',
+      loading: false,
+      err: '',
+      services: {
+        backend: { installed: { exists: true, version: '0.1.46', build_id: '0.1.46+gd2806fde20d5.1794904792.dirty', sha256: '8ae74f53bbbb', short_sha: '8ae74f53', bytes: 229 * 1048576 } }
+      },
+      runServices: {
+        backend: { name: 'backend', pid: 64860, state: 'ok', version: '0.1.46' }
+      }
+    };
+    const peerRefCell = ctx.renderServiceVersionCell(
+      { name: 'backend', title: '后端', pid: 1200, state: 'ok', version: '0.1.44' },
+      { installed: { exists: true, version: '0.1.44', sha256: '3f91a02caaaa', short_sha: '3f91a02c', bytes: 220 * 1048576 }, backup: { exists: false } },
+      null, null, { down: false, cs: 'ok' }, peerRefCtx
+    );
+    eq('远端服对比本机：主行显示 0.1.44 + 胶囊「本机 → 0.1.46」', /<span>本机 → 0\.1\.46<\/span>/.test(peerRefCell), true);
+    eq('远端服对比本机：第二行内嵌本机版本号与构建摘要', /#3f91a02c · <span class="cmp-seg">本机 127\.0\.0\.1:8600: 0\.1\.46 · gd2806fd·dirty · #8ae74f53 · 229\.0 MB<\/span>/.test(peerRefCell), true);
+
+    // 3) 同主版本号但构建哈希不同时显式展示对端短哈希
+    const sameVerDiffShaCtx = {
+      base: 'http://10.0.0.12:8600',
+      host: '10.0.0.12:8600',
+      role: 'target',
+      loading: false,
+      err: '',
+      services: {
+        backend: { installed: { exists: true, version: '0.1.46', sha256: '11112222aaaa', short_sha: '11112222', bytes: 229 * 1048576 } }
+      },
+      runServices: {}
+    };
+    const sameVerDiffShaCell = ctx.renderServiceVersionCell(
+      { name: 'backend', title: '后端', pid: 64860, state: 'ok', version: '0.1.46' },
+      { installed: { exists: true, version: '0.1.46', sha256: '8ae74f53bbbb', short_sha: '8ae74f53', bytes: 229 * 1048576 }, backup: { exists: false } },
+      null, null, { down: false, cs: 'ok' }, sameVerDiffShaCtx
+    );
+    eq('同版本号不同哈希时胶囊显式列出目标服短哈希', /<span>待升级服 #11112222<\/span>/.test(sameVerDiffShaCell), true);
+
+    // 4) 服务端已暂存 staged（Rust VersionDiff 不含 label 字段）显式展示目标版本号
+    const stagedCell = ctx.renderServiceVersionCell(
+      { name: 'frontend', title: '前端', pid: 59856, state: 'ok', version: 'plant3d-web 0.2.11（nginx）' },
+      {
+        installed: { exists: true, version: '0.2.11', sha256: '6e9c6994aaaa', short_sha: '6e9c6994', bytes: 40 * 1048576 },
+        staged: { exists: true, version: '0.2.12', build_id: '0.2.12 (c99102ab)', sha256: 'c99102abbbbb', short_sha: 'c99102ab', bytes: 41 * 1048576 },
+        diff: { status: 'update_available', version_changed: true, summary: '检测到版本变化' },
+        backup: { exists: false }
+      },
+      null, null, { down: false, cs: 'ok' }
+    );
+    eq('服务端暂存包无 label 时胶囊显示「待推 → 0.2.12」且单行合并详情', /<span>待推 → 0\.2\.12<\/span>/.test(stagedCell) && /已暂存: 0\.2\.12 · c99102ab · #c99102ab · 41\.0 MB/.test(stagedCell), true);
+
+    // 5) 升级弹窗顶部对称服务器确认栏与体积差值格式化
+    vm.runInContext(grab(read('g-upgrade-open.js'), 'fmtBytesWithDelta'), ctx);
+    eq('升级弹窗顶部包含目标服务器与对比参考对称确认栏', /id="up-srv-bar"/.test(body) && /id="up-target-srv-select"/.test(body) && /id="up-peer-select"/.test(body), true);
+    eq('fmtBytesWithDelta 显式标注正负体积差值', /\+2\.00 MB/.test(ctx.fmtBytesWithDelta(42 * 1048576, 40 * 1048576)) && /大小一致/.test(ctx.fmtBytesWithDelta(40 * 1048576, 40 * 1048576)), true);
+
+    // ── Spec 040：服务器站点配置分享链接生成与客户机快速导入同步 ──
+    Object.assign(ctx, { TextEncoder, TextDecoder, URL, URLSearchParams });
+    const c0Src = read('c0-servers.js');
+    vm.runInContext('const B64URL_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";', ctx);
+    for (const fn of [
+      'normalizeServerBase', 'utf8ToBase64Url', 'base64UrlToUtf8',
+      'isLoopbackOriginOrHost', 'maskTokenPreview', 'sanitizeStrictShareOrigin',
+      'encodeSiteSharePayload', 'normalizeParsedShareObject',
+      'parseSiteShareInput', 'planSiteShareMerge', 'consumeUrlHashImport'
+    ]) {
+      vm.runInContext(grab(c0Src, fn), ctx);
+    }
+
+    const shareEnc = ctx.encodeSiteSharePayload([
+      { base: '192.168.1.20', name: '二号车间生产服', note: 'E3D 3.1 主库', token: 'sec+tok/123=abc9876' },
+      { base: 'http://10.0.0.12:8601/', name: '测试预发服', token: 'beta_token_5566' }
+    ], { withToken: true, clientOrigin: 'http://127.0.0.1:8600', active: '192.168.1.20:8600' });
+    eq('encodeSiteSharePayload 生成客户机 #import= 链接与 aios-site:// 口令', shareEnc.ok && shareEnc.link.startsWith('http://127.0.0.1:8600/#import=') && shareEnc.code.startsWith('aios-site://'), true);
+
+    const fromLink = ctx.parseSiteShareInput(shareEnc.link);
+    eq('parseSiteShareInput 往返无损还原多站点中文名称、备注与特殊字符令牌',
+      fromLink.ok && fromLink.sites.length === 2
+      && fromLink.sites[0].base === 'http://192.168.1.20:8600'
+      && fromLink.sites[0].name === '二号车间生产服'
+      && fromLink.sites[0].note === 'E3D 3.1 主库'
+      && fromLink.sites[0].token === 'sec+tok/123=abc9876'
+      && fromLink.sites[1].base === 'http://10.0.0.12:8601',
+      true
+    );
+
+    const fromCode = ctx.parseSiteShareInput(shareEnc.code);
+    eq('parseSiteShareInput 支持 aios-site:// 通用分享口令', fromCode.ok && fromCode.sites.length === 2 && fromCode.active === 'http://192.168.1.20:8600', true);
+
+    const shareNoTok = ctx.encodeSiteSharePayload([{ base: '192.168.1.20:8600', name: '二号车间', token: 'secret_9999' }], { withToken: false });
+    const parsedNoTok = ctx.parseSiteShareInput(shareNoTok.link);
+    eq('取消勾选包含令牌时导出串完全剥离 token', parsedNoTok.ok && parsedNoTok.sites[0].token === '' && !/secret_9999/.test(JSON.stringify(shareNoTok.payload)), true);
+
+    const fromSingleHash = ctx.parseSiteShareInput('http://192.168.1.33:8600/#token=my_tok_42&name=%E4%B8%89%E5%8F%B7%E6%9C%8D');
+    eq('parseSiteShareInput 兼容单台服务器直连 #token= 链接', fromSingleHash.ok && fromSingleHash.sites.length === 1 && fromSingleHash.sites[0].base === 'http://192.168.1.33:8600' && fromSingleHash.sites[0].token === 'my_tok_42' && fromSingleHash.sites[0].name === '三号服', true);
+
+    const fromPlainLines = ctx.parseSiteShareInput('192.168.1.50 tok_a 五十号服\n192.168.1.51:8602');
+    eq('parseSiteShareInput 兼容多行 IP:端口 [令牌] [别名] 快捷输入', fromPlainLines.ok && fromPlainLines.sites.length === 2 && fromPlainLines.sites[0].base === 'http://192.168.1.50:8600' && fromPlainLines.sites[0].name === '五十号服' && fromPlainLines.sites[1].base === 'http://192.168.1.51:8602', true);
+
+    eq('parseSiteShareInput 严格拒绝非 http(s) 与双斜杠伪造地址',
+      !ctx.parseSiteShareInput('javascript:alert(1)').ok
+      && !ctx.parseSiteShareInput('//evil.example.com/#token=123').ok
+      && !ctx.parseSiteShareInput('{"v":1,"sites":[{"base":"data:text/html,hi"}]}').ok,
+      true
+    );
+
+    let impCleanedUrl = '';
+    const hashImpRes = ctx.consumeUrlHashImport(
+      { pathname: '/', search: '', hash: '#import=' + shareEnc.b64 + '&view=overview' },
+      { replaceState: (_s, _t, u) => { impCleanedUrl = u; } }
+    );
+    eq('consumeUrlHashImport 提取分享站点并第一时间擦除地址栏 #import 保留其余参数', hashImpRes && hashImpRes.ok && hashImpRes.sites.length === 2 && impCleanedUrl === '/#view=overview', true);
+
+    eq('maskTokenPreview 脱敏展示令牌尾号不裸露完整明文', ctx.maskTokenPreview('abcdef1234567890') === '已含令牌（••••7890）' && ctx.maskTokenPreview('') === '不含令牌', true);
+    eq('isLoopbackOriginOrHost 准确识别回环地址与局域网地址', ctx.isLoopbackOriginOrHost('127.0.0.1:8600') && ctx.isLoopbackOriginOrHost('http://localhost:8600') && !ctx.isLoopbackOriginOrHost('http://192.168.1.20:8600'), true);
+
+    const mergePlan = ctx.planSiteShareMerge(
+      [
+        { base: 'http://127.0.0.1:8600', name: '本机', token: 'same_local' },
+        { base: 'http://192.168.1.20:8600', name: '新备注名', token: '' },
+        { base: 'http://192.168.1.99:8600', name: '全新服', token: 'new_tok' }
+      ],
+      [{ base: 'http://192.168.1.20:8600', name: '旧名', token: 'existing_keep_tok', note: '' }],
+      'http://127.0.0.1:8600',
+      'same_local'
+    );
+    eq('planSiteShareMerge 识别本机自身、保留本地已有令牌且标记新增站点',
+      mergePlan[0].action === 'self-same' && !mergePlan[0].defaultChecked
+      && mergePlan[1].action === 'update' && mergePlan[1].keptLocalToken && mergePlan[1].effectiveToken === 'existing_keep_tok'
+      && mergePlan[2].action === 'add' && mergePlan[2].defaultChecked,
+      true
+    );
   });
 }
 

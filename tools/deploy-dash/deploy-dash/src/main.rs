@@ -66,9 +66,11 @@ const USAGE: &str = "用法：
   deploy-dash.exe --selftest [--selftest-via-agent | --selftest-fleet] [--work-dir <目录>] [--shots-dir <目录>]
   deploy-dash.exe --serve --port <端口> [--log-dir <目录>] [--exit-on-stdin-eof]
   deploy-dash.exe --agent --root <根> [--listen 127.0.0.1:8600] [--mock] [--no-auth] [--takeover <旧PID>]
-  deploy-dash.exe --agent show-token|rotate-token --root <根>
+  deploy-dash.exe --agent show-token|rotate-token|share-link --root <根> [--listen <局域网IP:端口>] [--no-auth]
   deploy-dash.exe --agent upgrade-key --root <根> [--rotate|--disable|--id]
   deploy-dash.exe --agent open-firewall|install-autostart|uninstall-autostart [--root <根>] [--remote-ip <网段>] [--apply|--dry-run]
+  deploy-dash.exe import-sites <分享链接或口令> [--store-dir <配置目录>]
+  deploy-dash.exe export-sites [--no-token] [--store-dir <配置目录>]
   deploy-dash.exe upgrade --source <目录> (--all | --servers <名字,名字>) [--canary] [--yes] [--json] [--watch]
   deploy-dash.exe --self-test [--agent --root <根>]
   deploy-dash.exe --version";
@@ -197,7 +199,7 @@ fn parse_args_from(raw: &[String]) -> Result<Args, String> {
             "--apply" => a.apply = true,
             "--remote-ip" => a.remote_ip = Some(next_val("--remote-ip", &mut it)?),
             "--direct" => a.direct = true,
-            "show-token" | "rotate-token" | "open-firewall" | "install-autostart" | "uninstall-autostart" | "upgrade-key" if a.agent_cmd.is_none() => {
+            "show-token" | "rotate-token" | "share-link" | "open-firewall" | "install-autostart" | "uninstall-autostart" | "upgrade-key" if a.agent_cmd.is_none() => {
                 a.agent_cmd = Some(arg.clone());
             }
             other => return Err(format!("不认识的参数：{other}")),
@@ -498,6 +500,23 @@ fn agent_main(args: &Args, exe_dir: &Path) -> i32 {
                 }
             };
         }
+        Some("share-link") => {
+            return match install::build_local_share_output(&cfg, args.listen.as_deref(), !args.no_auth) {
+                Ok(out) => {
+                    println!("站点名称：{}（{}，{}）", out.name, out.base, if out.with_token { "含访问令牌" } else { "不含令牌" });
+                    println!("客户机导入链接：{}", out.client_link);
+                    println!("通用分享口令：  {}", out.code);
+                    if let Some(w) = out.loopback_listen_warn {
+                        eprintln!("{w}");
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{e:#}");
+                    1
+                }
+            };
+        }
         Some("upgrade-key") => return upgrade_key_command(&root, args.key_rotate, args.key_disable, args.key_id_only),
         Some("open-firewall") => return install::open_firewall(cfg.listen.port(), &program, &remote, apply),
         Some("install-autostart") => return install::install_autostart(&cfg, &program, listen.is_some(), apply),
@@ -581,8 +600,187 @@ fn agent_main(args: &Args, exe_dir: &Path) -> i32 {
     }
 }
 
+#[cfg(feature = "remote")]
+fn unique_site_name(existing: &[client_store::ServerEntry], desired: &str, fallback_ep: &str) -> String {
+    let base_name = {
+        let t = desired.trim();
+        if t.is_empty() { fallback_ep.to_string() } else { t.chars().take(64).collect() }
+    };
+    if !existing.iter().any(|s| s.name == base_name) {
+        return base_name;
+    }
+    for n in 2..=999 {
+        let cand = format!("{base_name} ({n})");
+        if !existing.iter().any(|s| s.name == cand) {
+            return cand;
+        }
+    }
+    format!("{base_name}-{}", std::process::id())
+}
+
+#[cfg(feature = "remote")]
+fn import_sites_into_store(store: &client_store::ClientStore, raw_share: &str) -> Result<(usize, usize, PathBuf), String> {
+    use deploy_agent::install::{normalize_share_endpoint, parse_share_input};
+    let items = parse_share_input(raw_share)?;
+    let loaded = store.load_servers();
+    if loaded.read_only {
+        return Err(loaded.notes.first().cloned().unwrap_or_else(|| "servers.toml 当前只读，无法写入".into()));
+    }
+    let mut list = loaded.value;
+    let mut added = 0usize;
+    let mut updated = 0usize;
+    for it in items {
+        let (_, store_addr, port) = normalize_share_endpoint(&it.base)?;
+        let ep = client_store::endpoint(&store_addr, port);
+        if let Some(prev) = list.servers.iter_mut().find(|s| s.endpoint().eq_ignore_ascii_case(&ep)) {
+            if !it.name.trim().is_empty() {
+                prev.name = it.name.trim().chars().take(64).collect();
+            }
+            if !it.note.trim().is_empty() {
+                prev.note = it.note.trim().chars().take(120).collect();
+            }
+            if !it.token.trim().is_empty() {
+                prev.token = client_store::StoredToken::Present(client_store::Secret::new(it.token.trim()));
+            }
+            updated += 1;
+        } else {
+            let name = unique_site_name(&list.servers, &it.name, &ep);
+            let tok = if it.token.trim().is_empty() {
+                client_store::StoredToken::None
+            } else {
+                client_store::StoredToken::Present(client_store::Secret::new(it.token.trim()))
+            };
+            let order = (list.servers.len() + 1) as u32;
+            list.servers.push(client_store::ServerEntry {
+                name,
+                address: store_addr,
+                port,
+                token: tok,
+                note: it.note.trim().chars().take(120).collect(),
+                order,
+                upgrade_key: client_store::StoredToken::None,
+                auto_upgrade: false,
+            });
+            added += 1;
+        }
+    }
+    store.save_servers(&list)?;
+    Ok((added, updated, store.servers_path()))
+}
+
+#[cfg(feature = "remote")]
+fn export_sites_from_store(store: &client_store::ClientStore, with_token: bool) -> Result<(usize, String, String), String> {
+    use deploy_agent::install::{SiteShareItem, encode_share_bundle};
+    let loaded = store.load_servers();
+    if loaded.value.servers.is_empty() {
+        return Err(format!("{} 中还没有保存任何服务器站点", store.servers_path().display()));
+    }
+    let items: Vec<SiteShareItem> = loaded
+        .value
+        .servers
+        .iter()
+        .map(|s| {
+            let base = if s.address.starts_with("https://") {
+                s.endpoint()
+            } else {
+                format!("http://{}", s.endpoint())
+            };
+            let tok = if with_token {
+                s.token.secret().map(|sec| sec.expose().to_string()).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            SiteShareItem {
+                base,
+                name: s.name.clone(),
+                note: s.note.clone(),
+                token: tok,
+            }
+        })
+        .collect();
+    let (code, link) = encode_share_bundle(&items, with_token, "http://127.0.0.1:8600")?;
+    Ok((items.len(), code, link))
+}
+
+#[cfg(feature = "remote")]
+fn run_sites_sync_cli(sub: &str, rest: &[String]) -> i32 {
+    let mut store_dir: Option<PathBuf> = None;
+    let mut no_token = false;
+    let mut share_arg: Option<String> = None;
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--store-dir" => {
+                let Some(d) = it.next() else {
+                    eprintln!("--store-dir 后面要给目录");
+                    return 1;
+                };
+                store_dir = Some(PathBuf::from(d));
+            }
+            "--no-token" => no_token = true,
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return 0;
+            }
+            other if sub == "import-sites" && share_arg.is_none() && !other.starts_with('-') => {
+                share_arg = Some(other.to_string());
+            }
+            other => {
+                eprintln!("不认识的参数：{other}\n\n{USAGE}");
+                return 1;
+            }
+        }
+    }
+    let Some(store) = store_dir.map(client_store::ClientStore::at).or_else(client_store::ClientStore::user_default) else {
+        eprintln!("取不到 %LOCALAPPDATA% 目录，请用 --store-dir 指定配置目录");
+        return 1;
+    };
+    if sub == "import-sites" {
+        let Some(raw) = share_arg else {
+            eprintln!("用法：deploy-dash.exe import-sites <分享链接或口令>");
+            return 1;
+        };
+        match import_sites_into_store(&store, &raw) {
+            Ok((added, updated, path)) => {
+                println!("站点同步完成（新增 {added} 台，更新 {updated} 台）→ {}", path.display());
+                0
+            }
+            Err(e) => {
+                eprintln!("导入站点失败：{e}");
+                1
+            }
+        }
+    } else {
+        match export_sites_from_store(&store, !no_token) {
+            Ok((n, code, link)) => {
+                println!("共导出 {n} 台站点（{}）：", if no_token { "不含令牌" } else { "含可解密令牌" });
+                println!("客户机导入链接：{link}");
+                println!("通用分享口令：  {code}");
+                0
+            }
+            Err(e) => {
+                eprintln!("导出站点失败：{e}");
+                1
+            }
+        }
+    }
+}
+
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(argv.first().map(String::as_str), Some("import-sites" | "export-sites")) {
+        winsys::attach_parent_console();
+        #[cfg(feature = "remote")]
+        {
+            let code = run_sites_sync_cli(&argv[0], &argv[1..]);
+            std::process::exit(code);
+        }
+        #[cfg(not(feature = "remote"))]
+        {
+            eprintln!("这个 deploy-dash 编译时没带 remote 特性，没有站点导入导出子命令");
+            std::process::exit(1);
+        }
+    }
     if argv.first().map(String::as_str) == Some("upgrade") {
         winsys::attach_parent_console();
         #[cfg(feature = "remote")]
@@ -879,6 +1077,56 @@ mod tests {
         std::fs::write(sub.join("deploy-dash.real.toml"), "stack_root = \"..\"\n").unwrap();
         assert_eq!(super::real_config_root(&sub), Some(sub.join("..")));
         assert_eq!(super::resolve_stack_root(&sub, false), Some(sub.join("..")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "remote")]
+    #[test]
+    fn import_and_export_sites_roundtrip_via_client_store() {
+        let dir = std::env::temp_dir().join(format!("deploy-dash-sites-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = super::client_store::ClientStore::at(&dir);
+
+        let items = vec![
+            deploy_agent::install::SiteShareItem {
+                base: "http://192.168.1.20:8600".into(),
+                name: "二号车间服".into(),
+                note: "主库".into(),
+                token: "tok_secret_123".into(),
+            },
+            deploy_agent::install::SiteShareItem {
+                base: "10.0.0.12:8601".into(),
+                name: "测试服".into(),
+                note: String::new(),
+                token: "tok_beta_456".into(),
+            },
+        ];
+        let (code, _) = deploy_agent::install::encode_share_bundle(&items, true, "http://127.0.0.1:8600").unwrap();
+        let (added, updated, _) = super::import_sites_into_store(&store, &code).unwrap();
+        assert_eq!((added, updated), (2, 0));
+
+        // 不带令牌再次导入同一站点时保留本地已有 DPAPI 加密令牌
+        let (_, no_tok_link) = deploy_agent::install::encode_share_bundle(
+            &[deploy_agent::install::SiteShareItem {
+                base: "http://192.168.1.20:8600".into(),
+                name: "二号车间服-改名".into(),
+                note: String::new(),
+                token: String::new(),
+            }],
+            false,
+            "http://127.0.0.1:8600",
+        )
+        .unwrap();
+        let (added2, updated2, _) = super::import_sites_into_store(&store, &no_tok_link).unwrap();
+        assert_eq!((added2, updated2), (0, 1));
+
+        let (count, exported_code, _) = super::export_sites_from_store(&store, true).unwrap();
+        assert_eq!(count, 2);
+        let round = deploy_agent::install::parse_share_input(&exported_code).unwrap();
+        assert_eq!(round[0].name, "二号车间服-改名");
+        assert_eq!(round[0].token, "tok_secret_123", "不含令牌的导入不得清空本地已存令牌");
+        assert_eq!(round[1].base, "http://10.0.0.12:8601");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

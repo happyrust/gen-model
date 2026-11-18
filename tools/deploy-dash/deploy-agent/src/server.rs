@@ -1275,6 +1275,45 @@ async fn verify_service_push(sh: &Arc<Shared>, req: &Request) -> Option<Response
 
 // ───────────────────────── 各端点 ─────────────────────────
 
+fn is_usable_lan_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() && !ip.is_multicast() && !ip.is_broadcast()
+}
+
+pub fn detect_local_lan_ipv4s(listen: std::net::SocketAddr) -> Vec<String> {
+    use std::net::{IpAddr, ToSocketAddrs, UdpSocket};
+    let mut out = Vec::new();
+    let mut push_ip = |ip: IpAddr| {
+        if let IpAddr::V4(v4) = ip {
+            if is_usable_lan_ipv4(v4) {
+                let s = v4.to_string();
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        }
+    };
+    push_ip(listen.ip());
+    for probe in ["192.168.1.1:80", "10.0.0.1:80", "192.0.2.1:80"] {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
+            && sock.connect(probe).is_ok()
+            && let Ok(local) = sock.local_addr()
+        {
+            push_ip(local.ip());
+        }
+    }
+    if let Ok(host) = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")) {
+        let host = host.trim();
+        if !host.is_empty()
+            && let Ok(addrs) = (host, 0u16).to_socket_addrs()
+        {
+            for sa in addrs {
+                push_ip(sa.ip());
+            }
+        }
+    }
+    out
+}
+
 fn h_info(sh: &Shared) -> Response {
     let stack = read(&sh.snap).stack.as_ref().map(|s| (s.name.clone(), s.root.clone(), s.stack_version.clone()));
     let (name, root, stack_version) = stack.unwrap_or_else(|| (String::new(), sh.cfg.root.display().to_string(), String::new()));
@@ -1310,6 +1349,8 @@ fn h_info(sh: &Shared) -> Response {
     if sh.mock {
         caps.extend(["debug.fault".to_string(), "debug.fixture".to_string()]);
     }
+    let listen_addr = sh.listen_addr();
+    let lan_ips = detect_local_lan_ipv4s(listen_addr);
     json(
         200,
         &AgentInfo {
@@ -1321,10 +1362,11 @@ fn h_info(sh: &Shared) -> Response {
             root,
             stack_version,
             agent_started_at: sh.started_at.clone(),
-            listen: sh.listen_addr().to_string(),
+            listen: listen_addr.to_string(),
             caps,
             backend: sh.label.into(),
             mock: sh.mock,
+            lan_ips,
         },
     )
 }
@@ -2344,5 +2386,53 @@ async fn h_services_rollback(sh: &Arc<Shared>, req: &Request) -> Response {
             sh.publish();
             err(500, code::INTERNAL, format!("回滚任务异常：{e}"))
         }
+    }
+}
+
+#[cfg(test)]
+mod lan_ip_tests {
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    use super::{detect_local_lan_ipv4s, is_usable_lan_ipv4};
+    use deploy_dash_proto as proto;
+
+    #[test]
+    fn usable_lan_ipv4_excludes_loopback_unspecified_and_link_local() {
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::new(127, 0, 0, 1)));
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::new(0, 0, 0, 0)));
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::new(169, 254, 10, 20)));
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::new(224, 0, 0, 1)));
+        assert!(is_usable_lan_ipv4(Ipv4Addr::new(192, 168, 1, 20)));
+        assert!(is_usable_lan_ipv4(Ipv4Addr::new(10, 0, 0, 12)));
+    }
+
+    #[test]
+    fn detect_local_lan_ipv4s_keeps_bound_lan_ip_and_drops_loopback() {
+        let bound_lan: SocketAddr = "10.20.30.40:8600".parse().unwrap();
+        let ips = detect_local_lan_ipv4s(bound_lan);
+        assert_eq!(ips.first().map(String::as_str), Some("10.20.30.40"));
+        assert!(ips.iter().all(|ip| !ip.starts_with("127.")));
+
+        let bound_loop: SocketAddr = "127.0.0.1:8600".parse().unwrap();
+        let loop_ips = detect_local_lan_ipv4s(bound_loop);
+        assert!(loop_ips.iter().all(|ip| !ip.starts_with("127.") && ip != "0.0.0.0"));
+    }
+
+    #[test]
+    fn agent_info_lan_ips_skips_when_empty_and_roundtrips_when_present() {
+        let empty_json = serde_json::to_string(&proto::AgentInfo::default()).unwrap();
+        assert!(!empty_json.contains("lan_ips"));
+        let decoded_empty: proto::AgentInfo = serde_json::from_str(&empty_json).unwrap();
+        assert!(decoded_empty.lan_ips.is_empty());
+
+        let with_ips = proto::AgentInfo {
+            schema: proto::SCHEMA,
+            lan_ips: vec!["192.168.1.20".into()],
+            ..Default::default()
+        };
+        let s = serde_json::to_string(&with_ips).unwrap();
+        assert!(s.contains("\"lan_ips\":[\"192.168.1.20\"]"));
+        let back: proto::AgentInfo = serde_json::from_str(&s).unwrap();
+        assert_eq!(back.lan_ips, vec!["192.168.1.20"]);
     }
 }

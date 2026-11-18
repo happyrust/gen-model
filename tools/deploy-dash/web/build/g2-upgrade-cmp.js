@@ -190,6 +190,174 @@ async function onPickReleaseDir(fileList) {
   }
 }
 
+function resolveEffectivePeerServer(activeBaseVal, prefVal, savedList, locOrigin) {
+  const act = activeBaseVal || '';
+  const pref = prefVal || '';
+  const origin = locOrigin || (typeof location !== 'undefined' ? location.origin : '');
+  const saved = Array.isArray(savedList)
+    ? savedList.map(x => (typeof x === 'string' ? x : (x && x.base) || '')).filter(b => b && b !== origin)
+    : [];
+  if (pref === '__none__') return null;
+  if (act) {
+    if (!pref || pref === '__local__' || pref === origin) {
+      return { base: '', selectVal: '__local__', role: 'ref', host: hostOf(origin) };
+    }
+    if (pref !== act && saved.includes(pref)) {
+      return { base: pref, selectVal: pref, role: 'peer', host: hostOf(pref) };
+    }
+    return { base: '', selectVal: '__local__', role: 'ref', host: hostOf(origin) };
+  }
+  if (pref && pref !== '__local__' && saved.includes(pref)) {
+    return { base: pref, selectVal: pref, role: 'target', host: hostOf(pref) };
+  }
+  if (!pref && saved.length === 1) {
+    return { base: saved[0], selectVal: saved[0], role: 'target', host: hostOf(saved[0]) };
+  }
+  return null;
+}
+
+function renderCompareServerSelects() {
+  const saved = loadSavedServers().map(x => x.base).filter(b => b && b !== location.origin);
+  const eff = resolveEffectivePeerServer(activeBase, cmpServerPref, saved, location.origin);
+  let html = '';
+  if (activeBase) {
+    html += `<option value="__local__">对比本机 (${esc(location.host)})</option>`;
+    for (const b of saved) {
+      if (b !== activeBase) html += `<option value="${esc(b)}">对比服务器 ${esc(hostOf(b))}</option>`;
+    }
+    html += '<option value="__none__">不对比其他服务器</option>';
+    html += '<option value="__add__">+ 添加待升级/对比服务器…</option>';
+  } else {
+    html += `<option value="__none__">${saved.length ? '不对比其他服务器' : '对比服务器：未选'}</option>`;
+    for (const b of saved) {
+      html += `<option value="${esc(b)}">对比待升级服 ${esc(hostOf(b))}</option>`;
+    }
+    html += '<option value="__add__">+ 添加待升级服务器…</option>';
+  }
+  const curVal = eff ? eff.selectVal : '__none__';
+  const tipText = eff
+    ? (eff.role === 'target' ? `正在对比待升级服务器 ${eff.host} 的四个服务版本` : `正在与参考服务器 ${eff.host} 对比四个服务版本`)
+    : '选择或添加一台服务器，实时对比双方四个服务的版本号与哈希';
+  for (const id of ['cmp-server-select', 'up-peer-select']) {
+    const sel = byId(id);
+    if (!sel) continue;
+    if (sel._h !== html) { sel.innerHTML = html; sel._h = html; }
+    sel.value = curVal;
+    setTip(sel.parentElement, tipText);
+  }
+}
+
+function onCompareServerChange(val) {
+  if (val === '__add__') {
+    renderCompareServerSelects();
+    promptAddCompareServer();
+    return;
+  }
+  cmpServerPref = val || '__none__';
+  localStorage.setItem(CMP_SERVER_KEY, cmpServerPref);
+  renderCompareServerSelects();
+  loadPeerServerVersions(false);
+}
+
+function updatePeerCompareSummary() {
+  if (Object.keys(localComparisons).length > 0) return;
+  const sumEl = byId('pkg-cmp-summary');
+  if (!sumEl) return;
+  if (peerCompare.loading) {
+    sumEl.textContent = `正在读取对比服务器 ${peerCompare.host} 的版本号…`;
+    return;
+  }
+  if (peerCompare.err) {
+    sumEl.textContent = `对比服务器 ${peerCompare.host} 版本未读到：${peerCompare.err}`;
+    return;
+  }
+  if (peerCompare.base === null) {
+    if (/对比.*服务器|已对比/.test(sumEl.textContent || '')) sumEl.textContent = '';
+    return;
+  }
+  let compared = 0, diffCount = 0;
+  for (const svc of ['database', 'backend', 'rs_server', 'frontend']) {
+    const cur = svcVersions[svc] && svcVersions[svc].installed;
+    const peer = peerCompare.services[svc] && peerCompare.services[svc].installed;
+    if (!cur && !peer) continue;
+    compared++;
+    const sameSha = cur && peer && cur.exists !== false && peer.exists !== false
+      && cur.sha256 && peer.sha256 && cur.sha256.toLowerCase() === peer.sha256.toLowerCase();
+    if (!sameSha) diffCount++;
+  }
+  if (!compared) {
+    sumEl.textContent = '';
+    return;
+  }
+  const roleWord = peerCompare.role === 'target' ? '待升级服' : '参考服';
+  sumEl.textContent = diffCount
+    ? `已对比${roleWord} ${peerCompare.host}：${diffCount} 个服务有版本差异`
+    : `已对比${roleWord} ${peerCompare.host}：${compared} 个服务版本与哈希一致`;
+}
+
+async function loadPeerServerVersions(silent = true) {
+  renderCompareServerSelects();
+  const saved = loadSavedServers();
+  const target = resolveEffectivePeerServer(activeBase, cmpServerPref, saved, location.origin);
+  if (!target) {
+    peerCompare = { base: null, host: '', role: '', loading: false, err: '', services: {}, runServices: {} };
+    updatePeerCompareSummary();
+    if (lastStatus) renderStatus(lastStatus);
+    if (!byId('svc-upgrade-modal').classList.contains('hidden')) renderUpgradeModal();
+    return;
+  }
+  const ep = switchEpoch;
+  peerCompare = { base: target.base, host: target.host, role: target.role, loading: true, err: '', services: {}, runServices: {} };
+  updatePeerCompareSummary();
+  try {
+    const [verRes, stRes] = await Promise.all([
+      api('/v1/services/versions', { silentAuth: true }, target.base),
+      api('/v1/status?summary=1', { silentAuth: true }, target.base).catch(() => null)
+    ]);
+    const nowEff = resolveEffectivePeerServer(activeBase, cmpServerPref, loadSavedServers(), location.origin);
+    if (ep !== switchEpoch || !nowEff || nowEff.base !== target.base) return;
+    const svcMap = {};
+    if (verRes && Array.isArray(verRes.services)) {
+      for (const s of verRes.services) svcMap[s.service] = s;
+    }
+    const runMap = {};
+    if (stRes && Array.isArray(stRes.services)) {
+      for (const s of stRes.services) runMap[s.name] = s;
+    }
+    peerCompare = { base: target.base, host: target.host, role: target.role, loading: false, err: '', services: svcMap, runServices: runMap };
+    updatePeerCompareSummary();
+    if (lastStatus) renderStatus(lastStatus);
+    if (!byId('svc-upgrade-modal').classList.contains('hidden')) renderUpgradeModal();
+  } catch (e) {
+    const nowEff = resolveEffectivePeerServer(activeBase, cmpServerPref, loadSavedServers(), location.origin);
+    if (ep !== switchEpoch || !nowEff || nowEff.base !== target.base) return;
+    const msg = e && e.status === 401 ? '需要该服务器访问令牌（点左侧站点编辑填入）' : (e && e.message ? e.message : String(e));
+    peerCompare = { base: target.base, host: target.host, role: target.role, loading: false, err: msg, services: {}, runServices: {} };
+    updatePeerCompareSummary();
+    if (!silent) toast(`读取对比服务器 ${target.host} 版本失败：${msg}`, 'warn');
+    if (lastStatus) renderStatus(lastStatus);
+    if (!byId('svc-upgrade-modal').classList.contains('hidden')) renderUpgradeModal();
+  }
+}
+
+function refreshVersionsAndPeer() {
+  loadServiceVersions(false);
+  loadPeerServerVersions(false);
+}
+
+function switchToPeerServerUpgrade() {
+  if (!peerCompare || !peerCompare.base) return;
+  const targetBase = peerCompare.base;
+  const keepSvc = upgradeModalSvc;
+  cmpServerPref = '__local__';
+  localStorage.setItem(CMP_SERVER_KEY, '__local__');
+  switchTargetServer(targetBase);
+  upgradeModalSvc = keepSvc;
+  renderUpgradeModal();
+  syncUpgradeTabs();
+  toast(`已切换到待升级服务器 ${hostOf(targetBase)}（自动对比本机版本）`, 'info');
+}
+
 async function loadServiceVersions(silent = true) {
   const base = activeBase, ep = switchEpoch;
   try {
@@ -199,9 +367,11 @@ async function loadServiceVersions(silent = true) {
       const next = {};
       for (const s of res.services) next[s.service] = s;
       svcVersions = next;
+      updatePeerCompareSummary();
       if (lastStatus) renderStatus(lastStatus);
       if (!byId('svc-upgrade-modal').classList.contains('hidden')) {
         renderUpgradeModal();
+        syncUpgradeTabs();
       }
     }
   } catch (e) {
