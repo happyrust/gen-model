@@ -44,6 +44,8 @@ pub struct Plan {
     pub by: String,
     pub from_ip: String,
     pub key_id: String,
+    /// 正在跑的代理自身相对路径（如 `"deploy-dash-agent.exe"`）：普通换文件步骤不碰它，交由后续代理自更新接管。
+    pub skip_self_rel: Option<String>,
 }
 
 /// 应用结果（调用方拿去写任务结果、发通知）。
@@ -118,12 +120,18 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
         return Outcome { report: report_of(p, &pre_id, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::PREFLIGHT, msg, false, None, 0, 0, 0, vec![], vec![]), lines, cancelled: false };
     }
 
-    // 判一遍（文件可能又被谁动过，以现在为准）
+    // 判一遍（文件可能又被谁动过，以现在为准；正在跑的代理自身排除在普通文件替换之外）
     let installed = store::installed_manifest(&p.root);
+    let not_self = |path: &str| p.skip_self_rel.as_deref().is_none_or(|s| !path.eq_ignore_ascii_case(s));
     let decision = match (&p.manifest, &installed) {
         (Some(m), _) => {
-            let disk = installed.as_ref().map(|i| store::disk_hashes(&p.root, &i.files)).unwrap_or_default();
-            store::decide(installed.as_ref().map(|i| i.files.as_slice()).unwrap_or(&[]), &m.files, &disk, &p.overwrite_modified)
+            let inst_files: Vec<proto::UpgradeFile> = installed
+                .as_ref()
+                .map(|i| i.files.iter().filter(|f| not_self(&f.path)).cloned().collect())
+                .unwrap_or_default();
+            let new_files: Vec<proto::UpgradeFile> = m.files.iter().filter(|f| not_self(&f.path)).cloned().collect();
+            let disk = store::disk_hashes(&p.root, &inst_files);
+            store::decide(&inst_files, &new_files, &disk, &p.overwrite_modified)
         }
         (None, _) => {
             // 换回：文件清单从日志推（`last_committed_upgrade`），不需要再判
@@ -829,6 +837,7 @@ pub fn recover(root: &Path, env: &dyn Env) -> Vec<proto::UpgradeReport> {
                 by: "agent".into(),
                 from_ip: String::new(),
                 key_id: String::new(),
+                skip_self_rel: None,
             };
             let mut l = Vec::new();
             recover_ok &= restart_and_check(&p, env, &mut l);
@@ -1015,6 +1024,7 @@ mod tests {
             by: "test".into(),
             from_ip: "127.0.0.1".into(),
             key_id: "abcd1234".into(),
+            skip_self_rel: None,
         }
     }
 
@@ -1477,6 +1487,30 @@ mod tests {
         assert!(!out.report.message.contains("没停服务"), "「没停服务」说的是不用停、服务一直在跑，这里不是：{}", out.report.message);
         assert!(!out.report.stopped_services);
         assert_eq!(out.report.downtime_ms, None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skip_self_rel_leaves_running_agent_untouched_during_file_swap_and_keeps_agent_blob() {
+        let root = root_with_old_exe("skip-self");
+        std::fs::write(root.join("deploy-dash-agent.exe"), b"old-running-agent").unwrap();
+        let agent_new = b"new-agent-binary";
+        let mut p = plan(&root, &[("bin/a.exe", b"new-service"), ("deploy-dash-agent.exe", agent_new)], proto::JobKindName::Upgrade);
+        p.skip_self_rel = Some("deploy-dash-agent.exe".into());
+        if let Some(m) = p.manifest.as_mut() {
+            m.agent = Some(proto::UpgradeAgentExe {
+                kind: "headless".into(),
+                version: "0.2.0".into(),
+                sha256: apply::sha256_hex(agent_new),
+                bytes: agent_new.len() as u64,
+            });
+        }
+        let env = FakeEnv::new(&root, vec![snap(healthy(), "ok", true, 5)], vec![0, 0]);
+        let out = run(&p, &env);
+        assert_eq!(out.report.outcome, proto::UpgradeOutcome::Ok, "{}", out.report.message);
+        assert_eq!(std::fs::read(root.join("bin").join("a.exe")).unwrap(), b"new-service");
+        assert_eq!(std::fs::read(root.join("deploy-dash-agent.exe")).unwrap(), b"old-running-agent", "普通换文件阶段不碰运行中的代理 exe");
+        assert!(store::blobs_dir(&root).join(apply::sha256_hex(agent_new)).is_file(), "内容库里的代理 blob 留给后续 handover");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

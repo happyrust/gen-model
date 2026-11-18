@@ -102,14 +102,15 @@ impl DashApp {
 
     pub(crate) fn config_sheet(&self, t: &Tokens, weak: WeakEntity<DashApp>, cx: &App) -> AnyElement {
         let snap = self.st.snapshot.as_ref();
-        let running = snap.is_some_and(|s| s.services.iter().any(|x| x.pid != 0));
+        let running = snap.is_some_and(|s| s.services.iter().any(|x| x.pid != 0 || (x.svc != Svc::Database && x.state == SvcState::Ok)));
         let generated = snap.is_some_and(|s| s.backend_config_generated);
-        let locked = running || generated;
+        let locked = running || self.form.services_saving;
+        let svc_err = self.form_errors.iter().find(|(k, _)| *k == "services").map(|(_, m)| m.clone());
         let step = self.config_step;
         let stepper = Stepper::new("cfg-steps")
             .small()
             .selected_index(step)
-            .items([StepperItem::new().child("工程"), StepperItem::new().child("检查"), StepperItem::new().child("启动")]);
+            .items([StepperItem::new().child("设置"), StepperItem::new().child("检查"), StepperItem::new().child("启动")]);
 
         let body: AnyElement = if step == 0 {
             // 远程（R10）：路径是服务器上的，本机的选目录对话框没有意义，换成问代理「探测」
@@ -143,26 +144,96 @@ impl DashApp {
                 .child(h_flex().w_full().gap_2().child(div().flex_1().child(Input::new(&self.form.root).disabled(locked))).child(pick))
                 .children(probe_line)
                 .into_any_element();
+            let w_loop = weak.clone();
+            let pass_hint = if self.form.db_pass_set {
+                "已设置密码（留空保留原密码）"
+            } else {
+                "缺省留空或填数据库口令（如 root）"
+            };
+            let db_sec = section(
+                t,
+                "数据库连接",
+                v_flex()
+                    .w_full()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_start()
+                            .child(div().flex_1().child(self.field(t, "db_host", "数据库地址", Some("本机填 127.0.0.1；远程库填目标 IP"), Input::new(&self.form.db_host).disabled(locked).into_any_element())))
+                            .child(div().w(px(120.)).child(self.field(t, "port_db", "数据库端口", None, Input::new(&self.form.port_db).disabled(locked).into_any_element()))),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_start()
+                            .child(div().flex_1().child(self.field(t, "db_user", "用户名", Some("可空"), Input::new(&self.form.db_user).disabled(locked).into_any_element())))
+                            .child(div().flex_1().child(self.field(t, "db_pass", "密码", Some(pass_hint), Input::new(&self.form.db_pass).disabled(locked).into_any_element()))),
+                    ),
+            );
+            let ports_sec = section(
+                t,
+                "服务端口与监听",
+                v_flex()
+                    .w_full()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_start()
+                            .child(div().flex_1().child(self.field(t, "port_be", "后端端口", None, Input::new(&self.form.port_be).disabled(locked).into_any_element())))
+                            .child(div().flex_1().child(self.field(t, "port_rs", "rs-server 端口", None, Input::new(&self.form.port_rs).disabled(locked).into_any_element())))
+                            .child(div().flex_1().child(self.field(t, "port_fe", "前端端口", None, Input::new(&self.form.port_fe).disabled(locked).into_any_element()))),
+                    )
+                    .child(
+                        Checkbox::new("cfg-loopback")
+                            .label("仅监听本机回环地址（127.0.0.1）")
+                            .checked(self.form.loopback_only)
+                            .disabled(locked)
+                            .on_click(move |checked: &bool, _, cx| {
+                                let checked = *checked;
+                                let _ = w_loop.update(cx, |app, cx| {
+                                    app.form.loopback_only = checked;
+                                    cx.notify();
+                                });
+                            }),
+                    ),
+            );
             v_flex()
                 .w_full()
                 .gap_4()
                 .when(running, |this| {
-                    this.child(note(t, IconName::Info, "有服务在运行：先全部停止，才能改工程参数。", t.muted))
+                    this.child(note(t, IconName::Info, "有本机服务在运行：先全部停止，才能修改设置。", t.muted))
                 })
                 .when(!running && generated, |this| {
                     this.child(note(
                         t,
-                        IconName::TriangleAlert,
-                        "后端配置已经生成：这里改工程目录，后端不会跟着变。要换工程，先全部停止，把运行目录下 work\\backend\\DbOption.toml 挪走，再保存并检查。",
-                        t.warn_text,
+                        IconName::Info,
+                        "后端配置 DbOption.toml 已生成：点「保存并检查」会自动同步更新工程参数、端口与数据库连接设置。",
+                        t.muted,
                     ))
                 })
-                .child(self.field(t, "root", "E3D 工程根目录", Some(if remote { "服务器上的路径；填好点「探测」让代理核对" } else { "它下面是各个项目的文件夹" }), root_row))
-                .child(self.field(t, "name", "项目名", None, Input::new(&self.form.name).disabled(locked).into_any_element()))
-                .child(self.field(t, "dir", "文件夹名", Some("和项目名不一样时才填；只能写一段名字"), Input::new(&self.form.dir).disabled(locked).into_any_element()))
-                .child(self.field(t, "code", "项目编码", Some("整数；同时用作数据库里的命名空间"), Input::new(&self.form.code).disabled(locked).into_any_element()))
-                .child(self.field(t, "version", "E3D 版本", None, div().w(px(220.)).child(Select::new(&self.form.version).disabled(locked)).into_any_element()))
-                .child(self.field(t, "mdb", "MDB", Some("缺省 ALL：全部"), Input::new(&self.form.mdb).disabled(locked).into_any_element()))
+                .when_some(svc_err, |this, e| {
+                    this.child(note(t, IconName::CircleX, &e, t.bad_text))
+                })
+                .child(section(
+                    t,
+                    "工程参数",
+                    v_flex()
+                        .w_full()
+                        .gap_3()
+                        .child(self.field(t, "root", "E3D 工程根目录", Some(if remote { "服务器上的路径；填好点「探测」让代理核对" } else { "它下面是各个项目的文件夹" }), root_row))
+                        .child(self.field(t, "name", "项目名", None, Input::new(&self.form.name).disabled(locked).into_any_element()))
+                        .child(self.field(t, "dir", "文件夹名", Some("和项目名不一样时才填；只能写一段名字"), Input::new(&self.form.dir).disabled(locked).into_any_element()))
+                        .child(self.field(t, "code", "项目编码", Some("整数；同时用作数据库里的命名空间"), Input::new(&self.form.code).disabled(locked).into_any_element()))
+                        .child(self.field(t, "version", "E3D 版本", None, div().w(px(220.)).child(Select::new(&self.form.version).disabled(locked)).into_any_element()))
+                        .child(self.field(t, "mdb", "MDB", Some("缺省 ALL：全部"), Input::new(&self.form.mdb).disabled(locked).into_any_element())),
+                ))
+                .child(db_sec)
+                .child(ports_sec)
                 .into_any_element()
         } else if self.st.doctor_running {
             v_flex()
@@ -225,7 +296,7 @@ impl DashApp {
                 .justify_end()
                 .gap_2()
                 .child(Button::new("cfg-cancel").ghost().label("取消").on_click(act(&weak, |a, w, c| a.close_sheet(w, c))))
-                .child(Button::new("cfg-save").primary().label("保存并检查").disabled(locked).on_click(act(&weak, |a, w, c| a.save_and_check(w, c))))
+                .child(Button::new("cfg-save").primary().label("保存并检查").loading(self.form.services_saving).disabled(locked).on_click(act(&weak, |a, w, c| a.save_and_check(w, c))))
         } else {
             h_flex()
                 .w_full()

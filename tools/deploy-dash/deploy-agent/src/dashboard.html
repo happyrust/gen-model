@@ -278,8 +278,10 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
 .svc-ico{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:6px;flex:none;background:var(--soft);color:var(--ink2)}
 .svc-ico svg{width:16px;height:16px}
 .svc-text{display:flex;flex-direction:column;align-items:flex-start;min-width:0;line-height:1.3}
-.svc-ttl{height:auto;padding:0;border:0;border-radius:2px;background:none;font-weight:500;color:var(--ink)}
+.svc-ttl{display:inline-flex;align-items:center;gap:4px;height:auto;padding:0;border:0;border-radius:2px;background:none;font-weight:500;color:var(--ink)}
+.svc-ttl .ico{color:var(--muted)}
 .svc-ttl:hover{background:none;text-decoration:underline}
+.svc-ttl:hover .ico{color:var(--ink)}
 .svc-sub{font-size:12px;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
 .st{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;cursor:default}
 .st .ico{color:var(--muted)}
@@ -1083,6 +1085,7 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
           <button type="button" class="seg-btn active" data-svc="backend" onclick="switchUpgradeSvc('backend')">后端</button>
           <button type="button" class="seg-btn" data-svc="rs_server" onclick="switchUpgradeSvc('rs_server')">rs-server</button>
           <button type="button" class="seg-btn" data-svc="frontend" onclick="switchUpgradeSvc('frontend')">前端</button>
+          <button type="button" class="seg-btn" data-svc="release" onclick="switchUpgradeSvc('release')">整包与历史</button>
         </div>
         <button class="icon-btn" onclick="closeUpgradeModal()" aria-label="关闭"><svg class="ico" aria-hidden="true"><use href="#i-x"/></svg></button>
       </div>
@@ -1124,20 +1127,33 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
       </div>
 
       <div class="up-source">
-        <div class="up-source-title">新版本从哪来：从本机选文件上传，或填服务器上的路径</div>
+        <div class="up-source-title" id="up-source-title">新版本从哪来：从本机选文件上传，或填服务器上的路径</div>
         <div class="up-row">
           <input type="file" id="up-file-single" class="hidden" accept=".exe,.zip" onchange="onPickSingleUpgradeFile(this.files)">
           <input type="file" id="up-file-dir" class="hidden" webkitdirectory multiple onchange="onPickFrontendDir(this.files)">
+          <input type="file" id="up-file-release-dir" class="hidden" webkitdirectory multiple onchange="onPickReleaseDir(this.files)">
           <button type="button" id="btn-pick-file" onclick="document.getElementById('up-file-single').click()">选择本地程序或 .zip</button>
           <button type="button" id="btn-pick-fedir" onclick="document.getElementById('up-file-dir').click()">选择前端 www / dist 目录</button>
-          <button type="button" class="ghost" onclick="clearServiceStage()">清除暂存</button>
+          <button type="button" id="btn-pick-reldir" class="hidden" onclick="document.getElementById('up-file-release-dir').click()">选择整包发布目录（含 release.json）</button>
+          <button type="button" id="btn-clear-stage" class="ghost" onclick="clearServiceStage()">清除暂存</button>
         </div>
         <div id="up-local-pick-note" class="field-msg"></div>
-        <div class="up-row">
+        <div class="up-row" id="up-server-path-row">
           <input type="text" id="up-server-path" aria-label="服务器上的路径" placeholder="或填服务器上的文件或发布包目录，如 D:\releases\...\bin\aios-database.exe">
           <button type="button" onclick="compareServerPath(false)">路径对比</button>
           <button type="button" onclick="compareServerPath(true)">从服务器路径暂存</button>
         </div>
+      </div>
+
+      <div id="up-release-extra" class="up-source hidden">
+        <div class="up-source-title">整包升级选项与历史记录（/v1/upgrade/*）</div>
+        <div class="up-row">
+          <label class="check"><input type="checkbox" id="up-rel-inc-agent" checked><span>附带升级无界面代理（deploy-dash-agent）</span></label>
+          <label class="check"><input type="checkbox" id="up-rel-allow-storage"><span>允许库版本变更（需重建库）</span></label>
+          <label class="check"><input type="checkbox" id="up-rel-overwrite"><span>覆盖本机改过的文件</span></label>
+          <label class="check"><input type="checkbox" id="up-rel-ignore-unhealthy"><span>忽略升级前异常服务</span></label>
+        </div>
+        <div id="up-history-box" class="field-msg">暂无升级历史</div>
       </div>
 
       <div id="up-progress-wrap" class="hidden">
@@ -1252,7 +1268,30 @@ function normalizeServerBase(raw) {
   }
 }
 
-let token = localStorage.getItem(TOKEN_KEY) || '';
+function consumeUrlHashToken(locObj, histObj, storeObj) {
+  const loc = locObj || (typeof location !== 'undefined' ? location : null);
+  const hist = histObj || (typeof window !== 'undefined' ? window.history : null);
+  const store = storeObj || (typeof localStorage !== 'undefined' ? localStorage : null);
+  try {
+    const rawHash = String((loc && loc.hash) || '');
+    if (!rawHash || rawHash.length <= 1) return '';
+    const params = new URLSearchParams(rawHash.slice(1));
+    const fromHash = (params.get('token') || '').trim();
+    if (!fromHash) return '';
+    params.delete('token');
+    const rest = params.toString();
+    const clean = String(loc.pathname || '/') + String(loc.search || '') + (rest ? '#' + rest : '');
+    if (hist && typeof hist.replaceState === 'function') {
+      hist.replaceState(null, '', clean);
+    }
+    if (store) store.setItem(TOKEN_KEY, fromHash);
+    return fromHash;
+  } catch (_) {
+    return '';
+  }
+}
+
+let token = consumeUrlHashToken() || localStorage.getItem(TOKEN_KEY) || '';
 let activeBase = normalizeServerBase(localStorage.getItem(ACTIVE_SERVER_KEY) || '');
 if (activeBase === location.origin) activeBase = '';
 let switchEpoch = 0;
@@ -1399,6 +1438,7 @@ async function removeSavedServer(base) {
   delete fleetCache[base];
   delete upgradeKeys[base];
   delete upgradeInventory[base];
+  delete upgradeHistory[base];
   if (activeBase === base) switchTargetServer('');
   else renderServerSelect();
 }
@@ -1458,6 +1498,7 @@ function switchTargetServer(base, tok) {
   svcVersions = {};
   svcCompareMap = {};
   localComparisons = {};
+  releaseSelection = null;
   setText('pkg-cmp-summary', '');
   needsToken = false;
   conn = newConn();
@@ -1572,9 +1613,26 @@ async function testServerModalConnection() {
     if (!ir.ok) throw new Error('/v1/info 返回 HTTP ' + ir.status);
     const info = await ir.json();
     if (!info || info.schema !== 1) throw new Error('/v1/info 协议版本不兼容');
+    let writeModeNote = '';
+    try {
+      const wr = await fetch((targetBase || '') + '/v1/refresh', {
+        method: 'POST',
+        headers: Object.assign({ 'Content-Type': 'application/json' }, headers),
+        body: '{}',
+        signal: timeoutSignal(4000)
+      });
+      if (wr.status === 401) {
+        if (tok) {
+          throw new Error(`代理在线（v${ping.agent_version || '—'}），但所填访问令牌无效 (401)`);
+        }
+        writeModeNote = ' · 免令牌只读（执行操作需填令牌）';
+      }
+    } catch (we) {
+      if (we && /401/.test(we.message)) throw we;
+    }
     const rtt = Math.max(1, Math.round(performance.now() - t0));
     msgEl.className = 'field-msg ok';
-    msgEl.textContent = `✓ 连接成功 · 代理 ${info.agent_version || ping.agent_version || '—'} · 站点 ${info.name || '未命名'} · stack ${info.stack_version || '—'} · ${info.backend || ''} · ${rtt} ms`;
+    msgEl.textContent = `✓ 连接成功 · 代理 ${info.agent_version || ping.agent_version || '—'} · 站点 ${info.name || '未命名'} · stack ${info.stack_version || '—'} · ${info.backend || ''}${writeModeNote} · ${rtt} ms`;
   } catch (e) {
     msgEl.className = 'field-msg err';
     msgEl.textContent = '✕ ' + (e && e.message ? e.message : '连不上');
@@ -2019,6 +2077,8 @@ let svcVersions = {};       // name -> ServiceVersionEntry
 let svcCompareMap = {};     // name -> { artifact, diff }（仅路径对比 stage:false 临时态，绝不写进 staged）
 let localComparisons = {};  // name -> { artifact, diff, kind, file, files }
 let upgradeInventory = {};  // base -> UpgradeInventory
+let upgradeHistory = {};    // base -> UpgradeReport[]
+let releaseSelection = null; // { release, components, files, agent, releaseJsonBytes, releaseJsonSha, byRel, dirName }
 let upgradeKeys = {};       // base -> 64位十六进制密钥（仅存内存，不写 localStorage）
 let upgradeModalSvc = 'backend';
 let upgradeBusy = false;
@@ -2487,6 +2547,30 @@ function setLink(id, url, why) {
     setTip(a, why || '');
   }
 }
+function rsServerDownReason(rs) {
+  if (!rs) return 'rs-server 没在跑';
+  return rs.state === 'stopped' ? 'rs-server 没在跑'
+    : rs.state === 'bad' ? `rs-server 异常（${reasonPhrase(rs)}）`
+    : rs.reason_code === 'waiting_storage_version' ? 'rs-server 在等库版本一致'
+    : 'rs-server 还没起好';
+}
+function hostPortUrl(port) {
+  try {
+    const base = activeBase || location.origin || `${location.protocol}//${location.hostname}`;
+    const u = new URL(base);
+    return safeUrl(`${u.protocol}//${u.hostname}:${port}/`);
+  } catch (_) {
+    return '';
+  }
+}
+function serviceWebUrl(s, st) {
+  if (!s) return '';
+  const urls = (st && st.urls) || {};
+  if (s.name === 'rs_server') return safeUrl(urls.rs_server) || (s.port ? hostPortUrl(s.port) : '');
+  if (s.name === 'frontend') return safeUrl(urls.frontend) || hostPortUrl(s.port || 3100);
+  if (s.name === 'backend') return safeUrl(urls.backend) || (s.port ? hostPortUrl(s.port) : '');
+  return '';
+}
 // plant-ui 网页版：启用了 rs-server 的站点用它根路径上那份（和它的接口同源，提资能用），它没起好时置灰并说原因；
 // 这时后端根路径另列为「后端界面」（后端自带的 plant-ui 和配置向导）。没启用 rs-server 的站点还是后端自带的那份。
 function plantUiLinks(st) {
@@ -2495,11 +2579,7 @@ function plantUiLinks(st) {
   if (!rs || rs.enabled === false || rs.state === 'disabled' || !safeUrl(urls.rs_server)) return { plantUi: urls.backend || '', why: '', backend: '' };
   const backend = urls.backend || '';
   if (rs.state === 'ok') return { plantUi: urls.rs_server, why: '', backend };
-  const now = rs.state === 'stopped' ? 'rs-server 没在跑'
-    : rs.state === 'bad' ? `rs-server 异常（${reasonPhrase(rs)}）`
-    : rs.reason_code === 'waiting_storage_version' ? 'rs-server 在等库版本一致'
-    : 'rs-server 还没起好';
-  return { plantUi: '', why: `${now}，起好后才能打开 plant-ui 网页版。后端自带的 plant-ui 在「后端界面」里。`, backend };
+  return { plantUi: '', why: `${rsServerDownReason(rs)}，起好后才能打开 plant-ui 网页版。后端自带的 plant-ui 在「后端界面」里。`, backend };
 }
 function fmtShortTime(s) {
   const t = parseTs(s);
@@ -3003,8 +3083,12 @@ function svcRow(s, st, ctx) {
   const pid = enabled ? (proc ? 'PID ' + s.pid : 'PID —') : '';
   const subHtml = esc(port) + (pid ? `<span class="svc-pid">${port ? ' · ' : ''}${esc(pid)}</span>` : '') || '—';
   const subTip = proc && s.ours === false ? '这个进程不是本套起的' : '';
+  const rsOpenUrl = s.name === 'rs_server' && enabled && s.state === 'ok' ? serviceWebUrl(s, st) : '';
+  const ttlAttr = s.name === 'rs_server'
+    ? `data-open-svc="${n}" data-tip="${esc(rsOpenUrl ? `打开 rs-plant（${rsOpenUrl}）` : (enabled ? `${rsServerDownReason(s)}，点击看日志` : `看 ${title} 的日志`))}"`
+    : `data-log="${n}" data-tip="看 ${esc(title)} 的日志"`;
   const c0 = `<div class="svc-name"><span class="svc-ico">${svcIcon(s.name)}</span><span class="svc-text">`
-    + `<button type="button" class="svc-ttl" data-log="${n}" data-tip="看 ${esc(title)} 的日志">${esc(title)}</button>`
+    + `<button type="button" class="svc-ttl" ${ttlAttr}>${esc(title)}${rsOpenUrl ? icon('ext', 'sm') : ''}</button>`
     + `<span class="svc-sub"${subTip ? ` data-tip="${subTip}"` : ''}>${subHtml}</span></span></div>`;
 
   const c1 = svcStateCell(s, ctx, busyWord);
@@ -3106,6 +3190,11 @@ function openSvcMenu(name, anchor) {
   const restartOff = busy ? off : (stopBlocked ? ` aria-disabled="true" data-tip="${esc(singleStopDisabledTip())}"` : '');
   const enabled = s.enabled !== false && s.state !== 'disabled';
   const items = [`<button type="button" class="pop-item" role="menuitem" data-pop-act="log" data-svc="${n}">${icon('file')}看日志</button>`];
+  const webUrl = enabled ? serviceWebUrl(s, st) : '';
+  if (webUrl) {
+    const webOff = s.state !== 'ok' ? ` aria-disabled="true" data-tip="${esc(s.name === 'rs_server' ? rsServerDownReason(s) : '服务还没起好')}"` : '';
+    items.push(`<button type="button" class="pop-item" role="menuitem"${webOff} data-pop-act="open-web" data-svc="${n}">${icon('ext')}${s.name === 'rs_server' ? '打开 rs-plant' : '打开网页'}</button>`);
+  }
   if (enabled) {
     items.push(s.state === 'stopped'
       ? `<button type="button" class="pop-item" role="menuitem"${off} data-pop-act="start" data-svc="${n}">${icon('play')}启动</button>`
@@ -3747,7 +3836,7 @@ async function runJob(kind, args, confirmReq) {
 async function confirmRebuildRooms() {
   const ok = await askConfirm({
     title: '重新初始化房间模型？',
-    body: '会重新读取房间数据、预热网格，并重算房间关系。进行期间不能生成模型，做完才能继续。',
+    body: '会删掉全部库的房间数据（含已经生成过模型的库），再重新读取房间数据、预热网格、逐库重算房间关系。进行期间不能生成模型，做完才能继续。',
     okLabel: '重新初始化',
     danger: true
   });
@@ -3790,22 +3879,30 @@ async function toggleQueue() {
 }
 function openFrontend() {
   const st = lastStatus;
-  let url = safeUrl(st && st.urls && st.urls.frontend);
-  if (!url) {
-    const fe = ((st && st.services) || []).find(s => s.name === 'frontend');
-    let host = location.hostname;
-    let proto = location.protocol;
-    if (activeBase) {
-      try {
-        const u = new URL(activeBase);
-        host = u.hostname;
-        proto = u.protocol;
-      } catch (_) {}
-    }
-    url = safeUrl(`${proto}//${host}:${(fe && fe.port) || 3100}/`);
-  }
+  const fe = ((st && st.services) || []).find(s => s.name === 'frontend');
+  const url = serviceWebUrl(fe || { name: 'frontend', port: 3100 }, st);
   if (!url) {
     toast('前端链接无效或不安全', 'bad');
+    return;
+  }
+  window.open(url, '_blank', 'noopener,noreferrer');
+}
+function openServiceWeb(svc, switchLog = false) {
+  const st = lastStatus;
+  const s = ((st && st.services) || []).find(x => x.name === svc);
+  if (switchLog) setLogSource(svc);
+  if (!s || s.enabled === false || s.state === 'disabled') {
+    toast(`${(s && s.title) || svc} 未启用`, 'info');
+    return;
+  }
+  if (s.state !== 'ok') {
+    const why = svc === 'rs_server' ? rsServerDownReason(s) : `${s.title || svc} 还没起好`;
+    toast(`${why}，起好后才能打开`, 'warn');
+    return;
+  }
+  const url = serviceWebUrl(s, st);
+  if (!url) {
+    toast('页面地址无效或不安全', 'bad');
     return;
   }
   window.open(url, '_blank', 'noopener,noreferrer');
@@ -4145,6 +4242,11 @@ let cfgFlashTimer = 0;
 let cfgSpyLockUntil = 0;
 // 正在进行的那次读取（loadConfig 记下、读完清掉）；没有在读就是 null
 let cfgLoading = null;
+let cfgSaving = false;
+
+function isLocalServiceRunning(s) {
+  return !!(s && (s.pid > 0 || (s.name !== 'database' && s.state === 'ok')));
+}
 
 function setCfgNavActive(grp) {
   document.querySelectorAll('#cfg-nav [data-cfg-goto]').forEach(b => {
@@ -4266,15 +4368,15 @@ function setSelectValueWithFallback(id, val, defVal) {
 function renderConfigExtras(cfg) {
   const bc = (cfg && cfg.backend_config) || {};
   const generated = !!(bc.generated || (lastStatus && lastStatus.backend_config_generated));
-  const anyRun = !!(lastStatus && (lastStatus.services || []).some(s => s.pid > 0 || s.state === 'ok'));
+  const anyRun = !!(lastStatus && (lastStatus.services || []).some(isLocalServiceRunning));
   setHidden('cfg-lock-banner', !generated && !anyRun);
   if (generated || anyRun) {
     const parts = [];
     if (generated) {
-      parts.push('后端配置（work/backend/DbOption.toml）已生成并处于默认锁定状态：仅保存 stack.toml 不会自动重新生成已存在的 DbOption.toml；如需同步端口/工程参数或重新部署，请点「保存并重新部署」。');
+      parts.push('后端配置（DbOption.toml）已生成：保存设置时会同步更新端口、工程参数与数据库连接项；若需使运行中服务生效，请点「保存并重新部署」。');
     }
     if (anyRun) {
-      parts.push('当前有服务在运行：「只保存」会被代理拒绝，请先「全部停止」或直接使用「保存并重新部署」。');
+      parts.push('当前有本机服务在运行：「只保存」会被代理拒绝，请先「全部停止」或直接使用「保存并重新部署」。');
     }
     setText('cfg-lock-text', parts.join(' '));
   }
@@ -4373,9 +4475,9 @@ function readServicesForm() {
     rs_server: Number(byId('cfg-port-rs').value),
     frontend: Number(byId('cfg-port-fe').value),
     loopback_only: byId('cfg-loopback').value === 'true',
-    database_host: dbHost
+    database_host: dbHost,
+    database_user: dbUser
   };
-  if (dbUser) out.database_user = dbUser;
   if (dbPass) out.database_password = dbPass;
   return out;
 }
@@ -4422,7 +4524,7 @@ function validateProjectAndPorts(proj, svcs, requireProject, guardObj) {
     if (val == null || val === '') continue;
     const s = String(val);
     if (s.length > 260) return `${label} 不能超过 260 个字符`;
-    if (/["\\\x00-\x1f\x7f]/.test(s)) return `${label} 不能包含双引号、反斜杠或控制字符`;
+    if (/[\x00-\x1f\x7f]/.test(s)) return `${label} 不能包含控制字符`;
   }
   const ports = [
     ['数据库', svcs.database],
@@ -4486,6 +4588,7 @@ async function waitJobDone(jobId, timeoutMs = 120000, overrideBase = null, overr
 }
 
 async function saveConfigOnly() {
+  if (cfgSaving) return;
   const msg = byId('cfg-msg');
   const proj = readConfigForm();
   const svcs = readServicesForm();
@@ -4497,15 +4600,25 @@ async function saveConfigOnly() {
   }
   const ok = await askConfirm({
     title: '保存全部设置？',
-    body: '会把各服务分组里的设置一起写入 stack.toml 并运行自检（要求所有服务当前已停止）。',
+    body: '会把各服务分组里的设置一起写入 stack.toml 并运行自检（要求本机服务当前已停止）。',
     okLabel: '保存设置'
   });
-  if (!ok) return;
+  if (!ok || cfgSaving) return;
 
   const base = activeBase, ep = switchEpoch;
+  const redeployBtn = byId('btn-save-redeploy');
+  cfgSaving = true;
+  if (redeployBtn) redeployBtn.disabled = true;
   try {
     msg.className = 'form-msg';
-    msg.textContent = '1/2 正在保存工程参数并自检…';
+    msg.textContent = '1/2 正在保存服务端口与数据库设置…';
+    await api('/v1/config/services', {
+      method: 'PUT',
+      body: JSON.stringify(svcs)
+    }, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
+
+    msg.textContent = '2/2 正在保存工程参数并自检…';
     const res = await api('/v1/config/project', {
       method: 'PUT',
       body: JSON.stringify(Object.assign({}, proj, { confirm: true, note: 'web-dashboard' }))
@@ -4515,12 +4628,6 @@ async function saveConfigOnly() {
     if (jid) await waitJobDone(jid, 60000, base, null, ep);
     if (base !== activeBase || ep !== switchEpoch) return;
 
-    msg.textContent = '2/2 正在保存服务端口…';
-    await api('/v1/config/services', {
-      method: 'PUT',
-      body: JSON.stringify(svcs)
-    }, base);
-    if (base !== activeBase || ep !== switchEpoch) return;
     msg.className = 'form-msg field-msg ok';
     msg.textContent = '设置已保存并同步到底层配置';
     refreshNow(base);
@@ -4529,10 +4636,14 @@ async function saveConfigOnly() {
     if (base !== activeBase || ep !== switchEpoch) return;
     msg.className = 'form-msg field-msg err';
     msg.textContent = '保存失败: ' + e.message;
+  } finally {
+    cfgSaving = false;
+    if (redeployBtn) redeployBtn.disabled = false;
   }
 }
 
 async function saveAndRedeploy() {
+  if (cfgSaving) return;
   const msg = byId('cfg-msg');
   const btn = byId('btn-save-redeploy');
   const proj = readConfigForm();
@@ -4545,18 +4656,19 @@ async function saveAndRedeploy() {
   }
   const ok = await askConfirm({
     title: '保存并重新部署？',
-    body: '会先停止所有在运行的服务，写入工程和端口配置并自检，然后重新启动全套服务。',
+    body: '会先停止所有在运行的本机服务，写入端口和工程配置并自检，然后重新启动全套服务。',
     okLabel: '保存并重新部署',
     danger: true
   });
-  if (!ok) return;
+  if (!ok || cfgSaving) return;
 
   const base = activeBase, ep = switchEpoch;
-  btn.disabled = true;
+  cfgSaving = true;
+  if (btn) btn.disabled = true;
   try {
     const st = await api('/v1/status', {}, base);
     if (base !== activeBase || ep !== switchEpoch) return;
-    const anyUp = (st.services || []).some(s => s.pid > 0 || s.state === 'ok');
+    const anyUp = (st.services || []).some(isLocalServiceRunning);
     if (anyUp) {
       msg.className = 'form-msg';
       msg.textContent = '1/4 正在停止运行中的服务…';
@@ -4569,20 +4681,20 @@ async function saveAndRedeploy() {
       if (base !== activeBase || ep !== switchEpoch) return;
     }
     msg.className = 'form-msg';
-    msg.textContent = '2/4 正在保存工程参数并自检…';
+    msg.textContent = '2/4 正在保存服务端口并同步底层配置…';
+    await api('/v1/config/services', {
+      method: 'PUT',
+      body: JSON.stringify(svcs)
+    }, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
+
+    msg.textContent = '3/4 正在保存工程参数并自检…';
     const cj = await api('/v1/config/project', {
       method: 'PUT',
       body: JSON.stringify(Object.assign({}, proj, { confirm: true, note: 'web-redeploy' }))
     }, base);
     if (base !== activeBase || ep !== switchEpoch) return;
     await waitJobDone(cj.job_id != null ? cj.job_id : (cj.job && cj.job.id != null ? cj.job.id : cj.id), 90000, base, null, ep);
-    if (base !== activeBase || ep !== switchEpoch) return;
-
-    msg.textContent = '3/4 正在保存服务端口并同步底层配置…';
-    await api('/v1/config/services', {
-      method: 'PUT',
-      body: JSON.stringify(svcs)
-    }, base);
     if (base !== activeBase || ep !== switchEpoch) return;
 
     msg.textContent = '4/4 正在重新启动全栈服务…';
@@ -4601,7 +4713,8 @@ async function saveAndRedeploy() {
     msg.className = 'form-msg field-msg err';
     msg.textContent = '重新部署失败: ' + e.message;
   } finally {
-    btn.disabled = false;
+    cfgSaving = false;
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -4773,10 +4886,10 @@ async function createAndStartSite() {
     frontend: Number(byId('site-port-fe').value),
     loopback_only: byId('site-loopback').value === 'true',
     database_host: dbHost,
+    database_user: dbUser,
     stack_name: byId('site-stack-name').value.trim() || null,
     reset_work: byId('site-reset-work').checked
   };
-  if (dbUser) svcs.database_user = dbUser;
   if (dbPass) svcs.database_password = dbPass;
   const vErr = validateProjectAndPorts(proj, svcs, true, base === activeBase ? lastConfigGuard : null);
   if (vErr) {
@@ -4790,7 +4903,7 @@ async function createAndStartSite() {
   try {
     const st = await api('/v1/status', { silentAuth: true }, base, tok);
     if (ep !== switchEpoch) return;
-    const anyUp = (st.services || []).some(s => s.pid > 0 || s.state === 'ok');
+    const anyUp = (st.services || []).some(isLocalServiceRunning);
     if (anyUp || svcs.reset_work) {
       const warnParts = [];
       if (anyUp) warnParts.push('会先停止目标服务器上正在运行的服务');
@@ -4817,7 +4930,15 @@ async function createAndStartSite() {
       if (ep !== switchEpoch) return;
     }
     msg.className = 'form-msg';
-    msg.textContent = '2/4 正在写入目标服务器工程参数并自检…';
+    msg.textContent = '2/4 正在配置目标服务器端口与工作区…';
+    await api('/v1/config/services', {
+      method: 'PUT',
+      silentAuth: true,
+      body: JSON.stringify(svcs)
+    }, base, tok);
+    if (ep !== switchEpoch) return;
+
+    msg.textContent = '3/4 正在写入目标服务器工程参数并自检…';
     const cj = await api('/v1/config/project', {
       method: 'PUT',
       silentAuth: true,
@@ -4825,14 +4946,6 @@ async function createAndStartSite() {
     }, base, tok);
     if (ep !== switchEpoch) return;
     await waitJobDone(cj.job_id != null ? cj.job_id : (cj.job && cj.job.id != null ? cj.job.id : cj.id), 90000, base, tok, ep);
-    if (ep !== switchEpoch) return;
-
-    msg.textContent = '3/4 正在配置目标服务器端口与工作区…';
-    await api('/v1/config/services', {
-      method: 'PUT',
-      silentAuth: true,
-      body: JSON.stringify(svcs)
-    }, base, tok);
     if (ep !== switchEpoch) return;
 
     msg.textContent = '4/4 正在启动目标服务器全栈服务…';
@@ -5241,6 +5354,7 @@ function openUpgradeModal(svc) {
   renderUpgradeModal();
   syncUpgradeTabs();
   loadUpgradeInventory();
+  loadUpgradeHistory();
   loadServiceVersions(true);
 }
 
@@ -5262,15 +5376,99 @@ function switchUpgradeSvc(svc) {
   if (upgradeBusy) { toast('正在传输或升级，做完再换服务', 'info'); return; }
   upgradeModalSvc = svc;
   setHidden('up-progress-wrap', true);
+  if (svc === 'release') {
+    loadUpgradeInventory();
+    loadUpgradeHistory();
+  }
   renderUpgradeModal();
   syncUpgradeTabs();
+}
+
+function renderReleaseHistoryHtml(items) {
+  if (!Array.isArray(items) || !items.length) return '暂无整包升级与回滚记录';
+  return items.slice(0, 6).map(it => {
+    const outcome = it.outcome === 'ok' ? '✓ 成功' : it.outcome === 'rolled_back' ? '↺ 已换回' : it.outcome === 'nothing_to_do' ? '· 无需变更' : '✕ 失败';
+    const ver = (it.from && it.from.version ? it.from.version : '—') + ' → ' + (it.to && it.to.version ? it.to.version : '—');
+    const when = fmtDateTime(it.finished_at || it.started_at || '');
+    return `<div><span class="cell-mono">${esc(when)}</span> · <strong>${esc(outcome)}</strong> · ${esc(ver)} · ${esc(it.message || '')}</div>`;
+  }).join('');
 }
 
 function renderUpgradeModal() {
   const svc = upgradeModalSvc;
   syncUpgradeTabs();
+  const isRel = svc === 'release';
   const feBtn = byId('btn-pick-fedir');
   const pickBtn = byId('btn-pick-file');
+  const relBtn = byId('btn-pick-reldir');
+  setHidden('btn-pick-reldir', !isRel);
+  setHidden('btn-clear-stage', isRel);
+  setHidden('up-server-path-row', isRel);
+  setHidden('up-release-extra', !isRel);
+
+  if (isRel) {
+    feBtn.classList.add('hidden');
+    pickBtn.classList.add('hidden');
+    if (relBtn) relBtn.classList.remove('hidden');
+    setText('up-source-title', '选择本机解开的整包发布目录（含 release.json）：按内容去重上传并支持代理自更新');
+    const keySlot = activeBase || '';
+    const inv = upgradeInventory[keySlot];
+    const rel = inv && inv.release ? inv.release : null;
+    const ag = inv && inv.agent_exe ? inv.agent_exe : null;
+    byId('up-cur-tag').textContent = inv && inv.managed ? '已托管整包' : '未托管';
+    byId('up-cur-ver').textContent = rel ? `${rel.version || '--'}${rel.channel ? ' (' + rel.channel + ')' : ''}` : '--';
+    byId('up-cur-build').textContent = (rel && rel.name) || '--';
+    byId('up-cur-path').textContent = ag ? `代理 ${ag.kind || ''} v${ag.version || '--'}` : '--';
+    byId('up-cur-bytes').textContent = inv && Array.isArray(inv.components) ? `${inv.components.length} 个部件` : '--';
+    byId('up-cur-time').textContent = (rel && rel.created_at) || '--';
+    byId('up-cur-sha').textContent = (inv && (inv.release_json_sha256 || inv.digest)) || '--';
+
+    const sel = releaseSelection;
+    byId('up-new-tag').textContent = sel ? '待整包升级' : '未选择';
+    byId('up-new-ver').textContent = sel ? `${sel.release.version}${sel.release.channel ? ' (' + sel.release.channel + ')' : ''}` : '--';
+    byId('up-new-build').textContent = sel ? (sel.release.name || '--') : '--';
+    byId('up-new-path').textContent = sel ? `${sel.dirName} (${sel.files.length} 个文件)` : '--';
+    byId('up-new-bytes').textContent = sel ? fmtBytesMB(sel.totalBytes) : '--';
+    byId('up-new-time').textContent = sel ? (sel.release.created_at || '--') : '--';
+    byId('up-new-sha').textContent = sel ? sel.releaseJsonSha : '--';
+
+    const noteEl = byId('up-local-pick-note');
+    noteEl.textContent = sel
+      ? `已载入整包目录 ${sel.dirName}：部件 ${(sel.components || []).length} 个，文件 ${sel.files.length} 个${sel.agent ? '，含无界面代理 ' + sel.agent.version : ''}`
+      : '请选择包含 release.json 的离线发布包解压目录（或使用下方按钮回滚最近一次整包升级）。';
+
+    const banner = byId('up-diff-banner');
+    if (inv && !inv.managed) {
+      banner.className = 'cmp-diff-banner changed';
+      banner.textContent = '当前服务器根目录下没有 release.json：暂不支持整包会话升级，请切回单服务页签推送。';
+    } else if (sel) {
+      banner.className = 'cmp-diff-banner upgrade';
+      banner.textContent = `准备从 ${rel ? rel.version : '当前版本'} 升级到 ${sel.release.version}`;
+    } else {
+      banner.className = 'cmp-diff-banner';
+      banner.textContent = '整包升级与历史回滚（对齐桌面端 /v1/upgrade/* 事务状态机）';
+    }
+
+    const histBox = byId('up-history-box');
+    if (histBox) setHtml('up-history-box', renderReleaseHistoryHtml(upgradeHistory[keySlot] || []));
+
+    const canRb = !!(inv && inv.can_rollback);
+    const rbBtn = byId('btn-up-rollback');
+    rbBtn.classList.toggle('hidden', !canRb);
+    rbBtn.disabled = !canRb || upgradeBusy;
+    setTip(rbBtn, canRb ? '整包回滚到上一次成功提交的版本备份' : '暂无可回滚的整包备份');
+
+    byId('btn-up-stage-only').classList.add('hidden');
+    byId('btn-up-apply').disabled = !sel || !(inv && inv.managed) || upgradeBusy;
+    byId('btn-up-apply').textContent = '推送整包并升级…';
+    renderUpgradeKeyStatus();
+    return;
+  }
+
+  pickBtn.classList.remove('hidden');
+  byId('btn-up-stage-only').classList.remove('hidden');
+  byId('btn-up-apply').textContent = '推送并立即升级…';
+  setText('up-source-title', '新版本从哪来：从本机选文件上传，或填服务器上的路径');
   if (svc === 'frontend') {
     feBtn.classList.remove('hidden');
     pickBtn.textContent = '选择 frontend zip 包';
@@ -5369,7 +5567,7 @@ function renderUpgradeKeyStatus() {
     el.textContent = '读取服务端升级状态失败：' + inv._err;
     return;
   }
-  if (!inv.enabled) {
+  if (inv.managed !== false && !inv.enabled) {
     el.className = 'field-msg warn';
     el.textContent = '服务端要求升级密钥（[upgrade] require_key = true），但没有 upgrade.key：先在服务器运行 upgrade-key。';
     return;
@@ -5416,6 +5614,117 @@ async function loadUpgradeInventory() {
     upgradeInventory[key] = { _err: errWhy(e) };
   }
   renderUpgradeKeyStatus();
+  if (upgradeModalSvc === 'release' && !byId('svc-upgrade-modal').classList.contains('hidden')) {
+    renderUpgradeModal();
+  }
+}
+
+async function loadUpgradeHistory() {
+  const base = activeBase, ep = switchEpoch;
+  const key = base || '';
+  try {
+    const res = await api('/v1/upgrade/history?limit=10', { silentAuth: true }, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
+    upgradeHistory[key] = (res && Array.isArray(res.items)) ? res.items : [];
+  } catch (_) {
+    if (base !== activeBase || ep !== switchEpoch) return;
+    upgradeHistory[key] = [];
+  }
+  if (upgradeModalSvc === 'release' && !byId('svc-upgrade-modal').classList.contains('hidden')) {
+    renderUpgradeModal();
+  }
+}
+
+async function onPickReleaseDir(fileList) {
+  const arr = Array.from(fileList || []);
+  const inp = byId('up-file-release-dir');
+  if (!arr.length) return;
+  try {
+    const relOf = f => {
+      const rp = String(f.webkitRelativePath || f.name || '').replace(/\\/g, '/');
+      const slash = rp.indexOf('/');
+      return slash >= 0 ? rp.slice(slash + 1) : rp;
+    };
+    const firstRp = String(arr[0].webkitRelativePath || '').replace(/\\/g, '/');
+    const dirName = firstRp.includes('/') ? firstRp.split('/')[0] : '本地发布目录';
+    const byRel = new Map();
+    const byShaHint = new Map();
+    for (const f of arr) {
+      const r = relOf(f);
+      if (r) byRel.set(r, f);
+    }
+    const rjFile = byRel.get('release.json');
+    if (!rjFile) {
+      toast('所选目录根下没有找到 release.json（请选择由 New-StackRelease 生成的解压目录）', 'bad');
+      return;
+    }
+    const rjBytes = new Uint8Array(await rjFile.arrayBuffer());
+    const rjText = new TextDecoder('utf-8').decode(rjBytes).replace(/^\uFEFF/, '');
+    const doc = JSON.parse(rjText);
+    if (!doc || !doc.version || !Array.isArray(doc.files) || !doc.files.length) {
+      toast('release.json 缺少 version 或 files 清单', 'bad');
+      return;
+    }
+    const rjSha = sha256Hex(rjBytes);
+    let totalBytes = rjBytes.length;
+    const filesOut = [];
+    for (const f of doc.files) {
+      if (!f || !f.path || !f.sha256) continue;
+      const diskF = byRel.get(f.path);
+      if (!diskF) {
+        toast(`发布目录缺少清单声明的文件：${f.path}`, 'bad');
+        return;
+      }
+      const bLen = Number(f.bytes || diskF.size || 0);
+      totalBytes += bLen;
+      filesOut.push({ path: String(f.path), bytes: bLen, sha256: String(f.sha256).toLowerCase() });
+      byShaHint.set(String(f.sha256).toLowerCase(), diskF);
+    }
+    let agentObj = null;
+    if (doc.agent && doc.agent.sha256) {
+      const agSha = String(doc.agent.sha256).toLowerCase();
+      agentObj = {
+        kind: String(doc.agent.kind || 'headless'),
+        version: String(doc.agent.version || ''),
+        sha256: agSha,
+        bytes: Number(doc.agent.bytes || 0)
+      };
+      if (!byShaHint.has(agSha)) {
+        const agPath = (doc.deploy_tools && doc.deploy_tools.deploy_agent && doc.deploy_tools.deploy_agent.path) || 'deploy-dash-agent.exe';
+        const agFile = byRel.get(agPath);
+        if (agFile) byShaHint.set(agSha, agFile);
+      }
+    }
+    releaseSelection = {
+      dirName,
+      release: {
+        name: String(doc.name || dirName),
+        version: String(doc.version),
+        channel: String(doc.channel || ''),
+        created_at: String(doc.created_at || '')
+      },
+      components: Array.isArray(doc.components) ? doc.components.map(c => ({
+        id: String(c.id || ''),
+        title: String(c.title || ''),
+        version: String(c.version || ''),
+        path: String(c.path || ''),
+        sha256: String(c.sha256 || '').toLowerCase(),
+        dirty: !!c.dirty,
+        bytes: Number(c.bytes || 0)
+      })) : [],
+      files: filesOut,
+      agent: agentObj,
+      releaseJsonBytes: rjBytes,
+      releaseJsonSha: rjSha,
+      totalBytes,
+      byShaHint
+    };
+    renderUpgradeModal();
+  } catch (e) {
+    toast('解析整包目录失败: ' + e.message, 'bad');
+  } finally {
+    if (inp) inp.value = '';
+  }
 }
 
 async function loadServiceVersions(silent = true) {
@@ -5668,21 +5977,32 @@ function svcPushUse(method, urlPath) {
   return use;
 }
 
-async function buildSvcPushHeaders(bodyBytes, base, ep, method, urlPath) {
+async function buildUpgradeUseHeaders(bodyBytes, base, ep, signUse) {
   if (base !== activeBase || ep !== switchEpoch) {
     throw new Error('已切换服务器，操作已中止');
   }
   const keySlot = base || '';
   const rawKey = (upgradeKeys[keySlot] || (byId('up-key-input') ? byId('up-key-input').value : '') || '').trim();
   if (rawKey) upgradeKeys[keySlot] = rawKey;
-  const inv = upgradeInventory[keySlot];
+  let inv = upgradeInventory[keySlot];
+  if ((!inv || inv._err) && typeof loadUpgradeInventory === 'function' && base === activeBase) {
+    await loadUpgradeInventory();
+    if (base !== activeBase || ep !== switchEpoch) {
+      throw new Error('已切换服务器，操作已中止');
+    }
+    inv = upgradeInventory[keySlot];
+  }
   const invKnown = inv && !inv._err;
   const srvId = invKnown ? String(inv.key_id || '').toLowerCase() : '';
-  // 免密钥是缺省：服务端没设密钥、也没填密钥时，不签名、不领 nonce
-  if (!rawKey && invKnown && !srvId && inv.enabled) {
+  const keyDisabledByPolicy = invKnown && inv.managed !== false && !inv.enabled;
+  // 免密钥是缺省：服务端没设密钥、也没填密钥时（包括无 release.json 的手工目录），不签名、不领 nonce
+  if (!rawKey && invKnown && !srvId && !keyDisabledByPolicy) {
     return {};
   }
   if (!rawKey) {
+    if (keyDisabledByPolicy) {
+      throw new Error('服务端要求升级密钥（[upgrade] require_key = true）但没有 upgrade.key');
+    }
     const inp = byId('up-key-input');
     if (inp && !byId('svc-upgrade-modal').classList.contains('hidden')) inp.focus();
     throw new Error(srvId ? '这台要求升级密钥：请填入 64 位十六进制密钥' : '请先填入 64 位十六进制升级密钥');
@@ -5695,7 +6015,7 @@ async function buildSvcPushHeaders(bodyBytes, base, ep, method, urlPath) {
   }
   const keyId = sha256Hex(keyBytes).slice(0, 8);
   if (invKnown) {
-    if (!inv.enabled) {
+    if (keyDisabledByPolicy) {
       throw new Error('服务端要求升级密钥（[upgrade] require_key = true）但没有 upgrade.key');
     }
     if (srvId && keyId !== srvId) {
@@ -5712,13 +6032,17 @@ async function buildSvcPushHeaders(bodyBytes, base, ep, method, urlPath) {
     throw new Error('服务器未返回升级一次性随机数');
   }
   const bodySha = sha256Hex(bodyBytes);
-  const signPayload = `aios-upgrade-v1\n${svcPushUse(method, urlPath)}\n${nonceRes.nonce}\n${bodySha}`;
+  const signPayload = `aios-upgrade-v1\n${signUse}\n${nonceRes.nonce}\n${bodySha}`;
   const sig = hmacSha256(keyBytes, signPayload);
   return {
     'X-Upgrade-Key-Id': keyId,
     'X-Upgrade-Nonce': nonceRes.nonce,
     'X-Upgrade-Signature': sig
   };
+}
+
+async function buildSvcPushHeaders(bodyBytes, base, ep, method, urlPath) {
+  return await buildUpgradeUseHeaders(bodyBytes, base, ep, svcPushUse(method, urlPath));
 }
 
 function localKeyIdSafe(id) {
@@ -5786,7 +6110,10 @@ async function uploadLocalSelectionToStage(svc, base, ep) {
       const u8 = total === 0 ? new Uint8Array(0) : new Uint8Array(await file.slice(off, end).arrayBuffer());
       const fin = end >= total ? 1 : 0;
       const rst = first ? 1 : 0;
-      const qs = `service=${encodeURIComponent(svc)}&rel_path=${encodeURIComponent(file.name)}&offset=${off}&total=${total}&reset=${rst}&finalize=${fin}`;
+      const wantSha = (fin && !/\.zip$/i.test(file.name) && localCmp.artifact && localCmp.artifact.sha256)
+        ? `&sha256=${encodeURIComponent(localCmp.artifact.sha256)}`
+        : '';
+      const qs = `service=${encodeURIComponent(svc)}&rel_path=${encodeURIComponent(file.name)}&offset=${off}&total=${total}&reset=${rst}&finalize=${fin}${wantSha}`;
       setUploadProgress(total ? (end * 100 / total) : 100, `正在推送 ${file.name} (${fmtBytesMB(end)} / ${fmtBytesMB(total)})`);
       lastRes = await uploadChunkRaw('/v1/services/upload?' + qs, u8, base, ep);
       first = false;
@@ -5849,7 +6176,207 @@ async function pushSelectedToStage() {
   }
 }
 
+async function waitUpgradeJobResilient(jobId, base, ep) {
+  const end = Date.now() + 600000;
+  let transientErrors = 0;
+  while (Date.now() < end) {
+    if (base !== activeBase || ep !== switchEpoch) throw new Error('已切换服务器，等待已中止');
+    try {
+      const res = await api('/v1/jobs/' + encodeURIComponent(jobId), { silentAuth: true }, base);
+      transientErrors = 0;
+      const j = res.job || res;
+      if (j && j.state && j.state !== 'running' && j.state !== 'queued') {
+        if (j.exit_code !== 0) {
+          throw new Error(j.message || `升级任务 #${jobId} 未成功（退出码 ${j.exit_code}）`);
+        }
+        return j;
+      }
+    } catch (e) {
+      if (e && e.status && e.status >= 400 && e.status < 500) throw e;
+      transientErrors++;
+      if (transientErrors > 25) throw e;
+    }
+    await sleep(1200);
+  }
+  throw new Error('等待整包升级任务超时');
+}
+
+async function uploadReleaseBlob(session, sha, totalBytes, sourceBytesOrFile, base, ep, onSentDelta) {
+  const CHUNK = 4 * 1024 * 1024;
+  let off = 0;
+  while (off < totalBytes || totalBytes === 0) {
+    if (base !== activeBase || ep !== switchEpoch) throw new Error('已切换服务器，上传已中止');
+    const end = Math.min(off + CHUNK, totalBytes);
+    const u8 = sourceBytesOrFile instanceof Uint8Array
+      ? sourceBytesOrFile.subarray(off, end)
+      : (totalBytes === 0 ? new Uint8Array(0) : new Uint8Array(await sourceBytesOrFile.slice(off, end).arrayBuffer()));
+    const headers = { 'Content-Type': 'application/octet-stream', 'X-Client': 'web-dashboard' };
+    const tok = getTokenForBase(base);
+    if (tok) headers['Authorization'] = 'Bearer ' + tok;
+    const resp = await fetch((base || '') + `/v1/upgrade/sessions/${encodeURIComponent(session)}/blobs/${encodeURIComponent(sha)}?offset=${off}`, {
+      method: 'PUT',
+      headers,
+      body: u8
+    });
+    if (!resp.ok) {
+      const txt = await resp.text();
+      let d = {};
+      try { d = JSON.parse(txt); } catch (_) {}
+      throw new Error(d.message || d.error || ('上传分片失败 HTTP ' + resp.status));
+    }
+    onSentDelta(end - off);
+    off = end;
+    if (totalBytes === 0) break;
+  }
+}
+
+async function executeReleaseUpgrade() {
+  const base = activeBase, ep = switchEpoch;
+  const sel = releaseSelection;
+  if (!sel) {
+    toast('请先选择包含 release.json 的整包发布目录', 'bad');
+    return;
+  }
+  const incAgent = !!(byId('up-rel-inc-agent') && byId('up-rel-inc-agent').checked);
+  const allowStorage = !!(byId('up-rel-allow-storage') && byId('up-rel-allow-storage').checked);
+  const overwrite = !!(byId('up-rel-overwrite') && byId('up-rel-overwrite').checked);
+  const ignoreUnhealthy = !!(byId('up-rel-ignore-unhealthy') && byId('up-rel-ignore-unhealthy').checked);
+  const inv = upgradeInventory[base || ''];
+  const srvAgentKind = inv && inv.agent_exe ? inv.agent_exe.kind : 'headless';
+  const effectiveAgent = (incAgent && sel.agent && sel.agent.kind === srvAgentKind) ? sel.agent : null;
+
+  const ok = await askConfirm({
+    title: `整包升级到 ${sel.release.version}？`,
+    body: '会开启升级会话、按内容去重传输缺失分片，并在服务端安全暂停增量队列、替换文件与健康检查（失败自动回滚）。',
+    okLabel: '开始整包升级',
+    danger: true
+  });
+  if (!ok || base !== activeBase || ep !== switchEpoch) return;
+
+  setUpgradeBusy(true, '正在开启整包升级会话…');
+  try {
+    appendUpLog(`1/4 开启升级会话 (${sel.release.version})…`);
+    const created = await api('/v1/upgrade/sessions', { method: 'POST', body: '{}' }, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
+    const session = created.session;
+    const manifestObj = {
+      release: sel.release,
+      components: sel.components,
+      files: sel.files,
+      release_json: { bytes: sel.releaseJsonBytes.length, sha256: sel.releaseJsonSha }
+    };
+    if (effectiveAgent) manifestObj.agent = effectiveAgent;
+    const manifestStr = JSON.stringify(manifestObj);
+    const manifestBytes = new TextEncoder().encode(manifestStr);
+    appendUpLog(`2/4 提交发布清单并计算缺失分片 (${session})…`);
+    const mSig = await buildUpgradeUseHeaders(manifestBytes, base, ep, 'manifest:' + session);
+    const sessView = await api(`/v1/upgrade/sessions/${encodeURIComponent(session)}/manifest`, {
+      method: 'PUT',
+      body: manifestStr,
+      headers: mSig
+    }, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
+
+    const missing = Array.isArray(sessView.missing) ? sessView.missing : [];
+    const totalMissingBytes = Number(sessView.missing_bytes || 0);
+    let sentBytes = 0;
+    appendUpLog(`3/4 需传输缺失内容 ${missing.length} 份（共 ${fmtBytesMB(totalMissingBytes)}）…`);
+    for (let i = 0; i < missing.length; i++) {
+      const m = missing[i];
+      const sha = String(m.sha256 || '').toLowerCase();
+      let src = null;
+      if (sha === sel.releaseJsonSha) src = sel.releaseJsonBytes;
+      else if (sel.byShaHint.has(sha)) src = sel.byShaHint.get(sha);
+      if (!src) throw new Error(`本地所选目录找不到缺失内容 sha256=${sha}`);
+      setUploadProgress(totalMissingBytes ? (sentBytes * 100 / totalMissingBytes) : 100, `正在传输内容 ${i + 1}/${missing.length}`);
+      await uploadReleaseBlob(session, sha, Number(m.bytes || 0), src, base, ep, delta => {
+        sentBytes += delta;
+        setUploadProgress(totalMissingBytes ? Math.min(99, sentBytes * 100 / totalMissingBytes) : 99, `正在传输 ${fmtBytesMB(sentBytes)} / ${fmtBytesMB(totalMissingBytes)}`);
+      });
+    }
+
+    const overwriteList = overwrite && sessView.plan && Array.isArray(sessView.plan.conflicts) ? sessView.plan.conflicts : [];
+    const jobReq = {
+      kind: 'upgrade',
+      args: {
+        upgrade: {
+          session,
+          allow_storage_rebuild: allowStorage,
+          ignore_unhealthy: ignoreUnhealthy,
+          overwrite_modified: overwriteList
+        }
+      },
+      confirm: true,
+      note: 'web-release-upgrade'
+    };
+    const jobStr = JSON.stringify(jobReq);
+    const jobSig = await buildUpgradeUseHeaders(new TextEncoder().encode(jobStr), base, ep, 'job');
+    setUploadProgress(100, '4/4 正在服务端执行事务替换与服务校验…');
+    appendUpLog('4/4 已提交服务端升级任务，等待完成…');
+    const acc = await api('/v1/jobs', { method: 'POST', body: jobStr, headers: jobSig }, base);
+    const jid = acc.job_id != null ? acc.job_id : (acc.job && acc.job.id);
+    const done = await waitUpgradeJobResilient(jid, base, ep);
+    appendUpLog('✓ ' + (done.message || '整包升级完成'));
+    releaseSelection = null;
+    await refreshNow(base);
+    await loadUpgradeInventory();
+    await loadUpgradeHistory();
+    await loadServiceVersions(true);
+    toast('整包升级完成', 'ok');
+  } catch (e) {
+    if (base !== activeBase || ep !== switchEpoch) return;
+    appendUpLog('[整包升级失败] ' + e.message);
+    await loadUpgradeInventory();
+    await loadUpgradeHistory();
+    toast('整包升级失败: ' + e.message, 'bad');
+  } finally {
+    if (base === activeBase && ep === switchEpoch) setUpgradeBusy(false);
+    else upgradeBusy = false;
+  }
+}
+
+async function executeReleaseRollback() {
+  const base = activeBase, ep = switchEpoch;
+  const ok = await askConfirm({
+    title: '回滚最近一次整包升级？',
+    body: '会按上一次整包升级日志反向还原全部已替换文件及 release.json，并恢复服务状态。',
+    okLabel: '执行整包回滚',
+    danger: true
+  });
+  if (!ok || base !== activeBase || ep !== switchEpoch) return;
+
+  setUpgradeBusy(true, '正在执行整包回滚…');
+  setUploadProgress(50, '正在停止服务并还原上一版整包备份…');
+  try {
+    const jobReq = { kind: 'rollback', args: { upgrade: {} }, confirm: true, note: 'web-release-rollback' };
+    const jobStr = JSON.stringify(jobReq);
+    const jobSig = await buildUpgradeUseHeaders(new TextEncoder().encode(jobStr), base, ep, 'job');
+    const acc = await api('/v1/jobs', { method: 'POST', body: jobStr, headers: jobSig }, base);
+    const jid = acc.job_id != null ? acc.job_id : (acc.job && acc.job.id);
+    const done = await waitUpgradeJobResilient(jid, base, ep);
+    setUploadProgress(100, '整包回滚完成');
+    appendUpLog('✓ ' + (done.message || '整包回滚完成'));
+    await refreshNow(base);
+    await loadUpgradeInventory();
+    await loadUpgradeHistory();
+    await loadServiceVersions(true);
+    toast('整包回滚完成', 'ok');
+  } catch (e) {
+    if (base !== activeBase || ep !== switchEpoch) return;
+    appendUpLog('[整包回滚失败] ' + e.message);
+    await loadUpgradeHistory();
+    toast('整包回滚失败: ' + e.message, 'bad');
+  } finally {
+    if (base === activeBase && ep === switchEpoch) setUpgradeBusy(false);
+    else upgradeBusy = false;
+  }
+}
+
 async function pushAndUpgradeSelected() {
+  if (upgradeModalSvc === 'release') {
+    await executeReleaseUpgrade();
+    return;
+  }
   const svc = upgradeModalSvc, base = activeBase, ep = switchEpoch;
   const force = byId('up-force-stop').checked;
   const autoStart = byId('up-auto-start').checked;
@@ -5899,7 +6426,12 @@ async function pushAndUpgradeSelected() {
 }
 
 async function rollbackServiceVersion() {
+  if (upgradeModalSvc === 'release') {
+    await executeReleaseRollback();
+    return;
+  }
   const svc = upgradeModalSvc, base = activeBase, ep = switchEpoch;
+  const force = byId('up-force-stop').checked;
   const autoStart = byId('up-auto-start').checked;
   const ok = await askConfirm({
     title: `回滚 ${svc}？`,
@@ -5913,7 +6445,7 @@ async function rollbackServiceVersion() {
   setUploadProgress(50, `正在停止并恢复 ${svc} 备份…`);
   try {
     appendUpLog(`开始回滚 ${svc}…`);
-    const res = await postSvcSigned('/v1/services/rollback', { service: svc, auto_start: autoStart }, base, ep);
+    const res = await postSvcSigned('/v1/services/rollback', { service: svc, force, auto_start: autoStart }, base, ep);
     if (base !== activeBase || ep !== switchEpoch) return;
     if (res && Array.isArray(res.logs)) {
       for (const line of res.logs) appendUpLog(line);
@@ -5975,10 +6507,14 @@ function bindUi() {
       else if (what === 'menu') openSvcMenu(svc, act);
       return;
     }
+    const openSvc = e.target.closest('[data-open-svc]');
+    if (openSvc) { openServiceWeb(openSvc.dataset.openSvc, true); return; }
     const log = e.target.closest('[data-log]');
     if (log) { focusLog(log.dataset.log); return; }
     const tr = e.target.closest('tr.svc-row');
-    if (tr && !e.target.closest('button, a, input') && !String(window.getSelection && window.getSelection()).trim()) setLogSource(tr.dataset.svc);
+    if (tr && !e.target.closest('button, a, input') && !String(window.getSelection && window.getSelection()).trim()) {
+      setLogSource(tr.dataset.svc);
+    }
   });
 
   byId('pop').addEventListener('click', e => {
@@ -5987,6 +6523,7 @@ function bindUi() {
     const act = btn.dataset.popAct;
     const svc = btn.dataset.svc;
     if (act === 'log') focusLog(svc);
+    else if (act === 'open-web') openServiceWeb(svc, false);
     else if (act === 'start') startSingleService(svc);
     else if (act === 'restart') restartSingleService(svc);
     else if (act === 'stop') stopSingleService(svc);

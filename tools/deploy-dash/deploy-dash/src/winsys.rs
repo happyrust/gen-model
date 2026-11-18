@@ -1,7 +1,7 @@
 //! Windows 小工具：父控制台、单实例、Job Object、监听端口表、进程内存、窗口截图、
 //! OEM 代码页解码、本地时间、错误弹窗。
 //! 从 deploy-ui 沿用；面板加了：截图按 DWM 可见边框裁剪、本地时区偏移。
-#![cfg_attr(feature = "headless-agent", allow(dead_code))]
+#![cfg_attr(any(feature = "headless-agent", not(feature = "gui")), allow(dead_code, unused_imports))]
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::path::Path;
@@ -517,6 +517,7 @@ unsafe fn read_bits(dc: HDC, bmp: HBITMAP, w: i32, h: i32) -> anyhow::Result<Vec
 }
 
 /// 窗口截图存 PNG：先 PrintWindow(PW_RENDERFULLCONTENT)（被遮挡也能截），几乎全黑再退回屏幕拷贝。
+#[cfg(feature = "gui")]
 pub fn capture_window_png(hwnd: usize, path: &Path) -> anyhow::Result<(u32, u32, &'static str)> {
     let hwnd = hwnd as HWND;
     unsafe {

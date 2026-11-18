@@ -30,7 +30,7 @@ function renderUpgradeKeyStatus() {
     el.textContent = '读取服务端升级状态失败：' + inv._err;
     return;
   }
-  if (!inv.enabled) {
+  if (inv.managed !== false && !inv.enabled) {
     el.className = 'field-msg warn';
     el.textContent = '服务端要求升级密钥（[upgrade] require_key = true），但没有 upgrade.key：先在服务器运行 upgrade-key。';
     return;
@@ -77,6 +77,117 @@ async function loadUpgradeInventory() {
     upgradeInventory[key] = { _err: errWhy(e) };
   }
   renderUpgradeKeyStatus();
+  if (upgradeModalSvc === 'release' && !byId('svc-upgrade-modal').classList.contains('hidden')) {
+    renderUpgradeModal();
+  }
+}
+
+async function loadUpgradeHistory() {
+  const base = activeBase, ep = switchEpoch;
+  const key = base || '';
+  try {
+    const res = await api('/v1/upgrade/history?limit=10', { silentAuth: true }, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
+    upgradeHistory[key] = (res && Array.isArray(res.items)) ? res.items : [];
+  } catch (_) {
+    if (base !== activeBase || ep !== switchEpoch) return;
+    upgradeHistory[key] = [];
+  }
+  if (upgradeModalSvc === 'release' && !byId('svc-upgrade-modal').classList.contains('hidden')) {
+    renderUpgradeModal();
+  }
+}
+
+async function onPickReleaseDir(fileList) {
+  const arr = Array.from(fileList || []);
+  const inp = byId('up-file-release-dir');
+  if (!arr.length) return;
+  try {
+    const relOf = f => {
+      const rp = String(f.webkitRelativePath || f.name || '').replace(/\\/g, '/');
+      const slash = rp.indexOf('/');
+      return slash >= 0 ? rp.slice(slash + 1) : rp;
+    };
+    const firstRp = String(arr[0].webkitRelativePath || '').replace(/\\/g, '/');
+    const dirName = firstRp.includes('/') ? firstRp.split('/')[0] : '本地发布目录';
+    const byRel = new Map();
+    const byShaHint = new Map();
+    for (const f of arr) {
+      const r = relOf(f);
+      if (r) byRel.set(r, f);
+    }
+    const rjFile = byRel.get('release.json');
+    if (!rjFile) {
+      toast('所选目录根下没有找到 release.json（请选择由 New-StackRelease 生成的解压目录）', 'bad');
+      return;
+    }
+    const rjBytes = new Uint8Array(await rjFile.arrayBuffer());
+    const rjText = new TextDecoder('utf-8').decode(rjBytes).replace(/^\uFEFF/, '');
+    const doc = JSON.parse(rjText);
+    if (!doc || !doc.version || !Array.isArray(doc.files) || !doc.files.length) {
+      toast('release.json 缺少 version 或 files 清单', 'bad');
+      return;
+    }
+    const rjSha = sha256Hex(rjBytes);
+    let totalBytes = rjBytes.length;
+    const filesOut = [];
+    for (const f of doc.files) {
+      if (!f || !f.path || !f.sha256) continue;
+      const diskF = byRel.get(f.path);
+      if (!diskF) {
+        toast(`发布目录缺少清单声明的文件：${f.path}`, 'bad');
+        return;
+      }
+      const bLen = Number(f.bytes || diskF.size || 0);
+      totalBytes += bLen;
+      filesOut.push({ path: String(f.path), bytes: bLen, sha256: String(f.sha256).toLowerCase() });
+      byShaHint.set(String(f.sha256).toLowerCase(), diskF);
+    }
+    let agentObj = null;
+    if (doc.agent && doc.agent.sha256) {
+      const agSha = String(doc.agent.sha256).toLowerCase();
+      agentObj = {
+        kind: String(doc.agent.kind || 'headless'),
+        version: String(doc.agent.version || ''),
+        sha256: agSha,
+        bytes: Number(doc.agent.bytes || 0)
+      };
+      if (!byShaHint.has(agSha)) {
+        const agPath = (doc.deploy_tools && doc.deploy_tools.deploy_agent && doc.deploy_tools.deploy_agent.path) || 'deploy-dash-agent.exe';
+        const agFile = byRel.get(agPath);
+        if (agFile) byShaHint.set(agSha, agFile);
+      }
+    }
+    releaseSelection = {
+      dirName,
+      release: {
+        name: String(doc.name || dirName),
+        version: String(doc.version),
+        channel: String(doc.channel || ''),
+        created_at: String(doc.created_at || '')
+      },
+      components: Array.isArray(doc.components) ? doc.components.map(c => ({
+        id: String(c.id || ''),
+        title: String(c.title || ''),
+        version: String(c.version || ''),
+        path: String(c.path || ''),
+        sha256: String(c.sha256 || '').toLowerCase(),
+        dirty: !!c.dirty,
+        bytes: Number(c.bytes || 0)
+      })) : [],
+      files: filesOut,
+      agent: agentObj,
+      releaseJsonBytes: rjBytes,
+      releaseJsonSha: rjSha,
+      totalBytes,
+      byShaHint
+    };
+    renderUpgradeModal();
+  } catch (e) {
+    toast('解析整包目录失败: ' + e.message, 'bad');
+  } finally {
+    if (inp) inp.value = '';
+  }
 }
 
 async function loadServiceVersions(silent = true) {

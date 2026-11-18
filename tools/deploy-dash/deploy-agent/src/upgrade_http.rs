@@ -290,11 +290,31 @@ fn read_last_history(root: &Path) -> Option<proto::UpgradeReport> {
     text.lines().rev().find_map(|l| serde_json::from_str::<proto::UpgradeReport>(l.trim()).ok())
 }
 
-/// 代理自己的 exe：种类（headless / panel）、版本、sha256、字节数。
+/// 正在运行的代理 exe 若位于安装根内，返回其相对于安装根的 `/` 分隔路径（如 `"deploy-dash-agent.exe"`）。
+pub(crate) fn running_agent_rel_path(sh: &Shared) -> Option<String> {
+    let exe = sh.startup_exe_path.as_ref()?;
+    let root_canon = std::fs::canonicalize(&sh.cfg.root).unwrap_or_else(|_| sh.cfg.root.clone());
+    let exe_canon = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.clone());
+    let rel = exe_canon.strip_prefix(&root_canon).ok()?;
+    let joined = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    (!joined.is_empty()).then_some(joined)
+}
+
+/// 代理自己的 exe：种类（headless / panel）、版本、sha256、字节数（优先取启动时缓存，避免换文件后读到新文件误判已升级）。
 pub(crate) fn agent_exe_info(sh: &Shared) -> proto::UpgradeAgentExe {
-    let path = std::env::current_exe().ok();
     let kind = if sh.cfg.headless { proto::agent_kind::HEADLESS } else { proto::agent_kind::PANEL };
-    let (sha256, bytes) = path.as_ref().map(|p| (store::file_sha256(p).unwrap_or_default(), std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))).unwrap_or_default();
+    let (sha256, bytes) = if !sh.startup_exe_sha256.is_empty() {
+        (sh.startup_exe_sha256.clone(), sh.startup_exe_bytes)
+    } else {
+        std::env::current_exe()
+            .ok()
+            .map(|p| (store::file_sha256(&p).unwrap_or_default(), std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0)))
+            .unwrap_or_default()
+    };
     proto::UpgradeAgentExe { kind: kind.to_string(), version: AGENT_VERSION.to_string(), sha256, bytes }
 }
 
@@ -489,10 +509,17 @@ pub(crate) fn put_manifest(sh: &Shared, req: &Request, headers: Option<&SignHead
             );
         }
     }
-    let disk = installed.as_ref().map(|m| store::disk_hashes(root, &m.files)).unwrap_or_default();
+    let self_rel = running_agent_rel_path(sh);
+    let not_self = |path: &str| self_rel.as_deref().is_none_or(|s| !path.eq_ignore_ascii_case(s));
+    let inst_files: Vec<proto::UpgradeFile> = installed
+        .as_ref()
+        .map(|m| m.files.iter().filter(|f| not_self(&f.path)).cloned().collect())
+        .unwrap_or_default();
+    let new_files: Vec<proto::UpgradeFile> = manifest.files.iter().filter(|f| not_self(&f.path)).cloned().collect();
+    let disk = store::disk_hashes(root, &inst_files);
     let decision = store::decide(
-        installed.as_ref().map(|m| m.files.as_slice()).unwrap_or(&[]),
-        &manifest.files,
+        &inst_files,
+        &new_files,
         &disk,
         &[],
     );
@@ -1023,6 +1050,7 @@ pub(crate) fn run_job(sh: &Arc<Shared>, id: u64, jr: &proto::JobRequest) -> JobO
         by: sh.client_of(id).unwrap_or_default(),
         from_ip: sh.from_of(id).unwrap_or_default(),
         key_id: key_fingerprint(sh),
+        skip_self_rel: running_agent_rel_path(sh),
     };
     sh.push_job_line(&format!("{label}开始：会话 {session}"));
     let env = SharedEnv::for_job(sh.clone(), id);

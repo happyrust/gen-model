@@ -82,7 +82,7 @@ pub struct AppOptions {
     pub title: &'static str,
 }
 
-/// 首次配置表单（DASHBOARD-DESIGN 9.2）。输入框状态建在面板里，抽屉每次重建时还在。
+/// 首次配置与服务设置表单（DASHBOARD-DESIGN 9.2 + 服务端口/远程数据库设置）。输入框状态建在面板里，抽屉每次重建时还在。
 pub struct ConfigForm {
     pub root: Entity<InputState>,
     pub name: Entity<InputState>,
@@ -90,6 +90,16 @@ pub struct ConfigForm {
     pub code: Entity<InputState>,
     pub mdb: Entity<InputState>,
     pub version: Entity<SelectState<Vec<SharedString>>>,
+    pub db_host: Entity<InputState>,
+    pub db_user: Entity<InputState>,
+    pub db_pass: Entity<InputState>,
+    pub port_db: Entity<InputState>,
+    pub port_be: Entity<InputState>,
+    pub port_rs: Entity<InputState>,
+    pub port_fe: Entity<InputState>,
+    pub loopback_only: bool,
+    pub db_pass_set: bool,
+    pub services_saving: bool,
 }
 
 /// 没选中的那几台：各自的数据层、面板状态、日志与选库生成状态。
@@ -233,6 +243,16 @@ impl DashApp {
             code: input(window, cx, "整数，例如 1516"),
             mdb: input(window, cx, "ALL"),
             version: cx.new(|cx| SelectState::new(vec![SharedString::from("e3d31"), SharedString::from("e3d210")], Some(IndexPath::new(0)), window, cx)),
+            db_host: input(window, cx, "127.0.0.1（远程库填服务器 IP）"),
+            db_user: input(window, cx, "缺省 root"),
+            db_pass: cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("留空保留原密码")),
+            port_db: input(window, cx, "8009"),
+            port_be: input(window, cx, "8022"),
+            port_rs: input(window, cx, "9098"),
+            port_fe: input(window, cx, "3100"),
+            loopback_only: false,
+            db_pass_set: false,
+            services_saving: false,
         };
         cx.bind_keys(fleet::key_bindings());
         cx.bind_keys([
@@ -1036,14 +1056,14 @@ impl DashApp {
         }
     }
 
-    /// 重新读房间数据、预热网格、重算房间关系。进行中不能生成模型。
+    /// 删掉全部库的房间数据（含已经生成过模型的库）、预热网格、逐库重算房间关系。进行中不能生成模型。
     pub(crate) fn confirm_rebuild_rooms(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let this = this.clone();
             alert
                 .title("重新初始化房间模型？")
-                .description("会重新读取房间数据、预热网格，并重算房间关系。进行期间不能生成模型，做完才能继续。")
+                .description("会删掉全部库的房间数据（含已经生成过模型的库），再重新读取房间数据、预热网格、逐库重算房间关系。进行期间不能生成模型，做完才能继续。")
                 .show_cancel(true)
                 .ok_text("重新初始化")
                 .ok_variant(ButtonVariant::Danger)
@@ -1711,8 +1731,34 @@ impl DashApp {
         }
     }
 
+    #[cfg(feature = "remote")]
+    fn fill_services_config(&mut self, cfg: &deploy_dash_proto::ConfigSummary, window: &mut Window, cx: &mut Context<Self>) {
+        let mut ports = [8009u16, 8022, 9098, 3100];
+        for s in &cfg.services {
+            if let Some(i) = s.name.index() {
+                ports[i] = s.port;
+            }
+        }
+        let db_host = if cfg.database.host.trim().is_empty() { "127.0.0.1".to_string() } else { cfg.database.host.clone() };
+        for (state, val) in [
+            (&self.form.db_host, db_host),
+            (&self.form.db_user, cfg.database.user.clone()),
+            (&self.form.db_pass, String::new()),
+            (&self.form.port_db, ports[0].to_string()),
+            (&self.form.port_be, ports[1].to_string()),
+            (&self.form.port_rs, ports[2].to_string()),
+            (&self.form.port_fe, ports[3].to_string()),
+        ] {
+            state.update(cx, |s, cx| s.set_value(val, window, cx));
+        }
+        self.form.loopback_only = cfg.listen.loopback_only;
+        self.form.db_pass_set = cfg.database.password_set;
+    }
+
     pub(crate) fn open_config_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.root_probe = RootProbe::Idle;
+        self.form.services_saving = false;
+        self.form_errors.clear();
         let prefill = self
             .st
             .snapshot
@@ -1722,36 +1768,56 @@ impl DashApp {
         if let Some(p) = &prefill {
             self.fill_config_form(p, window, cx);
         }
+        if let Some(snap) = self.st.snapshot.as_ref() {
+            let mut ports = [8009u16, 8022, 9098, 3100];
+            for s in &snap.services {
+                ports[s.svc.index()] = s.port;
+            }
+            for (state, val) in [
+                (&self.form.port_db, ports[0].to_string()),
+                (&self.form.port_be, ports[1].to_string()),
+                (&self.form.port_rs, ports[2].to_string()),
+                (&self.form.port_fe, ports[3].to_string()),
+            ] {
+                state.update(cx, |s, cx| s.set_value(val, window, cx));
+            }
+            if self.form_value(&self.form.db_host, cx).is_empty() {
+                self.form.db_host.update(cx, |s, cx| s.set_value("127.0.0.1".to_string(), window, cx));
+            }
+        }
         #[cfg(feature = "remote")]
-        if prefill.is_none()
-            && let Some(h) = self.handles.get(&self.current).cloned()
-        {
+        if let Some(h) = self.handles.get(&self.current).cloned() {
             let server = self.current;
+            let need_proj = prefill.is_none();
             cx.spawn_in(window, async move |this, cx| {
-                if let Ok(cfg) = cx.background_executor().spawn(async move { h.config_summary() }).await
-                    && let Some(p) = cfg.project
-                {
-                    let info = ProjectInfo {
-                        e3d_root: p.e3d_root,
-                        name: p.name,
-                        dir: p.dir,
-                        code: p.code,
-                        e3d_version: p.e3d_version,
-                        mdb: p.mdb,
-                    };
+                if let Ok(cfg) = cx.background_executor().spawn(async move { h.config_summary() }).await {
                     let _ = this.update_in(cx, |app, window, cx| {
-                        if app.current == server
-                            && app.sheet == Some(SheetKind::Config)
-                            && app.form_value(&app.form.root, cx).is_empty()
-                            && app.form_value(&app.form.name, cx).is_empty()
-                        {
-                            app.fill_config_form(&info, window, cx);
+                        if app.current == server && app.sheet == Some(SheetKind::Config) {
+                            if need_proj
+                                && let Some(p) = &cfg.project
+                                && app.form_value(&app.form.root, cx).is_empty()
+                                && app.form_value(&app.form.name, cx).is_empty()
+                            {
+                                let info = ProjectInfo {
+                                    e3d_root: p.e3d_root.clone(),
+                                    name: p.name.clone(),
+                                    dir: p.dir.clone(),
+                                    code: p.code.clone(),
+                                    e3d_version: p.e3d_version.clone(),
+                                    mdb: p.mdb.clone(),
+                                };
+                                app.fill_config_form(&info, window, cx);
+                            }
+                            app.fill_services_config(&cfg, window, cx);
                             cx.notify();
                         }
                     });
                 }
             })
             .detach();
+        } else if let Some(local_root) = self.opts.local_root.clone() {
+            let cfg = deploy_agent::stackcfg::summary(&local_root.join("stack.toml"), &local_root, None, &[], env!("CARGO_PKG_VERSION"));
+            self.fill_services_config(&cfg, window, cx);
         }
         self.open_sheet(SheetKind::Config, window, cx);
     }
@@ -1777,8 +1843,11 @@ impl DashApp {
         which.read(cx).value().trim().to_string()
     }
 
-    /// 「保存并检查」：先在界面上查必填和格式，过了才发 configure，结果回来再自动 doctor。
+    /// 「保存并检查」：先校验工程与服务/数据库参数，先落盘服务端口与远程库配置，再发 configure + doctor。
     pub(crate) fn save_and_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.form.services_saving {
+            return;
+        }
         let form = ProjectForm {
             e3d_root: self.form_value(&self.form.root, cx),
             name: self.form_value(&self.form.name, cx),
@@ -1787,6 +1856,17 @@ impl DashApp {
             e3d_version: self.form.version.read(cx).selected_value().map(|v| v.to_string()).unwrap_or_else(|| "e3d31".into()),
             mdb: self.form_value(&self.form.mdb, cx),
         };
+        let db_host_raw = self.form_value(&self.form.db_host, cx);
+        let db_host = if db_host_raw.is_empty() { "127.0.0.1".to_string() } else { db_host_raw };
+        let db_user = self.form_value(&self.form.db_user, cx);
+        let db_pass = self.form.db_pass.read(cx).value().to_string();
+        let parse_port = |s: &str, def: u16| -> Result<u16, String> {
+            let t = s.trim();
+            if t.is_empty() {
+                return Ok(def);
+            }
+            t.parse::<u16>().ok().filter(|&p| p > 0).ok_or_else(|| "端口要是 1–65535 的整数".to_string())
+        };
         let mut errors = Vec::new();
         if form.e3d_root.is_empty() {
             errors.push(("root", "必填：E3D 工程根目录".to_string()));
@@ -1794,19 +1874,106 @@ impl DashApp {
         if form.name.is_empty() {
             errors.push(("name", "必填：项目名".to_string()));
         }
-        if ["/", "\\", ":", ".."].iter().any(|bad| form.dir.contains(bad)) {
+        if ["/", "\\", ":", ".."].iter().any(|bad| form.dir.contains(bad)) || form.dir == "." {
             errors.push(("dir", "只能写一段文件夹名，不能带 / \\ : ..".to_string()));
         }
         if form.code.parse::<u32>().is_err() {
             errors.push(("code", "项目编码要是整数".to_string()));
         }
-        self.form_errors = errors;
-        if self.form_errors.is_empty() {
-            self.config_step = 1;
-            self.st.doctor = None;
-            self.st.doctor_running = true;
-            self.cmd(Command::Configure(form));
+        if db_host.chars().any(|c| c.is_whitespace() || c == '/' || c == '\\' || c == '"' || c.is_control()) || db_host.matches(':').count() == 1 {
+            errors.push(("db_host", "请只填数据库 IP 或主机名，不要带端口或斜杠".to_string()));
         }
+        if db_user.chars().any(|c| c.is_control()) {
+            errors.push(("db_user", "用户名不能含控制字符".to_string()));
+        }
+        if db_pass.chars().any(|c| c.is_control()) {
+            errors.push(("db_pass", "密码不能含控制字符".to_string()));
+        }
+        let p_db = parse_port(&self.form_value(&self.form.port_db, cx), 8009).map_err(|e| errors.push(("port_db", e))).unwrap_or(8009);
+        let p_be = parse_port(&self.form_value(&self.form.port_be, cx), 8022).map_err(|e| errors.push(("port_be", e))).unwrap_or(8022);
+        let p_rs = parse_port(&self.form_value(&self.form.port_rs, cx), 9098).map_err(|e| errors.push(("port_rs", e))).unwrap_or(9098);
+        let p_fe = parse_port(&self.form_value(&self.form.port_fe, cx), 3100).map_err(|e| errors.push(("port_fe", e))).unwrap_or(3100);
+        let port_items = [("port_db", "数据库", p_db), ("port_be", "后端", p_be), ("port_rs", "rs-server", p_rs), ("port_fe", "前端", p_fe)];
+        for i in 0..port_items.len() {
+            for j in (i + 1)..port_items.len() {
+                if port_items[i].2 == port_items[j].2 {
+                    errors.push((port_items[j].0, format!("{}与{}端口不能重复（{}）", port_items[i].1, port_items[j].1, port_items[j].2)));
+                }
+            }
+        }
+        self.form_errors = errors;
+        if !self.form_errors.is_empty() {
+            cx.notify();
+            return;
+        }
+        let loopback_only = self.form.loopback_only;
+
+        #[cfg(feature = "remote")]
+        if let Some(h) = self.handles.get(&self.current).cloned() {
+            let mut body_obj = deploy_dash_proto::serde_json::json!({
+                "database": p_db,
+                "backend": p_be,
+                "rs_server": p_rs,
+                "frontend": p_fe,
+                "loopback_only": loopback_only,
+                "database_host": db_host,
+                "database_user": db_user,
+            });
+            if !db_pass.is_empty() {
+                body_obj["database_password"] = deploy_dash_proto::serde_json::Value::String(db_pass);
+            }
+            let body_json = body_obj.to_string();
+            let server = self.current;
+            self.form.services_saving = true;
+            cx.notify();
+            cx.spawn_in(window, async move |this, cx| {
+                let res = cx.background_executor().spawn(async move { h.put_services_config(&body_json) }).await;
+                let _ = this.update_in(cx, |app, _window, cx| {
+                    app.form.services_saving = false;
+                    if app.current != server {
+                        return;
+                    }
+                    match res {
+                        Ok(()) => {
+                            app.config_step = 1;
+                            app.st.doctor = None;
+                            app.st.doctor_running = true;
+                            app.cmd(Command::Configure(form));
+                        }
+                        Err(msg) => {
+                            app.form_errors = vec![("services", msg)];
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+        #[cfg(feature = "remote")]
+        if let Some(local_root) = self.opts.local_root.clone() {
+            let upd = deploy_agent::stackcfg::ServicesPortUpdate {
+                database: p_db,
+                backend: p_be,
+                rs_server: p_rs,
+                frontend: p_fe,
+                loopback_only,
+                stack_name: None,
+                reset_work: false,
+                database_host: Some(db_host),
+                database_user: Some(db_user),
+                database_password: (!db_pass.is_empty()).then_some(db_pass),
+            };
+            if let Err(msg) = deploy_agent::stackcfg::update_services_toml(&local_root.join("stack.toml"), &upd) {
+                self.form_errors = vec![("services", msg)];
+                cx.notify();
+                return;
+            }
+        }
+        self.config_step = 1;
+        self.st.doctor = None;
+        self.st.doctor_running = true;
+        self.cmd(Command::Configure(form));
         let _ = window;
         cx.notify();
     }

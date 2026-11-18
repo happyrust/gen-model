@@ -55,7 +55,9 @@ impl StackState {
     }
 
     pub fn any_running(&self) -> bool {
-        self.services.iter().any(|s| s.pid != 0)
+        self.services
+            .iter()
+            .any(|s| s.pid != 0 || (s.svc != SvcName::Database && s.state == SvcState::Ok))
     }
 }
 

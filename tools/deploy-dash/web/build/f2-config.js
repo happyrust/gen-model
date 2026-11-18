@@ -9,6 +9,11 @@ let cfgFlashTimer = 0;
 let cfgSpyLockUntil = 0;
 // 正在进行的那次读取（loadConfig 记下、读完清掉）；没有在读就是 null
 let cfgLoading = null;
+let cfgSaving = false;
+
+function isLocalServiceRunning(s) {
+  return !!(s && (s.pid > 0 || (s.name !== 'database' && s.state === 'ok')));
+}
 
 function setCfgNavActive(grp) {
   document.querySelectorAll('#cfg-nav [data-cfg-goto]').forEach(b => {
@@ -130,15 +135,15 @@ function setSelectValueWithFallback(id, val, defVal) {
 function renderConfigExtras(cfg) {
   const bc = (cfg && cfg.backend_config) || {};
   const generated = !!(bc.generated || (lastStatus && lastStatus.backend_config_generated));
-  const anyRun = !!(lastStatus && (lastStatus.services || []).some(s => s.pid > 0 || s.state === 'ok'));
+  const anyRun = !!(lastStatus && (lastStatus.services || []).some(isLocalServiceRunning));
   setHidden('cfg-lock-banner', !generated && !anyRun);
   if (generated || anyRun) {
     const parts = [];
     if (generated) {
-      parts.push('后端配置（work/backend/DbOption.toml）已生成并处于默认锁定状态：仅保存 stack.toml 不会自动重新生成已存在的 DbOption.toml；如需同步端口/工程参数或重新部署，请点「保存并重新部署」。');
+      parts.push('后端配置（DbOption.toml）已生成：保存设置时会同步更新端口、工程参数与数据库连接项；若需使运行中服务生效，请点「保存并重新部署」。');
     }
     if (anyRun) {
-      parts.push('当前有服务在运行：「只保存」会被代理拒绝，请先「全部停止」或直接使用「保存并重新部署」。');
+      parts.push('当前有本机服务在运行：「只保存」会被代理拒绝，请先「全部停止」或直接使用「保存并重新部署」。');
     }
     setText('cfg-lock-text', parts.join(' '));
   }
@@ -237,9 +242,9 @@ function readServicesForm() {
     rs_server: Number(byId('cfg-port-rs').value),
     frontend: Number(byId('cfg-port-fe').value),
     loopback_only: byId('cfg-loopback').value === 'true',
-    database_host: dbHost
+    database_host: dbHost,
+    database_user: dbUser
   };
-  if (dbUser) out.database_user = dbUser;
   if (dbPass) out.database_password = dbPass;
   return out;
 }
@@ -286,7 +291,7 @@ function validateProjectAndPorts(proj, svcs, requireProject, guardObj) {
     if (val == null || val === '') continue;
     const s = String(val);
     if (s.length > 260) return `${label} 不能超过 260 个字符`;
-    if (/["\\\x00-\x1f\x7f]/.test(s)) return `${label} 不能包含双引号、反斜杠或控制字符`;
+    if (/[\x00-\x1f\x7f]/.test(s)) return `${label} 不能包含控制字符`;
   }
   const ports = [
     ['数据库', svcs.database],
@@ -350,6 +355,7 @@ async function waitJobDone(jobId, timeoutMs = 120000, overrideBase = null, overr
 }
 
 async function saveConfigOnly() {
+  if (cfgSaving) return;
   const msg = byId('cfg-msg');
   const proj = readConfigForm();
   const svcs = readServicesForm();
@@ -361,15 +367,25 @@ async function saveConfigOnly() {
   }
   const ok = await askConfirm({
     title: '保存全部设置？',
-    body: '会把各服务分组里的设置一起写入 stack.toml 并运行自检（要求所有服务当前已停止）。',
+    body: '会把各服务分组里的设置一起写入 stack.toml 并运行自检（要求本机服务当前已停止）。',
     okLabel: '保存设置'
   });
-  if (!ok) return;
+  if (!ok || cfgSaving) return;
 
   const base = activeBase, ep = switchEpoch;
+  const redeployBtn = byId('btn-save-redeploy');
+  cfgSaving = true;
+  if (redeployBtn) redeployBtn.disabled = true;
   try {
     msg.className = 'form-msg';
-    msg.textContent = '1/2 正在保存工程参数并自检…';
+    msg.textContent = '1/2 正在保存服务端口与数据库设置…';
+    await api('/v1/config/services', {
+      method: 'PUT',
+      body: JSON.stringify(svcs)
+    }, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
+
+    msg.textContent = '2/2 正在保存工程参数并自检…';
     const res = await api('/v1/config/project', {
       method: 'PUT',
       body: JSON.stringify(Object.assign({}, proj, { confirm: true, note: 'web-dashboard' }))
@@ -379,12 +395,6 @@ async function saveConfigOnly() {
     if (jid) await waitJobDone(jid, 60000, base, null, ep);
     if (base !== activeBase || ep !== switchEpoch) return;
 
-    msg.textContent = '2/2 正在保存服务端口…';
-    await api('/v1/config/services', {
-      method: 'PUT',
-      body: JSON.stringify(svcs)
-    }, base);
-    if (base !== activeBase || ep !== switchEpoch) return;
     msg.className = 'form-msg field-msg ok';
     msg.textContent = '设置已保存并同步到底层配置';
     refreshNow(base);
@@ -393,10 +403,14 @@ async function saveConfigOnly() {
     if (base !== activeBase || ep !== switchEpoch) return;
     msg.className = 'form-msg field-msg err';
     msg.textContent = '保存失败: ' + e.message;
+  } finally {
+    cfgSaving = false;
+    if (redeployBtn) redeployBtn.disabled = false;
   }
 }
 
 async function saveAndRedeploy() {
+  if (cfgSaving) return;
   const msg = byId('cfg-msg');
   const btn = byId('btn-save-redeploy');
   const proj = readConfigForm();
@@ -409,18 +423,19 @@ async function saveAndRedeploy() {
   }
   const ok = await askConfirm({
     title: '保存并重新部署？',
-    body: '会先停止所有在运行的服务，写入工程和端口配置并自检，然后重新启动全套服务。',
+    body: '会先停止所有在运行的本机服务，写入端口和工程配置并自检，然后重新启动全套服务。',
     okLabel: '保存并重新部署',
     danger: true
   });
-  if (!ok) return;
+  if (!ok || cfgSaving) return;
 
   const base = activeBase, ep = switchEpoch;
-  btn.disabled = true;
+  cfgSaving = true;
+  if (btn) btn.disabled = true;
   try {
     const st = await api('/v1/status', {}, base);
     if (base !== activeBase || ep !== switchEpoch) return;
-    const anyUp = (st.services || []).some(s => s.pid > 0 || s.state === 'ok');
+    const anyUp = (st.services || []).some(isLocalServiceRunning);
     if (anyUp) {
       msg.className = 'form-msg';
       msg.textContent = '1/4 正在停止运行中的服务…';
@@ -433,20 +448,20 @@ async function saveAndRedeploy() {
       if (base !== activeBase || ep !== switchEpoch) return;
     }
     msg.className = 'form-msg';
-    msg.textContent = '2/4 正在保存工程参数并自检…';
+    msg.textContent = '2/4 正在保存服务端口并同步底层配置…';
+    await api('/v1/config/services', {
+      method: 'PUT',
+      body: JSON.stringify(svcs)
+    }, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
+
+    msg.textContent = '3/4 正在保存工程参数并自检…';
     const cj = await api('/v1/config/project', {
       method: 'PUT',
       body: JSON.stringify(Object.assign({}, proj, { confirm: true, note: 'web-redeploy' }))
     }, base);
     if (base !== activeBase || ep !== switchEpoch) return;
     await waitJobDone(cj.job_id != null ? cj.job_id : (cj.job && cj.job.id != null ? cj.job.id : cj.id), 90000, base, null, ep);
-    if (base !== activeBase || ep !== switchEpoch) return;
-
-    msg.textContent = '3/4 正在保存服务端口并同步底层配置…';
-    await api('/v1/config/services', {
-      method: 'PUT',
-      body: JSON.stringify(svcs)
-    }, base);
     if (base !== activeBase || ep !== switchEpoch) return;
 
     msg.textContent = '4/4 正在重新启动全栈服务…';
@@ -465,6 +480,7 @@ async function saveAndRedeploy() {
     msg.className = 'form-msg field-msg err';
     msg.textContent = '重新部署失败: ' + e.message;
   } finally {
-    btn.disabled = false;
+    cfgSaving = false;
+    if (btn) btn.disabled = false;
   }
 }

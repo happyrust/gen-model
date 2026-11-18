@@ -87,8 +87,12 @@ for (const [label, keyLen, msg] of [
 
 // ── plant-ui 链接：启用了 rs-server 就指它的根路径（没起好时置灰说原因），后端另列「后端界面」；没启用还是后端那份 ──
 vm.runInContext(grab(read('c2-status.js'), 'reasonPhrase'), ctx);
+vm.runInContext(grab(read('c2-status.js'), 'rsServerDownReason'), ctx);
+vm.runInContext(grab(read('c2-status.js'), 'hostPortUrl'), ctx);
+vm.runInContext(grab(read('c2-status.js'), 'serviceWebUrl'), ctx);
 vm.runInContext(grab(read('c2-status.js'), 'plantUiLinks'), ctx);
 vm.runInContext(grab(read('c2-status.js'), 'startedPlantUiAct'), ctx);
+vm.runInContext(grab(read('c3-actions.js'), 'openServiceWeb'), ctx);
 const urls = { backend: 'http://10.0.0.5:8022/', rs_server: 'http://10.0.0.5:9098/' };
 const rsSvc = (state, extra) => Object.assign({ name: 'rs_server', state, enabled: true }, extra || {});
 let links = ctx.plantUiLinks({ urls, services: [rsSvc('ok')] });
@@ -166,6 +170,22 @@ ctx.plantUiPending.set('15', { tab, blocker: '' });
 ctx.dropPlantUiOpens();
 eq('dropPlantUiOpens 等待页说原因', /换到了别的服务器/.test(tab.document.body.textContent), true);
 eq('dropPlantUiOpens 清空', ctx.plantUiPending.size, 0);
+
+// ── 服务行直达 rs-plant（使用 rs-server 自身地址，而非外层/后端） ──
+ctx.activeBase = '';
+eq('serviceWebUrl rs_server 优先用 urls.rs_server', ctx.serviceWebUrl(rsSvc('ok', { port: 9098 }), { urls }), 'http://10.0.0.5:9098/');
+eq('serviceWebUrl rs_server 缺 urls.rs_server 时按端口兜底', ctx.serviceWebUrl(rsSvc('ok', { port: 9098 }), { urls: { backend: urls.backend } }), 'http://10.0.0.5:9098/');
+const opened = [], toasts = [], logs = [];
+ctx.window = { open: (u, t, f) => opened.push({ u, t, f }) };
+ctx.toast = (m, k) => toasts.push({ m, k });
+ctx.setLogSource = (s) => logs.push(s);
+ctx.lastStatus = { urls, services: [rsSvc('ok', { port: 9098 })] };
+ctx.openServiceWeb('rs_server', true);
+eq('openServiceWeb rs_server 正常：直接打开 rs-server 地址', opened.length === 1 && opened[0].u === 'http://10.0.0.5:9098/', true);
+eq('openServiceWeb rs_server 正常：同步切到 rs_server 日志', logs.join(','), 'rs_server');
+ctx.lastStatus = { urls, services: [rsSvc('stopped', { port: 9098 })] };
+ctx.openServiceWeb('rs_server', true);
+eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.length === 1 && toasts.length === 1 && /没在跑/.test(toasts[0].m), true);
 
 // ── 服务菜单「设置…」→ 设置页里对应的服务分组 ──
 {
@@ -391,22 +411,77 @@ eq('dropPlantUiOpens 清空', ctx.plantUiPending.size, 0);
     eq('loadConfig 最后一次读完才滚', log.join(','), '摆提示,摆提示,滚');
     eq('loadConfig 都读完以后「正在读」清掉', ctx.cfgLoading, null);
 
-    // 只保存成功后紧接着的重新读取留着「已保存」的提示；平时读取（进设置页、点「重新读取」）照旧清掉
+    // 只保存成功后紧接着的重新读取留着「已保存」的提示；平时读取（进设置页、点「重新读取」）照旧清掉；且先写 services 再写 project（跑 Doctor）
+    const saveOrder = [];
     Object.assign(ctx, {
-      api: path => Promise.resolve(path === '/v1/config' ? cfgRes : {}),
+      cfgSaving: false,
+      api: path => {
+        saveOrder.push(path);
+        return Promise.resolve(path === '/v1/config' ? cfgRes : {});
+      },
       readConfigForm: () => ({}),
       readServicesForm: () => ({}),
       validateProjectAndPorts: () => '',
       askConfirm: () => Promise.resolve(true),
       refreshNow: () => {}
     });
+    vm.runInContext(grab(f2, 'isLocalServiceRunning'), ctx);
     vm.runInContext(grab(f2, 'saveConfigOnly'), ctx);
     await ctx.saveConfigOnly();
     await tick();
+    eq('saveConfigOnly 先写端口与库配置再写工程参数并跑自检', saveOrder.slice(0, 2).join(' -> '), '/v1/config/services -> /v1/config/project');
     eq('只保存成功、重新读取完以后，「已保存」的提示还在', els['cfg-msg'].className + '|' + els['cfg-msg'].textContent, 'form-msg field-msg ok|设置已保存并同步到底层配置');
     eq('只保存后的那次重新读取读完了（「正在读」已清掉）', ctx.cfgLoading, null);
     await ctx.loadConfig();
     eq('平时读取成功照旧清掉提示', els['cfg-msg'].textContent, '');
+
+    // 远程数据库 pid=0,state=ok 不算本机运行服务
+    eq('isLocalServiceRunning 远程数据库 pid=0 不算本机运行', ctx.isLocalServiceRunning({ name: 'database', pid: 0, state: 'ok' }), false);
+    eq('isLocalServiceRunning 本机数据库 pid>0 算运行', ctx.isLocalServiceRunning({ name: 'database', pid: 4321, state: 'ok' }), true);
+    eq('isLocalServiceRunning 本机后端 state=ok 算运行', ctx.isLocalServiceRunning({ name: 'backend', pid: 0, state: 'ok' }), true);
+
+    // URL #token=... 提取并立即从地址栏擦除
+    vm.runInContext('const TOKEN_KEY = "aios_agent_token";\n' + grab(read('c0-servers.js'), 'consumeUrlHashToken'), ctx);
+    const storeMap = {};
+    let replacedUrl = null;
+    const tokGot = ctx.consumeUrlHashToken(
+      { pathname: '/', search: '?x=1', hash: '#token=sec%2B123&view=cfg' },
+      { replaceState: (_s, _t, u) => { replacedUrl = u; } },
+      { setItem: (k, v) => { storeMap[k] = v; } }
+    );
+    eq('consumeUrlHashToken 解码并保存令牌', tokGot === 'sec+123' && storeMap.aios_agent_token === 'sec+123', true);
+    eq('consumeUrlHashToken 擦除地址栏 token 并保留其他 hash 参数', replacedUrl, '/?x=1#view=cfg');
+
+    // 无 release.json（managed=false）且免密钥时 buildSvcPushHeaders 不误索升级密钥；managed=true 且 require_key=true 缺 key 时报错
+    ctx.upgradeKeys = {};
+    ctx.upgradeInventory = { '': { managed: false, enabled: false, key_id: '' } };
+    ctx.activeBase = '';
+    ctx.switchEpoch = 1;
+    vm.runInContext(grab(read('g3-upgrade-exec.js'), 'buildUpgradeUseHeaders'), ctx);
+    vm.runInContext(grab(read('g3-upgrade-exec.js'), 'buildSvcPushHeaders'), ctx);
+    const hdrUnmanaged = await ctx.buildSvcPushHeaders(new Uint8Array(0), '', 1, 'POST', '/v1/services/upgrade');
+    eq('buildSvcPushHeaders 无 release.json 且免密钥时直接放行不索要密钥', Object.keys(hdrUnmanaged).length, 0);
+    ctx.upgradeInventory = { '': { managed: true, enabled: false, key_id: '' } };
+    let policyErr = '';
+    try {
+      await ctx.buildSvcPushHeaders(new Uint8Array(0), '', 1, 'POST', '/v1/services/upgrade');
+    } catch (e) {
+      policyErr = e.message;
+    }
+    eq('buildSvcPushHeaders managed=true 且缺 upgrade.key 时明确提示原因', /require_key = true/.test(policyErr), true);
+
+    // 复杂数据库密码允许反斜杠与双引号（服务端转义），拒绝控制字符
+    vm.runInContext(grab(f2, 'validateProjectAndPorts'), ctx);
+    const validProj = { e3d_root: 'D:/AVEVA', name: 'AMS', dir: 'AMS_SUB', code: '1516', mdb: 'ALL', e3d_version: 'e3d31' };
+    const validSvcs = { database: 8009, backend: 8022, rs_server: 9098, frontend: 3100, database_host: '10.0.0.8', database_user: 'dom\\svc', database_password: 'P@ss\\word"2026!' };
+    eq('validateProjectAndPorts 允许含反斜杠与双引号的数据库口令', ctx.validateProjectAndPorts(validProj, validSvcs, true, null), '');
+    eq('validateProjectAndPorts 拒绝含控制字符的数据库口令', /控制字符/.test(ctx.validateProjectAndPorts(validProj, Object.assign({}, validSvcs, { database_password: 'bad\npass' }), true, null)), true);
+
+    // 整包升级历史渲染
+    ctx.fmtDateTime = s => String(s || '');
+    vm.runInContext(grab(read('g-upgrade-open.js'), 'renderReleaseHistoryHtml'), ctx);
+    const histHtml = ctx.renderReleaseHistoryHtml([{ outcome: 'ok', started_at: '2026-11-18 08:00:00', from: { version: 'v1' }, to: { version: 'v2' }, message: '换了 3 个文件' }]);
+    eq('renderReleaseHistoryHtml 展示版本变迁与结果', /成功/.test(histHtml) && /v1 → v2/.test(histHtml) && /换了 3 个文件/.test(histHtml), true);
   });
 }
 

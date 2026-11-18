@@ -43,6 +43,7 @@ const USAGE_BASE: &str = "用法：
   deploy-dash-agent --self-test [--root <根>] [--listen 127.0.0.1:8600]
   deploy-dash-agent --version
   deploy-dash-agent show-token|rotate-token --root <根>
+  deploy-dash-agent open-firewall|install-autostart|uninstall-autostart [--root <根>] [--remote-ip <网段>] [--apply|--dry-run]
   deploy-dash-agent upgrade-key --root <根> [--rotate|--disable|--id]   升级密钥（设计 5.9）
   --no-auth 免令牌：只开放查看，改动照旧要令牌；只在受控内网用";
 
@@ -73,9 +74,14 @@ struct ParsedArgs {
     key_rotate: bool,
     key_disable: bool,
     key_id_only: bool,
+    apply: bool,
+    dry_run: bool,
+    remote_ip: Option<String>,
     #[cfg(feature = "watch-driver")]
     watch: bool,
 }
+
+const INSTALL_SUBS: [&str; 3] = ["open-firewall", "install-autostart", "uninstall-autostart"];
 
 fn parse_args(raw: &[String]) -> Result<Option<ParsedArgs>, String> {
     let mut a = ParsedArgs::default();
@@ -89,6 +95,10 @@ fn parse_args(raw: &[String]) -> Result<Option<ParsedArgs>, String> {
             "--listen" => {
                 let Some(v) = it.next() else { return Err("--listen 后面要给「地址:端口」".into()) };
                 a.listen = Some(v.clone());
+            }
+            "--remote-ip" => {
+                let Some(v) = it.next() else { return Err("--remote-ip 后面要给网段或地址".into()) };
+                a.remote_ip = Some(v.clone());
             }
             "--takeover" => {
                 let Some(v) = it.next() else { return Err("--takeover 后面要给旧代理 PID".into()) };
@@ -107,13 +117,26 @@ fn parse_args(raw: &[String]) -> Result<Option<ParsedArgs>, String> {
             "--rotate" => a.key_rotate = true,
             "--disable" => a.key_disable = true,
             "--id" => a.key_id_only = true,
-            "show-token" | "rotate-token" | "upgrade-key" if a.sub.is_none() => a.sub = Some(arg.clone()),
+            "--apply" => a.apply = true,
+            "--dry-run" => a.dry_run = true,
+            "show-token" | "rotate-token" | "upgrade-key" | "open-firewall" | "install-autostart" | "uninstall-autostart" if a.sub.is_none() => {
+                a.sub = Some(arg.clone())
+            }
             "-h" | "--help" => return Ok(None),
             other => return Err(format!("不认识的参数 {other}")),
         }
     }
     if (a.key_rotate || a.key_disable || a.key_id_only) && a.sub.as_deref() != Some("upgrade-key") {
         return Err("--rotate、--disable、--id 只给 upgrade-key 子命令使用".into());
+    }
+    if (a.apply || a.dry_run) && !a.sub.as_deref().is_some_and(|s| INSTALL_SUBS.contains(&s)) {
+        return Err("--apply、--dry-run 只给 open-firewall、install-autostart、uninstall-autostart".into());
+    }
+    if a.apply && a.dry_run {
+        return Err("--apply 和 --dry-run 不能同时给".into());
+    }
+    if a.remote_ip.is_some() && a.sub.as_deref() != Some("open-firewall") {
+        return Err("--remote-ip 只给 open-firewall".into());
     }
     if a.takeover.is_some() && a.sub.is_some() {
         return Err("--takeover 不能和子命令一起用".into());
@@ -171,6 +194,24 @@ fn run() -> i32 {
     if args.version {
         println!("deploy-dash-agent {}", env!("CARGO_PKG_VERSION"));
         return 0;
+    }
+
+    let apply = match deploy_agent::install::wants_apply(args.apply, args.dry_run) {
+        Ok(v) => v,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 1;
+        }
+    };
+    let remote = match args.remote_ip.as_deref().map(deploy_agent::install::RemoteIp::parse).transpose() {
+        Ok(r) => r.unwrap_or_default(),
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 1;
+        }
+    };
+    if args.sub.as_deref() == Some("uninstall-autostart") {
+        return deploy_agent::install::uninstall_autostart(apply);
     }
 
     let listen = match args.listen.as_deref().map(str::parse::<std::net::SocketAddr>).transpose() {
@@ -247,10 +288,20 @@ fn run() -> i32 {
             };
         }
         Some("upgrade-key") => return upgrade_key_command(&root, args.key_rotate, args.key_disable, args.key_id_only),
+        Some("open-firewall") => {
+            let program = std::env::current_exe().unwrap_or_else(|_| root.join("deploy-dash-agent.exe"));
+            return deploy_agent::install::open_firewall(cfg.listen.port(), &program, &remote, apply);
+        }
+        Some("install-autostart") => {
+            let program = std::env::current_exe().unwrap_or_else(|_| root.join("deploy-dash-agent.exe"));
+            return deploy_agent::install::install_autostart(&cfg, &program, listen.is_some(), apply);
+        }
         _ => {}
     }
 
-    cleanup_old_exe();
+    if args.takeover.is_none() && !deploy_agent::handover_pending(&root) {
+        cleanup_old_exe();
+    }
 
     #[cfg(feature = "watch-driver")]
     let watched: Option<Box<dyn StackDriver>> = if args.watch {
@@ -432,6 +483,11 @@ mod tests {
         assert!(parse_args(&["--takeover".into(), "0".into()]).unwrap_err().contains("不能为 0"));
         assert!(parse_args(&["upgrade-key".into(), "--root".into(), "D:\\r".into(), "--rotate".into()]).unwrap().is_some());
         assert!(parse_args(&["--rotate".into()]).unwrap_err().contains("upgrade-key"));
+        let fw = parse_args(&["open-firewall".into(), "--root".into(), "D:\\r".into(), "--remote-ip".into(), "192.168.1.0/24".into(), "--apply".into()]).unwrap().unwrap();
+        assert_eq!(fw.sub.as_deref(), Some("open-firewall"));
+        assert!(fw.apply);
+        assert!(parse_args(&["open-firewall".into(), "--apply".into(), "--dry-run".into()]).is_err());
+        assert!(parse_args(&["show-token".into(), "--apply".into()]).is_err());
     }
 
     #[test]

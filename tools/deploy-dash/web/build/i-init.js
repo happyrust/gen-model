@@ -38,10 +38,14 @@ function bindUi() {
       else if (what === 'menu') openSvcMenu(svc, act);
       return;
     }
+    const openSvc = e.target.closest('[data-open-svc]');
+    if (openSvc) { openServiceWeb(openSvc.dataset.openSvc, true); return; }
     const log = e.target.closest('[data-log]');
     if (log) { focusLog(log.dataset.log); return; }
     const tr = e.target.closest('tr.svc-row');
-    if (tr && !e.target.closest('button, a, input') && !String(window.getSelection && window.getSelection()).trim()) setLogSource(tr.dataset.svc);
+    if (tr && !e.target.closest('button, a, input') && !String(window.getSelection && window.getSelection()).trim()) {
+      setLogSource(tr.dataset.svc);
+    }
   });
 
   byId('pop').addEventListener('click', e => {
@@ -50,6 +54,7 @@ function bindUi() {
     const act = btn.dataset.popAct;
     const svc = btn.dataset.svc;
     if (act === 'log') focusLog(svc);
+    else if (act === 'open-web') openServiceWeb(svc, false);
     else if (act === 'start') startSingleService(svc);
     else if (act === 'restart') restartSingleService(svc);
     else if (act === 'stop') stopSingleService(svc);
