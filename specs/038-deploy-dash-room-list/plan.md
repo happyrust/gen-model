@@ -136,6 +136,19 @@
   工程上显出来。改为：网页收到清单后按 plant3d-web 的同一写法（同一组比较选项）排一次，把名次记在每行上；「按房间号」就是
   这个名次，其它排序相等时也按它。后端的排序与面板协议不变（`rooms[]` 仍是后端给的次序），本期不改前端。取舍：
   让后端直接给自然序能少一份实现，但会改动现有接口在别的工程上的返回次序（与「不带开关时逐字节不变」冲突），不在本期做。
+- **D8　后端没在跑时，面板服务不把留着的清单直接给出去（设计 §4、SC-005；2026-11-19 P2 补充）**。批准时写的是
+  「读成了、不超过 60 秒、代号与状态一致（状态里没有代号就不比）就直接给」。后端一停，状态里就没有健康信息、也就没有
+  代号，按原规则会落到「不比」这一支：停机后一分钟内打开「房间」页拿到的仍是旧清单，看不到「后端没有运行」。补一条：
+  **状态说后端没在跑时不直接给**，照常向数据来源要一次——本机取数在后端没跑时不发请求就答 `backend_down`，不增加等待。
+  还没有第一份状态时不拦（不知道后端在不在）。读取失败时保留上一次成功的清单仍是网页的事（D4），两者不冲突。
+- **D9　`room_generation` 提前到 P2，与两对枚举同一步落地（任务次序：T302 并入 T204 / T301）**。协议包给
+  `BackendHealth` 加字段后，`agent_adapter.rs`（面板 → 协议）与 `data/remote.rs`（协议 → 面板）两处是逐字段写全的构造，
+  不同时补就编不过；所以面板的 `model.rs`、`json.rs`（`RoomSnap::apply`）、适配器、远程客户端的反向映射连同各自的单测
+  一起做了。内容与设计 §5 末段相同，只是早了一个阶段。
+- **D10　`NullDriver` 不改（设计 §5 表格末行）**。它是桌面窗口版在没有服务器（或删掉最后一台、切换的一瞬）时的占位：
+  `start` 不留事件通道，`send` 什么都不做，任何命令都无处作答；桌面窗口版也从不发 `ListRooms`（A1）。要让它作答得让它
+  留住事件通道、改它「不留后台东西」的定位，而本期不开窗口、验证不了。`WatchDriver`、`AgentClient` 照设计明确回
+  `not_provided` 加一句原因。
 
 ## 设计
 
@@ -154,8 +167,10 @@
 - **为什么这样与树一致**：树上的数是「空间索引里落在房间盒内的候选」经 `filter_candidates`（去掉房间自己的子树、
   负实体、不是成员的）再按 refno 去重；管道分支在树上是一层分组，不是命中。样例实测去掉 BRAN 后 205 间全等。
   在别的工程上若出现第五类差异（比如成员没有包围盒、候选超过 20 万被截断），全量对比脚本会点名，届时写进规格修订。
-- **答不出**：读透形态（`data_face().is_read_through()`，关系不落库）→ `unknown`；查询出错或超过 15 秒 → `failed`。
-  两种情况清单照给，每间房的 `member_count` 是 `null`，原因写在 `member_counts.reason`。
+- **答不出**：读透形态（`data_face().is_read_through()`，关系不落库）→ `unknown`；查询出错、超过 15 秒、或读回的行里有
+  记录号解析不了的（P1 实现时加的一条：宁可整次不给，也不悄悄丢行少算）→ `failed`。
+  这几种情况清单照给，每间房的 `member_count` 是 `null`，原因写在 `member_counts.reason`
+  （固定的几句话，不带库的原始报错；原始报错只进后端日志）。
 - **只读**：不拿房间锁、不拿库任务锁、不动任何水位；生成模型期间可以读，数的是读取那一刻的关系。
 
 ### 2. 后端接口：`GET /api/v1/spatial/rooms?member_counts=1`
@@ -171,13 +186,18 @@
               "panel_refnos": ["…"], "member_count": 123 }] }
 ```
 
-- `member_counts.reason` 只在 `status` 不是 `ready` 时出现；`owed_dbnums` 评估不出来是 `null`，不是 `[]`
-  （取自 `room_recompute::owed_dbnums_in_scope()`，它内部读水位列表有 2 秒封顶）。
+- `member_counts.reason` 只在 `status` 不是 `ready` 时出现；`excluded` 反过来，只在 `ready` 时出现
+  （没数成就不给四个 0 充数）；`owed_dbnums` 恒出现，评估不出来是 `null`，不是 `[]`
+  （取自 `room_recompute::owed_dbnums_in_scope()`，它内部读水位列表有 2 秒封顶；结果排序去重）。
+- 先读欠账的库，剩下的时间给数构件数，两步合起来不超过 15 秒；`elapsed_ms` 是两步合计。
+- 清单里有、这次计数没覆盖到的房间给 `null`，不给 0（清单与计数用的是同一代模型，正常不会出现）。
 - 房间体制不是 `ready` / `degraded` 时本来就没有清单，`member_counts` 这个键也不出现。
 - 开关的取值与非法值的处理和 `tubes` 用同一个 `parse_flag`。
 - 实现：请求结构 `SpatialRoomsReq { 身份（flatten）, member_counts }`；`RoomListItem.member_count` 用
   `Option<Option<u64>>`、`RoomsResponse.member_counts` 用 `Option<…>`，都带 `skip_serializing_if`
   （外层 `None` = 键不出现，`Some(None)` = `null`）。路由表不变。
+  处理函数用 `list_rooms_with_model` 一次拿到「清单 + 生成它的那一代模型」，计数用同一代的面板
+  （`list_rooms` 保留，是它的薄封装；不带开关时不读库，与改前走的是同一段）。
 
 ### 3. 面板协议（只加不改，`schema` 不升）
 
@@ -205,10 +225,11 @@
 
 - 命令 `ListRooms`（紧跟 `ListDbnums`）、事件 `Rooms(读取结果)`（紧跟 `Dbnums`）；两对枚举照旧同名同序。
 - 面板服务只存最近一次读取结果、收到时刻、`rooms_seq`、「有一次在飞」的标记；不留更早的清单（D4）。
-- `GET /v1/rooms`：最近一次结果可以直接用就直接给——`state = ok`、读到不超过 60 秒、代号与当前状态里的
-  `room_generation` 一致（状态里没有代号就不比）；否则发 `ListRooms` 并等结果。`fresh=1` 一律重新读并等。
-  已有一次在飞就不重复发，只等。等待上限 25 秒（盖过后端 15 秒封顶和取数线程 20 秒超时），到点没有结果回
-  `state = error`、原因「25 秒内没有读到结果」。HTTP 状态一律 200；认证失败、方法不对、路径不对照旧。
+- `GET /v1/rooms`：最近一次结果可以直接用就直接给——`state = ok`、读到不超过 60 秒、状态说后端在跑（D8）、代号与
+  当前状态里的 `room_generation` 一致（状态里没有代号就不比）；否则发 `ListRooms` 并等结果。`fresh=1` 一律重新读并等。
+  已有一次在飞就不重复发，只等（在飞超过 30 秒没有回音视为丢了，可再发）。等待上限 25 秒（盖过后端 15 秒封顶和取数线程
+  20 秒超时；做成配置项 `rooms_wait_max`，测试里调小），到点没有结果回 `state = error`、原因「25 秒内没有读到结果」。
+  HTTP 状态一律 200；认证失败、方法不对、路径不对照旧。
 - 等结果用**专用通道**，`Rooms` 事件落账后不发布状态：状态序号不变、状态长轮询不被唤醒（FR-030）。
   面板服务自己从不主动发 `ListRooms`——没有人看「房间」页就没有任何读取。
 - 访问控制与 `/v1/dbnums` 同一条路，`allowed()` 登记为只认 GET（FR-035）。
@@ -221,7 +242,8 @@
 | 本机（`StackCliDriver`） | 另起一条取数线程（照 `dbnums_loop` 的搭法，不和设计库清单抢）。后端没在跑 → `backend_down`；否则 `GET /api/v1/spatial/rooms?member_counts=1`（20 秒超时）：404 → `backend_too_old`；200 按后端的 `status` 映射（`ready` / `degraded` → `ok`，`initializing` → `initializing`，`failed` → `blocked`，`unsupported`、`disabled` 原样）；响应里没有 `member_counts` 键 → `counts = unsupported`；其余错误 → `error` 加原因。**每个 `ListRooms` 必有一个 `Rooms` 事件。** 「后端应答 → 读取结果」是纯函数，放新文件 `deploy-dash/src/room_list.rs`，`data/stack.rs` 只接线 |
 | 模拟（两处） | 给一份固定的模拟清单（不同库同房间号、名称为空、所在库未知、0 构件、构件数未知各至少一行），并跟着模拟的房间状态走（初始化中、未通过、后端停止时答对应的 `state`）。环境变量 `DEPLOY_DASH_MOCK_ROOMS=<n>` 改成造 n 行（SC-008 用 5000） |
 | 远程 | 网页直接连那台服务器的面板服务：新版照常；旧版（`caps` 里没有 `rooms`，或 `/v1/rooms` 回 404）网页写「那台服务器上的面板服务版本较旧，不提供房间清单」 |
-| `WatchDriver`、`AgentClient`、`NullDriver` | 明确回 `not_provided` 加一句原因。桌面窗口版收到 `Rooms` 事件不处理（A1） |
+| `WatchDriver`、`AgentClient` | 明确回 `not_provided` 加一句原因。桌面窗口版收到 `Rooms` 事件不处理（A1） |
+| `NullDriver` | 不改：它不留事件通道、收到命令什么都不做，桌面窗口版也从不发 `ListRooms`（D10） |
 
 状态这一侧：`RoomSnap::apply` 把已经解析出来的 `generation` 放进面板的后端健康信息，再由 `agent_adapter.rs` 带进协议里的
 `room_generation`；`data/remote.rs` 反方向同样带上。
@@ -365,8 +387,16 @@ ADR-102、接口文档、术语表 → 隔离环境全链路终测（SC-001 – 
 4. 两对枚举各多一个变体：所有穷举它们的 `match` 补一臂（`server.rs`、两处模拟、`agent_adapter.rs` 两个方向、
    `data/stack.rs`、`data/remote.rs`、`watch.rs`、`app.rs`）。
 5. 状态里多一个带缺省的字段：旧 fixture 不改仍能解析；若有逐字节往返的断言，P0 找出来再定。
+6. `spatial_rooms.rs` 的源码钉 `durable_members_filter_soft_deleted_parts`（P1 实现时定的）：取数语句从
+   `resolve_members_durable` 抽到共用的 `panel_member_rows_sql` 之后，原来对着 `resolve_members_durable` 函数体查的三条
+   断言（过滤 `out.deleted != true`、走 `->room_relate` 图遍历、不写 `FROM room_relate WHERE in IN`）一字不改，改为对着
+   `panel_member_rows_sql` 的函数体查；另加两条：`resolve_members_durable` 必须调用 `panel_member_rows_sql(&keys, false)`、
+   自己不再含 `room_relate` 与 `SELECT`。再加一条逐字相等的用例，钉住不带 noun 时拼出的语句与抽取前一字不差。
+   钉的意思没变（房间筛选发出去的语句还是那一条），只是语句搬了地方；不这样改，要么抽不出共用的一段（违反「一份实现」），
+   要么钉查的是一段已经不含语句的函数体。
 
-**不改、要守住的**：不带参数的 `/api/v1/spatial/rooms` 响应；`spatial_rooms.rs` 里的源码钉（走图遍历、过滤已删除成员）；
+**不改、要守住的**：不带参数的 `/api/v1/spatial/rooms` 响应；`spatial_rooms.rs` 的源码钉守的那两件事（走图遍历、过滤已删除成员；
+钉的落点见第 6 条）；
 房间卡片的判定与文字（`roomView`）；`/v1/dbnums` 的行为；状态轮询的节奏。
 
 ## 提交方式
