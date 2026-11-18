@@ -1,20 +1,71 @@
+const UP_TAB_TITLES = {
+  database: '数据库',
+  backend: '后端',
+  rs_server: 'rs-server',
+  frontend: '前端',
+  release: '整包与历史'
+};
+
+function hasSvcUpgradeDiff(k) {
+  const vEntry = svcVersions[k];
+  const curInst = vEntry && vEntry.installed;
+  const cand = (localComparisons[k] && localComparisons[k].artifact)
+    || (svcCompareMap[k] && svcCompareMap[k].artifact)
+    || (vEntry && vEntry.staged)
+    || (peerCompare && peerCompare.base !== null && !peerCompare.loading && !peerCompare.err && peerCompare.services[k] && peerCompare.services[k].installed);
+  if (!cand || !curInst) return false;
+  if (curInst.exists === false || cand.exists === false) return curInst.exists !== cand.exists;
+  if (curInst.sha256 && cand.sha256) return curInst.sha256.toLowerCase() !== cand.sha256.toLowerCase();
+  return curInst.version !== cand.version;
+}
+
+function setCmpFieldTone(id, tone) {
+  const el = byId(id);
+  if (!el) return;
+  el.className = 'v' + (tone ? ' ' + tone : '');
+}
+
+function fmtBytesWithDelta(bytes, baseBytes) {
+  const main = fmtBytesMB(bytes);
+  if (typeof bytes !== 'number' || typeof baseBytes !== 'number' || !baseBytes) return main;
+  const diff = bytes - baseBytes;
+  if (diff === 0) return main + '（大小一致）';
+  const sign = diff > 0 ? '+' : '-';
+  const abs = Math.abs(diff);
+  const deltaStr = abs >= 1048576 ? (abs / 1048576).toFixed(2) + ' MB' : abs >= 1024 ? (abs / 1024).toFixed(1) + ' KB' : abs + ' B';
+  return `${main}（${sign}${deltaStr}）`;
+}
+
 function syncUpgradeTabs() {
   document.querySelectorAll('#up-svc-tabs .seg-btn').forEach(b => {
-    const on = b.dataset.svc === upgradeModalSvc;
+    const k = b.dataset.svc;
+    const on = k === upgradeModalSvc;
     b.classList.toggle('active', on);
     b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    const baseTitle = UP_TAB_TITLES[k] || k;
+    if (k && k !== 'release' && typeof normalizeServiceVersionCell === 'function') {
+      const runSvc = lastStatus && Array.isArray(lastStatus.services) ? lastStatus.services.find(x => x.name === k) : null;
+      const vm = normalizeServiceVersionCell(runSvc, svcVersions[k]);
+      const diff = hasSvcUpgradeDiff(k);
+      const html = esc(baseTitle) + (diff ? '<span class="seg-dot" aria-hidden="true"></span>' : '');
+      if (b._h !== html) { b.innerHTML = html; b._h = html; }
+      setTip(b, vm.main && vm.main !== '—' ? `${baseTitle} · 当前版本 ${vm.main}${diff ? '（有对比差异）' : ''}` : baseTitle);
+    }
   });
 }
 
 function openUpgradeModal(svc) {
   upgradeModalSvc = svc || 'backend';
   byId('up-key-input').value = upgradeKeys[activeBase || ''] || '';
+  if (typeof renderServerSelect === 'function') renderServerSelect();
+  if (typeof renderCompareServerSelects === 'function') renderCompareServerSelects();
   showModal('svc-upgrade-modal');
   renderUpgradeModal();
   syncUpgradeTabs();
   loadUpgradeInventory();
   loadUpgradeHistory();
   loadServiceVersions(true);
+  if (typeof loadPeerServerVersions === 'function') loadPeerServerVersions(true);
 }
 
 async function closeUpgradeModal() {
@@ -56,19 +107,25 @@ function renderReleaseHistoryHtml(items) {
 function renderUpgradeModal() {
   const svc = upgradeModalSvc;
   syncUpgradeTabs();
+  if (typeof renderCompareServerSelects === 'function') renderCompareServerSelects();
+  const curHost = activeBase ? hostOf(activeBase) : location.host;
   const isRel = svc === 'release';
   const feBtn = byId('btn-pick-fedir');
   const pickBtn = byId('btn-pick-file');
   const relBtn = byId('btn-pick-reldir');
   setHidden('btn-pick-reldir', !isRel);
+  setHidden('up-peer-wrap', isRel);
   setHidden('btn-clear-stage', isRel);
   setHidden('up-server-path-row', isRel);
   setHidden('up-release-extra', !isRel);
 
+  for (const id of ['up-new-ver', 'up-new-build', 'up-new-bytes', 'up-new-sha']) setCmpFieldTone(id, '');
   if (isRel) {
     feBtn.classList.add('hidden');
     pickBtn.classList.add('hidden');
     if (relBtn) relBtn.classList.remove('hidden');
+    setText('up-cur-title', `当前服务器 (${curHost}) 托管整包`);
+    setText('up-new-title', '要推送的新整包');
     setText('up-source-title', '选择本机解开的整包发布目录（含 release.json）：按内容去重上传并支持代理自更新');
     const keySlot = activeBase || '';
     const inv = upgradeInventory[keySlot];
@@ -99,13 +156,13 @@ function renderUpgradeModal() {
     const banner = byId('up-diff-banner');
     if (inv && !inv.managed) {
       banner.className = 'cmp-diff-banner changed';
-      banner.textContent = '当前服务器根目录下没有 release.json：暂不支持整包会话升级，请切回单服务页签推送。';
+      setHtml('up-diff-banner', esc('当前服务器根目录下没有 release.json：暂不支持整包会话升级，请切回单服务页签推送。'));
     } else if (sel) {
       banner.className = 'cmp-diff-banner upgrade';
-      banner.textContent = `准备从 ${rel ? rel.version : '当前版本'} 升级到 ${sel.release.version}`;
+      setHtml('up-diff-banner', esc(`准备从 ${rel ? rel.version : '当前版本'} 升级到 ${sel.release.version}`));
     } else {
       banner.className = 'cmp-diff-banner';
-      banner.textContent = '整包升级与历史回滚（对齐桌面端 /v1/upgrade/* 事务状态机）';
+      setHtml('up-diff-banner', esc('整包升级与历史回滚（对齐桌面端 /v1/upgrade/* 事务状态机）'));
     }
 
     const histBox = byId('up-history-box');
@@ -127,7 +184,7 @@ function renderUpgradeModal() {
   pickBtn.classList.remove('hidden');
   byId('btn-up-stage-only').classList.remove('hidden');
   byId('btn-up-apply').textContent = '推送并立即升级…';
-  setText('up-source-title', '新版本从哪来：从本机选文件上传，或填服务器上的路径');
+  setText('up-source-title', '新版本从哪来：从本机选文件上传、填服务器路径，或选择另一台服务器对比版本');
   if (svc === 'frontend') {
     feBtn.classList.remove('hidden');
     pickBtn.textContent = '选择 frontend zip 包';
@@ -136,15 +193,23 @@ function renderUpgradeModal() {
     pickBtn.textContent = '选择新 ' + (SVC_DEFAULT_FILE[svc] || '文件');
   }
 
+  setText('up-cur-title', `当前服务器 (${curHost}) 线上版本`);
   const vEntry = svcVersions[svc];
   const inst = vEntry && vEntry.installed ? vEntry.installed : null;
-  byId('up-cur-ver').textContent = (inst && inst.version) || '--';
+  const curRunSvc = lastStatus && Array.isArray(lastStatus.services) ? lastStatus.services.find(x => x.name === svc) : null;
+  const curVm = typeof normalizeServiceVersionCell === 'function'
+    ? normalizeServiceVersionCell(curRunSvc, vEntry)
+    : { main: (inst && inst.version) || '--' };
+  const diskVer = (inst && inst.version) || '';
+  const runVer = (curRunSvc && curRunSvc.version) || '';
+  byId('up-cur-ver').textContent = (curVm.main && curVm.main !== '—')
+    ? (runVer && runVer !== curVm.main && runVer !== diskVer ? `${curVm.main}（${runVer}）` : curVm.main)
+    : (diskVer || runVer || '--');
   byId('up-cur-build').textContent = (inst && inst.build_id) || '--';
   byId('up-cur-path').textContent = (inst && inst.path) || '--';
   byId('up-cur-bytes').textContent = inst ? fmtBytesMB(inst.bytes) : '--';
-  byId('up-cur-time').textContent = (inst && inst.modified_at) || '--';
+  byId('up-cur-time').textContent = (inst && (inst.built_at || inst.modified_at)) || '--';
   byId('up-cur-sha').textContent = (inst && inst.sha256) || '--';
-  const curRunSvc = lastStatus && Array.isArray(lastStatus.services) ? lastStatus.services.find(x => x.name === svc) : null;
   byId('up-cur-tag').textContent = curRunSvc ? (curRunSvc.state === 'ok' ? '运行中 PID ' + (curRunSvc.pid || '--') : stateWord(curRunSvc.state)) : '已安装';
 
   const localCmp = localComparisons[svc];
@@ -152,34 +217,100 @@ function renderUpgradeModal() {
   const staged = vEntry && vEntry.staged ? vEntry.staged : null;
   const cand = localCmp ? localCmp.artifact : (pathCmp ? pathCmp.artifact : staged);
   const diff = localCmp ? localCmp.diff : (pathCmp ? pathCmp.diff : (staged && vEntry ? vEntry.diff : null));
+  const hasPeer = !cand && peerCompare && peerCompare.base !== null && !peerCompare.loading && !peerCompare.err;
+  const peerEntry = hasPeer && peerCompare.services ? peerCompare.services[svc] : null;
+  const peerInst = peerEntry && peerEntry.installed ? peerEntry.installed : null;
+  const peerRun = hasPeer && peerCompare.runServices ? peerCompare.runServices[svc] : null;
   const noteEl = byId('up-local-pick-note');
 
   if (localCmp) {
+    setText('up-new-title', '要推送的新版本');
     byId('up-new-tag').textContent = '待推送 (本地已选)';
     noteEl.textContent = `已选择本地文件: ${cand.path} (${fmtBytesMB(cand.bytes)})`;
   } else if (pathCmp) {
+    setText('up-new-title', '路径对比候选版本');
     byId('up-new-tag').textContent = '路径对比 (未暂存)';
     noteEl.textContent = `仅对比了服务器路径（尚未暂存）。若要升级该版本，请点击「从服务器路径暂存」或选择本地文件。`
       + (staged ? `（服务器暂存区另有一份已暂存版本：${staged.path || staged.version || '--'}）` : '');
   } else if (staged) {
+    setText('up-new-title', '服务器暂存待推版本');
     byId('up-new-tag').textContent = '已暂存到服务器';
     noteEl.textContent = '服务器已存在该服务的待升级暂存包，可直接点击升级或重新选择文件覆盖。';
+  } else if (peerInst) {
+    const isTarget = peerCompare.role === 'target';
+    setText('up-new-title', isTarget ? `待升级服务器 (${peerCompare.host}) 当前版本` : `对比服务器 (${peerCompare.host}) 版本`);
+    byId('up-new-tag').textContent = peerRun
+      ? (peerRun.state === 'ok' ? '对端运行中 PID ' + (peerRun.pid || '--') : stateWord(peerRun.state))
+      : (peerInst.exists === false ? '对端未安装' : '对端已安装');
+    noteEl.textContent = isTarget
+      ? `上方已展示待升级服务器 ${peerCompare.host} 的线上版本详情。若要升级该服务器，可点击上方横幅按钮切换过去推送文件。`
+      : `上方已展示参考服务器 ${peerCompare.host} 的版本详情；要在当前服务器 (${curHost}) 执行升级，请选择本地新文件或输入服务器路径。`;
   } else {
+    setText('up-new-title', '要推送的新版本');
     byId('up-new-tag').textContent = '未选择';
-    noteEl.textContent = '尚未选择新版本，请先选择本地文件 / 前端 www 目录，或在下方输入服务端路径进行对比。';
+    noteEl.textContent = (peerCompare && peerCompare.err)
+      ? `对比服务器 ${peerCompare.host} 读取失败（${peerCompare.err}）；可直接选择本地文件或输入服务器路径对比。`
+      : '尚未选择新版本：可选择本地文件 / 前端目录、输入服务端路径，或通过右侧下拉框选择要对比的服务器。';
   }
 
-  byId('up-new-ver').textContent = (cand && cand.version) || '--';
-  byId('up-new-build').textContent = (cand && cand.build_id) || '--';
-  byId('up-new-path').textContent = (cand && cand.path) || '--';
-  byId('up-new-bytes').textContent = cand ? fmtBytesMB(cand.bytes) : '--';
-  byId('up-new-time').textContent = (cand && cand.modified_at) || '--';
-  byId('up-new-sha').textContent = (cand && cand.sha256) || '--';
+  const showArt = cand || peerInst;
+  const showVm = (showArt && typeof normalizeServiceVersionCell === 'function')
+    ? normalizeServiceVersionCell(cand ? null : peerRun, { installed: showArt })
+    : null;
+  const peerRawVer = (peerRun && peerRun.version) || (peerInst && peerInst.version) || '';
+  const candDispVer = cand
+    ? ((showVm && showVm.main && showVm.main !== '—') ? showVm.main : (cand.version || '--'))
+    : (showVm ? (showVm.main !== '—' && peerRawVer && peerRawVer !== showVm.main && peerRawVer !== (peerInst && peerInst.version) ? `${showVm.main}（${peerRawVer}）` : showVm.main) : '--');
+  byId('up-new-ver').textContent = candDispVer;
+  byId('up-new-build').textContent = (showArt && showArt.build_id) || '--';
+  byId('up-new-path').textContent = showArt ? ((peerInst && !cand ? `${peerCompare.host}: ` : '') + (showArt.path || '--')) : '--';
+  byId('up-new-bytes').textContent = showArt && showArt.exists !== false
+    ? fmtBytesWithDelta(showArt.bytes, inst && inst.exists !== false ? inst.bytes : null)
+    : (peerInst && peerInst.exists === false ? '未安装' : '--');
+  byId('up-new-time').textContent = (showArt && (showArt.built_at || showArt.modified_at)) || '--';
+  const sameSha = !!(showArt && inst && showArt.sha256 && inst.sha256 && showArt.sha256.toLowerCase() === inst.sha256.toLowerCase());
+  byId('up-new-sha').textContent = showArt && showArt.sha256 ? (showArt.sha256 + (sameSha ? '（✓ 与当前一致）' : '')) : '--';
+
+  if (showArt && inst && inst.exists !== false && showArt.exists !== false) {
+    const verSame = showVm && curVm && showVm.main === curVm.main;
+    setCmpFieldTone('up-new-ver', verSame ? (sameSha ? 'is-same' : '') : 'is-diff');
+    const bSame = (showArt.build_id || '') === (inst.build_id || '');
+    if (showArt.build_id || inst.build_id) setCmpFieldTone('up-new-build', bSame ? '' : 'is-diff');
+    if (typeof showArt.bytes === 'number' && typeof inst.bytes === 'number' && showArt.bytes !== inst.bytes) {
+      setCmpFieldTone('up-new-bytes', 'is-diff');
+    }
+    if (showArt.sha256 && inst.sha256) {
+      setCmpFieldTone('up-new-sha', sameSha ? 'is-same' : 'is-warn');
+    }
+  }
 
   const banner = byId('up-diff-banner');
-  const dm = diffUiMeta(diff);
-  banner.className = ('cmp-diff-banner ' + dm.cssCls).trim();
-  banner.textContent = diff ? `${dm.label} — ${dm.summary}` : '请选择待升级文件或输入服务器本地路径进行版本对比';
+  if (cand && diff) {
+    const srcLabel = localCmp ? '本地包' : (pathCmp ? '路径对比' : '待推暂存');
+    const cmpMeta = typeof describeCandidateComparison === 'function'
+      ? describeCandidateComparison(svc, curVm, inst, cand, null, diff, { badgePrefix: srcLabel, detailPrefix: srcLabel })
+      : null;
+    const dm = diffUiMeta(diff);
+    banner.className = ('cmp-diff-banner ' + (cmpMeta ? cmpMeta.cssCls : dm.cssCls)).trim();
+    setHtml('up-diff-banner', esc(cmpMeta ? `${cmpMeta.transitionText} — ${diff.summary || dm.label}` : `${dm.label} — ${dm.summary}`));
+  } else if (peerInst && typeof describeCandidateComparison === 'function') {
+    const isTarget = peerCompare.role === 'target';
+    const roleShort = isTarget ? '待升级服' : '对比参考服';
+    const cmpMeta = describeCandidateComparison(svc, curVm, inst, peerInst, peerRun, null, {
+      badgePrefix: roleShort,
+      detailPrefix: `${roleShort} ${peerCompare.host}`,
+      reverseDirection: isTarget,
+      isPeer: true
+    });
+    banner.className = ('cmp-diff-banner ' + cmpMeta.cssCls).trim();
+    const switchBtn = isTarget
+      ? `<button type="button" class="btn-sm primary" onclick="switchToPeerServerUpgrade()">切到 ${esc(peerCompare.host)} 执行升级 →</button>`
+      : '';
+    setHtml('up-diff-banner', `<span><strong>${esc(cmpMeta.transitionText)}</strong> — ${esc(cmpMeta.summary)}</span>${switchBtn}`);
+  } else {
+    banner.className = 'cmp-diff-banner';
+    setHtml('up-diff-banner', esc(`当前目标服务器：${curHost} — 请选择待升级文件、服务端路径或右上角对比服务器确认版本差异`));
+  }
 
   const hasBackup = !!(vEntry && vEntry.backup && vEntry.backup.exists);
   const rbBtn = byId('btn-up-rollback');

@@ -411,6 +411,383 @@ pub fn rotate_token(cfg: &AgentConfig) -> anyhow::Result<Token> {
     token::rotate(&cfg.token_path(), cfg.protect_token_file)
 }
 
+// ───────────────────────── 站点分享链接编解码（Spec 040，与 Web 端同构） ─────────────────────────
+
+const B64URL_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SiteShareItem {
+    pub base: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub token: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SiteSharePayload {
+    pub v: u32,
+    pub sites: Vec<SiteShareItem>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub active: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalShareOutput {
+    pub base: String,
+    pub name: String,
+    pub with_token: bool,
+    pub code: String,
+    pub client_link: String,
+    pub loopback_listen_warn: Option<String>,
+}
+
+pub fn b64url_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
+    let mut i = 0;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        let b1 = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
+        let b2 = if i + 2 < bytes.len() { bytes[i + 2] } else { 0 };
+        out.push(B64URL_ALPHABET[(b0 >> 2) as usize] as char);
+        out.push(B64URL_ALPHABET[(((b0 & 3) << 4) | (b1 >> 4)) as usize] as char);
+        if i + 1 < bytes.len() {
+            out.push(B64URL_ALPHABET[(((b1 & 15) << 2) | (b2 >> 6)) as usize] as char);
+        }
+        if i + 2 < bytes.len() {
+            out.push(B64URL_ALPHABET[(b2 & 63) as usize] as char);
+        }
+        i += 3;
+    }
+    out
+}
+
+pub fn b64url_decode(raw: &str) -> Result<Vec<u8>, String> {
+    let clean: String = raw
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| match c {
+            '+' => '-',
+            '/' => '_',
+            _ => c,
+        })
+        .collect::<String>()
+        .trim_end_matches('=')
+        .to_string();
+    if clean.is_empty() || clean.len() % 4 == 1 {
+        return Err("编码长度无效".into());
+    }
+    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for ch in clean.bytes() {
+        let val = B64URL_ALPHABET
+            .iter()
+            .position(|&b| b == ch)
+            .ok_or_else(|| "包含非法 Base64URL 字符".to_string())? as u32;
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(v) = u8::from_str_radix(hex, 16)
+        {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 将任意合法站点地址规范化为 `(origin, store_address, port)`。
+/// `store_address` 对齐 `deploy-dash` 的 `client_store::ServerEntry.address`（http 存裸 host，https 保留 `https://host`）。
+pub fn normalize_share_endpoint(raw: &str) -> Result<(String, String, u16), String> {
+    let s = raw.trim().trim_end_matches('/');
+    if s.is_empty() || s.starts_with("//") || s.contains('\\') {
+        return Err(format!("无效或不安全的服务器地址：{raw}"));
+    }
+    let lower = s.to_ascii_lowercase();
+    let (scheme, rest, had_scheme) = if let Some( idx ) = lower.find("://") {
+        let sch = &lower[..idx];
+        if sch != "http" && sch != "https" {
+            return Err(format!("不支持的协议 {sch}://（仅允许 http / https）"));
+        }
+        (sch, &s[idx + 3..], true)
+    } else if s.contains(':') && !s.starts_with('[') && s.split_once(':').is_some_and(|(_, r)| r.parse::<u16>().is_err()) {
+        return Err(format!("不支持的地址协议或格式：{raw}"));
+    } else {
+        ("http", s, false)
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(format!("无效的主机地址：{raw}"));
+    }
+    let (host, port_opt) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some((ipv6, rem)) = after_bracket.split_once(']') else {
+            return Err(format!("IPv6 地址缺少右括号：{raw}"));
+        };
+        if ipv6.is_empty() {
+            return Err(format!("空 IPv6 地址：{raw}"));
+        }
+        let port = if let Some(p_str) = rem.strip_prefix(':') {
+            let p: u16 = p_str.parse().map_err(|_| format!("端口号无效：{p_str}"))?;
+            if p == 0 {
+                return Err("端口号不能为 0".into());
+            }
+            Some(p)
+        } else if rem.is_empty() {
+            None
+        } else {
+            return Err(format!("IPv6 地址后缀无效：{raw}"));
+        };
+        (format!("[{ipv6}]"), port)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        let p: u16 = p_str.parse().map_err(|_| format!("端口号无效：{p_str}"))?;
+        if p == 0 || h.is_empty() {
+            return Err(format!("主机或端口无效：{raw}"));
+        }
+        (h.to_ascii_lowercase(), Some(p))
+    } else {
+        (authority.to_ascii_lowercase(), None)
+    };
+    if host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("主机名包含空白或控制字符：{raw}"));
+    }
+    let default_scheme_port = if scheme == "https" { 443 } else { 80 };
+    let port = match port_opt {
+        Some(p) => p,
+        None if !had_scheme => 8600,
+        None => default_scheme_port,
+    };
+    let origin = if port == default_scheme_port {
+        format!("{scheme}://{host}")
+    } else {
+        format!("{scheme}://{host}:{port}")
+    };
+    let bare_host = host.trim_start_matches('[').trim_end_matches(']');
+    let store_address = if scheme == "https" {
+        format!("https://{bare_host}")
+    } else {
+        bare_host.to_string()
+    };
+    Ok((origin, store_address, port))
+}
+
+pub fn encode_share_bundle(sites: &[SiteShareItem], with_token: bool, client_origin: &str) -> Result<(String, String), String> {
+    let (client_orig, _, _) = normalize_share_endpoint(if client_origin.trim().is_empty() { "http://127.0.0.1:8600" } else { client_origin })?;
+    let mut clean = Vec::new();
+    for s in sites {
+        let (origin, _, _) = normalize_share_endpoint(&s.base)?;
+        if clean.iter().any(|x: &SiteShareItem| x.base == origin) {
+            continue;
+        }
+        clean.push(SiteShareItem {
+            base: origin,
+            name: s.name.trim().chars().take(64).collect(),
+            note: s.note.trim().chars().take(120).collect(),
+            token: if with_token { s.token.trim().to_string() } else { String::new() },
+        });
+        if clean.len() >= 50 {
+            break;
+        }
+    }
+    if clean.is_empty() {
+        return Err("至少需要 1 台有效站点".into());
+    }
+    let active = clean[0].base.clone();
+    let payload = SiteSharePayload { v: 1, sites: clean, active };
+    let json_bytes = serde_json::to_vec(&payload).map_err(|e| format!("序列化分享配置失败：{e}"))?;
+    let b64 = b64url_encode(&json_bytes);
+    Ok((format!("aios-site://{b64}"), format!("{client_orig}/#import={b64}")))
+}
+
+fn normalize_parsed_items(raw_items: Vec<SiteShareItem>) -> Result<Vec<SiteShareItem>, String> {
+    let mut out = Vec::new();
+    for it in raw_items {
+        let (origin, _, _) = normalize_share_endpoint(&it.base)?;
+        if out.iter().any(|x: &SiteShareItem| x.base == origin) {
+            continue;
+        }
+        out.push(SiteShareItem {
+            base: origin,
+            name: it.name.trim().chars().take(64).collect(),
+            note: it.note.trim().chars().take(120).collect(),
+            token: it.token.trim().to_string(),
+        });
+        if out.len() >= 50 {
+            break;
+        }
+    }
+    if out.is_empty() {
+        return Err("未解析到任何有效服务器站点".into());
+    }
+    Ok(out)
+}
+
+fn decode_share_json(json_str: &str) -> Result<Vec<SiteShareItem>, String> {
+    let trimmed = json_str.trim();
+    if trimmed.starts_with('[') {
+        let arr: Vec<SiteShareItem> = serde_json::from_str(trimmed).map_err(|e| format!("解析站点数组失败：{e}"))?;
+        return normalize_parsed_items(arr);
+    }
+    let bundle: SiteSharePayload = serde_json::from_str(trimmed).map_err(|e| format!("解析分享载荷失败：{e}"))?;
+    if bundle.v != 0 && bundle.v != 1 {
+        return Err(format!("不支持的分享协议版本 v={}（当前支持 1）", bundle.v));
+    }
+    normalize_parsed_items(bundle.sites)
+}
+
+pub fn parse_share_input(raw: &str) -> Result<Vec<SiteShareItem>, String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Err("分享链接或口令为空".into());
+    }
+    if text.len() > 65536 {
+        return Err("分享内容超过 64 KB 上限".into());
+    }
+    if let Some(rest) = text.strip_prefix("aios-site://").or_else(|| text.strip_prefix("AIOS-SITE://")) {
+        let b64 = rest.strip_prefix("import/").or_else(|| rest.strip_prefix("import")).unwrap_or(rest).trim();
+        let bytes = b64url_decode(b64)?;
+        let s = std::str::from_utf8(&bytes).map_err(|_| "分享口令不是合法的 UTF-8 文本".to_string())?;
+        return decode_share_json(s);
+    }
+    if !text.contains('\n')
+        && let Some((before_hash, hash_body)) = text.split_once('#')
+    {
+        let mut import_val = None;
+        let mut token_val = None;
+        let mut name_val = String::new();
+        for pair in hash_body.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            match k {
+                "import" => import_val = Some(percent_decode(v)),
+                "token" => token_val = Some(percent_decode(v)),
+                "name" => name_val = percent_decode(v),
+                _ => {}
+            }
+        }
+        if let Some(b64) = import_val {
+            let bytes = b64url_decode(b64.trim())?;
+            let s = std::str::from_utf8(&bytes).map_err(|_| "分享链接载荷不是合法 UTF-8".to_string())?;
+            return decode_share_json(s);
+        }
+        if let Some(tok) = token_val
+            && !tok.trim().is_empty()
+        {
+            let (origin, _, _) = normalize_share_endpoint(before_hash)?;
+            return Ok(vec![SiteShareItem {
+                base: origin,
+                name: name_val.trim().chars().take(64).collect(),
+                note: String::new(),
+                token: tok.trim().to_string(),
+            }]);
+        }
+    }
+    if text.starts_with('{') || text.starts_with('[') {
+        return decode_share_json(text);
+    }
+    let mut items = Vec::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        let (origin, _, _) = normalize_share_endpoint(parts[0])?;
+        let tok = parts.get(1).copied().unwrap_or("").trim().to_string();
+        let name = if parts.len() > 2 { parts[2..].join(" ") } else { String::new() };
+        items.push(SiteShareItem { base: origin, name, note: String::new(), token: tok });
+    }
+    normalize_parsed_items(items)
+}
+
+fn read_stack_site_name(root: &Path) -> String {
+    if let Ok(text) = std::fs::read_to_string(root.join("stack.toml")) {
+        let mut in_stack = false;
+        for raw in text.lines() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                in_stack = line == "[stack]";
+                continue;
+            }
+            if in_stack
+                && let Some((k, v)) = line.split_once('=')
+                && k.trim() == "name"
+            {
+                let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+                if !val.is_empty() {
+                    return val.to_string();
+                }
+            }
+        }
+    }
+    root.file_name().and_then(|n| n.to_str()).unwrap_or("remote-site").to_string()
+}
+
+pub fn build_local_share_output(cfg: &AgentConfig, explicit_listen: Option<&str>, include_token: bool) -> anyhow::Result<LocalShareOutput> {
+    let port = cfg.listen.port();
+    let host_port = if let Some(exp) = explicit_listen.map(str::trim).filter(|s| !s.is_empty()) {
+        let (orig, store_addr, p) = normalize_share_endpoint(exp).map_err(anyhow::Error::msg)?;
+        if store_addr == "127.0.0.1" || store_addr == "0.0.0.0" || store_addr == "localhost" || store_addr == "::1" {
+            anyhow::bail!("分享给客户机的地址不能是回环或未指定地址（{orig}），请传真实局域网地址如 --listen 192.168.1.20:{p}");
+        }
+        orig
+    } else if !cfg.listen.ip().is_loopback() && !cfg.listen.ip().is_unspecified() {
+        format!("http://{}", cfg.listen)
+    } else {
+        let ips = crate::server::detect_local_lan_ipv4s(cfg.listen);
+        let Some(first_ip) = ips.first() else {
+            anyhow::bail!("未能自动探测到本机局域网 IPv4，请通过 --listen <局域网IP:{port}> 指定客户机可达地址");
+        };
+        format!("http://{first_ip}:{port}")
+    };
+    let name = read_stack_site_name(&cfg.root);
+    let tok = if include_token {
+        show_token(cfg)?.expose().to_string()
+    } else {
+        String::new()
+    };
+    let item = SiteShareItem { base: host_port.clone(), name: name.clone(), note: String::new(), token: tok };
+    let (code, client_link) = encode_share_bundle(&[item], include_token, "http://127.0.0.1:8600").map_err(anyhow::Error::msg)?;
+    let loopback_listen_warn = cfg.listen.ip().is_loopback().then(|| {
+        format!(
+            "注意：当前代理配置监听为 {}（仅本机回环），客户机跨机访问前请以 --listen 0.0.0.0:{} 启动并放行防火墙。",
+            cfg.listen, port
+        )
+    });
+    Ok(LocalShareOutput {
+        base: host_port,
+        name,
+        with_token: include_token,
+        code,
+        client_link,
+        loopback_listen_warn,
+    })
+}
+
 // ───────────────────────── 小工具 ─────────────────────────
 
 /// PowerShell 单引号字符串（里面的 `'` 写两遍）。
@@ -599,5 +976,54 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(show_token(&cfg).unwrap(), b);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn share_bundle_codec_and_multi_format_parser_match_web_protocol() {
+        let items = vec![
+            SiteShareItem {
+                base: "192.168.1.20".into(),
+                name: "二号车间生产服".into(),
+                note: "E3D 3.1".into(),
+                token: "sec+tok/123=abc".into(),
+            },
+            SiteShareItem {
+                base: "https://plant.example.com:8443/".into(),
+                name: "公网网关".into(),
+                note: String::new(),
+                token: "gw_tok".into(),
+            },
+        ];
+        let (code, link) = encode_share_bundle(&items, true, "http://127.0.0.1:8600").unwrap();
+        assert!(code.starts_with("aios-site://"));
+        assert!(link.starts_with("http://127.0.0.1:8600/#import="));
+
+        let from_code = parse_share_input(&code).unwrap();
+        assert_eq!(from_code.len(), 2);
+        assert_eq!(from_code[0].base, "http://192.168.1.20:8600");
+        assert_eq!(from_code[0].name, "二号车间生产服");
+        assert_eq!(from_code[0].token, "sec+tok/123=abc");
+        assert_eq!(from_code[1].base, "https://plant.example.com:8443");
+
+        let from_link = parse_share_input(&link).unwrap();
+        assert_eq!(from_link, from_code);
+
+        let (_, no_tok_link) = encode_share_bundle(&items, false, "http://127.0.0.1:8600").unwrap();
+        let no_tok = parse_share_input(&no_tok_link).unwrap();
+        assert!(no_tok[0].token.is_empty());
+
+        let single_hash = parse_share_input("http://10.0.0.12:8600/#token=tok%2B99&name=%E6%B5%8B%E8%AF%95").unwrap();
+        assert_eq!(single_hash.len(), 1);
+        assert_eq!(single_hash[0].base, "http://10.0.0.12:8600");
+        assert_eq!(single_hash[0].token, "tok+99");
+        assert_eq!(single_hash[0].name, "测试");
+
+        assert!(parse_share_input("javascript:alert(1)").is_err());
+        assert!(parse_share_input("//evil.com/#token=1").is_err());
+
+        let (_, store_http, p_http) = normalize_share_endpoint("http://192.168.1.20:8600").unwrap();
+        assert_eq!((store_http.as_str(), p_http), ("192.168.1.20", 8600));
+        let (_, store_https, p_https) = normalize_share_endpoint("https://plant.example.com").unwrap();
+        assert_eq!((store_https.as_str(), p_https), ("https://plant.example.com", 443));
     }
 }

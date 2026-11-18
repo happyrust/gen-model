@@ -33,6 +33,9 @@ pub struct AgentInfo {
     pub backend: String,
     /// 是 mock 身份（`/v1/debug/*` 只在 mock 下开）。
     pub mock: bool,
+    /// 本机非回环局域网 IPv4 候选列表（供在 `127.0.0.1` 面板分享本站点配置时一键选用可达 IP）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lan_ips: Vec<String>,
 }
 
 /// `GET /v1/config`：配置摘要（白名单字段，设计 4.5）。

@@ -900,6 +900,253 @@ function svcStateCell(s, ctx, busyWord) {
   const tip = tipParts.join('\n');
   return `<span class="st"${tip ? ` tabindex="0" data-tip="${esc(tip)}"` : ''}>${inner}</span>`;
 }
+function splitCleanServiceVersion(raw) {
+  let s = String(raw || '').trim();
+  if (!s || s === '—' || s === '--') return { main: '', build: '' };
+  s = s
+    .replace(/^(?:surrealdb|aios[-_]database|rs[-_]server|plant3d[-_]web)\s*[-:]?\s*/i, '')
+    .replace(/\s+(?:for\s+windows\b.*|on\s+x86_64\b.*)$/i, '')
+    .replace(/\s*[(（](?:nginx|static)[)）]\s*$/i, '')
+    .trim();
+  if (!s) return { main: '', build: '' };
+  const m = s.match(/^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)(?:(?:\+|\s+|(?=[（(]))(.+))?$/);
+  if (m) {
+    const build = (m[2] || '').replace(/^[(（](.+)[)）]$/, '$1').trim();
+    return { main: m[1], build };
+  }
+  return { main: s, build: '' };
+}
+
+function compactServiceBuildTag(rawBuild, mainVer) {
+  let b = String(rawBuild || '').trim();
+  if (!b || b === '—' || b === '--') return '';
+  b = b
+    .replace(/^(?:surrealdb|aios[-_]database|rs[-_]server|plant3d[-_]web)\s*[-:]?\s*/i, '')
+    .replace(/\s*[(（](?:nginx|static)[)）]\s*$/i, '')
+    .replace(/^[(（](.+)[)）]$/, '$1')
+    .trim();
+  const mv = String(mainVer || '').trim();
+  if (mv) {
+    const lowB = b.toLowerCase(), lowM = mv.toLowerCase();
+    if (lowB === lowM || lowB === 'v' + lowM) return '';
+    if (lowB.startsWith(lowM)) {
+      const rest = b.slice(mv.length);
+      if (/^[+\s(（]/.test(rest)) {
+        b = rest.replace(/^[+\s]+/, '').replace(/^[(（](.+)[)）]$/, '$1').trim();
+      }
+    } else if (lowB.startsWith('v' + lowM)) {
+      const rest = b.slice(mv.length + 1);
+      if (/^[+\s(（]/.test(rest)) {
+        b = rest.replace(/^[+\s]+/, '').replace(/^[(（](.+)[)）]$/, '$1').trim();
+      }
+    }
+    if (!b || b.toLowerCase() === lowM) return '';
+  }
+  const gitEpoch = b.match(/^(g[0-9a-f]{7,40})(?:\.\d{9,12})?(?:[.-](dirty))?$/i);
+  if (gitEpoch) return gitEpoch[1].slice(0, 8) + (gitEpoch[2] ? '·dirty' : '');
+  const hexEpoch = b.match(/^([0-9a-f]{7,40})\.\d{9,12}(?:[.-](dirty))?$/i);
+  if (hexEpoch) return hexEpoch[1].slice(0, 8) + (hexEpoch[2] ? '·dirty' : '');
+  const pureHex = b.match(/^([0-9a-f]{10,40})(?:[.-](dirty))?$/i);
+  if (pureHex) return pureHex[1].slice(0, 8) + (pureHex[2] ? '·dirty' : '');
+  return b;
+}
+
+function normalizeServiceVersionCell(s, vEntry) {
+  const svc = s || {};
+  const inst = vEntry && vEntry.installed ? vEntry.installed : null;
+  const instExists = !inst || inst.exists !== false;
+  const rawRun = String(svc.version || '').trim();
+  const rawDisk = inst && instExists ? String(inst.version || '').trim() : '';
+  const runSplit = splitCleanServiceVersion(rawRun);
+  const diskSplit = splitCleanServiceVersion(rawDisk);
+  const main = runSplit.main || diskSplit.main || '—';
+  const localRunning = svc.name === 'database' ? svc.pid > 0 : hasProc(svc);
+  const restartNeeded = !!(localRunning && runSplit.main && diskSplit.main && runSplit.main.toLowerCase() !== diskSplit.main.toLowerCase());
+  const restartTip = restartNeeded
+    ? `运行中 ${runSplit.main} · 磁盘已装 ${diskSplit.main}，重启该服务后生效`
+    : '';
+
+  const subParts = [];
+  if (!rawRun && inst && inst.exists === false) {
+    subParts.push('未安装');
+  } else {
+    if (restartNeeded) {
+      subParts.push('磁盘 ' + diskSplit.main);
+    } else {
+      const rawBuild = (inst && instExists && inst.build_id) || runSplit.build || diskSplit.build || '';
+      const tag = compactServiceBuildTag(rawBuild, main === '—' ? '' : main);
+      if (tag) subParts.push(tag);
+    }
+    if (inst && instExists && inst.short_sha) subParts.push('#' + inst.short_sha);
+    if (inst && instExists && inst.bytes) subParts.push((inst.bytes / 1048576).toFixed(1) + ' MB');
+  }
+
+  const tipLines = [];
+  if (rawRun) tipLines.push('运行版本：' + rawRun);
+  if (rawDisk && rawDisk !== rawRun) tipLines.push('磁盘版本：' + rawDisk);
+  if (inst && instExists) {
+    if (inst.build_id && inst.build_id !== rawRun && inst.build_id !== rawDisk) {
+      tipLines.push('构建标识：' + inst.build_id);
+    }
+    const meta = [];
+    if (inst.short_sha) meta.push('#' + inst.short_sha);
+    if (inst.bytes) meta.push((inst.bytes / 1048576).toFixed(1) + ' MB');
+    if (meta.length) tipLines.push('文件校验：' + meta.join(' · '));
+    const when = inst.built_at || inst.modified_at || '';
+    if (when) tipLines.push('更新时间：' + when);
+  } else if (inst && inst.exists === false) {
+    tipLines.push('磁盘状态：目标程序尚未部署');
+  }
+  if (restartTip) tipLines.push(restartTip);
+
+  return {
+    main,
+    sub: subParts.join(' · '),
+    tip: tipLines.join('\n'),
+    restartNeeded,
+    restartTip
+  };
+}
+
+function describeCandidateComparison(svcName, curVm, curInst, candArt, candRunSvc, rawDiff, opts) {
+  const o = opts || {};
+  const badgePrefix = o.badgePrefix || '对比';
+  const detailPrefix = o.detailPrefix || badgePrefix;
+  if (!candArt) {
+    if (!rawDiff) return null;
+    const dm = diffUiMeta(rawDiff);
+    const isSame = dm.cssCls === 'same';
+    const isOlder = /^(?:较旧|低于|downgrade)/i.test(String(rawDiff.status || rawDiff.label || ''));
+    const text = isSame ? '一致' : `${badgePrefix}：${dm.label}`;
+    return {
+      cssCls: dm.cssCls || 'changed',
+      needsUpgrade: !isSame && !isOlder,
+      badgeText: text,
+      transitionText: text,
+      cmpLine: '',
+      cmpTone: isSame ? 'same' : '',
+      summary: dm.summary || text,
+      extraTip: dm.summary ? `对比结论：${dm.summary}` : ''
+    };
+  }
+  const candExists = candArt.exists !== false;
+  const candVm = normalizeServiceVersionCell(
+    candRunSvc || { name: svcName, pid: 0, state: 'stopped', version: '' },
+    { installed: candArt }
+  );
+  const curSynthetic = curInst || { version: curVm.main === '—' ? '' : curVm.main, exists: curVm.main !== '—' };
+  const effDiff = rawDiff || (o.reverseDirection
+    ? computeClientVersionDiff(candArt, curSynthetic)
+    : computeClientVersionDiff(curSynthetic, candArt));
+  const dm = diffUiMeta(effDiff);
+  const curUninst = !!(curInst && curInst.exists === false && curVm.main === '—');
+  const fromMain = o.reverseDirection ? (candExists ? candVm.main : '未安装') : (curUninst ? '未安装' : curVm.main);
+  const toMain = o.reverseDirection ? (curUninst ? '未安装' : curVm.main) : (candExists ? candVm.main : '未安装');
+  const fromSha = o.reverseDirection ? (candArt.short_sha || '') : ((curInst && curInst.short_sha) || '');
+  const toSha = o.reverseDirection ? ((curInst && curInst.short_sha) || '') : (candArt.short_sha || '');
+
+  const cssCls = dm.cssCls || 'changed';
+  const semCmp = typeof compareSemverStr === 'function' ? compareSemverStr(fromMain, toMain) : null;
+  const isOlderTarget = (semCmp !== null && semCmp < 0)
+    || /^(?:较旧|低于|downgrade)/i.test(String((effDiff && (effDiff.status || effDiff.label)) || ''));
+  const needsUpgrade = cssCls !== 'same' && toMain !== '未安装' && !isOlderTarget;
+  let badgeText = '';
+  let transitionText = '';
+  if (cssCls === 'same') {
+    badgeText = o.isPeer ? `${badgePrefix}一致` : '一致';
+    transitionText = `${badgePrefix} ${candVm.main} · 一致`;
+  } else if (fromMain !== toMain) {
+    badgeText = o.reverseDirection ? `${badgePrefix} ${fromMain}` : `${badgePrefix} → ${toMain}`;
+    transitionText = `${badgePrefix}：${fromMain} → ${toMain}`;
+  } else {
+    const s1 = fromSha ? '#' + fromSha : '旧构建';
+    const s2 = toSha ? '#' + toSha : '新构建';
+    badgeText = o.reverseDirection ? `${badgePrefix} ${s1}` : `${badgePrefix} → ${s2}`;
+    transitionText = `${badgePrefix}：${toMain} (${s1} → ${s2})`;
+  }
+  const candDetail = !candExists ? '未安装' : (candVm.main + (candVm.sub ? ' · ' + candVm.sub : ''));
+  const cmpTone = cssCls === 'same' ? 'same' : (cssCls === 'changed' ? 'warn' : '');
+  const cmpLine = `${detailPrefix}: ${candDetail}`;
+  const summary = (effDiff && effDiff.summary) ? `${detailPrefix}（${candDetail}）— ${effDiff.summary}` : cmpLine;
+  const extraTip = `${detailPrefix}：${candDetail}` + (effDiff && effDiff.summary ? `\n对比结论：${effDiff.summary}` : '');
+  return { cssCls, needsUpgrade, badgeText, transitionText, cmpLine, cmpTone, summary, extraTip };
+}
+
+function renderServiceVersionCell(s, vEntry, localCmp, pathCmp, ctx, peerCtx) {
+  const n = esc(s.name);
+  const title = s.title || s.name;
+  const vm = normalizeServiceVersionCell(s, vEntry);
+  const curInst = vEntry && vEntry.installed ? vEntry.installed : null;
+  const stagedArt = vEntry && vEntry.staged ? vEntry.staged : null;
+  const stagedDiff = stagedArt ? vEntry.diff : null;
+  const upOff = !!(ctx && ctx.down);
+  const upOffTip = ctx && ctx.cs === 'token' ? '需要访问令牌' : '现在拿不到状态';
+  const upOffAttr = upOff ? ' aria-disabled="true"' : '';
+
+  let cmpMeta = null;
+  if (localCmp) {
+    cmpMeta = describeCandidateComparison(s.name, vm, curInst, localCmp.artifact || null, null, localCmp.diff, {
+      badgePrefix: '本地包',
+      detailPrefix: '候选'
+    });
+  } else if (pathCmp) {
+    cmpMeta = describeCandidateComparison(s.name, vm, curInst, pathCmp.artifact || null, null, pathCmp.diff, {
+      badgePrefix: '路径',
+      detailPrefix: '路径候选'
+    });
+  } else if (stagedArt || stagedDiff) {
+    cmpMeta = describeCandidateComparison(s.name, vm, curInst, stagedArt, null, stagedDiff, {
+      badgePrefix: '待推',
+      detailPrefix: '已暂存'
+    });
+  } else if (peerCtx && peerCtx.base !== null && !peerCtx.loading && !peerCtx.err) {
+    const peerEntry = peerCtx.services && peerCtx.services[s.name];
+    const peerRun = peerCtx.runServices && peerCtx.runServices[s.name];
+    if (peerEntry && peerEntry.installed) {
+      const isTarget = peerCtx.role === 'target';
+      const roleShort = isTarget ? '待升级服' : (peerCtx.role === 'ref' ? '本机' : '对比服');
+      cmpMeta = describeCandidateComparison(s.name, vm, curInst, peerEntry.installed, peerRun, null, {
+        badgePrefix: roleShort,
+        detailPrefix: `${roleShort} ${peerCtx.host || ''}`.trim(),
+        reverseDirection: isTarget,
+        isPeer: true
+      });
+    }
+  }
+
+  let actions = '';
+  if (cmpMeta) {
+    const diffTip = upOff ? upOffTip : cmpMeta.summary;
+    if (cmpMeta.needsUpgrade) {
+      actions = `<button type="button" class="ver-badge ${cmpMeta.cssCls}" data-up="${n}"${upOffAttr} aria-label="${esc('版本与升级（' + title + '）：' + cmpMeta.transitionText)}" data-tip="${esc(diffTip)}">${icon('upgrade', 'sm')}<span>${esc(cmpMeta.badgeText)}</span></button>`;
+    } else {
+      actions = `<button type="button" class="ver-badge ${cmpMeta.cssCls}" data-up="${n}"${upOffAttr} data-tip="${esc(diffTip)}">${esc(cmpMeta.badgeText)}</button>`;
+    }
+  } else {
+    if (vm.restartNeeded) {
+      actions += `<button type="button" class="ver-badge changed" data-up="${n}"${upOffAttr} data-tip="${esc(upOff ? upOffTip : vm.restartTip)}">待重启</button>`;
+    } else if (vEntry && vEntry.backup && vEntry.backup.exists) {
+      actions += `<button type="button" class="ver-badge" data-up="${n}"${upOffAttr} data-tip="${esc(upOff ? upOffTip : '有一份升级前的备份，可以回滚')}">可回滚</button>`;
+    }
+    if (curInst && curInst.exists === false && !s.version) {
+      const firstDeployTip = `首次部署推送（${title}）`;
+      actions += `<button type="button" class="icon-btn sm ver-up-btn" data-up="${n}"${upOffAttr} aria-label="${esc(firstDeployTip)}" data-tip="${esc(upOff ? upOffTip : firstDeployTip)}">${icon('upgrade', 'sm')}</button>`;
+    }
+  }
+
+  const fullTip = [vm.tip, cmpMeta && cmpMeta.extraTip ? cmpMeta.extraTip : ''].filter(Boolean).join('\n');
+  const mainTipAttr = fullTip ? ` tabindex="0" data-tip="${esc(fullTip)}"` : '';
+  let subHtml = '';
+  if (cmpMeta && cmpMeta.cmpLine) {
+    const curBrief = curInst && curInst.exists !== false && curInst.short_sha ? ('#' + esc(curInst.short_sha) + ' · ') : '';
+    const toneCls = cmpMeta.cmpTone ? ' ' + cmpMeta.cmpTone : '';
+    subHtml = `<div class="ver-sub">${curBrief}<span class="cmp-seg${toneCls}">${esc(cmpMeta.cmpLine)}</span></div>`;
+  } else if (vm.sub) {
+    subHtml = `<div class="ver-sub">${esc(vm.sub)}</div>`;
+  }
+  return `<div class="ver"><div class="ver-line"><span class="ver-main"${mainTipAttr}>${esc(vm.main)}</span>${actions}</div>${subHtml}</div>`;
+}
+
 function svcRow(s, st, ctx) {
   const n = esc(s.name), title = s.title || s.name;
   const enabled = s.enabled !== false && s.state !== 'disabled';
@@ -930,27 +1177,7 @@ function svcRow(s, st, ctx) {
   const t0 = parseTs(s.started_at);
   const c5 = proc && !isNaN(t0) ? `<span data-tip="起于 ${esc(fmtDateTime(s.started_at))}">${esc(fmtDur(srvNow() - t0))}</span>` : dash;
 
-  const vEntry = svcVersions[s.name];
-  const inst = vEntry && vEntry.installed ? vEntry.installed : null;
-  const localCmp = localComparisons[s.name];
-  const pathCmp = svcCompareMap[s.name];
-  const stagedDiff = vEntry && vEntry.staged ? vEntry.diff : null;
-  const rawDiff = localCmp ? localCmp.diff : (pathCmp ? pathCmp.diff : stagedDiff);
-  const prefix = localCmp ? '本地包：' : (pathCmp ? '路径对比：' : '待推：');
-  let badge = '';
-  if (rawDiff) {
-    const dm = diffUiMeta(rawDiff);
-    badge = `<button type="button" class="ver-badge ${dm.cssCls}" data-up="${n}" data-tip="${esc(dm.summary || dm.label)}">${esc(prefix + dm.label)}</button>`;
-  } else if (vEntry && vEntry.backup && vEntry.backup.exists) {
-    badge = `<button type="button" class="ver-badge" data-up="${n}" data-tip="有一份升级前的备份，可以回滚">可回滚</button>`;
-  }
-  const verMain = s.version || (inst && inst.version) || '—';
-  const subParts = [];
-  if (inst && inst.build_id) subParts.push(inst.build_id);
-  if (inst && inst.short_sha) subParts.push('#' + inst.short_sha);
-  if (inst && inst.bytes) subParts.push((inst.bytes / 1048576).toFixed(1) + ' MB');
-  const c6 = `<div class="ver"><div class="ver-line"><span class="ver-main">${esc(verMain)}</span>${badge}</div>`
-    + (subParts.length ? `<div class="ver-sub">${esc(subParts.join(' · '))}</div>` : '') + '</div>';
+  const c6 = renderServiceVersionCell(s, svcVersions[s.name], localComparisons[s.name], svcCompareMap[s.name], ctx, peerCompare);
 
   const canStop = canStopSingleService();
   const stopBlocked = hasProc(s) && !canStop;
@@ -1030,9 +1257,10 @@ function openSvcMenu(name, anchor) {
       : `<button type="button" class="pop-item" role="menuitem"${restartOff} data-pop-act="restart" data-svc="${n}">${icon('restart')}重启</button>`);
     if (hasProc(s)) items.push(`<button type="button" class="pop-item danger" role="menuitem"${stopOff} data-pop-act="stop" data-svc="${n}">${icon('square')}停止…</button>`);
   }
+  const downOff = (cs === 'error' || cs === 'token') ? ` aria-disabled="true" data-tip="${esc(busyTip)}"` : '';
   items.push('<div class="pop-sep"></div>');
   items.push(`<button type="button" class="pop-item" role="menuitem" data-pop-act="config" data-svc="${n}">${icon('gear')}设置…</button>`);
-  items.push(`<button type="button" class="pop-item" role="menuitem" data-pop-act="upgrade" data-svc="${n}">${icon('upload')}版本与升级…</button>`);
+  items.push(`<button type="button" class="pop-item" role="menuitem"${downOff} data-pop-act="upgrade" data-svc="${n}">${icon('upgrade')}版本与升级…</button>`);
   Pop.open(anchor, items.join(''), { align: 'end', role: 'menu' });
 }
 

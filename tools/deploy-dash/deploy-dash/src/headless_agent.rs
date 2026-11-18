@@ -42,7 +42,7 @@ const USAGE_BASE: &str = "用法：
   deploy-dash-agent --root <离线包解开的目录> [--listen 127.0.0.1:8600] [--mock] [--no-auth] [--takeover <旧PID>]
   deploy-dash-agent --self-test [--root <根>] [--listen 127.0.0.1:8600]
   deploy-dash-agent --version
-  deploy-dash-agent show-token|rotate-token --root <根>
+  deploy-dash-agent show-token|rotate-token|share-link --root <根> [--listen <局域网IP:端口>] [--no-auth]
   deploy-dash-agent open-firewall|install-autostart|uninstall-autostart [--root <根>] [--remote-ip <网段>] [--apply|--dry-run]
   deploy-dash-agent upgrade-key --root <根> [--rotate|--disable|--id]   升级密钥（设计 5.9）
   --no-auth 免令牌：只开放查看，改动照旧要令牌；只在受控内网用";
@@ -119,7 +119,7 @@ fn parse_args(raw: &[String]) -> Result<Option<ParsedArgs>, String> {
             "--id" => a.key_id_only = true,
             "--apply" => a.apply = true,
             "--dry-run" => a.dry_run = true,
-            "show-token" | "rotate-token" | "upgrade-key" | "open-firewall" | "install-autostart" | "uninstall-autostart" if a.sub.is_none() => {
+            "show-token" | "rotate-token" | "share-link" | "upgrade-key" | "open-firewall" | "install-autostart" | "uninstall-autostart" if a.sub.is_none() => {
                 a.sub = Some(arg.clone())
             }
             "-h" | "--help" => return Ok(None),
@@ -279,6 +279,23 @@ fn run() -> i32 {
             return match deploy_agent::install::rotate_token(&cfg) {
                 Ok(t) => {
                     println!("已换新令牌（旧的立刻失效，在跑的代理会自己重读）：\n{}", t.expose());
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{e:#}");
+                    1
+                }
+            };
+        }
+        Some("share-link") => {
+            return match deploy_agent::install::build_local_share_output(&cfg, args.listen.as_deref(), !args.no_auth) {
+                Ok(out) => {
+                    println!("站点名称：{}（{}，{}）", out.name, out.base, if out.with_token { "含访问令牌" } else { "不含令牌" });
+                    println!("客户机导入链接：{}", out.client_link);
+                    println!("通用分享口令：  {}", out.code);
+                    if let Some(w) = out.loopback_listen_warn {
+                        eprintln!("{w}");
+                    }
                     0
                 }
                 Err(e) => {

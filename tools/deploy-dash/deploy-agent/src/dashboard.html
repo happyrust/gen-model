@@ -300,14 +300,28 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
 .metric-val{min-width:48px;text-align:right}
 .metric-val.bad{color:var(--bad-text)}
 .dash{color:var(--muted)}
-.ver{display:flex;flex-direction:column;min-width:0;line-height:1.3}
-.ver-line{display:flex;align-items:center;gap:6px;min-width:0}
-.ver-main{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-variant-numeric:tabular-nums}
-.ver-sub{font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
-.ver-badge{flex:none;height:20px;padding:0 6px;border:0;border-radius:999px;font-size:12px;background:var(--soft);color:var(--ink2)}
+.ver{display:flex;flex-direction:column;gap:1px;min-width:0;line-height:1.3}
+.ver-line{display:flex;align-items:center;gap:5px;min-width:0}
+.ver-main{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--mono);font-size:12.5px;font-variant-numeric:tabular-nums;cursor:default}
+.ver-sub{font-family:var(--mono);font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
+.ver-sub .cmp-seg{color:var(--accent-text)}
+.ver-sub .cmp-seg.same{color:var(--muted)}
+.ver-sub .cmp-seg.warn{color:var(--warn-text)}
+.cmp-srv-wrap{max-width:210px}
+.cmp-srv-wrap select{height:28px;padding-left:8px;font-size:12px}
+.seg-dot{display:inline-block;width:6px;height:6px;margin-left:5px;border-radius:50%;background:var(--accent);vertical-align:middle}
+.seg-dot.warn{background:var(--warn)}
+.ver-badge{flex:none;display:inline-flex;align-items:center;gap:3px;height:20px;padding:0 7px;border:0;border-radius:999px;font-size:12px;white-space:nowrap;background:var(--soft);color:var(--ink2)}
+.ver-badge .ico{width:12px;height:12px;stroke-width:1.75}
 .ver-badge:hover{background:var(--soft-hover)}
+.ver-badge.same{color:var(--muted)}
 .ver-badge.upgrade{background:var(--accent-bg);color:var(--accent-text);box-shadow:inset 0 0 0 1px var(--accent-line)}
+.ver-badge.upgrade:hover{filter:brightness(.97)}
 .ver-badge.changed{background:var(--warn-bg);color:var(--warn-ink)}
+.ver-badge[aria-disabled="true"]{opacity:.55;cursor:not-allowed}
+.icon-btn.sm.ver-up-btn{flex:none;width:22px;height:22px;border-radius:5px;color:var(--accent-text);background:var(--accent-bg);box-shadow:inset 0 0 0 1px var(--accent-line);transition:opacity .12s,color .12s,background-color .12s,filter .12s}
+.icon-btn.sm.ver-up-btn:hover,.icon-btn.sm.ver-up-btn:focus-visible{filter:brightness(.97);background:var(--accent-bg);color:var(--accent-text)}
+.icon-btn.sm.ver-up-btn[aria-disabled="true"]{opacity:.5;background:var(--soft);box-shadow:none;color:var(--muted)}
 .row-acts{display:flex;align-items:center;justify-content:flex-end;gap:4px}
 .col-hist{width:142px}.col-cpu,.col-mem{width:118px}.col-up{width:100px;white-space:nowrap}.col-act{width:1%;white-space:nowrap}
 /* 版本这一列是伸缩的：宽了它占，窄了它先省略（完整版本在提示里）；别的列按内容定宽，表格不出横向滚动条 */
@@ -392,7 +406,7 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
 .modal-foot{flex:none;display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;padding:12px 20px;border-top:1px solid var(--line)}
 .modal-foot .grow{flex:1;display:flex;align-items:center;gap:12px;flex-wrap:wrap;min-width:0}
 .preset-row{display:flex;gap:8px;flex-wrap:wrap}
-.cmp-diff-banner{padding:8px 12px;border:1px solid var(--line);border-radius:var(--radius);background:var(--soft);color:var(--ink2);font-size:12px}
+.cmp-diff-banner{display:flex;align-items:center;justify-content:space-between;gap:8px 12px;flex-wrap:wrap;padding:8px 12px;border:1px solid var(--line);border-radius:var(--radius);background:var(--soft);color:var(--ink2);font-size:12px}
 .cmp-diff-banner.same{border-color:transparent;background:var(--ok-bg);color:var(--ok-ink)}
 .cmp-diff-banner.upgrade{border-color:var(--accent-line);background:var(--accent-bg);color:var(--accent-text)}
 .cmp-diff-banner.changed{border-color:var(--warn-line);background:var(--warn-bg);color:var(--warn-ink)}
@@ -402,6 +416,13 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
 .cmp-kv{display:grid;grid-template-columns:76px minmax(0,1fr);gap:4px 8px;font-size:12px}
 .cmp-kv .k{color:var(--muted)}
 .cmp-kv .v{font-family:var(--mono);word-break:break-all}
+.cmp-kv .v.is-diff{color:var(--accent-text);font-weight:500}
+.cmp-kv .v.is-warn{color:var(--warn-text);font-weight:500}
+.cmp-kv .v.is-same{color:var(--ok-text)}
+.up-srv-bar{display:flex;align-items:center;justify-content:space-between;gap:8px 16px;flex-wrap:wrap;padding:8px 12px;border:1px solid var(--line);border-radius:var(--radius-lg);background:var(--side);font-size:12px}
+.up-srv-item{display:inline-flex;align-items:center;gap:6px;min-width:0}
+.up-srv-item label{color:var(--ink2);font-weight:500;white-space:nowrap}
+.up-srv-sep{color:var(--muted);font-family:var(--mono)}
 .up-source{display:flex;flex-direction:column;gap:8px;padding:12px;border:1px solid var(--line);border-radius:var(--radius-lg)}
 .up-source-title{font-size:12px;color:var(--ink2)}
 .up-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
@@ -523,7 +544,32 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
 .site-edit{position:absolute;right:30px;top:50%;transform:translateY(-50%);width:24px;height:24px;padding:0;border:0;border-radius:4px;background:var(--side);color:var(--muted);opacity:0}
 .site-edit:hover{background:var(--soft-hover);color:var(--ink)}
 .site-row:hover .site-edit,.site-edit:focus-visible{opacity:1}
-.sidebar.collapsed .site-edit{display:none}
+.site-share{position:absolute;right:56px;top:50%;transform:translateY(-50%);width:24px;height:24px;padding:0;border:0;border-radius:4px;background:var(--side);color:var(--muted);opacity:0}
+.site-share.only{right:4px}
+.site-share:hover{background:var(--soft-hover);color:var(--ink)}
+.site-row:hover .site-share,.site-share:focus-visible{opacity:1}
+.sidebar-head-acts{display:inline-flex;align-items:center;gap:2px}
+.sidebar.collapsed .site-edit,.sidebar.collapsed .site-share,.sidebar.collapsed #btn-sidebar-share{display:none}
+.share-top-bar{display:flex;align-items:center;justify-content:space-between;gap:8px 12px;flex-wrap:wrap}
+.share-textarea{width:100%;min-height:74px;padding:8px 10px;font:12px/1.5 var(--mono);color:var(--ink);background:var(--page);border:1px solid var(--line-strong);border-radius:var(--radius);resize:vertical}
+.share-textarea:focus-visible{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-line)}
+.share-sel-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;color:var(--muted)}
+.share-list{display:flex;flex-direction:column;gap:6px;max-height:240px;overflow:auto;padding:2px}
+.share-row{display:flex;align-items:flex-start;gap:10px;padding:8px 10px;border:1px solid var(--line);border-radius:var(--radius);background:var(--side)}
+.share-row input[type=checkbox]{margin-top:2px}
+.share-row-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.share-row-title{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:13px;font-weight:500;color:var(--ink)}
+.share-row-sub{font:12px/1.4 var(--mono);color:var(--muted);word-break:break-all}
+.share-row-tags{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:2px;font-size:12px}
+.share-tok-tag{display:inline-flex;align-items:center;height:20px;padding:0 7px;border-radius:999px;background:var(--soft);color:var(--ink2);font-family:var(--mono);font-size:11.5px}
+.share-probe{font-size:12px;color:var(--muted)}
+.share-probe.ok{color:var(--ok-text)}
+.share-probe.warn{color:var(--warn-text)}
+.share-probe.bad{color:var(--bad-text)}
+.share-loopback-box{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border:1px solid var(--accent-line);border-radius:var(--radius-lg);background:var(--accent-bg)}
+.share-lan-chips{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px}
+.share-out-row{display:flex;align-items:center;gap:6px;min-width:0}
+.share-out-input{flex:1;font-family:var(--mono);font-size:12px;background:var(--soft)}
 #btn-log-pause[aria-pressed="true"]{border-color:var(--accent-line);background:var(--accent-bg);color:var(--accent-text)}
 .log-line{gap:5px}
 .log-line .src{flex:none;width:64px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -613,6 +659,7 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
   <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
   <symbol id="i-folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></symbol>
   <symbol id="i-upload" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/></symbol>
+  <symbol id="i-upgrade" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m16 12-4-4-4 4M12 16V8"/></symbol>
   <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.4" fill="currentColor" stroke="none"/></symbol>
   <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></symbol>
   <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
@@ -624,6 +671,9 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
   <symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16M15 10l-2 2 2 2"/></symbol>
   <symbol id="i-file" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7ZM14 2v4a2 2 0 0 0 2 2h4M16 13H8M16 17H8M10 9H8"/></symbol>
   <symbol id="i-edit" viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></symbol>
+  <symbol id="i-share" viewBox="0 0 24 24"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.59 13.51 6.83 3.98M15.41 6.51l-6.82 3.98"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></symbol>
   <symbol id="i-gear" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2Z"/><circle cx="12" cy="12" r="3"/></symbol>
 </svg>
 
@@ -652,11 +702,14 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
 <aside id="fleet-sidebar" class="sidebar" aria-label="站点列表">
   <div class="sidebar-head">
     <span class="sidebar-title">站点</span>
-    <button class="icon-btn sm" id="btn-sidebar-toggle" onclick="toggleSidebar()" aria-label="收起或展开站点列表" data-tip="收起或展开（Ctrl+B）"><svg class="ico" aria-hidden="true"><use href="#i-sidebar"/></svg></button>
+    <div class="sidebar-head-acts">
+      <button class="icon-btn sm" id="btn-sidebar-share" onclick="openShareSitesModal()" aria-label="分享站点配置" data-tip="生成站点分享链接"><svg class="ico" aria-hidden="true"><use href="#i-share"/></svg></button>
+      <button class="icon-btn sm" id="btn-sidebar-toggle" onclick="toggleSidebar()" aria-label="收起或展开站点列表" data-tip="收起或展开（Ctrl+B）"><svg class="ico" aria-hidden="true"><use href="#i-sidebar"/></svg></button>
+    </div>
   </div>
   <div class="sidebar-rows" id="fleet-rows"></div>
   <div class="sidebar-foot">
-    <button class="sidebar-add-btn" onclick="openSiteModal()" aria-label="添加或创建站点"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg><span class="lbl">添加站点…</span></button>
+    <button class="sidebar-add-btn" onclick="openImportSitesModal()" aria-label="连接或导入站点" data-tip="粘贴分享链接快速导入站点，或手动填 IP 连接"><svg class="ico" aria-hidden="true"><use href="#i-link"/></svg><span class="lbl">连接 / 导入站点…</span></button>
   </div>
 </aside>
 <main class="main-col" id="main-col">
@@ -747,10 +800,11 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
           <span id="pkg-cmp-summary" class="card-note"></span>
         </div>
         <div class="card-tools">
+          <div class="select-wrap cmp-srv-wrap"><select id="cmp-server-select" onchange="onCompareServerChange(this.value)" aria-label="对比其他服务器版本"></select></div>
           <input type="file" id="pkg-compare-dir" class="hidden" webkitdirectory multiple onchange="handleComparePackageDir(this.files)">
           <button class="btn-sm ghost" onclick="document.getElementById('pkg-compare-dir').click()" data-tip="选一个本地发布包目录，和服务器上装的版本逐个对比"><svg class="ico sm" aria-hidden="true"><use href="#i-folder"/></svg>对比本地包…</button>
           <button class="btn-sm ghost" onclick="openUpgradeModal('backend')"><svg class="ico sm" aria-hidden="true"><use href="#i-upload"/></svg>版本推送…</button>
-          <button class="btn-sm ghost icon-only" onclick="loadServiceVersions(false)" aria-label="刷新版本信息" data-tip="刷新版本信息"><svg class="ico sm" aria-hidden="true"><use href="#i-restart"/></svg></button>
+          <button class="btn-sm ghost icon-only" onclick="refreshVersionsAndPeer()" aria-label="刷新版本信息" data-tip="刷新当前与对比服务器的版本信息"><svg class="ico sm" aria-hidden="true"><use href="#i-restart"/></svg></button>
         </div>
       </div>
       <div class="table-scroll">
@@ -1091,6 +1145,17 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
       </div>
     </div>
     <div class="modal-body">
+      <div class="up-srv-bar" id="up-srv-bar">
+        <div class="up-srv-item">
+          <label for="up-target-srv-select">目标服务器（待升级）</label>
+          <div class="select-wrap cmp-srv-wrap"><select id="up-target-srv-select" onchange="onModalTargetServerChange(this.value)" aria-label="当前要升级的目标服务器"></select></div>
+        </div>
+        <div class="up-srv-item" id="up-peer-wrap">
+          <label for="up-peer-select">对比参考</label>
+          <div class="select-wrap cmp-srv-wrap"><select id="up-peer-select" onchange="onCompareServerChange(this.value)" aria-label="对比其他服务器版本"></select></div>
+        </div>
+      </div>
+
       <div id="up-diff-banner" class="cmp-diff-banner" role="status">正在读取服务器上的版本…</div>
 
       <div id="up-key-row" class="up-key-box">
@@ -1103,7 +1168,7 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
 
       <div class="cmp-grid">
         <div class="cmp-card">
-          <h4><span>服务器上现在的版本</span><span id="up-cur-tag" class="tag-pill">—</span></h4>
+          <h4><span id="up-cur-title">服务器上现在的版本</span><span id="up-cur-tag" class="tag-pill">—</span></h4>
           <div class="cmp-kv">
             <span class="k">版本号</span><span class="v" id="up-cur-ver">--</span>
             <span class="k">构建 / Commit</span><span class="v" id="up-cur-build">--</span>
@@ -1114,7 +1179,7 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
           </div>
         </div>
         <div class="cmp-card">
-          <h4><span>要推送的新版本</span><span id="up-new-tag" class="tag-pill">未选择</span></h4>
+          <h4><span id="up-new-title">要推送的新版本</span><span id="up-new-tag" class="tag-pill">未选择</span></h4>
           <div class="cmp-kv">
             <span class="k">版本号</span><span class="v" id="up-new-ver">--</span>
             <span class="k">构建 / Commit</span><span class="v" id="up-new-build">--</span>
@@ -1127,7 +1192,7 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
       </div>
 
       <div class="up-source">
-        <div class="up-source-title" id="up-source-title">新版本从哪来：从本机选文件上传，或填服务器上的路径</div>
+        <div class="up-source-title" id="up-source-title">新版本从哪来：从本机选文件上传、填服务器路径，或选择另一台服务器对比版本</div>
         <div class="up-row">
           <input type="file" id="up-file-single" class="hidden" accept=".exe,.zip" onchange="onPickSingleUpgradeFile(this.files)">
           <input type="file" id="up-file-dir" class="hidden" webkitdirectory multiple onchange="onPickFrontendDir(this.files)">
@@ -1181,11 +1246,15 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
   <div class="modal">
     <div class="modal-head">
       <h2 id="server-modal-title">连到另一台服务器</h2>
-      <button class="icon-btn" onclick="closeServerModal()" aria-label="关闭"><svg class="ico" aria-hidden="true"><use href="#i-x"/></svg></button>
+      <div class="modal-head-tools">
+        <button type="button" class="btn-sm" id="btn-server-to-import" onclick="switchManualToImportModal()"><svg class="ico sm" aria-hidden="true"><use href="#i-link"/></svg>粘贴分享链接导入…</button>
+        <button class="icon-btn" onclick="closeServerModal()" aria-label="关闭"><svg class="ico" aria-hidden="true"><use href="#i-x"/></svg></button>
+      </div>
     </div>
     <div class="modal-body">
       <div class="form-grid">
         <label for="server-host">地址</label><input type="text" id="server-host" placeholder="如 192.168.1.20 或 192.168.1.20:8600" onkeydown="if(event.key==='Enter')submitServerModal()">
+        <label for="server-name">备注名称（可选）</label><input type="text" id="server-name" placeholder="如 二号车间生产服（留空自动取远端站点名）" maxlength="64" onkeydown="if(event.key==='Enter')submitServerModal()">
         <label for="server-token">访问令牌</label><input type="password" id="server-token" placeholder="仅查看且对方开了 --no-auth 可留空；写操作仍需令牌且禁用 CORS" autocomplete="off" onkeydown="if(event.key==='Enter')submitServerModal()">
         <div id="server-err" class="field-msg err" role="alert"></div>
         <div id="server-test-msg" class="field-msg" role="status"></div>
@@ -1198,6 +1267,80 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
       </div>
       <button type="button" onclick="closeServerModal()">取消</button>
       <button type="button" id="btn-server-submit" class="primary" onclick="submitServerModal()">连接</button>
+    </div>
+  </div>
+</div>
+
+<!-- 分享服务器站点配置 -->
+<div id="site-share-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="site-share-title" data-close="closeShareSitesModal">
+  <div class="modal modal-lg">
+    <div class="modal-head">
+      <h2 id="site-share-title">分享服务器站点配置</h2>
+      <button class="icon-btn" onclick="closeShareSitesModal()" aria-label="关闭"><svg class="ico" aria-hidden="true"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="modal-body">
+      <div class="share-sel-bar">
+        <span>勾选要同步给客户机面板的服务器站点</span>
+        <div>
+          <button type="button" class="link-btn" onclick="toggleAllShareSites(true)">全选</button>
+          <button type="button" class="link-btn" onclick="toggleAllShareSites(false)">清空</button>
+        </div>
+      </div>
+      <div id="share-site-list" class="share-list" role="group" aria-label="可分享站点列表"></div>
+
+      <div id="share-loopback-box" class="share-loopback-box hidden">
+        <label for="share-self-host">当前面板正通过本机回环地址打开，请确认客户机访问本机的局域网地址</label>
+        <input type="text" id="share-self-host" placeholder="如 192.168.1.20:8600" oninput="onShareSelfHostInput()">
+        <div id="share-lan-chips" class="share-lan-chips"></div>
+        <div id="share-listen-warn" class="field-msg warn hidden"></div>
+      </div>
+
+      <label class="check"><input type="checkbox" id="share-with-token" checked onchange="refreshShareOutput()"><span>包含访问令牌（方便客户机导入后免输密码直接管理）</span></label>
+      <div id="share-sec-note" class="cfg-alert"><svg class="ico sm" aria-hidden="true"><use href="#i-alert"/></svg><span>链接内含服务器管理权限访问令牌，请仅通过可信渠道发给团队成员；取消勾选则仅分享地址与名称（64 位升级签名密钥永不导出）。</span></div>
+
+      <div class="form-grid">
+        <label for="share-client-origin">客户机面板入口</label>
+        <input type="text" id="share-client-origin" value="http://127.0.0.1:8600" placeholder="默认 http://127.0.0.1:8600" oninput="refreshShareOutput()">
+        <label for="share-link-out">生成结果预览</label>
+        <div class="share-out-row">
+          <input type="text" id="share-link-out" class="share-out-input" readonly onclick="this.select()" aria-label="分享链接预览">
+        </div>
+      </div>
+      <div id="share-msg" class="field-msg" role="status"></div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" onclick="closeShareSitesModal()">关闭</button>
+      <button type="button" id="btn-copy-share-code" onclick="copyShareOutput('code')"><svg class="ico sm" aria-hidden="true"><use href="#i-copy"/></svg>复制通用口令</button>
+      <button type="button" id="btn-copy-share-link" class="primary" onclick="copyShareOutput('link')"><svg class="ico sm" aria-hidden="true"><use href="#i-copy"/></svg>复制客户机导入链接</button>
+    </div>
+  </div>
+</div>
+
+<!-- 连接 / 快速导入站点配置 -->
+<div id="site-import-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="site-import-title" data-close="closeImportSitesModal">
+  <div class="modal modal-lg">
+    <div class="modal-head">
+      <h2 id="site-import-title">快速同步 / 导入服务器站点</h2>
+      <div class="modal-head-tools">
+        <button type="button" class="btn-sm" onclick="switchImportToManualAdd()"><svg class="ico sm" aria-hidden="true"><use href="#i-plus"/></svg>手动填单台 IP…</button>
+        <button class="icon-btn" onclick="closeImportSitesModal()" aria-label="关闭"><svg class="ico" aria-hidden="true"><use href="#i-x"/></svg></button>
+      </div>
+    </div>
+    <div class="modal-body">
+      <div class="share-top-bar">
+        <span class="modal-desc">粘贴同事发来的分享链接、口令或带令牌地址，自动解析并检测连通性后一键加入左侧站点列表。</span>
+      </div>
+      <textarea id="site-import-input" class="share-textarea" rows="3" aria-label="分享链接或站点配置输入" placeholder="支持粘贴：&#10;1) 面板分享链接 http://127.0.0.1:8600/#import=… 或口令 aios-site://…&#10;2) 单台服务器链接 http://192.168.1.20:8600/#token=… 或每行一条 IP:端口" oninput="onImportInputChanged()"></textarea>
+      <div id="site-import-msg" class="field-msg" role="status"></div>
+      <div id="site-import-preview" class="share-list hidden" role="group" aria-label="待导入站点预览"></div>
+    </div>
+    <div class="modal-foot">
+      <div class="grow">
+        <label class="check"><input type="checkbox" id="site-import-switch" checked><span>导入后立即切换到目标站点</span></label>
+      </div>
+      <button type="button" id="btn-import-reprobe" class="hidden" onclick="probeImportCandidates()">重测连通</button>
+      <button type="button" onclick="closeImportSitesModal()">取消</button>
+      <button type="button" id="btn-site-import-confirm" class="primary" onclick="confirmImportSites()" disabled>导入选中站点</button>
     </div>
   </div>
 </div>
@@ -1291,12 +1434,280 @@ function consumeUrlHashToken(locObj, histObj, storeObj) {
   }
 }
 
+const B64URL_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+
+function utf8ToBase64Url(str) {
+  const bytes = new TextEncoder().encode(String(str || ''));
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i];
+    const b1 = i + 1 < bytes.length ? bytes[i + 1] : 0;
+    const b2 = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    out += B64URL_CHARS[b0 >> 2];
+    out += B64URL_CHARS[((b0 & 3) << 4) | (b1 >> 4)];
+    if (i + 1 < bytes.length) out += B64URL_CHARS[((b1 & 15) << 2) | (b2 >> 6)];
+    if (i + 2 < bytes.length) out += B64URL_CHARS[b2 & 63];
+  }
+  return out;
+}
+
+function base64UrlToUtf8(raw) {
+  const clean = String(raw || '').trim().replace(/\s+/g, '').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  if (!clean || clean.length % 4 === 1) throw new Error('编码长度无效');
+  const out = [];
+  let buf = 0, bits = 0;
+  for (let i = 0; i < clean.length; i++) {
+    const val = B64URL_CHARS.indexOf(clean[i]);
+    if (val < 0) throw new Error('包含非法编码字符');
+    buf = (buf << 6) | val;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push((buf >> bits) & 0xff);
+    }
+  }
+  return new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array(out));
+}
+
+function isLoopbackOriginOrHost(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return false;
+  let h = s;
+  try {
+    const u = new URL(/^https?:\/\//i.test(s) ? s : ('http://' + s));
+    h = u.hostname || '';
+  } catch (_) {}
+  h = h.replace(/^\[|\]$/g, '').toLowerCase();
+  return h === 'localhost' || h === '::1' || h === '0:0:0:0:0:0:0:1' || h === '0.0.0.0' || /^127(?:\.\d{1,3}){3}$/.test(h);
+}
+
+function maskTokenPreview(tok) {
+  const t = String(tok || '').trim();
+  if (!t) return '不含令牌';
+  if (t.length <= 8) return '已含令牌（••••）';
+  return '已含令牌（••••' + t.slice(-4) + '）';
+}
+
+function sanitizeStrictShareOrigin(raw) {
+  const s = String(raw || '').trim();
+  if (!s || s.startsWith('//') || s.includes('\\')) return '';
+  if (/^[a-z][a-z0-9+.-]*:/i.test(s) && !/^https?:\/\//i.test(s)) return '';
+  return normalizeServerBase(s);
+}
+
+function encodeSiteSharePayload(sites, opts) {
+  const o = opts || {};
+  const withToken = o.withToken !== false;
+  const clientOrigin = sanitizeStrictShareOrigin(o.clientOrigin || 'http://127.0.0.1:8600') || 'http://127.0.0.1:8600';
+  const seen = new Set();
+  const cleanSites = [];
+  for (const item of (Array.isArray(sites) ? sites : [])) {
+    if (!item) continue;
+    const base = sanitizeStrictShareOrigin(item.base);
+    if (!base || seen.has(base)) continue;
+    seen.add(base);
+    const rec = { base };
+    const name = String(item.name || '').trim().slice(0, 64);
+    const note = String(item.note || '').trim().slice(0, 120);
+    const tok = withToken ? String(item.token || '').trim() : '';
+    if (name) rec.name = name;
+    if (note) rec.note = note;
+    if (tok) rec.token = tok;
+    cleanSites.push(rec);
+    if (cleanSites.length >= 50) break;
+  }
+  if (!cleanSites.length) return { ok: false, error: '至少需要选择 1 台有效的服务器站点' };
+  const payload = { v: 1, sites: cleanSites };
+  const act = sanitizeStrictShareOrigin(o.active || '');
+  if (act && seen.has(act)) payload.active = act;
+  const b64 = utf8ToBase64Url(JSON.stringify(payload));
+  return {
+    ok: true,
+    payload,
+    b64,
+    code: 'aios-site://' + b64,
+    link: clientOrigin + '/#import=' + b64
+  };
+}
+
+function normalizeParsedShareObject(obj) {
+  const rawList = Array.isArray(obj) ? obj : (obj && Array.isArray(obj.sites) ? obj.sites : null);
+  if (!rawList) return { ok: false, error: '分享配置缺少 sites 列表' };
+  if (obj && !Array.isArray(obj) && obj.v != null && obj.v !== 1) {
+    return { ok: false, error: `不支持的分享协议版本（v=${obj.v}，当前支持 1）` };
+  }
+  const seen = new Set();
+  const sites = [];
+  for (const it of rawList) {
+    if (!it || typeof it !== 'object') continue;
+    const base = sanitizeStrictShareOrigin(it.base || it.url || it.host || '');
+    if (!base) return { ok: false, error: `包含无效或不安全的服务器地址：${String((it && (it.base || it.url || it.host)) || '').slice(0, 48)}` };
+    if (seen.has(base)) continue;
+    seen.add(base);
+    sites.push({
+      base,
+      name: String(it.name || '').trim().slice(0, 64),
+      note: String(it.note || '').trim().slice(0, 120),
+      token: typeof it.token === 'string' ? it.token.trim() : ''
+    });
+    if (sites.length >= 50) break;
+  }
+  if (!sites.length) return { ok: false, error: '未解析到任何有效服务器站点' };
+  const act = obj && !Array.isArray(obj) && obj.active ? sanitizeStrictShareOrigin(obj.active) : '';
+  return { ok: true, sites, active: (act && seen.has(act)) ? act : sites[0].base };
+}
+
+function parseSiteShareInput(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return { ok: false, error: '请先粘贴分享链接、口令或服务器地址' };
+  if (text.length > 65536) return { ok: false, error: '粘贴内容过长（上限 64 KB）' };
+
+  if (/^aios-site:\/\//i.test(text)) {
+    const b64 = text.replace(/^aios-site:\/\/(?:import\/?)?/i, '').trim();
+    try {
+      return normalizeParsedShareObject(JSON.parse(base64UrlToUtf8(b64)));
+    } catch (e) {
+      return { ok: false, error: '分享口令损坏或无法解析：' + (e && e.message ? e.message : '格式错误') };
+    }
+  }
+
+  if (!text.includes('\n') && text.includes('#')) {
+    const hashIdx = text.indexOf('#');
+    const beforeHash = text.slice(0, hashIdx).trim();
+    const hashBody = text.slice(hashIdx + 1).trim();
+    const hp = new URLSearchParams(hashBody);
+    const imp = (hp.get('import') || '').trim();
+    if (imp) {
+      try {
+        return normalizeParsedShareObject(JSON.parse(base64UrlToUtf8(imp)));
+      } catch (e) {
+        return { ok: false, error: '分享链接中的 #import 参数损坏：' + (e && e.message ? e.message : '格式错误') };
+      }
+    }
+    const singleTok = (hp.get('token') || '').trim();
+    if (singleTok) {
+      const base = sanitizeStrictShareOrigin(beforeHash);
+      if (!base) return { ok: false, error: '带令牌链接中的服务器地址无效' };
+      const name = (hp.get('name') || '').trim().slice(0, 64);
+      return { ok: true, sites: [{ base, name, note: '', token: singleTok }], active: base };
+    }
+  }
+
+  if (text.startsWith('{') || text.startsWith('[')) {
+    try {
+      return normalizeParsedShareObject(JSON.parse(text));
+    } catch (e) {
+      return { ok: false, error: 'JSON 解析失败：' + (e && e.message ? e.message : '语法错误') };
+    }
+  }
+
+  const lines = text.split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('#'));
+  const seen = new Set();
+  const sites = [];
+  for (const line of lines) {
+    const parts = line.split(/\s+/);
+    const base = sanitizeStrictShareOrigin(parts[0]);
+    if (!base) return { ok: false, error: `无法识别的链接或服务器地址：${parts[0].slice(0, 48)}` };
+    if (seen.has(base)) continue;
+    seen.add(base);
+    const tok = parts[1] ? parts[1].trim() : '';
+    const name = parts.length > 2 ? parts.slice(2).join(' ').slice(0, 64) : '';
+    sites.push({ base, name, note: '', token: tok });
+    if (sites.length >= 50) break;
+  }
+  if (!sites.length) return { ok: false, error: '未解析到有效的服务器站点' };
+  return { ok: true, sites, active: sites[0].base };
+}
+
+function planSiteShareMerge(incomingSites, savedList, currentOrigin, currentToken) {
+  const curOrig = sanitizeStrictShareOrigin(currentOrigin || '');
+  const savedMap = new Map();
+  for (const s of (Array.isArray(savedList) ? savedList : [])) {
+    if (s && s.base) savedMap.set(s.base, s);
+  }
+  return (Array.isArray(incomingSites) ? incomingSites : []).map(it => {
+    const base = it.base;
+    const tok = String(it.token || '').trim();
+    const name = String(it.name || '').trim().slice(0, 64);
+    const note = String(it.note || '').trim().slice(0, 120);
+    if (curOrig && base === curOrig) {
+      const hasNewTok = !!tok && tok !== String(currentToken || '');
+      return {
+        base, name, note, token: tok,
+        effectiveToken: tok || String(currentToken || ''),
+        keptLocalToken: !tok && !!currentToken,
+        action: hasNewTok ? 'self-token' : 'self-same',
+        actionLabel: hasNewTok ? '当前本机面板（更新令牌）' : '当前本机面板（无需添加）',
+        pillCls: hasNewTok ? 'busy' : '',
+        defaultChecked: hasNewTok
+      };
+    }
+    const prev = savedMap.get(base);
+    if (!prev) {
+      return {
+        base, name, note, token: tok,
+        effectiveToken: tok,
+        keptLocalToken: false,
+        action: 'add',
+        actionLabel: '新增站点',
+        pillCls: 'ok',
+        defaultChecked: true
+      };
+    }
+    const keptLocalToken = !tok && !!prev.token;
+    const effectiveToken = tok || prev.token || '';
+    const effectiveName = name || prev.name || '';
+    const effectiveNote = note || prev.note || '';
+    const changed = effectiveToken !== (prev.token || '') || effectiveName !== (prev.name || '') || effectiveNote !== (prev.note || '');
+    return {
+      base,
+      name: effectiveName,
+      note: effectiveNote,
+      token: tok,
+      effectiveToken,
+      keptLocalToken,
+      action: changed ? 'update' : 'same',
+      actionLabel: changed ? (keptLocalToken ? '更新备注（保留原令牌）' : '更新已有站点') : '已在列表中（一致）',
+      pillCls: changed ? 'busy' : '',
+      defaultChecked: changed
+    };
+  });
+}
+
+function consumeUrlHashImport(locObj, histObj) {
+  const loc = locObj || (typeof location !== 'undefined' ? location : null);
+  const hist = histObj || (typeof window !== 'undefined' ? window.history : null);
+  try {
+    const rawHash = String((loc && loc.hash) || '');
+    if (!rawHash || rawHash.length <= 1) return null;
+    const params = new URLSearchParams(rawHash.slice(1));
+    if (!params.has('import')) return null;
+    const rawImport = (params.get('import') || '').trim();
+    params.delete('import');
+    const rest = params.toString();
+    const clean = String(loc.pathname || '/') + String(loc.search || '') + (rest ? '#' + rest : '');
+    if (hist && typeof hist.replaceState === 'function') {
+      hist.replaceState(null, '', clean);
+    }
+    if (!rawImport) return { ok: false, error: '分享链接中的 #import 参数为空' };
+    return parseSiteShareInput('aios-site://' + rawImport);
+  } catch (e) {
+    return { ok: false, error: '解析地址栏分享参数失败：' + (e && e.message ? e.message : '') };
+  }
+}
+
 let token = consumeUrlHashToken() || localStorage.getItem(TOKEN_KEY) || '';
+let pendingBootImport = consumeUrlHashImport();
 let activeBase = normalizeServerBase(localStorage.getItem(ACTIVE_SERVER_KEY) || '');
 if (activeBase === location.origin) activeBase = '';
 let switchEpoch = 0;
 let probingSites = false;
 let editingServerBase = '';
+let shareModalSelected = new Set();
+let shareLastEncoded = null;
+let importPlannedItems = [];
+let importSelectedIdx = new Set();
+let importProbeSeq = 0;
 
 function loadSavedServers() {
   try {
@@ -1309,7 +1720,12 @@ function loadSavedServers() {
       const b = normalizeServerBase(item.base);
       if (!b || b === location.origin || seen.has(b)) continue;
       seen.add(b);
-      out.push({ base: b, token: typeof item.token === 'string' ? item.token : '' });
+      out.push({
+        base: b,
+        token: typeof item.token === 'string' ? item.token : '',
+        name: typeof item.name === 'string' ? item.name.trim().slice(0, 64) : '',
+        note: typeof item.note === 'string' ? item.note.trim().slice(0, 120) : ''
+      });
     }
     return out;
   } catch (_) {
@@ -1317,7 +1733,7 @@ function loadSavedServers() {
   }
 }
 
-function saveServerEntry(base, tok) {
+function saveServerEntry(base, tok, meta) {
   const b = normalizeServerBase(base);
   if (!b || b === location.origin) {
     if (tok !== undefined) {
@@ -1328,7 +1744,14 @@ function saveServerEntry(base, tok) {
   }
   const list = loadSavedServers();
   const idx = list.findIndex(x => x.base === b);
-  const entry = { base: b, token: tok !== undefined ? tok : (idx >= 0 ? list[idx].token : '') };
+  const prev = idx >= 0 ? list[idx] : { base: b, token: '', name: '', note: '' };
+  const m = meta || {};
+  const entry = {
+    base: b,
+    token: tok !== undefined ? tok : prev.token,
+    name: m.name !== undefined ? String(m.name || '').trim().slice(0, 64) : (prev.name || ''),
+    note: m.note !== undefined ? String(m.note || '').trim().slice(0, 120) : (prev.note || '')
+  };
   if (idx >= 0) list[idx] = entry; else list.push(entry);
   localStorage.setItem(SERVERS_KEY, JSON.stringify(list));
   return b;
@@ -1345,20 +1768,57 @@ function getActiveToken() {
 }
 
 function renderServerSelect() {
-  const sel = byId('target-server-select');
-  if (sel) {
-    const bases = loadSavedServers().map(x => x.base).filter(b => b && b !== location.origin);
-    if (activeBase && activeBase !== location.origin && !bases.includes(activeBase)) bases.push(activeBase);
-    let html = `<option value="">当前面板 (${esc(location.host)})</option>`;
-    for (const b of bases) html += `<option value="${esc(b)}">${esc(hostOf(b))}</option>`;
-    html += '<option value="__add__">+ 指定服务器 IP…</option>';
+  const saved = loadSavedServers().filter(x => x.base && x.base !== location.origin);
+  const nameMap = new Map(saved.map(x => [x.base, x.name || '']));
+  const bases = saved.map(x => x.base);
+  if (activeBase && activeBase !== location.origin && !bases.includes(activeBase)) bases.push(activeBase);
+  let html = `<option value="">当前面板 (${esc(location.host)})</option>`;
+  for (const b of bases) {
+    const alias = nameMap.get(b);
+    const label = alias ? `${alias} (${hostOf(b)})` : hostOf(b);
+    html += `<option value="${esc(b)}">${esc(label)}</option>`;
+  }
+  html += '<option value="__add__">+ 指定服务器 IP…</option>';
+  html += '<option value="__import__">+ 粘贴分享链接导入…</option>';
+  for (const id of ['target-server-select', 'up-target-srv-select']) {
+    const sel = byId(id);
+    if (!sel) continue;
     sel.innerHTML = html;
     sel.value = activeBase || '';
     setTip(sel.parentElement, '现在管的是 ' + (activeBase ? hostOf(activeBase) : '当前面板 ' + location.host));
   }
   const lbl = byId('cfg-target-label');
   if (lbl) lbl.textContent = activeBase ? hostOf(activeBase) : '当前面板 (' + location.host + ')';
+  if (typeof renderCompareServerSelects === 'function') renderCompareServerSelects();
   renderFleetSidebar();
+}
+
+function onModalTargetServerChange(val) {
+  if (upgradeBusy) {
+    renderServerSelect();
+    toast('正在传输或升级，完成后再切换目标服务器', 'info');
+    return;
+  }
+  if (val === '__add__') {
+    renderServerSelect();
+    promptAddServer();
+    return;
+  }
+  if (val === '__import__') {
+    renderServerSelect();
+    openImportSitesModal();
+    return;
+  }
+  const keepSvc = upgradeModalSvc;
+  switchTargetServer(val);
+  upgradeModalSvc = keepSvc;
+  if (!byId('svc-upgrade-modal').classList.contains('hidden')) {
+    byId('up-key-input').value = upgradeKeys[activeBase || ''] || '';
+    renderUpgradeModal();
+    syncUpgradeTabs();
+    loadUpgradeInventory();
+    loadUpgradeHistory();
+  }
 }
 
 function applySidebarState(collapsed) {
@@ -1391,8 +1851,13 @@ function summarizeSiteHealth(st) {
 }
 
 function siteList() {
-  return [{ base: '', isCurrent: true }].concat(
-    loadSavedServers().filter(x => x.base && x.base !== location.origin).map(x => ({ base: x.base, isCurrent: false }))
+  return [{ base: '', isCurrent: true, name: '', note: '' }].concat(
+    loadSavedServers().filter(x => x.base && x.base !== location.origin).map(x => ({
+      base: x.base,
+      isCurrent: false,
+      name: x.name || '',
+      note: x.note || ''
+    }))
   );
 }
 
@@ -1407,7 +1872,7 @@ function renderFleetSidebar() {
     const h = info.health || 'connecting';
     const word = info.word || '连接中';
     const addr = item.isCurrent ? location.host : hostOf(item.base);
-    const title = info.name || (item.isCurrent ? '当前站点' : addr);
+    const title = item.name || info.name || (item.isCurrent ? '当前站点' : addr);
     const mark = h === 'ok' ? '<span class="dot ok"></span>' : h === 'bad' ? icon('x', 'sm') : h === 'warn' ? icon('alert', 'sm')
       : h === 'stopped' ? icon('square', 'sm') : h === 'busy' ? '<span class="spin"></span>' : icon('dashed', 'sm');
     const tone = h === 'ok' ? ' ok' : h === 'bad' ? ' bad' : h === 'warn' ? ' warn' : '';
@@ -1419,8 +1884,11 @@ function renderFleetSidebar() {
       + `<span class="site-mark${tone}">${mark}</span>`
       + `<span class="site-text"><span class="site-line"><span class="site-name">${esc(title)}</span><span class="site-word${wcls}">${esc(word)}</span></span>`
       + `<span class="site-sub">${esc(addr)}</span></span></button>`
-      + (item.isCurrent ? '' : `<button type="button" class="site-edit" data-edit="${b}" aria-label="编辑 ${esc(addr)}" data-tip="编辑服务器">${icon('edit', 'sm')}</button>`
-        + `<button type="button" class="site-del" data-del="${b}" aria-label="从列表移除 ${esc(addr)}" data-tip="从列表移除">${icon('x', 'sm')}</button>`)
+      + (item.isCurrent
+        ? `<button type="button" class="site-share only" data-share="" aria-label="分享当前站点" data-tip="分享此站点链接">${icon('share', 'sm')}</button>`
+        : `<button type="button" class="site-share" data-share="${b}" aria-label="分享 ${esc(addr)}" data-tip="分享此站点链接">${icon('share', 'sm')}</button>`
+          + `<button type="button" class="site-edit" data-edit="${b}" aria-label="编辑 ${esc(addr)}" data-tip="编辑服务器">${icon('edit', 'sm')}</button>`
+          + `<button type="button" class="site-del" data-del="${b}" aria-label="从列表移除 ${esc(addr)}" data-tip="从列表移除">${icon('x', 'sm')}</button>`)
       + '</div>';
   }).join('');
   if (box._h !== html) { box.innerHTML = html; box._h = html; }
@@ -1439,8 +1907,15 @@ async function removeSavedServer(base) {
   delete upgradeKeys[base];
   delete upgradeInventory[base];
   delete upgradeHistory[base];
+  if (cmpServerPref === base) {
+    cmpServerPref = '';
+    localStorage.removeItem(CMP_SERVER_KEY);
+  }
   if (activeBase === base) switchTargetServer('');
-  else renderServerSelect();
+  else {
+    renderServerSelect();
+    if (typeof loadPeerServerVersions === 'function') loadPeerServerVersions(true);
+  }
 }
 
 async function probeAllSites() {
@@ -1519,6 +1994,7 @@ function switchTargetServer(base, tok) {
   loadAgentInfo();
   loadConfig();
   loadServiceVersions(true);
+  if (typeof loadPeerServerVersions === 'function') loadPeerServerVersions(true);
   if (curView === 'dbnums') loadDbnums();
   if (curView === 'jobs') loadJobs();
 }
@@ -1529,14 +2005,22 @@ function onServerSelectChange(val) {
     promptAddServer();
     return;
   }
+  if (val === '__import__') {
+    renderServerSelect();
+    openImportSitesModal();
+    return;
+  }
   switchTargetServer(val);
 }
 
 function promptAddServer() {
+  addingForCompare = false;
   editingServerBase = '';
   setText('server-modal-title', '连到另一台服务器');
   setText('btn-server-submit', '连接');
+  setHidden('btn-server-to-import', false);
   byId('server-host').value = activeBase ? hostOf(activeBase) : '';
+  byId('server-name').value = '';
   byId('server-token').value = '';
   byId('server-err').textContent = '';
   const tm = byId('server-test-msg');
@@ -1545,13 +2029,33 @@ function promptAddServer() {
   showModal('server-modal', '#server-host');
 }
 
+function promptAddCompareServer() {
+  addingForCompare = true;
+  editingServerBase = '';
+  setText('server-modal-title', '添加待升级/对比服务器');
+  setText('btn-server-submit', '保存并对比');
+  setHidden('btn-server-to-import', false);
+  byId('server-host').value = '';
+  byId('server-name').value = '';
+  byId('server-token').value = '';
+  byId('server-err').textContent = '';
+  const tm = byId('server-test-msg');
+  tm.textContent = '保存后留在当前页面，直接拉取该服务器四个服务的版本号做实时对比。';
+  tm.className = 'field-msg';
+  showModal('server-modal', '#server-host');
+}
+
 function openEditServerModal(base) {
   const b = normalizeServerBase(base);
   if (!b || b === location.origin) return;
+  const saved = loadSavedServers().find(x => x.base === b);
+  addingForCompare = false;
   editingServerBase = b;
   setText('server-modal-title', '编辑服务器');
   setText('btn-server-submit', '保存');
+  setHidden('btn-server-to-import', true);
   byId('server-host').value = hostOf(b);
+  byId('server-name').value = (saved && saved.name) || '';
   byId('server-token').value = '';
   byId('server-err').textContent = '';
   const tm = byId('server-test-msg');
@@ -1561,6 +2065,7 @@ function openEditServerModal(base) {
 }
 
 function closeServerModal() {
+  addingForCompare = false;
   editingServerBase = '';
   hideModal('server-modal');
 }
@@ -1657,7 +2162,9 @@ function submitServerModal() {
     return;
   }
   const tok = byId('server-token').value.trim();
+  const alias = byId('server-name').value.trim().slice(0, 64);
   const prevEdit = editingServerBase;
+  const wasCompare = addingForCompare;
   closeServerModal();
 
   if (!b || b === location.origin) {
@@ -1672,6 +2179,16 @@ function submitServerModal() {
     return;
   }
 
+  if (wasCompare && !prevEdit) {
+    saveServerEntry(b, tok || undefined, { name: alias });
+    cmpServerPref = b;
+    localStorage.setItem(CMP_SERVER_KEY, b);
+    renderServerSelect();
+    probeAllSites();
+    if (typeof loadPeerServerVersions === 'function') loadPeerServerVersions(false);
+    return;
+  }
+
   if (prevEdit) {
     const oldTok = getTokenForBase(prevEdit);
     const finalTok = tok || oldTok;
@@ -1682,7 +2199,7 @@ function submitServerModal() {
       if (upgradeKeys[prevEdit] && !upgradeKeys[b]) upgradeKeys[b] = upgradeKeys[prevEdit];
       delete upgradeKeys[prevEdit];
     }
-    saveServerEntry(b, finalTok);
+    saveServerEntry(b, finalTok, { name: alias });
     if (activeBase === prevEdit || activeBase === b) {
       switchTargetServer(b, finalTok);
     } else {
@@ -1693,8 +2210,468 @@ function submitServerModal() {
   }
 
   const known = loadSavedServers().find(x => x.base === b);
-  if (tok || !known) switchTargetServer(b, tok);
-  else switchTargetServer(b);
+  saveServerEntry(b, tok || (known ? undefined : ''), { name: alias || (known ? known.name : '') });
+  switchTargetServer(b);
+}
+
+// =========================================================================
+// 站点配置分享链接生成与客户机快速导入同步（Spec 040）
+// =========================================================================
+async function copyTextWithFallback(text) {
+  const val = String(text || '');
+  if (!val) return false;
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(val);
+      return true;
+    } catch (_) {}
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = val;
+    ta.setAttribute('readonly', 'readonly');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return !!ok;
+  } catch (_) {
+    return false;
+  }
+}
+
+function collectShareSiteCandidates() {
+  const selfInfo = (!activeBase ? activeSiteInfo : null) || fleetCache[''] || {};
+  const selfName = selfInfo.name || (agentInfo && !activeBase ? agentInfo.name : '') || '当前面板站点';
+  const selfTok = localStorage.getItem(TOKEN_KEY) || token || '';
+  const list = [{
+    key: '__self__',
+    isSelf: true,
+    base: location.origin,
+    name: selfName,
+    note: '',
+    token: selfTok
+  }];
+  for (const s of loadSavedServers()) {
+    const fInfo = (activeBase === s.base ? activeSiteInfo : null) || fleetCache[s.base] || {};
+    list.push({
+      key: s.base,
+      isSelf: false,
+      base: s.base,
+      name: s.name || fInfo.name || '',
+      note: s.note || '',
+      token: s.token || ''
+    });
+  }
+  return list;
+}
+
+function getLocalAgentLanIps() {
+  if (agentInfo && !activeBase && Array.isArray(agentInfo.lan_ips)) return agentInfo.lan_ips;
+  return [];
+}
+
+async function ensureLocalAgentLanIps() {
+  try {
+    const headers = { 'X-Client': 'web-dashboard' };
+    const localTok = localStorage.getItem(TOKEN_KEY) || token || '';
+    if (localTok) headers['Authorization'] = 'Bearer ' + localTok;
+    const resp = await fetch('/v1/info', { headers, signal: timeoutSignal(3000) });
+    if (!resp.ok) return null;
+    const info = await resp.json();
+    return info && info.schema === 1 ? info : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function renderShareLoopbackHelper(localInfo) {
+  const needSelf = shareModalSelected.has('__self__') && isLoopbackOriginOrHost(location.hostname);
+  setHidden('share-loopback-box', !needSelf);
+  if (!needSelf) return;
+  const port = location.port || '8600';
+  const info = localInfo || (!activeBase ? agentInfo : null);
+  const ips = (info && Array.isArray(info.lan_ips)) ? info.lan_ips : [];
+  const inp = byId('share-self-host');
+  if (!inp.value.trim() && ips.length) {
+    inp.value = `${ips[0]}:${port}`;
+  }
+  const chipsEl = byId('share-lan-chips');
+  if (ips.length) {
+    chipsEl.innerHTML = '<span>检测到的本机局域网地址：</span>' + ips.map(ip => {
+      const hp = `${ip}:${port}`;
+      return `<button type="button" class="chip" data-lan-host="${esc(hp)}">${esc(hp)}</button>`;
+    }).join('');
+  } else {
+    chipsEl.innerHTML = '<span>请填入客户机可访问本机的局域网 IP（如 <code>192.168.x.x:' + esc(port) + '</code>）</span>';
+  }
+  const listenStr = (info && info.listen) || '';
+  const warnEl = byId('share-listen-warn');
+  if (listenStr && isLoopbackOriginOrHost(listenStr)) {
+    warnEl.textContent = `提醒：当前本机代理仅监听 ${listenStr}（回环模式），其他客户机连过来前请确保服务端以 --listen 0.0.0.0:${port} 启动并放行防火墙。`;
+    warnEl.classList.remove('hidden');
+  } else {
+    warnEl.textContent = '';
+    warnEl.classList.add('hidden');
+  }
+}
+
+function renderShareSiteChecklist() {
+  const cands = collectShareSiteCandidates();
+  const box = byId('share-site-list');
+  box.innerHTML = cands.map(c => {
+    const checked = shareModalSelected.has(c.key) ? ' checked' : '';
+    const title = c.name || hostOf(c.base);
+    const selfBadge = c.isSelf ? '<span class="st-pill">本机当前面板</span>' : '';
+    return `<label class="share-row">`
+      + `<input type="checkbox" data-share-key="${esc(c.key)}"${checked}>`
+      + `<span class="share-row-main">`
+      + `<span class="share-row-title"><span>${esc(title)}</span>${selfBadge}<span class="share-tok-tag">${esc(maskTokenPreview(c.token))}</span></span>`
+      + `<span class="share-row-sub">${esc(c.base)}</span>`
+      + `</span></label>`;
+  }).join('');
+}
+
+function refreshShareOutput() {
+  const withToken = byId('share-with-token').checked;
+  const secEl = byId('share-sec-note');
+  if (withToken) {
+    secEl.className = 'cfg-alert';
+    secEl.innerHTML = `<svg class="ico sm" aria-hidden="true"><use href="#i-alert"/></svg><span>链接内含服务器管理权限访问令牌，请仅通过可信渠道发给团队成员；取消勾选则仅分享地址与名称（64 位升级签名密钥永不导出）。</span>`;
+  } else {
+    secEl.className = 'field-msg';
+    secEl.textContent = '当前未包含访问令牌：客户机导入后可看到站点地址与名称，执行操作前需单独填入令牌。';
+  }
+
+  renderShareLoopbackHelper();
+  const cands = collectShareSiteCandidates();
+  const msgEl = byId('share-msg');
+  const outEl = byId('share-link-out');
+  const btnLink = byId('btn-copy-share-link');
+  const btnCode = byId('btn-copy-share-code');
+  msgEl.className = 'field-msg';
+  msgEl.textContent = '';
+
+  const chosen = [];
+  for (const c of cands) {
+    if (!shareModalSelected.has(c.key)) continue;
+    let effBase = c.base;
+    if (c.isSelf && isLoopbackOriginOrHost(location.hostname)) {
+      const overrideRaw = byId('share-self-host').value.trim();
+      const overrideBase = sanitizeStrictShareOrigin(overrideRaw);
+      if (!overrideBase || isLoopbackOriginOrHost(overrideBase)) {
+        shareLastEncoded = null;
+        outEl.value = '';
+        btnLink.disabled = true;
+        btnCode.disabled = true;
+        msgEl.className = 'field-msg warn';
+        msgEl.textContent = '请先在上方填写客户机可访问本机的真实局域网 IP（不能用 127.0.0.1 / localhost，否则客户机会连回它自己）。';
+        return;
+      }
+      effBase = overrideBase;
+    }
+    chosen.push({ base: effBase, name: c.name, note: c.note, token: c.token });
+  }
+
+  const clientOrigRaw = byId('share-client-origin').value.trim() || 'http://127.0.0.1:8600';
+  const enc = encodeSiteSharePayload(chosen, {
+    withToken,
+    clientOrigin: clientOrigRaw,
+    active: activeBase || (chosen[0] && chosen[0].base) || ''
+  });
+  if (!enc.ok) {
+    shareLastEncoded = null;
+    outEl.value = '';
+    btnLink.disabled = true;
+    btnCode.disabled = true;
+    msgEl.className = 'field-msg warn';
+    msgEl.textContent = enc.error;
+    return;
+  }
+  shareLastEncoded = enc;
+  outEl.value = enc.link;
+  btnLink.disabled = false;
+  btnCode.disabled = false;
+  msgEl.textContent = `已就绪：共 ${enc.payload.sites.length} 台站点（${withToken ? '含访问令牌' : '不含令牌'}）。客户机点开链接或在「连接 / 导入站点」中粘贴即可同步。`;
+}
+
+async function openShareSitesModal(onlyKey) {
+  const cands = collectShareSiteCandidates();
+  shareModalSelected.clear();
+  if (onlyKey !== undefined) {
+    shareModalSelected.add(onlyKey === '' ? '__self__' : onlyKey);
+  } else {
+    const remotes = cands.filter(c => !c.isSelf);
+    if (remotes.length) remotes.forEach(c => shareModalSelected.add(c.key));
+    else shareModalSelected.add('__self__');
+  }
+  renderShareSiteChecklist();
+  refreshShareOutput();
+  showModal('site-share-modal');
+  if (isLoopbackOriginOrHost(location.hostname)) {
+    const localInfo = await ensureLocalAgentLanIps();
+    if (localInfo && !byId('site-share-modal').classList.contains('hidden')) {
+      renderShareLoopbackHelper(localInfo);
+      refreshShareOutput();
+    }
+  }
+}
+
+function closeShareSitesModal() {
+  hideModal('site-share-modal');
+}
+
+function toggleAllShareSites(on) {
+  shareModalSelected.clear();
+  if (on) collectShareSiteCandidates().forEach(c => shareModalSelected.add(c.key));
+  renderShareSiteChecklist();
+  refreshShareOutput();
+}
+
+function onShareSelfHostInput() {
+  refreshShareOutput();
+}
+
+async function copyShareOutput(kind) {
+  if (!shareLastEncoded) return;
+  const text = kind === 'code' ? shareLastEncoded.code : shareLastEncoded.link;
+  const ok = await copyTextWithFallback(text);
+  const label = kind === 'code' ? '通用分享口令' : '客户机导入链接';
+  if (ok) {
+    toast(`已复制${label}（共 ${shareLastEncoded.payload.sites.length} 台站点）`, 'ok');
+  } else {
+    const inp = byId('share-link-out');
+    inp.value = text;
+    inp.focus();
+    inp.select();
+    toast('浏览器限制自动复制，已为您全选内容，请按 Ctrl+C 复制', 'info');
+  }
+}
+
+function switchManualToImportModal() {
+  closeServerModal();
+  openImportSitesModal();
+}
+
+function switchImportToManualAdd() {
+  closeImportSitesModal();
+  promptAddServer();
+}
+
+function syncImportConfirmButton() {
+  const n = importSelectedIdx.size;
+  const btn = byId('btn-site-import-confirm');
+  btn.disabled = n === 0;
+  btn.textContent = n > 0 ? `导入选中站点（${n} 台）` : '导入选中站点';
+}
+
+function renderImportPreviewList() {
+  const box = byId('site-import-preview');
+  if (!importPlannedItems.length) {
+    box.innerHTML = '';
+    box.classList.add('hidden');
+    setHidden('btn-import-reprobe', true);
+    syncImportConfirmButton();
+    return;
+  }
+  box.classList.remove('hidden');
+  setHidden('btn-import-reprobe', false);
+  box.innerHTML = importPlannedItems.map((it, idx) => {
+    const checked = importSelectedIdx.has(idx) ? ' checked' : '';
+    const title = it.name || hostOf(it.base);
+    const pillCls = it.pillCls ? ' ' + it.pillCls : '';
+    const probeText = it.probeText || '正在检测连通…';
+    const probeCls = it.probeTone ? ' ' + it.probeTone : '';
+    return `<label class="share-row">`
+      + `<input type="checkbox" data-imp-idx="${idx}"${checked}>`
+      + `<span class="share-row-main">`
+      + `<span class="share-row-title"><span>${esc(title)}</span><span class="st-pill${pillCls}">${esc(it.actionLabel)}</span><span class="share-tok-tag">${esc(maskTokenPreview(it.token))}</span></span>`
+      + `<span class="share-row-sub">${esc(it.base)}${it.note ? ' · ' + esc(it.note) : ''}</span>`
+      + `<span class="share-row-tags"><span id="imp-probe-${idx}" class="share-probe${probeCls}">${esc(probeText)}</span></span>`
+      + `</span></label>`;
+  }).join('');
+  syncImportConfirmButton();
+}
+
+async function probeImportCandidates() {
+  const seq = ++importProbeSeq;
+  if (!importPlannedItems.length) return;
+  importPlannedItems.forEach((it, idx) => {
+    it.probeText = '正在检测连通…';
+    it.probeTone = '';
+    const el = byId('imp-probe-' + idx);
+    if (el) { el.className = 'share-probe'; el.textContent = it.probeText; }
+  });
+  await Promise.all(importPlannedItems.map(async (it, idx) => {
+    try {
+      const targetUrl = (it.base === location.origin ? '' : it.base);
+      const pr = await fetch(targetUrl + '/v1/ping', {
+        headers: { 'X-Client': 'web-dashboard' },
+        signal: timeoutSignal(3500)
+      });
+      if (seq !== importProbeSeq) return;
+      if (!pr.ok) throw new Error('HTTP ' + pr.status);
+      const ping = await pr.json();
+      if (!ping || ping.agent !== 'deploy-dash-agent') throw new Error('非面板代理端口');
+      const headers = { 'X-Client': 'web-dashboard' };
+      if (it.effectiveToken) headers['Authorization'] = 'Bearer ' + it.effectiveToken;
+      const ir = await fetch(targetUrl + '/v1/info', { headers, signal: timeoutSignal(3500) });
+      if (seq !== importProbeSeq) return;
+      if (ir.status === 401) {
+        it.probeTone = 'warn';
+        it.probeText = `代理在线（v${ping.agent_version || '—'}）· 需访问令牌`;
+      } else if (ir.ok) {
+        const info = await ir.json();
+        if (!it.name && info && info.name) it.discoveredName = String(info.name).trim().slice(0, 64);
+        it.probeTone = 'ok';
+        it.probeText = `✓ 在线 · 站点 ${info && info.name ? info.name : '未命名'} · 代理 v${(info && info.agent_version) || ping.agent_version || '—'}`;
+      } else {
+        it.probeTone = 'warn';
+        it.probeText = `代理在线 · /v1/info HTTP ${ir.status}`;
+      }
+    } catch (e) {
+      if (seq !== importProbeSeq) return;
+      it.probeTone = 'bad';
+      it.probeText = '✕ 暂不可达（' + (e && e.message ? e.message : '连接超时或离线') + '，仍可先导入保存）';
+    }
+    const el = byId('imp-probe-' + idx);
+    if (el) {
+      el.className = 'share-probe' + (it.probeTone ? ' ' + it.probeTone : '');
+      el.textContent = it.probeText;
+    }
+  }));
+}
+
+function applyParsedImportResult(res) {
+  const msgEl = byId('site-import-msg');
+  importSelectedIdx.clear();
+  if (!res || !res.ok) {
+    importPlannedItems = [];
+    msgEl.className = 'field-msg err';
+    msgEl.textContent = (res && res.error) ? ('✕ ' + res.error) : '';
+    renderImportPreviewList();
+    return;
+  }
+  const saved = loadSavedServers();
+  const curTok = localStorage.getItem(TOKEN_KEY) || token || '';
+  importPlannedItems = planSiteShareMerge(res.sites, saved, location.origin, curTok);
+  importPlannedItems.activeHint = res.active || '';
+  importPlannedItems.forEach((it, idx) => {
+    if (it.defaultChecked) importSelectedIdx.add(idx);
+  });
+  if (importSelectedIdx.size === 0 && importPlannedItems.length === 1 && importPlannedItems[0].action === 'same') {
+    importSelectedIdx.add(0);
+  }
+  msgEl.className = 'field-msg ok';
+  msgEl.textContent = `已解析出 ${importPlannedItems.length} 台服务器站点，请核对勾选后确认导入：`;
+  renderImportPreviewList();
+  probeImportCandidates();
+}
+
+function onImportInputChanged() {
+  const raw = byId('site-import-input').value.trim();
+  if (!raw) {
+    importPlannedItems = [];
+    importSelectedIdx.clear();
+    const msgEl = byId('site-import-msg');
+    msgEl.className = 'field-msg';
+    msgEl.textContent = '';
+    renderImportPreviewList();
+    return;
+  }
+  applyParsedImportResult(parseSiteShareInput(raw));
+}
+
+function openImportSitesModal(prefillRaw, preParsed) {
+  importProbeSeq++;
+  const inp = byId('site-import-input');
+  inp.value = prefillRaw || '';
+  const msgEl = byId('site-import-msg');
+  msgEl.className = 'field-msg';
+  msgEl.textContent = '';
+  importPlannedItems = [];
+  importSelectedIdx.clear();
+  renderImportPreviewList();
+  showModal('site-import-modal', preParsed ? '#btn-site-import-confirm' : '#site-import-input');
+  if (preParsed) {
+    if (!preParsed.ok) {
+      msgEl.className = 'field-msg err';
+      msgEl.textContent = '✕ 分享链接解析失败：' + (preParsed.error || '格式无效');
+    } else {
+      inp.value = `（来自打开的分享链接，共 ${preParsed.sites.length} 台站点，地址栏密文已自动擦除）`;
+      inp.select();
+      applyParsedImportResult(preParsed);
+    }
+  } else if (prefillRaw) {
+    onImportInputChanged();
+  }
+}
+
+function closeImportSitesModal() {
+  importProbeSeq++;
+  hideModal('site-import-modal');
+}
+
+function confirmImportSites() {
+  if (!importSelectedIdx.size) return;
+  let added = 0, updated = 0, selfUpdated = false;
+  let firstRemoteBase = '';
+  const activeHint = importPlannedItems.activeHint || '';
+  let switchCandidate = '';
+
+  for (let i = 0; i < importPlannedItems.length; i++) {
+    if (!importSelectedIdx.has(i)) continue;
+    const it = importPlannedItems[i];
+    if (it.base === location.origin) {
+      if (it.token) {
+        token = it.token;
+        localStorage.setItem(TOKEN_KEY, it.token);
+        selfUpdated = true;
+      }
+      continue;
+    }
+    const finalName = it.name || it.discoveredName || '';
+    const tokArg = it.token ? it.token : undefined;
+    saveServerEntry(it.base, tokArg, { name: finalName, note: it.note || undefined });
+    if (it.action === 'add') added++;
+    else updated++;
+    if (!firstRemoteBase) firstRemoteBase = it.base;
+    if (activeHint && it.base === activeHint) switchCandidate = it.base;
+  }
+
+  const doSwitch = byId('site-import-switch').checked;
+  const targetSwitch = switchCandidate || firstRemoteBase;
+  closeImportSitesModal();
+  renderServerSelect();
+  probeAllSites();
+  if (typeof loadPeerServerVersions === 'function') loadPeerServerVersions(false);
+
+  if (doSwitch && targetSwitch && targetSwitch !== location.origin) {
+    switchTargetServer(targetSwitch);
+  } else if (selfUpdated && !activeBase) {
+    needsToken = false;
+    refreshNow();
+    loadAgentInfo();
+    loadConfig();
+    loadServiceVersions(true);
+  }
+
+  const parts = [];
+  if (added) parts.push(`新增 ${added} 台`);
+  if (updated) parts.push(`更新 ${updated} 台`);
+  if (selfUpdated) parts.push('已更新当前面板令牌');
+  toast('站点同步完成：' + (parts.join('，') || '配置已就绪'), 'ok');
+}
+
+function checkPendingHashImport() {
+  const boot = pendingBootImport;
+  pendingBootImport = null;
+  const res = boot || consumeUrlHashImport();
+  if (!res) return;
+  openImportSitesModal('', res);
 }
 
 // =========================================================================
@@ -2076,6 +3053,10 @@ let selectedDbnums = new Set();
 let svcVersions = {};       // name -> ServiceVersionEntry
 let svcCompareMap = {};     // name -> { artifact, diff }（仅路径对比 stage:false 临时态，绝不写进 staged）
 let localComparisons = {};  // name -> { artifact, diff, kind, file, files }
+const CMP_SERVER_KEY = 'aios_dash_cmp_server';
+let cmpServerPref = localStorage.getItem(CMP_SERVER_KEY) || '';
+let addingForCompare = false;
+let peerCompare = { base: null, host: '', role: '', loading: false, err: '', services: {}, runServices: {} };
 let upgradeInventory = {};  // base -> UpgradeInventory
 let upgradeHistory = {};    // base -> UpgradeReport[]
 let releaseSelection = null; // { release, components, files, agent, releaseJsonBytes, releaseJsonSha, byRel, dirName }
@@ -3071,6 +4052,253 @@ function svcStateCell(s, ctx, busyWord) {
   const tip = tipParts.join('\n');
   return `<span class="st"${tip ? ` tabindex="0" data-tip="${esc(tip)}"` : ''}>${inner}</span>`;
 }
+function splitCleanServiceVersion(raw) {
+  let s = String(raw || '').trim();
+  if (!s || s === '—' || s === '--') return { main: '', build: '' };
+  s = s
+    .replace(/^(?:surrealdb|aios[-_]database|rs[-_]server|plant3d[-_]web)\s*[-:]?\s*/i, '')
+    .replace(/\s+(?:for\s+windows\b.*|on\s+x86_64\b.*)$/i, '')
+    .replace(/\s*[(（](?:nginx|static)[)）]\s*$/i, '')
+    .trim();
+  if (!s) return { main: '', build: '' };
+  const m = s.match(/^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)(?:(?:\+|\s+|(?=[（(]))(.+))?$/);
+  if (m) {
+    const build = (m[2] || '').replace(/^[(（](.+)[)）]$/, '$1').trim();
+    return { main: m[1], build };
+  }
+  return { main: s, build: '' };
+}
+
+function compactServiceBuildTag(rawBuild, mainVer) {
+  let b = String(rawBuild || '').trim();
+  if (!b || b === '—' || b === '--') return '';
+  b = b
+    .replace(/^(?:surrealdb|aios[-_]database|rs[-_]server|plant3d[-_]web)\s*[-:]?\s*/i, '')
+    .replace(/\s*[(（](?:nginx|static)[)）]\s*$/i, '')
+    .replace(/^[(（](.+)[)）]$/, '$1')
+    .trim();
+  const mv = String(mainVer || '').trim();
+  if (mv) {
+    const lowB = b.toLowerCase(), lowM = mv.toLowerCase();
+    if (lowB === lowM || lowB === 'v' + lowM) return '';
+    if (lowB.startsWith(lowM)) {
+      const rest = b.slice(mv.length);
+      if (/^[+\s(（]/.test(rest)) {
+        b = rest.replace(/^[+\s]+/, '').replace(/^[(（](.+)[)）]$/, '$1').trim();
+      }
+    } else if (lowB.startsWith('v' + lowM)) {
+      const rest = b.slice(mv.length + 1);
+      if (/^[+\s(（]/.test(rest)) {
+        b = rest.replace(/^[+\s]+/, '').replace(/^[(（](.+)[)）]$/, '$1').trim();
+      }
+    }
+    if (!b || b.toLowerCase() === lowM) return '';
+  }
+  const gitEpoch = b.match(/^(g[0-9a-f]{7,40})(?:\.\d{9,12})?(?:[.-](dirty))?$/i);
+  if (gitEpoch) return gitEpoch[1].slice(0, 8) + (gitEpoch[2] ? '·dirty' : '');
+  const hexEpoch = b.match(/^([0-9a-f]{7,40})\.\d{9,12}(?:[.-](dirty))?$/i);
+  if (hexEpoch) return hexEpoch[1].slice(0, 8) + (hexEpoch[2] ? '·dirty' : '');
+  const pureHex = b.match(/^([0-9a-f]{10,40})(?:[.-](dirty))?$/i);
+  if (pureHex) return pureHex[1].slice(0, 8) + (pureHex[2] ? '·dirty' : '');
+  return b;
+}
+
+function normalizeServiceVersionCell(s, vEntry) {
+  const svc = s || {};
+  const inst = vEntry && vEntry.installed ? vEntry.installed : null;
+  const instExists = !inst || inst.exists !== false;
+  const rawRun = String(svc.version || '').trim();
+  const rawDisk = inst && instExists ? String(inst.version || '').trim() : '';
+  const runSplit = splitCleanServiceVersion(rawRun);
+  const diskSplit = splitCleanServiceVersion(rawDisk);
+  const main = runSplit.main || diskSplit.main || '—';
+  const localRunning = svc.name === 'database' ? svc.pid > 0 : hasProc(svc);
+  const restartNeeded = !!(localRunning && runSplit.main && diskSplit.main && runSplit.main.toLowerCase() !== diskSplit.main.toLowerCase());
+  const restartTip = restartNeeded
+    ? `运行中 ${runSplit.main} · 磁盘已装 ${diskSplit.main}，重启该服务后生效`
+    : '';
+
+  const subParts = [];
+  if (!rawRun && inst && inst.exists === false) {
+    subParts.push('未安装');
+  } else {
+    if (restartNeeded) {
+      subParts.push('磁盘 ' + diskSplit.main);
+    } else {
+      const rawBuild = (inst && instExists && inst.build_id) || runSplit.build || diskSplit.build || '';
+      const tag = compactServiceBuildTag(rawBuild, main === '—' ? '' : main);
+      if (tag) subParts.push(tag);
+    }
+    if (inst && instExists && inst.short_sha) subParts.push('#' + inst.short_sha);
+    if (inst && instExists && inst.bytes) subParts.push((inst.bytes / 1048576).toFixed(1) + ' MB');
+  }
+
+  const tipLines = [];
+  if (rawRun) tipLines.push('运行版本：' + rawRun);
+  if (rawDisk && rawDisk !== rawRun) tipLines.push('磁盘版本：' + rawDisk);
+  if (inst && instExists) {
+    if (inst.build_id && inst.build_id !== rawRun && inst.build_id !== rawDisk) {
+      tipLines.push('构建标识：' + inst.build_id);
+    }
+    const meta = [];
+    if (inst.short_sha) meta.push('#' + inst.short_sha);
+    if (inst.bytes) meta.push((inst.bytes / 1048576).toFixed(1) + ' MB');
+    if (meta.length) tipLines.push('文件校验：' + meta.join(' · '));
+    const when = inst.built_at || inst.modified_at || '';
+    if (when) tipLines.push('更新时间：' + when);
+  } else if (inst && inst.exists === false) {
+    tipLines.push('磁盘状态：目标程序尚未部署');
+  }
+  if (restartTip) tipLines.push(restartTip);
+
+  return {
+    main,
+    sub: subParts.join(' · '),
+    tip: tipLines.join('\n'),
+    restartNeeded,
+    restartTip
+  };
+}
+
+function describeCandidateComparison(svcName, curVm, curInst, candArt, candRunSvc, rawDiff, opts) {
+  const o = opts || {};
+  const badgePrefix = o.badgePrefix || '对比';
+  const detailPrefix = o.detailPrefix || badgePrefix;
+  if (!candArt) {
+    if (!rawDiff) return null;
+    const dm = diffUiMeta(rawDiff);
+    const isSame = dm.cssCls === 'same';
+    const isOlder = /^(?:较旧|低于|downgrade)/i.test(String(rawDiff.status || rawDiff.label || ''));
+    const text = isSame ? '一致' : `${badgePrefix}：${dm.label}`;
+    return {
+      cssCls: dm.cssCls || 'changed',
+      needsUpgrade: !isSame && !isOlder,
+      badgeText: text,
+      transitionText: text,
+      cmpLine: '',
+      cmpTone: isSame ? 'same' : '',
+      summary: dm.summary || text,
+      extraTip: dm.summary ? `对比结论：${dm.summary}` : ''
+    };
+  }
+  const candExists = candArt.exists !== false;
+  const candVm = normalizeServiceVersionCell(
+    candRunSvc || { name: svcName, pid: 0, state: 'stopped', version: '' },
+    { installed: candArt }
+  );
+  const curSynthetic = curInst || { version: curVm.main === '—' ? '' : curVm.main, exists: curVm.main !== '—' };
+  const effDiff = rawDiff || (o.reverseDirection
+    ? computeClientVersionDiff(candArt, curSynthetic)
+    : computeClientVersionDiff(curSynthetic, candArt));
+  const dm = diffUiMeta(effDiff);
+  const curUninst = !!(curInst && curInst.exists === false && curVm.main === '—');
+  const fromMain = o.reverseDirection ? (candExists ? candVm.main : '未安装') : (curUninst ? '未安装' : curVm.main);
+  const toMain = o.reverseDirection ? (curUninst ? '未安装' : curVm.main) : (candExists ? candVm.main : '未安装');
+  const fromSha = o.reverseDirection ? (candArt.short_sha || '') : ((curInst && curInst.short_sha) || '');
+  const toSha = o.reverseDirection ? ((curInst && curInst.short_sha) || '') : (candArt.short_sha || '');
+
+  const cssCls = dm.cssCls || 'changed';
+  const semCmp = typeof compareSemverStr === 'function' ? compareSemverStr(fromMain, toMain) : null;
+  const isOlderTarget = (semCmp !== null && semCmp < 0)
+    || /^(?:较旧|低于|downgrade)/i.test(String((effDiff && (effDiff.status || effDiff.label)) || ''));
+  const needsUpgrade = cssCls !== 'same' && toMain !== '未安装' && !isOlderTarget;
+  let badgeText = '';
+  let transitionText = '';
+  if (cssCls === 'same') {
+    badgeText = o.isPeer ? `${badgePrefix}一致` : '一致';
+    transitionText = `${badgePrefix} ${candVm.main} · 一致`;
+  } else if (fromMain !== toMain) {
+    badgeText = o.reverseDirection ? `${badgePrefix} ${fromMain}` : `${badgePrefix} → ${toMain}`;
+    transitionText = `${badgePrefix}：${fromMain} → ${toMain}`;
+  } else {
+    const s1 = fromSha ? '#' + fromSha : '旧构建';
+    const s2 = toSha ? '#' + toSha : '新构建';
+    badgeText = o.reverseDirection ? `${badgePrefix} ${s1}` : `${badgePrefix} → ${s2}`;
+    transitionText = `${badgePrefix}：${toMain} (${s1} → ${s2})`;
+  }
+  const candDetail = !candExists ? '未安装' : (candVm.main + (candVm.sub ? ' · ' + candVm.sub : ''));
+  const cmpTone = cssCls === 'same' ? 'same' : (cssCls === 'changed' ? 'warn' : '');
+  const cmpLine = `${detailPrefix}: ${candDetail}`;
+  const summary = (effDiff && effDiff.summary) ? `${detailPrefix}（${candDetail}）— ${effDiff.summary}` : cmpLine;
+  const extraTip = `${detailPrefix}：${candDetail}` + (effDiff && effDiff.summary ? `\n对比结论：${effDiff.summary}` : '');
+  return { cssCls, needsUpgrade, badgeText, transitionText, cmpLine, cmpTone, summary, extraTip };
+}
+
+function renderServiceVersionCell(s, vEntry, localCmp, pathCmp, ctx, peerCtx) {
+  const n = esc(s.name);
+  const title = s.title || s.name;
+  const vm = normalizeServiceVersionCell(s, vEntry);
+  const curInst = vEntry && vEntry.installed ? vEntry.installed : null;
+  const stagedArt = vEntry && vEntry.staged ? vEntry.staged : null;
+  const stagedDiff = stagedArt ? vEntry.diff : null;
+  const upOff = !!(ctx && ctx.down);
+  const upOffTip = ctx && ctx.cs === 'token' ? '需要访问令牌' : '现在拿不到状态';
+  const upOffAttr = upOff ? ' aria-disabled="true"' : '';
+
+  let cmpMeta = null;
+  if (localCmp) {
+    cmpMeta = describeCandidateComparison(s.name, vm, curInst, localCmp.artifact || null, null, localCmp.diff, {
+      badgePrefix: '本地包',
+      detailPrefix: '候选'
+    });
+  } else if (pathCmp) {
+    cmpMeta = describeCandidateComparison(s.name, vm, curInst, pathCmp.artifact || null, null, pathCmp.diff, {
+      badgePrefix: '路径',
+      detailPrefix: '路径候选'
+    });
+  } else if (stagedArt || stagedDiff) {
+    cmpMeta = describeCandidateComparison(s.name, vm, curInst, stagedArt, null, stagedDiff, {
+      badgePrefix: '待推',
+      detailPrefix: '已暂存'
+    });
+  } else if (peerCtx && peerCtx.base !== null && !peerCtx.loading && !peerCtx.err) {
+    const peerEntry = peerCtx.services && peerCtx.services[s.name];
+    const peerRun = peerCtx.runServices && peerCtx.runServices[s.name];
+    if (peerEntry && peerEntry.installed) {
+      const isTarget = peerCtx.role === 'target';
+      const roleShort = isTarget ? '待升级服' : (peerCtx.role === 'ref' ? '本机' : '对比服');
+      cmpMeta = describeCandidateComparison(s.name, vm, curInst, peerEntry.installed, peerRun, null, {
+        badgePrefix: roleShort,
+        detailPrefix: `${roleShort} ${peerCtx.host || ''}`.trim(),
+        reverseDirection: isTarget,
+        isPeer: true
+      });
+    }
+  }
+
+  let actions = '';
+  if (cmpMeta) {
+    const diffTip = upOff ? upOffTip : cmpMeta.summary;
+    if (cmpMeta.needsUpgrade) {
+      actions = `<button type="button" class="ver-badge ${cmpMeta.cssCls}" data-up="${n}"${upOffAttr} aria-label="${esc('版本与升级（' + title + '）：' + cmpMeta.transitionText)}" data-tip="${esc(diffTip)}">${icon('upgrade', 'sm')}<span>${esc(cmpMeta.badgeText)}</span></button>`;
+    } else {
+      actions = `<button type="button" class="ver-badge ${cmpMeta.cssCls}" data-up="${n}"${upOffAttr} data-tip="${esc(diffTip)}">${esc(cmpMeta.badgeText)}</button>`;
+    }
+  } else {
+    if (vm.restartNeeded) {
+      actions += `<button type="button" class="ver-badge changed" data-up="${n}"${upOffAttr} data-tip="${esc(upOff ? upOffTip : vm.restartTip)}">待重启</button>`;
+    } else if (vEntry && vEntry.backup && vEntry.backup.exists) {
+      actions += `<button type="button" class="ver-badge" data-up="${n}"${upOffAttr} data-tip="${esc(upOff ? upOffTip : '有一份升级前的备份，可以回滚')}">可回滚</button>`;
+    }
+    if (curInst && curInst.exists === false && !s.version) {
+      const firstDeployTip = `首次部署推送（${title}）`;
+      actions += `<button type="button" class="icon-btn sm ver-up-btn" data-up="${n}"${upOffAttr} aria-label="${esc(firstDeployTip)}" data-tip="${esc(upOff ? upOffTip : firstDeployTip)}">${icon('upgrade', 'sm')}</button>`;
+    }
+  }
+
+  const fullTip = [vm.tip, cmpMeta && cmpMeta.extraTip ? cmpMeta.extraTip : ''].filter(Boolean).join('\n');
+  const mainTipAttr = fullTip ? ` tabindex="0" data-tip="${esc(fullTip)}"` : '';
+  let subHtml = '';
+  if (cmpMeta && cmpMeta.cmpLine) {
+    const curBrief = curInst && curInst.exists !== false && curInst.short_sha ? ('#' + esc(curInst.short_sha) + ' · ') : '';
+    const toneCls = cmpMeta.cmpTone ? ' ' + cmpMeta.cmpTone : '';
+    subHtml = `<div class="ver-sub">${curBrief}<span class="cmp-seg${toneCls}">${esc(cmpMeta.cmpLine)}</span></div>`;
+  } else if (vm.sub) {
+    subHtml = `<div class="ver-sub">${esc(vm.sub)}</div>`;
+  }
+  return `<div class="ver"><div class="ver-line"><span class="ver-main"${mainTipAttr}>${esc(vm.main)}</span>${actions}</div>${subHtml}</div>`;
+}
+
 function svcRow(s, st, ctx) {
   const n = esc(s.name), title = s.title || s.name;
   const enabled = s.enabled !== false && s.state !== 'disabled';
@@ -3101,27 +4329,7 @@ function svcRow(s, st, ctx) {
   const t0 = parseTs(s.started_at);
   const c5 = proc && !isNaN(t0) ? `<span data-tip="起于 ${esc(fmtDateTime(s.started_at))}">${esc(fmtDur(srvNow() - t0))}</span>` : dash;
 
-  const vEntry = svcVersions[s.name];
-  const inst = vEntry && vEntry.installed ? vEntry.installed : null;
-  const localCmp = localComparisons[s.name];
-  const pathCmp = svcCompareMap[s.name];
-  const stagedDiff = vEntry && vEntry.staged ? vEntry.diff : null;
-  const rawDiff = localCmp ? localCmp.diff : (pathCmp ? pathCmp.diff : stagedDiff);
-  const prefix = localCmp ? '本地包：' : (pathCmp ? '路径对比：' : '待推：');
-  let badge = '';
-  if (rawDiff) {
-    const dm = diffUiMeta(rawDiff);
-    badge = `<button type="button" class="ver-badge ${dm.cssCls}" data-up="${n}" data-tip="${esc(dm.summary || dm.label)}">${esc(prefix + dm.label)}</button>`;
-  } else if (vEntry && vEntry.backup && vEntry.backup.exists) {
-    badge = `<button type="button" class="ver-badge" data-up="${n}" data-tip="有一份升级前的备份，可以回滚">可回滚</button>`;
-  }
-  const verMain = s.version || (inst && inst.version) || '—';
-  const subParts = [];
-  if (inst && inst.build_id) subParts.push(inst.build_id);
-  if (inst && inst.short_sha) subParts.push('#' + inst.short_sha);
-  if (inst && inst.bytes) subParts.push((inst.bytes / 1048576).toFixed(1) + ' MB');
-  const c6 = `<div class="ver"><div class="ver-line"><span class="ver-main">${esc(verMain)}</span>${badge}</div>`
-    + (subParts.length ? `<div class="ver-sub">${esc(subParts.join(' · '))}</div>` : '') + '</div>';
+  const c6 = renderServiceVersionCell(s, svcVersions[s.name], localComparisons[s.name], svcCompareMap[s.name], ctx, peerCompare);
 
   const canStop = canStopSingleService();
   const stopBlocked = hasProc(s) && !canStop;
@@ -3201,9 +4409,10 @@ function openSvcMenu(name, anchor) {
       : `<button type="button" class="pop-item" role="menuitem"${restartOff} data-pop-act="restart" data-svc="${n}">${icon('restart')}重启</button>`);
     if (hasProc(s)) items.push(`<button type="button" class="pop-item danger" role="menuitem"${stopOff} data-pop-act="stop" data-svc="${n}">${icon('square')}停止…</button>`);
   }
+  const downOff = (cs === 'error' || cs === 'token') ? ` aria-disabled="true" data-tip="${esc(busyTip)}"` : '';
   items.push('<div class="pop-sep"></div>');
   items.push(`<button type="button" class="pop-item" role="menuitem" data-pop-act="config" data-svc="${n}">${icon('gear')}设置…</button>`);
-  items.push(`<button type="button" class="pop-item" role="menuitem" data-pop-act="upgrade" data-svc="${n}">${icon('upload')}版本与升级…</button>`);
+  items.push(`<button type="button" class="pop-item" role="menuitem"${downOff} data-pop-act="upgrade" data-svc="${n}">${icon('upgrade')}版本与升级…</button>`);
   Pop.open(anchor, items.join(''), { align: 'end', role: 'menu' });
 }
 
@@ -3826,9 +5035,14 @@ async function runJob(kind, args, confirmReq) {
     return res;
   } catch (e) {
     if (base !== activeBase || ep !== switchEpoch) return null;
-    if (!(e && e.status === 401)) {
-      const svc = args && args.service ? ' ' + svcLabel(args.service).label : '';
-      toast(actErrText((JOB_NAME[kind] || kind) + svc, e), 'bad');
+    // 401 也要说（2026-11-18）：免令牌模式（--no-auth）只放行只读 GET，写操作一律被拒。
+    // 此前 401 被静默吞掉，用户点「重新初始化房间模型」看到的就是「点了没反应」。
+    const svc = args && args.service ? ' ' + svcLabel(args.service).label : '';
+    const what = (JOB_NAME[kind] || kind) + svc;
+    if (e && e.status === 401) {
+      toast(`${what}没做成：这个面板是免令牌模式，只开放查看；写操作要带令牌（run\\gui\\agent.token，页面地址里带 #token= 即可）`, 'bad');
+    } else {
+      toast(actErrText(what, e), 'bad');
     }
     return null;
   }
@@ -5339,23 +6553,74 @@ function fmtBytesMB(b) {
   return b + ' B';
 }
 
+const UP_TAB_TITLES = {
+  database: '数据库',
+  backend: '后端',
+  rs_server: 'rs-server',
+  frontend: '前端',
+  release: '整包与历史'
+};
+
+function hasSvcUpgradeDiff(k) {
+  const vEntry = svcVersions[k];
+  const curInst = vEntry && vEntry.installed;
+  const cand = (localComparisons[k] && localComparisons[k].artifact)
+    || (svcCompareMap[k] && svcCompareMap[k].artifact)
+    || (vEntry && vEntry.staged)
+    || (peerCompare && peerCompare.base !== null && !peerCompare.loading && !peerCompare.err && peerCompare.services[k] && peerCompare.services[k].installed);
+  if (!cand || !curInst) return false;
+  if (curInst.exists === false || cand.exists === false) return curInst.exists !== cand.exists;
+  if (curInst.sha256 && cand.sha256) return curInst.sha256.toLowerCase() !== cand.sha256.toLowerCase();
+  return curInst.version !== cand.version;
+}
+
+function setCmpFieldTone(id, tone) {
+  const el = byId(id);
+  if (!el) return;
+  el.className = 'v' + (tone ? ' ' + tone : '');
+}
+
+function fmtBytesWithDelta(bytes, baseBytes) {
+  const main = fmtBytesMB(bytes);
+  if (typeof bytes !== 'number' || typeof baseBytes !== 'number' || !baseBytes) return main;
+  const diff = bytes - baseBytes;
+  if (diff === 0) return main + '（大小一致）';
+  const sign = diff > 0 ? '+' : '-';
+  const abs = Math.abs(diff);
+  const deltaStr = abs >= 1048576 ? (abs / 1048576).toFixed(2) + ' MB' : abs >= 1024 ? (abs / 1024).toFixed(1) + ' KB' : abs + ' B';
+  return `${main}（${sign}${deltaStr}）`;
+}
+
 function syncUpgradeTabs() {
   document.querySelectorAll('#up-svc-tabs .seg-btn').forEach(b => {
-    const on = b.dataset.svc === upgradeModalSvc;
+    const k = b.dataset.svc;
+    const on = k === upgradeModalSvc;
     b.classList.toggle('active', on);
     b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    const baseTitle = UP_TAB_TITLES[k] || k;
+    if (k && k !== 'release' && typeof normalizeServiceVersionCell === 'function') {
+      const runSvc = lastStatus && Array.isArray(lastStatus.services) ? lastStatus.services.find(x => x.name === k) : null;
+      const vm = normalizeServiceVersionCell(runSvc, svcVersions[k]);
+      const diff = hasSvcUpgradeDiff(k);
+      const html = esc(baseTitle) + (diff ? '<span class="seg-dot" aria-hidden="true"></span>' : '');
+      if (b._h !== html) { b.innerHTML = html; b._h = html; }
+      setTip(b, vm.main && vm.main !== '—' ? `${baseTitle} · 当前版本 ${vm.main}${diff ? '（有对比差异）' : ''}` : baseTitle);
+    }
   });
 }
 
 function openUpgradeModal(svc) {
   upgradeModalSvc = svc || 'backend';
   byId('up-key-input').value = upgradeKeys[activeBase || ''] || '';
+  if (typeof renderServerSelect === 'function') renderServerSelect();
+  if (typeof renderCompareServerSelects === 'function') renderCompareServerSelects();
   showModal('svc-upgrade-modal');
   renderUpgradeModal();
   syncUpgradeTabs();
   loadUpgradeInventory();
   loadUpgradeHistory();
   loadServiceVersions(true);
+  if (typeof loadPeerServerVersions === 'function') loadPeerServerVersions(true);
 }
 
 async function closeUpgradeModal() {
@@ -5397,19 +6662,25 @@ function renderReleaseHistoryHtml(items) {
 function renderUpgradeModal() {
   const svc = upgradeModalSvc;
   syncUpgradeTabs();
+  if (typeof renderCompareServerSelects === 'function') renderCompareServerSelects();
+  const curHost = activeBase ? hostOf(activeBase) : location.host;
   const isRel = svc === 'release';
   const feBtn = byId('btn-pick-fedir');
   const pickBtn = byId('btn-pick-file');
   const relBtn = byId('btn-pick-reldir');
   setHidden('btn-pick-reldir', !isRel);
+  setHidden('up-peer-wrap', isRel);
   setHidden('btn-clear-stage', isRel);
   setHidden('up-server-path-row', isRel);
   setHidden('up-release-extra', !isRel);
 
+  for (const id of ['up-new-ver', 'up-new-build', 'up-new-bytes', 'up-new-sha']) setCmpFieldTone(id, '');
   if (isRel) {
     feBtn.classList.add('hidden');
     pickBtn.classList.add('hidden');
     if (relBtn) relBtn.classList.remove('hidden');
+    setText('up-cur-title', `当前服务器 (${curHost}) 托管整包`);
+    setText('up-new-title', '要推送的新整包');
     setText('up-source-title', '选择本机解开的整包发布目录（含 release.json）：按内容去重上传并支持代理自更新');
     const keySlot = activeBase || '';
     const inv = upgradeInventory[keySlot];
@@ -5440,13 +6711,13 @@ function renderUpgradeModal() {
     const banner = byId('up-diff-banner');
     if (inv && !inv.managed) {
       banner.className = 'cmp-diff-banner changed';
-      banner.textContent = '当前服务器根目录下没有 release.json：暂不支持整包会话升级，请切回单服务页签推送。';
+      setHtml('up-diff-banner', esc('当前服务器根目录下没有 release.json：暂不支持整包会话升级，请切回单服务页签推送。'));
     } else if (sel) {
       banner.className = 'cmp-diff-banner upgrade';
-      banner.textContent = `准备从 ${rel ? rel.version : '当前版本'} 升级到 ${sel.release.version}`;
+      setHtml('up-diff-banner', esc(`准备从 ${rel ? rel.version : '当前版本'} 升级到 ${sel.release.version}`));
     } else {
       banner.className = 'cmp-diff-banner';
-      banner.textContent = '整包升级与历史回滚（对齐桌面端 /v1/upgrade/* 事务状态机）';
+      setHtml('up-diff-banner', esc('整包升级与历史回滚（对齐桌面端 /v1/upgrade/* 事务状态机）'));
     }
 
     const histBox = byId('up-history-box');
@@ -5468,7 +6739,7 @@ function renderUpgradeModal() {
   pickBtn.classList.remove('hidden');
   byId('btn-up-stage-only').classList.remove('hidden');
   byId('btn-up-apply').textContent = '推送并立即升级…';
-  setText('up-source-title', '新版本从哪来：从本机选文件上传，或填服务器上的路径');
+  setText('up-source-title', '新版本从哪来：从本机选文件上传、填服务器路径，或选择另一台服务器对比版本');
   if (svc === 'frontend') {
     feBtn.classList.remove('hidden');
     pickBtn.textContent = '选择 frontend zip 包';
@@ -5477,15 +6748,23 @@ function renderUpgradeModal() {
     pickBtn.textContent = '选择新 ' + (SVC_DEFAULT_FILE[svc] || '文件');
   }
 
+  setText('up-cur-title', `当前服务器 (${curHost}) 线上版本`);
   const vEntry = svcVersions[svc];
   const inst = vEntry && vEntry.installed ? vEntry.installed : null;
-  byId('up-cur-ver').textContent = (inst && inst.version) || '--';
+  const curRunSvc = lastStatus && Array.isArray(lastStatus.services) ? lastStatus.services.find(x => x.name === svc) : null;
+  const curVm = typeof normalizeServiceVersionCell === 'function'
+    ? normalizeServiceVersionCell(curRunSvc, vEntry)
+    : { main: (inst && inst.version) || '--' };
+  const diskVer = (inst && inst.version) || '';
+  const runVer = (curRunSvc && curRunSvc.version) || '';
+  byId('up-cur-ver').textContent = (curVm.main && curVm.main !== '—')
+    ? (runVer && runVer !== curVm.main && runVer !== diskVer ? `${curVm.main}（${runVer}）` : curVm.main)
+    : (diskVer || runVer || '--');
   byId('up-cur-build').textContent = (inst && inst.build_id) || '--';
   byId('up-cur-path').textContent = (inst && inst.path) || '--';
   byId('up-cur-bytes').textContent = inst ? fmtBytesMB(inst.bytes) : '--';
-  byId('up-cur-time').textContent = (inst && inst.modified_at) || '--';
+  byId('up-cur-time').textContent = (inst && (inst.built_at || inst.modified_at)) || '--';
   byId('up-cur-sha').textContent = (inst && inst.sha256) || '--';
-  const curRunSvc = lastStatus && Array.isArray(lastStatus.services) ? lastStatus.services.find(x => x.name === svc) : null;
   byId('up-cur-tag').textContent = curRunSvc ? (curRunSvc.state === 'ok' ? '运行中 PID ' + (curRunSvc.pid || '--') : stateWord(curRunSvc.state)) : '已安装';
 
   const localCmp = localComparisons[svc];
@@ -5493,34 +6772,100 @@ function renderUpgradeModal() {
   const staged = vEntry && vEntry.staged ? vEntry.staged : null;
   const cand = localCmp ? localCmp.artifact : (pathCmp ? pathCmp.artifact : staged);
   const diff = localCmp ? localCmp.diff : (pathCmp ? pathCmp.diff : (staged && vEntry ? vEntry.diff : null));
+  const hasPeer = !cand && peerCompare && peerCompare.base !== null && !peerCompare.loading && !peerCompare.err;
+  const peerEntry = hasPeer && peerCompare.services ? peerCompare.services[svc] : null;
+  const peerInst = peerEntry && peerEntry.installed ? peerEntry.installed : null;
+  const peerRun = hasPeer && peerCompare.runServices ? peerCompare.runServices[svc] : null;
   const noteEl = byId('up-local-pick-note');
 
   if (localCmp) {
+    setText('up-new-title', '要推送的新版本');
     byId('up-new-tag').textContent = '待推送 (本地已选)';
     noteEl.textContent = `已选择本地文件: ${cand.path} (${fmtBytesMB(cand.bytes)})`;
   } else if (pathCmp) {
+    setText('up-new-title', '路径对比候选版本');
     byId('up-new-tag').textContent = '路径对比 (未暂存)';
     noteEl.textContent = `仅对比了服务器路径（尚未暂存）。若要升级该版本，请点击「从服务器路径暂存」或选择本地文件。`
       + (staged ? `（服务器暂存区另有一份已暂存版本：${staged.path || staged.version || '--'}）` : '');
   } else if (staged) {
+    setText('up-new-title', '服务器暂存待推版本');
     byId('up-new-tag').textContent = '已暂存到服务器';
     noteEl.textContent = '服务器已存在该服务的待升级暂存包，可直接点击升级或重新选择文件覆盖。';
+  } else if (peerInst) {
+    const isTarget = peerCompare.role === 'target';
+    setText('up-new-title', isTarget ? `待升级服务器 (${peerCompare.host}) 当前版本` : `对比服务器 (${peerCompare.host}) 版本`);
+    byId('up-new-tag').textContent = peerRun
+      ? (peerRun.state === 'ok' ? '对端运行中 PID ' + (peerRun.pid || '--') : stateWord(peerRun.state))
+      : (peerInst.exists === false ? '对端未安装' : '对端已安装');
+    noteEl.textContent = isTarget
+      ? `上方已展示待升级服务器 ${peerCompare.host} 的线上版本详情。若要升级该服务器，可点击上方横幅按钮切换过去推送文件。`
+      : `上方已展示参考服务器 ${peerCompare.host} 的版本详情；要在当前服务器 (${curHost}) 执行升级，请选择本地新文件或输入服务器路径。`;
   } else {
+    setText('up-new-title', '要推送的新版本');
     byId('up-new-tag').textContent = '未选择';
-    noteEl.textContent = '尚未选择新版本，请先选择本地文件 / 前端 www 目录，或在下方输入服务端路径进行对比。';
+    noteEl.textContent = (peerCompare && peerCompare.err)
+      ? `对比服务器 ${peerCompare.host} 读取失败（${peerCompare.err}）；可直接选择本地文件或输入服务器路径对比。`
+      : '尚未选择新版本：可选择本地文件 / 前端目录、输入服务端路径，或通过右侧下拉框选择要对比的服务器。';
   }
 
-  byId('up-new-ver').textContent = (cand && cand.version) || '--';
-  byId('up-new-build').textContent = (cand && cand.build_id) || '--';
-  byId('up-new-path').textContent = (cand && cand.path) || '--';
-  byId('up-new-bytes').textContent = cand ? fmtBytesMB(cand.bytes) : '--';
-  byId('up-new-time').textContent = (cand && cand.modified_at) || '--';
-  byId('up-new-sha').textContent = (cand && cand.sha256) || '--';
+  const showArt = cand || peerInst;
+  const showVm = (showArt && typeof normalizeServiceVersionCell === 'function')
+    ? normalizeServiceVersionCell(cand ? null : peerRun, { installed: showArt })
+    : null;
+  const peerRawVer = (peerRun && peerRun.version) || (peerInst && peerInst.version) || '';
+  const candDispVer = cand
+    ? ((showVm && showVm.main && showVm.main !== '—') ? showVm.main : (cand.version || '--'))
+    : (showVm ? (showVm.main !== '—' && peerRawVer && peerRawVer !== showVm.main && peerRawVer !== (peerInst && peerInst.version) ? `${showVm.main}（${peerRawVer}）` : showVm.main) : '--');
+  byId('up-new-ver').textContent = candDispVer;
+  byId('up-new-build').textContent = (showArt && showArt.build_id) || '--';
+  byId('up-new-path').textContent = showArt ? ((peerInst && !cand ? `${peerCompare.host}: ` : '') + (showArt.path || '--')) : '--';
+  byId('up-new-bytes').textContent = showArt && showArt.exists !== false
+    ? fmtBytesWithDelta(showArt.bytes, inst && inst.exists !== false ? inst.bytes : null)
+    : (peerInst && peerInst.exists === false ? '未安装' : '--');
+  byId('up-new-time').textContent = (showArt && (showArt.built_at || showArt.modified_at)) || '--';
+  const sameSha = !!(showArt && inst && showArt.sha256 && inst.sha256 && showArt.sha256.toLowerCase() === inst.sha256.toLowerCase());
+  byId('up-new-sha').textContent = showArt && showArt.sha256 ? (showArt.sha256 + (sameSha ? '（✓ 与当前一致）' : '')) : '--';
+
+  if (showArt && inst && inst.exists !== false && showArt.exists !== false) {
+    const verSame = showVm && curVm && showVm.main === curVm.main;
+    setCmpFieldTone('up-new-ver', verSame ? (sameSha ? 'is-same' : '') : 'is-diff');
+    const bSame = (showArt.build_id || '') === (inst.build_id || '');
+    if (showArt.build_id || inst.build_id) setCmpFieldTone('up-new-build', bSame ? '' : 'is-diff');
+    if (typeof showArt.bytes === 'number' && typeof inst.bytes === 'number' && showArt.bytes !== inst.bytes) {
+      setCmpFieldTone('up-new-bytes', 'is-diff');
+    }
+    if (showArt.sha256 && inst.sha256) {
+      setCmpFieldTone('up-new-sha', sameSha ? 'is-same' : 'is-warn');
+    }
+  }
 
   const banner = byId('up-diff-banner');
-  const dm = diffUiMeta(diff);
-  banner.className = ('cmp-diff-banner ' + dm.cssCls).trim();
-  banner.textContent = diff ? `${dm.label} — ${dm.summary}` : '请选择待升级文件或输入服务器本地路径进行版本对比';
+  if (cand && diff) {
+    const srcLabel = localCmp ? '本地包' : (pathCmp ? '路径对比' : '待推暂存');
+    const cmpMeta = typeof describeCandidateComparison === 'function'
+      ? describeCandidateComparison(svc, curVm, inst, cand, null, diff, { badgePrefix: srcLabel, detailPrefix: srcLabel })
+      : null;
+    const dm = diffUiMeta(diff);
+    banner.className = ('cmp-diff-banner ' + (cmpMeta ? cmpMeta.cssCls : dm.cssCls)).trim();
+    setHtml('up-diff-banner', esc(cmpMeta ? `${cmpMeta.transitionText} — ${diff.summary || dm.label}` : `${dm.label} — ${dm.summary}`));
+  } else if (peerInst && typeof describeCandidateComparison === 'function') {
+    const isTarget = peerCompare.role === 'target';
+    const roleShort = isTarget ? '待升级服' : '对比参考服';
+    const cmpMeta = describeCandidateComparison(svc, curVm, inst, peerInst, peerRun, null, {
+      badgePrefix: roleShort,
+      detailPrefix: `${roleShort} ${peerCompare.host}`,
+      reverseDirection: isTarget,
+      isPeer: true
+    });
+    banner.className = ('cmp-diff-banner ' + cmpMeta.cssCls).trim();
+    const switchBtn = isTarget
+      ? `<button type="button" class="btn-sm primary" onclick="switchToPeerServerUpgrade()">切到 ${esc(peerCompare.host)} 执行升级 →</button>`
+      : '';
+    setHtml('up-diff-banner', `<span><strong>${esc(cmpMeta.transitionText)}</strong> — ${esc(cmpMeta.summary)}</span>${switchBtn}`);
+  } else {
+    banner.className = 'cmp-diff-banner';
+    setHtml('up-diff-banner', esc(`当前目标服务器：${curHost} — 请选择待升级文件、服务端路径或右上角对比服务器确认版本差异`));
+  }
 
   const hasBackup = !!(vEntry && vEntry.backup && vEntry.backup.exists);
   const rbBtn = byId('btn-up-rollback');
@@ -5727,6 +7072,174 @@ async function onPickReleaseDir(fileList) {
   }
 }
 
+function resolveEffectivePeerServer(activeBaseVal, prefVal, savedList, locOrigin) {
+  const act = activeBaseVal || '';
+  const pref = prefVal || '';
+  const origin = locOrigin || (typeof location !== 'undefined' ? location.origin : '');
+  const saved = Array.isArray(savedList)
+    ? savedList.map(x => (typeof x === 'string' ? x : (x && x.base) || '')).filter(b => b && b !== origin)
+    : [];
+  if (pref === '__none__') return null;
+  if (act) {
+    if (!pref || pref === '__local__' || pref === origin) {
+      return { base: '', selectVal: '__local__', role: 'ref', host: hostOf(origin) };
+    }
+    if (pref !== act && saved.includes(pref)) {
+      return { base: pref, selectVal: pref, role: 'peer', host: hostOf(pref) };
+    }
+    return { base: '', selectVal: '__local__', role: 'ref', host: hostOf(origin) };
+  }
+  if (pref && pref !== '__local__' && saved.includes(pref)) {
+    return { base: pref, selectVal: pref, role: 'target', host: hostOf(pref) };
+  }
+  if (!pref && saved.length === 1) {
+    return { base: saved[0], selectVal: saved[0], role: 'target', host: hostOf(saved[0]) };
+  }
+  return null;
+}
+
+function renderCompareServerSelects() {
+  const saved = loadSavedServers().map(x => x.base).filter(b => b && b !== location.origin);
+  const eff = resolveEffectivePeerServer(activeBase, cmpServerPref, saved, location.origin);
+  let html = '';
+  if (activeBase) {
+    html += `<option value="__local__">对比本机 (${esc(location.host)})</option>`;
+    for (const b of saved) {
+      if (b !== activeBase) html += `<option value="${esc(b)}">对比服务器 ${esc(hostOf(b))}</option>`;
+    }
+    html += '<option value="__none__">不对比其他服务器</option>';
+    html += '<option value="__add__">+ 添加待升级/对比服务器…</option>';
+  } else {
+    html += `<option value="__none__">${saved.length ? '不对比其他服务器' : '对比服务器：未选'}</option>`;
+    for (const b of saved) {
+      html += `<option value="${esc(b)}">对比待升级服 ${esc(hostOf(b))}</option>`;
+    }
+    html += '<option value="__add__">+ 添加待升级服务器…</option>';
+  }
+  const curVal = eff ? eff.selectVal : '__none__';
+  const tipText = eff
+    ? (eff.role === 'target' ? `正在对比待升级服务器 ${eff.host} 的四个服务版本` : `正在与参考服务器 ${eff.host} 对比四个服务版本`)
+    : '选择或添加一台服务器，实时对比双方四个服务的版本号与哈希';
+  for (const id of ['cmp-server-select', 'up-peer-select']) {
+    const sel = byId(id);
+    if (!sel) continue;
+    if (sel._h !== html) { sel.innerHTML = html; sel._h = html; }
+    sel.value = curVal;
+    setTip(sel.parentElement, tipText);
+  }
+}
+
+function onCompareServerChange(val) {
+  if (val === '__add__') {
+    renderCompareServerSelects();
+    promptAddCompareServer();
+    return;
+  }
+  cmpServerPref = val || '__none__';
+  localStorage.setItem(CMP_SERVER_KEY, cmpServerPref);
+  renderCompareServerSelects();
+  loadPeerServerVersions(false);
+}
+
+function updatePeerCompareSummary() {
+  if (Object.keys(localComparisons).length > 0) return;
+  const sumEl = byId('pkg-cmp-summary');
+  if (!sumEl) return;
+  if (peerCompare.loading) {
+    sumEl.textContent = `正在读取对比服务器 ${peerCompare.host} 的版本号…`;
+    return;
+  }
+  if (peerCompare.err) {
+    sumEl.textContent = `对比服务器 ${peerCompare.host} 版本未读到：${peerCompare.err}`;
+    return;
+  }
+  if (peerCompare.base === null) {
+    if (/对比.*服务器|已对比/.test(sumEl.textContent || '')) sumEl.textContent = '';
+    return;
+  }
+  let compared = 0, diffCount = 0;
+  for (const svc of ['database', 'backend', 'rs_server', 'frontend']) {
+    const cur = svcVersions[svc] && svcVersions[svc].installed;
+    const peer = peerCompare.services[svc] && peerCompare.services[svc].installed;
+    if (!cur && !peer) continue;
+    compared++;
+    const sameSha = cur && peer && cur.exists !== false && peer.exists !== false
+      && cur.sha256 && peer.sha256 && cur.sha256.toLowerCase() === peer.sha256.toLowerCase();
+    if (!sameSha) diffCount++;
+  }
+  if (!compared) {
+    sumEl.textContent = '';
+    return;
+  }
+  const roleWord = peerCompare.role === 'target' ? '待升级服' : '参考服';
+  sumEl.textContent = diffCount
+    ? `已对比${roleWord} ${peerCompare.host}：${diffCount} 个服务有版本差异`
+    : `已对比${roleWord} ${peerCompare.host}：${compared} 个服务版本与哈希一致`;
+}
+
+async function loadPeerServerVersions(silent = true) {
+  renderCompareServerSelects();
+  const saved = loadSavedServers();
+  const target = resolveEffectivePeerServer(activeBase, cmpServerPref, saved, location.origin);
+  if (!target) {
+    peerCompare = { base: null, host: '', role: '', loading: false, err: '', services: {}, runServices: {} };
+    updatePeerCompareSummary();
+    if (lastStatus) renderStatus(lastStatus);
+    if (!byId('svc-upgrade-modal').classList.contains('hidden')) renderUpgradeModal();
+    return;
+  }
+  const ep = switchEpoch;
+  peerCompare = { base: target.base, host: target.host, role: target.role, loading: true, err: '', services: {}, runServices: {} };
+  updatePeerCompareSummary();
+  try {
+    const [verRes, stRes] = await Promise.all([
+      api('/v1/services/versions', { silentAuth: true }, target.base),
+      api('/v1/status?summary=1', { silentAuth: true }, target.base).catch(() => null)
+    ]);
+    const nowEff = resolveEffectivePeerServer(activeBase, cmpServerPref, loadSavedServers(), location.origin);
+    if (ep !== switchEpoch || !nowEff || nowEff.base !== target.base) return;
+    const svcMap = {};
+    if (verRes && Array.isArray(verRes.services)) {
+      for (const s of verRes.services) svcMap[s.service] = s;
+    }
+    const runMap = {};
+    if (stRes && Array.isArray(stRes.services)) {
+      for (const s of stRes.services) runMap[s.name] = s;
+    }
+    peerCompare = { base: target.base, host: target.host, role: target.role, loading: false, err: '', services: svcMap, runServices: runMap };
+    updatePeerCompareSummary();
+    if (lastStatus) renderStatus(lastStatus);
+    if (!byId('svc-upgrade-modal').classList.contains('hidden')) renderUpgradeModal();
+  } catch (e) {
+    const nowEff = resolveEffectivePeerServer(activeBase, cmpServerPref, loadSavedServers(), location.origin);
+    if (ep !== switchEpoch || !nowEff || nowEff.base !== target.base) return;
+    const msg = e && e.status === 401 ? '需要该服务器访问令牌（点左侧站点编辑填入）' : (e && e.message ? e.message : String(e));
+    peerCompare = { base: target.base, host: target.host, role: target.role, loading: false, err: msg, services: {}, runServices: {} };
+    updatePeerCompareSummary();
+    if (!silent) toast(`读取对比服务器 ${target.host} 版本失败：${msg}`, 'warn');
+    if (lastStatus) renderStatus(lastStatus);
+    if (!byId('svc-upgrade-modal').classList.contains('hidden')) renderUpgradeModal();
+  }
+}
+
+function refreshVersionsAndPeer() {
+  loadServiceVersions(false);
+  loadPeerServerVersions(false);
+}
+
+function switchToPeerServerUpgrade() {
+  if (!peerCompare || !peerCompare.base) return;
+  const targetBase = peerCompare.base;
+  const keepSvc = upgradeModalSvc;
+  cmpServerPref = '__local__';
+  localStorage.setItem(CMP_SERVER_KEY, '__local__');
+  switchTargetServer(targetBase);
+  upgradeModalSvc = keepSvc;
+  renderUpgradeModal();
+  syncUpgradeTabs();
+  toast(`已切换到待升级服务器 ${hostOf(targetBase)}（自动对比本机版本）`, 'info');
+}
+
 async function loadServiceVersions(silent = true) {
   const base = activeBase, ep = switchEpoch;
   try {
@@ -5736,9 +7249,11 @@ async function loadServiceVersions(silent = true) {
       const next = {};
       for (const s of res.services) next[s.service] = s;
       svcVersions = next;
+      updatePeerCompareSummary();
       if (lastStatus) renderStatus(lastStatus);
       if (!byId('svc-upgrade-modal').classList.contains('hidden')) {
         renderUpgradeModal();
+        syncUpgradeTabs();
       }
     }
   } catch (e) {
@@ -6483,11 +7998,14 @@ function startLoops() {
   }
   loadAgentInfo();
   loadServiceVersions(true);
+  loadPeerServerVersions(true);
 }
 
 // 列表与浮层里的按钮统一用事件委托：消除内联字符串拼接与重画丢监听
 function bindUi() {
   byId('fleet-rows').addEventListener('click', e => {
+    const share = e.target.closest('[data-share]');
+    if (share) { openShareSitesModal(share.dataset.share); return; }
     const edit = e.target.closest('[data-edit]');
     if (edit) { openEditServerModal(edit.dataset.edit); return; }
     const del = e.target.closest('[data-del]');
@@ -6496,9 +8014,37 @@ function bindUi() {
     if (main && (main.dataset.base || '') !== (activeBase || '')) switchTargetServer(main.dataset.base || '');
   });
 
+  byId('share-site-list').addEventListener('change', e => {
+    const cb = e.target.closest('[data-share-key]');
+    if (!cb) return;
+    if (cb.checked) shareModalSelected.add(cb.dataset.shareKey);
+    else shareModalSelected.delete(cb.dataset.shareKey);
+    refreshShareOutput();
+  });
+
+  byId('share-lan-chips').addEventListener('click', e => {
+    const chip = e.target.closest('[data-lan-host]');
+    if (!chip) return;
+    byId('share-self-host').value = chip.dataset.lanHost;
+    refreshShareOutput();
+  });
+
+  byId('site-import-preview').addEventListener('change', e => {
+    const cb = e.target.closest('[data-imp-idx]');
+    if (!cb) return;
+    const idx = Number(cb.dataset.impIdx);
+    if (cb.checked) importSelectedIdx.add(idx);
+    else importSelectedIdx.delete(idx);
+    syncImportConfirmButton();
+  });
+
   byId('services-tbody').addEventListener('click', e => {
     const up = e.target.closest('[data-up]');
-    if (up) { openUpgradeModal(up.dataset.up); return; }
+    if (up) {
+      if (up.getAttribute('aria-disabled') === 'true') return;
+      openUpgradeModal(up.dataset.up);
+      return;
+    }
     const act = e.target.closest('[data-act]');
     if (act) {
       const svc = act.dataset.svc, what = act.dataset.act;
@@ -6579,6 +8125,15 @@ function bindUi() {
       if (!needsToken) refreshNow();
     }
   });
+  window.addEventListener('hashchange', () => {
+    const newTok = consumeUrlHashToken();
+    if (newTok && !activeBase) {
+      token = newTok;
+      needsToken = false;
+      refreshNow();
+    }
+    checkPendingHashImport();
+  });
 }
 
 applySidebarState(localStorage.getItem(SIDEBAR_KEY) === '1');
@@ -6590,6 +8145,7 @@ renderAll();
 renderLogs(false);
 probeAllSites();
 startLoops();
+checkPendingHashImport();
 </script>
 </body>
 </html>
