@@ -106,13 +106,16 @@
 - [x] T107 源码钉（放新文件的测试段）：`spatial_room_counts.rs` 生产段含 `TUBE_UNIT_NOUNS` 与 `is_negative_noun`、
       不含字面量 `"BRAN"`；不含 `FROM room_relate WHERE in IN`；含 `owed_dbnums_in_scope`。依赖：T104。
 - [x] T108 `test --lib spatial_room`（新老都过）与一次后端全量 `test --lib`；数字进证据 §2。依赖：T101 – T107。
-- [ ] T109 隔离环境实测。先存一份换之前不带参数的 `GET /api/v1/spatial/rooms` 响应；编发布版后端（参数照 T007 查到的），
+- [x] T109 隔离环境实测。先存一份换之前不带参数的 `GET /api/v1/spatial/rooms` 响应；编发布版后端（参数照 T007 查到的），
       旧可执行文件另存，把新的换进环境 (b)，只重启 18222。写 `output\spec038\accept-counts.ps1`（由 `caliber-check.ps1` 改）：
       带 `member_counts=1` 读清单，对有树的 205 间逐间比房间树的 `count`，核对没有面板的 10 间为 0、合计、`excluded`；
       不带参数的响应与换之前逐字节比；带参数连读 5 次记用时。结果进证据 §2。依赖：T108。
+      实际：11 项验收全过（三轮，结果逐字相同）；数一遍 3.8 – 5.8 秒，超过 3 秒，已报用户；试过把语句拆小并发，没有用，已撤回，
+      源码与隔离环境都保持顺序执行（plan.md D12，证据 §2.5 – §2.7）；另量了计数期间状态刷新要读的四个后端接口，最慢一次 0.18 秒。
 
 **阶段门 G1**：后端新老测试全过；205 间 0 处不等、没有面板的 10 间为 0、合计 61,952、`excluded.tube_units` 合计 1,520；
 不带参数的响应换前换后逐字节相同；用时进证据，**超过 3 秒先报用户**。导补丁 `p1.patch`。
+（2026-11-19 通过；`p1.patch` 已导出。留一项等用户决定：要不要另立一项，给后端另开数据库连接并行数。）
 
 ## P2：协议与面板服务
 
@@ -156,7 +159,7 @@
 > - T209：新小节编号是 6.11（接在末尾，不改已有编号）；另补了文首变更记录、§8 一句、§9 出入表第 26 行。
 > - **留给 T307 的尾巴**：桌面窗口版现在多 11 条「常量没有用到」的警告（面板自己的 `room_list.rs` 里的取值常量，要等 T303 / T304
 >   才有人用）；T307 要核对它回到只有既有的 1 条。
-> - T109（P1 的隔离环境验收）还没做：发布版后端在等机器空档（证据 §2.5），G1 因此还没过；P2 不依赖它，先做。
+> - T109（P1 的隔离环境验收）当时还没做（发布版后端在等机器空档），P2 不依赖它，先做了；T109 与 G1 已在 P3 期间补完（证据 §2.5 – §2.7）。
 
 ## P3：各数据来源
 
@@ -167,20 +170,24 @@
 - [x] T302 状态里的代号贯通：`src/model.rs` 的后端健康信息加 `room_generation`；`src/json.rs` 的 `RoomSnap::apply` 把
       `generation` 写进去（`from_health` 已经在读）；`src/agent_adapter.rs` 带进协议；`src/data/remote.rs` 反方向带上。
       单测：健康信息里有 / 没有代号两种。这几份文件都带在飞改动，先看 diff。
-- [ ] T303 新文件 `deploy-dash/src/room_list.rs`：纯函数「后端应答 → 读取结果」加单测，逐条覆盖 plan.md 设计 §5
+- [x] T303 新文件 `deploy-dash/src/room_list.rs`：纯函数「后端应答 → 读取结果」加单测，逐条覆盖 plan.md 设计 §5
       第一行的映射：404；200 且 `status` 六种取值；有 / 没有 `member_counts` 键；`member_counts.status` 三种；
       `member_count` 为数 / `null` / 缺；`owed_dbnums` 为数组 / `null` / 缺；`dbnum`、`name` 为 `null`；其它 HTTP 状态；
       应答不是 JSON；连不上。
-- [ ] T304 `src/data/stack.rs` 接线：`Command::ListRooms` → 房间取数线程（新的通道加忙标记，搭法照 `trigger_dbnums` /
+- [x] T304 `src/data/stack.rs` 接线：`Command::ListRooms` → 房间取数线程（新的通道加忙标记，搭法照 `trigger_dbnums` /
       `dbnums_loop`，线程体放 `room_list.rs`）；`backend_ok` 为假直接答 `backend_down`，不发请求；否则
       `http::get` 读 `/api/v1/spatial/rooms?member_counts=1`（20 秒超时）后交给 T303；**每个命令必出一个 `UiEvent::Rooms`**
       （忙的时候来的命令并到在飞的那一次）。依赖：T301、T303。
-- [ ] T305 两处模拟（`deploy-agent/src/mock.rs`、`deploy-dash/src/data/mock.rs`，各带五百多行在飞改动）：模拟清单两处各放一份、
+- [x] T305 两处模拟（`deploy-agent/src/mock.rs`、`deploy-dash/src/data/mock.rs`，各带五百多行在飞改动）：模拟清单两处各放一份、
       内容逐字相同（T006 结论：`deploy-dash` 不带 `remote` 特性时没有 `deploy-agent` 与协议包这两个依赖，反方向会成环，
       无法共用），并加一条默认特性下跑的对齐测试（两边造出的清单逐行相等，缺省行数与 5000 行各比一次）——固定十几行，含不同库同房间号、名称为空、所在库未知、0 构件、构件数未知；
       `DEPLOY_DASH_MOCK_ROOMS=<n>` 时造 n 行（房间号、库号、数字都由下标算出，可重现）；按模拟当时的房间状态作答
       （忙 → `initializing`，未通过 → `blocked`，后端停止 → `backend_down`，0 间房 → `ok` 且空清单）；T005 发现缺的状态
       在这里补入口。状态里的 `room_generation` 模拟也给，模拟的重新初始化跑完后换一个值。依赖：T301。
+      实际：两份放在新文件 `deploy-agent/src/mock_rooms.rs` 与 `deploy-dash/src/data/mock_rooms.rs`（标记行之间 345 行逐字相同，
+      一条测试逐行比两份源码，另一条比两边造出的清单），两个 `mock.rs` 只接线；固定清单 12 间房 / 40 块面板，与模拟的房间卡片
+      对得上；多了 `counts=`、`owed=`、`fail-every=` 三个开关，重算边期间照真实后端给清单（plan.md D13）；T005 没有发现缺的状态，
+      不用补入口。
 - [x] T306 其余来源：`src/data/remote.rs`、`src/watch.rs`、`src/app.rs` 的 `NullDriver` 对 `ListRooms` 回 `not_provided`
       加一句原因；`app.rs` 两处事件 `match` 对 `Rooms` 不处理。依赖：T301。
 - [ ] T307 三个包 `test`、`check -p deploy-dash --features gui`；数字进证据 §4。依赖：T301 – T306。
