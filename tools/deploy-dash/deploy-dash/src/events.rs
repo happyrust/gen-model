@@ -1,6 +1,100 @@
 //! 后台到界面的事件（DASHBOARD-DESIGN 14.3）。从 deploy-ui 的 events.rs 扩展而来：
 //! 原来只有一种「日志行」，现在加上快照、指标、后端任务、任务进度等。
-use gpui_kit::SharedString;
+#[cfg(feature = "gui")]
+pub use gpui_kit::SharedString;
+
+#[cfg(not(feature = "gui"))]
+mod shared_str {
+    use std::borrow::{Borrow, Cow};
+    use std::fmt;
+    use std::ops::Deref;
+    use std::sync::Arc;
+
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct SharedString(Arc<str>);
+
+    impl SharedString {
+        pub fn as_str(&self) -> &str {
+            &self.0
+        }
+    }
+
+    impl Default for SharedString {
+        fn default() -> Self {
+            Self(Arc::from(""))
+        }
+    }
+
+    impl Deref for SharedString {
+        type Target = str;
+        fn deref(&self) -> &str {
+            &self.0
+        }
+    }
+
+    impl AsRef<str> for SharedString {
+        fn as_ref(&self) -> &str {
+            &self.0
+        }
+    }
+
+    impl Borrow<str> for SharedString {
+        fn borrow(&self) -> &str {
+            &self.0
+        }
+    }
+
+    impl fmt::Display for SharedString {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+
+    impl From<&str> for SharedString {
+        fn from(s: &str) -> Self {
+            Self(Arc::from(s))
+        }
+    }
+
+    impl From<String> for SharedString {
+        fn from(s: String) -> Self {
+            Self(Arc::from(s))
+        }
+    }
+
+    impl From<&String> for SharedString {
+        fn from(s: &String) -> Self {
+            Self(Arc::from(s.as_str()))
+        }
+    }
+
+    impl From<Cow<'_, str>> for SharedString {
+        fn from(s: Cow<'_, str>) -> Self {
+            Self(Arc::from(s.as_ref()))
+        }
+    }
+
+    impl PartialEq<&str> for SharedString {
+        fn eq(&self, other: &&str) -> bool {
+            &*self.0 == *other
+        }
+    }
+
+    impl PartialEq<str> for SharedString {
+        fn eq(&self, other: &str) -> bool {
+            &*self.0 == other
+        }
+    }
+
+    impl PartialEq<String> for SharedString {
+        fn eq(&self, other: &String) -> bool {
+            &*self.0 == other.as_str()
+        }
+    }
+}
+
+#[cfg(not(feature = "gui"))]
+pub use shared_str::SharedString;
 
 use crate::model::{
     BackendJobs, DbnumRow, DoctorReport, HistorySeed, JobKind, MetricSample, StackSnapshot, Svc,

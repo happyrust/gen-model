@@ -18,9 +18,10 @@
 //! deploy-dash.exe --self-test [--agent --root <根>]       快速健康校验并退出（供自更新试跑）
 //! deploy-dash.exe --version
 #![windows_subsystem = "windows"]
+#![cfg_attr(not(feature = "gui"), allow(dead_code, unused_imports))]
 
 #[cfg(feature = "remote")] mod agent_adapter;
-mod app;
+#[cfg(feature = "gui")] mod app;
 mod backend;
 mod client_store;
 mod data;
@@ -30,7 +31,7 @@ mod http;
 mod json;
 mod model;
 mod plant_ui_open;
-mod selftest;
+#[cfg(feature = "gui")] mod selftest;
 mod state;
 mod ui;
 mod ui_layer;
@@ -42,12 +43,15 @@ use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(feature = "gui")]
 use gpui_kit::component::TitleBar;
+#[cfg(feature = "gui")]
 use gpui_kit::*;
 use tracing_subscriber::Layer as _;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt as _;
 
+#[cfg(feature = "gui")]
 use crate::app::{AppAgentHandle, AppOptions, DashApp, WINDOW_TITLE, WINDOW_TITLE_REAL};
 use crate::data::mock::{MockDriver, MockOptions};
 use crate::data::stack::{StackCliDriver, StackOptions};
@@ -273,6 +277,7 @@ fn gui_mutex_name(stack_root: Option<&Path>) -> String {
 }
 
 /// 真实模式（R5）：缺省经本机代理（没在跑就隐藏拉起，关面板时它留着）；`--direct` 时照旧直接管 stack（计划待定 1 的逃生口）。
+#[cfg(feature = "gui")]
 #[cfg_attr(not(feature = "remote"), allow(unused_variables))]
 fn local_driver(root: &Path, args: &Args, work_dir: &Path, tx: &async_channel::Sender<events::UiEvent>) -> (Box<dyn StackDriver>, Option<AppAgentHandle>) {
     #[cfg(feature = "remote")]
@@ -503,7 +508,9 @@ fn agent_main(args: &Args, exe_dir: &Path) -> i32 {
         None => {}
     }
 
-    cleanup_old_exe();
+    if args.takeover.is_none() && !deploy_agent::handover_pending(&root) {
+        cleanup_old_exe();
+    }
 
     let driver: Box<dyn StackDriver> = if args.mock {
         let start = match args.scenario.as_deref() {
@@ -613,7 +620,10 @@ fn main() {
     }
 
     if args.version {
-        println!("deploy-dash {}（gpui-kit main b003decb / gpui-pre 0.3.12）", env!("CARGO_PKG_VERSION"));
+        #[cfg(feature = "gui")]
+        println!("deploy-dash {}（gui=on，gpui-kit main b003decb / gpui-pre 0.3.12）", env!("CARGO_PKG_VERSION"));
+        #[cfg(not(feature = "gui"))]
+        println!("deploy-dash {}（gui=off，默认不编译 gpui-kit）", env!("CARGO_PKG_VERSION"));
         println!("程序目录：{}", exe_dir.display());
         println!("日志目录：{}", log_dir.display());
         println!("控制台：{console}");
@@ -657,6 +667,16 @@ fn main() {
         return;
     }
 
+    #[cfg(not(feature = "gui"))]
+    {
+        winsys::attach_parent_console();
+        let msg = "当前 deploy-dash 构建未启用桌面 GUI 特性（默认关闭 gpui-kit 编译）。\n请使用 Web 控制面板（运行 stack-dashboard.cmd 或 deploy-dash-agent.exe），或添加 `--features gui` 重新编译桌面界面。";
+        eprintln!("{msg}");
+        std::process::exit(1);
+    }
+
+    #[cfg(feature = "gui")]
+    {
     let stack_root = if args.mock { None } else { args.stack_root.clone().or_else(|| resolve_stack_root(&exe_dir, !args.selftest)) };
     let real = stack_root.is_some();
     let title = if real { WINDOW_TITLE_REAL } else { WINDOW_TITLE };
@@ -794,6 +814,7 @@ fn main() {
     let code = selftest_exit.load(Ordering::Relaxed);
     if code != 0 {
         std::process::exit(code);
+    }
     }
 }
 

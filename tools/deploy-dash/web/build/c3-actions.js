@@ -316,7 +316,7 @@ async function runJob(kind, args, confirmReq) {
 async function confirmRebuildRooms() {
   const ok = await askConfirm({
     title: '重新初始化房间模型？',
-    body: '会重新读取房间数据、预热网格，并重算房间关系。进行期间不能生成模型，做完才能继续。',
+    body: '会删掉全部库的房间数据（含已经生成过模型的库），再重新读取房间数据、预热网格、逐库重算房间关系。进行期间不能生成模型，做完才能继续。',
     okLabel: '重新初始化',
     danger: true
   });
@@ -359,22 +359,30 @@ async function toggleQueue() {
 }
 function openFrontend() {
   const st = lastStatus;
-  let url = safeUrl(st && st.urls && st.urls.frontend);
-  if (!url) {
-    const fe = ((st && st.services) || []).find(s => s.name === 'frontend');
-    let host = location.hostname;
-    let proto = location.protocol;
-    if (activeBase) {
-      try {
-        const u = new URL(activeBase);
-        host = u.hostname;
-        proto = u.protocol;
-      } catch (_) {}
-    }
-    url = safeUrl(`${proto}//${host}:${(fe && fe.port) || 3100}/`);
-  }
+  const fe = ((st && st.services) || []).find(s => s.name === 'frontend');
+  const url = serviceWebUrl(fe || { name: 'frontend', port: 3100 }, st);
   if (!url) {
     toast('前端链接无效或不安全', 'bad');
+    return;
+  }
+  window.open(url, '_blank', 'noopener,noreferrer');
+}
+function openServiceWeb(svc, switchLog = false) {
+  const st = lastStatus;
+  const s = ((st && st.services) || []).find(x => x.name === svc);
+  if (switchLog) setLogSource(svc);
+  if (!s || s.enabled === false || s.state === 'disabled') {
+    toast(`${(s && s.title) || svc} 未启用`, 'info');
+    return;
+  }
+  if (s.state !== 'ok') {
+    const why = svc === 'rs_server' ? rsServerDownReason(s) : `${s.title || svc} 还没起好`;
+    toast(`${why}，起好后才能打开`, 'warn');
+    return;
+  }
+  const url = serviceWebUrl(s, st);
+  if (!url) {
+    toast('页面地址无效或不安全', 'bad');
     return;
   }
   window.open(url, '_blank', 'noopener,noreferrer');

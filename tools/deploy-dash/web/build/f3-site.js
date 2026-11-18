@@ -166,10 +166,10 @@ async function createAndStartSite() {
     frontend: Number(byId('site-port-fe').value),
     loopback_only: byId('site-loopback').value === 'true',
     database_host: dbHost,
+    database_user: dbUser,
     stack_name: byId('site-stack-name').value.trim() || null,
     reset_work: byId('site-reset-work').checked
   };
-  if (dbUser) svcs.database_user = dbUser;
   if (dbPass) svcs.database_password = dbPass;
   const vErr = validateProjectAndPorts(proj, svcs, true, base === activeBase ? lastConfigGuard : null);
   if (vErr) {
@@ -183,7 +183,7 @@ async function createAndStartSite() {
   try {
     const st = await api('/v1/status', { silentAuth: true }, base, tok);
     if (ep !== switchEpoch) return;
-    const anyUp = (st.services || []).some(s => s.pid > 0 || s.state === 'ok');
+    const anyUp = (st.services || []).some(isLocalServiceRunning);
     if (anyUp || svcs.reset_work) {
       const warnParts = [];
       if (anyUp) warnParts.push('会先停止目标服务器上正在运行的服务');
@@ -210,7 +210,15 @@ async function createAndStartSite() {
       if (ep !== switchEpoch) return;
     }
     msg.className = 'form-msg';
-    msg.textContent = '2/4 正在写入目标服务器工程参数并自检…';
+    msg.textContent = '2/4 正在配置目标服务器端口与工作区…';
+    await api('/v1/config/services', {
+      method: 'PUT',
+      silentAuth: true,
+      body: JSON.stringify(svcs)
+    }, base, tok);
+    if (ep !== switchEpoch) return;
+
+    msg.textContent = '3/4 正在写入目标服务器工程参数并自检…';
     const cj = await api('/v1/config/project', {
       method: 'PUT',
       silentAuth: true,
@@ -218,14 +226,6 @@ async function createAndStartSite() {
     }, base, tok);
     if (ep !== switchEpoch) return;
     await waitJobDone(cj.job_id != null ? cj.job_id : (cj.job && cj.job.id != null ? cj.job.id : cj.id), 90000, base, tok, ep);
-    if (ep !== switchEpoch) return;
-
-    msg.textContent = '3/4 正在配置目标服务器端口与工作区…';
-    await api('/v1/config/services', {
-      method: 'PUT',
-      silentAuth: true,
-      body: JSON.stringify(svcs)
-    }, base, tok);
     if (ep !== switchEpoch) return;
 
     msg.textContent = '4/4 正在启动目标服务器全栈服务…';

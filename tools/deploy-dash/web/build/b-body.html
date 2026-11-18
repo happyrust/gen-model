@@ -486,6 +486,7 @@
           <button type="button" class="seg-btn active" data-svc="backend" onclick="switchUpgradeSvc('backend')">后端</button>
           <button type="button" class="seg-btn" data-svc="rs_server" onclick="switchUpgradeSvc('rs_server')">rs-server</button>
           <button type="button" class="seg-btn" data-svc="frontend" onclick="switchUpgradeSvc('frontend')">前端</button>
+          <button type="button" class="seg-btn" data-svc="release" onclick="switchUpgradeSvc('release')">整包与历史</button>
         </div>
         <button class="icon-btn" onclick="closeUpgradeModal()" aria-label="关闭"><svg class="ico" aria-hidden="true"><use href="#i-x"/></svg></button>
       </div>
@@ -527,20 +528,33 @@
       </div>
 
       <div class="up-source">
-        <div class="up-source-title">新版本从哪来：从本机选文件上传，或填服务器上的路径</div>
+        <div class="up-source-title" id="up-source-title">新版本从哪来：从本机选文件上传，或填服务器上的路径</div>
         <div class="up-row">
           <input type="file" id="up-file-single" class="hidden" accept=".exe,.zip" onchange="onPickSingleUpgradeFile(this.files)">
           <input type="file" id="up-file-dir" class="hidden" webkitdirectory multiple onchange="onPickFrontendDir(this.files)">
+          <input type="file" id="up-file-release-dir" class="hidden" webkitdirectory multiple onchange="onPickReleaseDir(this.files)">
           <button type="button" id="btn-pick-file" onclick="document.getElementById('up-file-single').click()">选择本地程序或 .zip</button>
           <button type="button" id="btn-pick-fedir" onclick="document.getElementById('up-file-dir').click()">选择前端 www / dist 目录</button>
-          <button type="button" class="ghost" onclick="clearServiceStage()">清除暂存</button>
+          <button type="button" id="btn-pick-reldir" class="hidden" onclick="document.getElementById('up-file-release-dir').click()">选择整包发布目录（含 release.json）</button>
+          <button type="button" id="btn-clear-stage" class="ghost" onclick="clearServiceStage()">清除暂存</button>
         </div>
         <div id="up-local-pick-note" class="field-msg"></div>
-        <div class="up-row">
+        <div class="up-row" id="up-server-path-row">
           <input type="text" id="up-server-path" aria-label="服务器上的路径" placeholder="或填服务器上的文件或发布包目录，如 D:\releases\...\bin\aios-database.exe">
           <button type="button" onclick="compareServerPath(false)">路径对比</button>
           <button type="button" onclick="compareServerPath(true)">从服务器路径暂存</button>
         </div>
+      </div>
+
+      <div id="up-release-extra" class="up-source hidden">
+        <div class="up-source-title">整包升级选项与历史记录（/v1/upgrade/*）</div>
+        <div class="up-row">
+          <label class="check"><input type="checkbox" id="up-rel-inc-agent" checked><span>附带升级无界面代理（deploy-dash-agent）</span></label>
+          <label class="check"><input type="checkbox" id="up-rel-allow-storage"><span>允许库版本变更（需重建库）</span></label>
+          <label class="check"><input type="checkbox" id="up-rel-overwrite"><span>覆盖本机改过的文件</span></label>
+          <label class="check"><input type="checkbox" id="up-rel-ignore-unhealthy"><span>忽略升级前异常服务</span></label>
+        </div>
+        <div id="up-history-box" class="field-msg">暂无升级历史</div>
       </div>
 
       <div id="up-progress-wrap" class="hidden">

@@ -28,7 +28,30 @@ function normalizeServerBase(raw) {
   }
 }
 
-let token = localStorage.getItem(TOKEN_KEY) || '';
+function consumeUrlHashToken(locObj, histObj, storeObj) {
+  const loc = locObj || (typeof location !== 'undefined' ? location : null);
+  const hist = histObj || (typeof window !== 'undefined' ? window.history : null);
+  const store = storeObj || (typeof localStorage !== 'undefined' ? localStorage : null);
+  try {
+    const rawHash = String((loc && loc.hash) || '');
+    if (!rawHash || rawHash.length <= 1) return '';
+    const params = new URLSearchParams(rawHash.slice(1));
+    const fromHash = (params.get('token') || '').trim();
+    if (!fromHash) return '';
+    params.delete('token');
+    const rest = params.toString();
+    const clean = String(loc.pathname || '/') + String(loc.search || '') + (rest ? '#' + rest : '');
+    if (hist && typeof hist.replaceState === 'function') {
+      hist.replaceState(null, '', clean);
+    }
+    if (store) store.setItem(TOKEN_KEY, fromHash);
+    return fromHash;
+  } catch (_) {
+    return '';
+  }
+}
+
+let token = consumeUrlHashToken() || localStorage.getItem(TOKEN_KEY) || '';
 let activeBase = normalizeServerBase(localStorage.getItem(ACTIVE_SERVER_KEY) || '');
 if (activeBase === location.origin) activeBase = '';
 let switchEpoch = 0;
@@ -175,6 +198,7 @@ async function removeSavedServer(base) {
   delete fleetCache[base];
   delete upgradeKeys[base];
   delete upgradeInventory[base];
+  delete upgradeHistory[base];
   if (activeBase === base) switchTargetServer('');
   else renderServerSelect();
 }
@@ -234,6 +258,7 @@ function switchTargetServer(base, tok) {
   svcVersions = {};
   svcCompareMap = {};
   localComparisons = {};
+  releaseSelection = null;
   setText('pkg-cmp-summary', '');
   needsToken = false;
   conn = newConn();
@@ -348,9 +373,26 @@ async function testServerModalConnection() {
     if (!ir.ok) throw new Error('/v1/info 返回 HTTP ' + ir.status);
     const info = await ir.json();
     if (!info || info.schema !== 1) throw new Error('/v1/info 协议版本不兼容');
+    let writeModeNote = '';
+    try {
+      const wr = await fetch((targetBase || '') + '/v1/refresh', {
+        method: 'POST',
+        headers: Object.assign({ 'Content-Type': 'application/json' }, headers),
+        body: '{}',
+        signal: timeoutSignal(4000)
+      });
+      if (wr.status === 401) {
+        if (tok) {
+          throw new Error(`代理在线（v${ping.agent_version || '—'}），但所填访问令牌无效 (401)`);
+        }
+        writeModeNote = ' · 免令牌只读（执行操作需填令牌）';
+      }
+    } catch (we) {
+      if (we && /401/.test(we.message)) throw we;
+    }
     const rtt = Math.max(1, Math.round(performance.now() - t0));
     msgEl.className = 'field-msg ok';
-    msgEl.textContent = `✓ 连接成功 · 代理 ${info.agent_version || ping.agent_version || '—'} · 站点 ${info.name || '未命名'} · stack ${info.stack_version || '—'} · ${info.backend || ''} · ${rtt} ms`;
+    msgEl.textContent = `✓ 连接成功 · 代理 ${info.agent_version || ping.agent_version || '—'} · 站点 ${info.name || '未命名'} · stack ${info.stack_version || '—'} · ${info.backend || ''}${writeModeNote} · ${rtt} ms`;
   } catch (e) {
     msgEl.className = 'field-msg err';
     msgEl.textContent = '✕ ' + (e && e.message ? e.message : '连不上');

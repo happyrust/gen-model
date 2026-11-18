@@ -1250,3 +1250,64 @@ async fn mock_rebuild_rooms_reports_stages_and_ready_counts() {
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// 1. 未授权的大请求体在读完请求头后立刻回 401（不等对方发完 8 MiB 体）；
+/// 2. 免令牌模式下 `/v1/fs/probe` 仍要求令牌，且配置了 `browse_roots` 时越界路径回 403；
+/// 3. 单服务热升级/回滚纳入全局 `JobTable` 互斥，另一个任务在跑时回 409 `busy`。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auth_before_body_probe_roots_and_svc_upgrade_job_mutex() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let root = temp_root("p1-guards");
+    let allowed_dir = root.join("allowed-e3d");
+    std::fs::create_dir_all(&allowed_dir).unwrap();
+
+    // (a) 免令牌 + browse_roots：/v1/fs/probe 无令牌回 401，带令牌但越界回 403，范围内回 200
+    let mut cfg = test_config(&root);
+    cfg.no_auth = true;
+    cfg.browse_roots = vec![allowed_dir.display().to_string()];
+    let h = start_mock_with(cfg, FixtureName::Stopped).await;
+    let addr = h.local_addr();
+
+    let enc_allowed = deploy_agent::http::percent_encode(&allowed_dir.display().to_string());
+    assert_eq!(call(addr, "GET", &format!("/v1/fs/probe?path={enc_allowed}"), None, None, None).await.status, 401);
+    assert_eq!(get(addr, &format!("/v1/fs/probe?path={enc_allowed}")).await.status, 200);
+    let outside = std::env::temp_dir().display().to_string();
+    let enc_outside = deploy_agent::http::percent_encode(&outside);
+    assert_eq!(get(addr, &format!("/v1/fs/probe?path={enc_outside}")).await.status, 403);
+
+    // (b) 未授权 PUT 声明 8 MiB Content-Length 但不发请求体：服务端读完头即回 401，不卡死等体
+    let mut raw_cli = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let sha = "a".repeat(64);
+    let head = format!("PUT /v1/upgrade/sessions/u1/blobs/{sha} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 8388608\r\n\r\n");
+    raw_cli.write_all(head.as_bytes()).await.unwrap();
+    let mut resp_buf = vec![0u8; 1024];
+    let n = tokio::time::timeout(Duration::from_secs(3), raw_cli.read(&mut resp_buf))
+        .await
+        .expect("应在读体前迅速返回 401")
+        .unwrap();
+    let resp_head = String::from_utf8_lossy(&resp_buf[..n]);
+    assert!(resp_head.starts_with("HTTP/1.1 401 "), "{resp_head}");
+    drop(raw_cli);
+    h.shutdown().await;
+
+    // (c) 有活跃任务时，单服务 upgrade / rollback 回 409 busy
+    let (h2, script) = start_scripted(&root).await;
+    let addr2 = h2.local_addr();
+    let r = post(addr2, "/v1/jobs", r#"{"kind":"init","args":{"dbnums":[1112]},"confirm":true}"#).await;
+    assert_eq!(r.status, 202);
+    let active_id = r.json::<proto::JobAccepted>().job_id;
+    script.push(BackendEvent::JobStarted { id: 1, kind: deploy_agent::JobKind::Init });
+
+    let up_r = post(addr2, "/v1/services/upgrade", r#"{"service":"backend"}"#).await;
+    assert_eq!((up_r.status, up_r.error()), (409, "busy".to_string()));
+    assert_eq!(up_r.json::<proto::ErrorBody>().busy_job_id, Some(active_id));
+
+    let rb_r = post(addr2, "/v1/services/rollback", r#"{"service":"backend"}"#).await;
+    assert_eq!((rb_r.status, rb_r.error()), (409, "busy".to_string()));
+
+    script.push(BackendEvent::JobFinished { id: 1, kind: deploy_agent::JobKind::Init, exit_code: 0, message: "完成".into() });
+    assert_eq!(wait_job(addr2, active_id, 5).await.job.exit_code, Some(0));
+    h2.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}

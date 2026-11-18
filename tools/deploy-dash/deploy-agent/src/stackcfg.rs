@@ -84,17 +84,17 @@ fn from_toml(t: &toml::Table, root: &Path) -> ConfigSummary {
     let db_host = if db_host.is_empty() { "127.0.0.1".into() } else { db_host };
     let mut db_user = db_sec.map(|s| text(s.get("user"))).unwrap_or_default().trim().to_string();
     let mut db_pass_set = db_sec.and_then(|s| s.get("password")).and_then(|v| v.as_str()).is_some_and(|v| !v.is_empty());
+    let be_work_dbopt = section("backend")
+        .map(|b| text(b.get("work_dir")))
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| resolve_cfg_path(root, s.trim()).join("DbOption.toml"))
+        .unwrap_or_else(|| root.join("work/backend/DbOption.toml"));
     if db_user.is_empty() || !db_pass_set {
-        let be_work = section("backend")
-            .map(|b| text(b.get("work_dir")))
-            .filter(|s| !s.is_empty())
-            .map(|s| resolve_cfg_path(root, &s).join("DbOption.toml"))
-            .unwrap_or_else(|| root.join("work/backend/DbOption.toml"));
         let tmpl = section("backend")
             .map(|b| text(b.get("config_template")))
             .filter(|s| !s.is_empty())
             .map(|s| resolve_cfg_path(root, &s));
-        for cand in [Some(be_work), tmpl].into_iter().flatten() {
+        for cand in [Some(be_work_dbopt.clone()), tmpl].into_iter().flatten() {
             if let Some(tbl) = read_toml_file(&cand) {
                 if db_user.is_empty() {
                     let u = text(tbl.get("v_user")).trim().to_string();
@@ -132,7 +132,7 @@ fn from_toml(t: &toml::Table, root: &Path) -> ConfigSummary {
             dbnums: ints(init.and_then(|i| i.get("dbnums"))).into_iter().filter_map(|d| u32::try_from(d).ok()).collect(),
             auto_new: init.and_then(|i| i.get("auto_new")).and_then(|v| v.as_bool()).unwrap_or(false),
         },
-        backend_config: BackendConfigInfo { generated: root.join("work").join("backend").join("DbOption.toml").is_file(), drift: Vec::new() },
+        backend_config: BackendConfigInfo { generated: be_work_dbopt.is_file(), drift: Vec::new() },
         fs: FsConfig::default(),
     }
 }
@@ -235,6 +235,54 @@ fn set_toml_top_level_kv(src: &str, key: &str, value_literal: &str) -> String {
     out
 }
 
+fn has_toml_section(src: &str, section: &str) -> bool {
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && !trimmed.starts_with("[[")
+            && let Some(end) = trimmed.find(']')
+            && trimmed[1..end].trim() == section
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn remove_toml_section_key(src: &str, section: &str, key: &str) -> String {
+    let eol = if src.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = src.lines().map(|l| l.to_string()).collect();
+    let mut in_sec = false;
+    let mut remove_idx: Option<usize> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
+            if let Some(end) = trimmed.find(']') {
+                let name = trimmed[1..end].trim();
+                if in_sec {
+                    break;
+                }
+                if name == section {
+                    in_sec = true;
+                }
+            }
+        } else if in_sec && !trimmed.starts_with('#') && !trimmed.is_empty()
+            && let Some((k, _)) = trimmed.split_once('=')
+            && k.trim() == key
+        {
+            remove_idx = Some(idx);
+            break;
+        }
+    }
+    if let Some(i) = remove_idx {
+        lines.remove(i);
+    }
+    let mut out = lines.join(eol);
+    if src.ends_with('\n') && !out.ends_with('\n') {
+        out.push_str(eol);
+    }
+    out
+}
+
 fn set_toml_section_kv(src: &str, section: &str, key: &str, value_literal: &str) -> String {
     let eol = if src.contains("\r\n") { "\r\n" } else { "\n" };
     let mut lines: Vec<String> = src.lines().map(|l| l.to_string()).collect();
@@ -282,6 +330,30 @@ fn set_toml_section_kv(src: &str, section: &str, key: &str, value_literal: &str)
         out.push_str(eol);
     }
     out
+}
+
+fn toml_quote_str(val: &str) -> String {
+    let mut out = String::with_capacity(val.len() + 2);
+    out.push('"');
+    for c in val.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn check_toml_escapable_str(field: &str, val: &str) -> Result<(), String> {
+    if val.len() > 260 {
+        return Err(format!("{field} 太长（超过 260 个字符）"));
+    }
+    if val.chars().any(|c| c.is_control()) {
+        return Err(format!("{field} 不能包含控制字符"));
+    }
+    Ok(())
 }
 
 fn check_toml_safe_str(field: &str, val: &str) -> Result<(), String> {
@@ -338,16 +410,17 @@ pub fn update_services_toml_with_agent_port(stack_toml: &Path, u: &ServicesPortU
         None => None,
     };
     let db_user = match u.database_user.as_deref().map(str::trim) {
-        Some("") | None => None,
+        None => None,
+        Some("") => Some(String::new()),
         Some(user) => {
-            check_toml_safe_str("database.user", user)?;
+            check_toml_escapable_str("database.user", user)?;
             Some(user.to_string())
         }
     };
     let db_pass = match u.database_password.as_deref() {
         Some("") | None => None,
         Some(pass) => {
-            check_toml_safe_str("database.password", pass)?;
+            check_toml_escapable_str("database.password", pass)?;
             Some(pass.to_string())
         }
     };
@@ -374,16 +447,24 @@ pub fn update_services_toml_with_agent_port(stack_toml: &Path, u: &ServicesPortU
     }
     let mut next = src.trim_start_matches('\u{feff}').to_string();
     for (sec, p) in ports {
+        let was_present = has_toml_section(&next, sec);
+        if !was_present && matches!(sec, "rs_server" | "frontend") {
+            next = set_toml_section_kv(&next, sec, "enabled", "false");
+        }
         next = set_toml_section_kv(&next, sec, "port", &p.to_string());
     }
     if let Some(h) = db_host.as_deref() {
         next = set_toml_section_kv(&next, "database", "host", &format!("\"{h}\""));
     }
     if let Some(user) = db_user.as_deref() {
-        next = set_toml_section_kv(&next, "database", "user", &format!("\"{user}\""));
+        if user.is_empty() {
+            next = remove_toml_section_key(&next, "database", "user");
+        } else {
+            next = set_toml_section_kv(&next, "database", "user", &toml_quote_str(user));
+        }
     }
     if let Some(pass) = db_pass.as_deref() {
-        next = set_toml_section_kv(&next, "database", "password", &format!("\"{pass}\""));
+        next = set_toml_section_kv(&next, "database", "password", &toml_quote_str(pass));
     }
     next = set_toml_section_kv(&next, "listen", "loopback_only", if u.loopback_only { "true" } else { "false" });
     if let Some(raw) = u.stack_name.as_deref() {
@@ -396,8 +477,18 @@ pub fn update_services_toml_with_agent_port(stack_toml: &Path, u: &ServicesPortU
     std::fs::write(stack_toml, next.as_bytes()).map_err(|e| format!("写入 stack.toml 失败: {e}"))?;
     if let Some(root) = stack_toml.parent() {
         if u.reset_work {
-            for rel in ["work/backend/DbOption.toml", "work/rs-server/DbOption.toml"] {
-                let p = root.join(rel);
+            let parsed = next.parse::<toml::Table>().ok();
+            let work_dbopt = |sec_name: &str, def_rel: &str| -> std::path::PathBuf {
+                parsed
+                    .as_ref()
+                    .and_then(|t| t.get(sec_name))
+                    .and_then(|v| v.as_table())
+                    .map(|s| text(s.get("work_dir")))
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| resolve_cfg_path(root, s.trim()).join("DbOption.toml"))
+                    .unwrap_or_else(|| root.join(def_rel))
+            };
+            for p in [work_dbopt("backend", "work/backend/DbOption.toml"), work_dbopt("rs_server", "work/rs-server/DbOption.toml")] {
                 if p.is_file() {
                     let _ = std::fs::remove_file(&p);
                 }
@@ -432,16 +523,18 @@ pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String>
     check_toml_host("database.host", &db_host)?;
     let db_user = db_sec.map(|d| text(d.get("user"))).unwrap_or_default().trim().to_string();
     if !db_user.is_empty() {
-        check_toml_safe_str("database.user", &db_user)?;
+        check_toml_escapable_str("database.user", &db_user)?;
     }
     let db_pass = db_sec.and_then(|d| d.get("password")).and_then(|v| v.as_str()).unwrap_or("").to_string();
     if !db_pass.is_empty() {
-        check_toml_safe_str("database.password", &db_pass)?;
+        check_toml_escapable_str("database.password", &db_pass)?;
     }
 
     let proj = sec("project");
     let e3d_root = proj.map(|p| text(p.get("e3d_root")).replace('\\', "/")).unwrap_or_default();
     let proj_name = proj.map(|p| text(p.get("name"))).unwrap_or_default();
+    let proj_dir = proj.map(|p| text(p.get("dir"))).unwrap_or_default();
+    let proj_folder = if !proj_dir.trim().is_empty() { proj_dir.trim().to_string() } else { proj_name.clone() };
     let proj_code = proj.map(|p| text(p.get("code"))).unwrap_or_default();
     let proj_mdb = proj.map(|p| text(p.get("mdb"))).filter(|s| !s.is_empty()).unwrap_or_else(|| "ALL".into());
     let e3d_ver = proj.map(|p| text(p.get("e3d_version"))).unwrap_or_default();
@@ -452,6 +545,13 @@ pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String>
     if !proj_name.is_empty() {
         check_toml_safe_str("project.name", &proj_name)?;
     }
+    if !proj_dir.trim().is_empty() {
+        let d = proj_dir.trim();
+        check_toml_safe_str("project.dir", d)?;
+        if d.contains(['/', ':']) || d == "." || d == ".." {
+            return Err("project.dir 只能是一段文件夹名字".into());
+        }
+    }
     if !proj_code.is_empty() && !proj_code.trim().chars().all(|c| c.is_ascii_digit()) {
         return Err("project.code 必须为整数".into());
     }
@@ -460,11 +560,15 @@ pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String>
         check_toml_safe_str("project.e3d_version", &e3d_ver)?;
     }
 
-    let be_path = root.join("work/backend/DbOption.toml");
+    let be_path = sec("backend")
+        .map(|b| text(b.get("work_dir")))
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| resolve_cfg_path(root, s.trim()).join("DbOption.toml"))
+        .unwrap_or_else(|| root.join("work/backend/DbOption.toml"));
     if be_path.is_file() {
         let mut s = std::fs::read_to_string(&be_path).map_err(|e| format!("读取 backend DbOption.toml 失败: {e}"))?;
         if !e3d_root.is_empty() { s = set_toml_top_level_kv(&s, "project_path", &format!("\"{e3d_root}\"")); }
-        if !proj_name.is_empty() { s = set_toml_top_level_kv(&s, "project_name", &format!("\"{proj_name}\"")); }
+        if !proj_folder.is_empty() { s = set_toml_top_level_kv(&s, "project_name", &format!("\"{proj_folder}\"")); }
         if !proj_code.is_empty() {
             let code_trimmed = proj_code.trim();
             s = set_toml_top_level_kv(&s, "project_code", code_trimmed);
@@ -474,18 +578,22 @@ pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String>
         if !e3d_ver.is_empty() { s = set_toml_top_level_kv(&s, "e3d_version", &format!("\"{e3d_ver}\"")); }
         s = set_toml_top_level_kv(&s, "v_ip", &format!("\"{db_host}\""));
         s = set_toml_top_level_kv(&s, "v_port", &db_port.to_string());
-        if !db_user.is_empty() { s = set_toml_top_level_kv(&s, "v_user", &format!("\"{db_user}\"")); }
-        if !db_pass.is_empty() { s = set_toml_top_level_kv(&s, "v_password", &format!("\"{db_pass}\"")); }
+        if !db_user.is_empty() { s = set_toml_top_level_kv(&s, "v_user", &toml_quote_str(&db_user)); }
+        if !db_pass.is_empty() { s = set_toml_top_level_kv(&s, "v_password", &toml_quote_str(&db_pass)); }
         s = set_toml_top_level_kv(&s, "http_api_addr", &format!("\"{bind_host}:{be_port}\""));
         s = set_toml_top_level_kv(&s, "server_release_ip", &format!("\"{bind_host}:{be_port}\""));
         std::fs::write(&be_path, s.as_bytes()).map_err(|e| format!("写入 backend DbOption.toml 失败: {e}"))?;
     }
 
-    let rs_path = root.join("work/rs-server/DbOption.toml");
+    let rs_path = sec("rs_server")
+        .map(|b| text(b.get("work_dir")))
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| resolve_cfg_path(root, s.trim()).join("DbOption.toml"))
+        .unwrap_or_else(|| root.join("work/rs-server/DbOption.toml"));
     if rs_path.is_file() {
         let mut s = std::fs::read_to_string(&rs_path).map_err(|e| format!("读取 rs-server DbOption.toml 失败: {e}"))?;
         if !e3d_root.is_empty() { s = set_toml_top_level_kv(&s, "project_path", &format!("\"{e3d_root}\"")); }
-        if !proj_name.is_empty() { s = set_toml_top_level_kv(&s, "project_name", &format!("\"{proj_name}\"")); }
+        if !proj_folder.is_empty() { s = set_toml_top_level_kv(&s, "project_name", &format!("\"{proj_folder}\"")); }
         if !proj_code.is_empty() {
             let code_trimmed = proj_code.trim();
             s = set_toml_top_level_kv(&s, "project_code", code_trimmed);
@@ -495,8 +603,8 @@ pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String>
         if !e3d_ver.is_empty() { s = set_toml_top_level_kv(&s, "e3d_version", &format!("\"{e3d_ver}\"")); }
         s = set_toml_top_level_kv(&s, "v_ip", &format!("\"{db_host}\""));
         s = set_toml_top_level_kv(&s, "v_port", &db_port.to_string());
-        if !db_user.is_empty() { s = set_toml_top_level_kv(&s, "v_user", &format!("\"{db_user}\"")); }
-        if !db_pass.is_empty() { s = set_toml_top_level_kv(&s, "v_password", &format!("\"{db_pass}\"")); }
+        if !db_user.is_empty() { s = set_toml_top_level_kv(&s, "v_user", &toml_quote_str(&db_user)); }
+        if !db_pass.is_empty() { s = set_toml_top_level_kv(&s, "v_password", &toml_quote_str(&db_pass)); }
         s = set_toml_top_level_kv(&s, "http_api_addr", &format!("\"{bind_host}:{be_port}\""));
         s = set_toml_top_level_kv(&s, "server_release_ip", &format!("\"{bind_host}:{rs_port}\""));
         s = set_toml_top_level_kv(&s, "aios_database_url", &format!("\"http://127.0.0.1:{be_port}\""));
@@ -613,6 +721,32 @@ mod tests {
         // sync_work_dboptions 拦截非法 project 字段
         std::fs::write(&toml_p, "[project]\nname = \"evil\\\\\"\ncode = \"abc\"\n").unwrap();
         assert!(sync_work_dboptions(&dir, &toml_p).is_err());
+
+        // 原配置未包含 [rs_server] / [frontend] 时，保存端口必须写入 enabled = false，不能把未启用的服务静默开启
+        std::fs::write(&toml_p, "[project]\ne3d_root = \"D:/AVEVA\"\nname = \"AMS\"\ndir = \"AMS_REAL\"\ncode = 1516\ne3d_version = \"e3d31\"\n[database]\nport = 8009\n[backend]\nport = 8022\nwork_dir = \"custom_work/be\"\n").unwrap();
+        std::fs::create_dir_all(dir.join("custom_work/be")).unwrap();
+        std::fs::write(dir.join("custom_work/be/DbOption.toml"), "project_name = \"OLD\"\n").unwrap();
+        let no_fe_upd = ServicesPortUpdate { database_user: Some(String::new()), ..base.clone() };
+        update_services_toml_with_agent_port(&toml_p, &no_fe_upd, Some(8600)).unwrap();
+        let sum2 = summary(&toml_p, &dir, None, &[], "0.1.0");
+        assert_eq!(sum2.services.iter().map(|s| (s.name, s.enabled, s.port)).collect::<Vec<_>>(), vec![
+            (SvcName::Database, true, 18009),
+            (SvcName::Backend, true, 18022),
+            (SvcName::RsServer, false, 19098),
+            (SvcName::Frontend, false, 13100),
+        ], "原本未配 rs_server / frontend 节时，保存端口后仍须保持未启用");
+        assert!(std::fs::read_to_string(dir.join("custom_work/be/DbOption.toml")).unwrap().contains("project_name = \"AMS_REAL\""), "自定义 work_dir 与 project.dir 同步生效");
+
+        // 含反斜杠与双引号的复杂密码安全转义写入并能被 TOML 正确还原
+        let special_pass = "P@ss\\word\"2026!";
+        let special_upd = ServicesPortUpdate { database_password: Some(special_pass.into()), database_user: Some("dom\\svc".into()), ..base.clone() };
+        update_services_toml_with_agent_port(&toml_p, &special_upd, Some(8600)).unwrap();
+        let parsed_toml: toml::Table = std::fs::read_to_string(&toml_p).unwrap().parse().unwrap();
+        assert_eq!(parsed_toml["database"]["password"].as_str(), Some(special_pass));
+        assert_eq!(parsed_toml["database"]["user"].as_str(), Some("dom\\svc"));
+        let parsed_dbopt: toml::Table = std::fs::read_to_string(dir.join("custom_work/be/DbOption.toml")).unwrap().parse().unwrap();
+        assert_eq!(parsed_dbopt["v_password"].as_str(), Some(special_pass));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

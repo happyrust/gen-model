@@ -376,6 +376,30 @@ function setLink(id, url, why) {
     setTip(a, why || '');
   }
 }
+function rsServerDownReason(rs) {
+  if (!rs) return 'rs-server 没在跑';
+  return rs.state === 'stopped' ? 'rs-server 没在跑'
+    : rs.state === 'bad' ? `rs-server 异常（${reasonPhrase(rs)}）`
+    : rs.reason_code === 'waiting_storage_version' ? 'rs-server 在等库版本一致'
+    : 'rs-server 还没起好';
+}
+function hostPortUrl(port) {
+  try {
+    const base = activeBase || location.origin || `${location.protocol}//${location.hostname}`;
+    const u = new URL(base);
+    return safeUrl(`${u.protocol}//${u.hostname}:${port}/`);
+  } catch (_) {
+    return '';
+  }
+}
+function serviceWebUrl(s, st) {
+  if (!s) return '';
+  const urls = (st && st.urls) || {};
+  if (s.name === 'rs_server') return safeUrl(urls.rs_server) || (s.port ? hostPortUrl(s.port) : '');
+  if (s.name === 'frontend') return safeUrl(urls.frontend) || hostPortUrl(s.port || 3100);
+  if (s.name === 'backend') return safeUrl(urls.backend) || (s.port ? hostPortUrl(s.port) : '');
+  return '';
+}
 // plant-ui 网页版：启用了 rs-server 的站点用它根路径上那份（和它的接口同源，提资能用），它没起好时置灰并说原因；
 // 这时后端根路径另列为「后端界面」（后端自带的 plant-ui 和配置向导）。没启用 rs-server 的站点还是后端自带的那份。
 function plantUiLinks(st) {
@@ -384,11 +408,7 @@ function plantUiLinks(st) {
   if (!rs || rs.enabled === false || rs.state === 'disabled' || !safeUrl(urls.rs_server)) return { plantUi: urls.backend || '', why: '', backend: '' };
   const backend = urls.backend || '';
   if (rs.state === 'ok') return { plantUi: urls.rs_server, why: '', backend };
-  const now = rs.state === 'stopped' ? 'rs-server 没在跑'
-    : rs.state === 'bad' ? `rs-server 异常（${reasonPhrase(rs)}）`
-    : rs.reason_code === 'waiting_storage_version' ? 'rs-server 在等库版本一致'
-    : 'rs-server 还没起好';
-  return { plantUi: '', why: `${now}，起好后才能打开 plant-ui 网页版。后端自带的 plant-ui 在「后端界面」里。`, backend };
+  return { plantUi: '', why: `${rsServerDownReason(rs)}，起好后才能打开 plant-ui 网页版。后端自带的 plant-ui 在「后端界面」里。`, backend };
 }
 function fmtShortTime(s) {
   const t = parseTs(s);
@@ -892,8 +912,12 @@ function svcRow(s, st, ctx) {
   const pid = enabled ? (proc ? 'PID ' + s.pid : 'PID —') : '';
   const subHtml = esc(port) + (pid ? `<span class="svc-pid">${port ? ' · ' : ''}${esc(pid)}</span>` : '') || '—';
   const subTip = proc && s.ours === false ? '这个进程不是本套起的' : '';
+  const rsOpenUrl = s.name === 'rs_server' && enabled && s.state === 'ok' ? serviceWebUrl(s, st) : '';
+  const ttlAttr = s.name === 'rs_server'
+    ? `data-open-svc="${n}" data-tip="${esc(rsOpenUrl ? `打开 rs-plant（${rsOpenUrl}）` : (enabled ? `${rsServerDownReason(s)}，点击看日志` : `看 ${title} 的日志`))}"`
+    : `data-log="${n}" data-tip="看 ${esc(title)} 的日志"`;
   const c0 = `<div class="svc-name"><span class="svc-ico">${svcIcon(s.name)}</span><span class="svc-text">`
-    + `<button type="button" class="svc-ttl" data-log="${n}" data-tip="看 ${esc(title)} 的日志">${esc(title)}</button>`
+    + `<button type="button" class="svc-ttl" ${ttlAttr}>${esc(title)}${rsOpenUrl ? icon('ext', 'sm') : ''}</button>`
     + `<span class="svc-sub"${subTip ? ` data-tip="${subTip}"` : ''}>${subHtml}</span></span></div>`;
 
   const c1 = svcStateCell(s, ctx, busyWord);
@@ -995,6 +1019,11 @@ function openSvcMenu(name, anchor) {
   const restartOff = busy ? off : (stopBlocked ? ` aria-disabled="true" data-tip="${esc(singleStopDisabledTip())}"` : '');
   const enabled = s.enabled !== false && s.state !== 'disabled';
   const items = [`<button type="button" class="pop-item" role="menuitem" data-pop-act="log" data-svc="${n}">${icon('file')}看日志</button>`];
+  const webUrl = enabled ? serviceWebUrl(s, st) : '';
+  if (webUrl) {
+    const webOff = s.state !== 'ok' ? ` aria-disabled="true" data-tip="${esc(s.name === 'rs_server' ? rsServerDownReason(s) : '服务还没起好')}"` : '';
+    items.push(`<button type="button" class="pop-item" role="menuitem"${webOff} data-pop-act="open-web" data-svc="${n}">${icon('ext')}${s.name === 'rs_server' ? '打开 rs-plant' : '打开网页'}</button>`);
+  }
   if (enabled) {
     items.push(s.state === 'stopped'
       ? `<button type="button" class="pop-item" role="menuitem"${off} data-pop-act="start" data-svc="${n}">${icon('play')}启动</button>`

@@ -236,6 +236,16 @@ impl AgentHandle {
         }
     }
 
+    /// 保存各服务端口、回环监听与远程数据库连接参数（`PUT /v1/config/services`；阻塞，放到后台任务里调）。
+    pub fn put_services_config(&self, body_json: &str) -> Result<(), String> {
+        match self.link.call("PUT", "/v1/config/services", Some(body_json), true, SHORT) {
+            Reply::Ok(_) => Ok(()),
+            Reply::Refused(r) => Err(if r.message.is_empty() { format!("代理回 {}", r.text()) } else { r.message }),
+            Reply::Denied => Err(format!("{} 拒绝了令牌", self.link.name)),
+            Reply::Down(why) => Err(format!("连不上 {}：{why}", self.link.name)),
+        }
+    }
+
     /// 「重试」：叫醒退避中的状态线程（同 `send(Command::RefreshNow)`）。
     pub fn retry_now(&self) {
         if let Some(tx) = &self.tx {

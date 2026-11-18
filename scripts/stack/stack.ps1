@@ -334,10 +334,14 @@ function Get-StackConfig([string]$Path) {
     $root = Resolve-StackPath ([string](Get-Opt $stack 'root' '.')) $configDir
 
     $project = Get-Opt $raw 'project'
-    Assert-KnownKeys $project 'project' @('e3d_root', 'name', 'code', 'mdb', 'e3d_version')
+    Assert-KnownKeys $project 'project' @('e3d_root', 'name', 'dir', 'code', 'mdb', 'e3d_version')
     Assert-Required $project 'project' @('e3d_root', 'name', 'code', 'e3d_version')
-    foreach ($k in 'e3d_root', 'name', 'mdb', 'e3d_version') { Assert-Type $project 'project' $k 'string' }
+    foreach ($k in 'e3d_root', 'name', 'dir', 'mdb', 'e3d_version') { Assert-Type $project 'project' $k 'string' }
     Assert-Type $project 'project' 'code' 'int'
+    $projectDirOpt = ([string](Get-Opt $project 'dir' '')).Trim()
+    if ($projectDirOpt -and ($projectDirOpt -match '[\\/:\x00-\x1f"]' -or $projectDirOpt -eq '.' -or $projectDirOpt -eq '..')) {
+        Stop-Stack "配置$(Get-LineText 'project' 'dir')[project] dir 只能是一段文件夹名字（不带斜杠、冒号或控制字符），现在是「$projectDirOpt」" 2
+    }
     $e3dVersion = [string]$project['e3d_version']
     if ('e3d31', 'e3d210' -notcontains $e3dVersion) { Stop-Stack "配置$(Get-LineText 'project' 'e3d_version')[project] e3d_version 只能是 e3d31 或 e3d210，现在是「$e3dVersion」" 2 }
 
@@ -455,6 +459,8 @@ function Get-StackConfig([string]$Path) {
         Project = @{
             E3dRoot = Resolve-StackPath ([string]$project['e3d_root']) $root
             Name = [string]$project['name']
+            Dir = $projectDirOpt
+            FolderName = $(if ($projectDirOpt) { $projectDirOpt } else { [string]$project['name'] })
             Code = [int]$project['code']
             Mdb = [string](Get-Opt $project 'mdb' 'ALL')
             E3dVersion = $e3dVersion
@@ -1404,7 +1410,7 @@ function Get-BackendConfigKeys($Cfg) {
     $bind = (Get-BackendBindHost $Cfg) + ':' + $Cfg.Backend.Port
     $keys = [ordered]@{
         project_path = $Cfg.Project.E3dRoot.Replace('\', '/')
-        project_name = $Cfg.Project.Name
+        project_name = $Cfg.Project.FolderName
         project_code = $Cfg.Project.Code
         surreal_ns = $Cfg.Project.Code
         mdb_name = $Cfg.Project.Mdb
@@ -2766,11 +2772,12 @@ function Invoke-Preflight($Cfg, $State) {
     if (-not (Test-Path -LiteralPath $Cfg.Project.E3dRoot -PathType Container)) {
         Add-Problem 'E3D 工程根目录不在' '配置 [project] e3d_root 指的目录在不在' "没有这个目录：$($Cfg.Project.E3dRoot)" '核对路径；如果是共享盘，确认这台机器、这个账号能访问'
     } else {
-        $projectDir = Join-Path $Cfg.Project.E3dRoot $Cfg.Project.Name
+        $projectDir = Join-Path $Cfg.Project.E3dRoot $Cfg.Project.FolderName
         if (-not (Test-Path -LiteralPath $projectDir -PathType Container)) {
-            Add-Problem '工程根目录下没有这个项目' "配置 [project] name（$($Cfg.Project.Name)）在工程根目录下有没有同名文件夹" "没有：$projectDir" '核对 [project] name 和 e3d_root'
+            $whichKey = if ($Cfg.Project.Dir) { "[project] dir（$($Cfg.Project.Dir)）" } else { "[project] name（$($Cfg.Project.Name)）" }
+            Add-Problem '工程根目录下没有这个项目' "配置 $whichKey 在工程根目录下有没有同名文件夹" "没有：$projectDir" '核对 [project] name / dir 和 e3d_root'
         } elseif (@(Get-ChildItem -LiteralPath $projectDir -Directory | Where-Object { $_.Name -match '^[A-Za-z0-9]{2,4}000$' }).Count -eq 0) {
-            Add-Problem '项目文件夹不像一个 E3D 项目' "$projectDir 下面有没有形如 xxx000 的库目录" '一个都没有' '核对 [project] name 和 e3d_root 指的是不是 E3D 的项目目录'
+            Add-Problem '项目文件夹不像一个 E3D 项目' "$projectDir 下面有没有形如 xxx000 的库目录" '一个都没有' '核对 [project] name / dir 和 e3d_root 指的是不是 E3D 的项目目录'
         }
     }
     # 后端要用的三样东西
@@ -3358,9 +3365,9 @@ function Invoke-Init($Cfg, $State, [int[]]$Dbnums, [switch]$AllowDegradedRooms) 
             if (-not $roomOff) { $roomOff = '后端没有说明原因' }
             Say "  提示：这个后端算不了房间（$roomOff），本次仅生成模型、不计算房间归属。" 'Yellow'
         }
-        $body = '{"project":"' + $Cfg.Project.Name + '","dbnums":[' + ($need -join ',') + ']}'
+        $body = '{"project":"' + $Cfg.Project.FolderName + '","dbnums":[' + ($need -join ',') + ']}'
         if ($AllowDegradedRooms) {
-            $body = '{"project":"' + $Cfg.Project.Name + '","dbnums":[' + ($need -join ',') + '],"allow_degraded_rooms":true}'
+            $body = '{"project":"' + $Cfg.Project.FolderName + '","dbnums":[' + ($need -join ',') + '],"allow_degraded_rooms":true}'
         }
         $r = Invoke-StackHttp 'POST' ((Get-BackendUrl $Cfg) + '/api/v1/update/execute') $body 120
         if (-not $r.Ok) { Stop-Stack "后端没有接受初始化请求（$($r.Error)）：$(Limit-Text $r.Body 300)" 4 }

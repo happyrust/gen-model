@@ -184,6 +184,9 @@ pub(crate) struct Shared {
     /// 自动升级的一次性随机数池与会话/分片锁（设计 4.3）。
     pub(crate) upgrade: UpgradeHub,
     svc_upgrade: Arc<svc_upgrade::SvcUpgradeManager>,
+    pub(crate) startup_exe_path: Option<PathBuf>,
+    pub(crate) startup_exe_sha256: String,
+    pub(crate) startup_exe_bytes: u64,
     instance_guard: Mutex<Option<sys::InstanceGuard>>,
     listen_ctrl_tx: tokio_mpsc::UnboundedSender<ListenCtrl>,
     shutdown_tx: watch::Sender<bool>,
@@ -585,7 +588,7 @@ pub(crate) async fn start_agent_with_guard(
     let (_token, created, acl_note) = token::ensure(&config.token_path(), config.protect_token_file)?;
     let takeover = crate::has_takeover_flag() || crate::handover_pending(&config.root);
     let listener = if takeover {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
             match TcpListener::bind(config.listen).await {
                 Ok(l) => break l,
@@ -633,6 +636,11 @@ pub(crate) async fn start_agent_with_guard(
     let (listen_ctrl_tx, listen_ctrl_rx) = tokio_mpsc::unbounded_channel();
     let instance = format!("{}-{}", timefmt::stamp(SystemTime::now()), std::process::id());
     let auth = AuthState { path: config.token_path(), hash: None, mtime: None, failures: HashMap::new() };
+    let startup_exe_path = std::env::current_exe().ok();
+    let (startup_exe_sha256, startup_exe_bytes) = startup_exe_path
+        .as_ref()
+        .map(|p| (store::file_sha256(p).unwrap_or_default(), std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)))
+        .unwrap_or_default();
     let shared = Arc::new(Shared {
         addr: Mutex::new(addr),
         instance,
@@ -653,6 +661,9 @@ pub(crate) async fn start_agent_with_guard(
         stack_tail: Mutex::new(FileTail::new(config.root.join("logs").join("stack"))),
         upgrade: UpgradeHub::new(),
         svc_upgrade: Arc::new(svc_upgrade::SvcUpgradeManager::new(config.root.clone())),
+        startup_exe_path,
+        startup_exe_sha256,
+        startup_exe_bytes,
         instance_guard: Mutex::new(instance_guard),
         listen_ctrl_tx,
         shutdown_tx: shutdown_tx.clone(),
@@ -850,10 +861,21 @@ async fn accept_loop(
     }
 }
 
+fn is_public_head(req: &Request) -> bool {
+    if req.method == "OPTIONS" {
+        return true;
+    }
+    if req.method != "GET" {
+        return false;
+    }
+    let clean = req.path.trim_end_matches('/');
+    matches!(clean, "" | "/index.html" | "/dashboard" | "/v1/ping")
+}
+
 async fn handle_conn(sh: Arc<Shared>, mut stream: TcpStream, peer: SocketAddr) {
     let _ = stream.set_nodelay(true);
     let local = stream.local_addr().unwrap_or_else(|_| sh.listen_addr());
-    let req = match http::read_request(&mut stream, peer, local, Duration::from_secs(30)).await {
+    let (mut req, pending) = match http::read_head(&mut stream, peer, local, Duration::from_secs(30)).await {
         Ok(r) => r,
         Err(ReadError::Gone) => return,
         Err(ReadError::Status(status, msg)) => {
@@ -868,7 +890,23 @@ async fn handle_conn(sh: Arc<Shared>, mut stream: TcpStream, peer: SocketAddr) {
         }
     };
     let cors_origin = req.header("origin").map(str::to_string);
-    let resp = route(&sh, req).await;
+    if !is_public_head(&req) && !authorized_async(&sh, &req).await {
+        let resp = unauthorized(&sh, &req).await;
+        let resp = cors_with_origin(&sh, cors_origin.as_deref(), resp);
+        let _ = http::write_response(&mut stream, &resp).await;
+        if pending.len > pending.pre_read.len() {
+            http::linger(&mut stream).await;
+        }
+        return;
+    }
+    if let Err(e) = http::read_body(&mut stream, &mut req, pending, Duration::from_secs(30)).await {
+        if let ReadError::Status(status, msg) = e {
+            let _ = http::write_response(&mut stream, &err(status, code::BAD_REQUEST, msg)).await;
+            http::linger(&mut stream).await;
+        }
+        return;
+    }
+    let resp = route_authed(&sh, req).await;
     let resp = cors_with_origin(&sh, cors_origin.as_deref(), resp);
     let _ = http::write_response(&mut stream, &resp).await;
 }
@@ -941,7 +979,7 @@ fn allowed(segs: &[&str]) -> Option<&'static str> {
     })
 }
 
-async fn route(sh: &Arc<Shared>, mut req: Request) -> Response {
+async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
     let segs_owned: Vec<String> = req.path.trim_end_matches('/').split('/').filter(|s| !s.is_empty()).map(str::to_string).collect();
     let segs: Vec<&str> = segs_owned.iter().map(String::as_str).collect();
     let m = req.method.clone();
@@ -954,9 +992,6 @@ async fn route(sh: &Arc<Shared>, mut req: Request) -> Response {
     }
     if segs.as_slice() == ["v1", "ping"] && m == "GET" {
         return json(200, &Ping { agent: proto::AGENT_NAME.into(), agent_version: AGENT_VERSION.into(), schema: sh.ping_schema() });
-    }
-    if !authorized_async(sh, &req).await {
-        return unauthorized(sh, &req).await;
     }
     if is_service_push(m, &segs) {
         if let Some(r) = verify_service_push(sh, &req).await {
@@ -996,7 +1031,7 @@ async fn route(sh: &Arc<Shared>, mut req: Request) -> Response {
         ("POST", ["v1", "services", "stage-clear"]) => h_services_stage_clear(sh, &req).await,
         ("POST", ["v1", "services", "upgrade"]) => h_services_upgrade(sh, &req).await,
         ("POST", ["v1", "services", "rollback"]) => h_services_rollback(sh, &req).await,
-        ("GET", ["v1", "fs", "probe"]) => h_probe(&req).await,
+        ("GET", ["v1", "fs", "probe"]) => h_probe(sh, &req).await,
         ("POST", ["v1", "refresh"]) => {
             sh.backend_send(BackendCommand::RefreshNow);
             json(202, &OkResponse { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), ok: true })
@@ -1086,8 +1121,8 @@ async fn handle_upgrade(sh: &Arc<Shared>, req: &mut Request, r: OwnedUpgradeRout
 }
 
 async fn authorized_async(sh: &Arc<Shared>, req: &Request) -> bool {
-    // 免令牌模式只放行只读接口；写接口（任务、配置、推程序、升级）照旧要令牌。
-    if sh.cfg.no_auth && req.method == "GET" {
+    // 免令牌模式只放行状态/日志等只读查看接口；磁盘探测（/v1/fs/probe）与写接口照旧要令牌。
+    if sh.cfg.no_auth && req.method == "GET" && req.path.trim_end_matches('/') != "/v1/fs/probe" {
         return true;
     }
     let auth_hdr = req.header("authorization").map(str::to_string);
@@ -1947,10 +1982,30 @@ async fn h_config_services(sh: &Arc<Shared>, req: &Request) -> Response {
     }
 }
 
-async fn h_probe(req: &Request) -> Response {
+async fn h_probe(sh: &Arc<Shared>, req: &Request) -> Response {
     let path = req.query("path").unwrap_or("").to_string();
     if let Err(msg) = fsx::check_path(&path) {
         return err(400, code::BAD_REQUEST, msg);
+    }
+    if !sh.cfg.browse_roots.is_empty() {
+        let mut allowed: Vec<PathBuf> = sh
+            .cfg
+            .browse_roots
+            .iter()
+            .map(|r| r.trim())
+            .filter(|r| !r.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        allowed.push(sh.cfg.root.clone());
+        let target = PathBuf::from(&path);
+        let in_allowed = allowed.iter().any(|base| {
+            let b_norm = base.display().to_string().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+            let t_norm = target.display().to_string().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+            !b_norm.is_empty() && (t_norm == b_norm || t_norm.starts_with(&format!("{b_norm}\\")))
+        });
+        if !in_allowed {
+            return err(403, code::BAD_REQUEST, "该路径不在允许探测的 browse_roots 范围内");
+        }
     }
     let p = path.clone();
     let probed = tokio::time::timeout(Duration::from_secs(5), tokio::task::spawn_blocking(move || fsx::probe(&p))).await;
@@ -2064,12 +2119,16 @@ async fn h_services_upload(sh: &Arc<Shared>, req: &mut Request) -> Response {
     };
     let reset = matches!(req.query("reset"), Some("1") | Some("true"));
     let finalize = matches!(req.query("finalize"), Some("1") | Some("true"));
+    let expected_sha = req.query("sha256").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
 
     let mgr = sh.svc_upgrade.clone();
     let body = std::mem::take(&mut req.body);
     let svc_c = service.clone();
     let rel_c = rel_path.clone();
-    let out = tokio::task::spawn_blocking(move || mgr.upload_chunk(&svc_c, &rel_c, offset, total, reset, finalize, &body)).await;
+    let out = tokio::task::spawn_blocking(move || {
+        mgr.upload_chunk_checked(&svc_c, &rel_c, offset, total, reset, finalize, expected_sha.as_deref(), &body)
+    })
+    .await;
     match out {
         Ok(Ok(entry)) => {
             if finalize {
@@ -2160,6 +2219,26 @@ async fn h_services_upgrade(sh: &Arc<Shared>, req: &Request) -> Response {
     if !svc_upgrade::is_valid_service(&body.service) {
         return err(400, code::BAD_REQUEST, "service 必须是 database、backend、rs_server、frontend 之一");
     }
+    let job_id = {
+        let _g = sh.submit.lock().await;
+        let mut table = lock(&sh.jobs);
+        if let Some(active) = table.active_id() {
+            sh.audit(req, "services.upgrade", serde_json::json!({ "service": body.service }), None, Some(true), "busy");
+            return busy(active);
+        }
+        let svc_enum = SvcName::parse(&body.service);
+        table.create_local(NewJob {
+            kind: JobKindName::Upgrade,
+            args: JobArgs { service: svc_enum, force: Some(body.force), ..Default::default() },
+            label: format!("单服务升级 {}", svc_upgrade::service_title(&body.service)),
+            by: Some(audit::clean_client(req.header(proto::HEADER_CLIENT))).filter(|c| !c.is_empty()).unwrap_or_else(|| "（没带 X-Client）".into()),
+            from: req.peer.ip().to_string(),
+            confirm: true,
+            note: "svc_upgrade".into(),
+            chain: Vec::new(),
+        })
+    };
+    sh.publish();
     let mgr = sh.svc_upgrade.clone();
     let sh_log = sh.clone();
     let svc = body.service.clone();
@@ -2169,6 +2248,7 @@ async fn h_services_upgrade(sh: &Arc<Shared>, req: &Request) -> Response {
         let mut logs = Vec::new();
         let entry = mgr.apply_upgrade(&svc, force, auto_start, |line| {
             logs.push(line.to_string());
+            sh_log.push_job_line(line);
             sh_log.agent_log(LogLevel::Info, line);
         })?;
         Ok::<_, anyhow::Error>((entry, logs))
@@ -2176,16 +2256,24 @@ async fn h_services_upgrade(sh: &Arc<Shared>, req: &Request) -> Response {
     .await;
     match res {
         Ok(Ok((entry, logs))) => {
-            sh.audit(req, "services.upgrade", serde_json::json!({ "service": body.service, "force": force }), None, Some(true), "ok");
+            lock(&sh.jobs).finish_local(job_id, 0, format!("{} 升级完成", svc_upgrade::service_title(&body.service)), None);
+            sh.publish();
+            sh.audit(req, "services.upgrade", serde_json::json!({ "service": body.service, "force": force }), Some(job_id), Some(true), "ok");
             sh.backend_send(BackendCommand::RefreshNow);
             json(200, &ServiceUpgradeOpResponse { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), ok: true, entry, logs })
         }
         Ok(Err(e)) => {
-            sh.audit(req, "services.upgrade", serde_json::json!({ "service": body.service }), None, Some(true), "failed");
+            lock(&sh.jobs).finish_local(job_id, 1, format!("{e}"), None);
+            sh.publish();
+            sh.audit(req, "services.upgrade", serde_json::json!({ "service": body.service }), Some(job_id), Some(true), "failed");
             sh.agent_log(LogLevel::Error, format!("服务升级失败（{}）：{e}", body.service));
             err(400, code::BAD_REQUEST, format!("{e}"))
         }
-        Err(e) => err(500, code::INTERNAL, format!("升级任务异常：{e}")),
+        Err(e) => {
+            lock(&sh.jobs).finish_local(job_id, 2, format!("升级任务异常：{e}"), None);
+            sh.publish();
+            err(500, code::INTERNAL, format!("升级任务异常：{e}"))
+        }
     }
 }
 
@@ -2197,14 +2285,36 @@ async fn h_services_rollback(sh: &Arc<Shared>, req: &Request) -> Response {
     if !svc_upgrade::is_valid_service(&body.service) {
         return err(400, code::BAD_REQUEST, "service 必须是 database、backend、rs_server、frontend 之一");
     }
+    let job_id = {
+        let _g = sh.submit.lock().await;
+        let mut table = lock(&sh.jobs);
+        if let Some(active) = table.active_id() {
+            sh.audit(req, "services.rollback", serde_json::json!({ "service": body.service }), None, Some(true), "busy");
+            return busy(active);
+        }
+        let svc_enum = SvcName::parse(&body.service);
+        table.create_local(NewJob {
+            kind: JobKindName::Rollback,
+            args: JobArgs { service: svc_enum, force: Some(body.force), ..Default::default() },
+            label: format!("单服务回滚 {}", svc_upgrade::service_title(&body.service)),
+            by: Some(audit::clean_client(req.header(proto::HEADER_CLIENT))).filter(|c| !c.is_empty()).unwrap_or_else(|| "（没带 X-Client）".into()),
+            from: req.peer.ip().to_string(),
+            confirm: true,
+            note: "svc_rollback".into(),
+            chain: Vec::new(),
+        })
+    };
+    sh.publish();
     let mgr = sh.svc_upgrade.clone();
     let sh_log = sh.clone();
     let svc = body.service.clone();
+    let force = body.force;
     let auto_start = body.auto_start;
     let res = tokio::task::spawn_blocking(move || {
         let mut logs = Vec::new();
-        let entry = mgr.rollback(&svc, auto_start, |line| {
+        let entry = mgr.rollback_with_force(&svc, force, auto_start, |line| {
             logs.push(line.to_string());
+            sh_log.push_job_line(line);
             sh_log.agent_log(LogLevel::Info, line);
         })?;
         Ok::<_, anyhow::Error>((entry, logs))
@@ -2212,19 +2322,27 @@ async fn h_services_rollback(sh: &Arc<Shared>, req: &Request) -> Response {
     .await;
     match res {
         Ok(Ok((entry, logs))) => {
-            sh.audit(req, "services.rollback", serde_json::json!({ "service": body.service }), None, Some(true), "ok");
+            lock(&sh.jobs).finish_local(job_id, 0, format!("{} 回滚完成", svc_upgrade::service_title(&body.service)), None);
+            sh.publish();
+            sh.audit(req, "services.rollback", serde_json::json!({ "service": body.service, "force": force }), Some(job_id), Some(true), "ok");
             sh.backend_send(BackendCommand::RefreshNow);
             json(200, &ServiceUpgradeOpResponse { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), ok: true, entry, logs })
         }
         Ok(Err(e)) => {
+            lock(&sh.jobs).finish_local(job_id, 1, format!("{e}"), None);
+            sh.publish();
             if e.downcast_ref::<svc_upgrade::NothingToRollback>().is_some() {
                 let c = proto::upgrade_error_code::NOTHING_TO_ROLLBACK;
-                sh.audit(req, "services.rollback", serde_json::json!({ "service": body.service }), None, Some(true), c);
+                sh.audit(req, "services.rollback", serde_json::json!({ "service": body.service }), Some(job_id), Some(true), c);
                 return err_upgrade(409, c, format!("{e}"));
             }
-            sh.audit(req, "services.rollback", serde_json::json!({ "service": body.service }), None, Some(true), "failed");
+            sh.audit(req, "services.rollback", serde_json::json!({ "service": body.service }), Some(job_id), Some(true), "failed");
             err(400, code::BAD_REQUEST, format!("{e}"))
         }
-        Err(e) => err(500, code::INTERNAL, format!("回滚任务异常：{e}")),
+        Err(e) => {
+            lock(&sh.jobs).finish_local(job_id, 2, format!("回滚任务异常：{e}"), None);
+            sh.publish();
+            err(500, code::INTERNAL, format!("回滚任务异常：{e}"))
+        }
     }
 }

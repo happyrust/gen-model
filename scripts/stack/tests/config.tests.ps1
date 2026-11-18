@@ -156,3 +156,14 @@ Test '数据库连接信息：[database] 可配 host / user / password' {
     Assert-True (-not (Test-IsManagedDatabase $cfg)) '远端 IP 不在本机启动本地数据库'
     Assert-Equal @('backend') (Get-ServiceNames $cfg) '远端数据库时不把 database 算作本机启停服务'
 }
+
+Test '[project] dir 可选文件夹名：解析、同步到后端 project_name 并拒绝斜杠与 ..' {
+    $text = Edit-Base 'name = "Sample"' "name = `"Sample`"`ndir = `"AMS_SUB`""
+    $cfg = Get-StackConfig (New-TestConfig $text)
+    Assert-Equal 'AMS_SUB' $cfg.Project.Dir '[project] dir'
+    Assert-Equal 'AMS_SUB' $cfg.Project.FolderName '实际目录名取 dir'
+    $keys = Get-BackendConfigKeys $cfg
+    Assert-Equal 'AMS_SUB' $keys['project_name'] '后端 project_name 取 FolderName'
+    Assert-ConfigError (Edit-Base 'name = "Sample"' "name = `"Sample`"`ndir = `"sub/bad`"") '只能是一段文件夹名字' '[project] dir 含斜杠'
+    Assert-ConfigError (Edit-Base 'name = "Sample"' "name = `"Sample`"`ndir = `"..`"") '只能是一段文件夹名字' '[project] dir 为 ..'
+}

@@ -220,8 +220,14 @@ fn is_local_db_host(raw: &str) -> bool {
 
 fn strip_comment(line: &str) -> &str {
     let mut quote: Option<char> = None;
+    let mut escaped = false;
     for (i, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
         match (quote, ch) {
+            (Some('"'), '\\') => escaped = true,
             (None, '"') | (None, '\'') => quote = Some(ch),
             (Some(q), c) if c == q => quote = None,
             (None, '#') => return &line[..i],
@@ -334,6 +340,9 @@ fn parse_stack_toml(path: &Path) -> StackToml {
             _ => {}
         }
     }
+    for i in 0..2 {
+        t.enabled[i] = !explicit_off[i];
+    }
     for i in 2..4 {
         t.enabled[i] = seen[i] && !explicit_off[i];
     }
@@ -374,7 +383,16 @@ fn write_project(path: &Path, form: &ProjectForm) -> anyhow::Result<()> {
     if !dir_trimmed.is_empty() {
         wanted.insert(2, ("dir", toml_quote(dir_trimmed)));
     }
-    let start = lines.iter().position(|l| strip_comment(l).trim() == "[project]").ok_or_else(|| anyhow::anyhow!("stack.toml 里没有 [project] 一节"))?;
+    let start = match lines.iter().position(|l| strip_comment(l).trim() == "[project]") {
+        Some(pos) => pos,
+        None => {
+            if !lines.is_empty() && !lines.last().unwrap().trim().is_empty() {
+                lines.push(String::new());
+            }
+            lines.push("[project]".to_string());
+            lines.len() - 1
+        }
+    };
     let mut end = lines.iter().skip(start + 1).position(|l| strip_comment(l).trim().starts_with('[')).map(|p| p + start + 1).unwrap_or(lines.len());
     if dir_trimmed.is_empty() {
         if let Some(dir_idx) = (start + 1..end).find(|&i| strip_comment(&lines[i]).split_once('=').is_some_and(|(k, _)| k.trim() == "dir")) {
@@ -394,7 +412,10 @@ fn write_project(path: &Path, form: &ProjectForm) -> anyhow::Result<()> {
                     _ => format!("{key} = {value}"),
                 };
             }
-            None => lines.insert(start + 1, format!("{key} = {value}")),
+            None => {
+                lines.insert(end, format!("{key} = {value}"));
+                end += 1;
+            }
         }
     }
     let mut out = lines.join("\r\n");
@@ -430,7 +451,25 @@ fn write_project(path: &Path, form: &ProjectForm) -> anyhow::Result<()> {
 #[derive(Clone, Debug, Default)]
 struct Rec {
     pid: u32,
+    start_ticks: Option<u64>,
     log: String,
+}
+
+fn sample_matches_ticks(s: &winsys::ProcSample, recorded_ticks: Option<u64>) -> bool {
+    let (Some(want), Some(created)) = (recorded_ticks, s.created) else {
+        return true;
+    };
+    let Ok(dur) = created.duration_since(SystemTime::UNIX_EPOCH) else {
+        return true;
+    };
+    let unix_100ns = dur.as_secs().saturating_mul(10_000_000).saturating_add((dur.subsec_nanos() / 100) as u64);
+    let actual_utc_ticks = unix_100ns.saturating_add(621_355_968_000_000_000);
+    actual_utc_ticks.abs_diff(want) < 20_000_000
+}
+
+fn sample_for_rec(r: &Rec) -> Option<winsys::ProcSample> {
+    winsys::proc_sample(r.pid)
+        .filter(|s| s.alive && sample_matches_ticks(s, r.start_ticks))
 }
 
 fn read_state(root: &Path) -> HashMap<String, Rec> {
@@ -438,7 +477,15 @@ fn read_state(root: &Path) -> HashMap<String, Rec> {
     let Ok(bytes) = std::fs::read(root.join("run").join("state.json")) else { return out };
     let Ok(j) = Json::parse(&String::from_utf8_lossy(&bytes)) else { return out };
     for (name, v) in j.get("services").entries() {
-        out.insert(name.clone(), Rec { pid: v.get("pid").u64().unwrap_or(0) as u32, log: v.get("log").text() });
+        let start_ticks = v.get("startTicks").text().trim().parse::<u64>().ok().filter(|&t| t > 0);
+        out.insert(
+            name.clone(),
+            Rec {
+                pid: v.get("pid").u64().unwrap_or(0) as u32,
+                start_ticks,
+                log: v.get("log").text(),
+            },
+        );
     }
     out
 }
@@ -1066,11 +1113,11 @@ try {{
         let id = self.next_job;
         self.next_job += 1;
         self.send(UiEvent::JobStarted { id, kind: JobKind::RebuildRooms });
+        let before_gen = self.room().generation;
         let posted = http::post(port, "/api/v1/rooms/rebuild", "{}", Duration::from_secs(20));
         match posted {
             Ok(r) if r.ok() => {
                 self.job_line("已请求重新初始化房间模型（POST /api/v1/rooms/rebuild）");
-                let before_gen = self.room().generation;
                 self.job = Some(Job { id, kind: JobKind::RebuildRooms, started: Instant::now(), lines: Vec::new(), log: None, repause_after: false, fresh: false, dbs: Vec::new() });
                 self.spawn_room_watch(id, port, before_gen);
             }
@@ -1132,7 +1179,9 @@ try {{
                     return;
                 }
                 let settled = matches!(room.status.as_str(), "ready" | "degraded") && !room.edge;
-                let moved = seen_busy || (!before_gen.is_empty() && room.generation != before_gen) || polls >= 3;
+                let moved = seen_busy
+                    || (!before_gen.is_empty() && room.generation != before_gen)
+                    || (before_gen.is_empty() && polls >= 6);
                 if settled && moved {
                     let _ = tx.send(Msg::JobLine(id, room.summary_line()));
                     let _ = tx.send(Msg::JobDone(id, 0));
@@ -1146,16 +1195,34 @@ try {{
         let id = self.next_job;
         self.next_job += 1;
         self.send(UiEvent::JobStarted { id, kind: JobKind::Configure });
-        let running = read_state(&self.root).values().any(|r| winsys::proc_sample(r.pid).is_some_and(|s| s.alive));
+        let running = read_state(&self.root).values().any(|r| sample_for_rec(r).is_some());
         let result = if running {
             Err(anyhow::anyhow!("有服务在运行：先全部停止，才能改工程参数"))
-        } else if !self.cfg_path.is_file() {
-            Err(anyhow::anyhow!("运行目录里没有 stack.toml：{}", self.cfg_path.display()))
         } else {
-            write_project(&self.cfg_path, &form)
+            let mut copy_err: Option<anyhow::Error> = None;
+            if !self.cfg_path.is_file() {
+                let def_path = self.root.join("stack.default.toml");
+                if def_path.is_file() {
+                    match std::fs::copy(&def_path, &self.cfg_path) {
+                        Ok(_) => self.job_line(format!("已从 {} 初始化 stack.toml", def_path.display())),
+                        Err(e) => copy_err = Some(anyhow::anyhow!("从 stack.default.toml 初始化 stack.toml 失败：{e}")),
+                    }
+                }
+            }
+            if let Some(err) = copy_err {
+                Err(err)
+            } else if !self.cfg_path.is_file() {
+                Err(anyhow::anyhow!("运行目录里没有 stack.toml：{}", self.cfg_path.display()))
+            } else {
+                write_project(&self.cfg_path, &form)
+            }
         };
         match result {
             Ok(()) => {
+                #[cfg(feature = "remote")]
+                if let Err(e) = deploy_agent::stackcfg::sync_work_dboptions(&self.root, &self.cfg_path) {
+                    self.job_line(format!("同步 DbOption.toml 提示：{e}"));
+                }
                 self.cfg = parse_stack_toml(&self.cfg_path);
                 self.shared.inner.lock().unwrap_or_else(|e| e.into_inner()).cfg = self.cfg.clone();
                 self.job_line(format!("已写入 {} 的 [project]", self.cfg_path.display()));
@@ -1646,7 +1713,7 @@ impl Poller {
             let port = cfg.ports[i];
             let enabled = cfg.enabled[i];
             let rec = state.get(name).cloned();
-            let sample = rec.as_ref().and_then(|r| winsys::proc_sample(r.pid)).filter(|s| s.alive);
+            let sample = rec.as_ref().and_then(sample_for_rec);
             let listener = owners.get(&port).copied();
             let health = healths[i].take().unwrap_or_else(|| Health {
                 ok: false,
@@ -2354,6 +2421,44 @@ mod tests {
         let mut w = worker_at(&root);
         w.resume_pause_mark();
         assert!(!w.pending_initial_pause, "记号删了，再起来不再等暂停");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_project_and_parse_stack_toml_handle_missing_keys_escaped_quotes_and_disabled_db() {
+        let root = fresh_root("write-proj-no-dup");
+        let p = root.join("stack.toml");
+        // 原 [project] 只有 mdb 在最后，缺失多个前序键时插入不能把 mdb 挤出范围产生重复键
+        std::fs::write(&p, "[database]\nenabled = false\nport = 8009\n\n[project]\nmdb = \"ALL\" # 尾部注释\n\n[backend]\nenabled = false\nport = 8022\n").unwrap();
+        let cfg0 = parse_stack_toml(&p);
+        assert_eq!(cfg0.enabled, [false, false, false, false], "database 与 backend 的 enabled = false 应生效");
+
+        let form = ProjectForm {
+            e3d_root: "D:\\AVEVA\\Projects".into(),
+            name: "AMS".into(),
+            dir: "AMS_DIR".into(),
+            code: "1516".into(),
+            mdb: "ALL".into(),
+            e3d_version: "e3d31".into(),
+        };
+        write_project(&p, &form).unwrap();
+        let saved = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(saved.matches("mdb =").count(), 1, "mdb 不能被重复插入：{saved}");
+        let cfg1 = parse_stack_toml(&p);
+        assert_eq!(cfg1.project.name, "AMS");
+        assert_eq!(cfg1.project.dir, "AMS_DIR");
+        assert_eq!(cfg1.project.code, "1516");
+        assert_eq!(strip_comment("name = \"a\\\"#b\" # comment").trim(), "name = \"a\\\"#b\"");
+
+        // 没有 [project] 节时自动补建
+        let p2 = root.join("stack2.toml");
+        std::fs::write(&p2, "[database]\nport = 8009\n").unwrap();
+        write_project(&p2, &form).unwrap();
+        assert_eq!(parse_stack_toml(&p2).project.name, "AMS");
+
+        // PID 复用保护：当前进程真实活着，但伪造一个远古 startTicks 时不认作本套运行中进程
+        let cur_rec_mismatch = Rec { pid: std::process::id(), start_ticks: Some(630_000_000_000_000_000), log: String::new() };
+        assert!(sample_for_rec(&cur_rec_mismatch).is_none(), "startTicks 不匹配时应判定 PID 已复用");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

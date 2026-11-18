@@ -125,15 +125,30 @@ pub enum ReadError {
     Status(u16, &'static str),
 }
 
-pub async fn read_request(stream: &mut TcpStream, peer: SocketAddr, local: SocketAddr, timeout: Duration) -> Result<Request, ReadError> {
-    read_inner(stream, peer, local, timeout).await
+/// 已读完请求头、尚未读完请求体的中间态（供服务端先鉴权再读大请求体，防未授权内存放大）。
+pub struct PendingBody {
+    pub len: usize,
+    pub limit: usize,
+    pub head_deadline: tokio::time::Instant,
+    pub pre_read: Vec<u8>,
 }
 
-async fn read_inner(stream: &mut TcpStream, peer: SocketAddr, local: SocketAddr, timeout: Duration) -> Result<Request, ReadError> {
+pub async fn read_request(stream: &mut TcpStream, peer: SocketAddr, local: SocketAddr, timeout: Duration) -> Result<Request, ReadError> {
+    let (mut req, pending) = read_head(stream, peer, local, timeout).await?;
+    read_body(stream, &mut req, pending, timeout).await?;
+    Ok(req)
+}
+
+pub async fn read_head(
+    stream: &mut TcpStream,
+    peer: SocketAddr,
+    local: SocketAddr,
+    timeout: Duration,
+) -> Result<(Request, PendingBody), ReadError> {
     let mut buf: Vec<u8> = Vec::with_capacity(2048);
     let mut chunk = [0u8; 4096];
     let head_deadline = tokio::time::Instant::now() + timeout;
-    let (head_len, mut req) = loop {
+    let (head_len, req) = loop {
         let n = match tokio::time::timeout_at(head_deadline, stream.read(&mut chunk)).await {
             Ok(Ok(n)) => n,
             _ => return Err(ReadError::Gone),
@@ -178,14 +193,32 @@ async fn read_inner(stream: &mut TcpStream, peer: SocketAddr, local: SocketAddr,
     if len > limit {
         return Err(ReadError::Status(413, "请求体太大"));
     }
+    let pre_read = buf.split_off(head_len);
+    Ok((req, PendingBody { len, limit, head_deadline, pre_read }))
+}
+
+pub async fn read_body(
+    stream: &mut TcpStream,
+    req: &mut Request,
+    pending: PendingBody,
+    timeout: Duration,
+) -> Result<(), ReadError> {
+    let PendingBody { len, limit, head_deadline, mut pre_read } = pending;
+    if len == 0 {
+        req.body = Vec::new();
+        return Ok(());
+    }
     let is_upload = limit > MAX_BODY;
     let body_max_deadline = if is_upload {
         tokio::time::Instant::now() + (timeout * 10).max(Duration::from_secs(300))
     } else {
         head_deadline
     };
-    let mut body = buf.split_off(head_len);
-    while body.len() < len {
+    let mut chunk = [0u8; 8192];
+    if pre_read.len() < len {
+        pre_read.reserve(len - pre_read.len());
+    }
+    while pre_read.len() < len {
         let now = tokio::time::Instant::now();
         if now >= body_max_deadline {
             return Err(ReadError::Gone);
@@ -202,11 +235,11 @@ async fn read_inner(stream: &mut TcpStream, peer: SocketAddr, local: SocketAddr,
         if n == 0 {
             return Err(ReadError::Gone);
         }
-        body.extend_from_slice(&chunk[..n]);
+        pre_read.extend_from_slice(&chunk[..n]);
     }
-    body.truncate(len);
-    req.body = body;
-    Ok(req)
+    pre_read.truncate(len);
+    req.body = pre_read;
+    Ok(())
 }
 
 pub async fn write_response(stream: &mut TcpStream, resp: &Response) -> std::io::Result<()> {

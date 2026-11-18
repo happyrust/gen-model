@@ -449,16 +449,37 @@ impl SvcUpgradeManager {
         finalize: bool,
         data: &[u8],
     ) -> anyhow::Result<Option<ServiceVersionEntry>> {
+        self.upload_chunk_checked(svc, rel_path, offset, total, reset, finalize, None, data)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_chunk_checked(
+        &self,
+        svc: &str,
+        rel_path: &str,
+        offset: u64,
+        total: Option<u64>,
+        reset: bool,
+        finalize: bool,
+        expected_sha256: Option<&str>,
+        data: &[u8],
+    ) -> anyhow::Result<Option<ServiceVersionEntry>> {
         if !is_valid_service(svc) {
             anyhow::bail!("不支持的服务：{svc}");
         }
         let total = total.ok_or_else(|| anyhow::anyhow!("缺少 total 参数（文件总字节数）"))?;
-        if total == 0 || total > MAX_STAGE_BYTES {
-            anyhow::bail!("total 必须大于 0 且不超过 {} MiB", MAX_STAGE_BYTES / (1024 * 1024));
+        if (total == 0 && svc != "frontend") || total > MAX_STAGE_BYTES {
+            anyhow::bail!("total 必须大于 0（前端静态文件除外）且不超过 {} MiB", MAX_STAGE_BYTES / (1024 * 1024));
+        }
+        if total == 0 && (offset != 0 || !data.is_empty()) {
+            anyhow::bail!("0 字节文件的 offset 和分块长度都必须为 0");
         }
         let end = offset.checked_add(data.len() as u64).ok_or_else(|| anyhow::anyhow!("offset + 分块大小溢出"))?;
         if end > total {
             anyhow::bail!("offset ({offset}) + 分块大小 ({}) 超过 total ({total})", data.len());
+        }
+        if finalize && end != total {
+            anyhow::bail!("最后一个分块尚未到达文件末尾（已收 {end} / 总长 {total}）");
         }
         let safe_rel = sanitize_rel_path(rel_path)?;
         let _guard = self.op_lock.lock().map_err(|_| anyhow::anyhow!("暂存锁异常"))?;
@@ -474,9 +495,16 @@ impl SvcUpgradeManager {
         let mut f = fs::OpenOptions::new().create(true).read(true).write(true).open(&file_path)?;
         if offset == 0 {
             f.set_len(0)?;
+        } else {
+            let cur_len = f.metadata()?.len();
+            if cur_len != offset {
+                anyhow::bail!("分块偏移不连续：当前已收 {cur_len} 字节，收到 offset={offset}");
+            }
         }
-        f.seek(SeekFrom::Start(offset))?;
-        f.write_all(data)?;
+        if !data.is_empty() {
+            f.seek(SeekFrom::Start(offset))?;
+            f.write_all(data)?;
+        }
         if end == total {
             f.set_len(total)?;
         }
@@ -485,7 +513,15 @@ impl SvcUpgradeManager {
 
         if finalize {
             self.finalize_stage(svc, Some(&safe_rel))?;
-            Ok(Some(self.entry_for(svc)))
+            let entry = self.entry_for(svc);
+            if let Some(want) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+                let got = entry.staged.as_ref().map(|s| s.sha256.as_str()).unwrap_or("");
+                if !got.eq_ignore_ascii_case(want) {
+                    let _ = fs::remove_file(stage_dir.join("staged.json"));
+                    anyhow::bail!("暂存文件 SHA-256 校验不一致：期望 {want}，实际 {got}");
+                }
+            }
+            Ok(Some(entry))
         } else {
             Ok(None)
         }
@@ -794,12 +830,21 @@ impl SvcUpgradeManager {
             on_log(&format!("[升级 {title}] 清理暂存目录警告：{e}"));
         }
 
+        let updated_entry = self.entry_for(svc);
+        self.sync_installed_release_json(svc, &target, &updated_entry.installed);
         on_log(&format!("[升级 {title}] ✓ 升级完成"));
-        Ok(self.entry_for(svc))
+        Ok(updated_entry)
     }
 
     /// 回滚到上一版备份。
-    pub fn rollback<F>(&self, svc: &str, auto_start: bool, mut on_log: F) -> anyhow::Result<ServiceVersionEntry>
+    pub fn rollback<F>(&self, svc: &str, auto_start: bool, on_log: F) -> anyhow::Result<ServiceVersionEntry>
+    where
+        F: FnMut(&str),
+    {
+        self.rollback_with_force(svc, false, auto_start, on_log)
+    }
+
+    pub fn rollback_with_force<F>(&self, svc: &str, force: bool, auto_start: bool, mut on_log: F) -> anyhow::Result<ServiceVersionEntry>
     where
         F: FnMut(&str),
     {
@@ -820,12 +865,12 @@ impl SvcUpgradeManager {
         let was_running = if has_stack_ps1 {
             for &dep in crate::state::dependents(svc_enum) {
                 on_log(&format!("[回滚 {title}] 1/3 停止上游依赖服务 {}...", dep.title()));
-                if self.ps_stop_service(dep.as_str(), true, &mut on_log)? {
+                if self.ps_stop_service(dep.as_str(), force, &mut on_log)? {
                     stopped_dependents.push(dep);
                 }
             }
             on_log(&format!("[回滚 {title}] 1/3 停止运行中的 {title}..."));
-            self.ps_stop_service(svc, true, &mut on_log)?
+            self.ps_stop_service(svc, force, &mut on_log)?
         } else {
             false
         };
@@ -849,8 +894,92 @@ impl SvcUpgradeManager {
                 self.ps_start_service(dep.as_str(), &mut on_log)?;
             }
         }
+        let updated_entry = self.entry_for(svc);
+        self.sync_installed_release_json(svc, &target, &updated_entry.installed);
         on_log(&format!("[回滚 {title}] ✓ 回滚完成"));
-        Ok(self.entry_for(svc))
+        Ok(updated_entry)
+    }
+
+    /// 若安装根存在 `release.json`，单服务升级/回滚后同步更新其中该服务的文件指纹，避免后续整包升级误判本机冲突。
+    fn sync_installed_release_json(&self, svc: &str, target: &Path, info: &ArtifactVersionInfo) {
+        let rj_path = self.root.join("release.json");
+        let Ok(raw) = fs::read_to_string(&rj_path) else { return };
+        let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')) else { return };
+        let Ok(rel) = target.strip_prefix(&self.root) else { return };
+        let rel_unix = rel.display().to_string().replace('\\', "/");
+        if rel_unix.is_empty() {
+            return;
+        }
+        let want_comp_id = match svc {
+            "database" => "database",
+            "backend" => "backend",
+            "rs_server" => "rs-server",
+            "frontend" => "plant3d-web",
+            _ => "",
+        };
+        if let Some(files_arr) = doc.get_mut("files").and_then(|v| v.as_array_mut()) {
+            if svc == "frontend" && target.is_dir() {
+                let prefix = format!("{}/", rel_unix.trim_end_matches('/'));
+                files_arr.retain(|item| {
+                    item.get("path")
+                        .and_then(|p| p.as_str())
+                        .is_none_or(|p| !p.eq_ignore_ascii_case(&rel_unix) && !p.to_ascii_lowercase().starts_with(&prefix.to_ascii_lowercase()))
+                });
+                if let Ok(mut disk_files) = collect_files_capped(target, MAX_SCAN_FILES) {
+                    disk_files.sort();
+                    for fp in disk_files {
+                        if let Ok(f_rel) = fp.strip_prefix(&self.root)
+                            && let Ok(md) = fs::metadata(&fp)
+                            && let Ok(sha) = crate::upgrade_store::file_sha256(&fp)
+                        {
+                            files_arr.push(serde_json::json!({
+                                "path": f_rel.display().to_string().replace('\\', "/"),
+                                "bytes": md.len(),
+                                "sha256": sha,
+                            }));
+                        }
+                    }
+                }
+            } else if info.exists && !info.sha256.is_empty() {
+                let mut hit = false;
+                for item in files_arr.iter_mut() {
+                    if item.get("path").and_then(|p| p.as_str()).is_some_and(|p| p.eq_ignore_ascii_case(&rel_unix)) {
+                        item["bytes"] = serde_json::json!(info.bytes);
+                        item["sha256"] = serde_json::json!(info.sha256);
+                        hit = true;
+                        break;
+                    }
+                }
+                if !hit {
+                    files_arr.push(serde_json::json!({
+                        "path": rel_unix,
+                        "bytes": info.bytes,
+                        "sha256": info.sha256,
+                    }));
+                }
+            }
+        }
+        if !want_comp_id.is_empty()
+            && info.exists
+            && !info.sha256.is_empty()
+            && let Some(comps) = doc.get_mut("components").and_then(|v| v.as_array_mut())
+        {
+            for c in comps.iter_mut() {
+                if c.get("id").and_then(|x| x.as_str()) == Some(want_comp_id) {
+                    c["sha256"] = serde_json::json!(info.sha256);
+                    c["bytes"] = serde_json::json!(info.bytes);
+                    if !info.version.is_empty() {
+                        c["version"] = serde_json::json!(info.version);
+                    }
+                }
+            }
+        }
+        if let Ok(text) = serde_json::to_string_pretty(&doc) {
+            let tmp = self.root.join("release.json.svc-sync.tmp");
+            if fs::write(&tmp, format!("{text}\n")).is_ok() {
+                let _ = fs::rename(&tmp, &rj_path);
+            }
+        }
     }
 
     fn save_backup(&self, svc: &str, target: &Path, info: &ArtifactVersionInfo, backup_dir: &Path) -> anyhow::Result<bool> {
@@ -2008,5 +2137,59 @@ function Stop-Stack($m, $c) { throw $m }
         scan_binary_window("rs_server", &fake, &mut info);
         assert_eq!(info.commit, "c0b2af7-dirty");
         assert_eq!(info.build_id, "rs-server c0b2af7-dirty");
+    }
+
+    #[test]
+    fn upload_chunk_supports_zero_byte_rejects_gaps_checks_sha_and_syncs_release_json() {
+        let root = fresh_dir("svc-upload-checks");
+        let mgr = SvcUpgradeManager::new(root.clone());
+
+        // 1. 前端目录含 0 字节文件不报错
+        mgr.upload_chunk("frontend", "www/.gitkeep", 0, Some(0), true, false, b"").unwrap();
+        let entry_fe = mgr
+            .upload_chunk("frontend", "www/index.html", 0, Some(11), false, true, b"<h1>hi</h1>")
+            .unwrap()
+            .unwrap();
+        assert!(entry_fe.staged.is_some());
+
+        // 2. 分块偏移不连续（漏块）直接拦截
+        mgr.upload_chunk("backend", "aios-database.exe", 0, Some(10), true, false, b"1234").unwrap();
+        let gap_err = mgr
+            .upload_chunk("backend", "aios-database.exe", 6, Some(10), false, true, b"7890")
+            .unwrap_err()
+            .to_string();
+        assert!(gap_err.contains("不连续"), "{gap_err}");
+
+        // 3. expected_sha256 不一致拦截，一致放行，且升级后同步更新 release.json
+        let bad_sha = mgr.upload_chunk_checked("backend", "aios-database.exe", 0, Some(6), true, true, Some(&"0".repeat(64)), b"newbin");
+        assert!(bad_sha.is_err());
+
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::write(root.join("bin/aios-database.exe"), b"oldbin").unwrap();
+        let old_sha = crate::upgrade_store::file_sha256(&root.join("bin/aios-database.exe")).unwrap();
+        fs::write(
+            root.join("release.json"),
+            serde_json::json!({
+                "name": "pkg",
+                "version": "v1",
+                "channel": "rc",
+                "created_at": "2026-11-17T00:00:00Z",
+                "components": [{"id": "backend", "title": "后端", "version": "0.1.0", "path": "bin/aios-database.exe", "sha256": old_sha, "bytes": 6}],
+                "files": [{"path": "bin/aios-database.exe", "bytes": 6, "sha256": old_sha}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let new_bytes = b"newbin-v2";
+        let want_sha = crate::upgrade_apply::sha256_hex(new_bytes);
+        mgr.upload_chunk_checked("backend", "aios-database.exe", 0, Some(new_bytes.len() as u64), true, true, Some(&want_sha), new_bytes)
+            .unwrap();
+        mgr.apply_upgrade("backend", false, false, |_| {}).unwrap();
+
+        let disk = crate::upgrade_store::installed_manifest(&root).unwrap();
+        let f_entry = disk.files.iter().find(|f| f.path == "bin/aios-database.exe").unwrap();
+        assert_eq!(f_entry.sha256, want_sha, "单服务升级后同步更新 release.json，防后续整包判冲突");
+        let _ = fs::remove_dir_all(&root);
     }
 }

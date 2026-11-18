@@ -25,21 +25,32 @@ function svcPushUse(method, urlPath) {
   return use;
 }
 
-async function buildSvcPushHeaders(bodyBytes, base, ep, method, urlPath) {
+async function buildUpgradeUseHeaders(bodyBytes, base, ep, signUse) {
   if (base !== activeBase || ep !== switchEpoch) {
     throw new Error('已切换服务器，操作已中止');
   }
   const keySlot = base || '';
   const rawKey = (upgradeKeys[keySlot] || (byId('up-key-input') ? byId('up-key-input').value : '') || '').trim();
   if (rawKey) upgradeKeys[keySlot] = rawKey;
-  const inv = upgradeInventory[keySlot];
+  let inv = upgradeInventory[keySlot];
+  if ((!inv || inv._err) && typeof loadUpgradeInventory === 'function' && base === activeBase) {
+    await loadUpgradeInventory();
+    if (base !== activeBase || ep !== switchEpoch) {
+      throw new Error('已切换服务器，操作已中止');
+    }
+    inv = upgradeInventory[keySlot];
+  }
   const invKnown = inv && !inv._err;
   const srvId = invKnown ? String(inv.key_id || '').toLowerCase() : '';
-  // 免密钥是缺省：服务端没设密钥、也没填密钥时，不签名、不领 nonce
-  if (!rawKey && invKnown && !srvId && inv.enabled) {
+  const keyDisabledByPolicy = invKnown && inv.managed !== false && !inv.enabled;
+  // 免密钥是缺省：服务端没设密钥、也没填密钥时（包括无 release.json 的手工目录），不签名、不领 nonce
+  if (!rawKey && invKnown && !srvId && !keyDisabledByPolicy) {
     return {};
   }
   if (!rawKey) {
+    if (keyDisabledByPolicy) {
+      throw new Error('服务端要求升级密钥（[upgrade] require_key = true）但没有 upgrade.key');
+    }
     const inp = byId('up-key-input');
     if (inp && !byId('svc-upgrade-modal').classList.contains('hidden')) inp.focus();
     throw new Error(srvId ? '这台要求升级密钥：请填入 64 位十六进制密钥' : '请先填入 64 位十六进制升级密钥');
@@ -52,7 +63,7 @@ async function buildSvcPushHeaders(bodyBytes, base, ep, method, urlPath) {
   }
   const keyId = sha256Hex(keyBytes).slice(0, 8);
   if (invKnown) {
-    if (!inv.enabled) {
+    if (keyDisabledByPolicy) {
       throw new Error('服务端要求升级密钥（[upgrade] require_key = true）但没有 upgrade.key');
     }
     if (srvId && keyId !== srvId) {
@@ -69,13 +80,17 @@ async function buildSvcPushHeaders(bodyBytes, base, ep, method, urlPath) {
     throw new Error('服务器未返回升级一次性随机数');
   }
   const bodySha = sha256Hex(bodyBytes);
-  const signPayload = `aios-upgrade-v1\n${svcPushUse(method, urlPath)}\n${nonceRes.nonce}\n${bodySha}`;
+  const signPayload = `aios-upgrade-v1\n${signUse}\n${nonceRes.nonce}\n${bodySha}`;
   const sig = hmacSha256(keyBytes, signPayload);
   return {
     'X-Upgrade-Key-Id': keyId,
     'X-Upgrade-Nonce': nonceRes.nonce,
     'X-Upgrade-Signature': sig
   };
+}
+
+async function buildSvcPushHeaders(bodyBytes, base, ep, method, urlPath) {
+  return await buildUpgradeUseHeaders(bodyBytes, base, ep, svcPushUse(method, urlPath));
 }
 
 function localKeyIdSafe(id) {
@@ -143,7 +158,10 @@ async function uploadLocalSelectionToStage(svc, base, ep) {
       const u8 = total === 0 ? new Uint8Array(0) : new Uint8Array(await file.slice(off, end).arrayBuffer());
       const fin = end >= total ? 1 : 0;
       const rst = first ? 1 : 0;
-      const qs = `service=${encodeURIComponent(svc)}&rel_path=${encodeURIComponent(file.name)}&offset=${off}&total=${total}&reset=${rst}&finalize=${fin}`;
+      const wantSha = (fin && !/\.zip$/i.test(file.name) && localCmp.artifact && localCmp.artifact.sha256)
+        ? `&sha256=${encodeURIComponent(localCmp.artifact.sha256)}`
+        : '';
+      const qs = `service=${encodeURIComponent(svc)}&rel_path=${encodeURIComponent(file.name)}&offset=${off}&total=${total}&reset=${rst}&finalize=${fin}${wantSha}`;
       setUploadProgress(total ? (end * 100 / total) : 100, `正在推送 ${file.name} (${fmtBytesMB(end)} / ${fmtBytesMB(total)})`);
       lastRes = await uploadChunkRaw('/v1/services/upload?' + qs, u8, base, ep);
       first = false;
@@ -206,7 +224,207 @@ async function pushSelectedToStage() {
   }
 }
 
+async function waitUpgradeJobResilient(jobId, base, ep) {
+  const end = Date.now() + 600000;
+  let transientErrors = 0;
+  while (Date.now() < end) {
+    if (base !== activeBase || ep !== switchEpoch) throw new Error('已切换服务器，等待已中止');
+    try {
+      const res = await api('/v1/jobs/' + encodeURIComponent(jobId), { silentAuth: true }, base);
+      transientErrors = 0;
+      const j = res.job || res;
+      if (j && j.state && j.state !== 'running' && j.state !== 'queued') {
+        if (j.exit_code !== 0) {
+          throw new Error(j.message || `升级任务 #${jobId} 未成功（退出码 ${j.exit_code}）`);
+        }
+        return j;
+      }
+    } catch (e) {
+      if (e && e.status && e.status >= 400 && e.status < 500) throw e;
+      transientErrors++;
+      if (transientErrors > 25) throw e;
+    }
+    await sleep(1200);
+  }
+  throw new Error('等待整包升级任务超时');
+}
+
+async function uploadReleaseBlob(session, sha, totalBytes, sourceBytesOrFile, base, ep, onSentDelta) {
+  const CHUNK = 4 * 1024 * 1024;
+  let off = 0;
+  while (off < totalBytes || totalBytes === 0) {
+    if (base !== activeBase || ep !== switchEpoch) throw new Error('已切换服务器，上传已中止');
+    const end = Math.min(off + CHUNK, totalBytes);
+    const u8 = sourceBytesOrFile instanceof Uint8Array
+      ? sourceBytesOrFile.subarray(off, end)
+      : (totalBytes === 0 ? new Uint8Array(0) : new Uint8Array(await sourceBytesOrFile.slice(off, end).arrayBuffer()));
+    const headers = { 'Content-Type': 'application/octet-stream', 'X-Client': 'web-dashboard' };
+    const tok = getTokenForBase(base);
+    if (tok) headers['Authorization'] = 'Bearer ' + tok;
+    const resp = await fetch((base || '') + `/v1/upgrade/sessions/${encodeURIComponent(session)}/blobs/${encodeURIComponent(sha)}?offset=${off}`, {
+      method: 'PUT',
+      headers,
+      body: u8
+    });
+    if (!resp.ok) {
+      const txt = await resp.text();
+      let d = {};
+      try { d = JSON.parse(txt); } catch (_) {}
+      throw new Error(d.message || d.error || ('上传分片失败 HTTP ' + resp.status));
+    }
+    onSentDelta(end - off);
+    off = end;
+    if (totalBytes === 0) break;
+  }
+}
+
+async function executeReleaseUpgrade() {
+  const base = activeBase, ep = switchEpoch;
+  const sel = releaseSelection;
+  if (!sel) {
+    toast('请先选择包含 release.json 的整包发布目录', 'bad');
+    return;
+  }
+  const incAgent = !!(byId('up-rel-inc-agent') && byId('up-rel-inc-agent').checked);
+  const allowStorage = !!(byId('up-rel-allow-storage') && byId('up-rel-allow-storage').checked);
+  const overwrite = !!(byId('up-rel-overwrite') && byId('up-rel-overwrite').checked);
+  const ignoreUnhealthy = !!(byId('up-rel-ignore-unhealthy') && byId('up-rel-ignore-unhealthy').checked);
+  const inv = upgradeInventory[base || ''];
+  const srvAgentKind = inv && inv.agent_exe ? inv.agent_exe.kind : 'headless';
+  const effectiveAgent = (incAgent && sel.agent && sel.agent.kind === srvAgentKind) ? sel.agent : null;
+
+  const ok = await askConfirm({
+    title: `整包升级到 ${sel.release.version}？`,
+    body: '会开启升级会话、按内容去重传输缺失分片，并在服务端安全暂停增量队列、替换文件与健康检查（失败自动回滚）。',
+    okLabel: '开始整包升级',
+    danger: true
+  });
+  if (!ok || base !== activeBase || ep !== switchEpoch) return;
+
+  setUpgradeBusy(true, '正在开启整包升级会话…');
+  try {
+    appendUpLog(`1/4 开启升级会话 (${sel.release.version})…`);
+    const created = await api('/v1/upgrade/sessions', { method: 'POST', body: '{}' }, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
+    const session = created.session;
+    const manifestObj = {
+      release: sel.release,
+      components: sel.components,
+      files: sel.files,
+      release_json: { bytes: sel.releaseJsonBytes.length, sha256: sel.releaseJsonSha }
+    };
+    if (effectiveAgent) manifestObj.agent = effectiveAgent;
+    const manifestStr = JSON.stringify(manifestObj);
+    const manifestBytes = new TextEncoder().encode(manifestStr);
+    appendUpLog(`2/4 提交发布清单并计算缺失分片 (${session})…`);
+    const mSig = await buildUpgradeUseHeaders(manifestBytes, base, ep, 'manifest:' + session);
+    const sessView = await api(`/v1/upgrade/sessions/${encodeURIComponent(session)}/manifest`, {
+      method: 'PUT',
+      body: manifestStr,
+      headers: mSig
+    }, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
+
+    const missing = Array.isArray(sessView.missing) ? sessView.missing : [];
+    const totalMissingBytes = Number(sessView.missing_bytes || 0);
+    let sentBytes = 0;
+    appendUpLog(`3/4 需传输缺失内容 ${missing.length} 份（共 ${fmtBytesMB(totalMissingBytes)}）…`);
+    for (let i = 0; i < missing.length; i++) {
+      const m = missing[i];
+      const sha = String(m.sha256 || '').toLowerCase();
+      let src = null;
+      if (sha === sel.releaseJsonSha) src = sel.releaseJsonBytes;
+      else if (sel.byShaHint.has(sha)) src = sel.byShaHint.get(sha);
+      if (!src) throw new Error(`本地所选目录找不到缺失内容 sha256=${sha}`);
+      setUploadProgress(totalMissingBytes ? (sentBytes * 100 / totalMissingBytes) : 100, `正在传输内容 ${i + 1}/${missing.length}`);
+      await uploadReleaseBlob(session, sha, Number(m.bytes || 0), src, base, ep, delta => {
+        sentBytes += delta;
+        setUploadProgress(totalMissingBytes ? Math.min(99, sentBytes * 100 / totalMissingBytes) : 99, `正在传输 ${fmtBytesMB(sentBytes)} / ${fmtBytesMB(totalMissingBytes)}`);
+      });
+    }
+
+    const overwriteList = overwrite && sessView.plan && Array.isArray(sessView.plan.conflicts) ? sessView.plan.conflicts : [];
+    const jobReq = {
+      kind: 'upgrade',
+      args: {
+        upgrade: {
+          session,
+          allow_storage_rebuild: allowStorage,
+          ignore_unhealthy: ignoreUnhealthy,
+          overwrite_modified: overwriteList
+        }
+      },
+      confirm: true,
+      note: 'web-release-upgrade'
+    };
+    const jobStr = JSON.stringify(jobReq);
+    const jobSig = await buildUpgradeUseHeaders(new TextEncoder().encode(jobStr), base, ep, 'job');
+    setUploadProgress(100, '4/4 正在服务端执行事务替换与服务校验…');
+    appendUpLog('4/4 已提交服务端升级任务，等待完成…');
+    const acc = await api('/v1/jobs', { method: 'POST', body: jobStr, headers: jobSig }, base);
+    const jid = acc.job_id != null ? acc.job_id : (acc.job && acc.job.id);
+    const done = await waitUpgradeJobResilient(jid, base, ep);
+    appendUpLog('✓ ' + (done.message || '整包升级完成'));
+    releaseSelection = null;
+    await refreshNow(base);
+    await loadUpgradeInventory();
+    await loadUpgradeHistory();
+    await loadServiceVersions(true);
+    toast('整包升级完成', 'ok');
+  } catch (e) {
+    if (base !== activeBase || ep !== switchEpoch) return;
+    appendUpLog('[整包升级失败] ' + e.message);
+    await loadUpgradeInventory();
+    await loadUpgradeHistory();
+    toast('整包升级失败: ' + e.message, 'bad');
+  } finally {
+    if (base === activeBase && ep === switchEpoch) setUpgradeBusy(false);
+    else upgradeBusy = false;
+  }
+}
+
+async function executeReleaseRollback() {
+  const base = activeBase, ep = switchEpoch;
+  const ok = await askConfirm({
+    title: '回滚最近一次整包升级？',
+    body: '会按上一次整包升级日志反向还原全部已替换文件及 release.json，并恢复服务状态。',
+    okLabel: '执行整包回滚',
+    danger: true
+  });
+  if (!ok || base !== activeBase || ep !== switchEpoch) return;
+
+  setUpgradeBusy(true, '正在执行整包回滚…');
+  setUploadProgress(50, '正在停止服务并还原上一版整包备份…');
+  try {
+    const jobReq = { kind: 'rollback', args: { upgrade: {} }, confirm: true, note: 'web-release-rollback' };
+    const jobStr = JSON.stringify(jobReq);
+    const jobSig = await buildUpgradeUseHeaders(new TextEncoder().encode(jobStr), base, ep, 'job');
+    const acc = await api('/v1/jobs', { method: 'POST', body: jobStr, headers: jobSig }, base);
+    const jid = acc.job_id != null ? acc.job_id : (acc.job && acc.job.id);
+    const done = await waitUpgradeJobResilient(jid, base, ep);
+    setUploadProgress(100, '整包回滚完成');
+    appendUpLog('✓ ' + (done.message || '整包回滚完成'));
+    await refreshNow(base);
+    await loadUpgradeInventory();
+    await loadUpgradeHistory();
+    await loadServiceVersions(true);
+    toast('整包回滚完成', 'ok');
+  } catch (e) {
+    if (base !== activeBase || ep !== switchEpoch) return;
+    appendUpLog('[整包回滚失败] ' + e.message);
+    await loadUpgradeHistory();
+    toast('整包回滚失败: ' + e.message, 'bad');
+  } finally {
+    if (base === activeBase && ep === switchEpoch) setUpgradeBusy(false);
+    else upgradeBusy = false;
+  }
+}
+
 async function pushAndUpgradeSelected() {
+  if (upgradeModalSvc === 'release') {
+    await executeReleaseUpgrade();
+    return;
+  }
   const svc = upgradeModalSvc, base = activeBase, ep = switchEpoch;
   const force = byId('up-force-stop').checked;
   const autoStart = byId('up-auto-start').checked;
@@ -256,7 +474,12 @@ async function pushAndUpgradeSelected() {
 }
 
 async function rollbackServiceVersion() {
+  if (upgradeModalSvc === 'release') {
+    await executeReleaseRollback();
+    return;
+  }
   const svc = upgradeModalSvc, base = activeBase, ep = switchEpoch;
+  const force = byId('up-force-stop').checked;
   const autoStart = byId('up-auto-start').checked;
   const ok = await askConfirm({
     title: `回滚 ${svc}？`,
@@ -270,7 +493,7 @@ async function rollbackServiceVersion() {
   setUploadProgress(50, `正在停止并恢复 ${svc} 备份…`);
   try {
     appendUpLog(`开始回滚 ${svc}…`);
-    const res = await postSvcSigned('/v1/services/rollback', { service: svc, auto_start: autoStart }, base, ep);
+    const res = await postSvcSigned('/v1/services/rollback', { service: svc, force, auto_start: autoStart }, base, ep);
     if (base !== activeBase || ep !== switchEpoch) return;
     if (res && Array.isArray(res.logs)) {
       for (const line of res.logs) appendUpLog(line);
