@@ -549,6 +549,23 @@ impl DirectSchema {
     /// 清单、重载 attlib，还要打几行 `[E3D schema]` 日志。只要路径的调用方在热路径上
     /// （`model_target` 身份核对是逐根跑的），那份加载就是纯浪费。
     ///
+    /// 进程级共享单例：与 [`template_dir_from_env`] 同一论证——env / DbOption 进程内不变，
+    /// 但 [`Self::open_from_env`] 每次都真开一遍 pack + attlib（~60ms；回放实测一窗 9 次）。
+    /// 热路径调用方拿共享的 `Arc`，探针与测试钩仍走 [`Self::open_from_env`]——它们要的是
+    /// 「此刻 env 下真开一遍」，给共享单例反而测不到重载。首调失败把错误信息钉住，之后照旧报。
+    pub fn shared() -> anyhow::Result<Arc<Self>> {
+        static SHARED: std::sync::OnceLock<Result<Arc<DirectSchema>, String>> =
+            std::sync::OnceLock::new();
+        match SHARED.get_or_init(|| {
+            Self::open_from_env()
+                .map(Arc::new)
+                .map_err(|error| format!("{error:#}"))
+        }) {
+            Ok(schema) => Ok(Arc::clone(schema)),
+            Err(message) => anyhow::bail!("{message}"),
+        }
+    }
+
     /// 缓存是安全的：解析只依赖 DbOption 的 `e3d_version`、[`SCHEMA_ROOT_ENV`]、
     /// [`TEMPLATE_DIR_ENV`] 与项目路径，四者在一个进程里都不变——设置模式改完配置是
     /// **重启**进程，不是就地重解。
