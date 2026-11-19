@@ -19,6 +19,7 @@ mod level;
 mod logs;
 mod misc;
 mod release_order;
+mod sites;
 mod status;
 mod upgrade;
 
@@ -27,6 +28,7 @@ pub use jobs::*;
 pub use logs::*;
 pub use misc::*;
 pub use release_order::*;
+pub use sites::*;
 pub use status::*;
 pub use upgrade::*;
 
@@ -86,6 +88,9 @@ pub mod paths {
     pub const UPGRADE_SESSIONS: &str = "/v1/upgrade/sessions";
     /// `?limit=10`：最近的升级 / 换回（设计 4.7）。
     pub const UPGRADE_HISTORY: &str = "/v1/upgrade/history";
+    /// `GET`：这台机器上的站点（规范 042）。`/v1/sites/<名字>/<原有路径去掉 /v1/ 之后的部分>` 是指定站点的写法，
+    /// 名字按 UTF-8 做百分号编码；不带站点的原有路径指默认站点。
+    pub const SITES: &str = "/v1/sites";
 }
 
 /// 每个端点的样例 JSON（`tests\fixtures\*.json` 的原文）。两端的单测引用这些常量，不写相对路径。
@@ -136,6 +141,9 @@ pub mod fixtures {
     /// 任务 `result.upgrade` 里的一份报告：成功、已换回、失败各一种写法。
     pub const UPGRADE_REPORT: &str = include_str!("../tests/fixtures/upgrade-report.json");
     pub const UPGRADE_REPORT_ROLLED_BACK: &str = include_str!("../tests/fixtures/upgrade-report-rolled-back.json");
+    // 多站点（规范 042）
+    /// 三个站点：配置好的默认站点、名字和文件夹名不一样的一个、文件夹不在了的一个（端口和服务数是 `null`）。
+    pub const SITES: &str = include_str!("../tests/fixtures/sites.json");
 }
 
 /// 把应答体解析成某个类型（客户端用；失败时的文字可以直接显示）。

@@ -6,6 +6,7 @@
 - 规矩：**只加字段不改版本**；改含义、删字段才把 `schema` 加一。2026-11-12 20:40 起冻结（类型名和字段只加不改）。
 - 22:0x 只加（`schema` 仍是 1）：摘要的 `stack` 多 `first_run`、`lock_command`（3.3）；模拟数据的 `/v1/ping` 能冒充别的协议版本（6.7）；夹具多一份 `status-summary-starting.json`。
 - 2026-11-19 只加（`schema` 仍是 1，Spec 038）：新端点 `GET /v1/rooms`（6.11）；`caps` 多 `rooms`（3.2）；状态的 `backend` 多 `room_generation`（3.3）；夹具多一份 `rooms.json`。
+- 2026-11-19 只加（`schema` 仍是 1，Spec 042）：新端点 `GET /v1/sites` 和带站点的路径写法 `/v1/sites/<名字>/…`（6.12）；能力名 `sites.v1`（这一版还不报）；错误码 `site_not_found`；夹具多一份 `sites.json`。
 - 文中主机一律写 `<服务器地址>`，没有真实地址、口令、令牌。
 
 ---
@@ -38,7 +39,7 @@
 | 400 | 请求认不出、参数不对（`bad_request`、`bad_manifest`） |
 | 401 | 令牌不对或没带（`unauthorized`），带 `WWW-Authenticate: Bearer realm="deploy-agent"` |
 | 403 | 升级/推包被拒绝：未生成升级密钥（`upgrade_disabled`）、指纹不匹配（`upgrade_key_mismatch`）、随机数失效（`upgrade_nonce`）、签名错误（`upgrade_signature`）、渠道或 `dirty` 策略拒绝（`channel_refused`） |
-| 404 | 没有这个端点 / 任务（`not_found`）；非 mock 身份下的 `/v1/debug/*` 也是 404；会话不存在或过期（`session_state`）；内容不在清单中（`not_in_manifest`） |
+| 404 | 没有这个端点 / 任务（`not_found`）；非 mock 身份下的 `/v1/debug/*` 也是 404；会话不存在或过期（`session_state`）；内容不在清单中（`not_in_manifest`）；带站点的路径里没有这个站点（`site_not_found`，6.12） |
 | 405 | 端点在、方法不对（`method_not_allowed`），带 `Allow` |
 | 409 | 忙（`busy`，带 `busy_job_id`）、危险操作没带 `confirm`（`confirm_required`）、有服务在跑或状态未就绪不许改配置（`services_running`）、后端没在跑（`backend_down`）、后端拒绝（`rejected`）、非发布包（`not_managed`）、会话状态不符（`session_state`）、分块偏移不匹配（`offset_mismatch`，同时返回 `have` 与 `ErrorBody` 字段）、无备份可回滚（`nothing_to_rollback`）、代理种类不匹配（`agent_kind_mismatch`） |
 | 411 / 413 / 431 | 分块请求体 / 体太大 / 头太大 |
@@ -56,7 +57,7 @@
 { "schema": 1, "agent_version": "0.1.0", "error": "busy", "message": "另一个任务（17）在跑，等它结束再操作", "busy_job_id": 17 }
 ```
 
-`error` 取值见 `deploy_dash_proto::error_code`（`unauthorized`、`bad_request`、`not_found`、`method_not_allowed`、`busy`、`confirm_required`、`services_running`、`backend_down`、`rejected`、`payload_too_large`、`headers_too_large`、`not_supported`、`not_ready`、`internal`）及 `deploy_dash_proto::upgrade_error_code`（`upgrade_disabled`、`upgrade_key_mismatch`、`upgrade_nonce`、`upgrade_signature`、`channel_refused`、`bad_manifest`、`not_managed`、`session_state`、`not_in_manifest`、`offset_mismatch`、`hash_mismatch`、`disk_full`、`nothing_to_rollback`、`agent_kind_mismatch`）。`message` 是给人看的中文，可以直接显示。`409 offset_mismatch` 同时返回 `ErrorBody` 字段和 `UpgradeBlobAck` 字段（`have`、`complete`、`sha256`、`schema`、`agent_version`）。〔出入〕设计稿 409 的体只有 `{ "busy_job_id" }`，这里统一成 `ErrorBody`。
+`error` 取值见 `deploy_dash_proto::error_code`（`unauthorized`、`bad_request`、`not_found`、`method_not_allowed`、`busy`、`confirm_required`、`services_running`、`backend_down`、`rejected`、`payload_too_large`、`headers_too_large`、`not_supported`、`not_ready`、`internal`）、`deploy_dash_proto::upgrade_error_code`（`upgrade_disabled`、`upgrade_key_mismatch`、`upgrade_nonce`、`upgrade_signature`、`channel_refused`、`bad_manifest`、`not_managed`、`session_state`、`not_in_manifest`、`offset_mismatch`、`hash_mismatch`、`disk_full`、`nothing_to_rollback`、`agent_kind_mismatch`）及 `deploy_dash_proto::site_error_code`（`site_not_found`，见 6.12）。`message` 是给人看的中文，可以直接显示。`409 offset_mismatch` 同时返回 `ErrorBody` 字段和 `UpgradeBlobAck` 字段（`have`、`complete`、`sha256`、`schema`、`agent_version`）。〔出入〕设计稿 409 的体只有 `{ "busy_job_id" }`，这里统一成 `ErrorBody`。
 
 ### 1.3 游标（日志、提示、任务输出共用）
 
@@ -84,6 +85,7 @@
 |---|---|---|---|
 | `GET /v1/ping` | 探活、版本协商（**不要令牌**） | `Ping` | `ping.json` |
 | `GET /v1/info` | 代理和这套部署的静态信息 | `AgentInfo` | `info.json` |
+| `GET /v1/sites` | 这台机器上的站点（6.12）〔新增〕 | `SiteList` | `sites.json` |
 | `GET /v1/status?since=&summary=` | 状态快照（长轮询） | `StatusSnapshot` / `StatusSummary` | `status.json`、`status-summary.json` |
 | `GET /v1/logs?source=&after=&max=&wait=` | 日志增量（`/v1/logs/<源>` 同义） | `LogsResponse` | `logs.json` |
 | `GET /v1/notices?after=&max=` | 提示（面板的 `UiEvent::Notice`）〔新增〕 | `NoticesResponse` | `notices.json` |
@@ -119,6 +121,8 @@
 | `POST /v1/debug/fixture` | 切固定场景（**只 mock**）〔新增〕 | `DebugResponse` | `debug-fixture.json`（请求） |
 
 错误体样例：`error-busy.json`、`error-unauthorized.json`。路径常量：`deploy_dash_proto::paths::*`。
+
+上表的路径都不带站点，指的是默认站点；指定站点的写法 `/v1/sites/<名字>/<原有路径去掉 /v1/ 之后的部分>` 见 6.12。
 
 没做（第二版）：`GET /v1/events`（SSE）、`GET /v1/fs/dirs`（白名单目录树）、`GET /v1/status/history`。
 
@@ -419,6 +423,37 @@
 
 **新旧混用**：老代理没有这个端点（404），`caps` 里也没有 `rooms`，客户端据此写「那台服务器上的面板服务版本较旧，不提供房间清单」；新代理连不给构件数的旧后端时 `counts = unsupported`、每行 `member_count` 是 `null`；连没有房间清单接口的后端时 `state = backend_too_old`。
 
+### 6.12 站点：`GET /v1/sites` 与带站点的路径〔新增〕
+
+一台机器上可以有多个站点（Spec 042），按工程名区分。**默认站点**是安装根那一个；其余站点各占 `<根>\sites\` 下的一个文件夹，各有自己的配置、数据、端口和一份程序。
+
+**不带站点的路径指默认站点。** 本文其余各节的路径都是这种写法，含义和行为不变，老客户端不用改。
+
+**带站点的写法**：`/v1/sites/<名字>/<原有路径去掉 /v1/ 之后的部分>`，查询串照旧。例：`/v1/sites/%E7%A4%BA%E4%BE%8B%20%E4%BA%8C%E6%9C%9F/status?summary=1` 是站点「示例 二期」的 `/v1/status?summary=1`。
+
+- `<名字>` 是站点名字（= 工程名）按 UTF-8 做百分号编码之后的**一段**（网页用 `encodeURIComponent`）。代理先按 `/` 切分、再解这一段；这一段里 `+` 就是加号，不当空格。解不出来（`%` 后面不是两位十六进制，或者解出来不是 UTF-8）回 400 `bad_request`。
+- 名字不分大小写，不管首尾空白。不是这台机器上的站点回 404 `site_not_found`——和 `not_found` 分开：不认这种路径的老代理回的是 `not_found`。
+- 鉴权、方法、请求体、应答都和去掉站点之后的那个路径一样（一律先过鉴权，再认站点名字）。`/v1/ping`（不要令牌，答的是代理自己）和 `/v1/sites` 自己没有带站点的写法，带了回 404 `not_found`。
+- 默认站点配置过之后有名字，带它的名字和不带是一回事；没配置时它没有名字，只能用不带站点的路径。
+
+**`GET /v1/sites`**：`SiteList`，样例 `sites.json`。`sites[]` 里默认站点排第一条，其余按登记的先后：
+
+| 字段 | 说明 |
+|---|---|
+| `name` | 站点名字；默认站点还没配置时是空串 |
+| `is_default` | 是不是默认站点；一份清单里有且只有一个 |
+| `state` | `configured`（配置过了）/ `unconfigured`（还没配置）/ `missing`（登记了，但文件夹不在了）；不认识的取值按「不知道」处理 |
+| `dir` | 在 `<根>\sites\` 下的文件夹名（名字里文件夹名不能有的字符换成了 `_`，所以不一定和名字一样）；默认站点是空串 |
+| `ports` | `{ database, backend, rs_server, frontend }`：配置里写的端口，服务没启用也列出来；读不到这个站点的配置是 `null` |
+| `version` | 这个站点装的程序版本（它自己那份 `release.json` 里的 `version`）；不知道是空串 |
+| `services` | `{ enabled, ok }`：启用了几个服务、其中几个正常（按代理最近一次采到的状态）；还没采到是 `null`，不是 0 |
+
+只认 `GET`，其余方法 405 并带 `Allow: GET`。读清单不改任何站点的状态序号。
+
+**能力**：`caps` 里有 `sites.v1` 才表示这台代理能新建站点、带站点的路径能指到默认站点以外的站点。**这一版还不报**：`GET /v1/sites` 只列默认站点一条，带站点的路径只认默认站点的名字。新建站点的接口和它的错误码做出来时再补进本节。
+
+**新旧混用**：老代理没有这些路径（404 `not_found`），`caps` 里也没有 `sites.v1`，客户端按「只有一个站点」处理，和今天一样。
+
 ---
 
 ## 7. 安全（服务端）
@@ -471,3 +506,4 @@
 | 24 | `summary=1` 只有套名、服务、磁盘 | 摘要的 `stack` 多 `first_run`、`lock_command` | 后台那几台分得出「未配置」「启动中」（fleet-ui 20:50 的请求） |
 | 25 | 没有 | mock 的 `/v1/ping` 能报别的 `schema`（6.7） | 自检要测得到「老代理」那句 |
 | 26 | 没有 | 新增 `GET /v1/rooms`（6.11）、`caps` 的 `rooms`、`backend.room_generation` | 网页的「房间」页要一份按需读的清单；不进状态轮询，读清单不拖慢状态刷新（Spec 038） |
+| 27 | 没有 | 新增 `GET /v1/sites`、带站点的路径写法 `/v1/sites/<名字>/…`（6.12）、能力名 `sites.v1`、错误码 `site_not_found` | 一台机器多个站点、按工程名区分（Spec 042）；不带站点的路径仍指默认站点，老客户端不受影响 |
