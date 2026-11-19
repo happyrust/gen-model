@@ -401,17 +401,22 @@ impl Watcher {
         let mut ok = false;
         let tasks = if ws.tasks.is_empty() { None } else { get(&ws.tasks, 8) };
         let queue = if ws.queue.is_empty() { None } else { get(&ws.queue, 6) };
+        let list = tasks.as_ref().map_or(&[][..], |t| if t.arr().is_empty() { t.get("tasks").arr() } else { t.arr() });
+        // 只读一页任务列表：最近完成照列，24 小时件数数不全就不报
+        let recent = crate::json::recent_tasks(list, SystemTime::now()).0;
         if let Some(q) = &queue {
             ok = true;
-            let (rows, held) = queue_rows(q.get("rows").arr());
-            self.send(UiEvent::BackendJobs(Box::new(BackendJobs { at: Instant::now(), paused: q.get("paused").bool().unwrap_or(false), rows, held, failures_24h: Vec::new(), upgrade: None })));
+            let (rows, held) = queue_rows(q.get("rows").arr(), q.at(&["node_generate_ingest", "active"]).arr());
+            let paused = q.get("paused").bool().unwrap_or(false);
+            let jobs = BackendJobs { at: Instant::now(), paused, rows, held, failures_24h: Vec::new(), upgrade: None, recent: recent.clone(), done_24h: None };
+            self.send(UiEvent::BackendJobs(Box::new(jobs)));
         }
-        if let Some(t) = &tasks {
+        if tasks.is_some() {
             ok = true;
-            let list = if t.arr().is_empty() { t.get("tasks").arr() } else { t.arr() };
             if queue.is_none() {
-                let (rows, held) = queue_rows(list);
-                self.send(UiEvent::BackendJobs(Box::new(BackendJobs { at: Instant::now(), paused: false, rows, held, failures_24h: Vec::new(), upgrade: None })));
+                let (rows, held) = queue_rows(list, &[]);
+                let jobs = BackendJobs { at: Instant::now(), paused: false, rows, held, failures_24h: Vec::new(), upgrade: None, recent, done_24h: None };
+                self.send(UiEvent::BackendJobs(Box::new(jobs)));
             }
             self.task_lines(list);
         }
@@ -507,14 +512,19 @@ fn backend_health(j: &Json) -> BackendHealth {
     health
 }
 
-/// `/api/v1/queue` 的 rows（或任务列表）→ 后端任务磁贴的行；不是在跑 / 排队的数进 held。
-fn queue_rows(list: &[Json]) -> (Vec<QueueRow>, u32) {
+/// `/api/v1/queue` 的 rows（或任务列表）→ 后端任务磁贴的行；挂起行留着并计数，其余不是在跑 / 排队的只进 held。
+/// `active` 是队列快照顶层的 `node_generate_ingest.active[]`（任务列表没有，传空）。
+fn queue_rows(list: &[Json], active: &[Json]) -> (Vec<QueueRow>, u32) {
     let mut held = 0;
     let mut rows = Vec::new();
     for r in list {
         let state = match r.get("state").str().unwrap_or("") {
             "running" => QueueState::Running,
             "queued" | "pending" => QueueState::Queued,
+            "held" => {
+                held += 1;
+                QueueState::Held
+            }
             _ => {
                 held += 1;
                 continue;
@@ -524,15 +534,12 @@ fn queue_rows(list: &[Json]) -> (Vec<QueueRow>, u32) {
             dbnum: r.get("dbnum").u64().unwrap_or(0) as u32,
             state,
             intent: match r.get("intent").str().unwrap_or("") {
-                "initialize" => "初始化".into(),
-                "apply_window" => "增量".into(),
-                "reinitialize" => "重新解析".into(),
-                "model_only" => "补模型".into(),
                 "" => r.get("kind").text(),
-                other => other.to_string(),
+                other => crate::json::intent_label(other),
             },
             phase: r.get("phase").text(),
             since: SystemTime::now(),
+            extra: crate::json::queue_row_extra(r, active),
         });
     }
     (rows, held)

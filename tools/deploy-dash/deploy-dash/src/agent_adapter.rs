@@ -315,15 +315,56 @@ fn backend_jobs(j: model::BackendJobs) -> agent::BackendJobs {
                 state: match r.state {
                     model::QueueState::Running => proto::QueueState::Running,
                     model::QueueState::Queued => proto::QueueState::Queued,
+                    model::QueueState::Held => proto::QueueState::Held,
                 },
                 intent: r.intent,
                 phase: r.phase,
                 since: r.since,
+                task_id: r.extra.task_id.clone(),
+                extra: row_extra(r.extra),
             })
             .collect(),
         held: j.held,
         failures_24h: j.failures_24h.into_iter().map(|f| agent::FailureState { at: f.at, dbnum: f.dbnum, message: f.message }).collect(),
         upgrade: j.upgrade,
+        recent: j
+            .recent
+            .into_iter()
+            .map(|d| proto::DoneRow {
+                dbnum: d.dbnum,
+                ok: d.ok,
+                intent: d.intent,
+                start_sesno: d.start_sesno,
+                end_sesno: d.end_sesno,
+                at: d.at.map(agent::timefmt::iso),
+                ms: d.ms,
+                note: d.note,
+            })
+            .collect(),
+        done_24h: j.done_24h.map(|(ok, failed)| proto::DoneCount { ok, failed }),
+    }
+}
+
+fn row_extra(x: model::QueueRowExtra) -> proto::QueueRowExtra {
+    proto::QueueRowExtra {
+        db_type: x.db_type,
+        start_sesno: x.start_sesno,
+        end_sesno: x.end_sesno,
+        model_start_sesno: x.model_start_sesno,
+        source: x.source,
+        waiting_on: x.waiting_on,
+        origin_refno: x.origin_refno,
+        pause_release: x.pause_release,
+        prerequisites: x.prerequisites.map(|p| proto::PrereqProgress { total: p.total, done: p.done, failed: p.failed, running_dbnum: p.running_dbnum }),
+        progress: x.progress.map(|p| proto::RowProgress {
+            stage: p.stage,
+            started_at: p.started_at,
+            data_done: p.data_done,
+            data_total: p.data_total,
+            units_done: p.units_done,
+            units_total: p.units_total,
+            units_failed: p.units_failed,
+        }),
     }
 }
 

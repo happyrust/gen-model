@@ -21,12 +21,13 @@ fn round_trip<T: DeserializeOwned + Serialize>(name: &str) -> T {
 }
 
 /// 端点 → 夹具。新增端点时在这里加一行，`every_fixture_is_covered` 会盯着。
-const COVERED: [&str; 38] = [
+const COVERED: [&str; 39] = [
     "ping.json",
     "info.json",
     "status.json",
     "status-summary.json",
     "status-summary-starting.json",
+    "jobs-summary-progress.json",
     "logs.json",
     "notices.json",
     "job-request.json",
@@ -73,6 +74,7 @@ fn fixture_constants_match_the_files() {
         ("status.json", f::STATUS),
         ("status-summary.json", f::STATUS_SUMMARY),
         ("status-summary-starting.json", f::STATUS_SUMMARY_STARTING),
+        ("jobs-summary-progress.json", f::JOBS_SUMMARY_PROGRESS),
         ("logs.json", f::LOGS),
         ("notices.json", f::NOTICES),
         ("job-request.json", f::JOB_REQUEST),
@@ -147,6 +149,51 @@ fn status_full_and_summary() {
     // summary() 摘出来的和 summary 夹具同形
     let sum: StatusSummary = round_trip("status-summary.json");
     assert_eq!(s.summary().services.iter().map(|x| x.name).collect::<Vec<_>>(), sum.services.iter().map(|x| x.name).collect::<Vec<_>>());
+}
+
+/// Spec 041 加的格子：带进度的样例往返不变；老代理不发时读成缺省值；老面板读新样例不出错、挂起的行落到 `Unknown`。
+#[test]
+fn jobs_summary_with_progress() {
+    let j: BackendJobsSummary = round_trip("jobs-summary-progress.json");
+    let run = &j.rows[0];
+    assert_eq!((run.state, run.extra.source.as_str(), run.extra.origin_refno.as_str()), (QueueState::Running, "node_generate", "24381/535"));
+    let p = run.extra.progress.as_ref().unwrap();
+    assert_eq!((p.data_done, p.data_total, p.units_done, p.units_total, p.units_failed), (Some(127564), Some(170086), Some(4131), Some(6772), Some(2)));
+    assert_eq!(run.extra.prerequisites, Some(PrereqProgress { total: 5, done: 5, failed: 0, running_dbnum: None }));
+    assert_eq!((j.rows[3].state, j.rows[3].extra.waiting_on.as_slice()), (QueueState::Held, &[7333][..]));
+    assert_eq!(j.rows[2].extra.model_start_sesno, Some(39));
+    assert_eq!((j.recent.len(), j.done_24h), (2, Some(DoneCount { ok: 18, failed: 1 })));
+
+    // 老代理：只有原来那几格
+    let s: StatusSnapshot = decode(fixtures::STATUS).unwrap();
+    let old = s.jobs_summary.unwrap();
+    assert!(old.rows.iter().all(|r| r.extra == QueueRowExtra::default()));
+    assert_eq!((old.recent.len(), old.done_24h), (0, None));
+
+    // 老面板：只认原来的行格子，状态认不出的落到自己的兜底
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum OldState {
+        Running,
+        Queued,
+        #[serde(other)]
+        Unknown,
+    }
+    #[derive(serde::Deserialize)]
+    struct OldRow {
+        dbnum: u32,
+        state: OldState,
+    }
+    #[derive(serde::Deserialize)]
+    struct OldJobs {
+        held: u32,
+        rows: Vec<OldRow>,
+    }
+    let old_panel: OldJobs = decode(fixtures::JOBS_SUMMARY_PROGRESS).unwrap();
+    assert_eq!(old_panel.held, 1);
+    let listed: Vec<u32> = old_panel.rows.iter().filter(|r| !matches!(r.state, OldState::Unknown)).map(|r| r.dbnum).collect();
+    assert_eq!(listed, [7997, 7333, 8000]);
+    assert!(matches!(old_panel.rows[0].state, OldState::Running) && matches!(old_panel.rows[1].state, OldState::Queued));
 }
 
 /// 摘要后加的 `stack.first_run`、`stack.lock_command`：从完整快照摘出来；老代理不发时读成缺省值；老面板读新摘要不出错。

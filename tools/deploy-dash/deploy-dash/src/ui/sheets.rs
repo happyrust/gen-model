@@ -563,8 +563,8 @@ impl DashApp {
                 .text_sm()
                 .child(div().w_20().font_features(tnum()).child(format!("库 {}", r.dbnum)))
                 .child(div().w_16().child(r.intent.clone()))
-                .child(div().flex_1().text_color(t.ink2).child(r.phase.clone()))
-                .child(div().w_12().text_xs().text_color(if r.state == QueueState::Running { t.accent } else { t.muted }).child(if r.state == QueueState::Running { "在跑" } else { "排队" }))
+                .child(div().flex_1().text_color(t.ink2).child(r.status_text()))
+                .child(div().w_12().text_xs().text_color(if r.state == QueueState::Running { t.accent } else { t.muted }).child(r.state.label()))
                 .child(div().w_24().text_right().text_xs().text_color(t.muted).font_features(tnum()).child(since))
         }));
         let failures = v_flex().w_full().children(j.failures_24h.iter().map(|f| {
@@ -743,7 +743,7 @@ impl DashApp {
                 .st
                 .backend_jobs
                 .as_ref()
-                .map(|b| b.rows.iter().map(|r| format!("库 {} · {} · {}{}", r.dbnum, r.intent, r.phase, if r.state == QueueState::Running { "（在跑）" } else { "（排队）" })).collect())
+                .map(|b| b.rows.iter().filter(|r| r.state != QueueState::Held).map(|r| format!("库 {} · {} · {}（{}）", r.dbnum, r.intent, r.status_text(), r.state.label())).collect())
                 .unwrap_or_default();
             v_flex()
                 .w_full()

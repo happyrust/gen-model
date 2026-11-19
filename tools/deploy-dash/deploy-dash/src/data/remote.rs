@@ -1651,10 +1651,12 @@ fn backend_jobs_of(s: &proto::StatusSnapshot) -> Option<BackendJobs> {
                 let state = match r.state {
                     proto::QueueState::Running => QueueState::Running,
                     proto::QueueState::Queued => QueueState::Queued,
+                    proto::QueueState::Held => QueueState::Held,
                     proto::QueueState::Unknown => return None,
                 };
                 let since = r.since.as_deref().and_then(parse_time).unwrap_or(now);
-                Some(QueueRow { dbnum: r.dbnum, state, intent: r.intent.clone(), phase: r.phase.clone(), since })
+                let extra = row_extra_of(&r.task_id, &r.extra);
+                Some(QueueRow { dbnum: r.dbnum, state, intent: r.intent.clone(), phase: r.phase.clone(), since, extra })
             })
             .collect(),
         held: j.held,
@@ -1664,7 +1666,48 @@ fn backend_jobs_of(s: &proto::StatusSnapshot) -> Option<BackendJobs> {
             .map(|f| FailureRow { at: f.at.as_deref().and_then(parse_time).unwrap_or(now), dbnum: f.dbnum, message: f.message.clone() })
             .collect(),
         upgrade: j.upgrade.map(|u| (u.done, u.total)),
+        recent: j
+            .recent
+            .iter()
+            .map(|d| crate::model::DoneRow {
+                dbnum: d.dbnum,
+                ok: d.ok,
+                intent: d.intent.clone(),
+                start_sesno: d.start_sesno,
+                end_sesno: d.end_sesno,
+                at: d.at.as_deref().and_then(parse_time),
+                ms: d.ms,
+                note: d.note.clone(),
+            })
+            .collect(),
+        done_24h: j.done_24h.map(|c| (c.ok, c.failed)),
     })
+}
+
+fn row_extra_of(task_id: &str, x: &proto::QueueRowExtra) -> crate::model::QueueRowExtra {
+    crate::model::QueueRowExtra {
+        task_id: task_id.to_owned(),
+        db_type: x.db_type.clone(),
+        start_sesno: x.start_sesno,
+        end_sesno: x.end_sesno,
+        model_start_sesno: x.model_start_sesno,
+        source: x.source.clone(),
+        waiting_on: x.waiting_on.clone(),
+        origin_refno: x.origin_refno.clone(),
+        pause_release: x.pause_release.clone(),
+        prerequisites: x
+            .prerequisites
+            .map(|p| crate::model::PrereqProgress { total: p.total, done: p.done, failed: p.failed, running_dbnum: p.running_dbnum }),
+        progress: x.progress.as_ref().map(|p| crate::model::RowProgress {
+            stage: p.stage.clone(),
+            started_at: p.started_at.clone(),
+            data_done: p.data_done,
+            data_total: p.data_total,
+            units_done: p.units_done,
+            units_total: p.units_total,
+            units_failed: p.units_failed,
+        }),
+    }
 }
 
 /// `stack` 来源的内容和 `job` 是一回事，进「任务」；代理自己的日志进「面板」。
@@ -2021,11 +2064,13 @@ mod tests {
                 queued: 1,
                 held: 0,
                 rows: vec![
-                    proto::QueueRow { dbnum: 7997, state: proto::QueueState::Running, intent: "初始化".into(), phase: "解析".into(), since: Some("2026-11-12T19:18:00+08:00".into()), task_id: String::new() },
-                    proto::QueueRow { dbnum: 8000, state: proto::QueueState::Queued, intent: "增量".into(), phase: "排队".into(), since: None, task_id: String::new() },
+                    proto::QueueRow { dbnum: 7997, state: proto::QueueState::Running, intent: "初始化".into(), phase: "解析".into(), since: Some("2026-11-12T19:18:00+08:00".into()), task_id: String::new(), extra: Default::default() },
+                    proto::QueueRow { dbnum: 8000, state: proto::QueueState::Queued, intent: "增量".into(), phase: "排队".into(), since: None, task_id: String::new(), extra: Default::default() },
                 ],
                 failures_24h: vec![proto::FailureRow { at: Some("2026-11-12T18:40:00+08:00".into()), dbnum: 8000, message: "解析失败：元件 0042 的属性表读不到".into() }],
                 upgrade: None,
+                recent: Vec::new(),
+                done_24h: None,
             }),
             guard: proto::Guard { min_commit_free_gb: 6.0, abort_commit_free_gb: 4.0, max_backend_gb: 0.0, min_disk_free_gb: 2.0 },
             backend_config_generated: true,
@@ -2628,6 +2673,25 @@ mod tests {
         std::fs::remove_file(agent_toml(&root)).unwrap();
         assert_eq!(local_agent_port(&root), Ok(proto::DEFAULT_PORT), "没有 agent.toml 就是缺省端口");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 带进度的队列（Spec 041）：挂起行留下，新格子原样进面板的模型，最近完成的时间认得出。
+    #[test]
+    fn jobs_summary_progress_maps_to_model() {
+        let summary: proto::BackendJobsSummary = proto::decode(proto::fixtures::JOBS_SUMMARY_PROGRESS).unwrap();
+        let status = proto::StatusSnapshot { jobs_summary: Some(summary), ..Default::default() };
+        let j = backend_jobs_of(&status).unwrap();
+        let rows: Vec<(u32, QueueState)> = j.rows.iter().map(|r| (r.dbnum, r.state)).collect();
+        assert_eq!(rows, [(7997, QueueState::Running), (7333, QueueState::Queued), (8000, QueueState::Queued), (7998, QueueState::Held)]);
+        assert_eq!((j.held, j.running(), j.queued()), (1, 1, 2));
+        let run = &j.rows[0].extra;
+        assert_eq!((run.task_id.as_str(), run.source.as_str(), run.origin_refno.as_str()), ("db-20261119-154532-000000", "node_generate", "24381/535"));
+        let p = run.progress.as_ref().unwrap();
+        assert_eq!((p.data_done, p.data_total, p.units_done, p.units_total, p.units_failed), (Some(127_564), Some(170_086), Some(4_131), Some(6_772), Some(2)));
+        assert_eq!(run.prerequisites.map(|p| (p.done, p.total)), Some((5, 5)));
+        assert_eq!((j.rows[2].extra.model_start_sesno, j.rows[3].extra.waiting_on.as_slice()), (Some(39), &[7333][..]));
+        assert_eq!(j.recent.iter().map(|d| (d.dbnum, d.ok, d.at.is_some())).collect::<Vec<_>>(), [(7997, true, true), (8000, false, true)]);
+        assert_eq!(j.done_24h, Some((18, 1)));
     }
 
     /// agent-server 的夹具（`deploy_dash_proto::fixtures`）逐份走一遍客户端的解析和映射。

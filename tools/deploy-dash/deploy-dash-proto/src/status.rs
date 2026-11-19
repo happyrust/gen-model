@@ -335,7 +335,16 @@ pub struct BackendJobsSummary {
     pub failures_24h: Vec<FailureRow>,
     /// 库版本升级进度（已完成, 总数）；没有在升级是 `null`。设计稿放在 `backend` 里，这里跟 `model::BackendJobs` 放。
     pub upgrade: Option<UpgradeProgress>,
+    /// 近 24 小时做完的数据任务，新的在前，至多 [`RECENT_MAX`] 条（Spec 041；老代理不发）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent: Vec<DoneRow>,
+    /// 近 24 小时做完的数据任务数（Spec 041；老代理不发，没读到任务列表也不发）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_24h: Option<DoneCount>,
 }
+
+/// [`BackendJobsSummary::recent`] 的上限。
+pub const RECENT_MAX: usize = 20;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueRow {
@@ -346,6 +355,105 @@ pub struct QueueRow {
     pub since: Option<String>,
     /// 后端的任务号；不知道是空串。
     pub task_id: String,
+    #[serde(flatten)]
+    pub extra: QueueRowExtra,
+}
+
+/// 队列一行里 Spec 041 加的格子，平铺在 [`QueueRow`] 里。都可缺省：老代理不发、后端没报的也不发；
+/// 老面板读新代理，多出来的忽略。取值照后端 `GET /api/v1/queue` 的同名格子。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueRowExtra {
+    /// 库类型（`DESI`、`CATA`、`DICT` …）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub db_type: String,
+    /// 会话区间。`model_only` 的行看 `model_start_sesno`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_sesno: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_sesno: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_start_sesno: Option<i64>,
+    /// 谁排的：`node_generate`（节点带出）/ `manual`（人工）/ `rollback`（重启恢复）/ `rescan`（巡检）/
+    /// `trigger`（文件变更）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    /// 挡着它的更早阶段的库号。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_on: Vec<u32>,
+    /// 节点带出时点的节点号（`24381/535`）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub origin_refno: String,
+    /// 队列暂停时照样出队：`node_generate`（节点带出的库）/ `prerequisite`（它要的系统库）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pause_release: String,
+    /// 节点带出的库带上的系统库走到哪了。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prerequisites: Option<PrereqProgress>,
+    /// 在跑的那一行的入库进度。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<RowProgress>,
+}
+
+/// 在跑那一行的入库进度（Spec 041）。后端没报的格子缺席；总数还没出来时只有已完成的数。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowProgress {
+    /// 后端的步骤名（`ingest_and_generate`、`drain_lanes` …），中文对照在网页。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stage: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    /// 解析保存：已存 / 总数（元素）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_done: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_total: Option<u64>,
+    /// 生成模型：已完成 / 总数 / 其中失败（根）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units_done: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units_failed: Option<u64>,
+}
+
+/// 节点带出的库带上的系统库：一共几个、做完几个、失败几个、此刻在跑哪个（Spec 041）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrereqProgress {
+    pub total: u32,
+    pub done: u32,
+    pub failed: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_dbnum: Option<u32>,
+}
+
+/// 近 24 小时做完的一个数据任务（Spec 041）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoneRow {
+    pub dbnum: u32,
+    /// 没失败（后端 `succeeded` / `partial`）。
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub intent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_sesno: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_sesno: Option<i64>,
+    /// 收口的时刻。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+    /// 从开始到收口的毫秒数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ms: Option<u64>,
+    /// 失败的原因，或成功时变了多少（「新增 1 · 修改 1 · 模型 2 根」）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+}
+
+/// 近 24 小时做完的数据任务数（Spec 041）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoneCount {
+    pub ok: u32,
+    pub failed: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

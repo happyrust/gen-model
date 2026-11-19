@@ -475,6 +475,7 @@ function renderStatus(st) {
   renderSubRow(st, ctx);
   renderJobBanner(job);
   renderKpis(st, ctx);
+  renderQueue(st, ctx);
   renderServices(st, ctx);
   renderRoom(st);
   syncRoomGate();
@@ -508,6 +509,8 @@ function renderEmpty(cs) {
   setLink('link-be', '');
   byId('link-be').classList.add('hidden');
   renderJobBanner(null);
+  renderQueue(null, { down: !loading });
+  setTip(byId('kpi-job-unit'), '');
   for (const k of ['svc', 'job', 'disk', 'mem']) {
     byId(`kpi-${k}-val`).classList.toggle('skel', loading);
     setText(`kpi-${k}-val`, loading ? '00.0' : '—');
@@ -897,6 +900,7 @@ function renderKpis(st, ctx) {
     setText('kpi-job-unit', '');
     setText('kpi-job-hint', '');
     setTip(byId('kpi-job-hint'), '');
+    setTip(byId('kpi-job-unit'), '');
     setHtml('kpi-job-ticks', '');
     setHtml('kpi-job-f1', unconf ? '还没配置' : '后端没在跑');
     setHtml('kpi-job-f2', '');
@@ -904,22 +908,24 @@ function renderKpis(st, ctx) {
   } else {
     const fails = js.failures_24h || [];
     setText('kpi-job-val', String(js.running || 0));
-    setText('kpi-job-unit', `在跑 · ${js.queued || 0} 排队`);
-    const hint = [];
-    if (js.paused) hint.push('已暂停出队');
-    if (js.held > 0) hint.push(`挂起 ${js.held}`);
-    setText('kpi-job-hint', hint.join(' · '));
-    setTip(byId('kpi-job-hint'), js.held > 0 ? `${js.held} 条重扫积压挂在队里：等对应的库来一次增量才会跑，没人触发不会动。` : '');
-    setHtml('kpi-job-ticks', sparkSvg(hist.map(p => ({ t: p.t, v: p.q })), { floor: 3 }));
-    setTip(byId('kpi-job-ticks'), '近 15 分钟在跑加排队的任务数');
+    setText('kpi-job-unit', `在跑 · ${js.queued || 0} 排队` + (js.held > 0 ? ` · ${js.held} 挂起` : ''));
+    setTip(byId('kpi-job-unit'), js.held > 0 ? `${js.held} 批挂起：巡检发现的变更，等对应的库来一次真实变更、或者后端空闲时才跑。` : '');
+    setText('kpi-job-hint', js.paused ? '已暂停出队' : '');
+    setTip(byId('kpi-job-hint'), js.paused ? '增量同步暂停中：只有节点带出的库照样出队' : '');
     const row = (js.rows || []).find(r => r.state === 'running');
+    const bars = row ? qMiniBars(row.progress) : '';
+    setHtml('kpi-job-ticks', bars || sparkSvg(hist.map(p => ({ t: p.t, v: p.q })), { floor: 3 }));
+    setTip(byId('kpi-job-ticks'), bars ? `库 ${row.dbnum} 的解析保存与生成模型进度` : '近 15 分钟在跑加排队的任务数');
     let jf1 = '空闲';
     if (js.upgrade && js.upgrade.total > 0) jf1 = `库升级 ${js.upgrade.done}/${js.upgrade.total}`;
-    else if (row) jf1 = `库 ${row.dbnum} · ${row.intent || ''}${row.phase ? ' · ' + row.phase : ''}`;
+    else if (row) {
+      const t0 = parseTs((row.progress && row.progress.started_at) || row.since);
+      jf1 = [`库 ${row.dbnum}`, qIntentWord(row.intent), isNaN(t0) ? row.phase : '已用 ' + qClock(srvNow() - t0)].filter(Boolean).join(' · ');
+    }
     else if ((js.queued || 0) > 0) jf1 = js.paused ? '排着队，暂停中' : '排着队';
     setHtml('kpi-job-f1', esc(jf1));
     setHtml('kpi-job-f2', fails.length
-      ? `<button type="button" class="flag bad" data-act="fails" aria-haspopup="true" aria-expanded="false">${icon('x', 'sm')}失败 ${fails.length}</button>` : '');
+      ? `<button type="button" class="flag bad" data-act="fails" aria-haspopup="true" aria-expanded="false">${icon('x', 'sm')}24 小时失败 ${fails.length}</button>` : '');
     kpiTone('kpi-job', fails.length ? 'bad' : '');
   }
 

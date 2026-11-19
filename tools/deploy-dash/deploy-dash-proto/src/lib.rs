@@ -102,6 +102,9 @@ pub mod fixtures {
     pub const STATUS_SUMMARY: &str = include_str!("../tests/fixtures/status-summary.json");
     /// 有人在服务器上直接跑了 `stack up`：没有代理的任务，但锁被 `up` 占着（摘要的 `lock_command`）。
     pub const STATUS_SUMMARY_STARTING: &str = include_str!("../tests/fixtures/status-summary-starting.json");
+    /// 状态里的 `jobs_summary` 带上 Spec 041 的格子：在跑的一行有进度、节点带出与系统库，排着的有会话区间与来源，
+    /// 一行挂起在等系统库，近 24 小时做完的任务。
+    pub const JOBS_SUMMARY_PROGRESS: &str = include_str!("../tests/fixtures/jobs-summary-progress.json");
     pub const LOGS: &str = include_str!("../tests/fixtures/logs.json");
     pub const NOTICES: &str = include_str!("../tests/fixtures/notices.json");
     pub const JOB_REQUEST: &str = include_str!("../tests/fixtures/job-request.json");

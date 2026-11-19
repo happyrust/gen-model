@@ -335,6 +335,65 @@ fn ix(svc: SvcName) -> usize {
     svc.index().unwrap_or(0)
 }
 
+/// 重扫发现、挂着等真实触发的几行（库号, 挂了几分钟）。
+const HELD: [(u32, u64); 3] = [(7353, 50), (7354, 50), (8001, 180)];
+
+/// 模拟队列的一行；`source` 用后端的取值（`manual` / `trigger` / `rescan` / `node_generate`）。
+fn qrow(dbnum: u32, state: QueueState, intent: &str, phase: &str, since: SystemTime, source: &str) -> QueueRowState {
+    QueueRowState {
+        dbnum,
+        state,
+        intent: intent.into(),
+        phase: phase.into(),
+        since,
+        task_id: format!("db-mock-{dbnum}"),
+        extra: proto::QueueRowExtra { db_type: "DESI".into(), source: source.into(), ..Default::default() },
+    }
+}
+
+/// 在跑那一行的两组进度：跟着 `advance_queue` 的三段（每段 18 秒）编，数据条开头停在 0（整块解析完才写库）。
+fn mock_progress(phase: &str, into_phase: Duration, since: SystemTime) -> proto::RowProgress {
+    let step = match phase {
+        "解析" => 0.0,
+        "生成模型" => 1.0,
+        _ => 2.0,
+    };
+    let p = step + (into_phase.as_secs_f64() / 18.0).min(1.0);
+    let frac = |from: f64, to: f64| ((p - from) / (to - from)).clamp(0.0, 1.0);
+    let (data_total, units_total) = (170_086_u64, 6_772_u64);
+    proto::RowProgress {
+        stage: if p < 2.0 { "ingest_and_generate" } else if p < 2.6 { "drain_lanes" } else { "verify" }.into(),
+        started_at: Some(timefmt::iso(since)),
+        data_done: Some((data_total as f64 * frac(0.6, 2.0)) as u64),
+        data_total: Some(data_total),
+        units_done: Some((units_total as f64 * frac(0.2, 2.4)) as u64),
+        units_total: Some(units_total),
+        units_failed: None,
+    }
+}
+
+/// 近 24 小时做完的：失败的照 `failures` 写，再加两条成功的；新的在前。
+fn mock_recent(failures: &[FailureState], now: SystemTime) -> Vec<proto::DoneRow> {
+    let ok = |dbnum: u32, intent: &str, range: (i64, i64), mins: u64, ms: u64, note: &str| proto::DoneRow {
+        dbnum,
+        ok: true,
+        intent: intent.into(),
+        start_sesno: Some(range.0),
+        end_sesno: Some(range.1),
+        at: Some(timefmt::iso(now - Duration::from_secs(mins * 60))),
+        ms: Some(ms),
+        note: note.into(),
+    };
+    let mut rows: Vec<proto::DoneRow> = failures
+        .iter()
+        .map(|f| proto::DoneRow { dbnum: f.dbnum, ok: false, intent: "增量".into(), at: Some(timefmt::iso(f.at)), note: f.message.clone(), ..Default::default() })
+        .collect();
+    rows.push(ok(7352, "增量", (61, 62), 6, 12_600, "新增 1 · 修改 1 · 模型 2 根"));
+    rows.push(ok(1112, "初始化", (0, 39), 95, 248_300, "保存 170,086 个元素 · 模型 6,772 根"));
+    rows.sort_by(|a, b| b.at.cmp(&a.at));
+    rows
+}
+
 impl Sim {
     fn new(opts: MockOptions, tx: EventSink) -> Self {
         let now = Instant::now();
@@ -635,7 +694,7 @@ impl Sim {
                 let now_sys = SystemTime::now();
                 for (k, db) in dbs.iter().enumerate() {
                     let state = if k == 0 && !self.queue.iter().any(|r| r.state == QueueState::Running) { QueueState::Running } else { QueueState::Queued };
-                    self.queue.push(QueueRowState { dbnum: *db, state, intent: "初始化".into(), phase: "解析".into(), since: now_sys });
+                    self.queue.push(qrow(*db, state, "初始化", "解析", now_sys, "manual"));
                 }
                 let list = dbs.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("、");
                 self.log(LogSourceName::Job, format!("init：已请求初始化库 {list}"));
@@ -650,7 +709,7 @@ impl Sim {
             Payload::Update(dbs) => {
                 let now_sys = SystemTime::now();
                 for db in &dbs {
-                    self.queue.push(QueueRowState { dbnum: *db, state: QueueState::Queued, intent: "增量".into(), phase: "排队".into(), since: now_sys });
+                    self.queue.push(qrow(*db, QueueState::Queued, "增量", "排队", now_sys, "trigger"));
                 }
                 let list = dbs.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("、");
                 self.notice(NoticeKind::Success, "已提交增量更新", format!("库 {list}"));
@@ -999,9 +1058,9 @@ impl Sim {
                     FailureState { at: now - Duration::from_secs(12 * 60), dbnum: 7997, message: "模型生成失败：根 23736/1 网格为空".into() },
                 ];
                 self.queue = vec![
-                    QueueRowState { dbnum: 7997, state: QueueState::Running, intent: "增量".into(), phase: "生成模型".into(), since: now - Duration::from_secs(95) },
-                    QueueRowState { dbnum: 8000, state: QueueState::Queued, intent: "初始化".into(), phase: "排队".into(), since: now - Duration::from_secs(60) },
-                    QueueRowState { dbnum: 7352, state: QueueState::Queued, intent: "增量".into(), phase: "排队".into(), since: now - Duration::from_secs(30) },
+                    qrow(7997, QueueState::Running, "增量", "生成模型", now - Duration::from_secs(95), "trigger"),
+                    qrow(8000, QueueState::Queued, "初始化", "排队", now - Duration::from_secs(60), "manual"),
+                    qrow(7352, QueueState::Queued, "增量", "排队", now - Duration::from_secs(30), "rescan"),
                 ];
                 self.queue_phase_at = Instant::now();
                 let seed = self.seed(true);
@@ -1068,7 +1127,11 @@ impl Sim {
             FixtureName::RunningHealthy => {
                 self.set_running_for(Duration::from_secs(2 * 3600 + 14 * 60));
                 let now = SystemTime::now();
-                self.queue = vec![QueueRowState { dbnum: 7997, state: QueueState::Running, intent: "增量".into(), phase: "解析".into(), since: now - Duration::from_secs(20) }];
+                let mut row = qrow(7997, QueueState::Running, "增量", "解析", now - Duration::from_secs(20), "node_generate");
+                row.extra.origin_refno = "24381/535".into();
+                row.extra.prerequisites = Some(proto::PrereqProgress { total: 5, done: 5, failed: 0, running_dbnum: None });
+                (row.extra.start_sesno, row.extra.end_sesno) = (Some(447), Some(448));
+                self.queue = vec![row];
                 self.queue_phase_at = Instant::now();
                 let seed = self.seed(false);
                 self.send(BackendEvent::HistorySeed(Box::new(seed)));
@@ -1197,7 +1260,21 @@ impl Sim {
         if self.svcs[1].state != SvcState::Ok {
             return;
         }
-        let jobs = BackendJobs { paused: self.paused, rows: self.queue.clone(), held: 3, failures_24h: self.failures.clone(), upgrade: None };
+        let now = SystemTime::now();
+        let mut rows = self.queue.clone();
+        for r in rows.iter_mut().filter(|r| r.state == QueueState::Running) {
+            r.extra.progress = Some(mock_progress(&r.phase, self.queue_phase_at.elapsed(), r.since));
+        }
+        rows.extend(HELD.iter().map(|&(dbnum, mins)| qrow(dbnum, QueueState::Held, "增量", "挂起", now - Duration::from_secs(mins * 60), "rescan")));
+        let jobs = BackendJobs {
+            paused: self.paused,
+            rows,
+            held: HELD.len() as u32,
+            failures_24h: self.failures.clone(),
+            upgrade: None,
+            recent: mock_recent(&self.failures, now),
+            done_24h: Some(proto::DoneCount { ok: 18, failed: self.failures.len() as u32 }),
+        };
         self.send(BackendEvent::BackendJobs(Box::new(jobs)));
     }
 
