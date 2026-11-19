@@ -145,7 +145,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         rt.block_on(async {
             let backend = crate::mock::MockBackend::new(crate::mock::MockOptions { start: crate::proto::FixtureName::Stopped, ..Default::default() });
-            let h = crate::server::start_agent_with_guard(cfg, Box::new(backend), None).await.unwrap();
+            let h = crate::server::start_agent_with_guard(cfg, Box::new(backend), None, None).await.unwrap();
             h.take_instance_guard_later();
             tokio::time::sleep(Duration::from_millis(500)).await;
             assert!(!h.holds_instance_guard(), "旧代理还在，拿不到");

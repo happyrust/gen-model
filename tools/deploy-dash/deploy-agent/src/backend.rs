@@ -13,6 +13,8 @@
 //! 把 `StackDriver` 包成 `AgentBackend`：一个线程收 `UiEvent`、转成 `BackendEvent` 推给 `EventSink`。
 //! 本 crate 不依赖 deploy-dash（它是 bin crate）。
 
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use deploy_dash_proto as proto;
@@ -42,6 +44,21 @@ pub trait AgentBackend: Send + 'static {
         true
     }
 }
+
+/// 造一个站点的后端时知道的东西。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SiteSeed {
+    /// 站点的根目录：它的 `stack.toml`、程序、数据、日志都在这下面。
+    pub root: PathBuf,
+    /// 站点的名字（= 工程名）。真实后端用不着（它读站点自己的 `stack.toml`）；模拟后端没有配置可读，拿它当工程名。
+    pub name: String,
+}
+
+/// 后端工厂：给一个站点，造出管它的后端（还没 `start`）。
+///
+/// 安装根那个站点的后端由调用方直接交给代理，工厂只用来造其它站点的。起代理时给了工厂，这个代理才能有多个站点；
+/// 没给的（比如只看不管的后端）只有安装根这一个站点，也不报多站点能力。
+pub type BackendFactory = Arc<dyn Fn(&SiteSeed) -> Box<dyn AgentBackend> + Send + Sync>;
 
 /// 后端往代理推事件的口子（可以克隆，任何线程都能用，不阻塞）。
 #[derive(Clone, Debug)]

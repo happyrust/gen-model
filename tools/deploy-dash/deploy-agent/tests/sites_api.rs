@@ -3,6 +3,7 @@
 //! - 带站点的路径 `/v1/sites/<名字>/…` 和不带站点的写法结果相同；名字先切分再解码，加号不当空格。
 //! - 一律先过鉴权再认站点；不是这台机器上的站点回 404 `site_not_found`。
 //! - `GET /v1/sites` 列出默认站点一条。这一版只有默认站点，能力清单还不报多站点。
+//! - 带后端工厂起的代理和不带的一样起得来；没有别的站点时工厂不被调。
 //!
 //! 令牌一律是明显的假值。
 
@@ -11,13 +12,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use deploy_agent::backend::{AgentBackend, BackendCommand, BackendEvent, EventSink, ServiceState, StackState};
+use deploy_agent::backend::{AgentBackend, BackendCommand, BackendEvent, BackendFactory, EventSink, ServiceState, SiteSeed, StackState};
 use deploy_agent::http::percent_encode;
 use deploy_agent::mock::{MockBackend, MockOptions};
 use deploy_agent::proto::{self, FixtureName, ReasonCode, SiteState, SvcName, SvcState, Urls};
 use deploy_agent::token::{self, Token};
 use deploy_agent::upgrade_key::{self, UpgradeKey};
-use deploy_agent::{AgentConfig, AgentHandle, start_agent};
+use deploy_agent::{AgentConfig, AgentHandle, start_agent, start_agent_with_factory};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -463,6 +464,42 @@ async fn no_auth_mode_treats_site_paths_like_plain_ones() {
     }
     assert_eq!(post(addr, &format!("/v1/sites/{MOCK_SITE}/refresh"), "{}").await.status, 202);
 
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 带后端工厂起的代理：和不带的一样起得来、一样答，安装根那个站点用的是直接交进去的后端。没有别的站点时工厂一次都不调。
+/// 能不能有多个站点看起的时候给没给工厂；能力清单这一版还不报多站点（新建的接口还没有）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_with_a_factory_starts_like_one_without() {
+    let root = temp_root("factory");
+    let made = Arc::new(Mutex::new(Vec::<SiteSeed>::new()));
+    let seen = made.clone();
+    let factory: BackendFactory = Arc::new(move |seed: &SiteSeed| -> Box<dyn AgentBackend> {
+        seen.lock().unwrap().push(seed.clone());
+        Box::new(MockBackend::new(MockOptions::for_site(seed)))
+    });
+    let backend = MockBackend::new(MockOptions { start: FixtureName::RunningHealthy, ..Default::default() });
+    let h = start_agent_with_factory(test_config(&root), Box::new(backend), factory).await.unwrap();
+    let addr = h.local_addr();
+    wait_ready(addr).await;
+    assert!(h.multi_site(), "给了工厂");
+
+    let status: proto::StatusSnapshot = get(addr, "/v1/status").await.json();
+    assert_eq!(status.project.as_ref().map(|p| p.name.as_str()), Some(MOCK_SITE));
+    assert!(status.services.iter().all(|s| s.state == SvcState::Ok), "安装根那个站点用的是直接交进去的后端（稳定运行的场景）");
+    let site = wait_site(addr, "默认站点", |s| s.is_default).await;
+    assert_eq!((site.name.as_str(), site.state), (MOCK_SITE, SiteState::Configured));
+    assert_eq!(get(addr, &format!("/v1/sites/{MOCK_SITE}/status")).await.status, 200);
+    assert!(made.lock().unwrap().is_empty(), "没有别的站点，工厂不该被调：{:?}", made.lock().unwrap());
+    assert!(!plain_caps(addr).await.iter().any(|c| c == proto::CAP_SITES));
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+
+    // 不带工厂起的：只有安装根这一个站点
+    let root = temp_root("no-factory");
+    let h = start_mock(&root, FixtureName::Stopped).await;
+    assert!(!h.multi_site());
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }

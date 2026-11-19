@@ -3,6 +3,7 @@
 //! 可以注入故障、切固定场景。不绑定任何端口：快照里的端口只是显示用的数（缺省 5391–5394）。
 //! 随机数用固定种子，自检截图可重现；文字和 deploy-dash 的模拟数据一字不差，面板的已知答案对得上。
 
+use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -13,8 +14,8 @@ use proto::{
 };
 
 use crate::backend::{
-    AgentBackend, BackendCommand, BackendEvent, BackendJobs, DiskInfo, EventSink, FailureState, JobKind, LogLine, Metrics, ProcMetric,
-    QueueRowState, ServiceState, StackState,
+    AgentBackend, BackendCommand, BackendEvent, BackendFactory, BackendJobs, DiskInfo, EventSink, FailureState, JobKind, LogLine, Metrics,
+    ProcMetric, QueueRowState, ServiceState, SiteSeed, StackState,
 };
 use crate::state::{dependencies, dependents};
 use crate::timefmt;
@@ -29,6 +30,8 @@ pub struct MockOptions {
     pub upgrade_fail: Option<String>,
     /// 模拟后端在启动后前 N 秒处于忙碌状态（`worker_idle_secs = 0`）。
     pub upgrade_busy_secs: u32,
+    /// 场景自带的那个工程叫什么；不给就是样例工程的名字。一台机器上有几个站点时，各站点用自己的名字。
+    pub project_name: Option<String>,
 }
 
 impl Default for MockOptions {
@@ -39,8 +42,27 @@ impl Default for MockOptions {
             root: "D:\\<根>".into(),
             upgrade_fail: None,
             upgrade_busy_secs: 0,
+            project_name: None,
         }
     }
+}
+
+impl MockOptions {
+    /// 安装根以外的一个站点：一开始就是「已配置、全停」，工程名用站点的名字，显示的端口读站点自己的配置（新建时写进去的那四个）。
+    pub fn for_site(seed: &SiteSeed) -> Self {
+        Self {
+            start: FixtureName::Stopped,
+            ports: crate::sites::read_claim(&seed.root, false).ports,
+            root: seed.root.display().to_string(),
+            project_name: Some(seed.name.clone()),
+            ..Default::default()
+        }
+    }
+}
+
+/// 模拟的后端工厂：给哪个站点都造一个模拟后端（[`MockOptions::for_site`]）。
+pub fn backend_factory() -> BackendFactory {
+    Arc::new(|seed: &SiteSeed| -> Box<dyn AgentBackend> { Box::new(MockBackend::new(MockOptions::for_site(seed))) })
 }
 
 pub struct MockBackend {
@@ -158,6 +180,8 @@ struct Sim {
     ports: [u16; 4],
     configured: bool,
     project: Option<ProjectInfo>,
+    /// 场景自带的工程叫什么；`None` = 样例工程的名字。
+    project_name: Option<String>,
     svcs: [SimSvc; 4],
     job: Option<Job>,
     next_job: u64,
@@ -404,6 +428,7 @@ impl Sim {
             ports: opts.ports,
             configured: false,
             project: None,
+            project_name: opts.project_name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()),
             svcs: [SimSvc::stopped(), SimSvc::stopped(), SimSvc::stopped(), SimSvc::stopped()],
             job: None,
             next_job: 1,
@@ -1081,7 +1106,7 @@ impl Sim {
         if self.project.is_none() {
             self.project = Some(ProjectInfo {
                 e3d_root: "D:\\AVEVA\\Projects\\E3D3.1".into(),
-                name: "AvevaMarineSample".into(),
+                name: self.project_name.clone().unwrap_or_else(|| "AvevaMarineSample".into()),
                 dir: String::new(),
                 code: "1516".into(),
                 mdb: "ALL".into(),
@@ -1473,6 +1498,44 @@ mod tests {
         assert_eq!(order.len(), 4);
         assert!(order[0].contains("数据库") && order[3].contains("前端"), "{order:?}");
         m.shutdown();
+    }
+
+    /// 工厂造出来的站点后端：已配置、全停，工程名是站点的名字，端口是站点自己配置里的，根目录是站点自己的。
+    #[test]
+    fn site_backends_take_the_site_name_ports_and_root() {
+        let root = std::env::temp_dir().join(format!("deploy-agent-mock-site-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("stack.toml"), "[database]\nport = 8109\n[backend]\nport = 8122\n[rs_server]\nport = 9198\n[frontend]\nport = 3200\n").unwrap();
+        let seed = SiteSeed { root: root.clone(), name: "二号工程".into() };
+        let opts = MockOptions::for_site(&seed);
+        assert_eq!((opts.start, opts.ports, opts.project_name.as_deref()), (FixtureName::Stopped, [8109, 8122, 9198, 3200], Some("二号工程")));
+
+        let (sink, mut rx) = EventSink::channel();
+        let mut m = backend_factory()(&seed);
+        assert!(m.is_mock());
+        m.start(sink);
+        let mut seen = None;
+        assert!(wait_for(&mut rx, 3, |e| match e {
+            BackendEvent::Snapshot(s) => {
+                seen = Some(s.clone());
+                true
+            }
+            _ => false,
+        }));
+        let s = seen.unwrap();
+        assert!(!s.first_run && !s.any_running());
+        assert_eq!(s.project.as_ref().map(|p| p.name.as_str()), Some("二号工程"));
+        assert_eq!(s.root, root.display().to_string());
+        assert_eq!(SvcName::ALL.map(|svc| s.service(svc).map_or(0, |x| x.port)), [8109, 8122, 9198, 3200]);
+        m.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 不给名字的（安装根那个站点）还是样例工程
+        let (sink, _rx) = EventSink::channel();
+        let mut sim = Sim::new(MockOptions { start: FixtureName::Stopped, ..Default::default() }, sink);
+        sim.apply_fixture(FixtureName::Stopped);
+        assert_eq!(sim.project.as_ref().map(|p| p.name.as_str()), Some("AvevaMarineSample"));
     }
 
     #[test]

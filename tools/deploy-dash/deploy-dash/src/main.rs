@@ -544,6 +544,8 @@ fn agent_main(args: &Args, exe_dir: &Path) -> i32 {
         Box::new(StackCliDriver::new(StackOptions { root: root.clone(), jobs_dir: cfg.jobs_dir().join("stack") }))
     };
     let adapter = agent_adapter::AgentAdapter::new(driver);
+    // 其它站点的后端由工厂造，和安装根那个站点用同一种驱动
+    let factory = agent_adapter::backend_factory(args.mock);
     // 进程自己的 tracing（Worker 的说明、出错）：写 <根>\logs\gui\agent-worker.log，并经 UiLayer 进代理的 agent 日志来源。
     if let Ok(file) = open_log(&cfg.log_dir(), "agent-worker.log") {
         let subscriber = tracing_subscriber::registry()
@@ -583,10 +585,7 @@ fn agent_main(args: &Args, exe_dir: &Path) -> i32 {
     };
 
     // 接管时拿到的互斥量交给服务端保管（握在这里的话下次交接放不掉，这个代理就再也升级不了）
-    let ran = match takeover_guard {
-        Some(g) => deploy_agent::run_agent_after_takeover(cfg, Box::new(adapter), g),
-        None => deploy_agent::run_agent(cfg, Box::new(adapter)),
-    };
+    let ran = deploy_agent::run_agent_with_factory(cfg, Box::new(adapter), Some(factory), takeover_guard);
     match ran {
         Ok(()) => 0,
         Err(e) if e.downcast_ref::<deploy_agent::AlreadyRunning>().is_some() => {

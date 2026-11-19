@@ -19,13 +19,21 @@ pub struct MockOptions {
 
 pub struct MockDriver {
     opts: Option<MockOptions>,
+    project_name: Option<String>,
     cmd_tx: Option<mpsc::Sender<Command>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl MockDriver {
     pub fn new(opts: MockOptions) -> Self {
-        Self { opts: Some(opts), cmd_tx: None, thread: None }
+        Self { opts: Some(opts), project_name: None, cmd_tx: None, thread: None }
+    }
+
+    /// 场景自带的那个工程叫什么；不调就是样例工程的名字。一台机器上有几个站点时，各站点用自己的名字。
+    #[cfg(feature = "remote")]
+    pub fn with_project_name(mut self, name: impl Into<String>) -> Self {
+        self.project_name = Some(name.into());
+        self
     }
 
     /// 从 5390 起挑 4 个监听表里没有的端口（deploy-ui 的做法），避开这台机器正在用的端口。
@@ -43,11 +51,16 @@ impl MockDriver {
 impl StackDriver for MockDriver {
     fn start(&mut self, events: async_channel::Sender<UiEvent>) {
         let Some(opts) = self.opts.take() else { return };
+        let project_name = self.project_name.take().map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
         let (tx, rx) = mpsc::channel();
         self.cmd_tx = Some(tx);
         self.thread = std::thread::Builder::new()
             .name("mock-stack".into())
-            .spawn(move || Sim::new(opts, events).run(rx))
+            .spawn(move || {
+                let mut sim = Sim::new(opts, events);
+                sim.project_name = project_name;
+                sim.run(rx)
+            })
             .ok();
     }
 
@@ -143,6 +156,8 @@ struct Sim {
     ports: [u16; 4],
     configured: bool,
     project: Option<ProjectInfo>,
+    /// 场景自带的工程叫什么；`None` = 样例工程的名字。
+    project_name: Option<String>,
     svcs: [SimSvc; 4],
     job: Option<Job>,
     next_job: u64,
@@ -382,6 +397,7 @@ impl Sim {
             ports: opts.ports,
             configured: false,
             project: None,
+            project_name: None,
             svcs: [SimSvc::stopped(), SimSvc::stopped(), SimSvc::stopped(), SimSvc::stopped()],
             job: None,
             next_job: 1,
@@ -1053,7 +1069,7 @@ impl Sim {
         if self.project.is_none() {
             self.project = Some(ProjectInfo {
                 e3d_root: "D:\\AVEVA\\Projects\\E3D3.1".into(),
-                name: "AvevaMarineSample".into(),
+                name: self.project_name.clone().unwrap_or_else(|| "AvevaMarineSample".into()),
                 dir: String::new(),
                 code: "1516".into(),
                 mdb: "ALL".into(),

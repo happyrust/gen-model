@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use deploy_agent::{self as agent, AgentBackend, BackendCommand, BackendEvent, EventSink, proto};
 
+use crate::data::mock::{MockDriver, MockOptions};
+use crate::data::stack::{StackCliDriver, StackOptions};
 use crate::data::{Command, Fault, Fixture, StackDriver};
 use crate::events::{LogLevel, LogLine, LogSource, NoticeKind, UiEvent};
 use crate::model;
@@ -84,6 +86,22 @@ impl AgentBackend for AgentAdapter {
     fn can_stop_single_service(&self) -> bool {
         self.driver.can_stop_single_service()
     }
+}
+
+/// 造其它站点后端的工厂（`--agent` 身份起代理时交进去），和安装根那个站点用同一种驱动：
+///
+/// - 真实的：每个站点一个自己的 `StackCliDriver`，根目录是站点的文件夹，stack 命令的输出放站点自己的 `run\gui\jobs\stack\`。
+/// - 模拟的：每个站点一个 `MockDriver`，一开始是「已配置、全停」，工程名用站点的名字，显示的端口读站点自己的配置。
+pub fn backend_factory(mock: bool) -> agent::BackendFactory {
+    std::sync::Arc::new(move |seed: &agent::SiteSeed| -> Box<dyn AgentBackend> {
+        let driver: Box<dyn StackDriver> = if mock {
+            let ports = agent::sites::read_claim(&seed.root, false).ports;
+            Box::new(MockDriver::new(MockOptions { start: Fixture::Stopped, ports, root: seed.root.display().to_string() }).with_project_name(seed.name.as_str()))
+        } else {
+            Box::new(StackCliDriver::new(StackOptions { root: seed.root.clone(), jobs_dir: agent::config::site_paths::jobs_dir(&seed.root).join("stack") }))
+        };
+        Box::new(AgentAdapter::new(driver))
+    })
 }
 
 /// `UiEvent` → `BackendEvent`（同名同序，一一对应）。
@@ -441,7 +459,6 @@ fn history(h: &model::HistorySeed) -> proto::HistorySeed {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::mock::{MockDriver, MockOptions};
 
     /// 从代理那头收事件，直到 `done` 认出想等的那个，或者到时间。
     fn until(stream: &mut agent::EventStream, secs: u64, done: impl Fn(&BackendEvent) -> bool) -> Vec<BackendEvent> {
@@ -595,12 +612,32 @@ mod tests {
 
     #[test]
     fn real_driver_is_not_mock_and_can_stop_one_service() {
-        use crate::data::stack::{StackCliDriver, StackOptions};
         let dir = std::env::temp_dir().join(format!("agent-adapter-real-{}", std::process::id()));
         let a = AgentAdapter::new(Box::new(StackCliDriver::new(StackOptions { root: dir.clone(), jobs_dir: dir.join("jobs") })));
         assert!(!a.is_mock());
         assert!(a.can_stop_single_service());
         assert_eq!(a.label(), "真实服务（stack）");
+    }
+
+    /// 工厂给每个站点造自己的后端：真实的不是模拟、能单独停服务；模拟的一开始已配置、全停，工程名是站点的名字，根目录是站点自己的。
+    #[test]
+    fn the_factory_makes_one_backend_per_site() {
+        let dir = std::env::temp_dir().join(format!("agent-adapter-factory-{}", std::process::id()));
+        let seed = agent::SiteSeed { root: dir.clone(), name: "二号工程".into() };
+        let real = backend_factory(false)(&seed);
+        assert!(!real.is_mock() && real.can_stop_single_service());
+        assert_eq!(real.label(), "真实服务（stack）");
+
+        let mut mock = backend_factory(true)(&seed);
+        assert!(mock.is_mock());
+        let (sink, mut stream) = EventSink::channel();
+        mock.start(sink);
+        let evs = until(&mut stream, 3, |e| matches!(e, BackendEvent::Snapshot(_)));
+        let Some(BackendEvent::Snapshot(s)) = evs.last() else { panic!("3 秒内没收到快照") };
+        assert!(!s.first_run && !s.any_running(), "一开始是已配置、全停");
+        assert_eq!(s.project.as_ref().map(|p| p.name.as_str()), Some("二号工程"));
+        assert_eq!(s.root, dir.display().to_string());
+        mock.shutdown();
     }
 
     #[test]

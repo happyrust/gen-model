@@ -18,9 +18,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use deploy_agent::install::{self, RemoteIp};
-use deploy_agent::mock::{MockBackend, MockOptions};
+use deploy_agent::mock::{self, MockBackend, MockOptions};
 use deploy_agent::proto::FixtureName;
-use deploy_agent::{AgentConfig, AlreadyRunning, run_agent};
+use deploy_agent::{AgentConfig, AlreadyRunning, run_agent_with_factory};
 
 const USAGE: &str = "用法：
   deploy-agent-dev --mock --listen 127.0.0.1:<端口> --root <目录> [--fixture unconfigured|stopped|running_healthy] [--ping-schema <n>]
@@ -183,7 +183,8 @@ fn run(a: Args) -> anyhow::Result<u8> {
                 cfg.mock_ping_schema = a.ping_schema;
             }
             let backend = MockBackend::new(MockOptions { start: a.fixture, root: cfg.root.display().to_string(), ..Default::default() });
-            run_agent(cfg, Box::new(backend))?;
+            // 其它站点也用模拟后端：给了工厂，这个代理才能有多个站点
+            run_agent_with_factory(cfg, Box::new(backend), Some(mock::backend_factory()), None)?;
             Ok(0)
         }
         Some("show-token") => {
