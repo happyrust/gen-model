@@ -85,6 +85,11 @@ pub struct DbOptionExt {
     #[serde(default)]
     pub auto_initialize_new_dbnums: Option<bool>,
 
+    /// 节点缺数据时，生成预检报出「要不要先解析保存」，人确认后经 `POST /api/v1/node/data-ingest`
+    /// 带出所属库整库入库（Spec 041、ADR-103）。代码缺省关，部署包生成的配置显式写开；只在落盘（摄入）形态下起作用。
+    #[serde(default)]
+    pub node_generate_data_ingest: Option<bool>,
+
     /// 数据增量批次消费（默认 `true`）。关闭时仍扫描、入队，但 worker 不领取批次。
     #[serde(default)]
     pub data_incremental: Option<bool>,
@@ -579,6 +584,7 @@ impl From<DbOption> for DbOptionExt {
             data_batch_workers: None,
             startup_autorun: None,
             auto_initialize_new_dbnums: None,
+            node_generate_data_ingest: None,
             data_incremental: None,
             model_incremental: None,
             model_incremental_types: None,
@@ -664,6 +670,8 @@ struct DbOptionExtFields {
     startup_autorun: Option<bool>,
     #[serde(default)]
     auto_initialize_new_dbnums: Option<bool>,
+    #[serde(default)]
+    node_generate_data_ingest: Option<bool>,
     #[serde(default)]
     data_incremental: Option<bool>,
     #[serde(default)]
@@ -1031,6 +1039,7 @@ pub fn get_db_option_ext() -> DbOptionExt {
         data_batch_workers: ext.data_batch_workers,
         startup_autorun: ext.startup_autorun,
         auto_initialize_new_dbnums: ext.auto_initialize_new_dbnums,
+        node_generate_data_ingest: ext.node_generate_data_ingest,
         data_incremental: ext.data_incremental,
         model_incremental: ext.model_incremental,
         model_incremental_types: ext.model_incremental_types.clone(),
@@ -2114,6 +2123,64 @@ fn effective_auto_initialize_new_dbnums(
         .and_then(parse_bool_flag)
         .or(configured)
         .unwrap_or(true)
+}
+
+pub const NODE_GENERATE_DATA_INGEST_ENV: &str = "AIOS_NODE_GENERATE_DATA_INGEST";
+
+/// 单测里摁住 [`node_generate_data_ingest`] 的进程内覆盖（0 = 按配置来），形状与理由同
+/// [`AutoInitializeNewDbnumsOverride`]。
+#[cfg(test)]
+static NODE_GENERATE_DATA_INGEST_OVERRIDE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(test)]
+static NODE_GENERATE_DATA_INGEST_OVERRIDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct NodeGenerateDataIngestOverride {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl NodeGenerateDataIngestOverride {
+    pub(crate) fn set(on: bool) -> Self {
+        let lock = NODE_GENERATE_DATA_INGEST_OVERRIDE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        NODE_GENERATE_DATA_INGEST_OVERRIDE
+            .store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::SeqCst);
+        Self { _lock: lock }
+    }
+}
+
+#[cfg(test)]
+impl Drop for NodeGenerateDataIngestOverride {
+    fn drop(&mut self) {
+        NODE_GENERATE_DATA_INGEST_OVERRIDE.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// 节点缺数据时能不能经人确认带出整库入库（Spec 041、ADR-103）。**环境变量 > 配置键 > 缺省关**。
+pub fn node_generate_data_ingest() -> bool {
+    #[cfg(test)]
+    match NODE_GENERATE_DATA_INGEST_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    effective_node_generate_data_ingest(
+        load_ext_fields().node_generate_data_ingest,
+        std::env::var(NODE_GENERATE_DATA_INGEST_ENV).ok().as_deref(),
+    )
+}
+
+/// 缺省**关**：现有测试、回放脚本、开发配置都不受影响；部署包生成的配置显式写开。环境变量两个方向
+/// 都压得过配置，认不出的值按没设处理。
+fn effective_node_generate_data_ingest(configured: Option<bool>, env_override: Option<&str>) -> bool {
+    env_override
+        .and_then(parse_bool_flag)
+        .or(configured)
+        .unwrap_or(false)
 }
 
 /// 环境变量名：数据面读哪儿（ADR-053 direct 生成读 / ADR-058 D8）。
@@ -3713,6 +3780,32 @@ mod tests {
         let fields: DbOptionExtFields =
             toml::from_str("auto_initialize_new_dbnums = true").unwrap();
         assert_eq!(fields.auto_initialize_new_dbnums, Some(true));
+    }
+
+    /// Spec 041：缺省关；配置键能开；环境变量两个方向都压过配置；认不出的环境变量值按没设。
+    #[test]
+    fn node_generate_data_ingest_is_off_unless_configured() {
+        assert!(!effective_node_generate_data_ingest(None, None));
+        assert!(!effective_node_generate_data_ingest(None, Some("typo")));
+        assert!(effective_node_generate_data_ingest(Some(true), None));
+        assert!(effective_node_generate_data_ingest(Some(true), Some("typo")));
+        assert!(effective_node_generate_data_ingest(None, Some("on")));
+        assert!(effective_node_generate_data_ingest(Some(false), Some("true")));
+        assert!(!effective_node_generate_data_ingest(Some(true), Some("off")));
+        let fields: DbOptionExtFields =
+            toml::from_str("node_generate_data_ingest = true").unwrap();
+        assert_eq!(fields.node_generate_data_ingest, Some(true));
+        assert_eq!(DbOptionExtFields::default().node_generate_data_ingest, None);
+    }
+
+    #[test]
+    fn node_generate_data_ingest_override_pins_both_directions() {
+        {
+            let _on = NodeGenerateDataIngestOverride::set(true);
+            assert!(node_generate_data_ingest());
+        }
+        let _off = NodeGenerateDataIngestOverride::set(false);
+        assert!(!node_generate_data_ingest());
     }
 
     /// 环境变量压过配置，两个方向都要能压——只认「设了就是开」的话，配置里

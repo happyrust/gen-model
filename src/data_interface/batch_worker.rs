@@ -705,6 +705,20 @@ impl BatchFailureLedger {
             last_at: entry.last_at.clone(),
         })
     }
+
+    /// [`Self::parked_streak`] 的只读形态：同一条规矩（文件右端前进了的旧账不算停），但不清账、
+    /// 不动「首次告知」。账上有这个库就回这一页。
+    fn peek(&self, dbnum: u32, file_latest_sesno: i32) -> Option<BatchFailurePeek> {
+        let entry = self.entries.get(&dbnum)?;
+        Some(BatchFailurePeek {
+            parked: file_latest_sesno <= entry.end_sesno && entry.parked(),
+            streak: entry.streak,
+            cause: entry.cause,
+            end_sesno: entry.end_sesno,
+            last_reason: entry.last_reason.clone(),
+            last_at: entry.last_at.clone(),
+        })
+    }
 }
 
 static BATCH_FAILURES: std::sync::LazyLock<std::sync::Mutex<BatchFailureLedger>> =
@@ -724,6 +738,24 @@ fn batch_failure_ledger() -> std::sync::MutexGuard<'static, BatchFailureLedger> 
 /// 出现「问了但没记」的路径，那时落盘要么每 300s 一条、要么一条都没有。
 pub(crate) fn batch_failure_parked(dbnum: u32, file_latest_sesno: i32) -> Option<ParkedVerdict> {
     batch_failure_ledger().parked_streak(dbnum, file_latest_sesno)
+}
+
+/// 失败账上一个库的那一页，只读地看（[`peek_batch_failure`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BatchFailurePeek {
+    /// 按巡检的规矩算，此刻是不是已停自动重跑（失败之后文件又有新会话的不算）。
+    pub parked: bool,
+    pub streak: u32,
+    pub cause: ParkCause,
+    pub end_sesno: i32,
+    pub last_reason: String,
+    pub last_at: String,
+}
+
+/// [`batch_failure_parked`] 的只读窥视（Spec 041 的生成预检与节点入库接口用）：判法相同，账与「首次告知」
+/// 都不动——预检每点一次节点就问一次，不能替巡检把账清了、把那句「不再自动重跑」先报掉。
+pub(crate) fn peek_batch_failure(dbnum: u32, file_latest_sesno: i32) -> Option<BatchFailurePeek> {
+    batch_failure_ledger().peek(dbnum, file_latest_sesno)
 }
 
 /// 人工执行是显式的重试指令：清掉该库的连败账，park 立即解除。
@@ -7843,6 +7875,33 @@ mod tests {
         assert!(
             ledger.parked_streak(7997, 1040).expect("park").first_notice,
             "复活后再 park 是新一轮，不能沿用旧标记"
+        );
+    }
+
+    /// Spec 041：窥视与巡检同一条规矩，但账与「首次告知」都不动。
+    #[test]
+    fn peeking_at_the_failure_ledger_changes_nothing() {
+        let mut ledger = BatchFailureLedger::default();
+        assert!(ledger.peek(7997, 1034).is_none());
+        for _ in 0..DATA_BATCH_PARK_AFTER {
+            ledger.record(7997, 1034, "injected failure", "t");
+        }
+
+        for _ in 0..3 {
+            let peek = ledger.peek(7997, 1034).expect("账上有这个库");
+            assert!(peek.parked);
+            assert_eq!(peek.last_reason, "injected failure");
+            assert_eq!(peek.cause, ParkCause::DataBatch);
+        }
+        let newer = ledger.peek(7997, 1040).expect("右端前进也还是那一页");
+        assert!(!newer.parked, "失败之后文件又有新会话的不算停");
+        assert!(
+            ledger.peek(7997, 1034).is_some(),
+            "窥视不清账（巡检的 parked_streak 在右端前进时才清）"
+        );
+        assert!(
+            ledger.parked_streak(7997, 1034).expect("park").first_notice,
+            "窥视不消耗「首次告知」"
         );
     }
 

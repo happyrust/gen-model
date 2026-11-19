@@ -1,13 +1,16 @@
 //! `GET /api/v1/node/model-status`（spec §4.5.3，ADR-099）：一个节点的模型状态与生成预检。
 //!
-//! 只读、不落库。判定、文件侧的计算与缓存都在 [`crate::fast_model::node_model_status`]，这里只做三件事：
-//! 解 `refno`、拿到直连树、把那边的三种失败按码映到 HTTP。
+//! 只读、不落库。判定、文件侧的计算与缓存都在 [`crate::fast_model::node_model_status`]，这里只做四件事：
+//! 解 `refno`、拿到直连树、给「数据」一块备好房间初始化门与执行范围的取法（[`LiveProbes`]）、
+//! 把那边的三种失败按码映到 HTTP。
 
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use serde::Deserialize;
 
+use crate::data_interface::batch_worker::BatchFailurePeek;
+use crate::data_interface::node_generate_ingest::{GateRefusal, Probes, QueueFact, ScopeFact};
 use crate::fast_model::node_model_status::{NodeModelStatus, NodeStatusError};
 use crate::web_service::handlers::{ProjectReq, resolve_identity};
 use crate::web_service::{ApiError, AppState};
@@ -35,12 +38,45 @@ fn invalid_refno(message: impl Into<String>) -> ApiError {
     ApiError::coded(StatusCode::BAD_REQUEST, "INVALID_REFNO", message)
 }
 
+/// 「数据」一块的生产取法。房间初始化门不放宽（`allow_degraded = false`），执行范围按请求的 MDB 解。
+struct LiveProbes<'a> {
+    state: &'a AppState,
+    mdb: &'a str,
+}
+
+impl Probes for LiveProbes<'_> {
+    fn queue(&self, dbnum: u32) -> QueueFact {
+        crate::data_interface::node_generate_ingest::live_queue_fact(dbnum)
+    }
+
+    fn failure(&self, dbnum: u32, file_latest_sesno: u32) -> Option<BatchFailurePeek> {
+        crate::data_interface::node_generate_ingest::live_failure_fact(dbnum, file_latest_sesno)
+    }
+
+    fn room_gate(&self) -> Result<(), GateRefusal> {
+        crate::web_service::handlers::check_room_init_gate(false)
+            .map_err(|error| GateRefusal::room_init(error.code, error.message))
+    }
+
+    async fn scope(&self, db_type: &str, dbnum: u32) -> ScopeFact {
+        match self.state.mgr.update_scope(Some(self.mdb)).await {
+            Ok(scope) if scope.admits(db_type, dbnum) => ScopeFact::Admitted,
+            Ok(_) => ScopeFact::OutOfScope,
+            Err(error) => ScopeFact::Unresolved(format!("{error:#}")),
+        }
+    }
+
+    fn data_incremental(&self) -> bool {
+        crate::options::data_incremental()
+    }
+}
+
 /// GET /api/v1/node/model-status?refno=a/b
 pub async fn node_model_status(
     State(state): State<AppState>,
     Query(req): Query<NodeModelStatusReq>,
 ) -> Result<Json<NodeModelStatus>, ApiError> {
-    resolve_identity(&state, &req.identity)?;
+    let identity = resolve_identity(&state, &req.identity)?;
     let raw = req
         .refno
         .as_deref()
@@ -56,7 +92,11 @@ pub async fn node_model_status(
             format!("{error:#}"),
         )
     })?;
-    crate::fast_model::node_model_status::node_model_status(tree, node)
+    let probes = LiveProbes {
+        state: &state,
+        mdb: &identity.mdb,
+    };
+    crate::fast_model::node_model_status::node_model_status(tree, node, &probes)
         .await
         .map(Json)
         .map_err(status_error)

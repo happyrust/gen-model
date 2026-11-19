@@ -155,6 +155,10 @@ pub mod update_scope;
 
 pub mod on_demand_model;
 
+/// 节点缺数据时、经人确认后带出所属库整库入库（Spec 041，ADR-103）：判定「库里有没有这个节点的数据」
+/// 与入队前的只读检查，生成预检与 `POST /api/v1/node/data-ingest` 共用。
+pub mod node_generate_ingest;
+
 /// 投影删除的入口：根锁 → 库级生成锁 → 结算受影响的根 → 墓碑 → 删除提交，锁序只在这里定。
 pub(crate) mod projection_removal;
 
