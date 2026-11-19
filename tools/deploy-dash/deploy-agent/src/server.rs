@@ -1158,10 +1158,18 @@ async fn handle_upgrade(sh: &Arc<Shared>, req: &mut Request, r: OwnedUpgradeRout
     .unwrap_or_else(|e| err(500, code::INTERNAL, format!("升级处理异常：{e}")))
 }
 
+/// 会去读服务器磁盘的只读接口（`/v1/fs/…`、`/v1/e3d/…`）：免令牌模式下它们照旧要令牌。
+///
+/// 按路由的切法分段判断（空段不算），不拿整串去比：不然 `//v1/fs/probe` 这种多写斜杠的写法路由认、这里不认，
+/// 免令牌模式下不带令牌就能读到。
+fn reads_disk(path: &str) -> bool {
+    let mut segs = path.split('/').filter(|s| !s.is_empty());
+    matches!((segs.next(), segs.next()), (Some("v1"), Some("fs" | "e3d")))
+}
+
 async fn authorized_async(sh: &Arc<Shared>, req: &Request) -> bool {
     // 免令牌模式只放行状态/日志等只读查看接口；磁盘探测（/v1/fs/probe、/v1/e3d/*）与写接口照旧要令牌。
-    let reads_disk = |p: &str| p == "/v1/fs/probe" || p.starts_with("/v1/e3d/");
-    if sh.cfg.no_auth && req.method == "GET" && !reads_disk(req.path.trim_end_matches('/')) {
+    if sh.cfg.no_auth && req.method == "GET" && !reads_disk(&req.path) {
         return true;
     }
     let auth_hdr = req.header("authorization").map(str::to_string);
@@ -2570,5 +2578,21 @@ mod lan_ip_tests {
         assert!(s.contains("\"lan_ips\":[\"192.168.1.20\"]"));
         let back: proto::AgentInfo = serde_json::from_str(&s).unwrap();
         assert_eq!(back.lan_ips, vec!["192.168.1.20"]);
+    }
+}
+
+#[cfg(test)]
+mod auth_path_tests {
+    use super::reads_disk;
+
+    /// 免令牌模式下「读盘的接口照旧要令牌」：路径按路由的切法认，多写斜杠的写法路由认，这里也得认。
+    #[test]
+    fn reads_disk_splits_the_path_the_way_the_router_does() {
+        for p in ["/v1/fs/probe", "/v1/fs/probe/", "//v1/fs/probe", "/v1//fs/probe", "/v1/fs//probe", "/v1/e3d/projects", "/v1/e3d/mdbs", "//v1//e3d//projects/", "/v1/e3d", "/v1/fs"] {
+            assert!(reads_disk(p), "{p} 要令牌");
+        }
+        for p in ["", "/", "/v1", "/v1/status", "/v1/info", "/v1/logs/fs", "/v1/config", "/fs/probe", "/v2/fs/probe", "/v1/e3dx/projects"] {
+            assert!(!reads_disk(p), "{p} 不算读盘");
+        }
     }
 }
