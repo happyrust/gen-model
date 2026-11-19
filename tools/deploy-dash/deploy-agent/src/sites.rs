@@ -1149,14 +1149,18 @@ fn copy_checked(src: &Path, dst: &Path, buf: &mut [u8], cancelled: &dyn Fn() -> 
 /// 第四步：生成新站点的配置。只写新站点文件夹里的 `stack.toml`，别的站点的文件一个字节都不动。
 ///
 /// 用的是现成的写配置逻辑，只是指向新站点的文件夹：先照拷过来的缺省配置生成并写入服务设置（四个端口等），
-/// 再写工程参数，最后把这时别的站点的端口和代理的端口并进它自己的受保护端口。写完读回来，名字和端口要和填的一样。
+/// 再写工程参数，最后把这时别的站点的端口、它们各自的受保护端口和代理的端口并进它自己的受保护端口。写完读回来，名字和端口要和填的一样。
+///
+/// 别的站点的受保护端口也带上：新建时这些端口就不许用（[`Occupancy::port_conflicts`]），所以里面不会有新站点自己的端口；
+/// 并进自己的名单，以后这个站点改端口时照样不许用——改端口只对照别的站点的服务端口（[`check_ports_change`]）和自己的名单，
+/// 看不到别的站点手写的那一份（比如这台机器上别的安装在用的端口）。
 ///
 /// `others` 是这时的占用表（新站点还没登记，不在里面）。数据库口令只经 `services` 进到这一个文件里。
 pub fn write_site_config(site_root: &Path, services: &stackcfg::ServicesPortUpdate, project: &proto::ProjectForm, others: &Occupancy) -> Result<(), String> {
     let stack_toml = site_paths::stack_toml(site_root);
     stackcfg::update_services_toml_with_agent_port(&stack_toml, services, Some(others.agent_port).filter(|p| *p != 0))?;
     stackcfg::write_project(&stack_toml, project)?;
-    let mut protect: Vec<u16> = others.sites.iter().flat_map(|s| s.ports).collect();
+    let mut protect: Vec<u16> = others.sites.iter().flat_map(|s| s.ports.iter().chain(&s.protect_ports).copied()).collect();
     protect.push(others.agent_port);
     stackcfg::add_protect_ports(&stack_toml, &protect)?;
     let claim = read_claim(site_root, false);
@@ -1835,6 +1839,48 @@ loopback_only = false
         // 登记表：按建的先后，记着拷过去的程序版本
         let reg = load_registry(&root).unwrap();
         assert_eq!(reg.sites.iter().map(|s| (s.name.as_str(), s.dir.as_str(), s.created_version.as_str())).collect::<Vec<_>>(), [("甲站", "甲站", "0.1.49"), ("乙 站", "乙 站", "0.1.49")]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 新站点把这时别的站点的受保护端口一并写进自己的名单：新建时不许用的端口，以后它改端口时也不许用。
+    /// 写的只有新站点自己的配置。
+    #[test]
+    fn a_new_site_also_protects_what_the_other_sites_protect() {
+        let root = packaged_root("inherit");
+        // 默认站点手写了一份名单（比如这台机器上别的安装在用的端口）
+        put(&root, "stack.toml", "[project]\nname = \"AMS\"\ncode = 1516\n[guard]\nprotect_ports = [9000, 7001]\n".as_bytes());
+        let default_config = upgrade_store::file_sha256(&root.join("stack.toml")).unwrap();
+        let a = build(&root, "甲站", "2001", [8109, 8122, 9198, 3200]);
+        assert_eq!(read_claim(&a.root, false).protect_ports, [3100, 7001, 8009, 8022, 8600, 9000, 9098]);
+        // 甲站自己后来又加了一个
+        let a_toml = site_paths::stack_toml(&a.root);
+        stackcfg::add_protect_ports(&a_toml, &[7002]).unwrap();
+        let a_config = upgrade_store::file_sha256(&a_toml).unwrap();
+
+        // 新建时这些端口不许用
+        assert_eq!(
+            check(&root, "乙站", "2002", [7001, 7002, 9298, 3300]).unwrap_err(),
+            SiteError::Ports(vec![
+                PortConflict { svc: SvcName::Database, port: 7001, with: PortOwner::Protected { site: "AMS".into(), is_default: true } },
+                PortConflict { svc: SvcName::Backend, port: 7002, with: PortOwner::Protected { site: "甲站".into(), is_default: false } },
+            ])
+        );
+        // 建出来的乙站：默认站点名单里的、甲站名单里的都带上了
+        let b = build(&root, "乙站", "2002", FREE_PORTS);
+        assert_eq!(read_claim(&b.root, false).protect_ports, [3100, 3200, 7001, 7002, 8009, 8022, 8109, 8122, 8600, 9000, 9098, 9198]);
+        // 以后乙站改端口也不许用：写配置的那一头对照的是它自己的名单
+        let b_toml = site_paths::stack_toml(&b.root);
+        let b_config = upgrade_store::file_sha256(&b_toml).unwrap();
+        for port in [7001, 7002, 9000] {
+            let mut ports = FREE_PORTS;
+            ports[1] = port;
+            let err = stackcfg::update_services_toml_with_agent_port(&b_toml, &services(ports, "pw-2002"), Some(8600)).unwrap_err();
+            assert!(err.contains("protect_ports"), "{port}：{err}");
+        }
+        assert_eq!(upgrade_store::file_sha256(&b_toml).unwrap(), b_config, "被拒绝的改动不该写进配置");
+        // 别的站点的配置一个字节都没动
+        assert_eq!(upgrade_store::file_sha256(&root.join("stack.toml")).unwrap(), default_config);
+        assert_eq!(upgrade_store::file_sha256(&a_toml).unwrap(), a_config);
         let _ = std::fs::remove_dir_all(&root);
     }
 
