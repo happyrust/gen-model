@@ -590,6 +590,7 @@ function switchTargetServer(base, tok) {
   svcVersions = {};
   svcCompareMap = {};
   localComparisons = {};
+  pkgCmpArts = null;
   releaseSelection = null;
   setText('pkg-cmp-summary', '');
   needsToken = false;

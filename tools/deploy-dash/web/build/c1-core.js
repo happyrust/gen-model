@@ -106,9 +106,12 @@ function setOff(id, off, tip) {
   else if (e.hasAttribute('aria-disabled')) e.removeAttribute('aria-disabled');
   if (tip !== undefined) setTip(e, tip);
 }
+// 点置灰的按钮不执行，但马上亮出它的提示：按下鼠标时悬停提示已经收起，不补这一下就是「点了没反应」
 document.addEventListener('click', e => {
   const t = e.target && e.target.closest ? e.target.closest('[aria-disabled="true"]') : null;
-  if (t) { e.preventDefault(); e.stopPropagation(); }
+  if (!t) return;
+  e.preventDefault(); e.stopPropagation();
+  Tip.now(t.closest('[data-tip]'));
 }, true);
 
 // =========================================================================
@@ -165,6 +168,7 @@ const Tip = (() => {
   }, true);
   return {
     hide,
+    now(t) { hide(); if (t) { cur = t; show(t); } },
     sync() {
       if (!cur) return;
       if (!document.contains(cur)) { hide(); return; }
@@ -377,6 +381,7 @@ let selectedDbnums = new Set();
 let svcVersions = {};       // name -> ServiceVersionEntry
 let svcCompareMap = {};     // name -> { artifact, diff }（仅路径对比 stage:false 临时态，绝不写进 staged）
 let localComparisons = {};  // name -> { artifact, diff, kind, file, files }
+let pkgCmpArts = null;      // 上次「对比本地包」认出的 name -> artifact；推送后 localComparisons 会删，摘要靠它和线上重新比
 const CMP_SERVER_KEY = 'aios_dash_cmp_server';
 let cmpServerPref = localStorage.getItem(CMP_SERVER_KEY) || '';
 let addingForCompare = false;

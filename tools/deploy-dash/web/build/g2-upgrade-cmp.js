@@ -259,8 +259,24 @@ function onCompareServerChange(val) {
   loadPeerServerVersions(false);
 }
 
+// 「对比本地包」那行摘要每次拿包里的候选和此刻线上的版本重新比：升级、回滚后跟着变。
+// 有变化的服务若已经没有本地候选（推送时用掉了）也没有暂存，就不再说「即可推送」。
+function updatePkgCompareSummary() {
+  if (!pkgCmpArts) return;
+  const names = Object.keys(pkgCmpArts);
+  const changed = names.filter(svc => {
+    const diff = computeClientVersionDiff(svcVersions[svc] ? svcVersions[svc].installed : null, pkgCmpArts[svc]);
+    return diff && diff.status !== 'up_to_date';
+  });
+  const ready = changed.every(svc => localComparisons[svc] || (svcVersions[svc] && svcVersions[svc].staged));
+  setText('pkg-cmp-summary', !changed.length
+    ? `已识别 ${names.length} 个服务：都和线上一致`
+    : `已识别 ${names.length} 个服务：${changed.length} 个有版本变化`
+      + (ready ? '（点击服务行标签或“版本推送”即可推送）' : '（要推送请重新「对比本地包」）'));
+}
+
 function updatePeerCompareSummary() {
-  if (Object.keys(localComparisons).length > 0) return;
+  if (pkgCmpArts || Object.keys(localComparisons).length > 0) return;
   const sumEl = byId('pkg-cmp-summary');
   if (!sumEl) return;
   if (peerCompare.loading) {
@@ -367,6 +383,7 @@ async function loadServiceVersions(silent = true) {
       const next = {};
       for (const s of res.services) next[s.service] = s;
       svcVersions = next;
+      updatePkgCompareSummary();
       updatePeerCompareSummary();
       if (lastStatus) renderStatus(lastStatus);
       if (!byId('svc-upgrade-modal').classList.contains('hidden')) {
@@ -432,6 +449,7 @@ async function handleComparePackageDir(fileList) {
   if (!fileList || !fileList.length) return;
   const sumEl = byId('pkg-cmp-summary');
   const base = activeBase, ep = switchEpoch;
+  pkgCmpArts = null;
   sumEl.textContent = '正在扫描本地发布包与计算版本差异…';
   try {
     const files = Array.from(fileList);
@@ -457,31 +475,30 @@ async function handleComparePackageDir(fileList) {
         if (sub) bySvc.frontendItems.push({ relPath: sub, file: f });
       }
     }
-    let foundCount = 0, diffCount = 0;
+    const arts = {};
     for (const svc of ['database', 'backend', 'rs_server']) {
       if (!bySvc[svc]) continue;
-      foundCount++;
       const art = await analyzeLocalSingleFile(svc, bySvc[svc], pkgReleaseMeta);
       if (base !== activeBase || ep !== switchEpoch) return;
       const inst = svcVersions[svc] ? svcVersions[svc].installed : null;
-      const diff = computeClientVersionDiff(inst, art);
-      if (diff && diff.status !== 'up_to_date') diffCount++;
       delete svcCompareMap[svc];
-      localComparisons[svc] = { kind: 'single', file: bySvc[svc], artifact: art, diff };
+      localComparisons[svc] = { kind: 'single', file: bySvc[svc], artifact: art, diff: computeClientVersionDiff(inst, art) };
+      arts[svc] = art;
     }
     if (bySvc.frontendItems.length) {
-      foundCount++;
       const art = await analyzeFrontendDirFiles(bySvc.frontendItems);
       if (base !== activeBase || ep !== switchEpoch) return;
       const inst = svcVersions.frontend ? svcVersions.frontend.installed : null;
-      const diff = computeClientVersionDiff(inst, art);
-      if (diff && diff.status !== 'up_to_date') diffCount++;
       delete svcCompareMap.frontend;
-      localComparisons.frontend = { kind: 'dir', files: bySvc.frontendItems, artifact: art, diff };
+      localComparisons.frontend = { kind: 'dir', files: bySvc.frontendItems, artifact: art, diff: computeClientVersionDiff(inst, art) };
+      arts.frontend = art;
     }
-    sumEl.textContent = foundCount
-      ? `已识别 ${foundCount} 个服务：${diffCount} 个有版本变化（点击服务行标签或“版本推送”即可推送）`
-      : '未在所选目录中识别出 surreal.exe / aios-database.exe / rs-server.exe / www/';
+    if (Object.keys(arts).length) {
+      pkgCmpArts = arts;
+      updatePkgCompareSummary();
+    } else {
+      sumEl.textContent = '未在所选目录中识别出 surreal.exe / aios-database.exe / rs-server.exe / www/';
+    }
     if (lastStatus) renderStatus(lastStatus);
     if (!byId('svc-upgrade-modal').classList.contains('hidden')) renderUpgradeModal();
   } catch (e) {
@@ -551,7 +568,7 @@ async function clearServiceStage() {
     if (base !== activeBase || ep !== switchEpoch) return;
     await loadServiceVersions(true);
     if (base !== activeBase || ep !== switchEpoch) return;
-    appendUpLog(`[清理] 已清空 ${svc} 暂存`);
+    appendUpLog(`[清理] 已清空 ${upSvcName(svc)} 暂存`);
   } catch (e) {
     if (base !== activeBase || ep !== switchEpoch) return;
     toast('清空暂存失败: ' + e.message, 'bad');
