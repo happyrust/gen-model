@@ -217,7 +217,8 @@
 
 `verdict`：`present` / `missing` / `unknown` / `not_applicable` / `disabled`。`missing_reason`：`never_ingested` / `node_rows_missing`。
 `action`：`enqueued` / `already_queued` / `already_running` / `not_enqueued` / `none`，生成预检里另有 `would_enqueue`（见文末「确认框带来的改动」）。
-`intent`：`first_import` / `incremental`。
+`intent`：`first_import` / `incremental` / `reinitialize`。落到的那条批次是整库重建（重启恢复、回退检出或人工重新解析排的，
+在跑、排着或要并进去都算）时报 `reinitialize`，措辞说「整库重建」：队列合并从不把重建降回普通窗口。没落到批次时报扫描判出的那两种（T308）。
 `reason` 是第 3 节列的那些取值，`message` 是给人看的一句话。
 
 `/health` 新增 `node_generate_ingest`：开关、是否适用、此刻被放行在跑 / 在等的库（带 `blocked_by_phase` 与挡它的库）、最近 8 次判定
@@ -244,6 +245,13 @@
   `units_failed`，以及行注记 `origin`、`origin_refno`、`pause_release`（`node_generate` / `prerequisite`）；顶层加
   `node_generate_ingest.active[]`：每个被带出的库一条，含 `state`（等系统库 / 排队 / 在跑）与
   `prerequisites: {total, done, failed, running_dbnum}`（按带出的系统库任务号逐个查任务状态算出）。`/health` 的同名块用同一个构造函数。
+- **队列表的另三格**（2026-11-19 面板设计 S12 / S13 定）：
+  - 会话区间：行上已有 `start_sesno` / `end_sesno`（`model_only` 看 `model_start_sesno`），后端不加。
+  - 来源 `source`：`node_generate`（行注记有节点来源）、`manual` / `rollback`（行的 `reinit_trigger`，面板写「人工」「重启恢复」）、
+    `rescan`（重扫发现的行，面板写「巡检」）、`trigger`（其余真实触发）。重扫与真实触发之分要在 `RowMeta` 里记入队时的 `hold`，
+    真实触发并进重扫行后改记 `trigger`；队列行的结构仍不动（见「确认框带来的改动」）。
+  - 在等谁 `waiting_on`：行的 `blocked_by_phase` 有值时，按初始化协调器快照的 `blockers` 写出挡它的库号。面板的「挂起」只指
+    `state = held`（重扫发现、等真实触发或空闲时消化）；「等系统库 …」跟着 `waiting_on` 走，排着的行也可能有。
 - **只增不减**（FR-062）：采样器只在数值变大时写；总数只在首次出现时写。
 
 示例（队列快照里在跑的一行，新增的格子）：
@@ -264,12 +272,19 @@
   另有三处同步：`deploy-dash/src/data/remote.rs`（远程取数时把数据格式转回来）、`deploy-dash/src/watch.rs`、两份模拟数据
   （放一条带进度的在跑行）。
 - **数据格式**：`deploy-dash-proto/src/status.rs` 的 `QueueRow` 加可缺省的格子（`serde(default, skip_serializing_if)`），协议版本号不变；
+  除进度那几格外另有队列表的 `start_sesno`、`end_sesno`、`source`、`waiting_on`（第 6 节）；
   `PROTOCOL.md` 同步，样例另加一份带进度的。现有样例的往返测试不改、照旧通过。
 - **网页**：`web/build/b-body.html`（「后端任务」卡片里加一块进度区）、`a2-extra.css`（沿用上传进度条的样式）、`c2-status.js`
   （在跑的那一行：两条进度条各带「已完成 / 总数」与百分比，下面一行写步骤名、已用时间；节点带出的写「节点 24381/1204 带出」与
   「系统库 3 / 5」；没有总数只写步骤名与已用时间；没有进度格子时与现在一样）。步骤名的中文对照放在网页这边
   （`ingest_and_generate` → 解析保存与模型生成、`drain_lanes` → 等待写入完成、`verify` → 核对、`task_end` → 收尾提交 等）。
   `node web/build/build.js` 重新生成 `dashboard.html`。失败的任务在现有的「失败」入口里已有原因，进度区在任务结束后消失。
+- **网页版式**（2026-11-19 设计稿 S12 – S14，Pencil 导出图在 `_scratch\monitor-queue-ui\pencil\exports\`）：
+  - 新开「增量任务」页（S12）：顶上四个数（在跑、排队、挂起、近 24 小时完成 / 失败）；「正在跑」卡片两条进度条加步骤条（按后端
+    `stage` 的实际取值排）；队列表（位次、库、类型、要做的、会话区间、来源、状态、已等）；右栏最近完成。
+  - 暂停时（S13）：黄色横幅带「恢复增量同步」；节点带出的行写「放行」排在最前，其余写「暂停中」。
+  - 没有总数时只写已存数与已用时间，不画百分比。
+  - 概览的「后端任务」卡片（S14）只放迷你进度条、在跑 / 排队 / 挂起数与「看队列 →」，完整的队列在新页里。
 - **桌面版**：把同一组数字接进现有任务行的文字（`deploy-dash/src/ui/kpi.rs`、`ui/sheets.rs`；D2）。
 - **测试**：`tests/web-unit.js` 加用例（有两组数、只有一组、没有总数、没有格子、节点带出、系统库进度、数值不超过 100%）；
   `stack.rs` 的解析测试；模拟模式下打开网页截图。

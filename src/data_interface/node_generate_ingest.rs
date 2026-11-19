@@ -21,6 +21,7 @@ use std::time::Duration;
 use e3d_io::refno::RefNo;
 use serde::Serialize;
 
+use crate::data_interface::batch_queue::BatchIntent;
 use crate::data_interface::batch_scheduler::{EnqueuedBatchInfo, ManualEnqueueReceipt, NodeOrigin};
 use crate::data_interface::batch_worker::BatchFailurePeek;
 use crate::data_interface::dbnum_state::DbnumState;
@@ -123,6 +124,9 @@ pub enum Action {
 pub enum Intent {
     FirstImport,
     Incremental,
+    /// 落到的那条批次是整库重建（重启恢复、回退检出或人工重新解析排的）。队列合并从不把重建降回普通窗口，
+    /// 并进去的也按整库重建跑；扫描判出的「首次导入 / 增量」只在没落到这种行时作数。
+    Reinitialize,
 }
 
 /// 「没排」的原因（FR-031），逐一可辨。前七个由入队前的只读检查给出（生成预检与新接口都有），
@@ -318,11 +322,47 @@ impl LibraryReceipt {
         receipt
     }
 
+    /// 落到的那条是整库重建时，`intent` 照实报整库重建（见 [`Intent::Reinitialize`]）。
+    fn rebuilding(mut self, rebuild: bool) -> Self {
+        if rebuild {
+            self.intent = Some(Intent::Reinitialize);
+        }
+        self
+    }
+
+    /// 「缺什么」那半句：从没入库，或查了几个、缺几个。
+    fn lack(&self, counted: bool) -> String {
+        match self.missing_reason {
+            Some(MissingKind::NodeRowsMissing) if counted => format!(
+                "库里缺这个节点的数据（查了 {} 个{}、缺 {} 个）",
+                self.checked,
+                if self.truncated { "，只查了前一部分" } else { "" },
+                self.missing
+            ),
+            Some(MissingKind::NodeRowsMissing) => "库里缺这个节点的数据".to_owned(),
+            _ => "这个库没有入库数据".to_owned(),
+        }
+    }
+
+    /// 排的是哪一种：增量到哪一版、首次导入、整库重建到哪一版。
+    fn how(&self) -> String {
+        match self.intent {
+            Some(Intent::Incremental) => format!("增量到文件最新版本 {}", self.file_latest_sesno),
+            Some(Intent::Reinitialize) => format!("整库重建到文件最新版本 {}", self.file_latest_sesno),
+            _ => "首次导入，整库".to_owned(),
+        }
+    }
+
     fn already(mut self, action: Action, task_id: String) -> Self {
-        self.message = if action == Action::AlreadyRunning {
-            format!("这个库正在解析保存（任务 {task_id}）")
+        let work = if self.intent == Some(Intent::Reinitialize) {
+            "整库重建"
         } else {
-            format!("这个库已排着等解析保存（任务 {task_id}）")
+            "解析保存"
+        };
+        self.message = if action == Action::AlreadyRunning {
+            format!("这个库正在{work}（任务 {task_id}）")
+        } else {
+            format!("这个库已排着等{work}（任务 {task_id}）")
         };
         self.action = action;
         self.task_id = Some(task_id);
@@ -340,16 +380,7 @@ impl LibraryReceipt {
     }
 
     fn would_enqueue(mut self, merge_into: Option<String>) -> Self {
-        let mut message = match self.intent {
-            Some(Intent::Incremental) => format!(
-                "库里缺这个节点的数据（查了 {} 个{}、缺 {} 个），可以先解析保存（增量到文件最新版本 {}）",
-                self.checked,
-                if self.truncated { "，只查了前一部分" } else { "" },
-                self.missing,
-                self.file_latest_sesno
-            ),
-            _ => "这个库没有入库数据，可以先解析保存（首次导入，整库）".to_owned(),
-        };
+        let mut message = format!("{}，可以先解析保存（{}）", self.lack(true), self.how());
         if let Some(task_id) = &merge_into {
             message.push_str(&format!("；会并入已排着的任务 {task_id}"));
         }
@@ -383,25 +414,22 @@ impl LibraryReceipt {
             } => (placement, task_id, prerequisites),
         };
         let mut settled = match (placement, &queue.queued, &queue.running) {
-            (Placement::AlreadyCovered, Some(row), _) => {
-                self.already(Action::AlreadyQueued, row.task_id.clone())
-            }
-            (Placement::AlreadyCovered, None, Some(running)) => {
-                self.already(Action::AlreadyRunning, running.clone())
-            }
+            (Placement::AlreadyCovered, Some(row), _) => self
+                .rebuilding(row.rebuild)
+                .already(Action::AlreadyQueued, row.task_id.clone()),
+            (Placement::AlreadyCovered, None, Some(running)) => self
+                .rebuilding(queue.running_rebuild)
+                .already(Action::AlreadyRunning, running.clone()),
             (Placement::AlreadyCovered, None, None) => {
                 self.message = "这个库已有批次覆盖到文件最新版本，不再排".to_owned();
                 self.action = Action::AlreadyRunning;
                 self
             }
             (Placement::New | Placement::Merged, _, _) => {
-                let (lead, how) = match self.intent {
-                    Some(Intent::Incremental) => (
-                        "库里缺这个节点的数据",
-                        format!("增量到文件最新版本 {}", self.file_latest_sesno),
-                    ),
-                    _ => ("这个库没有入库数据", "首次导入，整库".to_owned()),
-                };
+                if queue.rebuilds(task_id.as_deref()) {
+                    self.intent = Some(Intent::Reinitialize);
+                }
+                let (lead, how) = (self.lack(false), self.how());
                 let task = task_id
                     .as_deref()
                     .map(|task_id| format!("，任务 {task_id}"))
@@ -448,8 +476,23 @@ impl LibraryReceipt {
 pub struct QueueFact {
     /// 在跑的那条的任务号。
     pub running: Option<String>,
+    /// 在跑的那条是整库重建（`reinitialize`）。
+    pub running_rebuild: bool,
     pub queued: Option<QueuedRow>,
     pub paused: bool,
+}
+
+impl QueueFact {
+    /// 这条任务此刻在队里（排着或在跑），而且是整库重建。
+    fn rebuilds(&self, task_id: Option<&str>) -> bool {
+        let Some(task_id) = task_id else {
+            return false;
+        };
+        self.queued
+            .as_ref()
+            .is_some_and(|row| row.rebuild && row.task_id == task_id)
+            || (self.running_rebuild && self.running.as_deref() == Some(task_id))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -459,6 +502,8 @@ pub struct QueuedRow {
     pub held: bool,
     /// 带着节点来源标记（队列暂停时照样出队，`BatchScheduler::tag_node_origin`）。
     pub tagged: bool,
+    /// 整库重建（`reinitialize`）。并进来的触发不会把它降回普通窗口（`batch_queue::enqueue`）。
+    pub rebuild: bool,
 }
 
 /// 房间初始化门没过。
@@ -521,13 +566,18 @@ pub(crate) fn live_queue_fact(dbnum: u32) -> QueueFact {
         if row.dbnum != dbnum {
             continue;
         }
+        let rebuild = row.intent == BatchIntent::Reinitialize.as_str();
         match row.state {
-            "running" => fact.running = Some(row.task_id),
+            "running" => {
+                fact.running = Some(row.task_id);
+                fact.running_rebuild = rebuild;
+            }
             "queued" | "held" => {
                 fact.queued = Some(QueuedRow {
                     task_id: row.task_id,
                     held: row.state == "held",
                     tagged: scheduler.node_origin_of(dbnum, false).is_some(),
+                    rebuild,
                 })
             }
             _ => {}
@@ -709,17 +759,21 @@ pub(crate) async fn preflight<P: Probes>(
 
     let queue = probes.queue(target.dbnum);
     if let Some(task_id) = queue.running {
-        return receipt.already(Action::AlreadyRunning, task_id);
+        return receipt
+            .rebuilding(queue.running_rebuild)
+            .already(Action::AlreadyRunning, task_id);
     }
     // 排着且带标记、或没标记但队列没暂停也没挂起：它自己会走到。没标记、又被暂停或挂起挡着的，并入并打标记。
-    let merge_into = match queue.queued {
+    let (merge_into, merge_rebuild) = match queue.queued {
         Some(row) if row.tagged || (!row.held && !queue.paused) => {
-            let mut receipt = receipt.already(Action::AlreadyQueued, row.task_id);
+            let mut receipt = receipt
+                .rebuilding(row.rebuild)
+                .already(Action::AlreadyQueued, row.task_id);
             receipt.released_under_pause = queue.paused && row.tagged;
             return receipt;
         }
-        Some(row) => Some(row.task_id),
-        None => None,
+        Some(row) => (Some(row.task_id), row.rebuild),
+        None => (None, false),
     };
     if let Some(failure) = failure.filter(|failure| failure.parked) {
         return receipt.refused(Reason::ParkedAfterFailures, Some(failure.last_reason));
@@ -744,7 +798,7 @@ pub(crate) async fn preflight<P: Probes>(
     if !probes.data_incremental() {
         return receipt.refused(Reason::DataIncrementalOff, None);
     }
-    receipt.would_enqueue(merge_into)
+    receipt.rebuilding(merge_rebuild).would_enqueue(merge_into)
 }
 
 /// 生成预检的「数据」一块（FR-030）。开关关、本形态不入库时什么都不查；查询失败报「没查成」，
@@ -1353,10 +1407,12 @@ mod tests {
         let probes = FakeProbes {
             queue: QueueFact {
                 running: Some("db-run".to_owned()),
+                running_rebuild: false,
                 queued: Some(QueuedRow {
                     task_id: "db-next".to_owned(),
                     held: false,
                     tagged: false,
+                    rebuild: false,
                 }),
                 paused: false,
             },
@@ -1374,6 +1430,7 @@ mod tests {
                     task_id: "db-next".to_owned(),
                     held: false,
                     tagged: false,
+                    rebuild: false,
                 }),
                 ..QueueFact::default()
             },
@@ -1388,10 +1445,12 @@ mod tests {
             let probes = FakeProbes {
                 queue: QueueFact {
                     running: None,
+                    running_rebuild: false,
                     queued: Some(QueuedRow {
                         task_id: "db-held".to_owned(),
                         held,
                         tagged: false,
+                        rebuild: false,
                     }),
                     paused,
                 },
@@ -1685,6 +1744,7 @@ mod tests {
                     task_id: "db-next".to_owned(),
                     held: false,
                     tagged: false,
+                    rebuild: false,
                 }),
                 ..QueueFact::default()
             },
@@ -1787,6 +1847,7 @@ mod tests {
                         task_id: "db-next".to_owned(),
                         held: false,
                         tagged: false,
+                        rebuild: false,
                     }),
                     ..QueueFact::default()
                 },
@@ -1891,6 +1952,7 @@ mod tests {
         );
         assert_eq!(serde_json::to_value(MissingKind::NodeRowsMissing).unwrap(), "node_rows_missing");
         assert_eq!(serde_json::to_value(Intent::FirstImport).unwrap(), "first_import");
+        assert_eq!(serde_json::to_value(Intent::Reinitialize).unwrap(), "reinitialize");
 
         let reasons = [
             Reason::ParkedAfterFailures,
@@ -2017,6 +2079,7 @@ mod tests {
             task_id: task_id.to_owned(),
             held: false,
             tagged: true,
+            rebuild: false,
         }
     }
 
@@ -2030,6 +2093,7 @@ mod tests {
                 paused: true,
                 queued,
                 running: running.map(str::to_owned),
+                running_rebuild: false,
             },
             ..FakeProbes::default()
         };
@@ -2083,6 +2147,104 @@ mod tests {
         assert!(!other_running.released_under_pause, "在跑的是别的批次、队里又没有带标记的行：没放行");
         assert!(other_running.message.ends_with("；已排队，队列暂停中"));
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    /// 落到整库重建那条行上时，预检与回执的 `intent` 照实报整库重建：在跑的、排着的、要并进去的都一样，
+    /// 措辞跟着说整库重建。没落到批次（被拦下）时仍报扫描判出的类型。
+    #[tokio::test]
+    async fn landing_on_a_rebuild_row_reports_a_rebuild() {
+        let rows = || evaluation(rows_missing(3, 1), 92);
+        let rebuild_row = |task_id: &str| QueuedRow {
+            rebuild: true,
+            tagged: false,
+            ..tagged_row(task_id)
+        };
+
+        let running = preflight(
+            &target(95),
+            rows(),
+            &FakeProbes {
+                queue: QueueFact {
+                    running: Some("db-rebuild".to_owned()),
+                    running_rebuild: true,
+                    ..QueueFact::default()
+                },
+                ..FakeProbes::default()
+            },
+        )
+        .await;
+        assert_eq!((running.action, running.intent), (Action::AlreadyRunning, Some(Intent::Reinitialize)));
+        assert_eq!(running.message, "这个库正在整库重建（任务 db-rebuild）");
+
+        let queued = preflight(
+            &target(95),
+            rows(),
+            &FakeProbes {
+                queue: QueueFact {
+                    queued: Some(rebuild_row("db-rebuild")),
+                    ..QueueFact::default()
+                },
+                ..FakeProbes::default()
+            },
+        )
+        .await;
+        assert_eq!((queued.action, queued.intent), (Action::AlreadyQueued, Some(Intent::Reinitialize)));
+        assert_eq!(queued.message, "这个库已排着等整库重建（任务 db-rebuild）");
+
+        let paused = FakeProbes {
+            queue: QueueFact {
+                queued: Some(rebuild_row("db-rebuild")),
+                paused: true,
+                ..QueueFact::default()
+            },
+            ..FakeProbes::default()
+        };
+        let merge = preflight(&target(95), rows(), &paused).await;
+        assert_eq!((merge.action, merge.intent), (Action::WouldEnqueue, Some(Intent::Reinitialize)));
+        assert_eq!(
+            merge.message,
+            "库里缺这个节点的数据（查了 3 个、缺 1 个），可以先解析保存（整库重建到文件最新版本 95）；会并入已排着的任务 db-rebuild"
+        );
+
+        let calls = AtomicUsize::new(0);
+        let after = FakeProbes {
+            queue: QueueFact {
+                queued: Some(QueuedRow {
+                    tagged: true,
+                    ..rebuild_row("db-rebuild")
+                }),
+                paused: true,
+                ..QueueFact::default()
+            },
+            ..FakeProbes::default()
+        };
+        let settled = place(
+            &target(95),
+            merge,
+            &after,
+            fake_enqueue(&calls, placed(Placement::Merged, "db-rebuild", &[])),
+        )
+        .await;
+        assert_eq!((settled.action, settled.intent), (Action::Enqueued, Some(Intent::Reinitialize)));
+        assert!(
+            settled
+                .message
+                .starts_with("库里缺这个节点的数据，已并入排着的批次（整库重建到文件最新版本 95，任务 db-rebuild）"),
+            "{}",
+            settled.message
+        );
+
+        let refused = preflight(
+            &target(95),
+            rows(),
+            &FakeProbes {
+                data_incremental_off: true,
+                ..paused
+            },
+        )
+        .await;
+        assert_eq!(refused.reason, Some(Reason::DataIncrementalOff));
+        assert_eq!(refused.intent, Some(Intent::Incremental), "没落到批次时仍报扫描判出的类型");
     }
 
     /// Spec 041 P3：`/health` 那一块的格子齐全；最近的判定只留 8 次，挨挤掉最早的。

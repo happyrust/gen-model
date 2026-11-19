@@ -603,6 +603,7 @@ impl BatchScheduler {
             // 运行行的 task_id 供对账。其余判定此刻必有排队行，真没有才是队列失步。
             // 这里持着锁，panic 会把锁毒掉、连累看门狗与面板，所以失步也只退回
             // 空回执并告警。
+            let rewrites_detail = queued_row.is_some();
             let info = match queued_row {
                 None => {
                     let task_id = if outcome == Enqueued::AlreadyCovered {
@@ -755,10 +756,12 @@ impl BatchScheduler {
                 .filter_map(|running| state.meta.get(&(found.dbnum, running)))
                 .find(|meta| meta.task_id == info.task_id)
                 .and_then(|meta| meta.node_origin.clone());
-            (EnqueueOutcome { outcome, info }, origin)
+            (EnqueueOutcome { outcome, info }, origin, rewrites_detail)
         };
-        let (outcome, origin) = outcome;
-        if !outcome.info.task_id.is_empty() {
+        let (outcome, origin, rewrites_detail) = outcome;
+        // 详情只按排队行重写。没有排队行时回执指向在跑的那条（或为空），它的详情不拿这次触发的意图去改写：
+        // 重建行的 `intent` / `reinit_trigger` 会被一次迟到的普通保存冲掉，冻结后的右端也会被改低。
+        if rewrites_detail && !outcome.info.task_id.is_empty() {
             registry.set_detail(
                 &outcome.info.task_id,
                 batch_detail(
@@ -1526,6 +1529,25 @@ mod tests {
         assert_eq!(rows.len(), 2, "重建后继不得按会话号被运行行吸收");
         assert_eq!(rows[1].intent, "reinitialize");
         assert_eq!((rows[1].start_sesno, rows[1].end_sesno), (0, 0));
+    }
+
+    /// 在跑的那条已经盖住、又没有排队行的触发：回执指向在跑的任务，但不改写它的详情——重建行的 `intent`
+    /// 与 `reinit_trigger` 不被一次迟到的普通保存冲成 `apply_window`。
+    #[test]
+    fn a_trigger_covered_by_the_running_row_leaves_its_detail_alone() {
+        let (scheduler, registry) = fresh();
+        let rebuild = scheduler.enqueue_live(&registry, &reinit_found(7997, 42, 50));
+        scheduler.freeze_next(&registry).expect("running row");
+        let detail = |task_id: &str| registry.get(task_id).and_then(|t| t.detail).expect("任务详情");
+        let before = detail(&rebuild.info.task_id);
+        assert_eq!(before["intent"], "reinitialize");
+
+        let covered = scheduler.enqueue_live(&registry, &found(7997, 42, 50));
+        assert_eq!(covered.outcome, Enqueued::AlreadyCovered);
+        assert_eq!(covered.info.task_id, rebuild.info.task_id, "回执照旧指向在跑的那条");
+        let after = detail(&rebuild.info.task_id);
+        assert_eq!(after, before);
+        assert_eq!(after["reinit_trigger"], "rollback");
     }
 
     #[test]
