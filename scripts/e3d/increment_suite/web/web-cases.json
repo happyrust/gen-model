@@ -1,0 +1,290 @@
+{
+  "schema": "increment-web-cases/1",
+  "what": "增量测试「PML 触发 + 网页验收」的用例表：每条用例引用套件里的一个用例（它的 apply / restore 两份宏），写明页面上该看到什么。",
+  "notes": [
+    "表里只写名字和宏本身的改动，不写参考号、会话号、本机路径：参考号每次跑的时候从隔离后端的模型树上现取（删掉重建之后同一个名字的参考号会变）。",
+    "腿用哪份宏、写哪个库，不在这里重写：按 suite_case 去套件的主清单里取（第一条腿是 apply，第二条是 restore）。",
+    "load：装进场景的节点。其中 apply.reload / apply.withdrawn 写到的是受影响的，其余的都是对照（不该有信号、不该变）。expand：展开到这几个节点（连同它们的上级），树上这几层的行拿去和后端比。不写就用 defaults 里的。",
+    "apply.tree：树该怎样。\"unchanged\" = 行不增不减不改名；否则写对象：added（新出现的名字）、deleted（没了的名字）、renamed（from → to）、moved（name 从 from 名下换到 to 名下）。",
+    "apply.reload：取最新之后名下的模型该换成新的那几个装着的节点（没有就写 []）。apply.withdrawn：取最新之后名下的模型该没了的那几个（比如里面唯一的基本体被删掉或换到别的上级名下）。",
+    "apply.geometry：几何怎么变。kind = translate（by_mm：东、北、上，毫米；说的是 reload 里的每个节点，另有所指就写 roots）/ rotate / resize / add / remove / reparent / respec / members / none。平移由「和用例表写明的改动对得上」这一项按数核对；其余几种写在这里给人看，几何由「场景 = 后端」「场景 = E3D」两项判。",
+    "apply.e3d_truth：场景里拿去和 E3D 导出比的节点（一个名字、几个名字，或 null = 这条用例不导、不比）。导的时候每条腿导的是所写的库的整个测试根（defaults.truth_export），和定起点时留的那份导出是同一个元素：这样同一个库里的对照节点也在里面，改动前后的两份能逐项比。",
+    "truth_compare：和 E3D 比的时候用哪种比法。per-item = 逐件对包围盒；count-union = 比件数和总包围盒（导出里有对不上参考号的匿名件时用）。用例里写的合并到 defaults 的上面。",
+    "apply.then_load：加装（可选）。apply 这条腿点完「取最新」、记完之后，在同一个页面的树上再装上的节点：起点时它们是空的、装不进场景（所以不在 load 里），apply 把几何搬到了它们名下。装上之后把页面和后端再记一遍：「场景 = 后端」按装着的全部节点再判一回，「场景 = E3D」拿它们去和这条腿的导出比（所以它们要在 truth_compare 里有比法，这条用例要写 e3d_truth），两回都并进这条腿原来的那一格，不多开 E3D。之后它们一直装着：restore 这条腿存盘时它们名下有模型，行上该出信号。手动路径的用例不支持。",
+    "restore：same_as_before = 还原之后和 apply 之前逐项一样（参考号也一样）；rebuild = 删掉重建，参考号换了，按名字路径、成员次序、类型和几何比。rebuild 的用例跑完要先回到起点再跑下一条（起点的导出是按参考号记的）。",
+    "mode：auto（不写就是它）= 后端自动跟库文件，行上自己出信号；manual = 后端不自动跟库文件：存盘之后行上先出「更新」，脚本在一个受影响的节点的行上点一次「更新」（让后端把这个库更新到最新），等后端追上、行上出「重载」，再点「取最新」。手动路径的用例，受影响的节点要都在同一个库里（「更新」是按库点的，一条腿只点一次）。",
+    "hold_before_click_s：后端跟上之后再等多少秒才点「取最新」（0 到 120；不写就用 runner 自己的缺省，5 秒）。这段时间脚本不碰页面，行上的标记照常采样。用在要看「标记出来之后还在不在」的用例上：点得早了，标记过一阵自己没了这种事看不到。K32 写 90：标记是在页面重新核对行的状态时撤的；页面在后端每跑完一批时核对一次，此外每 60 秒才核对一次，核对的请求失败了就要等下一个 60 秒（量到的：多数在标记出来之后 17–32 秒撤，最晚的一次是存盘后 61 秒），所以要等得比 60 秒长出一截。",
+    "signal.auto：自动路径下，受影响的装着的节点在点取最新之前行上该有的标记。signal.manual：手动路径下的两段——first 是点行上的「更新」之前该有的标记（这时行上的按钮还要是「更新」），then 是后端追上之后、点取最新之前该有的标记（这时行上的按钮还要是「重载」）。ignore_errors：页面控制台里不算报错的几条，每条要写理由。"
+  ],
+  "defaults": {
+    "load": ["/AIOS-SUITE-EQ-A", "/AIOS-SUITE-EQ-NBX", "/AIOS-SUITE-PIPE-P", "/AIOS-SUITE-7998-EQ"],
+    "expand": ["/AIOS-SUITE-8000-Z", "/AIOS-SUITE-EQ-A", "/AIOS-SUITE-ZONE-MV", "/AIOS-SUITE-7998-EQ"],
+    "truth_export": { "8000": "/AIOS-SUITE-8000", "7998": "/AIOS-SUITE-7998" },
+    "truth_compare": {
+      "/AIOS-SUITE-EQ-A": "per-item",
+      "/AIOS-SUITE-EQ-NBX": "per-item",
+      "/AIOS-SUITE-7998-EQ": "per-item"
+    },
+    "signal": { "auto": ["lagging", "reloadable"], "manual": { "first": ["lagging"], "then": ["reloadable"] } },
+    "scene_to_mm": 1000,
+    "ignore_errors": [
+      {
+        "pattern": "status of 401 \\(Unauthorized\\) \\[http://127\\.0\\.0\\.1:\\d+/api/users(\\?[^\\]]*)?\\]$",
+        "reason": "校审面板开页时查用户名单；隔离后端上没有登录，回 401。与模型树、取最新无关（11-17 回归的失败请求记录里就有这一条）"
+      },
+      {
+        "pattern": "status of 401 \\(Unauthorized\\) \\[http://127\\.0\\.0\\.1:\\d+/api/users/reviewers(\\?[^\\]]*)?\\]$",
+        "reason": "校审面板开页时查校审人名单；隔离后端上没有登录，回 401。与模型树、取最新无关（11-17 回归的失败请求记录里就有这一条）"
+      },
+      {
+        "pattern": "status of 401 \\(Unauthorized\\) \\[http://127\\.0\\.0\\.1:\\d+/api/users/me(\\?[^\\]]*)?\\]$",
+        "reason": "校审面板开页时查当前用户；隔离后端上没有登录，回 401。与模型树、取最新无关（11-17 回归的失败请求记录里就有这一条）"
+      },
+      {
+        "pattern": "status of 401 \\(Unauthorized\\) \\[http://127\\.0\\.0\\.1:\\d+/api/review/tasks(\\?[^\\]]*)?\\]$",
+        "reason": "校审面板开页时查校审任务；隔离后端上没有登录，回 401。与模型树、取最新无关（11-17 回归的失败请求记录里就有这一条）"
+      },
+      {
+        "pattern": "status of 404 \\(Not Found\\) \\[http://127\\.0\\.0\\.1:\\d+/api/v1/tree/ancestors\\?refno=\\d+%2F\\d+\\]$",
+        "reason": "取最新对账模型树时，页面对从树上消失的节点各问一次祖先链，分清它是删了还是换到了别处：后端里已经没有这个节点就回 404，页面把 404 当「删了」，这是它俩约好的问法；浏览器对每个 404 响应都在控制台记一行，页面拦不住。节点到底删没删，由「回执和后端的差对得上」那一项拿后端前后的树另外核对（11-18 D3 第一次真跑，K19 还原、K20 改动两条腿各有 1 条）"
+      },
+      {
+        "pattern": "status of 404 \\(Not Found\\) \\[http://127\\.0\\.0\\.1:\\d+/api/v1/tree/children\\?refno=\\d+%2F\\d+&resolved=1\\]$",
+        "reason": "取最新对账模型树时，页面把取过成员的每一层各重取一次；哪一层的节点自己已经从库里删了，后端对这一层回 404，页面把 404 当「这一层没了」，和上一条问祖先链是同一种约好的问法；浏览器对每个 404 响应都在控制台记一行，页面拦不住。节点到底删没删，由「回执和后端的差对得上」那一项拿后端前后的树另外核对；脚本自己展开一行时取成员要是回 404，那一行展不开，「还原之后回到原样」那一项照样判不过（11-19 D4 第一次真跑，K25 还原腿 1 条：整条删了再建的支管，旧的那一行）"
+      }
+    ]
+  },
+  "cases": [
+    {
+      "id": "K16",
+      "suite_case": "C01-move",
+      "title": "设备整体平移：/AIOS-SUITE-EQ-A 东移 500 mm，再移回",
+      "apply": {
+        "tree": "unchanged",
+        "reload": ["/AIOS-SUITE-EQ-A"],
+        "geometry": { "kind": "translate", "by_mm": [500, 0, 0] },
+        "e3d_truth": "/AIOS-SUITE-EQ-A"
+      },
+      "restore": "same_as_before"
+    },
+    {
+      "id": "K17",
+      "suite_case": "C01-rot-u",
+      "title": "设备转向：/AIOS-SUITE-EQ-A 绕竖直轴转 90°（位置不变），再转回",
+      "apply": {
+        "tree": "unchanged",
+        "reload": ["/AIOS-SUITE-EQ-A"],
+        "geometry": { "kind": "rotate" },
+        "e3d_truth": "/AIOS-SUITE-EQ-A"
+      },
+      "restore": "same_as_before"
+    },
+    {
+      "id": "K18",
+      "suite_case": "B01-resize",
+      "title": "基本体改尺寸：/AIOS-SUITE-BOX-A1 从 2000×1000×500 改成 1600×1200×800，再改回",
+      "apply": {
+        "tree": "unchanged",
+        "reload": ["/AIOS-SUITE-EQ-A"],
+        "geometry": { "kind": "resize" },
+        "e3d_truth": "/AIOS-SUITE-EQ-A"
+      },
+      "restore": "same_as_before"
+    },
+    {
+      "id": "K19",
+      "suite_case": "A02-box-add",
+      "title": "新增基本体：/AIOS-SUITE-EQ-A 下新建 /AIOS-SUITE-BOX-A2，再删掉",
+      "apply": {
+        "tree": { "added": ["/AIOS-SUITE-BOX-A2"] },
+        "reload": ["/AIOS-SUITE-EQ-A"],
+        "geometry": { "kind": "add" },
+        "e3d_truth": "/AIOS-SUITE-EQ-A"
+      },
+      "restore": "same_as_before"
+    },
+    {
+      "id": "K20",
+      "suite_case": "A01-delete-box",
+      "title": "删除基本体：删掉 /AIOS-SUITE-BOX-A1（/AIOS-SUITE-EQ-A 变空），再在它名下重建同名的",
+      "apply": {
+        "tree": { "deleted": ["/AIOS-SUITE-BOX-A1"] },
+        "reload": [],
+        "withdrawn": ["/AIOS-SUITE-EQ-A"],
+        "geometry": { "kind": "remove" },
+        "e3d_truth": "/AIOS-SUITE-EQ-A"
+      },
+      "restore": "rebuild",
+      "notes": ["apply 之后 /AIOS-SUITE-EQ-A 是空的，E3D 导出里没有它：场景里它名下也该什么都没有。", "重建出来的 /AIOS-SUITE-BOX-A1 是新的参考号。"]
+    },
+    {
+      "id": "K21",
+      "suite_case": "A07-owner",
+      "title": "换上级：/AIOS-SUITE-BOX-A1 从 /AIOS-SUITE-EQ-A 换到 /AIOS-SUITE-EQ-B 名下，再换回",
+      "expand": ["/AIOS-SUITE-8000-Z", "/AIOS-SUITE-EQ-A", "/AIOS-SUITE-EQ-B", "/AIOS-SUITE-ZONE-MV", "/AIOS-SUITE-7998-EQ"],
+      "truth_compare": { "/AIOS-SUITE-EQ-B": "per-item" },
+      "apply": {
+        "tree": { "moved": [{ "name": "/AIOS-SUITE-BOX-A1", "from": "/AIOS-SUITE-EQ-A", "to": "/AIOS-SUITE-EQ-B" }] },
+        "reload": [],
+        "withdrawn": ["/AIOS-SUITE-EQ-A"],
+        "geometry": { "kind": "reparent" },
+        "e3d_truth": "/AIOS-SUITE-EQ-A",
+        "then_load": ["/AIOS-SUITE-EQ-B"]
+      },
+      "restore": "same_as_before",
+      "notes": [
+        "/AIOS-SUITE-EQ-B 在起点是空设备，装不进场景，所以不在 load 里；换过去、点完「取最新」之后再把它装上（then_load），盒子在它名下的几何拿去和后端、和 E3D 导出比。",
+        "换回那条腿存盘时 /AIOS-SUITE-EQ-B 装着、名下有盒子：它的行上该出信号，取最新之后它名下的模型该没了。",
+        "换上级不换参考号。"
+      ]
+    },
+    {
+      "id": "K22",
+      "suite_case": "A07-rename",
+      "title": "改名：/AIOS-SUITE-EQ-B 改名为 /AIOS-SUITE-EQ-B-RENAMED，再改回",
+      "apply": {
+        "tree": { "renamed": [{ "from": "/AIOS-SUITE-EQ-B", "to": "/AIOS-SUITE-EQ-B-RENAMED" }] },
+        "reload": [],
+        "geometry": { "kind": "none" },
+        "e3d_truth": null
+      },
+      "restore": "same_as_before",
+      "notes": ["只改名字，模型不变：树上那一行换名字，装着的节点都不该重载。不导 E3D 真值。"]
+    },
+    {
+      "id": "K23",
+      "suite_case": "A09-pos-same",
+      "title": "原值再写：/AIOS-SUITE-EQ-SAME 的位置按原值再写一遍（两条腿都是）",
+      "apply": {
+        "tree": "unchanged",
+        "reload": [],
+        "geometry": { "kind": "none" },
+        "e3d_truth": null
+      },
+      "restore": "same_as_before",
+      "notes": ["存了盘但什么都没变：页面该说「已是最新」，装着的节点都不该重载。不导 E3D 真值。"]
+    },
+    {
+      "id": "K24",
+      "suite_case": "A01-bran-add-member",
+      "title": "管道分支加成员：/AIOS-SUITE-BRAN-S 里复制出一段直管 /AIOS-SUITE-FTUB-NEW，再删掉",
+      "expand": ["/AIOS-SUITE-8000-Z", "/AIOS-SUITE-EQ-A", "/AIOS-SUITE-BRAN-S", "/AIOS-SUITE-ZONE-MV", "/AIOS-SUITE-7998-EQ"],
+      "truth_compare": { "/AIOS-SUITE-PIPE-P": "count-union" },
+      "apply": {
+        "tree": { "added": ["/AIOS-SUITE-FTUB-NEW"] },
+        "reload": ["/AIOS-SUITE-PIPE-P"],
+        "geometry": { "kind": "members" },
+        "e3d_truth": "/AIOS-SUITE-PIPE-P"
+      },
+      "restore": "rebuild"
+    },
+    {
+      "id": "K25",
+      "suite_case": "A01-bran-del-member",
+      "title": "管道分支删成员：删掉 /AIOS-SUITE-BRAN-S 的一段直管，再把整个分支删掉重建",
+      "expand": ["/AIOS-SUITE-8000-Z", "/AIOS-SUITE-EQ-A", "/AIOS-SUITE-BRAN-S", "/AIOS-SUITE-ZONE-MV", "/AIOS-SUITE-7998-EQ"],
+      "truth_compare": { "/AIOS-SUITE-PIPE-P": "count-union" },
+      "apply": {
+        "tree": { "deleted": ["/AIOS-SUITE-BRAN-S-M5"] },
+        "reload": ["/AIOS-SUITE-PIPE-P"],
+        "geometry": { "kind": "members" },
+        "e3d_truth": "/AIOS-SUITE-PIPE-P"
+      },
+      "restore": "rebuild",
+      "notes": ["宏里删的是分支下第 4 段直管；按 setup 建出来的成员次序（第 2、第 6 个成员是弯头）就是 /AIOS-SUITE-BRAN-S-M5，真跑时拿后端前后的差核对。", "还原是整个分支删掉重建，分支和成员的参考号全换。"]
+    },
+    {
+      "id": "K26",
+      "suite_case": "E04-spre-swap",
+      "title": "换等级件：/AIOS-SUITE-BRAN-S-M2 换一个等级引用（位置、朝向不变），再换回",
+      "expand": ["/AIOS-SUITE-8000-Z", "/AIOS-SUITE-EQ-A", "/AIOS-SUITE-BRAN-S", "/AIOS-SUITE-ZONE-MV", "/AIOS-SUITE-7998-EQ"],
+      "truth_compare": { "/AIOS-SUITE-PIPE-P": "count-union" },
+      "apply": {
+        "tree": "unchanged",
+        "reload": ["/AIOS-SUITE-PIPE-P"],
+        "geometry": { "kind": "respec" },
+        "e3d_truth": "/AIOS-SUITE-PIPE-P"
+      },
+      "restore": "same_as_before"
+    },
+    {
+      "id": "K27",
+      "suite_case": "C05-pipe-whole",
+      "title": "整根管道平移：/AIOS-SUITE-PIPE-P 的每个分支东移 500 mm，再移回",
+      "truth_compare": { "/AIOS-SUITE-PIPE-P": "count-union" },
+      "apply": {
+        "tree": "unchanged",
+        "reload": ["/AIOS-SUITE-PIPE-P"],
+        "geometry": { "kind": "translate", "by_mm": [500, 0, 0] },
+        "e3d_truth": "/AIOS-SUITE-PIPE-P"
+      },
+      "restore": "same_as_before"
+    },
+    {
+      "id": "K28",
+      "suite_case": "D06-zone-move",
+      "title": "上层节点平移：/AIOS-SUITE-ZONE-MV 东移 500 mm（下面两台设备跟着走），再移回",
+      "load": ["/AIOS-SUITE-ZONE-MV", "/AIOS-SUITE-EQ-A", "/AIOS-SUITE-EQ-NBX", "/AIOS-SUITE-PIPE-P", "/AIOS-SUITE-7998-EQ"],
+      "truth_compare": { "/AIOS-SUITE-ZONE-MV": "per-item" },
+      "apply": {
+        "tree": "unchanged",
+        "reload": ["/AIOS-SUITE-ZONE-MV"],
+        "geometry": { "kind": "translate", "by_mm": [500, 0, 0] },
+        "e3d_truth": "/AIOS-SUITE-ZONE-MV"
+      },
+      "restore": "same_as_before"
+    },
+    {
+      "id": "K29",
+      "suite_case": "A01-two-roots",
+      "title": "一次存盘改两个根：/AIOS-SUITE-EQ-A 和 /AIOS-SUITE-EQ-NBX 各上移 400 mm，再移回",
+      "apply": {
+        "tree": "unchanged",
+        "reload": ["/AIOS-SUITE-EQ-A", "/AIOS-SUITE-EQ-NBX"],
+        "geometry": { "kind": "translate", "by_mm": [0, 0, 400] },
+        "e3d_truth": ["/AIOS-SUITE-EQ-A", "/AIOS-SUITE-EQ-NBX"]
+      },
+      "restore": "same_as_before"
+    },
+    {
+      "id": "K30",
+      "suite_case": "H03-companion-move",
+      "title": "另一个库：/AIOS-SUITE-7998-EQ 东移 500 mm，再移回",
+      "apply": {
+        "tree": "unchanged",
+        "reload": ["/AIOS-SUITE-7998-EQ"],
+        "geometry": { "kind": "translate", "by_mm": [500, 0, 0] },
+        "e3d_truth": "/AIOS-SUITE-7998-EQ"
+      },
+      "restore": "same_as_before"
+    },
+    {
+      "id": "K31",
+      "suite_case": "C01-move",
+      "title": "手动路径：/AIOS-SUITE-EQ-A 东移 500 mm，后端不自动跟、由页面上手动触发，再移回",
+      "mode": "manual",
+      "apply": {
+        "tree": "unchanged",
+        "reload": ["/AIOS-SUITE-EQ-A"],
+        "geometry": { "kind": "translate", "by_mm": [500, 0, 0] },
+        "e3d_truth": "/AIOS-SUITE-EQ-A"
+      },
+      "restore": "same_as_before"
+    },
+    {
+      "id": "K32",
+      "suite_case": "D06-zone-move",
+      "title": "动上级、页面只装下级：/AIOS-SUITE-ZONE-MV 东移 500 mm，页面装的是它下面的两台设备（各自单独装，不装 ZONE），再移回",
+      "load": ["/AIOS-SUITE-EQ-MV1", "/AIOS-SUITE-EQ-MV2", "/AIOS-SUITE-EQ-A", "/AIOS-SUITE-EQ-NBX", "/AIOS-SUITE-PIPE-P", "/AIOS-SUITE-7998-EQ"],
+      "truth_compare": { "/AIOS-SUITE-EQ-MV1": "per-item", "/AIOS-SUITE-EQ-MV2": "per-item" },
+      "hold_before_click_s": 90,
+      "apply": {
+        "tree": "unchanged",
+        "reload": ["/AIOS-SUITE-EQ-MV1", "/AIOS-SUITE-EQ-MV2"],
+        "geometry": { "kind": "translate", "by_mm": [500, 0, 0] },
+        "e3d_truth": ["/AIOS-SUITE-EQ-MV1", "/AIOS-SUITE-EQ-MV2"]
+      },
+      "restore": "same_as_before"
+    }
+  ]
+}
