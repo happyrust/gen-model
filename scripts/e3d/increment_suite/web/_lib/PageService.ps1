@@ -10,6 +10,8 @@
       端口上已经有进程在听时，只有「听着的就是进程号文件里那个、命令行确是 serve.mjs、登记和现在的设置一样」才接着用；
       其余情况一律不动、报出来（可能是别人的服务，也可能是指着另一台后端的旧服务：拿来跑用例，看到的就不是这台后端的数据）。
       停的时候只停进程号文件里记的、命令行确是 serve.mjs 的那个进程。
+      起到一半不成（等不到监听、听着的对不上进程号文件、听的不只是本机回环、登记写不下来）时，把刚起的那一串进程按启动时拿到的进程句柄整串停掉，
+      不留半截的服务（留着的话，下次来起会因为「端口有进程在听但没有登记」而不动，得由人先去停）。
     只看系统的监听表和进程表，不向任何端口发请求。
 
     临时文件：起服务时把 TEMP / TMP 指到记录目录下的 _tmp（不往系统盘写）。
@@ -147,10 +149,37 @@ function Get-WebPageLogHead([string[]]$Files, [int]$Lines = 20) {
     }
 }
 
+function Stop-WebPageSpawned {
+    <#
+        起到一半不成时的收拾：把刚起的那一串进程（cmd、它下面的 node、node 再起的子进程）按启动时拿到的进程句柄整串停掉。
+        只动这一串：不靠端口、不靠进程号文件去找进程，端口上要是别人的进程在听，碰不到它。回一句话，接在报错后面。
+    #>
+    param([Parameter(Mandatory)]$Page, [Parameter(Mandatory)]$Process, [int]$WaitSecs = 10)
+    $held = [bool]@(Get-WebPageAddresses $Page.port).Count
+    $gone = $false; $problem = ''
+    try {
+        $Process.Kill($true)
+        $gone = $Process.WaitForExit($WaitSecs * 1000)
+    }
+    catch { $problem = $_.Exception.Message }
+    $text = if ($problem) { "刚起的进程没停成（$problem）" } elseif (-not $gone) { "刚起的进程等了 $WaitSecs 秒还没退出" } else { '刚起的进程已停掉' }
+    if ($held) {
+        # 端口要是这一串在听，停掉之后稍等就放出来；一直不放，就是别的进程在听
+        $released = Wait-WebPageListening -Port $Page.port -Want $false -Seconds 5
+        $text += $(if ($released) { "，端口 $($Page.port) 已放出" } elseif ($gone) { "；端口 $($Page.port) 上还在听的是别的进程（$(@(Get-WebStackListeners $Page.port) -join ', ')），没动它" } else { "，端口 $($Page.port) 还在监听" })
+    }
+    # 进程号文件是那个服务自己写的：它记的进程不在了就清掉，不留一份指着空处的记录
+    if ((Test-Path -LiteralPath $Page.pid_file -PathType Leaf) -and -not (Get-WebPageState $Page).process_id) {
+        Remove-Item -LiteralPath $Page.pid_file -Force -ErrorAction SilentlyContinue
+    }
+    return $text
+}
+
 function Start-WebPage {
     <#
         让页面服务在端口上听着：已经是这套脚本起的、设置也一样，就接着用；端口空着就起一个；其余情况不动。
         起 = 脱钩启动（不接管道，输出重定向到记录目录里的文件），等到端口在系统监听表里出现、进程号文件写出来，再核对只听在本机回环上。
+        起到一半不成，先把刚起的那一串进程停掉再回（started 仍是 true：起过，只是没留下；text 里写明停没停掉）。
         回 { ok； started； reused； process_id； text； out_log； err_log； log_head }。
     #>
     param([Parameter(Mandatory)]$Page, [int]$WaitSecs = 90)
@@ -194,17 +223,22 @@ function Start-WebPage {
     $after = Get-WebPageState $Page
     for ($i = 0; $up -and -not $after.process_id -and $i -lt 20; $i++) { Start-Sleep -Milliseconds 500; $after = Get-WebPageState $Page }
     $result.log_head = @(Get-WebPageLogHead @($outLog, $errLog))
-    if (-not $up) { $result.text = "页面服务没起来：等了 $WaitSecs 秒，端口 $($Page.port) 还没有监听；输出在 $outLog"; return [pscustomobject]$result }
-    if (-not $after.ours) { $result.text = "端口 $($Page.port) 有进程在听了，但不是刚起的页面服务（进程号文件对不上）：$(Format-WebPageState $after)"; return [pscustomobject]$result }
+    # 下面几种不成，都先把刚起的那一串进程停掉再回（不留半截的服务）
+    if (-not $up) { $result.text = "页面服务没起来：等了 $WaitSecs 秒，端口 $($Page.port) 还没有监听；输出在 $outLog；$(Stop-WebPageSpawned -Page $Page -Process $p)"; return [pscustomobject]$result }
+    if (-not $after.ours) { $result.text = "端口 $($Page.port) 有进程在听了，但不是刚起的页面服务（进程号文件对不上）：$(Format-WebPageState $after)；$(Stop-WebPageSpawned -Page $Page -Process $p)"; return [pscustomobject]$result }
     if (@($after.addresses | Where-Object { $_ -ne '127.0.0.1' }).Count) {
-        $result.text = "页面服务的监听地址不只是本机回环（$($after.addresses -join ', ')），不用"
+        $result.text = "页面服务的监听地址不只是本机回环（$($after.addresses -join ', ')），不用；$(Stop-WebPageSpawned -Page $Page -Process $p)"
         return [pscustomobject]$result
     }
     $state = [ordered]@{
         schema = $script:WebPageServiceSchema; started = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'); process_id = $after.process_id
         port = $Page.port; backend = $Page.backend; tree = $Page.tree; vite_cache = $Page.vite_cache; out_log = $outLog; err_log = $errLog
     }
-    [IO.File]::WriteAllText($Page.state_file, (($state | ConvertTo-Json -Depth 4) + "`n"), [Text.UTF8Encoding]::new($false))
+    try { [IO.File]::WriteAllText($Page.state_file, (($state | ConvertTo-Json -Depth 4) + "`n"), [Text.UTF8Encoding]::new($false)) }
+    catch {
+        $result.text = "页面服务起来了，但登记写不下来：$($_.Exception.Message)；$(Stop-WebPageSpawned -Page $Page -Process $p)"
+        return [pscustomobject]$result
+    }
     $result.ok = $true; $result.process_id = $after.process_id
     $result.text = "页面服务起来了：端口 $($Page.port) 监听 $($after.addresses -join ', ')（进程 $($after.process_id)），接口转到 $($Page.backend)；输出在 $outLog"
     return [pscustomobject]$result

@@ -41,11 +41,15 @@
 
     退出码：0 选中的用例都跑完了，没有「不过」（已知缺口不算不过）
             1 有「不过」
-            2 有用例没跑或没跑完（没有「不过」）；参数不对；另一趟编排正在跑
+            2 有用例没跑或没跑完（跑完的用例里没有「不过」；没跑完的用例里判过的腿要是已经有「不过」，结论那一句会点出是哪条腿）；
+              参数不对；另一趟编排正在跑
             3 资产检查没过（什么都没动）
             4 回不到起点，或者跑完之后副本还原不了
             5 页面服务起不来（或者端口上听着的不是能接着用的那个）
             7 配置不对
+            9 这个脚本自己出了没料到的错（不是哪一步报的「不成」，是脚本自己抛出来的）：出错的那条用例记成没跑完，回起点接着跑下一条，
+              连着两条都这样才不往下跑；收尾（后端换回自动跟库、核对副本现状）和报告照样做，哪一步、错误的原话、脚本的哪一行都写在报告里
+            同时占了几样时取最前面的一样：4 → 9 → 5 → 1 → 2。
 
 .EXAMPLE
     pwsh -NoProfile -File scripts/e3d/increment_suite/web/Invoke-SuiteWeb.ps1 -Copy ams -Case K16 -LocalConfig <本机配置>
@@ -341,6 +345,7 @@ function Invoke-Runner {
 
 function Invoke-StartReset([int]$Index, [string]$Why, [string]$Follow = 'auto', [switch]$AtEnd) {
     # 回到起点并把后端起起来。有 E3D 进程或会话锁时（重置脚本退出 2：那时不该动副本）等一等再试，最多 -WaitMinutes 分钟。
+    # 重置脚本带 -Start 时退出 2 只有这两种来由；后端的端口被别的进程占着是退出 5（等不来的事，不等，直接按回不到起点算）。
     # -Follow manual：后端按「不自动跟库」起（手动路径的用例要的）；不给就是照常自动跟库。-AtEnd：这一趟末尾的那一次（不在哪条用例之前）。
     $log = Join-Path $OutDir $(if ($AtEnd) { 'reset-end.console.log' } else { 'reset-{0:00}.console.log' -f $Index })
     $resetArgs = @('-NoProfile', '-File', $resetScript, '-Copy', $Copy, '-Start', '-LocalConfig', $localConfigPath, '-Repo', $Repo)
@@ -360,8 +365,23 @@ function Invoke-StartReset([int]$Index, [string]$Why, [string]$Follow = 'auto', 
     $levels = @($r.lines | Where-Object { $_ -match '^三水位：' } | Select-Object -Last 1)
     return [ordered]@{
         before = $(if ($AtEnd) { $null } else { $Index }); at_end = [bool]$AtEnd; why = $Why; follow = $Follow; ok = ($r.code -eq 0); exit = $r.code; tries = $tries
-        seconds = [math]::Round($sw.Elapsed.TotalSeconds, 1); log = $log; levels = $(if ($levels.Count) { [string]$levels[0] } else { $null }); tail = $tail
+        seconds = [math]::Round($sw.Elapsed.TotalSeconds, 1); log = $log; levels = $(if ($levels.Count) { [string]$levels[0] } else { $null }); tail = $tail; error = $null
     }
+}
+
+# ── 这个脚本自己出的、没料到的错 ──
+# 各步自己报的「不成」（回不到起点、页面服务用不了、runner 没写出报告……）各有各的记法；这里记的是脚本自己抛出来的错
+# （哪个文件写不下去、哪份记录的样子和料想的不一样……）。记下来接着收尾、照样写报告，退出码 9：不让一趟跑到一半没有报告就没了。
+$crashes = [Collections.Generic.List[object]]::new()
+function Add-Crash([string]$Where, $ErrorRecord) {
+    $info = $ErrorRecord.InvocationInfo
+    $at = if ($info -and $info.ScriptName) { "$(Split-Path -Leaf $info.ScriptName) 第 $($info.ScriptLineNumber) 行" } else { '' }
+    $message = [string]$ErrorRecord.Exception.Message
+    # 和子进程的输出一个规矩：带账号口令字样的原话不记
+    if ($message -match $mask) { $message = '（错误的原话里有像账号口令的字样，没记）' }
+    $crash = [ordered]@{ where = $Where; message = $message; at = $at; time = (Get-Date).ToString('HH:mm:ss') }
+    $crashes.Add($crash)
+    return $crash
 }
 
 # ── 逐条用例 ──
@@ -376,6 +396,8 @@ $backendFollow = 'unknown'
 $followText = @{ auto = '自动跟库'; manual = '不自动跟库' }
 $pathText = @{ auto = '自动'; manual = '手动' }
 $stop = $null
+# 上一次「脚本自己出错」是在第几条用例上（连着两条都出错就不往下跑了）
+$lastCrashIndex = 0
 $index = 0
 foreach ($id in $selected) {
     $index++
@@ -391,177 +413,192 @@ foreach ($id in $selected) {
     $defaultLegs = @((New-LegRow 'apply' @('W1', 'W2', 'W3', 'W4', 'W5', 'W6') ''), (New-LegRow 'restore' @('W7', 'W6') ''))
     $part.legs = $defaultLegs
     if ($stop) { $part.reason = $stop.text; continue }
-    $partName = 'part-{0:00}-{1}' -f $index, $id
+    # 从这里到这条用例结束都包在 try 里：哪一步要是脚本自己抛了错（不是它报的「不成」），这条记成没跑完，回起点接着跑下一条（见下面的 catch）
+    try {
+        $partName = 'part-{0:00}-{1}' -f $index, $id
 
-    if (-not $PlanOnly) {
-        # 后端的起法要和这条用例走的路径对上（手动路径要「不自动跟库」，自动路径要「自动跟库」）：对不上就回一次起点换过来
-        $switchFollow = (-not $needReset) -and ($backendFollow -cne $mode)
-        if ($needReset -or $switchFollow -or $ResetEach) {
-            $why = if ($needReset) { $resetWhy } elseif ($switchFollow) { "这条走$($pathText[$mode])路径，后端要换成$($followText[$mode])的起法" } else { '带了 -ResetEach' }
-            Say "回到起点并起后端（$why$(if ($mode -ceq 'manual') { '；后端按不自动跟库起' })）…"
-            $reset = Invoke-StartReset $index $why -Follow $mode
-            $resets.Add($reset)
-            $part.reset = $reset
-            if (-not $reset.ok) {
-                $backendFollow = 'unknown'
-                $part.reason = "回不到起点（Reset-StartPackage.ps1 -Start$(if ($mode -ceq 'manual') { ' -NoFollow' }) 退出 $($reset.exit)；输出在 $($reset.log)）"
-                $stop = @{ code = 4; text = "前面（$id 之前）回不到起点，后面的都没有往下跑" }
+        if (-not $PlanOnly) {
+            # 后端的起法要和这条用例走的路径对上（手动路径要「不自动跟库」，自动路径要「自动跟库」）：对不上就回一次起点换过来
+            $switchFollow = (-not $needReset) -and ($backendFollow -cne $mode)
+            if ($needReset -or $switchFollow -or $ResetEach) {
+                $why = if ($needReset) { $resetWhy } elseif ($switchFollow) { "这条走$($pathText[$mode])路径，后端要换成$($followText[$mode])的起法" } else { '带了 -ResetEach' }
+                Say "回到起点并起后端（$why$(if ($mode -ceq 'manual') { '；后端按不自动跟库起' })）…"
+                $reset = Invoke-StartReset $index $why -Follow $mode
+                $resets.Add($reset)
+                $part.reset = $reset
+                if (-not $reset.ok) {
+                    $backendFollow = 'unknown'
+                    $part.reason = "回不到起点（Reset-StartPackage.ps1 -Start$(if ($mode -ceq 'manual') { ' -NoFollow' }) 退出 $($reset.exit)；输出在 $($reset.log)）"
+                    $stop = @{ code = 4; text = "前面（$id 之前）回不到起点，后面的都没有往下跑" }
+                    Say "$id 没跑：$($part.reason)"
+                    continue
+                }
+                $needReset = $false
+                $backendFollow = $mode
+            }
+            $service = Start-WebPage -Page $page
+            if (-not $service.ok) {
+                foreach ($line in $service.log_head) { Write-Host "    | $line" }
+                $part.reason = "页面服务用不了：$($service.text)"
+                $stop = @{ code = 5; text = "页面服务用不了，后面的都没有往下跑：$($service.text)" }
                 Say "$id 没跑：$($part.reason)"
                 continue
             }
-            $needReset = $false
-            $backendFollow = $mode
+            if ($service.started) { Say $service.text }
         }
-        $service = Start-WebPage -Page $page
-        if (-not $service.ok) {
-            foreach ($line in $service.log_head) { Write-Host "    | $line" }
-            $part.reason = "页面服务用不了：$($service.text)"
-            $stop = @{ code = 5; text = "页面服务用不了，后面的都没有往下跑：$($service.text)" }
+
+        # 表里的名字 → 参考号：每条之前现取
+        try { $tree = Get-WebSuiteNodes -Settings $settings }
+        catch {
+            $part.reason = "读不到隔离后端的模型树：$($_.Exception.Message)"
+            Say "$id 没跑：$($part.reason)"
+            $needReset = $true; $resetWhy = "上一条（$id）读不到后端的模型树"
+            continue
+        }
+        $made = New-WebRunConfig -Doc $doc -CaseIds @($id) -Suite $suite -Tree $tree -StartTruth $startTruth -PageOrigin $page.origin -BackendOrigin $page.backend `
+            -Project ([string]$ci.project_name) -LegScript $legScript -Copy $Copy -LocalConfig $localConfigPath -BrowserChannel $page.browser_channel `
+            -What "增量网页验收：$id $([string]$caseDef.title)（按用例表生成，表的校验值前 12 位 $($read.sha256.Substring(0, 12))）"
+        if ($made.problems.Count) {
+            $part.reason = '按表生成不出运行配置：' + ($made.problems -join '；')
             Say "$id 没跑：$($part.reason)"
             continue
         }
-        if ($service.started) { Say $service.text }
-    }
+        $configFile = Join-Path $OutDir "$partName.config.json"
+        [IO.File]::WriteAllText($configFile, (($made.config | ConvertTo-Json -Depth 14) + "`n"), $utf8)
+        $part.config = $configFile
+        $part.not_checked_by_x = @(if ($made.notes.Contains($id)) { $made.notes[$id] })
+        $legPlan = @($made.config.cases[0].legs)
+        $part.legs = @(foreach ($leg in $legPlan) { New-LegRow ([string]$leg.id) @($leg.required) '' })
+        $partDir = Join-Path $OutDir $partName
+        if ($PlanOnly) {
+            # 这份运行配置页面那一侧认不认：拿 runner 自己开头的那一套核对过一遍（只核对，什么都不开、不建）
+            $checked = Invoke-Runner -NodeArgs @($page.run_script, '--config', $configFile, '--out', $partDir, '--check-config')
+            $part.runner_exit = $checked.code
+            if ($checked.code -ne 0) {
+                $said = @($checked.lines | Where-Object { $_ } | Select-Object -First 6) -join '；'
+                $part.reason = "运行配置写出来了，但页面那一侧的 runner 不认（--check-config 退出 $($checked.code)）：$said"
+                Say "$id 没跑：$($part.reason)"
+                continue
+            }
+            $part.status = 'planned'
+            Say "$id：运行配置写好了，runner 的核对也过了 $configFile"
+            continue
+        }
 
-    # 表里的名字 → 参考号：每条之前现取
-    try { $tree = Get-WebSuiteNodes -Settings $settings }
+        # 调页面那一侧的 runner
+        $consoleLog = Join-Path $OutDir "$partName.console.log"
+        $part.dir = $partDir; $part.console = $consoleLog
+        Say "跑 $id：$([string]$caseDef.title)$(if ($mode -ceq 'manual') { '（手动路径）' })"
+        $nodeArgs = @($page.run_script, '--config', $configFile, '--out', $partDir)
+        if ($Headed) { $nodeArgs += '--headed' }
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $run = Invoke-Runner -NodeArgs $nodeArgs -Log $consoleLog -Show
+        $part.runner_exit = $run.code
+        $part.seconds = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+
+        $reportFile = Join-Path $partDir 'report.json'
+        $rep = $null
+        if (Test-Path -LiteralPath $reportFile -PathType Leaf) {
+            try { $rep = Get-Content -LiteralPath $reportFile -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $rep = $null }
+        }
+        $ranCase = if ($rep) { @($rep.cases | Where-Object { [string]$_.id -ceq $id })[0] } else { $null }
+        if (-not $ranCase) {
+            # runner 没跑到这条用例（比如浏览器的网络锁没验过、预热页面没成），或者根本没写出报告
+            $part.status = 'incomplete'
+            $part.report = $(if ($rep) { $reportFile } else { $null })
+            $part.reason = if ($rep) { "runner 没跑到这条用例（退出 $($run.code)）：$(Get-Text $rep.error)" } else { "runner 没写出报告（退出 $($run.code)）；输出在 $consoleLog" }
+            foreach ($leg in $part.legs) { $leg.reason = '这条用例没开始' }
+            Say "$id 没跑完：$($part.reason)"
+            $needReset = $true; $resetWhy = "上一条（$id）没跑完"
+            continue
+        }
+        $part.report = $reportFile
+        if (-not $environment -and $rep.environment) { $environment = $rep.environment }
+        $part.status = if ($ranCase.completed) { 'ran' } else { 'incomplete' }
+        $part.verdict = [string]$ranCase.verdict
+        $caseError = Get-Text $ranCase.error
+
+        $rows = [Collections.Generic.List[object]]::new()
+        $gapSeen = [ordered]@{}
+        $brokenAt = ''
+        foreach ($planned in $legPlan) {
+            $legId = [string]$planned.id
+            $ran = @($ranCase.legs | Where-Object { [string]$_.id -ceq $legId })[0]
+            if (-not $ran) {
+                $rows.Add((New-LegRow $legId @($planned.required) $(if ($brokenAt) { "前一条腿（$brokenAt）没跑完，这条腿没开始" } elseif ($caseError) { "这条腿没开始：$caseError" } else { '这条腿没开始' })))
+                continue
+            }
+            $commandExit = if ($ran.command -and $null -ne $ran.command.code) { [int]$ran.command.code } else { $null }
+            $evidence = if ($ran.command -and $ran.command.evidence) { [string]$ran.command.evidence } elseif ($ran.legResult -and $ran.legResult.evidence) { [string]$ran.legResult.evidence } else { $null }
+            if (-not $ran.completed) {
+                $brokenAt = $legId
+                # 入口的退出码经腿命令原样带出来：6 / 7 / 8 都是「这一批根本没跑」，和「跑了但没过」不是一回事，写清楚
+                $entry = switch ($commandExit) {
+                    6 { '入口没等到能开 E3D 会话，这一批没跑，副本没动' }
+                    7 { '入口说配置或副本不对，这一批没跑' }
+                    8 { '同名的一批已经在排队或在跑，这一批没跑' }
+                    default { '' }
+                }
+                $why = @(@($entry, (Get-Text $ran.error)) | Where-Object { $_ }) -join '；'
+                $row = New-LegRow $legId @($planned.required) $(if ($why) { $why } else { "腿命令没跑完（退出 $commandExit）" })
+                $row.title = [string]$ran.title; $row.command_exit = $commandExit; $row.evidence = $evidence; $row.e3d_sessions = @(Get-LegSessions $evidence)
+                $row.quit_grace_secs = Get-LegQuitGrace ([string]$ranCase.dir) $legId
+                $row.backend_failures = @(Get-LegBackendFailures -CaseDir ([string]$ranCase.dir) -RequestsFile $(if ($ran.files) { [string]$ran.files.requests } else { '' }) -BackendOrigin $page.backend -CopyRoot ([string]$ci.root))
+                $rows.Add($row)
+                continue
+            }
+            $cells = [ordered]@{}
+            $problems = [Collections.Generic.List[string]]::new()
+            foreach ($w in $checkpoints) {
+                $j = if ($ran.judgements) { $ran.judgements.PSObject.Properties[$w] } else { $null }
+                if (-not $j) { $cells[$w] = '不适用'; continue }
+                $j = $j.Value
+                $cells[$w] = [string]$j.label
+                if (-not $titles.Contains($w) -and $j.title) { $titles[$w] = [string]$j.title }
+                if ([string]$j.verdict -ceq 'fail') { foreach ($p in @($j.problems | Select-Object -First 5)) { $problems.Add("${w}：$(Get-Text $p)") } }
+                foreach ($g in @($j.gaps)) {
+                    $key = if ($g -is [string]) { $g } else { [string]$g.gap }
+                    if (-not $key) { continue }
+                    if (-not $gapSeen.Contains($key)) { $gapSeen[$key] = [ordered]@{ gap = $key; count = 0; first = "$legId ${w}：$(Get-Text $g)" } }
+                    $gapSeen[$key].count++
+                }
+            }
+            $rows.Add([ordered]@{
+                    id = $legId; title = [string]$ran.title; completed = $true; required = @($ran.required); cells = $cells
+                    verdict = $(if ($ran.summary) { [string]$ran.summary.verdict } else { $null }); reason = ''
+                    gaps = @(if ($ran.summary) { $ran.summary.gaps }); problems = $problems.ToArray(); evidence = $evidence; command_exit = $commandExit
+                    camera = $ran.camera; seconds = $(if ($ran.durations -and $ran.durations.legMs) { [math]::Round([double]$ran.durations.legMs / 1000, 1) } else { $null })
+                    e3d_sessions = @(Get-LegSessions $evidence)
+                    backend_failures = @(Get-LegBackendFailures -CaseDir ([string]$ranCase.dir) -RequestsFile $(if ($ran.files) { [string]$ran.files.requests } else { '' }) -BackendOrigin $page.backend -CopyRoot ([string]$ci.root))
+                    manual = $(if ($ran.PSObject.Properties['manual']) { $ran.manual } else { $null })
+                    quit_grace_secs = (Get-LegQuitGrace ([string]$ranCase.dir) $legId)
+                })
+        }
+        $part.legs = $rows.ToArray()
+        $part.gaps = @($gapSeen.Values)
+        if ($part.status -cne 'ran') {
+            $part.reason = if ($caseError) { $caseError } else { @($part.legs | Where-Object { $_.reason } | ForEach-Object { "$($_.id)：$($_.reason)" }) -join '；' }
+            $needReset = $true; $resetWhy = "上一条（$id）没跑完"
+            Say "$id 没跑完：$($part.reason)"
+        }
+        elseif ($part.verdict -cnotin 'pass', 'known-gap') { $needReset = $true; $resetWhy = "上一条（$id）有「不过」"; Say "$id 跑完：有「不过」" }
+        else {
+            Say "$id 跑完：$(if ($part.verdict -ceq 'pass') { '全过' } else { '没有「不过」，有已知缺口' })"
+            # 删掉重建之后参考号换了，起点的 E3D 导出（按参考号记）对下一条不再适用
+            if ([string]$caseDef.restore -ceq 'rebuild') { $needReset = $true; $resetWhy = "上一条（$id）的还原是删掉重建，参考号换了" }
+        }
+    }
     catch {
-        $part.reason = "读不到隔离后端的模型树：$($_.Exception.Message)"
-        Say "$id 没跑：$($part.reason)"
-        $needReset = $true; $resetWhy = "上一条（$id）读不到后端的模型树"
-        continue
-    }
-    $made = New-WebRunConfig -Doc $doc -CaseIds @($id) -Suite $suite -Tree $tree -StartTruth $startTruth -PageOrigin $page.origin -BackendOrigin $page.backend `
-        -Project ([string]$ci.project_name) -LegScript $legScript -Copy $Copy -LocalConfig $localConfigPath -BrowserChannel $page.browser_channel `
-        -What "增量网页验收：$id $([string]$caseDef.title)（按用例表生成，表的校验值前 12 位 $($read.sha256.Substring(0, 12))）"
-    if ($made.problems.Count) {
-        $part.reason = '按表生成不出运行配置：' + ($made.problems -join '；')
-        Say "$id 没跑：$($part.reason)"
-        continue
-    }
-    $configFile = Join-Path $OutDir "$partName.config.json"
-    [IO.File]::WriteAllText($configFile, (($made.config | ConvertTo-Json -Depth 14) + "`n"), $utf8)
-    $part.config = $configFile
-    $part.not_checked_by_x = @(if ($made.notes.Contains($id)) { $made.notes[$id] })
-    $legPlan = @($made.config.cases[0].legs)
-    $part.legs = @(foreach ($leg in $legPlan) { New-LegRow ([string]$leg.id) @($leg.required) '' })
-    $partDir = Join-Path $OutDir $partName
-    if ($PlanOnly) {
-        # 这份运行配置页面那一侧认不认：拿 runner 自己开头的那一套核对过一遍（只核对，什么都不开、不建）
-        $checked = Invoke-Runner -NodeArgs @($page.run_script, '--config', $configFile, '--out', $partDir, '--check-config')
-        $part.runner_exit = $checked.code
-        if ($checked.code -ne 0) {
-            $said = @($checked.lines | Where-Object { $_ } | Select-Object -First 6) -join '；'
-            $part.reason = "运行配置写出来了，但页面那一侧的 runner 不认（--check-config 退出 $($checked.code)）：$said"
-            Say "$id 没跑：$($part.reason)"
-            continue
-        }
-        $part.status = 'planned'
-        Say "$id：运行配置写好了，runner 的核对也过了 $configFile"
-        continue
-    }
-
-    # 调页面那一侧的 runner
-    $consoleLog = Join-Path $OutDir "$partName.console.log"
-    $part.dir = $partDir; $part.console = $consoleLog
-    Say "跑 $id：$([string]$caseDef.title)$(if ($mode -ceq 'manual') { '（手动路径）' })"
-    $nodeArgs = @($page.run_script, '--config', $configFile, '--out', $partDir)
-    if ($Headed) { $nodeArgs += '--headed' }
-    $sw = [Diagnostics.Stopwatch]::StartNew()
-    $run = Invoke-Runner -NodeArgs $nodeArgs -Log $consoleLog -Show
-    $part.runner_exit = $run.code
-    $part.seconds = [math]::Round($sw.Elapsed.TotalSeconds, 1)
-
-    $reportFile = Join-Path $partDir 'report.json'
-    $rep = $null
-    if (Test-Path -LiteralPath $reportFile -PathType Leaf) {
-        try { $rep = Get-Content -LiteralPath $reportFile -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $rep = $null }
-    }
-    $ranCase = if ($rep) { @($rep.cases | Where-Object { [string]$_.id -ceq $id })[0] } else { $null }
-    if (-not $ranCase) {
-        # runner 没跑到这条用例（比如浏览器的网络锁没验过、预热页面没成），或者根本没写出报告
-        $part.status = 'incomplete'
-        $part.report = $(if ($rep) { $reportFile } else { $null })
-        $part.reason = if ($rep) { "runner 没跑到这条用例（退出 $($run.code)）：$(Get-Text $rep.error)" } else { "runner 没写出报告（退出 $($run.code)）；输出在 $consoleLog" }
-        foreach ($leg in $part.legs) { $leg.reason = '这条用例没开始' }
-        Say "$id 没跑完：$($part.reason)"
-        $needReset = $true; $resetWhy = "上一条（$id）没跑完"
-        continue
-    }
-    $part.report = $reportFile
-    if (-not $environment -and $rep.environment) { $environment = $rep.environment }
-    $part.status = if ($ranCase.completed) { 'ran' } else { 'incomplete' }
-    $part.verdict = [string]$ranCase.verdict
-    $caseError = Get-Text $ranCase.error
-
-    $rows = [Collections.Generic.List[object]]::new()
-    $gapSeen = [ordered]@{}
-    $brokenAt = ''
-    foreach ($planned in $legPlan) {
-        $legId = [string]$planned.id
-        $ran = @($ranCase.legs | Where-Object { [string]$_.id -ceq $legId })[0]
-        if (-not $ran) {
-            $rows.Add((New-LegRow $legId @($planned.required) $(if ($brokenAt) { "前一条腿（$brokenAt）没跑完，这条腿没开始" } elseif ($caseError) { "这条腿没开始：$caseError" } else { '这条腿没开始' })))
-            continue
-        }
-        $commandExit = if ($ran.command -and $null -ne $ran.command.code) { [int]$ran.command.code } else { $null }
-        $evidence = if ($ran.command -and $ran.command.evidence) { [string]$ran.command.evidence } elseif ($ran.legResult -and $ran.legResult.evidence) { [string]$ran.legResult.evidence } else { $null }
-        if (-not $ran.completed) {
-            $brokenAt = $legId
-            # 入口的退出码经腿命令原样带出来：6 / 7 / 8 都是「这一批根本没跑」，和「跑了但没过」不是一回事，写清楚
-            $entry = switch ($commandExit) {
-                6 { '入口没等到能开 E3D 会话，这一批没跑，副本没动' }
-                7 { '入口说配置或副本不对，这一批没跑' }
-                8 { '同名的一批已经在排队或在跑，这一批没跑' }
-                default { '' }
-            }
-            $why = @(@($entry, (Get-Text $ran.error)) | Where-Object { $_ }) -join '；'
-            $row = New-LegRow $legId @($planned.required) $(if ($why) { $why } else { "腿命令没跑完（退出 $commandExit）" })
-            $row.title = [string]$ran.title; $row.command_exit = $commandExit; $row.evidence = $evidence; $row.e3d_sessions = @(Get-LegSessions $evidence)
-            $row.quit_grace_secs = Get-LegQuitGrace ([string]$ranCase.dir) $legId
-            $row.backend_failures = @(Get-LegBackendFailures -CaseDir ([string]$ranCase.dir) -RequestsFile $(if ($ran.files) { [string]$ran.files.requests } else { '' }) -BackendOrigin $page.backend -CopyRoot ([string]$ci.root))
-            $rows.Add($row)
-            continue
-        }
-        $cells = [ordered]@{}
-        $problems = [Collections.Generic.List[string]]::new()
-        foreach ($w in $checkpoints) {
-            $j = if ($ran.judgements) { $ran.judgements.PSObject.Properties[$w] } else { $null }
-            if (-not $j) { $cells[$w] = '不适用'; continue }
-            $j = $j.Value
-            $cells[$w] = [string]$j.label
-            if (-not $titles.Contains($w) -and $j.title) { $titles[$w] = [string]$j.title }
-            if ([string]$j.verdict -ceq 'fail') { foreach ($p in @($j.problems | Select-Object -First 5)) { $problems.Add("${w}：$(Get-Text $p)") } }
-            foreach ($g in @($j.gaps)) {
-                $key = if ($g -is [string]) { $g } else { [string]$g.gap }
-                if (-not $key) { continue }
-                if (-not $gapSeen.Contains($key)) { $gapSeen[$key] = [ordered]@{ gap = $key; count = 0; first = "$legId ${w}：$(Get-Text $g)" } }
-                $gapSeen[$key].count++
-            }
-        }
-        $rows.Add([ordered]@{
-                id = $legId; title = [string]$ran.title; completed = $true; required = @($ran.required); cells = $cells
-                verdict = $(if ($ran.summary) { [string]$ran.summary.verdict } else { $null }); reason = ''
-                gaps = @(if ($ran.summary) { $ran.summary.gaps }); problems = $problems.ToArray(); evidence = $evidence; command_exit = $commandExit
-                camera = $ran.camera; seconds = $(if ($ran.durations -and $ran.durations.legMs) { [math]::Round([double]$ran.durations.legMs / 1000, 1) } else { $null })
-                e3d_sessions = @(Get-LegSessions $evidence)
-                backend_failures = @(Get-LegBackendFailures -CaseDir ([string]$ranCase.dir) -RequestsFile $(if ($ran.files) { [string]$ran.files.requests } else { '' }) -BackendOrigin $page.backend -CopyRoot ([string]$ci.root))
-                manual = $(if ($ran.PSObject.Properties['manual']) { $ran.manual } else { $null })
-                quit_grace_secs = (Get-LegQuitGrace ([string]$ranCase.dir) $legId)
-            })
-    }
-    $part.legs = $rows.ToArray()
-    $part.gaps = @($gapSeen.Values)
-    if ($part.status -cne 'ran') {
-        $part.reason = if ($caseError) { $caseError } else { @($part.legs | Where-Object { $_.reason } | ForEach-Object { "$($_.id)：$($_.reason)" }) -join '；' }
-        $needReset = $true; $resetWhy = "上一条（$id）没跑完"
-        Say "$id 没跑完：$($part.reason)"
-    }
-    elseif ($part.verdict -cnotin 'pass', 'known-gap') { $needReset = $true; $resetWhy = "上一条（$id）有「不过」"; Say "$id 跑完：有「不过」" }
-    else {
-        Say "$id 跑完：$(if ($part.verdict -ceq 'pass') { '全过' } else { '没有「不过」，有已知缺口' })"
-        # 删掉重建之后参考号换了，起点的 E3D 导出（按参考号记）对下一条不再适用
-        if ([string]$caseDef.restore -ceq 'rebuild') { $needReset = $true; $resetWhy = "上一条（$id）的还原是删掉重建，参考号换了" }
+        # 没料到的错：这一条记成没跑完（还没调 runner 的记成没跑），回起点接着跑下一条；连着两条都这样就不往下跑了。报告照样写，退出码 9
+        $crash = Add-Crash "跑 $id" $_
+        if ($part.console) { $part.status = 'incomplete' }
+        $part.reason = "编排脚本自己出错：$($crash.message)$(if ($crash.at) { "（$($crash.at)）" })"
+        $needReset = $true; $resetWhy = "上一条（$id）跑的时候编排脚本自己出错"
+        # 这条走的是手动路径：出错的时候后端可能已经按「不自动跟库」起了。按「是」算，后面回起点或收尾的时候会换回自动跟库
+        if (-not $PlanOnly -and $mode -ceq 'manual') { $backendFollow = 'manual' }
+        Say "$id 出错：$($part.reason)"
+        if ($lastCrashIndex -and $lastCrashIndex -eq $index - 1) { $stop = @{ code = 9; text = "连着两条用例（$id 和它前面那一条）编排脚本都自己出错，后面的都没有往下跑" } }
+        $lastCrashIndex = $index
     }
 }
 
@@ -571,9 +608,18 @@ foreach ($id in $selected) {
 $followBack = $null
 if (-not $PlanOnly -and $backendFollow -ceq 'manual') {
     Say '回到起点并起后端（这一趟最后起的后端是不自动跟库的，换回自动跟库）…'
-    $followBack = Invoke-StartReset $index '这一趟最后起的后端是不自动跟库的（手动路径的用例），换回自动跟库' -AtEnd
+    $followWhy = '这一趟最后起的后端是不自动跟库的（手动路径的用例），换回自动跟库'
+    try { $followBack = Invoke-StartReset $index $followWhy -AtEnd }
+    catch {
+        $crash = Add-Crash '跑完把后端换回自动跟库' $_
+        $followBack = [ordered]@{
+            before = $null; at_end = $true; why = $followWhy; follow = 'auto'; ok = $false; exit = $null; tries = 0
+            seconds = $null; log = $null; levels = $null; tail = @(); error = "编排脚本自己出错：$($crash.message)$(if ($crash.at) { "（$($crash.at)）" })"
+        }
+    }
     $resets.Add($followBack)
     if ($followBack.ok) { $backendFollow = 'auto' }
+    elseif ($followBack.error) { $backendFollow = 'unknown'; Say "后端没换回自动跟库（$($followBack.error)）" }
     else { $backendFollow = 'unknown'; Say "后端没换回自动跟库（Reset-StartPackage.ps1 -Start 退出 $($followBack.exit)；输出在 $($followBack.log)）" }
 }
 
@@ -582,212 +628,270 @@ $endState = $null
 if (-not $PlanOnly) {
     Say '核对副本现状（只看不动）…'
     $endLog = Join-Path $OutDir 'end-check.console.log'
-    $check = Invoke-Child -File $pwsh -Arguments @('-NoProfile', '-File', $resetScript, '-Copy', $Copy, '-CheckOnly', '-LocalConfig', $localConfigPath, '-Repo', $Repo) -Log $endLog
-    $endText = switch ($check.code) {
-        0 { '在起点' }
-        2 { '现在核对不了（有 E3D 进程或会话锁）' }
-        3 { '和起点不一样，还原得了（下一趟的开头会回到起点）' }
-        4 { '和起点不一样，而且还原不了' }
-        6 { '副本在起点；留的后端起点数据现在不能用' }
-        7 { '副本在起点；后端启动前检查没过（或配置不对）' }
-        default { "没核成（退出 $($check.code)）" }
+    try {
+        $check = Invoke-Child -File $pwsh -Arguments @('-NoProfile', '-File', $resetScript, '-Copy', $Copy, '-CheckOnly', '-LocalConfig', $localConfigPath, '-Repo', $Repo) -Log $endLog
+        $endText = switch ($check.code) {
+            0 { '在起点' }
+            2 { '现在核对不了（有 E3D 进程或会话锁）' }
+            3 { '和起点不一样，还原得了（下一趟的开头会回到起点）' }
+            4 { '和起点不一样，而且还原不了' }
+            6 { '副本在起点；留的后端起点数据现在不能用' }
+            7 { '副本在起点；后端启动前检查没过（或配置不对）' }
+            default { "没核成（退出 $($check.code)）" }
+        }
+        $endState = [ordered]@{ exit = $check.code; text = $endText; log = $endLog }
     }
-    $endState = [ordered]@{ exit = $check.code; text = $endText; log = $endLog }
-    Say "副本现状：$endText"
+    catch {
+        $crash = Add-Crash '跑完之后核对副本现状' $_
+        $endState = [ordered]@{ exit = $null; text = "没核成（编排脚本自己出错：$($crash.message)）"; log = $endLog }
+    }
+    Say "副本现状：$($endState.text)"
 }
 
 # ── 结论和退出码 ──
-$failed = @($parts | Where-Object { $_.status -ceq 'ran' -and $_.verdict -cnotin 'pass', 'known-gap' })
-$notDone = @($parts | Where-Object { $_.status -cin 'not-run', 'incomplete' })
-$withGaps = @($parts | Where-Object { $_.status -ceq 'ran' -and $_.verdict -ceq 'known-gap' })
-$verdict = if ($failed.Count) { 'fail' } elseif ($notDone.Count) { 'incomplete' } elseif ($PlanOnly) { 'planned' } elseif ($withGaps.Count) { 'known-gap' } else { 'pass' }
-$exitCode = if ($stop -and $stop.code -eq 4) { 4 } elseif ($followBack -and -not $followBack.ok) { 4 } elseif ($endState -and $endState.exit -eq 4) { 4 } elseif ($stop -and $stop.code -eq 5) { 5 } elseif ($failed.Count) { 1 } elseif ($notDone.Count) { 2 } else { 0 }
-$verdictText = switch ($verdict) {
-    'fail' { "有「不过」：$(@($failed | ForEach-Object { $_.id }) -join '、')$(if ($notDone.Count) { "；另有 $($notDone.Count) 条没跑或没跑完" })" }
-    'incomplete' { "没有「不过」，但有 $($notDone.Count) 条没跑或没跑完：$(@($notDone | ForEach-Object { $_.id }) -join '、')" }
-    'planned' { '只写了运行配置，没有跑' }
-    'known-gap' { "选中的都跑完了，没有「不过」；有已知缺口：$(@($withGaps | ForEach-Object { $_.id }) -join '、')" }
-    default { '选中的都跑完了，全过' }
-}
-
-# 看点的说明是边跑边收的（哪条腿先判到哪一项就先记哪一项），写报告时按固定的次序排
-$titlesInOrder = [ordered]@{}
-foreach ($w in $checkpoints) { if ($titles.Contains($w)) { $titlesInOrder[$w] = $titles[$w] } }
-
-# 这一趟里隔离后端回的失败响应（逐条腿的在各自的记录里；只记不判）：按「状态码 + 方法 + 接口 + 错误码」合起来数
-$failureKinds = [ordered]@{}
-$failureLegs = [Collections.Generic.List[string]]::new()
-$failureTotal = 0
-$legsJudged = 0
-foreach ($part in $parts) {
-    foreach ($leg in @($part.legs)) {
-        if ($leg.completed) { $legsJudged++ }
-        $found = @($leg.backend_failures | Where-Object { $_ })
-        if (-not $found.Count) { continue }
-        $failureLegs.Add("$($part.id) $($leg.id)")
-        foreach ($g in $found) {
-            $key = "$($g.status) $($g.method) $($g.path)$(if ($g.code) { " $($g.code)" })"
-            if (-not $failureKinds.Contains($key)) { $failureKinds[$key] = 0 }
-            $failureKinds[$key] += [int]$g.count
-            $failureTotal += [int]$g.count
-        }
+# 这一段（定结论、拼两份报告、写出来）要是自己出了错，留一份最简的报告再退出（见下面的 catch）：不让一趟跑完了却没有报告
+try {
+    $failed = @($parts | Where-Object { $_.status -ceq 'ran' -and $_.verdict -cnotin 'pass', 'known-gap' })
+    $notDone = @($parts | Where-Object { $_.status -cin 'not-run', 'incomplete' })
+    $withGaps = @($parts | Where-Object { $_.status -ceq 'ran' -and $_.verdict -ceq 'known-gap' })
+    # 没跑完的用例不算进「不过」（算「没跑完」，口径和退出码都不变），但它判过的腿里可能已经有「不过」的格子：结论那一句要点出来，
+    # 不然表里明明有「不过」，结论却写着没有
+    $notDoneFailedLegs = @(foreach ($part in $notDone) { foreach ($leg in @($part.legs)) { if ($leg.completed -and [string]$leg.verdict -ceq 'fail') { "$($part.id) $($leg.id)" } } })
+    $notDoneFailedText = if ($notDoneFailedLegs.Count) { "（其中判过的腿里已经有「不过」：$($notDoneFailedLegs -join '、')）" } else { '' }
+    $verdict = if ($failed.Count) { 'fail' } elseif ($notDone.Count) { 'incomplete' } elseif ($PlanOnly) { 'planned' } elseif ($withGaps.Count) { 'known-gap' } else { 'pass' }
+    $exitCode = if ($stop -and $stop.code -eq 4) { 4 } elseif ($followBack -and -not $followBack.ok) { 4 } elseif ($endState -and $endState.exit -eq 4) { 4 } elseif ($crashes.Count) { 9 } elseif ($stop -and $stop.code -eq 5) { 5 } elseif ($failed.Count) { 1 } elseif ($notDone.Count) { 2 } else { 0 }
+    $verdictText = switch ($verdict) {
+        'fail' { "有「不过」：$(@($failed | ForEach-Object { $_.id }) -join '、')$(if ($notDone.Count) { "；另有 $($notDone.Count) 条没跑或没跑完$notDoneFailedText" })" }
+        'incomplete' { "$(if ($notDoneFailedLegs.Count) { '跑完的用例里没有「不过」' } else { '没有「不过」' })，但有 $($notDone.Count) 条没跑或没跑完：$(@($notDone | ForEach-Object { $_.id }) -join '、')$notDoneFailedText" }
+        'planned' { '只写了运行配置，没有跑' }
+        'known-gap' { "选中的都跑完了，没有「不过」；有已知缺口：$(@($withGaps | ForEach-Object { $_.id }) -join '、')" }
+        default { '选中的都跑完了，全过' }
     }
-}
+    if ($crashes.Count) { $verdictText += "；编排脚本自己出了 $($crashes.Count) 处没料到的错（见报告里「编排脚本自己出的错」）" }
 
-# 这一趟经入口开的 E3D 会话各是怎么收尾的（逐条腿的在各自的记录里；只记不判）
-$sessionKinds = @{ 'write' = '写宏'; 'export' = '导出'; 'probe' = '只读查询' }
-$sessionList = @(foreach ($part in $parts) { foreach ($leg in @($part.legs)) { foreach ($s in @($leg.e3d_sessions | Where-Object { $_ })) {
-                [ordered]@{ ended = [string]$s.ended; where = "$($part.id) $($leg.id) 的$(if ($sessionKinds.ContainsKey([string]$s.kind)) { $sessionKinds[[string]$s.kind] } else { [string]$s.kind })" }
-            } } })
-$sessionsCut = @($sessionList | Where-Object { $_.ended -ceq 'ended-by-driver' } | ForEach-Object { $_.where })
-$sessionsUnknown = @($sessionList | Where-Object { $_.ended -ceq 'unknown' } | ForEach-Object { $_.where })
-# 各条腿带给驱动的退出宽限（秒），去重；平常只有一个数
-$sessionGraces = @(@(foreach ($part in $parts) { foreach ($leg in @($part.legs)) { if ($null -ne $leg.quit_grace_secs) { [int]$leg.quit_grace_secs } } }) | Sort-Object -Unique)
+    # 看点的说明是边跑边收的（哪条腿先判到哪一项就先记哪一项），写报告时按固定的次序排
+    $titlesInOrder = [ordered]@{}
+    foreach ($w in $checkpoints) { if ($titles.Contains($w)) { $titlesInOrder[$w] = $titles[$w] } }
 
-$report = [ordered]@{
-    schema      = 'increment-web-suite-report/1'
-    what        = '增量测试「PML 触发 + 网页验收」：编排脚本一趟的汇总'
-    started     = $startedAt.ToString('yyyy-MM-dd HH:mm:ss')
-    finished    = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
-    seconds     = [math]::Round($clock.Elapsed.TotalSeconds, 1)
-    verdict     = $verdict
-    verdict_text = $verdictText
-    exit        = $exitCode
-    plan_only   = [bool]$PlanOnly
-    copy        = $Copy
-    copy_root   = [string]$ci.root
-    case_table  = [ordered]@{ file = $read.path; sha256 = $read.sha256; cases = $known.Count }
-    selected    = @($selected)
-    page        = [ordered]@{ origin = $page.origin; backend = $page.backend; tree = $page.tree }
-    out_dir     = $OutDir
-    environment = $environment
-    checkpoints = $titlesInOrder
-    e3d_sessions = [ordered]@{ total = $sessionList.Count; ended_by_driver = $sessionsCut; unknown = $sessionsUnknown; quit_grace_secs = $sessionGraces }
-    backend_failures = [ordered]@{ total = $failureTotal; legs = $failureLegs.ToArray(); kinds = $failureKinds }
-    resets      = $resets.ToArray()
-    backend_follow_end = $(if ($PlanOnly) { $null } else { $backendFollow })
-    parts       = $parts.ToArray()
-    end_state   = $endState
-    stopped     = $(if ($stop) { $stop.text } else { $null })
-}
-$reportJson = Join-Path $OutDir 'report.json'
-[IO.File]::WriteAllText($reportJson, (($report | ConvertTo-Json -Depth 14) + "`n"), $utf8)
-
-# ── report.md ──
-$statusText = @{ 'ran' = '跑完'; 'incomplete' = '没跑完'; 'not-run' = '没跑'; 'planned' = '只写了运行配置' }
-$caseVerdictText = @{ 'pass' = '全过'; 'known-gap' = '没有「不过」，有已知缺口'; 'fail' = '有「不过」' }
-$md = [Collections.Generic.List[string]]::new()
-$md.Add('# 增量网页验收：一趟的汇总')
-$md.Add('')
-$md.Add("- 时间：$($report.started) → $($report.finished)（用时 $($report.seconds) 秒）")
-$md.Add("- 结论：$verdictText（退出码 $exitCode）")
-$md.Add("- 用例表：$($read.path)（校验值前 12 位 $($read.sha256.Substring(0, 12))，共 $($known.Count) 条）；这一趟选中 $($selected.Count) 条：$($selected -join '、')")
-$md.Add("- 副本：$Copy（$([string]$ci.root)）；页面 $($page.origin)，接口转到 $($page.backend)")
-$md.Add("- 运行目录：$OutDir")
-if ($environment) {
-    $code = if ($environment.code) { "；页面代码 $([string]$environment.code.commit)$(if (@($environment.code.uncommitted).Count) { "（另有 $(@($environment.code.uncommitted).Count) 个没提交的改动）" })" } else { '' }
-    $backendVersion = if ($environment.backendHealth) { "；后端 $([string]$environment.backendHealth.version)" } else { '' }
-    $md.Add("- 环境：浏览器 $([string]$environment.browser)；node $([string]$environment.node)$backendVersion$code")
-}
-if ($legsJudged -or $failureTotal) {
-    # 有腿判过就写这一行，没有也写明，不静静地少一行
-    $failureText = if ($failureTotal) { "共 $failureTotal 条，在 $($failureLegs.Count) 条腿里（$($failureLegs -join '、')）：$(@($failureKinds.Keys | ForEach-Object { "$_ ×$($failureKinds[$_])" }) -join '；')。逐条腿的见下面" } else { '没有' }
-    $md.Add("- 隔离后端回的失败响应（只记不判）：$failureText")
-}
-if ($sessionList.Count) {
-    $how = if ($sessionsCut.Count) { "；其中 $($sessionsCut.Count) 次宏走完后没等到 E3D 自己退出、驱动把会话收掉了（$($sessionsCut -join '、')）——存盘已经落了，入口照旧判过，只记不判" } else { '' }
-    if ($sessionsUnknown.Count) { $how += "；$($sessionsUnknown.Count) 次怎么退的没记到（$($sessionsUnknown -join '、')）" }
-    if (-not $how) { $how = '，都是 E3D 自己退出的' }
-    $graceText = if ($sessionGraces.Count) { "（带给驱动的退出宽限：$($sessionGraces -join '、') 秒）" } else { '' }
-    $md.Add("- E3D 会话：经入口开了 $($sessionList.Count) 次$how$graceText")
-}
-if ($followBack) {
-    $md.Add("- 跑完把后端换回自动跟库（这一趟最后起的后端是不自动跟库的）：$(if ($followBack.ok) { '成' } else { '没成' })，Reset-StartPackage.ps1 -Start 退出 $($followBack.exit)，用时 $($followBack.seconds) 秒$(if ($followBack.tries -gt 1) { "，试了 $($followBack.tries) 次" })$(if ($followBack.levels) { "；$($followBack.levels)" })；输出在 $($followBack.log)")
-}
-if ($stop) { $md.Add("- 中途停下：$($stop.text)") }
-$md.Add('')
-$md.Add('## 用例 × 腿 × 看点')
-$md.Add('')
-$md.Add('| 用例 | 腿 | ' + ($checkpoints -join ' | ') + ' | 这条腿 |')
-$md.Add('|---|---|' + (($checkpoints | ForEach-Object { '---' }) -join '|') + '|---|')
-foreach ($part in $parts) {
-    $first = $true
-    foreach ($leg in $part.legs) {
-        $cellTexts = foreach ($w in $checkpoints) { $label = [string]$leg.cells[$w]; if (@($leg.required) -ccontains $w) { "**$label**" } else { $label } }
-        $legText = if (-not $leg.completed) { '没跑' } elseif ($leg.verdict -ceq 'pass') { '全过' } elseif ($leg.verdict -ceq 'known-gap') { '已知缺口' } elseif ($leg.verdict -ceq 'fail') { '不过' } else { [string]$leg.verdict }
-        $md.Add("| $(if ($first) { "$($part.id) $($part.title)" }) | $($leg.id) | $($cellTexts -join ' | ') | $legText |")
-        $first = $false
-    }
-}
-$md.Add('')
-$md.Add('加粗的格子是规格要求这条腿必须判的（apply 腿 W1–W6，restore 腿 W7、W6）；其余是顺带判的。')
-$md.Add('「不适用」= 这条腿不判这一项（W7 只在还原腿判；不导 E3D 真值的用例不判 W4）。「已知缺口」不算过也不算不过。「没跑」的原因见下面逐条。')
-if ($titlesInOrder.Count) {
-    $md.Add('')
-    $md.Add('看点：' + (@($titlesInOrder.Keys | ForEach-Object { "$_ = $($titlesInOrder[$_])" }) -join '；'))
-}
-$md.Add('')
-$md.Add('## 逐条')
-foreach ($part in $parts) {
-    $md.Add('')
-    $md.Add("### $($part.id) $($part.title)")
-    $md.Add('')
-    $md.Add("- 套件用例：$($part.suite_case)；还原的比法：$($part.restore)$(if ($part.mode -ceq 'manual') { '；路径：手动（后端不自动跟库；每条腿先在行上点「更新」，后端追上、行上出「重载」之后再点「取最新」）' } elseif ($part.mode -cne 'auto') { "；路径：$($part.mode)" })")
-    $state = [string]$statusText[[string]$part.status]
-    if ($part.status -ceq 'ran') { $state += "；$(if ($caseVerdictText.ContainsKey([string]$part.verdict)) { $caseVerdictText[[string]$part.verdict] } else { [string]$part.verdict })" }
-    $md.Add("- 状态：$state$(if ($null -ne $part.seconds) { "（runner 用时 $($part.seconds) 秒，退出 $($part.runner_exit)）" })")
-    if ($part.reason) { $md.Add("- 原因：$($part.reason)") }
-    if ($part.reset) { $md.Add("- 这条之前回了一次起点（$($part.reset.why)）：$(if ($part.reset.ok) { '成' } else { '没成' })，退出 $($part.reset.exit)，用时 $($part.reset.seconds) 秒$(if ($part.reset.tries -gt 1) { "，试了 $($part.reset.tries) 次" })$(if ($part.reset.follow -ceq 'manual') { '；后端按不自动跟库起' })$(if ($part.reset.levels) { "；$($part.reset.levels)" })") }
-    foreach ($leg in $part.legs) {
-        if ($leg.reason) { $md.Add("- $($leg.id) 腿没跑：$($leg.reason)") }
-        foreach ($p in @($leg.problems)) { $md.Add("- $($leg.id) 腿不过：$p") }
-        $failures = @($leg.backend_failures | Where-Object { $_ })
-        if ($failures.Count) { $md.Add("- $($leg.id) 腿里隔离后端回的失败响应（只记不判）：$(@($failures | ForEach-Object { Format-BackendFailure $_ }) -join '；')") }
-        if ($leg.manual) { $md.Add("- $($leg.id) 腿的手动路径（过没过由 W2 判，这里列经过）：$(Format-ManualLeg $leg.manual)") }
-        if ($leg.camera) {
-            # 相机只记不判：动了就把挪了多少、离看向的点前后多远写出来；没读到也写明，不静静地少一行
-            $mm = { param($v) if ($null -eq $v) { '（没读到）' } else { '{0} mm' -f [math]::Round([double]$v) } }
-            $cam = $leg.camera
-            $unsettled = if (@($cam.beforeClick, $cam.afterClick | Where-Object { $_ -and $_.PSObject.Properties['atRest'] -and $_.atRest -eq $false }).Count) { '（读的时候相机还没停住，幅度只作参考）' } else { '' }
-            $cameraText = if ($null -eq $cam.moved) { '位姿没读到，不知道点取最新前后动没动' }
-            elseif (-not $cam.moved) { "点取最新前后没动$unsettled" }
-            else {
-                $far = if ($cam.PSObject.Properties['viewDistanceMm'] -and $cam.viewDistanceMm) { "，离看向的点 $(& $mm $cam.viewDistanceMm.before) → $(& $mm $cam.viewDistanceMm.after)" } else { '' }
-                "点取最新前后动了：位置挪了 $(& $mm $cam.positionByMm)，看向的点挪了 $(& $mm $cam.targetByMm)$far$unsettled"
+    # 这一趟里隔离后端回的失败响应（逐条腿的在各自的记录里；只记不判）：按「状态码 + 方法 + 接口 + 错误码」合起来数
+    $failureKinds = [ordered]@{}
+    $failureLegs = [Collections.Generic.List[string]]::new()
+    $failureTotal = 0
+    $legsJudged = 0
+    foreach ($part in $parts) {
+        foreach ($leg in @($part.legs)) {
+            if ($leg.completed) { $legsJudged++ }
+            $found = @($leg.backend_failures | Where-Object { $_ })
+            if (-not $found.Count) { continue }
+            $failureLegs.Add("$($part.id) $($leg.id)")
+            foreach ($g in $found) {
+                $key = "$($g.status) $($g.method) $($g.path)$(if ($g.code) { " $($g.code)" })"
+                if (-not $failureKinds.Contains($key)) { $failureKinds[$key] = 0 }
+                $failureKinds[$key] += [int]$g.count
+                $failureTotal += [int]$g.count
             }
-            $md.Add("- $($leg.id) 腿的相机（只记不判）：$cameraText")
         }
-        $sessions = @($leg.e3d_sessions | Where-Object { $_ })
-        if ($sessions.Count) {
-            $texts = foreach ($s in $sessions) {
-                $what = if ($sessionKinds.ContainsKey([string]$s.kind)) { $sessionKinds[[string]$s.kind] } else { [string]$s.kind }
-                $how = switch ([string]$s.ended) {
-                    'self' { "E3D 自己退出$(if ([string]$s.e3d_exit -cne '0') { "，退出码 $($s.e3d_exit)" })" }
-                    'ended-by-driver' { '宏走完了，没等到 E3D 自己退出，驱动把会话收掉了' }
-                    default { '怎么退的没记到' }
+    }
+
+    # 这一趟经入口开的 E3D 会话各是怎么收尾的（逐条腿的在各自的记录里；只记不判）
+    $sessionKinds = @{ 'write' = '写宏'; 'export' = '导出'; 'probe' = '只读查询' }
+    $sessionList = @(foreach ($part in $parts) { foreach ($leg in @($part.legs)) { foreach ($s in @($leg.e3d_sessions | Where-Object { $_ })) {
+                    [ordered]@{ ended = [string]$s.ended; where = "$($part.id) $($leg.id) 的$(if ($sessionKinds.ContainsKey([string]$s.kind)) { $sessionKinds[[string]$s.kind] } else { [string]$s.kind })" }
+                } } })
+    $sessionsCut = @($sessionList | Where-Object { $_.ended -ceq 'ended-by-driver' } | ForEach-Object { $_.where })
+    $sessionsUnknown = @($sessionList | Where-Object { $_.ended -ceq 'unknown' } | ForEach-Object { $_.where })
+    # 各条腿带给驱动的退出宽限（秒），去重；平常只有一个数
+    $sessionGraces = @(@(foreach ($part in $parts) { foreach ($leg in @($part.legs)) { if ($null -ne $leg.quit_grace_secs) { [int]$leg.quit_grace_secs } } }) | Sort-Object -Unique)
+
+    $report = [ordered]@{
+        schema      = 'increment-web-suite-report/1'
+        what        = '增量测试「PML 触发 + 网页验收」：编排脚本一趟的汇总'
+        started     = $startedAt.ToString('yyyy-MM-dd HH:mm:ss')
+        finished    = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+        seconds     = [math]::Round($clock.Elapsed.TotalSeconds, 1)
+        verdict     = $verdict
+        verdict_text = $verdictText
+        exit        = $exitCode
+        plan_only   = [bool]$PlanOnly
+        copy        = $Copy
+        copy_root   = [string]$ci.root
+        case_table  = [ordered]@{ file = $read.path; sha256 = $read.sha256; cases = $known.Count }
+        selected    = @($selected)
+        page        = [ordered]@{ origin = $page.origin; backend = $page.backend; tree = $page.tree }
+        out_dir     = $OutDir
+        environment = $environment
+        checkpoints = $titlesInOrder
+        e3d_sessions = [ordered]@{ total = $sessionList.Count; ended_by_driver = $sessionsCut; unknown = $sessionsUnknown; quit_grace_secs = $sessionGraces }
+        backend_failures = [ordered]@{ total = $failureTotal; legs = $failureLegs.ToArray(); kinds = $failureKinds }
+        resets      = $resets.ToArray()
+        backend_follow_end = $(if ($PlanOnly) { $null } else { $backendFollow })
+        parts       = $parts.ToArray()
+        end_state   = $endState
+        stopped     = $(if ($stop) { $stop.text } else { $null })
+        not_done_failed_legs = @($notDoneFailedLegs)
+        crashes     = $crashes.ToArray()
+    }
+    $reportJson = Join-Path $OutDir 'report.json'
+
+    # ── report.md ──
+    $statusText = @{ 'ran' = '跑完'; 'incomplete' = '没跑完'; 'not-run' = '没跑'; 'planned' = '只写了运行配置' }
+    $caseVerdictText = @{ 'pass' = '全过'; 'known-gap' = '没有「不过」，有已知缺口'; 'fail' = '有「不过」' }
+    $md = [Collections.Generic.List[string]]::new()
+    $md.Add('# 增量网页验收：一趟的汇总')
+    $md.Add('')
+    $md.Add("- 时间：$($report.started) → $($report.finished)（用时 $($report.seconds) 秒）")
+    $md.Add("- 结论：$verdictText（退出码 $exitCode）")
+    $md.Add("- 用例表：$($read.path)（校验值前 12 位 $($read.sha256.Substring(0, 12))，共 $($known.Count) 条）；这一趟选中 $($selected.Count) 条：$($selected -join '、')")
+    $md.Add("- 副本：$Copy（$([string]$ci.root)）；页面 $($page.origin)，接口转到 $($page.backend)")
+    $md.Add("- 运行目录：$OutDir")
+    if ($environment) {
+        $code = if ($environment.code) { "；页面代码 $([string]$environment.code.commit)$(if (@($environment.code.uncommitted).Count) { "（另有 $(@($environment.code.uncommitted).Count) 个没提交的改动）" })" } else { '' }
+        $backendVersion = if ($environment.backendHealth) { "；后端 $([string]$environment.backendHealth.version)" } else { '' }
+        $md.Add("- 环境：浏览器 $([string]$environment.browser)；node $([string]$environment.node)$backendVersion$code")
+    }
+    if ($legsJudged -or $failureTotal) {
+        # 有腿判过就写这一行，没有也写明，不静静地少一行
+        $failureText = if ($failureTotal) { "共 $failureTotal 条，在 $($failureLegs.Count) 条腿里（$($failureLegs -join '、')）：$(@($failureKinds.Keys | ForEach-Object { "$_ ×$($failureKinds[$_])" }) -join '；')。逐条腿的见下面" } else { '没有' }
+        $md.Add("- 隔离后端回的失败响应（只记不判）：$failureText")
+    }
+    if ($sessionList.Count) {
+        $how = if ($sessionsCut.Count) { "；其中 $($sessionsCut.Count) 次宏走完后没等到 E3D 自己退出、驱动把会话收掉了（$($sessionsCut -join '、')）——存盘已经落了，入口照旧判过，只记不判" } else { '' }
+        if ($sessionsUnknown.Count) { $how += "；$($sessionsUnknown.Count) 次怎么退的没记到（$($sessionsUnknown -join '、')）" }
+        if (-not $how) { $how = '，都是 E3D 自己退出的' }
+        $graceText = if ($sessionGraces.Count) { "（带给驱动的退出宽限：$($sessionGraces -join '、') 秒）" } else { '' }
+        $md.Add("- E3D 会话：经入口开了 $($sessionList.Count) 次$how$graceText")
+    }
+    if ($followBack) {
+        $followHow = if ($followBack.error) { $followBack.error } else { "Reset-StartPackage.ps1 -Start 退出 $($followBack.exit)，用时 $($followBack.seconds) 秒$(if ($followBack.tries -gt 1) { "，试了 $($followBack.tries) 次" })$(if ($followBack.levels) { "；$($followBack.levels)" })；输出在 $($followBack.log)" }
+        $md.Add("- 跑完把后端换回自动跟库（这一趟最后起的后端是不自动跟库的）：$(if ($followBack.ok) { '成' } else { '没成' })，$followHow")
+    }
+    if ($stop) { $md.Add("- 中途停下：$($stop.text)") }
+    foreach ($crash in $crashes) { $md.Add("- 编排脚本自己出的错（没料到的，这一趟的结果因此不全）：$($crash.where)：$($crash.message)$(if ($crash.at) { "（$($crash.at)）" })") }
+    $md.Add('')
+    $md.Add('## 用例 × 腿 × 看点')
+    $md.Add('')
+    $md.Add('| 用例 | 腿 | ' + ($checkpoints -join ' | ') + ' | 这条腿 |')
+    $md.Add('|---|---|' + (($checkpoints | ForEach-Object { '---' }) -join '|') + '|---|')
+    foreach ($part in $parts) {
+        $first = $true
+        foreach ($leg in $part.legs) {
+            $cellTexts = foreach ($w in $checkpoints) { $label = [string]$leg.cells[$w]; if (@($leg.required) -ccontains $w) { "**$label**" } else { $label } }
+            $legText = if (-not $leg.completed) { '没跑' } elseif ($leg.verdict -ceq 'pass') { '全过' } elseif ($leg.verdict -ceq 'known-gap') { '已知缺口' } elseif ($leg.verdict -ceq 'fail') { '不过' } else { [string]$leg.verdict }
+            $md.Add("| $(if ($first) { "$($part.id) $($part.title)" }) | $($leg.id) | $($cellTexts -join ' | ') | $legText |")
+            $first = $false
+        }
+    }
+    $md.Add('')
+    $md.Add('加粗的格子是规格要求这条腿必须判的（apply 腿 W1–W6，restore 腿 W7、W6）；其余是顺带判的。')
+    $md.Add('「不适用」= 这条腿不判这一项（W7 只在还原腿判；不导 E3D 真值的用例不判 W4）。「已知缺口」不算过也不算不过。「没跑」的原因见下面逐条。')
+    if ($titlesInOrder.Count) {
+        $md.Add('')
+        $md.Add('看点：' + (@($titlesInOrder.Keys | ForEach-Object { "$_ = $($titlesInOrder[$_])" }) -join '；'))
+    }
+    $md.Add('')
+    $md.Add('## 逐条')
+    foreach ($part in $parts) {
+        $md.Add('')
+        $md.Add("### $($part.id) $($part.title)")
+        $md.Add('')
+        $md.Add("- 套件用例：$($part.suite_case)；还原的比法：$($part.restore)$(if ($part.mode -ceq 'manual') { '；路径：手动（后端不自动跟库；每条腿先在行上点「更新」，后端追上、行上出「重载」之后再点「取最新」）' } elseif ($part.mode -cne 'auto') { "；路径：$($part.mode)" })")
+        $state = [string]$statusText[[string]$part.status]
+        if ($part.status -ceq 'ran') { $state += "；$(if ($caseVerdictText.ContainsKey([string]$part.verdict)) { $caseVerdictText[[string]$part.verdict] } else { [string]$part.verdict })" }
+        $md.Add("- 状态：$state$(if ($null -ne $part.seconds) { "（runner 用时 $($part.seconds) 秒，退出 $($part.runner_exit)）" })")
+        if ($part.reason) { $md.Add("- 原因：$($part.reason)") }
+        if ($part.reset) { $md.Add("- 这条之前回了一次起点（$($part.reset.why)）：$(if ($part.reset.ok) { '成' } else { '没成' })，退出 $($part.reset.exit)，用时 $($part.reset.seconds) 秒$(if ($part.reset.tries -gt 1) { "，试了 $($part.reset.tries) 次" })$(if ($part.reset.follow -ceq 'manual') { '；后端按不自动跟库起' })$(if ($part.reset.levels) { "；$($part.reset.levels)" })") }
+        foreach ($leg in $part.legs) {
+            if ($leg.reason) { $md.Add("- $($leg.id) 腿没跑：$($leg.reason)") }
+            foreach ($p in @($leg.problems)) { $md.Add("- $($leg.id) 腿不过：$p") }
+            $failures = @($leg.backend_failures | Where-Object { $_ })
+            if ($failures.Count) { $md.Add("- $($leg.id) 腿里隔离后端回的失败响应（只记不判）：$(@($failures | ForEach-Object { Format-BackendFailure $_ }) -join '；')") }
+            if ($leg.manual) { $md.Add("- $($leg.id) 腿的手动路径（过没过由 W2 判，这里列经过）：$(Format-ManualLeg $leg.manual)") }
+            if ($leg.camera) {
+                # 相机只记不判：动了就把挪了多少、离看向的点前后多远写出来；没读到也写明，不静静地少一行
+                $mm = { param($v) if ($null -eq $v) { '（没读到）' } else { '{0} mm' -f [math]::Round([double]$v) } }
+                $cam = $leg.camera
+                $unsettled = if (@($cam.beforeClick, $cam.afterClick | Where-Object { $_ -and $_.PSObject.Properties['atRest'] -and $_.atRest -eq $false }).Count) { '（读的时候相机还没停住，幅度只作参考）' } else { '' }
+                $cameraText = if ($null -eq $cam.moved) { '位姿没读到，不知道点取最新前后动没动' }
+                elseif (-not $cam.moved) { "点取最新前后没动$unsettled" }
+                else {
+                    $far = if ($cam.PSObject.Properties['viewDistanceMm'] -and $cam.viewDistanceMm) { "，离看向的点 $(& $mm $cam.viewDistanceMm.before) → $(& $mm $cam.viewDistanceMm.after)" } else { '' }
+                    "点取最新前后动了：位置挪了 $(& $mm $cam.positionByMm)，看向的点挪了 $(& $mm $cam.targetByMm)$far$unsettled"
                 }
-                $ses = if (@($s.sesno_moved).Count) { "会话号 $(@($s.sesno_moved) -join '、')" } else { '会话号没动' }
-                "$what $($s.seconds) 秒（$how；$ses）"
+                $md.Add("- $($leg.id) 腿的相机（只记不判）：$cameraText")
             }
-            $md.Add("- $($leg.id) 腿经入口开的 E3D 会话（只记不判）：$(@($texts) -join '；')")
+            $sessions = @($leg.e3d_sessions | Where-Object { $_ })
+            if ($sessions.Count) {
+                $texts = foreach ($s in $sessions) {
+                    $what = if ($sessionKinds.ContainsKey([string]$s.kind)) { $sessionKinds[[string]$s.kind] } else { [string]$s.kind }
+                    $how = switch ([string]$s.ended) {
+                        'self' { "E3D 自己退出$(if ([string]$s.e3d_exit -cne '0') { "，退出码 $($s.e3d_exit)" })" }
+                        'ended-by-driver' { '宏走完了，没等到 E3D 自己退出，驱动把会话收掉了' }
+                        default { '怎么退的没记到' }
+                    }
+                    $ses = if (@($s.sesno_moved).Count) { "会话号 $(@($s.sesno_moved) -join '、')" } else { '会话号没动' }
+                    "$what $($s.seconds) 秒（$how；$ses）"
+                }
+                $md.Add("- $($leg.id) 腿经入口开的 E3D 会话（只记不判）：$(@($texts) -join '；')")
+            }
         }
+        foreach ($g in @($part.gaps)) { $md.Add("- 已知缺口 $($g.gap)：命中 $($g.count) 处，头一处 $($g.first)") }
+        foreach ($n in @($part.not_checked_by_x)) { $md.Add("- 表里写了、X 这一项还不会按表核对的：$n") }
+        foreach ($n in @($part.table_notes)) { $md.Add("- 用例表的备注：$n") }
+        if ($part.report) { $md.Add("- 页面那一侧的记录：$($part.dir)（report.md / report.json，逐条腿的记录和截图在 $($part.id)\ 下）") }
+        elseif ($part.config) { $md.Add("- 运行配置：$($part.config)") }
+        $evidence = @($part.legs | Where-Object { $_.evidence } | ForEach-Object { "$($_.id) $($_.evidence)" })
+        if ($evidence.Count) { $md.Add("- 入口留的 E3D 证据：$($evidence -join '；')") }
     }
-    foreach ($g in @($part.gaps)) { $md.Add("- 已知缺口 $($g.gap)：命中 $($g.count) 处，头一处 $($g.first)") }
-    foreach ($n in @($part.not_checked_by_x)) { $md.Add("- 表里写了、X 这一项还不会按表核对的：$n") }
-    foreach ($n in @($part.table_notes)) { $md.Add("- 用例表的备注：$n") }
-    if ($part.report) { $md.Add("- 页面那一侧的记录：$($part.dir)（report.md / report.json，逐条腿的记录和截图在 $($part.id)\ 下）") }
-    elseif ($part.config) { $md.Add("- 运行配置：$($part.config)") }
-    $evidence = @($part.legs | Where-Object { $_.evidence } | ForEach-Object { "$($_.id) $($_.evidence)" })
-    if ($evidence.Count) { $md.Add("- 入口留的 E3D 证据：$($evidence -join '；')") }
+    if ($endState) {
+        $md.Add('')
+        $md.Add('## 跑完之后副本的现状')
+        $md.Add('')
+        $md.Add("- $($endState.text)（$(if ($null -ne $endState.exit) { "Reset-StartPackage.ps1 -CheckOnly 退出 $($endState.exit)；" })输出在 $($endState.log)）")
+    }
+    $reportMd = Join-Path $OutDir 'report.md'
+    # 两份报告都拼好了再一起写：拼到一半出错的话，不留下一份「结论写着没事」的 report.json
+    [IO.File]::WriteAllText($reportJson, (($report | ConvertTo-Json -Depth 14) + "`n"), $utf8)
+    [IO.File]::WriteAllText($reportMd, (($md -join "`n") + "`n"), $utf8)
 }
-if ($endState) {
-    $md.Add('')
-    $md.Add('## 跑完之后副本的现状')
-    $md.Add('')
-    $md.Add("- $($endState.text)（Reset-StartPackage.ps1 -CheckOnly 退出 $($endState.exit)；输出在 $($endState.log)）")
+catch {
+    # 汇总的这一段自己出了错：留一份最简的报告（每条用例的状态和原因；逐条的记录还在各自的 part- 目录里），退出 9
+    $crash = Add-Crash '定结论、写报告' $_
+    $problem = "$($crash.message)$(if ($crash.at) { "（$($crash.at)）" })"
+    Write-Host "汇总的时候编排脚本自己出错：$problem"
+    # 最简的报告自己也可能拼不成、写不成（比如运行目录没了）：两份各写各的，成不成都按 9 退出
+    try {
+        $short = [Collections.Generic.List[string]]::new()
+        $short.Add('# 增量网页验收：一趟的汇总（没写全）')
+        $short.Add('')
+        $short.Add("- 汇总的时候编排脚本自己出错，这份报告只有每条用例的状态（退出码 9）：$problem")
+        $short.Add("- 运行目录：$OutDir（逐条用例的记录在各自的 part- 目录里）")
+        foreach ($one in $crashes) { $short.Add("- 编排脚本自己出的错：$($one.where)：$($one.message)$(if ($one.at) { "（$($one.at)）" })") }
+        $short.Add('')
+        $short.Add('## 每条用例的状态')
+        $short.Add('')
+        foreach ($part in $parts) { $short.Add("- $($part.id)：$([string]$part.status)$(if ($part.verdict) { "；页面那一侧给这条用例的结论 $($part.verdict)" })$(if ($part.reason) { "；$($part.reason)" })") }
+        [IO.File]::WriteAllText((Join-Path $OutDir 'report.md'), (($short -join "`n") + "`n"), $utf8)
+    }
+    catch { Write-Host "  最简的 report.md 也没写成：$($_.Exception.Message)" }
+    try {
+        $brief = [ordered]@{
+            schema       = 'increment-web-suite-report/1'
+            what         = '增量测试「PML 触发 + 网页验收」：编排脚本一趟的汇总（汇总时出错，只有每条用例的状态）'
+            started      = $startedAt.ToString('yyyy-MM-dd HH:mm:ss')
+            finished     = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+            verdict      = 'crashed'
+            verdict_text = "汇总的时候编排脚本自己出错：$problem"
+            exit         = 9
+            out_dir      = $OutDir
+            parts        = @($parts | ForEach-Object { [ordered]@{ id = $_.id; status = $_.status; verdict = $_.verdict; reason = $_.reason; dir = $_.dir; report = $_.report } })
+            crashes      = $crashes.ToArray()
+        }
+        [IO.File]::WriteAllText((Join-Path $OutDir 'report.json'), (($brief | ConvertTo-Json -Depth 6) + "`n"), $utf8)
+    }
+    catch { Write-Host "  最简的 report.json 也没写成：$($_.Exception.Message)" }
+    if ($lock) { $lock.Dispose() }
+    exit 9
 }
-$reportMd = Join-Path $OutDir 'report.md'
-[IO.File]::WriteAllText($reportMd, (($md -join "`n") + "`n"), $utf8)
 
 # ── 收尾：屏幕上留一张表 ──
 Write-Host ''
