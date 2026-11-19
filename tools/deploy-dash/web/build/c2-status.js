@@ -1097,7 +1097,8 @@ function compactServiceBuildTag(rawBuild, mainVer) {
     }
     if (!b || b.toLowerCase() === lowM) return '';
   }
-  const gitEpoch = b.match(/^(g[0-9a-f]{7,40})(?:\.\d{9,12})?(?:[.-](dirty))?$/i);
+  const gitEpoch = b.match(/^(g[0-9a-f]{7,40})(?:\.\d{9,12})?(?:[.-](dirty))?$/i)
+    || b.match(/^release\.\d{14}\.(g[0-9a-f]{7,40})(?:[.-](dirty))?$/i);
   if (gitEpoch) return gitEpoch[1].slice(0, 8) + (gitEpoch[2] ? '·dirty' : '');
   const hexEpoch = b.match(/^([0-9a-f]{7,40})\.\d{9,12}(?:[.-](dirty))?$/i);
   if (hexEpoch) return hexEpoch[1].slice(0, 8) + (hexEpoch[2] ? '·dirty' : '');

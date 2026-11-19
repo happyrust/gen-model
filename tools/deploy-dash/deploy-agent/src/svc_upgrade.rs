@@ -1451,13 +1451,13 @@ fn scan_binary_window(svc: &str, win: &[u8], info: &mut ArtifactVersionInfo) {
             if info.build_id.is_empty()
                 && let Some(pos) = find_bytes(win, b"e3d_model_build_id")
             {
-                let start = pos.saturating_sub(96);
+                let start = pos.saturating_sub(128);
                 if let Some(bid) = extract_backend_build_id(&win[start..pos]) {
                     info.build_id = bid.clone();
-                    if let Some((ver, rest)) = bid.split_once('+') {
+                    if let Some((ver, meta)) = bid.split_once('+') {
                         info.version = ver.to_string();
-                        if let Some(g) = rest.strip_prefix('g') {
-                            info.commit = g.split('.').next().unwrap_or("").to_string();
+                        if let Some(commit) = build_meta_commit(meta) {
+                            info.commit = commit.to_string();
                         }
                     }
                 }
@@ -1568,22 +1568,36 @@ fn scan_binary_window(svc: &str, win: &[u8], info: &mut ArtifactVersionInfo) {
     }
 }
 
+/// `slice` 以后端构建号收尾（后面紧跟 `e3d_model_build_id`，中间可能隔一个 NUL）：`<版本>+<构建元数据>`。
+/// 元数据 build.rs 缺省是 `g<提交>.<Unix 秒>[.dirty]`；0.1.49 以前发版脚本打的是 `release.<UTC 时间>.g<提交>[.dirty]`，
+/// 补丁脚本打的是 `patch.<UTC 时间>`，这些程序还在用，所以不挑形状。
 fn extract_backend_build_id(slice: &[u8]) -> Option<String> {
-    let plus = find_bytes(slice, b"+g")?;
-    let mut start = plus;
-    while start > 0 && (slice[start - 1].is_ascii_digit() || slice[start - 1] == b'.') {
-        start -= 1;
-    }
-    let ver = std::str::from_utf8(&slice[start..plus]).ok()?.trim_start_matches('.');
-    if ver.split('.').count() < 2 || ver.is_empty() {
+    let slice = slice.strip_suffix(b"\0").unwrap_or(slice);
+    let meta_len = slice.iter().rev().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')).count();
+    let plus = slice.len().checked_sub(meta_len + 1)?;
+    if meta_len == 0 || slice[plus] != b'+' {
         return None;
     }
-    let mut end = plus + 2;
-    while end < slice.len() && (slice[end].is_ascii_alphanumeric() || slice[end] == b'.') {
-        end += 1;
+    let meta = std::str::from_utf8(&slice[plus + 1..]).ok()?;
+    if meta.split('.').any(str::is_empty) {
+        return None;
     }
-    let rest = std::str::from_utf8(&slice[plus..end]).ok()?;
-    Some(format!("{ver}{rest}"))
+    let ver_len = slice[..plus].iter().rev().take_while(|b| b.is_ascii_digit() || **b == b'.').count();
+    let parts: Vec<&str> = std::str::from_utf8(&slice[plus - ver_len..plus]).ok()?.split('.').collect();
+    // 前一个常量以数字或点收尾时会粘在版本前面，只取最后三段
+    let ver = parts.get(parts.len().checked_sub(3)?..)?;
+    if ver.iter().any(|p| p.is_empty()) {
+        return None;
+    }
+    Some(format!("{}+{meta}", ver.join(".")))
+}
+
+/// 构建元数据里 `g` 打头、后面 7～40 位小写十六进制的那一段就是提交号，不管排在第几段。
+fn build_meta_commit(meta: &str) -> Option<&str> {
+    meta.split('.').find_map(|id| {
+        let hex = id.strip_prefix('g')?;
+        ((7..=40).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then_some(hex)
+    })
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -2509,6 +2523,48 @@ function Stop-Stack($m, $c) { $ex = New-Object System.Exception -ArgumentList $m
         assert_eq!(info.commit, "40555b1", "标记跨在两个 64 KB 块之间也要认出");
         assert_eq!(info.build_id, "rs-server 40555b1");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scans_backend_build_id_in_every_shape_the_scripts_wrote() {
+        // 前两条的字节照抄 AMS 那两份 0.1.49 后端（e61bc35e、6dda1df9）
+        let cases: [(&[u8], &str, &str, &str); 5] = [
+            (
+                b"dbnum_consistencymodel_scope_regen0.1.49+g8df956e00cee.1795086598.dirtye3d_model_build_id0.1.0@gee984ad3ccf2",
+                "0.1.49",
+                "0.1.49+g8df956e00cee.1795086598.dirty",
+                "8df956e00cee",
+            ),
+            (
+                b"dbnum_consistencymodel_scope_regen0.1.49+release.20261119105018.g8df956e00cee.dirtye3d_model_build_id0.1.0@gee984ad3ccf2",
+                "0.1.49",
+                "0.1.49+release.20261119105018.g8df956e00cee.dirty",
+                "8df956e00cee",
+            ),
+            (b"model_scope_regen0.1.48+patch.20261118093000e3d_model_build_id", "0.1.48", "0.1.48+patch.20261118093000", ""),
+            (b"(built 2026-11-13 12:00:00 +08:00)\x000.1.45+g2222222.200\x00e3d_model_build_id", "0.1.45", "0.1.45+g2222222.200", "2222222"),
+            (b"model_scope_regen2.0.1.44+g1111111.100e3d_model_build_id", "0.1.44", "0.1.44+g1111111.100", "1111111"),
+        ];
+        for (win, version, build_id, commit) in cases {
+            let mut info = ArtifactVersionInfo::default();
+            scan_binary_window("backend", win, &mut info);
+            let what = String::from_utf8_lossy(win);
+            assert_eq!(info.version, version, "{what}");
+            assert_eq!(info.build_id, build_id, "{what}");
+            assert_eq!(info.commit, commit, "{what}");
+        }
+
+        let rejected: [&[u8]; 4] = [
+            b"model_scope_regen0.1.49e3d_model_build_id",
+            b"model_scope_regen1.49+g8df956e00cee.1795086598e3d_model_build_id",
+            b"model_scope_regen0.1.49+g8df956e00cee..dirtye3d_model_build_id",
+            b"model_scope_regen0.1.49+e3d_model_build_id",
+        ];
+        for win in rejected {
+            let mut info = ArtifactVersionInfo::default();
+            scan_binary_window("backend", win, &mut info);
+            assert_eq!((info.version.as_str(), info.build_id.as_str()), ("", ""), "{}", String::from_utf8_lossy(win));
+        }
     }
 
     #[test]
