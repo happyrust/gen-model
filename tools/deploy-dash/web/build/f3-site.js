@@ -182,7 +182,8 @@ function fillSiteFormFromDefaults(d) {
 }
 
 // 新建站点的缺省值里还带着那台服务器现在能不能新建（不是发布包装出来的、磁盘不够、站点登记表读不懂时不能）。
-// 不能：把它的话摆出来（它自己没说「不能新建站点」的补上这半句），主按钮不可用。能：说一句要占多少磁盘。
+// 不能：把它的话摆出来（它自己没说「不能新建站点」的补上这半句），主按钮不可用。能：说一句新建前要空出多少磁盘
+// （disk_needed_bytes 是要拷的那份程序加余量，不是程序的大小，所以不说「程序约占」）。
 // d 为空是没读到（why 是原因），表单照样能填能提交。
 function renderSiteDefaults(d, why) {
   const msg = byId('site-msg');
@@ -200,7 +201,7 @@ function renderSiteDefaults(d, why) {
   }
   const bits = [];
   if (d.disk_needed_bytes > 0) {
-    bits.push('新站点的程序约占 ' + fmtFileSize(d.disk_needed_bytes) + (d.disk_free_bytes > 0 ? '，磁盘还剩 ' + fmtFileSize(d.disk_free_bytes) : ''));
+    bits.push('新站点要拷一份程序，连余量要空出 ' + fmtFileSize(d.disk_needed_bytes) + (d.disk_free_bytes > 0 ? '，磁盘还剩 ' + fmtFileSize(d.disk_free_bytes) : ''));
   }
   if (!d.ports) bits.push('没找到一组空闲端口，四个端口请自己填');
   msg.className = 'form-msg field-msg';
@@ -436,7 +437,10 @@ async function loadSiteProjects() {
     readMdbs = !(e && e.status >= 400 && e.status < 500);
   }
   if (readMdbs) loadSiteMdbs();
-  else clearSiteMdbs();
+  else {
+    clearSiteMdbs();
+    syncSiteMdbPick();
+  }
 }
 
 function syncSiteProjectPick() {
@@ -462,7 +466,8 @@ async function loadSiteMdbs() {
   const root = byId('site-e3d-root').value.trim();
   const folder = siteProjectFolder();
   const { base, tok, raw } = getSiteTarget();
-  if (!root || !folder || (raw && !base && raw !== 'local' && raw !== 'current')) return;
+  // 读不了清单的时候（没填全、目标地址不对、下面老代理的 404）这一行没有别的话要说：名称里带斜杠的照样当场说
+  if (!root || !folder || (raw && !base && raw !== 'local' && raw !== 'current')) return syncSiteMdbPick();
   const ep = switchEpoch;
   setSiteFieldMsg('site-mdb-msg', '', `正在读 ${folder} 的 MDB …`);
   try {
@@ -475,17 +480,34 @@ async function loadSiteMdbs() {
     else setSiteFieldMsg('site-mdb-msg', 'warn', `${folder} 的系统库里没有 MDB`);
   } catch (e) {
     if (seq !== siteMdbSeq || ep !== switchEpoch) return;
-    if (e && e.status === 404) setSiteFieldMsg('site-mdb-msg', '', '');
-    else setSiteFieldMsg('site-mdb-msg', 'err', '✕ 读 MDB 失败: ' + e.message);
+    if (e && e.status === 404) {
+      setSiteFieldMsg('site-mdb-msg', '', '');
+      syncSiteMdbPick();
+    } else setSiteFieldMsg('site-mdb-msg', 'err', '✕ 读 MDB 失败: ' + e.message);
   }
 }
 
-// MDB 名字不分大小写（后端也这么认），前导 / 可写可不写。
+// MDB 名字不分大小写（后端也这么认）。
+// 名称里带斜杠的提交时不收（validateProjectAndPorts，代理那边也不收），所以填完当场就说，不等到提交；
+// 只多写了前导 / 的（E3D 里习惯写成 /ALL），去掉以后到清单里对，把该写成什么也说出来。
+// 带斜杠时下拉框不跟着选中，留在「选 MDB」那一项上：从里面点一下名字就改对了（已经选中的那一项再点一次不触发 change）。
+// 清单没读到（没填全、老代理、读失败）时核对不了：这一行只管斜杠这一件事，别的话不动。
 function syncSiteMdbPick() {
-  if (!siteMdbs.length) return;
-  const cur = byId('site-mdb').value.trim().replace(/^\/+/, '');
+  const said = '✕ MDB 名称不能包含斜杠';
+  const raw = byId('site-mdb').value.trim();
+  const slash = /[\\/]/.test(raw);
+  const cur = raw.replace(/^\/+/, '');
   const hit = siteMdbs.find(m => m.toUpperCase() === cur.toUpperCase()) || '';
-  byId('site-mdb-pick').value = hit;
+  if (siteMdbs.length) byId('site-mdb-pick').value = slash ? '' : hit;
+  if (slash) {
+    const want = hit || (siteMdbs.length || /[\\/]/.test(cur) ? '' : cur);
+    setSiteFieldMsg('site-mdb-msg', 'err', said + (want ? '，请写成 ' + want : siteMdbs.length ? '，请从右边下拉选' : ''));
+    return;
+  }
+  if (!siteMdbs.length) {
+    if (byId('site-mdb-msg').textContent.startsWith(said)) setSiteFieldMsg('site-mdb-msg', '', '');
+    return;
+  }
   const folder = siteProjectFolder();
   if (hit || !cur) setSiteFieldMsg('site-mdb-msg', 'ok', `✓ ${folder} 里有 ${siteMdbs.length} 个 MDB，可在右边下拉选`);
   else setSiteFieldMsg('site-mdb-msg', 'warn', `${folder} 的系统库里没有叫 ${cur} 的 MDB，请从右边下拉选`);
@@ -670,7 +692,7 @@ function siteCreateSummary(checked, svcs) {
   const lines = [];
   if (c.dir) lines.push('文件夹：sites\\' + c.dir);
   if (c.disk_needed_bytes > 0) {
-    lines.push('程序从现有安装里拷一份，约占 ' + fmtFileSize(c.disk_needed_bytes) + (c.disk_free_bytes > 0 ? '，磁盘还剩 ' + fmtFileSize(c.disk_free_bytes) : ''));
+    lines.push('程序从现有安装里拷一份，连余量要空出 ' + fmtFileSize(c.disk_needed_bytes) + (c.disk_free_bytes > 0 ? '，磁盘还剩 ' + fmtFileSize(c.disk_free_bytes) : ''));
   }
   lines.push(`端口：数据库 ${svcs.database} · 后端 ${svcs.backend} · rs-server ${svcs.rs_server} · 前端 ${svcs.frontend}`);
   lines.push('访问范围：' + (svcs.loopback_only ? '只有本机' : '全部网卡（别的机器要访问，还得在防火墙里放行端口，建好后会列出来）'));

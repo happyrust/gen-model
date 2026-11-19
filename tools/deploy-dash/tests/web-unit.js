@@ -2012,7 +2012,17 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
       'AvevaMarineSample 的系统库里没有叫 all 的 MDB，请从右边下拉选|AvevaMarineSample 的系统库里没有叫 ALL 的 MDB，请从右边下拉选');
     sc.pickSiteMdb('HULL');
     eq('e3d 下拉 选 MDB：填进输入框、提示变好', el('site-mdb').value + '|' + el('site-mdb-msg').className, 'HULL|field-msg ok');
-    eq('e3d 下拉 清单里有（不分大小写；和上面的提示一样不计前导斜杠）：不算问题', [sc.siteMdbProblem('HULL'), sc.siteMdbProblem('hull'), sc.siteMdbProblem(' /Hull ')].join('|'), '||');
+    eq('e3d 下拉 清单里有（不分大小写；到清单里对的时候不计前导斜杠）：不算问题', [sc.siteMdbProblem('HULL'), sc.siteMdbProblem('hull'), sc.siteMdbProblem(' /Hull ')].join('|'), '||');
+    // 名称里带斜杠的提交时不收（validateProjectAndPorts）：填完当场就说，不显示 ✓
+    const mdbSay = v => { el('site-mdb').value = v; sc.syncSiteMdbPick(); return msg('site-mdb-msg') + '|' + el('site-mdb-pick').value; };
+    eq('e3d 下拉 MDB 多写了前导斜杠、去掉以后清单里有：当场报错、说出该写成什么；下拉框不跟着选中，留着给人点', mdbSay(' /hull '),
+      'field-msg err|✕ MDB 名称不能包含斜杠，请写成 HULL|');
+    sc.pickSiteMdb('HULL');
+    eq('e3d 下拉 MDB 带斜杠时从下拉里点名字：填进输入框、提示变好', [el('site-mdb').value, msg('site-mdb-msg'), el('site-mdb-pick').value].join('|'),
+      'HULL|field-msg ok|✓ AvevaMarineSample 里有 1 个 MDB，可在右边下拉选|HULL');
+    eq('e3d 下拉 MDB 带斜杠、去掉以后清单里也没有：当场报错，请从下拉选', mdbSay('/all'), 'field-msg err|✕ MDB 名称不能包含斜杠，请从右边下拉选|');
+    eq('e3d 下拉 MDB 中间带反斜杠：一样报错', mdbSay('HU\\LL'), 'field-msg err|✕ MDB 名称不能包含斜杠，请从右边下拉选|');
+    eq('e3d 下拉 MDB 把斜杠去掉：提示变好', mdbSay('HULL'), 'field-msg ok|✓ AvevaMarineSample 里有 1 个 MDB，可在右边下拉选|HULL');
 
     let release = null;
     reply = () => new Promise(r => { release = () => r({ schema: 1, project: 'YCYK-E3D', mdbs: ['OLD'] }); });
@@ -2035,6 +2045,13 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     eq('e3d 下拉 老代理（404）：下拉框不出、不报错', [hidden('site-name-pick-wrap'), hidden('site-mdb-pick-wrap'), el('site-probe-msg').textContent, el('site-mdb-msg').textContent].join('|'),
       'true|true|✓ 目标服务器目录存在且可读|');
     eq('e3d 下拉 老代理（404）：没有清单，核对不了，提交时不算问题', sc.siteMdbProblem('ALL'), '');
+    // 没有清单时 MDB 那一行只管斜杠这一件事：带斜杠当场说，改掉了把这句话收走
+    eq('e3d 下拉 没有清单 MDB 多写了前导斜杠：当场报错、说出该写成什么', mdbSay('/ALL'), 'field-msg err|✕ MDB 名称不能包含斜杠，请写成 ALL|');
+    eq('e3d 下拉 没有清单 MDB 中间带斜杠：只说不能带', mdbSay('A/B'), 'field-msg err|✕ MDB 名称不能包含斜杠|');
+    sc.onSiteProjectEdited();
+    await tick();
+    eq('e3d 下拉 没有清单 改了工程、还是读不到清单（404）：斜杠那句话还在', msg('site-mdb-msg'), 'field-msg err|✕ MDB 名称不能包含斜杠');
+    eq('e3d 下拉 没有清单 把斜杠去掉：那句话收走', mdbSay('ALL'), 'field-msg||');
 
     reply = p => (p.startsWith('/v1/e3d/projects') ? { schema: 1, root: 'D:\\E3D', projects: [] } : fail(400, 'YCYK 里没找到 E3D 系统库（xxx000\\xxxsys）'));
     el('site-dir').value = '';
@@ -2044,10 +2061,17 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     await tick();
     eq('e3d 下拉 根目录下没工程：提示填上一级', el('site-probe-msg').className + '|' + el('site-probe-msg').textContent.startsWith('这个目录下没找到 E3D 工程'), 'field-msg warn|true');
     eq('e3d 下拉 根目录下没工程：不再读 MDB、MDB 那行不重复报错', [calls.length, hidden('site-mdb-pick-wrap'), msg('site-mdb-msg')].join('|'), '1|true|field-msg|');
+    el('site-mdb').value = '/ALL';
+    await sc.loadSiteProjects();
+    await tick();
+    eq('e3d 下拉 根目录下没工程、MDB 带斜杠：MDB 那行只说斜杠', msg('site-mdb-msg'), 'field-msg err|✕ MDB 名称不能包含斜杠，请写成 ALL');
+    el('site-mdb').value = 'ALL';
     sc.onSiteProjectEdited();
     await tick();
     eq('e3d 下拉 读 MDB 出错：照实报', msg('site-mdb-msg'), 'field-msg err|✕ 读 MDB 失败: YCYK 里没找到 E3D 系统库（xxx000\\xxxsys）');
     eq('e3d 下拉 读 MDB 出错：核对不了，提交时不算问题', sc.siteMdbProblem('ALL'), '');
+    sc.syncSiteMdbPick();
+    eq('e3d 下拉 读 MDB 出错后改了 MDB（不带斜杠）：报错那句话不动', msg('site-mdb-msg'), 'field-msg err|✕ 读 MDB 失败: YCYK 里没找到 E3D 系统库（xxx000\\xxxsys）');
 
     calls.length = 0;
     reply = p => (p.startsWith('/v1/e3d/projects') ? fail(400, '读不了这个目录：系统找不到指定的路径。 (os error 3)') : { schema: 1, project: 'YCYK', mdbs: ['ALL'] });
@@ -2066,6 +2090,10 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     el('site-e3d-root').value = '';
     await sc.loadSiteProjects();
     eq('e3d 下拉 根目录空着：不问、不出', calls.length + '|' + hidden('site-name-pick-wrap') + '|' + hidden('site-mdb-pick-wrap') + '|' + el('site-mdb-msg').textContent, '0|true|true|');
+    el('site-mdb').value = '/ALL';
+    await sc.loadSiteProjects();
+    eq('e3d 下拉 根目录空着、MDB 带斜杠：不问，MDB 那行说斜杠', calls.length + '|' + msg('site-mdb-msg'), '0|field-msg err|✕ MDB 名称不能包含斜杠，请写成 ALL');
+    el('site-mdb').value = 'ALL';
     el('site-e3d-root').value = 'D:\\E3D';
     el('site-target-host').value = '不是地址';
     await sc.loadSiteProjects();
@@ -2448,7 +2476,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
       ['site-e3d-root', 'site-name', 'site-dir', 'site-code', 'site-db-host', 'site-db-user', 'site-db-pass'].map(id => el(id).value).join('|'), '||||||');
     eq('新建站点 打开：写明站点名就是工程名、在哪台服务器上建', el('site-name-msg').textContent + '|' + el('site-modal-desc').textContent.startsWith('在 10.0.0.5:8600 上再建一个站点：'),
       '站点就用这个名字，建好以后不能改。|true');
-    eq('新建站点 打开：说一句要占多少磁盘', formMsg(), 'form-msg field-msg|新站点的程序约占 851.0 MB，磁盘还剩 120.0 GB。');
+    eq('新建站点 打开：说一句新建前要空出多少磁盘（含余量，不叫「程序约占」）', formMsg(), 'form-msg field-msg|新站点要拷一份程序，连余量要空出 851.0 MB，磁盘还剩 120.0 GB。');
     eq('新建站点 打开：数据库三项的占位提示写明留空用发布包里的默认', ['site-db-host', 'site-db-user', 'site-db-pass'].map(id => el(id).placeholder).join('|'),
       '留空用发布包里的默认|留空用发布包里的默认|留空用发布包里的默认');
 
@@ -2477,7 +2505,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     await sc.createAndStartSite();
     eq('新建站点 核对过了先问一次，不同意就不提交', [bodies.length, bodies[0].check_only, did.join(' '), stage()].join('|'), '1|true|问确认|表单');
     eq('新建站点 确认框：写着哪台服务器、站点名、文件夹、磁盘、端口和访问范围', [asked.title, asked.okLabel, !!asked.danger, asked.body].join('\n'),
-      ['在 10.0.0.5:8600 上新建站点「PLANT-B」？', '新建并启动', 'false', '文件夹：sites\\PLANT-B', '程序从现有安装里拷一份，约占 851.0 MB，磁盘还剩 120.0 GB',
+      ['在 10.0.0.5:8600 上新建站点「PLANT-B」？', '新建并启动', 'false', '文件夹：sites\\PLANT-B', '程序从现有安装里拷一份，连余量要空出 851.0 MB，磁盘还剩 120.0 GB',
         '端口：数据库 8109 · 后端 8122 · rs-server 9198 · 前端 3200', '访问范围：只有本机', '建好后启动它的全套服务。已有的站点不受影响。'].join('\n'));
 
     // 同意：真提交，跟着任务走到结束。只让本机访问的，建好后切到新站点、收起向导
@@ -2596,7 +2624,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     eq('新建站点 再打开时任务还在跑：接着跟它，建好后读新站点自己的配置', reqs.join(' '),
       'GET 本机 /v1/status GET 本机 /v1/info GET 本机 /v1/sites/new-defaults GET 本机 /v1/jobs/12 GET 本机 /v1/config @PLANT-B');
     eq('新建站点 再打开时任务还在跑：一打开就是进度', snaps.join('\n'), '正在新建站点「PLANT-B」：正在拷 web\\index.html|5/10|50%|能取消');
-    eq('新建站点 再打开时任务还在跑：跟进度时表单下面那句「约占多少磁盘」不留着', msgSeen.join('|'), '');
+    eq('新建站点 再打开时任务还在跑：跟进度时表单下面那句「要空出多少磁盘」不留着', msgSeen.join('|'), '');
     eq('新建站点 接着跟的任务建好了：切到新站点，端口用新站点配置里的', [did.filter(d => d.startsWith('切到')).join(' '), stage(), el('site-done-ports').textContent, el('site-done-cmd').value.split('localport=')[1]].join('|'),
       '切到 本机 的站点 PLANT-B|建好了|后端 8222 · rs-server 9298 · 前端 3300|8222,9298,3300');
     sc.closeSiteModal();
