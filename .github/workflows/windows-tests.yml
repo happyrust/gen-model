@@ -588,7 +588,7 @@ jobs:
           # 而这份额度与 cargo 缓存共用（见上面 Restore cargo cache 的注释）。
           retention-days: 7
 
-  # deploy-dash 部署面板与 stack 脚本门禁（不拉私有 vendor 仓，独立于主仓 nightly 构建）：
+  # deploy-dash 部署面板与 stack 脚本门禁（私有 vendor 仓只拉代理读 E3D 系统库要的 e3d-io、e3d-attlib，独立于主仓 nightly 构建）：
   #   1. Node.js 校验 web/build 源码与内嵌 dashboard.html 一致性，以及 web-walk.js 语法；
   #   2. Rust stable 校验 tools/deploy-dash 工作空间（proto / agent / dash / headless-agent）编译与全部单测；
   #      工作目录落在 gen-model 之外（${{ github.workspace }}）并覆写 RUSTFLAGS / CARGO_TARGET_DIR，
@@ -609,6 +609,29 @@ jobs:
       - uses: actions/checkout@v6
         with:
           path: gen-model
+
+      - name: Require GH_PAT for private vendor repos
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:GH_PAT)) {
+            throw 'secret GH_PAT 未设置：e3d-io / e3d-attlib 是私有仓，GITHUB_TOKEN 读不到'
+          }
+
+      # deploy-agent 用 path = "../../../../vendor/e3d-io" 读工程系统库里的 MDB：形状与本地 old/vendor 一致。
+      - name: Check out vendor/e3d-io
+        uses: actions/checkout@v6
+        with:
+          repository: happyrust/e3d-io
+          token: ${{ secrets.GH_PAT }}
+          path: vendor/e3d-io
+      - name: Check out vendor/e3d-attlib
+        uses: actions/checkout@v6
+        with:
+          repository: happyrust/e3d-attlib
+          token: ${{ secrets.GH_PAT }}
+          path: vendor/e3d-attlib
 
       - name: Install Node.js
         uses: actions/setup-node@v4
