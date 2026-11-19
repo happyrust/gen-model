@@ -48,7 +48,7 @@
   </nav>
   <div class="top-right">
     <div class="select-wrap"><select id="target-server-select" onchange="onServerSelectChange(this.value)" aria-label="当前管理的服务器"></select></div>
-    <button onclick="openSiteModal()" aria-label="创建站点" data-tip="创建站点，或连到另一台服务器"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg><span class="top-add-label">创建站点</span></button>
+    <button onclick="openSiteModal()" aria-label="创建站点" data-tip="创建站点：给还没配置过的服务器做首次配置"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg><span class="top-add-label">创建站点</span></button>
     <button class="icon-btn" id="btn-theme" onclick="toggleTheme()" aria-label="切换深浅色" data-tip="切到深色"><svg class="ico" aria-hidden="true"><use id="theme-ico" href="#i-moon"/></svg></button>
     <button class="icon-btn" onclick="openTokenModal()" aria-label="访问令牌" data-tip="访问令牌"><svg class="ico" aria-hidden="true"><use href="#i-key"/></svg></button>
   </div>
@@ -529,6 +529,17 @@
         </div>
         <label class="check" id="site-room-wrap"><input type="checkbox" id="site-room-enabled" checked><span>本站点有房间（没有房间的站点不勾，后端就不建房间模型）</span></label>
         <label class="check"><input type="checkbox" id="site-reset-work" checked><span>重建底层 DbOption.toml（按新站点配置重新生成）</span></label>
+      </div>
+      <div id="site-gate" class="cfg-alert site-gate hidden" role="status">
+        <svg class="ico sm" aria-hidden="true"><use href="#i-alert"/></svg>
+        <div class="site-gate-main">
+          <strong id="site-gate-title"></strong>
+          <span id="site-gate-text"></span>
+          <div class="site-gate-acts">
+            <button type="button" class="btn-sm" id="site-gate-config" onclick="siteGateGoConfig()">去设置</button>
+            <button type="button" class="btn-sm" onclick="siteGateGoImport()">连接 / 导入站点…</button>
+          </div>
+        </div>
       </div>
       <div id="site-msg" class="form-msg" role="status"></div>
     </div>
