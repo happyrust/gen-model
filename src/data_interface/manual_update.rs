@@ -73,6 +73,9 @@ use crate::data_interface::model_impact::{
 };
 use crate::data_interface::model_type_scope;
 use crate::data_interface::model_update_plan::{ModelUpdatePlan, ModelWorkAction, ModelWorkItem};
+use crate::data_interface::node_generate_ingest::{
+    NodeEnqueueLedger, NodeEnqueueOutcome, Reason as IngestReason,
+};
 use crate::data_interface::project_paths::resolve_project_root;
 use crate::data_interface::rigid_motion::{TransformAnchorWire, TransformUnit};
 use crate::data_interface::sesno_range::{COLD_START_DB_TYPES, SesnoRangeResolver};
@@ -253,6 +256,69 @@ pub(crate) async fn requeue_released_model_catch_up(
         .map(|released| model_retry_notice(released, outcomes.get(&released.dbnum)))
         .collect();
     receipt.warnings.extend(notices);
+}
+
+/// 谁发起的这次扫描入队。人工执行（部署面板的执行 / 重新解析）是显式的重试指令；节点来源（Spec 041：节点生成缺数据、
+/// 人确认后带出所属库）不是：
+/// - 不清失败账、不放模型侧的重试，失败账上已停自动重跑的库照旧跳过；
+/// - 回退不改写成整库重建（不自动清库），记下就跳过；
+/// - 逐库的「没排」记进账本，目标库或任何前置库排不了，就在开新的一轮之前整次早退、一行都不排。
+enum EnqueueSource<'a> {
+    Manual,
+    Node(&'a mut NodeEnqueueLedger),
+}
+
+impl EnqueueSource<'_> {
+    fn is_manual(&self) -> bool {
+        matches!(self, Self::Manual)
+    }
+
+    fn refuse(&mut self, dbnum: u32, reason: IngestReason, detail: impl Into<String>) {
+        if let Self::Node(ledger) = self {
+            ledger.refuse(dbnum, reason, detail);
+        }
+    }
+
+    /// 只对目标库算数（已是最新、配置为仅记录并跳过）。
+    fn skip(&mut self, dbnum: u32, reason: IngestReason, detail: impl Into<String>) {
+        if let Self::Node(ledger) = self {
+            ledger.skip(dbnum, reason, detail);
+        }
+    }
+
+    /// 整次排不了，记在目标库名下（工程目录、执行范围、扫描阶段的阻断）。
+    fn refuse_all(&mut self, reason: IngestReason, detail: impl Into<String>) {
+        if let Self::Node(ledger) = self {
+            let target = ledger.target();
+            ledger.refuse(target, reason, detail);
+        }
+    }
+
+    /// 节点来源：失败账上已停自动重跑的库照旧跳过。跳过了返回 `true`。
+    fn skips_parked(&mut self, dbnum: u32, file_latest_sesno: i32) -> bool {
+        let Self::Node(ledger) = self else {
+            return false;
+        };
+        match crate::data_interface::batch_worker::peek_batch_failure(dbnum, file_latest_sesno) {
+            Some(failure) if failure.parked => {
+                ledger.refuse_parked(dbnum, failure);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn enqueues_nothing(
+        &self,
+        to_enqueue: &[crate::data_interface::batch_scheduler::DiscoveredBatch],
+    ) -> bool {
+        match self {
+            Self::Manual => false,
+            Self::Node(ledger) => {
+                ledger.enqueues_nothing(to_enqueue.iter().map(|found| found.dbnum))
+            }
+        }
+    }
 }
 
 /// 冻结点「要不要清库」的三格裁决（ADR-021 §3 + 2026-09-10 重新计算契约 C2）。
@@ -5279,6 +5345,41 @@ impl AiosDBManager {
         selected_dbnums: Option<&[u32]>,
         options: ManualEnqueueOptions,
     ) -> ManualEnqueueReceipt {
+        self.enqueue_from_scan(project, mdb, selected_dbnums, options, EnqueueSource::Manual)
+            .await
+    }
+
+    /// 节点生成缺数据、人确认后带出所属库（Spec 041，`POST /api/v1/node/data-ingest`）。与人工执行同一份扫描与
+    /// 入队，只点名这一个库，前置库按子集规则一起带出；来源不同的几处见 [`EnqueueSource`]。调用方只在只读检查
+    /// 走到 `would_enqueue` 时才来，也不做人工执行之后那几件事（模型补算重排、目录与生成器对账）。
+    pub(crate) async fn enqueue_node_generation_ingest(
+        &self,
+        project: &str,
+        mdb: &str,
+        dbnum: u32,
+    ) -> NodeEnqueueOutcome {
+        let mut ledger = NodeEnqueueLedger::new(dbnum);
+        let receipt = self
+            .enqueue_from_scan(
+                project,
+                Some(mdb),
+                Some(std::slice::from_ref(&dbnum)),
+                ManualEnqueueOptions::default(),
+                EnqueueSource::Node(&mut ledger),
+            )
+            .await;
+        ledger.into_outcome(&receipt)
+    }
+
+    /// 扫描工程目录、逐库裁决、在活动闸里开 epoch 入队。人工执行与节点来源共用，差别只在 `source` 分叉的几处。
+    async fn enqueue_from_scan(
+        &self,
+        project: &str,
+        mdb: Option<&str>,
+        selected_dbnums: Option<&[u32]>,
+        options: ManualEnqueueOptions,
+        mut source: EnqueueSource<'_>,
+    ) -> ManualEnqueueReceipt {
         use crate::data_interface::batch_queue::{BatchIntent, Enqueued};
         use crate::data_interface::batch_scheduler::{
             BatchScheduler, BlockedDbnum, DiscoveredBatch,
@@ -5310,15 +5411,15 @@ impl AiosDBManager {
             return receipt;
         }
         let Some(project_dir) = resolve_project_root(&self.db_option, project) else {
-            receipt
-                .warnings
-                .push(format!("无法解析项目目录: {project}"));
+            let warning = format!("无法解析项目目录: {project}");
+            source.refuse_all(IngestReason::NoCandidateFile, &warning);
+            receipt.warnings.push(warning);
             return receipt;
         };
         if !project_dir.exists() {
-            receipt
-                .warnings
-                .push(format!("项目目录不存在: {}", project_dir.display()));
+            let warning = format!("项目目录不存在: {}", project_dir.display());
+            source.refuse_all(IngestReason::NoCandidateFile, &warning);
+            receipt.warnings.push(warning);
             return receipt;
         }
 
@@ -5327,6 +5428,7 @@ impl AiosDBManager {
         let scope = match self.update_scope(mdb).await {
             Ok(scope) => scope,
             Err(error) => {
+                source.refuse_all(IngestReason::ScopeUnresolved, format!("{error:#}"));
                 receipt
                     .warnings
                     .push(format!("无法确定本期执行范围，未入队任何批次: {error:#}"));
@@ -5347,6 +5449,12 @@ impl AiosDBManager {
                 .iter()
                 .map(|blocker| format!("{} 阶段阻断: {}", blocker.phase.as_str(), blocker.message)),
         );
+        for blocker in &manifest_blockers {
+            source.refuse_all(
+                IngestReason::PrerequisiteBlocked,
+                format!("{} 阶段阻断: {}", blocker.phase.as_str(), blocker.message),
+            );
+        }
         receipt.scanned = by_dbnum.len();
         let block_file_identity_conflicts = crate::options::block_file_identity_conflicts();
 
@@ -5358,11 +5466,13 @@ impl AiosDBManager {
         if let Some(selection) = &selection {
             for &dbnum in selection {
                 if !scope.admits("DESI", dbnum) {
+                    source.refuse(dbnum, IngestReason::OutOfScope, "");
                     receipt.warnings.push(format!(
                         "dbnum={dbnum}: 不在当前 MDB 声明的执行范围内，已拒绝\
                          （ADR-020：勾选是范围内的子集选择，不是第二条范围门）"
                     ));
                 } else if !by_dbnum.contains_key(&dbnum) {
+                    source.refuse(dbnum, IngestReason::NoCandidateFile, "");
                     receipt.warnings.push(format!(
                         "dbnum={dbnum}: 在执行范围内，但本次扫描没有找到它的候选文件，\
                          没有可入队的批次"
@@ -5417,6 +5527,7 @@ impl AiosDBManager {
                 .block_reason()
                 .expect("同号多文件是阻断类异常");
                 if block_file_identity_conflicts {
+                    source.refuse(dbnum, IngestReason::DuplicateFiles, &reason);
                     receipt.blocked.push(BlockedDbnum { dbnum, reason });
                     phase_blockers.push(
                         crate::data_interface::initialization_phase::PhaseBlocker::new(
@@ -5432,6 +5543,7 @@ impl AiosDBManager {
                     receipt.warnings.push(format!(
                         "dbnum={dbnum}: {reason}；当前配置为仅记录并跳过，不阻断其余库初始化"
                     ));
+                    source.skip(dbnum, IngestReason::DuplicateFiles, reason);
                 }
                 continue;
             }
@@ -5457,6 +5569,11 @@ impl AiosDBManager {
                     receipt
                         .warnings
                         .push(format!("dbnum={dbnum}: 读取水位失败，本次跳过: {error:#}"));
+                    source.refuse(
+                        dbnum,
+                        IngestReason::WatermarkUnreadable,
+                        format!("读取水位失败: {error:#}"),
+                    );
                     phase_blockers.push(
                         crate::data_interface::initialization_phase::PhaseBlocker::new(
                             crate::data_interface::initialization_phase::DataPhase::of_db_type(
@@ -5478,6 +5595,11 @@ impl AiosDBManager {
                 receipt
                     .warnings
                     .push(format!("dbnum={dbnum}: 记录扫描观察失败: {error:#}"));
+                source.refuse(
+                    dbnum,
+                    IngestReason::WatermarkUnreadable,
+                    format!("记录扫描观察失败: {error:#}"),
+                );
                 phase_blockers.push(
                     crate::data_interface::initialization_phase::PhaseBlocker::new(
                         crate::data_interface::initialization_phase::DataPhase::of_db_type(
@@ -5516,6 +5638,7 @@ impl AiosDBManager {
                     .is_some_and(FileAnomaly::requires_reinit)
                 {
                     if block_file_identity_conflicts {
+                        source.refuse(dbnum, IngestReason::FileIdentityBlocked, &reason);
                         receipt.blocked.push(BlockedDbnum { dbnum, reason });
                         phase_blockers.push(
                             crate::data_interface::initialization_phase::PhaseBlocker::new(
@@ -5532,7 +5655,19 @@ impl AiosDBManager {
                             "dbnum={dbnum}: {reason}；当前配置为仅记录并跳过，不阻断其余库初始化"
                         ));
                         manifest_lenient_excluded.insert(dbnum);
+                        source.skip(dbnum, IngestReason::FileIdentityBlocked, reason);
                     }
+                    continue;
+                }
+                if !source.is_manual() {
+                    source.refuse(
+                        dbnum,
+                        IngestReason::FileRolledBack,
+                        format!(
+                            "文件最新会话 {} < 库内数据版本 {applied}",
+                            cand.file_latest_sesno
+                        ),
+                    );
                     continue;
                 }
                 receipt.warnings.push(format!(
@@ -5546,6 +5681,7 @@ impl AiosDBManager {
             if intent == BatchIntent::ApplyWindow && cand.file_latest_sesno == applied {
                 if applied == 0 {
                     receipt.up_to_date += 1;
+                    source.skip(dbnum, IngestReason::UpToDateRowsMissing, "文件与库内数据版本都是 0");
                     continue;
                 }
                 match dbnum_has_any_pe_row(dbnum).await {
@@ -5561,9 +5697,16 @@ impl AiosDBManager {
                         // 数据多半正是追平的，此前在这里早退、清不到账，人点了执行它照样不动。清的只是重试资格
                         // （失败账、整库重排的次数、失败根的退避），见 `release_model_retry`；模型补算的重排在
                         // 入队之后由调用方做。没有这种账的库回 `None`，回执照旧。
-                        receipt
-                            .model_retry_released
-                            .extend(release_model_retry(dbnum));
+                        if source.is_manual() {
+                            receipt
+                                .model_retry_released
+                                .extend(release_model_retry(dbnum));
+                        }
+                        source.skip(
+                            dbnum,
+                            IngestReason::UpToDateRowsMissing,
+                            format!("数据版本 {applied}"),
+                        );
                         continue;
                     }
                     Ok(_) => {
@@ -5576,9 +5719,17 @@ impl AiosDBManager {
                         receipt.warnings.push(format!(
                             "dbnum={dbnum}: 读取数据支撑失败，本次未入队: {error:#}"
                         ));
+                        source.refuse(
+                            dbnum,
+                            IngestReason::WatermarkUnreadable,
+                            format!("读取数据支撑失败: {error:#}"),
+                        );
                         continue;
                     }
                 }
+            }
+            if source.skips_parked(dbnum, cand.file_latest_sesno) {
+                continue;
             }
             // 从未解析（applied=0）与增量窗口在这里不分家：worker 执行体里的
             // `needs_initial_load` 会把基线接管过去，两条路径同口径。
@@ -5596,7 +5747,9 @@ impl AiosDBManager {
             // `BatchFailureLedger`），连败到上限被 park 的库立即恢复重试资格——
             // 否则回执说「已入队」，跑完失败后重扫又把它按回 park，人只会看到
             // 「我点了执行它还是不动」。
-            crate::data_interface::batch_worker::reset_batch_failure(dbnum);
+            if source.is_manual() {
+                crate::data_interface::batch_worker::reset_batch_failure(dbnum);
+            }
             to_enqueue.push(DiscoveredBatch {
                 project: cand.project.clone(),
                 dbnum,
@@ -5624,6 +5777,9 @@ impl AiosDBManager {
             manifest_phases.push(
                 crate::data_interface::initialization_phase::DataPhase::of_db_type(&cand.db_type),
             );
+        }
+        if source.enqueues_nothing(&to_enqueue) {
+            return receipt;
         }
         let manifest_totals = by_dbnum
             .iter()
@@ -8000,6 +8156,49 @@ mod tests {
             1,
             "执行体里清库只有一处调用"
         );
+    }
+
+    /// Spec 041 P2：节点来源与人工执行同一份扫描与入队，只在几处分叉。回退记下就跳过，在改写成整库重建之前；
+    /// 模型侧的重试只对人工放、失败账只对人工清；停自动重跑的库在定窗口之前跳过；目标库或任何前置库排不了，
+    /// 在活动闸之前整次早退（一行都不排、不开新的一轮）。
+    #[test]
+    fn a_node_enqueue_shares_the_manual_scan_and_branches_only_where_it_must() {
+        let source = include_str!("manual_update.rs");
+        let body = source
+            .split_once(concat!("async fn enqueue_", "from_scan("))
+            .expect("人工执行与节点来源共用的扫描入队体")
+            .1
+            .split_once("pub(crate) async fn execute_one_dbnum(")
+            .expect("execute_one_dbnum follows")
+            .0;
+        let at = |needle: &str| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("扫描入队体里缺 {needle}"))
+        };
+        let rolled_back = at("IngestReason::FileRolledBack");
+        let rebuild = body
+            .rfind("intent = BatchIntent::Reinitialize;")
+            .expect("人工执行的回退照旧转整库重建");
+        assert!(rolled_back < rebuild, "节点来源的回退在改写成整库重建之前跳过");
+
+        let release = at("release_model_retry(dbnum)");
+        assert!(
+            body[..release].rfind("if source.is_manual()") > body[..release].rfind("has_data_backing("),
+            "「已是最新」里只对人工放模型侧的重试"
+        );
+        let parked = at("source.skips_parked(dbnum, cand.file_latest_sesno)");
+        let window = at("window_times_rfc3339(");
+        let reset = at("reset_batch_failure(dbnum)");
+        assert!(parked < window && window < reset, "停自动重跑的库在定窗口之前跳过");
+        assert!(body[window..reset].contains("if source.is_manual()"), "失败账只对人工清");
+
+        let early = at("source.enqueues_nothing(&to_enqueue)");
+        let gate = at("epoch_activation_guard();");
+        assert!(
+            body.rfind("to_enqueue.push(DiscoveredBatch {").unwrap() < early && early < gate,
+            "全排或不排的早退在收集完之后、活动闸之前"
+        );
+        assert!(body[early..gate].contains("return receipt;"));
     }
 
     /// 2026-09-14 ams7997 冷初始化那 5 分钟（`/health` 一答话就 POST execute，14 条行盖着
