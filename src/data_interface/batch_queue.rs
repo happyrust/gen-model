@@ -328,9 +328,29 @@ pub fn freeze_next_concurrent(
     is_exclusive: impl Fn(&DataBatch) -> bool,
     is_eligible: impl Fn(&DataBatch) -> bool,
 ) -> NextDispatch {
-    if paused {
-        return NextDispatch::Idle;
-    }
+    freeze_next_with_pause_exemptions(
+        queue,
+        paused,
+        in_flight_empty,
+        is_exclusive,
+        is_eligible,
+        |_| false,
+    )
+}
+
+/// [`freeze_next_concurrent`] 加一条暂停时的例外（Spec 041：人确认后节点带出的入库批次）。
+///
+/// `paused` 时只有 `is_pause_exempt` 为真的行可以出队，其余像挂起行一样跳过、不算队首；没暂停时
+/// 谓词不参与。挂起行有例外也不出队——放行挂起行是入队那一侧的事。其余规则与
+/// [`freeze_next_concurrent`] 相同；暂停标志本身与正在跑的那条照旧（ADR-011 §9）。
+pub fn freeze_next_with_pause_exemptions(
+    queue: &mut [DataBatch],
+    paused: bool,
+    in_flight_empty: bool,
+    is_exclusive: impl Fn(&DataBatch) -> bool,
+    is_eligible: impl Fn(&DataBatch) -> bool,
+    is_pause_exempt: impl Fn(&DataBatch) -> bool,
+) -> NextDispatch {
     let running_dbnums: Vec<u32> = queue
         .iter()
         .filter(|b| b.state == BatchState::Running)
@@ -338,6 +358,9 @@ pub fn freeze_next_concurrent(
         .collect();
     for index in 0..queue.len() {
         if queue[index].state != BatchState::Queued {
+            continue;
+        }
+        if paused && !is_pause_exempt(&queue[index]) {
             continue;
         }
         if queue[index].held || !is_eligible(&queue[index]) {
@@ -1067,5 +1090,124 @@ mod tests {
         sweep(&mut queue, 7997, "DESI", 102, 140);
         assert!(!queue[0].held, "放行是单向的");
         assert_eq!(queue[0].end_sesno, 140, "但目标照样被推高");
+    }
+
+    /// 暂停时的例外只给谓词点名的行（Spec 041）：没有例外的行一条不出队，也不挡后面带例外的行。
+    #[test]
+    fn a_paused_queue_releases_only_the_exempt_rows() {
+        let mut queue = vec![queued(7997, 1, 92), queued(8000, 1, 40)];
+        assert_eq!(
+            freeze_next_with_pause_exemptions(&mut queue, true, true, |_| false, |_| true, |_| false),
+            NextDispatch::Idle,
+            "暂停、谁都没有例外：一条不出队"
+        );
+        assert!(queue.iter().all(|b| b.state == BatchState::Queued));
+        assert_eq!(
+            freeze_next_concurrent(&mut queue, true, true, |_| false, |_| true),
+            NextDispatch::Idle,
+            "旧入口就是「谁都没有例外」"
+        );
+        assert_eq!(
+            freeze_next_with_pause_exemptions(
+                &mut queue,
+                true,
+                true,
+                |_| false,
+                |_| true,
+                |b| b.dbnum == 8000
+            ),
+            NextDispatch::Freeze(1),
+            "带例外的 8000 出队，排在前面没有例外的 7997 不算队首"
+        );
+        assert_eq!(queue[0].state, BatchState::Queued, "7997 照旧排着");
+
+        let mut queue = vec![held(7997, 1, 92)];
+        assert_eq!(
+            freeze_next_with_pause_exemptions(&mut queue, true, true, |_| false, |_| true, |_| true),
+            NextDispatch::Idle,
+            "挂起行有例外也不出队：放行挂起行是入队那一侧的事"
+        );
+    }
+
+    /// 前置阶段的行跟着带例外的设计库行出队，同阶段没有例外的不出队；阶段闸（`is_eligible`）照旧说了算。
+    #[test]
+    fn under_pause_the_earlier_phase_goes_and_the_same_phase_waits() {
+        use crate::data_interface::initialization_phase::DataPhase;
+        let mut tagged = queued(7997, 1, 92);
+        tagged.phase = DataPhase::Design;
+        let mut prerequisite = queued(1112, 1, 7);
+        prerequisite.phase = DataPhase::Catalogue;
+        let mut sibling = queued(8000, 1, 40);
+        sibling.phase = DataPhase::Design;
+        let mut queue = vec![sibling, tagged, prerequisite];
+        let exempt = |b: &DataBatch| b.dbnum == 7997 || b.phase < DataPhase::Design;
+        let phase_open = |open: DataPhase| move |b: &DataBatch| b.phase == open;
+
+        assert_eq!(
+            freeze_next_with_pause_exemptions(
+                &mut queue,
+                true,
+                true,
+                |_| false,
+                phase_open(DataPhase::Catalogue),
+                exempt
+            ),
+            NextDispatch::Freeze(2),
+            "元件库阶段：前置库 1112 出队"
+        );
+        queue.remove(2);
+        assert_eq!(
+            freeze_next_with_pause_exemptions(
+                &mut queue,
+                true,
+                true,
+                |_| false,
+                phase_open(DataPhase::Design),
+                exempt
+            ),
+            NextDispatch::Freeze(1),
+            "设计库阶段：带例外的 7997 出队，排在它前面的 8000 不动"
+        );
+        queue.remove(1);
+        assert_eq!(
+            freeze_next_with_pause_exemptions(
+                &mut queue,
+                true,
+                true,
+                |_| false,
+                phase_open(DataPhase::Design),
+                exempt
+            ),
+            NextDispatch::Idle,
+            "同阶段没有例外的 8000 等恢复"
+        );
+    }
+
+    /// 没暂停时不问谓词：行为与旧入口一样。
+    #[test]
+    fn without_a_pause_the_exemption_is_never_asked() {
+        let mut queue = vec![queued(7997, 1, 92), queued(8000, 1, 40)];
+        assert_eq!(
+            freeze_next_with_pause_exemptions(
+                &mut queue,
+                false,
+                true,
+                |_| false,
+                |_| true,
+                |_| -> bool { unreachable!("没暂停时不该问暂停例外") }
+            ),
+            NextDispatch::Freeze(0)
+        );
+        assert_eq!(
+            freeze_next_with_pause_exemptions(
+                &mut queue,
+                false,
+                true,
+                |_| false,
+                |_| true,
+                |_| -> bool { unreachable!("没暂停时不该问暂停例外") }
+            ),
+            NextDispatch::Freeze(1)
+        );
     }
 }

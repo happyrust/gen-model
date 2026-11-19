@@ -1213,6 +1213,13 @@ async fn run_batch_worker(mgr: Arc<AiosDBManager>) {
                 log::error!("{msg}");
                 eprintln!("{msg}");
             }
+        } else if scheduler.node_rows_wait_under_pause() {
+            // 暂停中只放节点带出的行（Spec 041）：换阶段要靠这一轮重扫，空闲轮其余的活照旧不做。
+            if let Err(reason) = isolate_panic(rescan_for_phase_or_scope(&mgr)).await {
+                let msg = format!("暂停中为节点带出的行做阶段重扫时 panic，已隔离，worker 继续: {reason}");
+                log::error!("{msg}");
+                eprintln!("{msg}");
+            }
         }
         scheduler.wait_for_work(IDLE_WAKE).await;
     }
@@ -4262,6 +4269,8 @@ fn requeue_window_remainder(
     if let Some(token) = frozen_source_token {
         BatchScheduler::global().record_frozen_source(job.dbnum, false, token);
     }
+    // 节点带出的批次（Spec 041）：余量是同一次的续跑，队列暂停时也得接着跑完。
+    BatchScheduler::global().inherit_node_origin(registry, job.dbnum);
     println!(
         "dbnum={} 截断窗口余量已排队：sesno {}..={}（task {}）",
         job.dbnum, outcome.info.start_sesno, outcome.info.end_sesno, outcome.info.task_id
@@ -5929,13 +5938,9 @@ fn render_roots(roots: &[String]) -> String {
     }
 }
 
-/// 队列跑空后的收尾轮：范围重扫、认领迟到的批次、启动补房间段、空间树落盘、模型门（ADR-011 §8）。
-///
-/// 积压补偿 / 模型 pending 消化 / 文件轮次补发布这几段随第二条异步账退了（ADR-072 D5）：
-/// 模型与房间工作都随各自的 dbnum 任务同步做完，这里没有「积压」可消化。
-async fn idle_round(mgr: &Arc<AiosDBManager>, _registry: &'static TaskRegistry) {
-    let initialization =
-        crate::data_interface::initialization_phase::InitializationCoordinator::global();
+/// 阶段 / 范围刷新重扫：空闲轮的第一步；队列暂停而有节点带出的行在等时（Spec 041），主循环也调它——
+/// 初始化换阶段之后状态是「等重扫」，不重扫下一阶段的行就过不了阶段闸。
+async fn rescan_for_phase_or_scope(mgr: &Arc<AiosDBManager>) {
     // 范围可能刚变宽（见 [`SCOPE_DIRTY`]）：先把新进范围的库找出来入队，它们没有
     // 自己的文件事件，错过这一轮就要等下次重启。入队会唤醒本 worker，下一圈就消费。
     let phase_rescan =
@@ -5975,6 +5980,16 @@ async fn idle_round(mgr: &Arc<AiosDBManager>, _registry: &'static TaskRegistry) 
             }
         }
     }
+}
+
+/// 队列跑空后的收尾轮：范围重扫、认领迟到的批次、启动补房间段、空间树落盘、模型门（ADR-011 §8）。
+///
+/// 积压补偿 / 模型 pending 消化 / 文件轮次补发布这几段随第二条异步账退了（ADR-072 D5）：
+/// 模型与房间工作都随各自的 dbnum 任务同步做完，这里没有「积压」可消化。
+async fn idle_round(mgr: &Arc<AiosDBManager>, _registry: &'static TaskRegistry) {
+    let initialization =
+        crate::data_interface::initialization_phase::InitializationCoordinator::global();
+    rescan_for_phase_or_scope(mgr).await;
 
     // 第二条异步账（模型 pending 积压 / 死信 / 文件轮次补发布 / 空间 pending）随 ADR-072 D5
     // 退了：模型与房间工作都随各自的 dbnum 任务同步做完，空闲轮没有「积压」可消化。
@@ -9570,6 +9585,51 @@ mod tests {
             body.contains("idle_panic_ledger().clear_streak()"),
             "停跑必须带复活路径，否则一次确定性 panic 就是永久停摆: {body}"
         );
+    }
+
+    /// Spec 041：队列暂停时节点带出的行也要走得动。换阶段靠重扫，主循环在「暂停且有带标记的行在等」时
+    /// 调与空闲轮同一个重扫函数（重扫只写一份）；截断窗口的余量行继承标记。
+    #[test]
+    fn node_rows_keep_moving_under_pause() {
+        let source = include_str!("batch_worker.rs");
+        let main_loop = source
+            .split_once("async fn run_batch_worker(")
+            .expect("run_batch_worker 必须存在")
+            .1
+            .split_once("/// 跑一个可能 panic 的阶段")
+            .expect("worker 主循环之后是 isolate_panic")
+            .0;
+        assert!(
+            main_loop.contains("} else if scheduler.node_rows_wait_under_pause() {")
+                && main_loop.contains("isolate_panic(rescan_for_phase_or_scope(&mgr))"),
+            "暂停且有带标记的行在等时也要做阶段重扫: {main_loop}"
+        );
+
+        let idle = source
+            .split_once("async fn idle_round(")
+            .expect("idle round")
+            .1
+            .split_once("/// 一个空闲轮消化完这一页之后的处置")
+            .expect("idle round boundary")
+            .0;
+        assert!(idle.contains("rescan_for_phase_or_scope(mgr).await;"), "空闲轮第一步");
+        assert!(
+            !idle.contains("take_rescan_requested"),
+            "重扫只在共用函数里写一份: {idle}"
+        );
+
+        let requeue = source
+            .split_once("fn requeue_window_remainder(")
+            .expect("余量回排")
+            .1
+            .split_once("\nfn failed_window_result(")
+            .expect("余量回排之后是 failed_window_result")
+            .0;
+        let enqueue = requeue.find(".enqueue(registry, &found, false)").expect("余量入队");
+        let inherit = requeue
+            .find("inherit_node_origin(registry, job.dbnum)")
+            .expect("余量行继承标记");
+        assert!(enqueue < inherit, "先排回余量，再把标记带给它");
     }
 
     /// 空闲轮消化失败时不能自我唤醒——那会把持续性故障变成热循环。

@@ -13,14 +13,15 @@
 //! 新接口（[`ingest_block`]）走到 `would_enqueue` 才调人工执行那份扫描与入队的节点来源（`manual_update.rs`）；
 //! 那一侧逐库记进 [`NodeEnqueueLedger`]，这里把账翻成回执。本模块自己不入队。
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::future::Future;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use e3d_io::refno::RefNo;
 use serde::Serialize;
 
-use crate::data_interface::batch_scheduler::{EnqueuedBatchInfo, ManualEnqueueReceipt};
+use crate::data_interface::batch_scheduler::{EnqueuedBatchInfo, ManualEnqueueReceipt, NodeOrigin};
 use crate::data_interface::batch_worker::BatchFailurePeek;
 use crate::data_interface::dbnum_state::DbnumState;
 
@@ -381,12 +382,12 @@ impl LibraryReceipt {
                 prerequisites,
             } => (placement, task_id, prerequisites),
         };
-        let mut settled = match (placement, queue.queued, queue.running) {
+        let mut settled = match (placement, &queue.queued, &queue.running) {
             (Placement::AlreadyCovered, Some(row), _) => {
-                self.already(Action::AlreadyQueued, row.task_id)
+                self.already(Action::AlreadyQueued, row.task_id.clone())
             }
             (Placement::AlreadyCovered, None, Some(running)) => {
-                self.already(Action::AlreadyRunning, running)
+                self.already(Action::AlreadyRunning, running.clone())
             }
             (Placement::AlreadyCovered, None, None) => {
                 self.message = "这个库已有批次覆盖到文件最新版本，不再排".to_owned();
@@ -426,7 +427,17 @@ impl LibraryReceipt {
         }
         settled.prerequisites = prerequisites;
         if queue.paused && settled.action != Action::AlreadyRunning {
-            settled.message.push_str("；已排队，队列暂停中");
+            // 打上标记的行放行；探队列时它可能已经出队在跑了。
+            settled.released_under_pause = match (&queue.queued, &queue.running) {
+                (Some(row), _) => row.tagged,
+                (None, Some(running)) => settled.task_id.as_deref() == Some(running.as_str()),
+                (None, None) => false,
+            };
+            settled.message.push_str(if settled.released_under_pause {
+                "；队列暂停中，节点带出的这几批照样放行，其余批次仍等恢复"
+            } else {
+                "；已排队，队列暂停中"
+            });
         }
         settled
     }
@@ -446,6 +457,8 @@ pub struct QueuedRow {
     pub task_id: String,
     /// 重扫排出来的积压，等这个库真的来一次增量才派发（`DataBatch::held`）。
     pub held: bool,
+    /// 带着节点来源标记（队列暂停时照样出队，`BatchScheduler::tag_node_origin`）。
+    pub tagged: bool,
 }
 
 /// 房间初始化门没过。
@@ -514,6 +527,7 @@ pub(crate) fn live_queue_fact(dbnum: u32) -> QueueFact {
                 fact.queued = Some(QueuedRow {
                     task_id: row.task_id,
                     held: row.state == "held",
+                    tagged: scheduler.node_origin_of(dbnum, false).is_some(),
                 })
             }
             _ => {}
@@ -697,9 +711,12 @@ pub(crate) async fn preflight<P: Probes>(
     if let Some(task_id) = queue.running {
         return receipt.already(Action::AlreadyRunning, task_id);
     }
+    // 排着且带标记、或没标记但队列没暂停也没挂起：它自己会走到。没标记、又被暂停或挂起挡着的，并入并打标记。
     let merge_into = match queue.queued {
-        Some(row) if !row.held && !queue.paused => {
-            return receipt.already(Action::AlreadyQueued, row.task_id);
+        Some(row) if row.tagged || (!row.held && !queue.paused) => {
+            let mut receipt = receipt.already(Action::AlreadyQueued, row.task_id);
+            receipt.released_under_pause = queue.paused && row.tagged;
+            return receipt;
         }
         Some(row) => Some(row.task_id),
         None => None,
@@ -734,6 +751,7 @@ pub(crate) async fn preflight<P: Probes>(
 /// 不让预检本身失败。
 pub(crate) async fn precheck_block<P: Probes>(target: &Target, probes: &P) -> DataIngestBlock {
     let (enabled, library) = checked(target, probes).await;
+    remember(target, "precheck", &library);
     DataIngestBlock {
         enabled,
         libraries: vec![library],
@@ -749,9 +767,11 @@ where
     F: Future<Output = NodeEnqueueOutcome>,
 {
     let (enabled, library) = checked(target, probes).await;
+    let library = place(target, library, probes, enqueue).await;
+    remember(target, "ingest", &library);
     DataIngestBlock {
         enabled,
-        libraries: vec![place(target, library, probes, enqueue).await],
+        libraries: vec![library],
     }
 }
 
@@ -804,6 +824,7 @@ pub(crate) struct LibraryRefusal {
 pub(crate) struct NodeEnqueueLedger {
     target: u32,
     refusals: Vec<LibraryRefusal>,
+    origin: Option<NodeOrigin>,
 }
 
 impl NodeEnqueueLedger {
@@ -811,11 +832,34 @@ impl NodeEnqueueLedger {
         Self {
             target,
             refusals: Vec::new(),
+            origin: None,
         }
+    }
+
+    /// 哪个节点、什么时候要的：排上之后打在目标库的行上（[`Self::origin_for`]）。
+    pub(crate) fn with_origin(mut self, origin: NodeOrigin) -> Self {
+        self.origin = Some(origin);
+        self
     }
 
     pub(crate) fn target(&self) -> u32 {
         self.target
+    }
+
+    /// 排上之后要打在目标库行上的标记：记下这次一并带出的前置库批次（新排或并入的，空任务号不记）。
+    pub(crate) fn origin_for(&self, receipt: &ManualEnqueueReceipt) -> Option<NodeOrigin> {
+        let origin = self.origin.clone()?;
+        let prerequisites = receipt
+            .enqueued
+            .iter()
+            .chain(&receipt.merged)
+            .filter(|info| info.dbnum != self.target && !info.task_id.is_empty())
+            .map(|info| (info.dbnum, info.task_id.clone()))
+            .collect();
+        Some(NodeOrigin {
+            prerequisites,
+            ..origin
+        })
     }
 
     /// 这个库排不了。目标库就是它自己的原因；前置库排不了，整次一行都不排。
@@ -915,6 +959,131 @@ pub(crate) enum Placement {
     Merged,
     /// 区间已被在跑 / 排着的批次覆盖，没有新行。
     AlreadyCovered,
+}
+
+/// `/health` 留几次判定。
+const RECENT_JUDGEMENTS: usize = 8;
+
+/// 一次判定（生成预检或新接口），给 `/health.node_generate_ingest.recent`。只在进程内。
+#[derive(Debug, Clone, Serialize)]
+struct RecentJudgement {
+    dbnum: u32,
+    refno: String,
+    at: String,
+    /// `precheck`（生成预检）/ `ingest`（新接口）。
+    via: &'static str,
+    verdict: VerdictKind,
+    action: Action,
+    reason: Option<Reason>,
+    task_id: Option<String>,
+}
+
+fn recent_judgements() -> &'static Mutex<VecDeque<RecentJudgement>> {
+    static RECENT: OnceLock<Mutex<VecDeque<RecentJudgement>>> = OnceLock::new();
+    RECENT.get_or_init(|| Mutex::new(VecDeque::with_capacity(RECENT_JUDGEMENTS)))
+}
+
+/// 记下一次判定；开关关、本形态不入库时没判，不记。
+fn remember(target: &Target, via: &'static str, library: &LibraryReceipt) {
+    if matches!(library.verdict, VerdictKind::Disabled | VerdictKind::NotApplicable) {
+        return;
+    }
+    let judgement = RecentJudgement {
+        dbnum: library.dbnum,
+        refno: format!("{}/{}", target.selected.word0, target.selected.word1),
+        at: chrono::Local::now().to_rfc3339(),
+        via,
+        verdict: library.verdict,
+        action: library.action,
+        reason: library.reason,
+        task_id: library.task_id.clone(),
+    };
+    push_recent(
+        &mut recent_judgements()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        judgement,
+    );
+}
+
+fn push_recent(recent: &mut VecDeque<RecentJudgement>, judgement: RecentJudgement) {
+    while recent.len() >= RECENT_JUDGEMENTS {
+        recent.pop_front();
+    }
+    recent.push_back(judgement);
+}
+
+/// `/health.node_generate_ingest`（FR-033）：开关、本形态适不适用、此刻带着节点标记在跑 / 在等的库（被哪个阶段、
+/// 哪些前置库批次挡着）、队列暂停而有放行的批次在跑时写明（US2 场景 5）、最近几次判定与它们任务的当前状态。
+/// 只读进程内的队列、阶段协调器与任务登记表，不碰库。
+pub fn health_block() -> serde_json::Value {
+    use crate::data_interface::batch_scheduler::BatchScheduler;
+    use crate::data_interface::initialization_phase::InitializationCoordinator;
+    use crate::data_interface::task_registry::TaskRegistry;
+
+    let scheduler = BatchScheduler::global();
+    let registry = TaskRegistry::global();
+    let paused = scheduler.is_paused();
+    let rows = scheduler.snapshot();
+    let task_state = |task_id: &str| registry.get(task_id).map(|entry| entry.state.as_str());
+    let released: Vec<serde_json::Value> = rows
+        .iter()
+        .filter_map(|row| {
+            let origin = scheduler.node_origin_of(row.dbnum, row.state == "running")?;
+            let waiting_on: Vec<serde_json::Value> = origin
+                .prerequisites
+                .iter()
+                .filter_map(|(dbnum, task_id)| {
+                    let queued = rows.iter().find(|other| &other.task_id == task_id)?;
+                    Some(serde_json::json!({
+                        "dbnum": dbnum,
+                        "task_id": task_id,
+                        "state": queued.state,
+                    }))
+                })
+                .collect();
+            Some(serde_json::json!({
+                "dbnum": row.dbnum,
+                "task_id": row.task_id,
+                "state": row.state,
+                "phase": row.phase,
+                "refno": origin.refno,
+                "requested_at": origin.requested_at,
+                "blocked_by_phase": row.blocked_by_phase,
+                "waiting_on": waiting_on,
+            }))
+        })
+        .collect();
+    let blockers = if released.is_empty() {
+        Vec::new()
+    } else {
+        InitializationCoordinator::global().snapshot().blockers
+    };
+    let running_under_pause = paused && released.iter().any(|row| row["state"] == "running");
+    let recent: Vec<serde_json::Value> = recent_judgements()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .rev()
+        .map(|judgement| {
+            let mut entry = serde_json::to_value(judgement).unwrap_or_default();
+            entry["task_state"] = serde_json::json!(
+                judgement.task_id.as_deref().and_then(|task_id| task_state(task_id))
+            );
+            entry
+        })
+        .collect();
+    serde_json::json!({
+        "enabled": crate::options::node_generate_data_ingest(),
+        "applicable": !crate::options::data_face().is_read_through(),
+        "queue_paused": paused,
+        "released": released,
+        "blockers": blockers,
+        "running_under_pause": running_under_pause,
+        "note": running_under_pause
+            .then_some("队列暂停中：节点带出的批次照样在跑，其余批次等恢复"),
+        "recent": recent,
+    })
 }
 
 #[cfg(test)]
@@ -1187,6 +1356,7 @@ mod tests {
                 queued: Some(QueuedRow {
                     task_id: "db-next".to_owned(),
                     held: false,
+                    tagged: false,
                 }),
                 paused: false,
             },
@@ -1203,6 +1373,7 @@ mod tests {
                 queued: Some(QueuedRow {
                     task_id: "db-next".to_owned(),
                     held: false,
+                    tagged: false,
                 }),
                 ..QueueFact::default()
             },
@@ -1220,6 +1391,7 @@ mod tests {
                     queued: Some(QueuedRow {
                         task_id: "db-held".to_owned(),
                         held,
+                        tagged: false,
                     }),
                     paused,
                 },
@@ -1512,6 +1684,7 @@ mod tests {
                 queued: Some(QueuedRow {
                     task_id: "db-next".to_owned(),
                     held: false,
+                    tagged: false,
                 }),
                 ..QueueFact::default()
             },
@@ -1596,7 +1769,7 @@ mod tests {
             merged.message,
             "库里缺这个节点的数据，已并入排着的批次（增量到文件最新版本 95，任务 db-held）；已排队，队列暂停中"
         );
-        assert!(!merged.released_under_pause, "暂停中放行不在这一步");
+        assert!(!merged.released_under_pause, "入队之后队里没有带标记的行：不算放行");
 
         let never = || evaluation(Verdict::Missing(MissingReason::NeverIngested), 0);
         for (queue, action, task_id) in [
@@ -1613,6 +1786,7 @@ mod tests {
                     queued: Some(QueuedRow {
                         task_id: "db-next".to_owned(),
                         held: false,
+                        tagged: false,
                     }),
                     ..QueueFact::default()
                 },
@@ -1780,7 +1954,7 @@ mod tests {
     }
 
     /// FR-005 / FR-042：判定、只读检查与新接口的编排只有 `fast_model/node_model_status.rs` 在调；
-    /// `handlers.rs`（节点生成接口在那里）一处都不碰它。
+    /// `handlers.rs`（节点生成接口在那里）只在 `/health` 的两套应答里各读一次本功能块，别处不碰它。
     #[test]
     fn only_the_precheck_calls_the_judgement() {
         let calls = [
@@ -1790,8 +1964,11 @@ mod tests {
             concat!("node_generate_ingest::", "ingest_block("),
         ];
         assert_eq!(files_mentioning(&calls), ["fast_model/node_model_status.rs"]);
+        let handlers = include_str!("../web_service/handlers.rs");
+        let health = concat!("\"node_generate_ingest\": crate::data_interface::", "node_generate_ingest::health_block()");
+        assert_eq!(handlers.matches(health).count(), 2, "库连得上 / 断开两套 /health 应答各写一次");
         assert!(
-            !include_str!("../web_service/handlers.rs").contains("node_generate_ingest"),
+            !handlers.replace(health, "").contains("node_generate_ingest"),
             "节点生成接口不判、不排（FR-042、FR-052）"
         );
     }
@@ -1833,5 +2010,141 @@ mod tests {
         }
         callers.sort();
         callers
+    }
+
+    fn tagged_row(task_id: &str) -> QueuedRow {
+        QueuedRow {
+            task_id: task_id.to_owned(),
+            held: false,
+            tagged: true,
+        }
+    }
+
+    /// Spec 041 P3：排着且带标记的行算已排（暂停中也放行）；没标记、被暂停挡着的并入并打标记；入队之后按队列行
+    /// 有没有标记如实写 `released_under_pause`。
+    #[tokio::test]
+    async fn a_tagged_row_is_released_under_pause() {
+        let never = || evaluation(Verdict::Missing(MissingReason::NeverIngested), 0);
+        let paused_with = |queued: Option<QueuedRow>, running: Option<&str>| FakeProbes {
+            queue: QueueFact {
+                paused: true,
+                queued,
+                running: running.map(str::to_owned),
+            },
+            ..FakeProbes::default()
+        };
+
+        let already = preflight(&target(92), never(), &paused_with(Some(tagged_row("db-node")), None)).await;
+        assert_eq!((already.action, already.task_id.as_deref()), (Action::AlreadyQueued, Some("db-node")));
+        assert!(already.released_under_pause, "带标记的行暂停中照样出队");
+
+        let untagged = QueuedRow {
+            tagged: false,
+            ..tagged_row("db-held")
+        };
+        let merge = preflight(&target(92), never(), &paused_with(Some(untagged), None)).await;
+        assert_eq!((merge.action, merge.task_id.as_deref()), (Action::WouldEnqueue, Some("db-held")));
+        assert!(!merge.released_under_pause, "还没排，谈不上放行");
+
+        let calls = AtomicUsize::new(0);
+        let released = place(
+            &target(92),
+            merge.clone(),
+            &paused_with(Some(tagged_row("db-held")), None),
+            fake_enqueue(&calls, placed(Placement::Merged, "db-held", &[(8191, "db-sys")])),
+        )
+        .await;
+        assert_eq!((released.action, released.task_id.as_deref()), (Action::Enqueued, Some("db-held")));
+        assert!(released.released_under_pause);
+        assert!(
+            released
+                .message
+                .ends_with("；队列暂停中，节点带出的这几批照样放行，其余批次仍等恢复"),
+            "{}",
+            released.message
+        );
+
+        let started = place(
+            &target(92),
+            merge.clone(),
+            &paused_with(None, Some("db-new")),
+            fake_enqueue(&calls, placed(Placement::New, "db-new", &[])),
+        )
+        .await;
+        assert!(started.released_under_pause, "探队列时已经出队在跑，也是放行了");
+
+        let other_running = place(
+            &target(92),
+            merge,
+            &paused_with(None, Some("db-other")),
+            fake_enqueue(&calls, placed(Placement::New, "db-new", &[])),
+        )
+        .await;
+        assert!(!other_running.released_under_pause, "在跑的是别的批次、队里又没有带标记的行：没放行");
+        assert!(other_running.message.ends_with("；已排队，队列暂停中"));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    /// Spec 041 P3：`/health` 那一块的格子齐全；最近的判定只留 8 次，挨挤掉最早的。
+    #[test]
+    fn the_health_block_keeps_the_last_eight_judgements() {
+        let block = health_block();
+        for key in [
+            "enabled",
+            "applicable",
+            "queue_paused",
+            "released",
+            "blockers",
+            "running_under_pause",
+            "note",
+            "recent",
+        ] {
+            assert!(block.get(key).is_some(), "缺 {key}: {block}");
+        }
+
+        let mut ring = VecDeque::new();
+        for dbnum in 1..=9 {
+            push_recent(
+                &mut ring,
+                RecentJudgement {
+                    dbnum,
+                    refno: "24381/535".to_owned(),
+                    at: String::new(),
+                    via: "ingest",
+                    verdict: VerdictKind::Missing,
+                    action: Action::Enqueued,
+                    reason: None,
+                    task_id: None,
+                },
+            );
+        }
+        assert_eq!(ring.len(), RECENT_JUDGEMENTS);
+        assert_eq!(ring.front().map(|judgement| judgement.dbnum), Some(2));
+        assert_eq!(ring.back().map(|judgement| judgement.dbnum), Some(9));
+    }
+
+    /// Spec 041 P3：打在目标库行上的标记记下节点、时刻与这次一并带出的前置库批次；没给来源（人工执行）就不打。
+    #[test]
+    fn the_tag_names_the_node_and_the_prerequisites_it_brought() {
+        let receipt = ManualEnqueueReceipt {
+            enqueued: vec![batch(8191, "db-sys"), batch(DBNUM, "db-new"), batch(8193, "")],
+            merged: vec![batch(8192, "db-cata")],
+            ..ManualEnqueueReceipt::default()
+        };
+        assert_eq!(NodeEnqueueLedger::new(DBNUM).origin_for(&receipt), None);
+        let origin = NodeOrigin {
+            refno: "24381/535".to_owned(),
+            requested_at: "2026-11-19T15:00:00+08:00".to_owned(),
+            prerequisites: Vec::new(),
+        };
+        assert_eq!(
+            NodeEnqueueLedger::new(DBNUM)
+                .with_origin(origin.clone())
+                .origin_for(&receipt),
+            Some(NodeOrigin {
+                prerequisites: vec![(8191, "db-sys".to_owned()), (8192, "db-cata".to_owned())],
+                ..origin
+            })
+        );
     }
 }

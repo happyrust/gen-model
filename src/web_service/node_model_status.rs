@@ -15,6 +15,7 @@ use axum::http::StatusCode;
 use e3d_io::refno::RefNo;
 use serde::Deserialize;
 
+use crate::data_interface::batch_scheduler::NodeOrigin;
 use crate::data_interface::batch_worker::BatchFailurePeek;
 use crate::data_interface::direct_tree::DirectTreeService;
 use crate::data_interface::node_generate_ingest::{GateRefusal, Probes, QueueFact, ScopeFact};
@@ -105,6 +106,11 @@ pub async fn node_data_ingest(
 ) -> Result<Json<NodeDataIngest>, ApiError> {
     let identity = resolve_identity(&state, &req.identity)?;
     let node = parse_node(req.refno.as_deref())?;
+    let origin = NodeOrigin {
+        refno: format!("{}/{}", node.word0, node.word1),
+        requested_at: chrono::Local::now().to_rfc3339(),
+        prerequisites: Vec::new(),
+    };
     let tree = direct_tree(&state).await?;
     let probes = LiveProbes {
         state: &state,
@@ -113,7 +119,7 @@ pub async fn node_data_ingest(
     crate::fast_model::node_model_status::node_data_ingest(tree, node, &probes, |dbnum| {
         state
             .mgr
-            .enqueue_node_generation_ingest(&identity.project, &identity.mdb, dbnum)
+            .enqueue_node_generation_ingest(&identity.project, &identity.mdb, dbnum, origin)
     })
     .await
     .map(Json)
