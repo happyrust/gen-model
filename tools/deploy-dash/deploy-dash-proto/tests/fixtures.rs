@@ -21,7 +21,7 @@ fn round_trip<T: DeserializeOwned + Serialize>(name: &str) -> T {
 }
 
 /// 端点 → 夹具。新增端点时在这里加一行，`every_fixture_is_covered` 会盯着。
-const COVERED: [&str; 35] = [
+const COVERED: [&str; 37] = [
     "ping.json",
     "info.json",
     "status.json",
@@ -37,6 +37,8 @@ const COVERED: [&str; 35] = [
     "config.json",
     "configure-request.json",
     "fs-probe.json",
+    "e3d-projects.json",
+    "e3d-mdbs.json",
     "dbnums.json",
     "rooms.json",
     "queue-switch.json",
@@ -79,6 +81,8 @@ fn fixture_constants_match_the_files() {
         ("config.json", f::CONFIG),
         ("configure-request.json", f::CONFIGURE_REQUEST),
         ("fs-probe.json", f::FS_PROBE),
+        ("e3d-projects.json", f::E3D_PROJECTS),
+        ("e3d-mdbs.json", f::E3D_MDBS),
         ("dbnums.json", f::DBNUMS),
         ("rooms.json", f::ROOMS),
         ("queue-switch.json", f::QUEUE_SWITCH),
@@ -223,6 +227,10 @@ fn config_probe_dbnums_queue_refresh() {
     assert_eq!((q.project.code.as_str(), q.confirm), ("1516", true));
     let f: FsProbe = round_trip("fs-probe.json");
     assert!(f.exists && f.is_dir && f.readable);
+    let ps: E3dProjectList = round_trip("e3d-projects.json");
+    assert_eq!((ps.projects[0].name.as_str(), ps.projects[0].code.as_str()), ("AvevaMarineSample", "AMS"));
+    let ms: E3dMdbList = round_trip("e3d-mdbs.json");
+    assert_eq!(ms.mdbs.first().map(String::as_str), Some("ALL"));
     let d: DbnumList = round_trip("dbnums.json");
     assert_eq!(d.dbnums[1].pieces, None);
     let s: QueueSwitch = round_trip("queue-switch.json");

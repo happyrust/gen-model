@@ -3,6 +3,8 @@
 .field-msg.ok{color:var(--ok-text)}
 .field-msg.warn{color:var(--warn-text)}
 .field-msg.err{color:var(--bad-text)}
+.form-grid .field-row>input{min-width:0}
+.form-grid .field-row>.pick-wrap{width:auto;flex:0 1 46%;min-width:120px}
 .modal-body .form-note{margin-top:0}
 .site-line{display:flex;align-items:baseline;gap:8px;min-width:0}
 .site-line .site-name{flex:1;min-width:0}

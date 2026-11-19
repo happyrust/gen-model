@@ -1258,6 +1258,8 @@ version = "0.1.4"
 dependencies = [
  "anyhow",
  "deploy-dash-proto",
+ "e3d-attlib",
+ "e3d-io",
  "getrandom 0.2.17",
  "hmac",
  "httparse",
@@ -1464,6 +1466,26 @@ name = "dyn-clone"
 version = "1.0.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
+
+[[package]]
+name = "e3d-attlib"
+version = "0.1.0"
+dependencies = [
+ "nom",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "e3d-io"
+version = "0.5.0"
+dependencies = [
+ "e3d-attlib",
+ "encoding_rs",
+ "nom",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.20",
+]
 
 [[package]]
 name = "either"

@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime};
@@ -14,8 +14,8 @@ use std::time::{Duration, Instant, SystemTime};
 use deploy_dash_proto as proto;
 use proto::error_code as code;
 use proto::{
-    AgentInfo, ConfigureRequest, DbnumList, DebugFault, DebugFixture, DebugResponse, ErrorBody, FaultName, FixtureName, FsProbe, JobAccepted,
-    JobArgs, JobDetail, JobKindName, JobList, JobOutput, JobRequest, LogLevel, LogLine, LogSourceName, LogsResponse, Notice, NoticeKind,
+    AgentInfo, ConfigureRequest, DbnumList, DebugFault, DebugFixture, DebugResponse, E3dMdbList, E3dProjectList, ErrorBody, FaultName,
+    FixtureName, FsProbe, JobAccepted, JobArgs, JobDetail, JobKindName, JobList, JobOutput, JobRequest, LogLevel, LogLine, LogSourceName, LogsResponse, Notice, NoticeKind,
     NoticesResponse, OkResponse, Ping, QueueSwitch, SvcName,
 };
 use serde::Serialize;
@@ -35,7 +35,7 @@ use crate::upgrade_apply;
 use crate::upgrade_http::{self as upgrade, UpgradeHub, UpgradeRoute};
 use crate::upgrade_key::{self, SignHeaders};
 use crate::upgrade_store as store;
-use crate::{AGENT_VERSION, fsx, room_list, stackcfg, svc_upgrade, sys, timefmt};
+use crate::{AGENT_VERSION, e3d_list, fsx, room_list, stackcfg, svc_upgrade, sys, timefmt};
 
 const MAX_CONNECTIONS: usize = 128;
 const NOTICE_RING: usize = 200;
@@ -1047,6 +1047,8 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         ("POST", ["v1", "services", "upgrade"]) => h_services_upgrade(sh, &req).await,
         ("POST", ["v1", "services", "rollback"]) => h_services_rollback(sh, &req).await,
         ("GET", ["v1", "fs", "probe"]) => h_probe(sh, &req).await,
+        ("GET", ["v1", "e3d", "projects"]) => h_e3d_projects(sh, &req).await,
+        ("GET", ["v1", "e3d", "mdbs"]) => h_e3d_mdbs(sh, &req).await,
         ("POST", ["v1", "refresh"]) => {
             sh.backend_send(BackendCommand::RefreshNow);
             json(202, &OkResponse { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), ok: true })
@@ -1136,8 +1138,9 @@ async fn handle_upgrade(sh: &Arc<Shared>, req: &mut Request, r: OwnedUpgradeRout
 }
 
 async fn authorized_async(sh: &Arc<Shared>, req: &Request) -> bool {
-    // 免令牌模式只放行状态/日志等只读查看接口；磁盘探测（/v1/fs/probe）与写接口照旧要令牌。
-    if sh.cfg.no_auth && req.method == "GET" && req.path.trim_end_matches('/') != "/v1/fs/probe" {
+    // 免令牌模式只放行状态/日志等只读查看接口；磁盘探测（/v1/fs/probe、/v1/e3d/*）与写接口照旧要令牌。
+    let reads_disk = |p: &str| p == "/v1/fs/probe" || p.starts_with("/v1/e3d/");
+    if sh.cfg.no_auth && req.method == "GET" && !reads_disk(req.path.trim_end_matches('/')) {
         return true;
     }
     let auth_hdr = req.header("authorization").map(str::to_string);
@@ -2086,30 +2089,27 @@ async fn h_config_services(sh: &Arc<Shared>, req: &Request) -> Response {
     }
 }
 
+/// 配了 `browse_roots` 时，`path` 在不在它们（和安装根）之下；没配就哪里都行。
+fn browse_allowed(sh: &Shared, path: &str) -> bool {
+    if sh.cfg.browse_roots.is_empty() {
+        return true;
+    }
+    let mut allowed: Vec<PathBuf> = sh.cfg.browse_roots.iter().map(|r| r.trim()).filter(|r| !r.is_empty()).map(PathBuf::from).collect();
+    allowed.push(sh.cfg.root.clone());
+    let t_norm = path.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+    allowed.iter().any(|base| {
+        let b_norm = base.display().to_string().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+        !b_norm.is_empty() && (t_norm == b_norm || t_norm.starts_with(&format!("{b_norm}\\")))
+    })
+}
+
 async fn h_probe(sh: &Arc<Shared>, req: &Request) -> Response {
     let path = req.query("path").unwrap_or("").to_string();
     if let Err(msg) = fsx::check_path(&path) {
         return err(400, code::BAD_REQUEST, msg);
     }
-    if !sh.cfg.browse_roots.is_empty() {
-        let mut allowed: Vec<PathBuf> = sh
-            .cfg
-            .browse_roots
-            .iter()
-            .map(|r| r.trim())
-            .filter(|r| !r.is_empty())
-            .map(PathBuf::from)
-            .collect();
-        allowed.push(sh.cfg.root.clone());
-        let target = PathBuf::from(&path);
-        let in_allowed = allowed.iter().any(|base| {
-            let b_norm = base.display().to_string().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
-            let t_norm = target.display().to_string().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
-            !b_norm.is_empty() && (t_norm == b_norm || t_norm.starts_with(&format!("{b_norm}\\")))
-        });
-        if !in_allowed {
-            return err(403, code::BAD_REQUEST, "该路径不在允许探测的 browse_roots 范围内");
-        }
+    if !browse_allowed(sh, &path) {
+        return err(403, code::BAD_REQUEST, "该路径不在允许探测的 browse_roots 范围内");
     }
     let p = path.clone();
     let probed = tokio::time::timeout(Duration::from_secs(5), tokio::task::spawn_blocking(move || fsx::probe(&p))).await;
@@ -2119,6 +2119,46 @@ async fn h_probe(sh: &Arc<Shared>, req: &Request) -> Response {
             &FsProbe { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), path, exists: r.exists, is_dir: r.is_dir, readable: r.readable },
         ),
         _ => err(504, code::INTERNAL, "5 秒内没探完（可能是掉线的网络盘）"),
+    }
+}
+
+/// `root` 参数：完整路径、不收 UNC，配了 `browse_roots` 时要在里面。
+fn e3d_root_param(sh: &Shared, req: &Request) -> Result<String, Response> {
+    let root = req.query("root").unwrap_or("").trim().to_string();
+    fsx::check_path(&root).map_err(|msg| err(400, code::BAD_REQUEST, msg))?;
+    if !browse_allowed(sh, &root) {
+        return Err(err(403, code::BAD_REQUEST, "该路径不在允许探测的 browse_roots 范围内"));
+    }
+    Ok(root)
+}
+
+async fn h_e3d_projects(sh: &Arc<Shared>, req: &Request) -> Response {
+    let root = match e3d_root_param(sh, req) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let r = root.clone();
+    match tokio::time::timeout(Duration::from_secs(10), tokio::task::spawn_blocking(move || e3d_list::list_projects(Path::new(&r)))).await {
+        Ok(Ok(Ok(projects))) => json(200, &E3dProjectList { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), root, projects }),
+        Ok(Ok(Err(msg))) => err(400, code::BAD_REQUEST, msg),
+        _ => err(504, code::INTERNAL, "10 秒内没列完（可能是掉线的网络盘）"),
+    }
+}
+
+async fn h_e3d_mdbs(sh: &Arc<Shared>, req: &Request) -> Response {
+    let root = match e3d_root_param(sh, req) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let project = req.query("project").unwrap_or("").trim().to_string();
+    if let Err(msg) = e3d_list::check_folder_name(&project) {
+        return err(400, code::BAD_REQUEST, msg);
+    }
+    let p = project.clone();
+    match tokio::time::timeout(Duration::from_secs(60), tokio::task::spawn_blocking(move || e3d_list::list_mdbs(Path::new(&root), &p))).await {
+        Ok(Ok(Ok(mdbs))) => json(200, &E3dMdbList { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), project, mdbs }),
+        Ok(Ok(Err(msg))) => err(400, code::BAD_REQUEST, msg),
+        _ => err(504, code::INTERNAL, "60 秒内没读完这个工程的系统库"),
     }
 }
 

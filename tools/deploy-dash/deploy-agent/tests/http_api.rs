@@ -1312,6 +1312,46 @@ async fn auth_before_body_probe_roots_and_svc_upgrade_job_mutex() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// `GET /v1/e3d/projects`、`GET /v1/e3d/mdbs`：只回认得出的工程；免令牌模式照旧要令牌，`browse_roots` 外回 403；
+/// 工程名不是一段文件夹名、工程里没有系统库都回 400。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e3d_projects_and_mdbs_need_the_token_and_stay_inside_browse_roots() {
+    let root = temp_root("e3d-list");
+    let e3d = root.join("E3D");
+    for d in ["Plant/APS000", "Empty", "NoSys/abc000"] {
+        std::fs::create_dir_all(e3d.join(d)).unwrap();
+    }
+    std::fs::write(e3d.join("Plant/APS000/apssys"), b"").unwrap();
+    let mut cfg = test_config(&root);
+    cfg.no_auth = true;
+    cfg.browse_roots = vec![e3d.display().to_string()];
+    let h = start_mock_with(cfg, FixtureName::Stopped).await;
+    let addr = h.local_addr();
+    let enc = deploy_agent::http::percent_encode(&e3d.display().to_string());
+
+    let list = format!("/v1/e3d/projects?root={enc}");
+    assert_eq!(call(addr, "GET", &list, None, None, None).await.status, 401);
+    let r = get(addr, &list).await;
+    assert_eq!(r.status, 200);
+    let ps = r.json::<proto::E3dProjectList>();
+    assert_eq!(ps.projects, vec![proto::E3dProject { name: "Plant".into(), code: "APS".into() }]);
+    assert_eq!(ps.root, e3d.display().to_string());
+    let outside = deploy_agent::http::percent_encode(&std::env::temp_dir().display().to_string());
+    assert_eq!(get(addr, &format!("/v1/e3d/projects?root={outside}")).await.status, 403);
+    assert_eq!(get(addr, "/v1/e3d/projects?root=relative").await.status, 400);
+
+    let mdbs = |project: &str| format!("/v1/e3d/mdbs?root={enc}&project={}", deploy_agent::http::percent_encode(project));
+    assert_eq!(call(addr, "GET", &mdbs("Plant"), None, None, None).await.status, 401);
+    for bad in ["", "..", "a\\b", "a/b", "C:x"] {
+        assert_eq!(get(addr, &mdbs(bad)).await.status, 400, "{bad:?}");
+    }
+    let r = get(addr, &mdbs("NoSys")).await;
+    assert_eq!(r.status, 400);
+    assert!(r.json::<proto::ErrorBody>().message.contains("没找到 E3D 系统库"));
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 // ───────────────────────── 房间清单（GET /v1/rooms） ─────────────────────────
 //
 // 脚本后端不会自己答 `ListRooms`：请求挂着，单测看到命令以后再喂 `BackendEvent::Rooms`。

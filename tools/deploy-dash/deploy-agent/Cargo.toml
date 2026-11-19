@@ -29,3 +29,7 @@ hmac = "0.12.1"
 toml = "0.8.23"
 getrandom = "0.2.17"
 anyhow = "1.0.104"
+# 列工程系统库里的 MDB（`GET /v1/e3d/mdbs`）：和后端用同一份读库代码。和 gen-model 一样要 old\vendor\ 并排放着；
+# 它们的依赖（nom 8、thiserror 2、encoding_rs、sha2、serde_json）工作空间 Cargo.lock 里都有，不引新包、不联网。
+e3d-io = { path = "../../../../vendor/e3d-io" }
+e3d-attlib = { path = "../../../../vendor/e3d-attlib" }

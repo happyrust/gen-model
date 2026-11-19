@@ -1891,6 +1891,117 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   });
 }
 
+// ── 创建站点：「工程名称」「MDB 名称」右边的下拉框（GET /v1/e3d/projects、/v1/e3d/mdbs） ──
+{
+  const src = read('f3-site.js');
+  const els = {};
+  const mkEl = () => {
+    const cls = new Set();
+    let text = '';
+    const e = { value: '', options: [] };
+    Object.defineProperty(e, 'className', {
+      get: () => [...cls].join(' '),
+      set: v => { cls.clear(); String(v).split(/\s+/).filter(Boolean).forEach(c => cls.add(c)); }
+    });
+    Object.defineProperty(e, 'textContent', { get: () => text, set: v => { text = String(v); e.options = []; } });
+    e.classList = { toggle: (c, on) => (on ? cls.add(c) : cls.delete(c)), contains: c => cls.has(c) };
+    e.appendChild = o => { e.options.push(o); };
+    return e;
+  };
+  const el = id => els[id] || (els[id] = mkEl());
+  const hidden = id => el(id).classList.contains('hidden');
+  const opts = id => el(id).options.map(o => o.value + '=' + o.textContent).join(',');
+  const msg = id => el(id).className + '|' + el(id).textContent;
+  const calls = [];
+  let reply = () => ({});
+  const sc = vm.createContext({
+    byId: el,
+    setHidden: (id, hide) => { el(id).classList.toggle('hidden', !!hide); },
+    document: { createElement: () => ({ value: '', textContent: '' }) },
+    getSiteTarget: () => ({ base: '', tok: 't', raw: el('site-target-host').value.trim() }),
+    api: async p => { calls.push(p); return reply(p); },
+    switchEpoch: 0,
+    siteProjSeq: 0,
+    siteMdbSeq: 0,
+    siteProjects: [],
+    siteMdbs: []
+  });
+  for (const name of ['setSiteFieldMsg', 'fillSitePick', 'siteProjectFolder', 'resetSitePicks', 'loadSiteProjects', 'syncSiteProjectPick',
+    'onSiteProjectEdited', 'pickSiteProject', 'loadSiteMdbs', 'syncSiteMdbPick', 'pickSiteMdb']) {
+    vm.runInContext(grab(src, name), sc);
+  }
+  const fail = (status, message) => { const e = new Error(message); e.status = status; throw e; };
+  const projects = { schema: 1, root: 'D:\\E3D', projects: [{ name: 'AvevaMarineSample', code: 'AMS' }, { name: 'YCYK-E3D', code: 'ACW' }] };
+
+  asyncCases.push(async () => {
+    el('site-target-host').value = '';
+    el('site-e3d-root').value = 'D:\\E3D';
+    el('site-name').value = 'YCYK';
+    el('site-dir').value = 'YCYK-E3D';
+    el('site-mdb').value = 'all';
+    reply = p => (p.startsWith('/v1/e3d/projects') ? projects : { schema: 1, project: 'YCYK-E3D', mdbs: ['ALL', 'PIPE'] });
+    sc.resetSitePicks();
+    eq('e3d 下拉 一开始不出', hidden('site-name-pick-wrap') + '|' + hidden('site-mdb-pick-wrap'), 'true|true');
+    await sc.loadSiteProjects();
+    await tick();
+    eq('e3d 下拉 先列工程、再按工程子目录列 MDB', calls.join(' '), '/v1/e3d/projects?root=D%3A%5CE3D /v1/e3d/mdbs?root=D%3A%5CE3D&project=YCYK-E3D');
+    eq('e3d 下拉 工程选项带代码，子目录那个选中', opts('site-name-pick') + '|' + el('site-name-pick').value + '|' + hidden('site-name-pick-wrap'),
+      '=选工程（2 个）,AvevaMarineSample=AvevaMarineSample（AMS）,YCYK-E3D=YCYK-E3D（ACW）|YCYK-E3D|false');
+    eq('e3d 下拉 根目录那行报找到几个', msg('site-probe-msg'), 'field-msg ok|✓ 找到 2 个 E3D 工程，可在「工程名称」右边下拉选');
+    eq('e3d 下拉 MDB 不分大小写对上 all', opts('site-mdb-pick') + '|' + el('site-mdb-pick').value + '|' + msg('site-mdb-msg'),
+      '=选 MDB（2 个）,ALL=ALL,PIPE=PIPE|ALL|field-msg ok|✓ YCYK-E3D 里有 2 个 MDB，可在右边下拉选');
+
+    calls.length = 0;
+    reply = () => ({ schema: 1, project: 'AvevaMarineSample', mdbs: ['HULL'] });
+    sc.pickSiteProject('AvevaMarineSample');
+    await tick();
+    eq('e3d 下拉 选工程：填工程名称、清掉子目录、重列 MDB', [el('site-name').value, el('site-dir').value, calls.join(' ')].join('|'),
+      'AvevaMarineSample||/v1/e3d/mdbs?root=D%3A%5CE3D&project=AvevaMarineSample');
+    eq('e3d 下拉 手填的 MDB 这个工程里没有：提示', msg('site-mdb-msg') + '|' + el('site-mdb-pick').value,
+      'field-msg warn|AvevaMarineSample 的系统库里没有叫 all 的 MDB，请从右边下拉选|');
+    sc.pickSiteMdb('HULL');
+    eq('e3d 下拉 选 MDB：填进输入框、提示变好', el('site-mdb').value + '|' + el('site-mdb-msg').className, 'HULL|field-msg ok');
+
+    let release = null;
+    reply = () => new Promise(r => { release = () => r({ schema: 1, project: 'YCYK-E3D', mdbs: ['OLD'] }); });
+    el('site-dir').value = 'YCYK-E3D';
+    sc.onSiteProjectEdited();
+    eq('e3d 下拉 改了子目录：工程下拉跟着选中', el('site-name-pick').value, 'YCYK-E3D');
+    const late = release;
+    reply = () => ({ schema: 1, project: 'YCYK-E3D', mdbs: ['NEW'] });
+    sc.onSiteProjectEdited();
+    await tick();
+    late();
+    await tick();
+    eq('e3d 下拉 晚到的旧答复不覆盖新的', opts('site-mdb-pick'), '=选 MDB（1 个）,NEW=NEW');
+
+    el('site-probe-msg').className = 'field-msg ok';
+    el('site-probe-msg').textContent = '✓ 目标服务器目录存在且可读';
+    reply = () => fail(404, 'HTTP 404');
+    await sc.loadSiteProjects();
+    await tick();
+    eq('e3d 下拉 老代理（404）：下拉框不出、不报错', [hidden('site-name-pick-wrap'), hidden('site-mdb-pick-wrap'), el('site-probe-msg').textContent, el('site-mdb-msg').textContent].join('|'),
+      'true|true|✓ 目标服务器目录存在且可读|');
+
+    reply = p => (p.startsWith('/v1/e3d/projects') ? { schema: 1, root: 'D:\\E3D', projects: [] } : fail(400, 'YCYK 里没找到 E3D 系统库（xxx000\\xxxsys）'));
+    el('site-dir').value = '';
+    el('site-name').value = 'YCYK';
+    await sc.loadSiteProjects();
+    await tick();
+    eq('e3d 下拉 根目录下没工程：提示填上一级', el('site-probe-msg').className + '|' + el('site-probe-msg').textContent.startsWith('这个目录下没找到 E3D 工程'), 'field-msg warn|true');
+    eq('e3d 下拉 读 MDB 出错：照实报', msg('site-mdb-msg'), 'field-msg err|✕ 读 MDB 失败: YCYK 里没找到 E3D 系统库（xxx000\\xxxsys）');
+
+    calls.length = 0;
+    el('site-e3d-root').value = '';
+    await sc.loadSiteProjects();
+    eq('e3d 下拉 根目录空着：不问、不出', calls.length + '|' + hidden('site-name-pick-wrap') + '|' + hidden('site-mdb-pick-wrap') + '|' + el('site-mdb-msg').textContent, '0|true|true|');
+    el('site-e3d-root').value = 'D:\\E3D';
+    el('site-target-host').value = '不是地址';
+    await sc.loadSiteProjects();
+    eq('e3d 下拉 目标服务器地址不对：不问', calls.length, 0);
+  });
+}
+
 (async () => {
   for (const run of asyncCases) await run();
 })().catch(e => {
