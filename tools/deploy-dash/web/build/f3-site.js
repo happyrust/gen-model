@@ -10,6 +10,16 @@ function getSiteTarget() {
   return { base, tok, raw };
 }
 
+// 这个向导只管「首次配置」：对已经有站点的服务器提交，会把那个站点的配置改写掉。
+// st 是刚从目标服务器取到的状态；只有明确写着「还没配置过」才放行，读不到或字段不对一律不放行。
+function siteCreateGate(st) {
+  const stack = st && st.stack;
+  if (!stack || typeof stack !== 'object') return { ok: false, reason: 'unknown' };
+  if (stack.first_run === true) return { ok: true };
+  if (stack.first_run === false) return { ok: false, reason: 'configured', stackName: String(stack.name || '') };
+  return { ok: false, reason: 'unknown' };
+}
+
 // rooms 是那台代理报的房间配置：undefined 是还没读到（照常可勾），null 是老代理不报（勾了也设不上，置灰）。
 function setSiteRooms(rooms) {
   byId('site-room-enabled').checked = !rooms || rooms.enabled !== false;
