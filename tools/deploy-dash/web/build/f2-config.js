@@ -377,10 +377,12 @@ function validateProjectAndPorts(proj, svcs, requireProject, guardObj) {
   return '';
 }
 
-async function waitJobDone(jobId, timeoutMs = 120000, overrideBase = null, overrideToken = null, expectedEp = null) {
+// site：任务记在哪个站点的任务表里（'' 是默认站点）；不给就和别的请求一样，发往当前服务器时按当前站点。
+async function waitJobDone(jobId, timeoutMs = 120000, overrideBase = null, overrideToken = null, expectedEp = null, site = null) {
   if (!jobId) throw new Error('服务器未返回任务编号');
   const end = Date.now() + timeoutMs;
   const apiOpts = overrideToken !== null ? { silentAuth: true } : {};
+  if (site !== null) apiOpts.site = site;
   while (Date.now() < end) {
     if (expectedEp !== null && expectedEp !== switchEpoch) {
       throw new Error('已切换服务器，等待任务已中止');

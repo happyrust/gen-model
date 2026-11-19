@@ -86,6 +86,13 @@
 .site-gate-main{display:flex;flex-direction:column;gap:6px;min-width:0}
 .site-gate-main strong{font-size:13px;font-weight:500}
 .site-gate-acts{display:flex;gap:8px;flex-wrap:wrap;margin-top:2px}
+/* 新建站点：预设那两个按钮带着默认站点的端口，不显示；任务在跑、或者建好了在列要放行的端口时，表单收起 */
+#site-modal.mode-new .preset-row,#site-modal.busy .preset-row,#site-modal.busy .form-grid{display:none}
+.site-job{display:flex;flex-direction:column;gap:6px}
+.site-job .up-progress-bar{margin-top:0}
+.site-done{display:flex;flex-direction:column;gap:8px;line-height:1.6}
+.site-done strong{font-size:14px;font-weight:600}
+.site-done-cmd{min-height:0;resize:none;background:var(--soft)}
 .cfg-extra{display:flex;flex-direction:column;gap:12px;margin-top:16px}
 .cfg-section-box{padding:12px;border:1px solid var(--line);border-radius:var(--radius-lg);background:var(--side)}
 .cfg-section-title{margin-bottom:8px;font-size:12px;font-weight:500;color:var(--ink2)}

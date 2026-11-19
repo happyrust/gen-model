@@ -50,7 +50,7 @@
   <div class="top-right">
     <div class="select-wrap"><select id="target-server-select" onchange="onServerSelectChange(this.value)" aria-label="当前管理的服务器"></select></div>
     <div class="select-wrap site-select-wrap hidden" id="site-select-wrap"><select id="target-site-select" onchange="onSiteSelectChange(this.value)" aria-label="当前管理的站点"></select></div>
-    <button onclick="openSiteModal()" aria-label="创建站点" data-tip="创建站点：给还没配置过的服务器做首次配置"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg><span class="top-add-label">创建站点</span></button>
+    <button onclick="openSiteModal()" aria-label="创建站点" data-tip="创建站点：给还没配置过的服务器做首次配置，或者在已经有站点的服务器上再建一个"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg><span class="top-add-label">创建站点</span></button>
     <button class="icon-btn" id="btn-theme" onclick="toggleTheme()" aria-label="切换深浅色" data-tip="切到深色"><svg class="ico" aria-hidden="true"><use id="theme-ico" href="#i-moon"/></svg></button>
     <button class="icon-btn" onclick="openTokenModal()" aria-label="访问令牌" data-tip="访问令牌"><svg class="ico" aria-hidden="true"><use href="#i-key"/></svg></button>
   </div>
@@ -545,7 +545,7 @@
       <button class="icon-btn" onclick="closeSiteModal()" aria-label="关闭"><svg class="ico" aria-hidden="true"><use href="#i-x"/></svg></button>
     </div>
     <div class="modal-body">
-      <p class="modal-desc">配好并启动一个站点：校验工程目录，写入配置，再把全套服务重新启动。</p>
+      <p class="modal-desc" id="site-modal-desc">配好并启动一个站点：校验工程目录，写入配置，再把全套服务重新启动。</p>
       <div class="preset-row">
         <button type="button" class="btn-sm" id="preset-local" onclick="applySitePreset('local')">本地站点 · 127.0.0.1 · 8009 / 8022 / 9098 / 3100</button>
         <button type="button" class="btn-sm" id="preset-net" onclick="applySitePreset('net')">网络站点 · 0.0.0.0 · 允许外部访问</button>
@@ -558,7 +558,6 @@
         </div>
         <label for="site-target-token">目标令牌（可选）</label><input type="password" id="site-target-token" placeholder="仅查看时若对方开了 --no-auth 可留空；写操作仍需令牌且跨域禁用 CORS" autocomplete="off">
         <div id="site-target-msg" class="field-msg" role="status"></div>
-        <label for="site-stack-name">站点名称</label><input type="text" id="site-stack-name" placeholder="如 local-site">
         <label for="site-e3d-root">E3D 根目录</label>
         <div class="field-row">
           <input type="text" id="site-e3d-root" placeholder="如 D:\AVEVA\Projects\E3D3.1" onchange="loadSiteProjects()">
@@ -570,6 +569,7 @@
           <input type="text" id="site-name" placeholder="如 AvevaPlantSample" onchange="onSiteProjectEdited()">
           <div class="select-wrap pick-wrap hidden" id="site-name-pick-wrap"><select id="site-name-pick" aria-label="从 E3D 根目录里选工程" onchange="pickSiteProject(this.value)"></select></div>
         </div>
+        <div id="site-name-msg" class="field-msg"></div>
         <label for="site-dir">工程子目录（可选）</label><input type="text" id="site-dir" placeholder="留空表示直接使用 E3D 根目录" onchange="onSiteProjectEdited()">
         <label for="site-code">工程代号</label><input type="text" id="site-code" placeholder="如 9002">
         <label for="site-version">E3D 版本</label>
@@ -611,11 +611,25 @@
           </div>
         </div>
       </div>
+      <div id="site-job" class="site-job hidden">
+        <div class="up-progress-head"><span id="site-job-text"></span><span id="site-job-count" class="num"></span></div>
+        <div class="up-progress-bar"><div id="site-job-fill" class="up-progress-fill"></div></div>
+        <div id="site-job-note" class="field-msg" role="status"></div>
+      </div>
+      <div id="site-done" class="site-done hidden">
+        <strong id="site-done-title"></strong>
+        <span>这个站点监听全部网卡。别的机器要访问它，还得在那台服务器的防火墙里放行这三个端口：<b id="site-done-ports"></b>。面板不代办这一步（要管理员权限）：在那台服务器上用管理员身份打开命令提示符，运行下面这一条。</span>
+        <textarea id="site-done-cmd" class="share-textarea site-done-cmd" rows="3" readonly onclick="this.select()" aria-label="放行这三个端口的命令"></textarea>
+        <div><button type="button" onclick="copySiteFwCommand()">复制命令</button></div>
+        <span class="field-msg">桌面版 Windows 在服务第一次启动时可能自己弹窗问要不要放行，点「允许」也行；服务器版一般不弹窗、直接拦。只在那台服务器本机上用就不用放行。</span>
+      </div>
       <div id="site-msg" class="form-msg" role="status"></div>
     </div>
     <div class="modal-foot">
-      <button onclick="closeSiteModal()">取消</button>
+      <button id="btn-cancel-site-job" class="hidden" onclick="cancelSiteCreate()">取消新建</button>
+      <button id="btn-close-site" onclick="closeSiteModal()">取消</button>
       <button class="primary" id="btn-create-site" onclick="createAndStartSite()">创建站点并启动</button>
+      <button class="primary hidden" id="btn-site-done" onclick="closeSiteModal()">完成</button>
     </div>
   </div>
 </div>

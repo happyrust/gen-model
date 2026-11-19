@@ -1930,14 +1930,14 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   const hidden = id => el(id).classList.contains('hidden');
   const opts = id => el(id).options.map(o => o.value + '=' + o.textContent).join(',');
   const msg = id => el(id).className + '|' + el(id).textContent;
-  const calls = [];
+  const calls = [], askedSites = [];
   let reply = () => ({});
   const sc = vm.createContext({
     byId: el,
     setHidden: (id, hide) => { el(id).classList.toggle('hidden', !!hide); },
     document: { createElement: () => ({ value: '', textContent: '' }) },
     getSiteTarget: () => ({ base: '', tok: 't', raw: el('site-target-host').value.trim() }),
-    api: async p => { calls.push(p); return reply(p); },
+    api: async (p, o) => { calls.push(p); askedSites.push(o && o.site); return reply(p); },
     switchEpoch: 0,
     siteProjSeq: 0,
     siteMdbSeq: 0,
@@ -2034,16 +2034,25 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     el('site-target-host').value = '不是地址';
     await sc.loadSiteProjects();
     eq('e3d 下拉 目标服务器地址不对：不问', calls.length, 0);
+    eq('e3d 下拉 每个请求都指明默认站点（面板看着别的站点时也不改道）', askedSites.length > 0 && askedSites.every(s => s === ''), true);
   });
 }
 
-// ── 创建站点向导的闸门：目标服务器明确「还没配置过」才放行，其余一律拦下 ──
+// ── 创建站点向导的闸门：还没配置过 → 首次配置；已有站点、那台的代理会管多个站点 → 新建站点；其余一律拦下 ──
 {
   const gc = vm.createContext({});
   vm.runInContext(grab(read('f3-site.js'), 'siteCreateGate'), gc);
-  const gate = st => JSON.stringify(gc.siteCreateGate(st));
+  const gate = (st, info) => JSON.stringify(gc.siteCreateGate(st, info));
   const unknown = '{"ok":false,"reason":"unknown"}';
-  eq('站点闸门 还没配置过：放行', gate({ schema: 1, stack: { name: 'local-site', first_run: true } }), '{"ok":true}');
+  const multi = { schema: 1, caps: ['rooms', 'sites.v1'] };
+  eq('站点闸门 还没配置过：放行，做首次配置', gate({ schema: 1, stack: { name: 'local-site', first_run: true } }), '{"ok":true,"mode":"first"}');
+  eq('站点闸门 还没配置过、代理会管多个站点：还是先做首次配置', gate({ stack: { name: '', first_run: true } }, multi), '{"ok":true,"mode":"first"}');
+  eq('站点闸门 已有站点、代理会管多个站点：放行，新建站点', gate({ stack: { name: 'YCYK', first_run: false, config_valid: true } }, multi), '{"ok":true,"mode":"new"}');
+  eq('站点闸门 已有站点、能力表里没有 sites.v1：拦下', gate({ stack: { name: 'YCYK', first_run: false } }, { schema: 1, caps: ['rooms'] }),
+    '{"ok":false,"reason":"configured","stackName":"YCYK"}');
+  eq('站点闸门 已有站点、能力表不是数组：拦下', gate({ stack: { name: 'YCYK', first_run: false } }, { schema: 1, caps: 'sites.v1' }),
+    '{"ok":false,"reason":"configured","stackName":"YCYK"}');
+  eq('站点闸门 状态读不懂、代理会管多个站点：照样不放行', gate({ stack: { name: 'YCYK' } }, multi), unknown);
   eq('站点闸门 已有站点：拦下，带出现有站点的名字', gate({ stack: { name: 'YCYK', first_run: false, config_valid: true } }),
     '{"ok":false,"reason":"configured","stackName":"YCYK"}');
   eq('站点闸门 已有站点但配置不合法：照样拦下', gate({ stack: { name: 'YCYK', first_run: false, config_valid: false } }),
@@ -2058,13 +2067,13 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   eq('站点闸门 first_run 是数字 1：不当成布尔值', gate({ stack: { name: 'local-site', first_run: 1 } }), unknown);
 }
 
-// ── 创建站点向导按闸门分流：已有站点的服务器，一个写请求都不发（api 是假的，每个请求都记下来） ──
+// ── 创建站点向导按闸门分流：已有站点、代理又不会管多个站点的服务器，一个写请求都不发；会管的走新建站点（api 是假的，每个请求都记下来） ──
 {
   const src = read('f3-site.js');
   const els = {};
   const mkEl = () => {
     const cls = new Set();
-    const e = { value: '', checked: true, textContent: '', placeholder: '', disabled: false, off: false, tip: '' };
+    const e = { value: '', checked: true, textContent: '', placeholder: '', disabled: false, off: false, tip: '', style: {}, focus: () => {}, select: () => {} };
     Object.defineProperty(e, 'className', {
       get: () => [...cls].join(' '),
       set: v => { cls.clear(); String(v).split(/\s+/).filter(Boolean).forEach(c => cls.add(c)); }
@@ -2086,7 +2095,10 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   let servers = {};
   let confirmAnswer = true;
   let jobFail = '';
-  const reqs = [], bodies = [], did = [];
+  let asked = null;
+  let copyOk = true;
+  const reqs = [], bodies = [], did = [], sitesSeen = [], snaps = [], msgSeen = [];
+  const fail = (status, code, message) => { const e = new Error(message || 'HTTP ' + status); e.status = status; e.code = code || ''; throw e; };
   const sc = vm.createContext({
     byId: el,
     location: { origin: 'http://10.0.0.5:8600', host: '10.0.0.5:8600' },
@@ -2095,8 +2107,17 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     switchEpoch: 0,
     siteGateSeq: 0,
     sitePassedBase: null,
+    siteMode: '',
+    siteRun: null,
+    SITE_JOB_NOTE: '（关掉窗口不影响新建）',
+    curSite: '',
+    agentInfo: null,
     lastStatus: null,
     lastConfigGuard: null,
+    sleep: async () => {},
+    toast: (m, k) => { did.push('提示[' + k + '] ' + m); },
+    copyTextWithFallback: async () => copyOk,
+    hideModal: () => { did.push('关向导'); },
     hostOf: b => String(b || '').replace(/^https?:\/\//, ''),
     normalizeServerBase: raw => (raw ? 'http://' + raw : ''),
     getTokenForBase: () => 't',
@@ -2108,39 +2129,58 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     resetSitePicks: () => {},
     loadSiteProjects: () => { did.push('读工程下拉'); },
     showModal: id => { did.push('开 ' + id); },
-    closeSiteModal: () => { did.push('关向导'); },
     switchView: v => { did.push('到 ' + v); },
     openImportSitesModal: () => { did.push('开导入'); },
     saveServerEntry: b => { did.push('记下 ' + b); },
-    switchTargetServer: b => { did.push('切到 ' + (b || '本机')); },
+    switchTargetServer: (b, t, s) => { did.push('切到 ' + (b || '本机') + (s ? ' 的站点 ' + s : '')); },
     validateProjectAndPorts: () => '',
-    askConfirm: async () => { did.push('问确认'); return confirmAnswer; },
+    askConfirm: async o => { did.push('问确认'); asked = o; return confirmAnswer; },
     waitJobDone: async () => { if (jobFail) throw new Error(jobFail); },
     api: async (p, o, base) => {
       const method = (o && o.method) || 'GET';
       const who = base || '本机';
-      reqs.push(method + ' ' + who + ' ' + p);
+      const site = o ? o.site : undefined;
+      sitesSeen.push(site);
+      reqs.push(method + ' ' + who + ' ' + p + (site ? ' @' + site : ''));
       const s = servers[who];
       if (!s) throw new Error('连不上');
       if (method === 'GET') {
         if (p === '/v1/ping') return { schema: 1, agent_version: '0.1.5' };
-        if (p === '/v1/info') return { schema: 1, backend: 'mock' };
-        if (p === '/v1/config') return s.config;
+        if (p === '/v1/info') return s.info || { schema: 1, backend: 'mock' };
+        if (p === '/v1/config') return site ? (s.siteConfig || fail(404, 'site_not_found')) : s.config;
+        if (p === '/v1/sites/new-defaults') return s.defaults || fail(500, 'internal', '读不到缺省值');
+        if (p.startsWith('/v1/jobs/')) {
+          // 每问一次任务，先记下这时向导里摆着的进度，再答下一步
+          snaps.push([el('site-job-text').textContent, el('site-job-count').textContent, el('site-job-fill').style.width, el('btn-cancel-site-job').off ? '不能取消' : '能取消'].join('|'));
+          msgSeen.push(el('site-msg').textContent);
+          let step = s.jobSteps.shift();
+          if (step && step.hold) { await new Promise(r => { s.release = r; }); step = s.jobSteps.shift(); }
+          if (!step || step.err) fail(502, '', (step && step.err) || '任务没有下一步了');
+          return { schema: 1, job: step };
+        }
         if (p !== '/v1/status') throw new Error('没想到的请求 ' + p);
         if (s.hold) { s.hold = false; await new Promise(r => { s.release = r; }); }
         if (s.statusErr) throw new Error(s.statusErr);
         return s.status;
       }
+      if (p.endsWith('/cancel')) return s.cancelErr ? fail(s.cancelErr, 'not_supported', '这一步不能取消') : { ok: true };
       const body = JSON.parse(o.body);
       bodies.push(body);
+      if (p === '/v1/sites') {
+        if (s.checkErr) fail(409, s.checkErr[0], s.checkErr[1]);
+        return body.check_only ? s.check : s.accept;
+      }
       // 真代理也是这样：服务端口一写进去，这台服务器就算配置过了
       if (p === '/v1/config/services') s.status = hasSite(body.stack_name || '');
       return { job_id: bodies.length };
     }
   });
   vm.runInContext(grab(read('f2-config.js'), 'isLocalServiceRunning'), sc);
-  for (const name of ['getSiteTarget', 'siteCreateGate', 'siteGateNow', 'renderSiteGate', 'siteGateGoConfig', 'siteGateGoImport', 'setSiteRooms', 'fillSiteFormFromConfig',
-    'connectSiteTarget', 'openSiteModal', 'createAndStartSite']) {
+  vm.runInContext(grab(read('c1-core.js'), 'fmtFileSize'), sc);
+  for (const name of ['getSiteTarget', 'siteCreateGate', 'siteGateNow', 'readSiteGate', 'renderSiteGate', 'renderSiteStage', 'siteGateGoConfig', 'siteGateGoImport', 'setSiteRooms',
+    'fillSiteFormFromConfig', 'fillSiteFormFromDefaults', 'renderSiteDefaults', 'readSiteDefaults', 'connectSiteTarget', 'openSiteModal', 'closeSiteModal', 'readSiteServices',
+    'createAndStartSite', 'siteCreateSummary', 'createNewSite', 'siteJobActive', 'renderSiteJob', 'followSiteJob', 'resumeSiteJob', 'cancelSiteCreate', 'finishSiteJob',
+    'siteFwRuleName', 'siteFwCommand', 'renderSiteDone', 'copySiteFwCommand']) {
     vm.runInContext(grab(src, name), sc);
   }
   const writes = () => reqs.filter(r => !r.startsWith('GET ')).length;
@@ -2150,23 +2190,28 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     el('btn-create-site').off ? '不能提交' : '能提交'
   ].join('|');
   const note = () => el('site-gate-text').textContent;
-  const fresh = () => { reqs.length = 0; bodies.length = 0; did.length = 0; };
+  const fresh = () => { reqs.length = 0; bodies.length = 0; did.length = 0; snaps.length = 0; msgSeen.length = 0; asked = null; };
+  const stage = () => (!el('site-job').classList.contains('hidden') ? '进度' : !el('site-done').classList.contains('hidden') ? '建好了' : '表单');
+  const formMsg = () => el('site-msg').className + '|' + el('site-msg').textContent;
 
   asyncCases.push(async () => {
     // 当前服务器已经有站点：顶栏入口打开的是说明，不是一张预填好的表单
     servers = { '本机': { status: hasSite('YCYK'), config: cfgOf('YCYK') } };
     sc.lastStatus = servers['本机'].status;
     await sc.openSiteModal();
-    eq('站点向导 已有站点 打开：只读状态，不读它的配置', reqs.join(' '), 'GET 本机 /v1/status');
+    eq('站点向导 已有站点 打开：只读状态和能力表，不读它的配置', reqs.join(' '), 'GET 本机 /v1/status GET 本机 /v1/info');
     eq('站点向导 已有站点 打开：出说明，表单不显示，不能提交', view(), '表单不显示|这台服务器已经有站点了|不能提交');
     eq('站点向导 已有站点 打开：说明写明哪台服务器、现有站点叫什么', note().startsWith('10.0.0.5:8600 上已经有站点「YCYK」。'), true);
-    eq('站点向导 已有站点 打开：说的是第二个站点还没上线，不说只能有一个', note().includes('新建第二个站点的功能还没上线') + '|' + note().includes('只能有一个'), 'true|false');
+    eq('站点向导 已有站点 打开：说的是那台的面板服务版本旧、升级后能再建，不说只能有一个',
+      [note().includes('还不能在同一台机器上管几个站点（版本较旧）'), note().includes('升级到新版本以后，就能从这里再建站点'), note().includes('只能有一个'), note().includes('还没上线')].join('|'),
+      'true|true|false|false');
+    eq('站点向导 已有站点 打开：标题和按钮还是原来的字', el('site-modal-title').textContent + '|' + el('btn-create-site').textContent, '创建站点|创建站点并启动');
     eq('站点向导 已有站点 打开：是当前服务器，给「去设置」', el('site-gate-config').classList.contains('hidden'), false);
     eq('站点向导 已有站点 打开：现有站点的值不进表单', el('site-name').value + '|' + did.join(' '), '|开 site-modal');
 
     fresh();
     await sc.createAndStartSite();
-    eq('站点向导 已有站点 硬提交：只取一次状态，写请求 0 次', reqs.join(' ') + '|' + writes(), 'GET 本机 /v1/status|0');
+    eq('站点向导 已有站点 硬提交：只读一次状态和能力表，写请求 0 次', reqs.join(' ') + '|' + writes(), 'GET 本机 /v1/status GET 本机 /v1/info|0');
     eq('站点向导 已有站点 硬提交：还是说明', view(), '表单不显示|这台服务器已经有站点了|不能提交');
 
     fresh();
@@ -2180,6 +2225,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     fresh();
     await sc.openSiteModal();
     eq('站点向导 还没配置过 打开：读状态、读配置', reqs.join(' '), 'GET 本机 /v1/status GET 本机 /v1/config');
+    eq('站点向导 还没配置过 打开：数据库地址的占位提示是本机', el('site-db-host').placeholder + '|' + el('site-db-user').placeholder, '默认本机 127.0.0.1|如 root');
     eq('站点向导 还没配置过 打开：表单照常、能提交，按配置填好', [view(), el('site-e3d-root').value, el('site-port-be').value, did.join(' ')].join('|'),
       '表单照常|没有说明|能提交|D:\\E3D|8022|开 site-modal 读工程下拉');
 
@@ -2187,7 +2233,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     el('site-target-host').value = '10.0.0.9:8600';
     fresh();
     await sc.createAndStartSite();
-    eq('站点向导 换了目标直接提交：按那一台刚取到的状态判，写请求 0 次', reqs.join(' ') + '|' + writes(), 'GET ' + OTHER + ' /v1/status|0');
+    eq('站点向导 换了目标直接提交：按那一台刚取到的状态判，写请求 0 次', reqs.join(' ') + '|' + writes(), 'GET ' + OTHER + ' /v1/status GET ' + OTHER + ' /v1/info|0');
     eq('站点向导 换了目标直接提交：说明写的是那一台，不给「去设置」',
       [note().startsWith('10.0.0.9:8600 上已经有站点「PLANT-B」。'), el('site-gate-config').classList.contains('hidden'), view()].join('|'),
       'true|true|表单不显示|这台服务器已经有站点了|不能提交');
@@ -2242,12 +2288,13 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     servers = { '本机': { status: firstRun(false), config: cfgOf('') } };
     sc.lastStatus = servers['本机'].status;
     await sc.openSiteModal();
-    el('site-stack-name').value = 'YCYK';
+    el('site-name').value = 'YCYK';
     fresh();
     await sc.createAndStartSite();
     eq('站点向导 首次配置：写请求的顺序和原来一样', reqs.join(' '), 'GET 本机 /v1/status PUT 本机 /v1/config/services PUT 本机 /v1/config/project POST 本机 /v1/jobs');
-    eq('站点向导 首次配置：写服务端口的请求不带 reset_work，房间开关和站点名照带', [reqs[1], 'reset_work' in bodies[0], bodies[0].room_enabled, bodies[0].stack_name].join('|'),
-      'PUT 本机 /v1/config/services|false|true|YCYK');
+    eq('站点向导 首次配置：写服务端口的请求不带 reset_work，房间开关照带，站点名用工程名', [reqs[1], 'reset_work' in bodies[0], bodies[0].room_enabled, bodies[0].stack_name, bodies[0].database_host].join('|'),
+      'PUT 本机 /v1/config/services|false|true|YCYK|127.0.0.1');
+    eq('站点向导 首次配置：写工程参数的请求里工程名就是这个名字', bodies[1].name + '|' + bodies[1].confirm, 'YCYK|true');
     eq('站点向导 首次配置：没有服务在跑就不弹确认', did.includes('问确认'), false);
     eq('站点向导 首次配置：最后是启动任务', JSON.stringify(bodies[2]), '{"kind":"up","args":{},"confirm":false,"note":"create-site"}');
     eq('站点向导 首次配置：做完切到这台服务器、关向导、回总览', did.join(' '), '切到 本机 关向导 到 overview');
@@ -2294,13 +2341,280 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     // 关掉向导再打开：按已有站点处理（面板手上的状态还是旧的，以刚取到的为准）
     fresh();
     await sc.openSiteModal();
-    eq('站点向导 关掉再打开：按已有站点处理', reqs.join(' ') + '|' + view(), 'GET 本机 /v1/status|表单不显示|这台服务器已经有站点了|不能提交');
+    eq('站点向导 关掉再打开：按已有站点处理', reqs.join(' ') + '|' + view(), 'GET 本机 /v1/status GET 本机 /v1/info|表单不显示|这台服务器已经有站点了|不能提交');
     fresh();
     await sc.createAndStartSite();
     eq('站点向导 关掉再打开 硬提交：写请求 0 次', writes(), 0);
+
+    // 闸门关着（表单没摆出来）时那台服务器变成了「还没配置过」：硬提交也不写，先按现在的情况把表单读出来
+    servers['本机'] = { status: firstRun(false), config: cfgOf('') };
+    fresh();
+    await sc.createAndStartSite();
+    eq('站点向导 表单没摆出来就提交：不写，重新读一遍让人核对', [writes(), view(), formMsg()].join('|'),
+      '0|表单照常|没有说明|能提交|form-msg field-msg warn|目标服务器现在的情况和刚才的表单对不上，已经重新读过，请核对后再提交。');
   });
 
+  // ── 新建站点（Spec 042）：已经有站点、代理会管多个站点的服务器 ──
+  asyncCases.push(async () => {
+    const multi = { schema: 1, backend: 'mock', caps: ['rooms', 'sites.v1'] };
+    const MB = 1048576, GB = 1073741824;
+    const defaults = {
+      schema: 1, can_create: true, reason: '', message: '', ports: { database: 8109, backend: 8122, rs_server: 9198, frontend: 3200 },
+      loopback_only: true, e3d_version: 'e3d210', mdb: 'ALL', room_enabled: false, disk_needed_bytes: 851 * MB, disk_free_bytes: 120 * GB, version: '1.4.0'
+    };
+    const checked = { schema: 1, site: 'PLANT-B', dir: 'PLANT-B', disk_needed_bytes: 851 * MB, disk_free_bytes: 120 * GB };
+    const accept = id => ({ schema: 1, job_id: id, job: { id, kind: 'create_site', state: 'running', label: '新建站点「PLANT-B」' }, site: 'PLANT-B', dir: 'PLANT-B' });
+    const copying = id => ({ id, kind: 'create_site', state: 'running', progress: { done: 3, total: 10, step: '正在拷 bin\\aios-database.exe' } });
+    const writing = id => ({ id, kind: 'create_site', state: 'running', progress: { done: 10, total: 10, step: '正在生成配置、登记' } });
+    const built = id => ({ id, kind: 'create_site', state: 'done', exit_code: 0, message: '站点「PLANT-B」建好了（文件夹 sites\\PLANT-B），启动任务已经提交给它' });
+    const local = extra => Object.assign({ status: hasSite('PLANT-A'), info: multi, config: cfgOf('PLANT-A'), defaults, check: checked, accept: accept(7), jobSteps: [] }, extra);
+    const fill = () => { el('site-e3d-root').value = 'D:\\E3D'; el('site-name').value = 'PLANT-B'; el('site-code').value = '9003'; };
+    sitesSeen.length = 0;
+    el('site-target-host').value = '';
+
+    // 打开：表单只用那台服务器给的缺省值，上一次留下的、现有站点的都不带
+    servers = { '本机': local() };
+    sc.lastStatus = servers['本机'].status;
+    sc.agentInfo = multi;
+    for (const id of ['site-e3d-root', 'site-name', 'site-dir', 'site-code', 'site-db-host', 'site-db-user', 'site-db-pass']) el(id).value = '上次留下的';
+    fresh();
+    await sc.openSiteModal();
+    eq('新建站点 打开：读状态、能力表、新站点的缺省值，不读现有站点的配置', reqs.join(' '), 'GET 本机 /v1/status GET 本机 /v1/info GET 本机 /v1/sites/new-defaults');
+    eq('新建站点 打开：表单照常、能提交，标题和按钮换成新建', [view(), stage(), el('site-modal-title').textContent, el('btn-create-site').textContent, el('site-modal').classList.contains('mode-new')].join('|'),
+      '表单照常|没有说明|能提交|表单|新建站点|新建站点并启动|true');
+    eq('新建站点 打开：端口用那台服务器给的一组，别的取发布包的缺省',
+      [el('site-port-db').value, el('site-port-be').value, el('site-port-rs').value, el('site-port-fe').value, el('site-loopback').value, el('site-version').value, el('site-mdb').value, el('site-room-enabled').checked].join('|'),
+      '8109|8122|9198|3200|true|e3d210|ALL|false');
+    eq('新建站点 打开：工程那几项和数据库登录信息留空',
+      ['site-e3d-root', 'site-name', 'site-dir', 'site-code', 'site-db-host', 'site-db-user', 'site-db-pass'].map(id => el(id).value).join('|'), '||||||');
+    eq('新建站点 打开：写明站点名就是工程名、在哪台服务器上建', el('site-name-msg').textContent + '|' + el('site-modal-desc').textContent.startsWith('在 10.0.0.5:8600 上再建一个站点：'),
+      '站点就用这个名字，建好以后不能改。|true');
+    eq('新建站点 打开：说一句要占多少磁盘', formMsg(), 'form-msg field-msg|新站点的程序约占 851.0 MB，磁盘还剩 120.0 GB。');
+    eq('新建站点 打开：数据库三项的占位提示写明留空用发布包里的默认', ['site-db-host', 'site-db-user', 'site-db-pass'].map(id => el(id).placeholder).join('|'),
+      '留空用发布包里的默认|留空用发布包里的默认|留空用发布包里的默认');
+
+    // 提交前核对不过：把那台服务器的话摆出来，不问确认，不真提交
+    fill();
+    servers['本机'].checkErr = ['site_port_conflict', '后端端口 8122 已经被站点「PLANT-A」用着'];
+    fresh();
+    await sc.createAndStartSite();
+    eq('新建站点 核对不过：只发了一次只核对的请求', reqs.join(' ') + '|' + JSON.stringify(bodies.map(b => b.check_only)),
+      'GET 本机 /v1/status GET 本机 /v1/info POST 本机 /v1/sites|[true]');
+    eq('新建站点 核对不过：那台服务器的话摆在表单下面，没有问确认，表单还在', [formMsg(), did.join(' '), stage(), el('site-name').value].join('|'),
+      'form-msg field-msg err|没有新建：后端端口 8122 已经被站点「PLANT-A」用着||表单|PLANT-B');
+
+    // 核对过了先问一次；不同意就不提交
+    servers['本机'].checkErr = null;
+    confirmAnswer = false;
+    fresh();
+    await sc.createAndStartSite();
+    eq('新建站点 核对过了先问一次，不同意就不提交', [bodies.length, bodies[0].check_only, did.join(' '), stage()].join('|'), '1|true|问确认|表单');
+    eq('新建站点 确认框：写着哪台服务器、站点名、文件夹、磁盘、端口和访问范围', [asked.title, asked.okLabel, !!asked.danger, asked.body].join('\n'),
+      ['在 10.0.0.5:8600 上新建站点「PLANT-B」？', '新建并启动', 'false', '文件夹：sites\\PLANT-B', '程序从现有安装里拷一份，约占 851.0 MB，磁盘还剩 120.0 GB',
+        '端口：数据库 8109 · 后端 8122 · rs-server 9198 · 前端 3200', '访问范围：只有本机', '建好后启动它的全套服务。已有的站点不受影响。'].join('\n'));
+
+    // 同意：真提交，跟着任务走到结束。只让本机访问的，建好后切到新站点、收起向导
+    confirmAnswer = true;
+    servers['本机'].jobSteps = [copying(7), writing(7), built(7)];
+    fresh();
+    await sc.createAndStartSite();
+    eq('新建站点 提交：先核对、再真提交、然后跟任务', reqs.join(' '),
+      'GET 本机 /v1/status GET 本机 /v1/info POST 本机 /v1/sites POST 本机 /v1/sites GET 本机 /v1/jobs/7 GET 本机 /v1/jobs/7 GET 本机 /v1/jobs/7');
+    eq('新建站点 提交的内容：工程参数、四个端口、访问范围、房间开关；没填的数据库三项不带，也不带站点名', JSON.stringify(bodies[1]),
+      '{"project":{"e3d_root":"D:\\\\E3D","name":"PLANT-B","dir":"","code":"9003","e3d_version":"e3d210","mdb":"ALL"},'
+      + '"services":{"database":8109,"backend":8122,"rs_server":9198,"frontend":3200,"loopback_only":true,"room_enabled":false},"start":true,"note":"create-site"}');
+    eq('新建站点 只核对的那一次和真提交的只差 check_only', JSON.stringify(Object.assign({}, bodies[0], { check_only: undefined })) + '|' + bodies[0].check_only, JSON.stringify(bodies[1]) + '|true');
+    eq('新建站点 进度：拷到第几个、正在做哪一步；程序拷完以后不能取消', snaps.join('\n'),
+      ['正在新建站点「PLANT-B」…||0%|能取消', '正在新建站点「PLANT-B」：正在拷 bin\\aios-database.exe|3/10|30%|能取消', '正在新建站点「PLANT-B」：正在生成配置、登记|10/10|100%|不能取消'].join('\n'));
+    eq('新建站点 只让本机访问：建好后切到新站点、回总览、收起向导，提示用那台服务器的话', did.join(' '),
+      '问确认 切到 本机 的站点 PLANT-B 到 overview 关向导 提示[ok] 站点「PLANT-B」建好了（文件夹 sites\\PLANT-B），启动任务已经提交给它');
+    eq('新建站点 做完：不再跟任务，主按钮恢复', (sc.siteRun === null) + '|' + el('btn-create-site').disabled, 'true|false');
+
+    // 要让别的机器访问的：建好后向导留一页，列出要放行的三个端口和一条现成的命令；填了的数据库三项照带
+    servers = { '本机': local({ accept: accept(8), jobSteps: [built(8)] }) };
+    await sc.openSiteModal();
+    fill();
+    el('site-loopback').value = 'false';
+    el('site-db-host').value = '10.0.0.7';
+    el('site-db-user').value = 'plant';
+    el('site-db-pass').value = 'pw-for-test';
+    fresh();
+    await sc.createAndStartSite();
+    eq('新建站点 填了的数据库地址、用户名、密码照带', JSON.stringify(bodies[1].services),
+      '{"database":8109,"backend":8122,"rs_server":9198,"frontend":3200,"loopback_only":false,"database_host":"10.0.0.7","database_user":"plant","room_enabled":false,"database_password":"pw-for-test"}');
+    eq('新建站点 确认框：全部网卡的说明要放行防火墙', asked.body.includes('访问范围：全部网卡（别的机器要访问，还得在防火墙里放行端口，建好后会列出来）'), true);
+    eq('新建站点 全部网卡：建好后切到新站点、回总览，向导不收起', did.join(' ') + '|' + stage(), '问确认 切到 本机 的站点 PLANT-B 到 overview|建好了');
+    eq('新建站点 全部网卡：列出要放行的三个端口和命令（数据库端口不在里面）',
+      [el('site-done-title').textContent, el('site-done-ports').textContent, el('site-done-cmd').value].join('\n'),
+      ['站点「PLANT-B」建好了（文件夹 sites\\PLANT-B），启动任务已经提交给它', '后端 8122 · rs-server 9198 · 前端 3200',
+        'netsh advfirewall firewall add rule name="AIOS 站点 PLANT-B" dir=in action=allow protocol=TCP localport=8122,9198,3200'].join('\n'));
+    eq('新建站点 建好了的那一页：只留「完成」，顶上「再建一个站点」的说明收起',
+      ['btn-site-done', 'btn-close-site', 'btn-create-site', 'btn-cancel-site-job'].map(id => el(id).classList.contains('hidden')).join('|') + '|' + el('site-modal').classList.contains('busy') + '|' + el('site-modal-desc').classList.contains('hidden'),
+      'false|true|true|true|true|true');
+    fresh();
+    await sc.copySiteFwCommand();
+    copyOk = false;
+    await sc.copySiteFwCommand();
+    copyOk = true;
+    eq('新建站点 复制命令：复制成了说一声，浏览器不让复制就全选让人自己按', did.join(' '), '提示[ok] 已复制放行端口的命令 提示[info] 浏览器限制自动复制，已为您全选内容，请按 Ctrl+C 复制');
+    sc.closeSiteModal();
+
+    // 任务没建成：回到表单，那台服务器的话摆出来，填的值还在，不切站点
+    servers = { '本机': local({ accept: accept(9), jobSteps: [copying(9), { id: 9, state: 'done', exit_code: 1, message: '新建站点「PLANT-B」没建成：拷程序时出错（磁盘满了）。这次建的文件夹 sites\\PLANT-B 已经删掉，别的站点没有动' }] }) };
+    await sc.openSiteModal();
+    eq('新建站点 建好以后再打开：回到表单，顶上的说明又出来', stage() + '|' + el('site-modal-desc').classList.contains('hidden'), '表单|false');
+    fill();
+    fresh();
+    await sc.createAndStartSite();
+    eq('新建站点 没建成：回到表单，摆出那台服务器的话，填的值还在，没有切站点', [stage(), formMsg(), el('site-name').value, did.join(' ')].join('|'),
+      '表单|form-msg field-msg err|新建站点「PLANT-B」没建成：拷程序时出错（磁盘满了）。这次建的文件夹 sites\\PLANT-B 已经删掉，别的站点没有动|PLANT-B|问确认');
+
+    // 拷程序时取消：发取消请求，等任务自己结束，再回到表单
+    servers['本机'] = local({ accept: accept(10), jobSteps: [copying(10), { hold: true }, { id: 10, state: 'cancelled', message: '新建站点「PLANT-B」已取消。这次建的文件夹 sites\\PLANT-B 已经删掉，别的站点没有动' }] });
+    fresh();
+    let going = sc.createAndStartSite();
+    await tick();
+    await tick();
+    eq('新建站点 任务在跑：向导摆进度，表单收起，左边的按钮改叫「关闭」', [stage(), el('site-modal').classList.contains('busy'), el('btn-close-site').textContent, el('btn-cancel-site-job').classList.contains('hidden'), el('btn-create-site').classList.contains('hidden'), el('site-job-note').textContent].join('|'),
+      '进度|true|关闭|false|true|（关掉窗口不影响新建）');
+    await sc.cancelSiteCreate();
+    eq('新建站点 取消：发的是不带站点的取消请求，按钮置灰，说明改成在等它停下', [reqs[reqs.length - 1], el('btn-cancel-site-job').off, el('site-job-note').textContent].join('|'),
+      'POST 本机 /v1/jobs/10/cancel|true|已经请它停下：它会把这次建的文件夹删掉，已有的站点不受影响。');
+    await sc.cancelSiteCreate();
+    eq('新建站点 取消：再点不会重复发', reqs.filter(r => r.endsWith('/cancel')).length, 1);
+    servers['本机'].release();
+    await going;
+    eq('新建站点 取消：任务结束后回到表单，摆出那台服务器的话（不算出错），没有切站点', [stage(), formMsg(), el('btn-close-site').textContent, did.join(' ')].join('|'),
+      '表单|form-msg field-msg|新建站点「PLANT-B」已取消。这次建的文件夹 sites\\PLANT-B 已经删掉，别的站点没有动|取消|问确认');
+
+    // 那台服务器说现在不能取消（501）：说明原因，任务接着跟
+    servers['本机'] = local({ accept: accept(11), cancelErr: 501, jobSteps: [copying(11), { hold: true }, built(11)] });
+    fresh();
+    going = sc.createAndStartSite();
+    await tick();
+    await tick();
+    await sc.cancelSiteCreate();
+    eq('新建站点 这一步不能取消：说明原因，按钮恢复，还在跟进度', [el('site-job-note').textContent, el('btn-cancel-site-job').off, stage()].join('|'),
+      '现在这一步不能取消：只有拷程序的那一段可以取消。|false|进度');
+    servers['本机'].release();
+    await going;
+    eq('新建站点 这一步不能取消：任务照样跑完、切到新站点', did.filter(d => d.startsWith('切到')).join(' '), '切到 本机 的站点 PLANT-B');
+
+    // 任务在跑时关掉向导：不再跟，任务结束了也不切站点；不发取消
+    servers['本机'] = local({ accept: accept(12), jobSteps: [copying(12), { hold: true }, built(12)] });
+    await sc.openSiteModal();
+    fill();
+    fresh();
+    going = sc.createAndStartSite();
+    await tick();
+    await tick();
+    sc.closeSiteModal();
+    const before = reqs.length;
+    servers['本机'].release();
+    await going;
+    await tick();
+    eq('新建站点 任务在跑时关掉向导：不再问进度、不取消、不切站点', [reqs.length - before, reqs.filter(r => r.endsWith('/cancel')).length, did.join(' '), sc.siteRun === null].join('|'), '0|0|问确认 关向导|true');
+
+    // 再打开向导时那个任务还在跑：接着摆进度；建好后端口和访问范围从新站点自己的配置里读
+    const running = { id: 12, kind: 'create_site', state: 'running', args: { project: { name: 'PLANT-B' } }, label: '新建站点「PLANT-B」', progress: { done: 5, total: 10, step: '正在拷 web\\index.html' } };
+    servers['本机'] = local({
+      status: Object.assign(hasSite('PLANT-A'), { job: running }),
+      jobSteps: [built(12)],
+      siteConfig: { services: [{ name: 'database', port: 8209 }, { name: 'backend', port: 8222 }, { name: 'rs_server', port: 9298 }, { name: 'frontend', port: 3300 }], listen: { loopback_only: false } }
+    });
+    fresh();
+    await sc.openSiteModal();
+    await tick();
+    await tick();
+    eq('新建站点 再打开时任务还在跑：接着跟它，建好后读新站点自己的配置', reqs.join(' '),
+      'GET 本机 /v1/status GET 本机 /v1/info GET 本机 /v1/sites/new-defaults GET 本机 /v1/jobs/12 GET 本机 /v1/config @PLANT-B');
+    eq('新建站点 再打开时任务还在跑：一打开就是进度', snaps.join('\n'), '正在新建站点「PLANT-B」：正在拷 web\\index.html|5/10|50%|能取消');
+    eq('新建站点 再打开时任务还在跑：跟进度时表单下面那句「约占多少磁盘」不留着', msgSeen.join('|'), '');
+    eq('新建站点 接着跟的任务建好了：切到新站点，端口用新站点配置里的', [did.filter(d => d.startsWith('切到')).join(' '), stage(), el('site-done-ports').textContent, el('site-done-cmd').value.split('localport=')[1]].join('|'),
+      '切到 本机 的站点 PLANT-B|建好了|后端 8222 · rs-server 9298 · 前端 3300|8222,9298,3300');
+    sc.closeSiteModal();
+
+    // 连着几次问不到进度：不跟了，说明任务不受影响
+    servers['本机'] = local({ accept: accept(13), jobSteps: [copying(13), { err: '网关超时' }, { err: '网关超时' }, { err: '网关超时' }, { err: '网关超时' }, { err: '网关超时' }, built(13)] });
+    await sc.openSiteModal();
+    fill();
+    fresh();
+    await sc.createAndStartSite();
+    eq('新建站点 连着五次问不到进度：不跟了，回到表单，说明任务不受影响', [reqs.filter(r => r.includes('/v1/jobs/13')).length, stage(), formMsg(), did.join(' ')].join('|'),
+      '6|表单|form-msg field-msg warn|连着几次没问到任务 #13 的进度（网关超时）。新建不受影响，还在那台服务器上做；稍后再点「创建站点」回来看。|问确认');
+
+    // 那台服务器现在不能新建：把它的话摆出来，主按钮不可用
+    servers['本机'] = local({ defaults: Object.assign({}, defaults, { can_create: false, reason: 'not_managed', message: '不能新建站点：安装文件夹里没有发布清单', ports: null }) });
+    fresh();
+    await sc.openSiteModal();
+    eq('新建站点 那台服务器现在不能新建：摆出它的话，不能提交', [formMsg(), el('btn-create-site').off, el('btn-create-site').tip, el('site-port-db').value].join('|'),
+      'form-msg field-msg err|不能新建站点：安装文件夹里没有发布清单|true|那台服务器现在不能新建站点|');
+    servers['本机'] = local({ defaults: Object.assign({}, defaults, { can_create: false, reason: 'disk_full', message: '磁盘空间不够：新站点要拷一份程序，连余量要 900 MB，现在只剩 100 MB' }) });
+    await sc.openSiteModal();
+    eq('新建站点 不能新建、它的话没带「不能新建站点」：补上这半句', [formMsg(), el('btn-create-site').off].join('|'),
+      'form-msg field-msg err|那台服务器现在不能新建站点：磁盘空间不够：新站点要拷一份程序，连余量要 900 MB，现在只剩 100 MB|true');
+    servers['本机'] = local({ defaults: Object.assign({}, defaults, { can_create: false, reason: 'registry', message: '' }) });
+    await sc.openSiteModal();
+    eq('新建站点 不能新建、它没说原因：只说不能', [formMsg(), el('btn-create-site').off].join('|'), 'form-msg field-msg err|那台服务器现在不能新建站点|true');
+
+    // 没找到一组空闲端口、缺省值没读到：表单照样能填能提交，端口留空让人自己填
+    servers['本机'] = local({ defaults: Object.assign({}, defaults, { ports: null, disk_needed_bytes: 0 }) });
+    await sc.openSiteModal();
+    eq('新建站点 没找到空闲端口：端口留空，说一声，还能提交', [formMsg(), el('site-port-be').value, el('btn-create-site').off].join('|'), 'form-msg field-msg|没找到一组空闲端口，四个端口请自己填。||false');
+    servers['本机'] = local({ defaults: null });
+    await sc.openSiteModal();
+    eq('新建站点 缺省值没读到：说明原因，表单是空的，还能提交', [formMsg(), el('site-port-be').value, el('site-mdb').value, view()].join('|'),
+      'form-msg field-msg warn|没读到新站点的默认值（读不到缺省值），四个端口请自己填。||ALL|表单照常|没有说明|能提交');
+
+    // 表单是给这台（新建站点）摆的，目标换成另一台还没配置过的、没点「连接并读取」就提交：不写，按那一台重新读
+    servers = { '本机': local(), [OTHER]: { status: firstRun(false), config: cfgOf('NEW') } };
+    await sc.openSiteModal();
+    fill();
+    el('site-target-host').value = '10.0.0.9:8600';
+    fresh();
+    await sc.createAndStartSite();
+    eq('新建站点 表单和目标对不上（这边是新建，那台要首次配置）：写请求 0 次，按那一台重新读', [writes(), reqs.join(' '), el('site-modal-title').textContent, el('site-name').value].join('|'),
+      '0|GET ' + OTHER + ' /v1/status ' + ['ping', 'info', 'status', 'config'].map(x => 'GET ' + OTHER + ' /v1/' + x).join(' ') + '|创建站点|NEW');
+    eq('新建站点 表单和目标对不上：说明已经重新读过', formMsg(), 'form-msg field-msg warn|目标服务器现在的情况和刚才的表单对不上，已经重新读过，请核对后再提交。');
+
+    // 反过来：连接另一台已经有站点、会管多个站点的服务器，按新建站点读；建好后记下那台服务器、切过去
+    servers[OTHER] = local({ status: hasSite('PLANT-X'), accept: accept(21), jobSteps: [built(21)] });
+    fresh();
+    await sc.connectSiteTarget();
+    eq('新建站点 连接另一台会管多个站点的服务器：读新站点的缺省值，不读它现有站点的配置', reqs.join(' '), ['ping', 'info', 'status', 'sites/new-defaults'].map(x => 'GET ' + OTHER + ' /v1/' + x).join(' '));
+    eq('新建站点 连接另一台：那一行写明读的是新站点的默认值，标题换成新建，表单清空', [el('site-target-msg').textContent, el('site-modal-title').textContent, el('site-name').value, el('site-port-fe').value].join('|'),
+      '✓ 已连接 (' + OTHER + ' · agent 0.1.5 · mock · 1 ms)，已读取新站点的默认值|新建站点||3200');
+    fill();
+    fresh();
+    await sc.createAndStartSite();
+    eq('新建站点 建在另一台服务器上：确认框写的是那一台，建好后记下它、切到它上面的新站点', asked.title + '|' + did.slice(1, 4).join(' '),
+      '在 10.0.0.9:8600 上新建站点「PLANT-B」？|记下 ' + OTHER + ' 切到 ' + OTHER + ' 的站点 PLANT-B 到 overview');
+    el('site-target-host').value = '';
+
+    eq('站点向导 发出去的每个请求都指明了站点：读新站点配置的那一次指新站点，其余都指默认站点', [...new Set(sitesSeen.map(s => (typeof s === 'string' ? s || '默认' : '没写')))].sort().join(','), 'PLANT-B,默认');
+  });
+
+  // ── 新建站点用到的几个纯函数 ──
+  {
+    const ports = { database: 8109, backend: 8122, rs_server: 9198, frontend: 3200 };
+    eq('防火墙规则名 带站点名', sc.siteFwRuleName('二期 试验_1.0-b', ports), 'AIOS 站点 二期 试验_1.0-b');
+    eq('防火墙规则名 站点名里有命令行会另作解释的字符：不带站点名，改写后端端口',
+      ['A%PATH%', 'A&B', 'A^B', 'A|B', 'A<B', 'A!B', 'A(B)', "A'B", ''].map(n => sc.siteFwRuleName(n, ports)).join('|'), Array(9).fill('AIOS 站点 8122').join('|'));
+    eq('防火墙命令 放行后端、rs-server、前端三个端口，数据库端口不在里面', sc.siteFwCommand('A%PATH%', ports),
+      'netsh advfirewall firewall add rule name="AIOS 站点 8122" dir=in action=allow protocol=TCP localport=8122,9198,3200');
+    eq('新建前的那段话 那台服务器没答文件夹和磁盘：只写端口、访问范围和结尾那句', sc.siteCreateSummary(null, Object.assign({ loopback_only: true }, ports)).split('\n').length, 3);
+    for (const id of ['site-port-db', 'site-port-be', 'site-port-rs', 'site-port-fe']) el(id).value = '81';
+    el('site-loopback').value = 'true';
+    el('site-room-enabled').checked = true;
+    for (const id of ['site-db-host', 'site-db-user', 'site-db-pass']) el(id).value = '';
+    eq('表单里的服务设置 首次配置：数据库地址补成本机，站点名用工程名', JSON.stringify(sc.readSiteServices(false, 'YCYK')),
+      '{"database":81,"backend":81,"rs_server":81,"frontend":81,"loopback_only":true,"database_host":"127.0.0.1","database_user":"","stack_name":"YCYK","room_enabled":true}');
+    eq('表单里的服务设置 新建站点：没填的数据库三项不带，站点名不带', JSON.stringify(sc.readSiteServices(true, 'YCYK')),
+      '{"database":81,"backend":81,"rs_server":81,"frontend":81,"loopback_only":true,"room_enabled":true}');
+  }
+
   eq('站点向导 网页片段里不再有 reset_work 和那个勾选框', fs.readdirSync(build).filter(n => /reset[-_]work/.test(read(n))).join(','), '');
+  eq('站点向导 网页片段里不再有「站点名称」那一栏', fs.readdirSync(build).filter(n => /site-stack-name/.test(read(n))).join(','), '');
 }
 
 // ── 站点维度（Spec 042）：sitePath 怎么改写路径，api() 什么时候改写（fetch 是假的，发出去的地址都记下来） ──
