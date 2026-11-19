@@ -1,6 +1,9 @@
 //! 审计（设计第 6 节、R9）：`<根>\logs\gui\agent-audit.jsonl`，一行一个 JSON：
 //! `{ "t", "from_ip", "client", "action", "args", "job_id", "confirm", "result" }`。满 10 MB 改名 `.1`（盖掉旧的 `.1`），
 //! 照后端 `process-events.jsonl` 的做法。令牌、口令从不进审计。
+//!
+//! 请求是带着某个登记的站点来的，`client` 后面多一个 `"site"`（登记的名字）；对安装根那个站点的操作没有这个字段，
+//! 写出来和只有一个站点时一个样。
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -13,6 +16,9 @@ pub struct AuditEntry {
     pub t: String,
     pub from_ip: String,
     pub client: String,
+    /// 请求指的是哪个登记的站点。安装根那个站点是 `None`，不写这个字段。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
     pub action: String,
     pub args: serde_json::Value,
     pub job_id: Option<u64>,
@@ -84,6 +90,7 @@ mod tests {
             t: "2026-11-12T20:30:00+08:00".into(),
             from_ip: "127.0.0.1".into(),
             client: "<计算机名>\\<用户名>".into(),
+            site: None,
             action: "job.down".into(),
             args: serde_json::json!({ "force": false, "i": i }),
             job_id: Some(i as u64),
@@ -114,6 +121,15 @@ mod tests {
         // 最后一条在当前文件里
         assert!(cur.lines().last().unwrap().contains("\"i\":39"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn site_is_written_only_for_registered_sites() {
+        let plain = serde_json::to_string(&entry(1)).unwrap();
+        assert!(!plain.contains("\"site\""), "安装根那个站点的行不带 site：{plain}");
+        let v: serde_json::Value = serde_json::from_str(&serde_json::to_string(&AuditEntry { site: Some("二号站".into()), ..entry(1) }).unwrap()).unwrap();
+        assert_eq!(v["site"], "二号站");
+        assert_eq!(v["action"], "job.down");
     }
 
     #[test]

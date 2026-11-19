@@ -2,8 +2,10 @@
 //!
 //! - 带站点的路径 `/v1/sites/<名字>/…` 和不带站点的写法结果相同；名字先切分再解码，加号不当空格。
 //! - 一律先过鉴权再认站点；不是这台机器上的站点回 404 `site_not_found`。
-//! - `GET /v1/sites` 列出默认站点一条。这一版只有默认站点，能力清单还不报多站点。
+//! - `GET /v1/sites` 列出默认站点和登记的站点。能力清单这一版还不报多站点（还不能新建）。
 //! - 带后端工厂起的代理和不带的一样起得来；没有别的站点时工厂不被调。
+//! - 登记了别的站点：代理起来时照登记表建，各有自己的后端、状态、任务和日志，互不串；文件夹不在的列为「目录丢失」；
+//!   升级这一组只对默认站点开放。登记表读不懂、起代理时没带工厂，都只管默认站点一个，登记表原样留着。
 //!
 //! 令牌一律是明显的假值。
 
@@ -15,7 +17,8 @@ use std::time::{Duration, Instant, SystemTime};
 use deploy_agent::backend::{AgentBackend, BackendCommand, BackendEvent, BackendFactory, EventSink, ServiceState, SiteSeed, StackState};
 use deploy_agent::http::percent_encode;
 use deploy_agent::mock::{MockBackend, MockOptions};
-use deploy_agent::proto::{self, FixtureName, ReasonCode, SiteState, SvcName, SvcState, Urls};
+use deploy_agent::proto::{self, FixtureName, JobKindName, JobState, LogLevel, ReasonCode, SiteState, SvcName, SvcState, Urls};
+use deploy_agent::sites::{self, SiteEntry};
 use deploy_agent::token::{self, Token};
 use deploy_agent::upgrade_key::{self, UpgradeKey};
 use deploy_agent::{AgentConfig, AgentHandle, start_agent, start_agent_with_factory};
@@ -147,14 +150,14 @@ async fn wait_ready(addr: SocketAddr) {
     panic!("代理 5 秒内没有第一份快照");
 }
 
-/// 反复取站点清单（这一版只有默认站点一条），直到那一条满足条件，最多等 5 秒。
+/// 反复取站点清单（没登记别的站点，只有默认站点一条），直到那一条满足条件，最多等 5 秒。
 async fn wait_site(addr: SocketAddr, what: &str, ready: impl Fn(&proto::SiteSummary) -> bool) -> proto::SiteSummary {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let r = get(addr, proto::paths::SITES).await;
         assert_eq!(r.status, 200, "{}", r.body);
         let mut list: proto::SiteList = r.json();
-        assert_eq!(list.sites.len(), 1, "这一版只有默认站点一条：{}", r.body);
+        assert_eq!(list.sites.len(), 1, "没登记别的站点，清单只有默认站点一条：{}", r.body);
         let site = list.sites.remove(0);
         if ready(&site) {
             return site;
@@ -324,7 +327,7 @@ async fn plain_caps(addr: SocketAddr) -> Vec<String> {
     get(addr, "/v1/info").await.json::<proto::AgentInfo>().caps
 }
 
-/// `GET /v1/sites`：这一版只列默认站点一条。名字、端口、服务数和状态接口里的一致；版本是站点自己那份 `release.json` 里的；
+/// `GET /v1/sites`：没登记别的站点时只列默认站点一条。名字、端口、服务数和状态接口里的一致；版本是站点自己那份 `release.json` 里的；
 /// 还没配置时名字是空的、状态是「未配置」。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_site_list_has_the_default_site_only() {
@@ -542,6 +545,356 @@ async fn push_signatures_cover_the_path_as_sent() {
     // 被拦下的推包请求进审计，记的是实际发来的路径
     let audit = std::fs::read_to_string(root.join("logs").join("gui").join("agent-audit.jsonl")).unwrap();
     assert!(audit.contains("\"services.push\"") && audit.contains(&via_site), "{audit}");
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ───────────────────────── 多个站点 ─────────────────────────
+
+/// 在安装根下登记一个站点（写进站点登记表）；`with_folder` 为真时连它的文件夹一起建。返回它的文件夹。
+fn add_site(root: &PathBuf, name: &str, with_folder: bool) -> PathBuf {
+    let dir = sites::site_dir_name(name).unwrap();
+    let folder = sites::site_root(root, &dir);
+    if with_folder {
+        std::fs::create_dir_all(&folder).unwrap();
+    }
+    sites::register_site(root, SiteEntry { name: name.to_string(), dir, ..Default::default() }).unwrap();
+    folder
+}
+
+/// 登记表文件现在的内容。
+fn registry_bytes(root: &PathBuf) -> Vec<u8> {
+    std::fs::read(sites::registry_path(root)).unwrap()
+}
+
+/// 记下每次被调时拿到什么的后端工厂；造出来的是模拟后端。
+fn recording_factory() -> (BackendFactory, Arc<Mutex<Vec<SiteSeed>>>) {
+    let made = Arc::new(Mutex::new(Vec::<SiteSeed>::new()));
+    let seen = made.clone();
+    let factory: BackendFactory = Arc::new(move |seed: &SiteSeed| -> Box<dyn AgentBackend> {
+        seen.lock().unwrap().push(seed.clone());
+        Box::new(MockBackend::new(MockOptions::for_site(seed)))
+    });
+    (factory, made)
+}
+
+/// 带后端工厂起一个代理：安装根那个站点用「稳定运行」的模拟后端，其它站点的后端由工厂造。
+async fn start_with_factory(root: &PathBuf, factory: BackendFactory) -> AgentHandle {
+    let backend = MockBackend::new(MockOptions { start: FixtureName::RunningHealthy, ..Default::default() });
+    let h = start_agent_with_factory(test_config(root), Box::new(backend), factory).await.unwrap();
+    wait_ready(h.local_addr()).await;
+    h
+}
+
+/// 带站点的路径前缀 `/v1/sites/<名字>`（名字做了百分号编码），后面接原有路径去掉 `/v1` 之后的部分。
+fn via(site: &str) -> String {
+    format!("/v1/sites/{}", percent_encode(site))
+}
+
+async fn site_list(addr: SocketAddr) -> Vec<proto::SiteSummary> {
+    let r = get(addr, proto::paths::SITES).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    r.json::<proto::SiteList>().sites
+}
+
+/// 反复取站点清单，直到满足条件，最多等 10 秒。
+async fn wait_sites(addr: SocketAddr, what: &str, ready: impl Fn(&[proto::SiteSummary]) -> bool) -> Vec<proto::SiteSummary> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let list = site_list(addr).await;
+        if ready(&list) {
+            return list;
+        }
+        assert!(Instant::now() < deadline, "10 秒内没等到：{what}；最后一次是 {list:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// 清单里某个站点「启用了几个服务、几个正常」；清单里没有这个站点、或者还没采到它的状态，是 `None`。
+fn services_of(list: &[proto::SiteSummary], name: &str) -> Option<(u32, u32)> {
+    list.iter().find(|s| s.name == name).and_then(|s| s.services).map(|c| (c.enabled, c.ok))
+}
+
+/// 取状态。`prefix` 是 `/v1`，或者带站点的 `/v1/sites/<名字>`（下面几个辅助同）。
+async fn status_at(addr: SocketAddr, prefix: &str) -> proto::StatusSnapshot {
+    let r = get(addr, &format!("{prefix}/status")).await;
+    assert_eq!(r.status, 200, "{prefix}：{}", r.body);
+    r.json()
+}
+
+/// 一张任务表里的任务（新的在前）：编号和种类。
+async fn jobs_at(addr: SocketAddr, prefix: &str) -> Vec<(u64, JobKindName)> {
+    let r = get(addr, &format!("{prefix}/jobs")).await;
+    assert_eq!(r.status, 200, "{prefix}：{}", r.body);
+    r.json::<proto::JobList>().jobs.into_iter().map(|j| (j.id, j.kind)).collect()
+}
+
+/// 提交一个任务，要被收下；返回编号。
+async fn submit(addr: SocketAddr, prefix: &str, body: &str) -> u64 {
+    let r = post(addr, &format!("{prefix}/jobs"), body).await;
+    assert_eq!(r.status, 202, "{prefix} {body}：{}", r.body);
+    r.json::<proto::JobAccepted>().job_id
+}
+
+/// 反复取一个任务，直到它不再是排队或在跑，最多等 20 秒。
+async fn wait_job(addr: SocketAddr, prefix: &str, id: u64) -> proto::JobInfo {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let r = get(addr, &format!("{prefix}/jobs/{id}")).await;
+        assert_eq!(r.status, 200, "{prefix}：{}", r.body);
+        let job = r.json::<proto::JobDetail>().job;
+        if !job.state.is_active() {
+            return job;
+        }
+        assert!(Instant::now() < deadline, "20 秒内任务没结束：{job:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// 一个日志来源现在的全部行。
+async fn log_lines(addr: SocketAddr, prefix: &str, source: &str) -> Vec<proto::LogLine> {
+    let r = get(addr, &format!("{prefix}/logs?source={source}&after=0&max=5000")).await;
+    assert_eq!(r.status, 200, "{prefix} {source}：{}", r.body);
+    r.json::<proto::LogsResponse>().lines
+}
+
+/// 有没有一行是这个级别、并且这几段文字都在里面。
+fn has_line(lines: &[proto::LogLine], level: LogLevel, parts: &[&str]) -> bool {
+    lines.iter().any(|l| l.level == level && parts.iter().all(|p| l.text.contains(*p)))
+}
+
+fn audit_rows(root: &PathBuf) -> Vec<serde_json::Value> {
+    let text = std::fs::read_to_string(root.join("logs").join("gui").join("agent-audit.jsonl")).unwrap();
+    text.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+
+/// 审计的一行是带着哪个登记的站点来的；没有 `site` 字段是 `None`。
+fn audit_site(row: &serde_json::Value) -> Option<&str> {
+    row.get("site").and_then(|s| s.as_str())
+}
+
+/// 登记了三个站点，其中一个的文件夹不在。代理起来时照登记表把文件夹在的两个建起来：各有自己的后端、状态、任务和日志，互不串。
+/// 文件夹不在的列为「目录丢失」，不建后端，也不替它把文件夹建回来；登记表一个字节不动。升级这一组只对默认站点开放。
+/// 关掉再起，各站点读回自己的任务。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registered_sites_run_side_by_side() {
+    let root = temp_root("multi");
+    let (site_a, site_gone, site_b) = ("示例 二期", "搬走了的站点", "Yard-B");
+    let a_root = add_site(&root, site_a, true);
+    let gone_root = add_site(&root, site_gone, false);
+    let b_root = add_site(&root, site_b, true);
+    // 站点 A 有自己的配置和版本；站点 B 还没有自己的配置，只有包里带的那份缺省配置
+    let ports_toml = |p: &proto::SitePorts| format!("[database]\nport = {}\n[backend]\nport = {}\n[rs_server]\nport = {}\n[frontend]\nport = {}\n", p.database, p.backend, p.rs_server, p.frontend);
+    let a_ports = proto::SitePorts { database: 18009, backend: 18022, rs_server: 19098, frontend: 13100 };
+    let b_ports = proto::SitePorts { database: 28009, backend: 28022, rs_server: 29098, frontend: 23100 };
+    std::fs::write(a_root.join("stack.toml"), ports_toml(&a_ports)).unwrap();
+    std::fs::write(a_root.join("release.json"), r#"{"name":"plant-stack","version":"0.1.50","files":[]}"#).unwrap();
+    std::fs::write(b_root.join("stack.default.toml"), ports_toml(&b_ports)).unwrap();
+    let registry = registry_bytes(&root);
+
+    let (factory, made) = recording_factory();
+    let h = start_with_factory(&root, factory).await;
+    let addr = h.local_addr();
+    let (pa, pb, pgone) = (via(site_a), via(site_b), via(site_gone));
+    let (a_tag, b_tag, gone_tag) = (format!("站点「{site_a}」"), format!("站点「{site_b}」"), format!("站点「{site_gone}」"));
+
+    // 工厂只为文件夹在的两个站点各调一次，按登记的先后；拿到的是站点自己的文件夹和登记的名字
+    assert_eq!(*made.lock().unwrap(), vec![SiteSeed { root: a_root.clone(), name: site_a.into() }, SiteSeed { root: b_root.clone(), name: site_b.into() }]);
+
+    // 清单：默认站点第一条，其余按登记的先后；文件夹不在的也列出来，没有端口和服务数
+    let list = wait_sites(addr, "三个有后端的站点都采到了状态", |l| l.iter().filter(|s| s.services.is_some()).count() == 3).await;
+    let count = |ok: u32| Some(proto::SiteServiceCount { enabled: 4, ok });
+    assert_eq!(list.len(), 4, "{list:?}");
+    assert_eq!((list[0].name.as_str(), list[0].is_default, list[0].state, list[0].dir.as_str(), list[0].services), (MOCK_SITE, true, SiteState::Configured, "", count(4)));
+    // 端口、版本读的是各站点自己的文件；这两个站点的后端起来时服务都停着。这几个名字推出来的文件夹名就是名字本身
+    let a = proto::SiteSummary { name: site_a.into(), is_default: false, state: SiteState::Configured, dir: site_a.into(), ports: Some(a_ports), version: "0.1.50".into(), services: count(0) };
+    let gone = proto::SiteSummary { name: site_gone.into(), is_default: false, state: SiteState::Missing, dir: site_gone.into(), ports: None, version: String::new(), services: None };
+    let b = proto::SiteSummary { name: site_b.into(), is_default: false, state: SiteState::Configured, dir: site_b.into(), ports: Some(b_ports), version: String::new(), services: count(0) };
+    assert_eq!(list[1..].to_vec(), vec![a, gone, b]);
+
+    // 状态：各站点答各自的工程名、端口和服务；名字不分大小写，默认站点照旧能用它的工程名找到
+    let project = |s: &proto::StatusSnapshot| s.project.as_ref().map(|p| p.name.clone()).unwrap_or_default();
+    let db_port = |s: &proto::StatusSnapshot| s.service(SvcName::Database).map(|x| x.port).unwrap_or_default();
+    let (sd, sa, sb) = (status_at(addr, "/v1").await, status_at(addr, &pa).await, status_at(addr, &pb).await);
+    assert_eq!((project(&sd).as_str(), project(&sa).as_str(), project(&sb).as_str()), (MOCK_SITE, site_a, site_b));
+    assert_eq!((db_port(&sa), db_port(&sb)), (a_ports.database, b_ports.database));
+    assert!(sd.services.iter().all(|s| s.state == SvcState::Ok) && sa.services.iter().chain(&sb.services).all(|s| s.state != SvcState::Ok));
+    assert_eq!(project(&status_at(addr, "/v1/sites/yard-b").await), site_b);
+    assert_eq!(project(&status_at(addr, &via(MOCK_SITE)).await), MOCK_SITE);
+
+    // 任务：各站点各有一张任务表，各编各的号；一个站点在忙，不挡别的站点
+    let a_job = submit(addr, &pa, r#"{"kind":"start","args":{"service":"database"}}"#).await;
+    let r = post(addr, &format!("{pa}/jobs"), r#"{"kind":"doctor"}"#).await;
+    let e: proto::ErrorBody = r.json();
+    assert_eq!((r.status, e.error.as_str(), e.busy_job_id), (409, proto::error_code::BUSY, Some(a_job)), "同一个站点同一时刻只跑一个");
+    let b_job = submit(addr, &pb, r#"{"kind":"doctor"}"#).await;
+    let d_job = submit(addr, "/v1", r#"{"kind":"doctor"}"#).await;
+    assert_eq!((a_job, b_job, d_job), (1, 1, 1), "三张任务表各从 1 编起");
+    let a_done = wait_job(addr, &pa, a_job).await;
+    assert_eq!((a_done.kind, a_done.state, a_done.exit_code), (JobKindName::Start, JobState::Done, Some(0)), "{a_done:?}");
+    wait_job(addr, &pb, b_job).await;
+    wait_job(addr, "/v1", d_job).await;
+    assert_eq!(jobs_at(addr, &pa).await, vec![(1, JobKindName::Start)]);
+    assert_eq!(jobs_at(addr, &pb).await, vec![(1, JobKindName::Doctor)]);
+    assert_eq!(jobs_at(addr, "/v1").await, vec![(1, JobKindName::Doctor)]);
+    // 任务文件落在各站点自己的文件夹里
+    for (who, site_root, kind) in [("默认站点", &root, JobKindName::Doctor), ("站点 A", &a_root, JobKindName::Start), ("站点 B", &b_root, JobKindName::Doctor)] {
+        let jobs_dir = site_root.join("run").join("gui").join("jobs");
+        let text = std::fs::read_to_string(jobs_dir.join("1.result.json")).unwrap_or_else(|e| panic!("{who} 的任务结果不在它自己的文件夹里：{e}"));
+        assert_eq!(serde_json::from_str::<proto::JobInfo>(&text).unwrap().kind, kind, "{who}");
+        assert!(jobs_dir.join("1.log").is_file(), "{who}");
+    }
+
+    // 日志：站点 A 起数据库的输出在它自己的「任务」日志里，带的是它自己的端口；别的站点的日志里没有
+    let a_out: Vec<String> = get(addr, &format!("{pa}/jobs/{a_job}/output?after=0")).await.json::<proto::JobOutput>().lines.into_iter().map(|l| l.text).collect();
+    assert!(a_out.iter().any(|l| l.starts_with("up：起 数据库") && l.contains("端口 18009")), "{a_out:?}");
+    let a_log = log_lines(addr, &pa, "job").await;
+    assert!(a_out.iter().all(|text| a_log.iter().any(|l| &l.text == text)), "{a_log:?}");
+    for (who, prefix) in [("站点 B", pb.as_str()), ("默认站点", "/v1")] {
+        let other = log_lines(addr, prefix, "job").await;
+        assert!(!other.iter().any(|l| l.text.contains("数据库")), "{who} 的「任务」日志里不该有站点 A 的输出：{other:?}");
+    }
+    assert!(log_lines(addr, &pa, "database").await.iter().any(|l| l.text.contains("SurrealDB")), "站点 A 的数据库起来了，它的服务日志有内容");
+    assert!(log_lines(addr, &pb, "database").await.is_empty(), "站点 B 的数据库没起，它的服务日志是空的");
+
+    // 服务状态：站点 A 的数据库起来了，别的站点不受影响；调试接口也只动带着的那个站点
+    let list = wait_sites(addr, "站点 A 有一个服务正常", |l| services_of(l, site_a) == Some((4, 1))).await;
+    assert_eq!((services_of(&list, site_b), services_of(&list, MOCK_SITE), services_of(&list, site_gone)), (Some((4, 0)), Some((4, 4)), None));
+    assert_eq!(post(addr, &format!("{pb}/debug/fixture"), r#"{"fixture":"running_healthy"}"#).await.status, 200);
+    let list = wait_sites(addr, "站点 B 的服务都正常", |l| services_of(l, site_b) == Some((4, 4))).await;
+    assert_eq!((services_of(&list, site_a), services_of(&list, MOCK_SITE)), (Some((4, 1)), Some((4, 4))));
+
+    // 代理自己的日志只有一份，在默认站点的 agent 来源里；别的站点的事带着站点的名字
+    let agent = log_lines(addr, "/v1", "agent").await;
+    assert!(has_line(&agent, LogLevel::Info, &[a_tag.as_str(), "起来了：文件夹 sites"]), "{agent:?}");
+    assert!(has_line(&agent, LogLevel::Info, &[b_tag.as_str(), "起来了：文件夹 sites"]), "{agent:?}");
+    assert!(has_line(&agent, LogLevel::Warn, &[gone_tag.as_str(), "文件夹不在了", "目录丢失"]), "{agent:?}");
+    assert!(has_line(&agent, LogLevel::Info, &[a_tag.as_str(), "：任务 1（", "收下"]), "{agent:?}");
+    assert!(log_lines(addr, &pa, "agent").await.is_empty(), "别的站点的 agent 来源是空的");
+
+    // 文件夹不在的站点：带着它的名字来是「没有这个站点」，提示里说原因；不替它把文件夹建回来
+    let r = get(addr, &format!("{pgone}/status")).await;
+    assert_eq!(r.outcome(), want(404, proto::site_error_code::SITE_NOT_FOUND));
+    assert!(r.json::<proto::ErrorBody>().message.contains("文件夹不在了"), "{}", r.body);
+    assert_eq!(post(addr, &format!("{pgone}/jobs"), r#"{"kind":"doctor"}"#).await.outcome(), want(404, proto::site_error_code::SITE_NOT_FOUND));
+    assert!(!gone_root.exists(), "文件夹不在的站点，不替它把文件夹建回来");
+
+    // 升级这一组只对默认站点开放：带着别的站点的名字来一律 501，不悄悄落到默认站点上；不验签就拒，没带签名也不是 403
+    for path in ["services/versions", "upgrade/inventory", "upgrade/history"] {
+        assert_eq!(get(addr, &format!("{pa}/{path}")).await.outcome(), want(501, proto::error_code::NOT_SUPPORTED), "{path}");
+    }
+    let r = post(addr, &format!("{pa}/upgrade/nonce"), "").await;
+    assert_eq!(r.outcome(), want(501, proto::error_code::NOT_SUPPORTED));
+    assert!(r.json::<proto::ErrorBody>().message.contains(site_a), "提示里说是哪个站点：{}", r.body);
+    assert_eq!(post(addr, &format!("{pa}/services/rollback"), r#"{"service":"backend"}"#).await.outcome(), want(501, proto::error_code::NOT_SUPPORTED));
+    for kind in ["upgrade", "rollback", "upgrade_agent"] {
+        let body = format!(r#"{{"kind":"{kind}","confirm":true,"args":{{"upgrade":{{"session":"u20261113-031200-abcd"}}}}}}"#);
+        assert_eq!(post(addr, &format!("{pa}/jobs"), &body).await.outcome(), want(501, proto::error_code::NOT_SUPPORTED), "{kind}");
+    }
+    assert_eq!(jobs_at(addr, &pa).await.len(), 1, "被拒的升级任务不进任务表");
+    // 同样的路径带着默认站点的名字来，和不带站点时一样答
+    let pd = via(MOCK_SITE);
+    for (m, path) in [("GET", "services/versions"), ("GET", "upgrade/inventory"), ("POST", "upgrade/nonce")] {
+        let body = (m == "POST").then_some("");
+        let plain = call(addr, m, &format!("/v1/{path}"), Some(TOKEN), body).await;
+        let named = call(addr, m, &format!("{pd}/{path}"), Some(TOKEN), body).await;
+        assert!(plain.status != 501 && named.status == plain.status, "{m} {path}：不带站点 {}，带默认站点的名字 {}", plain.status, named.status);
+    }
+
+    // 审计：带着登记的站点来的，记下是哪个站点；默认站点的不带这一项。被拒的升级请求里只读的不记，写的记实际发来的路径
+    let rows = audit_rows(&root);
+    let a_start = rows.iter().find(|v| v["action"] == "job.start" && v["result"] == "accepted").expect("站点 A 的任务进审计");
+    assert_eq!((audit_site(a_start), a_start["job_id"].as_u64()), (Some(site_a), Some(1)));
+    assert!(rows.iter().any(|v| v["action"] == "job.doctor" && v["result"] == "busy" && audit_site(v) == Some(site_a)), "站点 A 在忙时被拒的那一次");
+    assert!(rows.iter().any(|v| v["action"] == "job.doctor" && v["result"] == "accepted" && audit_site(v) == Some(site_b)), "站点 B 的任务");
+    assert!(rows.iter().any(|v| v["action"] == "job.doctor" && v["result"] == "accepted" && audit_site(v).is_none()), "默认站点的任务不带 site");
+    let refused: Vec<&serde_json::Value> = rows.iter().filter(|v| v["action"] == "site.default_only").collect();
+    assert!(refused.iter().all(|v| v["result"] == "not_supported" && audit_site(v) == Some(site_a)), "{refused:?}");
+    let refused_paths: Vec<String> = refused.iter().map(|v| v["args"]["path"].as_str().unwrap_or_default().to_string()).collect();
+    assert_eq!(refused_paths, vec![format!("{pa}/upgrade/nonce"), format!("{pa}/services/rollback")]);
+    for kind in ["upgrade", "rollback", "upgrade_agent"] {
+        let action = format!("job.{kind}");
+        assert!(rows.iter().any(|v| v["action"] == action.as_str() && v["result"] == "not_supported" && audit_site(v) == Some(site_a)), "{kind}");
+    }
+
+    // info：带着站点来，说的是那个站点；升级那几项能力只对默认站点报。多站点这一项这一版还不报（还不能新建）
+    let plain: proto::AgentInfo = get(addr, "/v1/info").await.json();
+    let at_a: proto::AgentInfo = get(addr, &format!("{pa}/info")).await.json();
+    assert_eq!((&at_a.instance, at_a.mock, at_a.root.as_str()), (&plain.instance, true, a_root.display().to_string().as_str()));
+    let default_only = ["services.versions", "services.push", proto::CAP_UPGRADE, proto::CAP_UPGRADE_SKIP_INSTALLED];
+    assert!(default_only.iter().all(|cap| plain.caps.iter().any(|c| c.as_str() == *cap)), "{:?}", plain.caps);
+    let kept: Vec<String> = plain.caps.iter().filter(|c| !default_only.contains(&c.as_str())).cloned().collect();
+    assert_eq!(at_a.caps, kept, "别的能力和默认站点一样（都是模拟后端）");
+    assert!(!plain.caps.iter().any(|c| c == proto::CAP_SITES));
+
+    // 关掉再起（同一个根）：各站点读回自己的任务和任务输出，编号各自接着编；登记表还是一个字节不动
+    h.shutdown().await;
+    let (factory, made) = recording_factory();
+    let h = start_with_factory(&root, factory).await;
+    let addr = h.local_addr();
+    assert_eq!(made.lock().unwrap().len(), 2);
+    assert_eq!(jobs_at(addr, &pa).await, vec![(1, JobKindName::Start)]);
+    assert_eq!(jobs_at(addr, &pb).await, vec![(1, JobKindName::Doctor)]);
+    assert_eq!(jobs_at(addr, "/v1").await, vec![(1, JobKindName::Doctor)]);
+    let restored: Vec<String> = log_lines(addr, &pa, "job").await.into_iter().take(a_out.len()).map(|l| l.text).collect();
+    assert_eq!(restored, a_out, "站点 A 重起前的任务输出放回了它自己的「任务」日志");
+    assert_eq!((submit(addr, &pa, r#"{"kind":"doctor"}"#).await, submit(addr, &pb, r#"{"kind":"doctor"}"#).await), (2, 2), "编号各自接着编");
+    let agent = log_lines(addr, "/v1", "agent").await;
+    for tag in [&a_tag, &b_tag] {
+        assert!(has_line(&agent, LogLevel::Info, &[tag.as_str(), "读回 1 个任务，下一个编号 2"]), "{tag}：{agent:?}");
+    }
+    assert!(!gone_root.exists());
+    assert_eq!(registry_bytes(&root), registry, "登记表一个字节不动");
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 登记表读不懂（这里是格式版本比代理认得的新）：这次只当这台机器只有安装根一个站点，记一条错误；
+/// 文件原样留着，不当成空表去覆盖；工厂不调，登记着的那个站点的文件夹里什么都不写。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_registry_leaves_only_the_default_site() {
+    let root = temp_root("bad-registry");
+    let name = "Yard-B";
+    let folder = add_site(&root, name, true);
+    let text = format!("version = 99\n\n[[site]]\nname = '{name}'\ndir = '{name}'\n");
+    std::fs::write(sites::registry_path(&root), &text).unwrap();
+    let (factory, made) = recording_factory();
+    let h = start_with_factory(&root, factory).await;
+    let addr = h.local_addr();
+
+    let list = site_list(addr).await;
+    assert_eq!(list.iter().map(|s| (s.name.as_str(), s.is_default)).collect::<Vec<_>>(), vec![(MOCK_SITE, true)]);
+    assert!(made.lock().unwrap().is_empty(), "工厂不该被调：{:?}", made.lock().unwrap());
+    assert_eq!(get(addr, &format!("{}/status", via(name))).await.outcome(), want(404, proto::site_error_code::SITE_NOT_FOUND));
+    let agent = log_lines(addr, "/v1", "agent").await;
+    assert!(has_line(&agent, LogLevel::Error, &["站点登记表", "格式版本是 99", "登记表没有动"]), "{agent:?}");
+    assert_eq!(registry_bytes(&root), text.as_bytes(), "读不懂的登记表原样留着");
+    assert!(!folder.join("run").exists(), "没建起来的站点，文件夹里什么都不写");
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 登记表里有站点，但起代理时没带后端工厂：只管安装根这一个站点，记一条警告；登记表和那个站点的文件夹都不动。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_factory_registered_sites_are_left_alone() {
+    let root = temp_root("registry-no-factory");
+    let name = "Yard-B";
+    let folder = add_site(&root, name, true);
+    let registry = registry_bytes(&root);
+    let h = start_mock(&root, FixtureName::RunningHealthy).await;
+    let addr = h.local_addr();
+    assert!(!h.multi_site());
+
+    let list = site_list(addr).await;
+    assert_eq!(list.iter().map(|s| (s.name.as_str(), s.is_default)).collect::<Vec<_>>(), vec![(MOCK_SITE, true)]);
+    assert_eq!(get(addr, &format!("{}/status", via(name))).await.outcome(), want(404, proto::site_error_code::SITE_NOT_FOUND));
+    let agent = log_lines(addr, "/v1", "agent").await;
+    assert!(has_line(&agent, LogLevel::Warn, &["登记表里有 1 个站点", "没带后端工厂"]), "{agent:?}");
+    assert_eq!(registry_bytes(&root), registry, "登记表一个字节不动");
+    assert!(!folder.join("run").exists(), "没建起来的站点，文件夹里什么都不写");
 
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
