@@ -29,7 +29,9 @@ use crate::data_interface::generation_root::{
 };
 use crate::data_interface::model_read_route::{MemoryReason, ModelReadRoute};
 use crate::data_interface::model_source::RootDbError;
-use crate::data_interface::node_generate_ingest::{DataIngestBlock, Probes, Target};
+use crate::data_interface::node_generate_ingest::{
+    DataIngestBlock, NodeEnqueueOutcome, Probes, Target,
+};
 use crate::fast_model::node_diff_summary::{
     DiffScope, DiffStatus, DiffSummaryReport, StatusCounts, confirm_gate, confirm_threshold_units,
     node_diff_summary,
@@ -973,13 +975,7 @@ pub async fn node_model_status<P: Probes>(
         .map_err(|error| NodeStatusError::new("SOURCE_NOT_FOUND", format!("{error:#}")))?;
     let mut units = unit_facts(&scope);
     hydrate_durable_unit_facts(&library, &mut units).await;
-    let target = Target {
-        dbnum: scope.dbnum,
-        db_type: scope.db_type.clone(),
-        selected: scope.node,
-        roots: scope.roots.clone(),
-        file_latest_sesno: scope.file_latest_sesno,
-    };
+    let target = target_of(&scope);
     let (judged, data_ingest) = tokio::join!(
         tokio::task::spawn_blocking(move || {
             let (judgement, windows_cached) = judge_on_files(&scope, &library, &units);
@@ -1004,6 +1000,54 @@ pub async fn node_model_status<P: Probes>(
         cached: scope_cached && windows_cached,
         elapsed_ms: started.elapsed().as_millis(),
         warnings: judgement.warnings,
+    })
+}
+
+/// 「数据」一块判的对象：选中节点所在的库、选中节点与这次范围内的生成根。
+fn target_of(scope: &NodeScope) -> Target {
+    Target {
+        dbnum: scope.dbnum,
+        db_type: scope.db_type.clone(),
+        selected: scope.node,
+        roots: scope.roots.clone(),
+        file_latest_sesno: scope.file_latest_sesno,
+    }
+}
+
+/// `POST /api/v1/node/data-ingest` 的回执（Spec 041 FR-020）：选中节点所在的库与「数据」一块。
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeDataIngest {
+    /// `a/b`
+    pub refno: String,
+    pub dbnum: u32,
+    pub data_ingest: DataIngestBlock,
+}
+
+/// 入口：人确认后带出节点所属库（Spec 041）。只定库、不读模型侧的文件；判定与只读检查和生成预检同一份，
+/// 走到 `would_enqueue` 才调 `enqueue`。
+pub(crate) async fn node_data_ingest<P, E, F>(
+    tree: Arc<DirectTreeService>,
+    node: RefNo,
+    probes: &P,
+    enqueue: E,
+) -> Result<NodeDataIngest, NodeStatusError>
+where
+    P: Probes,
+    E: FnOnce(u32) -> F,
+    F: std::future::Future<Output = NodeEnqueueOutcome>,
+{
+    let (scope, _) = tokio::task::spawn_blocking(move || node_scope(&tree, node))
+        .await
+        .map_err(|error| {
+            NodeStatusError::new("internal", format!("节点定库线程异常退出: {error}"))
+        })??;
+    let target = target_of(&scope);
+    let data_ingest =
+        crate::data_interface::node_generate_ingest::ingest_block(&target, probes, enqueue).await;
+    Ok(NodeDataIngest {
+        refno: refno_text(scope.node),
+        dbnum: scope.dbnum,
+        data_ingest,
     })
 }
 

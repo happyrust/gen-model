@@ -19,6 +19,7 @@
 > 未提交改动）。`batch_scheduler.rs`、`task_registry.rs`、`initialization_phase.rs`、`model_read_route.rs`、`options.rs`、
 > `persist_writer.rs`、`dbnum_initialize.rs`、`baseline_ingest.rs` 当前是干净的。下文的行号都是写计划时工作区里的行号，树在变，
 > 动手时以函数名为准。别人那段不起作用的补写代码（`root_attribute_backfill.rs` 及其调用）只读不改。
+> （2026-11-19 修订：用户定删掉，P2 实测前已删去只属于它的 4 处、不提交，见 spec「已定事项」第 6 项。）
 >
 > **批准时复核（2026-11-19）**：HEAD 已到 `a22c9fb57`，与远端 `refactor` 同步——其间并入了远端 17 个提交（MBD 与 direct-store 补漏；
 > `options.rs` 因此改了 8 行，与本功能无关，仍是干净的），面板一侧 036 / 038 的改动已提交并推送（`029f229d0`、`0140d6bb4`），
@@ -367,6 +368,20 @@ SC-013、SC-014 的数进证据；SC-014 超过 5% 先回报。
   重号、回退、前置系统库）只在新接口的回执里。
 - **P2**：入队入口不变（`enqueue_node_generation_ingest`）；HTTP 侧新增一条 `POST`（暂名 `/api/v1/node/data-ingest`，请求只有 `refno`），
   由它调入队入口、写回执；路由表（`src/web_service/mod.rs`）加一行。
+- **P2 实施时定下的几处**（2026-11-19）：
+  - 队列行上的节点来源标记（`node_origin`）随 P3 一起做：P2 排出的行与人工执行的行一样，队列暂停时只是排着（回执如实写，
+    `released_under_pause = false`）。
+  - 首次导入还是增量，取预检那份判定；新接口不另判。
+  - 「全排或不排」：目标库或任何一个前置库（元数据、元件库）记了一条「没排」，就在活动闸之前整次早退；只对目标库算数的跳过
+    （已是最新、配置为仅记录并跳过）不挡前置库。
+  - `already_covered` 按入队之后这个库的队列事实报（被哪条在跑 / 排着的批次覆盖）。
+  - 入队走共用的 `BatchScheduler::enqueue`，真实触发照旧给进程上弦（`arm_auto_work`）；人工执行之后那三件事（目录版本对账、
+    生成器对账、模型追平重排）不做。
+  - `file_unreadable` 在 P2 的扫描入队里没有产生处，取值留着；`watermark_unreadable` 放宽为「这个库的入库状态读写失败
+    （水位、扫描观察或有没有数据）」。
+  - HTTP 处理函数放在 `src/web_service/node_model_status.rs`（与预检同一套记录号解析与错误映射），`handlers.rs` 不碰。
+  - 隔离环境的行数参照改用 T206 里同一份程序、全新库走手动初始化的那遍（`t206m`）：P0 的数是早一版程序量的，7997 房间边
+    差 13 条，与 041 无关（证据 §8）。
 - **P3 – P6**：不变。接口文档的改动从 §4.5（节点生成）挪到 §4.5.3（生成预检）与新接口一节；§4.12 那一句改为
   「节点生成自己不进队列；入库只在人确认之后经新接口排」。
 - **新增 P7 模型树前端（plant3d-web，另一个仓库）**：

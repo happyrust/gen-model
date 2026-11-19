@@ -669,6 +669,11 @@ async fn serve_with_ready(
             "/api/v1/node/model-status",
             get(node_model_status::node_model_status),
         )
+        // 人确认后带出节点所属库（Spec 041，ADR-103）：与生成预检同一份判定与只读检查，走到底才扫描入队。
+        .route(
+            "/api/v1/node/data-ingest",
+            post(node_model_status::node_data_ingest),
+        )
         // 构件属性时点查询（Requirement 6.13）：与 `model/history/query tool=attributes` 同一个
         // 渲染器，但不经快照回执。
         .route(

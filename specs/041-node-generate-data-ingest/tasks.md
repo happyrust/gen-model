@@ -11,6 +11,8 @@
 `e3d_collector.rs`（6 处）、`scripts/stack/stack.ps1`（19 处）、`docs/specs/web-service-api.md`（14 处）、`CONTEXT.md`（2 处）。
 行号活不过一小时——下面一律用函数名 / 字面量定位。动每份共享文件之前先看 `git diff -- <文件>`，不回退、不改写别人的块。
 别人那段不起作用的补写代码（`root_attribute_backfill.rs` 及其调用）只读不改。
+（2026-11-19 修订：用户定删掉，P2 实测前已删去只属于它的 4 处、不提交；可套回的补丁在
+`output\spec041\patches\root-attribute-backfill-removed.patch`。此后全量测试不再有那 1 条已知失败。见 spec「已定事项」第 6 项。）
 
 **cargo**：一律经编译锁（`output\ops\with-build-lock.ps1`，`-Jobs 2`），不用 `cargo clean`。下文只写 cargo 参数；后端在仓根跑，
 面板的三个包在 `tools/deploy-dash` 这个工作区里跑。`node` 的两条命令（网页单测、`build.js`）不占编译锁。
@@ -120,25 +122,59 @@
 
 ## P2：入队入口（节点来源），不含暂停放行
 
-- [ ] T201 `manual_update.rs`：`enqueue_manual_update_with` 的函数体整体挪进一个带来源参数的内层函数（位置见上面的约定），
+- [x] T201 `manual_update.rs`：`enqueue_manual_update_with` 的函数体整体挪进一个带来源参数的内层函数（位置见上面的约定），
       原入口变成传「人工」来源的包装，行为不变。
-- [ ] T202 新入口 `enqueue_node_generation_ingest(project, mdb, dbnum, origin)`，与人工入口共用内层函数。节点来源的五处不同：不清失败账、
+      **结果**：内层函数 `enqueue_from_scan(…, source)`，来源 `EnqueueSource`（人工 / 节点）；`enqueue_manual_update_with` 传人工来源。
+      人工执行的现有测试（`manual_update` 140 条）全过。
+- [x] T202 新入口 `enqueue_node_generation_ingest(project, mdb, dbnum, origin)`，与人工入口共用内层函数。节点来源的五处不同：不清失败账、
       不放开模型重试、已停的库跳过并带出上次失败、文件回退不自动清库重建（只报 `file_rolled_back`）、每个库给出结构化结果
       （`out_of_scope`、`no_candidate_file`、`duplicate_files`、`file_identity_blocked`、`file_rolled_back`、`file_unreadable`、
       `watermark_unreadable`、`up_to_date_rows_missing`、`parked_after_failures`、`prerequisite_blocked`、`enqueued`、`merged`、
       `already_covered`）。「全排或不排」：目标库排不出行，或任何一个系统库被阻断 / 回退 / 已停，就一行不排、不开新一轮初始化。
       处理层不触发人工入口附带的三件事（元件库版本对账、生成器对账、模型追平重排）。
-- [ ] T203 `node_generate_ingest.rs` 的编排（plan.md 第 3 节的顺序，任一步有结论就停）：开关 / 形态 → 判定 → 队列快照（在跑 →
+      **结果**：`enqueue_node_generation_ingest` 只点名目标库，前置库按子集规则一起带出。分叉只在 `source` 的几处：回退记下就跳过
+      （在改写成整库重建之前）；模型侧重试只对人工放；失败账只对人工清；停自动重跑的库在定窗口之前跳过；逐库「没排」记进
+      `NodeEnqueueLedger`，目标库或任何前置库记过一条，就在活动闸之前整次早退（一行不排、不开新一轮）。只对目标库算「没排」的跳过：
+      已是最新、配置为仅记录并跳过（前置库这样不挡，与人工执行一样）。实施时定下两处取值：`file_unreadable` 在 P2 的扫描入队
+      里没有产生处，取值留着；`watermark_unreadable` 放宽为「这个库的入库状态读写失败（水位、扫描观察或有没有数据）」，三处读写
+      失败都归它。
+- [x] T203 `node_generate_ingest.rs` 的编排（plan.md 第 3 节的顺序，任一步有结论就停）：开关 / 形态 → 判定 → 队列快照（在跑 →
       `already_running`；排着且带标记，或排着、无标记、队列没暂停且没挂起 → `already_queued`；排着、无标记、队列暂停或行挂起 → 往下走）
       → 失败账窥视（`parked_after_failures`）→ `check_room_init_gate(false)`（`room_init_loading` / `room_init_degraded` /
       `room_init_blocked`）→ 执行范围（`update_scope` + `admits`，`out_of_scope`）→ `options::data_incremental()` 关 →
       `data_incremental_off` → 扫描 + 入队。情形 (b) 文件没有更新的会话 → `up_to_date_rows_missing`，不清库。
-- [ ] T204 （已改，见文末）`handlers.rs` 把判定接到入队；队列暂停时行只是排着，回执如实写「已排队，队列暂停中」（放行在 P3）。
-- [ ] T205 测试：人工入口的现有测试全部照旧通过；节点来源每一种结果各一条；「已停的库不清账」「回退不清库」「系统库过不去则一行不排、
+      **结果**：编排是 `node_generate_ingest::ingest_block`：与预检同一份判定、同一条只读检查链（P1 的 `preflight`），走到
+      `would_enqueue` 才调入队，其余结论原样带回、不入队。首次导入还是增量取预检那份判定（`intent`）。入队之后再看一眼这个库的
+      队列行：回执给 `enqueued` / `merged` / `already_covered`（按入队之后的队列事实：被哪条在跑 / 排着的批次覆盖）、任务号、前置库
+      各自的任务号；`released_under_pause` 在 P3 之前恒为 false。
+- [x] T204 （已改，见文末）`handlers.rs` 把判定接到入队；队列暂停时行只是排着，回执如实写「已排队，队列暂停中」（放行在 P3）。
+      **结果（按文末修订做）**：`POST /api/v1/node/data-ingest`，请求体 `{"refno": "a/b", "project"?, "mdb"?}`。处理函数在
+      `src/web_service/node_model_status.rs`，与预检同一套记录号解析与错误映射（缺、空都回 `INVALID_REFNO`）；开关关、本形态不入库、
+      排不了都回 200，结论在 `data_ingest.libraries[0]`（`action` / `reason` / `message`）。入口 `fast_model::node_model_status::node_data_ingest`
+      只定库、不读模型侧文件；路由表只在 POST 上挂一次；`handlers.rs` 不碰。入队走共用的 `BatchScheduler::enqueue`，真实触发
+      照旧给进程上弦（`arm_auto_work`）；人工执行之后那三件事不做。
+- [x] T205 测试：人工入口的现有测试全部照旧通过；节点来源每一种结果各一条；「已停的库不清账」「回退不清库」「系统库过不去则一行不排、
       不开新一轮」；钉激活门顺序的那条继续通过。
-- [ ] T206 （已改，见文末）隔离环境，增量同步**开着**：对一个没入过库的库做节点生成 → 入库做完；与另一套全新环境里按库初始化的结果比对各表行数
+      **结果**：新增 10 条。`node_generate_ingest` 7 条：`the_ledger_enqueues_all_or_nothing`、
+      `the_outcome_names_the_target_before_its_prerequisites`、`the_outcome_reads_where_the_target_landed`、`only_a_would_enqueue_reaches_the_enqueue`、
+      `the_receipt_says_where_the_enqueue_went`、`a_refused_enqueue_names_the_library_that_blocked_it`、源码钉 `only_the_new_endpoint_enqueues_for_a_node`。
+      接口层 2 条：`both_endpoints_parse_the_refno_the_same_way`、`the_new_endpoint_is_routed_once_as_a_post`。`manual_update` 源码钉 1 条
+      `a_node_enqueue_shares_the_manual_scan_and_branches_only_where_it_must`（回退在改写成整库重建之前跳过、模型重试只对人工放、停自动重跑的库
+      在定窗口之前跳过、失败账只对人工清、全排或不排的早退在活动闸之前）。扫描入队要真实工程文件，「每一种结果」在这一层用账本
+      与回执的纯函数测，逐一注入留到 T603（SC-007）。人工执行的现有测试与钉激活门顺序的那几条照旧通过。
+- [x] T206 （已改，见文末）隔离环境，增量同步**开着**：对一个没入过库的库做节点生成 → 入库做完；与另一套全新环境里按库初始化的结果比对各表行数
       （SC-002 第一遍）；量触发那一次接口多等的时间（SC-009）。多等超过 2 秒先回报（D4 的备选：设上限，超时回执写「还在判」并指向健康信息）。
-- [ ] T207 P2 阶段门：`test --lib manual_update`、`test --lib increment_manager`、`test --lib batch_scheduler`；比对结果进证据。导补丁 `p2.patch`。
+      **结果**（2026-11-19 13:55 – 14:20，后端 `0.1.47+gfe378b1f0e3f` 调试版，日志 `output\spec041\logs\t206*`，证据 §8）：预检 97 ms；
+      新接口 105 ms 返回（SC-009 ✓），一次排 18 批（7997 + 17 个前置库，各带任务号）；18 批全成，共 259.5 秒；7997 终态已初始化、
+      448/448、in_sync；再调 3 次都回 `none`、队列 0。SC-002 第一遍：同一份程序、全新库走手动初始化（`t206m`），以及先在节点上
+      生成再调新接口（`t206g`，与 P0 同样的起始状态），三遍 18 个库的「初始化完成」汇总行除耗时外逐字一致（7997：pe 170086、
+      根 6772、记录 69173、房间边 67955，两路写入字节相同），215 间房逐间构件数一致（合计 57733）。与 P0（03:26 编的发布版）对照：
+      17 个前置库一致；7997 房间边 67942 → 67955（+13），其余一致。同程序的三遍对照排除了 041 的改动与 P0 的起始状态，
+      差在程序版本，不在 041 范围；之后各阶段对行数用 `t206m` 的数做参照。整体比 P0 慢 2 – 3 倍是因为调试版。
+- [x] T207 P2 阶段门：`test --lib manual_update`、`test --lib increment_manager`、`test --lib batch_scheduler`；比对结果进证据。导补丁 `p2.patch`。
+      **结果**：三组都在全量里跑过且全过（`manual_update` 140、`increment_manager` 83、`batch_scheduler` 22，日志 `rab-*`）。全量
+      3475 过 / 0 败 / 171 忽略（删掉 `root_attribute_backfill` 之后；删之前 `p2x` 是 3480 / 1 / 171，那 1 条正是它自带的测试）。
+      比对结果进证据 §8。补丁 `output\spec041\patches\p2.patch`（对着 P1 提交之后重拍的留底导）。
 
 ## P3：暂停时的放行、健康信息、重启语义
 
