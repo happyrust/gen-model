@@ -478,6 +478,7 @@ function renderStatus(st) {
   renderServices(st, ctx);
   renderRoom(st);
   syncRoomGate();
+  syncRoomsView();
   renderFooter(st);
   renderFleetSidebar();
   Tip.sync();
@@ -525,6 +526,7 @@ function renderEmpty(cs) {
   if (tbody._h !== html) { tbody.innerHTML = html; tbody._h = html; }
   renderRoom(null);
   syncRoomGate();
+  syncRoomsView();
   setText('top-host', activeBase ? hostOf(activeBase) : location.host);
   setHidden('top-proj', true);
   setText('foot-left', '运行目录 —');

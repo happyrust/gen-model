@@ -196,6 +196,8 @@ struct Sim {
     room_runs: u32,
     /// 重新初始化每一步隔多久（[`mock_room_step`]）。
     room_step: Duration,
+    /// 读房间清单时的答复（[`crate::mock_rooms`]），跟着上面这些房间状态走。
+    room_list: crate::mock_rooms::MockRooms,
     upgrade_fail: Option<String>,
     upgrade_busy_until: Option<Instant>,
     injected_up_fail_once: bool,
@@ -377,6 +379,7 @@ impl Sim {
             room_reinit: None,
             room_runs: 0,
             room_step: mock_room_step(),
+            room_list: crate::mock_rooms::MockRooms::from_env(),
             upgrade_fail: opts.upgrade_fail.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()),
             upgrade_busy_until: (opts.upgrade_busy_secs > 0).then(|| now + Duration::from_secs(opts.upgrade_busy_secs as u64)),
             injected_up_fail_once: false,
@@ -448,6 +451,17 @@ impl Sim {
                     .map(|&(dbnum, initialized, name, file_size)| DbnumRow { dbnum, initialized, db_type: "DESI".into(), name: name.into(), file_size, pieces: initialized.then_some(48) })
                     .collect();
                 self.send(BackendEvent::Dbnums(rows));
+            }
+            BackendCommand::ListRooms => {
+                let now = crate::mock_rooms::Now {
+                    backend_running: self.svcs[1].state == SvcState::Ok,
+                    status: &self.room_status,
+                    error: &self.room_error,
+                    rooms: self.room_rooms,
+                    runs: self.room_runs,
+                };
+                let read = self.room_list.read(now);
+                self.send(BackendEvent::Rooms(Box::new(read)));
             }
             BackendCommand::SetIncrements(on) => {
                 self.paused = !on;
@@ -845,6 +859,8 @@ impl Sim {
         h.room_funnel = self.room_funnel;
         h.room_rule = self.room_rule.clone();
         h.room_reinit = self.room_reinit.clone();
+        // 模型就绪才有代号；网页靠它变没变来判断手上的清单是不是旧的
+        h.room_generation = if self.room_status == "ready" { crate::mock_rooms::generation(self.room_runs) } else { String::new() };
     }
 
     fn begin_step(&mut self, step: Step) -> f64 {
@@ -1630,5 +1646,70 @@ mod tests {
         let h = room_health(&sim);
         assert!(h.room_reinit.is_none() && h.room_rooms == 12 && !h.room_busy());
         assert_eq!(room_run(&mut sim, &mut rx).exit_code, 0);
+    }
+
+    // ───────── 房间清单：跟着上面那套房间脚本走（清单本身的单测在 `mock_rooms.rs`） ─────────
+
+    /// 读一次房间清单。
+    fn room_list(sim: &mut Sim, rx: &mut EventStream) -> proto::RoomsRead {
+        while rx.try_recv().is_some() {}
+        sim.handle(BackendCommand::ListRooms);
+        while let Some(ev) = rx.try_recv() {
+            if let BackendEvent::Rooms(read) = ev {
+                return *read;
+            }
+        }
+        panic!("读清单应当有答复");
+    }
+
+    #[test]
+    fn room_list_follows_the_room_script() {
+        use proto::rooms_state as state;
+        let (mut sim, mut rx) = room_sim();
+
+        // 就绪：清单和卡片上的数对得上，代号就是状态里那一个
+        let (first, h) = (room_list(&mut sim, &mut rx), room_health(&sim));
+        assert_eq!(first.state, state::OK);
+        assert_eq!((first.rooms.len() as u32, first.rooms.iter().map(|r| r.panel_count).sum::<u32>()), (h.room_rooms, h.room_panels_total));
+        assert!(!h.room_generation.is_empty());
+        assert_eq!(first.generation, h.room_generation);
+
+        // 重新初始化一触发，模型就在装载：清单答「正在初始化」，状态里不带代号
+        sim.handle(BackendCommand::RebuildRooms);
+        let (busy, h) = (room_list(&mut sim, &mut rx), room_health(&sim));
+        assert_eq!((busy.state.as_str(), busy.reason.as_str(), busy.rooms.len()), (state::INITIALIZING, "房间模型正在初始化", 0));
+        assert_eq!(h.room_generation, "");
+
+        // 这一趟走完（做成）：还是那 12 间，代号换了
+        let mut at = Instant::now();
+        for _ in 0..40 {
+            if sim.job.is_none() {
+                break;
+            }
+            at += Duration::from_secs(60);
+            sim.advance_job(at);
+        }
+        assert!(sim.job.is_none(), "40 步之内应当收尾");
+        let (second, h) = (room_list(&mut sim, &mut rx), room_health(&sim));
+        assert_eq!((second.state.as_str(), second.rooms.len()), (state::OK, 12));
+        assert_eq!(second.generation, h.room_generation);
+        assert_ne!(second.generation, first.generation);
+
+        // 第 2 趟失败：答「未通过」，原因就是卡片上那一句
+        room_run(&mut sim, &mut rx);
+        let (blocked, h) = (room_list(&mut sim, &mut rx), room_health(&sim));
+        assert!(!h.room_error.is_empty() && h.room_generation.is_empty());
+        assert_eq!((blocked.state.as_str(), blocked.reason.as_str(), blocked.rooms.len()), (state::BLOCKED, h.room_error.as_str(), 0));
+
+        // 第 3 趟做成但一间房也没有：空清单，不是出错
+        room_run(&mut sim, &mut rx);
+        let (none, h) = (room_list(&mut sim, &mut rx), room_health(&sim));
+        assert_eq!((none.state.as_str(), none.rooms.len(), h.room_rooms), (state::OK, 0, 0));
+        assert_eq!(none.generation, h.room_generation);
+
+        // 服务都停着：答「后端没有运行」
+        sim.apply_fixture(FixtureName::Stopped);
+        let down = room_list(&mut sim, &mut rx);
+        assert_eq!((down.state.as_str(), down.reason.as_str(), down.rooms.len()), (state::BACKEND_DOWN, "后端没有运行", 0));
     }
 }

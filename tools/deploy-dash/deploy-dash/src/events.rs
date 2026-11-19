@@ -99,6 +99,7 @@ pub use shared_str::SharedString;
 use crate::model::{
     BackendJobs, DbnumRow, DoctorReport, HistorySeed, JobKind, MetricSample, StackSnapshot, Svc,
 };
+use crate::room_list::RoomsRead;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogSource {
@@ -181,6 +182,8 @@ pub enum UiEvent {
     /// `down` 退出码 6：后端在忙，什么都没停。界面弹确认框，确认后再发 `Down { force: true }`。
     DownBusy { reasons: Vec<String> },
     Dbnums(Vec<DbnumRow>),
+    /// 读了一次房间清单的结果（每个 `Command::ListRooms` 必有一个）。只给网页的「房间」页用，桌面窗口版不处理。
+    Rooms(Box<RoomsRead>),
     UpdatePreview(Vec<(u32, u32)>),
     HistorySeed(Box<HistorySeed>),
 }

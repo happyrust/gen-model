@@ -41,6 +41,7 @@ const JS_MODULES = [
   'c2-status.js',
   'c3-actions.js',
   'd-dbnums.js',
+  'd2-rooms.js',
   'e-jobs.js',
   'f-svc.js',
   'f2-config.js',

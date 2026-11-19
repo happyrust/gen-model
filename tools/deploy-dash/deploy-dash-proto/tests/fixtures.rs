@@ -21,7 +21,7 @@ fn round_trip<T: DeserializeOwned + Serialize>(name: &str) -> T {
 }
 
 /// 端点 → 夹具。新增端点时在这里加一行，`every_fixture_is_covered` 会盯着。
-const COVERED: [&str; 34] = [
+const COVERED: [&str; 35] = [
     "ping.json",
     "info.json",
     "status.json",
@@ -38,6 +38,7 @@ const COVERED: [&str; 34] = [
     "configure-request.json",
     "fs-probe.json",
     "dbnums.json",
+    "rooms.json",
     "queue-switch.json",
     "refresh.json",
     "debug-fault.json",
@@ -79,6 +80,7 @@ fn fixture_constants_match_the_files() {
         ("configure-request.json", f::CONFIGURE_REQUEST),
         ("fs-probe.json", f::FS_PROBE),
         ("dbnums.json", f::DBNUMS),
+        ("rooms.json", f::ROOMS),
         ("queue-switch.json", f::QUEUE_SWITCH),
         ("refresh.json", f::REFRESH),
         ("debug-fault.json", f::DEBUG_FAULT),
@@ -319,6 +321,73 @@ fn room_reinit_fields_are_additive() {
     assert_eq!((r.state.as_str(), r.rooms, r.panels, r.cleared), ("succeeded", Some(215), None, false));
     assert_eq!(partial.room_funnel, Some(RoomFunnel { candidates: 3, keyword_hits: 0, compliant: 0 }));
     assert!(!partial.room_busy());
+}
+
+/// 房间清单（`GET /v1/rooms`）：样例往返；字段少了照样能读；不认识的 `state` / `counts` 取值原样读成字符串；
+/// 构件数「不知道」写出去是 `null`，和 0 分得开。状态里的 `room_generation`：老快照没有也能读，空的不写出。
+#[test]
+fn rooms_list_and_room_generation() {
+    let r: RoomList = round_trip("rooms.json");
+    assert_eq!((r.schema, r.seq, r.at.as_deref()), (SCHEMA, 3, Some("2026-11-19T10:15:42+08:00")));
+    assert!(r.read.is_ok());
+    assert_eq!((r.read.state.as_str(), r.read.counts.as_str()), (rooms_state::OK, rooms_counts::READY));
+    assert_eq!((r.read.reason.as_str(), r.read.counts_reason.as_str()), ("", ""));
+    assert_eq!(r.read.owed_dbnums, Some(vec![8000]));
+    assert_eq!(r.read.generation.len(), 64);
+    let rows = &r.read.rooms;
+    assert_eq!(rows.len(), 5);
+    // 不同库里同一个房间号：两行都在，靠编号和所在库分得开
+    assert_eq!((rows[0].room_num.as_str(), rows[1].room_num.as_str()), ("R101", "R101"));
+    assert_ne!(rows[0].refno, rows[1].refno);
+    assert_eq!((rows[0].dbnum, rows[1].dbnum), (Some(7997), Some(8000)));
+    // 没有名称是空串；所在库答不出是 null
+    assert_eq!((rows[2].name.as_str(), rows[3].dbnum), ("", None));
+    // 0 个构件和「不知道」是两回事，写出去也分得开
+    assert_eq!((rows[2].member_count, rows[4].member_count), (Some(0), None));
+    assert!(encode(&rows[2]).contains(r#""member_count":0"#));
+    assert!(encode(&rows[4]).contains(r#""member_count":null"#));
+    assert_eq!((rows[0].panel_count, rows[0].member_count, rows[4].panel_count), (6, Some(482), 0));
+
+    // 字段少了照样能读：全是缺省值，不会被当成一份可用的清单
+    let bare: RoomList = decode("{}").unwrap();
+    assert_eq!(bare, RoomList::default());
+    assert!(!bare.read.is_ok());
+    assert_eq!((bare.at.clone(), bare.read.owed_dbnums.clone(), bare.read.rooms.len()), (None, None, 0));
+    let row: RoomRow = decode(r#"{"refno":"24381_100"}"#).unwrap();
+    assert_eq!((row.refno.as_str(), row.dbnum, row.panel_count, row.member_count), ("24381_100", None, 0, None));
+
+    // 新代理多出来的取值和字段：取值原样留成字符串（怎么说由面板定），字段忽略，不会整份解析失败
+    let odd: RoomList = decode(r#"{"schema":1,"state":"hibernating","counts":"estimated","brand_new_field":1,"rooms":[{"refno":"24381_100","brand_new_field":2}]}"#).unwrap();
+    assert_eq!((odd.read.state.as_str(), odd.read.counts.as_str(), odd.read.rooms.len()), ("hibernating", "estimated", 1));
+    assert!(!odd.read.is_ok());
+
+    // 读不到清单的回答：不带行，构件数是「不知道」，欠账的库也是「不知道」（null），不是空表
+    let down = RoomList { schema: SCHEMA, agent_version: "0.1.0".into(), at: None, seq: 0, read: RoomsRead::unavailable(rooms_state::BACKEND_DOWN, "后端没有应答") };
+    let text = encode(&down);
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "schema": 1, "agent_version": "0.1.0", "at": null, "seq": 0,
+            "state": "backend_down", "reason": "后端没有应答", "generation": "",
+            "counts": "unknown", "counts_reason": "", "owed_dbnums": null, "rooms": []
+        })
+    );
+    let back: RoomList = decode(&text).unwrap();
+    assert_eq!(back, down);
+
+    // 状态里的房间代号：老快照没有 → 空串，往返之后不多出来；有值照写照读
+    let old: StatusSnapshot = decode(fixtures::STATUS).unwrap();
+    assert_eq!(old.backend.as_ref().unwrap().room_generation, "");
+    let again: serde_json::Value = serde_json::from_str(&encode(&old)).unwrap();
+    assert!(again["backend"].get("room_generation").is_none(), "老快照往返之后多出了 room_generation");
+    let mut s = old.clone();
+    s.backend.as_mut().unwrap().room_generation = r.read.generation.clone();
+    let text = encode(&s);
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json["backend"]["room_generation"], serde_json::json!(r.read.generation));
+    let back: StatusSnapshot = decode(&text).unwrap();
+    assert_eq!(back, s);
 }
 
 #[test]

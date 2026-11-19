@@ -1311,3 +1311,359 @@ async fn auth_before_body_probe_roots_and_svc_upgrade_job_mutex() {
     h2.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// ───────────────────────── 房间清单（GET /v1/rooms） ─────────────────────────
+//
+// 脚本后端不会自己答 `ListRooms`：请求挂着，单测看到命令以后再喂 `BackendEvent::Rooms`。
+
+/// 起一个脚本后端的代理；`wait` = 读房间清单最多等多久（只有「到点」那一条会等满）。
+async fn start_rooms(tag: &str, wait: Duration) -> (PathBuf, AgentHandle, Script) {
+    let root = temp_root(tag);
+    let mut cfg = test_config(&root);
+    cfg.rooms_wait_max = wait;
+    let (h, script) = start_scripted_with(cfg).await;
+    (root, h, script)
+}
+
+fn rooms_ok(generation: &str, n: usize) -> proto::RoomsRead {
+    proto::RoomsRead {
+        state: proto::rooms_state::OK.into(),
+        generation: generation.into(),
+        counts: proto::rooms_counts::READY.into(),
+        owed_dbnums: Some(Vec::new()),
+        rooms: (0..n)
+            .map(|i| proto::RoomRow {
+                refno: format!("24381_{}", 100 + i),
+                // 故意不按房间号排：代理不重排
+                room_num: format!("R{}", 900 - i),
+                name: if i % 2 == 0 { format!("/1RX-RM01-R{}", 900 - i) } else { String::new() },
+                dbnum: if i % 3 == 2 { None } else { Some(7997) },
+                panel_count: i as u32,
+                member_count: if i % 4 == 3 { None } else { Some(10 * i as u64) },
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+fn rooms_unavailable(state: &str, reason: &str) -> proto::RoomsRead {
+    proto::RoomsRead::unavailable(state, reason)
+}
+
+fn list_rooms_sent(script: &Script) -> usize {
+    script.sent().iter().filter(|c| matches!(c, BackendCommand::ListRooms)).count()
+}
+
+/// 等脚本后端收到第 `n` 个 `ListRooms`（请求在另一个任务里挂着）。
+async fn wait_list_rooms(script: &Script, n: usize) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while list_rooms_sent(script) < n {
+        assert!(Instant::now() < deadline, "3 秒内没有等到第 {n} 个 ListRooms");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// 发一个读清单的请求（挂着），等后端收到命令再喂这份结果，返回答复。
+async fn read_rooms(addr: SocketAddr, script: &Script, path: &'static str, read: proto::RoomsRead) -> proto::RoomList {
+    let before = list_rooms_sent(script);
+    let req = tokio::spawn(async move { get(addr, path).await });
+    wait_list_rooms(script, before + 1).await;
+    script.push(BackendEvent::Rooms(Box::new(read)));
+    let r = req.await.unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    r.json()
+}
+
+fn stack_with_generation(generation: &str) -> StackState {
+    let mut st = stack_state(true);
+    st.backend = Some(proto::BackendHealth { status: "ok".into(), room_status: "ready".into(), room_generation: generation.into(), ..Default::default() });
+    st
+}
+
+async fn wait_status(addr: SocketAddr, what: &str, ok: impl Fn(&proto::StatusSnapshot) -> bool) -> proto::StatusSnapshot {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let s: proto::StatusSnapshot = get(addr, "/v1/status").await.json();
+        if ok(&s) {
+            return s;
+        }
+        assert!(Instant::now() < deadline, "3 秒内状态没有变成：{what}");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+async fn wait_generation(addr: SocketAddr, generation: &str) {
+    wait_status(addr, generation, |s| s.backend.as_ref().is_some_and(|b| b.room_generation == generation)).await;
+}
+
+/// ① 第一次读：发出恰好一个 `ListRooms`，结果没到之前请求挂着，喂了事件就拿到清单。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rooms_01_first_read_sends_exactly_one_command_and_waits_for_the_result() {
+    let (root, h, script) = start_rooms("rooms-01", Duration::from_secs(5)).await;
+    let addr = h.local_addr();
+    assert_eq!(list_rooms_sent(&script), 0, "没有人读清单就不发命令");
+
+    let req = tokio::spawn(async move { get(addr, "/v1/rooms").await });
+    wait_list_rooms(&script, 1).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!req.is_finished(), "结果没到之前请求挂着");
+    assert_eq!(list_rooms_sent(&script), 1);
+
+    let read = rooms_ok("g1", 5);
+    script.push(BackendEvent::Rooms(Box::new(read.clone())));
+    let r = req.await.unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains("\"state\":\"ok\"") && !r.body.contains("\"read\""), "读取结果摊在顶层：{}", r.body);
+    let list: proto::RoomList = r.json();
+    assert_eq!((list.schema, list.agent_version.as_str(), list.seq), (proto::SCHEMA, deploy_agent::AGENT_VERSION, 1));
+    assert!(list.at.is_some(), "带收到时刻");
+    assert_eq!(list.read, read, "读取结果原样到达，行的次序不动");
+    assert_eq!(list_rooms_sent(&script), 1, "恰好一个 ListRooms");
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// ② 一分钟内再读：直接给留着的那一份，不再发命令。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rooms_02_second_read_within_a_minute_sends_nothing() {
+    let (root, h, script) = start_rooms("rooms-02", Duration::from_secs(5)).await;
+    let addr = h.local_addr();
+    let first = read_rooms(addr, &script, "/v1/rooms", rooms_ok("", 3)).await;
+
+    let t0 = Instant::now();
+    let again: proto::RoomList = get(addr, "/v1/rooms").await.json();
+    assert!(t0.elapsed() < Duration::from_secs(2), "直接给，不等：{:?}", t0.elapsed());
+    assert_eq!(again, first, "同一份：收到时刻和序号都不变");
+    assert_eq!(list_rooms_sent(&script), 1, "不再发命令");
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// ③ `fresh=1`：不用留着的那一份，再发一次。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rooms_03_fresh_reads_again() {
+    let (root, h, script) = start_rooms("rooms-03", Duration::from_secs(5)).await;
+    let addr = h.local_addr();
+    let first = read_rooms(addr, &script, "/v1/rooms", rooms_ok("", 2)).await;
+    let second = read_rooms(addr, &script, "/v1/rooms?fresh=1", rooms_ok("", 5)).await;
+    assert_eq!(list_rooms_sent(&script), 2, "fresh=1 再发一次");
+    assert_eq!((second.seq, second.read.rooms.len()), (first.seq + 1, 5));
+
+    // fresh=0 不算：照常直接给
+    let third: proto::RoomList = get(addr, "/v1/rooms?fresh=0").await.json();
+    assert_eq!(third, second);
+    assert_eq!(list_rooms_sent(&script), 2);
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// ④ 两个并发请求：只发一个命令，两个都拿到同一份结果。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rooms_04_concurrent_requests_share_one_command() {
+    let (root, h, script) = start_rooms("rooms-04", Duration::from_secs(5)).await;
+    let addr = h.local_addr();
+
+    let a = tokio::spawn(async move { get(addr, "/v1/rooms").await });
+    wait_list_rooms(&script, 1).await;
+    let b = tokio::spawn(async move { get(addr, "/v1/rooms?fresh=1").await });
+    // 给第二个请求时间到达
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!a.is_finished() && !b.is_finished());
+    assert_eq!(list_rooms_sent(&script), 1, "已有一次在飞：第二个请求（即便带 fresh）只等，不再发");
+
+    script.push(BackendEvent::Rooms(Box::new(rooms_ok("", 4))));
+    let (ra, rb) = (a.await.unwrap(), b.await.unwrap());
+    assert_eq!((ra.status, rb.status), (200, 200));
+    let (la, lb): (proto::RoomList, proto::RoomList) = (ra.json(), rb.json());
+    assert_eq!(la, lb, "两个请求拿到同一份");
+    assert_eq!((la.seq, la.read.rooms.len()), (1, 4));
+    assert_eq!(list_rooms_sent(&script), 1);
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// ⑤ 最近一次不是 `ok`：下一次读（不带 `fresh`）也会再发。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rooms_05_a_result_that_is_not_ok_is_not_reused() {
+    let (root, h, script) = start_rooms("rooms-05", Duration::from_secs(5)).await;
+    let addr = h.local_addr();
+    let first = read_rooms(addr, &script, "/v1/rooms", rooms_unavailable(proto::rooms_state::INITIALIZING, "房间模型正在初始化")).await;
+    assert_eq!((first.read.state.as_str(), first.read.reason.as_str(), first.seq), ("initializing", "房间模型正在初始化", 1));
+
+    let second = read_rooms(addr, &script, "/v1/rooms", rooms_ok("", 2)).await;
+    assert_eq!(list_rooms_sent(&script), 2, "没读成的结果不直接给：再发一次");
+    assert_eq!((second.read.state.as_str(), second.seq, second.read.rooms.len()), ("ok", 2, 2));
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// ⑥ 状态里的房间模型代号变了（或状态说后端停了）：留着的那一份不再直接给。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rooms_06_generation_change_in_the_status_stops_reuse() {
+    let (root, h, script) = start_rooms("rooms-06", Duration::from_secs(5)).await;
+    let addr = h.local_addr();
+    script.push(BackendEvent::Snapshot(Box::new(stack_with_generation("g1"))));
+    wait_generation(addr, "g1").await;
+
+    let first = read_rooms(addr, &script, "/v1/rooms", rooms_ok("g1", 2)).await;
+    let again: proto::RoomList = get(addr, "/v1/rooms").await.json();
+    assert_eq!(again, first);
+    assert_eq!(list_rooms_sent(&script), 1, "代号一致：直接给");
+
+    // 房间模型换了一代
+    script.push(BackendEvent::Snapshot(Box::new(stack_with_generation("g2"))));
+    wait_generation(addr, "g2").await;
+    let third = read_rooms(addr, &script, "/v1/rooms", rooms_ok("g2", 3)).await;
+    assert_eq!(list_rooms_sent(&script), 2, "状态里的代号变了：重读");
+    assert_eq!((third.seq, third.read.generation.as_str(), third.read.rooms.len()), (2, "g2", 3));
+    let fourth: proto::RoomList = get(addr, "/v1/rooms").await.json();
+    assert_eq!(fourth, third);
+    assert_eq!(list_rooms_sent(&script), 2, "新一代的清单又可以直接给");
+
+    // 后端停了：一分钟内的清单也不给，去问数据来源
+    script.push(BackendEvent::Snapshot(Box::new(stack_state(false))));
+    wait_status(addr, "后端停了", |s| s.backend.is_none()).await;
+    let down = read_rooms(addr, &script, "/v1/rooms", rooms_unavailable(proto::rooms_state::BACKEND_DOWN, "后端没有运行")).await;
+    assert_eq!(list_rooms_sent(&script), 3, "状态说后端没在跑：不给旧清单");
+    assert_eq!((down.read.state.as_str(), down.read.rooms.len()), ("backend_down", 0));
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// ⑦ 没有事件：到点回 `state = error` 加原因，HTTP 仍是 200；那一次还算在飞，迟到的结果照收。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rooms_07_no_result_by_the_deadline_answers_error() {
+    let (root, h, script) = start_rooms("rooms-07", Duration::from_millis(400)).await;
+    let addr = h.local_addr();
+
+    let t0 = Instant::now();
+    let r = get(addr, "/v1/rooms").await;
+    let took = t0.elapsed();
+    assert_eq!(r.status, 200, "读不出也是 200：{}", r.body);
+    let list: proto::RoomList = r.json();
+    assert_eq!((list.read.state.as_str(), list.read.reason.as_str()), ("error", "0.4 秒内没有读到结果"));
+    assert_eq!((list.at.clone(), list.seq, list.read.rooms.len(), list.read.owed_dbnums.clone()), (None, 0, 0, None));
+    assert_eq!(list.read.counts, proto::rooms_counts::UNKNOWN);
+    assert!(took >= Duration::from_millis(400) && took < Duration::from_secs(3), "等满上限就回：{took:?}");
+    assert_eq!(list_rooms_sent(&script), 1);
+
+    // 那一次还算在飞（不到 30 秒）：再读只等，不重复发
+    let again: proto::RoomList = get(addr, "/v1/rooms").await.json();
+    assert_eq!(again.read.state, "error");
+    assert_eq!(list_rooms_sent(&script), 1);
+
+    // 迟到的结果照收，之后直接给
+    script.push(BackendEvent::Rooms(Box::new(rooms_ok("", 2))));
+    let late: proto::RoomList = get(addr, "/v1/rooms").await.json();
+    assert_eq!((late.read.state.as_str(), late.seq, late.read.rooms.len()), ("ok", 1, 2));
+    assert!(late.at.is_some());
+    assert_eq!(list_rooms_sent(&script), 1);
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// ⑧ 读房间清单不动状态：喂 `Rooms` 事件前后 `/v1/status` 的 `seq` 不变，挂着的状态长轮询不被叫醒。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rooms_08_reading_rooms_does_not_touch_the_status_seq() {
+    let (root, h, script) = start_rooms("rooms-08", Duration::from_secs(5)).await;
+    let addr = h.local_addr();
+    let before: proto::StatusSnapshot = get(addr, "/v1/status").await.json();
+    let since = before.seq;
+    let poll = tokio::spawn(async move { get(addr, &format!("/v1/status?since={since}")).await });
+
+    let list = read_rooms(addr, &script, "/v1/rooms", rooms_ok("", 3)).await;
+    let again = read_rooms(addr, &script, "/v1/rooms?fresh=1", rooms_unavailable(proto::rooms_state::BLOCKED, "房间模型未通过")).await;
+    assert_eq!((list.seq, again.seq), (1, 2), "清单有自己的序号");
+
+    // 事件泵攒 30 毫秒才发布：等够了再看
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!poll.is_finished(), "读房间清单不叫醒状态长轮询");
+    let after: proto::StatusSnapshot = get(addr, "/v1/status").await.json();
+    assert_eq!(after.seq, before.seq, "状态序号不变");
+    let r = poll.await.unwrap();
+    assert_eq!(r.status, 304, "长轮询一直挂到上限：{}", r.body);
+
+    // 反过来：状态变了不动清单的序号
+    script.push(BackendEvent::Snapshot(Box::new(stack_state(true))));
+    wait_status(addr, "序号加一", |s| s.seq > since).await;
+    let third = read_rooms(addr, &script, "/v1/rooms", rooms_ok("", 1)).await;
+    assert_eq!(third.seq, 3);
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// ⑨ 访问控制和 `/v1/dbnums` 同一条路：不带令牌 401；只认 GET，`POST` 回 405 且 `Allow: GET`。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rooms_09_needs_the_token_and_only_accepts_get() {
+    let (root, h, script) = start_rooms("rooms-09", Duration::from_secs(5)).await;
+    let addr = h.local_addr();
+
+    let r = call(addr, "GET", "/v1/rooms", None, None, None).await;
+    assert_eq!((r.status, r.error()), (401, "unauthorized".to_string()));
+    let r = call(addr, "GET", "/v1/rooms?fresh=1", None, None, None).await;
+    assert_eq!(r.status, 401);
+
+    let r = post(addr, "/v1/rooms", "").await;
+    assert_eq!((r.status, r.error()), (405, proto::error_code::METHOD_NOT_ALLOWED.to_string()), "{}", r.body);
+    assert_eq!(r.header("Allow"), Some("GET"));
+    assert_eq!(get(addr, "/v1/rooms/24381_100").await.status, 404, "没有单间房的端点");
+    assert_eq!(list_rooms_sent(&script), 0, "没过鉴权、方法不对的请求都不触发读取");
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// ⑩ `/v1/info` 的 `caps` 含 `rooms`（紧跟 `dbnums`）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rooms_10_info_caps_include_rooms() {
+    let (root, h, script) = start_rooms("rooms-10", Duration::from_secs(5)).await;
+    let info: proto::AgentInfo = get(h.local_addr(), "/v1/info").await.json();
+    let at = info.caps.iter().position(|c| c == "dbnums").expect("caps 里有 dbnums");
+    assert_eq!(info.caps.get(at + 1).map(String::as_str), Some("rooms"), "{:?}", info.caps);
+    assert_eq!(list_rooms_sent(&script), 0, "问能力不触发读取");
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// ⑪ 后端停止、初始化中、未通过、读成了但 0 间房：四种结果原样到达，各是各的说法（SC-005）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rooms_11_every_kind_of_result_arrives_unchanged() {
+    use proto::rooms_state as st;
+    let (root, h, script) = start_rooms("rooms-11", Duration::from_secs(5)).await;
+    let addr = h.local_addr();
+    let cases = [
+        rooms_unavailable(st::BACKEND_DOWN, "后端没有运行"),
+        rooms_unavailable(st::INITIALIZING, "房间模型正在初始化"),
+        rooms_unavailable(st::BLOCKED, "房间模型未通过：缺房间树"),
+        rooms_ok("g1", 0),
+    ];
+    let mut seen = Vec::new();
+    for (i, read) in cases.iter().enumerate() {
+        let got = read_rooms(addr, &script, "/v1/rooms?fresh=1", read.clone()).await;
+        assert_eq!(&got.read, read, "第 {} 种结果要原样到达", i + 1);
+        assert_eq!(got.seq, i as u64 + 1);
+        assert!(got.at.is_some());
+        seen.push((got.read.state.clone(), got.read.reason.clone(), got.read.rooms.len()));
+    }
+    assert_eq!(seen.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), vec!["backend_down", "initializing", "blocked", "ok"]);
+    assert!(seen.iter().all(|s| s.2 == 0), "四种都没有行，靠 state 和原因区分，不是靠空表");
+
+    // 读成了但 0 间房：是一份正常结果，空数组照实给；读不出时欠着的库号是 null（不知道），不是空数组
+    let raw = get(addr, "/v1/rooms").await;
+    assert!(raw.body.contains("\"state\":\"ok\"") && raw.body.contains("\"rooms\":[]") && raw.body.contains("\"owed_dbnums\":[]"), "{}", raw.body);
+    assert_eq!(list_rooms_sent(&script), 4, "读成了的 0 间房可以直接给");
+    let down = read_rooms(addr, &script, "/v1/rooms?fresh=1", cases[0].clone()).await;
+    assert_eq!(down.read.owed_dbnums, None);
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}

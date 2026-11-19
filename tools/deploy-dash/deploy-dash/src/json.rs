@@ -367,6 +367,7 @@ impl RoomSnap {
 
     pub fn apply(&self, h: &mut crate::model::BackendHealth) {
         h.room_status = self.status.clone();
+        h.room_generation = self.generation.clone();
         h.room_phase = self.phase.clone();
         h.room_rooms = self.rooms;
         h.room_panels_ready = self.panels_ready;
@@ -891,6 +892,23 @@ mod tests {
         let capped = format!(r#"{{"room_build":{{"resident":{{"status":"degraded","problems":[{many}]}}}}}}"#);
         assert_eq!(RoomSnap::from_health(&Json::parse(&capped).unwrap()).problems.len(), 16);
         assert!(RoomSnap::from_health(&Json::parse(r#"{"status":"ok"}"#).unwrap()).status.is_empty());
+    }
+
+    /// 房间代号进面板的健康信息：健康接口报了就带上、换了一代跟着变；没报（老后端、没有房间那一节）是空串，不留着上一次的值。
+    #[test]
+    fn room_generation_reaches_the_backend_health() {
+        let read = |raw: &str| RoomSnap::from_health(&Json::parse(raw).unwrap());
+        let mut h = crate::model::BackendHealth::default();
+        read(r#"{"room_build":{"resident":{"status":"ready","generation":"g7","rooms":3}}}"#).apply(&mut h);
+        assert_eq!((h.room_status.as_str(), h.room_generation.as_str()), ("ready", "g7"));
+        read(r#"{"room_build":{"resident":{"status":"ready","generation":"g8","rooms":3}}}"#).apply(&mut h);
+        assert_eq!(h.room_generation, "g8");
+        read(r#"{"room_build":{"resident":{"status":"ready","rooms":3}}}"#).apply(&mut h);
+        assert_eq!((h.room_status.as_str(), h.room_generation.as_str()), ("ready", ""));
+
+        let mut h = crate::model::BackendHealth { room_generation: "g8".into(), ..Default::default() };
+        read(r#"{"status":"ok"}"#).apply(&mut h);
+        assert_eq!((h.room_status.as_str(), h.room_generation.as_str()), ("", ""));
     }
 
     // ── 重新初始化的回执（room_build.reinit）与认定的三个数、规则：样例照隔离环境里实际读到的形状 ──

@@ -1026,6 +1026,739 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   eq('jobFailText 别的任务照旧', rc.jobFailText({ kind: 'init' }, '生成模型', '重新初始化失败：不相干'), '生成模型没做成：重新初始化失败：不相干');
 }
 
+// ── 「房间」页（d2-rooms.js，Spec 038）：整份文件载进来。纯函数直接测；取数、过期与自动重读用假的请求和假的页面元素测 ──
+{
+  // 答复的样例就是协议夹具里那一份（和 Rust 那边的测试同一份）：5 间房，含同号不同库、没有名称、库号读不出、构件数读不出
+  const sample = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'deploy-dash-proto', 'tests', 'fixtures', 'rooms.json'), 'utf8'));
+  const els = {};
+  // 表里的行是分批写的：innerHTML 和 insertAdjacentHTML 都落在 html 上
+  const mkEl = () => {
+    const e = { textContent: '', html: '', value: '', checked: false, disabled: false, hidden: false, off: false, children: [], querySelectorAll: () => [], insertAdjacentHTML: (where, more) => { e.html += more; } };
+    Object.defineProperty(e, 'innerHTML', { get: () => e.html, set: v => { e.html = v; } });
+    return e;
+  };
+  const el = id => els[id] || (els[id] = mkEl());
+  const timers = [];  // 排在后面的活（分批补画）：用例自己一个个放行
+  const asked = [];   // 发出去的请求（路径）
+  let waiting = [];   // 每次请求的把手：什么时候回、回什么由用例定
+  const rp = vm.createContext({
+    byId: el,
+    setText: (id, text) => { el(id).textContent = text; },
+    setHtml: (id, html) => { el(id).html = html; },
+    setHidden: (id, hide) => { el(id).hidden = !!hide; },
+    setOff: (id, off) => { el(id).off = !!off; },
+    setTip: () => {},
+    requestAnimationFrame: fn => fn(),
+    setTimeout: fn => { timers.push(fn); return timers.length; },
+    window: { innerHeight: 900 },
+    api: (url, opts, base) => new Promise((resolve, reject) => { asked.push(url); waiting.push({ base, resolve, reject }); }),
+    lastStatus: null,
+    agentInfo: null,
+    activeBase: '',
+    switchEpoch: 0,
+    curView: 'rooms',
+    location: { host: '10.0.0.5:8600' }
+  });
+  const core = read('c1-core.js');
+  const oneLine = (src, name) => {
+    const line = src.split('\n').find(l => l.startsWith('function ' + name + '('));
+    if (!line) throw new Error('源码里没找到函数 ' + name);
+    return line;
+  };
+  for (const name of ['esc', 'icon']) vm.runInContext(grab(core, name), rp);
+  for (const name of ['pad2', 'fmtClock', 'hostOf']) vm.runInContext(oneLine(core, name), rp);
+  for (const name of ['roomReinitCompleting', 'roomBusy', 'roomNum', 'roomFunnelText', 'roomRuleText']) vm.runInContext(grab(read('c2-status.js'), name), rp);
+  vm.runInContext(grab(read('c3-actions.js'), 'errWhy'), rp);
+  vm.runInContext(read('d2-rooms.js'), rp);
+  const S = code => vm.runInContext(code, rp);   // 读写页面状态（顶层的 const 不挂在上下文对象上）
+
+  const raw = (refno, room_num, name, dbnum, panel_count, member_count) => ({ refno, room_num, name, dbnum, panel_count, member_count });
+  const nums = list => list.map(r => r.room_num).join(' ');
+  const refs = list => list.map(r => r.refno).join(' ');
+  const cond = (term, libs, onlyEmpty) => ({ term, libs: new Set(libs || []), onlyEmpty: !!onlyEmpty });
+  const rows = rp.roomsRows(sample.rooms);
+  const clock = rp.fmtClock(Date.parse(sample.at));
+
+  // 搜索：房间号 / 名称 / 编号 / 库号的子串，不分大小写，空词全中
+  eq('房间搜索 房间号，不分大小写', refs(rp.roomsFilter(rows, cond('r101'))), '24381_100 24382_100');
+  eq('房间搜索 名称的子串', refs(rp.roomsFilter(rows, cond('rm01-r10'))), '24381_100 24382_100 24381_355');
+  eq('房间搜索 编号的子串', refs(rp.roomsFilter(rows, cond('24382'))), '24382_100');
+  eq('房间搜索 库号', refs(rp.roomsFilter(rows, cond('8000'))), '24382_100');
+  eq('房间搜索 空词和只有空白都全中', rp.roomsFilter(rows, cond('')).length + '|' + rp.roomsFilter(rows, cond('   ')).length, '5|5');
+  eq('房间搜索 两头的空白不算', refs(rp.roomsFilter(rows, cond('  24382 '))), '24382_100');
+  eq('房间搜索 对不上的词一行不剩', rp.roomsFilter(rows, cond('zzz')).length, 0);
+  eq('房间搜索 读不出库号的行不会被「未知」「null」搜中', rp.roomsFilter(rows, cond('未知')).length + '|' + rp.roomsFilter(rows, cond('null')).length, '0|0');
+
+  // 按库筛（多选、「未知」一项）、只看无构件、三样叠加
+  eq('按库筛 一个库', refs(rp.roomsFilter(rows, cond('', ['7997']))), '24381_100 24381_230 24381_410');
+  eq('按库筛 多选，含「未知」一项', refs(rp.roomsFilter(rows, cond('', ['8000', '?']))), '24382_100 24381_355');
+  eq('按库筛 一项不选就是不筛', rp.roomsFilter(rows, cond('', [])).length, 5);
+  eq('只看无构件 只留构件数是 0 的，读不出的不算', refs(rp.roomsFilter(rows, cond('', [], true))), '24381_230');
+  eq('三样叠加 搜索 + 按库', refs(rp.roomsFilter(rows, cond('r10', ['7997']))), '24381_100 24381_230');
+  eq('三样叠加 搜索 + 按库 + 只看无构件', refs(rp.roomsFilter(rows, cond('r10', ['7997'], true))), '24381_230');
+
+  // 房间号自然序（plan.md D7）：两个前端自己测试里的那组例子
+  const web = rp.roomsRows([raw('24381_35580', 'R432', '/1RX-RM04-R432', 7997, 4, 10), raw('24381_1407', 'R143', '/1RX-RM01-R143', 7997, 6, 3), raw('24381_9', 'R43', null, 7997, 1, 0), raw('24381_5062', 'L505', '/1LR-RM05-L505', 7997, 2, 5)]);
+  eq('房间号自然序 plant3d-web 那组例子：R43 < R143 < R432，字母段字典序', nums(rp.roomsSort(web, 'num', false)), 'L505 R43 R143 R432');
+  const desk = rp.roomsRows([raw('1_200', 'R432', '泵房', 1, 1, 1), raw('1_100', 'R101', '控制室', 1, 1, 1), raw('1_300', 'R43', null, 1, 1, 1)]);
+  eq('房间号自然序 plant-ui 那组例子', nums(rp.roomsSort(desk, 'num', false)), 'R43 R101 R432');
+  eq('房间号自然序 R2 < R10，字母不分大小写', nums(rp.roomsSort(rp.roomsRows([raw('a', 'r10', '', 1, 1, 1), raw('b', 'R2', '', 1, 1, 1), raw('c', 'R1', '', 1, 1, 1), raw('d', 'r3', '', 1, 1, 1)]), 'num', false)), 'R1 R2 r3 r10');
+  eq('房间号自然序 同号按名称、再按编号，没有名称的在前', refs(rp.roomsSort(rp.roomsRows([raw('b', 'R101', '/2RX', 1, 1, 1), raw('c', 'R101', '/1RX', 1, 1, 1), raw('a', 'R101', '/1RX', 1, 1, 1), raw('z', 'r101', null, 1, 1, 1)]), 'num', false)), 'z a c b');
+  const natural = ['A1', 'A2', 'A10', 'B1', 'L505', 'R2', 'R10', 'R43', 'R101', 'R143', 'R432', 'R1000'];
+  const shuffled = [natural.slice().reverse(), natural.slice(5).concat(natural.slice(0, 5)), [7, 2, 11, 0, 9, 4, 6, 1, 10, 3, 8, 5].map(i => natural[i])];
+  const mk = order => rp.roomsRows(order.map(n => raw('x_' + n, n, '/' + n, 1, 1, 1)));
+  eq('房间号自然序 后端给的次序打乱了也排得回来', shuffled.map(o => nums(rp.roomsSort(mk(o), 'num', false))).join('|'), [natural, natural, natural].map(o => o.join(' ')).join('|'));
+  eq('房间清单 收到时行的次序不动（还是后端给的次序），名次记在行上', nums(mk(shuffled[2])) + '|' + mk(shuffled[0]).map(r => r.rank).join(' '), shuffled[2].join(' ') + '|11 10 9 8 7 6 5 4 3 2 1 0');
+
+  // 四种排序正反：读不出的恒在最后，相等的按自然序名次（恒为正向）
+  eq('排序 房间号正向', refs(rp.roomsSort(rows, 'num', false)), '24381_410 24381_355 24381_100 24382_100 24381_230');
+  eq('排序 房间号反向', refs(rp.roomsSort(rows, 'num', true)), '24381_230 24382_100 24381_100 24381_355 24381_410');
+  eq('排序 所在库正向：读不出库号的在最后，同库按房间号', refs(rp.roomsSort(rows, 'lib', false)), '24381_410 24381_100 24381_230 24382_100 24381_355');
+  eq('排序 所在库反向：读不出的仍在最后，同库仍按房间号正向', refs(rp.roomsSort(rows, 'lib', true)), '24382_100 24381_410 24381_100 24381_230 24381_355');
+  eq('排序 面板数正向', refs(rp.roomsSort(rows, 'panels', false)), '24381_410 24381_355 24381_230 24382_100 24381_100');
+  eq('排序 面板数反向', refs(rp.roomsSort(rows, 'panels', true)), '24381_100 24382_100 24381_230 24381_355 24381_410');
+  eq('排序 构件数正向：读不出的在最后', refs(rp.roomsSort(rows, 'members', false)), '24381_230 24381_355 24382_100 24381_100 24381_410');
+  eq('排序 构件数反向：读不出的仍在最后', refs(rp.roomsSort(rows, 'members', true)), '24381_100 24382_100 24381_355 24381_230 24381_410');
+  const tie = rp.roomsRows([raw('t3', 'R30', '', 2, 5, 9), raw('t1', 'R10', '', 2, 5, 9), raw('t2', 'R20', '', 1, 5, 9), raw('t4', 'R5', '', 1, 7, null)]);
+  eq('排序 相等的按房间号自然序，反向时这一段也不倒', ['panels', 'members'].map(k => refs(rp.roomsSort(tie, k, false)) + '|' + refs(rp.roomsSort(tie, k, true))).join(' ; '), 't1 t2 t3 t4|t4 t1 t2 t3 ; t1 t2 t3 t4|t1 t2 t3 t4');
+  eq('排序 不改动原来的数组', refs(rows), '24381_100 24382_100 24381_230 24381_355 24381_410');
+
+  // 摘要、库选项、构件数一格
+  const sum = rp.roomsSummary(rows);
+  eq('摘要 四个数（共 / 有构件 / 无构件 / 未知）', [sum.n, sum.has, sum.none, sum.unknown].join(' '), '5 3 1 1');
+  eq('摘要 一句话', rp.roomsSummaryText(sum, '10:15:42'), '共 5 间 · 有构件 3 间 · 无构件 1 间 · 构件数未知 1 间 · 读取于 10:15:42');
+  eq('摘要 没有读不出的就不写那一段', rp.roomsSummaryText({ n: 215, has: 173, none: 42, unknown: 0 }, '10:15:42'), '共 215 间 · 有构件 173 间 · 无构件 42 间 · 读取于 10:15:42');
+  eq('摘要 一间都读不出时不写「有构件 0 间 · 无构件 0 间」', rp.roomsSummaryText({ n: 3, has: 0, none: 0, unknown: 3 }, '10:15:42'), '共 3 间 · 构件数未知 3 间 · 读取于 10:15:42');
+  eq('摘要 0 间房', rp.roomsSummaryText({ n: 0, has: 0, none: 0, unknown: 0 }, '10:15:42'), '共 0 间 · 读取于 10:15:42');
+  const opt = list => list.map(o => `${o.key}:${o.label}:${o.n}`).join(' ');
+  eq('库选项 去重、带间数、「未知」在最后', opt(rp.roomsLibOptions(rows)), '7997:7997:3 8000:8000:1 ?:未知:1');
+  eq('库选项 按库号的数值升序（不是按字面）', opt(rp.roomsLibOptions(rp.roomsRows([raw('a', 'R1', '', 12000, 1, 1), raw('b', 'R2', '', null, 1, 1), raw('c', 'R3', '', 900, 1, 1), raw('d', 'R4', '', 7997, 1, 1), raw('e', 'R5', '', 900, 1, 1)]))), '900:900:2 7997:7997:1 12000:12000:1 ?:未知:1');
+  eq('库选项 清单是空的就没有选项', rp.roomsLibOptions([]).length, 0);
+  eq('构件数一格 数 / 0 / 读不出 / 没数出来 / 后端不给', [rp.roomsCountCell(rows[0], 'ready'), rp.roomsCountCell(rows[2], 'ready'), rp.roomsCountCell(rows[4], 'ready'), rp.roomsCountCell(rows[4], 'failed'), rp.roomsCountCell(rows[0], 'unsupported')].join(' '), '482 0 未知 未知 —');
+  const odd = rp.roomsRows([{ refno: 'q_1', room_num: 'R9', name: null, dbnum: null, panel_count: 3, member_count: 1.5 }, { refno: 'q_2', room_num: 'R8', panel_count: 0, member_count: -1 }, { refno: 'q_3', room_num: 'R7', name: 'x', dbnum: '7997', panel_count: 2, member_count: '12' }]);
+  eq('房间行 读不出的库号、构件数是 null，不拿 0 顶', odd.map(r => `${r.name}|${r.dbnum}|${r.member_count}`).join(' ; '), '|null|null ; |null|null ; x|null|null');
+
+  // 答复的规整
+  const got = rp.roomsNorm(sample, 111);
+  eq('清单答复 规整后的几样', [got.state, got.counts, got.owed.join('+'), got.rows.length, got.generation.slice(0, 8), got.at === Date.parse(sample.at)].join(' '), 'ok ready 8000 5 5c1d0e7a true');
+  const later = rp.roomsNorm({ state: 'something_new', reason: '新的原因', rooms: sample.rooms, counts: 'ready', owed_dbnums: [1] }, 111);
+  eq('清单答复 不认识的 state 记成 other，不带清单，时刻用网页收到的时刻', [later.state, later.reason, later.rows.length, later.counts, later.owed, later.at].join(' '), 'other 新的原因 0 unknown  111');
+  const downRes = rp.roomsNorm({ state: 'backend_down', reason: '后端没有运行', at: null, rooms: [], counts: 'unknown', owed_dbnums: null }, 222);
+  eq('清单答复 读不出时没有清单、欠账是「不知道」', [downRes.state, downRes.rows.length, downRes.owed, downRes.at].join(' '), 'backend_down 0  222');
+  eq('清单答复 不认识的 counts 当 unknown', rp.roomsNorm(Object.assign({}, sample, { counts: 'later' }), 1).counts, 'unknown');
+  eq('清单答复 欠账是 null 就照实记成「不知道」，不当成「没有」', rp.roomsNorm(Object.assign({}, sample, { owed_dbnums: null }), 1).owed, null);
+
+  // 说明文字（plan.md 设计 §6 的表逐行）
+  const note = (kase, why) => { const n = rp.roomsNote(kase, why || ''); return n ? [n.tone, n.text, n.more.join('/'), n.retry].join('|') : 'null'; };
+  eq('说明 后端没有运行', note('down'), '|后端没有运行，读不到房间清单||false');
+  eq('说明 一趟重新初始化在跑', note('reinit'), '|正在重新初始化，完成后自动更新||false');
+  eq('说明 其它初始化中，带后端给的原因', note('init', '正在预热 230 块面板的网格'), '|房间模型正在初始化，完成后自动更新|正在预热 230 块面板的网格|false');
+  eq('说明 初始化中，原因就是主句的前半句时不重复写', note('init', '房间模型正在初始化'), '|房间模型正在初始化，完成后自动更新||false');
+  eq('说明 未通过，带原因', note('blocked', '重新生成房间模型失败：读文件侧房间分组失败'), 'bad|房间模型初始化未通过|重新生成房间模型失败：读文件侧房间分组失败|false');
+  eq('说明 不支持房间计算，带原因', note('unsupported', '这种部署形态不提供房间模型'), 'warn|这个后端不支持房间计算|这种部署形态不提供房间模型|false');
+  eq('说明 房间计算没有启用，带原因', note('disabled', '房间模型没有启用'), 'warn|这个后端没有启用房间计算|房间模型没有启用|false');
+  eq('说明 读取出错，给「重试」', note('error', '连不上后端') + ' ; ' + note('error'), 'bad|读取出错：连不上后端||true ; bad|读取出错||true');
+  eq('说明 后端太旧', note('backend_too_old', '后端版本较旧，没有房间清单接口'), '|这个版本的后端不提供房间清单||false');
+  eq('说明 面板服务太旧', note('agent_old'), '|那台服务器上的面板服务版本较旧，不提供房间清单||false');
+  eq('说明 数据来源不提供，带原因', note('not_provided', '远程连接不提供房间清单'), '|当前数据来源不提供房间清单|远程连接不提供房间清单|false');
+  eq('说明 不认识的结果：读不到房间清单 + 原因', note('other', '新的原因') + ' ; ' + note('other'), 'bad|读不到房间清单：新的原因||true ; bad|读不到房间清单||true');
+  eq('说明 有清单 / 还没读：没有这一条', note('ok') + ' ' + note('none'), 'null null');
+
+  // 旧清单留不留、过期判定
+  eq('旧清单 读取出错 / 请求没成 / 不认识的结果 / 后端没有运行 / 初始化中：留', ['error', 'fetch', 'other', 'backend_down', 'initializing'].map(s => rp.roomsKeepOld(s)).join(' '), 'true true true true true');
+  eq('旧清单 未通过 / 不支持 / 没启用 / 后端太旧 / 面板服务太旧 / 数据来源不提供：不留', ['blocked', 'unsupported', 'disabled', 'backend_too_old', 'agent_old', 'not_provided'].map(s => rp.roomsKeepOld(s)).join(' '), 'false false false false false false');
+  eq('过期判定 两个代号都有又不一样才算', [rp.roomsStale('a', 'b'), rp.roomsStale('a', 'a'), rp.roomsStale('', 'b'), rp.roomsStale('a', '')].join(' '), 'true false false false');
+
+  // 当前状态的摘要、这一页此刻是哪种情形
+  const svcs = up => [{ name: 'database', state: 'ok', pid: 11 }, { name: 'backend', state: up ? 'ok' : 'stopped', pid: up ? 4242 : 0 }];
+  const stat = (b, up) => ({ services: svcs(up !== false), backend: b });
+  const liveOf = st => { const l = rp.roomsLive(st); return [l.known, l.up, l.busy, l.reinit, l.gen].join(' '); };
+  eq('当前状态 还没有状态', liveOf(null), 'false false false false ');
+  eq('当前状态 就绪', liveOf(stat({ room_status: 'ready', room_generation: 'g1' })), 'true true false false g1');
+  eq('当前状态 后端没在跑', liveOf(stat(null, false)), 'true false false false ');
+  eq('当前状态 进程在、检查还没通过也算在跑（和面板服务同一个判据）', liveOf({ services: [{ name: 'backend', state: 'waiting', pid: 4242 }], backend: null }), 'true true false false ');
+  eq('当前状态 装载中', liveOf(stat({ room_status: 'loading' })), 'true true true false ');
+  eq('当前状态 一趟重新初始化在跑', liveOf(stat({ room_status: 'ready', room_generation: 'g1', room_reinit: { state: 'running', stage: 'clear' } })), 'true true true true g1');
+  eq('当前状态 后端重启后在补齐', liveOf(stat({ room_status: 'ready', room_reinit: { state: 'interrupted', startup_action: 'full' } })), 'true true true true ');
+  const calm = stat({ room_status: 'ready', room_generation: sample.generation });
+  const kaseOf = (last, st) => { const c = rp.roomsCase(last, rp.roomsLive(st)); return c.kase + (c.reason ? '(' + c.reason + ')' : ''); };
+  eq('情形 还没读 / 有清单', kaseOf(null, calm) + ' ' + kaseOf({ state: 'ok', reason: '' }, calm), 'none ok');
+  eq('情形 状态说后端没在跑：不管上次读到什么', kaseOf({ state: 'ok', reason: '' }, stat(null, false)) + ' ' + kaseOf({ state: 'blocked', reason: 'x' }, stat(null, false)), 'down down');
+  eq('情形 状态说在重新初始化：盖过上次读到的清单', kaseOf({ state: 'ok', reason: '' }, stat({ room_status: 'ready', room_reinit: { state: 'running' } })), 'reinit');
+  eq('情形 状态说在装载：原因只在上次读到的也是初始化中时带上', kaseOf({ state: 'initializing', reason: '在读房间数据' }, stat({ room_status: 'loading' })) + ' ' + kaseOf({ state: 'error', reason: '连不上后端' }, stat({ room_status: 'loading' })), 'init(在读房间数据) init');
+  eq('情形 没有状态时照上次读到的', ['backend_down', 'initializing', 'fetch', 'blocked', 'other'].map(s => kaseOf({ state: s, reason: 'r' }, null)).join(' '), 'down init(r) error(r) blocked(r) other(r)');
+  eq('情形 面板服务太旧盖过别的', kaseOf({ state: 'agent_old', reason: '' }, stat(null, false)), 'agent_old');
+
+  // 整页画成什么样（roomsView）
+  const list = rp.roomsNorm(sample, 0);
+  const page = more => Object.assign({ list, last: { state: 'ok', reason: '' }, loading: false, libs: new Set(), onlyEmpty: false, sort: 'num', desc: false }, more || {});
+  const view = (s, term, st) => rp.roomsView(s, term || '', rp.roomsLive(st === undefined ? calm : st), rp.roomsEmptyWhy(st === undefined ? calm : st));
+  const said = x => x.notes.map(n => [n.tone, n.text].concat(n.more).join('|') + (n.retry ? '|重试' : '')).join(' ; ');
+  const owedNote = 'warn|有 1 个库的房间归属还没重算，下面的构件数可能不全|库号 8000';
+  let v = view(page());
+  eq('房间页 就绪：行按房间号排、摘要、欠账提示，不标过期、不写「匹配」', [v.kase, refs(v.rows), v.summary, said(v), v.stale, v.table, v.match].join(' # '), `ok # 24381_410 24381_355 24381_100 24382_100 24381_230 # 共 5 间 · 有构件 3 间 · 无构件 1 间 · 构件数未知 1 间 · 读取于 ${clock} # ${owedNote} # false # true # `);
+  v = view(page(), 'r101');
+  eq('房间页 搜索：收窄并写「匹配 x / N 间」', refs(v.rows) + ' # ' + v.match, '24381_100 24382_100 # 匹配 2 / 5 间');
+  v = view(page(), 'zzz');
+  eq('房间页 搜索后一行不剩：表还在（里面写「没有符合的房间」）', [v.rows.length, v.table, v.match].join(' # '), '0 # true # 匹配 0 / 5 间');
+  v = view(page({ libs: new Set(['7997']), onlyEmpty: true }));
+  eq('房间页 按库 + 只看无构件', refs(v.rows) + ' # ' + v.match, '24381_230 # 匹配 1 / 5 间');
+  v = view(page({ libs: new Set(['9999']) }));
+  eq('房间页 选中的库不在这份清单里：不算数', [v.rows.length, v.match, v.libs.size].join(' # '), '5 #  # 0');
+  v = view(page({ sort: 'members', desc: true }));
+  eq('房间页 按构件数反向', refs(v.rows), '24381_100 24382_100 24381_355 24381_230 24381_410');
+
+  // 后端不给构件数（FR-041）：两项功能停用，其余照常
+  const noCounts = rp.roomsNorm(Object.assign({}, sample, { counts: 'unsupported', counts_reason: '后端版本较旧，不提供构件数', owed_dbnums: null, rooms: sample.rooms.map(r => Object.assign({}, r, { member_count: null })) }), 0);
+  v = view(page({ list: noCounts, onlyEmpty: true, sort: 'members', desc: true }));
+  eq('后端不给构件数 「只看无构件」不算数、按构件数排序退回按房间号，清单照常', [v.countsOff, v.onlyEmpty, v.sort, v.desc, refs(v.rows), v.match, said(v), v.summary].join(' # '), `true # false # num # false # 24381_410 24381_355 24381_100 24382_100 24381_230 #  #  # 共 5 间 · 构件数未知 5 间 · 读取于 ${clock}`);
+  v = view(page({ list: noCounts, sort: 'lib', desc: true }), '7997');
+  eq('后端不给构件数 搜索、按库排序照常，构件数一格写「—」', [refs(v.rows), v.match, rp.roomsCountCell(v.rows[0], v.counts)].join(' # '), '24381_410 24381_100 24381_230 # 匹配 3 / 5 间 # —');
+
+  // 跟着清单走的说明：构件数没数出来、欠账、有缺口
+  const unknownAll = sample.rooms.map(r => Object.assign({}, r, { member_count: null }));
+  v = view(page({ list: rp.roomsNorm(Object.assign({}, sample, { counts: 'failed', counts_reason: '这次数构件数时出错', owed_dbnums: [], rooms: unknownAll }), 0) }));
+  eq('构件数没数出来：说明区写原因，那一格写「未知」', said(v) + ' # ' + rp.roomsCountCell(v.rows[0], v.counts), 'warn|构件数未知：这次数构件数时出错 # 未知');
+  v = view(page({ list: rp.roomsNorm(Object.assign({}, sample, { counts: 'unknown', counts_reason: '', owed_dbnums: [], rooms: unknownAll }), 0) }));
+  eq('构件数未知又没给原因', said(v), 'warn|这次没有读出构件数');
+  v = view(page({ list: rp.roomsNorm(Object.assign({}, sample, { owed_dbnums: null }), 0) }));
+  eq('欠账读不出来', said(v), 'warn|这次没读出哪些库还欠着重算，构件数是否齐全不确定');
+  v = view(page({ list: rp.roomsNorm(Object.assign({}, sample, { owed_dbnums: [8000, 7997] }), 0) }));
+  eq('欠账 库号升序列出', said(v), 'warn|有 2 个库的房间归属还没重算，下面的构件数可能不全|库号 7997、8000');
+  v = view(page({ list: rp.roomsNorm(Object.assign({}, sample, { owed_dbnums: [] }), 0) }));
+  eq('没有欠账：没有这一条', said(v), '');
+  v = view(page({ list: rp.roomsNorm(Object.assign({}, sample, { reason: '3 块面板没有网格', owed_dbnums: [] }), 0) }));
+  eq('房间模型有缺口：清单照常，带上后端给的那句', said(v) + ' # ' + v.rows.length, 'warn|房间模型有缺口|3 块面板没有网格 # 5');
+
+  // 0 间房、旧清单、过期
+  const zero = rp.roomsNorm(Object.assign({}, sample, { rooms: [], owed_dbnums: [] }), 0);
+  const zeroSt = stat({ room_status: 'ready', room_rooms: 0, room_generation: sample.generation, room_funnel: { candidates: 7339, keyword_hits: 0, compliant: 0 }, room_rule: { room_noun: 'FRMW', key_words: ['-RM'], name_rule_text: '房间号是名称里 -RM 之后的一段', panel_depth: 1 } });
+  v = view(page({ list: zero }), '', zeroSt);
+  eq('0 间房：写「没有符合规则的房间」和三个数、现行规则，不画空表', [said(v), v.table, v.summary].join(' # '), `|没有符合规则的房间|候选 FRMW 节点 7,339 个 → 名称含关键字 0 个 → 房间号合规 0 个|现行规则：节点类型 FRMW；名称含 -RM；房间号是名称里 -RM 之后的一段；面板取房间节点下第 1 层 # false # 共 0 间 · 读取于 ${clock}`);
+  v = view(page({ list: zero }));
+  eq('0 间房：状态里没有三个数就只写那一句', said(v), '|没有符合规则的房间');
+  v = view(page({ last: { state: 'fetch', reason: '连不上 10.0.0.5:8600' } }));
+  eq('读取出错：旧清单留着并写明读取时间，给「重试」，不标过期', [said(v), v.rows.length, v.stale].join(' # '), `bad|读取出错：连不上 10.0.0.5:8600|下面是 ${clock} 读到的清单|重试 ; ${owedNote} # 5 # false`);
+  v = view(page(), '', stat({ room_status: 'ready', room_generation: sample.generation, room_reinit: { state: 'running', stage: 'clear' } }));
+  eq('重新初始化在跑：那句话，旧清单留着并标「已过期」', [v.kase, said(v), v.stale, v.rows.length].join(' # '), `reinit # |正在重新初始化，完成后自动更新|下面是 ${clock} 读到的清单 ; ${owedNote} # true # 5`);
+  v = view(page({ last: { state: 'initializing', reason: '正在读取房间数据' } }), '', stat({ room_status: 'loading' }));
+  eq('其它初始化中：带后端给的原因，旧清单标「已过期」', [v.kase, said(v), v.stale].join(' # '), `init # |房间模型正在初始化，完成后自动更新|正在读取房间数据|下面是 ${clock} 读到的清单 ; ${owedNote} # true`);
+  v = view(page(), '', stat(null, false));
+  eq('后端没有运行：那句话，旧清单留着（不标过期）', [v.kase, said(v), v.stale, v.rows.length].join(' # '), `down # |后端没有运行，读不到房间清单|下面是 ${clock} 读到的清单 ; ${owedNote} # false # 5`);
+  v = view(page({ list: zero }), '', stat({ room_status: 'ready', room_generation: sample.generation, room_reinit: { state: 'running', stage: 'clear' } }));
+  eq('重新初始化在跑、手里那份是 0 间：下面没有表，不写「下面是…读到的清单」，读取时间在摘要里', [v.kase, said(v), v.stale, v.table, v.summary].join(' # '), `reinit # |正在重新初始化，完成后自动更新 # true # false # 共 0 间 · 读取于 ${clock}`);
+  v = view(page(), '', stat({ room_status: 'ready', room_generation: 'another-generation' }));
+  eq('房间模型换代了：清单标「已过期」', v.kase + ' # ' + v.stale, 'ok # true');
+  v = view(page(), '', stat({ room_status: 'ready' }));
+  eq('状态里没有代号（老后端）：不比，不标过期', v.stale, false);
+  v = view(page({ list: null, last: { state: 'blocked', reason: '重新生成房间模型失败' } }));
+  eq('未通过：只写原因，没有清单、没有表', [said(v), v.table, v.summary, v.rows.length].join(' # '), 'bad|房间模型初始化未通过|重新生成房间模型失败 # false #  # 0');
+  v = view(page({ list: null, last: null, loading: true }), '', null);
+  eq('头一次在读：写「正在读取…」', said(v) + ' # ' + v.summary, '|正在读取… # 正在读取…');
+  v = view(page({ loading: true }));
+  eq('有清单时再读：清单还在，摘要后面写「正在读取…」', v.rows.length + ' # ' + v.summary.endsWith(' · 正在读取…'), '5 # true');
+  v = view(page({ list: null, last: null }), '', null);
+  eq('还没读过：什么都不写', [said(v), v.table, v.summary].join(' # '), ' # false # ');
+  const four = [
+    view(page({ list: null, last: { state: 'backend_down', reason: '后端没有运行' } }), '', stat(null, false)),
+    view(page({ list: null, last: { state: 'initializing', reason: '房间模型正在初始化' } }), '', stat({ room_status: 'loading' })),
+    view(page({ list: null, last: { state: 'blocked', reason: '房间模型没有通过' } }), '', stat({ room_status: 'blocked' })),
+    view(page({ list: zero }), '', zeroSt)
+  ];
+  eq('SC-005 后端停止 / 初始化中 / 未通过 / 0 间房：四句各是各的', four.map(x => x.notes[0].text).join(' # '), '后端没有运行，读不到房间清单 # 房间模型正在初始化，完成后自动更新 # 房间模型初始化未通过 # 没有符合规则的房间');
+  eq('SC-005 四句都不空、两两不同，四种情形都不画空表', [four.every(x => !!x.notes[0].text), new Set(four.map(x => x.notes[0].text)).size, four.every(x => !x.table)].join(' '), 'true 4 true');
+
+  // 画出来的标记
+  eq('房间行 名称为空、库号读不出写「—」', rp.roomsRowHtml(rows[2], 'ready').includes('<td><span class="cell-muted">—</span></td>') + '|' + rp.roomsRowHtml(rows[3], 'ready').includes('<td class="cell-mono"><span class="cell-muted">—</span></td>'), 'true|true');
+  eq('房间行 构件数读不出写「未知」、是 0 就写 0', /class="num cell-muted">未知<\/td><\/tr>$/.test(rp.roomsRowHtml(rows[4], 'ready')) + '|' + /<td class="num">0<\/td><\/tr>$/.test(rp.roomsRowHtml(rows[2], 'ready')), 'true|true');
+  eq('房间行 文字要转义', rp.roomsRowHtml(rp.roomsRows([raw('1_<i>', 'R<1>', 'a&b', 1, 1, 1)])[0], 'ready').includes('R&lt;1&gt;</td><td>a&amp;b</td><td class="cell-mono cell-muted">1_&lt;i&gt;</td>'), true);
+  const noteHtml = rp.roomsNoteHtml({ tone: 'bad', text: '读取出错：<x>', more: ['下面是 10:15:42 读到的清单'], retry: true });
+  eq('说明区的一条 色调、转义、「重试」、另起一行的话', [noteHtml.startsWith('<div class="rooms-note bad"><div>读取出错：&lt;x&gt; <button type="button" class="link-btn" onclick="loadRooms(true)">重试</button></div>'), noteHtml.endsWith('<div class="rooms-note-sub">下面是 10:15:42 读到的清单</div></div>')].join('|'), 'true|true');
+  const markup = read('b-body.html');
+  eq('房间页 构件数的口径写在页面上（列头的注）', markup.includes('按库里的归属关系去重后数，不含管道分支本身和直管段，与前端房间树上的数同一口径'), true);
+  eq('房间页 页签排在「设计库」后面', /data-view="dbnums"[^\n]*\n\s*<button class="seg-btn" data-view="rooms" onclick="switchView\('rooms'\)">房间<\/button>/.test(markup), true);
+  eq('房间卡片 房间数那一段是按钮，点了到「房间」页', /<button[^>]*id="room-counts"[^>]*onclick="switchView\('rooms'\)"/.test(markup), true);
+
+  // 5000 行的计时守护（阈值放宽，防抖动误报）
+  const big = [];
+  for (let i = 0; i < 5000; i++) big.push(raw('9' + (i % 7) + '_' + i, 'R' + ((i * 7919) % 5000), i % 9 ? '/BLD-' + (i % 40) + '-RM' + i : null, i % 11 ? 7000 + (i % 29) : null, i % 5, i % 13 ? i % 300 : null));
+  let t0 = performance.now();
+  const bigList = rp.roomsNorm(Object.assign({}, sample, { rooms: big }), 0);
+  const tRank = performance.now() - t0;
+  let worst = 0;
+  for (const key of ['num', 'lib', 'panels', 'members']) {
+    for (const desc of [false, true]) {
+      for (const term of ['', 'r12', 'bld-7', '70']) {
+        t0 = performance.now();
+        const x = view(page({ list: bigList, sort: key, desc, libs: new Set(key === 'lib' ? ['7001', '7002', '?'] : []), onlyEmpty: key === 'members' && desc }), term);
+        worst = Math.max(worst, performance.now() - t0);
+        if (!term && key === 'num' && !desc && x.rows.length !== 5000) worst = Infinity;
+      }
+    }
+  }
+  eq('5000 行 筛选加排序（整页算一遍）最慢的一次不超过 200 毫秒', worst <= 200 ? '没超' : Math.round(worst) + ' 毫秒', '没超');
+  eq('5000 行 收到清单时规整并排名次不超过 1000 毫秒', tRank <= 1000 ? '没超' : Math.round(tRank) + ' 毫秒', '没超');
+
+  // 取数：进页读一次、刷新带 fresh、出错留旧清单、老面板服务的两条路、401、切换服务器不串
+  asyncCases.push(async () => {
+    const trs = () => (el('rooms-body').html.match(/<tr>/g) || []).length;
+    const notesText = () => el('rooms-notes').html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    const req = () => waiting[waiting.length - 1];   // 最近发出的那次请求
+    const ok = async (r, res) => { r.resolve(res); await tick(); };
+    const no = async (r, err) => { r.reject(err); await tick(); };
+    const httpErr = n => Object.assign(new Error('HTTP ' + n), { status: n });
+
+    rp.enterRooms();
+    eq('loadRooms 进页：发一次请求、不带 fresh，页面先写「正在读取…」', [asked.join(' '), el('rooms-summary').textContent, notesText()].join('|'), '/v1/rooms|正在读取…|正在读取…');
+    await ok(req(), sample);
+    eq('loadRooms 读成：5 行、摘要、欠账提示，表露出来', [trs(), el('rooms-summary').textContent, notesText(), el('rooms-table').hidden].join('|'), `5|共 5 间 · 有构件 3 间 · 无构件 1 间 · 构件数未知 1 间 · 读取于 ${clock}|有 1 个库的房间归属还没重算，下面的构件数可能不全 库号 8000|false`);
+    eq('loadRooms 读成：表上方写着构件数的口径', el('rooms-count-note').hidden, false);
+    el('rooms-filter').value = 'zzz';
+    rp.renderRooms();
+    eq('搜索后没有行：表里写「没有符合的房间」，旁边写「匹配 0 / 5 间」', [el('rooms-body').html.includes('没有符合的房间'), el('rooms-match').textContent].join('|'), 'true|匹配 0 / 5 间');
+    el('rooms-filter').value = '';
+
+    rp.loadRooms(true);
+    eq('loadRooms 刷新：带 fresh=1；读的时候旧清单还在，摘要后面写「正在读取…」', [asked[1], trs(), el('rooms-summary').textContent.endsWith(' · 正在读取…')].join('|'), '/v1/rooms?fresh=1|5|true');
+    await no(req(), httpErr(500));
+    eq('loadRooms 读取出错：写原因、给「重试」，旧清单留着并写明读取时间', [notesText().startsWith(`读取出错：服务器返回 HTTP 500 重试 下面是 ${clock} 读到的清单`), el('rooms-notes').html.includes('onclick="loadRooms(true)"'), trs()].join('|'), 'true|true|5');
+    rp.loadRooms(true);
+    await no(req(), new TypeError('Failed to fetch'));
+    eq('loadRooms 连不上面板服务：照实写，旧清单还在', notesText().startsWith('读取出错：连不上 10.0.0.5:8600 重试') + '|' + trs(), 'true|5');
+
+    rp.loadRooms(true);
+    await ok(req(), Object.assign({}, sample, { counts: 'unsupported', counts_reason: '后端版本较旧，不提供构件数', owed_dbnums: null, rooms: unknownAll }));
+    S('roomsSt.onlyEmpty = true; roomsSt.sort = "members"; roomsSt.desc = true');
+    rp.renderRooms();
+    eq('后端不给构件数：列头旁的说明露出，两项功能停用，行照常、按房间号排，构件数一列全是「—」', [el('rooms-counts-off').hidden, el('rooms-only-empty').disabled, el('rooms-only-empty').checked, el('rooms-sort-members').off, el('rooms-body').html.match(/2438\d_\d+/g).join(' '), (el('rooms-body').html.match(/>—<\/td><\/tr>/g) || []).length].join('|'), 'false|true|false|true|24381_410 24381_355 24381_100 24382_100 24381_230|5');
+    eq('后端不给构件数：表上方不写构件数的口径（没有数可说）', el('rooms-count-note').hidden, true);
+    S('roomsSt.onlyEmpty = false; roomsSt.sort = "num"; roomsSt.desc = false');
+
+    rp.loadRooms(true);
+    await ok(req(), { schema: 1, state: 'blocked', reason: '重新生成房间模型失败', rooms: [], counts: 'unknown', owed_dbnums: null, at: sample.at });
+    eq('loadRooms 未通过：只写原因，旧清单不留、表收起来、表里没有行', [notesText(), el('rooms-table').hidden, el('rooms-body').html, el('rooms-summary').textContent].join('|'), '房间模型初始化未通过 重新生成房间模型失败|true||');
+    rp.loadRooms(true);
+    await ok(req(), { schema: 1, state: 'backend_too_old', reason: '后端版本较旧，没有房间清单接口', rooms: [] });
+    eq('loadRooms 后端没有房间清单接口', notesText(), '这个版本的后端不提供房间清单');
+
+    rp.loadRooms(false);
+    await no(req(), httpErr(404));
+    eq('loadRooms 老的面板服务没有这个端点（404）', notesText(), '那台服务器上的面板服务版本较旧，不提供房间清单');
+    rp.resetRooms();
+    rp.agentInfo = { schema: 1, caps: ['status.long_poll', 'dbnums'] };
+    let before = asked.length;
+    rp.loadRooms(false);
+    eq('loadRooms 能力表里没有 rooms：不发请求，直接写那句话', (asked.length - before) + '|' + notesText(), '0|那台服务器上的面板服务版本较旧，不提供房间清单');
+    rp.agentInfo = { schema: 1, caps: ['dbnums', 'rooms'] };
+    rp.resetRooms();
+    rp.loadRooms(false);
+    await no(req(), httpErr(401));
+    eq('loadRooms 401：这一页不改口（令牌的事由现有逻辑管）', [S('roomsSt.last'), S('roomsSt.loading'), notesText()].join('|'), '|false|');
+
+    rp.loadRooms(false);
+    const first = req();
+    rp.loadRooms(true);
+    const second = req();
+    await ok(second, Object.assign({}, sample, { rooms: sample.rooms.slice(0, 3) }));
+    await ok(first, sample);
+    eq('loadRooms 连着发两次：只认后发的那次，先发的晚到也不盖', trs(), 3);
+    rp.loadRooms(true);
+    await ok(req(), { schema: 1, state: 'something_new', reason: '新的原因', rooms: [] });
+    eq('loadRooms 不认识的结果：读不到房间清单 + 原因 + 重试，旧清单留着', notesText().startsWith('读不到房间清单：新的原因 重试 下面是') + '|' + trs(), 'true|3');
+    rp.loadRooms(true);
+    await ok(req(), Object.assign({}, sample, { rooms: [{ refno: 'x_1' }, null] }));
+    eq('loadRooms 答复读不懂：照实写，不卡在「正在读取」', notesText().startsWith('读取出错：面板服务的答复读不懂 重试') + '|' + S('roomsSt.loading'), 'true|false');
+
+    // 切换服务器（FR-034、SC-006）：请求没回来就切了，上一台的结果丢掉
+    rp.loadRooms(false);
+    const stale = req();
+    S('roomsSt.libs.add("7997"); roomsSt.onlyEmpty = true; roomsSt.sort = "members"; roomsSt.desc = true');
+    rp.switchEpoch++;
+    rp.activeBase = 'http://10.0.0.9:8600';
+    rp.resetRooms();
+    eq('resetRooms 清单、按库筛选、只看无构件清掉，页面上没有上一台的行，排序留着', [S('roomsSt.list'), S('roomsSt.last'), S('roomsSt.libs.size'), S('roomsSt.onlyEmpty'), trs(), el('rooms-summary').textContent, S('roomsSt.sort'), S('roomsSt.desc')].join('|'), '||0|false|0||members|true');
+    S('roomsSt.sort = "num"; roomsSt.desc = false');
+    rp.loadRooms(false);
+    const current = req();
+    await ok(stale, sample);
+    eq('切换服务器 上一台的答复晚到：丢掉，页面上没有它的行，这一台的读取还在等', [trs(), S('roomsSt.list'), S('roomsSt.loading')].join('|'), '0||true');
+    await ok(current, Object.assign({}, sample, { rooms: sample.rooms.slice(0, 2), owed_dbnums: [] }));
+    eq('切换服务器 这一台的答复：照常显示，请求发给的是这一台', trs() + '|' + current.base, '2|http://10.0.0.9:8600');
+  });
+
+  // 过期与自动重读（syncRoomsView）：喂一串状态，看什么时候读、读几次
+  asyncCases.push(async () => {
+    const trs = () => (el('rooms-body').html.match(/<tr>/g) || []).length;
+    const notesText = () => el('rooms-notes').html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    const req = () => waiting[waiting.length - 1];
+    const ok = async (r, res) => { r.resolve(res); await tick(); };
+    const no = async (r, err) => { r.reject(err); await tick(); };
+    const gen = (g, rooms) => Object.assign({}, sample, { generation: g }, rooms ? { rooms } : {});
+    const idleAt = g => ({ room_status: 'ready', room_generation: g });
+    const running = g => ({ room_status: 'ready', room_generation: g, room_reinit: { state: 'running', stage: 'mesh-warm' } });
+    const push = (b, up) => { rp.lastStatus = b === undefined ? null : stat(b, up); rp.syncRoomsView(); };   // 喂一次状态；不给就是「状态没了」
+    rp.switchEpoch++;
+    rp.activeBase = '';
+    rp.lastStatus = null;
+    rp.resetRooms();
+    asked.length = 0;
+    waiting = [];
+
+    rp.curView = 'overview';
+    push(idleAt('g1'));
+    eq('syncRoomsView 还没读过这一页：状态来了不读、也不记标记', asked.length + '|' + S('roomsSt.want'), '0|false');
+    rp.curView = 'rooms';
+    rp.enterRooms();
+    await ok(req(), gen('g1'));
+    eq('syncRoomsView 进页读到的代号和状态一致：就读这一次（不带 fresh），不标过期', [asked.join(' '), el('rooms-stale').hidden].join('|'), '/v1/rooms|true');
+    el('rooms-summary').textContent = '没有被重写';
+    push(idleAt('g1'));
+    eq('syncRoomsView 和这一页有关的几样没变：不读、不动页面', asked.length + '|' + el('rooms-summary').textContent, '1|没有被重写');
+
+    push(running('g1'));
+    eq('syncRoomsView 一趟重新初始化在跑：不读，写「完成后自动更新」，旧清单留着并标「已过期」', [asked.length, notesText().startsWith(`正在重新初始化，完成后自动更新 下面是 ${clock} 读到的清单`), el('rooms-stale').hidden, trs()].join('|'), '1|true|false|5');
+    push(running('g2'));
+    eq('syncRoomsView 在忙期间代号变了也不读', asked.length, 1);
+    push(idleAt('g2'));
+    eq('syncRoomsView 忙转闲：读一次，要新的（fresh=1）', asked.length + '|' + asked[1], '2|/v1/rooms?fresh=1');
+    await ok(req(), gen('g2', sample.rooms.slice(0, 4)));
+    eq('syncRoomsView 读回来代号对上了：不再读，过期标记收起，行换成新的', [asked.length, el('rooms-stale').hidden, trs()].join('|'), '2|true|4');
+
+    push(idleAt('g3'));
+    eq('syncRoomsView 换代了（没看到忙的那一段）：标「已过期」并读一次', asked.length + '|' + el('rooms-stale').hidden, '3|false');
+    await ok(req(), gen('g2'));
+    eq('syncRoomsView 读回来代号还不等：不再自动读（不打转），过期标记留着', asked.length + '|' + el('rooms-stale').hidden, '3|false');
+    push(Object.assign(idleAt('g3'), { room_funnel: { candidates: 1, keyword_hits: 1, compliant: 1 } }));
+    push(idleAt('g3'));
+    eq('syncRoomsView 同一个代号只自动读一次：状态再变也不读', asked.length, 3);
+    push(idleAt('g4'));
+    eq('syncRoomsView 代号又变了：再读一次', asked.length, 4);
+    await ok(req(), gen('g4'));
+
+    rp.curView = 'overview';
+    push(running('g4'));
+    push(idleAt('g5'));
+    eq('syncRoomsView 不在这一页：不读，只记「该重读」', asked.length + '|' + S('roomsSt.want'), '4|true');
+    rp.curView = 'rooms';
+    rp.enterRooms();
+    eq('syncRoomsView 进页：读一份新的（fresh=1），标记放下', asked[4] + '|' + S('roomsSt.want'), '/v1/rooms?fresh=1|false');
+    await ok(req(), gen('g5'));
+
+    push(null, false);
+    eq('syncRoomsView 后端停了：不读，写「后端没有运行」，旧清单留着、不标过期', [asked.length, notesText().startsWith(`后端没有运行，读不到房间清单 下面是 ${clock} 读到的清单`), el('rooms-stale').hidden, trs()].join('|'), '5|true|true|5');
+    push({ room_status: 'loading' });
+    eq('syncRoomsView 后端起来了、房间模型在装载：不读，写「房间模型正在初始化」', asked.length + '|' + notesText().startsWith('房间模型正在初始化，完成后自动更新 下面是'), '5|true');
+    push(idleAt('g5'));
+    eq('syncRoomsView 装载完（代号没变）：也读一次', asked.length, 6);
+    await ok(req(), gen('g5'));
+    push();
+    eq('syncRoomsView 状态没了：不读，照上次读到的显示', asked.length + '|' + trs(), '6|5');
+
+    rp.loadRooms(true);
+    await ok(req(), { schema: 1, state: 'backend_down', reason: '后端没有运行', rooms: [], counts: 'unknown', owed_dbnums: null, at: null });
+    eq('读到「后端没有运行」：旧清单留着', notesText().startsWith('后端没有运行，读不到房间清单 下面是') + '|' + trs(), 'true|5');
+    push(idleAt('g6'));
+    eq('syncRoomsView 上次读到「后端没有运行」，状态说它起来了：读一次', asked.length, 8);
+    await ok(req(), gen('g6'));
+    rp.loadRooms(true);
+    await no(req(), new TypeError('Failed to fetch'));
+    push(idleAt('g6'));
+    eq('syncRoomsView 读取出错之后状态没变：不自动重试，等手动「重试」', asked.length + '|' + notesText().startsWith('读取出错：连不上 10.0.0.5:8600 重试'), '9|true');
+    rp.loadRooms(true);
+    await ok(req(), gen('g6'));
+
+    // 自动重读发出去还没回来就切了服务器：结果被丢，新服务器上不串、也不多读
+    push(idleAt('g7'));
+    const late = req();
+    rp.switchEpoch++;
+    rp.activeBase = 'http://10.0.0.9:8600';
+    rp.lastStatus = null;
+    rp.resetRooms();
+    rp.loadRooms(false);
+    const mine = req();
+    await ok(late, gen('g7'));
+    eq('切换服务器 自动重读的答复晚到：丢掉', [asked.length, trs(), S('roomsSt.list')].join('|'), '12|0|');
+    push(idleAt('other-1'));
+    eq('切换服务器 新服务器的状态来了、进页那次还在读：不另发', asked.length, 12);
+    await ok(mine, gen('other-1', sample.rooms.slice(0, 1)));
+    eq('切换服务器 新服务器的清单：一行，不标过期，没有多读', [trs(), el('rooms-stale').hidden, asked.length].join('|'), '1|true|12');
+
+    rp.lastStatus = null;
+    rp.resetRooms();
+    rp.loadRooms(false);
+    await no(req(), Object.assign(new Error('需要目标服务器访问令牌 (401)'), { status: 401 }));
+    push(idleAt('other-1'));
+    eq('syncRoomsView 进页那次停在 401：状态通了补读一次（不带 fresh）', asked.length + '|' + asked[13], '14|/v1/rooms');
+    await ok(req(), gen('other-1'));
+    eq('syncRoomsView 补读回来：照常显示', trs(), 5);
+
+    // 上千行分批画：头一批 300 行立刻写进去，其余每批 400 行排在后面补；补到一半又要画别的，旧的那一轮自己停下
+    eq('分批画 几行的清单一次写完，不排后面的活', timers.length, 0);
+    const many = Array.from({ length: 1000 }, (_, i) => raw('9_' + i, 'R' + (i + 1), '/N' + i, i % 2 ? 7997 : 8000, 1, i % 3));
+    rp.loadRooms(true);
+    await ok(req(), gen('other-1', many));
+    eq('分批画 1000 行：先写进去 300 行，排了一次补画；摘要按整份清单算', [trs(), timers.length, el('rooms-summary').textContent.startsWith('共 1000 间 · ')].join('|'), '300|1|true');
+    timers.shift()();
+    eq('分批画 补一批：700 行，接着排下一批', trs() + '|' + timers.length, '700|1');
+    rp.renderRooms();
+    eq('分批画 补到一半、内容没变又画一次：不动，不重新排', trs() + '|' + timers.length, '700|1');
+    timers.shift()();
+    eq('分批画 补完：1000 行，不再排', trs() + '|' + timers.length, '1000|0');
+    S('roomsSt.desc = true');
+    rp.renderRooms();
+    eq('分批画 换了排序：又从头一批 300 行起，排在最前的是 R1000', [trs(), timers.length, el('rooms-body').html.slice(0, 300).includes('9_999')].join('|'), '300|1|true');
+    el('rooms-filter').value = 'r10';
+    rp.renderRooms();
+    const stale = timers.shift();
+    eq('分批画 补到一半换了搜索词：表里只有新的 12 行，不另排', [trs(), timers.length, el('rooms-match').textContent].join('|'), '12|0|匹配 12 / 1000 间');
+    stale();
+    eq('分批画 旧的那一轮轮到了：不再往表里补', trs() + '|' + timers.length, '12|0');
+
+    // 滚动位置：条件变了回到表顶上从头看；条件没变、只是清单读了新的，头一批一直写到眼下看着的那一行
+    el('rooms-table').scrollTop = 4000;
+    rp.renderRooms();
+    eq('分批画 内容和条件都没变又画一次：滚动位置不动', el('rooms-table').scrollTop, 4000);
+    el('rooms-filter').value = '';
+    rp.renderRooms();
+    eq('分批画 换了条件（清掉搜索词）：表滚回顶上，头一批还是 300 行', [el('rooms-table').scrollTop, trs(), timers.length].join('|'), '0|300|1');
+    timers.shift()();
+    timers.shift()();
+    eq('分批画 补完 1000 行', trs() + '|' + timers.length, '1000|0');
+    // 人滚到了表的深处：表身顶上在窗口上方 23000 px，1000 行共高 40000（平均行高 40），窗口高 900 → 眼下看到第 598 行，头一批写 599 行
+    el('rooms-table').scrollTop = 23200;
+    el('rooms-body').children = { length: 1000 };
+    el('rooms-body').offsetHeight = 40000;
+    el('rooms-body').getBoundingClientRect = () => ({ top: -23000 });
+    rp.loadRooms(true);
+    await ok(req(), gen('other-1', many.map(r => Object.assign({}, r, { member_count: 7 }))));
+    eq('分批画 条件没变、清单读了新的：滚动位置不动，头一批写到眼下看着的那一行', [el('rooms-table').scrollTop, trs(), timers.length].join('|'), '23200|599|1');
+    timers.shift()();
+    eq('分批画 接着补一批：999 行，还排着一批', trs() + '|' + timers.length, '999|1');
+    el('rooms-body').children = [];
+    delete el('rooms-body').offsetHeight;
+    delete el('rooms-body').getBoundingClientRect;
+
+    S('roomsSt.desc = false');
+    rp.switchEpoch++;
+    rp.resetRooms();
+    eq('分批画 切换服务器：表清空', trs(), 0);
+    timers.shift()();
+    eq('分批画 切换服务器：排着的那一批轮到了也不往表里写', trs() + '|' + timers.length, '0|0');
+  });
+
+  // 后端停过又起来（T504 终测时查出的一处）：停着的时候读到的「后端没有运行」不能一直留在页面上。
+  // 要害是第一组：这个代号已经自动读过一次、装载得快没看到「在忙」、代号也没变——「忙转闲」和「换代」两条都不触发。
+  asyncCases.push(async () => {
+    const trs = () => (el('rooms-body').html.match(/<tr>/g) || []).length;
+    const notesText = () => el('rooms-notes').html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    const req = () => waiting[waiting.length - 1];
+    const ok = async (r, res) => { r.resolve(res); await tick(); };
+    const gen = g => Object.assign({}, sample, { generation: g });
+    const idleAt = g => ({ room_status: 'ready', room_generation: g });
+    const none = (state, reason) => ({ schema: 1, state, reason, rooms: [], counts: 'unknown', owed_dbnums: null, at: null });
+    const push = (b, up) => { rp.lastStatus = stat(b, up); rp.syncRoomsView(); };
+    rp.switchEpoch++;
+    rp.activeBase = '';
+    rp.lastStatus = null;
+    rp.resetRooms();
+    asked.length = 0;
+    waiting = [];
+    rp.curView = 'rooms';
+
+    // 铺垫：读到 h1；忙一段再闲下来，自动读一次——此后「h1 已经自动读过」
+    rp.enterRooms();
+    await ok(req(), gen('h1'));
+    push(idleAt('h1'));
+    push({ room_status: 'loading' });
+    push(idleAt('h1'));
+    await ok(req(), gen('h1'));
+    eq('停过又起来 铺垫：进页读一次、忙转闲自动读一次，这个代号记成自动读过', asked.join(' ') + '|' + S('roomsSt.autoGen'), '/v1/rooms /v1/rooms?fresh=1|h1');
+
+    push(null, false);
+    rp.loadRooms(true);
+    await ok(req(), none('backend_down', '后端没有运行'));
+    eq('停过又起来 停着的时候点刷新：写「后端没有运行」，旧清单留着', notesText().startsWith('后端没有运行，读不到房间清单 下面是') + '|' + trs(), 'true|5');
+    push(null, true);
+    eq('停过又起来 进程起来了、还没报房间状态：先不读（读了也是「没有运行」）', asked.length, 3);
+    push(idleAt('h1'));
+    eq('停过又起来 报出房间状态（没看到忙的那一段、代号没变、这个代号自动读过）：读一次，要新的', asked.length + '|' + asked[3], '4|/v1/rooms?fresh=1');
+    await ok(req(), gen('h1'));
+    eq('停过又起来 读回来：「后端没有运行」那句话没有了，清单照常，不标过期', [notesText().includes('后端没有运行'), trs(), el('rooms-stale').hidden].join('|'), 'false|5|true');
+    push(idleAt('h1'));
+    eq('停过又起来 之后状态不变：不再读', asked.length, 4);
+
+    push(null, false);
+    push({ room_status: 'loading' });
+    eq('停过又起来 起来以后在装载：不读，写「房间模型正在初始化」', asked.length + '|' + notesText().startsWith('房间模型正在初始化，完成后自动更新 下面是'), '4|true');
+    push(idleAt('h1'));
+    eq('停过又起来 中间看到了在忙：闲下来时一共只读一次（两个记号一起放下）', [asked.length, S('roomsSt.wasBusy'), S('roomsSt.wasDown')].join('|'), '5|false|false');
+    await ok(req(), gen('h1'));
+
+    push(null, false);
+    push(idleAt('h1'));
+    eq('停过又起来 停着的时候没读过、代号没变：后端重启过，也读一份新的', asked.length + '|' + asked[5], '6|/v1/rooms?fresh=1');
+    await ok(req(), gen('h1'));
+
+    rp.curView = 'overview';
+    push(null, false);
+    push(idleAt('h1'));
+    eq('停过又起来 不在这一页：不读，只记「该重读」', asked.length + '|' + S('roomsSt.want'), '6|true');
+    rp.curView = 'rooms';
+    rp.enterRooms();
+    eq('停过又起来 进页：读一份新的（fresh=1）', asked.length + '|' + asked[6], '7|/v1/rooms?fresh=1');
+    await ok(req(), gen('h1'));
+
+    push(null, false);
+    rp.loadRooms(true);
+    await ok(req(), none('backend_down', '后端没有运行'));
+    push({ room_status: 'disabled' });
+    eq('停过又起来 起来以后房间是「已关闭」（报不出代号）：也读一次', asked.length, 9);
+    await ok(req(), none('disabled', '房间计算已关闭'));
+    eq('停过又起来 读回来写的是房间没有启用，不是「后端没有运行」', notesText().startsWith('这个后端没有启用房间计算') + '|' + notesText().includes('后端没有运行'), 'true|false');
+    push({ room_status: 'disabled' });
+    eq('停过又起来 状态不变：不再读', asked.length, 9);
+
+    rp.switchEpoch++;
+    rp.resetRooms();
+    eq('停过又起来 切换服务器：「停过」的记号清掉', S('roomsSt.wasDown'), false);
+  });
+
+  // 欠着重算的库由有变无（T504 终测时查出的另一处）：后台把房间归属补算完，代号不变、补算期间状态也不报「在忙」，
+  // 清单上那句「构件数可能不全」和没补全的数不能一直留着。只在「清完」那一下读一次，欠账数一点点变少的过程不读。
+  asyncCases.push(async () => {
+    const notesText = () => el('rooms-notes').html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    const req = () => waiting[waiting.length - 1];
+    const ok = async (r, res) => { r.resolve(res); await tick(); };
+    const list = (g, owed) => Object.assign({}, sample, { generation: g, owed_dbnums: owed });
+    const at = (g, owed) => Object.assign({ room_status: 'ready', room_generation: g }, owed ? { room_owed_dbnums: owed } : {});
+    const push = (b, up) => { rp.lastStatus = stat(b, up); rp.syncRoomsView(); };
+    rp.switchEpoch++;
+    rp.activeBase = '';
+    rp.lastStatus = null;
+    rp.resetRooms();
+    asked.length = 0;
+    waiting = [];
+    rp.curView = 'rooms';
+
+    rp.enterRooms();
+    await ok(req(), list('k1', [7997, 8000]));
+    push(at('k1', 2));
+    eq('欠账清了 读到的清单带着欠账提示，只读了进页那一次', notesText().includes('有 2 个库的房间归属还没重算') + '|' + asked.join(' '), 'true|/v1/rooms');
+    push(at('k1', 1));
+    eq('欠账清了 欠着的库少了一个、还没清完：不读', asked.length, 1);
+    push(at('k1', 0));
+    eq('欠账清了 清完了（代号没变、没看到在忙）：读一次，要新的', asked.length + '|' + asked[1], '2|/v1/rooms?fresh=1');
+    await ok(req(), list('k1', []));
+    eq('欠账清了 读回来：那句提示没有了，记号放下', notesText().includes('还没重算') + '|' + S('roomsSt.wasOwed'), 'false|false');
+    push(at('k1', 0));
+    eq('欠账清了 之后状态不变：不再读', asked.length, 2);
+
+    push(at('k1', 3));
+    eq('欠账清了 清单读完以后才欠上（比如有库重新生成了模型）：不读', asked.length, 2);
+    push(at('k1', 0));
+    eq('欠账清了 这批欠账也清完：读一次（构件数可能变了）', asked.length + '|' + asked[2], '3|/v1/rooms?fresh=1');
+    await ok(req(), list('k1', []));
+
+    push(at('k1', 2));
+    push(Object.assign(at('k1', 2), { room_edge_recompute_in_flight: true }));
+    push(at('k1', 0));
+    eq('欠账清了 欠着的时候房间忙过一段、闲下来时也清完了：一共只读一次', [asked.length, S('roomsSt.wasBusy'), S('roomsSt.wasOwed')].join('|'), '4|false|false');
+    await ok(req(), list('k1', []));
+
+    push(at('k1', 2));
+    push(null, false);
+    push(at('k1', 0));
+    eq('欠账清了 欠着的时候后端停了、起来以后不欠了：一共只读一次', [asked.length, S('roomsSt.wasDown'), S('roomsSt.wasOwed')].join('|'), '5|false|false');
+    await ok(req(), list('k1', []));
+
+    push(at('k1', 2));
+    push(null, true);
+    eq('欠账清了 状态里暂时没有后端的健康信息（欠账数读成 0）：不当成清完了，不读', asked.length + '|' + S('roomsSt.wasOwed'), '5|true');
+    push(at('k1', 2));
+    eq('欠账清了 健康信息回来、还欠着：不读', asked.length, 5);
+    push(at('k1', 0));
+    eq('欠账清了 这才清完：读一次', asked.length, 6);
+    await ok(req(), list('k1', []));
+
+    rp.curView = 'overview';
+    push(at('k1', 1));
+    push(at('k1', 0));
+    eq('欠账清了 不在这一页：不读，只记「该重读」', asked.length + '|' + S('roomsSt.want'), '6|true');
+    rp.curView = 'rooms';
+    rp.enterRooms();
+    eq('欠账清了 进页：读一份新的', asked.length + '|' + asked[6], '7|/v1/rooms?fresh=1');
+    await ok(req(), list('k1', []));
+
+    push(at('k1', 4));
+    rp.switchEpoch++;
+    rp.resetRooms();
+    eq('欠账清了 切换服务器：「欠过」的记号清掉', S('roomsSt.wasOwed'), false);
+  });
+
+  // 上次的答复是「初始化中」或「后端没有运行」，而状态说后端在跑、房间不在忙：那句话被更新的状态推翻了。
+  // 状态里没看到忙、没看到停的时候（初始化很短，正好落在两次状态之间），「忙转闲」「停转起」都不触发，靠这一条。
+  // 同一份状态只为它读一次：面板服务的答复和状态一直对不上时不会来回读。
+  asyncCases.push(async () => {
+    const trs = () => (el('rooms-body').html.match(/<tr>/g) || []).length;
+    const notesText = () => el('rooms-notes').html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    const req = () => waiting[waiting.length - 1];
+    const ok = async (r, res) => { r.resolve(res); await tick(); };
+    const gen = g => Object.assign({}, sample, { generation: g });
+    const idleAt = g => ({ room_status: 'ready', room_generation: g });
+    const none = (state, reason) => ({ schema: 1, state, reason, rooms: [], counts: 'unknown', owed_dbnums: null, at: null });
+    const push = (b, up) => { rp.lastStatus = stat(b, up); rp.syncRoomsView(); };
+    rp.switchEpoch++;
+    rp.activeBase = '';
+    rp.lastStatus = null;
+    rp.resetRooms();
+    asked.length = 0;
+    waiting = [];
+    rp.curView = 'rooms';
+
+    rp.enterRooms();
+    await ok(req(), none('initializing', '房间模型正在装载（clear），稍后重试'));
+    eq('被状态推翻 读的那一下正赶上初始化（状态里没看到忙）：写「正在初始化」，不马上再读', notesText().startsWith('房间模型正在初始化，完成后自动更新') + '|' + asked.length, 'true|1');
+    push(idleAt('m1'));
+    eq('被状态推翻 下一次状态说后端在跑、房间不在忙：那句话过时了，读一次，要新的', asked.length + '|' + asked[1], '2|/v1/rooms?fresh=1');
+    await ok(req(), none('initializing', '房间模型正在装载（clear），稍后重试'));
+    push(idleAt('m1'));
+    eq('被状态推翻 读回来还是「初始化中」、状态也没变：不再读（同一份状态只读一次）', asked.length, 2);
+    push(Object.assign(idleAt('m1'), { room_status: 'degraded' }));
+    eq('被状态推翻 状态变了一下（房间状态不同了）：再读一次', asked.length, 3);
+    await ok(req(), gen('m1'));
+    eq('被状态推翻 读成了：清单出来，那句话没有了，记号放下', [trs(), notesText().includes('正在初始化'), S('roomsSt.autoSig')].join('|'), '5|false|');
+
+    rp.loadRooms(true);
+    await ok(req(), none('backend_down', '后端没有运行'));
+    eq('被状态推翻 刷新时面板服务答「后端没有运行」（状态里没看到它停）：照写，旧清单留着', notesText().startsWith('后端没有运行，读不到房间清单 下面是') + '|' + asked.length, 'true|4');
+    push(Object.assign(idleAt('m1'), { room_status: 'degraded' }));
+    eq('被状态推翻 下一次状态说后端在跑、房间不在忙：读一次', asked.length + '|' + asked[4], '5|/v1/rooms?fresh=1');
+    await ok(req(), none('backend_down', '后端没有运行'));
+    push(Object.assign(idleAt('m1'), { room_status: 'degraded' }));
+    push(idleAt('m1'));
+    eq('被状态推翻 两边一直对不上：状态每变一次最多读一次，不来回读', asked.length, 6);
+    await ok(req(), none('backend_down', '后端没有运行'));
+    push(idleAt('m1'));
+    eq('被状态推翻 状态不再变：停下', asked.length, 6);
+
+    rp.loadRooms(true);
+    await ok(req(), none('blocked', '缺房间树'));
+    push(idleAt('m1'));
+    eq('被状态推翻 别的答复（未通过）不算被推翻：不读，记号放下', asked.length + '|' + S('roomsSt.autoSig'), '7|');
+
+    rp.curView = 'overview';
+    rp.loadRooms(true);
+    await ok(req(), none('initializing', '房间模型正在装载（clear），稍后重试'));
+    push(idleAt('m1'));
+    eq('被状态推翻 不在这一页：不读，只记「该重读」', asked.length + '|' + S('roomsSt.want'), '8|true');
+    rp.curView = 'rooms';
+
+    rp.switchEpoch++;
+    rp.resetRooms();
+    eq('被状态推翻 切换服务器：记号清掉', S('roomsSt.autoSig') + '|' + S('roomsSt.want'), '|false');
+  });
+}
+
 (async () => {
   for (const run of asyncCases) await run();
 })().catch(e => {

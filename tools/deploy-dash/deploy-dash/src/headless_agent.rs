@@ -18,6 +18,7 @@ mod fleet_state;
 mod http;
 mod json;
 mod model;
+mod room_list;
 mod ui_layer;
 #[cfg(feature = "watch-driver")]
 mod watch;

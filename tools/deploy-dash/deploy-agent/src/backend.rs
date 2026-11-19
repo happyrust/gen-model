@@ -18,7 +18,7 @@ use std::time::SystemTime;
 use deploy_dash_proto as proto;
 use proto::{
     BackendHealth, DbnumRow, DoctorReport, DriftItem, FaultName, FixtureName, Guard, HistorySeed, LockInfo, LogLevel, LogSourceName,
-    NoticeKind, ProjectForm, ProjectInfo, QueueState, ReasonCode, SvcName, SvcState, Urls,
+    NoticeKind, ProjectForm, ProjectInfo, QueueState, ReasonCode, RoomsRead, SvcName, SvcState, Urls,
 };
 use tokio::sync::mpsc;
 
@@ -102,6 +102,8 @@ pub enum BackendEvent {
     /// `down` 退出码 6：后端在忙，什么都没停。
     DownBusy { reasons: Vec<String> },
     Dbnums(Vec<DbnumRow>),
+    /// 读了一次房间清单的结果（每个 `ListRooms` 必有一个）。只给 `GET /v1/rooms` 用，不进状态快照。
+    Rooms(Box<RoomsRead>),
     UpdatePreview(Vec<(u32, u32)>),
     HistorySeed(Box<HistorySeed>),
 }
@@ -121,6 +123,8 @@ pub enum BackendCommand {
     Doctor,
     Configure(ProjectForm),
     ListDbnums,
+    /// 读一次房间清单：结果以 `BackendEvent::Rooms` 回来，读不到也要回（带 `state` 和原因）。只在有人请求 `GET /v1/rooms` 时发。
+    ListRooms,
     PreviewUpdate(Vec<u32>),
     IncrementalUpdate(Vec<u32>),
     /// 增量同步开（恢复出队）/ 关（暂停出队）。

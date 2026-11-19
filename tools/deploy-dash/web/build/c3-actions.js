@@ -393,7 +393,7 @@ function openServiceWeb(svc, switchLog = false) {
   window.open(url, '_blank', 'noopener,noreferrer');
 }
 
-const VIEWS = ['overview', 'dbnums', 'config', 'jobs'];
+const VIEWS = ['overview', 'dbnums', 'rooms', 'config', 'jobs'];
 function switchView(name) {
   if (!VIEWS.includes(name)) name = 'overview';
   curView = name;
@@ -404,6 +404,7 @@ function switchView(name) {
     if (on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
   });
   if (name === 'dbnums') loadDbnums();
+  if (name === 'rooms') enterRooms();
   if (name === 'config') loadConfig();
   if (name === 'jobs') loadJobs();
   if (name === 'overview' && logFollow) { const v = byId('log-view'); v.scrollTop = v.scrollHeight; }

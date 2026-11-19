@@ -241,6 +241,11 @@ impl Watcher {
                 self.send(UiEvent::Dbnums(Vec::new()));
                 return;
             }
+            Command::ListRooms => {
+                let read = crate::room_list::RoomsRead::unavailable(crate::room_list::state::NOT_PROVIDED, "这套是只看的部署，不提供房间清单");
+                self.send(UiEvent::Rooms(Box::new(read)));
+                return;
+            }
             Command::InjectFault(_) | Command::Fixture(_) => return,
             Command::Up => ("一键启动", Some(JobKind::Up)),
             Command::Down { .. } => ("全部停止", Some(JobKind::Down)),

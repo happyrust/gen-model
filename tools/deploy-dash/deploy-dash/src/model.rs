@@ -150,6 +150,9 @@ pub struct BackendHealth {
     pub storage_caught_up: bool,
     /// 房间参照模型。空串 = 健康接口没报（老后端）。取值同代理协议的 `room_status`。
     pub room_status: String,
+    /// 房间模型的代号（健康接口 `room_build.resident.generation`），每换一代就变；空串 = 后端没报。
+    /// 房间清单带着它所属那一代的代号，两者不等说明清单是上一代的。
+    pub room_generation: String,
     pub room_phase: String,
     pub room_rooms: u32,
     pub room_panels_ready: u32,

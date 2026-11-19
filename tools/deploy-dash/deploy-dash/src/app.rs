@@ -756,6 +756,8 @@ impl DashApp {
                     self.confirm_force_stop(reasons, window, cx);
                 }
                 UiEvent::Dbnums(rows) => self.dbnums = rows,
+                // 房间清单只在网页的「房间」页显示，桌面窗口版不读也不显示
+                UiEvent::Rooms(_) => {}
                 UiEvent::UpdatePreview(rows) => self.preview = Some(rows),
             }
         }
