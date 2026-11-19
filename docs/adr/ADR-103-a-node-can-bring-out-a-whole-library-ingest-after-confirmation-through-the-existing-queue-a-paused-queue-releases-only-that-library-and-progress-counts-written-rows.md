@@ -75,10 +75,10 @@
 - 部署面板（`tools/deploy-dash`，提交 `e32e29960` P5）：协议 `deploy-dash-proto`（任务行与队列行的进度、来源）、面板服务与网页
   （新开「增量任务」页：两根进度条、步骤条、队列表、最近完成；概览卡片加小条）、桌面版任务行的文字；设计说明
   `tools/deploy-dash/docs/DASHBOARD-DESIGN.md`。
-- 网页（plant3d-web，P7）：`genModelV1Api.ts`（预检的「数据」一块、新接口客户端）、`nodeModelStatus.ts` / `nodeModelFacts.ts`、
+- 网页（plant3d-web，P7：本地分支 `feat/041-node-data-ingest-confirm` 的 `614f14e2`，接在 `origin/main` 的 `36930687` 上，未推）：`genModelV1Api.ts`（预检的「数据」一块、新接口客户端）、`nodeModelStatus.ts` / `nodeModelFacts.ts`、
   `generationFill.ts`（问不问、问什么、三个按钮的后果）、`useModelGeneration.ts`（显示与右键「重新生成模型」先看「数据」一块，
   与「超过 20 个单元」的确认合成一个框）、状态条 `useModelLoadStatus.ts` / `ViewerPanel.vue`。
-- 一键部署（P6）：`scripts/stack/stack.ps1` 认 `[init] on_node_generate`（写进后端配置的 `node_generate_data_ingest`，`smoke`
+- 一键部署（P6，提交 `f64811cd3`；同一提交还有下面的文档与出入第 4 条的后端改动）：`scripts/stack/stack.ps1` 认 `[init] on_node_generate`（写进后端配置的 `node_generate_data_ingest`，`smoke`
   核对 `/health` 与配置一致），安装包 `stack.default.toml` 缺省开，`INSTALL.zh.md` 一段。
 - 文档：`docs/specs/web-service-api.md` §4.1、§4.4、§4.5.3、§4.5.4（新）、§4.8、§4.12；`CONTEXT.md`「节点带出入库」。
 - 与本文的出入（实施中定的，计划与证据里各有一笔）：
