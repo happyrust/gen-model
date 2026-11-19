@@ -1,0 +1,1226 @@
+//! 节点缺数据时、经人确认后带出所属库整库入库（Spec 041，ADR-103）。
+//!
+//! 三件事，都只读：
+//! - [`evaluate`]：「库里有没有这个节点的数据」。生成预检与 `POST /api/v1/node/data-ingest` 共用这一份（FR-005）。
+//! - [`preflight`]：入队之前那几道便宜的检查，顺序固定——判定 → 队列 → 失败账 → 「已是最新却缺行」→
+//!   房间初始化门 → 执行范围 → 增量开关，任何一步有结论就停。生成预检走到底报 `would_enqueue`（前端据此问人），
+//!   新接口走到底才扫描入队。失败账只窥视（[`crate::data_interface::batch_worker::peek_batch_failure`]）。
+//! - 生成预检「数据」一块与新接口回执的取值、给人看的那句话。
+//!
+//! 不写 `pe` / 属性 / 属主边，不动水位、失败账、队列与暂停标志（FR-011、FR-042；生成预检只读，ADR-099）。
+//! 文件级的门（文件身份、同号多文件、回退、前置系统库）要到扫描时才知道，只在新接口的回执里出现。
+
+use std::collections::HashSet;
+use std::future::Future;
+use std::time::Duration;
+
+use e3d_io::refno::RefNo;
+use serde::Serialize;
+
+use crate::data_interface::batch_worker::BatchFailurePeek;
+use crate::data_interface::dbnum_state::DbnumState;
+
+/// 一次点查最多带几个记录号（选中节点 + 生成根，去重后）；超出的不查，回执标「已截断」。
+pub const MAX_CHECKED: usize = 2000;
+
+/// 读水位、点查 `pe` 合起来最多等多久。库一断，SDK 会把查询挂在自动重连上不返回；超时按「没查成」报，
+/// 不让生成预检跟着挂住。
+const EVALUATE_BUDGET: Duration = Duration::from_secs(5);
+
+/// 判定的对象：节点所在的库、选中的节点、这次范围内的生成根（`/model/generate` 对同一个节点枚举出的那一批）。
+#[derive(Debug, Clone)]
+pub struct Target {
+    pub dbnum: u32,
+    /// 库类型（`DESI` / `ISOD`），执行范围按它判。
+    pub db_type: String,
+    pub selected: RefNo,
+    pub roots: Vec<RefNo>,
+    /// 库文件最新会话号：直读树的会话指纹，不读盘。
+    pub file_latest_sesno: u32,
+}
+
+/// 「库里有没有这个节点的数据」的结论。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// 行都在。只是版本旧也算在（FR-003）。
+    Present { checked: usize, truncated: bool },
+    Missing(MissingReason),
+    /// 没查成：不当「有」，也不当「没有」（FR-004）。
+    Unknown { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MissingReason {
+    /// 没有数据版本；或有数据版本、库里却一行 `pe` 都没有（ADR-021：水位要有数据支撑）。按首次导入排。
+    NeverIngested,
+    /// 入过库，但选中节点或生成根在库里查不到 `pe` 行。按增量排。
+    NodeRowsMissing {
+        checked: usize,
+        missing: usize,
+        truncated: bool,
+    },
+}
+
+/// [`evaluate`] 的结果：结论与读到的库内数据版本（没读成为 `None`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Evaluation {
+    pub verdict: Verdict,
+    pub applied_sesno: Option<i32>,
+}
+
+impl Evaluation {
+    fn unknown(reason: String, applied_sesno: Option<i32>) -> Self {
+        Self {
+            verdict: Verdict::Unknown { reason },
+            applied_sesno,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerdictKind {
+    Present,
+    Missing,
+    Unknown,
+    /// 本形态不入库（内存 / 读透）。
+    NotApplicable,
+    /// 开关关着。
+    Disabled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissingKind {
+    NeverIngested,
+    NodeRowsMissing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    /// 生成预检：缺数据，各道只读检查都过了——人确认后新接口会去排。前端只在这时问。
+    WouldEnqueue,
+    /// 新接口：排上了。
+    Enqueued,
+    /// 这个库已有批次排着（不再排一条，FR-040）。
+    AlreadyQueued,
+    AlreadyRunning,
+    /// 缺数据却排不了，原因见 `reason`。
+    NotEnqueued,
+    /// 不用排：数据在、没查成、本形态不入库、开关关着。
+    #[serde(rename = "none")]
+    NoAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Intent {
+    FirstImport,
+    Incremental,
+}
+
+/// 「没排」的原因（FR-031），逐一可辨。前七个由入队前的只读检查给出（生成预检与新接口都有），
+/// 其余要到扫描工程目录、入队时才知道，只在新接口的回执里出现。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    ParkedAfterFailures,
+    UpToDateRowsMissing,
+    RoomInitLoading,
+    RoomInitDegraded,
+    RoomInitBlocked,
+    OutOfScope,
+    ScopeUnresolved,
+    DataIncrementalOff,
+    NoCandidateFile,
+    DuplicateFiles,
+    FileIdentityBlocked,
+    FileRolledBack,
+    FileUnreadable,
+    WatermarkUnreadable,
+    PrerequisiteBlocked,
+}
+
+impl Reason {
+    /// 给人看的那句话的主干；有细节的（门的说法、失败原因）跟在后面。
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::ParkedAfterFailures => {
+                "这个库的入库此前失败、已停自动重跑，这里不重试；修好原因后在部署面板按库执行"
+            }
+            Self::UpToDateRowsMissing => {
+                "库内数据版本已是文件最新，却缺这个节点的行；要补得由人发起重新解析，这里不自动清库重建"
+            }
+            Self::RoomInitLoading => "房间参照模型正在初始化，等它完成后再排",
+            Self::RoomInitDegraded => "房间参照模型有缺口，没人确认之前不入队",
+            Self::RoomInitBlocked => "房间参照模型初始化受阻，不入队",
+            Self::OutOfScope => "这个库不在当前 MDB 的执行范围内，不入队",
+            Self::ScopeUnresolved => "解不出本期执行范围，不入队",
+            Self::DataIncrementalOff => {
+                "数据增量消费已关（data_incremental = false），排了也不会跑，不入队"
+            }
+            Self::NoCandidateFile => "工程目录里没找到这个库的文件，没有可排的批次",
+            Self::DuplicateFiles => "这个库号在工程目录里对应了不止一个文件，被阻断",
+            Self::FileIdentityBlocked => "库文件身份异常，被阻断",
+            Self::FileRolledBack => "库文件回退了；这里不自动清库重建，请人工处理",
+            Self::FileUnreadable => "库文件读不开",
+            Self::WatermarkUnreadable => "读不到这个库的水位",
+            Self::PrerequisiteBlocked => "前置的系统库过不去，这次一行都不排",
+        }
+    }
+}
+
+/// 一个库的结论（生成预检「数据」一块里的一条；新接口回执同一个形状）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LibraryReceipt {
+    pub dbnum: u32,
+    pub verdict: VerdictKind,
+    pub missing_reason: Option<MissingKind>,
+    /// 点查了几个记录号、缺几个、有没有因为上限没查全。没点查（从没入库、没查成、不适用）时为 0 / false。
+    pub checked: usize,
+    pub missing: usize,
+    pub truncated: bool,
+    pub action: Action,
+    pub intent: Option<Intent>,
+    /// 在跑 / 排着 / 会并入的那条任务；新接口排上后是新任务。
+    pub task_id: Option<String>,
+    /// 新接口随这次带出或并入的系统库批次。
+    pub prerequisites: Vec<Prerequisite>,
+    /// 队列暂停中、这次被放行。
+    pub released_under_pause: bool,
+    pub reason: Option<Reason>,
+    pub message: String,
+    pub applied_sesno: Option<i32>,
+    pub file_latest_sesno: u32,
+    /// 失败账上这个库的那一页（FR-034）。
+    pub last_failure: Option<LastFailure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Prerequisite {
+    pub dbnum: u32,
+    pub task_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LastFailure {
+    pub reason: String,
+    pub at: String,
+    /// 与 `/health.batch_failures.<dbnum>.cause` 同一个词。
+    pub cause: &'static str,
+    pub streak: u32,
+    /// 按巡检的规矩算，此刻是不是已停自动重跑。
+    pub parked: bool,
+}
+
+impl From<&BatchFailurePeek> for LastFailure {
+    fn from(peek: &BatchFailurePeek) -> Self {
+        Self {
+            reason: peek.last_reason.clone(),
+            at: peek.last_at.clone(),
+            cause: peek.cause.as_str(),
+            streak: peek.streak,
+            parked: peek.parked,
+        }
+    }
+}
+
+/// 生成预检的「数据」一块（FR-030）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DataIngestBlock {
+    /// 开关 `node_generate_data_ingest`。
+    pub enabled: bool,
+    pub libraries: Vec<LibraryReceipt>,
+}
+
+impl LibraryReceipt {
+    fn blank(target: &Target, verdict: VerdictKind, message: String) -> Self {
+        Self {
+            dbnum: target.dbnum,
+            verdict,
+            missing_reason: None,
+            checked: 0,
+            missing: 0,
+            truncated: false,
+            action: Action::NoAction,
+            intent: None,
+            task_id: None,
+            prerequisites: Vec::new(),
+            released_under_pause: false,
+            reason: None,
+            message,
+            applied_sesno: None,
+            file_latest_sesno: target.file_latest_sesno,
+            last_failure: None,
+        }
+    }
+
+    pub fn disabled(target: &Target) -> Self {
+        Self::blank(
+            target,
+            VerdictKind::Disabled,
+            "「节点缺数据时先解析保存」已关（node_generate_data_ingest），只生成模型、不入库".to_owned(),
+        )
+    }
+
+    pub fn not_applicable(target: &Target) -> Self {
+        Self::blank(
+            target,
+            VerdictKind::NotApplicable,
+            "本形态不入库（内存 / 读透），只生成模型".to_owned(),
+        )
+    }
+
+    fn judged(target: &Target, evaluation: &Evaluation) -> Self {
+        let mut receipt = Self::blank(target, VerdictKind::Unknown, String::new());
+        receipt.applied_sesno = evaluation.applied_sesno;
+        match &evaluation.verdict {
+            Verdict::Present { checked, truncated } => {
+                receipt.verdict = VerdictKind::Present;
+                receipt.checked = *checked;
+                receipt.truncated = *truncated;
+                let applied = evaluation.applied_sesno.unwrap_or_default();
+                receipt.message = if i64::from(target.file_latest_sesno) > i64::from(applied) {
+                    format!(
+                        "库里有这个节点的数据，版本落后：库内 {applied}，文件最新 {}",
+                        target.file_latest_sesno
+                    )
+                } else {
+                    format!("库里有这个节点的数据（数据版本 {applied}）")
+                };
+            }
+            Verdict::Missing(MissingReason::NeverIngested) => {
+                receipt.verdict = VerdictKind::Missing;
+                receipt.missing_reason = Some(MissingKind::NeverIngested);
+            }
+            Verdict::Missing(MissingReason::NodeRowsMissing {
+                checked,
+                missing,
+                truncated,
+            }) => {
+                receipt.verdict = VerdictKind::Missing;
+                receipt.missing_reason = Some(MissingKind::NodeRowsMissing);
+                receipt.checked = *checked;
+                receipt.missing = *missing;
+                receipt.truncated = *truncated;
+            }
+            Verdict::Unknown { reason } => {
+                receipt.message =
+                    format!("没查成这个库有没有数据（{reason}）；这次不排入库，模型照常生成");
+            }
+        }
+        receipt
+    }
+
+    fn already(mut self, action: Action, task_id: String) -> Self {
+        self.message = if action == Action::AlreadyRunning {
+            format!("这个库正在解析保存（任务 {task_id}）")
+        } else {
+            format!("这个库已排着等解析保存（任务 {task_id}）")
+        };
+        self.action = action;
+        self.task_id = Some(task_id);
+        self
+    }
+
+    fn refused(mut self, reason: Reason, detail: Option<String>) -> Self {
+        self.message = match detail.filter(|detail| !detail.trim().is_empty()) {
+            Some(detail) => format!("{}：{detail}", reason.describe()),
+            None => reason.describe().to_owned(),
+        };
+        self.action = Action::NotEnqueued;
+        self.reason = Some(reason);
+        self
+    }
+
+    fn would_enqueue(mut self, merge_into: Option<String>) -> Self {
+        let mut message = match self.intent {
+            Some(Intent::Incremental) => format!(
+                "库里缺这个节点的数据（查了 {} 个{}、缺 {} 个），可以先解析保存（增量到文件最新版本 {}）",
+                self.checked,
+                if self.truncated { "，只查了前一部分" } else { "" },
+                self.missing,
+                self.file_latest_sesno
+            ),
+            _ => "这个库没有入库数据，可以先解析保存（首次导入，整库）".to_owned(),
+        };
+        if let Some(task_id) = &merge_into {
+            message.push_str(&format!("；会并入已排着的任务 {task_id}"));
+        }
+        self.message = message;
+        self.action = Action::WouldEnqueue;
+        self.task_id = merge_into;
+        self
+    }
+}
+
+/// 队列里这个库此刻的行（队列层保证同一个库至多一行排着、一行在跑）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueueFact {
+    /// 在跑的那条的任务号。
+    pub running: Option<String>,
+    pub queued: Option<QueuedRow>,
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedRow {
+    pub task_id: String,
+    /// 重扫排出来的积压，等这个库真的来一次增量才派发（`DataBatch::held`）。
+    pub held: bool,
+}
+
+/// 房间初始化门没过。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateRefusal {
+    pub reason: Reason,
+    pub detail: String,
+}
+
+impl GateRefusal {
+    /// 房间初始化门的错误码（`room_init_loading` / `room_init_degraded` / `room_init_blocked`）→ 原因。
+    /// 认不出的码按「受阻」报，原码写进细节。
+    pub fn room_init(code: &str, message: impl Into<String>) -> Self {
+        let message = message.into();
+        let reason = match code {
+            "room_init_loading" => Reason::RoomInitLoading,
+            "room_init_degraded" => Reason::RoomInitDegraded,
+            "room_init_blocked" => Reason::RoomInitBlocked,
+            _ => {
+                return Self {
+                    reason: Reason::RoomInitBlocked,
+                    detail: format!("{code}: {message}"),
+                };
+            }
+        };
+        Self {
+            reason,
+            detail: message,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScopeFact {
+    Admitted,
+    OutOfScope,
+    /// 范围解不出来（带原因）。不当成「在范围内」。
+    Unresolved(String),
+}
+
+/// [`preflight`] 要问的事。房间初始化门与执行范围的取法在 HTTP 层，生产实现放在那里；
+/// 队列与失败账用 [`live_queue_fact`] / [`live_failure_fact`]。
+pub trait Probes {
+    fn queue(&self, dbnum: u32) -> QueueFact;
+    /// 失败账上这个库的那一页，只读。
+    fn failure(&self, dbnum: u32, file_latest_sesno: u32) -> Option<BatchFailurePeek>;
+    fn room_gate(&self) -> Result<(), GateRefusal>;
+    fn scope(&self, db_type: &str, dbnum: u32) -> impl Future<Output = ScopeFact> + Send;
+    fn data_incremental(&self) -> bool;
+}
+
+/// 队列快照里这个库的行与暂停姿态。
+pub(crate) fn live_queue_fact(dbnum: u32) -> QueueFact {
+    let scheduler = crate::data_interface::batch_scheduler::BatchScheduler::global();
+    let mut fact = QueueFact {
+        paused: scheduler.is_paused(),
+        ..QueueFact::default()
+    };
+    for row in scheduler.snapshot() {
+        if row.dbnum != dbnum {
+            continue;
+        }
+        match row.state {
+            "running" => fact.running = Some(row.task_id),
+            "queued" | "held" => {
+                fact.queued = Some(QueuedRow {
+                    task_id: row.task_id,
+                    held: row.state == "held",
+                })
+            }
+            _ => {}
+        }
+    }
+    fact
+}
+
+pub(crate) fn live_failure_fact(dbnum: u32, file_latest_sesno: u32) -> Option<BatchFailurePeek> {
+    crate::data_interface::batch_worker::peek_batch_failure(
+        dbnum,
+        i32::try_from(file_latest_sesno).unwrap_or(i32::MAX),
+    )
+}
+
+/// 一条点查：语句与它带了几个记录号。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExistenceProbe {
+    pub statement: String,
+    pub checked: usize,
+    pub truncated: bool,
+}
+
+/// 选中节点在前、生成根在后，去重保序，最多 [`MAX_CHECKED`] 个，拼成一条按主键的点查。
+pub fn existence_probe(selected: RefNo, roots: &[RefNo]) -> Result<ExistenceProbe, String> {
+    let mut seen = HashSet::new();
+    let distinct: Vec<RefNo> = std::iter::once(selected)
+        .chain(roots.iter().copied())
+        .filter(|refno| seen.insert((refno.word0, refno.word1)))
+        .collect();
+    let keys = distinct
+        .iter()
+        .take(MAX_CHECKED)
+        .map(|refno| pe_key(*refno))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ExistenceProbe {
+        statement: format!(
+            "SELECT VALUE record::id(id) FROM [{}] WHERE record::exists(id);",
+            keys.join(",")
+        ),
+        checked: keys.len(),
+        truncated: distinct.len() > MAX_CHECKED,
+    })
+}
+
+/// `pe:<a>_<b>`，与现有点查同一个拼法（`RefU64::to_pe_key`）。拼出来的键只许是数字，否则不拼进语句。
+fn pe_key(refno: RefNo) -> Result<String, String> {
+    let key = aios_core::RefU64::from_two_nums(refno.word0, refno.word1).to_pe_key();
+    if is_numeric_pe_key(&key) {
+        Ok(key)
+    } else {
+        Err(format!("记录号拼出了不认识的键 {key:?}，不拼进查询"))
+    }
+}
+
+fn is_numeric_pe_key(key: &str) -> bool {
+    let Some((a, b)) = key
+        .strip_prefix("pe:")
+        .and_then(|id| id.split_once('_'))
+    else {
+        return false;
+    };
+    [a, b]
+        .iter()
+        .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// 判定（FR-001 – FR-005）。读水位（经镜像）、按主键点查 `pe`，有缺再探整库有没有行；只读。
+/// 任何一步读失败或超过 [`EVALUATE_BUDGET`] 都报「没查成」。
+pub async fn evaluate(dbnum: u32, selected: RefNo, roots: &[RefNo]) -> Evaluation {
+    let probe = match existence_probe(selected, roots) {
+        Ok(probe) => probe,
+        Err(reason) => return Evaluation::unknown(reason, None),
+    };
+    let judged = evaluate_on(DbnumState::read(dbnum), &probe, count_existing, || {
+        crate::data_interface::manual_update::dbnum_has_any_pe_row(dbnum)
+    });
+    match tokio::time::timeout(EVALUATE_BUDGET, judged).await {
+        Ok(evaluation) => evaluation,
+        Err(_) => Evaluation::unknown(
+            format!("读水位与点查 {} 秒内没有结果", EVALUATE_BUDGET.as_secs()),
+            None,
+        ),
+    }
+}
+
+async fn evaluate_on<S, Q, QF, A, AF>(
+    state: S,
+    probe: &ExistenceProbe,
+    count_existing: Q,
+    has_any_row: A,
+) -> Evaluation
+where
+    S: Future<Output = anyhow::Result<Option<DbnumState>>>,
+    Q: FnOnce(String) -> QF,
+    QF: Future<Output = anyhow::Result<usize>>,
+    A: FnOnce() -> AF,
+    AF: Future<Output = anyhow::Result<bool>>,
+{
+    let state = match state.await {
+        Ok(state) => state,
+        Err(error) => return Evaluation::unknown(format!("读水位失败: {error:#}"), None),
+    };
+    let applied = state.as_ref().map_or(0, |row| row.applied_sesno);
+    if applied <= 0 {
+        return Evaluation {
+            verdict: Verdict::Missing(MissingReason::NeverIngested),
+            applied_sesno: Some(applied),
+        };
+    }
+    let present = match count_existing(probe.statement.clone()).await {
+        Ok(present) => present,
+        Err(error) => return Evaluation::unknown(format!("{error:#}"), Some(applied)),
+    };
+    let missing = probe.checked.saturating_sub(present);
+    if missing == 0 {
+        return Evaluation {
+            verdict: Verdict::Present {
+                checked: probe.checked,
+                truncated: probe.truncated,
+            },
+            applied_sesno: Some(applied),
+        };
+    }
+    let has_any = match has_any_row().await {
+        Ok(has_any) => has_any,
+        Err(error) => return Evaluation::unknown(format!("{error:#}"), Some(applied)),
+    };
+    let empty_baseline = state
+        .as_ref()
+        .and_then(|row| row.confirmed_empty_baseline_sesno);
+    let verdict =
+        if crate::data_interface::manual_update::has_data_backing(applied, has_any, empty_baseline) {
+            Verdict::Missing(MissingReason::NodeRowsMissing {
+                checked: probe.checked,
+                missing,
+                truncated: probe.truncated,
+            })
+        } else {
+            Verdict::Missing(MissingReason::NeverIngested)
+        };
+    Evaluation {
+        verdict,
+        applied_sesno: Some(applied),
+    }
+}
+
+async fn count_existing(statement: String) -> anyhow::Result<usize> {
+    let mut response = aios_core::SUL_DB
+        .query(statement)
+        .await
+        .map_err(|error| anyhow::anyhow!("点查 pe 失败: {error}"))?
+        .check()
+        .map_err(|error| anyhow::anyhow!("点查 pe 语句失败: {error}"))?;
+    let rows: Vec<serde_json::Value> = response
+        .take(0)
+        .map_err(|error| anyhow::anyhow!("解析点查 pe 的结果失败: {error}"))?;
+    Ok(rows.len())
+}
+
+/// 入队之前的只读检查（plan 第 3 节第 2 – 7 步）。失败账每次都窥一眼（带出「上次入库失败」，FR-034），
+/// 其余按顺序问，有结论就停。走到底是 `would_enqueue`。
+pub(crate) async fn preflight<P: Probes>(
+    target: &Target,
+    evaluation: Evaluation,
+    probes: &P,
+) -> LibraryReceipt {
+    let failure = probes.failure(target.dbnum, target.file_latest_sesno);
+    let mut receipt = LibraryReceipt::judged(target, &evaluation);
+    receipt.last_failure = failure.as_ref().map(LastFailure::from);
+    let (intent, checked, missing) = match evaluation.verdict {
+        Verdict::Present { .. } | Verdict::Unknown { .. } => return receipt,
+        Verdict::Missing(MissingReason::NeverIngested) => (Intent::FirstImport, 0, 0),
+        Verdict::Missing(MissingReason::NodeRowsMissing {
+            checked, missing, ..
+        }) => (Intent::Incremental, checked, missing),
+    };
+    receipt.intent = Some(intent);
+
+    let queue = probes.queue(target.dbnum);
+    if let Some(task_id) = queue.running {
+        return receipt.already(Action::AlreadyRunning, task_id);
+    }
+    let merge_into = match queue.queued {
+        Some(row) if !row.held && !queue.paused => {
+            return receipt.already(Action::AlreadyQueued, row.task_id);
+        }
+        Some(row) => Some(row.task_id),
+        None => None,
+    };
+    if let Some(failure) = failure.filter(|failure| failure.parked) {
+        return receipt.refused(Reason::ParkedAfterFailures, Some(failure.last_reason));
+    }
+    let applied = evaluation.applied_sesno.unwrap_or_default();
+    if intent == Intent::Incremental && i64::from(target.file_latest_sesno) <= i64::from(applied) {
+        return receipt.refused(
+            Reason::UpToDateRowsMissing,
+            Some(format!("数据版本 {applied}，查了 {checked} 个、缺 {missing} 个")),
+        );
+    }
+    if let Err(refusal) = probes.room_gate() {
+        return receipt.refused(refusal.reason, Some(refusal.detail));
+    }
+    match probes.scope(&target.db_type, target.dbnum).await {
+        ScopeFact::Admitted => {}
+        ScopeFact::OutOfScope => return receipt.refused(Reason::OutOfScope, None),
+        ScopeFact::Unresolved(error) => {
+            return receipt.refused(Reason::ScopeUnresolved, Some(error));
+        }
+    }
+    if !probes.data_incremental() {
+        return receipt.refused(Reason::DataIncrementalOff, None);
+    }
+    receipt.would_enqueue(merge_into)
+}
+
+/// 生成预检的「数据」一块（FR-030）。开关关、本形态不入库时什么都不查；查询失败报「没查成」，
+/// 不让预检本身失败。
+pub(crate) async fn precheck_block<P: Probes>(target: &Target, probes: &P) -> DataIngestBlock {
+    let enabled = crate::options::node_generate_data_ingest();
+    let library = if !enabled {
+        LibraryReceipt::disabled(target)
+    } else if crate::options::data_face().is_read_through() {
+        LibraryReceipt::not_applicable(target)
+    } else {
+        let evaluation = evaluate(target.dbnum, target.selected, &target.roots).await;
+        if let Verdict::Unknown { reason } = &evaluation.verdict {
+            log::warn!(
+                "[node-generate-ingest] dbnum={} 没查成有没有数据: {reason}",
+                target.dbnum
+            );
+        }
+        preflight(target, evaluation, probes).await
+    };
+    DataIngestBlock {
+        enabled,
+        libraries: vec![library],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::data_interface::batch_worker::ParkCause;
+
+    const DBNUM: u32 = 7997;
+
+    fn refno(id: u32) -> RefNo {
+        RefNo::new(17496, id)
+    }
+
+    fn target(file_latest_sesno: u32) -> Target {
+        Target {
+            dbnum: DBNUM,
+            db_type: "DESI".to_owned(),
+            selected: refno(1),
+            roots: vec![refno(2), refno(3)],
+            file_latest_sesno,
+        }
+    }
+
+    fn state(applied_sesno: i32, confirmed_empty_baseline_sesno: Option<i32>) -> DbnumState {
+        DbnumState {
+            dbnum: DBNUM,
+            applied_sesno,
+            confirmed_empty_baseline_sesno,
+            ..DbnumState::default()
+        }
+    }
+
+    fn evaluation(verdict: Verdict, applied_sesno: i32) -> Evaluation {
+        Evaluation {
+            verdict,
+            applied_sesno: Some(applied_sesno),
+        }
+    }
+
+    fn rows_missing(checked: usize, missing: usize) -> Verdict {
+        Verdict::Missing(MissingReason::NodeRowsMissing {
+            checked,
+            missing,
+            truncated: false,
+        })
+    }
+
+    fn failure(parked: bool) -> BatchFailurePeek {
+        BatchFailurePeek {
+            parked,
+            streak: 1,
+            cause: ParkCause::DataBatch,
+            end_sesno: 92,
+            last_reason: "写入通道断开".to_owned(),
+            last_at: "2026-11-19T10:00:00+08:00".to_owned(),
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeProbes {
+        queue: QueueFact,
+        failure: Option<BatchFailurePeek>,
+        room: Option<GateRefusal>,
+        scope: Option<ScopeFact>,
+        data_incremental_off: bool,
+        calls: Mutex<Vec<&'static str>>,
+    }
+
+    impl FakeProbes {
+        fn note(&self, call: &'static str) {
+            self.calls.lock().unwrap().push(call);
+        }
+
+        fn calls(&self) -> Vec<&'static str> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl Probes for FakeProbes {
+        fn queue(&self, _dbnum: u32) -> QueueFact {
+            self.note("queue");
+            self.queue.clone()
+        }
+
+        fn failure(&self, _dbnum: u32, _file_latest_sesno: u32) -> Option<BatchFailurePeek> {
+            self.note("failure");
+            self.failure.clone()
+        }
+
+        fn room_gate(&self) -> Result<(), GateRefusal> {
+            self.note("room_gate");
+            self.room.clone().map_or(Ok(()), Err)
+        }
+
+        async fn scope(&self, _db_type: &str, _dbnum: u32) -> ScopeFact {
+            self.note("scope");
+            self.scope.clone().unwrap_or(ScopeFact::Admitted)
+        }
+
+        fn data_incremental(&self) -> bool {
+            self.note("data_incremental");
+            !self.data_incremental_off
+        }
+    }
+
+    const ALL_GATES: [&str; 5] = ["failure", "queue", "room_gate", "scope", "data_incremental"];
+
+    #[test]
+    fn the_probe_dedupes_keeps_order_and_spells_numeric_keys() {
+        let probe = existence_probe(refno(1), &[refno(1), refno(2), refno(2), refno(3)]).unwrap();
+        assert_eq!(
+            probe.statement,
+            "SELECT VALUE record::id(id) FROM [pe:17496_1,pe:17496_2,pe:17496_3] WHERE record::exists(id);"
+        );
+        assert_eq!((probe.checked, probe.truncated), (3, false));
+
+        let many: Vec<RefNo> = (1..=MAX_CHECKED as u32 + 500).map(refno).collect();
+        let capped = existence_probe(refno(1), &many).unwrap();
+        assert_eq!(capped.checked, MAX_CHECKED);
+        assert!(capped.truncated, "超出上限的不查，并标已截断");
+        assert_eq!(capped.statement.matches("pe:").count(), MAX_CHECKED);
+
+        let exact: Vec<RefNo> = (2..=MAX_CHECKED as u32).map(refno).collect();
+        assert!(!existence_probe(refno(1), &exact).unwrap().truncated, "刚好上限不算截断");
+    }
+
+    #[test]
+    fn only_numeric_record_keys_reach_the_statement() {
+        assert!(is_numeric_pe_key("pe:17496_1"));
+        for rejected in [
+            "pe:17496_1;DELETE pe",
+            "pe:a_1",
+            "pe:17496",
+            "pe:_1",
+            "pe:17496_",
+            "pe:1_2_3",
+            "pe_v:1_2",
+            "pe:⟨17496_1⟩",
+        ] {
+            assert!(!is_numeric_pe_key(rejected), "{rejected} 不许拼进查询");
+        }
+    }
+
+    async fn judge(
+        state: anyhow::Result<Option<DbnumState>>,
+        present: anyhow::Result<usize>,
+        any_row: anyhow::Result<bool>,
+    ) -> (Evaluation, usize, usize) {
+        let probe = existence_probe(refno(1), &[refno(2), refno(3)]).unwrap();
+        let point_queries = AtomicUsize::new(0);
+        let any_row_queries = AtomicUsize::new(0);
+        let evaluation = evaluate_on(
+            async { state },
+            &probe,
+            |statement: String| {
+                assert!(statement.contains("record::exists(id)"));
+                point_queries.fetch_add(1, Ordering::SeqCst);
+                async { present }
+            },
+            || {
+                any_row_queries.fetch_add(1, Ordering::SeqCst);
+                async { any_row }
+            },
+        )
+        .await;
+        (
+            evaluation,
+            point_queries.load(Ordering::SeqCst),
+            any_row_queries.load(Ordering::SeqCst),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_judgement_covers_every_branch() {
+        let (failed, point, _) = judge(Err(anyhow::anyhow!("镜像读不到")), Ok(0), Ok(true)).await;
+        assert!(matches!(failed.verdict, Verdict::Unknown { ref reason } if reason.contains("镜像读不到")));
+        assert_eq!((failed.applied_sesno, point), (None, 0), "水位没读成就不点查");
+
+        for never in [Ok(None), Ok(Some(state(0, None)))] {
+            let (verdict, point, _) = judge(never, Ok(0), Ok(true)).await;
+            assert_eq!(verdict, evaluation(Verdict::Missing(MissingReason::NeverIngested), 0));
+            assert_eq!(point, 0, "没有数据版本不查 pe");
+        }
+
+        let (present, _, any_row) = judge(Ok(Some(state(88, None))), Ok(3), Ok(true)).await;
+        assert_eq!(
+            present,
+            evaluation(
+                Verdict::Present {
+                    checked: 3,
+                    truncated: false
+                },
+                88
+            )
+        );
+        assert_eq!(any_row, 0, "行都在就不探整库");
+
+        let (point_failed, _, _) = judge(Ok(Some(state(88, None))), Err(anyhow::anyhow!("连不上")), Ok(true)).await;
+        assert!(matches!(point_failed.verdict, Verdict::Unknown { .. }));
+        assert_eq!(point_failed.applied_sesno, Some(88));
+
+        let (rows, _, _) = judge(Ok(Some(state(88, None))), Ok(1), Ok(true)).await;
+        assert_eq!(rows, evaluation(rows_missing(3, 2), 88));
+
+        let (empty_library, _, _) = judge(Ok(Some(state(88, None))), Ok(0), Ok(false)).await;
+        assert_eq!(
+            empty_library,
+            evaluation(Verdict::Missing(MissingReason::NeverIngested), 88),
+            "水位在、整库没行：按从没入库处理"
+        );
+
+        let (confirmed_empty, _, _) = judge(Ok(Some(state(88, Some(88)))), Ok(0), Ok(false)).await;
+        assert_eq!(
+            confirmed_empty,
+            evaluation(rows_missing(3, 3), 88),
+            "确认过的空基线是有数据支撑的，缺行按增量"
+        );
+
+        let (probe_failed, _, _) = judge(Ok(Some(state(88, None))), Ok(0), Err(anyhow::anyhow!("探不到"))).await;
+        assert!(matches!(probe_failed.verdict, Verdict::Unknown { .. }));
+    }
+
+    #[tokio::test]
+    async fn present_or_unknown_stop_after_the_failure_peek() {
+        let probes = FakeProbes {
+            failure: Some(failure(false)),
+            ..FakeProbes::default()
+        };
+        let present = preflight(
+            &target(95),
+            evaluation(
+                Verdict::Present {
+                    checked: 3,
+                    truncated: false,
+                },
+                92,
+            ),
+            &probes,
+        )
+        .await;
+        assert_eq!(present.verdict, VerdictKind::Present);
+        assert_eq!(present.action, Action::NoAction);
+        assert!(present.message.contains("版本落后"), "{}", present.message);
+        assert_eq!(present.last_failure.as_ref().map(|failure| failure.parked), Some(false));
+        assert_eq!(probes.calls(), ["failure"]);
+
+        let probes = FakeProbes::default();
+        let unknown = preflight(
+            &target(95),
+            Evaluation::unknown("连不上".to_owned(), None),
+            &probes,
+        )
+        .await;
+        assert_eq!((unknown.verdict, unknown.action), (VerdictKind::Unknown, Action::NoAction));
+        assert!(unknown.message.contains("没查成"));
+        assert_eq!(unknown.applied_sesno, None);
+        assert_eq!(probes.calls(), ["failure"]);
+    }
+
+    #[tokio::test]
+    async fn a_library_already_running_or_queued_is_not_asked_about() {
+        let never = || evaluation(Verdict::Missing(MissingReason::NeverIngested), 0);
+
+        let probes = FakeProbes {
+            queue: QueueFact {
+                running: Some("db-run".to_owned()),
+                queued: Some(QueuedRow {
+                    task_id: "db-next".to_owned(),
+                    held: false,
+                }),
+                paused: false,
+            },
+            ..FakeProbes::default()
+        };
+        let running = preflight(&target(92), never(), &probes).await;
+        assert_eq!(running.action, Action::AlreadyRunning);
+        assert_eq!(running.task_id.as_deref(), Some("db-run"));
+        assert_eq!(running.intent, Some(Intent::FirstImport));
+        assert_eq!(probes.calls(), ["failure", "queue"]);
+
+        let probes = FakeProbes {
+            queue: QueueFact {
+                queued: Some(QueuedRow {
+                    task_id: "db-next".to_owned(),
+                    held: false,
+                }),
+                ..QueueFact::default()
+            },
+            ..FakeProbes::default()
+        };
+        let queued = preflight(&target(92), never(), &probes).await;
+        assert_eq!(queued.action, Action::AlreadyQueued);
+        assert_eq!(queued.task_id.as_deref(), Some("db-next"));
+        assert_eq!(probes.calls(), ["failure", "queue"]);
+
+        for (held, paused) in [(true, false), (false, true)] {
+            let probes = FakeProbes {
+                queue: QueueFact {
+                    running: None,
+                    queued: Some(QueuedRow {
+                        task_id: "db-held".to_owned(),
+                        held,
+                    }),
+                    paused,
+                },
+                ..FakeProbes::default()
+            };
+            let merged = preflight(&target(92), never(), &probes).await;
+            assert_eq!(merged.action, Action::WouldEnqueue, "挂起或暂停中的行会被并入、放行");
+            assert_eq!(merged.task_id.as_deref(), Some("db-held"));
+            assert!(merged.message.contains("db-held"));
+            assert_eq!(probes.calls(), ALL_GATES);
+        }
+    }
+
+    #[tokio::test]
+    async fn every_refusal_is_named_and_stops_the_chain() {
+        let never = || evaluation(Verdict::Missing(MissingReason::NeverIngested), 0);
+
+        let probes = FakeProbes {
+            failure: Some(failure(true)),
+            ..FakeProbes::default()
+        };
+        let parked = preflight(&target(92), never(), &probes).await;
+        assert_eq!(parked.action, Action::NotEnqueued);
+        assert_eq!(parked.reason, Some(Reason::ParkedAfterFailures));
+        assert!(parked.message.contains("写入通道断开"));
+        assert_eq!(parked.last_failure.as_ref().map(|failure| failure.cause), Some("data_batch"));
+        assert_eq!(probes.calls(), ["failure", "queue"]);
+
+        let probes = FakeProbes::default();
+        let up_to_date = preflight(&target(92), evaluation(rows_missing(3, 1), 92), &probes).await;
+        assert_eq!(up_to_date.reason, Some(Reason::UpToDateRowsMissing));
+        assert_eq!(up_to_date.intent, Some(Intent::Incremental));
+        assert!(up_to_date.message.contains("缺 1 个"), "{}", up_to_date.message);
+        assert_eq!(probes.calls(), ["failure", "queue"]);
+
+        let probes = FakeProbes {
+            room: Some(GateRefusal::room_init("room_init_loading", "阶段：panels")),
+            ..FakeProbes::default()
+        };
+        let room = preflight(&target(92), never(), &probes).await;
+        assert_eq!(room.reason, Some(Reason::RoomInitLoading));
+        assert!(room.message.ends_with("：阶段：panels"), "{}", room.message);
+        assert_eq!(probes.calls(), ["failure", "queue", "room_gate"]);
+
+        for (scope, reason) in [
+            (ScopeFact::OutOfScope, Reason::OutOfScope),
+            (ScopeFact::Unresolved("MDB 没填".to_owned()), Reason::ScopeUnresolved),
+        ] {
+            let probes = FakeProbes {
+                scope: Some(scope),
+                ..FakeProbes::default()
+            };
+            let refused = preflight(&target(92), never(), &probes).await;
+            assert_eq!(refused.reason, Some(reason));
+            assert_eq!(probes.calls(), ["failure", "queue", "room_gate", "scope"]);
+        }
+
+        let probes = FakeProbes {
+            data_incremental_off: true,
+            ..FakeProbes::default()
+        };
+        let off = preflight(&target(92), never(), &probes).await;
+        assert_eq!(off.reason, Some(Reason::DataIncrementalOff));
+        assert_eq!(probes.calls(), ALL_GATES);
+    }
+
+    #[tokio::test]
+    async fn a_missing_library_that_passes_every_check_would_be_enqueued() {
+        let probes = FakeProbes::default();
+        let first = preflight(
+            &target(92),
+            evaluation(Verdict::Missing(MissingReason::NeverIngested), 0),
+            &probes,
+        )
+        .await;
+        assert_eq!(first.verdict, VerdictKind::Missing);
+        assert_eq!(first.missing_reason, Some(MissingKind::NeverIngested));
+        assert_eq!(first.action, Action::WouldEnqueue);
+        assert_eq!(first.intent, Some(Intent::FirstImport));
+        assert_eq!((first.task_id, first.reason, first.last_failure), (None, None, None));
+        assert!(first.message.contains("首次导入"));
+        assert_eq!(probes.calls(), ALL_GATES);
+
+        let incremental = preflight(
+            &target(95),
+            evaluation(rows_missing(3, 1), 92),
+            &FakeProbes::default(),
+        )
+        .await;
+        assert_eq!(incremental.action, Action::WouldEnqueue);
+        assert_eq!(incremental.intent, Some(Intent::Incremental));
+        assert_eq!((incremental.checked, incremental.missing), (3, 1));
+        assert_eq!((incremental.applied_sesno, incremental.file_latest_sesno), (Some(92), 95));
+        assert!(incremental.message.contains("增量到文件最新版本 95"), "{}", incremental.message);
+    }
+
+    #[tokio::test]
+    async fn a_disabled_switch_asks_nothing() {
+        let _off = crate::options::NodeGenerateDataIngestOverride::set(false);
+        let probes = FakeProbes::default();
+        let block = precheck_block(&target(92), &probes).await;
+        assert!(!block.enabled);
+        assert_eq!(block.libraries.len(), 1);
+        assert_eq!(block.libraries[0].verdict, VerdictKind::Disabled);
+        assert_eq!(block.libraries[0].action, Action::NoAction);
+        assert!(probes.calls().is_empty(), "开关关着什么都不查");
+    }
+
+    #[test]
+    fn the_wire_names_are_frozen() {
+        let names = |values: Vec<serde_json::Value>| -> Vec<String> {
+            values
+                .into_iter()
+                .map(|value| value.as_str().unwrap().to_owned())
+                .collect()
+        };
+        let verdicts = [
+            VerdictKind::Present,
+            VerdictKind::Missing,
+            VerdictKind::Unknown,
+            VerdictKind::NotApplicable,
+            VerdictKind::Disabled,
+        ];
+        assert_eq!(
+            names(verdicts.iter().map(|value| serde_json::to_value(value).unwrap()).collect()),
+            ["present", "missing", "unknown", "not_applicable", "disabled"]
+        );
+        let actions = [
+            Action::WouldEnqueue,
+            Action::Enqueued,
+            Action::AlreadyQueued,
+            Action::AlreadyRunning,
+            Action::NotEnqueued,
+            Action::NoAction,
+        ];
+        assert_eq!(
+            names(actions.iter().map(|value| serde_json::to_value(value).unwrap()).collect()),
+            ["would_enqueue", "enqueued", "already_queued", "already_running", "not_enqueued", "none"]
+        );
+        assert_eq!(serde_json::to_value(MissingKind::NodeRowsMissing).unwrap(), "node_rows_missing");
+        assert_eq!(serde_json::to_value(Intent::FirstImport).unwrap(), "first_import");
+
+        let reasons = [
+            Reason::ParkedAfterFailures,
+            Reason::UpToDateRowsMissing,
+            Reason::RoomInitLoading,
+            Reason::RoomInitDegraded,
+            Reason::RoomInitBlocked,
+            Reason::OutOfScope,
+            Reason::ScopeUnresolved,
+            Reason::DataIncrementalOff,
+            Reason::NoCandidateFile,
+            Reason::DuplicateFiles,
+            Reason::FileIdentityBlocked,
+            Reason::FileRolledBack,
+            Reason::FileUnreadable,
+            Reason::WatermarkUnreadable,
+            Reason::PrerequisiteBlocked,
+        ];
+        let codes = names(reasons.iter().map(|value| serde_json::to_value(value).unwrap()).collect());
+        assert_eq!(codes.iter().collect::<HashSet<_>>().len(), reasons.len(), "原因码逐一可辨");
+        let texts: HashSet<&str> = reasons.iter().map(|reason| reason.describe()).collect();
+        assert_eq!(texts.len(), reasons.len(), "每个原因都有自己的一句话");
+        assert!(texts.iter().all(|text| !text.trim().is_empty()));
+
+        let receipt = LibraryReceipt::not_applicable(&target(92));
+        assert_eq!(receipt.verdict, VerdictKind::NotApplicable);
+        let json = serde_json::to_value(&receipt).unwrap();
+        let mut keys: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "action",
+                "applied_sesno",
+                "checked",
+                "dbnum",
+                "file_latest_sesno",
+                "intent",
+                "last_failure",
+                "message",
+                "missing",
+                "missing_reason",
+                "prerequisites",
+                "reason",
+                "released_under_pause",
+                "task_id",
+                "truncated",
+                "verdict",
+            ]
+        );
+        assert_eq!(json["action"], "none");
+    }
+
+    #[test]
+    fn room_gate_codes_map_to_their_reasons() {
+        assert_eq!(GateRefusal::room_init("room_init_degraded", "3 项缺口").reason, Reason::RoomInitDegraded);
+        assert_eq!(GateRefusal::room_init("room_init_blocked", "受阻").reason, Reason::RoomInitBlocked);
+        let unknown = GateRefusal::room_init("room_init_new", "新的门");
+        assert_eq!(unknown.reason, Reason::RoomInitBlocked);
+        assert_eq!(unknown.detail, "room_init_new: 新的门");
+    }
+
+    /// FR-005 / FR-042：判定与只读检查只有生成预检在调（P2 起加上新接口）；`handlers.rs`（节点生成接口在那里）
+    /// 一处都不碰它。
+    #[test]
+    fn only_the_precheck_calls_the_judgement() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let calls = [
+            concat!("node_generate_ingest::", "evaluate("),
+            concat!("node_generate_ingest::", "preflight("),
+            concat!("node_generate_ingest::", "precheck_block("),
+        ];
+        let mut callers = Vec::new();
+        let mut pending = vec![src.clone()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read src") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    pending.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|ext| ext != "rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).expect("read source");
+                if calls.iter().any(|call| text.contains(call)) {
+                    callers.push(
+                        path.strip_prefix(&src)
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                    );
+                }
+            }
+        }
+        callers.sort();
+        assert_eq!(callers, ["fast_model/node_model_status.rs"]);
+        assert!(
+            !include_str!("../web_service/handlers.rs").contains("node_generate_ingest"),
+            "节点生成接口不判、不排（FR-042、FR-052）"
+        );
+    }
+}

@@ -29,6 +29,7 @@ use crate::data_interface::generation_root::{
 };
 use crate::data_interface::model_read_route::{MemoryReason, ModelReadRoute};
 use crate::data_interface::model_source::RootDbError;
+use crate::data_interface::node_generate_ingest::{DataIngestBlock, Probes, Target};
 use crate::fast_model::node_diff_summary::{
     DiffScope, DiffStatus, DiffSummaryReport, StatusCounts, confirm_gate, confirm_threshold_units,
     node_diff_summary,
@@ -582,6 +583,8 @@ pub struct NodeScope {
     pub node: RefNo,
     pub noun: String,
     pub dbnum: u32,
+    /// 库类型（`DESI` / `ISOD` …），执行范围按它判。
+    pub db_type: String,
     pub source_file: PathBuf,
     /// 库文件指纹（路径 + 长度 + 修改时刻）：两个缓存的键都带它。
     pub fingerprint: String,
@@ -682,6 +685,7 @@ pub fn node_scope(
         node,
         noun: noun.trim().to_ascii_uppercase(),
         dbnum: version.dbnum,
+        db_type: version.db_type,
         source_file: version.file,
         fingerprint,
         file_latest_sesno: version.sesno,
@@ -901,6 +905,8 @@ pub struct NodeModelStatus {
     pub generated_at: Option<GeneratedAt>,
     pub changes: Option<ChangeSummary>,
     pub precheck: Precheck,
+    /// 节点缺数据时要不要先解析保存（Spec 041 FR-030）：开关、库里有没有、排不排得上、上次入库失败。
+    pub data_ingest: DataIngestBlock,
     /// 这一次没有做文件侧的计算（生成单元清单与差分都命中了进程内缓存）。
     pub cached: bool,
     pub elapsed_ms: u128,
@@ -949,9 +955,11 @@ pub fn judge_on_files(
 }
 
 /// 入口：一个节点的模型状态与生成预检。读文件的两段各进一次 `spawn_blocking`，水位在两段之间读。
-pub async fn node_model_status(
+/// 「数据」一块（[`crate::data_interface::node_generate_ingest`]）与第二段并发算，房间初始化门与执行范围由 `probes` 给。
+pub async fn node_model_status<P: Probes>(
     tree: Arc<DirectTreeService>,
     node: RefNo,
+    probes: &P,
 ) -> Result<NodeModelStatus, NodeStatusError> {
     let started = Instant::now();
     let joined = |error: tokio::task::JoinError| {
@@ -965,12 +973,21 @@ pub async fn node_model_status(
         .map_err(|error| NodeStatusError::new("SOURCE_NOT_FOUND", format!("{error:#}")))?;
     let mut units = unit_facts(&scope);
     hydrate_durable_unit_facts(&library, &mut units).await;
-    let (judgement, windows_cached, scope, library) = tokio::task::spawn_blocking(move || {
-        let (judgement, windows_cached) = judge_on_files(&scope, &library, &units);
-        (judgement, windows_cached, scope, library)
-    })
-    .await
-    .map_err(joined)?;
+    let target = Target {
+        dbnum: scope.dbnum,
+        db_type: scope.db_type.clone(),
+        selected: scope.node,
+        roots: scope.roots.clone(),
+        file_latest_sesno: scope.file_latest_sesno,
+    };
+    let (judged, data_ingest) = tokio::join!(
+        tokio::task::spawn_blocking(move || {
+            let (judgement, windows_cached) = judge_on_files(&scope, &library, &units);
+            (judgement, windows_cached, scope, library)
+        }),
+        crate::data_interface::node_generate_ingest::precheck_block(&target, probes)
+    );
+    let (judgement, windows_cached, scope, library) = judged.map_err(joined)?;
     Ok(NodeModelStatus {
         refno: refno_text(scope.node),
         noun: scope.noun.clone(),
@@ -983,6 +1000,7 @@ pub async fn node_model_status(
         generated_at: judgement.generated_at,
         changes: judgement.changes,
         precheck: judgement.precheck,
+        data_ingest,
         cached: scope_cached && windows_cached,
         elapsed_ms: started.elapsed().as_millis(),
         warnings: judgement.warnings,
@@ -1495,6 +1513,13 @@ mod tests {
         }
         let library = uninitialized(447);
         let (judgement, _) = run(&library, &[generated(10, 447), cold(20)], &[], 20);
+        let target = Target {
+            dbnum: DBNUM,
+            db_type: "DESI".to_owned(),
+            selected: refno(1),
+            roots: vec![refno(10), refno(20)],
+            file_latest_sesno: 447,
+        };
         let status = NodeModelStatus {
             refno: "24383/1".to_owned(),
             noun: "ZONE".to_owned(),
@@ -1507,6 +1532,12 @@ mod tests {
             generated_at: judgement.generated_at,
             changes: judgement.changes,
             precheck: judgement.precheck,
+            data_ingest: DataIngestBlock {
+                enabled: false,
+                libraries: vec![
+                    crate::data_interface::node_generate_ingest::LibraryReceipt::disabled(&target),
+                ],
+            },
             cached: false,
             elapsed_ms: 3,
             warnings: judgement.warnings,
@@ -1522,6 +1553,12 @@ mod tests {
         assert_eq!(json["generated_at"]["basis"], "own_generation");
         assert_eq!(json["changes"], serde_json::Value::Null);
         assert_eq!(json["precheck"]["confirm_threshold_units"], 20);
+        assert_eq!(json["data_ingest"]["enabled"], false);
+        let receipt = &json["data_ingest"]["libraries"][0];
+        assert_eq!(receipt["dbnum"], DBNUM);
+        assert_eq!(receipt["verdict"], "disabled");
+        assert_eq!(receipt["action"], "none");
+        assert_eq!(receipt["file_latest_sesno"], 447);
         assert!(json.get("warnings").is_none(), "空告警不进回执");
     }
 

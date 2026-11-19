@@ -1,0 +1,240 @@
+# 041 节点生成带出解析保存（含入库进度条）任务
+
+**状态**：已批准（2026-11-19，用户：「按你推荐的方案做。没有明确推荐的，你结合当前情况选最合适的继续，并简要说明理由。」；
+推荐项是批准、从 P0 开始）。做完一条勾一条。
+
+依据：[spec.md](./spec.md)（2026-11-19 批准；进度条部分同日随计划批准）与 [plan.md](./plan.md)（2026-11-19 批准）。路径都相对本仓根
+（`d:\work\plant-code\old\gen-model`）。`[P]` = 可与同组其它 `[P]` 任务并行。
+
+**定位纪律**：这棵树别人也在改。本功能要动的文件里，2026-11-19 批准时（HEAD `a22c9fb57`）带着别人未提交改动的有：
+`src/web_service/handlers.rs`（70 处）、`src/data_interface/manual_update.rs`（16 处）、`batch_queue.rs`（1 处）、`batch_worker.rs`（2 处）、
+`e3d_collector.rs`（6 处）、`scripts/stack/stack.ps1`（19 处）、`docs/specs/web-service-api.md`（14 处）、`CONTEXT.md`（2 处）。
+行号活不过一小时——下面一律用函数名 / 字面量定位。动每份共享文件之前先看 `git diff -- <文件>`，不回退、不改写别人的块。
+别人那段不起作用的补写代码（`root_attribute_backfill.rs` 及其调用）只读不改。
+
+**cargo**：一律经编译锁（`output\ops\with-build-lock.ps1`，`-Jobs 2`），不用 `cargo clean`。下文只写 cargo 参数；后端在仓根跑，
+面板的三个包在 `tools/deploy-dash` 这个工作区里跑。`node` 的两条命令（网页单测、`build.js`）不占编译锁。
+
+**完成判据**：每条任务回到 spec.md 的成功标准与 plan.md 的阶段门。每个阶段门把只属于 041 的改动导成补丁存到
+`output\spec041\patches\`（不进库）。没有用户明确确认不提交代码；推送要用户明确说。
+
+**新代码放哪**：判定、回执组装、入队编排放新文件 `src/data_interface/node_generate_ingest.rs`；进度计数与采样器放新文件
+`src/data_interface/ingest_progress.rs`。共享文件里只留接线。
+
+**只在隔离环境实测**：独立端口的库 18209、后端 18222、面板服务 18650（与 038 用的环境 (b) `output\spec036\env-b\` 是同一组端口，
+两套不能同时开）。不碰 8600 / 8022 / 8009、`releases\`、任何服务器。地址、账号、口令、令牌不进任何文档、日志、命令输出。
+
+## 实现时必须守住的现有约定（不改）
+
+- 暂停只由队列层的一个谓词扩出一个例外：持久化的暂停标志、`set_paused_persistent`、暂停 / 恢复接口、面板开关一行不改；
+  没有标记的行在暂停时一条都不出队（ADR-011 §9 与它的修订）。
+- `DiscoveredBatch`（近 30 处字面量，分在 9 个文件）、`FrozenBatch`、`ManualEnqueueOptions`、`scheduler.enqueue` 的签名不动；
+  放行标记放在调度器的行元数据里；队列行结构不加字段，进度在接口那一层按任务号合并。
+- `manual_update.rs` 里钉「激活门内开新一轮、顺序、无 `.await`」的那条（`enqueue_manual_update_with` 到 `execute_one_dbnum` 之间）
+  继续通过：挪出来的内层函数仍放在这两个函数之间，顺序与唯一性不变。人工入口的行为与现有测试不变（FR-050）。
+- `stream_baseline` 留在原位置，`e3d_collector.rs` 的两条源码钉（共用四个调用、收集器不碰库）继续成立。
+- 节点生成一侧不写 `applied_sesno` / `model_sesno`，不写任何 `pe` / 属性 / 属主边行，也不只写一片（FR-011）；水位只由带出的那条
+  入库批次按现有收尾推进。
+- 判定不调 `batch_failure_parked`（它会清账、会消耗「首次告知」），只用新加的只读窥视函数。节点来源不调 `release_model_retry`、
+  `reset_batch_failure`，遇到文件回退不自动清库重建（FR-016、FR-041）。
+- 拼进 SurrealQL 的外部字符串过 `dbnum_state::escape_surql_str`；拼进去的记录号只由数字构成，仍过一遍格式校验。
+- 节点生成接口的请求体、已有回执字段、状态码不变，只多一格 `data_ingest`（FR-052）；被拒的请求（格式不对、节点不存在、409）不判。
+- 只有 `model_generate` 与 `generate_group_scope` 两处调用 `node_generate_ingest::run`：显示查询、整库模型接口、启动续跑、
+  增量与初始化内部的生成都不触发（FR-042）。
+- 模型树前端按 `kind` 解析 `task_progress` 事件：进度数字不塞进这个事件，本期只走查询接口，不经 WebSocket 推。
+- 面板协议「只加字段不改版本」（`PROTOCOL.md`）：新格子都带 `serde(default, skip_serializing_if)`，`schema` 不升；现有样例的往返测试不改。
+- 网页只改 `tools/deploy-dash/web/build/` 下的分片，`deploy-agent/src/dashboard.html` 只由 `build.js --write` 生成；`build.js` 的静态检查
+  要过（不用原生 `alert(` / `confirm(` / `prompt(`，提示用 `data-tip`，顶层函数与标识符不重名，用到的元素 id 在标记里且不重复）。
+  网页单测用 `grab()` 按名字抠函数：要测的函数写成顶层 `function 名字(…) {`、以单独一行的 `}` 结束。
+
+## P0：基线、隔离环境、实测、决策记录草稿（不改产品代码）
+
+- [x] T001 基线快照。记 HEAD、`git status --porcelain` 的行数、本功能要动的每个文件的 `git diff --numstat` 与在飞块所在的函数名；
+      把要动的现有文件当时的内容各存一份到 `output\spec041\baseline\`（保持相对路径）；写导补丁的小脚本
+      `output\spec041\export-patch.ps1`（对着留底用 `git diff --no-index` 逐个文件比，新文件整份算，输出到
+      `output\spec041\patches\<阶段>.patch`）。新建证据文档 `docs/evidence/2026-11-19-spec041-node-generate-data-ingest.md`，§0 记基线。
+      数清 `TaskEntry` 的字面量（计划写的是 `task_registry.rs` 7 处、`task_history_log.rs` 测试助手 1 处）与面板 `QueueRow` 的字面量。
+- [x] T002 [P] 逐条读会碰到的源码钉（plan.md P0 列的：`batch_worker.rs` 钉 `idle_round` 的两条、`handlers.rs` 钉 `model_generate` 的四条、
+      `on_demand_model.rs` 一条、`manual_update.rs` 钉入队入口的两条、`e3d_collector.rs` 两条、`baseline_ingest.rs` 与
+      `cata_dependency.rs` 各一条），按测试名记进证据 §1：哪些形状不能动、哪些断言要有意改；结论补进 plan.md「有意改动的现有断言」。
+- [x] T003 [P] 基线测试留底：后端数据面相关单元测试（`test --lib` 按 `manual_update`、`increment_manager`、`batch_queue`、
+      `batch_scheduler`、`batch_worker`、`persist_writer`、`baseline_ingest`、`dbnum_initialize`、`task_registry`、`e3d_collector`、
+      `options`、`on_demand_model` 过滤）；面板 `node tools/deploy-dash/tests/web-unit.js`（应 500 过 / 0 败）、
+      `node tools/deploy-dash/web/build/build.js --check`（应一致）、面板三个包 `test`（应 598 / 0 / 2）。记通过 / 失败 / 忽略数；
+      基线里已经失败的逐条记名（`root_attribute_backfill` 那 1 条），之后不算本功能的回归。
+      **结果（2026-11-19）**：面板三项已留底（500 过、组装一致、598 / 0 / 2）；后端在 `..\vendor\plant-mbd` 快进到
+      3dbf13a 后补跑（HEAD `747650165`，全量不过滤）：3456 过 / 1 败（`root_attribute_backfill` 那 1 条）/ 171 忽略，见证据 §4。
+- [x] T004 隔离环境：先看环境 (b) 在不在跑、里面的库入没入过库，决定重建它还是另起目录；用样例工程起一套全新的（至少有一个从没入过库的库），
+      增量同步关着；`/api/v1/health` 可读、房间模型就绪。做法与目录记进证据 §2（不写地址、账号、口令）。
+- [x] T005 实测（SC-010；SC-009 的对照）：在隔离环境按现有做法（面板按库执行）初始化一个从没入过库的样例库——总用时、解析保存与
+      模型生成各自的用时、后端峰值内存；量一次工程目录扫描的耗时；量节点生成接口当前的耗时（缓存命中与不命中各几次）。记进证据 §3。
+- [x] T006 [P] 复查编号与位置：`docs/adr/` 下一个可用编号（预计 ADR-103；100 已被别处预留）；接口文档 §4.1、§4.4、§4.5、§4.8、§4.12
+      （「按需生成不进数据批次队列」那一句）的位置；`CONTEXT.md` 相关词条的现有写法；`scripts/stack/package/stack.default.toml` 的
+      `[init]` 段与 `scripts/stack/package/INSTALL.zh.md` 里讲 `[init]` 的那一段。
+- [x] T007 起草 ADR-103（节点生成带出入库、暂停时的放行、进度口径）与 ADR-011 的「2026-11-19 修订：暂停的一个例外」，ADR-064 加一行指针
+      （只写文档；边界 Always：先写决策记录再改代码）。
+- [x] T008 P0 阶段门：证据里有基线与实测数；源码钉的结论写回 plan.md；导补丁 `p0.patch`。实测数**不论大小都回报**（已定事项：改产品代码
+      之前实测并回报）；整库入库超过 10 分钟或峰值内存超过机器内存的一半，停在这里等用户定。
+      **结果**：两条都没超（7333 从请求到做完 8.3 分钟、后端峰值 3.0 GB），见证据 §3.5；后端基线已补（T003）。
+
+## P1：开关、判定、回执（开关关：行为不变）
+
+- [x] T101 `src/options.rs`：`node_generate_data_ingest()`，照 `auto_initialize_new_dbnums` 的写法（配置键 `node_generate_data_ingest`、
+      环境变量 `AIOS_NODE_GENERATE_DATA_INGEST` 覆盖、纯函数 `effective_*`、测试用覆盖守卫），代码缺省关。测试：缺省关、配置开、环境变量覆盖。
+      **结果**：环境变量 > 配置 > 缺省关，认不出的环境变量值当没设；守卫 `NodeGenerateDataIngestOverride`；两条测试。
+- [x] T102 新文件 `node_generate_ingest.rs` 的取值类型与回执组装：`Verdict`（`Present` / `Missing(NeverIngested | NodeRowsMissing{checked,
+      missing, truncated})` / `Unknown{reason}`）；回执 `data_ingest` 一格（`enabled` + 按库的 `libraries[]`，字段与取值照 plan.md 第 5 节：
+      `verdict`、`missing_reason`、`action`、`intent`、`reason`、`message`、两个版本、`last_failure` 等）。纯函数测试覆盖每一种取值。
+      **结果**：`src/data_interface/node_generate_ingest.rs`。回执字段全量、取值名由测试钉住（`the_wire_names_are_frozen`）；`action` 多一个
+      `would_enqueue`（见 T105 结果），`enqueue_not_wired` 这个中间态没有用上。
+- [x] T103 判定 `evaluate(dbnum, selected, generation_roots)`：`DbnumState::read` 读不到 → `Unknown`；`applied_sesno <= 0` →
+      `NeverIngested`（不查 `pe`）；否则选中节点与生成根去重（上限 2000，超出标「已截断」）后一条 `record::exists` 点查；有缺再用
+      `dbnum_has_any_pe_row` + `has_data_backing` 区分「水位在、整库没行」（按从没入库处理）；查询出错 → `Unknown`；只是版本旧 →
+      `Present` 并带两个版本（文件最新版本取直读树的 `session_fingerprint`，不读盘）。测试：语句拼装（去重、截断、格式校验拒绝非数字）与
+      各分支的纯函数部分。
+      **结果**：另加一道 5 秒总预算（库一断 SDK 会把查询挂在自动重连上），超时 → `Unknown`；各分支用注入的三步查询测，数得出「没水位不点查」
+      「行都在不探整库」。点查键与现有点查同一拼法 `pe:<a>_<b>`。
+- [x] T104 失败账的只读窥视函数：规则同巡检（失败之后文件又有新会话的不算停），带出最近一次失败。测试：窥视前后账与「首次告知」都不变。
+      **结果**：`batch_worker::peek_batch_failure` / `BatchFailurePeek`；测试 `peeking_at_the_failure_ledger_changes_nothing`。
+- [x] T105 （已改，见文末「确认框带来的改动」）`handlers.rs` 接线（`model_generate`、`generate_group_scope`）：只对被受理的请求判定；受理、后台生成任务起出去的那一刻同时起
+      判定任务，应答前取它的结果拼进回执（节点生成失败或 120 秒超时照样判——A8）。开关关 → `disabled`；不是「落盘（摄入）+ 外部持久层」
+      → `not_applicable`；开关开 → 判定并写回执，`action` 暂为 `not_enqueued: enqueue_not_wired`（部署包的开关到 P6 才写开，这个中间态不出厂）。
+      两个函数里没有别人的在飞块，动之前再核一次。
+      **结果（按文末修订做）**：节点生成接口没接线。生成预检 `node_model_status` 应答多 `data_ingest`，与文件侧判定并发算
+      （`tokio::join!`）；`NodeScope` 加 `db_type`。为了让预检就能说「排得上 / 排不上、为什么」（FR-030、FR-075），入队前那几道便宜的
+      检查做成一条只读的链 `preflight`：队列（在跑 → `already_running`；排着且未挂起、未暂停 → `already_queued`；否则记下会并入的
+      任务）→ 失败账已停 → 增量而文件不比水位新（`up_to_date_rows_missing`）→ 房间初始化门 → 执行范围 → 数据增量开关，有结论就停；
+      走到底报 `action = would_enqueue`。前端只在 `verdict = missing` 且 `action = would_enqueue` 时问。P2 的新接口走同一条链，走到底
+      才扫描入队；文件级的门只在新接口回执里。失败账每次都窥一眼（`last_failure`，FR-034）。房间门与范围的取法经 `Probes` 放在接口层
+      （`web_service/node_model_status.rs` 的 `LiveProbes`：`check_room_init_gate(false)`、按请求的 MDB 解 `update_scope` 再 `admits`）。
+- [x] T106 （已改，见文末）测试：开关关时回执除新增一格外逐字段不变；源码钉「只有这两处调用 `node_generate_ingest::run`」；现有按需生成的回归测试
+      （T002 记下的名字）照旧通过。
+      **结果**：源码钉 `only_the_precheck_calls_the_judgement`（判定与检查链只有 `fast_model/node_model_status.rs` 调，P2 加新接口那一处；
+      `handlers.rs` 一处不提 `node_generate_ingest`）；序列化测试补 `data_ingest`（开关关 → `enabled = false`、`disabled`、`none`）；开关关时
+      一样不查（`a_disabled_switch_asks_nothing`）；现有预检与接口钉全过。
+- [x] T107 P1 阶段门：`test --lib node_generate_ingest`、`test --lib options`、按需生成的回归测试；`check`。导补丁 `p1.patch`。
+      **结果**（HEAD `104c586e2`，日志 `output\spec041\logs\p1a-*`）：后端全量 3470 过 / 1 败 / 171 忽略，比基线多 14 条、正是新加的，
+      失败的是基线里已有的那条。其中 `node_generate_ingest` 11 条、`options` 97 条、按需生成 `on_demand_model` 20 条、预检两处
+      （`fast_model` / `web_service` 的 `node_model_status`）15 条全过。`cargo check --lib` 通过。两份 `Cargo.lock` 不变。
+      补丁 `output\spec041\patches\p1.patch`（累计：P0 的文档 + P1 的代码）。
+
+## P2：入队入口（节点来源），不含暂停放行
+
+- [ ] T201 `manual_update.rs`：`enqueue_manual_update_with` 的函数体整体挪进一个带来源参数的内层函数（位置见上面的约定），
+      原入口变成传「人工」来源的包装，行为不变。
+- [ ] T202 新入口 `enqueue_node_generation_ingest(project, mdb, dbnum, origin)`，与人工入口共用内层函数。节点来源的五处不同：不清失败账、
+      不放开模型重试、已停的库跳过并带出上次失败、文件回退不自动清库重建（只报 `file_rolled_back`）、每个库给出结构化结果
+      （`out_of_scope`、`no_candidate_file`、`duplicate_files`、`file_identity_blocked`、`file_rolled_back`、`file_unreadable`、
+      `watermark_unreadable`、`up_to_date_rows_missing`、`parked_after_failures`、`prerequisite_blocked`、`enqueued`、`merged`、
+      `already_covered`）。「全排或不排」：目标库排不出行，或任何一个系统库被阻断 / 回退 / 已停，就一行不排、不开新一轮初始化。
+      处理层不触发人工入口附带的三件事（元件库版本对账、生成器对账、模型追平重排）。
+- [ ] T203 `node_generate_ingest.rs` 的编排（plan.md 第 3 节的顺序，任一步有结论就停）：开关 / 形态 → 判定 → 队列快照（在跑 →
+      `already_running`；排着且带标记，或排着、无标记、队列没暂停且没挂起 → `already_queued`；排着、无标记、队列暂停或行挂起 → 往下走）
+      → 失败账窥视（`parked_after_failures`）→ `check_room_init_gate(false)`（`room_init_loading` / `room_init_degraded` /
+      `room_init_blocked`）→ 执行范围（`update_scope` + `admits`，`out_of_scope`）→ `options::data_incremental()` 关 →
+      `data_incremental_off` → 扫描 + 入队。情形 (b) 文件没有更新的会话 → `up_to_date_rows_missing`，不清库。
+- [ ] T204 （已改，见文末）`handlers.rs` 把判定接到入队；队列暂停时行只是排着，回执如实写「已排队，队列暂停中」（放行在 P3）。
+- [ ] T205 测试：人工入口的现有测试全部照旧通过；节点来源每一种结果各一条；「已停的库不清账」「回退不清库」「系统库过不去则一行不排、
+      不开新一轮」；钉激活门顺序的那条继续通过。
+- [ ] T206 （已改，见文末）隔离环境，增量同步**开着**：对一个没入过库的库做节点生成 → 入库做完；与另一套全新环境里按库初始化的结果比对各表行数
+      （SC-002 第一遍）；量触发那一次接口多等的时间（SC-009）。多等超过 2 秒先回报（D4 的备选：设上限，超时回执写「还在判」并指向健康信息）。
+- [ ] T207 P2 阶段门：`test --lib manual_update`、`test --lib increment_manager`、`test --lib batch_scheduler`；比对结果进证据。导补丁 `p2.patch`。
+
+## P3：暂停时的放行、健康信息、重启语义
+
+- [ ] T301 `batch_queue.rs`：新函数 `freeze_next_with_pause_exemptions(queue, paused, in_flight_empty, is_exclusive, is_eligible,
+      is_pause_exempt)`；`freeze_next_concurrent` 变成传 `|_| false` 的包装，现有调用与测试不动。暂停且谓词为假的行像挂起行一样跳过；
+      没暂停时谓词不参与。测试（纯函数）：暂停时无标记的行一条不出队；带标记的出队；前置阶段的行出队、同阶段无标记的不出队；没暂停时谓词不参与。
+- [ ] T302 `batch_scheduler.rs`：`RowMeta` 加 `node_origin: Option<NodeOrigin>`（并入时保留；详情每次重写时一并写出
+      `"origin": {"kind": "node_generate", "refno": …, "requested_at": …}`）；`next_dispatch` 传入的谓词 = 这一行带标记，或它的阶段
+      早于队列里某条排着的带标记行的阶段；三个小方法：给某库排着的行打标记、把运行行的标记带给补排的余量行、读行注记。打标记之后唤醒一次
+      工作循环（空闲时 30 秒才自己醒一次，`IDLE_WAKE`；不唤醒保证不了 SC-012 的 10 秒）。测试：打标记、收编、详情写出来源、并入保留标记。
+- [ ] T303 `batch_worker.rs`：空闲轮第一步（阶段重扫）抽成共用函数，主循环在「暂停且有带标记的行在等」时也调它；`requeue_window_remainder`
+      补排后调「继承标记」。钉 `idle_round` 的两条按 T002 的结论处理（plan.md「有意改动的现有断言」第 2 条）。测试：余量继承标记。
+- [ ] T304 入队路径收编：排着、无标记、队列暂停或行挂起的行 → 并入并打标记（不新增行）；入队成功后在激活门内（没有 `.await`）
+      给目标行打标记，记下来源（节点号、请求时刻）与这次带出的系统库任务号。
+- [ ] T305 `/health` 新增 `node_generate_ingest` 块：开关、是否适用、此刻被放行在跑 / 在等的库（带 `blocked_by_phase` 与挡它的库）、
+      最近 8 次判定（库、节点、时刻、结论、任务号与任务当前状态）；队列暂停而有放行的批次在跑时写明（US2 场景 5）。系统库那一步失败时
+      设计库行不开始是现有行为（阶段协调器的阻断），这一块与队列快照的 `blocked_by_phase` / `blockers` 照实写出是谁挡的。
+- [ ] T306 隔离环境，增量同步**关着**：SC-001、SC-003、SC-004（含入库进行中重启）、SC-006、SC-011、SC-012；情形 (b)（SC-005，用带后续保存的
+      样例文件或增量回放数据）；D1 那种状态走一遍。各条结果进证据。
+- [ ] T307 P3 阶段门：`test --lib batch_queue`、`batch_scheduler`、`batch_worker`（相关过滤）；隔离环境结果进证据。导补丁 `p3.patch`。
+
+## P4：入库进度的数字（后端）
+
+- [ ] T401 新文件 `ingest_progress.rs`：一组原子计数（解析保存的总数与已存数，模型的总数 / 已完成 / 失败），挂在数据任务的任务上下文里；
+      随任务生灭的采样器每秒把计数抄进任务行，任务收尾前再抄最后一次；只在数值变大时写，总数只在首次出现时写（FR-062）；任务上下文之外
+      全部是空操作（同 `set_active_task_stage` 的做法）。测试：采样只增不减；上下文外空操作。
+- [ ] T402 `task_registry.rs`：`TaskEntry` 加 `data_progress: Option<{done, total, unit}>` 与 `units_failed: Option<u32>`（缺席不序列化），
+      两个设置函数；字面量各处同步（T001 数的那些）。测试：缺席不序列化；有值时的形状。
+- [ ] T403 `e3d_collector.rs`：加 `stream_baseline_with_progress`（多一个「索引读完」回调，拿到 `index.entries.len()`），`stream_baseline`
+      变成它的包装，仍在原位置。别人的 6 处在飞块不在这个函数里，动之前再核一次。
+- [ ] T404 `persist_writer.rs`：`WriteJob` 加 `units`（`with_units(n)`，缺省 0），写者写成功一笔才把 `units` 加进通道计数；
+      `baseline_ingest.rs` 的 `dispatch_chunk` 给每笔元素事务分配元素数（块内均摊、块末对齐，被跳过的记录记在块的第一笔上）；目录依赖闭包与
+      父层补缺的事务 `units = 0`（FR-064）。测试：块内均摊之和等于块的元素数；写成功才累加、失败不加。
+- [ ] T405 `dbnum_initialize.rs`：模型半边开工时写总数（枚举并放行的根数），每渲染并交出一片累加已完成，失败另记；`batch_worker.rs` 首次导入
+      收尾那段从「逐个加一」改为「按清单长度对齐」（plan.md「有意改动的现有断言」第 1 条）；增量那一路不动。测试：收尾对齐不重复计数。
+- [ ] T406 `handlers.rs` 的 `queue_snapshot`：按任务号给每一行并上 `stage`、`started_at`、`data_progress`、`units_done`、`total_units`、
+      `units_failed` 与行注记 `origin`、`origin_refno`、`pause_release`；顶层 `node_generate_ingest.active[]`（`state`、
+      `prerequisites: {total, done, failed, running_dbnum}`，按带出的系统库任务号逐个查——D3 的口径）；`/health` 的同名块用同一个构造函数。
+      测试：有 / 无任务行时的合并。
+- [ ] T407 隔离环境：SC-013（每 2 秒读一次任务信息、记整条曲线，结束后与 `pe` 行数对账；失败不补满）、SC-014（采集前后各 3 次首次导入的
+      总用时中位数）。
+- [ ] T408 P4 阶段门：`test --lib ingest_progress`、`persist_writer`、`baseline_ingest`、`dbnum_initialize`、`task_registry`、`e3d_collector`；
+      SC-013、SC-014 的数进证据，SC-014 超过 5% 先回报。导补丁 `p4.patch`。
+
+## P5：面板上的进度条
+
+- [ ] T501 数据格式：`deploy-dash-proto/src/status.rs` 的 `QueueRow` 加可缺省的格子，`schema` 不升；`PROTOCOL.md` 同步，另加一份带进度的样例；
+      现有样例的往返测试不改、照旧通过。
+- [ ] T502 取数：`deploy-dash/src/data/stack.rs` 的 `push_backend_jobs` 认新增的格子 → `deploy-dash/src/model.rs` 的 `QueueRow` 加可缺省的
+      `progress` → `deploy-dash/src/agent_adapter.rs` 的 `backend_jobs` → `deploy-agent/src/backend.rs` 的 `QueueRowState` →
+      `deploy-agent/src/state.rs` 的 `jobs_summary_wire`；另三处同步：`deploy-dash/src/data/remote.rs`、`deploy-dash/src/watch.rs`、
+      两份模拟数据（各放一条带进度的在跑行）。测试：`stack.rs` 的解析（有 / 无格子）。
+- [ ] T503 网页：`web/build/b-body.html`（「后端任务」卡片里加一块进度区）、`a2-extra.css`（沿用上传进度条的样式）、`c2-status.js`（在跑的
+      那一行两条进度条，各带「已完成 / 总数」与百分比，下面一行写步骤名、已用时间；节点带出的写「节点 … 带出」与「系统库 3 / 5」；
+      没有总数只写步骤名与已用时间；没有进度格子时与现在一样；步骤名的中文对照放网页这边）；`node web/build/build.js --write` 重新生成。
+- [ ] T504 `tests/web-unit.js` 加用例：有两组数、只有一组、没有总数、没有格子、节点带出、系统库进度、数值不超过 100%。
+- [ ] T505 桌面版（D2）：同一组数字接进现有任务行的文字（`deploy-dash/src/ui/kpi.rs`、`ui/sheets.rs`），不加新控件。
+- [ ] T506 隔离环境：SC-015（节点带出一次、按库「生成模型」一次、失败一次，各截图）；SC-016（新面板连不报进度的后端或模拟数据，显示与现在
+      一样、不报错）。截图进证据。
+- [ ] T507 P5 阶段门：网页单测、`build.js --check`、面板三个包 `test` 与 `check -p deploy-dash --features gui`；导补丁 `p5.patch`。
+
+## P6：部署配置、文档、端到端证据
+
+- [ ] T601 `scripts/stack/stack.ps1`：`[init]` 认 `on_node_generate`（已知键、读取、渲染成后端的 `node_generate_data_ingest`、自检里核对
+      `/health` 的开关与配置一致）；`scripts/stack/package/stack.default.toml` 写 `on_node_generate = true` 与注释（大库的代价、怎么关）；
+      `scripts/stack/tests/generate.tests.ps1` 加断言；`scripts/stack/package/INSTALL.zh.md` 加一段。`stack.ps1` 有别人的在飞块，只加自己的。
+- [ ] T602 （已改，见文末）文档：ADR-103、ADR-011 的修订、ADR-064 的指针定稿；`docs/specs/web-service-api.md` 的 §4.1（健康信息新块）、§4.4（任务行新格子）、
+      §4.5（回执新格子）、§4.8（队列快照新格子、暂停的例外）、§4.12（「按需生成不进数据批次队列」改写为「节点生成自己仍不进队列；库里缺它的
+      数据时会带出一条入库批次」）；`CONTEXT.md` 加词条；`DbOption.toml` 示例加一行注释。接口文档与 `CONTEXT.md` 有别人的在飞块，只加自己的段落。
+- [ ] T603 端到端：用部署包的缺省配置（开关开、增量同步关）在隔离环境从头走一遍 US1 – US5，逐条填 plan.md「验收对照」的出处；SC-007 的
+      每一种「没排」逐一注入；SC-008 的不变项逐一核对。
+- [ ] T604 全量测试一遍（后端 `test`、面板三个包、网页单测、`build.js --check`、`scripts\stack\tests\Run-StackTests.ps1`），与 P0 的基线对比：
+      除基线已知的那 1 条外全部通过。
+- [ ] T605 P6 阶段门：证据文档齐；接口文档、ADR、`CONTEXT.md` 与实现一致；导补丁 `p6.patch`。回报、请示提交：用临时索引只提交 041 的块，
+      提交后核对 `git diff HEAD -- <文件>` 只剩别人的块；不用 `git add .`，不切分支，不改 `.specify/feature.json`。
+
+## 确认框带来的改动（2026-11-19 确认，选 (A)；与上面各条冲突处以本节为准）
+
+对应规格「2026-11-19 修订：显示模型前先问」（US6、FR-070 – FR-076、SC-017 – SC-019）与 plan.md「确认框带来的改动」。
+阶段顺序：P1 → P2 → P3 → P7 → P4 → P5 → P6。上面 T105 / T106 / T204 / T206 / T602 做的时候按下面改过的说法做：
+
+- T105 / T106 改为：接到生成预检（`node_model_status`），应答多一块「数据」；节点生成接口不接线；源码钉改为「只有预检与新接口调判定」。
+  开工前先读预检自己的源码钉。
+- T204 改为：新增 `POST` 接口（暂名 `/api/v1/node/data-ingest`，请求只有 `refno`）调入队入口、写回执；路由表加一行。
+  T206 里的「对节点生成」改为「调新接口」。
+- T602 的接口文档：§4.5 不加格子；改为 §4.5.3 加「数据」一块、新接口单开一节；§4.12 那一句改为「节点生成自己不进队列；
+  入库只在人确认之后经新接口排」。
+- 新增 P7（排在 P3 之后、P4 之前）：
+  - [ ] T701 plant3d-web 留底：记 HEAD 与未提交项数，要动的文件各存一份到 `output\spec041\baseline-web\`，记下它们的在飞块；
+        跑一遍 `vitest run`（相关文件）与 `node scripts/type-check.mjs` 留底。
+  - [ ] T702 `genModelV1Api.ts`：预检应答的「数据」一块（缺席 = 旧后端）、新接口的客户端；接口客户端测试。
+  - [ ] T703 `nodeModelStatus.ts` / `nodeModelFacts.ts`：事实里多一块（驼峰）；`generationFill.ts`：纯函数「要不要问、问什么、按钮的后果」，
+        每一种不弹框的情形、合成一个框、本页不再问各一条测试。
+  - [ ] T704 `useModelGeneration.ts`：显示流程与右键重新生成接上；与 `confirmFill` 合成一个框；「先解析保存」调新接口、状态条写回执、
+        接着生成显示；「直接生成」按库记在本页。
+  - [ ] T705 隔离环境：`www` 换成本地构建的产物；用浏览器走 SC-017 – SC-019，截图进证据。
+  - [ ] T706 P7 阶段门：`vitest run`（相关文件）、`node scripts/type-check.mjs`；导补丁 `p7-web.patch`。
+- （已选 (A)，「选 (B) 时另加」的那条不做。）
+- P4 不另加：P0 实测里「依赖闭包」那一长段其实是在等整库模型生成，模型进度条照常在走（见 plan.md 同一节末条）。
