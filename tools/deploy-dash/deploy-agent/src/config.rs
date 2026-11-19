@@ -251,9 +251,9 @@ impl AgentConfig {
         self.run_dir().join("agent.token")
     }
 
-    /// 任务输出 `<编号>.log` 和结果 `<编号>.result.json`。
+    /// 安装根这个站点的任务目录：任务输出 `<编号>.log` 和结果 `<编号>.result.json`。
     pub fn jobs_dir(&self) -> PathBuf {
-        self.run_dir().join("jobs")
+        site_paths::jobs_dir(&self.root)
     }
 
     /// `<根>\logs\gui\`：审计和代理自己的日志。
@@ -269,8 +269,33 @@ impl AgentConfig {
         self.log_dir().join("agent.log")
     }
 
+    /// 安装根这个站点的 `stack.toml`。
     pub fn stack_toml_path(&self) -> PathBuf {
-        self.root.join("stack.toml")
+        site_paths::stack_toml(&self.root)
+    }
+}
+
+/// 一个站点自己的文件放在哪：只按这个站点的根目录推，给哪个根都能用。
+///
+/// 现在只有安装根这一个站点；一台机器上有多个站点时，其它站点各有自己的文件夹，用同一套相对位置。
+/// 代理自己的东西（`agent.toml`、令牌、审计、`agent.log`、升级目录）不在这里：它们只在安装根，
+/// 见 [`AgentConfig::run_dir`]、[`AgentConfig::log_dir`] 那一组。
+pub mod site_paths {
+    use std::path::{Path, PathBuf};
+
+    /// `<站点根>\stack.toml`：这个站点的配置。
+    pub fn stack_toml(root: &Path) -> PathBuf {
+        root.join("stack.toml")
+    }
+
+    /// `<站点根>\run\gui\jobs\`：这个站点的任务输出 `<编号>.log` 和结果 `<编号>.result.json`。
+    pub fn jobs_dir(root: &Path) -> PathBuf {
+        root.join("run").join("gui").join("jobs")
+    }
+
+    /// `<站点根>\logs\stack\`：`stack.ps1` 自己写的日志，代理跟着读进 `stack` 这个日志来源。
+    pub fn stack_log_dir(root: &Path) -> PathBuf {
+        root.join("logs").join("stack")
     }
 }
 
@@ -348,5 +373,28 @@ mod tests {
         std::fs::write(cfg.toml_path(), "mock_upgrade_fail = \"UP\"\nmock_upgrade_busy_secs = 7\n").unwrap();
         assert_eq!(read_mock_upgrade_opts(&cfg.toml_path()), (Some("up".into()), 7));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn site_paths_depend_only_on_the_site_root_and_the_agent_config_methods_agree() {
+        let root = Path::new("install-root");
+        assert_eq!(site_paths::stack_toml(root), root.join("stack.toml"));
+        assert_eq!(site_paths::jobs_dir(root), root.join("run").join("gui").join("jobs"));
+        assert_eq!(site_paths::stack_log_dir(root), root.join("logs").join("stack"));
+
+        let cfg = AgentConfig::new(root);
+        assert_eq!(cfg.stack_toml_path(), site_paths::stack_toml(root), "安装根这个站点走的是同一组函数");
+        assert_eq!(cfg.jobs_dir(), site_paths::jobs_dir(root));
+        assert_eq!(cfg.jobs_dir(), cfg.run_dir().join("jobs"), "任务目录还在原来的位置");
+
+        let other = Path::new("install-root").join("sites").join("B");
+        assert_eq!(site_paths::stack_toml(&other), other.join("stack.toml"), "换一个根，相对位置不变");
+        assert_eq!(site_paths::jobs_dir(&other), other.join("run").join("gui").join("jobs"));
+        assert_eq!(site_paths::stack_log_dir(&other), other.join("logs").join("stack"));
+
+        assert_eq!(cfg.toml_path(), root.join("run").join("gui").join("agent.toml"), "代理自己的文件只跟安装根走");
+        assert_eq!(cfg.token_path(), root.join("run").join("gui").join("agent.token"));
+        assert_eq!(cfg.audit_path(), root.join("logs").join("gui").join("agent-audit.jsonl"));
+        assert_eq!(cfg.agent_log_path(), root.join("logs").join("gui").join("agent.log"));
     }
 }

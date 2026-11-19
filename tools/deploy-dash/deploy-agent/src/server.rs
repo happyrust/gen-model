@@ -24,7 +24,7 @@ use tokio::sync::{Semaphore, mpsc as tokio_mpsc, oneshot, watch};
 
 use crate::audit::{self, AuditEntry, AuditLog};
 use crate::backend::{AgentBackend, BackendCommand, BackendEvent, EventSink, EventStream};
-use crate::config::AgentConfig;
+use crate::config::{AgentConfig, site_paths};
 use crate::http::{self, ReadError, Request, Response};
 use crate::jobs::{self, CancelRequest, Finish, JobTable, NewJob};
 use crate::ring::{Ring, Window};
@@ -672,7 +672,7 @@ pub(crate) async fn start_agent_with_guard(
         audit: AuditLog::new(config.audit_path(), config.audit_rotate_bytes),
         auth: Mutex::new(auth),
         submit: tokio::sync::Mutex::new(()),
-        stack_tail: Mutex::new(FileTail::new(config.root.join("logs").join("stack"))),
+        stack_tail: Mutex::new(FileTail::new(site_paths::stack_log_dir(&config.root))),
         upgrade: UpgradeHub::new(),
         svc_upgrade: Arc::new(svc_upgrade::SvcUpgradeManager::new(config.root.clone())),
         startup_exe_path,
