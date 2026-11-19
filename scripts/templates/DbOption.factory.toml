@@ -165,6 +165,11 @@ model_unit_level_publish = true
 # 文件身份冲突只记录并跳过，不阻断其它库初始化。
 block_file_identity_conflicts = false
 
+# 节点缺数据时先解析保存（Spec 041，ADR-103）：在模型树节点上生成、节点所在的库没入过库（或缺它的行）时，前端先问人，
+# 选了「先解析保存」才经 POST /api/v1/node/data-ingest 把整库排进入库队列（队列暂停时只放行这一个库）。代码缺省关；
+# 一键部署（stack）按 stack.toml 的 [init] on_node_generate 写这一键，安装包缺省开。环境变量 AIOS_NODE_GENERATE_DATA_INGEST（1 / 0）压过本键。
+# node_generate_data_ingest = true
+
 model_concurrency_mode = "adaptive"
 model_regen_claim_page = 100
 model_post_regen_aabb_page = 256

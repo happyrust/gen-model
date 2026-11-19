@@ -369,18 +369,54 @@
 
 ## P6：部署配置、文档、端到端证据
 
-- [ ] T601 `scripts/stack/stack.ps1`：`[init]` 认 `on_node_generate`（已知键、读取、渲染成后端的 `node_generate_data_ingest`、自检里核对
+- [x] T601 `scripts/stack/stack.ps1`：`[init]` 认 `on_node_generate`（已知键、读取、渲染成后端的 `node_generate_data_ingest`、自检里核对
       `/health` 的开关与配置一致）；`scripts/stack/package/stack.default.toml` 写 `on_node_generate = true` 与注释（大库的代价、怎么关）；
       `scripts/stack/tests/generate.tests.ps1` 加断言；`scripts/stack/package/INSTALL.zh.md` 加一段。`stack.ps1` 有别人的在飞块，只加自己的。
-- [ ] T602 （已改，见文末）文档：ADR-103、ADR-011 的修订、ADR-064 的指针定稿；`docs/specs/web-service-api.md` 的 §4.1（健康信息新块）、§4.4（任务行新格子）、
+      **结果**：`stack.ps1` +23 / −1，只加了自己的块：`[init]` 认 `on_node_generate`（已知键、布尔），不写 = 关（与后端代码缺省一致）；
+      渲染后端配置时写 `node_generate_data_ingest`；早先生成、没有这一键的后端配置，`stack.toml` 也是关就不算漂移，要开时照常报漂移并多一句
+      只改这一行的办法（stack 不替人改后端配置，沿用原来的规矩）；`smoke` 加一项核对 `/health` 的 `node_generate_ingest.enabled` 与配置一致
+      （老后端没有这一块记跳过；`applicable = false` 时注明开关不起作用；不一致时点出后端配置那一行与压过它的 `AIOS_NODE_GENERATE_DATA_INGEST`）；
+      `show-config` 多一行。`package/stack.default.toml` 写开并注释（整库入库的耗时与内存、怎么关）；`stack.example.toml` 加注释掉的一行与说明；
+      `INSTALL.zh.md` §5 末加一段（框里三个选择、代价、怎么关、起过之后再改怎么办）；后端模板 `scripts/templates/DbOption.factory.toml` 加注释
+      （即 T602 里「`DbOption.toml` 示例加一行注释」）。测试：`config` 新增一条（不写 = 关、写 true = 开、带引号报错）；`generate` 改行数断言
+      （多一个键）并新增一条（写成 `node_generate_data_ingest`；老配置关时不提醒，要开时提醒且不改文件）；`syntax` 新增一条（包里缺省配置写开、
+      三份样例配置不写）。`Run-StackTests.ps1` 在 Windows PowerShell 5.1.26100 下 120 条全过、3 条跳过（真起 nginx 的三条，没给 `-Nginx`），
+      日志 `output\spec041\logs\p6-stack-tests-ps51.log`；改前留底 `output\spec041\baseline-p6\`。
+- [x] T602 （已改，见文末）文档：ADR-103、ADR-011 的修订、ADR-064 的指针定稿；`docs/specs/web-service-api.md` 的 §4.1（健康信息新块）、§4.4（任务行新格子）、
       §4.5（回执新格子）、§4.8（队列快照新格子、暂停的例外）、§4.12（「按需生成不进数据批次队列」改写为「节点生成自己仍不进队列；库里缺它的
       数据时会带出一条入库批次」）；`CONTEXT.md` 加词条；`DbOption.toml` 示例加一行注释。接口文档与 `CONTEXT.md` 有别人的在飞块，只加自己的段落。
-- [ ] T603 端到端：用部署包的缺省配置（开关开、增量同步关）在隔离环境从头走一遍 US1 – US5，逐条填 plan.md「验收对照」的出处；SC-007 的
+      **结果**：按文末改过的说法做。接口文档对 P6 留底 +168 / −1，只加了自己的段落，别人的在飞块一处没碰：§4.1 加
+      `node_generate_ingest`（开关与环境变量的先后、`applicable`、放行中的行、`running_under_pause` / `note`、最近 8 次判定）；§4.4 加
+      「入库进度」（`data_progress`、`units_failed`；只增不减、封顶、收尾对齐）；§4.5 不加格子，§4.5.3 的应答样例与字段表加
+      `data_ingest`，写了逐字段说明、`action` 五种、只读检查的顺序、`reason` 15 种；新开 §4.5.4 `POST /api/v1/node/data-ingest`
+      （请求、回执样例、与人工执行的五处不同、暂停时只放行这一库、错误表）；§4.8 加「暂停的一个例外」、`rows[]` 并上的格子与注记、
+      顶层 `node_generate_ingest.active`；§4.12 那一句改为「自己不进数据批次队列 … 入库只在人确认之后经 §4.5.4 排」。字段都对着代码
+      核过（`node_generate_ingest.rs`、两份 `node_model_status.rs`、`batch_scheduler.rs` 的 `panel_rows`、`task_registry.rs`、
+      `ingest_progress.rs`、`handlers.rs`、`options.rs`）。`CONTEXT.md` +4：「节点带出入库」，放在「基线未落库的按需产物」之后。
+      ADR-103 状态写已实施、补实施记录（各端文件、提交号、与本文的三处出入、证据指针）；ADR-011 文末修订标已实施、写出实施位置
+      与对外说法；ADR-064 的指针补一句已实施。`DbOption.toml` 示例的注释随 T601 加在 `scripts/templates/DbOption.factory.toml`。
+- [x] T603 端到端：用部署包的缺省配置（开关开、增量同步关）在隔离环境从头走一遍 US1 – US5，逐条填 plan.md「验收对照」的出处；SC-007 的
       每一种「没排」逐一注入；SC-008 的不变项逐一核对。
-- [ ] T604 全量测试一遍（后端 `test`、面板三个包、网页单测、`build.js --check`、`scripts\stack\tests\Run-StackTests.ps1`），与 P0 的基线对比：
+      结果（2026-11-20 00:35 – 01:07，证据 §13.3）：两轮。t603a 真工程根、全新库，首次导入 306 s 做完，SC-001 / 002 / 003 / 004 /
+      006 / 012 成立，SC-008 各项不变；t603b 影子工程根，新建 ZONE 带出增量 13.7 s 做完、抽样没变的行不变（SC-005）。SC-007
+      六种都注入到了；其中「库不在范围」验出报错原因（监听限定外的库预检说可以排、新接口报 `no_candidate_file`），当场改成
+      两边经 `AiosDBManager::exclusion` 报 `out_of_scope`、带门的原话（`node_generate_ingest.rs`、`web_service/node_model_status.rs`、
+      `manual_update.rs` 选库循环两处、接口文档 §4.5.3；plan.md 设计 §3 第 6 步、ADR-103 实施记录第 4 条），重编后重做通过。
+      顺带记了两条不属 041 的观察（队列一直暂停时存储版本记录不写；队列有行时 `stack down` 退出 6）。
+- [x] T604 全量测试一遍（后端 `test`、面板三个包、网页单测、`build.js --check`、`scripts\stack\tests\Run-StackTests.ps1`），与 P0 的基线对比：
       除基线已知的那 1 条外全部通过。
-- [ ] T605 P6 阶段门：证据文档齐；接口文档、ADR、`CONTEXT.md` 与实现一致；导补丁 `p6.patch`。回报、请示提交：用临时索引只提交 041 的块，
+      **结果**（01:10 – 01:19，证据 §13.4）：后端全量 3510 过 / 0 败 / 171 忽略（基线 3456 / 1 / 171；基线那 1 条测的代码
+      11-19 已被删掉，这次不在了）；面板三个包 663 过 / 0 败 / 3 忽略；网页单测 658 条全过；`build.js --check` 一致（9857 行，
+      504,384 字节）；`Run-StackTests.ps1`（Windows PowerShell 5.1）120 过、3 跳过（真起 nginx 的三条）；两份 `Cargo.lock` 前后不变。
+      日志 `output\spec041\logs\t604-*`。
+- [x] T605 P6 阶段门：证据文档齐；接口文档、ADR、`CONTEXT.md` 与实现一致；导补丁 `p6.patch`。回报、请示提交：用临时索引只提交 041 的块，
       提交后核对 `git diff HEAD -- <文件>` 只剩别人的块；不用 `git add .`，不切分支，不改 `.specify/feature.json`。
+      **结果**：证据 §13.1 – §13.4 齐。接口文档（§4.1、§4.4、§4.5.3、§4.5.4、§4.8、§4.12）、ADR-103 / 011 / 064、`CONTEXT.md`
+      对着代码再核一遍，一致；只改了 `node_generate_ingest.rs` 原因枚举上的一句注释（「前七个」→「前八个」，接口文档本来就对）。
+      补丁 `output\spec041\patches\p6.patch`（18 个文件 +452 / −43；`stack.ps1`、接口文档、`CONTEXT.md` 对留底 `baseline-p6` 算，
+      `manual_update.rs` 对「HEAD 加别人的在飞块」算，其余对 HEAD），用临时索引在 `e32e29960` 上试提交通过；试提交之后
+      工作区对它只剩别人的块（`CONTEXT.md` +16、接口文档 +211 / −10、`stack.ps1` +290 / −12、`manual_update.rs` +128 / −88）。
+      顺带记了后续 F007。2026-11-20 用户定：提交；节点带出的入库不绕 `watch_dbnums`（ADR-103 实施记录第 4 条）。
 
 ## 确认框带来的改动（2026-11-19 确认，选 (A)；与上面各条冲突处以本节为准）
 
@@ -395,15 +431,53 @@
 - T602 的接口文档：§4.5 不加格子；改为 §4.5.3 加「数据」一块、新接口单开一节；§4.12 那一句改为「节点生成自己不进队列；
   入库只在人确认之后经新接口排」。
 - 新增 P7（现排在 P5 之后、P6 之前）：
-  - [ ] T701 plant3d-web 留底：记 HEAD 与未提交项数，要动的文件各存一份到 `output\spec041\baseline-web\`，记下它们的在飞块；
+  - [x] T701 plant3d-web 留底：记 HEAD 与未提交项数，要动的文件各存一份到 `output\spec041\baseline-web\`，记下它们的在飞块；
         跑一遍 `vitest run`（相关文件）与 `node scripts/type-check.mjs` 留底。
-  - [ ] T702 `genModelV1Api.ts`：预检应答的「数据」一块（缺席 = 旧后端）、新接口的客户端；接口客户端测试。
-  - [ ] T703 `nodeModelStatus.ts` / `nodeModelFacts.ts`：事实里多一块（驼峰）；`generationFill.ts`：纯函数「要不要问、问什么、按钮的后果」，
+        **结果**：22:24，主树 `main` HEAD `c9d0805d`、未提交 153 项（都是别人的）。留底 16 份文件与 `MANIFEST.tsv`，T705 改状态条之前
+        补拍 3 份（`ViewerPanel.vue`、`useModelLoadStatus.ts` 与它的测试），共 19 份；带别人在飞改动的两份是 `genModelV1Api.ts`
+        +31 / −7、`ViewerPanel.vue` +28 / −64，块存在 `INFLIGHT.diff`、`INFLIGHT-ViewerPanel.diff`。相关 10 个测试文件 336 条全过；
+        type-check 0 条错误（日志 `output\spec041\logs\t701-*`）。主树有别人的改动，构建与导补丁放在单独的工作树
+        `D:\work\plant-code\old\plant3d-web-041-p7`（分离在 `c9d0805d`）。
+  - [x] T702 `genModelV1Api.ts`：预检应答的「数据」一块（缺席 = 旧后端）、新接口的客户端；接口客户端测试。
+        **结果**：预检应答多可缺省的 `data_ingest`（类型照后端回执：逐库的判定、动作、意图、任务号、原因、前置库、一句话）；
+        新接口客户端只发一个节点（`refno` 转成 `a/b`）、带身份；排不上也是 200（结论在回执里），业务错误走信封，旧服务端
+        没有这条路由是裸 404。`genModelV1Api.test.ts` 28 → 30 条。
+  - [x] T703 `nodeModelStatus.ts` / `nodeModelFacts.ts`：事实里多一块（驼峰）；`generationFill.ts`：纯函数「要不要问、问什么、按钮的后果」，
         每一种不弹框的情形、合成一个框、本页不再问各一条测试。
-  - [ ] T704 `useModelGeneration.ts`：显示流程与右键重新生成接上；与 `confirmFill` 合成一个框；「先解析保存」调新接口、状态条写回执、
+        **结果**：`nodeModelStatus.ts` 把「数据」一块带进节点状态，`nodeModelFacts.ts` 取节点所在的库、改成驼峰（`dataIngest`；
+        旧后端为 `null`）。`generationFill.ts` 加纯函数 `decideDataIngestPrompt`（问不问；不问时状态条说什么）、
+        `describeDataIngestConfirm`（三个选择与各自的后果，和「要生成多少」合成一个框，右键重新生成的说法）、
+        `describeDataIngestReceipt` / `describeDataIngestFailure`（选了之后状态条上那一句）、`dataIngestChoiceOf`；`generationFillState.ts`
+        记「这一页选过直接生成的库」（按库不分节点，刷新页面后忘掉）。测试：`generationFill` 44 → 53（问不问 3 条，其中
+        不弹框的七种情形分在后两条；框里的说法 4 条；回执与失败 2 条）、`generationFillState` 6 → 7、`nodeModelStatus` 42 → 43、
+        `nodeModelFacts` 11 → 12。
+  - [x] T704 `useModelGeneration.ts`：显示流程与右键重新生成接上；与 `confirmFill` 合成一个框；「先解析保存」调新接口、状态条写回执、
         接着生成显示；「直接生成」按库记在本页。
-  - [ ] T705 隔离环境：`www` 换成本地构建的产物；用浏览器走 SC-017 – SC-019，截图进证据。
-  - [ ] T706 P7 阶段门：`vitest run`（相关文件）、`node scripts/type-check.mjs`；导补丁 `p7-web.patch`。
+        **结果**：显示（含补齐）与右键「重新生成模型」都先看「数据」一块，缺数据、排得上才弹框；「先解析保存」先调新接口、
+        再照常生成显示，不等入库，回执留在状态条；新接口没调成（含旧后端没有这条路由）写原因、照常生成；「直接生成」不调
+        新接口、按库记在这一页；「取消」不生成、不入库；要生成的单元超过阈值时一个框问两件事；右键重新生成选「先解析保存」
+        先排上再带 `force` 生成，预检没问到就不问。测试：`useModelGeneration.genModelV1` 188 → 203（新 describe「生成之前问
+        『先解析保存』」，其中两组是 `it.each`）。T705 截图时又把回执挪到状态框单独一行（`useModelLoadStatus.ts` 的 `note`、
+        `ViewerPanel.vue` 一处，`useModelLoadStatus.test.ts` 加 2 条，见 T705）。
+  - [x] T705 隔离环境：`www` 换成本地构建的产物；用浏览器走 SC-017 – SC-019，截图进证据。
+        **结果**：证据 §12.1。没有替换随包的 `www`：隔离环境另开随包的 nginx（18652）当前端，新前端放 `www-p7`、旧前端那一轮
+        指回 `www`。截图脚本 `output\spec041\t705-shots.mjs`（无界面 Edge）按计划点、记页面上的字与请求、对新接口请求次数，
+        七轮共 31 张；除 `a` 的 1 处（脚本找不到虚拟滚动外的行，已改）和中途停掉的 `a2`（选的节点已有模型，换库重拍为 `a3`），
+        都达到期望。SC-017：缺数据可排（SITE 24381/535 等）是唯一弹框的情形，21 个单元时一个框问两件事；已在排、在跑、
+        排不上（`data_incremental = false`）、没查成（拦掉预检）、功能关（开关缺省关）、旧后端（p0）都不弹、照常生成，已排着 /
+        在跑 / 排不上三种在状态条上写明。SC-018：7999 选「直接生成」后队列没有新批次、同库别的节点不再问。SC-019：新前端 + p0、
+        旧前端 0.2.11 + p4b（开关开）都不弹框、不发新接口请求、照常生成。截图时发现状态条上的回执被进度文案盖掉、挤掉，
+        改成单独一行（证据 §12.2 第 1 条）；不在 041 范围的一条记为文末 F006。环境已恢复（`[frontend]` 关、开关开、后端 p4b），
+        各轮的库留底在 `output\spec041\env\t705{a,d,e}-state\`。
+  - [x] T706 P7 阶段门：`vitest run`（相关文件）、`node scripts/type-check.mjs`；导补丁 `p7-web.patch`。
+        **结果**：`output\spec041\t706-gate.ps1`（23:44 – 23:46，日志 `output\spec041\logs\t706-*`）：工作树与主树各跑一遍，相关
+        11 个文件（加 `useModelLoadStatus.test.ts`）378 条全过，type-check 0 条错误。补丁 `output\spec041\patches\p7-web.patch`：
+        对 `c9d0805d`，15 个文件 +879 / −26，75,912 字节，sha256 `1195253fb60f0eb8…`；工作树对 HEAD 正是这 15 个文件；在工作树上
+        反向套用、用临时索引在 `c9d0805d` 上正向套用都检查通过。本地 `main` 比 `origin/main`（`36930687`）落后 66 个提交，
+        另在工作树 `plant3d-web-041-p7o` 里把补丁三方合并到 `36930687`（23:49 – 23:58）：3 处冲突都是两边各加各的，已解；
+        `sayDataIngest` 改走上游的 `toast()`（「取最新」的 quiet 重载不弹）。相关 168 个测试文件 2522 条全过（多出的 31 条正是
+        P7 加的），type-check、eslint 都是 0；补丁 `p7-web-origin.patch`（15 个文件 +880 / −27，证据 §12.4）。plant3d-web 还没有
+        提交，等用户定。
 - （已选 (A)，「选 (B) 时另加」的那条不做。）
 - P4 不另加：P0 实测里「依赖闭包」那一长段其实是在等整库模型生成，模型进度条照常在走（见 plan.md 同一节末条）。
 
@@ -433,3 +507,14 @@
       它数的是 `/api/v1/batch-failures` 近 24 小时的全部记录（`deploy-dash/src/data/stack.rs` 读这个接口那段），接口里除了
       `batch_failure` 还有 `batch_park`、`queue_stall`、`side_effect_dead_letter`；7331 失败一次记了失败与挂起两条，页头写 2 次，
       「增量任务」页的「近 24 小时」写 1 失败。建议：页头只数 `batch_failure`，挂起另写（挂起那条的原因在 `last_reason`）。
+- [ ] F006 首次导入的批没有元素级变化清单，模型树前端读它得 404（T705 发现，证据 §12.2 第 3 条；不是 041 引入的）。
+      批次做完后，plant3d-web 原有的更新提示（`useGenModelV1UpdateNotice.ts`，P7 没动它）照例读
+      `GET /api/v1/tasks/<任务号>/changes`，首次导入的批回 404（`not_found`：「没有元素级变化清单」），浏览器控制台多一条资源 404；
+      前端随后照常刷新节点状态、提示重载，没有可见影响。建议：前端对 `intent = first_import` 的批不读变化清单（整库刷新），
+      或后端对这种批回空清单并注明「首次导入，整库」。影响小，只记录。
+- [ ] F007 队列一直暂停着，库版本记录（D-7）就不写（T603 发现，证据 §13.3「其它观察」；不是 041 引入的）。
+      后端只在队列没暂停时的空闲轮里、模型首次就绪那一下写这条记录（`batch_worker.rs` 空闲轮的门）。t603a 的脚本在后端
+      健康后 0.1 秒就暂停队列，早于平时启动后约 0.2 秒写下的那一刻，之后几次重启队列都暂停着，整轮都没有这条记录。
+      一键部署起 rs-server 之前要等这条记录（`wait_storage_version`），按代码推，「全新的库、一起来就暂停」的部署 rs-server
+      会起不来（没实测）。人手暂停赶不上这 0.2 秒，实际碰到的机会小。
+      建议：写记录不看暂停标志（写记录不动数据，不违背暂停的用意）。

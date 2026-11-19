@@ -1,7 +1,7 @@
 # ADR-103：节点缺数据时可以带出整库入库——经人确认后走现有入队入口；队列暂停时只放行这一个库；入库进度按已写进库的数报
 
 - 状态：**已接受**（2026-11-19，Spec 041）。规格、计划、任务清单同日已批准；同日用户新增「显示模型前先问要不要先解析保存」，
-  触发方式的修订同日确认、选 (A)（排上就接着显示）。未实施；实施时补「实施记录」，实施中要改的改这里并在规格修订记录里留一笔。
+  触发方式的修订同日确认、选 (A)（排上就接着显示）。已实施（2026-11-19 – 20），见文末「实施记录」；实施中与本文的出入也记在那里。
 - 日期：2026-11-19
 - 修订：ADR-011 第 9 条（暂停是操作意图）——加一个例外，见 ADR-011 文末「2026-11-19 修订：暂停的一个例外」。
 - 沿用：ADR-011（手动与自动一条队列、一个派发器）、ADR-020（执行范围）、ADR-021（文件身份门）、ADR-025（阶段屏障：系统库先于设计库）、
@@ -61,6 +61,36 @@
 - P0 实测：首次导入的总时长由整库模型生成决定（每秒 55 – 65 根；7333 的 32038 根约 490 秒），解析保存早就写完。
   这段时间任务阶段名停在「依赖闭包」，实际在等模型生成；模型进度条照常在走，入库进度不缺数。
 
-## 实施记录
+## 实施记录（2026-11-19 – 20）
 
-（实施时补。）
+- 后端（提交 `fe378b1f0` P1、`6ee38aead` P2、`760cb1b7f` P3、`ab8d19831` T308、`75d93592e` P4）：
+  `src/data_interface/node_generate_ingest.rs`（新；判定 `evaluate`、入队前的只读检查 `preflight`、预检「数据」一块与新接口回执、
+  节点来源入队的账、`/health` 与队列快照的同名块）；`src/fast_model/node_model_status.rs`（预检应答多 `data_ingest`、新接口的入口）；
+  `src/web_service/node_model_status.rs`（`POST /api/v1/node/data-ingest`）与 `mod.rs`（路由一行）；`src/data_interface/manual_update.rs`
+  （人工执行那份扫描入队的节点来源分叉，决策 2 的五处不同）；`batch_scheduler.rs`（`NodeOrigin` 标记、暂停时可出队的行、队列快照的行
+  并上任务行的格子与注记）、`batch_queue.rs`、`batch_worker.rs`；进度（决策 5）：`ingest_progress.rs`（新；写者数的分子、每秒抄进任务行）、
+  `task_registry.rs`（`data_progress`、`units_failed`）、`persist_writer.rs`、`dbnum_initialize.rs`、`e3d_collector.rs`、
+  `src/versioned_db/baseline_ingest.rs`；`src/options.rs`（开关 `node_generate_data_ingest`：环境变量 `AIOS_NODE_GENERATE_DATA_INGEST` >
+  配置键 > 缺省关）；`src/web_service/handlers.rs`（`/health`、`/queue`）。
+- 部署面板（`tools/deploy-dash`，提交 `e32e29960` P5）：协议 `deploy-dash-proto`（任务行与队列行的进度、来源）、面板服务与网页
+  （新开「增量任务」页：两根进度条、步骤条、队列表、最近完成；概览卡片加小条）、桌面版任务行的文字；设计说明
+  `tools/deploy-dash/docs/DASHBOARD-DESIGN.md`。
+- 网页（plant3d-web，P7）：`genModelV1Api.ts`（预检的「数据」一块、新接口客户端）、`nodeModelStatus.ts` / `nodeModelFacts.ts`、
+  `generationFill.ts`（问不问、问什么、三个按钮的后果）、`useModelGeneration.ts`（显示与右键「重新生成模型」先看「数据」一块，
+  与「超过 20 个单元」的确认合成一个框）、状态条 `useModelLoadStatus.ts` / `ViewerPanel.vue`。
+- 一键部署（P6）：`scripts/stack/stack.ps1` 认 `[init] on_node_generate`（写进后端配置的 `node_generate_data_ingest`，`smoke`
+  核对 `/health` 与配置一致），安装包 `stack.default.toml` 缺省开，`INSTALL.zh.md` 一段。
+- 文档：`docs/specs/web-service-api.md` §4.1、§4.4、§4.5.3、§4.5.4（新）、§4.8、§4.12；`CONTEXT.md`「节点带出入库」。
+- 与本文的出入（实施中定的，计划与证据里各有一笔）：
+  1. 意图多一种 `reinitialize`（T308）：这个库排着 / 在跑的是整库重建时（重启恢复、回退检出、人工重新解析），节点带出的入库
+     并进它、按它报。增量中途重启后排出的就是整库重建，再确认一次会并入并放行，代价是一次整库重建（P3 实测 378 秒，
+     增量 13 秒）。同时修了调度器：被在跑的那条盖住、又没有排队行的触发不再改写在跑任务的详情。
+  2. 已知缺口，041 不修：重启路径上的整库重建先清库，清库期间模型读路仍走库，那段时间节点读空（规格 SC-003 只在
+     正常路径上成立）；库断开时任务长时间停在「进行中」、顶层健康仍报 `ok`（tasks.md 文末 F001，另开一项）。
+  3. 生成预检冷启动的第一次 2 – 4 秒：是原有的模型状态计算，开关关着也一样；热的时候本功能多 50 – 70 毫秒。
+  4. 执行范围（2026-11-20，T603 发现、当场改）：预检原先只问 MDB 有没有声明这个库，扫描入队还要过监听限定（`watch_dbnums`）、
+     调试限定与项目归属，监听限定外的库预检说「可以排」、新接口却回 `no_candidate_file`。改为两边都经
+     `AiosDBManager::exclusion`（与 `/dbnums` 同一个谓词），回 `out_of_scope` 并带挡它的那一道门的原话；人工执行的行为与告警不变。
+     节点带出的入库与人工执行一样受监听限定（决策 2：同一份扫描、同样的门），不像点名库号的入口那样绕过：
+     规格的 Never 里写着不绕过范围门（2026-11-20 用户确认）。
+- 验证：`docs/evidence/2026-11-19-spec041-node-generate-data-ingest.md`（P0 实测 §3、基线 §4、P1 – P5 §7 – §11、P7 §12、P6 §13）。

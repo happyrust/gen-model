@@ -47,9 +47,11 @@ fn invalid_refno(message: impl Into<String>) -> ApiError {
     ApiError::coded(StatusCode::BAD_REQUEST, "INVALID_REFNO", message)
 }
 
-/// 「数据」一块的生产取法。房间初始化门不放宽（`allow_degraded = false`），执行范围按请求的 MDB 解。
+/// 「数据」一块的生产取法。房间初始化门不放宽（`allow_degraded = false`），执行范围按请求的 MDB 解，
+/// 再过扫描入队用的同一个谓词（监听 / 调试限定、别的项目）：预检说「可以排」的，扫描不会因为范围再把它划掉。
 struct LiveProbes<'a> {
     state: &'a AppState,
+    project: &'a str,
     mdb: &'a str,
 }
 
@@ -69,8 +71,10 @@ impl Probes for LiveProbes<'_> {
 
     async fn scope(&self, db_type: &str, dbnum: u32) -> ScopeFact {
         match self.state.mgr.update_scope(Some(self.mdb)).await {
-            Ok(scope) if scope.admits(db_type, dbnum) => ScopeFact::Admitted,
-            Ok(_) => ScopeFact::OutOfScope,
+            Ok(scope) => match self.state.mgr.exclusion(&scope, self.project, db_type, dbnum) {
+                None => ScopeFact::Admitted,
+                Some(exclusion) => ScopeFact::OutOfScope(exclusion.detail),
+            },
             Err(error) => ScopeFact::Unresolved(format!("{error:#}")),
         }
     }
@@ -90,6 +94,7 @@ pub async fn node_model_status(
     let tree = direct_tree(&state).await?;
     let probes = LiveProbes {
         state: &state,
+        project: &identity.project,
         mdb: &identity.mdb,
     };
     crate::fast_model::node_model_status::node_model_status(tree, node, &probes)
@@ -114,6 +119,7 @@ pub async fn node_data_ingest(
     let tree = direct_tree(&state).await?;
     let probes = LiveProbes {
         state: &state,
+        project: &identity.project,
         mdb: &identity.mdb,
     };
     crate::fast_model::node_model_status::node_data_ingest(tree, node, &probes, |dbnum| {

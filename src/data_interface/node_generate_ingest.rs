@@ -129,7 +129,7 @@ pub enum Intent {
     Reinitialize,
 }
 
-/// 「没排」的原因（FR-031），逐一可辨。前七个由入队前的只读检查给出（生成预检与新接口都有），
+/// 「没排」的原因（FR-031），逐一可辨。前八个由入队前的只读检查给出（生成预检与新接口都有），
 /// 其余要到扫描工程目录、入队时才知道，只在新接口的回执里出现。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -164,7 +164,7 @@ impl Reason {
             Self::RoomInitLoading => "房间参照模型正在初始化，等它完成后再排",
             Self::RoomInitDegraded => "房间参照模型有缺口，没人确认之前不入队",
             Self::RoomInitBlocked => "房间参照模型初始化受阻，不入队",
-            Self::OutOfScope => "这个库不在当前 MDB 的执行范围内，不入队",
+            Self::OutOfScope => "这个库不在本期执行范围内，不入队",
             Self::ScopeUnresolved => "解不出本期执行范围，不入队",
             Self::DataIncrementalOff => {
                 "数据增量消费已关（data_incremental = false），排了也不会跑，不入队"
@@ -539,7 +539,8 @@ impl GateRefusal {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScopeFact {
     Admitted,
-    OutOfScope,
+    /// 带的是挡它的那一道门自己的说法（MDB 没声明 / 监听限定 / 调试限定 / 别的项目），与 `/dbnums` 的排除原因同一句。
+    OutOfScope(String),
     /// 范围解不出来（带原因）。不当成「在范围内」。
     Unresolved(String),
 }
@@ -790,7 +791,7 @@ pub(crate) async fn preflight<P: Probes>(
     }
     match probes.scope(&target.db_type, target.dbnum).await {
         ScopeFact::Admitted => {}
-        ScopeFact::OutOfScope => return receipt.refused(Reason::OutOfScope, None),
+        ScopeFact::OutOfScope(detail) => return receipt.refused(Reason::OutOfScope, Some(detail)),
         ScopeFact::Unresolved(error) => {
             return receipt.refused(Reason::ScopeUnresolved, Some(error));
         }
@@ -1566,9 +1567,10 @@ mod tests {
         assert!(room.message.ends_with("：阶段：panels"), "{}", room.message);
         assert_eq!(probes.calls(), ["failure", "queue", "room_gate"]);
 
-        for (scope, reason) in [
-            (ScopeFact::OutOfScope, Reason::OutOfScope),
-            (ScopeFact::Unresolved("MDB 没填".to_owned()), Reason::ScopeUnresolved),
+        let watched_out = "本进程按 watch_dbnums [7331] 限定监听范围（来自配置），跳过数据库 7997";
+        for (scope, reason, detail) in [
+            (ScopeFact::OutOfScope(watched_out.to_owned()), Reason::OutOfScope, watched_out),
+            (ScopeFact::Unresolved("MDB 没填".to_owned()), Reason::ScopeUnresolved, "MDB 没填"),
         ] {
             let probes = FakeProbes {
                 scope: Some(scope),
@@ -1576,6 +1578,7 @@ mod tests {
             };
             let refused = preflight(&target(92), never(), &probes).await;
             assert_eq!(refused.reason, Some(reason));
+            assert!(refused.message.ends_with(&format!("：{detail}")), "{}", refused.message);
             assert_eq!(probes.calls(), ["failure", "queue", "room_gate", "scope"]);
         }
 

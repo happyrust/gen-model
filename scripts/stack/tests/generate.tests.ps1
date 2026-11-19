@@ -104,6 +104,7 @@ Test '后端配置：只改入口管的键，账号口令两行和别的行一�
     Assert-Equal 'server_release_ip = "0.0.0.0:51022"' (Get-Line $made 'server_release_ip') '后端发布地址'
     Assert-Equal 'store_mode = "rocksdb"' (Get-Line $made 'store_mode') '模板里没有的键：插进去'
     Assert-Equal 'auto_initialize_new_dbnums = false' (Get-Line $made 'auto_initialize_new_dbnums') '启动时不自动初始化'
+    Assert-Equal 'node_generate_data_ingest = false' (Get-Line $made 'node_generate_data_ingest') 'stack.toml 没写 on_node_generate：节点缺数据时不带出入库'
     $rvm = (Join-Path $env0.Root 'data\rvm-check')
     Assert-True (@($made) -contains '[rvm_check]') '加了 [rvm_check] 一节'
     Assert-Equal "work_dir = '$rvm'" (Get-Line $made 'work_dir') '「核对」的产物目录'
@@ -114,8 +115,38 @@ Test '后端配置：只改入口管的键，账号口令两行和别的行一�
         foreach ($key in $managed) { if ($line -match ('^' + $key + '\s*=')) { $isManaged = $true } }
         if (-not $isManaged) { Assert-True (@($made) -ccontains $line) "模板里的这一行原样在：$line" }
     }
-    Assert-Equal ($template.Count + 6) $made.Count '多出来的行：开头一行说明、两个新键、一个空行、[rvm_check] 一节两行'
+    Assert-Equal ($template.Count + 7) $made.Count '多出来的行：开头一行说明、三个新键、一个空行、[rvm_check] 一节两行'
     Assert-True (Test-Path -LiteralPath (Join-Path $cfg.Backend.WorkDir 'resource\surreal\common.surql')) '函数脚本拷进了后端的工作目录'
+}
+
+Test '后端配置：[init] on_node_generate 写成 node_generate_data_ingest；早先生成、没有这个键的配置只在要开时提醒' {
+    # 安装包的写法：写开
+    $script:GenSaid.Clear()
+    $env1 = New-GenRoot "[init]`non_node_generate = true"
+    $cfg1 = Get-StackConfig $env1.Config
+    Assert-True $cfg1.Init.OnNodeGenerate '读到了 [init] on_node_generate = true'
+    Initialize-BackendFiles $cfg1
+    Assert-Equal 'node_generate_data_ingest = true' (Get-Line (Read-Lines $cfg1.Backend.ConfigFile) 'node_generate_data_ingest') '写开'
+
+    # 早先的入口生成的后端配置里没有这个键：stack.toml 也没写（= 关）时对得上，不提醒
+    $env2 = New-GenRoot
+    $cfg2 = Get-StackConfig $env2.Config
+    Initialize-BackendFiles $cfg2
+    $kept = @(Read-Lines $cfg2.Backend.ConfigFile | Where-Object { $_ -notmatch '^node_generate_data_ingest\s*=' })
+    [System.IO.File]::WriteAllText($cfg2.Backend.ConfigFile, ($kept -join "`n"))
+    $script:GenSaid.Clear()
+    Initialize-BackendFiles $cfg2
+    Assert-NotMatch ($script:GenSaid -join "`n") 'node_generate_data_ingest' '没有这个键、stack.toml 也是关：不提醒'
+
+    # 同一份后端配置，stack.toml 改成开：提醒，并给出只改这一行的办法；后端配置不替人改
+    $before = [System.IO.File]::ReadAllText($cfg2.Backend.ConfigFile)
+    Write-TestFile $env2.Config ([System.IO.File]::ReadAllText($env2.Config) + "`n[init]`non_node_generate = true`n")
+    $script:GenSaid.Clear()
+    Initialize-BackendFiles (Get-StackConfig $env2.Config)
+    $said = $script:GenSaid -join "`n"
+    Assert-Match $said 'node_generate_data_ingest：stack\.toml 要的是「True」，后端配置里是「（没有这个键）」' '提醒了这一键'
+    Assert-Match $said '只想改「节点缺数据时先解析保存」这一项.*node_generate_data_ingest 改成 true' '给了只改这一行的办法'
+    Assert-Equal $before ([System.IO.File]::ReadAllText($cfg2.Backend.ConfigFile)) '后端配置还是原来那份'
 }
 
 Test '后端配置：只生成一次；stack.toml 后来改了只提醒不覆盖；库地址对不上不起；模板多出来的键会说' {

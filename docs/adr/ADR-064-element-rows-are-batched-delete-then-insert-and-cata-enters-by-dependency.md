@@ -19,6 +19,7 @@
 - **不动** ADR-001 / ADR-021（`applied_sesno` 只承诺数据、须有数据支撑）、ADR-025 §7、ADR-054、ADR-057（e3d-model 纯函数；
   本 ADR 没有改 vendor crate）、ADR-060 D2（共享网格只增不删）、ADR-060（模型水位）。
 - **被引用** ADR-103（2026-11-19）：节点缺数据、人确认后带出的整库入库走本文的首次导入写法与「CATA 按 DESI 依赖入库」，不新增写法。
+  已实施：`POST /api/v1/node/data-ingest` 经人工执行同一份扫描入队，写库走现有的整库初始化（见 ADR-103「实施记录」）。
 - 证据：`docs/plans/2026-09-06-rocksdb-batch-write-and-cata-dependency-plan.md` §1（写口清单）、§9（实施记录，含 D2 修正的现场）；
   `src/test/fork_surreal_compat.rs` 双引擎用例（`dual_array_delete_*` / `dual_insert_ignore_*` / `dual_multi_target_update_*` /
   `dual_delete_then_insert_ignore_block_*` / `dual_pe_rows_replace_in_place_and_keep_their_edges`）。

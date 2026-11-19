@@ -5482,13 +5482,23 @@ impl AiosDBManager {
         if let Some(selection) = &selection {
             for &dbnum in selection {
                 if !scope.admits("DESI", dbnum) {
-                    source.refuse(dbnum, IngestReason::OutOfScope, "");
+                    source.refuse(
+                        dbnum,
+                        IngestReason::OutOfScope,
+                        exclusion_of(&scope, "DESI", dbnum).detail,
+                    );
                     receipt.warnings.push(format!(
                         "dbnum={dbnum}: 不在当前 MDB 声明的执行范围内，已拒绝\
                          （ADR-020：勾选是范围内的子集选择，不是第二条范围门）"
                     ));
                 } else if !by_dbnum.contains_key(&dbnum) {
-                    source.refuse(dbnum, IngestReason::NoCandidateFile, "");
+                    // 扫描只收进范围的文件：被监听 / 调试限定划掉的库也落到这里，那不是「没有文件」。
+                    match self.exclusion(&scope, project, "DESI", dbnum) {
+                        Some(exclusion) => {
+                            source.refuse(dbnum, IngestReason::OutOfScope, exclusion.detail)
+                        }
+                        None => source.refuse(dbnum, IngestReason::NoCandidateFile, ""),
+                    }
                     receipt.warnings.push(format!(
                         "dbnum={dbnum}: 在执行范围内，但本次扫描没有找到它的候选文件，\
                          没有可入队的批次"

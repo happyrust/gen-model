@@ -402,8 +402,9 @@ function Get-StackConfig([string]$Path) {
     }
 
     $init = Get-Opt $raw 'init'
-    Assert-KnownKeys $init 'init' @('dbnums', 'auto_new')
+    Assert-KnownKeys $init 'init' @('dbnums', 'auto_new', 'on_node_generate')
     Assert-Type $init 'init' 'auto_new' 'bool'
+    Assert-Type $init 'init' 'on_node_generate' 'bool'
 
     $guard = Get-Opt $raw 'guard'
     Assert-KnownKeys $guard 'guard' @('min_commit_free_gb', 'abort_commit_free_gb', 'max_backend_gb', 'auto_down', 'wait_lock_file', 'wait_lock_timeout_sec', 'protect_ports', 'require_exe_under_root', 'min_disk_free_gb')
@@ -520,6 +521,8 @@ function Get-StackConfig([string]$Path) {
         Init = @{
             Dbnums = ConvertTo-IntArray (Get-Opt $init 'dbnums') '[init] dbnums'
             AutoNew = [bool](Get-Opt $init 'auto_new' $false)
+            # 不写 = 关，和后端自己的缺省一样；安装包的 stack.default.toml 明写开
+            OnNodeGenerate = [bool](Get-Opt $init 'on_node_generate' $false)
         }
         Guard = @{
             MinCommitFreeGb = [int](Get-Opt $guard 'min_commit_free_gb' 0)
@@ -1423,6 +1426,8 @@ function Get-BackendConfigKeys($Cfg) {
         # 后端代码自己的缺省是「启动时自动初始化没初始化过的库」。入口明确写成不自动，
         # 除非配置里 [init] auto_new = true。
         auto_initialize_new_dbnums = $Cfg.Init.AutoNew
+        # 节点生成时库里缺数据，人确认之后把整库排进入库队列（[init] on_node_generate）
+        node_generate_data_ingest = $Cfg.Init.OnNodeGenerate
     }
     if ($null -ne $Cfg.Backend.WatchDbnums) { $keys['watch_dbnums'] = $Cfg.Backend.WatchDbnums }
     foreach ($key in $Cfg.Backend.ConfigSet.Keys) { $keys[$key] = $Cfg.Backend.ConfigSet[$key] }
@@ -1509,6 +1514,8 @@ function Initialize-BackendFiles($Cfg) {
         $want = [string]$keys[$key]
         if ($keys[$key] -is [System.Array]) { $want = (@($keys[$key]) -join ' ') }
         $have = Get-TomlTopLevelText $configFile $key
+        # 早先生成的后端配置里没有这个键：后端按关算，stack.toml 也是关就对得上
+        if ($null -eq $have -and $key -eq 'node_generate_data_ingest' -and $want -ieq 'False') { continue }
         if ($null -eq $have) { $have = '（没有这个键）' }
         if ("$have" -ine "$want") { $drift += "$key：stack.toml 要的是「$want」，后端配置里是「$have」" }
     }
@@ -1530,6 +1537,9 @@ function Initialize-BackendFiles($Cfg) {
         if ($rvmDrift) {
             Say "    只想改「核对」产物目录这一项：先 stack down；在那份后端配置里把 [rvm_check] 一节的 work_dir 改成 $(Format-TomlPath $Cfg.Backend.RvmCheckDir)" 'Yellow'
             Say "    （没有这一节，就在文件末尾加两行：[rvm_check] 和 work_dir = $(Format-TomlPath $Cfg.Backend.RvmCheckDir)）；原来那个目录里已有的产物要留的话，把里面的子文件夹挪到新目录下；再 stack up。" 'Yellow'
+        }
+        if (@($drift | Where-Object { $_ -like 'node_generate_data_ingest：*' }).Count -gt 0) {
+            Say "    只想改「节点缺数据时先解析保存」这一项：先 stack down；在那份后端配置里把 node_generate_data_ingest 改成 $(([string]$Cfg.Init.OnNodeGenerate).ToLower())（没有这一行就加在第一个 [ ] 小节之前），再 stack up。" 'Yellow'
         }
     }
     # 这份配置只生成一次，新一版模板里新加的键到不了它。把缺的键名说出来（只说名字，不碰值），抄不抄由人定。
@@ -4126,6 +4136,17 @@ function Invoke-Smoke($Cfg, [int]$MaxLevel, [string]$NodeRef, [bool]$ForceNode =
             }
             $auto = Get-Prop $j 'auto_initialize_new_dbnums'
             Add-Result 0 '启动时不自动初始化新库' ($auto -eq $Cfg.Init.AutoNew) "后端此刻的开关 auto_initialize_new_dbnums=$auto（配置 [init] auto_new=$($Cfg.Init.AutoNew)）"
+            $nodeIngest = Get-Prop $j 'node_generate_ingest'
+            if ($null -eq $nodeIngest) {
+                Add-Skip 0 '「节点缺数据时先解析保存」的开关与配置一致' "后端的健康信息里没有 node_generate_ingest 这一块（这一版后端还没有这项功能）；配置 [init] on_node_generate=$($Cfg.Init.OnNodeGenerate)"
+            } else {
+                $nodeIngestOn = Get-Prop $nodeIngest 'enabled'
+                $nodeIngestOk = ($nodeIngestOn -eq $Cfg.Init.OnNodeGenerate)
+                $nodeIngestDetail = "后端此刻的开关 node_generate_ingest.enabled=$nodeIngestOn（配置 [init] on_node_generate=$($Cfg.Init.OnNodeGenerate)）"
+                if ((Get-Prop $nodeIngest 'applicable') -eq $false) { $nodeIngestDetail += '；这台后端不入库（数据直接读库文件），开关不起作用' }
+                if (-not $nodeIngestOk) { $nodeIngestDetail += "。后端配置 $($Cfg.Backend.ConfigFile) 里的 node_generate_data_ingest，或 [backend.env] 里的 AIOS_NODE_GENERATE_DATA_INGEST（它优先）与配置不一致：改成一致之后 stack down、stack up" }
+                Add-Result 0 '「节点缺数据时先解析保存」的开关与配置一致' $nodeIngestOk $nodeIngestDetail
+            }
             # 「核对」（RVM 比对）：产物目录是不是入口定的那个；E3D 启动脚本找不找得到。
             $rv = Invoke-StackHttp 'GET' ((Get-BackendUrl $Cfg) + '/api/v1/rvm-check/defaults') '' 15
             $rvj = ConvertFrom-JsonSafe $rv.Body
@@ -4493,6 +4514,7 @@ function Invoke-ShowConfig($Cfg) {
     $initText = '不点名初始化任何库（缺省）：不初始化、不生成模型'
     if ($Cfg.Init.Dbnums.Count -gt 0) { $initText = "起好之后初始化库 $($Cfg.Init.Dbnums -join '、')（解析数据并生成这些库的模型）" }
     Say "  初始化：$initText；后端启动时自动初始化新库 = $($Cfg.Init.AutoNew)"
+    Say "  节点生成时库里缺数据：问过人之后把整库排进入库队列 = $($Cfg.Init.OnNodeGenerate)（[init] on_node_generate）"
     if ($Cfg.RsServer.Enabled) {
         $gateText = '后端健康、库版本一致之后才起'
         if (-not $Cfg.RsServer.WaitStorageVersion) { $gateText = '后端健康之后就起（不等库版本）' }
