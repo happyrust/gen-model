@@ -254,6 +254,73 @@ fn unknown_fields_and_values_are_tolerated() {
     assert_eq!(encode(&JobArgs { force: Some(true), ..Default::default() }), r#"{"force":true}"#, "没用到的参数不写");
 }
 
+/// 房间那一节后加的字段（阶段进度、认定的三个数、现行规则、重新初始化的回执）：老快照里没有，往返之后也不多出来；
+/// 新字段写出去再读回来一样、空的格子不写出；回执还没收尾时算在忙，生成模型要挡住。
+#[test]
+fn room_reinit_fields_are_additive() {
+    // 老快照：读成缺省值，写回去不出现
+    let old: StatusSnapshot = decode(fixtures::STATUS).unwrap();
+    let b = old.backend.clone().unwrap();
+    assert_eq!((b.room_progress_done, b.room_progress_total, b.room_funnel, b.room_rule.clone(), b.room_reinit.clone()), (0, 0, None, None, None));
+    assert!(!b.room_busy());
+    let again: serde_json::Value = serde_json::from_str(&encode(&old)).unwrap();
+    for key in ["room_progress_done", "room_progress_total", "room_funnel", "room_rule", "room_reinit"] {
+        assert!(again["backend"].get(key).is_none(), "老快照往返之后多出了 {key}");
+    }
+
+    // 新快照：一趟正在重新生成面板
+    let mut s = old.clone();
+    let backend = s.backend.as_mut().unwrap();
+    backend.room_status = "ready".into();
+    backend.room_phase = "panel-generate".into();
+    backend.room_progress_done = 57;
+    backend.room_progress_total = 230;
+    backend.room_funnel = Some(RoomFunnel { candidates: 7339, keyword_hits: 215, compliant: 215 });
+    backend.room_rule = Some(RoomRule { room_noun: "FRMW".into(), panel_depth: 2, key_words: vec!["-RM".into()], name_rule_text: "房间号须为 1 位大写字母加 3 位数字，如 R972".into() });
+    backend.room_reinit = Some(RoomReinit {
+        state: "running".into(),
+        stage: "panel-generate".into(),
+        started_at: "2026-11-18T15:01:05.123+08:00".into(),
+        cleared: true,
+        clear: "房间关系 63,632 行".into(),
+        ..Default::default()
+    });
+    let text = encode(&s);
+    let back: StatusSnapshot = decode(&text).unwrap();
+    assert_eq!(back, s);
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let reinit = &json["backend"]["room_reinit"];
+    assert_eq!((&reinit["state"], &reinit["cleared"]), (&serde_json::json!("running"), &serde_json::json!(true)));
+    for key in ["finished_at", "duration_ms", "error", "generate", "recompute", "rooms", "panels", "libraries", "libraries_failed", "startup_action", "startup_duration_ms", "startup_error"] {
+        assert!(reinit.get(key).is_none(), "空的 {key} 不该写出");
+    }
+    // 状态写着 ready，但这一趟还没收尾：算在忙，勾了「忽略缺口」也要挡住
+    let b = back.backend.as_ref().unwrap();
+    assert!(b.room_busy());
+    assert!(b.room_init_block(true).unwrap().contains("正在初始化"));
+
+    // 回执各种结局下「忙」的判据
+    let mut r = RoomReinit { state: "succeeded".into(), ..Default::default() };
+    assert!(!r.in_progress());
+    r.state = "interrupted".into();
+    assert!(!r.in_progress(), "被中断、补齐还没开张：不算在忙");
+    r.startup_action = "recompute".into();
+    assert!(r.completing() && r.in_progress(), "后端重启后正在补齐");
+    r.startup_duration_ms = Some(812);
+    r.startup_error = "库 7997 没算成".into();
+    assert!(!r.in_progress(), "补齐没做成：不再算忙");
+
+    // 只带了几格的回执照样读得出来，多出来的格子忽略
+    let partial: BackendHealth = decode(
+        r#"{"status":"ok","degraded_sections":[],"mdb_closure_status":"ok","worker_alive":true,"worker_idle_secs":1,"requests_total":null,"queue_paused":false,"storage_caught_up":true,"room_status":"ready","room_reinit":{"state":"succeeded","rooms":215,"brand_new_field":1},"room_funnel":{"candidates":3}}"#,
+    )
+    .unwrap();
+    let r = partial.room_reinit.clone().unwrap();
+    assert_eq!((r.state.as_str(), r.rooms, r.panels, r.cleared), ("succeeded", Some(215), None, false));
+    assert_eq!(partial.room_funnel, Some(RoomFunnel { candidates: 3, keyword_hits: 0, compliant: 0 }));
+    assert!(!partial.room_busy());
+}
+
 #[test]
 fn upgrade_inventory_and_session() {
     let inv: UpgradeInventory = round_trip("upgrade-inventory.json");

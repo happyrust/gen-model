@@ -97,6 +97,15 @@ pub fn date_clock(t: SystemTime) -> String {
     format!("{m:02}-{d:02} {h:02}:{mi:02}:{s:02}")
 }
 
+/// 「2026-11-12T13:18:02+08:00」：ISO 8601 带本地时区，后端回执里的时刻就是这个样子。
+pub fn iso(t: SystemTime) -> String {
+    let (y, m, d, h, mi, s) = civil(t);
+    let off = local_offset_secs();
+    let sign = if off < 0 { '-' } else { '+' };
+    let off = off.unsigned_abs();
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}{sign}{:02}:{:02}", off / 3600, off % 3600 / 60)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,5 +118,16 @@ mod tests {
         assert_eq!(duration(Duration::from_secs(119)), "1 分 59 秒");
         assert_eq!(gb(11.98), "12.0 GB");
         assert_eq!(pct(0.4), "<1%");
+    }
+
+    #[test]
+    fn iso_reads_back_as_the_same_local_minute() {
+        let t = UNIX_EPOCH + Duration::from_secs(1_794_468_003);
+        let s = iso(t);
+        assert_eq!(s.len(), 25, "{s}");
+        assert_eq!(&s[10..11], "T");
+        assert!(matches!(&s[19..20], "+" | "-"), "{s}");
+        // 回执的时刻在卡片上写成「11-12 13:18」：和本地时刻是同一分钟
+        assert_eq!(crate::model::room_clock(&s), date_clock(t)[..11]);
     }
 }

@@ -321,7 +321,7 @@ async function runJob(kind, args, confirmReq) {
 async function confirmRebuildRooms() {
   const ok = await askConfirm({
     title: '重新初始化房间模型？',
-    body: '会删掉全部库的房间数据（含已经生成过模型的库），再重新读取房间数据、预热网格、逐库重算房间关系。进行期间不能生成模型，做完才能继续。',
+    body: '会删掉全部房间数据和房间缓存（含已经生成过模型的库），再从设计文件全部重新生成：重新读取每个库的房间数据、重新生成面板、预热网格、逐库重算房间关系。\n不再读缓存，比以前慢；进行期间不能生成模型，做完才能继续。清理之后如果失败或被中断，房间数据是缺的，要再执行一次（后端重启时也会自动补齐）。',
     okLabel: '重新初始化',
     danger: true
   });

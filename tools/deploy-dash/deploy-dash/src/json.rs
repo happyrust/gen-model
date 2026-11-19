@@ -275,6 +275,16 @@ pub struct RoomSnap {
     pub meshes_total: u32,
     pub dbnums_done: u32,
     pub dbnums_total: u32,
+    /// `panel-generate` 的进度：已重新生成 / 要重新生成的面板块数。
+    pub gen_done: u32,
+    pub gen_total: u32,
+    /// 房间认定的三个数与现行规则；老后端不报。
+    pub funnel: Option<crate::model::RoomFunnel>,
+    pub rule: Option<crate::model::RoomRule>,
+    /// 最近一次重新初始化的回执（`room_build.reinit`）；没做过、或老后端不报。
+    pub reinit: Option<crate::model::RoomReinit>,
+    /// 健康接口里有回执那一格（一次都没做过时它是 null）：是会写回执的后端。老后端没有这一格。
+    pub reinit_known: bool,
 }
 
 impl RoomSnap {
@@ -330,7 +340,29 @@ impl RoomSnap {
             meshes_total: num(progress.get("meshes_total")),
             dbnums_done: num(progress.get("dbnums_done")),
             dbnums_total: num(progress.get("dbnums_total")),
+            gen_done: num(progress.get("panels_done")),
+            gen_total: num(progress.get("panels_total")),
+            funnel: parse_room_funnel(resident.get("funnel")),
+            rule: parse_room_rule(resident.get("rule")),
+            reinit: parse_room_reinit(j.at(&["room_build", "reinit"])),
+            reinit_known: j.get("room_build").entries().iter().any(|(key, _)| key == "reinit"),
         }
+    }
+
+    /// 当前阶段的进度（已完成, 总数）；这一阶段不报数是 (0, 0)。单位见 `model::room_progress_text`。
+    pub fn progress(&self) -> (u32, u32) {
+        match self.phase.as_str() {
+            "source-snapshot" => (self.files_done, self.files_total),
+            "panel-generate" => (self.gen_done, self.gen_total),
+            "mesh-warm" => (self.meshes_done, self.meshes_total),
+            "edge-recompute" => (self.dbnums_done, self.dbnums_total),
+            _ => (0, 0),
+        }
+    }
+
+    /// 房间这边此刻在忙（同 `model::BackendHealth::room_busy`）：模型在装载、逐库重算在飞，或一趟重新初始化（含重启后的补齐）没收尾。
+    pub fn busy(&self) -> bool {
+        self.status == "loading" || self.edge || self.reinit.as_ref().is_some_and(|r| r.in_progress())
     }
 
     pub fn apply(&self, h: &mut crate::model::BackendHealth) {
@@ -343,12 +375,20 @@ impl RoomSnap {
         h.room_owed_dbnums = self.owed;
         h.room_problems = self.problems.clone();
         h.room_error = self.error.clone();
+        let (done, total) = self.progress();
+        h.room_progress_done = done;
+        h.room_progress_total = total;
+        h.room_funnel = self.funnel;
+        h.room_rule = self.rule.clone();
+        h.room_reinit = self.reinit.clone();
     }
 
-    /// 任务日志里的一行。阶段名用健康接口的原词，方便对上 `source-snapshot` → `mesh-warm` → `edge-recompute`。
+    /// 任务日志里的一行。阶段名用健康接口的原词，方便对上 `clear` → `source-snapshot` → `panel-generate` → `mesh-warm` →
+    /// `edge-recompute`（前两个老后端没有；`clear` 不报数，走最后那一支）。
     pub fn stage_line(&self) -> String {
         match self.phase.as_str() {
             "source-snapshot" => format!("房间模型：source-snapshot 文件 {}/{}，网格 {}/{}", self.files_done, self.files_total, self.meshes_done, self.meshes_total),
+            "panel-generate" => format!("房间模型：panel-generate 面板 {}/{}", self.gen_done, self.gen_total),
             "mesh-warm" => format!("房间模型：mesh-warm 网格 {}/{}", self.meshes_done, self.meshes_total),
             "edge-recompute" => format!("房间模型：edge-recompute {}/{}", self.dbnums_done, self.dbnums_total),
             other if !other.is_empty() => format!("房间模型：{other}"),
@@ -358,7 +398,24 @@ impl RoomSnap {
         }
     }
 
+    /// 任务日志的最后一句。这一眼带着做成了的回执，就用回执的摘要（`重新初始化完成：215 间房、230 块面板、重算 29 个库、
+    /// 用时 2 分 41 秒`）；读不到回执（老后端）还是原来那一句（[`RoomSnap::status_line`]）。
     pub fn summary_line(&self) -> String {
+        let Some(r) = self.reinit.as_ref().filter(|r| r.succeeded()) else {
+            return self.status_line();
+        };
+        let result = crate::model::room_reinit_result(r);
+        let head = if result.is_empty() { "重新初始化完成".to_string() } else { format!("重新初始化完成：{result}") };
+        match (self.status.as_str(), self.problems.first()) {
+            ("ready", _) => head,
+            ("degraded", Some(p)) => format!("{head}（房间模型有缺口：{p}）"),
+            ("degraded", None) => format!("{head}（房间模型有缺口）"),
+            (other, _) => format!("{head}（房间模型：{other}）"),
+        }
+    }
+
+    /// 不看回执的那一句：`房间模型已就绪：215 间房 · 230/230 块面板`。
+    pub fn status_line(&self) -> String {
         let word = match self.status.as_str() {
             "ready" => "已就绪",
             "degraded" => "有缺口",
@@ -368,8 +425,380 @@ impl RoomSnap {
     }
 
     pub fn init_block(&self, allow_degraded: bool) -> Option<&'static str> {
-        crate::model::room_init_block(&self.status, self.edge, allow_degraded)
+        crate::model::room_init_block(&self.status, self.busy(), allow_degraded)
     }
+}
+
+fn opt_u64(v: &Json) -> Option<u64> {
+    if v.is_null() { None } else { v.u64() }
+}
+
+/// 取前 `max` 个字，截掉了就补省略号：回执里的原因带着整串路径，卡片上放不下那么长。
+fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
+fn parse_room_funnel(f: &Json) -> Option<crate::model::RoomFunnel> {
+    if f.is_null() {
+        return None;
+    }
+    let n = |k: &str| f.get(k).u64().unwrap_or(0);
+    Some(crate::model::RoomFunnel { candidates: n("candidates"), keyword_hits: n("keyword_hits"), compliant: n("compliant") })
+}
+
+fn parse_room_rule(r: &Json) -> Option<crate::model::RoomRule> {
+    if r.is_null() {
+        return None;
+    }
+    Some(crate::model::RoomRule {
+        room_noun: r.get("room_noun").text(),
+        panel_depth: r.get("panel_depth").u64().unwrap_or(0) as u32,
+        key_words: r.get("key_words").arr().iter().map(|v| v.text()).filter(|s| !s.is_empty()).take(8).collect(),
+        name_rule_text: r.get("name_rule_text").text(),
+    })
+}
+
+/// 回执（`room_build.reinit`）→ 摘要。三段的文字在这里一次写好，桌面版、网页、任务日志用同一句。
+fn parse_room_reinit(r: &Json) -> Option<crate::model::RoomReinit> {
+    let state = r.get("state").text();
+    if state.is_empty() {
+        return None;
+    }
+    let (generate, recompute, startup) = (r.get("generate"), r.get("recompute"), r.get("startup"));
+    let startup_action = startup.get("action").text();
+    let count = |v: &Json| opt_u64(v).map(|n| n as u32);
+    Some(crate::model::RoomReinit {
+        stage: r.get("stage").text(),
+        started_at: r.get("started_at").text(),
+        finished_at: r.get("finished_at").text(),
+        duration_ms: opt_u64(r.get("duration_ms")),
+        error: clip(&r.get("error").text(), 600),
+        cleared: r.get("clear_committed").bool().unwrap_or(false) || r.get("cleared_before").bool().unwrap_or(false),
+        clear: reinit_clear_text(r.get("clear"), r.get("clear_committed").bool(), state == "running"),
+        generate: reinit_generate_text(generate),
+        recompute: reinit_recompute_text(recompute, &startup_action),
+        rooms: count(generate.get("rooms")),
+        panels: count(generate.get("panels")),
+        // 清单在开始逐库重算时才定，之前那一格是 0：不当成「重算 0 个库」
+        libraries: count(recompute.get("targets")).filter(|n| *n > 0),
+        libraries_failed: recompute.get("failed").u64().unwrap_or(0) as u32,
+        startup_duration_ms: opt_u64(startup.get("duration_ms")),
+        startup_error: clip(&startup.get("error").text(), 600),
+        startup_action,
+        state,
+    })
+}
+
+/// 清理那一段：三张表各删多少行、作废多少个库的对齐标记、删多少个缓存文件。
+///
+/// 行数那几格要到库内清理提交之后才记（盘上的缓存先删）。空着有三种情形，各说各的：
+/// - 提交了、没记下（`committed` 是 `Some(true)`）：被杀掉的一趟重启后读回来就是这样。早于 `clear_committed`
+///   这一格的回执（`None`）分不出提交了没有，也按这个说；
+/// - 没提交、这一趟还在做：库里的正在删；
+/// - 没提交、这一趟已经结束（清缓存卡住，或库内清理回滚）：库里的这一次没有删。
+fn reinit_clear_text(c: &Json, committed: Option<bool>, running: bool) -> String {
+    use crate::ui::format::thousands;
+    if c.is_null() {
+        return String::new();
+    }
+    let n = |k: &str| opt_u64(c.get(k));
+    let rows = (n("room_relate"), n("room_panel_relate"), n("room_panel_anchor"));
+    let cache = n("cache_files");
+    if rows == (None, None, None) && committed == Some(false) {
+        let db = if running { "库里的房间数据正在删" } else { "库里的房间数据这一次没有删" };
+        return match cache {
+            Some(v) => format!("盘上的缓存文件删了 {} 个，{db}", thousands(v)),
+            None => db.to_string(),
+        };
+    }
+    let mut parts: Vec<String> = Vec::new();
+    match rows {
+        (None, None, None) => parts.push("删掉的行数没记下".into()),
+        (relate, panel, anchor) => {
+            let cell = |v: Option<u64>| v.map(thousands).unwrap_or_else(|| "—".into());
+            parts.push(format!("房间关系 {} 行、面板关系 {} 行、面板锚点 {} 行", cell(relate), cell(panel), cell(anchor)));
+        }
+    }
+    if let Some(v) = n("alignment_rows") {
+        parts.push(format!("对齐标记 {} 个库", thousands(v)));
+    }
+    if let Some(v) = cache {
+        parts.push(format!("缓存文件 {} 个", thousands(v)));
+    }
+    parts.join("、")
+}
+
+/// 重新生成那一段：扫了多少个库（缺哪几个）、认定的三个数、面板重新生成 / 无几何 / 失败各多少。
+fn reinit_generate_text(g: &Json) -> String {
+    use crate::ui::format::thousands;
+    if g.is_null() {
+        return String::new();
+    }
+    let n = |k: &str| opt_u64(g.get(k));
+    let mut parts: Vec<String> = Vec::new();
+    if let (Some(scanned), Some(declared)) = (n("libraries_scanned"), n("libraries_declared")) {
+        let missing: Vec<String> = g.get("libraries_missing").arr().iter().map(|v| v.text()).filter(|s| !s.is_empty()).collect();
+        let mut text = format!("扫了 {scanned} / {declared} 个库");
+        if !missing.is_empty() {
+            let more = if missing.len() > 5 { format!(" 等 {} 个", missing.len()) } else { String::new() };
+            text.push_str(&format!("（缺 {}{more}）", missing.iter().take(5).cloned().collect::<Vec<_>>().join("、")));
+        }
+        parts.push(text);
+    }
+    let funnel = g.get("funnel");
+    if !funnel.is_null() {
+        let f = |k: &str| thousands(funnel.get(k).u64().unwrap_or(0));
+        parts.push(format!("候选 {} → 命中 {} → 合规 {}", f("candidates"), f("keyword_hits"), f("compliant")));
+    }
+    if let (Some(rooms), Some(panels)) = (n("rooms"), n("panels")) {
+        let mut detail: Vec<String> = Vec::new();
+        if let Some(v) = n("panels_regenerated") {
+            detail.push(format!("重新生成 {}", thousands(v)));
+        }
+        if let Some(v) = n("panels_from_cache").filter(|v| *v > 0) {
+            detail.push(format!("读缓存 {}", thousands(v)));
+        }
+        if let Some(v) = n("panels_without_geometry") {
+            detail.push(format!("无几何 {}", thousands(v)));
+        }
+        if let Some(v) = n("panels_failed") {
+            detail.push(format!("失败 {}", thousands(v)));
+        }
+        let mut text = format!("{} 间房、{} 块面板", thousands(rooms), thousands(panels));
+        if !detail.is_empty() {
+            text.push_str(&format!("（{}）", detail.join("、")));
+        }
+        parts.push(text);
+    }
+    if !g.at(&["anchors", "error"]).is_null() {
+        parts.push("面板锚点没回填上".into());
+    }
+    parts.join("；")
+}
+
+/// 重算那一段：多少个库、成功失败各多少、写入多少条关系，没算成的点名（最多三个）。清单还没定时是空串。
+fn reinit_recompute_text(c: &Json, startup_action: &str) -> String {
+    use crate::ui::format::thousands;
+    if c.is_null() {
+        return String::new();
+    }
+    if startup_action == "finish-only" {
+        return "逐库重算在中断前已经做完，这次只补了收尾".into();
+    }
+    let n = |k: &str| opt_u64(c.get(k));
+    let Some(targets) = n("targets").filter(|t| *t > 0) else {
+        return String::new();
+    };
+    let mut text = format!("{targets} 个库：成功 {}、失败 {}", n("succeeded").unwrap_or(0), n("failed").unwrap_or(0));
+    if let Some(v) = n("relations") {
+        text.push_str(&format!("，写入 {} 条关系", thousands(v)));
+    }
+    let failed: Vec<String> = c
+        .get("libraries")
+        .arr()
+        .iter()
+        .filter(|l| l.get("stamped").bool() == Some(false))
+        .take(3)
+        .map(|l| {
+            let detail = clip(&l.get("detail").text(), 80);
+            if detail.is_empty() { l.get("dbnum").text() } else { format!("{}（{detail}）", l.get("dbnum").text()) }
+        })
+        .collect();
+    if !failed.is_empty() {
+        text.push_str(&format!("；没算成：{}", failed.join("、")));
+    }
+    text
+}
+
+/// 「重新初始化房间模型」任务每看一眼健康接口之后的判定。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RoomWatch {
+    /// 还没完，接着等。
+    Wait,
+    /// 完了：做成没有，以及任务日志的最后一句（也就是任务结果）。
+    Done { ok: bool, line: String },
+}
+
+/// 任务盯着健康接口时带着走的几样，判定全在 [`RoomWatcher::step`] 里（不碰网络、不看钟，单测直接喂快照）。
+///
+/// 新后端在答 202 之前就把这一趟的回执开了张，所以「回执的开始时刻与触发之前不同」就是这一趟的回执，成败按它判，
+/// 认准之后只认它。同一个后端进程里回执不会自己消失：这一趟的回执读不到（见过又没了，或者会写回执的后端从头
+/// 就没报出它），就是后端中途重启过、或者被另一趟顶掉了，不当成做完（[`RoomWatcher::lost`]）。
+/// 健康接口里没有回执那一格的（老后端）按原来的判据：状态落到就绪 / 有缺口，并且看到过它忙、或模型换了代号。
+#[derive(Clone, Debug, Default)]
+pub struct RoomWatcher {
+    /// 触发之前房间模型的代号。
+    before_gen: String,
+    /// 触发之前回执的开始时刻；那时没有回执是空串。
+    before_receipt: String,
+    /// 触发之前健康接口里就有回执那一格：是会写回执的后端，这一趟的成败只认它自己的回执。
+    expects_receipt: bool,
+    /// 这一趟回执的开始时刻；还没见到是空串。
+    mine: String,
+    /// 这一趟的回执最后一次读到的样子。
+    mine_last: Option<crate::model::RoomReinit>,
+    seen_busy: bool,
+    polls: u32,
+    /// 连续几眼看到「被中断、清过、补齐没开张、模型也不在装载」。
+    stalled: u32,
+    /// 模型落定之后，连续几眼读不到这一趟的回执。
+    lost_looks: u32,
+}
+
+impl RoomWatcher {
+    /// `before` 是触发之前那一眼。
+    pub fn new(before: &RoomSnap) -> Self {
+        Self {
+            before_gen: before.generation.clone(),
+            before_receipt: before.reinit.as_ref().map(|r| r.started_at.clone()).unwrap_or_default(),
+            expects_receipt: before.reinit_known || before.reinit.is_some(),
+            ..Default::default()
+        }
+    }
+
+    pub fn step(&mut self, room: &RoomSnap) -> RoomWatch {
+        self.polls += 1;
+        let busy = room.status == "loading" || room.edge;
+        if busy {
+            self.seen_busy = true;
+        }
+        let now = room.reinit.as_ref().filter(|r| !r.started_at.is_empty());
+        if self.mine.is_empty() {
+            if let Some(r) = now.filter(|r| r.started_at != self.before_receipt) {
+                self.mine = r.started_at.clone();
+            }
+        }
+        if let Some(r) = now.filter(|r| r.started_at == self.mine) {
+            self.mine_last = Some(r.clone());
+            self.lost_looks = 0;
+            return self.by_receipt(room, r, busy);
+        }
+        if self.mine.is_empty() && !self.expects_receipt {
+            return self.by_status(room);
+        }
+        // 这一趟已经做完之后才读不到的不算丢：结局不会再变，照最后读到的那一份算
+        if let Some(last) = self.mine_last.clone().filter(|r| r.succeeded()) {
+            let mut kept = room.clone();
+            kept.reinit = Some(last.clone());
+            return self.by_receipt(&kept, &last, busy);
+        }
+        self.lost(room, now.map(|r| r.started_at.as_str()))
+    }
+
+    /// 没有回执可看（老后端）时的判据。
+    fn by_status(&self, room: &RoomSnap) -> RoomWatch {
+        if room.status == "blocked" || room.status == "unsupported" {
+            let why = if room.error.is_empty() { room.stage_line() } else { room.error.clone() };
+            return RoomWatch::Done { ok: false, line: why };
+        }
+        let settled = matches!(room.status.as_str(), "ready" | "degraded") && !room.edge;
+        let moved = self.seen_busy || (!self.before_gen.is_empty() && room.generation != self.before_gen) || (self.before_gen.is_empty() && self.polls >= 6);
+        if settled && moved { RoomWatch::Done { ok: true, line: room.status_line() } } else { RoomWatch::Wait }
+    }
+
+    /// 这一趟的回执读不到时的结论。`other` 是这一眼读到的那份回执（不是这一趟的）的开始时刻，没有回执是 `None`。
+    ///
+    /// 等模型落定再下结论（后端刚起来的那一会儿健康接口还读不全；落库的回执是在装载模型之前读回来的），落定之后
+    /// 还要连着三眼都读不到：多等几秒不碍事，误报一次「被中断」却会让人以为这一趟没在做。
+    ///
+    /// 话按手里的证据说。报的是没见过的另一趟：结局说不准。最后一次读到这一趟时它已经清过库：不能说「没有动」。
+    /// 报回了触发之前那一趟的回执：进行中的回执和库内清理是同一笔提交的，库里还是上一趟的回执，就是清理没有提交。
+    /// 干脆没有回执：多半也是清理没提交，但后端启动时没读出回执也是这个样子，所以直接让再做一次。
+    fn lost(&mut self, room: &RoomSnap, other: Option<&str>) -> RoomWatch {
+        if room.status == "blocked" || room.status == "unsupported" {
+            let why = if room.error.is_empty() { room.stage_line() } else { room.error.clone() };
+            return RoomWatch::Done { ok: false, line: why };
+        }
+        if !matches!(room.status.as_str(), "ready" | "degraded") || room.edge {
+            self.lost_looks = 0;
+            return RoomWatch::Wait;
+        }
+        self.lost_looks += 1;
+        if self.lost_looks < 3 {
+            return RoomWatch::Wait;
+        }
+        let cleared = self.mine_last.as_ref().is_some_and(|r| r.cleared);
+        let line = match other {
+            Some(at) if at != self.before_receipt => LOST_REPLACED,
+            _ if cleared => LOST_AFTER_CLEAR,
+            Some(_) => LOST_BEFORE_CLEAR,
+            None => LOST_NO_RECEIPT,
+        };
+        RoomWatch::Done { ok: false, line: line.into() }
+    }
+
+    fn by_receipt(&mut self, room: &RoomSnap, r: &crate::model::RoomReinit, busy: bool) -> RoomWatch {
+        match r.state.as_str() {
+            "succeeded" | "completed_at_startup" => {
+                // 回执先收尾、「在飞」的旗稍后才放：等它放下再报完成，免得紧接着点生成被挡
+                if busy {
+                    RoomWatch::Wait
+                } else if r.libraries_failed > 0 {
+                    RoomWatch::Done { ok: false, line: reinit_failure_line(r) }
+                } else if matches!(room.status.as_str(), "blocked" | "unsupported") {
+                    let why = if room.error.is_empty() { room.status_line() } else { room.error.clone() };
+                    RoomWatch::Done { ok: false, line: format!("重新初始化做完了，但房间模型现在不可用：{why}") }
+                } else {
+                    RoomWatch::Done { ok: true, line: room.summary_line() }
+                }
+            }
+            "failed" | "interrupted" => {
+                // 后端中途重启了：模型装载、启动补齐都算还在做，补齐完回执会改记「启动时补齐」
+                if r.completing() || (r.state == "interrupted" && room.status == "loading") {
+                    self.stalled = 0;
+                    return RoomWatch::Wait;
+                }
+                // 模型刚装好、补齐还没开张的那一下：多看几眼再下结论
+                if r.state == "interrupted" && r.cleared && r.startup_action.is_empty() {
+                    self.stalled += 1;
+                    if self.stalled < 4 {
+                        return RoomWatch::Wait;
+                    }
+                }
+                RoomWatch::Done { ok: false, line: reinit_failure_line(r) }
+            }
+            // `running`，或以后新加的状态：接着等，等待上限由调用方管
+            _ => RoomWatch::Wait,
+        }
+    }
+}
+
+// 这一趟的回执读不到时的四句话（`RoomWatcher::lost`）。说法同运维脚本的 `stack rooms-rebuild`，命令名换成了按钮名。
+const LOST_BEFORE_CLEAR: &str = "重新初始化被中断：后端中途重启了，这一趟停在清掉旧数据之前（重启之后后端报的还是之前那一趟的回执），库里原有的房间数据没有动。要重做就再执行一次「重新初始化房间模型」。";
+const LOST_NO_RECEIPT: &str = "重新初始化被中断：后端中途重启了，重启之后查不到这一趟的回执。回执是和清理旧数据一起写进库的，查不到通常说明清理没有提交、库里原有的房间数据没有动；后端启动时没读出回执也会这样，所以请再执行一次「重新初始化房间模型」把它做完。";
+const LOST_AFTER_CLEAR: &str = "重新初始化被中断：后端中途重启了。这一趟已经清掉了旧的房间数据、还没有重新生成完，重启之后后端却报不出它的回执，补没补齐没法确认。请再执行一次「重新初始化房间模型」把它做完。";
+const LOST_REPLACED: &str = "重新初始化的结局没法确认：后端现在报的是另一趟重新初始化的回执，这一趟的读不到了（后端中途重启过，或者别处又触发了一次）。现在的结果看房间卡片，要重做就再执行一次「重新初始化房间模型」。";
+
+/// 没做成的那一句：原因、没算成的库、接下来该怎么办。模拟数据照抄了这一句，它的单测拿这里对。
+pub(crate) fn reinit_failure_line(r: &crate::model::RoomReinit) -> String {
+    let mut line = match (r.state.as_str(), r.error.is_empty()) {
+        ("interrupted", true) => "重新初始化被中断".to_string(),
+        ("interrupted", false) => format!("重新初始化被中断：{}", r.error),
+        ("failed", false) => format!("重新初始化失败：{}", r.error),
+        ("failed", true) => "重新初始化失败".to_string(),
+        _ => format!("重新初始化没有做全：{} 个库的房间关系没算成", r.libraries_failed),
+    };
+    if r.libraries_failed > 0 && !r.recompute.is_empty() {
+        push_sentence(&mut line, &format!("重算：{}", r.recompute));
+    }
+    push_sentence(&mut line, &crate::model::room_reinit_hint(r));
+    line
+}
+
+/// 接一句话：前一句末尾已经有句号就不再补。
+fn push_sentence(line: &mut String, next: &str) {
+    if next.is_empty() {
+        return;
+    }
+    if !line.is_empty() && !line.ends_with('。') {
+        line.push('。');
+    }
+    line.push_str(next);
 }
 
 /// `409 { code, message }` 给人看的那一句。
@@ -462,5 +891,475 @@ mod tests {
         let capped = format!(r#"{{"room_build":{{"resident":{{"status":"degraded","problems":[{many}]}}}}}}"#);
         assert_eq!(RoomSnap::from_health(&Json::parse(&capped).unwrap()).problems.len(), 16);
         assert!(RoomSnap::from_health(&Json::parse(r#"{"status":"ok"}"#).unwrap()).status.is_empty());
+    }
+
+    // ── 重新初始化的回执（room_build.reinit）与认定的三个数、规则：样例照隔离环境里实际读到的形状 ──
+
+    const FUNNEL_RULE: &str = r#""funnel":{"candidates":7339,"keyword_hits":215,"compliant":215},"rule":{"room_noun":"FRMW","panel_depth":2,"key_words":["-RM"],"name_rule":"^[A-Z]\\d{3}$","name_rule_text":"房间号须为 1 位大写字母加 3 位数字，如 R972"}"#;
+    const READY: &str = r#""status":"ready","phase":"ready","generation":"g2","rooms":215,"registered_panels":230,"panels_ready":230,"progress":{"phase":"mesh-warm","files_done":29,"files_total":29,"meshes_done":230,"meshes_total":230,"meshes_failed":0,"panels_done":230,"panels_total":230,"dbnums_done":29,"dbnums_total":29,"edge_recompute_in_flight":false}"#;
+    const CLEAR: &str = r#"{"room_relate":63632,"room_panel_relate":230,"room_panel_anchor":230,"alignment_rows":29,"cache_files":489}"#;
+    const GENERATE: &str = r#"{"libraries_declared":29,"libraries_scanned":29,"libraries_missing":[],"rooms":215,"anchors":{"rooms":215,"panels":230,"error":null},"generation":"g2","duration_ms":3620,"funnel":{"candidates":7339,"keyword_hits":215,"compliant":215},"policy":"regenerate","groups_from_cache":0,"groups_rescanned":29,"panels":230,"panels_from_cache":0,"panels_regenerated":230,"panels_without_geometry":0,"panels_failed":0,"failed_panels":[]}"#;
+    const STARTED: &str = "2026-11-18T15:01:05.123+08:00";
+    const FINISHED: &str = "2026-11-18T15:03:46.500+08:00";
+
+    /// `resident` 是 resident 对象里面的内容，`reinit` 是一整个 JSON 值。
+    fn health(resident: &str, reinit: &str) -> RoomSnap {
+        let raw = format!("{{\"room_build\":{{\"resident\":{{{resident}}},\"reinit\":{reinit}}}}}");
+        RoomSnap::from_health(&Json::parse(&raw).unwrap_or_else(|e| panic!("样例不是合法的 JSON（{e}）：{raw}")))
+    }
+
+    #[test]
+    fn parses_a_running_reinit_with_funnel_rule_and_panel_progress() {
+        let resident = format!(
+            r#""status":"loading","phase":"loading","generation":"g1","rooms":0,"registered_panels":230,"panels_ready":0,"progress":{{"phase":"panel-generate","files_done":29,"files_total":29,"meshes_done":0,"meshes_total":0,"panels_done":57,"panels_total":230,"dbnums_done":0,"dbnums_total":0,"edge_recompute_in_flight":false}},{FUNNEL_RULE}"#
+        );
+        // 清单在开始逐库重算时才定：这时回执里已经有 recompute 这一段，但 targets 还是 0
+        let reinit = format!(
+            r#"{{"state":"running","stage":"panel-generate","trigger":"api","started_at":"{STARTED}","finished_at":null,"duration_ms":null,"error":null,"persisted":true,"clear_committed":true,"cleared_before":false,"clear":{CLEAR},"startup":null,"generate":null,"recompute":{{"sources":{{"registered":29}},"targets":0,"succeeded":0,"failed":0,"relations":0,"libraries":[],"record_written":false,"duration_ms":null}}}}"#
+        );
+        let room = health(&resident, &reinit);
+        assert_eq!((room.status.as_str(), room.phase.as_str()), ("loading", "panel-generate"));
+        assert_eq!(room.progress(), (57, 230));
+        assert_eq!(room.stage_line(), "房间模型：panel-generate 面板 57/230");
+        assert!(room.busy());
+        assert_eq!(room.funnel, Some(crate::model::RoomFunnel { candidates: 7339, keyword_hits: 215, compliant: 215 }));
+        let rule = room.rule.clone().unwrap();
+        assert_eq!((rule.room_noun.as_str(), rule.panel_depth, rule.key_words.clone()), ("FRMW", 2, vec!["-RM".to_string()]));
+        assert!(rule.name_rule_text.contains("R972"));
+        let r = room.reinit.clone().unwrap();
+        assert_eq!((r.state.as_str(), r.stage.as_str(), r.started_at.as_str()), ("running", "panel-generate", STARTED));
+        assert!(r.cleared && r.in_progress() && !r.succeeded());
+        assert_eq!(r.clear, "房间关系 63,632 行、面板关系 230 行、面板锚点 230 行、对齐标记 29 个库、缓存文件 489 个");
+        assert_eq!((r.generate.as_str(), r.recompute.as_str()), ("", ""));
+        assert_eq!((r.rooms, r.panels, r.libraries, r.duration_ms), (None, None, None, None));
+        assert!(r.finished_at.is_empty() && r.error.is_empty() && r.startup_action.is_empty());
+
+        let mut h = crate::model::BackendHealth::default();
+        room.apply(&mut h);
+        assert_eq!((h.room_progress_done, h.room_progress_total), (57, 230));
+        assert!(h.room_funnel.is_some() && h.room_rule.is_some() && h.room_reinit.is_some());
+        assert!(h.room_busy());
+
+        // clear 这一步不报数：阶段行只有阶段名，进度是 0 / 0
+        let clearing = health(r#""status":"loading","phase":"loading","progress":{"phase":"clear"}"#, &format!(r#"{{"state":"running","stage":"clear","started_at":"{STARTED}","clear":null,"generate":null,"recompute":null}}"#));
+        assert_eq!(clearing.stage_line(), "房间模型：clear");
+        assert_eq!(clearing.progress(), (0, 0));
+        let r = clearing.reinit.unwrap();
+        assert!(!r.cleared);
+        assert_eq!((r.clear.as_str(), r.generate.as_str(), r.recompute.as_str()), ("", "", ""));
+
+        // 盘上的缓存先删完，库内清理那笔事务还没提交：行数还没有，说「正在删」，不说「没记下」
+        let deleting = health(
+            r#""status":"loading","phase":"loading","progress":{"phase":"clear"}"#,
+            &format!(
+                r#"{{"state":"running","stage":"clear","started_at":"{STARTED}","clear_committed":false,"cleared_before":false,"clear":{{"room_relate":null,"room_panel_relate":null,"room_panel_anchor":null,"alignment_rows":null,"cache_files":489}},"generate":null,"recompute":null}}"#
+            ),
+        );
+        let r = deleting.reinit.unwrap();
+        assert!(!r.cleared && r.in_progress());
+        assert_eq!(r.clear, "盘上的缓存文件删了 489 个，库里的房间数据正在删");
+    }
+
+    #[test]
+    fn parses_finished_receipts_into_one_line_per_section() {
+        let done = format!(
+            r#"{{"state":"succeeded","stage":"done","started_at":"{STARTED}","finished_at":"{FINISHED}","duration_ms":161377,"error":null,"clear_committed":true,"cleared_before":false,"clear":{CLEAR},"startup":null,"generate":{GENERATE},"recompute":{{"targets":29,"succeeded":29,"failed":0,"relations":72265,"libraries":[{{"dbnum":1112,"stamped":true,"detail":"","relations":100}}],"record_written":true,"duration_ms":157000}}}}"#
+        );
+        let room = health(&format!("{READY},{FUNNEL_RULE}"), &done);
+        let r = room.reinit.clone().unwrap();
+        assert_eq!(r.generate, "扫了 29 / 29 个库；候选 7,339 → 命中 215 → 合规 215；215 间房、230 块面板（重新生成 230、无几何 0、失败 0）");
+        assert_eq!(r.recompute, "29 个库：成功 29、失败 0，写入 72,265 条关系");
+        assert_eq!((r.rooms, r.panels, r.libraries, r.libraries_failed, r.duration_ms), (Some(215), Some(230), Some(29), 0, Some(161_377)));
+        assert!(r.succeeded() && !r.in_progress());
+        assert!(!room.busy());
+        assert_eq!(room.summary_line(), "重新初始化完成：215 间房、230 块面板、重算 29 个库、用时 2 分 41 秒");
+        assert_eq!(room.status_line(), "房间模型已就绪：215 间房 · 230/230 块面板");
+
+        // 有库没算成：点名，带上那个库自己的说法
+        let failed = format!(
+            r#"{{"state":"failed","stage":"edge-recompute","started_at":"{STARTED}","finished_at":"{FINISHED}","duration_ms":170000,"error":"1 个库的房间关系没算成：9999（原因见逐库结果）","clear_committed":true,"cleared_before":false,"clear":{CLEAR},"startup":null,"generate":{GENERATE},"recompute":{{"targets":30,"succeeded":29,"failed":1,"relations":72265,"libraries":[{{"dbnum":1112,"stamped":true,"detail":""}},{{"dbnum":9999,"stamped":false,"detail":"库上有模型行，但折不出根清单，本轮不盖章"}}],"record_written":false,"duration_ms":160000}}}}"#
+        );
+        let r = health(READY, &failed).reinit.unwrap();
+        assert_eq!(r.recompute, "30 个库：成功 29、失败 1，写入 72,265 条关系；没算成：9999（库上有模型行，但折不出根清单，本轮不盖章）");
+        assert_eq!((r.libraries, r.libraries_failed), (Some(30), 1));
+        assert!(r.error.starts_with("1 个库的房间关系没算成") && !r.in_progress() && !r.succeeded());
+
+        // 没扫全、有读缓存的面板、锚点没回填上：都写在「重新生成」那一句里
+        let partial = r#"{"state":"failed","stage":"mesh-warm","started_at":"t","clear_committed":true,"clear":{"room_relate":1,"room_panel_relate":2,"room_panel_anchor":3},"generate":{"libraries_declared":8,"libraries_scanned":6,"libraries_missing":[7001,7002],"rooms":4,"panels":1234,"panels_from_cache":34,"panels_regenerated":1200,"panels_without_geometry":2,"panels_failed":1,"anchors":{"rooms":4,"panels":0,"error":"写库失败"}},"recompute":null}"#;
+        let r = health(READY, partial).reinit.unwrap();
+        assert_eq!(r.clear, "房间关系 1 行、面板关系 2 行、面板锚点 3 行");
+        assert_eq!(r.generate, "扫了 6 / 8 个库（缺 7001、7002）；4 间房、1,234 块面板（重新生成 1,200、读缓存 34、无几何 2、失败 1）；面板锚点没回填上");
+
+        // 清理没做成就停了（清缓存卡在某一项上，或库内清理回滚）：库里的没有删，不说「行数没记下」
+        let stuck = r#"{"state":"failed","stage":"clear","started_at":"t","error":"清理盘上的房间输入缓存失败：删不掉 a.json","clear_committed":false,"cleared_before":false,"clear":{"room_relate":null,"room_panel_relate":null,"room_panel_anchor":null,"alignment_rows":null,"cache_files":3},"generate":null,"recompute":null}"#;
+        let r = health(READY, stuck).reinit.unwrap();
+        assert!(!r.cleared && !r.in_progress());
+        assert_eq!(r.clear, "盘上的缓存文件删了 3 个，库里的房间数据这一次没有删");
+
+        // 原因太长：截到 600 个字，补省略号
+        let long = format!(r#"{{"state":"failed","stage":"source-snapshot","started_at":"t","error":"{}"}}"#, "长".repeat(700));
+        let r = health(READY, &long).reinit.unwrap();
+        assert_eq!(r.error.chars().count(), 601);
+        assert!(r.error.ends_with('…'));
+    }
+
+    #[test]
+    fn parses_interrupted_receipts_and_the_startup_completion() {
+        // 被杀掉的一趟重启后从库里读回：只知道清过，行数没记下
+        let lost = r#"{"room_relate":null,"room_panel_relate":null,"room_panel_anchor":null,"alignment_rows":null,"cache_files":489}"#;
+        let base = format!(r#""state":"interrupted","stage":"clear","started_at":"{STARTED}","finished_at":null,"duration_ms":null,"error":"进程在这一次做完之前没了（重启后从库里读回）","clear_committed":true,"cleared_before":false,"clear":{lost},"generate":null,"recompute":null"#);
+        let room = health(READY, &format!("{{{base},\"startup\":null}}"));
+        let r = room.reinit.clone().unwrap();
+        assert_eq!(r.clear, "删掉的行数没记下、缓存文件 489 个");
+        assert!(r.cleared && !r.completing() && !r.in_progress());
+        assert!(!room.busy());
+        // 早于 clear_committed 这一格的回执分不出提交了没有：照旧说「没记下」
+        let old = format!(r#"{{"state":"interrupted","stage":"clear","started_at":"{STARTED}","clear":{lost},"generate":null,"recompute":null}}"#);
+        assert_eq!(health(READY, &old).reinit.unwrap().clear, "删掉的行数没记下、缓存文件 489 个");
+
+        // 模型装好后补齐开张：状态还是「被中断」，但算在忙，生成要挡住
+        let room = health(READY, &format!(r#"{{{base},"startup":{{"at":"{FINISHED}","action":"recompute","duration_ms":null,"error":null}}}}"#));
+        let r = room.reinit.clone().unwrap();
+        assert_eq!((r.startup_action.as_str(), r.startup_duration_ms), ("recompute", None));
+        assert!(r.completing() && r.in_progress());
+        assert!(room.busy());
+        assert!(room.init_block(false).unwrap().contains("正在初始化"));
+
+        // 补齐没做成：不再算忙，留着原因
+        let room = health(READY, &format!(r#"{{{base},"startup":{{"at":"{FINISHED}","action":"recompute","duration_ms":812,"error":"库 7997 没算成"}}}}"#));
+        let r = room.reinit.clone().unwrap();
+        assert_eq!((r.startup_duration_ms, r.startup_error.as_str()), (Some(812), "库 7997 没算成"));
+        assert!(!r.completing() && !room.busy());
+
+        // 逐库重算在中断前已经做完：只补收尾，清单那一格是 0，不说成「重算 0 个库」
+        let finish_only = format!(
+            r#"{{"state":"completed_at_startup","stage":"done","started_at":"{STARTED}","finished_at":"{FINISHED}","duration_ms":null,"error":null,"clear_committed":true,"cleared_before":false,"clear":{lost},"startup":{{"at":"{FINISHED}","action":"finish-only","duration_ms":348,"error":null}},"generate":{GENERATE},"recompute":{{"targets":0,"succeeded":0,"libraries_with_models":2,"libraries_with_models_recomputed":0,"record_written":true,"duration_ms":null}}}}"#
+        );
+        let room = health(READY, &finish_only);
+        let r = room.reinit.clone().unwrap();
+        assert_eq!(r.recompute, "逐库重算在中断前已经做完，这次只补了收尾");
+        assert_eq!((r.libraries, r.duration_ms, r.startup_duration_ms), (None, None, Some(348)));
+        assert!(r.succeeded() && !room.busy());
+        assert!(room.summary_line().starts_with("重新初始化完成：215 间房、230 块面板"));
+        assert!(!room.summary_line().contains("重算 0 个库"));
+    }
+
+    #[test]
+    fn old_backends_and_missing_receipts_read_as_before() {
+        // 老后端：没有 reinit、funnel、rule，进度里也没有 panels_*
+        let old = r#"{"room_build":{"resident":{"status":"ready","phase":"ready","generation":"g1","rooms":3,"registered_panels":10,"panels_ready":10,"progress":{"phase":"mesh-warm","files_done":2,"files_total":2,"meshes_done":9,"meshes_total":9,"dbnums_done":5,"dbnums_total":5,"edge_recompute_in_flight":false}}}}"#;
+        let room = RoomSnap::from_health(&Json::parse(old).unwrap());
+        assert_eq!((room.funnel, room.rule.clone(), room.reinit.clone()), (None, None, None));
+        assert!(!room.reinit_known);
+        assert_eq!((room.gen_done, room.gen_total), (0, 0));
+        assert_eq!(room.progress(), (9, 9));
+        assert!(!room.busy());
+        assert_eq!(room.summary_line(), "房间模型已就绪：3 间房 · 10/10 块面板");
+        let mut h = crate::model::BackendHealth::default();
+        room.apply(&mut h);
+        assert!(h.room_funnel.is_none() && h.room_rule.is_none() && h.room_reinit.is_none());
+        assert_eq!((h.room_progress_done, h.room_progress_total), (9, 9));
+        assert!(!h.room_busy());
+
+        // 新后端但从没做过：reinit 是 null；空对象也当没有
+        assert_eq!(health(READY, "null").reinit, None);
+        assert_eq!(health(READY, "{}").reinit, None);
+        // 那一格在就是会写回执的后端，哪怕一次都没做过
+        assert!(health(READY, "null").reinit_known && health(READY, "{}").reinit_known);
+        // 有缺口时做成了：摘要后面带上缺口
+        let degraded = r#""status":"degraded","phase":"ready","rooms":3,"registered_panels":10,"panels_ready":9,"problems":["1 块面板没有网格"]"#;
+        let ok = format!(r#"{{"state":"succeeded","stage":"done","started_at":"{STARTED}","finished_at":"{FINISHED}","duration_ms":900,"generate":{{"rooms":3,"panels":10}},"recompute":{{"targets":2,"succeeded":2,"failed":0}}}}"#);
+        let line = health(degraded, &ok).summary_line();
+        assert!(line.starts_with("重新初始化完成：3 间房、10 块面板、重算 2 个库"), "{line}");
+        assert!(line.ends_with("（房间模型有缺口：1 块面板没有网格）"), "{line}");
+    }
+
+    // ── 任务成败的判定（RoomWatcher） ──
+
+    fn receipt(state: &str, started: &str) -> crate::model::RoomReinit {
+        crate::model::RoomReinit { state: state.into(), started_at: started.into(), cleared: true, ..Default::default() }
+    }
+
+    fn snap(status: &str, generation: &str, edge: bool, reinit: Option<crate::model::RoomReinit>) -> RoomSnap {
+        RoomSnap { status: status.into(), generation: generation.into(), edge, rooms: 215, panels_ready: 230, panels_total: 230, reinit, ..Default::default() }
+    }
+
+    fn done(w: RoomWatch) -> (bool, String) {
+        match w {
+            RoomWatch::Done { ok, line } => (ok, line),
+            RoomWatch::Wait => panic!("还在等，没有下结论"),
+        }
+    }
+
+    #[test]
+    fn watcher_follows_this_runs_receipt_to_success() {
+        // 触发之前：上一趟（A）做成过，模型就绪
+        let before = snap("ready", "g1", false, Some(receipt("succeeded", "A")));
+        let mut w = RoomWatcher::new(&before);
+        // 还是上一趟的回执、模型没动：不能拿上一趟的「成功」当这一趟的结果
+        assert_eq!(w.step(&before), RoomWatch::Wait);
+        assert_eq!(w.step(&snap("loading", "g1", false, Some(receipt("running", "B")))), RoomWatch::Wait);
+        assert_eq!(w.step(&snap("ready", "g2", true, Some(receipt("running", "B")))), RoomWatch::Wait);
+        let mut ok = receipt("succeeded", "B");
+        ok.rooms = Some(215);
+        ok.panels = Some(230);
+        ok.libraries = Some(29);
+        ok.duration_ms = Some(161_377);
+        // 回执已经收尾、「在飞」的旗还没放：再等一眼
+        assert_eq!(w.step(&snap("ready", "g2", true, Some(ok.clone()))), RoomWatch::Wait);
+        let (good, line) = done(w.step(&snap("ready", "g2", false, Some(ok.clone()))));
+        assert!(good);
+        assert_eq!(line, "重新初始化完成：215 间房、230 块面板、重算 29 个库、用时 2 分 41 秒");
+
+        // 做完了但模型不可用：算失败
+        let mut w = RoomWatcher::new(&before);
+        let mut blocked = snap("blocked", "g2", false, Some(ok));
+        blocked.error = "空间树写失败".into();
+        let (good, line) = done(w.step(&blocked));
+        assert!(!good);
+        assert!(line.contains("空间树写失败"), "{line}");
+    }
+
+    #[test]
+    fn watcher_reports_failures_with_the_reason() {
+        let before = snap("ready", "g1", false, None);
+        let mut w = RoomWatcher::new(&before);
+        let mut failed = receipt("failed", "B");
+        failed.stage = "source-snapshot".into();
+        failed.error = "重新生成房间模型失败：读文件侧房间分组失败".into();
+        let (good, line) = done(w.step(&snap("blocked", "g1", false, Some(failed))));
+        assert!(!good);
+        assert!(line.starts_with("重新初始化失败：重新生成房间模型失败：读文件侧房间分组失败。"), "{line}");
+        assert!(line.contains("再执行一次「重新初始化房间模型」"), "{line}");
+
+        // 有库没算成：结论里带上「重算」那一句，句号不重复
+        let mut w = RoomWatcher::new(&before);
+        let mut partly = receipt("failed", "B");
+        partly.stage = "edge-recompute".into();
+        partly.error = "1 个库的房间关系没算成：9999（原因见逐库结果）".into();
+        partly.libraries = Some(30);
+        partly.libraries_failed = 1;
+        partly.recompute = "30 个库：成功 29、失败 1；没算成：9999（折不出根清单）".into();
+        let (good, line) = done(w.step(&snap("degraded", "g2", false, Some(partly))));
+        assert!(!good);
+        assert!(line.contains("。重算：30 个库：成功 29、失败 1；没算成：9999（折不出根清单）。"), "{line}");
+        assert!(!line.contains("。。"), "{line}");
+    }
+
+    #[test]
+    fn watcher_waits_for_the_startup_completion_after_an_interruption() {
+        let before = snap("ready", "g1", false, Some(receipt("succeeded", "A")));
+        let mut cut = receipt("interrupted", "B");
+        cut.stage = "clear".into();
+        cut.error = "进程在这一次做完之前没了（重启后从库里读回）".into();
+        let mut completing = cut.clone();
+        completing.startup_action = "recompute".into();
+
+        // 后端重启：模型装载中 → 补齐中 → 补齐完
+        let mut w = RoomWatcher::new(&before);
+        assert_eq!(w.step(&snap("loading", "", false, Some(cut.clone()))), RoomWatch::Wait);
+        assert_eq!(w.step(&snap("ready", "g2", false, Some(cut.clone()))), RoomWatch::Wait);
+        assert_eq!(w.step(&snap("ready", "g2", true, Some(completing.clone()))), RoomWatch::Wait);
+        let mut ok = receipt("completed_at_startup", "B");
+        ok.rooms = Some(215);
+        ok.panels = Some(230);
+        ok.libraries = Some(29);
+        ok.startup_action = "recompute".into();
+        ok.startup_duration_ms = Some(158_000);
+        let (good, line) = done(w.step(&snap("ready", "g2", false, Some(ok))));
+        assert!(good);
+        assert!(line.starts_with("重新初始化完成：215 间房、230 块面板、重算 29 个库"), "{line}");
+
+        // 补齐一直没开张：多看几眼后报「被中断」
+        let mut w = RoomWatcher::new(&before);
+        let idle = snap("ready", "g2", false, Some(cut.clone()));
+        for _ in 0..3 {
+            assert_eq!(w.step(&idle), RoomWatch::Wait);
+        }
+        let (good, line) = done(w.step(&idle));
+        assert!(!good);
+        assert!(line.starts_with("重新初始化被中断：进程在这一次做完之前没了"), "{line}");
+        assert!(line.contains("后端启动时会自动补齐"), "{line}");
+
+        // 补齐没做成：马上报失败，带补齐的原因
+        let mut w = RoomWatcher::new(&before);
+        let mut broken = completing.clone();
+        broken.startup_duration_ms = Some(812);
+        broken.startup_error = "库 7997 没算成".into();
+        let (good, line) = done(w.step(&snap("ready", "g2", false, Some(broken))));
+        assert!(!good);
+        assert!(line.contains("后端重启后的补齐没做成：库 7997 没算成"), "{line}");
+
+        // 清理之前就停了：原有数据没动，不用等补齐
+        let mut w = RoomWatcher::new(&before);
+        let mut untouched = cut.clone();
+        untouched.cleared = false;
+        let (good, line) = done(w.step(&snap("ready", "g1", false, Some(untouched))));
+        assert!(!good);
+        assert!(line.contains("原有的房间数据没有动"), "{line}");
+    }
+
+    #[test]
+    fn watcher_keeps_the_old_criteria_without_a_receipt() {
+        let before = snap("ready", "g1", false, None);
+        let mut w = RoomWatcher::new(&before);
+        assert_eq!(w.step(&snap("ready", "g1", false, None)), RoomWatch::Wait);
+        assert_eq!(w.step(&snap("loading", "g1", false, None)), RoomWatch::Wait);
+        assert_eq!(w.step(&snap("ready", "g2", true, None)), RoomWatch::Wait);
+        assert_eq!(done(w.step(&snap("ready", "g2", false, None))), (true, "房间模型已就绪：215 间房 · 230/230 块面板".to_string()));
+
+        // 没看到它忙，但模型换了代号：也算做完
+        let mut w = RoomWatcher::new(&before);
+        assert!(done(w.step(&snap("degraded", "g2", false, None))).0);
+
+        // 触发前没有代号：看满 6 眼才认
+        let mut w = RoomWatcher::new(&snap("ready", "", false, None));
+        for _ in 0..5 {
+            assert_eq!(w.step(&snap("ready", "", false, None)), RoomWatch::Wait);
+        }
+        assert!(done(w.step(&snap("ready", "", false, None))).0);
+
+        // 未通过：报原因
+        let mut w = RoomWatcher::new(&before);
+        let mut blocked = snap("blocked", "g1", false, None);
+        blocked.error = "空间树写失败".into();
+        assert_eq!(done(w.step(&blocked)), (false, "空间树写失败".to_string()));
+    }
+
+    /// 会写回执的后端（健康接口里有回执那一格）一次都没做过时的那一眼。
+    fn never_ran(status: &str, generation: &str) -> RoomSnap {
+        RoomSnap { reinit_known: true, ..snap(status, generation, false, None) }
+    }
+
+    /// 还没清库的那一趟（`receipt` 缺省当成清过的）。
+    fn uncleared(state: &str, started: &str) -> crate::model::RoomReinit {
+        crate::model::RoomReinit { cleared: false, ..receipt(state, started) }
+    }
+
+    /// 连着喂同一眼，直到下结论；返回结论和喂了几眼。
+    fn settle(w: &mut RoomWatcher, room: &RoomSnap) -> (bool, String, u32) {
+        for looks in 1..=10 {
+            if let RoomWatch::Done { ok, line } = w.step(room) {
+                return (ok, line, looks);
+            }
+        }
+        panic!("喂了 10 眼还没有结论");
+    }
+
+    #[test]
+    fn watcher_does_not_take_a_lost_receipt_for_success() {
+        let before = snap("ready", "g1", false, Some(receipt("succeeded", "A")));
+        let back_to_a = snap("ready", "g1", false, Some(receipt("succeeded", "A")));
+
+        // 后端在清掉旧数据之前重启：这一趟见过，重启后报回的是上一趟的回执——清理没有提交，旧数据没动
+        let mut w = RoomWatcher::new(&before);
+        assert_eq!(w.step(&snap("loading", "g1", false, Some(uncleared("running", "B")))), RoomWatch::Wait);
+        assert_eq!(w.step(&snap("loading", "", false, Some(receipt("succeeded", "A")))), RoomWatch::Wait);
+        // 模型装好之后连着三眼都读不到才下结论
+        let (good, line, looks) = settle(&mut w, &back_to_a);
+        assert_eq!((good, looks), (false, 3));
+        assert_eq!(line, LOST_BEFORE_CLEAR);
+        assert!(line.contains("库里原有的房间数据没有动"), "{line}");
+
+        // 以前一次都没做过：重启后干脆没有回执。两种可能都说，下一步是再做一次
+        let mut w = RoomWatcher::new(&never_ran("ready", "g1"));
+        assert_eq!(w.step(&snap("loading", "g1", false, Some(uncleared("running", "B")))), RoomWatch::Wait);
+        let (good, line, looks) = settle(&mut w, &never_ran("ready", "g1"));
+        assert_eq!((good, looks), (false, 3));
+        assert_eq!(line, LOST_NO_RECEIPT);
+        assert!(line.contains("后端启动时没读出回执也会这样") && line.contains("把它做完"), "{line}");
+
+        // 最后一次读到这一趟时它已经清过库：不说「没有动」，不管重启后报的是什么
+        for after in [never_ran("ready", "g1"), back_to_a.clone()] {
+            let mut w = RoomWatcher::new(&before);
+            assert_eq!(w.step(&snap("loading", "", false, Some(receipt("running", "B")))), RoomWatch::Wait);
+            let (good, line, _) = settle(&mut w, &after);
+            assert!(!good);
+            assert_eq!(line, LOST_AFTER_CLEAR);
+            assert!(!line.contains("没有动"), "{line}");
+        }
+
+        // 报的是没见过的另一趟（别处又触发了一次）：等它落定，结局说不准，也不说「没有动」
+        let mut w = RoomWatcher::new(&before);
+        assert_eq!(w.step(&snap("loading", "g1", false, Some(uncleared("running", "B")))), RoomWatch::Wait);
+        assert_eq!(w.step(&snap("loading", "", false, Some(receipt("running", "C")))), RoomWatch::Wait);
+        let (good, line, looks) = settle(&mut w, &snap("ready", "g2", false, Some(receipt("succeeded", "C"))));
+        assert_eq!((good, looks), (false, 3));
+        assert_eq!(line, LOST_REPLACED);
+        assert!(!line.contains("没有动"), "{line}");
+
+        // 读不到的时候模型不可用：报模型的原因
+        let mut w = RoomWatcher::new(&before);
+        assert_eq!(w.step(&snap("loading", "g1", false, Some(uncleared("running", "B")))), RoomWatch::Wait);
+        let mut blocked = snap("blocked", "", false, Some(receipt("succeeded", "A")));
+        blocked.error = "空间树写失败".into();
+        assert_eq!(done(w.step(&blocked)), (false, "空间树写失败".to_string()));
+    }
+
+    #[test]
+    fn watcher_keeps_a_finished_run_when_another_one_takes_over() {
+        // 这一趟已经做完（「在飞」的旗还没放）才被另一趟顶掉：结局不会再变，照这一趟最后读到的回执报
+        let before = snap("ready", "g1", false, Some(receipt("succeeded", "A")));
+        let mut mine = receipt("succeeded", "B");
+        mine.rooms = Some(215);
+        mine.panels = Some(230);
+        mine.libraries = Some(29);
+        mine.duration_ms = Some(161_377);
+        let mut other = receipt("succeeded", "C");
+        other.rooms = Some(7);
+        let mut w = RoomWatcher::new(&before);
+        assert_eq!(w.step(&snap("ready", "g2", true, Some(mine))), RoomWatch::Wait);
+        assert_eq!(w.step(&snap("loading", "g2", false, Some(receipt("running", "C")))), RoomWatch::Wait);
+        let (good, line) = done(w.step(&snap("ready", "g3", false, Some(other))));
+        assert!(good);
+        assert_eq!(line, "重新初始化完成：215 间房、230 块面板、重算 29 个库、用时 2 分 41 秒");
+    }
+
+    #[test]
+    fn watcher_expects_a_receipt_from_a_backend_that_writes_them() {
+        let before = snap("ready", "g1", false, Some(receipt("succeeded", "A")));
+        let back_to_a = snap("ready", "g1", false, Some(receipt("succeeded", "A")));
+
+        // 后端刚答应完就重启了：这一趟的回执一眼都没见到，重启后报的还是上一趟的。只看状态会当成做完了
+        let mut w = RoomWatcher::new(&before);
+        assert_eq!(w.step(&snap("loading", "", false, Some(receipt("succeeded", "A")))), RoomWatch::Wait);
+        let (good, line, looks) = settle(&mut w, &back_to_a);
+        assert_eq!((good, looks), (false, 3));
+        assert_eq!(line, LOST_BEFORE_CLEAR);
+
+        // 重启的那一段健康接口没应答，再读到时模型已经装好、代号也没变：不干等到 45 分钟的上限
+        let mut w = RoomWatcher::new(&before);
+        let (good, line, looks) = settle(&mut w, &back_to_a);
+        assert_eq!((good, looks), (false, 3));
+        assert_eq!(line, LOST_BEFORE_CLEAR);
+
+        // 一次都没做过的后端：重启后没有回执
+        let mut w = RoomWatcher::new(&never_ran("ready", "g1"));
+        assert_eq!(w.step(&never_ran("loading", "")), RoomWatch::Wait);
+        let (good, line, _) = settle(&mut w, &never_ran("ready", "g1"));
+        assert!(!good);
+        assert_eq!(line, LOST_NO_RECEIPT);
+
+        // 头两眼还是上一趟的样子，这一趟的回执第三眼才出现：不误报，照常跟到做完
+        let mut w = RoomWatcher::new(&before);
+        assert_eq!(w.step(&back_to_a), RoomWatch::Wait);
+        assert_eq!(w.step(&back_to_a), RoomWatch::Wait);
+        assert_eq!(w.step(&snap("loading", "", false, Some(receipt("running", "B")))), RoomWatch::Wait);
+        let mut ok = receipt("succeeded", "B");
+        ok.rooms = Some(215);
+        assert!(done(w.step(&snap("ready", "g2", false, Some(ok)))).0);
+
+        // 读不到的那几眼中间模型又忙起来：重新数
+        let mut w = RoomWatcher::new(&before);
+        assert_eq!(w.step(&back_to_a), RoomWatch::Wait);
+        assert_eq!(w.step(&back_to_a), RoomWatch::Wait);
+        assert_eq!(w.step(&snap("loading", "", false, Some(receipt("succeeded", "A")))), RoomWatch::Wait);
+        assert_eq!(settle(&mut w, &back_to_a).2, 3);
+
+        // 老后端（没有回执那一格）不受影响：状态没动就一直等，不会报「被中断」
+        let mut w = RoomWatcher::new(&snap("ready", "g1", false, None));
+        for _ in 0..8 {
+            assert_eq!(w.step(&snap("ready", "g1", false, None)), RoomWatch::Wait);
+        }
     }
 }

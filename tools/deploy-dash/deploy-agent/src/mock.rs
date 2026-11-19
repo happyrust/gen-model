@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 use deploy_dash_proto as proto;
 use proto::{
     BackendHealth, DbnumRow, DoctorProblem, DoctorReport, FaultName, FixtureName, Guard, LockInfo, LogLevel, LogSourceName, NoticeKind,
-    ProjectForm, ProjectInfo, QueueState, ReasonCode, StateAgo, SvcName, SvcState, Urls,
+    ProjectForm, ProjectInfo, QueueState, ReasonCode, RoomFunnel, RoomReinit, RoomRule, StateAgo, SvcName, SvcState, Urls,
 };
 
 use crate::backend::{
@@ -185,6 +185,17 @@ struct Sim {
     room_owed: u32,
     room_problems: Vec<String>,
     room_error: String,
+    /// 当前阶段的进度（已完成 / 总数）；这一阶段不报数是 0 / 0。
+    room_done: u32,
+    room_total: u32,
+    room_funnel: Option<RoomFunnel>,
+    room_rule: Option<RoomRule>,
+    /// 最近一次「重新初始化房间模型」的回执；这个场景里还没做过是 `None`。
+    room_reinit: Option<RoomReinit>,
+    /// 这个场景里第几次触发重新初始化（1 起），结局按它轮（[`RoomOutcome::of_run`]）。
+    room_runs: u32,
+    /// 重新初始化每一步隔多久（[`mock_room_step`]）。
+    room_step: Duration,
     upgrade_fail: Option<String>,
     upgrade_busy_until: Option<Instant>,
     injected_up_fail_once: bool,
@@ -200,6 +211,123 @@ const DBNUMS: [(u32, bool, &str, u64); 5] = [
     (8012, false, "/SITE-CABLE", 2_097_152),
     (1112, true, "/SITE-STRUCTURE", 9_437_184),
 ];
+
+// ───────────────────────── 重新初始化房间模型的脚本 ─────────────────────────
+//
+// 数字和句子照真后端的回执经面板解析之后的样子写，和 deploy-dash `data\mock.rs` 里的那一份一字不差
+// （那边的单测拿真的解析和措辞对过；这边的单测把同样的句子写死）。改一边要连另一边一起改。
+
+/// 带房间数据的库数、在册房间数、面板块数、候选节点数。
+const ROOM_LIBS: u32 = 4;
+const ROOM_ROOMS: u32 = 12;
+const ROOM_PANELS: u32 = 40;
+const ROOM_CANDIDATES: u64 = 96;
+const ROOM_CLEAR: &str = "房间关系 1,284 行、面板关系 40 行、面板锚点 40 行、对齐标记 4 个库、缓存文件 9 个";
+/// 清理还在做时的清理摘要：盘上的缓存先删完，库内清理还没提交，行数要等提交之后才有。
+const ROOM_CLEAR_RUNNING: &str = "盘上的缓存文件删了 9 个，库里的房间数据正在删";
+/// 被中断的一趟重启后读回来的清理摘要：库里只记了「清过」。
+const ROOM_CLEAR_UNKNOWN: &str = "删掉的行数没记下";
+const ROOM_GENERATE: &str = "扫了 4 / 4 个库；候选 96 → 命中 12 → 合规 12；12 间房、40 块面板（重新生成 40、无几何 0、失败 0）";
+const ROOM_GENERATE_NONE: &str = "扫了 4 / 4 个库；候选 96 → 命中 0 → 合规 0；0 间房、0 块面板（重新生成 0、无几何 0、失败 0）";
+const ROOM_RECOMPUTE: &str = "4 个库：成功 4、失败 0，写入 1,284 条关系";
+const ROOM_FAILURE: &str = "重新生成房间模型失败：读取 7997 库的房间数据超时（模拟）";
+/// 没做完时该怎么办（同面板的 `model::room_reinit_hint`）。
+const ROOM_HINT_FAILED: &str = "房间数据已经清掉、没有补齐。处理好原因后再执行一次「重新初始化房间模型」；后端重启时也会自动补齐。";
+const ROOM_HINT_INTERRUPTED: &str = "房间数据已经清掉、没有补齐。后端启动时会自动补齐；没有补上就再执行一次「重新初始化房间模型」。";
+
+/// 重新初始化的四种结局，按这个场景里第几次触发轮着来：点四次，面板上的几种样子都能看到。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoomOutcome {
+    /// 做成：12 间房、40 块面板、重算 4 个库。
+    Succeeded,
+    /// 清理之后、读房间数据时失败：房间数据缺着，状态落到「未通过」。
+    Failed,
+    /// 做成了，但名称关键字一个都没命中：0 间房。
+    NoRooms,
+    /// 重新生成面板时后端被停掉又起来：回执是重启后从库里读回的样子，只记到清理那一笔。
+    Interrupted,
+}
+
+impl RoomOutcome {
+    fn of_run(run: u32) -> Self {
+        match run.saturating_sub(1) % 4 {
+            0 => Self::Succeeded,
+            1 => Self::Failed,
+            2 => Self::NoRooms,
+            _ => Self::Interrupted,
+        }
+    }
+}
+
+fn mock_room_rule() -> RoomRule {
+    RoomRule { room_noun: "FRMW".into(), panel_depth: 2, key_words: vec!["-RM".into()], name_rule_text: "房间号须为 1 位大写字母加 3 位数字，如 R972".into() }
+}
+
+/// 认定的三个数：命中关键字的、房间号合规的，都是在册的那几间。
+fn mock_room_funnel(rooms: u32) -> RoomFunnel {
+    RoomFunnel { candidates: ROOM_CANDIDATES, keyword_hits: rooms as u64, compliant: rooms as u64 }
+}
+
+/// 重新初始化一步隔多久：环境变量 `DEPLOY_DASH_MOCK_ROOM_STEP_MS`（50 – 60000 毫秒），缺省 400。截图、要看清每个阶段时调大。
+fn mock_room_step() -> Duration {
+    let ms = std::env::var("DEPLOY_DASH_MOCK_ROOM_STEP_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(400);
+    Duration::from_millis(ms.clamp(50, 60_000))
+}
+
+/// 任务日志里的一行（同真任务的 `json::RoomSnap::stage_line`）。
+fn mock_stage_line(phase: &str, done: u32, total: u32) -> String {
+    match phase {
+        "source-snapshot" => format!("房间模型：source-snapshot 文件 {done}/{total}，网格 0/0"),
+        "panel-generate" => format!("房间模型：panel-generate 面板 {done}/{total}"),
+        "mesh-warm" => format!("房间模型：mesh-warm 网格 {done}/{total}"),
+        "edge-recompute" => format!("房间模型：edge-recompute {done}/{total}"),
+        other => format!("房间模型：{other}"),
+    }
+}
+
+/// 回执里的用时（同面板的 `model::room_took`）。
+fn mock_took(ms: u64) -> String {
+    let s = ms / 1000;
+    if ms < 1000 {
+        "用时不到 1 秒".into()
+    } else if s >= 86_400 {
+        format!("用时 {} 天 {} 小时", s / 86_400, s % 86_400 / 3600)
+    } else if s >= 3600 {
+        format!("用时 {} 小时 {} 分", s / 3600, s % 3600 / 60)
+    } else if s >= 60 {
+        format!("用时 {} 分 {} 秒", s / 60, s % 60)
+    } else {
+        format!("用时 {s} 秒")
+    }
+}
+
+/// 任务的最后一句，也是任务结果（同真任务：做成是 `json::RoomSnap::summary_line`，没做成是 `json::reinit_failure_line`）。
+fn mock_result_line(r: &RoomReinit) -> String {
+    match r.state.as_str() {
+        "succeeded" => {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(n) = r.rooms {
+                parts.push(format!("{n} 间房"));
+            }
+            if let Some(n) = r.panels {
+                parts.push(format!("{n} 块面板"));
+            }
+            if let Some(n) = r.libraries {
+                parts.push(format!("重算 {n} 个库"));
+            }
+            if let Some(ms) = r.duration_ms {
+                parts.push(mock_took(ms));
+            }
+            format!("重新初始化完成：{}", parts.join("、"))
+        }
+        "failed" => format!("重新初始化失败：{}。{ROOM_HINT_FAILED}", r.error),
+        _ => format!("重新初始化被中断。{ROOM_HINT_INTERRUPTED}"),
+    }
+}
+
+fn now_iso() -> String {
+    timefmt::now_iso()
+}
 
 fn ix(svc: SvcName) -> usize {
     svc.index().unwrap_or(0)
@@ -242,6 +370,13 @@ impl Sim {
             room_owed: 0,
             room_problems: Vec::new(),
             room_error: String::new(),
+            room_done: 0,
+            room_total: 0,
+            room_funnel: Some(mock_room_funnel(ROOM_ROOMS)),
+            room_rule: Some(mock_room_rule()),
+            room_reinit: None,
+            room_runs: 0,
+            room_step: mock_room_step(),
             upgrade_fail: opts.upgrade_fail.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()),
             upgrade_busy_until: (opts.upgrade_busy_secs > 0).then(|| now + Duration::from_secs(opts.upgrade_busy_secs as u64)),
             injected_up_fail_once: false,
@@ -392,7 +527,7 @@ impl Sim {
             BackendCommand::Doctor => (JobKind::Doctor, Vec::new(), Payload::Doctor),
             BackendCommand::Configure(form) => (JobKind::Configure, Vec::new(), Payload::Configure(form)),
             BackendCommand::Init { dbnums, allow_degraded_rooms } => {
-                if let Some(msg) = proto::room_init_block(&self.room_status, self.room_edge, allow_degraded_rooms) {
+                if let Some(msg) = proto::room_init_block(&self.room_status, self.room_busy(), allow_degraded_rooms) {
                     self.send(BackendEvent::JobStarted { id, kind: JobKind::Init });
                     self.send(BackendEvent::JobFinished { id, kind: JobKind::Init, exit_code: 1, message: msg.into() });
                     return;
@@ -400,9 +535,7 @@ impl Sim {
                 (JobKind::Init, Vec::new(), Payload::Init(dbnums))
             }
             BackendCommand::RebuildRooms => {
-                self.room_status = "loading".into();
-                self.room_phase = "source-snapshot".into();
-                self.room_edge = false;
+                self.room_begin();
                 (JobKind::RebuildRooms, Vec::new(), Payload::Rebuild(0))
             }
             BackendCommand::PreviewUpdate(dbs) => (JobKind::Update, Vec::new(), Payload::Preview(dbs)),
@@ -414,12 +547,12 @@ impl Sim {
             Payload::Doctor => Some(now + Duration::from_millis(1600)),
             Payload::Configure(_) => Some(now + Duration::from_millis(700)),
             Payload::Init(_) | Payload::Update(_) | Payload::Preview(_) => Some(now + Duration::from_millis(600)),
-            Payload::Rebuild(_) => Some(now + Duration::from_millis(400)),
+            Payload::Rebuild(_) => Some(now + self.room_step),
         };
         let label = kind.label();
         self.send(BackendEvent::JobStarted { id, kind });
         if matches!(payload, Payload::Rebuild(_)) {
-            self.log(LogSourceName::Job, "房间模型：source-snapshot 文件 1/2，网格 0/4".into());
+            self.log(LogSourceName::Job, mock_stage_line("clear", 0, 0));
         }
         if kind.is_lifecycle() {
             let word = if kind.is_stopping() { "down" } else { "up" };
@@ -510,14 +643,15 @@ impl Sim {
                 self.send(BackendEvent::JobFinished { id: job.id, kind: job.kind, exit_code: 0, message: String::new() });
             }
             Payload::Rebuild(step) => {
-                if let Some(next) = self.rebuild_tick(step) {
+                if let Some(next) = self.rebuild_tick(step, now.saturating_duration_since(job.started)) {
                     job.payload = Payload::Rebuild(next);
-                    job.step_until = Some(now + Duration::from_millis(400));
+                    job.step_until = Some(now + self.room_step);
                     self.push_snapshot();
                     self.job = Some(job);
                 } else {
-                    let message = "房间模型已就绪：12 间房 · 40/40 块面板".into();
-                    self.send(BackendEvent::JobFinished { id: job.id, kind: job.kind, exit_code: 0, message });
+                    let (exit_code, message) = self.room_result();
+                    self.log(LogSourceName::Job, message.clone());
+                    self.send(BackendEvent::JobFinished { id: job.id, kind: job.kind, exit_code, message });
                     self.push_snapshot();
                 }
             }
@@ -525,44 +659,175 @@ impl Sim {
         }
     }
 
-    fn rebuild_tick(&mut self, step: u8) -> Option<u8> {
-        match step {
-            0 => {
-                self.room_status = "loading".into();
-                self.room_phase = "mesh-warm".into();
-                self.room_edge = false;
-                self.log(LogSourceName::Job, "房间模型：mesh-warm 网格 2/4".into());
-                Some(1)
+    /// 同 `BackendHealth::room_busy`：模型在装载、逐库重算在飞，或一趟重新初始化还没收尾。
+    fn room_busy(&self) -> bool {
+        self.room_status == "loading" || self.room_edge || self.room_reinit.as_ref().is_some_and(RoomReinit::in_progress)
+    }
+
+    /// 触发重新初始化：回执开张，进「清理旧数据」。清理提交之前，原来的房间数照旧显示（真后端也是这样）。
+    fn room_begin(&mut self) {
+        self.room_runs += 1;
+        self.room_status = "loading".into();
+        self.room_phase = "clear".into();
+        self.room_done = 0;
+        self.room_total = 0;
+        self.room_edge = false;
+        self.room_owed = 0;
+        self.room_problems.clear();
+        self.room_error.clear();
+        self.room_reinit = Some(RoomReinit { state: "running".into(), stage: "clear".into(), started_at: now_iso(), clear: ROOM_CLEAR_RUNNING.into(), ..Default::default() });
+    }
+
+    /// 重新初始化走一步（`step` 从 0 起，每步隔 `room_step`）。返回下一步的序号；这一趟收尾了（做成、失败、被中断）返回 `None`。
+    /// 阶段顺序同真后端：清理 → 读取房间数据 → 重新生成面板 → 预热网格 → 模型就绪、逐库重算在飞 → 完成。
+    fn rebuild_tick(&mut self, step: u8, elapsed: Duration) -> Option<u8> {
+        let outcome = RoomOutcome::of_run(self.room_runs);
+        match (step, outcome) {
+            (0, _) => {
+                // 清理提交：从这一步起库里的房间数据是空的，直到重新生成出来
+                self.room_rooms = 0;
+                self.room_panels_ready = 0;
+                self.room_panels_total = 0;
+                self.room_funnel = None;
+                if let Some(r) = self.room_reinit.as_mut() {
+                    r.cleared = true;
+                    r.clear = ROOM_CLEAR.into();
+                }
+                self.room_stage("source-snapshot", 2, ROOM_LIBS);
             }
-            1 => {
-                self.room_status = "loading".into();
-                self.room_phase = "edge-recompute".into();
+            (1, RoomOutcome::Failed) => {
+                self.room_finish(outcome, elapsed);
+                return None;
+            }
+            (1, _) => self.room_stage("source-snapshot", ROOM_LIBS, ROOM_LIBS),
+            (2, RoomOutcome::NoRooms) => {
+                self.room_funnel = Some(mock_room_funnel(0));
+                self.room_stage("panel-generate", 0, 0);
+            }
+            (2, _) => {
+                self.room_rooms = ROOM_ROOMS;
+                self.room_panels_total = ROOM_PANELS;
+                self.room_funnel = Some(mock_room_funnel(ROOM_ROOMS));
+                self.room_stage("panel-generate", 14, ROOM_PANELS);
+            }
+            (3, RoomOutcome::NoRooms | RoomOutcome::Interrupted) => {
+                self.room_finish(outcome, elapsed);
+                return None;
+            }
+            (3, _) => self.room_stage("panel-generate", ROOM_PANELS, ROOM_PANELS),
+            (4, _) => {
+                self.room_panels_ready = ROOM_PANELS / 2;
+                self.room_stage("mesh-warm", ROOM_PANELS / 2, ROOM_PANELS);
+            }
+            (5, _) => {
+                self.room_panels_ready = ROOM_PANELS;
+                self.room_stage("mesh-warm", ROOM_PANELS, ROOM_PANELS);
+            }
+            (6, _) => {
+                // 模型先就绪、逐库重算还在飞：状态写的是 ready，界面仍要按「初始化中」显示、挡住生成模型
+                self.room_status = "ready".into();
                 self.room_edge = true;
-                self.log(LogSourceName::Job, "房间模型：edge-recompute 1/4".into());
-                Some(2)
+                if let Some(r) = self.room_reinit.as_mut() {
+                    r.generate = ROOM_GENERATE.into();
+                    r.rooms = Some(ROOM_ROOMS);
+                    r.panels = Some(ROOM_PANELS);
+                }
+                self.room_stage("edge-recompute", 1, ROOM_LIBS);
             }
-            2 => {
-                self.log(LogSourceName::Job, "房间模型：edge-recompute 4/4".into());
-                Some(3)
-            }
+            (7, _) => self.room_stage("edge-recompute", ROOM_LIBS - 1, ROOM_LIBS),
             _ => {
-                self.reset_room();
-                self.log(LogSourceName::Job, "房间模型已就绪：12 间房 · 40/40 块面板".into());
-                None
+                self.room_finish(outcome, elapsed);
+                return None;
             }
+        }
+        Some(step + 1)
+    }
+
+    /// 进到（或推进）一个阶段：健康摘要里的阶段和进度、回执里的阶段、任务日志的一行。
+    fn room_stage(&mut self, phase: &str, done: u32, total: u32) {
+        self.room_phase = phase.into();
+        self.room_done = done;
+        self.room_total = total;
+        if let Some(r) = self.room_reinit.as_mut() {
+            r.stage = phase.into();
+        }
+        self.log(LogSourceName::Job, mock_stage_line(phase, done, total));
+    }
+
+    /// 这一趟收尾：回执记下结局，健康摘要落到收尾之后的样子。
+    fn room_finish(&mut self, outcome: RoomOutcome, elapsed: Duration) {
+        self.room_phase.clear();
+        self.room_done = 0;
+        self.room_total = 0;
+        self.room_edge = false;
+        let mut r = self.room_reinit.take().unwrap_or_default();
+        r.finished_at = now_iso();
+        r.duration_ms = Some(elapsed.as_millis() as u64);
+        match outcome {
+            RoomOutcome::Succeeded => {
+                self.room_status = "ready".into();
+                r.state = "succeeded".into();
+                r.stage = "done".into();
+                r.recompute = ROOM_RECOMPUTE.into();
+                r.libraries = Some(ROOM_LIBS);
+            }
+            RoomOutcome::NoRooms => {
+                self.room_status = "ready".into();
+                r.state = "succeeded".into();
+                r.stage = "done".into();
+                r.generate = ROOM_GENERATE_NONE.into();
+                r.rooms = Some(0);
+                r.panels = Some(0);
+            }
+            RoomOutcome::Failed => {
+                // 停在「读取房间数据」：清过了、没有重新生成出来
+                self.room_status = "blocked".into();
+                self.room_error = ROOM_FAILURE.into();
+                r.state = "failed".into();
+                r.error = ROOM_FAILURE.into();
+            }
+            RoomOutcome::Interrupted => {
+                // 后端中途被停掉又起来：模型装回来了；回执是从库里读回的，只记到清理那一笔，没有结束时刻和用时，
+                // 删掉的行数也没记下。「启动时补齐」这里不演，回执就停在被中断
+                self.room_status = "ready".into();
+                self.room_panels_ready = ROOM_PANELS;
+                r = RoomReinit {
+                    state: "interrupted".into(),
+                    stage: "clear".into(),
+                    started_at: std::mem::take(&mut r.started_at),
+                    cleared: true,
+                    clear: ROOM_CLEAR_UNKNOWN.into(),
+                    ..Default::default()
+                };
+            }
+        }
+        self.room_reinit = Some(r);
+    }
+
+    /// 任务的退出码和最后一句：按回执判，同真任务。
+    fn room_result(&self) -> (i32, String) {
+        match self.room_reinit.as_ref() {
+            Some(r) => (if r.state == "succeeded" { 0 } else { 1 }, mock_result_line(r)),
+            None => (1, "重新初始化被中断".into()),
         }
     }
 
     fn reset_room(&mut self) {
         self.room_status = "ready".into();
         self.room_phase.clear();
-        self.room_rooms = 12;
-        self.room_panels_ready = 40;
-        self.room_panels_total = 40;
+        self.room_rooms = ROOM_ROOMS;
+        self.room_panels_ready = ROOM_PANELS;
+        self.room_panels_total = ROOM_PANELS;
         self.room_edge = false;
         self.room_owed = 0;
         self.room_problems.clear();
         self.room_error.clear();
+        self.room_done = 0;
+        self.room_total = 0;
+        self.room_funnel = Some(mock_room_funnel(ROOM_ROOMS));
+        self.room_rule = Some(mock_room_rule());
+        self.room_reinit = None;
+        self.room_runs = 0;
     }
 
     fn apply_room(&self, h: &mut BackendHealth) {
@@ -575,6 +840,11 @@ impl Sim {
         h.room_owed_dbnums = self.room_owed;
         h.room_problems = self.room_problems.clone();
         h.room_error = self.room_error.clone();
+        h.room_progress_done = self.room_done;
+        h.room_progress_total = self.room_total;
+        h.room_funnel = self.room_funnel;
+        h.room_rule = self.room_rule.clone();
+        h.room_reinit = self.room_reinit.clone();
     }
 
     fn begin_step(&mut self, step: Step) -> f64 {
@@ -1129,5 +1399,236 @@ mod tests {
         assert_eq!(seed_len, 180);
         assert!(wait_for(&mut rx, 3, |e| matches!(e, BackendEvent::Snapshot(s) if s.service(SvcName::RsServer).is_some_and(|x| x.reason_code == ReasonCode::NotRunning))));
         m.shutdown();
+    }
+
+    // ───────── 重新初始化房间模型的脚本：句子写死在这里，和 deploy-dash `data\mock.rs` 的单测对的是同一份 ─────────
+
+    fn room_sim() -> (Sim, EventStream) {
+        let (sink, rx) = EventSink::channel();
+        let mut sim = Sim::new(MockOptions { start: FixtureName::RunningHealthy, ..Default::default() }, sink);
+        sim.apply_fixture(FixtureName::RunningHealthy);
+        (sim, rx)
+    }
+
+    fn room_health(sim: &Sim) -> BackendHealth {
+        let mut h = BackendHealth::default();
+        sim.apply_room(&mut h);
+        h
+    }
+
+    /// 一趟重新初始化，从触发到收尾。
+    struct RoomRun {
+        /// 触发之后、以及每走一步之后的健康摘要。
+        seen: Vec<BackendHealth>,
+        /// 任务日志。
+        lines: Vec<String>,
+        exit_code: i32,
+        message: String,
+    }
+
+    impl RoomRun {
+        fn last(&self) -> &BackendHealth {
+            self.seen.last().expect("至少有触发之后那一眼")
+        }
+
+        fn receipt(&self) -> &RoomReinit {
+            self.last().room_reinit.as_ref().expect("回执")
+        }
+
+        /// 每一眼写成 `状态|阶段|逐库重算在飞|已完成/总数`。
+        fn stages(&self) -> Vec<String> {
+            self.seen
+                .iter()
+                .map(|h| format!("{}|{}|{}|{}/{}", h.room_status, h.room_phase, h.room_edge_recompute_in_flight, h.room_progress_done, h.room_progress_total))
+                .collect()
+        }
+    }
+
+    /// 触发一次并走完。每一步把钟拨快一分钟，不真等。
+    fn room_run(sim: &mut Sim, rx: &mut EventStream) -> RoomRun {
+        while rx.try_recv().is_some() {}
+        sim.handle(BackendCommand::RebuildRooms);
+        let mut seen = vec![room_health(sim)];
+        let mut at = Instant::now();
+        for _ in 0..40 {
+            if sim.job.is_none() {
+                break;
+            }
+            at += Duration::from_secs(60);
+            sim.advance_job(at);
+            seen.push(room_health(sim));
+        }
+        assert!(sim.job.is_none(), "40 步之内应当收尾");
+        let (mut lines, mut done) = (Vec::new(), None);
+        while let Some(ev) = rx.try_recv() {
+            match ev {
+                BackendEvent::LogLines(batch) => lines.extend(batch.iter().filter(|l| matches!(l.source, LogSourceName::Job)).map(|l| l.text.to_string())),
+                BackendEvent::JobFinished { kind: JobKind::RebuildRooms, exit_code, message, .. } => done = Some((exit_code, message)),
+                _ => {}
+            }
+        }
+        let (exit_code, message) = done.expect("任务应当有结果");
+        RoomRun { seen, lines, exit_code, message }
+    }
+
+    #[test]
+    fn room_outcomes_rotate_with_the_run_number() {
+        use RoomOutcome::*;
+        assert_eq!([0, 1, 2, 3, 4, 5, 8].map(RoomOutcome::of_run), [Succeeded, Succeeded, Failed, NoRooms, Interrupted, Succeeded, Interrupted]);
+        assert_eq!(
+            [0, 999, 1000, 4_100, 60_000, 161_000, 3_600_000, 90_000_000].map(mock_took),
+            ["用时不到 1 秒", "用时不到 1 秒", "用时 1 秒", "用时 4 秒", "用时 1 分 0 秒", "用时 2 分 41 秒", "用时 1 小时 0 分", "用时 1 天 1 小时"]
+        );
+    }
+
+    #[test]
+    fn room_first_run_succeeds_through_every_stage() {
+        let (mut sim, mut rx) = room_sim();
+        let before = room_health(&sim);
+        assert!(!before.room_busy() && before.room_reinit.is_none());
+        assert_eq!((before.room_rooms, before.room_funnel), (12, Some(RoomFunnel { candidates: 96, keyword_hits: 12, compliant: 12 })));
+
+        let run = room_run(&mut sim, &mut rx);
+        assert_eq!(
+            run.stages(),
+            [
+                "loading|clear|false|0/0",
+                "loading|source-snapshot|false|2/4",
+                "loading|source-snapshot|false|4/4",
+                "loading|panel-generate|false|14/40",
+                "loading|panel-generate|false|40/40",
+                "loading|mesh-warm|false|20/40",
+                "loading|mesh-warm|false|40/40",
+                "ready|edge-recompute|true|1/4",
+                "ready|edge-recompute|true|3/4",
+                "ready||false|0/0",
+            ]
+        );
+        // 收尾之前每一眼都算忙、挡着生成模型，哪怕状态已经写着 ready
+        let (last, earlier) = run.seen.split_last().unwrap();
+        for h in earlier {
+            assert!(h.room_busy() && h.room_init_block(true).is_some(), "{}|{}", h.room_status, h.room_phase);
+        }
+        assert!(!last.room_busy() && last.room_init_block(false).is_none());
+        // 清理提交之前原来的房间数还在，提交之后归零，重新生成出来再回到 12 间
+        assert_eq!(run.seen.iter().map(|h| h.room_rooms).collect::<Vec<_>>(), [12, 0, 0, 12, 12, 12, 12, 12, 12, 12]);
+        assert_eq!(
+            run.lines,
+            [
+                "房间模型：clear",
+                "房间模型：source-snapshot 文件 2/4，网格 0/0",
+                "房间模型：source-snapshot 文件 4/4，网格 0/0",
+                "房间模型：panel-generate 面板 14/40",
+                "房间模型：panel-generate 面板 40/40",
+                "房间模型：mesh-warm 网格 20/40",
+                "房间模型：mesh-warm 网格 40/40",
+                "房间模型：edge-recompute 1/4",
+                "房间模型：edge-recompute 3/4",
+                run.message.as_str(),
+            ]
+        );
+        // 清理这一步：盘上的缓存删完了，库内清理还没提交
+        let first = run.seen[0].room_reinit.as_ref().expect("清理这一步就有回执");
+        assert_eq!((first.state.as_str(), first.stage.as_str(), first.cleared), ("running", "clear", false));
+        assert_eq!(first.clear, "盘上的缓存文件删了 9 个，库里的房间数据正在删");
+        let r = run.receipt();
+        assert_eq!((r.state.as_str(), r.stage.as_str(), r.cleared, r.libraries_failed), ("succeeded", "done", true, 0));
+        assert_eq!((r.rooms, r.panels, r.libraries), (Some(12), Some(40), Some(4)));
+        assert_eq!(r.clear, "房间关系 1,284 行、面板关系 40 行、面板锚点 40 行、对齐标记 4 个库、缓存文件 9 个");
+        assert_eq!(r.generate, "扫了 4 / 4 个库；候选 96 → 命中 12 → 合规 12；12 间房、40 块面板（重新生成 40、无几何 0、失败 0）");
+        assert_eq!(r.recompute, "4 个库：成功 4、失败 0，写入 1,284 条关系");
+        assert_eq!(r.duration_ms.map(|ms| ms / 60_000), Some(9));
+        assert!(!r.started_at.is_empty() && !r.finished_at.is_empty());
+        assert_eq!(run.exit_code, 0);
+        assert!(run.message.starts_with("重新初始化完成：12 间房、40 块面板、重算 4 个库、用时 9 分 "), "{}", run.message);
+    }
+
+    #[test]
+    fn room_second_run_fails_after_the_clear() {
+        let (mut sim, mut rx) = room_sim();
+        room_run(&mut sim, &mut rx);
+        let run = room_run(&mut sim, &mut rx);
+        assert_eq!(run.stages(), ["loading|clear|false|0/0", "loading|source-snapshot|false|2/4", "blocked||false|0/0"]);
+        let (last, r) = (run.last(), run.receipt());
+        assert_eq!((last.room_rooms, last.room_error.as_str()), (0, "重新生成房间模型失败：读取 7997 库的房间数据超时（模拟）"));
+        assert!(!last.room_busy());
+        assert_eq!(last.room_init_block(true), Some("房间参照模型初始化未通过，请先执行「重新初始化房间模型」"));
+        assert_eq!((r.state.as_str(), r.stage.as_str(), r.cleared, r.error.as_str()), ("failed", "source-snapshot", true, last.room_error.as_str()));
+        assert!(r.duration_ms.is_some() && r.generate.is_empty() && r.recompute.is_empty() && r.rooms.is_none());
+        assert_eq!(run.exit_code, 1);
+        assert_eq!(
+            run.message,
+            "重新初始化失败：重新生成房间模型失败：读取 7997 库的房间数据超时（模拟）。房间数据已经清掉、没有补齐。处理好原因后再执行一次「重新初始化房间模型」；后端重启时也会自动补齐。"
+        );
+        assert_eq!(run.lines.last(), Some(&run.message));
+    }
+
+    #[test]
+    fn room_third_run_finds_no_rooms() {
+        let (mut sim, mut rx) = room_sim();
+        room_run(&mut sim, &mut rx);
+        room_run(&mut sim, &mut rx);
+        let run = room_run(&mut sim, &mut rx);
+        assert_eq!(
+            run.stages(),
+            ["loading|clear|false|0/0", "loading|source-snapshot|false|2/4", "loading|source-snapshot|false|4/4", "loading|panel-generate|false|0/0", "ready||false|0/0"]
+        );
+        let (last, r) = (run.last(), run.receipt());
+        assert_eq!((last.room_rooms, last.room_panels_ready, last.room_panels_total), (0, 0, 0));
+        assert_eq!(last.room_funnel, Some(RoomFunnel { candidates: 96, keyword_hits: 0, compliant: 0 }));
+        assert_eq!(
+            last.room_rule,
+            Some(RoomRule { room_noun: "FRMW".into(), panel_depth: 2, key_words: vec!["-RM".into()], name_rule_text: "房间号须为 1 位大写字母加 3 位数字，如 R972".into() })
+        );
+        assert!(!last.room_busy());
+        assert_eq!((r.state.as_str(), r.stage.as_str(), r.rooms, r.panels, r.libraries), ("succeeded", "done", Some(0), Some(0), None));
+        assert_eq!(r.generate, "扫了 4 / 4 个库；候选 96 → 命中 0 → 合规 0；0 间房、0 块面板（重新生成 0、无几何 0、失败 0）");
+        assert!(r.recompute.is_empty());
+        assert_eq!(run.exit_code, 0);
+        assert!(run.message.starts_with("重新初始化完成：0 间房、0 块面板、用时 "), "{}", run.message);
+    }
+
+    #[test]
+    fn room_fourth_run_is_interrupted_and_the_fifth_succeeds_again() {
+        let (mut sim, mut rx) = room_sim();
+        for _ in 0..3 {
+            room_run(&mut sim, &mut rx);
+        }
+        let run = room_run(&mut sim, &mut rx);
+        assert_eq!(
+            run.stages(),
+            ["loading|clear|false|0/0", "loading|source-snapshot|false|2/4", "loading|source-snapshot|false|4/4", "loading|panel-generate|false|14/40", "ready||false|0/0"]
+        );
+        let (last, r) = (run.last(), run.receipt());
+        assert_eq!((last.room_rooms, last.room_panels_ready, last.room_panels_total), (12, 40, 40));
+        // 回执停在「被中断」、补齐没开张：不算忙
+        assert!(!r.completing() && !last.room_busy());
+        assert_eq!(
+            r,
+            &RoomReinit {
+                state: "interrupted".into(),
+                stage: "clear".into(),
+                started_at: r.started_at.clone(),
+                cleared: true,
+                clear: "删掉的行数没记下".into(),
+                ..Default::default()
+            }
+        );
+        assert!(!r.started_at.is_empty());
+        assert_eq!(run.exit_code, 1);
+        assert_eq!(run.message, "重新初始化被中断。房间数据已经清掉、没有补齐。后端启动时会自动补齐；没有补上就再执行一次「重新初始化房间模型」。");
+
+        let again = room_run(&mut sim, &mut rx);
+        assert_eq!((again.exit_code, again.receipt().state.as_str(), again.seen.len()), (0, "succeeded", 10));
+    }
+
+    #[test]
+    fn room_fixture_starts_the_rotation_over() {
+        let (mut sim, mut rx) = room_sim();
+        room_run(&mut sim, &mut rx);
+        sim.apply_fixture(FixtureName::RunningHealthy);
+        let h = room_health(&sim);
+        assert!(h.room_reinit.is_none() && h.room_rooms == 12 && !h.room_busy());
+        assert_eq!(room_run(&mut sim, &mut rx).exit_code, 0);
     }
 }

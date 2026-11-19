@@ -185,6 +185,21 @@ pub struct BackendHealth {
     /// `last_failure.reason`，或 `unsupported` 的 `reason`，或 `blocked` 时的第一条问题。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub room_error: String,
+    /// 当前阶段的进度（已完成 / 总数）：`source-snapshot`、`edge-recompute` 数的是库，`panel-generate` 数的是面板块数，
+    /// `mesh-warm` 数的是网格；别的阶段不报数，两格都是 0。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub room_progress_done: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub room_progress_total: u32,
+    /// 房间认定的三个数（`room_build.resident.funnel`）；老后端不报。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_funnel: Option<RoomFunnel>,
+    /// 现行的房间认定规则（`room_build.resident.rule`）；老后端不报。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_rule: Option<RoomRule>,
+    /// 最近一次「重新初始化房间模型」的回执摘要（`room_build.reinit`）；没做过、或老后端不报。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_reinit: Option<RoomReinit>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -195,14 +210,104 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
-impl BackendHealth {
-    /// 生成模型之前的房间门禁。空状态（老后端没报）放行。
-    pub fn room_init_block(&self, allow_degraded: bool) -> Option<&'static str> {
-        room_init_block(&self.room_status, self.room_edge_recompute_in_flight, allow_degraded)
+/// 房间认定的三个数：候选节点 → 名称含关键字 → 房间号合规。「0 间房」时靠它说清卡在哪一步。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoomFunnel {
+    pub candidates: u64,
+    pub keyword_hits: u64,
+    pub compliant: u64,
+}
+
+/// 现行的房间认定规则。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoomRule {
+    /// 房间节点的类型，如 `FRMW`。
+    pub room_noun: String,
+    /// 面板取房间节点下第几层。
+    pub panel_depth: u32,
+    /// 名称里要含的关键字（含任一个即可）。
+    pub key_words: Vec<String>,
+    /// 房间号规则的中文说明。
+    pub name_rule_text: String,
+}
+
+/// 「重新初始化房间模型」一趟的回执摘要。三段（清理 / 重新生成 / 重算）是写好的一句话，网页与桌面版原样显示；
+/// 空串 = 这一段还没做到。没有的格子不写出。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoomReinit {
+    /// `running` / `succeeded` / `failed` / `interrupted` / `completed_at_startup`（中途被中断，后端重启后补齐了）。
+    pub state: String,
+    /// 做到（或停在）哪一阶段：`clear` / `source-snapshot` / `panel-generate` / `mesh-warm` / `edge-recompute` / `done`。
+    /// 被中断的一趟重启后读回来总是 `clear`（库里只记了「清过」），不能当成停下的位置。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub stage: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub started_at: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub finished_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// 失败或被中断的原因（最多 600 字）。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub error: String,
+    /// 这一趟清过房间数据没有。清过而没做完 = 房间数据缺着，要补齐。
+    #[serde(skip_serializing_if = "is_false")]
+    pub cleared: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub clear: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub generate: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub recompute: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rooms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub panels: Option<u32>,
+    /// 逐库重算了多少个库；清单还没定、或这一趟只补了收尾时没有。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub libraries: Option<u32>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub libraries_failed: u32,
+    /// 后端重启后的补齐：`recompute`（逐库重算）/ `finish-only`（只补收尾）；没补过是空串。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub startup_action: String,
+    /// 补齐用时；补齐还在做时没有。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup_duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub startup_error: String,
+}
+
+impl RoomReinit {
+    /// 后端重启后正在补齐这一趟：状态还是「失败 / 被中断」，补齐已经开张、还没有结果。
+    pub fn completing(&self) -> bool {
+        matches!(self.state.as_str(), "interrupted" | "failed") && !self.startup_action.is_empty() && self.startup_error.is_empty() && self.startup_duration_ms.is_none()
+    }
+
+    /// 这一趟还没收尾（含重启后的补齐）。
+    pub fn in_progress(&self) -> bool {
+        self.state == "running" || self.completing()
     }
 }
 
-/// 同 [`BackendHealth::room_init_block`]。`edge` 为真时按「正在重算」挡，不论 `status` 写的是什么。
+impl BackendHealth {
+    /// 房间这边此刻在忙：模型在装载、逐库重算在飞，或一趟重新初始化（含重启后的补齐）还没收尾。
+    /// 忙的时候界面显示「初始化中」、生成模型要挡住，不论 `room_status` 写的是什么。
+    pub fn room_busy(&self) -> bool {
+        self.room_status == "loading" || self.room_edge_recompute_in_flight || self.room_reinit.as_ref().is_some_and(RoomReinit::in_progress)
+    }
+
+    /// 生成模型之前的房间门禁。空状态（老后端没报）放行。
+    pub fn room_init_block(&self, allow_degraded: bool) -> Option<&'static str> {
+        room_init_block(&self.room_status, self.room_busy(), allow_degraded)
+    }
+}
+
+/// 同 [`BackendHealth::room_init_block`]。`edge` 为真时按「正在初始化」挡，不论 `status` 写的是什么；
+/// 调用方手里有整份健康摘要时传 [`BackendHealth::room_busy`]。
 pub fn room_init_block(status: &str, edge: bool, allow_degraded: bool) -> Option<&'static str> {
     if status == "loading" || edge {
         Some("房间参照模型正在初始化中，请等待完成后再生成模型")

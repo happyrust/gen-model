@@ -82,12 +82,15 @@ impl Render for DialogView {
 
         let room = a.st.snapshot.as_ref().and_then(|s| s.backend.as_ref());
         let room_status = room.map(|b| b.room_status.clone()).unwrap_or_default();
-        let room_edge = room.is_some_and(|b| b.room_edge_recompute_in_flight);
+        // 在忙（含一趟重新初始化还没收尾）时只说「正在初始化」：不标红、不给「忽略缺口」的勾、也不带上一次的失败原因
+        let room_busy = room.is_some_and(|b| b.room_busy());
+        let room_running = room.is_some_and(|b| b.room_reinit.as_ref().is_some_and(|r| r.state == "running"));
         let allow = a.allow_degraded_rooms;
-        let degraded = room_status == "degraded";
-        let hard = room_status == "loading" || room_status == "blocked" || room_edge;
-        let gate = crate::model::room_init_block(&room_status, room_edge, allow);
+        let degraded = room_status == "degraded" && !room_busy;
+        let hard = room_busy || room_status == "blocked";
+        let gate = crate::model::room_init_block(&room_status, room_busy, allow);
         let room_detail = room
+            .filter(|_| !room_busy)
             .map(|b| if !b.room_error.is_empty() { b.room_error.clone() } else { b.room_problems.first().cloned().unwrap_or_default() })
             .unwrap_or_default();
         let body_note = match kind {
@@ -133,7 +136,15 @@ impl Render for DialogView {
             .child(div().text_xs().text_color(t.muted).child(body_note))
             .child(list)
             .when(kind == DialogKind::Init && (hard || degraded), |this| {
-                let tone = if room_status == "blocked" { t.bad_text } else if degraded { t.warn_text } else { t.accent };
+                let tone = if room_busy {
+                    t.accent
+                } else if room_status == "blocked" {
+                    t.bad_text
+                } else if degraded {
+                    t.warn_text
+                } else {
+                    t.accent
+                };
                 let text = if room_detail.is_empty() { gate.unwrap_or("").to_string() } else { format!("{} {}", gate.unwrap_or(""), room_detail) };
                 let w_box = weak.clone();
                 let w_btn = weak.clone();
@@ -159,7 +170,7 @@ impl Render for DialogView {
                                     }),
                             )
                         })
-                        .child(Button::new("dlg-rebuild").outline().label("重新初始化房间模型").on_click(move |_, window, cx| {
+                        .child(Button::new("dlg-rebuild").outline().label("重新初始化房间模型").disabled(room_running).on_click(move |_, window, cx| {
                             let _ = w_btn.update(cx, |app, cx| app.confirm_rebuild_rooms(window, cx));
                         })),
                 )
