@@ -617,7 +617,7 @@ function siteKidsHtml() {
       p ? `端口：数据库 ${p.database} · 后端 ${p.backend} · rs-server ${p.rs_server} · 前端 ${p.frontend}` : '',
       row.version ? '程序版本 ' + row.version : '',
       info.full || info.word || '',
-      gone ? '把它的文件夹放回原处，再重起代理' : ''
+      gone ? '把它的文件夹放回原处，再重启代理' : ''
     ].filter(Boolean).join('\n');
     return `<button type="button" class="site-kid${isCur ? ' active' : ''}${gone ? ' gone' : ''}" data-site="${esc(key)}"${isCur ? ' aria-current="true"' : ''}${gone ? ' aria-disabled="true"' : ''} data-tip="${esc(tip)}">`
       + `<span class="site-mark${tone}">${siteMarkHtml(h)}</span>`
