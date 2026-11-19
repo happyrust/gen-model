@@ -368,6 +368,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
       setSelectValueWithFallback: () => {},
       renderConfigExtras: () => { log.push('摆提示'); },
       renderConfigGroupStates: () => {},
+      renderRoomsConfig: () => {},
       errWhy: e => String(e && e.message)
     });
     vm.runInContext(grab(f2, 'loadConfig'), ctx);
@@ -422,6 +423,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
       readConfigForm: () => ({}),
       readServicesForm: () => ({}),
       validateProjectAndPorts: () => '',
+      readRoomsForm: () => ({ body: {}, err: '', changed: false }),
       askConfirm: () => Promise.resolve(true),
       refreshNow: () => {}
     });
@@ -432,6 +434,24 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     eq('saveConfigOnly 先写端口与库配置再写工程参数并跑自检', saveOrder.slice(0, 2).join(' -> '), '/v1/config/services -> /v1/config/project');
     eq('只保存成功、重新读取完以后，「已保存」的提示还在', els['cfg-msg'].className + '|' + els['cfg-msg'].textContent, 'form-msg field-msg ok|设置已保存并同步到底层配置');
     eq('只保存后的那次重新读取读完了（「正在读」已清掉）', ctx.cfgLoading, null);
+
+    // 房间那一块并进写 services 的请求体；改了房间设置，「已保存」后面说清什么时候生效；填错了不写
+    let svcBody = null;
+    Object.assign(ctx, {
+      api: (path, opts) => {
+        if (path === '/v1/config/services') svcBody = JSON.parse(opts.body);
+        return Promise.resolve(path === '/v1/config' ? cfgRes : {});
+      },
+      readRoomsForm: () => ({ body: { room_enabled: false }, err: '', changed: true })
+    });
+    await ctx.saveConfigOnly();
+    await tick();
+    eq('saveConfigOnly 房间开关并进 services 请求体', svcBody && svcBody.room_enabled, false);
+    eq('saveConfigOnly 改了房间设置：说清什么时候生效', els['cfg-msg'].textContent, '设置已保存并同步到底层配置；房间设置在后端下次启动时生效');
+    svcBody = null;
+    ctx.readRoomsForm = () => ({ body: {}, err: '房间名称关键字至少要填一个（如 -RM）', changed: false });
+    await ctx.saveConfigOnly();
+    eq('saveConfigOnly 房间填错：报错、不写', els['cfg-msg'].textContent + '|' + svcBody, '房间名称关键字至少要填一个（如 -RM）|null');
     await ctx.loadConfig();
     eq('平时读取成功照旧清掉提示', els['cfg-msg'].textContent, '');
 
@@ -476,6 +496,22 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     const validSvcs = { database: 8009, backend: 8022, rs_server: 9098, frontend: 3100, database_host: '10.0.0.8', database_user: 'dom\\svc', database_password: 'P@ss\\word"2026!' };
     eq('validateProjectAndPorts 允许含反斜杠与双引号的数据库口令', ctx.validateProjectAndPorts(validProj, validSvcs, true, null), '');
     eq('validateProjectAndPorts 拒绝含控制字符的数据库口令', /控制字符/.test(ctx.validateProjectAndPorts(validProj, Object.assign({}, validSvcs, { database_password: 'bad\npass' }), true, null)), true);
+
+    // 设置页「房间」一块：关键字怎么拆、填错怎么说、请求体里放什么、下面那行说什么
+    for (const fn of ['roomKeywordsParse', 'roomKeywordsError', 'roomsUpdate', 'roomsConfigNote']) vm.runInContext(grab(f2, fn), ctx);
+    eq('roomKeywordsParse 逗号分号空白都算分隔、去空去重', JSON.stringify(ctx.roomKeywordsParse(' -RM，ROOM; -RM  房间 ')), '["-RM","ROOM","房间"]');
+    eq('roomKeywordsError 合规是空串', ctx.roomKeywordsError(['-RM', '房间']), '');
+    eq('roomKeywordsError 一个不填 / 太长 / 带引号 / 带反斜杠', [[], ['x'.repeat(33)], ['a"b'], ['a\\b']].map(w => ctx.roomKeywordsError(w) ? '错' : '对').join(''), '错错错错');
+    const loadedRooms = { enabled: true, key_words: ['-RM'] };
+    eq('roomsUpdate 没改：开关照写、关键字不写', JSON.stringify(ctx.roomsUpdate(loadedRooms, true, ['-RM'])), '{"body":{"room_enabled":true},"err":"","changed":false}');
+    eq('roomsUpdate 关掉房间', JSON.stringify(ctx.roomsUpdate(loadedRooms, false, ['-RM'])), '{"body":{"room_enabled":false},"err":"","changed":true}');
+    eq('roomsUpdate 改了关键字', JSON.stringify(ctx.roomsUpdate(loadedRooms, true, ['-RM', 'ROOM'])), '{"body":{"room_enabled":true,"room_key_words":["-RM","ROOM"]},"err":"","changed":true}');
+    eq('roomsUpdate 开着却清空关键字：报错、什么都不写', JSON.stringify(ctx.roomsUpdate(loadedRooms, true, [])), '{"body":{},"err":"房间名称关键字至少要填一个（如 -RM）","changed":false}');
+    eq('roomsUpdate 关着清空关键字：关键字不写、不算错', JSON.stringify(ctx.roomsUpdate(loadedRooms, false, [])), '{"body":{"room_enabled":false},"err":"","changed":true}');
+    eq('roomsUpdate 本来就不知道关键字、也没填：不算错', JSON.stringify(ctx.roomsUpdate({ enabled: true, key_words: [] }, true, [])), '{"body":{"room_enabled":true},"err":"","changed":false}');
+    eq('roomsConfigNote 关着', ctx.roomsConfigNote(false, null), '关掉后后端不建房间模型、不算房间归属，房间清单为空；后端重启后生效。');
+    eq('roomsConfigNote 开着、后端报了现行规则', ctx.roomsConfigNote(true, { room_noun: 'FRMW', key_words: ['-RM'], name_rule_text: '房间号形如 R972', panel_depth: 2 }), '其余规则由后端内置、这里不改：节点类型 FRMW；房间号形如 R972；面板取房间节点下第 2 层。改动在后端重启后生效。');
+    eq('roomsConfigNote 开着、后端没报', ctx.roomsConfigNote(true, null), '其余规则由后端内置、这里不改（后端运行后显示）。改动在后端重启后生效。');
 
     // 整包升级历史渲染
     ctx.fmtDateTime = s => String(s || '');
@@ -989,6 +1025,8 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   eq('roomView 有缺口照原样', [v.tone, v.badge, v.headline, v.error].join('|'), 'warn|有缺口|有缺口|1 块面板没有网格');
   v = rc.roomView({ room_status: 'blocked', room_error: '空间树写失败', room_problems: ['别的'] });
   eq('roomView 未通过照原样', [v.tone, v.badge, v.headline, v.error].join('|'), 'bad|未通过|未通过|空间树写失败');
+  v = rc.roomView({ room_status: 'disabled', room_error: '本站点关了房间（DbOption.toml 里 room_enabled = false）' });
+  eq('roomView 站点关了房间：灰色「已关闭」，写出原因', [v.tone, v.badge, v.headline, v.error].join('|'), 'off|已关闭|已关闭|本站点关了房间（DbOption.toml 里 room_enabled = false）');
 
   // 失败的回执：原因只说一次，带「该怎么办」
   const failedView = {
@@ -1047,6 +1085,10 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   eq('renderRoom 读不到回执（老后端）：新加的三行都收着', ['room-empty', 'room-receipt', 'room-hint'].map(hidden).join('|'), 'true|true|true');
   rc.renderRoom({ services: [], backend: ready(12, 40) });
   eq('renderRoom 后端没在跑：按钮置灰', offs['btn-room-rebuild'], '关：后端没在跑');
+  rc.renderRoom({ services: up, backend: { room_status: 'disabled', room_error: '本站点关了房间' } });
+  eq('renderRoom 站点关了房间：原因灰字、按钮置灰并说去哪儿打开', [el('room-badge').className, el('room-error').className, el('room-error').textContent, offs['btn-room-rebuild']].join('|'), 'st-pill off|room-err off|本站点关了房间|关：房间已关闭，在「设置 → 后端 → 房间」里可以打开');
+  rc.renderRoom({ services: up, backend: { room_status: 'unsupported', room_error: 'project_hd/project_hh feature is absent' } });
+  eq('renderRoom 后端不支持房间：按钮置灰', offs['btn-room-rebuild'], '关：这个后端不支持房间计算');
   rc.renderRoom({ services: up, backend: withR(cut) });
   rc.renderRoom({ services: up, backend: {} });
   eq('renderRoom 健康接口没报房间模型', [el('room-badge').textContent, el('room-line').textContent, offs['btn-room-rebuild']].join('|'), '未知|健康接口没有房间模型状态|关：后端没有报告房间模型');
@@ -1096,6 +1138,9 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   rc.lastStatus = { backend: { room_status: 'degraded' } };
   rc.syncRoomGate();
   eq('syncRoomGate 变成有缺口：给出忽略缺口的勾', [hidden('dbnum-room-gate'), el('dbnum-room-gate').classList.contains('warn'), hidden('room-allow-wrap')].join('|'), 'false|true|false');
+  rc.lastStatus = { backend: { room_status: 'disabled', room_error: '本站点关了房间' } };
+  rc.syncRoomGate();
+  eq('syncRoomGate 站点关了房间：不挡生成、说明改成不算房间', [hidden('dbnum-room-gate'), offs['btn-dbnums-run'], el('dbnum-room-note').textContent].join('|'), 'true|开：|本站点没有启用房间计算，生成模型时不算房间关系。');
   rc.lastStatus = null;
   rc.syncRoomGate();
   eq('syncRoomGate 没有状态了：门禁收起', gateLook(), 'true|false||true|false|开：');

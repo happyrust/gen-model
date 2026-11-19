@@ -629,7 +629,7 @@ function roomRuleText(r) {
   return `现行规则：${parts.join('；')}`;
 }
 // 房间卡片要显示的几行：tone 色调（ok / busy / bad / warn / off）、badge 状态词、headline、counts、
-// phase（进行中时的「当前阶段：…」）、error（未通过 / 有缺口 / 不支持时的原因）、empty（0 间房时的说明：三个数一行、
+// phase（进行中时的「当前阶段：…」）、error（未通过 / 有缺口 / 不支持 / 已关闭时的原因）、empty（0 间房时的说明：三个数一行、
 // 现行规则一行）、receipt（最近一次回执：标题一行，清理 / 重新生成 / 重算各一行，没做成的再加一行原因）、
 // hint（回执没做完时该怎么办）、hintBad（提示用红色还是黄色）。
 function roomView(b) {
@@ -654,7 +654,7 @@ function roomView(b) {
   if (busy) headline = !phaseWord ? '初始化中' : !progress ? `初始化中 · ${phaseWord}` : `初始化中 · ${phaseWord} ${done} / ${total}`;
   else if (empty) headline = '没有符合规则的房间';
   const phase = (!busy || !phaseWord) ? '' : !progress ? `当前阶段：${phaseWord}` : `当前阶段：${phaseWord}，${progress}`;
-  let error = (status === 'blocked' || status === 'degraded' || status === 'unsupported') ? (b.room_error || (b.room_problems && b.room_problems[0]) || '') : '';
+  let error = (status === 'blocked' || status === 'degraded' || status === 'unsupported' || status === 'disabled') ? (b.room_error || (b.room_problems && b.room_problems[0]) || '') : '';
   const emptyLines = [];
   if (empty) {
     emptyLines.push(roomFunnelText(b.room_funnel, b.room_rule));
@@ -711,7 +711,7 @@ function renderRoom(st) {
   setText('room-line', v.headline);
   setText('room-phase', v.phase);
   err.textContent = v.error;
-  err.className = 'room-err' + (status === 'degraded' ? ' warn' : '');
+  err.className = 'room-err' + (status === 'degraded' ? ' warn' : status === 'disabled' ? ' off' : '');
   setRoomLines('room-empty', v.empty);
   setRoomLines('room-receipt', v.receipt);
   hint.textContent = v.hint;
@@ -720,7 +720,8 @@ function renderRoom(st) {
   const busy = !!activeJob(st);
   // 别处（另一个面板、命令行）发起的一趟还在做：再点后端也不收
   const running = !!(b.room_reinit && b.room_reinit.state === 'running');
-  setOff('btn-room-rebuild', !up || busy || running, !up ? '后端没在跑' : busy ? '有任务在跑' : running ? '重新初始化正在进行，做完才能再点' : '');
+  const never = status === 'disabled' ? '房间已关闭，在「设置 → 后端 → 房间」里可以打开' : status === 'unsupported' ? '这个后端不支持房间计算' : '';
+  setOff('btn-room-rebuild', !!never || !up || busy || running, never || (!up ? '后端没在跑' : busy ? '有任务在跑' : running ? '重新初始化正在进行，做完才能再点' : ''));
 }
 function renderTop(st) {
   const name = (st.stack && st.stack.name) || '';

@@ -2,6 +2,8 @@
 // 设置（按服务分组）、端口校验与保存/重新部署
 // =========================================================================
 let lastConfigGuard = null;
+// 读到的房间配置（GET /v1/config 的 rooms）；老代理不报是 null，设置页那一块藏起来、请求体里不带
+let lastConfigRooms = null;
 
 // 设置页的分组：general 是对整套生效的通用项，其余与服务名一一对应
 const CFG_GROUPS = ['general', 'database', 'backend', 'rs_server', 'frontend'];
@@ -172,6 +174,64 @@ function renderConfigExtras(cfg) {
   }
 }
 
+// 房间名称关键字：逗号、分号、空白都算分隔，去掉空的、去重，先后不变。
+function roomKeywordsParse(text) {
+  const out = [];
+  for (const w of String(text == null ? '' : text).split(/[,，;；\s]+/)) {
+    if (w && !out.includes(w)) out.push(w);
+  }
+  return out;
+}
+// 和代理那边同一套规矩：至少一个、最多 16 个、每个最多 32 个字符、不许引号反斜杠控制字符。对的话是空串。
+function roomKeywordsError(words) {
+  if (!words.length) return '房间名称关键字至少要填一个（如 -RM）';
+  if (words.length > 16) return '房间名称关键字最多 16 个';
+  for (const w of words) {
+    if ([...w].length > 32) return `房间名称关键字「${w}」太长（最多 32 个字符）`;
+    if (/["\\\x00-\x1f\x7f]/.test(w)) return `房间名称关键字「${w}」不能含引号、反斜杠或控制字符`;
+  }
+  return '';
+}
+// 要并进 PUT /v1/config/services 的房间那几项。开关每次都写：站点的选择记在 stack.toml 里，重建工作目录也不丢。
+// 关键字改了才写，不把模板的缺省值钉进站点配置；空着的时候，房间关着、或本来就不知道关键字，就不写也不算错。
+// loaded 是读到的 { enabled, key_words }。返回 { body, err, changed }：changed 是和读到的比有没有改。
+function roomsUpdate(loaded, on, words) {
+  const old = Array.isArray(loaded.key_words) ? loaded.key_words : [];
+  const skip = !words.length && (!on || !old.length);
+  const err = skip ? '' : roomKeywordsError(words);
+  if (err) return { body: {}, err, changed: false };
+  const body = { room_enabled: on };
+  if (!skip && words.join('\n') !== old.join('\n')) body.room_key_words = words;
+  return { body, err: '', changed: on !== (loaded.enabled !== false) || !!body.room_key_words };
+}
+// 房间一块下面那一行：关着时说关了会怎样；开着时列出这里改不了的其余规则。rule 是后端报的现行规则（status.backend.room_rule）。
+function roomsConfigNote(on, rule) {
+  if (!on) return '关掉后后端不建房间模型、不算房间归属，房间清单为空；后端重启后生效。';
+  const parts = [];
+  if (rule && rule.room_noun) parts.push(`节点类型 ${rule.room_noun}`);
+  if (rule && rule.name_rule_text) parts.push(rule.name_rule_text);
+  if (rule && rule.panel_depth > 0) parts.push(`面板取房间节点下第 ${rule.panel_depth} 层`);
+  const fixed = parts.length ? `其余规则由后端内置、这里不改：${parts.join('；')}。` : '其余规则由后端内置、这里不改（后端运行后显示）。';
+  return `${fixed}改动在后端重启后生效。`;
+}
+function renderRoomsConfig(rooms) {
+  lastConfigRooms = rooms || null;
+  setHidden('cfg-rooms', !rooms);
+  if (!rooms) return;
+  byId('cfg-room-enabled').checked = rooms.enabled !== false;
+  byId('cfg-room-keywords').value = (rooms.key_words || []).join(', ');
+  syncRoomsConfig();
+}
+function syncRoomsConfig() {
+  const on = byId('cfg-room-enabled').checked;
+  byId('cfg-room-keywords').disabled = !on;
+  setText('cfg-room-note', roomsConfigNote(on, lastStatus && lastStatus.backend && lastStatus.backend.room_rule));
+}
+function readRoomsForm() {
+  if (!lastConfigRooms) return { body: {}, err: '', changed: false };
+  return roomsUpdate(lastConfigRooms, byId('cfg-room-enabled').checked, roomKeywordsParse(byId('cfg-room-keywords').value));
+}
+
 // keepMsg 为 true：保存成功后紧接着的那次重新读取，读成功也留着按钮旁的提示（不然「已保存」刚显示就被清掉）
 async function loadConfig(keepMsg) {
   const base = activeBase, ep = switchEpoch;
@@ -209,6 +269,7 @@ async function loadConfig(keepMsg) {
     lastConfigGuard = res.guard || null;
     renderConfigExtras(res);
     renderConfigGroupStates(res.services);
+    renderRoomsConfig(res.rooms);
     if (keepMsg !== true) msg.textContent = '';
   } catch (e) {
     if (base !== activeBase || ep !== switchEpoch) return;
@@ -359,7 +420,9 @@ async function saveConfigOnly() {
   const msg = byId('cfg-msg');
   const proj = readConfigForm();
   const svcs = readServicesForm();
-  const vErr = validateProjectAndPorts(proj, svcs, true, lastConfigGuard);
+  const rooms = readRoomsForm();
+  Object.assign(svcs, rooms.body);
+  const vErr = validateProjectAndPorts(proj, svcs, true, lastConfigGuard) || rooms.err;
   if (vErr) {
     msg.className = 'form-msg field-msg err';
     msg.textContent = vErr;
@@ -396,7 +459,7 @@ async function saveConfigOnly() {
     if (base !== activeBase || ep !== switchEpoch) return;
 
     msg.className = 'form-msg field-msg ok';
-    msg.textContent = '设置已保存并同步到底层配置';
+    msg.textContent = rooms.changed ? '设置已保存并同步到底层配置；房间设置在后端下次启动时生效' : '设置已保存并同步到底层配置';
     refreshNow(base);
     loadConfig(true);
   } catch (e) {
@@ -415,7 +478,9 @@ async function saveAndRedeploy() {
   const btn = byId('btn-save-redeploy');
   const proj = readConfigForm();
   const svcs = readServicesForm();
-  const vErr = validateProjectAndPorts(proj, svcs, true, lastConfigGuard);
+  const rooms = readRoomsForm();
+  Object.assign(svcs, rooms.body);
+  const vErr = validateProjectAndPorts(proj, svcs, true, lastConfigGuard) || rooms.err;
   if (vErr) {
     msg.className = 'form-msg field-msg err';
     msg.textContent = vErr;

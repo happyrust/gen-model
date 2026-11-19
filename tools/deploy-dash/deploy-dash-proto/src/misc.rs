@@ -54,6 +54,31 @@ pub struct ConfigSummary {
     pub init: InitConfig,
     pub backend_config: BackendConfigInfo,
     pub fs: FsConfig,
+    /// 老代理不报，按「有房间、关键字不知道」读。
+    #[serde(default)]
+    pub rooms: RoomsConfig,
+}
+
+/// 本站点的房间配置（后端配置的 `room_enabled` / `room_key_word`）：`stack.toml` 的 `[backend.config_set]` 写了就是它，
+/// 没写读生成的后端配置，再没有按出厂模板。下次启动后端才生效。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomsConfig {
+    /// 本站点有没有房间；关了后端不建房间模型、不算房间归属。
+    #[serde(default = "default_rooms_enabled")]
+    pub enabled: bool,
+    /// 房间节点名称里要含的关键字（含任一个即可）；空 = 不知道（没有生成的后端配置也没有模板）。
+    #[serde(default)]
+    pub key_words: Vec<String>,
+}
+
+impl Default for RoomsConfig {
+    fn default() -> Self {
+        Self { enabled: default_rooms_enabled(), key_words: Vec::new() }
+    }
+}
+
+fn default_rooms_enabled() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

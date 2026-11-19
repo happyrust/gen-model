@@ -14,5 +14,6 @@
   "guard": { "min_commit_free_gb": 6.0, "abort_commit_free_gb": 4.0, "max_backend_gb": 0.0, "min_disk_free_gb": 2.0, "protect_ports": [8023, 8029] },
   "init": { "dbnums": [], "auto_new": false },
   "backend_config": { "generated": true, "drift": [ { "key": "web_server.port", "want": "8022", "have": "8020" } ] },
-  "fs": { "browse_roots": ["D:/AVEVA/Projects"] }
+  "fs": { "browse_roots": ["D:/AVEVA/Projects"] },
+  "rooms": { "enabled": true, "key_words": ["-RM"] }
 }

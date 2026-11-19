@@ -1971,6 +1971,8 @@ impl DashApp {
                 database_host: Some(db_host),
                 database_user: Some(db_user),
                 database_password: (!db_pass.is_empty()).then_some(db_pass),
+                room_enabled: None,
+                room_key_words: None,
             };
             if let Err(msg) = deploy_agent::stackcfg::update_services_toml(&local_root.join("stack.toml"), &upd) {
                 self.form_errors = vec![("services", msg)];

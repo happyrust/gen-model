@@ -97,7 +97,7 @@
 | `GET /v1/rooms?fresh=` | 房间清单（按需读，不进状态轮询）〔新增〕 | `RoomList` | `rooms.json` |
 | `GET /v1/config` | 配置摘要（白名单字段） | `ConfigSummary` | `config.json` |
 | `PUT /v1/config/project` | 改 `[project]`，然后自动 `doctor` | 202 `JobAccepted` | `configure-request.json`（请求） |
-| `PUT /v1/config/services` | 改服务端口与 `loopback_only` / `stack.name`，同步 `work\*\DbOption.toml` | 200 `OkResponse` | — |
+| `PUT /v1/config/services` | 改服务端口与 `loopback_only` / `stack.name` / 房间开关与关键字，同步 `work\*\DbOption.toml` | 200 `OkResponse` | — |
 | `GET /v1/services/versions` | 查询四服务已安装 / 暂存 / 备份版本 | JSON | — |
 | `PUT /v1/services/upload` | 分块推包到单服务暂存区（上限 4 MiB，**要 `svc_push` HMAC 签名**） | JSON | — |
 | `POST /v1/services/compare-path` | 对比服务端允许目录内路径版本，可选暂存（**要 `svc_push` HMAC 签名**） | JSON | — |
@@ -312,7 +312,7 @@
 
 ### 6.3 `GET /v1/config`、`PUT /v1/config/project`、`PUT /v1/config/services`
 
-`GET /v1/config` → `ConfigSummary`：`project`、`project_defaults`（现在总是 `null`）、`services[] { name, enabled, port }`、`listen { loopback_only }`、`database { host, user, password_set }`、`guard { min_commit_free_gb, abort_commit_free_gb, max_backend_gb, min_disk_free_gb, protect_ports[] }`、`init { dbnums[], auto_new }`、`backend_config { generated, drift[] }`、`fs { browse_roots[] }`。有 `stack.toml` 就读它的白名单字段（`[backend.env]`、`[rs_server.env]`、`config_set` 及数据库明文口令一概不读不发）；没有（mock、还没配置）就从快照里凑。
+`GET /v1/config` → `ConfigSummary`：`project`、`project_defaults`（现在总是 `null`）、`services[] { name, enabled, port }`、`listen { loopback_only }`、`database { host, user, password_set }`、`guard { min_commit_free_gb, abort_commit_free_gb, max_backend_gb, min_disk_free_gb, protect_ports[] }`、`init { dbnums[], auto_new }`、`backend_config { generated, drift[] }`、`fs { browse_roots[] }`、`rooms { enabled, key_words[] }`。有 `stack.toml` 就读它的白名单字段（`[backend.env]`、`[rs_server.env]` 及数据库明文口令一概不读不发，`config_set` 只读房间那两项）；没有（mock、还没配置）就从快照里凑。`rooms` 是后端配置的 `room_enabled` / `room_key_word`：生成的 `work\backend\DbOption.toml` 里写了就是它，没写看 `[backend.config_set]`，再没有看 `config_template`；都没写是 `enabled: true`、`key_words: []`（老代理不报这一项，同样读法）。
 
 `PUT /v1/config/project` 的请求体就是 `project` 那个对象，**外加 `confirm`**（和可选的 `note`），样例 `configure-request.json`：
 
@@ -322,11 +322,12 @@
 
 走 5.1 的同一条路（任务 `configure`），回 202 `JobAccepted`。
 
-`PUT /v1/config/services` 修改四服务端口、数据库连接（IP / 用户名 / 密码）、监听方式与站点名，请求体 `{ database, backend, rs_server, frontend, loopback_only?, database_host?, database_user?, database_password?, stack_name?, reset_work? }`：
+`PUT /v1/config/services` 修改四服务端口、数据库连接（IP / 用户名 / 密码）、监听方式、站点名与房间设置，请求体 `{ database, backend, rs_server, frontend, loopback_only?, database_host?, database_user?, database_password?, stack_name?, reset_work?, room_enabled?, room_key_words? }`：
 
 - 代理先拿 `submit` 锁：尚未采到第一份快照或有服务在跑 → 409 `services_running`；已有活跃任务 → 409 `busy`。
 - 校验四端口非 0、互不重复、不与代理自身监听端口冲突、不在 `stack.toml` 与 `stack.default.toml` 的 `protect_ports` 中；`stack_name` 不得含 `"`、`\` 或控制字符（违反一律回 400 `bad_request`，不静默跳过）。
-- 写入 `stack.toml`（无则从 `stack.default.toml` 生成），按 `reset_work` 清理或同步更新 `work\backend\DbOption.toml` 与 `work\rs-server\DbOption.toml`，发 `RefreshNow` 并回 200 `OkResponse`。
+- `room_enabled`（本站点有没有房间）、`room_key_words`（房间名称关键字）不传就不改；传了写进 `stack.toml` 的 `[backend.config_set]`（键名 `room_enabled` / `room_key_word`）。关键字去掉两头空白、丢掉空的、去重，至少一个、最多 16 个、每个最多 32 字，不许引号、反斜杠和控制字符，违反回 400 `bad_request`。后端下次启动才生效。
+- 写入 `stack.toml`（无则从 `stack.default.toml` 生成），按 `reset_work` 清理或同步更新 `work\backend\DbOption.toml` 与 `work\rs-server\DbOption.toml`（`[backend.config_set]` 里的房间两项一并写进后端那份），发 `RefreshNow` 并回 200 `OkResponse`。
 
 ### 6.4 `GET /v1/fs/probe?path=<路径>`
 
