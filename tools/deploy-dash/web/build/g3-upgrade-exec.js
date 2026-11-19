@@ -365,6 +365,7 @@ async function executeReleaseUpgrade() {
     const jid = acc.job_id != null ? acc.job_id : (acc.job && acc.job.id);
     const done = await waitUpgradeJobResilient(jid, base, ep);
     appendUpLog('✓ ' + (done.message || '整包升级完成'));
+    setUploadProgress(100, '整包升级完成');
     releaseSelection = null;
     await refreshNow(base);
     await loadUpgradeInventory();
@@ -374,6 +375,7 @@ async function executeReleaseUpgrade() {
   } catch (e) {
     if (base !== activeBase || ep !== switchEpoch) return;
     appendUpLog('[整包升级失败] ' + e.message);
+    byId('up-progress-text').textContent = '整包升级失败，详见下方日志';
     await loadUpgradeInventory();
     await loadUpgradeHistory();
     toast('整包升级失败: ' + e.message, 'bad');
@@ -412,6 +414,7 @@ async function executeReleaseRollback() {
   } catch (e) {
     if (base !== activeBase || ep !== switchEpoch) return;
     appendUpLog('[整包回滚失败] ' + e.message);
+    byId('up-progress-text').textContent = '整包回滚失败，详见下方日志';
     await loadUpgradeHistory();
     toast('整包回滚失败: ' + e.message, 'bad');
   } finally {
@@ -460,11 +463,13 @@ async function pushAndUpgradeSelected() {
       delete svcCompareMap[svc];
     }
     appendUpLog(`升级完成: ${svc}`);
+    setUploadProgress(100, `${svc} 升级完成`);
     await refreshNow(base);
     await loadServiceVersions(true);
   } catch (e) {
     if (base !== activeBase || ep !== switchEpoch) return;
     appendUpLog('[升级异常] ' + e.message);
+    byId('up-progress-text').textContent = `${svc} 升级失败，详见下方日志`;
     await loadServiceVersions(true);
     toast('升级失败: ' + e.message, 'bad');
   } finally {
@@ -508,6 +513,7 @@ async function rollbackServiceVersion() {
   } catch (e) {
     if (base !== activeBase || ep !== switchEpoch) return;
     appendUpLog('[回滚失败] ' + e.message);
+    byId('up-progress-text').textContent = `${svc} 回滚失败，详见下方日志`;
     toast('回滚失败: ' + e.message, 'bad');
   } finally {
     if (base === activeBase && ep === switchEpoch) setUpgradeBusy(false);

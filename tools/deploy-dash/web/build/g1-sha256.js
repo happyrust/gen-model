@@ -151,11 +151,17 @@ function scanRsServerCommit(bytes) {
 }
 
 function extractExeMetaFromChunk(svc, bytes, state) {
-  if (svc === 'rs_server' && !state.rsVer) {
-    const found = scanRsServerCommit(bytes);
-    if (found) state.rsVer = found;
-  }
   const dec = new TextDecoder('latin1').decode(bytes);
+  if (svc === 'rs_server' && !state.rsMarkerVer) {
+    // 0.2 起 rs-server 在二进制里留 `rs-server-version=<Cargo.toml 的 version>\0`（rs-server 的
+    // src/metadata_web/meta.rs）。要见到收尾的 NUL 才算：标记跨块时前一块里只有半截。
+    const mk = dec.match(/rs-server-version=(\d[0-9A-Za-z.+_-]{4,63})\x00/);
+    if (mk) state.rsMarkerVer = mk[1];
+    else if (!state.rsVer) {
+      const found = scanRsServerCommit(bytes);
+      if (found) state.rsVer = found;
+    }
+  }
   if (svc === 'database' && !state.dbVer) {
     const m = dec.match(/(\d+\.\d+\.\d+\+20\d{6}\.[0-9a-f]{7,12})/i)
       || dec.match(/surrealdb-(\d+\.\d+\.\d+[^\x00-\x1f\s"'<>\\]{0,40})/i)
@@ -192,7 +198,7 @@ function findReleaseComponent(pkgReleaseMeta, svc, sha256) {
 async function analyzeLocalSingleFile(svc, file, pkgReleaseMeta = null) {
   const CHUNK = 2 * 1024 * 1024;
   const hasher = new Sha256();
-  const scanState = { rsVer: '', dbVer: '', beVer: '', beBuildId: '', beBuiltAt: '' };
+  const scanState = { rsMarkerVer: '', rsVer: '', dbVer: '', beVer: '', beBuildId: '', beBuiltAt: '' };
   let tail = new Uint8Array(0);
   for (let off = 0; off < file.size; off += CHUNK) {
     const slice = file.slice(off, Math.min(off + CHUNK, file.size));
@@ -224,7 +230,7 @@ async function analyzeLocalSingleFile(svc, file, pkgReleaseMeta = null) {
       if (m) version = m[1];
     }
   } else if (svc === 'rs_server') {
-    version = scanState.rsVer || (comp && comp.version ? String(comp.version) : '');
+    version = scanState.rsMarkerVer || scanState.rsVer || (comp && comp.version ? String(comp.version) : '');
     if (scanState.rsVer) buildId = scanState.rsVer;
     else if (comp && comp.build_id) buildId = String(comp.build_id);
     else if (comp && comp.commit) buildId = 'rs-server ' + comp.commit;

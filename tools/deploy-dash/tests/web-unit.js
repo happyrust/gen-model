@@ -495,7 +495,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
       icon: (n, sz) => `<i:${n}${sz ? ':' + sz : ''}>`,
       hasProc: s => s.pid > 0 || s.state === 'ok' || s.state === 'waiting'
     });
-    for (const fn of ['splitCleanServiceVersion', 'compactServiceBuildTag', 'normalizeServiceVersionCell', 'describeCandidateComparison', 'renderServiceVersionCell']) {
+    for (const fn of ['splitCleanServiceVersion', 'compactServiceBuildTag', 'sameServiceVersion', 'normalizeServiceVersionCell', 'describeCandidateComparison', 'renderServiceVersionCell']) {
       vm.runInContext(grab(c2Src, fn), ctx);
     }
 
@@ -519,6 +519,39 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
       { installed: { exists: true, version: 'rs-server 7a07673-dirty', build_id: 'rs-server 7a07673-dirty', short_sha: '8764d775', bytes: Math.round(41.2 * 1048576) } }
     );
     eq('rs_server 版本去重：主副行不再重复 7a07673-dirty', rsVm.main + ' | ' + rsVm.sub, '7a07673-dirty | #8764d775 · 41.2 MB');
+
+    // rs-server 0.2 起运行中只报两段，磁盘上的版本标记是三段
+    const rs02Vm = ctx.normalizeServiceVersionCell(
+      { name: 'rs_server', title: 'rs-server', pid: 43332, state: 'ok', version: 'rs-server 0.2' },
+      { installed: { exists: true, version: '0.2.0', build_id: '', short_sha: '5e01d6c1', bytes: Math.round(41.2 * 1048576) } }
+    );
+    eq('rs_server 运行中 0.2 对磁盘 0.2.0 算同一版：不报待重启，主版本显示 0.2.0', [rs02Vm.restartNeeded, rs02Vm.main, rs02Vm.sub].join(' | '), 'false | 0.2.0 | #5e01d6c1 · 41.2 MB');
+    const rs03Vm = ctx.normalizeServiceVersionCell(
+      { name: 'rs_server', title: 'rs-server', pid: 43332, state: 'ok', version: 'rs-server 0.2' },
+      { installed: { exists: true, version: '0.3.0', short_sha: '5e01d6c1', bytes: Math.round(41.2 * 1048576) } }
+    );
+    eq('rs_server 磁盘换成 0.3.0 仍报待重启', rs03Vm.restartNeeded && /磁盘 0\.3\.0/.test(rs03Vm.sub), true);
+    eq('sameServiceVersion 只对纯数字版本按共有段数比',
+      [['0.2', '0.2.0'], ['0.2.0', '0.2.1'], ['0.2', '0.2.0-rc.1'], ['7a07673-dirty', '7a07673-dirty']].map(([a, b]) => ctx.sameServiceVersion(a, b)).join(','),
+      'true,false,false,true');
+
+    ctx.TextDecoder = TextDecoder;
+    const latin1 = s => Uint8Array.from(Buffer.from(s, 'latin1'));
+    const markerState = { rsMarkerVer: '', rsVer: '' };
+    ctx.extractExeMetaFromChunk('rs_server', latin1('\0\0rs-server-version=0.2'), markerState);
+    eq('extractExeMetaFromChunk 标记在块尾被截断时不认', markerState.rsMarkerVer, '');
+    ctx.extractExeMetaFromChunk('rs_server', latin1('\0rs-server-version=0.2.0\0\0'), markerState);
+    eq('extractExeMetaFromChunk 认出 rs-server-version=0.2.0', markerState.rsMarkerVer, '0.2.0');
+    asyncCases.push(async () => {
+      if (typeof ctx.sleep !== 'function') ctx.sleep = () => Promise.resolve();
+      const CHUNK = 2 * 1024 * 1024;
+      const bytes = new Uint8Array(CHUNK + 64);
+      bytes.set(latin1('rs-server-version=0.2.0\0'), CHUNK - 8);
+      const blob = new Blob([bytes]);
+      const file = { name: 'rs-server.exe', size: blob.size, lastModified: 0, slice: (a, b) => blob.slice(a, b) };
+      const got = await ctx.analyzeLocalSingleFile('rs_server', file, null);
+      eq('analyzeLocalSingleFile 标记跨 2 MB 分块也认出来', got.version + ' | ' + got.build_id, '0.2.0 | null');
+    });
 
     const feVm = ctx.normalizeServiceVersionCell(
       { name: 'frontend', title: '前端', pid: 32604, state: 'ok', version: 'plant3d-web 0.2.11（nginx）' },
