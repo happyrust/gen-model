@@ -48,3 +48,10 @@ Test '包里那份缺省配置、三份样例配置都解析得出来' {
         Assert-True ($cfg.Backend.Port -gt 0) "$name 解析出了后端端口"
     }
 }
+
+Test '包里那份缺省配置写开「节点缺数据时先解析保存」，三份样例配置不写（= 关）' {
+    Assert-True (Get-StackConfig (Join-Path $stackDir 'package\stack.default.toml')).Init.OnNodeGenerate 'stack.default.toml：on_node_generate = true'
+    foreach ($name in 'stack.example.toml', 'stack.sandbox.example.toml', 'stack.dev-live.example.toml') {
+        Assert-Equal $false (Get-StackConfig (Join-Path $stackDir $name)).Init.OnNodeGenerate "$name：不写 = 关"
+    }
+}

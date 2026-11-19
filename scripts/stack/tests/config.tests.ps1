@@ -55,6 +55,12 @@ Test '写对的：解析得出来，相对路径相对配置所在的目录，�
     Assert-Equal @('database', 'backend') (Get-ServiceNames $cfg) '只有数据库和后端'
 }
 
+Test '[init] on_node_generate：不写 = 关，写 true = 开，带引号报错' {
+    Assert-Equal $false (Get-StackConfig (New-TestConfig $script:CfgBase)).Init.OnNodeGenerate '不写 = 关，和后端自己的缺省一样'
+    Assert-Equal $true (Get-StackConfig (New-TestConfig ($script:CfgBase + "`n[init]`non_node_generate = true`n"))).Init.OnNodeGenerate '写 true = 开'
+    Assert-ConfigError ($script:CfgBase + "`n[init]`non_node_generate = `"true`"`n") '要写 true 或 false' '带了引号'
+}
+
 Test '写对的：BOM、CRLF、行尾注释、单引号里的反斜杠路径、一行写完的数组都认' {
     $text = [string][char]0xFEFF + ($script:CfgBase -replace "`r?`n", "`r`n")
     $text = $text.Replace('e3d_root = "D:/e3d"', "e3d_root = 'D:\AVEVA\Projects'   # 工程根目录")

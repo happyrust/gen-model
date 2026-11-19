@@ -197,6 +197,21 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
 - `gen_spatial_tree` 字段已于 2026-08-07 退役：空间/房间计算恒开启，界面不再需要
   「房间增量没开」的降级文案（历史语义见 ADR-011 §8）。
 - `queue_paused`：随 §4.8 的暂停接口变化；重启后按持久化标志恢复。
+- `node_generate_ingest`（2026-11-19，Spec 041，ADR-103）：节点缺数据、经人确认带出的整库入库此刻的样子。只读进程内的
+  队列、阶段协调器与任务登记表，不碰库。老后端没有这一格。
+  `{ enabled, applicable, queue_paused, released, active, blockers, running_under_pause, note, recent }`：
+    - `enabled`：开关 `node_generate_data_ingest`（`DbOption.toml` 顶层键；环境变量 `AIOS_NODE_GENERATE_DATA_INGEST` 两个方向都压过它），
+      代码缺省关；一键部署按 `stack.toml` 的 `[init] on_node_generate` 写这一键，安装包缺省开（`stack smoke` 核对两边一致）。
+      `applicable = false` = 读透形态（数据直接读库文件、不入库），开关不起作用。
+    - `released`：此刻带着节点来源标记的队列行（在跑的、排着的）：`[{dbnum, task_id, state, phase, refno, requested_at,
+      blocked_by_phase, waiting_on}]`。`refno` / `requested_at` 是哪个节点、什么时候要的；`waiting_on` 是随它带出、还在队里的
+      系统库批次 `[{dbnum, task_id, state}]`。`blockers` 只在 `released` 非空时取，与 `initialization.blockers` 同一份。
+    - `active`：同一批库按库一条的摘要，与 `GET /api/v1/queue` 的同名块同一个构造（§4.8）。
+    - `running_under_pause`：队列暂停着、有放行的行在跑。这时 `note` 写「队列暂停中：节点带出的批次照样在跑，其余批次等恢复」，
+      其余时候 `note = null`——「暂停却在跑」不是故障。放行标记只在内存里：后端重启后不再放行，那一行按暂停照旧排着。
+    - `recent`：最近 8 次判定（生成预检与新接口都记，新的在前）：`[{dbnum, refno, at, via, verdict, action, reason, task_id,
+      task_state}]`，`via` = `precheck`（§4.5.3）| `ingest`（§4.5.4）；`task_state` 是那条任务此刻的状态，任务行已被挤掉时为 `null`。
+      开关关着、读透形态时没有判定，不记。只在进程内，重启清空。
 - `initialization`：ADR-025 的当前 epoch、严格数据阶段、数据/模型门、逐阶段计数、
   blocker 与被项目优先级遮蔽的 DICT/CATA。`data_ready=false` 时模型写保持待处理。
 - `initialization.room_bootstrap`：算得了房间的进程（`room_membership=true`；2026-10-23 起不再是开关）的 kv-mem 冷启动屏障，状态为
@@ -429,6 +444,17 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
   不把完整根数组塞进每次任务 JSON；完整集合由 §4.5.1C 按 `task_id` 查询。
 - 这类任务与投影一样只活在进程内。终态根快照短期、有界保留，服务重启后旧 task id 与快照
   同时返回 404。
+- 入库进度（2026-11-19，Spec 041 FR-060 – FR-065，ADR-103 决策 5）：整库解析保存的数据批次（初始化 / 首次导入 / 整库重建，
+  不论是节点带出的还是按库执行带出的）在跑时多两组数，每秒从写者那边抄一次、收尾时再抄最后一次：
+    - `data_progress = {"done": 61234, "total": 80210, "unit": "elements"}`：数据段**已写进库**的元素数 / 设计文件索引里
+      要写的元素总数。数的是写成的，不是解析出来、还在队里等的。`total = null` = 索引还没读完，只报已写多少。
+      一次初始化里只有叶子文件那一条基线流计数；父层补缺那一趟不计，那一段只有步骤名。
+    - `units_done` / `total_units` / `units_failed`：模型段完成的根数（成 + 败）/ 总根数 / 其中失败的。`units_failed`
+      是新格子；前两格沿用原来的。模型段开工前三格都不出现。
+  数只增不减，总数只在头一次出现时写，分子封顶在分母；失败时停在那一刻的数，收尾时模型段三格按逐根回执清单对齐。
+  只报数量，百分比由客户端算。`data_progress` 与 `units_failed` 只有这一路写；增量窗口与别的 kind 的 `units_done` /
+  `total_units` 照旧。缺席的格子不序列化（老后端也是这样），客户端只写步骤名（`current_stage`）与已用时间。
+  `GET /api/v1/queue` 的行按任务号并上同样的格子（§4.8）。
 
 ### 4.4.1 `GET /api/v1/tasks/{id}/changes` — 一批的元素级变化清单（2026-10-24）
 
@@ -980,6 +1006,12 @@ plant-ui 的单根调用零影响。
                     "basis": "own_generation" },
   "changes": null,
   "precheck": { "units_to_generate": 7, "needs_confirm": false, "confirm_threshold_units": 20 },
+  "data_ingest": { "enabled": true, "libraries": [ {
+    "dbnum": 7997, "verdict": "missing", "missing_reason": "never_ingested", "checked": 0, "missing": 0, "truncated": false,
+    "action": "would_enqueue", "intent": "first_import", "task_id": null, "prerequisites": [],
+    "released_under_pause": false, "reason": null,
+    "message": "这个库没有入库数据，可以先解析保存（首次导入，整库）",
+    "applied_sesno": 0, "file_latest_sesno": 447, "last_failure": null } ] },
   "cached": false, "elapsed_ms": 41 }
 ```
 
@@ -994,6 +1026,7 @@ plant-ui 的单根调用零影响。
 | `generated_at` | object \| null | 已生成的那部分对应到哪些会话；`units.generated = 0` 时为 `null` |
 | `changes` | object \| null | 生成之后到库文件最新之间，这个节点下变了什么；不需要比（没有已生成的单元，或它们都已对应到库文件最新）时为 `null` |
 | `precheck` | object | 生成预检 |
+| `data_ingest` | object | 节点缺数据时要不要先解析保存（2026-11-19，Spec 041），见下；老后端没有这一块 |
 | `cached` | bool | 这一次没有做文件侧的计算（根清单与差分都命中了进程内缓存） |
 | `elapsed_ms` | number | 服务端用时 |
 | `warnings` | string[] | 至多 20 条；空时不出现 |
@@ -1050,6 +1083,61 @@ plant-ui 的单根调用零影响。
 | `units_to_generate` | 对这个节点发一次不带 `force` 的 `/model/generate` 至少要生成的单元数：`missing + failed` |
 | `needs_confirm` | 要不要先让人确认：`阈值 > 0 且 units_to_generate > 阈值` |
 | `confirm_threshold_units` | 阈值。与 §4.15.6 是同一个（环境变量 `MODEL_HISTORY_CONFIRM_UNITS`，缺省 20，0 = 从不要求确认） |
+
+`data_ingest`（2026-11-19，Spec 041，ADR-103）：节点所在的库里有没有这个节点的入库数据；缺的话，人确认之后能不能经
+§4.5.4 排一次整库入库。只读：不入队，不动水位、失败账、队列与暂停标志；查询失败报「没查成」，不让预检本身失败。
+前端只在 `action = would_enqueue` 时问人（「先解析保存 / 直接生成 / 取消」），人选「先解析保存」才调 §4.5.4；
+`/model/generate` 照常生成显示，不等入库。老后端没有这一块：客户端按「不问、只生成模型」处理。
+
+| 字段 | 说明 |
+|---|---|
+| `enabled` | 开关 `node_generate_data_ingest`（§4.1 `node_generate_ingest.enabled`） |
+| `libraries` | 现在恒为一条：节点所在的库。形状见下表，§4.5.4 的回执同一个形状 |
+
+`libraries[]`：
+
+| 字段 | 说明 |
+|---|---|
+| `dbnum` | 库号 |
+| `verdict` | `present`（行都在；只是版本旧也算在）/ `missing` / `unknown`（没查成：读水位或点查失败、5 秒内没有结果；不当有，也不当没有）/ `not_applicable`（读透形态，不入库）/ `disabled`（开关关着） |
+| `missing_reason` | `missing` 时：`never_ingested`（没有数据版本；或有数据版本、库里却一行 `pe` 都没有——按首次导入排）/ `node_rows_missing`（入过库，但选中节点或生成根在库里查不到 `pe` 行——按增量排）；其余为 `null` |
+| `checked` / `missing` / `truncated` | 点查了几个记录号（选中节点 + 生成根，去重后最多 2000 个）、缺几个、有没有因为上限没查全。没点查时（从没入库、没查成、不适用、关着）为 0 / 0 / `false` |
+| `action` | 见下表 |
+| `intent` | `first_import` / `incremental` / `reinitialize`（落到的那条批次是整库重建——重启恢复、回退检出或人工重新解析排的；并进去的也按整库重建跑）；不用排时为 `null` |
+| `task_id` | 在跑 / 排着 / 会并入的那条任务；§4.5.4 排上后是新排或并入的那条 |
+| `prerequisites` | §4.5.4 随这次带出或并入的系统库批次 `[{dbnum, task_id}]`；预检里恒为 `[]` |
+| `released_under_pause` | 队列暂停中、这个库的行带着节点标记被放行 |
+| `reason` | `action = not_enqueued` 时的原因码，见下表；其余为 `null` |
+| `message` | 给人看的一句话，前端状态条原样显示 |
+| `applied_sesno` | 读到的库内数据版本；没读成为 `null` |
+| `file_latest_sesno` | 库文件最新会话，与 `library.file_latest_sesno` 是同一个数 |
+| `last_failure` | 失败账上这个库的那一页 `{reason, at, cause, streak, parked}`：`cause` 与 `/health.batch_failures.<dbnum>.cause` 同一个词，`parked` = 按巡检的规矩此刻已停自动重跑；没有失败为 `null` |
+
+| `action` | 何时 |
+|---|---|
+| `would_enqueue` | 只在预检里：缺数据，各道只读检查都过了，人确认后 §4.5.4 会去排 |
+| `enqueued` | 只在 §4.5.4：排上了（新排一行，或并入这个库被暂停 / 挂起挡着的排队行） |
+| `already_queued` / `already_running` | 这个库已有批次排着 / 在跑，不再排一条；`task_id` 指向它 |
+| `not_enqueued` | 缺数据却排不了，原因见 `reason` |
+| `none` | 不用排：数据在、没查成、读透形态、开关关着 |
+
+只读检查的顺序固定，有结论就停：判定 → 这个库的队列行（在跑的 → `already_running`；排着、并且带着节点标记或没被暂停 /
+挂起挡着的 → `already_queued`；被挡着的记下，入队时并进去）→ 失败账（已停自动重跑）→「已是最新却缺行」→ 房间初始化门
+（不放宽）→ 执行范围 → 增量开关。失败账每次都窥一眼，带出 `last_failure`，不改它。
+
+`reason`（逐一可辨。前八个预检与 §4.5.4 都可能有；后七个要到扫描工程目录、入队时才知道，只在 §4.5.4 的回执里）：
+
+| 值 | 含义 |
+|---|---|
+| `parked_after_failures` | 这个库的入库此前连续失败、已停自动重跑。这里不重试、不清失败账；修好原因后在部署面板按库执行 |
+| `up_to_date_rows_missing` | 库内数据版本已是文件最新，却缺这个节点的行。要补得由人发起重新解析，这里不自动清库重建 |
+| `room_init_loading` / `room_init_degraded` / `room_init_blocked` | 房间参照模型正在初始化（等它完成后再排）/ 有缺口（没人确认之前不入队）/ 初始化受阻 |
+| `out_of_scope` / `scope_unresolved` | 这个库不在本期执行范围内 / 解不出本期执行范围。范围与扫描入队同一个谓词：MDB 没声明、`watch_dbnums` 监听限定、`--debug-dbnum` 调试限定、别的项目的库都算；`message` 里带是哪一道门（与 §4.7 的 `excluded_detail` 同一句，都经 `AiosDBManager::exclusion`）。被限定划掉的库不报 `no_candidate_file`（2026-11-20，T603） |
+| `data_incremental_off` | 数据增量消费已关（`data_incremental = false`），排了也不会跑 |
+| `no_candidate_file` / `duplicate_files` | 工程目录里没找到这个库的文件 / 这个库号对应了不止一个文件 |
+| `file_identity_blocked` / `file_rolled_back` / `file_unreadable` | 库文件身份异常 / 库文件回退了（这里不自动清库重建，请人工处理）/ 库文件读不开 |
+| `watermark_unreadable` | 这个库的入库状态（水位、扫描观察、有没有数据）读写失败 |
+| `prerequisite_blocked` | 前置的系统库过不去，这次一行都不排；`message` 里点名是哪个库、为什么 |
 
 **总判定**（`verdict`，从上到下第一条成立的为准）：
 
@@ -1122,6 +1210,63 @@ plant-ui 的单根调用零影响。
   （路径 + 长度 + 修改时刻），文件一动就失效；各最多 256 项，满了整体清空；重启即失。
 - 水位、回执、账本、任务登记每次现读，不缓存——它们变了，下一次请求就看得到。
 - 库文件已经追平（`model_sesno = file_latest_sesno`）时不做差分。
+
+### 4.5.4 `POST /api/v1/node/data-ingest` — 人确认后带出节点所属库整库入库（2026-11-19，Spec 041，ADR-103）
+
+- 为什么有它：在模型树上生成一个节点的模型时，它所在的库若还没解析进数据库（或缺这个节点的行），生成走「只写内存」的路，
+  库里没有 `pe` / 属性 / 属主边。§4.5.3 的 `data_ingest` 报 `would_enqueue` 时前端先问人，人选「先解析保存」才调这一条，
+  把**整个库**排进数据批次队列（ADR-011 那一条）；模型照常经 §4.5 生成显示，不等入库。
+- 排的是整库，走人工执行（§4.3）同一份扫描与入队：同一套门（执行范围、文件身份、房间初始化、系统库先行），结果与按库初始化
+  相同。与人工入口不同的五处：不清失败账、不放开模型重试、已停自动重跑的库不重试、文件回退不清库（只报
+  `file_rolled_back`）、按库给结构化回执；目标库或任何一个前置系统库过不去，就一行不排。
+- 队列暂停（§4.8）时只放行这个库带节点标记的行，以及阶段早于它的系统库行，别的行照旧不出队；持久化的暂停标志不改，
+  做完队列仍是暂停。标记只在内存里：后端重启后不再放行，这一行按暂停照旧排着；再确认一次会重新打上。
+- 只有这一条排节点来源的入库。节点生成（§4.5）本身不判、不排、回执不变；显示查询、整库模型接口、启动续跑、增量与
+  初始化内部的生成也都不排。
+
+**请求**
+
+`POST /api/v1/node/data-ingest`，JSON 体：`{ "refno": "24381/535" }`
+
+| 字段 | 要求 |
+|---|---|
+| `refno` | 必填。`a/b` 或 `a_b`，任意节点（同 §4.5.3）。只带一个节点，所属的库由服务端解出 |
+| 身份字段 | 可省，同 §3。执行范围按这里的 MDB 判 |
+
+**响应 200**：开关关着、读透形态、排不了、已在排 / 在跑，都回 200，结论在 `data_ingest.libraries[0]`（形状同 §4.5.3 的
+`data_ingest`）：
+
+```json
+{ "refno": "24381/535", "dbnum": 7997,
+  "data_ingest": { "enabled": true, "libraries": [ {
+    "dbnum": 7997, "verdict": "missing", "missing_reason": "never_ingested", "checked": 0, "missing": 0, "truncated": false,
+    "action": "enqueued", "intent": "first_import", "task_id": "db-20261119-153012-a1b2",
+    "prerequisites": [ { "dbnum": 8191, "task_id": "db-20261119-153012-c3d4" } ],
+    "released_under_pause": true, "reason": null,
+    "message": "这个库没有入库数据，已排入库（首次导入，整库，任务 db-20261119-153012-a1b2）；一并带出前置库 8191（任务 db-20261119-153012-c3d4）；队列暂停中，节点带出的这几批照样放行，其余批次仍等恢复",
+    "applied_sesno": 0, "file_latest_sesno": 447, "last_failure": null } ] } }
+```
+
+- 判定与只读检查和 §4.5.3 同一份、同一顺序；走到「可以排」才扫描入队，排上报 `enqueued`。这里不会出现 `would_enqueue`。
+- `enqueued` 时 `task_id` 是新排的一行，或并入的那一行（被暂停 / 挂起挡着、没带标记的排队行：并进去并打上标记）。区间已被
+  在跑 / 排着的批次覆盖时报 `already_queued` / `already_running`。`intent` 照落到的那一行报：并进整库重建的报 `reinitialize`。
+- `prerequisites` 是这次一并带出或并入的系统库批次（第一次入库时系统库先行，ADR-025）。
+- 扫描之后才知道的门（找不到文件、同号多文件、文件身份、回退、读不开、入库状态读写、前置系统库）只在这里出现。
+- 不重复：同一库已有在排 / 在跑的行时不再排，回执指向那条任务；连着点几次也只有一条。
+- 进度看 §4.4 的任务行（`data_progress`、`units_done` / `total_units` / `units_failed`）或 §4.8 的队列快照；
+  `/health.node_generate_ingest`（§4.1）列出此刻带着节点标记的库与最近几次判定。
+
+**错误**（信封同 §3；与 §4.5.3 同一套解析与映射）
+
+| HTTP | code | 场景 |
+|---|---|---|
+| 400 | `INVALID_REFNO` | `refno` 缺失、为空或解不出 |
+| 404 | `REFNO_NOT_FOUND` | 库文件最新会话上没有这个元素；或它解出的库不在当前 MDB、不是设计库 |
+| 503 | `SOURCE_NOT_FOUND` | 直读树或库文件打不开 |
+| 500 | `internal` | 其余 |
+
+请求体不是 JSON（或没带 `Content-Type: application/json`）时由框架直接回 4xx，不带信封。旧后端没有这条路由（裸 404）：
+客户端按「排不了」处理，模型照常生成。
 
 ### 4.6 `GET /api/v1/update/pending-units` — 待重试模型单元（已退役，ADR-072 D5）
 
@@ -1431,6 +1576,9 @@ plant3d-web 的 `/api/room/*` 与 `/api/room-tree/*` 属于另一套旧后端，
   `queue_control:main`（与水位同库，不进队列表），**活过重启**：重启后 worker 起跑
   前恢复它，队列重建完成也不开吃，直到 `resume`。
 - `POST /queue/resume` → `{ "paused": false }`：恢复出队并立即唤醒 worker。
+- 暂停的一个例外（2026-11-19，Spec 041，ADR-011 文末修订、ADR-103 决策 3）：人在节点上确认「先解析保存」（§4.5.4）排进来
+  的库，它的排队行带着节点来源标记，暂停时照样出队；阶段早于某条带标记排队行的行（随它带出的系统库）也放行。别的行
+  照旧不出队，持久化的暂停标志不改，做完仍是暂停。标记只在内存里，重启后不再放行。被放行的排队行带 `pause_release`（见下）。
 - 没有单条取消：队列是派生态，从队里移掉一行不会推水位，下一轮轮询照样把它发现
   回来——那是个会自己撤销的按钮（ADR-011 §9）。
 
@@ -1465,6 +1613,24 @@ plant3d-web 的 `/api/room/*` 与 `/api/room-tree/*` 属于另一套旧后端，
     "start_sesno": 12, "end_sesno": 15 }
 ] }
 ```
+
+2026-11-19 起（Spec 041），`rows[]` 每行按 `task_id` 并上任务行的几格与面板队列表要的注记；`QueueRow` 本身不加字段
+（日志与别的读者还是原来的形状）。缺席的格子不写（不写 `null`）：
+
+| 字段 | 说明 |
+|---|---|
+| `stage` / `started_at` | 任务行的 `current_stage` / `started_at`（§4.4） |
+| `data_progress` / `units_done` / `total_units` / `units_failed` | 任务行的入库进度（§4.4「入库进度」）；排着的行没有 |
+| `source` | 这一行是怎么来的：`node_generate`（节点带出，优先；带到整库重建行上也写它）/ `manual` / `rollback`（整库重建行是谁排的，同 `reinit_trigger`）/ `rescan`（重扫发现、还没有真实触发并进来，面板写「巡检」）/ `trigger`（真实触发：保存事件、人工执行、余量续跑） |
+| `origin` / `origin_refno` | 行上有节点来源时：`origin = "node_generate"`，`origin_refno` 是带出它的节点（`a/b`） |
+| `pause_release` | 队列暂停时这一排队行照样出队的缘由：`node_generate`（自己带着节点来源）/ `prerequisite`（阶段早于某条带标记的行）。没暂停、在跑的行都没有 |
+| `waiting_on` | 被阶段闸挡着时在等的库号：队里阶段比它早、还排着或在跑的库（挂起的不算，它们不会自己往前走），加上协调器记着的、挡在它之前的库（失败 / 停放）；没被挡时不写 |
+
+顶层多一块 `node_generate_ingest = { "active": [...] }`：此刻带着节点来源标记的库，每库一条
+`{dbnum, task_id, origin_refno, requested_at, state, prerequisites: {total, done, failed, running_dbnum}}`。`state` =
+`running` / `waiting_prerequisites`（被阶段闸挡着，或带出的系统库还没跑完）/ `queued`；`prerequisites` 按带出时记下的系统库
+任务号逐个查任务行：成了（含 `partial`）算 `done`，败了算 `failed`，在跑的报 `running_dbnum`，任务行已经不在的按做完算。
+与 `/health.node_generate_ingest.active`（§4.1）同一个构造。老后端没有这些格子，也没有这一块。
 
 ### 4.8.1 `/health.batch_failures` — 数据批次连败账（进程内）
 
@@ -1971,7 +2137,8 @@ gen-model-v1 读透形态只存烘好的网格；PLINE 是目录 `SPRF.PSTR`（P
   不留投影）读它比读空集对。其余五档不许：读透的库从来不是权威；基线没落的库里没有已收尾的行（有也只是按需生成先写下的、
   没有水位作保，§4.5）；任务在飞时行可能写到一半；
   水位缺席 / 倒挂说明库行不可信。
-- **`memory` 库上的 `POST /model/generate`（旧名 `/model/ensure`）**：不等初始化队列、不进数据批次队列、不盖水位。ingest 的
+- **`memory` 库上的 `POST /model/generate`（旧名 `/model/ensure`）**：不等初始化队列、自己不进数据批次队列、不盖水位；
+  库里缺这个节点的数据时，入库只在人确认之后经 §4.5.4 排（整库，2026-11-19，Spec 041，ADR-103）。ingest 的
   内存路由以进程内投影为准；持久层是外部那台库时，每个发布的根另由写后台整根落库（2026-11-11 用户定：基线没落的库，
   按需生成的结果也会写进库，§4.5；内嵌 kv-mem 下只有投影）。read-through 则把同一候选投影逐根事务发布到 spawned/embedded
   kv-mem（仍不落 rocksdb），连同房间边（逐根回执不落库，ADR-079）。回执多四格：
