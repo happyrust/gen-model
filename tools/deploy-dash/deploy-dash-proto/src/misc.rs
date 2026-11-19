@@ -1,4 +1,4 @@
-//! 其余端点：`/v1/ping`、`/v1/info`、`/v1/config`、`/v1/config/project`、`/v1/fs/probe`、`/v1/dbnums`、`/v1/rooms`、
+//! 其余端点：`/v1/ping`、`/v1/info`、`/v1/config`、`/v1/config/project`、`/v1/fs/probe`、`/v1/e3d/*`、`/v1/dbnums`、`/v1/rooms`、
 //! `/v1/queue/*`、`/v1/refresh`、`/v1/debug/*`（只 mock），以及统一的错误体。
 
 use serde::{Deserialize, Serialize};
@@ -160,6 +160,35 @@ pub struct FsProbe {
     pub exists: bool,
     pub is_dir: bool,
     pub readable: bool,
+}
+
+/// `GET /v1/e3d/projects?root=<E3D 根目录>`：根目录下认得出的 E3D 工程（文件夹里有 `xxx000\xxxsys` 系统库），
+/// 按名字排。只回这些文件夹的名字和代码，别的子目录和文件一概不回。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E3dProjectList {
+    pub schema: u32,
+    pub agent_version: String,
+    pub root: String,
+    pub projects: Vec<E3dProject>,
+}
+
+/// 一个 E3D 工程。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E3dProject {
+    /// 根目录下的文件夹名，即 `[project] name`。
+    pub name: String,
+    /// 三位工程代码，大写（`acw000` 的 `ACW`）。
+    pub code: String,
+}
+
+/// `GET /v1/e3d/mdbs?root=<E3D 根目录>&project=<文件夹名>`：这个工程的系统库里声明的 MDB，
+/// 名字不带前导 `/`、按名字排。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E3dMdbList {
+    pub schema: u32,
+    pub agent_version: String,
+    pub project: String,
+    pub mdbs: Vec<String>,
 }
 
 /// 一个库（面板 `model::DbnumRow`）。

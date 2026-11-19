@@ -45,7 +45,7 @@
 | 422 | 升级分块收齐但 SHA-256 校验失败（`hash_mismatch`），服务端会删除 `.part` |
 | 501 | 这一版不支持（`not_supported`）：后端不支持单独停服务时，或非可安全中断阶段的取消任务 |
 | 503 | 代理刚起、还没有第一份快照（`not_ready`） |
-| 504 | `/v1/fs/probe` 5 秒没探完（掉线的网络盘） |
+| 504 | `/v1/fs/probe` 5 秒没探完（掉线的网络盘）；`/v1/e3d/projects` 10 秒、`/v1/e3d/mdbs` 60 秒没读完 |
 | 507 | 磁盘空间不足（`disk_full`） |
 
 ### 1.2 错误体 `ErrorBody`
@@ -112,6 +112,8 @@
 | `PUT /v1/upgrade/sessions/<id>/blobs/<sha256>?offset=<n>` | 自动升级：分块传内容（上限 **8 MiB**） | `UpgradeBlobAck` | `upgrade-blob-ack.json` |
 | `GET /v1/upgrade/history?limit=10` | 自动升级：最近升级 / 换回历史 | `UpgradeHistory` | `upgrade-history.json` |
 | `GET /v1/fs/probe?path=` | 探服务器上的一个路径 | `FsProbe` | `fs-probe.json` |
+| `GET /v1/e3d/projects?root=` | E3D 根目录下认得出的工程（创建站点的下拉框） | `E3dProjectList` | `e3d-projects.json` |
+| `GET /v1/e3d/mdbs?root=&project=` | 一个工程系统库里的 MDB | `E3dMdbList` | `e3d-mdbs.json` |
 | `POST /v1/refresh` | 马上采一次样（`Command::RefreshNow`）〔新增〕 | 202 `OkResponse` | `refresh.json` |
 | `POST /v1/debug/fault` | 注入故障（**只 mock**） | `DebugResponse` | `debug-fault.json`（请求）、`debug-response.json` |
 | `POST /v1/debug/fixture` | 切固定场景（**只 mock**）〔新增〕 | `DebugResponse` | `debug-fixture.json`（请求） |
@@ -333,6 +335,15 @@
 
 `FsProbe { path, exists, is_dir, readable }`。**只探这三样，不列目录、不回文件名和大小**〔出入：设计稿回 `dir_count` 和最多 5 个子目录名 `sample`，按派工去掉〕。`readable`：目录以读权限打开句柄（要的是「列目录」的权限，但不真去列），文件以读打开。`path` 要是完整路径；不收 UNC（`\\服务器\共享`）和设备路径（`\\?\`、`\\.\`）——探 UNC 会让代理去连别的机器、还可能交出账户凭据；有控制字符、超过 1024 字 → 400。5 秒没探完 → 504。
 
+### 6.4.1 `GET /v1/e3d/projects?root=<E3D 根目录>`、`GET /v1/e3d/mdbs?root=<E3D 根目录>&project=<文件夹名>`〔新增〕
+
+创建站点时「工程名称」「MDB 名称」两个下拉框的选项。和 6.4 不列目录的规矩比，放开的只有一样：根目录下**认得出的 E3D 工程**的文件夹名——文件夹里要有 `xxx000\xxxsys`（三位字母数字加 `000` 的子目录、里面同代码的 `xxxsys` 文件，不分大小写）；别的子目录、文件名、大小一概不回。
+
+- `projects` → `E3dProjectList { root, projects: [E3dProject { name, code }] }`：`name` 是文件夹名（写进 `[project] name`），`code` 是三位工程代码（大写）；按名字排（不分大小写），最多看根目录下前 4000 项。
+- `mdbs` → `E3dMdbList { project, mdbs }`：用和后端同一份读库代码（`e3d-io`）扫系统库里名词为 `MDB` 的元素，回名字（不带前导 `/`、按名字排，带 `"`、`\`、`/`、控制字符的不回）。按系统库文件的大小和修改时间缓存，文件一变就重读。
+- 两个都要令牌，免令牌模式也一样（同 6.4）。`root` 的规矩同 6.4 的 `path`，配了 `browse_roots` 时要在里面，否则 403。`project` 要是一段文件夹名（不带 `\`、`/`、`:`，不是 `.`、`..`）。根目录读不了、工程里没有系统库、系统库读不出来 → 400 带原因；`projects` 10 秒、`mdbs` 60 秒没读完 → 504。
+- 老代理没有这两个端点（404）：面板不出下拉框，照旧手填。
+
 ### 6.5 `POST /v1/refresh`〔新增〕
 
 让后端马上采一次样（`Command::RefreshNow`），回 202 `{ ok: true }`。结果看下一份快照。
@@ -373,7 +384,7 @@
 
 ### 6.10 免令牌模式与跨源（`no_auth` / `cors_origins`）
 
-- `agent.toml` 中 `no_auth = true`（缺省 `false`）：仅放行只读 `GET` 接口；写接口（`POST` / `PUT` 等）仍强制要求 `Bearer` 令牌。免令牌模式下**不输出任何 CORS 应答头**（含 `OPTIONS`）。
+- `agent.toml` 中 `no_auth = true`（缺省 `false`）：仅放行只读 `GET` 接口（读磁盘的 `/v1/fs/probe`、`/v1/e3d/*` 除外，照旧要令牌）；写接口（`POST` / `PUT` 等）仍强制要求 `Bearer` 令牌。免令牌模式下**不输出任何 CORS 应答头**（含 `OPTIONS`）。
 - 令牌模式下按 `cors_origins` 控制跨源：空列表放行所有 `Origin`（`*`）；非空列表仅对命中来源回显 `Access-Control-Allow-Origin` 并带 `Vary: Origin`。允许的请求头含 `Authorization, Content-Type, X-Client, X-Upgrade-Key-Id, X-Upgrade-Nonce, X-Upgrade-Signature`。
 
 ### 6.11 `GET /v1/rooms?fresh=0|1`〔新增〕

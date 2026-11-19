@@ -490,19 +490,28 @@
         <label for="site-stack-name">站点名称</label><input type="text" id="site-stack-name" placeholder="如 local-site">
         <label for="site-e3d-root">E3D 根目录</label>
         <div class="field-row">
-          <input type="text" id="site-e3d-root" placeholder="如 D:\AVEVA\Projects\E3D3.1">
+          <input type="text" id="site-e3d-root" placeholder="如 D:\AVEVA\Projects\E3D3.1" onchange="loadSiteProjects()">
           <button type="button" onclick="probeSitePath()">检测目录</button>
         </div>
         <div id="site-probe-msg" class="field-msg" role="status"></div>
-        <label for="site-name">工程名称</label><input type="text" id="site-name" placeholder="如 AvevaPlantSample">
-        <label for="site-dir">工程子目录（可选）</label><input type="text" id="site-dir" placeholder="留空表示直接使用 E3D 根目录">
+        <label for="site-name">工程名称</label>
+        <div class="field-row">
+          <input type="text" id="site-name" placeholder="如 AvevaPlantSample" onchange="onSiteProjectEdited()">
+          <div class="select-wrap pick-wrap hidden" id="site-name-pick-wrap"><select id="site-name-pick" aria-label="从 E3D 根目录里选工程" onchange="pickSiteProject(this.value)"></select></div>
+        </div>
+        <label for="site-dir">工程子目录（可选）</label><input type="text" id="site-dir" placeholder="留空表示直接使用 E3D 根目录" onchange="onSiteProjectEdited()">
         <label for="site-code">工程代号</label><input type="text" id="site-code" placeholder="如 9002">
         <label for="site-version">E3D 版本</label>
         <div class="select-wrap"><select id="site-version">
           <option value="e3d31">e3d31</option>
           <option value="e3d210">e3d210</option>
         </select></div>
-        <label for="site-mdb">MDB 名称</label><input type="text" id="site-mdb" placeholder="如 ALL">
+        <label for="site-mdb">MDB 名称</label>
+        <div class="field-row">
+          <input type="text" id="site-mdb" placeholder="如 ALL" onchange="syncSiteMdbPick()">
+          <div class="select-wrap pick-wrap hidden" id="site-mdb-pick-wrap"><select id="site-mdb-pick" aria-label="从工程的系统库里选 MDB" onchange="pickSiteMdb(this.value)"></select></div>
+        </div>
+        <div id="site-mdb-msg" class="field-msg" role="status"></div>
         <label for="site-loopback">访问范围</label>
         <div class="select-wrap"><select id="site-loopback">
           <option value="true">只有本机（127.0.0.1）</option>

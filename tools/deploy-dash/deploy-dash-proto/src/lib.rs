@@ -66,6 +66,10 @@ pub mod paths {
     pub const CONFIG_PROJECT: &str = "/v1/config/project";
     /// `?path=<路径>`
     pub const FS_PROBE: &str = "/v1/fs/probe";
+    /// `?root=<E3D 根目录>`
+    pub const E3D_PROJECTS: &str = "/v1/e3d/projects";
+    /// `?root=<E3D 根目录>&project=<文件夹名>`
+    pub const E3D_MDBS: &str = "/v1/e3d/mdbs";
     /// `POST`：马上采一次样（面板 `Command::RefreshNow`）。
     pub const REFRESH: &str = "/v1/refresh";
     /// 只 mock。
@@ -104,6 +108,8 @@ pub mod fixtures {
     pub const CONFIG: &str = include_str!("../tests/fixtures/config.json");
     pub const CONFIGURE_REQUEST: &str = include_str!("../tests/fixtures/configure-request.json");
     pub const FS_PROBE: &str = include_str!("../tests/fixtures/fs-probe.json");
+    pub const E3D_PROJECTS: &str = include_str!("../tests/fixtures/e3d-projects.json");
+    pub const E3D_MDBS: &str = include_str!("../tests/fixtures/e3d-mdbs.json");
     pub const DBNUMS: &str = include_str!("../tests/fixtures/dbnums.json");
     /// 一份 `ok` 的房间清单，带各种边角行（名称为空、所在库未知、不同库同房间号、0 构件、构件数未知）。
     pub const ROOMS: &str = include_str!("../tests/fixtures/rooms.json");

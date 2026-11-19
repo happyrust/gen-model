@@ -67,6 +67,7 @@ async function connectSiteTarget() {
       throw new Error('服务端返回了不兼容的协议版本');
     }
     fillSiteFormFromConfig(cfg, st);
+    loadSiteProjects();
     const rtt = Math.max(1, Math.round(performance.now() - t0));
     msg.className = 'field-msg ok';
     msg.textContent = `✓ 已连接 (${base || location.origin} · agent ${ping.agent_version || ''} · ${info.backend || ''} · ${rtt} ms)，已读取配置`;
@@ -88,11 +89,13 @@ async function openSiteModal() {
   byId('site-target-host').value = activeBase ? hostOf(activeBase) : '';
   byId('site-target-token').value = activeBase ? getActiveToken() : '';
   setSiteRooms(undefined);
+  resetSitePicks();
   showModal('site-modal');
   try {
     const cfg = await api('/v1/config', {}, base);
     if (base !== activeBase || ep !== switchEpoch) return;
     fillSiteFormFromConfig(cfg, lastStatus);
+    loadSiteProjects();
   } catch (_) {}
 }
 
@@ -133,6 +136,7 @@ async function probeSitePath() {
     if (r.exists && r.is_dir && r.readable) {
       el.className = 'field-msg ok';
       el.textContent = '✓ 目标服务器目录存在且可读';
+      loadSiteProjects();
     } else if (r.exists && !r.is_dir) {
       el.className = 'field-msg err';
       el.textContent = '✕ 该路径是文件而不是目录';
@@ -145,6 +149,127 @@ async function probeSitePath() {
     el.className = 'field-msg err';
     el.textContent = '检测失败: ' + e.message;
   }
+}
+
+// 「工程名称」「MDB 名称」右边的下拉框：E3D 根目录里认得出的工程、所选工程系统库里的 MDB（GET /v1/e3d/*）。
+// 两个输入框照旧能手填；目标代理太老、没有这两个接口（404）时不出下拉框。
+let siteProjSeq = 0, siteMdbSeq = 0, siteProjects = [], siteMdbs = [];
+
+function setSiteFieldMsg(id, cls, text) {
+  const el = byId(id);
+  el.className = cls ? 'field-msg ' + cls : 'field-msg';
+  el.textContent = text;
+}
+
+function fillSitePick(id, items, head) {
+  const sel = byId(id);
+  sel.textContent = '';
+  for (const [value, label] of [['', head]].concat(items)) {
+    const o = document.createElement('option');
+    o.value = value;
+    o.textContent = label;
+    sel.appendChild(o);
+  }
+  sel.value = '';
+  setHidden(id + '-wrap', !items.length);
+}
+
+function siteProjectFolder() {
+  return byId('site-dir').value.trim() || byId('site-name').value.trim();
+}
+
+function resetSitePicks() {
+  siteProjSeq++;
+  siteMdbSeq++;
+  siteProjects = [];
+  siteMdbs = [];
+  fillSitePick('site-name-pick', [], '');
+  fillSitePick('site-mdb-pick', [], '');
+  setSiteFieldMsg('site-mdb-msg', '', '');
+}
+
+async function loadSiteProjects() {
+  const seq = ++siteProjSeq;
+  siteProjects = [];
+  fillSitePick('site-name-pick', [], '');
+  const root = byId('site-e3d-root').value.trim();
+  const { base, tok, raw } = getSiteTarget();
+  if (!root || (raw && !base && raw !== 'local' && raw !== 'current')) return loadSiteMdbs();
+  const ep = switchEpoch;
+  try {
+    const r = await api('/v1/e3d/projects?root=' + encodeURIComponent(root), { silentAuth: true }, base, tok);
+    if (seq !== siteProjSeq || ep !== switchEpoch) return;
+    const list = Array.isArray(r && r.projects) ? r.projects : [];
+    siteProjects = list.map(p => p.name);
+    fillSitePick('site-name-pick', list.map(p => [p.name, p.code ? `${p.name}（${p.code}）` : p.name]), `选工程（${list.length} 个）`);
+    syncSiteProjectPick();
+    if (list.length) setSiteFieldMsg('site-probe-msg', 'ok', `✓ 找到 ${list.length} 个 E3D 工程，可在「工程名称」右边下拉选`);
+    else setSiteFieldMsg('site-probe-msg', 'warn', '这个目录下没找到 E3D 工程（工程文件夹里要有 xxx000\\xxxsys）；E3D 根目录要填各工程文件夹的上一级');
+  } catch (e) {
+    if (seq !== siteProjSeq || ep !== switchEpoch) return;
+    if (!(e && e.status === 404)) setSiteFieldMsg('site-probe-msg', 'err', '✕ 列工程失败: ' + e.message);
+  }
+  loadSiteMdbs();
+}
+
+function syncSiteProjectPick() {
+  const folder = siteProjectFolder().toLowerCase();
+  byId('site-name-pick').value = siteProjects.find(n => n.toLowerCase() === folder) || '';
+}
+
+function onSiteProjectEdited() {
+  syncSiteProjectPick();
+  loadSiteMdbs();
+}
+
+function pickSiteProject(name) {
+  if (!name) return;
+  byId('site-name').value = name;
+  byId('site-dir').value = '';
+  loadSiteMdbs();
+}
+
+async function loadSiteMdbs() {
+  const seq = ++siteMdbSeq;
+  siteMdbs = [];
+  fillSitePick('site-mdb-pick', [], '');
+  setSiteFieldMsg('site-mdb-msg', '', '');
+  const root = byId('site-e3d-root').value.trim();
+  const folder = siteProjectFolder();
+  const { base, tok, raw } = getSiteTarget();
+  if (!root || !folder || (raw && !base && raw !== 'local' && raw !== 'current')) return;
+  const ep = switchEpoch;
+  setSiteFieldMsg('site-mdb-msg', '', `正在读 ${folder} 的 MDB …`);
+  try {
+    const q = '?root=' + encodeURIComponent(root) + '&project=' + encodeURIComponent(folder);
+    const r = await api('/v1/e3d/mdbs' + q, { silentAuth: true }, base, tok);
+    if (seq !== siteMdbSeq || ep !== switchEpoch) return;
+    siteMdbs = Array.isArray(r && r.mdbs) ? r.mdbs : [];
+    fillSitePick('site-mdb-pick', siteMdbs.map(m => [m, m]), `选 MDB（${siteMdbs.length} 个）`);
+    if (siteMdbs.length) syncSiteMdbPick();
+    else setSiteFieldMsg('site-mdb-msg', 'warn', `${folder} 的系统库里没有 MDB`);
+  } catch (e) {
+    if (seq !== siteMdbSeq || ep !== switchEpoch) return;
+    if (e && e.status === 404) setSiteFieldMsg('site-mdb-msg', '', '');
+    else setSiteFieldMsg('site-mdb-msg', 'err', '✕ 读 MDB 失败: ' + e.message);
+  }
+}
+
+// MDB 名字不分大小写（后端也这么认），前导 / 可写可不写。
+function syncSiteMdbPick() {
+  if (!siteMdbs.length) return;
+  const cur = byId('site-mdb').value.trim().replace(/^\/+/, '');
+  const hit = siteMdbs.find(m => m.toUpperCase() === cur.toUpperCase()) || '';
+  byId('site-mdb-pick').value = hit;
+  const folder = siteProjectFolder();
+  if (hit || !cur) setSiteFieldMsg('site-mdb-msg', 'ok', `✓ ${folder} 里有 ${siteMdbs.length} 个 MDB，可在右边下拉选`);
+  else setSiteFieldMsg('site-mdb-msg', 'warn', `${folder} 的系统库里没有叫 ${cur} 的 MDB，请从右边下拉选`);
+}
+
+function pickSiteMdb(name) {
+  if (!name) return;
+  byId('site-mdb').value = name;
+  syncSiteMdbPick();
 }
 
 async function createAndStartSite() {

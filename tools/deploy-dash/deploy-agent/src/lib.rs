@@ -11,6 +11,7 @@
 pub mod audit;
 pub mod backend;
 pub mod config;
+pub mod e3d_list;
 pub mod fsx;
 pub mod http;
 pub mod install;
