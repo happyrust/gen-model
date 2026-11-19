@@ -232,6 +232,13 @@ function readRoomsForm() {
   return roomsUpdate(lastConfigRooms, byId('cfg-room-enabled').checked, roomKeywordsParse(byId('cfg-room-keywords').value));
 }
 
+// 工程名锁没锁（GET …/config 的 project_name_locked，规范 042）：站点的名字就是工程名，建好以后不能改。
+// 锁着：输入框只读，下面说明原因。没锁、或者老版本的面板服务不报这一项：和以前一样随时能改
+function renderConfigNameLock(locked) {
+  byId('cfg-name').readOnly = locked;
+  byId('cfg-name-msg').textContent = locked ? '站点的名字就是工程名，建好以后不能改。要用别的工程，请新建一个站点。' : '';
+}
+
 // keepMsg 为 true：保存成功后紧接着的那次重新读取，读成功也留着按钮旁的提示（不然「已保存」刚显示就被清掉）
 async function loadConfig(keepMsg) {
   const base = activeBase, ep = switchEpoch;
@@ -267,6 +274,7 @@ async function loadConfig(keepMsg) {
     byId('cfg-port-fe').value = svcs.frontend || 3100;
     byId('cfg-loopback').value = String(!!(res.listen && res.listen.loopback_only));
     lastConfigGuard = res.guard || null;
+    renderConfigNameLock(res.project_name_locked === true);
     renderConfigExtras(res);
     renderConfigGroupStates(res.services);
     renderRoomsConfig(res.rooms);
@@ -417,6 +425,53 @@ async function waitJobDone(jobId, timeoutMs = 120000, overrideBase = null, overr
   throw new Error('等待后台任务超时');
 }
 
+// 这四个端口有没有撞上这台服务器上别的站点的服务端口（规范 042）。rows 是站点清单（GET /v1/sites 的 sites），
+// mine 是正在改的站点（'' = 默认站点），它自己的不算。撞了返回一句话（和那台服务器拒绝时说的一样），没撞返回空串。
+// 每个服务最多报一条。文件夹不在了的站点没有端口，不算；正在新建、还没进清单的站点要的端口，只有那台服务器知道
+function portsClashWithSites(svcs, rows, mine) {
+  const svcList = [['database', '数据库'], ['backend', '后端'], ['rs_server', 'rs-server'], ['frontend', '前端']];
+  const me = String(mine || '').toLowerCase();
+  const others = (Array.isArray(rows) ? rows : []).filter(r => r && r.ports && siteKey(r).toLowerCase() !== me);
+  const hits = [];
+  for (const [key, label] of svcList) {
+    const port = svcs[key];
+    for (const row of others) {
+      const used = svcList.find(([k]) => Number(row.ports[k]) === port);
+      if (!used) continue;
+      const who = row.name ? `站点「${row.name}」` : (row.is_default ? '默认站点（还没配置）' : '一个还没有名字的站点');
+      hits.push(`${label}端口 ${port} 已经是${who}的${used[1]}端口`);
+      break;
+    }
+  }
+  return hits.length ? `端口和别的站点冲突：${hits.join('；')}。换别的端口再保存` : '';
+}
+
+// 保存前先对照这台服务器上别的站点：现读一次站点清单，新端口撞了别的站点的服务端口就返回那句话，调用方不往下做。
+// 先在这里拦一下，是因为服务在运行时那台服务器不收端口设置（要先全部停止），撞没撞要等停了以后才知道。
+// 只有这台服务器上不止一个站点时才问；只有一个站点、或者面板服务不认多站点，什么都不发，和以前一样。
+// 读不到清单就不拦：写入时那台服务器还会对照一遍，以它为准
+async function sitePortsClashNow(svcs, base) {
+  if (!hasSitesCap() || !Array.isArray(siteRows) || siteRows.length < 2) return '';
+  const mine = curSite;
+  try {
+    const res = await api('/v1/sites', { silentAuth: true }, base);
+    if (!res || res.schema !== 1 || !Array.isArray(res.sites)) return '';
+    return portsClashWithSites(svcs, res.sites, mine);
+  } catch (_) {
+    return '';
+  }
+}
+
+// 保存被别的站点挡住时（规范 042：端口撞了、工程代号或名字重了、工程名锁着），接在那台服务器的原话后面的一句：
+// 这次保存做到了哪一步、服务是不是已经被这次操作停了。别的失败不接话，和以前一样
+function saveClashNote(e, portsSaved, stopped) {
+  const codes = ['site_port_conflict', 'site_code_taken', 'site_exists', 'site_name_readonly'];
+  if (!e || !codes.includes(e.code)) return '';
+  const wrote = portsSaved ? '服务端口与数据库设置已经保存，工程参数没有改' : '设置没有改动';
+  const now = stopped ? '；服务这次已经先停了：改好后再点「保存并重新部署」，或者先点「一键启动」把服务起回来' : '';
+  return `。${wrote}${now}。`;
+}
+
 async function saveConfigOnly() {
   if (cfgSaving) return;
   const msg = byId('cfg-msg');
@@ -441,13 +496,22 @@ async function saveConfigOnly() {
   const redeployBtn = byId('btn-save-redeploy');
   cfgSaving = true;
   if (redeployBtn) redeployBtn.disabled = true;
+  let portsSaved = false;
   try {
+    const clash = await sitePortsClashNow(svcs, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
+    if (clash) {
+      msg.className = 'form-msg field-msg err';
+      msg.textContent = clash;
+      return;
+    }
     msg.className = 'form-msg';
     msg.textContent = '1/2 正在保存服务端口与数据库设置…';
     await api('/v1/config/services', {
       method: 'PUT',
       body: JSON.stringify(svcs)
     }, base);
+    portsSaved = true;
     if (base !== activeBase || ep !== switchEpoch) return;
 
     msg.textContent = '2/2 正在保存工程参数并自检…';
@@ -467,7 +531,7 @@ async function saveConfigOnly() {
   } catch (e) {
     if (base !== activeBase || ep !== switchEpoch) return;
     msg.className = 'form-msg field-msg err';
-    msg.textContent = '保存失败: ' + e.message;
+    msg.textContent = '保存失败: ' + e.message + saveClashNote(e, portsSaved, false);
   } finally {
     cfgSaving = false;
     if (redeployBtn) redeployBtn.disabled = false;
@@ -499,7 +563,15 @@ async function saveAndRedeploy() {
   const base = activeBase, ep = switchEpoch;
   cfgSaving = true;
   if (btn) btn.disabled = true;
+  let stopped = false, portsSaved = false;
   try {
+    const clash = await sitePortsClashNow(svcs, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
+    if (clash) {
+      msg.className = 'form-msg field-msg err';
+      msg.textContent = clash;
+      return;
+    }
     const st = await api('/v1/status', {}, base);
     if (base !== activeBase || ep !== switchEpoch) return;
     const anyUp = (st.services || []).some(isLocalServiceRunning);
@@ -512,6 +584,7 @@ async function saveAndRedeploy() {
       }, base);
       if (base !== activeBase || ep !== switchEpoch) return;
       await waitJobDone(dj.job_id != null ? dj.job_id : (dj.job && dj.job.id != null ? dj.job.id : dj.id), 90000, base, null, ep);
+      stopped = true;
       if (base !== activeBase || ep !== switchEpoch) return;
     }
     msg.className = 'form-msg';
@@ -520,6 +593,7 @@ async function saveAndRedeploy() {
       method: 'PUT',
       body: JSON.stringify(svcs)
     }, base);
+    portsSaved = true;
     if (base !== activeBase || ep !== switchEpoch) return;
 
     msg.textContent = '3/4 正在保存工程参数并自检…';
@@ -545,7 +619,7 @@ async function saveAndRedeploy() {
   } catch (e) {
     if (base !== activeBase || ep !== switchEpoch) return;
     msg.className = 'form-msg field-msg err';
-    msg.textContent = '重新部署失败: ' + e.message;
+    msg.textContent = '重新部署失败: ' + e.message + saveClashNote(e, portsSaved, stopped);
   } finally {
     cfgSaving = false;
     if (btn) btn.disabled = false;

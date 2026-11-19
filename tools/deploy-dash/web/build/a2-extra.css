@@ -93,6 +93,7 @@
 .site-done{display:flex;flex-direction:column;gap:8px;line-height:1.6}
 .site-done strong{font-size:14px;font-weight:600}
 .site-done-cmd{min-height:0;resize:none;background:var(--soft)}
+#cfg-name[readonly]{background:var(--soft);color:var(--ink2)}
 .cfg-extra{display:flex;flex-direction:column;gap:12px;margin-top:16px}
 .cfg-section-box{padding:12px;border:1px solid var(--line);border-radius:var(--radius-lg);background:var(--side)}
 .cfg-section-title{margin-bottom:8px;font-size:12px;font-weight:500;color:var(--ink2)}
