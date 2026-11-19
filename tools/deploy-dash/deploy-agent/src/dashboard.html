@@ -615,7 +615,8 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
 /* 跳过去的分组停在按钮条下面 8px 处 */
 .cfg-group{scroll-margin-top:calc(var(--cfg-top,0px) + var(--cfg-bar,44px) + 8px);padding:14px 16px 16px;border:1px solid var(--line);border-radius:var(--radius-lg);background:var(--page);transition:border-color .3s,box-shadow .3s}
 .cfg-group.flash{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-line)}
-.cfg-group>.form-grid{max-width:640px}
+.cfg-group>.form-grid,#cfg-rooms>.form-grid{max-width:640px}
+.check[aria-disabled="true"]{opacity:.55;cursor:not-allowed}
 .cfg-group>.cfg-section-box{margin-top:14px}
 .cfg-group-head{display:flex;align-items:center;gap:10px;margin-bottom:14px}
 .cfg-group-ttl{display:flex;flex-direction:column;min-width:0;flex:1;line-height:1.35}
@@ -634,6 +635,7 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
 .room-sub{font-size:12px;color:var(--muted)}
 .room-err{font-size:12px;color:var(--bad-text);white-space:pre-wrap}
 .room-err.warn{color:var(--warn-text)}
+.room-err.off{color:var(--muted)}
 .room-pre{white-space:pre-line;line-height:1.6}
 .room-receipt{margin-top:6px;padding-top:6px;border-top:1px solid var(--line)}
 .st-pill.ok{background:var(--ok-bg);color:var(--ok-ink)}
@@ -1079,6 +1081,15 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
             </select></div>
             <label for="cfg-mdb">MDB 名称</label><input type="text" id="cfg-mdb" placeholder="如 ALL">
           </div>
+          <div id="cfg-rooms" class="hidden">
+            <div class="cfg-sub-title">房间</div>
+            <div class="form-grid">
+              <label for="cfg-room-enabled">房间开关</label>
+              <label class="check"><input type="checkbox" id="cfg-room-enabled" checked onchange="syncRoomsConfig()"><span>本站点有房间（没有房间的站点关掉）</span></label>
+              <label for="cfg-room-keywords">房间名称关键字</label><input type="text" id="cfg-room-keywords" placeholder="名称里带这些字的节点算房间，多个用逗号隔开，如 -RM">
+              <div id="cfg-room-note" class="field-msg"></div>
+            </div>
+          </div>
           <div id="cfg-drift-box" class="cfg-section-box hidden">
             <div class="cfg-section-title">两边配置差异（stack.toml 与后端 DbOption.toml）</div>
             <table class="cfg-drift-table">
@@ -1201,6 +1212,7 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
           <input type="number" id="site-port-rs" min="1" max="65535" aria-label="rs-server 端口" data-tip="rs-server 端口" placeholder="rs 9098">
           <input type="number" id="site-port-fe" min="1" max="65535" aria-label="前端端口" data-tip="前端端口" placeholder="前端 3100">
         </div>
+        <label class="check" id="site-room-wrap"><input type="checkbox" id="site-room-enabled" checked><span>本站点有房间（没有房间的站点不勾，后端就不建房间模型）</span></label>
         <label class="check"><input type="checkbox" id="site-reset-work" checked><span>重建底层 DbOption.toml（按新站点配置重新生成）</span></label>
       </div>
       <div id="site-msg" class="form-msg" role="status"></div>
@@ -3867,7 +3879,7 @@ function roomRuleText(r) {
   return `现行规则：${parts.join('；')}`;
 }
 // 房间卡片要显示的几行：tone 色调（ok / busy / bad / warn / off）、badge 状态词、headline、counts、
-// phase（进行中时的「当前阶段：…」）、error（未通过 / 有缺口 / 不支持时的原因）、empty（0 间房时的说明：三个数一行、
+// phase（进行中时的「当前阶段：…」）、error（未通过 / 有缺口 / 不支持 / 已关闭时的原因）、empty（0 间房时的说明：三个数一行、
 // 现行规则一行）、receipt（最近一次回执：标题一行，清理 / 重新生成 / 重算各一行，没做成的再加一行原因）、
 // hint（回执没做完时该怎么办）、hintBad（提示用红色还是黄色）。
 function roomView(b) {
@@ -3892,7 +3904,7 @@ function roomView(b) {
   if (busy) headline = !phaseWord ? '初始化中' : !progress ? `初始化中 · ${phaseWord}` : `初始化中 · ${phaseWord} ${done} / ${total}`;
   else if (empty) headline = '没有符合规则的房间';
   const phase = (!busy || !phaseWord) ? '' : !progress ? `当前阶段：${phaseWord}` : `当前阶段：${phaseWord}，${progress}`;
-  let error = (status === 'blocked' || status === 'degraded' || status === 'unsupported') ? (b.room_error || (b.room_problems && b.room_problems[0]) || '') : '';
+  let error = (status === 'blocked' || status === 'degraded' || status === 'unsupported' || status === 'disabled') ? (b.room_error || (b.room_problems && b.room_problems[0]) || '') : '';
   const emptyLines = [];
   if (empty) {
     emptyLines.push(roomFunnelText(b.room_funnel, b.room_rule));
@@ -3949,7 +3961,7 @@ function renderRoom(st) {
   setText('room-line', v.headline);
   setText('room-phase', v.phase);
   err.textContent = v.error;
-  err.className = 'room-err' + (status === 'degraded' ? ' warn' : '');
+  err.className = 'room-err' + (status === 'degraded' ? ' warn' : status === 'disabled' ? ' off' : '');
   setRoomLines('room-empty', v.empty);
   setRoomLines('room-receipt', v.receipt);
   hint.textContent = v.hint;
@@ -3958,7 +3970,8 @@ function renderRoom(st) {
   const busy = !!activeJob(st);
   // 别处（另一个面板、命令行）发起的一趟还在做：再点后端也不收
   const running = !!(b.room_reinit && b.room_reinit.state === 'running');
-  setOff('btn-room-rebuild', !up || busy || running, !up ? '后端没在跑' : busy ? '有任务在跑' : running ? '重新初始化正在进行，做完才能再点' : '');
+  const never = status === 'disabled' ? '房间已关闭，在「设置 → 后端 → 房间」里可以打开' : status === 'unsupported' ? '这个后端不支持房间计算' : '';
+  setOff('btn-room-rebuild', !!never || !up || busy || running, never || (!up ? '后端没在跑' : busy ? '有任务在跑' : running ? '重新初始化正在进行，做完才能再点' : ''));
 }
 function renderTop(st) {
   const name = (st.stack && st.stack.name) || '';
@@ -5488,6 +5501,7 @@ function syncDbnumSel() {
   gateEl.classList.toggle('warn', degraded);
   setText('dbnum-room-gate-text', gate || (degraded ? '房间参照模型存在缺口。勾选确认后可以继续生成。' : ''));
   setHidden('room-allow-wrap', !degraded);
+  setText('dbnum-room-note', status === 'disabled' ? '本站点没有启用房间计算，生成模型时不算房间关系。' : '生成模型时会自动计算房间关系。');
   // 一趟重新初始化正在做：再点后端也不收，按钮先收起来（房间卡片上那个同样置灰）
   setHidden('btn-dbnum-rebuild', !!(b && b.room_reinit && b.room_reinit.state === 'running'));
   const cntEl = byId('dbnum-sel-count');
@@ -6285,6 +6299,8 @@ async function restartSingleService(svc) {
 // 设置（按服务分组）、端口校验与保存/重新部署
 // =========================================================================
 let lastConfigGuard = null;
+// 读到的房间配置（GET /v1/config 的 rooms）；老代理不报是 null，设置页那一块藏起来、请求体里不带
+let lastConfigRooms = null;
 
 // 设置页的分组：general 是对整套生效的通用项，其余与服务名一一对应
 const CFG_GROUPS = ['general', 'database', 'backend', 'rs_server', 'frontend'];
@@ -6455,6 +6471,64 @@ function renderConfigExtras(cfg) {
   }
 }
 
+// 房间名称关键字：逗号、分号、空白都算分隔，去掉空的、去重，先后不变。
+function roomKeywordsParse(text) {
+  const out = [];
+  for (const w of String(text == null ? '' : text).split(/[,，;；\s]+/)) {
+    if (w && !out.includes(w)) out.push(w);
+  }
+  return out;
+}
+// 和代理那边同一套规矩：至少一个、最多 16 个、每个最多 32 个字符、不许引号反斜杠控制字符。对的话是空串。
+function roomKeywordsError(words) {
+  if (!words.length) return '房间名称关键字至少要填一个（如 -RM）';
+  if (words.length > 16) return '房间名称关键字最多 16 个';
+  for (const w of words) {
+    if ([...w].length > 32) return `房间名称关键字「${w}」太长（最多 32 个字符）`;
+    if (/["\\\x00-\x1f\x7f]/.test(w)) return `房间名称关键字「${w}」不能含引号、反斜杠或控制字符`;
+  }
+  return '';
+}
+// 要并进 PUT /v1/config/services 的房间那几项。开关每次都写：站点的选择记在 stack.toml 里，重建工作目录也不丢。
+// 关键字改了才写，不把模板的缺省值钉进站点配置；空着的时候，房间关着、或本来就不知道关键字，就不写也不算错。
+// loaded 是读到的 { enabled, key_words }。返回 { body, err, changed }：changed 是和读到的比有没有改。
+function roomsUpdate(loaded, on, words) {
+  const old = Array.isArray(loaded.key_words) ? loaded.key_words : [];
+  const skip = !words.length && (!on || !old.length);
+  const err = skip ? '' : roomKeywordsError(words);
+  if (err) return { body: {}, err, changed: false };
+  const body = { room_enabled: on };
+  if (!skip && words.join('\n') !== old.join('\n')) body.room_key_words = words;
+  return { body, err: '', changed: on !== (loaded.enabled !== false) || !!body.room_key_words };
+}
+// 房间一块下面那一行：关着时说关了会怎样；开着时列出这里改不了的其余规则。rule 是后端报的现行规则（status.backend.room_rule）。
+function roomsConfigNote(on, rule) {
+  if (!on) return '关掉后后端不建房间模型、不算房间归属，房间清单为空；后端重启后生效。';
+  const parts = [];
+  if (rule && rule.room_noun) parts.push(`节点类型 ${rule.room_noun}`);
+  if (rule && rule.name_rule_text) parts.push(rule.name_rule_text);
+  if (rule && rule.panel_depth > 0) parts.push(`面板取房间节点下第 ${rule.panel_depth} 层`);
+  const fixed = parts.length ? `其余规则由后端内置、这里不改：${parts.join('；')}。` : '其余规则由后端内置、这里不改（后端运行后显示）。';
+  return `${fixed}改动在后端重启后生效。`;
+}
+function renderRoomsConfig(rooms) {
+  lastConfigRooms = rooms || null;
+  setHidden('cfg-rooms', !rooms);
+  if (!rooms) return;
+  byId('cfg-room-enabled').checked = rooms.enabled !== false;
+  byId('cfg-room-keywords').value = (rooms.key_words || []).join(', ');
+  syncRoomsConfig();
+}
+function syncRoomsConfig() {
+  const on = byId('cfg-room-enabled').checked;
+  byId('cfg-room-keywords').disabled = !on;
+  setText('cfg-room-note', roomsConfigNote(on, lastStatus && lastStatus.backend && lastStatus.backend.room_rule));
+}
+function readRoomsForm() {
+  if (!lastConfigRooms) return { body: {}, err: '', changed: false };
+  return roomsUpdate(lastConfigRooms, byId('cfg-room-enabled').checked, roomKeywordsParse(byId('cfg-room-keywords').value));
+}
+
 // keepMsg 为 true：保存成功后紧接着的那次重新读取，读成功也留着按钮旁的提示（不然「已保存」刚显示就被清掉）
 async function loadConfig(keepMsg) {
   const base = activeBase, ep = switchEpoch;
@@ -6492,6 +6566,7 @@ async function loadConfig(keepMsg) {
     lastConfigGuard = res.guard || null;
     renderConfigExtras(res);
     renderConfigGroupStates(res.services);
+    renderRoomsConfig(res.rooms);
     if (keepMsg !== true) msg.textContent = '';
   } catch (e) {
     if (base !== activeBase || ep !== switchEpoch) return;
@@ -6642,7 +6717,9 @@ async function saveConfigOnly() {
   const msg = byId('cfg-msg');
   const proj = readConfigForm();
   const svcs = readServicesForm();
-  const vErr = validateProjectAndPorts(proj, svcs, true, lastConfigGuard);
+  const rooms = readRoomsForm();
+  Object.assign(svcs, rooms.body);
+  const vErr = validateProjectAndPorts(proj, svcs, true, lastConfigGuard) || rooms.err;
   if (vErr) {
     msg.className = 'form-msg field-msg err';
     msg.textContent = vErr;
@@ -6679,7 +6756,7 @@ async function saveConfigOnly() {
     if (base !== activeBase || ep !== switchEpoch) return;
 
     msg.className = 'form-msg field-msg ok';
-    msg.textContent = '设置已保存并同步到底层配置';
+    msg.textContent = rooms.changed ? '设置已保存并同步到底层配置；房间设置在后端下次启动时生效' : '设置已保存并同步到底层配置';
     refreshNow(base);
     loadConfig(true);
   } catch (e) {
@@ -6698,7 +6775,9 @@ async function saveAndRedeploy() {
   const btn = byId('btn-save-redeploy');
   const proj = readConfigForm();
   const svcs = readServicesForm();
-  const vErr = validateProjectAndPorts(proj, svcs, true, lastConfigGuard);
+  const rooms = readRoomsForm();
+  Object.assign(svcs, rooms.body);
+  const vErr = validateProjectAndPorts(proj, svcs, true, lastConfigGuard) || rooms.err;
   if (vErr) {
     msg.className = 'form-msg field-msg err';
     msg.textContent = vErr;
@@ -6780,6 +6859,12 @@ function getSiteTarget() {
   return { base, tok, raw };
 }
 
+// rooms 是那台代理报的房间配置：undefined 是还没读到（照常可勾），null 是老代理不报（勾了也设不上，置灰）。
+function setSiteRooms(rooms) {
+  byId('site-room-enabled').checked = !rooms || rooms.enabled !== false;
+  setOff('site-room-wrap', rooms === null, rooms === null ? '那台服务器上的面板服务版本较旧，不能在这里设房间开关' : '');
+}
+
 function fillSiteFormFromConfig(cfg, st) {
   const p = (cfg && cfg.project) || {};
   const svcs = {};
@@ -6802,6 +6887,7 @@ function fillSiteFormFromConfig(cfg, st) {
   byId('site-port-be').value = svcs.backend || 8022;
   byId('site-port-rs').value = svcs.rs_server || 9098;
   byId('site-port-fe').value = svcs.frontend || 3100;
+  setSiteRooms((cfg && cfg.rooms) || null);
 }
 
 async function connectSiteTarget() {
@@ -6850,6 +6936,7 @@ async function openSiteModal() {
   byId('site-target-msg').className = 'field-msg';
   byId('site-target-host').value = activeBase ? hostOf(activeBase) : '';
   byId('site-target-token').value = activeBase ? getActiveToken() : '';
+  setSiteRooms(undefined);
   showModal('site-modal');
   try {
     const cfg = await api('/v1/config', {}, base);
@@ -6938,7 +7025,8 @@ async function createAndStartSite() {
     database_host: dbHost,
     database_user: dbUser,
     stack_name: byId('site-stack-name').value.trim() || null,
-    reset_work: byId('site-reset-work').checked
+    reset_work: byId('site-reset-work').checked,
+    room_enabled: byId('site-room-enabled').checked
   };
   if (dbPass) svcs.database_password = dbPass;
   const vErr = validateProjectAndPorts(proj, svcs, true, base === activeBase ? lastConfigGuard : null);

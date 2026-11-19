@@ -10,6 +10,12 @@ function getSiteTarget() {
   return { base, tok, raw };
 }
 
+// rooms 是那台代理报的房间配置：undefined 是还没读到（照常可勾），null 是老代理不报（勾了也设不上，置灰）。
+function setSiteRooms(rooms) {
+  byId('site-room-enabled').checked = !rooms || rooms.enabled !== false;
+  setOff('site-room-wrap', rooms === null, rooms === null ? '那台服务器上的面板服务版本较旧，不能在这里设房间开关' : '');
+}
+
 function fillSiteFormFromConfig(cfg, st) {
   const p = (cfg && cfg.project) || {};
   const svcs = {};
@@ -32,6 +38,7 @@ function fillSiteFormFromConfig(cfg, st) {
   byId('site-port-be').value = svcs.backend || 8022;
   byId('site-port-rs').value = svcs.rs_server || 9098;
   byId('site-port-fe').value = svcs.frontend || 3100;
+  setSiteRooms((cfg && cfg.rooms) || null);
 }
 
 async function connectSiteTarget() {
@@ -80,6 +87,7 @@ async function openSiteModal() {
   byId('site-target-msg').className = 'field-msg';
   byId('site-target-host').value = activeBase ? hostOf(activeBase) : '';
   byId('site-target-token').value = activeBase ? getActiveToken() : '';
+  setSiteRooms(undefined);
   showModal('site-modal');
   try {
     const cfg = await api('/v1/config', {}, base);
@@ -168,7 +176,8 @@ async function createAndStartSite() {
     database_host: dbHost,
     database_user: dbUser,
     stack_name: byId('site-stack-name').value.trim() || null,
-    reset_work: byId('site-reset-work').checked
+    reset_work: byId('site-reset-work').checked,
+    room_enabled: byId('site-room-enabled').checked
   };
   if (dbPass) svcs.database_password = dbPass;
   const vErr = validateProjectAndPorts(proj, svcs, true, base === activeBase ? lastConfigGuard : null);

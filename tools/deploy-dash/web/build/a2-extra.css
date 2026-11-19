@@ -83,7 +83,8 @@
 /* 跳过去的分组停在按钮条下面 8px 处 */
 .cfg-group{scroll-margin-top:calc(var(--cfg-top,0px) + var(--cfg-bar,44px) + 8px);padding:14px 16px 16px;border:1px solid var(--line);border-radius:var(--radius-lg);background:var(--page);transition:border-color .3s,box-shadow .3s}
 .cfg-group.flash{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-line)}
-.cfg-group>.form-grid{max-width:640px}
+.cfg-group>.form-grid,#cfg-rooms>.form-grid{max-width:640px}
+.check[aria-disabled="true"]{opacity:.55;cursor:not-allowed}
 .cfg-group>.cfg-section-box{margin-top:14px}
 .cfg-group-head{display:flex;align-items:center;gap:10px;margin-bottom:14px}
 .cfg-group-ttl{display:flex;flex-direction:column;min-width:0;flex:1;line-height:1.35}
@@ -102,6 +103,7 @@
 .room-sub{font-size:12px;color:var(--muted)}
 .room-err{font-size:12px;color:var(--bad-text);white-space:pre-wrap}
 .room-err.warn{color:var(--warn-text)}
+.room-err.off{color:var(--muted)}
 .room-pre{white-space:pre-line;line-height:1.6}
 .room-receipt{margin-top:6px;padding-top:6px;border-top:1px solid var(--line)}
 .st-pill.ok{background:var(--ok-bg);color:var(--ok-ink)}

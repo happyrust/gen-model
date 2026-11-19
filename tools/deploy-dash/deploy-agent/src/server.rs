@@ -2068,6 +2068,8 @@ async fn h_config_services(sh: &Arc<Shared>, req: &Request) -> Response {
                     "database_host": u.database_host,
                     "database_user": u.database_user,
                     "database_password_updated": u.database_password.as_deref().is_some_and(|p| !p.is_empty()),
+                    "room_enabled": u.room_enabled,
+                    "room_key_words": u.room_key_words,
                 }),
                 None,
                 None,

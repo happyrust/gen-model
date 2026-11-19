@@ -1,11 +1,11 @@
-//! `GET /v1/config`：配置摘要（设计 4.5），只给白名单字段。有 `stack.toml` 就读它（`[backend.env]`、`[rs_server.env]`、
-//! `config_set` 这些一概不读不发）；没有（mock、还没配置）就从最新快照里凑。
+//! `GET /v1/config`：配置摘要（设计 4.5），只给白名单字段。有 `stack.toml` 就读它（`[backend.env]`、`[rs_server.env]` 一概不读不发，
+//! `[backend.config_set]` 只读房间那两项）；没有（mock、还没配置）就从最新快照里凑。
 //! 以及 `PUT /v1/config/project` 的校验（REVIEW C9：`dir` 只能是一段名字、`code` 是整数）。
 
 use std::path::Path;
 
 use deploy_dash_proto as proto;
-use proto::{BackendConfigInfo, ConfigSummary, DatabaseConfigSummary, FsConfig, GuardConfig, InitConfig, ListenConfig, ProjectForm, ProjectInfo, ServiceConfig, SvcName};
+use proto::{BackendConfigInfo, ConfigSummary, DatabaseConfigSummary, FsConfig, GuardConfig, InitConfig, ListenConfig, ProjectForm, ProjectInfo, RoomsConfig, ServiceConfig, SvcName};
 
 use crate::backend::StackState;
 
@@ -51,6 +51,28 @@ fn read_toml_file(path: &Path) -> Option<toml::Table> {
 fn resolve_cfg_path(root: &Path, raw: &str) -> std::path::PathBuf {
     let p = Path::new(raw);
     if p.is_absolute() { p.to_path_buf() } else { root.join(p) }
+}
+
+/// 后端配置里管房间的两个键：本站点有没有房间、房间名称关键字。
+const ROOM_ENABLED_KEY: &str = "room_enabled";
+const ROOM_KEY_WORD_KEY: &str = "room_key_word";
+
+/// 房间那两项此刻算什么：生成的后端配置里写了就是它（后端读的就是这份），没生成或没写看
+/// `[backend.config_set]`（下次生成时带进去），再没有看模板；都没写就是有房间、关键字不知道。
+fn rooms_from(backend: Option<&toml::Table>, work_dbopt: &Path, root: &Path) -> RoomsConfig {
+    let config_set = backend.and_then(|b| b.get("config_set")).and_then(|v| v.as_table()).cloned();
+    let template = backend
+        .map(|b| text(b.get("config_template")))
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| read_toml_file(&resolve_cfg_path(root, s.trim())));
+    let sources: Vec<toml::Table> = [read_toml_file(work_dbopt), config_set, template.flatten()].into_iter().flatten().collect();
+    let first = |key: &str| sources.iter().find_map(|t| t.get(key).cloned());
+    RoomsConfig {
+        enabled: first(ROOM_ENABLED_KEY).and_then(|v| v.as_bool()).unwrap_or(true),
+        key_words: first(ROOM_KEY_WORD_KEY)
+            .and_then(|v| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()))
+            .unwrap_or_default(),
+    }
 }
 
 fn from_toml(t: &toml::Table, root: &Path) -> ConfigSummary {
@@ -134,6 +156,7 @@ fn from_toml(t: &toml::Table, root: &Path) -> ConfigSummary {
         },
         backend_config: BackendConfigInfo { generated: be_work_dbopt.is_file(), drift: Vec::new() },
         fs: FsConfig::default(),
+        rooms: rooms_from(section("backend"), &be_work_dbopt, root),
     }
 }
 
@@ -200,6 +223,75 @@ pub struct ServicesPortUpdate {
     pub database_user: Option<String>,
     #[serde(default)]
     pub database_password: Option<String>,
+    /// 本站点有没有房间；不传 = 不改。写进 `[backend.config_set]`，已生成的后端配置一并改。
+    #[serde(default)]
+    pub room_enabled: Option<bool>,
+    /// 房间名称关键字（含任一个即可）；不传 = 不改。写法同 `room_enabled`。
+    #[serde(default)]
+    pub room_key_words: Option<Vec<String>>,
+}
+
+/// 房间名称关键字：去掉两头空白、丢掉空的、去重。至少留一个，最多 16 个，每个最多 32 个字符；
+/// 不许有引号、反斜杠和控制字符（stack.ps1 的 TOML 读法只认一行写完的简单字符串）。
+fn check_room_key_words(words: &[String]) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for w in words.iter().map(|w| w.trim()).filter(|w| !w.is_empty()) {
+        if w.chars().count() > 32 {
+            return Err(format!("房间关键字「{w}」太长（最多 32 个字符）"));
+        }
+        if w.chars().any(|c| c.is_control() || c == '"' || c == '\\') {
+            return Err(format!("房间关键字「{w}」里不能有引号、反斜杠或控制字符"));
+        }
+        if !out.iter().any(|x| x == w) {
+            out.push(w.to_string());
+        }
+    }
+    if out.is_empty() {
+        return Err("房间关键字至少要有一个（如 -RM）".into());
+    }
+    if out.len() > 16 {
+        return Err("房间关键字最多 16 个".into());
+    }
+    Ok(out)
+}
+
+fn toml_str_array(items: &[String]) -> String {
+    format!("[{}]", items.iter().map(|s| toml_quote_str(s)).collect::<Vec<_>>().join(", "))
+}
+
+/// 一行里字符串和注释以外的方括号净开了几层：大于 0 就是数组没在这一行收口。
+fn open_brackets(text: &str) -> i32 {
+    let mut depth = 0;
+    let mut quote: Option<char> = None;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('"') if c == '\\' => {
+                chars.next();
+            }
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '#' => break,
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                _ => {}
+            },
+        }
+    }
+    depth
+}
+
+/// 第 `key_idx` 行那个值写到哪一行为止（不含）：多行数组要连着下面几行一起换掉；配不上右方括号就只算这一行。
+fn value_end(lines: &[String], key_idx: usize) -> usize {
+    let mut depth = lines[key_idx].split_once('=').map_or(0, |(_, v)| open_brackets(v));
+    let mut end = key_idx + 1;
+    while depth > 0 && end < lines.len() {
+        depth += open_brackets(&lines[end]);
+        end += 1;
+    }
+    if depth == 0 { end } else { key_idx + 1 }
 }
 
 fn set_toml_top_level_kv(src: &str, key: &str, value_literal: &str) -> String {
@@ -224,7 +316,9 @@ fn set_toml_top_level_kv(src: &str, key: &str, value_literal: &str) -> String {
     }
     let new_line = format!("{key} = {value_literal}");
     if let Some(i) = key_idx {
+        let end = value_end(&lines, i);
         lines[i] = new_line;
+        lines.drain(i + 1..end);
     } else {
         lines.insert(first_sec, new_line);
     }
@@ -424,6 +518,7 @@ pub fn update_services_toml_with_agent_port(stack_toml: &Path, u: &ServicesPortU
             Some(pass.to_string())
         }
     };
+    let room_words = u.room_key_words.as_deref().map(check_room_key_words).transpose()?;
     let def_path = stack_toml.with_file_name("stack.default.toml");
     let src = if stack_toml.is_file() {
         std::fs::read_to_string(stack_toml).map_err(|e| format!("读取 stack.toml 失败: {e}"))?
@@ -473,6 +568,15 @@ pub fn update_services_toml_with_agent_port(stack_toml: &Path, u: &ServicesPortU
             check_toml_safe_str("stack_name", name)?;
             next = set_toml_section_kv(&next, "stack", "name", &format!("\"{name}\""));
         }
+    }
+    if let Some(on) = u.room_enabled {
+        next = set_toml_section_kv(&next, "backend.config_set", ROOM_ENABLED_KEY, if on { "true" } else { "false" });
+    }
+    if let Some(words) = room_words.as_deref() {
+        next = set_toml_section_kv(&next, "backend.config_set", ROOM_KEY_WORD_KEY, &toml_str_array(words));
+    }
+    if u.room_enabled.is_some() || room_words.is_some() {
+        next.parse::<toml::Table>().map_err(|e| format!("加上房间设置后 stack.toml 读不回来（{e}），没有写入"))?;
     }
     std::fs::write(stack_toml, next.as_bytes()).map_err(|e| format!("写入 stack.toml 失败: {e}"))?;
     if let Some(root) = stack_toml.parent() {
@@ -530,6 +634,22 @@ pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String>
         check_toml_escapable_str("database.password", &db_pass)?;
     }
 
+    let config_set = sec("backend").and_then(|b| b.get("config_set")).and_then(|v| v.as_table());
+    let room_enabled = match config_set.and_then(|s| s.get(ROOM_ENABLED_KEY)) {
+        None => None,
+        Some(v) => Some(v.as_bool().ok_or("[backend.config_set] 的 room_enabled 要写 true 或 false")?),
+    };
+    let room_words = match config_set.and_then(|s| s.get(ROOM_KEY_WORD_KEY)) {
+        None => None,
+        Some(v) => {
+            let words: Vec<String> = v
+                .as_array()
+                .and_then(|a| a.iter().map(|x| x.as_str().map(str::to_string)).collect())
+                .ok_or("[backend.config_set] 的 room_key_word 要写成字符串数组，如 [\"-RM\"]")?;
+            Some(check_room_key_words(&words)?)
+        }
+    };
+
     let proj = sec("project");
     let e3d_root = proj.map(|p| text(p.get("e3d_root")).replace('\\', "/")).unwrap_or_default();
     let proj_name = proj.map(|p| text(p.get("name"))).unwrap_or_default();
@@ -582,6 +702,8 @@ pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String>
         if !db_pass.is_empty() { s = set_toml_top_level_kv(&s, "v_password", &toml_quote_str(&db_pass)); }
         s = set_toml_top_level_kv(&s, "http_api_addr", &format!("\"{bind_host}:{be_port}\""));
         s = set_toml_top_level_kv(&s, "server_release_ip", &format!("\"{bind_host}:{be_port}\""));
+        if let Some(on) = room_enabled { s = set_toml_top_level_kv(&s, ROOM_ENABLED_KEY, if on { "true" } else { "false" }); }
+        if let Some(words) = room_words.as_deref() { s = set_toml_top_level_kv(&s, ROOM_KEY_WORD_KEY, &toml_str_array(words)); }
         std::fs::write(&be_path, s.as_bytes()).map_err(|e| format!("写入 backend DbOption.toml 失败: {e}"))?;
     }
 
@@ -673,6 +795,8 @@ mod tests {
             database_host: Some("127.0.0.1".into()),
             database_user: Some("dbadmin".into()),
             database_password: Some("supersecret99".into()),
+            room_enabled: None,
+            room_key_words: None,
         };
         // stack_name 含反斜杠或引号：不能静默跳过，直接回 Err
         let inj = ServicesPortUpdate { stack_name: Some("bad\\".into()), ..base.clone() };
@@ -746,6 +870,70 @@ mod tests {
         assert_eq!(parsed_toml["database"]["user"].as_str(), Some("dom\\svc"));
         let parsed_dbopt: toml::Table = std::fs::read_to_string(dir.join("custom_work/be/DbOption.toml")).unwrap().parse().unwrap();
         assert_eq!(parsed_dbopt["v_password"].as_str(), Some(special_pass));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_room_switch_lands_in_config_set_and_the_generated_backend_config() {
+        let dir = std::env::temp_dir().join(format!("deploy-agent-stackcfg-rooms-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("work/backend")).unwrap();
+        std::fs::create_dir_all(dir.join("templates")).unwrap();
+        let toml_p = dir.join("stack.toml");
+        let dbopt_p = dir.join("work/backend/DbOption.toml");
+        std::fs::write(&toml_p, "[database]\nport = 8009\n[backend]\nport = 8022\nconfig_template = \"templates/DbOption.toml\"\n[rs_server]\nport = 9098\n[frontend]\nport = 3100\n").unwrap();
+        std::fs::write(dir.join("templates/DbOption.toml"), "room_key_word = [\"-TPL\"]\n").unwrap();
+
+        // 没生成后端配置、也没写 config_set：按模板，模板没写开关就是开
+        let rooms = summary(&toml_p, &dir, None, &[], "0.1.0").rooms;
+        assert_eq!((rooms.enabled, rooms.key_words), (true, vec!["-TPL".to_string()]));
+
+        // 生成的后端配置优先（后端读的是它）；多行数组也整段换掉
+        std::fs::write(&dbopt_p, "room_key_word = [\n  \"-RM\",\n]\nv_port = 8009\n\n[rvm_check]\nenabled = true\n").unwrap();
+        assert_eq!(summary(&toml_p, &dir, None, &[], "0.1.0").rooms.key_words, vec!["-RM".to_string()]);
+
+        let base = ServicesPortUpdate { database: 8009, backend: 8022, rs_server: 9098, frontend: 3100, ..Default::default() };
+        let off = ServicesPortUpdate { room_enabled: Some(false), room_key_words: Some(vec![" -RM ".into(), String::new(), "-RM".into(), "房间".into()]), ..base.clone() };
+        update_services_toml_with_agent_port(&toml_p, &off, Some(8600)).unwrap();
+        let stack: toml::Table = std::fs::read_to_string(&toml_p).unwrap().parse().unwrap();
+        let set = stack["backend"]["config_set"].as_table().unwrap();
+        assert_eq!(set["room_enabled"].as_bool(), Some(false));
+        assert_eq!(set["room_key_word"], toml::Value::Array(vec!["-RM".into(), "房间".into()]));
+        assert_eq!(stack["backend"]["port"].as_integer(), Some(8022), "[backend] 那一节原样留着");
+        let dbopt: toml::Table = std::fs::read_to_string(&dbopt_p).unwrap().parse().unwrap();
+        assert_eq!(dbopt["room_enabled"].as_bool(), Some(false));
+        assert_eq!(dbopt["room_key_word"], toml::Value::Array(vec!["-RM".into(), "房间".into()]));
+        assert_eq!((dbopt["v_port"].as_integer(), dbopt["rvm_check"]["enabled"].as_bool()), (Some(8009), Some(true)));
+        let rooms = summary(&toml_p, &dir, None, &[], "0.1.0").rooms;
+        assert_eq!((rooms.enabled, rooms.key_words), (false, vec!["-RM".to_string(), "房间".to_string()]));
+
+        // 只改开关：关键字不动；再保存一次 config_set 里不会多出重复的键
+        let on = ServicesPortUpdate { room_enabled: Some(true), ..base.clone() };
+        update_services_toml_with_agent_port(&toml_p, &on, Some(8600)).unwrap();
+        update_services_toml_with_agent_port(&toml_p, &on, Some(8600)).unwrap();
+        let saved = std::fs::read_to_string(&toml_p).unwrap();
+        assert_eq!(saved.matches("room_enabled").count(), 1);
+        let rooms = summary(&toml_p, &dir, None, &[], "0.1.0").rooms;
+        assert_eq!((rooms.enabled, rooms.key_words.len()), (true, 2));
+
+        // 关键字不合规矩：一个不写、整份不动
+        let before = std::fs::read_to_string(&toml_p).unwrap();
+        for bad in [vec![], vec!["  ".to_string()], vec!["a\"b".to_string()], vec!["a\\b".to_string()], vec!["x".repeat(33)]] {
+            let upd = ServicesPortUpdate { room_key_words: Some(bad.clone()), ..base.clone() };
+            assert!(update_services_toml_with_agent_port(&toml_p, &upd, Some(8600)).is_err(), "{bad:?}");
+        }
+        assert_eq!(std::fs::read_to_string(&toml_p).unwrap(), before);
+
+        // 重建工作目录：生成的后端配置删掉，开关记在 config_set 里等下次生成
+        let reset = ServicesPortUpdate { room_enabled: Some(false), reset_work: true, ..base.clone() };
+        update_services_toml_with_agent_port(&toml_p, &reset, Some(8600)).unwrap();
+        assert!(!dbopt_p.exists());
+        assert!(!summary(&toml_p, &dir, None, &[], "0.1.0").rooms.enabled);
+
+        // 请求体里没有这两项（老面板）：照旧只改端口
+        let old_panel: ServicesPortUpdate = serde_json::from_str(r#"{"database":8009,"backend":8022,"rs_server":9098,"frontend":3100}"#).unwrap();
+        assert_eq!((old_panel.room_enabled, old_panel.room_key_words), (None, None));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

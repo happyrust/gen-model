@@ -503,7 +503,7 @@ pub fn room_view(b: &BackendHealth) -> RoomView {
     } else {
         format!("当前阶段：{phase_word}，{progress}")
     };
-    let mut error = if matches!(status, "blocked" | "degraded" | "unsupported") {
+    let mut error = if matches!(status, "blocked" | "degraded" | "unsupported" | "disabled") {
         if b.room_error.is_empty() { b.room_problems.first().cloned().unwrap_or_default() } else { b.room_error.clone() }
     } else {
         String::new()

@@ -214,6 +214,11 @@ fn config_probe_dbnums_queue_refresh() {
     legacy.as_object_mut().unwrap().remove("database");
     let c_legacy: ConfigSummary = decode(&legacy.to_string()).unwrap();
     assert_eq!((c_legacy.database.host.as_str(), c_legacy.database.password_set), ("127.0.0.1", false));
+    assert_eq!((c.rooms.enabled, c.rooms.key_words.as_slice()), (true, ["-RM".to_string()].as_slice()));
+    // 老代理不报 rooms：按有房间、关键字不知道
+    legacy.as_object_mut().unwrap().remove("rooms");
+    let c_legacy: ConfigSummary = decode(&legacy.to_string()).unwrap();
+    assert_eq!(c_legacy.rooms, RoomsConfig { enabled: true, key_words: Vec::new() });
     let q: ConfigureRequest = round_trip("configure-request.json");
     assert_eq!((q.project.code.as_str(), q.confirm), ("1516", true));
     let f: FsProbe = round_trip("fs-probe.json");

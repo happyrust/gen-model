@@ -83,6 +83,7 @@ function syncDbnumSel() {
   gateEl.classList.toggle('warn', degraded);
   setText('dbnum-room-gate-text', gate || (degraded ? '房间参照模型存在缺口。勾选确认后可以继续生成。' : ''));
   setHidden('room-allow-wrap', !degraded);
+  setText('dbnum-room-note', status === 'disabled' ? '本站点没有启用房间计算，生成模型时不算房间关系。' : '生成模型时会自动计算房间关系。');
   // 一趟重新初始化正在做：再点后端也不收，按钮先收起来（房间卡片上那个同样置灰）
   setHidden('btn-dbnum-rebuild', !!(b && b.room_reinit && b.room_reinit.state === 'running'));
   const cntEl = byId('dbnum-sel-count');

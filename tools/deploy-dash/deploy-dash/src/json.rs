@@ -317,6 +317,13 @@ impl RoomSnap {
         if error.is_empty() && status == "unsupported" {
             error = resident.get("reason").text();
         }
+        // 站点自己关了房间：`source` 是后端写的原因。还没轮到房间那一步时的 `startup-not-evaluated` 不是原因。
+        if error.is_empty() && status == "disabled" {
+            let source = resident.get("source").text();
+            if source != "startup-not-evaluated" {
+                error = source;
+            }
+        }
         if error.is_empty() && status == "blocked" {
             error = problems.first().cloned().unwrap_or_default();
         }
@@ -883,6 +890,14 @@ mod tests {
             RoomSnap::from_health(&Json::parse(unsupported).unwrap()).error,
             "project_hd/project_hh feature is absent"
         );
+
+        let site_off = r#"{"room_build":{"resident":{"status":"disabled","enabled":false,"source":"本进程算不了房间（本站点关了房间：DbOption.toml 里 room_enabled = false，常驻房间模型不建）"}}}"#;
+        let room = RoomSnap::from_health(&Json::parse(site_off).unwrap());
+        assert_eq!(room.status, "disabled");
+        assert!(room.error.contains("room_enabled = false"), "{}", room.error);
+        assert!(room.init_block(false).is_none(), "关了房间不挡生成模型");
+        let not_yet = r#"{"room_build":{"resident":{"status":"disabled","source":"startup-not-evaluated"}}}"#;
+        assert_eq!(RoomSnap::from_health(&Json::parse(not_yet).unwrap()).error, "");
 
         let pending = r#"{"room_build":{"resident":{"status":"disabled","phase":""}},"initialization":{"startup_rooms_pending":true}}"#;
         let room = RoomSnap::from_health(&Json::parse(pending).unwrap());

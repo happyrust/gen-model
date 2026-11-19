@@ -387,6 +387,15 @@
             </select></div>
             <label for="cfg-mdb">MDB 名称</label><input type="text" id="cfg-mdb" placeholder="如 ALL">
           </div>
+          <div id="cfg-rooms" class="hidden">
+            <div class="cfg-sub-title">房间</div>
+            <div class="form-grid">
+              <label for="cfg-room-enabled">房间开关</label>
+              <label class="check"><input type="checkbox" id="cfg-room-enabled" checked onchange="syncRoomsConfig()"><span>本站点有房间（没有房间的站点关掉）</span></label>
+              <label for="cfg-room-keywords">房间名称关键字</label><input type="text" id="cfg-room-keywords" placeholder="名称里带这些字的节点算房间，多个用逗号隔开，如 -RM">
+              <div id="cfg-room-note" class="field-msg"></div>
+            </div>
+          </div>
           <div id="cfg-drift-box" class="cfg-section-box hidden">
             <div class="cfg-section-title">两边配置差异（stack.toml 与后端 DbOption.toml）</div>
             <table class="cfg-drift-table">
@@ -509,6 +518,7 @@
           <input type="number" id="site-port-rs" min="1" max="65535" aria-label="rs-server 端口" data-tip="rs-server 端口" placeholder="rs 9098">
           <input type="number" id="site-port-fe" min="1" max="65535" aria-label="前端端口" data-tip="前端端口" placeholder="前端 3100">
         </div>
+        <label class="check" id="site-room-wrap"><input type="checkbox" id="site-room-enabled" checked><span>本站点有房间（没有房间的站点不勾，后端就不建房间模型）</span></label>
         <label class="check"><input type="checkbox" id="site-reset-work" checked><span>重建底层 DbOption.toml（按新站点配置重新生成）</span></label>
       </div>
       <div id="site-msg" class="form-msg" role="status"></div>
