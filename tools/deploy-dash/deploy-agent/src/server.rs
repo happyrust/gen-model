@@ -1,7 +1,8 @@
 //! 代理的服务层（R3）：接连接、鉴权、路由、长轮询；事件泵把后端的事件变成快照 + 日志环 + 任务表；审计。
 //!
 //! 并发：每个连接一个 tokio 任务，最多 128 个同时在处理；快照放 `RwLock`，`seq` 用 `watch` 通知长轮询
-//! （`seq` 一变，挂着的请求马上醒）；日志另有一个 `watch`。锁都只拿很短的时间，从不嵌套拿两把。
+//! （`seq` 一变，挂着的请求马上醒）；日志另有一个 `watch`；房间清单的读取结果也另有一个（`GET /v1/rooms` 等它，
+//! 不动 `seq`）。锁都只拿很短的时间，从不嵌套拿两把。
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -34,7 +35,7 @@ use crate::upgrade_apply;
 use crate::upgrade_http::{self as upgrade, UpgradeHub, UpgradeRoute};
 use crate::upgrade_key::{self, SignHeaders};
 use crate::upgrade_store as store;
-use crate::{AGENT_VERSION, fsx, stackcfg, svc_upgrade, sys, timefmt};
+use crate::{AGENT_VERSION, fsx, room_list, stackcfg, svc_upgrade, sys, timefmt};
 
 const MAX_CONNECTIONS: usize = 128;
 const NOTICE_RING: usize = 200;
@@ -173,6 +174,8 @@ pub(crate) struct Shared {
     backend: Mutex<Box<dyn AgentBackend>>,
     snap: RwLock<Snap>,
     seq_tx: watch::Sender<u64>,
+    /// 房间清单读取结果的专用通道，值是 `Snap::rooms_seq`。和 `seq_tx` 分开：读清单不叫醒状态长轮询。
+    rooms_tx: watch::Sender<u64>,
     logs: Mutex<Logs>,
     log_tx: watch::Sender<u64>,
     notices: Mutex<Ring<Notice>>,
@@ -440,6 +443,15 @@ impl Shared {
                 s.dbnums_seq += 1;
                 true
             }
+            BackendEvent::Rooms(rooms) => {
+                // 只留这一份，叫醒等着的 `GET /v1/rooms`。不发布状态：`seq` 不变，状态长轮询不被叫醒
+                let seq = {
+                    let mut s = write(&self.snap);
+                    room_list::store(&mut s, *rooms, SystemTime::now())
+                };
+                self.rooms_tx.send_replace(seq);
+                false
+            }
             BackendEvent::UpdatePreview(rows) => {
                 lock(&self.jobs).on_preview(rows);
                 true
@@ -631,6 +643,7 @@ pub(crate) async fn start_agent_with_guard(
     let label = backend.label();
     backend.start(sink);
     let (seq_tx, _) = watch::channel(0u64);
+    let (rooms_tx, _) = watch::channel(0u64);
     let (log_tx, _) = watch::channel(0u64);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (listen_ctrl_tx, listen_ctrl_rx) = tokio_mpsc::unbounded_channel();
@@ -651,6 +664,7 @@ pub(crate) async fn start_agent_with_guard(
         backend: Mutex::new(backend),
         snap: RwLock::new(Snap::default()),
         seq_tx,
+        rooms_tx,
         logs: Mutex::new(Logs::new(config.log_ring_lines)),
         log_tx,
         notices: Mutex::new(Ring::new(NOTICE_RING)),
@@ -956,7 +970,7 @@ fn parse_body<T: serde::de::DeserializeOwned>(req: &Request) -> Result<T, Respon
 fn allowed(segs: &[&str]) -> Option<&'static str> {
     Some(match segs {
         [] | ["index.html"] | ["dashboard"] => "GET",
-        ["v1", "ping"] | ["v1", "info"] | ["v1", "status"] | ["v1", "logs"] | ["v1", "logs", _] | ["v1", "notices"] | ["v1", "dbnums"] | ["v1", "config"] | ["v1", "fs", "probe"] | ["v1", "services", "versions"] => "GET",
+        ["v1", "ping"] | ["v1", "info"] | ["v1", "status"] | ["v1", "logs"] | ["v1", "logs", _] | ["v1", "notices"] | ["v1", "dbnums"] | ["v1", "rooms"] | ["v1", "config"] | ["v1", "fs", "probe"] | ["v1", "services", "versions"] => "GET",
         ["v1", "jobs"] => "GET, POST",
         ["v1", "jobs", _] | ["v1", "jobs", _, "output"] => "GET",
         ["v1", "jobs", _, "cancel"]
@@ -1016,6 +1030,7 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         ("POST", ["v1", "queue", "pause"]) => h_queue(sh, &req, false).await,
         ("POST", ["v1", "queue", "resume"]) => h_queue(sh, &req, true).await,
         ("GET", ["v1", "dbnums"]) => h_dbnums(sh).await,
+        ("GET", ["v1", "rooms"]) => h_rooms(sh, &req).await,
         ("GET", ["v1", "config"]) => h_config(sh).await,
         ("PUT", ["v1", "config", "project"]) => match parse_body::<ConfigureRequest>(&req) {
             Ok(c) => {
@@ -1328,6 +1343,8 @@ fn h_info(sh: &Shared) -> Response {
         "jobs.cancel",
         "queue",
         "dbnums",
+        // 有这一项 = 代理有 `GET /v1/rooms`；给不给得出清单看那个端点答复里的 `state`。
+        "rooms",
         "config",
         "config.project",
         "config.services",
@@ -1954,6 +1971,49 @@ async fn h_dbnums(sh: &Arc<Shared>) -> Response {
         200,
         &DbnumList { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), at: s.dbnums_at.map(timefmt::iso), seq: s.dbnums_seq, dbnums: s.dbnums.clone() },
     )
+}
+
+/// `GET /v1/rooms[?fresh=1]`：留着的那一份能直接给就给（`room_list::reusable`），否则让后端读一次并等结果；
+/// 已有一次在飞就只等。等到 `cfg.rooms_wait_max` 还没有结果回 `state = error`。读得出读不出 HTTP 都是 200。
+/// 结果走专用通道（`rooms_tx`），不动状态的 `seq`；没有人请求就没有任何读取。
+async fn h_rooms(sh: &Arc<Shared>, req: &Request) -> Response {
+    let fresh = matches!(req.query("fresh"), Some("1") | Some("true"));
+    // 先订阅再判定：判定和发命令之间到的结果也不会漏
+    let mut rx = sh.rooms_tx.subscribe();
+    let decision = {
+        let mut s = write(&sh.snap);
+        room_list::decide(&mut s, fresh, Instant::now(), SystemTime::now())
+    };
+    if let room_list::Decision::Wait { after, send } = decision {
+        if send {
+            sh.backend_send(BackendCommand::ListRooms);
+        }
+        let wait = sh.cfg.rooms_wait_max;
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let cur = *rx.borrow_and_update();
+            if cur > after {
+                break;
+            }
+            match tokio::time::timeout_at(deadline, rx.changed()).await {
+                Ok(Ok(())) => continue,
+                // 到点了（通道的发送端在 `Shared` 里，不会先没）
+                _ => {
+                    let seq = read(&sh.snap).rooms_seq;
+                    return json(200, &room_list::timed_out(wait, seq));
+                }
+            }
+        }
+    }
+    // 锁里只拷指针；拼答复、序列化都在锁外
+    let (stored, at, seq) = {
+        let s = read(&sh.snap);
+        room_list::stored(&s)
+    };
+    match stored {
+        Some(r) => json(200, &room_list::answer(&r, at, seq)),
+        None => json(200, &room_list::timed_out(sh.cfg.rooms_wait_max, seq)),
+    }
 }
 
 async fn h_config(sh: &Arc<Shared>) -> Response {

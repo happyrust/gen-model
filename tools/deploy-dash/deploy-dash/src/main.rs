@@ -31,6 +31,7 @@ mod http;
 mod json;
 mod model;
 mod plant_ui_open;
+mod room_list;
 #[cfg(feature = "gui")] mod selftest;
 mod state;
 mod ui;

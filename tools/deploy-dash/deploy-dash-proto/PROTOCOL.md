@@ -5,6 +5,7 @@
 - 样例：每个端点一份 `tests\fixtures\*.json`，也以常量暴露在 `deploy_dash_proto::fixtures::*`；单测把每份解析成类型再序列化回去，必须逐字段相等（`tests\fixtures.rs`）。
 - 规矩：**只加字段不改版本**；改含义、删字段才把 `schema` 加一。2026-11-12 20:40 起冻结（类型名和字段只加不改）。
 - 22:0x 只加（`schema` 仍是 1）：摘要的 `stack` 多 `first_run`、`lock_command`（3.3）；模拟数据的 `/v1/ping` 能冒充别的协议版本（6.7）；夹具多一份 `status-summary-starting.json`。
+- 2026-11-19 只加（`schema` 仍是 1，Spec 038）：新端点 `GET /v1/rooms`（6.11）；`caps` 多 `rooms`（3.2）；状态的 `backend` 多 `room_generation`（3.3）；夹具多一份 `rooms.json`。
 - 文中主机一律写 `<服务器地址>`，没有真实地址、口令、令牌。
 
 ---
@@ -93,6 +94,7 @@
 | `POST /v1/jobs/<id>/cancel` | 取消（仅升级类任务在 `wait_idle` 阶段可取消，其余 501） | 202 `OkResponse` / 501 | — |
 | `POST /v1/queue/pause`、`/v1/queue/resume` | 增量同步关 / 开 | `QueueSwitch` | `queue-switch.json` |
 | `GET /v1/dbnums` | 库列表 | `DbnumList` | `dbnums.json` |
+| `GET /v1/rooms?fresh=` | 房间清单（按需读，不进状态轮询）〔新增〕 | `RoomList` | `rooms.json` |
 | `GET /v1/config` | 配置摘要（白名单字段） | `ConfigSummary` | `config.json` |
 | `PUT /v1/config/project` | 改 `[project]`，然后自动 `doctor` | 202 `JobAccepted` | `configure-request.json`（请求） |
 | `PUT /v1/config/services` | 改服务端口与 `loopback_only` / `stack.name`，同步 `work\*\DbOption.toml` | 200 `OkResponse` | — |
@@ -134,7 +136,7 @@
 
 `AgentInfo`：`agent`、`instance`（这次运行的标识，`<启动时刻>-<进程号>`；变了 = 代理重启过）、`name`、`root`、`stack_version`、`agent_started_at`、`listen`（实际在听的地址）、`caps`、`backend`（「真实服务（stack）」/「模拟数据」，同 `StackDriver::source_label`）、`mock`。
 
-`caps` 现有：`status.long_poll`、`status.summary`、`logs`、`logs.wait`、`notices`、`jobs`、`jobs.output`、`jobs.cancel`、`queue`、`dbnums`、`config`、`config.project`、`config.services`、`services.versions`、`services.push`、`fs.probe`、`refresh`、`upgrade.v1`、`upgrade.skip_installed`（收升级清单时只要这次要换、盘上又没有的内容，现状里多给 `installed_sha256`、`release_json_sha256`，见 `docs/UPGRADE-DESIGN.md` 4.1、4.4）；当后端支持单服务停起时含 `jobs.stop_single`；mock 身份另有 `debug.fault`、`debug.fixture`。老面板据此知道新代理多了什么。
+`caps` 现有：`status.long_poll`、`status.summary`、`logs`、`logs.wait`、`notices`、`jobs`、`jobs.output`、`jobs.cancel`、`queue`、`dbnums`、`rooms`（有 `GET /v1/rooms`；给不给得出清单看那个端点答复里的 `state`，见 6.11）、`config`、`config.project`、`config.services`、`services.versions`、`services.push`、`fs.probe`、`refresh`、`upgrade.v1`、`upgrade.skip_installed`（收升级清单时只要这次要换、盘上又没有的内容，现状里多给 `installed_sha256`、`release_json_sha256`，见 `docs/UPGRADE-DESIGN.md` 4.1、4.4）；当后端支持单服务停起时含 `jobs.stop_single`；mock 身份另有 `debug.fault`、`debug.fixture`。老面板据此知道新代理多了什么。
 
 ### 3.3 `GET /v1/status?since=<seq>&summary=0|1`
 
@@ -167,6 +169,8 @@
 `host.disks[]`：`{ drive, role, free_gb, total_gb }`，`role` 是 `root`（运行目录所在盘）、`system`（系统盘）；同一个盘只给一项、`role` 写 `root,system`。面板的 `MetricSample.disk` / `sys_disk` 按 `role` 取（`root,system` 两边都填它）。
 
 `jobs_summary`：`{ paused, running, queued, held, rows[], failures_24h[], upgrade }`。`rows[]`：`{ dbnum, state（running / queued）, intent, phase, since, task_id }`；`failures_24h[]`：`{ at, dbnum, message }`；`upgrade`：`{ done, total }` 或 `null`〔出入：设计稿把 `upgrade` 放在 `backend` 里，这里跟 `model::BackendJobs` 放〕。`backend.requests_total` 后端现在没有，是 `null`（模拟数据有）。
+
+`backend.room_generation`〔新增〕：房间模型的代号（后端健康接口的 `room_build.resident.generation`），每换一代就变；后端没报是空串，空串不发。它和 `/v1/rooms` 答复里的 `generation` 是同一个值：客户端拿两者比，不一样就把手里的清单标成「已过期」并重读；代理拿它判断留着的那一份还能不能直接给（6.11）。只加不改：老代理不发，客户端读成空串（`#[serde(default)]`），空串一律当「不知道」，不比。
 
 **`summary=1`**（`StatusSummary`，样例 `status-summary.json`、`status-summary-starting.json`）：只回 `schema`、`agent_version`、`instance`、`seq`、`generated_at`、`stack.name`、`stack.first_run`、`stack.lock_command`、`job`、`services[]` 的 `name / state / reason_code`、`host.commit_free_gb`、`host.disks[]` 的 `drive / role / free_gb`。给左侧服务器列表和顶部汇总用。
 
@@ -280,6 +284,7 @@
 | `Doctor` | 任务的 `result.doctor` |
 | `DownBusy` | `exit_code = 6` 的 `down` / `stop` 的 `busy_reasons` |
 | `Dbnums` | `/v1/dbnums` |
+| `Rooms`〔新增〕 | 面板的远程客户端不取：对 `ListRooms` 直接回 `state = not_provided`。房间清单由网页直接向那台服务器的 `/v1/rooms` 要（6.11） |
 | `UpdatePreview` | `preview_update` 任务的 `result.preview` |
 | `HistorySeed` | `/v1/debug/*` 应答的 `history_seed`（只 mock） |
 
@@ -288,6 +293,7 @@
 | `Up` / `Down` / `StartService` / `StopService` / `RestartService` / `Init` / `Doctor` / `PreviewUpdate` / `IncrementalUpdate` | `POST /v1/jobs` |
 | `Configure` | `PUT /v1/config/project`（或 `POST /v1/jobs` 的 `configure`） |
 | `ListDbnums` | `GET /v1/dbnums` |
+| `ListRooms`〔新增〕 | 不发请求（见上表的 `Rooms`）。代理那一侧反过来：收到 `GET /v1/rooms` 才向自己的数据来源发 `ListRooms` |
 | `SetIncrements(on)` | `POST /v1/queue/resume`（开）/ `pause`（关） |
 | `RefreshNow` | `POST /v1/refresh` |
 | `InjectFault` / `Fixture` | `POST /v1/debug/fault` / `fixture`（只 mock） |
@@ -369,6 +375,38 @@
 - `agent.toml` 中 `no_auth = true`（缺省 `false`）：仅放行只读 `GET` 接口；写接口（`POST` / `PUT` 等）仍强制要求 `Bearer` 令牌。免令牌模式下**不输出任何 CORS 应答头**（含 `OPTIONS`）。
 - 令牌模式下按 `cors_origins` 控制跨源：空列表放行所有 `Origin`（`*`）；非空列表仅对命中来源回显 `Access-Control-Allow-Origin` 并带 `Vary: Origin`。允许的请求头含 `Authorization, Content-Type, X-Client, X-Upgrade-Key-Id, X-Upgrade-Nonce, X-Upgrade-Signature`。
 
+### 6.11 `GET /v1/rooms?fresh=0|1`〔新增〕
+
+房间清单：`RoomList`，样例 `rooms.json`。给网页的「房间」页用，只读。读取结果的主体（`RoomsRead`，代理的 `BackendEvent::Rooms` 直接带它）摊在顶层：
+
+| 字段 | 说明 |
+|---|---|
+| `schema`、`agent_version` | |
+| `at` | 这份结果是代理什么时候收到的；这一次到点没等到结果时是 `null` |
+| `seq` | 代理每收到一次读取结果加一（和状态的 `seq` 无关） |
+| `state` | `ok`（有清单）/ `backend_down`（后端没在跑）/ `initializing`（房间模型初始化中）/ `blocked`（未通过）/ `unsupported`（不支持房间计算）/ `disabled`（房间计算关着）/ `backend_too_old`（后端没有房间清单接口）/ `not_provided`（这个数据来源不给清单）/ `error`（其余读取失败，含到点没等到） |
+| `reason` | 一句原因。`state = ok` 时非空表示房间模型有缺口（后端给的那句） |
+| `generation` | 这份清单是哪一代房间模型的（同状态里的 `backend.room_generation`，3.3） |
+| `counts` | 构件数给没给出来：`ready` / `unknown` / `failed` / `unsupported`（后端太旧，不给构件数） |
+| `counts_reason` | 构件数给不出时的原因 |
+| `owed_dbnums` | 还欠着重算的库号；`null` = 不知道（不是「没有」） |
+| `rooms[]` | `{ refno, room_num, name, dbnum, panel_count, member_count }`：`dbnum` 不知道是 `null`，`member_count` 数不出来是 `null`（不用 0 冒充）。次序即后端给的次序，代理不重排 |
+
+`state`、`counts` 是字符串（常量在 `deploy_dash_proto::rooms_state` / `rooms_counts`）：不认识的取值客户端按「读不到房间清单：`reason`」处理，将来加新值不升 `schema`。`state` 不是 `ok` 时 `rooms` 是空数组、`counts` 是 `unknown`、`owed_dbnums` 是 `null`——**空数组不代表「没有房间」，要看 `state`**；`state = ok` 且 `rooms` 为空才是「没有符合规则的房间」。
+
+**什么时候读**：清单不进状态快照，代理自己从不主动读；只有收到这个请求才可能向数据来源要一次（`ListRooms`，每个命令必有一个 `Rooms` 事件，读不到也要回）。
+
+- 留着的最近一次结果同时满足下面四条就直接给：`state = ok`；读到不超过 60 秒；状态快照说后端在跑；它的 `generation` 和状态里的 `backend.room_generation` 一致（状态里没有代号就不比）。
+- 否则让数据来源读一次并等结果；`fresh=1` 一律重新读。已有一次读取在飞就不重复发，只等同一个结果（在飞超过 30 秒没有回音视为丢了，可以再发）。
+- 最多等 25 秒（盖过后端数构件的 15 秒封顶和取数线程的 20 秒超时）。到点没有结果回 `state = error`、`reason` 是「25 秒内没有读到结果」、`at: null`。
+- 代理只留最近一次结果，不留更早的；「读取失败时保留上一次成功的清单」是客户端的事。
+
+**状态码**：读得出读不出都是 200，原因在 `state` / `reason` 里；鉴权和 `/v1/dbnums` 同一条路；只认 `GET`，其余方法 405 并带 `Allow: GET`。
+
+**不动状态**：读取结果走单独的通知，不发布快照——状态的 `seq` 不变，挂着的 `/v1/status` 长轮询不会被叫醒。
+
+**新旧混用**：老代理没有这个端点（404），`caps` 里也没有 `rooms`，客户端据此写「那台服务器上的面板服务版本较旧，不提供房间清单」；新代理连不给构件数的旧后端时 `counts = unsupported`、每行 `member_count` 是 `null`；连没有房间清单接口的后端时 `state = backend_too_old`。
+
 ---
 
 ## 7. 安全（服务端）
@@ -386,6 +424,8 @@
 ## 8. 代理侧接口（不过网，给面板的适配器看）
 
 `deploy_agent::AgentBackend` 和面板的 `StackDriver` 一一对应：`start(sink: EventSink)` ↔ `start(events)`，`send(BackendCommand)` ↔ `send(Command)`，`shutdown()` ↔ `shutdown(keep_services)`（服务一律留着），`label()` ↔ `source_label()`，`is_mock()` ↔ `!is_real()`；另有带缺省实现的 `can_stop_single_service()`（缺省 true；真实驱动适配器在受控 `dependents` 检查下同样可放开）。`BackendEvent` 与 `UiEvent` 同名同序，`BackendCommand` 与 `Command` 同名同序，`deploy_agent::JobKind` 对 `model::JobKind`。入口：`run_agent(AgentConfig, Box<dyn AgentBackend>)`（阻塞，已有实例时返回 `AlreadyRunning`），`start_agent(…)`（异步，返回 `AgentHandle`，单测和嵌入用）。
+
+`BackendCommand::ListRooms` ↔ `BackendEvent::Rooms(RoomsRead)`〔新增〕：每个命令必有一个事件，读不到也要回（带 `state` 和原因）；给不出清单的数据来源回 `state = not_provided`。这个事件不进状态快照，只给 `GET /v1/rooms`（6.11）；代理只在收到那个请求时发这条命令。
 
 ---
 
@@ -418,3 +458,4 @@
 | 23 | `/v1/events`（SSE）、`/v1/fs/dirs` | 没做 | 设计本来就放第二版 |
 | 24 | `summary=1` 只有套名、服务、磁盘 | 摘要的 `stack` 多 `first_run`、`lock_command` | 后台那几台分得出「未配置」「启动中」（fleet-ui 20:50 的请求） |
 | 25 | 没有 | mock 的 `/v1/ping` 能报别的 `schema`（6.7） | 自检要测得到「老代理」那句 |
+| 26 | 没有 | 新增 `GET /v1/rooms`（6.11）、`caps` 的 `rooms`、`backend.room_generation` | 网页的「房间」页要一份按需读的清单；不进状态轮询，读清单不拖慢状态刷新（Spec 038） |

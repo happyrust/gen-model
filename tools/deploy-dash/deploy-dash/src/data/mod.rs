@@ -2,6 +2,7 @@
 //! 两个实现：`mock.rs` 模拟数据（自检、截图用）；`stack.rs` 真实服务——起停、生成都跑离线包里的 stack.ps1，
 //! 状态由面板自己看端口、健康接口、进程和日志文件。
 pub mod mock;
+pub mod mock_rooms;
 pub mod stack;
 #[cfg(feature = "remote")] pub mod remote;
 /// 自动升级的数据层（设计 7.2）：预览、传、逐台应用。和 `remote` 一样只在 `remote` 特性下编。
@@ -93,6 +94,8 @@ pub enum Command {
     Doctor,
     Configure(ProjectForm),
     ListDbnums,
+    /// 读一次房间清单：结果以 `UiEvent::Rooms` 回来，读不到也要回（带 `state` 和原因）——每个命令必有一个事件。
+    ListRooms,
     PreviewUpdate(Vec<u32>),
     IncrementalUpdate(Vec<u32>),
     /// 增量同步开（恢复出队）/ 关（暂停出队）：后端 `POST /api/v1/queue/resume|pause`。

@@ -164,6 +164,10 @@ pub struct BackendHealth {
     /// 缺省不写出：老快照往返仍和原文一致。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub room_status: String,
+    /// 房间模型的代号（`room_build.resident.generation`）：每换一代就变。房间清单（`GET /v1/rooms`）带着它所属那一代的代号，
+    /// 两者不等说明清单是上一代的。空串 = 后端没报，或老代理没带。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub room_generation: String,
     /// 当前加载或重算阶段，如 `source-snapshot`、`mesh-warm`、`edge-recompute`。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub room_phase: String,

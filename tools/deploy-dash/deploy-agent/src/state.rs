@@ -2,7 +2,8 @@
 //! 以及 `urls` 按请求的 `Host` 重写（R11）、起停任务的进度。
 
 use std::collections::BTreeMap;
-use std::time::SystemTime;
+use std::sync::Arc;
+use std::time::{Instant, SystemTime};
 
 use deploy_dash_proto as proto;
 use proto::{
@@ -27,6 +28,14 @@ pub struct Snap {
     pub dbnums_seq: u64,
     pub history: Option<HistorySeed>,
     pub history_seq: u64,
+    /// 最近一次读房间清单的结果（`BackendEvent::Rooms`）。只留这一份，不进状态快照，只给 `GET /v1/rooms`。
+    pub rooms: Option<Arc<proto::RoomsRead>>,
+    /// 上面那份是什么时候收到的。
+    pub rooms_at: Option<SystemTime>,
+    /// 每收到一次读取结果加一（和状态的 `seq` 无关）。
+    pub rooms_seq: u64,
+    /// 已经发出 `ListRooms`、结果还没回来：发出的时刻。结果一到就清掉。
+    pub rooms_in_flight: Option<Instant>,
 }
 
 /// 拼快照时要的其余几样。

@@ -602,6 +602,7 @@ function switchTargetServer(base, tok) {
   stateSince = {};
   selectedDbnums = new Set();
   dbnumsList = [];
+  resetRooms();
   histLoad();
   renderServerSelect();
   renderAll();
@@ -613,6 +614,7 @@ function switchTargetServer(base, tok) {
   loadServiceVersions(true);
   if (typeof loadPeerServerVersions === 'function') loadPeerServerVersions(true);
   if (curView === 'dbnums') loadDbnums();
+  if (curView === 'rooms') loadRooms(false);
   if (curView === 'jobs') loadJobs();
 }
 

@@ -1,4 +1,4 @@
-//! 其余端点：`/v1/ping`、`/v1/info`、`/v1/config`、`/v1/config/project`、`/v1/fs/probe`、`/v1/dbnums`、
+//! 其余端点：`/v1/ping`、`/v1/info`、`/v1/config`、`/v1/config/project`、`/v1/fs/probe`、`/v1/dbnums`、`/v1/rooms`、
 //! `/v1/queue/*`、`/v1/refresh`、`/v1/debug/*`（只 mock），以及统一的错误体。
 
 use serde::{Deserialize, Serialize};
@@ -160,6 +160,104 @@ pub struct DbnumList {
     pub at: Option<String>,
     pub seq: u64,
     pub dbnums: Vec<DbnumRow>,
+}
+
+/// 一间在册房间（`GET /v1/rooms` 的一行）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoomRow {
+    /// 房间节点的编号，如 `24381_100`。
+    pub refno: String,
+    pub room_num: String,
+    /// 没有名称是空串。
+    pub name: String,
+    /// 所在的库；后端答不出是 `null`。
+    pub dbnum: Option<u32>,
+    pub panel_count: u32,
+    /// 归属构件数（按库里的归属关系去重，不含管道分支本身和直管段）；不知道是 `null`，不是 0。
+    pub member_count: Option<u64>,
+}
+
+/// 读一次房间清单的结果：代理的 `BackendEvent::Rooms` 直接带它，[`RoomList`] 把它摊在顶层。
+///
+/// `state` / `counts` 是字符串不是枚举（取值见 [`rooms_state`]、[`rooms_counts`]）：将来加新值不用升版本，
+/// 客户端对不认识的值按「读不到房间清单：原因」处理。`state` 不是 `ok` 时没有清单：`rooms` 是空的、
+/// `counts` 是 `unknown`、`owed_dbnums` 是 `null`。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoomsRead {
+    pub state: String,
+    /// 一句原因。`state` 是 `ok` 时非空表示房间模型有缺口（后端给的那句），清单照常。
+    pub reason: String,
+    /// 这份清单是哪一代房间模型的（同状态里的 `backend.room_generation`）；后端没给是空串。
+    pub generation: String,
+    pub counts: String,
+    /// 构件数给不出时的原因；`counts` 是 `ready` 时是空串。
+    pub counts_reason: String,
+    /// 房间归属还欠着重算的库号；`null` = 不知道（不是「没有」，没有是 `[]`）。
+    pub owed_dbnums: Option<Vec<u32>>,
+    /// 次序即后端给的次序，代理不重排。
+    pub rooms: Vec<RoomRow>,
+}
+
+/// [`RoomsRead::state`] 的取值。
+pub mod rooms_state {
+    /// 有清单（可能是 0 行）。
+    pub const OK: &str = "ok";
+    /// 后端没有运行。
+    pub const BACKEND_DOWN: &str = "backend_down";
+    /// 房间模型正在初始化（含重新初始化）。
+    pub const INITIALIZING: &str = "initializing";
+    /// 房间模型初始化未通过。
+    pub const BLOCKED: &str = "blocked";
+    /// 这个后端不支持房间计算。
+    pub const UNSUPPORTED: &str = "unsupported";
+    /// 房间计算在配置里关着。
+    pub const DISABLED: &str = "disabled";
+    /// 这个版本的后端没有房间清单接口。
+    pub const BACKEND_TOO_OLD: &str = "backend_too_old";
+    /// 当前数据来源不提供房间清单。
+    pub const NOT_PROVIDED: &str = "not_provided";
+    /// 读取出错（含代理等到点也没有结果），原因在 `reason`。
+    pub const ERROR: &str = "error";
+}
+
+/// [`RoomsRead::counts`] 的取值。
+pub mod rooms_counts {
+    /// 每间房都有构件数。
+    pub const READY: &str = "ready";
+    /// 数不出（比如归属关系不落库），或者根本没有清单；每间房的 `member_count` 是 `null`。
+    pub const UNKNOWN: &str = "unknown";
+    /// 数的时候出错或超时；每间房的 `member_count` 是 `null`。
+    pub const FAILED: &str = "failed";
+    /// 后端太旧，不给构件数；每间房的 `member_count` 是 `null`。
+    pub const UNSUPPORTED: &str = "unsupported";
+}
+
+/// `GET /v1/rooms[?fresh=1]`：房间清单。代理按需去读（最近一次的结果还能用就直接给），读清单不改状态序号。
+/// HTTP 状态一律 200，读不到时看 `state` 与 `reason`。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoomList {
+    pub schema: u32,
+    pub agent_version: String,
+    /// 这次结果是代理什么时候收到的；等到点也没有结果时是 `null`。
+    pub at: Option<String>,
+    /// 代理每收到一次读取结果加一。
+    pub seq: u64,
+    #[serde(flatten)]
+    pub read: RoomsRead,
+}
+
+impl RoomsRead {
+    /// 没有清单的结果：`state` 不是 `ok`，带一句原因。
+    pub fn unavailable(state: &str, reason: impl Into<String>) -> Self {
+        Self { state: state.to_string(), reason: reason.into(), counts: rooms_counts::UNKNOWN.to_string(), ..Self::default() }
+    }
+
+    pub fn is_ok(&self) -> bool {
+        self.state == rooms_state::OK
+    }
 }
 
 /// `POST /v1/queue/pause|resume` 的应答。`paused` 是后端确认后的状态；

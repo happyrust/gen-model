@@ -100,6 +100,7 @@ pub fn to_backend(ev: UiEvent) -> BackendEvent {
         UiEvent::Doctor(r) => BackendEvent::Doctor(doctor(r)),
         UiEvent::DownBusy { reasons } => BackendEvent::DownBusy { reasons },
         UiEvent::Dbnums(rows) => BackendEvent::Dbnums(rows.into_iter().map(dbnum).collect()),
+        UiEvent::Rooms(read) => BackendEvent::Rooms(Box::new(rooms_read(*read))),
         UiEvent::UpdatePreview(rows) => BackendEvent::UpdatePreview(rows),
         UiEvent::HistorySeed(seed) => BackendEvent::HistorySeed(Box::new(history(&seed))),
     }
@@ -125,6 +126,7 @@ pub fn to_command(cmd: BackendCommand) -> Option<Command> {
             mdb: p.mdb,
         }),
         BackendCommand::ListDbnums => Command::ListDbnums,
+        BackendCommand::ListRooms => Command::ListRooms,
         BackendCommand::PreviewUpdate(dbs) => Command::PreviewUpdate(dbs),
         BackendCommand::IncrementalUpdate(dbs) => Command::IncrementalUpdate(dbs),
         BackendCommand::SetIncrements(on) => Command::SetIncrements(on),
@@ -223,6 +225,7 @@ fn stack_state(s: model::StackSnapshot) -> agent::StackState {
             queue_paused: b.queue_paused,
             storage_caught_up: b.storage_caught_up,
             room_status: b.room_status,
+            room_generation: b.room_generation,
             room_phase: b.room_phase,
             room_rooms: b.room_rooms,
             room_panels_ready: b.room_panels_ready,
@@ -362,6 +365,23 @@ fn doctor(r: model::DoctorReport) -> proto::DoctorReport {
 
 fn dbnum(r: model::DbnumRow) -> proto::DbnumRow {
     proto::DbnumRow { dbnum: r.dbnum, initialized: r.initialized, db_type: r.db_type, name: r.name, file_size: r.file_size, pieces: r.pieces }
+}
+
+/// 房间清单的读取结果：字段一一对应，行的次序不动；「不知道」（None）原样带过去，不换成 0 或空表。
+pub(crate) fn rooms_read(r: crate::room_list::RoomsRead) -> proto::RoomsRead {
+    proto::RoomsRead {
+        state: r.state,
+        reason: r.reason,
+        generation: r.generation,
+        counts: r.counts,
+        counts_reason: r.counts_reason,
+        owed_dbnums: r.owed_dbnums,
+        rooms: r
+            .rooms
+            .into_iter()
+            .map(|row| proto::RoomRow { refno: row.refno, room_num: row.room_num, name: row.name, dbnum: row.dbnum, panel_count: row.panel_count, member_count: row.member_count })
+            .collect(),
+    }
 }
 
 /// 面板的历史每 5 秒一点（`DashState::on_seed`）。
@@ -553,6 +573,8 @@ mod tests {
             Some(Command::Init { dbnums, allow_degraded_rooms: true }) if dbnums == [7997]
         ));
         assert!(matches!(to_command(BackendCommand::Configure(p)), Some(Command::Configure(f)) if f.code == "1516" && f.e3d_version == "e3d31"));
+        assert!(matches!(to_command(BackendCommand::ListDbnums), Some(Command::ListDbnums)));
+        assert!(matches!(to_command(BackendCommand::ListRooms), Some(Command::ListRooms)));
         assert!(matches!(to_command(BackendCommand::InjectFault(proto::FaultName::FieldIncident)), Some(Command::InjectFault(Fault::FieldIncident))));
         assert!(matches!(to_command(BackendCommand::Fixture(proto::FixtureName::RunningHealthy)), Some(Command::Fixture(Fixture::RunningHealthy))));
         assert!(to_command(BackendCommand::StartService(proto::SvcName::Unknown)).is_none());
@@ -586,5 +608,87 @@ mod tests {
         let rows = vec![model::DbnumRow { dbnum: 7997, initialized: true, db_type: "DESI".into(), name: "/1RX-ARCHHB".into(), file_size: 23_330_816, pieces: None }];
         let BackendEvent::Dbnums(d) = to_backend(UiEvent::Dbnums(rows)) else { panic!() };
         assert_eq!((d[0].dbnum, d[0].pieces, d[0].db_type.as_str()), (7997, None, "DESI"), "数不出来的件数仍是 null，不是 0");
+    }
+
+    /// 房间清单的读取结果原样到代理：每个字段、行的次序、「不知道」（None）都不变；面板这份取值常量和协议包的一致。
+    #[test]
+    fn rooms_reach_the_agent_unchanged() {
+        use crate::room_list::{self, RoomRow, RoomsRead};
+
+        let read = RoomsRead {
+            state: room_list::state::OK.into(),
+            reason: "有 1 个库还欠着重算".into(),
+            generation: "g7".into(),
+            counts: room_list::counts::READY.into(),
+            counts_reason: String::new(),
+            owed_dbnums: Some(vec![8000]),
+            rooms: vec![
+                RoomRow { refno: "24381_100".into(), room_num: "R101".into(), name: "/1RX-RM01-R101".into(), dbnum: Some(7997), panel_count: 6, member_count: Some(482) },
+                RoomRow { refno: "24382_100".into(), room_num: "R101".into(), name: String::new(), dbnum: None, panel_count: 0, member_count: None },
+                RoomRow { refno: "24381_230".into(), room_num: "R102".into(), name: "/1RX-RM01-R102".into(), dbnum: Some(7997), panel_count: 2, member_count: Some(0) },
+            ],
+        };
+        let BackendEvent::Rooms(got) = to_backend(UiEvent::Rooms(Box::new(read))) else { panic!() };
+        let want = proto::RoomsRead {
+            state: "ok".into(),
+            reason: "有 1 个库还欠着重算".into(),
+            generation: "g7".into(),
+            counts: "ready".into(),
+            counts_reason: String::new(),
+            owed_dbnums: Some(vec![8000]),
+            rooms: vec![
+                proto::RoomRow { refno: "24381_100".into(), room_num: "R101".into(), name: "/1RX-RM01-R101".into(), dbnum: Some(7997), panel_count: 6, member_count: Some(482) },
+                proto::RoomRow { refno: "24382_100".into(), room_num: "R101".into(), name: String::new(), dbnum: None, panel_count: 0, member_count: None },
+                proto::RoomRow { refno: "24381_230".into(), room_num: "R102".into(), name: "/1RX-RM01-R102".into(), dbnum: Some(7997), panel_count: 2, member_count: Some(0) },
+            ],
+        };
+        assert_eq!(*got, want);
+
+        // 读不到清单的结果：两边造出来的一样（不带行、构件数「不知道」、欠账的库「不知道」）
+        let down = RoomsRead::unavailable(room_list::state::BACKEND_DOWN, "后端没在运行");
+        let BackendEvent::Rooms(got) = to_backend(UiEvent::Rooms(Box::new(down))) else { panic!() };
+        assert_eq!(*got, proto::RoomsRead::unavailable(proto::rooms_state::BACKEND_DOWN, "后端没在运行"));
+        assert_eq!((got.owed_dbnums.clone(), got.rooms.len(), got.counts.as_str()), (None, 0, "unknown"));
+
+        // 取值常量：面板这份和协议包的逐个相等
+        use proto::{rooms_counts as pc, rooms_state as ps};
+        use room_list::{counts as c, state as s};
+        assert_eq!(
+            [s::OK, s::BACKEND_DOWN, s::INITIALIZING, s::BLOCKED, s::UNSUPPORTED, s::DISABLED, s::BACKEND_TOO_OLD, s::NOT_PROVIDED, s::ERROR],
+            [ps::OK, ps::BACKEND_DOWN, ps::INITIALIZING, ps::BLOCKED, ps::UNSUPPORTED, ps::DISABLED, ps::BACKEND_TOO_OLD, ps::NOT_PROVIDED, ps::ERROR]
+        );
+        assert_eq!([c::READY, c::UNKNOWN, c::FAILED, c::UNSUPPORTED], [pc::READY, pc::UNKNOWN, pc::FAILED, pc::UNSUPPORTED]);
+    }
+
+    /// 状态里的房间代号：面板的健康信息里有就带进协议，没有是空串（协议里空串不发）。
+    #[test]
+    fn room_generation_goes_into_the_status() {
+        let snapshot = |generation: &str| model::StackSnapshot {
+            generated_at: std::time::UNIX_EPOCH,
+            elapsed_ms: 0,
+            stack_version: String::new(),
+            first_run: false,
+            name: String::new(),
+            root: String::new(),
+            project: None,
+            project_defaults: None,
+            urls: Default::default(),
+            lock: Default::default(),
+            backend: Some(model::BackendHealth { status: "ok".into(), room_status: "ready".into(), room_generation: generation.into(), ..Default::default() }),
+            backend_config_generated: false,
+            drift: Vec::new(),
+            guard: Default::default(),
+            backend_exe_note: String::new(),
+            services: Vec::new(),
+        };
+        let BackendEvent::Snapshot(st) = to_backend(UiEvent::Snapshot(Box::new(snapshot("g7")))) else { panic!() };
+        let b = st.backend.as_ref().unwrap();
+        assert_eq!((b.room_status.as_str(), b.room_generation.as_str()), ("ready", "g7"));
+        assert!(proto::encode(b).contains(r#""room_generation":"g7""#));
+
+        let BackendEvent::Snapshot(st) = to_backend(UiEvent::Snapshot(Box::new(snapshot("")))) else { panic!() };
+        let b = st.backend.as_ref().unwrap();
+        assert_eq!(b.room_generation, "");
+        assert!(!proto::encode(b).contains("room_generation"), "没有代号就不发这一格");
     }
 }

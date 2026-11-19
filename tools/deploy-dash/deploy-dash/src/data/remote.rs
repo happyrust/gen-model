@@ -1299,6 +1299,10 @@ impl Commander {
                 self.out.sh.want_dbnums();
                 self.out.fetch_dbnums();
             }
+            Command::ListRooms => {
+                let read = crate::room_list::RoomsRead::unavailable(crate::room_list::state::NOT_PROVIDED, "远程连接不提供房间清单");
+                self.out.send(UiEvent::Rooms(Box::new(read)));
+            }
             Command::SetIncrements(on) => self.queue(on),
             Command::RefreshNow => {
                 let _ = self.out.link.call("POST", proto::paths::REFRESH, Some("{}"), true, SHORT);
@@ -1534,6 +1538,7 @@ fn snapshot_of(s: &proto::StatusSnapshot) -> StackSnapshot {
             queue_paused: b.queue_paused,
             storage_caught_up: b.storage_caught_up,
             room_status: b.room_status.clone(),
+            room_generation: b.room_generation.clone(),
             room_phase: b.room_phase.clone(),
             room_rooms: b.room_rooms,
             room_panels_ready: b.room_panels_ready,
@@ -2780,5 +2785,31 @@ mod tests {
         assert_eq!(default_backoff(3, 0), Some(Duration::from_secs(15)));
         assert_eq!(default_backoff(9, 1), Some(Duration::from_secs(15)), "封顶 15 秒");
         assert_eq!(default_backoff(3, 3), None, "401 连着 3 次停下");
+    }
+
+    /// 状态里的房间代号带回面板的健康信息；老代理没带是空串。
+    #[test]
+    fn room_generation_comes_back_from_the_status() {
+        let mut s = sample_status(1);
+        assert_eq!(snapshot_of(&s).backend.unwrap().room_generation, "");
+        s.backend.as_mut().unwrap().room_generation = "g7".into();
+        assert_eq!(snapshot_of(&s).backend.unwrap().room_generation, "g7");
+    }
+
+    /// 远程连接不读房间清单：命令来了立刻给一个「不提供」的结果，不发任何请求。
+    #[test]
+    fn list_rooms_answers_not_provided() {
+        let agent = FakeAgent::start(|req| match req.route() {
+            "/v1/ping" => ping_ok(),
+            "/v1/info" => info(false),
+            _ => not_modified(),
+        });
+        let (c, rx) = client(agent.port);
+        c.send(Command::ListRooms);
+        let got = collect(&rx, 5.0, |e| matches!(e, UiEvent::Rooms(_)));
+        let Some(UiEvent::Rooms(read)) = got.last() else { panic!("没有收到房间清单的结果") };
+        assert_eq!((read.state.as_str(), read.counts.as_str(), read.rooms.len()), ("not_provided", "unknown", 0));
+        assert!(!read.reason.is_empty());
+        assert_eq!(agent.count("/v1/rooms"), 0);
     }
 }

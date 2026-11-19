@@ -28,6 +28,7 @@ use crate::http;
 use crate::json::Json;
 use crate::model::*;
 use crate::data::parse_iso;
+use crate::room_list::{self, RoomsRead};
 use crate::winsys;
 
 pub struct StackOptions {
@@ -43,6 +44,7 @@ pub struct StackCliDriver {
     stop: Arc<AtomicBool>,
     poll_wake: Arc<Mutex<Option<Sender<()>>>>,
     db_wake: Arc<Mutex<Option<Sender<DbnumsReq>>>>,
+    rooms_wake: Arc<Mutex<Option<Sender<room_list::FetchReq>>>>,
     threads: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -54,6 +56,7 @@ impl StackCliDriver {
             stop: Arc::new(AtomicBool::new(false)),
             poll_wake: Arc::new(Mutex::new(None)),
             db_wake: Arc::new(Mutex::new(None)),
+            rooms_wake: Arc::new(Mutex::new(None)),
             threads: Vec::new(),
         }
     }
@@ -65,17 +68,29 @@ impl StackDriver for StackCliDriver {
         let (tx, rx) = mpsc::channel();
         let (poll_wake_tx, poll_wake_rx) = mpsc::channel();
         let (db_tx, db_rx) = mpsc::channel();
+        let (rooms_tx, rooms_rx) = mpsc::channel();
         self.tx = Some(tx.clone());
         *self.poll_wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(poll_wake_tx.clone());
         *self.db_wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(db_tx.clone());
+        *self.rooms_wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(rooms_tx.clone());
 
-        let shared = Arc::new(SharedPollState::new(opts.root.clone(), self.stop.clone(), poll_wake_tx, db_tx));
+        let shared = Arc::new(SharedPollState::new(opts.root.clone(), self.stop.clone(), poll_wake_tx, db_tx, rooms_tx));
         let stop_db = self.stop.clone();
         let ui_db = events.clone();
         let shared_db = shared.clone();
         if let Ok(t) = std::thread::Builder::new()
             .name("stack-dbnums".into())
             .spawn(move || dbnums_loop(shared_db, ui_db, db_rx, stop_db))
+        {
+            self.threads.push(t);
+        }
+
+        let stop_rooms = self.stop.clone();
+        let ui_rooms = events.clone();
+        let shared_rooms = shared.clone();
+        if let Ok(t) = std::thread::Builder::new()
+            .name("stack-rooms".into())
+            .spawn(move || rooms_loop(shared_rooms, ui_rooms, rooms_rx, stop_rooms))
         {
             self.threads.push(t);
         }
@@ -133,6 +148,9 @@ impl StackDriver for StackCliDriver {
         }
         if let Some(d) = self.db_wake.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = d.send(DbnumsReq { force_names: false, cfg: StackToml::default() });
+        }
+        if let Some(r) = self.rooms_wake.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = r.send(room_list::FetchReq { port: 0 });
         }
         let until = Instant::now() + Duration::from_millis(400);
         for t in self.threads.drain(..) {
@@ -600,6 +618,11 @@ struct SharedPollState {
     poll_wake: Sender<()>,
     db_tx: Sender<DbnumsReq>,
     db_busy: AtomicBool,
+    rooms_tx: Sender<room_list::FetchReq>,
+    /// 读房间清单的线程正读着：再来的请求并到这一次，不另排。
+    rooms_busy: AtomicBool,
+    /// 轮询探完过一轮。在这之前 `backend_ok` 只是初值，不能当「后端没在跑」用。
+    polled: AtomicBool,
     inner: Mutex<PollSync>,
 }
 
@@ -617,7 +640,7 @@ struct PollSync {
 }
 
 impl SharedPollState {
-    fn new(root: PathBuf, stop: Arc<AtomicBool>, poll_wake: Sender<()>, db_tx: Sender<DbnumsReq>) -> Self {
+    fn new(root: PathBuf, stop: Arc<AtomicBool>, poll_wake: Sender<()>, db_tx: Sender<DbnumsReq>, rooms_tx: Sender<room_list::FetchReq>) -> Self {
         let cfg_path = root.join("stack.toml");
         let cfg = parse_stack_toml(&cfg_path);
         let stack_version = std::fs::read_to_string(root.join("stack.ps1"))
@@ -633,6 +656,9 @@ impl SharedPollState {
             poll_wake,
             db_tx,
             db_busy: AtomicBool::new(false),
+            rooms_tx,
+            rooms_busy: AtomicBool::new(false),
+            polled: AtomicBool::new(false),
             inner: Mutex::new(PollSync {
                 cfg,
                 active_job: None,
@@ -657,6 +683,29 @@ impl SharedPollState {
         let cfg = self.inner.lock().unwrap_or_else(|e| e.into_inner()).cfg.clone();
         self.db_busy.store(true, Ordering::Relaxed);
         let _ = self.db_tx.send(DbnumsReq { force_names, cfg });
+    }
+
+    /// 让读房间清单的线程读一次；它正读着就并到那一次，不另排。
+    ///
+    /// 返回假 = 请求交不出去（那个线程不在了），调用方要自己答一个结果：每条 `ListRooms` 之后都得有一个 `UiEvent::Rooms`。
+    fn trigger_rooms(&self) -> bool {
+        if self.stop.load(Ordering::Relaxed) || self.rooms_busy.swap(true, Ordering::AcqRel) {
+            return true;
+        }
+        let port = self.inner.lock().unwrap_or_else(|e| e.into_inner()).cfg.ports[Svc::Backend.index()];
+        if self.rooms_tx.send(room_list::FetchReq { port }).is_ok() {
+            return true;
+        }
+        self.rooms_busy.store(false, Ordering::Release);
+        false
+    }
+
+    /// 后端在不在跑。`None` = 还不知道（第一轮状态没探完）。
+    fn backend_running(&self) -> Option<bool> {
+        if !self.polled.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(self.inner.lock().unwrap_or_else(|e| e.into_inner()).backend_ok)
     }
 }
 
@@ -832,6 +881,12 @@ impl Worker {
                     s.dbnums_until = Instant::now() + Duration::from_secs(600);
                 }
                 self.shared.trigger_dbnums(true);
+            }
+            Command::ListRooms => {
+                if !self.shared.trigger_rooms() {
+                    let read = RoomsRead::unavailable(room_list::state::ERROR, "面板里读房间清单的线程不在了，重启面板后再试");
+                    self.send(UiEvent::Rooms(Box::new(read)));
+                }
             }
             Command::SetIncrements(on) => self.set_increments(on),
             Command::PreviewUpdate(_) | Command::IncrementalUpdate(_) => {
@@ -1850,6 +1905,7 @@ impl Poller {
             s.caught_up = self.caught_up;
             s.room = if backend_up { room } else { crate::json::RoomSnap::default() };
         }
+        self.shared.polled.store(true, Ordering::Release);
         let _ = self.cmd_tx.send(Msg::PollStatus { backend_ok: backend_up, paused, caught_up: self.caught_up });
 
         let lifecycle = active_job.filter(|k| k.is_lifecycle());
@@ -2076,6 +2132,27 @@ fn poll_loop(
     }
 }
 
+/// 读房间清单的线程。这里只接线：怎么读、读不到怎么说都在 `room_list.rs`。
+///
+/// 单独一条线程：等后端答完最长 20 秒，放在命令线程或轮询线程上会拖住别的命令和状态刷新。
+fn rooms_loop(
+    shared: Arc<SharedPollState>,
+    ui: async_channel::Sender<UiEvent>,
+    rx: std::sync::mpsc::Receiver<room_list::FetchReq>,
+    stop: Arc<AtomicBool>,
+) {
+    room_list::fetch_loop(
+        rx,
+        &stop,
+        &shared.rooms_busy,
+        || shared.backend_running(),
+        |read| {
+            let _ = ui.try_send(UiEvent::Rooms(Box::new(read)));
+            !ui.is_closed()
+        },
+    );
+}
+
 struct BusyClear<'a>(&'a AtomicBool);
 impl Drop for BusyClear<'_> {
     fn drop(&mut self) {
@@ -2267,8 +2344,35 @@ mod tests {
         let (me, _) = mpsc::channel();
         let (pw, _) = mpsc::channel();
         let (dt, _) = mpsc::channel();
-        let shared = Arc::new(SharedPollState::new(root.to_path_buf(), Arc::new(AtomicBool::new(false)), pw, dt));
+        let (rt, _) = mpsc::channel();
+        let shared = Arc::new(SharedPollState::new(root.to_path_buf(), Arc::new(AtomicBool::new(false)), pw, dt, rt));
         Worker::new(StackOptions { root: root.to_path_buf(), jobs_dir: root.join("jobs") }, ui, me, shared)
+    }
+
+    /// 同 `worker_at`，但把界面那头和「读房间清单」请求的接收端留在手里。
+    fn worker_with_rooms(root: &Path) -> (Worker, async_channel::Receiver<UiEvent>, mpsc::Receiver<room_list::FetchReq>) {
+        let (ui, ui_rx) = async_channel::unbounded();
+        let (me, _) = mpsc::channel();
+        let (pw, _) = mpsc::channel();
+        let (dt, _) = mpsc::channel();
+        let (rt, rooms_rx) = mpsc::channel();
+        let shared = Arc::new(SharedPollState::new(root.to_path_buf(), Arc::new(AtomicBool::new(false)), pw, dt, rt));
+        (Worker::new(StackOptions { root: root.to_path_buf(), jobs_dir: root.join("jobs") }, ui, me, shared), ui_rx, rooms_rx)
+    }
+
+    /// 等下一个房间清单的结果（别的事件跳过）。
+    fn next_rooms(rx: &async_channel::Receiver<UiEvent>) -> RoomsRead {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            match rx.try_recv() {
+                Ok(UiEvent::Rooms(read)) => return *read,
+                Ok(_) => {}
+                Err(_) => {
+                    assert!(Instant::now() < until, "等房间清单的结果超时");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
     }
 
     /// 仿前端：`/` 照 Vite 的规矩回首页（Accept 里没有 text/html、*/* 就 404），`health_path` 回 `health`，当作经它转发的后端应答。
@@ -2419,6 +2523,91 @@ mod tests {
         let mut w = worker_at(&root);
         w.resume_pause_mark();
         assert!(!w.pending_initial_pause, "记号删了，再起来不再等暂停");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 「读房间清单」接到了取数线程上：后端没在跑直接答，在跑就去配置里的后端端口问；一条命令一个结果。
+    /// （应答怎么变成结果、读不到怎么说，在 `room_list.rs` 里测。）
+    #[test]
+    fn list_rooms_is_answered_by_the_rooms_thread() {
+        use crate::room_list::tests::{READY, fake_backend, http_ok};
+
+        let root = fresh_root("rooms-wired");
+        let (mut w, ui_rx, rooms_rx) = worker_with_rooms(&root);
+        let shared = w.shared.clone();
+        let reader = std::thread::spawn({
+            let (shared, ui, stop) = (shared.clone(), w.ui.clone(), shared.stop.clone());
+            move || rooms_loop(shared, ui, rooms_rx, stop)
+        });
+
+        // 状态探完过一轮、后端没在跑：不问后端，直接答
+        shared.polled.store(true, Ordering::Release);
+        w.command(Command::ListRooms);
+        let read = next_rooms(&ui_rx);
+        assert_eq!((read.state.as_str(), read.reason.as_str(), read.rooms.len()), ("backend_down", "后端没有运行", 0));
+
+        // 后端在跑：去问
+        let (port, seen, server) = fake_backend(Some(http_ok(READY)));
+        {
+            let mut s = shared.inner.lock().unwrap();
+            s.backend_ok = true;
+            s.cfg.ports[Svc::Backend.index()] = port;
+        }
+        w.command(Command::ListRooms);
+        let read = next_rooms(&ui_rx);
+        assert_eq!((read.state.as_str(), read.rooms.len(), read.counts.as_str()), ("ok", 4, "ready"));
+        assert_eq!(seen.recv_timeout(Duration::from_secs(5)).unwrap(), format!("GET {} HTTP/1.1", room_list::BACKEND_PATH));
+        server.join().unwrap();
+        assert!(ui_rx.try_recv().is_err(), "一条命令只有一个结果");
+
+        // 收工：照 shutdown 的做法立起停止标志再唤醒它
+        shared.stop.store(true, Ordering::Relaxed);
+        shared.rooms_tx.send(room_list::FetchReq { port: 0 }).unwrap();
+        reader.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 在读的时候再来请求：并到在读的这一次，不另排；读完之后再来的才另起一次。
+    #[test]
+    fn a_rooms_request_joins_the_read_in_flight() {
+        let root = fresh_root("rooms-merge");
+        let (w, _ui_rx, rooms_rx) = worker_with_rooms(&root);
+        w.shared.inner.lock().unwrap().cfg.ports[Svc::Backend.index()] = 40123;
+        assert!(w.shared.trigger_rooms());
+        assert!(w.shared.trigger_rooms(), "并进去也算交出去了");
+        assert_eq!(rooms_rx.try_recv().map(|req| req.port).ok(), Some(40123), "去配置里的后端端口问");
+        assert!(rooms_rx.try_recv().is_err(), "在读的时候不另排一个");
+        // 取数线程交结果之前会放下「在读」
+        w.shared.rooms_busy.store(false, Ordering::Release);
+        assert!(w.shared.trigger_rooms());
+        assert!(rooms_rx.try_recv().is_ok(), "读完之后再来的另起一次");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 取数线程不在了（没起来，或已经退出）：命令照样有一个结果，说清原因，不让要清单的一方干等。
+    #[test]
+    fn list_rooms_still_gets_an_answer_when_the_rooms_thread_is_gone() {
+        let root = fresh_root("rooms-gone");
+        let (mut w, ui_rx, rooms_rx) = worker_with_rooms(&root);
+        drop(rooms_rx);
+        w.command(Command::ListRooms);
+        let read = next_rooms(&ui_rx);
+        assert_eq!((read.state.as_str(), read.rooms.len()), ("error", 0));
+        assert!(read.reason.contains("线程不在了"), "{}", read.reason);
+        assert!(!w.shared.rooms_busy.load(Ordering::Acquire), "交不出去就不该留着「在读」");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 第一轮状态探完之前，后端在不在跑是「不知道」，不是「没在跑」。
+    #[test]
+    fn backend_state_is_unknown_until_the_first_poll() {
+        let root = fresh_root("rooms-polled");
+        let w = worker_at(&root);
+        assert_eq!(w.shared.backend_running(), None);
+        w.shared.polled.store(true, Ordering::Release);
+        assert_eq!(w.shared.backend_running(), Some(false));
+        w.shared.inner.lock().unwrap().backend_ok = true;
+        assert_eq!(w.shared.backend_running(), Some(true));
         let _ = std::fs::remove_dir_all(&root);
     }
 

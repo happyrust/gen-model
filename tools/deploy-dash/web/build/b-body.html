@@ -42,6 +42,7 @@
   <nav class="seg-tabs" id="view-tabs" aria-label="页面">
     <button class="seg-btn active" data-view="overview" aria-current="page" onclick="switchView('overview')">概览与日志</button>
     <button class="seg-btn" data-view="dbnums" onclick="switchView('dbnums')">设计库</button>
+    <button class="seg-btn" data-view="rooms" onclick="switchView('rooms')">房间</button>
     <button class="seg-btn" data-view="config" onclick="switchView('config')">设置</button>
     <button class="seg-btn" data-view="jobs" onclick="switchView('jobs')">任务记录</button>
   </nav>
@@ -190,7 +191,7 @@
       <div class="card-head">
         <div class="card-head-left">
           <h2 class="card-title">房间模型</h2>
-          <span id="room-counts" class="card-note"></span>
+          <button type="button" id="room-counts" class="link-btn" onclick="switchView('rooms')" data-tip="看房间清单"></button>
         </div>
         <div class="card-tools">
           <button class="btn-sm" id="btn-room-rebuild" onclick="confirmRebuildRooms()" aria-disabled="true">重新初始化房间模型…</button>
@@ -269,6 +270,39 @@
           <th>库号</th><th>类型</th><th>名称</th><th class="num">文件大小</th><th>模型</th>
         </tr></thead>
         <tbody id="dbnums-body"><tr><td colspan="6" class="empty-cell">正在读取…</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 房间（Spec 038）：清单按需读，只读，不进状态轮询 -->
+  <section id="view-rooms" class="panel-card hidden" aria-label="房间">
+    <div class="card-head">
+      <div class="card-head-left">
+        <h2 class="card-title">房间</h2>
+        <span class="card-note" id="rooms-summary"></span>
+        <span class="tag-pill rooms-stale hidden" id="rooms-stale" data-tip="房间模型已经不是读这份清单时的那一代了">已过期</span>
+      </div>
+      <div class="card-tools">
+        <div class="search-wrap"><svg class="ico" aria-hidden="true"><use href="#i-search"/></svg><input type="search" id="rooms-filter" placeholder="搜索房间号、名称、编号或库号" aria-label="搜索房间号、名称、编号或库号" oninput="renderRooms()"></div>
+        <button class="btn-sm" id="rooms-lib-btn" aria-haspopup="menu" aria-expanded="false" aria-disabled="true" onclick="openRoomsLibs(this)"><span id="rooms-lib-label">所在库</span><svg class="ico sm" aria-hidden="true"><use href="#i-down"/></svg></button>
+        <label class="check" id="rooms-empty-wrap"><input type="checkbox" id="rooms-only-empty" disabled onchange="setRoomsOnlyEmpty(this.checked)"><span>只看无构件的房间</span></label>
+        <span class="card-note" id="rooms-match"></span>
+        <button class="btn-sm ghost icon-only" id="rooms-refresh" onclick="loadRooms(true)" aria-label="重新读取房间清单" data-tip="重新读取"><svg class="ico sm" aria-hidden="true"><use href="#i-restart"/></svg></button>
+      </div>
+    </div>
+    <div class="rooms-notes hidden" id="rooms-notes"></div>
+    <p class="card-note hidden" id="rooms-count-note">构件数按库里的归属关系去重后数，不含管道分支本身和直管段，与前端房间树上的数同一口径。</p>
+    <div class="table-scroll tall hidden" id="rooms-table">
+      <table class="data-table">
+        <thead><tr id="rooms-head">
+          <th aria-sort="ascending"><button type="button" class="th-sort active" data-sort="num" data-dir="asc" onclick="sortRooms('num')">房间号</button></th>
+          <th>名称</th>
+          <th>编号</th>
+          <th aria-sort="none"><button type="button" class="th-sort" data-sort="lib" onclick="sortRooms('lib')">所在库</button></th>
+          <th class="num" aria-sort="none"><button type="button" class="th-sort" data-sort="panels" onclick="sortRooms('panels')">面板数</button></th>
+          <th class="num" aria-sort="none"><button type="button" class="th-sort" data-sort="members" id="rooms-sort-members" onclick="sortRooms('members')">构件数</button><span class="th-info" tabindex="0" role="note" aria-label="构件数怎么数的" data-tip="按库里的归属关系去重后数，不含管道分支本身和直管段，与前端房间树上的数同一口径"><svg class="ico sm" aria-hidden="true"><use href="#i-info"/></svg></span><span class="rooms-th-note hidden" id="rooms-counts-off"><span>这个版本的后端</span><span>不提供构件数</span></span></th>
+        </tr></thead>
+        <tbody id="rooms-body"></tbody>
       </table>
     </div>
   </section>

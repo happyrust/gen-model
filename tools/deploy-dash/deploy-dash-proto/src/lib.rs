@@ -60,6 +60,8 @@ pub mod paths {
     pub const QUEUE_PAUSE: &str = "/v1/queue/pause";
     pub const QUEUE_RESUME: &str = "/v1/queue/resume";
     pub const DBNUMS: &str = "/v1/dbnums";
+    /// `?fresh=1`：不用代理留着的那一份，重新读。
+    pub const ROOMS: &str = "/v1/rooms";
     pub const CONFIG: &str = "/v1/config";
     pub const CONFIG_PROJECT: &str = "/v1/config/project";
     /// `?path=<路径>`
@@ -103,6 +105,8 @@ pub mod fixtures {
     pub const CONFIGURE_REQUEST: &str = include_str!("../tests/fixtures/configure-request.json");
     pub const FS_PROBE: &str = include_str!("../tests/fixtures/fs-probe.json");
     pub const DBNUMS: &str = include_str!("../tests/fixtures/dbnums.json");
+    /// 一份 `ok` 的房间清单，带各种边角行（名称为空、所在库未知、不同库同房间号、0 构件、构件数未知）。
+    pub const ROOMS: &str = include_str!("../tests/fixtures/rooms.json");
     pub const QUEUE_SWITCH: &str = include_str!("../tests/fixtures/queue-switch.json");
     pub const REFRESH: &str = include_str!("../tests/fixtures/refresh.json");
     pub const DEBUG_FAULT: &str = include_str!("../tests/fixtures/debug-fault.json");

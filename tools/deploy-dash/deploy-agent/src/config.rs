@@ -27,6 +27,8 @@ pub struct AgentConfig {
     pub unauthorized_slow_delay: Duration,
     /// 长轮询最多挂多久。
     pub long_poll_max: Duration,
+    /// `GET /v1/rooms` 等读取结果最多等多久（要盖过后端数构件的 15 秒封顶和取数线程的 20 秒超时）。
+    pub rooms_wait_max: Duration,
     /// 远程「浏览文件夹」的白名单根（第二版的 `/v1/fs/dirs` 用；这一版只写进 `/v1/config`）。
     pub browse_roots: Vec<String>,
     /// 日志行里含这些字样（不分大小写）就整行隐去再发出去。
@@ -157,6 +159,7 @@ impl AgentConfig {
             unauthorized_burst: 20,
             unauthorized_slow_delay: Duration::from_secs(2),
             long_poll_max: Duration::from_secs(proto::LONG_POLL_MAX_SECS),
+            rooms_wait_max: crate::room_list::WAIT_MAX,
             browse_roots: Vec::new(),
             redact_keywords: DEFAULT_REDACT_KEYWORDS.iter().map(|s| s.to_string()).collect(),
             single_instance: true,
