@@ -510,11 +510,16 @@ function Add-WebStackLog([Parameter(Mandatory)]$Settings, [Parameter(Mandatory)]
     Add-Content -LiteralPath $Settings.log_file -Value "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $Text" -Encoding UTF8
 }
 
+function Save-WebStackRecord([Parameter(Mandatory)]$Settings, [Parameter(Mandatory)]$Record) {
+    # 写登记（stack.json）。起的时候写两次：数据库一起来写一次（后端那一项还空着），后端起来再补一次。
+    [IO.File]::WriteAllText($Settings.stack_file, (($Record | ConvertTo-Json -Depth 5) + "`n"), [Text.UTF8Encoding]::new($false))
+}
+
 function Start-WebStack {
     <#
         起两台进程。顺序：端口得空着 → 启动前检查先过一遍（这时什么都还没建）→ 建运行目录、口令文件（没有就随机生成）→
         按真口令派生配置、再检查一遍 → 内存够 → 写运行配置、把包里的 resource 逐个文件拷进运行目录 →
-        起数据库并等它开始监听 → 起后端 → 记 stack.json。
+        起数据库、马上把它记进 stack.json、等它开始监听 → 起后端、补记进 stack.json。
         任何一步不满足就不起（已经起了数据库的话把它停掉），返回 started = $false 和原因。不等后端就绪，那是 Wait-WebStackReady 的事。
     #>
     param(
@@ -568,25 +573,7 @@ function Start-WebStack {
     foreach ($name in $plan.db_env.Keys) { $dbEnv[$name] = $plan.db_env[$name] }
     $dbEnv['SURREAL_USER'] = $script:WebStackDbUser
     $dbEnv['SURREAL_PASS'] = $secret
-    $database = Start-WebStackProcess -Exe $s.db_exe -Arguments $plan.db_args -Cwd $s.run_dir -Environment $dbEnv `
-        -StdOut (Join-Path $s.run_dir "database-$stamp.log") -StdErr (Join-Path $s.run_dir "database-$stamp.err")
-    $dbDeadline = (Get-Date).AddSeconds(60)
-    while (-not @(Get-WebStackListeners $s.db_port).Count) {
-        if ($database.HasExited) { Add-WebStackLog $s "数据库一起就退了（退出码 $($database.ExitCode)）"; return [pscustomobject]@{ started = $false; reason = "数据库一起就退了（退出码 $($database.ExitCode)），看 $($s.run_dir)\database-$stamp.err"; check = $check } }
-        if ((Get-Date) -gt $dbDeadline) { Stop-Process -Id $database.Id -Force -ErrorAction SilentlyContinue; Add-WebStackLog $s '60 秒内数据库没有开始监听，已停掉'; return [pscustomobject]@{ started = $false; reason = '60 秒内数据库没有开始监听，已停掉'; check = $check } }
-        Start-Sleep -Milliseconds 300
-    }
-    $server = $null
-    try {
-        $server = Start-WebStackProcess -Exe $s.server_exe -Cwd $s.run_dir -Environment $plan.server_env `
-            -StdOut (Join-Path $s.run_dir "backend-$stamp.log") -StdErr (Join-Path $s.run_dir "backend-$stamp.err")
-    }
-    catch {
-        # 后端没起来：刚起的数据库不能留着（stack.json 还没记，留着就成了没人认领的进程）。
-        Stop-Process -Id $database.Id -Force -ErrorAction SilentlyContinue
-        Add-WebStackLog $s "后端起不来：$($_.Exception.Message)；刚起的数据库进程 $($database.Id) 已停掉"
-        return [pscustomobject]@{ started = $false; reason = "后端起不来：$($_.Exception.Message)；刚起的数据库已停掉"; check = $check }
-    }
+    # 登记的内容在起进程之前备好（两个进程那两项先空着）：起了进程之后只剩填进程号、写文件
     $record = [ordered]@{
         started_at      = (Get-Date).ToString('o')
         api             = $check.facts.api
@@ -599,10 +586,45 @@ function Start-WebStack {
         backend_sha256  = $check.facts.programs.backend_sha256
         base_sha256     = $plan.base_sha256
         logs            = [ordered]@{ backend = "backend-$stamp.log"; backend_err = "backend-$stamp.err"; database = "database-$stamp.log"; database_err = "database-$stamp.err" }
-        server          = [ordered]@{ pid = $server.Id; exe = $s.server_exe; started = $server.StartTime.ToString('o') }
-        database        = [ordered]@{ pid = $database.Id; exe = $s.db_exe; started = $database.StartTime.ToString('o') }
+        server          = $null
+        database        = $null
     }
-    [IO.File]::WriteAllText($s.stack_file, (($record | ConvertTo-Json -Depth 5) + "`n"), [Text.UTF8Encoding]::new($false))
+    $database = Start-WebStackProcess -Exe $s.db_exe -Arguments $plan.db_args -Cwd $s.run_dir -Environment $dbEnv `
+        -StdOut (Join-Path $s.run_dir "database-$stamp.log") -StdErr (Join-Path $s.run_dir "database-$stamp.err")
+    # 数据库一起来就登记（后端那一项还空着）：这之后不管断在哪一步——下面等它开始监听的 60 秒里脚本被中断也算——
+    # -Stop 和下一次起都认得这个进程、停得了它。登记写不下来就把它停掉、不起。
+    try {
+        $record.database = [ordered]@{ pid = $database.Id; exe = $s.db_exe; started = $database.StartTime.ToString('o') }
+        Save-WebStackRecord -Settings $s -Record $record
+    }
+    catch {
+        $why = $_.Exception.Message
+        Stop-Process -Id $database.Id -Force -ErrorAction SilentlyContinue
+        try { Add-WebStackLog $s "数据库进程 $($database.Id) 起来了，但登记写不下来：$why；已停掉" } catch { }
+        return [pscustomobject]@{ started = $false; reason = "数据库起来了，但登记写不下来：$why；刚起的数据库已停掉"; check = $check }
+    }
+    $dbDeadline = (Get-Date).AddSeconds(60)
+    while (-not @(Get-WebStackListeners $s.db_port).Count) {
+        if ($database.HasExited) { Add-WebStackLog $s "数据库一起就退了（退出码 $($database.ExitCode)）"; return [pscustomobject]@{ started = $false; reason = "数据库一起就退了（退出码 $($database.ExitCode)），看 $($s.run_dir)\database-$stamp.err"; check = $check } }
+        if ((Get-Date) -gt $dbDeadline) { Stop-Process -Id $database.Id -Force -ErrorAction SilentlyContinue; Add-WebStackLog $s '60 秒内数据库没有开始监听，已停掉'; return [pscustomobject]@{ started = $false; reason = '60 秒内数据库没有开始监听，已停掉'; check = $check } }
+        Start-Sleep -Milliseconds 300
+    }
+    $server = $null
+    try {
+        $server = Start-WebStackProcess -Exe $s.server_exe -Cwd $s.run_dir -Environment $plan.server_env `
+            -StdOut (Join-Path $s.run_dir "backend-$stamp.log") -StdErr (Join-Path $s.run_dir "backend-$stamp.err")
+        $record.server = [ordered]@{ pid = $server.Id; exe = $s.server_exe; started = $server.StartTime.ToString('o') }
+        Save-WebStackRecord -Settings $s -Record $record
+    }
+    catch {
+        # 后端没起来，或者起来了但补记不下来：两个进程都不留（没补记上的后端留着就成了没人认领的进程）。
+        $why = $_.Exception.Message
+        $what = if ($server) { "后端进程 $($server.Id) 起来了，但登记补记不下来" } else { '后端起不来' }
+        if ($server) { Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue }
+        Stop-Process -Id $database.Id -Force -ErrorAction SilentlyContinue
+        try { Add-WebStackLog $s "${what}：$why；刚起的$(if ($server) { '后端和' })数据库进程 $($database.Id) 已停掉" } catch { }
+        return [pscustomobject]@{ started = $false; reason = "${what}：$why；刚起的$(if ($server) { '后端和' })数据库已停掉"; check = $check }
+    }
     Add-WebStackLog $s "数据库进程 $($database.Id)，后端进程 $($server.Id)；拷了 resource $copied 个文件"
     return [pscustomobject]@{ started = $true; reason = ''; check = $check; record = $record; resource_copied = $copied }
 }
@@ -680,21 +702,30 @@ function Wait-WebStackReady {
     while ($true) {
         $state = Get-WebStackState -Settings $Settings
         if (-not $state.server.ours) { $why = "后端进程不在了（$($state.server.why)）"; break }
+        # 这一轮的情况每轮重记：接口头几秒连不上的那句报错，不带到后面的轮次里去
+        $failed = ''; $behind = ''
         try {
             $levels = Get-WebStackLevels -Settings $Settings
             if ($null -eq $apiAt) { $apiAt = [math]::Round($clock.Elapsed.TotalSeconds, 1) }
             $ok = $true
             if ($Level -ne 'api') {
                 foreach ($row in $levels) {
-                    if (-not $row.known -or -not $row.initialized -or $row.excluded) { $ok = $false; break }
-                    if ($null -eq $row.file -or [string]$row.applied -ne [string]$row.file) { $ok = $false; break }
-                    if ($Level -eq 'model' -and [string]$row.model -ne [string]$row.file) { $ok = $false; break }
+                    if (-not $row.known -or -not $row.initialized -or $row.excluded) {
+                        $ok = $false
+                        $behind = "库 $($row.dbnum) " + $(if (-not $row.known) { '后端还不认识' } elseif ($row.excluded) { '被后端排除了' } else { '还没初始化完' })
+                        break
+                    }
+                    if ($null -eq $row.file -or [string]$row.applied -ne [string]$row.file) { $ok = $false; $behind = "库 $($row.dbnum) 的数据水位 $($row.applied) 还没到文件水位 $($row.file)"; break }
+                    if ($Level -eq 'model' -and [string]$row.model -ne [string]$row.file) { $ok = $false; $behind = "库 $($row.dbnum) 的模型水位 $($row.model) 还没到文件水位 $($row.file)"; break }
                 }
             }
             if ($ok) { return [pscustomobject]@{ ready = $true; level = $Level; seconds = [math]::Round($clock.Elapsed.TotalSeconds, 1); api_at = $apiAt; levels = $levels; why = '' } }
         }
-        catch { $why = $_.Exception.Message }
-        if ($clock.Elapsed.TotalSeconds -ge $TimeoutSec) { if (-not $why) { $why = '等到时限还没就绪' }; break }
+        catch { $failed = $_.Exception.Message }
+        if ($clock.Elapsed.TotalSeconds -ge $TimeoutSec) {
+            $why = "等到时限（$TimeoutSec 秒）：" + $(if ($failed) { "最后一次读水位出错——$failed" } elseif ($behind) { $behind } else { '水位还没齐' })
+            break
+        }
         Start-Sleep -Seconds $PollSec
     }
     return [pscustomobject]@{ ready = $false; level = $Level; seconds = [math]::Round($clock.Elapsed.TotalSeconds, 1); api_at = $apiAt; levels = $levels; why = $why }

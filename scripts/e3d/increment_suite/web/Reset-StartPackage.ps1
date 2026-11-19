@@ -27,6 +27,7 @@
     有 E3D 进程、有会话锁时不动手，也不核对（那时看到的不算数）。做的过程中拿着入口脚本用的那把会话锁。
     后端的端口在监听时：-CheckOnly 照常核对（后端对副本只读不写）；-Start 先把它停掉（只停这套脚本起的进程）；-Stop 只把它停掉；
     三个开关都不带的还原不动手（退出 2）——后端开着时不单独改副本，用 -Start，或者先用 -Stop 把后端停掉。
+    -Start、-Stop 停完之后端口上还有别的进程在听（不是这套脚本起的）：不动它，退出 5（-Start 这时后端不起、副本不动）。
     后端的端口取自本机配置的 web 段（-BackendPorts 可改；没有 web 段时按 9199、8199）。
     每次的结果写一份记录到 <runs_dir>\web\_reset\（-RecordDir 可改）。
 
@@ -34,8 +35,10 @@
     做法在 _lib\WebStack.ps1）和「后端起点数据」（留没留、现在能不能用）。副本的结论优先：副本不在起点时退出码照旧；
     副本在起点而启动前检查没过，退出 7；副本在起点、启动前检查过了、留了后端起点数据但不能用，退出 6。本机配置没有 web 段就跳过这两节。
 
-    退出码：0 在起点（或还原成了；-Start：后端也起来并核对过了；-Stop：后端停了，或本来就停着）；2 现在不能动手；3 还原得了（-CheckOnly）；4 还原不了，没动；
-            5 做了但没核过（副本还原后核不过，或后端起来后和留存时不一样、没起来；-Stop：停完端口上还有别的进程在听，没动它）；6 后端起点数据还没留或不能用（-Start 时什么都没动）；
+    退出码：0 在起点（或还原成了；-Start：后端也起来并核对过了；-Stop：后端停了，或本来就停着）；
+            2 现在不能动手，等一等再来（有 E3D 进程或会话锁；单独还原时后端还开着也算）；3 还原得了（-CheckOnly）；4 还原不了，没动；
+            5 做了但没核过（副本还原后核不过，或后端起来后和留存时不一样、没起来；-Stop、-Start：停完端口上还有别的进程在听，没动它——
+              这不是等一等就会好的事，所以不归 2）；6 后端起点数据还没留或不能用（-Start 时什么都没动）；
             7 配置、开关或副本不对，还没定起点，后端启动前检查没过（-CheckOnly、-Start；-Start 时什么都没动）。
 
 .EXAMPLE
@@ -302,7 +305,8 @@ if ($Start) {
         $record.steps.stop_s = [math]::Round($clock.Elapsed.TotalSeconds - $mark, 1)
         $busy = @($settings.api_port, $settings.db_port | Where-Object { @(Get-WebStackListeners $_).Count })
         $procs = @(Get-Process -Name $script:WebE3dProcessNames -ErrorAction SilentlyContinue)
-        if ($busy.Count) { $code = 2; $verdict = 'blocked'; Write-Host "端口 $($busy -join '、') 还有进程在听（不是这套脚本起的，没动它），不动手。" }
+        # 这一种不归 2：2 是「等一等再来」（E3D 进程、会话锁），编排脚本见到 2 会一直等到时限；端口被别的进程占着是等不来的，和 -Stop 一样归 5
+        if ($busy.Count) { $code = 5; $verdict = 'ports-busy'; Write-Host "端口 $($busy -join '、') 还有进程在听（不是这套脚本起的，没动它），不动手：后端没起，副本没动。" }
         elseif ($procs.Count) { $code = 2; $verdict = 'blocked'; Write-Host '拿到锁的时候有 E3D 进程起来了，不动手。' }
         else {
             $mark = $clock.Elapsed.TotalSeconds

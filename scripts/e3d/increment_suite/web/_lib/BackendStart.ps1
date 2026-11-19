@@ -269,6 +269,8 @@ function Wait-WebStackIdle {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $mark = $null; $since = 0.0; $last = $null; $why = ''
     while ($true) {
+        # 这一轮的情况每轮重记：早先几轮的「还有活」或连接报错，不带到后面的轮次里去
+        $busy = ''; $failed = ''
         try {
             $last = Get-WebStackActivity -Settings $Settings
             if ($last.idle) {
@@ -279,11 +281,14 @@ function Wait-WebStackIdle {
             }
             else {
                 $mark = $null
-                $why = "队列 $($last.queue_rows) 行，没到终态的任务 $($last.open_tasks) 个，水位没齐的库 $($last.behind) 个$(if ($last.paused) { '，队列暂停着' })$(if ($last.blocked) { "，被 $($last.blocked) 挡着" })"
+                $busy = "队列 $($last.queue_rows) 行，没到终态的任务 $($last.open_tasks) 个，水位没齐的库 $($last.behind) 个$(if ($last.paused) { '，队列暂停着' })$(if ($last.blocked) { "，被 $($last.blocked) 挡着" })"
             }
         }
-        catch { $mark = $null; $why = $_.Exception.Message }
-        if ($clock.Elapsed.TotalSeconds -ge $TimeoutSec) { if (-not $why) { $why = '等到时限，还没有连着闲够那么久' }; break }
+        catch { $mark = $null; $failed = $_.Exception.Message }
+        if ($clock.Elapsed.TotalSeconds -ge $TimeoutSec) {
+            $why = "等到时限（$TimeoutSec 秒）：" + $(if ($failed) { "最后一次看时出错——$failed" } elseif ($busy) { "最后一次看到$busy" } else { "闲着，但还没有连着闲够 $StableSeconds 秒" })
+            break
+        }
         Start-Sleep -Seconds $PollSec
     }
     return [pscustomobject]@{ idle = $false; seconds = [math]::Round($clock.Elapsed.TotalSeconds, 1); activity = $last; why = $why }
@@ -726,33 +731,43 @@ function Initialize-BackendStart {
     $cleared = Clear-WebStackRunData -Settings $Settings -Cfg $Cfg
     Write-Host "  清掉运行目录里上次的数据：$($cleared.files) 个文件 $([math]::Round($cleared.bytes / 1MB, 1)) MB"
     $clock = [Diagnostics.Stopwatch]::StartNew()
-    $started = Start-WebStack -Settings $Settings -Cfg $Cfg -Copy $Copy
-    if (-not $started.started) { return (& $fail "后端起不来：$($started.reason)") }
-    $out.steps.launch_s = [math]::Round($clock.Elapsed.TotalSeconds, 1)
-    Write-Host "  起了：数据库进程 $($started.record.database.pid)，后端进程 $($started.record.server.pid)（从头初始化）"
-    $ready = Wait-WebStackReady -Settings $Settings -Level model -TimeoutSec $ReadyTimeoutSec -PollSec 1
-    $out.steps.api_s = $(if ($null -ne $ready.api_at) { [math]::Round($out.steps.launch_s + $ready.api_at, 1) } else { $null })
-    $out.steps.ready_s = [math]::Round($clock.Elapsed.TotalSeconds, 1)
-    if (-not $ready.ready) { $null = Stop-WebStack -Settings $Settings; return (& $fail "后端没有就绪（等了 $($ready.seconds) 秒）：$($ready.why)；已停掉") }
-    Write-Host "  第 $($out.steps.ready_s) 秒三水位齐平：$(Format-WebStackLevels $ready.levels)"
-    $idle = Wait-WebStackIdle -Settings $Settings -TimeoutSec $IdleTimeoutSec -StableSeconds 10
-    $out.steps.idle_s = [math]::Round($clock.Elapsed.TotalSeconds, 1)
-    if (-not $idle.idle) { $null = Stop-WebStack -Settings $Settings; return (& $fail "后端一直没闲下来（等了 $($idle.seconds) 秒）：$($idle.why)；已停掉") }
-    Write-Host "  闲下来了：任务 $($idle.activity.tasks) 个都到终态（$((@($idle.activity.task_states.GetEnumerator() | ForEach-Object { "$($_.Key) $($_.Value)" })) -join '，')），队列空"
-    $health = Get-WebStackHealthSummary -Settings $Settings
-    $snapshot = Get-BackendSnapshot -Settings $Settings -RootPattern $RootPattern
-    $again = Get-BackendSnapshot -Settings $Settings -RootPattern $RootPattern
-    $repeat = Compare-BackendSnapshot -Before $snapshot -After $again
-    $out.steps.snapshot_s = $snapshot.seconds
-    if (-not $repeat.same) { $null = Stop-WebStack -Settings $Settings; return (& $fail "后端连着答两次不一样，快照定不下来（$($repeat.diff_count) 处）：$((@($repeat.diffs | Select-Object -First 3)) -join '；')；已停掉") }
-    # 不完整的快照不留：一个根都没有、有根的记录没取全、或后端自己说模型记录还不完整
-    $troubled = @($snapshot.roots | Where-Object { $_.records.problem -or [string]$_.records.meta -match '(^|;)complete=false' })
-    if (-not $snapshot.totals.roots -or $troubled.Count) {
-        $null = Stop-WebStack -Settings $Settings
-        if (-not $snapshot.totals.roots) { return (& $fail "盯着的库（$(@($Settings.watch) -join '、')）里一个根都没读到，快照是空的；已停掉") }
-        return (& $fail "有 $($troubled.Count) 个根的模型记录不完整：$((@($troubled | Select-Object -First 3 | ForEach-Object { "$($_.name)（$(if ($_.records.problem) { $_.records.problem } else { '后端说 complete=false' })）" })) -join '；')；已停掉")
+    # 从这里到下面明写的那一次停之间，哪一步抛了错都先把后端停掉再报（函数说明里写的：中途任何一步不成，后端停掉）
+    try {
+        $started = Start-WebStack -Settings $Settings -Cfg $Cfg -Copy $Copy
+        if (-not $started.started) { return (& $fail "后端起不来：$($started.reason)") }
+        $out.steps.launch_s = [math]::Round($clock.Elapsed.TotalSeconds, 1)
+        Write-Host "  起了：数据库进程 $($started.record.database.pid)，后端进程 $($started.record.server.pid)（从头初始化）"
+        $ready = Wait-WebStackReady -Settings $Settings -Level model -TimeoutSec $ReadyTimeoutSec -PollSec 1
+        $out.steps.api_s = $(if ($null -ne $ready.api_at) { [math]::Round($out.steps.launch_s + $ready.api_at, 1) } else { $null })
+        $out.steps.ready_s = [math]::Round($clock.Elapsed.TotalSeconds, 1)
+        if (-not $ready.ready) { $null = Stop-WebStack -Settings $Settings; return (& $fail "后端没有就绪（等了 $($ready.seconds) 秒）：$($ready.why)；已停掉") }
+        Write-Host "  第 $($out.steps.ready_s) 秒三水位齐平：$(Format-WebStackLevels $ready.levels)"
+        $idle = Wait-WebStackIdle -Settings $Settings -TimeoutSec $IdleTimeoutSec -StableSeconds 10
+        $out.steps.idle_s = [math]::Round($clock.Elapsed.TotalSeconds, 1)
+        if (-not $idle.idle) { $null = Stop-WebStack -Settings $Settings; return (& $fail "后端一直没闲下来（等了 $($idle.seconds) 秒）：$($idle.why)；已停掉") }
+        Write-Host "  闲下来了：任务 $($idle.activity.tasks) 个都到终态（$((@($idle.activity.task_states.GetEnumerator() | ForEach-Object { "$($_.Key) $($_.Value)" })) -join '，')），队列空"
+        $health = Get-WebStackHealthSummary -Settings $Settings
+        $snapshot = Get-BackendSnapshot -Settings $Settings -RootPattern $RootPattern
+        $again = Get-BackendSnapshot -Settings $Settings -RootPattern $RootPattern
+        $repeat = Compare-BackendSnapshot -Before $snapshot -After $again
+        $out.steps.snapshot_s = $snapshot.seconds
+        if (-not $repeat.same) { $null = Stop-WebStack -Settings $Settings; return (& $fail "后端连着答两次不一样，快照定不下来（$($repeat.diff_count) 处）：$((@($repeat.diffs | Select-Object -First 3)) -join '；')；已停掉") }
+        # 不完整的快照不留：一个根都没有、有根的记录没取全、或后端自己说模型记录还不完整
+        $troubled = @($snapshot.roots | Where-Object { $_.records.problem -or [string]$_.records.meta -match '(^|;)complete=false' })
+        if (-not $snapshot.totals.roots -or $troubled.Count) {
+            $null = Stop-WebStack -Settings $Settings
+            if (-not $snapshot.totals.roots) { return (& $fail "盯着的库（$(@($Settings.watch) -join '、')）里一个根都没读到，快照是空的；已停掉") }
+            return (& $fail "有 $($troubled.Count) 个根的模型记录不完整：$((@($troubled | Select-Object -First 3 | ForEach-Object { "$($_.name)（$(if ($_.records.problem) { $_.records.problem } else { '后端说 complete=false' })）" })) -join '；')；已停掉")
+        }
+        Write-Host "  快照：$($snapshot.totals.roots) 个根，树节点 $($snapshot.totals.nodes) 个，记录 $($snapshot.totals.records) 条（$($snapshot.totals.requests) 个请求，$($snapshot.seconds) 秒；连取两次一样）"
     }
-    Write-Host "  快照：$($snapshot.totals.roots) 个根，树节点 $($snapshot.totals.nodes) 个，记录 $($snapshot.totals.records) 条（$($snapshot.totals.requests) 个请求，$($snapshot.seconds) 秒；连取两次一样）"
+    catch {
+        # 上面哪一步抛了错（读不到模型树的根、请求发不出去、节点数超限……）：先把后端停掉再报，原来留的起点数据不动
+        $message = $_.Exception.Message
+        $halt = $null
+        try { $halt = Stop-WebStack -Settings $Settings } catch { }
+        return (& $fail "留后端起点数据的中途出错：$message；$(if ($halt -and $halt.ports_free) { '后端没有留着（端口已空）' } else { '后端没停干净，用 Reset-StartPackage.ps1 -Stop 再停一次' })")
+    }
     $stop = Stop-WebStack -Settings $Settings
     if (-not $stop.ports_free) { return (& $fail '后端停不干净（端口还有进程在听），没留') }
     $after = Get-BackendStartIdentity -Settings $Settings -Cfg $Cfg -Copy $Copy -Start $Start
