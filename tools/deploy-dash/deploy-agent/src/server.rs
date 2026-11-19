@@ -163,11 +163,10 @@ enum ListenCtrl {
 
 // ───────────────────────── 共享状态 ─────────────────────────
 
-pub(crate) struct Shared {
-    pub(crate) cfg: AgentConfig,
-    addr: Mutex<SocketAddr>,
-    instance: String,
-    started_at: String,
+/// 一个站点在运行时的全部状态：它的后端、快照、日志环、通知、任务表。机器级的东西（监听、令牌、审计、升级）在 `Shared` 里。
+pub(crate) struct Site {
+    /// 这个站点的根目录（`stack.toml` 所在）；安装根这个站点的就是 `AgentConfig::root`。
+    root: PathBuf,
     pub(crate) mock: bool,
     can_stop_single: bool,
     label: &'static str,
@@ -180,27 +179,11 @@ pub(crate) struct Shared {
     log_tx: watch::Sender<u64>,
     notices: Mutex<Ring<Notice>>,
     jobs: Mutex<JobTable>,
-    audit: AuditLog,
-    auth: Mutex<AuthState>,
     submit: tokio::sync::Mutex<()>,
     stack_tail: Mutex<FileTail>,
-    /// 自动升级的一次性随机数池与会话/分片锁（设计 4.3）。
-    pub(crate) upgrade: UpgradeHub,
-    svc_upgrade: Arc<svc_upgrade::SvcUpgradeManager>,
-    pub(crate) startup_exe_path: Option<PathBuf>,
-    pub(crate) startup_exe_sha256: String,
-    pub(crate) startup_exe_bytes: u64,
-    instance_guard: Mutex<Option<sys::InstanceGuard>>,
-    listen_ctrl_tx: tokio_mpsc::UnboundedSender<ListenCtrl>,
-    shutdown_tx: watch::Sender<bool>,
-    rt_handle: tokio::runtime::Handle,
 }
 
-impl Shared {
-    pub(crate) fn listen_addr(&self) -> SocketAddr {
-        *lock(&self.addr)
-    }
-
+impl Site {
     pub(crate) fn backend_send(&self, cmd: BackendCommand) {
         lock(&self.backend).send(cmd);
     }
@@ -229,6 +212,50 @@ impl Shared {
 
     pub(crate) fn job_cancel_flag(&self, id: u64) -> Option<Arc<AtomicBool>> {
         lock(&self.jobs).cancel_flag(id)
+    }
+
+    /// 任务的发起人和来源地址（升级报告里用）。
+    pub(crate) fn client_of(&self, id: u64) -> Option<String> {
+        lock(&self.jobs).get(id).map(|j| j.by.clone())
+    }
+
+    pub(crate) fn from_of(&self, id: u64) -> Option<String> {
+        lock(&self.jobs).get(id).map(|j| j.from.clone())
+    }
+
+    pub(crate) fn stack(&self) -> Option<crate::backend::StackState> {
+        read(&self.snap).stack.clone()
+    }
+}
+
+pub(crate) struct Shared {
+    pub(crate) cfg: AgentConfig,
+    addr: Mutex<SocketAddr>,
+    instance: String,
+    started_at: String,
+    /// 安装根这个站点；现在只有它一个。整包升级、单服务升级、代理自己的日志行都落在它上面。
+    default_site: Arc<Site>,
+    audit: AuditLog,
+    auth: Mutex<AuthState>,
+    /// 自动升级的一次性随机数池与会话/分片锁（设计 4.3）。
+    pub(crate) upgrade: UpgradeHub,
+    svc_upgrade: Arc<svc_upgrade::SvcUpgradeManager>,
+    pub(crate) startup_exe_path: Option<PathBuf>,
+    pub(crate) startup_exe_sha256: String,
+    pub(crate) startup_exe_bytes: u64,
+    instance_guard: Mutex<Option<sys::InstanceGuard>>,
+    listen_ctrl_tx: tokio_mpsc::UnboundedSender<ListenCtrl>,
+    shutdown_tx: watch::Sender<bool>,
+    rt_handle: tokio::runtime::Handle,
+}
+
+impl Shared {
+    pub(crate) fn listen_addr(&self) -> SocketAddr {
+        *lock(&self.addr)
+    }
+
+    pub(crate) fn default_site(&self) -> &Arc<Site> {
+        &self.default_site
     }
 
     pub(crate) fn begin_handover_release(&self) {
@@ -275,38 +302,26 @@ impl Shared {
     }
 
     /// 往「任务」日志来源推一行（升级状态机用）。
-    pub(crate) fn push_job_line(&self, text: &str) {
-        let line = self.push_log(LogSourceName::Job, String::new(), LogLevel::Info, text.to_string());
+    pub(crate) fn push_job_line(&self, site: &Site, text: &str) {
+        let line = self.push_log(site, LogSourceName::Job, String::new(), LogLevel::Info, text.to_string());
         if let Some(l) = line {
-            lock(&self.jobs).on_output(&l);
+            lock(&site.jobs).on_output(&l);
         }
-        self.log_tx.send_modify(|v| *v += 1);
-    }
-
-    /// 任务的发起人和来源地址（升级报告里用）。
-    pub(crate) fn client_of(&self, id: u64) -> Option<String> {
-        lock(&self.jobs).get(id).map(|j| j.by.clone())
-    }
-
-    pub(crate) fn from_of(&self, id: u64) -> Option<String> {
-        lock(&self.jobs).get(id).map(|j| j.from.clone())
+        site.log_tx.send_modify(|v| *v += 1);
     }
 
     /// `/v1/ping` 报的协议版本：模拟数据时 `mock_ping_schema` 可以冒充别的版本，真实后端一律是真的。
     fn ping_schema(&self) -> u32 {
         match self.cfg.mock_ping_schema {
-            Some(n) if self.mock => n,
+            Some(n) if self.default_site.mock => n,
             _ => proto::SCHEMA,
         }
     }
 
-    pub(crate) fn stack(&self) -> Option<crate::backend::StackState> {
-        read(&self.snap).stack.clone()
-    }
-
+    /// 代理自己的日志行只有一份：记在安装根这个站点的 `agent` 日志来源里，同时写 `agent.log`。
     pub(crate) fn agent_log(&self, level: LogLevel, text: impl Into<String>) {
         let text = redact(text.into(), &self.cfg.redact_keywords);
-        lock(&self.logs).push(LogSourceName::Agent, timefmt::now_hms(), level, text.clone());
+        lock(&self.default_site.logs).push(LogSourceName::Agent, timefmt::now_hms(), level, text.clone());
         let word = match level {
             LogLevel::Warn => "WARN",
             LogLevel::Error => "ERROR",
@@ -319,13 +334,13 @@ impl Shared {
         if self.cfg.echo_log {
             print!("{line}");
         }
-        self.log_tx.send_modify(|v| *v += 1);
+        self.default_site.log_tx.send_modify(|v| *v += 1);
     }
 
-    fn push_log(&self, src: LogSourceName, t: String, level: LogLevel, text: String) -> Option<LogLine> {
+    fn push_log(&self, site: &Site, src: LogSourceName, t: String, level: LogLevel, text: String) -> Option<LogLine> {
         let t = if t.is_empty() { timefmt::now_hms() } else { t };
         let text = redact(text, &self.cfg.redact_keywords);
-        lock(&self.logs).push(src, t, level, text)
+        lock(&site.logs).push(src, t, level, text)
     }
 
     fn audit(&self, req: &Request, action: &str, args: serde_json::Value, job_id: Option<u64>, confirm: Option<bool>, result: &str) {
@@ -345,15 +360,15 @@ impl Shared {
     }
 
     /// 重新拼快照、`seq` 加一、叫醒长轮询。还没收到第一份快照时什么都不做。
-    fn publish(&self) {
+    fn publish(&self, site: &Site) {
         let (active, last) = {
-            let j = lock(&self.jobs);
+            let j = lock(&site.jobs);
             (j.active_info().cloned(), j.last_finished_info().cloned())
         };
-        let notice_seq = lock(&self.notices).newest();
-        let log_heads = lock(&self.logs).heads();
+        let notice_seq = lock(&site.notices).newest();
+        let log_heads = lock(&site.logs).heads();
         let seq = {
-            let mut s = write(&self.snap);
+            let mut s = write(&site.snap);
             if s.stack.is_none() {
                 return;
             }
@@ -363,20 +378,20 @@ impl Shared {
             s.snapshot = assembled;
             s.seq
         };
-        self.seq_tx.send_replace(seq);
+        site.seq_tx.send_replace(seq);
     }
 
     /// 处理一个后端事件。返回要不要重新发布快照。
-    fn apply(&self, ev: BackendEvent) -> bool {
+    fn apply(&self, site: &Site, ev: BackendEvent) -> bool {
         match ev {
             BackendEvent::Snapshot(s) => {
                 {
-                    let mut logs = lock(&self.logs);
+                    let mut logs = lock(&site.logs);
                     for svc in &s.services {
                         logs.set_file(LogSourceName::from_svc(svc.svc), svc.log.clone());
                     }
                 }
-                write(&self.snap).stack = Some(*s);
+                write(&site.snap).stack = Some(*s);
                 true
             }
             BackendEvent::SnapshotFailed { reason } => {
@@ -384,22 +399,22 @@ impl Shared {
                 false
             }
             BackendEvent::Metrics(m) => {
-                write(&self.snap).metrics = Some(*m);
+                write(&site.snap).metrics = Some(*m);
                 true
             }
             BackendEvent::BackendJobs(b) => {
-                write(&self.snap).backend_jobs = Some(*b);
+                write(&site.snap).backend_jobs = Some(*b);
                 true
             }
             BackendEvent::JobStarted { id, kind } => {
-                let aid = lock(&self.jobs).on_started(id, kind);
+                let aid = lock(&site.jobs).on_started(id, kind);
                 self.agent_log(LogLevel::Info, format!("任务 {aid}（{}）开始", kind.label()));
                 true
             }
             BackendEvent::JobFinished { id, kind, exit_code, message } => {
-                let fin = lock(&self.jobs).on_finished(id, exit_code, &message);
+                let fin = lock(&site.jobs).on_finished(id, exit_code, &message);
                 match fin {
-                    Finish::Next(cmd) => self.backend_send(cmd),
+                    Finish::Next(cmd) => site.backend_send(cmd),
                     Finish::Done(aid) => self.agent_log(LogLevel::Info, format!("任务 {aid}（{}）结束：退出码 {exit_code}", kind.label())),
                     Finish::Unknown => {}
                 }
@@ -408,36 +423,36 @@ impl Shared {
             BackendEvent::LogLines(lines) => {
                 for l in lines {
                     let src = l.source;
-                    if let Some(line) = self.push_log(src, l.time, l.level, l.text) {
+                    if let Some(line) = self.push_log(site, src, l.time, l.level, l.text) {
                         if src == LogSourceName::Job {
-                            lock(&self.jobs).on_output(&line);
+                            lock(&site.jobs).on_output(&line);
                         }
                     }
                 }
-                self.log_tx.send_modify(|v| *v += 1);
+                site.log_tx.send_modify(|v| *v += 1);
                 false
             }
             BackendEvent::Notice { kind, title, message } => {
                 {
-                    let mut ring = lock(&self.notices);
+                    let mut ring = lock(&site.notices);
                     let n = ring.newest() + 1;
                     ring.push(Notice { n, at: timefmt::now_iso(), kind, title: title.clone(), message: message.clone() });
                 }
-                if let Some(id) = lock(&self.jobs).on_notice(kind, &title, &message) {
+                if let Some(id) = lock(&site.jobs).on_notice(kind, &title, &message) {
                     self.agent_log(LogLevel::Warn, format!("任务 {id} 后端没接：{title}：{message}"));
                 }
                 true
             }
             BackendEvent::Doctor(report) => {
-                lock(&self.jobs).on_doctor(report);
+                lock(&site.jobs).on_doctor(report);
                 true
             }
             BackendEvent::DownBusy { reasons } => {
-                lock(&self.jobs).on_down_busy(reasons);
+                lock(&site.jobs).on_down_busy(reasons);
                 true
             }
             BackendEvent::Dbnums(rows) => {
-                let mut s = write(&self.snap);
+                let mut s = write(&site.snap);
                 s.dbnums = rows;
                 s.dbnums_at = Some(SystemTime::now());
                 s.dbnums_seq += 1;
@@ -446,18 +461,18 @@ impl Shared {
             BackendEvent::Rooms(rooms) => {
                 // 只留这一份，叫醒等着的 `GET /v1/rooms`。不发布状态：`seq` 不变，状态长轮询不被叫醒
                 let seq = {
-                    let mut s = write(&self.snap);
+                    let mut s = write(&site.snap);
                     room_list::store(&mut s, *rooms, SystemTime::now())
                 };
-                self.rooms_tx.send_replace(seq);
+                site.rooms_tx.send_replace(seq);
                 false
             }
             BackendEvent::UpdatePreview(rows) => {
-                lock(&self.jobs).on_preview(rows);
+                lock(&site.jobs).on_preview(rows);
                 true
             }
             BackendEvent::HistorySeed(seed) => {
-                let mut s = write(&self.snap);
+                let mut s = write(&site.snap);
                 s.history = Some(*seed);
                 s.history_seq += 1;
                 true
@@ -466,28 +481,28 @@ impl Shared {
     }
 
     /// 每秒一次：收下太久没开始的任务标 lost；读 `logs\stack\` 的文件尾。
-    fn tick(&self) {
-        let lost = lock(&self.jobs).check_timeouts(jobs::START_TIMEOUT);
+    fn tick(&self, site: &Site) {
+        let lost = lock(&site.jobs).check_timeouts(jobs::START_TIMEOUT);
         for id in &lost {
             self.agent_log(LogLevel::Warn, format!("任务 {id}：后端 {} 秒内没有开始它，标成 lost", jobs::START_TIMEOUT.as_secs()));
         }
         let (lines, file) = {
-            let mut t = lock(&self.stack_tail);
+            let mut t = lock(&site.stack_tail);
             let lines = t.poll();
             (lines, t.file().map(|p| p.display().to_string()))
         };
         if let Some(f) = file {
-            lock(&self.logs).set_file(LogSourceName::Stack, f);
+            lock(&site.logs).set_file(LogSourceName::Stack, f);
         }
         if !lines.is_empty() {
             for text in lines {
                 let level = LogLevel::guess(&text);
-                self.push_log(LogSourceName::Stack, String::new(), level, text);
+                self.push_log(site, LogSourceName::Stack, String::new(), level, text);
             }
-            self.log_tx.send_modify(|v| *v += 1);
+            site.log_tx.send_modify(|v| *v += 1);
         }
         if !lost.is_empty() {
-            self.publish();
+            self.publish(site);
         }
     }
 
@@ -544,7 +559,7 @@ impl AgentHandle {
             let _ = t.await;
         }
         let shared = self.shared.clone();
-        let _ = tokio::task::spawn_blocking(move || lock(&shared.backend).shutdown()).await;
+        let _ = tokio::task::spawn_blocking(move || lock(&shared.default_site.backend).shutdown()).await;
     }
 
     /// 一直等到被关掉（`run_agent` 用）。
@@ -654,10 +669,8 @@ pub(crate) async fn start_agent_with_guard(
         .as_ref()
         .map(|p| (store::file_sha256(p).unwrap_or_default(), std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)))
         .unwrap_or_default();
-    let shared = Arc::new(Shared {
-        addr: Mutex::new(addr),
-        instance,
-        started_at: timefmt::now_iso(),
+    let default_site = Arc::new(Site {
+        root: config.root.clone(),
         mock,
         can_stop_single,
         label,
@@ -669,10 +682,16 @@ pub(crate) async fn start_agent_with_guard(
         log_tx,
         notices: Mutex::new(Ring::new(NOTICE_RING)),
         jobs: Mutex::new(table),
-        audit: AuditLog::new(config.audit_path(), config.audit_rotate_bytes),
-        auth: Mutex::new(auth),
         submit: tokio::sync::Mutex::new(()),
         stack_tail: Mutex::new(FileTail::new(site_paths::stack_log_dir(&config.root))),
+    });
+    let shared = Arc::new(Shared {
+        addr: Mutex::new(addr),
+        instance,
+        started_at: timefmt::now_iso(),
+        default_site,
+        audit: AuditLog::new(config.audit_path(), config.audit_rotate_bytes),
+        auth: Mutex::new(auth),
         upgrade: UpgradeHub::new(),
         svc_upgrade: Arc::new(svc_upgrade::SvcUpgradeManager::new(config.root.clone())),
         startup_exe_path,
@@ -701,14 +720,14 @@ pub(crate) async fn start_agent_with_guard(
         if !done.ok {
             shared.agent_log(LogLevel::Error, format!("代理交接收尾：{}", done.message));
         }
-        let mut ring = lock(&shared.notices);
+        let mut ring = lock(&shared.default_site.notices);
         let n = ring.newest() + 1;
         ring.push(Notice { n, at: timefmt::now_iso(), kind, title: title.into(), message: done.message });
     }
     if !restored.is_empty() {
         let count = restored.len();
         {
-            let mut logs = lock(&shared.logs);
+            let mut logs = lock(&shared.default_site.logs);
             for l in restored {
                 logs.push(LogSourceName::Job, l.t, l.level, redact(l.text, &shared.cfg.redact_keywords));
             }
@@ -719,7 +738,7 @@ pub(crate) async fn start_agent_with_guard(
         shared.agent_log(LogLevel::Warn, format!("在听非本机地址 {addr}：局域网里的机器拿到令牌就能连；记得只在 Domain、Private 网络放行这个端口"));
     }
     match shared.cfg.mock_ping_schema {
-        Some(n) if shared.mock => {
+        Some(n) if shared.default_site.mock => {
             shared.agent_log(LogLevel::Warn, format!("模拟：/v1/ping 报协议 {n}（mock_ping_schema，冒充老代理给面板自检用；别的端点照旧报 {}）", proto::SCHEMA))
         }
         Some(_) => shared.agent_log(LogLevel::Warn, "mock_ping_schema 只在模拟数据时有效：这是真实后端，不理它"),
@@ -727,7 +746,7 @@ pub(crate) async fn start_agent_with_guard(
     }
 
     // 先起事件泵，让快照通道处于活跃状态；在开始接 HTTP 连接前执行崩溃恢复 `recover()` 与 7 天清理 GC
-    let pump = tokio::spawn(pump(shared.clone(), stream, shutdown_rx.clone()));
+    let pump = tokio::spawn(pump(shared.clone(), shared.default_site.clone(), stream, shutdown_rx.clone()));
     let recover_sh = shared.clone();
     let recovered = tokio::task::spawn_blocking(move || {
         svc_upgrade::recover_interrupted_frontend_swap(&recover_sh.cfg.root, |line| recover_sh.agent_log(LogLevel::Warn, line));
@@ -741,7 +760,7 @@ pub(crate) async fn start_agent_with_guard(
         Err(e) => {
             let msg = format!("启动时的升级中断恢复没有跑完（{e}）：安装目录可能停在半新半旧，请核对 run\\gui\\upgrade\\applied 下最近一次的日志，必要时再下一次「换回」");
             shared.agent_log(LogLevel::Error, msg.clone());
-            let mut ring = lock(&shared.notices);
+            let mut ring = lock(&shared.default_site.notices);
             let n = ring.newest() + 1;
             ring.push(Notice { n, at: timefmt::now_iso(), kind: NoticeKind::Error, title: "升级中断恢复没有跑完".into(), message: msg });
         }
@@ -753,7 +772,7 @@ pub(crate) async fn start_agent_with_guard(
                     _ => (LogLevel::Error, NoticeKind::Error, "升级中断恢复失败"),
                 };
                 shared.agent_log(level, format!("崩溃恢复（{}）：{}", report.id, report.message));
-                let mut ring = lock(&shared.notices);
+                let mut ring = lock(&shared.default_site.notices);
                 let n = ring.newest() + 1;
                 ring.push(Notice { n, at: timefmt::now_iso(), kind, title: title.into(), message: report.message });
             }
@@ -776,7 +795,7 @@ pub(crate) async fn start_agent_with_guard(
     Ok(AgentHandle { addr, shared, shutdown_tx, tasks: vec![pump, accept] })
 }
 
-async fn pump(sh: Arc<Shared>, mut stream: EventStream, mut shutdown: watch::Receiver<bool>) {
+async fn pump(sh: Arc<Shared>, site: Arc<Site>, mut stream: EventStream, mut shutdown: watch::Receiver<bool>) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut ticks = 0u64;
@@ -784,25 +803,26 @@ async fn pump(sh: Arc<Shared>, mut stream: EventStream, mut shutdown: watch::Rec
         tokio::select! {
             ev = stream.recv() => {
                 let Some(ev) = ev else { break };
-                let mut dirty = sh.apply(ev);
+                let mut dirty = sh.apply(&site, ev);
                 // 同一轮采样的快照、指标、后端任务一起到：攒 30 毫秒再发布，seq 只加一次
                 tokio::time::sleep(Duration::from_millis(30)).await;
                 while let Some(ev) = stream.try_recv() {
-                    dirty |= sh.apply(ev);
+                    dirty |= sh.apply(&site, ev);
                 }
                 if dirty {
-                    sh.publish();
+                    sh.publish(&site);
                 }
             }
             _ = tick.tick() => {
                 ticks += 1;
                 let s = sh.clone();
+                let st = site.clone();
                 let do_gc = ticks % 3600 == 0;
                 let _ = tokio::task::spawn_blocking(move || {
-                    s.tick();
+                    s.tick(&st);
                     if do_gc {
                         let _ = store::gc(&s.cfg.root, store::RETENTION);
-                        let _ = jobs::gc(&s.cfg.jobs_dir(), jobs::KEEP_IN_MEMORY, store::RETENTION);
+                        let _ = jobs::gc(&site_paths::jobs_dir(&st.root), jobs::KEEP_IN_MEMORY, store::RETENTION);
                     }
                 }).await;
             }
@@ -1012,34 +1032,35 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
             return r;
         }
     }
-    let mock = sh.mock;
+    let site = &sh.default_site;
+    let mock = site.mock;
     match (m, segs.as_slice()) {
         ("GET", ["v1", "info"]) => h_info(sh),
-        ("GET", ["v1", "status"]) => h_status(sh, &req).await,
-        ("GET", ["v1", "logs"]) => h_logs(sh, &req, None).await,
-        ("GET", ["v1", "logs", src]) => h_logs(sh, &req, Some(*src)).await,
-        ("GET", ["v1", "notices"]) => h_notices(sh, &req),
-        ("GET", ["v1", "jobs"]) => h_jobs_list(sh, &req),
+        ("GET", ["v1", "status"]) => h_status(sh, site, &req).await,
+        ("GET", ["v1", "logs"]) => h_logs(sh, site, &req, None).await,
+        ("GET", ["v1", "logs", src]) => h_logs(sh, site, &req, Some(*src)).await,
+        ("GET", ["v1", "notices"]) => h_notices(sh, site, &req),
+        ("GET", ["v1", "jobs"]) => h_jobs_list(site, &req),
         ("POST", ["v1", "jobs"]) => match parse_body::<JobRequest>(&req) {
-            Ok(jr) => submit_job(sh, &req, jr).await,
+            Ok(jr) => submit_job(sh, site, &req, jr).await,
             Err(r) => r,
         },
-        ("GET", ["v1", "jobs", id]) => h_job(sh, id),
-        ("GET", ["v1", "jobs", id, "output"]) => h_job_output(sh, &req, id).await,
-        ("POST", ["v1", "jobs", id, "cancel"]) => h_job_cancel(sh, &req, id),
-        ("POST", ["v1", "queue", "pause"]) => h_queue(sh, &req, false).await,
-        ("POST", ["v1", "queue", "resume"]) => h_queue(sh, &req, true).await,
-        ("GET", ["v1", "dbnums"]) => h_dbnums(sh).await,
-        ("GET", ["v1", "rooms"]) => h_rooms(sh, &req).await,
-        ("GET", ["v1", "config"]) => h_config(sh).await,
+        ("GET", ["v1", "jobs", id]) => h_job(site, id),
+        ("GET", ["v1", "jobs", id, "output"]) => h_job_output(site, &req, id).await,
+        ("POST", ["v1", "jobs", id, "cancel"]) => h_job_cancel(sh, site, &req, id),
+        ("POST", ["v1", "queue", "pause"]) => h_queue(sh, site, &req, false).await,
+        ("POST", ["v1", "queue", "resume"]) => h_queue(sh, site, &req, true).await,
+        ("GET", ["v1", "dbnums"]) => h_dbnums(site).await,
+        ("GET", ["v1", "rooms"]) => h_rooms(sh, site, &req).await,
+        ("GET", ["v1", "config"]) => h_config(sh, site).await,
         ("PUT", ["v1", "config", "project"]) => match parse_body::<ConfigureRequest>(&req) {
             Ok(c) => {
                 let jr = JobRequest { kind: JobKindName::Configure, args: JobArgs { project: Some(c.project), ..Default::default() }, confirm: c.confirm, note: c.note };
-                submit_job(sh, &req, jr).await
+                submit_job(sh, site, &req, jr).await
             }
             Err(r) => r,
         },
-        ("PUT", ["v1", "config", "services"]) => h_config_services(sh, &req).await,
+        ("PUT", ["v1", "config", "services"]) => h_config_services(sh, site, &req).await,
         ("GET", ["v1", "services", "versions"]) => h_services_versions(sh).await,
         ("PUT", ["v1", "services", "upload"]) => h_services_upload(sh, &mut req).await,
         ("POST", ["v1", "services", "compare-path"]) => h_services_compare_path(sh, &req).await,
@@ -1050,16 +1071,16 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         ("GET", ["v1", "e3d", "projects"]) => h_e3d_projects(sh, &req).await,
         ("GET", ["v1", "e3d", "mdbs"]) => h_e3d_mdbs(sh, &req).await,
         ("POST", ["v1", "refresh"]) => {
-            sh.backend_send(BackendCommand::RefreshNow);
+            site.backend_send(BackendCommand::RefreshNow);
             json(202, &OkResponse { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), ok: true })
         }
         ("POST", ["v1", "debug", "fault"]) if mock => match parse_body::<DebugFault>(&req) {
-            Ok(f) if f.fault != FaultName::Unknown => h_debug(sh, &req, "debug.fault", serde_json::json!({ "fault": f.fault }), BackendCommand::InjectFault(f.fault)).await,
+            Ok(f) if f.fault != FaultName::Unknown => h_debug(sh, site, &req, "debug.fault", serde_json::json!({ "fault": f.fault }), BackendCommand::InjectFault(f.fault)).await,
             Ok(_) => err(400, code::BAD_REQUEST, "fault 只认 rs_server_exit、field_incident"),
             Err(r) => r,
         },
         ("POST", ["v1", "debug", "fixture"]) if mock => match parse_body::<DebugFixture>(&req) {
-            Ok(f) if f.fixture != FixtureName::Unknown => h_debug(sh, &req, "debug.fixture", serde_json::json!({ "fixture": f.fixture }), BackendCommand::Fixture(f.fixture)).await,
+            Ok(f) if f.fixture != FixtureName::Unknown => h_debug(sh, site, &req, "debug.fixture", serde_json::json!({ "fixture": f.fixture }), BackendCommand::Fixture(f.fixture)).await,
             Ok(_) => err(400, code::BAD_REQUEST, "fixture 只认 unconfigured、stopped、running_healthy"),
             Err(r) => r,
         },
@@ -1333,7 +1354,8 @@ pub fn detect_local_lan_ipv4s(listen: std::net::SocketAddr) -> Vec<String> {
 }
 
 fn h_info(sh: &Shared) -> Response {
-    let stack = read(&sh.snap).stack.as_ref().map(|s| (s.name.clone(), s.root.clone(), s.stack_version.clone()));
+    let site = &sh.default_site;
+    let stack = read(&site.snap).stack.as_ref().map(|s| (s.name.clone(), s.root.clone(), s.stack_version.clone()));
     let (name, root, stack_version) = stack.unwrap_or_else(|| (String::new(), sh.cfg.root.display().to_string(), String::new()));
     let mut caps: Vec<String> = [
         "status.long_poll",
@@ -1363,10 +1385,10 @@ fn h_info(sh: &Shared) -> Response {
     .iter()
     .map(|s| s.to_string())
     .collect();
-    if sh.can_stop_single {
+    if site.can_stop_single {
         caps.push("jobs.stop_single".to_string());
     }
-    if sh.mock {
+    if site.mock {
         caps.extend(["debug.fault".to_string(), "debug.fixture".to_string()]);
     }
     let listen_addr = sh.listen_addr();
@@ -1384,8 +1406,8 @@ fn h_info(sh: &Shared) -> Response {
             agent_started_at: sh.started_at.clone(),
             listen: listen_addr.to_string(),
             caps,
-            backend: sh.label.into(),
-            mock: sh.mock,
+            backend: site.label.into(),
+            mock: site.mock,
             lan_ips,
         },
     )
@@ -1393,13 +1415,13 @@ fn h_info(sh: &Shared) -> Response {
 
 /// `GET /v1/status?since=<seq>&summary=0|1`：`since` 等于当前 `seq` 时挂着，`seq` 一变马上回；25 秒还没变回 304。
 /// 还没有第一份快照时最多等 3 秒（带 `since` 时等满长轮询），仍没有回 503。
-async fn h_status(sh: &Arc<Shared>, req: &Request) -> Response {
+async fn h_status(sh: &Arc<Shared>, site: &Site, req: &Request) -> Response {
     let since = match parse_u64(req, "since") {
         Ok(v) => v,
         Err(r) => return r,
     };
     let summary = matches!(req.query("summary"), Some("1") | Some("true"));
-    let mut rx = sh.seq_tx.subscribe();
+    let mut rx = site.seq_tx.subscribe();
     let wait = if since.is_some() { sh.cfg.long_poll_max } else { Duration::from_secs(3) };
     let deadline = tokio::time::Instant::now() + wait;
     loop {
@@ -1414,13 +1436,13 @@ async fn h_status(sh: &Arc<Shared>, req: &Request) -> Response {
             Err(_) => return Response::empty(304),
         }
     }
-    let Some(mut snap) = read(&sh.snap).snapshot.clone() else { return err(503, code::NOT_READY, "还没有快照") };
+    let Some(mut snap) = read(&site.snap).snapshot.clone() else { return err(503, code::NOT_READY, "还没有快照") };
     state::rewrite_urls(&mut snap.urls, &sh.url_host(req));
     if summary { json(200, &snap.summary()) } else { json(200, &snap) }
 }
 
 /// `GET /v1/logs?source=<源>&after=<行号>&max=<n>&wait=<秒>`（`/v1/logs/<源>` 同义）。
-async fn h_logs(sh: &Arc<Shared>, req: &Request, path_source: Option<&str>) -> Response {
+async fn h_logs(sh: &Arc<Shared>, site: &Site, req: &Request, path_source: Option<&str>) -> Response {
     let text = path_source.or(req.query("source")).unwrap_or("");
     let Some(source) = LogSourceName::parse(text) else {
         return err(400, code::BAD_REQUEST, format!("没有这个日志来源「{text}」；可选 database、backend、rs_server、frontend、job、stack、agent"));
@@ -1438,11 +1460,11 @@ async fn h_logs(sh: &Arc<Shared>, req: &Request, path_source: Option<&str>) -> R
         Err(r) => return r,
     };
     if let (Some(a), false) = (after, wait.is_zero()) {
-        let mut rx = sh.log_tx.subscribe();
+        let mut rx = site.log_tx.subscribe();
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             let _ = rx.borrow_and_update();
-            if lock(&sh.logs).newest(source) != a {
+            if lock(&site.logs).newest(source) != a {
                 break;
             }
             match tokio::time::timeout_at(deadline, rx.changed()).await {
@@ -1451,7 +1473,7 @@ async fn h_logs(sh: &Arc<Shared>, req: &Request, path_source: Option<&str>) -> R
             }
         }
     }
-    let logs = lock(&sh.logs);
+    let logs = lock(&site.logs);
     let Some(i) = Logs::idx(source) else { return err(400, code::BAD_REQUEST, "没有这个日志来源") };
     let w = logs.rings[i].query(after, max);
     let file = logs.files[i].clone();
@@ -1484,7 +1506,7 @@ fn logs_response(sh: &Shared, source: LogSourceName, file: String, w: Window<Log
     }
 }
 
-fn h_notices(sh: &Shared, req: &Request) -> Response {
+fn h_notices(sh: &Shared, site: &Site, req: &Request) -> Response {
     let after = match parse_u64(req, "after") {
         Ok(v) => v,
         Err(r) => return r,
@@ -1493,7 +1515,7 @@ fn h_notices(sh: &Shared, req: &Request) -> Response {
         Ok(v) => v.map(|m| m as usize).unwrap_or(50).clamp(1, NOTICE_RING),
         Err(r) => return r,
     };
-    let w = lock(&sh.notices).query(after, max);
+    let w = lock(&site.notices).query(after, max);
     json(
         200,
         &NoticesResponse {
@@ -1512,13 +1534,13 @@ fn with_progress(mut info: proto::JobInfo, stack: Option<&crate::backend::StackS
     info
 }
 
-fn h_jobs_list(sh: &Shared, req: &Request) -> Response {
+fn h_jobs_list(site: &Site, req: &Request) -> Response {
     let limit = match parse_u64(req, "limit") {
         Ok(v) => v.map(|l| l as usize).unwrap_or(20).clamp(1, jobs::KEEP_IN_MEMORY),
         Err(r) => return r,
     };
-    let stack = sh.stack();
-    let list = lock(&sh.jobs).list(limit);
+    let stack = site.stack();
+    let list = lock(&site.jobs).list(limit);
     json(200, &JobList { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), jobs: list.into_iter().map(|j| with_progress(j, stack.as_ref())).collect() })
 }
 
@@ -1526,20 +1548,20 @@ fn job_id(text: &str) -> Result<u64, Response> {
     text.parse().map_err(|_| err(404, code::NOT_FOUND, "没有这个任务"))
 }
 
-fn h_job(sh: &Shared, id: &str) -> Response {
+fn h_job(site: &Site, id: &str) -> Response {
     let id = match job_id(id) {
         Ok(v) => v,
         Err(r) => return r,
     };
-    let stack = sh.stack();
-    let info = lock(&sh.jobs).get(id).cloned();
+    let stack = site.stack();
+    let info = lock(&site.jobs).get(id).cloned();
     match info {
         Some(info) => json(200, &JobDetail { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), job: with_progress(info, stack.as_ref()) }),
         None => err(404, code::NOT_FOUND, format!("没有任务 {id}（代理只留最近 {} 个）", jobs::KEEP_IN_MEMORY)),
     }
 }
 
-async fn h_job_output(sh: &Arc<Shared>, req: &Request, id: &str) -> Response {
+async fn h_job_output(site: &Arc<Site>, req: &Request, id: &str) -> Response {
     let id = match job_id(id) {
         Ok(v) => v,
         Err(r) => return r,
@@ -1552,7 +1574,7 @@ async fn h_job_output(sh: &Arc<Shared>, req: &Request, id: &str) -> Response {
         Ok(v) => v.map(|m| m as usize).unwrap_or(proto::LOGS_MAX_DEFAULT).clamp(1, proto::LOGS_MAX_LIMIT),
         Err(r) => return r,
     };
-    let s = sh.clone();
+    let s = site.clone();
     let res = tokio::task::spawn_blocking(move || lock(&s.jobs).output(id, after, max)).await;
     let Ok(Some((state, w))) = res else {
         return err(404, code::NOT_FOUND, format!("没有任务 {id}"));
@@ -1574,12 +1596,12 @@ async fn h_job_output(sh: &Arc<Shared>, req: &Request, id: &str) -> Response {
     )
 }
 
-fn h_job_cancel(sh: &Shared, req: &Request, id: &str) -> Response {
+fn h_job_cancel(sh: &Shared, site: &Site, req: &Request, id: &str) -> Response {
     let id = match job_id(id) {
         Ok(v) => v,
         Err(r) => return r,
     };
-    let res = lock(&sh.jobs).request_cancel(id);
+    let res = lock(&site.jobs).request_cancel(id);
     match res {
         CancelRequest::NotFound => err(404, code::NOT_FOUND, format!("没有任务 {id}")),
         CancelRequest::Requested => {
@@ -1649,7 +1671,7 @@ fn plan(jr: &JobRequest) -> Result<(String, Vec<BackendCommand>), String> {
 }
 
 /// `POST /v1/jobs`、`PUT /v1/config/project` 共用：校验 → 确认 → 有服务在跑不许改配置 → 忙 → 收下、交给后端、记审计、回 202。
-async fn submit_job(sh: &Arc<Shared>, req: &Request, jr: JobRequest) -> Response {
+async fn submit_job(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request, jr: JobRequest) -> Response {
     let action = format!("job.{}", jr.kind.as_str());
     let args = serde_json::to_value(&jr.args).unwrap_or(serde_json::Value::Null);
     let (label, chain) = match plan(&jr) {
@@ -1659,7 +1681,7 @@ async fn submit_job(sh: &Arc<Shared>, req: &Request, jr: JobRequest) -> Response
             return err(400, code::BAD_REQUEST, msg);
         }
     };
-    let stack = sh.stack();
+    let stack = site.stack();
     if needs_confirm(&jr, stack.as_ref()) && !jr.confirm {
         sh.audit(req, &action, args, None, Some(false), "confirm_required");
         return err(409, code::CONFIRM_REQUIRED, format!("「{label}」是危险操作，请求里要带 \"confirm\": true（界面上先弹确认框）"));
@@ -1678,12 +1700,12 @@ async fn submit_job(sh: &Arc<Shared>, req: &Request, jr: JobRequest) -> Response
         (JobKindName::Restart, Some(svc)) => stack.as_ref().is_none_or(|s| s.running(svc)),
         _ => false,
     };
-    if stops_one && !sh.can_stop_single {
+    if stops_one && !site.can_stop_single {
         sh.audit(req, &action, args, None, Some(jr.confirm), "not_supported");
         return err(501, code::NOT_SUPPORTED, format!("stack 现在不能单独停{}（-Service 只给它内部用）。要停就「全部停止…」。", jr.args.service.unwrap_or(SvcName::Unknown).title()));
     }
     if stops_one
-        && !sh.mock
+        && !site.mock
         && !jr.args.force.unwrap_or(false)
         && let Some(svc) = jr.args.service
         && let Some(st) = stack.as_ref()
@@ -1702,7 +1724,7 @@ async fn submit_job(sh: &Arc<Shared>, req: &Request, jr: JobRequest) -> Response
             );
         }
     }
-    if matches!(jr.kind, JobKindName::Init | JobKindName::RebuildRooms) && !sh.mock && !stack.as_ref().is_some_and(|s| s.backend_ok()) {
+    if matches!(jr.kind, JobKindName::Init | JobKindName::RebuildRooms) && !site.mock && !stack.as_ref().is_some_and(|s| s.backend_ok()) {
         sh.audit(req, &action, args, None, Some(jr.confirm), "backend_down");
         let message = if jr.kind == JobKindName::RebuildRooms { "后端没在跑：先一键启动，再重新初始化房间模型" } else { "后端没在跑：先一键启动，再生成模型" };
         return err(409, code::BACKEND_DOWN, message);
@@ -1744,7 +1766,7 @@ async fn submit_job(sh: &Arc<Shared>, req: &Request, jr: JobRequest) -> Response
             Err(e) => return err(500, code::INTERNAL, format!("校验升级参数异常：{e}")),
         }
     }
-    let _g = sh.submit.lock().await;
+    let _g = site.submit.lock().await;
     let is_upgrade = jr.kind.is_upgrade();
     let new = NewJob {
         kind: jr.kind,
@@ -1756,7 +1778,7 @@ async fn submit_job(sh: &Arc<Shared>, req: &Request, jr: JobRequest) -> Response
         note: jr.note.chars().take(500).collect(),
         chain,
     };
-    let s = sh.clone();
+    let s = site.clone();
     let created: Result<(u64, Option<BackendCommand>), u64> = tokio::task::spawn_blocking(move || {
         let mut table = lock(&s.jobs);
         match table.active_id() {
@@ -1783,13 +1805,13 @@ async fn submit_job(sh: &Arc<Shared>, req: &Request, jr: JobRequest) -> Response
         }
     };
     match first {
-        Some(cmd) => sh.backend_send(cmd),
-        None => spawn_upgrade_job(sh.clone(), id, jr.clone()),
+        Some(cmd) => site.backend_send(cmd),
+        None => spawn_upgrade_job(sh.clone(), site.clone(), id, jr.clone()),
     }
     sh.audit(req, &action, args, Some(id), Some(jr.confirm), "accepted");
     sh.agent_log(LogLevel::Info, format!("任务 {id}（{label}）收下：来自 {}，{}", req.peer.ip(), audit::clean_client(req.header(proto::HEADER_CLIENT))));
-    sh.publish();
-    let info = lock(&sh.jobs).get(id).cloned().unwrap_or_default();
+    sh.publish(site);
+    let info = lock(&site.jobs).get(id).cloned().unwrap_or_default();
     json(202, &JobAccepted { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), job_id: id, job: with_progress(info, stack.as_ref()) })
 }
 
@@ -1836,7 +1858,7 @@ fn check_upgrade_args(sh: &Shared, jr: &JobRequest) -> Result<(), (u16, &'static
 }
 
 /// 起一个后台线程跑升级任务（状态机是同步阻塞的），同步维护 SessionState（Applying -> Done/Failed/Ready）。
-fn spawn_upgrade_job(sh: Arc<Shared>, id: u64, jr: JobRequest) {
+fn spawn_upgrade_job(sh: Arc<Shared>, site: Arc<Site>, id: u64, jr: JobRequest) {
     let _ = std::thread::Builder::new().name(format!("upgrade-job-{id}")).spawn(move || {
         let session = jr.args.upgrade.as_ref().and_then(|u| u.session.clone());
         if let Some(ref sid) = session
@@ -1850,7 +1872,7 @@ fn spawn_upgrade_job(sh: Arc<Shared>, id: u64, jr: JobRequest) {
                 let _ = st.save(&sh.cfg.root);
             }
         }
-        let out = upgrade::run_job(&sh, id, &jr);
+        let out = upgrade::run_job(&sh, &site, id, &jr);
         if out.handed_over {
             // 新进程通过 handover.json 接管任务与会话状态收尾
             return;
@@ -1873,55 +1895,55 @@ fn spawn_upgrade_job(sh: Arc<Shared>, id: u64, jr: JobRequest) {
             }
         }
         if out.cancelled {
-            lock(&sh.jobs).finish_cancelled(id, out.message.clone(), out.report.clone());
-            let mut ring = lock(&sh.notices);
+            lock(&site.jobs).finish_cancelled(id, out.message.clone(), out.report.clone());
+            let mut ring = lock(&site.notices);
             let n = ring.newest() + 1;
             ring.push(Notice { n, at: timefmt::now_iso(), kind: NoticeKind::Info, title: "升级已取消".into(), message: out.message });
         } else {
-            lock(&sh.jobs).finish_local(id, out.exit_code, out.message.clone(), out.report.clone());
+            lock(&site.jobs).finish_local(id, out.exit_code, out.message.clone(), out.report.clone());
             if let Some(r) = &out.report {
                 let (kind, title) = match r.outcome {
                     proto::UpgradeOutcome::Ok | proto::UpgradeOutcome::NothingToDo => (NoticeKind::Success, "升级完成"),
                     proto::UpgradeOutcome::RolledBack => (NoticeKind::Warning, "已换回"),
                     _ => (NoticeKind::Error, "升级失败"),
                 };
-                let mut ring = lock(&sh.notices);
+                let mut ring = lock(&site.notices);
                 let n = ring.newest() + 1;
                 ring.push(Notice { n, at: timefmt::now_iso(), kind, title: title.into(), message: r.message.clone() });
             }
         }
-        sh.publish();
+        sh.publish(&site);
     });
 }
 
 /// `POST /v1/queue/pause|resume`：等后端确认（快照里的 `queue_paused` 变过来）最多 20 秒；仅严重错误/队列拒绝通知才判 `rejected`。
-async fn h_queue(sh: &Arc<Shared>, req: &Request, on: bool) -> Response {
+async fn h_queue(sh: &Arc<Shared>, site: &Site, req: &Request, on: bool) -> Response {
     let action = if on { "queue.resume" } else { "queue.pause" };
-    let stack = sh.stack();
+    let stack = site.stack();
     if !stack.as_ref().is_some_and(|s| s.backend_ok()) {
         sh.audit(req, action, serde_json::json!({}), None, None, "backend_down");
         return err(409, code::BACKEND_DOWN, "后端没在跑：起好之后才能开关增量同步");
     }
     let init_running = {
-        let t = lock(&sh.jobs);
+        let t = lock(&site.jobs);
         t.active_info().filter(|i| i.kind == JobKindName::Init).map(|i| i.id)
     };
     if let Some(id) = init_running {
         sh.audit(req, action, serde_json::json!({}), None, None, "busy");
         return busy(id);
     }
-    let mark = lock(&sh.notices).newest();
-    let mut rx = sh.seq_tx.subscribe();
+    let mark = lock(&site.notices).newest();
+    let mut rx = site.seq_tx.subscribe();
     let _ = rx.borrow_and_update();
-    sh.backend_send(BackendCommand::SetIncrements(on));
+    site.backend_send(BackendCommand::SetIncrements(on));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
-        let paused = read(&sh.snap).stack.as_ref().and_then(|s| s.backend.as_ref().map(|b| b.queue_paused));
+        let paused = read(&site.snap).stack.as_ref().and_then(|s| s.backend.as_ref().map(|b| b.queue_paused));
         if paused == Some(!on) {
             sh.audit(req, action, serde_json::json!({}), None, None, "ok");
             return json(200, &QueueSwitch { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), paused, pending: false });
         }
-        let refused = lock(&sh.notices)
+        let refused = lock(&site.notices)
             .query(Some(mark), 50)
             .items
             .into_iter()
@@ -1946,21 +1968,21 @@ async fn h_queue(sh: &Arc<Shared>, req: &Request, on: bool) -> Response {
 }
 
 /// `GET /v1/dbnums`：一分钟内拿过就直接给（顺手让后端再要一次）；从没拿到过就等它最多 10 秒。
-async fn h_dbnums(sh: &Arc<Shared>) -> Response {
+async fn h_dbnums(site: &Site) -> Response {
     let (seq, stale, backend_ok) = {
-        let s = read(&sh.snap);
+        let s = read(&site.snap);
         let stale = s.dbnums_at.is_none_or(|t| t.elapsed().unwrap_or_default() > Duration::from_secs(60));
         (s.dbnums_seq, stale, s.stack.as_ref().is_some_and(|x| x.backend_ok()))
     };
     if stale {
-        sh.backend_send(BackendCommand::ListDbnums);
+        site.backend_send(BackendCommand::ListDbnums);
     }
-    if seq == 0 && (backend_ok || sh.mock) {
-        let mut rx = sh.seq_tx.subscribe();
+    if seq == 0 && (backend_ok || site.mock) {
+        let mut rx = site.seq_tx.subscribe();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let _ = rx.borrow_and_update();
-            if read(&sh.snap).dbnums_seq != 0 {
+            if read(&site.snap).dbnums_seq != 0 {
                 break;
             }
             match tokio::time::timeout_at(deadline, rx.changed()).await {
@@ -1969,7 +1991,7 @@ async fn h_dbnums(sh: &Arc<Shared>) -> Response {
             }
         }
     }
-    let s = read(&sh.snap);
+    let s = read(&site.snap);
     json(
         200,
         &DbnumList { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), at: s.dbnums_at.map(timefmt::iso), seq: s.dbnums_seq, dbnums: s.dbnums.clone() },
@@ -1979,17 +2001,17 @@ async fn h_dbnums(sh: &Arc<Shared>) -> Response {
 /// `GET /v1/rooms[?fresh=1]`：留着的那一份能直接给就给（`room_list::reusable`），否则让后端读一次并等结果；
 /// 已有一次在飞就只等。等到 `cfg.rooms_wait_max` 还没有结果回 `state = error`。读得出读不出 HTTP 都是 200。
 /// 结果走专用通道（`rooms_tx`），不动状态的 `seq`；没有人请求就没有任何读取。
-async fn h_rooms(sh: &Arc<Shared>, req: &Request) -> Response {
+async fn h_rooms(sh: &Arc<Shared>, site: &Site, req: &Request) -> Response {
     let fresh = matches!(req.query("fresh"), Some("1") | Some("true"));
     // 先订阅再判定：判定和发命令之间到的结果也不会漏
-    let mut rx = sh.rooms_tx.subscribe();
+    let mut rx = site.rooms_tx.subscribe();
     let decision = {
-        let mut s = write(&sh.snap);
+        let mut s = write(&site.snap);
         room_list::decide(&mut s, fresh, Instant::now(), SystemTime::now())
     };
     if let room_list::Decision::Wait { after, send } = decision {
         if send {
-            sh.backend_send(BackendCommand::ListRooms);
+            site.backend_send(BackendCommand::ListRooms);
         }
         let wait = sh.cfg.rooms_wait_max;
         let deadline = tokio::time::Instant::now() + wait;
@@ -2000,9 +2022,9 @@ async fn h_rooms(sh: &Arc<Shared>, req: &Request) -> Response {
             }
             match tokio::time::timeout_at(deadline, rx.changed()).await {
                 Ok(Ok(())) => continue,
-                // 到点了（通道的发送端在 `Shared` 里，不会先没）
+                // 到点了（通道的发送端在 `Site` 里，不会先没）
                 _ => {
-                    let seq = read(&sh.snap).rooms_seq;
+                    let seq = read(&site.snap).rooms_seq;
                     return json(200, &room_list::timed_out(wait, seq));
                 }
             }
@@ -2010,7 +2032,7 @@ async fn h_rooms(sh: &Arc<Shared>, req: &Request) -> Response {
     }
     // 锁里只拷指针；拼答复、序列化都在锁外
     let (stored, at, seq) = {
-        let s = read(&sh.snap);
+        let s = read(&site.snap);
         room_list::stored(&s)
     };
     match stored {
@@ -2019,12 +2041,13 @@ async fn h_rooms(sh: &Arc<Shared>, req: &Request) -> Response {
     }
 }
 
-async fn h_config(sh: &Arc<Shared>) -> Response {
+async fn h_config(sh: &Arc<Shared>, site: &Arc<Site>) -> Response {
     let s = sh.clone();
+    let st = site.clone();
     match tokio::task::spawn_blocking(move || {
-        let stack = s.stack();
-        let path = if s.mock { s.cfg.run_dir().join("（mock 不读 stack.toml）") } else { s.cfg.stack_toml_path() };
-        stackcfg::summary(&path, &s.cfg.root, stack.as_ref(), &s.cfg.browse_roots, AGENT_VERSION)
+        let stack = st.stack();
+        let path = if st.mock { s.cfg.run_dir().join("（mock 不读 stack.toml）") } else { site_paths::stack_toml(&st.root) };
+        stackcfg::summary(&path, &st.root, stack.as_ref(), &s.cfg.browse_roots, AGENT_VERSION)
     })
     .await
     {
@@ -2033,17 +2056,17 @@ async fn h_config(sh: &Arc<Shared>) -> Response {
     }
 }
 
-async fn h_config_services(sh: &Arc<Shared>, req: &Request) -> Response {
+async fn h_config_services(sh: &Arc<Shared>, site: &Site, req: &Request) -> Response {
     let u: stackcfg::ServicesPortUpdate = match parse_body(req) {
         Ok(v) => v,
         Err(r) => return r,
     };
-    let _g = sh.submit.lock().await;
-    if let Some(id) = sh.active_job_id() {
+    let _g = site.submit.lock().await;
+    if let Some(id) = site.active_job_id() {
         sh.audit(req, "config.services", serde_json::Value::Null, None, None, "busy");
         return busy(id);
     }
-    let stack = sh.stack();
+    let stack = site.stack();
     if stack.as_ref().is_none_or(|s| s.any_running()) {
         let msg = if stack.is_none() {
             "代理刚起，还没采到第一份服务状态：暂时不能修改服务端口"
@@ -2053,7 +2076,7 @@ async fn h_config_services(sh: &Arc<Shared>, req: &Request) -> Response {
         sh.audit(req, "config.services", serde_json::Value::Null, None, None, "services_running");
         return err(409, code::SERVICES_RUNNING, msg);
     }
-    let toml_path = sh.cfg.stack_toml_path();
+    let toml_path = site_paths::stack_toml(&site.root);
     let agent_port = sh.listen_addr().port();
     let u_c = u.clone();
     let res = tokio::task::spawn_blocking(move || stackcfg::update_services_toml_with_agent_port(&toml_path, &u_c, Some(agent_port))).await;
@@ -2078,7 +2101,7 @@ async fn h_config_services(sh: &Arc<Shared>, req: &Request) -> Response {
                 None,
                 "ok",
             );
-            sh.backend_send(BackendCommand::RefreshNow);
+            site.backend_send(BackendCommand::RefreshNow);
             json(200, &OkResponse { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), ok: true })
         }
         Ok(Err(msg)) => {
@@ -2163,13 +2186,13 @@ async fn h_e3d_mdbs(sh: &Arc<Shared>, req: &Request) -> Response {
 }
 
 /// `/v1/debug/*`（只 mock）：下命令，等它推一轮快照（最多 1 秒）；切场景、现场故障会带上 15 分钟历史。
-async fn h_debug(sh: &Arc<Shared>, req: &Request, action: &str, args: serde_json::Value, cmd: BackendCommand) -> Response {
-    let mark = read(&sh.snap).history_seq;
-    let mut rx = sh.seq_tx.subscribe();
+async fn h_debug(sh: &Arc<Shared>, site: &Site, req: &Request, action: &str, args: serde_json::Value, cmd: BackendCommand) -> Response {
+    let mark = read(&site.snap).history_seq;
+    let mut rx = site.seq_tx.subscribe();
     let _ = rx.borrow_and_update();
-    sh.backend_send(cmd);
+    site.backend_send(cmd);
     let _ = tokio::time::timeout(Duration::from_secs(1), rx.changed()).await;
-    let s = read(&sh.snap);
+    let s = read(&site.snap);
     let seed = (s.history_seq != mark).then(|| s.history.clone()).flatten();
     drop(s);
     sh.audit(req, action, args, None, None, "ok");
@@ -2295,6 +2318,7 @@ fn allowed_compare_roots(sh: &Shared) -> Vec<PathBuf> {
         .map(PathBuf::from)
         .collect();
     if let Some(e3d_root) = sh
+        .default_site
         .stack()
         .and_then(|s| s.project)
         .map(|p| p.e3d_root)
@@ -2356,6 +2380,7 @@ async fn h_services_stage_clear(sh: &Arc<Shared>, req: &Request) -> Response {
 }
 
 async fn h_services_upgrade(sh: &Arc<Shared>, req: &Request) -> Response {
+    let site = &sh.default_site;
     let body: ServiceTargetBody = match parse_body(req) {
         Ok(b) => b,
         Err(r) => return r,
@@ -2364,8 +2389,8 @@ async fn h_services_upgrade(sh: &Arc<Shared>, req: &Request) -> Response {
         return err(400, code::BAD_REQUEST, "service 必须是 database、backend、rs_server、frontend 之一");
     }
     let job_id = {
-        let _g = sh.submit.lock().await;
-        let mut table = lock(&sh.jobs);
+        let _g = site.submit.lock().await;
+        let mut table = lock(&site.jobs);
         if let Some(active) = table.active_id() {
             sh.audit(req, "services.upgrade", serde_json::json!({ "service": body.service }), None, Some(true), "busy");
             return busy(active);
@@ -2382,9 +2407,10 @@ async fn h_services_upgrade(sh: &Arc<Shared>, req: &Request) -> Response {
             chain: Vec::new(),
         })
     };
-    sh.publish();
+    sh.publish(site);
     let mgr = sh.svc_upgrade.clone();
     let sh_log = sh.clone();
+    let site_log = site.clone();
     let svc = body.service.clone();
     let force = body.force;
     let auto_start = body.auto_start;
@@ -2392,7 +2418,7 @@ async fn h_services_upgrade(sh: &Arc<Shared>, req: &Request) -> Response {
         let mut logs = Vec::new();
         let entry = mgr.apply_upgrade(&svc, force, auto_start, |line| {
             logs.push(line.to_string());
-            sh_log.push_job_line(line);
+            sh_log.push_job_line(&site_log, line);
             sh_log.agent_log(LogLevel::Info, line);
         })?;
         Ok::<_, anyhow::Error>((entry, logs))
@@ -2400,28 +2426,29 @@ async fn h_services_upgrade(sh: &Arc<Shared>, req: &Request) -> Response {
     .await;
     match res {
         Ok(Ok((entry, logs))) => {
-            lock(&sh.jobs).finish_local(job_id, 0, format!("{} 升级完成", svc_upgrade::service_title(&body.service)), None);
-            sh.publish();
+            lock(&site.jobs).finish_local(job_id, 0, format!("{} 升级完成", svc_upgrade::service_title(&body.service)), None);
+            sh.publish(site);
             sh.audit(req, "services.upgrade", serde_json::json!({ "service": body.service, "force": force }), Some(job_id), Some(true), "ok");
-            sh.backend_send(BackendCommand::RefreshNow);
+            site.backend_send(BackendCommand::RefreshNow);
             json(200, &ServiceUpgradeOpResponse { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), ok: true, entry, logs })
         }
         Ok(Err(e)) => {
-            lock(&sh.jobs).finish_local(job_id, 1, format!("{e}"), None);
-            sh.publish();
+            lock(&site.jobs).finish_local(job_id, 1, format!("{e}"), None);
+            sh.publish(site);
             sh.audit(req, "services.upgrade", serde_json::json!({ "service": body.service }), Some(job_id), Some(true), "failed");
             sh.agent_log(LogLevel::Error, format!("服务升级失败（{}）：{e}", body.service));
             err(400, code::BAD_REQUEST, format!("{e}"))
         }
         Err(e) => {
-            lock(&sh.jobs).finish_local(job_id, 2, format!("升级任务异常：{e}"), None);
-            sh.publish();
+            lock(&site.jobs).finish_local(job_id, 2, format!("升级任务异常：{e}"), None);
+            sh.publish(site);
             err(500, code::INTERNAL, format!("升级任务异常：{e}"))
         }
     }
 }
 
 async fn h_services_rollback(sh: &Arc<Shared>, req: &Request) -> Response {
+    let site = &sh.default_site;
     let body: ServiceTargetBody = match parse_body(req) {
         Ok(b) => b,
         Err(r) => return r,
@@ -2430,8 +2457,8 @@ async fn h_services_rollback(sh: &Arc<Shared>, req: &Request) -> Response {
         return err(400, code::BAD_REQUEST, "service 必须是 database、backend、rs_server、frontend 之一");
     }
     let job_id = {
-        let _g = sh.submit.lock().await;
-        let mut table = lock(&sh.jobs);
+        let _g = site.submit.lock().await;
+        let mut table = lock(&site.jobs);
         if let Some(active) = table.active_id() {
             sh.audit(req, "services.rollback", serde_json::json!({ "service": body.service }), None, Some(true), "busy");
             return busy(active);
@@ -2448,9 +2475,10 @@ async fn h_services_rollback(sh: &Arc<Shared>, req: &Request) -> Response {
             chain: Vec::new(),
         })
     };
-    sh.publish();
+    sh.publish(site);
     let mgr = sh.svc_upgrade.clone();
     let sh_log = sh.clone();
+    let site_log = site.clone();
     let svc = body.service.clone();
     let force = body.force;
     let auto_start = body.auto_start;
@@ -2458,7 +2486,7 @@ async fn h_services_rollback(sh: &Arc<Shared>, req: &Request) -> Response {
         let mut logs = Vec::new();
         let entry = mgr.rollback_with_force(&svc, force, auto_start, |line| {
             logs.push(line.to_string());
-            sh_log.push_job_line(line);
+            sh_log.push_job_line(&site_log, line);
             sh_log.agent_log(LogLevel::Info, line);
         })?;
         Ok::<_, anyhow::Error>((entry, logs))
@@ -2466,15 +2494,15 @@ async fn h_services_rollback(sh: &Arc<Shared>, req: &Request) -> Response {
     .await;
     match res {
         Ok(Ok((entry, logs))) => {
-            lock(&sh.jobs).finish_local(job_id, 0, format!("{} 回滚完成", svc_upgrade::service_title(&body.service)), None);
-            sh.publish();
+            lock(&site.jobs).finish_local(job_id, 0, format!("{} 回滚完成", svc_upgrade::service_title(&body.service)), None);
+            sh.publish(site);
             sh.audit(req, "services.rollback", serde_json::json!({ "service": body.service, "force": force }), Some(job_id), Some(true), "ok");
-            sh.backend_send(BackendCommand::RefreshNow);
+            site.backend_send(BackendCommand::RefreshNow);
             json(200, &ServiceUpgradeOpResponse { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), ok: true, entry, logs })
         }
         Ok(Err(e)) => {
-            lock(&sh.jobs).finish_local(job_id, 1, format!("{e}"), None);
-            sh.publish();
+            lock(&site.jobs).finish_local(job_id, 1, format!("{e}"), None);
+            sh.publish(site);
             if e.downcast_ref::<svc_upgrade::NothingToRollback>().is_some() {
                 let c = proto::upgrade_error_code::NOTHING_TO_ROLLBACK;
                 sh.audit(req, "services.rollback", serde_json::json!({ "service": body.service }), Some(job_id), Some(true), c);
@@ -2484,8 +2512,8 @@ async fn h_services_rollback(sh: &Arc<Shared>, req: &Request) -> Response {
             err(400, code::BAD_REQUEST, format!("{e}"))
         }
         Err(e) => {
-            lock(&sh.jobs).finish_local(job_id, 2, format!("回滚任务异常：{e}"), None);
-            sh.publish();
+            lock(&site.jobs).finish_local(job_id, 2, format!("回滚任务异常：{e}"), None);
+            sh.publish(site);
             err(500, code::INTERNAL, format!("回滚任务异常：{e}"))
         }
     }
