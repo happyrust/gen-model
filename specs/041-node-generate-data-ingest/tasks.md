@@ -222,6 +222,16 @@
       日志 `p3g-*`）。全量 3491 过 / 0 败 / 171 忽略；比 P2 门多 16 条，其中 10 条是 P3 新加的，另 6 条是工作树里别人的改动带的
       （`increment_manager` 2、`rule_check::room` 4）。两份 Cargo.lock 不变。隔离环境结果进证据 §9。补丁
       `output\spec041\patches\p3.patch`（对着 P2 提交之后重拍的留底导）。
+- [x] T308 P3 实测发现的两处小修（证据 §9.2 第 3 条，2026-11-19 定）：
+      1. `batch_scheduler.rs` 的 `enqueue` 只按排队行重写任务详情。被在跑那条盖住、又没有排队行的触发，回执照旧指向在跑的任务，
+         但不再拿这次触发的意图改写它的详情（原来会把整库重建行的 `intent` / `reinit_trigger` 冲成 `apply_window`，冻结后的右端也会被改低）。
+      2. `node_generate_ingest.rs` 的 `intent` 加 `reinitialize`。预检与回执落到整库重建那条行上时（在跑的、排着的、要并进去的）报它，
+         措辞说「整库重建」；被拦下时仍报扫描判出的 `first_import` / `incremental`；原有措辞一字不变。
+      **结果**：新加 2 条测试（`a_trigger_covered_by_the_running_row_leaves_its_detail_alone`、
+      `landing_on_a_rebuild_row_reports_a_rebuild`），序列化名的测试里另钉 `reinitialize`。全量 3494 过 / 0 败 / 171 忽略（日志 `t308-*`）；
+      比 P3 门多 3 条：2 条是这里加的，1 条是别人的提交带的（`options` 的房间开关）。补丁 `output\spec041\patches\t308.patch`。
+      SC-003 的重启路径（§9.2 第 1 条）记为已知缺口，041 不修：要改的是整库重建与模型读路的共用路径（人工「重新解析」也走它），
+      超出本期，不另开任务。§9.2 第 4、5 条是现有行为，照收。
 
 ## P4：入库进度的数字（后端）
 
@@ -240,7 +250,9 @@
 - [ ] T406 `handlers.rs` 的 `queue_snapshot`：按任务号给每一行并上 `stage`、`started_at`、`data_progress`、`units_done`、`total_units`、
       `units_failed` 与行注记 `origin`、`origin_refno`、`pause_release`；顶层 `node_generate_ingest.active[]`（`state`、
       `prerequisites: {total, done, failed, running_dbnum}`，按带出的系统库任务号逐个查——D3 的口径）；`/health` 的同名块用同一个构造函数。
-      测试：有 / 无任务行时的合并。
+      队列表另要的两格也在这里并上（plan.md 第 6 节「队列表的另三格」）：`source`（重扫与真实触发之分记在 `RowMeta`）、
+      `waiting_on`；会话区间用行上已有的 `start_sesno` / `end_sesno`。
+      测试：有 / 无任务行时的合并；五种来源各一；被挡的行带库号、不被挡的不带。
 - [ ] T407 隔离环境：SC-013（每 2 秒读一次任务信息、记整条曲线，结束后与 `pe` 行数对账；失败不补满）、SC-014（采集前后各 3 次首次导入的
       总用时中位数）。
 - [ ] T408 P4 阶段门：`test --lib ingest_progress`、`persist_writer`、`baseline_ingest`、`dbnum_initialize`、`task_registry`、`e3d_collector`；
@@ -248,7 +260,8 @@
 
 ## P5：面板上的进度条
 
-- [ ] T501 数据格式：`deploy-dash-proto/src/status.rs` 的 `QueueRow` 加可缺省的格子，`schema` 不升；`PROTOCOL.md` 同步，另加一份带进度的样例；
+- [ ] T501 数据格式：`deploy-dash-proto/src/status.rs` 的 `QueueRow` 加可缺省的格子（进度那几格，另加队列表的 `start_sesno`、`end_sesno`、
+      `source`、`waiting_on`），`schema` 不升；`PROTOCOL.md` 同步，另加一份带进度的样例；
       现有样例的往返测试不改、照旧通过。
 - [ ] T502 取数：`deploy-dash/src/data/stack.rs` 的 `push_backend_jobs` 认新增的格子 → `deploy-dash/src/model.rs` 的 `QueueRow` 加可缺省的
       `progress` → `deploy-dash/src/agent_adapter.rs` 的 `backend_jobs` → `deploy-agent/src/backend.rs` 的 `QueueRowState` →
@@ -257,7 +270,10 @@
 - [ ] T503 网页：`web/build/b-body.html`（「后端任务」卡片里加一块进度区）、`a2-extra.css`（沿用上传进度条的样式）、`c2-status.js`（在跑的
       那一行两条进度条，各带「已完成 / 总数」与百分比，下面一行写步骤名、已用时间；节点带出的写「节点 … 带出」与「系统库 3 / 5」；
       没有总数只写步骤名与已用时间；没有进度格子时与现在一样；步骤名的中文对照放网页这边）；`node web/build/build.js --write` 重新生成。
-- [ ] T504 `tests/web-unit.js` 加用例：有两组数、只有一组、没有总数、没有格子、节点带出、系统库进度、数值不超过 100%。
+      版式按 2026-11-19 的设计稿（plan.md 第 7 节「网页版式」）：新开「增量任务」页放在跑卡片与队列表（含会话区间、来源、在等谁）、
+      暂停时的横幅与「放行」行；概览卡片只放迷你进度条与「看队列 →」。
+- [ ] T504 `tests/web-unit.js` 加用例：有两组数、只有一组、没有总数、没有格子、节点带出、系统库进度、数值不超过 100%；
+      队列表：五种来源、会话区间（含 `model_only`）、在等谁、暂停时只有节点带出的行写「放行」。
 - [ ] T505 桌面版（D2）：同一组数字接进现有任务行的文字（`deploy-dash/src/ui/kpi.rs`、`ui/sheets.rs`），不加新控件。
 - [ ] T506 隔离环境：SC-015（节点带出一次、按库「生成模型」一次、失败一次，各截图）；SC-016（新面板连不报进度的后端或模拟数据，显示与现在
       一样、不报错）。截图进证据。
