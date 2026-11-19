@@ -48,6 +48,20 @@ pub fn site_root(install_root: &Path, dir: &str) -> PathBuf {
     sites_dir(install_root).join(dir)
 }
 
+/// 一个站点装的程序版本：它自己那份 `release.json` 里的 `version`（每个站点有自己的一份程序）。
+/// 没有这个文件（不是发布包装出来的）、读不懂、没写版本，都是空串。
+pub fn installed_version(site_root: &Path) -> String {
+    #[derive(Deserialize)]
+    struct Release {
+        #[serde(default)]
+        version: String,
+    }
+    let Ok(text) = std::fs::read_to_string(site_root.join("release.json")) else {
+        return String::new();
+    };
+    serde_json::from_str::<Release>(text.trim_start_matches('\u{feff}')).map(|r| r.version.trim().to_string()).unwrap_or_default()
+}
+
 // ───────────────────────── 拒绝的理由 ─────────────────────────
 
 /// 站点这一层会拒绝的各种情况。接口层按它定状态码和错误码。
@@ -801,6 +815,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_claim(&root, false), claim("AMS", false, "1516", [8009, 18022, 9098, 13100], &[7001, 7000]));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_installed_version_comes_from_the_sites_own_release_json() {
+        let root = temp_root("version");
+        assert_eq!(installed_version(&root), "", "没有 release.json：不是发布包装出来的");
+        std::fs::write(root.join("release.json"), "\u{feff}{ \"name\": \"plant-stack\", \"version\": \" 0.1.49 \", \"files\": [{ \"path\": \"stack.ps1\", \"size\": 1 }] }").unwrap();
+        assert_eq!(installed_version(&root), "0.1.49");
+        // 别的站点有自己的一份，互不相干
+        let b = site_root(&root, "B");
+        std::fs::create_dir_all(&b).unwrap();
+        assert_eq!(installed_version(&b), "");
+        std::fs::write(b.join("release.json"), r#"{"name":"plant-stack","version":"0.1.48"}"#).unwrap();
+        assert_eq!((installed_version(&b), installed_version(&root)), ("0.1.48".to_string(), "0.1.49".to_string()));
+        // 没写版本、版本不是文字、读不懂：空串
+        for text in [r#"{"name":"plant-stack"}"#, r#"{"version":49}"#, "{ not json", ""] {
+            std::fs::write(b.join("release.json"), text).unwrap();
+            assert_eq!(installed_version(&b), "", "{text}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
