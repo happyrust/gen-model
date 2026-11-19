@@ -7,6 +7,7 @@
 - 22:0x 只加（`schema` 仍是 1）：摘要的 `stack` 多 `first_run`、`lock_command`（3.3）；模拟数据的 `/v1/ping` 能冒充别的协议版本（6.7）；夹具多一份 `status-summary-starting.json`。
 - 2026-11-19 只加（`schema` 仍是 1，Spec 038）：新端点 `GET /v1/rooms`（6.11）；`caps` 多 `rooms`（3.2）；状态的 `backend` 多 `room_generation`（3.3）；夹具多一份 `rooms.json`。
 - 2026-11-19 只加（`schema` 仍是 1，Spec 042）：新端点 `GET /v1/sites` 和带站点的路径写法 `/v1/sites/<名字>/…`（6.12）；能力名 `sites.v1`（这一版还不报）；错误码 `site_not_found`；夹具多一份 `sites.json`。
+- 2026-11-19 只加（`schema` 仍是 1，Spec 041）：`jobs_summary.rows[]` 的 `state` 多 `held`，行上平铺一组可缺省的格子（库类型、会话区间、来源、在等谁、节点带出、系统库进度、入库进度），`task_id` 开始填；`jobs_summary` 多 `recent`、`done_24h`（3.3）；夹具多一份 `jobs-summary-progress.json`。
 - 文中主机一律写 `<服务器地址>`，没有真实地址、口令、令牌。
 
 ---
@@ -174,7 +175,7 @@
 
 `host.disks[]`：`{ drive, role, free_gb, total_gb }`，`role` 是 `root`（运行目录所在盘）、`system`（系统盘）；同一个盘只给一项、`role` 写 `root,system`。面板的 `MetricSample.disk` / `sys_disk` 按 `role` 取（`root,system` 两边都填它）。
 
-`jobs_summary`：`{ paused, running, queued, held, rows[], failures_24h[], upgrade }`。`rows[]`：`{ dbnum, state（running / queued）, intent, phase, since, task_id }`；`failures_24h[]`：`{ at, dbnum, message }`；`upgrade`：`{ done, total }` 或 `null`〔出入：设计稿把 `upgrade` 放在 `backend` 里，这里跟 `model::BackendJobs` 放〕。`backend.requests_total` 后端现在没有，是 `null`（模拟数据有）。
+`jobs_summary`：`{ paused, running, queued, held, rows[], failures_24h[], upgrade, recent[], done_24h }`（后两个可缺省）。`rows[]`：`{ dbnum, state（running / queued / held）, intent, phase, since, task_id }`，`task_id` 是后端的任务号，不知道是空串。`held` 是重扫发现、等这个库来一次真实触发或后端空闲时才跑的行（Spec 041）：老面板读成 `Unknown`、不列这一行，挂起数照旧看 `held`。行上再平铺一组可缺省的格子（`QueueRowExtra`，后端没报的、老代理的都不发）：`db_type`；`start_sesno`、`end_sesno`、`model_start_sesno`（会话区间，只生成模型的行看后一个）；`source`（`node_generate` 节点带出 / `manual` 人工 / `rollback` 重启恢复 / `rescan` 巡检 / `trigger` 文件变更）；`waiting_on`（挡着它的更早阶段的库号，排着的行也可能有）；`origin_refno`（节点带出时点的节点号）；`pause_release`（`node_generate` / `prerequisite`：队列暂停时照样出队）；`prerequisites`（`{ total, done, failed, running_dbnum? }`，节点带出的库带上的系统库）；`progress`（在跑那一行的入库进度 `{ stage, started_at, data_done, data_total, units_done, units_total, units_failed }`，各格可缺省，总数出来前只有已完成的数；`stage` 是后端的步骤名，中文对照在网页）。`recent[]`：近 24 小时做完的数据任务，新的在前，至多 20 条（`RECENT_MAX`）：`{ dbnum, ok, intent?, start_sesno?, end_sesno?, at?, ms?, note? }`，`ok` 是后端 `succeeded` / `partial`，`note` 是失败原因或「新增 1 · 修改 1 · 模型 2 根」。`done_24h`：`{ ok, failed }`。这两个由代理每 30 秒读一次后端的任务列表算出：每页 160 条、往回最多翻 4 页，一天里任务特别多的现场 `done_24h` 会少算；任务列表没读到时 `done_24h` 不发。样例在 `jobs-summary-progress.json`。`failures_24h[]`：`{ at, dbnum, message }`；`upgrade`：`{ done, total }` 或 `null`〔出入：设计稿把 `upgrade` 放在 `backend` 里，这里跟 `model::BackendJobs` 放〕。`backend.requests_total` 后端现在没有，是 `null`（模拟数据有）。
 
 `backend.room_generation`〔新增〕：房间模型的代号（后端健康接口的 `room_build.resident.generation`），每换一代就变；后端没报是空串，空串不发。它和 `/v1/rooms` 答复里的 `generation` 是同一个值：客户端拿两者比，不一样就把手里的清单标成「已过期」并重读；代理拿它判断留着的那一份还能不能直接给（6.11）。只加不改：老代理不发，客户端读成空串（`#[serde(default)]`），空串一律当「不知道」，不比。
 

@@ -1657,6 +1657,40 @@ fn parse_backend_time(obj: &Json, keys: &[&str]) -> Option<SystemTime> {
     None
 }
 
+/// 近 24 小时的数据任务（「最近完成」用）：一页 160 条、按入队时刻新的在前；后面还有、本页最老一条又还在
+/// 24 小时内就往前翻，至多 4 页，再早的不算（很忙的现场件数会偏少）。第一页读不到是 None。
+fn recent_task_pages(port: u16) -> Option<Vec<Json>> {
+    let day_ago = SystemTime::now() - Duration::from_secs(24 * 3600);
+    let mut list = Vec::new();
+    let mut before = String::new();
+    for page in 0..4 {
+        let mut path = "/api/v1/tasks?kind=data_batch&limit=160".to_string();
+        if !before.is_empty() {
+            path += &format!("&before={}", before.replace('+', "%2B"));
+        }
+        let Some(j) = http::get(port, &path, Duration::from_secs(4)).ok().and_then(|r| r.json()) else {
+            return (page > 0).then_some(list);
+        };
+        let tasks = if j.arr().is_empty() { j.get("tasks").arr() } else { j.arr() };
+        let oldest = tasks.last().map(|t| t.get("created_at").text()).unwrap_or_default();
+        list.extend(tasks.iter().cloned());
+        if !j.get("has_more").bool().unwrap_or(false) || !parse_iso(&oldest).is_some_and(|t| t > day_ago) {
+            break;
+        }
+        before = oldest;
+    }
+    Some(list)
+}
+
+/// 队列里正在跑的任务号（没有任务号的行不算）。
+fn running_task_ids(rows: &[Json]) -> Vec<String> {
+    rows.iter()
+        .filter(|r| matches!(r.get("state").str(), Some("running")))
+        .map(|r| r.get("task_id").text())
+        .filter(|id| !id.is_empty())
+        .collect()
+}
+
 // ───────────────────────── 独立轮询与库列表采集线程 ─────────────────────────
 
 fn check_health(cfg: &StackToml, web_version: &str, svc: Svc) -> Health {
@@ -1761,6 +1795,10 @@ struct Poller {
     last_jobs: Instant,
     last_failures: Instant,
     failures: Vec<FailureRow>,
+    /// 最近完成与 24 小时件数（Spec 041）：读任务列表比队列重，隔一会儿读一次；上一轮在跑的任务不在了就马上读。
+    last_recent: Instant,
+    recent: (Vec<DoneRow>, Option<(u32, u32)>),
+    running: Vec<String>,
     queue_since: HashMap<(u32, String), SystemTime>,
     last_dbnums: Instant,
     backend_ok: bool,
@@ -1778,6 +1816,9 @@ impl Poller {
             last_jobs: past,
             last_failures: past,
             failures: Vec::new(),
+            last_recent: past,
+            recent: (Vec::new(), None),
+            running: Vec::new(),
             queue_since: HashMap::new(),
             last_dbnums: past,
             backend_ok: false,
@@ -2060,6 +2101,21 @@ impl Poller {
             }
         }
         let q_rows = q.get("rows").arr();
+        let running = running_task_ids(q_rows);
+        let ended = self.running.iter().any(|id| !running.contains(id));
+        let mut read = false;
+        if ended || self.last_recent.elapsed() >= Duration::from_secs(30) {
+            self.last_recent = Instant::now();
+            if let Some(list) = recent_task_pages(port) {
+                let (rows, counts) = crate::json::recent_tasks(&list, SystemTime::now());
+                self.recent = (rows, Some(counts));
+                read = true;
+            }
+        }
+        // 结束了却没读到任务列表：留着旧名单，下一轮再读。
+        if read || !ended {
+            self.running = running;
+        }
         let need_tasks = q_rows.iter().any(|r| {
             matches!(r.get("state").str(), Some("running"))
                 && !r.get("task_id").text().is_empty()
@@ -2087,12 +2143,17 @@ impl Poller {
         let now = SystemTime::now();
         let mut seen_keys: Vec<(u32, String)> = Vec::with_capacity(q_rows.len());
         let mut held = 0;
+        let active = q.at(&["node_generate_ingest", "active"]).arr();
         let rows = q_rows
             .iter()
             .filter_map(|r| {
                 let state = match r.get("state").str().unwrap_or("") {
                     "running" => QueueState::Running,
                     "queued" => QueueState::Queued,
+                    "held" => {
+                        held += 1;
+                        QueueState::Held
+                    }
                     _ => {
                         held += 1;
                         return None;
@@ -2108,15 +2169,10 @@ impl Poller {
                 Some(QueueRow {
                     dbnum,
                     state,
-                    intent: match r.get("intent").str().unwrap_or("") {
-                        "initialize" => "初始化".to_string(),
-                        "apply_window" => "增量".into(),
-                        "reinitialize" => "重新解析".into(),
-                        "model_only" => "补模型".into(),
-                        other => other.to_string(),
-                    },
+                    intent: crate::json::intent_label(r.get("intent").str().unwrap_or("")),
                     phase: r.get("phase").text(),
                     since,
+                    extra: crate::json::queue_row_extra(r, active),
                 })
             })
             .collect();
@@ -2128,6 +2184,8 @@ impl Poller {
             held,
             failures_24h: self.failures.clone(),
             upgrade: None,
+            recent: self.recent.0.clone(),
+            done_24h: self.recent.1,
         })));
     }
 
@@ -2368,6 +2426,12 @@ mod tests {
         assert_eq!(probs[0].result, "没有这个目录：D:\\missing");
         assert_eq!(probs[0].next, "核对路径");
         assert_eq!(probs[1].field, "project.name");
+    }
+
+    #[test]
+    fn running_task_ids_skip_waiting_rows_and_rows_without_ids() {
+        let j = Json::parse(r#"{"rows":[{"state":"running","task_id":"db-1"},{"state":"queued","task_id":"db-2"},{"state":"running","task_id":""},{"state":"held"}]}"#).unwrap();
+        assert_eq!(running_task_ids(j.get("rows").arr()), vec!["db-1".to_string()]);
     }
 
     #[test]

@@ -299,6 +299,10 @@ pub struct QueueRowState {
     pub intent: String,
     pub phase: String,
     pub since: SystemTime,
+    /// 后端的任务号；不知道是空串。
+    pub task_id: String,
+    /// Spec 041 的格子，原样进 `jobs_summary.rows[]`。
+    pub extra: proto::QueueRowExtra,
 }
 
 /// 面板 `model::FailureRow`。
@@ -317,4 +321,7 @@ pub struct BackendJobs {
     pub held: u32,
     pub failures_24h: Vec<FailureState>,
     pub upgrade: Option<(u32, u32)>,
+    /// 近 24 小时做完的数据任务与件数（Spec 041），原样进 `jobs_summary`。
+    pub recent: Vec<proto::DoneRow>,
+    pub done_24h: Option<proto::DoneCount>,
 }

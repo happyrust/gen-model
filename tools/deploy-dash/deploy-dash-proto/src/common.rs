@@ -189,13 +189,15 @@ pub enum NoticeKind {
     Unknown,
 }
 
-/// 后端批次队列里一行的状态（面板 `model::QueueState`）。
+/// 后端批次队列里一行的状态（面板 `model::QueueState`）。`held`（重扫发现、等真实触发或空闲时消化的行）
+/// 是 Spec 041 加的：老面板读成 `Unknown`、不列这一行，挂起数照旧看 `held`。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueueState {
     #[default]
     Running,
     Queued,
+    Held,
     #[serde(other)]
     Unknown,
 }

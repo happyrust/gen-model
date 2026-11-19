@@ -165,3 +165,68 @@
 .rooms-lib-opt[aria-checked="true"] .rooms-lib-box{border-color:var(--accent);background:var(--accent);color:#fff}
 .rooms-lib-name{font-family:var(--mono);font-variant-numeric:tabular-nums}
 .rooms-lib-n{margin-left:auto;padding-left:16px;color:var(--muted)}
+/* 「增量任务」页（Spec 041）。进度条沿用上传进度条的做法：6px 高、底色 --soft、填色 --accent；没有总数时画淡色的一截 */
+.tab-badge{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;margin-left:6px;padding:0 5px;border-radius:999px;background:var(--accent);color:#fff;font-size:11px;font-variant-numeric:tabular-nums}
+#view-queue{flex:1 0 auto;display:flex;flex-direction:column;gap:12px;min-width:0}
+.q-head{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+.q-title{font-size:16px;font-weight:600}
+.q-note{font-size:12px;color:var(--muted)}
+.q-paused{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 12px;border:1px solid var(--warn-line);border-radius:var(--radius-lg);background:var(--warn-bg);color:var(--warn-ink)}
+.q-paused-text{flex:1;min-width:240px;color:var(--ink2);font-size:13px}
+.q-dot{display:inline-block;width:8px;height:8px;margin-right:6px;border-radius:50%;background:var(--muted);vertical-align:1px}
+.q-dot.accent{background:var(--accent)}
+.q-dot.warn{background:var(--warn)}
+.chip.accent{background:var(--accent-bg);color:var(--accent-text)}
+.q-cols{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:12px;align-items:start}
+.q-main,.q-side{display:flex;flex-direction:column;gap:12px;min-width:0}
+@media (max-width:1100px){.q-cols{grid-template-columns:minmax(0,1fr)}}
+.q-run{gap:10px;padding:12px 16px}
+.q-run.on{border-color:var(--accent-line)}
+.q-run-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.q-run-title{font-weight:600}
+.q-run-id{margin-left:auto;font-family:var(--mono);font-size:12px;color:var(--muted)}
+.q-bar-row{display:grid;grid-template-columns:64px minmax(80px,1fr) auto 44px;align-items:center;gap:4px 10px;font-size:12px}
+.q-bar-label{color:var(--ink2)}
+.q-bar{display:block;height:6px;border-radius:3px;background:var(--soft);overflow:hidden}
+.q-bar-fill{display:block;height:100%;background:var(--accent);transition:width .2s}
+.q-bar-fill.ok{background:var(--ok)}
+.q-bar-fill.vague{opacity:.45}
+.q-bar-text{display:inline-flex;align-items:center;gap:6px;color:var(--ink2);white-space:nowrap;font-variant-numeric:tabular-nums}
+.q-bar-pct{text-align:right;font-weight:600;font-variant-numeric:tabular-nums}
+.q-bar-note{grid-column:2 / -1;color:var(--muted)}
+.q-steps{display:flex;align-items:flex-start;padding:10px 8px;border-radius:var(--radius);background:var(--soft)}
+.q-step{position:relative;flex:1;display:flex;flex-direction:column;align-items:center;gap:4px;min-width:0;font-size:12px;color:var(--muted);text-align:center}
+.q-step::before{content:"";position:absolute;top:7px;right:50%;width:100%;height:2px;background:var(--line-strong)}
+.q-step:first-child::before{display:none}
+.q-step.done::before,.q-step.now::before{background:var(--accent)}
+.q-step-dot{position:relative;z-index:1;width:16px;height:16px;border:2px solid var(--line-strong);border-radius:50%;background:var(--page)}
+.q-step.done{color:var(--ink2)}
+.q-step.done .q-step-dot{border-color:var(--ok);background:var(--ok)}
+.q-step.now{color:var(--ink);font-weight:600}
+.q-step.now .q-step-dot{border-color:var(--accent);border-top-color:transparent;animation:spin 1s linear infinite}
+.q-run-foot{display:flex;justify-content:space-between;gap:4px 12px;flex-wrap:wrap;font-size:12px;color:var(--muted)}
+.q-table td{white-space:nowrap}
+.q-table tr.held td{background:var(--warn-bg)}
+.q-table tr.release td{background:var(--accent-bg)}
+.q-sub-text{margin-left:6px;font-size:12px;color:var(--muted)}
+.q-sub-text.warn{color:var(--warn-text)}
+.q-sub-text.accent{color:var(--accent-text)}
+.q-foot{display:flex;justify-content:space-between;gap:4px 12px;flex-wrap:wrap;padding:8px 16px;border-top:1px solid var(--line);font-size:12px;color:var(--muted)}
+.q-recent{display:flex;flex-direction:column}
+.q-recent-row{display:grid;grid-template-columns:16px minmax(0,1fr) auto;align-items:center;gap:2px 8px;padding:8px 12px;border-bottom:1px solid var(--line);font-size:12px}
+.q-recent-row:last-child{border-bottom:0}
+.q-recent-row.ok .ico{color:var(--ok-text)}
+.q-recent-row.bad .ico,.q-recent-row.bad .q-recent-meta,.q-recent-row.bad .q-recent-note{color:var(--bad-text)}
+.q-recent-main{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.q-recent-meta{color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+.q-recent-note{grid-column:2 / -1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
+.q-empty{padding:16px;font-size:12px;color:var(--muted);text-align:center}
+.q-dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 12px;margin:0;padding:12px 16px;font-size:12px}
+.q-dl dt{font-weight:600;white-space:nowrap}
+.q-dl dd{margin:0;color:var(--ink2)}
+/* 概览「后端任务」卡片：右上角的「看队列 →」与两根小条 */
+.kpi-top-r{display:inline-flex;align-items:baseline;gap:6px;min-width:0}
+.kpi-bars{display:flex;align-items:center;gap:12px;width:100%;font-size:11px;color:var(--muted)}
+.kpi-bar{display:flex;align-items:center;gap:6px;flex:1;min-width:0}
+.kpi-bar .q-bar{flex:1}
+.kpi-bar b{font-weight:600;color:var(--ink);font-variant-numeric:tabular-nums}

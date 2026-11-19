@@ -43,6 +43,7 @@ const JS_MODULES = [
   'd-dbnums.js',
   'd2-rooms.js',
   'e-jobs.js',
+  'e2-queue.js',
   'f-svc.js',
   'f2-config.js',
   'f3-site.js',

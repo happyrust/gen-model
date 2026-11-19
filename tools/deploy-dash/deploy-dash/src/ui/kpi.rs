@@ -179,7 +179,7 @@ impl DashApp {
                     muted(t, format!("积压 {}", j.held))
                 } else {
                     match top {
-                        Some(r) => muted(t, format!("库 {} · {} · {}", r.dbnum, r.intent, r.phase)),
+                        Some(r) => muted(t, format!("库 {} · {} · {}", r.dbnum, r.intent, r.status_text())),
                         None => muted(t, "空闲"),
                     }
                 };
@@ -333,9 +333,9 @@ impl DashApp {
         let now_server = self.st.server_now();
         let mut rows: Vec<AnyElement> = Vec::new();
         if let Some(j) = jobs {
-            for r in j.rows.iter().take(3) {
+            for r in j.rows.iter().filter(|r| r.state != QueueState::Held).take(3) {
                 let since = now_server.duration_since(r.since).map(format::duration_short).unwrap_or_default();
-                let state = if r.state == QueueState::Running { "在跑" } else { "排队" };
+                let state = r.state.label();
                 rows.push(
                     h_flex()
                         .h_10()
@@ -346,7 +346,7 @@ impl DashApp {
                         .border_color(t.line)
                         .text_sm()
                         .child(div().w_16().font_features(tnum()).child(format!("库 {}", r.dbnum)))
-                        .child(div().flex_1().min_w_0().truncate().text_color(t.ink2).child(format!("{} · {}", r.intent, r.phase)))
+                        .child(div().flex_1().min_w_0().truncate().text_color(t.ink2).child(format!("{} · {}", r.intent, r.status_text())))
                         .child(div().text_xs().text_color(if r.state == QueueState::Running { t.accent } else { t.muted }).child(state))
                         .child(div().w_12().text_xs().text_color(t.muted).text_right().font_features(tnum()).child(since))
                         .into_any_element(),

@@ -882,7 +882,8 @@ pub async fn run_real(this: WeakEntity<DashApp>, cx: &mut AsyncWindowContext) ->
     let t_gen = Instant::now();
     this.update(cx, |app, cx| app.start_generate(cx))?;
     let running = wait_until(&this, cx, Duration::from_secs(30), |a| a.st.job.as_ref().is_some_and(|j| j.kind == JobKind::Init)).await?;
-    wait_until(&this, cx, Duration::from_secs(20), |a| a.st.backend_jobs.as_ref().is_some_and(|b| !b.rows.is_empty()) || a.st.job.is_none()).await?;
+    let queued = |b: &crate::model::BackendJobs| b.rows.iter().any(|r| r.state != crate::model::QueueState::Held);
+    wait_until(&this, cx, Duration::from_secs(20), |a| a.st.backend_jobs.as_ref().is_some_and(queued) || a.st.job.is_none()).await?;
     sleep(cx, 1000).await;
     this.update(cx, |app, _| check(app, "生成中", running, format!("库 {target}")))?;
     shot(&this, cx, name("05-generating")).await?;

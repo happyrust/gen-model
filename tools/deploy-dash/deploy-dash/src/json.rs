@@ -437,6 +437,147 @@ impl RoomSnap {
     }
 }
 
+// ───────────────────────── 后端队列与任务列表（Spec 041）─────────────────────────
+
+/// 「最近完成」至多几条，与协议的 `RECENT_MAX` 同数。
+const RECENT_MAX: usize = 20;
+
+/// 后端的 `intent` → 面板上的说法（队列行与最近完成同一本）。
+pub fn intent_label(intent: &str) -> String {
+    match intent {
+        "initialize" => "初始化".into(),
+        "apply_window" => "增量".into(),
+        "reinitialize" => "重新解析".into(),
+        "model_only" => "补模型".into(),
+        other => other.to_string(),
+    }
+}
+
+/// `/api/v1/queue` 一行里 Spec 041 加的格子与任务号 → 面板模型。节点带出的库的系统库进度在顶层
+/// `node_generate_ingest.active[]`，按任务号（行上没有就按库号）对上。老后端没有这些格子，读出来全是空的。
+pub fn queue_row_extra(r: &Json, active: &[Json]) -> crate::model::QueueRowExtra {
+    use crate::model::{PrereqProgress, QueueRowExtra, RowProgress};
+    let task_id = r.get("task_id").text();
+    let dbnum = r.get("dbnum").u64();
+    let sesno = |key: &str| r.get(key).f64().map(|v| v as i64);
+    let count = |v: &Json| v.u64().unwrap_or(0) as u32;
+    let prerequisites = active
+        .iter()
+        .find(|a| if task_id.is_empty() { a.get("dbnum").u64() == dbnum } else { a.get("task_id").text() == task_id })
+        .map(|a| a.get("prerequisites"))
+        .filter(|p| !p.is_null())
+        .map(|p| PrereqProgress {
+            total: count(p.get("total")),
+            done: count(p.get("done")),
+            failed: count(p.get("failed")),
+            running_dbnum: opt_u64(p.get("running_dbnum")).map(|v| v as u32),
+        });
+    let data = r.get("data_progress");
+    let progress = RowProgress {
+        stage: r.get("stage").text(),
+        started_at: r.get("started_at").str().map(str::to_owned),
+        data_done: opt_u64(data.get("done")),
+        data_total: opt_u64(data.get("total")),
+        units_done: opt_u64(r.get("units_done")),
+        units_total: opt_u64(r.get("total_units")),
+        units_failed: opt_u64(r.get("units_failed")),
+    };
+    QueueRowExtra {
+        task_id,
+        db_type: r.get("db_type").text(),
+        start_sesno: sesno("start_sesno"),
+        end_sesno: sesno("end_sesno"),
+        model_start_sesno: sesno("model_start_sesno"),
+        source: r.get("source").text(),
+        waiting_on: r.get("waiting_on").arr().iter().filter_map(Json::u64).map(|v| v as u32).collect(),
+        origin_refno: r.get("origin_refno").text(),
+        pause_release: r.get("pause_release").text(),
+        prerequisites,
+        progress: (progress != RowProgress::default()).then_some(progress),
+    }
+}
+
+/// `/api/v1/tasks?kind=data_batch`（一页或几页拼起来）→ 近 24 小时做完的数据任务（按完成时刻新的在前，
+/// 至多 [`RECENT_MAX`] 条）与（没失败的, 失败的）件数。`partial`（模型有失败的根）算没失败；`yielded`
+/// （初始化门中途关了，没跑的行原样留着）不算做完。同一任务号只算一次。
+pub fn recent_tasks(list: &[Json], now: std::time::SystemTime) -> (Vec<crate::model::DoneRow>, (u32, u32)) {
+    let day = std::time::Duration::from_secs(24 * 3600);
+    let mut seen = std::collections::HashSet::new();
+    let mut done: Vec<crate::model::DoneRow> = list
+        .iter()
+        .filter(|t| matches!(t.get("kind").str(), None | Some("data_batch")))
+        .filter(|t| matches!(t.get("state").str(), Some("succeeded" | "partial" | "failed")))
+        .filter(|t| seen.insert(t.get("task_id").text()))
+        .filter_map(|t| {
+            let at = t.get("finished_at").str().and_then(crate::data::parse_iso)?;
+            if now.duration_since(at).unwrap_or_default() >= day {
+                return None;
+            }
+            let started = t.get("started_at").str().and_then(crate::data::parse_iso);
+            let ok = t.get("state").str() != Some("failed");
+            let sesno = |key: &str| t.get(key).f64().map(|v| v as i64);
+            Some(crate::model::DoneRow {
+                dbnum: t.get("dbnum").u64().unwrap_or(0) as u32,
+                ok,
+                intent: intent_label(&t.at(&["detail", "intent"]).text()),
+                start_sesno: sesno("start_sesno"),
+                end_sesno: sesno("end_sesno"),
+                at: Some(at),
+                ms: started.and_then(|s| at.duration_since(s).ok()).map(|d| d.as_millis() as u64),
+                note: if ok { done_note(t) } else { failure_note(t) },
+            })
+        })
+        .collect();
+    done.sort_by(|a, b| b.at.cmp(&a.at));
+    let failed = done.iter().filter(|d| !d.ok).count() as u32;
+    let counts = (done.len() as u32 - failed, failed);
+    done.truncate(RECENT_MAX);
+    (done, counts)
+}
+
+/// 做完的那条一句话：数据改了几条（初始化没有分项就写存了几个元素）、模型几根，0 的不写；都没有是「没有变化」。
+fn done_note(t: &Json) -> String {
+    use crate::ui::format::thousands;
+    let batch = t.at(&["result", "batch"]);
+    let positive = |v: &Json| v.u64().filter(|n| *n > 0);
+    let mut parts: Vec<String> = [("新增", "added_elements"), ("修改", "modified_elements"), ("删除", "deleted_elements")]
+        .iter()
+        .filter_map(|(label, key)| positive(batch.get(key)).map(|n| format!("{label} {}", thousands(n))))
+        .collect();
+    if parts.is_empty()
+        && let Some(n) = positive(t.at(&["data_progress", "done"]))
+    {
+        parts.push(format!("保存 {} 个元素", thousands(n)));
+    }
+    if let Some(n) = positive(t.get("units_done")) {
+        parts.push(format!("模型 {} 根", thousands(n)));
+    }
+    if let Some(n) = positive(t.get("units_failed")) {
+        parts.push(format!("失败 {} 根", thousands(n)));
+    }
+    if parts.is_empty() { "没有变化".into() } else { parts.join(" · ") }
+}
+
+/// 失败的那条：后端写的原因，太长截断。取法跟后端自己记失败的那句话一样（`batch_worker::failure_reason`）：
+/// 批次的 `message`、没生成成的根、告警的最后一条；解析前就失败的批次没有 `batch`，原因只在告警里。
+/// panic 隔离的是 `error`。
+fn failure_note(t: &Json) -> String {
+    let result = t.get("result");
+    let failed: Vec<&Json> = result.get("units").arr().iter().filter(|u| u.get("status").str() == Some("failed")).collect();
+    let roots = failed.first().map(|u| {
+        let head = format!("{} 根没生成成：{}（{}）", failed.len(), u.get("root_refno").text(), u.get("noun").text());
+        let message = u.get("message").text();
+        if message.trim().is_empty() { head } else { format!("{head}：{}", message.trim()) }
+    });
+    let reason = [result.at(&["batch", "message"]).text(), result.get("error").text()]
+        .into_iter()
+        .chain(roots)
+        .chain(result.get("warnings").arr().last().map(Json::text))
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "后端没有给出原因".into());
+    clip(reason.trim(), 80)
+}
+
 fn opt_u64(v: &Json) -> Option<u64> {
     if v.is_null() { None } else { v.u64() }
 }
@@ -841,6 +982,96 @@ mod tests {
         assert_eq!(v.get("x").f64(), Some(-150.0));
         assert_eq!(v.get("s").str(), Some("a\"b中"));
         assert!(v.get("missing").is_null());
+    }
+
+    /// Spec 041 的队列行：两组数都有的在跑行、只有已完成数的、老后端的行；系统库进度按任务号对上。
+    #[test]
+    fn queue_rows_read_the_spec_041_cells() {
+        let q = Json::parse(
+            r#"{
+            "rows": [
+                {"task_id":"db-1","dbnum":7997,"db_type":"DESI","state":"running","intent":"initialize","start_sesno":0,"end_sesno":448,
+                 "model_start_sesno":null,"stage":"ingest_and_generate","started_at":"2026-11-19T15:46:26+08:00",
+                 "data_progress":{"done":127564,"total":170086,"unit":"elements"},"units_done":4131,"total_units":6772,"units_failed":2,
+                 "source":"node_generate","origin":"node_generate","origin_refno":"24381/535","pause_release":"node_generate"},
+                {"task_id":"db-2","dbnum":7998,"state":"held","intent":"apply_window","start_sesno":88,"end_sesno":90,
+                 "data_progress":{"done":12,"total":null,"unit":"elements"},"source":"rescan","waiting_on":[7333]},
+                {"dbnum":8000,"state":"queued","phase":"解析"}
+            ],
+            "node_generate_ingest":{"active":[
+                {"dbnum":7997,"task_id":"db-1","origin_refno":"24381/535","state":"running",
+                 "prerequisites":{"total":5,"done":4,"failed":0,"running_dbnum":7333}}
+            ]}
+        }"#,
+        )
+        .unwrap();
+        let active = q.at(&["node_generate_ingest", "active"]).arr();
+        let rows = q.get("rows").arr();
+        let run = queue_row_extra(&rows[0], active);
+        let notes = (run.task_id.as_str(), run.db_type.as_str(), run.source.as_str(), run.origin_refno.as_str(), run.pause_release.as_str());
+        assert_eq!(notes, ("db-1", "DESI", "node_generate", "24381/535", "node_generate"));
+        assert_eq!((run.start_sesno, run.end_sesno, run.model_start_sesno), (Some(0), Some(448), None));
+        assert_eq!(run.prerequisites, Some(crate::model::PrereqProgress { total: 5, done: 4, failed: 0, running_dbnum: Some(7333) }));
+        let p = run.progress.unwrap();
+        assert_eq!((p.stage.as_str(), p.started_at.as_deref()), ("ingest_and_generate", Some("2026-11-19T15:46:26+08:00")));
+        assert_eq!((p.data_done, p.data_total, p.units_done, p.units_total, p.units_failed), (Some(127_564), Some(170_086), Some(4_131), Some(6_772), Some(2)));
+        let held = queue_row_extra(&rows[1], active);
+        assert_eq!((held.waiting_on.as_slice(), held.prerequisites), (&[7333_u32][..], None));
+        let p = held.progress.unwrap();
+        assert_eq!((p.data_done, p.data_total, p.units_total), (Some(12), None, None), "总数还没出来：只有已完成的数");
+        assert_eq!(queue_row_extra(&rows[2], active), crate::model::QueueRowExtra::default(), "老后端的行：新格子全空");
+    }
+
+    /// 任务列表 → 最近完成：只算 24 小时内做完的，失败的写原因，`yielded` 与还在跑的不算，新的在前。
+    #[test]
+    fn recent_tasks_count_the_last_day() {
+        let now = crate::data::parse_iso("2026-11-19T16:00:00+08:00").unwrap();
+        let t = Json::parse(
+            r#"{"tasks":[
+            {"task_id":"a","kind":"data_batch","state":"running","dbnum":7997,"started_at":"2026-11-19T15:46:26+08:00"},
+            {"task_id":"b","kind":"data_batch","state":"succeeded","dbnum":7997,"start_sesno":447,"end_sesno":448,
+             "started_at":"2026-11-19T15:30:47.400+08:00","finished_at":"2026-11-19T15:31:00+08:00","units_done":2,
+             "detail":{"intent":"apply_window"},"result":{"batch":{"added_elements":1,"modified_elements":1,"deleted_elements":0}}},
+            {"task_id":"c","kind":"data_batch","state":"failed","dbnum":8000,"end_sesno":39,
+             "started_at":"2026-11-19T14:01:55+08:00","finished_at":"2026-11-19T14:02:00+08:00",
+             "detail":{"intent":"model_only"},"result":{"batch":{"message":"2 根元素生成失败"}}},
+            {"task_id":"d","kind":"data_batch","state":"partial","dbnum":1112,
+             "started_at":"2026-11-19T10:00:00+08:00","finished_at":"2026-11-19T10:04:08+08:00","detail":{"intent":"initialize"},
+             "data_progress":{"done":170086,"total":170086,"unit":"elements"},"units_done":6772,"units_failed":3},
+            {"task_id":"e","kind":"data_batch","state":"yielded","dbnum":7352,"finished_at":"2026-11-19T12:00:00+08:00"},
+            {"task_id":"f","kind":"data_batch","state":"failed","dbnum":7352,"finished_at":"2026-11-18T15:59:00+08:00","result":{"error":"panic"}},
+            {"task_id":"g","kind":"data_batch","state":"succeeded","dbnum":7352,"finished_at":"2026-11-19T13:00:00+08:00"},
+            {"task_id":"g","kind":"data_batch","state":"succeeded","dbnum":7352,"finished_at":"2026-11-19T13:00:00+08:00"}
+        ],"has_more":false}"#,
+        )
+        .unwrap();
+        let (rows, counts) = recent_tasks(t.get("tasks").arr(), now);
+        assert_eq!(counts, (3, 1));
+        let brief: Vec<(&str, u32, bool, &str)> = rows.iter().map(|r| (r.note.as_str(), r.dbnum, r.ok, r.intent.as_str())).collect();
+        assert_eq!(
+            brief,
+            [
+                ("新增 1 · 修改 1 · 模型 2 根", 7997, true, "增量"),
+                ("2 根元素生成失败", 8000, false, "补模型"),
+                ("没有变化", 7352, true, ""),
+                ("保存 170,086 个元素 · 模型 6,772 根 · 失败 3 根", 1112, true, "初始化"),
+            ]
+        );
+        assert_eq!((rows[0].ms, rows[0].start_sesno, rows[0].end_sesno), (Some(12_600), Some(447), Some(448)));
+        assert_eq!(rows[2].ms, None, "没有开跑时刻就不写用时");
+    }
+
+    /// 失败原因的取法与后端一致：没有批次消息时先看没生成成的根，再看告警的最后一条。
+    #[test]
+    fn failure_note_follows_the_backend_order() {
+        let note = |result: &str| failure_note(&Json::parse(&format!(r#"{{"state":"failed","result":{result}}}"#)).unwrap());
+        assert_eq!(note(r#"{"batch":null,"units":[],"warnings":["AIOS_TEST_FAIL_DATA_ENDS"]}"#), "AIOS_TEST_FAIL_DATA_ENDS");
+        assert_eq!(
+            note(r#"{"units":[{"root_refno":"24384/2541","noun":"EQUI","status":"generated"},{"root_refno":"24384/2529","noun":"EQUI","status":"failed","message":"AIOS_TEST_FAIL_ROOTS"}],"warnings":["别的根未产管"]}"#),
+            "1 根没生成成：24384/2529（EQUI）：AIOS_TEST_FAIL_ROOTS"
+        );
+        assert_eq!(note(r#"{"batch":{"message":"收集失败"},"warnings":["w"]}"#), "收集失败");
+        assert_eq!(note(r#"{"batch":null,"warnings":[]}"#), "后端没有给出原因");
     }
 
     #[test]

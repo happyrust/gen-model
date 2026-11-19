@@ -2303,6 +2303,109 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   eq('站点向导 网页片段里不再有 reset_work 和那个勾选框', fs.readdirSync(build).filter(n => /reset[-_]work/.test(read(n))).join(','), '');
 }
 
+// ── 增量任务页（Spec 041）：样例就是 deploy-dash-proto 的 jobs-summary-progress.json，代理发什么网页就读什么 ──
+{
+  const qx = { console };
+  vm.createContext(qx);
+  const core = read('c1-core.js');
+  const lineOf = name => core.split('\n').find(l => l.startsWith('function ' + name + '('));
+  for (const name of ['esc', 'icon']) vm.runInContext(grab(core, name), qx);
+  for (const name of ['pad2', 'fmtClock', 'parseTs']) vm.runInContext(lineOf(name), qx);
+  vm.runInContext(grab(read('c2-status.js'), 'fmtShortTime'), qx);
+  vm.runInContext(read('e2-queue.js'), qx);
+  const fx = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'deploy-dash-proto', 'tests', 'fixtures', 'jobs-summary-progress.json'), 'utf8'));
+  const now = Date.parse('2026-11-19T15:49:38+08:00');
+  const run = fx.rows[0];
+  const line = r => `${r.pos} ${r.dbnum} ${r.status.word}${r.status.sub ? ' ' + r.status.sub : ''}`;
+
+  let b = qx.qBars(run.progress);
+  eq('增量任务 两组数：解析保存', [b.data.text, b.data.pct, b.data.note].join('|'), '127,564 / 170,086 元素|74|');
+  eq('增量任务 两组数：生成模型带失败数', [b.units.text, b.units.pct, b.units.failed].join('|'), '4,131 / 6,772 根|61|2');
+  b = qx.qBars({ stage: 'model_generate', units_done: 30, units_total: 412 });
+  eq('增量任务 只有一组：另一条不画', [b.data, b.units.text, b.units.pct].join('|'), '|30 / 412 根|7');
+  b = qx.qBars({ stage: 'ingest_and_generate', data_done: 52310, units_done: 1204 });
+  eq('增量任务 没有总数：只写已完成的数，不给百分比', [b.data.text, b.data.pct, b.data.vague, b.units.text, b.units.pct].join('|'),
+    '已存 52,310 元素 · 总数统计中||true|已完成 1,204 根 · 总数统计中|');
+  eq('增量任务 没有总数：卡片底下说不估剩余', qx.qRunHtml(Object.assign({}, run, { progress: { stage: 'ingest_and_generate', data_done: 52310 } }), false, now).includes('总数出来前只显示已完成的数和已用时间'), true);
+  b = qx.qBars({ stage: 'ingest_and_generate', data_total: 170086, units_done: 12 });
+  eq('增量任务 解析中：数据还是 0 时写说明', [b.data.text, b.data.pct, b.data.note].join('|'), '0 / 170,086 元素|0|解析中，解析完才开始写库');
+  b = qx.qBars({ stage: 'ingest_and_generate' });
+  eq('增量任务 解析中：一个数都还没有也画数据条', [b.data.text, b.data.fill, b.data.note, b.units].join('|'), '—|0|解析中，解析完才开始写库|');
+  eq('增量任务 不在解析那一步：不写解析中', qx.qBars({ stage: 'drain_lanes', data_done: 0, data_total: 10 }).data.note, '');
+  b = qx.qBars(undefined);
+  eq('增量任务 没有进度格子：两条都不画', [b.data, b.units].join('|'), '|');
+  eq('增量任务 没有进度格子：概览卡片照旧画曲线', qx.qMiniBars(undefined), '');
+  eq('增量任务 没有进度格子：正在跑卡片不画条、不画步骤', /q-bar-row|q-steps/.test(qx.qRunHtml(Object.assign({}, run, { progress: undefined }), false, now)), false);
+  eq('增量任务 百分比向下取整', qx.qPct(127564, 170086), 74);
+  eq('增量任务 已完成比总数多：封顶 100', qx.qPct(7000, 6772), 100);
+  eq('增量任务 总数是 0：不给百分比', qx.qPct(0, 0), null);
+  eq('增量任务 一个没完成：0%', qx.qPct(0, 6772), 0);
+  eq('增量任务 概览卡片的两根小条', /解析.*width:74%.*<b>74%<\/b>.*模型.*width:61%.*<b>61%<\/b>/.test(qx.qMiniBars(run.progress)), true);
+  eq('增量任务 概览卡片 超过总数也不超过 100%', /width:100%.*<b>100%<\/b>/.test(qx.qMiniBars({ units_done: 9, units_total: 8 })), true);
+
+  const card = qx.qRunHtml(run, true, now);
+  eq('增量任务 节点带出：写节点号', card.includes('节点 24381/535 带出'), true);
+  eq('增量任务 节点带出：系统库进度', card.includes('节点带出：系统库 5 / 5 已完成 → 库 7997 在跑'), true);
+  eq('增量任务 系统库有失败的也写出来', qx.qRunHtml(Object.assign({}, run, { prerequisites: { total: 5, done: 3, failed: 1 } }), false, now).includes('系统库 3 / 5 已完成，失败 1'), true);
+  eq('增量任务 暂停中照样跑的库：标「暂停中放行」', [card.includes('暂停中放行'), qx.qRunHtml(run, false, now).includes('暂停中放行')].join(), 'true,false');
+  eq('增量任务 开始时刻与已用时间', card.includes(`开始 ${qx.fmtClock(Date.parse(run.progress.started_at))} · 已用 3:12`), true);
+  eq('增量任务 不估剩余时间', /还要|预计|剩下/.test(card), false);
+  eq('增量任务 首次导入的步骤条', qx.qSteps('初始化', 'ingest_and_generate').map(s => s.label + ':' + s.state).join(' '),
+    '复核:done 解析保存:now 生成模型:now 目录依赖:todo 等待写入完成:todo 核对:todo 收尾提交:todo');
+  eq('增量任务 目录依赖那一步：模型根数没满，生成模型还在走', qx.qSteps('增量', 'dependency_closure', { data_done: 42252, data_total: 42252, units_done: 2784, units_total: 6217 }).map(s => s.label + ':' + s.state).join(' '),
+    '复核:done 解析保存:done 生成模型:now 目录依赖:now 等待写入完成:todo 核对:todo 收尾提交:todo');
+  eq('增量任务 目录依赖那一步：元素还没写完，解析保存也不打勾', qx.qSteps('增量', 'dependency_index', { data_done: 0, data_total: 6643, units_done: 656, units_total: 954 }).slice(0, 4).map(s => s.label + ':' + s.state).join(' '),
+    '复核:done 解析保存:now 生成模型:now 目录依赖:now');
+  eq('增量任务 目录依赖那一步：根数满了才打勾', qx.qSteps('初始化', 'dependency_index', { units_done: 6772, units_total: 6772 }).filter(s => s.state === 'now').map(s => s.label).join(), '目录依赖');
+  eq('增量任务 增量那一路的目录依赖：按增量画', qx.qSteps('增量', 'dependency_closure').map(s => s.label + ':' + s.state).join(' '),
+    '复核:done 定会话窗口:done 收集变更:done 目录依赖:now 暂存应用:todo 提交对账:todo 模型增量:todo');
+  const dep = qx.qRunHtml(Object.assign({}, run, { progress: Object.assign({}, run.progress, { stage: 'dependency_closure' }) }), false, now);
+  eq('增量任务 目录依赖那一步：画步骤条、不露后端的名字', [/q-steps/.test(dep), dep.includes('步骤：目录依赖'), dep.includes('dependency_closure')].join(), 'true,true,false');
+  eq('增量任务 后端会报的步骤名都给中文', ['dependency_closure', 'write_marker', 'durable_pending', 'room_calculator'].map(s => qx.qStageWord(s)).join(' '), '目录依赖 开始 等待写入完成 算房间');
+  eq('增量任务 增量批次走了首次导入的路：按实际步骤画', qx.qSteps('增量', 'drain_lanes').filter(s => s.state === 'now').map(s => s.label).join(), '等待写入完成');
+  eq('增量任务 整库重建先清库', qx.qSteps('重新解析', 'wipe_reinit').map(s => s.label + ':' + s.state).slice(0, 3).join(' '), '复核:done 清库:now 解析保存:todo');
+  eq('增量任务 只生成模型的步骤条', qx.qSteps('补模型', 'model_generate').map(s => s.label + ':' + s.state).join(' '), '排模型:done 生成模型:now');
+  eq('增量任务 刚开始的批次停在复核', qx.qSteps('增量', 'data_parse')[0].state, 'now');
+  eq('增量任务 认不出的步骤：不画步骤条', qx.qSteps('增量', 'something_new'), null);
+  eq('增量任务 认不出的步骤：照原样写步骤名', qx.qStageWord('something_new'), 'something_new');
+
+  eq('增量任务 五种来源', ['node_generate', 'manual', 'rollback', 'rescan', 'trigger'].map(s => qx.qSourceWord(s)).join(' '), '节点带出 人工 重启恢复 巡检 文件变更');
+  eq('增量任务 要做的', ['初始化', '增量', '重新解析', '补模型', 'other'].map(s => qx.qIntentWord(s)).join(' '), '首次导入 增量 整库重建 只生成模型 other');
+  eq('增量任务 会话区间（只生成模型写「到 N」）', fx.rows.map(r => qx.qRange(r)).join(' | '), '1 → 448 | 112 → 115 | 到 39 | 88 → 90');
+  eq('增量任务 会话区间 没有起点 / 都没有', [qx.qRange({ intent: '增量', end_sesno: 9 }), qx.qRange({ intent: '增量' })].join(' | '), '到 9 | —');
+  eq('增量任务 类型', ['DESI', 'CATA', 'DICT', ''].map(t => qx.qTypeWord(t)).join(' | '), 'DESI 设计库 | CATA 系统库 | DICT | —');
+
+  let rows = qx.qTableRows(fx, now);
+  eq('增量任务 队列表：在跑的不进表，暂停时不是节点带出的写「暂停中」，挂起的排最后', rows.map(r => line(r) + ' ' + r.wait).join(' | '),
+    '— 7333 暂停中 4:12 | — 8000 暂停中 2:05 | — 7998 挂起 等系统库 7333 0:30');
+  const node = { dbnum: 8001, state: 'queued', intent: '初始化', since: '2026-11-19T15:49:18+08:00', db_type: 'DESI', start_sesno: 1, end_sesno: 57,
+    source: 'node_generate', pause_release: 'node_generate', origin_refno: '17496/102', prerequisites: { total: 3, done: 1, failed: 0 } };
+  rows = qx.qTableRows(Object.assign({}, fx, { rows: [run, fx.rows[1], fx.rows[2], node, fx.rows[3]] }), now);
+  eq('增量任务 暂停时只有节点带出的行写「放行」并排最前', rows.map(r => line(r) + ' ' + r.source).join(' | '),
+    '1 8001 放行 下一个跑 节点带出 | — 7333 暂停中 巡检 | — 8000 暂停中 人工 | — 7998 挂起 等系统库 7333 巡检');
+  eq('增量任务 放行的行高亮、挂起的行标黄', rows.map(r => r.tone).join(','), 'release,,,held');
+  eq('增量任务 节点带出的行写系统库走到哪', rows[0].prereq, '系统库 1 / 3');
+  const open = Object.assign({}, fx, { paused: false, rows: [run, fx.rows[1], Object.assign({}, fx.rows[2], { waiting_on: [7333, 7334] }), node, fx.rows[3]] });
+  rows = qx.qTableRows(open, now);
+  eq('增量任务 没暂停：按原顺序编位次，节点带出也只是排队', rows.map(line).join(' | '),
+    '1 7333 排队 | 2 8000 排队 等系统库 7333、7334 | 3 8001 排队 | — 7998 挂起 等系统库 7333');
+  eq('增量任务 没暂停：没有高亮的放行行', rows.map(r => r.tone).join(','), ',,,held');
+  eq('增量任务 队列表的行把字转义', qx.qRowHtml(qx.qTableRows({ rows: [{ dbnum: 1, state: 'queued', intent: '<b>', source: 'x&y' }] }, now)[0]).includes('&lt;b&gt;</span>') , true);
+  eq('增量任务 没有队列数据：空表', qx.qTableRows(null, now).length, 0);
+
+  const rec = qx.qRecentHtml(fx.recent, true);
+  eq('增量任务 最近完成：成功的写做了什么、用时与变化', /q-recent-row ok.*<b>7997<\/b>　增量 447 → 448<\/span><span class="q-recent-meta">12\.6 s　.*新增 1 · 修改 1 · 模型 2 根/.test(rec), true);
+  eq('增量任务 最近完成：失败的写失败与原因', /q-recent-row bad.*<b>8000<\/b>　只生成模型 到 39<\/span><span class="q-recent-meta">失败　.*2 根元素生成失败/.test(rec), true);
+  eq('增量任务 最近完成：用时过一分钟写分秒', qx.qRecentHtml([{ dbnum: 1, ok: true, ms: 287000 }], true).includes('4:47'), true);
+  eq('增量任务 最近完成：没读到任务列表不说「没有」', qx.qRecentHtml(undefined, false).includes('还没读到后端的任务列表'), true);
+  eq('增量任务 最近完成：读到了但是空的', qx.qRecentHtml([], true).includes('近 24 小时没有做完的任务'), true);
+
+  const markup = read('b-body.html');
+  eq('增量任务 页签排在「概览与日志」后面', /data-view="overview"[^\n]*\n\s*<button class="seg-btn" data-view="queue" onclick="switchView\('queue'\)">增量任务/.test(markup), true);
+  eq('增量任务 概览卡片有「看队列 →」', /onclick="switchView\('queue'\)">看队列 →<\/button>/.test(markup), true);
+  eq('增量任务 切页认得这一页', /const VIEWS = \[[^\]]*'queue'/.test(read('c3-actions.js')), true);
+}
+
 (async () => {
   for (const run of asyncCases) await run();
 })().catch(e => {

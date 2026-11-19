@@ -631,6 +631,8 @@ pub struct MetricSample {
 pub enum QueueState {
     Running,
     Queued,
+    /// 重扫发现、等真实触发或空闲时消化的行；只有「增量任务」页的队列表列它，其余地方看 `BackendJobs::held`。
+    Held,
 }
 
 #[derive(Clone, Debug)]
@@ -640,6 +642,108 @@ pub struct QueueRow {
     pub intent: String,
     pub phase: String,
     pub since: SystemTime,
+    pub extra: QueueRowExtra,
+}
+
+/// 队列一行里 Spec 041 加的格子，取值照后端 `GET /api/v1/queue` 的同名格子；后端没报的是空串 / `None` / 空表。
+/// 字段与协议的 `QueueRowExtra` 一一对上（不带代理的旧面板不依赖协议 crate，所以这里另写一份）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QueueRowExtra {
+    /// 后端的任务号（协议里是 `QueueRow::task_id`）；不知道是空串。
+    pub task_id: String,
+    pub db_type: String,
+    pub start_sesno: Option<i64>,
+    pub end_sesno: Option<i64>,
+    pub model_start_sesno: Option<i64>,
+    /// `node_generate` / `manual` / `rollback` / `rescan` / `trigger`。
+    pub source: String,
+    pub waiting_on: Vec<u32>,
+    pub origin_refno: String,
+    /// `node_generate` / `prerequisite`：队列暂停时照样出队。
+    pub pause_release: String,
+    pub prerequisites: Option<PrereqProgress>,
+    pub progress: Option<RowProgress>,
+}
+
+/// 在跑那一行的入库进度。总数还没出来时只有已完成的数。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RowProgress {
+    /// 后端的步骤名（`ingest_and_generate` …）。
+    pub stage: String,
+    pub started_at: Option<String>,
+    pub data_done: Option<u64>,
+    pub data_total: Option<u64>,
+    pub units_done: Option<u64>,
+    pub units_total: Option<u64>,
+    pub units_failed: Option<u64>,
+}
+
+/// 节点带出的库带上的系统库走到哪了。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrereqProgress {
+    pub total: u32,
+    pub done: u32,
+    pub failed: u32,
+    pub running_dbnum: Option<u32>,
+}
+
+impl QueueState {
+    /// 桌面版任务行上的状态字（挂起的在桌面版叫「积压」，与磁贴、任务单的口径一致）。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Running => "在跑",
+            Self::Queued => "排队",
+            Self::Held => "积压",
+        }
+    }
+}
+
+impl QueueRow {
+    /// 桌面版任务行在阶段名那一格写什么：有进度就是 [`RowProgress::brief`]，否则后端报的阶段名。
+    pub fn status_text(&self) -> String {
+        match self.extra.progress.as_ref().map(RowProgress::brief) {
+            Some(s) if !s.is_empty() => s,
+            _ => self.phase.clone(),
+        }
+    }
+}
+
+impl RowProgress {
+    /// 一句话的进度：「解析保存 75% · 模型 61% · 失败 2」。没有总数的只写已完成的数（「已存 12,000」），
+    /// 数据还是 0 而步骤在解析保存时写「解析中」；百分比向下取整、不超过 100%。什么数都没有是空串。
+    pub fn brief(&self) -> String {
+        use crate::ui::format::thousands;
+        let pct = |done: u64, total: u64| format!("{}%", done.min(total) * 100 / total);
+        let mut parts = Vec::new();
+        match (self.data_done, self.data_total) {
+            (Some(0) | None, _) if self.stage == "ingest_and_generate" => parts.push("解析中".to_string()),
+            (Some(d), Some(t)) if t > 0 => parts.push(format!("解析保存 {}", pct(d, t))),
+            (Some(d), _) => parts.push(format!("已存 {}", thousands(d))),
+            _ => {}
+        }
+        match (self.units_done, self.units_total) {
+            (Some(d), Some(t)) if t > 0 => parts.push(format!("模型 {}", pct(d, t))),
+            (Some(d), _) => parts.push(format!("模型 {}", thousands(d))),
+            _ => {}
+        }
+        if let Some(n) = self.units_failed.filter(|n| *n > 0) {
+            parts.push(format!("失败 {n}"));
+        }
+        parts.join(" · ")
+    }
+}
+
+/// 近 24 小时做完的一个数据任务。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DoneRow {
+    pub dbnum: u32,
+    pub ok: bool,
+    pub intent: String,
+    pub start_sesno: Option<i64>,
+    pub end_sesno: Option<i64>,
+    pub at: Option<SystemTime>,
+    pub ms: Option<u64>,
+    pub note: String,
 }
 
 #[derive(Clone, Debug)]
@@ -659,6 +763,10 @@ pub struct BackendJobs {
     pub failures_24h: Vec<FailureRow>,
     #[cfg_attr(not(feature = "remote"), allow(dead_code))]
     pub upgrade: Option<(u32, u32)>,
+    /// 近 24 小时做完的数据任务与件数（Spec 041）。没读到任务列表时是空 / `None`。
+    pub recent: Vec<DoneRow>,
+    /// （没失败的, 失败的）
+    pub done_24h: Option<(u32, u32)>,
 }
 
 impl BackendJobs {
@@ -992,5 +1100,41 @@ mod room_tests {
         assert_eq!(rebuild_rooms_notice(1, refused), (false, title.clone(), refused.to_string()));
         // 什么话都没有时才报退出码
         assert_eq!(rebuild_rooms_notice(1, ""), (false, title, "退出码 1".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    fn row(progress: Option<RowProgress>) -> QueueRow {
+        let extra = QueueRowExtra { progress, ..Default::default() };
+        QueueRow { dbnum: 7997, state: QueueState::Running, intent: "初始化".into(), phase: "design".into(), since: SystemTime::now(), extra }
+    }
+
+    /// 桌面版任务行的进度文字：两组数、只有一组、没有总数、解析中、没有格子；百分比不超过 100%。
+    #[test]
+    fn progress_brief_covers_the_shapes() {
+        let both = RowProgress {
+            stage: "ingest_and_generate".into(),
+            data_done: Some(127_564),
+            data_total: Some(170_086),
+            units_done: Some(4_131),
+            units_total: Some(6_772),
+            units_failed: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(row(Some(both.clone())).status_text(), "解析保存 74% · 模型 61% · 失败 2", "74.9997% 向下取整");
+        let units_only = RowProgress { stage: "model_generate".into(), units_done: Some(37), units_total: Some(412), ..Default::default() };
+        assert_eq!(units_only.brief(), "模型 8%");
+        let no_totals = RowProgress { stage: "drain_lanes".into(), data_done: Some(12_000), units_done: Some(40), ..Default::default() };
+        assert_eq!(no_totals.brief(), "已存 12,000 · 模型 40");
+        let parsing = RowProgress { data_done: Some(0), data_total: Some(170_086), units_done: Some(900), units_total: Some(6_772), ..both.clone() };
+        assert_eq!(parsing.brief(), "解析中 · 模型 13% · 失败 2");
+        let over = RowProgress { data_done: Some(171_000), units_done: Some(7_000), units_failed: None, ..both };
+        assert_eq!(over.brief(), "解析保存 100% · 模型 100%");
+        assert_eq!(row(None).status_text(), "design", "没有进度格子：照旧写阶段名");
+        assert_eq!(row(Some(RowProgress::default())).status_text(), "design");
+        assert_eq!([QueueState::Running, QueueState::Queued, QueueState::Held].map(QueueState::label), ["在跑", "排队", "积压"]);
     }
 }
