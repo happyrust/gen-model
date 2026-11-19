@@ -599,6 +599,24 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
         return st.rsCommit;
       }).join(','),
       ',,,');
+    // 前两条的字节照抄 AMS 那两份 0.1.49 后端（e61bc35e、6dda1df9）
+    eq('extractExeMetaFromChunk 后端构建号不挑形状：build.rs 缺省、旧发版脚本的 +release.、旧补丁脚本的 +patch.、隔 NUL 的',
+      [
+        'dbnum_consistencymodel_scope_regen0.1.49+g8df956e00cee.1795086598.dirtye3d_model_build_id0.1.0@gee984ad3ccf2',
+        'dbnum_consistencymodel_scope_regen0.1.49+release.20261119105018.g8df956e00cee.dirtye3d_model_build_id0.1.0@gee984ad3ccf2',
+        'model_scope_regen0.1.48+patch.20261118093000e3d_model_build_id',
+        '(built 2026-11-13 12:00:00 +08:00)\x000.1.45+g2222222.200\x00e3d_model_build_id',
+        'model_scope_regen0.1.49e3d_model_build_id'
+      ].map(s => {
+        const st = { beVer: '', beBuildId: '', beBuiltAt: '' };
+        ctx.extractExeMetaFromChunk('backend', latin1(s), st);
+        return st.beVer + ' ' + st.beBuildId;
+      }).join(' | '),
+      '0.1.49 0.1.49+g8df956e00cee.1795086598.dirty | 0.1.49 0.1.49+release.20261119105018.g8df956e00cee.dirty | 0.1.48 0.1.48+patch.20261118093000 | 0.1.45 0.1.45+g2222222.200 |  ');
+    eq('compactServiceBuildTag 旧发版脚本的 +release. 也收成提交号，+patch. 没有提交号照原样',
+      ['0.1.49+release.20261119105018.g8df956e00cee.dirty', '0.1.49+release.20261119105018.g8df956e00cee', '0.1.48+patch.20261118093000']
+        .map(b => ctx.compactServiceBuildTag(b, b.split('+')[0])).join(' | '),
+      'g8df956e·dirty | g8df956e | patch.20261118093000');
     asyncCases.push(async () => {
       const CHUNK = 2 * 1024 * 1024;
       const bytes = new Uint8Array(CHUNK + 64);

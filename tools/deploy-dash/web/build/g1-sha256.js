@@ -176,7 +176,9 @@ function extractExeMetaFromChunk(svc, bytes, state) {
     if (m) state.dbVer = m[1];
   }
   if (svc === 'backend' && (!state.beVer || !state.beBuildId || !state.beBuiltAt)) {
-    const bm = dec.match(/(\d+\.\d+\.\d+)(\+g[0-9a-f]+(?:\.[0-9]+)*(?:\.dirty)?)\x00?e3d_model_build_id/);
+    // 构建号紧挨在 e3d_model_build_id 前面。build.rs 缺省是 `+g<提交>.<Unix 秒>[.dirty]`；0.1.49 以前发版脚本打的
+    // `+release.<UTC 时间>.g<提交>[.dirty]`、补丁脚本打的 `+patch.<UTC 时间>` 也还有程序在用，所以不挑形状。
+    const bm = dec.match(/(\d+\.\d+\.\d+)(\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)\x00?e3d_model_build_id/);
     if (bm) {
       if (!state.beVer) state.beVer = bm[1];
       if (!state.beBuildId) state.beBuildId = bm[1] + bm[2];
