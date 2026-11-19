@@ -1330,6 +1330,19 @@ fn probe_binary_file(svc: &str, root: &Path, path: &Path, len: u64, mtime_secs: 
 }
 
 const RS_SERVER_VERSION_MARKER: &[u8] = b"rs-server-version=";
+const RS_SERVER_COMMIT_MARKER: &[u8] = b"rs-server-commit=";
+
+/// `rs-server-commit=` 之后、以 NUL 收尾的提交号：7–40 位小写十六进制，可带 `-dirty`。
+fn terminated_rs_server_commit(rest: &[u8]) -> Option<String> {
+    let len = rest.iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'-').count();
+    if rest.get(len) != Some(&0) {
+        return None;
+    }
+    let s = std::str::from_utf8(&rest[..len]).ok()?;
+    let hex = s.strip_suffix("-dirty").unwrap_or(s);
+    let ok = (7..=40).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    ok.then(|| s.to_string())
+}
 
 fn scan_binary_window(svc: &str, win: &[u8], info: &mut ArtifactVersionInfo) {
     match svc {
@@ -1414,6 +1427,14 @@ fn scan_binary_window(svc: &str, win: &[u8], info: &mut ArtifactVersionInfo) {
                 if (5..=64).contains(&len) && rest[0].is_ascii_digit() && rest.get(len) == Some(&0) {
                     info.version = String::from_utf8_lossy(&rest[..len]).into_owned();
                 }
+            }
+            // 打包时给了提交号的，还留 `rs-server-commit=<提交号>\0`。
+            if info.commit.is_empty()
+                && let Some(pos) = find_bytes(win, RS_SERVER_COMMIT_MARKER)
+                && let Some(commit) = terminated_rs_server_commit(&win[pos + RS_SERVER_COMMIT_MARKER.len()..])
+            {
+                info.build_id = format!("rs-server {commit}");
+                info.commit = commit;
             }
             // 更早的版本只有提交号。x86_64 指令常把短 commit 拆进两条 64 位立即数：
             // `48 B9 <8B> 48 89 48 05 48 B9 <8B> 48 89 08`
@@ -2243,6 +2264,47 @@ function Stop-Stack($m, $c) { throw $m }
         fs::write(&exe, &bin).unwrap();
         let info = mgr.probe_path("rs_server", &exe, false);
         assert_eq!(info.version, "0.2.0-rc.1", "标记跨在两个 64 KB 块之间也要认出");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scans_rs_server_commit_marker_only_when_terminated() {
+        let mut fake = vec![0u8; 16];
+        fake.extend_from_slice(b"rs-server-version=0.2.1\0rs-server-commit=40555b1c2d3e\0");
+        fake.extend_from_slice(&[0u8; 16]);
+        let mut info = ArtifactVersionInfo::default();
+        scan_binary_window("rs_server", &fake, &mut info);
+        assert_eq!(info.version, "0.2.1");
+        assert_eq!(info.commit, "40555b1c2d3e");
+        assert_eq!(info.build_id, "rs-server 40555b1c2d3e");
+
+        let mut dirty = ArtifactVersionInfo::default();
+        scan_binary_window("rs_server", b"\0rs-server-commit=cf373fc-dirty\0", &mut dirty);
+        assert_eq!(dirty.commit, "cf373fc-dirty");
+
+        let rejected: [&[u8]; 4] = [
+            b"\0rs-server-commit=\0",
+            b"\0rs-server-commit=cf373",
+            b"\0rs-server-commit=CF373FC\0",
+            b"\0rs-server-commit=cf373fc-wip\0",
+        ];
+        for win in rejected {
+            let mut info = ArtifactVersionInfo::default();
+            scan_binary_window("rs_server", win, &mut info);
+            assert_eq!(info.commit, "", "{}", String::from_utf8_lossy(win));
+            assert_eq!(info.build_id, "", "{}", String::from_utf8_lossy(win));
+        }
+
+        let root = fresh_dir("svc-rs-commit-marker");
+        let mgr = SvcUpgradeManager::new(root.clone());
+        let mut bin = vec![0u8; 64 * 1024 - 8];
+        bin.extend_from_slice(b"rs-server-commit=40555b1\0");
+        bin.extend_from_slice(&[0u8; 100]);
+        let exe = root.join("rs-server.exe");
+        fs::write(&exe, &bin).unwrap();
+        let info = mgr.probe_path("rs_server", &exe, false);
+        assert_eq!(info.commit, "40555b1", "标记跨在两个 64 KB 块之间也要认出");
+        assert_eq!(info.build_id, "rs-server 40555b1");
         let _ = fs::remove_dir_all(&root);
     }
 

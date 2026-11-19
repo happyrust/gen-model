@@ -553,6 +553,60 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
       eq('analyzeLocalSingleFile 标记跨 2 MB 分块也认出来', got.version + ' | ' + got.build_id, '0.2.0 | null');
     });
 
+    const commitState = { rsMarkerVer: '', rsCommit: '', rsVer: '' };
+    ctx.extractExeMetaFromChunk('rs_server', latin1('\0rs-server-version=0.2.1\0rs-server-commit=40555b1\0'), commitState);
+    eq('extractExeMetaFromChunk 认出 rs-server-commit=40555b1', commitState.rsMarkerVer + ' | ' + commitState.rsCommit, '0.2.1 | 40555b1');
+    eq('extractExeMetaFromChunk 不认空的、截断的、大写的、带别的后缀的提交号',
+      ['\0rs-server-commit=\0', '\0rs-server-commit=cf373', '\0rs-server-commit=CF373FC\0', '\0rs-server-commit=cf373fc-wip\0'].map(s => {
+        const st = { rsMarkerVer: '', rsCommit: '', rsVer: '' };
+        ctx.extractExeMetaFromChunk('rs_server', latin1(s), st);
+        return st.rsCommit;
+      }).join(','),
+      ',,,');
+    asyncCases.push(async () => {
+      const CHUNK = 2 * 1024 * 1024;
+      const bytes = new Uint8Array(CHUNK + 64);
+      bytes.set(latin1('rs-server-version=0.2.1\0rs-server-commit=40555b1-dirty\0'), CHUNK - 30);
+      const blob = new Blob([bytes]);
+      const file = { name: 'rs-server.exe', size: blob.size, lastModified: Date.UTC(2026, 10, 19, 7, 5, 9), slice: (a, b) => blob.slice(a, b) };
+      const got = await ctx.analyzeLocalSingleFile('rs_server', file, null);
+      eq('analyzeLocalSingleFile 提交号标记跨分块也认出，构建一栏给 rs-server <提交号>', got.version + ' | ' + got.build_id, '0.2.1 | rs-server 40555b1-dirty');
+      eq('analyzeLocalSingleFile 本地文件时间留带时区的 ISO，显示时再换成本地时间', got.modified_at, '2026-11-19T07:05:09.000Z');
+    });
+
+    // 升级弹窗：「构建 / Commit」没有构建号时给提交号，两栏时间都换成本地时间；
+    // 线上版本一格跟着状态轮询重画（回滚刚做完那一拍服务还没起来）。
+    {
+      const up = vm.createContext({ fmtDateTime: s => '本地(' + s + ')' });
+      const upOpen = read('g-upgrade-open.js');
+      for (const fn of ['artifactBuildText', 'artifactTimeText', 'runStateSig', 'syncUpgradeModalRunState']) vm.runInContext(grab(upOpen, fn), up);
+      eq('artifactBuildText 构建号优先，没有给提交号，都没有给 --',
+        [{ build_id: 'rs-server 40555b1', commit: '40555b1' }, { build_id: null, commit: '40555b1' }, { build_id: '' }, null].map(a => up.artifactBuildText(a)).join(' | '),
+        'rs-server 40555b1 | 40555b1 | -- | --');
+      eq('artifactTimeText 编译时间优先，都过 fmtDateTime',
+        [{ built_at: '2026-11-19T07:00:00Z', modified_at: 'x' }, { modified_at: '2026-11-19T07:05:09.000Z' }, {}, null].map(a => up.artifactTimeText(a)).join(' | '),
+        '本地(2026-11-19T07:00:00Z) | 本地(2026-11-19T07:05:09.000Z) | -- | --');
+
+      let hidden = false;
+      Object.assign(up, { upgradeRunSig: '', upgradeModalSvc: 'rs_server', redraws: 0, byId: () => ({ classList: { contains: c => c === 'hidden' && hidden } }) });
+      vm.runInContext('function renderUpgradeModal() { redraws++; upgradeRunSig = runStateSig(lastStatus.services.find(x => x.name === upgradeModalSvc)); }', up);
+      const poll = (state, pid, version) => {
+        up.lastStatus = { services: [{ name: 'rs_server', state, pid, version }] };
+        up.syncUpgradeModalRunState();
+        return up.redraws;
+      };
+      up.lastStatus = { services: [{ name: 'rs_server', state: 'stopped', pid: 0, version: '' }] };
+      up.renderUpgradeModal();
+      const seen = [
+        poll('stopped', 0, ''),
+        poll('ok', 4242, 'rs-server 0.2'),
+        poll('ok', 4242, 'rs-server 0.2'),
+        (hidden = true, poll('stopped', 0, '')),
+        (hidden = false, up.upgradeModalSvc = 'release', poll('ok', 1, 'x'))
+      ];
+      eq('syncUpgradeModalRunState 服务起来了重画一次；状态没变、弹窗关着、整包页签都不重画', seen.join(','), '1,2,2,2,2');
+    }
+
     const feVm = ctx.normalizeServiceVersionCell(
       { name: 'frontend', title: '前端', pid: 32604, state: 'ok', version: 'plant3d-web 0.2.11（nginx）' },
       { installed: { exists: true, version: '0.2.11', build_id: '0.2.11 (be2b5b92)', short_sha: '6e9c6994', bytes: 40 * 1048576 } }

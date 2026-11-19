@@ -25,6 +25,27 @@ function setCmpFieldTone(id, tone) {
   el.className = 'v' + (tone ? ' ' + tone : '');
 }
 
+function artifactBuildText(a) {
+  return (a && (a.build_id || a.commit)) || '--';
+}
+
+function artifactTimeText(a) {
+  const when = a ? (a.built_at || a.modified_at) : '';
+  return when ? fmtDateTime(when) : '--';
+}
+
+// 线上版本一格的运行状态取自状态轮询。回滚 / 升级刚做完那一拍拿到的状态里服务可能还没起来，
+// 弹窗只在打开、换服务、版本刷新时重画的话，就会一直停在「已停止」。
+let upgradeRunSig = '';
+function runStateSig(s) {
+  return s ? `${s.state}|${s.pid || ''}|${s.version || ''}` : '';
+}
+function syncUpgradeModalRunState() {
+  if (upgradeModalSvc === 'release' || byId('svc-upgrade-modal').classList.contains('hidden')) return;
+  const cur = lastStatus && Array.isArray(lastStatus.services) ? lastStatus.services.find(x => x.name === upgradeModalSvc) : null;
+  if (runStateSig(cur) !== upgradeRunSig) renderUpgradeModal();
+}
+
 function fmtBytesWithDelta(bytes, baseBytes) {
   const main = fmtBytesMB(bytes);
   if (typeof bytes !== 'number' || typeof baseBytes !== 'number' || !baseBytes) return main;
@@ -205,12 +226,13 @@ function renderUpgradeModal() {
   byId('up-cur-ver').textContent = (curVm.main && curVm.main !== '—')
     ? (runVer && runVer !== curVm.main && runVer !== diskVer ? `${curVm.main}（${runVer}）` : curVm.main)
     : (diskVer || runVer || '--');
-  byId('up-cur-build').textContent = (inst && inst.build_id) || '--';
+  byId('up-cur-build').textContent = artifactBuildText(inst);
   byId('up-cur-path').textContent = (inst && inst.path) || '--';
   byId('up-cur-bytes').textContent = inst ? fmtBytesMB(inst.bytes) : '--';
-  byId('up-cur-time').textContent = (inst && (inst.built_at || inst.modified_at)) || '--';
+  byId('up-cur-time').textContent = artifactTimeText(inst);
   byId('up-cur-sha').textContent = (inst && inst.sha256) || '--';
   byId('up-cur-tag').textContent = curRunSvc ? (curRunSvc.state === 'ok' ? '运行中 PID ' + (curRunSvc.pid || '--') : stateWord(curRunSvc.state)) : '已安装';
+  upgradeRunSig = runStateSig(curRunSvc);
 
   const localCmp = localComparisons[svc];
   const pathCmp = svcCompareMap[svc];
@@ -262,20 +284,20 @@ function renderUpgradeModal() {
     ? ((showVm && showVm.main && showVm.main !== '—') ? showVm.main : (cand.version || '--'))
     : (showVm ? (showVm.main !== '—' && peerRawVer && peerRawVer !== showVm.main && peerRawVer !== (peerInst && peerInst.version) ? `${showVm.main}（${peerRawVer}）` : showVm.main) : '--');
   byId('up-new-ver').textContent = candDispVer;
-  byId('up-new-build').textContent = (showArt && showArt.build_id) || '--';
+  byId('up-new-build').textContent = artifactBuildText(showArt);
   byId('up-new-path').textContent = showArt ? ((peerInst && !cand ? `${peerCompare.host}: ` : '') + (showArt.path || '--')) : '--';
   byId('up-new-bytes').textContent = showArt && showArt.exists !== false
     ? fmtBytesWithDelta(showArt.bytes, inst && inst.exists !== false ? inst.bytes : null)
     : (peerInst && peerInst.exists === false ? '未安装' : '--');
-  byId('up-new-time').textContent = (showArt && (showArt.built_at || showArt.modified_at)) || '--';
+  byId('up-new-time').textContent = artifactTimeText(showArt);
   const sameSha = !!(showArt && inst && showArt.sha256 && inst.sha256 && showArt.sha256.toLowerCase() === inst.sha256.toLowerCase());
   byId('up-new-sha').textContent = showArt && showArt.sha256 ? (showArt.sha256 + (sameSha ? '（✓ 与当前一致）' : '')) : '--';
 
   if (showArt && inst && inst.exists !== false && showArt.exists !== false) {
     const verSame = showVm && curVm && showVm.main === curVm.main;
     setCmpFieldTone('up-new-ver', verSame ? (sameSha ? 'is-same' : '') : 'is-diff');
-    const bSame = (showArt.build_id || '') === (inst.build_id || '');
-    if (showArt.build_id || inst.build_id) setCmpFieldTone('up-new-build', bSame ? '' : 'is-diff');
+    const newBuild = artifactBuildText(showArt), curBuild = artifactBuildText(inst);
+    if (newBuild !== '--' || curBuild !== '--') setCmpFieldTone('up-new-build', newBuild === curBuild ? '' : 'is-diff');
     if (typeof showArt.bytes === 'number' && typeof inst.bytes === 'number' && showArt.bytes !== inst.bytes) {
       setCmpFieldTone('up-new-bytes', 'is-diff');
     }

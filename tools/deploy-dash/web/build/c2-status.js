@@ -1163,7 +1163,7 @@ function normalizeServiceVersionCell(s, vEntry) {
     if (inst.bytes) meta.push((inst.bytes / 1048576).toFixed(1) + ' MB');
     if (meta.length) tipLines.push('文件校验：' + meta.join(' · '));
     const when = inst.built_at || inst.modified_at || '';
-    if (when) tipLines.push('更新时间：' + when);
+    if (when) tipLines.push('更新时间：' + fmtDateTime(when));
   } else if (inst && inst.exists === false) {
     tipLines.push('磁盘状态：目标程序尚未部署');
   }
@@ -1566,6 +1566,7 @@ function ingestStatus(st, base, swEp) {
   if (!jobWatchReady) { jobWatchReady = true; lastJobId = id; seedDoctor(); }
   else if (id && id !== lastJobId) { lastJobId = id; onJobFinished(lj); }
   renderAll();
+  if (typeof syncUpgradeModalRunState === 'function') syncUpgradeModalRunState();
 }
 
 async function seedDoctor() {
