@@ -1272,6 +1272,11 @@ async fn auth_before_body_probe_roots_and_svc_upgrade_job_mutex() {
     let enc_allowed = deploy_agent::http::percent_encode(&allowed_dir.display().to_string());
     assert_eq!(call(addr, "GET", &format!("/v1/fs/probe?path={enc_allowed}"), None, None, None).await.status, 401);
     assert_eq!(get(addr, &format!("/v1/fs/probe?path={enc_allowed}")).await.status, 200);
+    // 多写斜杠的写法路由照样认（空段不算），所以也得照样要令牌
+    for p in ["//v1/fs/probe", "/v1//fs/probe", "/v1/fs//probe", "/v1/fs/probe/"] {
+        assert_eq!(call(addr, "GET", &format!("{p}?path={enc_allowed}"), None, None, None).await.status, 401, "{p}");
+        assert_eq!(get(addr, &format!("{p}?path={enc_allowed}")).await.status, 200, "{p}：带了令牌照常能用");
+    }
     let outside = std::env::temp_dir().display().to_string();
     let enc_outside = deploy_agent::http::percent_encode(&outside);
     assert_eq!(get(addr, &format!("/v1/fs/probe?path={enc_outside}")).await.status, 403);
@@ -1331,6 +1336,9 @@ async fn e3d_projects_and_mdbs_need_the_token_and_stay_inside_browse_roots() {
 
     let list = format!("/v1/e3d/projects?root={enc}");
     assert_eq!(call(addr, "GET", &list, None, None, None).await.status, 401);
+    for p in ["//v1/e3d/projects", "/v1//e3d/projects", "/v1/e3d//projects"] {
+        assert_eq!(call(addr, "GET", &format!("{p}?root={enc}"), None, None, None).await.status, 401, "{p}：多写斜杠也要令牌");
+    }
     let r = get(addr, &list).await;
     assert_eq!(r.status, 200);
     let ps = r.json::<proto::E3dProjectList>();
