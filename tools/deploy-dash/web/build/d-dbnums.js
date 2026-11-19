@@ -62,9 +62,8 @@ function toggleAllDbnums(on) {
 function roomGateText() {
   const b = lastStatus && lastStatus.backend;
   const status = (b && b.room_status) || '';
-  const edge = !!(b && b.room_edge_recompute_in_flight);
   const allow = !!(byId('room-allow-degraded') && byId('room-allow-degraded').checked);
-  if (status === 'loading' || edge) return '房间参照模型正在初始化中，请等待完成后再生成模型';
+  if (roomBusy(b)) return '房间参照模型正在初始化中，请等待完成后再生成模型';
   if (status === 'blocked') return '房间参照模型初始化未通过，请先执行「重新初始化房间模型」';
   if (status === 'degraded' && !allow) return '房间参照模型存在缺口，请先重新初始化房间模型或勾选确认忽略缺口继续';
   return '';
@@ -73,15 +72,19 @@ function syncDbnumSel() {
   const n = selectedDbnums.size;
   const b = lastStatus && lastStatus.backend;
   const status = (b && b.room_status) || '';
-  const degraded = status === 'degraded';
-  const hard = status === 'loading' || status === 'blocked' || !!(b && b.room_edge_recompute_in_flight);
+  // 在忙（含一趟重新初始化还没收尾）时只说「正在初始化」：不标红、也不给「忽略缺口」的勾
+  const busy = roomBusy(b);
+  const degraded = status === 'degraded' && !busy;
+  const hard = busy || status === 'blocked';
   const gate = roomGateText();
   setHidden('dbnum-room-gate', !(hard || degraded));
   const gateEl = byId('dbnum-room-gate');
-  gateEl.classList.toggle('bad', status === 'blocked');
+  gateEl.classList.toggle('bad', status === 'blocked' && !busy);
   gateEl.classList.toggle('warn', degraded);
   setText('dbnum-room-gate-text', gate || (degraded ? '房间参照模型存在缺口。勾选确认后可以继续生成。' : ''));
   setHidden('room-allow-wrap', !degraded);
+  // 一趟重新初始化正在做：再点后端也不收，按钮先收起来（房间卡片上那个同样置灰）
+  setHidden('btn-dbnum-rebuild', !!(b && b.room_reinit && b.room_reinit.state === 'running'));
   const cntEl = byId('dbnum-sel-count');
   if (cntEl) {
     cntEl.textContent = n > 200 ? `已选 ${n} 个库（单次上限 200）` : (n ? `已选 ${n} 个库` : '');
@@ -94,6 +97,15 @@ function syncDbnumSel() {
   all.checked = rows.length > 0 && sel === rows.length;
   all.indeterminate = sel > 0 && sel < rows.length;
   all.disabled = rows.length === 0;
+}
+// 房间门禁跟着状态走：停在这一页等初始化做完时，提示要自己消失、「生成」按钮要自己恢复。
+// 每次拿到状态都会调，只有房间这几样变了才动页面。
+function syncRoomGate() {
+  const b = lastStatus && lastStatus.backend;
+  const key = [(b && b.room_status) || '', roomBusy(b), (b && b.room_reinit && b.room_reinit.state) || ''].join('|');
+  if (syncRoomGate.key === key) return;
+  syncRoomGate.key = key;
+  syncDbnumSel();
 }
 async function triggerDbnums() {
   const arr = [...selectedDbnums];

@@ -796,6 +796,11 @@ impl DashApp {
                 }
             }
             (JobKind::Doctor, _) | (JobKind::Init, 0) | (JobKind::Update, 0) => {}
+            (JobKind::RebuildRooms, c) => {
+                let (ok, title, body) = crate::model::rebuild_rooms_notice(c, message);
+                let note = if ok { Notification::success(body) } else { Notification::error(body) };
+                window.push_notification(note.title(title), cx);
+            }
             (_, 6) => {}
             (k, 0) if k.is_lifecycle() => {
                 window.push_notification(Notification::success(message.to_string()).title(k.label()), cx);
@@ -1056,14 +1061,15 @@ impl DashApp {
         }
     }
 
-    /// 删掉全部库的房间数据（含已经生成过模型的库）、预热网格、逐库重算房间关系。进行中不能生成模型。
+    /// 删掉全部房间数据和房间缓存（含已经生成过模型的库），再从设计文件全部重新生成。进行中不能生成模型。
+    /// 确认框的话和网页那边（web/build/c3-actions.js 的 `confirmRebuildRooms`）是同一段，改一边要改另一边。
     pub(crate) fn confirm_rebuild_rooms(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let this = this.clone();
             alert
                 .title("重新初始化房间模型？")
-                .description("会删掉全部库的房间数据（含已经生成过模型的库），再重新读取房间数据、预热网格、逐库重算房间关系。进行期间不能生成模型，做完才能继续。")
+                .description("会删掉全部房间数据和房间缓存（含已经生成过模型的库），再从设计文件全部重新生成：重新读取每个库的房间数据、重新生成面板、预热网格、逐库重算房间关系。不再读缓存，比以前慢；进行期间不能生成模型，做完才能继续。清理之后如果失败或被中断，房间数据是缺的，要再执行一次（后端重启时也会自动补齐）。")
                 .show_cancel(true)
                 .ok_text("重新初始化")
                 .ok_variant(ButtonVariant::Danger)
@@ -1656,9 +1662,9 @@ impl DashApp {
         }
         let room = self.st.snapshot.as_ref().and_then(|s| s.backend.as_ref());
         let status = room.map(|b| b.room_status.as_str()).unwrap_or("");
-        let edge = room.is_some_and(|b| b.room_edge_recompute_in_flight);
+        let busy = room.is_some_and(|b| b.room_busy());
         let allow = status == "degraded" && self.allow_degraded_rooms;
-        if crate::model::room_init_block(status, edge, allow).is_some() {
+        if crate::model::room_init_block(status, busy, allow).is_some() {
             return;
         }
         let dbs: Vec<u32> = self.picked.iter().copied().collect();

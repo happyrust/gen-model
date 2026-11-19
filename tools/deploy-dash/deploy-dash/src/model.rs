@@ -158,11 +158,96 @@ pub struct BackendHealth {
     pub room_owed_dbnums: u32,
     pub room_problems: Vec<String>,
     pub room_error: String,
+    /// 当前阶段的进度：已完成 / 总数；这一阶段不报数时两格都是 0。单位随阶段（见 [`room_progress_text`]）。
+    pub room_progress_done: u32,
+    pub room_progress_total: u32,
+    /// 房间认定的三个数与现行规则；老后端不报。
+    pub room_funnel: Option<RoomFunnel>,
+    pub room_rule: Option<RoomRule>,
+    /// 最近一次「重新初始化房间模型」的回执摘要；没做过、或老后端不报。
+    pub room_reinit: Option<RoomReinit>,
 }
 
 impl BackendHealth {
     pub fn room_known(&self) -> bool {
         !self.room_status.is_empty()
+    }
+
+    /// 房间这边此刻在忙：模型在装载、逐库重算在飞，或一趟重新初始化（含后端重启后的补齐）还没收尾。
+    /// 忙的时候不管 `room_status` 写的是什么，都按「初始化中」显示、挡住生成模型。
+    pub fn room_busy(&self) -> bool {
+        self.room_status == "loading" || self.room_edge_recompute_in_flight || self.room_reinit.as_ref().is_some_and(RoomReinit::in_progress)
+    }
+}
+
+/// 房间认定的三个数（健康接口 `room_build.resident.funnel`）：候选节点 → 名称含关键字 → 房间号合规（即在册房间）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RoomFunnel {
+    pub candidates: u64,
+    pub keyword_hits: u64,
+    pub compliant: u64,
+}
+
+/// 现行的房间认定规则（健康接口 `room_build.resident.rule`）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoomRule {
+    /// 房间节点的类型，如 `FRMW`。
+    pub room_noun: String,
+    /// 面板取房间节点下第几层。
+    pub panel_depth: u32,
+    /// 名称里要带的关键字（带任何一个就算），如 `-RM`。
+    pub key_words: Vec<String>,
+    /// 房间号命名规则的说明。
+    pub name_rule_text: String,
+}
+
+/// 最近一次「重新初始化房间模型」的回执摘要（健康接口 `room_build.reinit`）。三段摘要在解析时就写成了文字
+/// （`json::RoomSnap`），桌面版、网页、任务日志看到的是同一句。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoomReinit {
+    /// `running` / `succeeded` / `failed` / `interrupted` / `completed_at_startup`。
+    pub state: String,
+    /// 正在做或停在的阶段：`clear` → `source-snapshot` → `panel-generate` → `mesh-warm` → `edge-recompute`，做完是 `done`。
+    pub stage: String,
+    pub started_at: String,
+    pub finished_at: String,
+    /// 这一趟自己的用时；还在做的、被中断的、重启后补齐的没有。
+    pub duration_ms: Option<u64>,
+    pub error: String,
+    /// 库里的房间数据清过（这一趟清的，或这一趟接手时就已经是清过没补齐的）。
+    pub cleared: bool,
+    /// 三段摘要：清理 / 重新生成 / 重算。那一段还没做到是空串。
+    pub clear: String,
+    pub generate: String,
+    pub recompute: String,
+    pub rooms: Option<u32>,
+    pub panels: Option<u32>,
+    /// 重算清单上的库数；还没定清单是 `None`。
+    pub libraries: Option<u32>,
+    /// 没算成的库数。
+    pub libraries_failed: u32,
+    /// 后端重启后接着做完（启动补齐）的做法：`recompute` / `recompute-fallback` / `finish-only`；没有补齐过是空串。
+    pub startup_action: String,
+    pub startup_duration_ms: Option<u64>,
+    pub startup_error: String,
+}
+
+impl RoomReinit {
+    /// 后端重启后的补齐正在做：回执还是那一次的结局，补齐那一节开了张、还没有结果。
+    pub fn completing(&self) -> bool {
+        matches!(self.state.as_str(), "interrupted" | "failed")
+            && !self.startup_action.is_empty()
+            && self.startup_error.is_empty()
+            && self.startup_duration_ms.is_none()
+    }
+
+    /// 这一趟（或它的补齐）此刻在做。
+    pub fn in_progress(&self) -> bool {
+        self.state == "running" || self.completing()
+    }
+
+    pub fn succeeded(&self) -> bool {
+        matches!(self.state.as_str(), "succeeded" | "completed_at_startup")
     }
 }
 
@@ -183,7 +268,9 @@ pub fn room_phase_label(phase: &str) -> String {
     match phase {
         "startup-pending" => "等待启动".into(),
         "spatial-tree" => "空间树".into(),
+        "clear" => "清理旧数据".into(),
         "source-snapshot" => "读取房间数据".into(),
+        "panel-generate" => "重新生成面板".into(),
         "mesh-warm" => "预热网格".into(),
         "edge-recompute" => "重算房间关系".into(),
         "" => String::new(),
@@ -209,6 +296,254 @@ pub fn room_headline(status: &str, phase: &str, rooms: u32) -> String {
 
 pub fn room_counts(rooms: u32, ready: u32, total: u32) -> String {
     format!("{rooms} 间房 · {ready}/{total} 块面板")
+}
+
+pub fn room_status_word(status: &str) -> &'static str {
+    match status {
+        "ready" => "已就绪",
+        "loading" => "初始化中",
+        "degraded" => "有缺口",
+        "blocked" => "未通过",
+        "unsupported" => "不支持",
+        "disabled" => "已关闭",
+        _ => "未知",
+    }
+}
+
+/// 阶段后面跟的进度：`24 / 29 个库`。这一阶段不报数（或还没有总数）是空串。
+pub fn room_progress_text(phase: &str, done: u32, total: u32) -> String {
+    if total == 0 {
+        return String::new();
+    }
+    let unit = match phase {
+        "source-snapshot" | "edge-recompute" => "个库",
+        "panel-generate" => "块",
+        "mesh-warm" => "个网格",
+        _ => return String::new(),
+    };
+    format!("{done} / {total} {unit}")
+}
+
+/// 回执里的时刻（`2026-11-18T15:01:21.489+08:00`）写成 `11-18 15:01`：按后端所在机器的钟，不换时区。认不出来就原样。
+pub fn room_clock(at: &str) -> String {
+    let b = at.as_bytes();
+    if b.len() >= 16 && b[..16].is_ascii() && b[4] == b'-' && b[7] == b'-' && b[10] == b'T' && b[13] == b':' {
+        format!("{} {}", &at[5..10], &at[11..16])
+    } else {
+        at.to_string()
+    }
+}
+
+/// 回执里的用时：`用时 2 分 41 秒`；不到一秒写 `用时不到 1 秒`。
+pub fn room_took(prefix: &str, ms: u64) -> String {
+    if ms < 1000 { format!("{prefix}不到 1 秒") } else { format!("{prefix} {}", crate::ui::format::duration(Duration::from_millis(ms))) }
+}
+
+/// 任务结果和卡片里的一句：`215 间房、230 块面板、重算 29 个库、用时 2 分 41 秒`。读不到的那一项不写。
+pub fn room_reinit_result(r: &RoomReinit) -> String {
+    use crate::ui::format::thousands;
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(n) = r.rooms {
+        parts.push(format!("{} 间房", thousands(n as u64)));
+    }
+    if let Some(n) = r.panels {
+        parts.push(format!("{} 块面板", thousands(n as u64)));
+    }
+    if r.startup_action == "finish-only" {
+        parts.push("逐库重算在中断前已做完".into());
+    } else if let Some(n) = r.libraries {
+        parts.push(format!("重算 {n} 个库"));
+    }
+    match (r.state.as_str(), r.duration_ms, r.startup_duration_ms) {
+        ("completed_at_startup", _, Some(ms)) => parts.push(room_took("重启后补齐用时", ms)),
+        (_, Some(ms), _) => parts.push(room_took("用时", ms)),
+        _ => {}
+    }
+    parts.join("、")
+}
+
+/// 回执的标题行。
+pub fn room_reinit_headline(r: &RoomReinit) -> String {
+    let with_result = |head: String| {
+        let result = room_reinit_result(r);
+        if result.is_empty() { head } else { format!("{head}，{result}") }
+    };
+    match r.state.as_str() {
+        "running" => format!("重新初始化进行中（{} 开始）", room_clock(&r.started_at)),
+        "succeeded" => with_result(format!("上次重新初始化：{} 完成", room_clock(&r.finished_at))),
+        "completed_at_startup" => with_result(format!("上次重新初始化：中途被中断，后端重启后已补齐（{} 完成）", room_clock(&r.finished_at))),
+        "failed" | "interrupted" => {
+            let what = if r.state == "failed" { "失败" } else { "被中断" };
+            let started = room_clock(&r.started_at);
+            if r.completing() {
+                return format!("上次重新初始化{what}（{started} 开始），后端重启后正在补齐");
+            }
+            // 被中断的那一趟停在哪一步说不准：回执是重启后从库里读回的，库里只记到清理那一笔
+            let stage = room_phase_label(&r.stage);
+            if r.state != "failed" || stage.is_empty() || r.stage == "done" {
+                format!("上次重新初始化{what}（{started} 开始）")
+            } else {
+                format!("上次重新初始化{what}（{started} 开始，停在「{stage}」）")
+            }
+        }
+        other => format!("上次重新初始化：{other}"),
+    }
+}
+
+/// 回执没做完时该怎么办；做完了、还在做、正在补齐都没有要说的（空串）。
+pub fn room_reinit_hint(r: &RoomReinit) -> String {
+    if !matches!(r.state.as_str(), "failed" | "interrupted") || r.completing() {
+        return String::new();
+    }
+    if !r.startup_error.is_empty() {
+        return format!("后端重启后的补齐没做成：{}。房间数据还没补齐，请再执行一次「重新初始化房间模型」。", r.startup_error);
+    }
+    if !r.cleared {
+        return "这一次在清掉旧数据之前就停了，原有的房间数据没有动。".into();
+    }
+    if r.state == "failed" {
+        "房间数据已经清掉、没有补齐。处理好原因后再执行一次「重新初始化房间模型」；后端重启时也会自动补齐。".into()
+    } else {
+        "房间数据已经清掉、没有补齐。后端启动时会自动补齐；没有补上就再执行一次「重新初始化房间模型」。".into()
+    }
+}
+
+/// 0 间房时的第一行：三个数。
+pub fn room_funnel_text(f: &RoomFunnel, rule: Option<&RoomRule>) -> String {
+    use crate::ui::format::thousands;
+    let head = match rule.map(|r| r.room_noun.as_str()).filter(|s| !s.is_empty()) {
+        Some(noun) => format!("候选 {noun} 节点"),
+        None => "候选节点".to_string(),
+    };
+    format!("{head} {} 个 → 名称含关键字 {} 个 → 房间号合规 {} 个", thousands(f.candidates), thousands(f.keyword_hits), thousands(f.compliant))
+}
+
+/// 0 间房时的第二行：现行规则（节点类型、关键字、命名规则、层级）。
+pub fn room_rule_text(r: &RoomRule) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !r.room_noun.is_empty() {
+        parts.push(format!("节点类型 {}", r.room_noun));
+    }
+    if !r.key_words.is_empty() {
+        parts.push(format!("名称含 {}", r.key_words.join(" 或 ")));
+    }
+    if !r.name_rule_text.is_empty() {
+        parts.push(r.name_rule_text.clone());
+    }
+    if r.panel_depth > 0 {
+        parts.push(format!("面板取房间节点下第 {} 层", r.panel_depth));
+    }
+    format!("现行规则：{}", parts.join("；"))
+}
+
+/// 房间卡片要显示的几行。网页那边的 `roomView`（web/build/c2-status.js）是同一套判断，改一边要改另一边。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoomView {
+    /// 色调：`ok` / `busy` / `bad` / `warn` / `off`。
+    pub tone: &'static str,
+    /// 状态词：已就绪 / 初始化中 / 无房间 / 有缺口 / 未通过……
+    pub badge: &'static str,
+    pub headline: String,
+    pub counts: String,
+    /// 进行中时的「当前阶段：…」；不在进行中是空串。
+    pub phase: String,
+    /// 未通过 / 有缺口 / 不支持时的原因。
+    pub error: String,
+    /// 0 间房时的说明：三个数一行、现行规则一行。
+    pub empty: Vec<String>,
+    /// 最近一次回执：标题一行，清理 / 重新生成 / 重算各一行，没做成的再加一行原因。
+    pub receipt: Vec<String>,
+    /// 回执没做完时该怎么办；没有要说的是空串。
+    pub hint: String,
+    /// 提示用红色（失败）还是黄色（被中断）。
+    pub hint_bad: bool,
+}
+
+pub fn room_view(b: &BackendHealth) -> RoomView {
+    let status = b.room_status.as_str();
+    let busy = b.room_busy();
+    // 0 间房要说原因（不能只写「就绪 0 间房」）；老后端不报三个数，说不了，照原样显示
+    let empty = !busy && b.room_rooms == 0 && matches!(status, "ready" | "degraded") && b.room_funnel.is_some();
+    let (tone, badge) = if busy {
+        ("busy", "初始化中")
+    } else if empty && status == "ready" {
+        ("off", "无房间")
+    } else {
+        let tone = match status {
+            "ready" => "ok",
+            "blocked" => "bad",
+            "degraded" | "unsupported" => "warn",
+            _ => "off",
+        };
+        (tone, room_status_word(status))
+    };
+    let phase_key = if b.room_edge_recompute_in_flight { "edge-recompute" } else { b.room_phase.as_str() };
+    let phase_word = room_phase_label(phase_key);
+    let progress = room_progress_text(phase_key, b.room_progress_done, b.room_progress_total);
+    let headline = if busy {
+        if phase_word.is_empty() {
+            "初始化中".to_string()
+        } else if progress.is_empty() {
+            format!("初始化中 · {phase_word}")
+        } else {
+            format!("初始化中 · {phase_word} {} / {}", b.room_progress_done, b.room_progress_total)
+        }
+    } else if empty {
+        "没有符合规则的房间".to_string()
+    } else {
+        room_headline(status, &b.room_phase, b.room_rooms)
+    };
+    let phase = if !busy || phase_word.is_empty() {
+        String::new()
+    } else if progress.is_empty() {
+        format!("当前阶段：{phase_word}")
+    } else {
+        format!("当前阶段：{phase_word}，{progress}")
+    };
+    let mut error = if matches!(status, "blocked" | "degraded" | "unsupported") {
+        if b.room_error.is_empty() { b.room_problems.first().cloned().unwrap_or_default() } else { b.room_error.clone() }
+    } else {
+        String::new()
+    };
+    let mut empty_lines = Vec::new();
+    if empty && let Some(f) = b.room_funnel.as_ref() {
+        empty_lines.push(room_funnel_text(f, b.room_rule.as_ref()));
+        if let Some(rule) = b.room_rule.as_ref() {
+            empty_lines.push(room_rule_text(rule));
+        }
+    }
+    let mut receipt = Vec::new();
+    let mut hint = String::new();
+    let mut hint_bad = false;
+    if let Some(r) = b.room_reinit.as_ref() {
+        receipt.push(room_reinit_headline(r));
+        for (label, text) in [("清理", &r.clear), ("重新生成", &r.generate), ("重算", &r.recompute)] {
+            if !text.is_empty() {
+                receipt.push(format!("{label}：{text}"));
+            }
+        }
+        if matches!(r.state.as_str(), "failed" | "interrupted") && !r.error.is_empty() {
+            // 未通过时的原因往往就是回执那一句的后半截：说的是一回事就只留回执那句
+            if !error.is_empty() && r.error.contains(error.as_str()) {
+                error.clear();
+            }
+            receipt.push(format!("原因：{}", r.error));
+        }
+        hint = room_reinit_hint(r);
+        hint_bad = r.state == "failed";
+    }
+    RoomView {
+        tone,
+        badge,
+        headline,
+        counts: room_counts(b.room_rooms, b.room_panels_ready, b.room_panels_total),
+        phase,
+        error,
+        empty: empty_lines,
+        receipt,
+        hint,
+        hint_bad,
+    }
 }
 
 /// 护栏线（待丙路在 `status -Json` 顶层给 `guard`）。0 = 没配。
@@ -425,6 +760,19 @@ impl JobKind {
     }
 }
 
+/// 「重新初始化房间模型」结束时弹的提示：`(做成了没有, 标题, 正文)`。
+/// 结果句自己就是完整的一句（「重新初始化完成：…」「重新初始化失败：…」「重新初始化被中断。…」），原样当正文；
+/// 这个任务不是一个进程，退出码只是成败的记号，有结果句时不写进提示。做成了（含 0 间房）按成功弹，和网页面板一致。
+pub fn rebuild_rooms_notice(code: i32, message: &str) -> (bool, String, String) {
+    let label = JobKind::RebuildRooms.label();
+    let message = message.trim();
+    if code == 0 {
+        (true, label, if message.is_empty() { "重新初始化完成".to_string() } else { message.to_string() })
+    } else {
+        (false, format!("{label}没完成"), if message.is_empty() { format!("退出码 {code}") } else { message.to_string() })
+    }
+}
+
 /// 只有模拟实现会发：一次性灌入过去 15 分钟的历史（真实现的历史从面板打开时开始攒）。
 #[derive(Clone, Debug)]
 pub struct HistorySeed {
@@ -442,5 +790,204 @@ impl HistorySeed {
     /// 清空历史（切到「未配置」「已停止」这类场景时用，免得上一个场景的刻度留在屏幕上）。
     pub fn empty() -> Self {
         Self { states: Default::default(), cpu: Default::default(), mem: Default::default(), disk: Vec::new(), commit: Vec::new(), queue: Vec::new() }
+    }
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::*;
+
+    fn ready(rooms: u32, panels: u32) -> BackendHealth {
+        BackendHealth { room_status: "ready".into(), room_rooms: rooms, room_panels_ready: panels, room_panels_total: panels, ..Default::default() }
+    }
+
+    fn receipt(state: &str) -> RoomReinit {
+        RoomReinit {
+            state: state.into(),
+            stage: "done".into(),
+            started_at: "2026-11-18T14:58:39.647022500+08:00".into(),
+            finished_at: "2026-11-18T15:01:21.489487900+08:00".into(),
+            duration_ms: Some(161_842),
+            cleared: true,
+            clear: "房间关系 63,632 行".into(),
+            generate: "215 间房、230 块面板".into(),
+            recompute: "29 个库：成功 29、失败 0".into(),
+            rooms: Some(215),
+            panels: Some(230),
+            libraries: Some(29),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn receipt_clock_and_duration_texts() {
+        assert_eq!(room_clock("2026-11-18T15:01:21.489487900+08:00"), "11-18 15:01");
+        assert_eq!(room_clock("不是时刻"), "不是时刻");
+        assert_eq!(room_clock(""), "");
+        assert_eq!(room_took("用时", 348), "用时不到 1 秒");
+        assert_eq!(room_took("用时", 161_842), "用时 2 分 41 秒");
+        assert_eq!(room_progress_text("edge-recompute", 24, 29), "24 / 29 个库");
+        assert_eq!(room_progress_text("panel-generate", 3, 230), "3 / 230 块");
+        assert_eq!(room_progress_text("clear", 1, 2), "", "清理阶段不报数");
+        assert_eq!(room_progress_text("edge-recompute", 0, 0), "", "还没有总数");
+        assert_eq!(room_phase_label("clear"), "清理旧数据");
+        assert_eq!(room_phase_label("panel-generate"), "重新生成面板");
+    }
+
+    #[test]
+    fn receipt_headline_and_hint_follow_the_outcome() {
+        let ok = receipt("succeeded");
+        assert_eq!(room_reinit_result(&ok), "215 间房、230 块面板、重算 29 个库、用时 2 分 41 秒");
+        assert_eq!(room_reinit_headline(&ok), "上次重新初始化：11-18 15:01 完成，215 间房、230 块面板、重算 29 个库、用时 2 分 41 秒");
+        assert_eq!(room_reinit_hint(&ok), "");
+
+        // 重启后补齐：用时取补齐那一节的；只补收尾的不写「重算 0 个库」
+        let mut done = receipt("completed_at_startup");
+        done.duration_ms = None;
+        done.startup_action = "recompute".into();
+        done.startup_duration_ms = Some(155_479);
+        assert_eq!(room_reinit_result(&done), "215 间房、230 块面板、重算 29 个库、重启后补齐用时 2 分 35 秒");
+        assert!(room_reinit_headline(&done).starts_with("上次重新初始化：中途被中断，后端重启后已补齐（11-18 15:01 完成）"));
+        done.startup_action = "finish-only".into();
+        done.startup_duration_ms = Some(348);
+        done.libraries = Some(0);
+        assert_eq!(room_reinit_result(&done), "215 间房、230 块面板、逐库重算在中断前已做完、重启后补齐用时不到 1 秒");
+
+        let mut failed = receipt("failed");
+        failed.stage = "source-snapshot".into();
+        failed.error = "读文件侧房间分组失败".into();
+        assert_eq!(room_reinit_headline(&failed), "上次重新初始化失败（11-18 14:58 开始，停在「读取房间数据」）");
+        assert!(room_reinit_hint(&failed).contains("已经清掉、没有补齐") && room_reinit_hint(&failed).contains("处理好原因"));
+        failed.cleared = false;
+        assert_eq!(room_reinit_hint(&failed), "这一次在清掉旧数据之前就停了，原有的房间数据没有动。");
+
+        let mut cut = receipt("interrupted");
+        cut.stage = "clear".into();
+        cut.duration_ms = None;
+        assert_eq!(room_reinit_headline(&cut), "上次重新初始化被中断（11-18 14:58 开始）", "被中断的不写停在哪一步");
+        assert!(room_reinit_hint(&cut).contains("后端启动时会自动补齐"));
+        assert!(!cut.in_progress());
+        // 补齐开了张、还没结果：算进行中，不再提示「再执行一次」
+        cut.startup_action = "recompute".into();
+        assert!(cut.completing() && cut.in_progress());
+        assert_eq!(room_reinit_headline(&cut), "上次重新初始化被中断（11-18 14:58 开始），后端重启后正在补齐");
+        assert_eq!(room_reinit_hint(&cut), "");
+        // 补齐没做成：不算进行中，点名原因
+        cut.startup_error = "7997 没算成".into();
+        cut.startup_duration_ms = Some(900);
+        assert!(!cut.completing());
+        assert!(room_reinit_hint(&cut).starts_with("后端重启后的补齐没做成：7997 没算成"));
+    }
+
+    #[test]
+    fn busy_wins_over_ready_in_the_room_view() {
+        // 逐库重算在飞：状态写着 ready 也按初始化中显示，带 x / y
+        let mut b = ready(215, 230);
+        b.room_edge_recompute_in_flight = true;
+        b.room_phase = "edge-recompute".into();
+        b.room_progress_done = 24;
+        b.room_progress_total = 29;
+        let v = room_view(&b);
+        assert_eq!((v.tone, v.badge), ("busy", "初始化中"));
+        assert_eq!(v.headline, "初始化中 · 重算房间关系 24 / 29");
+        assert_eq!(v.phase, "当前阶段：重算房间关系，24 / 29 个库");
+
+        // 回执还在进行中：模型刚装好、重算还没开始的那一下，也不能显示已就绪
+        let mut b = ready(215, 230);
+        b.room_phase = "mesh-warm".into();
+        b.room_reinit = Some(RoomReinit { state: "running".into(), stage: "mesh-warm".into(), started_at: "2026-11-18T15:59:28.867+08:00".into(), ..Default::default() });
+        let v = room_view(&b);
+        assert_eq!((v.tone, v.badge, v.headline.as_str()), ("busy", "初始化中", "初始化中 · 预热网格"));
+        assert_eq!(v.receipt, vec!["重新初始化进行中（11-18 15:59 开始）".to_string()]);
+        assert!(b.room_busy());
+
+        // 清理阶段：没有数
+        let mut b = ready(0, 0);
+        b.room_status = "loading".into();
+        b.room_phase = "clear".into();
+        let v = room_view(&b);
+        assert_eq!((v.headline.as_str(), v.phase.as_str()), ("初始化中 · 清理旧数据", "当前阶段：清理旧数据"));
+
+        // 重启后补齐中
+        let mut b = ready(215, 230);
+        let mut cut = receipt("interrupted");
+        cut.startup_action = "recompute".into();
+        cut.duration_ms = None;
+        b.room_reinit = Some(cut);
+        let v = room_view(&b);
+        assert_eq!((v.tone, v.hint.as_str()), ("busy", ""));
+        assert!(v.receipt[0].ends_with("后端重启后正在补齐"));
+    }
+
+    #[test]
+    fn zero_rooms_are_explained_and_old_backends_look_as_before() {
+        let mut b = ready(0, 0);
+        b.room_funnel = Some(RoomFunnel { candidates: 7339, keyword_hits: 0, compliant: 0 });
+        b.room_rule = Some(RoomRule { room_noun: "FRMW".into(), panel_depth: 2, key_words: vec!["-ZZ".into()], name_rule_text: "房间号须为 1 位大写字母加 3 位数字，如 R972".into() });
+        let v = room_view(&b);
+        assert_eq!((v.tone, v.badge, v.headline.as_str()), ("off", "无房间", "没有符合规则的房间"));
+        assert_eq!(
+            v.empty,
+            vec![
+                "候选 FRMW 节点 7,339 个 → 名称含关键字 0 个 → 房间号合规 0 个".to_string(),
+                "现行规则：节点类型 FRMW；名称含 -ZZ；房间号须为 1 位大写字母加 3 位数字，如 R972；面板取房间节点下第 2 层".to_string(),
+            ]
+        );
+
+        // 老后端：没有三个数、没有回执，显示和以前一样
+        let v = room_view(&ready(0, 0));
+        assert_eq!((v.tone, v.badge, v.headline.as_str(), v.counts.as_str()), ("ok", "已就绪", "就绪 0 间房", "0 间房 · 0/0 块面板"));
+        assert!(v.empty.is_empty() && v.receipt.is_empty() && v.hint.is_empty() && v.phase.is_empty());
+        let v = room_view(&ready(12, 40));
+        assert_eq!((v.tone, v.headline.as_str()), ("ok", "就绪 12 间房"));
+    }
+
+    #[test]
+    fn failed_receipt_shows_reason_once_and_a_hint() {
+        let mut b = BackendHealth { room_status: "blocked".into(), room_error: "读文件侧房间分组失败".into(), ..Default::default() };
+        let mut failed = receipt("failed");
+        failed.stage = "source-snapshot".into();
+        failed.generate.clear();
+        failed.recompute.clear();
+        failed.error = "重新生成房间模型失败：读文件侧房间分组失败".into();
+        b.room_reinit = Some(failed);
+        let v = room_view(&b);
+        assert_eq!((v.tone, v.badge), ("bad", "未通过"));
+        assert_eq!(v.error, "", "回执那句已经含着这个原因，不重复");
+        assert_eq!(
+            v.receipt,
+            vec![
+                "上次重新初始化失败（11-18 14:58 开始，停在「读取房间数据」）".to_string(),
+                "清理：房间关系 63,632 行".to_string(),
+                "原因：重新生成房间模型失败：读文件侧房间分组失败".to_string(),
+            ]
+        );
+        assert!(v.hint_bad && v.hint.contains("再执行一次"));
+
+        // 原因不是一回事：两句都留
+        b.room_error = "空间树写失败".into();
+        assert_eq!(room_view(&b).error, "空间树写失败");
+    }
+
+    #[test]
+    fn rebuild_notice_reports_a_finished_run_as_success() {
+        let done = "重新初始化完成：215 间房、230 块面板、重算 29 个库、用时 2 分 41 秒";
+        assert_eq!(rebuild_rooms_notice(0, done), (true, "重新初始化房间模型".to_string(), done.to_string()));
+        // 0 间房也是做成了：为什么是 0 间在详情的房间一节里说
+        let none = "重新初始化完成：0 间房、0 块面板、用时 12 秒";
+        assert_eq!(rebuild_rooms_notice(0, none), (true, "重新初始化房间模型".to_string(), none.to_string()));
+        // 没有结果句（老后端）：给一句平的
+        assert_eq!(rebuild_rooms_notice(0, "  "), (true, "重新初始化房间模型".to_string(), "重新初始化完成".to_string()));
+    }
+
+    #[test]
+    fn rebuild_notice_keeps_the_failure_sentence_without_exit_code() {
+        let title = "重新初始化房间模型没完成".to_string();
+        let failed = "重新初始化失败：重新生成房间模型失败：读文件侧房间分组失败。房间数据已经清掉、没有补齐。";
+        assert_eq!(rebuild_rooms_notice(1, failed), (false, title.clone(), failed.to_string()));
+        let refused = "后端没在跑，先一键启动。";
+        assert_eq!(rebuild_rooms_notice(1, refused), (false, title.clone(), refused.to_string()));
+        // 什么话都没有时才报退出码
+        assert_eq!(rebuild_rooms_notice(1, ""), (false, title, "退出码 1".to_string()));
     }
 }

@@ -628,18 +628,24 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
    窄屏（见下面的 @media）整页一起滚，是 0 + 141 + 314 = 455px 起（页脚文字折行时更多）。各多留 12px */
 #view-config{margin-bottom:max(0px,calc(100vh - 372px))}
 @media (max-width:820px){.log-line{gap:2px}.log-line .src{width:54px}#view-config{margin-bottom:max(0px,calc(100vh - 443px))}}
-.room-body{display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;padding:12px 16px}
-.room-meta{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+.room-body{display:flex;flex-wrap:wrap;align-items:flex-start;gap:10px 16px;padding:12px 16px}
+.room-meta{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1;padding-top:1px}
 .room-line{font-size:13px;color:var(--ink)}
 .room-sub{font-size:12px;color:var(--muted)}
 .room-err{font-size:12px;color:var(--bad-text);white-space:pre-wrap}
 .room-err.warn{color:var(--warn-text)}
+.room-pre{white-space:pre-line;line-height:1.6}
+.room-receipt{margin-top:6px;padding-top:6px;border-top:1px solid var(--line)}
 .st-pill.ok{background:var(--ok-bg);color:var(--ok-ink)}
 .st-pill.busy{background:var(--accent-bg);color:var(--accent-text)}
 .room-gate{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin:0 16px 12px;padding:10px 12px;border-radius:var(--radius);background:var(--soft);font-size:13px;color:var(--ink2)}
 .room-gate.bad{background:var(--bad-bg);color:var(--bad-ink)}
 .room-gate.warn{background:var(--warn-bg);color:var(--warn-ink)}
 .room-allow{display:flex;align-items:center;gap:8px;font-size:13px}
+/* 设计库卡片里门禁下面那句说明：和门禁框、表头左边对齐，不贴着卡片边 */
+#dbnum-room-note{margin:8px 16px}
+/* 任务记录的用时（「2 分 16 秒」）不折行 */
+#jobs-body td.num{white-space:nowrap}
 </style>
 </head>
 
@@ -847,6 +853,9 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
           <div class="room-line" id="room-line">还没有房间模型状态</div>
           <div class="room-sub" id="room-phase"></div>
           <div class="room-err" id="room-error"></div>
+          <div class="room-sub room-pre hidden" id="room-empty"></div>
+          <div class="room-sub room-pre room-receipt hidden" id="room-receipt"></div>
+          <div class="room-err hidden" id="room-hint"></div>
         </div>
       </div>
     </section>
@@ -3629,6 +3638,7 @@ function renderStatus(st) {
   renderKpis(st, ctx);
   renderServices(st, ctx);
   renderRoom(st);
+  syncRoomGate();
   renderFooter(st);
   renderFleetSidebar();
   Tip.sync();
@@ -3675,6 +3685,7 @@ function renderEmpty(cs) {
     : '<tr><td colspan="8" class="empty-cell">还没有拿到过这台服务器的状态</td></tr>';
   if (tbody._h !== html) { tbody.innerHTML = html; tbody._h = html; }
   renderRoom(null);
+  syncRoomGate();
   setText('top-host', activeBase ? hostOf(activeBase) : location.host);
   setHidden('top-proj', true);
   setText('foot-left', '运行目录 —');
@@ -3686,13 +3697,157 @@ function roomWord(status) {
   return { ready: '已就绪', loading: '初始化中', degraded: '有缺口', blocked: '未通过', unsupported: '不支持', disabled: '已关闭' }[status] || '未知';
 }
 function roomPhaseWord(phase) {
-  return { 'startup-pending': '等待启动', 'spatial-tree': '空间树', 'source-snapshot': '读取房间数据', 'mesh-warm': '预热网格', 'edge-recompute': '重算房间关系' }[phase] || phase || '';
+  return { 'startup-pending': '等待启动', 'spatial-tree': '空间树', clear: '清理旧数据', 'source-snapshot': '读取房间数据', 'panel-generate': '重新生成面板', 'mesh-warm': '预热网格', 'edge-recompute': '重算房间关系' }[phase] || phase || '';
+}
+// 下面这一组 room* 函数和桌面版 deploy-dash/src/model.rs 里的 room_view 一组是同一套判断、同一套话，改一边要改另一边。
+// 后端重启后的补齐正在做：回执还是那一次的结局，补齐那一节开了张、还没有结果。
+function roomReinitCompleting(r) {
+  return !!r && (r.state === 'interrupted' || r.state === 'failed') && !!r.startup_action && !r.startup_error && r.startup_duration_ms == null;
+}
+// 房间这边此刻在忙：模型在装载、逐库重算在飞，或一趟重新初始化（含后端重启后的补齐）还没收尾。
+// 忙的时候不管 room_status 写的是什么，都按「初始化中」显示、挡住生成模型。
+function roomBusy(b) {
+  if (!b) return false;
+  const r = b.room_reinit;
+  return b.room_status === 'loading' || !!b.room_edge_recompute_in_flight || (!!r && (r.state === 'running' || roomReinitCompleting(r)));
+}
+function roomNum(n) {
+  return String(Math.floor(Number(n) || 0)).replace(/\B(?=(\d{3})+$)/g, ',');
+}
+// 回执里的时刻（2026-11-18T15:01:21.489+08:00）写成「11-18 15:01」：按后端所在机器的钟，不换时区。认不出来就原样。
+function roomClock(at) {
+  const s = String(at || '');
+  const ok = /^[\x00-\x7f]{16}/.test(s) && s[4] === '-' && s[7] === '-' && s[10] === 'T' && s[13] === ':';
+  return ok ? `${s.slice(5, 10)} ${s.slice(11, 16)}` : s;
+}
+// 「2 小时 14 分」「3 分 20 秒」「45 秒」「1 天 3 小时」。
+function roomDur(ms) {
+  const s = Math.floor((Number(ms) || 0) / 1000);
+  if (s >= 86400) return `${Math.floor(s / 86400)} 天 ${Math.floor(s % 86400 / 3600)} 小时`;
+  if (s >= 3600) return `${Math.floor(s / 3600)} 小时 ${Math.floor(s % 3600 / 60)} 分`;
+  if (s >= 60) return `${Math.floor(s / 60)} 分 ${s % 60} 秒`;
+  return `${s} 秒`;
+}
+function roomTook(prefix, ms) {
+  return ms < 1000 ? `${prefix}不到 1 秒` : `${prefix} ${roomDur(ms)}`;
+}
+// 阶段后面跟的进度：「24 / 29 个库」。这一阶段不报数（或还没有总数）是空串。
+function roomProgressText(phase, done, total) {
+  const unit = (phase === 'source-snapshot' || phase === 'edge-recompute') ? '个库' : phase === 'panel-generate' ? '块' : phase === 'mesh-warm' ? '个网格' : '';
+  return total > 0 && unit ? `${done} / ${total} ${unit}` : '';
+}
+// 任务结果和卡片里的一句：「215 间房、230 块面板、重算 29 个库、用时 2 分 41 秒」。读不到的那一项不写。
+function roomReinitResult(r) {
+  const parts = [];
+  if (r.rooms != null) parts.push(`${roomNum(r.rooms)} 间房`);
+  if (r.panels != null) parts.push(`${roomNum(r.panels)} 块面板`);
+  if (r.startup_action === 'finish-only') parts.push('逐库重算在中断前已做完');
+  else if (r.libraries != null) parts.push(`重算 ${r.libraries} 个库`);
+  if (r.state === 'completed_at_startup' && r.startup_duration_ms != null) parts.push(roomTook('重启后补齐用时', r.startup_duration_ms));
+  else if (r.duration_ms != null) parts.push(roomTook('用时', r.duration_ms));
+  return parts.join('、');
+}
+// 回执的标题行。
+function roomReinitHeadline(r) {
+  const result = roomReinitResult(r);
+  const withResult = head => (result ? `${head}，${result}` : head);
+  const state = r.state || '';
+  if (state === 'running') return `重新初始化进行中（${roomClock(r.started_at)} 开始）`;
+  if (state === 'succeeded') return withResult(`上次重新初始化：${roomClock(r.finished_at)} 完成`);
+  if (state === 'completed_at_startup') return withResult(`上次重新初始化：中途被中断，后端重启后已补齐（${roomClock(r.finished_at)} 完成）`);
+  if (state !== 'failed' && state !== 'interrupted') return `上次重新初始化：${state}`;
+  const what = state === 'failed' ? '失败' : '被中断';
+  const started = roomClock(r.started_at);
+  if (roomReinitCompleting(r)) return `上次重新初始化${what}（${started} 开始），后端重启后正在补齐`;
+  // 被中断的那一趟停在哪一步说不准：回执是重启后从库里读回的，库里只记到清理那一笔
+  const stage = roomPhaseWord(r.stage || '');
+  if (state !== 'failed' || !stage || r.stage === 'done') return `上次重新初始化${what}（${started} 开始）`;
+  return `上次重新初始化${what}（${started} 开始，停在「${stage}」）`;
+}
+// 回执没做完时该怎么办；做完了、还在做、正在补齐都没有要说的（空串）。
+function roomReinitHint(r) {
+  if ((r.state !== 'failed' && r.state !== 'interrupted') || roomReinitCompleting(r)) return '';
+  if (r.startup_error) return `后端重启后的补齐没做成：${r.startup_error}。房间数据还没补齐，请再执行一次「重新初始化房间模型」。`;
+  if (!r.cleared) return '这一次在清掉旧数据之前就停了，原有的房间数据没有动。';
+  if (r.state === 'failed') return '房间数据已经清掉、没有补齐。处理好原因后再执行一次「重新初始化房间模型」；后端重启时也会自动补齐。';
+  return '房间数据已经清掉、没有补齐。后端启动时会自动补齐；没有补上就再执行一次「重新初始化房间模型」。';
+}
+// 0 间房时的第一行：三个数。
+function roomFunnelText(f, rule) {
+  const noun = (rule && rule.room_noun) || '';
+  const head = noun ? `候选 ${noun} 节点` : '候选节点';
+  return `${head} ${roomNum(f.candidates)} 个 → 名称含关键字 ${roomNum(f.keyword_hits)} 个 → 房间号合规 ${roomNum(f.compliant)} 个`;
+}
+// 0 间房时的第二行：现行规则（节点类型、关键字、命名规则、层级）。
+function roomRuleText(r) {
+  const parts = [];
+  if (r.room_noun) parts.push(`节点类型 ${r.room_noun}`);
+  if (r.key_words && r.key_words.length) parts.push(`名称含 ${r.key_words.join(' 或 ')}`);
+  if (r.name_rule_text) parts.push(r.name_rule_text);
+  if (r.panel_depth > 0) parts.push(`面板取房间节点下第 ${r.panel_depth} 层`);
+  return `现行规则：${parts.join('；')}`;
+}
+// 房间卡片要显示的几行：tone 色调（ok / busy / bad / warn / off）、badge 状态词、headline、counts、
+// phase（进行中时的「当前阶段：…」）、error（未通过 / 有缺口 / 不支持时的原因）、empty（0 间房时的说明：三个数一行、
+// 现行规则一行）、receipt（最近一次回执：标题一行，清理 / 重新生成 / 重算各一行，没做成的再加一行原因）、
+// hint（回执没做完时该怎么办）、hintBad（提示用红色还是黄色）。
+function roomView(b) {
+  const status = b.room_status || '';
+  const busy = roomBusy(b);
+  const rooms = b.room_rooms || 0;
+  // 0 间房要说原因（不能只写「就绪 0 间房」）；老后端不报三个数，说不了，照原样显示
+  const empty = !busy && rooms === 0 && (status === 'ready' || status === 'degraded') && !!b.room_funnel;
+  let tone = 'busy', badge = '初始化中';
+  if (!busy && empty && status === 'ready') {
+    tone = 'off';
+    badge = '无房间';
+  } else if (!busy) {
+    tone = status === 'ready' ? 'ok' : status === 'blocked' ? 'bad' : (status === 'degraded' || status === 'unsupported') ? 'warn' : 'off';
+    badge = roomWord(status);
+  }
+  const phaseKey = b.room_edge_recompute_in_flight ? 'edge-recompute' : (b.room_phase || '');
+  const phaseWord = roomPhaseWord(phaseKey);
+  const done = b.room_progress_done || 0, total = b.room_progress_total || 0;
+  const progress = roomProgressText(phaseKey, done, total);
+  let headline = status === 'ready' ? `就绪 ${rooms} 间房` : roomWord(status);
+  if (busy) headline = !phaseWord ? '初始化中' : !progress ? `初始化中 · ${phaseWord}` : `初始化中 · ${phaseWord} ${done} / ${total}`;
+  else if (empty) headline = '没有符合规则的房间';
+  const phase = (!busy || !phaseWord) ? '' : !progress ? `当前阶段：${phaseWord}` : `当前阶段：${phaseWord}，${progress}`;
+  let error = (status === 'blocked' || status === 'degraded' || status === 'unsupported') ? (b.room_error || (b.room_problems && b.room_problems[0]) || '') : '';
+  const emptyLines = [];
+  if (empty) {
+    emptyLines.push(roomFunnelText(b.room_funnel, b.room_rule));
+    if (b.room_rule) emptyLines.push(roomRuleText(b.room_rule));
+  }
+  const receipt = [];
+  let hint = '', hintBad = false;
+  const r = b.room_reinit;
+  if (r) {
+    receipt.push(roomReinitHeadline(r));
+    if (r.clear) receipt.push(`清理：${r.clear}`);
+    if (r.generate) receipt.push(`重新生成：${r.generate}`);
+    if (r.recompute) receipt.push(`重算：${r.recompute}`);
+    if ((r.state === 'failed' || r.state === 'interrupted') && r.error) {
+      // 未通过时的原因往往就是回执那一句的后半截：说的是一回事就只留回执那句
+      if (error && r.error.includes(error)) error = '';
+      receipt.push(`原因：${r.error}`);
+    }
+    hint = roomReinitHint(r);
+    hintBad = r.state === 'failed';
+  }
+  const counts = `${rooms} 间房 · ${b.room_panels_ready || 0}/${b.room_panels_total || 0} 块面板`;
+  return { tone, badge, headline, counts, phase, error, empty: emptyLines, receipt, hint, hintBad };
+}
+function setRoomLines(id, lines) {
+  setText(id, lines.join('\n'));
+  setHidden(id, !lines.length);
 }
 function renderRoom(st) {
   const b = st && st.backend;
   const status = (b && b.room_status) || '';
   const badge = byId('room-badge');
   const err = byId('room-error');
+  const hint = byId('room-hint');
   if (!status) {
     badge.className = 'st-pill off';
     badge.textContent = '未知';
@@ -3701,24 +3856,30 @@ function renderRoom(st) {
     setText('room-phase', '');
     err.textContent = '';
     err.className = 'room-err';
+    setRoomLines('room-empty', []);
+    setRoomLines('room-receipt', []);
+    hint.textContent = '';
+    hint.className = 'room-err hidden';
     setOff('btn-room-rebuild', true, st ? '后端没有报告房间模型' : '');
     return;
   }
-  const edge = !!b.room_edge_recompute_in_flight;
-  const tone = status === 'ready' ? 'ok' : (status === 'loading' || edge) ? 'busy' : status === 'blocked' ? 'bad' : (status === 'degraded' || status === 'unsupported') ? 'warn' : 'off';
-  badge.className = 'st-pill ' + tone;
-  badge.textContent = roomWord(status);
-  const rooms = b.room_rooms || 0, ready = b.room_panels_ready || 0, total = b.room_panels_total || 0;
-  setText('room-counts', `${rooms} 间房 · ${ready}/${total} 块面板`);
-  const phase = roomPhaseWord(edge ? 'edge-recompute' : (b.room_phase || ''));
-  setText('room-line', status === 'ready' ? `就绪 ${rooms} 间房` : (status === 'loading' || edge) ? (phase ? `初始化中 · ${phase}` : '初始化中') : roomWord(status));
-  setText('room-phase', (status === 'loading' || edge) && phase ? `当前阶段：${phase}` : '');
-  const detail = b.room_error || ((b.room_problems && b.room_problems[0]) || '');
-  err.textContent = (status === 'blocked' || status === 'degraded' || status === 'unsupported') ? detail : '';
+  const v = roomView(b);
+  badge.className = 'st-pill ' + v.tone;
+  badge.textContent = v.badge;
+  setText('room-counts', v.counts);
+  setText('room-line', v.headline);
+  setText('room-phase', v.phase);
+  err.textContent = v.error;
   err.className = 'room-err' + (status === 'degraded' ? ' warn' : '');
+  setRoomLines('room-empty', v.empty);
+  setRoomLines('room-receipt', v.receipt);
+  hint.textContent = v.hint;
+  hint.className = 'room-err' + (v.hintBad ? '' : ' warn') + (v.hint ? '' : ' hidden');
   const up = (st.services || []).some(s => s.name === 'backend' && s.state === 'ok');
   const busy = !!activeJob(st);
-  setOff('btn-room-rebuild', !up || busy, !up ? '后端没在跑' : (busy ? '有任务在跑' : ''));
+  // 别处（另一个面板、命令行）发起的一趟还在做：再点后端也不收
+  const running = !!(b.room_reinit && b.room_reinit.state === 'running');
+  setOff('btn-room-rebuild', !up || busy || running, !up ? '后端没在跑' : busy ? '有任务在跑' : running ? '重新初始化正在进行，做完才能再点' : '');
 }
 function renderTop(st) {
   const name = (st.stack && st.stack.name) || '';
@@ -4621,7 +4782,13 @@ function onJobFinished(j) {
   }
   if (j.state === 'done' && !j.exit_code) { if (mine) toast(withPlantUiNote(msg || cjkSpace(`${label}完成`), plantUiNote), 'ok', startedPlantUiAct(j)); }
   else if (j.state === 'cancelled') { if (mine) toast(cjkSpace(`${label}已取消`), 'info'); }
-  else toast(cjkSpace(`${label}没做成`) + (msg ? '：' + msg : ''), 'bad', { actionLabel: '看输出', onAction: () => showJob(j.id) });
+  else toast(jobFailText(j, label, msg), 'bad', { actionLabel: '看输出', onAction: () => showJob(j.id) });
+}
+// 任务没做成时提示里的那句话。重新初始化房间模型的结果句自己就是完整的一句（「重新初始化失败：…」「重新初始化被中断。…」），
+// 前面再套「重新初始化房间模型没做成：」就叠了两层，直接用结果句。
+function jobFailText(j, label, msg) {
+  if (j && j.kind === 'rebuild_rooms' && /^重新初始化/.test(msg || '')) return msg;
+  return cjkSpace(`${label}没做成`) + (msg ? '：' + msg : '');
 }
 // 启动做成之后，提示里带一个「打开 plant-ui」（rs-server 在根路径上提供它）。单击「启动 rs-server」的那一次
 // 另外会自动打开（startSingleService）；全部启动、重启只给这个按钮。
@@ -5050,7 +5217,7 @@ async function runJob(kind, args, confirmReq) {
 async function confirmRebuildRooms() {
   const ok = await askConfirm({
     title: '重新初始化房间模型？',
-    body: '会删掉全部库的房间数据（含已经生成过模型的库），再重新读取房间数据、预热网格、逐库重算房间关系。进行期间不能生成模型，做完才能继续。',
+    body: '会删掉全部房间数据和房间缓存（含已经生成过模型的库），再从设计文件全部重新生成：重新读取每个库的房间数据、重新生成面板、预热网格、逐库重算房间关系。\n不再读缓存，比以前慢；进行期间不能生成模型，做完才能继续。清理之后如果失败或被中断，房间数据是缺的，要再执行一次（后端重启时也会自动补齐）。',
     okLabel: '重新初始化',
     danger: true
   });
@@ -5203,9 +5370,8 @@ function toggleAllDbnums(on) {
 function roomGateText() {
   const b = lastStatus && lastStatus.backend;
   const status = (b && b.room_status) || '';
-  const edge = !!(b && b.room_edge_recompute_in_flight);
   const allow = !!(byId('room-allow-degraded') && byId('room-allow-degraded').checked);
-  if (status === 'loading' || edge) return '房间参照模型正在初始化中，请等待完成后再生成模型';
+  if (roomBusy(b)) return '房间参照模型正在初始化中，请等待完成后再生成模型';
   if (status === 'blocked') return '房间参照模型初始化未通过，请先执行「重新初始化房间模型」';
   if (status === 'degraded' && !allow) return '房间参照模型存在缺口，请先重新初始化房间模型或勾选确认忽略缺口继续';
   return '';
@@ -5214,15 +5380,19 @@ function syncDbnumSel() {
   const n = selectedDbnums.size;
   const b = lastStatus && lastStatus.backend;
   const status = (b && b.room_status) || '';
-  const degraded = status === 'degraded';
-  const hard = status === 'loading' || status === 'blocked' || !!(b && b.room_edge_recompute_in_flight);
+  // 在忙（含一趟重新初始化还没收尾）时只说「正在初始化」：不标红、也不给「忽略缺口」的勾
+  const busy = roomBusy(b);
+  const degraded = status === 'degraded' && !busy;
+  const hard = busy || status === 'blocked';
   const gate = roomGateText();
   setHidden('dbnum-room-gate', !(hard || degraded));
   const gateEl = byId('dbnum-room-gate');
-  gateEl.classList.toggle('bad', status === 'blocked');
+  gateEl.classList.toggle('bad', status === 'blocked' && !busy);
   gateEl.classList.toggle('warn', degraded);
   setText('dbnum-room-gate-text', gate || (degraded ? '房间参照模型存在缺口。勾选确认后可以继续生成。' : ''));
   setHidden('room-allow-wrap', !degraded);
+  // 一趟重新初始化正在做：再点后端也不收，按钮先收起来（房间卡片上那个同样置灰）
+  setHidden('btn-dbnum-rebuild', !!(b && b.room_reinit && b.room_reinit.state === 'running'));
   const cntEl = byId('dbnum-sel-count');
   if (cntEl) {
     cntEl.textContent = n > 200 ? `已选 ${n} 个库（单次上限 200）` : (n ? `已选 ${n} 个库` : '');
@@ -5235,6 +5405,15 @@ function syncDbnumSel() {
   all.checked = rows.length > 0 && sel === rows.length;
   all.indeterminate = sel > 0 && sel < rows.length;
   all.disabled = rows.length === 0;
+}
+// 房间门禁跟着状态走：停在这一页等初始化做完时，提示要自己消失、「生成」按钮要自己恢复。
+// 每次拿到状态都会调，只有房间这几样变了才动页面。
+function syncRoomGate() {
+  const b = lastStatus && lastStatus.backend;
+  const key = [(b && b.room_status) || '', roomBusy(b), (b && b.room_reinit && b.room_reinit.state) || ''].join('|');
+  if (syncRoomGate.key === key) return;
+  syncRoomGate.key = key;
+  syncDbnumSel();
 }
 async function triggerDbnums() {
   const arr = [...selectedDbnums];

@@ -1113,13 +1113,18 @@ try {{
         let id = self.next_job;
         self.next_job += 1;
         self.send(UiEvent::JobStarted { id, kind: JobKind::RebuildRooms });
-        let before_gen = self.room().generation;
+        // 触发之前再看一眼：任务靠「回执换了一趟」认出这一趟的结果，手里那份可能是几秒前的
+        let before = http::get(port, "/api/v1/health", Duration::from_secs(8))
+            .ok()
+            .and_then(|r| r.json())
+            .map(|j| crate::json::RoomSnap::from_health(&j))
+            .unwrap_or_else(|| self.room());
         let posted = http::post(port, "/api/v1/rooms/rebuild", "{}", Duration::from_secs(20));
         match posted {
             Ok(r) if r.ok() => {
                 self.job_line("已请求重新初始化房间模型（POST /api/v1/rooms/rebuild）");
                 self.job = Some(Job { id, kind: JobKind::RebuildRooms, started: Instant::now(), lines: Vec::new(), log: None, repause_after: false, fresh: false, dbs: Vec::new() });
-                self.spawn_room_watch(id, port, before_gen);
+                self.spawn_room_watch(id, port, crate::json::RoomWatcher::new(&before));
             }
             Ok(r) => {
                 let message = crate::json::conflict_message(&r.body);
@@ -1134,19 +1139,19 @@ try {{
         }
     }
 
-    /// 每 1.5 秒看一次健康接口，把阶段写进任务日志，直到房间模型落到就绪 / 有缺口，或未通过。
-    fn spawn_room_watch(&self, id: u64, port: u16, before_gen: String) {
+    /// 每 1.5 秒看一次健康接口，把阶段写进任务日志，直到这一趟有了结论：成败看这一趟的回执，读不到回执（老后端）
+    /// 按原来的判据（判定在 `json::RoomWatcher`）。任务日志的最后一行就是任务结果。
+    fn spawn_room_watch(&self, id: u64, port: u16, mut watcher: crate::json::RoomWatcher) {
         let tx = self.me.clone();
         let _ = std::thread::Builder::new().name(format!("room-rebuild-{id}")).spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(45 * 60);
             let mut last = String::new();
-            let mut seen_busy = false;
-            let mut polls = 0u32;
             let mut misses = 0u32;
+            let mut silent_since: Option<Instant> = None;
             loop {
                 std::thread::sleep(Duration::from_millis(1500));
                 if Instant::now() > deadline {
-                    let _ = tx.send(Msg::JobLine(id, "房间模型初始化超时（45 分钟内没有完成）".into()));
+                    let _ = tx.send(Msg::JobLine(id, "等了 45 分钟还没有结论，面板不再等：后端那边可能还在做，进度和结果看房间卡片".into()));
                     let _ = tx.send(Msg::JobDone(id, 1));
                     return;
                 }
@@ -1159,32 +1164,25 @@ try {{
                     if misses == 1 || misses % 10 == 0 {
                         let _ = tx.send(Msg::JobLine(id, "房间模型：健康接口暂时没应答，继续等".into()));
                     }
+                    // 后端一直不应答（多半是进程没了、也没人把它拉起来）：不占着任务位等满 45 分钟
+                    let since = *silent_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() > Duration::from_secs(5 * 60) {
+                        let _ = tx.send(Msg::JobLine(id, "后端连续 5 分钟没有应答，这一趟的结果读不到。先把后端启动起来：已经清掉的房间数据它会在启动时自动补齐，结果看房间卡片".into()));
+                        let _ = tx.send(Msg::JobDone(id, 1));
+                        return;
+                    }
                     continue;
                 };
                 misses = 0;
-                polls += 1;
+                silent_since = None;
                 let line = room.stage_line();
                 if line != last {
                     last = line.clone();
                     let _ = tx.send(Msg::JobLine(id, line));
                 }
-                let busy = room.status == "loading" || room.edge;
-                if busy {
-                    seen_busy = true;
-                }
-                if room.status == "blocked" || room.status == "unsupported" {
-                    let why = if room.error.is_empty() { room.stage_line() } else { room.error.clone() };
-                    let _ = tx.send(Msg::JobLine(id, why));
-                    let _ = tx.send(Msg::JobDone(id, 1));
-                    return;
-                }
-                let settled = matches!(room.status.as_str(), "ready" | "degraded") && !room.edge;
-                let moved = seen_busy
-                    || (!before_gen.is_empty() && room.generation != before_gen)
-                    || (before_gen.is_empty() && polls >= 6);
-                if settled && moved {
-                    let _ = tx.send(Msg::JobLine(id, room.summary_line()));
-                    let _ = tx.send(Msg::JobDone(id, 0));
+                if let crate::json::RoomWatch::Done { ok, line } = watcher.step(&room) {
+                    let _ = tx.send(Msg::JobLine(id, line));
+                    let _ = tx.send(Msg::JobDone(id, if ok { 0 } else { 1 }));
                     return;
                 }
             }
