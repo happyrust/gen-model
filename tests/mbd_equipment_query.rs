@@ -9,25 +9,32 @@
 mod mbd_db;
 
 use std::f64::consts::FRAC_PI_2;
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use aios_database::fast_model::e3d_model_service::parse_refno;
 use aios_database::mbd::civil_faces::{
     CorridorHit, LOCATE_CORRIDOR_HALF_WIDTH_MM, LOCATE_RAY_MM, SectionBox, candidate_aabb,
     civil_candidate, curved_wall, locate_candidates, prism_faces, ray_corridors,
-    section_wall_faces, snap_to_integer,
+    section_wall_faces, snap_to_integer, stwall_without_solid,
 };
-use aios_database::mbd::equipment_query::query_equipment;
+use aios_database::mbd::equipment_query::{base_offset, query_equipment};
 use aios_database::mbd::host::{self, Aabb};
-use aios_database::mbd::{EquipmentQueryError, SOURCE_TO_DESIGN_MM_TO_M};
-use e3d_io::db_element::DbSet;
+use aios_database::mbd::object::{
+    MbdTypeRules, RULE_EQUIPMENT_BASE_FAR_FROM_GEOMETRY, RULE_SOLVER_EQUIPMENT_BASE_FAR,
+    equipment_base_far_issue, equipment_base_far_unsaid,
+};
+use aios_database::mbd::{
+    EquipmentQueryError, SOURCE_TO_DESIGN_MM_TO_M, classify_with, equipment_view, layout_classified,
+};
+use e3d_io::db_element::{DbFilePin, DbSet, template_file_for};
 use e3d_io::refno::RefNo;
 use e3d_model::discretise::FilletVertex;
 use e3d_model::section::{SectionCutPlane, SectionCuts};
 use glam::{DMat4, DVec3};
 use plant_mbd::{
-    AnnotationType, CivilCandidate, EquipmentQueryResult, InMemoryMbdSource, ObjectLayoutRequest,
-    layout_object,
+    AnnotationType, CivilCandidate, EquipmentQueryResult, InMemoryMbdSource, IssueCategory,
+    IssueSeverity, MbdV2Issue, MbdV2PipeData, ObjectLayoutRequest, SourceBox, layout_object,
 };
 
 fn v(x: f64, y: f64, z: f64) -> DVec3 {
@@ -855,4 +862,292 @@ fn locate_candidates_search_every_pinned_design_db() {
         })
         .collect();
     assert!(keys.windows(2).all(|pair| pair[0] < pair[1]), "{keys:?}");
+}
+
+/// 没有 `SPRE` 的 STWALL 在 E3D 里没有实体，不参与找墙（PML `markCivil.getDataOfCivil` L443-447 读不出 `prop thk` 就
+/// 返回，`mbdlocation.getconindir` L726 / L766 只认有 `profiles` / `arcs` 的墙板）。
+///
+/// AMS 的 MDB 里有三面：AvevaCatalogue 的设计库 acp7009 里 `TPWL /Concrete_Template_World › TMPL /Y-Wall` 下的
+/// 15201/379-381，一个 Y 形墙的设计模板，摆在世界原点。2026-11-12 之前它们按 `DESP [300, 2000]` 出面、进了找墙候选，
+/// 34 台放在原点附近的设备把 15201/379 当成东西向定位墙（写着 `/Y` 的「定位墙体」）。24381/101930 是其中一台。
+#[test]
+fn stwalls_without_a_section_are_not_locating_walls() {
+    // 设备在 7997；模板墙在 AvevaCatalogue 的 DESI 库 acp7009（MDB /ALL 里有它，服务端一并钉进来）。
+    let Some(set) = mbd_db::open(&["ams7997_0001"]) else {
+        return;
+    };
+    let template_db = Path::new(mbd_db::ACP000).join("acp7009_0001");
+    if !template_db.is_file() {
+        eprintln!("SKIP: {template_db:?} not present");
+        return;
+    }
+    set.add_db(DbFilePin {
+        file: template_db,
+        template: template_file_for(&mbd_db::template_dir(), "DESI").expect("DESI template"),
+        db_type: Some("DESI".to_string()),
+        sesno: None,
+    })
+    .expect("pin acp7009");
+
+    // 前提：三面墙都是没有 SPRE 的 STWALL，属主是模板 `/Y-Wall`。
+    for word1 in [379, 380, 381] {
+        let wall = set.element(r(15201, word1));
+        assert_eq!(wall.element_type().unwrap().trim(), "STWALL");
+        assert!(
+            host::optional_element(&wall, "SPRE").unwrap().is_none(),
+            "15201/{word1} has no SPRE"
+        );
+        assert_eq!(
+            wall.owner()
+                .unwrap()
+                .unwrap()
+                .stored_name()
+                .unwrap()
+                .as_deref(),
+            Some("/Y-Wall")
+        );
+        assert!(stwall_without_solid(&wall), "15201/{word1}");
+    }
+    // 有截面的 STWALL（24381/37115）、别的类型（CWALL 24381/37114）都不算。
+    assert!(!stwall_without_solid(&set.element(r(24381, 37115))));
+    assert!(!stwall_without_solid(&set.element(r(24381, 37114))));
+    // 这条判据只管找墙：墙板自己的面（土建视图的 DESP 退路）照旧读得出。
+    let own = civil_candidate(&set, r(15201, 379)).expect("the wall still yields faces from DESP");
+    assert_eq!(own.faces.len(), 2);
+    assert_eq!(own.thickness, Some(300.0));
+
+    let view = query_equipment(&set, r(24381, 101930)).expect("EQUI 24381/101930");
+    eprintln!("{}", summary(&view));
+    let base = DVec3::from_array(view.elconn_pos.or(view.origin).expect("a base point"));
+    assert!(
+        base.truncate().length() < 1.0,
+        "the premise: this equipment sits at the world origin in plan, base {base:?}"
+    );
+    // 三面墙的 SPAMAP 盒都碰得到这台设备的走廊，一面都不进候选，也不留话。
+    let found = locate_candidates(&set, base).expect("candidates");
+    assert_eq!(found.no_solid, ["15201_379", "15201_380", "15201_381"]);
+    assert!(
+        found
+            .candidates
+            .iter()
+            .chain(&view.civil_candidates)
+            .all(|candidate| !candidate.refno.starts_with("15201_")),
+        "{}",
+        summary(&view)
+    );
+    assert!(
+        !found
+            .issues
+            .iter()
+            .chain(&view.issues)
+            .any(|issue| issue.contains("15201_")),
+        "{:?}",
+        view.issues
+    );
+    // 求解器：原先东西向取的是贴在基准点上的 15201/379（距离 0，定位尺寸判退化）；它不在了，射线继续往外，找到
+    // 7997 里真正的墙板（GWALL 24381/44626），定位尺寸画得出来。脚下的楼板照旧。
+    let (notes, rules) = solve(&view, AnnotationType::Em9Equi);
+    let locate = notes
+        .iter()
+        .find(|note| note.starts_with("locate:"))
+        .expect("locate note");
+    assert!(
+        !locate.contains("15201_")
+            && locate.contains("ew=24381_44626")
+            && locate.contains("floor=24381_"),
+        "{locate}"
+    );
+    assert!(
+        !rules
+            .iter()
+            .any(|rule| rule.starts_with("locate.dimension_degenerate")),
+        "{rules:?}"
+    );
+}
+
+/// 只有基准点、包围盒的设备视图（`bbox` 从 `min` 到 `min + size`）。
+fn placed(
+    origin: [f64; 3],
+    elconn: Option<[f64; 3]>,
+    min: [f64; 3],
+    size: f64,
+) -> EquipmentQueryResult {
+    EquipmentQueryResult {
+        subject_refno: "1_1".to_string(),
+        subject_noun: "EQUI".to_string(),
+        origin: Some(origin),
+        elconn_pos: elconn,
+        bbox: Some(SourceBox {
+            min,
+            max: [min[0] + size, min[1] + size, min[2] + size],
+        }),
+        ..EquipmentQueryResult::default()
+    }
+}
+
+/// 基准点（第一个 ELCONN，否则原点）离包围盒超过 1 m 才点名，写明距离（0.1 m）与基准点取的是什么；盒内、刚好 1 m、
+/// 缺基准点或包围盒都不点名。
+#[test]
+fn a_base_point_far_from_the_equipment_box_is_called_out() {
+    // 24381/103159 的形状：原点在世界原点，包围盒在 (9719.8, 11944.3, 18745.1) 起 100 mm 见方，相距 24.26 m。
+    let copy = placed([0.0; 3], None, [9719.8, 11944.3, 18745.1], 100.0);
+    let offset = base_offset(&copy).expect("offset");
+    assert!(!offset.from_elconn);
+    assert!((offset.distance_mm - 24259.42).abs() < 0.01, "{offset:?}");
+    let issue = equipment_base_far_issue(&copy).expect("far base is called out");
+    assert_eq!(
+        issue.rule_id.as_deref(),
+        Some(RULE_EQUIPMENT_BASE_FAR_FROM_GEOMETRY)
+    );
+    assert_eq!(issue.severity, IssueSeverity::Warning);
+    assert_eq!(issue.refno.as_deref(), Some("1_1"));
+    assert!(
+        issue.message.contains("设备原点") && issue.message.contains("24.3 m"),
+        "{}",
+        issue.message
+    );
+
+    // 阈值：刚好 1 m 不点名，过了就点名；4.95 m（AMS 1–5 m 里最远的那台）也点名。
+    assert!(equipment_base_far_issue(&placed([0.0; 3], None, [1000.0, 0.0, 0.0], 10.0)).is_none());
+    let just_over = placed([0.0; 3], None, [1000.2, 0.0, 0.0], 10.0);
+    assert!(
+        equipment_base_far_issue(&just_over)
+            .expect("past 1 m")
+            .message
+            .contains("1.0 m")
+    );
+    assert!(equipment_base_far_issue(&placed([0.0; 3], None, [4950.0, 0.0, 0.0], 10.0)).is_some());
+    // 基准点在盒里、或只离 0.5 m，不点名。
+    assert!(
+        equipment_base_far_issue(&placed([0.0; 3], None, [-10.0, -10.0, -10.0], 20.0)).is_none()
+    );
+    assert!(equipment_base_far_issue(&placed([0.0; 3], None, [500.0, 0.0, 0.0], 10.0)).is_none());
+
+    // 有 ELCONN 就从它量：原点离盒很远而 ELCONN 在盒边上，不点名；反过来点名并写明是 ELCONN。
+    let near_elconn = placed(
+        [0.0; 3],
+        Some([9719.8, 11944.3, 18745.1]),
+        [9719.8, 11944.3, 18745.1],
+        100.0,
+    );
+    assert!(equipment_base_far_issue(&near_elconn).is_none());
+    let far_elconn = placed(
+        [9719.8, 11944.3, 18745.1],
+        Some([0.0; 3]),
+        [9719.8, 11944.3, 18745.1],
+        100.0,
+    );
+    let issue = equipment_base_far_issue(&far_elconn).expect("far ELCONN");
+    assert!(issue.message.contains("ELCONN"), "{}", issue.message);
+    // 非有限的 ELCONN 不算，退到原点（与求解器同一口径）。
+    let nan_elconn = placed(
+        [0.0; 3],
+        Some([f64::NAN, 0.0, 0.0]),
+        [9719.8, 11944.3, 18745.1],
+        100.0,
+    );
+    assert!(!base_offset(&nan_elconn).expect("offset").from_elconn);
+
+    // 缺包围盒或基准点：求解器另有说明，这里不点名。
+    let mut no_box = copy.clone();
+    no_box.bbox = None;
+    assert!(base_offset(&no_box).is_none() && equipment_base_far_issue(&no_box).is_none());
+    let mut no_base = copy.clone();
+    no_base.origin = None;
+    assert!(base_offset(&no_base).is_none() && equipment_base_far_issue(&no_base).is_none());
+}
+
+/// 新版求解器（plant-mbd `495aecd` 起）自己点了名（`equipment.base_far_from_geometry`）时宿主那条不补，一台设备只留
+/// 一条；旧版求解器不说时照补，别的诊断不算点名。
+#[test]
+fn the_solver_s_own_far_base_warning_replaces_the_host_one() {
+    let host = equipment_base_far_issue(&placed([0.0; 3], None, [9719.8, 11944.3, 18745.1], 100.0));
+    assert!(host.is_some());
+    let note = |rule: &str| MbdV2Issue {
+        id: format!("1_1:{rule}:0"),
+        severity: IssueSeverity::Warning,
+        category: IssueCategory::Data,
+        message: "far".to_string(),
+        refno: Some("1_1".to_string()),
+        isoline_idx: None,
+        object_refno: None,
+        rule_id: Some(rule.to_string()),
+    };
+    let mut said = MbdV2PipeData::empty("1_1", "1_1");
+    said.issues.push(note(RULE_SOLVER_EQUIPMENT_BASE_FAR));
+    assert_eq!(equipment_base_far_unsaid(&said, host.clone()), None);
+    let mut other = MbdV2PipeData::empty("1_1", "1_1");
+    other.issues.push(note("equipment.elconn_missing"));
+    assert_eq!(equipment_base_far_unsaid(&other, host.clone()), host);
+    assert_eq!(equipment_base_far_unsaid(&other, None), None);
+}
+
+/// 真库：复制进来、没摆位的设备 24381/103159（原点在世界原点，几何在 24 m 外）。统一入口出的包与直接交求解器的
+/// 逐字段相同；求解器自己点了名（`495aecd` 起）就只有它那一条，旧版求解器不说时最后多宿主这一条。4.95 m 的
+/// 24381/31010 也过了 1 m，同样恰好一条。两版求解器都要跑。
+#[test]
+fn ams_copied_equipment_far_from_its_origin_is_called_out() {
+    let Some(set) = sample_set() else {
+        return;
+    };
+    let rules = MbdTypeRules::defaults();
+    let classified = classify_with(&set, r(24381, 103159), &rules).expect("classifies");
+    let data = layout_classified(&set, &classified, "24381_103159").expect("lays out");
+    let view = equipment_view(&set, &classified).expect("view");
+    assert_eq!(view.elconn_pos, None);
+    assert_eq!(view.origin, Some([0.0, 0.0, 0.0]));
+    let request = ObjectLayoutRequest::new(
+        classified.annotation_type,
+        "24381_103159",
+        classified.subject_wire_refno(),
+        classified.subject_noun.clone(),
+        SOURCE_TO_DESIGN_MM_TO_M,
+    );
+    let solved = layout_object(
+        &request,
+        &InMemoryMbdSource {
+            equipments: vec![view],
+            ..InMemoryMbdSource::default()
+        },
+    )
+    .expect("layout");
+    assert_eq!(data.primitives, solved.primitives);
+    if far_base_notes(&solved) == 1 {
+        eprintln!("solver calls the far base out itself; the host adds nothing");
+        assert_eq!(data.issues, solved.issues);
+    } else {
+        eprintln!("solver says nothing; the host warning is the one note");
+        assert_eq!(data.issues.len(), solved.issues.len() + 1);
+        assert_eq!(data.issues[..solved.issues.len()], solved.issues[..]);
+        let added = data.issues.last().expect("one more issue");
+        assert_eq!(
+            added.rule_id.as_deref(),
+            Some(RULE_EQUIPMENT_BASE_FAR_FROM_GEOMETRY)
+        );
+        assert!(added.message.contains("24.3 m"), "{}", added.message);
+    }
+    assert_eq!(far_base_notes(&data), 1);
+
+    let classified = classify_with(&set, r(24381, 31010), &rules).expect("classifies");
+    let data = layout_classified(&set, &classified, "24381_31010").expect("lays out");
+    let view = equipment_view(&set, &classified).expect("view");
+    let offset = base_offset(&view).expect("offset");
+    assert!(
+        offset.distance_mm > 4900.0 && offset.distance_mm < 5000.0,
+        "{offset:?}"
+    );
+    assert_eq!(far_base_notes(&data), 1, "{:?}", data.issues);
+}
+
+/// 数据包里「基准点离设备太远」的条数（求解器的与宿主的合计）。
+fn far_base_notes(data: &MbdV2PipeData) -> usize {
+    data.issues
+        .iter()
+        .filter(|issue| {
+            matches!(
+                issue.rule_id.as_deref(),
+                Some(RULE_EQUIPMENT_BASE_FAR_FROM_GEOMETRY | RULE_SOLVER_EQUIPMENT_BASE_FAR)
+            )
+        })
+        .count()
 }

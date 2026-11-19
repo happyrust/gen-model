@@ -52,9 +52,19 @@
 //! [`layout_pipe`]，不判型、按 EM4 出图。设备两类读真视图（[`equipment_view`]：
 //! [`super::equipment_query::query_equipment`] + 判型说明）进 `layout_object`，土建 / 建筑同样（[`civil_view`]：
 //! [`super::civil_query::query_civil_with`]，按标注类型取土建或建筑的数），支架三类同样（[`support_view`]：
-//! [`super::support_query::query_support`]）。只有归属的占位视图（[`stub_source`]）只留给要「只看归属」的调用方。
+//! [`super::support_query::query_support`]；EM4 支架按 HANG 的 HREF 补取管道附件时宿主另补一条 info，点名认了哪几个，
+//! [`support_pipe_atta_by_href_issue`]）。只有归属的占位视图（[`stub_source`]）只留给要「只看归属」的调用方。
 //! `meta.source_version`：管道取 BRAN 的读取版本（所在库与读过的各库，与 `layout_pipe` 同一口径），其余类型取
 //! 归属对象所在的库。
+//!
+//! 设备的基准点离自己的几何超过 1 m 时，新版求解器（plant-mbd `495aecd` 起）不画从它量起的定位类图元，自己点名；
+//! 它没点名（配旧版求解器）时宿主在数据包里补一条 warning（[`equipment_base_far_issue`]），一台设备只留一条。
+//!
+//! 没有东西可标不是错误：空支管（库里没有成员）视图照给，求解器答零图元 + `data.empty_branch`
+//! （[`super::branch_query_for_layout`]）；支架整包没有图元、求解器又没说为什么空时宿主补一条清点子树的说明
+//! （[`support_empty_package_issue`]）。
+//!
+//! 没有截面的 STWALL / WALL 作为土建归属对象时不交求解器，回空包和一条说明（[`RULE_CIVIL_WALL_WITHOUT_SOLID`]）。
 
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
@@ -64,16 +74,21 @@ use e3d_io::refno::RefNo;
 use e3d_model::category::{RouteDiscipline, route_discipline};
 use e3d_model::udet::UdetCatalog;
 use plant_mbd::{
-    AnnotationType, CivilQueryResult, EquipmentQueryResult, InMemoryMbdSource, MbdV2PipeData,
-    MbdV2Subject, ObjectLayoutRequest, SupportQueryResult, layout_object,
+    AnnotationType, CivilQueryResult, EquipmentQueryResult, GeometrySpace, InMemoryMbdSource,
+    IssueCategory, IssueSeverity, MbdV2Issue, MbdV2Meta, MbdV2PipeData, MbdV2Subject,
+    ObjectLayoutRequest, SupportQueryResult, layout_object,
 };
 
+use super::civil_faces::wall_without_solid;
 use super::civil_query::{CivilMode, CivilQueryError, DoorRule, query_civil_with};
-use super::equipment_query::{EquipmentQueryError, query_equipment};
+use super::equipment_query::{EquipmentQueryError, base_offset, query_equipment};
 use super::host::{self, ChainLink, HostError, noun_of, soft};
-use super::support_query::{SupportQueryError, name_index, named_exactly, query_support};
+use super::support_query::{
+    SupportQueryError, empty_package_note, href_fallback_note, name_index, named_exactly,
+    query_support,
+};
 use super::{
-    BranchQueryError, SOURCE_TO_DESIGN_MM_TO_M, branch_query_with_diameters, pipe_source_version,
+    BranchQueryError, SOURCE_TO_DESIGN_MM_TO_M, branch_query_for_layout, pipe_source_version,
     wire_refno,
 };
 use crate::options::{
@@ -1027,8 +1042,8 @@ pub fn layout_classified(
     );
     if classified.kind == SubjectKind::Pipe {
         // 管道也走统一入口：EM9 的仪表管规则与表单缺省（字高比例 3.0 等）由标注类型带进去，
-        // `/pipe/{refno}` 别名照旧按 EM4 出图。
-        let queried = branch_query_with_diameters(set, classified.subject_refno)
+        // `/pipe/{refno}` 别名照旧按 EM4 出图。空支管不是错误，视图照给（`branch_query_for_layout`）。
+        let queried = branch_query_for_layout(set, classified.subject_refno)
             .map_err(ObjectQueryError::Pipe)?;
         let source = InMemoryMbdSource {
             branches: vec![queried.result],
@@ -1042,19 +1057,36 @@ pub fn layout_classified(
         data.meta.source_version = Some(pipe_source_version(queried.source_version));
         return Ok(data);
     }
+    if classified.annotation_type == AnnotationType::Civil
+        && wall_without_solid(&set.element(classified.subject_refno))
+    {
+        return wall_without_solid_package(set, classified, input_refno);
+    }
+    // 支架整包没有图元时要补的那句清点，趁视图还在手里先写好。
+    let mut support_inventory = None;
+    // 设备基准点离几何太远的那句话，同样趁视图在手先写好。
+    let mut far_base = None;
     let source = match classified.kind {
-        SubjectKind::Equipment => InMemoryMbdSource {
-            equipments: vec![equipment_view(set, classified)?],
-            ..InMemoryMbdSource::default()
-        },
+        SubjectKind::Equipment => {
+            let view = equipment_view(set, classified)?;
+            far_base = equipment_base_far_issue(&view);
+            InMemoryMbdSource {
+                equipments: vec![view],
+                ..InMemoryMbdSource::default()
+            }
+        }
         SubjectKind::Civil => InMemoryMbdSource {
             civils: vec![civil_view(set, classified)?],
             ..InMemoryMbdSource::default()
         },
-        SubjectKind::Support => InMemoryMbdSource {
-            supports: vec![support_view(set, classified)?],
-            ..InMemoryMbdSource::default()
-        },
+        SubjectKind::Support => {
+            let view = support_view(set, classified)?;
+            support_inventory = Some(empty_package_note(&view));
+            InMemoryMbdSource {
+                supports: vec![view],
+                ..InMemoryMbdSource::default()
+            }
+        }
         _ => stub_source(classified),
     };
     let mut data =
@@ -1062,6 +1094,102 @@ pub fn layout_classified(
             refno: classified.subject_refno,
             message,
         })?;
+    if let Some(inventory) = support_inventory
+        && let Some(issue) = support_empty_package_issue(&data, inventory)
+    {
+        data.issues.push(issue);
+    }
+    let far_base = equipment_base_far_unsaid(&data, far_base);
+    data.issues.extend(far_base);
+    data.meta.source_version = Some(host::source_version(set, classified.subject_refno.dbno())?);
+    if let Some(view) = source.supports.first() {
+        data.issues.extend(support_pipe_atta_by_href_issue(
+            classified.annotation_type,
+            view,
+        ));
+    }
+    Ok(data)
+}
+
+/// 支架整包没有图元时宿主补的说明（Info）的规则号。
+pub const RULE_SUPPORT_EMPTY_PACKAGE: &str = "adapter.support_empty_package";
+/// 求解器「支架没有一个元素成构件」的规则号（plant-mbd `support::em9::RULE_NO_PARTS`）：它已经把话说了。
+const RULE_SUPPORT_NO_PARTS: &str = "support.no_parts";
+/// 求解器「整包没有图元」的说明（plant-mbd `support::plane_layout::RULE_NOTHING_TO_ANNOTATE`，`d31a989` 起有）：
+/// 能用的构件几个、因缺几何跳过几个、点附件几个，同样是在说为什么空。按字面比，旧版求解器里没有这个常量。
+const RULE_SUPPORT_NOTHING_TO_ANNOTATE: &str = "support.nothing_to_annotate";
+
+/// 支架的数据包一个图元都没有、求解器又没说为什么空（[`RULE_SUPPORT_NO_PARTS`] /
+/// [`RULE_SUPPORT_NOTHING_TO_ANNOTATE`]）时，补一条 Info：`inventory` 是 [`empty_package_note`] 清点的子树。有图元、
+/// 或求解器已经说了，给 `None`——一个空包只留一条「为什么空」。
+///
+/// 2026-11-11 全量扫描里 AMS 有 197 条这样的空包（EM4：型钢都没有截面 146 条、子树里没有可标注的构件 44 条；EM9
+/// 仪表管支架：REST 下只有一个管夹 6 条、空 REST 1 条——最后这条求解器已有 `support.no_parts`），页面上是「什么都
+/// 没有、也没有一句原因」。新版求解器对前 196 条也出了 `support.nothing_to_annotate`，这句清点只在配旧版求解器
+/// （现网 `47eb83e` 没有那条说明）时出。
+pub fn support_empty_package_issue(data: &MbdV2PipeData, inventory: String) -> Option<MbdV2Issue> {
+    if !data.primitives.is_empty()
+        || data.issues.iter().any(|issue| {
+            matches!(
+                issue.rule_id.as_deref(),
+                Some(RULE_SUPPORT_NO_PARTS | RULE_SUPPORT_NOTHING_TO_ANNOTATE)
+            )
+        })
+    {
+        return None;
+    }
+    let subject = data.branch_refno.clone();
+    Some(MbdV2Issue {
+        id: format!("{subject}:{RULE_SUPPORT_EMPTY_PACKAGE}:0"),
+        severity: IssueSeverity::Info,
+        category: IssueCategory::Data,
+        message: inventory,
+        refno: Some(subject),
+        isoline_idx: None,
+        object_refno: None,
+        rule_id: Some(RULE_SUPPORT_EMPTY_PACKAGE.to_string()),
+    })
+}
+
+/// 没有截面的墙（[`wall_without_solid`]）作为土建归属对象时宿主回的空包里那条 Info 的规则号。
+pub const RULE_CIVIL_WALL_WITHOUT_SOLID: &str = "adapter.civil_wall_without_solid";
+
+/// 没有截面（`SPRE` 没设）的 STWALL / WALL 作为土建归属对象（[`wall_without_solid`]）：不交求解器，回一个空包——信封
+/// 与求解器的非管道包同样写（`annotation_type`、`subject`、`meta.layout_mode` = 标注类型、`meta.coverage` 声明了但
+/// 是空的），带一条 Info 说明为什么不标。
+///
+/// 交给求解器的话，墙面是 [`super::civil_faces::civil_shape_of`] 在这种墙上退回的 DESP 矩形，会按一堵凭空的墙标出
+/// 厚度、标高与局部坐标系（AMS 的模板墙 15201/379 原先出 35 个图元）；PML 土建窗体在这种墙上什么都不画。建筑窗体本来
+/// 就不标墙（求解器答空包 + `civil.arch_floor_only`），不走这里。
+fn wall_without_solid_package(
+    set: &Arc<DbSet>,
+    classified: &Classified,
+    input_refno: &str,
+) -> Result<MbdV2PipeData, ObjectQueryError> {
+    let subject = classified.subject_wire_refno();
+    let mut data = MbdV2PipeData::empty(input_refno, subject.clone());
+    data.annotation_type = Some(classified.annotation_type);
+    data.subject = Some(classified.subject());
+    data.meta = MbdV2Meta {
+        geometry_space: GeometrySpace::SourceMm,
+        source_to_design: Some(SOURCE_TO_DESIGN_MM_TO_M),
+        layout_mode: Some(classified.annotation_type.wire_name().to_string()),
+        coverage: Some(Vec::new()),
+        ..MbdV2Meta::default()
+    };
+    data.issues.push(MbdV2Issue {
+        id: format!("{subject}:{RULE_CIVIL_WALL_WITHOUT_SOLID}:0"),
+        severity: IssueSeverity::Info,
+        category: IssueCategory::Data,
+        message: format!(
+            "{} {subject} 没有截面（SPRE 没设）：在 E3D 里没有实体，不标——PML 土建窗体在这种墙上读不出厚度，不出图",
+            classified.subject_noun
+        ),
+        refno: Some(subject.clone()),
+        isoline_idx: None,
+        object_refno: None,
+        rule_id: Some(RULE_CIVIL_WALL_WITHOUT_SOLID.to_string()),
+    });
     data.meta.source_version = Some(host::source_version(set, classified.subject_refno.dbno())?);
     Ok(data)
 }
@@ -1075,6 +1203,58 @@ pub fn equipment_view(
     let mut view = query_equipment(set, classified.subject_refno)?;
     view.issues.splice(0..0, classified.notes.iter().cloned());
     Ok(view)
+}
+
+/// 设备标注的基准点离设备几何太远时宿主补的说明（Warning）的规则号（[`equipment_base_far_issue`]）。
+pub const RULE_EQUIPMENT_BASE_FAR_FROM_GEOMETRY: &str = "adapter.equipment_base_far_from_geometry";
+/// 基准点离设备包围盒超过这么远（mm）才点名（决定 #34，与求解器 `equipment.base_far_from_geometry` 同一阈值）。
+pub const EQUIPMENT_BASE_FAR_MM: f64 = 1000.0;
+/// 求解器自己的「基准点离设备本体太远」（plant-mbd `equipment::RULE_BASE_FAR_FROM_GEOMETRY`，`495aecd` 起有）：
+/// 它出了，宿主那条就不补（[`equipment_base_far_unsaid`]）。按字面比，旧版求解器里没有这个常量。
+pub const RULE_SOLVER_EQUIPMENT_BASE_FAR: &str = "equipment.base_far_from_geometry";
+
+/// 设备的基准点（第一个 ELCONN，否则设备原点）离自己几何的包围盒超过 [`EQUIPMENT_BASE_FAR_MM`] 时补一条 Warning，
+/// 写明距离与基准点取的是什么；图元不动——旧版求解器的设备名、坐标块、定位尺寸、偏转角照 PML 都从基准点量。没超过、
+/// 基准点或包围盒缺一个（求解器另有说明）给 `None`。
+///
+/// AMS 全部 1163 台设备里超过 1 m 的 88 台；超过 5 m 的 68 台全是仪表站点里没有 ELCONN 的 EM9 设备（5.9–27.7 m，
+/// 65 台名字是复制件、3 台无名，23 台原点正好在世界原点），标注围着原点摆、离设备十几二十米；1–5 m 的 20 台
+/// （2026-11-12 核对：这 68 台的实体图元在 SPAMAP 里都有条目，e3d-model 给它们建的网格也都在包围盒里）。
+pub fn equipment_base_far_issue(view: &EquipmentQueryResult) -> Option<MbdV2Issue> {
+    let offset = base_offset(view).filter(|offset| offset.distance_mm > EQUIPMENT_BASE_FAR_MM)?;
+    let base = if offset.from_elconn {
+        "第一个电气连接点（ELCONN）"
+    } else {
+        "设备原点（没有电气连接点）"
+    };
+    let subject = view.subject_refno.clone();
+    Some(MbdV2Issue {
+        id: format!("{subject}:{RULE_EQUIPMENT_BASE_FAR_FROM_GEOMETRY}:0"),
+        severity: IssueSeverity::Warning,
+        category: IssueCategory::Data,
+        message: format!(
+            "标注的基准点取的是{base}，离设备几何的包围盒 {:.1} m：设备名、坐标块、定位尺寸与偏转角都从这一点量（照 \
+             PML），会摆在离设备很远的地方。多半是复制进来的设备没有摆位，请在模型里核对",
+            offset.distance_mm / 1000.0
+        ),
+        refno: Some(subject),
+        isoline_idx: None,
+        object_refno: None,
+        rule_id: Some(RULE_EQUIPMENT_BASE_FAR_FROM_GEOMETRY.to_string()),
+    })
+}
+
+/// 宿主那条 [`equipment_base_far_issue`] 还要不要补：数据包里求解器已经点了名（[`RULE_SOLVER_EQUIPMENT_BASE_FAR`]，
+/// 它同时不画从基准点量起的定位类图元）就不补，一台设备只留一条；旧版求解器不说，照补。
+pub fn equipment_base_far_unsaid(
+    data: &MbdV2PipeData,
+    issue: Option<MbdV2Issue>,
+) -> Option<MbdV2Issue> {
+    let said = data
+        .issues
+        .iter()
+        .any(|said| said.rule_id.as_deref() == Some(RULE_SOLVER_EQUIPMENT_BASE_FAR));
+    issue.filter(|_| !said)
 }
 
 /// 土建 / 建筑的真视图：[`query_civil_with`] 按标注类型取数（建筑只给 NXTR、楼板旁的墙带门，门规则取
@@ -1100,6 +1280,34 @@ pub fn support_view(
     classified: &Classified,
 ) -> Result<SupportQueryResult, ObjectQueryError> {
     Ok(query_support(set, classified)?)
+}
+
+/// EM4 支架的管道附件按 HANG 的 HREF 补取时宿主补的说明（Info）的规则号（[`support_pipe_atta_by_href_issue`]）。
+pub const RULE_SUPPORT_PIPE_ATTA_BY_HREF: &str = "adapter.support_pipe_atta_by_href";
+
+/// EM4 支架按名字一个管道附件都没取到、改按 HANG 的 `HREF` 补取了（`support_query` 模块文档「管道附件」）时补一条
+/// Info，点名认了哪几个（[`href_fallback_note`]）；别的支架、别的类型给 `None`。这是对 PML 的放宽：PML 只认名字
+/// （`suiSupport.addattatopartobjects`，`suiSupport.pmlobj:3712-3713`），在没有管道附件的支架上出错停画（读代码推断），
+/// 补取之后管道信息、中心标识与找墙照常出。
+///
+/// AMS 的 2207 个 EM4 支架里补取的 59 个（118 个可标注候选），HREF 所指的 ATTA 都读得到 SPREF、都在 BRAN 下（51 个
+/// 认 1 个、5 个认 2 个、2 个认 4 个、1 个认 5 个）；133 个无名支架的 HANG 都没有指着 ATTA（2026-11-12 核对）。
+pub fn support_pipe_atta_by_href_issue(
+    annotation_type: AnnotationType,
+    view: &SupportQueryResult,
+) -> Option<MbdV2Issue> {
+    let message = href_fallback_note(annotation_type, view)?;
+    let subject = view.subject_refno.clone();
+    Some(MbdV2Issue {
+        id: format!("{subject}:{RULE_SUPPORT_PIPE_ATTA_BY_HREF}:0"),
+        severity: IssueSeverity::Info,
+        category: IssueCategory::Data,
+        message,
+        refno: Some(subject),
+        isoline_idx: None,
+        object_refno: None,
+        rule_id: Some(RULE_SUPPORT_PIPE_ATTA_BY_HREF.to_string()),
+    })
 }
 
 /// 归属对象的占位视图：只有 refno / noun / NAME，判型的 `notes` 进 `issues`。设备、土建、支架都已走真视图
