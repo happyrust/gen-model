@@ -49,6 +49,7 @@
   </nav>
   <div class="top-right">
     <div class="select-wrap"><select id="target-server-select" onchange="onServerSelectChange(this.value)" aria-label="当前管理的服务器"></select></div>
+    <div class="select-wrap site-select-wrap hidden" id="site-select-wrap"><select id="target-site-select" onchange="onSiteSelectChange(this.value)" aria-label="当前管理的站点"></select></div>
     <button onclick="openSiteModal()" aria-label="创建站点" data-tip="创建站点：给还没配置过的服务器做首次配置"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg><span class="top-add-label">创建站点</span></button>
     <button class="icon-btn" id="btn-theme" onclick="toggleTheme()" aria-label="切换深浅色" data-tip="切到深色"><svg class="ico" aria-hidden="true"><use id="theme-ico" href="#i-moon"/></svg></button>
     <button class="icon-btn" onclick="openTokenModal()" aria-label="访问令牌" data-tip="访问令牌"><svg class="ico" aria-hidden="true"><use href="#i-key"/></svg></button>

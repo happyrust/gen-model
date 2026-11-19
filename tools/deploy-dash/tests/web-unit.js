@@ -2382,6 +2382,344 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   });
 }
 
+// ── 站点这一层（Spec 042）：每台服务器记住当前站点、读站点清单、侧栏和下拉框怎么画、站点打不开了回到默认站点 ──
+{
+  const srv = read('c0-servers.js'), core = read('c1-core.js'), stat = read('c2-status.js');
+  const OTHER = 'http://10.0.0.9:8600';
+  const KEY = 'aios_dash_cur_sites';
+  const fakeStorage = bag => ({
+    getItem: k => (Object.prototype.hasOwnProperty.call(bag, k) ? bag[k] : null),
+    setItem: (k, v) => { bag[k] = String(v); },
+    removeItem: k => { delete bag[k]; }
+  });
+  const store = {};
+  const tipOf = {};
+  const selWrap = {
+    getAttribute: k => (k in tipOf ? tipOf[k] : null),
+    setAttribute: (k, v) => { tipOf[k] = String(v); },
+    hasAttribute: k => k in tipOf,
+    removeAttribute: k => { delete tipOf[k]; }
+  };
+  const els = {
+    'target-site-select': { innerHTML: '', value: '', parentElement: selWrap },
+    'site-select-wrap': { hidden: false },
+    'cfg-target-label': { textContent: '' }
+  };
+  const calls = [], toasts = [], switches = [];
+  let painted = 0;
+  let answer = async () => ({ schema: 1, sites: [] });
+  const sv = vm.createContext({
+    console,
+    location: { origin: 'http://10.0.0.5:8600', host: '10.0.0.5:8600' },
+    localStorage: fakeStorage(store),
+    CUR_SITES_KEY: KEY,
+    HIST_KEY_PREFIX: 'aios_dash_hist:',
+    activeBase: '',
+    curSite: '',
+    siteRows: null,
+    sitesSeq: 0,
+    switchEpoch: 0,
+    agentInfo: null,
+    activeSiteInfo: null,
+    fleetCache: {},
+    byId: id => els[id] || null,
+    setHidden: (id, hide) => { if (els[id]) els[id].hidden = !!hide; },
+    hostOf: b => String(b || '').replace(/^https?:\/\//, ''),
+    toast: (msg, kind) => { toasts.push(kind + '|' + msg); },
+    renderFleetSidebar: () => { painted++; },
+    switchTargetServer: (base, tok, site) => { switches.push([base, tok === undefined ? '-' : tok, site].join('|')); },
+    api: async (p, o, base) => { calls.push({ p, o, base }); return answer(p); }
+  });
+  for (const name of ['isSiteName', 'loadCurSites', 'rememberedSite', 'rememberSite', 'siteMarkHtml', 'hasSitesCap', 'shownSites', 'siteKey', 'siteTitle',
+    'curSiteName', 'siteRowInfo', 'siteKidsHtml', 'renderSiteSelect', 'cfgTargetText', 'renderSiteLevel', 'loadSites', 'settleCurSite', 'leaveLostSite', 'switchSite']) {
+    vm.runInContext(grab(srv, name), sv);
+  }
+  for (const name of ['esc', 'icon', 'setTip']) vm.runInContext(grab(core, name), sv);
+  for (const name of ['siteGone', 'siteGoneWhy', 'histKey']) vm.runInContext(grab(stat, name), sv);
+
+  const A = { name: 'PLANT-A', is_default: true, state: 'configured', dir: '', ports: { database: 8009, backend: 3100, rs_server: 3200, frontend: 3101 }, version: '1.4.0', services: { enabled: 4, ok: 4 } };
+  const B = { name: 'PLANT-B', is_default: false, state: 'configured', dir: 'PLANT-B', ports: { database: 8019, backend: 3110, rs_server: 3210, frontend: 3111 }, version: '1.4.0', services: { enabled: 4, ok: 2 } };
+  const GONE = { name: '旧站', is_default: false, state: 'missing', dir: '旧站', ports: null, version: '', services: null };
+  const BLANK = { name: '', is_default: true, state: 'unconfigured', dir: '', ports: null, version: '', services: null };
+
+  // 名字：. 和 .. 要挡掉，浏览器会把路径里的这两段化简掉，请求就落到默认站点上了
+  const names = ['PLANT-B', '二期 A', 'a.b', 'x'.repeat(64), '库'.repeat(64), '', ' x', 'x ', '.', '..', 'a/b', 'a\\b', 'a"b', 'a\nb', 'x'.repeat(65), '库'.repeat(65), null, 5];
+  eq('站点名 哪些像、哪些不像', names.map(n => (sv.isSiteName(n) ? 1 : 0)).join(''), '111110000000000000');
+
+  eq('当前站点的记忆 什么都没存：默认站点', sv.rememberedSite('') + '|' + sv.rememberedSite(OTHER), '|');
+  sv.rememberSite('', 'PLANT-B');
+  sv.rememberSite(OTHER, '二期 A');
+  eq('当前站点的记忆 每台服务器各记各的', sv.rememberedSite('') + '|' + sv.rememberedSite(OTHER), 'PLANT-B|二期 A');
+  eq('当前站点的记忆 存的是一份 JSON，本页所在的服务器记在 local 下', store[KEY], JSON.stringify({ local: 'PLANT-B', [OTHER]: '二期 A' }));
+  sv.rememberSite('', '');
+  eq('当前站点的记忆 回到默认站点就是不记', store[KEY], JSON.stringify({ [OTHER]: '二期 A' }));
+  sv.rememberSite(OTHER, '..');
+  eq('当前站点的记忆 不像站点名的不记，原来记着的也清掉', store[KEY], '{}');
+  for (const [raw, what] of [['不是 JSON', '不是 JSON'], ['[1,2]', '是个数组'], ['{"local":"a/b"}', '名字带斜杠'], ['{"local":5}', '名字不是字符串'], ['null', '是 null']]) {
+    store[KEY] = raw;
+    eq('当前站点的记忆 存的东西坏了（' + what + '）：当默认站点', sv.rememberedSite(''), '');
+  }
+  store[KEY] = '{"local":"PLANT-B"}';
+  eq('当前站点的记忆 不拿对象自带的属性当记忆', sv.rememberedSite('constructor') + '|' + sv.rememberedSite('__proto__'), '|');
+  delete store[KEY];
+
+  const count = rows => { sv.siteRows = rows; return sv.shownSites().length; };
+  eq('站点清单 显示几条：没有清单、空清单、只有一个没配置的默认站点都不显示', [count(null), count([]), count([BLANK]), count([A]), count([A, B]), count([BLANK, B])].join(','), '0,0,0,1,2,2');
+  eq('站点清单 一行对应的当前站点取值：默认站点是空串', [sv.siteKey(A), sv.siteKey(B), sv.siteKey(BLANK), sv.siteKey(null)].join('|'), '|PLANT-B||');
+  sv.siteRows = [A, B];
+  eq('当前站点的名字 默认站点从清单里取', sv.curSiteName(), 'PLANT-A');
+  sv.curSite = 'PLANT-B';
+  eq('当前站点的名字 别的站点就是它的名字', sv.curSiteName(), 'PLANT-B');
+  sv.curSite = '';
+  sv.siteRows = null;
+  eq('当前站点的名字 没有清单：不知道', sv.curSiteName(), '');
+
+  const info = row => { const i = sv.siteRowInfo(row); return i.health + '|' + i.word; };
+  sv.siteRows = [A, B, GONE];
+  sv.curSite = 'PLANT-B';
+  sv.activeSiteInfo = { name: 'PLANT-B', health: 'busy', word: '启动中', full: '正在启动' };
+  eq('站点行 当前站点用眼前这份状态', info(B), 'busy|启动中');
+  sv.fleetCache = { '': { name: 'PLANT-A', health: 'warn', word: '3/4', full: '部分正常 3/4' } };
+  eq('站点行 默认站点用探测到的（和服务器那一行一致）', info(A), 'warn|3/4');
+  sv.fleetCache = {};
+  eq('站点行 默认站点还没探测到：用清单里的数', info(A), 'ok|4/4');
+  sv.activeSiteInfo = null;
+  eq('站点行 别的站点：部分正常', info(B), 'warn|2/4');
+  eq('站点行 一个都不正常', info(Object.assign({}, B, { services: { enabled: 4, ok: 0 } })), 'stopped|0/4');
+  eq('站点行 没有启用的服务', info(Object.assign({}, B, { services: { enabled: 0, ok: 0 } })), 'idle|—');
+  eq('站点行 还没采到状态', info(Object.assign({}, B, { services: null })), 'idle|—');
+  eq('站点行 文件夹不在了', info(GONE), 'bad|目录丢失');
+  eq('站点行 未配置', info(BLANK), 'idle|未配置');
+  sv.activeBase = OTHER;
+  sv.fleetCache = { [OTHER]: { health: 'ok', word: '4/4' }, '': { health: 'bad', word: '离线' } };
+  eq('站点行 当前服务器是另一台：默认站点取那一台探测到的', info(A), 'ok|4/4');
+  sv.activeBase = '';
+  sv.fleetCache = {};
+
+  sv.siteRows = null;
+  eq('侧栏站点行 代理没有多站点能力：不画', sv.siteKidsHtml(), '');
+  sv.siteRows = [BLANK];
+  eq('侧栏站点行 只有一个还没配置的默认站点：不画', sv.siteKidsHtml(), '');
+  sv.siteRows = [A];
+  sv.curSite = '';
+  let kh = sv.siteKidsHtml();
+  eq('侧栏站点行 只有一个站点：一条，是当前站点，不标「默认」',
+    [kh.split('<button').length - 1, kh.includes('class="site-kid active"'), kh.includes('aria-current="true"'), kh.includes('>PLANT-A<'), kh.includes('默认')].join('|'), '1|true|true|true|false');
+  sv.siteRows = [A, B, GONE];
+  sv.curSite = 'PLANT-B';
+  kh = sv.siteKidsHtml();
+  const cut = kh.split('<button').slice(1);
+  eq('侧栏站点行 三个站点：三条，默认站点排第一并标「默认」', [cut.length, cut[0].includes('data-site=""'), cut[0].includes('>默认</span>'), cut[1].includes('>默认</span>')].join('|'), '3|true|true|false');
+  eq('侧栏站点行 当前站点高亮，别的不高亮',
+    [cut[0].includes('aria-current'), cut[1].includes('class="site-kid active" data-site="PLANT-B" aria-current="true"'), cut[2].includes('aria-current')].join('|'), 'false|true|false');
+  eq('侧栏站点行 文件夹不在了的：置灰、点不了，提示里说怎么办',
+    [cut[2].includes('class="site-kid gone" data-site="旧站" aria-disabled="true"'), cut[2].includes('>目录丢失</span>'), cut[2].includes('放回原处')].join('|'), 'true|true|true');
+  eq('侧栏站点行 提示里有四个端口', cut[1].includes('数据库 8019 · 后端 3110 · rs-server 3210 · 前端 3111'), true);
+  sv.siteRows = [A, Object.assign({}, B, { name: "<b>&'x" })];
+  kh = sv.siteKidsHtml();
+  eq('侧栏站点行 名字里的尖括号、引号都转义', [kh.includes('<b>'), kh.includes('data-site="&lt;b&gt;&amp;&#39;x"'), kh.includes('>&lt;b&gt;&amp;&#39;x<')].join('|'), 'false|true|true');
+
+  const sel = els['target-site-select'];
+  sv.siteRows = [A];
+  sv.curSite = '';
+  sv.renderSiteSelect();
+  eq('站点下拉框 只有一个站点：不出现', [els['site-select-wrap'].hidden, sel.innerHTML, selWrap.hasAttribute('data-tip')].join('|'), 'true||false');
+  sv.siteRows = [A, B, GONE];
+  sv.curSite = 'PLANT-B';
+  sv.renderSiteSelect();
+  eq('站点下拉框 两个以上站点：出现，选着当前站点', [els['site-select-wrap'].hidden, sel.value, selWrap.getAttribute('data-tip')].join('|'), 'false|PLANT-B|现在看的是站点 PLANT-B');
+  eq('站点下拉框 各项的写法：默认站点标出来，文件夹不在了的选不了', sel.innerHTML,
+    '<option value="">PLANT-A（默认）</option><option value="PLANT-B">PLANT-B</option><option value="旧站" disabled>旧站（目录丢失）</option>');
+  sv.curSite = '';
+  sv.renderSiteSelect();
+  eq('站点下拉框 看着默认站点：选着空值那一项，提示里是它的工程名', [sel.value, selWrap.getAttribute('data-tip')].join('|'), '|现在看的是站点 PLANT-A');
+
+  sv.siteRows = [A];
+  eq('设置页的目标 只有一个站点：只写服务器，和以前一样', sv.cfgTargetText(), '当前面板 (10.0.0.5:8600)');
+  sv.siteRows = [A, B];
+  eq('设置页的目标 两个以上站点：接着写明站点', sv.cfgTargetText(), '当前面板 (10.0.0.5:8600) · 站点 PLANT-A');
+  sv.activeBase = OTHER;
+  sv.curSite = 'PLANT-B';
+  eq('设置页的目标 另一台服务器上的另一个站点', sv.cfgTargetText(), '10.0.0.9:8600 · 站点 PLANT-B');
+  sv.activeBase = '';
+  sv.curSite = '';
+
+  const gone = (site, e) => { sv.curSite = site; const r = sv.siteGone(e); sv.curSite = ''; return r; };
+  eq('站点打不开 看着默认站点时不算', gone('', { status: 404, code: 'site_not_found' }), false);
+  eq('站点打不开 site_not_found', gone('B', { status: 404, code: 'site_not_found' }), true);
+  eq('站点打不开 老代理不认带站点的路径（not_found）', gone('B', { status: 404, code: 'not_found' }), true);
+  eq('站点打不开 别的情况都不算',
+    [gone('B', { status: 404 }), gone('B', { status: 500, code: 'internal' }), gone('B', { status: 409, code: 'site_exists' }), gone('B', null), gone('B', new Error('网络断了'))].join('|'),
+    'false|false|false|false|false');
+  eq('站点打不开 site_not_found：照用代理说的原因', sv.siteGoneWhy({ status: 404, code: 'site_not_found', message: '这台机器上没有叫「B」的站点' }), '这台机器上没有叫「B」的站点');
+  eq('站点打不开 老代理：说它只有默认站点', sv.siteGoneWhy({ status: 404, code: 'not_found', message: '没有这个接口' }), '这台服务器上的代理版本较老，只有默认站点');
+  sv.curSite = 'PLANT-B';
+  sv.leaveLostSite('这台机器上没有叫「PLANT-B」的站点');
+  eq('站点打不开 提示是原因加一句「已回到默认站点」，然后换到默认站点', toasts.join() + ' / ' + switches.join(), 'warn|这台机器上没有叫「PLANT-B」的站点。已回到默认站点 / |-|');
+  toasts.length = 0;
+  switches.length = 0;
+  sv.curSite = '';
+  sv.leaveLostSite('x');
+  eq('站点打不开 本来就在默认站点：不提示也不换', toasts.length + switches.length, 0);
+
+  const hk = (base, site) => { sv.activeBase = base; sv.curSite = site; const k = sv.histKey(); sv.activeBase = ''; sv.curSite = ''; return k; };
+  eq('历史曲线的键 默认站点和以前一样', hk('', '') + ' ' + hk(OTHER, ''), 'aios_dash_hist:local aios_dash_hist:' + OTHER);
+  eq('历史曲线的键 别的站点各存各的，不分大小写', hk('', 'PLANT-B') + ' ' + hk(OTHER, 'Plant-B'), 'aios_dash_hist:local|plant-b aios_dash_hist:' + OTHER + '|plant-b');
+
+  sv.curSite = 'PLANT-B';
+  sv.switchSite('PLANT-B');
+  eq('切换站点 已经是它：什么都不做', switches.length, 0);
+  sv.switchSite('PLANT-C');
+  sv.switchSite('');
+  sv.switchSite('..');
+  eq('切换站点 走换服务器那条路，服务器不变；不像站点名的当默认站点', switches.join(' '), '|-|PLANT-C |-| |-|');
+  switches.length = 0;
+  sv.curSite = '';
+  sv.switchSite('..');
+  eq('切换站点 看着默认站点时给了个不像站点名的：不动', switches.length, 0);
+
+  asyncCases.push(async () => {
+    const reset = (site, rows) => {
+      sv.curSite = site;
+      sv.siteRows = rows;
+      calls.length = 0;
+      toasts.length = 0;
+      switches.length = 0;
+      painted = 0;
+      delete store[KEY];
+    };
+    reset('', null);
+    sv.agentInfo = null;
+    await sv.loadSites();
+    eq('读站点清单 代理信息还没到：不发请求', calls.length, 0);
+
+    sv.agentInfo = { schema: 1, caps: ['jobs', 'config'] };
+    await sv.loadSites();
+    eq('读站点清单 老代理（没有 sites.v1）：不发请求，不重画', [calls.length, painted, sv.siteRows].join('|'), '0|0|');
+    sv.siteRows = [A, B];
+    await sv.loadSites();
+    eq('读站点清单 这个地址上换成了老代理：清单收掉，站点这一层不再显示', [calls.length, painted, sv.siteRows].join('|'), '0|1|');
+
+    reset('', null);
+    sv.agentInfo = { schema: 1, caps: ['jobs', 'sites.v1'] };
+    answer = async () => ({ schema: 1, agent_version: '1.4.0', sites: [A, B] });
+    await sv.loadSites();
+    eq('读站点清单 有 sites.v1：问 /v1/sites，不弹令牌框', [calls.length, calls[0].p, calls[0].o.silentAuth, calls[0].base].join('|'), '1|/v1/sites|true|');
+    eq('读站点清单 读到了：记下来并重画', [sv.siteRows.map(r => r.name).join(','), painted, els['cfg-target-label'].textContent].join('|'),
+      'PLANT-A,PLANT-B|1|当前面板 (10.0.0.5:8600) · 站点 PLANT-A');
+
+    let release = null;
+    answer = () => new Promise(r => { release = () => r({ schema: 1, sites: [A] }); });
+    const late = sv.loadSites();
+    sv.switchEpoch++;
+    release();
+    await late;
+    eq('读站点清单 等的时候换了服务器或站点：这份答复不要', sv.siteRows.length, 2);
+
+    const gates = [];
+    answer = () => new Promise(r => gates.push(r));
+    const first = sv.loadSites(), second = sv.loadSites();
+    gates[1]({ schema: 1, sites: [A, B, GONE] });
+    await second;
+    gates[0]({ schema: 1, sites: [A] });
+    await first;
+    eq('读站点清单 先发的后到：以后发的那次为准', sv.siteRows.length, 3);
+
+    answer = async () => ({ schema: 2, sites: [A] });
+    await sv.loadSites();
+    answer = async () => ({ schema: 1, sites: 'x' });
+    await sv.loadSites();
+    answer = async () => { throw new Error('网络断了'); };
+    await sv.loadSites();
+    eq('读站点清单 答复不认识或者没读到：清单保持原样', sv.siteRows.length, 3);
+
+    reset('plant-b', null);
+    sv.rememberSite('', 'plant-b');
+    answer = async () => ({ schema: 1, sites: [A, B] });
+    await sv.loadSites();
+    eq('读站点清单 记着的名字大小写不同：照清单里的写法，不算换站点', [sv.curSite, sv.rememberedSite(''), switches.length, toasts.length, painted].join('|'), 'PLANT-B|PLANT-B|0|0|1');
+
+    reset('PLANT-C', null);
+    await sv.loadSites();
+    eq('读站点清单 记着的站点不在清单里：说一声，回到默认站点', toasts.join() + ' / ' + switches.join(), 'warn|站点「PLANT-C」已经不在这台服务器上了。已回到默认站点 / |-|');
+
+    reset('旧站', null);
+    answer = async () => ({ schema: 1, sites: [A, GONE] });
+    await sv.loadSites();
+    eq('读站点清单 记着的站点文件夹不在了：说一声，回到默认站点', toasts.join() + ' / ' + switches.join(), 'warn|站点「旧站」的文件夹不在了。已回到默认站点 / |-|');
+
+    reset('plant-a', null);
+    answer = async () => ({ schema: 1, sites: [A, B] });
+    await sv.loadSites();
+    eq('读站点清单 记着的名字现在是默认站点的：不提示，改走不带站点的路径', toasts.length + ' / ' + switches.join(), '0 / |-|');
+    reset('', null);
+  });
+
+  // 换服务器、换站点走的是同一个函数。别的都是空壳，只看和站点有关的几样
+  const log = [];
+  const bag = {};
+  const sw = vm.createContext({
+    console,
+    URL,
+    location: { origin: 'http://10.0.0.5:8600', host: '10.0.0.5:8600' },
+    localStorage: fakeStorage(bag),
+    CUR_SITES_KEY: KEY,
+    ACTIVE_SERVER_KEY: 'aios_dash_active_server',
+    activeBase: '',
+    curSite: '',
+    siteRows: null,
+    switchEpoch: 0,
+    lastSeq: 5,
+    lastInstance: 'i',
+    lastNoticeSeq: 3,
+    noticeReady: true,
+    recentNotices: [1],
+    lastStatus: {},
+    agentInfo: {},
+    svcVersions: null,
+    svcCompareMap: null,
+    localComparisons: null,
+    pkgCmpArts: 1,
+    releaseSelection: 1,
+    needsToken: true,
+    conn: null,
+    myJobs: new Set(['1']),
+    jobWatchReady: true,
+    lastJobId: '9',
+    doctorFinding: {},
+    stateSince: null,
+    selectedDbnums: null,
+    dbnumsList: null,
+    curView: 'overview',
+    newConn: () => ({}),
+    histSave: () => { log.push('histSave@' + sw.curSite); },
+    histLoad: () => { log.push('histLoad@' + sw.curSite); },
+    loadAgentInfo: () => { log.push('loadAgentInfo@' + sw.curSite); }
+  });
+  for (const name of ['saveServerEntry', 'resetLogs', 'setText', 'dropPlantUiOpens', 'resetRooms', 'renderServerSelect', 'renderAll', 'renderLogs', 'restartStatusPoll', 'refreshNow',
+    'loadConfig', 'loadServiceVersions', 'loadPeerServerVersions', 'loadDbnums', 'loadRooms', 'loadJobs']) {
+    sw[name] = () => { log.push(name); };
+  }
+  for (const name of ['normalizeServerBase', 'isSiteName', 'loadCurSites', 'rememberedSite', 'rememberSite', 'switchTargetServer']) vm.runInContext(grab(srv, name), sw);
+
+  sw.siteRows = [A, B];
+  sw.switchTargetServer('', undefined, 'PLANT-B');
+  eq('换站点 同一台服务器：清单留着，当前站点换过去并记下来，在路上的请求作废', [sw.siteRows.length, sw.curSite, sw.rememberedSite(''), sw.switchEpoch, sw.activeBase].join('|'), '2|PLANT-B|PLANT-B|1|');
+  eq('换站点 旧站点的历史曲线先存好再换，新站点的在换了以后读', [log[0], log.find(l => l.startsWith('histLoad')), log.find(l => l.startsWith('loadAgentInfo'))].join(' '),
+    'histSave@ histLoad@PLANT-B loadAgentInfo@PLANT-B');
+  eq('换站点 页面上原来那个站点的东西都清掉', [sw.lastSeq, sw.lastStatus, sw.agentInfo, sw.myJobs.size, sw.needsToken].join('|'), '0|||0|false');
+  log.length = 0;
+  sw.switchTargetServer(OTHER);
+  eq('换服务器 站点清单清掉，看那台上次看的站点（没记过就是默认站点）', [sw.siteRows, sw.curSite, sw.activeBase, bag.aios_dash_active_server].join('|'), '||' + OTHER + '|' + OTHER);
+  eq('换服务器 先存的是原来那个站点的历史曲线', log[0], 'histSave@PLANT-B');
+  sw.switchTargetServer('');
+  eq('换回来 接着看上次那个站点', sw.curSite, 'PLANT-B');
+  sw.switchTargetServer('http://10.0.0.5:8600/', undefined, '');
+  eq('换站点 指明回默认站点（地址写成本页自己的也一样）：不再记着', [sw.curSite, sw.rememberedSite(''), sw.activeBase].join('|'), '||');
+  sw.switchTargetServer(OTHER, 'tok', '不/行');
+  eq('换站点 给的站点不像站点名：当默认站点', sw.curSite + '|' + sw.rememberedSite(OTHER), '|');
+}
+
 // ── 增量任务页（Spec 041）：样例就是 deploy-dash-proto 的 jobs-summary-progress.json，代理发什么网页就读什么 ──
 {
   const qx = { console };

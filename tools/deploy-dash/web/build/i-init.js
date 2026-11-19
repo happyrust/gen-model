@@ -26,6 +26,11 @@ function bindUi() {
     if (edit) { openEditServerModal(edit.dataset.edit); return; }
     const del = e.target.closest('[data-del]');
     if (del) { removeSavedServer(del.dataset.del); return; }
+    const kid = e.target.closest('.site-kid');
+    if (kid) {
+      if (kid.getAttribute('aria-disabled') !== 'true') switchSite(kid.dataset.site || '');
+      return;
+    }
     const main = e.target.closest('.site-main');
     if (main && (main.dataset.base || '') !== (activeBase || '')) switchTargetServer(main.dataset.base || '');
   });

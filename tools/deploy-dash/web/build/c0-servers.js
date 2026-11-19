@@ -7,6 +7,7 @@ const SERVERS_KEY = 'aios_dash_servers';
 const ACTIVE_SERVER_KEY = 'aios_dash_active_server';
 const SIDEBAR_KEY = 'aios_dash_sidebar_collapsed';
 const HIST_KEY_PREFIX = 'aios_dash_hist:';
+const CUR_SITES_KEY = 'aios_dash_cur_sites';
 
 function normalizeServerBase(raw) {
   const s = String(raw || '').trim().replace(/\/+$/, '');
@@ -313,12 +314,46 @@ function consumeUrlHashImport(locObj, histObj) {
   }
 }
 
+// ── 每台服务器上次看的是哪个站点（Spec 042）──
+// 浏览器里只记名字。这台机器上有哪些站点以代理给的清单为准，记着的名字对不上就回到默认站点。
+// 像不像一个站点的名字：空的、太长的、带引号斜杠控制字符的（代理不收这样的名字），以及放不进路径的 . 和 ..，都不算。
+function isSiteName(name) {
+  const s = typeof name === 'string' ? name : '';
+  if (!s || s !== s.trim() || Array.from(s).length > 64) return false;
+  if (s === '.' || s === '..') return false;
+  return !/["\\/\x00-\x1f\x7f]/.test(s);
+}
+function loadCurSites() {
+  try {
+    const o = JSON.parse(localStorage.getItem(CUR_SITES_KEY) || '{}');
+    return o && typeof o === 'object' && !Array.isArray(o) ? o : {};
+  } catch (_) {
+    return {};
+  }
+}
+function rememberedSite(base) {
+  const all = loadCurSites(), key = base || 'local';
+  const name = Object.prototype.hasOwnProperty.call(all, key) ? all[key] : '';
+  return isSiteName(name) ? name : '';
+}
+// name 为空（默认站点）就是不记：下次打开看默认站点
+function rememberSite(base, name) {
+  const all = loadCurSites(), key = base || 'local';
+  if (isSiteName(name)) all[key] = name;
+  else delete all[key];
+  try { localStorage.setItem(CUR_SITES_KEY, JSON.stringify(all)); } catch (_) {}
+}
+
 let token = consumeUrlHashToken() || localStorage.getItem(TOKEN_KEY) || '';
 let pendingBootImport = consumeUrlHashImport();
 let activeBase = normalizeServerBase(localStorage.getItem(ACTIVE_SERVER_KEY) || '');
 if (activeBase === location.origin) activeBase = '';
 // 当前站点的名字（Spec 042）。空 = 默认站点（装在安装目录里的那一个）：请求的路径不带站点，老版本的代理也认。
-let curSite = '';
+// 每台服务器记着自己上次看的是哪个站点，打开页面时接着看那一个。
+let curSite = rememberedSite(activeBase);
+// 当前服务器的站点清单（GET /v1/sites 的 sites）。null：这台服务器的代理没有多站点能力，或者还没读到——站点这一层不显示。
+let siteRows = null;
+let sitesSeq = 0;
 let switchEpoch = 0;
 let probingSites = false;
 let editingServerBase = '';
@@ -407,8 +442,9 @@ function renderServerSelect() {
     setTip(sel.parentElement, '现在管的是 ' + (activeBase ? hostOf(activeBase) : '当前面板 ' + location.host));
   }
   const lbl = byId('cfg-target-label');
-  if (lbl) lbl.textContent = activeBase ? hostOf(activeBase) : '当前面板 (' + location.host + ')';
+  if (lbl) lbl.textContent = cfgTargetText();
   if (typeof renderCompareServerSelects === 'function') renderCompareServerSelects();
+  renderSiteSelect();
   renderFleetSidebar();
 }
 
@@ -486,14 +522,14 @@ function renderFleetSidebar() {
   const html = siteList().map(item => {
     const isSel = (activeBase || '') === item.base;
     let info = fleetCache[item.base];
-    if (isSel && activeSiteInfo) info = activeSiteInfo;
+    // 服务器这一行说的是它的默认站点（和没选中的服务器一个口径）：正看着别的站点时用探测到的，不用眼前这份状态
+    if (isSel && activeSiteInfo && !curSite) info = activeSiteInfo;
     info = info || {};
     const h = info.health || 'connecting';
     const word = info.word || '连接中';
     const addr = item.isCurrent ? location.host : hostOf(item.base);
     const title = item.name || info.name || (item.isCurrent ? '当前站点' : addr);
-    const mark = h === 'ok' ? '<span class="dot ok"></span>' : h === 'bad' ? icon('x', 'sm') : h === 'warn' ? icon('alert', 'sm')
-      : h === 'stopped' ? icon('square', 'sm') : h === 'busy' ? '<span class="spin"></span>' : icon('dashed', 'sm');
+    const mark = siteMarkHtml(h);
     const tone = h === 'ok' ? ' ok' : h === 'bad' ? ' bad' : h === 'warn' ? ' warn' : '';
     const wcls = h === 'bad' ? ' w-bad' : h === 'warn' ? ' w-warn' : '';
     const b = esc(item.base);
@@ -508,9 +544,179 @@ function renderFleetSidebar() {
         : `<button type="button" class="site-share" data-share="${b}" aria-label="分享 ${esc(addr)}" data-tip="分享此站点链接">${icon('share', 'sm')}</button>`
           + `<button type="button" class="site-edit" data-edit="${b}" aria-label="编辑 ${esc(addr)}" data-tip="编辑服务器">${icon('edit', 'sm')}</button>`
           + `<button type="button" class="site-del" data-del="${b}" aria-label="从列表移除 ${esc(addr)}" data-tip="从列表移除">${icon('x', 'sm')}</button>`)
-      + '</div>';
+      + '</div>'
+      + (isSel ? siteKidsHtml() : '');
   }).join('');
   if (box._h !== html) { box.innerHTML = html; box._h = html; }
+}
+
+function siteMarkHtml(h) {
+  return h === 'ok' ? '<span class="dot ok"></span>' : h === 'bad' ? icon('x', 'sm') : h === 'warn' ? icon('alert', 'sm')
+    : h === 'stopped' ? icon('square', 'sm') : h === 'busy' ? '<span class="spin"></span>' : icon('dashed', 'sm');
+}
+
+// =========================================================================
+// 站点这一层（Spec 042）：当前服务器上的站点清单、当前站点、切换
+// =========================================================================
+function hasSitesCap() {
+  return !!(agentInfo && Array.isArray(agentInfo.caps) && agentInfo.caps.includes('sites.v1'));
+}
+// 要显示的站点。代理没有多站点能力（siteRows 是 null）不显示这一层；只有一条而且还没配置（这台机器上一个站点都还没有）也不显示
+function shownSites() {
+  if (!Array.isArray(siteRows) || !siteRows.length) return [];
+  if (siteRows.length === 1 && siteRows[0].state !== 'configured') return [];
+  return siteRows;
+}
+// 清单里一行对应的「当前站点」取值：默认站点是空串（请求不带站点），别的站点是名字
+function siteKey(row) {
+  return row && !row.is_default ? String(row.name || '') : '';
+}
+function siteTitle(row) {
+  return String((row && row.name) || '') || '（未配置）';
+}
+// 当前站点叫什么（默认站点从清单里取它的工程名）；不知道就是空串
+function curSiteName() {
+  if (curSite) return curSite;
+  const d = (siteRows || []).find(r => r.is_default);
+  return d ? String(d.name || '') : '';
+}
+
+// 一个站点好不好。当前站点用眼前这份状态（和结论栏同一个判定）；默认站点用探测到的（和服务器那一行一个口径）；
+// 别的站点只有清单里那两个数：启用了几个服务、几个正常
+function siteRowInfo(row) {
+  const key = siteKey(row);
+  if (key === curSite && activeSiteInfo) return activeSiteInfo;
+  if (row.state === 'missing') return { health: 'bad', word: '目录丢失', full: '登记了，但它的文件夹不在了' };
+  if (row.state !== 'configured') return { health: 'idle', word: '未配置', full: '未配置' };
+  const probed = row.is_default ? fleetCache[activeBase || ''] : null;
+  if (probed && probed.health) return probed;
+  const c = row.services;
+  if (!c) return { health: 'idle', word: '—', full: '还没采到这个站点的状态' };
+  if (!c.enabled) return { health: 'idle', word: '—', full: '没有启用的服务' };
+  if (c.ok >= c.enabled) return { health: 'ok', word: `${c.ok}/${c.enabled}`, full: `全部正常 ${c.ok}/${c.enabled}` };
+  if (!c.ok) return { health: 'stopped', word: `0/${c.enabled}`, full: `${c.enabled} 个服务都没在正常运行（停着或异常）` };
+  return { health: 'warn', word: `${c.ok}/${c.enabled}`, full: `部分正常 ${c.ok}/${c.enabled}` };
+}
+
+// 侧栏里当前服务器下面那几行：这台机器上的站点，点一下切过去。文件夹不在了的列出来但不能选
+function siteKidsHtml() {
+  const rows = shownSites();
+  if (!rows.length) return '';
+  const many = rows.length > 1;
+  const html = rows.map(row => {
+    const key = siteKey(row), isCur = key === curSite, gone = row.state === 'missing';
+    const info = siteRowInfo(row);
+    const h = info.health || 'idle';
+    const tone = h === 'ok' ? ' ok' : h === 'bad' ? ' bad' : h === 'warn' ? ' warn' : '';
+    const wcls = h === 'bad' ? ' w-bad' : h === 'warn' ? ' w-warn' : '';
+    const title = siteTitle(row);
+    const p = row.ports;
+    const tip = [
+      '站点 ' + title + (many && row.is_default ? '（默认站点，装在安装目录里）' : ''),
+      p ? `端口：数据库 ${p.database} · 后端 ${p.backend} · rs-server ${p.rs_server} · 前端 ${p.frontend}` : '',
+      info.full || info.word || '',
+      gone ? '把它的文件夹放回原处，再重起代理' : ''
+    ].filter(Boolean).join('\n');
+    return `<button type="button" class="site-kid${isCur ? ' active' : ''}${gone ? ' gone' : ''}" data-site="${esc(key)}"${isCur ? ' aria-current="true"' : ''}${gone ? ' aria-disabled="true"' : ''} data-tip="${esc(tip)}">`
+      + `<span class="site-mark${tone}">${siteMarkHtml(h)}</span>`
+      + `<span class="site-kid-name">${esc(title)}</span>`
+      + (many && row.is_default ? '<span class="site-kid-tag">默认</span>' : '')
+      + `<span class="site-word${wcls}">${esc(info.word || '')}</span></button>`;
+  }).join('');
+  return `<div class="site-kids" role="group" aria-label="这台服务器上的站点">${html}</div>`;
+}
+
+// 顶栏的站点下拉框：这台服务器有两个以上站点时才出现（窄屏上侧栏不显示，靠它切换，也随时看得见是哪个站点）
+function renderSiteSelect() {
+  const sel = byId('target-site-select');
+  if (!sel) return;
+  const rows = shownSites();
+  const on = rows.length > 1;
+  setHidden('site-select-wrap', !on);
+  const html = on ? rows.map(row => {
+    const gone = row.state === 'missing';
+    const label = siteTitle(row) + (row.is_default ? '（默认）' : '') + (gone ? '（目录丢失）' : '');
+    return `<option value="${esc(siteKey(row))}"${gone ? ' disabled' : ''}>${esc(label)}</option>`;
+  }).join('') : '';
+  if (sel._h !== html) { sel.innerHTML = html; sel._h = html; }
+  if (on) sel.value = curSite;
+  setTip(sel.parentElement, on ? '现在看的是站点 ' + (curSiteName() || '（未配置）') : '');
+}
+
+function onSiteSelectChange(val) {
+  switchSite(val);
+}
+
+// 设置页「目标」那一行：哪台服务器；这台服务器有两个以上站点时接着写明是哪个站点
+function cfgTargetText() {
+  const srv = activeBase ? hostOf(activeBase) : '当前面板 (' + location.host + ')';
+  return shownSites().length > 1 ? srv + ' · 站点 ' + (curSiteName() || '（未配置）') : srv;
+}
+
+// 站点清单或当前站点变了：重画和站点有关的几处（不动服务器下拉框，免得正展开着被重画）
+function renderSiteLevel() {
+  const lbl = byId('cfg-target-label');
+  if (lbl) lbl.textContent = cfgTargetText();
+  renderSiteSelect();
+  renderFleetSidebar();
+}
+
+// 读当前服务器的站点清单。要等代理信息到了才知道它有没有多站点能力；没有这项能力的不读，站点这一层不显示，和以前一样
+async function loadSites() {
+  if (!agentInfo) return;
+  if (!hasSitesCap()) {
+    if (siteRows !== null) {
+      siteRows = null;
+      renderSiteLevel();
+    }
+    return;
+  }
+  const base = activeBase, ep = switchEpoch, seq = ++sitesSeq;
+  try {
+    const res = await api('/v1/sites', { silentAuth: true }, base);
+    if (base !== activeBase || ep !== switchEpoch || seq !== sitesSeq) return;
+    if (!res || res.schema !== 1 || !Array.isArray(res.sites)) return;
+    siteRows = res.sites;
+    if (!settleCurSite()) renderSiteLevel();
+  } catch (_) {}
+}
+
+// 记着的当前站点和清单对一遍。对得上（不分大小写）就照清单里的写法；清单里没有它、或者它的文件夹不在了，回到默认站点。
+// 返回 true：已经换了站点（界面由换站点那一步重画）
+function settleCurSite() {
+  if (!curSite) return false;
+  const want = curSite.toLowerCase();
+  const hit = (siteRows || []).find(r => String(r.name || '').toLowerCase() === want);
+  if (hit && hit.is_default) {
+    // 记着的名字现在是默认站点的：默认站点只走不带站点的路径（升级那一组只认这种写法），不用提示
+    switchSite('');
+    return true;
+  }
+  if (hit && hit.state !== 'missing') {
+    if (hit.name !== curSite) {
+      curSite = hit.name;
+      rememberSite(activeBase, curSite);
+    }
+    return false;
+  }
+  leaveLostSite(hit ? `站点「${hit.name}」的文件夹不在了` : '');
+  return true;
+}
+
+// 正看着的站点打不开了（被删了、文件夹不在了，或者这个地址上现在是不认站点的老代理）：说明原因，回到默认站点。
+// why 是一句说原因的话，没给就说它不在这台服务器上了
+function leaveLostSite(why) {
+  const name = curSite;
+  if (!name) return;
+  toast((why || `站点「${name}」已经不在这台服务器上了`) + '。已回到默认站点', 'warn');
+  switchSite('');
+}
+
+// 换一个站点（同一台服务器）。和换服务器走同一条路：旧站点在路上的请求全部作废，各页重新取数
+function switchSite(name) {
+  const next = isSiteName(name) ? name : '';
+  if (next === curSite) return;
+  switchTargetServer(activeBase, undefined, next);
 }
 
 async function removeSavedServer(base) {
@@ -526,6 +732,7 @@ async function removeSavedServer(base) {
   delete upgradeKeys[base];
   delete upgradeInventory[base];
   delete upgradeHistory[base];
+  rememberSite(base, '');
   if (cmpServerPref === base) {
     cmpServerPref = '';
     localStorage.removeItem(CMP_SERVER_KEY);
@@ -541,6 +748,8 @@ async function probeAllSites() {
   if (probingSites) return;
   probingSites = true;
   try {
+    // 顺带把当前服务器的站点清单读一遍（不等它）：别人建了站点、各站点起停了，这边跟着变
+    loadSites();
     const targets = [{ base: '', tok: localStorage.getItem(TOKEN_KEY) || '' }].concat(
       loadSavedServers().filter(x => x.base && x.base !== location.origin).map(x => ({ base: x.base, tok: x.token || '' }))
     );
@@ -572,15 +781,19 @@ async function probeAllSites() {
   }
 }
 
-// 换一台服务器：旧的那台在路上的请求全部作废，界面回到「正在读取」
-function switchTargetServer(base, tok) {
+// 换一台服务器，或者在同一台服务器上换一个站点（site 给了值）：旧的那边在路上的请求全部作废，界面回到「正在读取」。
+// site 没给：看这台服务器上次看的那个站点；给了（'' 是默认站点）：看指定的，并记下来
+function switchTargetServer(base, tok, site) {
   histSave();
   let nextBase = normalizeServerBase(base);
   if (nextBase === location.origin) nextBase = '';
   switchEpoch++;
+  if (nextBase !== activeBase) siteRows = null;
   activeBase = nextBase;
   if (tok !== undefined) saveServerEntry(activeBase, tok);
   localStorage.setItem(ACTIVE_SERVER_KEY, activeBase);
+  if (site !== undefined) rememberSite(activeBase, site);
+  curSite = rememberedSite(activeBase);
   lastSeq = 0;
   lastInstance = '';
   lastNoticeSeq = 0;
