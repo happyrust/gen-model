@@ -2040,6 +2040,213 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   eq('站点闸门 first_run 是数字 1：不当成布尔值', gate({ stack: { name: 'local-site', first_run: 1 } }), unknown);
 }
 
+// ── 创建站点向导按闸门分流：已有站点的服务器，一个写请求都不发（api 是假的，每个请求都记下来） ──
+{
+  const src = read('f3-site.js');
+  const els = {};
+  const mkEl = () => {
+    const cls = new Set();
+    const e = { value: '', checked: true, textContent: '', placeholder: '', disabled: false, off: false, tip: '' };
+    Object.defineProperty(e, 'className', {
+      get: () => [...cls].join(' '),
+      set: v => { cls.clear(); String(v).split(/\s+/).filter(Boolean).forEach(c => cls.add(c)); }
+    });
+    e.classList = { toggle: (c, on) => (on ? cls.add(c) : cls.delete(c)), contains: c => cls.has(c) };
+    return e;
+  };
+  const el = id => els[id] || (els[id] = mkEl());
+  const OTHER = 'http://10.0.0.9:8600';
+  const firstRun = running => ({ schema: 1, stack: { name: '', first_run: true }, services: running ? [{ name: 'backend', state: 'ok' }] : [] });
+  const hasSite = name => ({ schema: 1, stack: { name, first_run: false, config_valid: true }, services: [] });
+  const cfgOf = name => ({
+    project: { e3d_root: 'D:\\E3D', name, dir: '', code: '9002', e3d_version: 'e3d31', mdb: 'ALL' },
+    services: [{ name: 'backend', port: 8022 }],
+    listen: { loopback_only: true },
+    database: { host: '127.0.0.1', user: 'root', password_set: true },
+    rooms: { enabled: true }
+  });
+  let servers = {};
+  let confirmAnswer = true;
+  const reqs = [], bodies = [], did = [];
+  const sc = vm.createContext({
+    byId: el,
+    location: { origin: 'http://10.0.0.5:8600', host: '10.0.0.5:8600' },
+    performance: { now: () => 0 },
+    activeBase: '',
+    switchEpoch: 0,
+    siteGateSeq: 0,
+    lastStatus: null,
+    lastConfigGuard: null,
+    hostOf: b => String(b || '').replace(/^https?:\/\//, ''),
+    normalizeServerBase: raw => (raw ? 'http://' + raw : ''),
+    getTokenForBase: () => 't',
+    getActiveToken: () => 't',
+    setHidden: (id, hide) => { el(id).classList.toggle('hidden', !!hide); },
+    setText: (id, text) => { el(id).textContent = text; },
+    setOff: (id, off, tip) => { el(id).off = !!off; if (tip !== undefined) el(id).tip = tip; },
+    setSelectValueWithFallback: (id, v, d) => { el(id).value = String(v || d || ''); },
+    resetSitePicks: () => {},
+    loadSiteProjects: () => { did.push('读工程下拉'); },
+    showModal: id => { did.push('开 ' + id); },
+    closeSiteModal: () => { did.push('关向导'); },
+    switchView: v => { did.push('到 ' + v); },
+    openImportSitesModal: () => { did.push('开导入'); },
+    saveServerEntry: b => { did.push('记下 ' + b); },
+    switchTargetServer: b => { did.push('切到 ' + (b || '本机')); },
+    validateProjectAndPorts: () => '',
+    askConfirm: async () => { did.push('问确认'); return confirmAnswer; },
+    waitJobDone: async () => {},
+    api: async (p, o, base) => {
+      const method = (o && o.method) || 'GET';
+      const who = base || '本机';
+      reqs.push(method + ' ' + who + ' ' + p);
+      const s = servers[who];
+      if (!s) throw new Error('连不上');
+      if (method === 'GET') {
+        if (p === '/v1/ping') return { schema: 1, agent_version: '0.1.5' };
+        if (p === '/v1/info') return { schema: 1, backend: 'mock' };
+        if (p === '/v1/config') return s.config;
+        if (p !== '/v1/status') throw new Error('没想到的请求 ' + p);
+        if (s.hold) { s.hold = false; await new Promise(r => { s.release = r; }); }
+        if (s.statusErr) throw new Error(s.statusErr);
+        return s.status;
+      }
+      const body = JSON.parse(o.body);
+      bodies.push(body);
+      // 真代理也是这样：服务端口一写进去，这台服务器就算配置过了
+      if (p === '/v1/config/services') s.status = hasSite(body.stack_name || '');
+      return { job_id: bodies.length };
+    }
+  });
+  vm.runInContext(grab(read('f2-config.js'), 'isLocalServiceRunning'), sc);
+  for (const name of ['getSiteTarget', 'siteCreateGate', 'renderSiteGate', 'siteGateGoConfig', 'siteGateGoImport', 'setSiteRooms', 'fillSiteFormFromConfig',
+    'connectSiteTarget', 'openSiteModal', 'createAndStartSite']) {
+    vm.runInContext(grab(src, name), sc);
+  }
+  const writes = () => reqs.filter(r => !r.startsWith('GET ')).length;
+  const view = () => [
+    el('site-modal').classList.contains('gated') ? '表单不显示' : '表单照常',
+    el('site-gate').classList.contains('hidden') ? '没有说明' : el('site-gate-title').textContent,
+    el('btn-create-site').off ? '不能提交' : '能提交'
+  ].join('|');
+  const note = () => el('site-gate-text').textContent;
+  const fresh = () => { reqs.length = 0; bodies.length = 0; did.length = 0; };
+
+  asyncCases.push(async () => {
+    // 当前服务器已经有站点：顶栏入口打开的是说明，不是一张预填好的表单
+    servers = { '本机': { status: hasSite('YCYK'), config: cfgOf('YCYK') } };
+    sc.lastStatus = servers['本机'].status;
+    await sc.openSiteModal();
+    eq('站点向导 已有站点 打开：只读状态，不读它的配置', reqs.join(' '), 'GET 本机 /v1/status');
+    eq('站点向导 已有站点 打开：出说明，表单不显示，不能提交', view(), '表单不显示|这台服务器已经有站点了|不能提交');
+    eq('站点向导 已有站点 打开：说明写明哪台服务器、现有站点叫什么', note().startsWith('10.0.0.5:8600 上已经有站点「YCYK」。'), true);
+    eq('站点向导 已有站点 打开：说的是第二个站点还没上线，不说只能有一个', note().includes('新建第二个站点的功能还没上线') + '|' + note().includes('只能有一个'), 'true|false');
+    eq('站点向导 已有站点 打开：是当前服务器，给「去设置」', el('site-gate-config').classList.contains('hidden'), false);
+    eq('站点向导 已有站点 打开：现有站点的值不进表单', el('site-name').value + '|' + did.join(' '), '|开 site-modal');
+
+    fresh();
+    await sc.createAndStartSite();
+    eq('站点向导 已有站点 硬提交：只取一次状态，写请求 0 次', reqs.join(' ') + '|' + writes(), 'GET 本机 /v1/status|0');
+    eq('站点向导 已有站点 硬提交：还是说明', view(), '表单不显示|这台服务器已经有站点了|不能提交');
+
+    fresh();
+    sc.siteGateGoConfig();
+    sc.siteGateGoImport();
+    eq('站点向导 说明里的两个去处：设置页、连接或导入', did.join(' '), '关向导 到 config 关向导 开导入');
+
+    // 当前服务器还没配置过：向导照常
+    servers = { '本机': { status: firstRun(false), config: cfgOf('') }, [OTHER]: { status: hasSite('PLANT-B'), config: cfgOf('PLANT-B') } };
+    sc.lastStatus = servers['本机'].status;
+    fresh();
+    await sc.openSiteModal();
+    eq('站点向导 还没配置过 打开：读状态、读配置', reqs.join(' '), 'GET 本机 /v1/status GET 本机 /v1/config');
+    eq('站点向导 还没配置过 打开：表单照常、能提交，按配置填好', [view(), el('site-e3d-root').value, el('site-port-be').value, did.join(' ')].join('|'),
+      '表单照常|没有说明|能提交|D:\\E3D|8022|开 site-modal 读工程下拉');
+
+    // 目标换成另一台已有站点的服务器，不点「连接并读取」直接提交
+    el('site-target-host').value = '10.0.0.9:8600';
+    fresh();
+    await sc.createAndStartSite();
+    eq('站点向导 换了目标直接提交：按那一台刚取到的状态判，写请求 0 次', reqs.join(' ') + '|' + writes(), 'GET ' + OTHER + ' /v1/status|0');
+    eq('站点向导 换了目标直接提交：说明写的是那一台，不给「去设置」',
+      [note().startsWith('10.0.0.9:8600 上已经有站点「PLANT-B」。'), el('site-gate-config').classList.contains('hidden'), view()].join('|'),
+      'true|true|表单不显示|这台服务器已经有站点了|不能提交');
+
+    // 对已有站点的服务器点「连接并读取」
+    el('site-name').value = '手填的';
+    fresh();
+    await sc.connectSiteTarget();
+    eq('站点向导 连接已有站点的服务器：读到状态为止，不读配置', reqs.join(' '), ['ping', 'info', 'status'].map(x => 'GET ' + OTHER + ' /v1/' + x).join(' '));
+    eq('站点向导 连接已有站点的服务器：表单不回填、不能提交', el('site-name').value + '|' + view(), '手填的|表单不显示|这台服务器已经有站点了|不能提交');
+    eq('站点向导 连接已有站点的服务器：那一行写明没有读取配置', el('site-target-msg').className + '|' + el('site-target-msg').textContent,
+      'field-msg|已连接 (' + OTHER + ' · agent 0.1.5 · mock · 1 ms)，没有读取配置');
+
+    // 换一台还没配置过的再连：放行
+    servers[OTHER] = { status: firstRun(false), config: cfgOf('NEW') };
+    fresh();
+    await sc.connectSiteTarget();
+    eq('站点向导 连接还没配置过的服务器：读配置、填表单、能提交', [reqs.length, reqs[3], el('site-name').value, view()].join('|'),
+      '4|GET ' + OTHER + ' /v1/config|NEW|表单照常|没有说明|能提交');
+    eq('站点向导 连接还没配置过的服务器：那一行照旧', el('site-target-msg').className + '|' + el('site-target-msg').textContent,
+      'field-msg ok|✓ 已连接 (' + OTHER + ' · agent 0.1.5 · mock · 1 ms)，已读取配置');
+
+    // 状态取不到、不完整：一律不写
+    servers[OTHER] = { statusErr: 'HTTP 500' };
+    fresh();
+    await sc.createAndStartSite();
+    eq('站点向导 状态取不到 提交：写请求 0 次，说明带原因', [writes(), view(), note().includes('没读到 10.0.0.9:8600 的配置状态（HTTP 500）')].join('|'),
+      '0|表单不显示|没能确认这台服务器的配置状态|不能提交|true');
+    servers[OTHER] = { status: { schema: 1, services: [] } };
+    fresh();
+    await sc.createAndStartSite();
+    eq('站点向导 状态里没有 stack 提交：写请求 0 次', writes() + '|' + view(), '0|表单不显示|没能确认这台服务器的配置状态|不能提交');
+    delete servers[OTHER];
+    fresh();
+    await sc.connectSiteTarget();
+    eq('站点向导 连接失败：不能提交，那一行照旧报连接失败', view() + '|' + el('site-target-msg').textContent,
+      '表单不显示|没能确认这台服务器的配置状态|不能提交|✕ 连接失败: 连不上');
+
+    // 晚到的旧判定不盖掉新的
+    servers = { '本机': { status: firstRun(false), config: cfgOf(''), hold: true }, [OTHER]: { status: hasSite('PLANT-B') } };
+    sc.lastStatus = null;
+    fresh();
+    const opening = sc.openSiteModal();
+    eq('站点向导 面板手上还没有状态时打开：先不让提交', view() + '|' + el('site-target-msg').textContent, '表单不显示|没有说明|不能提交|正在确认这台服务器的配置状态…');
+    el('site-target-host').value = '10.0.0.9:8600';
+    await sc.connectSiteTarget();
+    servers['本机'].release();
+    await opening;
+    eq('站点向导 晚到的打开结果不盖掉后来的判定', view() + '|' + reqs.filter(r => r.endsWith('/v1/config')).length, '表单不显示|这台服务器已经有站点了|不能提交|0');
+
+    // 首次配置：写请求的顺序和原来一样
+    servers = { '本机': { status: firstRun(false), config: cfgOf('') } };
+    sc.lastStatus = servers['本机'].status;
+    await sc.openSiteModal();
+    el('site-stack-name').value = 'YCYK';
+    el('site-reset-work').checked = false;
+    fresh();
+    await sc.createAndStartSite();
+    eq('站点向导 首次配置：写请求的顺序和原来一样', reqs.join(' '), 'GET 本机 /v1/status PUT 本机 /v1/config/services PUT 本机 /v1/config/project POST 本机 /v1/jobs');
+    eq('站点向导 首次配置：最后是启动任务', JSON.stringify(bodies[2]), '{"kind":"up","args":{},"confirm":false,"note":"create-site"}');
+    eq('站点向导 首次配置：做完切到这台服务器、关向导、回总览', did.join(' '), '切到 本机 关向导 到 overview');
+
+    // 还没配置过、却有服务在跑：照旧先问，同意了先停再写
+    servers = { '本机': { status: firstRun(true), config: cfgOf('') } };
+    sc.lastStatus = servers['本机'].status;
+    await sc.openSiteModal();
+    el('site-reset-work').checked = false;
+    confirmAnswer = false;
+    fresh();
+    await sc.createAndStartSite();
+    eq('站点向导 首次配置 有服务在跑：先问，不同意就不写', did.join(' ') + '|' + writes(), '问确认|0');
+    confirmAnswer = true;
+    fresh();
+    await sc.createAndStartSite();
+    eq('站点向导 首次配置 有服务在跑：同意后先停再写', reqs.slice(1).join(' ') + '|' + JSON.stringify(bodies[0]),
+      'POST 本机 /v1/jobs PUT 本机 /v1/config/services PUT 本机 /v1/config/project POST 本机 /v1/jobs|{"kind":"down","args":{"force":false},"confirm":true,"note":"create-site"}');
+  });
+}
+
 (async () => {
   for (const run of asyncCases) await run();
 })().catch(e => {

@@ -20,6 +20,49 @@ function siteCreateGate(st) {
   return { ok: false, reason: 'unknown' };
 }
 
+// 打开向导、点「连接并读取」各判一次，记个序号：晚到的旧结果不再改界面。
+let siteGateSeq = 0;
+
+// 向导的三种样子：还在判定（g 为 null）、放行、拦下（g 是 siteCreateGate 的结果）。
+// 不放行时表单各栏不显示、主按钮不可用，只留「目标服务器」那几行，好换一台再读。
+// base 是判定的那台服务器（'' 是本页所在的这台），why 是状态没取到时的原因。
+function renderSiteGate(g, base, why) {
+  const open = !!(g && g.ok);
+  const host = base ? hostOf(base) : location.host;
+  let title = '', text = '', tip = '';
+  if (!g) {
+    tip = '正在确认目标服务器的配置状态';
+  } else if (g.reason === 'configured') {
+    title = '这台服务器已经有站点了';
+    text = host + ' 上已经有站点' + (g.stackName ? '「' + g.stackName + '」' : '') + '。'
+      + '在同一台机器上新建第二个站点的功能还没上线；从这里提交会改写现有站点，所以不再写入。'
+      + (base === activeBase ? '要改现有站点，请到「设置」页。' : '要管理这台服务器，请用「连接 / 导入站点…」把它加进来。')
+      + '要给另一台还没配置过的服务器做首次配置，把上面的「目标服务器」换成它，再点「连接并读取」。';
+    tip = '目标服务器已经有站点，不能从这里提交';
+  } else if (!open) {
+    title = '没能确认这台服务器的配置状态';
+    text = '没读到 ' + host + ' 的配置状态' + (why ? '（' + why + '）' : '') + '，不能确定它是不是已经有站点，所以不写入。'
+      + '请检查地址和令牌，再点「连接并读取」。';
+    tip = '没能确认目标服务器的配置状态，不能提交';
+  }
+  byId('site-modal').classList.toggle('gated', !open);
+  setText('site-gate-title', title);
+  setText('site-gate-text', text);
+  setHidden('site-gate', open || !g);
+  setHidden('site-gate-config', !(g && g.reason === 'configured' && base === activeBase));
+  setOff('btn-create-site', !open, tip);
+}
+
+function siteGateGoConfig() {
+  closeSiteModal();
+  switchView('config');
+}
+
+function siteGateGoImport() {
+  closeSiteModal();
+  openImportSitesModal();
+}
+
 // rooms 是那台代理报的房间配置：undefined 是还没读到（照常可勾），null 是老代理不报（勾了也设不上，置灰）。
 function setSiteRooms(rooms) {
   byId('site-room-enabled').checked = !rooms || rooms.enabled !== false;
@@ -59,37 +102,44 @@ async function connectSiteTarget() {
     msg.textContent = '✕ 目标服务器地址格式不对';
     return;
   }
-  const ep = switchEpoch;
+  const ep = switchEpoch, seq = ++siteGateSeq;
   msg.className = 'field-msg';
   msg.textContent = '正在连接 ' + (base || location.origin) + ' …';
   try {
     const t0 = performance.now();
     const ping = await api('/v1/ping', { silentAuth: true }, base, tok);
-    if (ep !== switchEpoch) return;
+    if (ep !== switchEpoch || seq !== siteGateSeq) return;
     if (!ping || ping.schema !== 1) {
       throw new Error(`代理协议版本不兼容（schema=${ping ? ping.schema : '?'}，需要 1）`);
     }
     const info = await api('/v1/info', { silentAuth: true }, base, tok);
-    const cfg = await api('/v1/config', { silentAuth: true }, base, tok);
     const st = await api('/v1/status', { silentAuth: true }, base, tok);
-    if (ep !== switchEpoch) return;
+    if (ep !== switchEpoch || seq !== siteGateSeq) return;
     if (!info || info.schema !== 1 || !st || st.schema !== 1) {
       throw new Error('服务端返回了不兼容的协议版本');
     }
-    fillSiteFormFromConfig(cfg, st);
-    loadSiteProjects();
+    const g = siteCreateGate(st);
+    // 已有站点的配置不读进表单：填进来再提交就是改写它
+    const cfg = g.ok ? await api('/v1/config', { silentAuth: true }, base, tok) : null;
+    if (ep !== switchEpoch || seq !== siteGateSeq) return;
+    if (g.ok) {
+      fillSiteFormFromConfig(cfg, st);
+      loadSiteProjects();
+    }
+    renderSiteGate(g, base);
     const rtt = Math.max(1, Math.round(performance.now() - t0));
-    msg.className = 'field-msg ok';
-    msg.textContent = `✓ 已连接 (${base || location.origin} · agent ${ping.agent_version || ''} · ${info.backend || ''} · ${rtt} ms)，已读取配置`;
+    msg.className = g.ok ? 'field-msg ok' : 'field-msg';
+    msg.textContent = `${g.ok ? '✓ ' : ''}已连接 (${base || location.origin} · agent ${ping.agent_version || ''} · ${info.backend || ''} · ${rtt} ms)，${g.ok ? '已读取配置' : '没有读取配置'}`;
   } catch (e) {
-    if (ep !== switchEpoch) return;
+    if (ep !== switchEpoch || seq !== siteGateSeq) return;
+    renderSiteGate({ ok: false, reason: 'unknown' }, base);
     msg.className = 'field-msg err';
     msg.textContent = '✕ 连接失败: ' + e.message;
   }
 }
 
 async function openSiteModal() {
-  const base = activeBase, ep = switchEpoch;
+  const base = activeBase, ep = switchEpoch, seq = ++siteGateSeq;
   byId('site-msg').textContent = '';
   byId('site-msg').className = 'form-msg';
   byId('site-probe-msg').textContent = '';
@@ -100,11 +150,22 @@ async function openSiteModal() {
   byId('site-target-token').value = activeBase ? getActiveToken() : '';
   setSiteRooms(undefined);
   resetSitePicks();
+  // 先按面板手上的状态摆样子，免得闪一下；放不放行以下面刚取到的为准，提交时还要再判一次
+  const seen = siteCreateGate(lastStatus);
+  renderSiteGate(seen.reason === 'unknown' ? null : seen, base);
+  if (seen.reason === 'unknown') byId('site-target-msg').textContent = '正在确认这台服务器的配置状态…';
   showModal('site-modal');
+  let st = null, why = '';
+  try { st = await api('/v1/status', {}, base); } catch (e) { why = e.message; }
+  if (base !== activeBase || ep !== switchEpoch || seq !== siteGateSeq) return;
+  const g = siteCreateGate(st);
+  byId('site-target-msg').textContent = '';
+  renderSiteGate(g, base, why);
+  if (!g.ok) return;
   try {
     const cfg = await api('/v1/config', {}, base);
-    if (base !== activeBase || ep !== switchEpoch) return;
-    fillSiteFormFromConfig(cfg, lastStatus);
+    if (base !== activeBase || ep !== switchEpoch || seq !== siteGateSeq) return;
+    fillSiteFormFromConfig(cfg, st);
     loadSiteProjects();
   } catch (_) {}
 }
@@ -334,8 +395,18 @@ async function createAndStartSite() {
   const ep = switchEpoch;
   btn.disabled = true;
   try {
-    const st = await api('/v1/status', { silentAuth: true }, base, tok);
+    // 放不放行只认这一刻从要写入的那台服务器取到的状态，不看面板缓存的，也不看打开向导时判过的
+    let st = null, why = '';
+    try { st = await api('/v1/status', { silentAuth: true }, base, tok); } catch (e) { why = e.message; }
     if (ep !== switchEpoch) return;
+    const g = siteCreateGate(st);
+    if (!g.ok) {
+      siteGateSeq++;
+      renderSiteGate(g, base, why);
+      msg.className = 'form-msg';
+      msg.textContent = '';
+      return;
+    }
     const anyUp = (st.services || []).some(isLocalServiceRunning);
     if (anyUp || svcs.reset_work) {
       const warnParts = [];

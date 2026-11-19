@@ -66,6 +66,12 @@
 .up-key-row input{flex:1;min-width:220px}
 .cfg-alert{display:flex;align-items:flex-start;gap:8px;margin-bottom:14px;padding:10px 12px;border:1px solid var(--warn-line);border-radius:var(--radius);background:var(--warn-bg);color:var(--warn-ink);font-size:12px;line-height:1.5}
 .cfg-alert .ico{margin-top:2px;flex:none}
+/* 创建站点向导被拦下或还在判定时：只留「目标服务器」那几行和说明，预设和表单各栏不显示 */
+#site-modal.gated .preset-row,#site-modal.gated #site-target-msg ~ *{display:none}
+.site-gate{margin-bottom:0}
+.site-gate-main{display:flex;flex-direction:column;gap:6px;min-width:0}
+.site-gate-main strong{font-size:13px;font-weight:500}
+.site-gate-acts{display:flex;gap:8px;flex-wrap:wrap;margin-top:2px}
 .cfg-extra{display:flex;flex-direction:column;gap:12px;margin-top:16px}
 .cfg-section-box{padding:12px;border:1px solid var(--line);border-radius:var(--radius-lg);background:var(--side)}
 .cfg-section-title{margin-bottom:8px;font-size:12px;font-weight:500;color:var(--ink2)}
