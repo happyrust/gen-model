@@ -21,6 +21,7 @@ pub mod mock_rooms;
 pub mod ring;
 pub mod room_list;
 pub mod server;
+pub mod sites;
 pub mod stack_cli;
 pub mod stackcfg;
 pub mod state;
