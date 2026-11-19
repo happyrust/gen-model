@@ -306,9 +306,14 @@ async function runJob(kind, args, confirmReq) {
     return res;
   } catch (e) {
     if (base !== activeBase || ep !== switchEpoch) return null;
-    if (!(e && e.status === 401)) {
-      const svc = args && args.service ? ' ' + svcLabel(args.service).label : '';
-      toast(actErrText((JOB_NAME[kind] || kind) + svc, e), 'bad');
+    // 401 也要说（2026-11-18）：免令牌模式（--no-auth）只放行只读 GET，写操作一律被拒。
+    // 此前 401 被静默吞掉，用户点「重新初始化房间模型」看到的就是「点了没反应」。
+    const svc = args && args.service ? ' ' + svcLabel(args.service).label : '';
+    const what = (JOB_NAME[kind] || kind) + svc;
+    if (e && e.status === 401) {
+      toast(`${what}没做成：这个面板是免令牌模式，只开放查看；写操作要带令牌（run\\gui\\agent.token，页面地址里带 #token= 即可）`, 'bad');
+    } else {
+      toast(actErrText(what, e), 'bad');
     }
     return null;
   }
