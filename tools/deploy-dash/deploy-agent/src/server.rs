@@ -23,7 +23,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc as tokio_mpsc, oneshot, watch};
 
 use crate::audit::{self, AuditEntry, AuditLog};
-use crate::backend::{AgentBackend, BackendCommand, BackendEvent, BackendFactory, EventSink, EventStream};
+use crate::backend::{AgentBackend, BackendCommand, BackendEvent, BackendFactory, EventSink, EventStream, SiteSeed};
 use crate::config::{AgentConfig, site_paths};
 use crate::http::{self, ReadError, Request, Response};
 use crate::jobs::{self, CancelRequest, Finish, JobTable, NewJob};
@@ -167,6 +167,8 @@ enum ListenCtrl {
 pub(crate) struct Site {
     /// 这个站点的根目录（`stack.toml` 所在）；安装根这个站点的就是 `AgentConfig::root`。
     root: PathBuf,
+    /// 登记的名字（= 建站点时的工程名），带站点的路径认的就是它。安装根这个站点不登记，是 `None`：它的名字随它自己的工程名。
+    name: Option<String>,
     pub(crate) mock: bool,
     can_stop_single: bool,
     label: &'static str,
@@ -184,6 +186,38 @@ pub(crate) struct Site {
 }
 
 impl Site {
+    /// 一个站点的运行时状态。`table` 是从这个站点自己的任务目录读回来的；事件泵（[`pump`]）由调用方另起。
+    fn new(root: PathBuf, name: Option<String>, backend: Box<dyn AgentBackend>, table: JobTable, log_ring_lines: usize) -> Site {
+        Site {
+            name,
+            mock: backend.is_mock(),
+            can_stop_single: backend.can_stop_single_service(),
+            label: backend.label(),
+            backend: Mutex::new(backend),
+            snap: RwLock::new(Snap::default()),
+            seq_tx: watch::channel(0u64).0,
+            rooms_tx: watch::channel(0u64).0,
+            logs: Mutex::new(Logs::new(log_ring_lines)),
+            log_tx: watch::channel(0u64).0,
+            notices: Mutex::new(Ring::new(NOTICE_RING)),
+            jobs: Mutex::new(table),
+            submit: tokio::sync::Mutex::new(()),
+            stack_tail: Mutex::new(FileTail::new(site_paths::stack_log_dir(&root))),
+            root,
+        }
+    }
+
+    /// 是不是安装根那个站点（默认站点）。
+    pub(crate) fn is_default(&self) -> bool {
+        self.name.is_none()
+    }
+
+    /// 代理自己的日志里提到这个站点的事（任务开始、结束之类）时放在最前面的一段：任务号各站点各编各的，不写明分不清。
+    /// 安装根这个站点是空的，写出来和只有一个站点时一个样。
+    fn tag(&self) -> String {
+        self.name.as_ref().map(|n| format!("站点「{n}」：")).unwrap_or_default()
+    }
+
     pub(crate) fn backend_send(&self, cmd: BackendCommand) {
         lock(&self.backend).send(cmd);
     }
@@ -228,13 +262,27 @@ impl Site {
     }
 }
 
+/// 登记表里的一个站点（安装根以外的）在运行时的样子。
+struct OtherSite {
+    /// 登记的名字。
+    name: String,
+    /// `sites\` 下的文件夹名。
+    dir: String,
+    /// 文件夹不在了的是 `None`（「目录丢失」）：不建后端，登记也不动。
+    site: Option<Arc<Site>>,
+}
+
 pub(crate) struct Shared {
     pub(crate) cfg: AgentConfig,
     addr: Mutex<SocketAddr>,
     instance: String,
     started_at: String,
-    /// 安装根这个站点；现在只有它一个。整包升级、单服务升级、代理自己的日志行都落在它上面。
+    /// 安装根这个站点。整包升级、单服务升级、代理自己的日志行都落在它上面。
     default_site: Arc<Site>,
+    /// 安装根以外的站点，按登记的先后。起来时照登记表建（[`open_registered_sites`]）。
+    others: RwLock<Vec<OtherSite>>,
+    /// 那些站点的事件泵。
+    site_pumps: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// 造其它站点的后端用。没有就只有安装根这一个站点，也不报多站点能力。
     backend_factory: Option<BackendFactory>,
     audit: AuditLog,
@@ -258,6 +306,18 @@ impl Shared {
 
     pub(crate) fn default_site(&self) -> &Arc<Site> {
         &self.default_site
+    }
+
+    /// 安装根以外、文件夹还在的站点。
+    fn other_sites(&self) -> Vec<Arc<Site>> {
+        read(&self.others).iter().filter_map(|o| o.site.clone()).collect()
+    }
+
+    /// 审计里记的站点：请求是带着哪个登记的站点来的（按登记的写法）。不带站点、指的是安装根那个站点、名字不认识，都是 `None`。
+    /// 和路由认站点的顺序一致（[`site_by_segment`]：先认登记的名字）。
+    fn audited_site(&self, req: &Request) -> Option<String> {
+        let name = http::decode_path_segment(req.site.as_deref()?)?;
+        read(&self.others).iter().find(|o| sites::same_name(&o.name, &name)).map(|o| o.name.clone())
     }
 
     pub(crate) fn begin_handover_release(&self) {
@@ -292,6 +352,7 @@ impl Shared {
             t: timefmt::now_iso(),
             from_ip: req.peer.ip().to_string(),
             client: audit::clean_client(req.header(proto::HEADER_CLIENT)),
+            site: self.audited_site(req),
             action: action.to_string(),
             args,
             job_id: None,
@@ -352,6 +413,7 @@ impl Shared {
             t: timefmt::now_iso(),
             from_ip: req.peer.ip().to_string(),
             client: audit::clean_client(req.header(proto::HEADER_CLIENT)),
+            site: self.audited_site(req),
             action: action.to_string(),
             args,
             job_id,
@@ -399,7 +461,7 @@ impl Shared {
                 true
             }
             BackendEvent::SnapshotFailed { reason } => {
-                self.agent_log(LogLevel::Warn, format!("后端这一轮没采到快照：{reason}"));
+                self.agent_log(LogLevel::Warn, format!("{}后端这一轮没采到快照：{reason}", site.tag()));
                 false
             }
             BackendEvent::Metrics(m) => {
@@ -412,14 +474,14 @@ impl Shared {
             }
             BackendEvent::JobStarted { id, kind } => {
                 let aid = lock(&site.jobs).on_started(id, kind);
-                self.agent_log(LogLevel::Info, format!("任务 {aid}（{}）开始", kind.label()));
+                self.agent_log(LogLevel::Info, format!("{}任务 {aid}（{}）开始", site.tag(), kind.label()));
                 true
             }
             BackendEvent::JobFinished { id, kind, exit_code, message } => {
                 let fin = lock(&site.jobs).on_finished(id, exit_code, &message);
                 match fin {
                     Finish::Next(cmd) => site.backend_send(cmd),
-                    Finish::Done(aid) => self.agent_log(LogLevel::Info, format!("任务 {aid}（{}）结束：退出码 {exit_code}", kind.label())),
+                    Finish::Done(aid) => self.agent_log(LogLevel::Info, format!("{}任务 {aid}（{}）结束：退出码 {exit_code}", site.tag(), kind.label())),
                     Finish::Unknown => {}
                 }
                 true
@@ -443,7 +505,7 @@ impl Shared {
                     ring.push(Notice { n, at: timefmt::now_iso(), kind, title: title.clone(), message: message.clone() });
                 }
                 if let Some(id) = lock(&site.jobs).on_notice(kind, &title, &message) {
-                    self.agent_log(LogLevel::Warn, format!("任务 {id} 后端没接：{title}：{message}"));
+                    self.agent_log(LogLevel::Warn, format!("{}任务 {id} 后端没接：{title}：{message}", site.tag()));
                 }
                 true
             }
@@ -488,7 +550,7 @@ impl Shared {
     fn tick(&self, site: &Site) {
         let lost = lock(&site.jobs).check_timeouts(jobs::START_TIMEOUT);
         for id in &lost {
-            self.agent_log(LogLevel::Warn, format!("任务 {id}：后端 {} 秒内没有开始它，标成 lost", jobs::START_TIMEOUT.as_secs()));
+            self.agent_log(LogLevel::Warn, format!("{}任务 {id}：后端 {} 秒内没有开始它，标成 lost", site.tag(), jobs::START_TIMEOUT.as_secs()));
         }
         let (lines, file) = {
             let mut t = lock(&site.stack_tail);
@@ -561,14 +623,24 @@ impl AgentHandle {
         self.shared.backend_factory.is_some()
     }
 
-    /// 停接新连接、停事件泵、关后端（服务留着）。
+    /// 停接新连接、停事件泵、关各站点的后端（服务留着）。
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
         for t in self.tasks {
             let _ = t.await;
         }
+        let site_pumps = std::mem::take(&mut *lock(&self.shared.site_pumps));
+        for t in site_pumps {
+            let _ = t.await;
+        }
         let shared = self.shared.clone();
-        let _ = tokio::task::spawn_blocking(move || lock(&shared.default_site.backend).shutdown()).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            lock(&shared.default_site.backend).shutdown();
+            for site in shared.other_sites() {
+                lock(&site.backend).shutdown();
+            }
+        })
+        .await;
     }
 
     /// 一直等到被关掉（`run_agent` 用）。
@@ -670,13 +742,8 @@ pub(crate) async fn start_agent_with_guard(
     }
     let (restored, restored_jobs) = table.recent_output(jobs::RESTORE_OUTPUT_LINES);
     let (sink, stream) = EventSink::channel();
-    let mock = backend.is_mock();
-    let can_stop_single = backend.can_stop_single_service();
     let label = backend.label();
     backend.start(sink);
-    let (seq_tx, _) = watch::channel(0u64);
-    let (rooms_tx, _) = watch::channel(0u64);
-    let (log_tx, _) = watch::channel(0u64);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (listen_ctrl_tx, listen_ctrl_rx) = tokio_mpsc::unbounded_channel();
     let instance = format!("{}-{}", timefmt::stamp(SystemTime::now()), std::process::id());
@@ -686,27 +753,14 @@ pub(crate) async fn start_agent_with_guard(
         .as_ref()
         .map(|p| (store::file_sha256(p).unwrap_or_default(), std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)))
         .unwrap_or_default();
-    let default_site = Arc::new(Site {
-        root: config.root.clone(),
-        mock,
-        can_stop_single,
-        label,
-        backend: Mutex::new(backend),
-        snap: RwLock::new(Snap::default()),
-        seq_tx,
-        rooms_tx,
-        logs: Mutex::new(Logs::new(config.log_ring_lines)),
-        log_tx,
-        notices: Mutex::new(Ring::new(NOTICE_RING)),
-        jobs: Mutex::new(table),
-        submit: tokio::sync::Mutex::new(()),
-        stack_tail: Mutex::new(FileTail::new(site_paths::stack_log_dir(&config.root))),
-    });
+    let default_site = Arc::new(Site::new(config.root.clone(), None, backend, table, config.log_ring_lines));
     let shared = Arc::new(Shared {
         addr: Mutex::new(addr),
         instance,
         started_at: timefmt::now_iso(),
         default_site,
+        others: RwLock::new(Vec::new()),
+        site_pumps: Mutex::new(Vec::new()),
         backend_factory,
         audit: AuditLog::new(config.audit_path(), config.audit_rotate_bytes),
         auth: Mutex::new(auth),
@@ -809,8 +863,75 @@ pub(crate) async fn start_agent_with_guard(
         }
     }
 
+    // 安装根以外的站点：照登记表建起来，各有自己的任务表、日志和事件泵。放在开始接连接之前：第一个请求来时站点已经认得了
+    let sites_sh = shared.clone();
+    let sites_rx = shutdown_rx.clone();
+    if let Err(e) = tokio::task::spawn_blocking(move || open_registered_sites(&sites_sh, &sites_rx)).await {
+        shared.agent_log(LogLevel::Error, format!("照登记表建站点时出了异常（{e}）：没建起来的站点这次用不了，登记表没有动"));
+    }
+
     let accept = tokio::spawn(accept_loop(shared.clone(), listener, listen_ctrl_rx, shutdown_rx));
     Ok(AgentHandle { addr, shared, shutdown_tx, tasks: vec![pump, accept] })
+}
+
+/// 照登记表把安装根以外的站点建起来。起代理时没给后端工厂的不建：那样的代理只有安装根这一个站点。
+///
+/// 登记了但文件夹不在的列为「目录丢失」，不建后端；登记表读不懂就当没有别的站点。这两种情况都只记日志，登记表原样留着：
+/// 文件夹可能只是暂时不在（盘没挂上），删了登记就找不回来了。
+fn open_registered_sites(sh: &Arc<Shared>, shutdown: &watch::Receiver<bool>) {
+    let reg = match sites::load_registry(&sh.cfg.root) {
+        Ok(reg) => reg,
+        Err(e) => {
+            sh.agent_log(LogLevel::Error, format!("{e}。这次先当这台机器只有安装根一个站点；登记表没有动，修好后重起代理"));
+            return;
+        }
+    };
+    if reg.sites.is_empty() {
+        return;
+    }
+    let Some(factory) = sh.backend_factory.clone() else {
+        sh.agent_log(LogLevel::Warn, format!("登记表里有 {} 个站点，但这个代理起的时候没带后端工厂：只管安装根这一个站点", reg.sites.len()));
+        return;
+    };
+    for entry in reg.sites {
+        let root = sites::site_root(&sh.cfg.root, &entry.dir);
+        let site = if root.is_dir() {
+            let (site, stream) = open_site(sh, &factory, &entry.name, root);
+            lock(&sh.site_pumps).push(sh.rt_handle.spawn(pump(sh.clone(), site.clone(), stream, shutdown.clone())));
+            sh.agent_log(LogLevel::Info, format!("站点「{}」起来了：文件夹 {}\\{}，后端「{}」", entry.name, sites::SITES_DIR, entry.dir, site.label));
+            Some(site)
+        } else {
+            sh.agent_log(
+                LogLevel::Warn,
+                format!("站点「{}」登记着，但它的文件夹不在了（{}\\{}）：列为「目录丢失」，不起它的后端；登记没有动", entry.name, sites::SITES_DIR, entry.dir),
+            );
+            None
+        };
+        write(&sh.others).push(OtherSite { name: entry.name, dir: entry.dir, site });
+    }
+}
+
+/// 把一个登记的站点建起来：读回它自己的任务表（在它的文件夹里）、清掉过期的任务文件、把重起前最近的任务输出放回它的「任务」日志，
+/// 再用工厂造它的后端并起来。返回站点和它的事件流，事件流要交给一个 [`pump`]。
+fn open_site(sh: &Shared, factory: &BackendFactory, name: &str, root: PathBuf) -> (Arc<Site>, EventStream) {
+    let jobs_dir = site_paths::jobs_dir(&root);
+    let (table, notes) = JobTable::load(jobs_dir.clone());
+    let _ = jobs::gc(&jobs_dir, jobs::KEEP_IN_MEMORY, store::RETENTION);
+    let (restored, _) = table.recent_output(jobs::RESTORE_OUTPUT_LINES);
+    let mut backend = factory(&SiteSeed { root: root.clone(), name: name.to_string() });
+    let (sink, stream) = EventSink::channel();
+    backend.start(sink);
+    let site = Arc::new(Site::new(root, Some(name.to_string()), backend, table, sh.cfg.log_ring_lines));
+    {
+        let mut logs = lock(&site.logs);
+        for l in restored {
+            logs.push(LogSourceName::Job, l.t, l.level, redact(l.text, &sh.cfg.redact_keywords));
+        }
+    }
+    for n in notes {
+        sh.agent_log(LogLevel::Info, format!("{}{n}", site.tag()));
+    }
+    (site, stream)
 }
 
 async fn pump(sh: Arc<Shared>, site: Arc<Site>, mut stream: EventStream, mut shutdown: watch::Receiver<bool>) {
@@ -839,7 +960,10 @@ async fn pump(sh: Arc<Shared>, site: Arc<Site>, mut stream: EventStream, mut shu
                 let _ = tokio::task::spawn_blocking(move || {
                     s.tick(&st);
                     if do_gc {
-                        let _ = store::gc(&s.cfg.root, store::RETENTION);
+                        // 升级目录整台机器只有一份，由安装根那个站点的泵清；任务文件各站点清各自的
+                        if st.is_default() {
+                            let _ = store::gc(&s.cfg.root, store::RETENTION);
+                        }
                         let _ = jobs::gc(&site_paths::jobs_dir(&st.root), jobs::KEEP_IN_MEMORY, store::RETENTION);
                     }
                 }).await;
@@ -1051,6 +1175,14 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         },
     };
     let site = &site;
+    // 升级这一组（整包升级、单服务升级）换的是安装根里的程序和代理自己，只对默认站点做：
+    // 带着别的站点的名字来一律拒绝，不悄悄落到默认站点上
+    if !site.is_default() && matches!(segs.as_slice(), ["v1", "upgrade", ..] | ["v1", "services", ..]) {
+        if m != "GET" {
+            sh.audit(&req, "site.default_only", serde_json::json!({ "method": m, "path": req.raw_path }), None, None, "not_supported");
+        }
+        return default_site_only(site);
+    }
     if m == "GET" && (segs.is_empty() || segs.as_slice() == ["index.html"] || segs.as_slice() == ["dashboard"]) {
         return Response::html(200, include_str!("dashboard.html"));
     }
@@ -1064,7 +1196,7 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
     }
     let mock = site.mock;
     match (m, segs.as_slice()) {
-        ("GET", ["v1", "info"]) => h_info(sh),
+        ("GET", ["v1", "info"]) => h_info(sh, site),
         ("GET", ["v1", "sites"]) => h_sites(sh).await,
         ("GET", ["v1", "status"]) => h_status(sh, site, &req).await,
         ("GET", ["v1", "logs"]) => h_logs(sh, site, &req, None).await,
@@ -1137,13 +1269,29 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
     }
 }
 
+/// 501：这个接口这一版只对默认站点（安装根）开放。
+fn default_site_only(site: &Site) -> Response {
+    let name = site.name.as_deref().unwrap_or_default();
+    err(501, code::NOT_SUPPORTED, format!("这个操作这一版只对默认站点（安装根）开放：站点「{name}」的程序是创建时从安装根拷过去的那一份，还不能单独查版本、升级或换回"))
+}
+
 /// 带站点的路径里 `<名字>` 那一段 → 站点。名字不分大小写、不管首尾空白（[`sites::same_name`]）。
 ///
-/// 这一版只有默认站点一个：它配置过（有工程名）才有名字可认；还没配置时只能用不带站点的路径找它。
+/// 先认登记的名字（安装根以外的站点），再看是不是默认站点现在的名字。默认站点配置过（有工程名）才有名字可认，
+/// 还没配置时只能用不带站点的路径找它。登记着但文件夹不在了的站点没有后端，也算找不到，提示里说明原因。
 async fn site_by_segment(sh: &Arc<Shared>, seg: &str) -> Result<Arc<Site>, Response> {
     let Some(name) = http::decode_path_segment(seg) else {
         return Err(err(400, code::BAD_REQUEST, "站点名字的写法不对：要按 UTF-8 做百分号编码"));
     };
+    let registered = read(&sh.others).iter().find(|o| sites::same_name(&o.name, &name)).map(|o| (o.name.clone(), o.dir.clone(), o.site.clone()));
+    match registered {
+        Some((_, _, Some(site))) => return Ok(site),
+        Some((name, dir, None)) => {
+            let msg = format!("站点「{name}」登记着，但它的文件夹不在了（{}\\{dir}）：把文件夹放回原处，再重起代理", sites::SITES_DIR);
+            return Err(err(404, proto::site_error_code::SITE_NOT_FOUND, msg));
+        }
+        None => {}
+    }
     let site = sh.default_site.clone();
     let current = site_name(&site).await;
     if !current.is_empty() && sites::same_name(&name, &current) {
@@ -1183,9 +1331,12 @@ async fn site_name(site: &Arc<Site>) -> String {
     tokio::task::spawn_blocking(move || sites::read_claim(&root, true).name).await.unwrap_or_default()
 }
 
-/// 站点清单里的一条。名字、端口、服务数以最近一次采到的状态为准，状态里没有的读它自己的配置；
+/// 站点清单里的一条（文件夹还在的站点）。工程名、端口、服务数以最近一次采到的状态为准，状态里没有的读它自己的配置；
 /// 版本读它自己那份 `release.json`。要读盘：放在 `spawn_blocking` 里调，读盘时不拿快照的锁。
-fn site_summary(site: &Site, is_default: bool, dir: &str) -> proto::SiteSummary {
+///
+/// 默认站点的名字就是它现在的工程名；登记的站点以登记的名字为准（带站点的路径认的是它），有没有工程名只决定「已配置 / 未配置」。
+fn site_summary(site: &Site, dir: &str) -> proto::SiteSummary {
+    let is_default = site.is_default();
     let seen = site_seen(site);
     let mut name = seen.as_ref().and_then(|s| s.name.clone());
     let mut ports = seen.as_ref().map_or([0; 4], |s| s.ports);
@@ -1201,10 +1352,10 @@ fn site_summary(site: &Site, is_default: bool, dir: &str) -> proto::SiteSummary 
             name = Some(claim.name);
         }
     }
-    let name = name.unwrap_or_default();
+    let project = name.unwrap_or_default();
     proto::SiteSummary {
-        state: if name.is_empty() { proto::SiteState::Unconfigured } else { proto::SiteState::Configured },
-        name,
+        state: if project.is_empty() { proto::SiteState::Unconfigured } else { proto::SiteState::Configured },
+        name: site.name.clone().unwrap_or(project),
         is_default,
         dir: dir.to_string(),
         ports: Some(proto::SitePorts { database: ports[0], backend: ports[1], rs_server: ports[2], frontend: ports[3] }),
@@ -1213,10 +1364,23 @@ fn site_summary(site: &Site, is_default: bool, dir: &str) -> proto::SiteSummary 
     }
 }
 
-/// `GET /v1/sites`：这台机器上的站点。这一版只有默认站点一条。只读，不动任何站点的状态序号。
+/// `GET /v1/sites`：这台机器上的站点。默认站点排第一条，其余按登记的先后；文件夹不在了的也列出来，状态是「目录丢失」。
+/// 只读，不动任何站点的状态序号。
 async fn h_sites(sh: &Arc<Shared>) -> Response {
-    let site = sh.default_site.clone();
-    match tokio::task::spawn_blocking(move || vec![site_summary(&site, true, "")]).await {
+    let default_site = sh.default_site.clone();
+    let others: Vec<(String, String, Option<Arc<Site>>)> = read(&sh.others).iter().map(|o| (o.name.clone(), o.dir.clone(), o.site.clone())).collect();
+    let listed = tokio::task::spawn_blocking(move || {
+        let mut list = vec![site_summary(&default_site, "")];
+        for (name, dir, site) in others {
+            list.push(match site {
+                Some(site) => site_summary(&site, &dir),
+                None => proto::SiteSummary { name, is_default: false, state: proto::SiteState::Missing, dir, ports: None, version: String::new(), services: None },
+            });
+        }
+        list
+    })
+    .await;
+    match listed {
         Ok(sites) => json(200, &proto::SiteList { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), sites }),
         Err(e) => err(500, code::INTERNAL, format!("读站点清单异常：{e}")),
     }
@@ -1327,6 +1491,7 @@ async fn unauthorized(sh: &Arc<Shared>, req: &Request) -> Response {
                 t: timefmt::now_iso(),
                 from_ip: req_peer.ip().to_string(),
                 client,
+                site: None,
                 action: "auth.401".to_string(),
                 args: audit_args,
                 job_id: None,
@@ -1414,6 +1579,7 @@ async fn verify_service_push(sh: &Arc<Shared>, req: &Request) -> Option<Response
                 t: timefmt::now_iso(),
                 from_ip: peer_ip,
                 client,
+                site: None,
                 action: "services.push".to_string(),
                 args: serde_json::json!({ "method": method, "path": path }),
                 job_id: None,
@@ -1479,10 +1645,11 @@ pub fn detect_local_lan_ipv4s(listen: std::net::SocketAddr) -> Vec<String> {
     out
 }
 
-fn h_info(sh: &Shared) -> Response {
-    let site = &sh.default_site;
+/// `GET /v1/info`。带着站点来的：`name`、`root`、`stack_version`、`backend`、`mock` 说的是那个站点，`caps` 是带着这个站点的路径能用的那些
+/// （随后端变的几项看它的后端；升级那一组只对默认站点做，别的站点不报）；其余说的是代理自己，哪个站点都一样。
+fn h_info(sh: &Shared, site: &Site) -> Response {
     let stack = read(&site.snap).stack.as_ref().map(|s| (s.name.clone(), s.root.clone(), s.stack_version.clone()));
-    let (name, root, stack_version) = stack.unwrap_or_else(|| (String::new(), sh.cfg.root.display().to_string(), String::new()));
+    let (name, root, stack_version) = stack.unwrap_or_else(|| (String::new(), site.root.display().to_string(), String::new()));
     let mut caps: Vec<String> = [
         "status.long_poll",
         "status.summary",
@@ -1516,6 +1683,11 @@ fn h_info(sh: &Shared) -> Response {
     }
     if site.mock {
         caps.extend(["debug.fault".to_string(), "debug.fixture".to_string()]);
+    }
+    if !site.is_default() {
+        // 这几项带着别的站点来一律被拒绝（[`default_site_only`]），就不报
+        let default_only = ["services.versions", "services.push", proto::CAP_UPGRADE, proto::CAP_UPGRADE_SKIP_INSTALLED];
+        caps.retain(|c| !default_only.contains(&c.as_str()));
     }
     let listen_addr = sh.listen_addr();
     let lan_ips = detect_local_lan_ipv4s(listen_addr);
@@ -1732,7 +1904,7 @@ fn h_job_cancel(sh: &Shared, site: &Site, req: &Request, id: &str) -> Response {
         CancelRequest::NotFound => err(404, code::NOT_FOUND, format!("没有任务 {id}")),
         CancelRequest::Requested => {
             sh.audit(req, "job.cancel", serde_json::json!({}), Some(id), None, "accepted");
-            sh.agent_log(LogLevel::Info, format!("任务 {id} 收到安全阶段取消请求"));
+            sh.agent_log(LogLevel::Info, format!("{}任务 {id} 收到安全阶段取消请求", site.tag()));
             json(202, &OkResponse { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), ok: true })
         }
         CancelRequest::NotSupported => {
@@ -1800,6 +1972,11 @@ fn plan(jr: &JobRequest) -> Result<(String, Vec<BackendCommand>), String> {
 async fn submit_job(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request, jr: JobRequest) -> Response {
     let action = format!("job.{}", jr.kind.as_str());
     let args = serde_json::to_value(&jr.args).unwrap_or(serde_json::Value::Null);
+    // 升级类任务换的是安装根里的程序和代理自己：只对默认站点做
+    if jr.kind.is_upgrade() && !site.is_default() {
+        sh.audit(req, &action, args, None, Some(jr.confirm), "not_supported");
+        return default_site_only(site);
+    }
     let (label, chain) = match plan(&jr) {
         Ok(p) => p,
         Err(msg) => {
@@ -1935,7 +2112,7 @@ async fn submit_job(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request, jr: JobRe
         None => spawn_upgrade_job(sh.clone(), site.clone(), id, jr.clone()),
     }
     sh.audit(req, &action, args, Some(id), Some(jr.confirm), "accepted");
-    sh.agent_log(LogLevel::Info, format!("任务 {id}（{label}）收下：来自 {}，{}", req.peer.ip(), audit::clean_client(req.header(proto::HEADER_CLIENT))));
+    sh.agent_log(LogLevel::Info, format!("{}任务 {id}（{label}）收下：来自 {}，{}", site.tag(), req.peer.ip(), audit::clean_client(req.header(proto::HEADER_CLIENT))));
     sh.publish(site);
     let info = lock(&site.jobs).get(id).cloned().unwrap_or_default();
     json(202, &JobAccepted { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), job_id: id, job: with_progress(info, stack.as_ref()) })
