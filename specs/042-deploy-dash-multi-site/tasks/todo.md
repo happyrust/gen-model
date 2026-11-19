@@ -2,7 +2,7 @@
 
 **Spec**: `specs/042-deploy-dash-multi-site/spec.md`  
 **Plan**: `specs/042-deploy-dash-multi-site/tasks/plan.md`  
-**Status**: 阶段 A、B、C、D、E 已完成（2026-11-20；T005 定为不补）；阶段 F 进行中
+**Status**: 阶段 A、B、C、D、E、F 已完成（2026-11-20；T005 定为不补）。T023 里 `scripts/stack` 的安装说明只出了草稿，等确认后再改
 
 ## 怎么读
 
@@ -207,7 +207,7 @@
       - 请求里多一个 `check_only`：只检查、不新建，回 200，不写任何文件，也不记审计。向导要靠它在提交前指出冲突（受保护的端口只有服务器自己知道）。
       - 请求里的 `start`：建好后接着在新站点上发一个 `up`。
     - 桌面端动了一行（事先问过）：`deploy-dash/src/data/remote.rs` 里任务种类的匹配多一个分支，`create_site` 和不认识的任务一样对待；不加编不过，桌面端的行为不变。
-    - 协议：新类型 `NewSiteDefaults`、`CreateSiteRequest`、`SiteCreateAccepted`、`SiteCreateChecked`；错误码 `site_exists`、`site_code_taken`、`site_port_conflict`、`site_dir_exists`、`site_name_invalid`、`site_path_too_long`、`upgrading`；夹具三份；`PROTOCOL.md` 新增 6.12.1 节。这些名字都是提议，T023 定稿。
+    - 协议：新类型 `NewSiteDefaults`、`CreateSiteRequest`、`SiteCreateAccepted`、`SiteCreateChecked`；错误码 `site_exists`、`site_code_taken`、`site_port_conflict`、`site_dir_exists`、`site_name_invalid`、`site_path_too_long`、`upgrading`；夹具三份；`PROTOCOL.md` 新增 6.12.1 节。这些名字都是提议，T023 定稿。（2026-11-20 已定稿，没有改。）
     - Files 之外还动了 `deploy-agent/src/state.rs`、`deploy-dash/src/data/remote.rs`、`PROTOCOL.md`；新增测试文件 `deploy-agent/tests/sites_create.rs`。`tests/sites_api.rs` 里按「还不能新建」写的旧断言跟着改了：带了工厂的能力清单有 `sites.v1`；没带工厂时 `POST /v1/sites` 从 405 变成 501。
     - 测试 25 条：`sites.rs` 11 条、`stackcfg.rs` 2 条、`server.rs` 4 条、协议夹具 1 条、`tests/sites_create.rs` 7 条（建出第二个站点并独立启停；被拒绝的请求什么都不写；安装根没有完整的清单不许建；路径长度卡在边界上；拷到一半取消；拷到一半出错；代理起来时收拾半成品）。Verify 点名的「新建只写新文件夹和登记表」「拷到一半失败，清理后只少了本次新建的文件夹」都在。六种拒绝里「磁盘不够」只在单元测试里（真盘上造不出来），「正在升级」在 `server.rs` 的测试里，其余走接口测。
     - **留给 T022（真机验收）**: 沙箱示例配置里，同机第二套服务把「同一个库只许一个写者」的锁目录单独放在自己目录下。新站点要不要也这样，要看真机上两个站点会不会互相挡，这一版没动。
@@ -228,7 +228,7 @@
     - 登记表读不懂时没法对照，一律不放行（500），登记表原样不动。
     - 审计：被拒绝的记错误码；保存服务设置被别的站点挡下的，记要的四个端口。
     - 已知的限制：站点自己的受保护端口名单只在新建时写一次，别的站点后来改了端口，它不跟着改（不动别的站点的文件），会不会撞以这里的对照为准；默认站点的工程名还是样例名时能改，哪怕它真的在用样例工程。
-    - 协议：`ConfigSummary` 多 `project_name_locked`（是假的时候不出现），错误码多 `site_name_readonly`，`PROTOCOL.md` 新增 6.12.2 节。这两个名字是提议，T023 定稿。
+    - 协议：`ConfigSummary` 多 `project_name_locked`（是假的时候不出现），错误码多 `site_name_readonly`，`PROTOCOL.md` 新增 6.12.2 节。这两个名字是提议，T023 定稿。（2026-11-20 已定稿，没有改。）
     - Files 之外还动了 `deploy-dash-proto/src/misc.rs`、`sites.rs`、`tests/fixtures.rs`、`PROTOCOL.md`；新增测试文件 `deploy-agent/tests/sites_guard.rs`。`tests/http_api.rs` 一行没改。
     - 测试 7 条：`sites.rs` 3 条、`server.rs` 1 条（正在保存的、正在新建的也算占着）、`tests/sites_guard.rs` 3 条（改端口；改工程参数；默认站点还没配置时不能起成别的站点的名字、登记表读不懂时一律不放行）。前两条核对了被拒绝时磁盘上什么都没变，第三条核对了登记表原样不动。
     - 另有一个单独的修复提交（做 T015、把模拟环境接上时发现的）：工程名锁原先是照站点盘上的 `stack.toml` 判断的，模拟的站点不读也不写这个文件，工程名只在它的状态里；模拟环境的根里那份配置写着一个占位的工程名，结果默认站点还是「未配置」就被当成锁了，首次配置取名被拒绝。改成模拟的站点按最近一次状态里的工程名判断，真实的站点照旧看盘；真实部署不受影响。测试加 1 条（`tests/sites_guard.rs`），把修复关掉它就失败。
@@ -391,9 +391,24 @@
     - 看到的、不算不通过的十条记在记录的第 7 节，没有改动。其中和页面有关的：默认站点换了工程以后，顶栏的站点名和侧栏里服务器那一行还是原来的名字（取的是配置里 `[stack]` 的 `name`）；新建前页面写的「新站点的程序约占 931 MB」其实是程序 675 MB 加 256 MiB 余量（新建前要求磁盘空出来的量），数对、说法不准确；新建向导里 MDB 写成 `/ALL` 时提示还是 ✓，提交时才说不能带斜杠。
     - 做完以后沙盒删了（约 2.5 GB），机器级锁目录里只删了这次留下的 3 个锁文件；验收用的脚本、原始记录和 25 张截图留在仓库外面的 `gen-model-042-t022\out`。
 
-- [ ] **T023 — 文档**
+- [x] **T023 — 文档**
   - **Acceptance**: 安装文档写上多站点、要放行的端口、磁盘和内存估算；协议文档定稿。
-  - **Files**: `scripts/stack/package/INSTALL.zh.md`、`tools/deploy-dash/docs/INSTALL-remote.zh.md`、`deploy-dash-proto/PROTOCOL.md`
+  - **Verify**: 只动文档，没有代码改动，不用回归。写进文档的数对着 `acceptance/t022-report.md` 核过；写到页面和代理行为的地方对着代码核过；协议文档 6.12–6.12.2 反引号里的类型名、带下划线的字段名和错误码、能力名，一共 53 个，逐个到 proto 和代理的源码里找过，都找得到。`scripts/stack` 下没有改动。
+  - **Files**: `tools/deploy-dash/docs/INSTALL-remote.zh.md`、`deploy-dash-proto/PROTOCOL.md`、`drafts/stack-install-multisite.draft.md`（新）；规范和计划各补「已定稿」。`scripts/stack/package/INSTALL.zh.md` 没有改，见下
+  - **实际**（2026-11-20）:
+    - **面板的安装说明**（`INSTALL-remote.zh.md`）加了第 7 节「一台服务器上放多个站点」：站点放在哪；怎么新建，十二种拒绝各是什么、怎么办；要放行的端口和命令；磁盘和内存估算；这一版的限制；代理重启、文件夹不在了怎样；没有验证过的。前面几节跟着补了六处。估算用 T022 量到的数：新建前要空出 931 MB（程序 675 MB 加 256 MiB 余量），一个站点起过以后占 772–780 MB，空闲时内存 302–333 MB，代理 62 MB。
+    - **协议文档定稿**：规范把「协议最终的路径、字段、错误码」列在「先问再做」里。定稿前把名字又列给用户看了一次，用户确认照现在的名字定稿，一个没改。`PROTOCOL.md` 头部加了定稿说明；第 9 节第 27 条补上 6.12.2 和 `project_name_locked`；6.4.1 补了一句：工程清单里的 `code` 是三位工程代码，不是整数的工程代号（T022 的验收脚本两次把它们弄混）。规范第 12 节、计划 2.3 和第 5 节、这张任务表里两处写着「T023 定稿」的地方都补了「已定稿」。
+    - **`scripts/stack` 的安装说明和配置模板没有改，只出了草稿**（检查点 E 汇报时定的做法）：`drafts/stack-install-multisite.draft.md`，六条，每条有现在的原文、建议的文字、依据是验过的还是推的。最要紧的是第 1 条：说明和缺省配置的注释都写「`ALL` 是全部」，其实 `ALL` 是一个 MDB 的名字，项目里没有叫这个名字的 MDB 时启动会失败，入口脚本不查这一项。草稿末尾列了四件还没定的事。
+    - 写草稿时查到的两件事：包的说明里「解压后约 560 MB」和这一版的包对不上（量到 675 MB）；包的说明全文没有提部署面板，出包脚本只带面板和代理的程序、不带面板的说明，所以包的说明要指路到多站点，得先定面板的说明怎么到用户手里。
+    - 文档里写明没有验证过的：两个站点同时生成模型、同时大量写库；从别的机器访问和防火墙那条命令（命令是页面给的，没有在真机上执行过）；有别的站点时升级默认站点；生成模型以后的内存和磁盘；磁盘不够、路径过长、正在升级这三种拒绝（只在自动测试里有）。
+    - 顺带改正了 T022 记录里的一条（`c230b70f1`）：「新建前估得偏大」不对，931 MB 是程序加余量，数是对的，不准确的是页面的说法。
+
+**阶段 F 做完以后还留着的**（2026-11-20，都等用户定）:
+
+- `scripts/stack` 的安装说明和配置模板要不要照草稿改（`drafts/stack-install-multisite.draft.md`）。
+- 两个站点同时生成模型、同时大量写库：到现在没有证据，要单独做一次验证。
+- T022 记录第 8 节没验到的其余几项：从别的机器访问和防火墙命令、有别的站点时升级默认站点、三种新建拒绝的真机验证、生成模型以后的内存和磁盘。
+- T022 记录第 7 节的十条观察改不改。
 
 ---
 

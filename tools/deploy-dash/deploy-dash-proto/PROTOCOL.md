@@ -9,6 +9,7 @@
 - 2026-11-19 只加（`schema` 仍是 1，Spec 042）：新端点 `GET /v1/sites` 和带站点的路径写法 `/v1/sites/<名字>/…`（6.12）；新建站点 `POST /v1/sites`、向导缺省值 `GET /v1/sites/new-defaults`、任务种类 `create_site`（6.12.1）；能力名 `sites.v1`；错误码 `site_not_found`、`site_exists`、`site_code_taken`、`site_port_conflict`、`site_dir_exists`、`site_name_invalid`、`site_path_too_long`、`upgrading`；夹具多 `sites.json`、`site-new-defaults.json`、`site-create-request.json`、`site-create-accepted.json`。
 - 2026-11-19 只加（`schema` 仍是 1，Spec 041）：`jobs_summary.rows[]` 的 `state` 多 `held`，行上平铺一组可缺省的格子（库类型、会话区间、来源、在等谁、节点带出、系统库进度、入库进度），`task_id` 开始填；`jobs_summary` 多 `recent`、`done_24h`（3.3）；夹具多一份 `jobs-summary-progress.json`。
 - 2026-11-20 只加（`schema` 仍是 1，Spec 042）：已有的站点改配置时对照别的站点（6.12.2）；`ConfigSummary` 多 `project_name_locked`（6.3）；错误码 `site_name_readonly`；`PUT /v1/config/services`、`PUT /v1/config/project` 多几种 409（`site_port_conflict`、`site_exists`、`site_code_taken`、`site_name_readonly`）。
+- 2026-11-20 定稿（Spec 042，T023）：多站点这一组名字在规范和计划里原来标的是「提议」——6.12–6.12.2 的路径、类型名、字段、错误码，能力名 `sites.v1`，任务种类 `create_site`。真机验收过了（`specs\042-deploy-dash-multi-site\acceptance\t022-report.md`），用户确认照现在的名字定稿，一个没改；这几节反引号里的类型名、带下划线的字段名和错误码、能力名，一共 53 个，逐个到 proto 和代理的源码里找过，都找得到。从此和别的部分一样守上面那条规矩，只加不改。同一天 6.4.1 补了一句说明（`projects[].code` 是三位工程代码，不是整数的工程代号），接口没动。
 - 文中主机一律写 `<服务器地址>`，没有真实地址、口令、令牌。
 
 ---
@@ -350,7 +351,7 @@
 
 创建站点时「工程名称」「MDB 名称」两个下拉框的选项。和 6.4 不列目录的规矩比，放开的只有一样：根目录下**认得出的 E3D 工程**的文件夹名——文件夹里要有 `xxx000\xxxsys`（三位字母数字加 `000` 的子目录、里面同代码的 `xxxsys` 文件，不分大小写）；别的子目录、文件名、大小一概不回。
 
-- `projects` → `E3dProjectList { root, projects: [E3dProject { name, code }] }`：`name` 是文件夹名（写进 `[project] name`），`code` 是三位工程代码（大写）；按名字排（不分大小写），最多看根目录下前 4000 项。
+- `projects` → `E3dProjectList { root, projects: [E3dProject { name, code }] }`：`name` 是文件夹名（写进 `[project] name`），`code` 是三位工程代码（大写），就是 `xxx000` 里的 `xxx`，**不是** `[project] code` 那个整数的工程代号；按名字排（不分大小写），最多看根目录下前 4000 项。
 - `mdbs` → `E3dMdbList { project, mdbs }`：用和后端同一份读库代码（`e3d-io`）扫系统库里名词为 `MDB` 的元素，回名字（不带前导 `/`、按名字排，带 `"`、`\`、`/`、控制字符的不回）。按系统库文件的大小和修改时间缓存，文件一变就重读。
 - 两个都要令牌，免令牌模式也一样（同 6.4）。`root` 的规矩同 6.4 的 `path`，配了 `browse_roots` 时要在里面，否则 403。`project` 要是一段文件夹名（不带 `\`、`/`、`:`，不是 `.`、`..`）。根目录读不了、工程里没有系统库、系统库读不出来 → 400 带原因；`projects` 10 秒、`mdbs` 60 秒没读完 → 504。
 - 老代理没有这两个端点（404）：面板不出下拉框，照旧手填。
@@ -641,4 +642,4 @@
 | 24 | `summary=1` 只有套名、服务、磁盘 | 摘要的 `stack` 多 `first_run`、`lock_command` | 后台那几台分得出「未配置」「启动中」（fleet-ui 20:50 的请求） |
 | 25 | 没有 | mock 的 `/v1/ping` 能报别的 `schema`（6.7） | 自检要测得到「老代理」那句 |
 | 26 | 没有 | 新增 `GET /v1/rooms`（6.11）、`caps` 的 `rooms`、`backend.room_generation` | 网页的「房间」页要一份按需读的清单；不进状态轮询，读清单不拖慢状态刷新（Spec 038） |
-| 27 | 没有 | 新增 `GET /v1/sites`、带站点的路径写法 `/v1/sites/<名字>/…`（6.12）、新建站点 `POST /v1/sites` 与 `GET /v1/sites/new-defaults`、任务种类 `create_site`（6.12.1）、能力名 `sites.v1`、站点这一组错误码 | 一台机器多个站点、按工程名区分（Spec 042）；不带站点的路径仍指默认站点，老客户端不受影响 |
+| 27 | 没有 | 新增 `GET /v1/sites`、带站点的路径写法 `/v1/sites/<名字>/…`（6.12）、新建站点 `POST /v1/sites` 与 `GET /v1/sites/new-defaults`、任务种类 `create_site`（6.12.1）、已有站点改配置时的对照（6.12.2）、`ConfigSummary` 的 `project_name_locked`、能力名 `sites.v1`、站点这一组错误码 | 一台机器多个站点、按工程名区分（Spec 042）；不带站点的路径仍指默认站点，老客户端不受影响。2026-11-20 真机验收后定稿，名字没改 |
