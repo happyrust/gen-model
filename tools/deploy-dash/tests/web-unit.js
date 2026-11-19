@@ -2019,6 +2019,27 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   });
 }
 
+// ── 创建站点向导的闸门：目标服务器明确「还没配置过」才放行，其余一律拦下 ──
+{
+  const gc = vm.createContext({});
+  vm.runInContext(grab(read('f3-site.js'), 'siteCreateGate'), gc);
+  const gate = st => JSON.stringify(gc.siteCreateGate(st));
+  const unknown = '{"ok":false,"reason":"unknown"}';
+  eq('站点闸门 还没配置过：放行', gate({ schema: 1, stack: { name: 'local-site', first_run: true } }), '{"ok":true}');
+  eq('站点闸门 已有站点：拦下，带出现有站点的名字', gate({ stack: { name: 'YCYK', first_run: false, config_valid: true } }),
+    '{"ok":false,"reason":"configured","stackName":"YCYK"}');
+  eq('站点闸门 已有站点但配置不合法：照样拦下', gate({ stack: { name: 'YCYK', first_run: false, config_valid: false } }),
+    '{"ok":false,"reason":"configured","stackName":"YCYK"}');
+  eq('站点闸门 已有站点、没报名字：名字给空串', gate({ stack: { first_run: false } }), '{"ok":false,"reason":"configured","stackName":""}');
+  eq('站点闸门 没取到状态', gate(null), unknown);
+  eq('站点闸门 状态里没有 stack', gate({ schema: 1, services: [] }), unknown);
+  eq('站点闸门 stack 不是对象', gate({ stack: 'local-site' }), unknown);
+  eq('站点闸门 first_run 缺失', gate({ stack: { name: 'local-site' } }), unknown);
+  eq('站点闸门 first_run 是 null', gate({ stack: { name: 'local-site', first_run: null } }), unknown);
+  eq('站点闸门 first_run 是字符串 "true"：不当成布尔值', gate({ stack: { name: 'local-site', first_run: 'true' } }), unknown);
+  eq('站点闸门 first_run 是数字 1：不当成布尔值', gate({ stack: { name: 'local-site', first_run: 1 } }), unknown);
+}
+
 (async () => {
   for (const run of asyncCases) await run();
 })().catch(e => {
