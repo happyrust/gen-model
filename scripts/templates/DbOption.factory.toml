@@ -130,6 +130,9 @@ puhua_database_password = "root"
 
 replace_mesh = true
 room_key_word = ["-RM"]
+# 本站点有没有房间。工程里根本没有房间的写 false：常驻房间模型不建、不算房间归属、启动不等房间初始化，
+# 空间树照装。部署面板的设置页与「创建站点」改的就是这一行。
+room_enabled = true
 
 # 数据与模型增量缺省开启（与代码默认一致）。房间归属计算 2026-10-23 起不再是开关：算得了房间的进程
 #（编了 project_hd / project_hh，发布包都是；AIOS_SPATIAL_COMPUTE 已退役恒开）恒开——构件挪了位置，它所属生成根重算时

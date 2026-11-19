@@ -570,6 +570,13 @@ async fn prepare_room_resident_at_startup(db_option: &DbOption) {
     }
     crate::fast_model::spatial_state::spawn_spatial_revalidator();
 
+    // 本站点关了房间（`DbOption.toml` 的 `room_enabled = false`）：空间树照装，常驻房间模型不建。
+    // 记成 `disabled`（是站点自己关的），不是没编特性时的 `unsupported`。
+    if !crate::options::room_membership() {
+        room_resident::mark_disabled(crate::options::room_membership_off_reason());
+        return;
+    }
+
     // 房间归属不再是开关（2026-10-23）：过了上面两道「算不算得了」的门就一律建常驻房间模型。
     room_resident::mark_loading("source-snapshot");
     let step_started = Instant::now();
