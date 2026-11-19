@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use deploy_dash_proto as proto;
 
 use crate::http::Request;
-use crate::server::Shared;
+use crate::server::{Shared, Site};
 use crate::upgrade_key::{self, Nonces, SignError, SignHeaders};
 use crate::upgrade_store::{self as store, SessionState};
 use crate::{AGENT_VERSION, http::Response, token};
@@ -247,10 +247,11 @@ pub(crate) fn inventory(sh: &Shared, want_files: bool) -> Response {
         }
     }
     let agent_exe = agent_exe_info(sh);
-    let (running, queued) = sh.backend_load();
-    let stack = sh.stack();
+    let site = sh.default_site();
+    let (running, queued) = site.backend_load();
+    let stack = site.stack();
     let busy = proto::UpgradeBusy {
-        job_id: sh.active_job_id(),
+        job_id: site.active_job_id(),
         backend_running: running,
         backend_queued: queued,
         stack_lock: stack.as_ref().map(|s| if s.lock.held { s.lock.command.clone() } else { String::new() }).unwrap_or_default(),
@@ -344,7 +345,7 @@ pub(crate) fn open_session(sh: &Shared, req: &Request) -> Response {
     if store::installed_manifest(root).is_none() {
         return err_upgrade(409, proto::upgrade_error_code::NOT_MANAGED, "这台不是发布包装出来的部署（根下没有读得懂的 release.json），升不了");
     }
-    if let Some(id) = sh.active_job_id() {
+    if let Some(id) = sh.default_site().active_job_id() {
         return busy(id);
     }
     let id = new_session_id();
@@ -852,6 +853,8 @@ pub struct JobOutcome {
 /// 把 `Shared` 包成状态机要的 `Env`：快照来自共享状态，停起走 `stack_cli`（mock 时走 `MockBackend`），增量同步走后端。
 pub(crate) struct SharedEnv {
     sh: Arc<Shared>,
+    /// 任务所在的站点：快照、模拟时的停起、增量同步、任务输出都走它。
+    site: Arc<Site>,
     job_id: u64,
     cancel_flag: Option<Arc<AtomicBool>>,
     started: Instant,
@@ -863,8 +866,10 @@ pub(crate) struct SharedEnv {
 
 impl SharedEnv {
     pub(crate) fn for_recover(sh: Arc<Shared>) -> Self {
+        let site = sh.default_site().clone();
         Self {
             sh,
+            site,
             job_id: 0,
             cancel_flag: None,
             started: Instant::now(),
@@ -875,15 +880,16 @@ impl SharedEnv {
         }
     }
 
-    fn for_job(sh: Arc<Shared>, job_id: u64) -> Self {
-        let cancel_flag = sh.job_cancel_flag(job_id);
-        let (mock_fail, mock_busy_secs) = if sh.mock {
+    fn for_job(sh: Arc<Shared>, site: Arc<Site>, job_id: u64) -> Self {
+        let cancel_flag = site.job_cancel_flag(job_id);
+        let (mock_fail, mock_busy_secs) = if site.mock {
             crate::config::read_mock_upgrade_opts(&sh.cfg.toml_path())
         } else {
             (None, 0)
         };
         Self {
             sh,
+            site,
             job_id,
             cancel_flag,
             started: Instant::now(),
@@ -897,8 +903,8 @@ impl SharedEnv {
 
 impl crate::upgrade_run::Env for SharedEnv {
     fn snapshot(&self) -> Option<crate::backend::StackState> {
-        let mut snap = self.sh.stack()?;
-        if self.sh.mock {
+        let mut snap = self.site.stack()?;
+        if self.site.mock {
             if self.mock_busy_secs > 0 && self.started.elapsed() < Duration::from_secs(self.mock_busy_secs as u64) {
                 if let Some(b) = snap.backend.as_mut() {
                     b.worker_idle_secs = 0;
@@ -923,16 +929,16 @@ impl crate::upgrade_run::Env for SharedEnv {
     }
 
     fn stack(&self, args: &[&str], on_line: &mut dyn FnMut(&str)) -> anyhow::Result<crate::stack_cli::StackRun> {
-        if self.sh.mock && !crate::stack_cli::script_of(&self.sh.cfg.root).is_file() {
+        if self.site.mock && !crate::stack_cli::script_of(&self.sh.cfg.root).is_file() {
             let cmd = args.first().copied().unwrap_or("");
             if cmd == "down" {
                 // `mock_upgrade_fail = "down"` 学真机上见过的样子：服务停掉了，`stack down` 最后才报错退出。
                 // 这样「停失败以后把服务拉回来」那条路在 mock 下也走得到。
                 let fail = self.mock_fail.as_deref() == Some("down");
-                self.sh.backend_send(crate::backend::BackendCommand::Down { force: false });
+                self.site.backend_send(crate::backend::BackendCommand::Down { force: false });
                 let deadline = Instant::now() + Duration::from_secs(30);
                 while Instant::now() < deadline {
-                    if self.sh.stack().is_some_and(|s| s.services.iter().all(|sv| sv.pid == 0 && sv.state != proto::SvcState::Ok)) {
+                    if self.site.stack().is_some_and(|s| s.services.iter().all(|sv| sv.pid == 0 && sv.state != proto::SvcState::Ok)) {
                         if fail {
                             let msg = "mock_upgrade_fail = down：模拟停服务失败（服务已经停掉，最后才报错）".to_string();
                             on_line(&msg);
@@ -954,10 +960,10 @@ impl crate::upgrade_run::Env for SharedEnv {
                 if n > 0 {
                     self.mock_rolled_back.store(true, Ordering::SeqCst);
                 }
-                self.sh.backend_send(crate::backend::BackendCommand::Up);
+                self.site.backend_send(crate::backend::BackendCommand::Up);
                 let deadline = Instant::now() + Duration::from_secs(30);
                 while Instant::now() < deadline {
-                    if self.sh.stack().is_some_and(|s| s.services.iter().filter(|sv| sv.enabled).all(|sv| sv.state == proto::SvcState::Ok)) {
+                    if self.site.stack().is_some_and(|s| s.services.iter().filter(|sv| sv.enabled).all(|sv| sv.state == proto::SvcState::Ok)) {
                         on_line("mock stack up: done");
                         return Ok(crate::stack_cli::StackRun { code: 0, lines: vec!["mock stack up: done".into()] });
                     }
@@ -970,16 +976,16 @@ impl crate::upgrade_run::Env for SharedEnv {
     }
 
     fn set_increments(&self, on: bool) -> Option<bool> {
-        let stack = self.sh.stack()?;
+        let stack = self.site.stack()?;
         if !stack.backend_ok() {
             return None;
         }
-        self.sh.backend_send(crate::backend::BackendCommand::SetIncrements(on));
+        self.site.backend_send(crate::backend::BackendCommand::SetIncrements(on));
         // 等快照里的 queue_paused 变过来（最多 20 秒）
         let want = !on;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while std::time::Instant::now() < deadline {
-            if self.sh.stack().and_then(|s| s.backend.map(|b| b.queue_paused)) == Some(want) {
+            if self.site.stack().and_then(|s| s.backend.map(|b| b.queue_paused)) == Some(want) {
                 return Some(true);
             }
             if self.is_cancelled() {
@@ -991,7 +997,7 @@ impl crate::upgrade_run::Env for SharedEnv {
     }
 
     fn line(&self, text: &str) {
-        self.sh.push_job_line(text);
+        self.sh.push_job_line(&self.site, text);
     }
 
     fn sleep(&self, d: std::time::Duration) {
@@ -1004,7 +1010,7 @@ impl crate::upgrade_run::Env for SharedEnv {
 
     fn set_cancellable(&self, cancellable: bool) {
         if self.job_id > 0 {
-            self.sh.set_job_cancellable(self.job_id, cancellable);
+            self.site.set_job_cancellable(self.job_id, cancellable);
         }
     }
 
@@ -1014,7 +1020,7 @@ impl crate::upgrade_run::Env for SharedEnv {
 }
 
 /// 跑一个升级类任务（`upgrade` / `rollback` / `upgrade_agent`）。**同步阻塞**，由后台线程调。
-pub(crate) fn run_job(sh: &Arc<Shared>, id: u64, jr: &proto::JobRequest) -> JobOutcome {
+pub(crate) fn run_job(sh: &Arc<Shared>, site: &Arc<Site>, id: u64, jr: &proto::JobRequest) -> JobOutcome {
     let root = &sh.cfg.root;
     let args = jr.args.upgrade.clone().unwrap_or_default();
     let label = crate::jobs::label_for(jr.kind, jr.args.service);
@@ -1030,10 +1036,10 @@ pub(crate) fn run_job(sh: &Arc<Shared>, id: u64, jr: &proto::JobRequest) -> JobO
     if jr.kind == proto::JobKindName::UpgradeAgent {
         let Some(agent_exe) = manifest.as_ref().and_then(|m| m.agent.clone()) else {
             let msg = "会话清单里没有代理 exe（agent），不能升级代理".to_string();
-            sh.push_job_line(&msg);
+            sh.push_job_line(site, &msg);
             return JobOutcome { exit_code: 2, message: msg, report: None, cancelled: false, handed_over: false };
         };
-        return perform_agent_self_update(sh, id, &session, jr.kind, &agent_exe, None, None, None);
+        return perform_agent_self_update(sh, site, id, &session, jr.kind, &agent_exe, None, None, None);
     }
 
     let p = crate::upgrade_run::Plan {
@@ -1047,13 +1053,13 @@ pub(crate) fn run_job(sh: &Arc<Shared>, id: u64, jr: &proto::JobRequest) -> JobO
         overwrite_modified: args.overwrite_modified.clone(),
         check_secs: sh.cfg.upgrade.check_secs,
         keep_backups: sh.cfg.upgrade.keep_backups,
-        by: sh.client_of(id).unwrap_or_default(),
-        from_ip: sh.from_of(id).unwrap_or_default(),
+        by: site.client_of(id).unwrap_or_default(),
+        from_ip: site.from_of(id).unwrap_or_default(),
         key_id: key_fingerprint(sh),
         skip_self_rel: running_agent_rel_path(sh),
     };
-    sh.push_job_line(&format!("{label}开始：会话 {session}"));
-    let env = SharedEnv::for_job(sh.clone(), id);
+    sh.push_job_line(site, &format!("{label}开始：会话 {session}"));
+    let env = SharedEnv::for_job(sh.clone(), site.clone(), id);
     let has_pkg_files = jr.kind == proto::JobKindName::Rollback
         || manifest.as_ref().is_some_and(|m| !m.files.is_empty() || m.release_json.is_some());
 
@@ -1092,7 +1098,7 @@ pub(crate) fn run_job(sh: &Arc<Shared>, id: u64, jr: &proto::JobRequest) -> JobO
     {
         let mine = agent_exe_info(sh);
         if agent_exe.sha256 != mine.sha256 {
-            return perform_agent_self_update(sh, id, &session, jr.kind, agent_exe, Some(out.report), None, None);
+            return perform_agent_self_update(sh, site, id, &session, jr.kind, agent_exe, Some(out.report), None, None);
         }
     }
     JobOutcome { exit_code, message: out.report.message.clone(), report: Some(out.report), cancelled: false, handed_over: false }
@@ -1103,6 +1109,7 @@ pub(crate) fn run_job(sh: &Arc<Shared>, id: u64, jr: &proto::JobRequest) -> JobO
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn perform_agent_self_update(
     sh: &Arc<Shared>,
+    site: &Arc<Site>,
     job_id: u64,
     session: &str,
     kind: proto::JobKindName,
@@ -1127,15 +1134,15 @@ pub(crate) fn perform_agent_self_update(
         r.failed_step = failed_step.to_string();
         r.message = msg;
         r.rollback = rollback;
-        r.by = sh.client_of(job_id).unwrap_or_default();
-        r.from_ip = sh.from_of(job_id).unwrap_or_default();
+        r.by = site.client_of(job_id).unwrap_or_default();
+        r.from_ip = site.from_of(job_id).unwrap_or_default();
         r.key_id = key_fingerprint(sh);
         r
     };
 
     if agent.kind != mine.kind {
         let msg = format!("代理种类不匹配：清单是 {}，正在跑的是 {}", agent.kind, mine.kind);
-        sh.push_job_line(&msg);
+        sh.push_job_line(site, &msg);
         let rep = make_report(proto::UpgradeOutcome::Failed, proto::failed_step::PREFLIGHT, msg.clone(), None);
         let _ = crate::upgrade_apply::append_history(root, &rep);
         return JobOutcome { exit_code: 2, message: msg, report: Some(rep), cancelled: false, handed_over: false };
@@ -1147,7 +1154,7 @@ pub(crate) fn perform_agent_self_update(
             Ok(p) => p,
             Err(e) => {
                 let msg = format!("定位当前代理 exe 失败：{e}");
-                sh.push_job_line(&msg);
+                sh.push_job_line(site, &msg);
                 let rep = make_report(proto::UpgradeOutcome::Failed, proto::failed_step::PREFLIGHT, msg.clone(), None);
                 let _ = crate::upgrade_apply::append_history(root, &rep);
                 return JobOutcome { exit_code: 2, message: msg, report: Some(rep), cancelled: false, handed_over: false };
@@ -1157,7 +1164,7 @@ pub(crate) fn perform_agent_self_update(
     let cur_sha = store::file_sha256(&cur_exe).unwrap_or_default();
     if cur_sha == agent.sha256 {
         let msg = format!("代理已经是最新版本（{}）", agent.version);
-        sh.push_job_line(&msg);
+        sh.push_job_line(site, &msg);
         if let Some(mut r) = files_report {
             r.message = format!("{}；{msg}", r.message);
             return JobOutcome { exit_code: 0, message: r.message.clone(), report: Some(r), cancelled: false, handed_over: false };
@@ -1170,7 +1177,7 @@ pub(crate) fn perform_agent_self_update(
     let blob = store::blobs_dir(root).join(&agent.sha256);
     if !blob.is_file() {
         let msg = format!("内容库缺少新代理 exe：{}", agent.sha256);
-        sh.push_job_line(&msg);
+        sh.push_job_line(site, &msg);
         let rep = make_report(proto::UpgradeOutcome::Failed, proto::failed_step::AGENT_TRIAL, msg.clone(), None);
         let _ = crate::upgrade_apply::append_history(root, &rep);
         return JobOutcome { exit_code: 2, message: msg, report: Some(rep), cancelled: false, handed_over: false };
@@ -1187,7 +1194,7 @@ pub(crate) fn perform_agent_self_update(
     let _ = std::fs::remove_file(&new_exe);
     if let Err(e) = std::fs::copy(&blob, &new_exe) {
         let msg = format!("复制新代理到 {} 失败：{e}", new_exe.display());
-        sh.push_job_line(&msg);
+        sh.push_job_line(site, &msg);
         let rep = make_report(proto::UpgradeOutcome::Failed, proto::failed_step::AGENT_TRIAL, msg.clone(), None);
         let _ = crate::upgrade_apply::append_history(root, &rep);
         return JobOutcome { exit_code: 2, message: msg, report: Some(rep), cancelled: false, handed_over: false };
@@ -1195,18 +1202,18 @@ pub(crate) fn perform_agent_self_update(
     if store::file_sha256(&new_exe).ok().as_deref() != Some(agent.sha256.as_str()) {
         let _ = std::fs::remove_file(&new_exe);
         let msg = "新代理复制到 .new 后 sha256 校验失败，已删除".to_string();
-        sh.push_job_line(&msg);
+        sh.push_job_line(site, &msg);
         let rep = make_report(proto::UpgradeOutcome::Failed, proto::failed_step::AGENT_TRIAL, msg.clone(), None);
         let _ = crate::upgrade_apply::append_history(root, &rep);
         return JobOutcome { exit_code: 2, message: msg, report: Some(rep), cancelled: false, handed_over: false };
     }
 
     // 2. 试跑 --self-test（10 秒超时）
-    sh.push_job_line(&format!("试跑新代理：{} --self-test", new_exe.display()));
+    sh.push_job_line(site, &format!("试跑新代理：{} --self-test", new_exe.display()));
     if let Err(why) = trial_self_test(&new_exe, &agent.version) {
         let _ = std::fs::remove_file(&new_exe);
         let msg = format!("新代理试跑 --self-test 没过（{why}），未替换");
-        sh.push_job_line(&msg);
+        sh.push_job_line(site, &msg);
         let rep = make_report(proto::UpgradeOutcome::Failed, proto::failed_step::AGENT_TRIAL, msg.clone(), None);
         let _ = crate::upgrade_apply::append_history(root, &rep);
         return JobOutcome { exit_code: 2, message: msg, report: Some(rep), cancelled: false, handed_over: false };
@@ -1223,8 +1230,8 @@ pub(crate) fn perform_agent_self_update(
         to_sha256: agent.sha256.clone(),
         listen: sh.listen_addr().to_string(),
         started_at: started_at.clone(),
-        by: sh.client_of(job_id).unwrap_or_default(),
-        from_ip: sh.from_of(job_id).unwrap_or_default(),
+        by: site.client_of(job_id).unwrap_or_default(),
+        from_ip: site.from_of(job_id).unwrap_or_default(),
         key_id: key_fingerprint(sh),
         old_pid: std::process::id(),
         files_report: files_report.clone(),
@@ -1242,7 +1249,7 @@ pub(crate) fn perform_agent_self_update(
         let _ = std::fs::remove_file(&new_exe);
         let _ = std::fs::remove_file(&ho_tmp);
         let msg = format!("写交接单失败：{e}");
-        sh.push_job_line(&msg);
+        sh.push_job_line(site, &msg);
         let rep = make_report(proto::UpgradeOutcome::Failed, proto::failed_step::AGENT_HANDOVER, msg.clone(), None);
         let _ = crate::upgrade_apply::append_history(root, &rep);
         return JobOutcome { exit_code: 2, message: msg, report: Some(rep), cancelled: false, handed_over: false };
@@ -1254,7 +1261,7 @@ pub(crate) fn perform_agent_self_update(
         let _ = std::fs::remove_file(&new_exe);
         let _ = std::fs::remove_file(&ho_path);
         let msg = format!("备份旧代理 exe 为 .old 失败：{e}");
-        sh.push_job_line(&msg);
+        sh.push_job_line(site, &msg);
         let rep = make_report(proto::UpgradeOutcome::Failed, proto::failed_step::AGENT_HANDOVER, msg.clone(), None);
         let _ = crate::upgrade_apply::append_history(root, &rep);
         return JobOutcome { exit_code: 2, message: msg, report: Some(rep), cancelled: false, handed_over: false };
@@ -1264,7 +1271,7 @@ pub(crate) fn perform_agent_self_update(
         let _ = std::fs::remove_file(&new_exe);
         let _ = std::fs::remove_file(&ho_path);
         let msg = format!("替换代理 exe 失败（已恢复原名）：{e}");
-        sh.push_job_line(&msg);
+        sh.push_job_line(site, &msg);
         let rep = make_report(
             proto::UpgradeOutcome::RolledBack,
             proto::failed_step::AGENT_HANDOVER,
@@ -1276,7 +1283,7 @@ pub(crate) fn perform_agent_self_update(
     }
 
     // 5. 释放监听端口与单实例锁，拉起带 --takeover 的新代理
-    sh.push_job_line("已替换代理 exe，正在释放端口并拉起新代理进行交接...");
+    sh.push_job_line(site, "已替换代理 exe，正在释放端口并拉起新代理进行交接...");
     sh.begin_handover_release();
 
     let spawn_args: Vec<std::ffi::OsString> = match spawn_args_override {
@@ -1307,7 +1314,7 @@ pub(crate) fn perform_agent_self_update(
                 std::thread::sleep(Duration::from_millis(400));
             }
             if ok {
-                sh.push_job_line("新代理已就绪并接管端口，旧代理即将退出");
+                sh.push_job_line(site, "新代理已就绪并接管端口，旧代理即将退出");
                 sh.trigger_handover_shutdown();
                 return JobOutcome { exit_code: 0, message: "新代理已接管".into(), report: None, cancelled: false, handed_over: true };
             }
@@ -1336,7 +1343,7 @@ pub(crate) fn perform_agent_self_update(
     } else {
         format!("代理交接失败（{why}），且回退原 exe 失败，请人工处理")
     };
-    sh.push_job_line(&msg);
+    sh.push_job_line(site, &msg);
     let outcome = if restore_ok { proto::UpgradeOutcome::RolledBack } else { proto::UpgradeOutcome::Failed };
     let rep = make_report(
         outcome,
