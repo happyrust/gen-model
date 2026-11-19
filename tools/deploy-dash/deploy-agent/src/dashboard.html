@@ -7394,6 +7394,14 @@ function readServicesForm() {
   return out;
 }
 
+// 服务的名字写进句子里：拉丁字母的名字（rs-server）和汉字之间空一格，和表单上的标签（「rs-server 端口」）一样；
+// 汉字的名字（数据库、后端、前端）照旧贴着写。lead 为真是句首的写法（只在后面空一格），不然两边都空。
+// 面板服务拒绝时说的话也是这样写的
+function svcWord(label, lead) {
+  if (/[^\x20-\x7e]/.test(label)) return label;
+  return lead ? `${label} ` : ` ${label} `;
+}
+
 function validateProjectAndPorts(proj, svcs, requireProject, guardObj) {
   if (requireProject) {
     if (!proj.e3d_root || !proj.name || !proj.code) {
@@ -7448,14 +7456,14 @@ function validateProjectAndPorts(proj, svcs, requireProject, guardObj) {
   const prot = new Set((guardObj && Array.isArray(guardObj.protect_ports)) ? guardObj.protect_ports : []);
   for (const [label, p] of ports) {
     if (!Number.isInteger(p) || p < 1 || p > 65535) {
-      return `${label}端口必须是 1 到 65535 之间的整数`;
+      return `${svcWord(label, true)}端口必须是 1 到 65535 之间的整数`;
     }
     if (seen.has(p)) {
-      return `${seen.get(p)}端口与${label}端口不能重复（${p}）`;
+      return `${svcWord(seen.get(p), true)}端口与${svcWord(label, false)}端口不能重复（${p}）`;
     }
     seen.set(p, label);
     if (prot.has(p)) {
-      return `${label}端口 ${p} 在保护名单 protect_ports 中，不能使用`;
+      return `${svcWord(label, true)}端口 ${p} 在保护名单 protect_ports 中，不能使用`;
     }
   }
   return '';
@@ -7515,7 +7523,7 @@ function portsClashWithSites(svcs, rows, mine) {
       const used = svcList.find(([k]) => Number(row.ports[k]) === port);
       if (!used) continue;
       const who = row.name ? `站点「${row.name}」` : (row.is_default ? '默认站点（还没配置）' : '一个还没有名字的站点');
-      hits.push(`${label}端口 ${port} 已经是${who}的${used[1]}端口`);
+      hits.push(`${svcWord(label, true)}端口 ${port} 已经是${who}的${svcWord(used[1], false)}端口`);
       break;
     }
   }

@@ -439,7 +439,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     vm.runInContext(grab(f2, 'isLocalServiceRunning'), ctx);
     // 这里的服务器不认多站点：保存前不读站点清单，请求和以前一样（多站点的用例在后面「设置页（Spec 042）」那一段）
     Object.assign(ctx, { hasSitesCap: () => false, siteRows: null, curSite: '' });
-    for (const fn of ['portsClashWithSites', 'sitePortsClashNow', 'saveClashNote']) vm.runInContext(grab(f2, fn), ctx);
+    for (const fn of ['svcWord', 'portsClashWithSites', 'sitePortsClashNow', 'saveClashNote']) vm.runInContext(grab(f2, fn), ctx);
     vm.runInContext(grab(f2, 'saveConfigOnly'), ctx);
     await ctx.saveConfigOnly();
     await tick();
@@ -503,11 +503,21 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     eq('buildSvcPushHeaders managed=true 且缺 upgrade.key 时明确提示原因', /require_key = true/.test(policyErr), true);
 
     // 复杂数据库密码允许反斜杠与双引号（服务端转义），拒绝控制字符
-    vm.runInContext(grab(f2, 'validateProjectAndPorts'), ctx);
+    for (const fn of ['svcWord', 'validateProjectAndPorts']) vm.runInContext(grab(f2, fn), ctx);
     const validProj = { e3d_root: 'D:/AVEVA', name: 'AMS', dir: 'AMS_SUB', code: '1516', mdb: 'ALL', e3d_version: 'e3d31' };
     const validSvcs = { database: 8009, backend: 8022, rs_server: 9098, frontend: 3100, database_host: '10.0.0.8', database_user: 'dom\\svc', database_password: 'P@ss\\word"2026!' };
     eq('validateProjectAndPorts 允许含反斜杠与双引号的数据库口令', ctx.validateProjectAndPorts(validProj, validSvcs, true, null), '');
     eq('validateProjectAndPorts 拒绝含控制字符的数据库口令', /控制字符/.test(ctx.validateProjectAndPorts(validProj, Object.assign({}, validSvcs, { database_password: 'bad\npass' }), true, null)), true);
+
+    // 端口那几句：英文的服务名（rs-server）和汉字之间空一格（句首只空后面），和表单上的标签「rs-server 端口」一样；汉字的名字照旧贴着写
+    const portSay = (o, guard) => ctx.validateProjectAndPorts(validProj, Object.assign({}, validSvcs, o), true, guard || null);
+    eq('validateProjectAndPorts 端口不在 1 到 65535：rs-server 后面空一格', portSay({ rs_server: 0 }), 'rs-server 端口必须是 1 到 65535 之间的整数');
+    eq('validateProjectAndPorts 端口不在 1 到 65535：汉字的名字贴着写', portSay({ backend: 70000 }), '后端端口必须是 1 到 65535 之间的整数');
+    eq('validateProjectAndPorts 两个服务同一个端口：rs-server 在句中，两边都空', portSay({ rs_server: 8009 }), '数据库端口与 rs-server 端口不能重复（8009）');
+    eq('validateProjectAndPorts 两个服务同一个端口：rs-server 在句首，只空后面', portSay({ frontend: 9098 }), 'rs-server 端口与前端端口不能重复（9098）');
+    eq('validateProjectAndPorts 两个服务同一个端口：都是汉字的名字', portSay({ backend: 8009 }), '数据库端口与后端端口不能重复（8009）');
+    eq('validateProjectAndPorts 在保护名单里：rs-server', portSay({}, { protect_ports: [9098] }), 'rs-server 端口 9098 在保护名单 protect_ports 中，不能使用');
+    eq('validateProjectAndPorts 在保护名单里：汉字的名字', portSay({}, { protect_ports: [3100] }), '前端端口 3100 在保护名单 protect_ports 中，不能使用');
 
     // 设置页「房间」一块：关键字怎么拆、填错怎么说、请求体里放什么、下面那行说什么
     for (const fn of ['roomKeywordsParse', 'roomKeywordsError', 'roomsUpdate', 'roomsConfigNote']) vm.runInContext(grab(f2, fn), ctx);
@@ -3150,7 +3160,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     readRoomsForm: () => ({ body: {}, err: '', changed: false })
   });
   for (const name of ['hasSitesCap', 'siteKey']) vm.runInContext(grab(read('c0-servers.js'), name), cf);
-  for (const name of ['renderConfigNameLock', 'loadConfig', 'readConfigForm', 'readServicesForm', 'validateProjectAndPorts', 'isLocalServiceRunning',
+  for (const name of ['renderConfigNameLock', 'loadConfig', 'readConfigForm', 'readServicesForm', 'svcWord', 'validateProjectAndPorts', 'isLocalServiceRunning',
     'portsClashWithSites', 'sitePortsClashNow', 'saveClashNote', 'saveConfigOnly', 'saveAndRedeploy']) vm.runInContext(grab(f2, name), cf);
 
   const A = { name: 'PLANT-A', is_default: true, state: 'configured', dir: '', ports: { database: 8009, backend: 8022, rs_server: 9098, frontend: 3100 } };
@@ -3167,7 +3177,9 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   eq('对照别的站点 撞了几个：按服务的顺序一个一条', cf.portsClashWithSites(moved({ frontend: 8009, database: 3100 }), [A, B], 'PLANT-B'),
     clashSay('数据库端口 3100 已经是站点「PLANT-A」的前端端口；前端端口 8009 已经是站点「PLANT-A」的数据库端口'));
   eq('对照别的站点 默认站点改端口：它自己的不算，别的站点的算', [cf.portsClashWithSites(A.ports, [A, B], ''), cf.portsClashWithSites(Object.assign({}, A.ports, { rs_server: 9198 }), [A, B], '')].join(' | '),
-    ' | ' + clashSay('rs-server端口 9198 已经是站点「PLANT-B」的rs-server端口'));
+    ' | ' + clashSay('rs-server 端口 9198 已经是站点「PLANT-B」的 rs-server 端口'));
+  eq('对照别的站点 英文的服务名和汉字之间空一格：句首只空后面，句中两边都空', [cf.portsClashWithSites(moved({ rs_server: 8022 }), [A, B], 'PLANT-B'), cf.portsClashWithSites(moved({ backend: 9098 }), [A, B], 'PLANT-B')].join(' | '),
+    clashSay('rs-server 端口 8022 已经是站点「PLANT-A」的后端端口') + ' | ' + clashSay('后端端口 9098 已经是站点「PLANT-A」的 rs-server 端口'));
   eq('对照别的站点 当前站点的名字大小写不同也认得是自己', cf.portsClashWithSites(mine, [A, B], 'plant-b'), '');
   eq('对照别的站点 还没配置的默认站点也占着端口', cf.portsClashWithSites(moved({ database: 8009 }), [Object.assign({}, A, { name: '', state: 'unconfigured' }), B], 'PLANT-B'),
     clashSay('数据库端口 8009 已经是默认站点（还没配置）的数据库端口'));

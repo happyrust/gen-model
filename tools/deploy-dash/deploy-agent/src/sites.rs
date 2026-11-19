@@ -433,14 +433,25 @@ pub struct PortConflict {
     pub with: PortOwner,
 }
 
+/// 服务的名字写进句子里：拉丁字母的名字（rs-server）和汉字之间空一格，和表单上的标签（「rs-server 端口」）一样；
+/// 汉字的名字（数据库、后端、前端）照旧贴着写。`lead` 是句首的写法（只在后面空一格），不然两边都空。
+fn svc_word(svc: SvcName, lead: bool) -> String {
+    let title = svc.title();
+    match (title.is_ascii(), lead) {
+        (false, _) => title.to_string(),
+        (true, true) => format!("{title} "),
+        (true, false) => format!(" {title} "),
+    }
+}
+
 impl fmt::Display for PortConflict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (svc, port) = (self.svc.title(), self.port);
+        let (svc, port) = (svc_word(self.svc, true), self.port);
         match &self.with {
             PortOwner::Zero => write!(f, "{svc}端口不能是 0"),
-            PortOwner::SameSet { svc: other } => write!(f, "{svc}和{}的端口不能重复（{port}）", other.title()),
+            PortOwner::SameSet { svc: other } => write!(f, "{svc}和{}的端口不能重复（{port}）", svc_word(*other, false)),
             PortOwner::Agent => write!(f, "{svc}端口 {port} 是代理自己在听的端口"),
-            PortOwner::Site { site, is_default, svc: other } => write!(f, "{svc}端口 {port} 已经是{}的{}端口", site_title(site, *is_default), other.title()),
+            PortOwner::Site { site, is_default, svc: other } => write!(f, "{svc}端口 {port} 已经是{}的{}端口", site_title(site, *is_default), svc_word(*other, false)),
             PortOwner::Protected { site, is_default } => write!(f, "{svc}端口 {port} 在{}的受保护端口名单里", site_title(site, *is_default)),
             PortOwner::Busy => write!(f, "{svc}端口 {port} 现在正被别的程序占着"),
         }
@@ -1508,6 +1519,33 @@ mod tests {
         // 代理端口不知道（0）时不拿它比
         let unknown_agent = Occupancy { agent_port: 0, sites: Vec::new() };
         assert_eq!(unknown_agent.port_conflicts([1, 2, 3, 0], None), vec![PortConflict { svc: SvcName::Frontend, port: 0, with: PortOwner::Zero }]);
+    }
+
+    /// 端口冲突的六句话：拉丁字母的服务名（rs-server）和汉字之间空一格，句首只在后面空；汉字的名字照旧贴着写。
+    /// 页面保存前自己对照时说的那一句（「…已经是…的…端口」）要和这里一字不差。
+    #[test]
+    fn port_conflict_text_puts_a_space_around_a_latin_service_name() {
+        let say = |svc: SvcName, port: u16, with: PortOwner| PortConflict { svc, port, with }.to_string();
+        let at = |site: &str, svc: SvcName| PortOwner::Site { site: site.into(), is_default: true, svc };
+        let (db, be, rs, fe) = (SvcName::Database, SvcName::Backend, SvcName::RsServer, SvcName::Frontend);
+        assert_eq!(say(rs, 0, PortOwner::Zero), "rs-server 端口不能是 0");
+        assert_eq!(say(rs, 8009, PortOwner::SameSet { svc: db }), "rs-server 和数据库的端口不能重复（8009）");
+        assert_eq!(say(fe, 9098, PortOwner::SameSet { svc: rs }), "前端和 rs-server 的端口不能重复（9098）");
+        assert_eq!(say(rs, 8600, PortOwner::Agent), "rs-server 端口 8600 是代理自己在听的端口");
+        assert_eq!(say(rs, 9198, at("PLANT-B", rs)), "rs-server 端口 9198 已经是站点「PLANT-B」的 rs-server 端口");
+        assert_eq!(say(db, 9098, at("", rs)), "数据库端口 9098 已经是默认站点（还没配置）的 rs-server 端口");
+        assert_eq!(say(rs, 7000, PortOwner::Protected { site: "AMS".into(), is_default: true }), "rs-server 端口 7000 在站点「AMS」的受保护端口名单里");
+        assert_eq!(say(rs, 9298, PortOwner::Busy), "rs-server 端口 9298 现在正被别的程序占着");
+        // 汉字的名字不加空格
+        assert_eq!(say(db, 0, PortOwner::Zero), "数据库端口不能是 0");
+        assert_eq!(say(be, 8209, PortOwner::SameSet { svc: db }), "后端和数据库的端口不能重复（8209）");
+        assert_eq!(say(be, 8600, PortOwner::Agent), "后端端口 8600 是代理自己在听的端口");
+        assert_eq!(say(fe, 8009, at("PLANT-A", db)), "前端端口 8009 已经是站点「PLANT-A」的数据库端口");
+        assert_eq!(say(db, 7000, PortOwner::Protected { site: "AMS".into(), is_default: true }), "数据库端口 7000 在站点「AMS」的受保护端口名单里");
+        assert_eq!(say(fe, 3300, PortOwner::Busy), "前端端口 3300 现在正被别的程序占着");
+        // 几条连起来：分号后面是句首的写法
+        let both = SiteError::Ports(vec![PortConflict { svc: db, port: 0, with: PortOwner::Zero }, PortConflict { svc: rs, port: 9298, with: PortOwner::Busy }]);
+        assert_eq!(both.to_string(), "数据库端口不能是 0；rs-server 端口 9298 现在正被别的程序占着");
     }
 
     #[test]
