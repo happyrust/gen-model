@@ -23,7 +23,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc as tokio_mpsc, oneshot, watch};
 
 use crate::audit::{self, AuditEntry, AuditLog};
-use crate::backend::{AgentBackend, BackendCommand, BackendEvent, EventSink, EventStream};
+use crate::backend::{AgentBackend, BackendCommand, BackendEvent, BackendFactory, EventSink, EventStream};
 use crate::config::{AgentConfig, site_paths};
 use crate::http::{self, ReadError, Request, Response};
 use crate::jobs::{self, CancelRequest, Finish, JobTable, NewJob};
@@ -235,6 +235,8 @@ pub(crate) struct Shared {
     started_at: String,
     /// 安装根这个站点；现在只有它一个。整包升级、单服务升级、代理自己的日志行都落在它上面。
     default_site: Arc<Site>,
+    /// 造其它站点的后端用。没有就只有安装根这一个站点，也不报多站点能力。
+    backend_factory: Option<BackendFactory>,
     audit: AuditLog,
     auth: Mutex<AuthState>,
     /// 自动升级的一次性随机数池与会话/分片锁（设计 4.3）。
@@ -554,6 +556,11 @@ impl AgentHandle {
         &self.shared.instance
     }
 
+    /// 这个代理能不能有多个站点：起的时候给了后端工厂才能。
+    pub fn multi_site(&self) -> bool {
+        self.shared.backend_factory.is_some()
+    }
+
     /// 停接新连接、停事件泵、关后端（服务留着）。
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
@@ -605,13 +612,21 @@ impl AgentHandle {
 }
 
 /// 起代理：令牌、监听、任务表读回、交接单恢复、崩溃恢复 `recover()`、后端、事件泵。返回后就已经在接连接了。
+///
+/// 这样起来的代理只有安装根这一个站点，`backend` 就是它的后端。要能有多个站点，用 [`start_agent_with_factory`]。
 pub async fn start_agent(config: AgentConfig, backend: Box<dyn AgentBackend>) -> anyhow::Result<AgentHandle> {
-    start_agent_with_guard(config, backend, None).await
+    start_agent_with_guard(config, backend, None, None).await
+}
+
+/// 同 [`start_agent`]，另外给一个后端工厂：`backend` 还是安装根那个站点的，其它站点的后端由工厂造。
+pub async fn start_agent_with_factory(config: AgentConfig, backend: Box<dyn AgentBackend>, factory: BackendFactory) -> anyhow::Result<AgentHandle> {
+    start_agent_with_guard(config, backend, Some(factory), None).await
 }
 
 pub(crate) async fn start_agent_with_guard(
     config: AgentConfig,
     mut backend: Box<dyn AgentBackend>,
+    backend_factory: Option<BackendFactory>,
     instance_guard: Option<sys::InstanceGuard>,
 ) -> anyhow::Result<AgentHandle> {
     let (_token, created, acl_note) = token::ensure(&config.token_path(), config.protect_token_file)?;
@@ -692,6 +707,7 @@ pub(crate) async fn start_agent_with_guard(
         instance,
         started_at: timefmt::now_iso(),
         default_site,
+        backend_factory,
         audit: AuditLog::new(config.audit_path(), config.audit_rotate_bytes),
         auth: Mutex::new(auth),
         upgrade: UpgradeHub::new(),

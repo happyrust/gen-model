@@ -339,6 +339,8 @@ fn run() -> i32 {
     #[cfg(feature = "watch-driver")]
     let what = if watched.is_some() { "只看（watch.toml）" } else { what };
 
+    // 其它站点的后端由工厂造，和安装根那个站点用同一种驱动。只看的驱动管不了别的站点：不给工厂，这个代理就只有安装根这一个站点
+    let factory = watched.is_none().then(|| agent_adapter::backend_factory(args.mock));
     let driver: Box<dyn StackDriver> = if let Some(d) = watched {
         d
     } else if args.mock {
@@ -385,10 +387,7 @@ fn run() -> i32 {
     };
 
     // 接管时拿到的互斥量交给服务端保管（握在这里的话下次交接放不掉，这个代理就再也升级不了）
-    let ran = match takeover_guard {
-        Some(g) => deploy_agent::run_agent_after_takeover(cfg, Box::new(adapter), g),
-        None => deploy_agent::run_agent(cfg, Box::new(adapter)),
-    };
+    let ran = deploy_agent::run_agent_with_factory(cfg, Box::new(adapter), factory, takeover_guard);
     match ran {
         Ok(()) => 0,
         Err(e) if e.downcast_ref::<deploy_agent::AlreadyRunning>().is_some() => {
