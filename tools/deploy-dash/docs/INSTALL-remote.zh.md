@@ -40,9 +40,10 @@
   - 配置位于 `<根>\run\gui\agent.toml` 的 `cors_origins = []`。
   - 仅在非 `no_auth` 模式下对带 `Origin` 的请求输出 `Access-Control-Allow-Origin`；空数组 `[]` 表示允许任何来源（所有受保护请求仍须携带有效令牌与签名头）；配置具体来源（如 `["http://192.0.2.20:8600"]`）时仅对命中来源回显并附带 `Vary: Origin`。
   - `Access-Control-Allow-Headers` 放行：`Authorization, Content-Type, X-Client, X-Upgrade-Key-Id, X-Upgrade-Nonce, X-Upgrade-Signature`。
-- **升级密钥隔离（`upgrade.key`）**：
-  - 仅持有 `agent.token` **无法**推送程序、修改清单或触发升级/回滚。
-  - 升级能力**缺省关闭**，只有服务器生成 `<根>\run\gui\upgrade.key` 后才开启，且所有写/应用/推送操作均需用升级密钥做 **HMAC-SHA256** 签名验证，升级密钥本身永不经过网络明文传输。
+- **升级密钥（`upgrade.key`）与 `[upgrade] require_key`**：
+  - 缺省 `require_key = false`：服务器上**没有** `upgrade.key` 时，只凭 `agent.token` 就能推送程序、提交清单、触发升级与回滚。
+  - 服务器上**有** `<根>\run\gui\upgrade.key` 时，所有写/应用/推送操作均需用升级密钥做 **HMAC-SHA256** 签名验证，升级密钥本身永不经过网络明文传输。
+  - **正式服务器建议**在 `agent.toml` 的 `[upgrade]` 中写 `require_key = true`，再用 `upgrade-key` 生成密钥（见 2.4）：此时没有密钥一律拒绝升级（`403 upgrade_disabled`），仅持有 `agent.token` **无法**推送程序、修改清单或触发升级/回滚。
 
 ---
 
@@ -75,8 +76,10 @@ accept_channels = []
 accept_dirty = true
 keep_backups = 2
 check_secs = 90
+require_key = false
 ```
 
+- **`[upgrade] require_key`**：缺省 `false`，没有 `upgrade.key` 时只凭令牌就能升级（见 1.2）。正式服务器改成 `true` 并生成升级密钥（见 2.4），改完重启代理。较早生成的 `agent.toml` 里没有这一行，按缺省 `false` 处理。
 - **允许局域网访问**：把 `listen` 改为 `"0.0.0.0:8600"`（或指定网卡 IP），保存后重启代理。请改在 `agent.toml` 里而不要只依赖 `--listen`，以便同机运行的面板读到正确端口。
 - **保护端口名单**：代理禁止监听系统与业务服务占用的保护端口（如 `8009`、`8022`、`9098`、`3100` 及 `stack.toml` 中的 `[guard] protect_ports`），撞上会拒绝启动（退出码 1）。
 - **`public_url`**：经端口映射或内网域名访问时填写（如 `"http://192.0.2.10"`），用于重写状态快照中各业务页面 URL 的主机名。
@@ -111,7 +114,7 @@ check_secs = 90
 | `deploy-dash-agent.exe upgrade-key --root "<根>"` | 同上，适用于无界面代理 / Server 2012 R2 |
 | `... upgrade-key --root "<根>" --id` | 只打印 8 位十六进制密钥指纹 `key_id`（不输出密钥本身，供核对用） |
 | `... upgrade-key --root "<根>" --rotate` | 轮换新升级密钥（旧密钥立即失效，运行中代理每次验签自动重读，无需重启） |
-| `... upgrade-key --root "<根>" --disable` | 删除 `upgrade.key`，立即关闭自动升级与单服务推送（接口返回 `403 upgrade_disabled`） |
+| `... upgrade-key --root "<根>" --disable` | 删除 `upgrade.key`。`require_key = true` 时立即关闭自动升级与单服务推送（接口返回 `403 upgrade_disabled`）；缺省 `require_key = false` 时删除后反而只凭令牌放行，**不会**关闭升级 |
 
 > 安全提示：生成的 64 位升级密钥只显示这一次，请直接填到桌面面板的「服务器设置 → 升级密钥」或操作时贴入 Web 控制台密码框中，不要写入聊天工具或提交到仓库。
 
@@ -190,7 +193,7 @@ Invoke-RestMethod http://192.0.2.10:8600/v1/info -Headers @{ Authorization = 'Be
 3. 主要功能：
    - **概览与日志**：整套结论、4 个核心指标磁贴、四行服务表、实时日志（来源/级别/关键词过滤）。
    - **单服务启停与版本推送**：在服务表行操作菜单进入「版本与升级…」，支持对比本地/服务器路径程序、分块推送（4 MiB 块）、立即升级（停 → 备份 → 替换 → 起并校验，失败自动回滚）与回滚上一版。
-     > **安全要求**：执行分块推送、清空暂存、应用升级、回滚等单服务变更操作时，必须已在服务器通过 `upgrade-key` 启用升级，并在 Web 端提供对应升级密钥以计算 `svc_push` HMAC-SHA256 签名。
+     > **安全要求**：服务器上有 `upgrade.key` 时，执行分块推送、清空暂存、应用升级、回滚等单服务变更操作须在 Web 端提供对应升级密钥以计算 `svc_push` HMAC-SHA256 签名；没有密钥且 `require_key = false`（缺省）时只凭令牌即可操作；`require_key = true` 而没有密钥时这些操作一律被拒（见 1.2）。
    - **设计库 / 设置 / 任务记录**：支持批量选库生成模型、停服修改 `[project]` 与端口、查看最近任务实时输出。
    - **网页入口**（控制条右侧，桌面面板同一口径）：
      - `plant3d-web`：三维查看的网页。
@@ -207,7 +210,7 @@ Invoke-RestMethod http://192.0.2.10:8600/v1/info -Headers @{ Authorization = 'Be
 ### 4.1 桌面面板添加服务器与 GUI 升级
 
 1. 打开 `deploy-dash.exe`，点顶栏或左侧边栏「服务器… → 添加服务器」。
-2. 填写名称、地址（如 `192.0.2.10`）、端口（缺省 `8600`）、访问令牌；若需对该机执行自动升级，一并填入升级密钥（面板使用 Windows DPAPI 按当前用户加密保存到 `%LOCALAPPDATA%\AiosDeployDash\servers.toml`，保存后不回显明文，仅显示 `key_id`）。
+2. 填写名称、地址（如 `192.0.2.10`）、端口（缺省 `8600`）、访问令牌；该机生成过升级密钥（或设了 `require_key = true`）时，要对它执行自动升级就一并填入升级密钥（面板使用 Windows DPAPI 按当前用户加密保存到 `%LOCALAPPDATA%\AiosDeployDash\servers.toml`，保存后不回显明文，仅显示 `key_id`）。
 3. 先点「测试连接」验证网络、协议版本与令牌，通过后保存。
 4. 点击汇总条「升级…」打开升级抽屉：
    - 选择来源包目录（包含 `release.json` 的解压/摆包目录）或点击「重新摆包」调用 `scripts/stack/New-StackRelease.ps1`；
@@ -265,7 +268,7 @@ CLI 参数与退出码：
 |---|---|
 | `<根>\run\gui\agent.toml` | 代理配置文件（监听地址、CORS 白名单、`[upgrade]` 渠道策略等） |
 | `<根>\run\gui\agent.token` | 共享 Bearer 访问令牌（仅当前账户可读） |
-| `<根>\run\gui\upgrade.key` | 升级签名密钥（存在即开启升级，仅当前账户可读） |
+| `<根>\run\gui\upgrade.key` | 升级签名密钥（存在时升级与推送都要签名；`require_key = true` 时没有它就不能升级；仅当前账户可读） |
 | `<根>\run\gui\jobs\<id>.log` / `<id>.result.json` | 代理执行任务的逐行日志与结果对象 |
 | `<根>\run\gui\jobs\stack\` | 代理代跑 `stack.ps1` 命令的原始输出 |
 | `<根>\run\gui\upgrade\blobs\` | 分块上传且经过 SHA-256 校验的内容库（跨会话去重复用，7 天清理） |
@@ -283,7 +286,7 @@ CLI 参数与退出码：
 
 1. **`401 unauthorized`**：令牌拷贝错误（应为 43 位）、服务器刚刚轮换过令牌，或在 `--no-auth` 模式下发起了写请求（写请求仍强制要求 Bearer 令牌）。
 2. **`403 upgrade_disabled` / `upgrade_signature` / `upgrade_key_mismatch` / `upgrade_nonce`**：
-   - 服务器未生成 `upgrade.key` → 执行 `upgrade-key --root "<根>"`；
+   - `upgrade_disabled`：`agent.toml` 里 `require_key = true` 而服务器未生成 `upgrade.key` → 执行 `upgrade-key --root "<根>"`；
    - 密钥指纹 `key_id` 不一致 → 用 `--id` 核对；
    - Nonce 过期（120 秒）或重放（验签失败一次即作废）→ 重新从 `POST /v1/upgrade/nonce` 领取；
    - 签名正文有误 → 严格核对 4 行格式及原始体字节 SHA-256（无末尾换行）。
