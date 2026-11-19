@@ -194,6 +194,9 @@ pub struct NewSiteDefaults {
 }
 
 /// 站点这一组接口的错误码（`ErrorBody::error`）。
+///
+/// `site_exists`、`site_code_taken`、`site_port_conflict` 不只新建站点时回：已有的站点写工程参数（`PUT …/config/project`、
+/// `configure` 任务）、写服务端口（`PUT …/config/services`）时撞了别的站点，回的也是这几个。
 pub mod site_error_code {
     /// 404：`/v1/sites/<名字>/…` 里的名字不是这台机器上的站点。
     /// 和 `not_found` 分开：不认带站点路径的老代理回的是 `not_found`。
@@ -204,7 +207,11 @@ pub mod site_error_code {
     pub const SITE_CODE_TAKEN: &str = "site_code_taken";
     /// 409：端口和别的站点、代理自己、受保护的端口冲突，或者正被别的程序占着。
     /// `message` 里逐个写明是哪个端口、和谁冲突。
+    /// 已有的站点改服务端口时，只有撞上别的站点的服务端口才回这个；其余几种照原来回 `400 bad_request`。
     pub const SITE_PORT_CONFLICT: &str = "site_port_conflict";
+    /// 409：这个站点的工程名已经锁了（站点的名字就是工程名，建好之后不能改），写工程参数时却带了不一样的工程名。
+    /// 锁没锁见 `GET …/config` 的 `project_name_locked`。
+    pub const SITE_NAME_READONLY: &str = "site_name_readonly";
     /// 409：`sites\` 下已经有这个文件夹（不覆盖、不合并、不自动改名）。
     pub const SITE_DIR_EXISTS: &str = "site_dir_exists";
     /// 400：名字不合法（空、太长、带不许有的字符）。

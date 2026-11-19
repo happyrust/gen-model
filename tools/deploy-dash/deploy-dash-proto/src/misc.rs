@@ -57,6 +57,10 @@ pub struct ConfigSummary {
     /// 老代理不报，按「有房间、关键字不知道」读。
     #[serde(default)]
     pub rooms: RoomsConfig,
+    /// 这个站点的工程名是不是已经锁了（规范 042：站点的名字就是工程名，建好之后不能改）。锁了的站点写工程参数时
+    /// `name` 只能照原样带回来，换了回 `409 site_name_readonly`。没锁时不带这一项；老代理不报，按没锁读。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub project_name_locked: bool,
 }
 
 /// 本站点的房间配置（后端配置的 `room_enabled` / `room_key_word`）：`stack.toml` 的 `[backend.config_set]` 写了就是它，

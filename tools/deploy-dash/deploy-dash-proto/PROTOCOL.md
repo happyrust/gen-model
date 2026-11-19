@@ -8,6 +8,7 @@
 - 2026-11-19 只加（`schema` 仍是 1，Spec 038）：新端点 `GET /v1/rooms`（6.11）；`caps` 多 `rooms`（3.2）；状态的 `backend` 多 `room_generation`（3.3）；夹具多一份 `rooms.json`。
 - 2026-11-19 只加（`schema` 仍是 1，Spec 042）：新端点 `GET /v1/sites` 和带站点的路径写法 `/v1/sites/<名字>/…`（6.12）；新建站点 `POST /v1/sites`、向导缺省值 `GET /v1/sites/new-defaults`、任务种类 `create_site`（6.12.1）；能力名 `sites.v1`；错误码 `site_not_found`、`site_exists`、`site_code_taken`、`site_port_conflict`、`site_dir_exists`、`site_name_invalid`、`site_path_too_long`、`upgrading`；夹具多 `sites.json`、`site-new-defaults.json`、`site-create-request.json`、`site-create-accepted.json`。
 - 2026-11-19 只加（`schema` 仍是 1，Spec 041）：`jobs_summary.rows[]` 的 `state` 多 `held`，行上平铺一组可缺省的格子（库类型、会话区间、来源、在等谁、节点带出、系统库进度、入库进度），`task_id` 开始填；`jobs_summary` 多 `recent`、`done_24h`（3.3）；夹具多一份 `jobs-summary-progress.json`。
+- 2026-11-20 只加（`schema` 仍是 1，Spec 042）：已有的站点改配置时对照别的站点（6.12.2）；`ConfigSummary` 多 `project_name_locked`（6.3）；错误码 `site_name_readonly`；`PUT /v1/config/services`、`PUT /v1/config/project` 多几种 409（`site_port_conflict`、`site_exists`、`site_code_taken`、`site_name_readonly`）。
 - 文中主机一律写 `<服务器地址>`，没有真实地址、口令、令牌。
 
 ---
@@ -42,7 +43,7 @@
 | 403 | 升级/推包被拒绝：未生成升级密钥（`upgrade_disabled`）、指纹不匹配（`upgrade_key_mismatch`）、随机数失效（`upgrade_nonce`）、签名错误（`upgrade_signature`）、渠道或 `dirty` 策略拒绝（`channel_refused`） |
 | 404 | 没有这个端点 / 任务（`not_found`）；非 mock 身份下的 `/v1/debug/*` 也是 404；会话不存在或过期（`session_state`）；内容不在清单中（`not_in_manifest`）；带站点的路径里没有这个站点（`site_not_found`，6.12） |
 | 405 | 端点在、方法不对（`method_not_allowed`），带 `Allow` |
-| 409 | 忙（`busy`，带 `busy_job_id`）、危险操作没带 `confirm`（`confirm_required`）、有服务在跑或状态未就绪不许改配置（`services_running`）、后端没在跑（`backend_down`）、后端拒绝（`rejected`）、非发布包（`not_managed`）、会话状态不符（`session_state`）、分块偏移不匹配（`offset_mismatch`，同时返回 `have` 与 `ErrorBody` 字段）、无备份可回滚（`nothing_to_rollback`）、代理种类不匹配（`agent_kind_mismatch`）；新建站点被拒绝：重名（`site_exists`）、工程代号被用了（`site_code_taken`）、端口冲突（`site_port_conflict`）、文件夹已经在了（`site_dir_exists`）、正在升级或换回（`upgrading`，带 `busy_job_id`），见 6.12.1 |
+| 409 | 忙（`busy`，带 `busy_job_id`）、危险操作没带 `confirm`（`confirm_required`）、有服务在跑或状态未就绪不许改配置（`services_running`）、后端没在跑（`backend_down`）、后端拒绝（`rejected`）、非发布包（`not_managed`）、会话状态不符（`session_state`）、分块偏移不匹配（`offset_mismatch`，同时返回 `have` 与 `ErrorBody` 字段）、无备份可回滚（`nothing_to_rollback`）、代理种类不匹配（`agent_kind_mismatch`）；新建站点被拒绝：重名（`site_exists`）、工程代号被用了（`site_code_taken`）、端口冲突（`site_port_conflict`）、文件夹已经在了（`site_dir_exists`）、正在升级或换回（`upgrading`，带 `busy_job_id`），见 6.12.1；已有的站点改配置被拒绝：端口撞了别的站点（`site_port_conflict`）、工程名或工程代号和别的站点重了（`site_exists`、`site_code_taken`）、建好的站点换工程名（`site_name_readonly`），见 6.12.2 |
 | 411 / 413 / 431 | 分块请求体 / 体太大 / 头太大 |
 | 422 | 升级分块收齐但 SHA-256 校验失败（`hash_mismatch`），服务端会删除 `.part` |
 | 501 | 这一版不支持（`not_supported`）：后端不支持单独停服务时，或非可安全中断阶段的取消任务；只对默认站点开放的接口带着别的站点来（6.12）；只管默认站点一个的代理收到新建站点的两个接口（6.12.1） |
@@ -58,7 +59,7 @@
 { "schema": 1, "agent_version": "0.1.0", "error": "busy", "message": "另一个任务（17）在跑，等它结束再操作", "busy_job_id": 17 }
 ```
 
-`error` 取值见 `deploy_dash_proto::error_code`（`unauthorized`、`bad_request`、`not_found`、`method_not_allowed`、`busy`、`confirm_required`、`services_running`、`backend_down`、`rejected`、`payload_too_large`、`headers_too_large`、`not_supported`、`not_ready`、`internal`）、`deploy_dash_proto::upgrade_error_code`（`upgrade_disabled`、`upgrade_key_mismatch`、`upgrade_nonce`、`upgrade_signature`、`channel_refused`、`bad_manifest`、`not_managed`、`session_state`、`not_in_manifest`、`offset_mismatch`、`hash_mismatch`、`disk_full`、`nothing_to_rollback`、`agent_kind_mismatch`）及 `deploy_dash_proto::site_error_code`（`site_not_found`、`site_exists`、`site_code_taken`、`site_port_conflict`、`site_dir_exists`、`site_name_invalid`、`site_path_too_long`、`upgrading`，另有和升级共用的 `disk_full`、`not_managed`；见 6.12、6.12.1）。`message` 是给人看的中文，可以直接显示。`409 offset_mismatch` 同时返回 `ErrorBody` 字段和 `UpgradeBlobAck` 字段（`have`、`complete`、`sha256`、`schema`、`agent_version`）。〔出入〕设计稿 409 的体只有 `{ "busy_job_id" }`，这里统一成 `ErrorBody`。
+`error` 取值见 `deploy_dash_proto::error_code`（`unauthorized`、`bad_request`、`not_found`、`method_not_allowed`、`busy`、`confirm_required`、`services_running`、`backend_down`、`rejected`、`payload_too_large`、`headers_too_large`、`not_supported`、`not_ready`、`internal`）、`deploy_dash_proto::upgrade_error_code`（`upgrade_disabled`、`upgrade_key_mismatch`、`upgrade_nonce`、`upgrade_signature`、`channel_refused`、`bad_manifest`、`not_managed`、`session_state`、`not_in_manifest`、`offset_mismatch`、`hash_mismatch`、`disk_full`、`nothing_to_rollback`、`agent_kind_mismatch`）及 `deploy_dash_proto::site_error_code`（`site_not_found`、`site_exists`、`site_code_taken`、`site_port_conflict`、`site_dir_exists`、`site_name_invalid`、`site_path_too_long`、`upgrading`、`site_name_readonly`，另有和升级共用的 `disk_full`、`not_managed`；见 6.12、6.12.1、6.12.2）。`message` 是给人看的中文，可以直接显示。`409 offset_mismatch` 同时返回 `ErrorBody` 字段和 `UpgradeBlobAck` 字段（`have`、`complete`、`sha256`、`schema`、`agent_version`）。〔出入〕设计稿 409 的体只有 `{ "busy_job_id" }`，这里统一成 `ErrorBody`。
 
 ### 1.3 游标（日志、提示、任务输出共用）
 
@@ -323,7 +324,7 @@
 
 ### 6.3 `GET /v1/config`、`PUT /v1/config/project`、`PUT /v1/config/services`
 
-`GET /v1/config` → `ConfigSummary`：`project`、`project_defaults`（现在总是 `null`）、`services[] { name, enabled, port }`、`listen { loopback_only }`、`database { host, user, password_set }`、`guard { min_commit_free_gb, abort_commit_free_gb, max_backend_gb, min_disk_free_gb, protect_ports[] }`、`init { dbnums[], auto_new }`、`backend_config { generated, drift[] }`、`fs { browse_roots[] }`、`rooms { enabled, key_words[] }`。有 `stack.toml` 就读它的白名单字段（`[backend.env]`、`[rs_server.env]` 及数据库明文口令一概不读不发，`config_set` 只读房间那两项）；没有（mock、还没配置）就从快照里凑。`rooms` 是后端配置的 `room_enabled` / `room_key_word`：生成的 `work\backend\DbOption.toml` 里写了就是它，没写看 `[backend.config_set]`，再没有看 `config_template`；都没写是 `enabled: true`、`key_words: []`（老代理不报这一项，同样读法）。
+`GET /v1/config` → `ConfigSummary`：`project`、`project_defaults`（现在总是 `null`）、`services[] { name, enabled, port }`、`listen { loopback_only }`、`database { host, user, password_set }`、`guard { min_commit_free_gb, abort_commit_free_gb, max_backend_gb, min_disk_free_gb, protect_ports[] }`、`init { dbnums[], auto_new }`、`backend_config { generated, drift[] }`、`fs { browse_roots[] }`、`rooms { enabled, key_words[] }`、`project_name_locked`（这个站点的工程名是不是不许改了，见 6.12.2；`false` 时不写这个字段，老代理也没有，都按「能改」处理）。有 `stack.toml` 就读它的白名单字段（`[backend.env]`、`[rs_server.env]` 及数据库明文口令一概不读不发，`config_set` 只读房间那两项）；没有（mock、还没配置）就从快照里凑。`rooms` 是后端配置的 `room_enabled` / `room_key_word`：生成的 `work\backend\DbOption.toml` 里写了就是它，没写看 `[backend.config_set]`，再没有看 `config_template`；都没写是 `enabled: true`、`key_words: []`（老代理不报这一项，同样读法）。
 
 `PUT /v1/config/project` 的请求体就是 `project` 那个对象，**外加 `confirm`**（和可选的 `note`），样例 `configure-request.json`：
 
@@ -331,12 +332,13 @@
 { "e3d_root": "D:/<工程根>", "name": "<项目名>", "dir": "", "code": "1516", "mdb": "ALL", "e3d_version": "e3d31", "confirm": true, "note": "" }
 ```
 
-走 5.1 的同一条路（任务 `configure`），回 202 `JobAccepted`。
+走 5.1 的同一条路（任务 `configure`），回 202 `JobAccepted`。收下之前还要对照这台机器上别的站点（6.12.2）：工程名锁了的不许换名字（409 `site_name_readonly`），工程名、工程代号不能和别的站点重（409 `site_exists`、`site_code_taken`）。
 
 `PUT /v1/config/services` 修改四服务端口、数据库连接（IP / 用户名 / 密码）、监听方式、站点名与房间设置，请求体 `{ database, backend, rs_server, frontend, loopback_only?, database_host?, database_user?, database_password?, stack_name?, reset_work?, room_enabled?, room_key_words? }`：
 
 - 代理先拿 `submit` 锁：尚未采到第一份快照或有服务在跑 → 409 `services_running`；已有活跃任务 → 409 `busy`。
 - 校验四端口非 0、互不重复、不与代理自身监听端口冲突、不在 `stack.toml` 与 `stack.default.toml` 的 `protect_ports` 中；`stack_name` 不得含 `"`、`\` 或控制字符（违反一律回 400 `bad_request`，不静默跳过）。
+- 四个端口不能是这台机器上别的站点的服务端口（6.12.2）：撞了回 409 `site_port_conflict`，`message` 里逐个写明哪个端口、撞上了哪个站点的哪个服务。这一项排在不读盘就能查的那几项（端口是 0、有重复、撞了代理的端口、`stack_name` 等写法不对）之后，排在查自己的 `protect_ports` 和动笔之前；被拒绝时什么都没写。
 - `room_enabled`（本站点有没有房间）、`room_key_words`（房间名称关键字）不传就不改；传了写进 `stack.toml` 的 `[backend.config_set]`（键名 `room_enabled` / `room_key_word`）。关键字去掉两头空白、丢掉空的、去重，至少一个、最多 16 个、每个最多 32 字，不许引号、反斜杠和控制字符，违反回 400 `bad_request`。后端下次启动才生效。
 - 写入 `stack.toml`（无则从 `stack.default.toml` 生成），按 `reset_work` 清理或同步更新 `work\backend\DbOption.toml` 与 `work\rs-server\DbOption.toml`（`[backend.config_set]` 里的房间两项一并写进后端那份），发 `RefreshNow` 并回 200 `OkResponse`。
 
@@ -554,6 +556,34 @@
 - 建好的站点和别的站点一样：列在 `GET /v1/sites` 的最后，用带站点的路径启停、看状态和日志。
 
 **审计**（第 7 节）：`action` 是 `site.create`，没有 `site` 一项（这是对代理自己的操作）。收下的 `result` 是 `accepted`，带 `job_id`，`args` 是 `{ name, dir, project, database, backend, rs_server, frontend, loopback_only, database_host, database_user, database_password_updated, room_enabled, room_key_words, start, note }`——口令只记给没给。被拒绝的 `result` 是错误码，`args` 只有 `{ name, code, ports }`（请求里要的名字、工程代号、四个端口）。带 `check_only` 的请求，过没过都不记。
+
+### 6.12.2 已有的站点改配置：对照别的站点〔新增〕
+
+一台机器上各站点的工程名、工程代号、服务端口互不相同（Spec 042）。新建时查过（6.12.1），建好之后改配置也查：一个站点（含默认站点）保存服务设置或工程参数时，代理对照这台机器上别的站点，撞了就拒绝，这时磁盘上什么都没改。原有的拒绝（`busy`、`services_running`、`confirm_required`、400 的各项）一条不变、先后不变，下面这些排在它们之后。
+
+| 接口 | 情况 | 应答 |
+|---|---|---|
+| `PUT /v1/config/services` | 四个端口里有别的站点的服务端口 | 409 `site_port_conflict` |
+| `PUT /v1/config/project`、`POST /v1/jobs` 的 `configure` | 这个站点的工程名已经锁了，请求里的 `name` 换了名字 | 409 `site_name_readonly` |
+| 同上 | `name` 和别的站点重名：不分大小写、不管首尾空白；登记了但文件夹不在的站点的名字也算 | 409 `site_exists` |
+| 同上 | `code` 已经被别的站点用了（都是数字时按数值比：`007` 和 `7` 是同一个） | 409 `site_code_taken` |
+| 以上各个 | 登记表读不懂，没法对照 | 500 `internal`（什么都不改，登记表原样不动） |
+
+带站点的写法（`/v1/sites/<名字>/config/…`）和不带的都一样查；「别的站点」是除了正在改的这一个以外的所有站点，它自己占着的不算冲突（比如只改四个端口里的一个）。
+
+- **先后**。服务设置：`busy` → `services_running` → 不读盘就能查的写法（400）→ 别的站点的端口（`site_port_conflict`）→ 自己的 `protect_ports`（400）→ 写。工程参数：400 的各项 → `confirm_required` → `services_running` → `busy` → 工程名锁没锁（`site_name_readonly`）→ 重名（`site_exists`）→ 工程代号（`site_code_taken`）→ 收下。
+- **端口**只和别的站点的四个服务端口比，跨服务也算（这个站点的后端端口不能是那个站点的网页端口）。撞了代理的端口、在自己的 `protect_ports` 里，照旧是 400（6.3）。别的站点的 `protect_ports` 不算冲突：那份名单是那个站点防着自己去用的。`message` 里逐个写明哪个服务的哪个端口、撞上了哪个站点的哪个服务。
+- **工程名什么时候锁**。站点的名字就是工程名，带站点的路径、登记表、文件夹名都跟着它，所以建好之后不能改；要用别的工程，新建一个站点。工程代号、工程文件夹这些别的参数照旧能改（`name` 原样带回来就行）。
+  - 默认站点以外的站点：建好就锁。`name` 只能是它盘上现在的工程名或者登记的名字（去掉首尾空白后一字不差）。
+  - 默认站点：还没配置（盘上的工程名是空的）时不锁，配置时取名；配置过之后就锁。发布包的缺省配置（`stack.default.toml`）里带着样例工程名的，默认站点的工程名还是那个样例名时不算配置过，还能改。
+  - 只管默认站点一个的代理（`caps` 里没有 `sites.v1`）不锁，和原来一样。
+  - `GET /v1/config` 的 `project_name_locked` 就是这个判断的结果：`true` 时界面把工程名显示成只读。
+- **别的站点占着什么**：照各站点盘上的配置现读；改的不是默认站点时，默认站点另外还按代理最近一次采到的状态算（同 6.12.1）。还没落到盘上的也算：别的站点已经收下、还没做完的 `configure` 任务里的工程名和工程代号；正在新建、还没登记的站点要的名字、工程代号和四个端口。反过来，新建站点的校验（6.12.1）也把别的站点正在保存的工程名和工程代号算进去。
+- **不会两边同时查过**：改工程参数、改服务设置、新建站点（收下的时候，以及登记前再对一遍到登记完）过同一把机器级的锁，一个一个来。两个站点同时要同一个工程代号或端口，先到的收下，后到的被拒绝。
+- **只改自己的文件**：保存成功写的只有这个站点自己的 `stack.toml` 和它自己 `work\` 下的配置，别的站点的文件一个字节都不动。各站点 `[guard] protect_ports` 里别的站点的端口是新建那一刻写进去的，之后别的站点改了端口不会回头补进去——挡住撞端口靠的是这一节的对照，不是那份名单。
+- **审计**：被拒绝的 `config.services`，`result` 是错误码，`args` 是 `{ database, backend, rs_server, frontend }`（请求里要的四个端口）；被拒绝的 `job.configure`，`result` 是错误码，`args` 照常。
+
+老代理没有这一节的检查，也不报 `project_name_locked`。
 
 ---
 

@@ -285,6 +285,13 @@ pub(crate) struct Shared {
     site_pumps: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// 造其它站点的后端用。没有就只有安装根这一个站点，也不报多站点能力。
     backend_factory: Option<BackendFactory>,
+    /// 机器级的锁（规范 042）：一个站点改自己的工程名、工程代号、服务端口，或者新建一个站点，都要对照别的站点占着什么。
+    /// 从对照到写下去（或者到任务收下）拿着它，不然两个站点可以同时各自查过，再写出同一个名字、代号或端口。
+    /// 加锁的顺序：先这一把，再站点自己的提交锁（`Site::submit`）。
+    sites_change: tokio::sync::Mutex<()>,
+    /// 正在新建、还没登记的那个站点要的名字、工程代号和端口：盘上还看不到，但已经算占着。
+    /// 新建任务收下时放进来，登记完或者没建成时清掉。
+    creating: Mutex<Option<sites::SiteClaim>>,
     audit: AuditLog,
     auth: Mutex<AuthState>,
     /// 自动升级的一次性随机数池与会话/分片锁（设计 4.3）。
@@ -762,6 +769,8 @@ pub(crate) async fn start_agent_with_guard(
         others: RwLock::new(Vec::new()),
         site_pumps: Mutex::new(Vec::new()),
         backend_factory,
+        sites_change: tokio::sync::Mutex::new(()),
+        creating: Mutex::new(None),
         audit: AuditLog::new(config.audit_path(), config.audit_rotate_bytes),
         auth: Mutex::new(auth),
         upgrade: UpgradeHub::new(),
@@ -1427,7 +1436,7 @@ fn default_seen(site: &Site) -> Option<sites::SeenSite> {
     })
 }
 
-/// 新建站点被拒绝时回的 HTTP 状态和错误码。
+/// 新建站点、已有的站点改配置被拒绝时回的 HTTP 状态和错误码。
 fn site_refusal(e: &sites::SiteError) -> (u16, &'static str) {
     use proto::site_error_code as sc;
     use sites::SiteError as E;
@@ -1438,9 +1447,94 @@ fn site_refusal(e: &sites::SiteError) -> (u16, &'static str) {
         E::CodeTaken { .. } => (409, sc::SITE_CODE_TAKEN),
         E::Ports(_) => (409, sc::SITE_PORT_CONFLICT),
         E::DirExists { .. } => (409, sc::SITE_DIR_EXISTS),
+        E::NameReadOnly { .. } => (409, sc::SITE_NAME_READONLY),
         E::NotManaged(_) => (409, sc::NOT_MANAGED),
         E::DiskFull { .. } => (507, sc::DISK_FULL),
         E::Registry(_) | E::Create(_) => (500, code::INTERNAL),
+    }
+}
+
+// ───────────────────────── 已有的站点改配置：对照别的站点 ─────────────────────────
+
+/// 还没落到盘上、但已经算占着的（[`sites::Occupancy::note_pending`]）：各站点正在保存的工程参数（任务收下了，后端还没写完），
+/// 以及正在新建、还没登记的那个站点（`with_creating`）。`me` 自己正在保存的不算。
+///
+/// 调用方拿着 `sites_change`：这期间没有新的保存或新建被收下。只拿各站点任务表的锁，不读盘。
+fn pending_claims(sh: &Shared, me: Option<&Site>, with_creating: bool) -> Vec<sites::SiteClaim> {
+    let mut out = Vec::new();
+    for site in std::iter::once(sh.default_site.clone()).chain(sh.other_sites()) {
+        if me.is_some_and(|me| std::ptr::eq(me, site.as_ref())) {
+            continue;
+        }
+        let table = lock(&site.jobs);
+        let saving = table.active_info().filter(|job| job.kind == JobKindName::Configure).and_then(|job| job.args.project.as_ref());
+        if let Some(p) = saving {
+            out.push(sites::SiteClaim { name: p.name.trim().to_string(), is_default: site.is_default(), code: p.code.trim().to_string(), ports: [0; 4], protect_ports: Vec::new() });
+        }
+    }
+    if with_creating && let Some(claim) = lock(&sh.creating).clone() {
+        out.push(claim);
+    }
+    out
+}
+
+/// 一个已有的站点要改什么。
+enum SiteChange {
+    /// 四个服务的端口，顺序同 `SvcName::ALL`。
+    Ports([u16; 4]),
+    /// 工程名和工程代号。
+    Project { name: String, code: String },
+}
+
+/// 这个站点的工程名受不受「建好之后不能改」的约束。登记的站点都受；默认站点只在这个代理管得了多个站点时受
+/// （只管安装根一个站点的代理照旧，随时能改）。受约束不等于已经锁了：锁没锁看盘上的内容（[`sites::name_lock`]）。
+fn name_lock_applies(sh: &Shared, site: &Site) -> bool {
+    !site.is_default() || sh.backend_factory.is_some()
+}
+
+/// 这个站点的工程名现在是不是锁着（`GET /v1/config` 的 `project_name_locked`）。要读盘。
+fn project_name_locked(sh: &Shared, site: &Site) -> bool {
+    name_lock_applies(sh, site) && matches!(sites::name_lock(&site.root, site.name.as_deref()), sites::NameLock::Locked { .. })
+}
+
+/// 一个已有的站点改自己的配置之前，对照这台机器上别的站点（规范 042）：服务端口不能撞上别的站点的服务端口；
+/// 工程名锁了的不许换名字，工程名、工程代号不能和别的站点重。
+///
+/// 对照的是这时现读的登记表和各站点的配置，加上还没落到盘上的（[`pending_claims`]）；`me` 不是默认站点时，
+/// 默认站点实际跑着的样子也算（[`sites::Occupancy::note_default_seen`]）。登记表读不懂就拒绝，不猜。
+/// 只读盘，放在阻塞线程上调。调用方拿着 `sites_change`。
+fn check_site_change(sh: &Shared, me: &Site, change: &SiteChange) -> Result<(), sites::SiteError> {
+    let root = &sh.cfg.root;
+    if let SiteChange::Project { name, .. } = change
+        && name_lock_applies(sh, me)
+    {
+        sites::check_name_lock(&sites::name_lock(&me.root, me.name.as_deref()), name)?;
+    }
+    let reg = sites::load_registry(root)?;
+    let (mut occ, mine) = sites::occupancy_for(root, &reg, sh.listen_addr().port(), me.name.as_deref());
+    if !me.is_default()
+        && let Some(seen) = default_seen(&sh.default_site)
+    {
+        occ.note_default_seen(&seen);
+    }
+    for claim in pending_claims(sh, Some(me), true) {
+        occ.note_pending(claim);
+    }
+    match change {
+        SiteChange::Ports(ports) => sites::check_ports_change(&occ, mine, *ports),
+        SiteChange::Project { name, code } => sites::check_project_change(&reg, &occ, mine, me.name.as_deref(), name, code),
+    }
+}
+
+/// 对照没过时给人看的话：在原因前面说清是哪一项不能这么改。
+fn change_refusal_message(e: &sites::SiteError) -> String {
+    use sites::SiteError as E;
+    match e {
+        E::NameTaken { .. } => format!("工程名不能用：{e}。站点的名字就是工程名，一台机器上不能重名"),
+        E::CodeTaken { .. } => format!("{e}。一台机器上各站点的工程代号不能重复"),
+        E::Ports(_) => format!("端口和别的站点冲突：{e}。换别的端口再保存"),
+        E::Registry(_) => format!("没法对照别的站点，没有改：{e}"),
+        _ => e.to_string(),
     }
 }
 
@@ -1454,6 +1548,8 @@ async fn h_new_site_defaults(sh: &Arc<Shared>) -> Response {
         return err(501, code::NOT_SUPPORTED, NO_MORE_SITES);
     }
     let seen = default_seen(&sh.default_site);
+    // 正在新建、还没登记的那个站点要的端口也别再建议出去。这里只是给向导出建议，不拿机器级的锁：提交时还会再对一遍
+    let pending = pending_claims(sh, None, true);
     let probe_ports = !sh.default_site.mock;
     let agent_port = sh.listen_addr().port();
     let root = sh.cfg.root.clone();
@@ -1488,6 +1584,9 @@ async fn h_new_site_defaults(sh: &Arc<Shared>) -> Response {
                 if let Some(seen) = &seen {
                     occ.note_default_seen(seen);
                 }
+                for claim in pending {
+                    occ.note_pending(claim);
+                }
                 out.ports = occ
                     .suggest_ports(|port| !probe_ports || !port_in_use(port))
                     .map(|p| proto::SitePorts { database: p[0], backend: p[1], rs_server: p[2], frontend: p[3] });
@@ -1519,6 +1618,8 @@ async fn h_new_site_defaults(sh: &Arc<Shared>) -> Response {
 ///
 /// 从拿到默认站点的提交锁到任务建好，中间不放手。升级、默认站点别的任务都要过这把锁，所以「没在升级」「没有别的任务」
 /// 到任务建好时仍然成立；任务在跑的时候，它们又会被「忙」挡住。
+/// 再外面一层是机器级的锁（`Shared::sites_change`）：别的站点改工程名、工程代号、端口也要过它，所以这里对照过的占用，
+/// 到任务建好、新站点要的名字、代号、端口记进 `Shared::creating` 时仍然作数；往后别的站点对照时看得到这一条。
 async fn h_create_site(sh: &Arc<Shared>, req: &Request) -> Response {
     const ACTION: &str = "site.create";
     if sh.backend_factory.is_none() {
@@ -1585,6 +1686,7 @@ async fn h_create_site(sh: &Arc<Shared>, req: &Request) -> Response {
         return refuse(400, code::BAD_REQUEST, msg, None);
     }
 
+    let _changing = sh.sites_change.lock().await;
     let home = sh.default_site.clone();
     let _submitting = home.submit.lock().await;
     let upgrading = lock(&home.jobs).active_info().filter(|i| i.kind.is_upgrade()).map(|i| i.id);
@@ -1596,9 +1698,11 @@ async fn h_create_site(sh: &Arc<Shared>, req: &Request) -> Response {
     let agent_port = sh.listen_addr().port();
     let root = sh.cfg.root.clone();
     let (ask_name, ask_code) = (name.clone(), project.code.clone());
+    // 别的站点正在保存、还没落到盘上的工程名和工程代号也算占着
+    let pending = pending_claims(sh, None, true);
     let checked = tokio::task::spawn_blocking(move || {
         let ask = sites::NewSiteAsk { name: &ask_name, code: &ask_code, ports };
-        sites::check_new_site(&root, agent_port, &ask, seen.as_ref(), &|port| probe_ports && port_in_use(port), &store::disk_free_bytes)
+        sites::check_new_site(&root, agent_port, &ask, seen.as_ref(), &pending, &|port| probe_ports && port_in_use(port), &store::disk_free_bytes)
     })
     .await;
     let checked = match checked {
@@ -1659,6 +1763,8 @@ async fn h_create_site(sh: &Arc<Shared>, req: &Request) -> Response {
         }
         Err(e) => return err(500, code::INTERNAL, format!("建任务异常：{e}")),
     };
+    // 新站点要到登记时才写得进盘：这之前它要的名字、代号、端口记在这里，别的站点对照时算它占着
+    *lock(&sh.creating) = Some(sites::SiteClaim { name: site_name.clone(), is_default: false, code: project.code.clone(), ports, protect_ports: Vec::new() });
     // 建好之后接着启动：到时候替发起人向新站点提交一个 up。这份请求只带发起人的名字和来源地址，别的请求头一概不留
     let start = body.start.then(|| {
         let seg = http::percent_encode(&site_name);
@@ -1750,6 +1856,8 @@ fn spawn_create_site_job(sh: Arc<Shared>, job: NewSiteJob) {
 /// 新建任务收场：最后一句话进任务输出，写任务结果，在默认站点上发一条通知。
 fn finish_create_site(sh: &Arc<Shared>, id: u64, end: CreateEnd) {
     let home = &sh.default_site;
+    // 先清掉「正在新建的站点占着什么」，再让任务结束：任务一结束，下一个新建就可能被收下、放进它自己的那一条
+    *lock(&sh.creating) = None;
     let (kind, title, level, message) = match &end {
         CreateEnd::Done(m) => (NoticeKind::Success, "站点已建好", LogLevel::Info, m.clone()),
         CreateEnd::Failed(m) => (NoticeKind::Error, "新建站点没建成", LogLevel::Error, m.clone()),
@@ -1871,38 +1979,51 @@ fn run_create_site(sh: &Arc<Shared>, job: &NewSiteJob) -> CreateEnd {
     lock(&home.jobs).set_progress(id, total, total, "正在生成配置、登记".into());
     sh.publish(home);
 
-    // 拷程序要一阵子：登记之前照这时的登记表和各站点的配置，再对一遍名字、代号、端口
-    let ask = sites::NewSiteAsk { name, code: &job.project.code, ports };
-    let occ = match sites::recheck_new_site(root, sh.listen_addr().port(), &job.plan, &ask, default_seen(home).as_ref()) {
-        Ok(occ) => occ,
-        Err(e) => return failed(format!("拷程序的这一阵子情况变了，{e}。{}", clean_up())),
-    };
-    // 第四步：在新文件夹里生成它自己的配置
-    if let Err(e) = sites::write_site_config(&job.plan.root, &job.services, &job.project, &occ) {
-        return failed(format!("生成配置时出错（{}）。{}", hide_config_text(e, &job.services), clean_up()));
-    }
-    say("配置已生成，只写在新站点自己的文件夹里".into());
-    if stopping() {
-        return failed(format!("代理正在停，没有接着建。{}", clean_up()));
-    }
-
-    // 第五步：登记。登记上了站点就算建成了，从这里往下不再删任何东西
-    let entry = sites::SiteEntry { name: name.to_string(), dir: job.plan.dir.clone(), created_at: timefmt::now_iso(), created_version: job.copy.version.clone() };
-    if let Err(e) = sites::register_site(root, entry) {
-        return failed(format!("登记时出错（{e}）。{}", clean_up()));
-    }
-    say(format!("已登记到 {}\\sites.toml", sites::SITES_DIR));
-    // 把站点建起来：造它的后端、起事件泵。订阅之后再看一眼是不是已经在停：停的信号发在订阅之前的话，泵等不到它
-    let shutdown = sh.shutdown_tx.subscribe();
-    let site = match sh.backend_factory.as_ref() {
-        Some(factory) if !*shutdown.borrow() => {
-            let (site, stream) = open_site(sh, factory, name, job.plan.root.clone());
-            lock(&sh.site_pumps).push(sh.rt_handle.spawn(pump(sh.clone(), site.clone(), stream, shutdown)));
-            write(&sh.others).push(OtherSite { name: name.to_string(), dir: job.plan.dir.clone(), site: Some(site.clone()) });
-            sh.agent_log(LogLevel::Info, format!("站点「{name}」起来了：文件夹 {folder}，后端「{}」", site.label));
-            Some(site)
+    // 拷程序要一阵子：登记之前照这时的登记表和各站点的配置，再对一遍名字、代号、端口。
+    // 从这一遍对照到登记完、站点建起来，拿着机器级的锁：这期间别的站点改不了工程名、工程代号、端口，也没有新的保存被收下。
+    // 出了错先放锁再清理（删文件夹可能要一会儿）
+    let registered: Result<Option<Arc<Site>>, String> = 'registered: {
+        let _changing = sh.sites_change.blocking_lock();
+        let ask = sites::NewSiteAsk { name, code: &job.project.code, ports };
+        let pending = pending_claims(sh, None, false);
+        let occ = match sites::recheck_new_site(root, sh.listen_addr().port(), &job.plan, &ask, default_seen(home).as_ref(), &pending) {
+            Ok(occ) => occ,
+            Err(e) => break 'registered Err(format!("拷程序的这一阵子情况变了，{e}")),
+        };
+        // 第四步：在新文件夹里生成它自己的配置
+        if let Err(e) = sites::write_site_config(&job.plan.root, &job.services, &job.project, &occ) {
+            break 'registered Err(format!("生成配置时出错（{}）", hide_config_text(e, &job.services)));
         }
-        _ => None,
+        say("配置已生成，只写在新站点自己的文件夹里".into());
+        if stopping() {
+            break 'registered Err("代理正在停，没有接着建".into());
+        }
+
+        // 第五步：登记。登记上了站点就算建成了，从这里往下不再删任何东西
+        let entry = sites::SiteEntry { name: name.to_string(), dir: job.plan.dir.clone(), created_at: timefmt::now_iso(), created_version: job.copy.version.clone() };
+        if let Err(e) = sites::register_site(root, entry) {
+            break 'registered Err(format!("登记时出错（{e}）"));
+        }
+        say(format!("已登记到 {}\\sites.toml", sites::SITES_DIR));
+        // 把站点建起来：造它的后端、起事件泵。订阅之后再看一眼是不是已经在停：停的信号发在订阅之前的话，泵等不到它
+        let shutdown = sh.shutdown_tx.subscribe();
+        let site = match sh.backend_factory.as_ref() {
+            Some(factory) if !*shutdown.borrow() => {
+                let (site, stream) = open_site(sh, factory, name, job.plan.root.clone());
+                lock(&sh.site_pumps).push(sh.rt_handle.spawn(pump(sh.clone(), site.clone(), stream, shutdown)));
+                write(&sh.others).push(OtherSite { name: name.to_string(), dir: job.plan.dir.clone(), site: Some(site.clone()) });
+                sh.agent_log(LogLevel::Info, format!("站点「{name}」起来了：文件夹 {folder}，后端「{}」", site.label));
+                Some(site)
+            }
+            _ => None,
+        };
+        // 登记上了：它占着什么，从登记表和它自己的配置里就读得到，不用再另记
+        *lock(&sh.creating) = None;
+        Ok(site)
+    };
+    let site = match registered {
+        Ok(site) => site,
+        Err(why) => return failed(format!("{why}。{}", clean_up())),
     };
     if let Err(e) = sites::finish_site_dir(&job.plan.root) {
         say(format!("提醒：站点文件夹里「正在创建」的标记没去掉（{e}）。不影响使用，代理下次起来时会去掉它"));
@@ -2519,6 +2640,7 @@ fn plan(jr: &JobRequest) -> Result<(String, Vec<BackendCommand>), String> {
 }
 
 /// `POST /v1/jobs`、`PUT /v1/config/project` 共用：校验 → 确认 → 有服务在跑不许改配置 → 忙 → 收下、交给后端、记审计、回 202。
+/// 改工程参数的在收下之前还要对照别的站点（[`check_site_change`]，规范 042）：工程名锁了的不许换名字，工程名、工程代号不能和别的站点重。
 async fn submit_job(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request, jr: JobRequest) -> Response {
     let action = format!("job.{}", jr.kind.as_str());
     let args = serde_json::to_value(&jr.args).unwrap_or(serde_json::Value::Null);
@@ -2619,7 +2741,29 @@ async fn submit_job(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request, jr: JobRe
             Err(e) => return err(500, code::INTERNAL, format!("校验升级参数异常：{e}")),
         }
     }
+    // 改工程参数要对照别的站点：先拿机器级的锁，再拿这个站点的提交锁，到任务建好才放。
+    // 这样两个站点不会同时各自查过、再写出同一个工程名或工程代号；新建站点也要过这把锁
+    let _changing = if jr.kind == JobKindName::Configure { Some(sh.sites_change.lock().await) } else { None };
     let _g = site.submit.lock().await;
+    if jr.kind == JobKindName::Configure
+        && let Some(project) = jr.args.project.as_ref()
+    {
+        if let Some(running) = site.active_job_id() {
+            sh.audit(req, &action, args, None, Some(jr.confirm), "busy");
+            return busy(running);
+        }
+        let (s, me) = (sh.clone(), site.clone());
+        let change = SiteChange::Project { name: project.name.clone(), code: project.code.clone() };
+        match tokio::task::spawn_blocking(move || check_site_change(&s, &me, &change)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let (status, c) = site_refusal(&e);
+                sh.audit(req, &action, args, None, Some(jr.confirm), c);
+                return err(status, c, change_refusal_message(&e));
+            }
+            Err(e) => return err(500, code::INTERNAL, format!("对照别的站点时出了异常：{e}")),
+        }
+    }
     let is_upgrade = jr.kind.is_upgrade();
     let new = NewJob {
         kind: jr.kind,
@@ -2900,7 +3044,10 @@ async fn h_config(sh: &Arc<Shared>, site: &Arc<Site>) -> Response {
     match tokio::task::spawn_blocking(move || {
         let stack = st.stack();
         let path = if st.mock { s.cfg.run_dir().join("（mock 不读 stack.toml）") } else { site_paths::stack_toml(&st.root) };
-        stackcfg::summary(&path, &st.root, stack.as_ref(), &s.cfg.browse_roots, AGENT_VERSION)
+        let mut cfg = stackcfg::summary(&path, &st.root, stack.as_ref(), &s.cfg.browse_roots, AGENT_VERSION);
+        // 和写工程参数时用的是同一个判断：这里说锁了，换工程名的请求就会被拒绝
+        cfg.project_name_locked = project_name_locked(&s, &st);
+        cfg
     })
     .await
     {
@@ -2909,11 +3056,15 @@ async fn h_config(sh: &Arc<Shared>, site: &Arc<Site>) -> Response {
     }
 }
 
-async fn h_config_services(sh: &Arc<Shared>, site: &Site, req: &Request) -> Response {
+/// `PUT /v1/config/services`：写服务设置（四个端口等）。原有的拒绝一条不变，先后也不变；
+/// 多出来的一条排在动笔之前：新端口撞上别的站点的服务端口回 `409 site_port_conflict`（[`check_site_change`]，规范 042）。
+async fn h_config_services(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) -> Response {
     let u: stackcfg::ServicesPortUpdate = match parse_body(req) {
         Ok(v) => v,
         Err(r) => return r,
     };
+    // 先拿机器级的锁，再拿这个站点的提交锁：从对照别的站点到写完，别的站点改不了端口，也没有新建被收下
+    let _changing = sh.sites_change.lock().await;
     let _g = site.submit.lock().await;
     if let Some(id) = site.active_job_id() {
         sh.audit(req, "config.services", serde_json::Value::Null, None, None, "busy");
@@ -2931,6 +3082,22 @@ async fn h_config_services(sh: &Arc<Shared>, site: &Site, req: &Request) -> Resp
     }
     let toml_path = site_paths::stack_toml(&site.root);
     let agent_port = sh.listen_addr().port();
+    // 不用读盘就能查的（端口是 0、四个里有重复、撞了代理的端口，主机、用户这些的写法）照旧回 400，排在对照别的站点之前
+    if let Err(msg) = stackcfg::check_services_update(&u, Some(agent_port)) {
+        sh.audit(req, "config.services", serde_json::Value::Null, None, None, "bad_request");
+        return err(400, code::BAD_REQUEST, msg);
+    }
+    let ports = [u.database, u.backend, u.rs_server, u.frontend];
+    let (s, me) = (sh.clone(), site.clone());
+    match tokio::task::spawn_blocking(move || check_site_change(&s, &me, &SiteChange::Ports(ports))).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            let (status, c) = site_refusal(&e);
+            sh.audit(req, "config.services", serde_json::json!({ "database": ports[0], "backend": ports[1], "rs_server": ports[2], "frontend": ports[3] }), None, None, c);
+            return err(status, c, change_refusal_message(&e));
+        }
+        Err(e) => return err(500, code::INTERNAL, format!("对照别的站点时出了异常：{e}")),
+    }
     let u_c = u.clone();
     let res = tokio::task::spawn_blocking(move || stackcfg::update_services_toml_with_agent_port(&toml_path, &u_c, Some(agent_port))).await;
     match res {
@@ -3471,11 +3638,12 @@ mod create_site_tests {
         PACKAGED_FILES.iter().map(|(rel, _)| *rel).chain(["release.json"]).map(|rel| store::file_sha256(&root.join(rel)).unwrap()).collect()
     }
 
-    fn post_sites(agent: &AgentHandle, body: serde_json::Value) -> Request {
+    /// 一个带请求体的请求。处理函数是直接调的，路径只是个样子。
+    fn request(agent: &AgentHandle, method: &str, path: &str, body: serde_json::Value) -> Request {
         Request {
-            method: "POST".into(),
-            path: proto::paths::SITES.into(),
-            raw_path: proto::paths::SITES.into(),
+            method: method.into(),
+            path: path.into(),
+            raw_path: path.into(),
             site: None,
             query: Vec::new(),
             headers: vec![(proto::HEADER_CLIENT.to_string(), "unit-test".to_string())],
@@ -3485,19 +3653,75 @@ mod create_site_tests {
         }
     }
 
-    /// 一份校验得过的新建请求：名字、工程代号、端口都和模拟的默认站点不一样。
-    fn new_site(check_only: bool) -> serde_json::Value {
+    fn post_sites(agent: &AgentHandle, body: serde_json::Value) -> Request {
+        request(agent, "POST", proto::paths::SITES, body)
+    }
+
+    /// 一份新建请求：名字（也就是工程名）、工程代号、端口自己给。
+    fn site_request(name: &str, code: &str, ports: [u16; 4], check_only: bool) -> serde_json::Value {
         serde_json::json!({
-            "project": { "e3d_root": "D:/e3d/样例", "name": "乙站", "dir": "", "code": "2002", "mdb": "ALL", "e3d_version": "2.1" },
-            "services": { "database": 8209, "backend": 8222, "rs_server": 9298, "frontend": 3300 },
+            "project": project(name, code),
+            "services": { "database": ports[0], "backend": ports[1], "rs_server": ports[2], "frontend": ports[3] },
             "check_only": check_only,
         })
+    }
+
+    /// 一份校验得过的新建请求：名字、工程代号、端口都和模拟的默认站点不一样。
+    fn new_site(check_only: bool) -> serde_json::Value {
+        site_request("乙站", "2002", [8209, 8222, 9298, 3300], check_only)
     }
 
     /// 被拒绝的应答：状态、错误码、`busy_job_id`。
     fn refusal(resp: &Response) -> (u16, String, Option<u64>) {
         let body: ErrorBody = serde_json::from_slice(&resp.body).unwrap_or_else(|e| panic!("应答不是错误体（{e}）：{}", String::from_utf8_lossy(&resp.body)));
         (resp.status, body.error, body.busy_job_id)
+    }
+
+    /// 被拒绝的应答：只看状态和错误码。
+    fn outcome(resp: &Response) -> (u16, String) {
+        let (status, word, _) = refusal(resp);
+        (status, word)
+    }
+
+    fn want(status: u16, word: &str) -> (u16, String) {
+        (status, word.to_string())
+    }
+
+    /// 一份工程参数：只有工程名和工程代号是要紧的。
+    fn project(name: &str, code: &str) -> proto::ProjectForm {
+        proto::ProjectForm { e3d_root: "D:/e3d/样例".into(), name: name.into(), dir: String::new(), code: code.into(), mdb: "ALL".into(), e3d_version: "2.1".into() }
+    }
+
+    /// 一个保存工程参数的任务，直接往任务表里放用：收下了，还没写完。
+    fn saving(name: &str, code: &str) -> NewJob {
+        let kind = JobKindName::Configure;
+        NewJob { kind, args: JobArgs { project: Some(project(name, code)), ..Default::default() }, label: jobs::label_for(kind, None), by: "unit-test".into(), from: "127.0.0.1".into(), confirm: true, note: String::new(), chain: Vec::new() }
+    }
+
+    /// 直接调处理函数：给 `site` 保存工程参数（带着确认）。
+    async fn save_project(sh: &Arc<Shared>, agent: &AgentHandle, site: &Arc<Site>, name: &str, code: &str) -> Response {
+        let jr = JobRequest { kind: JobKindName::Configure, args: JobArgs { project: Some(project(name, code)), ..Default::default() }, confirm: true, note: String::new() };
+        submit_job(sh, site, &request(agent, "PUT", "/v1/config/project", serde_json::json!({})), jr).await
+    }
+
+    /// 直接调处理函数：给 `site` 保存服务设置，只给四个端口。
+    async fn save_ports(sh: &Arc<Shared>, agent: &AgentHandle, site: &Arc<Site>, ports: [u16; 4]) -> Response {
+        let body = serde_json::json!({ "database": ports[0], "backend": ports[1], "rs_server": ports[2], "frontend": ports[3] });
+        h_config_services(sh, site, &request(agent, "PUT", "/v1/config/services", body)).await
+    }
+
+    /// 直接调处理函数：只校验一份新建请求。
+    async fn check_new(sh: &Arc<Shared>, agent: &AgentHandle, name: &str, code: &str, ports: [u16; 4]) -> Response {
+        h_create_site(sh, &post_sites(agent, site_request(name, code, ports, true))).await
+    }
+
+    /// 反复看，直到条件成立，最多等 10 秒。
+    async fn wait_until(what: &str, ready: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready() {
+            assert!(Instant::now() < deadline, "10 秒内没等到：{what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// 正在升级、换回、升级代理的时候不许新建站点：只校验和真提交都回 `upgrading`，带着那个任务的编号；磁盘上什么都没建。
@@ -3541,17 +3765,102 @@ mod create_site_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// 新建被拒绝的原因各回什么状态和错误码。
+    /// 还没落到盘上的也算占着：别的站点正在保存的工程参数（任务收下了，后端还没写完），正在新建、还没登记的站点要的名字、
+    /// 工程代号和端口。保存结束、新建登记完（或者没建成），就不再另算。
+    /// 这些时刻从外面掐不准，这里直接往任务表和「正在新建」里放。
+    #[test]
+    fn what_is_being_saved_or_created_counts_as_taken() {
+        use proto::site_error_code as sc;
+        /// 模拟的默认站点现在的工程名。
+        const HOME: &str = "AvevaMarineSample";
+        /// 乙站建的时候要的那组端口，和谁都不撞的另外两组。
+        const B_PORTS: [u16; 4] = [8209, 8222, 9298, 3300];
+        const NEXT_PORTS: [u16; 4] = [8309, 8322, 9398, 3400];
+        const FREE_PORTS: [u16; 4] = [8409, 8422, 9498, 3500];
+        let root = packaged_root("pending");
+        let mut cfg = AgentConfig::new(&root);
+        cfg.listen = "127.0.0.1:0".parse().unwrap();
+        cfg.protect_token_file = false;
+        cfg.write_agent_log = false;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            let backend = crate::mock::MockBackend::new(crate::mock::MockOptions { start: proto::FixtureName::Stopped, ..Default::default() });
+            let agent = start_agent_with_factory(cfg, Box::new(backend), crate::mock::backend_factory()).await.unwrap();
+            let sh = agent.shared.clone();
+            let home = sh.default_site.clone();
+            wait_until("默认站点采到第一份状态", || home.stack().is_some()).await;
+
+            // 先真的建一个站点「乙站」（工程代号 2002）。登记完，「正在新建」里就不再记着它
+            let resp = h_create_site(&sh, &post_sites(&agent, new_site(false))).await;
+            assert_eq!(resp.status, 202, "{}", String::from_utf8_lossy(&resp.body));
+            wait_until("乙站建好", || home.active_job_id().is_none() && sh.other_sites().len() == 1).await;
+            let b = sh.other_sites().remove(0);
+            wait_until("乙站采到第一份状态", || b.stack().is_some()).await;
+            assert!(lock(&sh.creating).is_none(), "登记完就不再另记");
+            // 乙站的工程名建好就锁了：换名字被拒绝。默认站点还没有自己的配置，没锁
+            assert!(project_name_locked(&sh, &b) && !project_name_locked(&sh, &home));
+            assert_eq!(outcome(&save_project(&sh, &agent, &b, "丙站", "2002").await), want(409, sc::SITE_NAME_READONLY));
+            let b_config = site_paths::stack_toml(&b.root);
+            let b_before = store::file_sha256(&b_config).unwrap();
+
+            // ① 默认站点正在保存工程参数（工程名「丙站」、代号 3003）：任务在跑，盘上还没有
+            let id = lock(&home.jobs).create_local(saving("丙站", "3003"));
+            assert_eq!(outcome(&check_new(&sh, &agent, "丙站", "5005", NEXT_PORTS).await), want(409, sc::SITE_EXISTS), "新建要的名字正被保存着");
+            assert_eq!(outcome(&check_new(&sh, &agent, "丁站", "3003", NEXT_PORTS).await), want(409, sc::SITE_CODE_TAKEN), "新建要的代号正被保存着");
+            assert_eq!(outcome(&save_project(&sh, &agent, &b, "乙站", "3003").await), want(409, sc::SITE_CODE_TAKEN), "别的站点改成正被保存着的代号");
+            lock(&home.jobs).finish_local(id, 0, "结束".into(), None);
+            // 保存结束了：不再另算（真的后端这时已经写进了盘，照盘上的对；模拟的不写盘）
+            let resp = check_new(&sh, &agent, "丙站", "3003", NEXT_PORTS).await;
+            assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+
+            // ② 乙站正在保存工程参数（代号改成 4004）
+            let id = lock(&b.jobs).create_local(saving("乙站", "4004"));
+            assert_eq!(outcome(&save_project(&sh, &agent, &home, HOME, "4004").await), want(409, sc::SITE_CODE_TAKEN), "默认站点改成正被保存着的代号");
+            assert_eq!(outcome(&check_new(&sh, &agent, "丁站", "4004", NEXT_PORTS).await), want(409, sc::SITE_CODE_TAKEN));
+            // 它盘上的那个代号也还占着
+            assert_eq!(outcome(&save_project(&sh, &agent, &home, HOME, "2002").await), want(409, sc::SITE_CODE_TAKEN));
+            // 自己正在保存的不算撞了自己：轮到它自己再提交时，回的是「忙」
+            assert_eq!(refusal(&save_project(&sh, &agent, &b, "乙站", "4004").await), (409, "busy".to_string(), Some(id)));
+            lock(&b.jobs).finish_local(id, 0, "结束".into(), None);
+
+            // ③ 有个站点「丁站」正在新建、还没登记：它要的名字、代号、端口都算占着
+            *lock(&sh.creating) = Some(sites::SiteClaim { name: "丁站".into(), is_default: false, code: "4004".into(), ports: NEXT_PORTS, protect_ports: Vec::new() });
+            assert_eq!(outcome(&save_ports(&sh, &agent, &home, [NEXT_PORTS[0], 18022, 19098, 13100]).await), want(409, sc::SITE_PORT_CONFLICT), "默认站点改端口");
+            assert_eq!(outcome(&save_ports(&sh, &agent, &b, [B_PORTS[0], B_PORTS[1], B_PORTS[2], NEXT_PORTS[3]]).await), want(409, sc::SITE_PORT_CONFLICT), "乙站改端口");
+            assert_eq!(outcome(&save_project(&sh, &agent, &home, "丁站", "1516").await), want(409, sc::SITE_EXISTS), "默认站点改工程名");
+            assert_eq!(outcome(&save_project(&sh, &agent, &home, HOME, "4004").await), want(409, sc::SITE_CODE_TAKEN), "默认站点改代号");
+            assert_eq!(outcome(&save_project(&sh, &agent, &b, "乙站", "4004").await), want(409, sc::SITE_CODE_TAKEN), "乙站改代号");
+            assert_eq!(outcome(&check_new(&sh, &agent, "戊站", "4004", FREE_PORTS).await), want(409, sc::SITE_CODE_TAKEN), "再新建一个：代号");
+            assert_eq!(outcome(&check_new(&sh, &agent, "戊站", "5005", NEXT_PORTS).await), want(409, sc::SITE_PORT_CONFLICT), "再新建一个：端口");
+            assert_eq!(store::file_sha256(&b_config).unwrap(), b_before, "被拒绝的保存没有动乙站的配置");
+            assert_eq!(sh.other_sites().len(), 1, "没有多出站点");
+
+            // 没建成（或者登记完）就清掉：那组端口又能用了，乙站改过去，写的是它自己的配置
+            *lock(&sh.creating) = None;
+            let resp = save_ports(&sh, &agent, &b, NEXT_PORTS).await;
+            assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+            assert_eq!(sites::read_claim(&b.root, false).ports, NEXT_PORTS);
+            // 现在这组端口写在乙站的配置里：默认站点照样拿不走；乙站腾出来的那一组，新建又能用了
+            assert_eq!(outcome(&save_ports(&sh, &agent, &home, [NEXT_PORTS[0], 18022, 19098, 13100]).await), want(409, sc::SITE_PORT_CONFLICT));
+            let resp = check_new(&sh, &agent, "戊站", "5005", B_PORTS).await;
+            assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+            agent.shutdown().await;
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 新建站点、已有的站点改配置被拒绝的原因各回什么状态和错误码。
     #[test]
     fn each_refusal_has_its_own_status_and_code() {
         use sites::SiteError as E;
-        let cases: [(E, u16, &str); 10] = [
+        let cases: [(E, u16, &str); 11] = [
             (E::NameInvalid("空的".into()), 400, "site_name_invalid"),
             (E::PathTooLong { len: 300 }, 400, "site_path_too_long"),
             (E::NameTaken { name: "甲站".into() }, 409, "site_exists"),
             (E::CodeTaken { code: "2001".into(), by: "甲站".into() }, 409, "site_code_taken"),
             (E::Ports(Vec::new()), 409, "site_port_conflict"),
             (E::DirExists { dir: "甲站".into() }, 409, "site_dir_exists"),
+            (E::NameReadOnly { name: "甲站".into() }, 409, "site_name_readonly"),
             (E::NotManaged("没有清单".into()), 409, "not_managed"),
             (E::DiskFull { need: 2, free: 1 }, 507, "disk_full"),
             (E::Registry("读不懂".into()), 500, "internal"),
