@@ -1230,7 +1230,6 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
           <input type="number" id="site-port-fe" min="1" max="65535" aria-label="前端端口" data-tip="前端端口" placeholder="前端 3100">
         </div>
         <label class="check" id="site-room-wrap"><input type="checkbox" id="site-room-enabled" checked><span>本站点有房间（没有房间的站点不勾，后端就不建房间模型）</span></label>
-        <label class="check"><input type="checkbox" id="site-reset-work" checked><span>重建底层 DbOption.toml（按新站点配置重新生成）</span></label>
       </div>
       <div id="site-gate" class="cfg-alert site-gate hidden" role="status">
         <svg class="ico sm" aria-hidden="true"><use href="#i-alert"/></svg>
@@ -6900,6 +6899,17 @@ function siteCreateGate(st) {
 // 打开向导、点「连接并读取」各判一次，记个序号：晚到的旧结果不再改界面。
 let siteGateSeq = 0;
 
+// 这次打开向导后已经放行、开始写入的那台服务器（'' 是本页所在的这台），null 是还没有。
+// 服务端口一写进去，那台服务器就算「已配置」了；首次配置写到一半失败，要能在同一次打开里接着提交，
+// 所以对它不再按「已有站点」拦。关掉向导再打开就清掉，按已有站点处理。
+let sitePassedBase = null;
+
+function siteGateNow(st, base) {
+  const g = siteCreateGate(st);
+  if (!g.ok && g.reason === 'configured' && sitePassedBase !== null && sitePassedBase === base) return { ok: true, resumed: true };
+  return g;
+}
+
 // 向导的三种样子：还在判定（g 为 null）、放行、拦下（g 是 siteCreateGate 的结果）。
 // 不放行时表单各栏不显示、主按钮不可用，只留「目标服务器」那几行，好换一台再读。
 // base 是判定的那台服务器（'' 是本页所在的这台），why 是状态没取到时的原因。
@@ -6995,7 +7005,7 @@ async function connectSiteTarget() {
     if (!info || info.schema !== 1 || !st || st.schema !== 1) {
       throw new Error('服务端返回了不兼容的协议版本');
     }
-    const g = siteCreateGate(st);
+    const g = siteGateNow(st, base);
     // 已有站点的配置不读进表单：填进来再提交就是改写它
     const cfg = g.ok ? await api('/v1/config', { silentAuth: true }, base, tok) : null;
     if (ep !== switchEpoch || seq !== siteGateSeq) return;
@@ -7027,6 +7037,7 @@ async function openSiteModal() {
   byId('site-target-token').value = activeBase ? getActiveToken() : '';
   setSiteRooms(undefined);
   resetSitePicks();
+  sitePassedBase = null;
   // 先按面板手上的状态摆样子，免得闪一下；放不放行以下面刚取到的为准，提交时还要再判一次
   const seen = siteCreateGate(lastStatus);
   renderSiteGate(seen.reason === 'unknown' ? null : seen, base);
@@ -7258,7 +7269,6 @@ async function createAndStartSite() {
     database_host: dbHost,
     database_user: dbUser,
     stack_name: byId('site-stack-name').value.trim() || null,
-    reset_work: byId('site-reset-work').checked,
     room_enabled: byId('site-room-enabled').checked
   };
   if (dbPass) svcs.database_password = dbPass;
@@ -7276,7 +7286,7 @@ async function createAndStartSite() {
     let st = null, why = '';
     try { st = await api('/v1/status', { silentAuth: true }, base, tok); } catch (e) { why = e.message; }
     if (ep !== switchEpoch) return;
-    const g = siteCreateGate(st);
+    const g = siteGateNow(st, base);
     if (!g.ok) {
       siteGateSeq++;
       renderSiteGate(g, base, why);
@@ -7285,18 +7295,16 @@ async function createAndStartSite() {
       return;
     }
     const anyUp = (st.services || []).some(isLocalServiceRunning);
-    if (anyUp || svcs.reset_work) {
-      const warnParts = [];
-      if (anyUp) warnParts.push('会先停止目标服务器上正在运行的服务');
-      if (svcs.reset_work) warnParts.push('会删除并重建 work/backend/DbOption.toml 与 work/rs-server/DbOption.toml');
+    if (anyUp) {
       const ok = await askConfirm({
         title: `确认在 ${base ? hostOf(base) : location.host} 创建站点并启动？`,
-        body: warnParts.join('；') + '。',
+        body: '会先停止目标服务器上正在运行的服务。',
         okLabel: '继续创建并启动',
         danger: true
       });
       if (!ok || ep !== switchEpoch) return;
     }
+    sitePassedBase = base;
 
     if (anyUp) {
       msg.className = 'form-msg';

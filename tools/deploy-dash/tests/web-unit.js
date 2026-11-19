@@ -2067,6 +2067,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   });
   let servers = {};
   let confirmAnswer = true;
+  let jobFail = '';
   const reqs = [], bodies = [], did = [];
   const sc = vm.createContext({
     byId: el,
@@ -2075,6 +2076,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     activeBase: '',
     switchEpoch: 0,
     siteGateSeq: 0,
+    sitePassedBase: null,
     lastStatus: null,
     lastConfigGuard: null,
     hostOf: b => String(b || '').replace(/^https?:\/\//, ''),
@@ -2095,7 +2097,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     switchTargetServer: b => { did.push('切到 ' + (b || '本机')); },
     validateProjectAndPorts: () => '',
     askConfirm: async () => { did.push('问确认'); return confirmAnswer; },
-    waitJobDone: async () => {},
+    waitJobDone: async () => { if (jobFail) throw new Error(jobFail); },
     api: async (p, o, base) => {
       const method = (o && o.method) || 'GET';
       const who = base || '本机';
@@ -2119,7 +2121,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     }
   });
   vm.runInContext(grab(read('f2-config.js'), 'isLocalServiceRunning'), sc);
-  for (const name of ['getSiteTarget', 'siteCreateGate', 'renderSiteGate', 'siteGateGoConfig', 'siteGateGoImport', 'setSiteRooms', 'fillSiteFormFromConfig',
+  for (const name of ['getSiteTarget', 'siteCreateGate', 'siteGateNow', 'renderSiteGate', 'siteGateGoConfig', 'siteGateGoImport', 'setSiteRooms', 'fillSiteFormFromConfig',
     'connectSiteTarget', 'openSiteModal', 'createAndStartSite']) {
     vm.runInContext(grab(src, name), sc);
   }
@@ -2223,10 +2225,12 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     sc.lastStatus = servers['本机'].status;
     await sc.openSiteModal();
     el('site-stack-name').value = 'YCYK';
-    el('site-reset-work').checked = false;
     fresh();
     await sc.createAndStartSite();
     eq('站点向导 首次配置：写请求的顺序和原来一样', reqs.join(' '), 'GET 本机 /v1/status PUT 本机 /v1/config/services PUT 本机 /v1/config/project POST 本机 /v1/jobs');
+    eq('站点向导 首次配置：写服务端口的请求不带 reset_work，房间开关和站点名照带', [reqs[1], 'reset_work' in bodies[0], bodies[0].room_enabled, bodies[0].stack_name].join('|'),
+      'PUT 本机 /v1/config/services|false|true|YCYK');
+    eq('站点向导 首次配置：没有服务在跑就不弹确认', did.includes('问确认'), false);
     eq('站点向导 首次配置：最后是启动任务', JSON.stringify(bodies[2]), '{"kind":"up","args":{},"confirm":false,"note":"create-site"}');
     eq('站点向导 首次配置：做完切到这台服务器、关向导、回总览', did.join(' '), '切到 本机 关向导 到 overview');
 
@@ -2234,7 +2238,6 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     servers = { '本机': { status: firstRun(true), config: cfgOf('') } };
     sc.lastStatus = servers['本机'].status;
     await sc.openSiteModal();
-    el('site-reset-work').checked = false;
     confirmAnswer = false;
     fresh();
     await sc.createAndStartSite();
@@ -2244,7 +2247,42 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     await sc.createAndStartSite();
     eq('站点向导 首次配置 有服务在跑：同意后先停再写', reqs.slice(1).join(' ') + '|' + JSON.stringify(bodies[0]),
       'POST 本机 /v1/jobs PUT 本机 /v1/config/services PUT 本机 /v1/config/project POST 本机 /v1/jobs|{"kind":"down","args":{"force":false},"confirm":true,"note":"create-site"}');
+
+    // 首次配置写到一半失败：同一次打开里对同一台服务器再提交，可以接着做
+    servers = { '本机': { status: firstRun(false), config: cfgOf('') }, [OTHER]: { status: hasSite('PLANT-B') } };
+    sc.lastStatus = servers['本机'].status;
+    await sc.openSiteModal();
+    jobFail = '工程目录自检没过';
+    fresh();
+    await sc.createAndStartSite();
+    eq('站点向导 写到一半失败：报错留在向导里，表单还在', [reqs.length, el('site-msg').textContent, view()].join('|'), '3|创建站点失败: 工程目录自检没过|表单照常|没有说明|能提交');
+    eq('站点向导 写到一半失败：这台服务器这时已经算配置过了', servers['本机'].status.stack.first_run, false);
+    jobFail = '';
+    fresh();
+    await sc.createAndStartSite();
+    eq('站点向导 写到一半失败 同一次打开里再提交：不拦，接着写完', reqs.join(' ') + '|' + did.join(' '),
+      'GET 本机 /v1/status PUT 本机 /v1/config/services PUT 本机 /v1/config/project POST 本机 /v1/jobs|切到 本机 关向导 到 overview');
+
+    // 放行过一台，不等于别的已有站点的服务器也放行
+    el('site-target-host').value = '10.0.0.9:8600';
+    fresh();
+    await sc.createAndStartSite();
+    eq('站点向导 放行过一台：别的已有站点的服务器照样拦', writes() + '|' + view(), '0|表单不显示|这台服务器已经有站点了|不能提交');
+    el('site-target-host').value = '';
+    fresh();
+    await sc.connectSiteTarget();
+    eq('站点向导 放行过的那台再点连接：照常读配置，表单能用', reqs.length + '|' + view(), '4|表单照常|没有说明|能提交');
+
+    // 关掉向导再打开：按已有站点处理（面板手上的状态还是旧的，以刚取到的为准）
+    fresh();
+    await sc.openSiteModal();
+    eq('站点向导 关掉再打开：按已有站点处理', reqs.join(' ') + '|' + view(), 'GET 本机 /v1/status|表单不显示|这台服务器已经有站点了|不能提交');
+    fresh();
+    await sc.createAndStartSite();
+    eq('站点向导 关掉再打开 硬提交：写请求 0 次', writes(), 0);
   });
+
+  eq('站点向导 网页片段里不再有 reset_work 和那个勾选框', fs.readdirSync(build).filter(n => /reset[-_]work/.test(read(n))).join(','), '');
 }
 
 (async () => {
