@@ -651,6 +651,29 @@ mod tests {
         assert!(dirs_under(&[], Path::new("/proj/AvevaMarineSample")).is_empty());
     }
 
+    /// 重挂轮健康闸的第三个条件：闭包里有、监控清单里没有的目录要认出来，同一个目录换个
+    /// 写法不算缺；清单已经覆盖闭包时一个都不报，否则全健康的一拍也会去重扫搜索根。
+    #[test]
+    fn dirs_not_in_watch_list_names_only_what_the_watch_list_lacks() {
+        let root = std::env::temp_dir().join(format!("aios-unlisted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let acw = root.join("acw000");
+        let acx = root.join("acx000");
+        std::fs::create_dir_all(&acw).unwrap();
+        std::fs::create_dir_all(&acx).unwrap();
+        let plan = vec![acw.clone(), acx.clone()];
+
+        // 启动时主项目没定位到，清单是空的：闭包后来解析出的目录全要补。
+        assert_eq!(dirs_not_in_watch_list(&plan, &[]), plan);
+        assert_eq!(
+            dirs_not_in_watch_list(&plan, &[root.join(".").join("acw000")]),
+            vec![acx.clone()]
+        );
+        assert!(dirs_not_in_watch_list(&plan, &[acx.clone(), acw.clone()]).is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// `AIOS_WATCH_HOT_DIRS` 的命中口径：前缀自身与其下目录都算；分量边界不许
     /// 把 `Aveva` 误配给 `AvevaMarineSample`；空前缀表 = 不收窄。
     #[test]
@@ -3604,6 +3627,33 @@ mod tests {
         );
     }
 
+    /// 闭包缓存不只重挂轮在刷：启动时主项目没定位到、后来被别的路径解析好时，缓存已经
+    /// 没有缺口，监控清单却还是启动那份（2026-11-19 现场：同名项目两份，删掉一份后要重启
+    /// 后端才能入队）。健康闸早退之前必须拿缓存里的目录对一遍清单，有缺的才放去重解析。
+    #[test]
+    fn a_healthy_plan_still_lets_unlisted_dirs_through_the_gate() {
+        let source = include_str!("increment_manager.rs");
+        let body = source
+            .split_once(concat!("async fn ", "remount_watch_dirs("))
+            .expect("remount_watch_dirs 还在")
+            .1;
+        let gate = body.find("has_watch_gaps").expect("健康闸还在");
+        let compare = body
+            .find(concat!("dirs_not_in_", "watch_list("))
+            .expect("早退前要拿闭包的目录对一遍监控清单");
+        let replan = body
+            .find("plan_watch_dirs(&db_option)")
+            .expect("重解析还在");
+        assert!(
+            gate < compare && compare < replan,
+            "对清单要在健康闸里、重解析之前"
+        );
+        assert!(
+            body[compare..replan].contains("return"),
+            "清单已经覆盖闭包时照旧早退，不重扫搜索根"
+        );
+    }
+
     /// 闸的核心语义：一串 burst 合成一轮，但**闸内到达的变化一次都不能被吞掉**。
     ///
     /// 限频最容易写成「刚扫完 N 秒内直接 continue」，那就把「上一轮重扫之后才发生
@@ -5528,6 +5578,22 @@ fn dirs_under(watch_dirs: &[PathBuf], project_dir: &std::path::Path) -> Vec<Path
     watch_dirs
         .iter()
         .filter(|dir| path_starts_with(dir, project_dir))
+        .cloned()
+        .collect()
+}
+
+/// 闭包里已经解析出来、监控清单里却还没有的库目录。
+///
+/// 比较走 `path_identity`，与 `record_discovered_watch_dirs` 判「没见过」同一口径：
+/// 这里说缺、那边却登记不进去的话，重挂轮的健康闸就会每拍都放行、每拍都重扫搜索根。
+/// `path_identity` 会 `canonicalize`，调用方要放在阻塞线程里。
+fn dirs_not_in_watch_list(plan_dirs: &[PathBuf], watch_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    use crate::data_interface::project_paths::path_identity;
+
+    let listed: HashSet<String> = watch_dirs.iter().map(|dir| path_identity(dir)).collect();
+    plan_dirs
+        .iter()
+        .filter(|dir| !listed.contains(&path_identity(dir)))
         .cloned()
         .collect()
 }
@@ -9328,8 +9394,8 @@ impl AiosDBManager {
 
     /// 重挂轮：复查已挂目录的健康；有缺口时重新解析配置、补挂缺席的目录，挂上了就补一次重扫。
     ///
-    /// 重新解析不是每拍都做的了：健康闸（`has_watch_gaps` ∪ 缺席目录）拦掉全健康轮——
-    /// 搜索根扫描是远程 IO，稳态下每拍重扫不会发现任何新东西（ADR-085 D3 追记）。
+    /// 重新解析不是每拍都做的了：健康闸（`has_watch_gaps` ∪ 缺席目录 ∪ 闭包里有、监控清单里没有的目录）
+    /// 拦掉全健康轮——搜索根扫描是远程 IO，稳态下每拍重扫不会发现任何新东西（ADR-085 D3 追记）。
     /// 有缺口时重解析照旧是必须的：共享盘在启动那一刻不可达时，`plan_watch_dirs` 连它的
     /// `*000` 子目录都列不出来，那些目录压根没进过启动列表，只重试老列表永远等不到它们。
     /// 新解析出来的目录同时登记进 `project_paths::record_discovered_watch_dirs`，摄入侧才看得见它们。
@@ -9367,11 +9433,32 @@ impl AiosDBManager {
         // 声明读不到）或仍有目录该挂没挂上，才值得重扫搜索根。没缓存过闭包按
         // 「有缺口」处理——去现算一份正是这里的职责。全健康时整轮就到此为止：
         // 零搜索根 IO，一行日志也不打。
-        let plan_has_gaps = crate::data_interface::mdb_closure::cached_plan_for(&self.db_option)
+        //
+        // 闭包没缺口还不算全健康：缓存不只这里在刷，成员绑定重做等路径也会现算一份。
+        // 启动时主项目没定位到（同名项目两份、盘晚上线）、后来被别的路径解析好时，缓存
+        // 已经没有缺口，监控清单却还是启动那份——这里不补，那些库目录直到重启都既不被
+        // 轮询也不被摄入。所以早退前再拿缓存里的目录对一遍清单，只比对、不碰搜索根。
+        let cached_plan = crate::data_interface::mdb_closure::cached_plan_for(&self.db_option);
+        let plan_has_gaps = cached_plan
+            .as_ref()
             .map(|plan| plan.has_watch_gaps())
             .unwrap_or(true);
         if !plan_has_gaps && missing.is_empty() {
-            return;
+            let watch_dirs = self.watch_dirs();
+            let unlisted = tokio::task::spawn_blocking(move || {
+                cached_plan
+                    .map(|plan| dirs_not_in_watch_list(&plan.watch_dir_plan().dirs(), &watch_dirs))
+                    .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            if unlisted.is_empty() {
+                return;
+            }
+            println!(
+                "重挂轮：闭包里有 {} 个库目录不在监控清单里，重新解析并补登记: {unlisted:?}",
+                unlisted.len()
+            );
         }
 
         // 解析要走阻塞线程：对着一台掉线的共享机 `read_dir` / `canonicalize` 会卡住整个 runtime。
