@@ -178,23 +178,50 @@
 
 ## P3：暂停时的放行、健康信息、重启语义
 
-- [ ] T301 `batch_queue.rs`：新函数 `freeze_next_with_pause_exemptions(queue, paused, in_flight_empty, is_exclusive, is_eligible,
+- [x] T301 `batch_queue.rs`：新函数 `freeze_next_with_pause_exemptions(queue, paused, in_flight_empty, is_exclusive, is_eligible,
       is_pause_exempt)`；`freeze_next_concurrent` 变成传 `|_| false` 的包装，现有调用与测试不动。暂停且谓词为假的行像挂起行一样跳过；
       没暂停时谓词不参与。测试（纯函数）：暂停时无标记的行一条不出队；带标记的出队；前置阶段的行出队、同阶段无标记的不出队；没暂停时谓词不参与。
-- [ ] T302 `batch_scheduler.rs`：`RowMeta` 加 `node_origin: Option<NodeOrigin>`（并入时保留；详情每次重写时一并写出
+      **结果**：照写，现有暂停测试与 `pausing_blocks_freeze_but_not_enqueue` 未改、照过。新测试 3 条：
+      `a_paused_queue_releases_only_the_exempt_rows`、`under_pause_the_earlier_phase_goes_and_the_same_phase_waits`、
+      `without_a_pause_the_exemption_is_never_asked`（没暂停时谓词一问就 panic）。
+- [x] T302 `batch_scheduler.rs`：`RowMeta` 加 `node_origin: Option<NodeOrigin>`（并入时保留；详情每次重写时一并写出
       `"origin": {"kind": "node_generate", "refno": …, "requested_at": …}`）；`next_dispatch` 传入的谓词 = 这一行带标记，或它的阶段
       早于队列里某条排着的带标记行的阶段；三个小方法：给某库排着的行打标记、把运行行的标记带给补排的余量行、读行注记。打标记之后唤醒一次
       工作循环（空闲时 30 秒才自己醒一次，`IDLE_WAKE`；不唤醒保证不了 SC-012 的 10 秒）。测试：打标记、收编、详情写出来源、并入保留标记。
-- [ ] T303 `batch_worker.rs`：空闲轮第一步（阶段重扫）抽成共用函数，主循环在「暂停且有带标记的行在等」时也调它；`requeue_window_remainder`
+      **结果**：`NodeOrigin` 记节点号、请求时刻与这次带出 / 并入的前置库任务号；详情由共用的组装函数写出，入队并入与打标记
+      都带 `origin`。方法 `tag_node_origin`（已有标记不覆盖，打完唤醒）、`inherit_node_origin`、`node_origin_of`，另加
+      `node_rows_wait_under_pause` 给工作循环用。队列快照的行不加字段（理由见 plan.md「P3 实施时定下的几处」）。测试 3 条：
+      `a_node_tag_lands_on_the_queued_row_and_survives_a_merge`、`under_pause_only_tagged_rows_and_their_earlier_phases_dispatch`、
+      `the_window_remainder_inherits_the_running_rows_tag`。
+- [x] T303 `batch_worker.rs`：空闲轮第一步（阶段重扫）抽成共用函数，主循环在「暂停且有带标记的行在等」时也调它；`requeue_window_remainder`
       补排后调「继承标记」。钉 `idle_round` 的两条按 T002 的结论处理（plan.md「有意改动的现有断言」第 2 条）。测试：余量继承标记。
-- [ ] T304 入队路径收编：排着、无标记、队列暂停或行挂起的行 → 并入并打标记（不新增行）；入队成功后在激活门内（没有 `.await`）
+      **结果**：共用函数 `rescan_for_phase_or_scope` 放在 `idle_round` 之前；主循环加一个「暂停且有带标记的行排着」的分支（panic 隔离）；
+      余量补排之后继承标记。钉 `idle_round` 的两条没改、照过；新钉 `node_rows_keep_moving_under_pause`。余量继承的测试在调度器层
+      （上一条第 3 个）。
+- [x] T304 入队路径收编：排着、无标记、队列暂停或行挂起的行 → 并入并打标记（不新增行）；入队成功后在激活门内（没有 `.await`）
       给目标行打标记，记下来源（节点号、请求时刻）与这次带出的系统库任务号。
-- [ ] T305 `/health` 新增 `node_generate_ingest` 块：开关、是否适用、此刻被放行在跑 / 在等的库（带 `blocked_by_phase` 与挡它的库）、
+      **结果**：预检第 3 步对带标记的排着行在暂停时也报 `already_queued`（`released_under_pause = true`）；无标记且暂停或挂起的行
+      走入队路径（共用的 `enqueue` 并入，不新增行），入队循环之后、收养之前在激活门里打标记。入队入口多一个 `origin` 参数，
+      HTTP 层给节点号与请求时刻，前置库任务号由账本按回执算。回执的 `released_under_pause` 按入队之后的队列事实写。
+      测试：`a_tagged_row_is_released_under_pause`、`the_tag_names_the_node_and_the_prerequisites_it_brought`。
+- [x] T305 `/health` 新增 `node_generate_ingest` 块：开关、是否适用、此刻被放行在跑 / 在等的库（带 `blocked_by_phase` 与挡它的库）、
       最近 8 次判定（库、节点、时刻、结论、任务号与任务当前状态）；队列暂停而有放行的批次在跑时写明（US2 场景 5）。系统库那一步失败时
       设计库行不开始是现有行为（阶段协调器的阻断），这一块与队列快照的 `blocked_by_phase` / `blockers` 照实写出是谁挡的。
-- [ ] T306 隔离环境，增量同步**关着**：SC-001、SC-003、SC-004（含入库进行中重启）、SC-006、SC-011、SC-012；情形 (b)（SC-005，用带后续保存的
+      **结果**：`/health` 两套应答（库连得上 / 断开）各一处，不进 `degraded` / `blocking_conditions`；键见 plan.md。最近 8 次判定
+      存在进程内（预检与新接口各记，功能关 / 不适用不记）。测试 `the_health_block_keeps_the_last_eight_judgements`。P1 的源码钉
+      `only_the_precheck_calls_the_judgement` 有意放宽：`handlers.rs` 只许在两套 `/health` 里各读一次本功能块（原来是一处都不许提）。
+- [x] T306 隔离环境，增量同步**关着**：SC-001、SC-003、SC-004（含入库进行中重启）、SC-006、SC-011、SC-012；情形 (b)（SC-005，用带后续保存的
       样例文件或增量回放数据）；D1 那种状态走一遍。各条结果进证据。
-- [ ] T307 P3 阶段门：`test --lib batch_queue`、`batch_scheduler`、`batch_worker`（相关过滤）；隔离环境结果进证据。导补丁 `p3.patch`。
+      **结果**：三轮七遍（`t306a` – `t306g`，证据 §9.1）。SC-001、SC-004、SC-005、SC-006、SC-011、SC-012 成立；SC-003 正常路径成立，
+      重启路径不成立（重启后的整库重建期间节点模型记录读空 10 – 104 秒，§9.2 第 1 条，待定）。情形 (b) 用影子工程根 + 会话夹具
+      把 7997 从 447 推到 448：新接口收编巡检排的增量并放行，12.6 秒做完，抽样 300 个没变的元素逐字不变。D1 实测：重启后排的是
+      整库重建而不是那条增量（plan.md D1 已补），预检措辞与任务详情的 `intent` 因此不准（§9.2 第 3 条）。预检冷启动 2.0 – 4.2 秒，
+      开关关时同样 2.0 秒（§9.2 第 4 条）。
+- [x] T307 P3 阶段门：`test --lib batch_queue`、`batch_scheduler`、`batch_worker`（相关过滤）；隔离环境结果进证据。导补丁 `p3.patch`。
+      **结果**：三组都在全量里跑过且全过（`batch_queue` 33、`batch_scheduler` 25、`batch_worker` 80，另 `node_generate_ingest` 21，
+      日志 `p3g-*`）。全量 3491 过 / 0 败 / 171 忽略；比 P2 门多 16 条，其中 10 条是 P3 新加的，另 6 条是工作树里别人的改动带的
+      （`increment_manager` 2、`rule_check::room` 4）。两份 Cargo.lock 不变。隔离环境结果进证据 §9。补丁
+      `output\spec041\patches\p3.patch`（对着 P2 提交之后重拍的留底导）。
 
 ## P4：入库进度的数字（后端）
 

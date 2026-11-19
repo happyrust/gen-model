@@ -319,6 +319,21 @@ impl EnqueueSource<'_> {
             }
         }
     }
+
+    /// 节点来源：这次带出的库都排上之后（活动闸内、没有 `.await`），给目标库排着的行打标记——队列暂停时它与
+    /// 它的前置库照样出队。人工执行不打。
+    fn tag_target(
+        &self,
+        scheduler: &crate::data_interface::batch_scheduler::BatchScheduler,
+        registry: &crate::data_interface::task_registry::TaskRegistry,
+        receipt: &ManualEnqueueReceipt,
+    ) {
+        if let Self::Node(ledger) = self
+            && let Some(origin) = ledger.origin_for(receipt)
+        {
+            scheduler.tag_node_origin(registry, ledger.target(), origin);
+        }
+    }
 }
 
 /// 冻结点「要不要清库」的三格裁决（ADR-021 §3 + 2026-09-10 重新计算契约 C2）。
@@ -5357,8 +5372,9 @@ impl AiosDBManager {
         project: &str,
         mdb: &str,
         dbnum: u32,
+        origin: crate::data_interface::batch_scheduler::NodeOrigin,
     ) -> NodeEnqueueOutcome {
-        let mut ledger = NodeEnqueueLedger::new(dbnum);
+        let mut ledger = NodeEnqueueLedger::new(dbnum).with_origin(origin);
         let receipt = self
             .enqueue_from_scan(
                 project,
@@ -5837,6 +5853,7 @@ impl AiosDBManager {
                     Enqueued::AlreadyCovered => receipt.already_covered.push(dbnum),
                 }
             }
+            source.tag_target(scheduler, registry, &receipt);
             // 启动 / 周期重扫排下、本次没勾到的行：盖成本轮 epoch，别让它们等下一次重扫。
             crate::data_interface::batch_scheduler::adopt_stale_rows_into(
                 "update-execute",

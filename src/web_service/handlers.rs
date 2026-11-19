@@ -1306,6 +1306,7 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
             "idle_round_panic": crate::data_interface::batch_worker::idle_round_panic_snapshot(),
             "batch_failures": crate::data_interface::batch_worker::batch_failure_snapshot(),
             "whole_library_retries": crate::data_interface::batch_worker::whole_library_retry_snapshot(),
+            "node_generate_ingest": crate::data_interface::node_generate_ingest::health_block(),
             "equip_derived": crate::fast_model::cal_model::equip_model::equip_derived_snapshot(),
             "model_root_backoff": crate::data_interface::model_root_ledger::backoff_snapshot(),
             "model_catch_up_enqueued_total": crate::data_interface::startup_reconcile::model_catch_up_enqueued_total(),
@@ -1517,6 +1518,9 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         // 整库模型重排（模型水位从没盖过的库，每次重试都重算全库）连着失败了几次、上限多少；到上限的库同时
         // 出现在上面那一格里（`cause = whole_library_retry_limit`）。`null` = 没有这种失败。
         "whole_library_retries": crate::data_interface::batch_worker::whole_library_retry_snapshot(),
+        // 节点生成带出入库（Spec 041）：开关、此刻带着节点标记在跑 / 在等的库、队列暂停而有放行的批次在跑时的说明、
+        // 最近几次判定。只读进程内状态。
+        "node_generate_ingest": crate::data_interface::node_generate_ingest::health_block(),
         // 任务内设备派生量重算的最近一次回执（GitHub #88；进程内，不读库）。`null` = 本进程还没在任务里
         // 重算过；`deferred_total` 非零 = 有设备 / 阀门因为到期留着旧派生量，要靠手动 `update_cal_equip` 回补。
         "equip_derived": crate::fast_model::cal_model::equip_model::equip_derived_snapshot(),
