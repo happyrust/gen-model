@@ -246,7 +246,7 @@ impl LeafSelector {
 pub const DEFAULT_TUBE_ROOT_CAP: usize = 500;
 
 /// 名下有隐式管身的单元类型：管道与风管的分支都是 BRAN；HANG / SUPPO / EQUI 没有直段，不为它们读根。
-const TUBE_UNIT_NOUNS: &[&str] = &["BRAN"];
+pub(crate) const TUBE_UNIT_NOUNS: &[&str] = &["BRAN"];
 
 /// 树路由的额外选项。
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -2454,7 +2454,8 @@ query 参数（`?project=&mdb=&namespace=` 身份门同 §4.10）：
 { "status": "ready | degraded | initializing | disabled | unsupported | failed",
   "reason": "本进程算不了房间（编译时没有 project_hd / project_hh 特性，常驻房间模型不建）：服务端算不出房间归属",
   "definition_version": "…",
-  "rooms": [{ "refno": "17496_8516", "room_num": "A101", "name": "/A101-RM", "dbnum": 17496, "panel_count": 6 }] }
+  "rooms": [{ "refno": "17496_8516", "room_num": "A101", "name": "/A101-RM", "dbnum": 17496, "panel_count": 6,
+              "panel_refnos": ["17496_8520", "…"] }] }
 ```
 
 - `status` 由「本进程算不算得了房间」（编译期 `project_hd`·`project_hh` 特性；`room_membership` 2026-10-23 起不再是开关，`AIOS_SPATIAL_COMPUTE` 已退役恒开）与常驻房间模型的生命周期折出：算不了 → `disabled`；`Loading` →
@@ -2462,8 +2463,49 @@ query 参数（`?project=&mdb=&namespace=` 身份门同 §4.10）：
   是 problems 首句——Degraded 的模型照常算房间，ADR-073 D10）。非 `ready` / `degraded` 时 `rooms` 为空、`definition_version` 为 `null`；
   `reason` 没有就不出现。客户端据此整块收起房间过滤并写原因。
 - `rooms` 只列**在册**房间（名字含 `room_key_word` 且房间号过项目命名校验的 FRMW / SBFR），按 `room_num`、refno 排；`name` 是房间元素
-  的 `NAME`（`DirectTreeService::name_of`，百级），`dbnum` 答不出为 `null`，`panel_count` 是它名下在册面板数。
+  的 `NAME`（`DirectTreeService::name_of`，百级），`dbnum` 答不出为 `null`，`panel_count` 是它名下在册面板数，`panel_refnos` 是这些
+  面板的 `a_b` 列表（前端房间视图用它构建房间体、截断直管；这一格代码里一直有，2026-11-19 补进本文的示例）。
 - 与 `nearby?rooms=` 的关系：那里的 422 `rooms_unavailable` 的 `detail.status` 就是这里的 `status`；那里的 400「不是在册房间」指的就是不在这份清单里。
+
+**`member_counts=1`——随清单给出每间房的归属构件数（2026-11-19；Spec 038，ADR-102；实现 `fast_model::spatial_room_counts` +
+`spatial_rooms::list_rooms_with_model`）**
+
+部署监控面板的「房间」页要逐间核对房间计算的结果。`member_counts=1`（`true/yes/on` 亦可；非法值 400，与 `tubes` 同一个解析）打开后，
+服务端按这份清单所依据的那一代房间模型的面板，从库里的归属关系（`room_relate`，面板 → 构件）现数每间房的构件数。要读库：
+样例工程（215 间、63,634 条关系）数一遍 4 – 5 秒，所以要了才数；不落库、不缓存（ADR-102 D1）。
+
+- **缺省关**：不带 `member_counts=` 的响应与不认识这个参数的旧版**逐字节相同**（下面两处新键都不出现），不读库，1 – 2 毫秒。
+  前端画下拉框不要带。
+- **响应**（只在带了开关、且有清单可给时出现）：`rooms[]` 每项多一格 `member_count`，顶层多一个 `member_counts`：
+
+  ```json
+  { "status": "ready",
+    "definition_version": "…",
+    "member_counts": { "status": "ready | unknown | failed", "reason": "…", "elapsed_ms": 4480,
+                       "excluded": { "tube_units": 1520, "negative": 0, "own_panels": 0, "missing": 0 },
+                       "owed_dbnums": [7997, 8000] },
+    "rooms": [{ "refno": "17496_8516", "room_num": "A101", "name": "/A101-RM", "dbnum": 17496, "panel_count": 6,
+                "panel_refnos": ["17496_8520", "…"], "member_count": 123 }] }
+  ```
+
+- **口径**（与 §4.13.6 房间树上那间房的 `count` 同一个）：一间房名下各面板的成员按 refno 去重后的个数，**不含管道分支（BRAN）本身，
+  直管段也不算**；负实体、这间房自己的面板不计。同一个成员挂在同一间房的两块面板上只算一次，挂在两间房上两间各算一次。
+  所以它**不等于** `room_relate` 的条数（样例：逐间去重后的成员合计 63,472，构件数合计 61,952，差的 1,520 全是 BRAN）。
+  没有面板的房间是确定的 0（§4.13.6 对这类房间回 404）。样例工程上树能打开的 205 间逐间相等。
+- **`excluded`**（只在 `member_counts.status = ready` 时出现）：没计入的四类各有多少（逐房去重后的合计）——`tube_units` 管道分支容器
+  （`spatial_tree_view::TUBE_UNIT_NOUNS`，与房间树同一个常量）、`negative` 负实体（`spatial_query::is_negative_noun`）、`own_panels`
+  这间房自己的面板、`missing` 关系还在而成员记录已读不出 noun 的。一个成员在一间房里只落进一类，所以
+  「`rooms[].member_count` 之和 + 四项之和」= 逐房去重后的成员总数，可以对账。
+- **数不出时不给 0**：`member_counts.status` 为 `unknown`（读透形态，归属关系不落库）或 `failed`（读库出错、超过 15 秒、或关系里有
+  解析不了的记录号——宁可整次不给也不少算）时，清单照给，每间房的 `member_count` 是 `null`，`reason` 是一句固定的话（库的报错
+  原文只进日志），`excluded` 不出现。`reason` 只在 `status` 不是 `ready` 时出现。清单里有、这次计数没覆盖到的房间同样是 `null`。
+- **`owed_dbnums`**：期望集内还欠着整库房间重算的库（升序去重），与 `/health` 点名欠账是同一份判法
+  （`room_recompute::owed_dbnums_in_scope`）；这些库的归属关系不是当前这一代，构件数可能不全。**恒出现**；评估不出来是 `null`，
+  不是 `[]`——调用方不要把 `null` 当成没有欠账。
+- **用时与封顶**：先读欠账的库，剩下的时间数构件数，两步合计不超过 15 秒；`elapsed_ms` 是两步合计的实际用时。
+- **只读**：不拿房间串行权、不拿库任务的独占权、不动任何水位；生成模型期间可以读，数的是读取那一刻的关系。
+- **没有清单时**（`status` 不是 `ready` / `degraded`）不数，`member_counts` 这个键不出现。
+- **调用方怎么认旧后端**：旧版忽略不认识的参数，回的是没有 `member_counts` 键的 200——据此判定「这个后端不给构件数」，不要比版本号。
 
 #### 4.13.5 `GET /api/v1/spatial/nearby/tree` — 同参的一次查询折成房间层级树（2026-09-20）
 

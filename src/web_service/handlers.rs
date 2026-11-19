@@ -2412,22 +2412,45 @@ pub async fn spatial_nearby_branches(
 /// GET /api/v1/spatial/rooms — 在册房间清单 + 房间体制此刻的状态（spec §4.13.4；plant3d-web ADR 0067 / 计划 2026-09-20）。
 /// 给抽屉「按房间过滤」画可搜索下拉：`status` 不是 `ready` / `degraded` 时清单为空、`reason` 说为什么，客户端整块收起。
 /// 只过身份门、只读常驻房间模型，不看空间树状态、不碰 `GLOBAL_AABB_TREE`；名字经 `DirectTreeService::name_of` 只对在册房间补（百级）。
+///
+/// `member_counts=1`（缺省关，Spec 038）：再按库里的归属关系数出每间房的构件数（`rooms[].member_count`），并给出
+/// `member_counts`（数没数成、用时、没计入的几类、还欠着重算的库）。要读库、慢几秒（样例工程 4 – 6 秒，封顶 15 秒），所以要了才数；关着时响应逐字节不变。
+/// 没有清单可给（`status` 不是 `ready` / `degraded`）时不数，`member_counts` 这个键也不出现。
 pub async fn spatial_rooms(
     State(state): State<AppState>,
-    Query(request): Query<ProjectReq>,
+    Query(request): Query<SpatialRoomsReq>,
 ) -> Result<Json<crate::fast_model::spatial_rooms::RoomsResponse>, SpatialApiError> {
-    resolve_identity(&state, &request)?;
+    resolve_identity(&state, &request.identity)?;
+    let member_counts =
+        spatial_query::parse_flag("member_counts", request.member_counts.as_deref(), false)
+            .map_err(ApiError::bad_request)?;
     let service = state
         .direct_tree
         .get()
         .await
         .map_err(ApiError::from_domain)?;
-    let response = tokio::task::spawn_blocking(move || {
-        crate::fast_model::spatial_rooms::list_rooms(service.as_ref())
+    let (mut response, model) = tokio::task::spawn_blocking(move || {
+        crate::fast_model::spatial_rooms::list_rooms_with_model(service.as_ref())
     })
     .await
     .map_err(|join| ApiError::from_domain(anyhow::anyhow!("rooms task aborted: {join}")))?;
+    if member_counts && let Some(model) = model {
+        crate::fast_model::spatial_room_counts::attach_member_counts(
+            &mut response,
+            &model.map.rooms,
+        )
+        .await;
+    }
     Ok(Json(response))
+}
+
+/// `GET /api/v1/spatial/rooms` 的 query 串：身份三格 + `member_counts=`（取值与非法值的处理同 `tubes`）。
+#[derive(Debug, Default, Deserialize)]
+pub struct SpatialRoomsReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    #[serde(default)]
+    pub member_counts: Option<String>,
 }
 
 /// GET /api/v1/spatial/nearby/refnos — 同参、不分页的完整命中 refno 集（spec §4.13）。

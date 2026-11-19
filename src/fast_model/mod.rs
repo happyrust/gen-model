@@ -112,6 +112,8 @@ pub mod spatial_tube_index;
 pub mod spatial_discipline;
 
 pub mod spatial_rooms;
+/// `spatial/rooms?member_counts=1`：每间在册房间的归属构件数（Spec 038）。
+pub mod spatial_room_counts;
 /// 房间层级树 `tubes=1` 的直段来源（方案 B）：按 BRAN 单元从投影 / `tubi_relate` 取隐式管身记录。
 pub mod spatial_tree_tubes;
 /// 房间层级树（plant3d-web ADR 0068）：`nearby/tree` 与 `rooms/{refno}/tree` 的聚合。
