@@ -317,6 +317,8 @@ let token = consumeUrlHashToken() || localStorage.getItem(TOKEN_KEY) || '';
 let pendingBootImport = consumeUrlHashImport();
 let activeBase = normalizeServerBase(localStorage.getItem(ACTIVE_SERVER_KEY) || '');
 if (activeBase === location.origin) activeBase = '';
+// 当前站点的名字（Spec 042）。空 = 默认站点（装在安装目录里的那一个）：请求的路径不带站点，老版本的代理也认。
+let curSite = '';
 let switchEpoch = 0;
 let probingSites = false;
 let editingServerBase = '';
