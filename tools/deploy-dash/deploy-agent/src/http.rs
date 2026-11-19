@@ -36,8 +36,13 @@ pub fn body_limit_for(path: &str) -> usize {
 #[derive(Clone, Debug)]
 pub struct Request {
     pub method: String,
-    /// 不带查询串的路径（原样，不解码）。
+    /// 不带查询串的路径（不解码）。带站点的写法 `/v1/sites/<名字>/<其余>` 在这里已经换成 `/v1/<其余>`
+    /// （[`split_site_path`]）：请求体上限、要不要令牌、路由，看的都是这个，带不带站点结果一样。
     pub path: String,
+    /// 请求行里原样的路径（不带查询串，不解码）。验签和审计用它：签的、记的是实际发来的写法。
+    pub raw_path: String,
+    /// 带站点的写法里 `<名字>` 那一段，原样没解码（用 [`decode_path_segment`] 解）；不带站点是 `None`。
+    pub site: Option<String>,
     /// 查询串，已经按 `%XX` 和 `+` 解码。
     pub query: Vec<(String, String)>,
     pub headers: Vec<(String, String)>,
@@ -168,8 +173,12 @@ pub async fn read_head(
                 let target = parsed.path.unwrap_or("/").to_string();
                 let headers: Vec<(String, String)> =
                     parsed.headers.iter().map(|h| (h.name.to_string(), String::from_utf8_lossy(h.value).trim().to_string())).collect();
-                let (path, query) = split_target(&target);
-                break (len, Request { method, path, query, headers, body: Vec::new(), peer, local });
+                let (raw_path, query) = split_target(&target);
+                let (site, path) = match split_site_path(&raw_path) {
+                    Some((site, path)) => (Some(site), path),
+                    None => (None, raw_path.clone()),
+                };
+                break (len, Request { method, path, raw_path, site, query, headers, body: Vec::new(), peer, local });
             }
             Ok(httparse::Status::Partial) => {
                 if buf.len() > MAX_HEAD {
@@ -317,6 +326,46 @@ pub fn split_target(target: &str) -> (String, Vec<(String, String)>) {
     (path.to_string(), query)
 }
 
+/// 带站点的写法 `/v1/sites/<名字>/<其余>` → (`<名字>` 那一段, `/v1/<其余>`)；不是这种写法是 `None`。
+///
+/// - 按路由的切法分段（空段不算）。`<其余>` 不能是空的：`/v1/sites`、`/v1/sites/<一段>` 是代理自己的接口。
+/// - 只切一次：`<其余>` 里再出现 `sites/…` 不再认。
+/// - 名字那一段原样给出、不解码：先切分再解码（[`decode_path_segment`]），编码过的斜杠才不会被当成分隔。
+/// - 结尾有没有斜杠照原样留着，路由自己会去掉。
+pub fn split_site_path(path: &str) -> Option<(String, String)> {
+    let mut parts = path.split('/').filter(|s| !s.is_empty());
+    if parts.next() != Some("v1") || parts.next() != Some("sites") {
+        return None;
+    }
+    let site = parts.next()?;
+    let rest: Vec<&str> = parts.collect();
+    if rest.is_empty() {
+        return None;
+    }
+    let tail = if path.ends_with('/') { "/" } else { "" };
+    Some((site.to_string(), format!("/v1/{}{tail}", rest.join("/"))))
+}
+
+/// 解路径里的一段（`%XX`）。和查询串不同：`+` 就是加号，不是空格；
+/// `%` 后面不是两位十六进制、或者解出来不是 UTF-8，都算写错了（`None`），不去猜。
+pub fn decode_path_segment(seg: &str) -> Option<String> {
+    let bytes = seg.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = |c: u8| (c as char).to_digit(16);
+            let (h, l) = (hex(*bytes.get(i + 1)?)?, hex(*bytes.get(i + 2)?)?);
+            out.push((h * 16 + l) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// 解 `%XX` 和 `+`（查询串里 `+` 是空格）。坏的 `%` 原样留着；解出来不是 UTF-8 的字节换成 U+FFFD。
 pub fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
@@ -412,6 +461,37 @@ mod tests {
     }
 
     #[test]
+    fn site_paths_split_once_and_only_with_something_after_the_name() {
+        let split = |p: &str| split_site_path(p).map(|(site, rest)| format!("{site} | {rest}"));
+        assert_eq!(split("/v1/sites/A/status").as_deref(), Some("A | /v1/status"));
+        assert_eq!(split("/v1/sites/A/jobs/12/output").as_deref(), Some("A | /v1/jobs/12/output"));
+        // 名字那一段原样给出，不解码；编码过的斜杠不当分隔
+        assert_eq!(split("/v1/sites/%E7%A4%BA%E4%BE%8B%20A%2FB/status").as_deref(), Some("%E7%A4%BA%E4%BE%8B%20A%2FB | /v1/status"));
+        // 空段不算（和路由一样）；结尾的斜杠留着
+        assert_eq!(split("//v1//sites//A//fs//probe/").as_deref(), Some("A | /v1/fs/probe/"));
+        // 只切一次
+        assert_eq!(split("/v1/sites/A/sites/B/status").as_deref(), Some("A | /v1/sites/B/status"));
+        // 名字后面没东西：是代理自己的接口，不是带站点的写法
+        for p in ["/v1/sites", "/v1/sites/", "/v1/sites/A", "/v1/sites/A/", "/v1/sites/new-defaults", "/v1/status", "/", "", "/v2/sites/A/status", "/sites/A/status", "/v1/site/A/status"] {
+            assert_eq!(split_site_path(p), None, "{p}");
+        }
+    }
+
+    #[test]
+    fn path_segments_decode_strictly() {
+        assert_eq!(decode_path_segment("AvevaMarineSample").as_deref(), Some("AvevaMarineSample"));
+        assert_eq!(decode_path_segment("%E7%A4%BA%E4%BE%8B%20%E4%BA%8C%E6%9C%9F").as_deref(), Some("示例 二期"));
+        assert_eq!(decode_path_segment("A+B").as_deref(), Some("A+B"), "路径里的加号就是加号");
+        assert_eq!(decode_path_segment("A%2bB%2Fc").as_deref(), Some("A+B/c"), "十六进制不分大小写");
+        assert_eq!(decode_path_segment("").as_deref(), Some(""));
+        let name = "示例 A+B/二期:扩建";
+        assert_eq!(decode_path_segment(&percent_encode(name)).as_deref(), Some(name));
+        for bad in ["%", "%4", "A%", "%zz", "%4g", "100%", "%FF", "%E7%A4"] {
+            assert_eq!(decode_path_segment(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn html_response_borrows_static_without_copying() {
         let r = Response::html(200, "<h1>ok</h1>");
         assert!(matches!(r.body, Cow::Borrowed(_)));
@@ -431,5 +511,43 @@ mod tests {
         cli.write_all(b"POST /v1/jobs HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}").await.unwrap();
         let res = srv.await.unwrap();
         assert!(matches!(res, Err(ReadError::Status(400, _))));
+    }
+
+    /// 只发请求头，看读完头时认成了什么。
+    async fn head_of(request_line: &str, content_length: usize) -> Result<(Request, PendingBody), ReadError> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut s, peer) = listener.accept().await.unwrap();
+            let local = s.local_addr().unwrap();
+            read_head(&mut s, peer, local, Duration::from_secs(2)).await
+        });
+        let mut cli = TcpStream::connect(addr).await.unwrap();
+        cli.write_all(format!("{request_line} HTTP/1.1\r\nHost: x\r\nContent-Length: {content_length}\r\n\r\n").as_bytes()).await.unwrap();
+        srv.await.unwrap()
+    }
+
+    /// 带站点的写法在读完请求头时就切开：请求体上限按去掉站点之后的路径算；原样的路径和站点那一段另外记着。
+    #[tokio::test]
+    async fn site_paths_are_split_when_the_head_is_read() {
+        let two_mib = 2 * 1024 * 1024;
+        let Ok((req, pending)) = head_of("PUT /v1/sites/%E7%A4%BA%E4%BE%8B/services/upload?service=backend", two_mib).await else {
+            panic!("带站点的上传要认得出，上限和不带站点一样是 4 MiB");
+        };
+        assert_eq!((req.path.as_str(), req.raw_path.as_str()), ("/v1/services/upload", "/v1/sites/%E7%A4%BA%E4%BE%8B/services/upload"));
+        assert_eq!(req.site.as_deref(), Some("%E7%A4%BA%E4%BE%8B"));
+        assert_eq!((pending.len, pending.limit), (two_mib, MAX_SERVICE_UPLOAD_BODY));
+        assert_eq!(req.query("service"), Some("backend"), "查询串不动");
+
+        // 不带站点：两个路径一样，没有站点
+        let Ok((req, pending)) = head_of("PUT /v1/services/upload", two_mib).await else {
+            panic!("不带站点的上传照旧");
+        };
+        assert_eq!((req.path.as_str(), req.raw_path.as_str(), req.site.as_deref()), ("/v1/services/upload", "/v1/services/upload", None));
+        assert_eq!(pending.limit, MAX_SERVICE_UPLOAD_BODY);
+
+        // 带站点不会放宽别的路由：1 MiB 的上限照旧
+        assert!(matches!(head_of("POST /v1/sites/A/jobs", two_mib).await, Err(ReadError::Status(413, _))));
+        assert!(matches!(head_of("POST /v1/jobs", two_mib).await, Err(ReadError::Status(413, _))));
     }
 }

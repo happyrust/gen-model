@@ -35,7 +35,7 @@ use crate::upgrade_apply;
 use crate::upgrade_http::{self as upgrade, UpgradeHub, UpgradeRoute};
 use crate::upgrade_key::{self, SignHeaders};
 use crate::upgrade_store as store;
-use crate::{AGENT_VERSION, e3d_list, fsx, room_list, stackcfg, svc_upgrade, sys, timefmt};
+use crate::{AGENT_VERSION, e3d_list, fsx, room_list, sites, stackcfg, svc_upgrade, sys, timefmt};
 
 const MAX_CONNECTIONS: usize = 128;
 const NOTICE_RING: usize = 200;
@@ -899,7 +899,8 @@ fn is_public_head(req: &Request) -> bool {
     if req.method == "OPTIONS" {
         return true;
     }
-    if req.method != "GET" {
+    // 带站点的写法没有不要令牌的：一律先过鉴权，再认站点名字（不然不带令牌就能试出站点叫什么）
+    if req.method != "GET" || req.site.is_some() {
         return false;
     }
     let clean = req.path.trim_end_matches('/');
@@ -990,7 +991,7 @@ fn parse_body<T: serde::de::DeserializeOwned>(req: &Request) -> Result<T, Respon
 fn allowed(segs: &[&str]) -> Option<&'static str> {
     Some(match segs {
         [] | ["index.html"] | ["dashboard"] => "GET",
-        ["v1", "ping"] | ["v1", "info"] | ["v1", "status"] | ["v1", "logs"] | ["v1", "logs", _] | ["v1", "notices"] | ["v1", "dbnums"] | ["v1", "rooms"] | ["v1", "config"] | ["v1", "fs", "probe"] | ["v1", "services", "versions"] => "GET",
+        ["v1", "ping"] | ["v1", "info"] | ["v1", "sites"] | ["v1", "status"] | ["v1", "logs"] | ["v1", "logs", _] | ["v1", "notices"] | ["v1", "dbnums"] | ["v1", "rooms"] | ["v1", "config"] | ["v1", "fs", "probe"] | ["v1", "services", "versions"] => "GET",
         ["v1", "jobs"] => "GET, POST",
         ["v1", "jobs", _] | ["v1", "jobs", _, "output"] => "GET",
         ["v1", "jobs", _, "cancel"]
@@ -1021,6 +1022,17 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
     if m == "OPTIONS" {
         return Response::empty(204);
     }
+    // 带站点的写法（`req.path` 已经去掉了站点那一段）：先认出是哪个站点，往下和不带站点走同一张路由表。
+    let site = match req.site.as_deref() {
+        None => sh.default_site.clone(),
+        // `/v1/ping`、`/v1/sites…` 答的是代理自己，没有带站点的写法
+        Some(_) if matches!(segs.as_slice(), ["v1", "ping"] | ["v1", "sites", ..]) => return err(404, code::NOT_FOUND, "没有这个端点"),
+        Some(seg) => match site_by_segment(sh, seg).await {
+            Ok(site) => site,
+            Err(resp) => return resp,
+        },
+    };
+    let site = &site;
     if m == "GET" && (segs.is_empty() || segs.as_slice() == ["index.html"] || segs.as_slice() == ["dashboard"]) {
         return Response::html(200, include_str!("dashboard.html"));
     }
@@ -1032,10 +1044,10 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
             return r;
         }
     }
-    let site = &sh.default_site;
     let mock = site.mock;
     match (m, segs.as_slice()) {
         ("GET", ["v1", "info"]) => h_info(sh),
+        ("GET", ["v1", "sites"]) => h_sites(sh).await,
         ("GET", ["v1", "status"]) => h_status(sh, site, &req).await,
         ("GET", ["v1", "logs"]) => h_logs(sh, site, &req, None).await,
         ("GET", ["v1", "logs", src]) => h_logs(sh, site, &req, Some(*src)).await,
@@ -1107,6 +1119,91 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
     }
 }
 
+/// 带站点的路径里 `<名字>` 那一段 → 站点。名字不分大小写、不管首尾空白（[`sites::same_name`]）。
+///
+/// 这一版只有默认站点一个：它配置过（有工程名）才有名字可认；还没配置时只能用不带站点的路径找它。
+async fn site_by_segment(sh: &Arc<Shared>, seg: &str) -> Result<Arc<Site>, Response> {
+    let Some(name) = http::decode_path_segment(seg) else {
+        return Err(err(400, code::BAD_REQUEST, "站点名字的写法不对：要按 UTF-8 做百分号编码"));
+    };
+    let site = sh.default_site.clone();
+    let current = site_name(&site).await;
+    if !current.is_empty() && sites::same_name(&name, &current) {
+        return Ok(site);
+    }
+    let shown: String = name.trim().chars().take(sites::MAX_NAME_CHARS).collect();
+    Err(err(404, proto::site_error_code::SITE_NOT_FOUND, format!("这台机器上没有叫「{shown}」的站点")))
+}
+
+/// 最近一次采到的状态里和站点清单有关的几样。
+struct SiteSeen {
+    /// 站点名字（= 工程名）：状态说还没配置是空串；状态里没带工程名是 `None`。
+    name: Option<String>,
+    /// 四个服务的端口，顺序同 `SvcName::ALL`；状态里没有的是 0。
+    ports: [u16; 4],
+    services: proto::SiteServiceCount,
+}
+
+/// 还没采到状态是 `None`。只拿一下快照的读锁，不读盘。
+fn site_seen(site: &Site) -> Option<SiteSeen> {
+    let snap = read(&site.snap);
+    let st = snap.stack.as_ref()?;
+    let name = if st.first_run { Some(String::new()) } else { st.project.as_ref().map(|p| p.name.trim().to_string()).filter(|n| !n.is_empty()) };
+    let ports = SvcName::ALL.map(|svc| st.service(svc).map_or(0, |s| s.port));
+    let count = |ok_only: bool| st.services.iter().filter(|s| s.enabled && (!ok_only || s.state == proto::SvcState::Ok)).count() as u32;
+    Some(SiteSeen { name, ports, services: proto::SiteServiceCount { enabled: count(false), ok: count(true) } })
+}
+
+/// 一个站点现在的名字（= 它的工程名）；还没配置是空串。
+///
+/// 以最近一次采到的状态为准（模拟模式下工程名只在状态里）；状态还没采到、或者里面没带工程名，再读它自己的 `stack.toml`。
+async fn site_name(site: &Arc<Site>) -> String {
+    if let Some(name) = site_seen(site).and_then(|seen| seen.name) {
+        return name;
+    }
+    let root = site.root.clone();
+    tokio::task::spawn_blocking(move || sites::read_claim(&root, true).name).await.unwrap_or_default()
+}
+
+/// 站点清单里的一条。名字、端口、服务数以最近一次采到的状态为准，状态里没有的读它自己的配置；
+/// 版本读它自己那份 `release.json`。要读盘：放在 `spawn_blocking` 里调，读盘时不拿快照的锁。
+fn site_summary(site: &Site, is_default: bool, dir: &str) -> proto::SiteSummary {
+    let seen = site_seen(site);
+    let mut name = seen.as_ref().and_then(|s| s.name.clone());
+    let mut ports = seen.as_ref().map_or([0; 4], |s| s.ports);
+    if name.is_none() || ports.contains(&0) {
+        // 状态里没有的（还没采到；没带工程名；哪个服务没带端口）读它自己的配置
+        let claim = sites::read_claim(&site.root, is_default);
+        for (port, from_config) in ports.iter_mut().zip(claim.ports) {
+            if *port == 0 {
+                *port = from_config;
+            }
+        }
+        if name.is_none() {
+            name = Some(claim.name);
+        }
+    }
+    let name = name.unwrap_or_default();
+    proto::SiteSummary {
+        state: if name.is_empty() { proto::SiteState::Unconfigured } else { proto::SiteState::Configured },
+        name,
+        is_default,
+        dir: dir.to_string(),
+        ports: Some(proto::SitePorts { database: ports[0], backend: ports[1], rs_server: ports[2], frontend: ports[3] }),
+        version: sites::installed_version(&site.root),
+        services: seen.map(|s| s.services),
+    }
+}
+
+/// `GET /v1/sites`：这台机器上的站点。这一版只有默认站点一条。只读，不动任何站点的状态序号。
+async fn h_sites(sh: &Arc<Shared>) -> Response {
+    let site = sh.default_site.clone();
+    match tokio::task::spawn_blocking(move || vec![site_summary(&site, true, "")]).await {
+        Ok(sites) => json(200, &proto::SiteList { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), sites }),
+        Err(e) => err(500, code::INTERNAL, format!("读站点清单异常：{e}")),
+    }
+}
+
 enum OwnedUpgradeRoute {
     Inventory { files: bool },
     Nonce,
@@ -1138,6 +1235,8 @@ async fn handle_upgrade(sh: &Arc<Shared>, req: &mut Request, r: OwnedUpgradeRout
     let req_meta = Request {
         method: req.method.clone(),
         path: req.path.clone(),
+        raw_path: req.raw_path.clone(),
+        site: req.site.clone(),
         query: Vec::new(),
         headers: req.headers.clone(),
         body: Vec::new(),
@@ -1197,11 +1296,11 @@ async fn unauthorized(sh: &Arc<Shared>, req: &Request) -> Response {
     let burst = sh.cfg.unauthorized_burst as usize;
     if count <= burst || count % 20 == 0 {
         let s = sh.clone();
-        let audit_args = serde_json::json!({ "method": req.method, "path": req.path, "count_1min": count });
+        let audit_args = serde_json::json!({ "method": req.method, "path": req.raw_path, "count_1min": count });
         let req_peer = req.peer;
         let client = audit::clean_client(req.header(proto::HEADER_CLIENT));
         let msg_log = if count == 1 || count % 20 == 0 {
-            Some(format!("{} 的请求令牌不对或没带（一分钟内第 {count} 次）：{} {}", req.peer.ip(), req.method, req.path))
+            Some(format!("{} 的请求令牌不对或没带（一分钟内第 {count} 次）：{} {}", req.peer.ip(), req.method, req.raw_path))
         } else {
             None
         };
@@ -1275,10 +1374,11 @@ async fn verify_service_push(sh: &Arc<Shared>, req: &Request) -> Option<Response
     let headers = SignHeaders::from_headers(|name| req.header(name).map(|s| s.to_string()));
     let body_hash = upgrade_key::body_sha256(&req.body);
     // 用途里带上方法、路径、查询串：签名不能挪到别的路由，也不能换 service / rel_path / offset 这些参数。
-    let sign_use = proto::svc_push_use(&req.method, &req.path, &req.query);
+    // 路径用请求行里原样的那一条（带站点的写法连站点那一段一起）：签给一个站点的请求不能挪到另一个站点。
+    let sign_use = proto::svc_push_use(&req.method, &req.raw_path, &req.query);
     let s = sh.clone();
     let method = req.method.clone();
-    let path = req.path.clone();
+    let path = req.raw_path.clone();
     let peer_ip = req.peer.ip().to_string();
     let client = audit::clean_client(req.header(proto::HEADER_CLIENT));
     let res = tokio::task::spawn_blocking(move || {
