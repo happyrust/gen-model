@@ -687,21 +687,25 @@ pub enum NameLock {
     Locked { keep: Vec<String> },
 }
 
-/// 看盘上的内容，判断一个站点的工程名锁没锁。只读。
-///
-/// - 登记的站点（`registered` 是它登记的名字）一律锁：它的名字在新建时就定了。认两个写法：它配置里现在的工程名，
-///   和登记的名字（平时这两个是一样的）。
-/// - 默认站点（`registered` 是 `None`）看它自己的 `stack.toml`：没有工程名（还没配置）不锁；工程名还是发布包里
-///   `stack.default.toml` 带的那个样例名也不锁——首次配置先写服务端口，那一步照缺省配置生成 `stack.toml`，
-///   样例工程名跟着进来，这时还没填过自己的工程名；其余情况锁。缺省配置读不到、或者里面没有样例名时，有工程名就锁。
+/// 看盘上的内容，判断一个站点的工程名锁没锁：它现在的工程名读它自己的 `stack.toml`，规矩见 [`name_lock_for`]。只读。
 pub fn name_lock(site_root: &Path, registered: Option<&str>) -> NameLock {
-    let stack_toml = site_paths::stack_toml(site_root);
-    let name_in = |path: &Path| read_table(path).map(|t| text_of(t.get("project").and_then(|p| p.get("name")))).unwrap_or_default();
-    let current = name_in(&stack_toml);
+    name_lock_for(&project_name_in(&site_paths::stack_toml(site_root)), site_root, registered)
+}
+
+/// 判断一个站点的工程名锁没锁。`current` 是它现在的工程名（没有是空串），由调用方给：真实的站点读它自己的
+/// `stack.toml`（[`name_lock`]）；模拟的站点不读也不写那个文件，工程名只在它的状态里。只读。
+///
+/// - 登记的站点（`registered` 是它登记的名字）一律锁：它的名字在新建时就定了。认两个写法：它现在的工程名，
+///   和登记的名字（平时这两个是一样的）。
+/// - 默认站点（`registered` 是 `None`）：没有工程名（还没配置）不锁；工程名还是发布包里 `stack.default.toml`
+///   带的那个样例名也不锁——首次配置先写服务端口，那一步照缺省配置生成 `stack.toml`，样例工程名跟着进来，
+///   这时还没填过自己的工程名；其余情况锁。缺省配置读不到、或者里面没有样例名时，有工程名就锁。
+pub fn name_lock_for(current: &str, site_root: &Path, registered: Option<&str>) -> NameLock {
+    let current = current.trim();
     match registered {
         Some(registered) => {
             let mut keep: Vec<String> = Vec::new();
-            for name in [current.as_str(), registered.trim()] {
+            for name in [current, registered.trim()] {
                 if !name.is_empty() && !keep.iter().any(|k| k == name) {
                     keep.push(name.to_string());
                 }
@@ -710,10 +714,15 @@ pub fn name_lock(site_root: &Path, registered: Option<&str>) -> NameLock {
         }
         None if current.is_empty() => NameLock::Open,
         None => {
-            let sample = name_in(&stack_toml.with_file_name("stack.default.toml"));
-            if !sample.is_empty() && sample == current { NameLock::Open } else { NameLock::Locked { keep: vec![current] } }
+            let sample = project_name_in(&site_paths::stack_toml(site_root).with_file_name("stack.default.toml"));
+            if !sample.is_empty() && sample == current { NameLock::Open } else { NameLock::Locked { keep: vec![current.to_string()] } }
         }
     }
+}
+
+/// 一份配置里的 `[project] name`（去掉首尾空白）；文件读不到、读不懂、没有这一项，都是空串。
+fn project_name_in(path: &Path) -> String {
+    read_table(path).map(|t| text_of(t.get("project").and_then(|p| p.get("name")))).unwrap_or_default()
 }
 
 /// 照锁查一个要写进去的工程名。
@@ -2262,6 +2271,15 @@ loopback_only = false
         assert_eq!(name_lock(&b, Some(" 项目B ")), locked(&["项目B"]));
         std::fs::write(b.join("stack.toml"), project("手改的")).unwrap();
         assert_eq!(name_lock(&b, Some("项目B")), locked(&["手改的", "项目B"]));
+
+        // 现在的工程名由调用方给的（模拟的站点，工程名只在状态里）：盘上那份配置里写着什么都不看，别的规矩一样。
+        // 这时默认站点盘上写的是「AMS」，包里的样例名也是「AMS」；乙站盘上写的是「手改的」
+        assert_eq!((name_lock_for("", &root, None), name_lock_for("  ", &root, None)), (NameLock::Open, NameLock::Open), "还没配置");
+        assert_eq!(name_lock_for(" AMS ", &root, None), NameLock::Open, "还是样例名");
+        assert_eq!(name_lock_for("状态里的", &root, None), locked(&["状态里的"]));
+        assert_eq!(name_lock_for("", &b, Some("项目B")), locked(&["项目B"]));
+        assert_eq!(name_lock_for("项目B", &b, Some(" 项目B ")), locked(&["项目B"]));
+        assert_eq!(name_lock_for("状态里的", &b, Some("项目B")), locked(&["状态里的", "项目B"]));
 
         // 照锁查要写进去的工程名：没锁的随便；锁了的只能是原来的写法（首尾空白不算），大小写不同、清空、换别的都不行
         assert_eq!((check_name_lock(&NameLock::Open, "随便"), check_name_lock(&NameLock::Open, "")), (Ok(()), Ok(())));

@@ -6,6 +6,7 @@
 //! - 改工程参数：建好的站点不许换工程名，工程代号不能和别的站点重；名字原样带回来、代号没人用就收下。
 //! - 还没配置的默认站点能取名，但不能取别的站点的名字（登记了但文件夹不在的也算）和工程代号。
 //! - 登记表读不懂时一律不改。
+//! - 模拟的站点工程名只在状态里：工程名锁照状态判断，盘上那份配置里写着什么不算。
 //!
 //! 「正在保存、正在新建的也算占着」在 `server.rs` 的单元测试里（那些时刻从外面掐不准）；
 //! 只管默认站点一个的代理不受这些约束，`http_api.rs` 里原有的测试照旧通过就是证明。
@@ -256,8 +257,13 @@ fn put(root: &Path, rel: &str, bytes: &[u8]) {
 /// 把 `root` 装成发布包装出来的安装根：清单里的程序文件和 `release.json`，再加上默认站点自己的东西（配置、数据），后面这些不在清单里。
 /// 默认站点的配置里有工程名、工程代号和数据库的登录信息，没写端口。
 fn package_into(root: &Path) {
+    package_with(root, PACKAGED_CONFIG);
+}
+
+/// 同 [`package_into`]，包里带的缺省配置用 `packaged_config`。
+fn package_with(root: &Path, packaged_config: &str) {
     for rel in PACKAGED_FILES {
-        let bytes = if rel == "stack.default.toml" { PACKAGED_CONFIG.as_bytes().to_vec() } else { format!("内容：{rel}\n").into_bytes() };
+        let bytes = if rel == "stack.default.toml" { packaged_config.as_bytes().to_vec() } else { format!("内容：{rel}\n").into_bytes() };
         put(root, rel, &bytes);
     }
     let files: Vec<serde_json::Value> = PACKAGED_FILES
@@ -352,6 +358,15 @@ async fn config_of(addr: SocketAddr, prefix: &str) -> proto::ConfigSummary {
     let r = get(addr, &format!("{prefix}/config")).await;
     assert_eq!(r.status, 200, "{prefix}：{}", r.body);
     r.json()
+}
+
+/// 反复取配置，直到它说工程名锁了，最多等 10 秒（保存的任务做完到新的状态送到，差一点时间）。
+async fn wait_name_locked(addr: SocketAddr, prefix: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !config_of(addr, prefix).await.project_name_locked {
+        assert!(Instant::now() < deadline, "10 秒内没等到 {prefix} 的工程名锁上");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 // ───────────────────────── 测试 ─────────────────────────
@@ -532,6 +547,48 @@ async fn an_unconfigured_default_site_cannot_be_named_after_another_site() {
     // 登记表好了，没人用的名字和工程代号：收下，做完
     save_project_done(addr, "/v1", "丙站", "3003").await;
 
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 模拟的站点不读也不写 `stack.toml`，工程名只在它的状态里：工程名锁照状态判断，盘上那份配置里写着什么不算。
+/// 还没配置的能取名，取了名就锁；状态里的工程名还是包里带的那个样例名时不算配置过，还能改。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mock_site_is_locked_by_the_name_in_its_status() {
+    let readonly = || want(409, proto::site_error_code::SITE_NAME_READONLY);
+
+    // ① 盘上的配置里写着工程名，模拟后端从「还没配置」起：没锁，取名收下
+    let root = temp_root("mock-lock");
+    package_into(&root);
+    let on_disk = upgrade_store::file_sha256(&root.join("stack.toml")).unwrap();
+    let h = start_default(&root, FixtureName::Unconfigured).await;
+    let addr = h.local_addr();
+    assert!(!config_of(addr, "/v1").await.project_name_locked, "状态说还没配置：没锁");
+    save_project_done(addr, "/v1", "丙站", "3003").await;
+    // 取了名就锁：认的是状态里的「丙站」，盘上写的那个名字也换不回去
+    wait_name_locked(addr, "/v1").await;
+    for name in [MOCK_SITE, "丁站"] {
+        let r = save_project(addr, "/v1", name, "3003").await;
+        assert_eq!(r.outcome(), readonly(), "{name}：{}", r.body);
+        assert!(r.message().contains("「丙站」"), "说明里写着它现在的工程名：{}", r.message());
+    }
+    // 名字原样带回来、只改代号：收下。模拟的保存不写盘
+    save_project_done(addr, "/v1", "丙站", "3004").await;
+    assert_eq!(upgrade_store::file_sha256(&root.join("stack.toml")).unwrap(), on_disk, "盘上那份配置没动");
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+
+    // ② 包里带的缺省配置有样例工程名，模拟后端配置好之后的工程名正是它（盘上写的是另一个）：不算配置过，没锁；换成自己的名字就锁
+    let root = temp_root("mock-sample");
+    package_with(&root, &PACKAGED_CONFIG.replace("name = \"\"", &format!("name = \"{MOCK_SITE}\"")));
+    put(&root, "stack.toml", "[project]\nname = \"盘上的名字\"\ncode = 9\n".as_bytes());
+    let h = start_default(&root, FixtureName::Stopped).await;
+    let addr = h.local_addr();
+    assert!(!config_of(addr, "/v1").await.project_name_locked, "工程名还是样例名：没锁");
+    save_project_done(addr, "/v1", "丙站", MOCK_CODE).await;
+    wait_name_locked(addr, "/v1").await;
+    let r = save_project(addr, "/v1", MOCK_SITE, MOCK_CODE).await;
+    assert_eq!(r.outcome(), readonly(), "{}", r.body);
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }

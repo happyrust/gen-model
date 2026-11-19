@@ -1487,14 +1487,25 @@ enum SiteChange {
 }
 
 /// 这个站点的工程名受不受「建好之后不能改」的约束。登记的站点都受；默认站点只在这个代理管得了多个站点时受
-/// （只管安装根一个站点的代理照旧，随时能改）。受约束不等于已经锁了：锁没锁看盘上的内容（[`sites::name_lock`]）。
+/// （只管安装根一个站点的代理照旧，随时能改）。受约束不等于已经锁了：锁没锁见 [`site_name_lock`]。
 fn name_lock_applies(sh: &Shared, site: &Site) -> bool {
     !site.is_default() || sh.backend_factory.is_some()
 }
 
+/// 这个站点的工程名锁。真实的站点看它盘上的 `stack.toml`（[`sites::name_lock`]）。模拟的站点不读也不写那个文件，
+/// 工程名只在它的状态里：照最近一次采到的状态判断，还没采到、状态说还没配置的，按没有工程名算。要读盘。
+fn site_name_lock(site: &Site) -> sites::NameLock {
+    if site.mock {
+        let current = site_seen(site).and_then(|seen| seen.name).unwrap_or_default();
+        sites::name_lock_for(&current, &site.root, site.name.as_deref())
+    } else {
+        sites::name_lock(&site.root, site.name.as_deref())
+    }
+}
+
 /// 这个站点的工程名现在是不是锁着（`GET /v1/config` 的 `project_name_locked`）。要读盘。
 fn project_name_locked(sh: &Shared, site: &Site) -> bool {
-    name_lock_applies(sh, site) && matches!(sites::name_lock(&site.root, site.name.as_deref()), sites::NameLock::Locked { .. })
+    name_lock_applies(sh, site) && matches!(site_name_lock(site), sites::NameLock::Locked { .. })
 }
 
 /// 一个已有的站点改自己的配置之前，对照这台机器上别的站点（规范 042）：服务端口不能撞上别的站点的服务端口；
@@ -1508,7 +1519,7 @@ fn check_site_change(sh: &Shared, me: &Site, change: &SiteChange) -> Result<(), 
     if let SiteChange::Project { name, .. } = change
         && name_lock_applies(sh, me)
     {
-        sites::check_name_lock(&sites::name_lock(&me.root, me.name.as_deref()), name)?;
+        sites::check_name_lock(&site_name_lock(me), name)?;
     }
     let reg = sites::load_registry(root)?;
     let (mut occ, mine) = sites::occupancy_for(root, &reg, sh.listen_addr().port(), me.name.as_deref());
@@ -3613,8 +3624,8 @@ mod auth_path_tests {
 mod create_site_tests {
     use super::*;
 
-    /// 包里带的缺省配置（裁短的）。
-    const PACKAGED_CONFIG: &str = "[stack]\nname = \"plant-stack\"\nroot = \".\"\n\n[project]\ne3d_root = \"\"\nname = \"\"\ncode = 0\ne3d_version = \"2.1\"\nmdb = \"ALL\"\n\n[database]\nport = 8009\nhost = \"127.0.0.1\"\n\n[backend]\nport = 8022\n\n[rs_server]\nenabled = true\nport = 9098\n\n[frontend]\nenabled = true\nport = 3100\n\n[listen]\nloopback_only = false\n";
+    /// 包里带的缺省配置（裁短的）。带着样例工程名，和真的发布包一样；模拟的默认站点配置好之后的工程名也是它。
+    const PACKAGED_CONFIG: &str = "[stack]\nname = \"plant-stack\"\nroot = \".\"\n\n[project]\ne3d_root = \"\"\nname = \"AvevaMarineSample\"\ncode = 0\ne3d_version = \"2.1\"\nmdb = \"ALL\"\n\n[database]\nport = 8009\nhost = \"127.0.0.1\"\n\n[backend]\nport = 8022\n\n[rs_server]\nenabled = true\nport = 9098\n\n[frontend]\nenabled = true\nport = 3100\n\n[listen]\nloopback_only = false\n";
     /// 发布清单里列的文件。
     const PACKAGED_FILES: [(&str, &str); 2] = [("stack.default.toml", PACKAGED_CONFIG), ("stack.ps1", "# 入口\n")];
 
@@ -3797,7 +3808,7 @@ mod create_site_tests {
             let b = sh.other_sites().remove(0);
             wait_until("乙站采到第一份状态", || b.stack().is_some()).await;
             assert!(lock(&sh.creating).is_none(), "登记完就不再另记");
-            // 乙站的工程名建好就锁了：换名字被拒绝。默认站点还没有自己的配置，没锁
+            // 乙站的工程名建好就锁了：换名字被拒绝。默认站点的工程名还是包里带的那个样例名，没锁
             assert!(project_name_locked(&sh, &b) && !project_name_locked(&sh, &home));
             assert_eq!(outcome(&save_project(&sh, &agent, &b, "丙站", "2002").await), want(409, sc::SITE_NAME_READONLY));
             let b_config = site_paths::stack_toml(&b.root);
