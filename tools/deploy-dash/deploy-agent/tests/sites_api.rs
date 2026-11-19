@@ -2,8 +2,9 @@
 //!
 //! - 带站点的路径 `/v1/sites/<名字>/…` 和不带站点的写法结果相同；名字先切分再解码，加号不当空格。
 //! - 一律先过鉴权再认站点；不是这台机器上的站点回 404 `site_not_found`。
-//! - `GET /v1/sites` 列出默认站点和登记的站点。能力清单这一版还不报多站点（还不能新建）。
-//! - 带后端工厂起的代理和不带的一样起得来；没有别的站点时工厂不被调。
+//! - `GET /v1/sites` 列出默认站点和登记的站点。
+//! - 带后端工厂起的代理和不带的一样起得来；没有别的站点时工厂不被调。带了工厂的能力清单报多站点；没带的不报，
+//!   新建站点的两个接口回 501（新建本身的测试在 `sites_create.rs`）。
 //! - 登记了别的站点：代理起来时照登记表建，各有自己的后端、状态、任务和日志，互不串；文件夹不在的列为「目录丢失」；
 //!   升级这一组只对默认站点开放。登记表读不懂、起代理时没带工厂，都只管默认站点一个，登记表原样留着。
 //!
@@ -317,7 +318,7 @@ async fn site_prefixed_paths_reach_the_default_site() {
         assert_eq!(call(addr, "OPTIONS", &path, None, None).await.status, 204, "{path}");
     }
 
-    // 能力清单这一版还不报多站点：还不能新建
+    // 这个代理起的时候没带后端工厂，只管安装根一个站点：能力清单不报多站点
     assert!(!plain_caps(addr).await.iter().any(|c| c == proto::CAP_SITES));
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
@@ -354,10 +355,16 @@ async fn the_site_list_has_the_default_site_only() {
     let list: proto::SiteList = get(addr, "/v1/sites/").await.json();
     assert_eq!(list.sites[0].version, "0.1.49");
 
-    // 只读：别的方法 405；照样要令牌
-    let r = post(addr, proto::paths::SITES, "{}").await;
+    // 这个代理起的时候没带后端工厂：新建站点的两个接口都回 501，磁盘上什么都不建；别的方法 405；照样要令牌
+    assert_eq!(post(addr, proto::paths::SITES, "{}").await.outcome(), want(501, proto::error_code::NOT_SUPPORTED));
+    assert_eq!(get(addr, proto::paths::SITES_NEW_DEFAULTS).await.outcome(), want(501, proto::error_code::NOT_SUPPORTED));
+    assert!(!root.join(sites::SITES_DIR).exists(), "被拒绝的新建不该建出 sites 文件夹");
+    let r = call(addr, "PUT", proto::paths::SITES, Some(TOKEN), Some("{}")).await;
+    assert_eq!((r.outcome(), r.header("Allow")), (want(405, proto::error_code::METHOD_NOT_ALLOWED), Some("GET, POST")));
+    let r = post(addr, proto::paths::SITES_NEW_DEFAULTS, "{}").await;
     assert_eq!((r.outcome(), r.header("Allow")), (want(405, proto::error_code::METHOD_NOT_ALLOWED), Some("GET")));
     assert_eq!(get_anon(addr, proto::paths::SITES).await.outcome(), want(401, proto::error_code::UNAUTHORIZED));
+    assert_eq!(call(addr, "POST", proto::paths::SITES, None, Some("{}")).await.outcome(), want(401, proto::error_code::UNAUTHORIZED));
 
     // 服务都停了：名字、端口照旧，「正常」的个数是 0
     assert_eq!(post(addr, "/v1/debug/fixture", r#"{"fixture":"stopped"}"#).await.status, 200);
@@ -472,7 +479,7 @@ async fn no_auth_mode_treats_site_paths_like_plain_ones() {
 }
 
 /// 带后端工厂起的代理：和不带的一样起得来、一样答，安装根那个站点用的是直接交进去的后端。没有别的站点时工厂一次都不调。
-/// 能不能有多个站点看起的时候给没给工厂；能力清单这一版还不报多站点（新建的接口还没有）。
+/// 能不能有多个站点看起的时候给没给工厂：给了的，能力清单报多站点；没给的不报。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_agent_with_a_factory_starts_like_one_without() {
     let root = temp_root("factory");
@@ -495,14 +502,15 @@ async fn an_agent_with_a_factory_starts_like_one_without() {
     assert_eq!((site.name.as_str(), site.state), (MOCK_SITE, SiteState::Configured));
     assert_eq!(get(addr, &format!("/v1/sites/{MOCK_SITE}/status")).await.status, 200);
     assert!(made.lock().unwrap().is_empty(), "没有别的站点，工厂不该被调：{:?}", made.lock().unwrap());
-    assert!(!plain_caps(addr).await.iter().any(|c| c == proto::CAP_SITES));
+    assert!(plain_caps(addr).await.iter().any(|c| c == proto::CAP_SITES), "给了工厂就能有多个站点，能力清单要报");
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 
-    // 不带工厂起的：只有安装根这一个站点
+    // 不带工厂起的：只有安装根这一个站点，能力清单不报多站点
     let root = temp_root("no-factory");
     let h = start_mock(&root, FixtureName::Stopped).await;
     assert!(!h.multi_site());
+    assert!(!plain_caps(h.local_addr()).await.iter().any(|c| c == proto::CAP_SITES));
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -818,7 +826,7 @@ async fn registered_sites_run_side_by_side() {
         assert!(rows.iter().any(|v| v["action"] == action.as_str() && v["result"] == "not_supported" && audit_site(v) == Some(site_a)), "{kind}");
     }
 
-    // info：带着站点来，说的是那个站点；升级那几项能力只对默认站点报。多站点这一项这一版还不报（还不能新建）
+    // info：带着站点来，说的是那个站点；升级那几项能力只对默认站点报。多站点这一项说的是代理，带着哪个站点来问都报
     let plain: proto::AgentInfo = get(addr, "/v1/info").await.json();
     let at_a: proto::AgentInfo = get(addr, &format!("{pa}/info")).await.json();
     assert_eq!((&at_a.instance, at_a.mock, at_a.root.as_str()), (&plain.instance, true, a_root.display().to_string().as_str()));
@@ -826,7 +834,7 @@ async fn registered_sites_run_side_by_side() {
     assert!(default_only.iter().all(|cap| plain.caps.iter().any(|c| c.as_str() == *cap)), "{:?}", plain.caps);
     let kept: Vec<String> = plain.caps.iter().filter(|c| !default_only.contains(&c.as_str())).cloned().collect();
     assert_eq!(at_a.caps, kept, "别的能力和默认站点一样（都是模拟后端）");
-    assert!(!plain.caps.iter().any(|c| c == proto::CAP_SITES));
+    assert!(plain.caps.iter().any(|c| c == proto::CAP_SITES) && at_a.caps.iter().any(|c| c == proto::CAP_SITES));
 
     // 关掉再起（同一个根）：各站点读回自己的任务和任务输出，编号各自接着编；登记表还是一个字节不动
     h.shutdown().await;

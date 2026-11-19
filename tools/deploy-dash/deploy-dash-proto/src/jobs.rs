@@ -26,6 +26,7 @@ pub struct JobRequest {
 /// `start` / `stop` / `restart`：`service`（`stop` 还可 `force`）；`init`、`preview_update`、`incremental_update`：`dbnums`；
 /// `init` 还可 `allow_degraded_rooms`（房间模型有缺口时确认继续，代理会给 `stack init` 加上 `-AllowDegradedRooms`）；
 /// `configure`：`project`；`upgrade` / `rollback` / `upgrade_agent`：`upgrade`；`rebuild_rooms` 没有参数。
+/// `create_site`（不经这个接口提交，是 `POST /v1/sites` 建出来的任务）：`project` 是新站点的工程参数。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -87,6 +88,7 @@ pub struct JobInfo {
 }
 
 /// 起停类任务的进度：目标状态的服务数 / 要动的服务数，`step` 是正在等的那个服务。
+/// 新建站点（`create_site`）：拷好的文件数 / 要拷的文件数，`step` 是正在做的那一步。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobProgress {
     pub done: u32,

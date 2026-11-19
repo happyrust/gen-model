@@ -481,7 +481,18 @@ pub fn update_services_toml(stack_toml: &Path, u: &ServicesPortUpdate) -> Result
     update_services_toml_with_agent_port(stack_toml, u, None)
 }
 
-pub fn update_services_toml_with_agent_port(stack_toml: &Path, u: &ServicesPortUpdate, agent_port: Option<u16>) -> Result<(), String> {
+/// 服务设置里要写进 TOML 的几项，查过、收拾好了的样子。
+struct CheckedServices {
+    db_host: Option<String>,
+    db_user: Option<String>,
+    db_pass: Option<String>,
+    room_words: Option<Vec<String>>,
+    stack_name: Option<String>,
+}
+
+/// 写服务设置之前、不用读文件就能查的都在这里：端口（不能是 0、不能是代理的端口、四个不能重复），
+/// 以及会写进 TOML 字符串里的几项。
+fn checked_services(u: &ServicesPortUpdate, agent_port: Option<u16>) -> Result<CheckedServices, String> {
     let ports = [("database", u.database), ("backend", u.backend), ("rs_server", u.rs_server), ("frontend", u.frontend)];
     for (name, p) in ports {
         if p == 0 {
@@ -522,6 +533,25 @@ pub fn update_services_toml_with_agent_port(stack_toml: &Path, u: &ServicesPortU
         }
     };
     let room_words = u.room_key_words.as_deref().map(check_room_key_words).transpose()?;
+    let stack_name = match u.stack_name.as_deref().map(str::trim) {
+        Some(name) if !name.is_empty() => {
+            check_toml_safe_str("stack_name", name)?;
+            Some(name.to_string())
+        }
+        _ => None,
+    };
+    Ok(CheckedServices { db_host, db_user, db_pass, room_words, stack_name })
+}
+
+/// 只查不写：[`update_services_toml_with_agent_port`] 会做的、不用读文件的那些检查。
+/// 新建站点在动磁盘之前先过这一关。
+pub fn check_services_update(u: &ServicesPortUpdate, agent_port: Option<u16>) -> Result<(), String> {
+    checked_services(u, agent_port).map(|_| ())
+}
+
+pub fn update_services_toml_with_agent_port(stack_toml: &Path, u: &ServicesPortUpdate, agent_port: Option<u16>) -> Result<(), String> {
+    let CheckedServices { db_host, db_user, db_pass, room_words, stack_name } = checked_services(u, agent_port)?;
+    let ports = [("database", u.database), ("backend", u.backend), ("rs_server", u.rs_server), ("frontend", u.frontend)];
     let def_path = stack_toml.with_file_name("stack.default.toml");
     let src = if stack_toml.is_file() {
         std::fs::read_to_string(stack_toml).map_err(|e| format!("读取 stack.toml 失败: {e}"))?
@@ -565,12 +595,8 @@ pub fn update_services_toml_with_agent_port(stack_toml: &Path, u: &ServicesPortU
         next = set_toml_section_kv(&next, "database", "password", &toml_quote_str(pass));
     }
     next = set_toml_section_kv(&next, "listen", "loopback_only", if u.loopback_only { "true" } else { "false" });
-    if let Some(raw) = u.stack_name.as_deref() {
-        let name = raw.trim();
-        if !name.is_empty() {
-            check_toml_safe_str("stack_name", name)?;
-            next = set_toml_section_kv(&next, "stack", "name", &format!("\"{name}\""));
-        }
+    if let Some(name) = stack_name.as_deref() {
+        next = set_toml_section_kv(&next, "stack", "name", &format!("\"{name}\""));
     }
     if let Some(on) = u.room_enabled {
         next = set_toml_section_kv(&next, "backend.config_set", ROOM_ENABLED_KEY, if on { "true" } else { "false" });
@@ -605,6 +631,196 @@ pub fn update_services_toml_with_agent_port(stack_toml: &Path, u: &ServicesPortU
         }
     }
     Ok(())
+}
+
+// ───────────────────────── 新建站点时生成配置（规范 042） ─────────────────────────
+
+/// 一行里注释从哪个字节开始（字符串里的 `#` 不算）；没有注释是 `None`。
+fn comment_start(line: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    let mut chars = line.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match quote {
+            Some('"') if c == '\\' => {
+                chars.next();
+            }
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '#' => return Some(i),
+                _ => {}
+            },
+        }
+    }
+    None
+}
+
+/// 同 [`set_toml_section_kv`]，多三样：原来的值写了好几行（多行数组）时整段换掉；那一行行尾的注释留着；
+/// 没有这个键时加在这一节最后一个键的后面（不是下一节标题的前面，免得落到下一节的说明文字后头）。
+fn set_toml_section_value(src: &str, section: &str, key: &str, value_literal: &str) -> String {
+    let eol = if src.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = src.lines().map(|l| l.to_string()).collect();
+    let header = |line: &str| -> Option<String> {
+        let t = line.trim();
+        if t.starts_with('[') && !t.starts_with("[[") { t.find(']').map(|end| t[1..end].trim().to_string()) } else { None }
+    };
+    let key_of = |line: &str| -> Option<String> {
+        let code = &line[..comment_start(line).unwrap_or(line.len())];
+        code.split_once('=').map(|(k, _)| k.trim().to_string())
+    };
+    let new_line = format!("{key} = {value_literal}");
+    match lines.iter().position(|l| header(l).as_deref() == Some(section)) {
+        None => {
+            if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                lines.push(String::new());
+            }
+            lines.push(format!("[{section}]"));
+            lines.push(new_line);
+        }
+        Some(start) => {
+            // 在这一节里逐个键往下走：多行的值整段跳过，免得把数组里的 `[...]` 行当成下一节的标题
+            let mut found: Option<(usize, usize)> = None;
+            let mut after_last_key = start + 1;
+            let mut i = start + 1;
+            while i < lines.len() && header(&lines[i]).is_none() {
+                match key_of(&lines[i]) {
+                    Some(k) => {
+                        let end = value_end(&lines, i);
+                        if found.is_none() && k == key {
+                            found = Some((i, end));
+                        }
+                        after_last_key = end;
+                        i = end;
+                    }
+                    None => i += 1,
+                }
+            }
+            match found {
+                Some((at, end)) => {
+                    let comment = if end == at + 1 { comment_start(&lines[at]).map(|c| lines[at][c..].trim_end().to_string()) } else { None };
+                    lines[at] = match comment {
+                        Some(c) => format!("{new_line}   {c}"),
+                        None => new_line,
+                    };
+                    lines.drain(at + 1..end);
+                }
+                None => lines.insert(after_last_key, new_line),
+            }
+        }
+    }
+    let mut out = lines.join(eol);
+    if src.ends_with('\n') && !out.ends_with('\n') {
+        out.push_str(eol);
+    }
+    out
+}
+
+/// 新建站点时的工程参数：先过 [`check_project`]，再多查两样——入口（`stack.ps1`）必填的四项不能空，
+/// `code` 放得进 TOML 的整数。
+pub fn check_new_project(p: &ProjectForm) -> Result<(), String> {
+    check_project(p)?;
+    for (key, label, value) in [("name", "工程名", &p.name), ("e3d_root", "E3D 工程根目录", &p.e3d_root), ("code", "工程代号", &p.code), ("e3d_version", "E3D 版本", &p.e3d_version)] {
+        if value.trim().is_empty() {
+            return Err(format!("{label}（{key}）不能空"));
+        }
+    }
+    if p.code.trim().parse::<i64>().is_err() {
+        return Err("工程代号（code）太大".into());
+    }
+    Ok(())
+}
+
+/// 把工程参数写进 `[project]` 一节，别的行和行尾注释留着。给新建站点用：那时它没有服务在跑，也还没生成过后端配置，
+/// 所以只写 `stack.toml` 这一个文件。写法同桌面端首次配置时的那一份：`e3d_root` 的反斜杠换成正斜杠；
+/// `dir` 空着就不写（原来有就删掉）；`code` 写成整数；`mdb` 空着写 `ALL`。
+pub fn write_project(stack_toml: &Path, p: &ProjectForm) -> Result<(), String> {
+    check_new_project(p)?;
+    let code: i64 = p.code.trim().parse().map_err(|_| "工程代号（code）太大".to_string())?;
+    let src = std::fs::read_to_string(stack_toml).map_err(|e| format!("读取 stack.toml 失败: {e}"))?;
+    let mdb = if p.mdb.trim().is_empty() { "ALL" } else { p.mdb.trim() };
+    let e3d_root = p.e3d_root.trim().replace('\\', "/");
+    let mut next = src.trim_start_matches('\u{feff}').to_string();
+    next = set_toml_section_value(&next, "project", "e3d_root", &toml_quote_str(&e3d_root));
+    next = set_toml_section_value(&next, "project", "name", &toml_quote_str(p.name.trim()));
+    next = match p.dir.trim() {
+        "" => remove_toml_section_key(&next, "project", "dir"),
+        dir => set_toml_section_value(&next, "project", "dir", &toml_quote_str(dir)),
+    };
+    next = set_toml_section_value(&next, "project", "code", &code.to_string());
+    next = set_toml_section_value(&next, "project", "e3d_version", &toml_quote_str(p.e3d_version.trim()));
+    next = set_toml_section_value(&next, "project", "mdb", &toml_quote_str(mdb));
+    let back = next.parse::<toml::Table>().map_err(|e| format!("写上工程参数后 stack.toml 读不回来（{e}），没有写入"))?;
+    let project = back.get("project").and_then(|v| v.as_table());
+    let same = project.is_some_and(|t| {
+        text(t.get("name")) == p.name.trim() && text(t.get("e3d_root")) == e3d_root && t.get("code").and_then(|v| v.as_integer()) == Some(code) && text(t.get("dir")) == p.dir.trim()
+    });
+    if !same {
+        return Err("写上工程参数后读回来的值不对，没有写入".into());
+    }
+    std::fs::write(stack_toml, next.as_bytes()).map_err(|e| format!("写入 stack.toml 失败: {e}"))
+}
+
+fn protect_ports_in(t: &toml::Table) -> Vec<u16> {
+    t.get("guard")
+        .and_then(|g| g.get("protect_ports"))
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_integer()).filter_map(|x| u16::try_from(x).ok()).collect())
+        .unwrap_or_default()
+}
+
+/// 把一批端口并进这份配置的 `[guard] protect_ports`（原有的留着，不重复，从小到大排），返回并完之后的名单。
+///
+/// 新建站点时把当时别的站点的端口和代理的端口列进新站点自己的名单：入口（`stack.ps1`）不动名单里端口上的进程，
+/// 自己的服务也不许配到这些端口上。只改这一份文件。
+pub fn add_protect_ports(stack_toml: &Path, ports: &[u16]) -> Result<Vec<u16>, String> {
+    let raw = std::fs::read_to_string(stack_toml).map_err(|e| format!("读取 stack.toml 失败: {e}"))?;
+    let src = raw.trim_start_matches('\u{feff}');
+    let table = src.parse::<toml::Table>().map_err(|e| format!("解析 stack.toml 失败: {e}"))?;
+    let mut all = protect_ports_in(&table);
+    let before = all.len();
+    for p in ports {
+        if *p != 0 && !all.contains(p) {
+            all.push(*p);
+        }
+    }
+    if all.len() == before {
+        return Ok(all);
+    }
+    all.sort_unstable();
+    let literal = format!("[{}]", all.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", "));
+    let next = set_toml_section_value(src, "guard", "protect_ports", &literal);
+    let back = next.parse::<toml::Table>().map_err(|e| format!("加上受保护端口后 stack.toml 读不回来（{e}），没有写入"))?;
+    if protect_ports_in(&back) != all {
+        return Err("加上受保护端口后读回来的名单不对，没有写入".into());
+    }
+    std::fs::write(stack_toml, next.as_bytes()).map_err(|e| format!("写入 stack.toml 失败: {e}"))?;
+    Ok(all)
+}
+
+/// 新建站点向导要的几项缺省值。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackagedDefaults {
+    pub loopback_only: bool,
+    pub e3d_version: String,
+    pub mdb: String,
+    pub room_enabled: bool,
+}
+
+/// 只从发布包带的缺省配置（`stack.default.toml`）和它指的后端配置模板里读：不看任何站点自己的 `stack.toml`，
+/// 也不看哪个站点生成出来的后端配置。读不到的项用和入口一样的缺省（不只听本机、`ALL`、有房间）。
+pub fn packaged_defaults(install_root: &Path) -> PackagedDefaults {
+    let packaged = crate::config::site_paths::stack_toml(install_root).with_file_name("stack.default.toml");
+    let t = read_toml_file(&packaged).unwrap_or_default();
+    let section = |name: &str| t.get(name).and_then(|v| v.as_table());
+    let project = section("project");
+    PackagedDefaults {
+        loopback_only: section("listen").and_then(|l| l.get("loopback_only")).and_then(|v| v.as_bool()).unwrap_or(false),
+        e3d_version: project.map(|p| text(p.get("e3d_version"))).unwrap_or_default(),
+        mdb: project.map(|p| text(p.get("mdb"))).filter(|m| !m.trim().is_empty()).unwrap_or_else(|| "ALL".into()),
+        // 第二个参数本来是「生成出来的后端配置」：这里故意给一个不存在的路径，只看缺省配置和模板
+        room_enabled: rooms_from(section("backend"), Path::new(""), install_root).enabled,
+    }
 }
 
 pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String> {
@@ -937,6 +1153,142 @@ mod tests {
         // 请求体里没有这两项（老面板）：照旧只改端口
         let old_panel: ServicesPortUpdate = serde_json::from_str(r#"{"database":8009,"backend":8022,"rs_server":9098,"frontend":3100}"#).unwrap();
         assert_eq!((old_panel.room_enabled, old_panel.room_key_words), (None, None));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 发布包里缺省配置的样子（带行尾注释、节与节之间有说明文字），缩短了的。
+    const PACKAGED: &str = "# 说明\n[project]\ne3d_root = \"D:/AVEVA/Projects/E3D3.1\"   # E3D 工程根目录\nname = \"AvevaMarineSample\"              # 项目名 = 文件夹 #1\ncode = 1516                             # 项目编码\ne3d_version = \"e3d31\"                   # 版本\nmdb = \"ALL\"                             # MDB\n\n# ───── 端口 ─────\n[database]\nexe = \"bin/surreal.exe\"\nport = 8009\n\n[backend]\nexe = \"bin/aios-database.exe\"\nport = 8022\nconfig_template = \"config/DbOption.factory.toml\"\n\n[rs_server]\nport = 9098\n\n[frontend]\nport = 3100\n\n[listen]\nloopback_only = false\n\n[stack]\nname = \"plant-stack\"\nroot = \".\"\n";
+
+    #[test]
+    fn a_new_site_config_is_generated_from_the_packaged_default() {
+        let dir = std::env::temp_dir().join(format!("deploy-agent-stackcfg-newsite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let def = dir.join("stack.default.toml");
+        let toml_p = dir.join("stack.toml");
+        std::fs::write(&def, PACKAGED).unwrap();
+
+        // 新建站点生成配置的三步：照缺省配置写端口和服务设置，写工程参数，列受保护端口
+        let svc = ServicesPortUpdate {
+            database: 8109,
+            backend: 8122,
+            rs_server: 9198,
+            frontend: 3200,
+            loopback_only: true,
+            stack_name: Some("二期".into()),
+            database_password: Some("pw-only-here".into()),
+            room_enabled: Some(false),
+            ..Default::default()
+        };
+        check_services_update(&svc, Some(8600)).unwrap();
+        update_services_toml_with_agent_port(&toml_p, &svc, Some(8600)).unwrap();
+        let form = ProjectForm { e3d_root: " D:\\AVEVA\\Projects\\E3D3.1 ".into(), name: "二期".into(), dir: "二期_REAL".into(), code: "0042".into(), mdb: String::new(), e3d_version: "e3d31".into() };
+        write_project(&toml_p, &form).unwrap();
+        assert_eq!(add_protect_ports(&toml_p, &[8600, 8009, 8022, 9098, 3100, 8009, 0]).unwrap(), vec![3100, 8009, 8022, 8600, 9098]);
+
+        let saved = std::fs::read_to_string(&toml_p).unwrap();
+        let t: toml::Table = saved.parse().unwrap();
+        let project = t["project"].as_table().unwrap();
+        assert_eq!(
+            (project["e3d_root"].as_str(), project["name"].as_str(), project["dir"].as_str(), project["code"].as_integer(), project["mdb"].as_str(), project["e3d_version"].as_str()),
+            (Some("D:/AVEVA/Projects/E3D3.1"), Some("二期"), Some("二期_REAL"), Some(42), Some("ALL"), Some("e3d31"))
+        );
+        assert_eq!(["database", "backend", "rs_server", "frontend"].map(|s| t[s]["port"].as_integer()), [Some(8109), Some(8122), Some(9198), Some(3200)]);
+        assert_eq!(t["guard"]["protect_ports"].as_array().unwrap().iter().filter_map(|v| v.as_integer()).collect::<Vec<_>>(), vec![3100, 8009, 8022, 8600, 9098]);
+        assert_eq!((t["stack"]["name"].as_str(), t["stack"]["root"].as_str(), t["listen"]["loopback_only"].as_bool()), (Some("二期"), Some("."), Some(true)));
+        assert_eq!((t["database"]["password"].as_str(), t["backend"]["config_set"]["room_enabled"].as_bool()), (Some("pw-only-here"), Some(false)));
+        assert_eq!(t["backend"]["config_template"].as_str(), Some("config/DbOption.factory.toml"), "没让改的行原样留着");
+        // [project] 的行尾注释留着（注释里的 # 也不丢）；新加的 dir 紧跟在这一节最后一个键后面，没有跑到下一节的说明文字后头
+        assert!(saved.contains("name = \"二期\"   # 项目名 = 文件夹 #1\n"), "{saved}");
+        assert!(saved.contains("code = 42   # 项目编码\n"), "{saved}");
+        assert!(saved.find("dir = \"二期_REAL\"").unwrap() < saved.find("# ───── 端口").unwrap(), "{saved}");
+        // 配置摘要读得回来，而且不带口令
+        let sum = summary(&toml_p, &dir, None, &[], "0.1.0");
+        assert_eq!(sum.project.as_ref().map(|p| (p.name.as_str(), p.code.as_str())), Some(("二期", "42")));
+        assert_eq!(sum.guard.protect_ports, vec![3100, 8009, 8022, 8600, 9098]);
+        assert!(sum.database.password_set && !serde_json::to_string(&sum).unwrap().contains("pw-only-here"));
+        // 包里带的缺省配置一个字节没动；这个文件夹里也没有多出别的文件
+        assert_eq!(std::fs::read_to_string(&def).unwrap(), PACKAGED);
+        let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, vec!["stack.default.toml".to_string(), "stack.toml".to_string()]);
+
+        // 再并一次：没有新端口就不写；有新的就并进去，不重复
+        let before = std::fs::read_to_string(&toml_p).unwrap();
+        assert_eq!(add_protect_ports(&toml_p, &[8009, 0]).unwrap().len(), 5);
+        assert_eq!(std::fs::read_to_string(&toml_p).unwrap(), before);
+        assert_eq!(add_protect_ports(&toml_p, &[8700, 8009]).unwrap(), vec![3100, 8009, 8022, 8600, 8700, 9098]);
+        assert_eq!(std::fs::read_to_string(&toml_p).unwrap().matches("protect_ports").count(), 1);
+        // 列为受保护之后，这个站点自己的服务就配不到别的站点的端口上去了
+        let onto_other = ServicesPortUpdate { database: 8009, ..svc.clone() };
+        assert!(update_services_toml_with_agent_port(&toml_p, &onto_other, Some(8600)).unwrap_err().contains("protect_ports"));
+
+        // dir 改成空：那一行删掉；只改 [project]，端口和受保护名单不动
+        write_project(&toml_p, &ProjectForm { dir: String::new(), ..form.clone() }).unwrap();
+        let t: toml::Table = std::fs::read_to_string(&toml_p).unwrap().parse().unwrap();
+        assert!(t["project"].get("dir").is_none());
+        assert_eq!((t["database"]["port"].as_integer(), t["guard"]["protect_ports"].as_array().map(|a| a.len())), (Some(8109), Some(6)));
+
+        // 必填的四项空着、代号太大、带引号：拒绝，文件不动
+        let before = std::fs::read_to_string(&toml_p).unwrap();
+        for bad in [
+            ProjectForm { name: "  ".into(), ..form.clone() },
+            ProjectForm { e3d_root: String::new(), ..form.clone() },
+            ProjectForm { code: String::new(), ..form.clone() },
+            ProjectForm { e3d_version: String::new(), ..form.clone() },
+            ProjectForm { code: "99999999999999999999999".into(), ..form.clone() },
+            ProjectForm { name: "a\"b".into(), ..form.clone() },
+        ] {
+            assert!(check_new_project(&bad).is_err() && write_project(&toml_p, &bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(std::fs::read_to_string(&toml_p).unwrap(), before);
+
+        // 只查不写的那一关：和真写时拒绝的是同一批，而且不要任何文件
+        for bad in [
+            ServicesPortUpdate { database: 0, ..svc.clone() },
+            ServicesPortUpdate { frontend: 8600, ..svc.clone() },
+            ServicesPortUpdate { backend: 8109, ..svc.clone() },
+            ServicesPortUpdate { database_host: Some("127.0.0.1:8009".into()), ..svc.clone() },
+            ServicesPortUpdate { stack_name: Some("bad\\".into()), ..svc.clone() },
+            ServicesPortUpdate { room_key_words: Some(vec![]), ..svc.clone() },
+            ServicesPortUpdate { database_user: Some("a\nb".into()), ..svc.clone() },
+        ] {
+            assert!(check_services_update(&bad, Some(8600)).is_err(), "{bad:?}");
+            assert!(update_services_toml_with_agent_port(&dir.join("nowhere").join("stack.toml"), &bad, Some(8600)).is_err());
+        }
+        assert!(!dir.join("nowhere").exists());
+
+        // 受保护名单原来写了好几行：整段换掉，同一节里别的键留着
+        let multi = dir.join("multi.toml");
+        std::fs::write(&multi, "[guard]\nprotect_ports = [\n  8023,   # 别人的\n  8029,\n]\nmin_commit_free_gb = 6\n\n[database]\nport = 8009\n").unwrap();
+        assert_eq!(add_protect_ports(&multi, &[8600]).unwrap(), vec![8023, 8029, 8600]);
+        let t: toml::Table = std::fs::read_to_string(&multi).unwrap().parse().unwrap();
+        assert_eq!((t["guard"]["min_commit_free_gb"].as_integer(), t["database"]["port"].as_integer()), (Some(6), Some(8009)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wizard_defaults_come_from_the_package_not_from_a_site() {
+        let dir = std::env::temp_dir().join(format!("deploy-agent-stackcfg-defaults-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        std::fs::create_dir_all(dir.join("work/backend")).unwrap();
+        // 包里的缺省配置和后端配置模板
+        std::fs::write(dir.join("stack.default.toml"), "[project]\ne3d_version = \"e3d210\"\n[backend]\nconfig_template = \"config/DbOption.factory.toml\"\n[listen]\nloopback_only = true\n").unwrap();
+        std::fs::write(dir.join("config/DbOption.factory.toml"), "room_enabled = false\n").unwrap();
+        // 默认站点自己的配置和它生成出来的后端配置，每一项都和包里的相反：不该被读到
+        std::fs::write(dir.join("stack.toml"), "[project]\ne3d_version = \"e3d31\"\nmdb = \"SITE-A\"\n[backend.config_set]\nroom_enabled = true\n[listen]\nloopback_only = false\n").unwrap();
+        std::fs::write(dir.join("work/backend/DbOption.toml"), "room_enabled = true\n").unwrap();
+        assert_eq!(packaged_defaults(&dir), PackagedDefaults { loopback_only: true, e3d_version: "e3d210".into(), mdb: "ALL".into(), room_enabled: false });
+
+        // 包里什么都没写（或者根本没有那份文件）：用和入口一样的缺省
+        let bare = PackagedDefaults { loopback_only: false, e3d_version: String::new(), mdb: "ALL".into(), room_enabled: true };
+        std::fs::write(dir.join("stack.default.toml"), "").unwrap();
+        assert_eq!(packaged_defaults(&dir), bare);
+        std::fs::remove_file(dir.join("stack.default.toml")).unwrap();
+        assert_eq!(packaged_defaults(&dir), bare);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

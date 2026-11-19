@@ -197,7 +197,7 @@ pub fn brief(info: &JobInfo, stack: Option<&StackState>) -> JobBrief {
         by: info.by.clone(),
         exit_code: info.exit_code,
         message: info.message.clone(),
-        progress: stack.and_then(|s| progress(info, s)),
+        progress: progress_of(info, stack),
     }
 }
 
@@ -240,6 +240,18 @@ pub fn progress(info: &JobInfo, stack: &StackState) -> Option<JobProgress> {
     let done = targets.iter().filter(|s| reached(s)).count() as u32;
     let step = targets.iter().find(|s| !reached(s)).map(|s| s.title().to_string()).unwrap_or_default();
     Some(JobProgress { done, total: targets.len() as u32, step })
+}
+
+/// 一个任务现在的进度。起停类的从服务状态推（[`progress`]；还没采到状态就没有）；
+/// 代理自己跑、自己报进度的任务（新建站点）用它报上来的那份。
+pub fn progress_of(info: &JobInfo, stack: Option<&StackState>) -> Option<JobProgress> {
+    if !info.state.is_active() {
+        return None;
+    }
+    if info.kind.is_lifecycle() {
+        return stack.and_then(|s| progress(info, s));
+    }
+    info.progress.clone()
 }
 
 // ───────────────────────── urls 按 Host 重写（R11） ─────────────────────────

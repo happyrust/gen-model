@@ -101,7 +101,7 @@ pub struct JobBrief {
     pub by: String,
     pub exit_code: Option<i32>,
     pub message: String,
-    /// 起停类任务的进度（从服务状态推出来，不解析文字输出）；别的任务是 `null`。
+    /// 起停类任务的进度（从服务状态推出来，不解析文字输出）；新建站点的任务报自己拷到第几个文件；别的任务是 `null`。
     pub progress: Option<JobProgress>,
 }
 
