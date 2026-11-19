@@ -2303,6 +2303,85 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   eq('站点向导 网页片段里不再有 reset_work 和那个勾选框', fs.readdirSync(build).filter(n => /reset[-_]work/.test(read(n))).join(','), '');
 }
 
+// ── 站点维度（Spec 042）：sitePath 怎么改写路径，api() 什么时候改写（fetch 是假的，发出去的地址都记下来） ──
+{
+  const core = read('c1-core.js');
+  const OTHER = 'http://10.0.0.9:8600';
+  const sent = [];
+  let answer = () => ({ status: 200, ok: true, text: async () => '{"schema":1}' });
+  const sx = vm.createContext({
+    location: { origin: 'http://10.0.0.5:8600' },
+    URL,
+    activeBase: '',
+    curSite: '',
+    needsToken: false,
+    getTokenForBase: b => (b ? 'tok-other' : 'tok-here'),
+    renderConn: () => {},
+    openTokenModal: () => {},
+    fetch: async (url, o) => { sent.push({ url, o }); return answer(); }
+  });
+  vm.runInContext(grab(read('c0-servers.js'), 'normalizeServerBase'), sx);
+  vm.runInContext(grab(core, 'sitePath'), sx);
+  vm.runInContext(grab(core, 'api'), sx);
+  const sp = sx.sitePath;
+  const odd = '二期 A%?#';
+
+  eq('sitePath 默认站点（名字是空的）：路径原样', sp('/v1/status?since=3', ''), '/v1/status?since=3');
+  eq('sitePath 没给站点：路径原样', sp('/v1/status', undefined), '/v1/status');
+  eq('sitePath 带站点：插在 /v1/ 后面', sp('/v1/status', 'PLANT-B'), '/v1/sites/PLANT-B/status');
+  eq('sitePath 查询串原样', sp('/v1/status?since=3&summary=1', 'PLANT-B'), '/v1/sites/PLANT-B/status?since=3&summary=1');
+  eq('sitePath 多段的路径', sp('/v1/jobs/7/output?after=0&max=20', 'PLANT-B'), '/v1/sites/PLANT-B/jobs/7/output?after=0&max=20');
+  eq('sitePath 名字里的中文、空格、百分号、问号、井号：编码后只占一段', sp('/v1/config', odd), '/v1/sites/%E4%BA%8C%E6%9C%9F%20A%25%3F%23/config');
+  eq('sitePath 名字里就算有斜杠也只占一段', sp('/v1/config', 'a/b'), '/v1/sites/a%2Fb/config');
+  eq('sitePath ping 没有带站点的写法', sp('/v1/ping', 'PLANT-B'), '/v1/ping');
+  eq('sitePath 站点清单没有带站点的写法', sp('/v1/sites', 'PLANT-B'), '/v1/sites');
+  eq('sitePath 新建站点的缺省值没有带站点的写法', sp('/v1/sites/new-defaults', 'PLANT-B'), '/v1/sites/new-defaults');
+  eq('sitePath 已经带着站点的路径不再套一层', sp('/v1/sites/A/status?since=3', 'PLANT-B'), '/v1/sites/A/status?since=3');
+  eq('sitePath 只是名字以 ping、sites 开头的接口照样改写', sp('/v1/pingx', 'B') + ' ' + sp('/v1/sitesx/1', 'B'), '/v1/sites/B/pingx /v1/sites/B/sitesx/1');
+  eq('sitePath 升级那一组也改写（漏写 site 的会被代理拒绝，不会悄悄落到默认站点上）', sp('/v1/upgrade/inventory', 'B') + ' ' + sp('/v1/services/versions', 'B'),
+    '/v1/sites/B/upgrade/inventory /v1/sites/B/services/versions');
+  eq('sitePath 不是 /v1/ 下的路径不动', sp('/setup.html', 'B') + ' ' + sp('/v10/status', 'B'), '/setup.html /v10/status');
+
+  asyncCases.push(async () => {
+    const last = () => sent[sent.length - 1];
+    await sx.api('/v1/status');
+    eq('api 默认站点：路径原样', last().url, '/v1/status');
+    sx.curSite = 'PLANT-B';
+    await sx.api('/v1/status?since=3');
+    eq('api 发往当前服务器：按当前站点改写', last().url, '/v1/sites/PLANT-B/status?since=3');
+    await sx.api('/v1/config', {}, '');
+    eq('api 调用处把当前服务器原样传回来：照样改写', last().url, '/v1/sites/PLANT-B/config');
+    await sx.api('/v1/config', {}, 'http://10.0.0.5:8600');
+    eq('api 传的是本页自己的地址：也是当前服务器', last().url, '/v1/sites/PLANT-B/config');
+    await sx.api('/v1/status', {}, OTHER);
+    eq('api 发往别的服务器：不改写', last().url, OTHER + '/v1/status');
+    await sx.api('/v1/status', { site: 'C' }, OTHER);
+    eq('api 发往别的服务器、调用处写明了站点：按写明的', last().url, OTHER + '/v1/sites/C/status');
+    await sx.api('/v1/jobs', { method: 'POST', body: '{}', site: '', silentAuth: true });
+    eq('api 调用处写明默认站点：发往当前服务器也不改写', last().url, '/v1/jobs');
+    eq('api site、silentAuth 不传给 fetch，别的原样', ['site' in last().o, 'silentAuth' in last().o, last().o.method, last().o.body].join('|'), 'false|false|POST|{}');
+    await sx.api('/v1/config', { site: 'C' });
+    eq('api 调用处写明另一个站点：按写明的，不按当前站点', last().url, '/v1/sites/C/config');
+    await sx.api('/v1/ping');
+    await sx.api('/v1/sites');
+    eq('api ping 和站点清单不带站点', sent.slice(-2).map(s => s.url).join(' '), '/v1/ping /v1/sites');
+    eq('api 令牌按服务器取', sent.map(s => s.o.headers.Authorization).filter((v, i, a) => a.indexOf(v) === i).join('|'), 'Bearer tok-here|Bearer tok-other');
+
+    sx.activeBase = OTHER;
+    await sx.api('/v1/status');
+    eq('api 当前服务器是另一台：带那台的地址和当前站点', last().url, OTHER + '/v1/sites/PLANT-B/status');
+    await sx.api('/v1/status', {}, OTHER + '/');
+    eq('api 地址写法不同（结尾多个斜杠）也认得是当前服务器', last().url, OTHER + '/v1/sites/PLANT-B/status');
+    await sx.api('/v1/status', {}, '');
+    eq('api 这时发往本页所在的服务器：算别的服务器，不改写', last().url, '/v1/status');
+
+    answer = () => ({ status: 404, ok: false, text: async () => '{"schema":1,"error":"site_not_found","message":"没有这个站点"}' });
+    let caught = null;
+    try { await sx.api('/v1/status'); } catch (e) { caught = e; }
+    eq('api 站点不在：错误里带着状态码和错误码', caught && [caught.status, caught.code, caught.message].join('|'), '404|site_not_found|没有这个站点');
+  });
+}
+
 // ── 增量任务页（Spec 041）：样例就是 deploy-dash-proto 的 jobs-summary-progress.json，代理发什么网页就读什么 ──
 {
   const qx = { console };

@@ -444,17 +444,36 @@ function saveToken() {
 }
 
 // =========================================================================
+// 站点维度（Spec 042）：一台服务器上可以有几个站点，请求靠路径区分是哪一个
+// =========================================================================
+// 纯函数，不碰页面和网络。/v1/<其余> → /v1/sites/<站点>/<其余>，查询串原样；site 为空（默认站点）路径原样。
+// /v1/ 下的除了没有带站点写法的那两个，一律改写，升级那一组也不例外：它只对默认站点开放，
+// 带着别的站点去会被代理拒绝（501）。要固定走默认站点的调用在调用处写明 site: ''，
+// 漏写的只会被拒绝，不会在看着一个站点的时候悄悄改到另一个站点上。
+function sitePath(path, site) {
+  if (!site || !path.startsWith('/v1/')) return path;
+  const bare = path.split('?')[0];
+  // 这两个没有带站点的写法（带了是 404）：问的是代理自己，或者这台机器上有哪些站点。已经带着站点的路径也走这里，不再套一层
+  if (['/v1/ping', '/v1/sites'].some(p => bare === p || bare.startsWith(p + '/'))) return path;
+  return '/v1/sites/' + encodeURIComponent(site) + path.slice(3);
+}
+
+// =========================================================================
 // HTTP API（统一带 X-Client: web-dashboard）
 // =========================================================================
+// opts.site：这次请求指哪个站点（'' 是默认站点）。没写的，发往当前服务器就按当前站点；
+// 发往别的服务器（向导、导入、探测）不改写，那边有哪些站点和这边记着的当前站点没有关系。
 async function api(path, opts = {}, overrideBase = null, overrideToken = null) {
   let base = overrideBase !== null ? normalizeServerBase(overrideBase) : activeBase;
   if (base === location.origin) base = '';
   const tok = overrideToken !== null ? overrideToken : getTokenForBase(base);
+  const site = typeof opts.site === 'string' ? opts.site : (base === activeBase ? curSite : '');
   const headers = Object.assign({ 'Content-Type': 'application/json', 'X-Client': 'web-dashboard' }, opts.headers || {});
   if (tok) headers['Authorization'] = 'Bearer ' + tok;
   const fetchOpts = Object.assign({}, opts, { headers });
   delete fetchOpts.silentAuth;
-  const resp = await fetch((base || '') + path, fetchOpts);
+  delete fetchOpts.site;
+  const resp = await fetch((base || '') + sitePath(path, site), fetchOpts);
   if (resp.status === 401) {
     if (!opts.silentAuth && base === activeBase) {
       needsToken = true;
