@@ -15,6 +15,7 @@ pub use serde_json;
 
 mod common;
 mod jobs;
+mod level;
 mod logs;
 mod misc;
 mod release_order;

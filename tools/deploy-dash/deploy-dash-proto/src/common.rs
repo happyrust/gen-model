@@ -86,7 +86,7 @@ pub enum ReasonCode {
     Unknown,
 }
 
-/// 日志行的级别（代理按关键字猜的，同面板 `events::guess_level`）。
+/// 日志行的级别（代理按行内容猜的，规则见 `level.rs`，面板 `events::guess_level` 是同一份）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LogLevel {
@@ -99,15 +99,12 @@ pub enum LogLevel {
 }
 
 impl LogLevel {
-    /// 按行内关键字猜级别。和面板 `events::guess_level` 同一套规则（不同服务的日志格式不一样，是猜的）。
+    /// 按行内容猜级别（不同服务的日志格式不一样，是猜的），规则见 `level.rs`。
     pub fn guess(text: &str) -> LogLevel {
-        let upper = text.to_ascii_uppercase();
-        if upper.contains("ERROR") || upper.contains("ERRO ") || upper.contains("PANICKED") || text.contains("错误") || text.contains("失败") {
-            LogLevel::Error
-        } else if upper.contains("WARN") || text.contains("警告") || text.contains("告警") {
-            LogLevel::Warn
-        } else {
-            LogLevel::Info
+        match crate::level::guess(text) {
+            crate::level::Guess::Info => LogLevel::Info,
+            crate::level::Guess::Warn => LogLevel::Warn,
+            crate::level::Guess::Error => LogLevel::Error,
         }
     }
 }
