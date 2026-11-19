@@ -893,7 +893,7 @@ fn open_registered_sites(sh: &Arc<Shared>, shutdown: &watch::Receiver<bool>) {
     let reg = match sites::load_registry(&sh.cfg.root) {
         Ok(reg) => reg,
         Err(e) => {
-            sh.agent_log(LogLevel::Error, format!("{e}。这次先当这台机器只有安装根一个站点；登记表没有动，修好后重起代理"));
+            sh.agent_log(LogLevel::Error, format!("{e}。这次先当这台机器只有安装根一个站点；登记表没有动，修好后重启代理"));
             return;
         }
     };
@@ -1311,7 +1311,7 @@ async fn site_by_segment(sh: &Arc<Shared>, seg: &str) -> Result<Arc<Site>, Respo
     match registered {
         Some((_, _, Some(site))) => return Ok(site),
         Some((name, dir, None)) => {
-            let msg = format!("站点「{name}」登记着，但它的文件夹不在了（{}\\{dir}）：把文件夹放回原处，再重起代理", sites::SITES_DIR);
+            let msg = format!("站点「{name}」登记着，但它的文件夹不在了（{}\\{dir}）：把文件夹放回原处，再重启代理", sites::SITES_DIR);
             return Err(err(404, proto::site_error_code::SITE_NOT_FOUND, msg));
         }
         None => {}

@@ -2889,7 +2889,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     [gone('B', { status: 404 }), gone('B', { status: 500, code: 'internal' }), gone('B', { status: 409, code: 'site_exists' }), gone('B', null), gone('B', new Error('网络断了'))].join('|'),
     'false|false|false|false|false');
   eq('站点打不开 site_not_found：照用代理说的原因', sv.siteGoneWhy({ status: 404, code: 'site_not_found', message: '这台机器上没有叫「B」的站点' }), '这台机器上没有叫「B」的站点');
-  eq('站点打不开 老代理：说它只有默认站点', sv.siteGoneWhy({ status: 404, code: 'not_found', message: '没有这个接口' }), '这台服务器上的代理版本较老，只有默认站点');
+  eq('站点打不开 老代理：说它只有默认站点', sv.siteGoneWhy({ status: 404, code: 'not_found', message: '没有这个接口' }), '这台服务器上的代理版本较旧，只有默认站点');
   sv.curSite = 'PLANT-B';
   sv.leaveLostSite('这台机器上没有叫「PLANT-B」的站点');
   eq('站点打不开 提示是原因加一句「已回到默认站点」，然后换到默认站点', toasts.join() + ' / ' + switches.join(), 'warn|这台机器上没有叫「PLANT-B」的站点。已回到默认站点 / |-|');
