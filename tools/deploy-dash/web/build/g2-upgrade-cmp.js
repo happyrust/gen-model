@@ -1,6 +1,9 @@
 // =========================================================================
 // 升级密钥本地核对、版本探测与对比/暂存/清理
 // =========================================================================
+// 版本对比和升级这一组（/v1/upgrade/*、/v1/services/*，以及升级、回滚这几种任务）只对默认站点开放（规范 042）：
+// 这里和 g3 里的请求一律写明 site: ''，不跟着当前站点改写路径——签名签的也是不带站点的那条路径。
+// 看着别的站点时这些入口是置灰的（upgradeOffWhy），弹窗打不开；弹窗开着时换服务器，落在那台的默认站点上（switchTargetServer）。
 const SVC_DEFAULT_FILE = {
   database: 'surreal.exe',
   backend: 'aios-database.exe',
@@ -69,7 +72,7 @@ async function loadUpgradeInventory() {
   const base = activeBase, ep = switchEpoch;
   const key = base || '';
   try {
-    const res = await api('/v1/upgrade/inventory?files=0', { silentAuth: true }, base);
+    const res = await api('/v1/upgrade/inventory?files=0', { silentAuth: true, site: '' }, base);
     if (base !== activeBase || ep !== switchEpoch) return;
     upgradeInventory[key] = res;
   } catch (e) {
@@ -86,7 +89,7 @@ async function loadUpgradeHistory() {
   const base = activeBase, ep = switchEpoch;
   const key = base || '';
   try {
-    const res = await api('/v1/upgrade/history?limit=10', { silentAuth: true }, base);
+    const res = await api('/v1/upgrade/history?limit=10', { silentAuth: true, site: '' }, base);
     if (base !== activeBase || ep !== switchEpoch) return;
     upgradeHistory[key] = (res && Array.isArray(res.items)) ? res.items : [];
   } catch (_) {
@@ -238,12 +241,16 @@ function renderCompareServerSelects() {
   const tipText = eff
     ? (eff.role === 'target' ? `正在对比待升级服务器 ${eff.host} 的四个服务版本` : `正在与参考服务器 ${eff.host} 对比四个服务版本`)
     : '选择或添加一台服务器，实时对比双方四个服务的版本号与哈希';
+  // 看着默认站点以外的站点：「服务」卡片上那个下拉框停用（对比的是装在默认站点的版本），提示换成原因；弹窗里那个不动
+  const why = upgradeOffWhy();
   for (const id of ['cmp-server-select', 'up-peer-select']) {
     const sel = byId(id);
     if (!sel) continue;
     if (sel._h !== html) { sel.innerHTML = html; sel._h = html; }
     sel.value = curVal;
-    setTip(sel.parentElement, tipText);
+    const off = id === 'cmp-server-select' && !!why;
+    if (!!sel.disabled !== off) sel.disabled = off;
+    setTip(sel.parentElement, off ? why : tipText);
   }
 }
 
@@ -314,7 +321,8 @@ function updatePeerCompareSummary() {
 async function loadPeerServerVersions(silent = true) {
   renderCompareServerSelects();
   const saved = loadSavedServers();
-  const target = resolveEffectivePeerServer(activeBase, cmpServerPref, saved, location.origin);
+  // 看着默认站点以外的站点时不对比（没有这个站点的版本可比），和选了「不对比」一样，不发请求
+  const target = upgradeOffWhy() ? null : resolveEffectivePeerServer(activeBase, cmpServerPref, saved, location.origin);
   if (!target) {
     peerCompare = { base: null, host: '', role: '', loading: false, err: '', services: {}, runServices: {} };
     updatePeerCompareSummary();
@@ -326,9 +334,10 @@ async function loadPeerServerVersions(silent = true) {
   peerCompare = { base: target.base, host: target.host, role: target.role, loading: true, err: '', services: {}, runServices: {} };
   updatePeerCompareSummary();
   try {
+    // 比的是对方的默认站点：版本和状态都不带站点
     const [verRes, stRes] = await Promise.all([
-      api('/v1/services/versions', { silentAuth: true }, target.base),
-      api('/v1/status?summary=1', { silentAuth: true }, target.base).catch(() => null)
+      api('/v1/services/versions', { silentAuth: true, site: '' }, target.base),
+      api('/v1/status?summary=1', { silentAuth: true, site: '' }, target.base).catch(() => null)
     ]);
     const nowEff = resolveEffectivePeerServer(activeBase, cmpServerPref, loadSavedServers(), location.origin);
     if (ep !== switchEpoch || !nowEff || nowEff.base !== target.base) return;
@@ -375,9 +384,11 @@ function switchToPeerServerUpgrade() {
 }
 
 async function loadServiceVersions(silent = true) {
+  // 默认站点以外的站点读不到这一项（代理回 501）：不发请求，版本那一格只显示状态里报的运行版本
+  if (upgradeOffWhy()) return;
   const base = activeBase, ep = switchEpoch;
   try {
-    const res = await api('/v1/services/versions', {}, base);
+    const res = await api('/v1/services/versions', { site: '' }, base);
     if (base !== activeBase || ep !== switchEpoch) return;
     if (res && Array.isArray(res.services)) {
       const next = {};

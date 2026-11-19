@@ -1358,7 +1358,10 @@ function svcRow(s, st, ctx) {
   const t0 = parseTs(s.started_at);
   const c5 = proc && !isNaN(t0) ? `<span data-tip="起于 ${esc(fmtDateTime(s.started_at))}">${esc(fmtDur(srvNow() - t0))}</span>` : dash;
 
-  const c6 = renderServiceVersionCell(s, svcVersions[s.name], localComparisons[s.name], svcCompareMap[s.name], ctx, peerCompare);
+  // 默认站点以外的站点（规范 042）：版本对比和升级不对它开放，这一格只写状态里报的运行版本，不画点了去升级的标签
+  const c6 = upgradeOffWhy()
+    ? renderServiceVersionCell(s, null, null, null, ctx, null)
+    : renderServiceVersionCell(s, svcVersions[s.name], localComparisons[s.name], svcCompareMap[s.name], ctx, peerCompare);
 
   const canStop = canStopSingleService();
   const stopBlocked = hasProc(s) && !canStop;
@@ -1439,9 +1442,12 @@ function openSvcMenu(name, anchor) {
     if (hasProc(s)) items.push(`<button type="button" class="pop-item danger" role="menuitem"${stopOff} data-pop-act="stop" data-svc="${n}">${icon('square')}停止…</button>`);
   }
   const downOff = (cs === 'error' || cs === 'token') ? ` aria-disabled="true" data-tip="${esc(busyTip)}"` : '';
+  // 看着默认站点以外的站点：置灰，提示说明升级只对默认站点
+  const upWhy = upgradeOffWhy();
+  const upOff = upWhy ? ` aria-disabled="true" data-tip="${esc(upWhy)}"` : downOff;
   items.push('<div class="pop-sep"></div>');
   items.push(`<button type="button" class="pop-item" role="menuitem" data-pop-act="config" data-svc="${n}">${icon('gear')}设置…</button>`);
-  items.push(`<button type="button" class="pop-item" role="menuitem"${downOff} data-pop-act="upgrade" data-svc="${n}">${icon('upgrade')}版本与升级…</button>`);
+  items.push(`<button type="button" class="pop-item" role="menuitem"${upOff} data-pop-act="upgrade" data-svc="${n}">${icon('upgrade')}版本与升级…</button>`);
   Pop.open(anchor, items.join(''), { align: 'end', role: 'menu' });
 }
 

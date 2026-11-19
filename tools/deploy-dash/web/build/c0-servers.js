@@ -445,6 +445,7 @@ function renderServerSelect() {
   if (lbl) lbl.textContent = cfgTargetText();
   if (typeof renderCompareServerSelects === 'function') renderCompareServerSelects();
   renderSiteSelect();
+  renderUpgradeEntries();
   renderFleetSidebar();
 }
 
@@ -614,6 +615,7 @@ function siteKidsHtml() {
     const tip = [
       '站点 ' + title + (many && row.is_default ? '（默认站点，装在安装目录里）' : ''),
       p ? `端口：数据库 ${p.database} · 后端 ${p.backend} · rs-server ${p.rs_server} · 前端 ${p.frontend}` : '',
+      row.version ? '程序版本 ' + row.version : '',
       info.full || info.word || '',
       gone ? '把它的文件夹放回原处，再重起代理' : ''
     ].filter(Boolean).join('\n');
@@ -653,11 +655,36 @@ function cfgTargetText() {
   return shownSites().length > 1 ? srv + ' · 站点 ' + (curSiteName() || '（未配置）') : srv;
 }
 
+// 版本对比和升级这一组只对默认站点开放（规范 042：每个站点各带一份程序，升级换的是安装目录里默认站点那一份；
+// 带着别的站点去请求，代理回 501）。看着别的站点时返回一句原因：相关入口置灰并拿它当提示，也不去读读不到的版本信息。
+// 看着默认站点（只有一个站点、老代理都是这种）返回空串，和以前一样
+function upgradeOffWhy() {
+  return curSite ? '升级目前只对默认站点开放。这个站点用的是新建时拷过来的那份程序，暂时不能在这里升级。' : '';
+}
+function upgradeModalOpen() {
+  const m = byId('svc-upgrade-modal');
+  return !!m && !m.classList.contains('hidden');
+}
+
+// 「服务」卡片右上角那几个和版本、升级有关的按钮：看着默认站点以外的站点时置灰，提示换成原因；升级弹窗里那行说明也跟着重画。
+// 旁边的对比服务器下拉框由 renderCompareServerSelects 管（换服务器、换站点都会重画它）
+const UPGRADE_ENTRY_TIPS = {
+  'btn-pkg-compare': '选一个本地发布包目录，和服务器上装的版本逐个对比',
+  'btn-open-upgrade': '',
+  'btn-refresh-versions': '刷新当前与对比服务器的版本信息'
+};
+function renderUpgradeEntries() {
+  const why = upgradeOffWhy();
+  for (const id of Object.keys(UPGRADE_ENTRY_TIPS)) setOff(id, !!why, why || UPGRADE_ENTRY_TIPS[id]);
+  if (typeof renderUpgradeSiteNote === 'function') renderUpgradeSiteNote();
+}
+
 // 站点清单或当前站点变了：重画和站点有关的几处（不动服务器下拉框，免得正展开着被重画）
 function renderSiteLevel() {
   const lbl = byId('cfg-target-label');
   if (lbl) lbl.textContent = cfgTargetText();
   renderSiteSelect();
+  renderUpgradeEntries();
   renderFleetSidebar();
 }
 
@@ -782,8 +809,11 @@ async function probeAllSites() {
 }
 
 // 换一台服务器，或者在同一台服务器上换一个站点（site 给了值）：旧的那边在路上的请求全部作废，界面回到「正在读取」。
-// site 没给：看这台服务器上次看的那个站点；给了（'' 是默认站点）：看指定的，并记下来
+// site 没给：看这台服务器上次看的那个站点；给了（'' 是默认站点）：看指定的，并记下来。
+// 升级弹窗开着的时候换服务器（在弹窗里换目标服务器、连另一台、导入站点都走到这里）没指明站点的一律看默认站点：
+// 升级只对默认站点，不能弹窗还开着、页面却落在那台上次看的另一个站点上
 function switchTargetServer(base, tok, site) {
+  if (site === undefined && upgradeModalOpen()) site = '';
   histSave();
   let nextBase = normalizeServerBase(base);
   if (nextBase === location.origin) nextBase = '';
