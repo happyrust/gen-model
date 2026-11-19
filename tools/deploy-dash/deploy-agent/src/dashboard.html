@@ -7038,14 +7038,18 @@ function siteProjectFolder() {
   return byId('site-dir').value.trim() || byId('site-name').value.trim();
 }
 
-function resetSitePicks() {
-  siteProjSeq++;
+function clearSiteMdbs() {
   siteMdbSeq++;
-  siteProjects = [];
   siteMdbs = [];
-  fillSitePick('site-name-pick', [], '');
   fillSitePick('site-mdb-pick', [], '');
   setSiteFieldMsg('site-mdb-msg', '', '');
+}
+
+function resetSitePicks() {
+  siteProjSeq++;
+  siteProjects = [];
+  fillSitePick('site-name-pick', [], '');
+  clearSiteMdbs();
 }
 
 async function loadSiteProjects() {
@@ -7056,6 +7060,8 @@ async function loadSiteProjects() {
   const { base, tok, raw } = getSiteTarget();
   if (!root || (raw && !base && raw !== 'local' && raw !== 'current')) return loadSiteMdbs();
   const ep = switchEpoch;
+  // 根目录里一个工程都认不出、或根目录本身不对（4xx）时，所填工程也读不出 MDB，MDB 那行就不再跟着报一遍。
+  let readMdbs = true;
   try {
     const r = await api('/v1/e3d/projects?root=' + encodeURIComponent(root), { silentAuth: true }, base, tok);
     if (seq !== siteProjSeq || ep !== switchEpoch) return;
@@ -7064,12 +7070,17 @@ async function loadSiteProjects() {
     fillSitePick('site-name-pick', list.map(p => [p.name, p.code ? `${p.name}（${p.code}）` : p.name]), `选工程（${list.length} 个）`);
     syncSiteProjectPick();
     if (list.length) setSiteFieldMsg('site-probe-msg', 'ok', `✓ 找到 ${list.length} 个 E3D 工程，可在「工程名称」右边下拉选`);
-    else setSiteFieldMsg('site-probe-msg', 'warn', '这个目录下没找到 E3D 工程（工程文件夹里要有 xxx000\\xxxsys）；E3D 根目录要填各工程文件夹的上一级');
+    else {
+      readMdbs = false;
+      setSiteFieldMsg('site-probe-msg', 'warn', '这个目录下没找到 E3D 工程（工程文件夹里要有 xxx000\\xxxsys）；E3D 根目录要填各工程文件夹的上一级');
+    }
   } catch (e) {
     if (seq !== siteProjSeq || ep !== switchEpoch) return;
     if (!(e && e.status === 404)) setSiteFieldMsg('site-probe-msg', 'err', '✕ 列工程失败: ' + e.message);
+    readMdbs = !(e && e.status >= 400 && e.status < 500);
   }
-  loadSiteMdbs();
+  if (readMdbs) loadSiteMdbs();
+  else clearSiteMdbs();
 }
 
 function syncSiteProjectPick() {
@@ -7090,10 +7101,8 @@ function pickSiteProject(name) {
 }
 
 async function loadSiteMdbs() {
-  const seq = ++siteMdbSeq;
-  siteMdbs = [];
-  fillSitePick('site-mdb-pick', [], '');
-  setSiteFieldMsg('site-mdb-msg', '', '');
+  clearSiteMdbs();
+  const seq = siteMdbSeq;
   const root = byId('site-e3d-root').value.trim();
   const folder = siteProjectFolder();
   const { base, tok, raw } = getSiteTarget();

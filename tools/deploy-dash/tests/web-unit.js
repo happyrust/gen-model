@@ -1926,7 +1926,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     siteProjects: [],
     siteMdbs: []
   });
-  for (const name of ['setSiteFieldMsg', 'fillSitePick', 'siteProjectFolder', 'resetSitePicks', 'loadSiteProjects', 'syncSiteProjectPick',
+  for (const name of ['setSiteFieldMsg', 'fillSitePick', 'siteProjectFolder', 'clearSiteMdbs', 'resetSitePicks', 'loadSiteProjects', 'syncSiteProjectPick',
     'onSiteProjectEdited', 'pickSiteProject', 'loadSiteMdbs', 'syncSiteMdbPick', 'pickSiteMdb']) {
     vm.runInContext(grab(src, name), sc);
   }
@@ -1986,10 +1986,27 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     reply = p => (p.startsWith('/v1/e3d/projects') ? { schema: 1, root: 'D:\\E3D', projects: [] } : fail(400, 'YCYK 里没找到 E3D 系统库（xxx000\\xxxsys）'));
     el('site-dir').value = '';
     el('site-name').value = 'YCYK';
+    calls.length = 0;
     await sc.loadSiteProjects();
     await tick();
     eq('e3d 下拉 根目录下没工程：提示填上一级', el('site-probe-msg').className + '|' + el('site-probe-msg').textContent.startsWith('这个目录下没找到 E3D 工程'), 'field-msg warn|true');
+    eq('e3d 下拉 根目录下没工程：不再读 MDB、MDB 那行不重复报错', [calls.length, hidden('site-mdb-pick-wrap'), msg('site-mdb-msg')].join('|'), '1|true|field-msg|');
+    sc.onSiteProjectEdited();
+    await tick();
     eq('e3d 下拉 读 MDB 出错：照实报', msg('site-mdb-msg'), 'field-msg err|✕ 读 MDB 失败: YCYK 里没找到 E3D 系统库（xxx000\\xxxsys）');
+
+    calls.length = 0;
+    reply = p => (p.startsWith('/v1/e3d/projects') ? fail(400, '读不了这个目录：系统找不到指定的路径。 (os error 3)') : { schema: 1, project: 'YCYK', mdbs: ['ALL'] });
+    await sc.loadSiteProjects();
+    await tick();
+    eq('e3d 下拉 根目录不对（4xx）：根目录那行报错、不再读 MDB', [msg('site-probe-msg'), calls.length, hidden('site-mdb-pick-wrap'), el('site-mdb-msg').textContent].join('|'),
+      'field-msg err|✕ 列工程失败: 读不了这个目录：系统找不到指定的路径。 (os error 3)|1|true|');
+
+    calls.length = 0;
+    reply = p => (p.startsWith('/v1/e3d/projects') ? fail(504, '10 秒内没列完（可能是掉线的网络盘）') : { schema: 1, project: 'YCYK', mdbs: ['ALL'] });
+    await sc.loadSiteProjects();
+    await tick();
+    eq('e3d 下拉 列工程超时：照样读所填工程的 MDB', [calls.length, opts('site-mdb-pick')].join('|'), '2|=选 MDB（1 个）,ALL=ALL');
 
     calls.length = 0;
     el('site-e3d-root').value = '';
