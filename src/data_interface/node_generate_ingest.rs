@@ -1067,6 +1067,72 @@ fn push_recent(recent: &mut VecDeque<RecentJudgement>, judgement: RecentJudgemen
     recent.push_back(judgement);
 }
 
+/// 此刻带着节点来源标记的库，每库一条（spec 041 T406，D3 的口径）：队列快照与 `/health` 的同名块共用。
+///
+/// `state`：`running`（在跑）/ `waiting_prerequisites`（被阶段闸挡着，或带出的系统库还没跑完）/ `queued`。
+/// `prerequisites` 按带出时记下的系统库任务号逐个查任务行：成了（含 `partial`）算 `done`，败了算 `failed`，
+/// 在跑的报 `running_dbnum`；任务行已经不在的按做完算——登记表只挤掉收了尾的行。
+fn active_libraries(
+    rows: &[crate::data_interface::batch_scheduler::QueueRow],
+    origin_of: impl Fn(&crate::data_interface::batch_scheduler::QueueRow) -> Option<NodeOrigin>,
+    registry: &crate::data_interface::task_registry::TaskRegistry,
+) -> Vec<serde_json::Value> {
+    use crate::data_interface::task_registry::TaskState;
+
+    rows.iter()
+        .filter_map(|row| {
+            let running = row.state == "running";
+            let origin = origin_of(row)?;
+            let (mut done, mut failed, mut running_dbnum) = (0usize, 0usize, None);
+            for (dbnum, task_id) in &origin.prerequisites {
+                match registry.get(task_id).map(|entry| entry.state) {
+                    None | Some(TaskState::Succeeded | TaskState::Partial) => done += 1,
+                    Some(TaskState::Failed) => failed += 1,
+                    Some(TaskState::Running) => {
+                        running_dbnum.get_or_insert(*dbnum);
+                    }
+                    Some(TaskState::Queued | TaskState::Yielded) => {}
+                }
+            }
+            let pending = origin.prerequisites.len() - done - failed;
+            let state = if running {
+                "running"
+            } else if row.blocked_by_phase.is_some() || pending > 0 {
+                "waiting_prerequisites"
+            } else {
+                "queued"
+            };
+            Some(serde_json::json!({
+                "dbnum": row.dbnum,
+                "task_id": row.task_id,
+                "origin_refno": origin.refno,
+                "requested_at": origin.requested_at,
+                "state": state,
+                "prerequisites": {
+                    "total": origin.prerequisites.len(),
+                    "done": done,
+                    "failed": failed,
+                    "running_dbnum": running_dbnum,
+                },
+            }))
+        })
+        .collect()
+}
+
+/// `GET /api/v1/queue` 里的 `node_generate_ingest` 块（spec 041 T406）：只有 `active`，与 `/health` 同名块同一个构造函数。
+pub fn queue_block() -> serde_json::Value {
+    use crate::data_interface::batch_scheduler::BatchScheduler;
+    use crate::data_interface::task_registry::TaskRegistry;
+
+    let scheduler = BatchScheduler::global();
+    let origin_of = |row: &crate::data_interface::batch_scheduler::QueueRow| {
+        scheduler.node_origin_of(row.dbnum, row.state == "running")
+    };
+    serde_json::json!({
+        "active": active_libraries(&scheduler.snapshot(), origin_of, TaskRegistry::global()),
+    })
+}
+
 /// `/health.node_generate_ingest`（FR-033）：开关、本形态适不适用、此刻带着节点标记在跑 / 在等的库（被哪个阶段、
 /// 哪些前置库批次挡着）、队列暂停而有放行的批次在跑时写明（US2 场景 5）、最近几次判定与它们任务的当前状态。
 /// 只读进程内的队列、阶段协调器与任务登记表，不碰库。
@@ -1132,6 +1198,11 @@ pub fn health_block() -> serde_json::Value {
         "applicable": !crate::options::data_face().is_read_through(),
         "queue_paused": paused,
         "released": released,
+        "active": active_libraries(
+            &rows,
+            |row| scheduler.node_origin_of(row.dbnum, row.state == "running"),
+            registry,
+        ),
         "blockers": blockers,
         "running_under_pause": running_under_pause,
         "note": running_under_pause
@@ -2016,7 +2087,8 @@ mod tests {
     }
 
     /// FR-005 / FR-042：判定、只读检查与新接口的编排只有 `fast_model/node_model_status.rs` 在调；
-    /// `handlers.rs`（节点生成接口在那里）只在 `/health` 的两套应答里各读一次本功能块，别处不碰它。
+    /// `handlers.rs`（节点生成接口在那里）只在 `/health` 的两套应答里各读一次本功能块、在队列快照里读一次
+    /// 进行中的库（T406），别处不碰它。
     #[test]
     fn only_the_precheck_calls_the_judgement() {
         let calls = [
@@ -2028,9 +2100,14 @@ mod tests {
         assert_eq!(files_mentioning(&calls), ["fast_model/node_model_status.rs"]);
         let handlers = include_str!("../web_service/handlers.rs");
         let health = concat!("\"node_generate_ingest\": crate::data_interface::", "node_generate_ingest::health_block()");
+        let queue = concat!("\"node_generate_ingest\": crate::data_interface::", "node_generate_ingest::queue_block()");
         assert_eq!(handlers.matches(health).count(), 2, "库连得上 / 断开两套 /health 应答各写一次");
+        assert_eq!(handlers.matches(queue).count(), 1, "队列快照写一次");
         assert!(
-            !handlers.replace(health, "").contains("node_generate_ingest"),
+            !handlers
+                .replace(health, "")
+                .replace(queue, "")
+                .contains("node_generate_ingest"),
             "节点生成接口不判、不排（FR-042、FR-052）"
         );
     }
@@ -2247,6 +2324,101 @@ mod tests {
         assert_eq!(refused.intent, Some(Intent::Incremental), "没落到批次时仍报扫描判出的类型");
     }
 
+    /// Spec 041 T406：带出的库一条一条列出，系统库按任务行的状态数——成（含 partial）、败、在跑的报库号，
+    /// 任务行已经被挤掉的按做完算；系统库没跑完或被阶段闸挡着写「等系统库」，没带标记的行不列。
+    #[test]
+    fn active_libraries_count_prerequisites_by_task_state() {
+        use crate::data_interface::batch_scheduler::QueueRow;
+        use crate::data_interface::task_registry::{TaskRegistry, TaskState};
+
+        let registry = TaskRegistry::default();
+        for (task_id, dbnum) in [
+            ("db-ok", 1112),
+            ("db-partial", 1113),
+            ("db-bad", 1114),
+            ("db-run", 1115),
+            ("db-wait", 1116),
+        ] {
+            registry.insert_queued_batch(task_id, "P", dbnum, "CATA", 1, None, 2, None);
+        }
+        registry.finish("db-ok", TaskState::Succeeded, serde_json::json!({}));
+        registry.finish("db-partial", TaskState::Partial, serde_json::json!({}));
+        registry.finish("db-bad", TaskState::Failed, serde_json::json!({}));
+        registry.mark_started("db-run");
+
+        let row = |dbnum: u32, state: &'static str, blocked: Option<&'static str>| QueueRow {
+            task_id: format!("db-{dbnum}"),
+            dbnum,
+            db_type: "DESI".into(),
+            phase: "design",
+            epoch_id: 1,
+            blocked_by_phase: blocked,
+            intent: "apply_window",
+            reinit_trigger: None,
+            model_start_sesno: None,
+            state,
+            start_sesno: 1,
+            end_sesno: 2,
+        };
+        let origin = |prerequisites: Vec<(u32, String)>| NodeOrigin {
+            refno: "24381/535".into(),
+            requested_at: "2026-11-19T15:00:00+08:00".into(),
+            prerequisites,
+        };
+        let all = [
+            (1112, "db-ok"),
+            (1113, "db-partial"),
+            (1114, "db-bad"),
+            (1115, "db-run"),
+            (1116, "db-wait"),
+            (1117, "db-evicted"),
+        ]
+        .map(|(dbnum, task_id)| (dbnum, task_id.to_owned()))
+        .to_vec();
+        let rows = [
+            row(7997, "queued", None),
+            row(8000, "queued", None),
+            row(7998, "running", None),
+            row(7996, "queued", Some("catalogue")),
+            row(7995, "queued", None),
+        ];
+        let active = active_libraries(
+            &rows,
+            |row| match row.dbnum {
+                7997 => Some(origin(all.clone())),
+                7998 => Some(origin(Vec::new())),
+                7996 | 7995 => Some(origin(vec![(1112, "db-ok".to_owned())])),
+                _ => None,
+            },
+            &registry,
+        );
+        let state_of = |dbnum: u32| {
+            active
+                .iter()
+                .find(|library| library["dbnum"] == dbnum)
+                .map(|library| library["state"].clone())
+        };
+        assert_eq!(active.len(), 4, "没带标记的 8000 不列");
+        assert_eq!(state_of(8000), None);
+        assert_eq!(active[0]["origin_refno"], "24381/535");
+        assert_eq!(
+            active[0]["prerequisites"],
+            serde_json::json!({ "total": 6, "done": 3, "failed": 1, "running_dbnum": 1115 })
+        );
+        assert_eq!(state_of(7997), Some("waiting_prerequisites".into()));
+        assert_eq!(state_of(7998), Some("running".into()));
+        assert_eq!(
+            active[1]["prerequisites"],
+            serde_json::json!({ "total": 0, "done": 0, "failed": 0, "running_dbnum": null })
+        );
+        assert_eq!(
+            state_of(7996),
+            Some("waiting_prerequisites".into()),
+            "系统库都做完了，阶段闸还挡着"
+        );
+        assert_eq!(state_of(7995), Some("queued".into()));
+    }
+
     /// Spec 041 P3：`/health` 那一块的格子齐全；最近的判定只留 8 次，挨挤掉最早的。
     #[test]
     fn the_health_block_keeps_the_last_eight_judgements() {
@@ -2256,6 +2428,7 @@ mod tests {
             "applicable",
             "queue_paused",
             "released",
+            "active",
             "blockers",
             "running_under_pause",
             "note",
@@ -2263,6 +2436,7 @@ mod tests {
         ] {
             assert!(block.get(key).is_some(), "缺 {key}: {block}");
         }
+        assert!(queue_block()["active"].is_array());
 
         let mut ring = VecDeque::new();
         for dbnum in 1..=9 {

@@ -159,6 +159,9 @@ pub mod on_demand_model;
 /// 与入队前的只读检查，生成预检与 `POST /api/v1/node/data-ingest` 共用。
 pub mod node_generate_ingest;
 
+/// 整库解析保存那一趟的入库进度（Spec 041）：任务上下文里的一组计数 + 每秒抄进任务行的采样器。
+pub(crate) mod ingest_progress;
+
 /// 投影删除的入口：根锁 → 库级生成锁 → 结算受影响的根 → 墓碑 → 删除提交，锁序只在这里定。
 pub(crate) mod projection_removal;
 

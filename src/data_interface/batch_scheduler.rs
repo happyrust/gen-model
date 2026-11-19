@@ -122,6 +122,9 @@ struct RowMeta {
     catalogue_stamps: BTreeMap<u32, u32>,
     /// 见 [`NodeOrigin`]。并入时保留，截断窗口的余量行从运行行继承。
     node_origin: Option<NodeOrigin>,
+    /// 重扫发现的行（入队时 `hold`），还没有真实触发并进来过。只给面板的来源一格用（[`RowNotes`]）：
+    /// `held` 在空闲消化时会被放掉，放掉之后它仍然是巡检排出来的。
+    rescan: bool,
 }
 
 /// 人确认后从节点带出的入库批次（Spec 041）：哪个节点、什么时候要的，以及这次一并带出的前置库批次。
@@ -665,6 +668,9 @@ impl BatchScheduler {
                                     &mut meta.catalogue_stamps,
                                     &found.catalogue_stamps,
                                 );
+                                if !hold {
+                                    meta.rescan = false;
+                                }
                             }
                             if outcome == Enqueued::Merged {
                                 registry.replace_queued_range(
@@ -728,6 +734,7 @@ impl BatchScheduler {
                                     regen_roots: found.regen_roots.clone(),
                                     catalogue_stamps: found.catalogue_stamps.clone(),
                                     node_origin: None,
+                                    rescan: hold,
                                 },
                             );
                             // 新行的窗口从水位 + 1 起：同库上一条没收口的失败批次（水位没推进）必然被它重新覆盖，
@@ -1304,6 +1311,154 @@ impl BatchScheduler {
             })
             .collect()
     }
+
+    /// `GET /api/v1/queue` 的行（spec 041 T406）：[`Self::snapshot`] 的每一行按任务号并上任务行的进度格子
+    /// 与面板队列表的几格注记（[`RowNotes`]）。[`QueueRow`] 本身不加字段：日志与别的读者还是原来的形状。
+    pub fn panel_rows(&self, registry: &TaskRegistry) -> Vec<serde_json::Value> {
+        let notes = self.row_notes();
+        self.snapshot()
+            .iter()
+            .map(|row| {
+                panel_row(
+                    row,
+                    registry.get(&row.task_id).as_ref(),
+                    notes.get(&row.task_id),
+                )
+            })
+            .collect()
+    }
+
+    fn row_notes(&self) -> BTreeMap<String, RowNotes> {
+        let paused = self.is_paused();
+        let state = self.queue();
+        let exemptions = paused.then(|| PauseExemptions::of(&state));
+        let coordinator = InitializationCoordinator::global();
+        let mut blockers = None;
+        let mut notes = BTreeMap::new();
+        for b in &state.queue {
+            let running = b.state == BatchState::Running;
+            let Some(meta) = state.meta.get(&(b.dbnum, running)) else {
+                continue;
+            };
+            let blocked = b.epoch_id != 0
+                && !coordinator.allows_dbnum(b.phase, b.epoch_id, Some(b.dbnum));
+            let waiting_on = if blocked {
+                let blockers = blockers.get_or_insert_with(|| coordinator.snapshot().blocked_by);
+                waiting_on(&state.queue, b, blockers)
+            } else {
+                Vec::new()
+            };
+            let pause_release = exemptions
+                .as_ref()
+                .filter(|exemptions| !running && exemptions.admits(b))
+                .map(|exemptions| {
+                    if exemptions.tagged.contains(&b.dbnum) {
+                        "node_generate"
+                    } else {
+                        "prerequisite"
+                    }
+                });
+            notes.insert(
+                meta.task_id.clone(),
+                RowNotes {
+                    source: row_source(meta, b),
+                    origin_refno: meta.node_origin.as_ref().map(|origin| origin.refno.clone()),
+                    pause_release,
+                    waiting_on,
+                },
+            );
+        }
+        notes
+    }
+}
+
+/// 面板队列表在 [`QueueRow`] 之外要的几格（spec 041 §6），按任务号并进队列快照的行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RowNotes {
+    /// `node_generate` / `manual` / `rollback` / `rescan` / `trigger`，见 [`row_source`]。
+    source: &'static str,
+    /// 带出这一库的节点（行上有 [`NodeOrigin`] 时）。
+    origin_refno: Option<String>,
+    /// 队列暂停时这一排队行照样出队的缘由：`node_generate`（自己带着节点来源）/ `prerequisite`（阶段早于某条
+    /// 带标记的行）。没暂停、在跑的行都没有。
+    pause_release: Option<&'static str>,
+    /// 被阶段闸挡着时在等的库号（[`waiting_on`]）；没被挡是空。
+    waiting_on: Vec<u32>,
+}
+
+/// 这一行是怎么来的。节点带出优先（带出到重建行上也写节点），其次是重建行的「谁排的」，再是重扫发现、
+/// 还没有真实触发并进来的（面板写「巡检」），其余都是真实触发（保存事件 / 人工执行 / 余量续跑）。
+fn row_source(meta: &RowMeta, batch: &DataBatch) -> &'static str {
+    if meta.node_origin.is_some() {
+        "node_generate"
+    } else if let Some(trigger) = reinit_trigger(batch.intent, batch.reinit_requested) {
+        trigger
+    } else if meta.rescan {
+        "rescan"
+    } else {
+        "trigger"
+    }
+}
+
+/// 一条被阶段闸挡着的行在等谁：队里阶段比它早、还排着或在跑的库（挂起的不算，它们不会自己往前走），
+/// 加上协调器记着的、挡在它之前的库（失败 / 停放，[`InitializationCoordinator`] 快照的 `blocked_by`）。
+fn waiting_on(
+    queue: &[DataBatch],
+    row: &DataBatch,
+    blockers: &[crate::data_interface::initialization_phase::PhaseBlocker],
+) -> Vec<u32> {
+    let mut dbnums = queue
+        .iter()
+        .filter(|other| other.phase < row.phase && !other.held)
+        .map(|other| other.dbnum)
+        .chain(
+            blockers
+                .iter()
+                .filter(|blocker| blocker.phase < row.phase)
+                .filter_map(|blocker| blocker.dbnum),
+        )
+        .collect::<Vec<_>>();
+    dbnums.sort_unstable();
+    dbnums.dedup();
+    dbnums
+}
+
+/// 队列快照的一行并上任务行的格子与注记。缺席的格子不写（不写 `null`），与任务行自己的序列化同一口径。
+fn panel_row(
+    row: &QueueRow,
+    task: Option<&crate::data_interface::task_registry::TaskEntry>,
+    notes: Option<&RowNotes>,
+) -> serde_json::Value {
+    let mut value = serde_json::to_value(row).unwrap_or_default();
+    if let Some(task) = task {
+        let cells = [
+            ("stage", serde_json::json!(task.current_stage)),
+            ("started_at", serde_json::json!(task.started_at)),
+            ("data_progress", serde_json::json!(task.data_progress)),
+            ("units_done", serde_json::json!(task.units_done)),
+            ("total_units", serde_json::json!(task.total_units)),
+            ("units_failed", serde_json::json!(task.units_failed)),
+        ];
+        for (key, cell) in cells {
+            if !cell.is_null() {
+                value[key] = cell;
+            }
+        }
+    }
+    if let Some(notes) = notes {
+        value["source"] = serde_json::json!(notes.source);
+        if let Some(refno) = &notes.origin_refno {
+            value["origin"] = serde_json::json!("node_generate");
+            value["origin_refno"] = serde_json::json!(refno);
+        }
+        if let Some(release) = notes.pause_release {
+            value["pause_release"] = serde_json::json!(release);
+        }
+        if !notes.waiting_on.is_empty() {
+            value["waiting_on"] = serde_json::json!(notes.waiting_on);
+        }
+    }
+    value
 }
 
 /// 一个 dbnum 此刻在数据面上的处境。
@@ -2132,5 +2287,157 @@ mod tests {
             origin_in_detail(&registry, &remainder.info.task_id)["kind"],
             "node_generate"
         );
+    }
+
+    fn panel_row_of(rows: &[serde_json::Value], dbnum: u32) -> serde_json::Value {
+        rows.iter()
+            .find(|row| row["dbnum"] == dbnum)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Spec 041 §6：队列表的「来源」一格。重扫发现的写巡检，真实触发并进来之后改写触发；重建行写谁排的；
+    /// 节点带出优先，并写出节点号。
+    #[test]
+    fn queue_rows_say_where_they_came_from() {
+        let (scheduler, registry) = fresh();
+        scheduler.enqueue(&registry, &found(8001, 0, 5), true);
+        scheduler.enqueue(&registry, &found(8002, 0, 5), true);
+        scheduler.enqueue_live(&registry, &found(8002, 0, 6));
+        scheduler.enqueue_live(&registry, &found(8003, 0, 5));
+        scheduler.enqueue_live(
+            &registry,
+            &DiscoveredBatch {
+                reinit_requested: true,
+                ..reinit_found(8004, 3, 5)
+            },
+        );
+        scheduler.enqueue_live(&registry, &reinit_found(8005, 3, 5));
+        scheduler.enqueue_live(&registry, &found(7997, 0, 92));
+        scheduler.tag_node_origin(&registry, 7997, node_origin("24381/535"));
+
+        let rows = scheduler.panel_rows(&registry);
+        assert_eq!(rows.len(), 6, "8002 的两次并成一行");
+        let source = |dbnum: u32| panel_row_of(&rows, dbnum)["source"].clone();
+        assert_eq!(source(8001), "rescan");
+        assert_eq!(panel_row_of(&rows, 8001)["state"], "held");
+        assert_eq!(source(8002), "trigger", "真实触发并进重扫行之后不再是巡检");
+        assert_eq!(source(8003), "trigger");
+        assert_eq!(source(8004), "manual");
+        assert_eq!(source(8005), "rollback");
+        assert_eq!(source(7997), "node_generate");
+        assert_eq!(panel_row_of(&rows, 7997)["origin"], "node_generate");
+        assert_eq!(panel_row_of(&rows, 7997)["origin_refno"], "24381/535");
+        assert!(panel_row_of(&rows, 8003).get("origin").is_none());
+    }
+
+    /// Spec 041 S13：暂停时放行的排队行写明缘由——带标记的是节点带出，阶段早于它的是前置库；其余什么都不写
+    /// （面板写「暂停中」）。没暂停就没有放行一说。
+    #[test]
+    fn under_pause_released_rows_say_why() {
+        let (scheduler, registry) = fresh();
+        let catalogue = DiscoveredBatch {
+            db_type: "CATA".into(),
+            phase: DataPhase::Catalogue,
+            ..found(1112, 0, 7)
+        };
+        scheduler.enqueue_live(&registry, &catalogue);
+        scheduler.enqueue_live(&registry, &found(8000, 0, 40));
+        scheduler.enqueue_live(&registry, &found(7997, 0, 92));
+        scheduler.tag_node_origin(&registry, 7997, node_origin("24381/535"));
+        let rows = scheduler.panel_rows(&registry);
+        assert!(rows.iter().all(|row| row.get("pause_release").is_none()));
+
+        scheduler.pause();
+        let rows = scheduler.panel_rows(&registry);
+        assert_eq!(panel_row_of(&rows, 1112)["pause_release"], "prerequisite");
+        assert_eq!(panel_row_of(&rows, 7997)["pause_release"], "node_generate");
+        assert!(panel_row_of(&rows, 8000).get("pause_release").is_none());
+    }
+
+    /// Spec 041 §6：被阶段闸挡着的行在等谁——队里阶段更早、会自己往前走的行，加上协调器记着的更早阶段的
+    /// 失败库；同阶段的、挂起的、没有库号的扫描期阻断都不算。
+    #[test]
+    fn a_blocked_row_names_what_it_waits_for() {
+        use crate::data_interface::initialization_phase::PhaseBlocker;
+        let batch = |dbnum: u32, phase: DataPhase, held: bool| DataBatch {
+            dbnum,
+            phase,
+            epoch_id: 3,
+            db_type: "DESI".into(),
+            intent: BatchIntent::ApplyWindow,
+            model_start_sesno: None,
+            start_sesno: 1,
+            end_sesno: 2,
+            previous_observed_sesno: 0,
+            state: BatchState::Queued,
+            held,
+            reinit_requested: false,
+        };
+        let queue = vec![
+            batch(8191, DataPhase::Meta, false),
+            batch(1112, DataPhase::Catalogue, false),
+            batch(1113, DataPhase::Catalogue, true),
+            batch(8000, DataPhase::Design, false),
+            batch(7997, DataPhase::Design, false),
+        ];
+        let failed = PhaseBlocker {
+            dbnum: Some(1114),
+            ..PhaseBlocker::new(DataPhase::Catalogue, "dbnum=1114 失败")
+        };
+        let scan = PhaseBlocker::new(DataPhase::Catalogue, "目录不可读");
+        assert_eq!(
+            waiting_on(&queue, &queue[4], &[failed.clone(), scan]),
+            vec![1112, 1114, 8191]
+        );
+        assert_eq!(waiting_on(&queue, &queue[1], &[failed]), vec![8191]);
+        assert!(waiting_on(&queue, &queue[0], &[]).is_empty());
+    }
+
+    /// Spec 041 T406：在跑的行并上任务行的进度格子；排着的行没有这些格子（不写 `null`），来源照写。
+    #[test]
+    fn panel_rows_carry_the_task_progress_cells() {
+        let (scheduler, registry) = fresh();
+        scheduler.enqueue_live(&registry, &found(7997, 0, 92));
+        scheduler.enqueue_live(&registry, &found(8000, 0, 40));
+        let job = scheduler.freeze_next(&registry).expect("running row");
+        registry.set_stage(&job.task_id, "ingest_and_generate");
+        registry.set_data_progress(&job.task_id, 1200, Some(5000));
+        registry.set_unit_totals(&job.task_id, 40);
+        registry.set_units_done(&job.task_id, 12);
+        registry.set_units_failed(&job.task_id, 1);
+
+        let rows = scheduler.panel_rows(&registry);
+        assert_eq!(rows.len(), 2);
+        let running = panel_row_of(&rows, job.dbnum);
+        assert_eq!(running["state"], "running");
+        assert_eq!(running["task_id"], job.task_id.as_str());
+        assert_eq!(running["stage"], "ingest_and_generate");
+        assert!(running["started_at"].is_string(), "{running}");
+        assert_eq!(
+            running["data_progress"],
+            serde_json::json!({ "done": 1200, "total": 5000, "unit": "elements" })
+        );
+        assert_eq!(running["units_done"], 12);
+        assert_eq!(running["total_units"], 40);
+        assert_eq!(running["units_failed"], 1);
+        assert_eq!(running["source"], "trigger");
+
+        let queued = panel_row_of(&rows, if job.dbnum == 7997 { 8000 } else { 7997 });
+        assert_eq!(queued["state"], "queued");
+        assert_eq!(queued["source"], "trigger");
+        for absent in [
+            "stage",
+            "started_at",
+            "data_progress",
+            "units_done",
+            "total_units",
+            "units_failed",
+            "origin",
+            "pause_release",
+            "waiting_on",
+        ] {
+            assert!(queued.get(absent).is_none(), "{absent}: {queued}");
+        }
     }
 }

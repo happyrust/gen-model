@@ -112,6 +112,16 @@ impl TaskState {
     }
 }
 
+/// 数据段的入库进度（spec 041 FR-060）：已确认写进库的条数 / 冻结点那一刻要写的条数。
+///
+/// `total = None` = 分母还没有（索引没读完），界面只写已存多少、不画百分比。`unit` 写明数的是什么。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct DataProgress {
+    pub done: u64,
+    pub total: Option<u64>,
+    pub unit: &'static str,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskEntry {
     pub task_id: String,
@@ -156,6 +166,12 @@ pub struct TaskEntry {
     pub units_done: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_units: Option<u32>,
+    /// `units_done` 里失败的那一部分（spec 041）：初始化的模型段边跑边报「成 / 败」。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub units_failed: Option<u32>,
+    /// 数据段的入库进度（spec 041）；只有整库解析保存那一路写。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_progress: Option<DataProgress>,
     /// 该任务累计广播过的进度事件数（重连后前端用于对齐，见 spec §5.4）。
     pub events_seen: u64,
     /// 当前执行子阶段。数据批次使用稳定英文值，供 `/tasks` 与 `/health` 对账。
@@ -226,6 +242,8 @@ impl TaskEntry {
             end_sesno_time: None,
             units_done: None,
             total_units: None,
+            units_failed: None,
+            data_progress: None,
             events_seen: 0,
             current_stage: None,
             stage_started_at: None,
@@ -437,6 +455,8 @@ impl TaskRegistry {
             end_sesno_time,
             units_done: None,
             total_units: None,
+            units_failed: None,
+            data_progress: None,
             events_seen: 0,
             current_stage: None,
             stage_started_at: None,
@@ -492,6 +512,8 @@ impl TaskRegistry {
             end_sesno_time: None,
             units_done: Some(0),
             total_units: Some(total),
+            units_failed: None,
+            data_progress: None,
             events_seen: 0,
             current_stage: None,
             stage_started_at: None,
@@ -544,6 +566,8 @@ impl TaskRegistry {
             end_sesno_time: None,
             units_done: Some(0),
             total_units: Some(total),
+            units_failed: None,
+            data_progress: None,
             events_seen: 0,
             current_stage: Some("coverage_scan".to_string()),
             stage_started_at: Some(Local::now().to_rfc3339()),
@@ -652,6 +676,8 @@ impl TaskRegistry {
             end_sesno_time: None,
             units_done: Some(0),
             total_units: Some(total),
+            units_failed: None,
+            data_progress: None,
             events_seen: 0,
             current_stage: Some("generate".to_string()),
             stage_started_at: Some(now),
@@ -822,6 +848,8 @@ impl TaskRegistry {
             end_sesno_time: None,
             units_done: Some(0),
             total_units: Some(1),
+            units_failed: None,
+            data_progress: None,
             events_seen: 0,
             current_stage: Some("historical_generation".to_string()),
             stage_started_at: Some(now),
@@ -847,6 +875,34 @@ impl TaskRegistry {
         if let Some(entry) = inner.get_mut(task_id) {
             if entry.units_done != Some(done) {
                 entry.units_done = Some(done);
+                entry.stage_last_progress_at = Some(Local::now().to_rfc3339());
+                entry.events_seen = entry.events_seen.saturating_add(1);
+            }
+        }
+    }
+
+    pub fn set_units_failed(&self, task_id: &str, failed: u32) {
+        let mut inner = self.entries();
+        if let Some(entry) = inner.get_mut(task_id) {
+            if entry.units_failed != Some(failed) {
+                entry.units_failed = Some(failed);
+                entry.stage_last_progress_at = Some(Local::now().to_rfc3339());
+                entry.events_seen = entry.events_seen.saturating_add(1);
+            }
+        }
+    }
+
+    /// 数据段入库进度（`unit` 固定为 `elements`）。只增不减是写入方（`ingest_progress`）的纪律，这里照写。
+    pub fn set_data_progress(&self, task_id: &str, done: u64, total: Option<u64>) {
+        let progress = DataProgress {
+            done,
+            total,
+            unit: "elements",
+        };
+        let mut inner = self.entries();
+        if let Some(entry) = inner.get_mut(task_id) {
+            if entry.data_progress != Some(progress) {
+                entry.data_progress = Some(progress);
                 entry.stage_last_progress_at = Some(Local::now().to_rfc3339());
                 entry.events_seen = entry.events_seen.saturating_add(1);
             }
@@ -987,12 +1043,14 @@ impl TaskRegistry {
         }
     }
 
-    /// 本批次的交付单元总数（阶段二进度分母）。
+    /// 本批次的交付单元总数（阶段二进度分母）。不低于已完成数：初始化的模型半边已经把总数与完成数抄进来
+    /// （`ingest_progress`）之后，收尾段那句「本窗工作单 0 根」不能把分母打回 0（总数出现后不变，FR-062）。
     pub fn set_unit_totals(&self, task_id: &str, total: u32) {
         let mut inner = self.entries();
         if let Some(entry) = inner.get_mut(task_id) {
-            entry.total_units = Some(total);
-            entry.units_done = Some(entry.units_done.unwrap_or(0));
+            let done = entry.units_done.unwrap_or(0);
+            entry.total_units = Some(total.max(done));
+            entry.units_done = Some(done);
         }
     }
 
@@ -1264,6 +1322,8 @@ mod tests {
             end_sesno_time: None,
             units_done: None,
             total_units: None,
+            units_failed: None,
+            data_progress: None,
             events_seen: 0,
             current_stage: None,
             stage_started_at: None,
@@ -1312,6 +1372,33 @@ mod tests {
             "batch": { "dbnum": dbnum, "start_sesno": start, "end_sesno": end, "status": batch_status },
         }));
         registry.insert_entry(entry);
+    }
+
+    /// 进度两格（spec 041）：没写过就不出现在 JSON 里（非初始化的行一字不变）；写过之后
+    /// `data_progress` 带着单位，分母还没有时是 `null`——界面靠它决定画不画百分比。
+    #[test]
+    fn progress_cells_stay_absent_until_written() {
+        let registry = TaskRegistry::default();
+        queue_row(&registry, "db-1", 7, 1, 2);
+        let blank = serde_json::to_value(registry.get("db-1").unwrap()).unwrap();
+        assert!(blank.get("data_progress").is_none(), "{blank}");
+        assert!(blank.get("units_failed").is_none(), "{blank}");
+
+        registry.set_data_progress("db-1", 120, None);
+        let row = serde_json::to_value(registry.get("db-1").unwrap()).unwrap();
+        assert_eq!(
+            row["data_progress"],
+            serde_json::json!({ "done": 120, "total": null, "unit": "elements" })
+        );
+        registry.set_data_progress("db-1", 250, Some(1000));
+        registry.set_units_failed("db-1", 2);
+        let row = serde_json::to_value(registry.get("db-1").unwrap()).unwrap();
+        assert_eq!(
+            row["data_progress"],
+            serde_json::json!({ "done": 250, "total": 1000, "unit": "elements" })
+        );
+        assert_eq!(row["units_failed"], 2);
+        assert!(row.get("stage_last_progress_at").is_some(), "{row}");
     }
 
     /// 补排链（计划 2026-10-24 W2），复现 2026-10-23 实测：E3D 还在写时 654→654 被提交前身份复核拦下，

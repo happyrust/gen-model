@@ -40,7 +40,10 @@ use aios_core::RefU64;
 use aios_core::options::DbOption;
 use anyhow::Context;
 
-use crate::data_interface::e3d_collector::{BaselineChunk, BaselineStats, stream_baseline};
+use crate::data_interface::e3d_collector::{
+    BaselineChunk, BaselineStats, stream_baseline_with_progress,
+};
+use crate::data_interface::ingest_progress::{self, IngestProgress};
 use crate::data_interface::frozen_source::FrozenSource;
 use crate::data_interface::uda_keys::UdaKeyMap;
 use crate::versioned_db::baseline::{render_baseline_batches, source_for_file};
@@ -360,6 +363,8 @@ pub(crate) async fn stream_frozen_into_on(
     // CATA 依赖 seed：流式收集时顺手攒本库每个 DESI 元素的目录链引用，文件收尾一次闭包，
     // 经同一条 lane 入库（单写者不变），排在调用方的收尾之前。
     let dependency_seeds = Arc::new(Mutex::new(BTreeSet::<RefU64>::new()));
+    // 入库进度（spec 041）：只有初始化作用域里的第一条流计数。阻塞线程不继承 task-local，在这里先拿到。
+    let progress = ingest_progress::current().filter(|progress| progress.claim_data_stream());
     let parser = {
         let frozen = frozen.clone();
         let db_type = db_type.clone();
@@ -369,16 +374,27 @@ pub(crate) async fn stream_frozen_into_on(
         // 文件 I/O + 解码是同步的 CPU 活，放阻塞池；有界队列的同步 `send` 只阻塞这条阻塞线程，
         // 写者任务照常在运行时上消费。
         tokio::task::spawn_blocking(move || {
-            stream_baseline(&frozen, &db_type, chunk_size, |chunk| {
-                dispatch_chunk(
-                    &chunk,
-                    dbnum,
-                    is_design,
-                    &uda_keys,
-                    &dependency_seeds,
-                    &sender,
-                )
-            })
+            stream_baseline_with_progress(
+                &frozen,
+                &db_type,
+                chunk_size,
+                |indexed| {
+                    if let Some(progress) = &progress {
+                        progress.set_data_total(indexed as u64);
+                    }
+                },
+                |chunk| {
+                    dispatch_chunk(
+                        &chunk,
+                        dbnum,
+                        is_design,
+                        &uda_keys,
+                        &dependency_seeds,
+                        &sender,
+                        progress.as_deref(),
+                    )
+                },
+            )
         })
         .await
     };
@@ -427,6 +443,7 @@ fn dispatch_chunk(
     uda_keys: &UdaKeyMap,
     dependency_seeds: &Mutex<BTreeSet<RefU64>>,
     sender: &flume::Sender<WriteJob>,
+    progress: Option<&IngestProgress>,
 ) -> anyhow::Result<()> {
     for ignored in &chunk.ignored {
         crate::data_interface::parse_error::note_element_failure(
@@ -453,15 +470,39 @@ fn dispatch_chunk(
         .first()
         .map(|(_, element)| element.refno.to_string())
         .unwrap_or_default();
-    for (index, sql) in transactions.into_iter().enumerate() {
+    let (units, direct) = match progress {
+        Some(_) => chunk_units(chunk.elements.len(), chunk.ignored.len(), transactions.len()),
+        None => (vec![0; transactions.len()], 0),
+    };
+    if let Some(progress) = progress {
+        progress.add_data_done(direct);
+    }
+    for ((index, sql), units) in transactions.into_iter().enumerate().zip(units) {
         sender
-            .send(WriteJob::new(
-                sql,
-                format!("element batch dbnum={dbnum} chunk-first={first} tx#{index}"),
-            ))
+            .send(
+                WriteJob::new(
+                    sql,
+                    format!("element batch dbnum={dbnum} chunk-first={first} tx#{index}"),
+                )
+                .with_units(units),
+            )
             .map_err(|error| anyhow::anyhow!("baseline dispatch failed: {error}"))?;
     }
     Ok(())
+}
+
+/// 一块的条数怎么摊到它的几笔事务上（入库进度的分子）：元素按笔均摊、余数记在最后一笔，被跳过的记录
+/// 记在第一笔——它们没有行可写，跟着这一块的头一笔「存好」。一笔事务都没有时整块直接算数（第二项）。
+/// 块内只是近似，块末精确：各块之和就是索引条数，与分母同一个口径。
+fn chunk_units(elements: usize, ignored: usize, transactions: usize) -> (Vec<u64>, u64) {
+    if transactions == 0 {
+        return (Vec::new(), (elements + ignored) as u64);
+    }
+    let share = elements / transactions;
+    let mut units = vec![share as u64; transactions];
+    units[transactions - 1] += (elements % transactions) as u64;
+    units[0] += ignored as u64;
+    (units, 0)
 }
 
 /// 文件收尾的 CATA 依赖闭包：本库 DESI 元素依赖的目录链元素经同一条 lane `Fresh` 入库，
@@ -593,6 +634,26 @@ mod tests {
             "{wrong_type}"
         );
         assert!(check_identity(-1, "DESI", 7999, "DESI").is_err());
+    }
+
+    /// 入库进度的分子：一块摊到各笔事务上的条数之和，恰好是这一块的元素数 + 跳过数——各块加起来才对得上
+    /// 索引条数那个分母。一笔事务都没有的块不经写者，直接算数。
+    #[test]
+    fn chunk_units_add_up_to_the_chunk() {
+        assert_eq!(chunk_units(10, 0, 3), (vec![3, 3, 4], 0));
+        assert_eq!(chunk_units(10, 2, 3), (vec![5, 3, 4], 0));
+        assert_eq!(chunk_units(2, 1, 4), (vec![1, 0, 0, 2], 0));
+        assert_eq!(chunk_units(7, 0, 1), (vec![7], 0));
+        assert_eq!(chunk_units(0, 5, 0), (Vec::new(), 5));
+        for (elements, ignored, transactions) in [(1000, 3, 7), (5, 0, 5), (0, 0, 2), (513, 17, 9)] {
+            let (units, direct) = chunk_units(elements, ignored, transactions);
+            assert_eq!(units.len(), transactions);
+            assert_eq!(
+                units.iter().sum::<u64>() + direct,
+                (elements + ignored) as u64,
+                "elements={elements} ignored={ignored} transactions={transactions}"
+            );
+        }
     }
 
     /// I4：三条失败路各自都要进裁决，写者的账不因解析成功而被忽略。
