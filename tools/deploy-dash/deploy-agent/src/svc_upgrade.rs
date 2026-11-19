@@ -42,6 +42,22 @@ impl std::fmt::Display for NothingToRollback {
 
 impl std::error::Error for NothingToRollback {}
 
+/// 要停的服务里有后端，后端却在忙（或者问不到它忙不忙）：一个服务都没停就不做了。
+/// 接口据此把任务记成退出码 6、忙的原因放进 `busy_reasons`（同 `down`）。
+#[derive(Debug)]
+pub struct BackendBusy {
+    pub reasons: Vec<String>,
+    pub message: String,
+}
+
+impl std::fmt::Display for BackendBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for BackendBusy {}
+
 /// 是不是符号链接 / 联接点（不跟着走）。
 fn is_reparse(p: &Path) -> bool {
     let Ok(md) = fs::symlink_metadata(p) else { return false };
@@ -719,6 +735,7 @@ impl SvcUpgradeManager {
         let has_stack_ps1 = self.root.join("stack.ps1").is_file() && self.root.join("stack.toml").is_file();
         let mut stopped_dependents = Vec::new();
         let was_running = if has_stack_ps1 {
+            self.ensure_backend_idle(svc_enum, force, &format!("[升级 {title}] 1/4"), &mut on_log)?;
             for &dep in crate::state::dependents(svc_enum) {
                 on_log(&format!("[升级 {title}] 1/4 检查并停止上游依赖服务 {}...", dep.title()));
                 match self.ps_stop_service(dep.as_str(), force, &mut on_log) {
@@ -863,14 +880,30 @@ impl SvcUpgradeManager {
 
         let mut stopped_dependents = Vec::new();
         let was_running = if has_stack_ps1 {
+            self.ensure_backend_idle(svc_enum, force, &format!("[回滚 {title}] 1/3"), &mut on_log)?;
             for &dep in crate::state::dependents(svc_enum) {
                 on_log(&format!("[回滚 {title}] 1/3 停止上游依赖服务 {}...", dep.title()));
-                if self.ps_stop_service(dep.as_str(), force, &mut on_log)? {
-                    stopped_dependents.push(dep);
+                match self.ps_stop_service(dep.as_str(), force, &mut on_log) {
+                    Ok(true) => stopped_dependents.push(dep),
+                    Ok(false) => {}
+                    Err(e) => {
+                        for &prev in stopped_dependents.iter().rev() {
+                            let _ = self.ps_start_service(prev.as_str(), &mut on_log);
+                        }
+                        return Err(e);
+                    }
                 }
             }
             on_log(&format!("[回滚 {title}] 1/3 停止运行中的 {title}..."));
-            self.ps_stop_service(svc, force, &mut on_log)?
+            match self.ps_stop_service(svc, force, &mut on_log) {
+                Ok(w) => w,
+                Err(e) => {
+                    for &prev in stopped_dependents.iter().rev() {
+                        let _ = self.ps_start_service(prev.as_str(), &mut on_log);
+                    }
+                    return Err(e);
+                }
+            }
         } else {
             false
         };
@@ -1026,6 +1059,73 @@ impl SvcUpgradeManager {
         }
         fs::rename(&tmp_backup, backup_dir)?;
         Ok(true)
+    }
+
+    /// 要停的服务里有后端、又没勾强制：先问后端忙不忙，忙（或者问不到）就一个服务都不停，返回 [`BackendBusy`]。
+    ///
+    /// 问法同停后端那一步（[`Self::ps_stop_service`]）：只问本套在跑的后端，没在跑就不用问。那一步自己还会再问一次：
+    /// 这里问完到真去停后端，中间要先停前端、rs-server，后端可能又接了活。
+    fn ensure_backend_idle(&self, svc: deploy_dash_proto::SvcName, force: bool, tag: &str, on_log: &mut impl FnMut(&str)) -> anyhow::Result<()> {
+        use deploy_dash_proto::SvcName;
+        if force || (svc != SvcName::Backend && !crate::state::dependents(svc).contains(&SvcName::Backend)) {
+            return Ok(());
+        }
+        on_log(&format!("{tag} 要停后端：先问它忙不忙..."));
+        let script = ps_quote(&self.root.join("stack.ps1"));
+        let cfg = ps_quote(&self.root.join("stack.toml"));
+        let body = format!(
+            r#"$ErrorActionPreference = 'Stop'
+. '{script}' __lib
+try {{
+    $cfg = Get-StackConfig '{cfg}'
+    foreach ($dir in $cfg.Root, $cfg.RunDir, $cfg.LogsDir) {{ New-Dir $dir }}
+    Enter-StackLock $cfg
+    $state = Read-StackState $cfg
+    [void](Invoke-Adopt $cfg $state $false @('backend') $true)
+    if (-not $state.ContainsKey('backend') -or -not (Test-RecordedProcess $cfg 'backend' $state['backend']).Ours) {{
+        Write-Output 'BACKEND_BUSY=not_running'
+        exit 0
+    }}
+    $busy = Get-BackendBusy $cfg
+    if (-not $busy.Known) {{
+        Write-Output 'BACKEND_BUSY=unknown'
+        exit 0
+    }}
+    foreach ($reason in $busy.Reasons) {{ Write-Output ('BACKEND_BUSY_REASON=' + $reason) }}
+    if ($busy.Busy) {{ Write-Output 'BACKEND_BUSY=busy' }} else {{ Write-Output 'BACKEND_BUSY=idle' }}
+    exit 0
+}} catch {{
+    $code = 1
+    $ex = $_.Exception
+    if ($null -ne $ex -and $null -ne $ex.Data -and $ex.Data.Contains('StackExitCode')) {{ $code = [int]$ex.Data['StackExitCode'] }}
+    Write-Output "✗ $($ex.Message)"
+    exit $code
+}}"#
+        );
+        let (code, lines) = run_powershell_encoded(&self.root, &body)?;
+        let mut answer = None;
+        let mut reasons = Vec::new();
+        for l in &lines {
+            if let Some(r) = l.strip_prefix("BACKEND_BUSY_REASON=") {
+                reasons.push(r.to_string());
+            } else if let Some(a) = l.strip_prefix("BACKEND_BUSY=") {
+                answer = Some(a.to_string());
+            } else {
+                on_log(l);
+            }
+        }
+        if code != 0 {
+            let reason = lines.last().cloned().unwrap_or_else(|| format!("退出码 {code}"));
+            anyhow::bail!("问后端忙不忙没问成，一个服务都没停：{reason}");
+        }
+        let message = match answer.as_deref() {
+            Some("idle") | Some("not_running") => return Ok(()),
+            Some("busy") => format!("后端正在忙，一个服务都没停：{}。等它忙完再试，或者勾选「若忙则强制停止」", reasons.join("；")),
+            Some("unknown") => "后端接口没应答，判断不了是否在写东西，一个服务都没停（勾选「若忙则强制停止」再试）".to_string(),
+            _ => anyhow::bail!("问后端忙不忙没得到回答，一个服务都没停：{}", lines.last().map(String::as_str).unwrap_or("没有输出")),
+        };
+        on_log(&format!("{tag} ✗ {message}"));
+        Err(BackendBusy { reasons, message }.into())
     }
 
     fn ps_stop_service(&self, svc: &str, force: bool, on_log: &mut impl FnMut(&str)) -> anyhow::Result<bool> {
@@ -2046,7 +2146,8 @@ function Say($m, $c) { Write-Output $m }
 function Stop-Stack($m, $c) { throw $m }
 "#;
         // 把 stop 也记入 seq.log：在 Read-StackState 返回存在并走 Ours=false 删除之前先写 stop:<name>
-        let fake_ps1_stop = fake_ps1_ok.replace("function Invoke-Adopt($c, $s, $a, $n) { return $null }", "function Invoke-Adopt($c, $s, $a, $n) { [IO.File]::AppendAllText((Join-Path $script:RootDir 'seq.log'), \"stop:$($n[0])`n\"); return $null }");
+        // （只记要写回状态文件的认领：停之前问后端忙不忙也会认领一次，只读、不算停）
+        let fake_ps1_stop = fake_ps1_ok.replace("function Invoke-Adopt($c, $s, $a, $n) { return $null }", "function Invoke-Adopt($c, $s, $a, $n) { if ($a) { [IO.File]::AppendAllText((Join-Path $script:RootDir 'seq.log'), \"stop:$($n[0])`n\") }; return $null }");
         fs::write(root2.join("stack.ps1"), fake_ps1_stop).unwrap();
         let mgr2 = SvcUpgradeManager::new(root2.clone());
         mgr2.upload_chunk("database", "surreal.exe", 0, Some(db_new.len() as u64), true, true, db_new).unwrap();
@@ -2072,6 +2173,108 @@ function Stop-Stack($m, $c) { throw $m }
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn busy_backend_refuses_before_any_service_is_stopped() {
+        let root = fresh_dir("busy-gate");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let old_be = b"MZ-aios-database 0.1.44 (built 2026-11-12 +08:00)";
+        let new_be = b"MZ-aios-database 0.1.45 (built 2026-11-13 +08:00)";
+        let db_new = b"MZ-functionsquery2.1.4+20250317.45013fc9surrealdb";
+        let rs_new = b"MZ-dummy-rs-server";
+        fs::write(root.join("bin/aios-database.exe"), old_be).unwrap();
+        fs::write(root.join("bin/surreal.exe"), b"MZ-functionsquery2.1.3surrealdb").unwrap();
+        fs::write(root.join("stack.toml"), "[database]\n[backend]\n[rs_server]\n[frontend]\n").unwrap();
+        // 四个服务都在跑、都是本套的。busy.txt 在 = 后端在忙（一行一个原因），noanswer.txt 在 = 后端接口没应答，
+        // stopfail.txt 里写的服务停不下来。seq.log 记真正的停和起。
+        let fake_ps1 = r#"param([string]$Mode = '')
+$script:RootDir = Split-Path $MyInvocation.MyCommand.Path -Parent
+function Get-StackConfig($p) { return @{ Root = $script:RootDir; RunDir = (Join-Path $script:RootDir 'run'); LogsDir = (Join-Path $script:RootDir 'logs'); Guard = @{ ProtectPorts = @() }; Database = @{ DataDir = (Join-Path $script:RootDir 'data') }; Frontend = @{ Kind = 'static' } } }
+function New-Dir($d) { [IO.Directory]::CreateDirectory($d) | Out-Null }
+function Enter-StackLock($c) {}
+function Save-StackState($c, $s) {}
+function Read-StackState($c) { return @{ frontend = @{ pid = 0 }; rs_server = @{ pid = 0 }; backend = @{ pid = 0 }; database = @{ pid = 0 } } }
+function Invoke-Adopt($c, $s, $a, $n) { return $null }
+function Test-RecordedProcess($c, $n, $r) { return @{ Unreadable = $false; Ours = $true; Proc = $null } }
+function Get-ChildProcs($p, $t) { return @() }
+function Request-GracefulStop($c, $n, $r, $p) {
+    $fail = Join-Path $script:RootDir 'stopfail.txt'
+    if ((Test-Path $fail) -and ((Get-Content $fail) -contains $n)) { throw "cannot stop $n" }
+    [IO.File]::AppendAllText((Join-Path $script:RootDir 'seq.log'), "stop:$n`n")
+    return @{ Exited = $true }
+}
+function Get-BackendBusy($c) {
+    if (Test-Path (Join-Path $script:RootDir 'noanswer.txt')) { return @{ Known = $false; Busy = $false; Reasons = @() } }
+    $busy = Join-Path $script:RootDir 'busy.txt'
+    if (Test-Path $busy) { return @{ Known = $true; Busy = $true; Reasons = @(Get-Content $busy) } }
+    return @{ Known = $true; Busy = $false; Reasons = @() }
+}
+function Get-ServiceState($c, $s, $n) { return @{ State = 'ok' } }
+function Initialize-BackendFiles($c) {}
+function Initialize-RsServerFiles($c) {}
+function Initialize-FrontendFiles($c) {}
+function Start-StackService($c, $s, $n, $a, $b) { [IO.File]::AppendAllText((Join-Path $script:RootDir 'seq.log'), "start:$n`n") }
+function Wait-ServiceReady($c, $s, $n, $a, $b) {}
+function Update-PlantUiWebConfig($c) {}
+function Say($m, $c) { Write-Output $m }
+function Stop-Stack($m, $c) { $ex = New-Object System.Exception -ArgumentList $m; $ex.Data['StackExitCode'] = $c; throw $ex }
+"#;
+        fs::write(root.join("stack.ps1"), fake_ps1).unwrap();
+        let mgr = SvcUpgradeManager::new(root.clone());
+        let seq = || fs::read_to_string(root.join("seq.log")).unwrap_or_default();
+        let busy_err = |e: anyhow::Error| e.downcast::<BackendBusy>().unwrap_or_else(|e| panic!("应当是后端在忙：{e}"));
+        let all_down_up = "stop:frontend\nstop:rs_server\nstop:backend\nstart:backend\nstart:rs_server\nstart:frontend\n";
+
+        // 后端在忙：升后端、升数据库（上游里有后端）都一个服务不停就拒
+        fs::write(root.join("busy.txt"), "queue running: dbnum 5101\nqueue waiting: dbnum 7997\n").unwrap();
+        mgr.upload_chunk("backend", "aios-database.exe", 0, Some(new_be.len() as u64), true, true, new_be).unwrap();
+        let mut logs = Vec::new();
+        let b = busy_err(mgr.apply_upgrade("backend", false, true, |l| logs.push(l.to_string())).unwrap_err());
+        assert_eq!(b.reasons, vec!["queue running: dbnum 5101", "queue waiting: dbnum 7997"]);
+        assert!(b.message.contains("一个服务都没停：queue running: dbnum 5101；queue waiting: dbnum 7997"), "{}", b.message);
+        assert!(logs.iter().any(|l| l.contains("✗ 后端正在忙")), "{logs:?}");
+        assert_eq!(seq(), "", "后端在忙：前端、rs-server 不该先白停");
+        assert_eq!(fs::read(root.join("bin/aios-database.exe")).unwrap(), old_be);
+        assert!(mgr.load_staged("backend").is_some(), "没升，暂存留着");
+        mgr.upload_chunk("database", "surreal.exe", 0, Some(db_new.len() as u64), true, true, db_new).unwrap();
+        busy_err(mgr.apply_upgrade("database", false, true, |_| {}).unwrap_err());
+        assert_eq!(seq(), "");
+
+        // 不停后端的升级不用问
+        mgr.upload_chunk("rs_server", "rs-server.exe", 0, Some(rs_new.len() as u64), true, true, rs_new).unwrap();
+        mgr.apply_upgrade("rs_server", false, true, |_| {}).unwrap();
+        assert_eq!(seq(), "stop:rs_server\nstart:rs_server\n");
+        fs::remove_file(root.join("seq.log")).unwrap();
+
+        // 勾了强制：不问，照常按上游先停、反序起
+        let up = mgr.apply_upgrade("backend", true, false, |_| {}).unwrap();
+        assert_eq!(up.installed.version, "0.1.45");
+        assert_eq!(seq(), all_down_up);
+        fs::remove_file(root.join("seq.log")).unwrap();
+
+        // 回滚同样先问；拒了的话备份不算用掉
+        let b = busy_err(mgr.rollback("backend", false, |_| {}).unwrap_err());
+        assert_eq!(b.reasons.len(), 2);
+        assert_eq!(seq(), "");
+        assert!(mgr.load_backup("backend").exists);
+
+        // 问不到忙不忙也不停
+        fs::remove_file(root.join("busy.txt")).unwrap();
+        fs::write(root.join("noanswer.txt"), "").unwrap();
+        let b = busy_err(mgr.rollback("backend", false, |_| {}).unwrap_err());
+        assert!(b.reasons.is_empty() && b.message.contains("没应答"), "{}", b.message);
+        assert_eq!(seq(), "");
+        fs::remove_file(root.join("noanswer.txt")).unwrap();
+
+        // 不忙但后端停不下来：回滚把已经停了的上游起回来
+        fs::write(root.join("stopfail.txt"), "backend\n").unwrap();
+        let e = mgr.rollback("backend", false, |_| {}).unwrap_err().to_string();
+        assert!(e.contains("停止服务失败") && e.contains("cannot stop backend"), "{e}");
+        assert_eq!(seq(), "stop:frontend\nstop:rs_server\nstart:rs_server\nstart:frontend\n");
+        assert!(mgr.load_backup("backend").exists);
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

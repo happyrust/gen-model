@@ -64,7 +64,7 @@ pub struct JobInfo {
     pub state: JobState,
     /// 界面上的叫法（同 `model::JobKind::label`）。
     pub label: String,
-    /// 结束了才有；`down` 后端在忙时是 6（什么都没停，看 `busy_reasons`）。
+    /// 结束了才有；`down`、单服务升级 / 回滚在后端忙时是 6（什么都没停，看 `busy_reasons`）。
     pub exit_code: Option<i32>,
     pub message: String,
     pub busy_reasons: Vec<String>,
