@@ -2096,6 +2096,7 @@ function switchTargetServer(base, tok) {
   svcVersions = {};
   svcCompareMap = {};
   localComparisons = {};
+  pkgCmpArts = null;
   releaseSelection = null;
   setText('pkg-cmp-summary', '');
   needsToken = false;
@@ -2907,9 +2908,12 @@ function setOff(id, off, tip) {
   else if (e.hasAttribute('aria-disabled')) e.removeAttribute('aria-disabled');
   if (tip !== undefined) setTip(e, tip);
 }
+// 点置灰的按钮不执行，但马上亮出它的提示：按下鼠标时悬停提示已经收起，不补这一下就是「点了没反应」
 document.addEventListener('click', e => {
   const t = e.target && e.target.closest ? e.target.closest('[aria-disabled="true"]') : null;
-  if (t) { e.preventDefault(); e.stopPropagation(); }
+  if (!t) return;
+  e.preventDefault(); e.stopPropagation();
+  Tip.now(t.closest('[data-tip]'));
 }, true);
 
 // =========================================================================
@@ -2966,6 +2970,7 @@ const Tip = (() => {
   }, true);
   return {
     hide,
+    now(t) { hide(); if (t) { cur = t; show(t); } },
     sync() {
       if (!cur) return;
       if (!document.contains(cur)) { hide(); return; }
@@ -3178,6 +3183,7 @@ let selectedDbnums = new Set();
 let svcVersions = {};       // name -> ServiceVersionEntry
 let svcCompareMap = {};     // name -> { artifact, diff }（仅路径对比 stage:false 临时态，绝不写进 staged）
 let localComparisons = {};  // name -> { artifact, diff, kind, file, files }
+let pkgCmpArts = null;      // 上次「对比本地包」认出的 name -> artifact；推送后 localComparisons 会删，摘要靠它和线上重新比
 const CMP_SERVER_KEY = 'aios_dash_cmp_server';
 let cmpServerPref = localStorage.getItem(CMP_SERVER_KEY) || '';
 let addingForCompare = false;
@@ -6279,6 +6285,11 @@ function svcLabel(svc) {
   const s = ((lastStatus && lastStatus.services) || []).find(x => x.name === svc);
   return { s, label: (s && s.title) || svc };
 }
+// 升级、回滚、暂存的确认框和日志也用服务列表里的中文名；状态还没到时用版本列表里的
+function upSvcName(svc) {
+  const { s } = svcLabel(svc);
+  return (s && s.title) || (svcVersions[svc] && svcVersions[svc].title) || svc;
+}
 // 单击「启动 rs-server」：起好后替人打开 plant-ui（全部启动、重启照旧只在提示里给按钮）。
 async function startSingleService(svc) {
   const blocker = svc === 'rs_server' ? plantUiAutoOpenBlocker(location.hostname, activeBase) : null;
@@ -8352,8 +8363,24 @@ function onCompareServerChange(val) {
   loadPeerServerVersions(false);
 }
 
+// 「对比本地包」那行摘要每次拿包里的候选和此刻线上的版本重新比：升级、回滚后跟着变。
+// 有变化的服务若已经没有本地候选（推送时用掉了）也没有暂存，就不再说「即可推送」。
+function updatePkgCompareSummary() {
+  if (!pkgCmpArts) return;
+  const names = Object.keys(pkgCmpArts);
+  const changed = names.filter(svc => {
+    const diff = computeClientVersionDiff(svcVersions[svc] ? svcVersions[svc].installed : null, pkgCmpArts[svc]);
+    return diff && diff.status !== 'up_to_date';
+  });
+  const ready = changed.every(svc => localComparisons[svc] || (svcVersions[svc] && svcVersions[svc].staged));
+  setText('pkg-cmp-summary', !changed.length
+    ? `已识别 ${names.length} 个服务：都和线上一致`
+    : `已识别 ${names.length} 个服务：${changed.length} 个有版本变化`
+      + (ready ? '（点击服务行标签或“版本推送”即可推送）' : '（要推送请重新「对比本地包」）'));
+}
+
 function updatePeerCompareSummary() {
-  if (Object.keys(localComparisons).length > 0) return;
+  if (pkgCmpArts || Object.keys(localComparisons).length > 0) return;
   const sumEl = byId('pkg-cmp-summary');
   if (!sumEl) return;
   if (peerCompare.loading) {
@@ -8460,6 +8487,7 @@ async function loadServiceVersions(silent = true) {
       const next = {};
       for (const s of res.services) next[s.service] = s;
       svcVersions = next;
+      updatePkgCompareSummary();
       updatePeerCompareSummary();
       if (lastStatus) renderStatus(lastStatus);
       if (!byId('svc-upgrade-modal').classList.contains('hidden')) {
@@ -8525,6 +8553,7 @@ async function handleComparePackageDir(fileList) {
   if (!fileList || !fileList.length) return;
   const sumEl = byId('pkg-cmp-summary');
   const base = activeBase, ep = switchEpoch;
+  pkgCmpArts = null;
   sumEl.textContent = '正在扫描本地发布包与计算版本差异…';
   try {
     const files = Array.from(fileList);
@@ -8550,31 +8579,30 @@ async function handleComparePackageDir(fileList) {
         if (sub) bySvc.frontendItems.push({ relPath: sub, file: f });
       }
     }
-    let foundCount = 0, diffCount = 0;
+    const arts = {};
     for (const svc of ['database', 'backend', 'rs_server']) {
       if (!bySvc[svc]) continue;
-      foundCount++;
       const art = await analyzeLocalSingleFile(svc, bySvc[svc], pkgReleaseMeta);
       if (base !== activeBase || ep !== switchEpoch) return;
       const inst = svcVersions[svc] ? svcVersions[svc].installed : null;
-      const diff = computeClientVersionDiff(inst, art);
-      if (diff && diff.status !== 'up_to_date') diffCount++;
       delete svcCompareMap[svc];
-      localComparisons[svc] = { kind: 'single', file: bySvc[svc], artifact: art, diff };
+      localComparisons[svc] = { kind: 'single', file: bySvc[svc], artifact: art, diff: computeClientVersionDiff(inst, art) };
+      arts[svc] = art;
     }
     if (bySvc.frontendItems.length) {
-      foundCount++;
       const art = await analyzeFrontendDirFiles(bySvc.frontendItems);
       if (base !== activeBase || ep !== switchEpoch) return;
       const inst = svcVersions.frontend ? svcVersions.frontend.installed : null;
-      const diff = computeClientVersionDiff(inst, art);
-      if (diff && diff.status !== 'up_to_date') diffCount++;
       delete svcCompareMap.frontend;
-      localComparisons.frontend = { kind: 'dir', files: bySvc.frontendItems, artifact: art, diff };
+      localComparisons.frontend = { kind: 'dir', files: bySvc.frontendItems, artifact: art, diff: computeClientVersionDiff(inst, art) };
+      arts.frontend = art;
     }
-    sumEl.textContent = foundCount
-      ? `已识别 ${foundCount} 个服务：${diffCount} 个有版本变化（点击服务行标签或“版本推送”即可推送）`
-      : '未在所选目录中识别出 surreal.exe / aios-database.exe / rs-server.exe / www/';
+    if (Object.keys(arts).length) {
+      pkgCmpArts = arts;
+      updatePkgCompareSummary();
+    } else {
+      sumEl.textContent = '未在所选目录中识别出 surreal.exe / aios-database.exe / rs-server.exe / www/';
+    }
     if (lastStatus) renderStatus(lastStatus);
     if (!byId('svc-upgrade-modal').classList.contains('hidden')) renderUpgradeModal();
   } catch (e) {
@@ -8644,7 +8672,7 @@ async function clearServiceStage() {
     if (base !== activeBase || ep !== switchEpoch) return;
     await loadServiceVersions(true);
     if (base !== activeBase || ep !== switchEpoch) return;
-    appendUpLog(`[清理] 已清空 ${svc} 暂存`);
+    appendUpLog(`[清理] 已清空 ${upSvcName(svc)} 暂存`);
   } catch (e) {
     if (base !== activeBase || ep !== switchEpoch) return;
     toast('清空暂存失败: ' + e.message, 'bad');
@@ -8943,10 +8971,10 @@ async function pushSelectedToStage() {
   if (!localComparisons[svc]) return;
   setUpgradeBusy(true, '正在推送到服务端暂存区…');
   try {
-    appendUpLog(`开始推送 ${svc} 到服务器暂存区…`);
+    appendUpLog(`开始推送 ${upSvcName(svc)} 到服务器暂存区…`);
     await uploadLocalSelectionToStage(svc, base, ep);
     if (base !== activeBase || ep !== switchEpoch) return;
-    appendUpLog(`${svc} 推送暂存完成，服务端已校验 SHA-256。`);
+    appendUpLog(`${upSvcName(svc)} 推送暂存完成，服务端已校验 SHA-256。`);
     await loadServiceVersions(true);
   } catch (e) {
     if (base !== activeBase || ep !== switchEpoch) return;
@@ -9171,36 +9199,37 @@ async function pushAndUpgradeSelected() {
     toast('请先选择本地文件或先将服务端路径暂存后再升级', 'bad');
     return;
   }
+  const name = upSvcName(svc);
   const ok = await askConfirm({
-    title: `推送并升级 ${svc}？`,
+    title: `推送并升级 ${name}？`,
     body: '流程：推送新版本 → 停止服务 → 备份当前版本 → 原子替换 → 启动并健康检查。\n启动失败会自动回滚。',
     okLabel: '推送并升级'
   });
   if (!ok || base !== activeBase || ep !== switchEpoch) return;
 
-  setUpgradeBusy(true, '准备升级 ' + svc + '…');
+  setUpgradeBusy(true, '准备升级 ' + name + '…');
   try {
     if (hasLocal) {
-      appendUpLog(`步骤 1/2：推送本地新版本到服务器暂存区 (${svc})…`);
+      appendUpLog(`步骤 1/2：推送本地新版本到服务器暂存区 (${name})…`);
       await uploadLocalSelectionToStage(svc, base, ep);
       if (base !== activeBase || ep !== switchEpoch) return;
     }
-    setUploadProgress(0, `正在服务端应用升级 (${svc})：停服 → 备份 → 替换 → 启动校验…`);
-    appendUpLog(`步骤 2/2：执行服务端升级 ${svc} (force=${force}, auto_start=${autoStart})…`);
+    setUploadProgress(0, `正在服务端应用升级 (${name})：停服 → 备份 → 替换 → 启动校验…`);
+    appendUpLog(`步骤 2/2：执行服务端升级 ${name}（替换后启动并校验：${autoStart ? '是' : '否'}，若忙则强制停止：${force ? '是' : '否'}）…`);
     const res = await postSvcFollowingJob('/v1/services/upgrade', { service: svc, force, auto_start: autoStart }, 'svc_upgrade', base, ep);
     if (base !== activeBase || ep !== switchEpoch) return;
     if (res && res.entry) {
       svcVersions[svc] = res.entry;
       delete svcCompareMap[svc];
     }
-    appendUpLog(`升级完成: ${svc}`);
-    setUploadProgress(100, `${svc} 升级完成`);
+    appendUpLog(`升级完成：${name}`);
+    setUploadProgress(100, `${name} 升级完成`);
     await refreshNow(base);
     await loadServiceVersions(true);
   } catch (e) {
     if (base !== activeBase || ep !== switchEpoch) return;
     appendUpLog('[升级异常] ' + e.message);
-    byId('up-progress-text').textContent = `${svc} 升级失败，详见下方日志`;
+    byId('up-progress-text').textContent = `${name} 升级失败，详见下方日志`;
     await loadServiceVersions(true);
     toast('升级失败: ' + e.message, 'bad');
   } finally {
@@ -9217,31 +9246,32 @@ async function rollbackServiceVersion() {
   const svc = upgradeModalSvc, base = activeBase, ep = switchEpoch;
   const force = byId('up-force-stop').checked;
   const autoStart = byId('up-auto-start').checked;
+  const name = upSvcName(svc);
   const ok = await askConfirm({
-    title: `回滚 ${svc}？`,
+    title: `回滚 ${name}？`,
     body: '会换回最近一次升级前的备份。',
     okLabel: '回滚',
     danger: true
   });
   if (!ok || base !== activeBase || ep !== switchEpoch) return;
 
-  setUpgradeBusy(true, `正在回滚 ${svc}…`);
-  setUploadProgress(0, `正在停止并恢复 ${svc} 备份…`);
+  setUpgradeBusy(true, `正在回滚 ${name}…`);
+  setUploadProgress(0, `正在停止并恢复 ${name} 备份…`);
   try {
-    appendUpLog(`开始回滚 ${svc}…`);
+    appendUpLog(`开始回滚 ${name}…`);
     const res = await postSvcFollowingJob('/v1/services/rollback', { service: svc, force, auto_start: autoStart }, 'svc_rollback', base, ep);
     if (base !== activeBase || ep !== switchEpoch) return;
     if (res && res.entry) {
       svcVersions[svc] = res.entry;
       delete svcCompareMap[svc];
     }
-    setUploadProgress(100, `${svc} 回滚完成`);
+    setUploadProgress(100, `${name} 回滚完成`);
     await refreshNow(base);
     await loadServiceVersions(true);
   } catch (e) {
     if (base !== activeBase || ep !== switchEpoch) return;
     appendUpLog('[回滚失败] ' + e.message);
-    byId('up-progress-text').textContent = `${svc} 回滚失败，详见下方日志`;
+    byId('up-progress-text').textContent = `${name} 回滚失败，详见下方日志`;
     toast('回滚失败: ' + e.message, 'bad');
   } finally {
     if (base === activeBase && ep === switchEpoch) setUpgradeBusy(false);

@@ -3,6 +3,11 @@ function svcLabel(svc) {
   const s = ((lastStatus && lastStatus.services) || []).find(x => x.name === svc);
   return { s, label: (s && s.title) || svc };
 }
+// 升级、回滚、暂存的确认框和日志也用服务列表里的中文名；状态还没到时用版本列表里的
+function upSvcName(svc) {
+  const { s } = svcLabel(svc);
+  return (s && s.title) || (svcVersions[svc] && svcVersions[svc].title) || svc;
+}
 // 单击「启动 rs-server」：起好后替人打开 plant-ui（全部启动、重启照旧只在提示里给按钮）。
 async function startSingleService(svc) {
   const blocker = svc === 'rs_server' ? plantUiAutoOpenBlocker(location.hostname, activeBase) : null;

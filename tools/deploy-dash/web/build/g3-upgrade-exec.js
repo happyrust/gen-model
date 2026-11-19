@@ -257,10 +257,10 @@ async function pushSelectedToStage() {
   if (!localComparisons[svc]) return;
   setUpgradeBusy(true, '正在推送到服务端暂存区…');
   try {
-    appendUpLog(`开始推送 ${svc} 到服务器暂存区…`);
+    appendUpLog(`开始推送 ${upSvcName(svc)} 到服务器暂存区…`);
     await uploadLocalSelectionToStage(svc, base, ep);
     if (base !== activeBase || ep !== switchEpoch) return;
-    appendUpLog(`${svc} 推送暂存完成，服务端已校验 SHA-256。`);
+    appendUpLog(`${upSvcName(svc)} 推送暂存完成，服务端已校验 SHA-256。`);
     await loadServiceVersions(true);
   } catch (e) {
     if (base !== activeBase || ep !== switchEpoch) return;
@@ -485,36 +485,37 @@ async function pushAndUpgradeSelected() {
     toast('请先选择本地文件或先将服务端路径暂存后再升级', 'bad');
     return;
   }
+  const name = upSvcName(svc);
   const ok = await askConfirm({
-    title: `推送并升级 ${svc}？`,
+    title: `推送并升级 ${name}？`,
     body: '流程：推送新版本 → 停止服务 → 备份当前版本 → 原子替换 → 启动并健康检查。\n启动失败会自动回滚。',
     okLabel: '推送并升级'
   });
   if (!ok || base !== activeBase || ep !== switchEpoch) return;
 
-  setUpgradeBusy(true, '准备升级 ' + svc + '…');
+  setUpgradeBusy(true, '准备升级 ' + name + '…');
   try {
     if (hasLocal) {
-      appendUpLog(`步骤 1/2：推送本地新版本到服务器暂存区 (${svc})…`);
+      appendUpLog(`步骤 1/2：推送本地新版本到服务器暂存区 (${name})…`);
       await uploadLocalSelectionToStage(svc, base, ep);
       if (base !== activeBase || ep !== switchEpoch) return;
     }
-    setUploadProgress(0, `正在服务端应用升级 (${svc})：停服 → 备份 → 替换 → 启动校验…`);
-    appendUpLog(`步骤 2/2：执行服务端升级 ${svc} (force=${force}, auto_start=${autoStart})…`);
+    setUploadProgress(0, `正在服务端应用升级 (${name})：停服 → 备份 → 替换 → 启动校验…`);
+    appendUpLog(`步骤 2/2：执行服务端升级 ${name}（替换后启动并校验：${autoStart ? '是' : '否'}，若忙则强制停止：${force ? '是' : '否'}）…`);
     const res = await postSvcFollowingJob('/v1/services/upgrade', { service: svc, force, auto_start: autoStart }, 'svc_upgrade', base, ep);
     if (base !== activeBase || ep !== switchEpoch) return;
     if (res && res.entry) {
       svcVersions[svc] = res.entry;
       delete svcCompareMap[svc];
     }
-    appendUpLog(`升级完成: ${svc}`);
-    setUploadProgress(100, `${svc} 升级完成`);
+    appendUpLog(`升级完成：${name}`);
+    setUploadProgress(100, `${name} 升级完成`);
     await refreshNow(base);
     await loadServiceVersions(true);
   } catch (e) {
     if (base !== activeBase || ep !== switchEpoch) return;
     appendUpLog('[升级异常] ' + e.message);
-    byId('up-progress-text').textContent = `${svc} 升级失败，详见下方日志`;
+    byId('up-progress-text').textContent = `${name} 升级失败，详见下方日志`;
     await loadServiceVersions(true);
     toast('升级失败: ' + e.message, 'bad');
   } finally {
@@ -531,31 +532,32 @@ async function rollbackServiceVersion() {
   const svc = upgradeModalSvc, base = activeBase, ep = switchEpoch;
   const force = byId('up-force-stop').checked;
   const autoStart = byId('up-auto-start').checked;
+  const name = upSvcName(svc);
   const ok = await askConfirm({
-    title: `回滚 ${svc}？`,
+    title: `回滚 ${name}？`,
     body: '会换回最近一次升级前的备份。',
     okLabel: '回滚',
     danger: true
   });
   if (!ok || base !== activeBase || ep !== switchEpoch) return;
 
-  setUpgradeBusy(true, `正在回滚 ${svc}…`);
-  setUploadProgress(0, `正在停止并恢复 ${svc} 备份…`);
+  setUpgradeBusy(true, `正在回滚 ${name}…`);
+  setUploadProgress(0, `正在停止并恢复 ${name} 备份…`);
   try {
-    appendUpLog(`开始回滚 ${svc}…`);
+    appendUpLog(`开始回滚 ${name}…`);
     const res = await postSvcFollowingJob('/v1/services/rollback', { service: svc, force, auto_start: autoStart }, 'svc_rollback', base, ep);
     if (base !== activeBase || ep !== switchEpoch) return;
     if (res && res.entry) {
       svcVersions[svc] = res.entry;
       delete svcCompareMap[svc];
     }
-    setUploadProgress(100, `${svc} 回滚完成`);
+    setUploadProgress(100, `${name} 回滚完成`);
     await refreshNow(base);
     await loadServiceVersions(true);
   } catch (e) {
     if (base !== activeBase || ep !== switchEpoch) return;
     appendUpLog('[回滚失败] ' + e.message);
-    byId('up-progress-text').textContent = `${svc} 回滚失败，详见下方日志`;
+    byId('up-progress-text').textContent = `${name} 回滚失败，详见下方日志`;
     toast('回滚失败: ' + e.message, 'bad');
   } finally {
     if (base === activeBase && ep === switchEpoch) setUpgradeBusy(false);
