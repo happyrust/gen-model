@@ -1105,6 +1105,20 @@ function compactServiceBuildTag(rawBuild, mainVer) {
   return b;
 }
 
+// rs-server 运行中只报两段（`rs-server 0.2`），磁盘上的版本标记是完整的三段：纯数字的版本只比两边都有的段。
+// 代价是 0.2.0 在跑、磁盘换成 0.2.1 时看不出要重启；精确比则会一直误报「待重启」。
+function sameServiceVersion(a, b) {
+  const x = String(a || '').trim().toLowerCase();
+  const y = String(b || '').trim().toLowerCase();
+  if (x === y) return true;
+  if (!/^\d+(?:\.\d+)+$/.test(x) || !/^\d+(?:\.\d+)+$/.test(y)) return false;
+  const xs = x.split('.'), ys = y.split('.');
+  for (let i = 0; i < Math.min(xs.length, ys.length); i++) {
+    if (Number(xs[i]) !== Number(ys[i])) return false;
+  }
+  return true;
+}
+
 function normalizeServiceVersionCell(s, vEntry) {
   const svc = s || {};
   const inst = vEntry && vEntry.installed ? vEntry.installed : null;
@@ -1113,9 +1127,11 @@ function normalizeServiceVersionCell(s, vEntry) {
   const rawDisk = inst && instExists ? String(inst.version || '').trim() : '';
   const runSplit = splitCleanServiceVersion(rawRun);
   const diskSplit = splitCleanServiceVersion(rawDisk);
-  const main = runSplit.main || diskSplit.main || '—';
+  const versionsAgree = !!(runSplit.main && diskSplit.main && sameServiceVersion(runSplit.main, diskSplit.main));
+  const main = (versionsAgree && diskSplit.main.length > runSplit.main.length ? diskSplit.main : runSplit.main)
+    || diskSplit.main || '—';
   const localRunning = svc.name === 'database' ? svc.pid > 0 : hasProc(svc);
-  const restartNeeded = !!(localRunning && runSplit.main && diskSplit.main && runSplit.main.toLowerCase() !== diskSplit.main.toLowerCase());
+  const restartNeeded = !!(localRunning && runSplit.main && diskSplit.main && !versionsAgree);
   const restartTip = restartNeeded
     ? `运行中 ${runSplit.main} · 磁盘已装 ${diskSplit.main}，重启该服务后生效`
     : '';

@@ -968,8 +968,17 @@ impl SvcUpgradeManager {
                 if c.get("id").and_then(|x| x.as_str()) == Some(want_comp_id) {
                     c["sha256"] = serde_json::json!(info.sha256);
                     c["bytes"] = serde_json::json!(info.bytes);
-                    if !info.version.is_empty() {
-                        c["version"] = serde_json::json!(info.version);
+                    // 版本几项照新文件扫出来的写，扫不出的清空：留着旧包的值，release_component_hint
+                    // 会按刚同步的指纹把它当成新文件的版本。
+                    for (key, val) in [
+                        ("version", &info.version),
+                        ("build_id", &info.build_id),
+                        ("commit", &info.commit),
+                        ("built_at", &info.built_at),
+                    ] {
+                        if !val.is_empty() || c.get(key).is_some() {
+                            c[key] = serde_json::json!(val);
+                        }
                     }
                 }
             }
@@ -1320,6 +1329,8 @@ fn probe_binary_file(svc: &str, root: &Path, path: &Path, len: u64, mtime_secs: 
     info
 }
 
+const RS_SERVER_VERSION_MARKER: &[u8] = b"rs-server-version=";
+
 fn scan_binary_window(svc: &str, win: &[u8], info: &mut ArtifactVersionInfo) {
     match svc {
         "backend" => {
@@ -1390,7 +1401,22 @@ fn scan_binary_window(svc: &str, win: &[u8], info: &mut ArtifactVersionInfo) {
             }
         }
         "rs_server" => {
-            // x86_64 指令常把短 commit 拆进两条 64 位立即数：`48 B9 <8B> 48 89 48 05 48 B9 <8B> 48 89 08`
+            // 0.2 起 rs-server 在二进制里留 `rs-server-version=<Cargo.toml 的 version>\0`（rs-server 的
+            // src/metadata_web/meta.rs）。见到收尾的 NUL 才算：标记跨在两个窗口之间时，前一个窗口里只有半截。
+            if info.version.is_empty()
+                && let Some(pos) = find_bytes(win, RS_SERVER_VERSION_MARKER)
+            {
+                let rest = &win[pos + RS_SERVER_VERSION_MARKER.len()..];
+                let len = rest
+                    .iter()
+                    .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_'))
+                    .count();
+                if (5..=64).contains(&len) && rest[0].is_ascii_digit() && rest.get(len) == Some(&0) {
+                    info.version = String::from_utf8_lossy(&rest[..len]).into_owned();
+                }
+            }
+            // 更早的版本只有提交号。x86_64 指令常把短 commit 拆进两条 64 位立即数：
+            // `48 B9 <8B> 48 89 48 05 48 B9 <8B> 48 89 08`
             if info.commit.is_empty() {
                 let mut i = 0;
                 while i + 27 <= win.len() {
@@ -1750,6 +1776,7 @@ fn encode_base64(data: &[u8]) -> String {
 }
 
 fn run_powershell_encoded(cwd: &Path, script: &str) -> anyhow::Result<(i32, Vec<String>)> {
+    let script = format!("$ProgressPreference = 'SilentlyContinue'\n{script}");
     let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
     let encoded = encode_base64(&utf16);
     let ps = std::env::var_os("SystemRoot")
@@ -1767,17 +1794,71 @@ fn run_powershell_encoded(cwd: &Path, script: &str) -> anyhow::Result<(i32, Vec<
     c.creation_flags(CREATE_NO_WINDOW);
     let out = c.output()?;
     let code = out.status.code().unwrap_or(1);
+    let stdout = crate::token::decode_console(&out.stdout);
+    let stderr = crate::token::decode_console(&out.stderr);
     let mut lines = Vec::new();
-    for raw in [out.stdout, out.stderr] {
-        let s = crate::token::decode_console(&raw);
-        for l in s.lines() {
-            let t = l.trim();
-            if !t.is_empty() {
-                lines.push(t.to_string());
-            }
+    push_trimmed_lines(&mut lines, &stdout);
+    match stderr.find("#< CLIXML") {
+        Some(at) => {
+            push_trimmed_lines(&mut lines, &stderr[..at]);
+            push_trimmed_lines(&mut lines, &clixml_error_text(&stderr[at..]));
         }
+        None => push_trimmed_lines(&mut lines, &stderr),
     }
     Ok((code, lines))
+}
+
+fn push_trimmed_lines(lines: &mut Vec<String>, text: &str) {
+    for l in text.lines() {
+        let t = l.trim();
+        if !t.is_empty() {
+            lines.push(t.to_string());
+        }
+    }
+}
+
+/// 用 `-EncodedCommand` 起的 powershell.exe 在输出被重定向时，把错误、信息（Write-Host）等几路记录
+/// 序列化成 CLIXML 写进 stderr（`#< CLIXML` 打头）。信息记录和 stdout 里的行重复，还带着本机的
+/// 账号名和机器名，只取错误记录的文字。
+fn clixml_error_text(clixml: &str) -> String {
+    const OPEN: &str = "<S S=\"Error\">";
+    let mut text = String::new();
+    let mut rest = clixml;
+    while let Some(start) = rest.find(OPEN) {
+        let body = &rest[start + OPEN.len()..];
+        let Some(end) = body.find("</S>") else { break };
+        text.push_str(&decode_clixml_string(&body[..end]));
+        rest = &body[end + "</S>".len()..];
+    }
+    text
+}
+
+/// 先还原 XML 实体，再还原 PowerShell 的 `_xHHHH_` 转义（换行写成 `_x000D__x000A_`）。
+fn decode_clixml_string(s: &str) -> String {
+    let s = s
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&");
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        if s[i..].starts_with("_x")
+            && s.as_bytes().get(i + 6) == Some(&b'_')
+            && let Some(hex) = s.get(i + 2..i + 6)
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            && let Some(ch) = u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+        {
+            out.push(ch);
+            i += 7;
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap_or('\u{fffd}');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2140,6 +2221,69 @@ function Stop-Stack($m, $c) { throw $m }
     }
 
     #[test]
+    fn scans_rs_server_version_marker_only_when_terminated() {
+        let mut fake = vec![0u8; 16];
+        fake.extend_from_slice(b"rs-server-version=0.2.0\0");
+        fake.extend_from_slice(&[0u8; 16]);
+        let mut info = ArtifactVersionInfo::default();
+        scan_binary_window("rs_server", &fake, &mut info);
+        assert_eq!(info.version, "0.2.0");
+        assert_eq!(info.build_id, "");
+
+        let mut cut = ArtifactVersionInfo::default();
+        scan_binary_window("rs_server", b"\0\0rs-server-version=0.2", &mut cut);
+        assert_eq!(cut.version, "", "窗口在标记中间截断时不认，留给下一个窗口");
+
+        let root = fresh_dir("svc-rs-marker");
+        let mgr = SvcUpgradeManager::new(root.clone());
+        let mut bin = vec![0u8; 64 * 1024 - 10];
+        bin.extend_from_slice(b"rs-server-version=0.2.0-rc.1\0");
+        bin.extend_from_slice(&[0u8; 100]);
+        let exe = root.join("rs-server.exe");
+        fs::write(&exe, &bin).unwrap();
+        let info = mgr.probe_path("rs_server", &exe, false);
+        assert_eq!(info.version, "0.2.0-rc.1", "标记跨在两个 64 KB 块之间也要认出");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clixml_stderr_keeps_only_error_text() {
+        let stderr = concat!(
+            "#< CLIXML\r\n<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\">",
+            "<Obj S=\"information\" RefId=\"0\"><TN RefId=\"0\"><T>System.Management.Automation.InformationRecord</T></TN>",
+            "<ToString>stopping rs-server</ToString><Props><S N=\"User\">PC\\someone</S><S N=\"Computer\">PC</S></Props></Obj>",
+            "<S S=\"Error\">Stop-Process : &lt;pid 42&gt; not found_x000D__x000A_</S>",
+            "<S S=\"Error\">    + CategoryInfo : ObjectNotFound_x000D__x000A_</S></Objs>",
+        );
+        let text = clixml_error_text(stderr);
+        assert_eq!(text, "Stop-Process : <pid 42> not found\r\n    + CategoryInfo : ObjectNotFound\r\n");
+        let mut lines = Vec::new();
+        push_trimmed_lines(&mut lines, &text);
+        assert_eq!(lines, ["Stop-Process : <pid 42> not found", "+ CategoryInfo : ObjectNotFound"]);
+        assert_eq!(decode_clixml_string("a_x0009_b_x00zz_c &amp;lt;"), "a\tb_x00zz_c &lt;");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_runner_drops_serialized_stderr_records() {
+        let dir = fresh_dir("svc-ps-clixml");
+        let (code, lines) = run_powershell_encoded(
+            &dir,
+            "Write-Host 'host line'; Write-Output 'out line'; Write-Progress -Activity 'busy' -Status 'x'; Write-Error 'boom' -ErrorAction Continue; exit 3",
+        )
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(code, 3);
+        assert_eq!(lines.iter().filter(|l| *l == "host line").count(), 1, "{lines:?}");
+        assert!(lines.iter().any(|l| l == "out line"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("boom")), "{lines:?}");
+        assert!(
+            !lines.iter().any(|l| l.contains("CLIXML") || l.contains("<Obj") || l.contains("_x000D_")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
     fn upload_chunk_supports_zero_byte_rejects_gaps_checks_sha_and_syncs_release_json() {
         let root = fresh_dir("svc-upload-checks");
         let mgr = SvcUpgradeManager::new(root.clone());
@@ -2190,6 +2334,12 @@ function Stop-Stack($m, $c) { throw $m }
         let disk = crate::upgrade_store::installed_manifest(&root).unwrap();
         let f_entry = disk.files.iter().find(|f| f.path == "bin/aios-database.exe").unwrap();
         assert_eq!(f_entry.sha256, want_sha, "单服务升级后同步更新 release.json，防后续整包判冲突");
+        let rel: serde_json::Value = serde_json::from_slice(&fs::read(root.join("release.json")).unwrap()).unwrap();
+        let comp = &rel["components"][0];
+        assert_eq!(comp["sha256"], want_sha.as_str());
+        assert_eq!(comp["version"], "", "新文件扫不出版本时清掉旧包的版本号，不然按指纹仍报 0.1.0");
+        assert!(comp.get("commit").is_none(), "原来没有的键不凭空加空值");
+        assert_eq!(mgr.probe_installed("backend").version, "");
         let _ = fs::remove_dir_all(&root);
     }
 }
