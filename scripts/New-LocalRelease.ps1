@@ -66,10 +66,12 @@
     适合后端单独发版，避免把 plant-ui 工作树中的未提交改动夹进同一版本号。
 
 .PARAMETER BuildId
-    本次后端二进制的唯一构建号。正常构建默认生成
-    <Cargo版本>+release.<UTC时间戳>.g<提交>[.dirty]，写入 EXE ProductVersion、
+    本次后端二进制的唯一构建号。正常构建默认生成与 build.rs 缺省同形的
+    <Cargo版本>+g<提交12位>.<构建Unix秒>[.dirty]，写入 EXE ProductVersion、
     version --json 与 release.json；默认 ZIP 文件名也带这个构建号，禁止同一 Cargo
     版本的后续包覆盖前一份 patch 基线。-SkipBuild 时必须沿用源 EXE 自报的构建号。
+    部署面板（网页「对比本地包」、代理的路径对比与单服务升级）只认这个形状，
+    别的形状在面板上是「未识别版本号」「未知版本」。
 
 .PARAMETER SkipSmoke
     跳过冒烟门，产物标「未冒烟（-SkipSmoke）」。
@@ -293,7 +295,6 @@ if ($SkipBuild) {
 else {
     $buildEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     if (-not $BuildId) {
-        $stamp = [DateTimeOffset]::UtcNow.ToString('yyyyMMddHHmmss')
         $gitCommit = ((& git -C $RepoRoot rev-parse --short=12 HEAD 2>$null) -join '').Trim()
         if ($LASTEXITCODE -ne 0 -or -not $gitCommit) {
             throw "无法读取 git 提交，不能生成可追溯的发布构建号"
@@ -303,7 +304,7 @@ else {
             throw "无法读取 git 工作树状态，不能判断发布构建是否 dirty"
         }
         $dirtySuffix = if ($gitStatus.Count -gt 0) { '.dirty' } else { '' }
-        $BuildId = "$BackendVersion+release.$stamp.g$gitCommit$dirtySuffix"
+        $BuildId = "$BackendVersion+g$gitCommit.$buildEpoch$dirtySuffix"
     }
 }
 $BuildId = $BuildId.Trim()
@@ -314,6 +315,9 @@ if (-not $BuildId.StartsWith("$BackendVersion+", [StringComparison]::Ordinal)) {
     else {
         throw "构建号必须以 Cargo 版本加 '+' 开头：期望 $BackendVersion+...，实际 $BuildId"
     }
+}
+if ($BuildId -notmatch '^\d+\.\d+\.\d+\+g[0-9a-f]+(\.[0-9]+)*(\.dirty)?$') {
+    Write-Warn2 "构建号 $BuildId 不是 <版本>+g<提交>.<Unix秒>[.dirty] 形状：部署面板认不出这个后端（对比本地包显示「未识别版本号」，路径对比显示「未知版本」）"
 }
 
 # 只剩这一档：workspace\ 不再进包，runtime-workspace / full 两档随两个开关一起退役。
