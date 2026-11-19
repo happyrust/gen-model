@@ -371,6 +371,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
       renderRoomsConfig: () => {},
       errWhy: e => String(e && e.message)
     });
+    vm.runInContext(grab(f2, 'renderConfigNameLock'), ctx);
     vm.runInContext(grab(f2, 'loadConfig'), ctx);
     els['cfg-grp-backend'].scrollIntoView = () => { log.push('滚'); };
     const cfgRes = { project: {}, services: [], database: {}, listen: {} };
@@ -428,6 +429,9 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
       refreshNow: () => {}
     });
     vm.runInContext(grab(f2, 'isLocalServiceRunning'), ctx);
+    // 这里的服务器不认多站点：保存前不读站点清单，请求和以前一样（多站点的用例在后面「设置页（Spec 042）」那一段）
+    Object.assign(ctx, { hasSitesCap: () => false, siteRows: null, curSite: '' });
+    for (const fn of ['portsClashWithSites', 'sitePortsClashNow', 'saveClashNote']) vm.runInContext(grab(f2, fn), ctx);
     vm.runInContext(grab(f2, 'saveConfigOnly'), ctx);
     await ctx.saveConfigOnly();
     await tick();
@@ -3032,6 +3036,205 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   eq('换站点 指明回默认站点（地址写成本页自己的也一样）：不再记着', [sw.curSite, sw.rememberedSite(''), sw.activeBase].join('|'), '||');
   sw.switchTargetServer(OTHER, 'tok', '不/行');
   eq('换站点 给的站点不像站点名：当默认站点', sw.curSite + '|' + sw.rememberedSite(OTHER), '|');
+}
+
+// ── 设置页（Spec 042）：工程名锁着时只读；保存前对照别的站点的端口；被别的站点挡住时说清这次做到了哪一步 ──
+{
+  const f2 = read('f2-config.js');
+  eq('设置页 工程名称的说明紧跟在输入框后面，没有字的时候不占位置', [/id="cfg-name"[^\n]*\n\s*<div id="cfg-name-msg" class="field-msg"><\/div>/.test(read('b-body.html')),
+    read('a-head.html').includes('.field-msg:empty{display:none}')].join(), 'true,true');
+  eq('设置页 只读的工程名称有自己的样子', read('a2-extra.css').includes('#cfg-name[readonly]{'), true);
+
+  const els = {};
+  const calls = [];
+  let answer = () => ({});
+  const cf = vm.createContext({
+    console,
+    byId: id => els[id] || (els[id] = { id, value: '', textContent: '', className: '', placeholder: '', readOnly: false, disabled: false }),
+    activeBase: '',
+    switchEpoch: 1,
+    curSite: 'PLANT-B',
+    siteRows: null,
+    agentInfo: { caps: ['sites.v1'] },
+    lastConfigGuard: null,
+    cfgLoading: null,
+    cfgSaving: false,
+    myJobs: new Set(),
+    api: async (path, opts) => {
+      calls.push(((opts && opts.method) || 'GET') + ' ' + path);
+      return answer(path, opts || {});
+    },
+    askConfirm: async () => true,
+    waitJobDone: async id => { calls.push('等任务 #' + id); return { id, state: 'done', exit_code: 0 }; },
+    refreshNow: () => {},
+    switchView: v => { calls.push('切到 ' + v); },
+    syncCfgOffsets: () => {},
+    spyConfigGroups: () => {},
+    setSelectValueWithFallback: (id, v, d) => { cf.byId(id).value = v || d; },
+    renderConfigExtras: () => {},
+    renderConfigGroupStates: () => {},
+    renderRoomsConfig: () => {},
+    errWhy: e => String(e && e.message),
+    readRoomsForm: () => ({ body: {}, err: '', changed: false })
+  });
+  for (const name of ['hasSitesCap', 'siteKey']) vm.runInContext(grab(read('c0-servers.js'), name), cf);
+  for (const name of ['renderConfigNameLock', 'loadConfig', 'readConfigForm', 'readServicesForm', 'validateProjectAndPorts', 'isLocalServiceRunning',
+    'portsClashWithSites', 'sitePortsClashNow', 'saveClashNote', 'saveConfigOnly', 'saveAndRedeploy']) vm.runInContext(grab(f2, name), cf);
+
+  const A = { name: 'PLANT-A', is_default: true, state: 'configured', dir: '', ports: { database: 8009, backend: 8022, rs_server: 9098, frontend: 3100 } };
+  const B = { name: 'PLANT-B', is_default: false, state: 'configured', dir: 'PLANT-B', ports: { database: 8109, backend: 8122, rs_server: 9198, frontend: 3200 } };
+  const GONE = { name: '旧站', is_default: false, state: 'missing', dir: '旧站', ports: null };
+  const mine = B.ports;
+  const moved = o => Object.assign({}, mine, o);
+  const clashSay = hits => `端口和别的站点冲突：${hits}。换别的端口再保存`;
+
+  // 对照的规矩和面板服务的一样：别的站点的四个服务端口都算占着，自己的不算；说的话也一样
+  eq('对照别的站点 自己现在的端口不算冲突', cf.portsClashWithSites(mine, [A, B, GONE], 'PLANT-B'), '');
+  eq('对照别的站点 撞了别的站点的同一个服务', cf.portsClashWithSites(moved({ backend: 8022 }), [A, B, GONE], 'PLANT-B'), clashSay('后端端口 8022 已经是站点「PLANT-A」的后端端口'));
+  eq('对照别的站点 撞了别的站点的另一个服务也算', cf.portsClashWithSites(moved({ frontend: 8009 }), [A, B], 'PLANT-B'), clashSay('前端端口 8009 已经是站点「PLANT-A」的数据库端口'));
+  eq('对照别的站点 撞了几个：按服务的顺序一个一条', cf.portsClashWithSites(moved({ frontend: 8009, database: 3100 }), [A, B], 'PLANT-B'),
+    clashSay('数据库端口 3100 已经是站点「PLANT-A」的前端端口；前端端口 8009 已经是站点「PLANT-A」的数据库端口'));
+  eq('对照别的站点 默认站点改端口：它自己的不算，别的站点的算', [cf.portsClashWithSites(A.ports, [A, B], ''), cf.portsClashWithSites(Object.assign({}, A.ports, { rs_server: 9198 }), [A, B], '')].join(' | '),
+    ' | ' + clashSay('rs-server端口 9198 已经是站点「PLANT-B」的rs-server端口'));
+  eq('对照别的站点 当前站点的名字大小写不同也认得是自己', cf.portsClashWithSites(mine, [A, B], 'plant-b'), '');
+  eq('对照别的站点 还没配置的默认站点也占着端口', cf.portsClashWithSites(moved({ database: 8009 }), [Object.assign({}, A, { name: '', state: 'unconfigured' }), B], 'PLANT-B'),
+    clashSay('数据库端口 8009 已经是默认站点（还没配置）的数据库端口'));
+  eq('对照别的站点 文件夹不在了的站点没有端口，不算；没有清单不拦', [cf.portsClashWithSites(mine, [GONE, B], 'PLANT-B'), cf.portsClashWithSites(mine, null, 'PLANT-B')].join('|'), '|');
+
+  const refused = (code, message) => Object.assign(new Error(message), { status: 409, code });
+  const PORT_SAID = '端口和别的站点冲突：后端端口 8022 已经是站点「PLANT-A」的后端端口。换别的端口再保存';
+  const CODE_SAID = '工程代号 1001 已经被站点「PLANT-A」用了。一台机器上各站点的工程代号不能重复';
+  const STOPPED_SAID = '；服务这次已经先停了：改好后再点「保存并重新部署」，或者先点「一键启动」把服务起回来';
+  eq('被别的站点挡住 什么都没写：说设置没有改动', cf.saveClashNote(refused('site_port_conflict', PORT_SAID), false, false), '。设置没有改动。');
+  eq('被别的站点挡住 端口那一步已经写了：说清哪些存了、哪些没改', cf.saveClashNote(refused('site_code_taken', CODE_SAID), true, false), '。服务端口与数据库设置已经保存，工程参数没有改。');
+  eq('被别的站点挡住 服务已经被这次操作停了：说怎么起回来', cf.saveClashNote(refused('site_exists', 'x'), false, true), '。设置没有改动' + STOPPED_SAID + '。');
+  eq('被别的站点挡住 四个错误码都认', ['site_port_conflict', 'site_code_taken', 'site_exists', 'site_name_readonly'].map(c => cf.saveClashNote(refused(c, 'x'), false, false) ? 1 : 0).join(''), '1111');
+  eq('被别的站点挡住 别的失败不接话（和以前一样）', [cf.saveClashNote(refused('services_running', 'x'), false, true), cf.saveClashNote(new Error('boom'), true, true), cf.saveClashNote(null, false, false)].join('|'), '||');
+
+  asyncCases.push(async () => {
+    const cfgRes = extra => Object.assign({
+      project: { e3d_root: 'D:/AVEVA', name: 'PLANT-B', dir: '', code: '2002', e3d_version: 'e3d31', mdb: 'ALL' },
+      services: [{ name: 'database', port: 8109 }, { name: 'backend', port: 8122 }, { name: 'rs_server', port: 9198 }, { name: 'frontend', port: 3200 }],
+      database: { host: '127.0.0.1', user: 'root', password_set: true },
+      listen: { loopback_only: false }
+    }, extra);
+    const NOTE = '站点的名字就是工程名，建好以后不能改。要用别的工程，请新建一个站点。';
+    const lock = () => els['cfg-name'].readOnly + '|' + els['cfg-name-msg'].textContent;
+
+    // 工程名锁没锁听面板服务的：锁着只读并说明；没锁、或者老版本不报这一项，和以前一样能改
+    answer = () => cfgRes({ project_name_locked: true });
+    await cf.loadConfig();
+    eq('工程名锁 锁着：输入框只读，下面说明原因；名字照样填在里面', lock() + '|' + els['cfg-name'].value, 'true|' + NOTE + '|PLANT-B');
+    answer = () => cfgRes({ project_name_locked: false });
+    await cf.loadConfig();
+    eq('工程名锁 没锁：能改，没有说明', lock(), 'false|');
+    answer = () => cfgRes({ project_name_locked: true });
+    await cf.loadConfig();
+    answer = () => cfgRes({});
+    await cf.loadConfig();
+    eq('工程名锁 老版本的面板服务不报这一项：按没锁（从锁着的站点换过来也解开）', lock(), 'false|');
+    answer = () => cfgRes({ project_name_locked: 'true' });
+    await cf.loadConfig();
+    eq('工程名锁 不是 true 的值不当锁', lock(), 'false|');
+    answer = () => cfgRes({ project_name_locked: true });
+    await cf.loadConfig();
+    eq('工程名锁 锁着的名字保存时原样带回去', cf.readConfigForm().name, 'PLANT-B');
+
+    // 保存前的对照：只有不止一个站点时才现读清单；以现读到的为准，不用手头那份；读不到就不拦
+    const ask = async (rows, fresh, svcs) => {
+      calls.length = 0;
+      cf.siteRows = rows;
+      answer = fresh;
+      const said = await cf.sitePortsClashNow(svcs || moved({ backend: 8022 }), '');
+      return calls.join(',') + ' → ' + said;
+    };
+    const list = rows => async () => ({ schema: 1, sites: rows });
+    cf.agentInfo = { caps: [] };
+    eq('保存前对照 面板服务不认多站点：什么都不发', await ask([A, B], list([A, B])), ' → ');
+    cf.agentInfo = { caps: ['sites.v1'] };
+    eq('保存前对照 没有清单、或者只有一个站点：什么都不发', [await ask(null, list([A, B])), await ask([A], list([A, B]))].join(' / '), ' →  /  → ');
+    eq('保存前对照 不止一个站点：现读一次清单，撞了就说', await ask([A, B], list([A, B])), 'GET /v1/sites → ' + PORT_SAID);
+    eq('保存前对照 手头那份说撞、现读的说不撞（那个站点刚换了端口）：不拦',
+      await ask([A, B], list([Object.assign({}, A, { ports: { database: 8209, backend: 8222, rs_server: 9298, frontend: 3300 } }), B])), 'GET /v1/sites → ');
+    eq('保存前对照 手头那份说不撞、现读的说撞（刚多了一个站点）：拦',
+      await ask([A, B], list([A, B, { name: '新站', is_default: false, state: 'configured', dir: '新站', ports: { database: 8209, backend: 8222, rs_server: 9298, frontend: 3300 } }]), moved({ frontend: 3300 })),
+      'GET /v1/sites → ' + clashSay('前端端口 3300 已经是站点「新站」的前端端口'));
+    eq('保存前对照 清单没读到、答复不认识：不拦，留给面板服务在写入时对照',
+      [await ask([A, B], async () => { throw new Error('offline'); }), await ask([A, B], async () => ({ schema: 2, sites: [A, B] })), await ask([A, B], async () => ({ schema: 1 }))].join(' / '),
+      'GET /v1/sites →  / GET /v1/sites →  / GET /v1/sites → ');
+
+    // 两个保存按钮。表单里是刚读回来的 PLANT-B 的设置，每次按需要改一两个端口
+    let reloads = 0;
+    cf.loadConfig = () => { reloads++; };
+    const msg = () => els['cfg-msg'].className + '|' + els['cfg-msg'].textContent;
+    const setPorts = o => {
+      const p = moved(o || {});
+      els['cfg-port-db'].value = String(p.database);
+      els['cfg-port-be'].value = String(p.backend);
+      els['cfg-port-rs'].value = String(p.rs_server);
+      els['cfg-port-fe'].value = String(p.frontend);
+    };
+    // script：路径 → 答复（函数就调用，可以抛错）；没写的路径答空对象
+    const run = async (which, rows, ports, script) => {
+      calls.length = 0;
+      reloads = 0;
+      cf.siteRows = rows;
+      setPorts(ports);
+      els['cfg-msg'].className = '';
+      els['cfg-msg'].textContent = '';
+      answer = (path, opts) => {
+        const key = (opts.method || 'GET') + ' ' + path;
+        const a = Object.prototype.hasOwnProperty.call(script, key) ? script[key] : {};
+        return typeof a === 'function' ? a(opts) : a;
+      };
+      await cf[which]();
+      return calls.join(', ');
+    };
+    const SITES = 'GET /v1/sites';
+    const SAVE2 = 'PUT /v1/config/services, PUT /v1/config/project';
+    const REDEPLOY = 'GET /v1/status, POST /v1/jobs, 等任务 #7, PUT /v1/config/services, PUT /v1/config/project, 等任务 #7, POST /v1/jobs, 切到 overview';
+    const running = { 'GET /v1/status': { services: [{ name: 'backend', pid: 4321, state: 'ok' }] }, 'POST /v1/jobs': { job_id: 7 }, 'PUT /v1/config/project': { job_id: 7 } };
+    const idle = Object.assign({}, running, { 'GET /v1/status': { services: [{ name: 'backend', pid: 0, state: 'stopped' }] } });
+    const fresh = rows => ({ 'GET /v1/sites': { schema: 1, sites: rows } });
+    const throws = (code, said) => () => { throw refused(code, said); };
+
+    eq('只保存 只有一个站点：不读站点清单，请求和以前一样', await run('saveConfigOnly', [A], null, {}), SAVE2);
+    eq('只保存 不止一个站点、没撞：先读清单再照常保存', [await run('saveConfigOnly', [A, B], null, fresh([A, B])), msg(), reloads].join(' / '),
+      SITES + ', ' + SAVE2 + ' / form-msg field-msg ok|设置已保存并同步到底层配置 / 1');
+    eq('只保存 新端口撞了别的站点：说出来，什么都不写', [await run('saveConfigOnly', [A, B], { backend: 8022 }, fresh([A, B])), msg(), cf.cfgSaving, els['btn-save-redeploy'].disabled].join(' / '),
+      SITES + ' / form-msg field-msg err|' + PORT_SAID + ' / false / false');
+    eq('只保存 页面没查出来、面板服务在写端口时拒绝：原话后面说设置没有改动',
+      [await run('saveConfigOnly', [A, B], { backend: 8022 }, Object.assign(fresh([B]), { 'PUT /v1/config/services': throws('site_port_conflict', PORT_SAID) })), msg()].join(' / '),
+      SITES + ', PUT /v1/config/services / form-msg field-msg err|保存失败: ' + PORT_SAID + '。设置没有改动。');
+    eq('只保存 工程代号和别的站点重了：原话后面说清端口那一步已经存了',
+      [await run('saveConfigOnly', [A, B], null, Object.assign(fresh([A, B]), { 'PUT /v1/config/project': throws('site_code_taken', CODE_SAID) })), msg(), reloads].join(' / '),
+      SITES + ', ' + SAVE2 + ' / form-msg field-msg err|保存失败: ' + CODE_SAID + '。服务端口与数据库设置已经保存，工程参数没有改。 / 0');
+    eq('只保存 别的失败（服务还在运行）：话和以前一样',
+      [await run('saveConfigOnly', [A], null, { 'PUT /v1/config/services': throws('services_running', '有服务在运行：先全部停止，才能修改服务端口') }), msg()].join(' / '),
+      'PUT /v1/config/services / form-msg field-msg err|保存失败: 有服务在运行：先全部停止，才能修改服务端口');
+
+    eq('保存并重新部署 只有一个站点：不读站点清单，步骤和以前一样', await run('saveAndRedeploy', [A], null, running), REDEPLOY);
+    eq('保存并重新部署 不止一个站点、没撞：先读清单再照常做', await run('saveAndRedeploy', [A, B], null, Object.assign(fresh([A, B]), running)), SITES + ', ' + REDEPLOY);
+    eq('保存并重新部署 新端口撞了别的站点：说出来，服务不停、什么都不写',
+      [await run('saveAndRedeploy', [A, B], { frontend: 8009 }, Object.assign(fresh([A, B]), running)), msg(), cf.cfgSaving, els['btn-save-redeploy'].disabled].join(' / '),
+      SITES + ' / form-msg field-msg err|' + clashSay('前端端口 8009 已经是站点「PLANT-A」的数据库端口') + ' / false / false');
+    eq('保存并重新部署 停了服务以后写端口被拒绝：说设置没有改动、服务已经停了、怎么起回来',
+      [await run('saveAndRedeploy', [A, B], { backend: 8022 }, Object.assign(fresh([B]), running, { 'PUT /v1/config/services': throws('site_port_conflict', PORT_SAID) })), msg()].join(' / '),
+      SITES + ', GET /v1/status, POST /v1/jobs, 等任务 #7, PUT /v1/config/services / form-msg field-msg err|重新部署失败: ' + PORT_SAID + '。设置没有改动' + STOPPED_SAID + '。');
+    eq('保存并重新部署 服务本来就停着：不说「这次已经先停了」',
+      [await run('saveAndRedeploy', [A, B], { backend: 8022 }, Object.assign(fresh([B]), idle, { 'PUT /v1/config/services': throws('site_port_conflict', PORT_SAID) })), msg()].join(' / '),
+      SITES + ', GET /v1/status, PUT /v1/config/services / form-msg field-msg err|重新部署失败: ' + PORT_SAID + '。设置没有改动。');
+    eq('保存并重新部署 工程代号重了：说清端口那一步已经存了、服务已经停了',
+      [await run('saveAndRedeploy', [A, B], null, Object.assign(fresh([A, B]), running, { 'PUT /v1/config/project': throws('site_code_taken', CODE_SAID) })), msg()].join(' / '),
+      SITES + ', GET /v1/status, POST /v1/jobs, 等任务 #7, ' + SAVE2 + ' / form-msg field-msg err|重新部署失败: ' + CODE_SAID + '。服务端口与数据库设置已经保存，工程参数没有改' + STOPPED_SAID + '。');
+    eq('保存并重新部署 别的失败：话和以前一样',
+      [await run('saveAndRedeploy', [A], null, Object.assign({}, running, { 'PUT /v1/config/services': throws('bad_request', '数据库 IP 不能为空') })), msg()].join(' / '),
+      'GET /v1/status, POST /v1/jobs, 等任务 #7, PUT /v1/config/services / form-msg field-msg err|重新部署失败: 数据库 IP 不能为空');
+
+    // 核对的时候换了站点：这次保存作废，什么都不写，也不往别的站点的页面上写提示
+    const left = await run('saveAndRedeploy', [A, B], null, Object.assign({}, running, { 'GET /v1/sites': () => { cf.switchEpoch++; return { schema: 1, sites: [A, B] }; } }));
+    eq('保存并重新部署 核对的时候换了站点：不往下做，也不写提示', [left, msg(), cf.cfgSaving].join(' / '), SITES + ' / | / false');
+  });
 }
 
 // ── 增量任务页（Spec 041）：样例就是 deploy-dash-proto 的 jobs-summary-progress.json，代理发什么网页就读什么 ──
