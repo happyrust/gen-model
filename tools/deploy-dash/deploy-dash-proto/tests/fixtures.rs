@@ -21,7 +21,7 @@ fn round_trip<T: DeserializeOwned + Serialize>(name: &str) -> T {
 }
 
 /// 端点 → 夹具。新增端点时在这里加一行，`every_fixture_is_covered` 会盯着。
-const COVERED: [&str; 37] = [
+const COVERED: [&str; 38] = [
     "ping.json",
     "info.json",
     "status.json",
@@ -60,6 +60,8 @@ const COVERED: [&str; 37] = [
     "upgrade-history.json",
     "upgrade-report.json",
     "upgrade-report-rolled-back.json",
+    // 多站点（规范 042）
+    "sites.json",
 ];
 
 #[test]
@@ -103,6 +105,7 @@ fn fixture_constants_match_the_files() {
         ("upgrade-history.json", f::UPGRADE_HISTORY),
         ("upgrade-report.json", f::UPGRADE_REPORT),
         ("upgrade-report-rolled-back.json", f::UPGRADE_REPORT_ROLLED_BACK),
+        ("sites.json", f::SITES),
     ];
     assert_eq!(pairs.len(), COVERED.len());
     for (name, text) in pairs {
@@ -401,6 +404,42 @@ fn rooms_list_and_room_generation() {
     assert_eq!(json["backend"]["room_generation"], serde_json::json!(r.read.generation));
     let back: StatusSnapshot = decode(&text).unwrap();
     assert_eq!(back, s);
+}
+
+/// 站点清单：默认站点排第一条；读不到的（端口、服务数）写出去是 `null`，和 0 分得开。
+#[test]
+fn site_list() {
+    let list: SiteList = round_trip("sites.json");
+    assert_eq!((list.schema, list.sites.len()), (SCHEMA, 3));
+    assert_eq!(list.sites.iter().filter(|s| s.is_default).count(), 1, "默认站点有且只有一个");
+    let (first, second, gone) = (&list.sites[0], &list.sites[1], &list.sites[2]);
+    assert!(first.is_default && first.dir.is_empty(), "默认站点排第一条，不在 sites\\ 下");
+    assert_eq!((first.state, first.services), (SiteState::Configured, Some(SiteServiceCount { enabled: 4, ok: 4 })));
+    // 名字里有空格和冒号：名字原样给，文件夹名是另一回事
+    assert_eq!((second.name.as_str(), second.dir.as_str()), ("示例 二期:扩建", "示例 二期_扩建"));
+    assert_eq!(second.ports, Some(SitePorts { database: 8109, backend: 8122, rs_server: 9198, frontend: 3200 }));
+    // 文件夹不在了：端口、服务数是「不知道」（null），版本是空串
+    assert_eq!((gone.state, gone.ports, gone.services, gone.version.as_str()), (SiteState::Missing, None, None, ""));
+    assert!(encode(gone).contains(r#""ports":null"#) && encode(gone).contains(r#""services":null"#));
+
+    // 字段少了照样能读：没给的是「不知道」，不拿 0 冒充
+    let bare: SiteList = decode(r#"{"schema":1,"agent_version":"0.1.0"}"#).unwrap();
+    assert!(bare.sites.is_empty());
+    let one: SiteSummary = decode("{}").unwrap();
+    assert_eq!(one, SiteSummary::default());
+    assert_eq!((one.state, one.ports, one.services), (SiteState::Unknown, None, None));
+
+    // 新代理多出来的状态和字段：状态落到 Unknown，字段忽略，端口里缺的几项取缺省，不会整份解析失败
+    let odd: SiteList = decode(r#"{"schema":1,"sites":[{"name":"B","state":"archived","ports":{"database":8109},"brand_new_field":[1,2]}],"brand_new_field":1}"#).unwrap();
+    assert_eq!((odd.sites[0].name.as_str(), odd.sites[0].state), ("B", SiteState::Unknown));
+    assert_eq!(odd.sites[0].ports, Some(SitePorts { database: 8109, ..Default::default() }));
+
+    // 三种状态、能力名、路径、错误码在线上的写法：改了就是改协议，文档（PROTOCOL.md 6.12）要跟着改
+    for (state, text) in [(SiteState::Configured, "configured"), (SiteState::Unconfigured, "unconfigured"), (SiteState::Missing, "missing")] {
+        assert_eq!(encode(&state), format!("\"{text}\""));
+        assert_eq!(decode::<SiteState>(&format!("\"{text}\"")).unwrap(), state);
+    }
+    assert_eq!((CAP_SITES, paths::SITES, site_error_code::SITE_NOT_FOUND), ("sites.v1", "/v1/sites", "site_not_found"));
 }
 
 #[test]
