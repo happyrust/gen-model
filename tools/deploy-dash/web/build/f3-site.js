@@ -497,6 +497,15 @@ function pickSiteMdb(name) {
   syncSiteMdbPick();
 }
 
+// 所填的 MDB 这个工程里有没有（空着按 ALL 算，提交时也是这么补的）。清单读到了、里面没有才算问题：
+// 后端按名字找 MDB，找不到时 rs-server 起不来。清单没读到（旧版代理、读失败、还在读）或者是空的，核对不了，不拦。
+function siteMdbProblem(mdb) {
+  if (!siteMdbs.length) return '';
+  const cur = String(mdb || '').trim().replace(/^\/+/, '') || 'ALL';
+  if (siteMdbs.some(m => m.toUpperCase() === cur.toUpperCase())) return '';
+  return `${siteProjectFolder()} 的系统库里没有叫 ${cur} 的 MDB，请从右边下拉选`;
+}
+
 // 表单里的服务设置。首次配置和新建站点要的不一样：首次配置把数据库地址补成本机、把站点名设成工程名；
 // 新建站点（fresh）没填的数据库地址、用户名、密码不带，由那台服务器用发布包里的缺省，站点名也由它按工程名定。
 function readSiteServices(fresh, name) {
@@ -548,6 +557,13 @@ async function createAndStartSite() {
   if (vErr) {
     msg.className = 'form-msg field-msg err';
     msg.textContent = vErr;
+    return;
+  }
+  const mErr = siteMdbProblem(proj.mdb);
+  if (mErr) {
+    setSiteFieldMsg('site-mdb-msg', 'err', '✕ ' + mErr);
+    msg.className = 'form-msg field-msg err';
+    msg.textContent = mErr;
     return;
   }
 

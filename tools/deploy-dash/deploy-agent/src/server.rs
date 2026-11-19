@@ -1622,6 +1622,7 @@ async fn h_new_site_defaults(sh: &Arc<Shared>) -> Response {
 /// `POST /v1/sites`：在这台机器上再建一个站点（设计 2.4）。
 ///
 /// 先校验，哪一项不过就拒绝，这时磁盘上什么都没写。顺序：请求体读得懂；名字合法；工程参数和服务设置合规矩；
+/// 所填的 MDB 这个工程里有（只在读得出工程的 MDB 清单时查，[`e3d_list::mdb_missing`]）；
 /// 没在升级或换回（`upgrading`，在读盘之前查：那时安装根里的程序正在被换）；名字、文件夹、工程代号、端口、磁盘
 /// （[`sites::check_new_site`]）；默认站点没有别的任务在跑（`busy`）。
 /// 都过了收成一个任务，记在默认站点的任务表里（这时新站点还不存在），回 `202`；后面的事见 [`run_create_site`]。
@@ -1695,6 +1696,17 @@ async fn h_create_site(sh: &Arc<Shared>, req: &Request) -> Response {
     // 和代理的端口撞不撞留给下面的占用表查（那边报的是「冲突」，和撞了别的站点一个说法）
     if let Err(msg) = stackcfg::check_services_update(&services, None) {
         return refuse(400, code::BAD_REQUEST, msg, None);
+    }
+    // 所填的 MDB 这个工程里有没有：读得出清单、里面没有才拦。读不出来的（没有这个工程、系统库解不开、60 秒没读完）
+    // 和不许探测的目录（`browse_roots`）不在这里拦。放在拿锁之前：头一次解一个大工程的系统库要些时间，
+    // 页面的下拉框读过的话，这里用的是留着的那一份
+    if fsx::check_path(&project.e3d_root).is_ok() && browse_allowed(sh, &project.e3d_root) {
+        let (e3d_root, mdb) = (project.e3d_root.clone(), stackcfg::mdb_of(&project).to_string());
+        let folder = if project.dir.is_empty() { project.name.clone() } else { project.dir.clone() };
+        let missing = tokio::time::timeout(Duration::from_secs(60), tokio::task::spawn_blocking(move || e3d_list::mdb_missing(Path::new(&e3d_root), &folder, &mdb))).await;
+        if let Ok(Ok(Some(msg))) = missing {
+            return refuse(400, code::BAD_REQUEST, msg, None);
+        }
     }
 
     let _changing = sh.sites_change.lock().await;
@@ -3774,6 +3786,63 @@ mod create_site_tests {
             agent.shutdown().await;
         });
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 所填的 MDB 这个工程的系统库里没有：只校验和真提交都回 `400 bad_request`，说明里写着那里有哪些；磁盘上什么都没建。
+    /// 清单里有的（不分大小写）照常过；读不出清单的（根目录下没有这个工程）不在这一步拦。
+    /// 真的系统库这里解不了，清单直接放进 `e3d_list` 留着的那一份。
+    #[test]
+    fn a_site_is_refused_when_the_project_has_no_such_mdb() {
+        let root = packaged_root("mdb");
+        let e3d = std::env::temp_dir().join(format!("deploy-agent-create-site-mdb-e3d-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&e3d);
+        std::fs::create_dir_all(e3d.join("乙站").join("zdj000")).unwrap();
+        std::fs::write(e3d.join("乙站").join("zdj000").join("zdjsys"), b"x").unwrap();
+        e3d_list::seed_mdb_names(&e3d, "乙站", &["MASTER", "PIPE"]);
+        let mut cfg = AgentConfig::new(&root);
+        cfg.listen = "127.0.0.1:0".parse().unwrap();
+        cfg.protect_token_file = false;
+        cfg.write_agent_log = false;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            let backend = crate::mock::MockBackend::new(crate::mock::MockOptions { start: proto::FixtureName::Stopped, ..Default::default() });
+            let agent = start_agent_with_factory(cfg, Box::new(backend), crate::mock::backend_factory()).await.unwrap();
+            let sh = agent.shared.clone();
+            let before = program_hashes(&root);
+            // 一份新建请求，工程根目录指到上面那个文件夹
+            let ask = |name: &str, dir: &str, mdb: &str, check_only: bool| {
+                let mut body = site_request(name, "2002", [8209, 8222, 9298, 3300], check_only);
+                body["project"]["e3d_root"] = e3d.display().to_string().into();
+                body["project"]["dir"] = dir.into();
+                body["project"]["mdb"] = mdb.into();
+                post_sites(&agent, body)
+            };
+
+            for check_only in [true, false] {
+                let resp = h_create_site(&sh, &ask("乙站", "", "ALL", check_only)).await;
+                assert_eq!(outcome(&resp), want(400, code::BAD_REQUEST), "check_only = {check_only}");
+                let body: ErrorBody = serde_json::from_slice(&resp.body).unwrap();
+                assert_eq!(body.message, "乙站 的系统库里没有叫 ALL 的 MDB。那里有 2 个：MASTER、PIPE");
+            }
+            // 空着就是 ALL，一样拦；工程文件夹另有名字（dir）时按那个文件夹查
+            assert_eq!(outcome(&h_create_site(&sh, &ask("乙站", "", "", true)).await), want(400, code::BAD_REQUEST));
+            assert_eq!(outcome(&h_create_site(&sh, &ask("丁站", "乙站", "ALL", true)).await), want(400, code::BAD_REQUEST));
+            assert!(!root.join(sites::SITES_DIR).exists(), "被拒绝的请求不该建出 sites 文件夹");
+            assert_eq!(program_hashes(&root), before, "安装根里的程序不该有改动");
+            assert!(lock(&sh.default_site.jobs).active_id().is_none(), "被拒绝的请求不该留下任务");
+
+            // 清单里有的照常过，不分大小写（带斜杠的名字过不了前面的写法校验，到不了这一步）
+            for ok in ["MASTER", "master", "pipe"] {
+                let resp = h_create_site(&sh, &ask("乙站", "", ok, true)).await;
+                assert_eq!(resp.status, 200, "{ok}：{}", String::from_utf8_lossy(&resp.body));
+            }
+            // 读不出清单的不在这一步拦：根目录下没有这个工程
+            let resp = h_create_site(&sh, &ask("丙站", "", "ALL", true)).await;
+            assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+            agent.shutdown().await;
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&e3d);
     }
 
     /// 还没落到盘上的也算占着：别的站点正在保存的工程参数（任务收下了，后端还没写完），正在新建、还没登记的站点要的名字、
