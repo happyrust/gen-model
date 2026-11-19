@@ -70,7 +70,10 @@ function tickCode(s, job) {
   if (svcActing(s, job)) return 'busy';
   return s.state === 'ok' ? 'ok' : s.state === 'bad' ? 'bad' : s.state === 'waiting' ? 'warn' : s.state === 'stopped' ? 'off' : '';
 }
-function histKey() { return HIST_KEY_PREFIX + (activeBase || 'local'); }
+// 默认站点的键和以前一样；别的站点各存各的（站点名不分大小写）
+function histKey() {
+  return HIST_KEY_PREFIX + (activeBase || 'local') + (curSite ? '|' + curSite.toLowerCase() : '');
+}
 function histLoad() {
   hist = []; histWorst = {}; histLastAt = 0;
   try {
@@ -1463,8 +1466,22 @@ async function loadAgentInfo() {
     if (res && res.schema === 1) {
       agentInfo = res;
       if (lastStatus) renderStatus(lastStatus);
+      // 有没有多站点能力要看这份信息，所以站点清单排在它后面读
+      loadSites();
     }
-  } catch (_) {}
+  } catch (e) {
+    if (base === activeBase && ep === switchEpoch && siteGone(e)) leaveLostSite(siteGoneWhy(e));
+  }
+}
+
+// 带着站点去问代理信息或状态，得到的是「没有」：这个站点不在了（site_not_found），或者这个地址上现在是不认站点的老代理
+// （它不认带站点的路径，回 not_found）。只用在这两个一定存在的端点上，别的端点的 404 另有含义
+function siteGone(e) {
+  return !!curSite && !!e && e.status === 404 && (e.code === 'site_not_found' || e.code === 'not_found');
+}
+// 为什么打不开。site_not_found 的那句话是代理自己说的（没有这个站点，或者它的文件夹不在了、该怎么办），照用
+function siteGoneWhy(e) {
+  return e.code === 'site_not_found' && e.message ? String(e.message) : '这台服务器上的代理版本较老，只有默认站点';
 }
 
 async function fetchNotices(base, ep, silentSeed) {
@@ -1542,6 +1559,8 @@ async function pollStatus(epoch) {
       clearTimeout(timer);
       if (epoch !== statusEpoch || base !== activeBase || swEp !== switchEpoch) return;
       if (e && e.status === 401) { renderAll(); return; }
+      // 正看着的站点没了：回到默认站点（那一步会重起轮询，这一轮到此为止）
+      if (siteGone(e)) { leaveLostSite(siteGoneWhy(e)); return; }
       conn.fails++;
       conn.lastErr = connErrText(e, timedOut);
       renderAll();
@@ -1634,6 +1653,8 @@ function onJobFinished(j) {
     if (selectedJobId === String(j.id)) viewJobOut(j.id);
   }
   if (['up', 'down', 'start', 'stop', 'restart'].includes(j.kind)) setTimeout(() => loadServiceVersions(true), 1500);
+  // 新建站点的任务完了（成没成都一样）：这台服务器上有哪些站点重读一遍
+  if (j.kind === 'create_site') loadSites();
   if (j.kind === 'doctor') { reportDoctor(j, mine); return; }
   if ((j.kind === 'down' || j.kind === 'stop') && j.state === 'done' && j.exit_code === 6) {
     handleBusyStopJob(j, mine);
