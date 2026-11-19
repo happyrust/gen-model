@@ -39,7 +39,7 @@ use aios_database::data_interface::direct_store::TEMPLATE_DIR_ENV;
 use aios_database::fast_model::e3d_model_service::parse_refno;
 use aios_database::mbd::host::ChainedDbResolver;
 use aios_database::mbd::object::{MbdTypeRules, SubjectKind, civil_view, support_view};
-use aios_database::mbd::{branch_query, classify_with, equipment_view, wire_refno};
+use aios_database::mbd::{branch_query_for_layout, classify_with, equipment_view, wire_refno};
 use clap::Parser;
 use e3d_io::db_element::{DbFilePin, DbFileResolver, DbSet, template_file_for};
 use e3d_io::uda_catalog::UdaCatalog;
@@ -157,7 +157,10 @@ fn main() -> anyhow::Result<()> {
         let id = wire_refno(refno);
         let subject_refno = classified.subject_wire_refno();
         let view = match classified.kind {
-            SubjectKind::Pipe => match branch_query(&set, classified.subject_refno) {
+            // 与端点同一个读法：空支管也给视图（`branch_query_for_layout`）。
+            SubjectKind::Pipe => match branch_query_for_layout(&set, classified.subject_refno)
+                .map(|queried| queried.result)
+            {
                 Ok(query) => {
                     let real: Vec<&plant_mbd::BranchMember> = query
                         .members

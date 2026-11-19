@@ -43,7 +43,9 @@
 //! （求解器的细盒是 ±1 mm，放宽是为了抵 SPAMAP 0.1 mm 的精度与包围盒口径差：多给的候选求解器按环与细盒再筛，少给就
 //! 漏墙）。包围盒碰到水平走廊的 STWALL / GWALL / WALL、碰到向下走廊的 FLOOR 收进来，逐个转成候选（多段 SPINE 的
 //! WALL 每段一个、同一 refno——求解器对 WALL 只按 refno 记进 `near_walls`、取最近的）；转不成的跳过并
-//! 留一条说明。转成之后再拿候选自己的包围盒（[`candidate_aabb`]，与求解器 `locate::prepare` 同一算法）重测一遍
+//! 留一条说明。没有 `SPRE` 的 STWALL 不收、也不留说明（[`stwall_without_solid`]：E3D 里没有实体，PML 读不出它的
+//! `prop thk` 就不拿它定位；上面「面」里的 DESP 退路只给土建视图用）。转成之后再拿候选自己的包围盒
+//! （[`candidate_aabb`]，与求解器 `locate::prepare` 同一算法）重测一遍
 //! 走廊，不碰的丢掉：E3D 给曲墙记的 SPAMAP 盒比墙大得多（24381/44303 的盒宽 3.9 万 mm，墙是半径 28 m 的四分之一圈），
 //! 只靠 SPAMAP 会多给一大批 WALL。求解器只比 ±1 mm 细盒碰到候选包围盒的那些，走廊又罩住全部细盒，所以这一步丢不掉
 //! 它会用到的墙板。
@@ -1221,6 +1223,8 @@ pub struct LocateCandidates {
     pub searched_dbs: Vec<u32>,
     /// SPAMAP 包围盒碰到走廊的墙板数（重测之前）。
     pub spamap_hits: usize,
+    /// 碰到了走廊、但没有实体所以不参与找墙的 STWALL（[`stwall_without_solid`]），按库号、再按 refno。
+    pub no_solid: Vec<String>,
 }
 
 /// `DbSet` 里登记了的 DESI 库，库号升序。
@@ -1235,6 +1239,46 @@ pub fn design_dbs(set: &DbSet) -> Vec<u32> {
         .collect();
     dbs.sort_unstable();
     dbs
+}
+
+/// 没有 `SPRE` 的 STWALL：E3D 里没有实体（墙身是 `SPRE` 的目录截面扫出来的，没有就什么都不画）。
+///
+/// PML `markCivil.getDataOfCivil` 在这种墙上读不出 `prop thk`，L443-447 `handle any → return`（原注释「处理墙没有实体
+/// 的情况」），`profiles` 空着；`mbdlocation.getconindir` 只拿有 `profiles`（L726）或 `arcs`（L766）的墙板算距离，
+/// 这面墙于是不参与找墙。[`civil_shape_of`] 在它上面退回 DESP 矩形（模块文档「面」）是给土建视图出面用的，找墙不跟着
+/// 用，也不留说明（PML 在这里是安静跳过）。
+///
+/// AMS 的 MDB 里有三面这样的墙：`TPWL /Concrete_Template_World › TMAR › TMPL /Y-Wall` 下的 15201/379-381（设计模板，
+/// 摆在世界原点，`DESP [300, 2000]`）。2026-11-12 之前它们进了候选，34 台放在原点附近的设备把 15201/379 当成东西向
+/// 定位墙、出了一条写着 `/Y` 的「定位墙体」。判据不看它在不在模板世界里：PML 的 `coll all (stwall gwall wall) within`
+/// 不分 WORL 与 TPWL，把它挡下来的是「没有实体」这一条。
+///
+/// 读不出类型或截面链（库没注册、元素不在所钉会话…）按「不是」，交给后面的 [`civil_candidates_of`] 照旧留话。
+pub fn stwall_without_solid(element: &DbElement) -> bool {
+    matches!(soft(noun_of(element)), Ok(Some(noun)) if noun == "STWALL")
+        && matches!(section_catalogue(element), Ok(SectionChain::NoSpre))
+}
+
+/// 没有 `SPRE` 的 STWALL 或 WALL：墙身是 `SPRE` 的目录截面沿轴线 / SPINE 扫出来的，没有就没有实体。这样的墙作为土建
+/// 归属对象时不标（`object::layout_classified`）：PML 土建窗体在 STWALL 上读不出 `prop thk` 就返回（`getDataOfCivil`
+/// L443-447），在 WALL 上 `prop thk` 不带 handle、直接报错（L527），都不出图（读代码推断）。找墙与楼板旁的墙仍只按
+/// [`stwall_without_solid`] 挡 STWALL。
+///
+/// AMS 的 MDB 里只有模板世界的三面 STWALL（15201/379-381）没有 `SPRE`，62 堵 WALL 都有（2026-11-12 全库核对）。
+/// 读不出类型或截面链按「不是」，交给后面的读取器照旧留话。
+pub fn wall_without_solid(element: &DbElement) -> bool {
+    let Ok(Some(noun)) = soft(noun_of(element)) else {
+        return false;
+    };
+    lacks_solid(&noun, || {
+        matches!(section_catalogue(element), Ok(SectionChain::NoSpre))
+    })
+}
+
+/// [`wall_without_solid`] 的判据：类型（[`noun_of`] 的写法）是 STWALL / WALL，且截面链是「没有 `SPRE`」（只对这两类
+/// 才去读截面链）。
+pub fn lacks_solid(noun: &str, no_spre: impl FnOnce() -> bool) -> bool {
+    matches!(noun, "STWALL" | "WALL") && no_spre()
 }
 
 /// 沿基准点 `base`（世界 mm）的五条射线收找墙候选，见模块文档「收候选」。只有读库出错才 `Err`。
@@ -1272,7 +1316,12 @@ pub fn locate_candidates(
     }
     found.spamap_hits = hits.len();
     for refno in hits {
-        match civil_candidates_of(&set.element(refno), &mut found.issues) {
+        let element = set.element(refno);
+        if stwall_without_solid(&element) {
+            found.no_solid.push(wire_refno(refno));
+            continue;
+        }
+        match civil_candidates_of(&element, &mut found.issues) {
             Ok(candidates) => {
                 for candidate in candidates {
                     let misses = candidate_aabb(&candidate)

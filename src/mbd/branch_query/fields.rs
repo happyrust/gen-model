@@ -42,6 +42,12 @@
 //! - **BRAN**：SITE 的 NAME（PML `name of`，没有存名给 `=w0/w1`）、自己的 `:ZD_NBBM` / `:ZD_WJBM`（PML `setattvalue`
 //!   只读 BRAN 本身）、`HREF` / `TREF` 的目标，
 //!   以及目标是 BRAN 时它的末 / 首根隐式管身（[`super::adjacent_tube`]）。
+//! - **WELD 的 `dtxr`**（PML `dtxr of $!mem`：含 `SHOP` 是车间焊、含 `ADJUST` 是调整焊、含 `FIELD` 切管段，
+//!   `isobran.getwelds` L4211-4216 / `getadjustwelds` L2547-2548 / `getcutparts` L5127）：`DTXR` 是 E3D 查询时现算的
+//!   伪属性，WELD 的模板里没有它，按属性读是 `UnknownAttribute`——读成「没有」不报错，2026-11-11 之前 AMS 全库 1234 条
+//!   WELD 的 `dtxr` 就这样全空（车间焊都成了现场焊，调整焊认不出来）。它的值在目录里：`SPRE` 指的 SPCO 的 `DETA`
+//!   （SDTE）的 `RTEX`，与支架视图同一个读法（[`detail_text`]）。SPCO 没有 `DETA`（AMS 有 17 条这样的 WELD）、目录库
+//!   没注册、目标不在所钉会话都按没有。
 //!
 //! 读不出就留空：UDA 没定义（AMS 没有 `:ZD_GDBR` / `:ATTA-ADLONGTH` / `:YKSX` / `:ZD_*`）、目录链断、表达式求不出都算
 //! 没有。读库出错也不让整条 BRAN 失败：一个成员（或 BRAN 自己）读坏的字段汇成一条 Info `adapter.member_field_unreadable`；
@@ -69,6 +75,7 @@ use plant_mbd::{
 use super::{AdjacentEnd, BranchQueryError, adjacent_tube, wire_refno, zone_flags};
 use crate::mbd::civil_faces::civil_candidate_of;
 use crate::mbd::host::{self, SpamapIndex, soft};
+use crate::mbd::support_query::detail_text;
 
 /// 保温参数取前几格（见模块文档）。
 const IPARA_SLOTS: i32 = 4;
@@ -105,6 +112,7 @@ pub(super) struct MemberFields {
     connection_target: Option<ConnectionTarget>,
     crfa_targets: Vec<CrfaTarget>,
     atta_support: Option<AttaSupport>,
+    dtxr: Option<String>,
 }
 
 impl MemberFields {
@@ -130,6 +138,7 @@ impl MemberFields {
         member.connection_target = self.connection_target;
         member.crfa_targets = self.crfa_targets;
         member.atta_support = self.atta_support;
+        member.dtxr = self.dtxr;
     }
 }
 
@@ -287,6 +296,9 @@ pub(super) fn member_fields(
     if site.instrument_atta {
         fields.atta_support = bad.keep(":NPHSASR", atta_support(member)).flatten();
     }
+    if site.noun == "WELD" {
+        fields.dtxr = bad.keep("DTXR", member_detail_text(member)).flatten();
+    }
 
     if !bad.0.is_empty() {
         let object_refno = wire_refno(member.refno());
@@ -337,6 +349,15 @@ fn pml_name(element: &DbElement) -> Result<Option<String>, DbElementError> {
 fn referenced_name(element: &DbElement, reference: &str) -> Result<Option<String>, DbElementError> {
     match host::optional_element(element, reference)? {
         Some(target) => pml_name(&target),
+        None => Ok(None),
+    }
+}
+
+/// PML `dtxr of $!mem`：`SPRE` 指的 SPCO 的 `DETA` 的 `RTEX`（[`detail_text`]，与支架视图同一个读法）。不按属性名
+/// 读 `DTXR`——它是伪属性，设计元素的模板里没有，见模块文档。`SPRE` 不在模板里、为空都按没有。
+fn member_detail_text(member: &DbElement) -> Result<Option<String>, DbElementError> {
+    match host::optional_element(member, "SPRE")? {
+        Some(spre) => detail_text(&spre),
         None => Ok(None),
     }
 }

@@ -38,6 +38,13 @@
 //! 下发；整条 BRAN 没有任何带几何的成员、或连近似 Head 都建不起来 → [`BranchQueryError::RootError`]
 //! （宿主映射 422）。refno 不存在 → `NotFound`（404）；不是派生隐式管身的路由容器 →
 //! `NotRouteContainer`（422）；是风管那一支 → `NotPipeRoute`（422）。
+//!
+//! **空支管**（库里一个成员都没有，头尾之间也合成不出隐式管身——AMS 里是 `HPOS = TPOS = 0 0 0` 的测试支管）与
+//! 「成员都因缺几何被跳过」是两回事（[`empty_view_verdict`]）：后者是视图不可信的根错误；前者没有东西可标，求解器
+//! 对空视图有现成的答复（零图元 + `data.empty_branch`）。出图入口走 [`branch_query_for_layout`]（[`EmptyBranch::View`]），
+//! 空支管照常给一份没有成员的视图、端点回 200；只要成员序的调用方（中心线）走 [`branch_query_with_diameters`]
+//! （[`EmptyBranch::RootError`]），空支管仍是根错误，规则号 `adapter.branch_has_no_members`。2026-11-11 之前两种情形
+//! 都报「every branch member was skipped for missing geometry」，空支管上这句话是错的（没有成员被跳过）。
 
 mod fields;
 
@@ -181,9 +188,57 @@ pub struct BranchReadVersion {
     pub databases: Vec<DatabaseReadVersion>,
 }
 
+/// 空支管怎么答（模块文档「空支管」）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmptyBranch {
+    /// 根错误（`adapter.branch_has_no_members`）：要成员序的调用方用。
+    RootError,
+    /// 照常给一份没有成员的视图：出图入口用，求解器对空视图出 `data.empty_branch`。
+    View,
+}
+
+/// 成员视图为空时是哪一种情形（纯逻辑）。`e3d_members` 是库里 BRAN 的成员数，`view_members` 是视图里的成员数
+/// （含合成的隐式管身）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmptyVerdict {
+    /// 视图里有成员。
+    NotEmpty,
+    /// 库里就没有成员，头尾之间也没有画得出的隐式管身：空支管，没有东西可标。
+    EmptyBranch,
+    /// 库里有成员，一个都没进视图（都因缺几何被跳过）：视图不可信，根错误。
+    AllSkipped,
+}
+
+pub fn empty_view_verdict(e3d_members: usize, view_members: usize) -> EmptyVerdict {
+    if view_members > 0 {
+        EmptyVerdict::NotEmpty
+    } else if e3d_members == 0 {
+        EmptyVerdict::EmptyBranch
+    } else {
+        EmptyVerdict::AllSkipped
+    }
+}
+
+/// 一条 BRAN 的成员结点视图与读取版本；空支管是根错误（[`EmptyBranch::RootError`]）。
 pub fn branch_query_with_diameters(
     set: &Arc<DbSet>,
     refno: RefNo,
+) -> Result<BranchQueryWithDiameters, BranchQueryError> {
+    branch_query_with(set, refno, EmptyBranch::RootError)
+}
+
+/// 出图入口用的 [`branch_query_with_diameters`]：空支管照常给一份没有成员的视图（[`EmptyBranch::View`]）。
+pub fn branch_query_for_layout(
+    set: &Arc<DbSet>,
+    refno: RefNo,
+) -> Result<BranchQueryWithDiameters, BranchQueryError> {
+    branch_query_with(set, refno, EmptyBranch::View)
+}
+
+fn branch_query_with(
+    set: &Arc<DbSet>,
+    refno: RefNo,
+    empty_branch: EmptyBranch,
 ) -> Result<BranchQueryWithDiameters, BranchQueryError> {
     let container = set.element(refno);
     if !container.exists()? {
@@ -258,6 +313,15 @@ pub fn branch_query_with_diameters(
         }
         Err(error) => return Err(error.into()),
     };
+    // 交给求解器的 Head / Tail 同样要世界系：PML 一律 `hpos / hdir / tpos / tdir of bran wrt/*`（isobran L1493-1494、
+    // L4237 / L4255，isoDim L468 / L473，isoTag L21 / L25），求解器拿它们当 Head / Tail 虚拟成员的坐标，与成员同系。
+    // 2026-11-12 之前给的是原值：属主链不是单位阵的 BRAN（AMS 有 4 个 ZONE 带 POS / ORI，名下 340 条——
+    // `/1RX02-LCT` 抬高 80、`/Copy-of-2#主泵辅助管线` 绕 Z 转 120°…）Head / Tail 就落在别处，首末尺寸点、连接标签
+    // 里写的坐标、Tail 的取舍都跟着错。属主链是单位阵时两者相同。
+    let head_world = head_pos.map(|pos| world_point(container_world, pos));
+    let head_dir_world = head_dir.map(|dir| world_direction(container_world, dir));
+    let tail_world = tail_pos.map(|pos| world_point(container_world, pos));
+    let tail_dir_world = tail_dir.map(|dir| world_direction(container_world, dir));
 
     // 隐式管身的起点：上一站的离开点（Head 从 HPOS 起步；HDIR 缺时只判长度不判共轴）。
     let mut last_leave: Option<(String, RoutePoint, bool)> = head_pos.map(|pos| {
@@ -293,7 +357,9 @@ pub fn branch_query_with_diameters(
 
     // 文件原序（PML `coll all bran mem`），站点与穿过件混排；隐式管身插在前一站之后。
     // order = 输出序列下标（含合成管身）。
+    let mut e3d_members = 0usize;
     for member in container.members()? {
+        e3d_members += 1;
         let object_refno = wire_refno(member.refno());
         let noun = member.element_type()?;
         let station = station_index.get(&refno_key(member.refno())).copied();
@@ -352,18 +418,20 @@ pub fn branch_query_with_diameters(
         let pos = world.map(|matrix| matrix.w_axis.truncate());
         // P1 / P2 / P3：isoDim 的手柄判定与 TEE 补点要它们；解不出的号就不填。
         let ppoints = catalogue_ppoints(&member, &resolver)?;
-        // 焊缝：DTXR 含 SHOP 为车间焊（isobran.getwelds L4211-4216）；编号是项目 UDA :ZD_WLDN（L4665），
-        // 字典里没有这个 UDA 就当没有。
+        // 焊缝：DTXR 含 SHOP 为车间焊（isobran.getwelds L4211-4216）——它是伪属性，按属性名读不到，在 `fields` 里沿
+        // 目录链读（`SPRE → DETA → RTEX`）；编号是项目 UDA :ZD_WLDN（L4665），字典里没有这个 UDA 就当没有。
         // 调整焊的附加长度是另一个 UDA `:PIPE-ADLONGTH`（isoadjustweld.pmlobj L187-193，mm）；
         // 缺省 50 由求解器套，宿主只给库里存的原值（UDA 未定义与「值就是 50」在这里不可区分）。
-        let (dtxr, weld_number, adjust_len) = if noun == "WELD" {
-            (
-                optional_text(&member, "DTXR")?,
-                optional_text(&member, ":ZD_WLDN")?,
-                optional_double(&member, ":PIPE-ADLONGTH")?,
-            )
+        // 焊口号不只 WELD 有：ATTA 与 KD 管件（PCOM）的焊点也从各自的 `:ZD_WLDN` 领号（[`carries_weld_number`]）。
+        let weld_number = if carries_weld_number(&noun) {
+            optional_text(&member, ":ZD_WLDN")?
         } else {
-            (None, None, None)
+            None
+        };
+        let adjust_len = if noun == "WELD" {
+            optional_double(&member, ":PIPE-ADLONGTH")?
+        } else {
+            None
         };
         // 位号标签（isoTag / isobran.gettags，plant-mbd ADR-0009）要的文本：库里存的 NAME 原文；ATTA 的 STEX
         // （SITE 名含 INST 的是仪表支架，PML 走所属支架 :ZD_BZBM 那条路，`fields` 读成 `atta_support`、不给 STEX）；
@@ -461,7 +529,6 @@ pub fn branch_query_with_diameters(
             ppoints,
             arrive_ppoint,
             leave_ppoint,
-            dtxr,
             adjust_len,
             weld_number,
             name,
@@ -469,6 +536,7 @@ pub fn branch_query_with_diameters(
             connection,
             ..BranchMember::default()
         };
+        // `dtxr` 与 M2a / M2b 的字段一起由 `fields` 给。
         extra.apply(&mut branch_member);
         members.push(branch_member);
 
@@ -515,7 +583,7 @@ pub fn branch_query_with_diameters(
     }
     fields::assign_navigation(&mut members, &slot_from);
 
-    let (head_pos, head_dir) = match (head_pos, head_dir) {
+    let (head_pos, head_dir) = match (head_world, head_dir_world) {
         (Some(pos), Some(dir)) => (Some(pos), Some(dir)),
         _ => {
             // 兜底：首个带到达方向的成员——它的 apos 就是 Head 侧管身的终点，
@@ -538,8 +606,11 @@ pub fn branch_query_with_diameters(
         }
     };
 
+    let verdict = empty_view_verdict(e3d_members, members.len());
+    // 空支管交给求解器答（`data.empty_branch`）时不要 Head：没有成员，也就没有要从 Head 起算的东西。
+    let empty_view = verdict == EmptyVerdict::EmptyBranch && empty_branch == EmptyBranch::View;
     let mut root_errors = Vec::new();
-    if head_pos.is_none() {
+    if head_pos.is_none() && !empty_view {
         root_errors.push(root_error_issue(
             &branch_refno,
             &branch_refno,
@@ -547,13 +618,21 @@ pub fn branch_query_with_diameters(
             "branch has neither HPOS/HDIR nor a member arrive port to seed Head",
         ));
     }
-    if members.is_empty() {
-        root_errors.push(root_error_issue(
+    match verdict {
+        EmptyVerdict::NotEmpty => {}
+        EmptyVerdict::AllSkipped => root_errors.push(root_error_issue(
             &branch_refno,
             &branch_refno,
             "adapter.no_members_with_geometry",
             "every branch member was skipped for missing geometry",
-        ));
+        )),
+        EmptyVerdict::EmptyBranch if empty_view => {}
+        EmptyVerdict::EmptyBranch => root_errors.push(root_error_issue(
+            &branch_refno,
+            &branch_refno,
+            "adapter.branch_has_no_members",
+            "the branch has no members and no tube between its head and tail: there is nothing to dimension",
+        )),
     }
     if !root_errors.is_empty() {
         root_errors.extend(issues);
@@ -607,8 +686,8 @@ pub fn branch_query_with_diameters(
             members,
             head_pos,
             head_dir,
-            tail_pos,
-            tail_dir,
+            tail_pos: tail_world,
+            tail_dir: tail_dir_world,
             volume_center: None,
             name,
             label_bore_text,
@@ -987,6 +1066,30 @@ fn station_label(end: &RouteEnd) -> String {
             wire_refno(member.refno())
         }
     }
+}
+
+/// 哪些成员读焊口号 UDA `:ZD_WLDN`（PML `isobran.getwelds`，普通管道的编号一支）：WELD 自己（L4665）；ATTA——护板 /
+/// 支腿 / 挡块的焊点，一个 ATTA 一串号 `A1-3` / `M1;M2`（L4597-4649、L4693-4717）；KD 管件 PCOM——一个件几个焊口，
+/// `;` 分开（L4669-4691）。求解器 `welds::number_welds` 三种都从 `weld_number` 领（plant-mbd 字段字典
+/// 「`weld_number`(ATTA / PCOM)」）。2026-11-12 之前只给 WELD 读，另两种的焊点在带这个 UDA 的项目上永远没有编号。
+pub fn carries_weld_number(noun: &str) -> bool {
+    matches!(noun, "WELD" | "ATTA" | "PCOM")
+}
+
+/// 存在 BRAN 标架里的点（`HPOS` / `TPOS`）折进世界系。属主链是单位阵时原样给：不经一次乘法，数值逐位不变。
+fn world_point(world: DMat4, local: [f64; 3]) -> [f64; 3] {
+    if world == DMat4::IDENTITY {
+        return local;
+    }
+    world.transform_point3(DVec3::from_array(local)).to_array()
+}
+
+/// 同 [`world_point`]，方向（`HDIR` / `TDIR`）：只转不平移。
+fn world_direction(world: DMat4, local: [f64; 3]) -> [f64; 3] {
+    if world == DMat4::IDENTITY {
+        return local;
+    }
+    world.transform_vector3(DVec3::from_array(local)).to_array()
 }
 
 /// 可选的文本属性：字典里没有（UDA 未定义）或没写都算没有；读库出错照常上抛。

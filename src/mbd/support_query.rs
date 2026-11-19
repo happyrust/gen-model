@@ -35,7 +35,9 @@
 //! 名字以支架名开头的 ATTA（PML `matchwild(name, suppname + '*')`）：读 `DbSet` 里全部 DESI 库的 NAME 表（按库文件 +
 //! 会话缓存）按前缀取，不做全树扫。EM4（`suiSupport.addattatopartobjects`）全库收，读不到 SPREF 的跳过；EM9
 //! （`instSupport.addattatopartobjects`）只收 REST 下 HANG 的 `HREF` 所指 ATTA 的那几条 BRAN 上的。按属主 BRAN 分组
-//! （首次出现的顺序）。每个附件：世界位置、到达 / 离开方向（`ARRI` / `LEAV` 的 P 点）、`ABORE`（到达 P 点通径）、
+//! （首次出现的顺序）。EM4 按名字一个都没取到（支架没有名字也算）时，退到 REST 下 HANG 的 `HREF` 所指的 ATTA（HANG
+//! 的文件原序，同一个只取一次，同样跳过读不到 SPREF 的）：这是对 PML 的放宽——PML 只认名字，在没有管道附件的支架上
+//! 出错停画（读代码推断）；入口为此补一条 Info（[`href_fallback_note`]）。每个附件：世界位置、到达 / 离开方向（`ARRI` / `LEAV` 的 P 点）、`ABORE`（到达 P 点通径）、
 //! `AOD`（附件所在那段管的外径：前一个非 ATTA 成员离开侧——没有时 BRAN 头——的管子目录件 `PARA[2]`，PML `aod` 读不到
 //! 时就退到这根管）、P3 位置、前 / 后管的通径（`getattatubebore`：前一个成员的离开通径，没有时 BRAN 的 `HBOR`，再退到
 //! 后一个成员的到达通径），以及目录里有效的 SRTO / LCYL / SCYL / SSCY（`pipeatta.getattageo`）：有就是带几何的附件，
@@ -53,6 +55,17 @@
 //!
 //! 支架包围盒（`bbox`，PML `getvolume`）：FRMW 与 HANG 的直属成员的包围盒之并，跳过 LNKS / LNKI 与 `SPRE` unset 的
 //! SCTN（悬空的引用不是 unset，照收）。`function_code` 是支架根的 UDA `:ZD_BZBM`（AMS 字典没有 `:ZD_*`，一律缺）。
+//!
+//! # 库里没有的东西（`issues` 里的三句话）
+//!
+//! 下面三种都不是读不出，是库里就没有；视图照给，另点一句，免得数据包里只剩「跳过了」而不知道为什么
+//! （2026-11-11 全量扫描：AMS 的 2556 个支架里 337 个有第一种，逐根核对过 `SPRE` 的原值；第二种只在 HREF 所指的
+//! 也取不成时才有，取得成的按 HREF 补取，见「管道附件」）：
+//!
+//! - 型钢没有 `SPRE`（Nulref）：[`no_spre_note`]，每个支架一句、点名是哪几根。
+//! - EM4 按名字一个管道附件都没找到，而 HANG 的 `HREF` 指着名字不以支架名开头的 ATTA：[`href_naming_note`]。
+//! - 整包没有图元、求解器又没说为什么空时入口补的清点（[`empty_package_note`]，
+//!   `object::support_empty_package_issue`）。
 //!
 //! 错误：归属对象不在所钉会话 → [`SupportQueryError::NotFound`]；读归属本身出错原样上抛；单个构件 / 附件 / 墙板 /
 //! 找墙读不成都降级成 `issues` 里的一句话（入口逐条转成 `data.view_issue`），不让整个对象 500。
@@ -208,6 +221,9 @@ pub fn query_support(
     {
         view.issues.push(note);
     }
+    if let Some(note) = no_spre_note(&reader.no_spre_sections) {
+        view.issues.push(note);
+    }
     view.bbox = support_bbox(&view.members, &reader.spre_set);
     view.concretes = reader.concretes(&walk, &mut view.issues);
     match function_code(&parts) {
@@ -233,6 +249,17 @@ pub fn query_support(
         Err(error) => view
             .issues
             .push(format!("管道附件读不成（{error}），没有管道附件")),
+    }
+    // EM4 按名字、再按 HREF 都没取到管道附件，HANG 的 HREF 却指着 ATTA 时点一句：名字不合约定，附件本身又取不成。
+    if checks_href_naming(classified.annotation_type, view.pipe_attas.len())
+        && let Some(name) = parts.name.as_deref().filter(|name| !name.is_empty())
+    {
+        match href_atta_names(&hangs) {
+            Ok(names) => view.issues.extend(href_naming_note(name, &names)),
+            Err(error) => view.issues.push(format!(
+                "HANG 的 HREF 读不成（{error}），没核对管道附件的名字"
+            )),
+        }
     }
     if let Some(base) = locate_base(classified.annotation_type, &view) {
         match locate_candidates(set, base) {
@@ -337,6 +364,8 @@ struct MemberReader<'a> {
     /// STRU 下读不到 `CUTL` 的 SCTN：按两端距离给的、两端也读不到的（[`resolve_cutl`]）。
     cutl_by_distance: usize,
     cutl_missing: usize,
+    /// `SPRE` 是 Nulref 的型钢（SCTN / GENSEC），文件原序（[`no_spre_note`]）。
+    no_spre_sections: Vec<String>,
 }
 
 impl<'a> MemberReader<'a> {
@@ -347,6 +376,7 @@ impl<'a> MemberReader<'a> {
             spre_set: HashSet::new(),
             cutl_by_distance: 0,
             cutl_missing: 0,
+            no_spre_sections: Vec::new(),
         }
     }
 
@@ -401,13 +431,20 @@ impl<'a> MemberReader<'a> {
             member.owner_noun = soft(noun_of(&owner))?;
             member.owner_refno = Some(wire_refno(owner.refno()));
         }
-        if let Some(spre) = host::optional_element(element, "SPRE")? {
-            self.spre_set.insert(member.refno.clone());
-            if soft(spre.exists())? == Some(true) {
-                member.has_spref = true;
-                member.spref_name = Some(pml_name(&spre)?);
-                member.dtxr = detail_text(&spre)?;
+        let is_section = matches!(noun, "SCTN" | "GENSEC");
+        match host::optional_element(element, "SPRE")? {
+            Some(spre) => {
+                self.spre_set.insert(member.refno.clone());
+                if soft(spre.exists())? == Some(true) {
+                    member.has_spref = true;
+                    member.spref_name = Some(pml_name(&spre)?);
+                    member.dtxr = detail_text(&spre)?;
+                }
             }
+            // 型钢没有截面规格：E3D 只画中心线，截面点、PPLI 与目录原语都空。悬空的引用不在这里，`read_section`
+            // 逐根留话（「截面目录链第 0 跳断在…」）。
+            None if is_section => self.no_spre_sections.push(member.refno.clone()),
+            None => {}
         }
         let world = host::world_matrix_soft(element)?;
         if world.is_none() {
@@ -416,7 +453,6 @@ impl<'a> MemberReader<'a> {
             ));
         }
 
-        let is_section = matches!(noun, "SCTN" | "GENSEC");
         if is_section {
             let data = read_section(element, noun, world, issues)?;
             member.pos = match noun {
@@ -633,8 +669,9 @@ fn support_box(aabb: Aabb) -> SupportBox {
     }
 }
 
-/// `DTXR`：`SPRE` 是 SPCO 时取它 `DETA` 的 `RTEX`；空串与 `unset` 按没有。
-fn detail_text(spre: &DbElement) -> Result<Option<String>, DbElementError> {
+/// `DTXR`：`SPRE` 是 SPCO 时取它 `DETA` 的 `RTEX`；空串与 `unset` 按没有。管道视图读 WELD 的 `DTXR` 也走这里
+/// （`branch_query::fields`）：`DTXR` 是查询时现算的伪属性，设计元素的模板里没有它，按属性直接读是读不到的。
+pub(crate) fn detail_text(spre: &DbElement) -> Result<Option<String>, DbElementError> {
     if soft(noun_of(spre))?.as_deref() != Some("SPCO") {
         return Ok(None);
     }
@@ -728,6 +765,199 @@ pub fn cutl_note(by_distance: usize, missing: usize) -> Option<String> {
     }
     note.push_str("；墙装判据（有 CUTL = 0 的 SCTN）用的不是 E3D 的原值");
     Some(note)
+}
+
+/// 一句话里最多点名几个 refno / 名字，再多只给个数。
+const NOTE_LISTED: usize = 6;
+
+/// 没有 `SPRE`（Nulref）的型钢的那句话；一根都没有给 `None`。这种型钢在 E3D 里没有截面规格、只画中心线：两端与
+/// 标架照给，截面点、PPLI 与目录原语都空，求解器逐根跳过（`support.part_geometry_missing`）。PML 在它上面报错
+/// （`supportSctn.getPoss` → `!!getSctnPoints` 的 `gstref / gmre of catref of`，一路没有 handle），整个支架标不出来。
+/// AMS 的 MDS 电缆桥架支架（`/1RX03-MSUP`、`/1RX02-LSUP`）有 1127 根这样的横担与立柱。
+pub fn no_spre_note(refnos: &[String]) -> Option<String> {
+    if refnos.is_empty() {
+        return None;
+    }
+    let listed = refnos
+        .iter()
+        .take(NOTE_LISTED)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("、");
+    let more = if refnos.len() > NOTE_LISTED {
+        " 等"
+    } else {
+        ""
+    };
+    Some(format!(
+        "{} 根型钢（SCTN / GENSEC）没有 SPRE（Nulref）：{listed}{more}。库里没有它们的截面规格（E3D 只画中心线），\
+         没有截面点、PPLI 与目录原语，这几根的型钢尺寸出不了",
+        refnos.len()
+    ))
+}
+
+/// 要不要核对 HANG 的 `HREF` 指着的 ATTA 的名字（[`href_naming_note`]）：只有 EM4、而且按名字、再按 HREF 一个管道附件
+/// 都没取到的时候。EM9 两类本来就从 `HREF` 找；EM4 取到了的，HREF 另指别处不碍事。
+pub fn checks_href_naming(annotation_type: AnnotationType, pipe_attas: usize) -> bool {
+    annotation_type == AnnotationType::Em4Supp && pipe_attas == 0
+}
+
+/// REST 下各 HANG 的 `HREF` 指到的 ATTA，HANG 的文件原序，同一个只取一次。
+fn href_attas(hangs: &[DbElement]) -> Result<Vec<DbElement>, DbElementError> {
+    let mut attas: Vec<DbElement> = Vec::new();
+    for hang in hangs {
+        if let Some(target) = soft(host::optional_element(hang, "HREF"))?.flatten()
+            && soft(noun_of(&target))?.as_deref() == Some(ATTA_NOUN)
+            && !attas.iter().any(|seen| seen.refno() == target.refno())
+        {
+            attas.push(target);
+        }
+    }
+    Ok(attas)
+}
+
+/// [`href_attas`] 的名字（PML `name of`，没存名给 `=w0/w1`）。
+fn href_atta_names(hangs: &[DbElement]) -> Result<Vec<String>, DbElementError> {
+    href_attas(hangs)?.iter().map(pml_name).collect()
+}
+
+/// EM4 支架的管道附件是按 HANG 的 `HREF` 补取的（见模块文档「管道附件」）时入口补的那句说明
+/// （[`super::object::support_pipe_atta_by_href_issue`]）：认了哪几个。按名字取到的附件存名都以支架名开头
+/// （[`named_with_prefix`]），名字不以支架名开头的、没有名字的就只能是按 HREF 补取的；支架没有名字时取到的全是。
+/// 别的类型、没有这样的附件给 `None`。
+pub fn href_fallback_note(
+    annotation_type: AnnotationType,
+    view: &SupportQueryResult,
+) -> Option<String> {
+    if annotation_type != AnnotationType::Em4Supp {
+        return None;
+    }
+    let support_name = view.supp_name.as_deref().filter(|name| !name.is_empty());
+    let by_href: Vec<String> = view
+        .pipe_attas
+        .iter()
+        .filter(|atta| match (support_name, atta.name.as_deref()) {
+            (Some(prefix), Some(name)) => !name.starts_with(prefix),
+            _ => true,
+        })
+        .map(|atta| match atta.name.as_deref() {
+            Some(name) => name.to_string(),
+            None => format!("={}", atta.refno.replacen('_', "/", 1)),
+        })
+        .collect();
+    if by_href.is_empty() {
+        return None;
+    }
+    let listed = by_href
+        .iter()
+        .take(NOTE_LISTED)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("、");
+    let more = if by_href.len() > NOTE_LISTED {
+        " 等"
+    } else {
+        ""
+    };
+    let why = match support_name {
+        Some(name) => format!("没有名字以支架名 {name} 开头的管道附件"),
+        None => "支架没有名字，按名字找不到管道附件".to_string(),
+    };
+    Some(format!(
+        "{why}（PML 只按名字找，matchwild(name, suppname + '*')），改按 HANG 的 HREF 认了 {} 个 ATTA：\
+         {listed}{more}。管道信息、中心标识与找墙都按它们出；PML 在没有管道附件的支架上出错停画（读代码推断）",
+        by_href.len()
+    ))
+}
+
+/// EM4 按名字、再按 HANG 的 `HREF` 都没取到管道附件，HREF 却指着 ATTA 时的那句话：`href_atta_names` 里名字不以支架名
+/// 开头的那几个（都以支架名开头、或 HREF 一个 ATTA 都没指到，给 `None`）。PML `suiSupport.addattatopartobjects`
+/// （`suiSupport.pmlobj:3712-3713`）只认 `matchwild(name, suppname + '*')`，不看 HREF；AMS 的 `/1WCC-SUPP-RX` 里支架叫
+/// `/1WCC-R330.016`、它夹的 ATTA 叫 `/R330.016A`，按名字就找不到。宿主按名字一个都没取到时退到 HREF（见模块文档
+/// 「管道附件」），这句话只在 HREF 所指的也取不成（读不到 SPREF、不在 BRAN 下）时出。
+pub fn href_naming_note(support_name: &str, href_atta_names: &[String]) -> Option<String> {
+    let strangers: Vec<&str> = href_atta_names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !name.starts_with(support_name))
+        .collect();
+    if strangers.is_empty() {
+        return None;
+    }
+    let listed = strangers
+        .iter()
+        .take(NOTE_LISTED)
+        .copied()
+        .collect::<Vec<_>>()
+        .join("、");
+    let more = if strangers.len() > NOTE_LISTED {
+        " 等"
+    } else {
+        ""
+    };
+    Some(format!(
+        "HANG 的 HREF 指着 {} 个 ATTA（{listed}{more}），名字不以支架名 {support_name} 开头：EM4 按名字找管道附件\
+         （PML matchwild(name, suppname + '*')），一个都没找到时退到 HREF 所指的 ATTA，这几个也取不成（读不到 SPREF \
+         或不在 BRAN 下），这个支架按没有管道附件处理",
+        strangers.len()
+    ))
+}
+
+/// 支架整包没有图元、求解器又没说为什么空时宿主补的那句话（[`super::object::support_empty_package_issue`]）：
+/// 子树里有什么。只摆库里的事实——各类型的个数，型钢几根、其中有截面点的几根，板几块，HANG 下的吊挂件几个、其中
+/// 有 SPRE 的几个，管道附件几个；为什么出不了图元由求解器的诊断说。
+pub fn empty_package_note(view: &SupportQueryResult) -> String {
+    let mut nouns: Vec<(&str, usize)> = Vec::new();
+    for member in &view.members {
+        match nouns.iter_mut().find(|(noun, _)| *noun == member.noun) {
+            Some((_, count)) => *count += 1,
+            None => nouns.push((member.noun.as_str(), 1)),
+        }
+    }
+    let inventory = if nouns.is_empty() {
+        "支架的子树是空的".to_string()
+    } else {
+        format!(
+            "支架的子树里有 {}",
+            nouns
+                .iter()
+                .map(|(noun, count)| format!("{noun}×{count}"))
+                .collect::<Vec<_>>()
+                .join("、")
+        )
+    };
+    let sections: Vec<&SupportMember> = view
+        .members
+        .iter()
+        .filter(|member| matches!(member.noun.as_str(), "SCTN" | "GENSEC"))
+        .collect();
+    let profiled = sections
+        .iter()
+        .filter(|member| {
+            member
+                .section
+                .as_ref()
+                .is_some_and(|section| !section.section_points.is_empty())
+        })
+        .count();
+    let plates = view
+        .members
+        .iter()
+        .filter(|member| member.noun == "PANE")
+        .count();
+    let hung: Vec<&SupportMember> = view
+        .members
+        .iter()
+        .filter(|member| member.owner_noun.as_deref() == Some("HANG"))
+        .collect();
+    let hung_with_spre = hung.iter().filter(|member| member.has_spref).count();
+    format!(
+        "数据包里没有图元。{inventory}：型钢（SCTN / GENSEC）{} 根（有截面点的 {profiled} 根）、板（PANE）{plates} 块、\
+         HANG 下的吊挂件 {} 个（有 SPRE 的 {hung_with_spre} 个）、管道附件 {} 个",
+        sections.len(),
+        hung.len(),
+        view.pipe_attas.len()
+    )
 }
 
 /// `IPARA[1]`：只有设了保温规格（`ISPE`）的构件才有，按带保温的求值环境取。
@@ -916,30 +1146,56 @@ fn pipe_attas(
     hangs: &[DbElement],
     issues: &mut Vec<String>,
 ) -> Result<Vec<SupportPipeAtta>, DbElementError> {
-    let Some(prefix) = support_name.filter(|name| !name.is_empty()) else {
-        return Ok(Vec::new());
-    };
     let em4 = annotation_type == AnnotationType::Em4Supp;
-    let branches: Option<HashSet<RefNo>> = if em4 {
-        None
-    } else {
-        let mut branches = HashSet::new();
-        for hang in hangs {
-            if let Some(target) = soft(host::optional_element(hang, "HREF"))?.flatten()
-                && soft(noun_of(&target))?.as_deref() == Some(ATTA_NOUN)
-                && let Some(bran) = soft(host::ancestor_of_type(&target, "BRAN"))?.flatten()
-            {
-                branches.insert(bran.refno());
+    let mut out = Vec::new();
+    if let Some(prefix) = support_name.filter(|name| !name.is_empty()) {
+        let branches: Option<HashSet<RefNo>> = if em4 {
+            None
+        } else {
+            let mut branches = HashSet::new();
+            for hang in hangs {
+                if let Some(target) = soft(host::optional_element(hang, "HREF"))?.flatten()
+                    && soft(noun_of(&target))?.as_deref() == Some(ATTA_NOUN)
+                    && let Some(bran) = soft(host::ancestor_of_type(&target, "BRAN"))?.flatten()
+                {
+                    branches.insert(bran.refno());
+                }
             }
-        }
-        if branches.is_empty() {
-            return Ok(Vec::new());
-        }
-        Some(branches)
-    };
+            if branches.is_empty() {
+                return Ok(Vec::new());
+            }
+            Some(branches)
+        };
+        let named = named_with_prefix(set, prefix, issues)?
+            .into_iter()
+            .map(|refno| set.element(refno));
+        out = collect_pipe_attas(named, em4, branches.as_ref(), "名字以支架名开头", issues)?;
+    }
+    // 对 PML 的放宽只到这里：按名字取到了一个就不看 HREF。
+    if em4 && out.is_empty() {
+        out = collect_pipe_attas(
+            href_attas(hangs)?,
+            em4,
+            None,
+            "是 HANG 的 HREF 所指",
+            issues,
+        )?;
+    }
+    Ok(out)
+}
+
+/// 取到的 ATTA 里能当管道附件的，按属主 BRAN 分组（首次出现的顺序）读成视图：不是 ATTA 的不收，EM4 跳过读不到 SPREF
+/// 的，不在 BRAN 下的留一句话跳过，给了 `branches` 的只收这几条 BRAN 上的。`found_by` 说这些 ATTA 是怎么取到的。
+fn collect_pipe_attas(
+    candidates: impl IntoIterator<Item = DbElement>,
+    em4: bool,
+    branches: Option<&HashSet<RefNo>>,
+    found_by: &str,
+    issues: &mut Vec<String>,
+) -> Result<Vec<SupportPipeAtta>, DbElementError> {
     let mut groups: Vec<(DbElement, Vec<DbElement>)> = Vec::new();
-    for refno in named_with_prefix(set, prefix, issues)? {
-        let atta = set.element(refno);
+    for atta in candidates {
+        let refno = atta.refno();
         if soft(noun_of(&atta))?.as_deref() != Some(ATTA_NOUN) {
             continue;
         }
@@ -954,15 +1210,12 @@ fn pipe_attas(
         }
         let Some(bran) = soft(host::ancestor_of_type(&atta, "BRAN"))?.flatten() else {
             issues.push(format!(
-                "ATTA {} 名字以支架名开头，但不在 BRAN 之下，跳过",
+                "ATTA {} {found_by}，但不在 BRAN 之下，跳过",
                 wire_refno(refno)
             ));
             continue;
         };
-        if branches
-            .as_ref()
-            .is_some_and(|branches| !branches.contains(&bran.refno()))
-        {
+        if branches.is_some_and(|branches| !branches.contains(&bran.refno())) {
             continue;
         }
         match groups
