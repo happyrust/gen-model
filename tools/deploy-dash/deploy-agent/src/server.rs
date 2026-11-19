@@ -301,9 +301,9 @@ impl Shared {
         }
     }
 
-    /// 往「任务」日志来源推一行（升级状态机用）。
+    /// 往「任务」日志来源推一行（升级状态机用），级别和 stack 的任务输出一样按内容猜。
     pub(crate) fn push_job_line(&self, site: &Site, text: &str) {
-        let line = self.push_log(site, LogSourceName::Job, String::new(), LogLevel::Info, text.to_string());
+        let line = self.push_log(site, LogSourceName::Job, String::new(), LogLevel::guess(text), text.to_string());
         if let Some(l) = line {
             lock(&site.jobs).on_output(&l);
         }
@@ -2419,7 +2419,7 @@ async fn h_services_upgrade(sh: &Arc<Shared>, req: &Request) -> Response {
         let entry = mgr.apply_upgrade(&svc, force, auto_start, |line| {
             logs.push(line.to_string());
             sh_log.push_job_line(&site_log, line);
-            sh_log.agent_log(LogLevel::Info, line);
+            sh_log.agent_log(LogLevel::guess(line), line);
         })?;
         Ok::<_, anyhow::Error>((entry, logs))
     })
@@ -2490,7 +2490,7 @@ async fn h_services_rollback(sh: &Arc<Shared>, req: &Request) -> Response {
         let entry = mgr.rollback_with_force(&svc, force, auto_start, |line| {
             logs.push(line.to_string());
             sh_log.push_job_line(&site_log, line);
-            sh_log.agent_log(LogLevel::Info, line);
+            sh_log.agent_log(LogLevel::guess(line), line);
         })?;
         Ok::<_, anyhow::Error>((entry, logs))
     })

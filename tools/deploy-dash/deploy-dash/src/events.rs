@@ -134,21 +134,16 @@ pub enum LogLevel {
     Error,
 }
 
-/// 按行内关键字判断级别（不同服务的日志格式不一样，这是猜的，界面上会说明）。
-/// 「失败根=0」「errors=0」这类计数为零的字段先去掉再猜：后端成功的汇总行里常带着它们。
+#[path = "../../deploy-dash-proto/src/level.rs"]
+mod level;
+
+/// 按行内容判断级别（不同服务的日志格式不一样，这是猜的，界面上会说明）。
+/// 规则在 `deploy-dash-proto/src/level.rs`，和代理的 `LogLevel::guess` 是同一个文件。
 pub fn guess_level(text: &str) -> LogLevel {
-    let text = text
-        .split(|c: char| c.is_whitespace() || matches!(c, '；' | '，' | ';' | ','))
-        .filter(|tok| !tok.split_once('=').is_some_and(|(_, v)| !v.is_empty() && v.chars().all(|c| c == '0' || c == '.')))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let upper = text.to_ascii_uppercase();
-    if upper.contains("ERROR") || upper.contains("ERRO ") || upper.contains("PANICKED") || text.contains("错误") || text.contains("失败") {
-        LogLevel::Error
-    } else if upper.contains("WARN") || text.contains("警告") || text.contains("告警") {
-        LogLevel::Warn
-    } else {
-        LogLevel::Info
+    match level::guess(text) {
+        level::Guess::Info => LogLevel::Info,
+        level::Guess::Warn => LogLevel::Warn,
+        level::Guess::Error => LogLevel::Error,
     }
 }
 
