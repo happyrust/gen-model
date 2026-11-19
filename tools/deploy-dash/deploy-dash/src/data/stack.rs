@@ -23,7 +23,7 @@ use std::time::{Duration, Instant, SystemTime};
 use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW};
 
 use crate::data::{Command, StackDriver};
-use crate::events::{LogLine, LogSource, NoticeKind, UiEvent, guess_level};
+use crate::events::{LogLine, LogSource, NoticeKind, SharedString, UiEvent, guess_level};
 use crate::http;
 use crate::json::Json;
 use crate::model::*;
@@ -102,6 +102,16 @@ impl StackDriver for StackCliDriver {
         if let Ok(t) = std::thread::Builder::new()
             .name("stack-poll".into())
             .spawn(move || poll_loop(shared_poll, ui_poll, tx_poll, poll_wake_rx, stop_poll))
+        {
+            self.threads.push(t);
+        }
+
+        let stop_logs = self.stop.clone();
+        let ui_logs = events.clone();
+        let root_logs = opts.root.clone();
+        if let Ok(t) = std::thread::Builder::new()
+            .name("stack-logs".into())
+            .spawn(move || logs_loop(root_logs, ui_logs, stop_logs))
         {
             self.threads.push(t);
         }
@@ -575,6 +585,70 @@ fn newest_log(dir: &Path) -> Option<PathBuf> {
         .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("log")))
         .max_by_key(|e| e.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH))
         .map(|e| e.path())
+}
+
+/// 服务的输出行自己不带时间，面板给每行盖的是读到它的时刻，所以要读得勤，而且不能跟状态轮询挤在一起：
+/// 后端起来的那十几秒里，健康检查和任务队列都要等超时，一轮轮询拖到 5～10 秒，这期间写下的几百行会盖成同一个时刻。
+const LOG_TAIL_EVERY: Duration = Duration::from_millis(500);
+
+/// 跟着四个服务的日志文件读新行：用 stack 记下的那个文件，没记就用目录里最新的。
+struct LogTailer {
+    root: PathBuf,
+    tails: [Option<Tail>; 4],
+    /// 头一遍读过了。头一遍从每个文件末尾 64 KiB 补读旧日志，它们什么时候写的不知道，时间留空；
+    /// 之后才出现的文件（服务起了、重起了）从头读，都是刚写的。
+    primed: bool,
+}
+
+impl LogTailer {
+    fn new(root: PathBuf) -> Self {
+        Self { root, tails: [None, None, None, None], primed: false }
+    }
+
+    fn read_new(&mut self, state: &HashMap<String, Rec>, now: &SharedString) -> Vec<LogLine> {
+        let backlog = !self.primed;
+        self.primed = true;
+        let mut out = Vec::new();
+        for svc in Svc::ALL {
+            let i = svc.index();
+            let dir = self.root.join("logs").join(NAMES[i]);
+            let recorded = state.get(NAMES[i]).map(|r| PathBuf::from(&r.log)).filter(|p| p.is_file());
+            let Some(path) = recorded.or_else(|| newest_log(&dir)) else { continue };
+            let Ok(meta) = std::fs::metadata(&path) else { continue };
+            let len = meta.len();
+            let keep = matches!(&self.tails[i], Some(t) if t.path == path && t.offset <= len);
+            if !keep {
+                self.tails[i] = Some(Tail { path: path.clone(), offset: if backlog { len.saturating_sub(64 * 1024) } else { 0 }, partial: Vec::new() });
+            }
+            let Some(tail) = self.tails[i].as_mut() else { continue };
+            if len <= tail.offset {
+                continue;
+            }
+            let Ok(mut f) = std::fs::OpenOptions::new().read(true).open(&path) else { continue };
+            if f.seek(SeekFrom::Start(tail.offset)).is_err() {
+                continue;
+            }
+            let want = (len - tail.offset).min(512 * 1024) as usize;
+            let mut buf = vec![0u8; want];
+            let Ok(n) = f.read(&mut buf) else { continue };
+            buf.truncate(n);
+            tail.offset += n as u64;
+            let mut data = std::mem::take(&mut tail.partial);
+            data.extend_from_slice(&buf);
+            let cut = data.iter().rposition(|b| *b == b'\n').map(|p| p + 1).unwrap_or(0);
+            tail.partial = data.split_off(cut);
+            let time = if backlog { SharedString::default() } else { now.clone() };
+            let lines: Vec<LogLine> = data
+                .split(|b| *b == b'\n')
+                .map(|l| clean_line(&decode(l)))
+                .filter(|l| !l.trim().is_empty())
+                .map(|text| LogLine { time: time.clone(), source: LogSource::Svc(svc), level: guess_level(&text), text: text.into() })
+                .collect();
+            let skip = lines.len().saturating_sub(800);
+            out.extend(lines.into_iter().skip(skip));
+        }
+        out
+    }
 }
 
 // ───────────────────────── 后台线程 ─────────────────────────
@@ -1684,7 +1758,6 @@ struct Poller {
     ui: async_channel::Sender<UiEvent>,
     cmd_tx: Sender<Msg>,
     cpu_prev: HashMap<u32, (Instant, u64)>,
-    tails: [Option<Tail>; 4],
     last_jobs: Instant,
     last_failures: Instant,
     failures: Vec<FailureRow>,
@@ -1702,7 +1775,6 @@ impl Poller {
             ui,
             cmd_tx,
             cpu_prev: HashMap::new(),
-            tails: [None, None, None, None],
             last_jobs: past,
             last_failures: past,
             failures: Vec::new(),
@@ -1963,7 +2035,6 @@ impl Poller {
             self.last_dbnums = Instant::now();
             self.shared.trigger_dbnums(false);
         }
-        self.tail_logs(&state);
     }
 
     fn push_backend_jobs(&mut self, cfg: &StackToml) {
@@ -2060,49 +2131,6 @@ impl Poller {
         })));
     }
 
-    fn tail_logs(&mut self, state: &HashMap<String, Rec>) {
-        for svc in Svc::ALL {
-            let i = svc.index();
-            let dir = self.shared.root.join("logs").join(NAMES[i]);
-            let recorded = state.get(NAMES[i]).map(|r| PathBuf::from(&r.log)).filter(|p| p.is_file());
-            let Some(path) = recorded.or_else(|| newest_log(&dir)) else { continue };
-            let Ok(meta) = std::fs::metadata(&path) else { continue };
-            let len = meta.len();
-            let keep = matches!(&self.tails[i], Some(t) if t.path == path && t.offset <= len);
-            if !keep {
-                // 面板刚打开：从文件末尾 64 KiB 读起；换了文件（服务重起过）：从头读
-                let first = self.tails[i].is_none();
-                self.tails[i] = Some(Tail { path: path.clone(), offset: if first { len.saturating_sub(64 * 1024) } else { 0 }, partial: Vec::new() });
-            }
-            let Some(tail) = self.tails[i].as_mut() else { continue };
-            if len <= tail.offset {
-                continue;
-            }
-            let Ok(mut f) = std::fs::OpenOptions::new().read(true).open(&path) else { continue };
-            if f.seek(SeekFrom::Start(tail.offset)).is_err() {
-                continue;
-            }
-            let want = (len - tail.offset).min(512 * 1024) as usize;
-            let mut buf = vec![0u8; want];
-            let Ok(n) = f.read(&mut buf) else { continue };
-            buf.truncate(n);
-            tail.offset += n as u64;
-            let mut data = std::mem::take(&mut tail.partial);
-            data.extend_from_slice(&buf);
-            let cut = data.iter().rposition(|b| *b == b'\n').map(|p| p + 1).unwrap_or(0);
-            tail.partial = data.split_off(cut);
-            let lines: Vec<LogLine> = data
-                .split(|b| *b == b'\n')
-                .map(|l| clean_line(&decode(l)))
-                .filter(|l| !l.trim().is_empty())
-                .map(|text| LogLine { time: winsys::local_time_hms().into(), source: LogSource::Svc(svc), level: guess_level(&text), text: text.into() })
-                .collect();
-            let skip = lines.len().saturating_sub(800);
-            if !lines.is_empty() {
-                self.send(UiEvent::LogLines(lines.into_iter().skip(skip).collect()));
-            }
-        }
-    }
 }
 
 fn poll_loop(
@@ -2128,6 +2156,24 @@ fn poll_loop(
             }
             Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+fn logs_loop(root: PathBuf, ui: async_channel::Sender<UiEvent>, stop: Arc<AtomicBool>) {
+    let mut tailer = LogTailer::new(root);
+    loop {
+        if stop.load(Ordering::Relaxed) || ui.is_closed() {
+            return;
+        }
+        let now: SharedString = winsys::local_time_hms().into();
+        let lines = tailer.read_new(&read_state(&tailer.root), &now);
+        if !lines.is_empty() && !stop.load(Ordering::Relaxed) {
+            let _ = ui.try_send(UiEvent::LogLines(lines));
+        }
+        let until = Instant::now() + LOG_TAIL_EVERY;
+        while Instant::now() < until && !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 }
@@ -2330,6 +2376,35 @@ mod tests {
         let a = parse_backend_time(&j, &["at"]).unwrap();
         let b = parse_backend_time(&j, &["since", "started_at"]).unwrap();
         assert!(b > a);
+    }
+
+    #[test]
+    fn log_tailer_leaves_backlog_untimed_and_stamps_what_it_sees_written() {
+        use std::io::Write as _;
+        let root = fresh_root("log-tailer");
+        let dir = root.join("logs").join("backend");
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("backend-1.log");
+        std::fs::write(&old, "旧的一行\r\n旧的第二行\n").unwrap();
+        let seen = |lines: Vec<LogLine>| lines.iter().map(|l| (l.time.to_string(), l.text.to_string())).collect::<Vec<_>>();
+        let pair = |t: &str, s: &str| (t.to_string(), s.to_string());
+
+        let mut tailer = LogTailer::new(root.clone());
+        let none = HashMap::new();
+        let first = seen(tailer.read_new(&none, &"10:00:00.000".into()));
+        assert_eq!(first, [pair("", "旧的一行"), pair("", "旧的第二行")], "面板打开时补读的旧日志不盖时间");
+
+        std::fs::OpenOptions::new().append(true).open(&old).unwrap().write_all("新写的一行\n写了一半".as_bytes()).unwrap();
+        let next = seen(tailer.read_new(&none, &"10:00:00.500".into()));
+        assert_eq!(next, [pair("10:00:00.500", "新写的一行")], "之后写的行盖读到它的时刻，没写完的半行留到下次");
+        assert!(tailer.read_new(&none, &"10:00:01.000".into()).is_empty());
+
+        let new = dir.join("backend-2.log");
+        std::fs::write(&new, "重起后第一行\n").unwrap();
+        let restarted = HashMap::from([("backend".to_string(), Rec { pid: 1, start_ticks: None, log: new.display().to_string() })]);
+        let after = seen(tailer.read_new(&restarted, &"10:00:01.500".into()));
+        assert_eq!(after, [pair("10:00:01.500", "重起后第一行")], "服务重起后 stack 记下的新文件从头读，是刚写的");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn fresh_root(name: &str) -> PathBuf {

@@ -338,7 +338,9 @@ impl Shared {
     }
 
     fn push_log(&self, site: &Site, src: LogSourceName, t: String, level: LogLevel, text: String) -> Option<LogLine> {
-        let t = if t.is_empty() { timefmt::now_hms() } else { t };
+        // 服务日志里时间空着的行是面板启动时补读的旧日志，不知道是什么时候写的：不补成现在
+        let service = matches!(src, LogSourceName::Database | LogSourceName::Backend | LogSourceName::RsServer | LogSourceName::Frontend);
+        let t = if t.is_empty() && !service { timefmt::now_hms() } else { t };
         let text = redact(text, &self.cfg.redact_keywords);
         lock(&site.logs).push(src, t, level, text)
     }
