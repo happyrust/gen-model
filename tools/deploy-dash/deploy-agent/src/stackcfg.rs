@@ -160,6 +160,8 @@ fn from_toml(t: &toml::Table, root: &Path) -> ConfigSummary {
         backend_config: BackendConfigInfo { generated: be_work_dbopt.is_file(), drift: Vec::new() },
         fs: FsConfig::default(),
         rooms: rooms_from(section("backend"), &be_work_dbopt, root),
+        // 锁没锁要对照登记表和代理管不管多个站点，由接口那一层填（`server.rs` 的 `h_config`）
+        project_name_locked: false,
     }
 }
 

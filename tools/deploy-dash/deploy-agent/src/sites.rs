@@ -1,4 +1,4 @@
-//! 一台机器上的多个站点：名字和文件夹名的规则、登记表、占用表，以及新建站点时动磁盘的那几步（规范 042）。
+//! 一台机器上的多个站点：名字和文件夹名的规则、登记表、占用表、已有的站点改配置时的对照，以及新建站点时动磁盘的那几步（规范 042）。
 //!
 //! 这里不碰网络，也不管接口和任务（那些在 `server.rs`，都建在这上面）。写的只有两处：登记表，和正在新建的那个站点自己的文件夹；
 //! 读的还有各站点自己的 `stack.toml`，以及安装根的发布清单和清单里列的程序文件。
@@ -95,6 +95,8 @@ pub enum SiteError {
     DiskFull { need: u64, free: u64 },
     /// 新建时动磁盘出了错：建不了文件夹、放不进标记。
     Create(String),
+    /// 这个站点的工程名不许改：站点的名字就是工程名，建好之后就定了。`name` 是它现在的工程名。
+    NameReadOnly { name: String },
 }
 
 impl fmt::Display for SiteError {
@@ -107,6 +109,9 @@ impl fmt::Display for SiteError {
             }
             SiteError::NameTaken { name } => write!(f, "已经有叫「{name}」的站点（名字不分大小写）"),
             SiteError::CodeTaken { code, by } => write!(f, "工程代号 {code} 已经被{by}用了"),
+            SiteError::NameReadOnly { name } => {
+                write!(f, "这个站点的工程名是「{name}」，建好之后不能改（站点的名字就是工程名）。要用别的工程，请新建一个站点")
+            }
             SiteError::DirExists { dir } => write!(f, "文件夹已经在了：{SITES_DIR}\\{dir}。不复用、不覆盖：换个名字，或者先把它挪走"),
             SiteError::PathTooLong { len } => {
                 write!(f, "站点文件夹的完整路径有 {len} 个字符，要短于 {MAX_SITE_PATH_CHARS} 个：换个短一点的名字，或者把安装文件夹挪到短一点的路径下")
@@ -465,7 +470,16 @@ pub struct Occupancy {
 ///
 /// 登记了但文件夹不在的站点不进表：它起不来，占不了端口；它的名字仍然由登记表挡着（见 [`plan_new_site`]）。
 pub fn occupancy(install_root: &Path, reg: &Registry, agent_port: u16) -> Occupancy {
+    occupancy_for(install_root, reg, agent_port, None).0
+}
+
+/// 同 [`occupancy`]，另外指出「我」是表里的哪一条：一个已有的站点改自己的配置时用，它自己占着的不算冲突。
+///
+/// `me` 是那个站点登记的名字，默认站点给 `None`。返回的下标交给各个查询的 `me`；那个站点不在表里
+/// （登记表里没有它，或者它的文件夹不在了）是 `None`。
+pub fn occupancy_for(install_root: &Path, reg: &Registry, agent_port: u16, me: Option<&str>) -> (Occupancy, Option<usize>) {
     let mut sites = vec![read_claim(install_root, true)];
+    let mut mine = me.is_none().then_some(0);
     for e in &reg.sites {
         let root = site_root(install_root, &e.dir);
         if root.is_dir() {
@@ -473,10 +487,25 @@ pub fn occupancy(install_root: &Path, reg: &Registry, agent_port: u16) -> Occupa
             if claim.name.is_empty() {
                 claim.name = e.name.clone();
             }
+            if mine.is_none() && me.is_some_and(|name| same_name(&e.name, name)) {
+                mine = Some(sites.len());
+            }
             sites.push(claim);
         }
     }
-    Occupancy { agent_port, sites }
+    (Occupancy { agent_port, sites }, mine)
+}
+
+/// 新建站点时对照的占用表：盘上的，加上默认站点实际跑着的样子，再加上别的站点正在写、还没落到盘上的。
+fn occupancy_with(install_root: &Path, reg: &Registry, agent_port: u16, default_seen: Option<&SeenSite>, pending: &[SiteClaim]) -> Occupancy {
+    let mut occ = occupancy(install_root, reg, agent_port);
+    if let Some(seen) = default_seen {
+        occ.note_default_seen(seen);
+    }
+    for claim in pending {
+        occ.note_pending(claim.clone());
+    }
+    occ
 }
 
 /// 一个站点最近一次采到的状态里的工程名、工程代号和四个端口（顺序同 `SvcName::ALL`）。状态里没有的，字串是空的、端口是 0。
@@ -499,7 +528,7 @@ impl Occupancy {
     /// 模拟数据（工程名、代号、端口只在状态里，盘上没有）。这时两边的都算默认站点占着：盘上没写的名字、代号用状态里的补上，
     /// 状态里另有的再记一条。带站点的路径认默认站点时也是状态优先，所以新站点不能和状态里的名字重。
     ///
-    /// 只在新建站点时用（`me` 是 `None`）。默认站点改自己的配置时不要加：多记的那一条会被当成别的站点。
+    /// 新建站点、别的站点改自己的配置时用。默认站点改自己的配置时不要加：多记的那一条会被当成别的站点。
     pub fn note_default_seen(&mut self, seen: &SeenSite) {
         let Some(i) = self.default_index() else { return };
         let (name, code) = (seen.name.trim(), seen.code.trim());
@@ -518,6 +547,14 @@ impl Occupancy {
         }
         let title = if name.is_empty() { on_disk.name.clone() } else { name.to_string() };
         self.sites.push(SiteClaim { name: title, is_default: true, code: code.to_string(), ports: seen.ports, protect_ports: Vec::new() });
+    }
+
+    /// 把一条还没落到盘上的占用也算进来：别的站点正在保存的工程名和工程代号（任务收下了，配置还没写完），
+    /// 或者正在新建、还没登记的站点的名字、代号和端口。没有的项留空（端口留 0）：空的不占东西。
+    ///
+    /// 加在表尾，前面各条的下标不变。「我」自己正在写的不要加。
+    pub fn note_pending(&mut self, claim: SiteClaim) {
+        self.sites.push(claim);
     }
 
     /// 叫这个名字的站点在 `sites` 里的下标（不分大小写）。
@@ -543,6 +580,11 @@ impl Occupancy {
         self.sites.iter().enumerate().find(|(i, s)| Some(*i) != me && same_code(&s.code, code)).map(|(_, s)| s)
     }
 
+    /// 别的站点里哪个服务在用这个端口（`me` 自己的不算）。
+    fn site_using(&self, port: u16, me: Option<usize>) -> Option<(&SiteClaim, SvcName)> {
+        self.sites.iter().enumerate().filter(|(k, _)| Some(*k) != me).find_map(|(_, s)| s.ports.iter().position(|p| *p == port).map(|j| (s, SvcName::ALL[j])))
+    }
+
     /// 这组端口（顺序同 `SvcName::ALL`）和谁冲突。每个服务最多报一条，先报最要紧的：
     /// 写了 0、和这一组里前面的服务重复、代理的端口、别的站点的服务端口、受保护端口。
     ///
@@ -558,14 +600,8 @@ impl Occupancy {
                 Some(PortOwner::SameSet { svc: SvcName::ALL[j] })
             } else if port == self.agent_port {
                 Some(PortOwner::Agent)
-            } else if let Some((s, j)) = self
-                .sites
-                .iter()
-                .enumerate()
-                .filter(|(k, _)| Some(*k) != me)
-                .find_map(|(_, s)| s.ports.iter().position(|p| *p == port).map(|j| (s, j)))
-            {
-                Some(PortOwner::Site { site: s.name.clone(), is_default: s.is_default, svc: SvcName::ALL[j] })
+            } else if let Some((s, other)) = self.site_using(port, me) {
+                Some(PortOwner::Site { site: s.name.clone(), is_default: s.is_default, svc: other })
             } else {
                 self.sites
                     .iter()
@@ -576,6 +612,18 @@ impl Occupancy {
             };
             if let Some(with) = with {
                 out.push(PortConflict { svc, port, with });
+            }
+        }
+        out
+    }
+
+    /// 这组端口里撞上别的站点服务端口的那几条（`me` 自己的不算；写了 0 的不看）。只查这一种，
+    /// 别的几种见 [`Occupancy::port_conflicts`]。
+    pub fn site_port_conflicts(&self, ports: [u16; 4], me: Option<usize>) -> Vec<PortConflict> {
+        let mut out = Vec::new();
+        for (svc, port) in SvcName::ALL.into_iter().zip(ports) {
+            if let Some((s, other)) = (port != 0).then(|| self.site_using(port, me)).flatten() {
+                out.push(PortConflict { svc, port, with: PortOwner::Site { site: s.name.clone(), is_default: s.is_default, svc: other } });
             }
         }
         out
@@ -595,6 +643,85 @@ impl Occupancy {
             }
         }
         None
+    }
+}
+
+// ───────────────────────── 已有的站点改自己的配置 ─────────────────────────
+
+/// 一个已有的站点要改服务端口：新的一组端口不能撞上别的站点的服务端口（含正在新建、还没登记的站点要的）。
+///
+/// 这里只拦这一种。端口写了 0、组内重复、撞了代理的端口、在这个站点自己的受保护名单里，写配置的那一头本来就拦
+/// （[`stackcfg::update_services_toml_with_agent_port`]），不重复。别的站点的受保护名单不拦：那份名单是让那个站点
+/// 别去碰别人的端口，里面多半就有这个站点用过的。
+pub fn check_ports_change(occ: &Occupancy, me: Option<usize>, ports: [u16; 4]) -> Result<(), SiteError> {
+    let hits = occ.site_port_conflicts(ports, me);
+    if hits.is_empty() { Ok(()) } else { Err(SiteError::Ports(hits)) }
+}
+
+/// 一个已有的站点要改工程参数：新的工程名、工程代号不能和别的站点重。
+///
+/// `me` 是它在占用表里的下标（[`occupancy_for`]），`me_name` 是它登记的名字（默认站点给 `None`）。
+/// 重名和新建时一样看两处：占用表（别的站点现在的工程名、正在写的工程名）和登记表（别的站点登记的名字，含文件夹丢了的）。
+/// 空的工程名、空的工程代号不查。
+pub fn check_project_change(reg: &Registry, occ: &Occupancy, me: Option<usize>, me_name: Option<&str>, name: &str, code: &str) -> Result<(), SiteError> {
+    if let Some(owner) = occ.name_owner(name, me) {
+        return Err(SiteError::NameTaken { name: owner.name.clone() });
+    }
+    let key = name_key(name);
+    let mut registered = reg.sites.iter().filter(|s| !me_name.is_some_and(|mine| same_name(&s.name, mine)));
+    if let Some(old) = registered.find(|s| !key.is_empty() && name_key(&s.name) == key) {
+        return Err(SiteError::NameTaken { name: old.name.clone() });
+    }
+    if let Some(owner) = occ.code_owner(code, me) {
+        return Err(SiteError::CodeTaken { code: code.trim().to_string(), by: site_title(&owner.name, owner.is_default) });
+    }
+    Ok(())
+}
+
+/// 一个站点的工程名还能不能改。站点的名字就是工程名，建好之后不许改。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NameLock {
+    /// 能改：默认站点还没配置，或者工程名还是发布包带的那个样例名。
+    Open,
+    /// 不能改：要写进去的工程名只能是 `keep` 里的一个（去掉首尾空白后一字不差）。第一个是它现在的工程名。
+    Locked { keep: Vec<String> },
+}
+
+/// 看盘上的内容，判断一个站点的工程名锁没锁。只读。
+///
+/// - 登记的站点（`registered` 是它登记的名字）一律锁：它的名字在新建时就定了。认两个写法：它配置里现在的工程名，
+///   和登记的名字（平时这两个是一样的）。
+/// - 默认站点（`registered` 是 `None`）看它自己的 `stack.toml`：没有工程名（还没配置）不锁；工程名还是发布包里
+///   `stack.default.toml` 带的那个样例名也不锁——首次配置先写服务端口，那一步照缺省配置生成 `stack.toml`，
+///   样例工程名跟着进来，这时还没填过自己的工程名；其余情况锁。缺省配置读不到、或者里面没有样例名时，有工程名就锁。
+pub fn name_lock(site_root: &Path, registered: Option<&str>) -> NameLock {
+    let stack_toml = site_paths::stack_toml(site_root);
+    let name_in = |path: &Path| read_table(path).map(|t| text_of(t.get("project").and_then(|p| p.get("name")))).unwrap_or_default();
+    let current = name_in(&stack_toml);
+    match registered {
+        Some(registered) => {
+            let mut keep: Vec<String> = Vec::new();
+            for name in [current.as_str(), registered.trim()] {
+                if !name.is_empty() && !keep.iter().any(|k| k == name) {
+                    keep.push(name.to_string());
+                }
+            }
+            NameLock::Locked { keep }
+        }
+        None if current.is_empty() => NameLock::Open,
+        None => {
+            let sample = name_in(&stack_toml.with_file_name("stack.default.toml"));
+            if !sample.is_empty() && sample == current { NameLock::Open } else { NameLock::Locked { keep: vec![current] } }
+        }
+    }
+}
+
+/// 照锁查一个要写进去的工程名。
+pub fn check_name_lock(lock: &NameLock, new_name: &str) -> Result<(), SiteError> {
+    match lock {
+        NameLock::Open => Ok(()),
+        NameLock::Locked { keep } if keep.iter().any(|k| k == new_name.trim()) => Ok(()),
+        NameLock::Locked { keep } => Err(SiteError::NameReadOnly { name: keep.first().cloned().unwrap_or_default() }),
     }
 }
 
@@ -745,22 +872,21 @@ pub struct NewSiteCheck {
 /// 磁盘空闲够拷一份程序再加余量。
 ///
 /// 碰网络、碰系统、看运行状态的几样由调用方给，这里不碰：`default_seen` 是默认站点最近一次采到的状态
-/// （[`Occupancy::note_default_seen`]；还没采到给 `None`）；`port_in_use` 说一个端口现在是不是被别的程序占着；
+/// （[`Occupancy::note_default_seen`]；还没采到给 `None`）；`pending` 是别的站点正在写、还没落到盘上的
+/// （[`Occupancy::note_pending`]）；`port_in_use` 说一个端口现在是不是被别的程序占着；
 /// `disk_free` 说一个文件夹所在的盘还剩多少字节（0 = 查不到）。
 pub fn check_new_site(
     install_root: &Path,
     agent_port: u16,
     ask: &NewSiteAsk<'_>,
     default_seen: Option<&SeenSite>,
+    pending: &[SiteClaim],
     port_in_use: &dyn Fn(u16) -> bool,
     disk_free: &dyn Fn(&Path) -> u64,
 ) -> Result<NewSiteCheck, SiteError> {
     let copy = load_copy_plan(install_root)?;
     let reg = load_registry(install_root)?;
-    let mut occ = occupancy(install_root, &reg, agent_port);
-    if let Some(seen) = default_seen {
-        occ.note_default_seen(seen);
-    }
+    let occ = occupancy_with(install_root, &reg, agent_port, default_seen, pending);
     let plan = plan_new_site(install_root, &reg, &occ, ask.name)?;
     if let Some(owner) = occ.code_owner(ask.code, None) {
         return Err(SiteError::CodeTaken { code: ask.code.trim().to_string(), by: site_title(&owner.name, owner.is_default) });
@@ -792,13 +918,19 @@ pub fn check_new_site(
 /// 工程代号没人用、端口不冲突。新站点的文件夹这时已经在了（是这次任务建的，还没登记），不再查它；
 /// 端口有没有被别的程序占着、磁盘够不够也不再查（程序已经拷完了）。
 ///
+/// `pending` 同 [`check_new_site`]：别的站点正在写、还没落到盘上的；这次新建自己的那一条不要给。
+///
 /// 返回这时的占用表（新站点不在里面），生成新站点配置时要用（[`write_site_config`]）。
-pub fn recheck_new_site(install_root: &Path, agent_port: u16, plan: &NewSitePlan, ask: &NewSiteAsk<'_>, default_seen: Option<&SeenSite>) -> Result<Occupancy, SiteError> {
+pub fn recheck_new_site(
+    install_root: &Path,
+    agent_port: u16,
+    plan: &NewSitePlan,
+    ask: &NewSiteAsk<'_>,
+    default_seen: Option<&SeenSite>,
+    pending: &[SiteClaim],
+) -> Result<Occupancy, SiteError> {
     let reg = load_registry(install_root)?;
-    let mut occ = occupancy(install_root, &reg, agent_port);
-    if let Some(seen) = default_seen {
-        occ.note_default_seen(seen);
-    }
+    let occ = occupancy_with(install_root, &reg, agent_port, default_seen, pending);
     if let Some(owner) = occ.name_owner(&plan.name, None) {
         return Err(SiteError::NameTaken { name: owner.name.clone() });
     }
@@ -1476,6 +1608,12 @@ mod tests {
             ],
             "文件夹丢了的站点不进表"
         );
+        // 指出「我」是哪一条：默认站点是第一条；登记的站点按登记的名字找（不分大小写）；文件夹丢了的、没登记的不在表里
+        let me = |name: Option<&str>| occupancy_for(&root, &reg, 8600, name);
+        assert_eq!(me(None), (occ.clone(), Some(0)));
+        assert_eq!(me(Some("b")), (occ.clone(), Some(1)));
+        assert_eq!(me(Some(" C ")).1, Some(2));
+        assert_eq!((me(Some("丢了的")).1, me(Some("没有这个")).1), (None, None));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1620,7 +1758,7 @@ loopback_only = false
 
     /// 不碰网络和系统的校验：没有别的程序占端口，磁盘空闲查不到。代理端口是 8600。
     fn check(root: &Path, name: &str, code: &str, ports: [u16; 4]) -> Result<NewSiteCheck, SiteError> {
-        check_new_site(root, 8600, &ask(name, code, ports), None, &|_| false, &|_| 0)
+        check_new_site(root, 8600, &ask(name, code, ports), None, &[], &|_| false, &|_| 0)
     }
 
     fn marker(token: &str) -> CreatingMarker {
@@ -1741,13 +1879,23 @@ loopback_only = false
         assert_eq!(check(&root, " 甲站 ", "3000", FREE_PORTS), Err(SiteError::NameTaken { name: "甲站".into() }));
         // 工程代号已经有站点在用
         assert_eq!(check(&root, "新站", "02001", FREE_PORTS), Err(SiteError::CodeTaken { code: "02001".into(), by: "站点「甲站」".into() }));
+        // 别的站点正在写、还没落到盘上的也算占着：正在保存的工程名和代号，正在新建的站点的名字、代号和端口
+        let pending = [claim("AMS-改", true, "1600", [0; 4], &[]), claim("乙站", false, "2002", FREE_PORTS, &[])];
+        let elsewhere = [8309, 8322, 9398, 3400];
+        let busy = |name: &str, code: &str, ports: [u16; 4]| check_new_site(&root, 8600, &ask(name, code, ports), None, &pending, &|_| false, &|_| 0);
+        assert_eq!(busy("ams-改", "3000", elsewhere).unwrap_err(), SiteError::NameTaken { name: "AMS-改".into() });
+        assert_eq!(busy("乙站", "3000", elsewhere).unwrap_err(), SiteError::NameTaken { name: "乙站".into() });
+        assert_eq!(busy("新站", "1600", elsewhere).unwrap_err(), SiteError::CodeTaken { code: "1600".into(), by: "站点「AMS-改」".into() });
+        assert_eq!(busy("新站", "02002", elsewhere).unwrap_err(), SiteError::CodeTaken { code: "02002".into(), by: "站点「乙站」".into() });
+        assert!(matches!(busy("新站", "3000", FREE_PORTS), Err(SiteError::Ports(list)) if list.len() == 4));
+        assert!(busy("新站", "3000", elsewhere).is_ok());
         // 撞端口：别的站点的、代理的、别的程序现在占着的，一次说全；已经在表里撞了的不再去问系统
         let asked = std::cell::RefCell::new(Vec::new());
         let in_use = |port: u16| {
             asked.borrow_mut().push(port);
             port == 9298
         };
-        let err = check_new_site(&root, 8600, &ask("新站", "3000", [8009, 8600, 9298, 3300]), None, &in_use, &|_| 0).unwrap_err();
+        let err = check_new_site(&root, 8600, &ask("新站", "3000", [8009, 8600, 9298, 3300]), None, &[], &in_use, &|_| 0).unwrap_err();
         assert_eq!(
             err,
             SiteError::Ports(vec![
@@ -1760,8 +1908,8 @@ loopback_only = false
         assert_eq!(*asked.borrow(), [9298, 3300]);
         // 磁盘不够；正好够就放行
         let need = ok.disk_needed;
-        assert_eq!(check_new_site(&root, 8600, &ask("新站", "3000", FREE_PORTS), None, &|_| false, &|_| need - 1), Err(SiteError::DiskFull { need, free: need - 1 }));
-        assert!(check_new_site(&root, 8600, &ask("新站", "3000", FREE_PORTS), None, &|_| false, &|_| need).is_ok());
+        assert_eq!(check_new_site(&root, 8600, &ask("新站", "3000", FREE_PORTS), None, &[], &|_| false, &|_| need - 1), Err(SiteError::DiskFull { need, free: need - 1 }));
+        assert!(check_new_site(&root, 8600, &ask("新站", "3000", FREE_PORTS), None, &[], &|_| false, &|_| need).is_ok());
         assert!(SiteError::DiskFull { need: 300 << 20, free: (100 << 20) + 5 }.to_string().contains("要 300 MB，现在只剩 100 MB"));
         // 名字不合法；同名文件夹已经在了（没登记也不复用、不覆盖）
         assert!(matches!(check(&root, "a/b", "3000", FREE_PORTS), Err(SiteError::NameInvalid(_))));
@@ -1968,7 +2116,7 @@ loopback_only = false
         let checked = check(&root, "新站", "3000", FREE_PORTS).unwrap();
         begin_site_dir(&root, &checked.plan, &marker("t")).unwrap();
         copy_release(&root, &checked.plan.root, &checked.copy, &mut |_, _, _| {}, &|| false).unwrap();
-        let again = |seen: Option<&SeenSite>| recheck_new_site(&root, 8600, &checked.plan, &ask("新站", "3000", FREE_PORTS), seen);
+        let again = |seen: Option<&SeenSite>| recheck_new_site(&root, 8600, &checked.plan, &ask("新站", "3000", FREE_PORTS), seen, &[]);
         let rewrite = |text: &str| std::fs::write(root.join("stack.toml"), text).unwrap();
 
         // 没人动过：过，拿到这时的占用表。新站点自己的文件夹已经在了，但还没登记，不在表里
@@ -1977,6 +2125,11 @@ loopback_only = false
         // 拷的这一阵子，默认站点实际跑着的端口和新站点要的撞了
         let seen = SeenSite { name: "AMS".into(), code: "1516".into(), ports: [8009, 8022, 9098, FREE_PORTS[3]] };
         assert!(matches!(again(Some(&seen)), Err(SiteError::Ports(list)) if list.len() == 1 && list[0].port == FREE_PORTS[3]));
+        // 拷的这一阵子，别的站点收下了一个保存工程参数的任务（还没写完）：它要的工程代号、工程名也算占着
+        let saving = |name: &str, code: &str| recheck_new_site(&root, 8600, &checked.plan, &ask("新站", "3000", FREE_PORTS), None, &[claim(name, true, code, [0; 4], &[])]);
+        assert_eq!(saving("AMS", "03000"), Err(SiteError::CodeTaken { code: "3000".into(), by: "站点「AMS」".into() }));
+        assert_eq!(saving("新站", "1516"), Err(SiteError::NameTaken { name: "新站".into() }));
+        assert!(saving("AMS", "1517").is_ok());
         // 拷的这一阵子，默认站点的配置改了：工程代号、名字、端口各撞一次
         rewrite("[project]\nname = \"AMS\"\ncode = 3000\n");
         assert_eq!(again(None), Err(SiteError::CodeTaken { code: "3000".into(), by: "站点「AMS」".into() }));
@@ -1988,6 +2141,137 @@ loopback_only = false
         rewrite("[project]\nname = \"AMS\"\ncode = 1516\n");
         register_site(&root, entry("别的名字", "新站")).unwrap();
         assert_eq!(again(None), Err(SiteError::DirExists { dir: "新站".into() }));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ───────────────────────── 已有的站点改自己的配置 ─────────────────────────
+
+    #[test]
+    fn a_site_changing_its_ports_cannot_take_another_sites_ports() {
+        let occ = table();
+        // 项目B（下标 1）改端口：自己现在的、没人用的都行
+        assert_eq!(check_ports_change(&occ, Some(1), [8109, 8122, 9198, 3200]), Ok(()));
+        assert_eq!(check_ports_change(&occ, Some(1), [8209, 8222, 9298, 3300]), Ok(()));
+        // 撞上默认站点的服务端口：逐条报，说清是谁的哪个服务
+        let err = check_ports_change(&occ, Some(1), [8009, 8122, 3100, 3200]).unwrap_err();
+        assert_eq!(
+            err,
+            SiteError::Ports(vec![
+                PortConflict { svc: SvcName::Database, port: 8009, with: PortOwner::Site { site: "AMS".into(), is_default: true, svc: SvcName::Database } },
+                PortConflict { svc: SvcName::RsServer, port: 3100, with: PortOwner::Site { site: "AMS".into(), is_default: true, svc: SvcName::Frontend } },
+            ])
+        );
+        assert!(err.to_string().contains("8009 已经是站点「AMS」的") && err.to_string().contains("3100 已经是站点「AMS」的"), "{err}");
+        // 默认站点（下标 0）改端口：撞上项目B 的不行
+        assert!(matches!(check_ports_change(&occ, Some(0), [8109, 8022, 9098, 3100]), Err(SiteError::Ports(list)) if list.len() == 1 && list[0].port == 8109));
+        // 只拦「别的站点的服务端口」这一种：写了 0、组内重复、代理的端口、自己受保护名单里的，写配置的那一头拦；
+        // 别的站点受保护名单里的不拦
+        assert_eq!(check_ports_change(&occ, Some(0), [0, 8022, 8022, 8600]), Ok(()));
+        assert_eq!(check_ports_change(&occ, Some(0), [7000, 8022, 9098, 3100]), Ok(()));
+        let third = Occupancy { agent_port: 8600, sites: [table().sites, vec![claim("项目C", false, "3000", [8209, 8222, 9298, 3300], &[8109, 9000])]].concat() };
+        assert_eq!(check_ports_change(&third, Some(0), [9000, 8022, 9098, 3100]), Ok(()));
+        // 不知道「我」是哪一条（不在表里）：表里的都算别人的
+        assert!(matches!(check_ports_change(&occ, None, [8109, 8122, 9198, 3200]), Err(SiteError::Ports(list)) if list.len() == 4));
+        // 还没落到盘上的也算：正在新建的站点带着端口；正在保存工程参数的不带端口，不占
+        let mut busy = occ.clone();
+        busy.note_pending(claim("新站", false, "3000", [8209, 8222, 9298, 3300], &[]));
+        busy.note_pending(claim("AMS", true, "1517", [0; 4], &[]));
+        let err = check_ports_change(&busy, Some(1), [8209, 8122, 9198, 3200]).unwrap_err();
+        assert_eq!(err, SiteError::Ports(vec![PortConflict { svc: SvcName::Database, port: 8209, with: PortOwner::Site { site: "新站".into(), is_default: false, svc: SvcName::Database } }]));
+        assert_eq!(check_ports_change(&busy, Some(1), [8309, 8122, 9198, 3200]), Ok(()));
+        // 加进来的在表尾：原来各条的下标没变
+        assert_eq!(busy.sites[..2], occ.sites[..]);
+    }
+
+    #[test]
+    fn a_site_changing_its_project_cannot_take_another_sites_name_or_code() {
+        let occ = table();
+        let reg = Registry { version: REGISTRY_VERSION, sites: vec![entry("项目B", "项目B"), entry("丢了的", "丢了的")] };
+        // 项目B（下标 1，登记的名字是「项目B」）：留着自己的名字和代号、换一个没人用的代号都行
+        let b = |name: &str, code: &str| check_project_change(&reg, &occ, Some(1), Some("项目B"), name, code);
+        assert_eq!(b("项目B", "2000"), Ok(()));
+        assert_eq!(b(" 项目b ", "02000"), Ok(()), "自己占着的不算重");
+        assert_eq!(b("项目B", "2001"), Ok(()));
+        assert_eq!(b("项目B", ""), Ok(()), "没填代号不算重复");
+        // 别人的名字：默认站点现在的工程名（不分大小写）、登记了但文件夹丢了的
+        assert_eq!(b(" ams ", "2000"), Err(SiteError::NameTaken { name: "AMS".into() }));
+        assert_eq!(b("丢了的", "2000"), Err(SiteError::NameTaken { name: "丢了的".into() }));
+        // 别人的代号（数值一样就算）
+        assert_eq!(b("项目B", "01516"), Err(SiteError::CodeTaken { code: "01516".into(), by: "站点「AMS」".into() }));
+
+        // 默认站点（下标 0，没有登记的名字）
+        let d = |name: &str, code: &str| check_project_change(&reg, &occ, Some(0), None, name, code);
+        assert_eq!(d("AMS", "1516"), Ok(()));
+        assert_eq!(d("新名字", "1517"), Ok(()));
+        assert_eq!(d("", ""), Ok(()), "空的工程名、空的代号不查");
+        assert_eq!(d("项目b", "1516"), Err(SiteError::NameTaken { name: "项目B".into() }));
+        assert_eq!(d("丢了的", "1516"), Err(SiteError::NameTaken { name: "丢了的".into() }));
+        assert_eq!(d("AMS", "2000"), Err(SiteError::CodeTaken { code: "2000".into(), by: "站点「项目B」".into() }));
+        // 名字和代号都撞：先说名字
+        assert_eq!(d("项目B", "2000"), Err(SiteError::NameTaken { name: "项目B".into() }));
+
+        // 还没落到盘上的也算：别的站点正在保存的工程名和代号、正在新建的站点
+        let mut busy = occ.clone();
+        busy.note_pending(claim("AMS-改", true, "1600", [0; 4], &[]));
+        busy.note_pending(claim("新站", false, "3000", [8209, 8222, 9298, 3300], &[]));
+        let b = |name: &str, code: &str| check_project_change(&reg, &busy, Some(1), Some("项目B"), name, code);
+        assert_eq!(b("ams-改", "2000"), Err(SiteError::NameTaken { name: "AMS-改".into() }));
+        assert_eq!(b("项目B", "1600"), Err(SiteError::CodeTaken { code: "1600".into(), by: "站点「AMS-改」".into() }));
+        assert_eq!(b("新站", "2000"), Err(SiteError::NameTaken { name: "新站".into() }));
+        assert_eq!(b("项目B", "3000"), Err(SiteError::CodeTaken { code: "3000".into(), by: "站点「新站」".into() }));
+        assert_eq!(b("项目B", "2000"), Ok(()));
+
+        // 登记的名字和配置里的工程名不一样的站点（配置被手改过）：两个写法别人都不能用，它自己可以改回登记的名字
+        let odd = Occupancy { agent_port: 8600, sites: vec![claim("AMS", true, "1516", [8009, 8022, 9098, 3100], &[]), claim("手改的", false, "2000", [8109, 8122, 9198, 3200], &[])] };
+        assert_eq!(check_project_change(&reg, &odd, Some(0), None, "项目B", "1516"), Err(SiteError::NameTaken { name: "项目B".into() }));
+        assert_eq!(check_project_change(&reg, &odd, Some(0), None, "手改的", "1516"), Err(SiteError::NameTaken { name: "手改的".into() }));
+        assert_eq!(check_project_change(&reg, &odd, Some(1), Some("项目B"), "项目B", "2000"), Ok(()));
+    }
+
+    #[test]
+    fn the_project_name_of_a_built_site_is_locked() {
+        let root = temp_root("name-lock");
+        let own = root.join("stack.toml");
+        let packaged = root.join("stack.default.toml");
+        let project = |name: &str| format!("[project]\nname = \"{name}\"\ncode = 1516\n");
+        let locked = |keep: &[&str]| NameLock::Locked { keep: keep.iter().map(|k| k.to_string()).collect() };
+
+        // 默认站点：还没有配置、配置读不懂、没有工程名，都不锁
+        assert_eq!(name_lock(&root, None), NameLock::Open);
+        std::fs::write(&own, "[project\n").unwrap();
+        assert_eq!(name_lock(&root, None), NameLock::Open);
+        std::fs::write(&own, project("  ")).unwrap();
+        assert_eq!(name_lock(&root, None), NameLock::Open);
+        // 有工程名：包里没带缺省配置、缺省配置里的样例名是别的、是空的、只是大小写不同，都锁
+        std::fs::write(&own, project(" AMS ")).unwrap();
+        assert_eq!(name_lock(&root, None), locked(&["AMS"]));
+        for sample in ["AvevaMarineSample", "", "ams"] {
+            std::fs::write(&packaged, project(sample)).unwrap();
+            assert_eq!(name_lock(&root, None), locked(&["AMS"]), "样例名「{sample}」");
+        }
+        // 还是包里带的样例工程名（首次配置先写了服务端口，样例名跟着缺省配置进来）：不锁
+        std::fs::write(&packaged, "\u{feff}[project]\nname = \"AMS\"\ncode = 1\n").unwrap();
+        assert_eq!(name_lock(&root, None), NameLock::Open);
+
+        // 登记的站点一律锁，不看样例名：认它配置里现在的工程名和登记的名字
+        let b = site_root(&root, "B");
+        std::fs::create_dir_all(&b).unwrap();
+        assert_eq!(name_lock(&b, Some("项目B")), locked(&["项目B"]), "还没有配置：只认登记的名字");
+        std::fs::write(b.join("stack.toml"), project("项目B")).unwrap();
+        std::fs::write(b.join("stack.default.toml"), project("项目B")).unwrap();
+        assert_eq!(name_lock(&b, Some(" 项目B ")), locked(&["项目B"]));
+        std::fs::write(b.join("stack.toml"), project("手改的")).unwrap();
+        assert_eq!(name_lock(&b, Some("项目B")), locked(&["手改的", "项目B"]));
+
+        // 照锁查要写进去的工程名：没锁的随便；锁了的只能是原来的写法（首尾空白不算），大小写不同、清空、换别的都不行
+        assert_eq!((check_name_lock(&NameLock::Open, "随便"), check_name_lock(&NameLock::Open, "")), (Ok(()), Ok(())));
+        let lock = locked(&["手改的", "项目B"]);
+        assert_eq!((check_name_lock(&lock, " 手改的 "), check_name_lock(&lock, "项目B")), (Ok(()), Ok(())));
+        for other in ["项目b", "", "别的"] {
+            assert_eq!(check_name_lock(&lock, other), Err(SiteError::NameReadOnly { name: "手改的".into() }), "「{other}」");
+        }
+        let refused = SiteError::NameReadOnly { name: "手改的".into() }.to_string();
+        assert!(refused.contains("「手改的」") && refused.contains("不能改") && refused.contains("新建一个站点"), "{refused}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

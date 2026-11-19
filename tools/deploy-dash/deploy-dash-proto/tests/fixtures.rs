@@ -279,6 +279,12 @@ fn config_probe_dbnums_queue_refresh() {
     legacy.as_object_mut().unwrap().remove("rooms");
     let c_legacy: ConfigSummary = decode(&legacy.to_string()).unwrap();
     assert_eq!(c_legacy.rooms, RoomsConfig { enabled: true, key_words: Vec::new() });
+    // 工程名锁没锁（规范 042）：没锁时不带这一项，老代理不报也按没锁读；锁了才带
+    assert!(!c.project_name_locked && !c_legacy.project_name_locked && !encode(&c).contains("project_name_locked"));
+    let locked = ConfigSummary { project_name_locked: true, ..c.clone() };
+    let sent: serde_json::Value = serde_json::from_str(&encode(&locked)).unwrap();
+    assert_eq!(sent["project_name_locked"], true);
+    assert_eq!(decode::<ConfigSummary>(&sent.to_string()).unwrap(), locked);
     let q: ConfigureRequest = round_trip("configure-request.json");
     assert_eq!((q.project.code.as_str(), q.confirm), ("1516", true));
     let f: FsProbe = round_trip("fs-probe.json");
@@ -545,6 +551,8 @@ fn site_create() {
         [c::SITE_EXISTS, c::SITE_CODE_TAKEN, c::SITE_PORT_CONFLICT, c::SITE_DIR_EXISTS, c::SITE_NAME_INVALID, c::SITE_PATH_TOO_LONG, c::DISK_FULL, c::NOT_MANAGED, c::UPGRADING],
         ["site_exists", "site_code_taken", "site_port_conflict", "site_dir_exists", "site_name_invalid", "site_path_too_long", "disk_full", "not_managed", "upgrading"]
     );
+    // 已有的站点改配置时多出来的一个：工程名锁了（PROTOCOL.md 6.3）
+    assert_eq!(c::SITE_NAME_READONLY, "site_name_readonly");
 }
 
 #[test]
