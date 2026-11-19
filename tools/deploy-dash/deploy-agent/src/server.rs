@@ -2433,7 +2433,10 @@ async fn h_services_upgrade(sh: &Arc<Shared>, req: &Request) -> Response {
             json(200, &ServiceUpgradeOpResponse { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), ok: true, entry, logs })
         }
         Ok(Err(e)) => {
-            lock(&site.jobs).finish_local(job_id, 1, format!("{e}"), None);
+            match e.downcast_ref::<svc_upgrade::BackendBusy>() {
+                Some(b) => lock(&site.jobs).finish_local_busy(job_id, b.reasons.clone(), format!("{e}")),
+                None => lock(&site.jobs).finish_local(job_id, 1, format!("{e}"), None),
+            }
             sh.publish(site);
             sh.audit(req, "services.upgrade", serde_json::json!({ "service": body.service }), Some(job_id), Some(true), "failed");
             sh.agent_log(LogLevel::Error, format!("服务升级失败（{}）：{e}", body.service));
@@ -2501,7 +2504,10 @@ async fn h_services_rollback(sh: &Arc<Shared>, req: &Request) -> Response {
             json(200, &ServiceUpgradeOpResponse { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), ok: true, entry, logs })
         }
         Ok(Err(e)) => {
-            lock(&site.jobs).finish_local(job_id, 1, format!("{e}"), None);
+            match e.downcast_ref::<svc_upgrade::BackendBusy>() {
+                Some(b) => lock(&site.jobs).finish_local_busy(job_id, b.reasons.clone(), format!("{e}")),
+                None => lock(&site.jobs).finish_local(job_id, 1, format!("{e}"), None),
+            }
             sh.publish(site);
             if e.downcast_ref::<svc_upgrade::NothingToRollback>().is_some() {
                 let c = proto::upgrade_error_code::NOTHING_TO_ROLLBACK;

@@ -283,6 +283,14 @@ impl JobTable {
         self.finalize(id, JobState::Done, Some(exit_code), message);
     }
 
+    /// 代理自己跑的单服务升级 / 回滚因为后端在忙一个服务都没停：同 `down`，退出码 6，原因放进 `busy_reasons`。
+    pub fn finish_local_busy(&mut self, id: u64, reasons: Vec<String>, message: String) {
+        if let Some(rec) = self.jobs.get_mut(&id) {
+            rec.info.busy_reasons = reasons;
+        }
+        self.finish_local(id, 6, message, None);
+    }
+
     /// 代理自己跑的任务在安全阶段被取消。
     pub fn finish_cancelled(&mut self, id: u64, message: String, report: Option<proto::UpgradeReport>) {
         {
@@ -857,6 +865,22 @@ mod tests {
         assert_eq!(t.active_id(), Some(up_id), "自发任务结束不能清掉本地升级任务的 active");
         t.finish_local(up_id, 0, "升级完成".into(), None);
         assert!(t.active_id().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_upgrade_refused_for_a_busy_backend_reads_like_down() {
+        let dir = temp_dir("local-busy");
+        let (mut t, _) = JobTable::load(dir.clone());
+        let id = t.create_local(new_job(JobKindName::Upgrade, vec![]));
+        t.finish_local_busy(id, vec!["队列里排着、还没跑：库 5101（model_only，design）".into()], "后端正在忙，一个服务都没停".into());
+        assert!(t.active_id().is_none());
+        let info = t.get(id).unwrap().clone();
+        assert_eq!((info.state, info.exit_code, info.busy_reasons.len()), (JobState::Done, Some(6), 1));
+        assert_eq!(info.result.as_ref().map(|r| r.exit_code), Some(6));
+        drop(t);
+        let (t, _) = JobTable::load(dir.clone());
+        assert_eq!(t.get(id).unwrap().busy_reasons, info.busy_reasons, "重启后读回来还在");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
