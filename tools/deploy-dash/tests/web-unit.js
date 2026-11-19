@@ -1966,7 +1966,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     siteMdbs: []
   });
   for (const name of ['setSiteFieldMsg', 'fillSitePick', 'siteProjectFolder', 'clearSiteMdbs', 'resetSitePicks', 'loadSiteProjects', 'syncSiteProjectPick',
-    'onSiteProjectEdited', 'pickSiteProject', 'loadSiteMdbs', 'syncSiteMdbPick', 'pickSiteMdb']) {
+    'onSiteProjectEdited', 'pickSiteProject', 'loadSiteMdbs', 'syncSiteMdbPick', 'pickSiteMdb', 'siteMdbProblem']) {
     vm.runInContext(grab(src, name), sc);
   }
   const fail = (status, message) => { const e = new Error(message); e.status = status; throw e; };
@@ -1998,8 +1998,11 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
       'AvevaMarineSample||/v1/e3d/mdbs?root=D%3A%5CE3D&project=AvevaMarineSample');
     eq('e3d 下拉 手填的 MDB 这个工程里没有：提示', msg('site-mdb-msg') + '|' + el('site-mdb-pick').value,
       'field-msg warn|AvevaMarineSample 的系统库里没有叫 all 的 MDB，请从右边下拉选|');
+    eq('e3d 下拉 清单里没有所填的 MDB：提交时算问题，说的是同一句；空着按 ALL 算', sc.siteMdbProblem('all') + '|' + sc.siteMdbProblem(''),
+      'AvevaMarineSample 的系统库里没有叫 all 的 MDB，请从右边下拉选|AvevaMarineSample 的系统库里没有叫 ALL 的 MDB，请从右边下拉选');
     sc.pickSiteMdb('HULL');
     eq('e3d 下拉 选 MDB：填进输入框、提示变好', el('site-mdb').value + '|' + el('site-mdb-msg').className, 'HULL|field-msg ok');
+    eq('e3d 下拉 清单里有（不分大小写；和上面的提示一样不计前导斜杠）：不算问题', [sc.siteMdbProblem('HULL'), sc.siteMdbProblem('hull'), sc.siteMdbProblem(' /Hull ')].join('|'), '||');
 
     let release = null;
     reply = () => new Promise(r => { release = () => r({ schema: 1, project: 'YCYK-E3D', mdbs: ['OLD'] }); });
@@ -2021,6 +2024,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     await tick();
     eq('e3d 下拉 老代理（404）：下拉框不出、不报错', [hidden('site-name-pick-wrap'), hidden('site-mdb-pick-wrap'), el('site-probe-msg').textContent, el('site-mdb-msg').textContent].join('|'),
       'true|true|✓ 目标服务器目录存在且可读|');
+    eq('e3d 下拉 老代理（404）：没有清单，核对不了，提交时不算问题', sc.siteMdbProblem('ALL'), '');
 
     reply = p => (p.startsWith('/v1/e3d/projects') ? { schema: 1, root: 'D:\\E3D', projects: [] } : fail(400, 'YCYK 里没找到 E3D 系统库（xxx000\\xxxsys）'));
     el('site-dir').value = '';
@@ -2033,6 +2037,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     sc.onSiteProjectEdited();
     await tick();
     eq('e3d 下拉 读 MDB 出错：照实报', msg('site-mdb-msg'), 'field-msg err|✕ 读 MDB 失败: YCYK 里没找到 E3D 系统库（xxx000\\xxxsys）');
+    eq('e3d 下拉 读 MDB 出错：核对不了，提交时不算问题', sc.siteMdbProblem('ALL'), '');
 
     calls.length = 0;
     reply = p => (p.startsWith('/v1/e3d/projects') ? fail(400, '读不了这个目录：系统找不到指定的路径。 (os error 3)') : { schema: 1, project: 'YCYK', mdbs: ['ALL'] });
@@ -2135,6 +2140,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     agentInfo: null,
     lastStatus: null,
     lastConfigGuard: null,
+    siteMdbs: [],
     sleep: async () => {},
     toast: (m, k) => { did.push('提示[' + k + '] ' + m); },
     copyTextWithFallback: async () => copyOk,
@@ -2201,7 +2207,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   for (const name of ['getSiteTarget', 'siteCreateGate', 'siteGateNow', 'readSiteGate', 'renderSiteGate', 'renderSiteStage', 'siteGateGoConfig', 'siteGateGoImport', 'setSiteRooms',
     'fillSiteFormFromConfig', 'fillSiteFormFromDefaults', 'renderSiteDefaults', 'readSiteDefaults', 'connectSiteTarget', 'openSiteModal', 'closeSiteModal', 'readSiteServices',
     'createAndStartSite', 'siteCreateSummary', 'createNewSite', 'siteJobActive', 'renderSiteJob', 'followSiteJob', 'resumeSiteJob', 'cancelSiteCreate', 'finishSiteJob',
-    'siteFwRuleName', 'siteFwCommand', 'renderSiteDone', 'copySiteFwCommand']) {
+    'siteFwRuleName', 'siteFwCommand', 'renderSiteDone', 'copySiteFwCommand', 'setSiteFieldMsg', 'siteProjectFolder', 'siteMdbProblem']) {
     vm.runInContext(grab(src, name), sc);
   }
   const writes = () => reqs.filter(r => !r.startsWith('GET ')).length;
@@ -2287,6 +2293,28 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     fresh();
     await sc.createAndStartSite();
     eq('站点向导 状态里没有 stack 提交：写请求 0 次', writes() + '|' + view(), '0|表单不显示|没能确认这台服务器的配置状态|不能提交');
+
+    // 所填的 MDB 这个工程里没有（清单读到了）：不往下走，连状态都不读；那一栏和表单底下都报错
+    sc.siteMdbs = ['MASTER', 'PIPE'];
+    el('site-mdb').value = 'ALL';
+    fresh();
+    await sc.createAndStartSite();
+    eq('站点向导 MDB 不在清单里 提交：一个请求都不发，那一栏和表单底下都报错', [reqs.length, el('site-mdb-msg').className, el('site-mdb-msg').textContent, formMsg()].join('|'),
+      '0|field-msg err|✕ NEW 的系统库里没有叫 ALL 的 MDB，请从右边下拉选|form-msg field-msg err|NEW 的系统库里没有叫 ALL 的 MDB，请从右边下拉选');
+    el('site-mdb').value = '';
+    fresh();
+    await sc.createAndStartSite();
+    eq('站点向导 MDB 空着按 ALL 算：一样不发请求', reqs.length + '|' + el('site-msg').textContent, '0|NEW 的系统库里没有叫 ALL 的 MDB，请从右边下拉选');
+    // 清单里有的、清单没读到的（旧版代理、读失败）照常往下走：去读那台服务器这一刻的状态
+    el('site-mdb').value = 'master';
+    fresh();
+    await sc.createAndStartSite();
+    eq('站点向导 MDB 在清单里（不分大小写）：照常往下走', reqs[0], 'GET ' + OTHER + ' /v1/status');
+    sc.siteMdbs = [];
+    el('site-mdb').value = 'ALL';
+    fresh();
+    await sc.createAndStartSite();
+    eq('站点向导 MDB 清单没读到：核对不了，照常往下走', reqs[0] + '|' + writes(), 'GET ' + OTHER + ' /v1/status|0');
     delete servers[OTHER];
     fresh();
     await sc.connectSiteTarget();
@@ -2423,6 +2451,14 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
       'GET 本机 /v1/status GET 本机 /v1/info POST 本机 /v1/sites|[true]');
     eq('新建站点 核对不过：那台服务器的话摆在表单下面，没有问确认，表单还在', [formMsg(), did.join(' '), stage(), el('site-name').value].join('|'),
       'form-msg field-msg err|没有新建：后端端口 8122 已经被站点「PLANT-A」用着||表单|PLANT-B');
+
+    // 所填的 MDB 这个工程里没有（清单读到了）：连只核对的请求都不发
+    sc.siteMdbs = ['MASTER', 'PIPE'];
+    fresh();
+    await sc.createAndStartSite();
+    eq('新建站点 MDB 不在清单里：一个请求都不发，那一栏和表单下面都报错，表单还在', [reqs.length, el('site-mdb-msg').className, el('site-mdb-msg').textContent, formMsg(), stage()].join('|'),
+      '0|field-msg err|✕ PLANT-B 的系统库里没有叫 ALL 的 MDB，请从右边下拉选|form-msg field-msg err|PLANT-B 的系统库里没有叫 ALL 的 MDB，请从右边下拉选|表单');
+    sc.siteMdbs = [];
 
     // 核对过了先问一次；不同意就不提交
     servers['本机'].checkErr = null;

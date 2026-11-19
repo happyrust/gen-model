@@ -733,6 +733,14 @@ pub fn check_new_project(p: &ProjectForm) -> Result<(), String> {
     Ok(())
 }
 
+/// 这份工程参数实际用的 MDB 名：空着就是 `ALL`（[`write_project`] 也这么写）。
+pub fn mdb_of(p: &ProjectForm) -> &str {
+    match p.mdb.trim() {
+        "" => "ALL",
+        mdb => mdb,
+    }
+}
+
 /// 把工程参数写进 `[project]` 一节，别的行和行尾注释留着。给新建站点用：那时它没有服务在跑，也还没生成过后端配置，
 /// 所以只写 `stack.toml` 这一个文件。写法同桌面端首次配置时的那一份：`e3d_root` 的反斜杠换成正斜杠；
 /// `dir` 空着就不写（原来有就删掉）；`code` 写成整数；`mdb` 空着写 `ALL`。
@@ -740,7 +748,7 @@ pub fn write_project(stack_toml: &Path, p: &ProjectForm) -> Result<(), String> {
     check_new_project(p)?;
     let code: i64 = p.code.trim().parse().map_err(|_| "工程代号（code）太大".to_string())?;
     let src = std::fs::read_to_string(stack_toml).map_err(|e| format!("读取 stack.toml 失败: {e}"))?;
-    let mdb = if p.mdb.trim().is_empty() { "ALL" } else { p.mdb.trim() };
+    let mdb = mdb_of(p);
     let e3d_root = p.e3d_root.trim().replace('\\', "/");
     let mut next = src.trim_start_matches('\u{feff}').to_string();
     next = set_toml_section_value(&next, "project", "e3d_root", &toml_quote_str(&e3d_root));

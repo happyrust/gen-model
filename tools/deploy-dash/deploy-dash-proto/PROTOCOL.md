@@ -513,6 +513,7 @@
 | 请求体认不出来 | 400 `bad_request` |
 | 名字不合法：空的、超过 64 个字、带引号 / 斜杠 / 控制字符 | 400 `site_name_invalid` |
 | 工程参数、服务设置不合规矩：必填的四项有空的、`code` 不是整数、端口是 0、四个端口有重复、主机 / 用户 / 房间关键字不合规矩 | 400 `bad_request` |
+| 所填的 `mdb` 这个工程的系统库里没有（空着按 `ALL` 算；不分大小写）。`message` 里写明那里有哪些 MDB（最多列 12 个）。只在读得出这个工程的 MDB 清单时查，见表下的说明 | 400 `bad_request` |
 | 正在升级或换回（整包升级、换回、升级代理、单服务升级和换回）：这期间安装根里的程序在被换 | 409 `upgrading`，带 `busy_job_id` |
 | 这台不是发布包装出来的部署：安装根没有读得懂的 `release.json`、清单里列的文件不在磁盘上、清单里没有 `stack.default.toml` | 409 `not_managed` |
 | 登记表读不懂 | 500 `internal`（登记表原样不动） |
@@ -527,6 +528,8 @@
 | 默认站点有任务在跑（新建任务记在默认站点的任务表里，一次只跑一个） | 409 `busy`，带 `busy_job_id` |
 
 别的站点占着什么，照各站点盘上的配置现读；默认站点另外还按代理最近一次采到的状态算（配置改了、服务还没照新配置重起时，新旧两边的都算占着）。
+
+`mdb` 那一项：后端按名字找 MDB，找不到时启动（`up`）任务失败、rs-server 不会起，所以在建之前拦下。清单的读法和 6.4.1 的 `mdbs` 一样，工程文件夹取 `dir`，空着取 `name`。核对不了的不在这一步拦：`e3d_root` 不合 6.4 的规矩或者不在 `browse_roots` 里、根目录下没有这个工程、系统库读不出来、里面一个 MDB 也没有、60 秒没读完。`PUT /v1/config/project`（首次配置和改工程参数）不做这一项核对。
 
 - 带 `check_only: true`：校验同上。过了回 **200 `SiteCreateChecked`** `{ site, dir, disk_needed_bytes, disk_free_bytes }`，什么都不建；不过回和真正提交时一样的拒绝。
 - 不带 `check_only`、校验过了：收成一个任务，回 **202 `SiteCreateAccepted`** `{ job_id, job, site, dir }`，样例 `site-create-accepted.json`。`site` 是收拾过的名字（去掉了首尾空白），任务成功之后用 `/v1/sites/<site>/…` 找它；`dir` 是它在 `<根>\sites\` 下的文件夹名。

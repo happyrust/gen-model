@@ -77,6 +77,38 @@ pub fn list_mdbs(root: &Path, project: &str) -> Result<Vec<String>, String> {
     mdb_names(&sys)
 }
 
+/// 新建站点时核对所填的 MDB：这个工程的系统库读得出 MDB、里面却没有这个名字时，回一句说明。
+///
+/// 后端按名字找 MDB（不分大小写，前导 `/` 可有可无），找不到时房间参照模型建不起来，rs-server 也就不起，
+/// 所以在建之前拦下。核对不了的不拦，回 `None`：没找到系统库、读不出来、一个 MDB 也没有。
+pub fn mdb_missing(root: &Path, project: &str, mdb: &str) -> Option<String> {
+    let names = list_mdbs(root, project).ok()?;
+    missing_among(&names, project.trim(), mdb)
+}
+
+fn missing_among(names: &[String], project: &str, mdb: &str) -> Option<String> {
+    /// 说明里最多列这么多个现有的名字。
+    const SHOWN: usize = 12;
+    let want = mdb.trim().trim_start_matches('/').trim();
+    if names.is_empty() || names.iter().any(|n| n.to_uppercase() == want.to_uppercase()) {
+        return None;
+    }
+    let mut have = names.iter().take(SHOWN).map(String::as_str).collect::<Vec<_>>().join("、");
+    if names.len() > SHOWN {
+        have.push_str(" 等");
+    }
+    Some(format!("{project} 的系统库里没有叫 {want} 的 MDB。那里有 {} 个：{have}", names.len()))
+}
+
+/// 测试用：不解真的系统库，直接说这个工程的系统库里有哪些 MDB（系统库文件要先建好）。
+#[cfg(test)]
+pub(crate) fn seed_mdb_names(root: &Path, project: &str, names: &[&str]) {
+    let (_, sys) = find_sys(&root.join(project)).expect("工程文件夹里要先建好 xxx000\\xxxsys");
+    let meta = std::fs::metadata(&sys).unwrap();
+    let listed = names.iter().map(|n| n.to_string()).collect();
+    cache().lock().unwrap_or_else(|p| p.into_inner()).insert(sys, ((meta.len(), meta.modified().ok()), listed));
+}
+
 type Stamp = (u64, Option<SystemTime>);
 
 fn cache() -> &'static Mutex<HashMap<PathBuf, (Stamp, Vec<String>)>> {
@@ -198,6 +230,41 @@ mod tests {
         for no in ["", "A/B", "A\\B", "A\"B", "A\nB"] {
             assert!(!configurable(no), "{no:?}");
         }
+    }
+
+    #[test]
+    fn a_name_is_missing_only_when_the_list_is_known_and_lacks_it() {
+        let names: Vec<String> = ["BUILDING", "MASTER", "房间 A"].iter().map(|n| n.to_string()).collect();
+        // 在清单里：不分大小写，前导斜杠和两头的空格不算
+        for ok in ["MASTER", "master", "/Master", " /MASTER ", "房间 a"] {
+            assert_eq!(missing_among(&names, "ZDJ", ok), None, "{ok:?}");
+        }
+        let why = missing_among(&names, "ZDJ", "/ALL").unwrap();
+        assert_eq!(why, "ZDJ 的系统库里没有叫 ALL 的 MDB。那里有 3 个：BUILDING、MASTER、房间 A");
+        // 一个 MDB 也没有：核对不了，不拦
+        assert_eq!(missing_among(&[], "ZDJ", "ALL"), None);
+        // 名字多的只列前 12 个
+        let many: Vec<String> = (1..=14).map(|i| format!("M{i:02}")).collect();
+        let why = missing_among(&many, "大工程", "ALL").unwrap();
+        assert!(why.contains("那里有 14 个：M01、") && why.ends_with("M12 等"), "{why}");
+    }
+
+    #[test]
+    fn mdb_is_checked_against_the_system_database_of_that_project() {
+        let root = temp_root("missing");
+        std::fs::create_dir_all(root.join("Zeta/zdj000")).unwrap();
+        std::fs::write(root.join("Zeta/zdj000/zdjsys"), b"x").unwrap();
+        seed_mdb_names(&root, "Zeta", &["MASTER", "PIPE"]);
+        assert_eq!(mdb_missing(&root, "Zeta", "master"), None);
+        let why = mdb_missing(&root, " Zeta ", "ALL").unwrap();
+        assert_eq!(why, "Zeta 的系统库里没有叫 ALL 的 MDB。那里有 2 个：MASTER、PIPE");
+        // 核对不了的都不拦：没有这个工程、文件夹名不合规矩、系统库解不开
+        assert_eq!(mdb_missing(&root, "没有这个工程", "ALL"), None);
+        assert_eq!(mdb_missing(&root, "a/b", "ALL"), None);
+        std::fs::create_dir_all(root.join("Junk/abc000")).unwrap();
+        std::fs::write(root.join("Junk/abc000/abcsys"), b"not an e3d database").unwrap();
+        assert_eq!(mdb_missing(&root, "Junk", "ALL"), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// 本机有真实的 E3D 根目录时手动跑：`cargo test -p deploy-agent e3d_list -- --ignored --nocapture`。
