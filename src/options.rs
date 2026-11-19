@@ -681,6 +681,8 @@ struct DbOptionExtFields {
     #[serde(default)]
     room_membership: Option<bool>,
     #[serde(default)]
+    room_enabled: Option<bool>,
+    #[serde(default)]
     spec_value_rules: Option<Vec<SpecValueRuleConfig>>,
     #[serde(default)]
     mbd_type_rules: Option<MbdTypeRulesConfig>,
@@ -2648,7 +2650,9 @@ pub const ROOM_MEMBERSHIP_ENV: &str = "AIOS_ROOM_MEMBERSHIP";
 /// [`crate::fast_model::model_db_adapter::frozen_room_calculator`]。输入不全（缺 DESI 文件、面板缺几何）
 /// 是 `Degraded`，照算（ADR-073 D8–D11）。
 ///
-/// 算不了的进程（编译时没有 `project_hd` / `project_hh` 特性）根本不建常驻房间模型（`Unsupported`），
+/// 算不了的进程（编译时没有 `project_hd` / `project_hh` 特性，或本站点在 `DbOption.toml` 里写了
+/// `room_enabled = false`，见 [`room_enabled_configured`]）根本不建常驻房间模型（没编特性记 `Unsupported`，
+/// 站点关了记 `Disabled`），
 /// 返回 `false`：`frozen_room_calculator` 给 `Ok(None)`，模型根照常落库、`model_sesno` 照常前移，只是不写
 /// 房间边；那段时间里 `model_sesno` 只承诺模型几何，`/health` 的 `room_membership=false` 是判据，启动横幅点名原因
 /// （[`room_membership_off_reason`]）。开着却算不了只会让每个任务都冻不出计算器、全部根按「房间算不出来」判死，
@@ -2671,23 +2675,35 @@ pub fn room_membership() -> bool {
 /// 同一对）。
 const ROOM_HIERARCHY_COMPILED: bool = cfg!(any(feature = "project_hd", feature = "project_hh"));
 
-/// 这个进程有没有房间体制可用：只看编译时有没有编进房间层级特性（`project_hd` / `project_hh`）。
-/// `AIOS_SPATIAL_COMPUTE` 已退役，空间计算与常驻房间计算对具备特性的构建恒开。
+/// 这个进程有没有房间体制可用：编译时有没有编进房间层级特性（`project_hd` / `project_hh`），以及本站点
+/// 有没有关掉房间（[`room_enabled_configured`]）。`AIOS_SPATIAL_COMPUTE` 已退役，空间计算与常驻房间计算
+/// 对具备特性、没关房间的站点恒开。
 fn room_membership_capable() -> bool {
-    ROOM_HIERARCHY_COMPILED
+    ROOM_HIERARCHY_COMPILED && room_enabled_configured()
+}
+
+/// 本站点有没有房间：`DbOption.toml` 的 `room_enabled`，不写 = 有。工程里根本没有房间的现场写 `false`，
+/// 按「算不了房间」处理，与没编房间层级特性同一条路：常驻房间模型不建、不写房间边、启动不等房间初始化，
+/// 空间树照装。只能往关里拨：写 `true` 与不写一样，没编特性的进程照旧算不了。部署面板的设置页与
+/// 「创建站点」写的就是这个键。
+fn room_enabled_configured() -> bool {
+    load_ext_fields().room_enabled != Some(false)
 }
 
 /// 本进程算不了房间时的原因（给横幅 / `/health` / 拒绝文案用）；算得了是 `None`。
-/// 与 [`room_membership_capable`] 逐字对应。
-fn room_unavailable_reason_for(hierarchy: bool) -> Option<String> {
-    (!hierarchy).then(|| "编译时没有 project_hd / project_hh 特性".to_string())
+/// 与 [`room_membership_capable`] 逐字对应：两道门都关时先说编译期那道。
+fn room_unavailable_reason_for(hierarchy: bool, site_rooms: bool) -> Option<String> {
+    if !hierarchy {
+        return Some("编译时没有 project_hd / project_hh 特性".to_string());
+    }
+    (!site_rooms).then(|| "本站点关了房间：DbOption.toml 里 room_enabled = false".to_string())
 }
 
 /// [`room_membership`] 为 `false` 时给人看的那一句原因（`/health.features.room.reason`、整库房间重算跳过的
 /// 警告、`POST /rooms/rebuild` 的拒绝文案都用它）。单测用 [`RoomMembershipOverride`] 按关时编译期特性其实开着，
 /// 那时只给一句没有括号的通用说法。
 pub fn room_membership_off_reason() -> String {
-    match room_unavailable_reason_for(ROOM_HIERARCHY_COMPILED) {
+    match room_unavailable_reason_for(ROOM_HIERARCHY_COMPILED, room_enabled_configured()) {
         Some(reason) => format!("本进程算不了房间（{reason}，常驻房间模型不建）"),
         None => "本进程算不了房间".to_string(),
     }
@@ -2702,6 +2718,7 @@ pub fn room_membership_notices() -> Vec<String> {
         std::env::var(ROOM_MEMBERSHIP_ENV).ok().as_deref(),
         std::env::var_os(SPATIAL_COMPUTE_ENV).as_deref(),
         ROOM_HIERARCHY_COMPILED,
+        room_enabled_configured(),
     )
 }
 
@@ -2710,8 +2727,9 @@ fn room_membership_notices_for(
     env_override: Option<&str>,
     spatial_env: Option<&OsStr>,
     hierarchy: bool,
+    site_rooms: bool,
 ) -> Vec<String> {
-    let unavailable = room_unavailable_reason_for(hierarchy);
+    let unavailable = room_unavailable_reason_for(hierarchy, site_rooms);
     let running = match &unavailable {
         None => "本进程算得了房间，按开跑".to_string(),
         Some(reason) => format!("本进程算不了房间（{reason}），按关跑"),
@@ -4417,12 +4435,19 @@ mod tests {
     /// 算得了就没有原因。`AIOS_SPATIAL_COMPUTE` 已退役，不再作为不可用原因出现。
     #[test]
     fn the_room_unavailable_reason_names_which_gate_is_shut() {
-        assert_eq!(room_unavailable_reason_for(true), None);
-        let no_feature = room_unavailable_reason_for(false).expect("没编特性要有原因");
+        assert_eq!(room_unavailable_reason_for(true, true), None);
+        let no_feature = room_unavailable_reason_for(false, true).expect("没编特性要有原因");
         assert!(no_feature.contains("project_hd"), "{no_feature}");
         assert!(
             !no_feature.contains("AIOS_SPATIAL_COMPUTE"),
             "已退役变量不应再作为房间不可用原因: {no_feature}"
+        );
+        let site_off = room_unavailable_reason_for(true, false).expect("站点关了房间要有原因");
+        assert!(site_off.contains("room_enabled = false"), "{site_off}");
+        assert_eq!(
+            room_unavailable_reason_for(false, false),
+            Some(no_feature),
+            "两道门都关时先说编译期那道"
         );
         assert!(room_membership_off_reason().starts_with("本进程算不了房间"));
     }
@@ -4432,13 +4457,13 @@ mod tests {
     /// 写了却不生效的配置不许被默默吞掉。
     #[test]
     fn the_retired_room_membership_switch_is_named_not_swallowed() {
-        assert!(room_membership_notices_for(None, None, None, true).is_empty());
+        assert!(room_membership_notices_for(None, None, None, true, true).is_empty());
         assert!(
-            room_membership_notices_for(None, Some("  "), None, true).is_empty(),
+            room_membership_notices_for(None, Some("  "), None, true, true).is_empty(),
             "空白的 AIOS_ROOM_MEMBERSHIP 不算写了"
         );
 
-        let from_config = room_membership_notices_for(Some(false), None, None, true);
+        let from_config = room_membership_notices_for(Some(false), None, None, true, true);
         assert_eq!(from_config.len(), 1, "{from_config:?}");
         assert!(
             from_config[0].contains("room_membership = false"),
@@ -4450,12 +4475,12 @@ mod tests {
             "要把实际跑的那档念出来：{from_config:?}"
         );
 
-        let from_env = room_membership_notices_for(None, Some("0"), None, true);
+        let from_env = room_membership_notices_for(None, Some("0"), None, true, true);
         assert_eq!(from_env.len(), 1, "{from_env:?}");
         assert!(from_env[0].contains("AIOS_ROOM_MEMBERSHIP"), "{from_env:?}");
 
         let from_spatial_env =
-            room_membership_notices_for(None, None, Some(OsStr::new("0")), true);
+            room_membership_notices_for(None, None, Some(OsStr::new("0")), true, true);
         assert_eq!(from_spatial_env.len(), 1, "{from_spatial_env:?}");
         assert!(
             from_spatial_env[0].contains("AIOS_SPATIAL_COMPUTE"),
@@ -4470,8 +4495,13 @@ mod tests {
             "{from_spatial_env:?}"
         );
 
-        let everything =
-            room_membership_notices_for(Some(true), Some("1"), Some(OsStr::new("off")), false);
+        let everything = room_membership_notices_for(
+            Some(true),
+            Some("1"),
+            Some(OsStr::new("off")),
+            false,
+            true,
+        );
         assert_eq!(everything.len(), 4, "{everything:?}");
         assert!(everything[0].contains("按关跑"), "{everything:?}");
         assert!(
@@ -4496,6 +4526,11 @@ mod tests {
         assert!(
             table.get("room_membership").is_none(),
             "出厂模板还写着退役的 room_membership（2026-10-23 起房间归属恒开）"
+        );
+        assert_eq!(
+            table.get("room_enabled").and_then(toml::Value::as_bool),
+            Some(true),
+            "出厂模板写站点的房间开关，值就是代码默认（有房间）"
         );
         let search_paths = table
             .get("project_search_paths")
@@ -4528,6 +4563,29 @@ mod tests {
                 "出厂模板的 {key} 与代码默认分叉了"
             );
         }
+    }
+
+    /// 工程里没有房间的站点在 `DbOption.toml` 写 `room_enabled = false`：走「算不了房间」那条路，横幅点名是
+    /// 站点配置关的、按关处理；退役键那句也念出实际按关跑。不写或写 `true` 的正常站点一句不出。
+    #[test]
+    fn a_site_that_turned_rooms_off_is_named_and_runs_without_rooms() {
+        let parsed: DbOptionExtFields =
+            toml::from_str("room_enabled = false\n").expect("room_enabled 是布尔");
+        assert_eq!(parsed.room_enabled, Some(false));
+        assert!(
+            ext_field_names().iter().any(|name| name == "room_enabled"),
+            "站点开关要进扩展字段名单"
+        );
+
+        assert!(room_membership_notices_for(None, None, None, true, true).is_empty());
+        let off = room_membership_notices_for(None, None, None, true, false);
+        assert_eq!(off.len(), 1, "{off:?}");
+        assert!(off[0].contains("room_enabled = false"), "{off:?}");
+        assert!(off[0].contains("按关处理"), "{off:?}");
+
+        let retired_too = room_membership_notices_for(Some(true), None, None, true, false);
+        assert_eq!(retired_too.len(), 2, "{retired_too:?}");
+        assert!(retired_too[0].contains("按关跑"), "{retired_too:?}");
     }
 
     /// 测试覆盖两个方向都得能摁住，且离开作用域即恢复「按配置来」。
@@ -4566,7 +4624,7 @@ mod tests {
                 "{notice}"
             );
             let banner_notices =
-                room_membership_notices_for(None, None, Some(OsStr::new(raw)), true);
+                room_membership_notices_for(None, None, Some(OsStr::new(raw)), true, true);
             assert_eq!(banner_notices, vec![notice]);
         }
 
