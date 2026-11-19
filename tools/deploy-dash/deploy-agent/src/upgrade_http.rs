@@ -1405,6 +1405,13 @@ where
             skip_next = true;
             continue;
         }
+        // 免令牌不跨升级继承（2026-11-18）：`--no-auth` 只放行只读 GET，带它的代理上
+        // 「重新初始化房间模型」「生成模型」这些写操作一律 401，而面板对 401 不弹提示，
+        // 表现成「点了没反应」。升级是本机受控动作，新起的代理按缺省走令牌模式，
+        // 面板用 `run\gui\agent.token` 自动注入，用户不用手输。
+        if arg == "--no-auth" {
+            continue;
+        }
         out.push(arg);
     }
     out.push("--takeover".into());
@@ -1659,6 +1666,36 @@ mod tests {
                 "--takeover".into(),
                 "456".into(),
             ]
+        );
+    }
+
+    /// 免令牌不跨升级继承（2026-11-18）：`--no-auth` 只放行只读 GET，带它的代理上
+    /// 「重新初始化房间模型」这类写操作一律 401，而面板对 401 不弹提示——现场表现成
+    /// 「点了没反应」。升级拉起的新代理按缺省走令牌模式，面板从 `run\gui\agent.token`
+    /// 自动注入，用户不用手输。
+    #[test]
+    fn build_takeover_args_drops_no_auth_so_writes_keep_working_after_upgrade() {
+        let args = build_takeover_args(
+            ["--root", "D:\\r", "--listen", "127.0.0.1:8600", "--no-auth"]
+                .into_iter()
+                .map(Into::into),
+            789,
+        );
+        assert_eq!(
+            args,
+            vec![
+                std::ffi::OsString::from("--root"),
+                "D:\\r".into(),
+                "--listen".into(),
+                "127.0.0.1:8600".into(),
+                "--takeover".into(),
+                "789".into(),
+            ],
+            "新代理不再带 --no-auth：写操作要能过"
+        );
+        assert!(
+            !args.iter().any(|a| a == "--no-auth"),
+            "免令牌不得跨升级继承: {args:?}"
         );
     }
 
