@@ -104,6 +104,54 @@ async function postSvcSigned(path, payloadObj, base, ep) {
   return await api(path, { method: 'POST', body: bodyStr, headers: sigHeaders }, base);
 }
 
+// 单服务升级、回滚的接口做完整个过程才返回（升级后端 40 秒上下）。等的时候跟着代理为它开的任务（note 是
+// svc_upgrade / svc_rollback）读输出，步骤一出来就贴进弹窗；列不出任务时照旧贴返回里的 logs，跟到一半的只补后面没贴的。
+async function postSvcFollowingJob(path, payloadObj, note, base, ep) {
+  let sinceId = null;
+  try {
+    const r = await api('/v1/jobs?limit=1', { silentAuth: true }, base);
+    if (r && Array.isArray(r.jobs)) sinceId = r.jobs.length ? Number(r.jobs[0].id) || 0 : 0;
+  } catch (_) {}
+  const follow = { id: null, after: 0, shown: 0 };
+  const pull = async () => {
+    if (sinceId == null) return;
+    if (follow.id == null) {
+      const r = await api('/v1/jobs?limit=5', { silentAuth: true }, base);
+      const job = (r.jobs || []).find(j => j.note === note && Number(j.id) > sinceId);
+      if (!job) return;
+      follow.id = job.id;
+    }
+    for (let guard = 0; guard < 20; guard++) {
+      if (base !== activeBase || ep !== switchEpoch) return;
+      const page = await api(`/v1/jobs/${encodeURIComponent(follow.id)}/output?after=${follow.after}&max=200`, { silentAuth: true }, base);
+      if (base !== activeBase || ep !== switchEpoch) return;
+      for (const ln of page.lines || []) {
+        const text = ln && ln.text != null ? String(ln.text) : String(ln);
+        appendUpLog(text, ln && ln.t);
+        noteUpStep(text);
+        follow.shown++;
+      }
+      const next = typeof page.next === 'number' ? page.next : follow.after;
+      const more = !!page.more && next > follow.after;
+      follow.after = next;
+      if (!more) return;
+    }
+  };
+  let settled = false;
+  const req = postSvcSigned(path, payloadObj, base, ep);
+  req.then(() => { settled = true; }, () => { settled = true; });
+  while (!settled) {
+    await Promise.race([req.catch(() => {}), sleep(1000)]);
+    if (!settled) await pull().catch(() => {});
+  }
+  await pull().catch(() => {});
+  const res = await req;
+  if (res && Array.isArray(res.logs)) {
+    for (const line of res.logs.slice(follow.shown)) appendUpLog(line);
+  }
+  return res;
+}
+
 async function uploadChunkRaw(urlPath, u8, base, ep) {
   const sigHeaders = await buildSvcPushHeaders(u8, base, ep, 'PUT', urlPath);
   if (base !== activeBase || ep !== switchEpoch) {
@@ -451,13 +499,10 @@ async function pushAndUpgradeSelected() {
       await uploadLocalSelectionToStage(svc, base, ep);
       if (base !== activeBase || ep !== switchEpoch) return;
     }
-    setUploadProgress(100, `正在服务端应用升级 (${svc})：停服 → 备份 → 替换 → 启动校验…`);
+    setUploadProgress(0, `正在服务端应用升级 (${svc})：停服 → 备份 → 替换 → 启动校验…`);
     appendUpLog(`步骤 2/2：执行服务端升级 ${svc} (force=${force}, auto_start=${autoStart})…`);
-    const res = await postSvcSigned('/v1/services/upgrade', { service: svc, force, auto_start: autoStart }, base, ep);
+    const res = await postSvcFollowingJob('/v1/services/upgrade', { service: svc, force, auto_start: autoStart }, 'svc_upgrade', base, ep);
     if (base !== activeBase || ep !== switchEpoch) return;
-    if (res && Array.isArray(res.logs)) {
-      for (const line of res.logs) appendUpLog(line);
-    }
     if (res && res.entry) {
       svcVersions[svc] = res.entry;
       delete svcCompareMap[svc];
@@ -495,14 +540,11 @@ async function rollbackServiceVersion() {
   if (!ok || base !== activeBase || ep !== switchEpoch) return;
 
   setUpgradeBusy(true, `正在回滚 ${svc}…`);
-  setUploadProgress(50, `正在停止并恢复 ${svc} 备份…`);
+  setUploadProgress(0, `正在停止并恢复 ${svc} 备份…`);
   try {
     appendUpLog(`开始回滚 ${svc}…`);
-    const res = await postSvcSigned('/v1/services/rollback', { service: svc, force, auto_start: autoStart }, base, ep);
+    const res = await postSvcFollowingJob('/v1/services/rollback', { service: svc, force, auto_start: autoStart }, 'svc_rollback', base, ep);
     if (base !== activeBase || ep !== switchEpoch) return;
-    if (res && Array.isArray(res.logs)) {
-      for (const line of res.logs) appendUpLog(line);
-    }
     if (res && res.entry) {
       svcVersions[svc] = res.entry;
       delete svcCompareMap[svc];
