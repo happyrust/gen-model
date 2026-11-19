@@ -87,6 +87,8 @@ function renderLogs(incremental) {
       if (logLines.length) msg = `没有符合条件的行（这里一共 ${total} 行）`;
       else if (logErr) { msg = `读不到${name}日志：${logErr}`; bad = true; }
       else if (!logLoaded) msg = `正在读取${name}日志…`;
+      // 代理自己的日志只有一份，记在默认站点上（规范 042）：别的站点这个来源永远是空的，说明去哪看
+      else if (logSource === 'agent' && curSite) msg = `${name}日志只有一份，记在默认站点上。切到默认站点看。`;
       else if (logCleared) msg = '已清空。有新日志会接着出现。';
       else msg = logSource === 'job' ? '还没有任务输出。' : `${name}还没有日志。`;
       view.innerHTML = `<div class="log-empty${bad ? ' bad' : ''}">${esc(msg)}</div>`;

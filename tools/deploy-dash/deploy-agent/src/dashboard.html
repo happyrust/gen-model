@@ -626,6 +626,8 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
 .site-done strong{font-size:14px;font-weight:600}
 .site-done-cmd{min-height:0;resize:none;background:var(--soft)}
 #cfg-name[readonly]{background:var(--soft);color:var(--ink2)}
+/* 停用的下拉框不接鼠标：让外面那层接住，停上去才看得到「为什么不能选」 */
+#cmp-server-select:disabled{pointer-events:none;opacity:.55}
 .cfg-extra{display:flex;flex-direction:column;gap:12px;margin-top:16px}
 .cfg-section-box{padding:12px;border:1px solid var(--line);border-radius:var(--radius-lg);background:var(--side)}
 .cfg-section-title{margin-bottom:8px;font-size:12px;font-weight:500;color:var(--ink2)}
@@ -949,9 +951,9 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
         <div class="card-tools">
           <div class="select-wrap cmp-srv-wrap"><select id="cmp-server-select" onchange="onCompareServerChange(this.value)" aria-label="对比其他服务器版本"></select></div>
           <input type="file" id="pkg-compare-dir" class="hidden" webkitdirectory multiple onchange="handleComparePackageDir(this.files)">
-          <button class="btn-sm ghost" onclick="document.getElementById('pkg-compare-dir').click()" data-tip="选一个本地发布包目录，和服务器上装的版本逐个对比"><svg class="ico sm" aria-hidden="true"><use href="#i-folder"/></svg>对比本地包…</button>
-          <button class="btn-sm ghost" onclick="openUpgradeModal('backend')"><svg class="ico sm" aria-hidden="true"><use href="#i-upload"/></svg>版本推送…</button>
-          <button class="btn-sm ghost icon-only" onclick="refreshVersionsAndPeer()" aria-label="刷新版本信息" data-tip="刷新当前与对比服务器的版本信息"><svg class="ico sm" aria-hidden="true"><use href="#i-restart"/></svg></button>
+          <button class="btn-sm ghost" id="btn-pkg-compare" onclick="document.getElementById('pkg-compare-dir').click()" data-tip="选一个本地发布包目录，和服务器上装的版本逐个对比"><svg class="ico sm" aria-hidden="true"><use href="#i-folder"/></svg>对比本地包…</button>
+          <button class="btn-sm ghost" id="btn-open-upgrade" onclick="openUpgradeModal('backend')"><svg class="ico sm" aria-hidden="true"><use href="#i-upload"/></svg>版本推送…</button>
+          <button class="btn-sm ghost icon-only" id="btn-refresh-versions" onclick="refreshVersionsAndPeer()" aria-label="刷新版本信息" data-tip="刷新当前与对比服务器的版本信息"><svg class="ico sm" aria-hidden="true"><use href="#i-restart"/></svg></button>
         </div>
       </div>
       <div class="table-scroll">
@@ -1451,6 +1453,7 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
           <div class="select-wrap cmp-srv-wrap"><select id="up-peer-select" onchange="onCompareServerChange(this.value)" aria-label="对比其他服务器版本"></select></div>
         </div>
       </div>
+      <div id="up-site-note" class="field-msg hidden" role="note"></div>
 
       <div id="up-diff-banner" class="cmp-diff-banner" role="status">正在读取服务器上的版本…</div>
 
@@ -2124,6 +2127,7 @@ function renderServerSelect() {
   if (lbl) lbl.textContent = cfgTargetText();
   if (typeof renderCompareServerSelects === 'function') renderCompareServerSelects();
   renderSiteSelect();
+  renderUpgradeEntries();
   renderFleetSidebar();
 }
 
@@ -2293,6 +2297,7 @@ function siteKidsHtml() {
     const tip = [
       '站点 ' + title + (many && row.is_default ? '（默认站点，装在安装目录里）' : ''),
       p ? `端口：数据库 ${p.database} · 后端 ${p.backend} · rs-server ${p.rs_server} · 前端 ${p.frontend}` : '',
+      row.version ? '程序版本 ' + row.version : '',
       info.full || info.word || '',
       gone ? '把它的文件夹放回原处，再重起代理' : ''
     ].filter(Boolean).join('\n');
@@ -2332,11 +2337,36 @@ function cfgTargetText() {
   return shownSites().length > 1 ? srv + ' · 站点 ' + (curSiteName() || '（未配置）') : srv;
 }
 
+// 版本对比和升级这一组只对默认站点开放（规范 042：每个站点各带一份程序，升级换的是安装目录里默认站点那一份；
+// 带着别的站点去请求，代理回 501）。看着别的站点时返回一句原因：相关入口置灰并拿它当提示，也不去读读不到的版本信息。
+// 看着默认站点（只有一个站点、老代理都是这种）返回空串，和以前一样
+function upgradeOffWhy() {
+  return curSite ? '升级目前只对默认站点开放。这个站点用的是新建时拷过来的那份程序，暂时不能在这里升级。' : '';
+}
+function upgradeModalOpen() {
+  const m = byId('svc-upgrade-modal');
+  return !!m && !m.classList.contains('hidden');
+}
+
+// 「服务」卡片右上角那几个和版本、升级有关的按钮：看着默认站点以外的站点时置灰，提示换成原因；升级弹窗里那行说明也跟着重画。
+// 旁边的对比服务器下拉框由 renderCompareServerSelects 管（换服务器、换站点都会重画它）
+const UPGRADE_ENTRY_TIPS = {
+  'btn-pkg-compare': '选一个本地发布包目录，和服务器上装的版本逐个对比',
+  'btn-open-upgrade': '',
+  'btn-refresh-versions': '刷新当前与对比服务器的版本信息'
+};
+function renderUpgradeEntries() {
+  const why = upgradeOffWhy();
+  for (const id of Object.keys(UPGRADE_ENTRY_TIPS)) setOff(id, !!why, why || UPGRADE_ENTRY_TIPS[id]);
+  if (typeof renderUpgradeSiteNote === 'function') renderUpgradeSiteNote();
+}
+
 // 站点清单或当前站点变了：重画和站点有关的几处（不动服务器下拉框，免得正展开着被重画）
 function renderSiteLevel() {
   const lbl = byId('cfg-target-label');
   if (lbl) lbl.textContent = cfgTargetText();
   renderSiteSelect();
+  renderUpgradeEntries();
   renderFleetSidebar();
 }
 
@@ -2461,8 +2491,11 @@ async function probeAllSites() {
 }
 
 // 换一台服务器，或者在同一台服务器上换一个站点（site 给了值）：旧的那边在路上的请求全部作废，界面回到「正在读取」。
-// site 没给：看这台服务器上次看的那个站点；给了（'' 是默认站点）：看指定的，并记下来
+// site 没给：看这台服务器上次看的那个站点；给了（'' 是默认站点）：看指定的，并记下来。
+// 升级弹窗开着的时候换服务器（在弹窗里换目标服务器、连另一台、导入站点都走到这里）没指明站点的一律看默认站点：
+// 升级只对默认站点，不能弹窗还开着、页面却落在那台上次看的另一个站点上
 function switchTargetServer(base, tok, site) {
+  if (site === undefined && upgradeModalOpen()) site = '';
   histSave();
   let nextBase = normalizeServerBase(base);
   if (nextBase === location.origin) nextBase = '';
@@ -5048,7 +5081,10 @@ function svcRow(s, st, ctx) {
   const t0 = parseTs(s.started_at);
   const c5 = proc && !isNaN(t0) ? `<span data-tip="起于 ${esc(fmtDateTime(s.started_at))}">${esc(fmtDur(srvNow() - t0))}</span>` : dash;
 
-  const c6 = renderServiceVersionCell(s, svcVersions[s.name], localComparisons[s.name], svcCompareMap[s.name], ctx, peerCompare);
+  // 默认站点以外的站点（规范 042）：版本对比和升级不对它开放，这一格只写状态里报的运行版本，不画点了去升级的标签
+  const c6 = upgradeOffWhy()
+    ? renderServiceVersionCell(s, null, null, null, ctx, null)
+    : renderServiceVersionCell(s, svcVersions[s.name], localComparisons[s.name], svcCompareMap[s.name], ctx, peerCompare);
 
   const canStop = canStopSingleService();
   const stopBlocked = hasProc(s) && !canStop;
@@ -5129,9 +5165,12 @@ function openSvcMenu(name, anchor) {
     if (hasProc(s)) items.push(`<button type="button" class="pop-item danger" role="menuitem"${stopOff} data-pop-act="stop" data-svc="${n}">${icon('square')}停止…</button>`);
   }
   const downOff = (cs === 'error' || cs === 'token') ? ` aria-disabled="true" data-tip="${esc(busyTip)}"` : '';
+  // 看着默认站点以外的站点：置灰，提示说明升级只对默认站点
+  const upWhy = upgradeOffWhy();
+  const upOff = upWhy ? ` aria-disabled="true" data-tip="${esc(upWhy)}"` : downOff;
   items.push('<div class="pop-sep"></div>');
   items.push(`<button type="button" class="pop-item" role="menuitem" data-pop-act="config" data-svc="${n}">${icon('gear')}设置…</button>`);
-  items.push(`<button type="button" class="pop-item" role="menuitem"${downOff} data-pop-act="upgrade" data-svc="${n}">${icon('upgrade')}版本与升级…</button>`);
+  items.push(`<button type="button" class="pop-item" role="menuitem"${upOff} data-pop-act="upgrade" data-svc="${n}">${icon('upgrade')}版本与升级…</button>`);
   Pop.open(anchor, items.join(''), { align: 'end', role: 'menu' });
 }
 
@@ -5560,6 +5599,8 @@ function renderLogs(incremental) {
       if (logLines.length) msg = `没有符合条件的行（这里一共 ${total} 行）`;
       else if (logErr) { msg = `读不到${name}日志：${logErr}`; bad = true; }
       else if (!logLoaded) msg = `正在读取${name}日志…`;
+      // 代理自己的日志只有一份，记在默认站点上（规范 042）：别的站点这个来源永远是空的，说明去哪看
+      else if (logSource === 'agent' && curSite) msg = `${name}日志只有一份，记在默认站点上。切到默认站点看。`;
       else if (logCleared) msg = '已清空。有新日志会接着出现。';
       else msg = logSource === 'job' ? '还没有任务输出。' : `${name}还没有日志。`;
       view.innerHTML = `<div class="log-empty${bad ? ' bad' : ''}">${esc(msg)}</div>`;
@@ -7738,7 +7779,7 @@ function renderSiteGate(g, base, why) {
   } else if (g.reason === 'configured') {
     title = '这台服务器已经有站点了';
     text = host + ' 上已经有站点' + (g.stackName ? '「' + g.stackName + '」' : '') + '。'
-      + '它上面的面板服务还不能在同一台机器上管几个站点（版本较旧）；从这里提交会改写现有站点，所以不再写入。'
+      + '它上面的代理还不能在同一台机器上管几个站点（版本较旧）；从这里提交会改写现有站点，所以不再写入。'
       + '把那台服务器升级到新版本以后，就能从这里再建站点。'
       + (base === activeBase ? '要改现有站点，请到「设置」页。' : '要管理这台服务器，请用「连接 / 导入站点…」把它加进来。')
       + '要给另一台还没配置过的服务器做首次配置，把上面的「目标服务器」换成它，再点「连接并读取」。';
@@ -8999,7 +9040,23 @@ function syncUpgradeTabs() {
   });
 }
 
+// 弹窗里「这次换的是谁的程序」那一行（规范 042）：这台服务器上有两个以上站点时才写，只有一个站点时是空串、不显示
+function upgradeSiteNoteText() {
+  if (shownSites().length < 2) return '';
+  const d = siteRows.find(r => r.is_default);
+  const name = d ? String(d.name || '') : '';
+  return `升级换的是默认站点${name ? '「' + name + '」' : ''}的程序。这台服务器上别的站点各有一份自己的程序，不跟着变。`;
+}
+function renderUpgradeSiteNote() {
+  const note = upgradeSiteNoteText();
+  setText('up-site-note', note);
+  setHidden('up-site-note', !note);
+}
+
 function openUpgradeModal(svc) {
+  // 只对默认站点：入口已经置灰，这里再挡一道，免得看着一个站点却去换另一个站点的程序
+  const why = upgradeOffWhy();
+  if (why) { toast(why, 'info'); return; }
   upgradeModalSvc = svc || 'backend';
   byId('up-key-input').value = upgradeKeys[activeBase || ''] || '';
   if (typeof renderServerSelect === 'function') renderServerSelect();
@@ -9051,6 +9108,7 @@ function renderReleaseHistoryHtml(items) {
 
 function renderUpgradeModal() {
   const svc = upgradeModalSvc;
+  renderUpgradeSiteNote();
   syncUpgradeTabs();
   if (typeof renderCompareServerSelects === 'function') renderCompareServerSelects();
   const curHost = activeBase ? hostOf(activeBase) : location.host;
@@ -9274,6 +9332,9 @@ function renderUpgradeModal() {
 // =========================================================================
 // 升级密钥本地核对、版本探测与对比/暂存/清理
 // =========================================================================
+// 版本对比和升级这一组（/v1/upgrade/*、/v1/services/*，以及升级、回滚这几种任务）只对默认站点开放（规范 042）：
+// 这里和 g3 里的请求一律写明 site: ''，不跟着当前站点改写路径——签名签的也是不带站点的那条路径。
+// 看着别的站点时这些入口是置灰的（upgradeOffWhy），弹窗打不开；弹窗开着时换服务器，落在那台的默认站点上（switchTargetServer）。
 const SVC_DEFAULT_FILE = {
   database: 'surreal.exe',
   backend: 'aios-database.exe',
@@ -9342,7 +9403,7 @@ async function loadUpgradeInventory() {
   const base = activeBase, ep = switchEpoch;
   const key = base || '';
   try {
-    const res = await api('/v1/upgrade/inventory?files=0', { silentAuth: true }, base);
+    const res = await api('/v1/upgrade/inventory?files=0', { silentAuth: true, site: '' }, base);
     if (base !== activeBase || ep !== switchEpoch) return;
     upgradeInventory[key] = res;
   } catch (e) {
@@ -9359,7 +9420,7 @@ async function loadUpgradeHistory() {
   const base = activeBase, ep = switchEpoch;
   const key = base || '';
   try {
-    const res = await api('/v1/upgrade/history?limit=10', { silentAuth: true }, base);
+    const res = await api('/v1/upgrade/history?limit=10', { silentAuth: true, site: '' }, base);
     if (base !== activeBase || ep !== switchEpoch) return;
     upgradeHistory[key] = (res && Array.isArray(res.items)) ? res.items : [];
   } catch (_) {
@@ -9511,12 +9572,16 @@ function renderCompareServerSelects() {
   const tipText = eff
     ? (eff.role === 'target' ? `正在对比待升级服务器 ${eff.host} 的四个服务版本` : `正在与参考服务器 ${eff.host} 对比四个服务版本`)
     : '选择或添加一台服务器，实时对比双方四个服务的版本号与哈希';
+  // 看着默认站点以外的站点：「服务」卡片上那个下拉框停用（对比的是装在默认站点的版本），提示换成原因；弹窗里那个不动
+  const why = upgradeOffWhy();
   for (const id of ['cmp-server-select', 'up-peer-select']) {
     const sel = byId(id);
     if (!sel) continue;
     if (sel._h !== html) { sel.innerHTML = html; sel._h = html; }
     sel.value = curVal;
-    setTip(sel.parentElement, tipText);
+    const off = id === 'cmp-server-select' && !!why;
+    if (!!sel.disabled !== off) sel.disabled = off;
+    setTip(sel.parentElement, off ? why : tipText);
   }
 }
 
@@ -9587,7 +9652,8 @@ function updatePeerCompareSummary() {
 async function loadPeerServerVersions(silent = true) {
   renderCompareServerSelects();
   const saved = loadSavedServers();
-  const target = resolveEffectivePeerServer(activeBase, cmpServerPref, saved, location.origin);
+  // 看着默认站点以外的站点时不对比（没有这个站点的版本可比），和选了「不对比」一样，不发请求
+  const target = upgradeOffWhy() ? null : resolveEffectivePeerServer(activeBase, cmpServerPref, saved, location.origin);
   if (!target) {
     peerCompare = { base: null, host: '', role: '', loading: false, err: '', services: {}, runServices: {} };
     updatePeerCompareSummary();
@@ -9599,9 +9665,10 @@ async function loadPeerServerVersions(silent = true) {
   peerCompare = { base: target.base, host: target.host, role: target.role, loading: true, err: '', services: {}, runServices: {} };
   updatePeerCompareSummary();
   try {
+    // 比的是对方的默认站点：版本和状态都不带站点
     const [verRes, stRes] = await Promise.all([
-      api('/v1/services/versions', { silentAuth: true }, target.base),
-      api('/v1/status?summary=1', { silentAuth: true }, target.base).catch(() => null)
+      api('/v1/services/versions', { silentAuth: true, site: '' }, target.base),
+      api('/v1/status?summary=1', { silentAuth: true, site: '' }, target.base).catch(() => null)
     ]);
     const nowEff = resolveEffectivePeerServer(activeBase, cmpServerPref, loadSavedServers(), location.origin);
     if (ep !== switchEpoch || !nowEff || nowEff.base !== target.base) return;
@@ -9648,9 +9715,11 @@ function switchToPeerServerUpgrade() {
 }
 
 async function loadServiceVersions(silent = true) {
+  // 默认站点以外的站点读不到这一项（代理回 501）：不发请求，版本那一格只显示状态里报的运行版本
+  if (upgradeOffWhy()) return;
   const base = activeBase, ep = switchEpoch;
   try {
-    const res = await api('/v1/services/versions', {}, base);
+    const res = await api('/v1/services/versions', { site: '' }, base);
     if (base !== activeBase || ep !== switchEpoch) return;
     if (res && Array.isArray(res.services)) {
       const next = {};
@@ -9887,6 +9956,7 @@ function setUploadProgress(pct, text) {
 // 推包签名的「用途」：svc_push:<METHOD> <路径>[?k=v&k=v]。
 // 查询参数先解码、按键排序，再按 RFC 3986 重新编码（只留 A-Z a-z 0-9 - _ . ~，其余写成大写 %XX）。
 // 代理那头用同一条规则从它收到的请求重拼，所以签名换不了路由，也换不了 service / rel_path / offset 这些参数。
+// 这一组只对默认站点开放（规范 042）：发出去的路径不带站点，签的也是这条不带站点的路径（下面经过 api() 的都写明 site: ''）。
 function svcPushUse(method, urlPath) {
   const s = String(urlPath || '');
   const qi = s.indexOf('?');
@@ -9955,7 +10025,7 @@ async function buildUpgradeUseHeaders(bodyBytes, base, ep, signUse) {
       throw new Error(`升级密钥指纹不匹配（输入 ${localKeyIdSafe(keyId)} ≠ 服务端 ${inv.key_id}）`);
     }
   }
-  const nonceRes = await api('/v1/upgrade/nonce', { method: 'POST', body: '{}' }, base);
+  const nonceRes = await api('/v1/upgrade/nonce', { method: 'POST', body: '{}', site: '' }, base);
   if (base !== activeBase || ep !== switchEpoch) {
     throw new Error('已切换服务器，操作已中止');
   }
@@ -9984,29 +10054,30 @@ async function postSvcSigned(path, payloadObj, base, ep) {
   const bodyStr = JSON.stringify(payloadObj || {});
   const bodyBytes = new TextEncoder().encode(bodyStr);
   const sigHeaders = await buildSvcPushHeaders(bodyBytes, base, ep, 'POST', path);
-  return await api(path, { method: 'POST', body: bodyStr, headers: sigHeaders }, base);
+  return await api(path, { method: 'POST', body: bodyStr, headers: sigHeaders, site: '' }, base);
 }
 
 // 单服务升级、回滚的接口做完整个过程才返回（升级后端 40 秒上下）。等的时候跟着代理为它开的任务（note 是
 // svc_upgrade / svc_rollback）读输出，步骤一出来就贴进弹窗；列不出任务时照旧贴返回里的 logs，跟到一半的只补后面没贴的。
+// 这个任务开在默认站点的任务表里，所以列任务、读输出也固定问默认站点。
 async function postSvcFollowingJob(path, payloadObj, note, base, ep) {
   let sinceId = null;
   try {
-    const r = await api('/v1/jobs?limit=1', { silentAuth: true }, base);
+    const r = await api('/v1/jobs?limit=1', { silentAuth: true, site: '' }, base);
     if (r && Array.isArray(r.jobs)) sinceId = r.jobs.length ? Number(r.jobs[0].id) || 0 : 0;
   } catch (_) {}
   const follow = { id: null, after: 0, shown: 0 };
   const pull = async () => {
     if (sinceId == null) return;
     if (follow.id == null) {
-      const r = await api('/v1/jobs?limit=5', { silentAuth: true }, base);
+      const r = await api('/v1/jobs?limit=5', { silentAuth: true, site: '' }, base);
       const job = (r.jobs || []).find(j => j.note === note && Number(j.id) > sinceId);
       if (!job) return;
       follow.id = job.id;
     }
     for (let guard = 0; guard < 20; guard++) {
       if (base !== activeBase || ep !== switchEpoch) return;
-      const page = await api(`/v1/jobs/${encodeURIComponent(follow.id)}/output?after=${follow.after}&max=200`, { silentAuth: true }, base);
+      const page = await api(`/v1/jobs/${encodeURIComponent(follow.id)}/output?after=${follow.after}&max=200`, { silentAuth: true, site: '' }, base);
       if (base !== activeBase || ep !== switchEpoch) return;
       for (const ln of page.lines || []) {
         const text = ln && ln.text != null ? String(ln.text) : String(ln);
@@ -10035,6 +10106,7 @@ async function postSvcFollowingJob(path, payloadObj, note, base, ep) {
   return res;
 }
 
+// 不经过 api()：路径原样发出去，不带站点，落在默认站点
 async function uploadChunkRaw(urlPath, u8, base, ep) {
   const sigHeaders = await buildSvcPushHeaders(u8, base, ep, 'PUT', urlPath);
   if (base !== activeBase || ep !== switchEpoch) {
@@ -10161,7 +10233,7 @@ async function waitUpgradeJobResilient(jobId, base, ep) {
   while (Date.now() < end) {
     if (base !== activeBase || ep !== switchEpoch) throw new Error('已切换服务器，等待已中止');
     try {
-      const res = await api('/v1/jobs/' + encodeURIComponent(jobId), { silentAuth: true }, base);
+      const res = await api('/v1/jobs/' + encodeURIComponent(jobId), { silentAuth: true, site: '' }, base);
       transientErrors = 0;
       const j = res.job || res;
       if (j && j.state && j.state !== 'running' && j.state !== 'queued') {
@@ -10180,6 +10252,7 @@ async function waitUpgradeJobResilient(jobId, base, ep) {
   throw new Error('等待整包升级任务超时');
 }
 
+// 不经过 api()：路径原样发出去，不带站点，落在默认站点
 async function uploadReleaseBlob(session, sha, totalBytes, sourceBytesOrFile, base, ep, onSentDelta) {
   const CHUNK = 4 * 1024 * 1024;
   let off = 0;
@@ -10235,7 +10308,7 @@ async function executeReleaseUpgrade() {
   setUpgradeBusy(true, '正在开启整包升级会话…');
   try {
     appendUpLog(`1/4 开启升级会话 (${sel.release.version})…`);
-    const created = await api('/v1/upgrade/sessions', { method: 'POST', body: '{}' }, base);
+    const created = await api('/v1/upgrade/sessions', { method: 'POST', body: '{}', site: '' }, base);
     if (base !== activeBase || ep !== switchEpoch) return;
     const session = created.session;
     const manifestObj = {
@@ -10252,7 +10325,8 @@ async function executeReleaseUpgrade() {
     const sessView = await api(`/v1/upgrade/sessions/${encodeURIComponent(session)}/manifest`, {
       method: 'PUT',
       body: manifestStr,
-      headers: mSig
+      headers: mSig,
+      site: ''
     }, base);
     if (base !== activeBase || ep !== switchEpoch) return;
 
@@ -10292,7 +10366,7 @@ async function executeReleaseUpgrade() {
     const jobSig = await buildUpgradeUseHeaders(new TextEncoder().encode(jobStr), base, ep, 'job');
     setUploadProgress(100, '4/4 正在服务端执行事务替换与服务校验…');
     appendUpLog('4/4 已提交服务端升级任务，等待完成…');
-    const acc = await api('/v1/jobs', { method: 'POST', body: jobStr, headers: jobSig }, base);
+    const acc = await api('/v1/jobs', { method: 'POST', body: jobStr, headers: jobSig, site: '' }, base);
     const jid = acc.job_id != null ? acc.job_id : (acc.job && acc.job.id);
     const done = await waitUpgradeJobResilient(jid, base, ep);
     appendUpLog('✓ ' + (done.message || '整包升级完成'));
@@ -10332,7 +10406,7 @@ async function executeReleaseRollback() {
     const jobReq = { kind: 'rollback', args: { upgrade: {} }, confirm: true, note: 'web-release-rollback' };
     const jobStr = JSON.stringify(jobReq);
     const jobSig = await buildUpgradeUseHeaders(new TextEncoder().encode(jobStr), base, ep, 'job');
-    const acc = await api('/v1/jobs', { method: 'POST', body: jobStr, headers: jobSig }, base);
+    const acc = await api('/v1/jobs', { method: 'POST', body: jobStr, headers: jobSig, site: '' }, base);
     const jid = acc.job_id != null ? acc.job_id : (acc.job && acc.job.id);
     const done = await waitUpgradeJobResilient(jid, base, ep);
     setUploadProgress(100, '整包回滚完成');

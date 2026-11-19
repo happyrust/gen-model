@@ -160,9 +160,9 @@
         <div class="card-tools">
           <div class="select-wrap cmp-srv-wrap"><select id="cmp-server-select" onchange="onCompareServerChange(this.value)" aria-label="对比其他服务器版本"></select></div>
           <input type="file" id="pkg-compare-dir" class="hidden" webkitdirectory multiple onchange="handleComparePackageDir(this.files)">
-          <button class="btn-sm ghost" onclick="document.getElementById('pkg-compare-dir').click()" data-tip="选一个本地发布包目录，和服务器上装的版本逐个对比"><svg class="ico sm" aria-hidden="true"><use href="#i-folder"/></svg>对比本地包…</button>
-          <button class="btn-sm ghost" onclick="openUpgradeModal('backend')"><svg class="ico sm" aria-hidden="true"><use href="#i-upload"/></svg>版本推送…</button>
-          <button class="btn-sm ghost icon-only" onclick="refreshVersionsAndPeer()" aria-label="刷新版本信息" data-tip="刷新当前与对比服务器的版本信息"><svg class="ico sm" aria-hidden="true"><use href="#i-restart"/></svg></button>
+          <button class="btn-sm ghost" id="btn-pkg-compare" onclick="document.getElementById('pkg-compare-dir').click()" data-tip="选一个本地发布包目录，和服务器上装的版本逐个对比"><svg class="ico sm" aria-hidden="true"><use href="#i-folder"/></svg>对比本地包…</button>
+          <button class="btn-sm ghost" id="btn-open-upgrade" onclick="openUpgradeModal('backend')"><svg class="ico sm" aria-hidden="true"><use href="#i-upload"/></svg>版本推送…</button>
+          <button class="btn-sm ghost icon-only" id="btn-refresh-versions" onclick="refreshVersionsAndPeer()" aria-label="刷新版本信息" data-tip="刷新当前与对比服务器的版本信息"><svg class="ico sm" aria-hidden="true"><use href="#i-restart"/></svg></button>
         </div>
       </div>
       <div class="table-scroll">
@@ -662,6 +662,7 @@
           <div class="select-wrap cmp-srv-wrap"><select id="up-peer-select" onchange="onCompareServerChange(this.value)" aria-label="对比其他服务器版本"></select></div>
         </div>
       </div>
+      <div id="up-site-note" class="field-msg hidden" role="note"></div>
 
       <div id="up-diff-banner" class="cmp-diff-banner" role="status">正在读取服务器上的版本…</div>
 

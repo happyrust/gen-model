@@ -75,7 +75,23 @@ function syncUpgradeTabs() {
   });
 }
 
+// 弹窗里「这次换的是谁的程序」那一行（规范 042）：这台服务器上有两个以上站点时才写，只有一个站点时是空串、不显示
+function upgradeSiteNoteText() {
+  if (shownSites().length < 2) return '';
+  const d = siteRows.find(r => r.is_default);
+  const name = d ? String(d.name || '') : '';
+  return `升级换的是默认站点${name ? '「' + name + '」' : ''}的程序。这台服务器上别的站点各有一份自己的程序，不跟着变。`;
+}
+function renderUpgradeSiteNote() {
+  const note = upgradeSiteNoteText();
+  setText('up-site-note', note);
+  setHidden('up-site-note', !note);
+}
+
 function openUpgradeModal(svc) {
+  // 只对默认站点：入口已经置灰，这里再挡一道，免得看着一个站点却去换另一个站点的程序
+  const why = upgradeOffWhy();
+  if (why) { toast(why, 'info'); return; }
   upgradeModalSvc = svc || 'backend';
   byId('up-key-input').value = upgradeKeys[activeBase || ''] || '';
   if (typeof renderServerSelect === 'function') renderServerSelect();
@@ -127,6 +143,7 @@ function renderReleaseHistoryHtml(items) {
 
 function renderUpgradeModal() {
   const svc = upgradeModalSvc;
+  renderUpgradeSiteNote();
   syncUpgradeTabs();
   if (typeof renderCompareServerSelects === 'function') renderCompareServerSelects();
   const curHost = activeBase ? hostOf(activeBase) : location.host;

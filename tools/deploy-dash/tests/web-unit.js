@@ -217,6 +217,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     singleStopDisabledTip: () => '',
     hasProc: s => s.pid > 0,
     rsServerDownReason: () => '',
+    upgradeOffWhy: () => '',
     Pop: { open: (_a, html) => { popHtml = html; } }
   });
   vm.runInContext(grab(read('c2-status.js'), 'openSvcMenu'), ctx);
@@ -224,6 +225,13 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   ctx.openSvcMenu('backend', {});
   eq('openSvcMenu 有「设置…」并指向本服务', /data-pop-act="config" data-svc="backend">[^<]*<i:gear>设置…/.test(popHtml), true);
   eq('openSvcMenu「设置…」在「版本与升级…」前面', popHtml.indexOf('设置…') < popHtml.indexOf('版本与升级…'), true);
+  eq('openSvcMenu 看着默认站点：「版本与升级…」能点', /role="menuitem" data-pop-act="upgrade"/.test(popHtml), true);
+  // 看着默认站点以外的站点（Spec 042）：升级只对默认站点，这一项置灰并说明原因，别的项不受影响
+  ctx.upgradeOffWhy = () => '升级目前只对默认站点开放';
+  ctx.openSvcMenu('backend', {});
+  eq('openSvcMenu 看着别的站点：「版本与升级…」置灰并说明原因，「设置…」照常',
+    [/role="menuitem" aria-disabled="true" data-tip="升级目前只对默认站点开放" data-pop-act="upgrade"/.test(popHtml), /role="menuitem" data-pop-act="config"/.test(popHtml)].join('|'), 'true|true');
+  ctx.upgradeOffWhy = () => '';
 
   // 跳转：切到设置页、滚到对应组、高亮、聚焦、导航跟着亮
   const fakeEl = (id) => {
@@ -738,6 +746,15 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     );
     eq('缺令牌/离线态时未安装行的升级图标置 aria-disabled 且提示需要访问令牌', /ver-up-btn" data-up="backend" aria-disabled="true"[^>]*data-tip="需要访问令牌"/.test(downCell), true);
     eq('i-init.js 对 aria-disabled="true" 的 [data-up] 点击做拦截', /if \(up\.getAttribute\('aria-disabled'\) === 'true'\) return;/.test(initSrc), true);
+
+    // 默认站点以外的站点（Spec 042）：服务行不给版本信息和对比，这一格只有状态里报的运行版本，没有点了去升级的东西
+    const plainCell = ctx.renderServiceVersionCell(
+      { name: 'backend', title: '后端', pid: 70336, state: 'ok', version: '0.1.46' },
+      null, null, null, { down: false, cs: 'ok' }, null
+    );
+    eq('不给版本信息和对比（看着别的站点）：只写运行版本，没有升级、回滚、对比的标签', /<span class="ver-main"[^>]*>0\.1\.46<\/span>/.test(plainCell) && !/data-up=|ver-badge|ver-up-btn/.test(plainCell), true);
+    eq('c2-status.js 的服务行在别的站点上这样画版本格',
+      /const c6 = upgradeOffWhy\(\)\s*\? renderServiceVersionCell\(s, null, null, null, ctx, null\)\s*: renderServiceVersionCell\(s, svcVersions\[s\.name\]/.test(c2Src), true);
 
     // ── Spec 039 Iteration 2：对比待升级服务器版本号与双端详情直显 ──
     ctx.hostOf = u => String(u || '').replace(/^https?:\/\//i, '').replace(/\/+$/, '');
@@ -2206,8 +2223,8 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     eq('站点向导 已有站点 打开：只读状态和能力表，不读它的配置', reqs.join(' '), 'GET 本机 /v1/status GET 本机 /v1/info');
     eq('站点向导 已有站点 打开：出说明，表单不显示，不能提交', view(), '表单不显示|这台服务器已经有站点了|不能提交');
     eq('站点向导 已有站点 打开：说明写明哪台服务器、现有站点叫什么', note().startsWith('10.0.0.5:8600 上已经有站点「YCYK」。'), true);
-    eq('站点向导 已有站点 打开：说的是那台的面板服务版本旧、升级后能再建，不说只能有一个',
-      [note().includes('还不能在同一台机器上管几个站点（版本较旧）'), note().includes('升级到新版本以后，就能从这里再建站点'), note().includes('只能有一个'), note().includes('还没上线')].join('|'),
+    eq('站点向导 已有站点 打开：说的是那台的代理版本旧、升级后能再建，不说只能有一个',
+      [note().includes('它上面的代理还不能在同一台机器上管几个站点（版本较旧）'), note().includes('升级到新版本以后，就能从这里再建站点'), note().includes('只能有一个'), note().includes('还没上线')].join('|'),
       'true|true|false|false');
     eq('站点向导 已有站点 打开：标题和按钮还是原来的字', el('site-modal-title').textContent + '|' + el('btn-create-site').textContent, '创建站点|创建站点并启动');
     eq('站点向导 已有站点 打开：是当前服务器，给「去设置」', el('site-gate-config').classList.contains('hidden'), false);
@@ -2724,7 +2741,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     'cfg-target-label': { textContent: '' }
   };
   const calls = [], toasts = [], switches = [];
-  let painted = 0;
+  let painted = 0, entryPaints = 0;
   let answer = async () => ({ schema: 1, sites: [] });
   const sv = vm.createContext({
     console,
@@ -2745,6 +2762,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     hostOf: b => String(b || '').replace(/^https?:\/\//, ''),
     toast: (msg, kind) => { toasts.push(kind + '|' + msg); },
     renderFleetSidebar: () => { painted++; },
+    renderUpgradeEntries: () => { entryPaints++; },
     switchTargetServer: (base, tok, site) => { switches.push([base, tok === undefined ? '-' : tok, site].join('|')); },
     api: async (p, o, base) => { calls.push({ p, o, base }); return answer(p); }
   });
@@ -2833,6 +2851,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   eq('侧栏站点行 文件夹不在了的：置灰、点不了，提示里说怎么办',
     [cut[2].includes('class="site-kid gone" data-site="旧站" aria-disabled="true"'), cut[2].includes('>目录丢失</span>'), cut[2].includes('放回原处')].join('|'), 'true|true|true');
   eq('侧栏站点行 提示里有四个端口', cut[1].includes('数据库 8019 · 后端 3110 · rs-server 3210 · 前端 3111'), true);
+  eq('侧栏站点行 提示里有这个站点自己的程序版本；不知道版本的不写这一行', [cut[1].includes('程序版本 1.4.0'), cut[2].includes('程序版本')].join('|'), 'true|false');
   sv.siteRows = [A, Object.assign({}, B, { name: "<b>&'x" })];
   kh = sv.siteKidsHtml();
   eq('侧栏站点行 名字里的尖括号、引号都转义', [kh.includes('<b>'), kh.includes('data-site="&lt;b&gt;&amp;&#39;x"'), kh.includes('>&lt;b&gt;&amp;&#39;x<')].join('|'), 'false|true|true');
@@ -2904,6 +2923,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
       toasts.length = 0;
       switches.length = 0;
       painted = 0;
+      entryPaints = 0;
       delete store[KEY];
     };
     reset('', null);
@@ -2925,6 +2945,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     eq('读站点清单 有 sites.v1：问 /v1/sites，不弹令牌框', [calls.length, calls[0].p, calls[0].o.silentAuth, calls[0].base].join('|'), '1|/v1/sites|true|');
     eq('读站点清单 读到了：记下来并重画', [sv.siteRows.map(r => r.name).join(','), painted, els['cfg-target-label'].textContent].join('|'),
       'PLANT-A,PLANT-B|1|当前面板 (10.0.0.5:8600) · 站点 PLANT-A');
+    eq('读站点清单 读到了：版本、升级那几个入口也跟着重画', entryPaints, 1);
 
     let release = null;
     answer = () => new Promise(r => { release = () => r({ schema: 1, sites: [A] }); });
@@ -2976,6 +2997,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   // 换服务器、换站点走的是同一个函数。别的都是空壳，只看和站点有关的几样
   const log = [];
   const bag = {};
+  let modalOpen = false;
   const sw = vm.createContext({
     console,
     URL,
@@ -3012,7 +3034,8 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     newConn: () => ({}),
     histSave: () => { log.push('histSave@' + sw.curSite); },
     histLoad: () => { log.push('histLoad@' + sw.curSite); },
-    loadAgentInfo: () => { log.push('loadAgentInfo@' + sw.curSite); }
+    loadAgentInfo: () => { log.push('loadAgentInfo@' + sw.curSite); },
+    upgradeModalOpen: () => modalOpen
   });
   for (const name of ['saveServerEntry', 'resetLogs', 'setText', 'dropPlantUiOpens', 'resetRooms', 'renderServerSelect', 'renderAll', 'renderLogs', 'restartStatusPoll', 'refreshNow',
     'loadConfig', 'loadServiceVersions', 'loadPeerServerVersions', 'loadDbnums', 'loadRooms', 'loadJobs']) {
@@ -3036,6 +3059,19 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   eq('换站点 指明回默认站点（地址写成本页自己的也一样）：不再记着', [sw.curSite, sw.rememberedSite(''), sw.activeBase].join('|'), '||');
   sw.switchTargetServer(OTHER, 'tok', '不/行');
   eq('换站点 给的站点不像站点名：当默认站点', sw.curSite + '|' + sw.rememberedSite(OTHER), '|');
+
+  // 升级弹窗开着的时候换服务器：升级只对默认站点，不看那台上次看的站点
+  sw.switchTargetServer('');
+  sw.rememberSite(OTHER, 'PLANT-B');
+  modalOpen = true;
+  sw.switchTargetServer(OTHER);
+  eq('换服务器 升级弹窗开着：看那台的默认站点，不看它上次看的那个', [sw.curSite, sw.rememberedSite(OTHER), sw.activeBase].join('|'), '||' + OTHER);
+  sw.switchTargetServer(OTHER, undefined, 'PLANT-B');
+  eq('换站点 升级弹窗开着但指明了站点：照指明的来', sw.curSite, 'PLANT-B');
+  modalOpen = false;
+  sw.switchTargetServer('');
+  sw.switchTargetServer(OTHER);
+  eq('换服务器 升级弹窗关着：照旧看那台上次看的站点', sw.curSite, 'PLANT-B');
 }
 
 // ── 设置页（Spec 042）：工程名锁着时只读；保存前对照别的站点的端口；被别的站点挡住时说清这次做到了哪一步 ──
@@ -3234,6 +3270,211 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     // 核对的时候换了站点：这次保存作废，什么都不写，也不往别的站点的页面上写提示
     const left = await run('saveAndRedeploy', [A, B], null, Object.assign({}, running, { 'GET /v1/sites': () => { cf.switchEpoch++; return { schema: 1, sites: [A, B] }; } }));
     eq('保存并重新部署 核对的时候换了站点：不往下做，也不写提示', [left, msg(), cf.cfgSaving].join(' / '), SITES + ' / | / false');
+  });
+}
+
+// ── 升级只对默认站点（Spec 042）：版本对比和升级的请求不带站点；看着别的站点时入口置灰、不去读读不到的版本；弹窗里写明换的是谁的程序 ──
+{
+  const srv = read('c0-servers.js'), core = read('c1-core.js'), cmp = read('g2-upgrade-cmp.js'), exe = read('g3-upgrade-exec.js');
+  const open = read('g-upgrade-open.js'), acts = read('c3-actions.js'), body = read('b-body.html');
+  const lineOf = (src, name) => src.split('\n').find(l => l.startsWith('function ' + name + '('));
+  const frags = fs.readdirSync(build).filter(f => /^[a-z]\d?-[\w-]+\.js$/.test(f));
+
+  // 换站点时服务器不变：只拿服务器判断「这份答复还作不作数」，会把上一个站点的答复当成这个站点的。下面两处不是这种判断
+  const NOT_STALE = ['if (nextBase !== activeBase) siteRows = null;', 'if (b !== activeBase) html +='];
+  const loose = [];
+  for (const f of frags) {
+    read(f).split('\n').forEach((line, i) => {
+      if (!/!==\s*activeBase\b/.test(line) || line.includes('switchEpoch')) return;
+      if (!NOT_STALE.some(s => line.includes(s))) loose.push(f + ':' + (i + 1));
+    });
+  }
+  eq('过期判断 比服务器的地方都同时比切换序号（换站点也要作废）', frags.length > 10 ? loose.join(' ') : '片段没读全', '');
+
+  // 源码里所有 api(...) 调用的原文，按括号配对截出来
+  const apiCalls = src => {
+    const out = [];
+    for (let at = 0; ;) {
+      const i = src.indexOf('api(', at);
+      if (i < 0) break;
+      at = i + 4;
+      if (i > 0 && /[\w$.]/.test(src[i - 1])) continue;
+      let depth = 0, j = i + 3;
+      for (; j < src.length; j++) {
+        if (src[j] === '(') depth++;
+        else if (src[j] === ')' && --depth === 0) break;
+      }
+      out.push(src.slice(i, j + 1));
+    }
+    return out;
+  };
+  const pinned = c => /\bsite: ''/.test(c);
+  const upCalls = [];
+  for (const f of frags) for (const c of apiCalls(read(f))) if (/^api\(\s*['"`]\/v1\/(?:upgrade|services)\//.test(c)) upCalls.push(c);
+  eq('升级这一组 写着路径的请求一共 7 处，都指明默认站点', upCalls.length + '|' + upCalls.filter(c => !pinned(c)).length, '7|0');
+  const jobCalls = apiCalls(exe).filter(c => /^api\(\s*['"`]\/v1\/jobs/.test(c));
+  eq('升级这一组 提交和跟踪升级任务的请求一共 6 处，都指明默认站点', jobCalls.length + '|' + jobCalls.filter(c => !pinned(c)).length, '6|0');
+  eq('升级这一组 带签名的请求（postSvcSigned）指明默认站点', apiCalls(grab(exe, 'postSvcSigned')).map(pinned).join(), 'true');
+  eq('升级这一组 不经过 api() 的两个上传函数不改写路径', [grab(exe, 'uploadChunkRaw'), grab(exe, 'uploadReleaseBlob')].some(s => s.includes('sitePath(')), false);
+
+  const OTHER = 'http://10.0.0.9:8600';
+  const WHY = '升级目前只对默认站点开放。这个站点用的是新建时拷过来的那份程序，暂时不能在这里升级。';
+  const ENTRY_IDS = ['btn-pkg-compare', 'btn-open-upgrade', 'btn-refresh-versions'];
+  const mkEl = extra => {
+    const attrs = {}, cls = new Set();
+    return Object.assign({
+      textContent: '', innerHTML: '', value: '', disabled: false,
+      getAttribute: k => (k in attrs ? attrs[k] : null),
+      setAttribute: (k, v) => { attrs[k] = String(v); },
+      hasAttribute: k => k in attrs,
+      removeAttribute: k => { delete attrs[k]; },
+      classList: { add: c => cls.add(c), remove: c => cls.delete(c), contains: c => cls.has(c), toggle: (c, on) => (on ? cls.add(c) : cls.delete(c)) }
+    }, extra || {});
+  };
+  const els = {};
+  for (const id of [...ENTRY_IDS, 'up-site-note', 'svc-upgrade-modal', 'up-key-input']) els[id] = mkEl();
+  for (const id of ['cmp-server-select', 'up-peer-select']) els[id] = mkEl({ parentElement: mkEl() });
+  els['svc-upgrade-modal'].classList.add('hidden');
+  els['up-site-note'].classList.add('hidden');
+  const calls = [], toasts = [], did = [];
+  let answer = async () => ({});
+  const ux = vm.createContext({
+    console,
+    location: { origin: 'http://10.0.0.5:8600', host: '10.0.0.5:8600' },
+    activeBase: '',
+    curSite: '',
+    siteRows: null,
+    switchEpoch: 0,
+    cmpServerPref: OTHER,
+    peerCompare: { base: null },
+    svcVersions: {},
+    lastStatus: null,
+    upgradeModalSvc: 'backend',
+    upgradeKeys: {},
+    byId: id => els[id] || null,
+    toast: (msg, kind) => { toasts.push(kind + '|' + msg); },
+    loadSavedServers: () => [{ base: OTHER }],
+    api: async (p, o, base) => { calls.push(p + ' site=' + JSON.stringify(o ? o.site : undefined) + ' @' + (base || '本机')); return answer(p); },
+    updatePkgCompareSummary: () => {},
+    updatePeerCompareSummary: () => {},
+    renderStatus: () => {},
+    renderUpgradeModal: () => { did.push('renderUpgradeModal'); },
+    syncUpgradeTabs: () => {},
+    showModal: id => { did.push('showModal ' + id); els[id].classList.remove('hidden'); },
+    renderServerSelect: () => { did.push('renderServerSelect'); },
+    loadUpgradeInventory: () => { did.push('loadUpgradeInventory'); },
+    loadUpgradeHistory: () => { did.push('loadUpgradeHistory'); }
+  });
+  vm.runInContext(srv.match(/^const UPGRADE_ENTRY_TIPS = \{[\s\S]*?\n\};\n/m)[0], ux);
+  for (const name of ['shownSites', 'upgradeOffWhy', 'upgradeModalOpen', 'renderUpgradeEntries']) vm.runInContext(grab(srv, name), ux);
+  for (const name of ['esc', 'setTip', 'setOff']) vm.runInContext(grab(core, name), ux);
+  for (const name of ['hostOf', 'setText', 'setHidden']) vm.runInContext(lineOf(core, name), ux);
+  for (const name of ['resolveEffectivePeerServer', 'renderCompareServerSelects', 'loadPeerServerVersions', 'loadServiceVersions']) vm.runInContext(grab(cmp, name), ux);
+  for (const name of ['upgradeSiteNoteText', 'renderUpgradeSiteNote', 'openUpgradeModal']) vm.runInContext(grab(open, name), ux);
+
+  const A = { name: 'PLANT-A', is_default: true, state: 'configured', dir: '', ports: null, version: '1.4.0', services: null };
+  const B = { name: 'PLANT-B', is_default: false, state: 'configured', dir: 'PLANT-B', ports: null, version: '1.3.0', services: null };
+  const BLANK = { name: '', is_default: true, state: 'unconfigured', dir: '', ports: null, version: '', services: null };
+
+  eq('升级只对默认站点 看着默认站点（只有一个站点、老代理也是）：没有原因，什么都不拦', ux.upgradeOffWhy(), '');
+  ux.curSite = 'PLANT-B';
+  eq('升级只对默认站点 看着别的站点：给一句原因', ux.upgradeOffWhy(), WHY);
+
+  // 「服务」卡片上和版本、升级有关的三个按钮
+  const btns = () => ENTRY_IDS.map(id => [els[id].getAttribute('aria-disabled'), els[id].getAttribute('data-tip')].join('~')).join(' / ');
+  ux.siteRows = [A, B];
+  ux.renderUpgradeEntries();
+  eq('升级入口 看着别的站点：三个按钮都置灰，提示换成原因', btns(), ENTRY_IDS.map(() => 'true~' + WHY).join(' / '));
+  ux.curSite = '';
+  ux.renderUpgradeEntries();
+  eq('升级入口 回到默认站点：都能点，提示换回原来的（「版本推送」本来就没有提示）', btns(), '~选一个本地发布包目录，和服务器上装的版本逐个对比 / ~ / ~刷新当前与对比服务器的版本信息');
+  const tipInBody = id => {
+    const tag = body.match(new RegExp('<button[^>]*\\bid="' + id + '"[^>]*>'));
+    return tag ? ((tag[0].match(/data-tip="([^"]*)"/) || [])[1] || '') : null;
+  };
+  eq('升级入口 换回去的提示和页面骨架里写的是同一句', JSON.stringify(Object.fromEntries(ENTRY_IDS.map(id => [id, tipInBody(id)]))), vm.runInContext('JSON.stringify(UPGRADE_ENTRY_TIPS)', ux));
+
+  // 对比服务器下拉框：卡片上一个，升级弹窗里一个
+  const selState = id => [els[id].disabled, els[id].parentElement.getAttribute('data-tip')].join('~');
+  const CMP_TIP = '正在对比待升级服务器 10.0.0.9:8600 的四个服务版本';
+  ux.curSite = 'PLANT-B';
+  ux.renderCompareServerSelects();
+  eq('对比服务器下拉框 看着别的站点：卡片上那个停用并说明原因，弹窗里那个不动', selState('cmp-server-select') + ' / ' + selState('up-peer-select'), 'true~' + WHY + ' / false~' + CMP_TIP);
+  ux.curSite = '';
+  ux.renderCompareServerSelects();
+  eq('对比服务器下拉框 回到默认站点：能选，提示换回来', selState('cmp-server-select'), 'false~' + CMP_TIP);
+  eq('对比服务器下拉框 停用时鼠标停在外面那层上能看到原因', read('a2-extra.css').includes('#cmp-server-select:disabled{pointer-events:none;'), true);
+
+  // 升级弹窗里「这次换的是谁的程序」那一行
+  const note = rows => { ux.siteRows = rows; ux.renderUpgradeSiteNote(); return els['up-site-note'].textContent + '~' + els['up-site-note'].classList.contains('hidden'); };
+  eq('升级弹窗的说明 没有站点清单（老代理）、只有一个站点：不写，不占位置', [note(null), note([A])].join(' / '), '~true / ~true');
+  eq('升级弹窗的说明 两个以上站点：写明换的是默认站点的程序，别的站点不跟着变', note([A, B]), '升级换的是默认站点「PLANT-A」的程序。这台服务器上别的站点各有一份自己的程序，不跟着变。~false');
+  eq('升级弹窗的说明 默认站点还没配置（没有名字）：不写名字', note([BLANK, B]), '升级换的是默认站点的程序。这台服务器上别的站点各有一份自己的程序，不跟着变。~false');
+  eq('升级弹窗的说明 又只剩一个站点：收掉', note([A]), '~true');
+  eq('升级弹窗的说明 画弹窗时重写这一行', /function renderUpgradeModal\(\) \{\n  const svc = upgradeModalSvc;\n  renderUpgradeSiteNote\(\);/.test(open), true);
+  eq('升级弹窗的说明 页面骨架里有这一行：在目标服务器那一栏后面、对比结论前面，起初不显示',
+    [body.split('id="up-site-note"').length - 1, body.indexOf('id="up-srv-bar"') < body.indexOf('id="up-site-note"') && body.indexOf('id="up-site-note"') < body.indexOf('id="up-diff-banner"'),
+      body.includes('<div id="up-site-note" class="field-msg hidden" role="note"></div>')].join('|'), '1|true|true');
+
+  // 日志：代理自己的日志（页面上叫「面板」）只有一份，记在默认站点上；别的站点这个来源是空的
+  const logView = { innerHTML: '', querySelectorAll: () => [] };
+  const lx = vm.createContext({
+    console,
+    curSite: '', logEpoch: 1, logSource: 'agent', logLevel: 'all', logLines: [], logErr: '', logLoaded: true, logCleared: false,
+    logDom: { key: '', upto: 0, rows: false }, logUid: 0, logFollow: true, logUnseen: 0, logFile: '', LOG_KEEP: 800,
+    byId: id => (id === 'log-view' ? logView : id === 'log-search' ? { value: '' } : null),
+    setText: () => {}, setTip: () => {}, renderLogJump: () => {}, logLv: () => 'info'
+  });
+  vm.runInContext(acts.match(/^const LOG_SRC_NAME = \{[^\n]*\};$/m)[0], lx);
+  vm.runInContext(grab(core, 'esc'), lx);
+  vm.runInContext(grab(acts, 'renderLogs'), lx);
+  const emptyLog = (site, src, patch) => {
+    Object.assign(lx, { curSite: site, logSource: src, logLoaded: true, logCleared: false, logErr: '' }, patch || {});
+    lx.renderLogs();
+    return logView.innerHTML.replace(/<[^>]+>/g, '');
+  };
+  eq('日志 别的站点上选「面板」：说明这份日志记在默认站点上', emptyLog('PLANT-B', 'agent'), '面板日志只有一份，记在默认站点上。切到默认站点看。');
+  eq('日志 别的站点上选「面板」刚清空过：还是这句（不会有新日志接着出现）', emptyLog('PLANT-B', 'agent', { logCleared: true }), '面板日志只有一份，记在默认站点上。切到默认站点看。');
+  eq('日志 默认站点上选「面板」、别的站点上选别的来源：和以前一样', [emptyLog('', 'agent'), emptyLog('PLANT-B', 'backend'), emptyLog('PLANT-B', 'job')].join(' / '), '面板还没有日志。 / 后端还没有日志。 / 还没有任务输出。');
+  eq('日志 别的站点上选「面板」还在读、读不到：照实说', [emptyLog('PLANT-B', 'agent', { logLoaded: false }), emptyLog('PLANT-B', 'agent', { logErr: '连不上' })].join(' / '), '正在读取面板日志… / 读不到面板日志：连不上');
+
+  asyncCases.push(async () => {
+    const reset = site => { ux.curSite = site; calls.length = 0; toasts.length = 0; did.length = 0; };
+    ux.siteRows = [A, B];
+
+    // 读本机装的版本：别的站点读不到（代理回 501），不发
+    reset('PLANT-B');
+    await ux.loadServiceVersions(false);
+    eq('读版本信息 看着别的站点：不发请求，也不报错', calls.length + '|' + toasts.length, '0|0');
+    reset('');
+    answer = async () => ({ services: [{ service: 'backend', installed: { version: '0.1.46' } }] });
+    await ux.loadServiceVersions(false);
+    eq('读版本信息 看着默认站点：照常读，请求指明默认站点', calls.join(', ') + ' → ' + Object.keys(ux.svcVersions).join(), '/v1/services/versions site="" @本机 → backend');
+
+    // 和另一台服务器比版本：比的是两边的默认站点
+    reset('PLANT-B');
+    ux.peerCompare = { base: OTHER, host: '10.0.0.9:8600', role: 'target', loading: false, err: '', services: { backend: {} }, runServices: {} };
+    await ux.loadPeerServerVersions(true);
+    eq('读对比服务器的版本 看着别的站点：不发请求，原来的对比结果收掉', calls.length + '|' + ux.peerCompare.base + '|' + Object.keys(ux.peerCompare.services).length, '0|null|0');
+    reset('');
+    answer = async p => (p.startsWith('/v1/status') ? { services: [{ name: 'backend', state: 'ok' }] } : { services: [{ service: 'backend', installed: { version: '0.1.47' } }] });
+    await ux.loadPeerServerVersions(true);
+    eq('读对比服务器的版本 看着默认站点：问的是对方的默认站点', calls.join(', ') + ' → ' + ux.peerCompare.base + '|' + Object.keys(ux.peerCompare.services).join(),
+      '/v1/services/versions site="" @' + OTHER + ', /v1/status?summary=1 site="" @' + OTHER + ' → ' + OTHER + '|backend');
+
+    // 打开升级弹窗：入口已经置灰，这里再挡一道
+    reset('PLANT-B');
+    ux.upgradeModalSvc = 'backend';
+    ux.openUpgradeModal('frontend');
+    await tick();
+    eq('打开升级弹窗 看着别的站点：只说原因，不开窗，什么都不读',
+      [toasts.join(), did.length, calls.length, ux.upgradeModalSvc, ux.upgradeModalOpen()].join(' / '), 'info|' + WHY + ' / 0 / 0 / backend / false');
+    reset('');
+    ux.openUpgradeModal('frontend');
+    for (let i = 0; i < 4; i++) await tick();
+    eq('打开升级弹窗 看着默认站点：照常打开，读的都是默认站点',
+      [toasts.length, did.includes('showModal svc-upgrade-modal'), ux.upgradeModalSvc, ux.upgradeModalOpen(), calls.every(c => c.includes(' site="" ')), calls.length].join(' / '), '0 / true / frontend / true / true / 3');
+    els['svc-upgrade-modal'].classList.add('hidden');
   });
 }
 

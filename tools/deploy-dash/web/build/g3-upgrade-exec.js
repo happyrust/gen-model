@@ -4,6 +4,7 @@
 // 推包签名的「用途」：svc_push:<METHOD> <路径>[?k=v&k=v]。
 // 查询参数先解码、按键排序，再按 RFC 3986 重新编码（只留 A-Z a-z 0-9 - _ . ~，其余写成大写 %XX）。
 // 代理那头用同一条规则从它收到的请求重拼，所以签名换不了路由，也换不了 service / rel_path / offset 这些参数。
+// 这一组只对默认站点开放（规范 042）：发出去的路径不带站点，签的也是这条不带站点的路径（下面经过 api() 的都写明 site: ''）。
 function svcPushUse(method, urlPath) {
   const s = String(urlPath || '');
   const qi = s.indexOf('?');
@@ -72,7 +73,7 @@ async function buildUpgradeUseHeaders(bodyBytes, base, ep, signUse) {
       throw new Error(`升级密钥指纹不匹配（输入 ${localKeyIdSafe(keyId)} ≠ 服务端 ${inv.key_id}）`);
     }
   }
-  const nonceRes = await api('/v1/upgrade/nonce', { method: 'POST', body: '{}' }, base);
+  const nonceRes = await api('/v1/upgrade/nonce', { method: 'POST', body: '{}', site: '' }, base);
   if (base !== activeBase || ep !== switchEpoch) {
     throw new Error('已切换服务器，操作已中止');
   }
@@ -101,29 +102,30 @@ async function postSvcSigned(path, payloadObj, base, ep) {
   const bodyStr = JSON.stringify(payloadObj || {});
   const bodyBytes = new TextEncoder().encode(bodyStr);
   const sigHeaders = await buildSvcPushHeaders(bodyBytes, base, ep, 'POST', path);
-  return await api(path, { method: 'POST', body: bodyStr, headers: sigHeaders }, base);
+  return await api(path, { method: 'POST', body: bodyStr, headers: sigHeaders, site: '' }, base);
 }
 
 // 单服务升级、回滚的接口做完整个过程才返回（升级后端 40 秒上下）。等的时候跟着代理为它开的任务（note 是
 // svc_upgrade / svc_rollback）读输出，步骤一出来就贴进弹窗；列不出任务时照旧贴返回里的 logs，跟到一半的只补后面没贴的。
+// 这个任务开在默认站点的任务表里，所以列任务、读输出也固定问默认站点。
 async function postSvcFollowingJob(path, payloadObj, note, base, ep) {
   let sinceId = null;
   try {
-    const r = await api('/v1/jobs?limit=1', { silentAuth: true }, base);
+    const r = await api('/v1/jobs?limit=1', { silentAuth: true, site: '' }, base);
     if (r && Array.isArray(r.jobs)) sinceId = r.jobs.length ? Number(r.jobs[0].id) || 0 : 0;
   } catch (_) {}
   const follow = { id: null, after: 0, shown: 0 };
   const pull = async () => {
     if (sinceId == null) return;
     if (follow.id == null) {
-      const r = await api('/v1/jobs?limit=5', { silentAuth: true }, base);
+      const r = await api('/v1/jobs?limit=5', { silentAuth: true, site: '' }, base);
       const job = (r.jobs || []).find(j => j.note === note && Number(j.id) > sinceId);
       if (!job) return;
       follow.id = job.id;
     }
     for (let guard = 0; guard < 20; guard++) {
       if (base !== activeBase || ep !== switchEpoch) return;
-      const page = await api(`/v1/jobs/${encodeURIComponent(follow.id)}/output?after=${follow.after}&max=200`, { silentAuth: true }, base);
+      const page = await api(`/v1/jobs/${encodeURIComponent(follow.id)}/output?after=${follow.after}&max=200`, { silentAuth: true, site: '' }, base);
       if (base !== activeBase || ep !== switchEpoch) return;
       for (const ln of page.lines || []) {
         const text = ln && ln.text != null ? String(ln.text) : String(ln);
@@ -152,6 +154,7 @@ async function postSvcFollowingJob(path, payloadObj, note, base, ep) {
   return res;
 }
 
+// 不经过 api()：路径原样发出去，不带站点，落在默认站点
 async function uploadChunkRaw(urlPath, u8, base, ep) {
   const sigHeaders = await buildSvcPushHeaders(u8, base, ep, 'PUT', urlPath);
   if (base !== activeBase || ep !== switchEpoch) {
@@ -278,7 +281,7 @@ async function waitUpgradeJobResilient(jobId, base, ep) {
   while (Date.now() < end) {
     if (base !== activeBase || ep !== switchEpoch) throw new Error('已切换服务器，等待已中止');
     try {
-      const res = await api('/v1/jobs/' + encodeURIComponent(jobId), { silentAuth: true }, base);
+      const res = await api('/v1/jobs/' + encodeURIComponent(jobId), { silentAuth: true, site: '' }, base);
       transientErrors = 0;
       const j = res.job || res;
       if (j && j.state && j.state !== 'running' && j.state !== 'queued') {
@@ -297,6 +300,7 @@ async function waitUpgradeJobResilient(jobId, base, ep) {
   throw new Error('等待整包升级任务超时');
 }
 
+// 不经过 api()：路径原样发出去，不带站点，落在默认站点
 async function uploadReleaseBlob(session, sha, totalBytes, sourceBytesOrFile, base, ep, onSentDelta) {
   const CHUNK = 4 * 1024 * 1024;
   let off = 0;
@@ -352,7 +356,7 @@ async function executeReleaseUpgrade() {
   setUpgradeBusy(true, '正在开启整包升级会话…');
   try {
     appendUpLog(`1/4 开启升级会话 (${sel.release.version})…`);
-    const created = await api('/v1/upgrade/sessions', { method: 'POST', body: '{}' }, base);
+    const created = await api('/v1/upgrade/sessions', { method: 'POST', body: '{}', site: '' }, base);
     if (base !== activeBase || ep !== switchEpoch) return;
     const session = created.session;
     const manifestObj = {
@@ -369,7 +373,8 @@ async function executeReleaseUpgrade() {
     const sessView = await api(`/v1/upgrade/sessions/${encodeURIComponent(session)}/manifest`, {
       method: 'PUT',
       body: manifestStr,
-      headers: mSig
+      headers: mSig,
+      site: ''
     }, base);
     if (base !== activeBase || ep !== switchEpoch) return;
 
@@ -409,7 +414,7 @@ async function executeReleaseUpgrade() {
     const jobSig = await buildUpgradeUseHeaders(new TextEncoder().encode(jobStr), base, ep, 'job');
     setUploadProgress(100, '4/4 正在服务端执行事务替换与服务校验…');
     appendUpLog('4/4 已提交服务端升级任务，等待完成…');
-    const acc = await api('/v1/jobs', { method: 'POST', body: jobStr, headers: jobSig }, base);
+    const acc = await api('/v1/jobs', { method: 'POST', body: jobStr, headers: jobSig, site: '' }, base);
     const jid = acc.job_id != null ? acc.job_id : (acc.job && acc.job.id);
     const done = await waitUpgradeJobResilient(jid, base, ep);
     appendUpLog('✓ ' + (done.message || '整包升级完成'));
@@ -449,7 +454,7 @@ async function executeReleaseRollback() {
     const jobReq = { kind: 'rollback', args: { upgrade: {} }, confirm: true, note: 'web-release-rollback' };
     const jobStr = JSON.stringify(jobReq);
     const jobSig = await buildUpgradeUseHeaders(new TextEncoder().encode(jobStr), base, ep, 'job');
-    const acc = await api('/v1/jobs', { method: 'POST', body: jobStr, headers: jobSig }, base);
+    const acc = await api('/v1/jobs', { method: 'POST', body: jobStr, headers: jobSig, site: '' }, base);
     const jid = acc.job_id != null ? acc.job_id : (acc.job && acc.job.id);
     const done = await waitUpgradeJobResilient(jid, base, ep);
     setUploadProgress(100, '整包回滚完成');
