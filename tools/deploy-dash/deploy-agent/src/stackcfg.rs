@@ -75,6 +75,10 @@ fn rooms_from(backend: Option<&toml::Table>, work_dbopt: &Path, root: &Path) -> 
     }
 }
 
+/// 四个服务的缺省端口，顺序同 `SvcName::ALL`（数据库、后端、rs-server、前端）。配置里没写端口时用它；
+/// 多站点的占用表和「建议一组空闲端口」（`sites.rs`）也从这一组算起。
+pub const DEFAULT_PORTS: [u16; 4] = [8009, 8022, 9098, 3100];
+
 fn from_toml(t: &toml::Table, root: &Path) -> ConfigSummary {
     let section = |name: &str| t.get(name).and_then(|v| v.as_table());
     let project = section("project").map(|p| ProjectInfo {
@@ -86,10 +90,9 @@ fn from_toml(t: &toml::Table, root: &Path) -> ConfigSummary {
         e3d_version: text(p.get("e3d_version")),
     });
     // 缺省端口和开关同 dash2 的 parse_stack_toml：数据库、后端缺省开；rs-server、前端要有那一节且没写 enabled = false
-    let defaults: [u16; 4] = [8009, 8022, 9098, 3100];
     let services = SvcName::ALL
         .iter()
-        .zip(defaults)
+        .zip(DEFAULT_PORTS)
         .map(|(svc, port)| {
             let s = section(svc.as_str());
             let explicit_off = s.and_then(|s| s.get("enabled")).and_then(|v| v.as_bool()) == Some(false);
