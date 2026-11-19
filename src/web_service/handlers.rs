@@ -5995,7 +5995,8 @@ pub async fn queue_snapshot(State(_state): State<AppState>) -> Json<serde_json::
         crate::data_interface::initialization_phase::InitializationCoordinator::global().snapshot();
     Json(json!({
         "paused": scheduler.is_paused(),
-        "rows": scheduler.snapshot(),
+        // 每行按任务号并上任务行的进度格子与面板队列表的注记（spec 041 T406）。
+        "rows": scheduler.panel_rows(crate::data_interface::task_registry::TaskRegistry::global()),
         "epoch_id": initialization.epoch_id,
         "blocked_by_phase": initialization.current_phase,
         // 行上的 `blocked_by_phase` 只说得出「在等哪一相」。挡住它的是哪个库、
@@ -6003,6 +6004,7 @@ pub async fn queue_snapshot(State(_state): State<AppState>) -> Json<serde_json::
         // /health 才拼得出因果（ISSUE-025 §三）。
         "blockers": initialization.blocked_by,
         "shadowed": initialization.shadowed,
+        "node_generate_ingest": crate::data_interface::node_generate_ingest::queue_block(),
     }))
 }
 

@@ -21,6 +21,8 @@
 //! 每一笔都带期限（[`transaction_timeout`]）：WS router 会把 pending response 留到重连，一次挂起
 //! 就是一条 lane 永远收不了尾（2026-09-06 run-ad 16:38）。超时按可重试处理再试一次，仍超就记账。
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use surrealdb::{Surreal, engine::any::Any};
@@ -52,6 +54,8 @@ pub(crate) fn transaction_timeout(sql_bytes: usize) -> Duration {
 pub struct WriteJob {
     pub sql: String,
     pub label: String,
+    /// 这一笔写成之后算多少条已存（入库进度的分子，`ingest_progress`）。缺省 0 = 不计数。
+    pub units: u64,
 }
 
 impl WriteJob {
@@ -59,7 +63,13 @@ impl WriteJob {
         Self {
             sql: sql.into(),
             label: label.into(),
+            units: 0,
         }
+    }
+
+    pub(crate) fn with_units(mut self, units: u64) -> Self {
+        self.units = units;
+        self
     }
 }
 
@@ -214,11 +224,15 @@ async fn execute_job(
 ///
 /// 库由调用方给（测试对一次性 `mem://` 实例用）。过去还有一个取本进程 `SUL_DB` 的包装，
 /// 它没有任何调用方——写者要写哪个库是任务自己的事，不该由这里默认成进程那一个。
+///
+/// `written_units` 只在一笔**写成**之后加上它的 [`WriteJob::units`]：队里等着的、写失败的、
+/// `StopWriting` 丢掉的都不算——进度只报库里真有的。
 pub(crate) fn spawn_writer_on(
     db: Surreal<Any>,
     receiver: flume::Receiver<WriteJob>,
     context: &'static str,
     on_error: OnWriteError,
+    written_units: Arc<AtomicU64>,
 ) -> tokio::task::JoinHandle<WriterOutcome> {
     tokio::task::spawn(async move {
         let started = Instant::now();
@@ -232,6 +246,7 @@ pub(crate) fn spawn_writer_on(
                 Ok(()) => {
                     outcome.transactions += 1;
                     outcome.bytes += job.sql.len();
+                    written_units.fetch_add(job.units, Ordering::Relaxed);
                 }
                 Err(error) => outcome.record(context, error),
             }
@@ -268,6 +283,7 @@ pub struct Lane {
     name: &'static str,
     sender: Option<flume::Sender<WriteJob>>,
     writer: tokio::task::JoinHandle<WriterOutcome>,
+    written_units: Arc<AtomicU64>,
 }
 
 impl Lane {
@@ -279,15 +295,22 @@ impl Lane {
         on_error: OnWriteError,
     ) -> Self {
         let (sender, receiver) = flume::bounded::<WriteJob>(capacity.max(1));
+        let written_units = Arc::new(AtomicU64::new(0));
         Self {
             name,
             sender: Some(sender),
-            writer: spawn_writer_on(db, receiver, name, on_error),
+            writer: spawn_writer_on(db, receiver, name, on_error, written_units.clone()),
+            written_units,
         }
     }
 
     pub(crate) fn name(&self) -> &'static str {
         self.name
+    }
+
+    /// 写成的那些笔的 [`WriteJob::units`] 之和，边写边涨；进度采样器拿着它读，不等排空。
+    pub(crate) fn written_units(&self) -> Arc<AtomicU64> {
+        self.written_units.clone()
     }
 
     /// 给生产者的那一头。`drain` 之后再调是编程错误。
@@ -578,5 +601,76 @@ mod tests {
         let outcome = lane.drain().await;
         assert_eq!(outcome.errors, 1);
         assert_eq!(outcome.transactions, 1);
+    }
+
+    /// 入库进度的分子：只认写成的笔，而且边写边涨——等到排空才有数的话，采样器在任务里一直读到 0。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_written_units_count_only_landed_jobs_while_the_lane_runs() {
+        let db = database("units").await;
+        let lane = Lane::spawn_on(db.clone(), "element batch", 2, OnWriteError::Continue);
+        let written = lane.written_units();
+        let sender = lane.sender();
+        sender.send_async(pe_job(5, 0).with_units(3)).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while written.load(Ordering::Relaxed) < 3 {
+            assert!(Instant::now() < deadline, "写成的那笔没有在排空之前计进去");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        sender
+            .send_async(
+                WriteJob::new(
+                    "BEGIN TRANSACTION; THROW 'bad batch'; COMMIT TRANSACTION;",
+                    "element batch #1",
+                )
+                .with_units(5),
+            )
+            .await
+            .unwrap();
+        sender.send_async(pe_job(5, 2).with_units(2)).await.unwrap();
+        sender.send_async(pe_job(5, 3)).await.unwrap();
+        drop(sender);
+        let outcome = lane.drain().await;
+        assert_eq!(outcome.errors, 1);
+        assert_eq!(outcome.transactions, 3);
+        assert_eq!(
+            written.load(Ordering::Relaxed),
+            5,
+            "写失败的那笔带的 5 条不算，不带条数的那笔算 0"
+        );
+    }
+
+    /// 模型 lane（`StopWriting`）坏了一笔之后，后面交进来的都不写、也不计数：库断了以后模型段的进度停在那一刻，
+    /// 不会跟着还在交片的生产端涨到总数。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_lane_counts_nothing_after_the_failure() {
+        let db = database("stopped-units").await;
+        let lane = Lane::spawn_on(db.clone(), "model slice", 2, OnWriteError::StopWriting);
+        let written = lane.written_units();
+        let sender = lane.sender();
+        sender.send_async(pe_job(6, 0).with_units(2)).await.unwrap();
+        sender
+            .send_async(
+                WriteJob::new(
+                    "BEGIN TRANSACTION; THROW 'database gone'; COMMIT TRANSACTION;",
+                    "model slice roots=[6/1]",
+                )
+                .with_units(3),
+            )
+            .await
+            .unwrap();
+        sender.send_async(pe_job(6, 2).with_units(4)).await.unwrap();
+        drop(sender);
+        let outcome = lane.drain().await;
+        assert_eq!(
+            (outcome.transactions, outcome.errors),
+            (1, 1),
+            "{:?}",
+            outcome.samples
+        );
+        assert_eq!(
+            written.load(Ordering::Relaxed),
+            2,
+            "坏的那笔与它之后交进来的都不算"
+        );
     }
 }

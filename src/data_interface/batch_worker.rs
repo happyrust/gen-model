@@ -143,6 +143,13 @@ pub(crate) fn active_data_window() -> Option<(u32, i32)> {
         .ok()
 }
 
+/// 当前数据任务的任务号；任务之外是 `None`。入库进度的采样器按它把数抄进哪一行（`ingest_progress`）。
+pub(crate) fn active_task_id() -> Option<String> {
+    ACTIVE_DATA_TASK
+        .try_with(|context| context.task_id.clone())
+        .ok()
+}
+
 /// Exact source generation captured for the active task. Model
 /// generation uses this instead of reopening the latest session independently.
 pub(crate) fn active_frozen_source()
@@ -4324,6 +4331,20 @@ fn failed_window_result(
     }
 }
 
+/// 初始化收尾：任务行的总数 / 完成 / 失败按逐根回执清单对齐。只能对齐、不能逐个加一：初始化跑的时候
+/// 采样器已经把完成数抄进了任务行（`ingest_progress`），再加就是两遍。
+fn align_initialization_units(registry: &TaskRegistry, task_id: &str, units: &[ModelUnitResult]) {
+    let failed = units
+        .iter()
+        .filter(|unit| unit.status == UnitGenStatus::Failed)
+        .count();
+    registry.set_unit_totals(task_id, units.len() as u32);
+    registry.set_units_done(task_id, units.len() as u32);
+    if failed > 0 {
+        registry.set_units_failed(task_id, failed as u32);
+    }
+}
+
 async fn execute_frozen_batch_body(
     env: TaskEnv<'_>,
     mgr: &Arc<AiosDBManager>,
@@ -4539,13 +4560,10 @@ async fn execute_frozen_batch_body(
         (Vec::new(), true)
     };
     // 初始化的模型单元已经在编排里直写完成：逐根回执并进本任务的单元清单（面板 / 判决 / 聚合状态
-    // 都从这份清单读），总数按它对齐。
+    // 都从这份清单读），三个数按它对齐。
     let initialization_closed_task = initialization.is_some();
     if let Some(init) = initialization.take() {
-        registry.set_unit_totals(&job.task_id, init.units.len() as u32);
-        for _ in &init.units {
-            registry.bump_units_done(&job.task_id);
-        }
+        align_initialization_units(registry, &job.task_id, &init.units);
         units.extend(init.units);
     }
 
@@ -6306,6 +6324,60 @@ async fn publish_sync(mgr: &Arc<AiosDBManager>, job: &FrozenBatch, _end_sesno: i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 初始化收尾只对齐、不加一：采样器跑着时已经抄进任务行的完成数不会再被算一遍（spec 041 T405）。
+    #[test]
+    fn closing_an_initialization_aligns_the_unit_counts_instead_of_adding() {
+        let unit = |status| ModelUnitResult {
+            dbnum: 7997,
+            root_refno: "24384/3".into(),
+            noun: "EQUI".into(),
+            status,
+            attempts: 1,
+            message: None,
+            old_owner: None,
+            new_owner: None,
+            kind: crate::data_interface::manual_update::UnitKind::Regen,
+            transform_fallback_reason: None,
+            unit_fallback_reason: None,
+            rooms_before: None,
+            rooms_after: None,
+            geometry_before: None,
+            geometry_after: None,
+            geometry_diff: None,
+        };
+        let registry = TaskRegistry::default();
+        registry.insert_queued_batch("T-init", "P", 7997, "DESI", 1, None, 2, None);
+        registry.set_unit_totals("T-init", 3);
+        registry.set_units_done("T-init", 3);
+        registry.set_units_failed("T-init", 1);
+        // 收尾段本窗工作单是空的（`run_unit_worklist` 开头那句）：分母不被打回 0。
+        registry.set_unit_totals("T-init", 0);
+        let entry = registry.get("T-init").expect("task row");
+        assert_eq!((entry.total_units, entry.units_done), (Some(3), Some(3)));
+
+        let units = [
+            unit(UnitGenStatus::Generated),
+            unit(UnitGenStatus::Failed),
+            unit(UnitGenStatus::Generated),
+        ];
+        align_initialization_units(&registry, "T-init", &units);
+
+        let entry = registry.get("T-init").expect("task row");
+        assert_eq!(
+            (entry.total_units, entry.units_done, entry.units_failed),
+            (Some(3), Some(3), Some(1))
+        );
+
+        let fresh = TaskRegistry::default();
+        fresh.insert_queued_batch("T-quiet", "P", 7997, "DESI", 1, None, 2, None);
+        align_initialization_units(&fresh, "T-quiet", &units[..1]);
+        let entry = fresh.get("T-quiet").expect("task row");
+        assert_eq!(
+            (entry.total_units, entry.units_done, entry.units_failed),
+            (Some(1), Some(1), None)
+        );
+    }
 
     /// 完成屏障批次侧：三件事同时成立才算这一轮跑完了。任何一件不成立都不发布——
     /// 这正是 F-C 的起点，不是缺陷。

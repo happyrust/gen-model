@@ -565,6 +565,18 @@ pub fn stream_baseline(
     frozen: &FrozenSource,
     db_type: &str,
     chunk_size: usize,
+    sink: impl FnMut(BaselineChunk) -> anyhow::Result<()>,
+) -> anyhow::Result<BaselineStats> {
+    stream_baseline_with_progress(frozen, db_type, chunk_size, |_| {}, sink)
+}
+
+/// 同 [`stream_baseline`]，另在目标索引读完、第一块交出去之前把索引条数交给 `indexed`——入库进度的分母
+/// （spec 041）。它与各块 `elements.len() + ignored.len()` 之和是同一个数（含 WORL、含被跳过的）。
+pub fn stream_baseline_with_progress(
+    frozen: &FrozenSource,
+    db_type: &str,
+    chunk_size: usize,
+    indexed: impl FnOnce(usize),
     mut sink: impl FnMut(BaselineChunk) -> anyhow::Result<()>,
 ) -> anyhow::Result<BaselineStats> {
     anyhow::ensure!(chunk_size > 0, "基线块大小必须 ≥ 1");
@@ -577,6 +589,7 @@ pub fn stream_baseline(
     let pages = PageSessions::from_chain(&chain);
     let (_schema, target_set) = open_frozen_target(frozen, db_type, target_sesno)?;
     let index = enumerate_target_index(frozen.path(), target_sesno)?;
+    indexed(index.entries.len());
     let world_noun = aios_core::tool::db_tool::db1_hash("WORL");
 
     let mut stats = BaselineStats {

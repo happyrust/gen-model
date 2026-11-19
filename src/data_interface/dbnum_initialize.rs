@@ -37,6 +37,7 @@ use surrealdb::{Surreal, engine::any::Any};
 
 use crate::data_interface::frozen_source::FrozenSource;
 use crate::data_interface::generation_root::GenerationRoot;
+use crate::data_interface::ingest_progress;
 use crate::data_interface::manual_update::{ModelUnitResult, UnitGenStatus, UnitKind};
 use crate::data_interface::persist_writer::{
     Lane, MODEL_LANE_DEPTH, OnWriteError, QUEUE_CAPACITY, WriteJob, WriterOutcome,
@@ -232,20 +233,30 @@ pub(crate) async fn initialize(
         OnWriteError::StopWriting,
     );
 
-    let data = data_half(
-        db_option,
-        request.project,
-        &frozen,
-        request.file_path,
-        request.extract_parent,
-        attributes.sender(),
+    // 入库进度（spec 041）：两段的分子是两条 lane 各自写成的数，总数与失败由两半边记进同一份计数；
+    // 数据任务里每秒抄进任务行，排空之后抄最后一次。
+    let progress =
+        ingest_progress::Run::start(attributes.written_units(), model_lane.written_units());
+    let data = ingest_progress::scoped(
+        progress.progress(),
+        data_half(
+            db_option,
+            request.project,
+            &frozen,
+            request.file_path,
+            request.extract_parent,
+            attributes.sender(),
+        ),
     );
-    let model = model_half(
-        request.model,
-        dbnum,
-        request.db_type,
-        &frozen,
-        model_lane.sender(),
+    let model = ingest_progress::scoped(
+        progress.progress(),
+        model_half(
+            request.model,
+            dbnum,
+            request.db_type,
+            &frozen,
+            model_lane.sender(),
+        ),
     );
     // 数据半边一错就掐掉模型半边（`try_join` 丢掉另一个 future → 生产端下一次 hand-off 自己停）；
     // 模型半边自己的错不是 lane 失败，包成 `Ok` 让数据半边跑完。
@@ -255,6 +266,7 @@ pub(crate) async fn initialize(
     crate::data_interface::batch_worker::set_active_task_stage("drain_lanes");
     let (attribute_writer, model_writer) =
         futures::future::join(attributes.drain(), model_lane.drain()).await;
+    drop(progress);
     // 解析任务是 spawn 出去的，攒下的属性解析失败在这里落库；排在裁决之前——解析失败恰恰是最需要留痕的那一次。
     if let Err(error) = crate::data_interface::parse_error::flush_on(db).await {
         log::warn!("{error:#}");
@@ -519,6 +531,9 @@ async fn model_half_inner(
         println!("dbnum={dbnum} 初始化：没有交付单元根可生成");
         return Ok(report);
     }
+    // 入库进度（spec 041）：总数是放行的根；每笔事务带上它的根数，模型 lane 写成才算完成，失败的另记。
+    let progress = ingest_progress::current().unwrap_or_default();
+    progress.set_model_total(nouns.len() as u64);
     // 冻计算器之前先把常驻房间模型对齐到此刻的文件版本（ADR-073 D12）：初始化的库多半就是刚出现 /
     // 刚前进的那个文件，它自己的房间与面板要进常驻才算得到。
     crate::fast_model::model_db_adapter::refresh_room_reference_before_task(dbnum).await;
@@ -530,6 +545,7 @@ async fn model_half_inner(
             for (root, noun) in &nouns {
                 report.units.push(failed_unit(dbnum, *root, noun, &reason));
             }
+            progress.model_failed(nouns.len() as u64);
             report.failure = Some(reason);
             return Ok(report);
         }
@@ -591,13 +607,14 @@ async fn model_half_inner(
                 for root in &transaction.roots {
                     report.units.push(generated_unit(dbnum, *root, &nouns));
                 }
+                let roots = transaction.roots.len() as u64;
                 report.transactions += 1;
                 report.records += transaction.records;
                 report.room_edges += transaction.room_edges;
                 report.tree_boxes.extend(transaction.tree_boxes);
                 report.refreshed.extend(transaction.refreshed);
                 sender
-                    .send_async(WriteJob::new(transaction.sql, label))
+                    .send_async(WriteJob::new(transaction.sql, label).with_units(roots))
                     .await
                     .map_err(|_| {
                         anyhow::anyhow!("model lane closed before the slice was queued")
@@ -609,6 +626,7 @@ async fn model_half_inner(
                 // 死信不再往库里写痕（`gen_root` 退役，ADR-079）：失败只进进程内账本
                 // （收尾时随单元清单一起记），`model_sesno` 不盖就是它在库里的全部说法。
                 report.units.push(failed_unit(dbnum, root, &noun, &reason));
+                progress.model_failed(1);
             }
             // GitHub #74：有失败元素却按冷根口径发布了幸存件的根——提交在上面的事务里、单元已记 `generated`，
             // 这里只把「哪几件没算出来」写进 message 点名。不进失败账、水位照盖（与增量路的 `partial_roots` 同一口径：
@@ -643,6 +661,7 @@ async fn model_half_inner(
                 noun,
                 "root was neither generated nor reported",
             ));
+            progress.model_failed(1);
         }
     }
     drop(sender);

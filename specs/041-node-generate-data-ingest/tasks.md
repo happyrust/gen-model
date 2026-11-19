@@ -235,28 +235,64 @@
 
 ## P4：入库进度的数字（后端）
 
-- [ ] T401 新文件 `ingest_progress.rs`：一组原子计数（解析保存的总数与已存数，模型的总数 / 已完成 / 失败），挂在数据任务的任务上下文里；
+- [x] T401 新文件 `ingest_progress.rs`：一组原子计数（解析保存的总数与已存数，模型的总数 / 已完成 / 失败），挂在数据任务的任务上下文里；
       随任务生灭的采样器每秒把计数抄进任务行，任务收尾前再抄最后一次；只在数值变大时写，总数只在首次出现时写（FR-062）；任务上下文之外
       全部是空操作（同 `set_active_task_stage` 的做法）。测试：采样只增不减；上下文外空操作。
-- [ ] T402 `task_registry.rs`：`TaskEntry` 加 `data_progress: Option<{done, total, unit}>` 与 `units_failed: Option<u32>`（缺席不序列化），
+      **结果**：计数是 `IngestProgress`（task-local `scoped` / `current`），采样器是 `Run`（`Run::start` 按 `batch_worker::active_task_id()`
+      找行，任务之外不起采样器；drop 时停采样、同步再抄一次，抄的时候读数与写行串在一把锁里）。只有第一条基线流（叶子文件）认领
+      数据计数；分子封顶在分母。`dbnum_initialize::initialize` 在两条 lane 起好之后 `Run::start`，数据、模型两半各自 `scoped`，
+      lane 排空后 drop。测试 6 条（只增不减、封顶、只认第一条流、作用域内外、任务外不抄、采样器边跑边抄并在末尾再抄）。
+- [x] T402 `task_registry.rs`：`TaskEntry` 加 `data_progress: Option<{done, total, unit}>` 与 `units_failed: Option<u32>`（缺席不序列化），
       两个设置函数；字面量各处同步（T001 数的那些）。测试：缺席不序列化；有值时的形状。
-- [ ] T403 `e3d_collector.rs`：加 `stream_baseline_with_progress`（多一个「索引读完」回调，拿到 `index.entries.len()`），`stream_baseline`
+      **结果**：`DataProgress { done, total, unit: "elements" }`、`set_data_progress` / `set_units_failed`（变了才写，写时刷
+      `stage_last_progress_at`）；7 处字面量都补了，任务历史用 `blank()` 不动。另加一条：`set_unit_totals` 不低于已完成数——
+      初始化收尾段「本窗工作单 0 根」（`run_unit_worklist` 开头与两个不生成的分支）会把采样器写好的分母打回 0，
+      到对齐那句才回来（写实测脚本前核流程时发现）；普通任务开头已完成是 0，行为不变。测试 1 条。
+- [x] T403 `e3d_collector.rs`：加 `stream_baseline_with_progress`（多一个「索引读完」回调，拿到 `index.entries.len()`），`stream_baseline`
       变成它的包装，仍在原位置。别人的 6 处在飞块不在这个函数里，动之前再核一次。
-- [ ] T404 `persist_writer.rs`：`WriteJob` 加 `units`（`with_units(n)`，缺省 0），写者写成功一笔才把 `units` 加进通道计数；
+      **结果**：回调在 `enumerate_target_index` 之后、第一块之前；`stream_baseline` 仍在 `collect_net_window` 之前，现有的位置钉照过。
+- [x] T404 `persist_writer.rs`：`WriteJob` 加 `units`（`with_units(n)`，缺省 0），写者写成功一笔才把 `units` 加进通道计数；
       `baseline_ingest.rs` 的 `dispatch_chunk` 给每笔元素事务分配元素数（块内均摊、块末对齐，被跳过的记录记在块的第一笔上）；目录依赖闭包与
       父层补缺的事务 `units = 0`（FR-064）。测试：块内均摊之和等于块的元素数；写成功才累加、失败不加。
-- [ ] T405 `dbnum_initialize.rs`：模型半边开工时写总数（枚举并放行的根数），每渲染并交出一片累加已完成，失败另记；`batch_worker.rs` 首次导入
+      **结果**：`Lane::written_units()` 交出写者的计数；一块一笔事务都没渲出来时整块直接算数（`add_data_done`）。块的元素数含 WORL，
+      各块元素 + 跳过之和就是索引条数。测试 3 条（`chunk_units` 之和；写者只数写成的、失败那笔的 5 条不算；
+      `StopWriting` 的 lane 坏一笔之后交进来的都不算，T407 时加）。
+- [x] T405 `dbnum_initialize.rs`：模型半边开工时写总数（枚举并放行的根数），每渲染并交出一片累加已完成，失败另记；`batch_worker.rs` 首次导入
       收尾那段从「逐个加一」改为「按清单长度对齐」（plan.md「有意改动的现有断言」第 1 条）；增量那一路不动。测试：收尾对齐不重复计数。
-- [ ] T406 `handlers.rs` 的 `queue_snapshot`：按任务号给每一行并上 `stage`、`started_at`、`data_progress`、`units_done`、`total_units`、
+      **结果**：总数是放行后去重的根数；每笔模型事务带上它的根数，模型 lane 写成才加（与数据段同一口径；T407 时从「交出即算」改过来，
+      见 T407），房间算不出、渲染失败、死信与没回报的根记失败（同时算完成）。
+      收尾对齐抽成 `align_initialization_units`（总数 / 完成 / 失败按回执清单设置），测试 1 条（采样器已写过、工作单空、对齐后不加倍；
+      没有失败时不写失败格）。
+- [x] T406 `handlers.rs` 的 `queue_snapshot`：按任务号给每一行并上 `stage`、`started_at`、`data_progress`、`units_done`、`total_units`、
       `units_failed` 与行注记 `origin`、`origin_refno`、`pause_release`；顶层 `node_generate_ingest.active[]`（`state`、
       `prerequisites: {total, done, failed, running_dbnum}`，按带出的系统库任务号逐个查——D3 的口径）；`/health` 的同名块用同一个构造函数。
       队列表另要的两格也在这里并上（plan.md 第 6 节「队列表的另三格」）：`source`（重扫与真实触发之分记在 `RowMeta`）、
       `waiting_on`；会话区间用行上已有的 `start_sesno` / `end_sesno`。
       测试：有 / 无任务行时的合并；五种来源各一；被挡的行带库号、不被挡的不带。
-- [ ] T407 隔离环境：SC-013（每 2 秒读一次任务信息、记整条曲线，结束后与 `pe` 行数对账；失败不补满）、SC-014（采集前后各 3 次首次导入的
+      **结果**：`BatchScheduler::panel_rows`（队列行结构不动，只在应答里并）与 `node_generate_ingest::queue_block` / `active_libraries`。
+      `waiting_on` 的口径按实现改了（队里更早阶段、没挂起的行 + 协调器 `blocked_by` 里更早阶段、有库号的），见 plan.md 第 6 节；
+      源码钉 `only_the_precheck_calls_the_judgement` 放宽到队列快照可以再读一次本功能块。测试 5 条（来源六行、暂停放行、
+      在等谁、进度格子合并、`active[]` 按任务状态数系统库），健康块键名那条加了 `active`。
+- [x] T407 隔离环境：SC-013（每 2 秒读一次任务信息、记整条曲线，结束后与 `pe` 行数对账；失败不补满）、SC-014（采集前后各 3 次首次导入的
       总用时中位数）。
-- [ ] T408 P4 阶段门：`test --lib ingest_progress`、`persist_writer`、`baseline_ingest`、`dbnum_initialize`、`task_registry`、`e3d_collector`；
+      **结果**：三份调试版（`p3` = P4 之前、`p4` = 第一版、`p4b` = 这里改过的），每轮全新的库、人工初始化 7997（18 批），
+      证据 §10。SC-013：各轮各任务 0 违例；成功轮 7997 数据 170085 = 索引条数 = `pe` 行数、模型 6772 = 回执根数、失败 0。
+      停库（结束隔离库进程）几轮：数据那一半停库后不再涨（t407k、t407o）；模型那一半第一版「交出就算」在库没了以后
+      补满到 6772（t407m：在飞的那笔等满两次期限、转入 `StopWriting`，之后交进来的照样算完成），改成模型 lane 写成才算
+      （T404、T405 的结果），t407n 停在 2496 / 6772 不动。数据到 95% 停库（t407v）：停库时 7997 已在 `drain_lanes`（事务都已交给 lane），数据读到 166972、下一次 167960
+      （停库前写成、还没抄到的），之后到 30 分钟窗口末一直 167960 / 170085、模型 6772 / 6772；任务一直 `running`、没有
+      `error`，后端日志停库后一行没有，没等到失败的收尾。
+      SC-014：p4b 与 p3 交替各 3 轮，总用时中位数 268.2 / 285.0 s（− 5.9%），7997 一批 209.2 / 227.9 s（− 8.2%），没有变慢；
+      同机一直有别人的编译，逐轮负载见证据。另发现：停库后任务一直 `running`、没有 `error`，`/health` 顶层仍是 `ok`
+      （不是 P4 引入的，证据 §10.2 第 1 条）；按代码是属性 lane 逐笔等满两次期限（每笔 60 s 起）、排空才失败，但 t407v
+      只剩排空、30 分钟也没失败，卡在哪没查。记为文末 F001、另开一项。
+- [x] T408 P4 阶段门：`test --lib ingest_progress`、`persist_writer`、`baseline_ingest`、`dbnum_initialize`、`task_registry`、`e3d_collector`；
       SC-013、SC-014 的数进证据，SC-014 超过 5% 先回报。导补丁 `p4.patch`。
+      **结果**：六组都在全量里跑过且全过（`ingest_progress` 6、`persist_writer` 12、`baseline_ingest` 12、`dbnum_initialize` 7、
+      `task_registry` 23、`e3d_collector` 8 + 1 忽略，日志 `p4e-*`）。全量 3510 过 / 0 败 / 171 忽略；比 T308 门多 16 条，按名字对过都是
+      P4 加的，没有消失的、也没有结果变了的。两份 Cargo.lock 前后不变。SC-013、SC-014 的数进了证据 §10，SC-014 没有超。
+      补丁 `output\spec041\patches\p4.patch`（对着 P4 开工前的留底 `baseline-p4\` 导，别人在飞的块不算进来）；
+      单独套在 HEAD 的干净检出上 `cargo build --lib --locked --offline` 也通过，不靠别人没提交的改动。
 
 ## P5：面板上的进度条
 
@@ -272,7 +308,8 @@
       没有总数只写步骤名与已用时间；没有进度格子时与现在一样；步骤名的中文对照放网页这边）；`node web/build/build.js --write` 重新生成。
       版式按 2026-11-19 的设计稿（plan.md 第 7 节「网页版式」）：新开「增量任务」页放在跑卡片与队列表（含会话区间、来源、在等谁）、
       暂停时的横幅与「放行」行；概览卡片只放迷你进度条与「看队列 →」。
-- [ ] T504 `tests/web-unit.js` 加用例：有两组数、只有一组、没有总数、没有格子、节点带出、系统库进度、数值不超过 100%；
+- [ ] T504 `tests/web-unit.js` 加用例：有两组数、只有一组、没有总数、没有格子、节点带出、系统库进度、数值不超过 100%、
+      解析中（数据已存 0、步骤 `ingest_and_generate`，plan.md 第 7 节）；
       队列表：五种来源、会话区间（含 `model_only`）、在等谁、暂停时只有节点带出的行写「放行」。
 - [ ] T505 桌面版（D2）：同一组数字接进现有任务行的文字（`deploy-dash/src/ui/kpi.rs`、`ui/sheets.rs`），不加新控件。
 - [ ] T506 隔离环境：SC-015（节点带出一次、按库「生成模型」一次、失败一次，各截图）；SC-016（新面板连不报进度的后端或模拟数据，显示与现在
@@ -297,7 +334,8 @@
 ## 确认框带来的改动（2026-11-19 确认，选 (A)；与上面各条冲突处以本节为准）
 
 对应规格「2026-11-19 修订：显示模型前先问」（US6、FR-070 – FR-076、SC-017 – SC-019）与 plan.md「确认框带来的改动」。
-阶段顺序：P1 → P2 → P3 → P7 → P4 → P5 → P6。上面 T105 / T106 / T204 / T206 / T602 做的时候按下面改过的说法做：
+阶段顺序：P1 → P2 → P3 → P4 → P5 → P7 → P6（原定 P7 在 P4 之前；2026-11-19 用户要先在监控面板看到进度与队列，
+挪到 P5 之后，见 plan.md 同一节）。上面 T105 / T106 / T204 / T206 / T602 做的时候按下面改过的说法做：
 
 - T105 / T106 改为：接到生成预检（`node_model_status`），应答多一块「数据」；节点生成接口不接线；源码钉改为「只有预检与新接口调判定」。
   开工前先读预检自己的源码钉。
@@ -305,7 +343,7 @@
   T206 里的「对节点生成」改为「调新接口」。
 - T602 的接口文档：§4.5 不加格子；改为 §4.5.3 加「数据」一块、新接口单开一节；§4.12 那一句改为「节点生成自己不进队列；
   入库只在人确认之后经新接口排」。
-- 新增 P7（排在 P3 之后、P4 之前）：
+- 新增 P7（现排在 P5 之后、P6 之前）：
   - [ ] T701 plant3d-web 留底：记 HEAD 与未提交项数，要动的文件各存一份到 `output\spec041\baseline-web\`，记下它们的在飞块；
         跑一遍 `vitest run`（相关文件）与 `node scripts/type-check.mjs` 留底。
   - [ ] T702 `genModelV1Api.ts`：预检应答的「数据」一块（缺席 = 旧后端）、新接口的客户端；接口客户端测试。
@@ -317,3 +355,15 @@
   - [ ] T706 P7 阶段门：`vitest run`（相关文件）、`node scripts/type-check.mjs`；导补丁 `p7-web.patch`。
 - （已选 (A)，「选 (B) 时另加」的那条不做。）
 - P4 不另加：P0 实测里「依赖闭包」那一长段其实是在等整库模型生成，模型进度条照常在走（见 plan.md 同一节末条）。
+
+## 范围外的后续（041 不做，另开一项）
+
+- [ ] F001 库进程没了以后，任务不报错地挂在「进行中」（T407 发现，证据 §10.2 第 1 条；不是 041 引入的）。
+      现象：库没了以后任务行一直 `running`、没有 `error`；`/health` 的 `sul_db.connected = false`、读库的四个分项降级，
+      但顶层 `status` 仍是 `ok`、`blocking_conditions` 空。实测见 T407 的结果（t407k、t407o 三成处停库，t407v 95% 处停库）。
+      按代码：写入 lane 不认「库连接已断」，每笔事务照样等满期限（30 s 起，按大小加到 180 s 封顶），超时再试一次才记错；
+      数据 lane（`Continue`）要把排着的事务挨个等完，任务才在 lane 排空时失败。但 t407v 停库时只剩排空 lane、30 分钟仍没失败、
+      日志一行没有，比这样估的长：先查清是逐笔等期限还是挂在别处（这一轮留着继续看，结果记在证据 §10.2 第 1 条）。
+      建议：① 库连接探活失败或写入报传输错误时，lane 提前收尾，在飞与排队的事务直接记失败，不再逐笔等期限；
+      ② `/health` 在 `sul_db` 断开时顶层不报 `ok`（降级或进 `blocking_conditions`），任务行带上「库连接已断」。
+      宪法 III：静默失效是最高级缺陷。
