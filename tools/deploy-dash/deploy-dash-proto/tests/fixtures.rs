@@ -21,7 +21,7 @@ fn round_trip<T: DeserializeOwned + Serialize>(name: &str) -> T {
 }
 
 /// 端点 → 夹具。新增端点时在这里加一行，`every_fixture_is_covered` 会盯着。
-const COVERED: [&str; 39] = [
+const COVERED: [&str; 42] = [
     "ping.json",
     "info.json",
     "status.json",
@@ -63,6 +63,9 @@ const COVERED: [&str; 39] = [
     "upgrade-report-rolled-back.json",
     // 多站点（规范 042）
     "sites.json",
+    "site-create-request.json",
+    "site-create-accepted.json",
+    "site-new-defaults.json",
 ];
 
 #[test]
@@ -108,6 +111,9 @@ fn fixture_constants_match_the_files() {
         ("upgrade-report.json", f::UPGRADE_REPORT),
         ("upgrade-report-rolled-back.json", f::UPGRADE_REPORT_ROLLED_BACK),
         ("sites.json", f::SITES),
+        ("site-create-request.json", f::SITE_CREATE_REQUEST),
+        ("site-create-accepted.json", f::SITE_CREATE_ACCEPTED),
+        ("site-new-defaults.json", f::SITE_NEW_DEFAULTS),
     ];
     assert_eq!(pairs.len(), COVERED.len());
     for (name, text) in pairs {
@@ -487,6 +493,58 @@ fn site_list() {
         assert_eq!(decode::<SiteState>(&format!("\"{text}\"")).unwrap(), state);
     }
     assert_eq!((CAP_SITES, paths::SITES, site_error_code::SITE_NOT_FOUND), ("sites.v1", "/v1/sites", "site_not_found"));
+}
+
+/// 新建站点：请求、`202`、向导的缺省值。口令不进调试输出；可选项没写就不出现；任务类型是新加的一种。
+#[test]
+fn site_create() {
+    let req: CreateSiteRequest = round_trip("site-create-request.json");
+    assert_eq!((req.project.name.as_str(), req.project.code.as_str(), req.start, req.check_only), ("示例二期", "1617", true, false));
+    assert_eq!((req.services.database, req.services.backend, req.services.rs_server, req.services.frontend), (8109, 8122, 9198, 3200));
+    assert_eq!((req.services.room_enabled, req.services.room_key_words.clone()), (Some(true), Some(vec!["-RM".to_string()])));
+    // 口令不进调试输出（日志里常有 {:?}）
+    let secret = req.services.database_password.clone().unwrap();
+    let shown = format!("{req:?}");
+    assert!(!shown.contains(&secret) && shown.contains("database_password: Some(\"***\")"), "{shown}");
+    assert!(format!("{:?}", NewSiteServices::default()).contains("database_password: None"));
+
+    // 最少要写的：工程参数和四个端口；其余取缺省，可选项写出去不出现；多出来的字段忽略
+    let bare: CreateSiteRequest =
+        decode(r#"{"project":{"e3d_root":"D:/p","name":"B","dir":"","code":"2","mdb":"","e3d_version":"e3d31"},"services":{"database":8109,"backend":8122,"rs_server":9198,"frontend":3200},"brand_new_field":1}"#).unwrap();
+    assert_eq!((bare.start, bare.check_only, bare.note.as_str(), bare.services.loopback_only), (false, false, "", false));
+    assert_eq!((bare.services.database_host.clone(), bare.services.database_password.clone(), bare.services.room_enabled), (None, None, None));
+    assert_eq!(encode(&bare.services), r#"{"database":8109,"backend":8122,"rs_server":9198,"frontend":3200,"loopback_only":false}"#);
+    // 什么都没写也读得出来（名字是空的，代理按「名字不合法」拒绝）
+    assert_eq!(decode::<CreateSiteRequest>("{}").unwrap(), CreateSiteRequest::default());
+
+    let acc: SiteCreateAccepted = round_trip("site-create-accepted.json");
+    assert_eq!((acc.job_id, acc.job.id, acc.job.kind, acc.job.state), (31, 31, JobKindName::CreateSite, JobState::Running));
+    assert_eq!((acc.site.as_str(), acc.dir.as_str()), ("示例二期", "示例二期"));
+    assert_eq!(acc.job.args.project.as_ref().map(|p| p.name.as_str()), Some("示例二期"));
+    // 只认 JobAccepted 的客户端读同一份应答，拿得到任务号
+    let plain: JobAccepted = decode(fixtures::SITE_CREATE_ACCEPTED).unwrap();
+    assert_eq!((plain.job_id, plain.job.kind), (31, JobKindName::CreateSite));
+    // 新建站点不是起停类也不是升级类；不认识它的老客户端读成 Unknown（`unknown_fields_and_values_are_tolerated` 管）
+    assert!(!JobKindName::CreateSite.is_lifecycle() && !JobKindName::CreateSite.is_upgrade());
+    assert_eq!((JobKindName::CreateSite.as_str(), encode(&JobKindName::CreateSite)), ("create_site", "\"create_site\"".to_string()));
+
+    let d: NewSiteDefaults = round_trip("site-new-defaults.json");
+    assert!(d.can_create && d.reason.is_empty());
+    assert_eq!(d.ports, Some(SitePorts { database: 8109, backend: 8122, rs_server: 9198, frontend: 3200 }));
+    // 不能新建时：原因在 reason / message，端口可以是 null
+    let no: NewSiteDefaults = decode(r#"{"schema":1,"can_create":false,"reason":"not_managed","message":"…","ports":null}"#).unwrap();
+    assert_eq!((no.can_create, no.reason.as_str(), no.ports), (false, site_error_code::NOT_MANAGED, None));
+
+    let checked: SiteCreateChecked = decode(r#"{"schema":1,"agent_version":"0.1.0","site":"B","dir":"B","disk_needed_bytes":10,"disk_free_bytes":0}"#).unwrap();
+    assert_eq!((checked.site.as_str(), checked.disk_needed_bytes, checked.disk_free_bytes), ("B", 10, 0));
+
+    // 路径和错误码在线上的写法：改了就是改协议，文档（PROTOCOL.md 6.12）要跟着改
+    assert_eq!(paths::SITES_NEW_DEFAULTS, "/v1/sites/new-defaults");
+    use site_error_code as c;
+    assert_eq!(
+        [c::SITE_EXISTS, c::SITE_CODE_TAKEN, c::SITE_PORT_CONFLICT, c::SITE_DIR_EXISTS, c::SITE_NAME_INVALID, c::SITE_PATH_TOO_LONG, c::DISK_FULL, c::NOT_MANAGED, c::UPGRADING],
+        ["site_exists", "site_code_taken", "site_port_conflict", "site_dir_exists", "site_name_invalid", "site_path_too_long", "disk_full", "not_managed", "upgrading"]
+    );
 }
 
 #[test]

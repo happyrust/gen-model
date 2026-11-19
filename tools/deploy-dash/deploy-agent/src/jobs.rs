@@ -186,7 +186,7 @@ impl JobTable {
         (id, first)
     }
 
-    /// 收下一个由代理自己跑的任务（升级类）：不交给后端，`awaiting_start` 是假。
+    /// 收下一个由代理自己跑的任务（升级类、新建站点）：不交给后端，`awaiting_start` 是假。
     ///
     /// 返回编号。调用方在后台线程里跑完再 [`JobTable::finish_local`] 或 [`JobTable::finish_cancelled`]。
     pub fn create_local(&mut self, new: NewJob) -> u64 {
@@ -315,7 +315,7 @@ impl JobTable {
         self.persist(id);
     }
 
-    /// 更新进度（升级类任务的「换文件」那一步是文件数）。
+    /// 更新进度：代理自己跑的任务自己报（新建站点报的是拷了几个文件、一共几个）。任务结束时清掉。
     pub fn set_progress(&mut self, id: u64, done: u32, total: u32, step: String) {
         let Some(rec) = self.jobs.get_mut(&id) else { return };
         if !rec.info.state.is_active() {
@@ -679,6 +679,7 @@ pub fn label_for(kind: JobKindName, service: Option<SvcName>) -> String {
         JobKindName::Rollback => "回到上一版".into(),
         JobKindName::UpgradeAgent => "升级代理".into(),
         JobKindName::RebuildRooms => "重新初始化房间模型".into(),
+        JobKindName::CreateSite => "新建站点".into(),
         JobKindName::Unknown => "未知任务".into(),
     }
 }

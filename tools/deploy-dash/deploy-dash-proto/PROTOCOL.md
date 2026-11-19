@@ -6,7 +6,7 @@
 - 规矩：**只加字段不改版本**；改含义、删字段才把 `schema` 加一。2026-11-12 20:40 起冻结（类型名和字段只加不改）。
 - 22:0x 只加（`schema` 仍是 1）：摘要的 `stack` 多 `first_run`、`lock_command`（3.3）；模拟数据的 `/v1/ping` 能冒充别的协议版本（6.7）；夹具多一份 `status-summary-starting.json`。
 - 2026-11-19 只加（`schema` 仍是 1，Spec 038）：新端点 `GET /v1/rooms`（6.11）；`caps` 多 `rooms`（3.2）；状态的 `backend` 多 `room_generation`（3.3）；夹具多一份 `rooms.json`。
-- 2026-11-19 只加（`schema` 仍是 1，Spec 042）：新端点 `GET /v1/sites` 和带站点的路径写法 `/v1/sites/<名字>/…`（6.12）；能力名 `sites.v1`（这一版还不报）；错误码 `site_not_found`；夹具多一份 `sites.json`。
+- 2026-11-19 只加（`schema` 仍是 1，Spec 042）：新端点 `GET /v1/sites` 和带站点的路径写法 `/v1/sites/<名字>/…`（6.12）；新建站点 `POST /v1/sites`、向导缺省值 `GET /v1/sites/new-defaults`、任务种类 `create_site`（6.12.1）；能力名 `sites.v1`；错误码 `site_not_found`、`site_exists`、`site_code_taken`、`site_port_conflict`、`site_dir_exists`、`site_name_invalid`、`site_path_too_long`、`upgrading`；夹具多 `sites.json`、`site-new-defaults.json`、`site-create-request.json`、`site-create-accepted.json`。
 - 2026-11-19 只加（`schema` 仍是 1，Spec 041）：`jobs_summary.rows[]` 的 `state` 多 `held`，行上平铺一组可缺省的格子（库类型、会话区间、来源、在等谁、节点带出、系统库进度、入库进度），`task_id` 开始填；`jobs_summary` 多 `recent`、`done_24h`（3.3）；夹具多一份 `jobs-summary-progress.json`。
 - 文中主机一律写 `<服务器地址>`，没有真实地址、口令、令牌。
 
@@ -35,20 +35,20 @@
 |---|---|
 | 200 | 正常 |
 | 201 | 创建成功（`POST /v1/upgrade/sessions`） |
-| 202 | 收下了（任务、`/v1/refresh`、队列开关没等到确认、等待后端空闲阶段取消任务） |
+| 202 | 收下了（任务、新建站点、`/v1/refresh`、队列开关没等到确认、能取消的阶段里取消任务） |
 | 304 | `GET /v1/status?since=<seq>` 等满长轮询、`seq` 还没变（**没有体**） |
-| 400 | 请求认不出、参数不对（`bad_request`、`bad_manifest`） |
+| 400 | 请求认不出、参数不对（`bad_request`、`bad_manifest`）；新站点的名字不合法（`site_name_invalid`）、文件夹路径太长（`site_path_too_long`，6.12.1） |
 | 401 | 令牌不对或没带（`unauthorized`），带 `WWW-Authenticate: Bearer realm="deploy-agent"` |
 | 403 | 升级/推包被拒绝：未生成升级密钥（`upgrade_disabled`）、指纹不匹配（`upgrade_key_mismatch`）、随机数失效（`upgrade_nonce`）、签名错误（`upgrade_signature`）、渠道或 `dirty` 策略拒绝（`channel_refused`） |
 | 404 | 没有这个端点 / 任务（`not_found`）；非 mock 身份下的 `/v1/debug/*` 也是 404；会话不存在或过期（`session_state`）；内容不在清单中（`not_in_manifest`）；带站点的路径里没有这个站点（`site_not_found`，6.12） |
 | 405 | 端点在、方法不对（`method_not_allowed`），带 `Allow` |
-| 409 | 忙（`busy`，带 `busy_job_id`）、危险操作没带 `confirm`（`confirm_required`）、有服务在跑或状态未就绪不许改配置（`services_running`）、后端没在跑（`backend_down`）、后端拒绝（`rejected`）、非发布包（`not_managed`）、会话状态不符（`session_state`）、分块偏移不匹配（`offset_mismatch`，同时返回 `have` 与 `ErrorBody` 字段）、无备份可回滚（`nothing_to_rollback`）、代理种类不匹配（`agent_kind_mismatch`） |
+| 409 | 忙（`busy`，带 `busy_job_id`）、危险操作没带 `confirm`（`confirm_required`）、有服务在跑或状态未就绪不许改配置（`services_running`）、后端没在跑（`backend_down`）、后端拒绝（`rejected`）、非发布包（`not_managed`）、会话状态不符（`session_state`）、分块偏移不匹配（`offset_mismatch`，同时返回 `have` 与 `ErrorBody` 字段）、无备份可回滚（`nothing_to_rollback`）、代理种类不匹配（`agent_kind_mismatch`）；新建站点被拒绝：重名（`site_exists`）、工程代号被用了（`site_code_taken`）、端口冲突（`site_port_conflict`）、文件夹已经在了（`site_dir_exists`）、正在升级或换回（`upgrading`，带 `busy_job_id`），见 6.12.1 |
 | 411 / 413 / 431 | 分块请求体 / 体太大 / 头太大 |
 | 422 | 升级分块收齐但 SHA-256 校验失败（`hash_mismatch`），服务端会删除 `.part` |
-| 501 | 这一版不支持（`not_supported`）：后端不支持单独停服务时，或非可安全中断阶段的取消任务 |
+| 501 | 这一版不支持（`not_supported`）：后端不支持单独停服务时，或非可安全中断阶段的取消任务；只对默认站点开放的接口带着别的站点来（6.12）；只管默认站点一个的代理收到新建站点的两个接口（6.12.1） |
 | 503 | 代理刚起、还没有第一份快照（`not_ready`） |
 | 504 | `/v1/fs/probe` 5 秒没探完（掉线的网络盘）；`/v1/e3d/projects` 10 秒、`/v1/e3d/mdbs` 60 秒没读完 |
-| 507 | 磁盘空间不足（`disk_full`） |
+| 507 | 磁盘空间不足（`disk_full`）：升级放不下，或者新建站点时拷不下一份程序 |
 
 ### 1.2 错误体 `ErrorBody`
 
@@ -58,7 +58,7 @@
 { "schema": 1, "agent_version": "0.1.0", "error": "busy", "message": "另一个任务（17）在跑，等它结束再操作", "busy_job_id": 17 }
 ```
 
-`error` 取值见 `deploy_dash_proto::error_code`（`unauthorized`、`bad_request`、`not_found`、`method_not_allowed`、`busy`、`confirm_required`、`services_running`、`backend_down`、`rejected`、`payload_too_large`、`headers_too_large`、`not_supported`、`not_ready`、`internal`）、`deploy_dash_proto::upgrade_error_code`（`upgrade_disabled`、`upgrade_key_mismatch`、`upgrade_nonce`、`upgrade_signature`、`channel_refused`、`bad_manifest`、`not_managed`、`session_state`、`not_in_manifest`、`offset_mismatch`、`hash_mismatch`、`disk_full`、`nothing_to_rollback`、`agent_kind_mismatch`）及 `deploy_dash_proto::site_error_code`（`site_not_found`，见 6.12）。`message` 是给人看的中文，可以直接显示。`409 offset_mismatch` 同时返回 `ErrorBody` 字段和 `UpgradeBlobAck` 字段（`have`、`complete`、`sha256`、`schema`、`agent_version`）。〔出入〕设计稿 409 的体只有 `{ "busy_job_id" }`，这里统一成 `ErrorBody`。
+`error` 取值见 `deploy_dash_proto::error_code`（`unauthorized`、`bad_request`、`not_found`、`method_not_allowed`、`busy`、`confirm_required`、`services_running`、`backend_down`、`rejected`、`payload_too_large`、`headers_too_large`、`not_supported`、`not_ready`、`internal`）、`deploy_dash_proto::upgrade_error_code`（`upgrade_disabled`、`upgrade_key_mismatch`、`upgrade_nonce`、`upgrade_signature`、`channel_refused`、`bad_manifest`、`not_managed`、`session_state`、`not_in_manifest`、`offset_mismatch`、`hash_mismatch`、`disk_full`、`nothing_to_rollback`、`agent_kind_mismatch`）及 `deploy_dash_proto::site_error_code`（`site_not_found`、`site_exists`、`site_code_taken`、`site_port_conflict`、`site_dir_exists`、`site_name_invalid`、`site_path_too_long`、`upgrading`，另有和升级共用的 `disk_full`、`not_managed`；见 6.12、6.12.1）。`message` 是给人看的中文，可以直接显示。`409 offset_mismatch` 同时返回 `ErrorBody` 字段和 `UpgradeBlobAck` 字段（`have`、`complete`、`sha256`、`schema`、`agent_version`）。〔出入〕设计稿 409 的体只有 `{ "busy_job_id" }`，这里统一成 `ErrorBody`。
 
 ### 1.3 游标（日志、提示、任务输出共用）
 
@@ -87,6 +87,8 @@
 | `GET /v1/ping` | 探活、版本协商（**不要令牌**） | `Ping` | `ping.json` |
 | `GET /v1/info` | 代理和这套部署的静态信息 | `AgentInfo` | `info.json` |
 | `GET /v1/sites` | 这台机器上的站点（6.12）〔新增〕 | `SiteList` | `sites.json` |
+| `GET /v1/sites/new-defaults` | 新建站点向导的缺省值（6.12.1）〔新增〕 | `NewSiteDefaults` | `site-new-defaults.json` |
+| `POST /v1/sites` | 新建一个站点（6.12.1）〔新增〕 | 202 `SiteCreateAccepted`；只校验时 200 `SiteCreateChecked` | `site-create-request.json`（请求）、`site-create-accepted.json` |
 | `GET /v1/status?since=&summary=` | 状态快照（长轮询） | `StatusSnapshot` / `StatusSummary` | `status.json`、`status-summary.json` |
 | `GET /v1/logs?source=&after=&max=&wait=` | 日志增量（`/v1/logs/<源>` 同义） | `LogsResponse` | `logs.json` |
 | `GET /v1/notices?after=&max=` | 提示（面板的 `UiEvent::Notice`）〔新增〕 | `NoticesResponse` | `notices.json` |
@@ -94,7 +96,7 @@
 | `GET /v1/jobs?limit=20` | 最近的任务（新的在前，重启后读回） | `JobList` | `jobs.json` |
 | `GET /v1/jobs/<id>` | 一个任务 | `JobDetail`（任务字段平铺在顶层） | `job.json` |
 | `GET /v1/jobs/<id>/output?after=&max=` | 任务输出增量 | `JobOutput` | `job-output.json` |
-| `POST /v1/jobs/<id>/cancel` | 取消（仅升级类任务在 `wait_idle` 阶段可取消，其余 501） | 202 `OkResponse` / 501 | — |
+| `POST /v1/jobs/<id>/cancel` | 取消（仅升级类任务在 `wait_idle` 阶段、新建站点任务在拷程序的阶段可取消，其余 501） | 202 `OkResponse` / 501 | — |
 | `POST /v1/queue/pause`、`/v1/queue/resume` | 增量同步关 / 开 | `QueueSwitch` | `queue-switch.json` |
 | `GET /v1/dbnums` | 库列表 | `DbnumList` | `dbnums.json` |
 | `GET /v1/rooms?fresh=` | 房间清单（按需读，不进状态轮询）〔新增〕 | `RoomList` | `rooms.json` |
@@ -143,7 +145,7 @@
 
 `AgentInfo`：`agent`、`instance`（这次运行的标识，`<启动时刻>-<进程号>`；变了 = 代理重启过）、`name`、`root`、`stack_version`、`agent_started_at`、`listen`（实际在听的地址）、`caps`、`backend`（「真实服务（stack）」/「模拟数据」，同 `StackDriver::source_label`）、`mock`。
 
-`caps` 现有：`status.long_poll`、`status.summary`、`logs`、`logs.wait`、`notices`、`jobs`、`jobs.output`、`jobs.cancel`、`queue`、`dbnums`、`rooms`（有 `GET /v1/rooms`；给不给得出清单看那个端点答复里的 `state`，见 6.11）、`config`、`config.project`、`config.services`、`services.versions`、`services.push`、`fs.probe`、`refresh`、`upgrade.v1`、`upgrade.skip_installed`（收升级清单时只要这次要换、盘上又没有的内容，现状里多给 `installed_sha256`、`release_json_sha256`，见 `docs/UPGRADE-DESIGN.md` 4.1、4.4）；当后端支持单服务停起时含 `jobs.stop_single`；mock 身份另有 `debug.fault`、`debug.fixture`。老面板据此知道新代理多了什么。
+`caps` 现有：`status.long_poll`、`status.summary`、`logs`、`logs.wait`、`notices`、`jobs`、`jobs.output`、`jobs.cancel`、`queue`、`dbnums`、`rooms`（有 `GET /v1/rooms`；给不给得出清单看那个端点答复里的 `state`，见 6.11）、`config`、`config.project`、`config.services`、`services.versions`、`services.push`、`fs.probe`、`refresh`、`upgrade.v1`、`upgrade.skip_installed`（收升级清单时只要这次要换、盘上又没有的内容，现状里多给 `installed_sha256`、`release_json_sha256`，见 `docs/UPGRADE-DESIGN.md` 4.1、4.4）；当后端支持单服务停起时含 `jobs.stop_single`；mock 身份另有 `debug.fault`、`debug.fixture`；管得了多个站点的代理另有 `sites.v1`（6.12）。老面板据此知道新代理多了什么。
 
 ### 3.3 `GET /v1/status?since=<seq>&summary=0|1`
 
@@ -237,6 +239,8 @@
 
 `args` 没用到的字段不写（序列化时省掉）。`note` 原样进审计（截到 500 字）。
 
+任务种类还有一种 `create_site`（新建站点），不从这里收：它要的不只是任务参数（还有四个端口等服务设置），入口是 `POST /v1/sites`（6.12.1）。`POST /v1/jobs` 带 `kind = create_site` 回 400 `bad_request`。
+
 危险操作名单按设计第 10 节第 9 条：`down`、`down -Force`、`stop`、运行中的 `restart`、`init`、`configure`、`upgrade`、`rollback`、`upgrade_agent`；`up`、`start`、`doctor`、队列开关只记审计。**没带 `confirm: true` 回 409 `confirm_required`**〔出入：设计 4.4 写的是 400，按派工改成 409〕，也进审计（`result = confirm_required`）。
 
 代理先在自己这里判断，判过了才交给后端（`BackendCommand`），顺序：
@@ -258,14 +262,14 @@
 | `running` | 后端发了 `JobStarted` |
 | `done` | 后端发了 `JobFinished`：看 `exit_code`（`down` 后端在忙时是 6、什么都没停，原因在 `busy_reasons[]`；`doctor` 有问题时是 4，报告在 `result.doctor`） |
 | `rejected` | 后端没接：没开始就发了非「成功」的提示（例如「另一个任务在跑」「不能单独重启」），原因在 `message`，`exit_code` 是 `null` |
-| `cancelled` | 已取消（仅升级类任务在 `wait_idle` 等待后端空闲阶段取消时落此状态，已恢复增量同步） |
+| `cancelled` | 已取消：升级类任务在 `wait_idle` 等待后端空闲阶段取消时落此状态（已恢复增量同步）；新建站点任务在拷程序的阶段取消时也落此状态（这次建的文件夹已经删掉，6.12.1） |
 | `lost` | 代理重启过、不知道结果；或者收下 120 秒后端还没开始 |
 
 〔出入〕设计只有 `running` / `done` / `cancelled` / `lost`；`queued`、`rejected` 是代理把「HTTP 当场回答」和后端的事件流对上时要的。
 
 `configure` 是两步：写 `[project]` 成功（退出码 0）后自动跑 `doctor`，整个算一个任务：`exit_code` 是 doctor 的，`message` 是「配置已保存；<doctor 的话>」，报告在 `result.doctor`。〔出入〕设计说「回自动跑的 doctor 的 `job_id`」，这里是同一个任务号。
 
-起停类任务（`up`、`down`、`start`、`stop`、`restart`）在跑时带 `progress { done, total, step }`：从服务状态推出来（不解析文字输出）——`total` 是要动的服务数，`done` 是已经到目标状态的，`step` 是正在等的那个服务。
+起停类任务（`up`、`down`、`start`、`stop`、`restart`）在跑时带 `progress { done, total, step }`：从服务状态推出来（不解析文字输出）——`total` 是要动的服务数，`done` 是已经到目标状态的，`step` 是正在等的那个服务。新建站点任务（`create_site`）在跑时也带 `progress`，是它自己报的：`total` 是要拷的文件数，`done` 是已经拷完的，`step` 是正在做的那一步（6.12.1）。
 
 ### 5.3 任务对象 `JobInfo`
 
@@ -274,7 +278,7 @@
 - `GET /v1/jobs/<id>`：`JobDetail` = `schema` + `agent_version` + 任务字段平铺（同设计 4.4 的样例）。代理内存里留最近 50 个，更老的 404。
 - `GET /v1/jobs?limit=20`：`JobList { jobs[] }`，新的在前，`limit` 1–50。
 - `GET /v1/jobs/<id>/output?after=&max=`：`JobOutput { job_id, state, from, next, reset, more, lines[] }`，游标同 1.3（`after` 缺省 0 = 从头）。读回的老任务第一次被问到时从文件里读。
-- `POST /v1/jobs/<id>/cancel`：仅升级类任务（`upgrade`、`rollback`、`upgrade_agent`）在等待后端空闲（`wait_idle`）这一安全可中断阶段可取消（只要令牌、不要签名，恢复增量同步并标 `cancelled`，回 202 `OkResponse`）；其余任务或已进入停服/换文件阶段一律回 501 `not_supported`（`up` 按设计本来就不许取消），均进审计。
+- `POST /v1/jobs/<id>/cancel`：仅升级类任务（`upgrade`、`rollback`、`upgrade_agent`）在等待后端空闲（`wait_idle`）这一安全可中断阶段可取消（只要令牌、不要签名，恢复增量同步并标 `cancelled`，回 202 `OkResponse`）；新建站点任务（`create_site`）在拷程序的阶段可取消（只要令牌，回 202 `OkResponse`；任务停下来、删掉这次建的文件夹之后标 `cancelled`，6.12.1）；其余任务或已进入停服/换文件阶段一律回 501 `not_supported`（`up` 按设计本来就不许取消），均进审计。
 
 落盘：`<根>\run\gui\jobs\<编号>.log`（一行一条：`HH:MM:SS.mmm<Tab>级别<Tab>正文`）和 `<编号>.result.json`（就是 `JobInfo`，收下时写一份、每次状态变化重写，先写 `.tmp` 再改名）。代理重启后读回最近 50 个，还是 `queued` / `running` 的标成 `lost`。〔出入〕设计写的文件名是 `<编号>-<命令>.out.log`，按派工用 `<编号>.log`。
 
@@ -434,8 +438,8 @@
 
 - `<名字>` 是站点名字（= 工程名）按 UTF-8 做百分号编码之后的**一段**（网页用 `encodeURIComponent`）。代理先按 `/` 切分、再解这一段；这一段里 `+` 就是加号，不当空格。解不出来（`%` 后面不是两位十六进制，或者解出来不是 UTF-8）回 400 `bad_request`。
 - 名字不分大小写，不管首尾空白。不是这台机器上的站点回 404 `site_not_found`——和 `not_found` 分开：不认这种路径的老代理回的是 `not_found`。先认站点、再认端点：站点不在时，后面的端点有没有都回 `site_not_found`。
-- `<名字>` 后面不能是空的：`/v1/sites/<一段>` 不是带站点的写法（这一层留给代理自己的接口），现在回 404 `not_found`。
-- 鉴权、方法、请求体（含大小上限）、应答都和去掉站点之后的那个路径一样（一律先过鉴权，再认站点名字；不带令牌时站点在不在都是 401）。`/v1/ping`（不要令牌，答的是代理自己）和 `/v1/sites` 自己没有带站点的写法，带了回 404 `not_found`。
+- `<名字>` 后面不能是空的：`/v1/sites/<一段>` 不是带站点的写法，这一层留给代理自己的接口。现在有 `/v1/sites/new-defaults` 一个（6.12.1），别的回 404 `not_found`。名字正好叫 `new-defaults` 的站点照样用带站点的写法找（`/v1/sites/new-defaults/status` 是它的状态）。
+- 鉴权、方法、请求体（含大小上限）、应答都和去掉站点之后的那个路径一样（一律先过鉴权，再认站点名字；不带令牌时站点在不在都是 401）。`/v1/ping`（不要令牌，答的是代理自己）和 `/v1/sites`、`/v1/sites/new-defaults` 自己没有带站点的写法，带了回 404 `not_found`。
 - 推包签名（6.8 的 `svc_push:<METHOD> <路径>…`）里的路径是请求行里原样的那一条：带站点的写法连 `/v1/sites/<名字>` 一起签，名字按发来时的写法（不解码、不改大小写）。所以签给一个站点的请求不能挪到另一个站点，也不能在带站点和不带站点两种写法之间互换。审计里记的也是原样的路径。
 - 默认站点配置过之后有名字，带它的名字和不带是一回事；没配置时它没有名字，只能用不带站点的路径。
 - 认名字的顺序：先认登记的站点（默认站点以外的，按登记的名字），再看是不是默认站点现在的名字。
@@ -452,7 +456,7 @@
 | `version` | 这个站点装的程序版本（它自己那份 `release.json` 里的 `version`）；不知道是空串 |
 | `services` | `{ enabled, ok }`：启用了几个服务、其中几个正常（按代理最近一次采到的状态）；还没采到是 `null`，不是 0 |
 
-只认 `GET`，其余方法 405 并带 `Allow: GET`。读清单不改任何站点的状态序号。
+`/v1/sites` 认 `GET`（读清单）和 `POST`（新建站点，6.12.1），其余方法 405 并带 `Allow: GET, POST`。读清单不改任何站点的状态序号。
 
 **代理起来时照登记表建站点**：登记表是 `<根>\sites\sites.toml`。文件夹在的站点各自建起来，各有自己的后端、状态序号、日志、提示和任务表，互不相干：任务号各站点各编各的，任务文件在站点自己的 `run\gui\jobs\` 下，一个站点有任务在跑不挡另一个站点收任务。
 
@@ -464,9 +468,92 @@
 
 **`GET /v1/info` 带站点**：`name`、`root`、`stack_version`、`backend`、`mock` 说的是那个站点；`caps` 是带着这个站点的路径能用的那些——默认站点以外的站点不报 `services.versions`、`services.push`、`upgrade.v1`、`upgrade.skip_installed`，`jobs.stop_single`、`debug.*` 看它自己的后端。其余字段说的是代理自己，带哪个站点都一样。`/v1/fs/probe`、`/v1/e3d/*` 问的是这台机器，带哪个站点答的也都一样。
 
-**能力**：`caps` 里有 `sites.v1` 才表示这台代理能新建站点。**这一版还不报**：新建站点的接口还没有；登记表里已经有的站点照样列出来，也能用带站点的路径找到。新建站点的接口和它的错误码做出来时再补进本节。另外，起代理时没带「给别的站点造后端」那一手的（只看不管的运行方式），只有默认站点一个，登记表里有别的站点也不管。
+**能力**：`caps` 里有 `sites.v1` 表示这台代理管得了多个站点：能新建站点（6.12.1），带站点的路径能指到默认站点以外的站点。这一项说的是代理，带着哪个站点问 `/v1/info` 都一样。起代理时没带「给别的站点造后端」那一手的（只看不管的运行方式）不报这一项：它只有默认站点一个，登记表里有别的站点也不管，新建站点的两个接口回 501 `not_supported`。
 
 **新旧混用**：老代理没有这些路径（404 `not_found`），`caps` 里也没有 `sites.v1`，客户端按「只有一个站点」处理，和今天一样。
+
+### 6.12.1 新建站点：`GET /v1/sites/new-defaults`、`POST /v1/sites`〔新增〕
+
+在这台机器上再建一个站点：在 `<根>\sites\` 下新建一个文件夹，照安装根那份 `release.json` 的清单拷一份程序进去，在里面生成它自己的配置，再登记到 `<根>\sites\sites.toml`。**只写两处**：新站点自己的文件夹、登记表。别的站点（含默认站点）的文件一个字节都不改；重名、撞端口、文件夹已经在了、磁盘不够、路径过长一律拒绝并说明原因，不覆盖、不合并、不自动改名。
+
+两个接口答的都是代理自己，没有带站点的写法。`caps` 里有 `sites.v1` 的代理才有：只管默认站点一个的代理回 501 `not_supported`，更老的代理回 404 或 405。鉴权同别的接口；免令牌模式（6.10）下 `GET /v1/sites/new-defaults` 和别的只读接口一样放行，`POST /v1/sites` 照旧要令牌。
+
+**`GET /v1/sites/new-defaults`**：`NewSiteDefaults`，样例 `site-new-defaults.json`。给向导预填用，只读。里面的值都不取自任何已有站点的配置：
+
+| 字段 | 说明 |
+|---|---|
+| `can_create` | 这台机器能不能新建站点。只说一时半会儿不会变的情况：是不是发布包装出来的、磁盘够不够、登记表读不读得懂。有任务在跑、正在升级这类一会儿就过去的不算在内，提交时才说 |
+| `reason`、`message` | `can_create` 是 `false` 时，`reason` 是错误码（`not_managed`、`disk_full`，登记表读不懂是 `internal`），`message` 是给人看的原因；否则都是空串 |
+| `ports` | 建议的一组端口 `{ database, backend, rs_server, frontend }`：从缺省的 8009、8022、9098、3100 起，整组每次加 100，取头一组和各站点的端口、受保护端口、代理自己的端口都不冲突的（真实部署上还要这四个端口现在没有别的程序在听）；找不到是 `null` |
+| `loopback_only`、`e3d_version`、`mdb`、`room_enabled` | 发布包带的缺省配置（`stack.default.toml`）里的值 |
+| `disk_needed_bytes` | 拷一份程序要的磁盘空间：清单里各文件现在的大小之和，加 256 MiB 余量；算不出来是 0 |
+| `disk_free_bytes` | 新站点所在的盘还剩多少；不知道是 0（不知道时不拦） |
+| `version` | 新站点会带的程序版本（安装根那份 `release.json` 里的 `version`）；不知道是空串 |
+
+只认 `GET`，其余方法 405 并带 `Allow: GET`。
+
+**`POST /v1/sites`**：请求体 `CreateSiteRequest`，样例 `site-create-request.json`：
+
+| 字段 | 说明 |
+|---|---|
+| `project` | 新站点的工程参数 `{ e3d_root, name, dir, code, mdb, e3d_version }`，写法和规矩同 `PUT /v1/config/project`。`name` 就是新站点的名字；`name`、`e3d_root`、`code`、`e3d_version` 不能空 |
+| `services` | 四个端口 `database`、`backend`、`rs_server`、`frontend` 和 `loopback_only`，可选的 `database_host`、`database_user`、`database_password`、`room_enabled`、`room_key_words`。写法和规矩同 `PUT /v1/config/services`（没有 `stack_name`、`reset_work`）。可选项没写的用发布包缺省配置里的值，不取任何已有站点的值 |
+| `start` | 建好之后接着向新站点提交一个 `up` 任务 |
+| `check_only` | 只校验、不新建（向导在提交前用它指出冲突） |
+| `note` | 备注，进审计和任务的 `note`（截到 500 字） |
+
+数据库口令（`services.database_password`）只写进新站点自己的 `stack.toml`：任务记录、任务输出、提示、审计、代理日志和任何应答里都没有它，也不会写进别的站点的任何文件。
+
+**校验**都在动磁盘之前，按下表的顺序，哪一项不过就拒绝，这时磁盘上没有新增或改动：
+
+| 情况 | 应答 |
+|---|---|
+| 请求体认不出来 | 400 `bad_request` |
+| 名字不合法：空的、超过 64 个字、带引号 / 斜杠 / 控制字符 | 400 `site_name_invalid` |
+| 工程参数、服务设置不合规矩：必填的四项有空的、`code` 不是整数、端口是 0、四个端口有重复、主机 / 用户 / 房间关键字不合规矩 | 400 `bad_request` |
+| 正在升级或换回（整包升级、换回、升级代理、单服务升级和换回）：这期间安装根里的程序在被换 | 409 `upgrading`，带 `busy_job_id` |
+| 这台不是发布包装出来的部署：安装根没有读得懂的 `release.json`、清单里列的文件不在磁盘上、清单里没有 `stack.default.toml` | 409 `not_managed` |
+| 登记表读不懂 | 500 `internal`（登记表原样不动） |
+| 已经有同名的站点：不分大小写、不管首尾空白；登记了但文件夹不在的站点的名字也算 | 409 `site_exists` |
+| 名字推不出文件夹名（去掉结尾的点和空格之后什么都不剩） | 400 `site_name_invalid` |
+| 名字推出来的文件夹名已经登记给别的站点 | 409 `site_dir_exists` |
+| 新站点文件夹的完整路径有 180 个字符或更长 | 400 `site_path_too_long` |
+| `<根>\sites\` 下已经有这个文件夹（登没登记都算） | 409 `site_dir_exists` |
+| 工程代号已经被别的站点用了（都是数字时按数值比：`007` 和 `7` 是同一个） | 409 `site_code_taken` |
+| 端口和别的站点的服务端口、哪个站点的受保护端口、代理自己的端口冲突；真实部署上还有：现在正被别的程序占着。`message` 里逐个写明哪个端口、撞上了谁 | 409 `site_port_conflict` |
+| 磁盘空闲不够拷一份程序再加余量 | 507 `disk_full` |
+| 默认站点有任务在跑（新建任务记在默认站点的任务表里，一次只跑一个） | 409 `busy`，带 `busy_job_id` |
+
+别的站点占着什么，照各站点盘上的配置现读；默认站点另外还按代理最近一次采到的状态算（配置改了、服务还没照新配置重起时，新旧两边的都算占着）。
+
+- 带 `check_only: true`：校验同上。过了回 **200 `SiteCreateChecked`** `{ site, dir, disk_needed_bytes, disk_free_bytes }`，什么都不建；不过回和真正提交时一样的拒绝。
+- 不带 `check_only`、校验过了：收成一个任务，回 **202 `SiteCreateAccepted`** `{ job_id, job, site, dir }`，样例 `site-create-accepted.json`。`site` 是收拾过的名字（去掉了首尾空白），任务成功之后用 `/v1/sites/<site>/…` 找它；`dir` 是它在 `<根>\sites\` 下的文件夹名。
+
+**新建任务**（`kind = create_site`）记在**默认站点**的任务表里——提交时新站点还不存在。用不带站点的 `/v1/jobs/<id>`、`/v1/jobs/<id>/output` 看进度和输出。`label` 是「新建站点「<名字>」」，`args` 里只有 `project`。按顺序做：
+
+1. 建文件夹 `<根>\sites\<dir>\`，马上在里面放「正在创建」的标记（`.site-creating`，记着这一次任务的记号）。
+2. 照安装根 `release.json` 的清单把程序拷进去：按清单的顺序，`release.json` 自己最后拷；每个文件拷完再读回来核对。清单之外的东西（配置、数据、日志、运行记录）不拷。磁盘上的文件和清单里记的哈希不一样的（比如单独升级过的服务程序）照样拷，任务输出里提醒一句。**只有这一步可以取消。**
+3. 再对一遍名字、文件夹、工程代号、端口：拷程序要一阵子，这期间别的站点可能改了配置。
+4. 在新文件夹里生成它自己的 `stack.toml`：照拷过去的 `stack.default.toml` 生成，写上请求里的端口、服务设置和工程参数，`[stack] name` 写成站点名字，当时别的站点的端口和代理的端口并进它自己的 `[guard] protect_ports`。
+5. 登记到 `<根>\sites\sites.toml`，把站点建起来（它自己的后端、状态、日志、任务表），去掉标记。登记上了站点就算建成，从这里往后不再删任何东西。
+6. 请求带 `start: true` 的：替发起人向新站点提交一个 `up` 任务，记在新站点自己的任务表里（`by`、`note` 同新建任务，审计照常记 `job.up`）。提交不上不算新建失败，`message` 里写明要到这个站点里手动启动。
+
+任务在跑时带 `progress { done, total, step }`：`total` 是要拷的文件数（含 `release.json`），`done` 是已经拷完的，`step` 是「正在拷 <路径>」「程序拷完了」「正在生成配置、登记」。
+
+收场有三种，各在默认站点上发一条提示（4.2），提示的 `message` 和任务的一样：
+
+| 结果 | `state` / `exit_code` | 提示 | 磁盘 |
+|---|---|---|---|
+| 建好了 | `done` / 0 | `success`「站点已建好」 | 多了新站点的文件夹，登记表多一条 |
+| 没建成（拷贝出错、再对一遍时有了冲突、生成配置或登记出错、代理正在停） | `done` / 1 | `error`「新建站点没建成」 | 这次建的文件夹已经删掉 |
+| 取消了 | `cancelled` / `null` | `info`「新建站点已取消」 | 这次建的文件夹已经删掉 |
+
+- **取消**：`POST /v1/jobs/<id>/cancel`（不带站点），只在拷程序的那一步收（202 `OkResponse`），别的时候 501 `not_supported`。任务在下一个文件开始前、或者写完手上这一块之后停下。
+- **清理只删这一次建的那个文件夹**：删之前确认它是 `<根>\sites\` 下的一个真文件夹（不是链接）、里面有「正在创建」的标记、标记里的记号是这一次任务的，对不上就不删。`<根>\sites\` 这个文件夹要是这一次才建出来的、清完又空了，也一并删掉——磁盘回到新建之前的样子。别的站点的文件、没有标记的文件夹一概不动。
+- **代理中途停了**（或者清理时有文件被占着、没删干净）：没建完的文件夹带着标记留在原地。代理下次起来、开始收请求之前收拾：`<根>\sites\` 下带着标记的文件夹，没登记的整个删掉，已经登记的只去掉标记，代理日志各记一条。
+- 建好的站点和别的站点一样：列在 `GET /v1/sites` 的最后，用带站点的路径启停、看状态和日志。
+
+**审计**（第 7 节）：`action` 是 `site.create`，没有 `site` 一项（这是对代理自己的操作）。收下的 `result` 是 `accepted`，带 `job_id`，`args` 是 `{ name, dir, project, database, backend, rs_server, frontend, loopback_only, database_host, database_user, database_password_updated, room_enabled, room_key_words, start, note }`——口令只记给没给。被拒绝的 `result` 是错误码，`args` 只有 `{ name, code, ports }`（请求里要的名字、工程代号、四个端口）。带 `check_only` 的请求，过没过都不记。
 
 ---
 
@@ -476,7 +563,7 @@
 - **防火墙、登录自启**（安装类子命令，不过网）：`open-firewall`、`install-autostart`、`uninstall-autostart` **缺省只打印**要执行的命令（`--dry-run` 同义），加 `--apply` 才执行。`open-firewall` 的规则只放入站 TCP 本端口、只限代理的 exe、只在 Domain / Private，对方地址缺省本网段 `remoteip=localsubnet`；`--remote-ip <网段>` 可以换成具体的地址、网段、范围，`any`、`/0`、比 IPv4 /8（IPv6 /7）还宽的都不收——没有「不限地址」。
 - **令牌**：第一次起来时生成（32 字节系统随机数，base64url 不带 `=`，43 个字），写 `<根>\run\gui\agent.token`：先建空文件、`icacls /inheritance:r /grant:r *<当前账户 SID>:(F)`，再写内容、改名就位〔出入：设计写 `:R`；这里给当前账户 `(F)`，换令牌要改写文件；别的账户一样没有任何权限〕。内存里只留 SHA-256，比较是常量时间（`subtle`）。令牌文件换了（`rotate-token`）代理自己重读，旧令牌立刻 401。令牌不进日志、不进审计、`Debug` 打成 `••••`。
 - **401**：按来源 IP 轻量令牌桶限流（桶内短延迟、超阈值后立即拒绝不阻塞连接槽位），记审计（刷屏时每 20 次记一次）。
-- **审计**：`<根>\logs\gui\agent-audit.jsonl`，一行一个 JSON `{ t, from_ip, client, action, args, job_id, confirm, result }`；满 10 MB 改名 `.1`（盖掉旧的 `.1`）。请求是带着某个登记的站点来的（6.12），`client` 后面多一个 `site`（登记的名字）；对默认站点的操作没有这一项，写出来和只有一个站点时一样。`action`：`job.<kind>`（含被 400 / 409 / 501 挡下的，`result` 写原因）、`job.cancel`、`queue.pause` / `queue.resume`、`debug.fault` / `debug.fixture`、`auth.401`、`site.default_only`（只对默认站点开放的写接口被带着别的站点来调，`args` 是方法和路径）。`args` 是请求里的 `args`（没有口令）。
+- **审计**：`<根>\logs\gui\agent-audit.jsonl`，一行一个 JSON `{ t, from_ip, client, action, args, job_id, confirm, result }`；满 10 MB 改名 `.1`（盖掉旧的 `.1`）。请求是带着某个登记的站点来的（6.12），`client` 后面多一个 `site`（登记的名字）；对默认站点的操作没有这一项，写出来和只有一个站点时一样。`action`：`job.<kind>`（含被 400 / 409 / 501 挡下的，`result` 写原因）、`job.cancel`、`queue.pause` / `queue.resume`、`debug.fault` / `debug.fixture`、`auth.401`、`site.default_only`（只对默认站点开放的写接口被带着别的站点来调，`args` 是方法和路径）、`site.create`（新建站点，含被拒绝的，`result` 写原因；`args` 见 6.12.1）。`args` 是请求里的 `args`（没有口令：新建站点只记给没给口令）。
 - **能做的事的上限**：只会把白名单命令交给后端（第 5 节那张表）、读白名单文件、探路径（不列目录）、转发队列开关。没有「执行任意命令」「读任意文件」「写任意配置」的接口。
 - 代理自己的日志：`<根>\logs\gui\agent.log`（满 10 MB 改名 `.1`），也进 `agent` 日志来源。
 
@@ -503,7 +590,7 @@
 | 7 | 任务状态 `running` / `done` / `cancelled` / `lost` | 多 `queued`、`rejected` | 代理先收下、再看后端接不接 |
 | 8 | `PUT /v1/config/project` 回自动 `doctor` 的 `job_id` | 同一个任务号，`configure` 两步做完才结束，报告在 `result.doctor`；请求体多 `confirm` | 一个确认框对一个任务 |
 | 9 | 任务输出 `run\gui\jobs\<编号>-<命令>.out.log` | `<编号>.log` + `<编号>.result.json` | 派工单 |
-| 10 | `POST /v1/jobs/<id>/cancel` 能取消（`up` 除外） | 仅升级类任务在 `wait_idle` 等待空闲阶段可取消，其余回 501 | `wait_idle` 可安全回退队列开关，其余阶段不可中断 |
+| 10 | `POST /v1/jobs/<id>/cancel` 能取消（`up` 除外） | 仅升级类任务在 `wait_idle` 等待空闲阶段、新建站点任务在拷程序的阶段可取消，其余回 501 | `wait_idle` 可安全回退队列开关，拷程序时停下来只要删掉这次建的文件夹；其余阶段不可中断 |
 | 11 | `stop` / `restart` 等丙路 `-Service`，没有前回 501 | 由 `can_stop_single_service()` 决定；真实模式可放开但受 `dependents` 运行检查保护 | 安全停服且保留兼容 |
 | 12 | 没有 | 新增 `/v1/notices`、快照 `notice_seq` | `UiEvent::Notice` 要有去处 |
 | 13 | 没有 | 新增 `/v1/refresh` | `Command::RefreshNow` |
@@ -520,4 +607,4 @@
 | 24 | `summary=1` 只有套名、服务、磁盘 | 摘要的 `stack` 多 `first_run`、`lock_command` | 后台那几台分得出「未配置」「启动中」（fleet-ui 20:50 的请求） |
 | 25 | 没有 | mock 的 `/v1/ping` 能报别的 `schema`（6.7） | 自检要测得到「老代理」那句 |
 | 26 | 没有 | 新增 `GET /v1/rooms`（6.11）、`caps` 的 `rooms`、`backend.room_generation` | 网页的「房间」页要一份按需读的清单；不进状态轮询，读清单不拖慢状态刷新（Spec 038） |
-| 27 | 没有 | 新增 `GET /v1/sites`、带站点的路径写法 `/v1/sites/<名字>/…`（6.12）、能力名 `sites.v1`、错误码 `site_not_found` | 一台机器多个站点、按工程名区分（Spec 042）；不带站点的路径仍指默认站点，老客户端不受影响 |
+| 27 | 没有 | 新增 `GET /v1/sites`、带站点的路径写法 `/v1/sites/<名字>/…`（6.12）、新建站点 `POST /v1/sites` 与 `GET /v1/sites/new-defaults`、任务种类 `create_site`（6.12.1）、能力名 `sites.v1`、站点这一组错误码 | 一台机器多个站点、按工程名区分（Spec 042）；不带站点的路径仍指默认站点，老客户端不受影响 |

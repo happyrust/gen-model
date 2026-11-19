@@ -1,6 +1,7 @@
-//! 一台机器上的多个站点：名字和文件夹名的规则、登记表、占用表（规范 042）。
+//! 一台机器上的多个站点：名字和文件夹名的规则、登记表、占用表，以及新建站点时动磁盘的那几步（规范 042）。
 //!
-//! 这里是纯逻辑，不碰网络：写的只有登记表，读的还有各站点自己的 `stack.toml`。接口和新建流程在别处，都建在这上面。
+//! 这里不碰网络，也不管接口和任务（那些在 `server.rs`，都建在这上面）。写的只有两处：登记表，和正在新建的那个站点自己的文件夹；
+//! 读的还有各站点自己的 `stack.toml`，以及安装根的发布清单和清单里列的程序文件。
 //!
 //! - **默认站点**就是安装根，不进登记表。它的名字随时取自它自己的 `[project] name`，还没配置时是空的。
 //!   所以现有的安装不需要做任何迁移。
@@ -14,9 +15,11 @@ use std::path::{Path, PathBuf};
 use deploy_dash_proto as proto;
 use proto::SvcName;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::config::site_paths;
 use crate::stackcfg;
+use crate::upgrade_store;
 
 /// 安装根下放其它站点的文件夹。
 pub const SITES_DIR: &str = "sites";
@@ -30,6 +33,11 @@ pub const MAX_NAME_CHARS: usize = 64;
 pub const MAX_SITE_PATH_CHARS: usize = 180;
 /// 建议端口时，整组每次往后挪这么多。
 pub const PORT_STEP: u16 = 100;
+/// 正在新建、还没建完的站点文件夹里的标记文件。文件夹一建出来就放，登记完才删。
+/// 清理靠它确认「这个文件夹是新建任务建的、还没建完」：没有它的文件夹一概不删。
+pub const CREATING_MARKER: &str = ".site-creating";
+/// 新建站点时，除了要拷的那份程序之外还要留出的空闲（配置、日志、任务记录要地方）。
+pub const NEW_SITE_DISK_MARGIN: u64 = 256 * 1024 * 1024;
 
 const REGISTRY_HEADER: &str = "# 这台机器上除安装根以外的站点。由部署面板的代理维护，不要手改。\n";
 
@@ -81,12 +89,22 @@ pub enum SiteError {
     Ports(Vec<PortConflict>),
     /// 登记表读不了、读不懂、写不进去。
     Registry(String),
+    /// 安装根不是一份能照着拷的程序：没有读得懂的 `release.json`、清单不合规矩，或者清单里列的文件不在。
+    NotManaged(String),
+    /// 磁盘空闲不够拷一份程序再加余量。单位是字节。
+    DiskFull { need: u64, free: u64 },
+    /// 新建时动磁盘出了错：建不了文件夹、放不进标记。
+    Create(String),
 }
 
 impl fmt::Display for SiteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SiteError::NameInvalid(msg) | SiteError::Registry(msg) => f.write_str(msg),
+            SiteError::NameInvalid(msg) | SiteError::Registry(msg) | SiteError::NotManaged(msg) | SiteError::Create(msg) => f.write_str(msg),
+            SiteError::DiskFull { need, free } => {
+                const MB: u64 = 1024 * 1024;
+                write!(f, "磁盘空间不够：新站点要拷一份程序，连余量要 {} MB，现在只剩 {} MB", need.div_ceil(MB), free / MB)
+            }
             SiteError::NameTaken { name } => write!(f, "已经有叫「{name}」的站点（名字不分大小写）"),
             SiteError::CodeTaken { code, by } => write!(f, "工程代号 {code} 已经被{by}用了"),
             SiteError::DirExists { dir } => write!(f, "文件夹已经在了：{SITES_DIR}\\{dir}。不复用、不覆盖：换个名字，或者先把它挪走"),
@@ -398,6 +416,8 @@ pub enum PortOwner {
     Site { site: String, is_default: bool, svc: SvcName },
     /// 某个站点配置里的受保护端口。
     Protected { site: String, is_default: bool },
+    /// 不在占用表里，但现在正被这台机器上别的程序占着。只有新建站点前的校验会报这一种。
+    Busy,
 }
 
 /// 一条端口冲突：哪个服务想用哪个端口，撞上了谁。
@@ -417,12 +437,13 @@ impl fmt::Display for PortConflict {
             PortOwner::Agent => write!(f, "{svc}端口 {port} 是代理自己在听的端口"),
             PortOwner::Site { site, is_default, svc: other } => write!(f, "{svc}端口 {port} 已经是{}的{}端口", site_title(site, *is_default), other.title()),
             PortOwner::Protected { site, is_default } => write!(f, "{svc}端口 {port} 在{}的受保护端口名单里", site_title(site, *is_default)),
+            PortOwner::Busy => write!(f, "{svc}端口 {port} 现在正被别的程序占着"),
         }
     }
 }
 
 /// 两个工程代号算不算同一个：去掉空白后一样，或者都是数字且数值一样（`007` 和 `7`）。空的和谁都不同。
-fn same_code(a: &str, b: &str) -> bool {
+pub fn same_code(a: &str, b: &str) -> bool {
     let (a, b) = (a.trim(), b.trim());
     if a.is_empty() || b.is_empty() {
         return false;
@@ -458,10 +479,45 @@ pub fn occupancy(install_root: &Path, reg: &Registry, agent_port: u16) -> Occupa
     Occupancy { agent_port, sites }
 }
 
+/// 一个站点最近一次采到的状态里的工程名、工程代号和四个端口（顺序同 `SvcName::ALL`）。状态里没有的，字串是空的、端口是 0。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SeenSite {
+    pub name: String,
+    pub code: String,
+    pub ports: [u16; 4],
+}
+
 impl Occupancy {
     /// 默认站点在 `sites` 里的下标。
     pub fn default_index(&self) -> Option<usize> {
         self.sites.iter().position(|s| s.is_default)
+    }
+
+    /// 把默认站点「现在实际跑着的样子」也算进占用表。`seen` 取自代理最近一次采到的状态。
+    ///
+    /// 平时它和盘上的配置一样，什么都不加。不一样有两种情况：配置改了、服务还没照新配置重起（旧的还占着）；
+    /// 模拟数据（工程名、代号、端口只在状态里，盘上没有）。这时两边的都算默认站点占着：盘上没写的名字、代号用状态里的补上，
+    /// 状态里另有的再记一条。带站点的路径认默认站点时也是状态优先，所以新站点不能和状态里的名字重。
+    ///
+    /// 只在新建站点时用（`me` 是 `None`）。默认站点改自己的配置时不要加：多记的那一条会被当成别的站点。
+    pub fn note_default_seen(&mut self, seen: &SeenSite) {
+        let Some(i) = self.default_index() else { return };
+        let (name, code) = (seen.name.trim(), seen.code.trim());
+        let on_disk = &mut self.sites[i];
+        if on_disk.name.is_empty() {
+            on_disk.name = name.to_string();
+        }
+        if on_disk.code.is_empty() {
+            on_disk.code = code.to_string();
+        }
+        let same = (name.is_empty() || same_name(&on_disk.name, name))
+            && (code.is_empty() || same_code(&on_disk.code, code))
+            && seen.ports.iter().all(|p| *p == 0 || on_disk.ports.contains(p));
+        if same {
+            return;
+        }
+        let title = if name.is_empty() { on_disk.name.clone() } else { name.to_string() };
+        self.sites.push(SiteClaim { name: title, is_default: true, code: code.to_string(), ports: seen.ports, protect_ports: Vec::new() });
     }
 
     /// 叫这个名字的站点在 `sites` 里的下标（不分大小写）。
@@ -579,8 +635,568 @@ pub fn plan_new_site(install_root: &Path, reg: &Registry, occ: &Occupancy, raw_n
     Ok(NewSitePlan { name, dir, root })
 }
 
+// ───────────────────────── 新建站点：先查，什么都不写 ─────────────────────────
+
+/// 要拷的一个文件（安装根发布清单里的一条）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyItem {
+    /// 相对安装根的路径，用 `/` 分隔。
+    pub path: String,
+    /// 发布清单里记的哈希。磁盘上的那份可能不一样（比如单独升级过的服务程序）：照样拷，拷完说一声。
+    pub sha256: String,
+    /// 磁盘上现在的大小。
+    pub bytes: u64,
+}
+
+/// 新建站点要拷的东西：安装根的 `release.json` 里列出的文件，加上 `release.json` 本身。
+///
+/// 清单之外的（配置、数据、日志、运行记录）不在里面：`stack.toml` 和运行目录进不了发布清单
+/// （[`upgrade_store::check_rel_path`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyPlan {
+    /// 清单里列的文件，按清单的顺序。不含 `release.json`。
+    pub files: Vec<CopyItem>,
+    /// 合计字节数，按磁盘上现在的大小算，含 `release.json`。
+    pub bytes: u64,
+    /// 这份程序的版本（`release.json` 的 `version`）。
+    pub version: String,
+}
+
+impl CopyPlan {
+    /// 一共要拷几个文件（含 `release.json`）。
+    pub fn total(&self) -> usize {
+        self.files.len() + 1
+    }
+}
+
+/// 安装根这份程序能不能照着拷一份：读它的发布清单，逐个看清单里的文件在不在。只读。
+///
+/// 没有读得懂的 `release.json`（不是发布包装出来的部署，比如开发环境）、清单不合规矩、清单里列的文件不在磁盘上、
+/// 清单里没有缺省配置，都不许新建：照着拷出来的会是一份不完整的程序。
+pub fn load_copy_plan(install_root: &Path) -> Result<CopyPlan, SiteError> {
+    let refuse = |why: String| SiteError::NotManaged(format!("不能新建站点：{why}"));
+    let Some(manifest) = upgrade_store::installed_manifest(install_root) else {
+        return Err(refuse("安装文件夹里没有读得懂的 release.json（这份部署不是发布包装出来的），没法知道一份程序是哪些文件".into()));
+    };
+    if manifest.files.is_empty() {
+        return Err(refuse("release.json 里一个文件都没列".into()));
+    }
+    upgrade_store::check_manifest_paths(&manifest).map_err(|e| refuse(format!("release.json 里有不合规矩的一条（{e}）")))?;
+    let mut files = Vec::with_capacity(manifest.files.len());
+    let mut bytes = 0u64;
+    let mut has_default_config = false;
+    for f in &manifest.files {
+        let lower = f.path.to_ascii_lowercase();
+        if lower == CREATING_MARKER || lower.strip_prefix(SITES_DIR).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) {
+            return Err(refuse(format!("release.json 里列的 {} 落在多站点自己用的位置上", f.path)));
+        }
+        has_default_config |= lower == "stack.default.toml";
+        let src = upgrade_store::safe_join(install_root, &f.path).map_err(|e| refuse(format!("release.json 里有不合规矩的一条（{e}）")))?;
+        let len = match std::fs::symlink_metadata(&src) {
+            Ok(md) if md.is_file() => md.len(),
+            _ => {
+                return Err(refuse(format!(
+                    "release.json 里列的 {} 不在磁盘上（或者不是普通文件），这份程序不完整。先把它补齐（重新升级一次），再新建站点",
+                    f.path
+                )));
+            }
+        };
+        bytes = bytes.saturating_add(len);
+        files.push(CopyItem { path: f.path.clone(), sha256: f.sha256.clone(), bytes: len });
+    }
+    if !has_default_config {
+        return Err(refuse("release.json 里没有列 stack.default.toml，新站点的配置要照它生成".into()));
+    }
+    let release_json = std::fs::metadata(install_root.join("release.json")).map(|m| m.len()).unwrap_or(0);
+    let version = manifest.release.map(|r| r.version.trim().to_string()).unwrap_or_default();
+    Ok(CopyPlan { files, bytes: bytes.saturating_add(release_json), version })
+}
+
+/// 新建请求里和「占不占」有关的几样。
+#[derive(Debug, Clone, Copy)]
+pub struct NewSiteAsk<'a> {
+    /// 站点名字（= 工程名），还没收拾过的。
+    pub name: &'a str,
+    /// 工程代号。
+    pub code: &'a str,
+    /// 四个端口，顺序同 `SvcName::ALL`。
+    pub ports: [u16; 4],
+}
+
+/// 校验过了之后手里有的东西。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSiteCheck {
+    /// 新站点叫什么、放哪。
+    pub plan: NewSitePlan,
+    /// 要拷的文件。
+    pub copy: CopyPlan,
+    /// 校验那一刻的占用表（新站点不在里面）。
+    pub occupancy: Occupancy,
+    /// 要有这么多空闲：要拷的字节数加余量。
+    pub disk_needed: u64,
+    /// 磁盘现在的空闲；0 = 查不到（查不到不拦）。
+    pub disk_free: u64,
+}
+
+/// 第一步：新建站点前的全部校验。只读磁盘，什么都不写；哪一项不过就拒绝。
+///
+/// 按顺序：安装根是一份能照着拷的程序；登记表读得懂；名字合法、没有重名、文件夹不在、路径不过长
+/// （[`plan_new_site`]）；工程代号没人用；四个端口不和别的站点、代理、受保护端口冲突，现在也没有别的程序占着；
+/// 磁盘空闲够拷一份程序再加余量。
+///
+/// 碰网络、碰系统、看运行状态的几样由调用方给，这里不碰：`default_seen` 是默认站点最近一次采到的状态
+/// （[`Occupancy::note_default_seen`]；还没采到给 `None`）；`port_in_use` 说一个端口现在是不是被别的程序占着；
+/// `disk_free` 说一个文件夹所在的盘还剩多少字节（0 = 查不到）。
+pub fn check_new_site(
+    install_root: &Path,
+    agent_port: u16,
+    ask: &NewSiteAsk<'_>,
+    default_seen: Option<&SeenSite>,
+    port_in_use: &dyn Fn(u16) -> bool,
+    disk_free: &dyn Fn(&Path) -> u64,
+) -> Result<NewSiteCheck, SiteError> {
+    let copy = load_copy_plan(install_root)?;
+    let reg = load_registry(install_root)?;
+    let mut occ = occupancy(install_root, &reg, agent_port);
+    if let Some(seen) = default_seen {
+        occ.note_default_seen(seen);
+    }
+    let plan = plan_new_site(install_root, &reg, &occ, ask.name)?;
+    if let Some(owner) = occ.code_owner(ask.code, None) {
+        return Err(SiteError::CodeTaken { code: ask.code.trim().to_string(), by: site_title(&owner.name, owner.is_default) });
+    }
+    let in_table = occ.port_conflicts(ask.ports, None);
+    let mut conflicts = Vec::new();
+    for (svc, port) in SvcName::ALL.into_iter().zip(ask.ports) {
+        if let Some(c) = in_table.iter().find(|c| c.svc == svc) {
+            conflicts.push(c.clone());
+        } else if port_in_use(port) {
+            conflicts.push(PortConflict { svc, port, with: PortOwner::Busy });
+        }
+    }
+    if !conflicts.is_empty() {
+        return Err(SiteError::Ports(conflicts));
+    }
+    let disk_needed = copy.bytes.saturating_add(NEW_SITE_DISK_MARGIN);
+    let sites = sites_dir(install_root);
+    let free = disk_free(if sites.is_dir() { sites.as_path() } else { install_root });
+    if free > 0 && free < disk_needed {
+        return Err(SiteError::DiskFull { need: disk_needed, free });
+    }
+    Ok(NewSiteCheck { plan, copy, occupancy: occ, disk_needed, disk_free: free })
+}
+
+/// 登记之前再对一遍：拷程序要一阵子，这期间别的站点可能改了名字、工程代号、端口。只读。
+///
+/// 查的是 [`check_new_site`] 里和「占不占」有关的几项，对着这时现读的登记表和占用表：名字没人用、文件夹没登记给别人、
+/// 工程代号没人用、端口不冲突。新站点的文件夹这时已经在了（是这次任务建的，还没登记），不再查它；
+/// 端口有没有被别的程序占着、磁盘够不够也不再查（程序已经拷完了）。
+///
+/// 返回这时的占用表（新站点不在里面），生成新站点配置时要用（[`write_site_config`]）。
+pub fn recheck_new_site(install_root: &Path, agent_port: u16, plan: &NewSitePlan, ask: &NewSiteAsk<'_>, default_seen: Option<&SeenSite>) -> Result<Occupancy, SiteError> {
+    let reg = load_registry(install_root)?;
+    let mut occ = occupancy(install_root, &reg, agent_port);
+    if let Some(seen) = default_seen {
+        occ.note_default_seen(seen);
+    }
+    if let Some(owner) = occ.name_owner(&plan.name, None) {
+        return Err(SiteError::NameTaken { name: owner.name.clone() });
+    }
+    if let Some(old) = reg.sites.iter().find(|s| same_name(&s.name, &plan.name)) {
+        return Err(SiteError::NameTaken { name: old.name.clone() });
+    }
+    if let Some(old) = reg.sites.iter().find(|s| s.dir.to_lowercase() == plan.dir.to_lowercase()) {
+        return Err(SiteError::DirExists { dir: old.dir.clone() });
+    }
+    if let Some(owner) = occ.code_owner(ask.code, None) {
+        return Err(SiteError::CodeTaken { code: ask.code.trim().to_string(), by: site_title(&owner.name, owner.is_default) });
+    }
+    let conflicts = occ.port_conflicts(ask.ports, None);
+    if !conflicts.is_empty() {
+        return Err(SiteError::Ports(conflicts));
+    }
+    Ok(occ)
+}
+
+// ───────────────────────── 新建站点：动磁盘的几步 ─────────────────────────
+
+/// 「正在创建」标记里记的东西。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatingMarker {
+    /// 这一次新建任务的记号（随机的）。清理时记号对得上才删。
+    pub token: String,
+    /// 要建的站点名字。
+    #[serde(default)]
+    pub name: String,
+    /// 新建任务的编号（记在默认站点的任务表里）。
+    #[serde(default)]
+    pub job: u64,
+    /// 开始的时间（ISO 8601）。
+    #[serde(default)]
+    pub started_at: String,
+}
+
+const MARKER_HEADER: &str = "# 这个站点文件夹正在创建，还没建完；建完后代理会删掉这个文件。\n# 新建失败、被取消或者代理中途退出时，代理靠它认出没建完的文件夹并整个删掉。不要手改，也不要拷到别的文件夹里。\n";
+
+/// 给一次新建任务起一个随机的记号。
+pub fn new_marker_token() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        // 取不到随机数就退到时间加进程号：记号只用来认「是不是这一次任务建的」，不是密钥
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        return format!("{nanos:x}-{:x}", std::process::id());
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn marker_path(site_root: &Path) -> PathBuf {
+    site_root.join(CREATING_MARKER)
+}
+
+/// 读一个站点文件夹里的标记。没有、读不懂都是 `None`。
+pub fn read_marker(site_root: &Path) -> Option<CreatingMarker> {
+    let text = std::fs::read_to_string(marker_path(site_root)).ok()?;
+    toml::from_str(text.trim_start_matches('\u{feff}')).ok()
+}
+
+/// 写一个新文件：已经有同名的就失败，不覆盖。
+fn write_new_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
+}
+
+/// 第二步：建站点文件夹，马上放进标记。返回 `sites\` 这个文件夹是不是这一次才建出来的（清理时要用）。
+///
+/// 文件夹按「必须是新建」来建：已经在了就拒绝（[`SiteError::DirExists`]），不复用、不覆盖。
+/// 标记放不进去时，把刚建的空文件夹删掉再报错。
+pub fn begin_site_dir(install_root: &Path, plan: &NewSitePlan, marker: &CreatingMarker) -> Result<bool, SiteError> {
+    let sites = sites_dir(install_root);
+    let made_sites_dir = !sites.exists();
+    let undo_sites_dir = || {
+        if made_sites_dir {
+            let _ = std::fs::remove_dir(&sites);
+        }
+    };
+    std::fs::create_dir_all(&sites).map_err(|e| SiteError::Create(format!("建不了文件夹 {SITES_DIR}：{e}")))?;
+    if let Err(e) = std::fs::create_dir(&plan.root) {
+        undo_sites_dir();
+        return Err(if e.kind() == std::io::ErrorKind::AlreadyExists {
+            SiteError::DirExists { dir: plan.dir.clone() }
+        } else {
+            SiteError::Create(format!("建不了站点文件夹 {SITES_DIR}\\{}：{e}", plan.dir))
+        });
+    }
+    let written = toml::to_string(marker)
+        .map_err(|e| e.to_string())
+        .and_then(|body| write_new_file(&marker_path(&plan.root), format!("{MARKER_HEADER}{body}").as_bytes()).map_err(|e| e.to_string()));
+    if let Err(e) = written {
+        // 这个文件夹是上面刚建的，里面最多有一个没写完的标记
+        let _ = std::fs::remove_file(marker_path(&plan.root));
+        let _ = std::fs::remove_dir(&plan.root);
+        undo_sites_dir();
+        return Err(SiteError::Create(format!("在站点文件夹 {SITES_DIR}\\{} 里放不进「正在创建」的标记：{e}", plan.dir)));
+    }
+    Ok(made_sites_dir)
+}
+
+/// 拷完之后的小结。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CopyReport {
+    /// 拷了几个文件（含 `release.json`）。
+    pub files: usize,
+    /// 一共多少字节。
+    pub bytes: u64,
+    /// 内容和发布清单里记的不一样的文件（比如单独升级过的服务程序）。照样拷了：新站点带的是磁盘上现在这一版。
+    pub differing: Vec<String>,
+}
+
+/// 拷贝为什么停下。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CopyStop {
+    /// 有人取消了。
+    Cancelled,
+    /// 出错了：哪个文件、为什么。
+    Failed(String),
+}
+
+/// 第三步：按清单把程序拷进新站点的文件夹。
+///
+/// - 只拷 [`CopyPlan`] 里的文件，最后拷 `release.json`（有了它，这一份才算一份完整的程序）。
+/// - 目标一律「必须是新建」：文件夹是这次任务刚建的，里面不该有同名的东西，有就是出了岔子，停下。
+/// - 每个文件拷完，把写下去的再读一遍，和读出来时算的哈希对一下。
+/// - 自己读写而不用 `std::fs::copy`：不把只读属性带过去（以后升级这个站点时要能换文件），也好在大文件中间响应取消。
+///
+/// `on_file(已拷完几个, 一共几个, 正要拷的路径)` 每个文件开始前调一次，全部拷完再调一次（路径是空的）；
+/// `cancelled` 在每个文件开始前和每写完一块之后问一次。
+pub fn copy_release(
+    install_root: &Path,
+    site_root: &Path,
+    plan: &CopyPlan,
+    on_file: &mut dyn FnMut(usize, usize, &str),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<CopyReport, CopyStop> {
+    let total = plan.total();
+    let mut report = CopyReport::default();
+    let mut buf = vec![0u8; 1 << 20];
+    for (i, f) in plan.files.iter().enumerate() {
+        if cancelled() {
+            return Err(CopyStop::Cancelled);
+        }
+        on_file(i, total, &f.path);
+        let named = |why: String| CopyStop::Failed(format!("{}：{why}", f.path));
+        let src = upgrade_store::safe_join(install_root, &f.path).map_err(named)?;
+        let dst = upgrade_store::safe_join(site_root, &f.path).map_err(named)?;
+        let (bytes, sha) = copy_checked(&src, &dst, &mut buf, cancelled).map_err(|stop| match stop {
+            CopyStop::Failed(why) => named(why),
+            CopyStop::Cancelled => CopyStop::Cancelled,
+        })?;
+        if sha != f.sha256 {
+            report.differing.push(f.path.clone());
+        }
+        report.files += 1;
+        report.bytes += bytes;
+    }
+    if cancelled() {
+        return Err(CopyStop::Cancelled);
+    }
+    on_file(plan.files.len(), total, "release.json");
+    let (bytes, _) = copy_checked(&install_root.join("release.json"), &site_root.join("release.json"), &mut buf, cancelled).map_err(|stop| match stop {
+        CopyStop::Failed(why) => CopyStop::Failed(format!("release.json：{why}")),
+        CopyStop::Cancelled => CopyStop::Cancelled,
+    })?;
+    report.files += 1;
+    report.bytes += bytes;
+    on_file(total, total, "");
+    Ok(report)
+}
+
+/// 拷一个文件：边读边写边算哈希，写完再读回来核对。返回（字节数, sha256）。
+fn copy_checked(src: &Path, dst: &Path, buf: &mut [u8], cancelled: &dyn Fn() -> bool) -> Result<(u64, String), CopyStop> {
+    use std::io::{Read, Write};
+    let failed = |what: &str, e: std::io::Error| CopyStop::Failed(format!("{what}（{e}）"));
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| failed("建不了它所在的文件夹", e))?;
+    }
+    let mut from = std::fs::File::open(src).map_err(|e| failed("读不了安装文件夹里的这一份", e))?;
+    let mut to = std::fs::OpenOptions::new().write(true).create_new(true).open(dst).map_err(|e| failed("在新站点的文件夹里建不了这个文件", e))?;
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    loop {
+        let n = from.read(buf).map_err(|e| failed("读不了安装文件夹里的这一份", e))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        to.write_all(&buf[..n]).map_err(|e| failed("写不进新站点的文件夹", e))?;
+        total += n as u64;
+        if cancelled() {
+            return Err(CopyStop::Cancelled);
+        }
+    }
+    to.flush().map_err(|e| failed("写不进新站点的文件夹", e))?;
+    drop(to);
+    let sha: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let written = upgrade_store::file_sha256(dst).map_err(|e| failed("拷过去之后读不回来", e))?;
+    if written != sha {
+        return Err(CopyStop::Failed("拷过去的和拷出来的不一致".into()));
+    }
+    Ok((total, sha))
+}
+
+/// 第四步：生成新站点的配置。只写新站点文件夹里的 `stack.toml`，别的站点的文件一个字节都不动。
+///
+/// 用的是现成的写配置逻辑，只是指向新站点的文件夹：先照拷过来的缺省配置生成并写入服务设置（四个端口等），
+/// 再写工程参数，最后把这时别的站点的端口和代理的端口并进它自己的受保护端口。写完读回来，名字和端口要和填的一样。
+///
+/// `others` 是这时的占用表（新站点还没登记，不在里面）。数据库口令只经 `services` 进到这一个文件里。
+pub fn write_site_config(site_root: &Path, services: &stackcfg::ServicesPortUpdate, project: &proto::ProjectForm, others: &Occupancy) -> Result<(), String> {
+    let stack_toml = site_paths::stack_toml(site_root);
+    stackcfg::update_services_toml_with_agent_port(&stack_toml, services, Some(others.agent_port).filter(|p| *p != 0))?;
+    stackcfg::write_project(&stack_toml, project)?;
+    let mut protect: Vec<u16> = others.sites.iter().flat_map(|s| s.ports).collect();
+    protect.push(others.agent_port);
+    stackcfg::add_protect_ports(&stack_toml, &protect)?;
+    let claim = read_claim(site_root, false);
+    if !same_name(&claim.name, &project.name) || claim.ports != [services.database, services.backend, services.rs_server, services.frontend] {
+        return Err("生成的配置读回来和填的不一样（名字或端口）".into());
+    }
+    Ok(())
+}
+
+/// 登记完之后去掉标记。去不掉不算新建失败：代理下次起来时会把已登记站点里的标记去掉（[`sweep_unfinished`]）。
+pub fn finish_site_dir(site_root: &Path) -> std::io::Result<()> {
+    retrying(|| std::fs::remove_file(marker_path(site_root)))
+}
+
+// ───────────────────────── 新建站点：没建成之后的清理 ─────────────────────────
+
+/// 是不是符号链接或联接点。删东西之前要认清：只动真的文件夹。
+fn is_link(md: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    md.file_type().is_symlink()
+}
+
+/// 删东西时被杀毒软件、索引服务临时占着是常事：隔一会儿再试，最多五次。要删的已经不在了算成了。
+fn retrying(mut op: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    let mut tried = 0u64;
+    loop {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if tried >= 4 => return Err(e),
+            Err(_) => {
+                tried += 1;
+                std::thread::sleep(std::time::Duration::from_millis(200 * tried));
+            }
+        }
+    }
+}
+
+/// 删一个文件夹里的一样东西，不跟着链接走：真的文件夹连里面的一起删，链接只删链接本身。
+fn remove_entry(path: &Path) -> std::io::Result<()> {
+    let md = std::fs::symlink_metadata(path)?;
+    if md.is_dir() && !is_link(&md) {
+        return std::fs::remove_dir_all(path);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        if md.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            // 指向文件夹的链接或联接点：只去掉这个入口
+            return std::fs::remove_dir(path);
+        }
+    }
+    std::fs::remove_file(path)
+}
+
+/// 整个删掉一个没建完的站点文件夹，删完确认它真的不在了。
+///
+/// 先删标记以外的东西，最后才删标记和文件夹本身：中途哪一样删不掉（被别的程序占着），标记还在，
+/// 下次还认得出它是没建完的半成品，可以接着清（[`sweep_unfinished`]）。
+fn remove_marked_tree(root: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().eq_ignore_ascii_case(CREATING_MARKER) {
+            continue;
+        }
+        let path = entry.path();
+        retrying(|| remove_entry(&path))?;
+    }
+    retrying(|| std::fs::remove_file(marker_path(root)))?;
+    retrying(|| std::fs::remove_dir(root))?;
+    if std::fs::symlink_metadata(root).is_ok() {
+        return Err(std::io::Error::other("删完之后它还在"));
+    }
+    Ok(())
+}
+
+/// 新建失败或被取消之后的清理：删掉这一次任务建的那个站点文件夹，别的不动。
+///
+/// 删之前逐项确认：`dir` 只是 `sites\` 下的一段名字；它是个真的文件夹（不是符号链接、联接点）；里面有「正在创建」的标记，
+/// 而且标记里的记号就是这一次任务的。哪一项对不上都不删，回报原因。文件夹已经不在了算清理完了。
+///
+/// `made_sites_dir`：`sites\` 是这一次任务才建出来的（[`begin_site_dir`] 的返回值）。是的话，清完要是它空了就一并删掉，
+/// 磁盘回到新建之前的样子；里面还有别的东西就留着。
+pub fn remove_unfinished_site(install_root: &Path, dir: &str, token: &str, made_sites_dir: bool) -> Result<(), String> {
+    if dir.is_empty() || dir == "." || dir == ".." || dir.contains(['/', '\\', ':']) {
+        return Err(format!("{dir:?} 不是 {SITES_DIR}\\ 下的一个文件夹名，不删"));
+    }
+    let root = site_root(install_root, dir);
+    match std::fs::symlink_metadata(&root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("看不了 {SITES_DIR}\\{dir}（{e}），不删")),
+        Ok(md) => {
+            if !md.is_dir() || is_link(&md) {
+                return Err(format!("{SITES_DIR}\\{dir} 不是一个普通的文件夹，不删"));
+            }
+            match read_marker(&root) {
+                Some(m) if !token.is_empty() && m.token == token => {}
+                Some(_) => return Err(format!("{SITES_DIR}\\{dir} 里的标记不是这一次新建留下的，不删")),
+                None => return Err(format!("{SITES_DIR}\\{dir} 里没有「正在创建」的标记，不删")),
+            }
+            remove_marked_tree(&root).map_err(|e| format!("删不掉没建完的站点文件夹 {SITES_DIR}\\{dir}（{e}）"))?;
+        }
+    }
+    if made_sites_dir {
+        // 只删得掉空的：里面还有别的东西（别的站点、登记表）就留着
+        let _ = std::fs::remove_dir(sites_dir(install_root));
+    }
+    Ok(())
+}
+
+/// 代理起来时收拾上一次没走完的新建，对一个文件夹做了什么。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SweepAction {
+    /// 没建完、也没登记的文件夹：整个删了。
+    Removed { dir: String },
+    /// 已经登记了，只是标记没来得及去掉：只去掉标记。
+    MarkerCleared { dir: String },
+    /// 想收拾没收拾成。
+    Failed { dir: String, error: String },
+}
+
+impl SweepAction {
+    /// 说的是 `sites\` 下的哪个文件夹。
+    pub fn dir(&self) -> &str {
+        match self {
+            SweepAction::Removed { dir } | SweepAction::MarkerCleared { dir } | SweepAction::Failed { dir, .. } => dir,
+        }
+    }
+}
+
+/// 代理起来时收拾上一次没走完的新建（比如拷到一半代理被关了）：`sites\` 下带着「正在创建」标记的文件夹，
+/// 没登记的整个删掉，已经登记的只去掉标记。没有标记的文件夹一概不碰。返回按文件夹名排好的清单。
+///
+/// 标记只有 [`begin_site_dir`] 会放，而且只放进它刚刚新建出来的文件夹；登记又是新建的最后一步。所以「有标记、没登记」
+/// 的只能是没建完的半成品。调用方要保证这时没有新建任务在跑（代理刚起来、还没开始收请求，一个安装根只跑一个代理）。
+pub fn sweep_unfinished(install_root: &Path, reg: &Registry) -> Vec<SweepAction> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(sites_dir(install_root)) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let root = entry.path();
+        let Ok(md) = std::fs::symlink_metadata(&root) else { continue };
+        if !md.is_dir() || is_link(&md) {
+            continue;
+        }
+        let marker = marker_path(&root);
+        if !std::fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let dir = entry.file_name().to_string_lossy().into_owned();
+        let registered = reg.sites.iter().any(|s| s.dir.to_lowercase() == dir.to_lowercase());
+        out.push(if registered {
+            match retrying(|| std::fs::remove_file(&marker)) {
+                Ok(()) => SweepAction::MarkerCleared { dir },
+                Err(e) => SweepAction::Failed { dir, error: format!("去不掉标记（{e}）") },
+            }
+        } else {
+            match remove_marked_tree(&root) {
+                Ok(()) => SweepAction::Removed { dir },
+                Err(e) => SweepAction::Failed { dir, error: format!("删不掉（{e}）") },
+            }
+        });
+    }
+    out.sort_by(|a, b| a.dir().cmp(b.dir()));
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
+
     use super::*;
 
     fn temp_root(tag: &str) -> PathBuf {
@@ -887,6 +1503,491 @@ mod tests {
         // 名字不合法、推不出文件夹名
         assert!(matches!(plan_new_site(&root, &reg, &occ, " "), Err(SiteError::NameInvalid(_))));
         assert!(matches!(plan_new_site(&root, &reg, &occ, "..."), Err(SiteError::NameInvalid(_))));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ───────────────────────── 新建站点 ─────────────────────────
+
+    /// 包里带的缺省配置（裁短的）：路径都是相对的，端口是缺省那组。
+    const PACKAGED_CONFIG: &str = r#"[stack]
+name = "plant-stack"
+root = "."
+
+[project]
+e3d_root = ""   # E3D 工程所在的文件夹
+name = ""
+code = 0
+e3d_version = "2.1"
+mdb = "ALL"
+
+[database]
+port = 8009
+host = "127.0.0.1"
+
+[backend]
+port = 8022
+
+[rs_server]
+enabled = true
+port = 9098
+
+[frontend]
+enabled = true
+port = 3100
+
+[listen]
+loopback_only = false
+"#;
+
+    /// 发布清单里列的文件：有比一块（1 MiB）大的，有在子文件夹里的，有路径带中文和空格的。
+    const PACKAGED_FILES: [&str; 5] = ["stack.ps1", "stack.default.toml", "bin/aios-database.exe", "bin/web/index.html", "docs/说明 一.txt"];
+    /// 谁也没占的一组端口。
+    const FREE_PORTS: [u16; 4] = [8209, 8222, 9298, 3300];
+
+    fn join(root: &Path, rel: &str) -> PathBuf {
+        rel.split('/').fold(root.to_path_buf(), |path, seg| path.join(seg))
+    }
+
+    fn put(root: &Path, rel: &str, bytes: &[u8]) {
+        let path = join(root, rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// 把 `root` 装成发布包装出来的安装根：清单里的程序文件和 `release.json`，再加上默认站点自己的东西
+    /// （配置、数据、日志、任务记录），后面这些不在清单里。
+    fn package_into(root: &Path) {
+        for rel in PACKAGED_FILES {
+            let bytes = match rel {
+                "stack.default.toml" => PACKAGED_CONFIG.as_bytes().to_vec(),
+                "bin/aios-database.exe" => (0..(3usize << 20) + 17).map(|i| (i % 251) as u8).collect(),
+                other => format!("内容：{other}\n").into_bytes(),
+            };
+            put(root, rel, &bytes);
+        }
+        let files: Vec<serde_json::Value> = PACKAGED_FILES
+            .iter()
+            .map(|rel| {
+                let path = join(root, rel);
+                serde_json::json!({ "path": rel, "bytes": std::fs::metadata(&path).unwrap().len(), "sha256": upgrade_store::file_sha256(&path).unwrap() })
+            })
+            .collect();
+        let release = serde_json::json!({ "name": "plant-stack", "version": "0.1.49", "files": files });
+        std::fs::write(root.join("release.json"), serde_json::to_vec_pretty(&release).unwrap()).unwrap();
+        put(root, "stack.toml", b"[project]\nname = \"AMS\"\ncode = 1516\n[database]\npassword = \"pw-default\"\n");
+        put(root, "data/db/000001.sst", b"default site data");
+        put(root, "logs/stack.log", b"default site log\n");
+        put(root, "run/gui/jobs/1.result.json", b"{}");
+        put(root, "work/backend/DbOption.toml", b"mdb = \"ALL\"\n");
+    }
+
+    fn packaged_root(tag: &str) -> PathBuf {
+        let root = temp_root(tag);
+        package_into(&root);
+        root
+    }
+
+    /// 根下面每个文件夹、每个文件的哈希。两次的结果一样，就是磁盘上没有新增、改动、少掉任何东西。
+    fn snapshot(root: &Path) -> BTreeMap<String, String> {
+        fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let rel = path.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
+                if path.is_dir() {
+                    walk(base, &path, out);
+                    out.insert(format!("{rel}/"), String::new());
+                } else {
+                    out.insert(rel, upgrade_store::file_sha256(&path).unwrap());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    /// 内容里带着 `needle` 的文件。
+    fn files_containing(root: &Path, needle: &str) -> Vec<String> {
+        snapshot(root)
+            .into_keys()
+            .filter(|rel| !rel.ends_with('/') && std::fs::read(join(root, rel)).unwrap().windows(needle.len()).any(|w| w == needle.as_bytes()))
+            .collect()
+    }
+
+    fn ask<'a>(name: &'a str, code: &'a str, ports: [u16; 4]) -> NewSiteAsk<'a> {
+        NewSiteAsk { name, code, ports }
+    }
+
+    /// 不碰网络和系统的校验：没有别的程序占端口，磁盘空闲查不到。代理端口是 8600。
+    fn check(root: &Path, name: &str, code: &str, ports: [u16; 4]) -> Result<NewSiteCheck, SiteError> {
+        check_new_site(root, 8600, &ask(name, code, ports), None, &|_| false, &|_| 0)
+    }
+
+    fn marker(token: &str) -> CreatingMarker {
+        CreatingMarker { token: token.into(), name: "新站".into(), job: 7, started_at: "2026-11-19T20:00:00+08:00".into() }
+    }
+
+    fn services(ports: [u16; 4], password: &str) -> stackcfg::ServicesPortUpdate {
+        stackcfg::ServicesPortUpdate {
+            database: ports[0],
+            backend: ports[1],
+            rs_server: ports[2],
+            frontend: ports[3],
+            database_password: Some(password.to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn project(name: &str, code: &str) -> proto::ProjectForm {
+        proto::ProjectForm { e3d_root: "D:/e3d/样例".into(), name: name.into(), dir: String::new(), code: code.into(), mdb: "ALL".into(), e3d_version: "2.1".into() }
+    }
+
+    /// 照新建任务的顺序把一个站点建完：校验、建文件夹放标记、拷、生成配置、登记、去标记。数据库口令是 `pw-<代号>`。
+    fn build(root: &Path, name: &str, code: &str, ports: [u16; 4]) -> NewSitePlan {
+        let checked = check(root, name, code, ports).unwrap();
+        begin_site_dir(root, &checked.plan, &marker(&new_marker_token())).unwrap();
+        let report = copy_release(root, &checked.plan.root, &checked.copy, &mut |_, _, _| {}, &|| false).unwrap();
+        assert_eq!((report.files, report.differing.len()), (PACKAGED_FILES.len() + 1, 0));
+        write_site_config(&checked.plan.root, &services(ports, &format!("pw-{code}")), &project(name, code), &checked.occupancy).unwrap();
+        let registered = SiteEntry { name: checked.plan.name.clone(), dir: checked.plan.dir.clone(), created_at: "2026-11-19T20:00:00+08:00".into(), created_version: checked.copy.version.clone() };
+        register_site(root, registered).unwrap();
+        finish_site_dir(&checked.plan.root).unwrap();
+        checked.plan
+    }
+
+    #[test]
+    fn creating_a_site_writes_only_its_own_folder_and_the_registry() {
+        let root = packaged_root("create");
+        build(&root, "甲站", "2001", [8109, 8122, 9198, 3200]);
+        let before = snapshot(&root);
+        let b = build(&root, "乙 站", "2002", FREE_PORTS);
+        let after = snapshot(&root);
+
+        // 新增的只在乙站自己的文件夹里，改了的只有登记表；默认站点和甲站的文件一个字节都没动
+        let own = "sites/乙 站/";
+        for (path, hash) in &after {
+            if !path.starts_with(own) && path != "sites/sites.toml" {
+                assert_eq!(before.get(path), Some(hash), "{path} 不该新增或改动");
+            }
+        }
+        assert!(before.keys().all(|path| after.contains_key(path)), "原有的东西一个都不该少");
+        assert_ne!(before["sites/sites.toml"], after["sites/sites.toml"], "登记表里多了一条");
+
+        // 乙站的文件夹里：清单里的文件、release.json、它自己的配置。标记去掉了；默认站点的配置、数据、日志、任务记录都没带过来
+        let inside: Vec<&str> = after.keys().filter_map(|path| path.strip_prefix(own)).filter(|rest| !rest.is_empty()).collect();
+        assert_eq!(inside, ["bin/", "bin/aios-database.exe", "bin/web/", "bin/web/index.html", "docs/", "docs/说明 一.txt", "release.json", "stack.default.toml", "stack.ps1", "stack.toml"]);
+        for rel in PACKAGED_FILES.into_iter().chain(["release.json"]) {
+            assert_eq!(after[&format!("{own}{rel}")], after[rel], "{rel}：拷过去的和安装根里的一个样");
+        }
+        // 它的配置：自己的名字、代号、端口；这时别的站点的端口和代理的端口进了它的受保护端口
+        assert_eq!(read_claim(&b.root, false), claim("乙 站", false, "2002", FREE_PORTS, &[3100, 3200, 8009, 8022, 8109, 8122, 8600, 9098, 9198]));
+        // 口令各在各的配置里，谁的也没进别人的文件
+        assert_eq!(files_containing(&root, "pw-2002"), ["sites/乙 站/stack.toml"]);
+        assert_eq!(files_containing(&root, "pw-2001"), ["sites/甲站/stack.toml"]);
+        assert_eq!(files_containing(&root, "pw-default"), ["stack.toml"]);
+        // 登记表：按建的先后，记着拷过去的程序版本
+        let reg = load_registry(&root).unwrap();
+        assert_eq!(reg.sites.iter().map(|s| (s.name.as_str(), s.dir.as_str(), s.created_version.as_str())).collect::<Vec<_>>(), [("甲站", "甲站", "0.1.49"), ("乙 站", "乙 站", "0.1.49")]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_a_packaged_install_with_all_its_files_can_be_copied() {
+        let root = packaged_root("copyplan");
+        let plan = load_copy_plan(&root).unwrap();
+        assert_eq!(plan.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), PACKAGED_FILES);
+        let listed: u64 = PACKAGED_FILES.iter().map(|rel| std::fs::metadata(join(&root, rel)).unwrap().len()).sum();
+        assert_eq!((plan.bytes, plan.total(), plan.version.as_str()), (listed + std::fs::metadata(root.join("release.json")).unwrap().len(), PACKAGED_FILES.len() + 1, "0.1.49"));
+
+        let release = std::fs::read_to_string(root.join("release.json")).unwrap();
+        let refused = |text: &str| {
+            std::fs::write(root.join("release.json"), text).unwrap();
+            let err = load_copy_plan(&root).unwrap_err();
+            assert!(matches!(err, SiteError::NotManaged(_)), "{err:?}");
+            err.to_string()
+        };
+        // 清单里列了多站点自己用的位置
+        assert!(refused(&release.replace("docs/说明 一.txt", "sites/x.txt")).contains("sites/x.txt"));
+        // 清单不合规矩、一个文件都没列、读不懂
+        refused(&release.replace("bin/web/index.html", "../index.html"));
+        refused(r#"{"name":"plant-stack","version":"1","files":[]}"#);
+        refused("{ not json");
+        // 没列缺省配置：新站点的配置没处生成
+        let sha = upgrade_store::file_sha256(&root.join("stack.ps1")).unwrap();
+        assert!(refused(&format!(r#"{{"name":"plant-stack","version":"1","files":[{{"path":"stack.ps1","bytes":1,"sha256":"{sha}"}}]}}"#)).contains("stack.default.toml"));
+        // 清单里列的文件不在磁盘上
+        std::fs::remove_file(join(&root, "bin/web/index.html")).unwrap();
+        assert!(refused(&release).contains("bin/web/index.html"));
+        // 没有 release.json
+        std::fs::remove_file(root.join("release.json")).unwrap();
+        assert!(matches!(load_copy_plan(&root), Err(SiteError::NotManaged(_))));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn every_refusal_leaves_the_disk_exactly_as_it_was() {
+        let root = packaged_root("refuse");
+        build(&root, "甲站", "2001", [8109, 8122, 9198, 3200]);
+        std::fs::create_dir_all(site_root(&root, "遗留")).unwrap();
+        let before = snapshot(&root);
+
+        // 过得了的：只是查，什么都没写
+        let ok = check(&root, " 新站 ", "3000", FREE_PORTS).unwrap();
+        assert_eq!((ok.plan.name.as_str(), ok.plan.dir.as_str(), ok.copy.files.len()), ("新站", "新站", PACKAGED_FILES.len()));
+        assert_eq!((ok.disk_needed, ok.disk_free), (ok.copy.bytes + NEW_SITE_DISK_MARGIN, 0));
+        assert_eq!(ok.occupancy.sites.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["AMS", "甲站"]);
+        // 重名（不分大小写）：默认站点的、登记了的
+        assert_eq!(check(&root, "ams", "3000", FREE_PORTS), Err(SiteError::NameTaken { name: "AMS".into() }));
+        assert_eq!(check(&root, " 甲站 ", "3000", FREE_PORTS), Err(SiteError::NameTaken { name: "甲站".into() }));
+        // 工程代号已经有站点在用
+        assert_eq!(check(&root, "新站", "02001", FREE_PORTS), Err(SiteError::CodeTaken { code: "02001".into(), by: "站点「甲站」".into() }));
+        // 撞端口：别的站点的、代理的、别的程序现在占着的，一次说全；已经在表里撞了的不再去问系统
+        let asked = std::cell::RefCell::new(Vec::new());
+        let in_use = |port: u16| {
+            asked.borrow_mut().push(port);
+            port == 9298
+        };
+        let err = check_new_site(&root, 8600, &ask("新站", "3000", [8009, 8600, 9298, 3300]), None, &in_use, &|_| 0).unwrap_err();
+        assert_eq!(
+            err,
+            SiteError::Ports(vec![
+                PortConflict { svc: SvcName::Database, port: 8009, with: PortOwner::Site { site: "AMS".into(), is_default: true, svc: SvcName::Database } },
+                PortConflict { svc: SvcName::Backend, port: 8600, with: PortOwner::Agent },
+                PortConflict { svc: SvcName::RsServer, port: 9298, with: PortOwner::Busy },
+            ])
+        );
+        assert!(err.to_string().contains("9298 现在正被别的程序占着"), "{err}");
+        assert_eq!(*asked.borrow(), [9298, 3300]);
+        // 磁盘不够；正好够就放行
+        let need = ok.disk_needed;
+        assert_eq!(check_new_site(&root, 8600, &ask("新站", "3000", FREE_PORTS), None, &|_| false, &|_| need - 1), Err(SiteError::DiskFull { need, free: need - 1 }));
+        assert!(check_new_site(&root, 8600, &ask("新站", "3000", FREE_PORTS), None, &|_| false, &|_| need).is_ok());
+        assert!(SiteError::DiskFull { need: 300 << 20, free: (100 << 20) + 5 }.to_string().contains("要 300 MB，现在只剩 100 MB"));
+        // 名字不合法；同名文件夹已经在了（没登记也不复用、不覆盖）
+        assert!(matches!(check(&root, "a/b", "3000", FREE_PORTS), Err(SiteError::NameInvalid(_))));
+        assert_eq!(check(&root, "遗留", "3000", FREE_PORTS), Err(SiteError::DirExists { dir: "遗留".into() }));
+        assert_eq!(snapshot(&root), before, "被拒绝的这些次，磁盘上没有新增、改动任何东西");
+
+        // 不是发布包装出来的部署（没有 release.json）：不许新建，同样什么都不写
+        std::fs::remove_file(root.join("release.json")).unwrap();
+        let before = snapshot(&root);
+        assert!(matches!(check(&root, "新站", "3000", FREE_PORTS), Err(SiteError::NotManaged(_))));
+        assert_eq!(snapshot(&root), before);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_site_folder_path_that_would_be_too_long_is_refused_before_anything_is_written() {
+        let base = temp_root("long");
+        // 安装根的路径正好长到：再加上 `\sites\新站` 就到上限
+        let pad = MAX_SITE_PATH_CHARS - path_chars(&base) - 1 - "\\sites\\新站".encode_utf16().count();
+        let root = base.join("深".repeat(pad));
+        std::fs::create_dir_all(&root).unwrap();
+        package_into(&root);
+        let before = snapshot(&root);
+        assert_eq!(check(&root, "新站", "3000", FREE_PORTS), Err(SiteError::PathTooLong { len: MAX_SITE_PATH_CHARS }));
+        assert!(check(&root, "新", "3000", FREE_PORTS).is_ok(), "名字短一个字就放得下");
+        assert_eq!(snapshot(&root), before);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_copy_that_is_cancelled_or_fails_half_way_is_cleaned_up_and_nothing_else_changes() {
+        let root = packaged_root("halfway");
+
+        // 取消：拷到第三个文件（比一块大的那个）中间喊停
+        let before = snapshot(&root);
+        let checked = check(&root, "新站", "3000", FREE_PORTS).unwrap();
+        let made_sites_dir = begin_site_dir(&root, &checked.plan, &marker("第一次")).unwrap();
+        assert!(made_sites_dir, "这时还没有 sites 文件夹，是这一次建的");
+        assert_eq!(read_marker(&checked.plan.root), Some(marker("第一次")));
+        let started = Cell::new(0usize);
+        let stop = copy_release(&root, &checked.plan.root, &checked.copy, &mut |done, _, _| started.set(done + 1), &|| started.get() >= 3);
+        assert_eq!(stop, Err(CopyStop::Cancelled));
+        let partial = std::fs::metadata(join(&checked.plan.root, "bin/aios-database.exe")).unwrap().len();
+        assert!(checked.plan.root.join("stack.ps1").is_file() && partial > 0 && partial < (3 << 20), "已经拷了一部分：{partial}");
+        remove_unfinished_site(&root, &checked.plan.dir, "第一次", made_sites_dir).unwrap();
+        assert_eq!(snapshot(&root), before, "清理后和新建之前一个样，连空的 sites 文件夹也不留");
+
+        // 失败：校验过后，清单里的一个文件没了
+        let checked = check(&root, "新站", "3000", FREE_PORTS).unwrap();
+        std::fs::remove_file(join(&root, "docs/说明 一.txt")).unwrap();
+        let before = snapshot(&root);
+        let made_sites_dir = begin_site_dir(&root, &checked.plan, &marker("第二次")).unwrap();
+        let stop = copy_release(&root, &checked.plan.root, &checked.copy, &mut |_, _, _| {}, &|| false);
+        assert!(matches!(&stop, Err(CopyStop::Failed(why)) if why.contains("docs/说明 一.txt")), "{stop:?}");
+        assert!(join(&checked.plan.root, "bin/web/index.html").is_file(), "前面几个已经拷过去了");
+        remove_unfinished_site(&root, &checked.plan.dir, "第二次", made_sites_dir).unwrap();
+        assert_eq!(snapshot(&root), before, "清理后只少了这一次新建的文件夹");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cleanup_deletes_only_the_folder_this_task_marked() {
+        let root = packaged_root("cleanup");
+        let finished = build(&root, "甲站", "2001", [8109, 8122, 9198, 3200]);
+        let checked = check(&root, "乙站", "2002", FREE_PORTS).unwrap();
+        let made_sites_dir = begin_site_dir(&root, &checked.plan, &marker("这一次")).unwrap();
+        assert!(!made_sites_dir, "sites 文件夹早就在了");
+        // 同名文件夹已经在了：不复用、不覆盖
+        assert_eq!(begin_site_dir(&root, &checked.plan, &marker("又一次")), Err(SiteError::DirExists { dir: "乙站".into() }));
+        assert_eq!(read_marker(&checked.plan.root), Some(marker("这一次")), "原来的标记没被动过");
+        let before = snapshot(&root);
+
+        // 没有标记的文件夹（建完了的站点）：不删
+        assert!(remove_unfinished_site(&root, &finished.dir, "这一次", false).unwrap_err().contains("没有「正在创建」的标记"));
+        // 标记是别的任务留下的、记号是空的：不删
+        assert!(remove_unfinished_site(&root, "乙站", "别的任务", false).unwrap_err().contains("不是这一次新建留下的"));
+        assert!(remove_unfinished_site(&root, "乙站", "", false).is_err());
+        // 不是 sites 下的一段名字：不删
+        for bad in ["", ".", "..", "..\\sites\\乙站", "乙站/bin", "C:"] {
+            assert!(remove_unfinished_site(&root, bad, "这一次", false).is_err(), "{bad:?}");
+        }
+        assert_eq!(snapshot(&root), before, "对不上的这些次什么都没删");
+
+        // 记号对得上：只删它。sites 里还有别的东西，哪怕说它是这一次建的也留着
+        remove_unfinished_site(&root, "乙站", "这一次", true).unwrap();
+        let after = snapshot(&root);
+        let gone: Vec<&str> = before.keys().filter(|path| !after.contains_key(*path)).map(String::as_str).collect();
+        assert_eq!(gone, ["sites/乙站/", "sites/乙站/.site-creating"]);
+        assert!(after.iter().all(|(path, hash)| before.get(path) == Some(hash)), "留下的一个字节都没动");
+        // 已经不在了：算清理完了
+        remove_unfinished_site(&root, "乙站", "这一次", false).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_startup_sweep_removes_marked_unregistered_folders_and_touches_nothing_else() {
+        let root = packaged_root("sweep");
+        assert!(sweep_unfinished(&root, &Registry::default()).is_empty(), "没有 sites 文件夹：没事可做");
+        build(&root, "甲站", "2001", [8109, 8122, 9198, 3200]);
+        // 乙站：登记了，只是标记没来得及去掉
+        let b = build(&root, "乙站", "2002", FREE_PORTS);
+        std::fs::write(b.root.join(CREATING_MARKER), "token = 'x'\n").unwrap();
+        // 半成品：有标记、没登记
+        put(&root, "sites/半成品/.site-creating", b"token = 'y'\n");
+        put(&root, "sites/半成品/bin/aios-database.exe", b"half");
+        // 没有标记也没登记的文件夹：不是新建任务留下的，不碰
+        put(&root, "sites/遗留/readme.txt", b"keep");
+        // sites 下面直接放着一个叫标记名的文件：不是站点文件夹，不碰
+        put(&root, "sites/.site-creating", b"token = 'z'\n");
+        let before = snapshot(&root);
+
+        let reg = load_registry(&root).unwrap();
+        assert_eq!(sweep_unfinished(&root, &reg), vec![SweepAction::MarkerCleared { dir: "乙站".into() }, SweepAction::Removed { dir: "半成品".into() }]);
+        let after = snapshot(&root);
+        let gone: Vec<&str> = before.keys().filter(|path| !after.contains_key(*path)).map(String::as_str).collect();
+        assert_eq!(gone, ["sites/乙站/.site-creating", "sites/半成品/", "sites/半成品/.site-creating", "sites/半成品/bin/", "sites/半成品/bin/aios-database.exe"]);
+        assert!(after.iter().all(|(path, hash)| before.get(path) == Some(hash)), "留下的一个字节都没动");
+        assert!(sweep_unfinished(&root, &reg).is_empty(), "再扫一遍：没事可做");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 删到一半删不动（文件被别的程序独占着）：标记留到最后才删，所以还在，下次起来认得出它、接着清。
+    #[cfg(windows)]
+    #[test]
+    fn a_cleanup_that_gets_stuck_keeps_the_marker_so_the_next_sweep_can_finish_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = packaged_root("stuck");
+        let before = snapshot(&root);
+        let checked = check(&root, "新站", "3000", FREE_PORTS).unwrap();
+        let made_sites_dir = begin_site_dir(&root, &checked.plan, &marker("这一次")).unwrap();
+        copy_release(&root, &checked.plan.root, &checked.copy, &mut |_, _, _| {}, &|| false).unwrap();
+
+        // 不许别人删、读、写地开着一个文件
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(join(&checked.plan.root, "bin/web/index.html")).unwrap();
+        let stuck = remove_unfinished_site(&root, &checked.plan.dir, "这一次", made_sites_dir).unwrap_err();
+        assert!(stuck.contains("删不掉没建完的站点文件夹"), "{stuck}");
+        assert_eq!(read_marker(&checked.plan.root), Some(marker("这一次")), "标记还在");
+        assert!(join(&checked.plan.root, "bin/web/index.html").is_file());
+
+        // 占着的程序松手之后，代理下次起来时的清扫把它删干净；别的一个字节都没动
+        drop(held);
+        assert_eq!(sweep_unfinished(&root, &load_registry(&root).unwrap()), vec![SweepAction::Removed { dir: "新站".into() }]);
+        let mut after = snapshot(&root);
+        assert_eq!(after.remove("sites/"), Some(String::new()), "空的 sites 文件夹留着（清扫不知道它是谁建的）");
+        assert_eq!(after, before);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn files_that_no_longer_match_the_manifest_are_copied_as_they_are_and_reported() {
+        let root = packaged_root("differ");
+        // 单独升级过的服务程序：磁盘上的和发布清单里记的不一样了
+        put(&root, "bin/web/index.html", "<html>单独升级过的一版</html>".as_bytes());
+        let checked = check(&root, "新站", "3000", FREE_PORTS).unwrap();
+        begin_site_dir(&root, &checked.plan, &marker("t")).unwrap();
+        let mut seen: Vec<(usize, usize, String)> = Vec::new();
+        let report = copy_release(&root, &checked.plan.root, &checked.copy, &mut |done, total, path| seen.push((done, total, path.to_string())), &|| false).unwrap();
+        assert_eq!(report, CopyReport { files: 6, bytes: checked.copy.bytes, differing: vec!["bin/web/index.html".to_string()] });
+        assert_eq!(std::fs::read(join(&checked.plan.root, "bin/web/index.html")).unwrap(), std::fs::read(join(&root, "bin/web/index.html")).unwrap(), "带过去的是磁盘上现在这一版");
+        // 进度：每个文件开始前报一次，release.json 最后拷，全部拷完再报一次
+        assert_eq!(seen.len(), 7);
+        assert_eq!(seen[0], (0, 6, "stack.ps1".to_string()));
+        assert_eq!(seen[5..], [(5, 6, "release.json".to_string()), (6, 6, String::new())]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn what_the_default_site_is_actually_running_counts_as_taken_too() {
+        // 平时状态和盘上的配置一样（名字不分大小写，代号按数值，状态里没有的端口是 0）：什么都不加
+        let mut occ = table();
+        occ.note_default_seen(&SeenSite { name: "ams".into(), code: "01516".into(), ports: [8009, 8022, 0, 3100] });
+        assert_eq!(occ, table());
+
+        // 模拟数据：盘上没有名字、代号，端口也不是状态里那一组。名字、代号补上，状态里的端口另记一条
+        let mut occ = Occupancy { agent_port: 8600, sites: vec![claim("", true, "", [8009, 8022, 9098, 3100], &[])] };
+        occ.note_default_seen(&SeenSite { name: " AvevaMarineSample ".into(), code: "1516".into(), ports: [5391, 5392, 5393, 5394] });
+        assert_eq!(occ.sites, [claim("AvevaMarineSample", true, "1516", [8009, 8022, 9098, 3100], &[]), claim("AvevaMarineSample", true, "1516", [5391, 5392, 5393, 5394], &[])]);
+        assert_eq!(occ.name_owner("avevamarinesample", None).map(|s| s.is_default), Some(true));
+        assert!(occ.code_owner("1516", None).is_some());
+        let hit = occ.port_conflicts([5391, 8022, 9298, 3300], None);
+        assert_eq!(hit.iter().map(|c| c.port).collect::<Vec<_>>(), [5391, 8022]);
+        assert!(hit[0].to_string().contains("5391 已经是站点「AvevaMarineSample」的"), "{}", hit[0]);
+
+        // 配置改了、服务还照旧的在跑：盘上的新名字、新端口占着，状态里旧的也还占着
+        let mut occ = table();
+        occ.note_default_seen(&SeenSite { name: "旧名字".into(), code: "1516".into(), ports: [8009, 8022, 9098, 3999] });
+        assert_eq!(occ.sites.len(), 3);
+        assert_eq!(occ.sites[2], claim("旧名字", true, "1516", [8009, 8022, 9098, 3999], &[]));
+        assert!(occ.name_owner("旧名字", None).is_some() && occ.name_owner("AMS", None).is_some());
+        assert_eq!(occ.port_conflicts([8209, 8222, 9298, 3999], None).len(), 1);
+
+        // 状态说还没配置（名字、代号是空的）：只看端口
+        let mut occ = table();
+        occ.note_default_seen(&SeenSite::default());
+        assert_eq!(occ, table());
+        occ.note_default_seen(&SeenSite { ports: [5391, 0, 0, 0], ..Default::default() });
+        assert_eq!(occ.sites.len(), 3);
+        assert_eq!(occ.sites[2], claim("AMS", true, "", [5391, 0, 0, 0], &[]));
+    }
+
+    #[test]
+    fn the_check_before_registering_sees_what_changed_while_copying() {
+        let root = packaged_root("recheck");
+        let checked = check(&root, "新站", "3000", FREE_PORTS).unwrap();
+        begin_site_dir(&root, &checked.plan, &marker("t")).unwrap();
+        copy_release(&root, &checked.plan.root, &checked.copy, &mut |_, _, _| {}, &|| false).unwrap();
+        let again = |seen: Option<&SeenSite>| recheck_new_site(&root, 8600, &checked.plan, &ask("新站", "3000", FREE_PORTS), seen);
+        let rewrite = |text: &str| std::fs::write(root.join("stack.toml"), text).unwrap();
+
+        // 没人动过：过，拿到这时的占用表。新站点自己的文件夹已经在了，但还没登记，不在表里
+        let occ = again(None).unwrap();
+        assert_eq!(occ.sites.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["AMS"]);
+        // 拷的这一阵子，默认站点实际跑着的端口和新站点要的撞了
+        let seen = SeenSite { name: "AMS".into(), code: "1516".into(), ports: [8009, 8022, 9098, FREE_PORTS[3]] };
+        assert!(matches!(again(Some(&seen)), Err(SiteError::Ports(list)) if list.len() == 1 && list[0].port == FREE_PORTS[3]));
+        // 拷的这一阵子，默认站点的配置改了：工程代号、名字、端口各撞一次
+        rewrite("[project]\nname = \"AMS\"\ncode = 3000\n");
+        assert_eq!(again(None), Err(SiteError::CodeTaken { code: "3000".into(), by: "站点「AMS」".into() }));
+        rewrite("[project]\nname = \"新站\"\ncode = 1516\n");
+        assert_eq!(again(None), Err(SiteError::NameTaken { name: "新站".into() }));
+        rewrite(&format!("[project]\nname = \"AMS\"\ncode = 1516\n[backend]\nport = {}\n", FREE_PORTS[1]));
+        assert!(matches!(again(None), Err(SiteError::Ports(_))));
+        // 另一个名字抢先登记了同一个文件夹
+        rewrite("[project]\nname = \"AMS\"\ncode = 1516\n");
+        register_site(&root, entry("别的名字", "新站")).unwrap();
+        assert_eq!(again(None), Err(SiteError::DirExists { dir: "新站".into() }));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

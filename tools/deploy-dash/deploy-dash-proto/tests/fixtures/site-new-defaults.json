@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "agent_version": "0.1.0",
+  "can_create": true,
+  "reason": "",
+  "message": "",
+  "ports": { "database": 8109, "backend": 8122, "rs_server": 9198, "frontend": 3200 },
+  "loopback_only": false,
+  "e3d_version": "e3d31",
+  "mdb": "ALL",
+  "room_enabled": true,
+  "disk_needed_bytes": 1342177280,
+  "disk_free_bytes": 85899345920,
+  "version": "0.1.49"
+}

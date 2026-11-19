@@ -876,6 +876,8 @@ pub(crate) async fn start_agent_with_guard(
 
 /// 照登记表把安装根以外的站点建起来。起代理时没给后端工厂的不建：那样的代理只有安装根这一个站点。
 ///
+/// 建之前先收拾上一次没走完的新建（拷到一半代理被关了）：这时还没开始收请求，没有新建任务在跑（[`sites::sweep_unfinished`]）。
+///
 /// 登记了但文件夹不在的列为「目录丢失」，不建后端；登记表读不懂就当没有别的站点。这两种情况都只记日志，登记表原样留着：
 /// 文件夹可能只是暂时不在（盘没挂上），删了登记就找不回来了。
 fn open_registered_sites(sh: &Arc<Shared>, shutdown: &watch::Receiver<bool>) {
@@ -886,6 +888,16 @@ fn open_registered_sites(sh: &Arc<Shared>, shutdown: &watch::Receiver<bool>) {
             return;
         }
     };
+    if sh.backend_factory.is_some() {
+        for action in sites::sweep_unfinished(&sh.cfg.root, &reg) {
+            let dir = format!("{}\\{}", sites::SITES_DIR, action.dir());
+            match action {
+                sites::SweepAction::Removed { .. } => sh.agent_log(LogLevel::Warn, format!("上一次新建站点没走完：没建完的文件夹 {dir} 已经删掉（它没登记，带着「正在创建」的标记）")),
+                sites::SweepAction::MarkerCleared { .. } => sh.agent_log(LogLevel::Info, format!("站点文件夹 {dir} 已经登记，只是「正在创建」的标记上次没来得及去掉：现在去掉了")),
+                sites::SweepAction::Failed { error, .. } => sh.agent_log(LogLevel::Error, format!("上一次新建站点留下的文件夹 {dir} 没收拾成：{error}。代理下次起来时再试")),
+            }
+        }
+    }
     if reg.sites.is_empty() {
         return;
     }
@@ -1133,8 +1145,9 @@ fn parse_body<T: serde::de::DeserializeOwned>(req: &Request) -> Result<T, Respon
 fn allowed(segs: &[&str]) -> Option<&'static str> {
     Some(match segs {
         [] | ["index.html"] | ["dashboard"] => "GET",
-        ["v1", "ping"] | ["v1", "info"] | ["v1", "sites"] | ["v1", "status"] | ["v1", "logs"] | ["v1", "logs", _] | ["v1", "notices"] | ["v1", "dbnums"] | ["v1", "rooms"] | ["v1", "config"] | ["v1", "fs", "probe"] | ["v1", "services", "versions"] => "GET",
-        ["v1", "jobs"] => "GET, POST",
+        ["v1", "ping"] | ["v1", "info"] | ["v1", "status"] | ["v1", "logs"] | ["v1", "logs", _] | ["v1", "notices"] | ["v1", "dbnums"] | ["v1", "rooms"] | ["v1", "config"] | ["v1", "fs", "probe"] | ["v1", "services", "versions"] => "GET",
+        ["v1", "jobs"] | ["v1", "sites"] => "GET, POST",
+        ["v1", "sites", "new-defaults"] => "GET",
         ["v1", "jobs", _] | ["v1", "jobs", _, "output"] => "GET",
         ["v1", "jobs", _, "cancel"]
         | ["v1", "queue", "pause"]
@@ -1198,6 +1211,8 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
     match (m, segs.as_slice()) {
         ("GET", ["v1", "info"]) => h_info(sh, site),
         ("GET", ["v1", "sites"]) => h_sites(sh).await,
+        ("POST", ["v1", "sites"]) => h_create_site(sh, &req).await,
+        ("GET", ["v1", "sites", "new-defaults"]) => h_new_site_defaults(sh).await,
         ("GET", ["v1", "status"]) => h_status(sh, site, &req).await,
         ("GET", ["v1", "logs"]) => h_logs(sh, site, &req, None).await,
         ("GET", ["v1", "logs", src]) => h_logs(sh, site, &req, Some(*src)).await,
@@ -1384,6 +1399,535 @@ async fn h_sites(sh: &Arc<Shared>) -> Response {
         Ok(sites) => json(200, &proto::SiteList { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), sites }),
         Err(e) => err(500, code::INTERNAL, format!("读站点清单异常：{e}")),
     }
+}
+
+// ───────────────────────── 新建站点 ─────────────────────────
+
+const NO_MORE_SITES: &str = "这个代理只管安装文件夹这一个站点，不能新建站点";
+
+/// 一个端口现在是不是被这台机器上别的程序占着：在全部地址和本机回环上各试着绑一下，有一个绑不上就算占着；绑上了马上放掉。
+///
+/// 只对真实部署查。模拟数据的端口是摆着看的，没有程序在听。
+fn port_in_use(port: u16) -> bool {
+    use std::net::{Ipv4Addr, TcpListener as Probe};
+    [Ipv4Addr::UNSPECIFIED, Ipv4Addr::LOCALHOST].into_iter().any(|ip| Probe::bind((ip, port)).is_err())
+}
+
+/// 默认站点最近一次采到的状态里的工程名、工程代号和端口。新建站点时这些也算占着
+/// （[`sites::Occupancy::note_default_seen`]）。还没采到状态是 `None`；状态说还没配置的，名字和代号是空的。
+/// 只拿一下快照的读锁，不读盘。
+fn default_seen(site: &Site) -> Option<sites::SeenSite> {
+    let snap = read(&site.snap);
+    let st = snap.stack.as_ref()?;
+    let project = st.project.as_ref().filter(|_| !st.first_run);
+    Some(sites::SeenSite {
+        name: project.map(|p| p.name.trim().to_string()).unwrap_or_default(),
+        code: project.map(|p| p.code.trim().to_string()).unwrap_or_default(),
+        ports: SvcName::ALL.map(|svc| st.service(svc).map_or(0, |s| s.port)),
+    })
+}
+
+/// 新建站点被拒绝时回的 HTTP 状态和错误码。
+fn site_refusal(e: &sites::SiteError) -> (u16, &'static str) {
+    use proto::site_error_code as sc;
+    use sites::SiteError as E;
+    match e {
+        E::NameInvalid(_) => (400, sc::SITE_NAME_INVALID),
+        E::PathTooLong { .. } => (400, sc::SITE_PATH_TOO_LONG),
+        E::NameTaken { .. } => (409, sc::SITE_EXISTS),
+        E::CodeTaken { .. } => (409, sc::SITE_CODE_TAKEN),
+        E::Ports(_) => (409, sc::SITE_PORT_CONFLICT),
+        E::DirExists { .. } => (409, sc::SITE_DIR_EXISTS),
+        E::NotManaged(_) => (409, sc::NOT_MANAGED),
+        E::DiskFull { .. } => (507, sc::DISK_FULL),
+        E::Registry(_) | E::Create(_) => (500, code::INTERNAL),
+    }
+}
+
+/// `GET /v1/sites/new-defaults`：新建站点向导的缺省值。只读；都不取自哪个站点自己的配置。
+///
+/// 端口是照占用表算出来的一组空闲端口（真实部署上还要系统里现在没有程序在听），其余取自发布包带的缺省配置。
+/// `can_create` 说的是这台机器一时半会儿不会变的情况（是不是发布包装出来的、磁盘够不够、登记表读不读得懂）；
+/// 有任务在跑、正在升级这类一会儿就过去的，提交时才说。
+async fn h_new_site_defaults(sh: &Arc<Shared>) -> Response {
+    if sh.backend_factory.is_none() {
+        return err(501, code::NOT_SUPPORTED, NO_MORE_SITES);
+    }
+    let seen = default_seen(&sh.default_site);
+    let probe_ports = !sh.default_site.mock;
+    let agent_port = sh.listen_addr().port();
+    let root = sh.cfg.root.clone();
+    let built = tokio::task::spawn_blocking(move || {
+        let packaged = stackcfg::packaged_defaults(&root);
+        let sites_dir = sites::sites_dir(&root);
+        let mut out = proto::NewSiteDefaults {
+            schema: proto::SCHEMA,
+            agent_version: AGENT_VERSION.into(),
+            can_create: true,
+            loopback_only: packaged.loopback_only,
+            e3d_version: packaged.e3d_version,
+            mdb: packaged.mdb,
+            room_enabled: packaged.room_enabled,
+            disk_free_bytes: store::disk_free_bytes(if sites_dir.is_dir() { &sites_dir } else { &root }),
+            ..Default::default()
+        };
+        let mut problem: Option<sites::SiteError> = None;
+        match sites::load_copy_plan(&root) {
+            Ok(copy) => {
+                out.disk_needed_bytes = copy.bytes.saturating_add(sites::NEW_SITE_DISK_MARGIN);
+                out.version = copy.version;
+                if out.disk_free_bytes > 0 && out.disk_free_bytes < out.disk_needed_bytes {
+                    problem = Some(sites::SiteError::DiskFull { need: out.disk_needed_bytes, free: out.disk_free_bytes });
+                }
+            }
+            Err(e) => problem = Some(e),
+        }
+        match sites::load_registry(&root) {
+            Ok(reg) => {
+                let mut occ = sites::occupancy(&root, &reg, agent_port);
+                if let Some(seen) = &seen {
+                    occ.note_default_seen(seen);
+                }
+                out.ports = occ
+                    .suggest_ports(|port| !probe_ports || !port_in_use(port))
+                    .map(|p| proto::SitePorts { database: p[0], backend: p[1], rs_server: p[2], frontend: p[3] });
+            }
+            // 登记表读不懂比别的都要紧：先说它
+            Err(e) => problem = Some(e),
+        }
+        if let Some(e) = problem {
+            out.can_create = false;
+            out.reason = site_refusal(&e).1.to_string();
+            out.message = e.to_string();
+        }
+        out
+    })
+    .await;
+    match built {
+        Ok(defaults) => json(200, &defaults),
+        Err(e) => err(500, code::INTERNAL, format!("读新建站点的缺省值时出了异常：{e}")),
+    }
+}
+
+/// `POST /v1/sites`：在这台机器上再建一个站点（设计 2.4）。
+///
+/// 先校验，哪一项不过就拒绝，这时磁盘上什么都没写。顺序：请求体读得懂；名字合法；工程参数和服务设置合规矩；
+/// 没在升级或换回（`upgrading`，在读盘之前查：那时安装根里的程序正在被换）；名字、文件夹、工程代号、端口、磁盘
+/// （[`sites::check_new_site`]）；默认站点没有别的任务在跑（`busy`）。
+/// 都过了收成一个任务，记在默认站点的任务表里（这时新站点还不存在），回 `202`；后面的事见 [`run_create_site`]。
+/// 带 `check_only` 的只校验：过了回 `200`，什么都不建，也不进审计。
+///
+/// 从拿到默认站点的提交锁到任务建好，中间不放手。升级、默认站点别的任务都要过这把锁，所以「没在升级」「没有别的任务」
+/// 到任务建好时仍然成立；任务在跑的时候，它们又会被「忙」挡住。
+async fn h_create_site(sh: &Arc<Shared>, req: &Request) -> Response {
+    const ACTION: &str = "site.create";
+    if sh.backend_factory.is_none() {
+        sh.audit(req, ACTION, serde_json::Value::Null, None, None, "not_supported");
+        return err(501, code::NOT_SUPPORTED, NO_MORE_SITES);
+    }
+    let body: proto::CreateSiteRequest = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => {
+            sh.audit(req, ACTION, serde_json::Value::Null, None, None, "bad_request");
+            return r;
+        }
+    };
+    let check_only = body.check_only;
+    let ports = [body.services.database, body.services.backend, body.services.rs_server, body.services.frontend];
+    let clip = |s: &str, max: usize| s.trim().chars().take(max).collect::<String>();
+    // 被拒绝时审计里记的：要的名字、工程代号、端口（来的是什么记什么，只截短）
+    let asked = serde_json::json!({ "name": clip(&body.project.name, 80), "code": clip(&body.project.code, 40), "ports": ports });
+    let refuse = |status: u16, c: &str, message: String, busy_job_id: Option<u64>| -> Response {
+        if !check_only {
+            sh.audit(req, ACTION, asked.clone(), None, None, c);
+        }
+        json(status, &ErrorBody { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), error: c.into(), message, busy_job_id })
+    };
+    let refuse_site = |e: sites::SiteError| {
+        let (status, c) = site_refusal(&e);
+        refuse(status, c, e.to_string(), None)
+    };
+
+    let name = match sites::clean_name(&body.project.name) {
+        Ok(name) => name,
+        Err(e) => return refuse_site(e),
+    };
+    let tidy = |s: &str| s.trim().to_string();
+    let project = proto::ProjectForm {
+        e3d_root: tidy(&body.project.e3d_root),
+        name: name.clone(),
+        dir: tidy(&body.project.dir),
+        code: tidy(&body.project.code),
+        mdb: tidy(&body.project.mdb),
+        e3d_version: tidy(&body.project.e3d_version),
+    };
+    if let Err(msg) = stackcfg::check_new_project(&project) {
+        return refuse(400, code::BAD_REQUEST, msg, None);
+    }
+    let services = stackcfg::ServicesPortUpdate {
+        database: ports[0],
+        backend: ports[1],
+        rs_server: ports[2],
+        frontend: ports[3],
+        loopback_only: body.services.loopback_only,
+        // 入口在状态里报的那个名字：各站点写各自的，不然每个站点都叫包里缺省的那一个
+        stack_name: Some(name.clone()),
+        reset_work: false,
+        database_host: body.services.database_host.clone(),
+        database_user: body.services.database_user.clone(),
+        database_password: body.services.database_password.clone(),
+        room_enabled: body.services.room_enabled,
+        room_key_words: body.services.room_key_words.clone(),
+    };
+    // 不读盘就能查的：端口不是 0、四个不重复，主机、用户、房间关键字合规矩。
+    // 和代理的端口撞不撞留给下面的占用表查（那边报的是「冲突」，和撞了别的站点一个说法）
+    if let Err(msg) = stackcfg::check_services_update(&services, None) {
+        return refuse(400, code::BAD_REQUEST, msg, None);
+    }
+
+    let home = sh.default_site.clone();
+    let _submitting = home.submit.lock().await;
+    let upgrading = lock(&home.jobs).active_info().filter(|i| i.kind.is_upgrade()).map(|i| i.id);
+    if let Some(id) = upgrading {
+        return refuse(409, proto::site_error_code::UPGRADING, format!("正在升级或换回（任务 {id}）：这期间安装文件夹里的程序在被换，等它结束再新建站点"), Some(id));
+    }
+    let seen = default_seen(&home);
+    let probe_ports = !home.mock;
+    let agent_port = sh.listen_addr().port();
+    let root = sh.cfg.root.clone();
+    let (ask_name, ask_code) = (name.clone(), project.code.clone());
+    let checked = tokio::task::spawn_blocking(move || {
+        let ask = sites::NewSiteAsk { name: &ask_name, code: &ask_code, ports };
+        sites::check_new_site(&root, agent_port, &ask, seen.as_ref(), &|port| probe_ports && port_in_use(port), &store::disk_free_bytes)
+    })
+    .await;
+    let checked = match checked {
+        Ok(Ok(checked)) => checked,
+        Ok(Err(e)) => return refuse_site(e),
+        Err(e) => return err(500, code::INTERNAL, format!("校验新站点时出了异常：{e}")),
+    };
+    // 新建任务也记在默认站点的任务表里，一次只跑一个
+    if let Some(id) = home.active_job_id() {
+        if !check_only {
+            sh.audit(req, ACTION, asked.clone(), None, None, "busy");
+        }
+        return busy(id);
+    }
+    let (site_name, dir) = (checked.plan.name.clone(), checked.plan.dir.clone());
+    if check_only {
+        return json(
+            200,
+            &proto::SiteCreateChecked {
+                schema: proto::SCHEMA,
+                agent_version: AGENT_VERSION.into(),
+                site: site_name,
+                dir,
+                disk_needed_bytes: checked.disk_needed,
+                disk_free_bytes: checked.disk_free,
+            },
+        );
+    }
+
+    let note: String = body.note.chars().take(500).collect();
+    let label = format!("新建站点「{site_name}」");
+    // 任务记录会落盘、会被任务接口原样返回：参数里只放工程参数，服务设置（含数据库的登录信息）不放进去
+    let new = NewJob {
+        kind: JobKindName::CreateSite,
+        args: JobArgs { project: Some(project.clone()), ..Default::default() },
+        label: label.clone(),
+        by: Some(audit::clean_client(req.header(proto::HEADER_CLIENT))).filter(|c| !c.is_empty()).unwrap_or_else(|| "（没带 X-Client）".into()),
+        from: req.peer.ip().to_string(),
+        confirm: false,
+        note: note.clone(),
+        chain: Vec::new(),
+    };
+    // 建任务要写盘，放到阻塞线程上；「没有别的任务在跑」在任务表的同一把锁里再看一眼（后端自己也会报任务开始）
+    let jobs_of = home.clone();
+    let created = tokio::task::spawn_blocking(move || {
+        let mut table = lock(&jobs_of.jobs);
+        match table.active_id() {
+            Some(running) => Err(running),
+            None => Ok(table.create_local(new)),
+        }
+    })
+    .await;
+    let id = match created {
+        Ok(Ok(id)) => id,
+        Ok(Err(running)) => {
+            sh.audit(req, ACTION, asked.clone(), None, None, "busy");
+            return busy(running);
+        }
+        Err(e) => return err(500, code::INTERNAL, format!("建任务异常：{e}")),
+    };
+    // 建好之后接着启动：到时候替发起人向新站点提交一个 up。这份请求只带发起人的名字和来源地址，别的请求头一概不留
+    let start = body.start.then(|| {
+        let seg = http::percent_encode(&site_name);
+        Request {
+            method: "POST".into(),
+            path: "/v1/jobs".into(),
+            raw_path: format!("{}/{seg}/jobs", proto::paths::SITES),
+            site: Some(seg),
+            query: Vec::new(),
+            headers: req.header(proto::HEADER_CLIENT).map(|c| (proto::HEADER_CLIENT.to_string(), c.to_string())).into_iter().collect(),
+            body: br#"{"kind":"up"}"#.to_vec(),
+            peer: req.peer,
+            local: req.local,
+        }
+    });
+    sh.audit(
+        req,
+        ACTION,
+        serde_json::json!({
+            "name": site_name,
+            "dir": dir,
+            "project": project,
+            "database": services.database,
+            "backend": services.backend,
+            "rs_server": services.rs_server,
+            "frontend": services.frontend,
+            "loopback_only": services.loopback_only,
+            "database_host": services.database_host,
+            "database_user": services.database_user,
+            "database_password_updated": services.database_password.as_deref().is_some_and(|p| !p.is_empty()),
+            "room_enabled": services.room_enabled,
+            "room_key_words": services.room_key_words,
+            "start": body.start,
+            "note": note,
+        }),
+        Some(id),
+        None,
+        "accepted",
+    );
+    sh.agent_log(LogLevel::Info, format!("{}任务 {id}（{label}）收下：来自 {}，{}", home.tag(), req.peer.ip(), audit::clean_client(req.header(proto::HEADER_CLIENT))));
+    spawn_create_site_job(sh.clone(), NewSiteJob { id, plan: checked.plan, copy: checked.copy, project, services, start, note, token: sites::new_marker_token() });
+    sh.publish(&home);
+    let info = lock(&home.jobs).get(id).cloned().unwrap_or_default();
+    json(202, &proto::SiteCreateAccepted { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), job_id: id, job: with_progress(info, None), site: site_name, dir })
+}
+
+/// 新建站点任务手里的东西，都校验过。数据库的登录信息只在 `services` 里，只会写进新站点自己的配置文件；
+/// 这个结构故意不实现 `Debug`，免得被整个打进日志。
+struct NewSiteJob {
+    id: u64,
+    plan: sites::NewSitePlan,
+    copy: sites::CopyPlan,
+    project: proto::ProjectForm,
+    services: stackcfg::ServicesPortUpdate,
+    /// 建好之后要接着启动时，替发起人向新站点提交 `up` 用的请求（只带发起人的名字和来源地址）。
+    start: Option<Request>,
+    note: String,
+    /// 这一次任务的记号，写在「正在创建」的标记里；清理时记号对得上才删。
+    token: String,
+}
+
+/// 新建任务怎么收的场，带一句给人看的话。
+enum CreateEnd {
+    Done(String),
+    Failed(String),
+    Cancelled(String),
+}
+
+/// 起一个后台线程跑新建站点任务（拷文件是同步阻塞的）。
+fn spawn_create_site_job(sh: Arc<Shared>, job: NewSiteJob) {
+    let id = job.id;
+    let runner = sh.clone();
+    let spawned = std::thread::Builder::new().name(format!("create-site-{id}")).spawn(move || {
+        let sh = runner;
+        let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_create_site(&sh, &job))).unwrap_or_else(|_| {
+            // 不知道走到了哪一步，什么都不删：没登记的半成品带着标记，代理下次起来时会清掉
+            CreateEnd::Failed(format!(
+                "新建站点「{}」时代理内部出了异常，已经停下。没建完的文件夹（如果有）带着「正在创建」的标记，代理下次起来时会清掉；别的站点没有动",
+                job.plan.name
+            ))
+        });
+        finish_create_site(&sh, id, end);
+    });
+    if spawned.is_err() {
+        finish_create_site(&sh, id, CreateEnd::Failed("起不了后台线程，没有开始新建，磁盘上什么都没写".into()));
+    }
+}
+
+/// 新建任务收场：最后一句话进任务输出，写任务结果，在默认站点上发一条通知。
+fn finish_create_site(sh: &Arc<Shared>, id: u64, end: CreateEnd) {
+    let home = &sh.default_site;
+    let (kind, title, level, message) = match &end {
+        CreateEnd::Done(m) => (NoticeKind::Success, "站点已建好", LogLevel::Info, m.clone()),
+        CreateEnd::Failed(m) => (NoticeKind::Error, "新建站点没建成", LogLevel::Error, m.clone()),
+        CreateEnd::Cancelled(m) => (NoticeKind::Info, "新建站点已取消", LogLevel::Info, m.clone()),
+    };
+    sh.push_job_line(home, &message);
+    {
+        let mut table = lock(&home.jobs);
+        match end {
+            CreateEnd::Done(m) => table.finish_local(id, 0, m, None),
+            CreateEnd::Failed(m) => table.finish_local(id, 1, m, None),
+            CreateEnd::Cancelled(m) => table.finish_cancelled(id, m, None),
+        }
+    }
+    {
+        let mut ring = lock(&home.notices);
+        let n = ring.newest() + 1;
+        ring.push(Notice { n, at: timefmt::now_iso(), kind, title: title.into(), message: message.clone() });
+    }
+    sh.agent_log(level, format!("任务 {id} 结束：{message}"));
+    sh.publish(home);
+}
+
+/// 生成配置时的出错信息里万一带着配置文件的内容（解析器会把出错的那一行原样引出来，占好几行），整句换掉：
+/// 这句话会进任务结果和通知，那两处不经过日志的隐去规则，而配置里有数据库的登录信息。
+fn hide_config_text(message: String, services: &stackcfg::ServicesPortUpdate) -> String {
+    let given = services.database_password.as_deref().filter(|p| !p.is_empty());
+    if message.contains('\n') || message.to_ascii_lowercase().contains("password") || given.is_some_and(|p| message.contains(p)) {
+        return "详情里带着配置文件的内容，这里不显示".to_string();
+    }
+    message
+}
+
+/// 列出前 `max` 个，多的只说一共几个。
+fn first_few(list: &[String], max: usize) -> String {
+    let mut text = list.iter().take(max).map(String::as_str).collect::<Vec<_>>().join("、");
+    if list.len() > max {
+        text.push_str(&format!(" 等共 {} 个", list.len()));
+    }
+    text
+}
+
+/// 新建站点任务的后半程（设计 2.4 的第二到第六步），在后台线程里跑。校验在收下任务之前已经做过（[`h_create_site`]）。
+///
+/// 按顺序：建文件夹、放「正在创建」的标记 → 按发布清单拷程序（只有这一段可以取消） → 再对一遍名字、代号、端口 →
+/// 在新文件夹里生成配置 → 登记 → 把站点建起来、去掉标记 → 要的话向新站点提交启动任务。
+///
+/// 登记之前出了错、被取消、代理要停：只删这次建的、带着这次标记的那个文件夹，别的一概不动。
+/// 登记上了站点就算建成了，往后不再删任何东西：起不来、启动任务提交不上都只是提醒。
+fn run_create_site(sh: &Arc<Shared>, job: &NewSiteJob) -> CreateEnd {
+    let home = &sh.default_site;
+    let root = &sh.cfg.root;
+    let id = job.id;
+    let name = job.plan.name.as_str();
+    let folder = format!("{}\\{}", sites::SITES_DIR, job.plan.dir);
+    let ports = [job.services.database, job.services.backend, job.services.rs_server, job.services.frontend];
+    let mb = |bytes: u64| bytes.div_ceil(1 << 20);
+    let say = |text: String| sh.push_job_line(home, &text);
+    let stopping = || *sh.shutdown_tx.borrow();
+    let failed = |why: String| CreateEnd::Failed(format!("新建站点「{name}」没建成：{why}"));
+
+    let version = if job.copy.version.is_empty() { "（不知道）" } else { job.copy.version.as_str() };
+    say(format!("新建站点「{name}」：文件夹 {folder}，程序版本 {version}，要拷 {} 个文件，共 {} MB", job.copy.total(), mb(job.copy.bytes)));
+
+    // 第二步：建文件夹，放「正在创建」的标记
+    let marker = sites::CreatingMarker { token: job.token.clone(), name: name.to_string(), job: id, started_at: timefmt::now_iso() };
+    let made_sites_dir = match sites::begin_site_dir(root, &job.plan, &marker) {
+        Ok(made) => made,
+        Err(e) => return failed(format!("{e}。这次新建没有在磁盘上留下东西")),
+    };
+    // 登记之前出了事：只删这次建的、带着这次标记的那个文件夹
+    let clean_up = || match sites::remove_unfinished_site(root, &job.plan.dir, &job.token, made_sites_dir) {
+        Ok(()) => format!("这次建的文件夹 {folder} 已经删掉，别的站点没有动"),
+        Err(e) => format!("这次建的文件夹 {folder} 没清掉（{e}）；只要它还带着「正在创建」的标记，代理下次起来时会再清一次。别的站点没有动"),
+    };
+
+    // 第三步：按发布清单拷程序。只有这一段可以取消
+    let cancel = home.job_cancel_flag(id);
+    let cancelled = || cancel.as_ref().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst));
+    home.set_job_cancellable(id, true);
+    let mut reported: Option<Instant> = None;
+    let copied = sites::copy_release(
+        root,
+        &job.plan.root,
+        &job.copy,
+        &mut |done, total, path| {
+            // 半秒最多报一次进度；头一个文件和全部拷完一定报
+            if done == total || reported.is_none_or(|at| at.elapsed() >= Duration::from_millis(500)) {
+                reported = Some(Instant::now());
+                let step = if path.is_empty() { "程序拷完了".to_string() } else { format!("正在拷 {path}") };
+                lock(&home.jobs).set_progress(id, done as u32, total as u32, step);
+                sh.publish(home);
+            }
+        },
+        &|| cancelled() || stopping(),
+    );
+    home.set_job_cancellable(id, false);
+    // 「不能取消」生效之前刚好赶上的取消请求也算数：那一次请求已经回了「收到」
+    let report = match copied {
+        Ok(report) if !cancelled() && !stopping() => report,
+        Err(sites::CopyStop::Failed(why)) => return failed(format!("拷程序时出错（{why}）。{}", clean_up())),
+        Ok(_) | Err(sites::CopyStop::Cancelled) => {
+            return if cancelled() {
+                CreateEnd::Cancelled(format!("新建站点「{name}」已取消。{}", clean_up()))
+            } else {
+                failed(format!("代理正在停，没有接着建。{}", clean_up()))
+            };
+        }
+    };
+    say(format!("程序拷完了：{} 个文件，共 {} MB", report.files, mb(report.bytes)));
+    if !report.differing.is_empty() {
+        say(format!(
+            "提醒：有 {} 个文件和发布清单里记的不一样（比如单独升级过的服务程序），带过去的是磁盘上现在这一版：{}",
+            report.differing.len(),
+            first_few(&report.differing, 20)
+        ));
+    }
+    let total = job.copy.total() as u32;
+    lock(&home.jobs).set_progress(id, total, total, "正在生成配置、登记".into());
+    sh.publish(home);
+
+    // 拷程序要一阵子：登记之前照这时的登记表和各站点的配置，再对一遍名字、代号、端口
+    let ask = sites::NewSiteAsk { name, code: &job.project.code, ports };
+    let occ = match sites::recheck_new_site(root, sh.listen_addr().port(), &job.plan, &ask, default_seen(home).as_ref()) {
+        Ok(occ) => occ,
+        Err(e) => return failed(format!("拷程序的这一阵子情况变了，{e}。{}", clean_up())),
+    };
+    // 第四步：在新文件夹里生成它自己的配置
+    if let Err(e) = sites::write_site_config(&job.plan.root, &job.services, &job.project, &occ) {
+        return failed(format!("生成配置时出错（{}）。{}", hide_config_text(e, &job.services), clean_up()));
+    }
+    say("配置已生成，只写在新站点自己的文件夹里".into());
+    if stopping() {
+        return failed(format!("代理正在停，没有接着建。{}", clean_up()));
+    }
+
+    // 第五步：登记。登记上了站点就算建成了，从这里往下不再删任何东西
+    let entry = sites::SiteEntry { name: name.to_string(), dir: job.plan.dir.clone(), created_at: timefmt::now_iso(), created_version: job.copy.version.clone() };
+    if let Err(e) = sites::register_site(root, entry) {
+        return failed(format!("登记时出错（{e}）。{}", clean_up()));
+    }
+    say(format!("已登记到 {}\\sites.toml", sites::SITES_DIR));
+    // 把站点建起来：造它的后端、起事件泵。订阅之后再看一眼是不是已经在停：停的信号发在订阅之前的话，泵等不到它
+    let shutdown = sh.shutdown_tx.subscribe();
+    let site = match sh.backend_factory.as_ref() {
+        Some(factory) if !*shutdown.borrow() => {
+            let (site, stream) = open_site(sh, factory, name, job.plan.root.clone());
+            lock(&sh.site_pumps).push(sh.rt_handle.spawn(pump(sh.clone(), site.clone(), stream, shutdown)));
+            write(&sh.others).push(OtherSite { name: name.to_string(), dir: job.plan.dir.clone(), site: Some(site.clone()) });
+            sh.agent_log(LogLevel::Info, format!("站点「{name}」起来了：文件夹 {folder}，后端「{}」", site.label));
+            Some(site)
+        }
+        _ => None,
+    };
+    if let Err(e) = sites::finish_site_dir(&job.plan.root) {
+        say(format!("提醒：站点文件夹里「正在创建」的标记没去掉（{e}）。不影响使用，代理下次起来时会去掉它"));
+    }
+    let Some(site) = site else {
+        return CreateEnd::Done(format!("站点「{name}」已经建好并登记（文件夹 {folder}）。代理正在停，下次起来时它才会出现在站点清单里"));
+    };
+    let listening = SvcName::ALL.iter().zip(ports).map(|(svc, port)| format!("{} {port}", svc.title())).collect::<Vec<_>>().join("、");
+    say(format!("站点「{name}」建好了，端口：{listening}"));
+
+    // 第六步（可选）：替发起人向新站点提交启动任务，记在新站点自己的任务表里。提交不上不算新建失败
+    let started = match &job.start {
+        None => String::new(),
+        Some(start_req) => {
+            let jr = JobRequest { kind: JobKindName::Up, args: JobArgs::default(), confirm: false, note: job.note.clone() };
+            let resp = sh.rt_handle.block_on(submit_job(sh, &site, start_req, jr));
+            if resp.status == 202 {
+                "，启动任务已经提交给它".to_string()
+            } else {
+                let why = serde_json::from_slice::<ErrorBody>(&resp.body).map(|b| b.message).unwrap_or_else(|_| format!("HTTP {}", resp.status));
+                format!("；启动任务没提交上（{why}），要到这个站点里手动启动")
+            }
+        }
+    };
+    CreateEnd::Done(format!("站点「{name}」建好了（文件夹 {folder}）{started}"))
 }
 
 enum OwnedUpgradeRoute {
@@ -1684,6 +2228,10 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
     if site.mock {
         caps.extend(["debug.fault".to_string(), "debug.fixture".to_string()]);
     }
+    if sh.backend_factory.is_some() {
+        // 这台机器可以有多个站点：能新建，带站点的路径能指到默认站点以外的站点。说的是代理，带着哪个站点来问都一样
+        caps.push(proto::CAP_SITES.to_string());
+    }
     if !site.is_default() {
         // 这几项带着别的站点来一律被拒绝（[`default_site_only`]），就不报
         let default_only = ["services.versions", "services.push", proto::CAP_UPGRADE, proto::CAP_UPGRADE_SKIP_INSTALLED];
@@ -1828,7 +2376,7 @@ fn h_notices(sh: &Shared, site: &Site, req: &Request) -> Response {
 }
 
 fn with_progress(mut info: proto::JobInfo, stack: Option<&crate::backend::StackState>) -> proto::JobInfo {
-    info.progress = stack.and_then(|s| state::progress(&info, s));
+    info.progress = state::progress_of(&info, stack);
     info
 }
 
@@ -1909,7 +2457,7 @@ fn h_job_cancel(sh: &Shared, site: &Site, req: &Request, id: &str) -> Response {
         }
         CancelRequest::NotSupported => {
             sh.audit(req, "job.cancel", serde_json::json!({}), Some(id), None, "not_supported");
-            err(501, code::NOT_SUPPORTED, "当前阶段不支持取消任务（仅升级类任务在等待后端空闲阶段可取消；up 按设计本来就不许取消）")
+            err(501, code::NOT_SUPPORTED, "当前阶段不支持取消任务（仅升级类任务在等待后端空闲阶段、新建站点在拷程序的阶段可取消；up 按设计本来就不许取消）")
         }
     }
 }
@@ -1963,6 +2511,8 @@ fn plan(jr: &JobRequest) -> Result<(String, Vec<BackendCommand>), String> {
         JobKindName::IncrementalUpdate => vec![BackendCommand::IncrementalUpdate(dbnums()?)],
         // 升级类（设计 4.6）：由代理自己跑（不进后端命令链），见 `run_upgrade_job`。
         JobKindName::Upgrade | JobKindName::Rollback | JobKindName::UpgradeAgent => Vec::new(),
+        // 新建站点要的不只是任务参数（还有四个端口等服务设置），有它自己的入口，不从这里收
+        JobKindName::CreateSite => return Err("新建站点要走 POST /v1/sites，不经 /v1/jobs".into()),
         JobKindName::Unknown => return Err("不认识这个 kind；可选 up、down、start、stop、restart、init、rebuild_rooms、doctor、configure、preview_update、incremental_update、upgrade、rollback、upgrade_agent".into()),
     };
     Ok((label, chain))
@@ -2889,5 +3439,150 @@ mod auth_path_tests {
         for p in ["", "/", "/v1", "/v1/status", "/v1/info", "/v1/logs/fs", "/v1/config", "/fs/probe", "/v2/fs/probe", "/v1/e3dx/projects"] {
             assert!(!reads_disk(p), "{p} 不算读盘");
         }
+    }
+}
+
+#[cfg(test)]
+mod create_site_tests {
+    use super::*;
+
+    /// 包里带的缺省配置（裁短的）。
+    const PACKAGED_CONFIG: &str = "[stack]\nname = \"plant-stack\"\nroot = \".\"\n\n[project]\ne3d_root = \"\"\nname = \"\"\ncode = 0\ne3d_version = \"2.1\"\nmdb = \"ALL\"\n\n[database]\nport = 8009\nhost = \"127.0.0.1\"\n\n[backend]\nport = 8022\n\n[rs_server]\nenabled = true\nport = 9098\n\n[frontend]\nenabled = true\nport = 3100\n\n[listen]\nloopback_only = false\n";
+    /// 发布清单里列的文件。
+    const PACKAGED_FILES: [(&str, &str); 2] = [("stack.default.toml", PACKAGED_CONFIG), ("stack.ps1", "# 入口\n")];
+
+    /// 一个发布包装出来的安装根：清单里的两个文件，加 `release.json`。
+    fn packaged_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("deploy-agent-create-site-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut files = Vec::new();
+        for (rel, text) in PACKAGED_FILES {
+            std::fs::write(root.join(rel), text).unwrap();
+            files.push(serde_json::json!({ "path": rel, "bytes": text.len(), "sha256": store::file_sha256(&root.join(rel)).unwrap() }));
+        }
+        let release = serde_json::json!({ "name": "plant-stack", "version": "0.1.49", "files": files });
+        std::fs::write(root.join("release.json"), serde_json::to_vec_pretty(&release).unwrap()).unwrap();
+        root
+    }
+
+    /// 安装根里那份程序（清单里的文件和 `release.json`）各自的哈希。
+    fn program_hashes(root: &Path) -> Vec<String> {
+        PACKAGED_FILES.iter().map(|(rel, _)| *rel).chain(["release.json"]).map(|rel| store::file_sha256(&root.join(rel)).unwrap()).collect()
+    }
+
+    fn post_sites(agent: &AgentHandle, body: serde_json::Value) -> Request {
+        Request {
+            method: "POST".into(),
+            path: proto::paths::SITES.into(),
+            raw_path: proto::paths::SITES.into(),
+            site: None,
+            query: Vec::new(),
+            headers: vec![(proto::HEADER_CLIENT.to_string(), "unit-test".to_string())],
+            body: serde_json::to_vec(&body).unwrap(),
+            peer: "127.0.0.1:50000".parse().unwrap(),
+            local: agent.local_addr(),
+        }
+    }
+
+    /// 一份校验得过的新建请求：名字、工程代号、端口都和模拟的默认站点不一样。
+    fn new_site(check_only: bool) -> serde_json::Value {
+        serde_json::json!({
+            "project": { "e3d_root": "D:/e3d/样例", "name": "乙站", "dir": "", "code": "2002", "mdb": "ALL", "e3d_version": "2.1" },
+            "services": { "database": 8209, "backend": 8222, "rs_server": 9298, "frontend": 3300 },
+            "check_only": check_only,
+        })
+    }
+
+    /// 被拒绝的应答：状态、错误码、`busy_job_id`。
+    fn refusal(resp: &Response) -> (u16, String, Option<u64>) {
+        let body: ErrorBody = serde_json::from_slice(&resp.body).unwrap_or_else(|e| panic!("应答不是错误体（{e}）：{}", String::from_utf8_lossy(&resp.body)));
+        (resp.status, body.error, body.busy_job_id)
+    }
+
+    /// 正在升级、换回、升级代理的时候不许新建站点：只校验和真提交都回 `upgrading`，带着那个任务的编号；磁盘上什么都没建。
+    /// 升级任务要升级密钥的签名，这里直接往默认站点的任务表里放一个正在跑的。
+    #[test]
+    fn creating_a_site_is_refused_while_an_upgrade_is_running() {
+        let root = packaged_root("upgrading");
+        let mut cfg = AgentConfig::new(&root);
+        cfg.listen = "127.0.0.1:0".parse().unwrap();
+        cfg.protect_token_file = false;
+        cfg.write_agent_log = false;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            let backend = crate::mock::MockBackend::new(crate::mock::MockOptions { start: proto::FixtureName::Stopped, ..Default::default() });
+            let agent = start_agent_with_factory(cfg, Box::new(backend), crate::mock::backend_factory()).await.unwrap();
+            let sh = agent.shared.clone();
+            let before = program_hashes(&root);
+
+            // 平时：这份请求校验得过
+            let resp = h_create_site(&sh, &post_sites(&agent, new_site(true))).await;
+            assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+
+            for kind in [JobKindName::Upgrade, JobKindName::Rollback, JobKindName::UpgradeAgent] {
+                let running = NewJob { kind, args: JobArgs::default(), label: jobs::label_for(kind, None), by: "unit-test".into(), from: "127.0.0.1".into(), confirm: true, note: String::new(), chain: Vec::new() };
+                let id = lock(&sh.default_site.jobs).create_local(running);
+                for check_only in [true, false] {
+                    let resp = h_create_site(&sh, &post_sites(&agent, new_site(check_only))).await;
+                    assert_eq!(refusal(&resp), (409, proto::site_error_code::UPGRADING.to_string(), Some(id)), "{kind:?}，check_only = {check_only}");
+                }
+                lock(&sh.default_site.jobs).finish_local(id, 0, "结束".into(), None);
+            }
+            assert!(!root.join(sites::SITES_DIR).exists(), "被拒绝的请求不该建出 sites 文件夹");
+            assert_eq!(program_hashes(&root), before, "安装根里的程序不该有改动");
+            assert!(read(&sh.others).is_empty(), "没有多出站点");
+
+            // 升级结束之后又校验得过
+            let resp = h_create_site(&sh, &post_sites(&agent, new_site(true))).await;
+            assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+            agent.shutdown().await;
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 新建被拒绝的原因各回什么状态和错误码。
+    #[test]
+    fn each_refusal_has_its_own_status_and_code() {
+        use sites::SiteError as E;
+        let cases: [(E, u16, &str); 10] = [
+            (E::NameInvalid("空的".into()), 400, "site_name_invalid"),
+            (E::PathTooLong { len: 300 }, 400, "site_path_too_long"),
+            (E::NameTaken { name: "甲站".into() }, 409, "site_exists"),
+            (E::CodeTaken { code: "2001".into(), by: "甲站".into() }, 409, "site_code_taken"),
+            (E::Ports(Vec::new()), 409, "site_port_conflict"),
+            (E::DirExists { dir: "甲站".into() }, 409, "site_dir_exists"),
+            (E::NotManaged("没有清单".into()), 409, "not_managed"),
+            (E::DiskFull { need: 2, free: 1 }, 507, "disk_full"),
+            (E::Registry("读不懂".into()), 500, "internal"),
+            (E::Create("建不了".into()), 500, "internal"),
+        ];
+        for (e, status, word) in cases {
+            assert_eq!(site_refusal(&e), (status, word), "{e}");
+        }
+    }
+
+    /// 生成配置时的出错信息进任务结果之前：带着配置文件内容的整句换掉，别的原样留着。
+    #[test]
+    fn config_errors_never_carry_file_content_into_the_job_result() {
+        let given = |text: Option<&str>| stackcfg::ServicesPortUpdate { database_password: text.map(str::to_string), ..Default::default() };
+        let hidden = "详情里带着配置文件的内容，这里不显示";
+        let plain = "生成的配置读回来和填的不一样（名字或端口）";
+        for services in [given(Some("s3-样例")), given(Some("")), given(None)] {
+            assert_eq!(hide_config_text(plain.into(), &services), plain);
+            // 解析器把出错的那一行引了出来（占好几行）、提到那个配置项的：给没给登录信息都换掉
+            assert_eq!(hide_config_text("解析 stack.toml 失败: TOML parse error at line 3, column 1\n  |\n3 | x = \"y\"".into(), &services), hidden);
+            assert_eq!(hide_config_text("database.Password 不合规矩".into(), &services), hidden);
+        }
+        // 带着这次给的那一串的
+        assert_eq!(hide_config_text("写不进去：s3-样例".into(), &given(Some("s3-样例"))), hidden);
+    }
+
+    #[test]
+    fn long_lists_are_cut_short() {
+        let list: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+        assert_eq!(first_few(&list, 3), "a、b、c");
+        assert_eq!(first_few(&list, 2), "a、b 等共 3 个");
+        assert_eq!(first_few(&[], 2), "");
     }
 }

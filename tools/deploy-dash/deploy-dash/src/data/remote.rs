@@ -1505,7 +1505,8 @@ fn job_kind_of(kind: JobKindName, svc: Option<proto::SvcName>) -> Option<JobKind
         JobKindName::Rollback => JobKind::Rollback,
         JobKindName::UpgradeAgent => JobKind::UpgradeAgent,
         JobKindName::RebuildRooms => JobKind::RebuildRooms,
-        JobKindName::Unknown => return None,
+        // 新建站点（规范 042）：桌面端这一版还不管多站点，和不认识的任务一样对待
+        JobKindName::CreateSite | JobKindName::Unknown => return None,
     })
 }
 
