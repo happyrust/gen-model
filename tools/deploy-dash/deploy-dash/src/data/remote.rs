@@ -1485,6 +1485,7 @@ fn reason_of(r: proto::ReasonCode) -> ReasonCode {
         proto::ReasonCode::PortTaken => ReasonCode::PortTaken,
         proto::ReasonCode::Unreadable => ReasonCode::Unreadable,
         proto::ReasonCode::WaitingStorageVersion => ReasonCode::WaitingStorageVersion,
+        proto::ReasonCode::DbDisconnected => ReasonCode::DbDisconnected,
         proto::ReasonCode::None | proto::ReasonCode::Unknown => ReasonCode::None,
     }
 }

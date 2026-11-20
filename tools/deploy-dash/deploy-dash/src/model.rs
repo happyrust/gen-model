@@ -71,6 +71,8 @@ pub enum ReasonCode {
     #[cfg_attr(not(feature = "remote"), allow(dead_code))]
     Unreadable,
     WaitingStorageVersion,
+    /// 后端有应答（回了健康检查的格式），只是连不上数据库。那一格仍是 `Bad`，队列照常取（Spec 043）。
+    DbDisconnected,
 }
 
 impl ReasonCode {
@@ -82,6 +84,7 @@ impl ReasonCode {
             ReasonCode::PortTaken => "端口被占",
             ReasonCode::Unreadable => "核对不了",
             ReasonCode::WaitingStorageVersion => "等库版本",
+            ReasonCode::DbDisconnected => "连不上数据库",
         }
     }
 }

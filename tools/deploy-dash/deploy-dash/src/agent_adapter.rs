@@ -200,6 +200,7 @@ fn reason(r: model::ReasonCode) -> proto::ReasonCode {
         model::ReasonCode::PortTaken => proto::ReasonCode::PortTaken,
         model::ReasonCode::Unreadable => proto::ReasonCode::Unreadable,
         model::ReasonCode::WaitingStorageVersion => proto::ReasonCode::WaitingStorageVersion,
+        model::ReasonCode::DbDisconnected => proto::ReasonCode::DbDisconnected,
     }
 }
 

@@ -1749,6 +1749,11 @@ fn check_health(cfg: &StackToml, web_version: &str, svc: Svc) -> Health {
     }
 }
 
+/// 后端回了健康检查的格式、只是没连上数据库：[`check_health`] 里带着 JSON 却没通过的只有这一种。
+fn backend_db_down(svc: Svc, health: &Health) -> bool {
+    svc == Svc::Backend && !health.ok && health.json.is_some()
+}
+
 /// 和 stack.ps1 status 一样：经前端转发问一次后端健康检查，确认接口请求转给的是本套的后端。
 /// 路径也照它：开发服务器是 /gm/api/v1/health，nginx 是 /api/v1/health；配置向导模式（setup）不核端口。没问题回 None。
 fn forwarded_backend_problem(cfg: &StackToml, port: u16, timeout: Duration) -> Option<String> {
@@ -1922,6 +1927,12 @@ impl Poller {
                         format!("stack 记下的那个进程（进程号 {}）已经不在了", r.pid),
                         "一键启动：stack up 只把没起的补起来，别的服务不动".into(),
                     ),
+                    (Some(_), Some(_), false) if backend_db_down(svc, &health) => (
+                        SvcState::Bad,
+                        ReasonCode::DbDisconnected,
+                        format!("进程在，但检查没通过：{}", health.reason),
+                        "先看数据库那一格；库连上后后端自己恢复，排着的任务等库连接恢复、稳定后按原顺序开工".into(),
+                    ),
                     (Some(_), Some(_), false) => (SvcState::Bad, ReasonCode::HealthFailed, format!("进程在，但检查没通过：{}", health.reason), "如果是刚起来，过一会儿再看；一直不好就全部停止再一键启动".into()),
                     (None, _, _) if listener.is_some() => (
                         SvcState::Bad,
@@ -1967,6 +1978,8 @@ impl Poller {
         }
 
         let backend_up = services[Svc::Backend.index()].state == SvcState::Ok;
+        // 后端有应答、只是连不上数据库（Spec 043）：队列照常取，排着的行报「等库连接」；别的仍只认 `backend_up`。
+        let backend_answering = backend_up || services[Svc::Backend.index()].reason_code == ReasonCode::DbDisconnected;
         let generating = active_job == Some(JobKind::Init);
         let census_only = |j: &Json| {
             let d = j.get("degraded_sections").arr();
@@ -2068,7 +2081,7 @@ impl Poller {
             cores,
         })));
 
-        if backend_up && (jobs_stale || self.last_jobs.elapsed() >= Duration::from_secs(2)) {
+        if backend_answering && (jobs_stale || self.last_jobs.elapsed() >= Duration::from_secs(2)) {
             self.shared.inner.lock().unwrap_or_else(|e| e.into_inner()).jobs_stale = false;
             self.push_backend_jobs(&cfg);
         }
@@ -2432,6 +2445,17 @@ mod tests {
     fn running_task_ids_skip_waiting_rows_and_rows_without_ids() {
         let j = Json::parse(r#"{"rows":[{"state":"running","task_id":"db-1"},{"state":"queued","task_id":"db-2"},{"state":"running","task_id":""},{"state":"held"}]}"#).unwrap();
         assert_eq!(running_task_ids(j.get("rows").arr()), vec!["db-1".to_string()]);
+    }
+
+    /// Spec 043：后端回了健康检查、只是库没连上，和「没有应答」分开：前一种队列照常取。
+    #[test]
+    fn a_backend_answering_without_its_database_is_told_apart() {
+        let answered = Json::parse(r#"{"mode":"normal","sul_db":{"connected":false}}"#).ok();
+        let health = |ok: bool, json: Option<Json>| Health { ok, version: String::new(), reason: String::new(), json };
+        assert!(backend_db_down(Svc::Backend, &health(false, answered.clone())));
+        assert!(!backend_db_down(Svc::Backend, &health(true, answered.clone())), "连上了就是 Ok");
+        assert!(!backend_db_down(Svc::Backend, &health(false, None)), "没有应答，或应答不是健康检查的格式");
+        assert!(!backend_db_down(Svc::Database, &health(false, answered)), "只看后端那一格");
     }
 
     #[test]

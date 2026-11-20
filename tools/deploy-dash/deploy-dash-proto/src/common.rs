@@ -82,6 +82,8 @@ pub enum ReasonCode {
     PortTaken,
     Unreadable,
     WaitingStorageVersion,
+    /// 后端有应答，只是连不上数据库（Spec 043）：那一格仍是 `bad`，`jobs_summary` 照常给。
+    DbDisconnected,
     #[serde(other)]
     Unknown,
 }

@@ -87,6 +87,7 @@ for (const [label, keyLen, msg] of [
 
 // ── plant-ui 链接：启用了 rs-server 就指它的根路径（没起好时置灰说原因），后端另列「后端界面」；没启用还是后端那份 ──
 vm.runInContext(grab(read('c2-status.js'), 'reasonPhrase'), ctx);
+vm.runInContext(grab(read('c2-status.js'), 'backendNoDb'), ctx);
 vm.runInContext(grab(read('c2-status.js'), 'rsServerDownReason'), ctx);
 vm.runInContext(grab(read('c2-status.js'), 'hostPortUrl'), ctx);
 vm.runInContext(grab(read('c2-status.js'), 'serviceWebUrl'), ctx);
@@ -108,6 +109,12 @@ eq('plantUiLinks rs-server 异常：说原因', /异常（进程不在）/.test(
 eq('plantUiLinks rs-server 没启用：plant-ui 指后端', ctx.plantUiLinks({ urls, services: [rsSvc('ok', { enabled: false })] }).plantUi, 'http://10.0.0.5:8022/');
 eq('plantUiLinks rs-server 地址不安全：退回后端', ctx.plantUiLinks({ urls: { backend: urls.backend, rs_server: 'javascript:alert(1)' }, services: [rsSvc('ok')] }).plantUi, 'http://10.0.0.5:8022/');
 eq('plantUiLinks 没有状态', ctx.plantUiLinks(null).plantUi, '');
+
+// ── 后端有应答、只是连不上数据库（Spec 043）：原因短语，以及该写「后端连不上数据库」的判断 ──
+eq('reasonPhrase 连不上数据库', ctx.reasonPhrase({ name: 'backend', state: 'bad', pid: 12, reason_code: 'db_disconnected' }), '连不上数据库');
+eq('backendNoDb 后端连不上数据库', ctx.backendNoDb({ services: [{ name: 'backend', state: 'bad', reason_code: 'db_disconnected' }] }), true);
+eq('backendNoDb 别的检查没通过不算', ctx.backendNoDb({ services: [{ name: 'backend', state: 'bad', pid: 12, reason_code: 'health_failed' }] }), false);
+eq('backendNoDb 没有状态', ctx.backendNoDb(null), false);
 
 ctx.lastStatus = { urls, services: [rsSvc('ok')] };
 eq('startedPlantUiAct 全部启动做成：给按钮', (ctx.startedPlantUiAct({ kind: 'up' }) || {}).actionLabel, '打开 plant-ui');
@@ -3623,6 +3630,9 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   const dep = qx.qRunHtml(Object.assign({}, run, { progress: Object.assign({}, run.progress, { stage: 'dependency_closure' }) }), false, now);
   eq('增量任务 目录依赖那一步：画步骤条、不露后端的名字', [/q-steps/.test(dep), dep.includes('步骤：目录依赖'), dep.includes('dependency_closure')].join(), 'true,true,false');
   eq('增量任务 后端会报的步骤名都给中文', ['dependency_closure', 'write_marker', 'durable_pending', 'room_calculator'].map(s => qx.qStageWord(s)).join(' '), '目录依赖 开始 等待写入完成 算房间');
+  eq('增量任务 批次模型半边与收尾前那几步也给中文（不再露出「步骤：units」）',
+    ['units', 'side_actions', 'pre_generation', 'generation', 'post_generation_aabb', 'equip_derived', 'mdb_reload', 'commit'].map(s => qx.qStageWord(s)).join(' | '),
+    '生成模型 | 位姿 / 删除 / 级联 | 准备生成模型 | 生成模型 | 更新包围盒 | 算设备派生量 | 重读 MDB 声明 | 写回');
   eq('增量任务 增量批次走了首次导入的路：按实际步骤画', qx.qSteps('增量', 'drain_lanes').filter(s => s.state === 'now').map(s => s.label).join(), '等待写入完成');
   eq('增量任务 整库重建先清库', qx.qSteps('重新解析', 'wipe_reinit').map(s => s.label + ':' + s.state).slice(0, 3).join(' '), '复核:done 清库:now 解析保存:todo');
   eq('增量任务 只生成模型的步骤条', qx.qSteps('补模型', 'model_generate').map(s => s.label + ':' + s.state).join(' '), '排模型:done 生成模型:now');

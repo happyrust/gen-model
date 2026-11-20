@@ -191,9 +191,15 @@ function reasonPhrase(s) {
     case 'port_taken': return '端口被占';
     case 'unreadable': return '核对不了';
     case 'waiting_storage_version': return '等库版本';
+    case 'db_disconnected': return '连不上数据库';
   }
   if (s.state === 'bad') return s.pid > 0 ? '检查没通过' : '进程不在';
   return '';
+}
+// 后端有应答、只是连不上数据库（Spec 043）：代理照常给队列，该写「后端连不上数据库」的地方不写「后端没在跑」。
+function backendNoDb(st) {
+  const be = st && (st.services || []).find(s => s.name === 'backend');
+  return !!(be && be.reason_code === 'db_disconnected');
 }
 function stateWord(state) {
   return ({ ok: '正常', stopped: '已停止', waiting: '等待', bad: '异常', disabled: '未启用', unknown: '未知' })[state] || state || '—';
@@ -793,7 +799,7 @@ function renderSubRow(st, ctx) {
   if (!bh || ctx.down) {
     sw.classList.remove('on');
     tog.setAttribute('aria-checked', 'false');
-    setOff('queue-toggle', true, ctx.down ? '现在拿不到状态' : '后端没在跑，现在改不了');
+    setOff('queue-toggle', true, ctx.down ? '现在拿不到状态' : backendNoDb(st) ? '后端连不上数据库，现在改不了' : '后端没在跑，现在改不了');
     setText('queue-desc', '—');
   } else {
     const on = !bh.queue_paused;
@@ -905,7 +911,7 @@ function renderKpis(st, ctx) {
     setTip(byId('kpi-job-hint'), '');
     setTip(byId('kpi-job-unit'), '');
     setHtml('kpi-job-ticks', '');
-    setHtml('kpi-job-f1', unconf ? '还没配置' : '后端没在跑');
+    setHtml('kpi-job-f1', unconf ? '还没配置' : backendNoDb(st) ? '后端连不上数据库' : '后端没在跑');
     setHtml('kpi-job-f2', '');
     kpiTone('kpi-job', '');
   } else {

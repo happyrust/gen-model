@@ -12,6 +12,7 @@
 - 2026-11-20 定稿（Spec 042，T023）：多站点这一组名字在规范和计划里原来标的是「提议」——6.12–6.12.2 的路径、类型名、字段、错误码，能力名 `sites.v1`，任务种类 `create_site`。真机验收过了（`specs\042-deploy-dash-multi-site\acceptance\t022-report.md`），用户确认照现在的名字定稿，一个没改；这几节反引号里的类型名、带下划线的字段名和错误码、能力名，一共 53 个，逐个到 proto 和代理的源码里找过，都找得到。从此和别的部分一样守上面那条规矩，只加不改。同一天 6.4.1 补了一句说明（`projects[].code` 是三位工程代码，不是整数的工程代号），接口没动。
 - 2026-11-20 只加（`schema` 仍是 1，Spec 043）：`jobs_summary.rows[]` 的行上多一格可缺省的 `waiting_on_link`（排着的行在等库连接，3.3）。
 - 2026-11-20 只加（`schema` 仍是 1，Spec 043）：行上的 `progress` 多两格可缺省的 `dependency_done`、`dependency_total`（目录依赖已写成 / 总笔数，3.3）。
+- 2026-11-20 只加（`schema` 仍是 1，Spec 043）：`services[].reason_code` 多 `db_disconnected`（后端有应答、只是连不上数据库；老面板读成 `Unknown`），这时后端那一格仍是 `bad`、`backend` 仍是 `null`，`jobs_summary` 照常给（3.3）。
 - 文中主机一律写 `<服务器地址>`，没有真实地址、口令、令牌。
 
 ---
@@ -169,7 +170,7 @@
 | `services[]` | **固定四项、固定顺序**：数据库、后端、rs-server、前端 | `services` + `MetricSample.per_svc` |
 | `host` | `{ cores, mem_total_gb, commit_free_gb, disks[] }`；还没采到是 `null` | `MetricSample` 其余字段 |
 | `backend` | 后端自报的健康；后端不是 `ok` 时是 `null` | `backend` |
-| `jobs_summary` | 后端任务；后端不是 `ok` 时是 `null` | `BackendJobs` |
+| `jobs_summary` | 后端任务；后端不是 `ok` 时是 `null`，只是连不上数据库（后端那一格 `db_disconnected`）时照常给 | `BackendJobs` |
 | `guard` | 护栏线，0 = 没配 | `guard` |
 | `backend_config_generated`、`backend_exe_note`、`drift[]` | | 同名 |
 | `urls` | `{ frontend, backend, ops, rs_server }`（主机名已重写，见下） | `urls`（多一个 `rs_server`） |
@@ -177,7 +178,7 @@
 | `dbnums_seq` | 库列表每更新一次加一〔新增〕 | 变了就去取 `/v1/dbnums` |
 | `log_heads` | 每个日志来源最新的行号，键是来源名〔新增〕；跟着快照发布，最多晚一个采样周期 | 比手里的大就去取 |
 
-`services[]` 每项：`name`（`database` / `backend` / `rs_server` / `frontend`）、`title`、`enabled`、`state`（`ok` / `stopped` / `waiting` / `bad` / `disabled`）、`reason_code`（`""` / `not_running` / `health_failed` / `port_taken` / `unreadable` / `waiting_storage_version`）、`reason`、`checked`、`next`、`port`、`pid`（进程不在是 0）、`ours`、`started_at`（可为 `null`）、`version`、`log`、`cpu_pct`、`mem_gb`（进程不在或没采到是 `null`）。
+`services[]` 每项：`name`（`database` / `backend` / `rs_server` / `frontend`）、`title`、`enabled`、`state`（`ok` / `stopped` / `waiting` / `bad` / `disabled`）、`reason_code`（`""` / `not_running` / `health_failed` / `port_taken` / `unreadable` / `waiting_storage_version` / `db_disconnected`；最后这个只落在后端那一格：后端有应答、只是连不上数据库，那一格仍是 `bad`，`jobs_summary` 照常给）、`reason`、`checked`、`next`、`port`、`pid`（进程不在是 0）、`ours`、`started_at`（可为 `null`）、`version`、`log`、`cpu_pct`、`mem_gb`（进程不在或没采到是 `null`）。
 
 `host.disks[]`：`{ drive, role, free_gb, total_gb }`，`role` 是 `root`（运行目录所在盘）、`system`（系统盘）；同一个盘只给一项、`role` 写 `root,system`。面板的 `MetricSample.disk` / `sys_disk` 按 `role` 取（`root,system` 两边都填它）。
 
