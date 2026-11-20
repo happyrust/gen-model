@@ -1708,6 +1708,11 @@ fn row_extra_of(task_id: &str, x: &proto::QueueRowExtra) -> crate::model::QueueR
             units_total: p.units_total,
             units_failed: p.units_failed,
         }),
+        waiting_on_link: x.waiting_on_link.as_ref().map(|w| crate::model::LinkWaitRow {
+            reason: w.reason.clone(),
+            since: w.since.clone(),
+            until: w.until.clone(),
+        }),
     }
 }
 

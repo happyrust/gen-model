@@ -6863,11 +6863,23 @@ function qBars(p) {
   }
   return { data, units };
 }
-// 队列表「状态」一格：挂起 / 放行 / 暂停中 / 排队，后面跟在等谁，或者放行的头一个写「下一个跑」。
+// 排着的行在等库连接（Spec 043）：断着写从几点断的，刚恢复写几点落定；时刻读不出来就不写时刻。
+function qLinkWait(w) {
+  if (!w) return '';
+  const at = parseTs(w.reason === 'settling' ? w.until : w.since);
+  if (w.reason === 'down') return isNaN(at) ? '等库连接恢复' : `等库连接恢复（自 ${fmtClock(at)}）`;
+  if (w.reason === 'settling') return isNaN(at) ? '库连接刚恢复，等落定' : `库连接刚恢复，${fmtClock(at)} 落定后开工`;
+  return '等库连接（还没探到）';
+}
+// 队列表「状态」一格：挂起 / 等库连接 / 放行 / 暂停中 / 排队，后面跟在等谁，或者放行的头一个写「下一个跑」。
+// 被暂停挡着的行后端不报 waiting_on_link，所以「等库连接」只落在没暂停、或暂停中放行的行上。
 function qStatus(r, paused, next) {
   const w = (r.waiting_on || []).join('、');
   const sub = w ? `等系统库 ${w}` : '';
   if (r.state === 'held') return { word: '挂起', tone: 'warn', sub, tip: '巡检发现的变更：这个库来一次真实变更、或者后端空闲时才跑' };
+  if (r.waiting_on_link) {
+    return { word: '等库连接', tone: 'warn', sub: qLinkWait(r.waiting_on_link), tip: '后端连不上数据库时不开新批次：排着的行留在队里、不记失败，连上并稳定后按原顺序出队' };
+  }
   if (paused && r.pause_release) {
     const tip = r.pause_release === 'prerequisite' ? '节点带出的库要用到它：增量同步暂停时照样出队' : '有人在模型里点了缺数据的节点：增量同步暂停时照样出队';
     return { word: '放行', tone: 'accent', sub: sub || (next ? '下一个跑' : ''), tip };
@@ -6986,7 +6998,9 @@ function renderQueue(st, ctx) {
   setText('q-k-wait-hint', paused ? `放行 ${nGo} · 暂停中 ${waiting.length - nGo}` : '按出队顺序');
   setText('q-k-wait-val', js ? String(js.queued || 0) : '—');
   const oldest = Math.min(...(paused ? waiting.filter(r => !r.pause_release) : waiting).map(r => parseTs(r.since)).filter(t => !isNaN(t)));
-  setText('q-k-wait-f1', !js ? '' : !waiting.length ? '没有排队的' : isFinite(oldest) ? `${paused ? '暂停中最早' : '最早'}一批已等 ${qClock(now - oldest)}` : '');
+  const link = waiting.map(r => r.waiting_on_link).find(Boolean);
+  setText('q-k-wait-f1', !js ? '' : !waiting.length ? '没有排队的' : link ? qLinkWait(link)
+    : isFinite(oldest) ? `${paused ? '暂停中最早' : '最早'}一批已等 ${qClock(now - oldest)}` : '');
 
   setText('q-k-held-val', js ? String(js.held || 0) : '—');
   const h0 = held[0];

@@ -3641,6 +3641,22 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   eq('增量任务 没暂停：按原顺序编位次，节点带出也只是排队', rows.map(line).join(' | '),
     '1 7333 排队 | 2 8000 排队 等系统库 7333、7334 | 3 8001 排队 | — 7998 挂起 等系统库 7333');
   eq('增量任务 没暂停：没有高亮的放行行', rows.map(r => r.tone).join(','), ',,,held');
+
+  // Spec 043：派发门关着时排着的行带 waiting_on_link；被暂停挡着的后端不报，照旧写「暂停中」
+  const down = { reason: 'down', since: '2026-11-19T15:40:05+08:00' };
+  const downAt = qx.fmtClock(Date.parse(down.since));
+  const gated = r => Object.assign({}, r, { waiting_on_link: down });
+  rows = qx.qTableRows(Object.assign({}, fx, { paused: false, rows: [run, gated(fx.rows[1]), gated(fx.rows[2]), fx.rows[3]] }), now);
+  eq('增量任务 库连接断着：排着的行写「等库连接」和从几点断的，位次照旧', rows.map(line).join(' | '),
+    `1 7333 等库连接 等库连接恢复（自 ${downAt}） | 2 8000 等库连接 等库连接恢复（自 ${downAt}） | — 7998 挂起 等系统库 7333`);
+  eq('增量任务 库连接断着：状态标黄', rows.map(r => r.status.tone).join(','), 'warn,warn,warn');
+  rows = qx.qTableRows(Object.assign({}, fx, { rows: [run, fx.rows[1], fx.rows[2], gated(node), fx.rows[3]] }), now);
+  eq('增量任务 暂停中又断库：放行的行写「等库连接」，其余照旧「暂停中」', rows.map(line).join(' | '),
+    `1 8001 等库连接 等库连接恢复（自 ${downAt}） | — 7333 暂停中 | — 8000 暂停中 | — 7998 挂起 等系统库 7333`);
+  eq('增量任务 暂停中又断库：放行的行照旧高亮', rows[0].tone, 'release');
+  const settling = { reason: 'settling', since: '2026-11-19T15:47:05+08:00', until: '2026-11-19T15:50:05+08:00' };
+  eq('增量任务 库连接的几种等法', [qx.qLinkWait(settling), qx.qLinkWait({ reason: 'unknown' }), qx.qLinkWait({ reason: 'down' }), qx.qLinkWait(null)].join(' | '),
+    `库连接刚恢复，${qx.fmtClock(Date.parse(settling.until))} 落定后开工 | 等库连接（还没探到） | 等库连接恢复 | `);
   eq('增量任务 队列表的行把字转义', qx.qRowHtml(qx.qTableRows({ rows: [{ dbnum: 1, state: 'queued', intent: '<b>', source: 'x&y' }] }, now)[0]).includes('&lt;b&gt;</span>') , true);
   eq('增量任务 没有队列数据：空表', qx.qTableRows(null, now).length, 0);
 

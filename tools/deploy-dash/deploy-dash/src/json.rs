@@ -453,10 +453,10 @@ pub fn intent_label(intent: &str) -> String {
     }
 }
 
-/// `/api/v1/queue` 一行里 Spec 041 加的格子与任务号 → 面板模型。节点带出的库的系统库进度在顶层
+/// `/api/v1/queue` 一行里 Spec 041 / 043 加的格子与任务号 → 面板模型。节点带出的库的系统库进度在顶层
 /// `node_generate_ingest.active[]`，按任务号（行上没有就按库号）对上。老后端没有这些格子，读出来全是空的。
 pub fn queue_row_extra(r: &Json, active: &[Json]) -> crate::model::QueueRowExtra {
-    use crate::model::{PrereqProgress, QueueRowExtra, RowProgress};
+    use crate::model::{LinkWaitRow, PrereqProgress, QueueRowExtra, RowProgress};
     let task_id = r.get("task_id").text();
     let dbnum = r.get("dbnum").u64();
     let sesno = |key: &str| r.get(key).f64().map(|v| v as i64);
@@ -482,6 +482,12 @@ pub fn queue_row_extra(r: &Json, active: &[Json]) -> crate::model::QueueRowExtra
         units_total: opt_u64(r.get("total_units")),
         units_failed: opt_u64(r.get("units_failed")),
     };
+    let link = r.get("waiting_on_link");
+    let waiting_on_link = (!link.is_null()).then(|| LinkWaitRow {
+        reason: link.get("reason").text(),
+        since: link.get("since").str().map(str::to_owned),
+        until: link.get("until").str().map(str::to_owned),
+    });
     QueueRowExtra {
         task_id,
         db_type: r.get("db_type").text(),
@@ -494,6 +500,7 @@ pub fn queue_row_extra(r: &Json, active: &[Json]) -> crate::model::QueueRowExtra
         pause_release: r.get("pause_release").text(),
         prerequisites,
         progress: (progress != RowProgress::default()).then_some(progress),
+        waiting_on_link,
     }
 }
 
@@ -1020,6 +1027,30 @@ mod tests {
         let p = held.progress.unwrap();
         assert_eq!((p.data_done, p.data_total, p.units_total), (Some(12), None, None), "总数还没出来：只有已完成的数");
         assert_eq!(queue_row_extra(&rows[2], active), crate::model::QueueRowExtra::default(), "老后端的行：新格子全空");
+    }
+
+    /// Spec 043 的队列行：派发门关着时排着的行带 `waiting_on_link`，三种原因原样读进来；没有这格的行是 `None`。
+    #[test]
+    fn queue_rows_read_the_spec_043_link_wait() {
+        let q = Json::parse(
+            r#"{"rows": [
+                {"task_id":"db-3","dbnum":7997,"state":"queued","waiting_on_link":{"reason":"down","since":"2026-11-20T10:02:13+08:00"}},
+                {"task_id":"db-4","dbnum":7998,"state":"queued",
+                 "waiting_on_link":{"reason":"settling","since":"2026-11-20T10:02:13+08:00","until":"2026-11-20T10:05:13+08:00"}},
+                {"task_id":"db-5","dbnum":7999,"state":"queued","waiting_on_link":{"reason":"unknown"}},
+                {"task_id":"db-6","dbnum":8000,"state":"queued"}
+            ]}"#,
+        )
+        .unwrap();
+        let rows = q.get("rows").arr();
+        let wait = |i: usize| queue_row_extra(&rows[i], &[]).waiting_on_link;
+        let row = |reason: &str, since: Option<&str>, until: Option<&str>| {
+            Some(crate::model::LinkWaitRow { reason: reason.into(), since: since.map(str::to_owned), until: until.map(str::to_owned) })
+        };
+        assert_eq!(wait(0), row("down", Some("2026-11-20T10:02:13+08:00"), None));
+        assert_eq!(wait(1), row("settling", Some("2026-11-20T10:02:13+08:00"), Some("2026-11-20T10:05:13+08:00")));
+        assert_eq!(wait(2), row("unknown", None, None));
+        assert_eq!(wait(3), None, "门开着或老后端：没有这格");
     }
 
     /// 任务列表 → 最近完成：只算 24 小时内做完的，失败的写原因，`yielded` 与还在跑的不算，新的在前。

@@ -1,5 +1,7 @@
 use std::sync::Arc;
+use std::time::Duration;
 
+use aios_database::data_interface::batch_scheduler::BatchScheduler;
 use aios_database::data_interface::batch_worker::drain_queue_until_empty;
 use aios_database::data_interface::task_registry::TaskRegistry;
 use aios_database::data_interface::tidb_manager::AiosDBManager;
@@ -32,6 +34,13 @@ async fn main() -> anyhow::Result<()> {
         .await;
     println!("ENQUEUE-RECEIPT-JSON|{}", serde_json::to_string(&receipt)?);
 
+    // 派发门（Spec 043）：库连接不是「连着并已落定」一条不出，进程刚起时探活还没回过。
+    if let Some(wait) = BatchScheduler::global()
+        .wait_for_link(Duration::from_secs(30))
+        .await
+    {
+        println!("LINK-GATE-CLOSED|{wait}");
+    }
     let ran = drain_queue_until_empty(&manager).await;
     println!("RAN-BATCHES|{ran}");
 

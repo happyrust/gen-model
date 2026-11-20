@@ -639,7 +639,8 @@ pub(crate) fn link_lost_at_failure(
 
 /// 库连接断了的失败出口：不清库，error 日志一行，返回的错误链里带着那次断开
 /// （上游用 [`crate::sul_db_link::is_link_lost`] 认；停在哪一笔、哪条 lane 在它的文字里）。
-/// 写入标记仍是 writing：库回来以后下一次开工整库重来（ADR-072 D1）。
+/// 写入标记仍是 writing：库回来以后下一次开工整库重来（ADR-072 D1）。数据批次失败一次就停自动重跑，
+/// 所以文字里写明怎么解除：人工执行这个库，或重启后端。
 pub(crate) fn stop_without_wipe(
     what: &str,
     file_name: &str,
@@ -652,7 +653,8 @@ pub(crate) fn stop_without_wipe(
     );
     println!("{file_name}: {what}停下，库连接断了，没清库（dbnum={dbnum}）: {summary}");
     anyhow::Error::new(lost).context(format!(
-        "dbnum={dbnum} {what}失败：库连接断了，没清库，写入标记仍是 writing，库恢复后整库重来；{summary}"
+        "dbnum={dbnum} {what}失败：库连接断了，没清库，写入标记仍是 writing；\
+         库恢复后人工执行这个库或重启后端，整库重来；{summary}"
     ))
 }
 
@@ -1068,6 +1070,7 @@ mod tests {
             "dbnum=7999 基线摄入失败",
             "没清库",
             "写入标记仍是 writing",
+            "库恢复后人工执行这个库或重启后端，整库重来",
             "baseline SurrealDB write failed 1 time(s)",
             "element batch #2 没写完",
         ] {

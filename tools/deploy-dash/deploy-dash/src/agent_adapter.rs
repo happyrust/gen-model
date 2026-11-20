@@ -383,6 +383,7 @@ fn row_extra(x: model::QueueRowExtra) -> proto::QueueRowExtra {
             units_total: p.units_total,
             units_failed: p.units_failed,
         }),
+        waiting_on_link: x.waiting_on_link.map(|w| proto::LinkWaitRow { reason: w.reason, since: w.since, until: w.until }),
     }
 }
 

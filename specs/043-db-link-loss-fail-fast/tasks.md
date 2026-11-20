@@ -1,7 +1,8 @@
 # 043 库连接断了、入库任务两分钟内失败：任务
 
 **Spec**: `spec.md`（Approved） · **Plan**: `plan.md`（Approved） · **Status**: P0 完成、G0 已定（2026-11-20；T004 与 A6 小实验留到 G1 之前），P1 已提交（f0116d08c；T103、T105、T106 等 `handlers.rs` 协调），P2 已提交（5f5ab7b78；T301、T306 随 P2 提前做了；
-落盘形态下探活从此真的会起来，发布前先做 T004），P3 先做了不用协调的 T303（T302、T304 等协调）  
+落盘形态下探活从此真的会起来，发布前先做 T004），P3 不用协调的 T303 已提交（9d9d91487；T302、T304 等协调），P4 做了不用协调的部分
+（补丁 p4；`manual_update.rs` 的回执那句与 `python/src/exec_api.rs` 的排空等协调）  
 `[P]` = 可与同阶段其它 `[P]` 并行。每个阶段的提交都先问用户。
 
 ## 实现时必须守住的现有约定（不改）
@@ -88,6 +89,9 @@
       `ingest_file` 同样处理，两处共用这两个函数。清库途中才断开的这里接不住，靠 T302 的外壳。
 - [ ] T304 `src/data_interface/batch_worker.rs`：失败回执与失败账 `reason` 带上那句「库连接已断」（多半已是原样透传，T002 确认后只补缺的）；
       批次失败后的收尾若读写库，一并包上。
+      2026-11-20 走查：任务行与失败落盘已有「库连接已断」；`/health` 失败账的原因取告警最后一条、没告警是「数据批次未完整收口」。
+      最小改法是初始化因断库失败时把同一句也推进告警，改在 `manual_update.rs`（`batch_worker.rs` 不用动），随 T302 协调。
+      用户定（11-20）：这**不算**规格里要先问的「动失败账口径」——停跑规则、计数、解除办法都不变，只是这一种失败把原因说对。
 - [ ] T305 [P] 测试：失败出口在 `LinkLost` 时不调清库、直接 `Err`（`dbnum_initialize.rs`）；源码钉：`initialize_dbnum_baseline_in`
       外壳的函数体是 `on_link(`。
       2026-11-20：失败出口这一半做了：`dbnum_initialize` 里 mem 库实测一个（断开时一行不清、错误认得出断库；连着时照旧清），
@@ -101,12 +105,30 @@
 
 ## P4：派发门（US2）
 
-- [ ] T401 派发处（`src/data_interface/batch_scheduler.rs` `BatchScheduler::freeze_next`，由 `batch_worker.rs` `drain_queue_until_empty` 调；证据 §1.2）：先判暂停，再判库连接；不是「连着并已落定」不取下一行；等 `until_settled` 或原有唤醒源。
+- [x] T401 派发处（`src/data_interface/batch_scheduler.rs` `BatchScheduler::freeze_next`，由 `batch_worker.rs` `drain_queue_until_empty` 调；证据 §1.2）：先判暂停，再判库连接；不是「连着并已落定」不取下一行；等 `until_settled` 或原有唤醒源。
+      2026-11-20：门落在 `next_dispatch`（取行之前，`freeze_next*` 只在它里面被调）：先读暂停，再 `dispatch_gate(暂停, 有放行的行, 库连接在等什么)`。
+      暂停且没有放行的行照旧按暂停走；否则库连接不是「连着并已落定」就回 `Idle`，行留在队里、不进失败账；门关上、打开各记一行日志。
+      叫醒：`wait_for_work` 在库连接没落定时同时等 `until_settled`，落定当刻叫醒 worker（不加常驻任务，`batch_worker.rs` 不动）。
+      一次性排空（命令行探针、`python/src/exec_api.rs`）在进程刚起时会碰上「没探到」，排空前先 `wait_for_link`：探针已改（等 30 秒），
+      `exec_api.rs` 记进协调单第四节。
 - [ ] T402 队列快照行加 `waiting_on_link`（构造处按 T006）；入队回执在库不是 `up` 时加一句（`src/data_interface/manual_update.rs` 执行入口、
       `src/data_interface/node_generate_ingest.rs`）。
-- [ ] T403 面板「增量任务」页显示「等库连接恢复（自 HH:MM:SS）」（`tools/deploy-dash/deploy-dash/src/` 对应文件，按 T006）。
-- [ ] T404 [P] 测试：门的判定纯函数（暂停 / 放行 / 断开 / 未落定 / 落定）；源码钉：派发处先判暂停、再判库连接。
-- [ ] T405 部署面板的测试与检查（按 041 P5 的做法）；补丁 p4；问用户后提交。
+      2026-11-20：队列行 `waiting_on_link`（`{ reason: unknown / down / settling, since?, until? }`；在跑、挂起、被暂停挡着的行不写）
+      与节点确认回执那句（「库连接已断（自 HH:MM:SS），恢复后开工」等，文字出自 `LinkWait`）做了；`manual_update.rs` 执行入口那句等协调。
+- [x] T403 面板「增量任务」页显示「等库连接恢复（自 HH:MM:SS）」（`tools/deploy-dash/deploy-dash/src/` 对应文件，按 T006）。
+      2026-11-20：协议 `QueueRowExtra.waiting_on_link`（`LinkWaitRow`）；桌面版解析、代理与远程两处映射，任务行写「等库连接恢复（自 HH:MM:SS）」/
+      「库连接刚恢复，HH:MM:SS 落定后开工」/「等库连接（还没探到）」；网页队列表状态写「等库连接」加同一句，排队卡片底下也是这句；
+      被暂停挡着的行照旧「暂停中」。`PROTOCOL.md`、`DASHBOARD-DESIGN.md` 各补一句；共用样例 `jobs-summary-progress.json` 没动。
+- [x] T404 [P] 测试：门的判定纯函数（暂停 / 放行 / 断开 / 未落定 / 落定）；源码钉：派发处先判暂停、再判库连接。
+      2026-11-20：`batch_scheduler` 5 个——门的判定（暂停 / 放行 / 没探到 / 断开 / 未落定 / 落定）、源码钉（`next_dispatch` 先读暂停、再过门、再取行，
+      门函数里先判暂停）、没探到到落定全程不出队且不进失败、暂停中放行的行照样等库连接、落定当刻叫醒等活的 worker；
+      `sul_db_link` 3 个；节点确认回执 1 个。相关五个模块 105 个过（`.agent-tmp/spec043-p4/test-green.log`）；门不看库连接、
+      回执不加那句时跑一次，正好这 3 个红（`test-red.log`，56 过 / 3 红）。
+- [x] T405 部署面板的测试与检查（按 041 P5 的做法）；补丁 p4；问用户后提交。
+      2026-11-20：网页单测 939 条全过（新加 5 条，`.agent-tmp/spec043-p4/web-unit.log`），`build.js --check` 一致；
+      面板三个包 `test` 714 过 / 0 败 / 3 忽略（`dash-test.log`）；`check -p deploy-dash --features gui` 过，只有原有的
+      `LOCAL_EXCLUDED` 未使用告警（`gui-check.log`）；后端 `cargo check --lib --bin manual_exec_probe` 过、没有新告警
+      （`check.log`）；补丁 `output/spec043/patches/p4.patch`，用户回「按推荐的做」后提交。
 
 ## P5：进度（US4）
 

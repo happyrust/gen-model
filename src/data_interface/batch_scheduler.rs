@@ -2,8 +2,8 @@
 //!
 //! 合并 / 冻结 / FIFO 的**判定**只有一份，在 [`batch_queue`]；本模块负责把那份
 //! 纯逻辑接到进程状态上：队列行与 [`TaskRegistry`] 任务行一一对应、入队唤醒
-//! 消费者、暂停只挡出队。手动触发与 `async_watch` 自动发现两条路径都只调
-//! [`BatchScheduler::enqueue`]，除此再无第二个入口。
+//! 消费者、暂停只挡出队、库连接没落定时一条不出（派发门，Spec 043）。手动触发与
+//! `async_watch` 自动发现两条路径都只调 [`BatchScheduler::enqueue`]，除此再无第二个入口。
 //!
 //! 队列不持久（ADR-011 §4）：durable 语义在水位与 `model_update_pending` 表上，
 //! 重启后由 `init_watcher` 重扫水位把队列重建出来。
@@ -20,6 +20,7 @@ use tokio::sync::Notify;
 use crate::data_interface::batch_queue::{self, BatchIntent, BatchState, DataBatch, Enqueued};
 use crate::data_interface::initialization_phase::{DataPhase, InitializationCoordinator};
 use crate::data_interface::task_registry::{TaskRegistry, TaskState};
+use crate::sul_db_link::{LinkHandle, LinkWait};
 
 /// Serializes queue claiming with manifest/epoch activation. Lock order is
 /// activation gate -> scheduler queue -> initialization coordinator.
@@ -207,6 +208,29 @@ impl PauseExemptions {
             || self
                 .latest_tagged_phase
                 .is_some_and(|phase| batch.phase < phase)
+    }
+}
+
+/// 派发门的裁定（Spec 043 FR-020，ADR-104）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DispatchGate {
+    /// 照常派发；暂停中只派放行的行（规则在 [`batch_queue`]）。
+    Open,
+    /// 暂停着，没有放行的行：照旧不出队，用不着看库连接。
+    Paused,
+    /// 库连接不是「连着并已落定」：一条不出，行留在队里、不进失败账。041 放行的节点批次一样挡。
+    Link(LinkWait),
+}
+
+/// 派发门：先判暂停，再判库连接。`released` 是暂停中有没有行照样放行（[`PauseExemptions`]），
+/// `link` 是库连接在等什么（[`LinkHandle::wait_reason`]，连着并已落定是 `None`）。
+fn dispatch_gate(paused: bool, released: bool, link: Option<LinkWait>) -> DispatchGate {
+    if paused && !released {
+        return DispatchGate::Paused;
+    }
+    match link {
+        Some(wait) => DispatchGate::Link(wait),
+        None => DispatchGate::Open,
     }
 }
 
@@ -444,6 +468,10 @@ pub struct BatchScheduler {
     auto_work_armed: AtomicBool,
     /// 入队 / 恢复时唤醒 worker。
     notify: Notify,
+    /// 库连接状态（Spec 043）：派发门只在「连着并已落定」时开。生产是进程那一份，取的那一刻起探活。
+    link: LinkHandle,
+    /// 派发门此刻是不是因库连接关着，只为关上、打开各写一行日志。
+    link_gate_closed: AtomicBool,
 }
 
 #[derive(Default)]
@@ -502,6 +530,8 @@ impl BatchScheduler {
                 crate::data_interface::watch_scope::active(),
             )),
             notify: Notify::new(),
+            link: LinkHandle::process(),
+            link_gate_closed: AtomicBool::new(false),
         })
     }
 
@@ -831,6 +861,7 @@ impl BatchScheduler {
     /// 规则在 [`batch_queue::freeze_next_concurrent`]：同 dbnum 恒串行、独占批次
     /// 保住 FIFO 位置。`is_exclusive` 由调用方（batch_worker）按 db_type / 基线 /
     /// 应急直写判定，队列层不掺业务口径。暂停时只放 [`PauseExemptions`] 认的行。
+    /// 暂停之后再过派发门（[`dispatch_gate`]，Spec 043）：库连接不是「连着并已落定」就一条不出。
     pub fn next_dispatch(
         &self,
         registry: &TaskRegistry,
@@ -845,6 +876,15 @@ impl BatchScheduler {
         } else {
             PauseExemptions::default()
         };
+        // 门关着时行留在队里、不进失败账；worker 在 `wait_for_work` 里等库连接落定。
+        match dispatch_gate(paused, !exemptions.tagged.is_empty(), self.link.wait_reason()) {
+            DispatchGate::Link(wait) => {
+                self.note_link_gate(Some(wait), &state.queue);
+                return DispatchOutcome::Idle;
+            }
+            DispatchGate::Open => self.note_link_gate(None, &state.queue),
+            DispatchGate::Paused => {}
+        }
         let index = match batch_queue::freeze_next_with_pause_exemptions(
             &mut state.queue,
             paused,
@@ -1260,8 +1300,53 @@ impl BatchScheduler {
     }
 
     /// 等新工作（入队 / 恢复）或超时。超时兜底轮询：唤醒丢失也只是晚一拍。
+    ///
+    /// 库连接没落定时派发门关着（Spec 043 FR-020），这里同时等它落定：一落定就醒，不等兜底那一拍。
     pub async fn wait_for_work(&self, timeout: Duration) {
-        let _ = tokio::time::timeout(timeout, self.notify.notified()).await;
+        let _ = tokio::time::timeout(timeout, async {
+            if self.link.is_settled() {
+                self.notify.notified().await;
+            } else {
+                tokio::select! {
+                    () = self.notify.notified() => {}
+                    () = self.link.until_settled() => {}
+                }
+            }
+        })
+        .await;
+    }
+
+    /// 派发门此刻因库连接在等什么；连着并已落定是 `None`。入队回执据它补一句（Spec 043 FR-022）。
+    pub fn link_wait(&self) -> Option<LinkWait> {
+        self.link.wait_reason()
+    }
+
+    /// 一次性排空的调用方（命令行探针、Python 绑定）排空之前先等派发门：进程刚起时探活还没回过，
+    /// 不等就一条不出。落定了返回 `None`；等满 `limit` 还没落定，返回在等什么。
+    pub async fn wait_for_link(&self, limit: Duration) -> Option<LinkWait> {
+        let _ = tokio::time::timeout(limit, self.link.until_settled()).await;
+        self.link.wait_reason()
+    }
+
+    /// 派发门因库连接关上、打开各写一行日志，只在变化时写。有行排着才算关上：空队列关不关没人在等。
+    fn note_link_gate(&self, wait: Option<LinkWait>, queue: &[DataBatch]) {
+        let Some(wait) = wait else {
+            if self.link_gate_closed.swap(false, Ordering::SeqCst) {
+                let message = "派发门打开：库连接已落定，排着的行照常出队";
+                log::info!("{message}");
+                println!("{message}");
+            }
+            return;
+        };
+        let waiting = queue
+            .iter()
+            .filter(|b| b.state == BatchState::Queued && !b.held)
+            .count();
+        if waiting > 0 && !self.link_gate_closed.swap(true, Ordering::SeqCst) {
+            let message = format!("派发门关着：{wait}；排着的 {waiting} 条留在队里，不记失败");
+            log::warn!("{message}");
+            println!("{message}");
+        }
     }
 
     /// 队列快照（含运行中行），按队列序。
@@ -1330,6 +1415,7 @@ impl BatchScheduler {
 
     fn row_notes(&self) -> BTreeMap<String, RowNotes> {
         let paused = self.is_paused();
+        let link = self.link.wait_reason();
         let state = self.queue();
         let exemptions = paused.then(|| PauseExemptions::of(&state));
         let coordinator = InitializationCoordinator::global();
@@ -1358,6 +1444,14 @@ impl BatchScheduler {
                         "prerequisite"
                     }
                 });
+            let waiting_on_link = if running || b.held {
+                None
+            } else {
+                match dispatch_gate(paused, pause_release.is_some(), link) {
+                    DispatchGate::Link(wait) => Some(wait),
+                    DispatchGate::Open | DispatchGate::Paused => None,
+                }
+            };
             notes.insert(
                 meta.task_id.clone(),
                 RowNotes {
@@ -1365,6 +1459,7 @@ impl BatchScheduler {
                     origin_refno: meta.node_origin.as_ref().map(|origin| origin.refno.clone()),
                     pause_release,
                     waiting_on,
+                    waiting_on_link,
                 },
             );
         }
@@ -1384,6 +1479,8 @@ struct RowNotes {
     pause_release: Option<&'static str>,
     /// 被阶段闸挡着时在等的库号（[`waiting_on`]）；没被挡是空。
     waiting_on: Vec<u32>,
+    /// 派发门因库连接关着时这一排队行在等什么（Spec 043 FR-021）。在跑的、挂起的、暂停挡着的都没有。
+    waiting_on_link: Option<LinkWait>,
 }
 
 /// 这一行是怎么来的。节点带出优先（带出到重建行上也写节点），其次是重建行的「谁排的」，再是重扫发现、
@@ -1456,6 +1553,9 @@ fn panel_row(
         }
         if !notes.waiting_on.is_empty() {
             value["waiting_on"] = serde_json::json!(notes.waiting_on);
+        }
+        if let Some(wait) = &notes.waiting_on_link {
+            value["waiting_on_link"] = wait.view();
         }
     }
     value
@@ -1743,9 +1843,18 @@ mod tests {
                 // `batch_queue` 的纯规则测试与本模块末尾几条单独覆盖。
                 auto_work_armed: AtomicBool::new(true),
                 notify: Notify::new(),
+                link: LinkHandle::steady(),
+                link_gate_closed: AtomicBool::new(false),
             },
             TaskRegistry::default(),
         )
+    }
+
+    /// 库连接由测试手动翻（Spec 043 派发门）。
+    fn fresh_on(link: LinkHandle) -> (BatchScheduler, TaskRegistry) {
+        let (mut scheduler, registry) = fresh();
+        scheduler.link = link;
+        (scheduler, registry)
     }
 
     #[test]
@@ -2078,6 +2187,160 @@ mod tests {
         assert_eq!(outcome.outcome, Enqueued::Merged, "暂停挡的是出队不是入队");
         scheduler.resume();
         assert!(scheduler.freeze_next(&registry).is_some());
+    }
+
+    /// Spec 043 T404：派发门先判暂停，再判库连接；暂停中放行的行（041）一样等库连接。
+    #[test]
+    fn the_dispatch_gate_checks_pause_before_the_link() {
+        let now = chrono::Local::now();
+        let waits = [
+            LinkWait::Unknown,
+            LinkWait::Down { since: Some(now) },
+            LinkWait::Settling {
+                since: now,
+                until: now,
+            },
+        ];
+        for wait in waits {
+            assert_eq!(
+                dispatch_gate(true, false, Some(wait)),
+                DispatchGate::Paused,
+                "暂停先判"
+            );
+            assert_eq!(
+                dispatch_gate(true, true, Some(wait)),
+                DispatchGate::Link(wait),
+                "暂停中放行的行一样等库连接"
+            );
+            assert_eq!(dispatch_gate(false, false, Some(wait)), DispatchGate::Link(wait));
+        }
+        assert_eq!(dispatch_gate(true, false, None), DispatchGate::Paused);
+        assert_eq!(dispatch_gate(true, true, None), DispatchGate::Open);
+        assert_eq!(dispatch_gate(false, false, None), DispatchGate::Open);
+    }
+
+    /// Spec 043 T404：派发处先读暂停，再过派发门，最后才交给 `batch_queue` 挑行；门里也是先暂停后库连接。
+    #[test]
+    fn next_dispatch_reads_pause_then_the_gate_then_picks() {
+        let source = include_str!("batch_scheduler.rs");
+        let body = source
+            .split_once("    pub fn next_dispatch(")
+            .expect("next_dispatch 必须存在")
+            .1
+            .split_once("\n    }\n")
+            .expect("next_dispatch 的结尾")
+            .0;
+        let pause = body.find("self.paused.load(").expect("读暂停");
+        let gate = body.find("dispatch_gate(paused,").expect("派发门");
+        let pick = body
+            .find("batch_queue::freeze_next_with_pause_exemptions(")
+            .expect("挑行");
+        assert!(pause < gate && gate < pick, "{body}");
+        let gate_fn = source
+            .split_once("fn dispatch_gate(")
+            .expect("派发门判定")
+            .1
+            .split_once("\n}\n")
+            .expect("判定的结尾")
+            .0;
+        let paused_first = gate_fn.find("if paused").expect("先判暂停");
+        let link_next = gate_fn.find("match link").expect("再判库连接");
+        assert!(paused_first < link_next, "{gate_fn}");
+    }
+
+    /// Spec 043 US2：库连接没落定时排着的行不出队、留在队里、不进失败，快照写明在等什么；落定了照常出队。
+    #[tokio::test(start_paused = true)]
+    async fn queued_rows_wait_for_the_link_to_settle() {
+        let settle = crate::sul_db_link::SETTLE;
+        let (link, manual) = LinkHandle::manual(settle);
+        let (scheduler, registry) = fresh_on(link);
+        let queued = scheduler.enqueue_live(&registry, &found(7997, 0, 92));
+        let waiting = |scheduler: &BatchScheduler| {
+            panel_row_of(&scheduler.panel_rows(&registry), 7997)["waiting_on_link"].clone()
+        };
+
+        assert!(scheduler.freeze_next(&registry).is_none(), "还没探到：不出队");
+        assert_eq!(waiting(&scheduler), serde_json::json!({ "reason": "unknown" }));
+
+        manual.down();
+        assert!(scheduler.freeze_next(&registry).is_none(), "断着：不出队");
+        assert_eq!(waiting(&scheduler)["reason"], "down");
+        assert!(waiting(&scheduler)["since"].is_string());
+        assert_eq!(scheduler.snapshot()[0].state, "queued", "行留在队里");
+        assert_eq!(
+            registry.get(&queued.info.task_id).unwrap().state,
+            TaskState::Queued,
+            "不进失败"
+        );
+
+        manual.recovered();
+        assert!(
+            scheduler.freeze_next(&registry).is_none(),
+            "刚恢复、没落定：不出队"
+        );
+        assert_eq!(waiting(&scheduler)["reason"], "settling");
+        assert!(waiting(&scheduler)["until"].is_string());
+
+        tokio::time::advance(settle).await;
+        assert!(waiting(&scheduler).is_null(), "落定了就不写");
+        let job = scheduler.freeze_next(&registry).expect("落定后照常出队");
+        assert_eq!(job.task_id, queued.info.task_id);
+    }
+
+    /// Spec 043 US2 场景 4：暂停照旧优先——暂停挡着的行只算暂停、不写等库连接；041 放行的节点批次一样等库连接。
+    #[test]
+    fn under_pause_released_rows_still_wait_for_the_link() {
+        let (link, manual) = LinkHandle::manual(crate::sul_db_link::SETTLE);
+        let (scheduler, registry) = fresh_on(link);
+        scheduler.enqueue_live(&registry, &found(8000, 0, 40));
+        scheduler.enqueue_live(&registry, &found(7997, 0, 92));
+        scheduler.tag_node_origin(&registry, 7997, node_origin("24381/535"));
+        scheduler.pause();
+        manual.down();
+
+        assert!(scheduler.freeze_next(&registry).is_none(), "放行的行也等库连接");
+        let rows = scheduler.panel_rows(&registry);
+        assert_eq!(panel_row_of(&rows, 7997)["pause_release"], "node_generate");
+        assert_eq!(panel_row_of(&rows, 7997)["waiting_on_link"]["reason"], "down");
+        assert!(
+            panel_row_of(&rows, 8000).get("waiting_on_link").is_none(),
+            "暂停挡着的行只算暂停"
+        );
+
+        manual.up();
+        assert_eq!(scheduler.freeze_next(&registry).map(|job| job.dbnum), Some(7997));
+        assert!(scheduler.freeze_next(&registry).is_none(), "8000 等恢复");
+    }
+
+    async fn let_tasks_run() {
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Spec 043 FR-020：库连接没落定时 worker 等活也等它落定，一落定就醒，不等兜底超时。
+    #[tokio::test(start_paused = true)]
+    async fn the_worker_wakes_when_the_link_settles() {
+        let settle = crate::sul_db_link::SETTLE;
+        let (link, manual) = LinkHandle::manual(settle);
+        let (scheduler, _registry) = fresh_on(link);
+        let scheduler = std::sync::Arc::new(scheduler);
+        manual.down();
+        let waiter = tokio::spawn({
+            let scheduler = scheduler.clone();
+            async move { scheduler.wait_for_work(Duration::from_secs(3600)).await }
+        });
+        let_tasks_run().await;
+        assert!(!waiter.is_finished(), "断着：等");
+
+        manual.recovered();
+        tokio::time::advance(settle - Duration::from_secs(1)).await;
+        let_tasks_run().await;
+        assert!(!waiter.is_finished(), "落定之前不醒");
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let_tasks_run().await;
+        assert!(waiter.is_finished(), "一落定就醒");
     }
 
     #[test]
@@ -2436,6 +2699,7 @@ mod tests {
             "origin",
             "pause_release",
             "waiting_on",
+            "waiting_on_link",
         ] {
             assert!(queued.get(absent).is_none(), "{absent}: {queued}");
         }

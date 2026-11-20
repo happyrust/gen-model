@@ -25,6 +25,7 @@ use crate::data_interface::batch_queue::BatchIntent;
 use crate::data_interface::batch_scheduler::{EnqueuedBatchInfo, ManualEnqueueReceipt, NodeOrigin};
 use crate::data_interface::batch_worker::BatchFailurePeek;
 use crate::data_interface::dbnum_state::DbnumState;
+use crate::sul_db_link::LinkWait;
 
 /// 一次点查最多带几个记录号（选中节点 + 生成根，去重后）；超出的不查，回执标「已截断」。
 pub const MAX_CHECKED: usize = 2000;
@@ -467,6 +468,12 @@ impl LibraryReceipt {
                 "；已排队，队列暂停中"
             });
         }
+        if let Some(wait) = queue
+            .link_wait
+            .filter(|_| settled.action != Action::AlreadyRunning)
+        {
+            settled.message.push_str(&format!("；{wait}"));
+        }
         settled
     }
 }
@@ -480,6 +487,8 @@ pub struct QueueFact {
     pub running_rebuild: bool,
     pub queued: Option<QueuedRow>,
     pub paused: bool,
+    /// 派发门因库连接关着时在等什么（Spec 043 FR-022）；连着并已落定是 `None`。
+    pub link_wait: Option<LinkWait>,
 }
 
 impl QueueFact {
@@ -556,11 +565,12 @@ pub trait Probes {
     fn data_incremental(&self) -> bool;
 }
 
-/// 队列快照里这个库的行与暂停姿态。
+/// 队列快照里这个库的行、暂停姿态与派发门在等的库连接。
 pub(crate) fn live_queue_fact(dbnum: u32) -> QueueFact {
     let scheduler = crate::data_interface::batch_scheduler::BatchScheduler::global();
     let mut fact = QueueFact {
         paused: scheduler.is_paused(),
+        link_wait: scheduler.link_wait(),
         ..QueueFact::default()
     };
     for row in scheduler.snapshot() {
@@ -1487,6 +1497,7 @@ mod tests {
                     rebuild: false,
                 }),
                 paused: false,
+                link_wait: None,
             },
             ..FakeProbes::default()
         };
@@ -1525,6 +1536,7 @@ mod tests {
                         rebuild: false,
                     }),
                     paused,
+                    link_wait: None,
                 },
                 ..FakeProbes::default()
             };
@@ -1941,6 +1953,38 @@ mod tests {
         }
     }
 
+    /// Spec 043 FR-022：库断着时节点确认照常排进队列，回执说明恢复后开工。
+    #[tokio::test]
+    async fn the_receipt_says_the_link_holds_the_row() {
+        let calls = AtomicUsize::new(0);
+        let since = chrono::Local::now();
+        let down = FakeProbes {
+            queue: QueueFact {
+                link_wait: Some(LinkWait::Down { since: Some(since) }),
+                ..QueueFact::default()
+            },
+            ..FakeProbes::default()
+        };
+        let library = preflight(&target(95), evaluation(rows_missing(3, 1), 92), &down).await;
+        assert_eq!(library.action, Action::WouldEnqueue, "库断着照样可以排");
+        let enqueued = place(
+            &target(95),
+            library,
+            &down,
+            fake_enqueue(&calls, placed(Placement::New, "db-new", &[])),
+        )
+        .await;
+        assert_eq!(enqueued.action, Action::Enqueued);
+        assert_eq!(
+            enqueued.message,
+            format!(
+                "库里缺这个节点的数据，已排入库（增量到文件最新版本 95，任务 db-new）；\
+                 库连接已断（自 {}），恢复后开工",
+                since.format("%H:%M:%S")
+            )
+        );
+    }
+
     #[tokio::test]
     async fn a_refused_enqueue_names_the_library_that_blocked_it() {
         let calls = AtomicUsize::new(0);
@@ -2174,6 +2218,7 @@ mod tests {
                 queued,
                 running: running.map(str::to_owned),
                 running_rebuild: false,
+                link_wait: None,
             },
             ..FakeProbes::default()
         };
