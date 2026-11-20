@@ -1070,12 +1070,17 @@ impl TaskRegistry {
         }
     }
 
-    /// 本批次的交付单元总数（阶段二进度分母）。不低于已完成数：初始化的模型半边已经把总数与完成数抄进来
-    /// （`ingest_progress`）之后，收尾段那句「本窗工作单 0 根」不能把分母打回 0（总数出现后不变，FR-062）。
+    /// 本批次的交付单元总数（阶段二进度分母），不低于已完成数。传 0（本窗工作单 0 根）时已有的分母不动：
+    /// 初始化的模型半边已经把总数与完成数抄进来（`ingest_progress`）之后，收尾段那句不能改写分母（总数出现后不变，
+    /// FR-062）——模型半边半路停下（库连接断了）时完成数比总数少，按完成数改写就成了满格。
     pub fn set_unit_totals(&self, task_id: &str, total: u32) {
         let mut inner = self.entries();
         if let Some(entry) = inner.get_mut(task_id) {
             let done = entry.units_done.unwrap_or(0);
+            let total = match entry.total_units {
+                Some(kept) if total == 0 => kept,
+                _ => total,
+            };
             entry.total_units = Some(total.max(done));
             entry.units_done = Some(done);
         }
@@ -1673,6 +1678,28 @@ mod tests {
             entry.stage_started_at.is_some(),
             "阶段起点要一起留下：它决定这一步走了多久"
         );
+    }
+
+    /// 043e：初始化的模型半边在 2,112 / 6,772 时断库停下，收尾段「本窗工作单 0 根」把分母改成了 2,112，
+    /// 面板显示模型 100%。
+    #[test]
+    fn an_empty_worklist_keeps_the_denominator_of_a_half_done_model_half() {
+        let registry = TaskRegistry::default();
+        queue_row(&registry, "batch", 7997, 1, 2);
+        registry.set_unit_totals("batch", 6_772);
+        registry.set_units_done("batch", 2_112);
+        registry.set_unit_totals("batch", 0);
+        let entry = registry.get("batch").expect("task row");
+        assert_eq!(
+            (entry.total_units, entry.units_done),
+            (Some(6_772), Some(2_112))
+        );
+
+        let fresh = TaskRegistry::default();
+        queue_row(&fresh, "quiet", 7997, 1, 2);
+        fresh.set_unit_totals("quiet", 0);
+        let entry = fresh.get("quiet").expect("task row");
+        assert_eq!((entry.total_units, entry.units_done), (Some(0), Some(0)));
     }
 
     /// 分步账（ISSUE-025 §一）：换阶段结算上一步，`finish` 按终态结算最后一步。
