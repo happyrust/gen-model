@@ -1,6 +1,6 @@
 # 043 库连接断了、入库任务两分钟内失败：任务
 
-**Spec**: `spec.md`（Approved） · **Plan**: `plan.md`（Approved） · **Status**: P0 完成、G0 已定（2026-11-20；T004 与 A6 小实验留到 G1 之前），P1 待开工  
+**Spec**: `spec.md`（Approved） · **Plan**: `plan.md`（Approved） · **Status**: P0 完成、G0 已定（2026-11-20；T004 与 A6 小实验留到 G1 之前），P1 进行中（T101、T102、T104 完成；T103、T105 等 `handlers.rs` 协调）  
 `[P]` = 可与同阶段其它 `[P]` 并行。每个阶段的提交都先问用户。
 
 ## 实现时必须守住的现有约定（不改）
@@ -39,11 +39,17 @@
 
 ## P1：库连接状态与健康信息（US3）
 
-- [ ] T101 新模块 `src/sul_db_link.rs`：`probe_once`、状态与判定纯函数、常驻任务、`LinkHandle`（含 `manual()`）、`until_down`、
+- [x] T101 新模块 `src/sul_db_link.rs`：`probe_once`、状态与判定纯函数、常驻任务、`LinkHandle`（含 `manual()`）、`until_down`、
       `until_settled`、状态变化日志与断连账本；在声明 `surreal_retry` 的同一处声明模块。
-- [ ] T102 起常驻任务：第一次取进程那一份状态时懒启动（`OnceLock`），落盘形态才起；不动 `src/lib.rs`（有别人未提交的改动）。
+      2026-11-20：已写。`/health` 要的 `sul_db.link` 一格由 `LinkHandle::health_view()` 给出，T103 接线时直接调；
+      断开时入账的文字是「常驻探活 transport failed: …」，与 `/health` 现场探活那句同一个标记。
+- [x] T102 起常驻任务：第一次取进程那一份状态时懒启动（`OnceLock`），落盘形态才起；不动 `src/lib.rs`（有别人未提交的改动）。
+      2026-11-20：`LinkHandle::process()` 里懒启动。`src/lib.rs` 只多了 T101 声明模块那一行，补丁取 HEAD 版本加这一行、
+      别人的改动不进提交。还没有调用方，P2–P4 接上之前探活不会真的起来。
 - [ ] T103 `src/web_service/handlers.rs`：现场探活改调 `probe_once`；`sul_db.link`；库断时顶层 `degraded`（待定事项 1）。
-- [ ] T104 [P] 测试（`src/sul_db_link.rs`）：连续 N 次才判断开、一次回来就恢复、落定时间从最后一次恢复算、`unknown` 不算连着、mem 形态不探。
+- [x] T104 [P] 测试（`src/sul_db_link.rs`）：连续 N 次才判断开、一次回来就恢复、落定时间从最后一次恢复算、`unknown` 不算连着、mem 形态不探。
+      2026-11-20：14 个，另加「落定不短于写入 lane 单笔事务期限上限」、`mem://` 上真探一次、`health_view` 的形状；
+      构建锁下 `cargo test --lib -- sul_db_link` 14 过（09:53，日志 `.agent-tmp/spec043-p1/test-lib.log`）。
 - [ ] T105 [P] 测试（`src/web_service/handlers.rs`）：顶层口径（抽成纯函数或源码钉）；`link` 一格的形状。
 - [ ] T106 `cargo check`、相关 `cargo test`；隔离环境停库 / 起库各一次看 `/health`；补丁 `output/spec043/patches/p1.patch`；问用户后提交。
 

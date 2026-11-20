@@ -621,6 +621,7 @@ pub mod fast_model;
 /// （`.planning/2026-09-06-plant-mbd-pipe-dimension`）。
 pub mod mbd;
 
+pub mod sul_db_link;
 pub mod surreal_retry;
 
 /// 测试侧一次性初始化入口（幂等的 `init_test_surreal`）。见模块文档。
