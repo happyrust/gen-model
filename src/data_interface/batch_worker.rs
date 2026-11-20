@@ -2153,6 +2153,8 @@ async fn execute_frozen_batch(
         .frozen
         .as_ref()
         .and_then(|source| source.commit_token_json().ok());
+    // 执行体里初始化断库停下（不清库的出口）会让这个数多一，收尾据此不发那几笔（T308）。
+    let link_lost_stops_before = crate::versioned_db::baseline_ingest::link_lost_stops(job.dbnum);
     let body_started = std::time::Instant::now();
     // 房间段要的源身份：本任务冻住的那份文件世代（`cand` 随后被移进执行体，这里留一份）。
     // 整库完成收据那一路随 publish / model_complete 一起退了（ADR-072 D4）：
@@ -2196,6 +2198,14 @@ async fn execute_frozen_batch(
     // 初始化双 lane 编排（ADR-077 D7）已经在自己那一笔里写了两枚水位与写入标记：
     // 这里的收尾（栅栏、收尾一笔、标记兜底）全部跳过，别在收过的标记后面再写库。
     let initialization_closed_task = result.initialization_closed_task;
+    // 断库停下的批次（ADR-104 决定 3，T308）：初始化走了不清库的出口，写入标记要留 writing、库回来以后
+    // 整库重来。收尾一笔与标记兜底都不发，库此刻已经回来也不发：发了就把标记收成 finished，重启时启动
+    // 回退看不到这个库（043g / 043m 实测）。
+    let stopped_on_link_loss = link_loss_stopped_batch(
+        initialization_closed_task,
+        link_lost_stops_before,
+        crate::versioned_db::baseline_ingest::link_lost_stops(job.dbnum),
+    );
 
     let work_round_complete =
         if job.intent == crate::data_interface::batch_queue::BatchIntent::ModelOnly {
@@ -2217,6 +2227,8 @@ async fn execute_frozen_batch(
     // 落不下去（收尾事务本身失败）由函数末尾那一笔兜底。
     // 初始化双 lane 编排自己那一笔已经收了（ADR-077 D7）。
     let mut write_marker_closed = initialization_closed_task;
+    // 有意留 writing（断库停下，或收尾那一笔断库没发出去）：兜底那一笔也不发。
+    let mut marker_left_writing = stopped_on_link_loss;
 
     // 模型收尾（ADR-076 D2 / D5 / D6；增量路计划 D1–D3）：本任务单元清单里的根**全部拿到 durable
     // ACK**，`model_sesno` 才随写入标记 `finished` 在同一笔里盖上——任务说完了，库里就有。
@@ -2333,7 +2345,20 @@ async fn execute_frozen_batch(
     // ADR-025 §7），`requeue_window_remainder` 与凭证前移都读它。这一窗没追平（截断窗口，余量还在
     // 队列里）、非 DESI、或模型没跑时 `model` 为 `None`，没全成时 `all_roots_ok: false`：这一笔只收
     // 标记、记根观测，水位那一格原地。ModelOnly 与 `mem` 档走的也是这一段。
-    if !initialization_closed_task {
+    //
+    // 这几笔（收尾一笔、标记兜底、双水位判决读）都和「断开」竞速，断着就不发（T308）。
+    let link = crate::sul_db_link::LinkHandle::process();
+    if stopped_on_link_loss {
+        registry.set_stage(&job.task_id, "task_end");
+        let why = result
+            .batch
+            .as_ref()
+            .and_then(|batch| batch.message.clone())
+            .unwrap_or_else(|| format!("dbnum={} 初始化断库停下", job.dbnum));
+        result
+            .warnings
+            .push(format!("收尾那一笔不发，写入标记留 writing：{why}"));
+    } else if !initialization_closed_task {
         registry.set_stage(&job.task_id, "task_end");
         // ADR-092 D1：本任务的模型左端——窗口批取 `execute_one_dbnum` 随批次带回的计划
         // 基线（数据窗左端与 `model_sesno` 取小），ModelOnly 等无窗批回退到入队声明的
@@ -2343,16 +2368,20 @@ async fn execute_frozen_batch(
             .as_ref()
             .and_then(|batch| batch.model_base_sesno)
             .or(job.model_start_sesno);
-        match crate::data_interface::task_end::commit_task_end_on(
-            env.db,
-            &crate::data_interface::task_end::TaskEnd {
-                dbnum: job.dbnum,
-                target_sesno: file_latest_sesno,
-                data: None,
-                target_time: end_time,
-                model: model_outcome,
-                model_base_sesno,
-            },
+        match crate::sul_db_link::on_link(
+            &link,
+            &format!("dbnum={} 收尾那一笔", job.dbnum),
+            crate::data_interface::task_end::commit_task_end_on(
+                env.db,
+                &crate::data_interface::task_end::TaskEnd {
+                    dbnum: job.dbnum,
+                    target_sesno: file_latest_sesno,
+                    data: None,
+                    target_time: end_time,
+                    model: model_outcome,
+                    model_base_sesno,
+                },
+            ),
         )
         .await
         {
@@ -2375,6 +2404,14 @@ async fn execute_frozen_batch(
                     ));
                 }
             }
+            Err(error) if crate::sul_db_link::is_link_lost(&error) => {
+                marker_left_writing = true;
+                result.status = status_after_link_lost_task_end(result.status);
+                result.warnings.push(format!(
+                    "任务收尾那一笔没发出去，写入标记留 writing（下一次开工整库重来） dbnum={}: {error:#}",
+                    job.dbnum
+                ));
+            }
             Err(error) => {
                 result.status = ManualUpdateStatus::Partial;
                 result.warnings.push(format!(
@@ -2393,21 +2430,33 @@ async fn execute_frozen_batch(
     //
     // 上面收尾那一笔盖上了就不再来一次；它是唯一带水位的那一笔，这里这一笔只收标记
     // （`model` 为 None → 水位那一句只前进 `state_revision`）。
+    //
+    // 标记有意留 writing 的不收（T308）：这一批断库停下，或收尾那一笔断库没发出去——库回来以后整库
+    // 重来（ADR-104 决定 3），收成 finished 反倒让重启时的启动回退看不到这个库。
     if !write_marker_closed
-        && let Err(error) = crate::data_interface::task_end::commit_task_end_on(
-            env.db,
-            &crate::data_interface::task_end::TaskEnd {
-                dbnum: job.dbnum,
-                target_sesno: file_latest_sesno,
-                data: None,
-                target_time: None,
-                model: None,
-                model_base_sesno: None,
-            },
+        && !marker_left_writing
+        && let Err(error) = crate::sul_db_link::on_link(
+            &link,
+            &format!("dbnum={} 写入标记兜底", job.dbnum),
+            crate::data_interface::task_end::commit_task_end_on(
+                env.db,
+                &crate::data_interface::task_end::TaskEnd {
+                    dbnum: job.dbnum,
+                    target_sesno: file_latest_sesno,
+                    data: None,
+                    target_time: None,
+                    model: None,
+                    model_base_sesno: None,
+                },
+            ),
         )
         .await
     {
-        result.status = ManualUpdateStatus::Partial;
+        result.status = if crate::sul_db_link::is_link_lost(&error) {
+            status_after_link_lost_task_end(result.status)
+        } else {
+            ManualUpdateStatus::Partial
+        };
         result.warnings.push(format!(
             "写入标记未收口 dbnum={}（下一次启动会把这个库退回水位 {write_start_sesno} 重跑）: {error:#}",
             job.dbnum
@@ -2416,9 +2465,15 @@ async fn execute_frozen_batch(
 
     // 最终任务回执的双水位判决：水位读**镜像**（收尾那一笔落库后作废过那一格），根普查用
     // 本任务的单元清单——任务不回问库自己刚写的东西（ADR-071 D1；`verdict_for` 的整表普查
-    // 随 ADR-072 出了任务）。它只是观测：读失败不改变批次成败。
-    if job.db_type.eq_ignore_ascii_case("DESI") {
-        match crate::data_interface::dbnum_state::DbnumState::read_on(env.db, job.dbnum).await {
+    // 随 ADR-072 出了任务）。它只是观测：读失败不改变批次成败。标记有意留 writing 的不读：这个库要整库重来。
+    if job.db_type.eq_ignore_ascii_case("DESI") && !marker_left_writing {
+        match crate::sul_db_link::on_link(
+            &link,
+            &format!("dbnum={} 双水位判决读", job.dbnum),
+            crate::data_interface::dbnum_state::DbnumState::read_on(env.db, job.dbnum),
+        )
+        .await
+        {
             Ok(Some(state)) => {
                 let verdict = crate::data_interface::dbnum_consistency::task_verdict(
                     &state,
@@ -4249,6 +4304,27 @@ fn batch_round_complete(
 /// 单元清单为空时等的是空集，立刻放行，零成本。
 fn model_half_awaits_durable(initialization_closed_task: bool, db_type: &str) -> bool {
     !initialization_closed_task && db_type.eq_ignore_ascii_case("DESI")
+}
+
+/// 这一批是不是断库停下的（T308）：执行体前后各读一次不清库出口的计数（[`link_lost_stops`]），多了就是。
+/// 初始化编排自己收过任务的不算——它那一笔已经写了标记，这里本来就不收尾。
+///
+/// [`link_lost_stops`]: crate::versioned_db::baseline_ingest::link_lost_stops
+fn link_loss_stopped_batch(
+    initialization_closed_task: bool,
+    stops_before: u64,
+    stops_after: u64,
+) -> bool {
+    !initialization_closed_task && stops_after > stops_before
+}
+
+/// 收尾那一笔（或兜底那一笔）断库没发出去时的任务状态：已经失败的仍是失败（停库的任务要报 failed），
+/// 别的照旧降为 Partial。
+fn status_after_link_lost_task_end(status: ManualUpdateStatus) -> ManualUpdateStatus {
+    match status {
+        ManualUpdateStatus::Failed => ManualUpdateStatus::Failed,
+        _ => ManualUpdateStatus::Partial,
+    }
 }
 
 /// 截断窗口的余量批次（ADR-017 拆窗）。
@@ -10297,5 +10373,171 @@ mod tests {
             "数据批次完成后稳态补偿继续排起点 0 的整库重排"
         );
         reset_batch_failure(ledger_dbnum);
+    }
+
+    /// T308（ADR-104 决定 3）：断着时收尾那一笔不发，写入标记留 writing，已经失败的任务仍报失败；
+    /// 执行体里断库停下过的批次，库已经回来也认作断库停下；连着时照旧收成 finished。
+    #[tokio::test]
+    async fn a_task_end_on_a_lost_link_is_not_sent_and_the_marker_stays_writing() {
+        use crate::data_interface::table_parity::{fresh_mem_db, init_schema_on};
+        use crate::data_interface::task_end::{TaskEnd, commit_task_end_on};
+        use crate::data_interface::write_state::{WriteIntent, load_on, mark_writing_on};
+        use crate::sul_db_link::{LinkHandle, LinkLost, is_link_lost, on_link};
+        use crate::versioned_db::baseline_ingest::{link_lost_stops, stop_without_wipe};
+
+        const DBNUM: u32 = 70_308;
+        let db = fresh_mem_db("t308", "link_loss_task_end")
+            .await
+            .expect("mem db");
+        init_schema_on(&db).await.expect("schema");
+        db.query(
+            "CREATE dbnum_watermark:70308 SET dbnum = 70308, applied_sesno = 0, model_sesno = 0;",
+        )
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+        mark_writing_on(&db, DBNUM, 0, 5, WriteIntent::Initialize)
+            .await
+            .expect("mark writing");
+        let end = TaskEnd {
+            dbnum: DBNUM,
+            target_sesno: 5,
+            data: None,
+            target_time: None,
+            model: None,
+            model_base_sesno: None,
+        };
+
+        let (link, manual) = LinkHandle::manual(std::time::Duration::ZERO);
+        manual.down();
+        let error = on_link(&link, "收尾那一笔", commit_task_end_on(&db, &end))
+            .await
+            .expect_err("断着时不发收尾那一笔");
+        assert!(is_link_lost(&error), "{error:#}");
+        let state = load_on(&db, DBNUM).await.expect("load write state");
+        assert!(
+            state.is_some_and(|state| state.is_writing()),
+            "断着时写入标记仍是 writing"
+        );
+        assert_eq!(
+            status_after_link_lost_task_end(ManualUpdateStatus::Failed),
+            ManualUpdateStatus::Failed,
+            "停库的任务要报失败"
+        );
+        assert_eq!(
+            status_after_link_lost_task_end(ManualUpdateStatus::Success),
+            ManualUpdateStatus::Partial
+        );
+
+        let lost = LinkLost::from_status(&link.current(), "element batch");
+        let before = link_lost_stops(DBNUM);
+        let _ = stop_without_wipe("初始化", "ams70308_0001", DBNUM, lost, "");
+        let after = link_lost_stops(DBNUM);
+        manual.recovered();
+        assert!(
+            link_loss_stopped_batch(false, before, after),
+            "执行体里断库停下过：库已经回来也不收尾"
+        );
+        assert!(
+            !link_loss_stopped_batch(true, before, after),
+            "初始化编排自己收过任务的不算"
+        );
+        assert!(
+            !link_loss_stopped_batch(false, after, after),
+            "没停下过照旧收尾"
+        );
+
+        on_link(&link, "收尾那一笔", commit_task_end_on(&db, &end))
+            .await
+            .expect("连着时照旧发收尾那一笔");
+        let state = load_on(&db, DBNUM).await.expect("load write state");
+        assert!(
+            state.is_some_and(|state| !state.is_writing()),
+            "连着时收成 finished"
+        );
+    }
+
+    /// T308 源码钉：收尾那几笔（收尾一笔、标记兜底、双水位判决读）各自包在 `on_link` 里；断库停下的批次在
+    /// 收尾一笔之前就分走；收尾一笔断库没发出去的那一臂把标记记成有意留 writing，兜底与判决读都认它。
+    #[test]
+    fn the_task_end_writes_race_the_link_and_a_link_loss_stop_skips_them() {
+        let source = include_str!("batch_worker.rs");
+        let body = source
+            .split_once("async fn execute_frozen_batch(")
+            .expect("execute_frozen_batch exists")
+            .1
+            .split_once("async fn execute_model_only_body(")
+            .expect("execute_frozen_batch end")
+            .0;
+        assert!(
+            body.contains("let mut marker_left_writing = stopped_on_link_loss;"),
+            "断库停下的批次一开始就有意留 writing"
+        );
+        assert!(
+            body.find("if stopped_on_link_loss {") < body.find("commit_task_end_on("),
+            "先分走断库停下的批次，再收尾"
+        );
+        let (stopped, rest) = body
+            .split_once("if stopped_on_link_loss {")
+            .expect("断库停下的批次单独一支")
+            .1
+            .split_once("} else if !initialization_closed_task {")
+            .expect("其余照旧收尾");
+        assert!(
+            !stopped.contains("commit_task_end_on("),
+            "断库停下的批次不发收尾那一笔: {stopped}"
+        );
+        let closing = rest
+            .split_once("drop(_task_in_flight);")
+            .expect("收尾之后放任务锁")
+            .0;
+        let calls: Vec<usize> = closing
+            .match_indices("commit_task_end_on(")
+            .chain(closing.match_indices("DbnumState::read_on(env.db, job.dbnum)"))
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(calls.len(), 3, "收尾一笔、兜底、判决读各一处: {closing}");
+        for at in calls {
+            let wrapper = closing[..at]
+                .rfind("on_link(")
+                .expect("这一笔包在 on_link 里");
+            assert!(
+                !closing[wrapper..at].contains(';'),
+                "这一笔要直接包在 on_link 里: {}",
+                &closing[wrapper..at]
+            );
+        }
+        let lost_arm = closing
+            .split_once("Err(error) if crate::sul_db_link::is_link_lost(&error) =>")
+            .expect("收尾那一笔断库单独一臂")
+            .1
+            .split_once("Err(error) =>")
+            .expect("别的错误照旧")
+            .0;
+        assert!(
+            lost_arm.contains("marker_left_writing = true;"),
+            "{lost_arm}"
+        );
+        assert!(
+            lost_arm.contains("status_after_link_lost_task_end(result.status)"),
+            "{lost_arm}"
+        );
+        let fallback = closing
+            .split_once("// ── 写入标记的兜底收口")
+            .expect("W1 marker")
+            .1;
+        let gate = fallback
+            .split_once("commit_task_end_on(")
+            .expect("兜底那一笔")
+            .0;
+        assert!(
+            gate.contains("if !write_marker_closed") && gate.contains("&& !marker_left_writing"),
+            "有意留 writing 的不兜底: {gate}"
+        );
+        assert!(
+            fallback.contains("eq_ignore_ascii_case(\"DESI\") && !marker_left_writing"),
+            "有意留 writing 的不读判决: {fallback}"
+        );
     }
 }
