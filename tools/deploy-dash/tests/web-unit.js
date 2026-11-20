@@ -87,6 +87,7 @@ for (const [label, keyLen, msg] of [
 
 // ── plant-ui 链接：启用了 rs-server 就指它的根路径（没起好时置灰说原因），后端另列「后端界面」；没启用还是后端那份 ──
 vm.runInContext(grab(read('c2-status.js'), 'reasonPhrase'), ctx);
+vm.runInContext(grab(read('c2-status.js'), 'backendNoDb'), ctx);
 vm.runInContext(grab(read('c2-status.js'), 'rsServerDownReason'), ctx);
 vm.runInContext(grab(read('c2-status.js'), 'hostPortUrl'), ctx);
 vm.runInContext(grab(read('c2-status.js'), 'serviceWebUrl'), ctx);
@@ -108,6 +109,12 @@ eq('plantUiLinks rs-server 异常：说原因', /异常（进程不在）/.test(
 eq('plantUiLinks rs-server 没启用：plant-ui 指后端', ctx.plantUiLinks({ urls, services: [rsSvc('ok', { enabled: false })] }).plantUi, 'http://10.0.0.5:8022/');
 eq('plantUiLinks rs-server 地址不安全：退回后端', ctx.plantUiLinks({ urls: { backend: urls.backend, rs_server: 'javascript:alert(1)' }, services: [rsSvc('ok')] }).plantUi, 'http://10.0.0.5:8022/');
 eq('plantUiLinks 没有状态', ctx.plantUiLinks(null).plantUi, '');
+
+// ── 后端有应答、只是连不上数据库（Spec 043）：原因短语，以及该写「后端连不上数据库」的判断 ──
+eq('reasonPhrase 连不上数据库', ctx.reasonPhrase({ name: 'backend', state: 'bad', pid: 12, reason_code: 'db_disconnected' }), '连不上数据库');
+eq('backendNoDb 后端连不上数据库', ctx.backendNoDb({ services: [{ name: 'backend', state: 'bad', reason_code: 'db_disconnected' }] }), true);
+eq('backendNoDb 别的检查没通过不算', ctx.backendNoDb({ services: [{ name: 'backend', state: 'bad', pid: 12, reason_code: 'health_failed' }] }), false);
+eq('backendNoDb 没有状态', ctx.backendNoDb(null), false);
 
 ctx.lastStatus = { urls, services: [rsSvc('ok')] };
 eq('startedPlantUiAct 全部启动做成：给按钮', (ctx.startedPlantUiAct({ kind: 'up' }) || {}).actionLabel, '打开 plant-ui');
@@ -3563,6 +3570,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   for (const name of ['esc', 'icon']) vm.runInContext(grab(core, name), qx);
   for (const name of ['pad2', 'fmtClock', 'parseTs']) vm.runInContext(lineOf(name), qx);
   vm.runInContext(grab(read('c2-status.js'), 'fmtShortTime'), qx);
+  vm.runInContext(grab(read('c2-status.js'), 'recentFails'), qx);
   vm.runInContext(read('e2-queue.js'), qx);
   const fx = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'deploy-dash-proto', 'tests', 'fixtures', 'jobs-summary-progress.json'), 'utf8'));
   const now = Date.parse('2026-11-19T15:49:38+08:00');
@@ -3593,6 +3601,16 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   eq('增量任务 一个没完成：0%', qx.qPct(0, 6772), 0);
   eq('增量任务 概览卡片的两根小条', /解析.*width:74%.*<b>74%<\/b>.*模型.*width:61%.*<b>61%<\/b>/.test(qx.qMiniBars(run.progress)), true);
   eq('增量任务 概览卡片 超过总数也不超过 100%', /width:100%.*<b>100%<\/b>/.test(qx.qMiniBars({ units_done: 9, units_total: 8 })), true);
+  b = qx.qBars({ stage: 'dependency_write', data_done: 42252, data_total: 42252, dependency_done: 3, dependency_total: 1068, units_done: 2784, units_total: 6217 });
+  eq('增量任务 目录依赖：有总数画一条，按笔数', [b.dep.text, b.dep.pct, b.dep.fill, b.dep.vague].join('|'), '3 / 1,068 笔|0|0|false');
+  eq('增量任务 目录依赖：解析保存那条照旧', [b.data.text, b.data.pct].join('|'), '42,252 / 42,252 元素|100');
+  eq('增量任务 目录依赖：分子超过分母也封顶', qx.qBars({ dependency_done: 70, dependency_total: 68 }).dep.text, '68 / 68 笔');
+  eq('增量任务 目录依赖：没有总数、总数是 0、老后端，都不画',
+    [qx.qBars({ stage: 'dependency_write', dependency_done: 3 }).dep, qx.qBars({ dependency_done: 0, dependency_total: 0 }).dep, qx.qBars(run.progress).dep].join('|'), '||');
+  const depCard = qx.qRunHtml(Object.assign({}, run, { progress: { stage: 'dependency_write', data_done: 42252, data_total: 42252, dependency_done: 534, dependency_total: 1068, units_done: 2784, units_total: 6217 } }), false, now);
+  eq('增量任务 目录依赖：在跑卡片三条，解析保存、目录依赖、生成模型依次排', /q-bar-label">解析保存<[\s\S]*q-bar-label">目录依赖<[\s\S]*q-bar-label">生成模型</.test(depCard), true);
+  eq('增量任务 目录依赖：条上写笔数与百分比', /534 \/ 1,068 笔<\/span><span class="q-bar-pct">50%/.test(depCard), true);
+  eq('增量任务 目录依赖：概览卡片还是两根小条', /依赖/.test(qx.qMiniBars({ data_done: 1, data_total: 2, dependency_done: 1, dependency_total: 2 })), false);
 
   const card = qx.qRunHtml(run, true, now);
   eq('增量任务 节点带出：写节点号', card.includes('节点 24381/535 带出'), true);
@@ -3613,6 +3631,9 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   const dep = qx.qRunHtml(Object.assign({}, run, { progress: Object.assign({}, run.progress, { stage: 'dependency_closure' }) }), false, now);
   eq('增量任务 目录依赖那一步：画步骤条、不露后端的名字', [/q-steps/.test(dep), dep.includes('步骤：目录依赖'), dep.includes('dependency_closure')].join(), 'true,true,false');
   eq('增量任务 后端会报的步骤名都给中文', ['dependency_closure', 'write_marker', 'durable_pending', 'room_calculator'].map(s => qx.qStageWord(s)).join(' '), '目录依赖 开始 等待写入完成 算房间');
+  eq('增量任务 批次模型半边与收尾前那几步也给中文（不再露出「步骤：units」）',
+    ['units', 'side_actions', 'pre_generation', 'generation', 'post_generation_aabb', 'equip_derived', 'mdb_reload', 'commit'].map(s => qx.qStageWord(s)).join(' | '),
+    '生成模型 | 位姿 / 删除 / 级联 | 准备生成模型 | 生成模型 | 更新包围盒 | 算设备派生量 | 重读 MDB 声明 | 写回');
   eq('增量任务 增量批次走了首次导入的路：按实际步骤画', qx.qSteps('增量', 'drain_lanes').filter(s => s.state === 'now').map(s => s.label).join(), '等待写入完成');
   eq('增量任务 整库重建先清库', qx.qSteps('重新解析', 'wipe_reinit').map(s => s.label + ':' + s.state).slice(0, 3).join(' '), '复核:done 清库:now 解析保存:todo');
   eq('增量任务 只生成模型的步骤条', qx.qSteps('补模型', 'model_generate').map(s => s.label + ':' + s.state).join(' '), '排模型:done 生成模型:now');
@@ -3666,6 +3687,18 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   eq('增量任务 最近完成：用时过一分钟写分秒', qx.qRecentHtml([{ dbnum: 1, ok: true, ms: 287000 }], true).includes('4:47'), true);
   eq('增量任务 最近完成：没读到任务列表不说「没有」', qx.qRecentHtml(undefined, false).includes('还没读到后端的任务列表'), true);
   eq('增量任务 最近完成：读到了但是空的', qx.qRecentHtml([], true).includes('近 24 小时没有做完的任务'), true);
+
+  // failures_24h 新的在前：状态页提示、增量页「库 X 失败」、失败弹窗都把第一条当最近那次
+  const fail = (dbnum, at) => ({ dbnum, at, message: '' });
+  const failOrder = list => qx.recentFails({ failures_24h: list }).map(f => f.dbnum).join();
+  eq('近 24 小时失败 后端给的新的在前：照旧', failOrder([fail(7997, '2026-11-20T16:37:27+08:00'), fail(8000, '2026-11-20T16:19:34+08:00')]), '7997,8000');
+  eq('近 24 小时失败 旧的在前的也排成新的在前', failOrder([fail(8000, '2026-11-20T16:19:34+08:00'), fail(7997, '2026-11-20T16:37:27+08:00')]), '7997,8000');
+  eq('近 24 小时失败 没有时刻、时刻读不懂的排最后，彼此保持原次序', failOrder([fail(1, null), fail(2, '2026-11-20T16:00:00+08:00'), fail(3, 'x')]), '2,1,3');
+  eq('近 24 小时失败 没读到任务摘要：空', [qx.recentFails(null).length, qx.recentFails({}).length].join(), '0,0');
+  const given = [fail(8000, '2026-11-20T16:19:34+08:00'), fail(7997, '2026-11-20T16:37:27+08:00')];
+  qx.recentFails({ failures_24h: given });
+  eq('近 24 小时失败 不改代理给的数组', given.map(f => f.dbnum).join(), '8000,7997');
+  eq('近 24 小时失败 网页不再把最后一条当最近那次', /fails\[fails\.length - 1\]|fails\.slice\(\)\.reverse\(\)/.test(read('c2-status.js') + read('e2-queue.js')), false);
 
   const markup = read('b-body.html');
   eq('增量任务 页签排在「概览与日志」后面', /data-view="overview"[^\n]*\n\s*<button class="seg-btn" data-view="queue" onclick="switchView\('queue'\)">增量任务/.test(markup), true);

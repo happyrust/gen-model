@@ -235,7 +235,8 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
 - `geom_errors`：数据库 `geom_error` 的当前错误摘要。除 `bool_pos` / `bool_neg` 布尔降级外，
   `primitive` 表示基本体缺失/非法 BREP 或 NaN 变换；记录以 `(kind, target)` 唯一，
   `noun` 保存元素类型，`last_error` 保存包含尺寸的原始失败，成功生成后按类别自动销账。
-- `degraded_sections` 仍只表示 health 子查询失败或超过统一 2 秒预算。
+- `degraded_sections` 表示 health 子查询失败或超过统一 2 秒预算；另有一项 `sul_db_link`（2026-11-20，Spec 043）：
+  常驻探活已判断库连接断了（见下面的 `sul_db.link`）。
 - `ref0_affiliation_conflicts`：locator 构建时发现的冲突 Ref0 数量；非零时只阻断命中这些
   Ref0 的工作，不代表整个项目停止服务。
 - `sul_db.endpoint`（2026-08-12 新增）：本服务连接的 SurrealDB 端点（配置的
@@ -243,6 +244,19 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
   「同名工程、不同库」的隔离沙箱与真共享一个库的部署——老版本服务端没有该键时，
   探测端退回只按 `project` 保守判。`sul_db` 其余五键（connected / ping_ms /
   disconnects_total / last_disconnect_at / last_disconnect_error）语义不变。
+- `sul_db.link`（2026-11-20，Spec 043，ADR-104）：后端常驻探活对库连接的判断，写入 lane 与派发门认的也是这一份。
+  `{ state, since, misses, last_ok_at, settled }`。每 5 秒发一次 `RETURN 1;`、2 秒为限，连续 3 次没回判断开，
+  一次回来判恢复。只在进程里，重启从 `unknown` 起。
+    - `state`：`unknown`（刚起、还没探到）| `up` | `down`。库在进程里（mem 形态）恒为 `up`。
+    - `since`：进入这个状态的时刻。`down` 是这一串没回的第一次，`up` 是第一次探到或恢复的那一次；`unknown` 为 `null`。
+    - `misses`：连续没回的次数，回来一次清零；没到 3 次时状态不变。
+    - `last_ok_at`：最近一次探活回来的时刻，从没回来过为 `null`。
+    - `settled`：连着、且离最近一次「断开 → 恢复」已过 180 秒；进程起来第一次探到就是 `true`，`down` /
+      `unknown` 恒为 `false`。派发门等的就是它：没落定一条不出队。
+- 顶层 `status`（2026-11-20，Spec 043 FR-030）：库连接断了一律 `degraded`——这一次现场探活没回
+  （`sul_db.connected=false`），或常驻探活已判断开（`sul_db.link.state=down`，记 `sul_db_link`）。还没探到、
+  恢复后还没落定都不降级。此前现场探活没回时顶层跟着 `core` 走，读面就绪就报 `ok`；改口径时核过，
+  plant3d-web、plant-ui 都不读顶层。
 
 ### 4.2 `POST /api/v1/update/preview` — 手动更新预览
 - 映射：`AiosDBManager::preview_manual_update(project)`（只读，可能刷新扫描观察字段，故用 POST）。
@@ -332,6 +346,10 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
 - 语义：手动触发**不插队**（ADR-011 §6）——对已在队里的库只是并入会话（`merged`），
   它剩下的唯一新意义是「别等下一个 30s 轮询」。阻断与排除的库压根不入队（`blocked`）。
   `sync_live=true` 时同样可用（422 已退役）。
+- 库连接没落定时（2026-11-20，Spec 043 FR-022）：入队照旧，但派发门关着（§4.8「派发门」），这次排上的行不会
+  马上出队。回执 `warnings` 里多一句在等什么：「库连接已断（自 HH:MM:SS），恢复后开工」/「库连接刚恢复，
+  HH:MM:SS 落定后开工」/「库连接还没探到，连上后开工」，与节点确认回执那句同一个来源。这次一行都没排上
+  （`enqueued`、`merged`、`already_covered` 都空）时不说。
 - **人工执行是通用的「再试一次」（2026-11-12，用户定）**：数据已是最新的库（算在 `up_to_date` 里）若模型侧欠着重试——
   停在失败账上（§4.8.1，多半是 `model_only` / `whole_library_retry_limit`）、整库重排的次数在数、或有失败的根还在退避期——
   本次执行把这三样清掉，并当场按稳态补偿的同一判据把它的模型补算重新排队，不等下一拍周期对账（默认 300 s）。
@@ -451,6 +469,9 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
       一次初始化里只有叶子文件那一条基线流计数；父层补缺那一趟不计，那一段只有步骤名。
     - `units_done` / `total_units` / `units_failed`：模型段完成的根数（成 + 败）/ 总根数 / 其中失败的。`units_failed`
       是新格子；前两格沿用原来的。模型段开工前三格都不出现。
+    - `dependency_write_progress = {"done": 7, "total": 68, "unit": "transactions"}`（2026-11-20，Spec 043 FR-041）：目录依赖一段
+      （`current_stage = dependency_closure`）已写成的事务笔数 / 渲完时定下的总笔数。总数定下之前整格不写，一笔都不用写时
+      也不写；不算进 `data_progress`；父层补缺那一趟不计。
   数只增不减，总数只在头一次出现时写，分子封顶在分母；失败时停在那一刻的数，收尾时模型段三格按逐根回执清单对齐。
   只报数量，百分比由客户端算。`data_progress` 与 `units_failed` 只有这一路写；增量窗口与别的 kind 的 `units_done` /
   `total_units` 照旧。缺席的格子不序列化（老后端也是这样），客户端只写步骤名（`current_stage`）与已用时间。
@@ -1579,6 +1600,10 @@ plant3d-web 的 `/api/room/*` 与 `/api/room-tree/*` 属于另一套旧后端，
 - 暂停的一个例外（2026-11-19，Spec 041，ADR-011 文末修订、ADR-103 决策 3）：人在节点上确认「先解析保存」（§4.5.4）排进来
   的库，它的排队行带着节点来源标记，暂停时照样出队；阶段早于某条带标记排队行的行（随它带出的系统库）也放行。别的行
   照旧不出队，持久化的暂停标志不改，做完仍是暂停。标记只在内存里，重启后不再放行。被放行的排队行带 `pause_release`（见下）。
+- 派发门（2026-11-20，Spec 043 FR-020 – FR-022，ADR-104）：库连接不是「连着并已落定」（§4.1 `sul_db.link` 的
+  `state = up` 且 `settled = true`）时一条也不出队。排着的行留在队里、不进失败账，行上写 `waiting_on_link`（见下）；
+  落定后照常出队。暂停先于派发门：暂停挡着的行只算暂停，不写 `waiting_on_link`；暂停时照样出队的那几行（上一条）
+  同样要等库连接。在跑的那条不归派发门管，它遇到断开怎么收尾见 ADR-104。库在进程里（mem 形态）时这道门不关。
 - 没有单条取消：队列是派生态，从队里移掉一行不会推水位，下一轮轮询照样把它发现
   回来——那是个会自己撤销的按钮（ADR-011 §9）。
 
@@ -1625,6 +1650,8 @@ plant3d-web 的 `/api/room/*` 与 `/api/room-tree/*` 属于另一套旧后端，
 | `origin` / `origin_refno` | 行上有节点来源时：`origin = "node_generate"`，`origin_refno` 是带出它的节点（`a/b`） |
 | `pause_release` | 队列暂停时这一排队行照样出队的缘由：`node_generate`（自己带着节点来源）/ `prerequisite`（阶段早于某条带标记的行）。没暂停、在跑的行都没有 |
 | `waiting_on` | 被阶段闸挡着时在等的库号：队里阶段比它早、还排着或在跑的库（挂起的不算，它们不会自己往前走），加上协调器记着的、挡在它之前的库（失败 / 停放）；没被挡时不写 |
+| `dependency_write_progress` | 任务行的目录依赖写入进度（2026-11-20，Spec 043，§4.4「入库进度」）；排着的行没有 |
+| `waiting_on_link` | 派发门因库连接关着时这一排队行在等什么（2026-11-20，Spec 043 FR-021）：`{reason, since, until}`。`reason` = `unknown`（进程刚起、探活还没回过）/ `down`（断着，`since` 是判断开那一串里第一次没回的时刻）/ `settling`（恢复了、还没落定，`since` 是恢复的时刻，`until` 是落定放行的时刻）；没有时刻的那一格不写。在跑的、挂起的、暂停挡着的行都没有 |
 
 顶层多一块 `node_generate_ingest = { "active": [...] }`：此刻带着节点来源标记的库，每库一条
 `{dbnum, task_id, origin_refno, requested_at, state, prerequisites: {total, done, failed, running_dbnum}}`。`state` =

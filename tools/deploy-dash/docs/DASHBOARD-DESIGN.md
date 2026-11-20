@@ -284,15 +284,15 @@ F  | 运行目录 D:\AIOS · stack 0.4.0 · 面板 0.1.0 · 后端 0.1.44（子�
 | 项 | 接口（现有） | 说明 |
 |---|---|---|
 | 健康、降级项、阻断项 | `status -Json` 的 `backend`（来自后端 `/api/v1/health`） | `status`、`degraded_sections`、`blocking_conditions`、`mdb_closure_status` |
-| 正在跑、排队、积压 | `GET /api/v1/queue` → `rows[]`（`dbnum`、`state` = running / queued / held、`intent`、`phase`、`task_id`）、`paused`、`blockers` | 积压（held）没人触发不会跑，单独计数不算「在跑」，这和 `stack.ps1` 的 `Get-BackendBusy` 口径一致。Spec 041 起行上还有库类型、会话区间、`source`、`waiting_on`、节点带出的注记与在跑那一行的入库进度，顶层 `node_generate_ingest.active[]` 给系统库进度，都原样进 `jobs_summary.rows[]`。Spec 043 起排着的行还可能带 `waiting_on_link`（后端连不上库、派发门关着），队列表状态写「等库连接」、排队卡片与桌面版任务行写「等库连接恢复（自 HH:MM:SS）」 |
+| 正在跑、排队、积压 | `GET /api/v1/queue` → `rows[]`（`dbnum`、`state` = running / queued / held、`intent`、`phase`、`task_id`）、`paused`、`blockers` | 积压（held）没人触发不会跑，单独计数不算「在跑」，这和 `stack.ps1` 的 `Get-BackendBusy` 口径一致。Spec 041 起行上还有库类型、会话区间、`source`、`waiting_on`、节点带出的注记与在跑那一行的入库进度，顶层 `node_generate_ingest.active[]` 给系统库进度，都原样进 `jobs_summary.rows[]`。Spec 043 起排着的行还可能带 `waiting_on_link`（后端连不上库、派发门关着），队列表状态写「等库连接」、排队卡片与桌面版任务行写「等库连接恢复（自 HH:MM:SS）」。在跑那一行的进度还可能带目录依赖一段（后端 `dependency_write_progress`，事务笔数，渲完定下总数才有），「正在跑」卡片在解析保存与生成模型之间多画一条「目录依赖 a / b 笔」，桌面版任务行的文字多一段，概览卡片的两根小条不变 |
 | 近 24 小时做完的 | `GET /api/v1/tasks?kind=data_batch&limit=160`（新的在前；`has_more` 时带 `before=<最早一条的 created_at>` 往回翻，最多 4 页） | 30 秒一次（Spec 041）；只数 `succeeded` / `partial` / `failed`、`finished_at` 在 24 小时内的，同一任务号只算一次，列最近 20 条；一天里任务超过 4 页的现场会少算 |
 | 不走队列的任务 | `GET /api/v1/tasks?state=running&limit=20` | 「核对」、整库重建等；和队列行同一个 `task_id` 的不重复算（照 `Get-BackendBusy`） |
-| 失败数 | `GET /api/v1/batch-failures?limit=50`（读后端 `logs\` 下的落盘记录，后端重启后也还在）；`/api/v1/error-log` 把队列停滞也并进来 | 面板数近 24 小时的条数；记录的字段以 `batch_failure_log::recent` 的输出为准（待核） |
+| 失败数 | `GET /api/v1/batch-failures?limit=50`（读后端 `logs\` 下的落盘记录，后端重启后也还在）；`/api/v1/error-log` 把队列停滞也并进来 | 面板数近 24 小时 `event = batch_failure` 的条数（没有 `event` 的老记录照算）；同一次失败后端还记一条 `batch_park`（库从此不再自动重跑），不另算；那次失败自己带 `park_cause`，带了的原因前标「已停自动重跑：」；记录的字段以 `batch_failure_log::recent` 的输出为准 |
 | 库升级进度 | `/api/v1/health` 的 `storage_version.upgrade`（`state`、`done`、`requested`） | 升级时磁贴底部显示 `库升级 3/7` 和进度条 |
 | 队列是否暂停 | `/api/v1/queue` 的 `paused` | 暂停时任务磁贴写「已暂停出队」（弱化色）；暂停和恢复按钮不在第一版（会改后端状态） |
 | 请求数 | **待接**：后端没有 HTTP 请求计数（全仓搜不到）。建议甲路在 `/api/v1/health` 的 `http` 下加 `requests_total` | 原型的模拟数据里有，显示在后端详情抽屉 |
 
-问后端的时机：只在快照里后端是 `ok` 时问；上一次没回来不发下一次；超时 3 秒。后端不正常时整块显示 `—` 和「后端没在跑」，不显示 0。
+问后端的时机：快照里后端是 `ok`，或者后端有应答、只是连不上数据库（那一格 `bad`、`reason_code` = `db_disconnected`，Spec 043）时问；上一次没回来不发下一次；超时 3 秒。后端没在跑时整块显示 `—` 和「后端没在跑」，不显示 0；连不上数据库时队列照常显示，排着的行写「等库连接」，说明写「后端连不上数据库」。升级、启停、房间那些判断仍只认 `ok`。
 
 ---
 

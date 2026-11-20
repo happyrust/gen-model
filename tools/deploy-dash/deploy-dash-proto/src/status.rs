@@ -332,6 +332,7 @@ pub struct BackendJobsSummary {
     pub queued: u32,
     pub held: u32,
     pub rows: Vec<QueueRow>,
+    /// 近 24 小时的失败，新的在前（后端 `/api/v1/batch-failures` 的次序）。
     pub failures_24h: Vec<FailureRow>,
     /// 库版本升级进度（已完成, 总数）；没有在升级是 `null`。设计稿放在 `backend` 里，这里跟 `model::BackendJobs` 放。
     pub upgrade: Option<UpgradeProgress>,
@@ -423,6 +424,11 @@ pub struct RowProgress {
     pub data_done: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_total: Option<u64>,
+    /// 目录依赖：已写成 / 总数（事务笔数，Spec 043）。后端只在总数定下后报，不算进解析保存。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependency_done: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependency_total: Option<u64>,
     /// 生成模型：已完成 / 总数 / 其中失败（根）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub units_done: Option<u64>,

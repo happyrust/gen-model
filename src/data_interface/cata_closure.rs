@@ -340,8 +340,17 @@ impl InMemoryCataLocator {
             return Ok(locator);
         }
 
-        let mut dbnum_files = load_dbnum_files_from_watermark_on(db, project).await?;
+        // 步骤名先于读库换上（Spec 043 FR-040）：读库挂住时任务行停在这一步，而不是上一步。
         let manifest = dependency_manifest_snapshot();
+        crate::data_interface::batch_worker::note_dependency_progress(
+            "dependency_index",
+            None,
+            None,
+            manifest.len() as u64,
+            0,
+            0,
+        );
+        let mut dbnum_files = load_dbnum_files_from_watermark_on(db, project).await?;
         let identity_manifest = dependency_identity_manifest_snapshot();
         for entry in &identity_manifest {
             dbnum_files.insert(
@@ -353,14 +362,6 @@ impl InMemoryCataLocator {
                 },
             );
         }
-        crate::data_interface::batch_worker::note_dependency_progress(
-            "dependency_index",
-            None,
-            None,
-            manifest.len() as u64,
-            0,
-            0,
-        );
         if crate::data_interface::watch_scope::active() {
             if manifest.is_empty() {
                 anyhow::bail!("监听限定模式缺少经优先级裁决的 CATA 依赖清单");
@@ -1992,6 +1993,34 @@ mod tests {
             scan.contains("Ok(ref0s) if !ref0s.is_empty()") && scan.contains("拒绝发布空缓存"),
             "成功空扫描也必须保持不可缓存并触发下次重试: {scan}"
         );
+    }
+
+    /// Spec 043 FR-040：目录依赖那一步的步骤名在读 `dbnum_watermark` 之前换上。读库没有期限，挂住时
+    /// 任务行要停在这一步；读完才换的话，三成处停库那一轮一直显示上一步 `ingest_and_generate`。
+    #[test]
+    fn the_dependency_step_is_announced_before_the_watermark_read() {
+        let source = include_str!("cata_closure.rs");
+        let build = source
+            .split_once("pub async fn build_for_project_on(")
+            .expect("build_for_project_on")
+            .1
+            .split_once("pub(crate) fn merge_cata_files")
+            .expect("build boundary")
+            .0;
+        let announced = build
+            .find("note_dependency_progress(")
+            .expect("build_for_project_on 要报目录依赖那一步");
+        assert!(
+            build[announced..]
+                .trim_start_matches("note_dependency_progress(")
+                .trim_start()
+                .starts_with("\"dependency_index\""),
+            "头一声报的就是 dependency_index"
+        );
+        let read = build
+            .find("load_dbnum_files_from_watermark_on(")
+            .expect("定位器读 dbnum_watermark");
+        assert!(announced < read, "步骤名要在读库之前换上");
     }
 
     #[test]
