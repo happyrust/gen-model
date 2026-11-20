@@ -3570,6 +3570,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   for (const name of ['esc', 'icon']) vm.runInContext(grab(core, name), qx);
   for (const name of ['pad2', 'fmtClock', 'parseTs']) vm.runInContext(lineOf(name), qx);
   vm.runInContext(grab(read('c2-status.js'), 'fmtShortTime'), qx);
+  vm.runInContext(grab(read('c2-status.js'), 'recentFails'), qx);
   vm.runInContext(read('e2-queue.js'), qx);
   const fx = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'deploy-dash-proto', 'tests', 'fixtures', 'jobs-summary-progress.json'), 'utf8'));
   const now = Date.parse('2026-11-19T15:49:38+08:00');
@@ -3686,6 +3687,18 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   eq('增量任务 最近完成：用时过一分钟写分秒', qx.qRecentHtml([{ dbnum: 1, ok: true, ms: 287000 }], true).includes('4:47'), true);
   eq('增量任务 最近完成：没读到任务列表不说「没有」', qx.qRecentHtml(undefined, false).includes('还没读到后端的任务列表'), true);
   eq('增量任务 最近完成：读到了但是空的', qx.qRecentHtml([], true).includes('近 24 小时没有做完的任务'), true);
+
+  // failures_24h 新的在前：状态页提示、增量页「库 X 失败」、失败弹窗都把第一条当最近那次
+  const fail = (dbnum, at) => ({ dbnum, at, message: '' });
+  const failOrder = list => qx.recentFails({ failures_24h: list }).map(f => f.dbnum).join();
+  eq('近 24 小时失败 后端给的新的在前：照旧', failOrder([fail(7997, '2026-11-20T16:37:27+08:00'), fail(8000, '2026-11-20T16:19:34+08:00')]), '7997,8000');
+  eq('近 24 小时失败 旧的在前的也排成新的在前', failOrder([fail(8000, '2026-11-20T16:19:34+08:00'), fail(7997, '2026-11-20T16:37:27+08:00')]), '7997,8000');
+  eq('近 24 小时失败 没有时刻、时刻读不懂的排最后，彼此保持原次序', failOrder([fail(1, null), fail(2, '2026-11-20T16:00:00+08:00'), fail(3, 'x')]), '2,1,3');
+  eq('近 24 小时失败 没读到任务摘要：空', [qx.recentFails(null).length, qx.recentFails({}).length].join(), '0,0');
+  const given = [fail(8000, '2026-11-20T16:19:34+08:00'), fail(7997, '2026-11-20T16:37:27+08:00')];
+  qx.recentFails({ failures_24h: given });
+  eq('近 24 小时失败 不改代理给的数组', given.map(f => f.dbnum).join(), '8000,7997');
+  eq('近 24 小时失败 网页不再把最后一条当最近那次', /fails\[fails\.length - 1\]|fails\.slice\(\)\.reverse\(\)/.test(read('c2-status.js') + read('e2-queue.js')), false);
 
   const markup = read('b-body.html');
   eq('增量任务 页签排在「概览与日志」后面', /data-view="overview"[^\n]*\n\s*<button class="seg-btn" data-view="queue" onclick="switchView\('queue'\)">增量任务/.test(markup), true);

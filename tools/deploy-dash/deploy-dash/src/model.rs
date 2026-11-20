@@ -806,6 +806,7 @@ pub struct BackendJobs {
     pub paused: bool,
     pub rows: Vec<QueueRow>,
     pub held: u32,
+    /// 新的在前（后端 `/api/v1/batch-failures` 的次序）。
     pub failures_24h: Vec<FailureRow>,
     #[cfg_attr(not(feature = "remote"), allow(dead_code))]
     pub upgrade: Option<(u32, u32)>,

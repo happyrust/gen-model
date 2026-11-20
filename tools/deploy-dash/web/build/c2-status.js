@@ -295,9 +295,9 @@ function deriveProblems(st, trend, live) {
     const detail = (bh.room_problems && bh.room_problems[0]) || bh.room_error || (bh.room_owed_dbnums ? `还欠 ${bh.room_owed_dbnums} 个库` : '房间数据有缺口');
     out.push({ rank: 5, sev: 'warn', key: 'room-degraded', svc: 'backend', text: `房间模型有缺口 · ${detail}`, sub: '可以重新初始化，或在生成模型时确认忽略缺口', act: { label: '重新初始化房间模型', run: () => confirmRebuildRooms() } });
   }
-  const fails = (st.jobs_summary && st.jobs_summary.failures_24h) || [];
+  const fails = recentFails(st.jobs_summary);
   if (fails.length) {
-    out.push({ rank: 6, sev: 'bad', key: 'fails', text: `后端任务近 24 小时失败 ${fails.length} 次`, sub: fails[fails.length - 1].message || '',
+    out.push({ rank: 6, sev: 'bad', key: 'fails', text: `后端任务近 24 小时失败 ${fails.length} 次`, sub: fails[0].message || '',
       act: { label: '看任务记录', run: () => switchView('jobs') } });
   }
   if (live) {
@@ -1016,10 +1016,16 @@ function renderKpis(st, ctx) {
     kpiTone('kpi-mem', memP.some(p => p.sev === 'bad') ? 'bad' : (memP.length ? 'warn' : ''));
   }
 }
+// 近 24 小时的失败，新的在前（协议定的次序）。仍按时刻排一次，不靠来源的次序；没有时刻的排最后。
+function recentFails(js) {
+  const fails = (js && js.failures_24h) || [];
+  const at = f => { const t = parseTs(f.at); return isNaN(t) ? -Infinity : t; };
+  return fails.slice().sort((a, b) => at(b) - at(a));
+}
 function openFailList(anchor) {
   const st = lastStatus;
-  const fails = (st && st.jobs_summary && st.jobs_summary.failures_24h) || [];
-  const rows = fails.slice().reverse().map(f => `<div class="pop-row bad">${icon('x', 'sm')}<span class="pop-row-text">${esc(fmtShortTime(f.at))}　库 ${esc(f.dbnum)}<span class="pop-row-sub">${esc(f.message || '')}</span></span></div>`).join('');
+  const fails = recentFails(st && st.jobs_summary);
+  const rows = fails.map(f => `<div class="pop-row bad">${icon('x', 'sm')}<span class="pop-row-text">${esc(fmtShortTime(f.at))}　库 ${esc(f.dbnum)}<span class="pop-row-sub">${esc(f.message || '')}</span></span></div>`).join('');
   Pop.open(anchor, `<div class="pop-title">近 24 小时失败 ${fails.length} 次</div>${rows}`
     + `<div class="pop-sep"></div><button type="button" class="pop-item" onclick="Pop.close();switchView('jobs')">${icon('ext')}查看任务记录</button>`, { align: 'end' });
 }
