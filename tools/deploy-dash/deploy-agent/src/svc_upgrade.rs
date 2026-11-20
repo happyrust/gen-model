@@ -720,6 +720,8 @@ impl SvcUpgradeManager {
     ///
     /// 没升成、旧版本仍然在位（文件没换成，或者自动换回去了）时，备份区也还原成这次尝试之前的样子：
     /// 原来能回滚到哪一版，之后还是哪一版；原来没有可回滚的，之后也没有。
+    ///
+    /// 前端的候选版本在停服务之前先看首页：里面没有 `id="app"` 的不升，什么都不动。
     pub fn apply_upgrade<F>(&self, svc: &str, force: bool, auto_start: bool, mut on_log: F) -> anyhow::Result<ServiceVersionEntry>
     where
         F: FnMut(&str),
@@ -737,6 +739,10 @@ impl SvcUpgradeManager {
         let staged_artifact = stage_dir.join(&meta.artifact_rel_path);
         if !staged_artifact.exists() {
             anyhow::bail!("暂存文件不存在：{}", staged_artifact.display());
+        }
+        // 前端的候选版本先看一眼首页：换上去以后健康检查必然不过的，现在就拒，一个服务都不停、一个文件都不换。
+        if svc == "frontend" {
+            check_frontend_candidate(&staged_artifact)?;
         }
 
         let target = self.checked_target(svc)?;
@@ -1913,6 +1919,21 @@ fn restore_from_backup(svc: &str, backup_dir: &Path, target: &Path) -> anyhow::R
     replace_artifact(svc, &src, target)
 }
 
+/// 前端候选版本的首页（`index.html`）里要有 `id="app"`（不分大小写），没有就不让升。
+///
+/// 判据和升完以后的健康检查是同一个：`stack.ps1` 的 `Test-ServiceHealth` 取前端首页，应答里没有 `id="app"` 就算没起好，
+/// 而首页的应答就是这个文件原样发出去的。所以这里不过的，换上去以后必然等到启动超时、再自动换回，服务白停一回；
+/// 在这里先拒掉，一个服务都不用停。
+fn check_frontend_candidate(dir: &Path) -> anyhow::Result<()> {
+    const MOUNT: &[u8] = b"id=\"app\"";
+    let index = dir.join("index.html");
+    let bytes = fs::read(&index).map_err(|e| anyhow::anyhow!("候选版本的首页 {} 读不了：{e}（没有升级，服务没有停，文件没有动）", index.display()))?;
+    if !bytes.windows(MOUNT.len()).any(|w| w.eq_ignore_ascii_case(MOUNT)) {
+        anyhow::bail!("候选版本的首页（index.html）不是前端首页（里面没有 id=\"app\"）：没有升级，服务没有停，文件没有动");
+    }
+    Ok(())
+}
+
 fn locate_staged_artifact(svc: &str, search_root: &Path) -> anyhow::Result<PathBuf> {
     if svc == "frontend" {
         if search_root.join("index.html").is_file() {
@@ -2610,6 +2631,41 @@ function Stop-Stack($m, $c) { $ex = New-Object System.Exception -ArgumentList $m
         assert_eq!(fs::read(&exe).unwrap(), b"MZ-rs-server one");
         assert_eq!(fs::read_to_string(root.join("seq.log")).unwrap(), "stop:rs_server\nstart:rs_server\n", "备份没做成，刚停掉的服务要起回来");
         assert!(mgr.load_staged("rs_server").is_some(), "没升，暂存留着");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn frontend_candidate_without_mount_point_is_refused_before_anything_stops() {
+        let root = fresh_dir("fe-precheck");
+        fs::create_dir_all(root.join("www")).unwrap();
+        fs::write(root.join("www/index.html"), "<div id=\"app\">v1</div>").unwrap();
+        fs::write(root.join("www/version.json"), r#"{"version":"0.2.10","commit":"aaaa1111"}"#).unwrap();
+        write_fake_running_stack(&root);
+        let mgr = SvcUpgradeManager::new(root.clone());
+        let stage = |index: &[u8], version: &str| {
+            let ver = format!(r#"{{"version":"{version}","commit":"bbbb2222"}}"#).into_bytes();
+            mgr.upload_chunk("frontend", "index.html", 0, Some(index.len() as u64), true, false, index).unwrap();
+            mgr.upload_chunk("frontend", "version.json", 0, Some(ver.len() as u64), false, true, &ver).unwrap();
+        };
+
+        // 首页里没有 id="app"：换上去以后健康检查必然不过。现在就拒：前端没停，文件、备份区都没动，暂存留着。
+        stage(b"<html><body>under maintenance</body></html>", "0.2.11");
+        let mut logs = Vec::new();
+        let err = mgr.apply_upgrade("frontend", false, true, |l| logs.push(l.to_string())).unwrap_err().to_string();
+        assert!(err.contains("id=\"app\"") && err.contains("服务没有停"), "{err}");
+        assert!(!root.join("seq.log").exists(), "一个服务都不该停：{:?}", fs::read_to_string(root.join("seq.log")));
+        assert!(logs.is_empty(), "还没动手就拒了：{logs:?}");
+        assert_eq!(fs::read_to_string(root.join("www/index.html")).unwrap(), "<div id=\"app\">v1</div>");
+        assert!(!mgr.load_backup("frontend").exists);
+        assert!(backup_area_names(&mgr).is_empty(), "{:?}", backup_area_names(&mgr));
+        assert!(mgr.load_staged("frontend").is_some(), "没升，暂存留着");
+
+        // 大小写不同也算有（健康检查不分大小写）：照常停、换、起。
+        stage(b"<DIV ID=\"APP\">v2</DIV>", "0.2.12");
+        let up = mgr.apply_upgrade("frontend", false, true, |_| {}).unwrap();
+        assert_eq!(up.installed.version, "0.2.12");
+        assert_eq!(fs::read_to_string(root.join("www/index.html")).unwrap(), "<DIV ID=\"APP\">v2</DIV>");
+        assert_eq!(fs::read_to_string(root.join("seq.log")).unwrap(), "stop:frontend\nstart:frontend\n");
         let _ = fs::remove_dir_all(&root);
     }
 
