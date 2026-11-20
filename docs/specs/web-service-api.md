@@ -235,7 +235,8 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
 - `geom_errors`：数据库 `geom_error` 的当前错误摘要。除 `bool_pos` / `bool_neg` 布尔降级外，
   `primitive` 表示基本体缺失/非法 BREP 或 NaN 变换；记录以 `(kind, target)` 唯一，
   `noun` 保存元素类型，`last_error` 保存包含尺寸的原始失败，成功生成后按类别自动销账。
-- `degraded_sections` 仍只表示 health 子查询失败或超过统一 2 秒预算。
+- `degraded_sections` 表示 health 子查询失败或超过统一 2 秒预算；另有一项 `sul_db_link`（2026-11-20，Spec 043）：
+  常驻探活已判断库连接断了（见下面的 `sul_db.link`）。
 - `ref0_affiliation_conflicts`：locator 构建时发现的冲突 Ref0 数量；非零时只阻断命中这些
   Ref0 的工作，不代表整个项目停止服务。
 - `sul_db.endpoint`（2026-08-12 新增）：本服务连接的 SurrealDB 端点（配置的
@@ -243,6 +244,19 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
   「同名工程、不同库」的隔离沙箱与真共享一个库的部署——老版本服务端没有该键时，
   探测端退回只按 `project` 保守判。`sul_db` 其余五键（connected / ping_ms /
   disconnects_total / last_disconnect_at / last_disconnect_error）语义不变。
+- `sul_db.link`（2026-11-20，Spec 043，ADR-104）：后端常驻探活对库连接的判断，写入 lane 与派发门认的也是这一份。
+  `{ state, since, misses, last_ok_at, settled }`。每 5 秒发一次 `RETURN 1;`、2 秒为限，连续 3 次没回判断开，
+  一次回来判恢复。只在进程里，重启从 `unknown` 起。
+    - `state`：`unknown`（刚起、还没探到）| `up` | `down`。库在进程里（mem 形态）恒为 `up`。
+    - `since`：进入这个状态的时刻。`down` 是这一串没回的第一次，`up` 是第一次探到或恢复的那一次；`unknown` 为 `null`。
+    - `misses`：连续没回的次数，回来一次清零；没到 3 次时状态不变。
+    - `last_ok_at`：最近一次探活回来的时刻，从没回来过为 `null`。
+    - `settled`：连着、且离最近一次「断开 → 恢复」已过 180 秒；进程起来第一次探到就是 `true`，`down` /
+      `unknown` 恒为 `false`。派发门等的就是它：没落定一条不出队。
+- 顶层 `status`（2026-11-20，Spec 043 FR-030）：库连接断了一律 `degraded`——这一次现场探活没回
+  （`sul_db.connected=false`），或常驻探活已判断开（`sul_db.link.state=down`，记 `sul_db_link`）。还没探到、
+  恢复后还没落定都不降级。此前现场探活没回时顶层跟着 `core` 走，读面就绪就报 `ok`；改口径时核过，
+  plant3d-web、plant-ui 都不读顶层。
 
 ### 4.2 `POST /api/v1/update/preview` — 手动更新预览
 - 映射：`AiosDBManager::preview_manual_update(project)`（只读，可能刷新扫描观察字段，故用 POST）。
