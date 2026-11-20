@@ -7,176 +7,183 @@
 标记：`[P]` = 可与同阶段其它 `[P]` 并行（不同文件、无依赖）；`[USn]` = 对应 spec 的用户故事。
 测试任务先写、先红，再做对应实现（宪法 VI）。
 
+完成情况（2026-11-20）：Phase 1–2g 全部完成、两仓本地提交（未推送）；Phase 3 未开始，等用户点头。勾选时逐条核对过
+任务点名的测试与代码；实际名字或位置与任务写法不同的，在该条末尾注明。
+
 ## Phase 1：gen-model 服务端
 
 ### 回归（先红）
 
-- [ ] T001 [P] [US5] `src/web_service/room_membership_api.rs`：`merge_keeps_two_rooms_sharing_a_room_num`——同房号两间房给两行。
+- [x] T001 [P] [US5] `src/web_service/room_membership_api.rs`：`merge_keeps_two_rooms_sharing_a_room_num`——同房号两间房给两行。
   按 `room_num` 去重的现代码会红（FR-003）。
-- [ ] T002 [P] [US5] `src/web_service/room_membership_api.rs`：`missing_strength_stays_null_and_sorts_weakest`——边上没有
+- [x] T002 [P] [US5] `src/web_service/room_membership_api.rs`：`missing_strength_stays_null_and_sorts_weakest`——边上没有
   `inside_count` / `center_dist` 时答 `null`、排在有值的后面。记 0 的现代码会红（FR-008）。
-- [ ] T003 [P] [US5] `src/web_service/room_membership_api.rs`：`unparsable_edge_row_fails_whole_request`——`mem://` 库放一条
+- [x] T003 [P] [US5] `src/web_service/room_membership_api.rs`：`unparsable_edge_row_fails_whole_request`——`mem://` 库放一条
   字段类型不对的 `room_relate`，整次 `Err` 且消息点名该记录（FR-010）。
-- [ ] T004 [P] [US2] `src/web_service/room_membership_api.rs`：`settled_verdict` 纯函数表驱动测——生成根 无 / 判不了、凭证
-  未覆盖 / 判不了、欠账 含本库 / 评估不出 / 不含，逐格对期望的 `settled` 与原因（FR-006）。
-- [ ] T005 [P] [US1] `src/web_service/room_membership_api.rs`：答复序列化断言——`caliber` / `source` / `status` / `settled` /
+- [x] T004 [P] [US2] `src/web_service/room_membership_api.rs`：`settled_verdict` 纯函数表驱动测——生成根 无 / 判不了、凭证
+  未覆盖 / 判不了、欠账 含本库 / 评估不出 / 不含，逐格对期望的 `settled` 与原因（FR-006）。实际名：纯函数 `settled_for_root`、
+  测试 `settled_follows_credential_and_room_debt`。
+- [x] T005 [P] [US1] `src/web_service/room_membership_api.rs`：答复序列化断言——`caliber` / `source` / `status` / `settled` /
   `memberships` 恒出现，`settled: null` 照写，`reason` / `settled_reason` 为空时不出现（FR-004、FR-005、FR-006）。
-- [ ] T006 [P] [US1] `src/web_service/handlers.rs`：源码形状断言——`element_rooms` 不含 `StatusCode::CONFLICT`、调
-  `rooms_availability()`；`room_membership_error` 不再产出 `updating`（FR-005）。
+- [x] T006 [P] [US1] `src/web_service/handlers.rs`：源码形状断言——`element_rooms` 不含 `StatusCode::CONFLICT`、调
+  `rooms_availability()`；`room_membership_error` 不再产出 `updating`（FR-005）。实际放在 `room_membership_api.rs`
+  （`handler_answers_room_status_in_200_not_409`），`room_membership_error` 整个删掉了。
 - （保留）分支已有的 `durable_edges_reach_every_room_of_direct_members` 与 SQL 形状测（`anc CONTAINS`、无 `pe_owner`、
   `array::flatten`）继续看住 FR-002 / FR-011；口径改为全部后代后由 T034 接替。
 
 ### 实现
 
-- [ ] T007 [US5] `src/web_service/room_membership_api.rs`：`Edge` / `RoomMembership` 强度与 `room` / `room_code` 改 `Option`；
+- [x] T007 [US5] `src/web_service/room_membership_api.rs`：`Edge` / `RoomMembership` 强度与 `room` / `room_code` 改 `Option`；
   `read_edges_on` 去掉「缺就记 0」；任一行解不出整次失败（T002、T003 转绿）。
-- [ ] T008 [US5] `src/web_service/room_membership_api.rs`：流程改为「读边 → 面板查房间 → 按房间 refno 归并」，未在册面板单列、
+- [x] T008 [US5] `src/web_service/room_membership_api.rs`：流程改为「读边 → 面板查房间 → 按房间 refno 归并」，未在册面板单列、
   `room = null`（T001 转绿）。
-- [ ] T009 [US5] `src/web_service/room_membership_api.rs`、`src/web_service/handlers.rs`：房间名改用 `state.direct_tree` 的
+- [x] T009 [US5] `src/web_service/room_membership_api.rs`、`src/web_service/handlers.rs`：房间名改用 `state.direct_tree` 的
   `ElementAttributes::name_of`（与 `/spatial/rooms` 同源，`spawn_blocking`）；删 `resident_room_names()` 与 `room_names_sql`；
   两种形态都经 `room_code_of` 算房间码（FR-009）。
-- [ ] T010 [US2] `src/web_service/room_membership_api.rs`：`membership_settled`——`generation_root_of` →
+- [x] T010 [US2] `src/web_service/room_membership_api.rs`：`membership_settled`——`generation_root_of` →
   `model_coverage::generation_root_cache_current` → `room_recompute::owed_dbnums_in_scope`；判定在纯函数里，IO 在外层；
-  根串格式与 `generation_roots_cache_current` 现有调用方一致（T004 转绿）。
-- [ ] T011 [US2] `src/data_interface/room_read_through.rs`：读透形态的 `RoomNotReady` → `settled: false`、无生成根 →
+  根串格式与 `generation_roots_cache_current` 现有调用方一致（T004 转绿）。实际名 `durable_settled`；Phase 2b 起按
+  `generation_roots_in_subtree` 逐根判（T038）。
+- [x] T011 [US2] `src/data_interface/room_read_through.rs`：读透形态的 `RoomNotReady` → `settled: false`、无生成根 →
   `settled: null`，交给答复，不再作为错误上抛（FR-006）。
-- [ ] T012 [US1] `src/web_service/handlers.rs`：去掉 409 门；接 `rooms_availability()`；两种形态都取 `state.direct_tree`；组装
+- [x] T012 [US1] `src/web_service/handlers.rs`：去掉 409 门；接 `rooms_availability()`；两种形态都取 `state.direct_tree`；组装
   `ElementRoomsReply`；核对 400 带包封、404 `not_found` 只在内存形态出现（T005、T006 转绿；FR-001、FR-007）。
-- [ ] T013 [P] [US3] `docs/specs/web-service-api.md` §4.13.8、`changelog.md`：契约、口径、认旧后端（FR-012）。
-- [ ] T014 门禁：`rustfmt` 改过的文件 → 定向 `cargo test`（`room_membership`、`room_read_through`、`spatial_rooms`）→ `cargo check`。
+- [x] T013 [P] [US3] `docs/specs/web-service-api.md` §4.13.8、`changelog.md`：契约、口径、认旧后端（FR-012）。
+- [x] T014 门禁：`rustfmt` 改过的文件 → 定向 `cargo test`（`room_membership`、`room_read_through`、`spatial_rooms`）→ `cargo check`。
 
 ## Phase 2：plant-ui 客户端
 
 ### 回归（先红）
 
-- [ ] T015 [P] [US3] `crates/plant-ui-app/src/model_update_api.rs`：404 / 405 且包体不是错误包封 → `code = route_missing`；带包封
+- [x] T015 [P] [US3] `crates/plant-ui-app/src/model_update_api.rs`：404 / 405 且包体不是错误包封 → `code = route_missing`；带包封
   的 404 → `not_found`；`endpoint_missing()` 对两者的旧结果不变（FR-104）。
-- [ ] T016 [P] [US3] `crates/plant-ui-app/src/data.rs`：`classify_element_rooms` 七种结果表驱动测——没有路由、没有 `caliber`、
+- [x] T016 [P] [US3] `crates/plant-ui-app/src/data.rs`：`classify_element_rooms` 七种结果表驱动测——没有路由、没有 `caliber`、
   `status` 非 ready、`settled` false / null、带包封 `not_found`（含 refno 里带 `405` 的消息）、其它错误、成功（空列表 = 不在
-  任何房间）；另加「一行解析不了 → 整次失败并点名」（FR-103、FR-105）。
-- [ ] T017 [P] [US1] `crates/plant-ui-app/src/data.rs`：源码形状——`Req::ElementRooms` 分支只调 `face.element_rooms`、不含
+  任何房间）；另加「一行解析不了 → 整次失败并点名」（FR-103、FR-105）。测试名
+  `element_room_replies_are_classified_by_structure`。
+- [x] T017 [P] [US1] `crates/plant-ui-app/src/data.rs`：源码形状——`Req::ElementRooms` 分支只调 `face.element_rooms`、不含
   `require_mirror_feature`；`data_rs_reads_only_through_read_face` 的禁单加 `model_update_api::element_rooms(`、
-  `plant_ui_data::room::element_rooms(`（FR-101、FR-102）。
-- [ ] T018 [P] [US6] `crates/plant-ui-app/src/main.rs`：`accept_rooms_reply(primary, latest_seq, refno, seq)` 表驱动测（FR-106）。
+  `plant_ui_data::room::element_rooms(`（FR-101、FR-102）。分支形状由 `element_rooms_go_through_the_read_face_only` 看住。
+- [x] T018 [P] [US6] `crates/plant-ui-app/src/main.rs`：`accept_rooms_reply(primary, latest_seq, refno, seq)` 表驱动测（FR-106）。
 
 ### 实现
 
-- [ ] T019 [US3] `crates/plant-ui-app/src/model_update_api.rs`：`route_missing`；`ElementRoomsReply`（全 `#[serde(default)]`）；
+- [x] T019 [US3] `crates/plant-ui-app/src/model_update_api.rs`：`route_missing`；`ElementRoomsReply`（全 `#[serde(default)]`）；
   `element_rooms` 返回类型化答复；`element_attributes` 的 `contains("405")` 改认 `route_missing`（T015 转绿）。
-- [ ] T020 [US1] `crates/plant-ui-app/src/read_face/mod.rs`、`service.rs`、`store.rs`：`ReadFace::element_rooms`；Service 问接口，
+- [x] T020 [US1] `crates/plant-ui-app/src/read_face/mod.rs`、`service.rs`、`store.rs`：`ReadFace::element_rooms`；Service 问接口，
   Store 先 `plant_ui_data::connect()` 再 `plant_ui_data::room::element_rooms`——**不过镜像门**：镜像门要问模型服务的
   `/health`，违反库供数不碰模型服务（`store_face_never_touches_the_service`，禁单加 `require_mirror_feature`、
   期望单加 `plant_ui_data::room::element_rooms(`）；改写文件头里「房间只有库一条路」（FR-101、FR-102、FR-108）。
-- [ ] T021 [US1] `crates/plant-ui-app/src/data.rs`：`Req::ElementRooms { refno, seq }` 走读面；分型纯函数；删 `eprintln!`
+- [x] T021 [US1] `crates/plant-ui-app/src/data.rs`：`Req::ElementRooms { refno, seq }` 走读面；分型纯函数；删 `eprintln!`
   （T016、T017 转绿）。`require_mirror_feature` 保持私有（T020 不再用它）。
-- [ ] T022 [P] [US2] [US5] `crates/plant-ui/src/vm.rs`、`crates/plant-ui/src/workbench/room.rs`、`crates/plant-ui/src/workbench/tree.rs`、
+- [x] T022 [P] [US2] [US5] `crates/plant-ui/src/vm.rs`、`crates/plant-ui/src/workbench/room.rs`、`crates/plant-ui/src/workbench/tree.rs`、
   `crates/plant-ui-data/src/room.rs`：`RoomVm::Pending { refno, reason }`、`RoomVm::Unavailable { refno, reason }`（带构件号：
   右键可以落在多选集里非主选中的行上，子菜单只在问的那一行上画它们，重试只对主选中有效）；页签与「查看所属房间」
   子菜单画 Pending / Unavailable，都带「重试」。`RoomRelation` / `RoomRelationVm` 的 `inside_count` / `center_dist` 改
   `Option`，缺席显示「—」不补 0（US5-3，`missing_strength_reads_as_blank_not_zero`）；房间为空的行写「房间不明
   （面板不在册或共用墙）」。
-- [ ] T023 [US6] `crates/plant-ui-app/src/main.rs`：`rooms_seq`；采纳判定；`RoomsOutcome` → `RoomVm`；Failed / Unavailable 写界面日志
+- [x] T023 [US6] `crates/plant-ui-app/src/main.rs`：`rooms_seq`；采纳判定；`RoomsOutcome` → `RoomVm`；Failed / Unavailable 写界面日志
   （T018 转绿；FR-105、FR-106、FR-107）。
-- [ ] T024 [P] [US4] `crates/plant-ui-app/src/read_face/parity.rs`：加房间归属一项（两面比房间集合）。
-- [ ] T025 [P] `docs/adr/0035-element-rooms-are-a-read-face-read.md`、`CHANGELOG.md`。
-- [ ] T026 门禁：`rustfmt` → 定向 `cargo test -p plant-ui-app`、`cargo test -p plant-ui` → `cargo check`（native 与 wasm32）。
+- [x] T024 [P] [US4] `crates/plant-ui-app/src/read_face/parity.rs`：加房间归属一项（两面比房间集合）。
+- [x] T025 [P] `docs/adr/0035-element-rooms-are-a-read-face-read.md`、`CHANGELOG.md`。
+- [x] T026 门禁：`rustfmt` → 定向 `cargo test -p plant-ui-app`、`cargo test -p plant-ui` → `cargo check`（native 与 wasm32）。
 
 ## Phase 2b：口径改为「自身 + 全部后代」（方案复审，2026-11-20）
 
 ### 回归（先红）
 
-- [ ] T034 [P] [US1] gen-model `src/web_service/room_membership_api.rs`：`durable_edges_reach_every_room_of_descendants`——
+- [x] T034 [P] [US1] gen-model `src/web_service/room_membership_api.rs`：`durable_edges_reach_every_room_of_descendants`——
   PIPE → BRAN → 阀门 → 阀门子件，孙辈的边要到（按 `anc[1]` 只取直接成员会红）；SQL 形状改断言 `anc CONTAINS`、无 `anc[1]`；
   `settled_over_roots_needs_every_root`；`hierarchy_containers_are_refused_with_the_container_code`（FR-002、FR-006）。
-- [ ] T035 [P] [US1] gen-model `src/data_interface/room_read_through.rs`：`descendants_join_only_when_asked`——孙辈记录要进来，
+- [x] T035 [P] [US1] gen-model `src/data_interface/room_read_through.rs`：`descendants_join_only_when_asked`——孙辈记录要进来，
   选 PIPE 要收到全部后代（只认 `ancestors[1]` 会红）。
-- [ ] T036 [P] [US3] plant-ui `crates/plant-ui-app/src/data.rs`：`classify_element_rooms` 加两格——`caliber` 是
+- [x] T036 [P] [US3] plant-ui `crates/plant-ui-app/src/data.rs`：`classify_element_rooms` 加两格——`caliber` 是
   `self_and_direct_members` → 升级注释；带包封的 422 `container` → 注释写服务端原话（FR-103）。
-- [ ] T037 [P] [US4] plant-ui `crates/plant-ui-data/src/room.rs`：库供数 SQL 形状测（`anc CONTAINS`、无 `pe_owner`、
+- [x] T037 [P] [US4] plant-ui `crates/plant-ui-data/src/room.rs`：库供数 SQL 形状测（`anc CONTAINS`、无 `pe_owner`、
   取边与服务端同写 `array::flatten(($targets)<-room_relate)`、无 `FROM $targets`、先查类型）；`read_face/store.rs`：空结果判「判断不了」，不判「不在任何房间」（FR-101）。
 
 ### 实现
 
-- [ ] T038 [US1] gen-model：`edges_sql` 改 `anc CONTAINS`；`durable_settled` 按 `generation_roots_in_subtree` 逐根判、
+- [x] T038 [US1] gen-model：`edges_sql` 改 `anc CONTAINS`；`durable_settled` 按 `generation_roots_in_subtree` 逐根判、
   `settled_over_roots` 折叠；读透形态 `lookup_with_members` 逐根算再合并；`element_rooms` 先查类型，层级容器回
   `ContainerScope`，处理器映成 422 `container`；`caliber` = `self_and_descendants`（T034、T035 转绿）。
-- [ ] T039 [US4] plant-ui：`plant_ui_data::room::element_rooms` 改同口径并拒答层级容器；库供数空结果 → Unavailable；
+- [x] T039 [US4] plant-ui：`plant_ui_data::room::element_rooms` 改同口径并拒答层级容器；库供数空结果 → Unavailable；
   分型认新字面；对拍规则跟着改（T036、T037 转绿）。
-- [ ] T040 [P] 文档：gen-model `docs/specs/web-service-api.md` §4.13.8、`changelog.md`；plant-ui ADR-0035、`CHANGELOG.md`。
-- [ ] T041 门禁：同 T014 + T026。
+- [x] T040 [P] 文档：gen-model `docs/specs/web-service-api.md` §4.13.8、`changelog.md`；plant-ui ADR-0035、`CHANGELOG.md`。
+- [x] T041 门禁：同 T014 + T026。
 
 ## Phase 2c：实现审核（2026-11-20）
 
 ### 回归（先红）
 
-- [ ] T042 [P] [US2] gen-model `src/web_service/room_membership_api.rs`：`durable_settled_is_judged_before_edges_are_read`——
+- [x] T042 [P] [US2] gen-model `src/web_service/room_membership_api.rs`：`durable_settled_is_judged_before_edges_are_read`——
   `element_rooms` 的落盘分支先 `durable_settled(` 后 `durable_edges(`、不含 `join!`（现代码的 `try_join!` 会红，FR-013）。
-- [ ] T043 [P] [US5] plant-ui `crates/plant-ui-data/src/room.rs`：`old_edges_without_strength_merge_as_weakest_and_stay_blank`——
+- [x] T043 [P] [US5] plant-ui `crates/plant-ui-data/src/room.rs`：`old_edges_without_strength_merge_as_weakest_and_stay_blank`——
   强度两格缺的老边照样归并、留空、排在有强度的后面，同一间房有带强度的边就用那条（按 `u8` / `f32` 读的现代码编不过，FR-109）。
 
 ### 实现
 
-- [ ] T044 [US2] gen-model：`element_rooms` 落盘分支改成先 `durable_settled` 再 `durable_edges`（T042 转绿）。
-- [ ] T045 [US5] plant-ui：`plant_ui_data::room::element_rooms` 的边行强度两格改 `Option`，归并用「缺的算最弱」的比较
+- [x] T044 [US2] gen-model：`element_rooms` 落盘分支改成先 `durable_settled` 再 `durable_edges`（T042 转绿）。
+- [x] T045 [US5] plant-ui：`plant_ui_data::room::element_rooms` 的边行强度两格改 `Option`，归并用「缺的算最弱」的比较
   （与服务端 `strength_cmp` 同一规则），`RoomRelation` 直接收可空（T043 转绿）。
-- [ ] T046 [P] 文档：gen-model `docs/specs/web-service-api.md` §4.13.8（`settled: true` 时列表不早于判定所依据的那次提交）、
+- [x] T046 [P] 文档：gen-model `docs/specs/web-service-api.md` §4.13.8（`settled: true` 时列表不早于判定所依据的那次提交）、
   `changelog.md`；plant-ui ADR-0035 D4（去掉「库供数照旧总有值」）、`CHANGELOG.md`。
-- [ ] T047 门禁：同 T041。
+- [x] T047 门禁：同 T041。
 
 ## Phase 2d：还没算完时先画已有的行（复审第 3 条，2026-11-20）
 
 ### 回归（先红）
 
-- [ ] T048 [P] [US2] plant-ui `crates/plant-ui-app/src/data.rs`：`element_room_replies_are_classified_by_structure` 加两例——
+- [x] T048 [P] [US2] plant-ui `crates/plant-ui-app/src/data.rs`：`element_room_replies_are_classified_by_structure` 加两例——
   `settled` 非 `true` 而带行时 `Pending` 里带出这些行（现代码只回原因，编不过），带坏行时整次失败（FR-110 / FR-105）。
-- [ ] T049 [P] [US2] plant-ui `crates/plant-ui/src/workbench/room.rs`、`tree.rs`：无头渲染——页签与右键子菜单对带行的
+- [x] T049 [P] [US2] plant-ui `crates/plant-ui/src/workbench/room.rs`、`tree.rs`：无头渲染——页签与右键子菜单对带行的
   「还没有结论」画出房号与「可能不全或已过时」、不出「主归属」；有结论时首行照标「主归属」（FR-110）。
 
 ### 实现
 
-- [ ] T050 [US2] plant-ui：`RoomsOutcome::Pending { reason, partial }`、`RoomVm::Pending { refno, reason, partial }`；分型在
+- [x] T050 [US2] plant-ui：`RoomsOutcome::Pending { reason, partial }`、`RoomVm::Pending { refno, reason, partial }`；分型在
   `settled` 非 `true` 时也解 `memberships`；页签与右键子菜单照画并标明、不标主归属、子菜单不给「显示房间模型」；
   属性面板芯片与对拍的判法不变，对拍「没给出结论」的说明里带上已有行数；`begin_query` 不拿这份列表当占位
   （T048、T049 转绿）。
-- [ ] T051 [P] 文档：gen-model `docs/specs/web-service-api.md` §4.13.8（`settled` 非 `true` 时 `memberships` 照样是读到的边）、
+- [x] T051 [P] 文档：gen-model `docs/specs/web-service-api.md` §4.13.8（`settled` 非 `true` 时 `memberships` 照样是读到的边）、
   `changelog.md`；plant-ui ADR-0035（D2、D3、新 D6）、`CHANGELOG.md`。
-- [ ] T052 门禁：gen-model 只改文档，只跑 plant-ui 三步（`ui-test`、`ui-check-wasm`、`ui-check`）。
+- [x] T052 门禁：gen-model 只改文档，只跑 plant-ui 三步（`ui-test`、`ui-check-wasm`、`ui-check`）。
 
 ## Phase 2e：重试只重问归属（复审第 6 条，2026-11-20）
 
 ### 回归（先红）
 
-- [ ] T053 [US2] plant-ui `crates/plant-ui-app/src/main.rs`：`retrying_rooms_only_reasks_membership`——`Cmd::RetryRooms` 与
+- [x] T053 [US2] plant-ui `crates/plant-ui-app/src/main.rs`：`retrying_rooms_only_reasks_membership`——`Cmd::RetryRooms` 与
   `Cmd::ShowRooms` 的处置分支（去掉注释行）只调 `ask_rooms`，不出现 `refetch_rooms`、`ask_panel_room`、`panel_room_asked`
   （现代码的 `RetryRooms` 走 `refetch_rooms`，会红，FR-111）。
 
 ### 实现
 
-- [ ] T054 [US2] plant-ui：`Cmd::RetryRooms` 改调 `ask_rooms`（T053 转绿）；`refetch_rooms` 只留给主选中变化与取回工作完成。
-- [ ] T055 [P] 文档：plant-ui ADR-0035（D3、后果、实施约束）、`CHANGELOG.md`。
-- [ ] T056 门禁：同 T052。
+- [x] T054 [US2] plant-ui：`Cmd::RetryRooms` 改调 `ask_rooms`（T053 转绿）；`refetch_rooms` 只留给主选中变化与取回工作完成。
+- [x] T055 [P] 文档：plant-ui ADR-0035（D3、后果、实施约束）、`CHANGELOG.md`。
+- [x] T056 门禁：同 T052。
 
 ## Phase 2f：房间详情遇老边（FR-112，2026-11-20）
 
 ### 回归（先红）
 
-- [ ] T057 [US5] plant-ui `crates/plant-ui-data/src/room.rs`：`room_members_with_old_edges_rank_last_and_stay_blank`——房间成员边
+- [x] T057 [US5] plant-ui `crates/plant-ui-data/src/room.rs`：`room_members_with_old_edges_rank_last_and_stay_blank`——房间成员边
   里有老边时照样归并、留空、排在有强度的成员后面，同一构件有带强度的边就用那条（按 `u8` / `f32` 读的现代码编不过，FR-112）。
 
 ### 实现
 
-- [ ] T058 [US5] plant-ui：`room_detail` 的成员边按 `Option` 读，归并与排序抽成 `rank_members`、用 `optional_strength_cmp`；
+- [x] T058 [US5] plant-ui：`room_detail` 的成员边按 `Option` 读，归并与排序抽成 `rank_members`、用 `optional_strength_cmp`；
   `RoomMemberPreview` / `RoomMemberVm` 的 `inside_count` 改可空，成员行用 `format_inside`（缺了显示「—」）；删掉只按非空
   比的 `strength_cmp`。
-- [ ] T059 [P] 文档：plant-ui ADR-0035（D4、后果第 8 条、实施约束）、`CHANGELOG.md`；gen-model `changelog.md` 的 plant-ui 验证数。
-- [ ] T060 门禁：同 T052。
+- [x] T059 [P] 文档：plant-ui ADR-0035（D4、后果第 8 条、实施约束）、`CHANGELOG.md`；gen-model `changelog.md` 的 plant-ui 验证数。
+- [x] T060 门禁：同 T052。
 
 ## Phase 2g：真库探针的排序检查（推送前自查，2026-11-20）
 
-- [ ] T061 [US5] plant-ui `crates/plant-ui-data/tests/room_probe.rs`：归属排序检查按 FR-109 同一规则——缺的距离算最弱；
+- [x] T061 [US5] plant-ui `crates/plant-ui-data/tests/room_probe.rs`：归属排序检查按 FR-109 同一规则——缺的距离算最弱；
   `Option` 自带的序把 `None` 当最小，原写法在有顶点数、没距离的边上误报。探针要本机库、门禁里只编不跑，不另设先红；
   规则本身由 `old_edges_without_strength_merge_as_weakest_and_stay_blank` 钉住。
-- [ ] T062 门禁：同 T052。
+- [x] T062 门禁：同 T052。
 
 ## Phase 3：真机（AMS rocksdb 站点，编译前先问）
 
