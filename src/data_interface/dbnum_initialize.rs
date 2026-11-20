@@ -429,7 +429,7 @@ pub(crate) async fn initialize(
 ///
 /// 库连接断了就不清（ADR-104）：lane 的账里记着断开，或探活此刻判断开——清不动，只会挂在断了的连接上；
 /// 写入标记仍是 writing，库回来以后整库重来。清库途中才断开的这里接不住，要靠外层的
-/// [`crate::sul_db_link::on_link`]。
+/// [`bounded_by_link`]。
 async fn wipe_and_bail<T>(
     db: &Surreal<Any>,
     link: &LinkHandle,
@@ -451,6 +451,34 @@ async fn wipe_and_bail<T>(
     println!("{file_name}: 初始化失败，清库后重来（dbnum={dbnum}）: {summary}");
     baseline_ingest::wipe_after_failure_on(db, dbnum).await?;
     anyhow::bail!("dbnum={dbnum} 初始化失败: {summary}")
+}
+
+/// 整库初始化的外壳（ADR-104 决定 3）：整段与库连接竞速，常驻探活判断开就丢下内层、直接失败，
+/// 不等哪一步挂到库回来。内层已起的写者自己会停；写入标记仍是 writing，库回来以后整库重来。
+///
+/// 内层没走到不清库的出口（[`baseline_ingest::stop_without_wipe`]）就被截断时，这里补记一次断库停下，
+/// 批次收尾才认得、不去收标记；错误上补一句怎么解除，和那个出口同一个说法。内层自己从那个出口
+/// 停下的原样返回。
+pub(crate) async fn bounded_by_link<T>(
+    link: &LinkHandle,
+    dbnum: u32,
+    inner: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let stops_before = baseline_ingest::link_lost_stops(dbnum);
+    let what = format!("dbnum={dbnum} 整库初始化");
+    match crate::sul_db_link::on_link(link, &what, inner).await {
+        Err(error)
+            if crate::sul_db_link::is_link_lost(&error)
+                && baseline_ingest::link_lost_stops(dbnum) == stops_before =>
+        {
+            baseline_ingest::note_link_lost_stop(dbnum);
+            Err(error.context(format!(
+                "dbnum={dbnum} 整库初始化停下：库连接断了，写入标记仍是 writing；\
+                 库恢复后人工执行这个库或重启后端，整库重来"
+            )))
+        }
+        outcome => outcome,
+    }
 }
 
 /// 属性半边：叶子文件流进属性 lane；叶子缺号时母库整库再流一遍（`Fresh`，已有行赢）。
@@ -1223,5 +1251,59 @@ mod tests {
                     "连着、账里也没记：照旧清库"
                 );
             });
+    }
+
+    /// ADR-104 决定 3：整库初始化的外壳。断开先到就丢下内层、直接失败，补记一次断库停下（批次收尾靠它
+    /// 不去收标记）、错误上写明怎么解除；内层自己从不清库的出口停下的不重记、不改话；连着时原样返回。
+    #[tokio::test]
+    async fn the_initialization_shell_drops_the_inner_when_the_link_is_lost() {
+        use super::{LinkHandle, bounded_by_link};
+        use crate::sul_db_link::{LinkLost, SETTLE, is_link_lost};
+        use crate::versioned_db::baseline_ingest::{link_lost_stops, stop_without_wipe};
+        const DBNUM: u32 = 7953;
+        let (link, manual) = LinkHandle::manual(SETTLE);
+        let before = link_lost_stops(DBNUM);
+
+        manual.up();
+        assert_eq!(
+            bounded_by_link(&link, DBNUM, async { Ok(7) }).await.unwrap(),
+            7
+        );
+        let error = bounded_by_link::<()>(&link, DBNUM, async { anyhow::bail!("核对不过") })
+            .await
+            .unwrap_err();
+        assert!(!is_link_lost(&error), "{error:#}");
+        assert_eq!(link_lost_stops(DBNUM), before, "连着时不记");
+
+        let error = bounded_by_link::<()>(&link, DBNUM, async {
+            let lost = LinkLost {
+                since: None,
+                misses: 3,
+                what: "失败出口".to_string(),
+            };
+            Err(stop_without_wipe("初始化", "x", DBNUM, lost, "s"))
+        })
+        .await
+        .unwrap_err();
+        assert!(is_link_lost(&error), "{error:#}");
+        assert_eq!(link_lost_stops(DBNUM), before + 1, "内层出口记过的不重记");
+        assert!(
+            !format!("{error:#}").contains("整库初始化停下"),
+            "{error:#}"
+        );
+
+        manual.down();
+        let error = bounded_by_link::<()>(&link, DBNUM, std::future::pending())
+            .await
+            .unwrap_err();
+        assert!(is_link_lost(&error), "{error:#}");
+        assert_eq!(link_lost_stops(DBNUM), before + 2, "外壳截断的补记一次");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("dbnum=7953 整库初始化停下")
+                && text.contains("写入标记仍是 writing")
+                && text.contains("人工执行这个库或重启后端"),
+            "{text}"
+        );
     }
 }
