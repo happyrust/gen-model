@@ -1,0 +1,18 @@
+-- 登记: D2-pltfrm-move（CT-D2 / CT-A3；GitHub #330；Core3D.dll P23 平台名词 PLTFRM 移位）
+-- 语义: 仅平移 P23 平台名词 PLTFRM /AIOS-SUITE-T5-PLT1（BY E 500 WRT /*），不动其下钢板 PANE 自身记录；
+--   验证 P23 刚体排除口径及名下 PANE 网格整体 +500 E。
+-- expected_net: modified | restore 搭档: ida_gaps/pltfrm_move_restore.mac | 前置: ida_gaps/setup_p3.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-T5-PLTFRM-MOVE-APPLY-ALIVE
+/AIOS-SUITE-T5-PLT1
+Q REF
+Q NAME
+Q TYPE
+Q POS WRT /*
+BY E 500 WRT /*
+Q POS WRT /*
+/AIOS-SUITE-T5-PLT1-P1
+Q POS WRT /*
+SAVEWORK 'AIOS suite T5 ida_gaps/pltfrm_move apply: PLTFRM PLT1 BY E 500'
+$P SUITE-T5-PLTFRM-MOVE-APPLY-DONE
+ALPHA LOG END

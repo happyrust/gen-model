@@ -1,0 +1,439 @@
+{
+    "version":  1,
+    "owner":  "T5",
+    "topic":  "ida-gaps3",
+    "copy":  "ams",
+    "mdb":  "/ALL",
+    "sites":  [
+                  "/AIOS-SUITE-T5-P3"
+              ],
+    "setup":  [
+                  "ida_gaps/setup_p3.mac"
+              ],
+    "teardown":  [
+                     "ida_gaps/teardown_p3.mac"
+                 ],
+    "description":  "第三批增量测试（2026-11-20，见 GitHub #328/#329/#330）：清零全套 45 类变更类型中 3 个可在 AMS db8000 直接建模的 0 用例空白格（CT-D9 桥架分支、CT-A7 引用列表、CT-A8 带限定词属性写），并补齐 #329 剩余两条容器移位级联链（ZONE 移位同时触发跨区 CABLE.STAREF 与 RNODE.POSREF 几何随动）及 #330 P23 平台名词 PLTFRM 与闭合 6 面现代多面体 POLYHE 三态 RVM 真值。全部使用 run-owned 自建/副本元素，已于 2026-11-20 在 AMS 私有副本 E3D 3.1 TTY 全量跑通（27/27 pass，8000: 1171→1210）并归档 db8000 终稿（sesno 1210）。",
+    "cases":  [
+                  {
+                      "id":  "D9-cwbran-rpath-move",
+                      "situation":  "用户不动桥架分支 CWBRAN 自身属性，只将桥架路径点 POINTR 竖向抬升 300 mm（BY U 300 WRT /*），然后保存；再下移 300 mm 还原并保存。",
+                      "change_types":  [
+                                           "CT-D9",
+                                           "CT-A3",
+                                           "CT-D4"
+                                       ],
+                      "tickets":  [
+                                      "gen-model#333",
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/cwbran_rpath_move_apply.mac",
+                      "restore":  "ida_gaps/cwbran_rpath_move_restore.mac",
+                      "db":  8000,
+                      "expected_net":  "modified",
+                      "expect":  {
+                                     "sessions":  {
+                                                      "8000":  "apply 1174→1176，restore 1177→1179"
+                                                  },
+                                     "changed":  [
+                                                     "/AIOS-SUITE-T5-P3-PR-SRC2 位置：U 1200 -\u003e U 1500"
+                                                 ],
+                                     "rebuild":  [
+                                                     "/AIOS-SUITE-T5-P3-CWB-SRC（POINTR -\u003e RPATH -\u003e CWBRAN 跨两层上卷到桥架分支根）",
+                                                     "/AIOS-SUITE-T5-P3-CBL1（跨区 CABLE 经 EXTGEO.ENDREF -\u003e RN-DST2.POSREF -\u003e PR-SRC2 联动抬升 +300 mm）"
+                                                 ],
+                                     "remove":  [
+
+                                                ],
+                                     "untouched":  [
+                                                       "/AIOS-SUITE-T5-P3-CTRL-BOX",
+                                                       "/AIOS-SUITE-T5-POLYHE1",
+                                                       "/AIOS-SUITE-T5-PLT1-P1"
+                                                   ],
+                                     "geometry":  "E3D 实测（export 02/04/06，63 成员全解析）：/AIOS-SUITE-T5-P3-PR-SRC2 dAABB=(0,0,+300,0,0,+300)，且未触碰的跨区电缆 /AIOS-SUITE-T5-P3-CBL1 同步变更 dAABB=(-0.01,0,0,0,0,+300.00)（路由段顶高实测抬升 300 mm）；restore 后全 63 成员 0.00 mm 差异。",
+                                     "why":  "清零全套覆盖表 CT-D9（桥架分支）0 用例空白，同时以 E3D 真值实证 POINTR -\u003e RPATH -\u003e CWBRAN 上卷与跨区 POSREF -\u003e EXTGEO -\u003e CABLE 级联。"
+                                 },
+                      "status":  "macro_ok",
+                      "known_gap":  "gen-model#333",
+                      "evidence":  "T5/20261120-201846-t5-p3-6cases-rvm",
+                      "layers":  {
+                                     "tty":  "pass（8000: apply 1174→1176, restore 1177→1179）",
+                                     "rvm_truth":  "pass（export 02/04/06：PR-SRC2 与跨区 CBL1 同步 z_max +300.00 mm，restore 0.00 mm）",
+                                     "replay":  "已产本地 L2 骨架（基于 ams8000_0001.sesno1210）",
+                                     "l3":  "已知缺口（0.1.46 隔离后端 1190→1192 新捕获 #333：POSREF 命中下游 CWBRAN-DST 24384/34367，但未二次传播到 cable-endpoint cascade，跨区 CABLE 24384/34374 漏重建）"
+                                 }
+                  },
+                  {
+                      "id":  "D10-zone-move-cable-posref",
+                      "situation":  "用户只平移源容器 ZONE /AIOS-SUITE-T5-P3-Z-SRC（BY E 500 WRT /*），不动其下 EQUI/ELCONN/CWBRAN/POINTR 记录，也不动另一区 Z-DST 的 CABLE 与 RNODE，然后保存；再移回原位并保存。",
+                      "change_types":  [
+                                           "CT-D10",
+                                           "CT-D6",
+                                           "CT-A6",
+                                           "CT-A3"
+                                       ],
+                      "tickets":  [
+                                      "gen-model#329",
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/zone_move_cable_posref_apply.mac",
+                      "restore":  "ida_gaps/zone_move_cable_posref_restore.mac",
+                      "db":  8000,
+                      "expected_net":  "modified",
+                      "expect":  {
+                                     "sessions":  {
+                                                      "8000":  "apply 1180→1182，restore 1183→1185"
+                                                  },
+                                     "changed":  [
+                                                     "/AIOS-SUITE-T5-P3-Z-SRC 位置：E 0 -\u003e E 500（子孙 EC-SRC 与 PR-SRC1 世界坐标由 E 182000 同步变为 E 182500）"
+                                                 ],
+                                     "rebuild":  [
+                                                     "/AIOS-SUITE-T5-P3-EQ-SRC（容器子树移位）",
+                                                     "/AIOS-SUITE-T5-P3-CWB-SRC（容器子树移位）",
+                                                     "/AIOS-SUITE-T5-P3-CBL1（跨区 CABLE.STAREF 指向 Z-SRC 下 ELCONN 且 EXTGEO 指向跨区 POSREF 路由点，#329 电缆端点与 POSREF 容器移位双级联）"
+                                                 ],
+                                     "remove":  [
+
+                                                ],
+                                     "untouched":  [
+                                                       "/AIOS-SUITE-T5-P3-CTRL-BOX",
+                                                       "/AIOS-SUITE-T5-POLYHE1",
+                                                       "/AIOS-SUITE-T5-PLT1-P1",
+                                                       "/AIOS-SUITE-T5-P3-EQ-DST-B1"
+                                                   ],
+                                     "geometry":  "E3D 实测（export 06/08/10，63 成员全解析）：Z-SRC 下 EQ-SRC-B1、PR-SRC1、PR-SRC2 均精确 +500.00 E；未触碰的跨区 /AIOS-SUITE-T5-P3-CBL1 三段 Line 中第 1 段（STAREF-\u003eEC-SRC）x_max 182001.28→182501.28（+500.00 mm）、第 2 段（EXTGEO-\u003eRN-DST2.POSREF-\u003ePR-SRC2）x_max 185001.28→185501.28（+500.00 mm）、第 3 段（未动 EC-DST）188001.25 不变；restore 后全 63 成员 0.00 mm 差异。",
+                                     "why":  "单窗 E3D 真值同时钉死 #329 剩余两条容器移位漏级联路径（ZONE-\u003eEQUI-\u003eELCONN\u003c-CABLE.STAREF 与 ZONE-\u003eCWBRAN-\u003ePOINTR\u003c-RNODE.POSREF），并补齐 T1-cable.json not_encoded 的端点设备移位空白。"
+                                 },
+                      "status":  "macro_ok",
+                      "known_gap":  "gen-model#329",
+                      "evidence":  "T5/20261120-201846-t5-p3-6cases-rvm",
+                      "layers":  {
+                                     "tty":  "pass（8000: apply 1180→1182, restore 1183→1185；EC-SRC 与 PR-SRC1 世界坐标 +500 E）",
+                                     "rvm_truth":  "pass（export 06/08/10：跨区 CBL1 第 1/2 路由段 x_max 实测精确 +500.00 mm，第 3 段不变，restore 0.00 mm）",
+                                     "replay":  "已产本地 L2 骨架（基于 ams8000_0001.sesno1210）",
+                                     "l3":  "已知缺口（0.1.46 隔离后端 1188→1190 实锤复现 #329：仅移 ZONE Z-SRC 时 cable-endpoint sources=0、design-reference edges=[]，跨区 CABLE 与 CWBRAN-DST 双双漏重建，且 CWBRAN-SRC 误走 transform）"
+                                 }
+                  },
+                  {
+                      "id":  "A7-reflist-routnd-change",
+                      "situation":  "用户仅修改电缆 CABLE 的引用列表属性 ROUTND（从两项 /RN-DST1 /RN-DST2 改为一项 /RN-DST1），不动其他属性，然后保存；再改回两项并保存。",
+                      "change_types":  [
+                                           "CT-A7",
+                                           "CT-D6"
+                                       ],
+                      "tickets":  [
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/reflist_routnd_apply.mac",
+                      "restore":  "ida_gaps/reflist_routnd_restore.mac",
+                      "db":  8000,
+                      "expected_net":  "modified",
+                      "expect":  {
+                                     "sessions":  {
+                                                      "8000":  "apply 1186→1188，restore 1189→1191"
+                                                  },
+                                     "changed":  [
+                                                     "/AIOS-SUITE-T5-P3-CBL1 ROUTND：2 项 (/RN-DST1, /RN-DST2) -\u003e 1 项 (/RN-DST1)"
+                                                 ],
+                                     "rebuild":  [
+                                                     "/AIOS-SUITE-T5-P3-CBL1（引用列表属性 ROUTND 变更，对照 INC-T01 普通属性分类口径）"
+                                                 ],
+                                     "remove":  [
+
+                                                ],
+                                     "untouched":  [
+                                                       "/AIOS-SUITE-T5-P3-CTRL-BOX",
+                                                       "/AIOS-SUITE-T5-POLYHE1",
+                                                       "/AIOS-SUITE-T5-PLT1-P1"
+                                                   ],
+                                     "geometry":  "E3D 实测（export 10/12/14，63 成员全解析）：ROUTND 列表由 2 项改为 1 项并真实落库（+2 会话），RVM 几何由 EXTGEO 驱动、全 63 成员 0 差异；restore 还原回 2 项列表，0 差异。",
+                                     "why":  "清零全套覆盖表 CT-A7（引用列表 PostSetRefListAttribute）0 用例空白，为 INC-T01 补齐 E3D 真值宏对与会话记录。"
+                                 },
+                      "status":  "macro_ok",
+                      "known_gap":  null,
+                      "evidence":  "T5/20261120-201846-t5-p3-6cases-rvm",
+                      "layers":  {
+                                     "tty":  "pass（8000: apply 1186→1188, restore 1189→1191；Q ROUTND 2 项-\u003e1 项-\u003e2 项）",
+                                     "rvm_truth":  "pass（export 10/12/14：全 63 成员 0 差异）",
+                                     "replay":  "已产本地 L2 骨架（基于 ams8000_0001.sesno1210）",
+                                     "l3":  "过（0.1.46 隔离后端实时跟库 1193→1195：ROUTND 落 unread_attribute=1 精准放行、units=0、advance=1000，与 E3D 0 几何差异一致）"
+                                 }
+                  },
+                  {
+                      "id":  "A8-qualified-spre-clear",
+                      "situation":  "用户将 run-owned 桥架支管副本第一个弯头 BEND 1 的带限定词规格引用 SPRE 清空为 =0/0（Nulref），然后保存；再写回原规格 /ACP1000-Trough/ACP1000-TBR:50 并保存。",
+                      "change_types":  [
+                                           "CT-A8",
+                                           "CT-A6",
+                                           "CT-C2"
+                                       ],
+                      "tickets":  [
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/qualified_spre_clear_apply.mac",
+                      "restore":  "ida_gaps/qualified_spre_clear_restore.mac",
+                      "db":  8000,
+                      "expected_net":  "modified",
+                      "expect":  {
+                                     "sessions":  {
+                                                      "8000":  "apply 1192→1194，restore 1195→1197"
+                                                  },
+                                     "changed":  [
+                                                     "/AIOS-SUITE-T5-P3-BRAN-B1 SPRE：/ACP1000-Trough/ACP1000-TBR:50 -\u003e Nulref (=0/0)"
+                                                 ],
+                                     "rebuild":  [
+                                                     "/AIOS-SUITE-T5-P3-BRAN（带限定词 SPRE 清空至 Nulref，整条分支重建）"
+                                                 ],
+                                     "remove":  [
+
+                                                ],
+                                     "untouched":  [
+                                                       "/AIOS-SUITE-T5-P3-CTRL-BOX",
+                                                       "/AIOS-SUITE-T5-POLYHE1",
+                                                       "/AIOS-SUITE-T5-PLT1-P1"
+                                                   ],
+                                     "geometry":  "E3D 实测（export 14/16/18，63 成员全解析）：清空 SPRE 后仅 /AIOS-SUITE-T5-P3-BRAN-B1 几何变化 dAABB=(+15.39, +21.58, -0.01, -16.49, -22.36, -29.99)；restore 写回 TBR:50 后全 63 成员 0.00 mm 差异。",
+                                     "why":  "清零 manifest.d 中 CT-A8（带限定词写，对照 round3 P84）0 用例空白，并取得带实测几何变化的 E3D 三态 RVM 真值。"
+                                 },
+                      "status":  "macro_ok",
+                      "known_gap":  null,
+                      "evidence":  "T5/20261120-201846-t5-p3-6cases-rvm",
+                      "layers":  {
+                                     "tty":  "pass（8000: apply 1192→1194, restore 1195→1197；Q SPRE TBR:50 -\u003e Nulref -\u003e TBR:50）",
+                                     "rvm_truth":  "pass（export 14/16/18：仅 BRAN-B1 几何收缩，restore 0.00 mm）",
+                                     "replay":  "已产本地 L2 骨架（基于 ams8000_0001.sesno1210）",
+                                     "l3":  "过（0.1.46 隔离后端实时跟库 1192→1193：BRAN 24384/34378 走 regen，拒绝刚体 SPAMAP/SPRE 变了）"
+                                 }
+                  },
+                  {
+                      "id":  "D2-pltfrm-move",
+                      "situation":  "用户仅平移 P23 平台名词 PLTFRM /AIOS-SUITE-T5-PLT1（BY E 500 WRT /*），不动其下钢板 PANE 记录，然后保存；再移回原位并保存。",
+                      "change_types":  [
+                                           "CT-D2",
+                                           "CT-A3"
+                                       ],
+                      "tickets":  [
+                                      "gen-model#330",
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/pltfrm_move_apply.mac",
+                      "restore":  "ida_gaps/pltfrm_move_restore.mac",
+                      "db":  8000,
+                      "expected_net":  "modified",
+                      "expect":  {
+                                     "sessions":  {
+                                                      "8000":  "apply 1198→1199，restore 1200→1202"
+                                                  },
+                                     "changed":  [
+                                                     "/AIOS-SUITE-T5-PLT1 位置：E 178000 -\u003e E 178500（子 PANE 世界坐标保持 E 0 N 0 U 0）"
+                                                 ],
+                                     "rebuild":  [
+                                                     "/AIOS-SUITE-T5-PLT1（P23 平台容器移位实证：E3D 中 PLTFRM.POS 不叠加到子 PANE 坐标系）"
+                                                 ],
+                                     "remove":  [
+
+                                                ],
+                                     "untouched":  [
+                                                       "/AIOS-SUITE-T5-P3-CTRL-BOX",
+                                                       "/AIOS-SUITE-T5-POLYHE1",
+                                                       "/AIOS-SUITE-T5-PLT1-P1"
+                                                   ],
+                                     "geometry":  "E3D 实测（export 18/20/22，63 成员全解析）：PLTFRM 自身 POS 由 E 178000 移至 E 178500，而名下 /AIOS-SUITE-T5-PLT1-P1 世界坐标与 RVM 盒保持 (0,0,0)-(2000,1000,20) 不变（全 63 成员 0 差异）。实证 PLTFRM 作为 STRU 下平台分组容器不传递平移矩阵给子 PANE（也是其列入 Core3D P23 刚体排除清单的原因之一）。",
+                                     "why":  "以 E3D 实测真值钉死 Core3D.dll EVALAT P23 名词 PLTFRM 的坐标行为，防止刚体前移把 PLTFRM 位移错误叠加到子 PANE 上（#330）。"
+                                 },
+                      "status":  "macro_ok",
+                      "known_gap":  "gen-model#330",
+                      "evidence":  "T5/20261120-201846-t5-p3-6cases-rvm",
+                      "layers":  {
+                                     "tty":  "pass（8000: apply 1198→1199, restore 1200→1202；PLT1 POS +500 E，PLT1-P1 保持 0,0,0）",
+                                     "rvm_truth":  "pass（export 18/20/22：全 63 成员 0 差异，实证 PLTFRM 不偏移子 PANE）",
+                                     "replay":  "已产本地 L2 骨架（基于 ams8000_0001.sesno1210）",
+                                     "l3":  "过（0.1.46 隔离后端实时跟库 1195→1197：STRU/PLTFRM 走 regen，精确命中 P23 拒绝刚体 anchor is placement-derived noun PLTFRM 0x1022EAEE）"
+                                 }
+                  },
+                  {
+                      "id":  "D2-polyhe-move",
+                      "situation":  "用户仅平移闭合 6 面现代多面体 POLYHE /AIOS-SUITE-T5-POLYHE1（POLPTL 8 点 + 6 面 LOOPTS.VXREFS，BY E 500 WRT /*），然后保存；再写回局部原点并保存。",
+                      "change_types":  [
+                                           "CT-D2",
+                                           "CT-A3",
+                                           "CT-A7"
+                                       ],
+                      "tickets":  [
+                                      "gen-model#330",
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/polyhe_move_apply.mac",
+                      "restore":  "ida_gaps/polyhe_move_restore.mac",
+                      "db":  8000,
+                      "expected_net":  "modified",
+                      "expect":  {
+                                     "sessions":  {
+                                                      "8000":  "apply 1203→1205，restore 1206→1208"
+                                                  },
+                                     "changed":  [
+                                                     "/AIOS-SUITE-T5-POLYHE1 位置：局部 E 0 -\u003e E 500（世界 E 174000 -\u003e E 174500）"
+                                                 ],
+                                     "rebuild":  [
+                                                     "/AIOS-SUITE-T5-POLYHE1（现代多面体 POLYHE 移位，与 POHE 形成多面体双壁真值对照）"
+                                                 ],
+                                     "remove":  [
+
+                                                ],
+                                     "untouched":  [
+                                                       "/AIOS-SUITE-T5-P3-CTRL-BOX",
+                                                       "/AIOS-SUITE-T5-PLT1-P1"
+                                                   ],
+                                     "geometry":  "E3D 实测（export 22/24/26，63 成员全解析）：仅 /AIOS-SUITE-T5-POLYHE1（单 FacetGroup 闭合 6 面体）精确平移 dAABB=(+500.00, 0.00, 0.00, +500.00, 0.00, 0.00)，其余 62 成员 0 变化；restore 后全 63 成员 0.00 mm 差异。",
+                                     "why":  "与第二批 POHE 形成现代/旧版多面体双壁真值对照（#330），并验证 LOOPTS.VXREFS 共享顶点多面体在 E3D RVM 中的导出与还原。"
+                                 },
+                      "status":  "macro_ok",
+                      "known_gap":  "gen-model#330",
+                      "evidence":  "T5/20261120-201846-t5-p3-6cases-rvm",
+                      "layers":  {
+                                     "tty":  "pass（8000: apply 1203→1205, restore 1206→1208）",
+                                     "rvm_truth":  "pass（export 22/24/26：仅 POLYHE1 +500.00 E，restore 0.00 mm）",
+                                     "replay":  "已产本地 L2 完整断言用例（t5-ida-gaps-p3.json）",
+                                     "l3":  "已知缺口（0.1.46 隔离后端 1194→1196 实锤复现 #330：现代多面体 POLYHE 属主 EQUI 24384/34316 误走 kind=transform、rejected=0）"
+                                 }
+                  }
+              ],
+    "replay_windows":  {
+                           "note":  "复用 T5 第三批终稿 ams8000_0001.sesno1210 直接切窗，对应本地完整 L2 并窗回放链 t5-ida-gaps-w2-merged.json。",
+                           "windows":  [
+                                           {
+                                               "id":  "W2-cwbran-roundtrip-merged",
+                                               "shape":  "桥架路径点 POINTR 抬升 +300 U 再下移还原，两次保存并成一窗（净效果为零）",
+                                               "from":  "ida_gaps/cwbran_rpath_move_apply.mac",
+                                               "to":  "ida_gaps/cwbran_rpath_move_restore.mac",
+                                               "change_types":  [
+                                                                    "CT-W2",
+                                                                    "CT-D9",
+                                                                    "CT-D6"
+                                                                ],
+                                               "tickets":  [
+                                                               "gen-model#328"
+                                                           ],
+                                               "expect":  {
+                                                              "sessions":  {
+                                                                               "8000":  "1174 → 1180（跨 apply 1175 与 restore 1178 并窗）"
+                                                                           },
+                                                              "rebuild":  [
+
+                                                                          ],
+                                                              "remove":  [
+
+                                                                         ],
+                                                              "untouched":  [
+                                                                                "/AIOS-SUITE-T5-P3-CTRL-BOX",
+                                                                                "/AIOS-SUITE-T5-POLYHE1",
+                                                                                "/AIOS-SUITE-T5-P3-CWB-SRC",
+                                                                                "/AIOS-SUITE-T5-P3-CBL1"
+                                                                            ],
+                                                              "why":  "PR-SRC2 抬升再复原并窗后净值为零，跨区 CBL1 与 CWB-SRC 均与基线 1174 完全一致。"
+                                                          },
+                                               "status":  "macro_ok"
+                                           },
+                                           {
+                                               "id":  "W2-zone-cable-posref-merged",
+                                               "shape":  "源容器 ZONE Z-SRC 平移 +500 E 再移回原位，两次保存并成一窗（净效果为零）",
+                                               "from":  "ida_gaps/zone_move_cable_posref_apply.mac",
+                                               "to":  "ida_gaps/zone_move_cable_posref_restore.mac",
+                                               "change_types":  [
+                                                                    "CT-W2",
+                                                                    "CT-D10",
+                                                                    "CT-D6",
+                                                                    "CT-A6"
+                                                                ],
+                                               "tickets":  [
+                                                               "gen-model#329",
+                                                               "gen-model#328"
+                                                           ],
+                                               "expect":  {
+                                                              "sessions":  {
+                                                                               "8000":  "1180 → 1186（跨 apply 1181 与 restore 1184 并窗）"
+                                                                           },
+                                                              "rebuild":  [
+
+                                                                          ],
+                                                              "remove":  [
+
+                                                                         ],
+                                                              "untouched":  [
+                                                                                "/AIOS-SUITE-T5-P3-CTRL-BOX",
+                                                                                "/AIOS-SUITE-T5-P3-CBL1",
+                                                                                "/AIOS-SUITE-T5-P3-CWB-DST"
+                                                                            ],
+                                                              "why":  "#329 容器移位双级联净抵消并窗，验证 Z-SRC 移去再移回后跨区 CBL1 与 CWB-DST 无残余偏移。"
+                                                          },
+                                               "status":  "macro_ok"
+                                           },
+                                           {
+                                               "id":  "W2-qualified-spre-merged",
+                                               "shape":  "引用列表 ROUTND 与带限定词 SPRE 清空/恢复四次保存并成一窗（净效果为零）",
+                                               "from":  "ida_gaps/reflist_routnd_apply.mac",
+                                               "to":  "ida_gaps/qualified_spre_clear_restore.mac",
+                                               "change_types":  [
+                                                                    "CT-W2",
+                                                                    "CT-W1",
+                                                                    "CT-A7",
+                                                                    "CT-A8"
+                                                                ],
+                                               "tickets":  [
+                                                               "gen-model#328"
+                                                           ],
+                                               "expect":  {
+                                                              "sessions":  {
+                                                                               "8000":  "1186 → 1198（跨 A7 与 A8 两对 apply/restore 并窗）"
+                                                                           },
+                                                              "rebuild":  [
+
+                                                                          ],
+                                                              "remove":  [
+
+                                                                         ],
+                                                              "untouched":  [
+                                                                                "/AIOS-SUITE-T5-P3-CTRL-BOX",
+                                                                                "/AIOS-SUITE-T5-P3-CBL1",
+                                                                                "/AIOS-SUITE-T5-P3-BRAN"
+                                                                            ],
+                                                              "why":  "一窗跨 A7（ROUTND）与 A8（BEND 1 SPRE=0/0）两对净抵消，验证复合多操作并窗的终态无残差。"
+                                                          },
+                                               "status":  "macro_ok"
+                                           },
+                                           {
+                                               "id":  "W2-polyhe-roundtrip-merged",
+                                               "shape":  "PLTFRM 与闭合 6 面现代多面体 POLYHE 平移后写回原位，四次保存并成一窗（净效果为零）",
+                                               "from":  "ida_gaps/pltfrm_move_apply.mac",
+                                               "to":  "ida_gaps/polyhe_move_restore.mac",
+                                               "change_types":  [
+                                                                    "CT-W2",
+                                                                    "CT-W1",
+                                                                    "CT-D2"
+                                                                ],
+                                               "tickets":  [
+                                                               "gen-model#330",
+                                                               "gen-model#328"
+                                                           ],
+                                               "expect":  {
+                                                              "sessions":  {
+                                                                               "8000":  "1198 → 1209（跨 D2-pltfrm 与 D2-polyhe 两对 apply/restore 并窗）"
+                                                                           },
+                                                              "rebuild":  [
+
+                                                                          ],
+                                                              "remove":  [
+
+                                                                         ],
+                                                              "untouched":  [
+                                                                                "/AIOS-SUITE-T5-P3-CTRL-BOX",
+                                                                                "/AIOS-SUITE-T5-POLYHE1",
+                                                                                "/AIOS-SUITE-T5-PLT1-P1"
+                                                                            ],
+                                                              "why":  "两类 #330 名词（PLTFRM + POLYHE）复合净抵消并窗，验证三态 RVM 与模型记录全量回到基线 1174。"
+                                                          },
+                                               "status":  "macro_ok"
+                                           }
+                                       ]
+                       }
+}
