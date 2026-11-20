@@ -463,13 +463,20 @@ fn daily_path(directory: &Path, now: chrono::DateTime<Local>) -> PathBuf {
     ))
 }
 
+/// 几个任务可能同一时刻认领清单、从不同线程追加。行与换行分两次写时，两行会拼成一行、谁也读不回来，
+/// 所以整行连换行先拼好，在锁里一次写完。
 fn append_json_line(path: &Path, record: &TaskChanges) -> std::io::Result<()> {
+    static ONE_WRITER: Mutex<()> = Mutex::new(());
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let line = serde_json::to_string(record)?;
+    let mut line = serde_json::to_string(record)?;
+    line.push('\n');
+    let _one_writer = ONE_WRITER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(file, "{line}")?;
+    file.write_all(line.as_bytes())?;
     file.flush()
 }
 
