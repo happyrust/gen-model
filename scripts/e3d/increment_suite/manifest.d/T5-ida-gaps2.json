@@ -236,12 +236,12 @@
                                      "why":  "E3D 实证真值对照：防止增量或建模器把 CMPF.POS.Z 错误叠加到 SBFI/GWALL 开孔高度上。"
                                  },
                       "status":  "macro_ok",
-                      "known_gap":  "e3d-model#89",
+                      "known_gap":  null,
                       "evidence":  "T5/20261120-194451-t5-p2-4cases-rvm",
                       "layers":  {
                                      "tty":  "pass（8000: apply 1186→1188, restore 1189→1191；CMPF Z 变但 SBFI 世界坐标不变）",
                                      "rvm_truth":  "pass（export 10/12/14：全 12 成员 0 差异）",
-                                     "replay":  "已知缺口（e3d-model#89：主线 96a8c4d57 实跑 t5-p2-sbfi-desp-verify 捕获 PanelSubFitting 排除 GWALL + sbfitting_world 双重旋转问题，12-export E3D RVM 表面对拍实测 SBFI 平移 300.0 mm / p95 293.78 mm、GWALL 布尔开孔 Hausdorff 299.29 mm）",
+                                     "replay":  "过（a10328189 + e3d-model@f030a0c 实跑 t5-p2-sbfi-desp-verify 1186→1199 + 10/12/14/16/18-export 五态 E3D RVM 表面对拍 + teardown 通过，11/11，414.4s；1187 moved/added/removed=0/0/0，12-export L3 平移最大 0.000 mm / L4 p95 & Hausdorff 最大 0.016 mm，e3d-model#89 端到端由红转绿）",
                                      "l3":  "过（0.1.46 隔离后端实时跟库 1186→1188：保守走 STRU/FRMW regen 超集，拒绝刚体 owner GWALL consumes its members）"
                                  }
                   },
