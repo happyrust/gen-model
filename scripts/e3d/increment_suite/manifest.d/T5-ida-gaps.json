@@ -56,7 +56,7 @@
                       "layers":  {
                                      "tty":  "pass（8000: apply 1180→1182, restore 1183→1185；Q MEMB 翻转并复原）",
                                      "rvm_truth":  "pass（export 01/03/05：56 成员 44 几何全解析、0 unresolved，前/后/还原 AABB 差 0.00 mm）",
-                                     "replay":  "待接（已留存 ams8000_0001.sesno1225 终稿）",
+                                     "replay":  "过（主线 96a8c4d57 实跑 t5-ida-gaps-b1 + t5-b1-tail-verify 全 7 例 + 14 份三态 E3D RVM 表面对拍 + teardown 通过，11/11）",
                                      "l3":  "过（0.1.46 隔离后端实时跟库 1174→1176：BRAN 24384/33561 走 regen，拒绝刚体便宜路 MembersChanged 成员次序变了）"
                                  }
                   },
@@ -104,7 +104,7 @@
                       "layers":  {
                                      "tty":  "pass（8000: apply 1186→1188, restore 1189→1191）",
                                      "rvm_truth":  "pass（export 05/07/09：apply 5 件变——SJ-A 子树 4 件 +500.0 E + 跨根 SJ-B 下 SC1 x_min -0.10 mm；restore 与 before 0 差异）",
-                                     "replay":  "待接（已留存 ams8000_0001.sesno1225 终稿）",
+                                     "replay":  "过（主线 96a8c4d57 实跑 t5-ida-gaps-b1 + t5-b1-tail-verify 全 7 例 + 14 份三态 E3D RVM 表面对拍 + teardown 通过，11/11）",
                                      "l3":  "已知缺口（0.1.46 隔离后端 1172→1174：model_structural_connection_cascade=false，SJ-B-FR1 仅靠同库 E3D 回写 CACHID cache_stamp=4 兜底进 regen，跨库/结构级联主路未触发，见 #329）"
                                  }
                   },
@@ -151,7 +151,7 @@
                       "layers":  {
                                      "tty":  "pass（8000: apply 1192→1194, restore 1195→1197；实测 JFRE TRUE 自动回写 DELP S 24mm）",
                                      "rvm_truth":  "pass（export 09/11/13：前/后/还原世界 AABB 0 差异，验证折算保持原地）",
-                                     "replay":  "待接（已留存 ams8000_0001.sesno1225 终稿）",
+                                     "replay":  "过（主线 96a8c4d57 实跑 t5-ida-gaps-b1 + t5-b1-tail-verify 全 7 例 + 14 份三态 E3D RVM 表面对拍 + teardown 通过，11/11）",
                                      "l3":  "过（0.1.46 隔离后端实时跟库 1172→1174：STRU/FRMW 走 regen，拒绝刚体 AttributesModified DELP/JFRE 变了）"
                                  }
                   },
@@ -196,7 +196,7 @@
                       "layers":  {
                                      "tty":  "pass（8000: apply 1198→1200, restore 1201→1203；GE2 Cutlength 260-\u003e560-\u003e260）",
                                      "rvm_truth":  "pass（export 13/15/17：apply 仅 GE2 z_max +300.0 mm；restore 与 before 0 差异）",
-                                     "replay":  "待接（已留存 ams8000_0001.sesno1225 终稿）",
+                                     "replay":  "过（主线 96a8c4d57 实跑 t5-ida-gaps-b1 + t5-b1-tail-verify 全 7 例 + 14 份三态 E3D RVM 表面对拍 + teardown 通过，11/11）",
                                      "l3":  "过（0.1.46 隔离后端实时跟库 1174→1176：STRU/FRMW 走 regen，拒绝刚体 anchor under structural member GENSEC rule M）"
                                  }
                   },
@@ -243,7 +243,7 @@
                       "layers":  {
                                      "tty":  "pass（8000: apply 1204→1206, restore 1207→1208；GE2 仅剩 SPINE，GE1 Joistart 清为 Nulref）",
                                      "rvm_truth":  "pass（export 17/19/21：apply 56-\u003e53 成员移除 JL1/PL1/FI1 共 7 几何；restore 与 before 0 差异）",
-                                     "replay":  "待接（已留存 ams8000_0001.sesno1225 终稿）",
+                                     "replay":  "过（主线 96a8c4d57 实跑 t5-ida-gaps-b1 + t5-b1-tail-verify 全 7 例 + 14 份三态 E3D RVM 表面对拍 + teardown 通过，11/11）",
                                      "l3":  "过（0.1.46 隔离后端实时跟库 1176→1178：+0 ~4 -3，STRU/FRMW 均走 regen，拒绝刚体便宜路 CACHID/JOIS 变了）"
                                  }
                   },
@@ -286,7 +286,7 @@
                       "layers":  {
                                      "tty":  "pass（8000: apply 1209→1211, restore 1212→1214；Gtype PLAT-\u003eWALL-\u003ePLAT）",
                                      "rvm_truth":  "pass（export 21/23/25：前/后/还原 56 成员 AABB 差 0.00 mm）",
-                                     "replay":  "待接（已留存 ams8000_0001.sesno1225 终稿）",
+                                     "replay":  "过（主线 96a8c4d57 实跑 t5-ida-gaps-b1 + t5-b1-tail-verify 全 7 例 + 14 份三态 E3D RVM 表面对拍 + teardown 通过，11/11）",
                                      "l3":  "过（0.1.46 隔离后端实时跟库 1176→1178：STRU/FRMW 走 regen，GTYP 未被 DCHC=0 元数据门误过滤，拒绝刚体 AttributesModified GTYP 变了）"
                                  }
                   },
@@ -329,7 +329,7 @@
                       "layers":  {
                                      "tty":  "pass（apply 1215→1217；restore 修正 RULE DELETE XLEN 后 1221→1223 全过，Q RULE XLEN 回到 none）",
                                      "rvm_truth":  "pass（export 25/27 及 restore 后 export 02：56 成员 AABB 差 0.00 mm）",
-                                     "replay":  "待接（已留存 ams8000_0001.sesno1225 终稿）",
+                                     "replay":  "过（主线 96a8c4d57 实跑 t5-ida-gaps-b1 + t5-b1-tail-verify 全 7 例 + 14 份三态 E3D RVM 表面对拍 + teardown 通过，11/11）",
                                      "l3":  "过（0.1.46 隔离后端实时跟库 1178→1179：EQUI 24384/33623 走 regen，RULE SET XLEN 按属性哈希 #FFF3A00C 触发未漏掉）"
                                  }
                   }

@@ -105,12 +105,12 @@
                                      "why":  "单窗 E3D 真值同时钉死 #329 剩余两条容器移位漏级联路径（ZONE-\u003eEQUI-\u003eELCONN\u003c-CABLE.STAREF 与 ZONE-\u003eCWBRAN-\u003ePOINTR\u003c-RNODE.POSREF），并补齐 T1-cable.json not_encoded 的端点设备移位空白。"
                                  },
                       "status":  "macro_ok",
-                      "known_gap":  "gen-model#329",
+                      "known_gap":  null,
                       "evidence":  "T5/20261120-201846-t5-p3-6cases-rvm",
                       "layers":  {
                                      "tty":  "pass（8000: apply 1180→1182, restore 1183→1185；EC-SRC 与 PR-SRC1 世界坐标 +500 E）",
                                      "rvm_truth":  "pass（export 06/08/10：跨区 CBL1 第 1/2 路由段 x_max 实测精确 +500.00 mm，第 3 段不变，restore 0.00 mm）",
-                                     "replay":  "已产本地 L2 骨架（基于 ams8000_0001.sesno1210）",
+                                     "replay":  "过（主线 96a8c4d57 实跑 t5-329-d10-verify 1180→1181→1184 通过，11/11，170.9s：跨区 CWBRAN-DST 24384/33611 与 CABLE 24384/33618 双双拉入 regen，还原逐行相等；#329 已修并端到端由红转绿）",
                                      "l3":  "已知缺口（0.1.46 隔离后端 1188→1190 实锤复现 #329：仅移 ZONE Z-SRC 时 cable-endpoint sources=0、design-reference edges=[]，跨区 CABLE 与 CWBRAN-DST 双双漏重建，且 CWBRAN-SRC 误走 transform）"
                                  }
                   },

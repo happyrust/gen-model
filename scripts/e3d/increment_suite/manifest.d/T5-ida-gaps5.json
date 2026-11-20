@@ -56,7 +56,7 @@
                       "layers":  {
                                      "tty":  "pass（8000: apply 1173→1174, restore 1175→1177，GROU1 Q MEM/SMEMB 精确增删 EQ1 & B2，主 OWNER 不变，0 报错）",
                                      "rvm_truth":  "pass（p5-01/02/03 21 成员全解析，apply 与 restore 全程 0.00 mm 差异）",
-                                     "replay":  "已产本地 L2 完整断言链 t5-ida-gaps-p5.json（基于 ams8000_0001.final sesno 1209）",
+                                     "replay":  "过（主线 96a8c4d57 实跑 t5-ida-gaps-p5 全 6 例 12 步通过，11/11，482.8s）",
                                      "l3":  "过（0.1.46 隔离后端 window 1173→1174 与 1175→1177 均只收 1 条宿主 GROU 候选 no_model=1、units=0、advance=1000，目标 EQ1/EQ2 零重建）"
                                  }
                   },
@@ -102,7 +102,7 @@
                       "layers":  {
                                      "tty":  "pass（8000: apply 1178→1180, restore 1181→1183，GPSET1 SMEMB/SEXPND 精确增删 EQ1，0 报错）",
                                      "rvm_truth":  "pass（p5-03/04/05 21 成员全解析，全程 0.00 mm 差异）",
-                                     "replay":  "已产本地 L2 完整断言链 t5-ida-gaps-p5.json（基于 ams8000_0001.final sesno 1209）",
+                                     "replay":  "过（主线 96a8c4d57 实跑 t5-ida-gaps-p5 全 6 例 12 步通过，11/11，482.8s）",
                                      "l3":  "过（0.1.46 隔离后端 window 1178→1180 candidates=3(+1 ~2 -0) no_model=3 与 1181→1182 candidates=2(+0 ~1 -1) no_model=2，均 units=0、advance=1000 零重建）"
                                  }
                   },
@@ -148,7 +148,7 @@
                       "layers":  {
                                      "tty":  "pass（8000: apply 1184→1186, restore 1187→1189，FC1 E 176000->176500->176000，0 报错）",
                                      "rvm_truth":  "pass（p5-01/06/07 BBLOCK 7 成员全解析：FLRLAY FacetGroup 精确 +500.00 E，restore 0.00 mm）",
-                                     "replay":  "已产本地 L2 完整断言链 t5-ida-gaps-p5.json（基于 ams8000_0001.final sesno 1209）",
+                                     "replay":  "过（主线 96a8c4d57 实跑 t5-ida-gaps-p5 全 6 例 12 步通过，11/11，482.8s）",
                                      "l3":  "过（0.1.46 隔离后端 window 1184→1186 与 1187→1189 均精准拦截刚体：rejected=2 [anchor 24384/33597 is a placement-derived noun (FLRCOV); core UPGRPH rebuilds it on POS/ORI (P23, 0x1022EAEE)]，走 ROOM/DETGRP:regen）"
                                  }
                   },
@@ -194,7 +194,7 @@
                       "layers":  {
                                      "tty":  "pass（8000: apply 1190→1192, restore 1193→1195，FL1 FLLTHK 50->150->50，0 报错）",
                                      "rvm_truth":  "pass（p5-07/08/09 BBLOCK 7 成员全解析：FL1 z_max 50.00->150.00->50.00 mm）",
-                                     "replay":  "已产本地 L2 完整断言链 t5-ida-gaps-p5.json（基于 ams8000_0001.final sesno 1209）",
+                                     "replay":  "过（主线 96a8c4d57 实跑 t5-ida-gaps-p5 全 6 例 12 步通过，11/11，482.8s）",
                                      "l3":  "过（0.1.46 隔离后端 window 1190→1191 与 1193→1195 均触发 ROOM/DETGRP:regen、rejected=2，无误走刚体）"
                                  }
                   },
@@ -241,7 +241,7 @@
                       "layers":  {
                                      "tty":  "pass（8000: apply 1196→1198, restore 1199→1201，WLO1 ZDIST 1000->1800->1000，0 报错）",
                                      "rvm_truth":  "pass（p5-05/10/11 SITE 21 成员全解析：WLO1 & RPATH 精确 +800.00 E，restore 0.00 mm）",
-                                     "replay":  "已产本地 L2 完整断言链 t5-ida-gaps-p5.json（基于 ams8000_0001.final sesno 1209）",
+                                     "replay":  "过（主线 96a8c4d57 实跑 t5-ida-gaps-p5 全 6 例 12 步通过，11/11，482.8s）",
                                      "l3":  "过（0.1.46 隔离后端 window 1196→1197 与 1199→1200 均触发宿主 STRU 24384/33564:regen、rejected=1，未误走刚体）"
                                  }
                   },
@@ -288,7 +288,7 @@
                       "layers":  {
                                      "tty":  "pass（8000: apply 1202→1204, restore 1205→1207，BPO1 ZDIST 800->1500->800，0 报错）",
                                      "rvm_truth":  "pass（p5-11/12/13 SITE 21 成员全解析：BPO1 & RPATH 精确 +700.00 E，restore 0.00 mm）",
-                                     "replay":  "已产本地 L2 完整断言链 t5-ida-gaps-p5.json（基于 ams8000_0001.final sesno 1209）",
+                                     "replay":  "过（主线 96a8c4d57 实跑 t5-ida-gaps-p5 全 6 例 12 步通过，11/11，482.8s）",
                                      "l3":  "过（0.1.46 隔离后端 window 1202→1204 与 1205→1206 均精确拒绝刚体 [24384/33584: AttributesModified: ZDIS 变了] 并触发 STRU/FRMW:regen 真实实体重生成 g=1->1）"
                                  }
                   }
