@@ -543,8 +543,22 @@ struct HealthCensusCache {
 static HEALTH_CENSUS: std::sync::LazyLock<std::sync::Mutex<HealthCensusCache>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HealthCensusCache::default()));
 
+impl HealthCensusCache {
+    /// 本键下手里的读数。`Ok(None)` = 头一份样本还在采、也没出过错（刚起进程，或监听范围 /
+    /// 数据面 / 模型就绪刚变过）；`Err` = 本键下一份都没采成、最近一次采样出了错。
+    fn reading(
+        &self,
+    ) -> anyhow::Result<Option<crate::data_interface::dbnum_consistency::ConsistencySummary>> {
+        match (&self.value, &self.error) {
+            (Some((_, value)), _) => Ok(Some(value.clone())),
+            (None, Some(error)) => Err(anyhow::anyhow!(error.clone())),
+            (None, None) => Ok(None),
+        }
+    }
+}
+
 async fn sampled_health_census()
--> anyhow::Result<crate::data_interface::dbnum_consistency::ConsistencySummary> {
+-> anyhow::Result<Option<crate::data_interface::dbnum_consistency::ConsistencySummary>> {
     let key = format!(
         "{:?}:{}:{}",
         crate::data_interface::watch_scope::dbnums(),
@@ -585,19 +599,28 @@ async fn sampled_health_census()
             }
         });
     }
-    cache
-        .value
-        .as_ref()
-        .map(|(_, value)| value.clone())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                cache
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| "root census sampling in progress".into())
-            )
-        })
+    cache.reading()
 }
+
+/// `dbnum_consistency` 分项。头一份样本还在采时给 `null` 但不记降级：按库统计是仪表，还没读数
+/// 不等于服务有问题，采没采完看 `dbnum_consistency_observation.refreshing`。采样出错、或超过
+/// [`HEALTH_SECTION_BUDGET`] 读不出来，才记进 `degraded_sections`。
+fn health_census_section(
+    reading: Option<
+        anyhow::Result<Option<crate::data_interface::dbnum_consistency::ConsistencySummary>>,
+    >,
+    degraded: &mut Vec<&'static str>,
+) -> Value {
+    match reading {
+        Some(Ok(Some(summary))) => json!(summary),
+        Some(Ok(None)) => Value::Null,
+        Some(Err(_)) | None => {
+            degraded.push("dbnum_consistency");
+            Value::Null
+        }
+    }
+}
+
 fn health_census_observation() -> Value {
     let cache = HEALTH_CENSUS.lock().unwrap();
     json!({"sample_age_ms":cache.value.as_ref().map(|(t,_)|t.elapsed().as_millis() as u64),
@@ -1337,13 +1360,10 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     //
     // 双水位是仪表，不是健康闸门：lagging 只做陈述，不进入
     // `blocking_conditions`（ADR-060 M4/M7）。
-    let dbnum_consistency = match within_health_budget(sampled_health_census()).await {
-        Some(Ok(summary)) => json!(summary),
-        Some(Err(_)) | None => {
-            degraded.push("dbnum_consistency");
-            Value::Null
-        }
-    };
+    let dbnum_consistency = health_census_section(
+        within_health_budget(sampled_health_census()).await,
+        &mut degraded,
+    );
     let blocking_conditions: Vec<&'static str> = Vec::new();
     let parse_errors = or_degraded(
         "parse_errors",
@@ -8028,6 +8048,82 @@ mod tests {
             !health.contains("degraded.push(\"model_scope_regen\")")
                 && !health.contains("blocking_conditions.push(\"model_scope_regen\")"),
             "留痕是仪表，不得改变服务健康结论"
+        );
+    }
+
+    /// AMS 验收第 5 条（2026-11-19）：起进程后、或监听范围 / 数据面 / 模型就绪一变，按库统计要从头采，
+    /// 头一份样本出来之前 /health 一直报 `degraded`，面板和升级自检把这当成「后端不健康」。
+    /// 还在采只给 `null`；采样出错、超过分项上限才记 `dbnum_consistency`。
+    #[test]
+    fn census_still_sampling_is_not_a_degraded_section() {
+        use crate::data_interface::dbnum_consistency::ConsistencySummary;
+
+        let sampling = HealthCensusCache {
+            pending: true,
+            started: Some(std::time::Instant::now()),
+            ..Default::default()
+        };
+        let mut degraded = Vec::new();
+        assert_eq!(
+            health_census_section(Some(sampling.reading()), &mut degraded),
+            Value::Null
+        );
+        assert!(
+            degraded.is_empty(),
+            "头一份样本还在采不是降级: {degraded:?}"
+        );
+        assert_eq!(health_status(&degraded, &[]), "ok");
+
+        let failed = HealthCensusCache {
+            error: Some("census query failed".into()),
+            ..Default::default()
+        };
+        let mut degraded = Vec::new();
+        assert_eq!(
+            health_census_section(Some(failed.reading()), &mut degraded),
+            Value::Null
+        );
+        assert_eq!(degraded, ["dbnum_consistency"], "采样出错照旧记降级");
+
+        let mut degraded = Vec::new();
+        assert_eq!(health_census_section(None, &mut degraded), Value::Null);
+        assert_eq!(degraded, ["dbnum_consistency"], "超过分项上限照旧记降级");
+
+        let summary = ConsistencySummary::default();
+        let refresh_failed = HealthCensusCache {
+            value: Some((std::time::Instant::now(), summary.clone())),
+            error: Some("a later refresh failed".into()),
+            ..Default::default()
+        };
+        let mut degraded = Vec::new();
+        assert_eq!(
+            health_census_section(Some(refresh_failed.reading()), &mut degraded),
+            json!(summary)
+        );
+        assert!(
+            degraded.is_empty(),
+            "手里有样本时后一次刷新出错仍报这份样本: {degraded:?}"
+        );
+    }
+
+    #[test]
+    fn health_judges_the_census_section_only_through_its_helper() {
+        let source = include_str!("handlers.rs").replace("\r\n", "\n");
+        let health = source
+            .split_once("pub async fn health(")
+            .expect("health exists")
+            .1
+            .split_once("pub async fn update_preview(")
+            .expect("health end exists")
+            .0;
+        assert!(
+            health.contains("health_census_section(")
+                && health.contains("within_health_budget(sampled_health_census()).await"),
+            "/health 的按库统计分项必须经 health_census_section 判定"
+        );
+        assert!(
+            !health.contains("degraded.push(\"dbnum_consistency\")"),
+            "dbnum_consistency 记不记降级只由 health_census_section 决定"
         );
     }
 
