@@ -1,7 +1,7 @@
 # Plan 045：构件的房间归属由 gen-model 回答
 
 **Date**: 2026-11-20  
-**Spec**: `specs/045-element-room-membership/spec.md`（Clarified：Q1–Q3 = A；方案复审改口径为自身 + 全部后代、库供数同口径；实现审核补 FR-013 / FR-109；复审第 3 条补 FR-110）
+**Spec**: `specs/045-element-room-membership/spec.md`（Clarified：Q1–Q3 = A；方案复审改口径为自身 + 全部后代、库供数同口径；实现审核补 FR-013 / FR-109；复审第 3 条补 FR-110；复审第 6 条补 FR-111）
 
 ## Summary
 
@@ -194,7 +194,9 @@ CHANGELOG.md
     `plant_ui_data::room::element_rooms(`。
 14. **宿主**（`main.rs`）：`rooms_seq` 递增；只采纳 `refno == 主选中 && seq == 最新` 的答复（判定写成纯函数）；
     `RoomsOutcome` → `RoomVm`；Failed / Unavailable 写进界面日志（`logs.warn_of`）。触发点不变（选中变化、取回工作完成、
-    已选中时「查看所属房间」、重试）。
+    已选中时「查看所属房间」、重试）。重试与已选中时「查看所属房间」只发归属这一问（`ask_rooms`）；
+    选中变化与取回工作完成才连面板所属房间一起问（`refetch_rooms`），面板那份回包会重开房间 X-Ray
+    （FR-111，复审第 6 条补）。
 15. **视图**：`RoomVm::Pending { refno, reason, partial }`、`RoomVm::Unavailable { refno, reason }`（带构件号：右键可以落在多选集里
     非主选中的行上，子菜单只在问的那一行上画它们）；`workbench/room.rs` 画中性注释 +「重试」，`Unavailable` 也带
     「重试」；`tree.rs` 的子菜单同步两种状态的文案。强度两格改 `Option`，缺席显示「—」（US5-3）。
