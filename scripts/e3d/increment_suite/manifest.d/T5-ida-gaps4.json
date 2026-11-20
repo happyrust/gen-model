@@ -195,7 +195,7 @@
                       "layers":  {
                                      "tty":  "pass（8000: apply 1191→1193, restore 1194→1196，HR1 E 186000->186500->186000，0 报错）",
                                      "rvm_truth":  "pass（p4v3-07/08/09 15 成员全解析，对照区 0.00 mm 无扰动）",
-                                     "replay":  "已归档终稿 ams8000_0001.final（sesno 1198，T5/t5-gaps4-combined-v3）",
+                                     "replay":  "过（主线 96a8c4d57 实跑 t5-p4-handra-verify 1191→1198 + teardown 通过，11/11，228.7s：规划层精确判 transform=2 rejected=0）",
                                      "l3":  "过（0.1.46 隔离后端 window 1191→1194 与 1194→1196 正向对照通过：STRU 24384/33576 与 HANDRA 24384/33577 均走 kind=transform、transform=2 (anchors=2) rejected=0，符合 Core3D 名单口径）"
                                  }
                   },

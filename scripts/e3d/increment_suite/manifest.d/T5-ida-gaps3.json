@@ -155,7 +155,7 @@
                       "layers":  {
                                      "tty":  "pass（8000: apply 1186→1188, restore 1189→1191；Q ROUTND 2 项-\u003e1 项-\u003e2 项）",
                                      "rvm_truth":  "pass（export 10/12/14：全 63 成员 0 差异）",
-                                     "replay":  "已产本地 L2 骨架（基于 ams8000_0001.sesno1210）",
+                                     "replay":  "过（主线 96a8c4d57 实跑 t5-p3-green-verify 1186→1190 通过，11/11：ROUTND 落 unread_attribute=1、units=0 零重建，还原逐行相等）",
                                      "l3":  "过（0.1.46 隔离后端实时跟库 1193→1195：ROUTND 落 unread_attribute=1 精准放行、units=0、advance=1000，与 E3D 0 几何差异一致）"
                                  }
                   },
@@ -201,7 +201,7 @@
                       "layers":  {
                                      "tty":  "pass（8000: apply 1192→1194, restore 1195→1197；Q SPRE TBR:50 -\u003e Nulref -\u003e TBR:50）",
                                      "rvm_truth":  "pass（export 14/16/18：仅 BRAN-B1 几何收缩，restore 0.00 mm）",
-                                     "replay":  "已产本地 L2 骨架（基于 ams8000_0001.sesno1210）",
+                                     "replay":  "过（主线 96a8c4d57 实跑 t5-p3-green-verify 1190→1196 通过，11/11：BRAN 24384/33622 regen 9→8→9，还原逐行相等）",
                                      "l3":  "过（0.1.46 隔离后端实时跟库 1192→1193：BRAN 24384/34378 走 regen，拒绝刚体 SPAMAP/SPRE 变了）"
                                  }
                   },
@@ -242,12 +242,12 @@
                                      "why":  "以 E3D 实测真值钉死 Core3D.dll EVALAT P23 名词 PLTFRM 的坐标行为，防止刚体前移把 PLTFRM 位移错误叠加到子 PANE 上（#330）。"
                                  },
                       "status":  "macro_ok",
-                      "known_gap":  "gen-model#330",
+                      "known_gap":  null,
                       "evidence":  "T5/20261120-201846-t5-p3-6cases-rvm",
                       "layers":  {
                                      "tty":  "pass（8000: apply 1198→1199, restore 1200→1202；PLT1 POS +500 E，PLT1-P1 保持 0,0,0）",
                                      "rvm_truth":  "pass（export 18/20/22：全 63 成员 0 差异，实证 PLTFRM 不偏移子 PANE）",
-                                     "replay":  "已产本地 L2 骨架（基于 ams8000_0001.sesno1210）",
+                                     "replay":  "过（主线 96a8c4d57 实跑 t5-p3-green-verify 1196→1201 通过，11/11：P23 PLTFRM 拒绝刚体走 regen，还原逐行相等）",
                                      "l3":  "过（0.1.46 隔离后端实时跟库 1195→1197：STRU/PLTFRM 走 regen，精确命中 P23 拒绝刚体 anchor is placement-derived noun PLTFRM 0x1022EAEE）"
                                  }
                   },
