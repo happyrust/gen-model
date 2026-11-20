@@ -1,0 +1,9 @@
+-- restore 搭档: ida_gaps/bpfitt_bfori_apply.mac | 还原 BPFITT BFORI 至 Y is N and Z is U
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-T5-BFORI-RESTORE-ALIVE
+/AIOS-SUITE-T5-P4-BF1
+BFORI Y is N and Z is U
+Q BFORI
+SAVEWORK 'AIOS suite T5 ida_gaps/bpfitt_bfori restore: BPFITT BFORI Y is E -> Y is N'
+$P SUITE-T5-BFORI-RESTORE-DONE
+ALPHA LOG END

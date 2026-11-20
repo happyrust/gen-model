@@ -1,0 +1,75 @@
+-- 只读探针（带 ONERROR CONTINUE、不存盘）：探测 AMS /ALL 中真实存在的 P23 摆放派生名词、POHE/POLYHE、
+-- WLOPEN/BPOPEN/PLOPEN、FLRCOV、CMPF/SUBCOM 样本，以及 SJOI.JFRE、GTYP、RULE SET 与 BRAN REORDER 语法。
+ONERROR CONTINUE
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-T5-IDA-PROBE-ALIVE
+{{WORLD_ANCHOR}}
+!types[1] = 'POHE'
+!types[2] = 'POLYHE'
+!types[3] = 'DOOR'
+!types[4] = 'WINDOW'
+!types[5] = 'RAIL'
+!types[6] = 'HRPOST'
+!types[7] = 'HRGATE'
+!types[8] = 'KICKPL'
+!types[9] = 'STRFLT'
+!types[10] = 'FLRCOV'
+!types[11] = 'CTSUPP'
+!types[12] = 'FURNIT'
+!types[13] = 'WLOPEN'
+!types[14] = 'BPOPEN'
+!types[15] = 'PLOPEN'
+!types[16] = 'CMPF'
+!types[17] = 'SUBCOM'
+DO !tp VALUES !types
+  VAR !hits COLLECT ALL $!tp FOR CE
+  $P PROBE-TYPE $!tp COUNT $!hits.Size()
+  IF (!hits.Size() GT 0) THEN
+    !lim = !hits.Size()
+    IF (!lim GT 3) THEN
+      !lim = 3
+    ENDIF
+    DO !k FROM 1 TO !lim
+      !!CE = !hits[!k].dbref()
+      Q REF
+      Q NAME
+      Q TYPE
+      Q DBNAME
+      Q OWNER
+      Q POS WRT /*
+    ENDDO
+  ENDIF
+ENDDO
+$P ==== PROBE-MDS-FT03H-SJOI ====
+/MDS/FT03H/5
+VAR !sjs COLLECT ALL SJOI FOR CE
+$P PROBE-SJOI-COUNT $!sjs.Size()
+IF (!sjs.Size() GT 0) THEN
+  !!CE = !sjs[1].dbref()
+  Q REF
+  Q NAME
+  Q TYPE
+  Q CREF
+  Q JFRE
+  Q DELP
+  Q POS WRT /*
+ENDIF
+$P ==== PROBE-CT01-GENSEC-SPINE ====
+/SUPPORT/FRAMES/BS/CT01/4
+VAR !sps COLLECT ALL SPINE FOR CE
+$P PROBE-SPINE-COUNT $!sps.Size()
+IF (!sps.Size() GT 0) THEN
+  !!CE = !sps[1].dbref()
+  Q REF
+  Q OWNER
+  Q MEMB
+  VAR !pts COLLECT ALL POINSP FOR CE
+  $P PROBE-POINSP-COUNT $!pts.Size()
+  DO !p VALUES !pts
+    !!CE = !p.dbref()
+    Q REF
+    Q POS
+  ENDDO
+ENDIF
+$P SUITE-T5-IDA-PROBE-DONE
+ALPHA LOG END
