@@ -257,8 +257,8 @@ function renderQueue(st, ctx) {
     ? (h0.waiting_on && h0.waiting_on.length ? `${h0.dbnum} 等系统库 ${h0.waiting_on.join('、')} 跑完` : `${h0.dbnum} 等这个库来一次真实变更`)
     : js.held > 0 ? '' : '没有挂起的');
 
-  const dc = (js && js.done_24h) || null, fails = (js && js.failures_24h) || [];
-  const lf = fails[fails.length - 1];
+  const dc = (js && js.done_24h) || null, fails = recentFails(js);
+  const lf = fails[0];
   setText('q-k-day-val', dc ? String(dc.ok) : '—');
   setText('q-k-day-unit', dc ? `完成 · ${dc.failed} 失败` : '');
   setHtml('q-k-day-f1', lf ? flagHtml([`库 ${lf.dbnum} 失败`, fmtShortTime(lf.at)].filter(Boolean).join(' · '), 'bad')

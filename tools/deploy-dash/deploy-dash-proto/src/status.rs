@@ -332,6 +332,7 @@ pub struct BackendJobsSummary {
     pub queued: u32,
     pub held: u32,
     pub rows: Vec<QueueRow>,
+    /// 近 24 小时的失败，新的在前（后端 `/api/v1/batch-failures` 的次序）。
     pub failures_24h: Vec<FailureRow>,
     /// 库版本升级进度（已完成, 总数）；没有在升级是 `null`。设计稿放在 `backend` 里，这里跟 `model::BackendJobs` 放。
     pub upgrade: Option<UpgradeProgress>,
