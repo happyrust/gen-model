@@ -103,7 +103,7 @@ P6 隔离实测做完不用协调的几轮（证据 §6.5：SC-007、SC-009、SC
 - [ ] T307 `cargo check`、测试；隔离环境数据三成处停库一轮先看一眼；补丁 p3；问用户后提交。
       2026-11-20：不用协调的部分先出补丁 p3a（`output/spec043/patches/p3a.patch`）：相关五个模块 100 个测试过
       （`.agent-tmp/spec043-p3/test-green.log`），`cargo check --lib` 过。隔离环境停库一轮等 T302 做完再一起看。
-- [ ] T308 批次收尾那几笔认库连接（P6 实测新发现，要协调）：`src/data_interface/batch_worker.rs` 初始化没收口时自己盖的
+- [x] T308 批次收尾那几笔认库连接（P6 实测新发现，要协调）：`src/data_interface/batch_worker.rs` 初始化没收口时自己盖的
       收尾一笔、写入标记兜底、双水位读（2337 – 2420 行）各包 `on_link`；收尾一笔的 `Err` 臂遇到 `is_link_lost` 时
       不把状态改成 `Partial`、跳过写入标记兜底；源码钉。不做的话停库的任务一律卡在 `task_end`（043c / 043d）。
       另加一条：批次是因断库失败的（初始化返回的错误 `is_link_lost`），收尾一笔与写入标记兜底都不发，不管库此刻
@@ -111,6 +111,13 @@ P6 隔离实测做完不用协调的几轮（证据 §6.5：SC-007、SC-009、SC
       收成了 `finished`，与失败原因里的「写入标记仍是 writing」相反，重启后端时启动回退看不到这个库。
       测试各一条：断着时不发、收尾时已恢复也不发。这是 ADR-072 W1「不论成败都收标记」的例外，ADR-104 定稿时写进决定 3。
       改法见 `output/spec043/coordination.md` 第五处。
+      2026-11-20 下午：做了。「断库停下」不从初始化的错误认（那个错误在 `manual_update.rs` 里已变成回执文字，原样带出要动
+      那个文件，随 T302），改按库计数：`baseline_ingest::link_lost_stops`，不清库的出口每走一次加一，执行体前后各读一次。
+      断库停下的批次收尾一笔、写入标记兜底都不发，双水位判决读也不读，warnings 记「收尾那一笔不发，写入标记留 writing：
+      <初始化回执原话>」（失败账原因取它，带「库连接已断」）；收尾一笔自己撞上断库同样留 writing，`Failed` 不变、
+      别的改 `Partial`。测试 3 个（断着不发、恢复后照写；计数只认本库；源码钉），相关六个模块 165 个过
+      （`output/spec043/logs/t308-test.log`）；`cargo check --lib --tests` 过。补丁 `output/spec043/patches/t308.patch`
+      （`batch_worker.rs` 有别人未提交的改动，只取本任务的 10 块）。隔离重测见 T602 / T605。
 
 ## P4：派发门（US2）
 
@@ -138,6 +145,16 @@ P6 隔离实测做完不用协调的几轮（证据 §6.5：SC-007、SC-009、SC
       面板三个包 `test` 714 过 / 0 败 / 3 忽略（`dash-test.log`）；`check -p deploy-dash --features gui` 过，只有原有的
       `LOCAL_EXCLUDED` 未使用告警（`gui-check.log`）；后端 `cargo check --lib --bin manual_exec_probe` 过、没有新告警
       （`check.log`）；补丁 `output/spec043/patches/p4.patch`，用户回「按推荐的做」后提交。
+- [x] T406 面板在库断着时照样取队列、写「后端连不上数据库」（P6 实测新发现，`output/spec043/coordination.md` 第六处：043f 停库时
+      整页「后端没在跑」，T403 的「等库连接恢复」在真断着时显示不出来）。
+      2026-11-20 下午：协议 `services[].reason_code` 加 `db_disconnected`（只加，`schema` 仍是 1），后端进程在、`/health`
+      有应答但没过时用它；取队列与 `jobs_summary` 改看「有应答」（`ok` 或 `db_disconnected`），`backend` 那一格与升级、启停、
+      房间照旧只认 `ok`。网页增量任务页写「后端连不上数据库」与出队规则，状态页队列开关、失败数提示同样改口；
+      `PROTOCOL.md`、`DASHBOARD-DESIGN.md` 同步。顺带：网页步骤名表补上批次里的 8 个阶段名（`units`、`side_actions`、
+      `equip_derived` 等），脚注不再露出「步骤：units」。测试：`stack.rs`、`state.rs` 各 1 个；网页单测 951 条全过（新加 5 条，
+      `output/spec043/logs/web-unit-s5.log`），`build.js --check` 一致；面板三个包 `test` 722 过 / 0 败 / 3 忽略（`dash-test.log`）；
+      `check -p deploy-dash --features gui` 过，只有原有的 `LOCAL_EXCLUDED` 未使用告警（`gui-check.log`）。
+      补丁 `output/spec043/patches/panel.patch`。桌面版任务页仍按 `backend_up` 写「后端没在跑」，没动。
 
 ## P5：进度（US4）
 
@@ -163,6 +180,12 @@ P6 隔离实测做完不用协调的几轮（证据 §6.5：SC-007、SC-009、SC
       面板三个包 `test` 719 过 / 0 败 / 3 忽略（`dash-test.log`）；`check -p deploy-dash --features gui` 过，只有原有的
       `LOCAL_EXCLUDED` 未使用告警（`gui-check.log`）；后端 `cargo check --lib` 过、没有新告警（`check.log`）；
       补丁 `output/spec043/patches/p5.patch`，用户同意后提交。
+- [x] T506 任务行模型分母：初始化的模型半边断库停下后，收尾段「本窗工作单 0 根」不再把分母改成完成数（P6 实测新发现：
+      043e 在模型 2,096 / 6,772 时停库，任务行变成 2,112 / 2,112，面板显示模型 100%；证据 §6.3）。
+      2026-11-20 下午：`task_registry.rs` `set_unit_totals` 传 0 且行上已有分母时不动它（总数出现后不变，FR-062），传非 0 照旧
+      （初始化成功后按逐根回执对齐那句不受影响）。测试新加 1 个；`task_registry`、`ingest_progress`、`batch_worker`、
+      `batch_scheduler` 四个模块 151 个过（`output/spec043/logs/pit3-test.log`）。补丁 `output/spec043/patches/t506.patch`。
+      隔离重测见 T605（043t、043p 用含它的 s043c）。
 
 ## P6：端到端、文档、提交
 
@@ -179,12 +202,20 @@ P6 隔离实测做完不用协调的几轮（证据 §6.5：SC-007、SC-009、SC
       没收尾都没有。第 2、3 轮等第五处与 T302 落地后再跑。证据 §6.3。
       后面 043f / 043g / 043h / 043m 也都是数据三成停库、停库 120 秒后起库：同样卡在收尾，起库那一刻才失败
       （停库后 139 / 138 / 137 / 136 秒）。
+      T308 后（s5，`output/spec043/s5.rounds.txt`，证据 §6.7）：数据三成 043n / 043q / 043u / 043t / 043v（s6）停库后
+      18.0 / 15.9 / 16.0 / 20.0 / 13.9 秒 failed，数据 95% 043o / 043r 18.0 / 15.7 秒，起库后仍 failed、标记留 `writing`；SC-001、SC-002 过。SC-004 数据两处过：
+      库还断着时回执、失败账、后端日志都带「库连接已断」与哪条 lane、哪一笔。模型三成 043p（s043c）停库后 94.8 秒
+      failed、收尾不再卡，但靠数据半边撞上断开，生成仍不认库连接——SC-003 与 SC-004 的模型那一处等 T302。
 - [ ] T603 SC-005、SC-006：两库排队、停库、起库；`/health` 按时读数。
       043f（开面板）：排着的 7334 断开期间留在队里、不进失败账，队列行 `waiting_on_link` 先 `down` 后 `settling`，
       落定后 0.9 秒出队做完；043g / 043h 的人工重执行也都等到落定才出队。没过的：断着时 worker 被卡在收尾的
       7997 占着，「断着不派」这道门没单独试到（T308 后重测）；面板在库断着时整页「后端没在跑」，看不到
       「等库连接」（`output/spec043/coordination.md` 第六处）。SC-006 不过：`/health` 还没有 `sul_db.link`、断着时
       顶层仍是 `ok`（T103）；后端探活本身在库开始监听后 0.14 秒就报恢复。证据 §6.4。
+      T308、第六处后（043t，s043c，开面板，证据 §6.7）：7997 失败后 worker 空着，7334 断开与落定期间留在队里约 4 分钟、
+      不进失败账（「派发门关着 … 不记失败」），落定后 0.6 秒出队做完；面板断着时照常有队列与「等库连接」
+      「后端连不上数据库」，起库后「落定后开工」（`output/spec043/shots/043t/`）。SC-005 过。SC-006 仍等 T103（断着时
+      `/health` 2.0 – 4.2 秒、顶层 `ok`）。面板页头「近 24 小时失败」把一次失败数成两次，是 043 以前就有的（证据 §6.6 第 4 条）。
 - [x] T604 SC-007、SC-010：不停库三轮、与改动前交替重计。
       新版 043a / 043i / 043k 与改动前 p6b 043b / 043j / 043l 交替（043a、043b 开面板），每轮全做完、对账全等。
       SC-007：新版三轮后端日志没有一条「库连接已断」（043i、043k 开跑时同机 4 个 rustc / cargo）；停库七轮在停库前
@@ -200,12 +231,20 @@ P6 隔离实测做完不用协调的几轮（证据 §6.5：SC-007、SC-009、SC
       （385 秒，数据表逐表相同），但带出两处 043 范围外的问题：架构版本记录没写上（`/health` 要求升级）、
       启动 `cal-equip` 拿残留算了设备派生量（`cal_equi` 21 / `geom_error` 14 / `trans` +22），见 `coordination.md`
       第七、八处。证据 §6.4、§6.6。
+      T308 后重启后端两轮（043u 用 s043b、043v 用 s043c，证据 §6.7）：失败后标记留 `writing`，新进程启动回退自己
+      排了整库重建（`rollbacks=3`），不用人工执行；043v 重建 266.6 秒做完（清库 53.6 秒 + 初始化 212.8 秒），对账全等、
+      `in_sync`，286 张表与 043a 逐表相同，差的 4 张就是第八处那几张（`cal_equi` 21 / `geom_error` 14 / 空的
+      `nearest_relate` / `trans` +22），整库清空没清。043 这边两条路都过，逐表一致等第八处修好再数一次。第七处
+      043u 复现、043v 没出现（那轮版本启动时就写上了）。另带出第九处：清库期间人工执行要等清完才回
+      （043u 93.8 秒、043v 42.0 秒）。
 - [x] T606 SC-009：任务行与面板截图。
       043a：解析一完步骤就换成 `dependency_closure`（数据才写了 72,124 条），任务行与队列快照上
       `dependency_write_progress` 先 0 / 69 再到 69 / 69；面板「目录依赖 a / b 笔」从 0 / 69 走到 69 / 69
       （`output/spec043/shots/043a/`）。改动前 p6b（043b）任务行没有这一栏。证据 §6.2。
 - [ ] T607 文档：`docs/specs/web-service-api.md` §4.1 与队列一节；ADR-104 定稿；`specs/041-node-generate-data-ingest/tasks.md` F001 勾掉并指向 043。
 - [ ] T608 证据 `docs/evidence/2026-11-2x-spec043-db-link-loss.md` 收齐；补丁 p6；逐条报结果，问用户提不提交、要不要出包。
-      P6 实测并进 `docs/evidence/2026-11-20-spec043-db-link-loss.md`（§0 第 7 条、§6，逐条结果 §6.5）；补丁
-      `output\spec043\patches\p6-docs.patch`（本文件与 ADR-104 状态行）。等用户答复。
+      P6 实测并进 `docs/evidence/2026-11-20-spec043-db-link-loss.md`（§0 第 7 条、§6，逐条结果 §6.5），本文件与 ADR-104
+      状态行已提交（`206a19c15`）。T308、第六处、T506 后的重测（s5、s6 共 8 轮）并进同一份证据（§0 第 8 条、§6.7，
+      §6.5 已按它改）。补丁在 `output\spec043\patches\`：`t308.patch`（批次收尾认断库）、`t506.patch`（模型进度分母）、
+      `panel.patch`（面板断库时照常取队列、步骤名）、`s5-docs.patch`（本文件与 ADR-104 状态行），都没提交。等用户答复。
 - [ ] T609 把 T602 / T605 的停库那一轮固化成可复跑的回放用例（`docs/plans/2026-11-20-increment-test-review.md` 建议 5）。`tests/increment_replay` 现有的故障开关只有 `fail_roots`、`AIOS_TEST_FAIL_DATA_ENDS` 和 `kill_on_log`（杀的是服务，不是库），要加一个「日志出现某句时停掉本次运行的 surreal、隔 N 秒再起」的步骤开关，再加一条断库链：判任务在期限内失败、没清库、起库后人工执行能追平；在 `tests/fixtures/increment_cases.json` 登记（承载 `replay:<用例名>`）。`tests/increment_replay/` 与登记表现在有别人未提交的改动，等那边落地、问过用户再动。
