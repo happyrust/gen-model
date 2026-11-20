@@ -95,8 +95,10 @@ pub struct InitializationOutcome {
 /// 模型半边的产物（内存里的，写者那半在 lane 的账上）。
 #[derive(Default)]
 struct ModelHalfReport {
-    /// 没跑（Skip / 非 DESI / 阶段关着）；`Some(理由)` 进 warnings。
+    /// 没跑，模型工作留到以后（Skip / 阶段关着）；`Some(理由)` 进 warnings。
     skipped: Option<String>,
+    /// 非 DESI 库本来就没有模型：和 `skipped` 一样不写模型结论，但没有欠下的模型工作，不进 warnings。
+    no_models: bool,
     units: Vec<ModelUnitResult>,
     /// 交给模型 lane 的事务数与记录数。
     transactions: usize,
@@ -131,12 +133,19 @@ impl ModelHalfReport {
         }
     }
 
+    fn no_models() -> Self {
+        Self {
+            no_models: true,
+            ..Self::default()
+        }
+    }
+
     /// 收尾那一笔要写的模型结论：跑了才有；跑了而一根没成 / 半边报错 = `all_roots_ok: false`。
     /// 整库都成才连库级目录落款一起盖（ADR-079）：初始化生成的是这个库的**每一个**根，它们照的
     /// 目录版本就是整个库的目录版本。durable 侧的房间就绪承诺（ADR-073 D14）同一条纪律、同一个
     /// 理由：每个根都是这一代算的，所以初始化说得了「整库的边对齐到这一代」。
     fn outcome(&self) -> Option<TaskModelOutcome> {
-        if self.skipped.is_some() {
+        if self.skipped.is_some() || self.no_models {
             return None;
         }
         let dead_roots = self
@@ -155,6 +164,20 @@ impl ModelHalfReport {
                 (true, None) => RoomGenerationStamp::Cleared,
             },
         })
+    }
+
+    /// 进任务回执 `warnings` 的句子：模型工作留到以后、半边自己的错。
+    fn warnings(&self, dbnum: u32) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if let Some(reason) = &self.skipped {
+            warnings.push(format!("dbnum={dbnum} 初始化未生成模型：{reason}"));
+        }
+        if let Some(reason) = &self.failure {
+            warnings.push(format!(
+                "dbnum={dbnum} 初始化模型半边失败（属性面已落库，模型水位不盖）：{reason}"
+            ));
+        }
+        warnings
     }
 
     /// 两 lane 排空成功之后，把逐根成败记进进程内账本（ADR-079：`gen_root` 回执 / 死信留痕的替身）。
@@ -327,15 +350,7 @@ pub(crate) async fn initialize(
         }
     }
 
-    let mut warnings = Vec::new();
-    if let Some(reason) = &model.skipped {
-        warnings.push(format!("dbnum={dbnum} 初始化未生成模型：{reason}"));
-    }
-    if let Some(reason) = &model.failure {
-        warnings.push(format!(
-            "dbnum={dbnum} 初始化模型半边失败（属性面已落库，模型水位不盖）：{reason}"
-        ));
-    }
+    let warnings = model.warnings(dbnum);
 
     // ── 空间树：盒子在内存里攒着，两 lane 都排空成功了才进树（ADR-077 D5 (b)）──────────────
     if !model.tree_boxes.is_empty() || !model.refreshed.is_empty() {
@@ -500,7 +515,7 @@ async fn model_half(
         return ModelHalfReport::skipped("调用方只要属性面（模型留给启动核对）".to_owned());
     }
     if !db_type.eq_ignore_ascii_case("DESI") {
-        return ModelHalfReport::skipped(format!("{db_type} 库没有模型"));
+        return ModelHalfReport::no_models();
     }
     if !crate::options::model_incremental() {
         return ModelHalfReport::skipped(
@@ -1059,6 +1074,42 @@ mod tests {
             )
             .is_empty(),
             "放缓存只在 model_half 一处，inner 里的切片还握着 Arc"
+        );
+    }
+
+    /// 非 DESI 库本来就没有模型：不进回执告警（系统库、字典库每个都在批次汇总行记一条「告警=1」，
+    /// 而没有事要办），也照旧不写模型结论；模型工作留到以后、半边自己出错照旧告警。
+    #[test]
+    fn a_library_without_models_is_not_a_warning() {
+        use super::ModelHalfReport;
+
+        let no_models = ModelHalfReport::no_models();
+        assert!(no_models.warnings(7).is_empty());
+        assert!(no_models.outcome().is_none());
+
+        let deferred = ModelHalfReport::skipped("model_incremental=false".to_owned());
+        assert_eq!(
+            deferred.warnings(7),
+            ["dbnum=7 初始化未生成模型：model_incremental=false"]
+        );
+        assert!(deferred.outcome().is_none());
+
+        let failed = ModelHalfReport::failed("服务打不开".to_owned());
+        assert_eq!(
+            failed.warnings(7),
+            ["dbnum=7 初始化模型半边失败（属性面已落库，模型水位不盖）：服务打不开"]
+        );
+
+        let body = production()
+            .split_once("async fn model_half(")
+            .expect("model_half")
+            .1
+            .split_once("async fn model_half_inner(")
+            .expect("inner follows")
+            .0;
+        assert!(
+            body.contains("return ModelHalfReport::no_models();"),
+            "非 DESI 那条出口给 no_models，不给 skipped"
         );
     }
 
