@@ -339,9 +339,12 @@ fn edges_sql(pe_key: &str, refno_u64: u64) -> String {
 }
 
 /// 面板 → 房间的登记表查询（`room_panel_relate`：`in` 房间、`out` 面板）。
+///
+/// 按面板走图（`([..])<-room_panel_relate`），不写 `WHERE out IN [..]`：谓词拿不到边索引、整表扫；边表上
+/// 只有 `(in, out)` 复合索引时，`IN [数组]` 还会静默回 0 行，每条归属的房间都成了空、也不报错。
 fn panel_rooms_sql(panel_keys: &[String]) -> String {
     format!(
-        "SELECT out, in FROM room_panel_relate WHERE out IN [{}];",
+        "SELECT out, in FROM array::flatten(([{}])<-room_panel_relate);",
         panel_keys.join(", ")
     )
 }
@@ -836,6 +839,17 @@ mod tests {
             "{sql}"
         );
         assert!(!sql.contains("pe_owner"), "{sql}");
+    }
+
+    /// 面板 → 房间的形状钉：按面板走图，不许退回 `WHERE out IN [..]`（见 [`panel_rooms_sql`]）。
+    #[test]
+    fn panel_rooms_sql_walks_the_graph_instead_of_filtering_the_registry() {
+        let sql = panel_rooms_sql(&["pe:1_10".to_string(), "pe:1_11".to_string()]);
+        assert_eq!(
+            sql,
+            "SELECT out, in FROM array::flatten(([pe:1_10, pe:1_11])<-room_panel_relate);"
+        );
+        assert!(!sql.contains("WHERE"), "{sql}");
     }
 
     #[test]
