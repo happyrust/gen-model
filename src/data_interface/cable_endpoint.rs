@@ -48,7 +48,7 @@ use e3d_model::increment::UpdatePlan;
 
 use crate::data_interface::generation_root::{GenerationRoot, refno_from_e3d, refno_to_e3d};
 use crate::data_interface::reverse_reference::SourceDb;
-use crate::data_interface::structural_connection::roots_on_owner_chain;
+use crate::data_interface::structural_connection::{placement_moved_roots, roots_on_owner_chain};
 
 /// 回执里逐库点名的跨库引用者上限，多出来的只报个数。
 const FOREIGN_NAMED_LIMIT: usize = 12;
@@ -127,7 +127,9 @@ pub fn sources_from_plan(plan: &UpdatePlan) -> Vec<CascadeSource> {
 }
 
 /// 从账本挑出要查的变更元素，并将落在 `CWBRAN` 子树内的路径输入（`RPATH` / `POINTR` / 桥架件）
-/// 沿 T 端 `owners` 上卷到所属 `CWBRAN` 根（按规则 E 展开整棵分支子树查 `STAREF` / `ENDREF`）。
+/// 沿 T 端 `owners` 上卷到所属 `CWBRAN` 根（按规则 E 展开整棵分支子树查 `STAREF` / `ENDREF`）；
+/// 同时对发生位姿漂移的容器 / 设备（`ZONE` / `SITE` / `EQUI` 等，GitHub #329）沿 T 端 `owners` 展开子孙，
+/// 使移动上层 `ZONE` 时其下的 `EQUI` / `ELCONN` / `CWBRAN`、以及移动 `EQUI` 时其下的 `ELCONN` 均进入点查。
 pub fn sources_from_plan_with_owners(
     plan: &UpdatePlan,
     owners: &BTreeMap<(u32, u32), RefNo>,
@@ -168,6 +170,70 @@ pub fn sources_from_plan_with_owners(
                         rule: Rule::Route,
                     });
                 }
+            }
+        }
+    }
+    if !owners.is_empty() {
+        let moved_containers: Vec<RefNo> = placement_moved_roots(plan)
+            .into_iter()
+            .filter(|(_, noun)| {
+                rule_for(noun) != Some(Rule::Route) && !is_branch_route_input(noun)
+            })
+            .map(|(refno, _)| refno)
+            .collect();
+        if !moved_containers.is_empty() {
+            let children = children_index(owners);
+            let root_nouns: BTreeMap<(u32, u32), &str> = roots_t
+                .iter()
+                .map(|root| {
+                    let refno = refno_to_e3d(root.root);
+                    ((refno.word0, refno.word1), root.noun.as_str())
+                })
+                .collect();
+            let mut visited: BTreeSet<(u32, u32)> = moved_containers
+                .iter()
+                .map(|refno| (refno.word0, refno.word1))
+                .collect();
+            let mut frontier = moved_containers;
+            for _ in 0..SUBTREE_DEPTH_LIMIT {
+                let mut next = Vec::new();
+                for parent in &frontier {
+                    let Some(kids) = children.get(&(parent.word0, parent.word1)) else {
+                        continue;
+                    };
+                    for &child in kids {
+                        let child_key = (child.word0, child.word1);
+                        if !visited.insert(child_key) {
+                            continue;
+                        }
+                        if cwbran_roots.contains(&child_key) {
+                            if seen.insert(child_key) {
+                                out.push(CascadeSource {
+                                    refno: child,
+                                    noun: "CWBRAN".to_string(),
+                                    rule: Rule::Route,
+                                });
+                            }
+                            continue;
+                        }
+                        if seen.insert(child_key) {
+                            out.push(CascadeSource {
+                                refno: child,
+                                noun: root_nouns
+                                    .get(&child_key)
+                                    .copied()
+                                    .unwrap_or("DESCENDANT")
+                                    .to_string(),
+                                rule: Rule::Endpoint,
+                            });
+                        }
+                        next.push(child);
+                    }
+                }
+                if next.is_empty() {
+                    break;
+                }
+                frontier = next;
             }
         }
     }
@@ -875,6 +941,117 @@ mod tests {
         assert!(
             points.contains(&r(103)),
             "上卷到 CWBRAN 100 后，query_points 必须覆盖同分支下的附着点 HATTA 103: {points:?}"
+        );
+    }
+
+    /// 容器与设备位姿变更（GitHub #329）：
+    /// - 移动上层 `ZONE` → 展开其下 `EQUI`、子级 `ELCONN`（`Rule::Endpoint`）以及 `CWBRAN`（`Rule::Route`，
+    ///   且不再把 `CWBRAN` 下的 `HATTA` 重复拆成 `Endpoint`）；
+    /// - 移动 `EQUI` 自身 → 展开子级 `ELCONN`（修复跨库电缆指到子级 `ELCONN` 漏级联）；
+    /// - 反例：`ZONE` 只改 `NAME`（`NoModel`）或仅改成员表 → 不展开任何子孙。
+    #[test]
+    fn moving_zone_or_equi_expands_descendant_elconn_and_cwbran_sources() {
+        use e3d_model::element_diff::{ElementDiff, MemberDelta};
+        use e3d_model::increment::{IncrementReport, UpdatePlan};
+        use e3d_model::ledger::{ChangeLedger, Disposition};
+
+        let make_plan = |ledger: ChangeLedger| UpdatePlan {
+            regenerate: BTreeSet::new(),
+            remove: BTreeSet::new(),
+            regenerate_derived: BTreeSet::new(),
+            derived_stale: BTreeSet::new(),
+            ledger,
+            full_rebuild: None,
+            report: IncrementReport::default(),
+        };
+        let attr_diff = |refno: RefNo, noun: &str, attrs: &[&str]| ElementDiff {
+            refno: refno.to_string(),
+            noun: noun.into(),
+            type_changed: None,
+            owner_changed: None,
+            members: None,
+            attributes: attrs.iter().map(|s| (*s).to_string()).collect(),
+            opaque: false,
+        };
+
+        // 10 (ZONE) -> 11 (EQUI) -> 12 (ELCONN)
+        //           -> 20 (CWAY) -> 21 (CWBRAN) -> 22 (HATTA)
+        let owners: BTreeMap<(u32, u32), RefNo> = [
+            ((DB, 10), r(10)),
+            ((DB, 11), r(10)),
+            ((DB, 12), r(11)),
+            ((DB, 20), r(10)),
+            ((DB, 21), r(20)),
+            ((DB, 22), r(21)),
+        ]
+        .into_iter()
+        .collect();
+        let roots_t = vec![root(11, "EQUI"), root(21, "CWBRAN")];
+
+        // 场景 1：仅 ZONE 10 改 POS
+        let mut ledger = ChangeLedger::default();
+        ledger.record(r(10), &attr_diff(r(10), "ZONE", &["POS"]));
+        ledger.dispose(r(10), Disposition::RolledUp);
+        let sources = sources_from_plan_with_owners(&make_plan(ledger), &owners, &roots_t);
+        assert!(sources.contains(&equi(11)), "应覆盖子 EQUI 11: {sources:?}");
+        assert!(
+            sources
+                .iter()
+                .any(|s| s.refno == r(12) && s.rule == Rule::Endpoint),
+            "应覆盖孙级 ELCONN 12: {sources:?}"
+        );
+        assert!(
+            sources.contains(&cwbran(21)),
+            "应覆盖子级 CWBRAN 21（Rule::Route）: {sources:?}"
+        );
+        assert!(
+            !sources.iter().any(|s| s.refno == r(22)),
+            "CWBRAN 21 下的 HATTA 22 由 Rule::Route 的 query_points 覆盖，不该重复拆为 Endpoint: {sources:?}"
+        );
+
+        // 场景 2：仅 EQUI 11 改 POS → 同时含 EQUI 11 自身与子级 ELCONN 12
+        let mut ledger = ChangeLedger::default();
+        ledger.record(r(11), &attr_diff(r(11), "EQUI", &["POS"]));
+        ledger.dispose(r(11), Disposition::RolledUp);
+        let sources = sources_from_plan_with_owners(&make_plan(ledger), &owners, &roots_t);
+        assert!(sources.contains(&equi(11)));
+        assert!(
+            sources
+                .iter()
+                .any(|s| s.refno == r(12) && s.rule == Rule::Endpoint),
+            "移动 EQUI 必须展开子级 ELCONN 12: {sources:?}"
+        );
+
+        // 反例：ZONE 10 只改 NAME（NoModel）与仅增删成员 → 0 源
+        let mut ledger = ChangeLedger::default();
+        ledger.record(r(10), &attr_diff(r(10), "ZONE", &["NAME"]));
+        ledger.dispose(r(10), Disposition::NoModel);
+        assert!(
+            sources_from_plan_with_owners(&make_plan(ledger), &owners, &roots_t).is_empty(),
+            "NoModel 元数据改动不得展开子孙"
+        );
+
+        let mut ledger = ChangeLedger::default();
+        ledger.record(
+            r(10),
+            &ElementDiff {
+                refno: r(10).to_string(),
+                noun: "ZONE".into(),
+                type_changed: None,
+                owner_changed: None,
+                members: Some(MemberDelta {
+                    added: vec![r(99).to_string()],
+                    removed: vec![],
+                    reordered: false,
+                }),
+                attributes: vec![],
+                opaque: false,
+            },
+        );
+        ledger.dispose(r(10), Disposition::RolledUp);
+        assert!(
+            sources_from_plan_with_owners(&make_plan(ledger), &owners, &roots_t).is_empty(),
+            "仅增删 ZONE 成员不得把既有兄弟 EQUI/CWBRAN 拉进级联"
         );
     }
 
