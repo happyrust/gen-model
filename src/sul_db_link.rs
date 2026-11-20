@@ -1,0 +1,644 @@
+//! SUL_DB 的库连接状态：进程里只有一份，来自常驻探活（ADR-104，Spec 043）。
+//!
+//! 客户端断线后每秒重连、永不放弃，重连期间调用一律干等、不报错；断线期间交给它的请求，
+//! 重连后照发，不管调用方还等不等。所以「库断了」等不到调用方自己报错：这里每
+//! [`PROBE_EVERY`] 发一次 `RETURN 1;`，每次以 [`PROBE_TIMEOUT`] 为限，连续 [`DOWN_AFTER`]
+//! 次没回判断开，一次回来判恢复。写入 lane、派发门、`/health` 都读这一份；单次调用的失败
+//! 只进断连账本（[`crate::surreal_retry`]），不改这里的状态。
+//!
+//! 恢复之后要过 [`SETTLE`] 才算落定：断线期间排着的写入会在重连后执行，新任务得等它们落完。
+//! 落定只从「断开 → 恢复」算起，进程刚起第一次探到不用等。
+
+use std::fmt;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use aios_core::SUL_DB;
+use chrono::{DateTime, Local};
+use surrealdb::{Surreal, engine::any::Any};
+use tokio::sync::watch;
+use tokio::time::{Instant, MissedTickBehavior};
+
+use crate::options::StoreMode;
+
+/// 探活间隔。
+pub const PROBE_EVERY: Duration = Duration::from_secs(5);
+/// 一次探活的期限，过了就算这一次没回。
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// 连续几次没回判断开。
+pub const DOWN_AFTER: u32 = 3;
+/// 恢复后过多久放行新任务。不能短于写入 lane 单笔事务期限的上限：重连后才执行的迟到写入
+/// 可能正是一笔大事务。
+pub const SETTLE: Duration = Duration::from_secs(180);
+
+/// 一个时刻。判定与落定只看单调时钟，墙上时钟只给人看。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    pub mono: Instant,
+    pub wall: DateTime<Local>,
+}
+
+impl Stamp {
+    pub fn now() -> Self {
+        Self {
+            mono: Instant::now(),
+            wall: Local::now(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkKind {
+    /// 刚启动、还没探到。不算连着。
+    Unknown,
+    Up,
+    Down,
+}
+
+impl LinkKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Up => "up",
+            Self::Down => "down",
+        }
+    }
+}
+
+/// 库连接状态。只在进程里，重启从 [`LinkKind::Unknown`] 起。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkStatus {
+    pub kind: LinkKind,
+    /// 进入当前状态的时刻：断开是这一串没回的第一次，连着是第一次探到或恢复的那一次。
+    pub since: Option<Stamp>,
+    /// 连续没回的次数，回来一次就清零。
+    pub misses: u32,
+    /// 这一串连续没回的第一次。
+    pub first_miss_at: Option<Stamp>,
+    pub last_ok_at: Option<Stamp>,
+    /// 最近一次「断开 → 恢复」；落定从它算起。
+    pub recovered_at: Option<Stamp>,
+    /// 最近一次没回的原因。
+    pub last_miss: Option<String>,
+}
+
+impl LinkStatus {
+    pub fn unknown() -> Self {
+        Self {
+            kind: LinkKind::Unknown,
+            since: None,
+            misses: 0,
+            first_miss_at: None,
+            last_ok_at: None,
+            recovered_at: None,
+            last_miss: None,
+        }
+    }
+
+    /// 库在进程里（mem 形态）：永远连着。
+    pub fn always_up() -> Self {
+        let now = Stamp::now();
+        Self {
+            kind: LinkKind::Up,
+            since: Some(now),
+            last_ok_at: Some(now),
+            ..Self::unknown()
+        }
+    }
+
+    /// 连着，并且离最近一次恢复已过 `settle`。
+    pub fn is_settled(&self, now: Instant, settle: Duration) -> bool {
+        self.settle_remaining(now, settle)
+            .is_some_and(|left| left.is_zero())
+    }
+
+    /// 离落定还差多久；不是连着时为 `None`——那要等的是状态变化，不是时间。
+    fn settle_remaining(&self, now: Instant, settle: Duration) -> Option<Duration> {
+        if self.kind != LinkKind::Up {
+            return None;
+        }
+        Some(self.recovered_at.map_or(Duration::ZERO, |at| {
+            settle.saturating_sub(now.saturating_duration_since(at.mono))
+        }))
+    }
+}
+
+/// 一次探活没回。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeMiss {
+    TimedOut(Duration),
+    Failed(String),
+}
+
+impl fmt::Display for ProbeMiss {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TimedOut(limit) => write!(f, "超过 {} 秒未响应", limit.as_secs()),
+            Self::Failed(error) => f.write_str(error),
+        }
+    }
+}
+
+/// 探一次：`RETURN 1;`，以 [`PROBE_TIMEOUT`] 为限。库答了就算回来，语句结果不看。
+pub async fn probe_once(db: &Surreal<Any>) -> Result<Duration, ProbeMiss> {
+    let started = Instant::now();
+    match tokio::time::timeout(PROBE_TIMEOUT, db.query("RETURN 1;")).await {
+        Ok(Ok(_)) => Ok(started.elapsed()),
+        Ok(Err(error)) => Err(ProbeMiss::Failed(error.to_string())),
+        Err(_) => Err(ProbeMiss::TimedOut(PROBE_TIMEOUT)),
+    }
+}
+
+/// 判定：上一状态加这一次探活的结果，得出新状态。
+///
+/// 连续 `down_after` 次没回才判断开，断开时刻记这一串的第一次；任何一次回来就判连着，
+/// 从断开回来的那一次记为恢复。还没探到过时，没回不会把状态变成连着。
+pub fn judge(
+    prev: &LinkStatus,
+    probe: &Result<Duration, ProbeMiss>,
+    now: Stamp,
+    down_after: u32,
+) -> LinkStatus {
+    let mut next = prev.clone();
+    match probe {
+        Ok(_) => {
+            if prev.kind != LinkKind::Up {
+                next.kind = LinkKind::Up;
+                next.since = Some(now);
+            }
+            if prev.kind == LinkKind::Down {
+                next.recovered_at = Some(now);
+            }
+            next.misses = 0;
+            next.first_miss_at = None;
+            next.last_ok_at = Some(now);
+        }
+        Err(miss) => {
+            let first = prev.first_miss_at.unwrap_or(now);
+            next.misses = prev.misses.saturating_add(1);
+            next.first_miss_at = Some(first);
+            next.last_miss = Some(miss.to_string());
+            if next.misses >= down_after && prev.kind != LinkKind::Down {
+                next.kind = LinkKind::Down;
+                next.since = Some(first);
+            }
+        }
+    }
+    next
+}
+
+/// 状态变化各写一行日志；判断开那一下记进断连账本。
+fn report_transition(prev: &LinkStatus, next: &LinkStatus, settle: Duration) {
+    if prev.kind == next.kind {
+        return;
+    }
+    match next.kind {
+        LinkKind::Down => {
+            let since = next
+                .since
+                .map_or_else(|| "?".to_string(), |at| at.wall.format("%H:%M:%S").to_string());
+            let reason = next.last_miss.as_deref().unwrap_or("?");
+            let message = format!(
+                "库连接已断：探活连续 {} 次没回（自 {since}），最近一次：{reason}",
+                next.misses
+            );
+            log::warn!("{message}");
+            eprintln!("{message}");
+            crate::surreal_retry::record_sul_db_disconnect(&format!(
+                "常驻探活 transport failed: {reason}"
+            ));
+        }
+        LinkKind::Up if prev.kind == LinkKind::Down => {
+            let down_for = match (prev.since, next.since) {
+                (Some(from), Some(to)) => to.mono.saturating_duration_since(from.mono).as_secs(),
+                _ => 0,
+            };
+            let message = format!(
+                "库连接已恢复（断了约 {down_for} 秒），{} 秒后放行新任务",
+                settle.as_secs()
+            );
+            log::info!("{message}");
+            println!("{message}");
+        }
+        LinkKind::Up => log::info!("库连接：首次探活已回"),
+        LinkKind::Unknown => {}
+    }
+}
+
+async fn run_probe(tx: watch::Sender<LinkStatus>) {
+    let mut ticker = tokio::time::interval(PROBE_EVERY);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        let probe = probe_once(&SUL_DB).await;
+        let prev = tx.borrow().clone();
+        let next = judge(&prev, &probe, Stamp::now(), DOWN_AFTER);
+        report_transition(&prev, &next, SETTLE);
+        tx.send_replace(next);
+    }
+}
+
+/// 只有落盘形态要探：mem 形态库就在进程里，断不了。
+fn needs_probe(mode: StoreMode) -> bool {
+    mode.is_durable()
+}
+
+/// 读库连接状态的句柄。写入 lane、派发门、有界包装都收它、不直接读进程那一份，
+/// 测试才翻得动状态。
+#[derive(Debug, Clone)]
+pub struct LinkHandle {
+    rx: watch::Receiver<LinkStatus>,
+    settle: Duration,
+}
+
+impl LinkHandle {
+    /// 进程那一份。第一次调用时才起常驻探活，所以第一次必须在 tokio 运行时里调。
+    pub fn process() -> Self {
+        static PROCESS: OnceLock<LinkHandle> = OnceLock::new();
+        PROCESS
+            .get_or_init(|| {
+                if needs_probe(crate::options::store_mode()) {
+                    let (tx, rx) = watch::channel(LinkStatus::unknown());
+                    tokio::spawn(run_probe(tx));
+                    Self { rx, settle: SETTLE }
+                } else {
+                    Self::fixed(LinkStatus::always_up())
+                }
+            })
+            .clone()
+    }
+
+    /// 状态永远不变的句柄：发送端当场丢掉，读得到最后的值，等变化永远等不到。
+    fn fixed(status: LinkStatus) -> Self {
+        let (_, rx) = watch::channel(status);
+        Self { rx, settle: SETTLE }
+    }
+
+    pub fn current(&self) -> LinkStatus {
+        self.rx.borrow().clone()
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.current().is_settled(Instant::now(), self.settle)
+    }
+
+    /// 判断开就就绪，已经断着就立刻就绪。状态不会再变的句柄上永不就绪。
+    pub async fn until_down(&self) {
+        let mut rx = self.rx.clone();
+        let closed = rx
+            .wait_for(|status| status.kind == LinkKind::Down)
+            .await
+            .is_err();
+        if closed {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// 连着并且已落定时就绪。
+    pub async fn until_settled(&self) {
+        let mut rx = self.rx.clone();
+        loop {
+            let left = rx
+                .borrow_and_update()
+                .settle_remaining(Instant::now(), self.settle);
+            match left {
+                Some(left) if left.is_zero() => return,
+                Some(left) => {
+                    tokio::select! {
+                        () = tokio::time::sleep(left) => {}
+                        changed = rx.changed() => {
+                            if changed.is_err() {
+                                tokio::time::sleep(left).await;
+                            }
+                        }
+                    }
+                }
+                None => {
+                    if rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// `/health` 的 `sul_db.link` 一格。
+    pub fn health_view(&self) -> serde_json::Value {
+        let status = self.current();
+        serde_json::json!({
+            "state": status.kind.as_str(),
+            "since": status.since.map(|at| at.wall.to_rfc3339()),
+            "misses": status.misses,
+            "last_ok_at": status.last_ok_at.map(|at| at.wall.to_rfc3339()),
+            "settled": status.is_settled(Instant::now(), self.settle),
+        })
+    }
+
+    /// 测试用：状态由返回的 [`ManualLink`] 手动翻。
+    #[cfg(test)]
+    pub(crate) fn manual(settle: Duration) -> (Self, ManualLink) {
+        let (tx, rx) = watch::channel(LinkStatus::unknown());
+        (Self { rx, settle }, ManualLink { tx })
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct ManualLink {
+    tx: watch::Sender<LinkStatus>,
+}
+
+#[cfg(test)]
+impl ManualLink {
+    pub(crate) fn set(&self, status: LinkStatus) {
+        self.tx.send_replace(status);
+    }
+
+    /// 首次探到：连着，不用落定。
+    pub(crate) fn up(&self) {
+        self.set(LinkStatus::always_up());
+    }
+
+    pub(crate) fn down(&self) {
+        let now = Stamp::now();
+        self.set(LinkStatus {
+            kind: LinkKind::Down,
+            since: Some(now),
+            misses: DOWN_AFTER,
+            first_miss_at: Some(now),
+            ..LinkStatus::unknown()
+        });
+    }
+
+    /// 刚从断开恢复：落定从此刻算起。
+    pub(crate) fn recovered(&self) {
+        let now = Stamp::now();
+        self.set(LinkStatus {
+            kind: LinkKind::Up,
+            since: Some(now),
+            last_ok_at: Some(now),
+            recovered_at: Some(now),
+            ..LinkStatus::unknown()
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(base: Stamp, secs: u64) -> Stamp {
+        Stamp {
+            mono: base.mono + Duration::from_secs(secs),
+            wall: base.wall + chrono::Duration::seconds(secs as i64),
+        }
+    }
+
+    fn ok() -> Result<Duration, ProbeMiss> {
+        Ok(Duration::from_millis(3))
+    }
+
+    fn miss() -> Result<Duration, ProbeMiss> {
+        Err(ProbeMiss::TimedOut(PROBE_TIMEOUT))
+    }
+
+    /// 从 `from` 起依次喂探活结果（第几秒、结果），返回每一步之后的状态。
+    fn feed(
+        base: Stamp,
+        from: LinkStatus,
+        probes: &[(u64, Result<Duration, ProbeMiss>)],
+    ) -> Vec<LinkStatus> {
+        let mut status = from;
+        probes
+            .iter()
+            .map(|(secs, probe)| {
+                status = judge(&status, probe, at(base, *secs), DOWN_AFTER);
+                status.clone()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn down_takes_three_misses_in_a_row_and_dates_from_the_first() {
+        let base = Stamp::now();
+        let steps = feed(
+            base,
+            LinkStatus::unknown(),
+            &[(0, ok()), (5, miss()), (10, miss()), (15, miss())],
+        );
+        assert_eq!(steps[0].kind, LinkKind::Up);
+        assert_eq!(steps[2].kind, LinkKind::Up, "两次没回还算连着");
+        assert_eq!(steps[2].misses, 2);
+        assert_eq!(steps[3].kind, LinkKind::Down);
+        assert_eq!(steps[3].misses, 3);
+        assert_eq!(steps[3].since, Some(at(base, 5)));
+    }
+
+    #[test]
+    fn one_answer_brings_it_back_and_counts_as_a_recovery() {
+        let base = Stamp::now();
+        let steps = feed(
+            base,
+            LinkStatus::unknown(),
+            &[
+                (0, ok()),
+                (5, miss()),
+                (10, miss()),
+                (15, miss()),
+                (20, miss()),
+                (25, ok()),
+            ],
+        );
+        assert_eq!(steps[4].since, Some(at(base, 5)), "断着时继续没回，断开时刻不往后挪");
+        let back = &steps[5];
+        assert_eq!(back.kind, LinkKind::Up);
+        assert_eq!(back.misses, 0);
+        assert_eq!(back.first_miss_at, None);
+        assert_eq!(back.since, Some(at(base, 25)));
+        assert_eq!(back.recovered_at, Some(at(base, 25)));
+        assert_eq!(back.last_ok_at, Some(at(base, 25)));
+    }
+
+    #[test]
+    fn misses_short_of_the_threshold_are_not_a_recovery() {
+        let base = Stamp::now();
+        let steps = feed(
+            base,
+            LinkStatus::unknown(),
+            &[(0, ok()), (5, miss()), (10, miss()), (15, ok())],
+        );
+        let last = &steps[3];
+        assert_eq!(last.kind, LinkKind::Up);
+        assert_eq!(last.since, Some(at(base, 0)));
+        assert_eq!(last.recovered_at, None);
+        assert!(last.is_settled(at(base, 15).mono, SETTLE));
+    }
+
+    #[test]
+    fn unknown_is_neither_connected_nor_settled() {
+        let base = Stamp::now();
+        assert!(!LinkStatus::unknown().is_settled(base.mono, SETTLE));
+
+        let steps = feed(base, LinkStatus::unknown(), &[(0, miss()), (5, miss())]);
+        assert_eq!(steps[1].kind, LinkKind::Unknown);
+        assert!(!steps[1].is_settled(at(base, 5).mono, SETTLE));
+
+        let steps = feed(
+            base,
+            LinkStatus::unknown(),
+            &[(0, miss()), (5, miss()), (10, miss())],
+        );
+        assert_eq!(steps[2].kind, LinkKind::Down, "还没探到过，连续没回也照样判断开");
+        assert_eq!(steps[2].since, Some(base));
+    }
+
+    #[test]
+    fn first_answer_after_start_needs_no_settle() {
+        let base = Stamp::now();
+        let steps = feed(base, LinkStatus::unknown(), &[(0, ok())]);
+        assert_eq!(steps[0].recovered_at, None);
+        assert!(steps[0].is_settled(base.mono, SETTLE));
+    }
+
+    #[test]
+    fn settle_counts_from_the_last_recovery() {
+        let base = Stamp::now();
+        let steps = feed(
+            base,
+            LinkStatus::unknown(),
+            &[
+                (0, ok()),
+                (5, miss()),
+                (10, miss()),
+                (15, miss()),
+                (20, ok()),
+                (25, miss()),
+                (30, miss()),
+                (35, miss()),
+                (40, ok()),
+            ],
+        );
+        let first_back = &steps[4];
+        assert!(!first_back.is_settled(at(base, 20 + 179).mono, SETTLE));
+        assert!(first_back.is_settled(at(base, 20 + 180).mono, SETTLE));
+
+        let last_back = &steps[8];
+        assert_eq!(last_back.recovered_at, Some(at(base, 40)));
+        assert!(
+            !last_back.is_settled(at(base, 20 + 180).mono, SETTLE),
+            "落定从最后一次恢复算，不从第一次"
+        );
+        assert!(last_back.is_settled(at(base, 40 + 180).mono, SETTLE));
+    }
+
+    #[test]
+    fn settle_covers_the_longest_writer_transaction() {
+        assert!(SETTLE >= crate::data_interface::persist_writer::transaction_timeout(usize::MAX));
+    }
+
+    #[test]
+    fn only_durable_stores_are_probed() {
+        assert!(!needs_probe(StoreMode::Mem));
+        assert!(needs_probe(StoreMode::RocksDb));
+    }
+
+    #[test]
+    fn miss_texts_match_the_health_probe_wording() {
+        assert_eq!(ProbeMiss::TimedOut(PROBE_TIMEOUT).to_string(), "超过 2 秒未响应");
+        assert_eq!(
+            ProbeMiss::Failed("connection reset".to_string()).to_string(),
+            "connection reset"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_once_answers_on_an_in_memory_store() {
+        let db = surrealdb::engine::any::connect("mem://")
+            .await
+            .expect("mem://");
+        db.use_ns("probe").use_db("probe").await.expect("ns/db");
+        assert!(probe_once(&db).await.is_ok());
+    }
+
+    async fn let_tasks_run() {
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn until_down_wakes_on_the_flip_and_is_ready_while_down() {
+        let (link, manual) = LinkHandle::manual(SETTLE);
+        manual.up();
+        let waiter = tokio::spawn({
+            let link = link.clone();
+            async move { link.until_down().await }
+        });
+        let_tasks_run().await;
+        assert!(!waiter.is_finished());
+
+        manual.down();
+        let_tasks_run().await;
+        assert!(waiter.is_finished());
+        tokio::time::timeout(Duration::from_millis(1), link.until_down())
+            .await
+            .expect("已经断着就立刻就绪");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn until_settled_waits_out_the_settle_time_after_a_recovery() {
+        let (link, manual) = LinkHandle::manual(SETTLE);
+        manual.down();
+        let waiter = tokio::spawn({
+            let link = link.clone();
+            async move { link.until_settled().await }
+        });
+        let_tasks_run().await;
+        assert!(!waiter.is_finished(), "断着不放行");
+
+        manual.recovered();
+        tokio::time::advance(SETTLE - Duration::from_secs(1)).await;
+        let_tasks_run().await;
+        assert!(!waiter.is_finished(), "落定之前不放行");
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let_tasks_run().await;
+        assert!(waiter.is_finished());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fixed_handle_is_settled_and_never_goes_down() {
+        let link = LinkHandle::fixed(LinkStatus::always_up());
+        assert_eq!(link.current().kind, LinkKind::Up);
+        assert!(link.is_settled());
+        tokio::time::timeout(Duration::from_millis(1), link.until_settled())
+            .await
+            .expect("mem 形态不用等");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(60), link.until_down())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn health_view_carries_the_link_fields() {
+        let (link, manual) = LinkHandle::manual(SETTLE);
+        manual.set(judge(&LinkStatus::unknown(), &miss(), Stamp::now(), DOWN_AFTER));
+        let view = link.health_view();
+        assert_eq!(view["state"], "unknown");
+        assert_eq!(view["misses"], 1);
+        assert_eq!(view["settled"], false);
+        assert!(view["since"].is_null());
+
+        manual.recovered();
+        let view = link.health_view();
+        assert_eq!(view["state"], "up");
+        assert_eq!(view["misses"], 0);
+        assert_eq!(view["settled"], false);
+        assert!(view["since"].is_string());
+        assert!(view["last_ok_at"].is_string());
+
+        tokio::time::advance(SETTLE).await;
+        assert_eq!(link.health_view()["settled"], true);
+    }
+}
