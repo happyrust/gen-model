@@ -141,10 +141,12 @@ pub(crate) async fn lookup(
     lookup_scoped(member, tree, false).await
 }
 
-/// 同 [`lookup`]，但口径是构件自身 ∪ 同一生成根里的直接子层，每条归属带 `holder`（边挂在谁身上）。
+/// 同 [`lookup`]，但口径是构件自身 ∪ 全部后代，每条归属带 `holder`（边挂在谁身上）。后代分属几个
+/// 生成根时（PIPE 下的几条 BRAN）逐根算、合在一起。
 ///
-/// `GET /api/v1/element/rooms` 用它，与落盘形态的边查询（`inst_relate.anc[1]`）同一口径。只问自身时
-/// BRAN 只剩自己的直段：只挂一个阀门、一个管帽的短支管一间房也答不出来，而它的阀门明明在房间里。
+/// `GET /api/v1/element/rooms` 用它，与落盘形态的边查询（`inst_relate.anc CONTAINS`）同一口径。只问自身时
+/// BRAN 只剩自己的直段：只挂一个阀门、一个管帽的短支管一间房也答不出来，而它的阀门明明在房间里；
+/// 只算直接子层时 PIPE 一件都拿不到（管件是 PIPE 的孙层）。
 pub(crate) async fn lookup_with_members(
     member: RefnoEnum,
     tree: Arc<DirectTreeService>,
@@ -152,116 +154,134 @@ pub(crate) async fn lookup_with_members(
     lookup_scoped(member, tree, true).await
 }
 
-/// 一条投影记录算不算这个构件的：自身的记录算；`with_direct_members` 时直接子层的也算
-/// （`ancestors[0]` 是记录自己、`ancestors[1]` 是它的父）。
+/// 一条投影记录算不算这个构件的：自身的记录算；`with_descendants` 时祖先链（「自身 → 顶层」）
+/// 里有它的也算。
 fn record_in_scope(
     source: RefNo,
     ancestors: &[i64],
     member: RefNo,
-    with_direct_members: bool,
+    with_descendants: bool,
 ) -> bool {
-    source == member || (with_direct_members && ancestors.get(1) == Some(&packed_refno(member)))
+    source == member || (with_descendants && ancestors.contains(&packed_refno(member)))
 }
 
 async fn lookup_scoped(
     member: RefnoEnum,
     tree: Arc<DirectTreeService>,
-    with_direct_members: bool,
+    with_descendants: bool,
 ) -> anyhow::Result<Value> {
     ensure!(
         crate::options::room_membership(),
         RoomNotReady("room calculation is disabled")
     );
     let resolve_tree = tree.clone();
-    let Some(root) = tokio::task::spawn_blocking(move || {
-        resolve_tree.generation_root_of(
-            member.refno(),
-            &super::generation_root::configured_delivery_unit_types(),
-        )
+    let roots = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<RefnoEnum>> {
+        let unit_types = super::generation_root::configured_delivery_unit_types();
+        let roots = if with_descendants {
+            resolve_tree.generation_roots_in_subtree(member.refno(), &unit_types)?
+        } else {
+            resolve_tree
+                .generation_root_of(member.refno(), &unit_types)?
+                .into_iter()
+                .collect()
+        };
+        Ok(roots.into_iter().map(|found| found.root).collect())
     })
     .await
-    .context("room root task failed")??
-    else {
+    .context("room root task failed")??;
+    if roots.is_empty() {
         // 容器（WORL / SITE / ZONE …）与不在任何交付单元之下的元素没有生成根，也就没有房间归属可算：
         // 与摄入形态（`query_service::room` 对 `generation_root = None`）同一口径回 `not_computed`。
-        // 此前抛 `RoomNotReady` → 409「updating」，前端会把一个永远不会变的容器当成「房间归属更新中」。
+        // 不抛 `RoomNotReady`：`/element/rooms` 把它答成「还没算完」（`settled = false`），
+        // 前端会把一个永远不会变的容器当成「房间归属更新中」。
         return Ok(no_generation_root_reply(member));
-    };
-    let root = super::generation_root::refno_to_e3d(root.root);
+    }
     let native_member = super::generation_root::refno_to_e3d(member);
     let store = ModelMemoryStore::global();
     let scope = ProjectionScope::Current;
-    let epoch = store.commit_epoch(root.dbno());
-    let receipt = store
-        .receipt(scope, root)
-        .ok_or(RoomNotReady("model is not ready"))?;
-    let target = receipt
-        .model_target
-        .clone()
-        .ok_or(RoomNotReady("model has no source identity"))?;
-    ensure!(
-        target.design.dbnum == root.dbno() && target.design.session == receipt.source_sesno,
-        RoomNotReady("model source identity is inconsistent")
-    );
-    let before = target.clone();
-    let source_tree = tree.clone();
-    ensure!(
-        tokio::task::spawn_blocking(move || {
-            let selected = source_tree.source_metadata(root.dbno())?;
-            // 来源会话按「没落后」判（ADR-089 D6）：E3D 每次登录都给 DESI 前移一个只有 DBMDAT 的会话，按等值判
-            // 登录之后每个根的房间点查都是「model source has changed」；身份变了 / 回拨由 `target_current` 拦。
-            Ok::<_, anyhow::Error>(
-                selected.source.sesno >= before.design.session
-                    && selected.source.file.canonicalize()?
-                        == Path::new(&before.design.file).canonicalize()?
-                    && target_current(&before)?,
-            )
-        })
-        .await??,
-        RoomNotReady("model source has changed; regenerate model")
-    );
+    let mut pinned = Vec::with_capacity(roots.len());
+    for root in roots {
+        let root = super::generation_root::refno_to_e3d(root);
+        let epoch = store.commit_epoch(root.dbno());
+        let receipt = store
+            .receipt(scope, root)
+            .ok_or(RoomNotReady("model is not ready"))?;
+        let target = receipt
+            .model_target
+            .clone()
+            .ok_or(RoomNotReady("model has no source identity"))?;
+        ensure!(
+            target.design.dbnum == root.dbno() && target.design.session == receipt.source_sesno,
+            RoomNotReady("model source identity is inconsistent")
+        );
+        let before = target.clone();
+        let source_tree = tree.clone();
+        ensure!(
+            tokio::task::spawn_blocking(move || {
+                let selected = source_tree.source_metadata(root.dbno())?;
+                // 来源会话按「没落后」判（ADR-089 D6）：E3D 每次登录都给 DESI 前移一个只有 DBMDAT 的会话，按等值判
+                // 登录之后每个根的房间点查都是「model source has changed」；身份变了 / 回拨由 `target_current` 拦。
+                Ok::<_, anyhow::Error>(
+                    selected.source.sesno >= before.design.session
+                        && selected.source.file.canonicalize()?
+                            == Path::new(&before.design.file).canonicalize()?
+                        && target_current(&before)?,
+                )
+            })
+            .await??,
+            RoomNotReady("model source has changed; regenerate model")
+        );
+        pinned.push((root, epoch, receipt, target));
+    }
     let _serial = crate::fast_model::spatial_state::lock_spatial_serial().await;
     let rooms = room_resident::current_for_calculation()
         .map_err(|_| RoomNotReady("room definitions are not ready"))?;
     let definition = rooms.input_version();
-    let records = store
-        .records_of_root(scope, root)
-        .into_iter()
-        .filter(|record| {
-            record_in_scope(
-                record.source_refno,
-                &record.ancestors,
-                native_member,
-                with_direct_members,
-            )
-        })
-        .collect::<Vec<_>>();
-    let model = rooms.clone();
-    let mesh_dir = crate::options::meshes_dir();
-    let version = definition.clone();
-    let session = i32::try_from(receipt.source_sesno).context("room session overflow")?;
-    let mut edges = tokio::task::spawn_blocking(move || {
-        MemoryRoomCalculator::new(model, mesh_dir)?.calculate(
-            root.dbno(),
-            session,
-            &version,
-            &records,
-        )
-    })
-    .await
-    .context("room calculation task failed")??;
-    let source_current = tokio::task::spawn_blocking(move || {
-        Ok::<_, anyhow::Error>(tree.is_current() && target_current(&target)?)
-    })
-    .await??;
+    let mut edges = Vec::new();
+    for (root, _, receipt, _) in &pinned {
+        let records = store
+            .records_of_root(scope, *root)
+            .into_iter()
+            .filter(|record| {
+                record_in_scope(
+                    record.source_refno,
+                    &record.ancestors,
+                    native_member,
+                    with_descendants,
+                )
+            })
+            .collect::<Vec<_>>();
+        let model = rooms.clone();
+        let mesh_dir = crate::options::meshes_dir();
+        let version = definition.clone();
+        let dbno = root.dbno();
+        let session = i32::try_from(receipt.source_sesno).context("room session overflow")?;
+        edges.extend(
+            tokio::task::spawn_blocking(move || {
+                MemoryRoomCalculator::new(model, mesh_dir)?
+                    .calculate(dbno, session, &version, &records)
+            })
+            .await
+            .context("room calculation task failed")??,
+        );
+    }
     let after = room_resident::current_for_calculation()
         .map_err(|_| RoomNotReady("room definitions became unavailable"))?;
-    require_stable(
-        store.commit_epoch(root.dbno()) == epoch
-            && store.receipt(scope, root).as_ref() == Some(&receipt),
-        source_current,
-        after.input_version() == definition,
-    )?;
+    let rooms_stable = after.input_version() == definition;
+    for (root, epoch, receipt, target) in &pinned {
+        let source_tree = tree.clone();
+        let target = target.clone();
+        let source_current = tokio::task::spawn_blocking(move || {
+            Ok::<_, anyhow::Error>(source_tree.is_current() && target_current(&target)?)
+        })
+        .await??;
+        require_stable(
+            store.commit_epoch(root.dbno()) == *epoch
+                && store.receipt(scope, *root).as_ref() == Some(receipt),
+            source_current,
+            rooms_stable,
+        )?;
+    }
     edges.sort_by(|a, b| {
         b.member
             .inside_count
@@ -275,10 +295,15 @@ async fn lookup_scoped(
         "inside_count": edge.member.inside_count, "center_dist": edge.member.center_dist,
         "holder": edge.member.refno.to_string(),
     })).collect::<Vec<_>>();
+    // 世代与会话是一个生成根的回执值；几根合算时没有单一的值，给 null。
+    let (model_epoch, source_sesno) = match pinned.as_slice() {
+        [(_, epoch, receipt, _)] => (json!(epoch), json!(receipt.source_sesno)),
+        _ => (Value::Null, Value::Null),
+    };
     Ok(
         json!({"refno": member.to_string(), "memberships": memberships,
         "room_membership": true, "calculation_status": "computed", "source": "memory",
-        "model_epoch": epoch, "source_sesno": receipt.source_sesno,
+        "model_epoch": model_epoch, "source_sesno": source_sesno,
         "room_definition_version": definition, "published_version": null,
         "stale": null, "publication_status": "unsupported"}),
     )
@@ -303,38 +328,39 @@ mod tests {
         assert!(!body.contains("open_from_env()"), "{body}");
     }
 
-    /// `lookup_with_members` 的取件口径：BRAN 自己的直段（来源就是它）与它的直接子层
-    /// （`ancestors[1]` 是它）都算，孙层和别的分支不算；只问自身时还是只有直段。
+    /// `lookup_with_members` 的取件口径：问 BRAN 时它自己的直段（来源就是它）、阀门（子层）与阀门下的
+    /// 零件（孙层）都算，别的分支不算；问 PIPE 时两条分支都算——只看直接子层时 PIPE 一件都拿不到；
+    /// 只问自身时还是只有直段。
     #[test]
-    fn direct_members_join_only_when_asked() {
+    fn descendants_join_only_when_asked() {
+        let pipe = RefNo::new(24383, 69999);
         let bran = RefNo::new(24383, 70000);
         let valve = RefNo::new(24383, 70001);
         let valve_part = RefNo::new(24383, 70003);
+        let other_bran = RefNo::new(24383, 70010);
         let other = RefNo::new(24383, 70011);
-        let pipe = packed_refno(RefNo::new(24383, 69999));
+        let chain = |refnos: &[RefNo]| -> Vec<i64> {
+            refnos.iter().map(|refno| packed_refno(*refno)).collect()
+        };
         let records: [(RefNo, Vec<i64>); 4] = [
-            (bran, vec![packed_refno(bran), pipe]),
-            (valve, vec![packed_refno(valve), packed_refno(bran), pipe]),
-            (
-                valve_part,
-                vec![packed_refno(valve_part), packed_refno(valve), packed_refno(bran)],
-            ),
-            (
-                other,
-                vec![packed_refno(other), packed_refno(RefNo::new(24383, 70010)), pipe],
-            ),
+            (bran, chain(&[bran, pipe])),
+            (valve, chain(&[valve, bran, pipe])),
+            (valve_part, chain(&[valve_part, valve, bran, pipe])),
+            (other, chain(&[other, other_bran, pipe])),
         ];
-        let picked = |with_direct_members: bool| -> Vec<RefNo> {
+        let picked = |member: RefNo, with_descendants: bool| -> Vec<RefNo> {
             records
                 .iter()
                 .filter(|(source, ancestors)| {
-                    record_in_scope(*source, ancestors, bran, with_direct_members)
+                    record_in_scope(*source, ancestors, member, with_descendants)
                 })
                 .map(|(source, _)| *source)
                 .collect()
         };
-        assert_eq!(picked(true), vec![bran, valve]);
-        assert_eq!(picked(false), vec![bran]);
+        assert_eq!(picked(bran, true), vec![bran, valve, valve_part]);
+        assert_eq!(picked(pipe, true), vec![bran, valve, valve_part, other]);
+        assert_eq!(picked(bran, false), vec![bran]);
+        assert_eq!(picked(pipe, false), Vec::<RefNo>::new());
     }
 
     /// 会话位 0 的项（字典库）只比身份；记了会话的项身份要对上、会话按规则对。AMS 的六本字典库文件最新
@@ -451,7 +477,7 @@ mod tests {
         );
     }
 
-    /// 容器 / 无生成根的元素回 `not_computed`（与摄入形态同口径），不再是 `RoomNotReady` → 409。
+    /// 容器 / 无生成根的元素回 `not_computed`（与摄入形态同口径），不是 `RoomNotReady`（那会被答成还没算完）。
     #[test]
     fn an_element_without_a_generation_root_is_not_computed_rather_than_updating() {
         let reply = no_generation_root_reply(RefnoEnum::from("24381/147826"));

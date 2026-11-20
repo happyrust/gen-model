@@ -284,14 +284,7 @@ impl ApiError {
             .is_some()
         {
             Self::service_unavailable("overlay_rejected", message)
-        } else if matches!(
-            error.downcast_ref::<crate::data_interface::direct_store::DirectStoreError>(),
-            Some(
-                crate::data_interface::direct_store::DirectStoreError::NoSuchElement { .. }
-                    | crate::data_interface::direct_store::DirectStoreError::DbNotInMdb { .. }
-                    | crate::data_interface::direct_store::DirectStoreError::InvalidRefNo { .. }
-            )
-        ) {
+        } else if is_missing_element(&error) {
             Self::not_found(message)
         } else if let Some(classified) = error
             .downcast_ref::<crate::data_interface::direct_store::DirectStoreError>()
@@ -310,6 +303,19 @@ impl ApiError {
             Self::coded(StatusCode::INTERNAL_SERVER_ERROR, "internal", message)
         }
     }
+}
+
+/// 「这个元素在本 MDB 里不存在」的三种领域错误（[`ApiError::from_domain`] 据此回 404）。单列出来是给要在业务里
+/// 先分这一类的调用方用（房间归属判 `settled` 时：不存在要上抛 404，别的解不出才折成 `null`），免得再抄一份清单。
+pub(crate) fn is_missing_element(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<crate::data_interface::direct_store::DirectStoreError>(),
+        Some(
+            crate::data_interface::direct_store::DirectStoreError::NoSuchElement { .. }
+                | crate::data_interface::direct_store::DirectStoreError::DbNotInMdb { .. }
+                | crate::data_interface::direct_store::DirectStoreError::InvalidRefNo { .. }
+        )
+    )
 }
 
 /// 跨库依赖取不到时，把「等一等就有」和「等不来」分开。

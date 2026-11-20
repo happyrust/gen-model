@@ -134,28 +134,19 @@ pub struct ElementRoomsReq {
     pub refno: Option<String>,
 }
 
-/// 构件 → 房间归属的应答（spec §4.13.8）。形状与 plant-ui `RoomRelation` 一一对应。
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct ElementRoomsResponse {
-    /// 问的构件（`a_b`）。
-    pub refno: String,
-    /// 归属，按强度排序（最强在前，首条即「主归属」）。空数组 = 算过、不属于任何房间。
-    pub memberships: Vec<super::room_membership_api::RoomMembership>,
-    /// 归属从哪来：`durable`（库上的 `room_relate` 边）/ `memory`（常驻房间模型现算）。
-    pub source: &'static str,
-}
-
-/// GET /api/v1/element/rooms — 一个构件的全部房间归属。
+/// GET /api/v1/element/rooms — 一个构件的全部房间归属（契约见 `web-service-api.md` §4.13.8）。
 ///
 /// 客户端（plant-ui）此前自己拼 `room_relate` 图查询，那套写法要求构件在库里有 `pe` 记录、
 /// 子层有 `pe_owner` 边；平表化库里这两张表空或不全时它恒返回空，于是同一个构件后端答得出
 /// R512、界面显示「无房间归属」。归属口径本来就该由服务端一处定义，这条接口把它收回来。
 ///
-/// 读路与 `e3d.room.lookup` 同一套判据：内存库（读透形态）走常驻房间模型现算，RocksDB 直读边表。
+/// 房间体制没就绪、房间模型正在更新都不是错误：照样 200，由答复里的 `status` / `settled` 说清。只有请求不对
+/// （400）、构件不存在（404）、构件是 WORL / SITE / ZONE 这类层级容器（422 `container`）、读出来的行解析不了
+/// 或读库出错（500）走错误包封。
 pub async fn element_rooms(
     State(state): State<AppState>,
     Query(request): Query<ElementRoomsReq>,
-) -> Result<Json<ElementRoomsResponse>, ApiError> {
+) -> Result<Json<super::room_membership_api::ElementRoomsReply>, ApiError> {
     resolve_identity(&state, &request.identity)?;
     let raw = request
         .refno
@@ -166,47 +157,25 @@ pub async fn element_rooms(
             "refno 格式非法（应为 a/b，如 24381/100677）: {raw}"
         ))
     })?);
-    if !crate::options::room_membership() {
-        return Err(ApiError::coded(
-            StatusCode::CONFLICT,
-            "unsupported",
-            format!(
-                "{}，没有房间归属可查",
-                crate::options::room_membership_off_reason()
-            ),
-        ));
-    }
-    let (memberships, source) = if crate::options::data_face().is_read_through() {
-        let tree = state
-            .direct_tree
-            .get()
-            .await
-            .map_err(ApiError::from_domain)?;
-        let memberships = super::room_membership_api::memberships_read_through(refno, tree)
-            .await
-            .map_err(room_membership_error)?;
-        (memberships, "memory")
-    } else {
-        let memberships = super::room_membership_api::memberships_durable(refno)
-            .await
-            .map_err(room_membership_error)?;
-        (memberships, "durable")
-    };
-    Ok(Json(ElementRoomsResponse {
-        refno: refno.to_string(),
-        memberships,
-        source,
-    }))
-}
-
-/// 房间归属取源失败的错怎么分型：`RoomNotReady`（模型没就绪）→ 409 `updating`，
-/// 其余走 [`ApiError::from_domain`] 的通用分类（不存在 → 404，源暂时看不见 → 503）。
-fn room_membership_error(error: anyhow::Error) -> ApiError {
-    if error.is::<crate::data_interface::room_read_through::RoomNotReady>() {
-        ApiError::coded(StatusCode::CONFLICT, "updating", format!("{error:#}"))
-    } else {
-        ApiError::from_domain(error)
-    }
+    let tree = state
+        .direct_tree
+        .get()
+        .await
+        .map_err(ApiError::from_domain)?;
+    super::room_membership_api::element_rooms(
+        refno,
+        tree,
+        crate::options::data_face().is_read_through(),
+    )
+    .await
+    .map(Json)
+    .map_err(|error| {
+        if error.is::<super::room_membership_api::ContainerScope>() {
+            ApiError::container(format!("{error:#}"))
+        } else {
+            ApiError::from_domain(error)
+        }
+    })
 }
 
 fn empty_arguments() -> Value {

@@ -1,4 +1,5 @@
-//! `GET /api/v1/element/rooms` —— 构件 → 房间归属的**服务端**答案。
+//! `GET /api/v1/element/rooms` —— 构件 → 房间归属的**服务端**答案（契约：`web-service-api.md` §4.13.8，
+//! spec 045）。
 //!
 //! 为什么要有这条接口（2026-11-18）：plant-ui 的 `plant-ui-data::room::element_rooms`
 //! 直连 SurrealDB 自己拼图边查询：`pe_owner` 找子层，再 `SELECT VALUE <-room_relate FROM <数组>`。
@@ -12,62 +13,193 @@
 //! 由服务端定义，客户端再实现一遍只会两处漂移。这条接口把这套口径收到服务端一处，
 //! plant-ui 只负责把答案画出来。
 //!
-//! 返回形状刻意与 plant-ui 的 `RoomRelation` 一一对应（`room` / `room_num` / `room_code`
-//! / `panel` / `inside_count` / `center_dist` / `via_member`），客户端不需要二次加工。
+//! 答复除了归属本身还带三样，让客户端不必猜（spec 045 FR-004 – FR-006）：
+//! - `caliber`：口径（自身 ∪ 全部后代）。只在测试站点上跑过的草稿构建没有这一格，客户端据此认出它；
+//! - `status` / `reason`：房间体制此刻的状态，与 `/spatial/rooms` 同一处折出
+//!   （[`spatial_rooms::rooms_availability`]）；没就绪不是错误，照样 200；
+//! - `settled`：这份归属算完没有。只有 `true` 时空列表才是「不在任何房间」；`false` = 还没算完，
+//!   `null` = 判不了。后代分属几个生成根时（PIPE 下的几条 BRAN），每个根都算完才是 `true`。
 //!
-//! 读路分两支，口径相同（自身 ∪ 直接子层，每间房保留最强一条）：
-//! - **读透形态**（`data_face().is_read_through()`，内存库）：走常驻房间模型的投影现算；
+//! 口径为什么是全部后代：房间边挂在有几何的叶子件上，BRAN 自己没有 `inst_relate` 行。只算直接子层时
+//! 选 PIPE 一个成员都找不到：AMS 上 4 个 PIPE（含两个复制出来的）全答空、界面写「无房间归属」，而它们
+//! 的管件在 2–9 间房里（2026-11-20）。WORL / SITE / ZONE 这类层级容器不在这里答（[`ContainerScope`]）。
+//!
+//! 读路分两支，口径相同（自身 ∪ 全部后代，每间房保留最强一条）：
+//! - **读透形态**（`data_face().is_read_through()`，内存库）：走常驻房间模型的投影现算，子树里的生成根逐个算；
 //! - **落盘形态**（RocksDB）：直读 `room_relate` 边 + `room_panel_relate` 登记表。
+//!
+//! 房间名（算 `room_code` 的前缀）两支都从树服务的 `name_of` 取，与 `/spatial/rooms` 的 `name` 同源。
 //!
 //! 注意落盘形态的边遍历写法：**不许**写 `SELECT VALUE <-room_relate FROM <数组>`（见上）。
 //! `(<数组>)<-room_relate` 是每个目标一行、每列是该目标全部边的数组，只取首项会丢掉同一
 //! 构件的其余房间；要先 `array::flatten(...)` 摊成一边一行再投影显式列。
+//!
+//! 读出来的行一格不对就整次失败（FR-010，与 ADR-102「宁可整次不给也不少算」同一口径）：少一行
+//! 就是少一间房。
 
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use aios_core::pdms_types::{RefU64, RefnoEnum};
-use anyhow::Result;
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
+use serde_json::Value;
 
-/// `RefU64` 的字符串回解（`RoomMembership.panel` 存的是 `to_string()` 的形态）。
-/// 解不出就当作「没有这块面板」，由调用点自己决定降级。
+use crate::data_interface::direct_tree::DirectTreeService;
+use crate::fast_model::room_model::RoomPanels;
+use crate::fast_model::spatial_rooms::{self, RoomsAvailability};
+
+/// 答复里 `caliber` 的唯一取值：构件自身 ∪ 全部后代（spec 045 FR-002）。客户端只认这个值：
+/// 之前的 `self_and_direct_members` 会漏掉 PIPE 这一层的房间，客户端按「服务端要升级」处理。
+pub const CALIBER_SELF_AND_DESCENDANTS: &str = "self_and_descendants";
+
+/// 层级容器（[`generation_root::is_coarse_hierarchy_noun`]：WORL / SITE / ZONE）不在这条接口里答：
+/// 全部后代动辄几十万件，答出来也不是「这个构件在哪几间房」。处理器把它映成 422 `container`，
+/// 与生成接口拒绝容器同一个码。
+///
+/// [`generation_root::is_coarse_hierarchy_noun`]: crate::data_interface::generation_root::is_coarse_hierarchy_noun
+#[derive(Debug)]
+pub struct ContainerScope {
+    pub noun: String,
+}
+
+impl std::fmt::Display for ContainerScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} 是层级容器，范围太大，不答房间归属：请按房间查看，或选它下面的管道 / 设备",
+            self.noun
+        )
+    }
+}
+
+impl std::error::Error for ContainerScope {}
+
+fn refuse_container(noun: &str) -> Result<()> {
+    if crate::data_interface::generation_root::is_coarse_hierarchy_noun(noun) {
+        return Err(ContainerScope {
+            noun: noun.trim().to_ascii_uppercase(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+const ROOM_SYSTEM_NOT_READY: &str = "房间体制没有就绪，归属无从判断";
+const NO_GENERATION_ROOT: &str = "构件不在任何生成单元里，房间归属无从计算";
+
+/// `RefU64` 的字符串回解（`a_b` 与 `a/b` 都认）。
 fn parse_refno(raw: &str) -> Option<RefU64> {
     RefU64::from_str(raw).ok()
 }
 
-/// 一条归属（与 plant-ui `RoomRelation` 同形）。
+/// `GET /api/v1/element/rooms` 的答复。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ElementRoomsReply {
+    /// 问的构件（`a_b`）。
+    pub refno: String,
+    /// 口径，恒为 [`CALIBER_SELF_AND_DESCENDANTS`]。
+    pub caliber: &'static str,
+    /// 归属从哪来：`durable`（库上的 `room_relate` 边）/ `memory`（常驻房间模型现算）。
+    pub source: &'static str,
+    /// 房间体制此刻的状态，字面值见 `spatial_rooms::STATUS_*`。
+    pub status: &'static str,
+    /// 只在 `status` 不是 `ready` 时出现。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// 这份归属算完没有：`true` 算完（空列表 = 不在任何房间）；`false` 还没算完；`null` 判不了。恒出现。
+    pub settled: Option<bool>,
+    /// 只在 `settled` 不是 `true` 时出现。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settled_reason: Option<String>,
+    /// 按强度排序（最强在前，首条即「主归属」）。
+    pub memberships: Vec<RoomMembership>,
+}
+
+/// 一条归属（与 plant-ui `RoomRelation` 同形）。答不出的格一律 `null`，不补看起来像真的值。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RoomMembership {
-    /// 房间 FRMW。面板不在册时为 `null`（陈旧边）。
+    /// 房间 FRMW。面板不在册（陈旧边）、或共用墙按房号也挑不出唯一一间时为 `null`。
     pub room: Option<String>,
     /// 房号（`room_relate.room_num`）。
     pub room_num: String,
-    /// `{前缀}-{归一化房号}`，与 `fn::room_code` 同构；算不出时 `null`。
+    /// `{前缀}-{归一化房号}`，与 `fn::room_code` 同构；房间或房间名不明、房号长度算不出时 `null`。
     pub room_code: Option<String>,
     /// 归属经由的面板。
     pub panel: String,
-    /// 元素 AABB 八顶点落在面板内的个数（0-8），主排序键。
-    pub inside_count: u8,
-    /// 元素中心到面板中心的距离，平局时越小越强。
-    pub center_dist: f32,
-    /// 这条归属来自直接子层成员而非元素自身。
+    /// 元素 AABB 八顶点落在面板内的个数（0-8），主排序键。老边没有这一格时 `null`。
+    pub inside_count: Option<u8>,
+    /// 元素中心到面板中心的距离，平局时越小越强。老边没有这一格时 `null`。
+    pub center_dist: Option<f32>,
+    /// 这条归属来自某个后代（成员、成员的成员……）而非元素自身。
     pub via_member: bool,
 }
 
-/// 一条原始边（`room_relate` 的一行，未归并）。
+/// 一条原始边（`room_relate` 的一行或读透应答的一条）。
 #[derive(Debug, Clone, PartialEq)]
 struct Edge {
     panel: RefU64,
+    /// 面板所在的房间；不在册、或共用墙按房号也挑不出唯一一间时为 `None`。
+    room: Option<RefU64>,
     room_num: String,
-    inside_count: u8,
-    center_dist: f32,
-    /// 这条边挂在谁身上：元素自身或某个直接子层成员。
+    inside_count: Option<u8>,
+    center_dist: Option<f32>,
+    /// 这条边挂在谁身上：元素自身或某个后代。
     holder: RefU64,
 }
 
-/// 归属强度全序（ADR-010 §5 前两键）：`inside_count` 降序 -> `center_dist` 升序。
-fn strength_cmp(a: (u8, f32), b: (u8, f32)) -> std::cmp::Ordering {
-    b.0.cmp(&a.0).then_with(|| a.1.total_cmp(&b.1))
+/// 「算完没有」的一份判定：`value` 即答复的 `settled`，不是 `true` 时带原因。
+#[derive(Debug, Clone, PartialEq)]
+struct Settled {
+    value: Option<bool>,
+    reason: Option<String>,
+}
+
+impl Settled {
+    fn yes() -> Self {
+        Self {
+            value: Some(true),
+            reason: None,
+        }
+    }
+
+    fn no(reason: impl Into<String>) -> Self {
+        Self {
+            value: Some(false),
+            reason: Some(reason.into()),
+        }
+    }
+
+    fn unknown(reason: impl Into<String>) -> Self {
+        Self {
+            value: None,
+            reason: Some(reason.into()),
+        }
+    }
+}
+
+/// 归属强度全序（ADR-010 §5 前两键）：`inside_count` 降序 -> `center_dist` 升序。缺的一格算最弱：
+/// 老边没有强度字段，不能当 0 / 0.0 参与比较——`center_dist` 补 0.0 会让它在平局里排到最前（FR-008）。
+fn strength_cmp(a: (Option<u8>, Option<f32>), b: (Option<u8>, Option<f32>)) -> Ordering {
+    let inside = match (a.0, b.0) {
+        (Some(x), Some(y)) => y.cmp(&x),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    };
+    inside.then_with(|| match (a.1, b.1) {
+        (Some(x), Some(y)) => x.total_cmp(&y),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    })
+}
+
+fn edge_strength(edge: &Edge) -> (Option<u8>, Option<f32>) {
+    (edge.inside_count, edge.center_dist)
 }
 
 /// 与 `fn::room_code` 同构：前缀 = 房间名去掉首 `/` 后按 `-` 分割的首段；
@@ -89,64 +221,118 @@ fn room_code_of(room_name: &str, room_num: &str) -> Option<String> {
     Some(format!("{prefix}-{code}"))
 }
 
-/// 自身边 ∪ 子层聚合边 -> 每间房保留最强一条，再按强度排出全序。
-fn merge_edges(self_refno: RefU64, rows: Vec<Edge>) -> Vec<RoomMembership> {
-    use std::collections::HashMap;
-    let mut best: HashMap<String, RoomMembership> = HashMap::new();
-    for edge in rows {
-        let candidate = RoomMembership {
-            room: None,
-            room_num: edge.room_num,
-            room_code: None,
-            panel: edge.panel.to_string(),
-            inside_count: edge.inside_count,
-            center_dist: edge.center_dist,
-            via_member: edge.holder != self_refno,
+/// 归并键：房间明确时是房间 refno——同房号的两间房各占一行（AMS 有 6 个房号被两间房共用，按房号归并
+/// 会吞掉其中一间）；房间不明时退到「房间不明 + 房号」。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum MergeKey {
+    Room(u64),
+    Unresolved(String),
+}
+
+/// 自身边 ∪ 子层边 -> 每间房保留最强一条（平局保自身边），再按强度排出全序。
+fn merge_edges(self_refno: RefU64, edges: Vec<Edge>) -> Vec<Edge> {
+    let mut best: HashMap<MergeKey, Edge> = HashMap::new();
+    for edge in edges {
+        let key = match edge.room {
+            Some(room) => MergeKey::Room(room.0),
+            None => MergeKey::Unresolved(edge.room_num.clone()),
         };
-        match best.get_mut(&candidate.room_num) {
-            None => {
-                best.insert(candidate.room_num.clone(), candidate);
+        match best.entry(key) {
+            Entry::Vacant(slot) => {
+                slot.insert(edge);
             }
-            Some(current) => {
+            Entry::Occupied(mut slot) => {
+                let current = slot.get_mut();
                 // 平局保自身边：强度一样时「自己在房里」比「成员在房里」说得更直接。
-                let ord = strength_cmp(
-                    (candidate.inside_count, candidate.center_dist),
-                    (current.inside_count, current.center_dist),
-                )
-                .then_with(|| candidate.via_member.cmp(&current.via_member));
+                let ord = strength_cmp(edge_strength(&edge), edge_strength(current))
+                    .then_with(|| (edge.holder != self_refno).cmp(&(current.holder != self_refno)));
                 if ord.is_lt() {
-                    *current = candidate;
+                    *current = edge;
                 }
             }
         }
     }
-    let mut merged: Vec<RoomMembership> = best.into_values().collect();
+    let mut merged: Vec<Edge> = best.into_values().collect();
     merged.sort_by(|a, b| {
-        strength_cmp(
-            (a.inside_count, a.center_dist),
-            (b.inside_count, b.center_dist),
-        )
-        .then_with(|| a.room_num.cmp(&b.room_num))
+        strength_cmp(edge_strength(a), edge_strength(b))
+            .then_with(|| a.room_num.cmp(&b.room_num))
+            .then_with(|| a.room.map(|room| room.0).cmp(&b.room.map(|room| room.0)))
+            .then_with(|| a.panel.0.cmp(&b.panel.0))
     });
     merged
 }
 
-/// 边查询：自身边 ∪ 直接子层边，一边一行。
+/// 一条边落在哪间房：面板只登记在一间房里就是它；登记在几间房里（共用墙）时按边上的房号挑，
+/// 房号也挑不出唯一一间就留空——宁可这一格为 `null`，也不拿「最后读到的那一间」顶上。
+fn resolve_room(
+    candidates: &[RefU64],
+    room_num: &str,
+    room_nums: &HashMap<u64, String>,
+) -> Option<RefU64> {
+    if let [only] = candidates {
+        return Some(*only);
+    }
+    let mut matching = candidates
+        .iter()
+        .filter(|room| room_nums.get(&room.0).map(String::as_str) == Some(room_num));
+    let first = *matching.next()?;
+    matching.next().is_none().then_some(first)
+}
+
+/// 常驻房间模型里「房间 → 房号」，给共用墙上的边按房号挑房间用。
+fn room_nums_of(rooms: &[RoomPanels]) -> HashMap<u64, String> {
+    rooms
+        .iter()
+        .map(|room| (room.room.refno().0, room.room_num.clone()))
+        .collect()
+}
+
+/// `room_num` 一格：必须是字符串。
+fn parse_room_num(value: Option<&Value>) -> Result<String> {
+    match value.filter(|value| !value.is_null()) {
+        Some(Value::String(room_num)) => Ok(room_num.clone()),
+        Some(other) => bail!("room_num 不是字符串：{other}"),
+        None => bail!("没有 room_num"),
+    }
+}
+
+/// `inside_count` 一格：缺 → `None`；0–8 的整数 → 值；别的一律报错（不补 0、不截断）。
+fn parse_inside_count(value: Option<&Value>) -> Result<Option<u8>> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    value
+        .as_u64()
+        .filter(|count| *count <= 8)
+        .map(|count| Some(count as u8))
+        .ok_or_else(|| anyhow!("inside_count 不是 0–8 的整数：{value}"))
+}
+
+/// `center_dist` 一格：缺 → `None`；数 → 值；别的一律报错。
+fn parse_center_dist(value: Option<&Value>) -> Result<Option<f32>> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    value
+        .as_f64()
+        .map(|dist| Some(dist as f32))
+        .ok_or_else(|| anyhow!("center_dist 不是数：{value}"))
+}
+
+/// 边查询：自身边 ∪ 全部后代的边，一边一行。
 ///
-/// 目标数组用 `array::append($kids, $self)` 拼出来。`($targets)<-room_relate` 按目标分组（每个
-/// 目标一个边数组），`array::flatten` 摊平后再投影**显式列**（`SELECT in, room_num, ...`，
-/// 不是 `SELECT VALUE <-room_relate`），每行就是一条边、每列是标量。缺 `inside_count` /
-/// `center_dist` 的老边这两格是 `NULL`。
+/// 目标数组用 `array::append($kids, $self)` 拼出来、`array::distinct` 去重（构件自己有几何时它也在
+/// `anc CONTAINS` 的结果里）。`($targets)<-room_relate` 按目标分组（每个目标一个边数组），
+/// `array::flatten` 摊平后再投影**显式列**（`SELECT in, room_num, ...`，不是 `SELECT VALUE <-room_relate`），
+/// 每行就是一条边、每列是标量。缺 `inside_count` / `center_dist` 的老边这两格是 `NULL`。
 ///
-/// 子层用 `inst_relate.anc[1]`（`anc[0]` 是自身、`anc[1]` 是父）、取行上的 `in`（来源构件）；
-/// 不用 `pe_owner`——平表化库里那张表是空的。单写 `anc[1] = N` 是列上的表达式，用不上
-/// `idx_inst_relate_anc`，会整表扫描；前面的 `anc CONTAINS N` 让它先走索引取出全部后代，
-/// 再由 `anc[1] = N` 留下直接子层。
+/// 后代用 `inst_relate.anc`（「自身 → 顶层」的祖先链）走 `idx_inst_relate_anc`、取行上的 `in`（来源构件）；
+/// 不用 `pe_owner`——平表化库里那张表是空的。不许再加 `anc[1] = N`：那只留直接子层，而 BRAN 自己
+/// 没有 `inst_relate` 行，选 PIPE 就一件都找不到。
 fn edges_sql(pe_key: &str, refno_u64: u64) -> String {
     format!(
-        "LET $kids = (SELECT VALUE in FROM inst_relate \
-         WHERE anc CONTAINS {refno_u64} AND anc[1] = {refno_u64}); \
-         LET $targets = array::append($kids, {pe_key}); \
+        "LET $kids = (SELECT VALUE in FROM inst_relate WHERE anc CONTAINS {refno_u64}); \
+         LET $targets = array::distinct(array::append($kids, {pe_key})); \
          SELECT in, room_num, inside_count, center_dist, out \
          FROM array::flatten(($targets)<-room_relate);"
     )
@@ -160,62 +346,59 @@ fn panel_rooms_sql(panel_keys: &[String]) -> String {
     )
 }
 
-/// 房间名（算 `room_code` 的前缀用）。
-fn room_names_sql(room_keys: &[String]) -> String {
-    format!("SELECT VALUE [id, name] FROM {};", room_keys.join(", "))
-}
-
-/// 从库上读一个构件的全部归属边（落盘形态）。
-async fn read_edges(refno: RefnoEnum) -> Result<Vec<Edge>> {
-    read_edges_on(&aios_core::SUL_DB, refno).await
-}
-
+/// 从库上读一个构件的全部归属边（落盘形态）。`room` 留给 [`resolve_room`] 填。
 async fn read_edges_on(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
     refno: RefnoEnum,
 ) -> Result<Vec<Edge>> {
     use serde::Deserialize;
 
+    // 标量三格先按 JSON 收、逐格校验：一格不对要能点名是哪条边，按强类型整批反序列化只会得到
+    // 一句不带记录的错。
     #[derive(Deserialize)]
     struct Row {
         r#in: RefnoEnum,
         #[serde(default)]
-        room_num: Option<String>,
+        room_num: Option<Value>,
         #[serde(default)]
-        inside_count: Option<u8>,
+        inside_count: Option<Value>,
         #[serde(default)]
-        center_dist: Option<f32>,
+        center_dist: Option<Value>,
         out: RefnoEnum,
     }
 
     let sql = edges_sql(&refno.to_pe_key(), refno.refno().0);
     let mut response = db.query(&sql).await?.check()?;
-    let rows: Vec<Row> = response.take(2)?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|row| {
-            Some(Edge {
+    let rows: Vec<Row> = response
+        .take(2)
+        .with_context(|| format!("{} 的 room_relate 边读不出", refno.to_pe_key()))?;
+    rows.into_iter()
+        .map(|row| {
+            let label = || {
+                format!(
+                    "room_relate {} -> {}",
+                    row.r#in.to_pe_key(),
+                    row.out.to_pe_key()
+                )
+            };
+            Ok(Edge {
                 panel: row.r#in.refno(),
-                room_num: row.room_num?,
-                inside_count: row.inside_count.unwrap_or(0),
-                center_dist: row.center_dist.unwrap_or(0.0),
+                room: None,
+                room_num: parse_room_num(row.room_num.as_ref()).with_context(label)?,
+                inside_count: parse_inside_count(row.inside_count.as_ref()).with_context(label)?,
+                center_dist: parse_center_dist(row.center_dist.as_ref()).with_context(label)?,
                 holder: row.out.refno(),
             })
         })
-        .collect())
+        .collect()
 }
 
-/// 面板 → 房间 + 房间名（落盘形态）。
-///
-/// 房间名的来源分两路：**先问常驻房间模型**（它带着 `room -> panels` 映射，`input_version`
-/// 也是同一份数据），库里再查 `pe` 兜底。顺序不能反——平表化库（本仓 `inst_relate` /
-/// `room_relate` 齐全、`pe` 空）里 `SELECT ... FROM pe:<房间>` 恒返回空，只靠库查会让
-/// 每一条归属的 `room_code` 都算不出来。
-async fn read_panel_rooms(
+/// 面板 → 它登记在的房间（落盘形态）。一块面板通常只属一间房，共用墙可能两边都登记，所以全留。
+async fn read_panel_rooms_on(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
     panels: &[RefU64],
-) -> Result<std::collections::HashMap<RefU64, (RefU64, Option<String>)>> {
+) -> Result<HashMap<u64, Vec<RefU64>>> {
     use serde::Deserialize;
-    use std::collections::HashMap;
 
     #[derive(Deserialize)]
     struct Row {
@@ -223,163 +406,312 @@ async fn read_panel_rooms(
         r#in: RefnoEnum,
     }
 
-    let mut out = HashMap::new();
+    let mut out: HashMap<u64, Vec<RefU64>> = HashMap::new();
     if panels.is_empty() {
         return Ok(out);
     }
     let keys: Vec<String> = panels.iter().map(|panel| panel.to_pe_key()).collect();
-    let mut response = aios_core::SUL_DB
-        .query(panel_rooms_sql(&keys))
-        .await?
-        .check()?;
-    let rows: Vec<Row> = response.take(0)?;
-
-    // 常驻模型的房间名：`rooms.map.rooms[]` 的 `room` 与它的名字。
-    let resident_names = resident_room_names();
-
-    let room_keys: Vec<String> = rows
-        .iter()
-        .map(|row| row.r#in.to_pe_key())
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    // 常驻模型没覆盖到的房间才去库里查（读透形态没有 `pe` 行，查了也是空，但不额外付出）。
-    let missing: Vec<String> = room_keys
-        .iter()
-        .filter(|key| !resident_names.contains_key(key.as_str()))
-        .cloned()
-        .collect();
-    let db_names = if missing.is_empty() {
-        HashMap::new()
-    } else {
-        #[derive(Deserialize)]
-        struct NameRow(RefnoEnum, Option<String>);
-        let mut response = aios_core::SUL_DB
-            .query(room_names_sql(&missing))
-            .await?
-            .check()?;
-        let rows: Vec<NameRow> = response.take(0)?;
-        rows.into_iter()
-            .map(|NameRow(room, name)| (room.to_pe_key(), name))
-            .collect()
-    };
+    let mut response = db.query(panel_rooms_sql(&keys)).await?.check()?;
+    let rows: Vec<Row> = response.take(0).context("room_panel_relate 行解析不了")?;
     for row in rows {
-        let room_key = row.r#in.to_pe_key();
-        let name = resident_names
-            .get(room_key.as_str())
-            .cloned()
-            .flatten()
-            .or_else(|| db_names.get(&room_key).cloned().flatten());
-        out.insert(row.out.refno(), (row.r#in.refno(), name));
+        let room = row.r#in.refno();
+        let rooms = out.entry(row.out.refno().0).or_default();
+        if !rooms.contains(&room) {
+            rooms.push(room);
+        }
     }
     Ok(out)
 }
 
-/// 常驻房间模型里的「房间 pe key → 名字」。
-///
-/// 常驻模型不可用（没启用 / 正在装载）时回空表，调用方退到库查。名字缺失只影响
-/// `room_code` 这一格，不该让整条归属查询失败，所以这里吞掉错误。
-///
-/// 名字从常驻模型的**元素索引**取（`DirectTreeService` 那条路会读 `pe`，而平表化库里
-/// `pe` 是空的）。取不到就回空表，让库查兜底。
-fn resident_room_names() -> std::collections::HashMap<String, Option<String>> {
-    std::collections::HashMap::new()
-}
-
-/// 补齐 `room` / `room_code` 两格。
-fn fill_room_identity(
-    merged: Vec<RoomMembership>,
-    panel_rooms: &std::collections::HashMap<RefU64, (RefU64, Option<String>)>,
-) -> Vec<RoomMembership> {
-    merged
-        .into_iter()
-        .map(|mut membership| {
-            let panel = parse_refno(&membership.panel);
-            if let Some((room, name)) = panel.and_then(|panel| panel_rooms.get(&panel)) {
-                membership.room = Some(room.to_string());
-                membership.room_code = name
-                    .as_deref()
-                    .and_then(|name| room_code_of(name, &membership.room_num));
-            }
-            membership
-        })
-        .collect()
-}
-
-/// 落盘形态的完整答案。
-pub async fn memberships_durable(refno: RefnoEnum) -> Result<Vec<RoomMembership>> {
-    let edges = read_edges(refno).await?;
+/// 落盘形态的边：读边 → 按面板查房间 → 按房间归并。
+async fn durable_edges(refno: RefnoEnum, room_nums: &HashMap<u64, String>) -> Result<Vec<Edge>> {
+    let db: &surrealdb::Surreal<surrealdb::engine::any::Any> = &aios_core::SUL_DB;
+    let mut edges = read_edges_on(db, refno).await?;
     if edges.is_empty() {
-        return Ok(Vec::new());
+        return Ok(edges);
     }
-    let merged = merge_edges(refno.refno(), edges);
-    let panels: Vec<RefU64> = merged
-        .iter()
-        .filter_map(|m| parse_refno(&m.panel))
-        .collect();
-    let panel_rooms = read_panel_rooms(&panels).await?;
-    Ok(fill_room_identity(merged, &panel_rooms))
+    let mut panels: Vec<RefU64> = Vec::new();
+    for edge in &edges {
+        if !panels.contains(&edge.panel) {
+            panels.push(edge.panel);
+        }
+    }
+    let rooms_of_panel = read_panel_rooms_on(db, &panels).await?;
+    for edge in &mut edges {
+        let candidates = rooms_of_panel
+            .get(&edge.panel.0)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        edge.room = resolve_room(candidates, &edge.room_num, room_nums);
+    }
+    Ok(merge_edges(refno.refno(), edges))
 }
 
-/// 读透形态（内存库）的答案：库里不落 `room_relate` 边，归属由常驻房间模型现算。
+/// 落盘形态「算完没有」的判定（纯函数，spec 045 FR-006）：生成根凭证没覆盖当前生成源版本、或所在库
+/// 欠整库房间重算 → `false`；任一样判不了 → `null`；都过 → `true`。有一样确定「没算完」就是 `false`，
+/// 不因另一样判不了而退成 `null`。
 ///
-/// 走 `room_read_through::lookup_with_members`（`e3d.room.lookup` 的同一条流水线，口径放宽到同一生成根
-/// 里的直接子层），与落盘形态的 [`edges_sql`] 同一口径；`room_code` 不在这里算。
-pub async fn memberships_read_through(
-    refno: RefnoEnum,
-    tree: std::sync::Arc<crate::data_interface::direct_tree::DirectTreeService>,
-) -> Result<Vec<RoomMembership>> {
-    let reply =
-        crate::data_interface::room_read_through::lookup_with_members(refno, tree).await?;
-    Ok(memberships_from_read_through_reply(refno.refno(), &reply))
+/// 房间边与该根的模型行同事务落库（ADR-073），所以「根按最新数据生成过」就是「这根的房间边已在」；
+/// 欠账答的是另一半——房间定义换代后该库的边还没重算。
+fn settled_for_root(
+    dbnum: Option<u32>,
+    credential: Result<bool, String>,
+    owed: Option<Vec<u32>>,
+) -> Settled {
+    if credential == Ok(false) {
+        return Settled::no("所在生成单元还没按最新数据生成，或生成失败待重试");
+    }
+    if let (Some(owed), Some(dbnum)) = (&owed, dbnum)
+        && owed.contains(&dbnum)
+    {
+        return Settled::no(format!("所在库 {dbnum} 欠整库房间重算"));
+    }
+    if let Err(error) = credential {
+        return Settled::unknown(format!("所在生成单元的生成凭证读不到：{error}"));
+    }
+    match (owed, dbnum) {
+        (None, _) => Settled::unknown("房间欠账评估不出来（读水位超时或出错）"),
+        (Some(_), None) => Settled::unknown("所在库号答不出，判不了是否欠房间重算"),
+        (Some(_), Some(_)) => Settled::yes(),
+    }
 }
 
-/// 把 `room_read_through` 的 JSON 转成 [`RoomMembership`]：按每条的 `holder` 定 `via_member`，
-/// 再走与落盘形态同一套 [`merge_edges`]（每间房保留最强一条）。没带 `holder` 的应答当作自身边。
-///
-/// 单独抽出来是为了能对形状做单测（不依赖库）。
-fn memberships_from_read_through_reply(
-    self_refno: RefU64,
-    reply: &serde_json::Value,
-) -> Vec<RoomMembership> {
-    let Some(items) = reply.get("memberships").and_then(|v| v.as_array()) else {
-        return Vec::new();
-    };
-    let mut room_of_panel = std::collections::HashMap::new();
-    let edges = items
-        .iter()
-        .filter_map(|item| {
-            let panel = parse_refno(item.get("panel_refno")?.as_str()?)?;
-            if let Some(room) = item.get("room_refno").and_then(|v| v.as_str()) {
-                room_of_panel.insert(panel, room.to_string());
+/// 几个生成根的 `settled` 合成一份：有一根确定没算完就是 `false`；否则有一根判不了就是 `null`；
+/// 都算完才是 `true`。不止一根时原因前面点名是哪一根；一根都没有就判不了。
+fn settled_over_roots(
+    roots: Vec<(String, Option<u32>, Result<bool, String>)>,
+    owed: Option<Vec<u32>>,
+) -> Settled {
+    if roots.is_empty() {
+        return Settled::unknown(NO_GENERATION_ROOT);
+    }
+    let named = roots.len() > 1;
+    let mut unknown: Option<Settled> = None;
+    for (root, dbnum, credential) in roots {
+        let mut one = settled_for_root(dbnum, credential, owed.clone());
+        if named {
+            one.reason = one
+                .reason
+                .map(|reason| format!("生成单元 {root}：{reason}"));
+        }
+        match one.value {
+            Some(false) => return one,
+            None => {
+                unknown.get_or_insert(one);
             }
-            Some(Edge {
+            Some(true) => {}
+        }
+    }
+    unknown.unwrap_or_else(Settled::yes)
+}
+
+/// 落盘形态的 `settled`：解子树里的全部生成根（读树源的 OWNER 链与成员，不读 `pe`；构件在某个生成根
+/// 里面时就是那一根）→ 逐根凭证 + 欠账 → [`settled_over_roots`]。
+///
+/// 构件在本 MDB 里不存在时原样上抛（404，与读透形态一致，FR-007），其余解不出的情况一律 `null`。
+async fn durable_settled(refno: RefnoEnum, tree: Arc<DirectTreeService>) -> Result<Settled> {
+    let unit_types = crate::data_interface::generation_root::configured_delivery_unit_types();
+    let found = tokio::task::spawn_blocking(move || -> Result<Vec<(String, Option<u32>)>> {
+        Ok(tree
+            .generation_roots_in_subtree(refno.refno(), &unit_types)?
+            .into_iter()
+            .map(|found| (found.root.to_pdms_str(), tree.dbnum_of(found.root.refno())))
+            .collect())
+    })
+    .await
+    .context("生成根判定任务中断")?;
+    let roots = match found {
+        Ok(roots) => roots,
+        Err(error) if super::is_missing_element(&error) => return Err(error),
+        Err(error) => {
+            return Ok(Settled::unknown(format!("所在生成单元判不了：{error:#}")));
+        }
+    };
+    let keys: Vec<String> = roots.iter().map(|(key, _)| key.clone()).collect();
+    let (current, owed) = tokio::join!(
+        crate::data_interface::model_coverage::generation_roots_cache_current(&keys),
+        crate::data_interface::room_recompute::owed_dbnums_in_scope(),
+    );
+    let current = current.map_err(|error| format!("{error:#}"));
+    let roots = roots
+        .into_iter()
+        .map(|(key, dbnum)| {
+            let credential = current
+                .as_ref()
+                .map(|covered| covered.contains(&key))
+                .map_err(Clone::clone);
+            (key, dbnum, credential)
+        })
+        .collect();
+    Ok(settled_over_roots(roots, owed))
+}
+
+/// 读透应答的 `memberships` → 边。一条解不出就整次失败并点名那条；没带 `holder` 的老应答当作自身边。
+fn edges_from_read_through_reply(self_refno: RefU64, reply: &Value) -> Result<Vec<Edge>> {
+    let items = reply
+        .get("memberships")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("读透房间归属应答没有 memberships 数组"))?;
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let label = || format!("读透房间归属 memberships[{index}] = {item}");
+            let field = |name: &str| item.get(name).filter(|value| !value.is_null());
+            let refno_field = |name: &str| -> Result<Option<RefU64>> {
+                match field(name) {
+                    None => Ok(None),
+                    Some(value) => value
+                        .as_str()
+                        .and_then(parse_refno)
+                        .map(Some)
+                        .ok_or_else(|| anyhow!("{name} 解析不了：{value}")),
+                }
+            };
+            let panel = refno_field("panel_refno")
+                .and_then(|panel| panel.ok_or_else(|| anyhow!("没有 panel_refno")))
+                .with_context(label)?;
+            Ok(Edge {
                 panel,
-                room_num: item.get("room_num")?.as_str()?.to_string(),
-                inside_count: item
-                    .get("inside_count")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as u8,
-                center_dist: item
-                    .get("center_dist")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0) as f32,
-                holder: item
-                    .get("holder")
-                    .and_then(|v| v.as_str())
-                    .and_then(parse_refno)
+                room: refno_field("room_refno").with_context(label)?,
+                room_num: parse_room_num(field("room_num")).with_context(label)?,
+                inside_count: parse_inside_count(field("inside_count")).with_context(label)?,
+                center_dist: parse_center_dist(field("center_dist")).with_context(label)?,
+                holder: refno_field("holder")
+                    .with_context(label)?
                     .unwrap_or(self_refno),
             })
         })
-        .collect::<Vec<_>>();
-    merge_edges(self_refno, edges)
-        .into_iter()
-        .map(|mut membership| {
-            membership.room = parse_refno(&membership.panel)
-                .and_then(|panel| room_of_panel.get(&panel).cloned());
-            membership
-        })
         .collect()
+}
+
+/// 读透应答 → 归并后的边 + `settled`：`computed` 算完（当场现算且经 `require_stable` 核过）；
+/// `not_computed`（没有生成根）判不了；别的状态认不出就报错。
+fn read_through_reply_answer(self_refno: RefU64, reply: &Value) -> Result<(Vec<Edge>, Settled)> {
+    match reply.get("calculation_status").and_then(Value::as_str) {
+        Some("computed") => Ok((
+            merge_edges(
+                self_refno,
+                edges_from_read_through_reply(self_refno, reply)?,
+            ),
+            Settled::yes(),
+        )),
+        Some("not_computed") => Ok((Vec::new(), Settled::unknown(NO_GENERATION_ROOT))),
+        other => bail!("读透房间归属应答的 calculation_status 认不出：{other:?}"),
+    }
+}
+
+/// 读透形态（内存库）：库里不落 `room_relate` 边，归属由常驻房间模型现算。
+///
+/// 走 `room_read_through::lookup_with_members`（`e3d.room.lookup` 的同一条流水线，口径放宽到全部后代，
+/// 子树里的生成根逐个算）。房间模型正在按新数据更新（`RoomNotReady`）不是错误，是 `settled: false`。
+async fn read_through_answer(
+    refno: RefnoEnum,
+    tree: Arc<DirectTreeService>,
+) -> Result<(Vec<Edge>, Settled)> {
+    use crate::data_interface::room_read_through::{RoomNotReady, lookup_with_members};
+    match lookup_with_members(refno, tree).await {
+        Ok(reply) => read_through_reply_answer(refno.refno(), &reply),
+        Err(error) if error.is::<RoomNotReady>() => Ok((
+            Vec::new(),
+            Settled::no(format!("房间归属正在按新数据更新：{error:#}")),
+        )),
+        Err(error) => Err(error),
+    }
+}
+
+/// 房间 → 名字，与 `/spatial/rooms` 的 `name` 同源（树服务的 `name_of`，两种形态都有）。读不出名字的房间
+/// 不在表里，它的 `room_code` 就是 `null`。
+async fn room_names(tree: Arc<DirectTreeService>, edges: &[Edge]) -> Result<HashMap<u64, String>> {
+    let mut rooms: Vec<RefU64> = Vec::new();
+    for room in edges.iter().filter_map(|edge| edge.room) {
+        if !rooms.contains(&room) {
+            rooms.push(room);
+        }
+    }
+    if rooms.is_empty() {
+        return Ok(HashMap::new());
+    }
+    tokio::task::spawn_blocking(move || {
+        rooms
+            .into_iter()
+            .filter_map(|room| tree.name_of(room).map(|name| (room.0, name)))
+            .collect::<HashMap<u64, String>>()
+    })
+    .await
+    .context("房间名读取任务中断")
+}
+
+fn membership_of(self_refno: RefU64, edge: Edge, names: &HashMap<u64, String>) -> RoomMembership {
+    let room_code = edge
+        .room
+        .and_then(|room| names.get(&room.0))
+        .and_then(|name| room_code_of(name, &edge.room_num));
+    RoomMembership {
+        room: edge.room.map(|room| room.to_string()),
+        room_code,
+        panel: edge.panel.to_string(),
+        inside_count: edge.inside_count,
+        center_dist: edge.center_dist,
+        via_member: edge.holder != self_refno,
+        room_num: edge.room_num,
+    }
+}
+
+/// 一个构件的完整答复。
+///
+/// 房间体制不是 `ready` / `degraded` 时不读边：`memberships` 为空、`settled` 为 `null`。错误只有层级容器
+/// （[`ContainerScope`]，处理器映成 422 `container`）、构件不存在（由 [`super::ApiError::from_domain`] 分成 404）
+/// 与读出来的行解析不了 / 读库出错（500）。
+pub async fn element_rooms(
+    refno: RefnoEnum,
+    tree: Arc<DirectTreeService>,
+    read_through: bool,
+) -> Result<ElementRoomsReply> {
+    let noun_tree = tree.clone();
+    let noun = tokio::task::spawn_blocking(move || noun_tree.noun_of(refno.refno()))
+        .await
+        .context("构件类型读取任务中断")??;
+    refuse_container(&noun)?;
+    let RoomsAvailability {
+        status,
+        reason,
+        model,
+    } = spatial_rooms::rooms_availability();
+    let mut reply = ElementRoomsReply {
+        refno: refno.to_string(),
+        caliber: CALIBER_SELF_AND_DESCENDANTS,
+        source: if read_through {
+            spatial_rooms::SOURCE_MEMORY
+        } else {
+            spatial_rooms::SOURCE_DURABLE
+        },
+        status,
+        reason,
+        settled: None,
+        settled_reason: Some(ROOM_SYSTEM_NOT_READY.to_string()),
+        memberships: Vec::new(),
+    };
+    let Some(model) = model else {
+        return Ok(reply);
+    };
+    let (edges, settled) = if read_through {
+        read_through_answer(refno, tree.clone()).await?
+    } else {
+        // 先判后读（FR-013）：凭证与整库房间对齐都在对应写入提交之后才记，先看到「算完」，之后读到的边就
+        // 不早于那次提交。并发或倒过来读，生成落在两次读之间时会把提交前的边配上 `settled: true`。
+        let settled = durable_settled(refno, tree.clone()).await?;
+        let edges = durable_edges(refno, &room_nums_of(&model.map.rooms)).await?;
+        (edges, settled)
+    };
+    let names = room_names(tree, &edges).await?;
+    reply.memberships = edges
+        .into_iter()
+        .map(|edge| membership_of(refno.refno(), edge, &names))
+        .collect();
+    reply.settled = settled.value;
+    reply.settled_reason = settled.reason;
+    Ok(reply)
 }
 
 #[cfg(test)]
@@ -388,6 +720,23 @@ mod tests {
 
     fn refno(n: u64) -> RefU64 {
         RefU64(n)
+    }
+
+    fn edge(
+        panel: u64,
+        room: Option<u64>,
+        room_num: &str,
+        strength: (Option<u8>, Option<f32>),
+        holder: u64,
+    ) -> Edge {
+        Edge {
+            panel: refno(panel),
+            room: room.map(refno),
+            room_num: room_num.to_string(),
+            inside_count: strength.0,
+            center_dist: strength.1,
+            holder: refno(holder),
+        }
     }
 
     #[test]
@@ -410,9 +759,53 @@ mod tests {
 
     #[test]
     fn strength_ordering_matches_adr010() {
-        assert!(strength_cmp((8, 9.0), (7, 0.1)).is_lt());
-        assert!(strength_cmp((6, 1.0), (6, 2.0)).is_lt());
-        assert_eq!(strength_cmp((6, 1.0), (6, 1.0)), std::cmp::Ordering::Equal);
+        assert!(strength_cmp((Some(8), Some(9.0)), (Some(7), Some(0.1))).is_lt());
+        assert!(strength_cmp((Some(6), Some(1.0)), (Some(6), Some(2.0))).is_lt());
+        assert_eq!(
+            strength_cmp((Some(6), Some(1.0)), (Some(6), Some(1.0))),
+            Ordering::Equal
+        );
+    }
+
+    /// 缺的强度算最弱、照实答 `null`：补 0 / 0.0 的旧写法会让没有 `center_dist` 的老边在平局里排到最前。
+    #[test]
+    fn missing_strength_stays_null_and_sorts_weakest() {
+        assert!(strength_cmp((None, None), (Some(0), Some(99.0))).is_gt());
+        assert!(strength_cmp((Some(3), None), (Some(3), Some(5.0))).is_gt());
+        let this = refno(1);
+        let merged = merge_edges(
+            this,
+            vec![
+                edge(12, Some(5), "R301", (Some(3), None), 1),
+                edge(13, Some(6), "R302", (Some(3), Some(5.0)), 1),
+            ],
+        );
+        let shape: Vec<(&str, Option<u8>, Option<f32>)> = merged
+            .iter()
+            .map(|e| (e.room_num.as_str(), e.inside_count, e.center_dist))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![("R302", Some(3), Some(5.0)), ("R301", Some(3), None)]
+        );
+        let row = membership_of(this, merged[1].clone(), &HashMap::new());
+        assert_eq!((row.inside_count, row.center_dist), (Some(3), None));
+    }
+
+    #[test]
+    fn unparsable_scalars_are_rejected_not_defaulted() {
+        use serde_json::json;
+        assert_eq!(parse_inside_count(None).unwrap(), None);
+        assert_eq!(parse_inside_count(Some(&Value::Null)).unwrap(), None);
+        assert_eq!(parse_inside_count(Some(&json!(8))).unwrap(), Some(8));
+        assert!(parse_inside_count(Some(&json!(9))).is_err());
+        assert!(parse_inside_count(Some(&json!(-1))).is_err());
+        assert!(parse_inside_count(Some(&json!("eight"))).is_err());
+        assert_eq!(parse_center_dist(Some(&json!(2.5))).unwrap(), Some(2.5));
+        assert!(parse_center_dist(Some(&json!("far"))).is_err());
+        assert_eq!(parse_room_num(Some(&json!("R301"))).unwrap(), "R301");
+        assert!(parse_room_num(None).is_err());
+        assert!(parse_room_num(Some(&json!(301))).is_err());
     }
 
     /// 边 SQL 的形状钉：**不许**退回 `SELECT VALUE <-room_relate FROM <数组>`（缺 `pe` 记录就一行不出），也不许
@@ -429,12 +822,17 @@ mod tests {
         );
         assert!(!sql.contains("SELECT VALUE <-room_relate"), "{sql}");
         assert!(!sql.contains("SELECT VALUE ->room_relate"), "{sql}");
-        // 子层走 inst_relate.anc[1]，不走空的 pe_owner；前面必须带 anc CONTAINS，
-        // 否则用不上 idx_inst_relate_anc、整表扫描。
+        // 后代走 inst_relate.anc（用得上 idx_inst_relate_anc），不走空的 pe_owner；不许再收窄到
+        // anc[1]（只剩直接子层，选 PIPE 一件都找不到）。
         assert!(
             sql.contains(
-                "FROM inst_relate WHERE anc CONTAINS 4294967298 AND anc[1] = 4294967298)"
+                "LET $kids = (SELECT VALUE in FROM inst_relate WHERE anc CONTAINS 4294967298);"
             ),
+            "{sql}"
+        );
+        assert!(!sql.contains("anc[1]"), "{sql}");
+        assert!(
+            sql.contains("array::distinct(array::append($kids, pe:1_2))"),
             "{sql}"
         );
         assert!(!sql.contains("pe_owner"), "{sql}");
@@ -445,94 +843,331 @@ mod tests {
         let this = refno(1);
         let rows = vec![
             // 子层边：inside 8 / dist 2.0
-            Edge {
-                panel: refno(12),
-                room_num: "R301".into(),
-                inside_count: 8,
-                center_dist: 2.0,
-                holder: refno(11),
-            },
-            // 自身边：inside 8 / dist 1.0，更强，且应保住 via_member=false。
-            Edge {
-                panel: refno(13),
-                room_num: "R301".into(),
-                inside_count: 8,
-                center_dist: 1.0,
-                holder: this,
-            },
+            edge(12, Some(5), "R301", (Some(8), Some(2.0)), 11),
+            // 自身边：inside 8 / dist 1.0，更强。
+            edge(13, Some(5), "R301", (Some(8), Some(1.0)), 1),
         ];
         let merged = merge_edges(this, rows);
         assert_eq!(merged.len(), 1);
-        assert!(!merged[0].via_member);
-        assert_eq!(merged[0].panel, refno(13).to_string());
+        assert_eq!(merged[0].panel, refno(13));
+        assert!(!membership_of(this, merged[0].clone(), &HashMap::new()).via_member);
+    }
+
+    #[test]
+    fn equal_strength_keeps_the_elements_own_edge() {
+        let this = refno(1);
+        let rows = vec![
+            edge(12, Some(5), "R301", (Some(8), Some(1.0)), 11),
+            edge(13, Some(5), "R301", (Some(8), Some(1.0)), 1),
+        ];
+        let merged = merge_edges(this, rows);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].holder, this);
     }
 
     #[test]
     fn only_child_edges_mark_via_member() {
         let this = refno(1);
-        let rows = vec![Edge {
-            panel: refno(13),
-            room_num: "R302".into(),
-            inside_count: 3,
-            center_dist: 4.0,
-            holder: refno(2),
-        }];
-        let merged = merge_edges(this, rows);
-        assert!(merged[0].via_member);
+        let merged = merge_edges(
+            this,
+            vec![edge(13, Some(5), "R302", (Some(3), Some(4.0)), 2)],
+        );
+        assert!(membership_of(this, merged[0].clone(), &HashMap::new()).via_member);
     }
 
     #[test]
     fn memberships_are_sorted_by_strength_then_room_num() {
         let this = refno(1);
         let rows = vec![
-            Edge {
-                panel: refno(12),
-                room_num: "R302".into(),
-                inside_count: 3,
-                center_dist: 4.0,
-                holder: this,
-            },
-            Edge {
-                panel: refno(13),
-                room_num: "R301".into(),
-                inside_count: 8,
-                center_dist: 9.0,
-                holder: this,
-            },
+            edge(12, Some(6), "R302", (Some(3), Some(4.0)), 1),
+            edge(13, Some(5), "R301", (Some(8), Some(9.0)), 1),
         ];
         let merged = merge_edges(this, rows);
         assert_eq!(merged[0].room_num, "R301");
         assert_eq!(merged[1].room_num, "R302");
     }
 
-    /// 落盘形态的边查询在 fork 上真跑一遍，行按生成器写库的形状造（`inst_relate` 的 `in` / `anc`、
-    /// `room_relate:{panel}_{element}`）。复制粘贴出来的短支管：BRAN 自己没有直段边，只有一个阀门
-    /// （横跨 R1 / R2）和一个管帽（R1，另有一条缺强度字段的老边到 R3）。三间房都要从子层拿到，
-    /// 隔壁分支的边不混进来。
-    #[tokio::test]
-    async fn durable_edges_reach_every_room_of_direct_members() {
+    /// 同房号的两间房各给一行：按房号归并的旧写法只留下一间（AMS 有 6 个房号被两间房共用）。
+    #[test]
+    fn merge_keeps_two_rooms_sharing_a_room_num() {
+        let this = refno(1);
+        let rows = vec![
+            edge(12, Some(5), "R301", (Some(8), Some(1.0)), 1),
+            edge(22, Some(6), "R301", (Some(2), Some(3.0)), 1),
+            // 房间不明的边不并进任何一间在册的房。
+            edge(32, None, "R301", (Some(1), Some(5.0)), 1),
+        ];
+        let merged = merge_edges(this, rows);
+        let rooms: Vec<Option<RefU64>> = merged.iter().map(|e| e.room).collect();
+        assert_eq!(rooms, vec![Some(refno(5)), Some(refno(6)), None]);
+    }
+
+    #[test]
+    fn shared_wall_panel_picks_room_by_room_num() {
+        let room_nums: HashMap<u64, String> =
+            HashMap::from([(5, "R301".to_string()), (6, "R302".to_string())]);
+        assert_eq!(
+            resolve_room(&[refno(5)], "R999", &room_nums),
+            Some(refno(5))
+        );
+        assert_eq!(
+            resolve_room(&[refno(5), refno(6)], "R302", &room_nums),
+            Some(refno(6))
+        );
+        // 房号挑不出唯一一间、或面板没登记：留空，不顶一间。
+        assert_eq!(
+            resolve_room(&[refno(5), refno(6)], "R303", &room_nums),
+            None
+        );
+        assert_eq!(
+            resolve_room(&[refno(5), refno(7)], "R301", &HashMap::new()),
+            None
+        );
+        assert_eq!(resolve_room(&[], "R301", &room_nums), None);
+    }
+
+    #[test]
+    fn settled_follows_credential_and_room_debt() {
+        assert_eq!(
+            settled_for_root(Some(7), Ok(true), Some(vec![])),
+            Settled::yes()
+        );
+        assert_eq!(
+            settled_for_root(Some(7), Ok(true), Some(vec![8])),
+            Settled::yes()
+        );
+        // 凭证没覆盖 / 所在库欠重算：确定没算完。
+        assert_eq!(
+            settled_for_root(Some(7), Ok(false), Some(vec![])).value,
+            Some(false)
+        );
+        let owed = settled_for_root(Some(7), Ok(true), Some(vec![7]));
+        assert_eq!(owed.value, Some(false));
+        assert!(owed.reason.unwrap().contains('7'));
+        // 一样确定没算完、另一样判不了：仍是 false。
+        assert_eq!(
+            settled_for_root(Some(7), Err("io".into()), Some(vec![7])).value,
+            Some(false)
+        );
+        assert_eq!(
+            settled_for_root(Some(7), Ok(false), None).value,
+            Some(false)
+        );
+        // 判不了：null，并说出原因。
+        for unknown in [
+            settled_for_root(Some(7), Err("io".into()), Some(vec![])),
+            settled_for_root(Some(7), Ok(true), None),
+            settled_for_root(None, Ok(true), Some(vec![7])),
+        ] {
+            assert_eq!(unknown.value, None, "{unknown:?}");
+            assert!(unknown.reason.is_some(), "{unknown:?}");
+        }
+    }
+
+    /// PIPE 下几条 BRAN 各是一个生成根：每根都算完才是 `true`；有一根没算完就是 `false` 并点名是哪一根；
+    /// 没有确定没算完、但有一根判不了就是 `null`。
+    #[test]
+    fn settled_over_roots_needs_every_root() {
+        let root =
+            |key: &str, credential: Result<bool, String>| (key.to_string(), Some(7), credential);
+        assert_eq!(
+            settled_over_roots(
+                vec![root("24383/70000", Ok(true)), root("24383/70010", Ok(true))],
+                Some(vec![]),
+            ),
+            Settled::yes()
+        );
+        let pending = settled_over_roots(
+            vec![
+                root("24383/70000", Ok(true)),
+                root("24383/70010", Ok(false)),
+            ],
+            Some(vec![]),
+        );
+        assert_eq!(pending.value, Some(false));
+        assert!(
+            pending.reason.as_deref().unwrap().contains("24383/70010"),
+            "{pending:?}"
+        );
+        // 一根判不了、另一根确定没算完：仍是 false。
+        assert_eq!(
+            settled_over_roots(
+                vec![
+                    root("24383/70000", Err("io".into())),
+                    root("24383/70010", Ok(false)),
+                ],
+                Some(vec![]),
+            )
+            .value,
+            Some(false)
+        );
+        let unknown = settled_over_roots(
+            vec![
+                root("24383/70000", Ok(true)),
+                root("24383/70010", Err("io".into())),
+            ],
+            Some(vec![]),
+        );
+        assert_eq!(unknown.value, None);
+        assert!(
+            unknown.reason.as_deref().unwrap().contains("24383/70010"),
+            "{unknown:?}"
+        );
+        // 只有一根时与单根判定一字不差。
+        assert_eq!(
+            settled_over_roots(vec![root("24383/70000", Ok(false))], Some(vec![])),
+            settled_for_root(Some(7), Ok(false), Some(vec![]))
+        );
+        assert_eq!(
+            settled_over_roots(Vec::new(), Some(vec![])),
+            Settled::unknown(NO_GENERATION_ROOT)
+        );
+    }
+
+    /// 层级容器拒答、点名类型；PIPE / BRAN / EQUI / HVAC 照答。处理器把拒答映成 422 `container`，不是 500。
+    #[test]
+    fn hierarchy_containers_are_refused_with_the_container_code() {
+        for noun in ["SITE", "zone", " WORL "] {
+            let error = refuse_container(noun).expect_err(noun);
+            let scope = error
+                .downcast_ref::<ContainerScope>()
+                .expect("ContainerScope");
+            assert_eq!(scope.noun, noun.trim().to_ascii_uppercase());
+            assert!(format!("{error:#}").contains("按房间查看"), "{error:#}");
+        }
+        for noun in ["PIPE", "BRAN", "EQUI", "HVAC"] {
+            assert!(refuse_container(noun).is_ok(), "{noun}");
+        }
+        let handlers = include_str!("handlers.rs");
+        let start = handlers
+            .find("pub async fn element_rooms(")
+            .expect("element_rooms 处理器");
+        let rest = &handlers[start..];
+        let body = &rest[..rest.find("\n}\n").expect("处理器结尾")];
+        assert!(body.contains("ContainerScope"), "{body}");
+        assert!(body.contains("ApiError::container("), "{body}");
+    }
+
+    #[test]
+    fn reply_serializes_settled_null_and_omits_empty_reasons() {
+        let reply = ElementRoomsReply {
+            refno: "24383_70000".into(),
+            caliber: CALIBER_SELF_AND_DESCENDANTS,
+            source: spatial_rooms::SOURCE_DURABLE,
+            status: spatial_rooms::STATUS_READY,
+            reason: None,
+            settled: None,
+            settled_reason: Some(NO_GENERATION_ROOT.to_string()),
+            memberships: vec![RoomMembership {
+                room: None,
+                room_num: "R3".into(),
+                room_code: None,
+                panel: "24383_12".into(),
+                inside_count: None,
+                center_dist: None,
+                via_member: true,
+            }],
+        };
+        let json = serde_json::to_value(&reply).unwrap();
+        assert_eq!(json["caliber"], "self_and_descendants");
+        assert!(json.get("settled").is_some_and(Value::is_null), "{json}");
+        assert!(json.get("reason").is_none(), "{json}");
+        assert_eq!(json["settled_reason"], NO_GENERATION_ROOT);
+        let row = &json["memberships"][0];
+        for key in ["room", "room_code", "inside_count", "center_dist"] {
+            assert!(row.get(key).is_some_and(Value::is_null), "{key}: {row}");
+        }
+
+        let settled = ElementRoomsReply {
+            settled: Some(true),
+            settled_reason: None,
+            ..reply
+        };
+        let json = serde_json::to_value(&settled).unwrap();
+        assert_eq!(json["settled"], true);
+        assert!(json.get("settled_reason").is_none(), "{json}");
+    }
+
+    /// 房间体制没就绪是 200 + `status`（与 `/spatial/rooms` 同一处折出），不是 409。
+    #[test]
+    fn handler_answers_room_status_in_200_not_409() {
+        let handlers = include_str!("handlers.rs");
+        let start = handlers
+            .find("pub async fn element_rooms(")
+            .expect("element_rooms 处理器");
+        let rest = &handlers[start..];
+        let body = &rest[..rest.find("\n}\n").expect("处理器结尾")];
+        assert!(!body.contains("StatusCode::CONFLICT"), "{body}");
+        assert!(!body.contains("room_membership()"), "{body}");
+        assert!(
+            body.contains("room_membership_api::element_rooms("),
+            "{body}"
+        );
+        assert!(!handlers.contains("fn room_membership_error("));
+
+        let this = include_str!("room_membership_api.rs");
+        let production = this.split("#[cfg(test)]").next().unwrap();
+        assert!(production.contains("spatial_rooms::rooms_availability()"));
+    }
+
+    /// 落盘形态先判 `settled` 再读边（FR-013）。凭证与整库房间对齐都在对应写入提交之后才记；两者并发或倒过来读，
+    /// 生成恰好落在两次读之间时，答复就是提交前的边配上 `settled: true`——新粘贴的构件答成「无房间归属」。
+    #[test]
+    fn durable_settled_is_judged_before_edges_are_read() {
+        let this = include_str!("room_membership_api.rs");
+        let production = this.split("#[cfg(test)]").next().unwrap();
+        let start = production
+            .find("pub async fn element_rooms(")
+            .expect("element_rooms");
+        let rest = &production[start..];
+        let body = &rest[..rest.find("\n}\n").expect("element_rooms 结尾")];
+        assert!(!body.contains("join!"), "{body}");
+        let settled = body.find("durable_settled(").expect("durable_settled");
+        let edges = body.find("durable_edges(").expect("durable_edges");
+        assert!(settled < edges, "{body}");
+    }
+
+    async fn mem_db() -> surrealdb::Surreal<surrealdb::engine::any::Any> {
         let db = surrealdb::engine::any::connect("mem://")
             .await
             .expect("mem:// 需要 kv-mem feature");
         db.use_ns("rooms").use_db("element").await.unwrap();
+        db
+    }
+
+    /// 一行 `inst_relate`：`anc` 是「自身 → 顶层」，`owners` 从父往上写，最后补上 PIPE `24383/69999`。
+    fn inst_row(element: &str, owners: &[&str]) -> String {
         let packed = |raw: &str| RefU64::from_str(raw).unwrap().0;
-        let inst = |element: &str, owner: &str| {
-            let key = element.replace('/', "_");
-            format!(
-                "{{ id: type::thing('inst_relate', '{key}'), in: type::thing('pe', '{key}'), \
-                 out: type::thing('inst_info', '{key}'), anc: [{}, {}, {}] }}",
-                packed(element),
-                packed(owner),
-                packed("24383/69999"),
-            )
-        };
+        let key = element.replace('/', "_");
+        let anc: Vec<String> = std::iter::once(element)
+            .chain(owners.iter().copied())
+            .chain(["24383/69999"])
+            .map(|raw| packed(raw).to_string())
+            .collect();
+        format!(
+            "{{ id: type::thing('inst_relate', '{key}'), in: type::thing('pe', '{key}'), \
+             out: type::thing('inst_info', '{key}'), anc: [{}] }}",
+            anc.join(", "),
+        )
+    }
+
+    /// 落盘形态的边查询在 fork 上真跑一遍，行按生成器写库的形状造（`inst_relate` 的 `in` / `anc`、
+    /// `room_relate:{panel}_{element}`）。复制粘贴出来的短支管：BRAN 自己没有直段边，只有一个阀门
+    /// （横跨 R1 / R2，它下面的一个零件在 R4）和一个管帽（R1，另有一条缺强度字段的老边到 R3）。
+    /// 问 BRAN：四间房都要从后代拿到，隔壁分支的边不混进来。问 PIPE：BRAN 自己没有 `inst_relate` 行，
+    /// 两条分支的五间房也都要拿到——只看直接子层时这里一间都没有。
+    #[tokio::test]
+    async fn durable_edges_reach_every_room_of_descendants() {
+        let db = mem_db().await;
         let sql = format!(
-            "INSERT RELATION INTO inst_relate [{}, {}, {}] RETURN NONE; \
+            "INSERT RELATION INTO inst_relate [{}, {}, {}, {}] RETURN NONE; \
              INSERT RELATION INTO room_relate [ \
              {{ id: room_relate:24383_10_24383_70001, in: pe:24383_10, out: pe:24383_70001, \
                 room_num: 'R1', inside_count: 8, center_dist: 0.5 }}, \
              {{ id: room_relate:24383_11_24383_70001, in: pe:24383_11, out: pe:24383_70001, \
                 room_num: 'R2', inside_count: 2, center_dist: 3.0 }}, \
+             {{ id: room_relate:24383_14_24383_70003, in: pe:24383_14, out: pe:24383_70003, \
+                room_num: 'R4', inside_count: 4, center_dist: 1.5 }}, \
              {{ id: room_relate:24383_10_24383_70002, in: pe:24383_10, out: pe:24383_70002, \
                 room_num: 'R1', inside_count: 8, center_dist: 0.7 }}, \
              {{ id: room_relate:24383_12_24383_70002, in: pe:24383_12, out: pe:24383_70002, \
@@ -540,36 +1175,108 @@ mod tests {
              {{ id: room_relate:24383_13_24383_70011, in: pe:24383_13, out: pe:24383_70011, \
                 room_num: 'R9', inside_count: 8, center_dist: 0.1 }} \
              ] RETURN NONE;",
-            inst("24383/70001", "24383/70000"),
-            inst("24383/70002", "24383/70000"),
-            inst("24383/70011", "24383/70010"),
+            inst_row("24383/70001", &["24383/70000"]),
+            inst_row("24383/70003", &["24383/70001", "24383/70000"]),
+            inst_row("24383/70002", &["24383/70000"]),
+            inst_row("24383/70011", &["24383/70010"]),
         );
         db.query(sql).await.unwrap().check().unwrap();
 
         let bran = RefU64::from_str("24383/70000").unwrap();
         let edges = read_edges_on(&db, RefnoEnum::from(bran)).await.unwrap();
-        assert_eq!(edges.len(), 4, "{edges:?}");
+        assert_eq!(edges.len(), 5, "{edges:?}");
         assert!(edges.iter().all(|edge| edge.holder != bran), "{edges:?}");
         let legacy = edges.iter().find(|edge| edge.room_num == "R3").expect("老边");
-        assert_eq!((legacy.inside_count, legacy.center_dist), (0, 0.0));
+        assert_eq!((legacy.inside_count, legacy.center_dist), (None, None));
 
         let merged = merge_edges(bran, edges);
-        let shape: Vec<(&str, u8, f32, bool)> = merged
+        let shape: Vec<(&str, Option<u8>, Option<f32>, bool)> = merged
             .iter()
-            .map(|m| (m.room_num.as_str(), m.inside_count, m.center_dist, m.via_member))
+            .map(|e| {
+                (
+                    e.room_num.as_str(),
+                    e.inside_count,
+                    e.center_dist,
+                    e.holder != bran,
+                )
+            })
             .collect();
         assert_eq!(
             shape,
-            vec![("R1", 8, 0.5, true), ("R2", 2, 3.0, true), ("R3", 0, 0.0, true)]
+            vec![
+                ("R1", Some(8), Some(0.5), true),
+                ("R4", Some(4), Some(1.5), true),
+                ("R2", Some(2), Some(3.0), true),
+                ("R3", None, None, true),
+            ]
         );
+
+        let pipe = RefU64::from_str("24383/69999").unwrap();
+        let edges = read_edges_on(&db, RefnoEnum::from(pipe)).await.unwrap();
+        assert_eq!(edges.len(), 6, "{edges:?}");
+        let rooms: Vec<String> = merge_edges(pipe, edges)
+            .into_iter()
+            .map(|e| e.room_num)
+            .collect();
+        assert_eq!(rooms, vec!["R9", "R1", "R4", "R2", "R3"]);
     }
 
-    /// 读透形态的应答带 `holder`：子层的边记 `via_member`，同一间房只留最强一条，房间跟着面板走——
+    /// 一条边的强度字段类型不对：整次失败并点名那条边，不跳过它照答其余房间（FR-010）。
+    #[tokio::test]
+    async fn unparsable_edge_row_fails_whole_request() {
+        let db = mem_db().await;
+        let sql = format!(
+            "INSERT RELATION INTO inst_relate [{}] RETURN NONE; \
+             INSERT RELATION INTO room_relate [ \
+             {{ id: room_relate:24383_10_24383_70001, in: pe:24383_10, out: pe:24383_70001, \
+                room_num: 'R1', inside_count: 8, center_dist: 0.5 }}, \
+             {{ id: room_relate:24383_11_24383_70001, in: pe:24383_11, out: pe:24383_70001, \
+                room_num: 'R2', inside_count: 'eight', center_dist: 3.0 }} \
+             ] RETURN NONE;",
+            inst_row("24383/70001", &["24383/70000"]),
+        );
+        db.query(sql).await.unwrap().check().unwrap();
+
+        let bran = RefnoEnum::from(RefU64::from_str("24383/70000").unwrap());
+        let error = read_edges_on(&db, bran)
+            .await
+            .expect_err("坏行要让整次失败");
+        let message = format!("{error:#}");
+        assert!(message.contains("inside_count"), "{message}");
+        assert!(message.contains("24383_11"), "{message}");
+    }
+
+    /// 登记表里一块面板属两间房（共用墙）时两间都留，交给 [`resolve_room`] 按房号挑；不是后读到的覆盖先读到的。
+    #[tokio::test]
+    async fn panel_registry_keeps_every_room_of_a_shared_panel() {
+        let db = mem_db().await;
+        db.query(
+            "INSERT RELATION INTO room_panel_relate [ \
+             { id: room_panel_relate:24383_5_24383_10, in: pe:24383_5, out: pe:24383_10 }, \
+             { id: room_panel_relate:24383_6_24383_10, in: pe:24383_6, out: pe:24383_10 }, \
+             { id: room_panel_relate:24383_6_24383_11, in: pe:24383_6, out: pe:24383_11 } \
+             ] RETURN NONE;",
+        )
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+        let at = |raw: &str| RefU64::from_str(raw).unwrap();
+        let panels = [at("24383/10"), at("24383/11"), at("24383/12")];
+        let registry = read_panel_rooms_on(&db, &panels).await.unwrap();
+        let mut shared: Vec<u64> = registry[&panels[0].0].iter().map(|room| room.0).collect();
+        shared.sort_unstable();
+        assert_eq!(shared, vec![at("24383/5").0, at("24383/6").0]);
+        assert_eq!(registry[&panels[1].0], vec![at("24383/6")]);
+        assert!(!registry.contains_key(&panels[2].0));
+    }
+
+    /// 读透形态的应答带 `holder`：后代的边记 `via_member`，同一间房只留最强一条，房间跟着面板走——
     /// 与落盘形态同一口径。没带 `holder` 的老应答全算自身边。
     #[test]
-    fn read_through_reply_merges_direct_members_like_durable() {
+    fn read_through_reply_merges_descendants_like_durable() {
         let bran = RefU64::from_str("24383/70000").unwrap();
-        let reply = serde_json::json!({ "memberships": [
+        let reply = serde_json::json!({ "calculation_status": "computed", "memberships": [
             { "room_refno": "24383_5", "panel_refno": "24383_10", "room_num": "R1",
               "inside_count": 8, "center_dist": 0.7, "holder": "24383_70002" },
             { "room_refno": "24383_5", "panel_refno": "24383_10", "room_num": "R1",
@@ -577,17 +1284,21 @@ mod tests {
             { "room_refno": "24383_6", "panel_refno": "24383_11", "room_num": "R2",
               "inside_count": 2, "center_dist": 3.0, "holder": "24383_70000" },
         ]});
-        let shape = |reply: &serde_json::Value| {
-            memberships_from_read_through_reply(bran, reply)
+        let room = |raw: &str| Some(RefU64::from_str(raw).unwrap().to_string());
+        let shape = |reply: &Value| {
+            let (edges, settled) = read_through_reply_answer(bran, reply).unwrap();
+            assert_eq!(settled, Settled::yes());
+            edges
                 .into_iter()
+                .map(|e| membership_of(bran, e, &HashMap::new()))
                 .map(|m| (m.room_num, m.center_dist, m.via_member, m.room))
                 .collect::<Vec<_>>()
         };
         assert_eq!(
             shape(&reply),
             vec![
-                ("R1".to_string(), 0.5, true, Some("24383_5".to_string())),
-                ("R2".to_string(), 3.0, false, Some("24383_6".to_string())),
+                ("R1".to_string(), Some(0.5), true, room("24383_5")),
+                ("R2".to_string(), Some(3.0), false, room("24383_6")),
             ]
         );
 
@@ -595,6 +1306,43 @@ mod tests {
         for item in legacy["memberships"].as_array_mut().unwrap() {
             item.as_object_mut().unwrap().remove("holder");
         }
-        assert!(shape(&legacy).iter().all(|(_, _, via_member, _)| !via_member));
+        assert!(
+            shape(&legacy)
+                .iter()
+                .all(|(_, _, via_member, _)| !via_member)
+        );
+    }
+
+    #[test]
+    fn read_through_without_root_is_unknown_and_odd_replies_fail() {
+        let bran = RefU64::from_str("24383/70000").unwrap();
+        let (edges, settled) = read_through_reply_answer(
+            bran,
+            &serde_json::json!({ "calculation_status": "not_computed", "memberships": [] }),
+        )
+        .unwrap();
+        assert!(edges.is_empty());
+        assert_eq!(settled, Settled::unknown(NO_GENERATION_ROOT));
+
+        assert!(
+            read_through_reply_answer(
+                bran,
+                &serde_json::json!({ "calculation_status": "stale", "memberships": [] }),
+            )
+            .is_err()
+        );
+        // 一条缺房号：整次失败并点名，不丢掉它照答其余。
+        let error = read_through_reply_answer(
+            bran,
+            &serde_json::json!({ "calculation_status": "computed", "memberships": [
+                { "room_refno": "24383_5", "panel_refno": "24383_10", "room_num": "R1",
+                  "inside_count": 8, "center_dist": 0.5 },
+                { "room_refno": "24383_6", "panel_refno": "24383_11",
+                  "inside_count": 2, "center_dist": 3.0 },
+            ]}),
+        )
+        .expect_err("缺房号要让整次失败");
+        let message = format!("{error:#}");
+        assert!(message.contains("memberships[1]"), "{message}");
     }
 }
