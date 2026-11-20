@@ -1,6 +1,6 @@
 # 043 库连接断了、入库任务两分钟内失败：任务
 
-**Spec**: `spec.md`（Approved） · **Plan**: `plan.md`（Approved） · **Status**: P0 完成、G0 已定（2026-11-20；T004 与 A6 小实验留到 G1 之前），P1 已提交（f0116d08c；T103、T105、T106 等 `handlers.rs` 协调），P2 已提交（5f5ab7b78；T301、T306 随 P2 提前做了；
+**Spec**: `spec.md`（Approved） · **Plan**: `plan.md`（Approved） · **Status**: P0 完成、G0 已定（2026-11-20；T004 与 A6 小实验留到 G1 之前），P1 已提交（f0116d08c；T103、T105 随后提交 791430999，T106 的停库 / 起库实测未做），P2 已提交（5f5ab7b78；T301、T306 随 P2 提前做了；
 落盘形态下探活从此真的会起来，发布前先做 T004），P3 不用协调的 T303 已提交（9d9d91487；T302、T304 等协调），P4 不用协调的部分已提交
 （1c1104619；`manual_update.rs` 的回执那句与 `python/src/exec_api.rs` 的排空等协调），P5 已提交（0dea6fc57），
 P6 隔离实测做完不用协调的几轮（证据 §6.5：SC-007、SC-009、SC-010 过；三处停库与 SC-006 不过，要 T308、T302、T103）  
@@ -49,12 +49,20 @@ P6 隔离实测做完不用协调的几轮（证据 §6.5：SC-007、SC-009、SC
 - [x] T102 起常驻任务：第一次取进程那一份状态时懒启动（`OnceLock`），落盘形态才起；不动 `src/lib.rs`（有别人未提交的改动）。
       2026-11-20：`LinkHandle::process()` 里懒启动。`src/lib.rs` 只多了 T101 声明模块那一行，补丁取 HEAD 版本加这一行、
       别人的改动不进提交。还没有调用方，P2–P4 接上之前探活不会真的起来。
-- [ ] T103 `src/web_service/handlers.rs`：现场探活改调 `probe_once`；`sul_db.link`；库断时顶层 `degraded`（待定事项 1）。
+- [x] T103 `src/web_service/handlers.rs`：现场探活改调 `probe_once`；`sul_db.link`；库断时顶层 `degraded`（待定事项 1）。
+      2026-11-20：已提交 791430999（只在本地）。现场探活与常驻探活同一个函数；`link` 一格来自 `health_view()`，
+      常驻探活判断开时记 `sul_db_link` 降级分项；库断分支顶层一律 `degraded`，不再跟读面走。
+      `handlers.rs` 用临时索引只提这几块，别人的未提交改动留在工作区。
 - [x] T104 [P] 测试（`src/sul_db_link.rs`）：连续 N 次才判断开、一次回来就恢复、落定时间从最后一次恢复算、`unknown` 不算连着、mem 形态不探。
       2026-11-20：14 个，另加「落定不短于写入 lane 单笔事务期限上限」、`mem://` 上真探一次、`health_view` 的形状；
       构建锁下 `cargo test --lib -- sul_db_link` 14 过（09:53，日志 `.agent-tmp/spec043-p1/test-lib.log`）。
-- [ ] T105 [P] 测试（`src/web_service/handlers.rs`）：顶层口径（抽成纯函数或源码钉）；`link` 一格的形状。
+- [x] T105 [P] 测试（`src/web_service/handlers.rs`）：顶层口径（抽成纯函数或源码钉）；`link` 一格的形状。
+      2026-11-20：随 T103 提交。源码钉改一条、新加一条（库断分支顶层 `degraded`、判断开的降级分项在两条路分开之前记）；
+      `link` 一格的形状与三种状态算不算降级在 `sul_db_link` 的 `health_view` 测试里。构建锁下
+      `cargo test --lib -- sul_db_link web_service::handlers::tests::health census_still_sampling` 39 过（日志 `output/spec043/logs/t103-test.log`）。
 - [ ] T106 `cargo check`、相关 `cargo test`；隔离环境停库 / 起库各一次看 `/health`；补丁 `output/spec043/patches/p1.patch`；问用户后提交。
+      2026-11-20：相关测试同 T105；T103 的补丁是 `output/spec043/patches/t103.patch`。隔离环境停库 / 起库看 `/health` 还没做，
+      要编后端，先问用户。
 
 ## P2：写入 lane 遇断开提前收尾（US1）
 
@@ -216,7 +224,7 @@ P6 隔离实测做完不用协调的几轮（证据 §6.5：SC-007、SC-009、SC
       不进失败账（「派发门关着 … 不记失败」），落定后 0.6 秒出队做完；面板断着时照常有队列与「等库连接」
       「后端连不上数据库」，起库后「落定后开工」（`output/spec043/shots/043t/`）。SC-005 过。SC-006 仍等 T103（断着时
       `/health` 2.0 – 4.2 秒、顶层 `ok`）。面板页头「近 24 小时失败」把一次失败数成两次，是 043 以前就有的（证据 §6.6 第 4 条），
-      已修（`cdbeb5fda`）。
+      已修（`cdbeb5fda`）。T103 已提交（791430999），SC-006 等隔离环境重测。
 - [x] T604 SC-007、SC-010：不停库三轮、与改动前交替重计。
       新版 043a / 043i / 043k 与改动前 p6b 043b / 043j / 043l 交替（043a、043b 开面板），每轮全做完、对账全等。
       SC-007：新版三轮后端日志没有一条「库连接已断」（043i、043k 开跑时同机 4 个 rustc / cargo）；停库七轮在停库前
