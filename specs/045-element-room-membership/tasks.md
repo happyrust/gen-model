@@ -192,9 +192,18 @@
   `bin\aios-database.0.1.48.exe` → 换新 → `stack.ps1 up`。
 - [ ] T029 [US1] `compare-rooms.ps1 -Label fix`：期望值按「自身 + 全部后代」重算并补 PIPE 样本，全部 MATCH、p95 ≤ 50 ms（SC-001）。同时记下每个样本的 `settled` /
   `settled_reason`、`owed_dbnums` 与分项耗时；房间齐了却报 `false` 就停下回 spec（plan「风险与对策」第 1 条）。
+  准备（2026-11-20，后端仍是 0.1.48，只读）：脚本已按新口径算期望值，加 3 个 PIPE 和新的无房间对照 24381/100817（原对照
+  HVAC 24381/58909 在新口径下有 R321），输出带 `caliber` / `settled` / `owed_dbnums` 与 p50 / p95；0.1.48 基线 14 个里 6 个一致、
+  p95 532 ms，见 report.md 第 3 节。脚本只量整次请求，分项耗时要看服务端日志。
 - [ ] T030 [US1] 界面测（`ui-step.mjs`）：24384/23934 → R321 + R211，一次请求、无库连接（SC-003）。
 - [ ] T031 [US2] 让一个生成根暂时「未安定」→ 查（`settled: false`）→ ensure → 再查（`true`），界面跟着变（SC-006；未安定时已有的行照画并标明，FR-110）。
   做法先核实「子树删除会让账本挂起」，不成立就换办法，写进证据。
+  核实结果（2026-11-20，读代码 + 只读查站点库）：在这个站点上不成立。`DELETE /model/subtree` 只摘账本（`forget_root`），
+  不动 `dbnum_watermark.model_sesno`；凭证是「库水位覆盖 ∨ 账本 `Generated` 覆盖」（`root_credential_covers`）。站点上有房间边的
+  构件全在 7997（水位 449）与 8000（1155）两库，删子树后凭证仍算当前，`settled` 仍是 `true`。能让它变 `false` 的：该根
+  生成失败（账本记失败一票否决）、这两库来了比水位新的数据会话、或这两库欠整库房间重算，都不轻。没有水位的库能演示
+  删子树 → `false` → ensure → `true`，但那里没有房间边，画不出 FR-110 的「已有的行照画并标明」，那一半由 T049 的无头
+  绘制测试看住。用哪条到 Phase 3 时由用户定。
 - [ ] T032 [US4] `plant-ui-app --read-face-parity`：房间归属两面一致。
 - [ ] T033 证据落 `docs/evidence/2026-11-XX-element-room-membership/`；补齐 `output/ams-rooms-e2e-20261120/report.md` 第 3、4 节。
 
