@@ -1,7 +1,7 @@
 # Spec 045：构件的房间归属由 gen-model 回答（「房间」页签与「查看所属房间」）
 
 **Created**: 2026-11-20  
-**Status**: Draft（待澄清 Q1–Q3）  
+**Status**: Clarified（2026-11-20：Q1–Q3 定 A，另两处未给推荐的一并定下，见 Clarifications）  
 **Input**: 「复制粘贴管道后增量更新了，房间还是没有——分析调试并修复」；2026-11-20「审核目前的实现，还有哪些地方需要完善」
 「先审核我们的代码实现逻辑」「先使用 spec driven 完善我们的开发方案」。  
 **涉及两仓**：gen-model（接口）+ plant-ui（客户端）。代码先于本 spec 写了一版：gen-model 分支 `work/element-rooms-endpoint`
@@ -134,7 +134,8 @@
 1. **Given** mem 服务端、房间名与房号能算出房间码，**When** 查，**Then** `room_code` 有值，与落盘形态一致。
 2. **Given** 两间不同的房间房号相同，**When** 一个构件压在两间上，**Then** 列出两行。
 3. **Given** 一条边缺 `inside_count`，**When** 查，**Then** 该格为空，不显示 0。
-4. **Given** 答复里有一行面板 refno 解析不了，**When** 客户端收到，**Then** 页签说出「有 N 行无法解析」，日志在浏览器端也看得到。
+4. **Given** 答复里有一行面板 refno 解析不了，**When** 客户端收到，**Then** 页签显示失败并点名那个值，不画缺行的列表；
+   日志在浏览器端也看得到。
 
 ---
 
@@ -177,16 +178,19 @@
 - **FR-004**: 答复 MUST 带口径标记 `caliber`（固定字面，建议 `"self_and_direct_members"`）与形态 `source`（`durable | memory`）。
   `caliber` 是客户端把本接口与 0.1.48 草稿分开的唯一依据，MUST NOT 省略。
 - **FR-005**: 答复 MUST 带房间体制状态 `status`（与 `/spatial/rooms` 同一词表、**同一处折出**）与 `reason`（非 ready 时）。
-  `status` 不是 `ready` / `degraded` 时，`memberships` MUST 为空。[NEEDS CLARIFICATION Q2：用 200 + `status` 还是保留 409。]
+  `status` 不是 `ready` / `degraded` 时，`memberships` MUST 为空、`settled` MUST 为 `null`。房间体制状态 MUST 用 200 + `status`
+  表达，本接口 MUST NOT 再用 409 `unsupported` / `updating`（Q2 = A）。
 - **FR-006**: 答复 MUST 能区分「算过」与「还不知道」：增加完备性一格（建议 `settled: true | false | null`，`false` / `null` 时带
   `settled_reason`）。构件所在生成根还没生成、生成失败、或所在库欠房间重算时 MUST 是 `false`；判断不了 MUST 是 `null`；
-  只有 `true` 时空列表才表示「不在任何房间」。[NEEDS CLARIFICATION Q3：本期做还是推后。]
+  只有 `true` 时空列表才表示「不在任何房间」（Q3 = A，本期做）。内存形态里「房间模型正在按新数据更新」
+  （分支现在回 409 `updating`）MUST 是 `false`；「构件不在任何生成单元里」MUST 是 `null`。
 - **FR-007**: 构件服务端不认识时，MUST 回带错误包封的 404 `not_found`（mem 形态的既有分类），或回 `settled` 非 `true` 的 200；
   MUST NOT 回 `settled: true` 的空列表。
 - **FR-008**: 边上缺失的 `inside_count` / `center_dist` MUST 输出 `null`，MUST NOT 补 0。
 - **FR-009**: `room_code` MUST 在两种形态下按同一规则计算（房间名 + 房号，与 `fn::room_code` 同构）；算不出为 `null`。
   `resident_room_names()` MUST 要么实现、要么删除，注释 MUST 与代码一致。
-- **FR-010**: 读库得到的行解析不了时 MUST NOT 静默跳过：整次失败（5xx，带原因）或在答复里计数（建议 `skipped_rows`），二选一并写进契约。
+- **FR-010**: 读库得到的行解析不了时 MUST 整次失败（500 `internal`，消息点名那条记录），MUST NOT 返回缺行的列表。
+  与 ADR-102 房间构件数「宁可整次不给也不少算」同一口径：少一行就是少一间房。
 - **FR-011**: 落盘形态下 BRAN 级构件的一次查询，AMS 上 p95 MUST ≤ 50 ms；SQL 形状 MUST 由单测钉住（带 `anc CONTAINS`、不含
   `pe_owner`、边遍历带 `array::flatten`）。
 - **FR-012**: `docs/specs/web-service-api.md` MUST 新增 §4.13.7 写明本接口的契约，含「调用方怎么认旧后端」一段
@@ -208,7 +212,8 @@
   7. 成功 → 列表；空列表 =「不在任何房间」。
 - **FR-104**: 「没有路由」MUST 按结构判（HTTP 状态 + 包体是否为错误包封），MUST NOT 用子串匹配，MUST NOT 把
   `code == "not_found"` 算作没有路由。同文件 `element_attributes` 的同类子串判法 MUST 一并改掉。
-- **FR-105**: 答复里解析不了的行 MUST 计数并显示在页签上，并写进浏览器端也看得到的日志通道（不得只用 `eprintln!`）。
+- **FR-105**: 答复里有解析不了的行时，整次答复 MUST 判为失败并点名那个值，MUST NOT 丢掉这一行照画其余（只可能是两边契约
+  对不上，应当响亮）；失败 MUST 写进浏览器端也看得到的日志通道，不得只用 `eprintln!`。
 - **FR-106**: 每次查询 MUST 带请求序号；答复 MUST 只在序号是该构件最新一次时采纳。
 - **FR-107**: 重问的触发点 MUST 是：主选中变化、取回工作完成、已选中时点「查看所属房间」、点「重试」。MUST NOT 新增定时轮询。
 - **FR-108**: 库供数下 MUST NOT 发出本接口的请求。
@@ -248,7 +253,20 @@
 
 ## Clarifications
 
-待定三项（定了以后写进这里，再进 plan）：
+### Session 2026-11-20
+
+用户：「按你推荐的方案做。没有明确推荐的，你结合当前情况选最合适的继续，并简要说明理由。」
+
+- Q1 → **A**：老服务端显示注释 +「重试」，提示升级或手动切库供数；数据线程不换面。写入 FR-103、US3。
+- Q2 → **A**：200 + `status` / `reason`，与 `/spatial/rooms` 同一份；本接口不再用 409。写入 FR-005。
+- Q3 → **A**：本期做 `settled`。写入 FR-006。
+- 未给推荐、由实现方定下的两处：
+  - 解析不了的行：服务端整次失败（FR-010），客户端整次判失败并点名（FR-105）。理由：ADR-102 已定「宁可整次不给也不少算」，
+    少一行就是少一间房，正是本 spec 要治的那类错；客户端解析失败只可能是契约对不上，应当响亮。
+  - 内存形态的两种「算不了」：房间模型正在按新数据更新 → `settled: false`；不在任何生成单元里 → `settled: null`（FR-006）。
+    理由：与 Q2 的「200 + 状态」是一套说法，客户端不再多分一类错误。
+
+### 当时的选项（留底）
 
 - **Q1 服务供数遇到老服务端怎么办**
   - **A（推荐）**：注释 +「重试」，用户可在设置里手动切到库供数。与读面纪律（不随错误换面）和 ADR-0033 一致，代码最少。
