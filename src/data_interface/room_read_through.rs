@@ -10,7 +10,7 @@ use aios_core::RefnoEnum;
 use anyhow::{Context, ensure};
 use e3d_io::refno::RefNo;
 use serde_json::{Value, json};
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Duration};
 
 #[derive(Debug)]
 pub(crate) struct RoomNotReady(pub &'static str);
@@ -28,6 +28,11 @@ fn require_stable(model: bool, source: bool, rooms: bool) -> anyhow::Result<()> 
     );
     Ok(())
 }
+
+/// 点查等空间串行锁的上限。到点答 [`RoomNotReady`]：`/element/rooms` 答成「还没算完」、界面给重试，
+/// `e3d.room.lookup` 答 `UPDATING`。要远小于客户端的等待（plant-ui 这一问 15 秒），否则长作业持锁时
+/// 界面只会停在「查询中」、最后变成「查询失败」。
+const LOOKUP_SERIAL_WAIT: Duration = Duration::from_secs(3);
 
 /// 回执里设计项 / 目录项的会话怎么对文件最新会话（ADR-089 D1 / D5）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,11 +238,13 @@ async fn lookup_scoped(
         );
         pinned.push((root, epoch, receipt, target));
     }
-    let _serial = crate::fast_model::spatial_state::lock_spatial_serial().await;
+    let serial = crate::fast_model::spatial_state::lock_spatial_serial_within(LOOKUP_SERIAL_WAIT)
+        .await
+        .ok_or(RoomNotReady("room jobs hold the spatial lock; retry"))?;
     let rooms = room_resident::current_for_calculation()
         .map_err(|_| RoomNotReady("room definitions are not ready"))?;
     let definition = rooms.input_version();
-    let mut edges = Vec::new();
+    let mut batches = Vec::with_capacity(pinned.len());
     for (root, _, receipt, _) in &pinned {
         let records = store
             .records_of_root(scope, *root)
@@ -251,20 +258,26 @@ async fn lookup_scoped(
                 )
             })
             .collect::<Vec<_>>();
-        let model = rooms.clone();
-        let mesh_dir = crate::options::meshes_dir();
-        let version = definition.clone();
-        let dbno = root.dbno();
         let session = i32::try_from(receipt.source_sesno).context("room session overflow")?;
-        edges.extend(
-            tokio::task::spawn_blocking(move || {
-                MemoryRoomCalculator::new(model, mesh_dir)?
-                    .calculate(dbno, session, &version, &records)
-            })
-            .await
-            .context("room calculation task failed")??,
-        );
+        batches.push((root.dbno(), session, records));
     }
+    let model = rooms.clone();
+    let mesh_dir = crate::options::meshes_dir();
+    let version = definition.clone();
+    // 一次点查只建一台计算器：建它要按常驻模型填整套面板索引，按根各建一台，持锁时间就随分支数涨。
+    let mut edges = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<_>> {
+        let calculator = MemoryRoomCalculator::new(model, mesh_dir)?;
+        let mut edges = Vec::new();
+        for (dbno, session, records) in &batches {
+            edges.extend(calculator.calculate(*dbno, *session, &version, records)?);
+        }
+        Ok(edges)
+    })
+    .await
+    .context("room calculation task failed")??;
+    // 下面的核对不必持锁：算的过程中输入变了就判重试；放锁之后才落下的改动，答的仍是改动前
+    // 那一版自洽的结果。
+    drop(serial);
     let after = room_resident::current_for_calculation()
         .map_err(|_| RoomNotReady("room definitions became unavailable"))?;
     let rooms_stable = after.input_version() == definition;
@@ -498,6 +511,29 @@ mod tests {
             "{body}"
         );
         assert!(body.contains("no_generation_root_reply(member)"), "{body}");
+    }
+
+    /// 点查不无限期排空间串行锁，也不按生成根各建一台计算器：锁只等 [`LOOKUP_SERIAL_WAIT`]，等不到答
+    /// `RoomNotReady`；面板索引一次点查只建一次。
+    #[test]
+    fn a_point_lookup_bounds_its_lock_wait_and_builds_one_calculator() {
+        let body = include_str!("room_read_through.rs")
+            .split_once("async fn lookup_scoped(")
+            .expect("lookup_scoped exists")
+            .1
+            .split_once("#[cfg(test)]")
+            .expect("lookup_scoped end")
+            .0;
+        assert!(
+            body.contains("lock_spatial_serial_within(LOOKUP_SERIAL_WAIT)"),
+            "{body}"
+        );
+        assert!(!body.contains("lock_spatial_serial()"), "{body}");
+        assert_eq!(
+            body.matches("MemoryRoomCalculator::new(").count(),
+            1,
+            "{body}"
+        );
     }
 
     #[test]
