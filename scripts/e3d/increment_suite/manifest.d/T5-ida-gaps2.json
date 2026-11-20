@@ -149,7 +149,7 @@
                       "layers":  {
                                      "tty":  "pass（8000: apply 1220→1222, restore 1223→1225）",
                                      "rvm_truth":  "pass（export 02/04/06：SBFI dAABB=(+285,-94,0)，restore 0.00 mm）",
-                                     "replay":  "已产本地 L2 骨架（基于 ams8000_0001.sesno1227）",
+                                     "replay":  "过（主线 96a8c4d57 实跑 t5-ida-gaps-p2-cmpf-xy 全 7 步 + 3 份 E3D RVM 表面对拍 + teardown 通过，11/11，349.1s）",
                                      "l3":  "过（0.1.46 隔离后端实时跟库 1184→1186：沿墙平移 CMPF，宿主 STRU/FRMW 走 regen，拒绝刚体 owner GWALL consumes its members）"
                                  }
                   },
@@ -286,7 +286,7 @@
                       "layers":  {
                                      "tty":  "pass（8000: apply 1210→1212, restore 1213→1215）",
                                      "rvm_truth":  "pass（export 02/04/06：全 12 成员 0 差异）",
-                                     "replay":  "已产本地 L2 完整断言用例（t5-ida-gaps-p2-sbfi-delp.json）",
+                                     "replay":  "过（主线 96a8c4d57 实跑 t5-ida-gaps-p2-sbfi-delp 全 7 步 + 3 份 E3D RVM 表面对拍 + teardown 通过，11/11，351.1s）",
                                      "l3":  "过（0.1.46 隔离后端实时跟库 1188→1190：保守走 STRU/FRMW regen 超集，拒绝刚体 AttributesModified DELP 变了）"
                                  }
                   }
