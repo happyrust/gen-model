@@ -2,12 +2,13 @@
 use super::direct_tree::DirectTreeService;
 use crate::fast_model::{
     e3d_model_service::{ModelFileTarget, ModelTarget, model_file_identity_digest},
-    model_memory_store::{ModelMemoryStore, ProjectionScope},
+    model_memory_store::{ModelMemoryStore, ProjectionScope, packed_refno},
     room_model::MemoryRoomCalculator,
     room_resident,
 };
 use aios_core::RefnoEnum;
 use anyhow::{Context, ensure};
+use e3d_io::refno::RefNo;
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc};
 
@@ -137,6 +138,36 @@ pub(crate) async fn lookup(
     member: RefnoEnum,
     tree: Arc<DirectTreeService>,
 ) -> anyhow::Result<Value> {
+    lookup_scoped(member, tree, false).await
+}
+
+/// 同 [`lookup`]，但口径是构件自身 ∪ 同一生成根里的直接子层，每条归属带 `holder`（边挂在谁身上）。
+///
+/// `GET /api/v1/element/rooms` 用它，与落盘形态的边查询（`inst_relate.anc[1]`）同一口径。只问自身时
+/// BRAN 只剩自己的直段：只挂一个阀门、一个管帽的短支管一间房也答不出来，而它的阀门明明在房间里。
+pub(crate) async fn lookup_with_members(
+    member: RefnoEnum,
+    tree: Arc<DirectTreeService>,
+) -> anyhow::Result<Value> {
+    lookup_scoped(member, tree, true).await
+}
+
+/// 一条投影记录算不算这个构件的：自身的记录算；`with_direct_members` 时直接子层的也算
+/// （`ancestors[0]` 是记录自己、`ancestors[1]` 是它的父）。
+fn record_in_scope(
+    source: RefNo,
+    ancestors: &[i64],
+    member: RefNo,
+    with_direct_members: bool,
+) -> bool {
+    source == member || (with_direct_members && ancestors.get(1) == Some(&packed_refno(member)))
+}
+
+async fn lookup_scoped(
+    member: RefnoEnum,
+    tree: Arc<DirectTreeService>,
+    with_direct_members: bool,
+) -> anyhow::Result<Value> {
     ensure!(
         crate::options::room_membership(),
         RoomNotReady("room calculation is disabled")
@@ -196,7 +227,14 @@ pub(crate) async fn lookup(
     let records = store
         .records_of_root(scope, root)
         .into_iter()
-        .filter(|record| record.source_refno == native_member)
+        .filter(|record| {
+            record_in_scope(
+                record.source_refno,
+                &record.ancestors,
+                native_member,
+                with_direct_members,
+            )
+        })
         .collect::<Vec<_>>();
     let model = rooms.clone();
     let mesh_dir = crate::options::meshes_dir();
@@ -235,6 +273,7 @@ pub(crate) async fn lookup(
         "room_refno": rooms.map.rooms.iter().find(|room| room.panels.contains(&edge.panel)).map(|room| room.room.to_string()),
         "panel_refno": edge.panel.to_string(), "room_num": edge.room_num,
         "inside_count": edge.member.inside_count, "center_dist": edge.member.center_dist,
+        "holder": edge.member.refno.to_string(),
     })).collect::<Vec<_>>();
     Ok(
         json!({"refno": member.to_string(), "memberships": memberships,
@@ -262,6 +301,40 @@ mod tests {
             .0;
         assert!(body.contains("template_dir_from_env()"), "{body}");
         assert!(!body.contains("open_from_env()"), "{body}");
+    }
+
+    /// `lookup_with_members` 的取件口径：BRAN 自己的直段（来源就是它）与它的直接子层
+    /// （`ancestors[1]` 是它）都算，孙层和别的分支不算；只问自身时还是只有直段。
+    #[test]
+    fn direct_members_join_only_when_asked() {
+        let bran = RefNo::new(24383, 70000);
+        let valve = RefNo::new(24383, 70001);
+        let valve_part = RefNo::new(24383, 70003);
+        let other = RefNo::new(24383, 70011);
+        let pipe = packed_refno(RefNo::new(24383, 69999));
+        let records: [(RefNo, Vec<i64>); 4] = [
+            (bran, vec![packed_refno(bran), pipe]),
+            (valve, vec![packed_refno(valve), packed_refno(bran), pipe]),
+            (
+                valve_part,
+                vec![packed_refno(valve_part), packed_refno(valve), packed_refno(bran)],
+            ),
+            (
+                other,
+                vec![packed_refno(other), packed_refno(RefNo::new(24383, 70010)), pipe],
+            ),
+        ];
+        let picked = |with_direct_members: bool| -> Vec<RefNo> {
+            records
+                .iter()
+                .filter(|(source, ancestors)| {
+                    record_in_scope(*source, ancestors, bran, with_direct_members)
+                })
+                .map(|(source, _)| *source)
+                .collect()
+        };
+        assert_eq!(picked(true), vec![bran, valve]);
+        assert_eq!(picked(false), vec![bran]);
     }
 
     /// 会话位 0 的项（字典库）只比身份；记了会话的项身份要对上、会话按规则对。AMS 的六本字典库文件最新
