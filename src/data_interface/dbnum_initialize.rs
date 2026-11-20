@@ -453,8 +453,14 @@ async fn wipe_and_bail<T>(
     anyhow::bail!("dbnum={dbnum} 初始化失败: {summary}")
 }
 
-/// 整库初始化的外壳（ADR-104 决定 3）：整段与库连接竞速，常驻探活判断开就丢下内层、直接失败，
-/// 不等哪一步挂到库回来。内层已起的写者自己会停；写入标记仍是 writing，库回来以后整库重来。
+/// 断开以后还等内层多久走到自己的出口。数据阶段断开时写入 lane 同一刻停下，内层随即走到不清库的出口，
+/// 带着 lane 的账回来（停在哪一笔、几笔排着没发）——这份账只有内层拿得到，外壳一断就丢下会把它丢掉。
+/// 到时没回来的（卡在不认库连接的一步，如模型生成）再丢下。
+const INNER_EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 整库初始化的外壳（ADR-104 决定 3）：整段与库连接竞速，常驻探活判断开后内层 [`INNER_EXIT_GRACE`] 内
+/// 没自己停下就丢下、直接失败，不等哪一步挂到库回来。内层已起的写者自己会停；写入标记仍是 writing，
+/// 库回来以后整库重来。
 ///
 /// 内层没走到不清库的出口（[`baseline_ingest::stop_without_wipe`]）就被截断时，这里补记一次断库停下，
 /// 批次收尾才认得、不去收标记；错误上补一句怎么解除，和那个出口同一个说法。内层自己从那个出口
@@ -466,7 +472,16 @@ pub(crate) async fn bounded_by_link<T>(
 ) -> anyhow::Result<T> {
     let stops_before = baseline_ingest::link_lost_stops(dbnum);
     let what = format!("dbnum={dbnum} 整库初始化");
-    match crate::sul_db_link::on_link(link, &what, inner).await {
+    let mut inner = std::pin::pin!(inner);
+    let outcome = tokio::select! {
+        biased;
+        outcome = &mut inner => outcome,
+        () = link.until_down() => match tokio::time::timeout(INNER_EXIT_GRACE, &mut inner).await {
+            Ok(outcome) => outcome,
+            Err(_) => crate::sul_db_link::on_link(link, &what, inner).await,
+        },
+    };
+    match outcome {
         Err(error)
             if crate::sul_db_link::is_link_lost(&error)
                 && baseline_ingest::link_lost_stops(dbnum) == stops_before =>
@@ -1253,13 +1268,15 @@ mod tests {
             });
     }
 
-    /// ADR-104 决定 3：整库初始化的外壳。断开先到就丢下内层、直接失败，补记一次断库停下（批次收尾靠它
-    /// 不去收标记）、错误上写明怎么解除；内层自己从不清库的出口停下的不重记、不改话；连着时原样返回。
-    #[tokio::test]
+    /// ADR-104 决定 3：整库初始化的外壳。断开后内层在宽限内自己从不清库的出口停下的，原样返回（带着
+    /// lane 的账）、不重记；宽限到了还没停下的丢下、直接失败，补记一次断库停下（批次收尾靠它不去收标记）、
+    /// 错误上写明怎么解除；连着时原样返回。
+    #[tokio::test(start_paused = true)]
     async fn the_initialization_shell_drops_the_inner_when_the_link_is_lost() {
-        use super::{LinkHandle, bounded_by_link};
+        use super::{INNER_EXIT_GRACE, LinkHandle, bounded_by_link};
         use crate::sul_db_link::{LinkLost, SETTLE, is_link_lost};
         use crate::versioned_db::baseline_ingest::{link_lost_stops, stop_without_wipe};
+        use std::time::Duration;
         const DBNUM: u32 = 7953;
         let (link, manual) = LinkHandle::manual(SETTLE);
         let before = link_lost_stops(DBNUM);
@@ -1275,27 +1292,40 @@ mod tests {
         assert!(!is_link_lost(&error), "{error:#}");
         assert_eq!(link_lost_stops(DBNUM), before, "连着时不记");
 
-        let error = bounded_by_link::<()>(&link, DBNUM, async {
+        // 断开后 1 秒内层自己走到出口，在宽限内：它的错误原样回来。
+        let inner = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
             let lost = LinkLost {
                 since: None,
                 misses: 3,
-                what: "失败出口".to_string(),
+                what: "element batch tx#56 没写完".to_string(),
             };
             Err(stop_without_wipe("初始化", "x", DBNUM, lost, "s"))
-        })
-        .await
-        .unwrap_err();
+        };
+        let flip = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            manual.down();
+        };
+        let (outcome, ()) = tokio::join!(bounded_by_link::<()>(&link, DBNUM, inner), flip);
+        let error = outcome.unwrap_err();
         assert!(is_link_lost(&error), "{error:#}");
         assert_eq!(link_lost_stops(DBNUM), before + 1, "内层出口记过的不重记");
+        let text = format!("{error:#}");
         assert!(
-            !format!("{error:#}").contains("整库初始化停下"),
-            "{error:#}"
+            text.contains("tx#56 没写完") && !text.contains("整库初始化停下"),
+            "{text}"
         );
 
-        manual.down();
+        // 断着、内层挂住：宽限到了才丢下。
+        let started = tokio::time::Instant::now();
         let error = bounded_by_link::<()>(&link, DBNUM, std::future::pending())
             .await
             .unwrap_err();
+        let waited = started.elapsed();
+        assert!(
+            waited >= INNER_EXIT_GRACE && waited < INNER_EXIT_GRACE + Duration::from_secs(1),
+            "{waited:?}"
+        );
         assert!(is_link_lost(&error), "{error:#}");
         assert_eq!(link_lost_stops(DBNUM), before + 2, "外壳截断的补记一次");
         let text = format!("{error:#}");
