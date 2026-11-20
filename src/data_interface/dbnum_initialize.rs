@@ -218,19 +218,22 @@ pub(crate) async fn initialize(
     // 写入标记 `writing{0, T}`（ADR-072 D1）：从这里起到收尾那一笔之间崩，下次启动整库重来。
     baseline_ingest::mark_initialization_writing_on(db, dbnum, frozen.target_sesno()).await?;
 
-    // 从这里起有写者在跑：之后的任何失败都要先排空、再清库。
+    // 从这里起有写者在跑：之后的任何失败都要先排空、再清库。库连接断了 lane 不排空、自己提前收工（ADR-104）。
     crate::data_interface::batch_worker::set_active_task_stage("ingest_and_generate");
+    let link = crate::sul_db_link::LinkHandle::process();
     let attributes = Lane::spawn_on(
         db.clone(),
         "element batch",
         QUEUE_CAPACITY,
         OnWriteError::Continue,
+        link.clone(),
     );
     let model_lane = Lane::spawn_on(
         db.clone(),
         "model slice",
         MODEL_LANE_DEPTH,
         OnWriteError::StopWriting,
+        link,
     );
 
     // 入库进度（spec 041）：两段的分子是两条 lane 各自写成的数，总数与失败由两半边记进同一份计数；

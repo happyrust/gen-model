@@ -1,6 +1,7 @@
 # 043 库连接断了、入库任务两分钟内失败：任务
 
-**Spec**: `spec.md`（Approved） · **Plan**: `plan.md`（Approved） · **Status**: P0 完成、G0 已定（2026-11-20；T004 与 A6 小实验留到 G1 之前），P1 进行中（T101、T102、T104 完成；T103、T105 等 `handlers.rs` 协调）  
+**Spec**: `spec.md`（Approved） · **Plan**: `plan.md`（Approved） · **Status**: P0 完成、G0 已定（2026-11-20；T004 与 A6 小实验留到 G1 之前），P1 已提交（f0116d08c；T103、T105、T106 等 `handlers.rs` 协调），P2 完成（T301、T306 随 P2 提前做了；
+落盘形态下探活从此真的会起来，发布前先做 T004）  
 `[P]` = 可与同阶段其它 `[P]` 并行。每个阶段的提交都先问用户。
 
 ## 实现时必须守住的现有约定（不改）
@@ -55,16 +56,27 @@
 
 ## P2：写入 lane 遇断开提前收尾（US1）
 
-- [ ] T201 `src/data_interface/persist_writer.rs`：「发一笔」可注入；`attempt_once` 与 `until_down` 竞速；`Attempt::LinkLost`；
+- [x] T201 `src/data_interface/persist_writer.rs`：「发一笔」可注入；`attempt_once` 与 `until_down` 竞速；`Attempt::LinkLost`；
       写者停收、计 `abandoned`、丢接收端；`WriterOutcome` 加 `link_lost`、`abandoned`，`summary` / `failure` 带上；模块注释改写。
-- [ ] T202 调用方传 `LinkHandle`：`src/data_interface/dbnum_initialize.rs`（两条 lane）、`src/versioned_db/baseline_ingest.rs`（`ingest_file`）。
-- [ ] T203 测试（`persist_writer.rs`，注入永不返回的发库）：断开信号一到，在飞那笔不等期限就失败；排着的计入 `abandoned`；
+      2026-11-20：已写。写者空等下一笔时也与 `until_down` 竞速（不等生产者再交）；「发一笔」是 `send_to`，测试经
+      `spawn_writer_with` 注入；`Lane::spawn_on` / `spawn_writer_on` 多一个 `LinkHandle` 参数。
+- [x] T202 调用方传 `LinkHandle`：`src/data_interface/dbnum_initialize.rs`（两条 lane）、`src/versioned_db/baseline_ingest.rs`（`ingest_file`）。
+      2026-11-20：两处都在起 lane 的地方取 `LinkHandle::process()`（生产写的都是 SUL_DB，正是探活看的那条连接）；
+      从 `manual_update.rs` 一路传下来等 P3 协调时再说。基线入库的失败汇总改用 `failure("baseline")`，文字不变，
+      库断时多「库连接已断，至少 N 笔排着没发」。
+- [x] T203 测试（`persist_writer.rs`，注入永不返回的发库）：断开信号一到，在飞那笔不等期限就失败；排着的计入 `abandoned`；
       之后 `send` 失败；`Continue` 与 `StopWriting` 两档一样；语句错误仍照原规矩（现有测试不改）。临时退回旧写法跑一次，确认会红。
-- [ ] T204 `cargo check`、测试；补丁 p2；问用户后提交。
+      2026-11-20：4 个（在飞那笔、已经断着、空等时断开、账面文字）；现有测试只多传 `LinkHandle::steady()`。
+      去掉两处竞速后三个行为测试都红（`.agent-tmp/spec043-p2/test-red.log`）；恢复后构建锁下
+      `cargo test --lib -- persist_writer sul_db_link dbnum_initialize baseline_ingest` 55 过（10:21，`test-green2.log`）。
+      用备份恢复文件会带回旧的修改时间，cargo 认为没变、照跑红版；恢复后要把时间改成现在。
+- [x] T204 `cargo check`、测试；补丁 p2；问用户后提交。
+      2026-11-20：`cargo check --lib`（非测试构建，探活起线程那段只在这里编）过；补丁 `output/spec043/patches/p2.patch`。
 
 ## P3：入库路径有界、失败出口（US1、US5）
 
-- [ ] T301 `src/sul_db_link.rs`：`LinkLost` 错误、`is_link_lost`、`on_link`。
+- [x] T301 `src/sul_db_link.rs`：`LinkLost` 错误、`is_link_lost`、`on_link`。
+      2026-11-20：随 P2 提前做了——lane 的账要用 `LinkLost`。
 - [ ] T302 整段包 `on_link`（G0 定，取代逐处包）：`src/data_interface/manual_update.rs` `initialize_dbnum_baseline_in` 改成外壳 + 内层，
       外壳只做 `on_link(link, "整库初始化", 内层(…))`。该文件有别人未提交的改动，动之前先协调。
 - [ ] T303 `src/data_interface/dbnum_initialize.rs`：裁决认 `LinkLost` → 不清库、error 日志、`bail!`（写明写入标记仍是 writing、停在哪一步）；
@@ -73,7 +85,8 @@
       批次失败后的收尾若读写库，一并包上。
 - [ ] T305 [P] 测试：失败出口在 `LinkLost` 时不调清库、直接 `Err`（`dbnum_initialize.rs`）；源码钉：`initialize_dbnum_baseline_in`
       外壳的函数体是 `on_link(`。
-- [ ] T306 [P] 测试（`src/sul_db_link.rs`）：`on_link` 在断开信号下立刻返回 `LinkLost`、连着时原样返回；`is_link_lost` 认得包了几层上下文的错误。
+- [x] T306 [P] 测试（`src/sul_db_link.rs`）：`on_link` 在断开信号下立刻返回 `LinkLost`、连着时原样返回；`is_link_lost` 认得包了几层上下文的错误。
+      2026-11-20：随 P2 做了，5 个；另钉住单测里进程那一份恒为连着、不起探活。
 - [ ] T307 `cargo check`、测试；隔离环境数据三成处停库一轮先看一眼；补丁 p3；问用户后提交。
 
 ## P4：派发门（US2）

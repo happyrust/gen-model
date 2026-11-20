@@ -168,12 +168,8 @@ pub(crate) fn failure_summary(
     if let Some(error) = dependency {
         parts.push(format!("CATA 依赖闭包失败: {error:#}"));
     }
-    if writer.errors > 0 {
-        parts.push(format!(
-            "baseline SurrealDB write failed {} time(s); samples: {}",
-            writer.errors,
-            writer.samples.join("; ")
-        ));
+    if let Some(failure) = writer.failure("baseline") {
+        parts.push(failure);
     }
     (!parts.is_empty()).then(|| parts.join("；"))
 }
@@ -217,12 +213,13 @@ pub async fn ingest_file(
     // 「S 版本」可退，崩在中途的回退就是整库 wipe 再重排（D2 第 1 条）。
     mark_initialization_writing_on(db, dbnum, frozen.target_sesno()).await?;
 
-    // 从这里起有写者在跑：之后的任何失败都要先排空、再清库。
+    // 从这里起有写者在跑：之后的任何失败都要先排空、再清库。库连接断了 lane 不排空、自己提前收工（ADR-104）。
     let lane = Lane::spawn_on(
         db.clone(),
         "element batch",
         QUEUE_CAPACITY,
         OnWriteError::Continue,
+        crate::sul_db_link::LinkHandle::process(),
     );
     let sender = lane.sender();
     let streamed = stream_frozen_into(db_option, project, &frozen, &sender).await;

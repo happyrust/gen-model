@@ -8,6 +8,8 @@
 //!
 //! 恢复之后要过 [`SETTLE`] 才算落定：断线期间排着的写入会在重连后执行，新任务得等它们落完。
 //! 落定只从「断开 → 恢复」算起，进程刚起第一次探到不用等。
+//!
+//! 判断开之后，有界包装 [`on_link`] 与写入 lane 都给出 [`LinkLost`]；认它只用 [`is_link_lost`]。
 
 use std::fmt;
 use std::sync::OnceLock;
@@ -139,6 +141,69 @@ impl fmt::Display for ProbeMiss {
     }
 }
 
+/// 库连接已断：断开信号比调用先到。调用方拿它判「不清库、直接失败」，文字进任务行与失败账。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkLost {
+    /// 判断开的那一串里第一次没回的时刻。
+    pub since: Option<DateTime<Local>>,
+    pub misses: u32,
+    /// 断在哪一步。
+    pub what: String,
+}
+
+impl LinkLost {
+    pub fn from_status(status: &LinkStatus, what: impl Into<String>) -> Self {
+        Self {
+            since: status.since.map(|at| at.wall),
+            misses: status.misses,
+            what: what.into(),
+        }
+    }
+}
+
+impl fmt::Display for LinkLost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.since {
+            Some(since) => write!(
+                f,
+                "库连接已断（自 {}，探活连续 {} 次没回）：{}",
+                since.format("%H:%M:%S"),
+                self.misses,
+                self.what
+            ),
+            None => write!(
+                f,
+                "库连接已断（探活连续 {} 次没回）：{}",
+                self.misses, self.what
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LinkLost {}
+
+/// 这条错误是不是「库连接已断」：顺着错误链找 [`LinkLost`]，包了几层上下文都认得。全仓只有这一处判别，
+/// 不要对错误文字做匹配。
+pub fn is_link_lost(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.downcast_ref::<LinkLost>().is_some())
+}
+
+/// 有界包装：调用与断开信号竞速，断开先到就返回 [`LinkLost`]，已经断着就不发起调用。
+/// 不加新的期限、不重试。
+pub async fn on_link<T>(
+    link: &LinkHandle,
+    what: &str,
+    call: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    tokio::select! {
+        biased;
+        () = link.until_down() => Err(anyhow::Error::new(LinkLost::from_status(&link.current(), what))),
+        result = call => result,
+    }
+}
+
 /// 探一次：`RETURN 1;`，以 [`PROBE_TIMEOUT`] 为限。库答了就算回来，语句结果不看。
 pub async fn probe_once(db: &Surreal<Any>) -> Result<Duration, ProbeMiss> {
     let started = Instant::now();
@@ -194,9 +259,10 @@ fn report_transition(prev: &LinkStatus, next: &LinkStatus, settle: Duration) {
     }
     match next.kind {
         LinkKind::Down => {
-            let since = next
-                .since
-                .map_or_else(|| "?".to_string(), |at| at.wall.format("%H:%M:%S").to_string());
+            let since = next.since.map_or_else(
+                || "?".to_string(),
+                |at| at.wall.format("%H:%M:%S").to_string(),
+            );
             let reason = next.last_miss.as_deref().unwrap_or("?");
             let message = format!(
                 "库连接已断：探活连续 {} 次没回（自 {since}），最近一次：{reason}",
@@ -252,20 +318,10 @@ pub struct LinkHandle {
 }
 
 impl LinkHandle {
-    /// 进程那一份。第一次调用时才起常驻探活，所以第一次必须在 tokio 运行时里调。
+    /// 进程那一份。第一次调用时才起常驻探活。
     pub fn process() -> Self {
         static PROCESS: OnceLock<LinkHandle> = OnceLock::new();
-        PROCESS
-            .get_or_init(|| {
-                if needs_probe(crate::options::store_mode()) {
-                    let (tx, rx) = watch::channel(LinkStatus::unknown());
-                    tokio::spawn(run_probe(tx));
-                    Self { rx, settle: SETTLE }
-                } else {
-                    Self::fixed(LinkStatus::always_up())
-                }
-            })
-            .clone()
+        PROCESS.get_or_init(start_process_link).clone()
     }
 
     /// 状态永远不变的句柄：发送端当场丢掉，读得到最后的值，等变化永远等不到。
@@ -334,11 +390,49 @@ impl LinkHandle {
         })
     }
 
+    /// 测试用：永远连着。
+    #[cfg(test)]
+    pub(crate) fn steady() -> Self {
+        Self::fixed(LinkStatus::always_up())
+    }
+
     /// 测试用：状态由返回的 [`ManualLink`] 手动翻。
     #[cfg(test)]
     pub(crate) fn manual(settle: Duration) -> (Self, ManualLink) {
         let (tx, rx) = watch::channel(LinkStatus::unknown());
         (Self { rx, settle }, ManualLink { tx })
+    }
+}
+
+/// 单测不碰进程那一份库：永远连着。
+#[cfg(test)]
+fn start_process_link() -> LinkHandle {
+    LinkHandle::steady()
+}
+
+/// 探活跑在自己的线程与运行时上：不跟第一个调用方的运行时同生死，也不挑调用方是不是异步上下文。
+#[cfg(not(test))]
+fn start_process_link() -> LinkHandle {
+    if !needs_probe(crate::options::store_mode()) {
+        return LinkHandle::fixed(LinkStatus::always_up());
+    }
+    let (tx, rx) = watch::channel(LinkStatus::unknown());
+    let started = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(anyhow::Error::from)
+        .and_then(|runtime| {
+            std::thread::Builder::new()
+                .name("sul-db-link".to_string())
+                .spawn(move || runtime.block_on(run_probe(tx)))
+                .map_err(anyhow::Error::from)
+        });
+    match started {
+        Ok(_) => LinkHandle { rx, settle: SETTLE },
+        Err(error) => {
+            log::error!("库连接探活起不来，按连着处理（断开时不会提前失败）：{error:#}");
+            LinkHandle::fixed(LinkStatus::always_up())
+        }
     }
 }
 
@@ -448,7 +542,11 @@ mod tests {
                 (25, ok()),
             ],
         );
-        assert_eq!(steps[4].since, Some(at(base, 5)), "断着时继续没回，断开时刻不往后挪");
+        assert_eq!(
+            steps[4].since,
+            Some(at(base, 5)),
+            "断着时继续没回，断开时刻不往后挪"
+        );
         let back = &steps[5];
         assert_eq!(back.kind, LinkKind::Up);
         assert_eq!(back.misses, 0);
@@ -487,7 +585,11 @@ mod tests {
             LinkStatus::unknown(),
             &[(0, miss()), (5, miss()), (10, miss())],
         );
-        assert_eq!(steps[2].kind, LinkKind::Down, "还没探到过，连续没回也照样判断开");
+        assert_eq!(
+            steps[2].kind,
+            LinkKind::Down,
+            "还没探到过，连续没回也照样判断开"
+        );
         assert_eq!(steps[2].since, Some(base));
     }
 
@@ -543,7 +645,10 @@ mod tests {
 
     #[test]
     fn miss_texts_match_the_health_probe_wording() {
-        assert_eq!(ProbeMiss::TimedOut(PROBE_TIMEOUT).to_string(), "超过 2 秒未响应");
+        assert_eq!(
+            ProbeMiss::TimedOut(PROBE_TIMEOUT).to_string(),
+            "超过 2 秒未响应"
+        );
         assert_eq!(
             ProbeMiss::Failed("connection reset".to_string()).to_string(),
             "connection reset"
@@ -623,7 +728,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn health_view_carries_the_link_fields() {
         let (link, manual) = LinkHandle::manual(SETTLE);
-        manual.set(judge(&LinkStatus::unknown(), &miss(), Stamp::now(), DOWN_AFTER));
+        manual.set(judge(
+            &LinkStatus::unknown(),
+            &miss(),
+            Stamp::now(),
+            DOWN_AFTER,
+        ));
         let view = link.health_view();
         assert_eq!(view["state"], "unknown");
         assert_eq!(view["misses"], 1);
@@ -640,5 +750,87 @@ mod tests {
 
         tokio::time::advance(SETTLE).await;
         assert_eq!(link.health_view()["settled"], true);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn on_link_gives_up_as_soon_as_the_link_drops() {
+        let (link, manual) = LinkHandle::manual(SETTLE);
+        manual.up();
+        let call = tokio::spawn({
+            let link = link.clone();
+            async move {
+                on_link(
+                    &link,
+                    "整库初始化",
+                    std::future::pending::<anyhow::Result<()>>(),
+                )
+                .await
+            }
+        });
+        let_tasks_run().await;
+        assert!(!call.is_finished(), "连着就一直等调用本身");
+
+        manual.down();
+        let error = call.await.unwrap().expect_err("断开就返回");
+        assert!(is_link_lost(&error));
+        let text = error.to_string();
+        assert!(text.starts_with("库连接已断（自 "), "{text}");
+        assert!(text.ends_with("探活连续 3 次没回）：整库初始化"), "{text}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn on_link_does_not_start_the_call_while_down() {
+        let (link, manual) = LinkHandle::manual(SETTLE);
+        manual.down();
+        let started = std::sync::atomic::AtomicBool::new(false);
+        let error = on_link(&link, "核对计数", async {
+            started.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+        .expect_err("已经断着");
+        assert!(is_link_lost(&error));
+        assert!(!started.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn on_link_passes_the_result_through_while_connected() {
+        let link = LinkHandle::steady();
+        assert_eq!(
+            on_link(&link, "x", async { Ok::<_, anyhow::Error>(7) })
+                .await
+                .unwrap(),
+            7
+        );
+        let error = on_link(&link, "x", async {
+            Err::<(), _>(anyhow::anyhow!("statement failed"))
+        })
+        .await
+        .unwrap_err();
+        assert!(!is_link_lost(&error));
+        assert_eq!(error.to_string(), "statement failed");
+    }
+
+    #[test]
+    fn is_link_lost_sees_through_context_and_ignores_look_alike_text() {
+        let lost = LinkLost {
+            since: None,
+            misses: 3,
+            what: "整库初始化".to_string(),
+        };
+        let wrapped = anyhow::Error::new(lost)
+            .context("dbnum=7")
+            .context("批次 12");
+        assert!(is_link_lost(&wrapped));
+        assert!(!is_link_lost(&anyhow::anyhow!(
+            "库连接已断（探活连续 3 次没回）：只是文字"
+        )));
+    }
+
+    #[test]
+    fn the_process_handle_in_unit_tests_never_probes() {
+        let link = LinkHandle::process();
+        assert_eq!(link.current().kind, LinkKind::Up);
+        assert!(link.is_settled());
     }
 }
