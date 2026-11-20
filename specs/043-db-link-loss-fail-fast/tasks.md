@@ -1,8 +1,8 @@
 # 043 库连接断了、入库任务两分钟内失败：任务
 
 **Spec**: `spec.md`（Approved） · **Plan**: `plan.md`（Approved） · **Status**: P0 完成、G0 已定（2026-11-20；T004 与 A6 小实验留到 G1 之前），P1 已提交（f0116d08c；T103、T105、T106 等 `handlers.rs` 协调），P2 已提交（5f5ab7b78；T301、T306 随 P2 提前做了；
-落盘形态下探活从此真的会起来，发布前先做 T004），P3 不用协调的 T303 已提交（9d9d91487；T302、T304 等协调），P4 做了不用协调的部分
-（补丁 p4；`manual_update.rs` 的回执那句与 `python/src/exec_api.rs` 的排空等协调）  
+落盘形态下探活从此真的会起来，发布前先做 T004），P3 不用协调的 T303 已提交（9d9d91487；T302、T304 等协调），P4 不用协调的部分已提交
+（1c1104619；`manual_update.rs` 的回执那句与 `python/src/exec_api.rs` 的排空等协调），P5 做完（补丁 p5）  
 `[P]` = 可与同阶段其它 `[P]` 并行。每个阶段的提交都先问用户。
 
 ## 实现时必须守住的现有约定（不改）
@@ -132,12 +132,28 @@
 
 ## P5：进度（US4）
 
-- [ ] T501 `src/data_interface/cata_closure.rs`：`dependency_index` 那一声提到读库之前。
-- [ ] T502 `src/data_interface/persist_writer.rs` 的 `WriteJob` 加段标记、lane 分段计写成笔数；`src/versioned_db/baseline_ingest.rs`
+- [x] T501 `src/data_interface/cata_closure.rs`：`dependency_index` 那一声提到读库之前。
+      2026-11-20：`build_for_project_on` 里清单快照与 `dependency_index` 那一声挪到 `load_dbnum_files_from_watermark_on` 之前。
+- [x] T502 `src/data_interface/persist_writer.rs` 的 `WriteJob` 加段标记、lane 分段计写成笔数；`src/versioned_db/baseline_ingest.rs`
       `persist_dependency_closure` 设总笔数；`src/data_interface/ingest_progress.rs` 加 `dependency_total` / `dependency_done` 并抄进任务行。
-- [ ] T503 面板显示「目录依赖 a / b 笔」（同 T403 的文件；待定事项 4 选 (a) 时）。
-- [ ] T504 [P] 测试：分段计数只算写成的（`persist_writer.rs`、`ingest_progress.rs`）；步骤名先于读库（源码顺序钉）。
-- [ ] T505 `cargo check`、测试；补丁 p5；问用户后提交。
+      2026-11-20：`WriteJob.segment`（`WriteSegment`，默认元素段），写成一笔目录依赖另记 `Lane::written_dependency`，`units` 那个数不动；
+      总笔数 = 各目录库的依赖事务 + 它那一行状态，只有认领到数据段的那条流标段、定总数（父层补缺那条不计，一笔都不用写时不定）；
+      任务行新格 `dependency_write_progress`（`{ done, total, unit: "transactions" }`，总数定下前不写、只增不减、封顶在总数），
+      队列快照在跑的行带上这一格。名字避开了已有的 `set_dependency_progress`（闭包解析那组 `dependency_refnos_*` 格子）。
+- [x] T503 面板显示「目录依赖 a / b 笔」（同 T403 的文件；待定事项 4 选 (a) 时）。
+      2026-11-20：协议 `RowProgress.dependency_done` / `dependency_total`（可缺省）；桌面版解析、代理与远程两处映射，任务行写
+      「解析保存 100% · 目录依赖 3 / 1,068 笔 · 模型 44%」；网页「正在跑」卡片在解析保存与生成模型之间多一条，有总数才画，
+      概览卡片两根小条不变；两份模拟数据加一段目录依赖；`PROTOCOL.md`、`DASHBOARD-DESIGN.md` 各补一句。
+- [x] T504 [P] 测试：分段计数只算写成的（`persist_writer.rs`、`ingest_progress.rs`）；步骤名先于读库（源码顺序钉）。
+      2026-11-20：后端新加 5 个、改 1 个——源码顺序钉（`cata_closure`）、lane 只计写成的依赖笔数（`persist_writer`）、抄进任务行
+      （总数前不写、不倒退、封顶、数据格不动；`ingest_progress`）、只有认领到的流标段与总数口径（`baseline_ingest`）、任务行这一格的 JSON
+      （`task_registry`）、队列快照的格子（`batch_scheduler` 原有测试加一格）。相关七个模块 146 个过（`.agent-tmp/spec043-p5/test-green-2.log`）；
+      五处退回旧写法跑一次，正好这 5 个红（`test-red.log`，141 过 / 5 红），改回后文件与绿的那次逐字节相同。
+- [x] T505 `cargo check`、测试；补丁 p5；问用户后提交。
+      2026-11-20：网页单测 946 条全过（新加 7 条，`.agent-tmp/spec043-p5/web-unit.log`），`build.js --check` 一致；
+      面板三个包 `test` 719 过 / 0 败 / 3 忽略（`dash-test.log`）；`check -p deploy-dash --features gui` 过，只有原有的
+      `LOCAL_EXCLUDED` 未使用告警（`gui-check.log`）；后端 `cargo check --lib` 过、没有新告警（`check.log`）；
+      补丁 `output/spec043/patches/p5.patch`，用户同意后提交。
 
 ## P6：端到端、文档、提交
 

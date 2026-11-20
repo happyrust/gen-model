@@ -3593,6 +3593,16 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   eq('增量任务 一个没完成：0%', qx.qPct(0, 6772), 0);
   eq('增量任务 概览卡片的两根小条', /解析.*width:74%.*<b>74%<\/b>.*模型.*width:61%.*<b>61%<\/b>/.test(qx.qMiniBars(run.progress)), true);
   eq('增量任务 概览卡片 超过总数也不超过 100%', /width:100%.*<b>100%<\/b>/.test(qx.qMiniBars({ units_done: 9, units_total: 8 })), true);
+  b = qx.qBars({ stage: 'dependency_write', data_done: 42252, data_total: 42252, dependency_done: 3, dependency_total: 1068, units_done: 2784, units_total: 6217 });
+  eq('增量任务 目录依赖：有总数画一条，按笔数', [b.dep.text, b.dep.pct, b.dep.fill, b.dep.vague].join('|'), '3 / 1,068 笔|0|0|false');
+  eq('增量任务 目录依赖：解析保存那条照旧', [b.data.text, b.data.pct].join('|'), '42,252 / 42,252 元素|100');
+  eq('增量任务 目录依赖：分子超过分母也封顶', qx.qBars({ dependency_done: 70, dependency_total: 68 }).dep.text, '68 / 68 笔');
+  eq('增量任务 目录依赖：没有总数、总数是 0、老后端，都不画',
+    [qx.qBars({ stage: 'dependency_write', dependency_done: 3 }).dep, qx.qBars({ dependency_done: 0, dependency_total: 0 }).dep, qx.qBars(run.progress).dep].join('|'), '||');
+  const depCard = qx.qRunHtml(Object.assign({}, run, { progress: { stage: 'dependency_write', data_done: 42252, data_total: 42252, dependency_done: 534, dependency_total: 1068, units_done: 2784, units_total: 6217 } }), false, now);
+  eq('增量任务 目录依赖：在跑卡片三条，解析保存、目录依赖、生成模型依次排', /q-bar-label">解析保存<[\s\S]*q-bar-label">目录依赖<[\s\S]*q-bar-label">生成模型</.test(depCard), true);
+  eq('增量任务 目录依赖：条上写笔数与百分比', /534 \/ 1,068 笔<\/span><span class="q-bar-pct">50%/.test(depCard), true);
+  eq('增量任务 目录依赖：概览卡片还是两根小条', /依赖/.test(qx.qMiniBars({ data_done: 1, data_total: 2, dependency_done: 1, dependency_total: 2 })), false);
 
   const card = qx.qRunHtml(run, true, now);
   eq('增量任务 节点带出：写节点号', card.includes('节点 24381/535 带出'), true);

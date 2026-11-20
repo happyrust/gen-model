@@ -1704,6 +1704,8 @@ fn row_extra_of(task_id: &str, x: &proto::QueueRowExtra) -> crate::model::QueueR
             started_at: p.started_at.clone(),
             data_done: p.data_done,
             data_total: p.data_total,
+            dependency_done: p.dependency_done,
+            dependency_total: p.dependency_total,
             units_done: p.units_done,
             units_total: p.units_total,
             units_failed: p.units_failed,

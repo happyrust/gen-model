@@ -473,11 +473,14 @@ pub fn queue_row_extra(r: &Json, active: &[Json]) -> crate::model::QueueRowExtra
             running_dbnum: opt_u64(p.get("running_dbnum")).map(|v| v as u32),
         });
     let data = r.get("data_progress");
+    let dependency = r.get("dependency_write_progress");
     let progress = RowProgress {
         stage: r.get("stage").text(),
         started_at: r.get("started_at").str().map(str::to_owned),
         data_done: opt_u64(data.get("done")),
         data_total: opt_u64(data.get("total")),
+        dependency_done: opt_u64(dependency.get("done")),
+        dependency_total: opt_u64(dependency.get("total")),
         units_done: opt_u64(r.get("units_done")),
         units_total: opt_u64(r.get("total_units")),
         units_failed: opt_u64(r.get("units_failed")),
@@ -1051,6 +1054,26 @@ mod tests {
         assert_eq!(wait(1), row("settling", Some("2026-11-20T10:02:13+08:00"), Some("2026-11-20T10:05:13+08:00")));
         assert_eq!(wait(2), row("unknown", None, None));
         assert_eq!(wait(3), None, "门开着或老后端：没有这格");
+    }
+
+    /// Spec 043 的目录依赖一格：在跑的行带 `dependency_write_progress` 时读进两个数，数据那一格不受影响；没有这格是空。
+    #[test]
+    fn queue_rows_read_the_spec_043_dependency_cell() {
+        let q = Json::parse(
+            r#"{"rows": [
+                {"task_id":"db-7","dbnum":7997,"state":"running","stage":"dependency_write",
+                 "data_progress":{"done":42252,"total":42252,"unit":"elements"},
+                 "dependency_write_progress":{"done":3,"total":1068,"unit":"transactions"}},
+                {"task_id":"db-8","dbnum":7998,"state":"running","stage":"ingest_and_generate",
+                 "data_progress":{"done":12,"total":null,"unit":"elements"}}
+            ]}"#,
+        )
+        .unwrap();
+        let rows = q.get("rows").arr();
+        let p = queue_row_extra(&rows[0], &[]).progress.unwrap();
+        assert_eq!((p.data_done, p.data_total, p.dependency_done, p.dependency_total), (Some(42_252), Some(42_252), Some(3), Some(1_068)));
+        let p = queue_row_extra(&rows[1], &[]).progress.unwrap();
+        assert_eq!((p.dependency_done, p.dependency_total), (None, None));
     }
 
     /// 任务列表 → 最近完成：只算 24 小时内做完的，失败的写原因，`yielded` 与还在跑的不算，新的在前。

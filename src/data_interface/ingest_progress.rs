@@ -9,6 +9,9 @@
 //! 两段的分子都是写者数的（[`crate::data_interface::persist_writer::Lane::written_units`]）：数据段是属性 lane
 //! **写成**的条数，不是解析出来、还在队里等的；模型段的「成」是模型 lane 写成的那些笔的根数，「完成」是成 + 败，
 //! 失败另报一个数。交出去还没写的、库断了写不进去的都不算——失败时进度停在那一刻（FR-062）。
+//!
+//! 目录依赖那一段单列（spec 043 FR-041）：总笔数在依赖事务渲完、交给写者之前定，分子是属性 lane
+//! 写成的目录依赖笔数（[`crate::data_interface::persist_writer::Lane::written_dependency`]）。数据段的口径不变。
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -30,9 +33,11 @@ pub(crate) struct IngestProgress {
     model_total: OnceLock<u64>,
     model_lane: OnceLock<Arc<AtomicU64>>,
     model_failed: AtomicU64,
+    dependency_total: OnceLock<u64>,
+    dependency_lane: OnceLock<Arc<AtomicU64>>,
 }
 
-/// 一次采样看到的数。`None` = 那个总数还没有（索引没读完 / 模型段没开工）。
+/// 一次采样看到的数。`None` = 那个总数还没有（索引没读完 / 模型段没开工 / 依赖事务没渲完）。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ProgressSnapshot {
     pub data_done: u64,
@@ -40,6 +45,8 @@ pub(crate) struct ProgressSnapshot {
     pub model_total: Option<u64>,
     pub model_done: u64,
     pub model_failed: u64,
+    pub dependency_done: u64,
+    pub dependency_total: Option<u64>,
 }
 
 impl IngestProgress {
@@ -75,6 +82,15 @@ impl IngestProgress {
         self.model_failed.fetch_add(roots, Ordering::Relaxed);
     }
 
+    /// 目录依赖的总笔数：依赖事务渲完、交给写者之前定。
+    pub(crate) fn set_dependency_total(&self, transactions: u64) {
+        let _ = self.dependency_total.set(transactions);
+    }
+
+    pub(crate) fn track_dependency_lane(&self, written: Arc<AtomicU64>) {
+        let _ = self.dependency_lane.set(written);
+    }
+
     /// 这一刻的数。分子封顶在分母：一个根大到拆成几笔事务时会被数不止一次，进度不许因此过 100%。
     pub(crate) fn snapshot(&self) -> ProgressSnapshot {
         let data_total = self.data_total.get().copied();
@@ -88,6 +104,11 @@ impl IngestProgress {
             .get()
             .map_or(0, |lane| lane.load(Ordering::Relaxed));
         let model_failed = self.model_failed.load(Ordering::Relaxed);
+        let dependency_total = self.dependency_total.get().copied();
+        let dependency_written = self
+            .dependency_lane
+            .get()
+            .map_or(0, |lane| lane.load(Ordering::Relaxed));
         ProgressSnapshot {
             data_done: capped(
                 written + self.data_direct.load(Ordering::Relaxed),
@@ -97,6 +118,8 @@ impl IngestProgress {
             model_total,
             model_done: capped(model_written + model_failed, model_total),
             model_failed: capped(model_failed, model_total),
+            dependency_done: capped(dependency_written, dependency_total),
+            dependency_total,
         }
     }
 }
@@ -127,12 +150,18 @@ pub(crate) struct Run {
 }
 
 impl Run {
-    /// `data_lane` / `model_lane`：属性 lane 写成的条数、模型 lane 写成的根数，两段的分子。
-    pub(crate) fn start(data_lane: Arc<AtomicU64>, model_lane: Arc<AtomicU64>) -> Self {
+    /// `data_lane` / `dependency_lane` / `model_lane`：属性 lane 写成的条数与目录依赖笔数、模型 lane
+    /// 写成的根数，各段的分子。
+    pub(crate) fn start(
+        data_lane: Arc<AtomicU64>,
+        dependency_lane: Arc<AtomicU64>,
+        model_lane: Arc<AtomicU64>,
+    ) -> Self {
         Self::start_on(
             TaskRegistry::global(),
             crate::data_interface::batch_worker::active_task_id(),
             data_lane,
+            dependency_lane,
             model_lane,
         )
     }
@@ -141,10 +170,12 @@ impl Run {
         registry: &'static TaskRegistry,
         task_id: Option<String>,
         data_lane: Arc<AtomicU64>,
+        dependency_lane: Arc<AtomicU64>,
         model_lane: Arc<AtomicU64>,
     ) -> Self {
         let progress = Arc::new(IngestProgress::default());
         progress.track_data_lane(data_lane);
+        progress.track_dependency_lane(dependency_lane);
         progress.track_model_lane(model_lane);
         let sampler = task_id.map(|task_id| {
             let sampler = Arc::new(Sampler {
@@ -200,6 +231,7 @@ impl Sampler {
 }
 
 /// 把一次采样抄进任务行：只在变大时写，总数只在头一次出现时写（FR-062）。行已经不在（被挤掉）就什么都不做。
+/// 目录依赖一段同一规矩，只是总数定下之前整格不写（spec 043 FR-041）。
 fn copy(registry: &TaskRegistry, task_id: &str, now: ProgressSnapshot) {
     let Some(entry) = registry.get(task_id) else {
         return;
@@ -213,6 +245,18 @@ fn copy(registry: &TaskRegistry, task_id: &str, now: ProgressSnapshot) {
     };
     if data_grew {
         registry.set_data_progress(task_id, data_done, data_total);
+    }
+    if let Some(dependency_total) = now.dependency_total {
+        let kept = entry.dependency_write_progress;
+        let done = kept.map_or(now.dependency_done, |kept| {
+            kept.done.max(now.dependency_done)
+        });
+        if kept.is_none_or(|kept| done > kept.done) {
+            let total = kept
+                .and_then(|kept| kept.total)
+                .unwrap_or(dependency_total);
+            registry.set_dependency_write_progress(task_id, done, total);
+        }
     }
     let Some(model_total) = now.model_total else {
         return;
@@ -270,6 +314,7 @@ mod tests {
                 model_total: Some(12),
                 model_done: 5,
                 model_failed: 1,
+                ..ProgressSnapshot::default()
             },
         );
         let row = registry.get("db-1").unwrap();
@@ -293,6 +338,7 @@ mod tests {
                 model_total: Some(12),
                 model_done: 3,
                 model_failed: 0,
+                ..ProgressSnapshot::default()
             },
         );
         let row = registry.get("db-1").unwrap();
@@ -300,6 +346,52 @@ mod tests {
         assert_eq!((row.units_done, row.units_failed), (Some(5), Some(1)));
 
         copy(registry, "gone", ProgressSnapshot::default());
+    }
+
+    /// 目录依赖一段（spec 043 FR-041）：总数定下之前整格不写；之后只增不减、封顶在总数、总数只认头一次，
+    /// 数据那一格不跟着动。
+    #[test]
+    fn the_dependency_segment_is_copied_on_its_own() {
+        let registry = registry_with_row("db-1");
+        let lane = Arc::new(AtomicU64::new(3));
+        let progress = IngestProgress::default();
+        progress.track_dependency_lane(lane.clone());
+        copy(registry, "db-1", progress.snapshot());
+        assert_eq!(
+            registry.get("db-1").unwrap().dependency_write_progress,
+            None,
+            "总数还没定时不写"
+        );
+
+        progress.set_dependency_total(68);
+        progress.set_dependency_total(5);
+        copy(registry, "db-1", progress.snapshot());
+        let dependency = registry.get("db-1").unwrap().dependency_write_progress.unwrap();
+        assert_eq!(
+            (dependency.done, dependency.total, dependency.unit),
+            (3, Some(68), "transactions")
+        );
+
+        copy(
+            registry,
+            "db-1",
+            ProgressSnapshot {
+                dependency_done: 1,
+                dependency_total: Some(68),
+                ..ProgressSnapshot::default()
+            },
+        );
+        assert_eq!(
+            registry.get("db-1").unwrap().dependency_write_progress.unwrap().done,
+            3,
+            "分子不许倒退"
+        );
+
+        lane.store(70, Ordering::Relaxed);
+        copy(registry, "db-1", progress.snapshot());
+        let row = registry.get("db-1").unwrap();
+        assert_eq!(row.dependency_write_progress.unwrap().done, 68, "封顶在总数");
+        assert_eq!(row.data_progress, None, "数据那一格不跟着动");
     }
 
     /// 一根被数两次、写者多报几条：分子都封顶在分母，面板上不会出现超过 100% 的条。
@@ -352,6 +444,7 @@ mod tests {
             registry,
             None,
             Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU64::new(2)),
         );
         run.progress().set_model_total(4);
@@ -370,6 +463,7 @@ mod tests {
             registry,
             Some("db-3".to_owned()),
             lane.clone(),
+            Arc::new(AtomicU64::new(0)),
             model_lane.clone(),
         );
         let progress = run.progress();
