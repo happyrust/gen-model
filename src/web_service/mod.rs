@@ -27,6 +27,9 @@ pub mod ptset;
 /// 三维校审域（`/api/review/*`、`/api/users/*`、`/api/auth/*`），自 plant-model-gen 移植；
 /// 契约路径由 plant3d-web 写死，不在 `/api/v1` 下（`docs/plans/2026-09-12-review-backend-port-plan.md`）。
 pub mod review;
+/// 构件 → 房间归属（`GET /api/v1/element/rooms`）：把归属口径收到服务端一处，
+/// 客户端不再自己拼 `room_relate` 图查询。
+pub(crate) mod room_membership_api;
 /// 配置向导接口（`/api/v1/setup/*`）与「设置模式」最小启动臂。
 pub mod setup;
 mod ws;
@@ -700,6 +703,10 @@ async fn serve_with_ready(
             get(handlers::dbnum_model_roots),
         )
         .route("/api/v1/query", post(handlers::query))
+        // 构件 → 房间归属（spec §4.13.8）。归属口径（强度排序、子层聚合、面板在册与否）收到服务端一处：
+        // 客户端自己拼 `room_relate` 图查询会在当前 SurrealDB fork 上恒得空（`SELECT VALUE <-room_relate`
+        // 拿不到行），同一个构件后端答得出、界面显示「无房间归属」。
+        .route("/api/v1/element/rooms", get(handlers::element_rooms))
         .route("/api/v1/search", get(handlers::search))
         .route("/api/v1/tree/roots", get(handlers::tree_roots))
         .route("/api/v1/tree/children", get(handlers::tree_children))
