@@ -142,6 +142,20 @@
   `changelog.md`；plant-ui ADR-0035（D2、D3、新 D6）、`CHANGELOG.md`。
 - [ ] T052 门禁：gen-model 只改文档，只跑 plant-ui 三步（`ui-test`、`ui-check-wasm`、`ui-check`）。
 
+## Phase 2e：重试只重问归属（复审第 6 条，2026-11-20）
+
+### 回归（先红）
+
+- [ ] T053 [US2] plant-ui `crates/plant-ui-app/src/main.rs`：`retrying_rooms_only_reasks_membership`——`Cmd::RetryRooms` 与
+  `Cmd::ShowRooms` 的处置分支（去掉注释行）只调 `ask_rooms`，不出现 `refetch_rooms`、`ask_panel_room`、`panel_room_asked`
+  （现代码的 `RetryRooms` 走 `refetch_rooms`，会红，FR-111）。
+
+### 实现
+
+- [ ] T054 [US2] plant-ui：`Cmd::RetryRooms` 改调 `ask_rooms`（T053 转绿）；`refetch_rooms` 只留给主选中变化与取回工作完成。
+- [ ] T055 [P] 文档：plant-ui ADR-0035（D3、后果、实施约束）、`CHANGELOG.md`。
+- [ ] T056 门禁：同 T052。
+
 ## Phase 3：真机（AMS rocksdb 站点，编译前先问）
 
 - [ ] T027 [US3] 编网页包（`build-plant-ui-wasm.ps1`）→ `deploy-ui-pkg.ps1`；后端仍是 0.1.48 时跑界面测：页签只出注释、不少画（SC-004）。
@@ -164,7 +178,8 @@
 - T038 ← T034/T035，T039 ← T036/T037；Phase 2b 在 Phase 1–2 之后。
 - T044 ← T042，T045 ← T043；Phase 2c 在 Phase 2b 之后。
 - T050 ← T048/T049；Phase 2d 在 Phase 2c 之后。
-- T027 ← T052；T028 ← T047；T029–T033 ← T028。
+- T054 ← T053；Phase 2e 在 Phase 2d 之后。
+- T027 ← T056；T028 ← T047；T029–T033 ← T028。
 
 ## Notes
 
