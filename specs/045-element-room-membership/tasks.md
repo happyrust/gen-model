@@ -123,6 +123,25 @@
   `changelog.md`；plant-ui ADR-0035 D4（去掉「库供数照旧总有值」）、`CHANGELOG.md`。
 - [ ] T047 门禁：同 T041。
 
+## Phase 2d：还没算完时先画已有的行（复审第 3 条，2026-11-20）
+
+### 回归（先红）
+
+- [ ] T048 [P] [US2] plant-ui `crates/plant-ui-app/src/data.rs`：`element_room_replies_are_classified_by_structure` 加两例——
+  `settled` 非 `true` 而带行时 `Pending` 里带出这些行（现代码只回原因，编不过），带坏行时整次失败（FR-110 / FR-105）。
+- [ ] T049 [P] [US2] plant-ui `crates/plant-ui/src/workbench/room.rs`、`tree.rs`：无头渲染——页签与右键子菜单对带行的
+  「还没有结论」画出房号与「可能不全或已过时」、不出「主归属」；有结论时首行照标「主归属」（FR-110）。
+
+### 实现
+
+- [ ] T050 [US2] plant-ui：`RoomsOutcome::Pending { reason, partial }`、`RoomVm::Pending { refno, reason, partial }`；分型在
+  `settled` 非 `true` 时也解 `memberships`；页签与右键子菜单照画并标明、不标主归属、子菜单不给「显示房间模型」；
+  属性面板芯片与对拍的判法不变，对拍「没给出结论」的说明里带上已有行数；`begin_query` 不拿这份列表当占位
+  （T048、T049 转绿）。
+- [ ] T051 [P] 文档：gen-model `docs/specs/web-service-api.md` §4.13.8（`settled` 非 `true` 时 `memberships` 照样是读到的边）、
+  `changelog.md`；plant-ui ADR-0035（D2、D3、新 D6）、`CHANGELOG.md`。
+- [ ] T052 门禁：gen-model 只改文档，只跑 plant-ui 三步（`ui-test`、`ui-check-wasm`、`ui-check`）。
+
 ## Phase 3：真机（AMS rocksdb 站点，编译前先问）
 
 - [ ] T027 [US3] 编网页包（`build-plant-ui-wasm.ps1`）→ `deploy-ui-pkg.ps1`；后端仍是 0.1.48 时跑界面测：页签只出注释、不少画（SC-004）。
@@ -131,7 +150,7 @@
 - [ ] T029 [US1] `compare-rooms.ps1 -Label fix`：期望值按「自身 + 全部后代」重算并补 PIPE 样本，全部 MATCH、p95 ≤ 50 ms（SC-001）。同时记下每个样本的 `settled` /
   `settled_reason`、`owed_dbnums` 与分项耗时；房间齐了却报 `false` 就停下回 spec（plan「风险与对策」第 1 条）。
 - [ ] T030 [US1] 界面测（`ui-step.mjs`）：24384/23934 → R321 + R211，一次请求、无库连接（SC-003）。
-- [ ] T031 [US2] 让一个生成根暂时「未安定」→ 查（`settled: false`）→ ensure → 再查（`true`），界面跟着变（SC-006）。
+- [ ] T031 [US2] 让一个生成根暂时「未安定」→ 查（`settled: false`）→ ensure → 再查（`true`），界面跟着变（SC-006；未安定时已有的行照画并标明，FR-110）。
   做法先核实「子树删除会让账本挂起」，不成立就换办法，写进证据。
 - [ ] T032 [US4] `plant-ui-app --read-face-parity`：房间归属两面一致。
 - [ ] T033 证据落 `docs/evidence/2026-11-XX-element-room-membership/`；补齐 `output/ams-rooms-e2e-20261120/report.md` 第 3、4 节。
@@ -144,7 +163,8 @@
 - 客户端只依赖 plan 的「契约」节，Phase 2 可与 Phase 1 并行；T020 在 T019 之后，T021 在 T020 之后，T023 在 T021、T022 之后。
 - T038 ← T034/T035，T039 ← T036/T037；Phase 2b 在 Phase 1–2 之后。
 - T044 ← T042，T045 ← T043；Phase 2c 在 Phase 2b 之后。
-- T027 ← T047；T028 ← T047；T029–T033 ← T028。
+- T050 ← T048/T049；Phase 2d 在 Phase 2c 之后。
+- T027 ← T052；T028 ← T047；T029–T033 ← T028。
 
 ## Notes
 
@@ -153,7 +173,7 @@
     ④ T005–T006 + T012（处理器）；⑤ T013（文档）。
   - plant-ui：① T015 + T019（没有路由的判法）；② T016–T017 + T020–T021（读面与分型）；③ T018 + T022–T023（视图与序号）；
     ④ T024（对拍）；⑤ T025（ADR 与变更记录）。
-- Phase 2c 的回归与修复同各自仓的代码一起提交。
+- Phase 2c、2d 的回归与修复同各自仓的代码一起提交。
 - plant-ui 只提交自己的改动与 `web/public/pkg`，不提交镜像来的 `vendor/registry`。
 - 不推送。plant-ui 并入 master、删工作树在验收后由用户点头再做。
 - 真机 mem 站点不在默认清单里（端到端用落盘 rocksdb）；mem 形态由 T004、T011 等进程内测试看住，要开时单独问。
