@@ -6840,11 +6840,16 @@ function qSteps(intent, stage, p) {
   });
   return out;
 }
-// 在跑那一行的两条进度：解析保存（元素）与生成模型（根）。没有的那条给 null；有已完成没有总数时 pct 为 null。
+// 在跑那一行的进度条：解析保存（元素）、目录依赖（事务笔数，Spec 043，后端只在总数定下后报）与生成模型（根）。
+// 没有的那条给 null；有已完成没有总数时 pct 为 null。
 function qBars(p) {
-  if (!p) return { data: null, units: null };
+  if (!p) return { data: null, dep: null, units: null };
   const n = v => typeof v === 'number';
-  let data = null, units = null;
+  let data = null, dep = null, units = null;
+  if (n(p.dependency_total) && p.dependency_total > 0) {
+    const total = p.dependency_total, done = Math.min(n(p.dependency_done) ? p.dependency_done : 0, total), pct = qPct(done, total);
+    dep = { text: `${qNum(done)} / ${qNum(total)} 笔`, pct, fill: pct, vague: false, failed: 0, note: '' };
+  }
   if (n(p.data_done) || n(p.data_total) || p.stage === 'ingest_and_generate') {
     const done = n(p.data_done) ? p.data_done : 0, pct = qPct(done, p.data_total);
     data = {
@@ -6861,7 +6866,7 @@ function qBars(p) {
       failed: n(p.units_failed) && p.units_failed > 0 ? p.units_failed : 0, note: ''
     };
   }
-  return { data, units };
+  return { data, dep, units };
 }
 // 排着的行在等库连接（Spec 043）：断着写从几点断的，刚恢复写几点落定；时刻读不出来就不写时刻。
 function qLinkWait(w) {
@@ -6925,7 +6930,7 @@ function qBarHtml(label, x, cls) {
     + `<span class="q-bar-pct">${x.pct === null ? '—' : x.pct + '%'}</span>`
     + (x.note ? `<span class="q-bar-note">${esc(x.note)}</span>` : '') + '</div>';
 }
-// 「正在跑」卡片：库号与标签、两条进度、步骤条、开始与已用时间、节点带出的系统库进度。
+// 「正在跑」卡片：库号与标签、进度条（目录依赖那条有总数才有）、步骤条、开始与已用时间、节点带出的系统库进度。
 function qRunHtml(r, paused, now) {
   if (!r) return '<div class="q-run-head"><span class="q-dot"></span><span class="q-run-title">现在没有在跑的库</span></div><div class="q-note">排到的库会出现在这里</div>';
   const p = r.progress || null, range = qRange(r);
@@ -6937,7 +6942,7 @@ function qRunHtml(r, paused, now) {
   let html = `<div class="q-run-head"><span class="q-dot accent"></span><span class="q-run-title">正在跑　库 ${esc(r.dbnum)}</span>${chips.join('')}`
     + (r.task_id ? `<span class="q-run-id">${esc(r.task_id)}</span>` : '') + '</div>';
   const b = qBars(p);
-  html += qBarHtml('解析保存', b.data, '') + qBarHtml('生成模型', b.units, ' ok');
+  html += qBarHtml('解析保存', b.data, '') + qBarHtml('目录依赖', b.dep, '') + qBarHtml('生成模型', b.units, ' ok');
   const steps = p ? qSteps(r.intent, p.stage, p) : null;
   if (steps) {
     html += '<div class="q-steps">' + steps.map(s => `<span class="q-step ${s.state}"><span class="q-step-dot"></span>${esc(s.label)}</span>`).join('') + '</div>';

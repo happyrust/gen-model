@@ -375,7 +375,8 @@ fn qrow(dbnum: u32, state: QueueState, intent: &str, phase: &str, since: SystemT
     }
 }
 
-/// 在跑那一行的两组进度：跟着 `advance_queue` 的三段（每段 18 秒）编，数据条开头停在 0（整块解析完才写库）。
+/// 在跑那一行的进度：跟着 `advance_queue` 的三段（每段 18 秒）编，数据条开头停在 0（整块解析完才写库）；
+/// 目录依赖在数据写完之后才有总数（Spec 043）。
 fn mock_progress(phase: &str, into_phase: Duration, since: SystemTime) -> proto::RowProgress {
     let step = match phase {
         "解析" => 0.0,
@@ -384,12 +385,23 @@ fn mock_progress(phase: &str, into_phase: Duration, since: SystemTime) -> proto:
     };
     let p = step + (into_phase.as_secs_f64() / 18.0).min(1.0);
     let frac = |from: f64, to: f64| ((p - from) / (to - from)).clamp(0.0, 1.0);
-    let (data_total, units_total) = (170_086_u64, 6_772_u64);
+    let (data_total, units_total, dependency_total) = (170_086_u64, 6_772_u64, 1_068_u64);
+    let stage = if p < 2.0 {
+        "ingest_and_generate"
+    } else if p < 2.3 {
+        "dependency_write"
+    } else if p < 2.6 {
+        "drain_lanes"
+    } else {
+        "verify"
+    };
     proto::RowProgress {
-        stage: if p < 2.0 { "ingest_and_generate" } else if p < 2.6 { "drain_lanes" } else { "verify" }.into(),
+        stage: stage.into(),
         started_at: Some(timefmt::iso(since)),
         data_done: Some((data_total as f64 * frac(0.6, 2.0)) as u64),
         data_total: Some(data_total),
+        dependency_done: (p >= 2.0).then(|| (dependency_total as f64 * frac(2.0, 2.3)) as u64),
+        dependency_total: (p >= 2.0).then_some(dependency_total),
         units_done: Some((units_total as f64 * frac(0.2, 2.4)) as u64),
         units_total: Some(units_total),
         units_failed: None,

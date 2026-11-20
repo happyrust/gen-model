@@ -423,6 +423,11 @@ pub struct RowProgress {
     pub data_done: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_total: Option<u64>,
+    /// 目录依赖：已写成 / 总数（事务笔数，Spec 043）。后端只在总数定下后报，不算进解析保存。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependency_done: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependency_total: Option<u64>,
     /// 生成模型：已完成 / 总数 / 其中失败（根）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub units_done: Option<u64>,

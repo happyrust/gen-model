@@ -260,10 +260,13 @@ pub(crate) async fn initialize(
         link.clone(),
     );
 
-    // 入库进度（spec 041）：两段的分子是两条 lane 各自写成的数，总数与失败由两半边记进同一份计数；
-    // 数据任务里每秒抄进任务行，排空之后抄最后一次。
-    let progress =
-        ingest_progress::Run::start(attributes.written_units(), model_lane.written_units());
+    // 入库进度（spec 041，目录依赖一段 spec 043）：各段的分子是两条 lane 各自写成的数，总数与失败由
+    // 两半边记进同一份计数；数据任务里每秒抄进任务行，排空之后抄最后一次。
+    let progress = ingest_progress::Run::start(
+        attributes.written_units(),
+        attributes.written_dependency(),
+        model_lane.written_units(),
+    );
     let data = ingest_progress::scoped(
         progress.progress(),
         data_half(

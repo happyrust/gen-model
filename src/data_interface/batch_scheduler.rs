@@ -1532,6 +1532,10 @@ fn panel_row(
             ("stage", serde_json::json!(task.current_stage)),
             ("started_at", serde_json::json!(task.started_at)),
             ("data_progress", serde_json::json!(task.data_progress)),
+            (
+                "dependency_write_progress",
+                serde_json::json!(task.dependency_write_progress),
+            ),
             ("units_done", serde_json::json!(task.units_done)),
             ("total_units", serde_json::json!(task.total_units)),
             ("units_failed", serde_json::json!(task.units_failed)),
@@ -2658,6 +2662,7 @@ mod tests {
     }
 
     /// Spec 041 T406：在跑的行并上任务行的进度格子；排着的行没有这些格子（不写 `null`），来源照写。
+    /// Spec 043 起多一格目录依赖。
     #[test]
     fn panel_rows_carry_the_task_progress_cells() {
         let (scheduler, registry) = fresh();
@@ -2666,6 +2671,7 @@ mod tests {
         let job = scheduler.freeze_next(&registry).expect("running row");
         registry.set_stage(&job.task_id, "ingest_and_generate");
         registry.set_data_progress(&job.task_id, 1200, Some(5000));
+        registry.set_dependency_write_progress(&job.task_id, 7, 68);
         registry.set_unit_totals(&job.task_id, 40);
         registry.set_units_done(&job.task_id, 12);
         registry.set_units_failed(&job.task_id, 1);
@@ -2681,6 +2687,10 @@ mod tests {
             running["data_progress"],
             serde_json::json!({ "done": 1200, "total": 5000, "unit": "elements" })
         );
+        assert_eq!(
+            running["dependency_write_progress"],
+            serde_json::json!({ "done": 7, "total": 68, "unit": "transactions" })
+        );
         assert_eq!(running["units_done"], 12);
         assert_eq!(running["total_units"], 40);
         assert_eq!(running["units_failed"], 1);
@@ -2693,6 +2703,7 @@ mod tests {
             "stage",
             "started_at",
             "data_progress",
+            "dependency_write_progress",
             "units_done",
             "total_units",
             "units_failed",

@@ -172,6 +172,10 @@ pub struct TaskEntry {
     /// 数据段的入库进度（spec 041）；只有整库解析保存那一路写。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data_progress: Option<DataProgress>,
+    /// 目录依赖一段的写入进度（spec 043 FR-041）：已写成的事务笔数 / 渲完时定下的总笔数，单位 `transactions`。
+    /// 总数定下之前不写；不算进 [`Self::data_progress`]。闭包解析到哪了是另一组格子（`dependency_refnos_*`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dependency_write_progress: Option<DataProgress>,
     /// 该任务累计广播过的进度事件数（重连后前端用于对齐，见 spec §5.4）。
     pub events_seen: u64,
     /// 当前执行子阶段。数据批次使用稳定英文值，供 `/tasks` 与 `/health` 对账。
@@ -244,6 +248,7 @@ impl TaskEntry {
             total_units: None,
             units_failed: None,
             data_progress: None,
+            dependency_write_progress: None,
             events_seen: 0,
             current_stage: None,
             stage_started_at: None,
@@ -457,6 +462,7 @@ impl TaskRegistry {
             total_units: None,
             units_failed: None,
             data_progress: None,
+            dependency_write_progress: None,
             events_seen: 0,
             current_stage: None,
             stage_started_at: None,
@@ -514,6 +520,7 @@ impl TaskRegistry {
             total_units: Some(total),
             units_failed: None,
             data_progress: None,
+            dependency_write_progress: None,
             events_seen: 0,
             current_stage: None,
             stage_started_at: None,
@@ -568,6 +575,7 @@ impl TaskRegistry {
             total_units: Some(total),
             units_failed: None,
             data_progress: None,
+            dependency_write_progress: None,
             events_seen: 0,
             current_stage: Some("coverage_scan".to_string()),
             stage_started_at: Some(Local::now().to_rfc3339()),
@@ -678,6 +686,7 @@ impl TaskRegistry {
             total_units: Some(total),
             units_failed: None,
             data_progress: None,
+            dependency_write_progress: None,
             events_seen: 0,
             current_stage: Some("generate".to_string()),
             stage_started_at: Some(now),
@@ -850,6 +859,7 @@ impl TaskRegistry {
             total_units: Some(1),
             units_failed: None,
             data_progress: None,
+            dependency_write_progress: None,
             events_seen: 0,
             current_stage: Some("historical_generation".to_string()),
             stage_started_at: Some(now),
@@ -903,6 +913,23 @@ impl TaskRegistry {
         if let Some(entry) = inner.get_mut(task_id) {
             if entry.data_progress != Some(progress) {
                 entry.data_progress = Some(progress);
+                entry.stage_last_progress_at = Some(Local::now().to_rfc3339());
+                entry.events_seen = entry.events_seen.saturating_add(1);
+            }
+        }
+    }
+
+    /// 目录依赖一段的进度（`unit` 固定为 `transactions`，spec 043 FR-041）。只在总数定下后写，所以分母总在。
+    pub fn set_dependency_write_progress(&self, task_id: &str, done: u64, total: u64) {
+        let progress = DataProgress {
+            done,
+            total: Some(total),
+            unit: "transactions",
+        };
+        let mut inner = self.entries();
+        if let Some(entry) = inner.get_mut(task_id) {
+            if entry.dependency_write_progress != Some(progress) {
+                entry.dependency_write_progress = Some(progress);
                 entry.stage_last_progress_at = Some(Local::now().to_rfc3339());
                 entry.events_seen = entry.events_seen.saturating_add(1);
             }
@@ -1324,6 +1351,7 @@ mod tests {
             total_units: None,
             units_failed: None,
             data_progress: None,
+            dependency_write_progress: None,
             events_seen: 0,
             current_stage: None,
             stage_started_at: None,
@@ -1399,6 +1427,27 @@ mod tests {
         );
         assert_eq!(row["units_failed"], 2);
         assert!(row.get("stage_last_progress_at").is_some(), "{row}");
+    }
+
+    /// 目录依赖一格（spec 043 FR-041）：没写过就不出现；写过之后单位是事务笔数、分母总在，数据那一格不动。
+    #[test]
+    fn the_dependency_cell_stays_apart_from_the_data_cell() {
+        let registry = TaskRegistry::default();
+        queue_row(&registry, "db-1", 7, 1, 2);
+        let blank = serde_json::to_value(registry.get("db-1").unwrap()).unwrap();
+        assert!(blank.get("dependency_write_progress").is_none(), "{blank}");
+
+        registry.set_data_progress("db-1", 1000, Some(1000));
+        registry.set_dependency_write_progress("db-1", 3, 68);
+        let row = serde_json::to_value(registry.get("db-1").unwrap()).unwrap();
+        assert_eq!(
+            row["dependency_write_progress"],
+            serde_json::json!({ "done": 3, "total": 68, "unit": "transactions" })
+        );
+        assert_eq!(
+            row["data_progress"],
+            serde_json::json!({ "done": 1000, "total": 1000, "unit": "elements" })
+        );
     }
 
     /// 补排链（计划 2026-10-24 W2），复现 2026-10-23 实测：E3D 还在写时 654→654 被提交前身份复核拦下，

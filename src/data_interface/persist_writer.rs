@@ -63,6 +63,18 @@ pub struct WriteJob {
     pub label: String,
     /// 这一笔写成之后算多少条已存（入库进度的分子，`ingest_progress`）。缺省 0 = 不计数。
     pub units: u64,
+    /// 这一笔算哪一段。目录依赖段写成一笔另记一笔（[`Lane::written_dependency`]），不动 `units` 那个数。
+    pub segment: WriteSegment,
+}
+
+/// 一笔事务属于入库的哪一段（Spec 043 FR-041）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WriteSegment {
+    /// 元素批、模型切片，以及不单列进度的那些笔。
+    #[default]
+    Elements,
+    /// 基线收尾的目录依赖事务：进度里单列「目录依赖 a / b 笔」。
+    Dependency,
 }
 
 impl WriteJob {
@@ -71,11 +83,17 @@ impl WriteJob {
             sql: sql.into(),
             label: label.into(),
             units: 0,
+            segment: WriteSegment::Elements,
         }
     }
 
     pub(crate) fn with_units(mut self, units: u64) -> Self {
         self.units = units;
+        self
+    }
+
+    pub(crate) fn in_segment(mut self, segment: WriteSegment) -> Self {
+        self.segment = segment;
         self
     }
 }
@@ -281,20 +299,30 @@ where
 /// 它没有任何调用方——写者要写哪个库是任务自己的事，不该由这里默认成进程那一个。
 ///
 /// `written_units` 只在一笔**写成**之后加上它的 [`WriteJob::units`]：队里等着的、写失败的、
-/// `StopWriting` 丢掉的都不算——进度只报库里真有的。
+/// `StopWriting` 丢掉的都不算——进度只报库里真有的。`written_dependency` 同一个口径，数的是
+/// [`WriteSegment::Dependency`] 写成的笔数。
 pub(crate) fn spawn_writer_on(
     db: Surreal<Any>,
     receiver: flume::Receiver<WriteJob>,
     context: &'static str,
     on_error: OnWriteError,
     written_units: Arc<AtomicU64>,
+    written_dependency: Arc<AtomicU64>,
     link: LinkHandle,
 ) -> tokio::task::JoinHandle<WriterOutcome> {
     let send = move |sql: String| {
         let db = db.clone();
         async move { send_to(&db, sql, context).await }
     };
-    spawn_writer_with(send, receiver, context, on_error, written_units, link)
+    spawn_writer_with(
+        send,
+        receiver,
+        context,
+        on_error,
+        written_units,
+        written_dependency,
+        link,
+    )
 }
 
 /// [`spawn_writer_on`] 的本体，「发一笔」由调用方给：测试注入永不返回的 future，模拟请求挂在断了的连接上。
@@ -304,6 +332,7 @@ fn spawn_writer_with<S, F>(
     context: &'static str,
     on_error: OnWriteError,
     written_units: Arc<AtomicU64>,
+    written_dependency: Arc<AtomicU64>,
     link: LinkHandle,
 ) -> tokio::task::JoinHandle<WriterOutcome>
 where
@@ -335,6 +364,9 @@ where
                     outcome.transactions += 1;
                     outcome.bytes += job.sql.len();
                     written_units.fetch_add(job.units, Ordering::Relaxed);
+                    if job.segment == WriteSegment::Dependency {
+                        written_dependency.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 Err(JobFailure::Failed(error)) => outcome.record(context, error),
                 Err(JobFailure::LinkLost(lost)) => {
@@ -390,6 +422,7 @@ pub struct Lane {
     sender: Option<flume::Sender<WriteJob>>,
     writer: tokio::task::JoinHandle<WriterOutcome>,
     written_units: Arc<AtomicU64>,
+    written_dependency: Arc<AtomicU64>,
 }
 
 impl Lane {
@@ -403,11 +436,21 @@ impl Lane {
     ) -> Self {
         let (sender, receiver) = flume::bounded::<WriteJob>(capacity.max(1));
         let written_units = Arc::new(AtomicU64::new(0));
+        let written_dependency = Arc::new(AtomicU64::new(0));
         Self {
             name,
             sender: Some(sender),
-            writer: spawn_writer_on(db, receiver, name, on_error, written_units.clone(), link),
+            writer: spawn_writer_on(
+                db,
+                receiver,
+                name,
+                on_error,
+                written_units.clone(),
+                written_dependency.clone(),
+                link,
+            ),
             written_units,
+            written_dependency,
         }
     }
 
@@ -418,6 +461,11 @@ impl Lane {
     /// 写成的那些笔的 [`WriteJob::units`] 之和，边写边涨；进度采样器拿着它读，不等排空。
     pub(crate) fn written_units(&self) -> Arc<AtomicU64> {
         self.written_units.clone()
+    }
+
+    /// 目录依赖段（[`WriteSegment::Dependency`]）写成的笔数，边写边涨。
+    pub(crate) fn written_dependency(&self) -> Arc<AtomicU64> {
+        self.written_dependency.clone()
     }
 
     /// 给生产者的那一头。`drain` 之后再调是编程错误。
@@ -829,6 +877,54 @@ mod tests {
         );
     }
 
+    /// 目录依赖段（Spec 043 FR-041）另计写成的笔数：写失败的那笔不算，元素段的条数照旧只认 `units`。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_dependency_segment_counts_its_own_landed_jobs() {
+        let db = database("dependency-units").await;
+        let lane = Lane::spawn_on(
+            db.clone(),
+            "element batch",
+            4,
+            OnWriteError::Continue,
+            LinkHandle::steady(),
+        );
+        let (units, dependency) = (lane.written_units(), lane.written_dependency());
+        let sender = lane.sender();
+        sender.send_async(pe_job(7, 0).with_units(3)).await.unwrap();
+        sender
+            .send_async(pe_job(7, 1).in_segment(WriteSegment::Dependency))
+            .await
+            .unwrap();
+        sender
+            .send_async(
+                WriteJob::new(
+                    "BEGIN TRANSACTION; THROW 'bad dependency'; COMMIT TRANSACTION;",
+                    "cata dependency dbnum=7 cata=1 tx#1",
+                )
+                .in_segment(WriteSegment::Dependency),
+            )
+            .await
+            .unwrap();
+        sender
+            .send_async(pe_job(7, 2).in_segment(WriteSegment::Dependency))
+            .await
+            .unwrap();
+        drop(sender);
+        let outcome = lane.drain().await;
+        assert_eq!(
+            (outcome.transactions, outcome.errors),
+            (3, 1),
+            "{:?}",
+            outcome.samples
+        );
+        assert_eq!(dependency.load(Ordering::Relaxed), 2, "写失败的那笔不算");
+        assert_eq!(
+            units.load(Ordering::Relaxed),
+            3,
+            "目录依赖的笔不动元素段的条数"
+        );
+    }
+
     /// 注入的「发一笔」：记下发了几笔，每一笔都挂着不回——请求卡在断了的连接上就是这样。
     fn hanging_send(
         sent: &Arc<AtomicUsize>,
@@ -854,6 +950,7 @@ mod tests {
                 receiver,
                 "element batch",
                 on_error,
+                Arc::new(AtomicU64::new(0)),
                 Arc::new(AtomicU64::new(0)),
                 link,
             );
@@ -906,6 +1003,7 @@ mod tests {
             "model slice",
             OnWriteError::StopWriting,
             Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
             link,
         );
         let outcome = tokio::time::timeout(Duration::from_secs(600), writer)
@@ -931,6 +1029,7 @@ mod tests {
             "element batch",
             OnWriteError::Continue,
             written.clone(),
+            Arc::new(AtomicU64::new(0)),
             link,
         );
         sender.send_async(pe_job(8, 0).with_units(1)).await.unwrap();
