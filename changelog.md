@@ -16,6 +16,8 @@
   - 老边没有 `inside_count` / `center_dist` 时给 `null`，不补 0；读出来的边有一格解析不了，整次 500 并点名那条边，不返回缺行的列表。
   - 落盘形态先判 `settled` 再读边（spec 045 FR-013）：生成凭证与整库房间对齐都在对应写入提交之后才记，两者并发读时，生成恰好落在两次读之间
     会把生成前的边（新粘贴的构件就是空表）配上 `settled: true`。
+  - `settled` 不是 `true` 时，落盘形态的 `memberships` 照样是读取那一刻的边（可能不全或已过时），读透形态这时是空表；调用方可以
+    先画、但要标明不是结论（spec 045 FR-110；接口行为没变，只写进文档）。
   - 房间名取 `DirectTreeService::name_of`，与 `/spatial/rooms` 同源；「构件不存在」的判法单抽成 `web_service::is_missing_element`，
     404 分型与这里共用。
 - **调用方怎么认旧后端**：没有这条路由 → 404 / 405 且不是错误信封；只在测试站点上跑过的草稿构建 → 200 但没有 `caliber`，不该照画；
@@ -26,7 +28,8 @@
     PIPE 照样拿到两条分支的五间房；以及钉「先判后读」的 `durable_settled_is_judged_before_edges_are_read`）；`cargo check` 通过；
     改动行 rustfmt 无差异。
   - 同一批改动的 plant-ui（分支 `work/element-rooms-client-master`）：`cargo test -p rs-plant -p plant-ui -p plant-ui-data`
-    601 过 / 0 失败 / 16 忽略（忽略的都是要本机库或模型目录的手动探针；库供数老边那条在内）；`cargo check`（native 与 wasm32）通过。
+    605 过 / 0 失败 / 16 忽略（忽略的都是要本机库或模型目录的手动探针；库供数老边那条在内；还没算完时带行的画法由三条
+    无头渲染测试钉住）；`cargo check`（native 与 wasm32）通过。
   - 没做：AMS 落盘站点实测（spec 045 Phase 3，T027–T033：编发布构建、换后端、逐个构件对账、界面测），要另批。
 
 ## 0.1.49 — 2026-11-19
