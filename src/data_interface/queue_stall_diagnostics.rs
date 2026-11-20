@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use chrono::{DateTime, Local};
@@ -178,12 +179,17 @@ fn emit(directory: &Path, now: DateTime<Local>, record: &Value) {
     }
 }
 
+/// 整行先拼好，在锁里一次写完：`writeln!` 会把一行拆成许多次小写，并发的追加或进程被强杀都会留下读不回来的残句。
 fn append_json_line(path: &Path, record: &Value) -> std::io::Result<()> {
+    static ONE_WRITER: Mutex<()> = Mutex::new(());
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let mut line = record.to_string();
+    line.push('\n');
+    let _one_writer = ONE_WRITER.lock().unwrap_or_else(PoisonError::into_inner);
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(file, "{record}")?;
+    file.write_all(line.as_bytes())?;
     file.flush()
 }
 

@@ -26,6 +26,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use chrono::{DateTime, Local};
 use serde_json::{Value, json};
@@ -331,12 +332,18 @@ fn daily_path(directory: &Path, now: DateTime<Local>) -> PathBuf {
     ))
 }
 
+/// 失败与 park 两条常在同一时刻从两个线程追加进同一个文件。`writeln!` 会把一条记录拆成许多次小写，
+/// 两边交错就成了两行残句、读侧双双跳过（[`read_one`]），所以整行先拼好，在锁里一次写完。
 fn append_json_line(path: &Path, record: &Value) -> std::io::Result<()> {
+    static ONE_WRITER: Mutex<()> = Mutex::new(());
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let mut line = record.to_string();
+    line.push('\n');
+    let _one_writer = ONE_WRITER.lock().unwrap_or_else(PoisonError::into_inner);
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(file, "{record}")?;
+    file.write_all(line.as_bytes())?;
     file.flush()
 }
 
@@ -939,6 +946,48 @@ mod tests {
         let read = read_recent(&dir, &[], None, None, 0);
         assert_eq!(read["records"].as_array().map(Vec::len), Some(1));
         assert_eq!(read["records"][0]["reason"], "完整的");
+
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// 失败与 park 常在同一时刻从两个线程落进同一个文件：每一条都得整行读得回来，一条不少。
+    #[test]
+    fn concurrent_appends_do_not_tear_each_other() {
+        const WRITERS: u32 = 8;
+        const EACH: u32 = 50;
+        let dir = fixture("concurrent");
+        let now = Local::now();
+        let path = daily_path(&dir, now);
+        let warnings = (0..32)
+            .map(|i| format!("告警 {i}：{}", "长".repeat(64)))
+            .collect::<Vec<_>>();
+        let start = std::sync::Barrier::new(WRITERS as usize);
+        std::thread::scope(|scope| {
+            for writer in 0..WRITERS {
+                let (path, warnings, start) = (&path, &warnings, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for _ in 0..EACH {
+                        let mut one = failure("t", 8000 + writer, "并发追加");
+                        one.warnings = warnings;
+                        append_json_line(path, &to_record(&one, now)).expect("append");
+                    }
+                });
+            }
+        });
+
+        let bytes = fs::read(&path).expect("read");
+        let text = String::from_utf8_lossy(&bytes);
+        let torn = text
+            .lines()
+            .filter(|line| serde_json::from_str::<Value>(line).is_err())
+            .count();
+        assert_eq!(torn, 0, "写串成了残句");
+        let read = read_recent(&dir, &[], None, None, 0);
+        assert_eq!(
+            read["records"].as_array().map(Vec::len),
+            Some((WRITERS * EACH) as usize)
+        );
 
         fs::remove_dir_all(&dir).expect("cleanup");
     }

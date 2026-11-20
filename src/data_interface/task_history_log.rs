@@ -170,12 +170,20 @@ fn daily_path(directory: &Path, now: DateTime<Local>) -> PathBuf {
     ))
 }
 
+/// 几个任务可能同一时刻收口、从不同线程追加。`writeln!` 会把一行拆成许多次小写，交错了两行都读不回来
+/// （预热时跳过），所以整行先拼好，在锁里一次写完。
 fn append_json_line(path: &Path, record: &Value) -> std::io::Result<()> {
+    static ONE_WRITER: Mutex<()> = Mutex::new(());
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let mut line = record.to_string();
+    line.push('\n');
+    let _one_writer = ONE_WRITER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(file, "{record}")?;
+    file.write_all(line.as_bytes())?;
     file.flush()
 }
 
