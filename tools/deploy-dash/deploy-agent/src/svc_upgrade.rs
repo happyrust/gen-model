@@ -1164,7 +1164,12 @@ impl SvcUpgradeManager {
                 on_log(&format!("[升级 {title}] 原有的备份没能放回原位：{e}（备份区里留着的是这次升级前做的那一份）"));
                 return;
             }
-            on_log(&format!("[升级 {title}] 备份区还是升级之前的样子：原有的那份备份没有被这次没成的升级盖掉"));
+            if self.load_backup(svc).exists {
+                on_log(&format!("[升级 {title}] 备份区还是升级之前的样子：原有的那份备份没有被这次没成的升级盖掉"));
+            } else {
+                // 放回去的那份已经换回过一次（用掉了）：面板上本来就显示没有备份，这里不能说成有。
+                on_log(&format!("[升级 {title}] 备份区还是升级之前的样子：原有的那份备份已经回滚用过，现在仍然没有可以回滚的版本"));
+            }
         } else {
             on_log(&format!("[升级 {title}] 备份区还是升级之前的样子：这次做的备份和现在装着的是同一版，不留"));
         }
@@ -2609,6 +2614,21 @@ function Stop-Stack($m, $c) { $ex = New-Object System.Exception -ArgumentList $m
         assert!(mgr.load_backup("rs_server").exists);
         assert_eq!(backup_area_names(&mgr), ["rs_server"], "挪在一边的和这次做的都收拾掉了");
         assert!(mgr.load_staged("rs_server").is_some(), "没升成，暂存留着");
+        assert!(logs.iter().any(|l| l.contains("原有的那份备份没有被这次没成的升级盖掉")), "{logs:?}");
+
+        // 回滚一次把备份用掉，再推一个起不来的包：装着的换回 one；备份区还是用掉了的那一份，仍然不能回滚，日志也不说成有备份。
+        mgr.rollback("rs_server", true, |_| {}).unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"MZ-rs-server one");
+        assert!(!mgr.load_backup("rs_server").exists, "回滚把备份用掉了");
+        stage(b"MZ-rs-server BAD three");
+        let mut logs = Vec::new();
+        let err = mgr.apply_upgrade("rs_server", false, true, |l| logs.push(l.to_string())).unwrap_err().to_string();
+        assert!(err.contains("已自动回滚到上一版本"), "{err}");
+        assert_eq!(fs::read(&exe).unwrap(), b"MZ-rs-server one");
+        assert!(!mgr.load_backup("rs_server").exists, "用掉的备份不能因为一次没成的升级又变成能回滚：{logs:?}");
+        assert_eq!(backup_area_names(&mgr), ["rs_server"], "备份区还是只有用掉了的那一份");
+        assert!(logs.iter().any(|l| l.contains("已经回滚用过")), "{logs:?}");
+        assert!(!logs.iter().any(|l| l.contains("没有被这次没成的升级盖掉")), "{logs:?}");
         let _ = fs::remove_dir_all(&root);
     }
 
