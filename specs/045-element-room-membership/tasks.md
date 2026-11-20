@@ -156,6 +156,21 @@
 - [ ] T055 [P] 文档：plant-ui ADR-0035（D3、后果、实施约束）、`CHANGELOG.md`。
 - [ ] T056 门禁：同 T052。
 
+## Phase 2f：房间详情遇老边（FR-112，2026-11-20）
+
+### 回归（先红）
+
+- [ ] T057 [US5] plant-ui `crates/plant-ui-data/src/room.rs`：`room_members_with_old_edges_rank_last_and_stay_blank`——房间成员边
+  里有老边时照样归并、留空、排在有强度的成员后面，同一构件有带强度的边就用那条（按 `u8` / `f32` 读的现代码编不过，FR-112）。
+
+### 实现
+
+- [ ] T058 [US5] plant-ui：`room_detail` 的成员边按 `Option` 读，归并与排序抽成 `rank_members`、用 `optional_strength_cmp`；
+  `RoomMemberPreview` / `RoomMemberVm` 的 `inside_count` 改可空，成员行用 `format_inside`（缺了显示「—」）；删掉只按非空
+  比的 `strength_cmp`。
+- [ ] T059 [P] 文档：plant-ui ADR-0035（D4、后果第 8 条、实施约束）、`CHANGELOG.md`；gen-model `changelog.md` 的 plant-ui 验证数。
+- [ ] T060 门禁：同 T052。
+
 ## Phase 3：真机（AMS rocksdb 站点，编译前先问）
 
 - [ ] T027 [US3] 编网页包（`build-plant-ui-wasm.ps1`）→ `deploy-ui-pkg.ps1`；后端仍是 0.1.48 时跑界面测：页签只出注释、不少画（SC-004）。
@@ -179,7 +194,8 @@
 - T044 ← T042，T045 ← T043；Phase 2c 在 Phase 2b 之后。
 - T050 ← T048/T049；Phase 2d 在 Phase 2c 之后。
 - T054 ← T053；Phase 2e 在 Phase 2d 之后。
-- T027 ← T056；T028 ← T047；T029–T033 ← T028。
+- T058 ← T057；Phase 2f 在 Phase 2e 之后。
+- T027 ← T060；T028 ← T047；T029–T033 ← T028。
 
 ## Notes
 

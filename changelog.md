@@ -28,9 +28,9 @@
     PIPE 照样拿到两条分支的五间房；以及钉「先判后读」的 `durable_settled_is_judged_before_edges_are_read`）；`cargo check` 通过；
     改动行 rustfmt 无差异。
   - 同一批改动的 plant-ui（分支 `work/element-rooms-client-master`）：`cargo test -p rs-plant -p plant-ui -p plant-ui-data`
-    606 过 / 0 失败 / 16 忽略（忽略的都是要本机库或模型目录的手动探针；库供数老边那条在内；还没算完时带行的画法由三条
-    无头渲染测试钉住；「重试」只重问归属、不再重开房间 X-Ray 由一条源码形状测试钉住，spec 045 FR-111）；
-    `cargo check`（native 与 wasm32）通过。
+    607 过 / 0 失败 / 16 忽略（忽略的都是要本机库或模型目录的手动探针；库供数老边那条在内；还没算完时带行的画法由三条
+    无头渲染测试钉住；「重试」只重问归属、不再重开房间 X-Ray 由一条源码形状测试钉住，spec 045 FR-111；房间详情的
+    成员遇老边照样列出由一条单测钉住，FR-112）；`cargo check`（native 与 wasm32）通过。
   - 没做：AMS 落盘站点实测（spec 045 Phase 3，T027–T033：编发布构建、换后端、逐个构件对账、界面测），要另批。
 
 ## 0.1.49 — 2026-11-19

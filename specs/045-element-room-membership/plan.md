@@ -1,7 +1,7 @@
 # Plan 045：构件的房间归属由 gen-model 回答
 
 **Date**: 2026-11-20  
-**Spec**: `specs/045-element-room-membership/spec.md`（Clarified：Q1–Q3 = A；方案复审改口径为自身 + 全部后代、库供数同口径；实现审核补 FR-013 / FR-109；复审第 3 条补 FR-110；复审第 6 条补 FR-111）
+**Spec**: `specs/045-element-room-membership/spec.md`（Clarified：Q1–Q3 = A；方案复审改口径为自身 + 全部后代、库供数同口径；实现审核补 FR-013 / FR-109；复审第 3 条补 FR-110；复审第 6 条补 FR-111；房间详情遇老边补 FR-112）
 
 ## Summary
 
@@ -16,7 +16,7 @@
    空结果说「判断不了」。答复按类型解、由一个纯函数分成八种界面状态；「没有路由」按结构判；`RoomVm` 加「还没算完」；
    请求带序号；失败进界面日志。
 
-房间详情 / 浏览器 / X-Ray / `PanelRoom` 不动；不加版本协商。
+房间详情 / 浏览器 / X-Ray / `PanelRoom` 不动（房间详情只按 FR-112 补成员边的老边读法）；不加版本协商。
 
 ## Technical Context
 
@@ -188,7 +188,8 @@ CHANGELOG.md
     `/health`，违反 `store_face_never_touches_the_service`；`require_mirror_feature` 因此保持私有）。`read_face/mod.rs` 文件头
     「房间只有库一条路」改为「构件归属进读面，其余房间功能只走库」。
     库供数边行的强度两格按 `Option` 读（FR-109，实现审核加）：老边缺这两格时留空、按最弱归并，与服务端 `strength_cmp`
-    同一规则，不让一条老边整次失败。
+    同一规则，不让一条老边整次失败。房间详情的成员边同样按 `Option` 读（FR-112，后来补）：归并与排序抽成
+    纯函数 `rank_members`，用同一个可空比较；只按非空比的 `strength_cmp`（客户端）删掉。
 13. **数据线程**：`Req::ElementRooms { refno, seq }` → `face.element_rooms(..)` → `Evt::ElementRooms { refno, seq, outcome }`；
     删掉 `eprintln!`；禁单测试 `data_rs_reads_only_through_read_face` 加 `model_update_api::element_rooms(` 与
     `plant_ui_data::room::element_rooms(`。
