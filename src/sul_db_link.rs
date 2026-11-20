@@ -26,8 +26,11 @@ use crate::options::StoreMode;
 
 /// 探活间隔。
 pub const PROBE_EVERY: Duration = Duration::from_secs(5);
-/// 一次探活的期限，过了就算这一次没回。
-pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// 常驻探活一次的期限，过了就算这一次没回。要盖得住同机满负载时库自己卡的那几秒（T004 实测 2 – 4 秒）；
+/// 短于 [`PROBE_EVERY`]：断着时每次都等满期限，长了判断开就跟着慢。
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+/// `/health` 现场探活一次的期限。部署面板等 `/health` 5 秒，库断时整个 `/health` 得在那之前回来。
+pub const LIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// 连续几次没回判断开。
 pub const DOWN_AFTER: u32 = 3;
 /// 恢复后过多久放行新任务。不能短于写入 lane 单笔事务期限的上限：重连后才执行的迟到写入
@@ -286,13 +289,14 @@ pub async fn on_link<T>(
     }
 }
 
-/// 探一次：`RETURN 1;`，以 [`PROBE_TIMEOUT`] 为限。库答了就算回来，语句结果不看。
-pub async fn probe_once(db: &Surreal<Any>) -> Result<Duration, ProbeMiss> {
+/// 探一次：`RETURN 1;`，以 `within` 为限（常驻探活用 [`PROBE_TIMEOUT`]，`/health` 用 [`LIVE_PROBE_TIMEOUT`]）。
+/// 库答了就算回来，语句结果不看。
+pub async fn probe_once(db: &Surreal<Any>, within: Duration) -> Result<Duration, ProbeMiss> {
     let started = Instant::now();
-    match tokio::time::timeout(PROBE_TIMEOUT, db.query("RETURN 1;")).await {
+    match tokio::time::timeout(within, db.query("RETURN 1;")).await {
         Ok(Ok(_)) => Ok(started.elapsed()),
         Ok(Err(error)) => Err(ProbeMiss::Failed(error.to_string())),
-        Err(_) => Err(ProbeMiss::TimedOut(PROBE_TIMEOUT)),
+        Err(_) => Err(ProbeMiss::TimedOut(within)),
     }
 }
 
@@ -419,7 +423,7 @@ async fn run_probe(tx: watch::Sender<LinkStatus>, times: Arc<Mutex<ProbeTimes>>)
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
-        let probe = probe_once(&SUL_DB).await;
+        let probe = probe_once(&SUL_DB, PROBE_TIMEOUT).await;
         times
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -870,6 +874,11 @@ mod tests {
     }
 
     #[test]
+    fn a_probe_ends_before_the_next_one_is_due() {
+        assert!(PROBE_TIMEOUT < PROBE_EVERY);
+    }
+
+    #[test]
     fn only_durable_stores_are_probed() {
         assert!(!needs_probe(StoreMode::Mem));
         assert!(needs_probe(StoreMode::RocksDb));
@@ -878,8 +887,12 @@ mod tests {
     #[test]
     fn miss_texts_match_the_health_probe_wording() {
         assert_eq!(
-            ProbeMiss::TimedOut(PROBE_TIMEOUT).to_string(),
+            ProbeMiss::TimedOut(LIVE_PROBE_TIMEOUT).to_string(),
             "超过 2 秒未响应"
+        );
+        assert_eq!(
+            ProbeMiss::TimedOut(PROBE_TIMEOUT).to_string(),
+            "超过 4 秒未响应"
         );
         assert_eq!(
             ProbeMiss::Failed("connection reset".to_string()).to_string(),
@@ -893,7 +906,7 @@ mod tests {
             .await
             .expect("mem://");
         db.use_ns("probe").use_db("probe").await.expect("ns/db");
-        assert!(probe_once(&db).await.is_ok());
+        assert!(probe_once(&db, PROBE_TIMEOUT).await.is_ok());
     }
 
     async fn let_tasks_run() {
