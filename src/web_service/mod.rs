@@ -704,8 +704,8 @@ async fn serve_with_ready(
         )
         .route("/api/v1/query", post(handlers::query))
         // 构件 → 房间归属（spec §4.13.8）。归属口径（强度排序、子层聚合、面板在册与否）收到服务端一处：
-        // 客户端自己拼 `room_relate` 图查询会在当前 SurrealDB fork 上恒得空（`SELECT VALUE <-room_relate`
-        // 拿不到行），同一个构件后端答得出、界面显示「无房间归属」。
+        // 客户端自己拼 `room_relate` 图查询要靠 `pe` 记录和 `pe_owner` 边，平表化库里这两张表空或
+        // 不全时恒得空，同一个构件后端答得出、界面显示「无房间归属」。
         .route("/api/v1/element/rooms", get(handlers::element_rooms))
         .route("/api/v1/search", get(handlers::search))
         .route("/api/v1/tree/roots", get(handlers::tree_roots))
