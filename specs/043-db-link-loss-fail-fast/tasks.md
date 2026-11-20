@@ -287,8 +287,10 @@ T302 后停库重测五轮，SC-003 过，SC-004 模型那一处还差一半，�
       043a：解析一完步骤就换成 `dependency_closure`（数据才写了 72,124 条），任务行与队列快照上
       `dependency_write_progress` 先 0 / 69 再到 69 / 69；面板「目录依赖 a / b 笔」从 0 / 69 走到 69 / 69
       （`output/spec043/shots/043a/`）。改动前 p6b（043b）任务行没有这一栏。证据 §6.2。
-- [ ] T607 文档：`docs/specs/web-service-api.md` §4.1 与队列一节；ADR-104 定稿；`specs/041-node-generate-data-ingest/tasks.md` F001 勾掉并指向 043。
-      2026-11-20：接口文档 §4.1（`4fe7949f6`）与队列一节（`0cb3cd2a2`）已提交；ADR-104 定稿、041 F001 还没做。
+- [x] T607 文档：`docs/specs/web-service-api.md` §4.1 与队列一节；ADR-104 定稿；`specs/041-node-generate-data-ingest/tasks.md` F001 勾掉并指向 043。
+      2026-11-20：接口文档 §4.1（`4fe7949f6`）与队列一节（`0cb3cd2a2`）已提交。同晚 ADR-104 定稿：状态改「已接受」，
+      T308 的例外写进决定 3，「沿用」加 ADR-072，文末加「实施记录」（各决定落在哪、提交、实测、还开着的四项）；
+      041 F001 勾上，写明 043 怎么接的五条建议。
 - [ ] T608 证据 `docs/evidence/2026-11-2x-spec043-db-link-loss.md` 收齐；补丁 p6；逐条报结果，问用户提不提交、要不要出包。
       P6 实测并进 `docs/evidence/2026-11-20-spec043-db-link-loss.md`（§0 第 7 条、§6，逐条结果 §6.5），本文件与 ADR-104
       状态行已提交（`206a19c15`）。T308、第六处、T506 后的重测（s5、s6 共 8 轮）并进同一份证据（§0 第 8 条、§6.7，
