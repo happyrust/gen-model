@@ -679,8 +679,9 @@ pub(crate) fn link_lost_at_failure(
         })
 }
 
-/// 各库走 [`stop_without_wipe`] 停下过几次（进程内，只增）。批次开工前、收尾时各读一次，多了就是这一批
-/// 断库停下的：收尾一笔与写入标记兜底都不发，库已经回来也不发。
+/// 各库断库停下过几次（进程内，只增）：走 [`stop_without_wipe`] 的，加上整库初始化外壳截断内层的
+/// （[`note_link_lost_stop`]）。批次开工前、收尾时各读一次，多了就是这一批断库停下的：收尾一笔与
+/// 写入标记兜底都不发，库已经回来也不发。
 static LINK_LOST_STOPS: Mutex<BTreeMap<u32, u64>> = Mutex::new(BTreeMap::new());
 
 pub(crate) fn link_lost_stops(dbnum: u32) -> u64 {
@@ -690,6 +691,15 @@ pub(crate) fn link_lost_stops(dbnum: u32) -> u64 {
         .get(&dbnum)
         .copied()
         .unwrap_or(0)
+}
+
+/// 记一次断库停下（[`link_lost_stops`] 加一）。
+pub(crate) fn note_link_lost_stop(dbnum: u32) {
+    *LINK_LOST_STOPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(dbnum)
+        .or_default() += 1;
 }
 
 /// 库连接断了的失败出口：不清库，error 日志一行，返回的错误链里带着那次断开
@@ -707,11 +717,7 @@ pub(crate) fn stop_without_wipe(
         "{what} stopped on a lost database link, no wipe: file={file_name} dbnum={dbnum}: {summary}"
     );
     println!("{file_name}: {what}停下，库连接断了，没清库（dbnum={dbnum}）: {summary}");
-    *LINK_LOST_STOPS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entry(dbnum)
-        .or_default() += 1;
+    note_link_lost_stop(dbnum);
     anyhow::Error::new(lost).context(format!(
         "dbnum={dbnum} {what}失败：库连接断了，没清库，写入标记仍是 writing；\
          库恢复后人工执行这个库或重启后端，整库重来；{summary}"
