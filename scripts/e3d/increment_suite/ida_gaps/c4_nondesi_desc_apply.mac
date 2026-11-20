@@ -1,0 +1,15 @@
+-- 登记: C4-nondesi-cata-meta（CT-C4 / CT-A1；非 DESI 库孤立元素变更，清零全套覆盖表 CT-C4 空白，对照 INC-T03）
+-- 语义: 仅在 Paragon 修改非 DESI 库 5052 内无 DESI 引用的 /AIOS-T5-C4-ORPHAN 的 DESC，不动任何 DESI 库；
+--   验证设计库零写入、非 DESI 窗口返回空计划、DESI 侧 0 重建（stamp_only / units=0）。
+-- expected_net: unchanged | restore 搭档: ida_gaps/c4_nondesi_desc_restore.mac | 库: db5052 (CATA)
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-T5-C4-APPLY-ALIVE
+/AIOS-T5-C4-ORPHAN
+Q REF
+Q NAME
+Q DESC
+DESC 'AIOS T5 CT-C4 non-desi modified'
+Q DESC
+SAVEWORK 'AIOS suite T5 CT-C4 apply: orphan SCOM DESC modified in non-DESI db5052'
+$P SUITE-T5-C4-APPLY-DONE
+ALPHA LOG END

@@ -1,0 +1,399 @@
+{
+    "version":  1,
+    "owner":  "T5",
+    "topic":  "ida-gaps5",
+    "copy":  "ams",
+    "mdb":  "/ALL",
+    "sites":  [
+                  "/AIOS-SUITE-T5-P5",
+                  "/AIOS-SUITE-T5-P5-BB1"
+              ],
+    "setup":  [
+                  "ida_gaps/setup_p5.mac"
+              ],
+    "teardown":  [
+                     "ida_gaps/teardown_p5.mac"
+                 ],
+    "description":  "第六批逆向缺口与覆盖表 40/45 冲刺增量测试（2026-11-20，见 GitHub #328/#330）：清零全套覆盖表 45 类中 CT-A13（次级列表）空白格（实证 GROU primaryList=false 的 Dabacon GADD/GREM 次级列表与现代 GPWL->GPSET->GPITEM 二级层级在 0.1.46 均零重建），闭环 #330 最后名词 FLRCOV(P23)/FLRLAY 与验收项 3 墙/折板开孔位移（WLOPEN 与带 RPATH 的 BPOPEN），并在 replay_windows 关联仓库既有 CT-W6 真合并窗 ams7741-merge-window。全 6 例 14 步已于 2026-11-20 在 AMS 私有副本单趟联跑通过 E3D 3.1 TTY + 三态 RVM 导出 + 0.1.46 隔离后端实时 L3 跟库（6/6 过，0 报错），并归档终稿 ams8000_0001.final（sesno 1209）。",
+    "cases":  [
+                  {
+                      "id":  "A13-grou-secondary-list",
+                      "situation":  "用户在 GPWL 下对 primaryList=false 的 GROU /AIOS-SUITE-T5-P5-GROU1 执行 GADD 将 EQUI /AIOS-SUITE-T5-P5-EQ1 与 BOX /AIOS-SUITE-T5-P5-B2 加入次级列表（不改变目标主 OWNER）并保存；再执行 GREM 移除并保存。",
+                      "change_types":  [
+                                           "CT-A13"
+                                       ],
+                      "tickets":  [
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/grou_secondary_add_apply.mac",
+                      "restore":  "ida_gaps/grou_secondary_add_restore.mac",
+                      "db":  8000,
+                      "expected_net":  "modified",
+                      "expect":  {
+                                     "sessions":  {
+                                                      "8000":  "apply 1173→1174（导出 1175），restore 1175→1177（导出 1178）"
+                                                  },
+                                     "changed":  [
+                                                     "/AIOS-SUITE-T5-P5-GROU1（GROU，primaryList=false）次级列表：unset -> [/EQ1, /B2] -> unset（目标主 OWNER 保持 /AIOS-SUITE-T5-P5-Z 不变）"
+                                                 ],
+                                     "rebuild":  [
+
+                                                 ],
+                                     "remove":  [
+
+                                                ],
+                                     "untouched":  [
+                                                       "/AIOS-SUITE-T5-P5-CTRL-EQ",
+                                                       "/AIOS-SUITE-T5-P5-EQ1",
+                                                       "/AIOS-SUITE-T5-P5-EQ2"
+                                                   ],
+                                     "geometry":  "E3D 实测（p5-01/02/03，SITE 21 成员全解析）：GADD 与 GREM 均不改变目标设备主层级与几何，全 21 成员 0.00 mm 差异。",
+                                     "why":  "清零全套覆盖表 45 类中 CT-A13（次级列表）0 用例空白，以真 Dabacon insertInSecondaryList/removeFromSecondaryList 写库实证仅落宿主 GROU 记录、DESI 模型侧 0 重建。"
+                                 },
+                      "status":  "macro_ok",
+                      "known_gap":  null,
+                      "evidence":  "T5/t5-gaps5-combined",
+                      "layers":  {
+                                     "tty":  "pass（8000: apply 1173→1174, restore 1175→1177，GROU1 Q MEM/SMEMB 精确增删 EQ1 & B2，主 OWNER 不变，0 报错）",
+                                     "rvm_truth":  "pass（p5-01/02/03 21 成员全解析，apply 与 restore 全程 0.00 mm 差异）",
+                                     "replay":  "已产本地 L2 完整断言链 t5-ida-gaps-p5.json（基于 ams8000_0001.final sesno 1209）",
+                                     "l3":  "过（0.1.46 隔离后端 window 1173→1174 与 1175→1177 均只收 1 条宿主 GROU 候选 no_model=1、units=0、advance=1000，目标 EQ1/EQ2 零重建）"
+                                 }
+                  },
+                  {
+                      "id":  "A13-gpset-gpitem-secondary",
+                      "situation":  "用户在 GPWL->GPSET /AIOS-SUITE-T5-P5-GPSET1（secondaryHierarchy=1）下新建 GPITEM /AIOS-SUITE-T5-P5-GPI1 并设 SITEM 指向 /AIOS-SUITE-T5-P5-EQ1 后保存；再删除 GPITEM 并保存。",
+                      "change_types":  [
+                                           "CT-A13",
+                                           "CT-S1",
+                                           "CT-S3"
+                                       ],
+                      "tickets":  [
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/gpset_gpitem_apply.mac",
+                      "restore":  "ida_gaps/gpset_gpitem_restore.mac",
+                      "db":  8000,
+                      "expected_net":  "modified",
+                      "expect":  {
+                                     "sessions":  {
+                                                      "8000":  "apply 1178→1180（导出 1181），restore 1181→1183（导出 1184）"
+                                                  },
+                                     "changed":  [
+                                                     "/AIOS-SUITE-T5-P5-GPSET1 下新增/删除 GPITEM /AIOS-SUITE-T5-P5-GPI1（SITEM -> /AIOS-SUITE-T5-P5-EQ1，Q SMEMB/SEXPND 同步变化）"
+                                                 ],
+                                     "rebuild":  [
+
+                                                 ],
+                                     "remove":  [
+
+                                                ],
+                                     "untouched":  [
+                                                       "/AIOS-SUITE-T5-P5-CTRL-EQ",
+                                                       "/AIOS-SUITE-T5-P5-EQ1",
+                                                       "/AIOS-SUITE-T5-P5-EQ2"
+                                                   ],
+                                     "geometry":  "E3D 实测（p5-03/04/05，SITE 21 成员全解析）：现代二级分组 GPSET/GPITEM 增删不改任何设计元素几何，全 21 成员 0.00 mm 差异。",
+                                     "why":  "与传统 GROU 次级列表互补，实证 E3D 现代二级层级（GPWL->GPSET->GPITEM）增删成员对 DESI 模型增量零扰动。"
+                                 },
+                      "status":  "macro_ok",
+                      "known_gap":  null,
+                      "evidence":  "T5/t5-gaps5-combined",
+                      "layers":  {
+                                     "tty":  "pass（8000: apply 1178→1180, restore 1181→1183，GPSET1 SMEMB/SEXPND 精确增删 EQ1，0 报错）",
+                                     "rvm_truth":  "pass（p5-03/04/05 21 成员全解析，全程 0.00 mm 差异）",
+                                     "replay":  "已产本地 L2 完整断言链 t5-ida-gaps-p5.json（基于 ams8000_0001.final sesno 1209）",
+                                     "l3":  "过（0.1.46 隔离后端 window 1178→1180 candidates=3(+1 ~2 -0) no_model=3 与 1181→1182 candidates=2(+0 ~1 -1) no_model=2，均 units=0、advance=1000 零重建）"
+                                 }
+                  },
+                  {
+                      "id":  "D2-flrcov-move",
+                      "situation":  "用户在 BBLOCK->BLEVEL->ROOM->DETGRP 下仅平移 P23 地面铺层 FLRCOV /AIOS-SUITE-T5-P5-FC1（BY E 500 WRT /*），不动其下 FLRLAY 与 LOOP 顶点，然后保存；再西移 500 mm 还原并保存。",
+                      "change_types":  [
+                                           "CT-D2",
+                                           "CT-A3"
+                                       ],
+                      "tickets":  [
+                                      "gen-model#330",
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/flrcov_move_apply.mac",
+                      "restore":  "ida_gaps/flrcov_move_restore.mac",
+                      "db":  8000,
+                      "expected_net":  "modified",
+                      "expect":  {
+                                     "sessions":  {
+                                                      "8000":  "apply 1184→1186（导出 1187），restore 1187→1189（导出 1190）"
+                                                  },
+                                     "changed":  [
+                                                     "/AIOS-SUITE-T5-P5-FC1（FLRCOV，=24384/33597）位置：E 176000 -> E 176500"
+                                                 ],
+                                     "rebuild":  [
+                                                     "/AIOS-SUITE-T5-P5-RM1 与 /AIOS-SUITE-T5-P5-DG1（FLRCOV 属 P23 摆放派生名单 0x1022EAEE，禁走刚体便宜路，必须 regen）"
+                                                 ],
+                                     "remove":  [
+
+                                                ],
+                                     "untouched":  [
+                                                       "/AIOS-SUITE-T5-P5-CTRL-EQ",
+                                                       "/AIOS-SUITE-T5-P5-EQ1",
+                                                       "/AIOS-SUITE-T5-P5-BP1"
+                                                   ],
+                                     "geometry":  "E3D 实测（p5-01/06/07，BBLOCK 7 成员全解析）：FLRCOV、LOOP 与子 FLRLAY（FacetGroup p6v24）同步精确 dAABB=(+500.00, 0, 0, +500.00, 0, 0)（176000..178000 -> 176500..178500）；restore 后 0.00 mm 差异。",
+                                     "why":  "补齐 P23 地面铺层 FLRCOV 真实 3D 面片位移真值，实证 0.1.46 按 P23 名单精准拦截刚体便宜路。"
+                                 },
+                      "status":  "macro_ok",
+                      "known_gap":  null,
+                      "evidence":  "T5/t5-gaps5-combined",
+                      "layers":  {
+                                     "tty":  "pass（8000: apply 1184→1186, restore 1187→1189，FC1 E 176000->176500->176000，0 报错）",
+                                     "rvm_truth":  "pass（p5-01/06/07 BBLOCK 7 成员全解析：FLRLAY FacetGroup 精确 +500.00 E，restore 0.00 mm）",
+                                     "replay":  "已产本地 L2 完整断言链 t5-ida-gaps-p5.json（基于 ams8000_0001.final sesno 1209）",
+                                     "l3":  "过（0.1.46 隔离后端 window 1184→1186 与 1187→1189 均精准拦截刚体：rejected=2 [anchor 24384/33597 is a placement-derived noun (FLRCOV); core UPGRPH rebuilds it on POS/ORI (P23, 0x1022EAEE)]，走 ROOM/DETGRP:regen）"
+                                 }
+                  },
+                  {
+                      "id":  "D2-flrlay-thk-change",
+                      "situation":  "用户仅修改 FLRCOV 下 FLRLAY /AIOS-SUITE-T5-P5-FL1 的铺层厚度 FLLTHK（50mm -> 150mm），不动属主 FLRCOV 与 LOOP，然后保存；再改回 50mm 并保存。",
+                      "change_types":  [
+                                           "CT-D2",
+                                           "CT-A4"
+                                       ],
+                      "tickets":  [
+                                      "gen-model#330",
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/flrlay_thk_apply.mac",
+                      "restore":  "ida_gaps/flrlay_thk_restore.mac",
+                      "db":  8000,
+                      "expected_net":  "modified",
+                      "expect":  {
+                                     "sessions":  {
+                                                      "8000":  "apply 1190→1192（导出 1193），restore 1193→1195（导出 1196）"
+                                                  },
+                                     "changed":  [
+                                                     "/AIOS-SUITE-T5-P5-FL1（FLRLAY，=24384/33598）FLLTHK：50mm -> 150mm（同时实证 E3D 3.1 中 FLRLAY 不含 POS/ORI 属性）"
+                                                 ],
+                                     "rebuild":  [
+                                                     "/AIOS-SUITE-T5-P5-RM1 与 /AIOS-SUITE-T5-P5-DG1（FLRLAY 厚度属几何变更，走 regen）"
+                                                 ],
+                                     "remove":  [
+
+                                                ],
+                                     "untouched":  [
+                                                       "/AIOS-SUITE-T5-P5-CTRL-EQ",
+                                                       "/AIOS-SUITE-T5-P5-EQ1",
+                                                       "/AIOS-SUITE-T5-P5-BP1"
+                                                   ],
+                                     "geometry":  "E3D 实测（p5-07/08/09，BBLOCK 7 成员全解析）：仅 /AIOS-SUITE-T5-P5-FL1（FacetGroup p6v24）顶高精确 dAABB=(0, 0, 0, 0, 0, +100.00)（z_max 50.00 -> 150.00 mm），其余 6 成员 0 变化；restore 后 0.00 mm 差异。",
+                                     "why":  "闭环 #330 标题最后一项名词 FLRLAY：实证 FLRLAY 无 POS/ORI（不会独立落入纯位姿窗），且其 FLLTHK 改厚在 E3D RVM 精确反映 +100 mm 并在 0.1.46 稳定走 regen。"
+                                 },
+                      "status":  "macro_ok",
+                      "known_gap":  null,
+                      "evidence":  "T5/t5-gaps5-combined",
+                      "layers":  {
+                                     "tty":  "pass（8000: apply 1190→1192, restore 1193→1195，FL1 FLLTHK 50->150->50，0 报错）",
+                                     "rvm_truth":  "pass（p5-07/08/09 BBLOCK 7 成员全解析：FL1 z_max 50.00->150.00->50.00 mm）",
+                                     "replay":  "已产本地 L2 完整断言链 t5-ida-gaps-p5.json（基于 ams8000_0001.final sesno 1209）",
+                                     "l3":  "过（0.1.46 隔离后端 window 1190→1191 与 1193→1195 均触发 ROOM/DETGRP:regen、rejected=2，无误走刚体）"
+                                 }
+                  },
+                  {
+                      "id":  "D2-wlopen-move",
+                      "situation":  "用户仅修改 CTWALL->WLFEAT 下墙开孔 WLOPEN /AIOS-SUITE-T5-P5-WLO1 的沿墙位置 ZDIST（1000mm -> 1800mm），不动宿主 CTWALL 与 RPATH，然后保存；再改回 1000mm 并保存。",
+                      "change_types":  [
+                                           "CT-D2",
+                                           "CT-D3",
+                                           "CT-A4"
+                                       ],
+                      "tickets":  [
+                                      "gen-model#330",
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/wlopen_move_apply.mac",
+                      "restore":  "ida_gaps/wlopen_move_restore.mac",
+                      "db":  8000,
+                      "expected_net":  "modified",
+                      "expect":  {
+                                     "sessions":  {
+                                                      "8000":  "apply 1196→1198（导出 1199），restore 1199→1201（导出 1202）"
+                                                  },
+                                     "changed":  [
+                                                     "/AIOS-SUITE-T5-P5-WLO1（WLOPEN，=24384/33571）ZDIST：1000mm -> 1800mm（世界位置 E 181000 -> E 181800）"
+                                                 ],
+                                     "rebuild":  [
+                                                     "/AIOS-SUITE-T5-P5-WST（墙开孔 WLOPEN 移位必须触发宿主 CTWALL 所在根 regen，禁走刚体）"
+                                                 ],
+                                     "remove":  [
+
+                                                ],
+                                     "untouched":  [
+                                                       "/AIOS-SUITE-T5-P5-CTRL-EQ",
+                                                       "/AIOS-SUITE-T5-P5-EQ1",
+                                                       "/AIOS-SUITE-T5-P5-BP1"
+                                                   ],
+                                     "geometry":  "E3D 实测（p5-05/10/11，SITE 21 成员全解析）：WLOPEN 与其子 RPATH translation 精确平移 +800.00 mm E（[181000,60100,500] -> [181800,60100,500]），其余对照区 0 变化；restore 后 0.00 mm 差异。",
+                                     "why":  "补齐 #330 验收项 3 全仓首个墙开孔 WLOPEN 位移用例，验证开孔沿墙平移触发宿主根 regen 且拒绝刚体。"
+                                 },
+                      "status":  "macro_ok",
+                      "known_gap":  null,
+                      "evidence":  "T5/t5-gaps5-combined",
+                      "layers":  {
+                                     "tty":  "pass（8000: apply 1196→1198, restore 1199→1201，WLO1 ZDIST 1000->1800->1000，0 报错）",
+                                     "rvm_truth":  "pass（p5-05/10/11 SITE 21 成员全解析：WLO1 & RPATH 精确 +800.00 E，restore 0.00 mm）",
+                                     "replay":  "已产本地 L2 完整断言链 t5-ida-gaps-p5.json（基于 ams8000_0001.final sesno 1209）",
+                                     "l3":  "过（0.1.46 隔离后端 window 1196→1197 与 1199→1200 均触发宿主 STRU 24384/33564:regen、rejected=1，未误走刚体）"
+                                 }
+                  },
+                  {
+                      "id":  "D2-bpopen-move",
+                      "situation":  "用户仅修改带完整 RPATH 的 BPANEL->BPFEAT 下折板开孔 BPOPEN /AIOS-SUITE-T5-P5-BPO1 的沿板位置 ZDIST（800mm -> 1500mm），不动宿主 BPANEL，然后保存；再改回 800mm 并保存。",
+                      "change_types":  [
+                                           "CT-D2",
+                                           "CT-D3",
+                                           "CT-A4"
+                                       ],
+                      "tickets":  [
+                                      "gen-model#330",
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/bpopen_move_apply.mac",
+                      "restore":  "ida_gaps/bpopen_move_restore.mac",
+                      "db":  8000,
+                      "expected_net":  "modified",
+                      "expect":  {
+                                     "sessions":  {
+                                                      "8000":  "apply 1202→1204（导出 1205），restore 1205→1207（导出 1208）"
+                                                  },
+                                     "changed":  [
+                                                     "/AIOS-SUITE-T5-P5-BPO1（BPOPEN，=24384/33584）ZDIST：800mm -> 1500mm（世界位置 E 186800 -> E 187500）"
+                                                 ],
+                                     "rebuild":  [
+                                                     "/AIOS-SUITE-T5-P5-BST 与 /AIOS-SUITE-T5-P5-BFR（折板开孔 BPOPEN 移位必须触发宿主 BPANEL 所在根 regen，禁走刚体）"
+                                                 ],
+                                     "remove":  [
+
+                                                ],
+                                     "untouched":  [
+                                                       "/AIOS-SUITE-T5-P5-CTRL-EQ",
+                                                       "/AIOS-SUITE-T5-P5-EQ1",
+                                                       "/AIOS-SUITE-T5-P5-CW1"
+                                                   ],
+                                     "geometry":  "E3D 实测（p5-11/12/13，SITE 21 成员全解析）：宿主 BPANEL 具完整 FacetGroup（[186000,59950,0]..[189500,60050,2500]），BPOPEN 与子 RPATH translation 精确平移 +700.00 mm E（[186800,60000,400] -> [187500,60000,400]）；restore 后 0.00 mm 差异。",
+                                     "why":  "补齐 #330 验收项 3 全仓首个折板开孔 BPOPEN 位移用例，同时以带完整 RPATH 的实体 BPANEL 在 0.1.46 上验证真实几何重生成（g=1->1）与 ZDIS 拒绝刚体便宜路。"
+                                 },
+                      "status":  "macro_ok",
+                      "known_gap":  null,
+                      "evidence":  "T5/t5-gaps5-combined",
+                      "layers":  {
+                                     "tty":  "pass（8000: apply 1202→1204, restore 1205→1207，BPO1 ZDIST 800->1500->800，0 报错）",
+                                     "rvm_truth":  "pass（p5-11/12/13 SITE 21 成员全解析：BPO1 & RPATH 精确 +700.00 E，restore 0.00 mm）",
+                                     "replay":  "已产本地 L2 完整断言链 t5-ida-gaps-p5.json（基于 ams8000_0001.final sesno 1209）",
+                                     "l3":  "过（0.1.46 隔离后端 window 1202→1204 与 1205→1206 均精确拒绝刚体 [24384/33584: AttributesModified: ZDIS 变了] 并触发 STRU/FRMW:regen 真实实体重生成 g=1->1）"
+                                 }
+                  }
+              ],
+    "replay_windows":  {
+                           "note":  "复用第六批终稿 ams8000_0001.final（sesno 1209）切两组复合并窗，并关联仓库既有 CT-W6 真合并会话链回放窗 ams7741-merge-window（INC-T04）。",
+                           "windows":  [
+                                           {
+                                               "id":  "W2-a13-secondary-lists-merged",
+                                               "shape":  "GROU GADD/GREM 次级列表与 GPSET/GPITEM 二级层级四次保存并成一窗（净效果为零）",
+                                               "from":  "ida_gaps/grou_secondary_add_apply.mac",
+                                               "to":  "ida_gaps/gpset_gpitem_restore.mac",
+                                               "change_types":  [
+                                                                    "CT-W2",
+                                                                    "CT-W1",
+                                                                    "CT-A13"
+                                                                ],
+                                               "tickets":  [
+                                                               "gen-model#328"
+                                                           ],
+                                               "expect":  {
+                                                              "sessions":  {
+                                                                               "8000":  "1173 → 1184（跨 GROU 与 GPSET 两对 apply/restore 并窗）"
+                                                                           },
+                                                              "rebuild":  [
+
+                                                                          ],
+                                                              "remove":  [
+
+                                                                         ],
+                                                              "untouched":  [
+                                                                                "/AIOS-SUITE-T5-P5-CTRL-EQ",
+                                                                                "/AIOS-SUITE-T5-P5-EQ1",
+                                                                                "/AIOS-SUITE-T5-P5-EQ2"
+                                                                            ],
+                                                              "why":  "两类次级列表往返并窗净值为零，验证全程 DESI 零重建且与基线 1173 全等。"
+                                                          },
+                                               "status":  "macro_ok"
+                                           },
+                                           {
+                                               "id":  "W2-p5-flrcov-openings-merged",
+                                               "shape":  "FLRCOV、FLRLAY、WLOPEN、BPOPEN 四组 apply+restore 并成一窗（净效果为零）",
+                                               "from":  "ida_gaps/flrcov_move_apply.mac",
+                                               "to":  "ida_gaps/bpopen_move_restore.mac",
+                                               "change_types":  [
+                                                                    "CT-W2",
+                                                                    "CT-W1",
+                                                                    "CT-D2",
+                                                                    "CT-D3"
+                                                                ],
+                                               "tickets":  [
+                                                               "gen-model#330",
+                                                               "gen-model#328"
+                                                           ],
+                                               "expect":  {
+                                                              "sessions":  {
+                                                                               "8000":  "1184 → 1208（跨 4 对 apply/restore 共 8 次写并窗）"
+                                                                           },
+                                                              "rebuild":  [
+
+                                                                          ],
+                                                              "remove":  [
+
+                                                                         ],
+                                                              "untouched":  [
+                                                                                "/AIOS-SUITE-T5-P5-CTRL-EQ",
+                                                                                "/AIOS-SUITE-T5-P5-FL1",
+                                                                                "/AIOS-SUITE-T5-P5-CW1",
+                                                                                "/AIOS-SUITE-T5-P5-BP1"
+                                                                            ],
+                                                              "why":  "#330 铺层与两类开孔往返并窗净值为零，验证终态与基线 1173 0.00 mm 一致。"
+                                                          },
+                                               "status":  "macro_ok"
+                                           },
+                                           {
+                                               "id":  "W6-ams7741-merge-window",
+                                               "shape":  "真 E3D MERGE CHANGES 合并会话链（ams7741_0001 链 {1,2,76..91}，3..75 并入 76）下 seed 被并水位 75 的窗口基锚滑动与 ModelOnly 启动退化（因 MERGE CHANGES 需独立 adm.exe 执行且会改写历史页，由仓库既有真合并链夹具承载）",
+                                               "change_types":  [
+                                                                    "CT-W6"
+                                                                ],
+                                               "tickets":  [
+                                                               "gen-model#328"
+                                                           ],
+                                               "replay":  "ams7741-merge-window",
+                                               "expect":  {
+                                                              "sessions":  {
+                                                                               "7741":  "基线 2，seed 水位 75 推至 77（锚滑至留存会话 2 折叠重报 +18~2 并触发比例护栏）与停机推至 91（ModelOnly Exact(75) fell_back 全根重排）"
+                                                                           },
+                                                              "rebuild":  [
+                                                                              "ams7741 被并区间折叠重报的全部变动根（added=18 modified=2）"
+                                                                          ],
+                                                              "remove":  [
+
+                                                                         ],
+                                                              "untouched":  [
+                                                                                "db8000 / db7998 等其余未并会话设计库"
+                                                                            ],
+                                                              "why":  "登记仓库已有 CT-W6（INC-T04）真 MERGE CHANGES 合并链回放窗，闭环覆盖表 CT-W6 跟踪并明确 adm.exe 边界。"
+                                                          },
+                                               "status":  "macro_ok",
+                                               "layers":  {
+                                                              "plan":  "过（resolve_window_anchors 锚滑至留存会话 2，单测 a_merged_base_session_slides_the_window_open 已钉）",
+                                                              "replay":  "过（仓库既有回放用例 ams7741-merge-window，INC-T04 已于 2026-11-17 实证通过）"
+                                                          }
+                                           }
+                                       ]
+                       }
+}

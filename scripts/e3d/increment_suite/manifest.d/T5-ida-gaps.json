@@ -1,0 +1,419 @@
+{
+    "version":  1,
+    "owner":  "T5",
+    "topic":  "ida-gaps",
+    "copy":  "ams",
+    "mdb":  "/ALL",
+    "sites":  [
+                  "/AIOS-SUITE-T5-IDA"
+              ],
+    "setup":  [
+                  "ida_gaps/setup.mac"
+              ],
+    "teardown":  [
+                     "ida_gaps/teardown.mac"
+                 ],
+    "description":  "基于 Core3D.dll / core.dll ida-bridge 逆向取证（2026-11-20，见 GitHub #328/#329/#330）补齐的增量更新测试案例：覆盖支管纯重排、容器移位触发跨根结构连接级联、SJOI.JFRE 同窗自动写回 DELP、GENSEC 脊线点位移、VDESDL 删空自动删宿主、CT-A2 属性与 CT-A12 属性规则变更。全部使用 run-owned 自建/副本元素，不修改生产元素；已于 2026-11-20 在 AMS 私有副本 E3D 3.1 TTY 全量跑通并导出改前/改后/还原三态 RVM 真值，且已归档 db8000 终稿（sesno 1225）供 L2 回放使用。",
+    "cases":  [
+                  {
+                      "id":  "S6-bran-reorder",
+                      "situation":  "用户在支管成员表里纯重排两个管件次序（REORDER M4 BEFORE M3），不增删成员、不改单个成员属性，然后保存；再放回原位并保存。",
+                      "change_types":  [
+                                           "CT-S6",
+                                           "CT-D1"
+                                       ],
+                      "tickets":  [
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/bran_reorder_apply.mac",
+                      "restore":  "ida_gaps/bran_reorder_restore.mac",
+                      "db":  8000,
+                      "expected_net":  "modified",
+                      "expect":  {
+                                     "sessions":  {
+                                                      "8000":  "apply 1180→1182（存盘 + QUIT），restore 1183→1185"
+                                                  },
+                                     "changed":  [
+                                                     "/AIOS-SUITE-T5-BRAN-R 成员次序：3=M3,4=M4 -\u003e 3=M4,4=M3（仅换序、无增删）"
+                                                 ],
+                                     "rebuild":  [
+                                                     "/AIOS-SUITE-T5-BRAN-R（MembersChanged 纯换序，路由容器整链重算）"
+                                                 ],
+                                     "remove":  [
+
+                                                ],
+                                     "untouched":  [
+                                                       "/AIOS-SUITE-T5-CTRL-EQ",
+                                                       "/AIOS-SUITE-T5-SJ-A",
+                                                       "/AIOS-SUITE-T5-SJ-B"
+                                                   ],
+                                     "geometry":  "E3D 实测：M3/M4 为显式 FTUB，世界坐标不变，前/后/还原 56 成员 44 几何 AABB 差异 0；Q MEMB 顺序翻转为 M4 在 M3 前、restore 恢复原序。",
+                                     "why":  "Core3D.dll descases/VDESR1（0x101F27F2）在 PreReorderElement 特判 BRAN 属主；2026-11-20 实测确认 PML `REORDER \u003c成员\u003e BEFORE/AFTER \u003c成员\u003e` 在 BRAN 上直接成立（订正 2026-10-28 旧探针结论）。"
+                                 },
+                      "status":  "macro_ok",
+                      "known_gap":  null,
+                      "evidence":  "T5/20261120-192259-t5-7cases-rvm",
+                      "layers":  {
+                                     "tty":  "pass（8000: apply 1180→1182, restore 1183→1185；Q MEMB 翻转并复原）",
+                                     "rvm_truth":  "pass（export 01/03/05：56 成员 44 几何全解析、0 unresolved，前/后/还原 AABB 差 0.00 mm）",
+                                     "replay":  "待接（已留存 ams8000_0001.sesno1225 终稿）",
+                                     "l3":  "过（0.1.46 隔离后端实时跟库 1174→1176：BRAN 24384/33561 走 regen，拒绝刚体便宜路 MembersChanged 成员次序变了）"
+                                 }
+                  },
+                  {
+                      "id":  "D5-stru-move-cross-frmw",
+                      "situation":  "两个独立 STRU 根下的立杆（SNOD-\u003eSJOI）与横杆（SCTN）经 SJOI.CREF \u003c-\u003e SCTN.JOIS 互指；用户只平移立杆所在的容器 STRU（BY E 500），不动任何子件记录，然后保存；再写回原位并保存。",
+                      "change_types":  [
+                                           "CT-D5",
+                                           "CT-D10",
+                                           "CT-A3"
+                                       ],
+                      "tickets":  [
+                                      "gen-model#329",
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/stru_move_cross_frmw_apply.mac",
+                      "restore":  "ida_gaps/stru_move_cross_frmw_restore.mac",
+                      "db":  8000,
+                      "expected_net":  "modified",
+                      "expect":  {
+                                     "sessions":  {
+                                                      "8000":  "apply 1186→1188，restore 1189→1191"
+                                                  },
+                                     "changed":  [
+                                                     "/AIOS-SUITE-T5-SJ-A：POS E 144000 -\u003e E 144500（子孙 SC2/SN1/SJ1/BO1 自身记录未写，跨根横杆 SC1 属主为 /AIOS-SUITE-T5-SJ-B-FR1）"
+                                                 ],
+                                     "rebuild":  [
+                                                     "/AIOS-SUITE-T5-SJ-A（移动容器整棵子树东移 500 mm）",
+                                                     "/AIOS-SUITE-T5-SJ-B（跨根横杆 SC1 经 SJOI.CREF \u003c-\u003e SCTN.JOIS 级联重算）"
+                                                 ],
+                                     "remove":  [
+
+                                                ],
+                                     "untouched":  [
+                                                       "/AIOS-SUITE-T5-CTRL-EQ",
+                                                       "/AIOS-SUITE-T5-JFRE",
+                                                       "/AIOS-SUITE-T5-GENSEC"
+                                                   ],
+                                     "geometry":  "E3D RVM 实测坐实 #329：apply 后 SJ-A 下 4 件（SC2/SN1/SJ1/BO1）均精准东移 +500.0 mm，且**另一根 SJ-B 下的横杆 SC1 端切 AABB 也实测变化**（x_min 144010.09 -\u003e 144009.99，delta=[-0.1,0,0,0,0,0]）；restore 后全部 56 件回到 before（0.00 mm 误差）。",
+                                     "why":  "Core3D.dll change/ADSTCH（0x1022D774）对变更容器整棵子树跑 XTREE 逐个检查结构连接；E3D RVM 实测直接证明容器移位会引发跨根结构连接几何变化（GitHub #329）。"
+                                 },
+                      "status":  "macro_ok",
+                      "known_gap":  null,
+                      "evidence":  "T5/20261120-192259-t5-7cases-rvm",
+                      "layers":  {
+                                     "tty":  "pass（8000: apply 1186→1188, restore 1189→1191）",
+                                     "rvm_truth":  "pass（export 05/07/09：apply 5 件变——SJ-A 子树 4 件 +500.0 E + 跨根 SJ-B 下 SC1 x_min -0.10 mm；restore 与 before 0 差异）",
+                                     "replay":  "待接（已留存 ams8000_0001.sesno1225 终稿）",
+                                     "l3":  "已知缺口（0.1.46 隔离后端 1172→1174：model_structural_connection_cascade=false，SJ-B-FR1 仅靠同库 E3D 回写 CACHID cache_stamp=4 兜底进 regen，跨库/结构级联主路未触发，见 #329）"
+                                 }
+                  },
+                  {
+                      "id":  "D5-sjoi-jfre-delp",
+                      "situation":  "用户把截面关节 SJOI 的自由节点开关 JFRE 从 FALSE 改为 TRUE（E3D 钩子同窗自动计算并写回 DELP），然后保存；再恢复 JFRE FALSE 与 DELP E 0 N 0 U 0 并保存。",
+                      "change_types":  [
+                                           "CT-D5",
+                                           "CT-A2",
+                                           "CT-A9",
+                                           "CT-A4"
+                                       ],
+                      "tickets":  [
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/sjoi_jfre_apply.mac",
+                      "restore":  "ida_gaps/sjoi_jfre_restore.mac",
+                      "db":  8000,
+                      "expected_net":  "modified",
+                      "expect":  {
+                                     "sessions":  {
+                                                      "8000":  "apply 1192→1194，restore 1195→1197"
+                                                  },
+                                     "changed":  [
+                                                     "/AIOS-SUITE-T5-JFRE-FR1-SC2-SN1-SJ1：Jfree false -\u003e true，且 E3D 同窗自动写回 Delposition E 0mm N 0mm U 0mm -\u003e E 0mm S 24mm U 0mm"
+                                                 ],
+                                     "rebuild":  [
+                                                     "/AIOS-SUITE-T5-JFRE（关节 SJOI 及关联立杆/横杆按同窗 JFRE + DELP 变化重算）"
+                                                 ],
+                                     "remove":  [
+
+                                                ],
+                                     "untouched":  [
+                                                       "/AIOS-SUITE-T5-CTRL-EQ",
+                                                       "/AIOS-SUITE-T5-SJ-A",
+                                                       "/AIOS-SUITE-T5-GENSEC"
+                                                   ],
+                                     "geometry":  "E3D RVM 实测：前/后/还原 56 成员 44 几何世界 AABB 保持不变（差 0.00 mm），与 Core3D 规则 V 设计语义一致（折算 DELP S 24mm 保持关节原地不动）。",
+                                     "why":  "Core3D.dll descases/VDESPT（0x101F33A9）规则 V 实证：只写 JFRE TRUE（DCHC=0 / CT-A2），E3D 同窗自动折算并回写 DELP = S 24mm + PLCDEL()。"
+                                 },
+                      "status":  "macro_ok",
+                      "known_gap":  null,
+                      "evidence":  "T5/20261120-192259-t5-7cases-rvm",
+                      "layers":  {
+                                     "tty":  "pass（8000: apply 1192→1194, restore 1195→1197；实测 JFRE TRUE 自动回写 DELP S 24mm）",
+                                     "rvm_truth":  "pass（export 09/11/13：前/后/还原世界 AABB 0 差异，验证折算保持原地）",
+                                     "replay":  "待接（已留存 ams8000_0001.sesno1225 终稿）",
+                                     "l3":  "过（0.1.46 隔离后端实时跟库 1172→1174：STRU/FRMW 走 regen，拒绝刚体 AttributesModified DELP/JFRE 变了）"
+                                 }
+                  },
+                  {
+                      "id":  "D7-gensec-spine-move",
+                      "situation":  "用户只移动 GENSEC 名下脊线 SPINE 的端点 POINSP2（BY U 300），不改 GENSEC 自身属性，然后保存；再下移 300 复原并保存。",
+                      "change_types":  [
+                                           "CT-D7",
+                                           "CT-A3"
+                                       ],
+                      "tickets":  [
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/gensec_spine_move_apply.mac",
+                      "restore":  "ida_gaps/gensec_spine_move_restore.mac",
+                      "db":  8000,
+                      "expected_net":  "modified",
+                      "expect":  {
+                                     "sessions":  {
+                                                      "8000":  "apply 1198→1200，restore 1201→1203"
+                                                  },
+                                     "changed":  [
+                                                     "/AIOS-SUITE-T5-GENSEC-POINSP2：局部 U 260mm -\u003e 560mm（世界 U 200mm -\u003e 500mm）；宿主 GE2 Cutlength 260mm -\u003e 560mm"
+                                                 ],
+                                     "rebuild":  [
+                                                     "/AIOS-SUITE-T5-GENSEC（现算标架级联：宿主 GENSEC 与其下 datum/FIXING 整棵子树重建，拒走刚体便宜路）"
+                                                 ],
+                                     "remove":  [
+
+                                                ],
+                                     "untouched":  [
+                                                       "/AIOS-SUITE-T5-CTRL-EQ",
+                                                       "/AIOS-SUITE-T5-JFRE",
+                                                       "/AIOS-SUITE-T5-PRUNE"
+                                                   ],
+                                     "geometry":  "E3D RVM 实测：仅 /AIOS-SUITE-T5-GENSEC-FR1-GE2 变化，世界 AABB [151939.69,43965.3,-60.0..151999.69,44025.3,200.0] -\u003e z_max 500.0（delta=[0,0,0,0,0,+300.0]）；restore 回到 before（0.00 mm）。",
+                                     "why":  "填补总表 CT-D7（现算标架 / GENSEC SPINE 脊线输入级联）宏对空白，同时验证点容器修改拒走刚体前移便宜路。"
+                                 },
+                      "status":  "macro_ok",
+                      "known_gap":  null,
+                      "evidence":  "T5/20261120-192259-t5-7cases-rvm",
+                      "layers":  {
+                                     "tty":  "pass（8000: apply 1198→1200, restore 1201→1203；GE2 Cutlength 260-\u003e560-\u003e260）",
+                                     "rvm_truth":  "pass（export 13/15/17：apply 仅 GE2 z_max +300.0 mm；restore 与 before 0 差异）",
+                                     "replay":  "待接（已留存 ams8000_0001.sesno1225 终稿）",
+                                     "l3":  "过（0.1.46 隔离后端实时跟库 1174→1176：STRU/FRMW 走 regen，拒绝刚体 anchor under structural member GENSEC rule M）"
+                                 }
+                  },
+                  {
+                      "id":  "D7-fixing-delete-auto-prune",
+                      "situation":  "用户删除 GENSEC-\u003eJLDATU-\u003ePLDATU 下唯一的 FIXING 成员，触发 E3D 同会话自动清理变空的 PLDATU / JLDATU，然后保存；restore 腿删掉重建该 STRU 复原。",
+                      "change_types":  [
+                                           "CT-D7",
+                                           "CT-S3",
+                                           "CT-D5"
+                                       ],
+                      "tickets":  [
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/fixing_prune_apply.mac",
+                      "restore":  "ida_gaps/fixing_prune_restore.mac",
+                      "db":  8000,
+                      "expected_net":  "deleted",
+                      "expect":  {
+                                     "sessions":  {
+                                                      "8000":  "apply 1204→1206，restore 1207→1208"
+                                                  },
+                                     "changed":  [
+                                                     "仅执行 DELETE FIXING，E3D 同会话自动删除空 PLDATU 与空 JLDATU，且横杆 GE1 的 Joistart 自动清空为 Nulref"
+                                                 ],
+                                     "rebuild":  [
+                                                     "/AIOS-SUITE-T5-PRUNE（宿主 GENSEC GE2 与原被接横杆 GE1 重算）"
+                                                 ],
+                                     "remove":  [
+                                                    "/AIOS-SUITE-T5-PRUNE-FR1-GE2-JL1",
+                                                    "/AIOS-SUITE-T5-PRUNE-FR1-GE2-JL1-PL1",
+                                                    "/AIOS-SUITE-T5-PRUNE-FR1-GE2-JL1-PL1-FI1"
+                                                ],
+                                     "untouched":  [
+                                                       "/AIOS-SUITE-T5-CTRL-EQ",
+                                                       "/AIOS-SUITE-T5-GENSEC"
+                                                   ],
+                                     "geometry":  "E3D RVM 实测：apply 后 56-\u003e53 成员、44-\u003e37 几何，恰好移除 JL1 / PL1 / FI1 三件；restore 重建后回到 56 成员 44 几何，与 before AABB 差 0.00 mm。",
+                                     "why":  "Core3D.dll descases/VDESDL（0x101F1B24）实证：删空子件使 FIXING/JLDATU/PLDATU 成员数 MCOU==0 时，E3D 同会话自动 ELDEL 删掉两级空宿主。"
+                                 },
+                      "status":  "macro_ok",
+                      "known_gap":  null,
+                      "evidence":  "T5/20261120-192259-t5-7cases-rvm",
+                      "layers":  {
+                                     "tty":  "pass（8000: apply 1204→1206, restore 1207→1208；GE2 仅剩 SPINE，GE1 Joistart 清为 Nulref）",
+                                     "rvm_truth":  "pass（export 17/19/21：apply 56-\u003e53 成员移除 JL1/PL1/FI1 共 7 几何；restore 与 before 0 差异）",
+                                     "replay":  "待接（已留存 ams8000_0001.sesno1225 终稿）",
+                                     "l3":  "过（0.1.46 隔离后端实时跟库 1176→1178：+0 ~4 -3，STRU/FRMW 均走 regen，拒绝刚体便宜路 CACHID/JOIS 变了）"
+                                 }
+                  },
+                  {
+                      "id":  "A2-gtyp-attr-change",
+                      "situation":  "用户只修改 PANE 的 GTYP 属性（PLAT -\u003e WALL，字典 DCHC=0 但属于生成器读集），然后保存；再改回 PLAT 并保存。",
+                      "change_types":  [
+                                           "CT-A2"
+                                       ],
+                      "tickets":  [
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/gtyp_attr_apply.mac",
+                      "restore":  "ida_gaps/gtyp_attr_restore.mac",
+                      "db":  8000,
+                      "expected_net":  "modified",
+                      "expect":  {
+                                     "sessions":  {
+                                                      "8000":  "apply 1209→1211，restore 1212→1214"
+                                                  },
+                                     "changed":  [
+                                                     "/AIOS-SUITE-T5-A2-PANE：Gtype PLAT -\u003e WALL -\u003e PLAT"
+                                                 ],
+                                     "rebuild":  [
+                                                     "/AIOS-SUITE-T5-A2-STRU（GTYP 在 generation_read_set 中，过不了 unread_attribute 门，必须上卷重算）"
+                                                 ],
+                                     "remove":  [
+
+                                                ],
+                                     "untouched":  [
+                                                       "/AIOS-SUITE-T5-CTRL-EQ",
+                                                       "/AIOS-SUITE-T5-EQ-RULE"
+                                                   ],
+                                     "geometry":  "E3D RVM 实测：PANE AABB [160000.0,44000.0,0.0..162000.0,45000.0,200.0] 前/后/还原不变；验证 gen-model 侧不误跳过 CT-A2。",
+                                     "why":  "填补总表 CT-A2（DCHC=0 但生成器读取属性）的 E3D 宏对空白。"
+                                 },
+                      "status":  "macro_ok",
+                      "known_gap":  null,
+                      "evidence":  "T5/20261120-192259-t5-7cases-rvm",
+                      "layers":  {
+                                     "tty":  "pass（8000: apply 1209→1211, restore 1212→1214；Gtype PLAT-\u003eWALL-\u003ePLAT）",
+                                     "rvm_truth":  "pass（export 21/23/25：前/后/还原 56 成员 AABB 差 0.00 mm）",
+                                     "replay":  "待接（已留存 ams8000_0001.sesno1225 终稿）",
+                                     "l3":  "过（0.1.46 隔离后端实时跟库 1176→1178：STRU/FRMW 走 regen，GTYP 未被 DCHC=0 元数据门误过滤，拒绝刚体 AttributesModified GTYP 变了）"
+                                 }
+                  },
+                  {
+                      "id":  "A12-attr-rule-set",
+                      "situation":  "用户给 BOX 的 XLEN 挂一条等值属性规则 RULE SET XLEN (2000)（XLEN 值仍为 2000、几何不变），然后保存；再用 RULE DELETE XLEN 清除该规则并保存。",
+                      "change_types":  [
+                                           "CT-A12"
+                                       ],
+                      "tickets":  [
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/attr_rule_set_apply.mac",
+                      "restore":  "ida_gaps/attr_rule_set_restore.mac",
+                      "db":  8000,
+                      "expected_net":  "modified",
+                      "expect":  {
+                                     "sessions":  {
+                                                      "8000":  "apply 1215→1217，restore 1221→1223（修正 RULE DELETE XLEN 后复跑）"
+                                                  },
+                                     "changed":  [
+                                                     "/AIOS-SUITE-T5-BOX-RULE：Rules none -\u003e XLEN Static Rule ( 2000 ) -\u003e none，Xlength 恒为 2000mm"
+                                                 ],
+                                     "rebuild":  [
+                                                     "/AIOS-SUITE-T5-EQ-RULE（待回放坐实规则字节落入 opaque/ATT_RATS 时是保守重算还是跳过）"
+                                                 ],
+                                     "remove":  [
+
+                                                ],
+                                     "untouched":  [
+                                                       "/AIOS-SUITE-T5-CTRL-EQ",
+                                                       "/AIOS-SUITE-T5-A2-STRU"
+                                                   ],
+                                     "geometry":  "E3D RVM 实测：BOX-RULE [163000.0,43500.0,-250.0..165000.0,44500.0,250.0] 前/后/还原不变（差 0.00 mm）。",
+                                     "why":  "填补总表 CT-A12（属性规则变更，core.dll rulesChangedBetween 0x594CB70 / ATT_RATS / ATT_RATM / ATT_RREF）空白；实测确认挂规则用 `RULE SET XLEN (2000)`、清规则用 `RULE DELETE XLEN`。"
+                                 },
+                      "status":  "macro_ok",
+                      "known_gap":  null,
+                      "evidence":  "T5/20261120-192259-t5-7cases-rvm + T5/20261120-193043-rule-restore-and-teardown",
+                      "layers":  {
+                                     "tty":  "pass（apply 1215→1217；restore 修正 RULE DELETE XLEN 后 1221→1223 全过，Q RULE XLEN 回到 none）",
+                                     "rvm_truth":  "pass（export 25/27 及 restore 后 export 02：56 成员 AABB 差 0.00 mm）",
+                                     "replay":  "待接（已留存 ams8000_0001.sesno1225 终稿）",
+                                     "l3":  "过（0.1.46 隔离后端实时跟库 1178→1179：EQUI 24384/33623 走 regen，RULE SET XLEN 按属性哈希 #FFF3A00C 触发未漏掉）"
+                                 }
+                  }
+              ],
+    "chains":  [
+
+               ],
+    "probes":  [
+                   {
+                       "macro":  "ida_gaps/probe_ams_targets.mac",
+                       "no_savework":  true,
+                       "purpose":  "只读探针（ONERROR CONTINUE、不存盘）：2026-11-20 实测（T5/20261120-191755-probe-setup-baseline）：AMS /ALL 含 137 个真实 CMPF（如 ACCOM/DESI 下 GWALL 的 /1RS03LL0012T-2、/1RS03TT0046T），POHE/POLYHE/DOOR/WINDOW/RAIL/HRPOST/HRGATE/KICKPL/STRFLT/FLRCOV/CTSUPP/FURNIT/WLOPEN/BPOPEN/PLOPEN/SUBCOM 均为 0。"
+                   }
+               ],
+    "replay_windows":  {
+                           "note":  "复用 T5 第一批终稿 ams8000_0001.sesno1225 直接切窗，覆盖跨多会话净抵消与删后重建并窗（CT-W2）。",
+                           "windows":  [
+                                           {
+                                               "id":  "W2-stru-cross-frmw-merged",
+                                               "shape":  "容器 STRU 跨根移位后移回原位，两次保存并成一窗（净效果为零）",
+                                               "from":  "ida_gaps/stru_move_cross_frmw_apply.mac",
+                                               "to":  "ida_gaps/stru_move_cross_frmw_restore.mac",
+                                               "change_types":  [
+                                                                    "CT-W2",
+                                                                    "CT-D5",
+                                                                    "CT-D10"
+                                                                ],
+                                               "tickets":  [
+                                                               "gen-model#329",
+                                                               "gen-model#328"
+                                                           ],
+                                               "expect":  {
+                                                              "sessions":  {
+                                                                               "8000":  "1186 → 1192（跨 apply 1187 与 restore 1190 并窗）"
+                                                                           },
+                                                              "rebuild":  [
+
+                                                                          ],
+                                                              "remove":  [
+
+                                                                         ],
+                                                              "untouched":  [
+                                                                                "/AIOS-SUITE-T5-CTRL-EQ",
+                                                                                "/AIOS-SUITE-T5-SJ-A",
+                                                                                "/AIOS-SUITE-T5-SJ-B"
+                                                                            ],
+                                                              "why":  "STRU SJ-A 平移 +500 E 再写回原位，净窗口两端坐标一致；验证 #329 容器移位级联在净抵消窗下不产生残余漂移。"
+                                                          },
+                                               "status":  "macro_ok"
+                                           },
+                                           {
+                                               "id":  "W2-fixing-prune-roundtrip-merged",
+                                               "shape":  "删除 FIXING 触发 VDESDL 自动删空宿主再重建复原，并成一窗（同名换 refno）",
+                                               "from":  "ida_gaps/fixing_prune_apply.mac",
+                                               "to":  "ida_gaps/fixing_prune_restore.mac",
+                                               "change_types":  [
+                                                                    "CT-W2",
+                                                                    "CT-S4",
+                                                                    "CT-D7"
+                                                                ],
+                                               "tickets":  [
+                                                               "gen-model#328"
+                                                           ],
+                                               "expect":  {
+                                                              "sessions":  {
+                                                                               "8000":  "1204 → 1209（跨 apply 1205 与 restore 1207 并窗）"
+                                                                           },
+                                                              "rebuild":  [
+                                                                              "/AIOS-SUITE-T5-PRUNE-FR1"
+                                                                          ],
+                                                              "remove":  [
+
+                                                                         ],
+                                                              "untouched":  [
+                                                                                "/AIOS-SUITE-T5-CTRL-EQ",
+                                                                                "/AIOS-SUITE-T5-BRAN-R"
+                                                                            ],
+                                                              "why":  "VDESDL 自动删空 JLDATU/PLDATU 后重建回原几何但新分配 refno（33609 → 33634），并窗检验换号后三态 RVM 仍与基线 0.00 mm 相等。"
+                                                          },
+                                               "status":  "macro_ok"
+                                           }
+                                       ]
+                       },
+    "not_encoded":  [
+
+                    ]
+}

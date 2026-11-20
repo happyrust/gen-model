@@ -1,0 +1,103 @@
+{
+    "version":  1,
+    "owner":  "T5",
+    "topic":  "cata-c1",
+    "copy":  "ams",
+    "mdb":  "/ALL",
+    "sites":  [
+                  "/AIOS-SUITE-T5-C1"
+              ],
+    "setup":  [
+                  "ida_gaps/cata_c1_setup_cata.mac",
+                  "ida_gaps/cata_c1_setup_desi.mac"
+              ],
+    "teardown":  [
+                     "ida_gaps/cata_c1_teardown_desi.mac",
+                     "ida_gaps/cata_c1_teardown_cata.mac"
+                 ],
+    "description":  "目录库真变化增量测试（CT-C1；2026-11-20，见 GitHub #328）：通过 Invoke-SuiteMacro.ps1 -ModuleArgs \u0027-module=81 -modulename=Paragon\u0027 在目录库 5052（CNPESD/CATA）内自建 run-owned 目录件副本 /AIOS-T5-C1-SCOM 与 /AIOS-T5-C1-SPCO，并在设计库 8000 绑定依赖桥架弯头 /AIOS-SUITE-T5-C1-BEND1；仅在 Paragon 修改目录库 5052 的 SCOM.PARA（不动设计库 8000），再于 DESIGN 导出改前/改后/还原三态 RVM 真值，清零全套覆盖表 CT-C1 空白。已归档双库终稿（db5052 sesno 194 + db8000 sesno 1176）。",
+    "cases":  [
+                  {
+                      "id":  "C1-cata-scom-param",
+                      "situation":  "用户在 Paragon 中修改目录库 5052（CNPESD/CATA）里 run-owned 元件 /AIOS-T5-C1-SCOM 的尺寸参数 PARA（宽 50-\u003e150 mm、高 30-\u003e80 mm），设计库 8000 一个字没动，然后保存；再改回原参数并保存。",
+                      "change_types":  [
+                                           "CT-C1",
+                                           "CT-A4",
+                                           "CT-C3"
+                                       ],
+                      "tickets":  [
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/cata_c1_param_apply.mac",
+                      "restore":  "ida_gaps/cata_c1_param_restore.mac",
+                      "db":  5052,
+                      "expected_net":  "modified",
+                      "expect":  {
+                                     "sessions":  {
+                                                      "5052":  "apply 191→192，restore 192→193（仅目录库前进）",
+                                                      "8000":  "1174→1174（设计库零写入）"
+                                                  },
+                                     "changed":  [
+                                                     "db5052 /AIOS-T5-C1-SCOM（=21436/3264）PARA：50 20 200 2.8 10 BOXI 306 30 1.5 12.5 0 -\u003e 150 20 200 2.8 10 BOXI 306 80 1.5 12.5 0"
+                                                 ],
+                                     "rebuild":  [
+                                                     "/AIOS-SUITE-T5-C1-BRAN（设计库 8000 未写入，经 CATA 闭包反查 SPCO -\u003e BEND1 级联重建）"
+                                                 ],
+                                     "remove":  [
+
+                                                ],
+                                     "untouched":  [
+                                                       "/AIOS-SUITE-T5-C1-CTRL-EQ",
+                                                       "/AIOS-SUITE-T5-C1-CTRL-BOX"
+                                                   ],
+                                     "geometry":  "E3D 实测（c1-02 / c1-04 / c1-06，15 成员全解析）：设计库 8000 零写入前提下，仅依赖 /AIOS-T5-C1-SPCO 的 /AIOS-SUITE-T5-C1-BEND1 几何实测变化 dAABB=(-29.05, -40.72, 0.00, +31.14, +42.18, +50.00)（高精确 +50.00 mm、宽增 100 mm），其余 14 成员 0 变化；Paragon 还原 PARA 后全 15 成员 0.00 mm 差异。",
+                                     "why":  "清零全套覆盖表 CT-C1（目录真变化，对应 ADR-071 D1/S4 与 INC-E01~E05）0 宏对空白，以双模块（Paragon db5052 + DESIGN db8000）闭环实证目录修改触发设计侧三态 RVM 几何变化。"
+                                 },
+                      "status":  "macro_ok",
+                      "known_gap":  null,
+                      "evidence":  "T5/20261120-204140-c1-01-setup-cata .. T5/20261120-204425-c1-08-teardown-cata",
+                      "layers":  {
+                                     "tty":  "pass（Paragon 5052: setup 190→191, apply 191→192, restore 192→193, teardown 193→194；DESIGN 8000 期间 1174→1174 零写入）",
+                                     "rvm_truth":  "pass（export c1-02/04/06：仅 BEND1 dAABB=(-29.05,-40.72,0,+31.14,+42.18,+50.00)，restore 0.00 mm）",
+                                     "replay":  "已归档双库终稿（db5052 sesno 194 + db8000 sesno 1176）",
+                                     "l3":  "过（0.1.46 隔离后端实时监听 Paragon 写 db5052 191→192：679ms 自动触发 catalogue_file_advanced，6 节点目录闭包精准反查 1 个依赖根，自动排并跑绿 intent=model_only units=1 BRAN 24384/34393:regen，CTRL-EQ 未触碰）"
+                                 }
+                  }
+              ],
+    "replay_windows":  {
+                           "note":  "复用双库终稿（db5052 sesno 194 + db8000 sesno 1176），验证目录库 apply+restore 并窗净抵消（CT-W2 + CT-C1）。",
+                           "windows":  [
+                                           {
+                                               "id":  "W2-cata-scom-param-merged",
+                                               "shape":  "目录库 5052 中 SCOM.PARA 放大再改回原值，两次保存并成一窗（净效果为零）",
+                                               "from":  "ida_gaps/cata_c1_param_apply.mac",
+                                               "to":  "ida_gaps/cata_c1_param_restore.mac",
+                                               "change_types":  [
+                                                                    "CT-W2",
+                                                                    "CT-C1"
+                                                                ],
+                                               "tickets":  [
+                                                               "gen-model#328"
+                                                           ],
+                                               "expect":  {
+                                                              "sessions":  {
+                                                                               "5052":  "191 → 193（跨 apply 192 与 restore 193 并窗）",
+                                                                               "8000":  "1174（设计库不变）"
+                                                                           },
+                                                              "rebuild":  [
+
+                                                                          ],
+                                                              "remove":  [
+
+                                                                         ],
+                                                              "untouched":  [
+                                                                                "/AIOS-SUITE-T5-C1-CTRL-BOX",
+                                                                                "/AIOS-SUITE-T5-C1-BEND1"
+                                                                            ],
+                                                              "why":  "目录件 PARA 放大再复原并窗后净值为零，依赖该目录件的 DESI 弯头与基线 0.00 mm 相等。"
+                                                          },
+                                               "status":  "macro_ok"
+                                           }
+                                       ]
+                       }
+}
