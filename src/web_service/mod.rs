@@ -27,6 +27,9 @@ pub mod ptset;
 /// 三维校审域（`/api/review/*`、`/api/users/*`、`/api/auth/*`），自 plant-model-gen 移植；
 /// 契约路径由 plant3d-web 写死，不在 `/api/v1` 下（`docs/plans/2026-09-12-review-backend-port-plan.md`）。
 pub mod review;
+/// 构件 → 房间归属（`GET /api/v1/element/rooms`）：把归属口径收到服务端一处，
+/// 客户端不再自己拼 `room_relate` 图查询。
+pub(crate) mod room_membership_api;
 /// 配置向导接口（`/api/v1/setup/*`）与「设置模式」最小启动臂。
 pub mod setup;
 mod ws;
@@ -281,14 +284,7 @@ impl ApiError {
             .is_some()
         {
             Self::service_unavailable("overlay_rejected", message)
-        } else if matches!(
-            error.downcast_ref::<crate::data_interface::direct_store::DirectStoreError>(),
-            Some(
-                crate::data_interface::direct_store::DirectStoreError::NoSuchElement { .. }
-                    | crate::data_interface::direct_store::DirectStoreError::DbNotInMdb { .. }
-                    | crate::data_interface::direct_store::DirectStoreError::InvalidRefNo { .. }
-            )
-        ) {
+        } else if is_missing_element(&error) {
             Self::not_found(message)
         } else if let Some(classified) = error
             .downcast_ref::<crate::data_interface::direct_store::DirectStoreError>()
@@ -307,6 +303,19 @@ impl ApiError {
             Self::coded(StatusCode::INTERNAL_SERVER_ERROR, "internal", message)
         }
     }
+}
+
+/// 「这个元素在本 MDB 里不存在」的三种领域错误（[`ApiError::from_domain`] 据此回 404）。单列出来是给要在业务里
+/// 先分这一类的调用方用（房间归属判 `settled` 时：不存在要上抛 404，别的解不出才折成 `null`），免得再抄一份清单。
+pub(crate) fn is_missing_element(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<crate::data_interface::direct_store::DirectStoreError>(),
+        Some(
+            crate::data_interface::direct_store::DirectStoreError::NoSuchElement { .. }
+                | crate::data_interface::direct_store::DirectStoreError::DbNotInMdb { .. }
+                | crate::data_interface::direct_store::DirectStoreError::InvalidRefNo { .. }
+        )
+    )
 }
 
 /// 跨库依赖取不到时，把「等一等就有」和「等不来」分开。
@@ -700,6 +709,10 @@ async fn serve_with_ready(
             get(handlers::dbnum_model_roots),
         )
         .route("/api/v1/query", post(handlers::query))
+        // 构件 → 房间归属（spec §4.13.8）。归属口径（强度排序、子层聚合、面板在册与否）收到服务端一处：
+        // 客户端自己拼 `room_relate` 图查询要靠 `pe` 记录和 `pe_owner` 边，平表化库里这两张表空或
+        // 不全时恒得空，同一个构件后端答得出、界面显示「无房间归属」。
+        .route("/api/v1/element/rooms", get(handlers::element_rooms))
         .route("/api/v1/search", get(handlers::search))
         .route("/api/v1/tree/roots", get(handlers::tree_roots))
         .route("/api/v1/tree/children", get(handlers::tree_children))
