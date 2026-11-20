@@ -138,11 +138,14 @@ fn merge_edges(self_refno: RefU64, rows: Vec<Edge>) -> Vec<RoomMembership> {
 /// 不是 `SELECT VALUE <-room_relate`），每行就是一条边、每列是标量。缺 `inside_count` /
 /// `center_dist` 的老边这两格是 `NULL`。
 ///
-/// 子层用 `inst_relate.anc[1]`（`anc[0]` 是自身、`anc[1]` 是父）、取行上的 `in`（来源构件），
-/// 有 `idx_inst_relate_anc` 兜底；不用 `pe_owner`——平表化库里那张表是空的。
+/// 子层用 `inst_relate.anc[1]`（`anc[0]` 是自身、`anc[1]` 是父）、取行上的 `in`（来源构件）；
+/// 不用 `pe_owner`——平表化库里那张表是空的。单写 `anc[1] = N` 是列上的表达式，用不上
+/// `idx_inst_relate_anc`，会整表扫描；前面的 `anc CONTAINS N` 让它先走索引取出全部后代，
+/// 再由 `anc[1] = N` 留下直接子层。
 fn edges_sql(pe_key: &str, refno_u64: u64) -> String {
     format!(
-        "LET $kids = (SELECT VALUE in FROM inst_relate WHERE anc[1] = {refno_u64}); \
+        "LET $kids = (SELECT VALUE in FROM inst_relate \
+         WHERE anc CONTAINS {refno_u64} AND anc[1] = {refno_u64}); \
          LET $targets = array::append($kids, {pe_key}); \
          SELECT in, room_num, inside_count, center_dist, out \
          FROM array::flatten(($targets)<-room_relate);"
@@ -426,9 +429,12 @@ mod tests {
         );
         assert!(!sql.contains("SELECT VALUE <-room_relate"), "{sql}");
         assert!(!sql.contains("SELECT VALUE ->room_relate"), "{sql}");
-        // 子层走 inst_relate.anc[1]，不走空的 pe_owner。
+        // 子层走 inst_relate.anc[1]，不走空的 pe_owner；前面必须带 anc CONTAINS，
+        // 否则用不上 idx_inst_relate_anc、整表扫描。
         assert!(
-            sql.contains("FROM inst_relate WHERE anc[1] = 4294967298"),
+            sql.contains(
+                "FROM inst_relate WHERE anc CONTAINS 4294967298 AND anc[1] = 4294967298)"
+            ),
             "{sql}"
         );
         assert!(!sql.contains("pe_owner"), "{sql}");
