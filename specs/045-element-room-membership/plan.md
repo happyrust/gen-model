@@ -1,7 +1,7 @@
 # Plan 045：构件的房间归属由 gen-model 回答
 
 **Date**: 2026-11-20  
-**Spec**: `specs/045-element-room-membership/spec.md`（Clarified：Q1–Q3 = A；方案复审改口径为自身 + 全部后代、库供数同口径；实现审核补 FR-013 / FR-109）
+**Spec**: `specs/045-element-room-membership/spec.md`（Clarified：Q1–Q3 = A；方案复审改口径为自身 + 全部后代、库供数同口径；实现审核补 FR-013 / FR-109；复审第 3 条补 FR-110）
 
 ## Summary
 
@@ -176,11 +176,11 @@ CHANGELOG.md
    `element_attributes` 里的 `contains("405")` 改成认 `route_missing`。
 10. **答复类型**：`ElementRoomsReply`（全部 `#[serde(default)]`；`caliber: Option<String>`，缺席即草稿）。
 11. **分型纯函数**（`data.rs`）：`classify_element_rooms(Result<ElementRoomsReply, Failure>) -> RoomsOutcome`，
-    `RoomsOutcome = Ready(Vec<RoomRelation>) | Pending(String) | Unavailable(String) | Failed(String)`，按 spec FR-103 八种：
-    `route_missing` → Unavailable；无 `caliber` 或 `caliber` 不是 `self_and_descendants` → Unavailable；`status` 非 ready /
-    degraded → Unavailable(reason)；`settled != Some(true)` → Pending(settled_reason)；带包封 `not_found` → Unavailable
-    （服务端没有这个构件）；带包封 `container` → Unavailable（服务端原话）；其它错误 → Failed；任一行解析失败 → Failed
-    （点名）；否则 Ready。库供数：有边 → Ready；一条边都没有 → Unavailable（判断不了算完没有）；层级容器 → Unavailable；
+    `RoomsOutcome = Ready(Vec<RoomRelation>) | Pending { reason, partial } | Unavailable(String) | Failed(String)`，
+    按 spec FR-103 八种：`route_missing` → Unavailable；无 `caliber` 或 `caliber` 不是 `self_and_descendants` → Unavailable；
+    `status` 非 ready / degraded → Unavailable(reason)；带包封 `not_found` → Unavailable（服务端没有这个构件）；
+    带包封 `container` → Unavailable（服务端原话）；其它错误 → Failed；任一行解析失败 → Failed（点名，`settled` 是不是
+    `true` 都一样）；`settled != Some(true)` → Pending（`settled_reason` 加答复里已有的行，FR-110）；否则 Ready。库供数：有边 → Ready；一条边都没有 → Unavailable（判断不了算完没有）；层级容器 → Unavailable；
     出错 → Failed。
 12. **读面**：`ReadFace::element_rooms(refno, scope)`。Service → `model_update_api::element_rooms` → 分型；
     Store → `plant_ui_data::connect()` + `plant_ui_data::room::element_rooms`（SQL 与服务端同口径：先取 `pe` 的 `noun`
@@ -195,9 +195,11 @@ CHANGELOG.md
 14. **宿主**（`main.rs`）：`rooms_seq` 递增；只采纳 `refno == 主选中 && seq == 最新` 的答复（判定写成纯函数）；
     `RoomsOutcome` → `RoomVm`；Failed / Unavailable 写进界面日志（`logs.warn_of`）。触发点不变（选中变化、取回工作完成、
     已选中时「查看所属房间」、重试）。
-15. **视图**：`RoomVm::Pending { refno, reason }`、`RoomVm::Unavailable { refno, reason }`（带构件号：右键可以落在多选集里
+15. **视图**：`RoomVm::Pending { refno, reason, partial }`、`RoomVm::Unavailable { refno, reason }`（带构件号：右键可以落在多选集里
     非主选中的行上，子菜单只在问的那一行上画它们）；`workbench/room.rs` 画中性注释 +「重试」，`Unavailable` 也带
     「重试」；`tree.rs` 的子菜单同步两种状态的文案。强度两格改 `Option`，缺席显示「—」（US5-3）。
+    `partial` 不空时页签与子菜单照画这些行，顶上标明可能不全或已过时并给「重试」，不标主归属、子菜单不给
+    「显示房间模型」；属性面板芯片只认有结论；`begin_query` 只拿有结论的列表当占位（FR-110，复审第 3 条补）。
 16. **对拍与文档**：`read_face/parity.rs` 加房间归属一项（两面比房间集合）；plant-ui ADR-0035；`CHANGELOG.md`。
 
 **顺序与证据**
@@ -215,8 +217,8 @@ CHANGELOG.md
 
 1. **`settled` 误报 `false`，整库一直「还没算完」**：库级水位从没追平（只靠按需 ensure，重启后进程内账本为空）或某库长期
    欠房间重算时会出现。真机 T029 记下 10 个样本的 `settled` / `settled_reason` 与 `/spatial/rooms?member_counts=1` 的
-   `owed_dbnums`；只要出现「房间明明齐了却报 false」就停下回 spec 重定（候选：`settled` 只加注、不挡非空列表），
-   不带病合并。
+   `owed_dbnums`；只要出现「房间明明齐了却报 false」就停下回 spec 重定（候选：`settled` 只加注、不挡非空列表——画法
+   FR-110 已经这样做了，剩下的是判法本身），不带病合并。
 2. **`settled` 拖慢 p95**：生成根是树源逐级点查，欠账评估要读水位；选 PIPE 时要列出子树里的全部根（凭证是一次批量查）；
    先判后读（FR-013）以后，读边的时间也串在后面。T029 分项计时（含 PIPE 样本）；超过 FR-011 的 50 ms 就按生成根缓存
    判定结果。`settled` 内部的凭证与欠账已经并行，**不能**把 `settled` 与读边并行（实现审核改，原写「把三步与读边并行」）。
