@@ -104,7 +104,7 @@
                       "layers":  {
                                      "tty":  "pass（8000: apply 1180→1182, restore 1183→1185）",
                                      "rvm_truth":  "pass（export 06/08/10：仅 POHE1 z_max +300.00 mm，restore 0.00 mm）",
-                                     "replay":  "已产本地 L2 骨架（基于 ams8000_0001.sesno1199）",
+                                     "replay":  "过（主线 96a8c4d57 实跑 t5-p2-green-verify 1180→1186 + 06/08/10-export 三态 E3D RVM 表面对拍通过）",
                                      "l3":  "过（0.1.46 隔离后端实时跟库 1182→1184：仅改顶面 12 个 POIN，属主 EQUI 24384/33629 走 regen，拒绝刚体 anchor is profile/path data POIN rule S）"
                                  }
                   },
@@ -194,7 +194,7 @@
                       "layers":  {
                                      "tty":  "pass（8000: apply 1192→1194, restore 1195→1197）",
                                      "rvm_truth":  "pass（export 14/16/18：SBFI p34→p50 且宿主 GWALL p37→p41，restore 0 差异）",
-                                     "replay":  "已产本地 L2 骨架（基于 ams8000_0001.sesno1199）",
+                                     "replay":  "过（主线 96a8c4d57 实跑 t5-p2-only-desp 1192→1199 + 14/16/18-export 三态 E3D RVM 表面对拍 + teardown 通过，11/11，289.8s）",
                                      "l3":  "过（0.1.46 隔离后端实时跟库 1183→1185：仅改孙级 SBFI.DESP，宿主 STRU/FRMW 均走 regen，拒绝刚体 DESP/SPAMAP/UNIPAR 变了）"
                                  }
                   },
@@ -235,12 +235,12 @@
                                      "why":  "E3D 实证真值对照：防止增量或建模器把 CMPF.POS.Z 错误叠加到 SBFI/GWALL 开孔高度上。"
                                  },
                       "status":  "macro_ok",
-                      "known_gap":  null,
+                      "known_gap":  "e3d-model 几何缺口：GWALL->CMPF 竖向 U+300 误将 SBFI 与墙布尔开孔整体抬升 300 mm（E3D 3.1 为 0.00 mm）",
                       "evidence":  "T5/20261120-194451-t5-p2-4cases-rvm",
                       "layers":  {
                                      "tty":  "pass（8000: apply 1186→1188, restore 1189→1191；CMPF Z 变但 SBFI 世界坐标不变）",
                                      "rvm_truth":  "pass（export 10/12/14：全 12 成员 0 差异）",
-                                     "replay":  "已产本地 L2 骨架（基于 ams8000_0001.sesno1199）",
+                                     "replay":  "已知缺口（主线 96a8c4d57 实跑 t5-p2-sbfi-desp-verify 新捕获 e3d-model 几何缺口：增量规划正常，但 12-export E3D RVM 表面对拍实测 SBFI 平移 300.0 mm / p95 293.78 mm、GWALL 布尔开孔 Hausdorff 299.29 mm，与 E3D 2D 基面屏蔽口径不符）",
                                      "l3":  "过（0.1.46 隔离后端实时跟库 1186→1188：保守走 STRU/FRMW regen 超集，拒绝刚体 owner GWALL consumes its members）"
                                  }
                   },
