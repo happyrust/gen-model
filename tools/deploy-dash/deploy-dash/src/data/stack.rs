@@ -1691,6 +1691,26 @@ fn running_task_ids(rows: &[Json]) -> Vec<String> {
         .collect()
 }
 
+/// `/api/v1/batch-failures` 里近 24 小时的失败。接口连 `batch_park` 一起给：那条跟在某次失败后面，不另算一次；
+/// 库停没停自动重跑看那次失败自己的 `park_cause`，停了的在原因前标出来。没有 `event` 的老记录照算。
+fn failure_rows(records: &[Json], now: SystemTime) -> Vec<FailureRow> {
+    let day = Duration::from_secs(24 * 3600);
+    records
+        .iter()
+        .filter(|r| matches!(r.get("event").str(), None | Some("" | "batch_failure")))
+        .map(|r| {
+            let reason = [r.get("message"), r.get("error"), r.get("reason")].iter().map(|v| v.text()).find(|s| !s.is_empty()).unwrap_or_else(|| "后端没有给出原因".into());
+            let parked = r.get("park_cause").str().is_some_and(|c| !c.is_empty());
+            FailureRow {
+                at: parse_backend_time(r, &["at", "timestamp", "time"]).unwrap_or(now),
+                dbnum: r.get("dbnum").u64().unwrap_or(0) as u32,
+                message: if parked { format!("已停自动重跑：{reason}") } else { reason },
+            }
+        })
+        .filter(|r| now.duration_since(r.at).unwrap_or_default() < day)
+        .collect()
+}
+
 // ───────────────────────── 独立轮询与库列表采集线程 ─────────────────────────
 
 fn check_health(cfg: &StackToml, web_version: &str, svc: Svc) -> Health {
@@ -2098,19 +2118,7 @@ impl Poller {
         if self.last_failures.elapsed() >= Duration::from_secs(10) {
             self.last_failures = Instant::now();
             if let Some(f) = http::get(port, "/api/v1/batch-failures?limit=50", Duration::from_secs(4)).ok().and_then(|r| r.json()) {
-                let day = Duration::from_secs(24 * 3600);
-                let now = SystemTime::now();
-                self.failures = f
-                    .get("records")
-                    .arr()
-                    .iter()
-                    .map(|r| FailureRow {
-                        at: parse_backend_time(r, &["at", "timestamp", "time"]).unwrap_or(now),
-                        dbnum: r.get("dbnum").u64().unwrap_or(0) as u32,
-                        message: [r.get("message"), r.get("error"), r.get("reason")].iter().map(|v| v.text()).find(|s| !s.is_empty()).unwrap_or_else(|| "后端没有给出原因".into()),
-                    })
-                    .filter(|r| now.duration_since(r.at).unwrap_or_default() < day)
-                    .collect();
+                self.failures = failure_rows(f.get("records").arr(), SystemTime::now());
             }
         }
         let q_rows = q.get("rows").arr();
@@ -2445,6 +2453,24 @@ mod tests {
     fn running_task_ids_skip_waiting_rows_and_rows_without_ids() {
         let j = Json::parse(r#"{"rows":[{"state":"running","task_id":"db-1"},{"state":"queued","task_id":"db-2"},{"state":"running","task_id":""},{"state":"held"}]}"#).unwrap();
         assert_eq!(running_task_ids(j.get("rows").arr()), vec!["db-1".to_string()]);
+    }
+
+    #[test]
+    fn a_failure_and_its_park_record_count_once() {
+        let j = Json::parse(
+            r#"{"records":[
+                {"event":"batch_park","at":"2026-11-20T16:20:32+08:00","dbnum":7997,"cause":"data_batch","last_reason":"库连接断了"},
+                {"event":"batch_failure","at":"2026-11-20T16:19:34+08:00","dbnum":7997,"park_cause":"data_batch","reason":"库连接断了"},
+                {"event":"batch_failure","at":"2026-11-20T16:10:00+08:00","dbnum":8000,"park_cause":null,"reason":"根 23736/1 网格为空"},
+                {"at":"2026-11-20T16:00:00+08:00","dbnum":7334,"error":"老记录没有 event"},
+                {"event":"batch_failure","at":"2026-11-19T16:00:00+08:00","dbnum":8001,"reason":"超过 24 小时"}
+            ]}"#,
+        )
+        .unwrap();
+        let now = parse_backend_time(&Json::parse(r#"{"at":"2026-11-20T17:00:00+08:00"}"#).unwrap(), &["at"]).unwrap();
+        let rows = failure_rows(j.get("records").arr(), now);
+        assert_eq!(rows.iter().map(|r| r.dbnum).collect::<Vec<_>>(), vec![7997, 8000, 7334]);
+        assert_eq!(rows.iter().map(|r| r.message.as_str()).collect::<Vec<_>>(), vec!["已停自动重跑：库连接断了", "根 23736/1 网格为空", "老记录没有 event"]);
     }
 
     /// Spec 043：后端回了健康检查、只是库没连上，和「没有应答」分开：前一种队列照常取。
