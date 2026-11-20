@@ -48,7 +48,9 @@ function qStageWord(stage) {
     drain_lanes: '等待写入完成', durable_pending: '等待写入完成', verify: '核对', task_end: '收尾提交',
     rooms: '算房间', rooms_after: '算房间', room_reference: '算房间', room_calculator: '算房间', room_alignment: '算房间',
     resolve_window: '定会话窗口', collect_window: '收集变更', stage_apply: '暂存应用', commit_reconcile: '提交对账',
-    model_increment: '模型增量', model_generate: '生成模型'
+    model_increment: '模型增量', model_generate: '生成模型',
+    side_actions: '位姿 / 删除 / 级联', units: '生成模型', pre_generation: '准备生成模型', generation: '生成模型',
+    post_generation_aabb: '更新包围盒', equip_derived: '算设备派生量', mdb_reload: '重读 MDB 声明', commit: '写回'
   })[stage] || stage || '';
 }
 // 步骤条：按后端实际会走的步骤排，当前这步之前的算做完。认不出的步骤给 null（只写步骤名，不画条）。
@@ -222,13 +224,13 @@ function qMiniBars(p) {
 
 function renderQueue(st, ctx) {
   const js = st && !ctx.down ? st.jobs_summary || null : null;
-  const now = srvNow(), paused = !!(js && js.paused);
-  const why = ctx.down ? '现在拿不到状态' : st ? '后端没在跑' : '正在读取…';
+  const now = srvNow(), paused = !!(js && js.paused), noDb = !ctx.down && backendNoDb(st);
+  const why = ctx.down ? '现在拿不到状态' : !st ? '正在读取…' : noDb ? '后端连不上数据库' : '后端没在跑';
   const badge = js ? (js.queued || 0) + (js.held || 0) : 0;
   setText('q-tab-badge', badge ? String(badge) : '');
   setHidden('q-tab-badge', !badge);
   setHidden('q-paused', !paused);
-  setOff('q-resume', !(st && st.backend), '后端没在跑，现在改不了');
+  setOff('q-resume', !(st && st.backend), noDb ? '后端连不上数据库，现在改不了' : '后端没在跑，现在改不了');
 
   const rows = (js && js.rows) || [];
   const run = rows.find(r => r.state === 'running') || null;
@@ -271,7 +273,8 @@ function renderQueue(st, ctx) {
   const chips = paused ? [`<span class="chip accent">放行 ${nGo}</span>`, `<span class="chip">暂停中 ${waiting.length - nGo}</span>`] : [`<span class="chip">排队 ${waiting.length}</span>`];
   if (held.length) chips.push(`<span class="chip warn">挂起 ${held.length}</span>`);
   setHtml('q-chips', js ? chips.join('') : '');
-  setText('q-rule', paused ? '暂停中只有节点带出的库出队，其余原样留在队里' : '同一个库只有一行，新的变更会并进去；系统库先于设计库');
+  setText('q-rule', noDb ? '后端连不上数据库：不开新批次，排着的库留在队里、不记失败，连上并稳定后按原顺序出队'
+    : paused ? '暂停中只有节点带出的库出队，其余原样留在队里' : '同一个库只有一行，新的变更会并进去；系统库先于设计库');
   setHtml('q-body', !js ? `<tr><td colspan="8" class="empty-cell">${why}</td></tr>`
     : list.length ? list.map(qRowHtml).join('') : '<tr><td colspan="8" class="empty-cell">队里没有等着的库</td></tr>');
   setText('q-foot-l', paused ? '恢复增量同步后，暂停中的批次按原顺序出队；暂停期间新来的变更会并进各库那一行'

@@ -2422,6 +2422,7 @@ fn summary_from_proto(s: &deploy_dash_proto::StatusSummary) -> fleet_state::Summ
             proto::ReasonCode::PortTaken => ReasonCode::PortTaken,
             proto::ReasonCode::Unreadable => ReasonCode::Unreadable,
             proto::ReasonCode::WaitingStorageVersion => ReasonCode::WaitingStorageVersion,
+            proto::ReasonCode::DbDisconnected => ReasonCode::DbDisconnected,
             proto::ReasonCode::None | proto::ReasonCode::Unknown => ReasonCode::None,
         };
         services[i] = Some(fleet_state::SvcLite { state, reason, pid: None });
