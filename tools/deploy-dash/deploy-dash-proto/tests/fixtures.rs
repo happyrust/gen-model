@@ -157,6 +157,27 @@ fn status_full_and_summary() {
     assert_eq!(s.summary().services.iter().map(|x| x.name).collect::<Vec<_>>(), sum.services.iter().map(|x| x.name).collect::<Vec<_>>());
 }
 
+/// Spec 043 加的 `waiting_on_link`：往返不变；门开着的行不发这一格，没有的时刻不发那一项。
+#[test]
+fn queue_row_waiting_on_link() {
+    let wire = serde_json::json!({
+        "dbnum": 7333, "state": "queued", "intent": "增量", "phase": "catalog", "since": null, "task_id": "",
+        "waiting_on_link": { "reason": "settling", "since": "2026-11-20T10:02:13+08:00", "until": "2026-11-20T10:05:13+08:00" }
+    });
+    let row: QueueRow = serde_json::from_value(wire.clone()).unwrap();
+    let settling = LinkWaitRow {
+        reason: "settling".into(),
+        since: Some("2026-11-20T10:02:13+08:00".into()),
+        until: Some("2026-11-20T10:05:13+08:00".into()),
+    };
+    assert_eq!(row.extra.waiting_on_link.as_ref(), Some(&settling));
+    assert_eq!(serde_json::to_value(&row).unwrap(), wire, "往返不变");
+    let down = LinkWaitRow { reason: "down".into(), ..LinkWaitRow::default() };
+    assert_eq!(serde_json::to_value(&down).unwrap(), serde_json::json!({ "reason": "down" }));
+    let open = QueueRow { extra: QueueRowExtra::default(), ..row };
+    assert!(serde_json::to_value(&open).unwrap().get("waiting_on_link").is_none(), "门开着：不发这一格");
+}
+
 /// Spec 041 加的格子：带进度的样例往返不变；老代理不发时读成缺省值；老面板读新样例不出错、挂起的行落到 `Unknown`。
 #[test]
 fn jobs_summary_with_progress() {

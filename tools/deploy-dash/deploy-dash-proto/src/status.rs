@@ -392,6 +392,22 @@ pub struct QueueRowExtra {
     /// 在跑的那一行的入库进度。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<RowProgress>,
+    /// 排着的行在等库连接（Spec 043）：后端的派发门关着，连上并落定后按原顺序出队。被暂停挡着的不发。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on_link: Option<LinkWaitRow>,
+}
+
+/// 队列行在等库连接的哪一步（Spec 043），取值照后端的 `waiting_on_link`。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkWaitRow {
+    /// `unknown`（启动后还没探到）/ `down`（断着）/ `settling`（刚恢复，等落定）。
+    pub reason: String,
+    /// 断开（`down`）或恢复（`settling`）的时刻，RFC 3339。断着而没记下断开时刻的不发。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    /// 落定的时刻，只有 `settling` 有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
 }
 
 /// 在跑那一行的入库进度（Spec 041）。后端没报的格子缺席；总数还没出来时只有已完成的数。

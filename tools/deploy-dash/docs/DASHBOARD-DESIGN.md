@@ -284,7 +284,7 @@ F  | 运行目录 D:\AIOS · stack 0.4.0 · 面板 0.1.0 · 后端 0.1.44（子�
 | 项 | 接口（现有） | 说明 |
 |---|---|---|
 | 健康、降级项、阻断项 | `status -Json` 的 `backend`（来自后端 `/api/v1/health`） | `status`、`degraded_sections`、`blocking_conditions`、`mdb_closure_status` |
-| 正在跑、排队、积压 | `GET /api/v1/queue` → `rows[]`（`dbnum`、`state` = running / queued / held、`intent`、`phase`、`task_id`）、`paused`、`blockers` | 积压（held）没人触发不会跑，单独计数不算「在跑」，这和 `stack.ps1` 的 `Get-BackendBusy` 口径一致。Spec 041 起行上还有库类型、会话区间、`source`、`waiting_on`、节点带出的注记与在跑那一行的入库进度，顶层 `node_generate_ingest.active[]` 给系统库进度，都原样进 `jobs_summary.rows[]` |
+| 正在跑、排队、积压 | `GET /api/v1/queue` → `rows[]`（`dbnum`、`state` = running / queued / held、`intent`、`phase`、`task_id`）、`paused`、`blockers` | 积压（held）没人触发不会跑，单独计数不算「在跑」，这和 `stack.ps1` 的 `Get-BackendBusy` 口径一致。Spec 041 起行上还有库类型、会话区间、`source`、`waiting_on`、节点带出的注记与在跑那一行的入库进度，顶层 `node_generate_ingest.active[]` 给系统库进度，都原样进 `jobs_summary.rows[]`。Spec 043 起排着的行还可能带 `waiting_on_link`（后端连不上库、派发门关着），队列表状态写「等库连接」、排队卡片与桌面版任务行写「等库连接恢复（自 HH:MM:SS）」 |
 | 近 24 小时做完的 | `GET /api/v1/tasks?kind=data_batch&limit=160`（新的在前；`has_more` 时带 `before=<最早一条的 created_at>` 往回翻，最多 4 页） | 30 秒一次（Spec 041）；只数 `succeeded` / `partial` / `failed`、`finished_at` 在 24 小时内的，同一任务号只算一次，列最近 20 条；一天里任务超过 4 页的现场会少算 |
 | 不走队列的任务 | `GET /api/v1/tasks?state=running&limit=20` | 「核对」、整库重建等；和队列行同一个 `task_id` 的不重复算（照 `Get-BackendBusy`） |
 | 失败数 | `GET /api/v1/batch-failures?limit=50`（读后端 `logs\` 下的落盘记录，后端重启后也还在）；`/api/v1/error-log` 把队列停滞也并进来 | 面板数近 24 小时的条数；记录的字段以 `batch_failure_log::recent` 的输出为准（待核） |

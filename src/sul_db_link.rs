@@ -123,6 +123,81 @@ impl LinkStatus {
             settle.saturating_sub(now.saturating_duration_since(at.mono))
         }))
     }
+
+    /// 派发门在等什么：连着并已落定是 `None`。
+    pub fn wait_reason(&self, now: Instant, settle: Duration) -> Option<LinkWait> {
+        match self.kind {
+            LinkKind::Unknown => Some(LinkWait::Unknown),
+            LinkKind::Down => Some(LinkWait::Down {
+                since: self.since.map(|at| at.wall),
+            }),
+            LinkKind::Up => {
+                let left = self.settle_remaining(now, settle)?;
+                if left.is_zero() {
+                    return None;
+                }
+                let recovered = self.recovered_at?;
+                Some(LinkWait::Settling {
+                    since: recovered.wall,
+                    until: recovered.wall + chrono::Duration::seconds(settle.as_secs() as i64),
+                })
+            }
+        }
+    }
+}
+
+/// 派发门因库连接关着时在等什么（Spec 043 FR-020 – FR-022）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkWait {
+    /// 进程刚起，探活还没回过。
+    Unknown,
+    /// 断着；`since` 是判断开那一串里第一次没回的时刻。
+    Down { since: Option<DateTime<Local>> },
+    /// 恢复了、还没落定：断线期间排着的写可能还在落，到 `until` 放行。
+    Settling {
+        since: DateTime<Local>,
+        until: DateTime<Local>,
+    },
+}
+
+impl LinkWait {
+    /// 队列快照行上的 `waiting_on_link`：`reason` 是 `unknown` / `down` / `settling`；有时刻才写 `since`
+    /// （断开的时刻，恢复中是恢复的时刻）与 `until`（落定放行的时刻）。
+    pub fn view(&self) -> serde_json::Value {
+        let (reason, since, until) = match *self {
+            Self::Unknown => ("unknown", None, None),
+            Self::Down { since } => ("down", since, None),
+            Self::Settling { since, until } => ("settling", Some(since), Some(until)),
+        };
+        let mut view = serde_json::json!({ "reason": reason });
+        if let Some(since) = since {
+            view["since"] = serde_json::json!(since.to_rfc3339());
+        }
+        if let Some(until) = until {
+            view["until"] = serde_json::json!(until.to_rfc3339());
+        }
+        view
+    }
+}
+
+/// 入队回执与派发门日志里的那一句。
+impl fmt::Display for LinkWait {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unknown => f.write_str("库连接还没探到，连上后开工"),
+            Self::Down { since: Some(since) } => write!(
+                f,
+                "库连接已断（自 {}），恢复后开工",
+                since.format("%H:%M:%S")
+            ),
+            Self::Down { since: None } => f.write_str("库连接已断，恢复后开工"),
+            Self::Settling { until, .. } => write!(
+                f,
+                "库连接刚恢复，{} 落定后开工",
+                until.format("%H:%M:%S")
+            ),
+        }
+    }
 }
 
 /// 一次探活没回。
@@ -190,7 +265,7 @@ pub fn is_link_lost(error: &anyhow::Error) -> bool {
         .any(|cause| cause.downcast_ref::<LinkLost>().is_some())
 }
 
-/// 有界包装：调用与断开信号竞速，断开先到就返回 [`LinkLost`]，已经断着就不发起调用。
+/// 有界包装：调用与断开信号竞速，断开先到就返回 [`LinkLost`] 并记一行 error，已经断着就不发起调用。
 /// 不加新的期限、不重试。
 pub async fn on_link<T>(
     link: &LinkHandle,
@@ -199,7 +274,11 @@ pub async fn on_link<T>(
 ) -> anyhow::Result<T> {
     tokio::select! {
         biased;
-        () = link.until_down() => Err(anyhow::Error::new(LinkLost::from_status(&link.current(), what))),
+        () = link.until_down() => {
+            let lost = LinkLost::from_status(&link.current(), what);
+            log::error!("{lost}：不等这一步返回，直接失败");
+            Err(anyhow::Error::new(lost))
+        }
         result = call => result,
     }
 }
@@ -336,6 +415,11 @@ impl LinkHandle {
 
     pub fn is_settled(&self) -> bool {
         self.current().is_settled(Instant::now(), self.settle)
+    }
+
+    /// 派发门在等什么（[`LinkStatus::wait_reason`]）：连着并已落定是 `None`。
+    pub fn wait_reason(&self) -> Option<LinkWait> {
+        self.current().wait_reason(Instant::now(), self.settle)
     }
 
     /// 判断开就就绪，已经断着就立刻就绪。状态不会再变的句柄上永不就绪。
@@ -633,6 +717,81 @@ mod tests {
     }
 
     #[test]
+    fn the_gate_waits_while_unknown_down_or_settling() {
+        let base = Stamp::now();
+        assert_eq!(
+            LinkStatus::unknown().wait_reason(base.mono, SETTLE),
+            Some(LinkWait::Unknown)
+        );
+        let steps = feed(
+            base,
+            LinkStatus::unknown(),
+            &[(0, ok()), (5, miss()), (10, miss()), (15, miss()), (20, ok())],
+        );
+        assert_eq!(steps[0].wait_reason(base.mono, SETTLE), None, "首次探到不用落定");
+        assert_eq!(
+            steps[2].wait_reason(at(base, 10).mono, SETTLE),
+            None,
+            "两次没回还算连着"
+        );
+        assert_eq!(
+            steps[3].wait_reason(at(base, 15).mono, SETTLE),
+            Some(LinkWait::Down {
+                since: Some(at(base, 5).wall)
+            })
+        );
+        assert_eq!(
+            steps[4].wait_reason(at(base, 20 + 179).mono, SETTLE),
+            Some(LinkWait::Settling {
+                since: at(base, 20).wall,
+                until: at(base, 20 + 180).wall,
+            })
+        );
+        assert_eq!(steps[4].wait_reason(at(base, 20 + 180).mono, SETTLE), None);
+    }
+
+    #[test]
+    fn the_wait_reads_out_for_receipts_and_queue_rows() {
+        let base = Stamp::now();
+        let clock = |at: Stamp| at.wall.format("%H:%M:%S").to_string();
+        let down = LinkWait::Down {
+            since: Some(base.wall),
+        };
+        assert_eq!(
+            down.to_string(),
+            format!("库连接已断（自 {}），恢复后开工", clock(base))
+        );
+        assert_eq!(
+            down.view(),
+            serde_json::json!({ "reason": "down", "since": base.wall.to_rfc3339() })
+        );
+
+        let settled_at = at(base, 180);
+        let settling = LinkWait::Settling {
+            since: base.wall,
+            until: settled_at.wall,
+        };
+        assert_eq!(
+            settling.to_string(),
+            format!("库连接刚恢复，{} 落定后开工", clock(settled_at))
+        );
+        assert_eq!(
+            settling.view(),
+            serde_json::json!({
+                "reason": "settling",
+                "since": base.wall.to_rfc3339(),
+                "until": settled_at.wall.to_rfc3339(),
+            })
+        );
+
+        assert_eq!(LinkWait::Unknown.to_string(), "库连接还没探到，连上后开工");
+        assert_eq!(
+            LinkWait::Unknown.view(),
+            serde_json::json!({ "reason": "unknown" })
+        );
+    }
+
+    #[test]
     fn settle_covers_the_longest_writer_transaction() {
         assert!(SETTLE >= crate::data_interface::persist_writer::transaction_timeout(usize::MAX));
     }
@@ -708,6 +867,25 @@ mod tests {
         tokio::time::advance(Duration::from_secs(2)).await;
         let_tasks_run().await;
         assert!(waiter.is_finished());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_handle_says_what_the_gate_waits_for() {
+        let (link, manual) = LinkHandle::manual(SETTLE);
+        assert_eq!(link.wait_reason(), Some(LinkWait::Unknown));
+        manual.down();
+        assert!(matches!(
+            link.wait_reason(),
+            Some(LinkWait::Down { since: Some(_) })
+        ));
+        manual.recovered();
+        assert!(matches!(
+            link.wait_reason(),
+            Some(LinkWait::Settling { .. })
+        ));
+        tokio::time::advance(SETTLE).await;
+        assert_eq!(link.wait_reason(), None);
+        assert_eq!(LinkHandle::steady().wait_reason(), None);
     }
 
     #[tokio::test(start_paused = true)]

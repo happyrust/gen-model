@@ -663,6 +663,19 @@ pub struct QueueRowExtra {
     pub pause_release: String,
     pub prerequisites: Option<PrereqProgress>,
     pub progress: Option<RowProgress>,
+    /// 排着的行在等库连接（Spec 043）：后端的派发门关着；被暂停挡着的没有。
+    pub waiting_on_link: Option<LinkWaitRow>,
+}
+
+/// 排着的行在等库连接的哪一步（Spec 043）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkWaitRow {
+    /// `unknown`（启动后还没探到）/ `down`（断着）/ `settling`（刚恢复，等落定）。
+    pub reason: String,
+    /// 断开或恢复的时刻（RFC 3339）。
+    pub since: Option<String>,
+    /// 落定的时刻，只有 `settling` 有。
+    pub until: Option<String>,
 }
 
 /// 在跑那一行的入库进度。总数还没出来时只有已完成的数。
@@ -699,11 +712,34 @@ impl QueueState {
 }
 
 impl QueueRow {
-    /// 桌面版任务行在阶段名那一格写什么：有进度就是 [`RowProgress::brief`]，否则后端报的阶段名。
+    /// 桌面版任务行在阶段名那一格写什么：在等库连接就是 [`LinkWaitRow::text`]，有进度就是
+    /// [`RowProgress::brief`]，否则后端报的阶段名。
     pub fn status_text(&self) -> String {
+        if let Some(wait) = &self.extra.waiting_on_link {
+            return wait.text();
+        }
         match self.extra.progress.as_ref().map(RowProgress::brief) {
             Some(s) if !s.is_empty() => s,
             _ => self.phase.clone(),
+        }
+    }
+}
+
+impl LinkWaitRow {
+    /// 「等库连接恢复（自 10:02:13）」/「库连接刚恢复，10:05:13 落定后开工」/「等库连接（还没探到）」。
+    /// 时刻读不出来就不写时刻。
+    pub fn text(&self) -> String {
+        let at = |s: &Option<String>| s.as_deref().and_then(crate::data::parse_iso).map(crate::ui::format::clock);
+        match self.reason.as_str() {
+            "down" => match at(&self.since) {
+                Some(t) => format!("等库连接恢复（自 {t}）"),
+                None => "等库连接恢复".into(),
+            },
+            "settling" => match at(&self.until) {
+                Some(t) => format!("库连接刚恢复，{t} 落定后开工"),
+                None => "库连接刚恢复，等落定".into(),
+            },
+            _ => "等库连接（还没探到）".into(),
         }
     }
 }
@@ -1136,5 +1172,27 @@ mod queue_tests {
         assert_eq!(row(None).status_text(), "design", "没有进度格子：照旧写阶段名");
         assert_eq!(row(Some(RowProgress::default())).status_text(), "design");
         assert_eq!([QueueState::Running, QueueState::Queued, QueueState::Held].map(QueueState::label), ["在跑", "排队", "积压"]);
+    }
+
+    /// Spec 043：排着的行在等库连接时，任务行那一格写在等什么；时刻读不出来就不写时刻。
+    #[test]
+    fn a_row_waiting_on_the_link_says_what_it_waits_for() {
+        use crate::ui::format::{clock, iso};
+        let down_at = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_795_140_000);
+        let settled_at = down_at + std::time::Duration::from_secs(180);
+        let waiting = |reason: &str, since: Option<String>, until: Option<String>| {
+            let mut queued = row(None);
+            queued.state = QueueState::Queued;
+            queued.extra.waiting_on_link = Some(LinkWaitRow { reason: reason.into(), since, until });
+            queued.status_text()
+        };
+        assert_eq!(waiting("down", Some(iso(down_at)), None), format!("等库连接恢复（自 {}）", clock(down_at)));
+        assert_eq!(waiting("down", None, None), "等库连接恢复");
+        assert_eq!(
+            waiting("settling", Some(iso(down_at)), Some(iso(settled_at))),
+            format!("库连接刚恢复，{} 落定后开工", clock(settled_at))
+        );
+        assert_eq!(waiting("settling", None, Some("不是时刻".into())), "库连接刚恢复，等落定");
+        assert_eq!(waiting("unknown", None, None), "等库连接（还没探到）");
     }
 }
