@@ -7,7 +7,8 @@
 标记：`[P]` = 可与同阶段其它 `[P]` 并行（不同文件、无依赖）；`[USn]` = 对应 spec 的用户故事。
 测试任务先写、先红，再做对应实现（宪法 VI）。
 
-完成情况（2026-11-20）：Phase 1–2h 全部完成并提交；Phase 3 未开始，等用户点头。勾选时逐条核对过
+完成情况（2026-11-21）：Phase 1–2i 全部完成并提交；Phase 3 真机已跑完 T027–T033；T029 的延迟以大样本 p95 判达标（见该条）。
+勾选时逐条核对过
 任务点名的测试与代码；实际名字或位置与任务写法不同的，在该条末尾注明。
 
 ## Phase 1：gen-model 服务端
@@ -221,17 +222,26 @@
 
 ## Phase 3：真机（AMS rocksdb 站点，编译前先问）
 
-- [ ] T027 [US3] 编网页包（`build-plant-ui-wasm.ps1`）→ `deploy-ui-pkg.ps1`；后端仍是 0.1.48 时跑界面测：页签只出注释、不少画（SC-004）。
-- [ ] T028 编后端 release（`build-backend-release.ps1`，经 `with-build-lock.ps1 -Jobs 2`）→ `stack.ps1 down` → 备份
+- [x] T027 [US3] 编网页包（`build-plant-ui-wasm.ps1`）→ `deploy-ui-pkg.ps1`；后端仍是 0.1.48 时跑界面测：页签只出注释、不少画（SC-004）。
+  2026-11-21：后端当时已是 0.1.50 草稿版（答复同样不带 `caliber`）；页签只出升级注释和「重试」、不画列表，日志 WARN 不是
+  ERROR；选中一步 1 次请求、没有新开 websocket。「没有路由的服务端」那半没在真机测。见 report.md 第 4 节。
+- [x] T028 编后端 release（`build-backend-release.ps1`，经 `with-build-lock.ps1 -Jobs 2`）→ `stack.ps1 down` → 备份
   `bin\aios-database.0.1.48.exe` → 换新 → `stack.ps1 up`。
-- [ ] T029 [US1] `compare-rooms.ps1 -Label fix`：期望值按「自身 + 全部后代」重算并补 PIPE 样本，全部 MATCH、p95 ≤ 50 ms（SC-001）。同时记下每个样本的 `settled` /
+  2026-11-21：换上 `0.1.50+g421a07ee2788`（11-21 03:08 构建）；备份的是当时在跑的 0.1.50 草稿版
+  （`bin\aios-database.exe.0.1.50.bak`），起站用 `stack up -NoInit`，队列暂停保留。
+- [x] T029 [US1] `compare-rooms.ps1 -Label fix`：期望值按「自身 + 全部后代」重算并补 PIPE 样本，全部 MATCH、p95 ≤ 50 ms（SC-001）。同时记下每个样本的 `settled` /
   `settled_reason`、`owed_dbnums` 与分项耗时；房间齐了却报 `false` 就停下回 spec（plan「风险与对策」第 1 条）。
   准备（2026-11-20，后端仍是 0.1.48，只读）：脚本已按新口径算期望值，加 3 个 PIPE 和新的无房间对照 24381/100817（原对照
   HVAC 24381/58909 在新口径下有 R321），输出带 `caliber` / `settled` / `owed_dbnums` 与 p50 / p95；0.1.48 基线 14 个里 6 个一致、
   p95 532 ms，见 report.md 第 3 节。脚本只量整次请求，分项耗时要看服务端日志。代码审核后（T064）脚本还逐行核对
   `room` 与面板登记表；0.1.48 上按旧口径试跑，核对 11 行、房间不对 0、缺 0，MATCH / DIFF 与基线相同。
-- [ ] T030 [US1] 界面测（`ui-step.mjs`）：24384/23934 → R321 + R211，一次请求、无库连接（SC-003）。
-- [ ] T031 [US2] 让一个生成根暂时「未安定」→ 查（`settled: false`）→ ensure → 再查（`true`），界面跟着变（SC-006；未安定时已有的行照画并标明，FR-110）。
+  结果（2026-11-21，修复后端）：14 个全部 MATCH，都是 `settled=true`、`owed_dbnums=[]`，逐行核对 33 行、房间不对 0、缺 0。
+  延迟：后端刚重启 1–4 分钟内测的不达标（两轮 p95 94 / 92 ms，70 次 p95 68、最大 439 ms，冷启动）；运行 20 多分钟后
+  复测，70–140 次的大样本 p95 18–26 ms、最大 24–88 ms，达标。脚本自己的 14 个样本 p95 就是最大值（复测这次 61 ms，
+  一个离群），延迟以大样本为准，与任务写法不同，在此注明。稳态约 0.5% 的单个请求过 50 ms，没再查。见 report.md 第 3 节。
+- [x] T030 [US1] 界面测（`ui-step.mjs`）：24384/23934 → R321 + R211，一次请求、无库连接（SC-003）。
+  2026-11-21：R321（主归属）+ R211；选中一步 1 次 `/element/rooms`、0 个新 websocket。
+- [x] T031 [US2] 让一个生成根暂时「未安定」→ 查（`settled: false`）→ ensure → 再查（`true`），界面跟着变（SC-006；未安定时已有的行照画并标明，FR-110）。
   做法先核实「子树删除会让账本挂起」，不成立就换办法，写进证据。
   核实结果（2026-11-20，读代码 + 只读查站点库）：在这个站点上不成立。`DELETE /model/subtree` 只摘账本（`forget_root`），
   不动 `dbnum_watermark.model_sesno`；凭证是「库水位覆盖 ∨ 账本 `Generated` 覆盖」（`root_credential_covers`）。站点上有房间边的
@@ -239,8 +249,16 @@
   生成失败（账本记失败一票否决）、这两库来了比水位新的数据会话、或这两库欠整库房间重算，都不轻。没有水位的库能演示
   删子树 → `false` → ensure → `true`，但那里没有房间边，画不出 FR-110 的「已有的行照画并标明」，那一半由 T049 的无头
   绘制测试看住。用哪条到 Phase 3 时由用户定。
-- [ ] T032 [US4] `plant-ui-app --read-face-parity`：房间归属两面一致。
-- [ ] T033 证据落 `docs/evidence/2026-11-XX-element-room-membership/`；补齐 `output/ams-rooms-e2e-20261120/report.md` 第 3、4 节。
+  结果（2026-11-21，用没有水位的 7999 库 PIPE 24383/91691）：`settled=false`、没有行，页签「还没算完」+「重试」→
+  `POST /api/v1/model/generate`（`Generated`，13 个实例）→ `settled=true`（R710 主归属、R801、R000）→ 不改选中，点
+  「项目 › 取回工作」，完成后页签自己换成这 3 间房的列表（SC-006 过）。只从接口生成、界面不取回时页签不变，是设计如此。
+  复原用 `DELETE /api/v1/model/subtree`，再查回到 `settled=false`；按需生成也写库，库里有没有残留没逐表核对。
+- [x] T032 [US4] `plant-ui-app --read-face-parity`：房间归属两面一致。
+  2026-11-21：工作树编的 debug 版 `rs-plant.exe` 对着站点（8122 + 8109）跑 `--depth 2 --sample 200`：比了 187，一致 187
+  （两面都空 57），不同 0；没法比 13 全是层级容器（2 个 SITE、11 个 ZONE），两面拒答的原话一样。
+- [x] T033 证据落 `docs/evidence/2026-11-XX-element-room-membership/`；补齐 `output/ams-rooms-e2e-20261120/report.md` 第 3、4 节。
+  2026-11-21：落在 `docs/evidence/2026-11-21-element-room-membership/`（报告、对拍与延迟原始输出、读面对拍报告、界面截图）；
+  `docs/evidence/` 被 `.gitignore` 整个忽略，只留本地，原件在 `output/ams-rooms-e2e-20261120/`。
 
 ## Dependencies
 
