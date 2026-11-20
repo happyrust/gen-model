@@ -1,10 +1,12 @@
 //! `GET /api/v1/element/rooms` —— 构件 → 房间归属的**服务端**答案。
 //!
 //! 为什么要有这条接口（2026-11-18）：plant-ui 的 `plant-ui-data::room::element_rooms`
-//! 直连 SurrealDB 自己拼图边查询，那套 SQL 在**当前 fork**（`surreal 2.1.4+20250317`）
-//! 上恒返回空——`SELECT VALUE <-room_relate FROM <数组>` 这条「整体边投影」拿不到任何行，
-//! 而 `SELECT <显式列> FROM <单条记录><-room_relate` 正常。于是同一个构件
-//! （`24383/66477`，R512）后端 `e3d.room.lookup` 答得出、plant-ui 显示「无房间归属」。
+//! 直连 SurrealDB 自己拼图边查询：`pe_owner` 找子层，再 `SELECT VALUE <-room_relate FROM <数组>`。
+//! `FROM <数组>` 只遍历库里**存在的** `pe` 记录，缺记录的构件一行都出不来；平表化库里 `pe` /
+//! `pe_owner` 空或不全，于是同一个构件（`24383/66477`，R512）后端 `e3d.room.lookup` 答得出、
+//! plant-ui 显示「无房间归属」。从记录 id 直接走边（`<单条记录><-room_relate`）不需要 `pe`
+//! 记录，所以单条查得到。这不是 fork（`surreal 2.1.4+20250317`）的毛病：补上 `pe` 记录和
+//! `pe_owner` 边，同一条 SQL 在这个版本上查得出。
 //!
 //! 结论是客户端不该自己拼这类图查询：口径（归属强度排序、子层聚合、面板在册与否）本来就
 //! 由服务端定义，客户端再实现一遍只会两处漂移。这条接口把这套口径收到服务端一处，
@@ -410,7 +412,7 @@ mod tests {
         assert_eq!(strength_cmp((6, 1.0), (6, 1.0)), std::cmp::Ordering::Equal);
     }
 
-    /// 边 SQL 的形状钉：**不许**退回 `SELECT VALUE <-room_relate`（当前 fork 恒返回空），也不许
+    /// 边 SQL 的形状钉：**不许**退回 `SELECT VALUE <-room_relate FROM <数组>`（缺 `pe` 记录就一行不出），也不许
     /// 不摊平就投影（每列是数组，只取首项会丢掉同一构件的其余房间）。
     #[test]
     fn edge_sql_uses_explicit_columns_not_whole_edge_projection() {
