@@ -2446,11 +2446,34 @@ async fn execute_frozen_batch(
         result.units.len(),
         result.warnings.len()
     );
+    for line in batch_warning_lines(job.dbnum, &result.warnings) {
+        println!("{line}");
+    }
     drop(_task_in_flight);
     if job.db_type.eq_ignore_ascii_case("DESI") {
         crate::data_interface::room_recompute::trigger_immediate_debt_sweep();
     }
     result
+}
+
+/// 一个批次跟在汇总行后面上运行日志的告警原文条数上限；多的只报个数，全文在任务回执里。
+const BATCH_WARNINGS_LOGGED: usize = 5;
+
+/// 汇总行只有告警条数，原文本来只进任务回执；这几行把原文也打上运行日志。行首写明 `[WARN]`：
+/// 面板按行首级别归类，原文里带「失败」也还是警告。
+fn batch_warning_lines(dbnum: u32, warnings: &[String]) -> Vec<String> {
+    let mut lines: Vec<String> = warnings
+        .iter()
+        .take(BATCH_WARNINGS_LOGGED)
+        .map(|warning| format!("[WARN] 数据批次告警 dbnum={dbnum}: {warning}"))
+        .collect();
+    if warnings.len() > BATCH_WARNINGS_LOGGED {
+        lines.push(format!(
+            "[WARN] 数据批次告警 dbnum={dbnum}: 另有 {} 条，见任务回执",
+            warnings.len() - BATCH_WARNINGS_LOGGED
+        ));
+    }
+    lines
 }
 
 /// ADR-076 增量路计划 D2：任务等本批根刷盘的预算。每根 [`MAX_ATTEMPTS`] 次，与数据批次的
@@ -6324,6 +6347,37 @@ async fn publish_sync(mgr: &Arc<AiosDBManager>, job: &FrozenBatch, _end_sesno: i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 汇总行后面跟告警原文：行首 `[WARN]`，最多 [`BATCH_WARNINGS_LOGGED`] 条，多的报个数；没告警不出行。
+    #[test]
+    fn batch_warnings_are_spelled_out_after_the_summary_line() {
+        assert!(batch_warning_lines(5101, &[]).is_empty());
+        assert_eq!(
+            batch_warning_lines(5101, &["写入标记未收口 dbnum=5101".to_owned()]),
+            ["[WARN] 数据批次告警 dbnum=5101: 写入标记未收口 dbnum=5101"]
+        );
+        let many: Vec<String> = (1..=7).map(|n| format!("第 {n} 条")).collect();
+        let lines = batch_warning_lines(5101, &many);
+        assert_eq!(lines.len(), BATCH_WARNINGS_LOGGED + 1);
+        assert!(lines.iter().all(|line| line.starts_with("[WARN] ")));
+        assert_eq!(
+            lines[BATCH_WARNINGS_LOGGED],
+            "[WARN] 数据批次告警 dbnum=5101: 另有 2 条，见任务回执"
+        );
+
+        let batch = include_str!("batch_worker.rs")
+            .split_once("async fn execute_frozen_batch(")
+            .expect("execute_frozen_batch")
+            .1
+            .split_once("\nfn batch_warning_lines(")
+            .expect("helper follows")
+            .0;
+        let summary = batch.find("数据批次 阶段耗时").expect("summary line");
+        let spelled = batch
+            .find("batch_warning_lines(job.dbnum, &result.warnings)")
+            .expect("批次收尾要把告警原文打出来");
+        assert!(summary < spelled, "原文跟在汇总行后面");
+    }
 
     /// 初始化收尾只对齐、不加一：采样器跑着时已经抄进任务行的完成数不会再被算一遍（spec 041 T405）。
     #[test]
