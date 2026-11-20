@@ -46,6 +46,7 @@ use crate::data_interface::e3d_collector::{
 use crate::data_interface::ingest_progress::{self, IngestProgress};
 use crate::data_interface::frozen_source::FrozenSource;
 use crate::data_interface::uda_keys::UdaKeyMap;
+use crate::sul_db_link::{LinkHandle, LinkKind, LinkLost};
 use crate::versioned_db::baseline::{render_baseline_batches, source_for_file};
 
 /// 队列、单写者与它们的纪律都在 [`persist_writer`] 里，模型 lane 用的是同一份。
@@ -194,7 +195,7 @@ pub(crate) fn frozen_source_for(
 }
 
 /// 把一个库文件按 `Fresh` 整库写进当前 SurrealDB——**单 lane 版**：自己起属性 lane、自己排空、
-/// 自己清库。不推进水位。给不带模型半边的调用方用；双 lane 初始化走
+/// 自己清库（库连接断了不清，见 [`stop_without_wipe`]）。不推进水位。给不带模型半边的调用方用；双 lane 初始化走
 /// `data_interface::dbnum_initialize`（它自己拿 [`stream_frozen_into`]）。
 ///
 /// 写入标记、属性 lane、解析失败落库与失败清库都写 `db`。
@@ -213,13 +214,15 @@ pub async fn ingest_file(
     // 「S 版本」可退，崩在中途的回退就是整库 wipe 再重排（D2 第 1 条）。
     mark_initialization_writing_on(db, dbnum, frozen.target_sesno()).await?;
 
-    // 从这里起有写者在跑：之后的任何失败都要先排空、再清库。库连接断了 lane 不排空、自己提前收工（ADR-104）。
+    // 从这里起有写者在跑：之后的任何失败都要先排空、再清库。库连接断了 lane 不排空、自己提前收工，
+    // 失败出口也不清库（ADR-104）。
+    let link = LinkHandle::process();
     let lane = Lane::spawn_on(
         db.clone(),
         "element batch",
         QUEUE_CAPACITY,
         OnWriteError::Continue,
-        crate::sul_db_link::LinkHandle::process(),
+        link.clone(),
     );
     let sender = lane.sender();
     let streamed = stream_frozen_into(db_option, project, &frozen, &sender).await;
@@ -234,6 +237,15 @@ pub async fn ingest_file(
         Ok(streamed) => streamed,
         Err(summary) => {
             let file_name = file_name_of(&frozen);
+            if let Some(lost) = link_lost_at_failure(&[&writer], &link) {
+                return Err(stop_without_wipe(
+                    "基线摄入",
+                    &file_name,
+                    dbnum,
+                    lost,
+                    &summary,
+                ));
+            }
             log::error!("baseline failed: file={file_name} dbnum={dbnum}: {summary}");
             println!("{file_name}: 基线失败，清库后重来（dbnum={dbnum}）: {summary}");
             wipe_after_failure_on(db, dbnum).await?;
@@ -610,6 +622,40 @@ pub(crate) async fn wipe_after_failure_on(
         .with_context(|| format!("baseline chunk 失败后的清库未完成: dbnum={dbnum}"))
 }
 
+/// 失败出口先问库连接断了没有：lane 的账里记着断开就是断了，否则看探活此刻的判断（只认探活，ADR-104）。
+/// 断着去清库只会挂在断了的连接上。
+pub(crate) fn link_lost_at_failure(
+    writers: &[&WriterOutcome],
+    link: &LinkHandle,
+) -> Option<LinkLost> {
+    writers
+        .iter()
+        .find_map(|writer| writer.link_lost.clone())
+        .or_else(|| {
+            let status = link.current();
+            (status.kind == LinkKind::Down).then(|| LinkLost::from_status(&status, "失败出口"))
+        })
+}
+
+/// 库连接断了的失败出口：不清库，error 日志一行，返回的错误链里带着那次断开
+/// （上游用 [`crate::sul_db_link::is_link_lost`] 认；停在哪一笔、哪条 lane 在它的文字里）。
+/// 写入标记仍是 writing：库回来以后下一次开工整库重来（ADR-072 D1）。
+pub(crate) fn stop_without_wipe(
+    what: &str,
+    file_name: &str,
+    dbnum: u32,
+    lost: LinkLost,
+    summary: &str,
+) -> anyhow::Error {
+    log::error!(
+        "{what} stopped on a lost database link, no wipe: file={file_name} dbnum={dbnum}: {summary}"
+    );
+    println!("{file_name}: {what}停下，库连接断了，没清库（dbnum={dbnum}）: {summary}");
+    anyhow::Error::new(lost).context(format!(
+        "dbnum={dbnum} {what}失败：库连接断了，没清库，写入标记仍是 writing，库恢复后整库重来；{summary}"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -852,6 +898,30 @@ mod tests {
         );
     }
 
+    /// ADR-104（单 lane 版）：失败出口先问库连接断了没有，断了就不清库。
+    #[test]
+    fn the_failure_exit_asks_about_the_link_before_wiping() {
+        let source = include_str!("baseline_ingest.rs");
+        let body = source
+            .split_once("pub async fn ingest_file(")
+            .expect("ingest_file")
+            .1
+            .split_once("pub(crate) async fn mark_initialization_writing_on(")
+            .expect("marker helper follows")
+            .0;
+        let ask = body
+            .find("link_lost_at_failure(&[&writer], &link)")
+            .expect("失败出口要问库连接");
+        let stop = body.find("stop_without_wipe(").expect("断了走不清库的出口");
+        let wipe = body
+            .find("wipe_after_failure_on(db, dbnum).await?")
+            .expect("failure cleanup");
+        assert!(
+            ask < stop && stop < wipe,
+            "先问库连接、断了就走，连着才清库"
+        );
+    }
+
     /// 初始化写入标记 `writing{0, T}` 落在给它的库里。
     #[tokio::test]
     async fn the_initialization_marker_lands_in_the_given_database() {
@@ -941,5 +1011,67 @@ mod tests {
                     "另一个库一行不动"
                 );
             });
+    }
+
+    fn lost_link(what: &str) -> LinkLost {
+        LinkLost {
+            since: None,
+            misses: 3,
+            what: what.to_string(),
+        }
+    }
+
+    /// ADR-104：失败出口先看 lane 的账，其次看探活此刻的判断；没探到过不算断。
+    #[test]
+    fn the_failure_exit_sees_a_lost_link_in_the_account_or_the_probe() {
+        use crate::sul_db_link::{LinkStatus, SETTLE};
+        let (link, manual) = LinkHandle::manual(SETTLE);
+        let clean = WriterOutcome::default();
+        let lost = WriterOutcome {
+            link_lost: Some(lost_link("element batch #2 没写完")),
+            ..WriterOutcome::default()
+        };
+        let what = |found: Option<LinkLost>| found.map(|loss| loss.what);
+
+        manual.set(LinkStatus::unknown());
+        assert_eq!(
+            what(link_lost_at_failure(&[&clean], &link)),
+            None,
+            "没探到过不算断"
+        );
+        manual.up();
+        assert_eq!(what(link_lost_at_failure(&[&clean], &link)), None);
+        assert_eq!(
+            what(link_lost_at_failure(&[&clean, &lost], &link)),
+            Some("element batch #2 没写完".to_string()),
+            "账里记着断开，探活此刻回来了也算"
+        );
+        manual.down();
+        assert_eq!(
+            what(link_lost_at_failure(&[&clean], &link)),
+            Some("失败出口".to_string())
+        );
+    }
+
+    #[test]
+    fn stopping_on_a_lost_link_says_why_and_keeps_the_loss_in_the_chain() {
+        let error = stop_without_wipe(
+            "基线摄入",
+            "ams7999_0001",
+            7999,
+            lost_link("element batch #2 没写完"),
+            "baseline SurrealDB write failed 1 time(s)",
+        );
+        assert!(crate::sul_db_link::is_link_lost(&error));
+        let text = format!("{error:#}");
+        for needle in [
+            "dbnum=7999 基线摄入失败",
+            "没清库",
+            "写入标记仍是 writing",
+            "baseline SurrealDB write failed 1 time(s)",
+            "element batch #2 没写完",
+        ] {
+            assert!(text.contains(needle), "缺「{needle}」：{text}");
+        }
     }
 }

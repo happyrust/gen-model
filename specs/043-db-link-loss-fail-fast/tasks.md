@@ -1,7 +1,7 @@
 # 043 库连接断了、入库任务两分钟内失败：任务
 
-**Spec**: `spec.md`（Approved） · **Plan**: `plan.md`（Approved） · **Status**: P0 完成、G0 已定（2026-11-20；T004 与 A6 小实验留到 G1 之前），P1 已提交（f0116d08c；T103、T105、T106 等 `handlers.rs` 协调），P2 完成（T301、T306 随 P2 提前做了；
-落盘形态下探活从此真的会起来，发布前先做 T004）  
+**Spec**: `spec.md`（Approved） · **Plan**: `plan.md`（Approved） · **Status**: P0 完成、G0 已定（2026-11-20；T004 与 A6 小实验留到 G1 之前），P1 已提交（f0116d08c；T103、T105、T106 等 `handlers.rs` 协调），P2 已提交（5f5ab7b78；T301、T306 随 P2 提前做了；
+落盘形态下探活从此真的会起来，发布前先做 T004），P3 先做了不用协调的 T303（T302、T304 等协调）  
 `[P]` = 可与同阶段其它 `[P]` 并行。每个阶段的提交都先问用户。
 
 ## 实现时必须守住的现有约定（不改）
@@ -79,15 +79,25 @@
       2026-11-20：随 P2 提前做了——lane 的账要用 `LinkLost`。
 - [ ] T302 整段包 `on_link`（G0 定，取代逐处包）：`src/data_interface/manual_update.rs` `initialize_dbnum_baseline_in` 改成外壳 + 内层，
       外壳只做 `on_link(link, "整库初始化", 内层(…))`。该文件有别人未提交的改动，动之前先协调。
-- [ ] T303 `src/data_interface/dbnum_initialize.rs`：裁决认 `LinkLost` → 不清库、error 日志、`bail!`（写明写入标记仍是 writing、停在哪一步）；
+- [x] T303 `src/data_interface/dbnum_initialize.rs`：裁决认 `LinkLost` → 不清库、error 日志、`bail!`（写明写入标记仍是 writing、停在哪一步）；
       `wipe_and_bail` 遇到 `LinkLost` 不清库。`src/versioned_db/baseline_ingest.rs` `ingest_file` 的失败出口同样处理。
+      2026-11-20：初始化的两条裁决路都走 `wipe_and_bail`，它先问 `baseline_ingest::link_lost_at_failure`：lane 的账里记着断开，
+      或探活此刻判断开（还没探到过的不算），就走 `stop_without_wipe`——不清库，error 日志一行，错误链里带着 `LinkLost`，
+      文字写明写入标记仍是 writing、库恢复后整库重来。「停在哪一步」由 `LinkLost` 的文字说（哪条 lane 的哪一笔没写完，
+      或「失败出口」），任务行上本来就有当前步骤，不另取。半边失败那条路把两条 lane 的账一并带进报错。
+      `ingest_file` 同样处理，两处共用这两个函数。清库途中才断开的这里接不住，靠 T302 的外壳。
 - [ ] T304 `src/data_interface/batch_worker.rs`：失败回执与失败账 `reason` 带上那句「库连接已断」（多半已是原样透传，T002 确认后只补缺的）；
       批次失败后的收尾若读写库，一并包上。
 - [ ] T305 [P] 测试：失败出口在 `LinkLost` 时不调清库、直接 `Err`（`dbnum_initialize.rs`）；源码钉：`initialize_dbnum_baseline_in`
       外壳的函数体是 `on_link(`。
+      2026-11-20：失败出口这一半做了：`dbnum_initialize` 里 mem 库实测一个（断开时一行不清、错误认得出断库；连着时照旧清），
+      `baseline_ingest` 里失败出口的判断、报错文字各一个，外加 `ingest_file` 先问库连接再清库的源码钉；
+      拿掉检查跑一次都红（`.agent-tmp/spec043-p3/test-red.log`）。外壳是 `on_link(` 的源码钉随 T302。
 - [x] T306 [P] 测试（`src/sul_db_link.rs`）：`on_link` 在断开信号下立刻返回 `LinkLost`、连着时原样返回；`is_link_lost` 认得包了几层上下文的错误。
       2026-11-20：随 P2 做了，5 个；另钉住单测里进程那一份恒为连着、不起探活。
 - [ ] T307 `cargo check`、测试；隔离环境数据三成处停库一轮先看一眼；补丁 p3；问用户后提交。
+      2026-11-20：不用协调的部分先出补丁 p3a（`output/spec043/patches/p3a.patch`）：相关五个模块 100 个测试过
+      （`.agent-tmp/spec043-p3/test-green.log`），`cargo check --lib` 过。隔离环境停库一轮等 T302 做完再一起看。
 
 ## P4：派发门（US2）
 
