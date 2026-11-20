@@ -45,6 +45,7 @@ use crate::data_interface::persist_writer::{
 use crate::data_interface::task_end::{
     RoomGenerationStamp, TaskDataOutcome, TaskEnd, TaskModelOutcome,
 };
+use crate::sul_db_link::LinkHandle;
 use crate::versioned_db::baseline_ingest::{self, StreamedBaseline};
 
 /// 模型半边跑不跑。
@@ -220,7 +221,7 @@ pub(crate) async fn initialize(
 
     // 从这里起有写者在跑：之后的任何失败都要先排空、再清库。库连接断了 lane 不排空、自己提前收工（ADR-104）。
     crate::data_interface::batch_worker::set_active_task_stage("ingest_and_generate");
-    let link = crate::sul_db_link::LinkHandle::process();
+    let link = LinkHandle::process();
     let attributes = Lane::spawn_on(
         db.clone(),
         "element batch",
@@ -233,7 +234,7 @@ pub(crate) async fn initialize(
         "model slice",
         MODEL_LANE_DEPTH,
         OnWriteError::StopWriting,
-        link,
+        link.clone(),
     );
 
     // 入库进度（spec 041）：两段的分子是两条 lane 各自写成的数，总数与失败由两半边记进同一份计数；
@@ -275,13 +276,8 @@ pub(crate) async fn initialize(
         log::warn!("{error:#}");
     }
 
-    // ── 裁决：lane 失败 → 清库 → Err ────────────────────────────────────────────────
-    let (data, model) = match halves {
-        Ok((data, model)) => (data, model),
-        Err(error) => {
-            return wipe_and_bail(db, dbnum, request.file_name, format!("{error:#}")).await;
-        }
-    };
+    // ── 裁决：lane 失败 → 清库 → Err；库连接断了不清库（ADR-104）───────────────────────────
+    let writers = [&attribute_writer, &model_writer];
     let writer_failures = [
         attribute_writer.failure("attribute lane"),
         model_writer.failure("model lane"),
@@ -289,8 +285,20 @@ pub(crate) async fn initialize(
     .into_iter()
     .flatten()
     .collect::<Vec<_>>();
+    let (data, model) = match halves {
+        Ok((data, model)) => (data, model),
+        Err(error) => {
+            // lane 停收时半边那头只看得到 send 失败，断开的来龙去脉在 lane 的账里，一并带上。
+            let summary = std::iter::once(format!("{error:#}"))
+                .chain(writer_failures)
+                .collect::<Vec<_>>()
+                .join("；");
+            return wipe_and_bail(db, &link, &writers, dbnum, request.file_name, summary).await;
+        }
+    };
     if !writer_failures.is_empty() {
-        return wipe_and_bail(db, dbnum, request.file_name, writer_failures.join("；")).await;
+        let summary = writer_failures.join("；");
+        return wipe_and_bail(db, &link, &writers, dbnum, request.file_name, summary).await;
     }
     data.leaf.acknowledge(started);
     // 模型 lane 排空成功 = 交出去的每一笔都在库里了：逐根成败进进程内账本（ADR-079）。
@@ -400,12 +408,27 @@ pub(crate) async fn initialize(
 }
 
 /// lane 失败的出口：清库、报错。清库自己失败也要 Err——两个原因并成一句。
+///
+/// 库连接断了就不清（ADR-104）：lane 的账里记着断开，或探活此刻判断开——清不动，只会挂在断了的连接上；
+/// 写入标记仍是 writing，库回来以后整库重来。清库途中才断开的这里接不住，要靠外层的
+/// [`crate::sul_db_link::on_link`]。
 async fn wipe_and_bail<T>(
     db: &Surreal<Any>,
+    link: &LinkHandle,
+    writers: &[&WriterOutcome],
     dbnum: u32,
     file_name: &str,
     summary: String,
 ) -> anyhow::Result<T> {
+    if let Some(lost) = baseline_ingest::link_lost_at_failure(writers, link) {
+        return Err(baseline_ingest::stop_without_wipe(
+            "初始化",
+            file_name,
+            dbnum,
+            lost,
+            &summary,
+        ));
+    }
     log::error!("initialization failed: file={file_name} dbnum={dbnum}: {summary}");
     println!("{file_name}: 初始化失败，清库后重来（dbnum={dbnum}）: {summary}");
     baseline_ingest::wipe_after_failure_on(db, dbnum).await?;
@@ -1081,5 +1104,70 @@ mod tests {
             (0, 0),
             "别的 dbnum 不算"
         );
+    }
+
+    /// ADR-104：库连接断了，失败出口不清库、直接 `Err`（错误链里带着那次断开）；连着时照旧清库。
+    /// 清库会整份作废进程级目录记忆，拿着 memo 单测那把锁跑；锁留在同步栈上，不跨 `.await`。
+    #[test]
+    fn a_lost_link_fails_without_wiping() {
+        use super::{
+            LinkHandle, WriterOutcome, baseline_counts_on, two_databases_sharing_a_dbnum,
+            wipe_and_bail,
+        };
+        use crate::sul_db_link::{LinkLost, SETTLE, is_link_lost};
+        let _memo = crate::data_interface::cata_dependency::memo_test_guard();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (a, b) = two_databases_sharing_a_dbnum(7959, 24359).await;
+                let (link, manual) = LinkHandle::manual(SETTLE);
+                let clean = WriterOutcome::default();
+                let lost = WriterOutcome {
+                    errors: 1,
+                    link_lost: Some(LinkLost {
+                        since: None,
+                        misses: 3,
+                        what: "element batch #2 没写完".to_string(),
+                    }),
+                    abandoned: 5,
+                    ..WriterOutcome::default()
+                };
+
+                manual.up();
+                let error = wipe_and_bail::<()>(&a, &link, &[&lost, &clean], 7959, "x", "s".into())
+                    .await
+                    .unwrap_err();
+                assert!(is_link_lost(&error), "{error:#}");
+                assert!(format!("{error:#}").contains("没清库"), "{error:#}");
+                assert_eq!(
+                    baseline_counts_on(&a, 7959).await.unwrap(),
+                    (3, 1),
+                    "lane 的账里记着断开：一行不清"
+                );
+
+                manual.down();
+                let error = wipe_and_bail::<()>(&a, &link, &[&clean], 7959, "x", "s".into())
+                    .await
+                    .unwrap_err();
+                assert!(is_link_lost(&error), "{error:#}");
+                assert_eq!(
+                    baseline_counts_on(&a, 7959).await.unwrap(),
+                    (3, 1),
+                    "探活此刻判断开：一行不清"
+                );
+
+                manual.up();
+                let error = wipe_and_bail::<()>(&b, &link, &[&clean], 7959, "x", "s".into())
+                    .await
+                    .unwrap_err();
+                assert!(!is_link_lost(&error), "{error:#}");
+                assert_eq!(
+                    baseline_counts_on(&b, 7959).await.unwrap(),
+                    (0, 0),
+                    "连着、账里也没记：照旧清库"
+                );
+            });
     }
 }
