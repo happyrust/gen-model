@@ -45,6 +45,7 @@ use crate::data_interface::persist_writer::{
 use crate::data_interface::task_end::{
     RoomGenerationStamp, TaskDataOutcome, TaskEnd, TaskModelOutcome,
 };
+use crate::data_interface::task_registry::TaskRegistry;
 use crate::sul_db_link::LinkHandle;
 use crate::versioned_db::baseline_ingest::{self, StreamedBaseline};
 
@@ -463,9 +464,21 @@ const INNER_EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 /// 库回来以后整库重来。
 ///
 /// 内层没走到不清库的出口（[`baseline_ingest::stop_without_wipe`]）就被截断时，这里补记一次断库停下，
-/// 批次收尾才认得、不去收标记；错误上补一句怎么解除，和那个出口同一个说法。内层自己从那个出口
-/// 停下的原样返回。
+/// 批次收尾才认得、不去收标记；错误上写明内层停在哪一步（[`stop_point`]）、怎么解除，后者和那个出口
+/// 同一个说法。内层自己从那个出口停下的原样返回。
 pub(crate) async fn bounded_by_link<T>(
+    link: &LinkHandle,
+    dbnum: u32,
+    inner: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let task_row = crate::data_interface::batch_worker::active_task_id()
+        .map(|task_id| (TaskRegistry::global(), task_id));
+    bounded_by_link_on(task_row, link, dbnum, inner).await
+}
+
+/// [`bounded_by_link`] 的本体。`task_row`：本任务的任务行（登记表、任务号），任务之外（命令行、单测）是 `None`。
+async fn bounded_by_link_on<T>(
+    task_row: Option<(&TaskRegistry, String)>,
     link: &LinkHandle,
     dbnum: u32,
     inner: impl std::future::Future<Output = anyhow::Result<T>>,
@@ -478,7 +491,13 @@ pub(crate) async fn bounded_by_link<T>(
         outcome = &mut inner => outcome,
         () = link.until_down() => match tokio::time::timeout(INNER_EXIT_GRACE, &mut inner).await {
             Ok(outcome) => outcome,
-            Err(_) => crate::sul_db_link::on_link(link, &what, inner).await,
+            Err(_) => {
+                let what = match task_row.and_then(|(registry, id)| stop_point(registry, &id)) {
+                    Some(stopped) => format!("{what}，{stopped}"),
+                    None => what,
+                };
+                crate::sul_db_link::on_link(link, &what, inner).await
+            }
         },
     };
     match outcome {
@@ -493,6 +512,53 @@ pub(crate) async fn bounded_by_link<T>(
             )))
         }
         outcome => outcome,
+    }
+}
+
+/// 外壳丢下内层时内层停在哪：任务行上的步骤与进度，和面板看到的同一份。进度是采样器每秒抄进去的，
+/// 走到这里 lane 已停了一个宽限，写成的数早已不动。行上什么都没有时 `None`。
+fn stop_point(registry: &TaskRegistry, task_id: &str) -> Option<String> {
+    let row = registry.get(task_id)?;
+    let mut counts = Vec::new();
+    if let Some(data) = row.data_progress {
+        counts.push(format!("数据 {} 条", done_of(data.done, data.total)));
+    }
+    if let Some(dependency) = row.dependency_write_progress {
+        counts.push(format!(
+            "目录依赖 {} 笔",
+            done_of(dependency.done, dependency.total)
+        ));
+    }
+    if let Some(total) = row.total_units {
+        let done = row.units_done.unwrap_or(0);
+        counts.push(match row.units_failed.filter(|failed| *failed > 0) {
+            Some(failed) => format!("模型 {done} / {total} 根、其中失败 {failed} 根"),
+            None => format!("模型 {done} / {total} 根"),
+        });
+    }
+    let counts = counts.join("，");
+    let stage = row.current_stage.as_deref().map(stage_word);
+    match (stage, counts.is_empty()) {
+        (Some(stage), true) => Some(format!("停在「{stage}」")),
+        (Some(stage), false) => Some(format!("停在「{stage}」（{counts}）")),
+        (None, false) => Some(format!("停下时{counts}")),
+        (None, true) => None,
+    }
+}
+
+fn done_of(done: u64, total: Option<u64>) -> String {
+    total.map_or_else(|| done.to_string(), |total| format!("{done} / {total}"))
+}
+
+/// 步骤名用面板（`qStageWord`）的说法：回执在面板「原因：」里原样显示。外壳只包着初始化，只列这一路的步骤。
+fn stage_word(stage: &str) -> &str {
+    match stage {
+        "ingest_and_generate" => "解析保存与模型生成",
+        "dependency_index" | "dependency_closure" => "目录依赖",
+        "drain_lanes" => "等待写入完成",
+        "verify" => "核对",
+        "task_end" => "收尾提交",
+        other => other,
     }
 }
 
@@ -1356,6 +1422,72 @@ mod tests {
                 && text.contains("写入标记仍是 writing")
                 && text.contains("人工执行这个库或重启后端"),
             "{text}"
+        );
+    }
+
+    /// 规格 SC-004：外壳丢下内层时，错误里写内层停在哪一步——任务行上的步骤（面板的说法）与进度；
+    /// 行上没有的格子不写，不认得的步骤照原名，没有任务行就和原来一样。
+    #[tokio::test(start_paused = true)]
+    async fn the_dropped_inner_leaves_where_it_stopped_in_the_error() {
+        use super::{LinkHandle, bounded_by_link_on, stop_point};
+        use crate::data_interface::task_registry::TaskRegistry;
+        use crate::sul_db_link::{SETTLE, is_link_lost};
+        const DBNUM: u32 = 7954;
+        let registry: &'static TaskRegistry = Box::leak(Box::new(TaskRegistry::default()));
+        for task_id in ["db-1", "db-2", "db-3"] {
+            registry.insert_queued_batch(task_id, "P", DBNUM, "DESI", 0, None, 2, None);
+        }
+        assert_eq!(stop_point(registry, "db-1"), None, "行上什么都没有");
+        assert_eq!(stop_point(registry, "db-9"), None, "没有这一行");
+
+        registry.set_stage("db-1", "ingest_and_generate");
+        registry.set_data_progress("db-1", 0, Some(170_085));
+        registry.set_unit_totals("db-1", 6_772);
+        registry.set_units_done("db-1", 2_128);
+        let (link, manual) = LinkHandle::manual(SETTLE);
+        manual.down();
+        let error = bounded_by_link_on::<()>(
+            Some((registry, "db-1".to_string())),
+            &link,
+            DBNUM,
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err();
+        assert!(is_link_lost(&error), "{error:#}");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains(
+                "dbnum=7954 整库初始化，停在「解析保存与模型生成」（数据 0 / 170085 条，\
+                 模型 2128 / 6772 根）"
+            ) && text.contains("dbnum=7954 整库初始化停下"),
+            "{text}"
+        );
+        let error = bounded_by_link_on::<()>(None, &link, DBNUM, std::future::pending())
+            .await
+            .unwrap_err();
+        assert!(!format!("{error:#}").contains("停在"), "{error:#}");
+
+        registry.set_stage("db-1", "dependency_closure");
+        registry.set_data_progress("db-1", 170_085, Some(170_085));
+        registry.set_dependency_write_progress("db-1", 12, 69);
+        registry.set_units_failed("db-1", 3);
+        assert_eq!(
+            stop_point(registry, "db-1").as_deref(),
+            Some(
+                "停在「目录依赖」（数据 170085 / 170085 条，目录依赖 12 / 69 笔，\
+                 模型 2128 / 6772 根、其中失败 3 根）"
+            )
+        );
+        registry.set_stage("db-2", "wipe_reinit");
+        assert_eq!(
+            stop_point(registry, "db-2").as_deref(),
+            Some("停在「wipe_reinit」")
+        );
+        registry.set_data_progress("db-3", 40, None);
+        assert_eq!(
+            stop_point(registry, "db-3").as_deref(),
+            Some("停下时数据 40 条")
         );
     }
 }
