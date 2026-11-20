@@ -1,3 +1,34 @@
+## 2026-11-20
+
+### 构件的房间归属由后端回答：`GET /api/v1/element/rooms`（Spec 045，接口文档 §4.13.8）
+
+- **为什么**：plant-ui「房间」页签与「查看所属房间」原来自己拼 `room_relate` 图查询，那套写法沿 `pe` / `pe_owner` 找子件，平表化库里恒为空——
+  复制粘贴出来的支管增量更新之后，房间边已经算好落库，页签里却还是没有房间。归属规则应由算房间的一方回答（宪章 II：一条规则一处实现）。
+- **改**：新端点按「自身 ∪ 全部后代」回答一个构件属于哪些房间（`web_service::room_membership_api`，`caliber = self_and_descendants`）：
+  - 落盘形态读 `room_relate` 与 `inst_relate.anc CONTAINS 构件`（全部后代，走 `idx_inst_relate_anc`），读透形态复用常驻房间模型
+    （`room_read_through::lookup_with_members`，后代分属几个生成根时逐根现算再合并）；每间房按房间 refno 归并、留最强一条边，平局保自身边；
+    共用墙的面板按房号挑房间，挑不出唯一一间时 `room` 为 `null`。
+  - 为什么是全部后代：房间边挂在有几何的叶子件上，BRAN 自己没有 `inst_relate` 行；只到直接子层时选 PIPE 一件都找不到（AMS 落盘站点上
+    4 个 PIPE 全答空，它们的管件在 2–9 间房里），读透形态选 PIPE 还会一直答「房间模型未就绪」。WORL / SITE / ZONE 这类
+    层级容器的后代是整库级，回 422 `container`（与生成接口拒绝容器同一个判法与错误码），请用户按房间查看。
+  - 答复恒带 `caliber`、`status`（与 `/spatial/rooms` 同一处折出）与 `settled`（这份归属算完没有：所在生成单元的生成凭证 + 所在库的房间欠账，
+    后代分属几个生成根时每一根都算完才算完；读透形态下房间模型正在更新时为 `false`）。房间体制没就绪时照样 200 并写明原因，不回 409。
+  - 老边没有 `inside_count` / `center_dist` 时给 `null`，不补 0；读出来的边有一格解析不了，整次 500 并点名那条边，不返回缺行的列表。
+  - 落盘形态先判 `settled` 再读边（spec 045 FR-013）：生成凭证与整库房间对齐都在对应写入提交之后才记，两者并发读时，生成恰好落在两次读之间
+    会把生成前的边（新粘贴的构件就是空表）配上 `settled: true`。
+  - 房间名取 `DirectTreeService::name_of`，与 `/spatial/rooms` 同源；「构件不存在」的判法单抽成 `web_service::is_missing_element`，
+    404 分型与这里共用。
+- **调用方怎么认旧后端**：没有这条路由 → 404 / 405 且不是错误信封；只在测试站点上跑过的草稿构建 → 200 但没有 `caliber`，不该照画；
+  `caliber` 是 `self_and_direct_members` 的是只到直接子层的测试构建，PIPE 这一层会漏房间，同样不该照画。
+- **验证**（cargo 一律经构建锁、`-Jobs 2`）：
+  - 后端：`cargo test --lib -- web_service::room_membership_api data_interface::room_read_through fast_model::spatial_rooms`
+    40 过 / 0 失败 / 0 忽略（含 `mem://` 库上真跑的 `durable_edges_reach_every_room_of_descendants`：库里一条 `pe` 记录都没有，
+    PIPE 照样拿到两条分支的五间房；以及钉「先判后读」的 `durable_settled_is_judged_before_edges_are_read`）；`cargo check` 通过；
+    改动行 rustfmt 无差异。
+  - 同一批改动的 plant-ui（分支 `work/element-rooms-client-master`）：`cargo test -p rs-plant -p plant-ui -p plant-ui-data`
+    601 过 / 0 失败 / 16 忽略（忽略的都是要本机库或模型目录的手动探针；库供数老边那条在内）；`cargo check`（native 与 wasm32）通过。
+  - 没做：AMS 落盘站点实测（spec 045 Phase 3，T027–T033：编发布构建、换后端、逐个构件对账、界面测），要另批。
+
 ## 0.1.49 — 2026-11-19
 
 ### 几何库：轮廓自交的旧式 POHE 面改按截面口径挤薄板，整只多面体不再因为一张面拼不成壳而丢掉；5101 不再每次重启都整库重排
