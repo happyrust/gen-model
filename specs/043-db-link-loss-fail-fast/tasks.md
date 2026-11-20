@@ -1,0 +1,101 @@
+# 043 库连接断了、入库任务两分钟内失败：任务
+
+**Spec**: `spec.md`（Approved） · **Plan**: `plan.md`（Approved） · **Status**: P0 完成、G0 已定（2026-11-20；T004 与 A6 小实验留到 G1 之前），P1 待开工  
+`[P]` = 可与同阶段其它 `[P]` 并行。每个阶段的提交都先问用户。
+
+## 实现时必须守住的现有约定（不改）
+
+- 写入标记（ADR-072 D1）、开工前清残留（ADR-071 S5）、先排空再清库（库连接已断时的例外只在 T303）。
+- `DATA_BATCH_PARK_AFTER = 1` 与失败账的口径（待定事项 2 选 (b) 才动）。
+- 暂停先于派发门；041 的放行规则不变。
+- 语句错误、冲突、超时在 lane 里的处理不变。
+- 数据进度条的口径（写成的元素条数）不变。
+
+## P0：核实与基线（不改产品代码）
+
+- [x] T001 留底：把计划里要改的文件拷到 `output/spec043/baseline/`（只放这些文件），记下 HEAD 与各文件是否有别人未提交的改动
+      （已知 `src/data_interface/cata_dependency.rs` 有 +1 / −2）。
+      2026-11-20：15 个文件带 `MANIFEST.tsv`；带别人改动的另有 `lib.rs`、`batch_queue.rs`、`web_service/mod.rs`，共 8 个（证据 §1.3）。
+- [x] T002 走查入库路径上每一处读写库的 await，列表进证据 §1（文件:行、调了什么、有没有期限、打算包在哪一层）：
+      `src/data_interface/batch_worker.rs`（冻结点到批次收尾、失败回执）、`src/data_interface/manual_update.rs`
+      （`initialize_dbnum_baseline_in` 及其调用方）、`src/data_interface/dbnum_initialize.rs`（含 `model_half`）、
+      `src/versioned_db/baseline_ingest.rs`、`src/data_interface/cata_dependency.rs`、`src/data_interface/cata_closure.rs`、
+      `src/data_interface/parse_error.rs`、`src/data_interface/fast_delete.rs`、`src/data_interface/task_end.rs`、
+      `src/data_interface/write_state.rs`。
+      2026-11-20：只有写入 lane 有期限，失败出口清库与收尾会挂；worker 回执不碰库（证据 §1.1）。
+- [ ] T003 [P] 核实客户端在断开与重连时怎么处理在途与排队的请求（规格 A6）：读 `Cargo.lock` 对应版本 surrealdb 的 WS 引擎源码；
+      隔离环境小实验（停库 → 发一笔写、调用方放弃 → 起库 → 看那笔写有没有落）。结论进证据 §2。
+      2026-11-20：源码部分完成，A6 属实（证据 §2）；小实验未做，与 T004 一起做。
+- [ ] T004 [P] 探活实测：隔离环境 7997 完整入库三轮，每秒探一次（新脚本 `output/spec043/probe-under-load.ps1`），记耗时分布与同机负载
+      （沿用 `t407-load.tsv` 那套）；定判定次数、间隔、落定时间。证据 §3。
+- [x] T005 [P] 只读查 plant3d-web、plant-ui 两个仓库里读 `/health` 顶层 `status` 的地方。证据 §4。
+      2026-11-20：两个都不读；另发现 `/health` 库断时顶层跟读面走（`f888e9dc2`），与待定事项 1 冲突，G0 重议。
+- [x] T006 [P] 定位：派发器取下一行的地方（`src/data_interface/batch_worker.rs`）、队列快照的构造（`GET /api/v1/queue`）、常驻探活该在哪里起
+      （后端连上库之后的那一处）、面板「增量任务」页渲染队列行与进度的地方（`tools/deploy-dash/deploy-dash/src/`）。证据 §1。
+      2026-11-20：见证据 §1.2。
+- [x] T007 ADR-104 草稿（`docs/adr/ADR-104-*.md`：库连接状态、派发门、库连接已断时不清库就失败）。
+- [x] G0 把 T002 – T007 的结果报给用户；与假设不符先改规格与计划。
+      2026-11-20：顶层口径维持 (a)；落定 180 秒；整段包；探活懒启动。规格、计划已改。T004 与 A6 小实验在 G1 之前做。
+
+## P1：库连接状态与健康信息（US3）
+
+- [ ] T101 新模块 `src/sul_db_link.rs`：`probe_once`、状态与判定纯函数、常驻任务、`LinkHandle`（含 `manual()`）、`until_down`、
+      `until_settled`、状态变化日志与断连账本；在声明 `surreal_retry` 的同一处声明模块。
+- [ ] T102 起常驻任务：第一次取进程那一份状态时懒启动（`OnceLock`），落盘形态才起；不动 `src/lib.rs`（有别人未提交的改动）。
+- [ ] T103 `src/web_service/handlers.rs`：现场探活改调 `probe_once`；`sul_db.link`；库断时顶层 `degraded`（待定事项 1）。
+- [ ] T104 [P] 测试（`src/sul_db_link.rs`）：连续 N 次才判断开、一次回来就恢复、落定时间从最后一次恢复算、`unknown` 不算连着、mem 形态不探。
+- [ ] T105 [P] 测试（`src/web_service/handlers.rs`）：顶层口径（抽成纯函数或源码钉）；`link` 一格的形状。
+- [ ] T106 `cargo check`、相关 `cargo test`；隔离环境停库 / 起库各一次看 `/health`；补丁 `output/spec043/patches/p1.patch`；问用户后提交。
+
+## P2：写入 lane 遇断开提前收尾（US1）
+
+- [ ] T201 `src/data_interface/persist_writer.rs`：「发一笔」可注入；`attempt_once` 与 `until_down` 竞速；`Attempt::LinkLost`；
+      写者停收、计 `abandoned`、丢接收端；`WriterOutcome` 加 `link_lost`、`abandoned`，`summary` / `failure` 带上；模块注释改写。
+- [ ] T202 调用方传 `LinkHandle`：`src/data_interface/dbnum_initialize.rs`（两条 lane）、`src/versioned_db/baseline_ingest.rs`（`ingest_file`）。
+- [ ] T203 测试（`persist_writer.rs`，注入永不返回的发库）：断开信号一到，在飞那笔不等期限就失败；排着的计入 `abandoned`；
+      之后 `send` 失败；`Continue` 与 `StopWriting` 两档一样；语句错误仍照原规矩（现有测试不改）。临时退回旧写法跑一次，确认会红。
+- [ ] T204 `cargo check`、测试；补丁 p2；问用户后提交。
+
+## P3：入库路径有界、失败出口（US1、US5）
+
+- [ ] T301 `src/sul_db_link.rs`：`LinkLost` 错误、`is_link_lost`、`on_link`。
+- [ ] T302 整段包 `on_link`（G0 定，取代逐处包）：`src/data_interface/manual_update.rs` `initialize_dbnum_baseline_in` 改成外壳 + 内层，
+      外壳只做 `on_link(link, "整库初始化", 内层(…))`。该文件有别人未提交的改动，动之前先协调。
+- [ ] T303 `src/data_interface/dbnum_initialize.rs`：裁决认 `LinkLost` → 不清库、error 日志、`bail!`（写明写入标记仍是 writing、停在哪一步）；
+      `wipe_and_bail` 遇到 `LinkLost` 不清库。`src/versioned_db/baseline_ingest.rs` `ingest_file` 的失败出口同样处理。
+- [ ] T304 `src/data_interface/batch_worker.rs`：失败回执与失败账 `reason` 带上那句「库连接已断」（多半已是原样透传，T002 确认后只补缺的）；
+      批次失败后的收尾若读写库，一并包上。
+- [ ] T305 [P] 测试：失败出口在 `LinkLost` 时不调清库、直接 `Err`（`dbnum_initialize.rs`）；源码钉：`initialize_dbnum_baseline_in`
+      外壳的函数体是 `on_link(`。
+- [ ] T306 [P] 测试（`src/sul_db_link.rs`）：`on_link` 在断开信号下立刻返回 `LinkLost`、连着时原样返回；`is_link_lost` 认得包了几层上下文的错误。
+- [ ] T307 `cargo check`、测试；隔离环境数据三成处停库一轮先看一眼；补丁 p3；问用户后提交。
+
+## P4：派发门（US2）
+
+- [ ] T401 派发处（`src/data_interface/batch_scheduler.rs` `BatchScheduler::freeze_next`，由 `batch_worker.rs` `drain_queue_until_empty` 调；证据 §1.2）：先判暂停，再判库连接；不是「连着并已落定」不取下一行；等 `until_settled` 或原有唤醒源。
+- [ ] T402 队列快照行加 `waiting_on_link`（构造处按 T006）；入队回执在库不是 `up` 时加一句（`src/data_interface/manual_update.rs` 执行入口、
+      `src/data_interface/node_generate_ingest.rs`）。
+- [ ] T403 面板「增量任务」页显示「等库连接恢复（自 HH:MM:SS）」（`tools/deploy-dash/deploy-dash/src/` 对应文件，按 T006）。
+- [ ] T404 [P] 测试：门的判定纯函数（暂停 / 放行 / 断开 / 未落定 / 落定）；源码钉：派发处先判暂停、再判库连接。
+- [ ] T405 部署面板的测试与检查（按 041 P5 的做法）；补丁 p4；问用户后提交。
+
+## P5：进度（US4）
+
+- [ ] T501 `src/data_interface/cata_closure.rs`：`dependency_index` 那一声提到读库之前。
+- [ ] T502 `src/data_interface/persist_writer.rs` 的 `WriteJob` 加段标记、lane 分段计写成笔数；`src/versioned_db/baseline_ingest.rs`
+      `persist_dependency_closure` 设总笔数；`src/data_interface/ingest_progress.rs` 加 `dependency_total` / `dependency_done` 并抄进任务行。
+- [ ] T503 面板显示「目录依赖 a / b 笔」（同 T403 的文件；待定事项 4 选 (a) 时）。
+- [ ] T504 [P] 测试：分段计数只算写成的（`persist_writer.rs`、`ingest_progress.rs`）；步骤名先于读库（源码顺序钉）。
+- [ ] T505 `cargo check`、测试；补丁 p5；问用户后提交。
+
+## P6：端到端、文档、提交
+
+- [ ] T601 编译（`output\ops\with-build-lock.ps1 -Jobs 2`），起隔离栈（端口 18209 / 18222 / 18650 – 18653）。
+- [ ] T602 SC-001 – SC-004：三处停库各三轮（`output\spec041\measure-p4.ps1` 的停库参数；脚本复制到 `output\spec043\` 再改）。
+- [ ] T603 SC-005、SC-006：两库排队、停库、起库；`/health` 按时读数。
+- [ ] T604 SC-007、SC-010：不停库三轮、与改动前交替重计。
+- [ ] T605 SC-008：停库失败 → 起库 → 人工执行；另一轮重启后端；各表行数对照干净跑。
+- [ ] T606 SC-009：任务行与面板截图。
+- [ ] T607 文档：`docs/specs/web-service-api.md` §4.1 与队列一节；ADR-104 定稿；`specs/041-node-generate-data-ingest/tasks.md` F001 勾掉并指向 043。
+- [ ] T608 证据 `docs/evidence/2026-11-2x-spec043-db-link-loss.md` 收齐；补丁 p6；逐条报结果，问用户提不提交、要不要出包。
+- [ ] T609 把 T602 / T605 的停库那一轮固化成可复跑的回放用例（`docs/plans/2026-11-20-increment-test-review.md` 建议 5）。`tests/increment_replay` 现有的故障开关只有 `fail_roots`、`AIOS_TEST_FAIL_DATA_ENDS` 和 `kill_on_log`（杀的是服务，不是库），要加一个「日志出现某句时停掉本次运行的 surreal、隔 N 秒再起」的步骤开关，再加一条断库链：判任务在期限内失败、没清库、起库后人工执行能追平；在 `tests/fixtures/increment_cases.json` 登记（承载 `replay:<用例名>`）。`tests/increment_replay/` 与登记表现在有别人未提交的改动，等那边落地、问过用户再动。
