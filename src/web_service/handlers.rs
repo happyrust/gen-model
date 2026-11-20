@@ -525,7 +525,8 @@ pub async fn plant_ui_web(
 /// 自己就先失联）；断连账本（次数 / 最近时刻 / 最近错误）由写路径与探活失败
 /// 共同记账，进程内状态、重启清零。SDK 会自动重连，所以常见形态是
 /// `connected: true` 而 `last_disconnect_at` 是几分钟前——「刚才断过一次，
-/// 现在好了」正是这份字段组合要说的话。
+/// 现在好了」正是这份字段组合要说的话。`link` 是常驻探活那一份（[`crate::sul_db_link`]）：
+/// 它判断开、或这一次现场探活没回，顶层都是 `degraded`。
 // Root census reads large generation receipts. It is an observation, never a
 // completion barrier. One refresh may run at a time; HTTP cancellation must not
 // launch overlapping database scans. All domain decisions retain fresh reads.
@@ -1170,27 +1171,16 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "bind_addr": http_bind_addr,
         "public_addr": http_public_addr,
     });
-    let probe_started = std::time::Instant::now();
-    let sul_db_connected = match tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        aios_core::SUL_DB.query("RETURN 1;"),
-    )
-    .await
-    {
-        Ok(Ok(_)) => json!({
+    // 与常驻探活共用一个探活函数：期限和没回的文字是同一套，断连账本里两边的原因对得上。
+    let sul_db_connected = match crate::sul_db_link::probe_once(&aios_core::SUL_DB).await {
+        Ok(elapsed) => json!({
             "connected": true,
-            "ping_ms": probe_started.elapsed().as_millis() as u64,
+            "ping_ms": elapsed.as_millis() as u64,
         }),
-        Ok(Err(error)) => {
+        Err(miss) => {
             crate::surreal_retry::record_sul_db_disconnect(&format!(
-                "/health 探活 transport failed: {error}"
+                "/health 探活 transport failed: {miss}"
             ));
-            json!({ "connected": false, "ping_ms": serde_json::Value::Null })
-        }
-        Err(_) => {
-            crate::surreal_retry::record_sul_db_disconnect(
-                "/health 探活 transport failed: 超过 2 秒未响应",
-            );
             json!({ "connected": false, "ping_ms": serde_json::Value::Null })
         }
     };
@@ -1200,6 +1190,12 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     sul_db["disconnects_total"] = json!(disconnects_total);
     sul_db["last_disconnect_at"] = json!(last_disconnect_at);
     sul_db["last_disconnect_error"] = json!(last_disconnect_error);
+    // 常驻探活判断开时，这一次现场探活答了也记降级：判定恢复之后，顶层才回到 ok（043 FR-030）。
+    let (link_view, link_down) = crate::sul_db_link::LinkHandle::process().health_view();
+    sul_db["link"] = link_view;
+    if link_down {
+        degraded.push("sul_db_link");
+    }
     // 本服务连的是哪个 SurrealDB（配置的 v_ip:v_port，原样、不解析）。给跨部署
     // 互踩防护用：`aios_db.full_init` 的活服务探测此前只能按 project 一刀切
     // （/health 不报库端点），同名工程的隔离沙箱一律被误伤；有了这个键，探测端
@@ -1270,7 +1266,8 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     if sul_db.get("connected").and_then(Value::as_bool) == Some(false) {
         let read_through = state.element_attributes.health().await;
         return Json(json!({
-            "status": if core["status"] == "ready" { "ok" } else { "degraded" },
+            // 库这一次没答：读面就绪也不报 ok（043 FR-030）。巡检、面板、升级自检只看这一格的不少。
+            "status": "degraded",
             "core": core,
             "mirror": {
                 "status": "degraded",
@@ -7865,10 +7862,11 @@ mod tests {
     ///
     /// `connected` 必须来自**带超时**的现场探活——WS 死连接上的查询会无限挂起，
     /// 不包 timeout 的话持久层一断 /health 自己先失联，而运维恰恰在那种时刻查它。
+    /// 现场探活与常驻探活共用 `sul_db_link::probe_once`，期限是它的 `PROBE_TIMEOUT`。
     /// 六个键（connected / ping_ms / disconnects_total / last_disconnect_at /
     /// last_disconnect_error / endpoint）是对外承诺，掉一个都是破坏性修改——
     /// `endpoint` 尤其是 `aios_db.full_init` 跨部署互踩探测的判据，掉了它探测
-    /// 就退回「同名工程一刀切」。
+    /// 就退回「同名工程一刀切」。`link` 是常驻探活那一份（043 FR-031）。
     #[test]
     fn health_exposes_sul_db_probe_and_disconnect_ledger() {
         let source = include_str!("handlers.rs");
@@ -7880,11 +7878,15 @@ mod tests {
             .expect("health 之后是 update_preview")
             .0;
 
-        let timeout_at = body.find("tokio::time::timeout(").expect("探活必须带超时");
-        let probe_at = body
-            .find("SUL_DB.query(\"RETURN 1;\")")
-            .expect("必须现场探活持久层");
-        assert!(timeout_at < probe_at, "超时必须包住探活查询: {body}");
+        assert!(
+            body.contains("crate::sul_db_link::probe_once(&aios_core::SUL_DB)"),
+            "必须现场探活持久层，且与常驻探活共用一个探活函数"
+        );
+        assert!(!body.contains(".query(\"RETURN 1;\")"), "不另写一份探活");
+        assert!(
+            crate::sul_db_link::PROBE_TIMEOUT <= HEALTH_SECTION_BUDGET,
+            "探活必须带超时，且不长于分项上限"
+        );
 
         for key in [
             "\"sul_db\"",
@@ -7898,9 +7900,48 @@ mod tests {
             // 本进程自己拉起来的、还是别人的、会不会随进程消失。
             "\"medium\"",
             "\"durable\"",
+            "sul_db[\"link\"]",
         ] {
             assert!(body.contains(key), "health 必须暴露 {key}: {body}");
         }
+    }
+
+    /// 库断着时顶层是 `degraded`（043 FR-030，待定事项 1 定的 (a)）。这一次现场探活没回走库断分支，
+    /// 读面就绪也不报 ok；现场探活答了、常驻探活却已判断开，记 `sul_db_link` 分项，顶层同样降级。
+    #[test]
+    fn health_reports_a_lost_link_as_degraded() {
+        let source = include_str!("handlers.rs");
+        let body = source
+            .split_once("pub async fn health(")
+            .expect("health handler must exist")
+            .1
+            .split_once("pub async fn update_preview(")
+            .expect("health 之后是 update_preview")
+            .0;
+        let (before_branch, disconnected) = body.split_once("== Some(false) {").expect("库断分支");
+
+        let top = disconnected
+            .split_once("\"status\":")
+            .expect("库断分支的顶层 status")
+            .1
+            .trim_start();
+        assert!(
+            top.starts_with("\"degraded\","),
+            "库断分支顶层一律降级: {top:.80}"
+        );
+        assert!(
+            !body.contains("core[\"status\"] == \"ready\""),
+            "库断时顶层不再跟读面走"
+        );
+
+        let link_at = before_branch
+            .find("crate::sul_db_link::LinkHandle::process().health_view()")
+            .expect("sul_db.link 出自常驻探活那一份");
+        let pushed_at = before_branch
+            .find("degraded.push(\"sul_db_link\")")
+            .expect("常驻探活判断开要记降级分项，而且在两条路分开之前");
+        assert!(link_at < pushed_at);
+        assert_eq!(health_status(&["sul_db_link"], &[]), "degraded");
     }
 
     #[test]
