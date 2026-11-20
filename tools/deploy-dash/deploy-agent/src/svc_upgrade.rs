@@ -248,6 +248,14 @@ impl SvcUpgradeManager {
         self.backup_root().join(svc)
     }
 
+    /// 一次升级期间，备份区里原有的那份备份暂放的位置（和各服务的备份目录并排）。
+    ///
+    /// [`Self::save_backup`] 做新备份时不删原有的那份，挪到这里：升级成了才删；升级没成、旧版本还在位，
+    /// 就由 [`Self::put_back_previous_backup`] 挪回原位。
+    fn svc_backup_prev_dir(&self, svc: &str) -> PathBuf {
+        self.backup_root().join(format!("{svc}.prev"))
+    }
+
     /// 从 stack.toml 读取每个服务的目标相对/绝对路径；读不到则用安装包缺省路径。
     pub fn target_path_for(&self, svc: &str) -> PathBuf {
         let default_rel = match svc {
@@ -709,6 +717,9 @@ impl SvcUpgradeManager {
     }
 
     /// 执行单服务升级：停服务（含依赖它的上游服务）→ 备份旧版本 → 替换新文件 → 重启并校验健康（失败则自动回滚；健康检查通过后再清理暂存）。
+    ///
+    /// 没升成、旧版本仍然在位（文件没换成，或者自动换回去了）时，备份区也还原成这次尝试之前的样子：
+    /// 原来能回滚到哪一版，之后还是哪一版；原来没有可回滚的，之后也没有。
     pub fn apply_upgrade<F>(&self, svc: &str, force: bool, auto_start: bool, mut on_log: F) -> anyhow::Result<ServiceVersionEntry>
     where
         F: FnMut(&str),
@@ -768,7 +779,19 @@ impl SvcUpgradeManager {
         on_log(&format!("[升级 {title}] 2/4 备份当前版本..."));
         let installed_before = self.probe_installed(svc);
         let backup_dir = self.svc_backup_dir(svc);
-        let has_backup = self.save_backup(svc, &target, &installed_before, &backup_dir)?;
+        let has_backup = match self.save_backup(svc, &target, &installed_before, &backup_dir) {
+            Ok(saved) => saved,
+            Err(e) => {
+                // 目标文件还没动：把上面停掉的照原样起回来再报错，不能因为备份没做成就让服务一直停着。
+                on_log(&format!("[升级 {title}] 备份失败：{e}（没有升级，目标文件没有动）"));
+                if has_stack_ps1 && (!was_running || self.ps_start_service(svc, &mut on_log).is_ok()) {
+                    for &dep in stopped_dependents.iter().rev() {
+                        let _ = self.ps_start_service(dep.as_str(), &mut on_log);
+                    }
+                }
+                anyhow::bail!("备份当前版本失败：{e}（没有升级，目标文件没有动）");
+            }
+        };
         if has_backup {
             on_log(&format!("[升级 {title}] 已备份旧版 {} ({}) 到 {}", installed_before.version, installed_before.short_sha, backup_dir.display()));
         }
@@ -778,7 +801,14 @@ impl SvcUpgradeManager {
         if let Err(e) = replace_artifact(svc, &staged_artifact, &target) {
             on_log(&format!("[升级 {title}] 写入失败：{e}，尝试恢复..."));
             if has_backup {
-                let _ = restore_from_backup(svc, &backup_dir, &target);
+                // 旧版本确实在位了，才把备份区还原成这次尝试之前的样子：要么照备份换回成功；要么换回也没成、
+                // 但目标其实没被碰过（比如文件被占着，新的写不进去，换回同样写不进去），内容和刚做的备份一模一样。
+                // 两样都不是的话，这次做的备份是旧版本唯一的一份，原样留着。
+                let restored = restore_from_backup(svc, &backup_dir, &target).is_ok();
+                self.invalidate_cache(&target);
+                if restored || self.target_matches_backup(svc, &backup_dir, &target) {
+                    self.put_back_previous_backup(svc, &mut on_log);
+                }
             } else {
                 let _ = remove_artifact(svc, &target);
             }
@@ -822,9 +852,12 @@ impl SvcUpgradeManager {
                 let _ = self.ps_stop_service(svc, true, &mut on_log);
                 if has_backup {
                     if let Err(re) = restore_from_backup(svc, &backup_dir, &target) {
+                        // 这次做的备份是旧版本唯一的一份：备份区不动，排除原因后还能用「回滚」把它换回去。
                         anyhow::bail!("新版本启动失败（{e}），且回滚文件也失败：{re}");
                     }
                     self.invalidate_cache(&target);
+                    // 旧文件换回去了：这次做的备份和现在装着的是同一版，不留；备份区还原成这次尝试之前的样子。
+                    self.put_back_previous_backup(svc, &mut on_log);
                     if was_running && self.ps_start_service(svc, &mut on_log).is_ok() {
                         for &dep in stopped_dependents.iter().rev() {
                             let _ = self.ps_start_service(dep.as_str(), &mut on_log);
@@ -845,6 +878,15 @@ impl SvcUpgradeManager {
 
         if let Err(e) = fs::remove_dir_all(&stage_dir) {
             on_log(&format!("[升级 {title}] 清理暂存目录警告：{e}"));
+        }
+        // 升级成了：备份区里原有的那份（升级期间挪在一边）到这时才删，现在的备份是刚换下来的这一版。
+        if has_backup {
+            let prev_dir = self.svc_backup_prev_dir(svc);
+            if prev_dir.exists()
+                && let Err(e) = fs::remove_dir_all(&prev_dir)
+            {
+                on_log(&format!("[升级 {title}] 清理上一份备份警告：{e}"));
+            }
         }
 
         let updated_entry = self.entry_for(svc);
@@ -1024,6 +1066,9 @@ impl SvcUpgradeManager {
         }
     }
 
+    /// 把现在装着的这一版拷进备份区。目标不存在（没有东西可备份）回 `false`，备份区不动。
+    ///
+    /// 备份区里原有的那份不在这里删，挪到 [`Self::svc_backup_prev_dir`]，去留由这次升级的结局定（见 [`Self::apply_upgrade`]）。
     fn save_backup(&self, svc: &str, target: &Path, info: &ArtifactVersionInfo, backup_dir: &Path) -> anyhow::Result<bool> {
         if !target.exists() {
             return Ok(false);
@@ -1051,14 +1096,75 @@ impl SvcUpgradeManager {
         };
         fs::write(tmp_backup.join("backup.json"), serde_json::to_string_pretty(&meta)?)?;
 
+        let prev_dir = self.svc_backup_prev_dir(svc);
+        if prev_dir.exists() {
+            if backup_dir.exists() {
+                // 以前某次升级中途断掉留下的；备份目录里那份比它新，这份不要了。
+                fs::remove_dir_all(&prev_dir)?;
+            } else {
+                // 以前断在「挪开」和「新备份落位」之间：挪开的这份就是当时的备份，先放回原位。
+                rename_with_retry(&prev_dir, backup_dir)?;
+            }
+        }
         if backup_dir.exists() {
-            fs::remove_dir_all(backup_dir)?;
+            rename_with_retry(backup_dir, &prev_dir)?;
         }
         if let Some(parent) = backup_dir.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::rename(&tmp_backup, backup_dir)?;
+        if let Err(e) = rename_with_retry(&tmp_backup, backup_dir) {
+            // 新备份没落位：把刚挪开的那份放回去，备份区和动手之前一样。
+            if prev_dir.exists() && !backup_dir.exists() {
+                let _ = rename_with_retry(&prev_dir, backup_dir);
+            }
+            return Err(e.into());
+        }
         Ok(true)
+    }
+
+    /// 目标现在是不是和备份区里的那一版一模一样（两边都现读现算内容指纹，不走缓存、不看时间）。
+    fn target_matches_backup(&self, svc: &str, backup_dir: &Path, target: &Path) -> bool {
+        let Ok(text) = fs::read_to_string(backup_dir.join("backup.json")) else { return false };
+        let Ok(meta) = serde_json::from_str::<BackupMeta>(&text) else { return false };
+        let saved = self.probe_path(svc, &backup_dir.join(&meta.backup_rel_path), false);
+        let now = self.probe_path(svc, target, false);
+        saved.exists && now.exists && saved.bytes == now.bytes && saved.file_count == now.file_count && !saved.sha256.is_empty() && saved.sha256 == now.sha256
+    }
+
+    /// 升级没成、旧版本仍然在位（文件没换成，或者已经照备份换回去了）之后，把备份区还原成这次尝试之前的样子。
+    ///
+    /// 这次尝试做的备份和现在装着的是同一版：留着它，「回滚」就成了原地不动，而用户原来能回到的那一版
+    /// （尝试之前备份区里的那份，[`Self::save_backup`] 挪到了 `<svc>.prev`）却没了。所以这次做的那份去掉，原有的放回原位。
+    /// 尝试之前没有备份、或者那份已经换回过一次（用掉了），还原以后也还是那样。
+    ///
+    /// 旧版本没有确实在位时不能调：那时这次做的备份是旧版本唯一的一份。
+    /// 这里哪一步不成都只记日志、不改升级的结论，最坏是备份区停在这次尝试做的那一份上。
+    fn put_back_previous_backup(&self, svc: &str, on_log: &mut impl FnMut(&str)) {
+        let title = service_title(svc);
+        let backup_dir = self.svc_backup_dir(svc);
+        let prev_dir = self.svc_backup_prev_dir(svc);
+        // 这次做的那份先改名挪开、最后再删：在原位删到一半失败的话，会留下一份看着还在、其实不全的备份。
+        let discard = self.backup_root().join(format!("{svc}.tmp-{}", std::process::id()));
+        if discard.exists() {
+            let _ = fs::remove_dir_all(&discard);
+        }
+        if let Err(e) = rename_with_retry(&backup_dir, &discard) {
+            on_log(&format!("[升级 {title}] 整理备份区没成：{e}（备份区里留着的是这次升级前做的那一份）"));
+            return;
+        }
+        if prev_dir.exists() {
+            if let Err(e) = rename_with_retry(&prev_dir, &backup_dir) {
+                let _ = fs::rename(&discard, &backup_dir);
+                on_log(&format!("[升级 {title}] 原有的备份没能放回原位：{e}（备份区里留着的是这次升级前做的那一份）"));
+                return;
+            }
+            on_log(&format!("[升级 {title}] 备份区还是升级之前的样子：原有的那份备份没有被这次没成的升级盖掉"));
+        } else {
+            on_log(&format!("[升级 {title}] 备份区还是升级之前的样子：这次做的备份和现在装着的是同一版，不留"));
+        }
+        if let Err(e) = fs::remove_dir_all(&discard) {
+            on_log(&format!("[升级 {title}] 清理这次做的备份警告：{e}"));
+        }
     }
 
     /// 要停的服务里有后端、又没勾强制：先问后端忙不忙，忙（或者问不到）就一个服务都不停，返回 [`BackendBusy`]。
@@ -1782,6 +1888,21 @@ fn replace_artifact(svc: &str, staged: &Path, target: &Path) -> anyhow::Result<(
     Err(anyhow::anyhow!("覆盖目标程序 {} 失败：{}", target.display(), last_err.map(|e| e.to_string()).unwrap_or_default()))
 }
 
+/// 改名，失败了隔一小会儿再试几次：Windows 上目录里的文件刚被读过、拷过，句柄可能还没放干净，这时给目录改名会被拒。
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if tries >= 4 => return Err(e),
+            Err(_) => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+}
+
 fn restore_from_backup(svc: &str, backup_dir: &Path, target: &Path) -> anyhow::Result<()> {
     let meta_text = fs::read_to_string(backup_dir.join("backup.json"))?;
     let meta: BackupMeta = serde_json::from_str(&meta_text)?;
@@ -2316,6 +2437,179 @@ function Stop-Stack($m, $c) { $ex = New-Object System.Exception -ArgumentList $m
         let again = mgr.rollback("backend", false, |_| {}).unwrap_err();
         assert!(again.downcast_ref::<NothingToRollback>().is_some(), "第二次换回要拒：{again}");
         assert_eq!(fs::read(root.join("bin/aios-database.exe")).unwrap(), b"MZ-touched-by-hand", "目标没被再盖一遍");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 备份区里现在有哪些条目（名字，排好序）。升级不管成没成，收拾完都应当只剩各服务自己的那个目录。
+    fn backup_area_names(mgr: &SvcUpgradeManager) -> Vec<String> {
+        let mut names: Vec<String> =
+            fs::read_dir(mgr.backup_root()).map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    /// 四个服务都在跑、都是本套的假 stack.ps1：真正的停和起记进 seq.log；
+    /// 装着的 rs-server.exe 里带 BAD 字样时 rs-server 起不来（当作推了个坏包）。
+    fn write_fake_running_stack(root: &Path) {
+        fs::write(root.join("stack.toml"), "[database]\n[backend]\n[rs_server]\n[frontend]\n").unwrap();
+        let fake_ps1 = r#"param([string]$Mode = '')
+$script:RootDir = Split-Path $MyInvocation.MyCommand.Path -Parent
+function Get-StackConfig($p) { return @{ Root = $script:RootDir; RunDir = (Join-Path $script:RootDir 'run'); LogsDir = (Join-Path $script:RootDir 'logs'); Guard = @{ ProtectPorts = @() }; Database = @{ DataDir = (Join-Path $script:RootDir 'data') }; Frontend = @{ Kind = 'static' } } }
+function New-Dir($d) { [IO.Directory]::CreateDirectory($d) | Out-Null }
+function Enter-StackLock($c) {}
+function Save-StackState($c, $s) {}
+function Read-StackState($c) { return @{ frontend = @{ pid = 0 }; rs_server = @{ pid = 0 }; backend = @{ pid = 0 }; database = @{ pid = 0 } } }
+function Invoke-Adopt($c, $s, $a, $n) { return $null }
+function Test-RecordedProcess($c, $n, $r) { return @{ Unreadable = $false; Ours = $true; Proc = $null } }
+function Get-ChildProcs($p, $t) { return @() }
+function Request-GracefulStop($c, $n, $r, $p) { [IO.File]::AppendAllText((Join-Path $script:RootDir 'seq.log'), "stop:$n`n"); return @{ Exited = $true } }
+function Get-BackendBusy($c) { return @{ Known = $true; Busy = $false; Reasons = @() } }
+function Get-ServiceState($c, $s, $n) { return @{ State = 'ok' } }
+function Initialize-BackendFiles($c) {}
+function Initialize-RsServerFiles($c) {}
+function Initialize-FrontendFiles($c) {}
+function Start-StackService($c, $s, $n, $a, $b) {
+    $exe = Join-Path $script:RootDir 'bin\rs-server.exe'
+    if ($n -eq 'rs_server' -and (Test-Path $exe) -and [IO.File]::ReadAllText($exe).Contains('BAD')) { throw 'boom start fail' }
+    [IO.File]::AppendAllText((Join-Path $script:RootDir 'seq.log'), "start:$n`n")
+}
+function Wait-ServiceReady($c, $s, $n, $a, $b) {}
+function Update-PlantUiWebConfig($c) {}
+function Say($m, $c) { Write-Output $m }
+function Stop-Stack($m, $c) { $ex = New-Object System.Exception -ArgumentList $m; $ex.Data['StackExitCode'] = $c; throw $ex }
+"#;
+        fs::write(root.join("stack.ps1"), fake_ps1).unwrap();
+    }
+
+    #[test]
+    fn failed_write_leaves_the_backup_as_it_was() {
+        // 没有 stack.ps1：只做备份和换文件。在 <目标>.new 的位置放一个目录，新文件就写不进去（换回同样写不进去，目标原封不动）。
+        let root = fresh_dir("keep-backup-write");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let exe = root.join("bin/aios-database.exe");
+        let ver = |n: u32| format!("MZ-aios-database 0.1.{n} (built 2026-11-12 +08:00)").into_bytes();
+        fs::write(&exe, ver(44)).unwrap();
+        let mgr = SvcUpgradeManager::new(root.clone());
+        let stage = |n: u32| {
+            let bytes = ver(n);
+            mgr.upload_chunk("backend", "aios-database.exe", 0, Some(bytes.len() as u64), true, true, &bytes).unwrap();
+        };
+        let backup_dir = mgr.backup_root().join("backend");
+        let backup_file = backup_dir.join("aios-database.exe");
+        let prev_dir = mgr.backup_root().join("backend.prev");
+        let block = root.join("bin/aios-database.exe.new");
+
+        // 连着成功两次：备份区始终只有一份，是刚换下来的那一版。
+        stage(45);
+        mgr.apply_upgrade("backend", false, false, |_| {}).unwrap();
+        stage(46);
+        mgr.apply_upgrade("backend", false, false, |_| {}).unwrap();
+        assert_eq!(fs::read(&backup_file).unwrap(), ver(45));
+        assert_eq!(backup_area_names(&mgr), ["backend"], "成功以后不留更早的那份");
+
+        // 新文件写不进去：装着的还是 0.1.46，能回滚到的还是 0.1.45，不是和装着的一样的 0.1.46。
+        stage(47);
+        fs::create_dir_all(&block).unwrap();
+        let mut logs = Vec::new();
+        mgr.apply_upgrade("backend", false, false, |l| logs.push(l.to_string())).unwrap_err();
+        assert_eq!(fs::read(&exe).unwrap(), ver(46));
+        assert_eq!(fs::read(&backup_file).unwrap(), ver(45), "失败的升级不能把原有的备份盖成当前这一版：{logs:?}");
+        assert_eq!(mgr.load_backup("backend").artifact.unwrap().version, "0.1.45");
+        assert_eq!(backup_area_names(&mgr), ["backend"], "挪在一边的和这次做的都收拾掉了");
+        assert!(mgr.load_staged("backend").is_some(), "没升成，暂存留着");
+
+        // 留下来的那份照常能用：换回 0.1.45，用掉。
+        fs::remove_dir(&block).unwrap();
+        let rolled = mgr.rollback("backend", false, |_| {}).unwrap();
+        assert_eq!(rolled.installed.version, "0.1.45");
+        assert!(!rolled.backup.exists);
+
+        // 备份用掉以后再失败一次：仍然没有可回滚的版本，不会多出一份和装着的一样的「备份」。
+        fs::create_dir_all(&block).unwrap();
+        mgr.apply_upgrade("backend", false, false, |_| {}).unwrap_err();
+        assert_eq!(fs::read(&exe).unwrap(), ver(45));
+        assert!(!mgr.load_backup("backend").exists);
+        assert_eq!(backup_area_names(&mgr), ["backend"]);
+
+        // 以前某次升级中途断掉、留下了挪在一边的那份：下次升级不拿它当备份，清掉。
+        fs::remove_dir(&block).unwrap();
+        fs::create_dir_all(&prev_dir).unwrap();
+        fs::write(prev_dir.join("leftover.bin"), b"stale").unwrap();
+        mgr.apply_upgrade("backend", false, false, |_| {}).unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), ver(47));
+        assert_eq!(fs::read(&backup_file).unwrap(), ver(45));
+        assert_eq!(backup_area_names(&mgr), ["backend"]);
+
+        // 断在「旧备份挪开了、新备份还没落位」：备份目录不在，挪开的那份就是当时的备份，要认回来。
+        fs::rename(&backup_dir, &prev_dir).unwrap();
+        stage(48);
+        fs::create_dir_all(&block).unwrap();
+        mgr.apply_upgrade("backend", false, false, |_| {}).unwrap_err();
+        assert_eq!(fs::read(&exe).unwrap(), ver(47));
+        assert_eq!(mgr.load_backup("backend").artifact.unwrap().version, "0.1.45");
+        assert_eq!(backup_area_names(&mgr), ["backend"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_start_leaves_the_backup_as_it_was() {
+        let root = fresh_dir("keep-backup-start");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let exe = root.join("bin/rs-server.exe");
+        fs::write(&exe, b"MZ-rs-server one").unwrap();
+        write_fake_running_stack(&root);
+        let mgr = SvcUpgradeManager::new(root.clone());
+        let stage = |bytes: &[u8]| {
+            mgr.upload_chunk("rs_server", "rs-server.exe", 0, Some(bytes.len() as u64), true, true, bytes).unwrap();
+        };
+        let backup_file = mgr.backup_root().join("rs_server").join("rs-server.exe");
+
+        // 原来没有备份，推了一个起不来的包：自动换回，之后仍然没有可回滚的版本（这次做的那份和装着的是同一版，不留）。
+        stage(b"MZ-rs-server BAD one");
+        let err = mgr.apply_upgrade("rs_server", false, true, |_| {}).unwrap_err().to_string();
+        assert!(err.contains("已自动回滚到上一版本"), "{err}");
+        assert_eq!(fs::read(&exe).unwrap(), b"MZ-rs-server one");
+        assert!(!mgr.load_backup("rs_server").exists, "原来没有备份，失败以后也不该多出一份");
+        assert!(backup_area_names(&mgr).is_empty(), "{:?}", backup_area_names(&mgr));
+        assert_eq!(fs::read_to_string(root.join("seq.log")).unwrap(), "stop:rs_server\nstop:rs_server\nstart:rs_server\n", "换回以后旧版本起回来了");
+
+        // 正常升一次：备份是换下来的那一版。
+        stage(b"MZ-rs-server two");
+        mgr.apply_upgrade("rs_server", false, true, |_| {}).unwrap();
+        assert_eq!(fs::read(&backup_file).unwrap(), b"MZ-rs-server one");
+
+        // 再推一个起不来的包：装着的换回 two，能回滚到的还是 one，不是和装着的一样的 two。
+        stage(b"MZ-rs-server BAD two");
+        let mut logs = Vec::new();
+        let err = mgr.apply_upgrade("rs_server", false, true, |l| logs.push(l.to_string())).unwrap_err().to_string();
+        assert!(err.contains("已自动回滚到上一版本"), "{err}");
+        assert_eq!(fs::read(&exe).unwrap(), b"MZ-rs-server two");
+        assert_eq!(fs::read(&backup_file).unwrap(), b"MZ-rs-server one", "失败的升级不能把原有的备份盖成当前这一版：{logs:?}");
+        assert!(mgr.load_backup("rs_server").exists);
+        assert_eq!(backup_area_names(&mgr), ["rs_server"], "挪在一边的和这次做的都收拾掉了");
+        assert!(mgr.load_staged("rs_server").is_some(), "没升成，暂存留着");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_backup_step_starts_what_it_stopped() {
+        let root = fresh_dir("backup-step-fail");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let exe = root.join("bin/rs-server.exe");
+        fs::write(&exe, b"MZ-rs-server one").unwrap();
+        write_fake_running_stack(&root);
+        let mgr = SvcUpgradeManager::new(root.clone());
+        let new_rs = b"MZ-rs-server two";
+        mgr.upload_chunk("rs_server", "rs-server.exe", 0, Some(new_rs.len() as u64), true, true, new_rs).unwrap();
+        // 备份区的位置被一个文件占了：备份做不成。
+        fs::create_dir_all(root.join("run/gui")).unwrap();
+        fs::write(mgr.backup_root(), b"not a directory").unwrap();
+
+        let err = mgr.apply_upgrade("rs_server", false, true, |_| {}).unwrap_err().to_string();
+        assert!(err.contains("备份当前版本失败") && err.contains("目标文件没有动"), "{err}");
+        assert_eq!(fs::read(&exe).unwrap(), b"MZ-rs-server one");
+        assert_eq!(fs::read_to_string(root.join("seq.log")).unwrap(), "stop:rs_server\nstart:rs_server\n", "备份没做成，刚停掉的服务要起回来");
+        assert!(mgr.load_staged("rs_server").is_some(), "没升，暂存留着");
         let _ = fs::remove_dir_all(&root);
     }
 
