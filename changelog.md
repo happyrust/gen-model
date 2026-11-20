@@ -35,6 +35,22 @@
     成员遇老边照样列出由一条单测钉住，FR-112）；`cargo check`（native 与 wasm32）通过。
   - 没做：AMS 落盘站点实测（spec 045 Phase 3，T027–T033：编发布构建、换后端、逐个构件对账、界面测），要另批。
 
+### 读透形态的房间点查不再陪长作业干等（Spec 045 代码审核，#334 第 1 条）
+
+- **为什么**：读透形态下 `/element/rooms` 与 `e3d.room.lookup` 现算归属要取空间串行锁，原来无限期排队：整库房间重算、快照落盘
+  这些长作业持锁时，plant-ui「房间」页签停在「查询中」，客户端 15 秒到点后变成「查询失败」。持锁期间还按生成根各建一台
+  `MemoryRoomCalculator`，每台都要按常驻模型填整套面板索引，PIPE 下分支越多持锁越久。
+- **改**：
+  - 点查等锁最多 3 秒（`room_read_through::LOOKUP_SERIAL_WAIT`），等不到按「还没算完」答：`/element/rooms` 回 `settled: false`
+    加原因、界面给「重试」，`e3d.room.lookup` 回 `UPDATING`。长作业照旧排队取锁，只有只读点查改用 `lock_spatial_serial_within`。
+  - 一次点查只建一台计算器、逐根复用；算完即放锁，之后核对输入有没有变的几步不持锁。计算本身仍在锁内：网格文件
+    可能在算的时候被写方清掉。
+  - `/health.spatial_serial.waiting` 的退账改在 `Drop` 里：等超时、或请求半路断开（取锁的 future 被丢）都不再让计数只增不减。
+- **plant-ui 同批**（#334 第 5 条）：库供数按模型树上的类型先拒 WORL / SITE / ZONE，库里缺 `pe` 行时不再先对整个站点跑后代查询。
+- **验证**（cargo 一律经构建锁、`-Jobs 2`）：后端 `cargo test --lib -- web_service::room_membership_api data_interface::room_read_through
+  fast_model::spatial_rooms fast_model::spatial_state` 51 过 / 0 失败 / 0 忽略（含在真锁上跑的 `a_bounded_wait_gives_up_while_the_lock_is_held`）、
+  `cargo check` 通过；plant-ui `cargo test -p rs-plant -p plant-ui -p plant-ui-data` 608 过 / 0 失败 / 16 忽略、wasm32 `cargo check` 通过。
+
 ## 0.1.50 — 2026-11-20
 
 ### 几何库：写面片前把三角网格整理一遍，贴着的体并干净，夹着角的壁切穿，套管的洞取目录件的洞长；通用图元照剖分的网格写面片，切穿的孔留在板截面里（e3d-model #79、#84、#85、#86、#87）

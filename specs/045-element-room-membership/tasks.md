@@ -199,6 +199,26 @@
 - [x] T065 门禁（在并入 `origin/refactor` 0.1.50 之后的合并结果上跑）：gen-model 定向 `cargo test` 41 过 / 0 失败 / 0 忽略、
   `cargo check` 通过；plant-ui `cargo test -p rs-plant -p plant-ui -p plant-ui-data` 607 过 / 0 失败 / 16 忽略。
 
+## Phase 2i：点查不陪长作业干等、库供数按树上的类型拒容器（gen-model #334 第 1、5 条，2026-11-20）
+
+- [x] T066 [US2] 读透形态的点查（`/element/rooms`、`e3d.room.lookup`，`room_read_through::lookup_scoped`）等空间串行锁最多
+  3 秒（`LOOKUP_SERIAL_WAIT`），等不到答 `RoomNotReady`：`/element/rooms` 答 `settled: false` 加原因、界面给「重试」，
+  `e3d.room.lookup` 答 `UPDATING`。原来无限期排队：整库房间重算、快照落盘持锁时，界面停在「查询中」，客户端 15 秒
+  到点后变成「查询失败」。一次点查只建一台 `MemoryRoomCalculator`（建它要按常驻模型填整套面板索引，原来按生成根
+  各建一台）；算完即放锁，之后的输入核对不持锁。计算本身不挪到锁外：算的时候网格文件可能被写方清掉。
+  `spatial_state` 新增 `lock_spatial_serial_within`；`/health.spatial_serial.waiting` 的退账改放在 `Drop` 里，等超时、
+  取锁的 future 被丢（连接断了）都不再漏减。新测 `a_bounded_wait_gives_up_while_the_lock_is_held`（真锁）与
+  `a_point_lookup_bounds_its_lock_wait_and_builds_one_calculator`（源码钉）。
+- [x] T067 [US4] plant-ui 库供数先按宿主给的类型拒层级容器：`ask_rooms` 把模型树上的类型（`tree.noun_of`）带进
+  `Req::ElementRooms`，`ReadFace::element_rooms(refno, noun, scope)` → `plant_ui_data::room::element_rooms(refno, noun)` 在查库
+  之前先判，`pe` 上的类型仍作后备。平表化库里 `pe` 常缺这一行，原来选 SITE / ZONE 会对整个站点跑 `anc CONTAINS`
+  后代查询。服务供数不变（服务端按自己模型树上的类型判）。新测
+  `a_container_type_known_to_the_caller_is_refused_before_any_query`；plant-ui ADR-0035 D1 / D5 同步。
+- [x] T068 门禁（cargo 一律经构建锁、`-Jobs 2`）：gen-model 定向 `cargo test`（加 `fast_model::spatial_state`）51 过 / 0 失败 /
+  0 忽略，比 T065 多的 10 条是这次的 2 条新测与新纳入的 `spatial_state` 8 条旧测；`cargo check` 通过。plant-ui
+  `cargo test -p rs-plant -p plant-ui -p plant-ui-data` 608 过 / 0 失败 / 16 忽略（多的 1 条是新测）；`rs-plant` 的 wasm
+  `cargo check` 通过。改动的文件 rustfmt 无新增差异。
+
 ## Phase 3：真机（AMS rocksdb 站点，编译前先问）
 
 - [ ] T027 [US3] 编网页包（`build-plant-ui-wasm.ps1`）→ `deploy-ui-pkg.ps1`；后端仍是 0.1.48 时跑界面测：页签只出注释、不少画（SC-004）。
@@ -235,7 +255,8 @@
 - T058 ← T057；Phase 2f 在 Phase 2e 之后。
 - Phase 2g 在 Phase 2f 之后。
 - T065 ← T063/T064；Phase 2h 在 Phase 2g 之后。
-- T027 ← T065；T028 ← T065；T029–T033 ← T028。
+- T068 ← T066/T067；Phase 2i 在 Phase 2h 之后。
+- T027 ← T068；T028 ← T068；T029–T033 ← T028。
 
 ## Notes
 
