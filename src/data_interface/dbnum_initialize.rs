@@ -572,16 +572,26 @@ async fn model_half(
     if let Err(error) = crate::data_interface::initialization_phase::require_model_generation() {
         return ModelHalfReport::failed(format!("模型生成门未开: {error}"));
     }
-    let report = match model_half_inner(dbnum, frozen, sender).await {
+    let _release = ReleaseGenerationInput(dbnum);
+    match model_half_inner(dbnum, frozen, sender).await {
         Ok(report) => report,
         Err(error) => ModelHalfReport::failed(format!("{error:#}")),
-    };
-    // 跑完即弃：`initialization_roots` / `produce_slices` 用的生成输入（`DbSet` + 池级元素缓存 + 整库属主表）
-    // 留在进程级 `GENERATION_INPUT_CACHE` 里，键是本次冻结源的摘要——之后没有人再按这个键来取，
-    // 却要占到进程退出（7997 上元素缓存一项约 720 MB）。切片手里的 `Arc` 此刻都已消费完，这里放掉的就是最后一份。
-    let forgotten = crate::fast_model::e3d_model_service::forget_generation_input(dbnum);
-    log::info!("dbnum={dbnum} 初始化模型半边结束，释放生成输入缓存 {forgotten} 条");
-    report
+    }
+}
+
+/// 模型半边的生成输入（`initialization_roots` / `produce_slices` 用的 `DbSet` + 池级元素缓存 + 整库属主表）
+/// 留在进程级 `GENERATION_INPUT_CACHE` 里，键是本次冻结源的摘要——之后没有人再按这个键来取，
+/// 却要占到进程退出（7997 上元素缓存一项约 720 MB）。挂在 drop 上放：模型半边跑完时切片手里的 `Arc`
+/// 都已消费完，这里放掉的就是最后一份；被丢下时（数据半边出错 `try_join` 掐掉模型半边、库连接断开
+/// [`bounded_by_link`] 丢下整段）走不到末尾，也得放，还没停下的生成线程手里那几份等它们停下再放。
+struct ReleaseGenerationInput(u32);
+
+impl Drop for ReleaseGenerationInput {
+    fn drop(&mut self) {
+        let dbnum = self.0;
+        let forgotten = crate::fast_model::e3d_model_service::forget_generation_input(dbnum);
+        log::info!("dbnum={dbnum} 初始化模型半边结束，释放生成输入缓存 {forgotten} 条");
+    }
 }
 
 async fn model_half_inner(
@@ -1094,22 +1104,34 @@ mod tests {
 
     /// 跑完即弃：模型半边一结束就把本 dbnum 的生成输入（`DbSet` + 元素缓存 + 属主表）从进程级缓存里放掉。
     /// 初始化用冻结源摘要当键，之后没人再取；不放就要占到进程退出，多库长驻按 dbnum 累加。
+    /// 被丢下的模型半边（`try_join`、库连接断开时的外壳）走不到末尾，所以放缓存挂在守卫的 drop 上。
     #[test]
-    fn the_model_half_forgets_its_generation_input_when_it_is_done() {
+    fn the_model_half_forgets_its_generation_input_however_it_ends() {
         let body = production()
             .split_once("async fn model_half(")
             .expect("model_half")
             .1
-            .split_once("async fn model_half_inner(")
-            .expect("inner follows")
+            .split_once("struct ReleaseGenerationInput(")
+            .expect("the release guard follows model_half")
             .0;
+        let armed = body
+            .find("let _release = ReleaseGenerationInput(dbnum);")
+            .expect("model_half 在跑内层之前挂上放缓存的守卫");
         let inner = body
             .find("model_half_inner(dbnum, frozen, sender)")
             .expect("runs the inner half");
-        let forget = body
-            .find("forget_generation_input(dbnum)")
-            .expect("model_half 结束时必须释放生成输入缓存");
-        assert!(inner < forget, "先跑完模型半边，再放掉它的生成输入");
+        assert!(armed < inner, "守卫要在内层开跑之前挂上，内层一被丢下就放");
+        let release = production()
+            .split_once("impl Drop for ReleaseGenerationInput")
+            .expect("the guard releases on drop")
+            .1
+            .split_once("\n}")
+            .expect("impl ends")
+            .0;
+        assert!(
+            release.contains("forget_generation_input(dbnum)"),
+            "守卫 drop 时放掉本 dbnum 的生成输入缓存"
+        );
         assert!(
             code_lines_mentioning(
                 production()
@@ -1119,7 +1141,7 @@ mod tests {
                 "forget_generation_input"
             )
             .is_empty(),
-            "放缓存只在 model_half 一处，inner 里的切片还握着 Arc"
+            "放缓存只在守卫一处，inner 里的切片还握着 Arc"
         );
     }
 
