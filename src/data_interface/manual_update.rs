@@ -4001,7 +4001,43 @@ impl AiosDBManager {
     /// 同 [`Self::initialize_dbnum_baseline`]：身份门、水位、计数、半截基线清理与幂等收口读写
     /// `env.db`，初始化收 `env.db` 与 `env.db_option`；初始化前清模型面
     /// （`clear_model_face_before_initial`）仍走本进程的库。
+    ///
+    /// 整段与库连接竞速（ADR-104 决定 3，[`bounded_by_link`]）：断开时丢下内层直接失败，写入标记仍是
+    /// writing。读写库都在内层里，外壳不加别的。
+    ///
+    /// [`bounded_by_link`]: crate::data_interface::dbnum_initialize::bounded_by_link
     pub(crate) async fn initialize_dbnum_baseline_in(
+        &self,
+        env: TaskEnv<'_>,
+        project: &str,
+        dbnum: u32,
+        file_name: &str,
+        file_path: &std::path::Path,
+        extract_parent: Option<&std::path::Path>,
+        db_type: &str,
+        file_latest_sesno: i32,
+        model: crate::data_interface::dbnum_initialize::ModelHalf,
+    ) -> anyhow::Result<crate::data_interface::dbnum_initialize::InitializationOutcome> {
+        crate::data_interface::dbnum_initialize::bounded_by_link(
+            &crate::sul_db_link::LinkHandle::process(),
+            dbnum,
+            self.initialize_dbnum_baseline_unbounded_in(
+                env,
+                project,
+                dbnum,
+                file_name,
+                file_path,
+                extract_parent,
+                db_type,
+                file_latest_sesno,
+                model,
+            ),
+        )
+        .await
+    }
+
+    /// [`Self::initialize_dbnum_baseline_in`] 的内层，只由外壳调：这里的读写库不认库连接，断开时靠外壳截断。
+    async fn initialize_dbnum_baseline_unbounded_in(
         &self,
         env: TaskEnv<'_>,
         project: &str,
@@ -5870,6 +5906,16 @@ impl AiosDBManager {
                 epoch_id,
             );
         }
+        // 派发门因库连接关着时，这次排上的行不会马上动（Spec 043 FR-022）：回执说清在等什么。节点来源的
+        // 这句在它自己的回执里，不重复。
+        if source.is_manual()
+            && !(receipt.enqueued.is_empty()
+                && receipt.merged.is_empty()
+                && receipt.already_covered.is_empty())
+            && let Some(wait) = scheduler.link_wait()
+        {
+            receipt.warnings.push(wait.to_string());
+        }
         scheduler.wake();
         receipt
     }
@@ -7139,6 +7185,71 @@ mod tests {
         assert!(
             full_parse < generate && generate < clear && clear < initialize,
             "顺序必须是 全量解析分支 -> 整库生成才清 -> 清模型面 -> 直写: {body}"
+        );
+    }
+
+    /// ADR-104 决定 3：整库初始化整段与库连接竞速。外壳只有一处 `.await`，就是 `bounded_by_link` 包着内层
+    /// 那一处；内层只由外壳调。外壳里多一处读写库、或别处绕过外壳直调内层，断库时又会挂到库回来。
+    #[test]
+    fn the_whole_initialization_races_the_link() {
+        let source = include_str!("manual_update.rs");
+        let shell: String = source
+            .split_once("pub(crate) async fn initialize_dbnum_baseline_in(")
+            .expect("外壳")
+            .1
+            .split_once("async fn initialize_dbnum_baseline_unbounded_in(")
+            .expect("内层紧跟外壳")
+            .0
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let inner_call = ["self.", "initialize_dbnum_baseline_unbounded_in("].concat();
+        let bound = shell
+            .find("dbnum_initialize::bounded_by_link(")
+            .expect("外壳走 bounded_by_link");
+        let call = shell.find(&inner_call).expect("外壳调内层");
+        let wait = shell.find(".await").expect("等有界外壳");
+        assert!(bound < call && call < wait, "内层必须包在 bounded_by_link 里: {shell}");
+        assert_eq!(shell.matches(".await").count(), 1, "外壳只等这一处: {shell}");
+        assert!(
+            shell.contains("LinkHandle::process()"),
+            "认的是进程那一份库连接: {shell}"
+        );
+        assert_eq!(
+            source.matches(&inner_call).count(),
+            1,
+            "内层只由外壳调"
+        );
+    }
+
+    /// Spec 043 FR-022：人工执行的回执在派发门因库连接关着时说一句在等什么（文字出自 `LinkWait`，与节点
+    /// 确认那句同源），说在入队之后；节点来源在它自己的回执里说。
+    #[test]
+    fn the_manual_receipt_says_what_the_dispatch_gate_waits_for() {
+        let body = include_str!("manual_update.rs")
+            .split_once("async fn enqueue_from_scan(")
+            .expect("enqueue_from_scan")
+            .1
+            .split_once("pub(crate) async fn execute_one_dbnum(")
+            .expect("execute_one_dbnum follows")
+            .0;
+        let enqueue = body
+            .rfind("scheduler.enqueue(registry, &found")
+            .expect("入队");
+        let manual = body
+            .rfind("if source.is_manual()")
+            .expect("只在人工执行的回执里说");
+        let wait = body
+            .find("scheduler.link_wait()")
+            .expect("回执说库连接在等什么");
+        let push = body
+            .find("receipt.warnings.push(wait.to_string())")
+            .expect("说进回执");
+        assert!(
+            enqueue < manual && manual < wait && !body[manual..wait].contains(';') && wait < push,
+            "入队之后、只对人工执行说: {}",
+            &body[manual..]
         );
     }
 

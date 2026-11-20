@@ -191,9 +191,15 @@ function reasonPhrase(s) {
     case 'port_taken': return '端口被占';
     case 'unreadable': return '核对不了';
     case 'waiting_storage_version': return '等库版本';
+    case 'db_disconnected': return '连不上数据库';
   }
   if (s.state === 'bad') return s.pid > 0 ? '检查没通过' : '进程不在';
   return '';
+}
+// 后端有应答、只是连不上数据库（Spec 043）：代理照常给队列，该写「后端连不上数据库」的地方不写「后端没在跑」。
+function backendNoDb(st) {
+  const be = st && (st.services || []).find(s => s.name === 'backend');
+  return !!(be && be.reason_code === 'db_disconnected');
 }
 function stateWord(state) {
   return ({ ok: '正常', stopped: '已停止', waiting: '等待', bad: '异常', disabled: '未启用', unknown: '未知' })[state] || state || '—';
@@ -289,9 +295,9 @@ function deriveProblems(st, trend, live) {
     const detail = (bh.room_problems && bh.room_problems[0]) || bh.room_error || (bh.room_owed_dbnums ? `还欠 ${bh.room_owed_dbnums} 个库` : '房间数据有缺口');
     out.push({ rank: 5, sev: 'warn', key: 'room-degraded', svc: 'backend', text: `房间模型有缺口 · ${detail}`, sub: '可以重新初始化，或在生成模型时确认忽略缺口', act: { label: '重新初始化房间模型', run: () => confirmRebuildRooms() } });
   }
-  const fails = (st.jobs_summary && st.jobs_summary.failures_24h) || [];
+  const fails = recentFails(st.jobs_summary);
   if (fails.length) {
-    out.push({ rank: 6, sev: 'bad', key: 'fails', text: `后端任务近 24 小时失败 ${fails.length} 次`, sub: fails[fails.length - 1].message || '',
+    out.push({ rank: 6, sev: 'bad', key: 'fails', text: `后端任务近 24 小时失败 ${fails.length} 次`, sub: fails[0].message || '',
       act: { label: '看任务记录', run: () => switchView('jobs') } });
   }
   if (live) {
@@ -793,7 +799,7 @@ function renderSubRow(st, ctx) {
   if (!bh || ctx.down) {
     sw.classList.remove('on');
     tog.setAttribute('aria-checked', 'false');
-    setOff('queue-toggle', true, ctx.down ? '现在拿不到状态' : '后端没在跑，现在改不了');
+    setOff('queue-toggle', true, ctx.down ? '现在拿不到状态' : backendNoDb(st) ? '后端连不上数据库，现在改不了' : '后端没在跑，现在改不了');
     setText('queue-desc', '—');
   } else {
     const on = !bh.queue_paused;
@@ -905,7 +911,7 @@ function renderKpis(st, ctx) {
     setTip(byId('kpi-job-hint'), '');
     setTip(byId('kpi-job-unit'), '');
     setHtml('kpi-job-ticks', '');
-    setHtml('kpi-job-f1', unconf ? '还没配置' : '后端没在跑');
+    setHtml('kpi-job-f1', unconf ? '还没配置' : backendNoDb(st) ? '后端连不上数据库' : '后端没在跑');
     setHtml('kpi-job-f2', '');
     kpiTone('kpi-job', '');
   } else {
@@ -1010,10 +1016,16 @@ function renderKpis(st, ctx) {
     kpiTone('kpi-mem', memP.some(p => p.sev === 'bad') ? 'bad' : (memP.length ? 'warn' : ''));
   }
 }
+// 近 24 小时的失败，新的在前（协议定的次序）。仍按时刻排一次，不靠来源的次序；没有时刻的排最后。
+function recentFails(js) {
+  const fails = (js && js.failures_24h) || [];
+  const at = f => { const t = parseTs(f.at); return isNaN(t) ? -Infinity : t; };
+  return fails.slice().sort((a, b) => at(b) - at(a));
+}
 function openFailList(anchor) {
   const st = lastStatus;
-  const fails = (st && st.jobs_summary && st.jobs_summary.failures_24h) || [];
-  const rows = fails.slice().reverse().map(f => `<div class="pop-row bad">${icon('x', 'sm')}<span class="pop-row-text">${esc(fmtShortTime(f.at))}　库 ${esc(f.dbnum)}<span class="pop-row-sub">${esc(f.message || '')}</span></span></div>`).join('');
+  const fails = recentFails(st && st.jobs_summary);
+  const rows = fails.map(f => `<div class="pop-row bad">${icon('x', 'sm')}<span class="pop-row-text">${esc(fmtShortTime(f.at))}　库 ${esc(f.dbnum)}<span class="pop-row-sub">${esc(f.message || '')}</span></span></div>`).join('');
   Pop.open(anchor, `<div class="pop-title">近 24 小时失败 ${fails.length} 次</div>${rows}`
     + `<div class="pop-sep"></div><button type="button" class="pop-item" onclick="Pop.close();switchView('jobs')">${icon('ext')}查看任务记录</button>`, { align: 'end' });
 }

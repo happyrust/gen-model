@@ -462,16 +462,18 @@ impl LinkHandle {
         }
     }
 
-    /// `/health` 的 `sul_db.link` 一格。
-    pub fn health_view(&self) -> serde_json::Value {
+    /// `/health` 的 `sul_db.link` 一格，和库连接算不算降级：常驻探活判断开才算。还没探到时由那一次
+    /// 现场探活说，恢复后还没落定只在 `settled` 上说。两样取自同一份状态，一次应答里对得上。
+    pub fn health_view(&self) -> (serde_json::Value, bool) {
         let status = self.current();
-        serde_json::json!({
+        let view = serde_json::json!({
             "state": status.kind.as_str(),
             "since": status.since.map(|at| at.wall.to_rfc3339()),
             "misses": status.misses,
             "last_ok_at": status.last_ok_at.map(|at| at.wall.to_rfc3339()),
             "settled": status.is_settled(Instant::now(), self.settle),
-        })
+        });
+        (view, status.kind == LinkKind::Down)
     }
 
     /// 测试用：永远连着。
@@ -912,22 +914,31 @@ mod tests {
             Stamp::now(),
             DOWN_AFTER,
         ));
-        let view = link.health_view();
+        let (view, down) = link.health_view();
         assert_eq!(view["state"], "unknown");
         assert_eq!(view["misses"], 1);
         assert_eq!(view["settled"], false);
         assert!(view["since"].is_null());
+        assert!(!down, "还没探到不算降级，由现场探活说");
+
+        manual.down();
+        let (view, down) = link.health_view();
+        assert_eq!(view["state"], "down");
+        assert_eq!(view["misses"], DOWN_AFTER);
+        assert!(view["since"].is_string());
+        assert!(down, "判断开就是降级");
 
         manual.recovered();
-        let view = link.health_view();
+        let (view, down) = link.health_view();
         assert_eq!(view["state"], "up");
         assert_eq!(view["misses"], 0);
         assert_eq!(view["settled"], false);
         assert!(view["since"].is_string());
         assert!(view["last_ok_at"].is_string());
+        assert!(!down, "恢复后没落定不算降级，只在 settled 上说");
 
         tokio::time::advance(SETTLE).await;
-        assert_eq!(link.health_view()["settled"], true);
+        assert_eq!(link.health_view().0["settled"], true);
     }
 
     #[tokio::test(start_paused = true)]

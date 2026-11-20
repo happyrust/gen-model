@@ -48,7 +48,9 @@ function qStageWord(stage) {
     drain_lanes: '等待写入完成', durable_pending: '等待写入完成', verify: '核对', task_end: '收尾提交',
     rooms: '算房间', rooms_after: '算房间', room_reference: '算房间', room_calculator: '算房间', room_alignment: '算房间',
     resolve_window: '定会话窗口', collect_window: '收集变更', stage_apply: '暂存应用', commit_reconcile: '提交对账',
-    model_increment: '模型增量', model_generate: '生成模型'
+    model_increment: '模型增量', model_generate: '生成模型',
+    side_actions: '位姿 / 删除 / 级联', units: '生成模型', pre_generation: '准备生成模型', generation: '生成模型',
+    post_generation_aabb: '更新包围盒', equip_derived: '算设备派生量', mdb_reload: '重读 MDB 声明', commit: '写回'
   })[stage] || stage || '';
 }
 // 步骤条：按后端实际会走的步骤排，当前这步之前的算做完。认不出的步骤给 null（只写步骤名，不画条）。
@@ -82,11 +84,16 @@ function qSteps(intent, stage, p) {
   });
   return out;
 }
-// 在跑那一行的两条进度：解析保存（元素）与生成模型（根）。没有的那条给 null；有已完成没有总数时 pct 为 null。
+// 在跑那一行的进度条：解析保存（元素）、目录依赖（事务笔数，Spec 043，后端只在总数定下后报）与生成模型（根）。
+// 没有的那条给 null；有已完成没有总数时 pct 为 null。
 function qBars(p) {
-  if (!p) return { data: null, units: null };
+  if (!p) return { data: null, dep: null, units: null };
   const n = v => typeof v === 'number';
-  let data = null, units = null;
+  let data = null, dep = null, units = null;
+  if (n(p.dependency_total) && p.dependency_total > 0) {
+    const total = p.dependency_total, done = Math.min(n(p.dependency_done) ? p.dependency_done : 0, total), pct = qPct(done, total);
+    dep = { text: `${qNum(done)} / ${qNum(total)} 笔`, pct, fill: pct, vague: false, failed: 0, note: '' };
+  }
   if (n(p.data_done) || n(p.data_total) || p.stage === 'ingest_and_generate') {
     const done = n(p.data_done) ? p.data_done : 0, pct = qPct(done, p.data_total);
     data = {
@@ -103,7 +110,7 @@ function qBars(p) {
       failed: n(p.units_failed) && p.units_failed > 0 ? p.units_failed : 0, note: ''
     };
   }
-  return { data, units };
+  return { data, dep, units };
 }
 // 排着的行在等库连接（Spec 043）：断着写从几点断的，刚恢复写几点落定；时刻读不出来就不写时刻。
 function qLinkWait(w) {
@@ -167,7 +174,7 @@ function qBarHtml(label, x, cls) {
     + `<span class="q-bar-pct">${x.pct === null ? '—' : x.pct + '%'}</span>`
     + (x.note ? `<span class="q-bar-note">${esc(x.note)}</span>` : '') + '</div>';
 }
-// 「正在跑」卡片：库号与标签、两条进度、步骤条、开始与已用时间、节点带出的系统库进度。
+// 「正在跑」卡片：库号与标签、进度条（目录依赖那条有总数才有）、步骤条、开始与已用时间、节点带出的系统库进度。
 function qRunHtml(r, paused, now) {
   if (!r) return '<div class="q-run-head"><span class="q-dot"></span><span class="q-run-title">现在没有在跑的库</span></div><div class="q-note">排到的库会出现在这里</div>';
   const p = r.progress || null, range = qRange(r);
@@ -179,7 +186,7 @@ function qRunHtml(r, paused, now) {
   let html = `<div class="q-run-head"><span class="q-dot accent"></span><span class="q-run-title">正在跑　库 ${esc(r.dbnum)}</span>${chips.join('')}`
     + (r.task_id ? `<span class="q-run-id">${esc(r.task_id)}</span>` : '') + '</div>';
   const b = qBars(p);
-  html += qBarHtml('解析保存', b.data, '') + qBarHtml('生成模型', b.units, ' ok');
+  html += qBarHtml('解析保存', b.data, '') + qBarHtml('目录依赖', b.dep, '') + qBarHtml('生成模型', b.units, ' ok');
   const steps = p ? qSteps(r.intent, p.stage, p) : null;
   if (steps) {
     html += '<div class="q-steps">' + steps.map(s => `<span class="q-step ${s.state}"><span class="q-step-dot"></span>${esc(s.label)}</span>`).join('') + '</div>';
@@ -217,13 +224,13 @@ function qMiniBars(p) {
 
 function renderQueue(st, ctx) {
   const js = st && !ctx.down ? st.jobs_summary || null : null;
-  const now = srvNow(), paused = !!(js && js.paused);
-  const why = ctx.down ? '现在拿不到状态' : st ? '后端没在跑' : '正在读取…';
+  const now = srvNow(), paused = !!(js && js.paused), noDb = !ctx.down && backendNoDb(st);
+  const why = ctx.down ? '现在拿不到状态' : !st ? '正在读取…' : noDb ? '后端连不上数据库' : '后端没在跑';
   const badge = js ? (js.queued || 0) + (js.held || 0) : 0;
   setText('q-tab-badge', badge ? String(badge) : '');
   setHidden('q-tab-badge', !badge);
   setHidden('q-paused', !paused);
-  setOff('q-resume', !(st && st.backend), '后端没在跑，现在改不了');
+  setOff('q-resume', !(st && st.backend), noDb ? '后端连不上数据库，现在改不了' : '后端没在跑，现在改不了');
 
   const rows = (js && js.rows) || [];
   const run = rows.find(r => r.state === 'running') || null;
@@ -250,8 +257,8 @@ function renderQueue(st, ctx) {
     ? (h0.waiting_on && h0.waiting_on.length ? `${h0.dbnum} 等系统库 ${h0.waiting_on.join('、')} 跑完` : `${h0.dbnum} 等这个库来一次真实变更`)
     : js.held > 0 ? '' : '没有挂起的');
 
-  const dc = (js && js.done_24h) || null, fails = (js && js.failures_24h) || [];
-  const lf = fails[fails.length - 1];
+  const dc = (js && js.done_24h) || null, fails = recentFails(js);
+  const lf = fails[0];
   setText('q-k-day-val', dc ? String(dc.ok) : '—');
   setText('q-k-day-unit', dc ? `完成 · ${dc.failed} 失败` : '');
   setHtml('q-k-day-f1', lf ? flagHtml([`库 ${lf.dbnum} 失败`, fmtShortTime(lf.at)].filter(Boolean).join(' · '), 'bad')
@@ -266,7 +273,8 @@ function renderQueue(st, ctx) {
   const chips = paused ? [`<span class="chip accent">放行 ${nGo}</span>`, `<span class="chip">暂停中 ${waiting.length - nGo}</span>`] : [`<span class="chip">排队 ${waiting.length}</span>`];
   if (held.length) chips.push(`<span class="chip warn">挂起 ${held.length}</span>`);
   setHtml('q-chips', js ? chips.join('') : '');
-  setText('q-rule', paused ? '暂停中只有节点带出的库出队，其余原样留在队里' : '同一个库只有一行，新的变更会并进去；系统库先于设计库');
+  setText('q-rule', noDb ? '后端连不上数据库：不开新批次，排着的库留在队里、不记失败，连上并稳定后按原顺序出队'
+    : paused ? '暂停中只有节点带出的库出队，其余原样留在队里' : '同一个库只有一行，新的变更会并进去；系统库先于设计库');
   setHtml('q-body', !js ? `<tr><td colspan="8" class="empty-cell">${why}</td></tr>`
     : list.length ? list.map(qRowHtml).join('') : '<tr><td colspan="8" class="empty-cell">队里没有等着的库</td></tr>');
   setText('q-foot-l', paused ? '恢复增量同步后，暂停中的批次按原顺序出队；暂停期间新来的变更会并进各库那一行'

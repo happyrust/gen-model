@@ -71,6 +71,8 @@ pub enum ReasonCode {
     #[cfg_attr(not(feature = "remote"), allow(dead_code))]
     Unreadable,
     WaitingStorageVersion,
+    /// 后端有应答（回了健康检查的格式），只是连不上数据库。那一格仍是 `Bad`，队列照常取（Spec 043）。
+    DbDisconnected,
 }
 
 impl ReasonCode {
@@ -82,6 +84,7 @@ impl ReasonCode {
             ReasonCode::PortTaken => "端口被占",
             ReasonCode::Unreadable => "核对不了",
             ReasonCode::WaitingStorageVersion => "等库版本",
+            ReasonCode::DbDisconnected => "连不上数据库",
         }
     }
 }
@@ -686,6 +689,9 @@ pub struct RowProgress {
     pub started_at: Option<String>,
     pub data_done: Option<u64>,
     pub data_total: Option<u64>,
+    /// 目录依赖已写成 / 总数（事务笔数），后端只在总数定下后报。
+    pub dependency_done: Option<u64>,
+    pub dependency_total: Option<u64>,
     pub units_done: Option<u64>,
     pub units_total: Option<u64>,
     pub units_failed: Option<u64>,
@@ -745,8 +751,9 @@ impl LinkWaitRow {
 }
 
 impl RowProgress {
-    /// 一句话的进度：「解析保存 75% · 模型 61% · 失败 2」。没有总数的只写已完成的数（「已存 12,000」），
-    /// 数据还是 0 而步骤在解析保存时写「解析中」；百分比向下取整、不超过 100%。什么数都没有是空串。
+    /// 一句话的进度：「解析保存 75% · 目录依赖 3 / 68 笔 · 模型 61% · 失败 2」。没有总数的只写已完成的数
+    /// （「已存 12,000」），数据还是 0 而步骤在解析保存时写「解析中」；目录依赖没有总数就不写；百分比向下取整、
+    /// 不超过 100%。什么数都没有是空串。
     pub fn brief(&self) -> String {
         use crate::ui::format::thousands;
         let pct = |done: u64, total: u64| format!("{}%", done.min(total) * 100 / total);
@@ -756,6 +763,9 @@ impl RowProgress {
             (Some(d), Some(t)) if t > 0 => parts.push(format!("解析保存 {}", pct(d, t))),
             (Some(d), _) => parts.push(format!("已存 {}", thousands(d))),
             _ => {}
+        }
+        if let (Some(d), Some(t)) = (self.dependency_done, self.dependency_total.filter(|t| *t > 0)) {
+            parts.push(format!("目录依赖 {} / {} 笔", thousands(d.min(t)), thousands(t)));
         }
         match (self.units_done, self.units_total) {
             (Some(d), Some(t)) if t > 0 => parts.push(format!("模型 {}", pct(d, t))),
@@ -796,6 +806,7 @@ pub struct BackendJobs {
     pub paused: bool,
     pub rows: Vec<QueueRow>,
     pub held: u32,
+    /// 新的在前（后端 `/api/v1/batch-failures` 的次序）。
     pub failures_24h: Vec<FailureRow>,
     #[cfg_attr(not(feature = "remote"), allow(dead_code))]
     pub upgrade: Option<(u32, u32)>,
@@ -1172,6 +1183,28 @@ mod queue_tests {
         assert_eq!(row(None).status_text(), "design", "没有进度格子：照旧写阶段名");
         assert_eq!(row(Some(RowProgress::default())).status_text(), "design");
         assert_eq!([QueueState::Running, QueueState::Queued, QueueState::Held].map(QueueState::label), ["在跑", "排队", "积压"]);
+    }
+
+    /// Spec 043：目录依赖有总数才写「a / b 笔」，放在解析保存与模型之间，分子不超过分母；只有分子时不写。
+    #[test]
+    fn the_dependency_segment_reads_as_transactions() {
+        let dep = RowProgress {
+            stage: "dependency_write".into(),
+            data_done: Some(42_252),
+            data_total: Some(42_252),
+            dependency_done: Some(3),
+            dependency_total: Some(1_068),
+            units_done: Some(2_784),
+            units_total: Some(6_217),
+            ..Default::default()
+        };
+        assert_eq!(dep.brief(), "解析保存 100% · 目录依赖 3 / 1,068 笔 · 模型 44%");
+        let over = RowProgress { dependency_done: Some(1_070), ..dep.clone() };
+        assert!(over.brief().contains("目录依赖 1,068 / 1,068 笔"), "{}", over.brief());
+        let no_total = RowProgress { dependency_total: None, ..dep };
+        assert_eq!(no_total.brief(), "解析保存 100% · 模型 44%");
+        let zero = RowProgress { dependency_done: Some(0), dependency_total: Some(0), ..no_total };
+        assert_eq!(zero.brief(), "解析保存 100% · 模型 44%", "总数为 0：不写");
     }
 
     /// Spec 043：排着的行在等库连接时，任务行那一格写在等什么；时刻读不出来就不写时刻。

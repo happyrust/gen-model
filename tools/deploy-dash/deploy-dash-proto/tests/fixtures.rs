@@ -178,6 +178,24 @@ fn queue_row_waiting_on_link() {
     assert!(serde_json::to_value(&open).unwrap().get("waiting_on_link").is_none(), "门开着：不发这一格");
 }
 
+/// Spec 043 加的目录依赖两格：往返不变；没报的时候不发，老样例读出来是空的。
+#[test]
+fn row_progress_dependency_cells() {
+    let wire = serde_json::json!({
+        "dbnum": 7997, "state": "running", "intent": "初始化", "phase": "design", "since": null, "task_id": "db-7",
+        "progress": { "stage": "dependency_write", "data_done": 42252, "data_total": 42252, "dependency_done": 3, "dependency_total": 1068 }
+    });
+    let row: QueueRow = serde_json::from_value(wire.clone()).unwrap();
+    let p = row.extra.progress.clone().unwrap();
+    assert_eq!((p.dependency_done, p.dependency_total), (Some(3), Some(1068)));
+    assert_eq!(serde_json::to_value(&row).unwrap(), wire, "往返不变");
+    let without = serde_json::to_value(RowProgress { dependency_done: None, dependency_total: None, ..p }).unwrap();
+    assert!(without.get("dependency_done").is_none() && without.get("dependency_total").is_none(), "{without}");
+    let j: BackendJobsSummary = round_trip("jobs-summary-progress.json");
+    let old = j.rows[0].extra.progress.as_ref().unwrap();
+    assert_eq!((old.dependency_done, old.dependency_total), (None, None), "不报这一段的后端");
+}
+
 /// Spec 041 加的格子：带进度的样例往返不变；老代理不发时读成缺省值；老面板读新样例不出错、挂起的行落到 `Unknown`。
 #[test]
 fn jobs_summary_with_progress() {

@@ -31,7 +31,7 @@
 //!   dbnum 时，叶子 extract 里正在改的版本不许被母库的旧版本覆盖。
 //! * 冻结源反哈希出的 `dbnum / db_type` 必须等于调用方给的（[`check_identity`]），不等一行都不落。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -45,6 +45,7 @@ use crate::data_interface::e3d_collector::{
 };
 use crate::data_interface::ingest_progress::{self, IngestProgress};
 use crate::data_interface::frozen_source::FrozenSource;
+use crate::data_interface::persist_writer::WriteSegment;
 use crate::data_interface::uda_keys::UdaKeyMap;
 use crate::sul_db_link::{LinkHandle, LinkKind, LinkLost};
 use crate::versioned_db::baseline::{render_baseline_batches, source_for_file};
@@ -380,6 +381,7 @@ pub(crate) async fn stream_frozen_into_on(
         let sender = sender.clone();
         let uda_keys = uda_keys.clone();
         let dependency_seeds = dependency_seeds.clone();
+        let progress = progress.clone();
         // 文件 I/O + 解码是同步的 CPU 活，放阻塞池；有界队列的同步 `send` 只阻塞这条阻塞线程，
         // 写者任务照常在运行时上消费。
         tokio::task::spawn_blocking(move || {
@@ -423,7 +425,15 @@ pub(crate) async fn stream_frozen_into_on(
     let dependency = if is_design && !seeds.is_empty() {
         Some(
             persist_dependency_closure(
-                db, db_option, project, dbnum, &file_name, &seeds, &uda_keys, sender,
+                db,
+                db_option,
+                project,
+                dbnum,
+                &file_name,
+                &seeds,
+                &uda_keys,
+                sender,
+                progress.as_deref(),
             )
             .await
             .context("CATA 依赖闭包失败")?,
@@ -516,6 +526,10 @@ fn chunk_units(elements: usize, ignored: usize, transactions: usize) -> (Vec<u64
 
 /// 文件收尾的 CATA 依赖闭包：本库 DESI 元素依赖的目录链元素经同一条 lane `Fresh` 入库，
 /// 每个目录库再补一行 `cata_dependency_state`（不是水位）。
+///
+/// 入库进度（spec 043 FR-041）：`progress` 只有认领到数据段的那条流才有。有就在交给写者之前定总笔数
+/// （依赖事务 + 每个目录库一行状态），每笔标成目录依赖段。父层补缺那条不标：总数只认叶子那一份，
+/// 它的笔数算进分子就会提前到顶。
 async fn persist_dependency_closure(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
     db_option: &DbOption,
@@ -525,6 +539,7 @@ async fn persist_dependency_closure(
     seeds: &BTreeSet<RefU64>,
     uda_keys: &UdaKeyMap,
     sender: &flume::Sender<WriteJob>,
+    progress: Option<&IngestProgress>,
 ) -> anyhow::Result<DependencySummary> {
     use crate::data_interface::cata_dependency;
     let rows =
@@ -544,25 +559,32 @@ async fn persist_dependency_closure(
         .flat_map(|(_, batch)| batch.transactions.iter())
         .map(String::len)
         .sum();
+    let segment = dependency_segment(&batches, progress);
     for (cata_dbnum, batch) in &batches.by_dbnum {
         for (index, sql) in batch.transactions.iter().enumerate() {
             sender
-                .send_async(WriteJob::new(
-                    sql.clone(),
-                    format!("cata dependency dbnum={dbnum} cata={cata_dbnum} tx#{index}"),
-                ))
+                .send_async(
+                    WriteJob::new(
+                        sql.clone(),
+                        format!("cata dependency dbnum={dbnum} cata={cata_dbnum} tx#{index}"),
+                    )
+                    .in_segment(segment),
+                )
                 .await
                 .map_err(|error| anyhow::anyhow!("dependency dispatch failed: {error}"))?;
         }
         sender
-            .send_async(WriteJob::new(
-                cata_dependency::render_dependency_state(
-                    *cata_dbnum,
-                    batch.sesno,
-                    batch.refnos.len(),
-                ),
-                format!("cata dependency state dbnum={dbnum} cata={cata_dbnum}"),
-            ))
+            .send_async(
+                WriteJob::new(
+                    cata_dependency::render_dependency_state(
+                        *cata_dbnum,
+                        batch.sesno,
+                        batch.refnos.len(),
+                    ),
+                    format!("cata dependency state dbnum={dbnum} cata={cata_dbnum}"),
+                )
+                .in_segment(segment),
+            )
             .await
             .map_err(|error| anyhow::anyhow!("dependency state dispatch failed: {error}"))?;
     }
@@ -609,6 +631,26 @@ async fn persist_dependency_closure(
     Ok(summary)
 }
 
+/// 这一批目录依赖记在哪一段（spec 043 FR-041）。有认领到的计数就先定总笔数：每个目录库的依赖事务，
+/// 加它那一行状态；没有就照旧记在元素段，不计。一笔都不用写（都落过库）时不定总数，任务行上就没有这一格。
+fn dependency_segment(
+    batches: &crate::data_interface::cata_dependency::DependencyBatches,
+    progress: Option<&IngestProgress>,
+) -> WriteSegment {
+    let Some(progress) = progress else {
+        return WriteSegment::Elements;
+    };
+    let jobs: usize = batches
+        .by_dbnum
+        .iter()
+        .map(|(_, batch)| batch.transactions.len() + 1)
+        .sum();
+    if jobs > 0 {
+        progress.set_dependency_total(jobs as u64);
+    }
+    WriteSegment::Dependency
+}
+
 /// 失败收尾：清掉 `db` 那个库里这个 dbnum 的全部行（水位清值不删行，下一轮按首次导入重来）。
 pub(crate) async fn wipe_after_failure_on(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
@@ -637,10 +679,33 @@ pub(crate) fn link_lost_at_failure(
         })
 }
 
+/// 各库断库停下过几次（进程内，只增）：走 [`stop_without_wipe`] 的，加上整库初始化外壳截断内层的
+/// （[`note_link_lost_stop`]）。批次开工前、收尾时各读一次，多了就是这一批断库停下的：收尾一笔与
+/// 写入标记兜底都不发，库已经回来也不发。
+static LINK_LOST_STOPS: Mutex<BTreeMap<u32, u64>> = Mutex::new(BTreeMap::new());
+
+pub(crate) fn link_lost_stops(dbnum: u32) -> u64 {
+    LINK_LOST_STOPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&dbnum)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// 记一次断库停下（[`link_lost_stops`] 加一）。
+pub(crate) fn note_link_lost_stop(dbnum: u32) {
+    *LINK_LOST_STOPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(dbnum)
+        .or_default() += 1;
+}
+
 /// 库连接断了的失败出口：不清库，error 日志一行，返回的错误链里带着那次断开
 /// （上游用 [`crate::sul_db_link::is_link_lost`] 认；停在哪一笔、哪条 lane 在它的文字里）。
-/// 写入标记仍是 writing：库回来以后下一次开工整库重来（ADR-072 D1）。数据批次失败一次就停自动重跑，
-/// 所以文字里写明怎么解除：人工执行这个库，或重启后端。
+/// 写入标记仍是 writing：库回来以后下一次开工整库重来（ADR-072 D1）；批次收尾认 [`link_lost_stops`]，
+/// 不去收它。数据批次失败一次就停自动重跑，所以文字里写明怎么解除：人工执行这个库，或重启后端。
 pub(crate) fn stop_without_wipe(
     what: &str,
     file_name: &str,
@@ -652,6 +717,7 @@ pub(crate) fn stop_without_wipe(
         "{what} stopped on a lost database link, no wipe: file={file_name} dbnum={dbnum}: {summary}"
     );
     println!("{file_name}: {what}停下，库连接断了，没清库（dbnum={dbnum}）: {summary}");
+    note_link_lost_stop(dbnum);
     anyhow::Error::new(lost).context(format!(
         "dbnum={dbnum} {what}失败：库连接断了，没清库，写入标记仍是 writing；\
          库恢复后人工执行这个库或重启后端，整库重来；{summary}"
@@ -699,6 +765,42 @@ mod tests {
                 "elements={elements} ignored={ignored} transactions={transactions}"
             );
         }
+    }
+
+    /// 目录依赖一段（spec 043 FR-041）：总笔数 = 各目录库的依赖事务 + 每库一行状态，与写者数的是同一批笔；
+    /// 没认领到计数的那条流（父层补缺）不定总数、不标段。
+    #[test]
+    fn only_the_claimed_stream_marks_the_dependency_segment() {
+        use crate::data_interface::cata_dependency::{CatalogueBatch, DependencyBatches};
+        let batch = |transactions: usize| CatalogueBatch {
+            sesno: 1,
+            refnos: Vec::new(),
+            transactions: vec![String::new(); transactions],
+        };
+        let batches = DependencyBatches {
+            by_dbnum: vec![(7, batch(3)), (9, batch(1))],
+            skipped: 0,
+        };
+        assert_eq!(dependency_segment(&batches, None), WriteSegment::Elements);
+
+        let progress = IngestProgress::default();
+        assert_eq!(
+            dependency_segment(&batches, Some(&progress)),
+            WriteSegment::Dependency
+        );
+        assert_eq!(progress.snapshot().dependency_total, Some(6));
+
+        let all_persisted = DependencyBatches {
+            by_dbnum: Vec::new(),
+            skipped: 40,
+        };
+        let progress = IngestProgress::default();
+        dependency_segment(&all_persisted, Some(&progress));
+        assert_eq!(
+            progress.snapshot().dependency_total,
+            None,
+            "一笔都不用写：不定总数"
+        );
     }
 
     /// I4：三条失败路各自都要进裁决，写者的账不因解析成功而被忽略。
@@ -1076,5 +1178,15 @@ mod tests {
         ] {
             assert!(text.contains(needle), "缺「{needle}」：{text}");
         }
+    }
+
+    /// 不清库的出口按库记一次：批次收尾靠这个数认出「这一批断库停下」，别的库不受影响。
+    #[test]
+    fn stopping_on_a_lost_link_is_counted_for_that_dbnum_only() {
+        let (dbnum, other) = (70_301, 70_302);
+        let (before, other_before) = (link_lost_stops(dbnum), link_lost_stops(other));
+        let _ = stop_without_wipe("初始化", "ams70301_0001", dbnum, lost_link("测试"), "");
+        assert_eq!(link_lost_stops(dbnum), before + 1);
+        assert_eq!(link_lost_stops(other), other_before);
     }
 }

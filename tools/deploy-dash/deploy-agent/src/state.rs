@@ -58,6 +58,11 @@ impl StackState {
         self.service(SvcName::Backend).is_some_and(|s| s.state == SvcState::Ok)
     }
 
+    /// 后端有应答：检查通过，或者只是连不上数据库（Spec 043）。队列照常给，别的判断仍只认 [`Self::backend_ok`]。
+    pub fn backend_answering(&self) -> bool {
+        self.backend_ok() || self.service(SvcName::Backend).is_some_and(|s| s.reason_code == proto::ReasonCode::DbDisconnected)
+    }
+
     /// 这个服务有进程在（`pid` 不是 0，或者状态是 ok）。
     pub fn running(&self, svc: SvcName) -> bool {
         self.service(svc).is_some_and(|s| s.pid != 0 || s.state == SvcState::Ok)
@@ -100,7 +105,7 @@ pub fn assemble(snap: &Snap, x: &Extras) -> Option<StatusSnapshot> {
         services: services_wire(stack, snap.metrics.as_ref()),
         host: snap.metrics.as_ref().map(host_wire),
         backend: if backend_ok { stack.backend.clone() } else { None },
-        jobs_summary: if backend_ok { snap.backend_jobs.as_ref().map(jobs_summary_wire) } else { None },
+        jobs_summary: if stack.backend_answering() { snap.backend_jobs.as_ref().map(jobs_summary_wire) } else { None },
         guard: stack.guard,
         backend_config_generated: stack.backend_config_generated,
         backend_exe_note: stack.backend_exe_note.clone(),
@@ -408,6 +413,20 @@ mod tests {
         assert!(s.backend.is_none());
         assert!(s.jobs_summary.is_none());
         assert!(s.host.is_none(), "还没有指标：host 是 null");
+    }
+
+    /// Spec 043：后端有应答、只是连不上数据库时队列照常给（排着的行报「等库连接」），`backend` 仍是 null。
+    #[test]
+    fn jobs_summary_is_given_while_the_backend_answers_without_its_database() {
+        let mut st = stack([(SvcState::Bad, 11), (SvcState::Bad, 12), (SvcState::Stopped, 0), (SvcState::Stopped, 0)]);
+        for s in st.services.iter_mut().filter(|s| s.svc == SvcName::Backend) {
+            s.reason_code = ReasonCode::DbDisconnected;
+        }
+        assert!(!st.backend_ok() && st.backend_answering());
+        let snap = Snap { stack: Some(st), backend_jobs: Some(Default::default()), ..Default::default() };
+        let s = assemble(&snap, &extras(None)).unwrap();
+        assert!(s.jobs_summary.is_some());
+        assert!(s.backend.is_none(), "后端那一格照旧只认检查通过");
     }
 
     #[test]
