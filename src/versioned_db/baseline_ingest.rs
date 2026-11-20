@@ -31,7 +31,7 @@
 //!   dbnum 时，叶子 extract 里正在改的版本不许被母库的旧版本覆盖。
 //! * 冻结源反哈希出的 `dbnum / db_type` 必须等于调用方给的（[`check_identity`]），不等一行都不落。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -679,10 +679,23 @@ pub(crate) fn link_lost_at_failure(
         })
 }
 
+/// 各库走 [`stop_without_wipe`] 停下过几次（进程内，只增）。批次开工前、收尾时各读一次，多了就是这一批
+/// 断库停下的：收尾一笔与写入标记兜底都不发，库已经回来也不发。
+static LINK_LOST_STOPS: Mutex<BTreeMap<u32, u64>> = Mutex::new(BTreeMap::new());
+
+pub(crate) fn link_lost_stops(dbnum: u32) -> u64 {
+    LINK_LOST_STOPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&dbnum)
+        .copied()
+        .unwrap_or(0)
+}
+
 /// 库连接断了的失败出口：不清库，error 日志一行，返回的错误链里带着那次断开
 /// （上游用 [`crate::sul_db_link::is_link_lost`] 认；停在哪一笔、哪条 lane 在它的文字里）。
-/// 写入标记仍是 writing：库回来以后下一次开工整库重来（ADR-072 D1）。数据批次失败一次就停自动重跑，
-/// 所以文字里写明怎么解除：人工执行这个库，或重启后端。
+/// 写入标记仍是 writing：库回来以后下一次开工整库重来（ADR-072 D1）；批次收尾认 [`link_lost_stops`]，
+/// 不去收它。数据批次失败一次就停自动重跑，所以文字里写明怎么解除：人工执行这个库，或重启后端。
 pub(crate) fn stop_without_wipe(
     what: &str,
     file_name: &str,
@@ -694,6 +707,11 @@ pub(crate) fn stop_without_wipe(
         "{what} stopped on a lost database link, no wipe: file={file_name} dbnum={dbnum}: {summary}"
     );
     println!("{file_name}: {what}停下，库连接断了，没清库（dbnum={dbnum}）: {summary}");
+    *LINK_LOST_STOPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(dbnum)
+        .or_default() += 1;
     anyhow::Error::new(lost).context(format!(
         "dbnum={dbnum} {what}失败：库连接断了，没清库，写入标记仍是 writing；\
          库恢复后人工执行这个库或重启后端，整库重来；{summary}"
@@ -1154,5 +1172,15 @@ mod tests {
         ] {
             assert!(text.contains(needle), "缺「{needle}」：{text}");
         }
+    }
+
+    /// 不清库的出口按库记一次：批次收尾靠这个数认出「这一批断库停下」，别的库不受影响。
+    #[test]
+    fn stopping_on_a_lost_link_is_counted_for_that_dbnum_only() {
+        let (dbnum, other) = (70_301, 70_302);
+        let (before, other_before) = (link_lost_stops(dbnum), link_lost_stops(other));
+        let _ = stop_without_wipe("初始化", "ams70301_0001", dbnum, lost_link("测试"), "");
+        assert_eq!(link_lost_stops(dbnum), before + 1);
+        assert_eq!(link_lost_stops(other), other_before);
     }
 }
