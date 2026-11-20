@@ -171,6 +171,13 @@
 - [ ] T059 [P] 文档：plant-ui ADR-0035（D4、后果第 8 条、实施约束）、`CHANGELOG.md`；gen-model `changelog.md` 的 plant-ui 验证数。
 - [ ] T060 门禁：同 T052。
 
+## Phase 2g：真库探针的排序检查（推送前自查，2026-11-20）
+
+- [ ] T061 [US5] plant-ui `crates/plant-ui-data/tests/room_probe.rs`：归属排序检查按 FR-109 同一规则——缺的距离算最弱；
+  `Option` 自带的序把 `None` 当最小，原写法在有顶点数、没距离的边上误报。探针要本机库、门禁里只编不跑，不另设先红；
+  规则本身由 `old_edges_without_strength_merge_as_weakest_and_stay_blank` 钉住。
+- [ ] T062 门禁：同 T052。
+
 ## Phase 3：真机（AMS rocksdb 站点，编译前先问）
 
 - [ ] T027 [US3] 编网页包（`build-plant-ui-wasm.ps1`）→ `deploy-ui-pkg.ps1`；后端仍是 0.1.48 时跑界面测：页签只出注释、不少画（SC-004）。
@@ -195,7 +202,8 @@
 - T050 ← T048/T049；Phase 2d 在 Phase 2c 之后。
 - T054 ← T053；Phase 2e 在 Phase 2d 之后。
 - T058 ← T057；Phase 2f 在 Phase 2e 之后。
-- T027 ← T060；T028 ← T047；T029–T033 ← T028。
+- Phase 2g 在 Phase 2f 之后。
+- T027 ← T062；T028 ← T047；T029–T033 ← T028。
 
 ## Notes
 
