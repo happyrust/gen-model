@@ -7,7 +7,7 @@
 标记：`[P]` = 可与同阶段其它 `[P]` 并行（不同文件、无依赖）；`[USn]` = 对应 spec 的用户故事。
 测试任务先写、先红，再做对应实现（宪法 VI）。
 
-完成情况（2026-11-20）：Phase 1–2g 全部完成、两仓本地提交（未推送）；Phase 3 未开始，等用户点头。勾选时逐条核对过
+完成情况（2026-11-20）：Phase 1–2h 全部完成并提交；Phase 3 未开始，等用户点头。勾选时逐条核对过
 任务点名的测试与代码；实际名字或位置与任务写法不同的，在该条末尾注明。
 
 ## Phase 1：gen-model 服务端
@@ -185,6 +185,20 @@
   规则本身由 `old_edges_without_strength_merge_as_weakest_and_stay_blank` 钉住。
 - [x] T062 门禁：同 T052。
 
+## Phase 2h：代码审核的两处修正（gen-model #334 第 2、3 条，2026-11-20）
+
+- [x] T063 [US5] 面板 → 房间按面板走图：gen-model `src/web_service/room_membership_api.rs` 与 plant-ui `crates/plant-ui-data/src/room.rs`
+  的 `panel_rooms_sql` 由 `room_panel_relate WHERE out IN [..]` 改成 `array::flatten(([..])<-room_panel_relate)`。谓词形式拿不到
+  边索引、整表扫；边表上只有 `(in, out)` 复合索引时 `IN [数组]` 还会静默回 0 行（plant-ui 仓 #4 同类），每条归属的房间
+  都成空、也不报错。gen-model 新测 `panel_rooms_sql_walks_the_graph_instead_of_filtering_the_registry` 钉形状，`mem://` 上的
+  `panel_registry_keeps_every_room_of_a_shared_panel` 照旧钉住共用墙两间都留；plant-ui 的 SQL 形状测改断言新形状、不含 `WHERE`。
+  AMS 站点的 `room_panel_relate` 没有索引，旧写法在那里答得对、红不出来，不另设先红；只读对拍：全部 230 块、抽 8 块加
+  1 个非面板、单块、只给非面板，新写法与整表读出的登记逐行一致。
+- [x] T064 [US1] `output/ams-rooms-e2e-20261120/compare-rooms.ps1`（站点脚本，不进仓）：逐行核对答复里的 `room` 与面板登记表
+  （整表读一次 `room_panel_relate`），房间不对或缺的单列、该样本判 DIFF；共用墙面板只要求答复的房间在候选里。见 T029。
+- [x] T065 门禁（在并入 `origin/refactor` 0.1.50 之后的合并结果上跑）：gen-model 定向 `cargo test` 41 过 / 0 失败 / 0 忽略、
+  `cargo check` 通过；plant-ui `cargo test -p rs-plant -p plant-ui -p plant-ui-data` 607 过 / 0 失败 / 16 忽略。
+
 ## Phase 3：真机（AMS rocksdb 站点，编译前先问）
 
 - [ ] T027 [US3] 编网页包（`build-plant-ui-wasm.ps1`）→ `deploy-ui-pkg.ps1`；后端仍是 0.1.48 时跑界面测：页签只出注释、不少画（SC-004）。
@@ -194,7 +208,8 @@
   `settled_reason`、`owed_dbnums` 与分项耗时；房间齐了却报 `false` 就停下回 spec（plan「风险与对策」第 1 条）。
   准备（2026-11-20，后端仍是 0.1.48，只读）：脚本已按新口径算期望值，加 3 个 PIPE 和新的无房间对照 24381/100817（原对照
   HVAC 24381/58909 在新口径下有 R321），输出带 `caliber` / `settled` / `owed_dbnums` 与 p50 / p95；0.1.48 基线 14 个里 6 个一致、
-  p95 532 ms，见 report.md 第 3 节。脚本只量整次请求，分项耗时要看服务端日志。
+  p95 532 ms，见 report.md 第 3 节。脚本只量整次请求，分项耗时要看服务端日志。代码审核后（T064）脚本还逐行核对
+  `room` 与面板登记表；0.1.48 上按旧口径试跑，核对 11 行、房间不对 0、缺 0，MATCH / DIFF 与基线相同。
 - [ ] T030 [US1] 界面测（`ui-step.mjs`）：24384/23934 → R321 + R211，一次请求、无库连接（SC-003）。
 - [ ] T031 [US2] 让一个生成根暂时「未安定」→ 查（`settled: false`）→ ensure → 再查（`true`），界面跟着变（SC-006；未安定时已有的行照画并标明，FR-110）。
   做法先核实「子树删除会让账本挂起」，不成立就换办法，写进证据。
@@ -219,7 +234,8 @@
 - T054 ← T053；Phase 2e 在 Phase 2d 之后。
 - T058 ← T057；Phase 2f 在 Phase 2e 之后。
 - Phase 2g 在 Phase 2f 之后。
-- T027 ← T062；T028 ← T047；T029–T033 ← T028。
+- T065 ← T063/T064；Phase 2h 在 Phase 2g 之后。
+- T027 ← T065；T028 ← T065；T029–T033 ← T028。
 
 ## Notes
 
@@ -230,5 +246,6 @@
     ④ T024（对拍）；⑤ T025（ADR 与变更记录）。
 - Phase 2c、2d 的回归与修复同各自仓的代码一起提交。
 - plant-ui 只提交自己的改动与 `web/public/pkg`，不提交镜像来的 `vendor/registry`。
-- 不推送。plant-ui 并入 master、删工作树在验收后由用户点头再做。
+- 用户 2026-11-20 定了验收前先并入主分支再审核：gen-model 并入 refactor、plant-ui 并入 master，各一个合并提交；
+  Phase 3 照做，删工作树在验收后由用户点头再做。
 - 真机 mem 站点不在默认清单里（端到端用落盘 rocksdb）；mem 形态由 T004、T011 等进程内测试看住，要开时单独问。

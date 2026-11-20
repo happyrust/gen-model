@@ -8,6 +8,8 @@
   - 落盘形态读 `room_relate` 与 `inst_relate.anc CONTAINS 构件`（全部后代，走 `idx_inst_relate_anc`），读透形态复用常驻房间模型
     （`room_read_through::lookup_with_members`，后代分属几个生成根时逐根现算再合并）；每间房按房间 refno 归并、留最强一条边，平局保自身边；
     共用墙的面板按房号挑房间，挑不出唯一一间时 `room` 为 `null`。
+  - 面板 → 房间按面板走图（`array::flatten(([..])<-room_panel_relate)`），不写 `WHERE out IN [..]`：谓词形式拿不到边索引、整表扫，
+    边表上只有 `(in, out)` 复合索引时还会静默回 0 行（代码审核 #334 第 3 条）。
   - 为什么是全部后代：房间边挂在有几何的叶子件上，BRAN 自己没有 `inst_relate` 行；只到直接子层时选 PIPE 一件都找不到（AMS 落盘站点上
     4 个 PIPE 全答空，它们的管件在 2–9 间房里），读透形态选 PIPE 还会一直答「房间模型未就绪」。WORL / SITE / ZONE 这类
     层级容器的后代是整库级，回 422 `container`（与生成接口拒绝容器同一个判法与错误码），请用户按房间查看。
@@ -24,7 +26,7 @@
   `caliber` 是 `self_and_direct_members` 的是只到直接子层的测试构建，PIPE 这一层会漏房间，同样不该照画。
 - **验证**（cargo 一律经构建锁、`-Jobs 2`）：
   - 后端：`cargo test --lib -- web_service::room_membership_api data_interface::room_read_through fast_model::spatial_rooms`
-    40 过 / 0 失败 / 0 忽略（含 `mem://` 库上真跑的 `durable_edges_reach_every_room_of_descendants`：库里一条 `pe` 记录都没有，
+    41 过 / 0 失败 / 0 忽略（并入 0.1.50 之后的合并结果上跑；含 `mem://` 库上真跑的 `durable_edges_reach_every_room_of_descendants`：库里一条 `pe` 记录都没有，
     PIPE 照样拿到两条分支的五间房；以及钉「先判后读」的 `durable_settled_is_judged_before_edges_are_read`）；`cargo check` 通过；
     改动行 rustfmt 无差异。
   - 同一批改动的 plant-ui（分支 `work/element-rooms-client-master`）：`cargo test -p rs-plant -p plant-ui -p plant-ui-data`
