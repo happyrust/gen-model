@@ -1,9 +1,10 @@
 # 043 库连接断了、入库任务两分钟内失败：任务
 
 **Spec**: `spec.md`（Approved） · **Plan**: `plan.md`（Approved） · **Status**: P0 完成、G0 已定（2026-11-20；T004 与 A6 小实验留到 G1 之前），P1 已提交（f0116d08c；T103、T105 随后提交 791430999，T106 隔离实测过，043x），P2 已提交（5f5ab7b78；T301、T306 随 P2 提前做了；
-落盘形态下探活从此真的会起来，发布前先做 T004），P3 不用协调的 T303 已提交（9d9d91487；T302、T304 等协调），P4 不用协调的部分已提交
-（1c1104619；`manual_update.rs` 的回执那句与 `python/src/exec_api.rs` 的排空等协调），P5 已提交（0dea6fc57），
-P6 隔离实测做完不用协调的几轮（证据 §6.5：SC-007、SC-009、SC-010 过；三处停库与 SC-006 不过，要 T308、T302、T103；SC-006 在 T103 后过，证据 §6.9）  
+落盘形态下探活从此真的会起来，发布前先做 T004），P3 已提交（T303 9d9d91487；T302、T304、T305 1807cc8df；T307 的隔离停库一轮要编后端，还没做），
+P4 除 `python/src/exec_api.rs` 的排空（等协调）外已提交（1c1104619；`manual_update.rs` 的回执那句 1807cc8df），P5 已提交（0dea6fc57），
+P6 隔离实测做完不用协调的几轮（证据 §6.5：SC-007、SC-009、SC-010 过；三处停库与 SC-006 不过，要 T308、T302、T103；SC-006 在 T103 后过，证据 §6.9；
+T302 后的停库重测要编后端）  
 `[P]` = 可与同阶段其它 `[P]` 并行。每个阶段的提交都先问用户。
 
 ## 实现时必须守住的现有约定（不改）
@@ -88,8 +89,13 @@ P6 隔离实测做完不用协调的几轮（证据 §6.5：SC-007、SC-009、SC
 
 - [x] T301 `src/sul_db_link.rs`：`LinkLost` 错误、`is_link_lost`、`on_link`。
       2026-11-20：随 P2 提前做了——lane 的账要用 `LinkLost`。
-- [ ] T302 整段包 `on_link`（G0 定，取代逐处包）：`src/data_interface/manual_update.rs` `initialize_dbnum_baseline_in` 改成外壳 + 内层，
+- [x] T302 整段包 `on_link`（G0 定，取代逐处包）：`src/data_interface/manual_update.rs` `initialize_dbnum_baseline_in` 改成外壳 + 内层，
       外壳只做 `on_link(link, "整库初始化", 内层(…))`。该文件有别人未提交的改动，动之前先协调。
+      2026-11-20 晚：做了（`1807cc8df`）。外壳只剩一句 `dbnum_initialize::bounded_by_link(LinkHandle::process(), dbnum, 内层(…))`，
+      原函数体原样搬进 `initialize_dbnum_baseline_unbounded_in`；`bounded_by_link` 里是 `on_link`，断开先到就丢下内层直接失败。
+      内层没走到不清库的出口就被截断时补记一次断库停下（`baseline_ingest::note_link_lost_stop`），T308 的批次收尾按这个数
+      认出断库、不发收尾那一笔；错误上补「写入标记仍是 writing；库恢复后人工执行这个库或重启后端，整库重来」。
+      `manual_update.rs` 用临时索引只提这几块。隔离停库实测随 T307。
 - [x] T303 `src/data_interface/dbnum_initialize.rs`：裁决认 `LinkLost` → 不清库、error 日志、`bail!`（写明写入标记仍是 writing、停在哪一步）；
       `wipe_and_bail` 遇到 `LinkLost` 不清库。`src/versioned_db/baseline_ingest.rs` `ingest_file` 的失败出口同样处理。
       2026-11-20：初始化的两条裁决路都走 `wipe_and_bail`，它先问 `baseline_ingest::link_lost_at_failure`：lane 的账里记着断开，
@@ -97,21 +103,29 @@ P6 隔离实测做完不用协调的几轮（证据 §6.5：SC-007、SC-009、SC
       文字写明写入标记仍是 writing、库恢复后整库重来。「停在哪一步」由 `LinkLost` 的文字说（哪条 lane 的哪一笔没写完，
       或「失败出口」），任务行上本来就有当前步骤，不另取。半边失败那条路把两条 lane 的账一并带进报错。
       `ingest_file` 同样处理，两处共用这两个函数。清库途中才断开的这里接不住，靠 T302 的外壳。
-- [ ] T304 `src/data_interface/batch_worker.rs`：失败回执与失败账 `reason` 带上那句「库连接已断」（多半已是原样透传，T002 确认后只补缺的）；
+- [x] T304 `src/data_interface/batch_worker.rs`：失败回执与失败账 `reason` 带上那句「库连接已断」（多半已是原样透传，T002 确认后只补缺的）；
       批次失败后的收尾若读写库，一并包上。
       2026-11-20 走查：任务行与失败落盘已有「库连接已断」；`/health` 失败账的原因取告警最后一条、没告警是「数据批次未完整收口」。
       最小改法是初始化因断库失败时把同一句也推进告警，改在 `manual_update.rs`（`batch_worker.rs` 不用动），随 T302 协调。
       用户定（11-20）：这**不算**规格里要先问的「动失败账口径」——停跑规则、计数、解除办法都不变，只是这一种失败把原因说对。
-- [ ] T305 [P] 测试：失败出口在 `LinkLost` 时不调清库、直接 `Err`（`dbnum_initialize.rs`）；源码钉：`initialize_dbnum_baseline_in`
+      2026-11-20 晚：不用再改。T308 已在断库停下的批次收尾推一条「收尾那一笔不发，写入标记留 writing：<初始化回执原话>」，
+      初始化回执是「首次按需初始化失败: {error:#}」，整条错误链都在，带「库连接已断」；失败账原因取最后一条就是它。
+      T302 的外壳截断也补记了断库停下，走同一条路。再推同一句只会重复。
+- [x] T305 [P] 测试：失败出口在 `LinkLost` 时不调清库、直接 `Err`（`dbnum_initialize.rs`）；源码钉：`initialize_dbnum_baseline_in`
       外壳的函数体是 `on_link(`。
       2026-11-20：失败出口这一半做了：`dbnum_initialize` 里 mem 库实测一个（断开时一行不清、错误认得出断库；连着时照旧清），
       `baseline_ingest` 里失败出口的判断、报错文字各一个，外加 `ingest_file` 先问库连接再清库的源码钉；
       拿掉检查跑一次都红（`.agent-tmp/spec043-p3/test-red.log`）。外壳是 `on_link(` 的源码钉随 T302。
+      2026-11-20 晚：外壳这一半做了（`1807cc8df`）。源码钉 `the_whole_initialization_races_the_link`：外壳函数体只有
+      `bounded_by_link(` 包着内层这一句（`on_link` 在 `bounded_by_link` 里），内层只此一处调用。外壳单测在 `dbnum_initialize`：
+      连着时原样透传；内层自己从不清库出口停下只记一次；断开时丢下挂住的内层，补记并补话。这两个没做拿掉改动跑红那一轮。
 - [x] T306 [P] 测试（`src/sul_db_link.rs`）：`on_link` 在断开信号下立刻返回 `LinkLost`、连着时原样返回；`is_link_lost` 认得包了几层上下文的错误。
       2026-11-20：随 P2 做了，5 个；另钉住单测里进程那一份恒为连着、不起探活。
 - [ ] T307 `cargo check`、测试；隔离环境数据三成处停库一轮先看一眼；补丁 p3；问用户后提交。
       2026-11-20：不用协调的部分先出补丁 p3a（`output/spec043/patches/p3a.patch`）：相关五个模块 100 个测试过
       （`.agent-tmp/spec043-p3/test-green.log`），`cargo check --lib` 过。隔离环境停库一轮等 T302 做完再一起看。
+      2026-11-20 晚：T302 那组 `cargo check --lib --tests` 过；相关六个模块 317 个测试，310 过、7 个忽略
+      （`output/spec043/logs/t302-test.log`）；补丁 `output/spec043/patches/t302.patch`，已提交 `1807cc8df`。隔离环境停库一轮要编后端，等用户。
 - [x] T308 批次收尾那几笔认库连接（P6 实测新发现，要协调）：`src/data_interface/batch_worker.rs` 初始化没收口时自己盖的
       收尾一笔、写入标记兜底、双水位读（2337 – 2420 行）各包 `on_link`；收尾一笔的 `Err` 臂遇到 `is_link_lost` 时
       不把状态改成 `Partial`、跳过写入标记兜底；源码钉。不做的话停库的任务一律卡在 `task_end`（043c / 043d）。
@@ -136,10 +150,13 @@ P6 隔离实测做完不用协调的几轮（证据 §6.5：SC-007、SC-009、SC
       叫醒：`wait_for_work` 在库连接没落定时同时等 `until_settled`，落定当刻叫醒 worker（不加常驻任务，`batch_worker.rs` 不动）。
       一次性排空（命令行探针、`python/src/exec_api.rs`）在进程刚起时会碰上「没探到」，排空前先 `wait_for_link`：探针已改（等 30 秒），
       `exec_api.rs` 记进协调单第四节。
-- [ ] T402 队列快照行加 `waiting_on_link`（构造处按 T006）；入队回执在库不是 `up` 时加一句（`src/data_interface/manual_update.rs` 执行入口、
+- [x] T402 队列快照行加 `waiting_on_link`（构造处按 T006）；入队回执在库不是 `up` 时加一句（`src/data_interface/manual_update.rs` 执行入口、
       `src/data_interface/node_generate_ingest.rs`）。
       2026-11-20：队列行 `waiting_on_link`（`{ reason: unknown / down / settling, since?, until? }`；在跑、挂起、被暂停挡着的行不写）
       与节点确认回执那句（「库连接已断（自 HH:MM:SS），恢复后开工」等，文字出自 `LinkWait`）做了；`manual_update.rs` 执行入口那句等协调。
+      2026-11-20 晚：执行入口那句做了（`1807cc8df`）：`enqueue_from_scan` 末尾，人工来源这次有排上、合并或已被覆盖的行，
+      且派发门因库连接关着时，回执 `warnings` 多一句 `LinkWait` 的话；节点来源那句在它自己的回执里，不重复；一行都没排上时不说。
+      源码钉一个（`the_manual_receipt_says_what_the_dispatch_gate_waits_for`）。接口文档 §4.3 补了这句。
 - [x] T403 面板「增量任务」页显示「等库连接恢复（自 HH:MM:SS）」（`tools/deploy-dash/deploy-dash/src/` 对应文件，按 T006）。
       2026-11-20：协议 `QueueRowExtra.waiting_on_link`（`LinkWaitRow`）；桌面版解析、代理与远程两处映射，任务行写「等库连接恢复（自 HH:MM:SS）」/
       「库连接刚恢复，HH:MM:SS 落定后开工」/「等库连接（还没探到）」；网页队列表状态写「等库连接」加同一句，排队卡片底下也是这句；
