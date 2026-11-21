@@ -1,6 +1,6 @@
-//! 安装类子命令（R7 / R8）：`open-firewall`、`install-autostart`、`uninstall-autostart`、`show-token`、`rotate-token`。
+//! 安装类子命令（R7 / R8、规范 045）：`open-firewall`、`install-autostart`、`install-boot-start`、`uninstall-autostart`、`show-token`、`rotate-token`。
 //!
-//! - 前三个会改这台机器：**缺省只打印**要执行的命令（`--dry-run` 是同义词），加 `--apply` 才真执行。
+//! - 前四个会改这台机器：**缺省只打印**要执行的命令（`--dry-run` 是同义词），加 `--apply` 才真执行。
 //!   真执行那条路还没在任何机器上跑过（留到验收时用户在场）。
 //! - `open-firewall`：只放行代理端口的入站 TCP，范围 Domain、Private（不含 Public），程序限定为代理的 exe，
 //!   对方地址缺省本网段（`remoteip=localsubnet`；`--remote-ip <网段>` 可以换，没有「不限地址」）。
@@ -8,11 +8,13 @@
 //!   就把 netsh 原文交回，让人复制到管理员窗口里自己跑。
 //! - `install-autostart`：当前账户登录时起代理的任务计划（`Register-ScheduledTask`，`-RunLevel Limited`，**不提权**）——
 //!   和平时双击 `开始.cmd` 的是同一个账户、同一个完整性级别（设计 3.3：起停服务要同样权限）。
+//! - `install-boot-start`：开机就起代理的任务计划，不用登录（同一个账户，不存密码用 S4U，`--store-password` 存密码），
+//!   换掉登录自启。开机时运行的任务只有管理员能建，`--apply` 时提权跑；装之前看一眼路径（网络共享、映射的网络盘）。
 //! - 这些函数分三层：拼命令（纯函数，有单测）、只打印时的全文（`*_preview`，有单测）、真去执行（`execute_*`，单测不跑）。
-//!   `open_firewall` / `install_autostart` / `uninstall_autostart` 把三层串起来，`deploy-agent-dev` 和 `deploy-dash --agent` 共用。
+//!   `open_firewall` / `install_autostart` / `install_boot_start` / `uninstall_autostart` 把三层串起来，`deploy-agent-dev` 和 `deploy-dash --agent` 共用。
 
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::config::AgentConfig;
@@ -387,6 +389,130 @@ pub fn task_xml(kind: TaskKind, user: &str, exe: &Path, args: &[String], workdir
     .replace('\n', "\r\n")
 }
 
+// ───────────────────────── 开机自启 ─────────────────────────
+
+/// 登录自启降级时放在「启动」文件夹里的快捷方式，按当前账户的 `%APPDATA%` 推。要在提权之前取：提权以后可能换了账户。
+pub fn startup_shortcut() -> Option<PathBuf> {
+    let appdata = std::env::var_os("APPDATA").filter(|v| !v.is_empty())?;
+    Some(PathBuf::from(appdata).join("Microsoft\\Windows\\Start Menu\\Programs\\Startup").join(format!("{TASK_NAME}.lnk")))
+}
+
+/// 一个路径在哪。
+#[derive(Debug, PartialEq, Eq)]
+enum Place {
+    Local,
+    Share,
+    MappedDrive(char),
+}
+
+/// `\\服务器\共享`、`//服务器/共享`、`\\?\UNC\…` 是网络共享（`canonical_root` 去掉 `\\?\` 以后剩下的 `UNC\…` 也算）；
+/// `X:` 开头的看盘符是不是映射的网络盘；别的（相对路径、网址、普通的值）不管。
+fn place(path: &str, is_network_drive: &dyn Fn(char) -> bool) -> Place {
+    let p = path.trim().replace('/', "\\");
+    if p.starts_with("\\\\.\\") {
+        return Place::Local;
+    }
+    let p = match p.strip_prefix("\\\\?\\") {
+        Some(rest) => rest,
+        None if p.starts_with("\\\\") => return Place::Share,
+        None => p.as_str(),
+    };
+    if p.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("UNC\\")) {
+        return Place::Share;
+    }
+    let mut chars = p.chars();
+    match (chars.next(), chars.next(), chars.next()) {
+        (Some(d), Some(':'), None | Some('\\')) if d.is_ascii_alphabetic() => {
+            let d = d.to_ascii_uppercase();
+            if is_network_drive(d) { Place::MappedDrive(d) } else { Place::Local }
+        }
+        _ => Place::Local,
+    }
+}
+
+/// TOML 里所有的字符串值，带上它的键（`表.键`、`键[序号]`）。
+fn toml_strings(key: &str, value: &toml::Value, out: &mut Vec<(String, String)>) {
+    match value {
+        toml::Value::String(s) => out.push((key.to_string(), s.clone())),
+        toml::Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                toml_strings(&format!("{key}[{i}]"), item, out);
+            }
+        }
+        toml::Value::Table(table) => {
+            for (k, item) in table {
+                toml_strings(&if key.is_empty() { k.clone() } else { format!("{key}.{k}") }, item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 开机时起的代理碰不到的路径（P20）：安装根，加上 `stack.toml`（原文；读不懂就不看）里所有像路径的字符串。
+/// 在网络共享上、在映射的网络盘上的，一条一句；`is_network_drive` 回答一个盘符是不是映射的网络盘。
+pub fn boot_path_warnings(root: &Path, stack_toml: Option<&str>, is_network_drive: &dyn Fn(char) -> bool) -> Vec<String> {
+    let mut paths = vec![("安装根".to_string(), root.display().to_string())];
+    if let Some(table) = stack_toml.and_then(|t| t.trim_start_matches('\u{feff}').parse::<toml::Table>().ok()) {
+        let mut found = Vec::new();
+        toml_strings("", &toml::Value::Table(table), &mut found);
+        paths.extend(found.into_iter().map(|(key, p)| (format!("stack.toml 的 {key}"), p)));
+    }
+    paths
+        .into_iter()
+        .filter_map(|(whose, p)| match place(&p, is_network_drive) {
+            Place::Local => None,
+            Place::Share => Some(format!("{whose} 在网络共享上：{p}")),
+            Place::MappedDrive(d) => Some(format!("{whose} 在映射的网络盘 {d}: 上：{p}")),
+        })
+        .collect()
+}
+
+/// 装开机自启的脚本，在提权的 Windows PowerShell 里跑：按 XML 注册（同名，换掉登录型）、删启动文件夹里的快捷方式、
+/// 等注册时起的那一次跑完读结果（试跑，P19；一直没起就自己起一次）。这个任务起的代理还在跑时不试：
+/// 已在跑就不再起，试了也试不到新装的。存密码时弹系统凭据框，密码只在这个进程里交给 `Register-ScheduledTask`，
+/// 不进参数、文件、日志。`shortcut` 取不到时退回提权那边的启动文件夹。
+pub fn boot_start_script(xml: &str, user: &str, store_password: bool, shortcut: Option<&Path>) -> String {
+    let register = if store_password {
+        format!(
+            "$cred = Get-Credential -UserName {user} -Message {msg}\r\n\
+             if (-not $cred) {{ throw '没有输入密码，什么都没改' }}\r\n\
+             Register-ScheduledTask -TaskName $name -Xml $xml -User $cred.UserName -Password $cred.GetNetworkCredential().Password -Force | Out-Null\r\n",
+            user = ps_quote(user),
+            msg = ps_quote("开机自启要存这个账户的密码：交给系统保管，开机没人登录时代理也能访问网络共享"),
+        )
+    } else {
+        "Register-ScheduledTask -TaskName $name -Xml $xml -Force | Out-Null\r\n".to_string()
+    };
+    let lnk = match shortcut {
+        Some(p) => ps_quote(&p.display().to_string()),
+        None => format!("(Join-Path ([Environment]::GetFolderPath('Startup')) {})", ps_quote(&format!("{TASK_NAME}.lnk"))),
+    };
+    format!(
+        "$ErrorActionPreference = 'Stop'\r\n\
+         $name = {name}\r\n\
+         $xml = {xml}\r\n\
+         $running = [bool](Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue | Where-Object State -eq 'Running')\r\n\
+         $t0 = (Get-Date).AddSeconds(-2)\r\n\
+         {register}\
+         Write-Output '已建任务计划：开机时起代理，之后每 5 分钟看一次'\r\n\
+         $lnk = {lnk}\r\n\
+         if (Test-Path -LiteralPath $lnk) {{ Remove-Item -LiteralPath $lnk -Force; Write-Output \"已删掉启动文件夹里的快捷方式：$lnk\" }}\r\n\
+         if ($running) {{\r\n\
+         \x20   Write-Output '试跑结果：没试（这个任务起的代理还在跑，新装的下次开机生效）'\r\n\
+         }} else {{\r\n\
+         \x20   for ($i = 0; $i -lt 20; $i++) {{\r\n\
+         \x20       Start-Sleep -Milliseconds 500\r\n\
+         \x20       $info = Get-ScheduledTaskInfo -TaskName $name\r\n\
+         \x20       if ($i -eq 4 -and $info.LastRunTime -lt $t0) {{ Start-ScheduledTask -TaskName $name }}\r\n\
+         \x20       if ($i -ge 7 -and $info.LastRunTime -ge $t0) {{ break }}\r\n\
+         \x20   }}\r\n\
+         \x20   if ($info.LastRunTime -ge $t0) {{ Write-Output ('试跑结果：{{0}}' -f $info.LastTaskResult) }} else {{ Write-Output '试跑结果：没跑起来' }}\r\n\
+         }}\r\n",
+        name = ps_quote(TASK_NAME),
+        xml = ps_quote(xml),
+    )
+}
+
 /// 真去建任务计划（不提权）。
 pub fn execute_powershell(script: &str) -> Outcome {
     let out = windows_powershell_command(script).output();
@@ -436,6 +562,44 @@ pub fn uninstall_autostart_preview() -> String {
     format!("（只打印，没执行）要在普通的 Windows PowerShell 窗口里跑的是：\n{}\n\n{APPLY_HINT}。", uninstall_autostart_script().trim_end())
 }
 
+/// `install-boot-start` 只打印时的全文：要做的事、要在管理员窗口里跑的脚本、要注意的几件事、路径检查的结果。
+pub fn install_boot_start_preview(script: &str, user: &str, store_password: bool, warnings: &[String]) -> String {
+    let account = if store_password {
+        "存密码：执行时弹系统凭据框输入，密码交给系统保管，不经过这个程序"
+    } else {
+        "不存密码：开机时起的代理没有网络凭据，碰不到网络共享"
+    };
+    let mut notes = vec![
+        "要管理员确认一次：--apply 时会弹 UAC。".to_string(),
+        format!("会换掉登录自启（同名任务「{TASK_NAME}」），并删掉启动文件夹里登录自启的快捷方式。"),
+    ];
+    if store_password {
+        notes.push("账户改了密码以后，要再装一次。".into());
+    } else {
+        notes.push("这个账户要有「作为批处理作业登录」的权限；没有的话试跑会报出来，怎么开见安装说明。".into());
+        notes.push("工程文件夹、E3D 根目录、数据在网络共享上时，改用 --store-password。".into());
+    }
+    notes.push("试跑结果是 0 或 267009 就是成了：0 是已经有代理在跑、试跑的那个安静地退了；267009 是任务起的代理正在跑。".into());
+    let mut s = format!(
+        "（只打印，没执行）开机自启：开机就起代理，不用登录；装好时也起一次（就是试跑），之后每 5 分钟看一次，不在就再起。\n\
+         账户：{user}，{account}。\n\
+         要在「以管理员身份运行」的 Windows PowerShell 窗口里跑的是：\n{}\n\n注意：\n",
+        script.trim_end()
+    );
+    for n in notes {
+        s.push_str(&format!("- {n}\n"));
+    }
+    if !warnings.is_empty() {
+        s.push_str("\n路径检查：开机时没有登录会话，开机起的代理可能碰不到下面这些：\n");
+        for w in warnings {
+            s.push_str(&format!("- {w}\n"));
+        }
+        s.push_str("网络共享（\\\\ 开头）要用 --store-password；映射的网络盘的盘符开机时根本没有（存密码也一样）：安装根要放到本机盘上，stack.toml 里的改写成 \\\\服务器\\共享\\… 的写法。\n");
+    }
+    s.push_str(&format!("\n{APPLY_HINT}（会弹 UAC）。"));
+    s
+}
+
 /// `open-firewall` 子命令：缺省打印，`apply` 时提权执行。回进程退出码：0 = 打印了或做成了；1 = 没做成（原文已打出来）。
 pub fn open_firewall(port: u16, program: &Path, remote: &RemoteIp, apply: bool) -> i32 {
     print_or_apply(apply, || open_firewall_preview(port, program, remote), || execute_open_firewall_scoped(port, program, remote))
@@ -470,6 +634,24 @@ pub fn execute_install_autostart(cfg: &AgentConfig, program: &Path, listen_expli
 /// `uninstall-autostart` 子命令：缺省打印，`apply` 时执行。退出码同上。
 pub fn uninstall_autostart(apply: bool) -> i32 {
     print_or_apply(apply, uninstall_autostart_preview, || execute_powershell(&uninstall_autostart_script()))
+}
+
+/// `install-boot-start` 子命令：缺省打印，`apply` 时执行。退出码同上。账户名、启动文件夹在这里（提权之前）取。
+pub fn install_boot_start(cfg: &AgentConfig, program: &Path, listen_explicit: bool, store_password: bool, apply: bool) -> i32 {
+    let Some(user) = crate::sys::current_user() else {
+        println!("取不到当前账户名，开机自启没法装");
+        return 1;
+    };
+    let stack_toml = std::fs::read_to_string(cfg.stack_toml_path()).ok();
+    let warnings = boot_path_warnings(&cfg.root, stack_toml.as_deref(), &crate::sys::is_network_drive);
+    let xml = task_xml(TaskKind::Boot { store_password }, &user, program, &task_args(cfg, listen_explicit), &cfg.root);
+    let script = boot_start_script(&xml, &user, store_password, startup_shortcut().as_deref());
+    print_or_apply(apply, || install_boot_start_preview(&script, &user, store_password, &warnings), || execute_install_boot_start(&script))
+}
+
+/// 真去装开机自启（还没接上提权执行，先把脚本交给人自己跑）。
+pub fn execute_install_boot_start(script: &str) -> Outcome {
+    Outcome::Manual { reason: "--apply 还没接上提权执行：请在「以管理员身份运行」的 Windows PowerShell 窗口里跑下面这段".into(), command: script.to_string() }
 }
 
 fn print_or_apply(apply: bool, preview: impl FnOnce() -> String, execute: impl FnOnce() -> Outcome) -> i32 {
@@ -1024,6 +1206,12 @@ mod tests {
         assert_eq!(print_or_apply(false, || "预览".into(), || panic!("不带 --apply 不该执行")), 0);
         assert_eq!(print_or_apply(true, || panic!("--apply 不打预览"), || Outcome::Done("做成了".into())), 0);
         assert_eq!(print_or_apply(true, String::new, || Outcome::Manual { reason: "没做成".into(), command: "netsh …".into() }), 1);
+        #[cfg(windows)]
+        assert_eq!(
+            install_boot_start(&AgentConfig::new(std::env::temp_dir().join("deploy-agent-boot-preview")), Path::new("D:\\x\\deploy-dash.exe"), false, false, false),
+            0,
+            "install-boot-start 不带 --apply 只打印"
+        );
     }
 
     #[test]
@@ -1171,6 +1359,117 @@ mod tests {
             assert_eq!(g["args"].as_str(), Some(arg_line.as_str()), "{kind:?}：{g}");
             assert_eq!(g["dir"].as_str(), Some("D:\\a&b <c> 'd'"), "{kind:?}：{g}");
         }
+    }
+
+    #[test]
+    fn boot_start_script_registers_removes_the_shortcut_and_tries_once() {
+        let s = boot_start_script("<Task/>", "R&D\\o'neil", false, Some(Path::new("C:\\it's\\AIOS 部署代理.lnk")));
+        for want in [
+            "$name = 'AIOS 部署代理'",
+            "$xml = '<Task/>'",
+            "Register-ScheduledTask -TaskName $name -Xml $xml -Force",
+            "$lnk = 'C:\\it''s\\AIOS 部署代理.lnk'",
+            "Remove-Item -LiteralPath $lnk",
+            "Get-ScheduledTaskInfo -TaskName $name",
+            "Start-ScheduledTask -TaskName $name",
+            "试跑结果：",
+        ] {
+            assert!(s.contains(want), "缺 {want}：\n{s}");
+        }
+        assert!(!s.contains("Get-Credential") && !s.contains("-Password"), "不存密码：\n{s}");
+        let p = boot_start_script("<Task/>", "R&D\\o'neil", true, None);
+        assert!(p.contains("Get-Credential -UserName 'R&D\\o''neil'"), "{p}");
+        assert!(p.contains("-User $cred.UserName -Password $cred.GetNetworkCredential().Password"), "密码只在提权的进程里交给注册：\n{p}");
+        assert!(p.contains("GetFolderPath('Startup')"), "取不到 APPDATA 时退回提权那边的启动文件夹：\n{p}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn boot_start_script_parses_in_windows_powershell() {
+        let dir = Path::new("D:\\a&b <c> 'd'");
+        let args = task_args(&AgentConfig::new(dir), false);
+        let scripts = [false, true]
+            .map(|store_password| {
+                let xml = task_xml(TaskKind::Boot { store_password }, "R&D\\o'neil", &dir.join("deploy-dash.exe"), &args, dir);
+                ps_quote(&boot_start_script(&xml, "R&D\\o'neil", store_password, Some(Path::new("C:\\it's\\x.lnk"))))
+            })
+            .join(",\r\n");
+        let check = format!(
+            "$ErrorActionPreference = 'Stop'\r\n\
+             foreach ($s in @({scripts})) {{\r\n\
+             \x20   $errs = $null\r\n\
+             \x20   [void][System.Management.Automation.Language.Parser]::ParseInput($s, [ref]$null, [ref]$errs)\r\n\
+             \x20   if ($errs) {{ $errs | ForEach-Object {{ $_.Message }} }} else {{ 'ok' }}\r\n\
+             }}\r\n"
+        );
+        let out = windows_powershell_command(&check).output().expect("起 PowerShell");
+        let stdout = crate::token::decode_console(&out.stdout);
+        assert!(out.status.success(), "解析本身没跑成：{stdout}{}", crate::token::decode_console(&out.stderr));
+        assert_eq!(stdout.split_whitespace().collect::<Vec<_>>(), ["ok", "ok"], "{stdout}");
+    }
+
+    #[test]
+    fn boot_start_preview_says_what_it_needs() {
+        let cfg = AgentConfig::new("D:\\<根>");
+        let exe = Path::new("D:\\<根>\\deploy-dash.exe");
+        let preview = |store_password: bool, warnings: &[String]| {
+            let xml = task_xml(TaskKind::Boot { store_password }, "PC\\ops", exe, &task_args(&cfg, false), &cfg.root);
+            install_boot_start_preview(&boot_start_script(&xml, "PC\\ops", store_password, None), "PC\\ops", store_password, warnings)
+        };
+        let s4u = preview(false, &[]);
+        for want in [
+            "（只打印，没执行）",
+            "不用登录",
+            "每 5 分钟",
+            "账户：PC\\ops，不存密码",
+            "以管理员身份运行",
+            "UAC",
+            "换掉登录自启",
+            "启动文件夹",
+            "作为批处理作业登录",
+            "--store-password",
+            "267009",
+            "<LogonType>S4U</LogonType>",
+            APPLY_HINT,
+        ] {
+            assert!(s4u.contains(want), "缺 {want}：\n{s4u}");
+        }
+        assert!(!s4u.contains("路径检查"), "没有要提示的路径：\n{s4u}");
+        let pw = preview(true, &["安装根 在网络共享上：\\\\srv\\share\\pkg".into()]);
+        assert!(pw.contains("账户：PC\\ops，存密码") && pw.contains("Get-Credential") && pw.contains("改了密码"), "{pw}");
+        assert!(!pw.contains("作为批处理作业登录"), "{pw}");
+        assert!(pw.contains("路径检查") && pw.contains("- 安装根 在网络共享上：\\\\srv\\share\\pkg"), "{pw}");
+    }
+
+    #[test]
+    fn boot_path_warnings_flag_shares_and_mapped_drives() {
+        let stack_toml = r#"
+[project]
+e3d_root = "//fs01/projects/E3D"
+[database]
+exe = "D:/bin/surreal.exe"
+data_dir = "z:/data"
+[stack]
+root = "."
+[frontend]
+url = "http://127.0.0.1:8009"
+dirs = ["\\\\fs02\\web", "C:/web"]
+"#;
+        let z_is_mapped = |d: char| d == 'Z';
+        let w = boot_path_warnings(Path::new("D:\\pkg"), Some(stack_toml), &z_is_mapped);
+        assert_eq!(w.len(), 3, "{w:#?}");
+        assert!(w.iter().any(|x| x == "stack.toml 的 project.e3d_root 在网络共享上：//fs01/projects/E3D"), "{w:#?}");
+        assert!(w.iter().any(|x| x == "stack.toml 的 database.data_dir 在映射的网络盘 Z: 上：z:/data"), "{w:#?}");
+        assert!(w.iter().any(|x| x == "stack.toml 的 frontend.dirs[0] 在网络共享上：\\\\fs02\\web"), "{w:#?}");
+        let local = |_: char| false;
+        for (root, n) in [("\\\\srv\\share\\pkg", 1), ("\\\\?\\UNC\\srv\\share\\pkg", 1), ("UNC\\srv\\share\\pkg", 1), ("\\\\?\\D:\\pkg", 0), ("D:\\pkg", 0)] {
+            assert_eq!(boot_path_warnings(Path::new(root), None, &local).len(), n, "{root}");
+        }
+        assert_eq!(
+            boot_path_warnings(Path::new("Z:\\pkg"), Some("not = [valid"), &z_is_mapped),
+            ["安装根 在映射的网络盘 Z: 上：Z:\\pkg"],
+            "stack.toml 读不懂就只看安装根"
+        );
     }
 
     #[test]

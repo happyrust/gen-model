@@ -44,10 +44,11 @@ const USAGE_BASE: &str = "用法：
   deploy-dash-agent --self-test [--root <根>] [--listen 127.0.0.1:8600]
   deploy-dash-agent --version
   deploy-dash-agent show-token|rotate-token|share-link --root <根> [--listen <局域网IP:端口>] [--no-auth]
-  deploy-dash-agent open-firewall|install-autostart|uninstall-autostart [--root <根>] [--remote-ip <网段>] [--apply|--dry-run]
+  deploy-dash-agent open-firewall|install-autostart|install-boot-start|uninstall-autostart [--root <根>] [--remote-ip <网段>] [--store-password] [--apply|--dry-run]
   deploy-dash-agent upgrade-key --root <根> [--rotate|--disable|--id]   升级密钥（设计 5.9）
   --agent 可有可无：和 deploy-dash --agent 同一套参数，自启的任务里带着它
   --no-auth 免令牌：只开放查看，改动照旧要令牌；只在受控内网用
+  --store-password 只给 install-boot-start：存账户密码（执行时弹系统凭据框），开机起的代理才碰得到网络共享；不写就不存密码（S4U）
   --quiet-if-running 这个根已经有代理在跑时安静地退出：退出码 0，不打印、不写日志（计划任务用）；不带时退出码 2";
 
 #[cfg(feature = "watch-driver")]
@@ -80,12 +81,13 @@ struct ParsedArgs {
     key_id_only: bool,
     apply: bool,
     dry_run: bool,
+    store_password: bool,
     remote_ip: Option<String>,
     #[cfg(feature = "watch-driver")]
     watch: bool,
 }
 
-const INSTALL_SUBS: [&str; 3] = ["open-firewall", "install-autostart", "uninstall-autostart"];
+const INSTALL_SUBS: [&str; 4] = ["open-firewall", "install-autostart", "install-boot-start", "uninstall-autostart"];
 
 fn parse_args(raw: &[String]) -> Result<Option<ParsedArgs>, String> {
     let mut a = ParsedArgs::default();
@@ -126,7 +128,11 @@ fn parse_args(raw: &[String]) -> Result<Option<ParsedArgs>, String> {
             "--id" => a.key_id_only = true,
             "--apply" => a.apply = true,
             "--dry-run" => a.dry_run = true,
-            "show-token" | "rotate-token" | "share-link" | "upgrade-key" | "open-firewall" | "install-autostart" | "uninstall-autostart" if a.sub.is_none() => {
+            "--store-password" => a.store_password = true,
+            "show-token" | "rotate-token" | "share-link" | "upgrade-key" | "open-firewall" | "install-autostart" | "install-boot-start"
+            | "uninstall-autostart"
+                if a.sub.is_none() =>
+            {
                 a.sub = Some(arg.clone())
             }
             "-h" | "--help" => return Ok(None),
@@ -137,7 +143,10 @@ fn parse_args(raw: &[String]) -> Result<Option<ParsedArgs>, String> {
         return Err("--rotate、--disable、--id 只给 upgrade-key 子命令使用".into());
     }
     if (a.apply || a.dry_run) && !a.sub.as_deref().is_some_and(|s| INSTALL_SUBS.contains(&s)) {
-        return Err("--apply、--dry-run 只给 open-firewall、install-autostart、uninstall-autostart".into());
+        return Err("--apply、--dry-run 只给 open-firewall、install-autostart、install-boot-start、uninstall-autostart".into());
+    }
+    if a.store_password && a.sub.as_deref() != Some("install-boot-start") {
+        return Err("--store-password 只给 install-boot-start".into());
     }
     if a.apply && a.dry_run {
         return Err("--apply 和 --dry-run 不能同时给".into());
@@ -323,6 +332,10 @@ fn run() -> i32 {
         Some("install-autostart") => {
             let program = std::env::current_exe().unwrap_or_else(|_| root.join("deploy-dash-agent.exe"));
             return deploy_agent::install::install_autostart(&cfg, &program, listen.is_some(), apply);
+        }
+        Some("install-boot-start") => {
+            let program = std::env::current_exe().unwrap_or_else(|_| root.join("deploy-dash-agent.exe"));
+            return deploy_agent::install::install_boot_start(&cfg, &program, listen.is_some(), args.store_password, apply);
         }
         _ => {}
     }
@@ -546,6 +559,17 @@ mod tests {
         assert_eq!(a.root.as_deref(), Some(Path::new("D:\\<根> 1")));
         assert!(a.sub.is_none());
         assert!(usage().contains("--agent 可有可无"));
+    }
+
+    #[test]
+    fn store_password_is_only_for_install_boot_start() {
+        let b = parse_args(&["install-boot-start".into(), "--root".into(), "D:\\r".into(), "--store-password".into()]).unwrap().unwrap();
+        assert_eq!(b.sub.as_deref(), Some("install-boot-start"));
+        assert!(b.store_password && !b.apply, "缺省只打印");
+        assert!(parse_args(&["install-boot-start".into(), "--apply".into()]).unwrap().unwrap().apply);
+        assert!(parse_args(&["install-autostart".into(), "--store-password".into()]).unwrap_err().contains("只给 install-boot-start"));
+        assert!(parse_args(&["--store-password".into()]).is_err());
+        assert!(usage().contains("install-boot-start") && usage().contains("--store-password"));
     }
 
     #[test]

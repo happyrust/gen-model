@@ -1,6 +1,7 @@
 //! 几个 Win32 小调用（手写 extern，不给 windows-sys 加特性：加了会让 tokio 等一串基础包连带重编）。
 //! 单实例：按安装根取名的两个命名互斥量 `Global\AiosDeployDashAgent-<根路径哈希>` 和 `Local\…`，一次拿两把（规范 045 P12；做法同 `winsys::acquire_single_instance`）。
 //! 探 `stack.lock`：看有没有 stack 命令正在起停（用标准库的 `share_mode`，不加 extern）。
+//! 开机自启：当前账户名（`GetUserNameExW`），盘符是不是映射的网络盘（`GetDriveTypeW`）。
 
 use std::path::Path;
 
@@ -73,6 +74,22 @@ pub fn stack_lock_busy(root: &Path) -> Result<bool, String> {
     }
 }
 
+/// 当前账户的「域\用户名」（`GetUserNameExW` 的 NameSamCompatible）；拿不到时退到环境变量 USERDOMAIN、USERNAME。
+pub fn current_user() -> Option<String> {
+    imp::current_user().or_else(|| {
+        let name = std::env::var("USERNAME").ok().filter(|s| !s.is_empty())?;
+        Some(match std::env::var("USERDOMAIN").ok().filter(|s| !s.is_empty()) {
+            Some(domain) => format!("{domain}\\{name}"),
+            None => name,
+        })
+    })
+}
+
+/// 这个盘符是不是映射的网络盘（`GetDriveTypeW` 是 DRIVE_REMOTE）。盘符映射跟着登录会话走：开机时没人登录，就没有它。
+pub fn is_network_drive(letter: char) -> bool {
+    imp::is_network_drive(letter)
+}
+
 #[cfg(windows)]
 mod imp {
     use std::ffi::c_void;
@@ -85,6 +102,31 @@ mod imp {
         fn CreateMutexW(attrs: *const c_void, initial_owner: i32, name: *const u16) -> *mut c_void;
         fn GetLastError() -> u32;
         fn CloseHandle(handle: *mut c_void) -> i32;
+        fn GetDriveTypeW(root: *const u16) -> u32;
+    }
+
+    #[link(name = "secur32")]
+    unsafe extern "system" {
+        fn GetUserNameExW(format: i32, name: *mut u16, size: *mut u32) -> u8;
+    }
+
+    const NAME_SAM_COMPATIBLE: i32 = 2;
+    const DRIVE_REMOTE: u32 = 4;
+
+    pub fn current_user() -> Option<String> {
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        // SAFETY：缓冲区和长度对得上；成功时 len 是不带结尾 0 的字数。
+        if unsafe { GetUserNameExW(NAME_SAM_COMPATIBLE, buf.as_mut_ptr(), &mut len) } == 0 {
+            return None;
+        }
+        buf.get(..len as usize).filter(|s| !s.is_empty()).map(String::from_utf16_lossy)
+    }
+
+    pub fn is_network_drive(letter: char) -> bool {
+        let root: Vec<u16> = format!("{letter}:\\").encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY：以 0 结尾的 UTF-16。
+        unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
     }
 
     const ERROR_ACCESS_DENIED: u32 = 5;
@@ -186,6 +228,14 @@ mod imp {
     pub fn is_sharing_violation(_e: &std::io::Error) -> bool {
         false
     }
+
+    pub fn current_user() -> Option<String> {
+        None
+    }
+
+    pub fn is_network_drive(_letter: char) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -268,6 +318,14 @@ mod tests {
             assert!(err.contains("stack.lock"), "打不开又不是被占：原因带回去，照占着算：{err}");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn current_user_has_a_domain_and_the_system_drive_is_local() {
+        assert!(current_user().is_some_and(|u| u.contains('\\')), "「域\\用户名」");
+        let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        assert!(!is_network_drive(system.chars().next().unwrap()), "{system}");
     }
 
     #[test]

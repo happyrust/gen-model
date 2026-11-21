@@ -12,6 +12,7 @@
 //! deploy-dash.exe --agent show-token|rotate-token --root <根>
 //! deploy-dash.exe --agent upgrade-key --root <根> [--rotate|--disable|--id]
 //! deploy-dash.exe --agent open-firewall [--remote-ip <网段>]|install-autostart --root <根> [--apply]   安装类缺省只打印，--apply 才执行
+//! deploy-dash.exe --agent install-boot-start --root <根> [--store-password] [--apply]   开机自启（不用登录）
 //! deploy-dash.exe --agent uninstall-autostart [--apply]
 //! deploy-dash.exe --direct                                 不经代理、面板直接管 stack（逃生口，第二版删）
 //! deploy-dash.exe upgrade --source <目录> (--all | --servers <名字>) [--canary] [--yes] [--json] [--watch]   自动升级（命令行）
@@ -69,14 +70,15 @@ const USAGE: &str = "用法：
   deploy-dash.exe --agent --root <根> [--listen 127.0.0.1:8600] [--mock] [--no-auth] [--takeover <旧PID>] [--quiet-if-running]
   deploy-dash.exe --agent show-token|rotate-token|share-link --root <根> [--listen <局域网IP:端口>] [--no-auth]
   deploy-dash.exe --agent upgrade-key --root <根> [--rotate|--disable|--id]
-  deploy-dash.exe --agent open-firewall|install-autostart|uninstall-autostart [--root <根>] [--remote-ip <网段>] [--apply|--dry-run]
+  deploy-dash.exe --agent open-firewall|install-autostart|install-boot-start|uninstall-autostart [--root <根>] [--remote-ip <网段>] [--store-password] [--apply|--dry-run]
   deploy-dash.exe import-sites <分享链接或口令> [--store-dir <配置目录>]
   deploy-dash.exe export-sites [--no-token] [--store-dir <配置目录>]
   deploy-dash.exe upgrade --source <目录> (--all | --servers <名字,名字>) [--canary] [--yes] [--json] [--watch]
   deploy-dash.exe --self-test [--agent --root <根>]
   deploy-dash.exe --version
 
-  --quiet-if-running 只给 --agent：这个根已经有代理在跑时安静地退出，退出码 0、不打印、不写日志（计划任务用）；不带时退出码 2";
+  --quiet-if-running 只给 --agent：这个根已经有代理在跑时安静地退出，退出码 0、不打印、不写日志（计划任务用）；不带时退出码 2
+  --store-password 只给 --agent install-boot-start：存账户密码（执行时弹系统凭据框），开机起的代理才碰得到网络共享；不写就不存密码（S4U）";
 
 #[derive(Default, Debug)]
 #[cfg_attr(not(feature = "remote"), allow(dead_code))]
@@ -118,6 +120,8 @@ struct Args {
     apply: bool,
     /// `open-firewall` 只放这些对方地址（缺省本网段）。
     remote_ip: Option<String>,
+    /// `install-boot-start` 存账户密码（缺省不存，用 S4U）。
+    store_password: bool,
     /// 不经代理、直接管 stack。
     direct: bool,
 }
@@ -204,8 +208,12 @@ fn parse_args_from(raw: &[String]) -> Result<Args, String> {
             "--dry-run" => a.dry_run = true,
             "--apply" => a.apply = true,
             "--remote-ip" => a.remote_ip = Some(next_val("--remote-ip", &mut it)?),
+            "--store-password" => a.store_password = true,
             "--direct" => a.direct = true,
-            "show-token" | "rotate-token" | "share-link" | "open-firewall" | "install-autostart" | "uninstall-autostart" | "upgrade-key" if a.agent_cmd.is_none() => {
+            "show-token" | "rotate-token" | "share-link" | "open-firewall" | "install-autostart" | "install-boot-start"
+            | "uninstall-autostart" | "upgrade-key"
+                if a.agent_cmd.is_none() =>
+            {
                 a.agent_cmd = Some(arg.clone());
             }
             other => return Err(format!("不认识的参数：{other}")),
@@ -227,6 +235,9 @@ fn parse_args_from(raw: &[String]) -> Result<Args, String> {
     }
     if a.quiet_if_running && (!a.agent || a.agent_cmd.is_some()) {
         return Err("--quiet-if-running 只给 --agent 守护进程模式使用".into());
+    }
+    if a.store_password && a.agent_cmd.as_deref() != Some("install-boot-start") {
+        return Err("--store-password 只给 --agent install-boot-start 使用".into());
     }
     if a.real && a.mock {
         return Err("--real 和 --mock 不能同时使用".into());
@@ -412,7 +423,7 @@ fn agent_main(args: &Args, exe_dir: &Path) -> i32 {
     // stack.ps1 停数据库时发的 Ctrl+C 就没人理，等满 30 秒被直接结束。这里恢复缺省处理，之后起的进程不再继承。
     let ctrl_c_kept = if unsafe { SetConsoleCtrlHandler(None, 0) } != 0 { None } else { Some(std::io::Error::last_os_error()) };
 
-    const INSTALL_SUBS: [&str; 3] = ["open-firewall", "install-autostart", "uninstall-autostart"];
+    const INSTALL_SUBS: [&str; 4] = ["open-firewall", "install-autostart", "install-boot-start", "uninstall-autostart"];
     let apply = match install::wants_apply(args.apply, args.dry_run) {
         Ok(apply) => apply,
         Err(msg) => {
@@ -421,7 +432,7 @@ fn agent_main(args: &Args, exe_dir: &Path) -> i32 {
         }
     };
     if (args.apply || args.dry_run) && !args.agent_cmd.as_deref().is_some_and(|s| INSTALL_SUBS.contains(&s)) {
-        eprintln!("--apply、--dry-run 只给 open-firewall、install-autostart、uninstall-autostart");
+        eprintln!("--apply、--dry-run 只给 open-firewall、install-autostart、install-boot-start、uninstall-autostart");
         return 1;
     }
     let remote = match args.remote_ip.as_deref().map(RemoteIp::parse).transpose() {
@@ -530,6 +541,9 @@ fn agent_main(args: &Args, exe_dir: &Path) -> i32 {
         Some("upgrade-key") => return upgrade_key_command(&root, args.key_rotate, args.key_disable, args.key_id_only),
         Some("open-firewall") => return install::open_firewall(cfg.listen.port(), &program, &remote, apply),
         Some("install-autostart") => return install::install_autostart(&cfg, &program, listen.is_some(), apply),
+        Some("install-boot-start") => {
+            return install::install_boot_start(&cfg, &program, listen.is_some(), args.store_password, apply);
+        }
         Some(other) => {
             eprintln!("不认识的子命令 {other}");
             return 1;
@@ -1085,6 +1099,17 @@ mod tests {
         assert!(parse("--quiet-if-running").unwrap_err().contains("--agent"));
         assert!(parse("--agent show-token --root D:\\pkg --quiet-if-running").unwrap_err().contains("守护进程模式"));
         assert!(super::USAGE.contains("--quiet-if-running"));
+    }
+
+    #[test]
+    fn store_password_is_only_for_install_boot_start() {
+        let b = parse("--agent install-boot-start --root D:\\pkg --store-password").unwrap();
+        assert_eq!(b.agent_cmd.as_deref(), Some("install-boot-start"));
+        assert!(b.store_password && !b.apply);
+        assert!(parse("install-boot-start --root D:\\pkg").unwrap_err().contains("--agent"));
+        assert!(parse("--agent install-autostart --store-password").unwrap_err().contains("只给 --agent install-boot-start"));
+        assert!(parse("--store-password").is_err());
+        assert!(super::USAGE.contains("install-boot-start") && super::USAGE.contains("--store-password"));
     }
 
     #[test]
