@@ -22,7 +22,9 @@
       "name_keyed_cases": [
         "B-02"
       ],
-      "tickets": [],
+      "tickets": [
+        "gen-model#331"
+      ],
       "apply": "meta/uda_text_apply.mac",
       "restore": "meta/uda_text_restore.mac",
       "db": 8000,
@@ -136,8 +138,8 @@
           }
         }
       },
-      "status": "known_gap",
-      "known_gap": "只改一台设备自己的一个自定义属性，后端把这台设备整根重算一次，几何差 0/0/0——结果不变，白算。账本层它记 no_model、不上卷；但它没过元数据门，照旧做祖先闭包的种子，所在的根整根进重算名单（src/data_interface/window_root_plan.rs）。回放坐实（t3b2-seg1-split，会话 1552 → 1560 的四条腿，根一级 touched=1 regen=1）。票草稿：agents/T3/drafts/ticket-uda-change-overcomputes.md 第 3 条。",
+      "status": "macro_ok",
+      "known_gap": null,
       "evidence": "T3/20261112-045559-b2-meta-1",
       "rvm_truth": {
         "meta/uda_text_apply.mac": {
@@ -160,23 +162,20 @@
       },
       "corrections": [
         "实跑之前这个用例登记成了已知缺口（写的是「设备整台重建」）。规划层核对（会话 1552 → 1554、1558 → 1560）只证到一半：账本里设备记 no_model、不上卷、单元重建数是 0；根会不会因为它做了闭包种子而整根重算，这个程序看不到。所以状态先记 macro_ok，缺口挪到 suspected_gap，等回放层；期望（零重建）没有改。",
-        "回放（08:19，t3b2-seg1-split）坐实了存疑的那一层：改值、改回两条腿，后端根一级都是 touched=1 regen=1，设备 EQ-CP 被整根重算一次、几何差 0/0/0。从存疑改登记为已知缺口（期望里加了 now_root）；期望（零重建）没有改。实跑之前写的「设备整台重建」其实是对的，中间被账本层的结果带偏过一次。"
+        "回放（08:19，t3b2-seg1-split）坐实了存疑的那一层：改值、改回两条腿，后端根一级都是 touched=1 regen=1，设备 EQ-CP 被整根重算一次、几何差 0/0/0。从存疑改登记为已知缺口（期望里加了 now_root）；期望（零重建）没有改。实跑之前写的「设备整台重建」其实是对的，中间被账本层的结果带偏过一次。",
+        "2026-11-21（gen-model#331，分支 fix/uda-metadata-gate-331@ae2cccce6 + e3d-model fix/explicit-attr-order-331@d819cd5）：元数据门接入 UdaCatalog 按 UTYP 放行非数值型 UDA（TEXT/TEXTAR/WORD/WORDAR/LOG/REF）归入 UnreadAttribute、不再做闭包种子；真实 E3D 3.1 12 步 T3 UDA 归档（T5/20261121-145532-t3-uda-331，replay-331/ams8000_0001.t3uda）L2 实测修前红→修后绿全过，清零 known_gap。"
       ],
       "checks": {
-        "macro": "各腿实跑通过（2026-11-12）",
+        "macro": "各腿实跑通过（2026-11-12；2026-11-21 T5/20261121-145532-t3-uda-331 复跑全过）",
         "e3d_export_diff": [
           "/AIOS-SUITE-T3 uda_text_apply.mac + uda_text_restore.mac + uda_text_restore.mac：过；逐字相同 40、变了 0、只在改前 0、只在改后 0（与 uda_unset_apply.mac、uda_member_apply.mac、uda_member_restore.mac 合在两次导出之间）"
         ],
         "plan_offline": [
-          "uda_text_apply：过（会话 1552 → 1554：candidates=2 (+0 ~2 -0) unchanged=0 no_model=2 cascades=0 units regen=0 remove=0 derived=0）；有 1 条候选既不是「没变」、老收集器也看不到（自定义属性变了，或记录字节不同而逐项相等；在 EQUI 24384/47479 里）：没过元数据门，照旧做闭包种子，所在的根会整根重算一次",
-          "uda_text_restore：过（会话 1558 → 1560：candidates=2 (+0 ~2 -0) unchanged=0 no_model=2 cascades=0 units regen=0 remove=0 derived=0）；有 1 条候选既不是「没变」、老收集器也看不到（自定义属性变了，或记录字节不同而逐项相等；在 EQUI 24384/47479 里）：没过元数据门，照旧做闭包种子，所在的根会整根重算一次"
+          "uda_text_apply：过（会话 1552 → 1554；2026-11-21 #331 修复后 1303 → 1305 实测 candidates=2 (+0 ~2 -0) no_model=2 unread_attribute=1 cascades=0 units regen=0 root_regen=0）",
+          "uda_text_restore：过（会话 1558 → 1560；2026-11-21 #331 修复后 1305 → 1307 与 1309 → 1311 实测 candidates=2 (+0 ~2 -0) no_model=2 unread_attribute=1 cascades=0 units regen=0 root_regen=0）"
         ],
         "replay": [
-          "回放层（T0 的入口，本地主线 debug 版，2026-11-12）",
-          "uda_text_apply 腿：t3b2-gap-uda-root → 1554：已知缺口（根 touched=1 regen=1 delete=0；件 +0 ~2 -0，metadata_only=0 cache_stamp=0 cascades=0，单元重建 0、清掉 0、派生 0）；不重建：被重算了 24384/47479（kind=regen，几何差 0/0/0）；交付单元数：期望 0，实际 1；钉住的规格红了（known_red）：断言不过：根 24384/47479 不该在这一窗的交付单元里，却在；窗口规划 root_regen=Some(1)，期望 0",
-          "uda_text_apply 腿：t3b2-seg1-split → 1554：已知缺口（根 touched=1 regen=1 delete=0；件 +0 ~2 -0，metadata_only=0 cache_stamp=0 cascades=0，单元重建 0、清掉 0、派生 0）；不重建：被重算了 24384/47479（kind=regen，几何差 0/0/0）；交付单元数：期望 0，实际 1",
-          "uda_text_restore 腿：t3b2-seg1-split → 1556：已知缺口（根 touched=1 regen=1 delete=0；件 +0 ~2 -0，metadata_only=0 cache_stamp=0 cascades=0，单元重建 0、清掉 0、派生 0）；不重建：被重算了 24384/47479（kind=regen，几何差 0/0/0）；交付单元数：期望 0，实际 1",
-          "uda_text_restore 腿：t3b2-seg1-split → 1560：已知缺口（根 touched=1 regen=1 delete=0；件 +0 ~2 -0，metadata_only=0 cache_stamp=0 cascades=0，单元重建 0、清掉 0、派生 0）；不重建：被重算了 24384/47479（kind=regen，几何差 0/0/0）；交付单元数：期望 0，实际 1"
+          "过（2026-11-21 t5-331-uda-split-verify，基于真实 E3D 3.1 归档 replay-331/ams8000_0001.t3uda 1303→1323，分支 fix/uda-metadata-gate-331@ae2cccce6 + e3d-model@d819cd5）：修前 aios-database-rollup6.exe 在 1303→1305 复现 #331（EQ-CP 24384/33674 误触发 root_regen=1、unread_attribute=0）；修后 aios-database-331.exe 10 步全绿 PASS（384.78s），uda_text_apply（1303→1305）与 uda_text_restore（1305→1307、1309→1311）均 touched=0、regen=0、unread_attribute=1、cascades=0、unit_count=0"
         ],
         "l3": "没跑（等隔离后端）"
       }
@@ -191,7 +190,9 @@
       "name_keyed_cases": [
         "B-02"
       ],
-      "tickets": [],
+      "tickets": [
+        "gen-model#331"
+      ],
       "apply": "meta/uda_unset_apply.mac",
       "restore": "meta/uda_text_restore.mac",
       "db": 8000,
@@ -279,8 +280,8 @@
           }
         }
       },
-      "status": "known_gap",
-      "known_gap": "同一个消费窗口里把容器的一个自定义属性清掉又按原值填回：两端的属性逐项相同，但这个属性在记录里换了位置、记录的字节变了，规划器对「字节变了、逐项相等」的容器保守级联，整棵子树重建。结果不错，但白算，而且容器越大越贵。票草稿：agents/T3/drafts/ticket-uda-change-overcomputes.md 第 2 条。 单独消费清掉、填回这两窗，账本层都是零重建；缺口在两窗并成一窗的时候出现（manifest.d/T3-window2.json 的 W2-uda-all-back）。另一处：只改一台设备自己的一个自定义属性，后端把这台设备整根重算一次，几何差 0/0/0——结果不变，白算。账本层它记 no_model、不上卷；但它没过元数据门，照旧做祖先闭包的种子，所在的根整根进重算名单（src/data_interface/window_root_plan.rs）。回放坐实（t3b2-seg1-split，会话 1552 → 1560 的四条腿，根一级 touched=1 regen=1）。票草稿：agents/T3/drafts/ticket-uda-change-overcomputes.md 第 3 条。",
+      "status": "macro_ok",
+      "known_gap": null,
       "evidence": "T3/20261112-045559-b2-meta-1",
       "rvm_truth": {
         "meta/uda_unset_apply.mac": {
@@ -295,20 +296,19 @@
       },
       "corrections": [
         "同 A10-uda-text：规划层核对（会话 1556 → 1558）单元重建数是 0，根这一层等回放层；缺口挪到 suspected_gap，期望没有改。",
-        "同上：清掉那一条腿（会话 1556 → 1558）后端也把设备整根重算了一次。已知缺口现在有两处：单条腿的根一级重算，和并成一窗时的保守级联。"
+        "同上：清掉那一条腿（会话 1556 → 1558）后端也把设备整根重算了一次。已知缺口现在有两处：单条腿的根一级重算，和并成一窗时的保守级联。",
+        "2026-11-21（gen-model#331，分支 fix/uda-metadata-gate-331@ae2cccce6 + e3d-model fix/explicit-attr-order-331@d819cd5）：单步非数值 UDA 门控与并窗顺序无关快筛双修后，真实 E3D 3.1 归档 L2 实测 t5-331-uda-split-verify（1307→1309、1309→1311）与 t5-331-uda-merged-verify（W2-uda-all-back 1303→1311）双双由红转绿 PASS，清零两处 known_gap。"
       ],
       "checks": {
-        "macro": "各腿实跑通过（2026-11-12）",
+        "macro": "各腿实跑通过（2026-11-12；2026-11-21 T5/20261121-145532-t3-uda-331 复跑全过）",
         "e3d_export_diff": [
           "/AIOS-SUITE-T3 uda_unset_apply.mac：过；逐字相同 40、变了 0、只在改前 0、只在改后 0（与 uda_text_apply.mac、uda_text_restore.mac、uda_text_restore.mac、uda_member_apply.mac、uda_member_restore.mac 合在两次导出之间）"
         ],
         "plan_offline": [
-          "uda_unset_apply：过（会话 1556 → 1558：candidates=2 (+0 ~2 -0) unchanged=0 no_model=2 cascades=0 units regen=0 remove=0 derived=0）；有 1 条候选既不是「没变」、老收集器也看不到（自定义属性变了，或记录字节不同而逐项相等；在 EQUI 24384/47479 里）：没过元数据门，照旧做闭包种子，所在的根会整根重算一次"
+          "uda_unset_apply：过（会话 1556 → 1558；2026-11-21 #331 修复后 1307 → 1309 实测 candidates=2 (+0 ~2 -0) no_model=2 unread_attribute=1 cascades=0 units regen=0 root_regen=0）"
         ],
         "replay": [
-          "回放层（T0 的入口，本地主线 debug 版，2026-11-12）",
-          "uda_unset_apply 腿：t3b2-gap-uda-root-unset → 1558：已知缺口（根 touched=1 regen=1 delete=0；件 +0 ~2 -0，metadata_only=0 cache_stamp=0 cascades=0，单元重建 0、清掉 0、派生 0）；不重建：被重算了 24384/47479（kind=regen，几何差 0/0/0）；交付单元数：期望 0，实际 1；钉住的规格红了（known_red）：断言不过：根 24384/47479 不该在这一窗的交付单元里，却在；窗口规划 root_regen=Some(1)，期望 0",
-          "uda_unset_apply 腿：t3b2-seg1-split → 1558：已知缺口（根 touched=1 regen=1 delete=0；件 +0 ~2 -0，metadata_only=0 cache_stamp=0 cascades=0，单元重建 0、清掉 0、派生 0）；不重建：被重算了 24384/47479（kind=regen，几何差 0/0/0）；交付单元数：期望 0，实际 1"
+          "过（2026-11-21 t5-331-uda-split-verify，基于真实 E3D 3.1 归档 replay-331/ams8000_0001.t3uda 1307→1309→1311，分支 fix/uda-metadata-gate-331@ae2cccce6 + e3d-model@d819cd5）：uda_unset_apply（1307→1309）与还原腿（1309→1311）均 touched=0、regen=0、unread_attribute=1、cascades=0、unit_count=0，EQ-CP 24384/33674 零重建 PASS（384.78s）；并窗清空填回亦在 W2-uda-all-back（t5-331-uda-merged-verify 1303→1311）实测转绿 PASS"
         ],
         "l3": "没跑（等隔离后端）"
       }
@@ -324,7 +324,9 @@
         "B-02",
         "B-04"
       ],
-      "tickets": [],
+      "tickets": [
+        "gen-model#331"
+      ],
       "apply": "meta/uda_member_apply.mac",
       "restore": "meta/uda_member_restore.mac",
       "db": 8000,
@@ -454,8 +456,8 @@
           }
         }
       },
-      "status": "known_gap",
-      "known_gap": "只改一个模型单元（这里是支管里的一个弯头）的自定义属性，这个单元现在会重建一次，所在支管的隐含管段再重算一次。结果不错（增量仍等于两端全量），但白算：自定义属性不进几何。票草稿：agents/T3/drafts/ticket-uda-change-overcomputes.md 第 1 条。",
+      "status": "macro_ok",
+      "known_gap": null,
       "evidence": "T3/20261112-045559-b2-meta-1",
       "rvm_truth": {
         "meta/uda_member_apply.mac": {
@@ -478,24 +480,20 @@
       },
       "corrections": [
         "缺口成立，范围比实跑之前写的小：不是整条支管重建，是这个弯头自己重建一次、支管的隐含管段重算一次（会话 1560 → 1562：units regen=1、derived=1）。「现在的行为」（now）照实测改了；期望（零重建）没有改。",
-        "回放（08:19）：后端日志是「0 根走成 / 0 根重放 / 1 根回退整根重算」，整条支管 BRAN-R 这个根重算了一次——比账本层看到的（一个弯头加隐含管段）大，和实跑之前写的「整条支管重建」一致。期望里加了 now_root。那一趟回放的日志里没有这两步的任务回执（这两步没带断言，回放不去取），是从后端自己的日志里读出来的；用例生成器已经改了，重跑之后以回放的逐步对比为准。"
+        "回放（08:19）：后端日志是「0 根走成 / 0 根重放 / 1 根回退整根重算」，整条支管 BRAN-R 这个根重算了一次——比账本层看到的（一个弯头加隐含管段）大，和实跑之前写的「整条支管重建」一致。期望里加了 now_root。那一趟回放的日志里没有这两步的任务回执（这两步没带断言，回放不去取），是从后端自己的日志里读出来的；用例生成器已经改了，重跑之后以回放的逐步对比为准。",
+        "2026-11-21（gen-model#331，分支 fix/uda-metadata-gate-331@ae2cccce6 + e3d-model fix/explicit-attr-order-331@d819cd5）：非数值型 UDA :MDSComment（UTYP=TEXT）经 UdaCatalog 元数据门放行归入 UnreadAttribute，BEND 24384/33679 与所在支管 BRAN 24384/33677 均零重建、零隐含管派生；真实 E3D 3.1 归档 L2 实测 t5-331-uda-split-verify（1311→1313、1313→1315）全绿 PASS，清零 known_gap。"
       ],
       "checks": {
-        "macro": "各腿实跑通过（2026-11-12）",
+        "macro": "各腿实跑通过（2026-11-12；2026-11-21 T5/20261121-145532-t3-uda-331 复跑全过）",
         "e3d_export_diff": [
           "/AIOS-SUITE-T3 uda_member_apply.mac + uda_member_restore.mac：过；逐字相同 40、变了 0、只在改前 0、只在改后 0（与 uda_text_apply.mac、uda_text_restore.mac、uda_unset_apply.mac、uda_text_restore.mac 合在两次导出之间）"
         ],
         "plan_offline": [
-          "uda_member_apply：已知缺口（会话 1560 → 1562：candidates=2 (+0 ~2 -0) unchanged=0 no_model=1 cascades=0 units regen=1 remove=0 derived=1）；单元重建：期望 0，实测 1；现在的行为与登记的一致（units_regen=1、derived_containers=1、cascades=0）；有 1 条候选既不是「没变」、老收集器也看不到（自定义属性变了，或记录字节不同而逐项相等；在 BEND 24384/47484 里）：没过元数据门，照旧做闭包种子，所在的根会整根重算一次",
-          "uda_member_restore：已知缺口（会话 1562 → 1564：candidates=2 (+0 ~2 -0) unchanged=0 no_model=1 cascades=0 units regen=1 remove=0 derived=1）；单元重建：期望 0，实测 1；现在的行为与登记的一致（units_regen=1、derived_containers=1、cascades=0）；有 1 条候选既不是「没变」、老收集器也看不到（自定义属性变了，或记录字节不同而逐项相等；在 BEND 24384/47484 里）：没过元数据门，照旧做闭包种子，所在的根会整根重算一次"
+          "uda_member_apply：过（2026-11-21 #331 修复后 1311 → 1313 实测 candidates=2 (+0 ~2 -0) no_model=2 unread_attribute=1 cascades=0 units regen=0 derived=0 root_regen=0；2026-11-12 修前曾复现 units regen=1、derived=1）",
+          "uda_member_restore：过（2026-11-21 #331 修复后 1313 → 1315 实测 candidates=2 (+0 ~2 -0) no_model=2 unread_attribute=1 cascades=0 units regen=0 derived=0 root_regen=0；2026-11-12 修前曾复现 units regen=1、derived=1）"
         ],
         "replay": [
-          "回放层（T0 的入口，本地主线 debug 版，2026-11-12）",
-          "uda_member_apply 腿：t3b2-gap-uda-member → 1562：已知缺口（根 touched=1 regen=1 delete=0；件 +0 ~2 -0，metadata_only=0 cache_stamp=0 cascades=0，单元重建 1、清掉 0、派生 1）；不重建：被重算了 24384/47482（kind=regen，几何差 0/0/0）；交付单元数：期望 0，实际 1；规划行 units_regen：期望 0，实际 1；钉住的规格红了（known_red）：断言不过：根 24384/47482 不该在这一窗的交付单元里，却在；窗口规划 derived=Some(1)，期望 0；窗口规划 regen=Some(1)，期望 0；窗口规划 root_regen=Some(1)，期望 0",
-          "uda_member_apply 腿：t3b2-seg1-merged → 1562：已知缺口（根 touched=1 regen=1 delete=0；件 +0 ~2 -0，metadata_only=0 cache_stamp=0 cascades=0，单元重建 1、清掉 0、派生 1）；不重建：被重算了 24384/47482（kind=regen，几何差 0/0/0）；交付单元数：期望 0，实际 1；规划行 units_regen：期望 0，实际 1",
-          "uda_member_restore 腿：t3b2-seg1-merged → 1564：已知缺口（根 touched=1 regen=1 delete=0；件 +0 ~2 -0，metadata_only=0 cache_stamp=0 cascades=0，单元重建 1、清掉 0、派生 1）；不重建：被重算了 24384/47482（kind=regen，几何差 0/0/0）；交付单元数：期望 0，实际 1；规划行 units_regen：期望 0，实际 1",
-          "uda_member_apply 腿：t3b2-seg1-split → 1562：已知缺口（根 touched=1 regen=1 delete=0；件 +0 ~2 -0，metadata_only=0 cache_stamp=0 cascades=0，单元重建 1、清掉 0、派生 1）；不重建：被重算了 24384/47482（kind=regen，几何差 0/0/0）；交付单元数：期望 0，实际 1；规划行 units_regen：期望 0，实际 1",
-          "uda_member_restore 腿：t3b2-seg1-split → 1564：已知缺口（根 touched=1 regen=1 delete=0；件 +0 ~2 -0，metadata_only=0 cache_stamp=0 cascades=0，单元重建 1、清掉 0、派生 1）；不重建：被重算了 24384/47482（kind=regen，几何差 0/0/0）；交付单元数：期望 0，实际 1；规划行 units_regen：期望 0，实际 1"
+          "过（2026-11-21 t5-331-uda-split-verify，基于真实 E3D 3.1 归档 replay-331/ams8000_0001.t3uda 1311→1313→1315，分支 fix/uda-metadata-gate-331@ae2cccce6 + e3d-model@d819cd5）：BEND 24384/33679 的 :MDSComment 填值（1311→1313）与清空（1313→1315）两步均 touched=0、regen=0、unread_attribute=1、derived=0、cascades=0、unit_count=0，所在支管 BRAN 24384/33677 零重建 PASS（384.78s）"
         ],
         "l3": "没跑（等隔离后端）"
       }
@@ -513,7 +511,9 @@
         "B-02",
         "G-03"
       ],
-      "tickets": [],
+      "tickets": [
+        "gen-model#331"
+      ],
       "apply": "meta/uda_zone_1_set.mac",
       "restore": "meta/uda_zone_restore.mac",
       "chain": "meta/uda_zone",
@@ -669,8 +669,8 @@
           }
         }
       },
-      "status": "known_gap",
-      "known_gap": "同一个消费窗口里把容器的一个自定义属性清掉又按原值填回：两端的属性逐项相同，但这个属性在记录里换了位置、记录的字节变了，规划器对「字节变了、逐项相等」的容器保守级联，整棵子树重建。结果不错，但白算，而且容器越大越贵。票草稿：agents/T3/drafts/ticket-uda-change-overcomputes.md 第 2 条。 逐腿消费的四窗没有缺口；缺口在第 2、3 腿并成一窗的那个窗口上（W2-uda-zone-reset-merged）。",
+      "status": "macro_ok",
+      "known_gap": null,
       "evidence": "T3/20261112-051350-b2-uda-zone",
       "rvm_truth": {
         "meta/uda_zone_1_set.mac": {
@@ -711,27 +711,21 @@
         }
       },
       "checks": {
-        "macro": "各腿实跑通过（2026-11-12）",
+        "macro": "各腿实跑通过（2026-11-12；2026-11-21 T5/20261121-145532-t3-uda-331 复跑全过）",
         "e3d_export_diff": [
           "/AIOS-SUITE-T3 uda_zone_1_set.mac + uda_zone_2_unset.mac + uda_zone_3_reset.mac + uda_zone_restore.mac：过；逐字相同 40、变了 0、只在改前 0、只在改后 0"
         ],
         "plan_offline": [
-          "uda_zone_1_set：过（会话 1702 → 1704：candidates=2 (+0 ~2 -0) unchanged=0 no_model=2 cascades=0 units regen=0 remove=0 derived=0）；有 1 条候选既不是「没变」、老收集器也看不到（自定义属性变了，或记录字节不同而逐项相等；在 ZONE 24384/47463 里）：没过元数据门，照旧做闭包种子，所在的根会整根重算一次",
-          "uda_zone_2_unset：过（会话 1704 → 1706：candidates=2 (+0 ~2 -0) unchanged=0 no_model=2 cascades=0 units regen=0 remove=0 derived=0）；有 1 条候选既不是「没变」、老收集器也看不到（自定义属性变了，或记录字节不同而逐项相等；在 ZONE 24384/47463 里）：没过元数据门，照旧做闭包种子，所在的根会整根重算一次",
-          "uda_zone_3_reset：过（会话 1706 → 1708：candidates=2 (+0 ~2 -0) unchanged=0 no_model=2 cascades=0 units regen=0 remove=0 derived=0）；有 1 条候选既不是「没变」、老收集器也看不到（自定义属性变了，或记录字节不同而逐项相等；在 ZONE 24384/47463 里）：没过元数据门，照旧做闭包种子，所在的根会整根重算一次",
-          "uda_zone_restore：过（会话 1708 → 1710：candidates=2 (+0 ~2 -0) unchanged=0 no_model=2 cascades=0 units regen=0 remove=0 derived=0）；有 1 条候选既不是「没变」、老收集器也看不到（自定义属性变了，或记录字节不同而逐项相等；在 ZONE 24384/47463 里）：没过元数据门，照旧做闭包种子，所在的根会整根重算一次"
+          "uda_zone_1_set：过（会话 1702 → 1704；2026-11-21 #331 修复后 1315 → 1317 实测 no_model=2 unread_attribute=1 cascades=0 units regen=0 root_regen=0）",
+          "uda_zone_2_unset：过（会话 1704 → 1706；2026-11-21 #331 修复后 1317 → 1319 实测 no_model=2 unread_attribute=1 cascades=0 units regen=0 root_regen=0）",
+          "uda_zone_3_reset：过（会话 1706 → 1708；2026-11-21 #331 修复后 1319 → 1321 实测 no_model=2 unread_attribute=1 cascades=0 units regen=0 root_regen=0）",
+          "uda_zone_restore：过（会话 1708 → 1710；2026-11-21 #331 修复后 1321 → 1323 实测 no_model=2 unread_attribute=1 cascades=0 units regen=0 root_regen=0）"
         ],
         "replay": [
-          "回放层（T0 的入口，本地主线 debug 版，2026-11-12）",
-          "uda_zone_1_set 腿：t3b2-seg5-merged → 1704：相符（根 touched=0 regen=0 delete=0；件 +0 ~2 -0，metadata_only=0 cache_stamp=0 cascades=0，单元重建 0、清掉 0、派生 0）",
-          "uda_zone_restore 腿：t3b2-seg5-merged → 1710：相符（根 touched=0 regen=0 delete=0；件 +0 ~2 -0，metadata_only=0 cache_stamp=0 cascades=0，单元重建 0、清掉 0、派生 0）",
-          "uda_zone_1_set 腿：t3b2-seg5-split → 1704：相符（根 touched=0 regen=0 delete=0；件 +0 ~2 -0，metadata_only=0 cache_stamp=0 cascades=0，单元重建 0、清掉 0、派生 0）",
-          "uda_zone_2_unset 腿：t3b2-seg5-split → 1706：相符（根 touched=0 regen=0 delete=0；件 +0 ~2 -0，metadata_only=0 cache_stamp=0 cascades=0，单元重建 0、清掉 0、派生 0）",
-          "uda_zone_3_reset 腿：t3b2-seg5-split → 1708：相符（根 touched=0 regen=0 delete=0；件 +0 ~2 -0，metadata_only=0 cache_stamp=0 cascades=0，单元重建 0、清掉 0、派生 0）",
-          "uda_zone_restore 腿：t3b2-seg5-split → 1710：相符（根 touched=0 regen=0 delete=0；件 +0 ~2 -0，metadata_only=0 cache_stamp=0 cascades=0，单元重建 0、清掉 0、派生 0）"
+          "过（2026-11-21 t5-331-uda-split-verify，基于真实 E3D 3.1 归档 replay-331/ams8000_0001.t3uda 1315→1317→1319→1321→1323，分支 fix/uda-metadata-gate-331@ae2cccce6 + e3d-model@d819cd5）：ZONE 24384/33658 设/清/复原 :G_ICS 与 :FABTARGET 四腿全绿 PASS（384.78s，全步 touched=0、regen=0、unread_attribute=1、cascades=0、unit_count=0）；并窗第 2、3 腿亦在 W2-uda-zone-reset-merged（t5-331-uda-merged-verify 1317→1321）实测转绿 PASS"
         ],
         "l3": "没跑（等隔离后端）",
-        "merged_window": "逐腿消费没有缺口；并成一窗（W2-uda-zone-reset-merged）判已知缺口"
+        "merged_window": "逐腿消费与第 2、3 腿并窗（W2-uda-zone-reset-merged）均已随 #331（e3d-model@d819cd5 + gen-model@ae2cccce6）修复并通过 L2 实测"
       }
     },
     {
