@@ -91,6 +91,17 @@
   `cargo check` 通过；plant-ui `cargo test -p rs-plant -p plant-ui -p plant-ui-data` 608 过 / 0 失败 / 16 忽略、wasm32 `cargo check` 通过。
 
 ## 0.1.50 — 2026-11-20
+### L2 增量回放框架：支持非 DESI 伙伴库（`Companion::non_desi`）演进与 `hold_primary` 完整目录级联/行对拍/RVM 断言
+
+- **为什么**：此前 `tests/increment_replay` 将全部 `companions` 无条件并入 `watch_dbnums` 并在 `init` 等待 DESI 三水位，导致无法在 L2 回放中驱动非 DESI 目录库（如 CATA `db5052`）推进以验收 `CT-C1`（目录真变化）、`CT-C4`（非 DESI 孤立目录变更）与 `CT-W2`（目录并窗净抵消）；同时 `hold_primary` 分支未串起目录对账（`expect_catalogue_stamp_only` / `expect_catalogue_out_of_scope_behind`）、级联任务（`companion_tasks`）、行对拍（`records_equal_to_step`）与 E3D RVM 表面对拍。
+- **改**：
+  - `tests/increment_replay/case.rs`：`Companion` 新增 `non_desi: bool`（默认 `false`）；`watch_list` 跳过 `non_desi` 伙伴库；`check_companions` 禁止 `expect_in_sync` 点名 `non_desi` 伙伴库，允许 `hold_primary` 步上的 `companion_tasks` 核对主库收到的目录级联任务；
+  - `tests/increment_replay/assertions.rs`：将 `assert_catalogue_reconcile` 与 `check_rvm_compare` 抽成共享函数供 `assert_step` 与 `hold_primary` 共用；
+  - `tests/increment_replay/main.rs`：`init` 跳过 `non_desi` 伙伴库的 DESI 三水位等待；将 `tasks_before` 与 `mark_log` 提至推伙伴库文件之前消除监听器抢跑竞态；`hold_primary` 分支串联目录对账、级联任务、行对拍、`rvm_compare` 与 `stash_after`；新增 2 项单测并同步 `cases_without_companions_keep_the_single_dbnum_shape` 兼容单库 `hold_primary` 用例。
+- **验证**：
+  - 离线单测：`increment_replay-nondesi.exe --skip replay_cases_land_in_sync_and_match_their_expectations` → **10 passed / 0 failed**（0.01s）；
+  - L2 实测（`AIOS_REPLAY_STRICT_KEYS=1` + `shadow-ams-nondesi`）：在主线 `aios-database-e3d89.exe` 上打通 `t5-nondesi-c4-verify`（PASS，111.8s）与 `t5-cata-c1-w2-merged`（PASS，116.6s），并在 `t5-cata-c1-verify` 捕获目录前移后 `GENERATION_INPUT_CACHE` 复用陈旧 `DbSet` 的实质缺陷；配合修复版 `aios-database-catacache.exe` 三链全绿：`t5-cata-c1-verify`（121.8s，三态 E3D 3.1 RVM L4 `p95 ≤ 0.004 mm / Hausdorff ≤ 0.016 mm`）、`t5-nondesi-c4-verify`（120.5s）、`t5-cata-c1-w2-merged`（123.5s）。
+
 ### 模型生成输入缓存：目录库前移后校验并逐出持有旧目录会话的 `DbSet`（消除设计库未变时目录级联复用旧几何的静默缺陷）
 
 - **为什么**：`e3d_model_service::GENERATION_INPUT_CACHE`（以及 `HISTORICAL_INPUT_CACHE`、`WINDOW_PLAN_CACHE`）此前仅以 `(dbnum, source_sesno, design_file_identity)` 为键，缓存命中后不核对 `GenerationInput.dependency_sessions` 里经 `E3dDbResolver` 懒开的 CATA 目录库是否已前移到新会话。当设计库停在同一 `sesno`、而目录库连续两次变化（或设计库经历过任意一次常规增量后再改目录）时，目录级联排出的 `ModelOnly` 任务会命中缓存里仍打开着旧目录会话的 `DbSet`（及其 `element_cache`），静默用旧目录参数重算并把新目录落款盖成「已追平」，导致模型永久停留在旧尺寸。L2 实测 `t5-cata-c1-verify`（Paragon `db5052` `191→192→193`、`db8000` 停在 `1174`）在 `192→193` 还原步复现了该缺陷：`24384/33563` 的 `world_aabb.mins[0]` 仍停在 `192` 的 `9336.26` 而未回到 `1174` 基线的 `9365.31`。
