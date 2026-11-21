@@ -2738,6 +2738,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   });
   vm.runInContext(grab(read('c0-servers.js'), 'normalizeServerBase'), sx);
   vm.runInContext(grab(core, 'sitePath'), sx);
+  vm.runInContext(grab(core, 'authFailText'), sx);
   vm.runInContext(grab(core, 'api'), sx);
   const sp = sx.sitePath;
   const odd = '二期 A%?#';
@@ -2795,6 +2796,45 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     let caught = null;
     try { await sx.api('/v1/status'); } catch (e) { caught = e; }
     eq('api 站点不在：错误里带着状态码和错误码', caught && [caught.status, caught.code, caught.message].join('|'), '404|site_not_found|没有这个站点');
+
+    answer = () => ({ status: 401, ok: false, text: async () => '' });
+    const modal = [];
+    sx.openTokenModal = msg => modal.push(msg);
+    caught = null;
+    try { await sx.api('/v1/jobs', { method: 'POST', body: '{}' }); } catch (e) { caught = e; }
+    eq('api 401、带了令牌：错误里记着带了令牌，弹框说令牌不对', caught && [caught.status, caught.hadToken, modal.pop()].join('|'), '401|true|令牌无效或已过期，请重新输入');
+    caught = null;
+    try { await sx.api('/v1/jobs', { method: 'POST', body: '{}' }, null, ''); } catch (e) { caught = e; }
+    eq('api 401、没带令牌：弹框说还没填令牌，不说令牌失效', caught && [caught.status, caught.hadToken, modal.pop()].join('|'), '401|false|还没填这台服务器的令牌，请输入');
+    caught = null;
+    try { await sx.api('/v1/status', { silentAuth: true }); } catch (e) { caught = e; }
+    eq('api 401、silentAuth：不弹框，错误照样带着', caught && [caught.status, caught.hadToken, modal.length].join('|'), '401|true|0');
+  });
+}
+
+// ── 下任务收到 401：带了令牌是令牌不对，没带是没填令牌（免令牌模式下的写操作），两种说法不混 ──
+{
+  const acts = read('c3-actions.js');
+  const toasts = [];
+  let fail = null;
+  const rj = vm.createContext({
+    activeBase: '',
+    switchEpoch: 0,
+    myJobs: new Set(),
+    svcLabel: s => ({ label: s }),
+    toast: (msg, tone) => toasts.push(tone + '|' + msg),
+    api: async () => { throw fail; }
+  });
+  vm.runInContext(acts.match(/^const JOB_NAME = \{[\s\S]*?\};$/m)[0], rj);
+  vm.runInContext(grab(acts, 'runJob'), rj);
+  const e401 = hadToken => Object.assign(new Error('需要目标服务器访问令牌 (401)'), { status: 401, hadToken });
+  asyncCases.push(async () => {
+    fail = e401(true);
+    eq('下任务 401、带了令牌：不当成功', await rj.runJob('init', {}), null);
+    eq('下任务 401、带了令牌：说令牌不对，不说没带令牌', toasts.pop(), 'bad|生成模型没做成：令牌无效或已过期，请重新输入令牌');
+    fail = e401(false);
+    await rj.runJob('rebuild_rooms', {});
+    eq('下任务 401、没带令牌：说写操作要带令牌、令牌在哪', /^bad\|重新初始化房间模型没做成：没有填令牌，写操作要带令牌（run\\gui\\agent\.token/.test(toasts.pop() || ''), true);
   });
 }
 
