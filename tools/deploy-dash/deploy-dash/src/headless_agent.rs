@@ -46,6 +46,7 @@ const USAGE_BASE: &str = "用法：
   deploy-dash-agent show-token|rotate-token|share-link --root <根> [--listen <局域网IP:端口>] [--no-auth]
   deploy-dash-agent open-firewall|install-autostart|uninstall-autostart [--root <根>] [--remote-ip <网段>] [--apply|--dry-run]
   deploy-dash-agent upgrade-key --root <根> [--rotate|--disable|--id]   升级密钥（设计 5.9）
+  --agent 可有可无：和 deploy-dash --agent 同一套参数，自启的任务里带着它
   --no-auth 免令牌：只开放查看，改动照旧要令牌；只在受控内网用
   --quiet-if-running 这个根已经有代理在跑时安静地退出：退出码 0，不打印、不写日志（计划任务用）；不带时退出码 2";
 
@@ -111,6 +112,8 @@ fn parse_args(raw: &[String]) -> Result<Option<ParsedArgs>, String> {
                 }
                 a.takeover = Some(pid);
             }
+            // 自启的任务按 `install::agent_args` 拼，和面板 exe 一样带 `--agent`
+            "--agent" => {}
             "--mock" => a.mock = true,
             "--no-auth" => a.no_auth = true,
             "--quiet-if-running" => a.quiet_if_running = true,
@@ -534,6 +537,15 @@ mod tests {
         assert!(q.quiet_if_running);
         assert!(parse_args(&["show-token".into(), "--root".into(), "D:\\r".into(), "--quiet-if-running".into()]).unwrap_err().contains("只在起代理时用"));
         assert!(usage().contains("--quiet-if-running"));
+    }
+
+    #[test]
+    fn accepts_what_the_autostart_task_passes() {
+        let cfg = deploy_agent::AgentConfig::new("D:\\<根> 1");
+        let a = parse_args(&deploy_agent::install::agent_args(&cfg, false)).unwrap().unwrap();
+        assert_eq!(a.root.as_deref(), Some(Path::new("D:\\<根> 1")));
+        assert!(a.sub.is_none());
+        assert!(usage().contains("--agent 可有可无"));
     }
 
     #[test]
