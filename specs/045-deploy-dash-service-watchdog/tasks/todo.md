@@ -247,7 +247,7 @@
   - **Depends**: — · **Size**: M
   - 实际：`sys.rs` 的 `instance_mutex_names` 按根给出 `InstanceNames { global, local }`（同一个 SHA-256 前 16 位）；`acquire_single_instance` 先 Global 后 Local，Local 不成时已经拿到的 Global 跟着 guard 一起放；183、5 都算已占（纯函数 `classify`）；建 Global 出别的错时只拿 Local，原因放在 `InstanceGuard::note`，代理起来时（`server.rs:838`）和补拿到锁时（`:722`）写一行警告进代理日志，面板直连写面板日志。调用点实际在 `lib.rs:117`、`:121`，`server.rs:355`、`:708–724`，`takeover.rs:39`、`:43`、`:53`，`main.rs:947`；文档 `PROTOCOL.md:651`（上面写的 :605 已经挤到这里）、`INSTALL-remote.zh.md:165`。`sys.rs` 改名 2 个测试、新加 4 个：只占着 Local（模拟老代理）时拿不到，而且失败后 Global 已经放了；别的会话占着 Global 时拿不到；错误 5 算已占；Global 名字建不了时退回 Local 并带 note。takeover 的测试改用 `InstanceNames::for_test`。代理 379 个测试、面板 199 + 175 个全过；升级端到端测试 `-Scene suite` 6 个场景全过。另做了一次新老代理互认（R5；脚本 `plant-ui/.agent-tmp/lock-xver.ps1`，沙盒 `target/test-run/lock-xver`）：拿 11-19 编的老代理（只认 Local）和新编的在同一个根上轮流起，先老后新、先新后老、新新三种，后起的都退出码 2，日志里没有退回只用 Local 的那一行。跨会话（会话 0 和登录会话）、提权和不提权互认要真机验（T225 的 SC-10、R16）。
 
-- [ ] **T217 — 已在跑时安静退出（R11、P13）**
+- [x] **T217 — 已在跑时安静退出（R11、P13）**
   - **Acceptance**:
     - 新参数（暂名 `--quiet-if-running`）：带上时，已经有代理在跑就退出码 0、不写日志、不打印。
     - 不带时照旧：退出码 2、原来的提示。
@@ -255,6 +255,7 @@
   - **Verify**: Rust 测试（`run_inner` 这一层）。
   - **Files**: `deploy-agent/src/lib.rs`、`deploy-dash/src/headless_agent.rs`、`deploy-dash/src/main.rs`、`deploy-agent/src/bin/deploy-agent-dev.rs`
   - **Depends**: T216 · **Size**: S
+  - 实际：`AgentConfig.quiet_if_running`（`config.rs:42`，缺省 false）。`lib.rs` 把拿单实例互斥量那一步拆成 `acquire_instance`（`:108`，规矩不变：带 `--takeover` 或有交接单时最多等 15 秒），`run_inner` 碰到已经在跑且带参数时返回 `Ok(())`（`:141`）。只在 `run_inner` 认参数不够：独立代理和面板 exe 的 `--agent` 都是先往 `agent-worker.log` 写一行「代理启动」再拿锁，所以这两个入口带参数且不是接管时，在清旧 exe、开日志之前先 `acquire_instance`（`headless_agent.rs:328`、`main.rs:541`）：已经在跑就退 0，拿到了以 `TakeoverGuard::Held` 交给 `run_agent_with_factory`；`deploy-agent-dev` 前面不写东西，设 `cfg.quiet_if_running` 靠 `run_inner`（`:189`）。三个入口都认，`--help` 里有，和子命令一起给时报错。自更新拼新代理的参数时不带它（`upgrade_http.rs:1436`），免得换回不认它的老版本时起不来。测试：`run_inner` 这一层 3 个（不带参数是 `AlreadyRunning`；带参数返回 Ok 且根下什么都没留；`acquire_instance` 只给一次、不要单实例时不拿），三个入口的参数测试各 1 个，`build_takeover_args` 1 个；代理 384、面板 200 + 176 个全过。拿编好的 exe 实测（`plant-ui/.agent-tmp/quiet-check.ps1`，沙盒 `target/test-run/quiet-check`）：先起的代理带参数照常起；三个入口带参数再起都是退出码 0、没有输出，`agent-worker.log` 里「代理启动」还是 1 行；不带参数退出码 2、原来那句。安装说明里写这个参数留给 T223。
 
 - [ ] **T218 — 面板拉起的代理退出码 2 时接着等（R7、P14）**
   - **Acceptance**:
