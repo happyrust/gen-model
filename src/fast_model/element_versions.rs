@@ -27,11 +27,15 @@ use serde::Serialize;
 use crate::data_interface::db_file_header::session_chain;
 use crate::data_interface::direct_store::DirectSchema;
 use crate::data_interface::e3d_collector::read_ele_data;
-use crate::data_interface::ele_ops::{EleOperationData, EleOperationDetail, diff_ele_data};
+use crate::data_interface::ele_ops::{
+    EleOperationData, EleOperationDetail, ModifiedElement, diff_ele_data,
+};
 use crate::data_interface::generation_root::{
     configured_delivery_unit_types, is_delivery_unit_noun,
 };
-use crate::data_interface::model_impact::{OperationImpact, classify_operation_impact};
+use crate::data_interface::model_impact::{
+    OperationImpact, classify_operation_impact, normalize_attribute_name, raw_dchc_code,
+};
 use crate::fast_model::e3d_model_service::E3dModelService;
 use crate::fast_model::historical_model::{source_fingerprint, source_service};
 use crate::fast_model::unit_versions::{
@@ -385,6 +389,73 @@ pub(crate) fn resolve_unit_root(
         "从 {}/{} 上溯 {MAX_OWNER_DEPTH} 层还没到交付单元根，按解不到处理",
         refno.word0, refno.word1
     ))
+}
+
+/// 返回 `node` 在 `set` 中的全部严格祖先（不含 `node` 自身，沿 `owner` 向上至 `WORL`）。
+/// `node` 在该会话不存在或读不到 `owner` 时返回空列表。
+pub(crate) fn strict_ancestors_of(set: &Arc<DbSet>, node: RefNo) -> Vec<RefNo> {
+    let element = set.element(node);
+    if !element.exists().unwrap_or(false) {
+        return Vec::new();
+    }
+    let mut ancestors = Vec::new();
+    let mut current = element;
+    for _ in 0..MAX_OWNER_DEPTH {
+        let Ok(Some(owner)) = current.owner() else {
+            break;
+        };
+        let owner_refno = owner.refno();
+        if owner_refno == node || ancestors.contains(&owner_refno) {
+            break;
+        }
+        ancestors.push(owner_refno);
+        current = owner;
+    }
+    ancestors
+}
+
+/// 严格祖先（如 `SITE` / `ZONE` / `STRU` / `FRMW` / `SBFR` / `EQUI`）的修改是否会改变其下级
+/// 节点的世界位姿（#323）：
+/// - 位姿属性（DCHC 码 3：`POS` / `ORI` / `BFORI`，与 `model_impact::raw_dchc_code` 同口径）增/删/改；
+/// - 或 `OWNER` 属性变化（祖先换挂到另一上级坐标系下）。
+///
+/// 仅改元数据（`DESC` / `NAME` / UDA）或仅增删同级成员（`children_changed`）返回 `false`，
+/// 绝不误伤同一容器下未动的兄弟节点。
+pub(crate) fn modified_element_affects_descendant_placement(modified: &ModifiedElement) -> bool {
+    let attr_names = modified
+        .added_attrs
+        .keys()
+        .chain(modified.deleted_attrs.keys())
+        .chain(modified.modified_attrs.keys())
+        .chain(modified.added_explicit_attrs.keys())
+        .chain(modified.deleted_explicit_attrs.keys())
+        .chain(modified.modified_explicit_attrs.keys());
+    attr_names.into_iter().any(|name| {
+        raw_dchc_code(name) == Some(3) || normalize_attribute_name(name) == "OWNER"
+    })
+}
+
+/// 检查严格祖先 `ancestor` 在 `base → target` 这一窗中是否改变了下级节点的世界位姿（#323）。
+pub(crate) fn ancestor_placement_changed(
+    base: &Arc<DbSet>,
+    target: &Arc<DbSet>,
+    ancestor: RefNo,
+) -> Result<bool, String> {
+    let key = RefU64::from_two_nums(ancestor.word0, ancestor.word1);
+    let before = read_ele_data(base, key).map_err(|e| format!("{e:#}"))?;
+    let after = read_ele_data(target, key).map_err(|e| format!("{e:#}"))?;
+    Ok(match (before, after) {
+        (Some(before), Some(after)) => {
+            if before.owner != after.owner {
+                true
+            } else {
+                diff_ele_data(&before, &after)
+                    .is_some_and(|modified| modified_element_affects_descendant_placement(&modified))
+            }
+        }
+        // 一端读不到：保守按影响下级位姿记，不静默丢掉重载信号
+        _ => true,
+    })
 }
 
 /// 把「构件自己的版本」与「所属单元的版本」并成一条时间线（纯函数，两列的空值语义在这里定）。
@@ -751,5 +822,54 @@ mod tests {
 
         let missing = slice_table(&table, Some(6), None, false).expect_err("6 不在链上");
         assert_eq!(missing.code, "SESSION_NOT_FOUND");
+    }
+
+    #[test]
+    fn ancestor_placement_filter_propagates_pose_and_owner_but_ignores_metadata_and_siblings() {
+        use crate::data_interface::ele_ops::EleData;
+        use aios_core::{NamedAttrValue, RefU64Vec};
+
+        let make_modified = |attrs: &[&str], children_changed: bool| {
+            let mut modified_attrs = HashMap::new();
+            for &name in attrs {
+                modified_attrs.insert(
+                    name.to_owned(),
+                    (
+                        NamedAttrValue::StringType("old".into()),
+                        NamedAttrValue::StringType("new".into()),
+                    ),
+                );
+            }
+            ModifiedElement {
+                noun: "ZONE".to_owned(),
+                current_data: EleData::default(),
+                added_attrs: HashMap::new(),
+                deleted_attrs: HashMap::new(),
+                modified_attrs,
+                added_explicit_attrs: HashMap::new(),
+                deleted_explicit_attrs: HashMap::new(),
+                modified_explicit_attrs: HashMap::new(),
+                added_uda_attrs: HashMap::new(),
+                deleted_uda_attrs: HashMap::new(),
+                modified_uda_attrs: HashMap::new(),
+                children_changed: children_changed
+                    .then(|| (RefU64Vec::default(), RefU64Vec::default())),
+            }
+        };
+
+        // 位姿三项与 OWNER 变化必须向下传播（#323）
+        for attr in ["POS", "ORI", "BFORI", "OWNER", "att.POS"] {
+            assert!(
+                modified_element_affects_descendant_placement(&make_modified(&[attr], false)),
+                "祖先改 {attr} 必须传播至下级节点"
+            );
+        }
+        // 元数据或同级兄弟增删不得误伤未动的下级节点
+        assert!(!modified_element_affects_descendant_placement(
+            &make_modified(&["DESC", "NAME", "CACHID"], false)
+        ));
+        assert!(!modified_element_affects_descendant_placement(
+            &make_modified(&[], true)
+        ));
     }
 }

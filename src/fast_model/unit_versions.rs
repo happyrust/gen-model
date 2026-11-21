@@ -581,6 +581,12 @@ fn compute_table(
                             }
                         }
                     };
+                    // #323：单元在 T 端存在时，记下它的严格祖先链，捕获上级容器位姿/OWNER 变化。
+                    let strict_ancestors_t = if subtree_t.is_empty() {
+                        Vec::new()
+                    } else {
+                        crate::fast_model::element_versions::strict_ancestors_of(&target, unit)
+                    };
                     let mut root = RootChange::Untouched;
                     let mut member_impacts = Vec::new();
                     for candidate in &window.diff.changes {
@@ -643,6 +649,24 @@ fn compute_table(
                                                 "会话 {current}：{reason}，按重生成记"
                                             ));
                                             member_impacts.push(OperationImpact::Regen);
+                                        }
+                                    }
+                                } else if strict_ancestors_t.contains(refno) {
+                                    let base_set = sets.at(base)?;
+                                    match crate::fast_model::element_versions::ancestor_placement_changed(
+                                        &base_set, &target, *refno,
+                                    ) {
+                                        Ok(true) => {
+                                            stats.members_hit += 1;
+                                            member_impacts.push(OperationImpact::TransformOnly);
+                                        }
+                                        Ok(false) => {}
+                                        Err(reason) => {
+                                            warnings.push(format!(
+                                                "会话 {current} 祖先变化按位姿记：{reason}"
+                                            ));
+                                            stats.members_hit += 1;
+                                            member_impacts.push(OperationImpact::TransformOnly);
                                         }
                                     }
                                 }

@@ -9,6 +9,8 @@
 //!
 //! 归属判断不像单元表那样按会话建子树集——容器子树几万个元素 × 六百个窗口建不起；改为每个候选沿 owner 链**上溯一趟**，
 //! 一趟同时回答「在不在节点子树里」与「所属单元根是谁」（候选数只跟整库这一会话改了多少走，链深就是几层）。
+//! `scope=subtree` 下若节点的严格祖先（如 `SITE` / `ZONE` / `STRU` / `FRMW` / `SBFR`）改动了位姿（DCHC=3：`POS`/`ORI`/`BFORI`）
+//! 或 `OWNER`，也会将 `placement` 传播到该节点及其所属单元，保证与增量规划器口径一致（#323）。
 //! 影响词表沿用五态：节点自身出现 / 被删压过一切（`delivery` / `tombstone`），否则取子树里最重的那一档
 //! （成员的新增 / 删除按重生成记，与单元表同一把尺子 [`fold_window_impact`]）。结果只进进程内缓存，
 //! 键 `(dbnum, refno, scope, 文件指纹)`，重启即丢（ADR-081，d-179）。
@@ -30,7 +32,8 @@ use crate::data_interface::generation_root::{
 use crate::data_interface::model_impact::OperationImpact;
 use crate::fast_model::e3d_model_service::E3dModelService;
 use crate::fast_model::element_versions::{
-    SessionSets, impact_of, modified_impact, resolve_unit_root,
+    SessionSets, ancestor_placement_changed, impact_of, modified_impact, resolve_unit_root,
+    strict_ancestors_of,
 };
 use crate::fast_model::historical_model::{source_fingerprint, source_service};
 use crate::fast_model::node_diff_summary::{DiffScope, count_units_in_subtree};
@@ -484,6 +487,14 @@ fn compute_table(
                 }
                 let target = sets.at(current)?;
                 let base_set = sets.at(base)?;
+                // #323：`scope=subtree` 下若严格祖先（如 ZONE / STRU / FRMW / SITE）改了位姿或 OWNER，
+                // 即使下级自身记录未动（或仅改了缓存戳），其世界位姿已变，必须记 `placement`。
+                let strict_ancestors = if matches!(scope, DiffScope::Subtree) {
+                    strict_ancestors_of(&target, node)
+                } else {
+                    Vec::new()
+                };
+                let mut node_unit_root_cached: Option<Option<RefNo>> = None;
                 let mut changes = WindowChanges::new();
                 for candidate in &window.diff.changes {
                     let other = candidate.refno();
@@ -519,6 +530,43 @@ fn compute_table(
                     };
                     stats.scope_ms += scope_started.elapsed().as_millis();
                     if !in_scope {
+                        if matches!(scope, DiffScope::Subtree)
+                            && matches!(candidate, IndexCandidate::Modified { .. })
+                            && strict_ancestors.contains(&other)
+                        {
+                            let classify_started = Instant::now();
+                            let ancestor_moved =
+                                match ancestor_placement_changed(&base_set, &target, other) {
+                                    Ok(moved) => moved,
+                                    Err(reason) => {
+                                        warnings.push(format!(
+                                            "会话 {current} 祖先 {}：{reason}，按影响位姿记",
+                                            refno_text(other)
+                                        ));
+                                        true
+                                    }
+                                };
+                            stats.classify_ms += classify_started.elapsed().as_millis();
+                            if ancestor_moved {
+                                stats.in_scope += 1;
+                                if noun.is_none() {
+                                    noun = read_noun(&target).ok();
+                                }
+                                last_alive = Some(current);
+                                let unit_root = *node_unit_root_cached.get_or_insert_with(|| {
+                                    match resolve_unit_root(&target, node, &unit_types) {
+                                        Ok(found) => found.map(|(root, _)| root),
+                                        Err(reason) => {
+                                            warnings.push(format!(
+                                                "会话 {current}：解节点所属单元失败：{reason}"
+                                            ));
+                                            None
+                                        }
+                                    }
+                                });
+                                changes.push(unit_root, OperationImpact::TransformOnly);
+                            }
+                        }
                         continue;
                     }
                     stats.in_scope += 1;
@@ -805,5 +853,42 @@ mod tests {
         assert_eq!(json["versions"][0]["self_impact"], serde_json::Value::Null);
         assert_eq!(json["versions"][0]["units_changed"], 1);
         assert!(json.get("warnings").is_none(), "空告警不进回执");
+    }
+
+    /// #323（K32 场景）：上级 ZONE 移动时，页面仅装载下级 EQUI 或子图元 BOX——
+    /// 即使下级自身只动了缓存戳（`Skip`）或完全未动（`Untouched`），祖先传播下来的
+    /// `TransformOnly` 仍必须将本窗折为 `placement`（非 `noop`），同时保留真实的 `self_impact`。
+    #[test]
+    fn ancestor_placement_lifts_noop_or_untouched_descendant_to_placement() {
+        // K32 设备本身仅改了缓存戳（Skip），上级 ZONE 挪了 POS → 折为 placement，self 仍为 noop
+        let mut eq_with_stamp = WindowChanges::new();
+        eq_with_stamp.node = RootChange::Modified(OperationImpact::Skip);
+        eq_with_stamp.push(unit(33545), OperationImpact::Skip);
+        eq_with_stamp.push(unit(33545), OperationImpact::TransformOnly);
+        let (impact, self_impact, changed, touched) =
+            fold_window(&eq_with_stamp).expect("ancestor move produces a placement version");
+        assert_eq!(impact, UnitVersionImpact::Placement);
+        assert_eq!(self_impact, Some(UnitVersionImpact::Noop));
+        assert_eq!((changed, touched), (1, 1));
+
+        // K32 子件 BOX 自身完全未变，上级 ZONE 挪了 POS → 折为 placement，self 为 None
+        let mut untouched_box = WindowChanges::new();
+        untouched_box.push(unit(33545), OperationImpact::TransformOnly);
+        let (impact, self_impact, changed, touched) =
+            fold_window(&untouched_box).expect("ancestor move surfaces on untouched descendant");
+        assert_eq!(impact, UnitVersionImpact::Placement);
+        assert_eq!(self_impact, None);
+        assert_eq!((changed, touched), (1, 1));
+
+        // 若下级同时有更重的 Mesh 变化，Mesh 仍压过祖先的 Placement
+        let mut eq_with_mesh = WindowChanges::new();
+        eq_with_mesh.node = RootChange::Modified(OperationImpact::Regen);
+        eq_with_mesh.push(unit(33545), OperationImpact::Regen);
+        eq_with_mesh.push(unit(33545), OperationImpact::TransformOnly);
+        let (impact, self_impact, changed, touched) =
+            fold_window(&eq_with_mesh).expect("heavier regen still wins");
+        assert_eq!(impact, UnitVersionImpact::Mesh);
+        assert_eq!(self_impact, Some(UnitVersionImpact::Mesh));
+        assert_eq!((changed, touched), (1, 1));
     }
 }
