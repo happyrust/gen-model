@@ -59,7 +59,7 @@
                       "layers":  {
                                      "tty":  "pass（Paragon 5052: setup 190→191, apply 191→192, restore 192→193, teardown 193→194；DESIGN 8000 期间 1174→1174 零写入）",
                                      "rvm_truth":  "pass（export c1-02/04/06：仅 BEND1 dAABB=(-29.05,-40.72,0,+31.14,+42.18,+50.00)，restore 0.00 mm）",
-                                     "replay":  "已归档双库终稿（db5052 sesno 194 + db8000 sesno 1176）",
+                                     "replay":  "过（2026-11-21 非 DESI 伙伴库回放 t5-cata-c1-verify，分支 feat/replay-nondesi-companions@deff09638：Paragon db5052 191→192→193、db8000 停 1174 零写入。注：主线 aios-database-e3d89.exe 在 191→192 通过 c1-04 RVM，但 192→193 复现 GENERATION_INPUT_CACHE 未核对依赖目录前移而复用旧 DbSet@192 的缺陷；分支 fix/generation-input-cache-stale-cata@e72cd4946 修复后全绿 PASS，121.8s，192→193 主动释放陈旧缓存并精准 moved=1/0/0 max 位移 [0,0,-50.0]，9 行与 1174 逐行相等，c1-02/04/06 三态 E3D 3.1 RVM L4 表面均 p95≤0.004 mm / Hausdorff≤0.016 mm）",
                                      "l3":  "过（0.1.46 隔离后端实时监听 Paragon 写 db5052 191→192：679ms 自动触发 catalogue_file_advanced，6 节点目录闭包精准反查 1 个依赖根，自动排并跑绿 intent=model_only units=1 BRAN 24384/34393:regen，CTRL-EQ 未触碰）"
                                  }
                   }
@@ -96,7 +96,10 @@
                                                                             ],
                                                               "why":  "目录件 PARA 放大再复原并窗后净值为零，依赖该目录件的 DESI 弯头与基线 0.00 mm 相等。"
                                                           },
-                                               "status":  "macro_ok"
+                                               "status":  "macro_ok",
+                                               "layers":  {
+                                                              "replay":  "过（2026-11-21 t5-cata-c1-w2-merged，db5052 191→193 并窗、db8000 零写入：主线 aios-database-e3d89.exe 116.6s 与修复版 e72cd4946 123.5s 双双 PASS，24384/33561 9 行与基线 1174 逐行相等且通过 c1-06 E3D RVM 表面对拍）"
+                                                          }
                                            }
                                        ]
                        }
