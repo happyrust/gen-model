@@ -1,7 +1,7 @@
 # 部署监控面板功能验收检查清单
 
 > 2026-11-21 · 静态第二版：只读了代码、文档和提交记录，没有编译，也没有运行。第一版留下的 49 条「待查」已逐条读代码核对完，结论写在各条的「初查」一列，汇总见第 19 节。之后又按第 17 节改了协议文档和旧清单里对不上的几处（只改文档）。11-21 又把待定的事逐条定了口径：只动文档就能定的，改了本文、协议文档、旧清单和安装说明；要改代码的，记成「已定、等运行」（第 19 节）。
-> 被审代码：`refactor` 分支 `f92cc1e89`。审的时候 `tools/deploy-dash` 下没有未提交的改动；之后改的：两份文档 `deploy-dash-proto/PROTOCOL.md`（`378862b59`、`25ba0a499`）和 `docs/INSTALL-remote.zh.md`（`25ba0a499`）；网页四处（`3540a15d2`、`90c61a8d3`、`214739c78`、`0f5ea9648`）和代理一处（`73d58f5c9`），见第 19 节；同一天还在本机跑了接口脚本、走查和升级端到端，跑升级端到端时覆盖了 `target\debug` 里的共享 exe（第 19 节）。
+> 被审代码：`refactor` 分支 `f92cc1e89`。审的时候 `tools/deploy-dash` 下没有未提交的改动；之后改的：两份文档 `deploy-dash-proto/PROTOCOL.md`（`378862b59`、`25ba0a499`）和 `docs/INSTALL-remote.zh.md`（`25ba0a499`）；网页四处（`3540a15d2`、`90c61a8d3`、`214739c78`、`0f5ea9648`）和代理一处（`73d58f5c9`），见第 19 节；同一天还在本机跑了接口脚本、走查和升级端到端，跑升级端到端时覆盖了 `target\debug` 里的共享 exe，带界面的 `deploy-dash.exe` 已重编放回（第 19 节）。
 
 ## 0. 这份清单怎么来的、怎么用
 
@@ -398,7 +398,7 @@ K-12.2 的合格标准：
 - 第 6 条改完以后，用重编的代理、重置过的根目录（带 `-UpgradeKey`）和新的浏览器资料夹重跑了两段走查：`walk.json` 33/33，`walk2.json` 8/8。给旧代理的说明从「…上已经有站点「plant-stack」」变成了「…上已经有站点「AvevaMarineSample」」，和顶栏、侧栏一致。
 - 走查里看得到这次改的几处：错令牌时提示「令牌无效或已过期，请重新输入」；旧代理的说明里叫「面板服务」，站点名用工程名。
 - 模拟代理给新站点建议的端口 8109/8122/9198/3200，在这台机器上其实正被 `releases/ams-rooms-e2e-20261120` 占着（当天 07:23 起的）。模拟模式不探端口，所以照样建议；真代理会探（`server.rs` 1602 行）。模拟出来的站点不起进程，没有冲突。
-- **跑 `upgrade-e2e.ps1` 时覆盖了共享的 exe**。为它编 exe 时加了 `--target-dir` 想编到单独的目录，但这台机器上的 cargo 不认（提示 `ignoring the configured target directory … this cargo always uses ./target`）。11:47 它把 `tools/deploy-dash/target/debug` 里的 `deploy-dash.exe`（原来是 11-16 编的带界面版，约 60 MB）和 `deploy-dash-agent.exe`（原来是当天 02:43 编的）换成了当前代码编的不带界面版。旧文件在 cargo 的中间目录里也没有，找不回来；要带界面的版本得用 `--features gui` 重编。这台机器上 `--target-dir` 不管用，编什么都会落到 `./target`。
+- **跑 `upgrade-e2e.ps1` 时覆盖了共享的 exe**。为它编 exe 时加了 `--target-dir` 想编到单独的目录，但这台机器上的 cargo 不认（提示 `ignoring the configured target directory … this cargo always uses ./target`）。11:47 它把 `tools/deploy-dash/target/debug` 里的 `deploy-dash.exe`（原来是 11-16 编的带界面版，约 60 MB）和 `deploy-dash-agent.exe`（原来是当天 02:43 编的）换成了当前代码编的不带界面版。旧文件在 cargo 的中间目录里也没有，找不回来。12:01 已经经编译锁用 `--features gui` 重编了一份带界面的 `deploy-dash.exe` 放回去（63.3 MB，用的是当前代码，和 11-16 那份不完全一样）；`deploy-dash-agent.exe` 本来就不带界面，没再动。这次带界面编译有一条原有的警告：`deploy-dash/src/data/upgrade.rs` 56 行的常量 `LOCAL_EXCLUDED` 没被用到。这台机器上 `--target-dir` 不管用，编什么都会落到 `./target`。
 
 **还要运行才能做的**：
 
