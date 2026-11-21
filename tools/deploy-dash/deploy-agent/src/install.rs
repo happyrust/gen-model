@@ -315,7 +315,8 @@ pub fn task_args(cfg: &AgentConfig, listen_explicit: bool) -> Vec<String> {
     v
 }
 
-/// 任务 XML（1.2 版，Windows Server 2008 起都认）：开机或登录时起，之后每 5 分钟再起一次（重复不写时长就是不限）；
+/// 任务 XML（1.2 版，Windows Server 2008 起都认）：开机或登录时起，注册时也起一次，之后每 5 分钟再起一次（重复不写时长就是不限）。
+/// 开机、登录触发器的重复要等下次开机、登录才开始；装好以后到那时候的这一段靠注册触发器，注册时起的那一次也就是试跑。
 /// 不提权、已在跑就不再起、不限运行时长、用电池也照跑、错过了补跑；优先级 4（正常。计划任务缺省给 7，
 /// stack 起的服务是代理的子孙，会继承下来）。`user` 写「域\用户名」。XML 里没有密码。
 pub fn task_xml(kind: TaskKind, user: &str, exe: &Path, args: &[String], workdir: &Path) -> String {
@@ -344,6 +345,13 @@ pub fn task_xml(kind: TaskKind, user: &str, exe: &Path, args: &[String], workdir
       </Repetition>
       <Enabled>true</Enabled>{only_this_user}
     </{trigger}>
+    <RegistrationTrigger>
+      <Repetition>
+        <Interval>PT5M</Interval>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+      <Enabled>true</Enabled>
+    </RegistrationTrigger>
   </Triggers>
   <Principals>
     <Principal id="Author">
@@ -1069,6 +1077,7 @@ mod tests {
             for want in [
                 "<Task version=\"1.2\" ",
                 trigger,
+                "<RegistrationTrigger>",
                 "<Interval>PT5M</Interval>",
                 "<StopAtDurationEnd>false</StopAtDurationEnd>",
                 "<UserId>PC\\ops</UserId>",
@@ -1086,6 +1095,7 @@ mod tests {
             ] {
                 assert!(x.contains(want), "{kind:?} 里没有 {want}：\n{x}");
             }
+            assert_eq!(x.matches("<Interval>PT5M</Interval>").count(), 2, "两个触发器都每 5 分钟：\n{x}");
             assert!(!x.contains("<Duration>"), "重复不写时长就是不限：\n{x}");
             assert!(!x.contains("HighestAvailable"), "不提权：\n{x}");
         }
@@ -1134,7 +1144,7 @@ mod tests {
              \x20   $t = $d.Triggers.Item(1)\r\n\
              \x20   $s = $d.Settings\r\n\
              \x20   $a = $d.Actions.Item(1)\r\n\
-             \x20   [pscustomobject]@{{ type = $t.Type; interval = $t.Repetition.Interval; duration = $t.Repetition.Duration; trigger_user = $t.UserId; \
+             \x20   [pscustomobject]@{{ triggers = (@($d.Triggers | ForEach-Object {{ \"$($_.Type) $($_.Repetition.Interval) $($_.Repetition.Duration)\".Trim() }}) -join ','); trigger_user = $t.UserId; \
                      user = $d.Principal.UserId; logon = $d.Principal.LogonType; run_level = $d.Principal.RunLevel; \
                      instances = $s.MultipleInstances; on_battery = -not $s.DisallowStartIfOnBatteries; stop_on_battery = $s.StopIfGoingOnBatteries; \
                      catch_up = $s.StartWhenAvailable; limit = $s.ExecutionTimeLimit; priority = $s.Priority; \
@@ -1147,11 +1157,10 @@ mod tests {
         let got: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}：{}", crate::token::decode_console(&out.stdout)));
         assert_eq!(got.len(), 3);
         let arg_line = args.iter().map(|a| win_quote(a)).collect::<Vec<_>>().join(" ");
-        // 触发器类型 8 开机、9 登录；登录方式 1 Password、2 S4U、3 交互令牌
+        // 触发器类型 7 注册、8 开机、9 登录，都每 5 分钟、不写时长；登录方式 1 Password、2 S4U、3 交互令牌
         for (g, (kind, trigger_type, logon)) in got.iter().zip([(kinds[0], 8, 2), (kinds[1], 8, 1), (kinds[2], 9, 3)]) {
-            assert_eq!((g["type"].as_i64(), g["logon"].as_i64()), (Some(trigger_type), Some(logon)), "{kind:?}：{g}");
-            assert_eq!(g["interval"], "PT5M", "{kind:?}：{g}");
-            assert_eq!(g["duration"].as_str().unwrap_or(""), "", "{kind:?}：{g}");
+            assert_eq!(g["triggers"], format!("{trigger_type} PT5M,7 PT5M"), "{kind:?}：{g}");
+            assert_eq!(g["logon"].as_i64(), Some(logon), "{kind:?}：{g}");
             assert_eq!(g["trigger_user"].as_str(), (kind == TaskKind::Logon).then_some(user), "{kind:?}：{g}");
             assert_eq!(g["user"], user, "{kind:?}：{g}");
             assert_eq!(g["run_level"], 0, "不提权 {kind:?}：{g}");
