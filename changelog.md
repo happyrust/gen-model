@@ -1,5 +1,19 @@
 ## 0.1.50 — 2026-11-20
 
+### 模型生成输入缓存：目录库前移后校验并逐出持有旧目录会话的 `DbSet`（消除设计库未变时目录级联复用旧几何的静默缺陷）
+
+- **为什么**：`e3d_model_service::GENERATION_INPUT_CACHE`（以及 `HISTORICAL_INPUT_CACHE`、`WINDOW_PLAN_CACHE`）此前仅以 `(dbnum, source_sesno, design_file_identity)` 为键，缓存命中后不核对 `GenerationInput.dependency_sessions` 里经 `E3dDbResolver` 懒开的 CATA 目录库是否已前移到新会话。当设计库停在同一 `sesno`、而目录库连续两次变化（或设计库经历过任意一次常规增量后再改目录）时，目录级联排出的 `ModelOnly` 任务会命中缓存里仍打开着旧目录会话的 `DbSet`（及其 `element_cache`），静默用旧目录参数重算并把新目录落款盖成「已追平」，导致模型永久停留在旧尺寸。L2 实测 `t5-cata-c1-verify`（Paragon `db5052` `191→192→193`、`db8000` 停在 `1174`）在 `192→193` 还原步复现了该缺陷：`24384/33563` 的 `world_aabb.mins[0]` 仍停在 `192` 的 `9336.26` 而未回到 `1174` 基线的 `9365.31`。
+- **改**：
+  - `src/fast_model/e3d_model_service.rs`：新增 `dependency_sessions_match_current` / `dependency_sessions_still_current` / `dependency_sessions_reference_any`、`DbnumLru::remove_key` / `forget_where`、`WindowPlanCache::remove_key` / `forget_where` 与 `forget_generation_inputs_for_catalogues`；`generation_input`、`historical_input` 与 `UnitDeltaProducer::open` 在活服务（非冻结初始化快照）命中缓存时复用带 `FileStamp` 缓存的 `latest_source_version_of_file` 校验全部已打开依赖库会话，发现任一依赖库前移或不可读即在锁外释放旧 `DbSet` 并重建；新增 2 项单测；
+  - `src/fast_model/historical_input.rs`：新增 `HistoricalInputLru::forget_key` / `forget_where`（锁外 drop `OnceCell`）及 1 项单测；
+  - `src/data_interface/model_coverage.rs`：`reconcile_catalogue_group` 发现 `!stale.is_empty()` 时在目录级联排工前主动调用 `forget_generation_inputs_for_catalogues(&stale)`，与命中时校验构成双层防护。
+- **验证**：
+  - L0 单测：`cargo test --offline --lib -- historical_input::tests:: dependency_sessions_match_current dbnum_lru_remove_key model_coverage::tests::` → **28 passed / 0 failed**（0.37s）；
+  - L2 实测（隔离程序 `aios-database-catacache.exe` + `increment_replay-nondesi.exe` + `shadow-ams-nondesi`，`AIOS_REPLAY_STRICT_KEYS=1`）：
+    - `t5-cata-c1-verify`（`CT-C1` `db5052 191→192→193`、`db8000` 零写入 + `c1-02/04/06` 三态 E3D 3.1 RVM 表面对拍）：由红转绿 **PASS**（121.8s；`192→193` 主动释放 1 份陈旧输入缓存，`24384/33561` 精准 `moved=1/0/0 max 位移 [0.0, 0.0, -50.0]`，9 行与 `1174` 逐行相等，三态 L4 表面误差均 `p95 ≤ 0.004 mm / Hausdorff ≤ 0.016 mm`）；
+    - `t5-nondesi-c4-verify`（`CT-C4` 孤立目录件）：**PASS**（120.5s，零回归）；
+    - `t5-cata-c1-w2-merged`（`CT-W2 + CT-C1` 并窗净抵消 + `c1-06` RVM）：**PASS**（123.5s，零回归）。
+
 ### 几何库：写面片前把三角网格整理一遍，贴着的体并干净，夹着角的壁切穿，套管的洞取目录件的洞长；通用图元照剖分的网格写面片，切穿的孔留在板截面里（e3d-model #79、#84、#85、#86、#87）
 
 - **为什么**：0.1.49 之后，几何库照着 E3D 导出的 RVM 逐件对，又收了五张跟进单，都是生成的模型与 E3D 对不上的地方：写出的面片里细得只剩一条线的三角形成片出现（AMS 159 350 只、APS 94 580 只）；一组贴着的体并完还留着零厚的缝（梯子侧轨 `15240/2087`）；扣负体时相邻两把刀之间夹着角的薄壁切不穿（楼板 `24381/38154` 多出一道一头尖的壁）；斜穿墙的套管，洞与本体同长、穿不透墙（GWALL `17496/118542`）；没扣过负体的通用图元（GENPRI）写出来比 E3D 少三角形（aps250162 的 10、13、14 号）；另有三维负体碰到的板，切穿的孔没留在板截面里。修正都在几何库里，后端带着新几何库重编一版，现场才拿得到。
