@@ -1499,7 +1499,7 @@ function siteGone(e) {
 }
 // 为什么打不开。site_not_found 的那句话是代理自己说的（没有这个站点，或者它的文件夹不在了、该怎么办），照用
 function siteGoneWhy(e) {
-  return e.code === 'site_not_found' && e.message ? String(e.message) : '这台服务器上的代理版本较旧，只有默认站点';
+  return e.code === 'site_not_found' && e.message ? String(e.message) : '这台服务器上的面板服务版本较旧，只有默认站点';
 }
 
 async function fetchNotices(base, ep, silentSeed) {
