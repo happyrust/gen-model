@@ -13,6 +13,7 @@
 - 2026-11-20 只加（`schema` 仍是 1，Spec 043）：`jobs_summary.rows[]` 的行上多一格可缺省的 `waiting_on_link`（排着的行在等库连接，3.3）。
 - 2026-11-20 只加（`schema` 仍是 1，Spec 043）：行上的 `progress` 多两格可缺省的 `dependency_done`、`dependency_total`（目录依赖已写成 / 总笔数，3.3）。
 - 2026-11-20 只加（`schema` 仍是 1，Spec 043）：`services[].reason_code` 多 `db_disconnected`（后端有应答、只是连不上数据库；老面板读成 `Unknown`），这时后端那一格仍是 `bad`、`backend` 仍是 `null`，`jobs_summary` 照常给（3.3）。
+- 2026-11-21 文档追上实现（`schema` 仍是 1，接口没动）：升级签名照 `73ea7e28e`（2026-11-16）的做法写清——有升级密钥才验，没有时看 `[upgrade] require_key`，缺省 `false` 只凭令牌（第 1 节的鉴权和 403、第 2 节和第 5 节表里的「要签名」、5.1 第 6 条、6.8、6.9、第 9 节第 28 条）；6.12 补上免令牌模式下带站点路径的说法。
 - 文中主机一律写 `<服务器地址>`，没有真实地址、口令、令牌。
 
 ---
@@ -28,7 +29,7 @@
 | 没有的值 | `null` 或空串，**不用 0 冒充**（进程不在时 `cpu_pct` 是 `null`、`pid` 是 0） |
 | 未知字段 | 客户端一律忽略（serde 缺省就是） |
 | 未知取值 | proto 的每个枚举都有 `Unknown` 兜底（`#[serde(other)]`），新代理多出来的取值不会让老面板整份解析失败 |
-| 鉴权 | 除 `GET /v1/ping`、`OPTIONS` 与内嵌面板静态页外都要 `Authorization: Bearer <令牌>`。不带、带错一律 401，不区分（`no_auth = true` 时仅只读 `GET` 放行，写接口仍须令牌）。涉及升级与程序推送的接口还须校验 `upgrade.key` HMAC-SHA256 签名头（见第 6.8 节） |
+| 鉴权 | 除 `GET /v1/ping`、`OPTIONS` 与内嵌面板静态页外都要 `Authorization: Bearer <令牌>`。不带、带错一律 401，不区分（`no_auth = true` 时仅只读 `GET` 放行，写接口仍须令牌）。涉及升级与程序推送的接口，服务器上有升级密钥（`upgrade.key`）时还须校验 HMAC-SHA256 签名头；没有密钥时看 `agent.toml` 的 `[upgrade] require_key`：缺省 `false` 只凭令牌，`true` 一律拒绝（见第 6.8 节） |
 | 客户端标识 | `X-Client: <计算机名>\<用户名>`：只进审计和任务的 `by`，不参与鉴权；代理去掉控制字符、截到 128 个字 |
 | `Host` | 代理按它拼快照里的网页地址（第 3.3 节）；没有就用连接的本地地址 |
 | 请求体 | 缺省上限 1 MiB；`PUT /v1/upgrade/sessions/<id>/blobs/<sha256>` 上限 **8 MiB**；`PUT /v1/services/upload` 上限 **4 MiB**。必须带唯一 `Content-Length`（重复 `Content-Length` → 400）；**不收分块**（`Transfer-Encoding` → 411）。请求头最大 16 KB（→ 431） |
@@ -44,7 +45,7 @@
 | 304 | `GET /v1/status?since=<seq>` 等满长轮询、`seq` 还没变（**没有体**） |
 | 400 | 请求认不出、参数不对（`bad_request`、`bad_manifest`）；新站点的名字不合法（`site_name_invalid`）、文件夹路径太长（`site_path_too_long`，6.12.1） |
 | 401 | 令牌不对或没带（`unauthorized`），带 `WWW-Authenticate: Bearer realm="deploy-agent"` |
-| 403 | 升级/推包被拒绝：未生成升级密钥（`upgrade_disabled`）、指纹不匹配（`upgrade_key_mismatch`）、随机数失效（`upgrade_nonce`）、签名错误（`upgrade_signature`）、渠道或 `dirty` 策略拒绝（`channel_refused`） |
+| 403 | 升级/推包被拒绝：要求密钥（`require_key = true`）而未生成升级密钥（`upgrade_disabled`）、指纹不匹配（`upgrade_key_mismatch`）、随机数失效（`upgrade_nonce`）、签名错误（`upgrade_signature`）、渠道或 `dirty` 策略拒绝（`channel_refused`） |
 | 404 | 没有这个端点 / 任务（`not_found`）；非 mock 身份下的 `/v1/debug/*` 也是 404；会话不存在或过期（`session_state`）；内容不在清单中（`not_in_manifest`）；带站点的路径里没有这个站点（`site_not_found`，6.12） |
 | 405 | 端点在、方法不对（`method_not_allowed`），带 `Allow` |
 | 409 | 忙（`busy`，带 `busy_job_id`）、危险操作没带 `confirm`（`confirm_required`）、有服务在跑或状态未就绪不许改配置（`services_running`）、后端没在跑（`backend_down`）、后端拒绝（`rejected`）、非发布包（`not_managed`）、会话状态不符（`session_state`）、分块偏移不匹配（`offset_mismatch`，同时返回 `have` 与 `ErrorBody` 字段）、无备份可回滚（`nothing_to_rollback`）、代理种类不匹配（`agent_kind_mismatch`）；新建站点被拒绝：重名（`site_exists`）、工程代号被用了（`site_code_taken`）、端口冲突（`site_port_conflict`）、文件夹已经在了（`site_dir_exists`）、正在升级或换回（`upgrading`，带 `busy_job_id`），见 6.12.1；已有的站点改配置被拒绝：端口撞了别的站点（`site_port_conflict`）、工程名或工程代号和别的站点重了（`site_exists`、`site_code_taken`）、建好的站点换工程名（`site_name_readonly`），见 6.12.2 |
@@ -109,16 +110,16 @@
 | `PUT /v1/config/project` | 改 `[project]`，然后自动 `doctor` | 202 `JobAccepted` | `configure-request.json`（请求） |
 | `PUT /v1/config/services` | 改服务端口与 `loopback_only` / `stack.name` / 房间开关与关键字，同步 `work\*\DbOption.toml` | 200 `OkResponse` | — |
 | `GET /v1/services/versions` | 查询四服务已安装 / 暂存 / 备份版本 | JSON | — |
-| `PUT /v1/services/upload` | 分块推包到单服务暂存区（上限 4 MiB，**要 `svc_push` HMAC 签名**） | JSON | — |
-| `POST /v1/services/compare-path` | 对比服务端允许目录内路径版本，可选暂存（**要 `svc_push` HMAC 签名**） | JSON | — |
-| `POST /v1/services/stage-clear` | 清空单服务暂存区（**要 `svc_push` HMAC 签名**） | 200 `OkResponse` | — |
-| `POST /v1/services/upgrade` | 应用单服务升级并健康检查（失败回滚，**要 `svc_push` HMAC 签名**） | JSON | — |
-| `POST /v1/services/rollback` | 回滚单服务到最近一次备份（**要 `svc_push` HMAC 签名**） | JSON | — |
+| `PUT /v1/services/upload` | 分块推包到单服务暂存区（上限 4 MiB，**有升级密钥时要 `svc_push` HMAC 签名**） | JSON | — |
+| `POST /v1/services/compare-path` | 对比服务端允许目录内路径版本，可选暂存（**有升级密钥时要 `svc_push` HMAC 签名**） | JSON | — |
+| `POST /v1/services/stage-clear` | 清空单服务暂存区（**有升级密钥时要 `svc_push` HMAC 签名**） | 200 `OkResponse` | — |
+| `POST /v1/services/upgrade` | 应用单服务升级并健康检查（失败回滚，**有升级密钥时要 `svc_push` HMAC 签名**） | JSON | — |
+| `POST /v1/services/rollback` | 回滚单服务到最近一次备份（**有升级密钥时要 `svc_push` HMAC 签名**） | JSON | — |
 | `GET /v1/upgrade/inventory?files=0\|1` | 自动升级：查看当前已装版本、文件清单与密钥指纹 | `UpgradeInventory` | `upgrade-inventory.json` |
 | `POST /v1/upgrade/nonce` | 自动升级：领一次性随机数（两分钟有效） | `UpgradeNonce` | `upgrade-nonce.json` |
 | `POST /v1/upgrade/sessions` | 自动升级：开一个会话 | 201 `UpgradeSessionCreated` | `upgrade-session-created.json` |
 | `GET /v1/upgrade/sessions/<id>` | 自动升级：查看会话状态与缺失列表 | `UpgradeSession` | `upgrade-session.json` |
-| `PUT /v1/upgrade/sessions/<id>/manifest` | 自动升级：交清单（**要 `manifest:<id>` HMAC 签名**） | `UpgradeSession` | `upgrade-manifest.json`、`upgrade-session.json` |
+| `PUT /v1/upgrade/sessions/<id>/manifest` | 自动升级：交清单（**有升级密钥时要 `manifest:<id>` HMAC 签名**） | `UpgradeSession` | `upgrade-manifest.json`、`upgrade-session.json` |
 | `PUT /v1/upgrade/sessions/<id>/blobs/<sha256>?offset=<n>` | 自动升级：分块传内容（上限 **8 MiB**） | `UpgradeBlobAck` | `upgrade-blob-ack.json` |
 | `GET /v1/upgrade/history?limit=10` | 自动升级：最近升级 / 换回历史 | `UpgradeHistory` | `upgrade-history.json` |
 | `GET /v1/fs/probe?path=` | 探服务器上的一个路径 | `FsProbe` | `fs-probe.json` |
@@ -238,9 +239,9 @@
 | `configure` | `{ "project": { … } }` | `Configure`，成功后接着 `Doctor` | **是** |
 | `preview_update` | `{ "dbnums": […] }` | `PreviewUpdate`〔新增〕 | 否 |
 | `incremental_update` | `{ "dbnums": […] }` | `IncrementalUpdate`〔新增〕 | 否 |
-| `upgrade` | `{ "upgrade": { "session": "…", … } }` | 代理自跑（**要 `job` HMAC 签名**） | **是** |
-| `rollback` | `{ "upgrade": { … } }` | 代理自跑（**要 `job` HMAC 签名**） | **是** |
-| `upgrade_agent` | `{ "upgrade": { "session": "…", … } }` | 代理自跑（**要 `job` HMAC 签名**） | **是** |
+| `upgrade` | `{ "upgrade": { "session": "…", … } }` | 代理自跑（**有升级密钥时要 `job` HMAC 签名**） | **是** |
+| `rollback` | `{ "upgrade": { … } }` | 代理自跑（**有升级密钥时要 `job` HMAC 签名**） | **是** |
+| `upgrade_agent` | `{ "upgrade": { "session": "…", … } }` | 代理自跑（**有升级密钥时要 `job` HMAC 签名**） | **是** |
 
 `args` 没用到的字段不写（序列化时省掉）。`note` 原样进审计（截到 500 字）。
 
@@ -255,7 +256,7 @@
 3. `configure` 时尚未采到首份快照或有服务在跑（任一 `pid` 不是 0）→ 409 `services_running`。
 4. `stop`、运行中的 `restart`：后端声明不支持单服务停止（`AgentBackend::can_stop_single_service()` 为 false）→ 501 `not_supported`；真实模式下若后端支持单服务停止但依赖该服务的上游服务（`dependents(svc)`）仍在运行且未传 `force: true` → 409 `services_running`。
 5. 真实后端、`init` 时后端没在跑 → 409 `backend_down`。
-6. 升级类任务（`upgrade`、`rollback`、`upgrade_agent`）：先校验 `X-Upgrade-*` HMAC 签名（`403`），再检查参数 / 会话就绪（`400`）或回滚备份是否存在（`409 nothing_to_rollback`）。
+6. 升级类任务（`upgrade`、`rollback`、`upgrade_agent`）：先过签名这一关（有升级密钥时校验 `X-Upgrade-*` HMAC 签名；没有密钥时看 `require_key`，见 6.8；不过回 `403`），再检查参数 / 会话就绪（`400`）或回滚备份是否存在（`409 nothing_to_rollback`）。
 7. 同一时刻只跑一个任务：已有 `queued` / `running` 的 → 409 `busy`，带 `busy_job_id`。
 8. 收下：代理编号（重启后接着编）、写结果文件、交给后端（或起后台线程执行升级）、记审计 → **202 `JobAccepted`** `{ job_id, job }`。
 
@@ -378,7 +379,10 @@
 
 ### 6.8 自动升级（`/v1/upgrade/*`）
 
-- 鉴权：除 `Bearer` 令牌外，**交清单**（`PUT /v1/upgrade/sessions/<id>/manifest`）与**下升级任务**（`POST /v1/jobs` 的 `upgrade` / `rollback` / `upgrade_agent`）必须附带三个签名头：`X-Upgrade-Key-Id`、`X-Upgrade-Nonce`、`X-Upgrade-Signature`。
+- 鉴权：除 `Bearer` 令牌外，要不要签名看服务器上有没有升级密钥（`<根>\run\gui\upgrade.key`，每次请求现读，换了立刻生效）和 `agent.toml` 的 `[upgrade] require_key`（缺省 `false`）：
+  - 有密钥：**交清单**（`PUT /v1/upgrade/sessions/<id>/manifest`）、**下升级任务**（`POST /v1/jobs` 的 `upgrade` / `rollback` / `upgrade_agent`）和单服务推包（6.9 的写入操作）必须附带三个签名头：`X-Upgrade-Key-Id`、`X-Upgrade-Nonce`、`X-Upgrade-Signature`。
+  - 没有密钥、`require_key = false`（缺省）：只凭令牌放行，不看签名头。
+  - 没有密钥、`require_key = true`：领随机数（`POST /v1/upgrade/nonce`）、开会话、交清单、下升级任务、单服务推包一律回 `403 upgrade_disabled`。正式服务器建议这样配，再生成密钥（`docs/INSTALL-remote.zh.md` 1.2、2.4）。
 - 签名文本四行（末尾无换行）：`aios-upgrade-v1\n<用途>\n<nonce>\n<请求体原始字节小写 sha256>`，算法为 `HMAC-SHA256(32字节密钥, 文本)` 输出小写 hex。用途：`manifest:<会话号>`、`job`、以及单服务推包 `svc_push:<METHOD> <路径>[?k=v&k=v]`（方法大写；路径去掉末尾 `/`；查询参数解码后按键排序，键和值按 RFC 3986 重新编码——只留 `A-Z a-z 0-9 - _ . ~`，其余字节写成大写 `%XX`；没有查询参数就不带 `?`）。
 - 会话号只允许 1–64 个 `[A-Za-z0-9_-]`；内容散列只允许 64 位小写 hex；所有清单文件路径必须通过安全校验且校验 `release_json.sha256`、`agent.sha256`。
 - `PUT /v1/upgrade/sessions/<id>/blobs/<sha256>?offset=<n>` 单块上限 **8 MiB**（`MAX_CHUNK_BYTES`）；`offset` 不等于服务端已收字节数时回 `409 offset_mismatch`（体同时包含 `ErrorBody` 字段与 `UpgradeBlobAck` 字段 `have` / `complete` / `sha256`）；收齐但 SHA-256 不对回 `422 hash_mismatch` 并删除 `.part`；磁盘不足回 `507 disk_full`。
@@ -389,7 +393,7 @@
 ### 6.9 单服务版本对比与推送升级（`/v1/services/*`）
 
 - 读操作：`GET /v1/services/versions`（只需 Bearer 令牌），纯只读二进制扫描版本与 SHA-256（**严禁执行任何本地或上传二进制**）。
-- 写入操作（需开启 `upgrade.key` 且全部校验 `X-Upgrade-*` HMAC-SHA256，用途见 6.8：`svc_push:<METHOD> <路径>[?k=v&k=v]`（方法大写；路径去掉末尾 `/`；查询参数解码后按键排序，键和值按 RFC 3986 重新编码——只留 `A-Z a-z 0-9 - _ . ~`，其余字节写成大写 `%XX`；没有查询参数就不带 `?`）。签名因此绑着路由和 `service` / `rel_path` / `offset` / `total` / `reset` / `finalize`，换一个就 `403 upgrade_signature`；同名查询参数出现两次回 `400`）：
+- 写入操作（有升级密钥时全部校验 `X-Upgrade-*` HMAC-SHA256，没有密钥时按 6.8 鉴权那一条的 `require_key` 规则；用途见 6.8：`svc_push:<METHOD> <路径>[?k=v&k=v]`（方法大写；路径去掉末尾 `/`；查询参数解码后按键排序，键和值按 RFC 3986 重新编码——只留 `A-Z a-z 0-9 - _ . ~`，其余字节写成大写 `%XX`；没有查询参数就不带 `?`）。签名因此绑着路由和 `service` / `rel_path` / `offset` / `total` / `reset` / `finalize`，换一个就 `403 upgrade_signature`；同名查询参数出现两次回 `400`）：
   - `PUT /v1/services/upload`：单块上限 **4 MiB**；必须提供 `total > 0`、`offset + body.len() <= total` 且 `total <= 512 MiB`。
   - `POST /v1/services/compare-path`：路径必须位于 `root` 或显式配置的工程根/浏览根目录内，禁止盘符根目录枚举，单次扫描上限 20,000 文件；`stage: false` 时候选结果放在 `candidate` 字段，不污染 `staged`。
   - `POST /v1/services/stage-clear`、`POST /v1/services/upgrade`、`POST /v1/services/rollback`：升级时按 `dependents(svc)` 停靠上游并在健康检查通过后恢复启动及清理暂存目录；无旧备份且启动失败时删除新写入目标。
@@ -445,7 +449,7 @@
 - `<名字>` 是站点名字（= 工程名）按 UTF-8 做百分号编码之后的**一段**（网页用 `encodeURIComponent`）。代理先按 `/` 切分、再解这一段；这一段里 `+` 就是加号，不当空格。解不出来（`%` 后面不是两位十六进制，或者解出来不是 UTF-8）回 400 `bad_request`。
 - 名字不分大小写，不管首尾空白。不是这台机器上的站点回 404 `site_not_found`——和 `not_found` 分开：不认这种路径的老代理回的是 `not_found`。先认站点、再认端点：站点不在时，后面的端点有没有都回 `site_not_found`。
 - `<名字>` 后面不能是空的：`/v1/sites/<一段>` 不是带站点的写法，这一层留给代理自己的接口。现在有 `/v1/sites/new-defaults` 一个（6.12.1），别的回 404 `not_found`。名字正好叫 `new-defaults` 的站点照样用带站点的写法找（`/v1/sites/new-defaults/status` 是它的状态）。
-- 鉴权、方法、请求体（含大小上限）、应答都和去掉站点之后的那个路径一样（一律先过鉴权，再认站点名字；不带令牌时站点在不在都是 401）。`/v1/ping`（不要令牌，答的是代理自己）和 `/v1/sites`、`/v1/sites/new-defaults` 自己没有带站点的写法，带了回 404 `not_found`。
+- 鉴权、方法、请求体（含大小上限）、应答都和去掉站点之后的那个路径一样（一律先过鉴权，再认站点名字：要令牌的请求不带令牌，站点在不在都是 401。免令牌模式（6.10）下只读 `GET` 不要令牌，带站点的也一样，这时站点不在回 404 `site_not_found`）。`/v1/ping`（不要令牌，答的是代理自己）和 `/v1/sites`、`/v1/sites/new-defaults` 自己没有带站点的写法，带了回 404 `not_found`。
 - 推包签名（6.8 的 `svc_push:<METHOD> <路径>…`）里的路径是请求行里原样的那一条：带站点的写法连 `/v1/sites/<名字>` 一起签，名字按发来时的写法（不解码、不改大小写）。所以签给一个站点的请求不能挪到另一个站点，也不能在带站点和不带站点两种写法之间互换。审计里记的也是原样的路径。
 - 默认站点配置过之后有名字，带它的名字和不带是一回事；没配置时它没有名字，只能用不带站点的路径。
 - 认名字的顺序：先认登记的站点（默认站点以外的，按登记的名字），再看是不是默认站点现在的名字。
@@ -646,3 +650,4 @@
 | 25 | 没有 | mock 的 `/v1/ping` 能报别的 `schema`（6.7） | 自检要测得到「老代理」那句 |
 | 26 | 没有 | 新增 `GET /v1/rooms`（6.11）、`caps` 的 `rooms`、`backend.room_generation` | 网页的「房间」页要一份按需读的清单；不进状态轮询，读清单不拖慢状态刷新（Spec 038） |
 | 27 | 没有 | 新增 `GET /v1/sites`、带站点的路径写法 `/v1/sites/<名字>/…`（6.12）、新建站点 `POST /v1/sites` 与 `GET /v1/sites/new-defaults`、任务种类 `create_site`（6.12.1）、已有站点改配置时的对照（6.12.2）、`ConfigSummary` 的 `project_name_locked`、能力名 `sites.v1`、站点这一组错误码 | 一台机器多个站点、按工程名区分（Spec 042）；不带站点的路径仍指默认站点，老客户端不受影响。2026-11-20 真机验收后定稿，名字没改 |
+| 28 | 三种升级任务都要签名（4.6）；没有升级密钥就是没开升级（5.9） | 有升级密钥才验签名；没有时看 `[upgrade] require_key`：缺省 `false` 只凭令牌放行，`true` 回 `403 upgrade_disabled`（6.8） | `73ea7e28e`（2026-11-16）改成缺省不要密钥；正式服务器写 `require_key = true` 恢复「必须签名」 |
