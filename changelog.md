@@ -91,6 +91,20 @@
   `cargo check` 通过；plant-ui `cargo test -p rs-plant -p plant-ui -p plant-ui-data` 608 过 / 0 失败 / 16 忽略、wasm32 `cargo check` 通过。
 
 ## 0.1.50 — 2026-11-20
+## 未发布（分支 `fix/durable-hydrate-multi-root-epoch`，2026-11-21）
+
+### 修复同库多根批量回读自抬 `commit_epochs` 导致第 2+ 根必然误回退
+
+- **为什么**：冷缓存（整库初始化或重启后）下同一窗口命中的同一库多根（含嵌套根）进入刚体前移或单元级发布时，`durable_root_hydrate::load_on` 对所有根拍下同一个 `observed_epoch = E`；随后 `install_armed` 逐根调 `ModelMemoryStore::restore_root` 装入内存，第 1 根经 `state.insert` 抬高了该库的 `commit_epochs`，导致同批第 2 根及之后的所有根在比对 `commit_epochs != E` 时必然失败，误报 `durable hydrate failed: projection epoch changed while reading root ...` 并被迫退回 `unit` / `regen`。这正是 `ams8000-room-structure-chain@1925`（`24384/103786 + 103787`）与 `t4-room-panel-xdb@661`（`24382/1895 + 1896`）第 2 根在冷缓存首窗双双掉出 `transform` 的根因。
+- **改**：
+  - `src/fast_model/model_memory_store.rs`：`restore_root` 改为返回 `Option<u64>`（装入成功后返回推进后的当前库纪元，纪元不符返 `None`）。
+  - `src/fast_model/durable_root_hydrate.rs`：`install_armed` / `install_one` 按库记录 `(起点纪元, 本批推进后的当前纪元)`，同起点纪元的后续根接续比对新纪元；外部并发真实提交仍打破纪元并照旧拒绝陈旧镜像；补齐多根/嵌套根同库批量装入与并发提交拒旧 2 项单测。
+- **验证**：
+  - L0 单测：`cargo test --offline --lib -- durable_root_hydrate`（8 passed / 0 failed，0.47s）、`cargo test --offline --lib -- model_memory_store::tests::`（45 passed / 0 failed，1.56s）。
+  - L2 实测（隔离程序 `aios-database-hydratefix.exe` + `increment_replay-96a8c4d57.exe`）：
+    - `t4-room-panel-xdb`（PASS，237.7s）：`step → 661` 双嵌套根 `24382/1895` 与 `24382/1896` 均直接走成 `kind=transform` 零回退；
+    - `ams8000-room-structure-chain-both-transform`（PASS，646.5s）：`step → 1925` 双嵌套根 `24384/103786` 与 `24384/103787` 均直接走成 `kind=transform`（`units` 段耗时 `407ms → 318ms`），全 6 步及 `@1925`（236/236/4567）、`@1933`（236/236/4567）、`@1941`（234/234/4566）三处三张房间表均与全新初始化逐行相等。注：主工作区未跟踪用例 `tests/increment_replay/cases/ams8000-room-structure-chain.json` 的 `step 1925` 当初按旧 bug 行为写死了 `103787: "regen"`，合入本修复时需同步改为 `"transform"`。
+
 ## 未发布（分支 `fix/room-debt-sweep-targeted-153`，2026-11-21）
 
 ### 跨库房间欠账清扫器升级为定向重算（#153 方案 S）
