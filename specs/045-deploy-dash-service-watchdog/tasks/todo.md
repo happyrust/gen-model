@@ -235,7 +235,7 @@
 
 做法见计划 2.6。
 
-- [ ] **T216 — 单实例锁跨会话（SC-10、R5、P12）**
+- [x] **T216 — 单实例锁跨会话（SC-10、R5、P12）**
   - **Acceptance**:
     - 按根给出两个名字：`Global\AiosDeployDashAgent-…` 和原来的 `Local\…`。
     - 一次拿两把，先 Global 后 Local；拿不全就都放；错误 5 算已占。建 Global 时出别的错：写一行日志，只用 Local，照常起。
@@ -245,6 +245,7 @@
   - **Verify**: Rust 测试；升级端到端测试（`tests/upgrade-e2e.ps1`）照跑。
   - **Files**: `deploy-agent/src/sys.rs`、`deploy-agent/src/lib.rs`、`deploy-agent/src/server.rs`、`deploy-agent/src/takeover.rs`、`deploy-dash/src/main.rs`、`deploy-dash-proto/PROTOCOL.md`、`docs/INSTALL-remote.zh.md`
   - **Depends**: — · **Size**: M
+  - 实际：`sys.rs` 的 `instance_mutex_names` 按根给出 `InstanceNames { global, local }`（同一个 SHA-256 前 16 位）；`acquire_single_instance` 先 Global 后 Local，Local 不成时已经拿到的 Global 跟着 guard 一起放；183、5 都算已占（纯函数 `classify`）；建 Global 出别的错时只拿 Local，原因放在 `InstanceGuard::note`，代理起来时（`server.rs:838`）和补拿到锁时（`:722`）写一行警告进代理日志，面板直连写面板日志。调用点实际在 `lib.rs:117`、`:121`，`server.rs:355`、`:708–724`，`takeover.rs:39`、`:43`、`:53`，`main.rs:947`；文档 `PROTOCOL.md:651`（上面写的 :605 已经挤到这里）、`INSTALL-remote.zh.md:165`。`sys.rs` 改名 2 个测试、新加 4 个：只占着 Local（模拟老代理）时拿不到，而且失败后 Global 已经放了；别的会话占着 Global 时拿不到；错误 5 算已占；Global 名字建不了时退回 Local 并带 note。takeover 的测试改用 `InstanceNames::for_test`。代理 379 个测试、面板 199 + 175 个全过；升级端到端测试 `-Scene suite` 6 个场景全过。另做了一次新老代理互认（R5；脚本 `plant-ui/.agent-tmp/lock-xver.ps1`，沙盒 `target/test-run/lock-xver`）：拿 11-19 编的老代理（只认 Local）和新编的在同一个根上轮流起，先老后新、先新后老、新新三种，后起的都退出码 2，日志里没有退回只用 Local 的那一行。跨会话（会话 0 和登录会话）、提权和不提权互认要真机验（T225 的 SC-10、R16）。
 
 - [ ] **T217 — 已在跑时安静退出（R11、P13）**
   - **Acceptance**:
