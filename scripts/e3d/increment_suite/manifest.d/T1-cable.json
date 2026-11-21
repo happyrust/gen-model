@@ -24,7 +24,10 @@
       ],
       "cascade_row": 13,
       "name_case": null,
-      "tickets": [],
+      "tickets": [
+        "e3d-model#40",
+        "gen-model#35"
+      ],
       "apply": "cable/rnode_move_apply.mac",
       "restore": "cable/rnode_move_restore.mac",
       "db": 250182,
@@ -55,16 +58,20 @@
         "geometry_e3d": "E3D 实测：电缆区 9 根里正好 1 根变了——/CBLP-LTG-101-01B；还原之后 9 根逐件相同。",
         "why": "core EVALAT 规则 E（GATREF：路由节点变了，路过的电缆重算）；现行实现 src/data_interface/cable_endpoint.rs（变了的 HATTA / TATTA / RATTA / RNODE 直接触发，经 EXTGEO 的 STAREF / ENDREF 反查电缆），开关 model_cable_endpoint_cascade 现在默认开。联动分类表第 13、14 行写着语料里「只动路由、电缆不动」的自然窗口是 0——这两对宏就是造这种窗口的。"
       },
-      "status": "macro_ok",
+      "status": "verified",
       "known_gap": null,
       "evidence": "T1/20261112-060649-cable-rnode",
       "layers": {
         "tty": "pass（250182：14→15 apply，15→16 还原）",
-        "rvm_truth": "E3D 导出前后对拍过（电缆区 9 根里正好 1 根变）；套件格式的期望模型还没加",
-        "plan": "变更清单用旧探针核过（正好是节点的这几格）。电缆进没进重建名单：旧探针（11-08，早于规则 E 补齐附着点）里没有，不作数；现行程序没跑（等回放层）",
-        "full_gen": "备忘（不是票）：改前 9 根都在弦高之内；节点挪了之后 /CBLP-LTG-101-01B 的弯段与 E3D 差 0.594 mm（改前 0.094），其余 8 根在弦高之内。还原之后 9 根都在弦高之内。",
-        "replay": "没跑（回放层还不认 APS）",
+        "rvm_truth": "pass（2026-11-21 t5-cable-40-verify）：/ZONE-CABLES-AREA01 全区 9 根电缆基线/改后/还原三态 E3D 3.1 RVM L1–L4 对拍 9/9 全过（L3 平移 0.000 mm / AABB ≤ 0.026 mm，L4 表面 p95 ≤ 0.044 mm / Hausdorff ≤ 0.099 mm）",
+        "plan": "pass（2026-11-21 t5-cable-40-verify，主线 96a8c4d57）：规则 E 电缆端点级联精准命中 /CBLP-LTG-101-01B（2013286726/355）与 /CBLP-LTG-101-01C（2013286726/340，空体），所属 CWBRAN 2013286726/288 走单元级发布 kind=unit（moved=1/0/0，2013286726_310），其余 15 个根全部 advance",
+        "full_gen": "pass（2026-11-21 t5-cable-40-verify，含 e3d-model#40 @ 059915b）：/ZONE-CABLES-AREA01 全区 9 根三态 E3D 3.1 RVM L1–L4 全过（/CBLP-LTG-101-01B 改后 p95=0.0391 mm / Hausdorff=0.0988 mm，从修前 0.594 mm 收敛至 0.1 mm 内）",
+        "replay": "pass（2026-11-21 t5-cable-40-verify 实跑通过，主线 96a8c4d57，真实 E3D 3.1 APS 250182 归档 14→15 apply / 15→16 restore）：18 根里精准 regen=3（CWBRAN 288 kind=unit + 电缆 355/340 kind=regen）、advance=15，/CBLP-LTG-101-01B 几何差 moved=1/0/0，还原 9 根与基线逐行相等，链尾整库重建对拍通过",
         "l3": "没跑（等隔离后端）"
+      },
+      "replay": {
+        "case": "t5-cable-40-verify",
+        "main": "pass（2026-11-21 t5-cable-40-verify 实跑通过，主线 96a8c4d57）：14→15 apply / 15→16 restore 均命中规则 E（CWBRAN 288 kind=unit + /CBLP-LTG-101-01B moved=1/0/0，其余 15 根 advance），三态全区 9 根 RVM L1–L4 9/9 PASS（p95 ≤ 0.044 mm / Hausdorff ≤ 0.099 mm），还原逐行相等且链尾整库重建对拍通过"
       }
     },
     {
@@ -76,7 +83,10 @@
       ],
       "cascade_row": 13,
       "name_case": null,
-      "tickets": [],
+      "tickets": [
+        "e3d-model#40",
+        "gen-model#35"
+      ],
       "apply": "cable/rnode_offs_apply.mac",
       "restore": "cable/rnode_offs_restore.mac",
       "db": 250182,
@@ -107,16 +117,23 @@
         "geometry_e3d": "E3D 实测：电缆区 9 根里正好 1 根变了——/CBLP-LTG-101-01B；还原之后 9 根逐件相同。",
         "why": "core EVALAT 规则 E（GATREF：路由节点变了，路过的电缆重算）；现行实现 src/data_interface/cable_endpoint.rs（变了的 HATTA / TATTA / RATTA / RNODE 直接触发，经 EXTGEO 的 STAREF / ENDREF 反查电缆），开关 model_cable_endpoint_cascade 现在默认开。联动分类表第 13、14 行写着语料里「只动路由、电缆不动」的自然窗口是 0——这两对宏就是造这种窗口的。"
       },
-      "status": "known_gap",
-      "known_gap": "几何缺口，和增量无关（全量生成也错），已有票 e3d-model#40：电缆穿过 OFFS 型节点时节点的偏移还没接进电缆路由，/CBLP-LTG-101-01B 整根生成不出来。增量这一半（电缆该被点名重算）不受影响，等回放层验。",
+      "status": "verified",
+      "known_gap": null,
+      "fixed_by": "e3d-model#40（e3d-model@059915b，cable_anchor + extgeo_world_polyline 接入 OFFS 路由节点偏移，已合入主线并关单）",
+      "was_known_gap": "几何缺口，和增量无关（全量生成也错），已有票 e3d-model#40：电缆穿过 OFFS 型节点时节点的偏移还没接进电缆路由，/CBLP-LTG-101-01B 整根生成不出来。增量这一半（电缆该被点名重算）不受影响，等回放层验。",
       "evidence": "T1/20261112-060649-cable-rnode",
       "layers": {
         "tty": "pass（250182：16→17 apply，17→18 还原）",
-        "rvm_truth": "E3D 导出前后对拍过（电缆区 9 根里正好 1 根变）；套件格式的期望模型还没加",
-        "plan": "变更清单用旧探针核过（正好是节点的这几格）。电缆进没进重建名单：旧探针（11-08，早于规则 E 补齐附着点）里没有，不作数；现行程序没跑（等回放层）",
-        "full_gen": "已知缺口：这根电缆整根生成不出来（「RNODE 的伪属性 XOFF 现算失败：附着件偏移尚未接入电缆路由」），其余 8 根在弦高之内。",
-        "replay": "没跑（回放层还不认 APS）",
+        "rvm_truth": "pass（2026-11-21 t5-cable-40-verify）：/ZONE-CABLES-AREA01 全区 9 根电缆基线/改后/还原三态 E3D 3.1 RVM L1–L4 对拍 9/9 全过（L3 平移 0.000 mm / AABB ≤ 0.027 mm，L4 表面 p95 ≤ 0.044 mm / Hausdorff ≤ 0.094 mm）",
+        "plan": "pass（2026-11-21 t5-cable-40-verify，主线 96a8c4d57）：规则 E 电缆端点级联精准命中 /CBLP-LTG-101-01B（2013286726/355）与 /CBLP-LTG-101-01C（2013286726/340，空体），所属 CWBRAN 2013286726/288 走单元级发布 kind=unit（moved=1/0/0，2013286726_310），其余 15 个根全部 advance",
+        "full_gen": "pass（2026-11-21 t5-cable-40-verify，含 e3d-model#40 @ 059915b）：/CBLP-LTG-101-01B 穿过 OFFS 节点（XOFF=200, ZOFF=100）正常出体，/ZONE-CABLES-AREA01 全区 9 根三态 E3D 3.1 RVM L1–L4 9/9 全过（/CBLP-LTG-101-01B 改后 AABB 差 0.0270 mm、p95=0.0391 mm / Hausdorff=0.0938 mm）",
+        "replay": "pass（2026-11-21 t5-cable-40-verify 实跑通过，主线 96a8c4d57，真实 E3D 3.1 APS 250182 归档 16→17 apply / 17→18 restore）：18 根里精准 regen=3（CWBRAN 288 kind=unit + 电缆 355/340 kind=regen）、advance=15，/CBLP-LTG-101-01B 几何差 moved=1/0/0，还原 9 根与基线逐行相等，链尾整库重建对拍通过",
         "l3": "没跑（等隔离后端）"
+      },
+      "replay": {
+        "case": "t5-cable-40-verify",
+        "main": "pass（2026-11-21 t5-cable-40-verify 实跑通过，主线 96a8c4d57）：16→17 apply / 17→18 restore 均命中规则 E（CWBRAN 288 kind=unit + /CBLP-LTG-101-01B moved=1/0/0，其余 15 根 advance），三态全区 9 根 RVM L1–L4 9/9 PASS（p95 ≤ 0.044 mm / Hausdorff ≤ 0.094 mm），还原逐行相等且链尾整库重建对拍通过",
+        "fixed": "e3d-model#40（e3d-model@059915b，已合入主线并关单）"
       }
     }
   ],
@@ -143,7 +160,7 @@
     ]
   },
   "full_gen": {
-    "plan": "agents/T1/geom/plan.json（cable-01 … cable-09）",
-    "result": "5 个时刻：3 个在弦高之内；挪节点之后差 0.594 mm（备忘）；改成 OFFS 之后那根电缆生成不出来（e3d-model#40）"
+    "plan": "agents/T1/geom/plan.json（cable-01 … cable-09）与 2026-11-21 t5-cable-40-verify（APS 250182 sesno 14..18）",
+    "result": "e3d-model#40（059915b）合入主线后，5 个时刻（基线 / move apply & restore / offs apply & restore）全区 9 根电缆 E3D 3.1 RVM L1–L4 对拍 9/9 全过（p95 ≤ 0.044 mm / Hausdorff ≤ 0.099 mm），原 OFFS 生成失败与 0.594 mm 偏差均已闭环"
   }
 }
