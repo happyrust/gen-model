@@ -693,6 +693,8 @@ fn model_capabilities() -> Value {
         // 清几何不带走别的根、别的库共用的东西（GitHub #142，spec §4.1 / §4.5.1）。恒为 true，不是开关：
         // 旧后端没有这一格 = 没修，客户端在那上面发强制重新生成 / 带 purge_meshes 的清理之前要先警告。
         "mesh_purge_keeps_shared": crate::data_interface::mesh_purge::KEEPS_SHARED,
+        // 节点版本表纳入严格祖先位姿与 OWNER 变更传播（GitHub #323）：供前端与 #325 尾段快算联合决定「取最新」是否改查版本表。
+        "node_versions_ancestor_placement": crate::fast_model::node_versions::ANCESTOR_PLACEMENT_PROPAGATED,
         "room_complete_publication_ack": true,
         "room_rebuild_executor": if crate::options::data_face().is_read_through() {
             "memory"
@@ -8033,6 +8035,28 @@ mod tests {
                 .count(),
             2,
             "connected and disconnected health responses must advertise the same capabilities"
+        );
+    }
+
+    #[test]
+    fn health_declares_node_versions_ancestor_placement() {
+        let capabilities = model_capabilities();
+        assert_eq!(capabilities["node_versions_ancestor_placement"], true);
+        assert!(crate::fast_model::node_versions::ANCESTOR_PLACEMENT_PROPAGATED);
+
+        let source = include_str!("handlers.rs");
+        let block = source
+            .split_once("fn model_capabilities() -> Value {")
+            .expect("model_capabilities exists")
+            .1
+            .split_once("fn room_feature_status(")
+            .expect("model_capabilities end exists")
+            .0;
+        assert!(
+            block.contains(
+                "\"node_versions_ancestor_placement\": crate::fast_model::node_versions::ANCESTOR_PLACEMENT_PROPAGATED,"
+            ),
+            "这一格必须取自 node_versions 的声明，不许写死: {block}"
         );
     }
 

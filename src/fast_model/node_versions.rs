@@ -42,6 +42,10 @@ use crate::fast_model::unit_versions::{
     fold_window_impact,
 };
 
+/// #323：`scope=subtree` 下严格祖先位姿（DCHC=3：`POS`/`ORI`/`BFORI`）与 `OWNER` 变化会向下级传播
+/// `placement`。供 `/health.capabilities.node_versions_ancestor_placement` 声明，前端与 `#325` 尾段快算联合判定。
+pub const ANCESTOR_PLACEMENT_PROPAGATED: bool = true;
+
 /// 进程内缓存最多留几张表；满了整体清空。
 const CACHE_CAPACITY: usize = 64;
 /// owner 链上溯的层数上限：库里 owner 成环（历史脏数据）时不至于在这儿转不出来。
