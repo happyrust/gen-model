@@ -367,6 +367,34 @@ async function toggleQueue() {
     if (!(e && e.status === 401)) toast(actErrText(pausing ? '暂停增量同步' : '恢复增量同步', e), 'bad');
   }
 }
+// 服务守护的开关和恢复（规范 045）。401 不在这里说：api() 已经弹出填令牌的框
+async function toggleWatchdog() {
+  const wd = lastStatus && lastStatus.watchdog;
+  if (!wd || !hasWatchdogCap()) return;
+  const on = !wd.enabled;
+  const base = activeBase, ep = switchEpoch;
+  try {
+    await api('/v1/watchdog', { method: 'PUT', body: JSON.stringify({ enabled: on }) }, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
+    refreshNow(base);
+  } catch (e) {
+    if (base !== activeBase || ep !== switchEpoch) return;
+    if (!(e && e.status === 401)) toast(actErrText(on ? '打开自动重启' : '关掉自动重启', e), 'bad');
+  }
+}
+async function resumeWatchdog(svc) {
+  const { label } = svcLabel(svc);
+  const base = activeBase, ep = switchEpoch;
+  try {
+    await api('/v1/watchdog/resume', { method: 'POST', body: JSON.stringify({ service: svc }) }, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
+    toast(`${label} 恢复自动重启了：进程不在时接着替它起`, 'info');
+    refreshNow(base);
+  } catch (e) {
+    if (base !== activeBase || ep !== switchEpoch) return;
+    if (!(e && e.status === 401)) toast(actErrText(`恢复${label}的自动重启`, e), 'bad');
+  }
+}
 function openFrontend() {
   const st = lastStatus;
   const fe = ((st && st.services) || []).find(s => s.name === 'frontend');

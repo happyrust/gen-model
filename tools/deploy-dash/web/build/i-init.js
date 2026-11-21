@@ -94,6 +94,7 @@ function bindUi() {
     else if (act === 'start') startSingleService(svc);
     else if (act === 'restart') restartSingleService(svc);
     else if (act === 'stop') stopSingleService(svc);
+    else if (act === 'wd-resume') resumeWatchdog(svc);
     else if (act === 'upgrade') openUpgradeModal(svc);
     else if (act === 'config') openServiceConfig(svc);
     else if (act === 'goto-config') switchView('config');
