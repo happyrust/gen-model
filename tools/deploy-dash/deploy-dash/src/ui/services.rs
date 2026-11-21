@@ -391,7 +391,8 @@ impl DashApp {
                                 .whitespace_nowrap()
                                 .truncate()
                                 .child(l.text)
-                                .when(hover && !tip.is_empty(), |d| d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))),
+                                // 代理给的原因加上任务结果能有一百多字，不限宽就是一整行冲出窗口
+                                .when(hover && !tip.is_empty(), |d| d.tooltip(move |window, cx| Tooltip::new(tip.clone()).max_w(px(520.)).build(window, cx))),
                         )
                     }),
             )
