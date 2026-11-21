@@ -292,8 +292,9 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
 .st-pill.dis{box-shadow:inset 0 0 0 1px var(--line-strong);color:var(--muted)}
 .st-pill .ico{width:12px;height:12px;stroke-width:2;color:inherit}
 .st-why{font-size:12px;color:var(--muted)}
-/* 状态下面守护的一句（规范 045）：一行写不下就省略，完整的在提示里；宽度有顶，状态列不跟着长句子变宽 */
-.wd-line{display:block;max-width:240px;margin-top:2px;font-size:11.5px;line-height:1.35;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:default}
+/* 状态下面守护的一句（规范 045）：一行写不下就省略，完整的在提示里。width:0 + min-width:100% 让它不参与列宽：
+   句子变了，状态列不跟着跳 */
+.wd-line{display:block;width:0;min-width:100%;margin-top:2px;font-size:11.5px;line-height:1.35;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:default}
 .wd-line.warn{color:var(--warn-text)}
 /* 「等待 · 1 分 35 秒」里的时长：分隔点由样式加，手机上时长折到下一行时不带这个点 */
 .st-dur{margin-left:-2px}

@@ -3799,22 +3799,28 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   eq('守护一句 没有这个服务的守护信息：不写', line(null, true, gone), '|');
   const pausedRs = svc('rs_server', { state: 'paused', reason: '10 分钟里自动重启了 3 次还是不行', paused: true, paused_reason: '10 分钟里自动重启了 3 次还是不行', restarts_in_window: 3,
     last: last({ service: 'rs_server', pid: null, job_id: 61, result: 'failed', result_text: '退出码 1：没起来' }) });
-  eq('守护一句 暂停：写原因、标黄', line(pausedRs, true, gone), '自动重启已暂停：10 分钟里自动重启了 3 次还是不行|warn');
-  eq('守护一句 暂停的提示：怎么恢复、最近一次（没有进程号就不写）', w.watchdogLine(pausedRs, true, gone).tip,
-    '不再替它自动重启。在右边的 ⋯ 菜单里点「恢复自动重启」，或者手动把它启动成功，就接着自动重启。最近一次：D(2026-11-21T10:12:03+08:00) 自动重启（任务 #61）：退出码 1：没起来');
+  eq('守护一句 暂停：短句、标黄（原因在提示里）', line(pausedRs, true, gone), '自动重启已暂停|warn');
+  eq('守护一句 暂停的提示：原因、怎么恢复、最近一次（没有进程号就不写）', w.watchdogLine(pausedRs, true, gone).tip,
+    '10 分钟里自动重启了 3 次还是不行，不再替它自动重启。在右边的 ⋯ 菜单里点「恢复自动重启」，或者手动把它启动成功，就接着自动重启。最近一次：D(2026-11-21T10:12:03+08:00) 自动重启（任务 #61）：退出码 1：没起来');
+  eq('守护一句 暂停但代理没给原因：提示里补一句', w.watchdogLine(svc('rs_server', { state: 'paused', paused: true, paused_reason: '' }), true, gone).tip.split('，')[0], '重启了几次还是不行');
   eq('守护一句 开关关着时不说暂停', line(pausedRs, false, gone), '自动重启关着|');
-  eq('守护一句 依赖停着：照代理给的原因、标黄', line(svc('backend', { state: 'blocked', reason: '数据库停着，不自动重启后端' }), true, gone), '数据库停着，不自动重启后端|warn');
-  eq('守护一句 正在处理的几种：「自动重启 · 原因」',
-    [['suspect', '进程不在（连续第 1 次）'], ['waiting', '退避：还要等 30 秒'], ['restarting', '任务 #62 在起它']].map(([st, why]) => line(svc('rs_server', { state: st, reason: why, last: last() }), true, gone)).join(' / '),
-    '自动重启 · 进程不在（连续第 1 次）| / 自动重启 · 退避：还要等 30 秒| / 自动重启 · 任务 #62 在起它|');
-  eq('守护一句 最近一次起好了', line(svc('backend', { last: last() }), true, okSvc), at + ' 自动重启（任务 #57）：已起好|');
-  eq('守护一句 最近一次没起来：标黄', line(svc('backend', { last: last({ result: 'failed', result_text: '退出码 1：没起来' }) }), true, okSvc), at + ' 自动重启（任务 #57）：退出码 1：没起来|warn');
+  eq('守护一句 依赖停着：代理给的原因去掉末尾的服务名、标黄', line(svc('backend', { state: 'blocked', reason: '数据库停着，不自动重启后端' }), true, gone), '数据库停着，不自动重启|warn');
+  eq('守护一句 依赖停着的提示：代理的原话、怎么办', w.watchdogLine(svc('backend', { state: 'blocked', reason: '数据库停着，不自动重启后端' }), true, gone).tip,
+    '数据库停着，不自动重启后端。它依赖的服务是手动停的，不替你起；先把那个服务启动起来');
+  eq('守护一句 依赖停着但没给原因', line(svc('backend', { state: 'blocked', reason: '' }), true, gone), '依赖停着，不自动重启|warn');
+  const doing = [['suspect', '进程不在（连续第 1 次）'], ['waiting', '退避：还要等 30 秒'], ['restarting', '任务 #62 在起它']].map(([st, why]) => w.watchdogLine(svc('rs_server', { state: st, reason: why, last: last() }), true, gone));
+  eq('守护一句 正在处理的几种：只说到哪一步', doing.map(v => v.text + '|' + v.tone).join(' / '), '自动重启：确认中| / 自动重启：等待中| / 自动重启：正在起|');
+  eq('守护一句 正在处理的提示：代理给的原因', doing.map(v => v.tip).join(' / '), '进程不在（连续第 1 次） / 退避：还要等 30 秒 / 任务 #62 在起它');
+  eq('守护一句 最近一次起好了', line(svc('backend', { last: last() }), true, okSvc), at + ' 自动重启：已起好|');
+  eq('守护一句 最近一次没起来：标黄，代理的原话在提示里', [last({ result: 'failed', result_text: '退出码 1：没起来' })].map(l => { const v = w.watchdogLine(svc('backend', { last: l }), true, okSvc); return v.text + '|' + v.tone + '|' + v.tip; })[0],
+    at + ' 自动重启：没起来|warn|D(2026-11-21T10:12:03+08:00) 进程 12346 不在了，自动重启（任务 #57）：退出码 1：没起来');
   eq('守护一句 最近一次还在跑 / 不知道结果',
     [last({ result: 'running', result_text: '' }), last({ result: 'unknown', result_text: '' })].map(l => line(svc('backend', { last: l }), true, okSvc)).join(' / '),
-    at + ' 自动重启（任务 #57）：进行中| / ' + at + ' 自动重启（任务 #57）：结果不明（代理中途重启过）|');
+    at + ' 自动重启：进行中| / ' + at + ' 自动重启：结果不明|');
+  eq('守护一句 不知道结果的提示说为什么', w.watchdogLine(svc('backend', { last: last({ result: 'unknown', result_text: '' }) }), true, okSvc).tip, 'D(2026-11-21T10:12:03+08:00) 进程 12346 不在了，自动重启（任务 #57）：结果不明（代理中途重启过）');
   eq('守护一句 最近一次的提示：时刻、进程号、任务号、结果', w.watchdogLine(svc('backend', { last: last() }), true, okSvc).tip, 'D(2026-11-21T10:12:03+08:00) 进程 12346 不在了，自动重启（任务 #57）：已起好');
   eq('守护一句 拼成 HTML：转义、带提示、按服务名找', w.watchdogLineHtml({ name: 'backend' }, { enabled: true, services: [svc('database'), svc('backend', { state: 'blocked', reason: '<b>' })] }),
-    '<span class="wd-line warn" data-tip="它依赖的服务是手动停的，不替你起；先把那个服务启动起来">&lt;b&gt;</span>');
+    '<span class="wd-line warn" data-tip="&lt;b&gt;。它依赖的服务是手动停的，不替你起；先把那个服务启动起来">&lt;b&gt;</span>');
   eq('守护一句 没有守护一节（老代理）、没什么好说：不出', [w.watchdogLineHtml({ name: 'backend' }, null), w.watchdogLineHtml({ name: 'backend' }, snap(true).watchdog)].join('|'), '|');
 
   let pop = '';
@@ -3858,7 +3864,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   eq('守护开关 紧挨「服务」标题、默认藏着、是开关', /<h2 class="card-title">服务<\/h2>\s*<button type="button" class="toggle-wrap hidden" id="wd-toggle" role="switch" aria-checked="false" aria-disabled="true" onclick="toggleWatchdog\(\)">/.test(markup), true);
   eq('守护开关 字是「自动重启」', /id="wd-switch"><\/span>\s*<span>自动重启<\/span>\s*<span class="toggle-desc" id="wd-desc">/.test(markup), true);
   eq('守护菜单 点「恢复自动重启」交给 resumeWatchdog', /act === 'wd-resume'\) resumeWatchdog\(svc\)/.test(read('i-init.js')), true);
-  eq('守护一句 有样式，长了省略', /\.wd-line\{[^}]*text-overflow:ellipsis/.test(read('a-head.html')), true);
+  eq('守护一句 有样式：不撑宽状态列，长了省略', /\.wd-line\{[^}]*width:0;min-width:100%[^}]*text-overflow:ellipsis/.test(read('a-head.html')), true);
 
   asyncCases.push(async () => {
     const calls = [], toasts = [];
