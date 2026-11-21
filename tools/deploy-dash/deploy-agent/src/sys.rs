@@ -1,5 +1,5 @@
 //! 几个 Win32 小调用（手写 extern，不给 windows-sys 加特性：加了会让 tokio 等一串基础包连带重编）。
-//! 单实例：按安装根取名的两个命名互斥量 `Global\AiosDeployDashAgent-<根路径哈希>` 和 `Local\…`，一次拿两把（规范 045 P12；做法同 `winsys::acquire_single_instance`）。
+//! 单实例：按安装根取名的两个命名互斥量 `Global\AiosDeployDashAgent-<根路径哈希>` 和 `Local\…`，一次拿两把（规范 045 P12；做法同 `winsys::acquire_single_instance`）；会话 0 里两个名字是同一个对象，只拿 Global。
 //! 探 `stack.lock`：看有没有 stack 命令正在起停（用标准库的 `share_mode`，不加 extern）。
 //! 开机自启：当前账户名（`GetUserNameExW`），盘符是不是映射的网络盘（`GetDriveTypeW`）。
 
@@ -36,7 +36,7 @@ impl InstanceNames {
 
 /// 拿着它就是「这一个」；放掉（drop）就让出来。
 pub struct InstanceGuard {
-    /// Global、Local 两个；建不了 Global 时只有 Local。
+    /// Global、Local 两个；建不了 Global 时只有 Local；会话 0 里只有 Global。
     #[cfg(windows)]
     handles: Vec<*mut std::ffi::c_void>,
     note: Option<String>,
@@ -54,6 +54,7 @@ impl InstanceGuard {
 
 /// 拿单实例锁：先 Global 后 Local，拿不全就都放。`Ok(None)` = 已经有一个在跑了（不管在哪个会话；老代理只占 Local，也算）。
 /// 建 Global 时出的不是「被占」的错：只拿 Local、照常起，原因在 [`InstanceGuard::note`]。
+/// 会话 0（开机时任务计划起的）里 `Local\` 就是全局名字空间，Local 和 Global 是同一个互斥量：拿到 Global 就不再建 Local。
 pub fn acquire_single_instance(names: &InstanceNames) -> std::io::Result<Option<InstanceGuard>> {
     imp::acquire(names)
 }
@@ -103,6 +104,7 @@ mod imp {
         fn GetLastError() -> u32;
         fn CloseHandle(handle: *mut c_void) -> i32;
         fn GetDriveTypeW(root: *const u16) -> u32;
+        fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32;
     }
 
     #[link(name = "secur32")]
@@ -167,6 +169,13 @@ mod imp {
         }
     }
 
+    /// 本进程在不在会话 0。问不到时当不在，照登录会话的做法两把都拿。
+    fn in_session_zero() -> bool {
+        let mut session = u32::MAX;
+        // SAFETY：本进程号和一个 u32 的地址。
+        unsafe { ProcessIdToSessionId(std::process::id(), &mut session) != 0 && session == 0 }
+    }
+
     pub fn acquire(names: &InstanceNames) -> std::io::Result<Option<InstanceGuard>> {
         let mut guard = InstanceGuard { handles: Vec::with_capacity(2), note: None };
         match open(&names.global) {
@@ -176,6 +185,10 @@ mod imp {
                 let why = std::io::Error::from_raw_os_error(e as i32);
                 guard.note = Some(format!("建不了跨会话的单实例互斥量 {}（{why}）：只用本会话的 {}，别的登录会话里起的代理认不出来", names.global, names.local));
             }
+        }
+        // 会话 0 里 Local 就是刚拿到的 Global：再建一次会回 183，把自己当成「已经有一个在跑」
+        if !guard.handles.is_empty() && in_session_zero() {
+            return Ok(Some(guard));
         }
         // 下面不成时 guard 跟着 drop，已经拿到的 Global 一起放掉
         match open(&names.local) {
