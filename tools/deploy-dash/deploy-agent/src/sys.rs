@@ -1,32 +1,60 @@
 //! 几个 Win32 小调用（手写 extern，不给 windows-sys 加特性：加了会让 tokio 等一串基础包连带重编）。
-//! 单实例：按安装根取名的命名互斥量 `Local\AiosDeployDashAgent-<根路径哈希>`（同 `winsys::acquire_single_instance`）。
+//! 单实例：按安装根取名的两个命名互斥量 `Global\AiosDeployDashAgent-<根路径哈希>` 和 `Local\…`，一次拿两把（规范 045 P12；做法同 `winsys::acquire_single_instance`）。
 //! 探 `stack.lock`：看有没有 stack 命令正在起停（用标准库的 `share_mode`，不加 extern）。
 
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-/// 互斥量名字：安装根的完整路径（小写、斜杠统一）取 SHA-256 前 16 个十六进制字。
-pub fn instance_mutex_name(root: &Path) -> String {
+/// 一个安装根的单实例锁名字，两个用同一个哈希。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstanceNames {
+    /// `Global\…`：整台机器一个。开机时起在会话 0 的代理和登录后起的代理靠它互相看得见。
+    pub global: String,
+    /// `Local\…`：只在本会话里有效。老代理只认这个名字，升级交接时新老两个代理靠它互相认得。
+    pub local: String,
+}
+
+/// 互斥量名字：安装根的完整路径（小写、斜杠统一）取 SHA-256 前 16 个十六进制字，Global、Local 各一个。
+pub fn instance_mutex_names(root: &Path) -> InstanceNames {
     let full = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let text = full.display().to_string().replace('/', "\\").trim_start_matches("\\\\?\\").to_lowercase();
     let digest = Sha256::digest(text.as_bytes());
     let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-    format!("Local\\AiosDeployDashAgent-{hex}")
+    InstanceNames { global: format!("Global\\AiosDeployDashAgent-{hex}"), local: format!("Local\\AiosDeployDashAgent-{hex}") }
+}
+
+#[cfg(test)]
+impl InstanceNames {
+    /// 单测用的一对名字：带标签和进程号，不和真代理、别的测试撞。
+    pub(crate) fn for_test(tag: &str) -> Self {
+        let pid = std::process::id();
+        Self { global: format!("Global\\AiosDeployDashAgent-test-{tag}-{pid}"), local: format!("Local\\AiosDeployDashAgent-test-{tag}-{pid}") }
+    }
 }
 
 /// 拿着它就是「这一个」；放掉（drop）就让出来。
 pub struct InstanceGuard {
+    /// Global、Local 两个；建不了 Global 时只有 Local。
     #[cfg(windows)]
-    handle: *mut std::ffi::c_void,
+    handles: Vec<*mut std::ffi::c_void>,
+    note: Option<String>,
 }
 
-// SAFETY：句柄只在 drop 时关一次，不跨线程同时使用。
+// SAFETY：句柄只在 drop 时各关一次，不跨线程同时使用。
 unsafe impl Send for InstanceGuard {}
 
-/// 拿单实例锁。`Ok(None)` = 已经有一个在跑了。
-pub fn acquire_single_instance(name: &str) -> std::io::Result<Option<InstanceGuard>> {
-    imp::acquire(name)
+impl InstanceGuard {
+    /// 建不了 Global、只拿了 Local 时的那句话，给调用方写进日志；两个都拿到了是 `None`。
+    pub fn note(&self) -> Option<&str> {
+        self.note.as_deref()
+    }
+}
+
+/// 拿单实例锁：先 Global 后 Local，拿不全就都放。`Ok(None)` = 已经有一个在跑了（不管在哪个会话；老代理只占 Local，也算）。
+/// 建 Global 时出的不是「被占」的错：只拿 Local、照常起，原因在 [`InstanceGuard::note`]。
+pub fn acquire_single_instance(names: &InstanceNames) -> std::io::Result<Option<InstanceGuard>> {
+    imp::acquire(names)
 }
 
 /// 有没有 stack 命令（up、down、prepare）正在这个站点上起停（规范 045 R1）。
@@ -50,7 +78,7 @@ mod imp {
     use std::ffi::c_void;
     use std::path::Path;
 
-    use super::InstanceGuard;
+    use super::{InstanceGuard, InstanceNames};
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -59,30 +87,72 @@ mod imp {
         fn CloseHandle(handle: *mut c_void) -> i32;
     }
 
+    const ERROR_ACCESS_DENIED: u32 = 5;
     const ERROR_ALREADY_EXISTS: u32 = 183;
 
-    pub fn acquire(name: &str) -> std::io::Result<Option<InstanceGuard>> {
+    /// 一个名字拿得怎么样。
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum Take {
+        Mine,
+        /// 别人占着。
+        Taken,
+        /// 建不了，系统错误码。
+        Failed(u32),
+    }
+
+    /// `CreateMutexW` 回来以后怎么算：已经有了（183）是别人占着；被拒绝访问（5）也是——别的权限级别的进程建的，
+    /// 打不开正说明已经有人建了它。
+    pub(super) fn classify(created: bool, err: u32) -> Take {
+        match (created, err) {
+            (true, ERROR_ALREADY_EXISTS) | (false, ERROR_ACCESS_DENIED) => Take::Taken,
+            (true, _) => Take::Mine,
+            (false, e) => Take::Failed(e),
+        }
+    }
+
+    /// 建一个命名互斥量；不是自己的就马上关掉，只有 `Take::Mine` 带句柄。
+    fn open(name: &str) -> (Take, *mut c_void) {
         let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-        // SAFETY：名字是以 0 结尾的 UTF-16；返回的句柄由 InstanceGuard 负责关。
+        // SAFETY：名字是以 0 结尾的 UTF-16；句柄要么在这里关掉，要么交给 InstanceGuard。
         unsafe {
             let handle = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
-            let err = GetLastError();
-            if handle.is_null() {
-                return Err(std::io::Error::from_raw_os_error(err as i32));
-            }
-            if err == ERROR_ALREADY_EXISTS {
+            let take = classify(!handle.is_null(), GetLastError());
+            if take != Take::Mine && !handle.is_null() {
                 CloseHandle(handle);
-                return Ok(None);
+                return (take, std::ptr::null_mut());
             }
-            Ok(Some(InstanceGuard { handle }))
+            (take, handle)
+        }
+    }
+
+    pub fn acquire(names: &InstanceNames) -> std::io::Result<Option<InstanceGuard>> {
+        let mut guard = InstanceGuard { handles: Vec::with_capacity(2), note: None };
+        match open(&names.global) {
+            (Take::Mine, h) => guard.handles.push(h),
+            (Take::Taken, _) => return Ok(None),
+            (Take::Failed(e), _) => {
+                let why = std::io::Error::from_raw_os_error(e as i32);
+                guard.note = Some(format!("建不了跨会话的单实例互斥量 {}（{why}）：只用本会话的 {}，别的登录会话里起的代理认不出来", names.global, names.local));
+            }
+        }
+        // 下面不成时 guard 跟着 drop，已经拿到的 Global 一起放掉
+        match open(&names.local) {
+            (Take::Mine, h) => {
+                guard.handles.push(h);
+                Ok(Some(guard))
+            }
+            (Take::Taken, _) => Ok(None),
+            (Take::Failed(e), _) => Err(std::io::Error::from_raw_os_error(e as i32)),
         }
     }
 
     impl Drop for InstanceGuard {
         fn drop(&mut self) {
-            // SAFETY：句柄来自 CreateMutexW，只关这一次。
-            unsafe {
-                CloseHandle(self.handle);
+            for handle in self.handles.drain(..) {
+                // SAFETY：句柄来自 CreateMutexW，每个只关这一次。
+                unsafe {
+                    CloseHandle(handle);
+                }
             }
         }
     }
@@ -103,10 +173,10 @@ mod imp {
 mod imp {
     use std::path::Path;
 
-    use super::InstanceGuard;
+    use super::{InstanceGuard, InstanceNames};
 
-    pub fn acquire(_name: &str) -> std::io::Result<Option<InstanceGuard>> {
-        Ok(Some(InstanceGuard {}))
+    pub fn acquire(_names: &InstanceNames) -> std::io::Result<Option<InstanceGuard>> {
+        Ok(Some(InstanceGuard { note: None }))
     }
 
     pub fn open_exclusive(path: &Path) -> std::io::Result<()> {
@@ -123,13 +193,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn second_instance_is_refused_until_first_is_dropped() {
-        let name = format!("Local\\AiosDeployDashAgent-test-{}", std::process::id());
-        let first = acquire_single_instance(&name).unwrap();
-        assert!(first.is_some());
-        assert!(acquire_single_instance(&name).unwrap().is_none(), "第二个应当拿不到");
+    fn the_same_root_is_refused_until_the_first_is_dropped() {
+        let root = std::env::temp_dir().join(format!("deploy-agent-instance-{}", std::process::id()));
+        let first = acquire_single_instance(&instance_mutex_names(&root)).unwrap();
+        assert!(first.as_ref().is_some_and(|g| g.note().is_none()), "Global、Local 都拿到");
+        assert!(acquire_single_instance(&instance_mutex_names(&root)).unwrap().is_none(), "同一个根第二次拿不到");
         drop(first);
-        assert!(acquire_single_instance(&name).unwrap().is_some(), "第一个放掉之后能拿到");
+        assert!(acquire_single_instance(&instance_mutex_names(&root)).unwrap().is_some(), "第一个放掉之后能拿到");
+    }
+
+    #[test]
+    fn an_old_agent_holding_only_local_keeps_the_new_one_out() {
+        // 老代理只占 Local：配一个不相干的 Global 名字凑成一对来模拟
+        let names = InstanceNames::for_test("old");
+        let old = InstanceNames { global: format!("{}-old", names.global), local: names.local.clone() };
+        let old_agent = acquire_single_instance(&old).unwrap().unwrap();
+        assert!(acquire_single_instance(&names).unwrap().is_none(), "老代理占着 Local：拿不到");
+        drop(old_agent);
+        assert!(acquire_single_instance(&names).unwrap().is_some(), "拿不全时 Global 已经放了：老代理一走就拿得到");
+    }
+
+    #[test]
+    fn an_agent_holding_global_from_another_session_keeps_this_one_out() {
+        // 别的会话里的代理：Global 是同一个，它的 Local 在它自己的会话里，这边看不见
+        let names = InstanceNames::for_test("global");
+        let other = InstanceNames { global: names.global.clone(), local: format!("{}-other-session", names.local) };
+        let _other = acquire_single_instance(&other).unwrap().unwrap();
+        assert!(acquire_single_instance(&names).unwrap().is_none(), "Global 被占着：拿不到");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn access_denied_counts_as_taken() {
+        use imp::{Take, classify};
+        assert_eq!(classify(true, 0), Take::Mine);
+        assert_eq!(classify(true, 183), Take::Taken, "已经有了");
+        assert_eq!(classify(false, 5), Take::Taken, "别的权限级别的进程建的，打不开也算有人在跑");
+        assert_eq!(classify(false, 3), Take::Failed(3));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_global_name_that_cannot_be_created_falls_back_to_local() {
+        let names = InstanceNames::for_test("fallback");
+        // 名字里多一级不存在的目录：CreateMutexW 报路径不对，不是被占
+        let broken = InstanceNames { global: format!("{}\\missing\\x", names.global), local: names.local.clone() };
+        let g = acquire_single_instance(&broken).unwrap().expect("建不了 Global：只用 Local，照常起");
+        let note = g.note().expect("原因要交给调用方写日志");
+        assert!(note.contains(&broken.global) && note.contains(&broken.local), "{note}");
+        assert!(acquire_single_instance(&broken).unwrap().is_none(), "只剩 Local 也照样挡住第二个");
     }
 
     #[test]
@@ -159,11 +271,12 @@ mod tests {
     }
 
     #[test]
-    fn mutex_name_depends_on_root_only() {
-        let a = instance_mutex_name(Path::new("D:\\x\\pkg"));
-        let b = instance_mutex_name(Path::new("d:/X/PKG"));
+    fn mutex_names_depend_on_root_only() {
+        let a = instance_mutex_names(Path::new("D:\\x\\pkg"));
+        let b = instance_mutex_names(Path::new("d:/X/PKG"));
         assert_eq!(a, b);
-        assert!(a.starts_with("Local\\AiosDeployDashAgent-"));
-        assert_eq!(a.len(), "Local\\AiosDeployDashAgent-".len() + 16);
+        assert!(a.global.starts_with("Global\\AiosDeployDashAgent-"));
+        assert_eq!(a.global.len(), "Global\\AiosDeployDashAgent-".len() + 16);
+        assert_eq!(a.local, a.global.replacen("Global\\", "Local\\", 1), "同一个哈希；Local 是老代理认的那个名字");
     }
 }

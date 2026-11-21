@@ -36,11 +36,11 @@ pub struct TakeoverFailed(pub i32, pub String);
 ///
 /// `old_alive` 由调用方给：旧进程还在不在（代理库不自己查进程）。
 pub fn wait_for_takeover(config: &AgentConfig, old_pid: u32, old_alive: &dyn Fn() -> bool) -> Result<TakeoverGuard, TakeoverFailed> {
-    wait_with(&sys::instance_mutex_name(&config.root), config.listen, old_pid, old_alive, STUCK_GRACE, Duration::from_secs(TAKEOVER_WAIT_SECS))
+    wait_with(&sys::instance_mutex_names(&config.root), config.listen, old_pid, old_alive, STUCK_GRACE, Duration::from_secs(TAKEOVER_WAIT_SECS))
 }
 
 fn wait_with(
-    mutex_name: &str,
+    names: &sys::InstanceNames,
     listen: SocketAddr,
     old_pid: u32,
     old_alive: &dyn Fn() -> bool,
@@ -50,7 +50,7 @@ fn wait_with(
     let started = Instant::now();
     let port_free = || std::net::TcpListener::bind(listen).is_ok();
     let guard = loop {
-        match sys::acquire_single_instance(mutex_name) {
+        match sys::acquire_single_instance(names) {
             Ok(Some(g)) => break TakeoverGuard::Held(g),
             Ok(None) => {
                 if started.elapsed() >= grace && old_alive() && port_free() {
@@ -84,8 +84,8 @@ fn wait_with(
 mod tests {
     use super::*;
 
-    fn name(tag: &str) -> String {
-        format!("Local\\AiosDeployDashAgent-takeover-test-{tag}-{}", std::process::id())
+    fn name(tag: &str) -> sys::InstanceNames {
+        sys::InstanceNames::for_test(&format!("takeover-{tag}"))
     }
 
     /// 一个眼下没人听的本机地址。
@@ -139,7 +139,7 @@ mod tests {
         cfg.listen = "127.0.0.1:0".parse().unwrap();
         cfg.protect_token_file = false;
         cfg.write_agent_log = false;
-        let n = sys::instance_mutex_name(&cfg.root);
+        let n = sys::instance_mutex_names(&cfg.root);
         // 旧代理还握着互斥量
         let old = sys::acquire_single_instance(&n).unwrap().unwrap();
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();

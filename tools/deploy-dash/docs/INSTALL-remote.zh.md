@@ -162,7 +162,7 @@ netsh advfirewall firewall show rule name="AIOS 部署代理" verbose
   Get-ScheduledTask -TaskName 'AIOS 部署代理' | Get-ScheduledTaskInfo
   ```
   - `LastTaskResult` 为 `267009`（`0x41301`）：代理正在运行；
-  - 退出码 `2`：该 `<根>` 目录已有另一个代理实例在运行（单实例互斥量 `Local\AiosDeployDashAgent-<根哈希>`）。
+  - 退出码 `2`：这台机器上该 `<根>` 目录已有另一个代理实例在运行，哪个登录会话里起的都算（单实例互斥量 `Global\AiosDeployDashAgent-<根哈希>`，同时认老代理用的 `Local\…`）。
 - 无界面独立代理（`deploy-dash-agent.exe`）直接前台/后台运行方式：
   ```powershell
   # 带完整鉴权（推荐）
