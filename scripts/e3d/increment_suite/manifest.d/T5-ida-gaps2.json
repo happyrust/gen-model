@@ -52,13 +52,13 @@
                                      "why":  "Core3D.dll EVALAT 0x1022C679 在刚体便宜路里显式排除 POHE；#330 指出全仓缺 POHE 增量真值与刚体排除回归用例。"
                                  },
                       "status":  "macro_ok",
-                      "known_gap":  "gen-model#330",
+                      "known_gap":  null,
                       "evidence":  "T5/20261120-194451-t5-p2-4cases-rvm",
                       "layers":  {
                                      "tty":  "pass（8000: apply 1174→1176, restore 1177→1179）",
                                      "rvm_truth":  "pass（export 02/04/06：仅 POHE1 +500.00 E，restore 0.00 mm）",
-                                     "replay":  "已产本地 L2 骨架（基于 ams8000_0001.sesno1199）",
-                                     "l3":  "已知缺口（0.1.46 隔离后端 1181→1183 实锤复现 #330：POHE 属主 EQUI 24384/33629 误走 kind=transform、rejected=0，未被刚体便宜路排除）"
+                                     "replay":  "过（2026-11-21 t5-330-p2-pohe-verify，分支 fix/rigid-motion-evalat-exclusions-330@c2686c75b：1174→1186 连跑 D2-pohe-move + D2-pohe-vertex-move + 02/04/06/08/10 五态 E3D 3.1 RVM 表面对拍全绿 PASS，358.9s；POHE 平移精准拒绝刚体走 regen、aabb_shift=[±500,0,0]，还原与 1174 逐行相等）",
+                                     "l3":  "已知缺口（0.1.46 隔离后端 1181→1183 曾复现 #330 误走 transform；已在分支 c2686c75b 修复并经 L2 + 5 态 RVM 由红转绿验证）"
                                  }
                   },
                   {

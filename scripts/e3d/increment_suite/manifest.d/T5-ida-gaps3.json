@@ -288,13 +288,13 @@
                                      "why":  "与第二批 POHE 形成现代/旧版多面体双壁真值对照（#330），并验证 LOOPTS.VXREFS 共享顶点多面体在 E3D RVM 中的导出与还原。"
                                  },
                       "status":  "macro_ok",
-                      "known_gap":  "gen-model#330",
+                      "known_gap":  null,
                       "evidence":  "T5/20261120-201846-t5-p3-6cases-rvm",
                       "layers":  {
                                      "tty":  "pass（8000: apply 1203→1205, restore 1206→1208）",
                                      "rvm_truth":  "pass（export 22/24/26：仅 POLYHE1 +500.00 E，restore 0.00 mm）",
-                                     "replay":  "已产本地 L2 完整断言用例（t5-ida-gaps-p3.json）",
-                                     "l3":  "已知缺口（0.1.46 隔离后端 1194→1196 实锤复现 #330：现代多面体 POLYHE 属主 EQUI 24384/34316 误走 kind=transform、rejected=0）"
+                                     "replay":  "过（2026-11-21 t5-330-p3-polyhe-verify，分支 fix/rigid-motion-evalat-exclusions-330@c2686c75b：1203→1204→1207 PASS，216.1s；POLYHE 平移精准拒绝刚体走 regen、aabb_shift=[±500,0,0]，还原与 1203 逐行相等）",
+                                     "l3":  "已知缺口（0.1.46 隔离后端 1194→1196 曾复现 #330 误走 transform；已在分支 c2686c75b 修复并经 L2 端到端验证）"
                                  }
                   }
               ],
