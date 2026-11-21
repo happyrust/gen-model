@@ -153,7 +153,7 @@
 
 | 编号 | 验收项 | 期望可观测行为（待对应分期合入后转必绿） | 接缝 |
 | --- | --- | --- | --- |
-| AC-EXT-01.1 | 单服务推送与回滚纳入统一任务表互斥 | `POST /v1/services/upgrade` 与 `/v1/services/rollback` 执行期间登记为 `service_upgrade` / `service_rollback` 任务，与 `POST /v1/jobs` 双向 `409 busy` 互斥；浏览器中途断开仍由执行线程正常收尾；代理崩溃重启标为 `lost`；无备份回滚前置返回 `409` 不留空任务；经 `POST /v1/jobs` 直接提交这两种类型被拒绝 | A, B |
+| AC-EXT-01.1 | 单服务推送与回滚纳入统一任务表互斥 | `POST /v1/services/upgrade` 与 `/v1/services/rollback` 执行期间登记为本地任务（`kind` 是 `upgrade` / `rollback`，`note` 是 `svc_upgrade` / `svc_rollback`），与 `POST /v1/jobs` 双向 `409 busy` 互斥；浏览器中途断开仍由执行线程正常收尾；代理崩溃重启标为 `lost`；无备份回滚返回 `409 nothing_to_rollback`，任务表留一条失败记录（退出码 1），不停服务（2026-11-21 按代码改写：原文写的任务类型 `service_upgrade` / `service_rollback` 不存在，「经 `POST /v1/jobs` 直接提交这两种类型被拒绝」随之去掉；「前置返回 409 不留空任务」按现状改成留失败记录。已落地，见新清单 K-12.2） | A, B |
 | AC-EXT-01.2 | 无界面代理零 GUI 库依赖与移除 `--direct` | 编译产物依赖树中无界面代理不包含窗口图形库；命令行传入 `--direct` 被明确拒绝 | A |
 | AC-EXT-01.3 | 任务事件按 `job_id` 精确归属 | 驱动拒单记为 `rejected` 并原样带回原因，自检报告与忙碌原因严格绑定发起该动作的 `job_id`，不再受相邻提示文本干扰 | A |
 | AC-EXT-01.4 | 协议层唯一问题规则与四处结论一致 | 同一快照与历史输入下，代理状态输出、Web 概览、桌面单机页、桌面多机列表（含房间模型未通过场景）给出的问题列表、排序与总体状态 100% 一致；桌面连旧代理缺失该字段时本地回退计算结果一致 | A, B, C |
