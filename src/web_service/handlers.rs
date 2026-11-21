@@ -3125,13 +3125,17 @@ pub struct ModelVersionsReq {
     pub limit: Option<usize>,
 }
 
-fn unit_versions_error(error: crate::fast_model::unit_versions::UnitVersionsError) -> ApiError {
+pub(crate) fn unit_versions_error(
+    error: crate::fast_model::unit_versions::UnitVersionsError,
+) -> ApiError {
     let status = match error.code {
         "INVALID_REFNO" | "INVALID_VERSION_PAIR" => StatusCode::BAD_REQUEST,
         "REFNO_NOT_FOUND" | "SESSION_NOT_FOUND" => StatusCode::NOT_FOUND,
         "NOT_A_DELIVERY_UNIT_ROOT" => StatusCode::UNPROCESSABLE_ENTITY,
         "COMPUTATION_TIMEOUT" => StatusCode::GATEWAY_TIMEOUT,
-        "SOURCE_NOT_FOUND" | "SESSION_TIME_UNAVAILABLE" => StatusCode::SERVICE_UNAVAILABLE,
+        "SOURCE_NOT_FOUND" | "SESSION_TIME_UNAVAILABLE" | "SOURCE_CHANGED" => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     let api = ApiError::coded(status, error.code, error.message);
