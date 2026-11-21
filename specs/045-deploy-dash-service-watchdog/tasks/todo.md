@@ -298,7 +298,7 @@
   - **Depends**: T220 · **Size**: M
   - 实际：注册、删快捷方式、试跑那段脚本在 T220 就拼好了（`boot_start_script`）；这里接上提权执行。`elevated_launcher`（`install.rs:546`）在普通的 Windows PowerShell 里用 `Process.Start`（`Verb = 'runas'`）起提权的 Windows PowerShell，`elevated_body`（`:526`）经 `-EncodedCommand` 交过去。不用 `Start-Process`：它把系统错误码丢了，分不出 UAC 里选了「否」（1223）和别的失败（开防火墙那条路把任何失败都当 1223）。提权那边把输出和报错一行一行收起来，跑完写临时文件（UTF-8），`execute_install_boot_start`（`:765`）读回、删掉。提权的窗口不藏，先说一句在做什么：存密码时的凭据框要有个看得见的主人。结论在 `boot_start_outcome`（`:589`，纯函数）：UAC 选「否」时说清楚「什么都没改」，退出码 1。没装上（比如凭据框点了取消）时把脚本交给人在管理员窗口里跑。装上了就按 `explain_trial`（`:570`）说试跑结果：0、267009、已有实例在跑（0x8004131F）算成了；0x80070569 缺「作为批处理作业登录」、0x8007052E 密码不对、0x80070005 拒绝访问、0x80070002/3 找不到、退出码 1，各有各的下一步，退出码 1。`Outcome` 加了 `Failed`：做了、结果不对，再跑同一段命令没用。`--apply` 时先把路径检查的提示打出来。`svc_upgrade::encode_base64` 改成 `pub(crate)` 拿来用。编码后的命令行约 1.2 万字符，实测过系统的启动接口（ShellExecuteEx，用 `Verb Open` 代替 `runas`，不弹 UAC）接得住 1.6 万字符。测试：启动脚本（runas、1223、等它跑完、长安装根时命令行仍小于 3 万字符）；解出来的 `-EncodedCommand` 正是包好的那层；试跑结果的说法；各种退出码和写回内容对应的结论；Windows PowerShell 5.1 解析四份脚本，没有语法错；不提权实跑包好的那层，输出和报错写回、退出码对。代理库 301 个测试全过。真弹 UAC 的那一步留给 T225。提交 44c8c9178。
 
-- [ ] **T222 — 登录自启加每 5 分钟；卸载两种都去掉（Q4）**
+- [x] **T222 — 登录自启加每 5 分钟；卸载两种都去掉（Q4）**
   - **Acceptance**:
     - `install-autostart` 改用登录型 XML（每 5 分钟、优先级 4），还是不要管理员。建不了计划任务时照旧退到启动文件夹的快捷方式，打印里说明这时没有每 5 分钟检查。
     - `uninstall-autostart`：先照常删；遇到拒绝访问（开机型是提权建的）就提权再删；快捷方式照旧删。
@@ -306,6 +306,7 @@
   - **Verify**: Rust 测试。
   - **Files**: `deploy-agent/src/install.rs`
   - **Depends**: T219 · **Size**: S
+  - 实际：`autostart_script(xml)`（`install.rs:238`）按 `task_xml` 的登录型 `Register-ScheduledTask -Xml`，不提权；账户名和开机自启一样在 Rust 这边取（`sys::current_user`）。注册前经任务计划的 COM 接口看一眼同名任务：是开机型（触发器类型 8）、或者有却读不了（0x80070005，提权建的），就不动它，以 `BOOT_TASK_IN_THE_WAY`（`:231`）退出，让人先卸掉再装——不退到快捷方式，那就有两份自启。别的失败照旧退到启动文件夹的快捷方式，`shortcut_fallback`（`:808`）在打印里说明只在登录时起一次、没有每 5 分钟的检查；哪些算「建不了」在 `autostart_result`（`:799`）。快捷方式的参数不变（不带 `--quiet-if-running`）。`uninstall-autostart` 也改经 COM 删（`uninstall_script_for`，`:300`），「拒绝访问」和「不存在」（0x80070002）按错误码分，不看提示文字（`Unregister-ScheduledTask` 对读不了的任务只会说「找不到」）。拒绝访问时快捷方式照删，以 `TASK_NEEDS_ELEVATION`（`:292`）退出，`execute_uninstall_autostart`（`:826`）再提权跑 `unregister_task_script`（`:334`）；结论在 `elevated_uninstall_outcome`（`:854`，纯函数），UAC 选「否」时说清楚任务还在、把删它的那段交给人。提权那一层抽成 `run_elevated`（`:907`），和开机自启共用，`elevated_body` / `elevated_launcher` 多一个「在做什么」。测试：`autostart_is_current_user_at_logon_without_elevation` 跟着改，意思不变（当前账户、登录时、不提权、只起一个）；脚本解析改成写临时文件再 `ParseFile`（放在一条命令行里放不下了），Windows PowerShell 5.1 解析 7 份脚本；什么时候退到快捷方式、提权卸载各种退出码对应的结论；实跑卸载脚本删一个不存在的任务，按 0x80070002 认出来。另在 5.1 里只读地确认过：COM 报的「不存在」到 PowerShell 里是 `FileNotFoundException`、HResult 仍是 0x80070002。拒绝访问那条路本机不好安全地实跑（要么删别人的任务，要么改本机的计划任务），留到 T225。`install::` 的 24 个测试全过。提交 208a17fa4。
 
 **检查点 F**: Rust 测试全过；升级端到端测试过。在哪台机器上装、本机改不改计划任务、什么时候重启，**先问**。
 
