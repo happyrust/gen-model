@@ -410,6 +410,7 @@ pub struct LocalAgent {
 /// 本机模式：确保 `<根>` 的代理在跑。读 `<根>\run\gui\agent.toml` 的 `listen`（没有这个文件就是缺省端口 8600），
 /// `/v1/ping` 不通就以 `<本 exe> --agent --root <根>` 隐藏拉起（照 child.rs 的 `Detached`：不挂控制台、独立进程组、
 /// 能脱离作业就脱离），最多等 10 秒 ping 通，再读 `<根>\run\gui\agent.token`。拉起的代理不归面板管，关面板时它留着。
+/// 拉起的那个退出码 2（这个根上已经有一个代理拿着锁，比如开机时起的还没开始听端口）不算失败，接着等到期限。
 pub fn ensure_local_agent(root: &Path) -> Result<LocalAgent, String> {
     ensure_local_agent_with(root, LOCAL_AGENT_WAIT, spawn_agent)
 }
@@ -423,21 +424,30 @@ fn ensure_local_agent_with(root: &Path, wait: Duration, spawn: impl FnOnce(&Path
         Ping::Nothing => {
             let mut child = spawn(root)?;
             let until = Instant::now() + wait;
+            let mut exited = None;
             loop {
                 std::thread::sleep(Duration::from_millis(200));
-                if ping(port) == Ping::Agent {
+                let answered = ping(port) == Ping::Agent;
+                if exited.is_none() {
+                    exited = child.as_mut().and_then(|c| c.try_wait().ok().flatten()).map(|s| s.code().unwrap_or(-1));
+                }
+                if answered {
                     break;
                 }
-                if let Some(status) = child.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
-                    let code = status.code().unwrap_or(-1);
-                    let why = if code == 2 { "：这个根上已经有一个代理在跑，可它没在这个端口应答（agent.toml 的 listen 改过？）" } else { "" };
-                    return Err(format!("代理一起来就退了（退出码 {code}{why}）；看 {}", log.display()));
+                match exited {
+                    None | Some(2) => {}
+                    Some(code) => return Err(format!("代理一起来就退了（退出码 {code}）；看 {}", log.display())),
                 }
                 if Instant::now() >= until {
-                    return Err(format!("拉起代理后等了 {} 秒，127.0.0.1:{port} 还没有应答；看 {}", wait.as_secs_f64().round(), log.display()));
+                    return Err(if exited.is_some() {
+                        format!("代理一起来就退了（退出码 2：这个根上已经有一个代理在跑，可它没在这个端口应答（agent.toml 的 listen 改过？））；看 {}", log.display())
+                    } else {
+                        format!("拉起代理后等了 {} 秒，127.0.0.1:{port} 还没有应答；看 {}", wait.as_secs_f64().round(), log.display())
+                    });
                 }
             }
-            true
+            // 拉起的那个已经退了还有人应答：应答的是这个根上原来那个代理
+            exited.is_none()
         }
     };
     let token = read_token(root)?;
@@ -1983,7 +1993,15 @@ mod tests {
 
         /// 听在别的回环地址上（Windows 上 127.0.0.0/8 都是本机，不出网卡）。
         fn start_on(ip: &str, route: impl Fn(&Seen) -> (u16, String) + Send + Sync + 'static) -> Self {
-            let listener = TcpListener::bind((ip, 0)).expect("绑本机回环上的空闲端口");
+            Self::listen_with(TcpListener::bind((ip, 0)).expect("绑本机回环上的空闲端口"), route)
+        }
+
+        /// 听在挑好的端口上：先用 `dead_port` 挑一个写进 agent.toml，过一会儿才有人应答。
+        fn start_at(port: u16, route: impl Fn(&Seen) -> (u16, String) + Send + Sync + 'static) -> Self {
+            Self::listen_with(TcpListener::bind(("127.0.0.1", port)).expect("绑回挑好的端口"), route)
+        }
+
+        fn listen_with(listener: TcpListener, route: impl Fn(&Seen) -> (u16, String) + Send + Sync + 'static) -> Self {
             let port = listener.local_addr().unwrap().port();
             listener.set_nonblocking(true).unwrap();
             let seen = Arc::new(Mutex::new(Vec::new()));
@@ -2881,6 +2899,60 @@ mod tests {
         std::fs::remove_file(agent_toml(&root)).unwrap();
         assert_eq!(local_agent_port(&root), Ok(proto::DEFAULT_PORT), "没有 agent.toml 就是缺省端口");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    fn exits_with(code: i32) -> std::process::Child {
+        std::process::Command::new("cmd").args(["/C", &format!("exit {code}")]).spawn().unwrap()
+    }
+
+    /// 开机时起的代理拿着锁、还没开始听端口：面板拉起的那个退出码 2，面板接着等，那个代理应答了就用它。
+    #[cfg(windows)]
+    #[test]
+    fn ensure_local_agent_keeps_waiting_when_the_spawned_one_exits_2() {
+        let root = temp_root("exit2-late");
+        let port = dead_port();
+        write_agent_files(&root, port, Some(TEST_TOKEN));
+        let late: Arc<Mutex<Option<FakeAgent>>> = Arc::default();
+        let slot = late.clone();
+        let got = ensure_local_agent_with(&root, Duration::from_secs(8), move |_| {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(800));
+                let agent = FakeAgent::start_at(port, |req| if req.route() == "/v1/ping" { ping_ok() } else { error(404, "not_found", "") });
+                *slot.lock().unwrap() = Some(agent);
+            });
+            Ok(Some(exits_with(2)))
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        let got = got.expect("等到另一个代理应答就用它");
+        assert_eq!((got.port, got.started), (port, false), "应答的不是这次拉起的");
+        assert!(late.lock().unwrap().is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ensure_local_agent_reports_exit_2_only_at_the_deadline() {
+        let root = temp_root("exit2-never");
+        write_agent_files(&root, dead_port(), Some(TEST_TOKEN));
+        let t0 = Instant::now();
+        let err = ensure_local_agent_with(&root, Duration::from_millis(1200), |_| Ok(Some(exits_with(2)))).unwrap_err();
+        let waited = t0.elapsed();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(waited >= Duration::from_millis(1200), "退出码 2 要等到期限：只等了 {waited:?}");
+        assert!(err.contains("退出码 2") && err.contains("已经有一个代理在跑"), "{err}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ensure_local_agent_reports_other_exit_codes_at_once() {
+        let root = temp_root("exit1");
+        write_agent_files(&root, dead_port(), Some(TEST_TOKEN));
+        let t0 = Instant::now();
+        let err = ensure_local_agent_with(&root, Duration::from_secs(20), |_| Ok(Some(exits_with(1)))).unwrap_err();
+        let waited = t0.elapsed();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(waited < Duration::from_secs(10), "别的退出码马上报：等了 {waited:?}");
+        assert!(err.contains("退出码 1") && !err.contains("已经有一个代理"), "{err}");
     }
 
     /// 带进度的队列（Spec 041）：挂起行留下，新格子原样进面板的模型，最近完成的时间认得出。
