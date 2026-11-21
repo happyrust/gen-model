@@ -20,6 +20,12 @@ pub const RECENT_MAX: usize = 20;
 /// `watchdog.json` 的格式版本。
 pub const SAVED_VERSION: u32 = 1;
 
+/// 守护交的任务、记的审计里写的发起人。
+pub const BY: &str = "守护";
+
+/// 守护做的事不是哪个请求来的：任务的来源、审计的 `from_ip` 都写它。
+pub const FROM: &str = "local";
+
 /// `agent.toml` 的 `[watchdog]` 一节（规范 045 Q2），都可以不写。
 #[derive(Clone, Debug, PartialEq)]
 pub struct WatchdogConfig {

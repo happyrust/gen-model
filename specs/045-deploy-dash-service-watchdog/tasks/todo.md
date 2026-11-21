@@ -91,7 +91,7 @@
 
 做法见计划 2.2。这一阶段做完，守护就在干活了：现有的任务列表和通知看得到它交的任务。
 
-- [ ] **T206 — 探锁和不带请求的审计（R1、P8）**
+- [x] **T206 — 探锁和不带请求的审计（R1、P8）**
   - **Acceptance**:
     - `sys.rs` 加 `stack_lock_busy(root)`：不建文件、不共享地打开 `<站点根>\run\stack.lock`，马上关。文件不在是没占；共享冲突是占着；别的错误也算占着，把错误带回去给调用方写日志。
     - `Shared` 加 `audit_local(site, action, args, job_id, result)`：`from_ip` 是 `local`，`client` 是「守护」，别的照 `audit`（`server.rs:418`）。
@@ -99,6 +99,7 @@
   - **Verify**: Rust 测试：探锁三种（测试自己独占打开那个文件、放开、文件不在）；`audit_local` 写出来的一条字段对。
   - **Files**: `deploy-agent/src/sys.rs`、`deploy-agent/src/server.rs`
   - **Depends**: — · **Size**: S
+  - 实际另外动了 `config.rs`（`site_paths::stack_lock`）和 `watchdog.rs`：「守护」这个发起人和来源 `local` 两个常量放在 `watchdog.rs`（`BY`、`FROM`），不在 `jobs.rs`。
 
 - [ ] **T207 — 守护挂到站点上，交启动任务（SC-1、SC-3、P1–P3、P9）**
   - **Acceptance**:
