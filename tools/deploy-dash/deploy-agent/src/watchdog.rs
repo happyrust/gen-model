@@ -457,6 +457,22 @@ impl Watchdog {
         }
     }
 
+    /// 交任务前再问一次（计划 2.2）：中间可能关了开关，或者最新一份快照里它已经不算没了。
+    /// 不该交了就当这次没交、回 `false`；该交回 `true`，调用方接着 [`Watchdog::started`] 或 [`Watchdog::not_submitted`]。
+    pub fn confirm(&mut self, svc: SvcName, still_gone: bool) -> bool {
+        if self.submitting != Some(svc) {
+            return false;
+        }
+        if self.enabled && still_gone {
+            return true;
+        }
+        self.submitting = None;
+        if let Some(i) = svc.index() {
+            self.books[i].set(Phase::Idle, "");
+        }
+        false
+    }
+
     /// 一个任务结束了。是守护交的就记下结果，返回它起的是哪个服务；不是返回 `None`。
     pub fn finished(&mut self, job_id: u64, ok: bool, text: &str, now: &Now) -> Option<SvcName> {
         let (svc, id) = self.pending?;
@@ -765,6 +781,26 @@ mod tests {
         w.not_submitted(SvcName::Backend, "命令行在起停（stack.lock 占着）");
         assert_eq!(reason(&w, SvcName::Backend, &c.at(5)), "命令行在起停（stack.lock 占着）");
         assert_eq!(restarts(&w.observe(&down, &c.at(6))), vec![SvcName::Backend], "下一份样本就再交，不重新数");
+    }
+
+    #[test]
+    fn a_restart_is_dropped_if_the_switch_went_off_or_the_service_came_back_before_it_was_submitted() {
+        let c = clock();
+        let mut w = wd();
+        let down = sample(gone(healthy(), SvcName::RsServer));
+        w.observe(&down, &c.at(0));
+        w.observe(&down, &c.at(2));
+        assert_eq!(restarts(&w.observe(&down, &c.at(4))), vec![SvcName::RsServer]);
+        assert!(!w.confirm(SvcName::Frontend, true), "问的不是要起的那个");
+        assert!(w.confirm(SvcName::RsServer, true), "开关开着、还是不在：交");
+        assert!(!w.confirm(SvcName::RsServer, false), "交之前又看了一眼，它已经在了：不交");
+        assert_eq!(restarts(&w.observe(&down, &c.at(6))), vec![SvcName::RsServer], "没交成不卡住：下一份样本再来");
+        w.set_enabled(false);
+        assert!(!w.confirm(SvcName::RsServer, true), "中间关了开关：不交");
+        w.set_enabled(true);
+        assert!(w.observe(&down, &c.at(8)).is_empty(), "打开以后从头数");
+        assert!(w.observe(&down, &c.at(10)).is_empty());
+        assert_eq!(restarts(&w.observe(&down, &c.at(12))), vec![SvcName::RsServer], "没有留下「正在交」把它卡住");
     }
 
     #[test]
