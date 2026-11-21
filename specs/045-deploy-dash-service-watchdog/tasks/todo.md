@@ -114,7 +114,7 @@
   - **Depends**: T205、T206 · **Size**: L
   - 实际：`jobs.rs` 没动（常量在 T206 放进了 `watchdog.rs`）。「再问一次判定」是 `watchdog.rs` 新加的 `confirm(svc, still_gone)`：开关关了、或者拿到提交锁时最新的快照里它已经不算没了，就当这次没交，配了单元测试。桌面面板 `--selftest-via-agent` / `--selftest-fleet` 起的模拟代理要关掉守护（它们注入 rs-server 退出后要看它一直红着），放在 T209 里做。
 
-- [ ] **T208 — 任务结果回到守护；存盘（SC-12、Q7）**
+- [x] **T208 — 任务结果回到守护；存盘（SC-12、Q7）**
   - **Acceptance**:
     - 守护交的任务结束时（任务结束的事件；超时这类不走事件的，每份快照按任务号到任务表里核一次），把结果交给 `finished()`。被拒、超时、丢了都算失败。
     - 再记一条 `watchdog.restart`（`ok` 或 `failed`，带任务号）。
@@ -123,6 +123,7 @@
   - **Verify**: Rust 测试全过；T209 的接口测试。
   - **Files**: `deploy-agent/src/server.rs`
   - **Depends**: T207 · **Size**: M
+  - 实际：泵在每份快照、每个任务结束的事件之后给执行任务发一个 `Settle`，执行任务按任务号到任务表里核（`settle_watchdog`），结束了交给 `finished()`，再记一条 `watchdog.restart`（`ok` / `failed`，参数是服务和那句结果）。怎么算起好了在 `job_outcome`（做完、退出码 0 才算），配了单元测试。执行任务每做完一件、要存盘的东西变了就存（`save_watchdog`）；泵停的时候等执行任务存完最后一次才算停完。另外 `watchdog.rs` 的判定加了一条：守护上一个任务的结果没回来之前不交下一个（不然上一条记录会一直停在「在跑」），配了单元测试。
 
 - [ ] **T209 — 模拟后端的故障和守护的接口测试（P21、R19）**
   - **Acceptance**:
