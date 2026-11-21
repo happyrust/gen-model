@@ -30,7 +30,9 @@
       ],
       "name_case": null,
       "tickets": [
-        "gen-model#34"
+        "gen-model#34",
+        "gen-model#150",
+        "gen-model#156"
       ],
       "apply": "joint/sjoi_spre_apply.mac",
       "restore": "joint/sjoi_spre_restore.mac",
@@ -39,23 +41,25 @@
       "expect": {
         "rebuild": [
           "/AIOS-SUITE-T2-J2-SJ-FR1-SC2-SN1-SJ1",
-          "/AIOS-SUITE-T2-J2-SJ-FR1-SC1"
+          "/AIOS-SUITE-T2-J2-SJ-FR1-SC1",
+          "/AIOS-SUITE-T2-J2-SJ-FR1-SC2"
         ],
         "remove": [],
         "untouched": [
-          "/AIOS-SUITE-T2-J2-SJ-FR1-SC2",
           "/AIOS-SUITE-T2-J2-SJ-SU2-BO1",
           "/AIOS-SUITE-T2-J2-FX",
           "/AIOS-SUITE-T2-J2-FE",
           "/AIOS-SUITE-T2-J2-LJ",
           "/AIOS-SUITE-T2-J2-PJ"
         ],
-        "why": "e3d-model src/increment.rs nearest_unit：改动上卷到最近的模型单元（含自身）。 e3d-model src/increment.rs joint_consumer_of / joint_beam_noun：要重建或已删除的关节（FIXING / SJOI / PJOI）若是某根梁的 JOIS / JOIE 关节、CREF 又指着那根梁，那根梁一并重建（梁建模时从关节取负体扣自己的端头，elmodl::collect_joint_negatives）。 docs/2026-09-04_model-cascade-update-inventory.md 第 12 类。",
-        "plan_line": "units regen=2 remove=0（这一窗的候选：~SJ-FR1-SC2 CACHID；~SJ-FR1-SC2-SN1-SJ1 SPAMAP,SPRE）",
+        "why": "e3d-model src/increment.rs nearest_unit：改动上卷到最近的模型单元（含自身）。 e3d-model src/increment.rs joint_consumer_of / joint_beam_noun：要重建或已删除的关节（FIXING / SJOI / PJOI）若是某根梁的 JOIS / JOIE 关节、CREF 又指着那根梁，那根梁一并重建（梁建模时从关节取负体扣自己的端头，elmodl::collect_joint_negatives）。 e3d-model src/increment.rs member_chain_host_of（gen-model#150 / #156，e3d-model@80e366d）：SNOD 名下带目录正体的 SJOI 是挂着它的宿主型钢 SCTN 成员链上的刀源（elmodl::collect_member_joint_negatives），SJOI 变动时宿主型钢一并重建以同步螺栓孔。 docs/2026-09-04_model-cascade-update-inventory.md 第 12 类。",
+        "plan_line": "units regen=3 remove=0（cascades=2；这一窗的候选：~SJ-FR1-SC2 CACHID；~SJ-FR1-SC2-SN1-SJ1 SPAMAP,SPRE）",
         "geometry": "三件都变：关节自己换成左上端板的图形；被接的横杆端头的刀口跟着变（面片 8 → 10 个多边形）；宿主立杆上按关节打的两个贯穿螺栓孔没了（4 个内环 → 0，面片 24 → 28 个多边形）。"
       },
-      "status": "known_gap",
-      "known_gap": {
+      "status": "verified",
+      "known_gap": null,
+      "fixed_by": "gen-model#156 / #150（e3d-model@80e366d member_chain_host_of，已合入主线 2418032c9）",
+      "was_known_gap": {
         "now": "r6 回放实测（07:10，t2-j2-sjoi-spre-parity）：规划点名关节与横杆两件，宿主立杆不点名（候选里宿主只有 E3D 盖的 CACHID 戳，归 cache_stamp；规划里没有「SJOI → 挂着它的 SCTN」这条腿，GENSEC 那边有 datum_fixing_host_of）。这一窗后端回退成整根重算（kind=regen），所以链尾增量 = 整库全量是过的——少点名宿主只有在根走单元路（按点名的件重建）时才会让宿主上的螺栓孔停在旧处，这一窗没有照出来。",
         "draft": "agents/T2/drafts/new-issue-sjoi-host-not-rebuilt.md",
         "old_planner_reading": "11-08 那版不带元数据门的规划探针在这一窗点名 3 件（含宿主）——是靠那个戳碰上的，不是认得这条依赖。"
@@ -108,13 +112,15 @@
         "e3d_run": "pass",
         "e3d_rvm": "pass",
         "net_window": "pass",
-        "replay": "r6：规划点名 2 件（关节、横杆；宿主只有戳、不点名）；整根重算后几何差 1 件（关节），行数 3 → 3；链尾增量 = 整库全量过（07:10 在自己的快照上、07:55 在 T0 的终稿上各跑一遍，数字相同）",
+        "replay": "pass（2026-11-21 t5-t2-joint2-3gaps-verify 实跑通过，主线 96a8c4d57 含 #150/#156 member_chain_host_of，真实 E3D 3.1 归档 ams8000_0001.t2j2 1347→1349 apply / 1349→1352 restore）：候选 3（cache_stamp=1、rolled_up=1）、cascades=2、units regen=3 remove=0（关节 SJ1 + 横杆 SC1 + 宿主立杆 SC2 全部点名）；还原 6 根与基线逐行相等，链尾增量 = 整库重建对拍通过",
         "l3": "没跑",
-        "rvm_truth": "被挡住：回放层的对拍工具在带布尔网格的型钢上报缺文件（requests/T2-06）"
+        "rvm_truth": "pass（2026-11-21 t5-t2-joint2-3gaps-verify，PLANT_MESH_DIR 已解除 T2-06 布尔网格阻塞）：/AIOS-SUITE-T2-J2-SJ 基线（02-export）、apply（05-export，SC2 螺栓孔消除 + SC1 端切变更 + SJ1 端板切换）与 restore（07-export）三态 4/4 件全过，L3 平移 ≤ 0.002 mm / AABB ≤ 0.005 mm，L4 表面 p95 ≤ 0.016 mm / Hausdorff ≤ 0.023 mm"
       },
       "replay": {
-        "case": "t2-j2-sj-a-explore / t2-j2-sjoi-spre-parity",
-        "r6": "r6：规划点名 2 件（关节、横杆；宿主只有戳、不点名）；整根重算后几何差 1 件（关节），行数 3 → 3；链尾增量 = 整库全量过（07:10 在自己的快照上、07:55 在 T0 的终稿上各跑一遍，数字相同）"
+        "case": "t5-t2-joint2-3gaps-verify / t2-j2-sj-a-explore / t2-j2-sjoi-spre-parity",
+        "r6": "r6（不含 #150/#156）：规划点名 2 件（关节、横杆；宿主只有戳、不点名）；整根重算后几何差 1 件（关节），行数 3 → 3；链尾增量 = 整库全量过",
+        "main": "pass（2026-11-21 t5-t2-joint2-3gaps-verify，主线 96a8c4d57）：apply/restore 均为 cascades=2、units regen=3 remove=0（含宿主立杆 SC2）；三态 E3D 3.1 RVM L1–L4 对拍 4/4 PASS（p95 ≤ 0.016 mm / Hausdorff ≤ 0.023 mm）；还原逐行相等且链尾整库重建对拍通过",
+        "fixed": "gen-model#156 / #150（e3d-model@80e366d member_chain_host_of，已合入主线 2418032c9）"
       }
     },
     {
@@ -1131,12 +1137,8 @@
         "plan_line": "units regen=1 remove=0（这一窗的候选：~LJ-FR1-PN4 CACHID；~LJ-FR1-PN4-PJ1 DESP,SPAMAP,UNIPAR）",
         "geometry": "被切的型钢下端长出 50.00 mm（刀高 200 → 100，切掉的那一段从 100 变成 50）；主关节自己没有图元。"
       },
-      "status": "known_gap",
-      "known_gap": {
-        "now": "r6 回放实测（07:45，t2-j2-pj-lj-d-explore）：一件都不点名（候选 2 全进 no_model）。含 #149 的版本上这一窗还没跑（同族的 -mixed、-become 已经与期望相同）。这只关节所在的生成根仍进重算名单、子计划是空的而整根重算——结果对，是靠回退，不是认得这条依赖；同根的另一根型钢会被白建一遍。",
-        "draft": "output/flow-next-20261111/comments/new-issue-joint-without-unit-cascade.md",
-        "draft_note": "这张票已经开出来：gen-model #149，修复 11-12 05:03 并进了主线（vendor e3d-model b53884ca7）。r6 和 05:03 之前编的程序都不含它——在那些版本上规划少点名；含 #149 的版本上规划点名应当与期望相同。结果层面，这些根在回放里都回退成整根重算，两边都对。"
-      },
+      "status": "verified",
+      "known_gap": null,
       "evidence": "T2/20261112-051355-joint2-pj-lj-d",
       "replay_windows": {
         "apply": [
@@ -1180,13 +1182,21 @@
         "e3d_run": "pass",
         "e3d_rvm": "pass",
         "net_window": "pass",
-        "replay": "r6（不含 #149）：规划一件都不点名（候选 2 全进 no_model）；整根回退重算后几何差 1 件（被切的型钢），结果对",
+        "replay": "pass（2026-11-21 t5-t2-joint2-3gaps-verify 实跑通过，主线 96a8c4d57 含 #149 loose_joint_consumer_of，真实 E3D 3.1 归档 ams8000_0001.t2j2 1353→1355 apply / 1355→1358 restore）：候选 3（cache_stamp=1、rolled_up=1）、cascades=1、units regen=1 remove=0（被切型钢 SC3）；几何差 moved=1/0/0（样本 24384_33780），行数 2 → 2，还原 6 根逐行相等且链尾整库重建对拍通过",
         "l3": "没跑",
-        "rvm_truth": "被挡住：回放层的对拍工具在带布尔网格的型钢上报缺文件（requests/T2-06）"
+        "rvm_truth": "pass（2026-11-21 t5-t2-joint2-3gaps-verify，PLANT_MESH_DIR 已解除 T2-06 布尔网格阻塞）：/AIOS-SUITE-T2-J2-LJ 基线（03-export）、apply（09-export，SC3 下端长出 50 mm）与 restore（11-export）三态 2/2 件全过，L3 平移 0.000 mm / AABB ≤ 0.004 mm，L4 表面 p95 ≤ 0.004 mm / Hausdorff ≤ 0.018 mm"
       },
       "replay": {
-        "case": "t2-j2-pj-lj-d-explore / t2-j2-loose-desp-rvm",
-        "r6": "r6（不含 #149）：规划一件都不点名（候选 2 全进 no_model）；整根回退重算后几何差 1 件（被切的型钢），结果对"
+        "case": "t5-t2-joint2-3gaps-verify / t2-j2-pj-lj-d-explore / t2-j2-loose-desp-rvm",
+        "r6": "r6（不含 #149）：规划一件都不点名（候选 2 全进 no_model）；整根回退重算后几何差 1 件（被切的型钢），结果对",
+        "main": "pass（2026-11-21 t5-t2-joint2-3gaps-verify，主线 96a8c4d57）：apply/restore 均为 cascades=1、units regen=1 remove=0，moved=1/0/0（24384_33780）；三态 E3D 3.1 RVM L1–L4 对拍 2/2 PASS（p95 ≤ 0.004 mm / Hausdorff ≤ 0.018 mm）；还原逐行相等且链尾整库重建对拍通过",
+        "fixed": "gen-model#149（e3d-model@b53884ca7 loose_joint_consumer_of，11-12 05:03 已合入主线；r6 不含）"
+      },
+      "fixed_by": "gen-model#149（e3d-model@b53884ca7，11-12 05:03 已合入主线；r6 不含）",
+      "was_known_gap": {
+        "now": "r6 回放实测（07:45，t2-j2-pj-lj-d-explore）：一件都不点名（候选 2 全进 no_model）。含 #149 的版本上这一窗还没跑（同族的 -mixed、-become 已经与期望相同）。这只关节所在的生成根仍进重算名单、子计划是空的而整根重算——结果对，是靠回退，不是认得这条依赖；同根的另一根型钢会被白建一遍。",
+        "draft": "output/flow-next-20261111/comments/new-issue-joint-without-unit-cascade.md",
+        "draft_note": "这张票已经开出来：gen-model #149，修复 11-12 05:03 并进了主线（vendor e3d-model b53884ca7）。r6 和 05:03 之前编的程序都不含它——在那些版本上规划少点名；含 #149 的版本上规划点名应当与期望相同。结果层面，这些根在回放里都回退成整根重算，两边都对。"
       }
     },
     {
@@ -1321,12 +1331,8 @@
         "plan_line": "units regen=1 remove=0（这一窗的候选：~LJ-FR1-PN4 CACHID,NPOS,SPAMAP；~LJ-FR1-PN4-PJ1 SPAMAP）",
         "geometry": "被切的型钢下端缩短 30.00 mm（刀跟着节点上移 30）；主关节自己没有图元（组原点挪 30）。"
       },
-      "status": "known_gap",
-      "known_gap": {
-        "now": "按现行规则推演（r6 上这一窗还没回放；含 #149 的版本上也还没跑）：一件都不点名（PNOD 名下没有带目录正体的主关节，不算现算标架宿主）。同上靠整根回退才对。",
-        "draft": "output/flow-next-20261111/comments/new-issue-joint-without-unit-cascade.md",
-        "draft_note": "这张票已经开出来：gen-model #149，修复 11-12 05:03 并进了主线（vendor e3d-model b53884ca7）。r6 和 05:03 之前编的程序都不含它——在那些版本上规划少点名；含 #149 的版本上规划点名应当与期望相同。结果层面，这些根在回放里都回退成整根重算，两边都对。"
-      },
+      "status": "verified",
+      "known_gap": null,
       "evidence": "T2/20261112-052135-joint2-lj-e",
       "replay_windows": {
         "apply": [
@@ -1370,9 +1376,20 @@
         "e3d_run": "pass",
         "e3d_rvm": "pass",
         "net_window": "pass",
-        "replay": "draft（等回放配方）",
+        "replay": "pass（2026-11-21 t5-t2-joint2-3gaps-verify 实跑通过，主线 96a8c4d57 含 #149 carries_primary_joints + loose_joint_consumer_of，真实 E3D 3.1 归档 ams8000_0001.t2j2 1358→1361 apply / 1361→1364 restore）：候选 3（cache_stamp=1、rolled_up=1）、cascades=2、units regen=1 remove=0（被切型钢 SC3）；几何差 moved=1/0/0（样本 24384_33780），行数 2 → 2，还原 6 根逐行相等且链尾整库重建对拍通过",
         "l3": "没跑",
-        "rvm_truth": "没跑（要 r6 对改后的库生成）"
+        "rvm_truth": "pass（2026-11-21 t5-t2-joint2-3gaps-verify，PLANT_MESH_DIR 已解除 T2-06 布尔网格阻塞）：/AIOS-SUITE-T2-J2-LJ 基线（03-export）、apply（13-export，SC3 下端缩短 30 mm）与 restore（15-export）三态 2/2 件全过，L3 平移 0.000 mm / AABB ≤ 0.004 mm，L4 表面 p95 ≤ 0.004 mm / Hausdorff ≤ 0.018 mm"
+      },
+      "replay": {
+        "case": "t5-t2-joint2-3gaps-verify",
+        "main": "pass（2026-11-21 t5-t2-joint2-3gaps-verify，主线 96a8c4d57）：apply/restore 均为 cascades=2、units regen=1 remove=0，moved=1/0/0（24384_33780）；三态 E3D 3.1 RVM L1–L4 对拍 2/2 PASS（p95 ≤ 0.004 mm / Hausdorff ≤ 0.018 mm）；还原逐行相等且链尾整库重建对拍通过",
+        "fixed": "gen-model#149（e3d-model@b53884ca7 carries_primary_joints + loose_joint_consumer_of，11-12 05:03 已合入主线；r6 不含）"
+      },
+      "fixed_by": "gen-model#149（e3d-model@b53884ca7，11-12 05:03 已合入主线；r6 不含）",
+      "was_known_gap": {
+        "now": "按现行规则推演（r6 上这一窗还没回放；含 #149 的版本上也还没跑）：一件都不点名（PNOD 名下没有带目录正体的主关节，不算现算标架宿主）。同上靠整根回退才对。",
+        "draft": "output/flow-next-20261111/comments/new-issue-joint-without-unit-cascade.md",
+        "draft_note": "这张票已经开出来：gen-model #149，修复 11-12 05:03 并进了主线（vendor e3d-model b53884ca7）。r6 和 05:03 之前编的程序都不含它——在那些版本上规划少点名；含 #149 的版本上规划点名应当与期望相同。结果层面，这些根在回放里都回退成整根重算，两边都对。"
       }
     },
     {
