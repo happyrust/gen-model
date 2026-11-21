@@ -825,6 +825,9 @@ pub(crate) async fn start_agent_with_guard(
         Some(_) => shared.agent_log(LogLevel::Warn, "mock_ping_schema 只在模拟数据时有效：这是真实后端，不理它"),
         None => {}
     }
+    for n in &shared.cfg.watchdog.notes {
+        shared.agent_log(LogLevel::Warn, n.clone());
+    }
 
     // 先起事件泵，让快照通道处于活跃状态；在开始接 HTTP 连接前执行崩溃恢复 `recover()` 与 7 天清理 GC
     let pump = tokio::spawn(pump(shared.clone(), shared.default_site.clone(), stream, shutdown_rx.clone()));

@@ -37,6 +37,7 @@ pub mod upgrade_http;
 pub mod upgrade_key;
 pub mod upgrade_run;
 pub mod upgrade_store;
+pub mod watchdog;
 
 pub use backend::*;
 pub use config::AgentConfig;
