@@ -21,10 +21,10 @@ pub const RECENT_MAX: usize = 20;
 pub const SAVED_VERSION: u32 = 1;
 
 /// 守护交的任务、记的审计里写的发起人。
-pub const BY: &str = "守护";
+pub const BY: &str = proto::WATCHDOG_BY;
 
 /// 守护做的事不是哪个请求来的：任务的来源、审计的 `from_ip` 都写它。
-pub const FROM: &str = "local";
+pub const FROM: &str = proto::WATCHDOG_FROM;
 
 /// `agent.toml` 的 `[watchdog]` 一节（规范 045 Q2），都可以不写。
 #[derive(Clone, Debug, PartialEq)]
@@ -136,6 +136,17 @@ impl Phase {
             Phase::Paused => "paused",
         }
     }
+
+    pub fn wire(self) -> proto::WatchdogState {
+        match self {
+            Phase::Idle => proto::WatchdogState::Idle,
+            Phase::Suspect => proto::WatchdogState::Suspect,
+            Phase::Waiting => proto::WatchdogState::Waiting,
+            Phase::Blocked => proto::WatchdogState::Blocked,
+            Phase::Restarting => proto::WatchdogState::Restarting,
+            Phase::Paused => proto::WatchdogState::Paused,
+        }
+    }
 }
 
 /// 一次自动重启的结果。
@@ -167,6 +178,18 @@ pub struct Record {
     pub result_text: String,
 }
 
+impl Record {
+    pub fn wire(&self) -> proto::WatchdogRestart {
+        let result = match self.result {
+            Outcome::Running => proto::WatchdogResult::Running,
+            Outcome::Ok => proto::WatchdogResult::Ok,
+            Outcome::Failed => proto::WatchdogResult::Failed,
+            Outcome::Unknown => proto::WatchdogResult::Unknown,
+        };
+        proto::WatchdogRestart { at: self.at.clone(), service: self.service, pid: self.pid, job_id: self.job_id, result, result_text: self.result_text.clone() }
+    }
+}
+
 /// 暂停：从什么时候、为什么。存盘，代理重启以后还是暂停（规范 Q7）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Paused {
@@ -192,6 +215,26 @@ pub struct View {
     pub enabled: bool,
     pub services: Vec<SvcStatus>,
     pub recent: Vec<Record>,
+}
+
+impl View {
+    /// 快照里的 `watchdog` 一节。
+    pub fn wire(&self) -> proto::WatchdogView {
+        let services = self
+            .services
+            .iter()
+            .map(|s| proto::WatchdogService {
+                service: s.service,
+                state: s.phase.wire(),
+                reason: s.reason.clone(),
+                restarts_in_window: s.restarts_in_window,
+                paused: s.paused.is_some(),
+                paused_reason: s.paused.as_ref().map(|p| p.why.clone()).unwrap_or_default(),
+                last: s.last.as_ref().map(Record::wire),
+            })
+            .collect();
+        proto::WatchdogView { enabled: self.enabled, services }
+    }
 }
 
 /// `<站点根>\run\gui\watchdog.json` 的内容（规范 Q7）。窗口里的次数不存，代理重启以后从头数。
@@ -964,6 +1007,31 @@ mod tests {
         w.set_enabled(true);
         assert_eq!(w.view(c.at(4).mono).services[2].paused, None);
         assert_eq!(restarts(&w.observe(&down, &c.at(4))), vec![SvcName::RsServer]);
+    }
+
+    #[test]
+    fn the_snapshot_section_carries_the_state_the_pause_and_the_last_restart() {
+        let c = clock();
+        let down = sample(gone(healthy(), SvcName::RsServer));
+        let mut w = Watchdog::new(quick());
+        drive_into_pause(&mut w, SvcName::RsServer, &down, &c);
+
+        let v = w.view(c.at(2).mono).wire();
+        assert!(v.enabled);
+        assert_eq!(v.services.iter().map(|s| s.service).collect::<Vec<_>>(), SvcName::ALL.to_vec());
+        let rs = v.service(SvcName::RsServer).unwrap();
+        assert_eq!((rs.state, rs.paused, rs.restarts_in_window), (proto::WatchdogState::Paused, true, 1));
+        assert_eq!(rs.paused_reason, "10 分钟里自动重启了 1 次还是不行");
+        assert_eq!(rs.reason, rs.paused_reason);
+        let last = rs.last.as_ref().unwrap();
+        assert_eq!((last.service, last.job_id, last.result, last.result_text.as_str()), (SvcName::RsServer, 1, proto::WatchdogResult::Failed, "退出码 1"));
+        let db = v.service(SvcName::Database).unwrap();
+        assert_eq!((db.state, db.paused, db.paused_reason.as_str(), db.last.is_none()), (proto::WatchdogState::Idle, false, "", true));
+
+        w.set_enabled(false);
+        let v = w.view(c.at(3).mono).wire();
+        assert!(!v.enabled);
+        assert!(v.services.iter().all(|s| s.state == proto::WatchdogState::Idle), "关了都回 idle");
     }
 
     #[test]

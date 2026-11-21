@@ -470,13 +470,14 @@ impl Shared {
         };
         let notice_seq = lock(&site.notices).newest();
         let log_heads = lock(&site.logs).heads();
+        let watchdog = Some(lock(&site.watchdog).view(Instant::now()).wire());
         let seq = {
             let mut s = write(&site.snap);
             if s.stack.is_none() {
                 return;
             }
             s.seq += 1;
-            let x = Extras { agent_version: AGENT_VERSION, instance: &self.instance, active: active.as_ref(), last: last.as_ref(), notice_seq, log_heads };
+            let x = Extras { agent_version: AGENT_VERSION, instance: &self.instance, active: active.as_ref(), last: last.as_ref(), notice_seq, log_heads, watchdog };
             let assembled = state::assemble(&s, &x);
             s.snapshot = assembled;
             s.seq
@@ -1194,6 +1195,7 @@ fn settle_watchdog(sh: &Shared, site: &Site) {
     } else {
         sh.agent_log(LogLevel::Warn, format!("{}服务守护：任务 {id} 没把{}起来：{text}", site.tag(), svc.title()));
     }
+    sh.publish(site);
 }
 
 /// 守护交的任务结束得怎么样：做完、退出码 0 才算起好了；别的退出码、后端没接、取消、没等到结果都算没起来。
