@@ -218,13 +218,14 @@
 
 ## 阶段 E — W5 桌面面板（任务级，开工前再细化）
 
-- [ ] **T215 — 桌面面板：开关、一句、恢复（SC-7）**
+- [x] **T215 — 桌面面板：开关、一句、恢复（SC-7）**
   - **Acceptance**:
     - `data/remote.rs` 读能力名和快照的 `watchdog`；`model.rs` 放进模型；`app.rs` 服务表里出同样的一句、开关、「恢复」。
     - 直连模式不出；连老代理不出。文案和网页一样。
   - **Verify**: Rust 测试（`remote.rs` 解析的单测）；对着模拟代理手看一次。
   - **Files**: `deploy-dash/src/data/remote.rs`、`deploy-dash/src/model.rs`、`deploy-dash/src/app.rs`
   - **Depends**: T211 · **Size**: M
+  - 实际：`model.rs` 加 `Watchdog`、`SvcWatch`、`WatchRestart` 等类型和纯函数 `watch_line`，文案照网页 `watchdogLine`：开关关着且进程不在写「自动重启关着」；暂停写「自动重启已暂停」标黄；依赖停着写代理给的原因到「不自动重启」为止，标黄；怀疑、等待、正在起写「自动重启：确认中／等待中／正在起」；其余有最近一次就写「HH:MM 自动重启：已起好」，没起来且服务还没好才标黄；原因、怎么恢复、完整时刻、进程号、任务号和代理的原话都在悬停提示里。`StackSnapshot.watchdog` 只在代理报了 `watchdog.v1` 时给（`remote.rs` 按能力名过滤），直连、模拟数据、老代理都是 `None`，开关、那一句、恢复项都不出。`data/mod.rs` 加 `Command::SetWatchdog`、`ResumeWatchdog`，`remote.rs` 走 `PUT /v1/watchdog`、`POST /v1/watchdog/resume`；没做成的提示和网页 `actErrText` 一样（「打开自动重启没做成：…」），恢复成功提示「rs-server 恢复自动重启了：进程不在时接着替它起」。`ui/services.rs`：开关放在服务表表头右端（桌面没有服务区标题），拿不到状态时置灰；那一句在状态格下面，一行写不下省略；行 ⋮ 菜单在开关开着、这个服务暂停时多「恢复自动重启」，拿不到状态置灰。Rust 测试加 6 条（`watch_line` 4 条；`remote.rs` 2 条：没报能力名的代理不给守护、快照解析，开关和恢复发的请求和提示），全部通过（199 + 175）。带界面的 exe 重编回 `target/debug/deploy-dash.exe`。对着 `deploy-agent-dev --mock` 手看：悬停开关有说明；在面板上点关，代理随即关，注入 rs-server 退出后一直红、写「自动重启关着」，再点开约 2 秒起回来；注入「起不来」后约 2 分钟暂停，那一句标黄，菜单里点「恢复自动重启」有成功提示、代理解除暂停。手看时发现那一句的悬停提示不限宽，一百多字一整行冲出窗口，改成限宽 520 折行（0d65f7c37）。截图 d1–d10（`plant-ui/.agent-tmp/shots-045-t215`）。
 
 **检查点 E**: 手看过；Rust 测试过；带界面的 exe 重编回去了。
 
