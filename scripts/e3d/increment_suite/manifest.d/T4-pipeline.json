@@ -302,13 +302,14 @@
       "evidence": "T4/20261112-043232-cases1",
       "plan_check": "0 个设计候选，只有记账记录被改",
       "replay": [
-        "t4-stamp-claim"
+        "t4-stamp-claim",
+        "t5-w3-claim-verify"
       ],
       "layers": {
-        "macro": "pass（2026-11-12 04:33，13 条腿一批跑通）",
+        "macro": "pass（2026-11-21 t4-w3-recheck 实跑通过，8000: 1368→1369，exit_status=0 / forced_after_done=false，Lclm false→true→false；此前 2026-11-20 l3x-t4-w3-claim 因驱动器 5s 宽限 forced_after_done 提前结束进程导致 QUIT 尾记账会话未落盘）",
         "e3d_rvm": "没做（等 T0 的对拍配方）",
         "plan_offline": "核过（agents/T4/plan-check/summary.tsv，程序是 11-08 编的规划器对拍程序）",
-        "replay": "t4-stamp-claim：过，零单元",
+        "replay": "pass（2026-11-21 t5-w3-claim-verify 实跑通过，主线 96a8c4d57，ams8000_0001.w3 1368→1369）：candidates=1（no_model=1）、cascades=0、units regen=0、touched=0、advance=994，EQ-CLM（24384/33798）与对照根回执均 AlreadyAvailable（24 ms）且记录与基线逐行相等；原 t4-stamp-claim 亦过",
         "l3": "没跑（等隔离后端）"
       },
       "registration": "A06"
@@ -339,13 +340,14 @@
       "evidence": "T4/20261112-043232-cases1",
       "plan_check": "两条腿都是 0 个设计候选",
       "replay": [
-        "t4-stamp-claim"
+        "t4-stamp-claim",
+        "t5-w3-claim-verify"
       ],
       "layers": {
-        "macro": "pass（2026-11-12 04:33，13 条腿一批跑通）",
+        "macro": "pass（2026-11-21 t4-w3-recheck 实跑通过，8000: 1369→1370 apply / 1370→1371 restore）",
         "e3d_rvm": "没做（等 T0 的对拍配方）",
         "plan_offline": "核过（agents/T4/plan-check/summary.tsv，程序是 11-08 编的规划器对拍程序）",
-        "replay": "t4-stamp-claim：过，两步都零单元",
+        "replay": "pass（2026-11-21 t5-w3-claim-verify 实跑通过，主线 96a8c4d57，ams8000_0001.w3 1369→1370→1371）：两步均 candidates=1（no_model=1）、cascades=0、units regen=0、touched=0、advance=994，EQ-CLM（24384/33798）与对照根回执均 AlreadyAvailable 且记录与基线逐行相等；原 t4-stamp-claim 亦过",
         "l3": "没跑（等隔离后端）"
       },
       "registration": "A06"
