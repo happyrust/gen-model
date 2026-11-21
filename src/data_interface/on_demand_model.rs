@@ -204,8 +204,9 @@ impl AiosDBManager {
 
     /// 摄入形态的删法（库 + 投影 + 账本，过初始化门）：解出覆盖 `requested_refno` 的生成根，交给删除入口
     /// `projection_removal::remove_subtree` **整根**删——投影与库里的几何按根结算、墓碑直接写库；`inst_relate`
-    /// 与房间边按请求的 PE 子树删，再加上几何行 `anc` 还挂在它下面的已删构件（和它一起删的子件已经
-    /// 没有 `pe_owner` 边）。入口拿的根锁与库级生成锁随返回值一直攥到账本摘完。
+    /// 与房间边按请求的 PE 子树删，再加上几何行 `anc` 还挂在它或这几个根下面的已删构件：和它一起删的
+    /// 子件已经没有 `pe_owner` 边；同一窗口里同根下别的被删子树，行也随这次墓碑没了。入口拿的根锁与
+    /// 库级生成锁随返回值一直攥到账本摘完。
     ///
     /// 读透形态没有 `pe` 可解根、也没有权威库可删，转给 [`Self::clear_projected_scope`]（对请求节点 try-lock
     /// 后只清投影、进 spool 墓碑）。HTTP 入口 `DELETE /model/subtree` 不直接调这里，走
@@ -241,10 +242,11 @@ impl AiosDBManager {
         }
         let lock_roots = roots.iter().map(RefnoEnum::to_pdms_str).collect::<Vec<_>>();
 
-        // 墓碑按同一个 `anc` 删几何行，删完就认不出这些子件了。
+        // 墓碑按根、按同一个 `anc` 删几何行，删完就认不出这些已删构件了。
+        let member_scope = [roots.as_slice(), &[requested_refno]].concat();
         let deleted_members = crate::data_interface::helper::deleted_geometry_members_under_on(
             &SUL_DB,
-            requested_refno,
+            &member_scope,
         )
         .await
         .map_err(|e| e.context(format!("collect deleted members under {requested_refno}")))?;
@@ -1401,7 +1403,12 @@ mod tests {
         assert!(
             body.contains("let mut cleanup = vec![requested_refno];")
                 && body.contains("cleanup.extend(deleted_members);"),
-            "the cleanup scope is the requested refno plus the deleted members found under it: {body}"
+            "the cleanup scope is the requested refno plus the deleted members found under it and its roots: {body}"
+        );
+        assert!(
+            body.contains("let member_scope = [roots.as_slice(), &[requested_refno]].concat();")
+                && body.contains("&member_scope,"),
+            "the tombstone drops every row under the roots, so deleted members are looked up under the roots too: {body}"
         );
         assert!(
             body.contains("tombstone: TombstoneSink::Database"),
