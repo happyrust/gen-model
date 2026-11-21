@@ -8,7 +8,7 @@
 //! deploy-dash.exe --dark                                  深色打开
 //! deploy-dash.exe --selftest --work-dir <目录> --shots-dir <目录>   自动走一遍并截图，写报告后退出（真实模式下走 APS 那套）
 //! deploy-dash.exe --serve --port <端口>                   无窗口跑模拟后端（从 deploy-ui 沿用）
-//! deploy-dash.exe --agent --root <根> [--listen 127.0.0.1:8600] [--mock] [--no-auth] [--takeover <PID>]   无窗口跑 stack 代理
+//! deploy-dash.exe --agent --root <根> [--listen 127.0.0.1:8600] [--mock] [--no-auth] [--takeover <PID>] [--quiet-if-running]   无窗口跑 stack 代理
 //! deploy-dash.exe --agent show-token|rotate-token --root <根>
 //! deploy-dash.exe --agent upgrade-key --root <根> [--rotate|--disable|--id]
 //! deploy-dash.exe --agent open-firewall [--remote-ip <网段>]|install-autostart --root <根> [--apply]   安装类缺省只打印，--apply 才执行
@@ -66,7 +66,7 @@ const USAGE: &str = "用法：
   deploy-dash.exe [--real --stack-root <目录> | --mock] [--scenario healthy|incident|stopped] [--dark] [--direct]
   deploy-dash.exe --selftest [--selftest-via-agent | --selftest-fleet] [--work-dir <目录>] [--shots-dir <目录>]
   deploy-dash.exe --serve --port <端口> [--log-dir <目录>] [--exit-on-stdin-eof]
-  deploy-dash.exe --agent --root <根> [--listen 127.0.0.1:8600] [--mock] [--no-auth] [--takeover <旧PID>]
+  deploy-dash.exe --agent --root <根> [--listen 127.0.0.1:8600] [--mock] [--no-auth] [--takeover <旧PID>] [--quiet-if-running]
   deploy-dash.exe --agent show-token|rotate-token|share-link --root <根> [--listen <局域网IP:端口>] [--no-auth]
   deploy-dash.exe --agent upgrade-key --root <根> [--rotate|--disable|--id]
   deploy-dash.exe --agent open-firewall|install-autostart|uninstall-autostart [--root <根>] [--remote-ip <网段>] [--apply|--dry-run]
@@ -74,7 +74,9 @@ const USAGE: &str = "用法：
   deploy-dash.exe export-sites [--no-token] [--store-dir <配置目录>]
   deploy-dash.exe upgrade --source <目录> (--all | --servers <名字,名字>) [--canary] [--yes] [--json] [--watch]
   deploy-dash.exe --self-test [--agent --root <根>]
-  deploy-dash.exe --version";
+  deploy-dash.exe --version
+
+  --quiet-if-running 只给 --agent：这个根已经有代理在跑时安静地退出，退出码 0、不打印、不写日志（计划任务用）；不带时退出码 2";
 
 #[derive(Default, Debug)]
 #[cfg_attr(not(feature = "remote"), allow(dead_code))]
@@ -106,6 +108,8 @@ struct Args {
     listen: Option<String>,
     no_auth: bool,
     takeover: Option<u32>,
+    /// `--agent` 守护进程模式：这个根已经有代理在跑时安静地退出码 0（计划任务用）。
+    quiet_if_running: bool,
     key_rotate: bool,
     key_disable: bool,
     key_id_only: bool,
@@ -185,6 +189,7 @@ fn parse_args_from(raw: &[String]) -> Result<Args, String> {
             "--root" => a.root = Some(PathBuf::from(next_val("--root", &mut it)?)),
             "--listen" => a.listen = Some(next_val("--listen", &mut it)?),
             "--no-auth" => a.no_auth = true,
+            "--quiet-if-running" => a.quiet_if_running = true,
             "--takeover" => {
                 let v = next_val("--takeover", &mut it)?;
                 let pid: u32 = v.parse().map_err(|_| format!("--takeover 后面要是正整数 PID，收到 {v:?}"))?;
@@ -219,6 +224,9 @@ fn parse_args_from(raw: &[String]) -> Result<Args, String> {
     }
     if a.no_auth && !a.agent {
         return Err("--no-auth 只给 --agent 使用".into());
+    }
+    if a.quiet_if_running && (!a.agent || a.agent_cmd.is_some()) {
+        return Err("--quiet-if-running 只给 --agent 守护进程模式使用".into());
     }
     if a.real && a.mock {
         return Err("--real 和 --mock 不能同时使用".into());
@@ -475,6 +483,7 @@ fn agent_main(args: &Args, exe_dir: &Path) -> i32 {
     if args.no_auth {
         cfg.no_auth = true;
     }
+    cfg.quiet_if_running = args.quiet_if_running;
     let program = std::env::current_exe().unwrap_or_else(|_| exe_dir.join("deploy-dash.exe"));
     match args.agent_cmd.as_deref() {
         Some("show-token") => {
@@ -527,6 +536,20 @@ fn agent_main(args: &Args, exe_dir: &Path) -> i32 {
         }
         None => {}
     }
+
+    // 计划任务每 5 分钟起一次：已经有代理在跑就安静地退，所以在清旧 exe、写日志之前先把锁拿好
+    let quiet_guard = if cfg.quiet_if_running && args.takeover.is_none() {
+        match deploy_agent::acquire_instance(&cfg) {
+            Ok(g) => g,
+            Err(e) if e.downcast_ref::<deploy_agent::AlreadyRunning>().is_some() => return 0,
+            Err(e) => {
+                eprintln!("{e:#}");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
 
     if args.takeover.is_none() && !deploy_agent::handover_pending(&root) {
         cleanup_old_exe();
@@ -581,7 +604,7 @@ fn agent_main(args: &Args, exe_dir: &Path) -> i32 {
             }
         }
     } else {
-        None
+        quiet_guard.map(deploy_agent::TakeoverGuard::Held)
     };
 
     // 接管时拿到的互斥量交给服务端保管（握在这里的话下次交接放不掉，这个代理就再也升级不了）
@@ -1053,6 +1076,15 @@ mod tests {
         assert!(parse("--agent --takeover 0 --root D:\\pkg").unwrap_err().contains("不能为 0"));
         assert!(parse("upgrade-key --root D:\\pkg").unwrap_err().contains("--agent"));
         assert!(parse("--real --mock").unwrap_err().contains("不能同时"));
+    }
+
+    #[test]
+    fn quiet_if_running_is_only_for_the_agent_daemon() {
+        let q = parse("--agent --root D:\\pkg --quiet-if-running").unwrap();
+        assert!(q.agent && q.quiet_if_running);
+        assert!(parse("--quiet-if-running").unwrap_err().contains("--agent"));
+        assert!(parse("--agent show-token --root D:\\pkg --quiet-if-running").unwrap_err().contains("守护进程模式"));
+        assert!(super::USAGE.contains("--quiet-if-running"));
     }
 
     #[test]
