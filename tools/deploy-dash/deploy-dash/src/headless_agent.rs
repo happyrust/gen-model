@@ -1,13 +1,13 @@
 //! 不带界面库的代理 exe：`deploy-dash.exe --agent` 里「真实后端」那一半（代理库 + stack 驱动），不链 GPUI 的窗口和绘制。
 //! 给起不了面板 exe 的老系统用（Windows Server 2012 R2 这类：系统里没有面板 exe 要的 Win10 函数）。
 //!
-//! deploy-dash-agent.exe --root <离线包解开的目录> [--listen 127.0.0.1:8600] [--mock] [--no-auth]
+//! deploy-dash-agent.exe --root <离线包解开的目录> [--listen 127.0.0.1:8600] [--mock] [--no-auth] [--quiet-if-running]
 //! deploy-dash-agent.exe --root <根> --takeover <旧进程PID> [--listen …]   自更新接管模式（U5）
 //! deploy-dash-agent.exe --self-test [--root <根>] [--listen …]           快速健康校验（U5 试跑用）
 //! deploy-dash-agent.exe show-token|rotate-token --root <根>
 //! deploy-dash-agent.exe upgrade-key --root <根> [--rotate|--disable|--id]
 //!
-//! 退出码：0 正常；1 出错；2 这个根上已经有一个代理（或接管超时）。
+//! 退出码：0 正常（带 `--quiet-if-running` 时已经有代理在跑也是 0）；1 出错；2 这个根上已经有一个代理（或接管超时）。
 #![allow(dead_code)]
 
 mod agent_adapter;
@@ -40,13 +40,14 @@ use crate::data::stack::{StackCliDriver, StackOptions};
 use crate::data::{Fixture, StackDriver};
 
 const USAGE_BASE: &str = "用法：
-  deploy-dash-agent --root <离线包解开的目录> [--listen 127.0.0.1:8600] [--mock] [--no-auth] [--takeover <旧PID>]
+  deploy-dash-agent --root <离线包解开的目录> [--listen 127.0.0.1:8600] [--mock] [--no-auth] [--takeover <旧PID>] [--quiet-if-running]
   deploy-dash-agent --self-test [--root <根>] [--listen 127.0.0.1:8600]
   deploy-dash-agent --version
   deploy-dash-agent show-token|rotate-token|share-link --root <根> [--listen <局域网IP:端口>] [--no-auth]
   deploy-dash-agent open-firewall|install-autostart|uninstall-autostart [--root <根>] [--remote-ip <网段>] [--apply|--dry-run]
   deploy-dash-agent upgrade-key --root <根> [--rotate|--disable|--id]   升级密钥（设计 5.9）
-  --no-auth 免令牌：只开放查看，改动照旧要令牌；只在受控内网用";
+  --no-auth 免令牌：只开放查看，改动照旧要令牌；只在受控内网用
+  --quiet-if-running 这个根已经有代理在跑时安静地退出：退出码 0，不打印、不写日志（计划任务用）；不带时退出码 2";
 
 #[cfg(feature = "watch-driver")]
 const USAGE_WATCH: &str = "
@@ -71,6 +72,7 @@ struct ParsedArgs {
     self_test: bool,
     version: bool,
     takeover: Option<u32>,
+    quiet_if_running: bool,
     sub: Option<String>,
     key_rotate: bool,
     key_disable: bool,
@@ -111,6 +113,7 @@ fn parse_args(raw: &[String]) -> Result<Option<ParsedArgs>, String> {
             }
             "--mock" => a.mock = true,
             "--no-auth" => a.no_auth = true,
+            "--quiet-if-running" => a.quiet_if_running = true,
             "--self-test" => a.self_test = true,
             "--version" | "-V" => a.version = true,
             #[cfg(feature = "watch-driver")]
@@ -141,6 +144,9 @@ fn parse_args(raw: &[String]) -> Result<Option<ParsedArgs>, String> {
     }
     if a.takeover.is_some() && a.sub.is_some() {
         return Err("--takeover 不能和子命令一起用".into());
+    }
+    if a.quiet_if_running && a.sub.is_some() {
+        return Err("--quiet-if-running 只在起代理时用".into());
     }
     Ok(Some(a))
 }
@@ -263,6 +269,7 @@ fn run() -> i32 {
     if args.no_auth {
         cfg.no_auth = true;
     }
+    cfg.quiet_if_running = args.quiet_if_running;
     match args.sub.as_deref() {
         Some("show-token") => {
             return match deploy_agent::install::show_token(&cfg) {
@@ -316,6 +323,20 @@ fn run() -> i32 {
         }
         _ => {}
     }
+
+    // 计划任务每 5 分钟起一次：已经有代理在跑就安静地退，所以在清旧 exe、写日志之前先把锁拿好
+    let quiet_guard = if cfg.quiet_if_running && args.takeover.is_none() {
+        match deploy_agent::acquire_instance(&cfg) {
+            Ok(g) => g,
+            Err(e) if e.downcast_ref::<deploy_agent::AlreadyRunning>().is_some() => return 0,
+            Err(e) => {
+                eprintln!("{e:#}");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
 
     if args.takeover.is_none() && !deploy_agent::handover_pending(&root) {
         cleanup_old_exe();
@@ -383,7 +404,7 @@ fn run() -> i32 {
             }
         }
     } else {
-        None
+        quiet_guard.map(deploy_agent::TakeoverGuard::Held)
     };
 
     // 接管时拿到的互斥量交给服务端保管（握在这里的话下次交接放不掉，这个代理就再也升级不了）
@@ -505,6 +526,14 @@ mod tests {
         assert!(fw.apply);
         assert!(parse_args(&["open-firewall".into(), "--apply".into(), "--dry-run".into()]).is_err());
         assert!(parse_args(&["show-token".into(), "--apply".into()]).is_err());
+    }
+
+    #[test]
+    fn quiet_if_running_is_only_for_starting_the_agent() {
+        let q = parse_args(&["--root".into(), "D:\\r".into(), "--quiet-if-running".into()]).unwrap().unwrap();
+        assert!(q.quiet_if_running);
+        assert!(parse_args(&["show-token".into(), "--root".into(), "D:\\r".into(), "--quiet-if-running".into()]).unwrap_err().contains("只在起代理时用"));
+        assert!(usage().contains("--quiet-if-running"));
     }
 
     #[test]

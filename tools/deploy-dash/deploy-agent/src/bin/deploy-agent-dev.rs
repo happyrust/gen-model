@@ -1,7 +1,7 @@
 //! 开发用的代理入口（面板那边和自检对着它跑）：
 //!
 //! ```text
-//! deploy-agent-dev --mock --listen 127.0.0.1:<端口> --root <目录> [--fixture unconfigured|stopped|running_healthy] [--ping-schema <n>]
+//! deploy-agent-dev --mock --listen 127.0.0.1:<端口> --root <目录> [--fixture unconfigured|stopped|running_healthy] [--ping-schema <n>] [--quiet-if-running]
 //! deploy-agent-dev show-token          --root <目录>
 //! deploy-agent-dev rotate-token        --root <目录>
 //! deploy-agent-dev open-firewall       --root <目录> [--listen <地址:端口>] [--program <exe>] [--remote-ip <网段>] [--apply]
@@ -10,7 +10,7 @@
 //! ```
 //!
 //! 安装类子命令缺省只打印、不执行（`--dry-run` 是同义词），加 `--apply` 才真执行。
-//! 退出码：0 正常；1 出错；2 这个安装根已经有一个代理在跑了。
+//! 退出码：0 正常（带 `--quiet-if-running` 时已经有代理在跑也是 0）；1 出错；2 这个安装根已经有一个代理在跑了。
 //! 真实后端（stack.ps1）在 deploy-dash 里（`deploy-dash --agent`），这个开发入口只有 `--mock`。
 
 use std::net::SocketAddr;
@@ -23,7 +23,7 @@ use deploy_agent::proto::FixtureName;
 use deploy_agent::{AgentConfig, AlreadyRunning, run_agent_with_factory};
 
 const USAGE: &str = "用法：
-  deploy-agent-dev --mock --listen 127.0.0.1:<端口> --root <目录> [--fixture unconfigured|stopped|running_healthy] [--ping-schema <n>]
+  deploy-agent-dev --mock --listen 127.0.0.1:<端口> --root <目录> [--fixture unconfigured|stopped|running_healthy] [--ping-schema <n>] [--quiet-if-running]
   deploy-agent-dev show-token          --root <目录>
   deploy-agent-dev rotate-token        --root <目录>
   deploy-agent-dev open-firewall       --root <目录> [--listen <地址:端口>] [--program <exe>] [--remote-ip <网段>] [--apply]
@@ -36,6 +36,7 @@ const USAGE: &str = "用法：
                        192.0.2.10、192.0.2.10-192.0.2.20，多个用逗号隔开；any、/0 这类「不限地址」不收。
   --ping-schema <n>    只在 --mock 下有效：/v1/ping 报协议版本 n（例如 0 冒充老代理，给面板测「版本对不上」那句），
                        别的端点照旧。也可以在 <目录>\\run\\gui\\agent.toml 里写 mock_ping_schema = 0（deploy-dash --agent --mock 用这个）。
+  --quiet-if-running   这个安装根已经有代理在跑时安静地退出：退出码 0，不打印、不写日志（计划任务用）；不带时退出码 2。
 
 退出码：0 正常（只打印也是 0）；1 出错或没做成；2 这个安装根已经有一个代理在跑了。";
 
@@ -52,6 +53,7 @@ struct Args {
     ping_schema: Option<u32>,
     self_test: bool,
     takeover: Option<u32>,
+    quiet_if_running: bool,
 }
 
 /// 解析的结果：照常跑，或者只要看用法。
@@ -77,6 +79,7 @@ fn parse_from(argv: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
         ping_schema: None,
         self_test: false,
         takeover: None,
+        quiet_if_running: false,
     };
     let mut dry_run = false;
     let mut it = argv.into_iter();
@@ -87,6 +90,7 @@ fn parse_from(argv: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
             "--apply" => a.apply = true,
             "--dry-run" => dry_run = true,
             "--self-test" => a.self_test = true,
+            "--quiet-if-running" => a.quiet_if_running = true,
             "--takeover" => {
                 let v = value("--takeover")?;
                 a.takeover = Some(v.parse().map_err(|_| format!("--takeover {v} 不是进程号"))?);
@@ -125,6 +129,9 @@ fn parse_from(argv: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
     }
     if a.ping_schema.is_some() && (a.sub.is_some() || !a.mock) {
         return Err("--ping-schema 只在 --mock 起代理时有效".into());
+    }
+    if a.quiet_if_running && a.sub.is_some() {
+        return Err("--quiet-if-running 只在起代理时用".into());
     }
     Ok(Parsed::Run(a))
 }
@@ -179,6 +186,7 @@ fn run(a: Args) -> anyhow::Result<u8> {
             }
             let mut cfg = config(&a)?;
             cfg.echo_log = true;
+            cfg.quiet_if_running = a.quiet_if_running;
             if a.ping_schema.is_some() {
                 cfg.mock_ping_schema = a.ping_schema;
             }
@@ -253,5 +261,13 @@ mod tests {
         assert!(args("--self-test").self_test);
         assert_eq!(args("--mock --root D:\\r --takeover 1234").takeover, Some(1234));
         assert!(USAGE.contains("--apply") && USAGE.contains("--remote-ip") && USAGE.contains("--ping-schema") && USAGE.contains("mock_ping_schema"));
+    }
+
+    #[test]
+    fn quiet_if_running_is_only_for_starting_the_agent() {
+        assert!(args("--mock --root D:\\r --quiet-if-running").quiet_if_running);
+        assert!(!args("--mock --root D:\\r").quiet_if_running);
+        assert!(parse("show-token --root D:\\r --quiet-if-running").unwrap_err().contains("只在起代理时用"));
+        assert!(USAGE.contains("--quiet-if-running"));
     }
 }

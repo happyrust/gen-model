@@ -60,8 +60,8 @@ pub fn handover_pending(root: &std::path::Path) -> bool {
 
 /// 起代理，一直跑到进程被结束。阻塞当前线程。
 ///
-/// 依次：端口不在保护名单里（含 stack.toml `[guard] protect_ports`）→ 单实例互斥量（已有一个在跑 → 返回
-/// [`AlreadyRunning`]，调用方以退出码 2 退出；若带 `--takeover` 或有交接单则最多等 15 秒接管）→ 起 tokio（2 个工作线程）→ 交由 `server` 监听。
+/// 依次：端口不在保护名单里（含 stack.toml `[guard] protect_ports`）→ 单实例互斥量（见 [`acquire_instance`]；已有一个在跑 → 返回
+/// [`AlreadyRunning`]，调用方以退出码 2 退出；配置了 `quiet_if_running` 时直接返回 `Ok(())`）→ 起 tokio（2 个工作线程）→ 交由 `server` 监听。
 /// 状态随时落盘（任务结果、审计），所以被直接结束（Ctrl+C、任务管理器）也不丢东西；服务归 stack 管，照常跑。
 pub fn run_agent(config: AgentConfig, backend: Box<dyn AgentBackend>) -> anyhow::Result<()> {
     run_agent_with_guard(config, backend, None)
@@ -100,6 +100,29 @@ pub fn run_agent_with_factory(
     }
 }
 
+/// 单实例互斥量，照 [`run_agent`] 的规矩拿：带 `--takeover` 或有交接单时最多等 15 秒接管；配置不要单实例时不拿，给 `None`。
+/// 已经有一个在跑：[`AlreadyRunning`]。
+///
+/// 带 `--quiet-if-running` 的入口在清旧 exe、写自己的日志之前先用它拿好锁，再以 [`TakeoverGuard::Held`] 交给 [`run_agent_with_factory`]：
+/// 计划任务每 5 分钟起一次，已经在跑时一行日志也不留。
+pub fn acquire_instance(config: &AgentConfig) -> anyhow::Result<Option<sys::InstanceGuard>> {
+    if !config.single_instance {
+        return Ok(None);
+    }
+    let names = sys::instance_mutex_names(&config.root);
+    let takeover = has_takeover_flag() || handover_pending(&config.root);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(if takeover { takeover::TAKEOVER_WAIT_SECS } else { 0 });
+    loop {
+        match sys::acquire_single_instance(&names)? {
+            Some(g) => return Ok(Some(g)),
+            None if takeover && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            None => return Err(AlreadyRunning.into()),
+        }
+    }
+}
+
 fn run_inner(
     config: AgentConfig,
     backend: Box<dyn AgentBackend>,
@@ -113,21 +136,11 @@ fn run_inner(
         Some(g)
     } else if guard_later {
         None
-    } else if config.single_instance {
-        let names = sys::instance_mutex_names(&config.root);
-        let takeover = has_takeover_flag() || handover_pending(&config.root);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(if takeover { takeover::TAKEOVER_WAIT_SECS } else { 0 });
-        loop {
-            match sys::acquire_single_instance(&names)? {
-                Some(g) => break Some(g),
-                None if takeover && std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-                None => return Err(AlreadyRunning.into()),
-            }
-        }
     } else {
-        None
+        match acquire_instance(&config) {
+            Err(e) if config.quiet_if_running && e.is::<AlreadyRunning>() => return Ok(()),
+            got => got?,
+        }
     };
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().thread_name("deploy-agent").build()?;
     rt.block_on(async move {
@@ -138,4 +151,66 @@ fn run_inner(
         handle.wait().await;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_root(tag: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("deploy-agent-lib-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// 一个空的根，外加它的单实例互斥量：拿在测试手里，就是「这个根上已经有一个代理在跑」。
+    fn root_with_agent_running(tag: &str) -> (AgentConfig, sys::InstanceGuard) {
+        let mut cfg = AgentConfig::new(empty_root(tag));
+        cfg.listen = std::net::SocketAddr::from(([127, 0, 0, 1], 18697));
+        let held = sys::acquire_single_instance(&sys::instance_mutex_names(&cfg.root)).unwrap().expect("新建的根上不该已经有代理");
+        (cfg, held)
+    }
+
+    fn mock_backend() -> Box<dyn AgentBackend> {
+        Box::new(mock::MockBackend::new(mock::MockOptions::default()))
+    }
+
+    fn leftovers(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(root).unwrap().map(|e| e.unwrap().path()).collect()
+    }
+
+    #[test]
+    fn already_running_is_an_error_without_quiet_if_running() {
+        let (cfg, _held) = root_with_agent_running("loud");
+        let root = cfg.root.clone();
+        let err = run_agent(cfg, mock_backend()).unwrap_err();
+        assert!(err.is::<AlreadyRunning>(), "{err:#}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quiet_if_running_returns_ok_and_leaves_nothing_behind() {
+        let (mut cfg, _held) = root_with_agent_running("quiet");
+        cfg.quiet_if_running = true;
+        let root = cfg.root.clone();
+        run_agent(cfg.clone(), mock_backend()).expect("已经在跑时安静地退");
+        assert_eq!(leftovers(&root), Vec::<std::path::PathBuf>::new(), "不写日志、不建运行目录");
+        assert!(acquire_instance(&cfg).err().is_some_and(|e| e.is::<AlreadyRunning>()), "锁还在原来那个代理手里");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn acquire_instance_takes_the_root_lock_once() {
+        let mut cfg = AgentConfig::new(empty_root("acquire"));
+        let first = acquire_instance(&cfg).unwrap();
+        assert!(first.is_some());
+        assert!(acquire_instance(&cfg).err().is_some_and(|e| e.is::<AlreadyRunning>()));
+        cfg.single_instance = false;
+        assert!(acquire_instance(&cfg).unwrap().is_none(), "不要单实例时不拿");
+        cfg.single_instance = true;
+        drop(first);
+        assert!(acquire_instance(&cfg).unwrap().is_some(), "放了以后又能拿");
+        let _ = std::fs::remove_dir_all(&cfg.root);
+    }
 }

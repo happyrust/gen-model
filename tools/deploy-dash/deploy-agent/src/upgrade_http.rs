@@ -1432,6 +1432,10 @@ where
         if arg == "--no-auth" {
             continue;
         }
+        // 安静退出只管「已经在跑」那一刻，接管起来的代理用不上；带过去的话，换回不认这个参数的老版本时新进程起不来。
+        if arg == "--quiet-if-running" {
+            continue;
+        }
         out.push(arg);
     }
     out.push("--takeover".into());
@@ -1717,6 +1721,12 @@ mod tests {
             !args.iter().any(|a| a == "--no-auth"),
             "免令牌不得跨升级继承: {args:?}"
         );
+    }
+
+    #[test]
+    fn build_takeover_args_drops_quiet_if_running() {
+        let args = build_takeover_args(["--root", "D:\\r", "--quiet-if-running"].into_iter().map(Into::into), 321);
+        assert_eq!(args, vec![std::ffi::OsString::from("--root"), "D:\\r".into(), "--takeover".into(), "321".into()]);
     }
 
     /// 备一个「重启后」的现场：一个被标成 lost 的交接任务、一个 applying 的会话、一张交接单、三份 exe。

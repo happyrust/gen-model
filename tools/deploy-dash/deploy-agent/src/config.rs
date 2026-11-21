@@ -37,6 +37,9 @@ pub struct AgentConfig {
     pub redact_keywords: Vec<String>,
     /// 按安装根取名的单实例互斥量；正式身份和开发 bin 是 true，单测是 false。
     pub single_instance: bool,
+    /// 这个根已经有代理在跑时安静地退（`--quiet-if-running`）：[`crate::run_agent`] 返回 `Ok(())`，不打印、不写日志。
+    /// 计划任务每 5 分钟起一次代理用；缺省 false，照旧返回 [`crate::AlreadyRunning`]（退出码 2）。
+    pub quiet_if_running: bool,
     /// 起来时给令牌文件设 ACL（只给当前账户）；单测可以关掉省时间。
     pub protect_token_file: bool,
     /// 代理自己的日志行同时打到标准输出（开发 bin 用）。
@@ -223,6 +226,7 @@ impl AgentConfig {
             browse_roots: Vec::new(),
             redact_keywords: DEFAULT_REDACT_KEYWORDS.iter().map(|s| s.to_string()).collect(),
             single_instance: true,
+            quiet_if_running: false,
             protect_token_file: true,
             echo_log: false,
             write_agent_log: true,
