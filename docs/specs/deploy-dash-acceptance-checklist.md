@@ -1,7 +1,7 @@
 # 部署监控面板功能验收检查清单
 
 > 2026-11-21 · 静态第二版：只读了代码、文档和提交记录，没有编译，也没有运行。第一版留下的 49 条「待查」已逐条读代码核对完，结论写在各条的「初查」一列，汇总见第 19 节。之后又按第 17 节改了协议文档和旧清单里对不上的几处（只改文档）。11-21 又把待定的事逐条定了口径：只动文档就能定的，改了本文、协议文档、旧清单和安装说明；要改代码的，记成「已定、等运行」（第 19 节）。
-> 被审代码：`refactor` 分支 `f92cc1e89`。审的时候 `tools/deploy-dash` 下没有未提交的改动；之后改的：两份文档 `deploy-dash-proto/PROTOCOL.md`（`378862b59`、`25ba0a499`）和 `docs/INSTALL-remote.zh.md`（`25ba0a499`）；网页四处（`3540a15d2`、`90c61a8d3`、`214739c78`、`0f5ea9648`）和代理一处（`73d58f5c9`），见第 19 节；同一天还在本机隔离环境跑了接口脚本和走查（第 19 节）。
+> 被审代码：`refactor` 分支 `f92cc1e89`。审的时候 `tools/deploy-dash` 下没有未提交的改动；之后改的：两份文档 `deploy-dash-proto/PROTOCOL.md`（`378862b59`、`25ba0a499`）和 `docs/INSTALL-remote.zh.md`（`25ba0a499`）；网页四处（`3540a15d2`、`90c61a8d3`、`214739c78`、`0f5ea9648`）和代理一处（`73d58f5c9`），见第 19 节；同一天还在本机跑了接口脚本、走查和升级端到端，跑升级端到端时覆盖了 `target\debug` 里的共享 exe（第 19 节）。
 
 ## 0. 这份清单怎么来的、怎么用
 
@@ -380,10 +380,10 @@ K-12.2 的合格标准：
 
 第 1、4、5、6 条只动了网页：每件都重新组装了 `deploy-agent/src/dashboard.html`，跑了 `build.js --check` 和网页单测（最后一次 967 条全过）。第 3 条改了代理：经编译锁用 stable 跑了 `cargo test -p deploy-agent`（331 个通过，1 个忽略的是要本机真实 E3D 根目录的手动测试，没有警告）。第 6 条改完以后又重跑了两段走查（见下面表后第二条）。
 
-**11-21 在本机隔离环境跑的自动套件**：
+**11-21 在本机跑的自动套件**（用单独的端口和目录）：
 
 - 环境：模拟代理 `deploy-agent-dev --mock`，听 127.0.0.1:18791，根目录是 `target/test-run/review-c405/mock`（用 `tests/mock-root.ps1` 备好，假的 `stack.ps1` 不起停任何进程；下表的「升级开」指备根目录时带了 `-UpgradeKey`）；无头 Chrome 用自己的资料夹，调试端口 9334。没有起正式服务，没碰 8600、8022、8009 等端口，跑完都关了。
-- 代理是 11:22 随代理测试编出来的，内嵌的页面含第 1、3、4、5 条；重跑走查前又经编译锁只重编了 `deploy-agent-dev`（11:37，含第 6 条）。`tests/` 的脚本注释里写的是 `deploy-dash-agent.exe --mock`，`target\debug` 里那一份是当天 02:43 编的，不含这几处改动；没有重编它，免得覆盖别人的产物。
+- 代理是 11:22 随代理测试编出来的，内嵌的页面含第 1、3、4、5 条；重跑走查前又经编译锁只重编了 `deploy-agent-dev`（11:37，含第 6 条）。`tests/` 的脚本注释里写的是 `deploy-dash-agent.exe --mock`，`target\debug` 里那一份当时是当天 02:43 编的，不含这几处改动，所以走查没用它（后来跑 `upgrade-e2e.ps1` 时被换掉了，见表后最后一条）。
 
 | 套件 | 结果 |
 |---|---|
@@ -392,13 +392,14 @@ K-12.2 的合格标准：
 | `tests/web-walk.js` + `walk.json`（升级开） | 33/33 |
 | `tests/web-walk.js` + `walk2.json`（接着上一段） | 8/8 |
 | `tests/upload-check.ps1`（升级开） | 18 条全过 |
+| `tests/upgrade-e2e.ps1 -Scene suite`（两个真代理听 127.0.0.1:18681–18682，沙盒 `target/test-run/up-e2e`，假的 `stack.ps1`） | 6 个场景全过 |
 
 - 第一次跑 `walk.json` 用的还是跑 `webcheck.ps1` 时那个没开升级的根目录，也没先把模拟代理切到 `running_healthy`，有 5 条失败（3 条在升级弹窗，2 条在站点清单）。按 `67a790e85`、`519ea8cad` 提交说明里的跑法（先停模拟代理再重置根目录、切到 `running_healthy`、浏览器用新资料夹），根目录再带上 `-UpgradeKey`，重跑就全过了，不算产品问题。这个跑法只写在提交说明里，`walk.json` 和 `web-walk.js` 里没写。
 - 第 6 条改完以后，用重编的代理、重置过的根目录（带 `-UpgradeKey`）和新的浏览器资料夹重跑了两段走查：`walk.json` 33/33，`walk2.json` 8/8。给旧代理的说明从「…上已经有站点「plant-stack」」变成了「…上已经有站点「AvevaMarineSample」」，和顶栏、侧栏一致。
 - 走查里看得到这次改的几处：错令牌时提示「令牌无效或已过期，请重新输入」；旧代理的说明里叫「面板服务」，站点名用工程名。
 - 模拟代理给新站点建议的端口 8109/8122/9198/3200，在这台机器上其实正被 `releases/ams-rooms-e2e-20261120` 占着（当天 07:23 起的）。模拟模式不探端口，所以照样建议；真代理会探（`server.rs` 1602 行）。模拟出来的站点不起进程，没有冲突。
+- **跑 `upgrade-e2e.ps1` 时覆盖了共享的 exe**。为它编 exe 时加了 `--target-dir` 想编到单独的目录，但这台机器上的 cargo 不认（提示 `ignoring the configured target directory … this cargo always uses ./target`）。11:47 它把 `tools/deploy-dash/target/debug` 里的 `deploy-dash.exe`（原来是 11-16 编的带界面版，约 60 MB）和 `deploy-dash-agent.exe`（原来是当天 02:43 编的）换成了当前代码编的不带界面版。旧文件在 cargo 的中间目录里也没有，找不回来；要带界面的版本得用 `--features gui` 重编。这台机器上 `--target-dir` 不管用，编什么都会落到 `./target`。
 
 **还要运行才能做的**：
 
-- `tests/upgrade-e2e.ps1`：要 `deploy-dash.exe`，重编会把 `target\debug` 里那一份带界面的 exe 换成不带界面的，得先和用它的人说好。
 - 「真机」条目：要碰真服务器，等你定范围。
