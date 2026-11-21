@@ -1,3 +1,42 @@
+## 2026-11-21
+
+### 父件连同子件一起删时，子件的房间边也清掉
+
+- **为什么**：E3D 把一根支管连同它的构件一起删掉时，数据窗口写入时已经拆掉了子件的 `pe_owner` 边，增量计划又把删除集收敛到
+  最顶端那一个；`delete_model_subtree` 沿 `pe_owner` 只走得到支管自己，构件的 `room_relate` 边就留在库里（几何按生成根、
+  按几何行的 `anc` 删，本来就干净）。房间增量验收里，A01-bran-copy 与 A01-bran-del-member 的还原腿比整库重算多出 36 条
+  和 16 条边，全是随支管一起删掉的构件。查过的接口（元素房间、房间列表成员数、房间树）都过滤已删元素，
+  用户眼下看不到，但残留只增不减，只有整库重算能清。
+- **改**：
+  - 按根删几何之前，先按 `inst_relate` / `tubi_relate` 的 `anc`（走 `idx_*_anc`）找出已软删、几何行还挂着的构件
+    （`helper::deleted_geometry_members_under_on`），和请求节点一起交给 `delete_inst_relate_subtree`，房间边随之清掉。
+    只收 `deleted = true` 的，同一窗口里挪走的活构件不动。
+  - 找的范围是请求节点加上覆盖它的生成根。墓碑按生成根整根删几何：同一窗口里同一根下有两棵被删的子树时
+    （比如一台 EQUI 下的两个 SUBE 各带几何体），第一条清理的墓碑会把第二棵的行一起删掉，轮到第二条时按 `anc` 已经
+    找不回它的子件。
+  - 没用 `pe.owner` 找：那一列没有索引，大库上会整表扫。
+- **套件同批**：`scripts/e3d/increment_suite/room/member_move_apply.mac` 把 EQ-RM 移进 R202 时高度保持 U 6580。原来写
+  U 1000，设备落在 R210 / R310，进不了 6430–6870 那层的 R202，用例期望的「R201 → R202」在几何上不可能。
+  `rvm-truth.json` 的位移随之从 `[8000, 0, -5580]` 改成 `[8000, 0, 0]`。
+- **验证**（cargo 一律经构建锁、`-Jobs 2`）：
+  - `cargo test --lib -- data_interface::helper data_interface::on_demand_model data_interface::model_update_plan`
+    58 过 / 0 失败 / 12 忽略（11 条要连真库或真工程、1 条是手动 SQL 探针），含 `mem://` 库上真跑的
+    `deleted_members_are_found_through_anc_after_owner_edges_are_gone`（两句 `anc` 读都钉了走索引）与
+    `deleted_members_under_the_generation_root_cover_sibling_subtrees`；`cargo check --lib` 通过；改动行 rustfmt 无差异。
+  - 在增量套件的 AMS 私有副本和单独起的后端上（不是正式站点）换修复版复测：A01-bran-copy、A01-bran-del-member、
+    G01-room-member、A02-equi-copy、A01-delete-box、A01-bran-add-member 六条、共 12 条腿，房间边逐条与整库重算一致。
+    那一版只按请求节点找；范围扩到生成根之后没再跑真机：扩大的部分只多清已删构件的边，整库重算里本来就没有这些边。
+    「同一根下两棵被删子树」只由单测看住。
+
+### Spec 045 Phase 3：AMS 落盘站点真机跑完（T027–T033）
+
+- 站点换上 `0.1.50+g421a07ee2788` 后端和新网页包：14 个样本全部 MATCH（都是 `settled=true`），逐行核对 33 行 0 错 0 缺；
+  界面选中一步只发 1 次 `/element/rooms`、不新开 websocket；「还没算完」→ 生成 → 取回工作后页签换成房间列表（SC-006）；
+  读面对拍房间归属比了 187 个，全部一致。
+- 延迟以 70–140 次的大样本为准：p95 18–26 ms，达标。后端刚重启 1–4 分钟内是冷启动、不达标；脚本自己 14 个样本的
+  p95 就是最大值，不拿来判。稳态约 0.5% 的单个请求过 50 ms，没再查。逐条结果见 spec 045 任务清单 T027–T033，证据在
+  `docs/evidence/2026-11-21-element-room-membership/`（不进仓）。
+
 ## 2026-11-20
 
 ### 构件的房间归属由后端回答：`GET /api/v1/element/rooms`（Spec 045，接口文档 §4.13.8）
