@@ -210,6 +210,7 @@
   - **Verify**: 走查过。
   - **Files**: `tests/walk-watchdog.json`（新）或 `tests/walk.json`
   - **Depends**: T213 · **Size**: S
+  - 实际（截图待用户看）：`tests/walk-watchdog.json`（新，40 步）。开关开着注入 rs-server 退出，守护交的启动任务（`by` 守护、写了「进程 N 不在了」）6–7 秒把它起回来，通知「自动重启rs-server」带任务号，那一句「HH:MM 自动重启：已起好」；关掉开关再注入，15 秒后还是红的、写「自动重启关着」；再打开就起回来；注入「起不来」后按缺省退避重试，159 秒暂停，发「rs-server暂停自动重启」警告，那一句「自动重启已暂停」标黄；菜单里「恢复自动重启」点了就恢复、有提示。两处实测这一句不改状态列宽。全部 15 项通过，截图 wd1–wd5（`target/test-run/shots-wd`）。代理要用 `deploy-agent-dev --mock`：`deploy-dash-agent --mock` 走桌面面板的模拟数据，不认 `rs_server_start_fail`。另改：`tests/web-walk.js` 的 `shot` 支持 `sels`（只截这些元素合起来的一块；块在可视区里不开 `captureBeyondViewport`，免得 resize 把菜单关了）；`tests/walk-plantui.json` 注入 rs-server 退出前关掉自动重启、收尾再打开（6 项全过）。看图时改了 T213 的两处样子：那一句改短、不撑宽列（bbe39a839）；最近一次没起来但服务后来好了就不标黄（60533ad71）。
 
 **检查点 D**: 用户看过截图；网页单测、走查过。
 

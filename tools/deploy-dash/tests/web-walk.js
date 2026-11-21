@@ -6,6 +6,7 @@
 //
 // 连一个开着远程调试端口的（无头）Chrome，按场景一步步做；
 // 支持常规操作、typefile、typefileif、setfiles、clicktext、clickif、expect、noexceptions。
+// shot 带 sels（选择器数组）只截这些元素合起来的那一块，四周留 pad（缺省 8）像素；不滚动页面，弹出的菜单不会被滚动关掉。
 // 单步出错记为失败但不中断后续收集；全部断言通过返回退出码 0，有任何失败返回退出码 1。
 // typefile / typefileif 读到的文件内容只送进页面，不打印。
 const fs = require('fs');
@@ -267,7 +268,21 @@ async function main() {
           break;
         case 'shot': {
           const params = { format: 'png' };
-          if (s.full) {
+          if (s.sels) {
+            const box = await evalJs(`(() => {
+              const rs = ${JSON.stringify(s.sels)}.map(q => document.querySelector(q)).filter(e => e && e.getClientRects().length > 0).map(e => e.getBoundingClientRect());
+              if (!rs.length) return null;
+              const l = Math.min(...rs.map(r => r.left)), t = Math.min(...rs.map(r => r.top));
+              return { x: l + scrollX, y: t + scrollY, w: Math.max(...rs.map(r => r.right)) - l, h: Math.max(...rs.map(r => r.bottom)) - t, vx: scrollX, vy: scrollY, vw: innerWidth, vh: innerHeight };
+            })()`);
+            if (!box) throw new Error('no element: ' + s.sels.join(', '));
+            const pad = s.pad ?? 8;
+            const x = Math.max(0, box.x - pad), y = Math.max(0, box.y - pad);
+            params.clip = { x, y, width: box.x + box.w + pad - x, height: box.y + box.h + pad - y, scale: 1 };
+            // captureBeyondViewport 会让 Chrome 临时改视口大小、触发 resize，页面就把弹出的菜单关了；要截的块在可视区里就不开
+            const c = params.clip;
+            if (c.x < box.vx || c.y < box.vy || c.x + c.width > box.vx + box.vw || c.y + c.height > box.vy + box.vh) params.captureBeyondViewport = true;
+          } else if (s.full) {
             const m = await send('Page.getLayoutMetrics');
             const cs = m.cssContentSize || m.contentSize;
             params.clip = { x: 0, y: 0, width: cs.width, height: cs.height, scale: 1 };
