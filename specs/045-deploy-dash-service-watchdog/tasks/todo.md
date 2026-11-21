@@ -162,7 +162,7 @@
   - **Depends**: T208 · **Size**: M
   - 实际：协议在新文件 `deploy-dash-proto/src/watchdog.rs`：能力名 `watchdog.v1`，守护的 `by`（「守护」）和 `from`（`local`）也挪到这里、代理改成引用；状态、结果两个枚举带 `Unknown`（新代理多出来的值读成它）；一次重启 `WatchdogRestart`、每个服务一项 `WatchdogService`、快照那一节 `WatchdogView`、三个接口共用的应答 `WatchdogResponse`（那一节加 `recent`）、两个请求体；路径常量 `paths::WATCHDOG`、`paths::WATCHDOG_RESUME`。每个服务的 `last` 和 `recent` 是同一个形状，所以比名单多 `service`、`pid` 两个字段。代理每次发快照都带上 `view()`；守护的任务结果核完马上再发一次，「上次自动重启」不用等下一轮采样。快照里「怀疑、等待」会晚一轮（守护在快照发出以后才看这一轮的样本），交任务、提醒、暂停时都马上再发，所以没动泵的顺序。夹具 `watchdog.json`（后端自动重启过一次、rs-server 暂停、前端怀疑），协议测试加 4 个（夹具往返、老快照没有这一节、未知取值、请求体），守护单测 1 个，接口测试第一个用例加快照一节的断言。
 
-- [ ] **T211 — 开关和恢复的接口（SC-6、Q5）**
+- [x] **T211 — 开关和恢复的接口（SC-6、Q5）**
   - **Acceptance**:
     - `/v1/info` 的能力里有 `watchdog.v1`，每个站点都有。
     - `GET /v1/watchdog`：快照那一节，加最近 20 条。
@@ -173,6 +173,7 @@
   - **Verify**: Rust 测试；接口检查（`webcheck.ps1` 加几行）。
   - **Files**: `deploy-agent/src/server.rs`、`deploy-agent/tests/watchdog_api.rs`、`tests/webcheck.ps1`
   - **Depends**: T210 · **Size**: M
+  - 实际：三个处理函数在 `server.rs`，路由表、`allowed()` 各加两行；带站点的写法和 405 跟着同一张表走，没有另写。能力名排在 `refresh` 后面，默认站点和登记的站点都报。三个接口回的都是 `View::response()`：快照那一节加 `recent`（新的在前）。开关和恢复都是改完判定、记审计、存盘、重发快照才回，回的就是 GET 那份。以前只有执行任务那一处存 `watchdog.json`，现在接口也存，`Site` 加一把异步锁 `watchdog_save`，一次一个：后存的不会被先存的盖掉，接口回话时盘上已经是最新的。恢复：服务名不认识回 400、不记审计（`#[serde(other)]` 读出来的 `unknown` 也算不认识）；没暂停回 200，不存盘、不重发快照，审计结果写 `not_paused`。免令牌只读模式没改代码：两个写接口照现有规矩 401，`GET /v1/watchdog` 算只读查看照样放行。比清单多动了三个文件：`deploy-agent/src/watchdog.rs`（`View::response` 和它的单测断言）、`tests/http_api.rs`（免令牌那条用例加 3 行）、`tests/sites_api.rs`（登记的站点也报能力名；站点 A 关掉开关，默认站点不跟着变；免令牌模式下带站点的两个写接口也拒绝）。接口测试 `watchdog_api.rs` 加 3 个：关掉以后注入 `rs_server_exit`，8 秒内没有守护的任务、服务还是「进程不在」、四个服务都是 `idle`，回的和 GET 一样、回之前已存盘、审计一条；开关在代理重启后照旧，打开以后马上起回来；`max_restarts = 1` 暂停以后，对没暂停的后端点恢复 200 不变，坏请求 400、方法不对 405，用带站点的写法恢复 rs-server：窗口次数清零、盘上 `paused` 空了、审计两条（`not_paused`、`ok`），守护接着起、又暂停。代理测试全过（单元 281、接口 34 + 9 + 7 + 4 + 26 + 12），没有警告。`webcheck.ps1` 加 8 项，对着重新编译的模拟代理跑全过：39 项（原有 31 项没改）。
 
 - [ ] **T212 — `PROTOCOL.md` 加「服务守护」一节；先问：名字（Q9）**
   - **Acceptance**:

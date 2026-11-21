@@ -1,4 +1,5 @@
-//! 服务守护的接口测试（规范 045 T209）：起一个真的代理（模拟后端），从外面注入故障、交任务，看守护交的任务、通知、审计和存盘。
+//! 服务守护的接口测试（规范 045 T209、T211）：起一个真的代理（模拟后端），从外面注入故障、交任务，看守护交的任务、通知、审计和存盘，
+//! 还有开关和恢复的接口。
 //! 照 `http_api.rs` 的搭法；守护调快：连续 2 份快照不在就动手，退避 0、0.2、0.2 秒，2 分钟里最多 3 次。
 //! 模拟后端平时每 2 秒一份快照（起停时每秒一份），等待都按这个留余量。令牌一律是明显的假值。
 
@@ -56,6 +57,10 @@ async fn post(addr: SocketAddr, path: &str, body: &str) -> Resp {
     call(addr, "POST", path, Some(body)).await
 }
 
+async fn put(addr: SocketAddr, path: &str, body: &str) -> Resp {
+    call(addr, "PUT", path, Some(body)).await
+}
+
 // ───────────────────────── 起代理 ─────────────────────────
 
 fn temp_root(tag: &str) -> PathBuf {
@@ -106,6 +111,12 @@ async fn start(root: &Path, fixture: FixtureName, watchdog: WatchdogConfig) -> A
 
 async fn status(addr: SocketAddr) -> proto::StatusSnapshot {
     get(addr, "/v1/status").await.json()
+}
+
+async fn watchdog_view(addr: SocketAddr) -> proto::WatchdogResponse {
+    let r = get(addr, proto::paths::WATCHDOG).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    r.json()
 }
 
 fn state_of(s: &proto::StatusSnapshot, svc: SvcName) -> SvcState {
@@ -202,6 +213,16 @@ fn watchdog_audit(path: &Path) -> Vec<(String, String, Option<u64>)> {
         .collect()
 }
 
+/// 审计里人发来的某个动作的行：（参数, 结果）。
+fn request_audit(path: &Path, action: &str) -> Vec<(serde_json::Value, String)> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    text.lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["action"] == action && v["client"] != BY)
+        .map(|v| (v["args"].clone(), v["result"].as_str().unwrap_or_default().to_string()))
+        .collect()
+}
+
 async fn wait_audit(path: &Path, n: usize, secs: u64) -> Vec<(String, String, Option<u64>)> {
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
@@ -226,6 +247,11 @@ async fn wait_saved(path: &Path, secs: u64, what: &str, ok: impl Fn(&serde_json:
         assert!(Instant::now() < deadline, "{secs} 秒内 {} 里没有{what}", path.display());
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+/// `watchdog.json` 现在的内容。
+fn saved_now(path: &Path) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
 fn act(a: &(String, String, Option<u64>)) -> (&str, &str, Option<u64>) {
@@ -428,5 +454,108 @@ async fn a_pause_is_still_there_after_the_agent_restarts() {
     assert!(watchdog_jobs(b.addr, last).await.is_empty(), "暂停读回来了：不起");
     assert!(watchdog_notices(b.addr).await.is_empty());
     b.h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// SC-6：开关关掉以后注入故障，没有守护的任务，rs-server 一直是「进程不在」。开关记审计，回的、快照里的、盘上的都马上跟着变。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn switched_off_an_exited_service_stays_down() {
+    let root = temp_root("off");
+    let a = start(&root, FixtureName::RunningHealthy, quick()).await;
+    let caps = get(a.addr, "/v1/info").await.json::<proto::AgentInfo>().caps;
+    assert!(caps.iter().any(|c| c == proto::CAP_WATCHDOG), "{caps:?}");
+    let r = put(a.addr, proto::paths::WATCHDOG, r#"{"enabled":false}"#).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v: proto::WatchdogResponse = r.json();
+    assert!(!v.view.enabled && v.view.services.len() == 4 && v.recent.is_empty(), "{v:?}");
+    assert_eq!(watchdog_view(a.addr).await, v, "PUT 回的和 GET 一样");
+    assert!(!status(a.addr).await.watchdog.unwrap().enabled, "快照马上跟着变");
+    assert_eq!(saved_now(&a.saved)["enabled"], false, "回之前已经存盘");
+    assert_eq!(request_audit(&a.audit, "watchdog.set"), vec![(serde_json::json!({ "enabled": false }), "ok".to_string())]);
+
+    inject(a.addr, "rs_server_exit").await;
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert!(watchdog_jobs(a.addr, 0).await.is_empty(), "关着：不起");
+    let s = status(a.addr).await;
+    let rs = s.service(SvcName::RsServer).unwrap();
+    assert_eq!((rs.state, rs.reason_code), (SvcState::Bad, ReasonCode::NotRunning));
+    assert!(s.watchdog.as_ref().unwrap().services.iter().all(|x| x.state == WatchdogState::Idle), "关着都是 idle");
+    assert!(watchdog_notices(a.addr).await.is_empty());
+    a.h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// SC-6：开关在代理重启以后照旧；再打开，守护接着管。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_switch_is_kept_when_the_agent_restarts() {
+    let root = temp_root("switch");
+    let a = start(&root, FixtureName::RunningHealthy, quick()).await;
+    assert_eq!(put(a.addr, proto::paths::WATCHDOG, r#"{"enabled":false}"#).await.status, 200);
+    a.h.shutdown().await;
+
+    let b = start(&root, FixtureName::RunningHealthy, quick()).await;
+    assert!(!watchdog_view(b.addr).await.view.enabled, "代理重启以后还是关着");
+    inject(b.addr, "rs_server_exit").await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(watchdog_jobs(b.addr, 0).await.is_empty(), "关着：不起");
+    let r = put(b.addr, proto::paths::WATCHDOG, r#"{"enabled":true}"#).await;
+    assert!(r.json::<proto::WatchdogResponse>().view.enabled, "{}", r.body);
+    let job = wait_watchdog_job(b.addr, 0, 20).await;
+    assert_eq!(job.args.service, Some(SvcName::RsServer));
+    assert_eq!(wait_job(b.addr, job.id, 20).await.exit_code, Some(0), "打开以后守护接着管");
+    b.h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// SC-4、Q5：暂停以后点恢复：暂停清掉、次数从头数，守护接着管；带站点的写法一样能用。
+/// 没暂停的点恢复回 200、什么都不改；服务名不认识、请求体不对回 400，不记审计；方法不对回 405。最近的记录新的在前。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paused_service_is_resumed_from_the_panel() {
+    let root = temp_root("resume");
+    let a = start(&root, FixtureName::RunningHealthy, WatchdogConfig { max_restarts: 1, ..quick() }).await;
+    inject(a.addr, "rs_server_start_fail").await;
+    wait_notice(a.addr, "rs-server暂停自动重启", 30).await;
+    let first = watchdog_jobs(a.addr, 0).await;
+    assert_eq!(first.len(), 1, "{first:?}");
+    let v = watchdog_view(a.addr).await;
+    let rs = v.view.service(SvcName::RsServer).unwrap();
+    assert_eq!((rs.state, rs.paused, rs.restarts_in_window), (WatchdogState::Paused, true, 1), "{v:?}");
+
+    let r = post(a.addr, proto::paths::WATCHDOG_RESUME, r#"{"service":"backend"}"#).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json::<proto::WatchdogResponse>(), v, "没暂停的：什么都不改");
+    for bad in [r#"{"service":"nginx"}"#, "{}", "不是 JSON"] {
+        assert_eq!(post(a.addr, proto::paths::WATCHDOG_RESUME, bad).await.status, 400, "{bad}");
+    }
+    assert_eq!(call(a.addr, "POST", proto::paths::WATCHDOG, Some("{}")).await.status, 405);
+    assert_eq!(get(a.addr, proto::paths::WATCHDOG_RESUME).await.status, 405);
+
+    let r = post(a.addr, "/v1/sites/AvevaMarineSample/watchdog/resume", r#"{"service":"rs_server"}"#).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let rs = r.json::<proto::WatchdogResponse>().view.service(SvcName::RsServer).cloned().unwrap();
+    // 恢复和回话之间要存盘，这个空里可能正好来一份样本：rs-server 还是起不来，守护从头数到第 1 次。
+    assert!(matches!(rs.state, WatchdogState::Idle | WatchdogState::Suspect), "{rs:?}");
+    assert_eq!((rs.paused, rs.paused_reason.as_str(), rs.restarts_in_window), (false, "", 0));
+    assert_eq!(saved_now(&a.saved)["paused"], serde_json::json!([]), "回之前已经存盘");
+    assert_eq!(
+        request_audit(&a.audit, "watchdog.resume"),
+        vec![(serde_json::json!({ "service": "backend" }), "not_paused".to_string()), (serde_json::json!({ "service": "rs_server" }), "ok".to_string())]
+    );
+
+    // 还是起不来：守护再起一次，又暂停
+    let again = wait_watchdog_job(a.addr, first[0].id, 20).await;
+    assert_eq!(again.args.service, Some(SvcName::RsServer));
+    assert_eq!(wait_job(a.addr, again.id, 20).await.exit_code, Some(1));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let v = loop {
+        let v = watchdog_view(a.addr).await;
+        if v.view.service(SvcName::RsServer).is_some_and(|s| s.paused) {
+            break v;
+        }
+        assert!(Instant::now() < deadline, "10 秒内没再暂停：{v:?}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    assert_eq!(v.recent.iter().map(|r| (r.job_id, r.result)).collect::<Vec<_>>(), vec![(again.id, WatchdogResult::Failed), (first[0].id, WatchdogResult::Failed)], "新的在前");
+    a.h.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
