@@ -203,14 +203,14 @@
   - **Depends**: T211 · **Size**: M
   - 实际：`c2-status.js` 加 `hasWatchdogCap`、`watchdogToggleView`（纯函数：出不出、开没开、置灰的原因——要令牌、拿不到状态、正在读取、状态里没有守护一节、没有令牌只能看）、`renderWatchdogToggle`、`watchdogLine`（纯函数，句子短、长短稳定，细节都在提示里：开关关着且进程不在写「自动重启关着」；暂停写「自动重启已暂停」标黄，提示里写原因、怎么恢复和最近一次；依赖停着写代理给的原因去掉末尾的服务名（「数据库停着，不自动重启」）标黄；怀疑、等待、正在起写「自动重启：确认中／等待中／正在起」，代理给的原因在提示里；其余有最近一次就写「10:12 自动重启：已起好」，没起来且服务还没好才标黄（后来手动起好了就只是历史，不标黄），提示里有完整时刻、进程号、任务号和代理的原话）、`watchdogLineHtml`。这一句放在服务表状态格下面；`renderServices`、`renderEmpty` 画开关；`openSvcMenu` 在开关开着、这个服务暂停时多「恢复自动重启」（恢复不是任务，有任务在跑也能点；没令牌、拿不到状态置灰）。`c3-actions.js` 加 `toggleWatchdog`（`PUT /v1/watchdog`）、`resumeWatchdog`（`POST /v1/watchdog/resume`），401 交给填令牌的框。另改：`i-init.js` 菜单分发、`a-head.html` 这一句的样式（`width:0;min-width:100%` 不参与列宽，句子变了状态列不跳；一行写不下省略）、`deploy-agent/src/dashboard.html`（拼装结果）。网页单测加 50 条（开关 10、一句 22、菜单 8、页面标记 4、开关和恢复发的请求 6），全部 1017 条通过；`build.js --check` 一致。走查截图时发现原来的长句（「03:02 自动重启（任务 #8）：已起好」「自动重启已暂停：原因」）把状态列撑宽、右边几列跟着跳，改成了上面的短句。
 
-- [ ] **T214 — 走查场景；先问：截图**
+- [x] **T214 — 走查场景；先问：截图**
   - **Acceptance**:
     - 走查场景（模拟环境）：注入 rs-server 退出，看到通知和守护的任务，卡片恢复正常；关掉开关再注入，卡片一直红；连续注入到暂停，点恢复。
     - **先问**：截几张图（开关、暂停的一行、恢复菜单）给用户看，按意见改字和样子。
   - **Verify**: 走查过。
   - **Files**: `tests/walk-watchdog.json`（新）或 `tests/walk.json`
   - **Depends**: T213 · **Size**: S
-  - 实际（截图待用户看）：`tests/walk-watchdog.json`（新，40 步）。开关开着注入 rs-server 退出，守护交的启动任务（`by` 守护、写了「进程 N 不在了」）6–7 秒把它起回来，通知「自动重启rs-server」带任务号，那一句「HH:MM 自动重启：已起好」；关掉开关再注入，15 秒后还是红的、写「自动重启关着」；再打开就起回来；注入「起不来」后按缺省退避重试，159 秒暂停，发「rs-server暂停自动重启」警告，那一句「自动重启已暂停」标黄；菜单里「恢复自动重启」点了就恢复、有提示。两处实测这一句不改状态列宽。全部 15 项通过，截图 wd1–wd5（`target/test-run/shots-wd`）。代理要用 `deploy-agent-dev --mock`：`deploy-dash-agent --mock` 走桌面面板的模拟数据，不认 `rs_server_start_fail`。另改：`tests/web-walk.js` 的 `shot` 支持 `sels`（只截这些元素合起来的一块；块在可视区里不开 `captureBeyondViewport`，免得 resize 把菜单关了）；`tests/walk-plantui.json` 注入 rs-server 退出前关掉自动重启、收尾再打开（6 项全过）。看图时改了 T213 的两处样子：那一句改短、不撑宽列（bbe39a839）；最近一次没起来但服务后来好了就不标黄（60533ad71）。
+  - 实际：`tests/walk-watchdog.json`（新，40 步）。开关开着注入 rs-server 退出，守护交的启动任务（`by` 守护、写了「进程 N 不在了」）6–7 秒把它起回来，通知「自动重启rs-server」带任务号，那一句「HH:MM 自动重启：已起好」；关掉开关再注入，15 秒后还是红的、写「自动重启关着」；再打开就起回来；注入「起不来」后按缺省退避重试，159 秒暂停，发「rs-server暂停自动重启」警告，那一句「自动重启已暂停」标黄；菜单里「恢复自动重启」点了就恢复、有提示。两处实测这一句不改状态列宽。全部 15 项通过，截图 wd1–wd5（`target/test-run/shots-wd`）。代理要用 `deploy-agent-dev --mock`：`deploy-dash-agent --mock` 走桌面面板的模拟数据，不认 `rs_server_start_fail`。另改：`tests/web-walk.js` 的 `shot` 支持 `sels`（只截这些元素合起来的一块；块在可视区里不开 `captureBeyondViewport`，免得 resize 把菜单关了）；`tests/walk-plantui.json` 注入 rs-server 退出前关掉自动重启、收尾再打开（6 项全过）。看图时改了 T213 的两处样子：那一句改短、不撑宽列（bbe39a839）；最近一次没起来但服务后来好了就不标黄（60533ad71）。截图交给用户（给的是文件路径），用户按推荐定稿：状态下面用短句，细节在悬停提示里；没有其它改字或改样子的意见。
 
 **检查点 D**: 用户看过截图；网页单测、走查过。
 
