@@ -192,7 +192,7 @@
 
 做法见计划 2.4。
 
-- [ ] **T213 — 网页：开关、每个服务的一句、恢复（SC-7、SC-11）**
+- [x] **T213 — 网页：开关、每个服务的一句、恢复（SC-7、SC-11）**
   - **Acceptance**:
     - 有 `watchdog.v1` 才出，老代理不出。
     - 服务区标题旁的开关；没令牌、只读、连不上时置灰并提示原因；点了走 `PUT`。
@@ -201,6 +201,7 @@
   - **Verify**: 拼装；网页单测（加：开关出不出、各种文案、恢复项出不出）。
   - **Files**: `web/build/c2-status.js`、`web/build/c3-actions.js`、`web/build/b-body.html`、`tests/web-unit.js`
   - **Depends**: T211 · **Size**: M
+  - 实际：`c2-status.js` 加 `hasWatchdogCap`、`watchdogToggleView`（纯函数：出不出、开没开、置灰的原因——要令牌、拿不到状态、正在读取、状态里没有守护一节、没有令牌只能看）、`renderWatchdogToggle`、`watchdogLine`（纯函数：开关关着且进程不在写「自动重启关着」；暂停写「自动重启已暂停：原因」标黄，提示里写怎么恢复和最近一次；依赖停着照代理给的原因标黄；怀疑、等待、正在起写「自动重启 · 原因」；其余有最近一次就写「10:12 自动重启（任务 #57）：已起好」，没起来标黄，提示里有完整时刻和进程号）、`watchdogLineHtml`。这一句放在服务表状态格下面；`renderServices`、`renderEmpty` 画开关；`openSvcMenu` 在开关开着、这个服务暂停时多「恢复自动重启」（恢复不是任务，有任务在跑也能点；没令牌、拿不到状态置灰）。`c3-actions.js` 加 `toggleWatchdog`（`PUT /v1/watchdog`）、`resumeWatchdog`（`POST /v1/watchdog/resume`），401 交给填令牌的框。另改：`i-init.js` 菜单分发、`a-head.html` 这一句的样式（一行写不下省略，宽度有顶）、`deploy-agent/src/dashboard.html`（拼装结果）。网页单测加 44 条（开关 10、一句 16、菜单 8、页面标记 4、开关和恢复发的请求 6），全部 1011 条通过；`build.js --check` 一致。
 
 - [ ] **T214 — 走查场景；先问：截图**
   - **Acceptance**:
