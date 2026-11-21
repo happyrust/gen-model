@@ -367,9 +367,17 @@ pub(crate) fn read_attributes_at(
         file: file.to_path_buf(),
         sesno,
     };
-    let set = service
-        .open_pinned(&pin)
-        .map_err(|error| HistoricalModelError::new("SESSION_NOT_FOUND", format!("{error:#}")))?;
+    let set = service.open_pinned(&pin).map_err(|error| {
+        let text = format!("{error:#}");
+        if crate::fast_model::element_versions::is_source_changed_text(&text) {
+            HistoricalModelError::new(
+                "SOURCE_CHANGED",
+                format!("打开 dbnum {dbnum} 会话 {sesno} 时库文件正在写入，请稍后重试"),
+            )
+        } else {
+            HistoricalModelError::new("SESSION_NOT_FOUND", text)
+        }
+    })?;
     let element = set.element(target);
     let exists = element
         .exists()

@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use aios_core::pdms_types::RefU64;
-use e3d_io::db_element::{DbFilePin, DbSet, template_file_for};
+use e3d_io::db_element::{DbSet, template_file_for};
 use e3d_io::index::IndexCandidate;
 use e3d_io::refno::RefNo;
 use serde::{Deserialize, Serialize};
@@ -354,23 +354,14 @@ impl PinnedSets {
             return Ok(set.clone());
         }
         let started = Instant::now();
-        let set = DbSet::new(self.attlib.clone()).with_element_cache();
-        set.add_db(DbFilePin {
-            file: self.file.clone(),
-            template: self.template.clone(),
-            db_type: Some(self.db_type.clone()),
-            sesno: Some(sesno),
-        })
-        .map_err(|e| {
-            UnitVersionsError::new(
-                "SESSION_NOT_FOUND",
-                format!(
-                    "以会话 {sesno} 打开 dbnum {}（{}）失败: {e}",
-                    self.dbnum,
-                    self.file.display()
-                ),
-            )
-        })?;
+        let set = crate::fast_model::element_versions::open_pinned_session_with_retry(
+            self.attlib.clone(),
+            &self.file,
+            &self.template,
+            &self.db_type,
+            self.dbnum,
+            sesno,
+        )?;
         let set = Arc::new(set);
         self.built += 1;
         self.build_time += started.elapsed();
