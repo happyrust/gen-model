@@ -258,15 +258,17 @@ fn work_items_from_units(
         );
     }
     // 注：删除集在调用方已按「最顶端那个」收敛过（见 `topmost_deleted_refnos`）。
-    // 执行侧 `delete_inst_relate_subtree` 本来就沿 pe_owner 递归整棵子树，子节点
-    // 再单排一条只是把同一棵子树走两遍。
+    // 执行侧 `delete_model_subtree` 按顶端节点收整棵子树（`pe_owner` 边加几何行的
+    // `anc`），子节点再单排一条只是把同一棵子树走两遍。
     items.into_values().collect()
 }
 
 /// 删除集收敛到每棵子树最顶端的那一个。
 ///
-/// `delete_inst_relate_subtree` 沿 `pe_owner` 递归整棵子树，所以父子同时被删时，
-/// 子的那条 `DeleteCleanup` 是纯重复劳动——同一棵子树被收集、级联、清房间边两遍。
+/// 执行侧 `delete_model_subtree` 按顶端节点收整棵子树，所以父子同时被删时，子的那条
+/// `DeleteCleanup` 是纯重复劳动——同一棵子树被收集、级联、清房间边两遍。一起删的子件
+/// 已经没有 `pe_owner` 边（数据窗口写墓碑时拆掉了），执行侧靠几何行的 `anc` 把它们收回来；
+/// 只沿 `pe_owner` 走的话，子件的房间边会留成孤儿。
 /// 一次删掉一个几百件的 EQUI，队列里就会多出几百条互相覆盖的行。
 ///
 /// owner 解不出来时保留该项：宁可多排一条幂等的清理，也不能因为链断了把它漏掉。
