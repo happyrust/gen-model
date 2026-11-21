@@ -5,6 +5,7 @@
 //! [`Watchdog::finished`] 回话。时刻都由调用方给，测试不用真等。
 
 use std::collections::VecDeque;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use deploy_dash_proto as proto;
@@ -15,6 +16,9 @@ use crate::state::dependencies;
 
 /// 面板上留最近几次自动重启（也存盘）。
 pub const RECENT_MAX: usize = 20;
+
+/// `watchdog.json` 的格式版本。
+pub const SAVED_VERSION: u32 = 1;
 
 /// `agent.toml` 的 `[watchdog]` 一节（规范 045 Q2），都可以不写。
 #[derive(Clone, Debug, PartialEq)]
@@ -184,6 +188,28 @@ pub struct View {
     pub recent: Vec<Record>,
 }
 
+/// `<站点根>\run\gui\watchdog.json` 的内容（规范 Q7）。窗口里的次数不存，代理重启以后从头数。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Saved {
+    #[serde(default)]
+    pub v: u32,
+    /// 面板上点过开关才有；没有就跟着 `agent.toml`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub paused: Vec<SavedPause>,
+    #[serde(default)]
+    pub recent: Vec<Record>,
+}
+
+/// 存盘里的一个暂停。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedPause {
+    pub service: SvcName,
+    pub since: String,
+    pub why: String,
+}
+
 /// 一个服务的账。
 #[derive(Clone, Debug, Default)]
 struct Book {
@@ -222,6 +248,8 @@ impl Book {
 pub struct Watchdog {
     cfg: WatchdogConfig,
     enabled: bool,
+    /// 开关在面板上点过：点过的存盘、以它为准；没点过的跟着 `agent.toml`（计划 P10）。
+    enabled_set: bool,
     books: [Book; 4],
     /// 发了 `Restart`、调用方还没回话的服务。
     submitting: Option<SvcName>,
@@ -236,12 +264,57 @@ impl Watchdog {
     pub fn new(cfg: WatchdogConfig) -> Self {
         Watchdog {
             enabled: cfg.enabled,
+            enabled_set: false,
             books: Default::default(),
             submitting: None,
             pending: None,
             recent: VecDeque::new(),
             dirty: false,
             cfg,
+        }
+    }
+
+    /// 带着上次存的东西起来。还在跑的记录改成「不知道」：代理重启过，那个任务这里不追。
+    pub fn restore(cfg: WatchdogConfig, saved: Saved) -> Self {
+        let mut w = Watchdog::new(cfg);
+        if let Some(on) = saved.enabled {
+            w.enabled = on;
+            w.enabled_set = true;
+        }
+        for p in saved.paused {
+            if let Some(i) = p.service.index() {
+                let b = &mut w.books[i];
+                b.set(Phase::Paused, p.why.clone());
+                b.paused = Some(Paused { since: p.since, why: p.why });
+            }
+        }
+        let skip = saved.recent.len().saturating_sub(RECENT_MAX);
+        w.recent = saved
+            .recent
+            .into_iter()
+            .skip(skip)
+            .map(|mut r| {
+                if r.result == Outcome::Running {
+                    r.result = Outcome::Unknown;
+                    r.result_text = "代理重启过，没等到结果".to_string();
+                }
+                r
+            })
+            .collect();
+        w
+    }
+
+    /// 要存盘的东西：开关（点过才写）、暂停的服务、最近的记录。
+    pub fn saved(&self) -> Saved {
+        Saved {
+            v: SAVED_VERSION,
+            enabled: self.enabled_set.then_some(self.enabled),
+            paused: SvcName::ALL
+                .into_iter()
+                .zip(&self.books)
+                .filter_map(|(service, b)| b.paused.as_ref().map(|p| SavedPause { service, since: p.since.clone(), why: p.why.clone() }))
+                .collect(),
+            recent: self.recent.iter().cloned().collect(),
         }
     }
 
@@ -411,6 +484,7 @@ impl Watchdog {
             }
         }
         self.enabled = on;
+        self.enabled_set = true;
         self.dirty = true;
         if !on {
             self.calm();
@@ -471,6 +545,37 @@ impl Watchdog {
         }
         self.dirty = true;
     }
+}
+
+/// 读 `watchdog.json`。文件不在是 `Ok(None)`；读不了、内容不对是 `Err`（一句原因）：调用方写日志、照缺省起来。
+pub fn load(path: &Path) -> Result<Option<Saved>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("读不了 {}：{e}", path.display())),
+    };
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).map(Some).map_err(|e| format!("{} 的内容不对：{e}", path.display()))
+}
+
+/// 写 `watchdog.json`：先写同目录的临时文件，落盘后再换掉正式的那份。中途出事，正式的那份要么是旧的，要么是新的。
+pub fn store(path: &Path, saved: &Saved) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(saved).map_err(|e| format!("生成不了 {}：{e}", path.display()))?;
+    let tmp = path.with_extension("json.tmp");
+    let write = || -> std::io::Result<()> {
+        use std::io::Write;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    };
+    write().map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("写不进 {}：{e}", path.display())
+    })
 }
 
 enum Gate {
@@ -858,5 +963,87 @@ mod tests {
             vec![Action::Restart { svc: SvcName::RsServer, pid: None, why: "进程不在了".into() }],
             "代理起来时它就已经不在了"
         );
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("deploy-agent-watchdog-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn what_is_saved_reads_back_the_same_and_a_new_agent_keeps_the_switch_and_pauses_but_not_the_counts() {
+        let dir = temp_dir("roundtrip");
+        let path = crate::config::site_paths::watchdog_json(&dir);
+        assert_eq!(path, dir.join("run").join("gui").join("watchdog.json"));
+        assert_eq!(load(&path), Ok(None), "文件不在：照缺省");
+
+        let c = clock();
+        let mut w = Watchdog::new(quick());
+        assert_eq!(w.saved(), Saved { v: SAVED_VERSION, ..Saved::default() }, "开关没点过就不写");
+        drive_into_pause(&mut w, SvcName::RsServer, &sample(gone(healthy(), SvcName::RsServer)), &c);
+        w.started(SvcName::Frontend, 2, Some(104), &c.at(3));
+        w.set_enabled(false);
+        let saved = w.saved();
+        assert_eq!(saved.enabled, Some(false));
+        assert_eq!(saved.paused, vec![SavedPause { service: SvcName::RsServer, since: "t+2".into(), why: "10 分钟里自动重启了 1 次还是不行".into() }]);
+        assert_eq!(saved.recent.iter().map(|r| (r.job_id, r.result)).collect::<Vec<_>>(), vec![(1, Outcome::Failed), (2, Outcome::Running)]);
+
+        store(&path, &saved).unwrap();
+        assert!(!path.with_extension("json.tmp").exists(), "临时文件不留下");
+        let back = load(&path).unwrap().unwrap();
+        assert_eq!(back, saved);
+
+        let r = Watchdog::restore(WatchdogConfig::default(), back);
+        assert!(!r.enabled(), "点过的开关以存盘为准，不看 agent.toml");
+        let v = r.view(c.at(4).mono);
+        assert_eq!(v.services[2].paused.as_ref().map(|p| p.since.as_str()), Some("t+2"), "暂停还在");
+        assert_eq!(v.services[2].restarts_in_window, 0, "次数不存");
+        let fe = v.services[3].last.clone().unwrap();
+        assert_eq!((fe.job_id, fe.result, fe.result_text.as_str()), (2, Outcome::Unknown, "代理重启过，没等到结果"));
+        assert_eq!(r.saved().enabled, Some(false));
+
+        let fresh = Watchdog::restore(WatchdogConfig { enabled: false, ..WatchdogConfig::default() }, Saved::default());
+        assert!(!fresh.enabled(), "没点过开关：跟着 agent.toml");
+        assert_eq!(fresh.saved().enabled, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_broken_or_unreadable_file_gives_a_reason_and_values_from_a_newer_version_are_tolerated() {
+        let dir = temp_dir("broken");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("watchdog.json");
+        std::fs::write(&path, "{ 这不是 JSON").unwrap();
+        let err = load(&path).unwrap_err();
+        assert!(err.contains("watchdog.json") && err.contains("内容不对"), "{err}");
+        assert!(load(&dir).unwrap_err().contains("读不了"), "是个文件夹：读不了也只给原因");
+
+        std::fs::write(
+            &path,
+            "\u{feff}{\"v\":2,\"enabled\":true,\"later\":1,\"paused\":[{\"service\":\"later_service\",\"since\":\"x\",\"why\":\"y\"}],\"recent\":[{\"at\":\"x\",\"service\":\"backend\",\"job_id\":5,\"result\":\"later\"}]}",
+        )
+        .unwrap();
+        let s = load(&path).unwrap().unwrap();
+        assert_eq!((s.v, s.enabled, s.recent[0].result), (2, Some(true), Outcome::Unknown), "新版本多写的东西不认也照读，带 BOM 也行");
+        let r = Watchdog::restore(WatchdogConfig::default(), s);
+        assert!(r.view(Instant::now()).services.iter().all(|x| x.paused.is_none()), "不认识的服务不管");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_the_last_twenty_records_are_kept() {
+        let c = clock();
+        let mut w = wd();
+        for j in 0..25 {
+            w.started(SvcName::Frontend, j, None, &c.at(j));
+            w.finished(j, true, "已起好", &c.at(j));
+        }
+        let ids: Vec<u64> = w.view(c.at(30).mono).recent.iter().map(|r| r.job_id).collect();
+        assert_eq!(ids, (5..25).collect::<Vec<u64>>());
+        let mut saved = w.saved();
+        saved.recent.extend(saved.recent.clone());
+        let r = Watchdog::restore(WatchdogConfig::default(), saved);
+        assert_eq!(r.view(c.at(30).mono).recent.len(), RECENT_MAX, "存盘里多了也只留最后 20 条");
     }
 }
