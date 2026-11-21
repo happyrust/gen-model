@@ -3812,8 +3812,11 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   eq('守护一句 正在处理的几种：只说到哪一步', doing.map(v => v.text + '|' + v.tone).join(' / '), '自动重启：确认中| / 自动重启：等待中| / 自动重启：正在起|');
   eq('守护一句 正在处理的提示：代理给的原因', doing.map(v => v.tip).join(' / '), '进程不在（连续第 1 次） / 退避：还要等 30 秒 / 任务 #62 在起它');
   eq('守护一句 最近一次起好了', line(svc('backend', { last: last() }), true, okSvc), at + ' 自动重启：已起好|');
-  eq('守护一句 最近一次没起来：标黄，代理的原话在提示里', [last({ result: 'failed', result_text: '退出码 1：没起来' })].map(l => { const v = w.watchdogLine(svc('backend', { last: l }), true, okSvc); return v.text + '|' + v.tone + '|' + v.tip; })[0],
+  const failedLast = svc('backend', { last: last({ result: 'failed', result_text: '退出码 1：没起来' }) });
+  const sick = { name: 'backend', state: 'bad', reason_code: 'health_failed', pid: 9, enabled: true };
+  eq('守护一句 最近一次没起来、服务还没好：标黄，代理的原话在提示里', [w.watchdogLine(failedLast, true, sick)].map(v => v.text + '|' + v.tone + '|' + v.tip)[0],
     at + ' 自动重启：没起来|warn|D(2026-11-21T10:12:03+08:00) 进程 12346 不在了，自动重启（任务 #57）：退出码 1：没起来');
+  eq('守护一句 最近一次没起来、后来手动起好了：只是历史，不标黄', line(failedLast, true, okSvc), at + ' 自动重启：没起来|');
   eq('守护一句 最近一次还在跑 / 不知道结果',
     [last({ result: 'running', result_text: '' }), last({ result: 'unknown', result_text: '' })].map(l => line(svc('backend', { last: l }), true, okSvc)).join(' / '),
     at + ' 自动重启：进行中| / ' + at + ' 自动重启：结果不明|');

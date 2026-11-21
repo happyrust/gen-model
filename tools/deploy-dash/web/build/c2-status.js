@@ -1376,7 +1376,7 @@ function renderWatchdogToggle(v) {
   setText('wd-desc', v.desc);
 }
 // 服务状态下面守护的那一句。w 是快照 watchdog.services 里这个服务的一项（没有给 null），enabled 是开关，
-// s 是这个服务的状态（只看进程在不在）。text 是空串就不出这一句。
+// s 是这个服务的状态（看进程在不在、现在好没好）。text 是空串就不出这一句。
 // 句子要短、长短稳定：状态列是定宽的，放不下就省略；原因、任务号、进程号、结果原话都在提示里
 function watchdogLine(w, enabled, s) {
   const none = { text: '', tone: '', tip: '' };
@@ -1403,7 +1403,8 @@ function watchdogLine(w, enabled, s) {
   const doing = { suspect: '确认中', waiting: '等待中', restarting: '正在起' }[w.state];
   if (doing) return { text: '自动重启：' + doing, tone: '', tip: w.reason || '' };
   if (!l) return none;
-  return { text: `${fmtShortTime(l.at)} 自动重启：${word}`.trim(), tone: l.result === 'failed' ? 'warn' : '', tip: lastTip };
+  // 没起来只在服务还没好时标黄；后来手动起好了，这句就只是历史，绿色状态下面再挂黄字像是还有问题
+  return { text: `${fmtShortTime(l.at)} 自动重启：${word}`.trim(), tone: l.result === 'failed' && !(s && s.state === 'ok') ? 'warn' : '', tip: lastTip };
 }
 function watchdogLineHtml(s, wd) {
   if (!wd) return '';
