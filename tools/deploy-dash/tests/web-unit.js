@@ -2113,6 +2113,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
 {
   const gc = vm.createContext({});
   vm.runInContext(grab(read('f3-site.js'), 'siteCreateGate'), gc);
+  vm.runInContext(grab(read('c2-status.js'), 'siteNameOf'), gc);
   const gate = (st, info) => JSON.stringify(gc.siteCreateGate(st, info));
   const unknown = '{"ok":false,"reason":"unknown"}';
   const multi = { schema: 1, caps: ['rooms', 'sites.v1'] };
@@ -2120,15 +2121,17 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   eq('站点闸门 还没配置过、代理会管多个站点：还是先做首次配置', gate({ stack: { name: '', first_run: true } }, multi), '{"ok":true,"mode":"first"}');
   eq('站点闸门 已有站点、代理会管多个站点：放行，新建站点', gate({ stack: { name: 'YCYK', first_run: false, config_valid: true } }, multi), '{"ok":true,"mode":"new"}');
   eq('站点闸门 已有站点、能力表里没有 sites.v1：拦下', gate({ stack: { name: 'YCYK', first_run: false } }, { schema: 1, caps: ['rooms'] }),
-    '{"ok":false,"reason":"configured","stackName":"YCYK"}');
+    '{"ok":false,"reason":"configured","siteName":"YCYK"}');
   eq('站点闸门 已有站点、能力表不是数组：拦下', gate({ stack: { name: 'YCYK', first_run: false } }, { schema: 1, caps: 'sites.v1' }),
-    '{"ok":false,"reason":"configured","stackName":"YCYK"}');
+    '{"ok":false,"reason":"configured","siteName":"YCYK"}');
   eq('站点闸门 状态读不懂、代理会管多个站点：照样不放行', gate({ stack: { name: 'YCYK' } }, multi), unknown);
   eq('站点闸门 已有站点：拦下，带出现有站点的名字', gate({ stack: { name: 'YCYK', first_run: false, config_valid: true } }),
-    '{"ok":false,"reason":"configured","stackName":"YCYK"}');
+    '{"ok":false,"reason":"configured","siteName":"YCYK"}');
+  eq('站点闸门 已有站点、工程名和 [stack] name 不同：名字用工程名（和顶栏、站点清单一致）',
+    gate({ stack: { name: 'plant-stack', first_run: false }, project: { name: 'AvevaMarineSample' } }), '{"ok":false,"reason":"configured","siteName":"AvevaMarineSample"}');
   eq('站点闸门 已有站点但配置不合法：照样拦下', gate({ stack: { name: 'YCYK', first_run: false, config_valid: false } }),
-    '{"ok":false,"reason":"configured","stackName":"YCYK"}');
-  eq('站点闸门 已有站点、没报名字：名字给空串', gate({ stack: { first_run: false } }), '{"ok":false,"reason":"configured","stackName":""}');
+    '{"ok":false,"reason":"configured","siteName":"YCYK"}');
+  eq('站点闸门 已有站点、没报名字：名字给空串', gate({ stack: { first_run: false } }), '{"ok":false,"reason":"configured","siteName":""}');
   eq('站点闸门 没取到状态', gate(null), unknown);
   eq('站点闸门 状态里没有 stack', gate({ schema: 1, services: [] }), unknown);
   eq('站点闸门 stack 不是对象', gate({ stack: 'local-site' }), unknown);
@@ -2249,6 +2252,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   });
   vm.runInContext(grab(read('f2-config.js'), 'isLocalServiceRunning'), sc);
   vm.runInContext(grab(read('c1-core.js'), 'fmtFileSize'), sc);
+  vm.runInContext(grab(read('c2-status.js'), 'siteNameOf'), sc);
   for (const name of ['getSiteTarget', 'siteCreateGate', 'siteGateNow', 'readSiteGate', 'renderSiteGate', 'renderSiteStage', 'siteGateGoConfig', 'siteGateGoImport', 'setSiteRooms',
     'fillSiteFormFromConfig', 'fillSiteFormFromDefaults', 'renderSiteDefaults', 'readSiteDefaults', 'connectSiteTarget', 'openSiteModal', 'closeSiteModal', 'readSiteServices',
     'createAndStartSite', 'siteCreateSummary', 'createNewSite', 'siteJobActive', 'renderSiteJob', 'followSiteJob', 'resumeSiteJob', 'cancelSiteCreate', 'finishSiteJob',

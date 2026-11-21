@@ -7780,7 +7780,7 @@ function siteCreateGate(st, info) {
   if (stack.first_run === true) return { ok: true, mode: 'first' };
   if (stack.first_run !== false) return { ok: false, reason: 'unknown' };
   if (info && Array.isArray(info.caps) && info.caps.includes('sites.v1')) return { ok: true, mode: 'new' };
-  return { ok: false, reason: 'configured', stackName: String(stack.name || '') };
+  return { ok: false, reason: 'configured', siteName: siteNameOf(st) };
 }
 
 // 打开向导、点「连接并读取」各判一次，记个序号：晚到的旧结果不再改界面。
@@ -7833,7 +7833,7 @@ function renderSiteGate(g, base, why) {
     tip = '正在确认目标服务器的配置状态';
   } else if (g.reason === 'configured') {
     title = '这台服务器已经有站点了';
-    text = host + ' 上已经有站点' + (g.stackName ? '「' + g.stackName + '」' : '') + '。'
+    text = host + ' 上已经有站点' + (g.siteName ? '「' + g.siteName + '」' : '') + '。'
       + '它上面的面板服务还不能在同一台机器上管几个站点（版本较旧）；从这里提交会改写现有站点，所以不再写入。'
       + '把那台服务器升级到新版本以后，就能从这里再建站点。'
       + (base === activeBase ? '要改现有站点，请到「设置」页。' : '要管理这台服务器，请用「连接 / 导入站点…」把它加进来。')
