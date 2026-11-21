@@ -266,7 +266,7 @@
   - **Depends**: — · **Size**: S
   - 实际：`ensure_local_agent_with`（`remote.rs:418`）每轮先 ping、再看拉起的那个退没退：退出码 2 不报错，接着 ping 到期限；期间通了就用，拉起的那个已经退了时 `started` 是 false（应答的是这个根上原来那个代理，`main.rs` 那行日志不写「刚拉起」）；到期限还不通，报原来那句（「代理一起来就退了（退出码 2：这个根上已经有一个代理在跑，可它没在这个端口应答…）」）。别的退出码照旧马上报。测试 3 个（Windows 上用 `cmd /C exit N` 当拉起的代理）：退出码 2、0.8 秒后才有人应答 → 用上它且 `started` 是 false；退出码 2、一直没人应答 → 等满期限才报那句；退出码 1 → 马上报。假代理加 `start_at`，听在事先挑好、写进 agent.toml 的端口上。头一版 ping 通就跳出、没看拉起的那个，`started` 报成 true，测试抓到后改成每轮都看。面板 203 + 179 个测试全过，带界面的 exe 重编（04:19）。
 
-- [ ] **T219 — 任务 XML（P15–P17）**
+- [x] **T219 — 任务 XML（P15–P17）**
   - **Acceptance**:
     - 一个纯函数生成 1.2 版任务 XML：开机型（开机触发、每 5 分钟、不限时长；S4U 或 Password），登录型（登录触发、每 5 分钟；交互令牌）。共同：不提权、已在跑就不再起、不限运行时长、用电池也照跑、错过了补跑、优先级 4。
     - 动作的拼法和 `agent_args` 一致，后面加 T217 的参数。
@@ -274,6 +274,7 @@
   - **Verify**: Rust 测试：四种组合各一条；转义；没有密码。
   - **Files**: `deploy-agent/src/install.rs`
   - **Depends**: T217 · **Size**: M
+  - 实际：`install.rs:303` `TaskKind`（`Boot { store_password }`、`Logon`）、`:312` `task_args`（`agent_args` 加 `--quiet-if-running`）、`:321` `task_xml(kind, user, exe, args, workdir)`、`:909` `xml_escape`。XML 用 1.2 版、声明 UTF-16，元素顺序照任务计划程序导出的样子；账户名由调用方传进来（T221 在提权前取）。「四种组合」只有三种有意义：计划 2.6 里登录型只用交互令牌，「登录型又存密码」没有用处，类型上写不出来。测试 3 个：三种各自的触发器、登录方式和共同设置；账户名、路径、参数里的 `&`、`'`、`<`、`"` 都转义，没有 `<Password>`；Windows 上把三份 XML 交给任务计划程序自己的解析器（`Schedule.Service` 的 `NewTask(0).XmlText`，只解析、不注册）读一遍，读回的触发器类型、每 5 分钟、不写时长、登录方式、不提权、IgnoreNew、电池、补跑、PT0S、优先级 4、命令和参数都和原文一样。顺带发现：无界面代理 `deploy-dash-agent.exe` 不认 `--agent`，它自己装的登录自启一起就退；改成认（不做什么），单独提交 07dc3aa67。代理库 387 个、面板 203 + 180 个测试全过。
 
 - [ ] **T220 — `install-boot-start`：预览和三个入口（R4、P20）**
   - **Acceptance**:
