@@ -1318,7 +1318,7 @@ async fn auth_before_body_probe_roots_and_svc_upgrade_job_mutex() {
 }
 
 /// `GET /v1/e3d/projects`、`GET /v1/e3d/mdbs`：只回认得出的工程；免令牌模式照旧要令牌，`browse_roots` 外回 403；
-/// 工程名不是一段文件夹名、工程里没有系统库都回 400。
+/// 工程名不是一段文件夹名、工程里没有系统库都回 400；只认 GET，别的方法 405 且 `Allow: GET`。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e3d_projects_and_mdbs_need_the_token_and_stay_inside_browse_roots() {
     let root = temp_root("e3d-list");
@@ -1356,6 +1356,12 @@ async fn e3d_projects_and_mdbs_need_the_token_and_stay_inside_browse_roots() {
     let r = get(addr, &mdbs("NoSys")).await;
     assert_eq!(r.status, 400);
     assert!(r.json::<proto::ErrorBody>().message.contains("没找到 E3D 系统库"));
+
+    for p in [list.clone(), mdbs("Plant")] {
+        let r = post(addr, &p, "").await;
+        assert_eq!((r.status, r.error()), (405, proto::error_code::METHOD_NOT_ALLOWED.to_string()), "{p}：{}", r.body);
+        assert_eq!(r.header("Allow"), Some("GET"), "{p}");
+    }
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
