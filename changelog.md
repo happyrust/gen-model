@@ -26,11 +26,13 @@
   - 在增量套件的 AMS 私有副本和单独起的后端上（不是正式站点）换修复版复测：A01-bran-copy、A01-bran-del-member、
     G01-room-member、A02-equi-copy、A01-delete-box、A01-bran-add-member 六条、共 12 条腿，房间边逐条与整库重算一致。
     那一版只按请求节点找。
-  - 范围扩到生成根之后，同一套环境补了两条用例（`scripts/e3d/increment_suite/room/sibling_*.mac`，还没登记进
-    `suite-manifest.json`）：
+  - 范围扩到生成根之后，同一套环境补了两条用例（`scripts/e3d/increment_suite/room/sibling_*.mac`，已登记进
+    `suite-manifest.json`，挂在 INC-G01 下）：
     - G06：没删的 STRU 下一次删掉两个 FRMW。只按请求节点找的那一版，还原后增量结果比整库重算多一条边
       （4568 / 4567，第二块 PANE 在 R201 的边）；连根一起找之后两边都是 4567。
     - G05：EQ-RM 下一次删掉两个 SUBE。走整根重生成，两版都与整库重算一致，留作对照。
+  - 连根一起找的这一版上，把上面六条和 G02–G04、C05-pipe-whole、G05、G06 共 12 条整套重跑：24 条腿的房间边
+    逐条与整库重算一致。
 
 ### Spec 045 Phase 3：AMS 落盘站点真机跑完（T027–T033）
 
