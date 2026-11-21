@@ -1,0 +1,150 @@
+05:55:01 ---- ===== T225 第一段：登录自启（install-autostart，不提权）=====
+05:55:01 ---- 机器：Microsoft Windows 11 企业版 10.0.26200；跑脚本的窗口提权=False、会话 1；代理 deploy-dash-agent.exe，sha256 开头 03D2055B452C
+05:55:05 OK   T225 A 开始前：没有同名任务、没有快捷方式、代理和服务都没在跑、窗口不提权
+05:55:05 ---- install-autostart --root <沙盒> --listen 127.0.0.1:18690 --apply：退出码 0；已建任务计划：登录时起代理，之后每 5 分钟看一次，不在就再起（现在就会先看一次）
+05:55:09 OK   T225 A：install-autostart --apply 退出码 0，建了任务计划，没有退到快捷方式  (退出码 0；任务在；快捷方式没有)
+05:55:09 OK   T225 A：任务的定义（登录触发 + 注册触发、都是每 5 分钟；当前账户、交互令牌、不提权；IgnoreNew、优先级 4、不限时长、用电池照跑、错过补跑）  (触发器 Logon+Registration；重复 PT5M/PT5M；账户是当前账户；Interactive；Limited；IgnoreNew；优先级 4；时长 PT0S；电池 False/False；补跑 True)
+05:55:09 OK   T225 A：任务起的是这个代理，参数带 --root、--listen 127.0.0.1:18690、--quiet-if-running，工作目录是根  (deploy-dash-agent.exe --agent --root D:\work\plant-code\old\gen-model-045-t224\sandbox --listen 127.0.0.1:18690 --quiet-if-running；工作目录 D:\work\plant-code\old\gen-model-045-t224\sandbox)
+05:55:09 OK   T225 A：装完以后注册触发器当场把代理起来了（30 秒内应答）  (命令返回后 2.3 秒应答；任务 Running；上次 05:55:05 结果 0x41301；下次 )
+05:55:10 ---- 代理：进程 31524，会话 1，优先级 Normal，起于 05:55:05，父进程 3892（svchost）
+05:55:10 OK   T225 A：任务起的代理在当前登录会话、优先级正常（P16）、命令行带 --quiet-if-running，这个根只有一个代理  (进程 31524，会话 1，优先级 Normal，起于 05:55:05，父进程 3892（svchost）；本根代理 1 个)
+05:55:11 OK   T225 A：任务是「正在运行」（结果 0x41301），跑的就是这个代理  (任务 Running；上次 05:55:05 结果 0x41301；下次 )
+05:55:29 OK   T225 A：登录型任务起的代理一键启动：up 任务做完  (HTTP 202，任务 21：done exit=0，18 秒 )
+05:55:29 OK   T225 A：登录型任务起的代理一键启动：四个服务都正常  (database=ok/pid45136 backend=ok/pid45184 rs_server=ok/pid36216 frontend=ok/pid38964)
+05:55:29 OK   T225 A：任务起的代理起的服务，优先级都是正常（P16）  (rs-server(36216)=Normal nginx(38964)=Normal nginx(44528)=Normal surreal(45136)=Normal aios-database(45184)=Normal)
+05:55:29 ---- ===== SC-8（登录型）：结束代理进程，等任务把它起回来 =====
+05:55:29 ---- 结束代理进程 31524（Stop-Process -Force）
+05:55:33 ---- 结束代理 3 秒后：服务进程还在的 4 / 4（database,backend,rs_server,frontend）；任务 Ready；上次 05:55:05 结果 0xFFFFFFFF；下次 
+06:00:08 OK   SC-8（登录型）：结束代理以后 5 分钟内任务把它起回来了  (结束后 278.2 秒应答；任务 Running；上次 06:00:06 结果 0x41301；下次 )
+06:00:09 ---- 回来的代理：进程 21960，会话 1，优先级 Normal，起于 06:00:06，父进程 3892（svchost）
+06:00:09 OK   SC-8（登录型）：代理回来以后四个服务都正常  (database=ok/pid45136 backend=ok/pid45184 rs_server=ok/pid36216 frontend=ok/pid38964；进程号没变的 4 个)
+06:00:09 ---- ===== R14（登录型）：在任务计划里「结束」这个任务（Stop-ScheduledTask，和任务计划程序里点「结束」一样）=====
+06:00:09 ---- 结束前：任务 Running；上次 06:00:06 结果 0x41301；下次 ；沙盒里的程序 5 个
+06:00:15 ---- 「结束」5 秒后：代理没了；服务进程还在的 4 / 4（database,backend,rs_server,frontend）；沙盒里的程序 5 → 5 个；任务 Ready；上次 06:00:06 结果 0x41306；下次 
+06:00:15 OK   R14（登录型）：「结束」把代理结束了  (任务 Ready；上次 06:00:06 结果 0x41306；下次 )
+06:05:08 OK   R14（登录型）：5 分钟内任务把代理起回来了  (「结束」后 298.8 秒应答；任务 Running；上次 06:05:06 结果 0x41301；下次 )
+06:05:09 ---- 回来的代理：进程 32864，会话 1，优先级 Normal，起于 06:05:06，父进程 3892（svchost）
+06:05:09 OK   R14（登录型）：代理回来以后四个服务都正常（一起没了的由守护补起）  (「结束」后 299.9 秒；database=ok/pid45136 backend=ok/pid45184 rs_server=ok/pid36216 frontend=ok/pid38964；守护交的任务 0 个：)
+06:05:09 OK   R14（登录型）：补起来的服务优先级也是正常（P16）  (rs-server(36216)=Normal nginx(38964)=Normal nginx(44528)=Normal surreal(45136)=Normal aios-database(45184)=Normal)
+06:05:09 ---- ===== --quiet-if-running：已经有代理在跑时，任务那一次安静地退出 =====
+06:05:11 ---- 结束了任务起的代理 32864，手工起了一个：进程 31872，会话 1，优先级 Normal，起于 06:05:10，父进程 8368（WmiPrvSE）；任务 Ready；上次 06:05:06 结果 0xFFFFFFFF；下次 
+06:05:34 FAIL --quiet-if-running：任务跑了一次、结果 0、马上退了，这个根还是只有手工起的那一个代理  (任务 Ready；上次 06:05:11 结果 0x0；下次 ；本根代理 1 个（31872）)
+06:05:34 OK   --quiet-if-running：那一次没往代理日志里写东西  (新增 0 行 )
+06:05:34 ---- ===== 手工再起一个代理（不带 --quiet-if-running，换个端口 18691，只看互斥量）=====
+06:05:35 OK   手工再起一个代理：退出码 2（这个根已经有代理在跑），18691 上没起来  (退出码 2；本根代理 1 个)
+06:05:35 ---- ===== 卸载 =====
+06:05:36 ---- uninstall-autostart --apply：退出码 0；已删掉任务计划
+06:05:36 OK   卸载：退出码 0、不用提权（登录型是普通账户建的），任务和快捷方式都没了  (退出码 0；任务没了；快捷方式没有)
+06:05:36 ---- 卸载以后本根的代理：31872（卸载不停代理）
+06:05:36 ---- ===== 第一段收尾 =====
+06:05:45 OK   T225 A 收尾：全部停止：down 任务做完，四个服务都停了  (HTTP 202，任务 22：done exit=0；database=stopped/pid0 backend=stopped/pid0 rs_server=stopped/pid0 frontend=stopped/pid0 )
+06:05:45 ---- 停了代理（进程 31872）
+06:05:52 OK   T225 A 收尾：服务和代理的端口都空了、本根没有代理、沙盒里没有程序在跑  (还在听的：；本根代理 0 个；沙盒程序 0 个)
+06:05:52 ---- T225 第一段完：有不符
+06:07:03 ---- 说明：06:05:34 那条 FAIL 是脚本的问题，不是代理的。起点「截到整秒」只减了毫秒，毫秒以下的 tick 还在（06:05:11.000x），任务计划的上次运行时间只到整秒（06:05:11.0000000），「上次运行不早于起点」就差不到 1 毫秒地不成立，等待循环一直等到 20 秒时限、判断也就不过。同一行括号里的是实际情况：任务 06:05:11 跑了一次、结果 0x0、Ready，本根只有手工起的那一个代理，下一条也确认没写日志。下面把起点连 tick 一起截到整秒、判断只用等完 2 秒后新读的一份，重做一遍，顺带多验一种情形：代理已在跑时装任务。
+06:07:03 ---- ===== --quiet-if-running 重做：手工起的代理在跑，装登录型任务（注册时就跑一次），再手工让任务跑一次 =====
+06:07:05 OK   重做开始前：没有同名任务、没有快捷方式、代理没在跑
+06:07:05 ---- 手工起的代理：进程 27480，会话 1，优先级 Normal，起于 06:07:05，父进程 8368（WmiPrvSE）
+06:07:06 ---- install-autostart --root <沙盒> --listen 127.0.0.1:18690 --apply：退出码 0；已建任务计划：登录时起代理，之后每 5 分钟看一次，不在就再起（现在就会先看一次）
+06:07:09 OK   --quiet-if-running 重做 ①：代理已在跑时装任务，注册时那一次结果 0、马上退了，这个根还是只有手工起的那一个  (起点 06:07:05；上次 06:07:06 结果 0x0；任务 Ready；本根代理 1 个（27480）)
+06:07:14 OK   --quiet-if-running 重做 ②：再手工让任务跑一次（Start-ScheduledTask），结果 0、马上退了，还是只有手工起的那一个  (起点 06:07:10；上次 06:07:10 结果 0x0；任务 Ready；本根代理 1 个（27480）)
+06:07:14 OK   --quiet-if-running 重做：这两次都没往代理日志里写东西  (新增 0 行 )
+06:07:14 ---- uninstall-autostart --apply：退出码 0；已删掉任务计划
+06:07:15 OK   重做收尾：卸载退出码 0，任务和快捷方式都没了  (退出码 0；任务没了；快捷方式没有)
+06:07:21 OK   重做收尾：停了手工起的代理，端口都空了、本根没有代理、沙盒里没有程序在跑  (停的是 27480；还在听的：；本根代理 0 个；沙盒程序 0 个)
+06:07:21 ---- --quiet-if-running 重做完：全部相符
+06:08:58 ---- ===== T225 第二段：开机自启（install-boot-start，缺省不存密码）=====
+06:09:02 OK   T225 B 开始前：没有同名任务、没有快捷方式、代理和服务都没在跑、窗口不提权
+06:09:02 ---- 下面这条会弹 UAC，等人点「是」
+06:09:08 ---- install-boot-start --root <沙盒> --listen 127.0.0.1:18690 --apply：退出码 0，用时 5 秒；已建任务计划：开机时起代理，之后每 5 分钟看一次 / 试跑结果 0（0x00000000）：已经有代理在跑，试跑的那个安静地退了。开机自启装好了。
+06:09:08 OK   T225 B：install-boot-start --apply 退出码 0，试跑结果算成了（0 / 267009 / 0x8004131F）  (退出码 0)
+06:09:39 FAIL T225 B：试跑把代理起来了（30 秒内应答）  (命令返回后  秒应答；任务 Ready；上次 06:09:03 结果 0x0)
+06:09:39 ---- 代理没起来，后面的做不了；任务还装着，要卸
+06:15:50 ---- 说明：06:09:39 那条 FAIL 是代理的真问题，不是脚本的。代理的单实例锁是 Global\AiosDeployDashAgent-<哈希> 和 Local\… 两个同名互斥量；会话 0 里 Local\ 就是全局名字空间，两个名字是同一个对象。代理拿到 Global 以后再建 Local 回 183（已存在），当成「已经有一个在跑」，带 --quiet-if-running 就安静退出：任务 06:09:03 那次结果 0x0、agent.log 和 agent-worker.log 一行没写（最后一行还是 06:07:05 的）、本根没有代理。登录会话里两个名字是两个对象，所以单测和第一段都碰不到。已修（daeb9b1de：会话 0 里拿到 Global 就不再建 Local），按锁编了 release，06:13:58 换上沙盒里的代理程序（旧的存为 deploy-dash-agent.5ea6d999c.exe）。任务没重装。
+06:15:50 ---- ===== T225 第二段接着验：换上修好的代理（任务已经装着，不重装、不弹 UAC），等任务每 5 分钟那一下把它起来 =====
+06:15:51 ---- 代理程序 sha256 6465EB1AD3AC（编于 06:12:44）；任务 Running；上次 06:14:04 结果 0x41301
+06:15:52 OK   T225 B：换上修好的代理以后，任务每 5 分钟那一下把代理起来了  (应答了（等了 0.9 秒）；任务 Running；上次 06:14:04 结果 0x41301；agent-worker.log 最后一次启动：2026-11-21T22:14:04.447043Z  INFO app: 代理启动（不带界面库的 exe）：PID 46512，根 D:\work\plant-code\old\gen-model-045-t224\sandbox，听 127.0.0.1:18690，真实服务（stack）)
+06:15:52 OK   T225 B：任务的定义（开机触发 + 注册触发、每 5 分钟；当前账户、S4U 不存密码、不提权；IgnoreNew、优先级 4、不限时长），参数同登录型  (普通账户读得到这个任务；触发器 Boot+Registration；重复 PT5M/PT5M；账户是当前账户；S4U；Limited；IgnoreNew；优先级 4；时长 PT0S；deploy-dash-agent.exe --agent --root D:\work\plant-code\old\gen-model-045-t224\sandbox --listen 127.0.0.1:18690 --quiet-if-running)
+06:15:53 ---- 代理：进程 46512，会话 0，优先级 Normal，起于 读不到，父进程 3892（svchost）；账户 读不到（GetOwner 返回 2）；命令行读不到、路径读不到（会话 0 的进程普通账户打不开：账户、命令行留到提权那一步读，优先级按 CIM 的基本优先级）
+06:15:54 OK   T225 B：开机型任务起的代理在会话 0（不用登录）、优先级正常（P16），这个根只有一个代理  (进程 46512，会话 0，优先级 Normal，起于 读不到，父进程 3892（svchost）；本根代理 1 个)
+06:15:55 OK   SC-10：会话 0 的代理在跑时，在登录会话里手工再起一个（不带 --quiet-if-running，换端口 18691）：退出码 2，整台机器这个根还是一个代理  (退出码 2；本根代理 1 个)
+06:16:13 OK   T225 B：会话 0 的代理一键启动：up 任务做完  (HTTP 202，任务 23：done exit=0，18 秒 )
+06:16:13 OK   T225 B：会话 0 的代理一键启动：四个服务都正常  (database=ok/pid31756 backend=ok/pid38936 rs_server=ok/pid43032 frontend=ok/pid30688)
+06:16:14 OK   T225 B：会话 0 的代理起的服务都在会话 0、优先级正常（P16）  (nginx(26760,会话0)=Normal nginx(30688,会话0)=Normal surreal(31756,会话0)=Normal aios-database(38936,会话0)=Normal rs-server(43032,会话0)=Normal)
+06:16:14 ---- ===== R6：从登录会话的命令行停会话 0 里的服务（Windows PowerShell 5.1 跑 stack.ps1 down），看 Ctrl+C 送不送得到 =====
+06:16:17 ----   stack down | stack down —— plant-stack
+06:16:17 ----   stack down |   ✗ 前端：进程 30688 读不到程序路径：它正在退出，或者这个窗口的权限比起它的那个窗口低（请用同样的方式打开窗口再试）。没有停它，记录留着。
+06:16:17 ----   stack down |   ✗ rs-server：进程 43032 读不到程序路径：它正在退出，或者这个窗口的权限比起它的那个窗口低（请用同样的方式打开窗口再试）。没有停它，记录留着。
+06:16:17 ----   stack down |   ✗ 后端：进程 38936 读不到程序路径：它正在退出，或者这个窗口的权限比起它的那个窗口低（请用同样的方式打开窗口再试）。没有停它，记录留着。
+06:16:17 ----   stack down |   ✗ 数据库：进程 31756 读不到程序路径：它正在退出，或者这个窗口的权限比起它的那个窗口低（请用同样的方式打开窗口再试）。没有停它，记录留着。
+06:16:17 ----   stack down |   注意：这些端口上还有进程在听，不在本套的记录里，没有动：8469（进程 31756（surreal.exe，程序路径读不到，起于 11-22 06:15:59））；8482（进程 38936（aios-database.exe，程序路径读不到，起于 11-22 06:16:02））；9568（进程 43032（rs-server.exe，程序路径读不到，起于 11-22 06:16:06））；3570（进程 26760（nginx.exe，程序路径读不到，起于 11-22 06:16:11））
+06:16:17 ----   stack down | 停了 0 个。
+06:17:17 FAIL R6：登录会话的命令行 stack down 把会话 0 里的四个服务都停了（退出码 0）  (退出码 1；database=ok/pid31756 backend=ok/pid38936 rs_server=ok/pid43032 frontend=ok/pid30688)
+06:17:17 ---- R6 看到的：数据库 没找到那一行；前端 没找到那一行
+06:17:24 OK   R6 之后：会话 0 的代理一键启动：up 任务做完  (HTTP 202，任务 24：done exit=0，7 秒 )
+06:17:24 OK   R6 之后：会话 0 的代理一键启动：四个服务都正常  (database=ok/pid31756 backend=ok/pid38936 rs_server=ok/pid43032 frontend=ok/pid30688)
+06:17:24 ---- ===== 登录会话里的普通账户结束会话 0 里的代理（结束得了就接着做 SC-8 开机型，结束不了就放到提权那一步）=====
+06:17:25 ---- 普通账户结束不了会话 0 里的代理（进程 46512）：Cannot stop process "deploy-dash-agent (46512)" because of the following error: 拒绝访问。；SC-8（开机型）放到提权那一步
+06:17:25 ---- ===== R14（开机型）：在任务计划里「结束」这个任务（普通账户的 Stop-ScheduledTask）=====
+06:17:32 ---- 「结束」5 秒后：代理没了；服务进程还在的 4 / 4（database,backend,rs_server,frontend）；任务 Ready；上次 06:14:04 结果 0x41306
+06:19:05 OK   R14（开机型）：「结束」以后下一个 5 分钟任务把代理起回来了  (「结束」后 98.3 秒应答；任务 Running；上次 06:19:04 结果 0x41301)
+06:19:05 OK   R14（开机型）：代理回来以后四个服务都正常（一起没了的由守护补起）  (「结束」后 98.6 秒；database=ok/pid31756 backend=ok/pid38936 rs_server=ok/pid43032 frontend=ok/pid30688；守护交的任务 0 个：)
+06:19:06 OK   R14（开机型）：服务都在会话 0、优先级正常（P16）  (nginx(26760,会话0)=Normal nginx(30688,会话0)=Normal surreal(31756,会话0)=Normal aios-database(38936,会话0)=Normal rs-server(43032,会话0)=Normal)
+06:19:06 ---- T225 第二段（不提权的部分）完：有不符；任务还装着，代理和服务在会话 0 里跑着
+06:19:45 ---- 说明：06:17:17 那条 R6 FAIL 是实际情况，不是脚本的错。普通账户的命令行窗口读不到会话 0 里服务的程序路径，stack.ps1 照规矩一个都不动（「没有停它，记录留着」，退出码 1），连强停也没有；普通账户也结束不了会话 0 里的代理（拒绝访问）。规范 R6 估的是「Ctrl+C 可能送不过去，只能强停」，实际是普通窗口根本停不了。对策照 R6：经面板或代理停（上面 up、下面收尾的 down 都正常），或者用管理员窗口；停代理用任务计划里的「结束」（R14 那几条，普通账户就能做）。安装说明 2.7 要按这个改写。
+06:19:45 ---- ===== T225 第三段：提权的那几项（读账户和命令行、SC-8 开机型、R16），弹一次 UAC =====
+06:19:47 ---- 下面会弹 UAC，等人点「是」
+06:19:47 OK   T225 第三段：提权的窗口起来了  (elevated=True session=1 )
+06:19:50 ---- 提权窗口读到的任务：上次 06:19:04 结果 0x41301；导出的定义在 out\signal\task.xml
+06:19:50 ----   提权看到 | agent | 46844 | deploy-dash-agent.exe | 会话 0 | Normal | <pc>\<user> | D:\work\plant-code\old\gen-model-045-t224\agent\deploy-dash-agent.exe | "D:\work\plant-code\old\gen-model-045-t224\agent\deploy-dash-agent.exe" --agent --root D:\work\plant-code\old\gen-model-045-t224\sandbox --listen 127.0.0.1:18690 --quiet-if-running
+06:19:50 ----   提权看到 | database | 31756 | surreal.exe | 会话 0 | Normal | <pc>\<user> | D:\work\plant-code\old\gen-model-045-t224\sandbox\bin\surreal.exe | "D:\work\plant-code\old\gen-model-045-t224\sandbox\bin\surreal.exe"  "start" "--no-banner" "--bind" "127.0.0.1:8469" "rocksdb:surreal" 
+06:19:50 ----   提权看到 | backend | 38936 | aios-database.exe | 会话 0 | Normal | <pc>\<user> | D:\work\plant-code\old\gen-model-045-t224\sandbox\bin\aios-database.exe | "D:\work\plant-code\old\gen-model-045-t224\sandbox\bin\aios-database.exe"  
+06:19:50 ----   提权看到 | rs_server | 43032 | rs-server.exe | 会话 0 | Normal | <pc>\<user> | D:\work\plant-code\old\gen-model-045-t224\sandbox\bin\rs-server.exe | "D:\work\plant-code\old\gen-model-045-t224\sandbox\bin\rs-server.exe"  
+06:19:50 ----   提权看到 | frontend | 30688 | nginx.exe | 会话 0 | Normal | <pc>\<user> | D:\work\plant-code\old\gen-model-045-t224\sandbox\bin\nginx\nginx.exe | "D:\work\plant-code\old\gen-model-045-t224\sandbox\bin\nginx\nginx.exe"  "-p" "D:/work/plant-code/old/gen-model-045-t224/sandbox/work/nginx/" "-c" "conf/nginx.conf" 
+06:19:50 ----   提权看到 | frontend-child | 26760 | nginx.exe | 会话 0 | Normal | <pc>\<user> | D:\work\plant-code\old\gen-model-045-t224\sandbox\bin\nginx\nginx.exe | "D:\work\plant-code\old\gen-model-045-t224\sandbox\bin\nginx\nginx.exe"  "-p" "D:/work/plant-code/old/gen-model-045-t224/sandbox/work/nginx/" "-c" "conf/nginx.conf"
+06:19:50 OK   T225 B：会话 0 的代理是当前账户、优先级 Normal、命令行就是任务里写的（提权读）  (会话 0；Normal；账户是当前账户)
+06:19:50 OK   T225 B：会话 0 的服务（连子进程）都是当前账户、优先级 Normal（P16，提权读）  (5 个进程；surreal.exe=Normal aios-database.exe=Normal rs-server.exe=Normal nginx.exe=Normal nginx.exe=Normal)
+06:19:50 ---- ===== SC-8（开机型）：用管理员权限结束会话 0 的代理，等任务把它起回来 =====
+06:19:54 ---- 结束了会话 0 的代理（pid=46844 at=06:19:51.336）；3 秒后服务进程还在的 4 / 4；任务 Ready；上次 06:19:04 结果 0xFFFFFFFF
+06:24:06 OK   SC-8（开机型）：5 分钟内任务把会话 0 的代理起回来了，四个服务一直在  (254.9 秒后应答；进程 41160，会话 0，优先级 Normal，起于 读不到，父进程 3892（svchost）；服务进程还在的 4 / 4；任务 Running；上次 06:24:04 结果 0x41301)
+06:24:06 OK   SC-8（开机型）：代理回来以后四个服务都正常  (database=ok/pid31756 backend=ok/pid38936 rs_server=ok/pid43032 frontend=ok/pid30688)
+06:24:06 ---- ===== R16：提权和不提权的代理认不认得出对方 =====
+06:24:07 OK   R16 ①：不提权的代理（会话 0）在跑时，用管理员权限再起一个（换端口 18691）：退出码 2  (退出码 2；本根代理 1 个 )
+06:24:10 OK   R16 ②：结束会话 0 的代理以后，用管理员权限在同一个根、同一个端口起的代理起来了（登录会话）  (结束的是 pid=41160 at=06:24:08.116；pid=46280 secs=0.5；进程 46280，会话 1，优先级 Normal，起于 06:24:08，父进程 36208（pwsh） )
+06:24:10 OK   R16 ②：管理员权限的代理在跑时，普通权限再起一个（换端口 18691）：退出码 2  (退出码 2)
+06:24:10 ---- 管理员权限的代理看到的服务：database=ok/pid31756 backend=ok/pid38936 rs_server=ok/pid43032 frontend=ok/pid30688
+06:24:11 ---- 管理员权限的代理结束了：ok at=06:24:11.135 ；端口 18690 空了
+06:29:06 OK   R16 之后：5 分钟内任务把会话 0 的代理起回来了，四个服务一直在  (294.6 秒后应答；进程 33024，会话 0，优先级 Normal，起于 读不到，父进程 3892（svchost）；服务进程还在的 4 / 4；任务 Running；上次 06:29:04 结果 0x41301)
+06:29:06 OK   R16 之后：代理回来以后四个服务都正常  (database=ok/pid31756 backend=ok/pid38936 rs_server=ok/pid43032 frontend=ok/pid30688)
+06:29:06 ---- T225 第三段完：全部相符
+06:29:29 ---- ===== R6 另一半：管理员的 Windows PowerShell 5.1 窗口跑 stack.ps1 down，停会话 0 里的服务，看 Ctrl+C 送不送得到 =====
+06:29:31 ---- 前提：进程 33024，会话 0，优先级 Normal，起于 读不到，父进程 3892（svchost）；database=ok/pid31756 backend=ok/pid38936 rs_server=ok/pid43032 frontend=ok/pid30688；任务 Running；上次 06:29:04 结果 0x41301
+06:29:31 ---- 下面会弹 UAC（管理员的 Windows PowerShell），等人点「是」
+06:29:39 OK   R6 另一半：管理员窗口起来了（提权、登录会话、Windows PowerShell 5.1）  (elevated=True session=1 ps=5.1.26100.9818 at=06:29:31.397 )
+06:29:39 ----   stack down（管理员）| stack down —— plant-stack
+06:29:39 ----   stack down（管理员）|   已停 前端：进程 30688（nginx.exe，起于 11-22 06:16:11，端口 3570，程序 D:\work\plant-code\old\gen-model-045-t224\sandbox\bin\nginx\nginx.exe） —— 它自己退出的：nginx -s quit，0 秒
+06:29:39 ----   stack down（管理员）|   已停 rs-server：进程 43032（rs-server.exe，起于 11-22 06:16:06，端口 9568，程序 D:\work\plant-code\old\gen-model-045-t224\sandbox\bin\rs-server.exe） —— 直接结束的：这个程序没有自己退出的入口
+06:29:39 ----   stack down（管理员）|   已停 后端：进程 38936（aios-database.exe，起于 11-22 06:16:02，端口 8482，程序 D:\work\plant-code\old\gen-model-045-t224\sandbox\bin\aios-database.exe） —— 直接结束的：这个程序没有自己退出的入口
+06:29:39 ----   stack down（管理员）|     数据库：请它自己退出（Ctrl+C）没有成——接不上它的控制台（它不是入口起的那种没有窗口的进程，或者这个窗口的权限比起它的那个低）。改为直接结束。
+06:29:39 ----   stack down（管理员）|   已停 数据库：进程 31756（surreal.exe，起于 11-22 06:15:59，端口 8469，程序 D:\work\plant-code\old\gen-model-045-t224\sandbox\bin\surreal.exe） —— 直接结束的：请它自己退出（Ctrl+C）没有成
+06:29:39 ----   stack down（管理员）| 停了 4 个。
+06:29:39 OK   R6 另一半：管理员窗口的 stack down 把会话 0 里的四个服务都停了（退出码 0）  (退出码 0；database=stopped/pid0 backend=stopped/pid0 rs_server=stopped/pid0 frontend=stopped/pid0；原来的服务进程还在的 0 / 4；用时 8 秒（含等人点 UAC）)
+06:29:39 ---- R6 另一半看到的：输出里提到 Ctrl+C 的 2 行：数据库：请它自己退出（Ctrl+C）没有成——接不上它的控制台（它不是入口起的那种没有窗口的进程，或者这个窗口的权限比起它的那个低）。改为直接结束。 / 已停 数据库：进程 31756（surreal.exe，起于 11-22 06:15:59，端口 8469，程序 D:\work\plant-code\old\gen-model-045-t224\sandbox\bin\surreal.exe） —— 直接结束的：请它自己退出（Ctrl+C）没有成
+06:29:59 OK   R6 另一半：管理员窗口停的服务，守护 20 秒内没有交启动任务（人停的不起）  (守护交的任务 0 个 )
+06:30:18 OK   R6 另一半之后：会话 0 的代理一键启动：up 任务做完  (HTTP 202，任务 25：done exit=0，19 秒 )
+06:30:18 OK   R6 另一半之后：会话 0 的代理一键启动：四个服务都正常  (database=ok/pid27304 backend=ok/pid35792 rs_server=ok/pid3108 frontend=ok/pid28572)
+06:30:19 OK   R6 另一半之后：服务又都在会话 0、优先级正常（P16）  (rs-server(3108,会话0)=Normal surreal(27304,会话0)=Normal nginx(28572,会话0)=Normal nginx(29384,会话0)=Normal aios-database(35792,会话0)=Normal)
+06:30:19 ---- R6 另一半完：全部相符
+06:30:27 ---- ===== 卸载开机自启：经代理全部停止 → 任务计划里「结束」停代理 → uninstall-autostart --apply（普通账户删不掉就弹 UAC 提权删）=====
+06:30:28 ---- 卸载前：任务在（读得到）；快捷方式没有；本根代理 33024（会话 0）；任务 Running；上次 06:29:04 结果 0x41301
+06:30:37 OK   T225 B 收尾：全部停止：down 任务做完，四个服务都停了  (HTTP 202，任务 26：done exit=0；database=stopped/pid0 backend=stopped/pid0 rs_server=stopped/pid0 frontend=stopped/pid0 )
+06:30:37 ---- 离下一拍 207 秒；在任务计划里「结束」任务（Stop-ScheduledTask，普通账户）
+06:30:42 OK   T225 收尾：普通账户在任务计划里「结束」任务，会话 0 的代理停了  (结束前代理 33024；2.8 秒后 18690 空了；本根代理 没有；任务 Ready；上次 06:29:04 结果 0x41306)
+06:30:42 ---- 下面这条会弹 UAC（开机自启的任务是提权建的），等人点「是」
+06:30:43 ---- uninstall-autostart --apply：退出码 0，用时 1 秒；已删掉任务计划（提权）
+06:30:43 OK   T225 卸载：开机型任务是提权建的，普通账户卸载时自己提权删掉了，退出码 0、任务和快捷方式都没了  (退出码 0；任务没有；快捷方式没有；输出说了要提权)
+06:30:43 ---- ===== 第二段收尾 =====
+06:30:49 OK   T225 B 收尾：服务和代理的端口都空了、本根没有代理、沙盒里没有程序在跑、没有同名任务和快捷方式  (还在听的：没有；本根代理 没有；沙盒程序 0 个；任务没有；快捷方式没有)
+06:30:50 ---- 8600 上的代理（不属于这次验收，没动）：进程 33648 还在
+06:30:50 ---- T225 第四段完：全部相符
+06:31:42 ---- 说明：上面几处「下面会弹 UAC，等人点「是」」实际都没有弹框。这台机器的 UAC 设成管理员提权不提示（EnableLUA=1、ConsentPromptBehaviorAdmin=0、PromptOnSecureDesktop=0），四次提权（装开机自启、第三段、R6 另一半、卸载）都是直接提权，提权的窗口当秒就起来了。提权本身都走了（第三段和 R6 另一半的窗口报 elevated=True，开机型任务建得上、删得掉），只是 UAC 里点「否」那条路（1223）这次走不到，靠 T221、T222 的单测。
