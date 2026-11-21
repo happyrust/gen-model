@@ -54,13 +54,13 @@
                                      "why":  "清零全套覆盖表 CT-D9（桥架分支）0 用例空白，同时以 E3D 真值实证 POINTR -\u003e RPATH -\u003e CWBRAN 上卷与跨区 POSREF -\u003e EXTGEO -\u003e CABLE 级联。"
                                  },
                       "status":  "macro_ok",
-                      "known_gap":  "gen-model#333",
+                      "known_gap":  null,
                       "evidence":  "T5/20261120-201846-t5-p3-6cases-rvm",
                       "layers":  {
                                      "tty":  "pass（8000: apply 1174→1176, restore 1177→1179）",
                                      "rvm_truth":  "pass（export 02/04/06：PR-SRC2 与跨区 CBL1 同步 z_max +300.00 mm，restore 0.00 mm）",
-                                     "replay":  "已产本地 L2 骨架（基于 ams8000_0001.sesno1210）",
-                                     "l3":  "已知缺口（0.1.46 隔离后端 1190→1192 新捕获 #333：POSREF 命中下游 CWBRAN-DST 24384/34367，但未二次传播到 cable-endpoint cascade，跨区 CABLE 24384/34374 漏重建）"
+                                     "replay":  "过（2026-11-21 t5-d9-cwbran-verify，基于 ams8000_0001.sesno1210 1174→1180：修前主线 aios-database-e3d89.exe 在 1175 复现 #333 漏 24384/33618；分支 fix/posref-cable-secondary-cascade-333@2d3336131 修复后全绿 PASS，265.1s，1175/1178 双步 touched=3 完整拉齐 CWBRAN-SRC 24384/33602 + CWBRAN-DST 24384/33611 + 跨区 CABLE 24384/33618 走 regen，4 个记账尾会话 unit_count=0，对照根零触碰，还原与 1174 逐行相等）",
+                                     "l3":  "已知缺口（0.1.46 隔离后端 1190→1192 曾复现 #333：POSREF 命中下游 CWBRAN-DST 24384/34367，未二次传播到 cable-endpoint；已在分支 2d3336131 修复并经 L2 端到端由红转绿验证）"
                                  }
                   },
                   {
@@ -332,7 +332,10 @@
                                                                             ],
                                                               "why":  "PR-SRC2 抬升再复原并窗后净值为零，跨区 CBL1 与 CWB-SRC 均与基线 1174 完全一致。"
                                                           },
-                                               "status":  "macro_ok"
+                                               "status":  "macro_ok",
+                                               "layers":  {
+                                                              "replay":  "过（2026-11-21 t5-d9-w2-merged-verify，1174→1180 并窗净抵消：分支 2d3336131 PASS，145.7s，unchanged=1，对照根零触碰，与基线 1174 逐行相等）"
+                                                          }
                                            },
                                            {
                                                "id":  "W2-zone-cable-posref-merged",
