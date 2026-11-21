@@ -30,6 +30,8 @@ pub enum Outcome {
     Done(String),
     /// 没做成：原因 + 让人自己在管理员窗口里跑的那条命令。
     Manual { reason: String, command: String },
+    /// 做了，可结果不对：说明和下一步（再跑同一段命令没用）。
+    Failed(String),
 }
 
 // ───────────────────────── 对方地址 ─────────────────────────
@@ -513,6 +515,107 @@ pub fn boot_start_script(xml: &str, user: &str, store_password: bool, shortcut: 
     )
 }
 
+/// `powershell.exe -EncodedCommand` 要的写法：UTF-16LE 再 base64。
+fn encoded_command(script: &str) -> String {
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    crate::svc_upgrade::encode_base64(&utf16)
+}
+
+/// 提权跑 `script` 的那一层（[`elevated_launcher`] 经 `-EncodedCommand` 交出去）：输出、报错一行一行收起来，跑完写进
+/// `result`（UTF-8），出错时退出码 1。提权的窗口不藏，先说一句在做什么：存密码时的凭据框要有个看得见的主人。
+fn elevated_body(script: &str, result: &Path) -> String {
+    format!(
+        "Write-Host '正在装开机自启：注册任务计划、试跑一次，最多十几秒……'\r\n\
+         $lines = New-Object System.Collections.Generic.List[string]\r\n\
+         $code = 0\r\n\
+         try {{\r\n\
+         \x20   & {{\r\n{script}}} 2>&1 | ForEach-Object {{ $lines.Add([string]$_) }}\r\n\
+         }} catch {{\r\n\
+         \x20   $lines.Add('出错：' + $_.Exception.Message)\r\n\
+         \x20   $code = 1\r\n\
+         }}\r\n\
+         [System.IO.File]::WriteAllLines({result}, $lines)\r\n\
+         exit $code\r\n",
+        result = ps_quote(&result.display().to_string()),
+    )
+}
+
+/// 在普通的 Windows PowerShell 里跑：把 [`elevated_body`] 交给提权的 Windows PowerShell（会弹 UAC），等它跑完，以它的
+/// 退出码退出。UAC 里选了「否」退出码 1223；别的原因起不来时打印原因、退出码 1。用 `Process.Start` 不用 `Start-Process`：
+/// 后者把系统错误码丢掉了，分不出「选了否」和别的失败。
+pub fn elevated_launcher(script: &str, result: &Path) -> String {
+    format!(
+        "$si = New-Object System.Diagnostics.ProcessStartInfo\r\n\
+         $si.FileName = Join-Path $PSHOME 'powershell.exe'\r\n\
+         $si.Arguments = '-NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded}'\r\n\
+         $si.Verb = 'runas'\r\n\
+         $si.UseShellExecute = $true\r\n\
+         try {{\r\n\
+         \x20   $p = [System.Diagnostics.Process]::Start($si)\r\n\
+         }} catch {{\r\n\
+         \x20   $e = $_.Exception\r\n\
+         \x20   while ($e -and $e -isnot [System.ComponentModel.Win32Exception]) {{ $e = $e.InnerException }}\r\n\
+         \x20   if ($e -and $e.NativeErrorCode -eq 1223) {{ exit 1223 }}\r\n\
+         \x20   Write-Output $_.Exception.Message\r\n\
+         \x20   exit 1\r\n\
+         }}\r\n\
+         $p.WaitForExit()\r\n\
+         exit $p.ExitCode\r\n",
+        encoded = encoded_command(&elevated_body(script, result)),
+    )
+}
+
+/// 试跑结果（任务的 `LastTaskResult`）翻成人话：成了没有、下一步做什么。
+/// 0（已经有代理在跑、试跑的那个安静地退了）、267009（0x41301，正在跑）、「已经有一个实例在跑」算成了。
+pub fn explain_trial(code: u32) -> (bool, String) {
+    let next = match code {
+        0 => "已经有代理在跑，试跑的那个安静地退了。开机自启装好了".to_string(),
+        0x0004_1301 => "任务起的代理正在跑。开机自启装好了".to_string(),
+        0x8004_131F => "任务已经有一个实例在跑（它起的代理还在）。开机自启装好了".to_string(),
+        0x8007_0569 => "这个账户没有「作为批处理作业登录」的权限，任务起不了代理：在「本地安全策略 → 本地策略 → 用户权限分配 → \
+                        作为批处理作业登录」里加上这个账户（域里的机器可能要请域管理员改组策略），再装一次"
+            .to_string(),
+        0x8007_052E => "账户名或密码不对：用 --store-password 再装一次，输入这个账户现在的密码".to_string(),
+        0x8007_0005 => "拒绝访问：任务起代理时没有权限。看安装根和 exe 的权限；它们在网络共享上时要用 --store-password".to_string(),
+        0x8007_0002 | 0x8007_0003 => "找不到程序或目录：看 exe 和安装根还在不在；在映射的网络盘上的，开机时就没有".to_string(),
+        1 => "代理一起来就退了（退出码 1）：看安装根下 logs\\gui\\agent-worker.log".to_string(),
+        _ => format!("没见过的结果：看任务计划程序里「{TASK_NAME}」的历史"),
+    };
+    (matches!(code, 0 | 0x0004_1301 | 0x8004_131F), format!("试跑结果 {code}（0x{code:08X}）：{next}。"))
+}
+
+/// 提权那边跑完以后的结论：`code` 是启动脚本的退出码（1223 是 UAC 里选了「否」），`lines` 是提权那边写回的输出，
+/// `launcher_out` 是启动脚本自己的输出。没装上时把 `script` 交给人在管理员窗口里跑；装上了、试跑不对是 `Failed`。
+fn boot_start_outcome(code: Option<i32>, lines: &str, launcher_out: &str, script: &str) -> Outcome {
+    let manual = |reason: String| Outcome::Manual { reason, command: script.to_string() };
+    if code == Some(1223) {
+        return manual("UAC 里选了「否」，什么都没改。要装就再跑一次、选「是」；也可以在「以管理员身份运行」的 Windows PowerShell 窗口里跑下面这段".into());
+    }
+    let said: Vec<&str> = lines.lines().chain(launcher_out.lines()).map(str::trim).filter(|l| !l.is_empty()).collect();
+    if code != Some(0) {
+        let code = code.map_or_else(|| "没有".to_string(), |c| c.to_string());
+        let what = if said.is_empty() { "提权那边什么也没写回".to_string() } else { said.join("；") };
+        return manual(format!("没装上（退出码 {code}）：{what}。可以在「以管理员身份运行」的 Windows PowerShell 窗口里跑下面这段"));
+    }
+    let mut out = Vec::new();
+    let mut trial = None;
+    for l in said {
+        match l.strip_prefix("试跑结果：") {
+            Some(r) => {
+                trial = Some(match r.parse::<u32>() {
+                    Ok(n) => explain_trial(n),
+                    Err(_) if r.starts_with("没试") => (true, l.to_string()),
+                    Err(_) => (false, format!("{l}：10 秒里没见任务跑起来，看任务计划程序里「{TASK_NAME}」的历史")),
+                })
+            }
+            None => out.push(l.to_string()),
+        }
+    }
+    let (ok, text) = trial.unwrap_or_else(|| (false, format!("没读到试跑结果：看任务计划程序里「{TASK_NAME}」的历史")));
+    out.push(text);
+    if ok { Outcome::Done(out.join("\n")) } else { Outcome::Failed(out.join("\n")) }
+}
+
 /// 真去建任务计划（不提权）。
 pub fn execute_powershell(script: &str) -> Outcome {
     let out = windows_powershell_command(script).output();
@@ -617,17 +720,17 @@ pub fn install_autostart(cfg: &AgentConfig, program: &Path, listen_explicit: boo
 pub fn execute_install_autostart(cfg: &AgentConfig, program: &Path, listen_explicit: bool) -> Outcome {
     let args = agent_args(cfg, listen_explicit);
     match execute_powershell(&autostart_script(program, &args, &cfg.root)) {
-        Outcome::Done(msg) => Outcome::Done(msg),
         Outcome::Manual { reason, command } => {
             let shortcut = startup_shortcut_script(program, &args, &cfg.root);
             match execute_powershell(&shortcut) {
                 Outcome::Done(s_msg) => Outcome::Done(format!("计划任务创建受限（{reason}），已降级：{s_msg}")),
-                Outcome::Manual { reason: s_reason, .. } => Outcome::Manual {
+                Outcome::Manual { reason: s_reason, .. } | Outcome::Failed(s_reason) => Outcome::Manual {
                     reason: format!("{reason}；启动目录快捷方式降级也失败：{s_reason}"),
                     command,
                 },
             }
         }
+        other => other,
     }
 }
 
@@ -646,12 +749,29 @@ pub fn install_boot_start(cfg: &AgentConfig, program: &Path, listen_explicit: bo
     let warnings = boot_path_warnings(&cfg.root, stack_toml.as_deref(), &crate::sys::is_network_drive);
     let xml = task_xml(TaskKind::Boot { store_password }, &user, program, &task_args(cfg, listen_explicit), &cfg.root);
     let script = boot_start_script(&xml, &user, store_password, startup_shortcut().as_deref());
-    print_or_apply(apply, || install_boot_start_preview(&script, &user, store_password, &warnings), || execute_install_boot_start(&script))
+    print_or_apply(
+        apply,
+        || install_boot_start_preview(&script, &user, store_password, &warnings),
+        || {
+            for w in &warnings {
+                println!("路径检查：{w}");
+            }
+            execute_install_boot_start(&script)
+        },
+    )
 }
 
-/// 真去装开机自启（还没接上提权执行，先把脚本交给人自己跑）。
+/// 真去装开机自启：提权跑 `script`（会弹 UAC），输出经临时文件读回，结论见 [`boot_start_outcome`]。
 pub fn execute_install_boot_start(script: &str) -> Outcome {
-    Outcome::Manual { reason: "--apply 还没接上提权执行：请在「以管理员身份运行」的 Windows PowerShell 窗口里跑下面这段".into(), command: script.to_string() }
+    let result = std::env::temp_dir().join(format!("deploy-agent-boot-start-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&result);
+    let out = windows_powershell_command(&elevated_launcher(script, &result)).output();
+    let lines = std::fs::read(&result).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let _ = std::fs::remove_file(&result);
+    match out {
+        Ok(o) => boot_start_outcome(o.status.code(), &lines, &token::decode_console(&o.stdout), script),
+        Err(e) => Outcome::Manual { reason: format!("起不了 PowerShell：{e}"), command: script.to_string() },
+    }
 }
 
 fn print_or_apply(apply: bool, preview: impl FnOnce() -> String, execute: impl FnOnce() -> Outcome) -> i32 {
@@ -666,6 +786,10 @@ fn print_or_apply(apply: bool, preview: impl FnOnce() -> String, execute: impl F
         }
         Outcome::Manual { reason, command } => {
             println!("{reason}\n\n{command}");
+            1
+        }
+        Outcome::Failed(msg) => {
+            println!("{msg}");
             1
         }
     }
@@ -1206,6 +1330,7 @@ mod tests {
         assert_eq!(print_or_apply(false, || "预览".into(), || panic!("不带 --apply 不该执行")), 0);
         assert_eq!(print_or_apply(true, || panic!("--apply 不打预览"), || Outcome::Done("做成了".into())), 0);
         assert_eq!(print_or_apply(true, String::new, || Outcome::Manual { reason: "没做成".into(), command: "netsh …".into() }), 1);
+        assert_eq!(print_or_apply(true, String::new, || Outcome::Failed("装上了，试跑不对".into())), 1);
         #[cfg(windows)]
         assert_eq!(
             install_boot_start(&AgentConfig::new(std::env::temp_dir().join("deploy-agent-boot-preview")), Path::new("D:\\x\\deploy-dash.exe"), false, false, false),
@@ -1385,14 +1510,18 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn boot_start_script_parses_in_windows_powershell() {
+    fn boot_start_scripts_parse_in_windows_powershell() {
         let dir = Path::new("D:\\a&b <c> 'd'");
         let args = task_args(&AgentConfig::new(dir), false);
-        let scripts = [false, true]
-            .map(|store_password| {
-                let xml = task_xml(TaskKind::Boot { store_password }, "R&D\\o'neil", &dir.join("deploy-dash.exe"), &args, dir);
-                ps_quote(&boot_start_script(&xml, "R&D\\o'neil", store_password, Some(Path::new("C:\\it's\\x.lnk"))))
-            })
+        let [plain, with_password] = [false, true].map(|store_password| {
+            let xml = task_xml(TaskKind::Boot { store_password }, "R&D\\o'neil", &dir.join("deploy-dash.exe"), &args, dir);
+            boot_start_script(&xml, "R&D\\o'neil", store_password, Some(Path::new("C:\\it's\\x.lnk")))
+        });
+        let result = Path::new("C:\\Temp\\it's\\boot.txt");
+        let scripts = [elevated_body(&with_password, result), elevated_launcher(&plain, result), plain, with_password]
+            .iter()
+            .map(|s| ps_quote(s))
+            .collect::<Vec<_>>()
             .join(",\r\n");
         let check = format!(
             "$ErrorActionPreference = 'Stop'\r\n\
@@ -1405,7 +1534,7 @@ mod tests {
         let out = windows_powershell_command(&check).output().expect("起 PowerShell");
         let stdout = crate::token::decode_console(&out.stdout);
         assert!(out.status.success(), "解析本身没跑成：{stdout}{}", crate::token::decode_console(&out.stderr));
-        assert_eq!(stdout.split_whitespace().collect::<Vec<_>>(), ["ok", "ok"], "{stdout}");
+        assert_eq!(stdout.split_whitespace().collect::<Vec<_>>(), ["ok"; 4], "{stdout}");
     }
 
     #[test]
@@ -1470,6 +1599,99 @@ dirs = ["\\\\fs02\\web", "C:/web"]
             ["安装根 在映射的网络盘 Z: 上：Z:\\pkg"],
             "stack.toml 读不懂就只看安装根"
         );
+    }
+
+    #[test]
+    fn elevated_launcher_hands_the_script_over_encoded() {
+        let result = Path::new("C:\\Temp\\it's\\boot.txt");
+        let launcher = elevated_launcher("Write-Output 'hi'\r\n", result);
+        for want in ["$si.Verb = 'runas'", "-EncodedCommand ", "NativeErrorCode -eq 1223) { exit 1223 }", "$p.WaitForExit()", "exit $p.ExitCode"] {
+            assert!(launcher.contains(want), "缺 {want}：\n{launcher}");
+        }
+        let b64 = launcher.split("-EncodedCommand ").nth(1).and_then(|s| s.split('\'').next()).unwrap();
+        let units: Vec<u16> = b64url_decode(b64).unwrap().chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let body = String::from_utf16(&units).unwrap();
+        assert_eq!(body, elevated_body("Write-Output 'hi'\r\n", result));
+        for want in ["& {\r\nWrite-Output 'hi'\r\n} 2>&1", "WriteAllLines('C:\\Temp\\it''s\\boot.txt', $lines)", "'出错：'", "exit $code"] {
+            assert!(body.contains(want), "缺 {want}：\n{body}");
+        }
+        let cfg = AgentConfig::new(format!("D:\\{}", "很长的安装根目录名字\\".repeat(10)));
+        let xml = task_xml(TaskKind::Boot { store_password: true }, "DOMAIN\\someone", &cfg.root.join("deploy-dash.exe"), &task_args(&cfg, true), &cfg.root);
+        let real = elevated_launcher(&boot_start_script(&xml, "DOMAIN\\someone", true, None), &std::env::temp_dir().join("deploy-agent-boot-start-1.txt"));
+        let units = real.encode_utf16().count();
+        assert!(units < 30_000, "命令行放不下：{units} 个字符");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn elevated_body_writes_back_output_and_errors() {
+        let dir = std::env::temp_dir().join(format!("deploy-agent-elevated-body-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let result = dir.join("it's result.txt");
+        let ps = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from).join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+        for (script, code, want) in [
+            ("$ErrorActionPreference = 'Stop'\r\nWrite-Output '第一行'\r\nWrite-Output ('试跑结果：{0}' -f 267009)\r\n", 0, vec!["第一行", "试跑结果：267009"]),
+            ("$ErrorActionPreference = 'Stop'\r\nWrite-Output '第一行'\r\nthrow '没有输入密码，什么都没改'\r\n", 1, vec!["第一行", "出错：没有输入密码，什么都没改"]),
+        ] {
+            let _ = std::fs::remove_file(&result);
+            let out = Command::new(&ps)
+                .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &encoded_command(&elevated_body(script, &result))])
+                .output()
+                .expect("起 PowerShell");
+            assert_eq!(out.status.code(), Some(code), "{}", token::decode_console(&out.stderr));
+            let got = std::fs::read_to_string(&result).expect("结果文件");
+            assert_eq!(got.lines().collect::<Vec<_>>(), want);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trial_results_say_what_to_do_next() {
+        for (code, ok, want) in [
+            (0, true, "装好了"),
+            (267009, true, "正在跑"),
+            (0x8004_131F, true, "装好了"),
+            (2147943785, false, "作为批处理作业登录"),
+            (0x8007_052E, false, "--store-password"),
+            (0x8007_0005, false, "拒绝访问"),
+            (0x8007_0002, false, "找不到"),
+            (1, false, "agent-worker.log"),
+            (12345, false, "没见过"),
+        ] {
+            let (got_ok, text) = explain_trial(code);
+            assert_eq!(got_ok, ok, "{code}：{text}");
+            assert!(text.contains(want) && text.contains(&format!("0x{code:08X}")), "{code}：{text}");
+        }
+    }
+
+    #[test]
+    fn boot_start_outcome_reads_what_came_back() {
+        let script = "<脚本>";
+        let done = "已建任务计划：开机时起代理，之后每 5 分钟看一次\n已删掉启动文件夹里的快捷方式：C:\\x.lnk\n";
+        match boot_start_outcome(Some(0), &format!("{done}试跑结果：267009\n"), "", script) {
+            Outcome::Done(msg) => assert!(msg.contains("已建任务计划") && msg.contains("已删掉") && msg.contains("267009（0x00041301）") && msg.contains("装好了"), "{msg}"),
+            other => panic!("{other:?}"),
+        }
+        match boot_start_outcome(Some(0), &format!("{done}试跑结果：2147943785\n"), "", script) {
+            Outcome::Failed(msg) => assert!(msg.contains("已建任务计划") && msg.contains("作为批处理作业登录"), "{msg}"),
+            other => panic!("{other:?}"),
+        }
+        let skipped = boot_start_outcome(Some(0), &format!("{done}试跑结果：没试（这个任务起的代理还在跑，新装的下次开机生效）\n"), "", script);
+        assert!(matches!(&skipped, Outcome::Done(m) if m.contains("没试")), "{skipped:?}");
+        let never = boot_start_outcome(Some(0), "试跑结果：没跑起来\n", "", script);
+        assert!(matches!(&never, Outcome::Failed(m) if m.contains("历史")), "{never:?}");
+        let silent = boot_start_outcome(Some(0), "", "", script);
+        assert!(matches!(&silent, Outcome::Failed(m) if m.contains("没读到试跑结果")), "{silent:?}");
+        match boot_start_outcome(Some(1223), "", "", script) {
+            Outcome::Manual { reason, command } => assert!(reason.contains("UAC") && reason.contains("什么都没改") && command == script, "{reason}"),
+            other => panic!("{other:?}"),
+        }
+        match boot_start_outcome(Some(1), "出错：没有输入密码，什么都没改\n", "", script) {
+            Outcome::Manual { reason, command } => assert!(reason.contains("退出码 1") && reason.contains("没有输入密码") && command == script, "{reason}"),
+            other => panic!("{other:?}"),
+        }
+        let killed = boot_start_outcome(None, "", "", script);
+        assert!(matches!(&killed, Outcome::Manual { reason, .. } if reason.contains("什么也没写回")), "{killed:?}");
     }
 
     #[test]
