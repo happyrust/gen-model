@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::common::{JobKindName, JobState, QueueState, ReasonCode, SvcName, SvcState};
 use crate::jobs::JobProgress;
+use crate::watchdog::WatchdogView;
 
 /// 完整快照（`summary=0`，缺省）。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -49,6 +50,9 @@ pub struct StatusSnapshot {
     pub dbnums_seq: u64,
     /// 每个日志来源最新一行的行号（键是来源名）；比客户端手里的大就去 `/v1/logs` 取。
     pub log_heads: BTreeMap<String, u64>,
+    /// 服务守护（规范 045）；没有守护的老代理不发这个键。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watchdog: Option<WatchdogView>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

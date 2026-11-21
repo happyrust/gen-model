@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use deploy_agent::mock::{MockBackend, MockOptions};
-use deploy_agent::proto::{self, FixtureName, JobKindName, JobState, NoticeKind, ReasonCode, SvcName, SvcState};
+use deploy_agent::proto::{self, FixtureName, JobKindName, JobState, NoticeKind, ReasonCode, SvcName, SvcState, WatchdogResult, WatchdogState};
 use deploy_agent::token::{self, Token};
 use deploy_agent::watchdog::{BY, WatchdogConfig};
 use deploy_agent::{AgentConfig, AgentHandle, start_agent};
@@ -234,12 +234,15 @@ fn act(a: &(String, String, Option<u64>)) -> (&str, &str, Option<u64>) {
 
 // ───────────────────────── 用例 ─────────────────────────
 
-/// SC-1、SC-12：rs-server 退出，守护交一个启动任务把它起回来；通知一条、审计两条，结果存盘。
+/// SC-1、SC-11、SC-12：rs-server 退出，守护交一个启动任务把它起回来；通知一条、审计两条，结果存盘、进快照。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_exited_rs_server_is_started_again_with_one_notice_and_two_audit_lines() {
     let root = temp_root("restart");
     let a = start(&root, FixtureName::RunningHealthy, quick()).await;
-    let old_pid = status(a.addr).await.service(SvcName::RsServer).unwrap().pid;
+    let first = status(a.addr).await;
+    let old_pid = first.service(SvcName::RsServer).unwrap().pid;
+    let wd = first.watchdog.as_ref().expect("快照里有守护那一节");
+    assert!(wd.enabled && wd.services.iter().all(|s| s.state == WatchdogState::Idle && s.last.is_none()), "{wd:?}");
     inject(a.addr, "rs_server_exit").await;
     let job = wait_watchdog_job(a.addr, 0, 20).await;
     assert_eq!((job.kind, job.args.service, job.from.as_str()), (JobKindName::Start, Some(SvcName::RsServer), "local"));
@@ -247,6 +250,12 @@ async fn an_exited_rs_server_is_started_again_with_one_notice_and_two_audit_line
     let done = wait_job(a.addr, job.id, 20).await;
     assert_eq!((done.state, done.exit_code), (JobState::Done, Some(0)), "{done:?}");
     wait_status(a.addr, 10, "rs-server 正常", |s| state_of(s, SvcName::RsServer) == SvcState::Ok).await;
+    let s = wait_status(a.addr, 10, "快照里守护记下这次起好了", |s| {
+        s.watchdog.as_ref().and_then(|w| w.service(SvcName::RsServer)).and_then(|r| r.last.as_ref()).is_some_and(|l| l.result == WatchdogResult::Ok)
+    })
+    .await;
+    let rs = s.watchdog.as_ref().unwrap().service(SvcName::RsServer).unwrap();
+    assert_eq!((rs.state, rs.restarts_in_window, rs.last.as_ref().map(|l| (l.job_id, l.pid))), (WatchdogState::Idle, 1, Some((job.id, Some(old_pid)))));
 
     let audit = wait_audit(&a.audit, 2, 10).await;
     assert_eq!(audit.iter().map(act).collect::<Vec<_>>(), vec![("watchdog.restart", "accepted", Some(job.id)), ("watchdog.restart", "ok", Some(job.id))]);

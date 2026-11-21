@@ -151,7 +151,7 @@
 
 做法见计划 2.3。名字先按规范附录 A。
 
-- [ ] **T210 — 协议类型和快照里的一节（SC-11）**
+- [x] **T210 — 协议类型和快照里的一节（SC-11）**
   - **Acceptance**:
     - `deploy-dash-proto/src/watchdog.rs`（新）：能力名、快照的 `WatchdogView`、接口的请求和应答、重启记录；状态和结果的枚举带 `Unknown`。
     - `StatusSnapshot` 加 `watchdog: Option<…>`，没有就不发。
@@ -160,6 +160,7 @@
   - **Verify**: Rust 测试（带 `-p,deploy-dash-proto`）。
   - **Files**: `deploy-dash-proto/src/watchdog.rs`（新）、`deploy-dash-proto/src/status.rs`、`deploy-dash-proto/src/lib.rs`、`deploy-dash-proto/tests/fixtures/`、`deploy-agent/src/state.rs`、`deploy-agent/src/server.rs`
   - **Depends**: T208 · **Size**: M
+  - 实际：协议在新文件 `deploy-dash-proto/src/watchdog.rs`：能力名 `watchdog.v1`，守护的 `by`（「守护」）和 `from`（`local`）也挪到这里、代理改成引用；状态、结果两个枚举带 `Unknown`（新代理多出来的值读成它）；一次重启 `WatchdogRestart`、每个服务一项 `WatchdogService`、快照那一节 `WatchdogView`、三个接口共用的应答 `WatchdogResponse`（那一节加 `recent`）、两个请求体；路径常量 `paths::WATCHDOG`、`paths::WATCHDOG_RESUME`。每个服务的 `last` 和 `recent` 是同一个形状，所以比名单多 `service`、`pid` 两个字段。代理每次发快照都带上 `view()`；守护的任务结果核完马上再发一次，「上次自动重启」不用等下一轮采样。快照里「怀疑、等待」会晚一轮（守护在快照发出以后才看这一轮的样本），交任务、提醒、暂停时都马上再发，所以没动泵的顺序。夹具 `watchdog.json`（后端自动重启过一次、rs-server 暂停、前端怀疑），协议测试加 4 个（夹具往返、老快照没有这一节、未知取值、请求体），守护单测 1 个，接口测试第一个用例加快照一节的断言。
 
 - [ ] **T211 — 开关和恢复的接口（SC-6、Q5）**
   - **Acceptance**:
