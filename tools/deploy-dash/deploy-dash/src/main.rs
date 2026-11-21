@@ -944,8 +944,13 @@ fn main() {
     // `--direct` 时占住代理的互斥量，活到面板退出；互斥量按根路径取名，所以和代理一样先规范化路径
     #[cfg(feature = "remote")]
     let _agent_lock = match &stack_root {
-        Some(root) if args.direct => match deploy_agent::sys::acquire_single_instance(&deploy_agent::sys::instance_mutex_name(&canonical_root(root))) {
-            Ok(Some(guard)) => Some(guard),
+        Some(root) if args.direct => match deploy_agent::sys::acquire_single_instance(&deploy_agent::sys::instance_mutex_names(&canonical_root(root))) {
+            Ok(Some(guard)) => {
+                if let Some(n) = guard.note() {
+                    tracing::warn!(target: "app", "{n}");
+                }
+                Some(guard)
+            }
             Ok(None) => {
                 let _ = tx.try_send(events::UiEvent::Notice {
                     kind: events::NoticeKind::Error,

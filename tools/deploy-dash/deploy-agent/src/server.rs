@@ -352,7 +352,7 @@ impl Shared {
 
     pub(crate) fn rollback_handover_rebind(&self) {
         if self.cfg.single_instance && lock(&self.instance_guard).is_none() {
-            if let Ok(Some(g)) = sys::acquire_single_instance(&sys::instance_mutex_name(&self.cfg.root)) {
+            if let Ok(Some(g)) = sys::acquire_single_instance(&sys::instance_mutex_names(&self.cfg.root)) {
                 *lock(&self.instance_guard) = Some(g);
             }
         }
@@ -705,19 +705,23 @@ impl AgentHandle {
     pub(crate) fn take_instance_guard_later(&self) {
         let shared = self.shared.clone();
         std::thread::spawn(move || {
-            let name = sys::instance_mutex_name(&shared.cfg.root);
+            let names = sys::instance_mutex_names(&shared.cfg.root);
             let started = std::time::Instant::now();
             loop {
                 if lock(&shared.instance_guard).is_some() {
                     return;
                 }
-                if let Ok(Some(g)) = sys::acquire_single_instance(&name) {
+                if let Ok(Some(g)) = sys::acquire_single_instance(&names) {
+                    let note = g.note().map(str::to_owned);
                     let mut slot = lock(&shared.instance_guard);
                     if slot.is_none() {
                         *slot = Some(g);
                     }
                     drop(slot);
                     shared.agent_log(LogLevel::Info, format!("旧代理已退出，单实例互斥量补拿到了（等了 {:.1} 秒）", started.elapsed().as_secs_f32()));
+                    if let Some(n) = note {
+                        shared.agent_log(LogLevel::Warn, n);
+                    }
                     return;
                 }
                 // 旧进程正常一两秒就退出；老不退的（卡死了）慢慢看，反正它占着互斥量，别的代理也起不来
@@ -830,6 +834,10 @@ pub(crate) async fn start_agent_with_guard(
     });
     lock(&shared.auth).refresh();
     shared.agent_log(LogLevel::Info, format!("代理 {AGENT_VERSION} 起来了：听 {addr}，安装根 {}，后端「{label}」", shared.cfg.root.display()));
+    let lock_note = lock(&shared.instance_guard).as_ref().and_then(|g| g.note().map(str::to_owned));
+    if let Some(n) = lock_note {
+        shared.agent_log(LogLevel::Warn, n);
+    }
     if created {
         shared.agent_log(LogLevel::Info, format!("第一次起来：生成了令牌文件 {}（{acl_note}）。在服务器上用 show-token 看", shared.cfg.token_path().display()));
     }

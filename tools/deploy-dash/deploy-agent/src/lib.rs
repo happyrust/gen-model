@@ -114,11 +114,11 @@ fn run_inner(
     } else if guard_later {
         None
     } else if config.single_instance {
-        let mutex_name = sys::instance_mutex_name(&config.root);
+        let names = sys::instance_mutex_names(&config.root);
         let takeover = has_takeover_flag() || handover_pending(&config.root);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(if takeover { takeover::TAKEOVER_WAIT_SECS } else { 0 });
         loop {
-            match sys::acquire_single_instance(&mutex_name)? {
+            match sys::acquire_single_instance(&names)? {
                 Some(g) => break Some(g),
                 None if takeover && std::time::Instant::now() < deadline => {
                     std::thread::sleep(std::time::Duration::from_millis(100));
