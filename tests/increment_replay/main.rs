@@ -38,7 +38,8 @@ use crate::case::{
     unknown_keys, watch_list,
 };
 use crate::harness::{
-    Env, Service, derive_config, environment, free_port, repo, run_fixture_tool, source_args,
+    Env, Service, data_batch_still_closing_from_tasks, derive_config, environment, free_port,
+    is_meta_db_type, repo, run_fixture_tool, source_args,
 };
 
 fn run_case(env: &Env, case: &Case) {
@@ -412,6 +413,7 @@ fn run_case(env: &Env, case: &Case) {
         }
         service.wait_in_sync(case.dbnum, step.to, timeout, &what);
         if step.expect_batch_failure_cleared {
+            let _ = service.wait_terminal_task(case.dbnum, step.to, Duration::from_secs(15), &what);
             let left = service.batch_failure(case.dbnum);
             assert!(
                 left.is_none(),
@@ -954,4 +956,61 @@ fn expect_in_sync_rejects_non_desi_companion() {
     }))
     .expect("JSON 解得开");
     check_companions(&case);
+}
+
+#[test]
+fn data_batch_still_closing_handles_syst_window_rollback_and_reconcile_requeue() {
+    let task = |dbnum: u64, end_sesno: u64, state: &str| {
+        serde_json::json!({
+            "kind": "data_batch",
+            "dbnum": dbnum,
+            "end_sesno": end_sesno,
+            "state": state,
+        })
+    };
+
+    // 1. SYST 写完水位但在 mdb_reload / task_end 阶段仍为 running → 需继续等待收尾
+    assert!(data_batch_still_closing_from_tasks(
+        &[task(8191, 1456, "running")],
+        8191,
+        1456
+    ));
+    // 2. 回退后重跑：历史里已有更早的同右端 succeeded，但新任务仍在 running → 仍须等待
+    assert!(data_batch_still_closing_from_tasks(
+        &[task(8000, 729, "running"), task(8000, 729, "succeeded")],
+        8000,
+        729
+    ));
+    // 3. 仅有 queued 且尚无任何终态任务 → 须等待
+    assert!(data_batch_still_closing_from_tasks(
+        &[task(8191, 1456, "queued")],
+        8191,
+        1456
+    ));
+    // 4. 2026-10-27 场景：已有终态任务、仅对账轮随后新排了一条 queued → 不拦
+    assert!(!data_batch_still_closing_from_tasks(
+        &[task(8000, 728, "queued"), task(8000, 728, "succeeded")],
+        8000,
+        728
+    ));
+    // 5. 已落终态或冷重启空表或其它库/其它右端 running → 立即放行
+    assert!(!data_batch_still_closing_from_tasks(
+        &[task(8191, 1456, "succeeded")],
+        8191,
+        1456
+    ));
+    assert!(!data_batch_still_closing_from_tasks(&[], 8000, 730));
+    assert!(!data_batch_still_closing_from_tasks(
+        &[task(8000, 725, "running"), task(8191, 1455, "running")],
+        8191,
+        1456
+    ));
+
+    // Meta 库判相名单与 DataPhase::of_db_type 一致
+    for meta in ["SYST", "syst", "DICT", "COMM", "MISC", "GLB", "GLOB"] {
+        assert!(is_meta_db_type(meta), "{meta} 应判为 meta 库");
+    }
+    for non_meta in ["DESI", "CATA", "PADD", ""] {
+        assert!(!is_meta_db_type(non_meta), "{non_meta} 不应判为 meta 库");
+    }
 }

@@ -1339,7 +1339,7 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
             let expected_state = step.task_state.as_deref().unwrap_or("succeeded");
             let want_terminal = matches!(expected_state, "succeeded" | "failed" | "partial");
             let task = if step.expect_model_sesno_stay.is_some() || want_terminal {
-                service.latest_terminal_task(case.dbnum, end)
+                service.wait_terminal_task(case.dbnum, end, Duration::from_secs(15), what)
             } else {
                 service.latest_task(case.dbnum, end)
             }
