@@ -768,6 +768,7 @@ mod tests {
             guard: Default::default(),
             backend_exe_note: String::new(),
             services: Vec::new(),
+            watchdog: None,
         };
         let BackendEvent::Snapshot(st) = to_backend(UiEvent::Snapshot(Box::new(snapshot("g7")))) else { panic!() };
         let b = st.backend.as_ref().unwrap();

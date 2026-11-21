@@ -5,9 +5,10 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -120,7 +121,8 @@ pub fn status_chip(t: &Tokens, kind: RowKind, phrase: &str, starting_for: Option
     }
 }
 
-fn head(t: &Tokens, c: &Cols) -> AnyElement {
+/// `extra` 放在表头右端（「自动重启」开关）。
+fn head(t: &Tokens, c: &Cols, extra: Option<AnyElement>) -> AnyElement {
     let cell = |w: f32, text: &'static str, right: bool| {
         div().w(px(w)).flex_shrink_0().whitespace_nowrap().when(right, |d| d.text_right()).child(text)
     };
@@ -142,13 +144,40 @@ fn head(t: &Tokens, c: &Cols) -> AnyElement {
         .when(c.show_extras, |this| this.child(cell(c.port, "端口", true)).child(cell(c.pid, "进程号", true)))
         .child(cell(c.up, "已运行", true))
         .when(c.show_extras, |this| this.child(cell(c.beat, "心跳", false)))
-        .child(div().flex_1())
+        .child(h_flex().flex_1().min_w_0().justify_end().children(extra))
         .into_any_element()
 }
 
 impl DashApp {
     pub(crate) fn render_services(&self, t: &Tokens, now: Instant, table_w: f32, narrow: bool, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let c = cols(table_w, narrow);
+        let frozen = self.st.frozen(now);
+        // 只有代理有服务守护时才有这个开关；字同网页
+        let wd_switch = self.st.snapshot.as_ref().and_then(|s| s.watchdog.as_ref()).map(|w| {
+            let on = w.enabled;
+            let tip = if frozen {
+                "现在拿不到状态"
+            } else if on {
+                "开着：服务被外部关掉（进程没了）时自动起回来，手动停的不起。点一下关掉"
+            } else {
+                "关着：服务被外部关掉也不自动起。点一下打开，暂停了的服务一并恢复"
+            };
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .child(
+                    Switch::new("wd-switch")
+                        .small()
+                        .checked(on)
+                        .label("自动重启")
+                        .accessibility_label("自动重启")
+                        .disabled(frozen)
+                        .when(self.hover_ui(), |s| s.tooltip(tip))
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| this.set_watchdog(*checked, cx))),
+                )
+                .child(div().whitespace_nowrap().child(if on { "开" } else { "关" }))
+                .into_any_element()
+        });
         let mut table = v_flex()
             .w_full()
             .h(px(TABLE_H))
@@ -156,7 +185,7 @@ impl DashApp {
             .border_color(t.line)
             .rounded(t.radius_lg)
             .overflow_hidden()
-            .child(head(t, &c));
+            .child(head(t, &c, wd_switch));
         for (k, svc) in Svc::ALL.iter().copied().enumerate() {
             if k > 0 {
                 table = table.child(div().h(px(1.)).w_full().bg(t.line));
@@ -223,6 +252,7 @@ impl DashApp {
         let starting_for = self.st.lifecycle_job().and_then(|j| j.step_started[i]).map(|t0| clock.saturating_duration_since(t0));
         let waiting_for = self.st.waiting_since[i].map(|t0| clock.saturating_duration_since(t0));
         let line_color = if selected { t.accent } else { t.spark };
+        let watch = self.st.snapshot.as_ref().and_then(|s| s.watchdog.as_ref()).and_then(|w| crate::model::watch_line(w.svc(svc), w.enabled, snap.as_ref()));
 
         // 名称（无端口/进程号列时并进第二行）
         let name = h_flex()
@@ -329,7 +359,7 @@ impl DashApp {
             _ => div().text_sm().text_color(t.muted).child(format::NONE).into_any_element(),
         };
 
-        let ops = self.render_row_ops(t, svc, kind, pid, cx);
+        let ops = self.render_row_ops(t, svc, kind, pid, now, cx);
 
         h_flex()
             .id(("svc-row", i))
@@ -345,7 +375,26 @@ impl DashApp {
             .when(!selected && hover, |this| this.hover(|s| s.bg(t.soft.opacity(0.6))))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_select(svc, cx)))
             .child(name)
-            .child(div().w(px(c.status)).flex_shrink_0().overflow_hidden().child(status_chip(t, kind, phrase, starting_for, waiting_for, self.st.frozen(now))))
+            .child(
+                v_flex()
+                    .w(px(c.status))
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .child(status_chip(t, kind, phrase, starting_for, waiting_for, self.st.frozen(now)))
+                    .when_some(watch, |this, l| {
+                        let tip = l.tip;
+                        this.child(
+                            div()
+                                .id(("wd-line", i))
+                                .text_xs()
+                                .text_color(if l.warn { t.warn_text } else { t.muted })
+                                .whitespace_nowrap()
+                                .truncate()
+                                .child(l.text)
+                                .when(hover && !tip.is_empty(), |d| d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))),
+                        )
+                    }),
+            )
             .child(ticks_el)
             .child(cpu_el)
             .child(mem_el)
@@ -359,9 +408,12 @@ impl DashApp {
             .into_any_element()
     }
 
-    fn render_row_ops(&self, _t: &Tokens, svc: Svc, kind: RowKind, pid: u32, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row_ops(&self, _t: &Tokens, svc: Svc, kind: RowKind, pid: u32, now: Instant, cx: &mut Context<Self>) -> AnyElement {
         let i = svc.index();
         let busy = self.st.job.is_some();
+        let frozen = self.st.frozen(now);
+        // 开关开着、这个服务被守护暂停了才给「恢复自动重启」（同网页）
+        let resumable = self.st.snapshot.as_ref().and_then(|s| s.watchdog.as_ref()).is_some_and(|w| w.enabled && w.svc(svc).is_some_and(|x| x.paused));
         let name = svc.title();
         // 统一由数据层驱动判定是否允许单服务停/重启
         let single_ok = self.driver.can_stop_single_service();
@@ -453,11 +505,17 @@ impl DashApp {
                     }))
                     .item(PopupMenuItem::new(if single_ok { "停止…" } else { "停止…（当前模式不能单独停，用「全部停止…」）" }).disabled(!running || busy || !single_ok).on_click(move |_, window, cx| {
                         let _ = w3.update(cx, |app, cx| app.confirm_stop(svc, window, cx));
-                    }))
-                    .item(PopupMenuItem::new("打开日志所在文件夹").on_click(move |_, window, cx| {
-                        let d = dir.clone();
-                        let _ = w4.update(cx, |app, cx| app.open_folder(d, window, cx));
                     }));
+                if resumable {
+                    let w = weak.clone();
+                    menu = menu.item(PopupMenuItem::new("恢复自动重启").icon(IconName::Play).disabled(frozen).on_click(move |_, _, cx| {
+                        let _ = w.update(cx, |app, cx| app.resume_watchdog(svc, cx));
+                    }));
+                }
+                menu = menu.item(PopupMenuItem::new("打开日志所在文件夹").on_click(move |_, window, cx| {
+                    let d = dir.clone();
+                    let _ = w4.update(cx, |app, cx| app.open_folder(d, window, cx));
+                }));
                 if let Some(u) = url.clone().filter(|u| !u.is_empty()) {
                     menu = menu.separator().item(PopupMenuItem::new("打开网页").icon(IconName::ExternalLink).disabled(!running).on_click(move |_, _, cx| cx.open_url(&u)));
                 }

@@ -36,7 +36,7 @@ use crate::http;
 use crate::model::{
     BackendHealth, BackendJobs, DbnumRow, DiskInfo, DoctorProblem, DoctorReport, DriftItem, FailureRow, Guard, HistorySeed, JobKind,
     LockInfo, MetricSample, ProcMetric, ProjectForm, ProjectInfo, QueueRow, QueueState, ReasonCode, ServiceSnap, StackSnapshot, Svc,
-    SvcState, Urls,
+    SvcState, SvcWatch, Urls, WatchRestart, WatchResult, WatchState, Watchdog,
 };
 
 /// 缺省退避（秒，设计 3.4）：第 1 次、第 2 次失败之后，以后都按最后一格。
@@ -697,6 +697,8 @@ struct Shared {
     stop: AtomicBool,
     mode: AtomicU8,
     can_stop_single: AtomicBool,
+    /// 代理报了 `watchdog.v1`：只有这时快照里的守护一节才交给界面。
+    watchdog: AtomicBool,
     focus: AtomicU8,
     /// 刚从后台切回选中：日志游标落下太多时只补最后 800 行。
     refocused: AtomicBool,
@@ -728,6 +730,7 @@ impl Shared {
             stop: AtomicBool::new(false),
             mode: AtomicU8::new(MODE_UNKNOWN),
             can_stop_single: AtomicBool::new(true),
+            watchdog: AtomicBool::new(false),
             focus: AtomicU8::new(Focus::Selected as u8),
             refocused: AtomicBool::new(false),
             display_name: Mutex::new(display_name),
@@ -793,7 +796,12 @@ impl Out {
 
     /// 一份完整快照拆成界面的三种事件，并记下来（304 时重发、摘要给服务器列表）。
     fn snapshot(&self, snap: &proto::StatusSnapshot) {
-        self.send(UiEvent::Snapshot(Box::new(snapshot_of(snap))));
+        let mut m = snapshot_of(snap);
+        // 没报 watchdog.v1 的代理不会自动重启，快照里就算有这一节也不给界面，免得让人以为它会
+        if !self.sh.watchdog.load(Ordering::Relaxed) {
+            m.watchdog = None;
+        }
+        self.send(UiEvent::Snapshot(Box::new(m)));
         if let Some(m) = metrics_of(snap) {
             self.send(UiEvent::Metrics(Box::new(m)));
         }
@@ -1038,6 +1046,7 @@ impl Poller {
             self.out.sh.mode.store(if probe.info.mock { MODE_MOCK } else { MODE_REAL }, Ordering::Relaxed);
             let single_ok = probe.info.caps.is_empty() || probe.info.caps.iter().any(|c| c == "jobs.stop_single");
             self.out.sh.can_stop_single.store(single_ok, Ordering::Relaxed);
+            self.out.sh.watchdog.store(probe.info.caps.iter().any(|c| c == proto::CAP_WATCHDOG), Ordering::Relaxed);
             *lock(&self.out.sh.agent) = Some(probe.clone());
             self.greeted = Some(probe);
         }
@@ -1304,6 +1313,8 @@ impl Commander {
                 self.out.send(UiEvent::Rooms(Box::new(read)));
             }
             Command::SetIncrements(on) => self.queue(on),
+            Command::SetWatchdog(on) => self.watchdog_set(on),
+            Command::ResumeWatchdog(svc) => self.watchdog_resume(svc),
             Command::RefreshNow => {
                 let _ = self.out.link.call("POST", proto::paths::REFRESH, Some("{}"), true, SHORT);
                 let _ = self.wake.send(());
@@ -1424,6 +1435,36 @@ impl Commander {
         }
     }
 
+    /// 「自动重启」开关。代理先换好快照再回话，开关的新样子跟着下一份快照来；成功不另外提示（同网页）。
+    fn watchdog_set(&mut self, on: bool) {
+        let body = proto::encode(&proto::WatchdogSetRequest { enabled: on });
+        self.watchdog_call(if on { "打开自动重启" } else { "关掉自动重启" }, "PUT", proto::paths::WATCHDOG, &body);
+    }
+
+    fn watchdog_resume(&mut self, svc: Svc) {
+        let body = proto::encode(&proto::WatchdogResumeRequest { service: wire_svc(svc) });
+        let t = svc.title();
+        let pad = if t.is_ascii() { " " } else { "" };
+        if self.watchdog_call(&format!("恢复{pad}{t}{pad}的自动重启"), "POST", proto::paths::WATCHDOG_RESUME, &body) {
+            self.out.notice(NoticeKind::Success, format!("{t} 恢复自动重启了"), "进程不在时接着替它起");
+        }
+    }
+
+    /// 没做成弹「<做什么>没做成」，字同网页。
+    fn watchdog_call(&mut self, what: &str, method: &str, path: &str, body: &str) -> bool {
+        let title = format!("{what}没做成");
+        match self.out.link.call(method, path, Some(body), true, SHORT) {
+            Reply::Ok(_) => return true,
+            Reply::Refused(r) => {
+                let message = if r.message.is_empty() { r.text() } else { r.message };
+                self.out.notice(NoticeKind::Warning, title, message)
+            }
+            Reply::Denied => self.out.notice(NoticeKind::Error, title, format!("{} 拒绝了令牌", self.out.link.name)),
+            Reply::Down(why) => self.out.notice(NoticeKind::Error, title, format!("连不上 {}：{why}", self.out.link.name)),
+        }
+        false
+    }
+
     /// 故障注入、切场景：只有模拟代理认（同 stack.rs 不认）。刚启动还没握手时最多等 3 秒问清是不是模拟。
     fn debug(&mut self, path: &str, body: String) {
         let until = Instant::now() + Duration::from_secs(3);
@@ -1465,6 +1506,43 @@ fn wire_svc(s: Svc) -> proto::SvcName {
         Svc::RsServer => proto::SvcName::RsServer,
         Svc::Frontend => proto::SvcName::Frontend,
     }
+}
+
+/// 快照里的守护一节。不认识的服务丢掉；代理多出来的状态当没事。
+fn watchdog_of(w: &proto::WatchdogView) -> Watchdog {
+    let services = w
+        .services
+        .iter()
+        .filter_map(|x| {
+            Some(SvcWatch {
+                svc: svc_of(x.service)?,
+                state: match x.state {
+                    proto::WatchdogState::Suspect => WatchState::Suspect,
+                    proto::WatchdogState::Waiting => WatchState::Waiting,
+                    proto::WatchdogState::Restarting => WatchState::Restarting,
+                    proto::WatchdogState::Blocked => WatchState::Blocked,
+                    proto::WatchdogState::Paused => WatchState::Paused,
+                    proto::WatchdogState::Idle | proto::WatchdogState::Unknown => WatchState::Idle,
+                },
+                reason: x.reason.clone(),
+                paused: x.paused,
+                paused_reason: x.paused_reason.clone(),
+                last: x.last.as_ref().map(|l| WatchRestart {
+                    at: parse_time(&l.at),
+                    pid: l.pid.filter(|p| *p != 0),
+                    job_id: l.job_id,
+                    result: match l.result {
+                        proto::WatchdogResult::Running => WatchResult::Running,
+                        proto::WatchdogResult::Ok => WatchResult::Ok,
+                        proto::WatchdogResult::Failed => WatchResult::Failed,
+                        proto::WatchdogResult::Unknown => WatchResult::Unknown,
+                    },
+                    result_text: l.result_text.clone(),
+                }),
+            })
+        })
+        .collect();
+    Watchdog { enabled: w.enabled, services }
 }
 
 /// 新代理多出来的状态按「异常」显示，原因文字照代理给的。
@@ -1587,6 +1665,7 @@ fn snapshot_of(s: &proto::StatusSnapshot) -> StackSnapshot {
             min_disk_free_gb: s.guard.min_disk_free_gb,
         },
         backend_exe_note: s.backend_exe_note.clone(),
+        watchdog: s.watchdog.as_ref().map(watchdog_of),
         services: s
             .services
             .iter()
@@ -2487,6 +2566,126 @@ mod tests {
         assert!(evs.iter().any(|e| matches!(e, UiEvent::JobFinished { id: 41, kind: JobKind::Down, exit_code: 6, .. })));
         let reasons = evs.iter().find_map(|e| if let UiEvent::DownBusy { reasons } = e { Some(reasons.clone()) } else { None }).unwrap();
         assert_eq!(reasons, ["库 7997 正在初始化（解析）"]);
+    }
+
+    fn info_with(caps: &[&str]) -> (u16, String) {
+        let i = proto::AgentInfo {
+            schema: proto::SCHEMA,
+            agent_version: "0.1.0".into(),
+            agent: proto::AGENT_NAME.into(),
+            caps: caps.iter().map(|c| c.to_string()).collect(),
+            ..Default::default()
+        };
+        (200, proto::encode(&i))
+    }
+
+    /// 守护一节：后端自动重启过一次、起好了；rs-server 重启 3 次还不行，暂停了；前端是代理新加的状态。
+    fn sample_watchdog() -> proto::WatchdogView {
+        use proto::{SvcName as N, WatchdogResult as R, WatchdogState as W};
+        let idle = |service: N| proto::WatchdogService { service, state: W::Idle, ..Default::default() };
+        let restart = |service: N, at: &str, pid: Option<u32>, job_id: u64, result: R, text: &str| proto::WatchdogRestart {
+            at: at.into(),
+            service,
+            pid,
+            job_id,
+            result,
+            result_text: text.into(),
+        };
+        proto::WatchdogView {
+            enabled: true,
+            services: vec![
+                idle(N::Database),
+                proto::WatchdogService { last: Some(restart(N::Backend, "2026-11-12T19:12:03+08:00", Some(12340), 58, R::Ok, "已起好")), ..idle(N::Backend) },
+                proto::WatchdogService {
+                    state: W::Paused,
+                    restarts_in_window: 3,
+                    paused: true,
+                    paused_reason: "10 分钟里自动重启了 3 次还是不行".into(),
+                    last: Some(restart(N::RsServer, "2026-11-12T19:18:40+08:00", Some(0), 61, R::Failed, "退出码 1：没起来")),
+                    ..idle(N::RsServer)
+                },
+                proto::WatchdogService { state: W::Unknown, reason: "代理新加的状态".into(), ..idle(N::Frontend) },
+            ],
+        }
+    }
+
+    /// 带守护的代理：`/v1/info` 报 `caps`，快照带 [`sample_watchdog`]；开关、恢复照收，只有打开开关回 500。
+    fn watchdog_agent(caps: &'static [&'static str]) -> impl Fn(&Seen) -> (u16, String) + Send + Sync + 'static {
+        let first = proto::StatusSnapshot { watchdog: Some(sample_watchdog()), ..sample_status(7) };
+        let answer = || (200, proto::encode(&proto::WatchdogResponse { schema: proto::SCHEMA, agent_version: "0.1.0".into(), view: sample_watchdog(), recent: Vec::new() }));
+        move |req| match (req.method.as_str(), req.route()) {
+            (_, "/v1/ping") => ping_ok(),
+            (_, "/v1/info") => info_with(caps),
+            (_, "/v1/status") if req.query("since").is_none() => (200, proto::encode(&first)),
+            (_, "/v1/status") => not_modified(),
+            ("PUT", "/v1/watchdog") if req.body.contains("true") => error(500, "internal", "写 agent.toml 失败：拒绝访问"),
+            ("PUT", "/v1/watchdog") | ("POST", "/v1/watchdog/resume") => answer(),
+            _ => error(404, "not_found", "没有这个端点"),
+        }
+    }
+
+    fn first_snapshot(evs: &[UiEvent]) -> StackSnapshot {
+        evs.iter().find_map(|e| if let UiEvent::Snapshot(s) = e { Some(s.as_ref().clone()) } else { None }).expect("应收到快照")
+    }
+
+    #[test]
+    fn watchdog_section_reaches_the_panel_only_from_agents_that_report_it() {
+        let agent = FakeAgent::start(watchdog_agent(&["jobs.stop_single", proto::CAP_WATCHDOG]));
+        let (mut c, rx) = client(agent.port);
+        let evs = collect(&rx, 5.0, |e| matches!(e, UiEvent::Snapshot(_)));
+        c.shutdown(true);
+        let w = first_snapshot(&evs).watchdog.expect("报了 watchdog.v1：快照里有守护");
+        assert!(w.enabled);
+        assert_eq!(w.services.len(), 4);
+        let rs = w.svc(Svc::RsServer).unwrap();
+        assert_eq!((rs.state, rs.paused, rs.paused_reason.as_str()), (WatchState::Paused, true, "10 分钟里自动重启了 3 次还是不行"));
+        let last = rs.last.as_ref().unwrap();
+        assert_eq!((last.job_id, last.result, last.pid, last.result_text.as_str()), (61, WatchResult::Failed, None, "退出码 1：没起来"), "进程号 0 当没有");
+        assert_eq!(last.at, Some(UNIX_EPOCH + Duration::from_secs(1_794_482_320)));
+        let be = w.svc(Svc::Backend).and_then(|b| b.last.as_ref()).unwrap();
+        assert_eq!((be.pid, be.job_id, be.result), (Some(12340), 58, WatchResult::Ok));
+        assert_eq!(w.svc(Svc::Frontend).map(|f| (f.state, f.reason.as_str())), Some((WatchState::Idle, "代理新加的状态")), "代理多出来的状态当没事");
+
+        let old = FakeAgent::start(watchdog_agent(&["jobs.stop_single"]));
+        let (mut c, rx) = client(old.port);
+        let evs = collect(&rx, 5.0, |e| matches!(e, UiEvent::Snapshot(_)));
+        c.shutdown(true);
+        assert!(first_snapshot(&evs).watchdog.is_none(), "没报 watchdog.v1 的代理不会自动重启：界面上不出");
+    }
+
+    #[test]
+    fn watchdog_switch_and_resume_go_to_the_agent() {
+        let agent = FakeAgent::start(watchdog_agent(&["jobs.stop_single", proto::CAP_WATCHDOG]));
+        let (mut c, rx) = client(agent.port);
+        collect(&rx, 5.0, |e| matches!(e, UiEvent::Snapshot(_)));
+        c.send(Command::SetWatchdog(false));
+        c.send(Command::ResumeWatchdog(Svc::RsServer));
+        let evs = collect(&rx, 5.0, |e| matches!(e, UiEvent::Notice { kind: NoticeKind::Success, .. }));
+        c.send(Command::SetWatchdog(true));
+        let evs2 = collect(&rx, 5.0, |e| matches!(e, UiEvent::Notice { kind: NoticeKind::Warning, .. }));
+        c.shutdown(true);
+
+        let seen = agent.seen();
+        let sets: Vec<(String, bool)> = seen
+            .iter()
+            .filter(|s| s.route() == "/v1/watchdog")
+            .map(|s| (s.method.clone(), proto::decode::<proto::WatchdogSetRequest>(&s.body).unwrap().enabled))
+            .collect();
+        assert_eq!(sets, [("PUT".to_string(), false), ("PUT".to_string(), true)]);
+        let resume = seen.iter().find(|s| s.route() == "/v1/watchdog/resume").expect("应发恢复");
+        assert_eq!(resume.method, "POST");
+        assert_eq!(proto::decode::<proto::WatchdogResumeRequest>(&resume.body).unwrap().service, proto::SvcName::RsServer);
+        assert!(seen.iter().filter(|s| s.route().starts_with("/v1/watchdog")).all(|s| s.auth.as_deref() == Some(format!("Bearer {TEST_TOKEN}").as_str())));
+
+        let said = |evs: &[UiEvent], want: NoticeKind| {
+            evs.iter().find_map(|e| match e {
+                UiEvent::Notice { kind, title, message, .. } if *kind == want => Some((title.clone(), message.clone())),
+                _ => None,
+            })
+        };
+        assert_eq!(said(&evs, NoticeKind::Success), Some(("rs-server 恢复自动重启了".to_string(), "进程不在时接着替它起".to_string())));
+        assert!(!notices(&evs).iter().any(|(k, _)| matches!(k, NoticeKind::Warning | NoticeKind::Error)), "关掉开关成功不弹提示：{:?}", notices(&evs));
+        assert_eq!(said(&evs2, NoticeKind::Warning), Some(("打开自动重启没做成".to_string(), "写 agent.toml 失败：拒绝访问".to_string())));
     }
 
     #[test]
