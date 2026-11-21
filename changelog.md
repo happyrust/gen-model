@@ -91,6 +91,19 @@
   `cargo check` 通过；plant-ui `cargo test -p rs-plant -p plant-ui -p plant-ui-data` 608 过 / 0 失败 / 16 忽略、wasm32 `cargo check` 通过。
 
 ## 0.1.50 — 2026-11-20
+### 增量规划级联：设计引用（`POSREF`）命中的下游 `CWBRAN` / `EQUI` 二次传播至电缆端点/路由级联（GitHub #333）
+
+- **为什么**：`window_root_plan.rs` 此前将 `DesignReferenceCascade`（`POSREF` 等）与 `CableEndpointCascade`（规则 E `CWBRAN` 路由 / 规则 F `EQUI/ELCONN` 端点）完全并行执行且互不传递结果。当用户仅移动上游桥架路径点 `POINTR`（如 `D9-cwbran-rpath-move` 的 `PR-SRC2 24384/33605 +300 U`）时，`DesignReferenceCascade` 通过 `POSREF` 准确命中下游 `RN-DST2` 所属 `CWBRAN-DST (24384/33611)`，但该下游 `CWBRAN` 不在窗口账本里、未进入 `CableEndpointCascade`，导致经 `EXTGEO.ENDREF → RN-DST2` 挂在 `CWBRAN-DST` 上的跨区电缆 `CABLE (24384/33618)` 漏重建（GitHub #333）。
+- **改**：
+  - `src/data_interface/cable_endpoint.rs`：新增纯函数 `secondary_sources_from_roots`（从 `DesignReferenceCascade::referrer_roots` 提取落到 `CWBRAN` 的 `Rule::Route` 二次源与落到 `EQUI`/`ELCONN` 的 `Rule::Endpoint` 二次源并沿 `owners` 展开子孙覆盖 `ELCONN`）、`with_foreign_members_for_sources` 及 `CableEndpointCascade::absorb`；新增 2 项单测；
+  - `src/data_interface/window_root_plan.rs`：`std::thread::scope` 汇合三路级联后，当 `cable_on && design_on && !design_reference.referrer_roots.is_empty()` 且提取到二次源时补跑一次 `CableEndpointCascade::from_sources`（含跨库交接）并 `absorb` 合并进 `cable_endpoint`；无 `CWBRAN`/`EQUI` 命中时零 I/O。
+- **验证**：
+  - L0 单测：`cable_endpoint::tests::` + `window_root_plan::tests::` → 非 live **62 passed / 0 failed**（0.02s）+ 真库 live **4/4 passed**（`live_zdj7200`、`live_aps`、`live_ams8000`、`live_existing_windows`），合计 **66 passed / 0 failed**；
+  - L2 实测（`increment_replay-nondesi.exe` + `shadow-ams-nondesi`，`AIOS_REPLAY_STRICT_KEYS=1`）：
+    - `t5-d9-cwbran-verify`（`D9-cwbran-rpath-move`，`1174→1180`）：修前主线 `aios-database-e3d89.exe` 在 `1175` 复现红（`touched=2`，漏 `24384/33618`）；修后 `aios-database-d9-333.exe` **PASS**（265.1s，`1175` 与 `1178` 均 `touched=3` 拉齐 `24384/33602`、`24384/33611`、`24384/33618` 走 `regen`，4 个记账尾会话 `unit_count=0`，还原后与 `1174` 逐行相等）；
+    - `t5-d9-w2-merged-verify`（`W2-cwbran-roundtrip-merged`，`1174→1180` 并窗净抵消）：**PASS**（145.7s）；
+    - `t5-329-d10-verify`（`D10-zone-move-cable-posref`，`#329`）：**PASS**（144.5s，零回归）。
+
 ### L2 增量回放框架：支持非 DESI 伙伴库（`Companion::non_desi`）演进与 `hold_primary` 完整目录级联/行对拍/RVM 断言
 
 - **为什么**：此前 `tests/increment_replay` 将全部 `companions` 无条件并入 `watch_dbnums` 并在 `init` 等待 DESI 三水位，导致无法在 L2 回放中驱动非 DESI 目录库（如 CATA `db5052`）推进以验收 `CT-C1`（目录真变化）、`CT-C4`（非 DESI 孤立目录变更）与 `CT-W2`（目录并窗净抵消）；同时 `hold_primary` 分支未串起目录对账（`expect_catalogue_stamp_only` / `expect_catalogue_out_of_scope_behind`）、级联任务（`companion_tasks`）、行对拍（`records_equal_to_step`）与 E3D RVM 表面对拍。

@@ -1710,8 +1710,11 @@ impl WindowRootSources {
         let structural_on = crate::options::model_structural_connection_cascade();
         let cable_on = crate::options::model_cable_endpoint_cascade();
         let design_on = crate::options::model_design_reference_cascade();
-        let ((structural_connection, structural_ms), (cable_endpoint, cable_ms), (design_reference, design_ref_ms)) =
-            std::thread::scope(|scope| {
+        let (
+            (structural_connection, structural_ms),
+            (mut cable_endpoint, mut cable_ms),
+            (design_reference, design_ref_ms),
+        ) = std::thread::scope(|scope| {
                 let structural = structural_on.then(|| {
                     scope.spawn(|| {
                         let started = Instant::now();
@@ -1793,6 +1796,33 @@ impl WindowRootSources {
                     (design_reference, design_ref_ms),
                 )
             });
+        // GitHub #333：设计引用级联（如 POSREF）命中的同库下游 CWBRAN / EQUI 不在窗口账本里，
+        // 但其路由节点（RNODE 等）或端点（ELCONN）世界坐标已随参照件漂移，需二次传播给电缆级联。
+        if cable_on && design_on && !design_reference.referrer_roots.is_empty() {
+            let secondary = crate::data_interface::cable_endpoint::secondary_sources_from_roots(
+                &design_reference.referrer_roots,
+                &index.owners,
+                &roots_t,
+            );
+            if !secondary.is_empty() {
+                let started = Instant::now();
+                let extra = crate::data_interface::cable_endpoint::CableEndpointCascade::from_sources(
+                    &secondary,
+                    file,
+                    target_sesno,
+                    &index.owners,
+                    &roots_t,
+                )
+                .with_foreign_members_for_sources(
+                    &secondary,
+                    &index.owners,
+                    index.dbnum,
+                    design_dbs,
+                );
+                cable_endpoint.absorb(extra);
+                cable_ms += started.elapsed();
+            }
+        }
         timings.cascade_structural = structural_ms;
         timings.cascade_cable = cable_ms;
         timings.cascade_design_ref = design_ref_ms;
