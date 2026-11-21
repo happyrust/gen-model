@@ -1036,6 +1036,104 @@ mod tests {
         assert!(window_diff_cache().lock().unwrap().is_empty());
     }
 
+    /// 真库实测对拍（#325）：在配置的真实 E3D 工程库上对比「全链扫描 + slice_table」与
+    /// 「since_sesno 尾段快算」，断言 versions / noun / unit_root / unit_noun / truncated
+    /// 逐字段完全一致，并输出实测冷算与缓存命中耗时。
+    #[tokio::test]
+    #[ignore = "manual live: needs the configured MDB project directory"]
+    async fn live_probe_node_versions_tail_fastpath_parity_on_a_real_database()
+    -> anyhow::Result<()> {
+        let node = crate::fast_model::e3d_model_service::parse_refno(
+            &std::env::var("AIOS_NODE_VERSIONS_PROBE_ROOT")
+                .unwrap_or_else(|_| "24384/26547".into()),
+        )?;
+        let dbnum = std::env::var("AIOS_NODE_VERSIONS_PROBE_DBNUM")
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or(8000);
+        let service = E3dModelService::from_current().await?;
+        let file = service.source_file(dbnum)?.to_path_buf();
+        let fingerprint = source_fingerprint(&file)?;
+        let chain = session_chain(&file)?;
+        anyhow::ensure!(chain.len() >= 2, "chain too short: {}", chain.len());
+        let latest = chain.last().unwrap().sesno;
+        let tail_span = std::env::var("AIOS_NODE_VERSIONS_PROBE_TAIL")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(5);
+        let since_idx = chain.len().saturating_sub(tail_span + 1);
+        let since_sesno = chain[since_idx].sesno;
+
+        forget_all_tables();
+        let t_full = Instant::now();
+        let full_table =
+            compute_table(&service, &file, &fingerprint, dbnum, node, DiffScope::Subtree, None)?;
+        let full_ms = t_full.elapsed().as_millis();
+        let from_full = slice_table(&full_table, Some(since_sesno), None, false)?;
+
+        forget_all_tables();
+        let t_tail_cold = Instant::now();
+        let tail_table = compute_table(
+            &service,
+            &file,
+            &fingerprint,
+            dbnum,
+            node,
+            DiffScope::Subtree,
+            Some(since_sesno),
+        )?;
+        let tail_cold_ms = t_tail_cold.elapsed().as_millis();
+        let from_tail = slice_table(&tail_table, Some(since_sesno), None, false)?;
+
+        // 保留 WINDOW_DIFF_CACHE，模拟同库第 2 个节点查询同一尾段窗口
+        let t_tail_warm_diff = Instant::now();
+        let tail_table_warm = compute_table(
+            &service,
+            &file,
+            &fingerprint,
+            dbnum,
+            node,
+            DiffScope::Subtree,
+            Some(since_sesno),
+        )?;
+        let tail_warm_diff_ms = t_tail_warm_diff.elapsed().as_millis();
+        let from_tail_warm = slice_table(&tail_table_warm, Some(since_sesno), None, false)?;
+
+        // 链尾 0 窗差分快道
+        let t_at_latest = Instant::now();
+        let latest_table = compute_table(
+            &service,
+            &file,
+            &fingerprint,
+            dbnum,
+            node,
+            DiffScope::Subtree,
+            Some(latest),
+        )?;
+        let at_latest_ms = t_at_latest.elapsed().as_millis();
+        let from_latest = slice_table(&latest_table, Some(latest), None, false)?;
+
+        println!(
+            "live parity dbnum={dbnum} node={} sessions={} since={since_sesno} latest={latest} tail_windows={}",
+            refno_text(node),
+            chain.len(),
+            chain.len() - 1 - since_idx,
+        );
+        println!(
+            "  full_ms={full_ms} tail_cold_ms={tail_cold_ms} tail_warm_diff_ms={tail_warm_diff_ms} at_latest_ms={at_latest_ms} tail_versions={}",
+            from_tail.versions.len(),
+        );
+        assert_eq!(from_tail.versions, from_full.versions);
+        assert_eq!(from_tail.noun, from_full.noun);
+        assert_eq!(from_tail.unit_root, from_full.unit_root);
+        assert_eq!(from_tail.unit_noun, from_full.unit_noun);
+        assert_eq!(from_tail.file_latest_sesno, from_full.file_latest_sesno);
+        assert_eq!(from_tail.truncated, from_full.truncated);
+        assert_eq!(from_tail_warm.versions, from_full.versions);
+        assert!(from_latest.versions.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn report_serializes_with_the_shared_vocabulary() {
         let table = table(vec![(7, UnitVersionImpact::Mesh, 1)], &[1, 7]);
