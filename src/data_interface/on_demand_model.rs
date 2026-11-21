@@ -204,7 +204,8 @@ impl AiosDBManager {
 
     /// 摄入形态的删法（库 + 投影 + 账本，过初始化门）：解出覆盖 `requested_refno` 的生成根，交给删除入口
     /// `projection_removal::remove_subtree` **整根**删——投影与库里的几何按根结算、墓碑直接写库；`inst_relate`
-    /// 仍按请求的 PE 子树删。入口拿的根锁与库级生成锁随返回值一直攥到账本摘完。
+    /// 与房间边按请求的 PE 子树删，再加上几何行 `anc` 还挂在它下面的已删构件（和它一起删的子件已经
+    /// 没有 `pe_owner` 边）。入口拿的根锁与库级生成锁随返回值一直攥到账本摘完。
     ///
     /// 读透形态没有 `pe` 可解根、也没有权威库可删，转给 [`Self::clear_projected_scope`]（对请求节点 try-lock
     /// 后只清投影、进 spool 墓碑）。HTTP 入口 `DELETE /model/subtree` 不直接调这里，走
@@ -240,13 +241,23 @@ impl AiosDBManager {
         }
         let lock_roots = roots.iter().map(RefnoEnum::to_pdms_str).collect::<Vec<_>>();
 
+        // 墓碑按同一个 `anc` 删几何行，删完就认不出这些子件了。
+        let deleted_members = crate::data_interface::helper::deleted_geometry_members_under_on(
+            &SUL_DB,
+            requested_refno,
+        )
+        .await
+        .map_err(|e| e.context(format!("collect deleted members under {requested_refno}")))?;
+
         let _removal = projection_removal::remove_subtree(RemovalRequest {
             subtrees: roots,
             lock_roots: lock_roots.clone(),
             tombstone: TombstoneSink::Database,
         })
         .await?;
-        crate::data_interface::helper::delete_inst_relate_subtree(&[requested_refno], 300).await?;
+        let mut cleanup = vec![requested_refno];
+        cleanup.extend(deleted_members);
+        crate::data_interface::helper::delete_inst_relate_subtree(&cleanup, 300).await?;
 
         // 库里没有逐根凭证行可删（`gen_root` 退役，ADR-079）：这些根在进程内账本上的那一条摘掉，
         // 别让「上一版成了」的记录把刚删掉的几何当成还在。
@@ -1364,13 +1375,16 @@ mod tests {
         let resolve_at = body
             .find("resolve_generation_roots_on(")
             .expect("delete must resolve every covered generation root");
+        let members_at = body.find("deleted_geometry_members_under_on(").expect(
+            "children deleted with the request have no pe_owner edge; only anc still finds them",
+        );
         let lock_at = body
             .find("let _removal = projection_removal::remove_subtree(")
             .expect(
                 "the removal entry rejects roots with active generation and its locks stay held",
             );
         let delete_at = body
-            .find("delete_inst_relate_subtree(&[requested_refno], 300)")
+            .find("delete_inst_relate_subtree(&cleanup, 300)")
             .expect("delete scope must remain the requested refno subtree");
         let forget_at = body
             .find("model_root_ledger::forget_root(")
@@ -1378,10 +1392,16 @@ mod tests {
 
         assert!(
             collect_at < resolve_at
-                && resolve_at < lock_at
+                && resolve_at < members_at
+                && members_at < lock_at
                 && lock_at < delete_at
                 && delete_at < forget_at,
-            "scope discovery, root locking, and exact deletion must stay ordered: {body}"
+            "scope discovery, root locking, and exact deletion must stay ordered; the tombstone drops the anc rows: {body}"
+        );
+        assert!(
+            body.contains("let mut cleanup = vec![requested_refno];")
+                && body.contains("cleanup.extend(deleted_members);"),
+            "the cleanup scope is the requested refno plus the deleted members found under it: {body}"
         );
         assert!(
             body.contains("tombstone: TombstoneSink::Database"),
