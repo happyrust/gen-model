@@ -2,7 +2,7 @@
 
 **Spec**: `specs/045-deploy-dash-service-watchdog/spec.md`  
 **Plan**: `specs/045-deploy-dash-service-watchdog/tasks/plan.md`  
-**Status**: 已写（2026-11-22），等用户看。一个任务都还没有开始，改代码等用户发话
+**Status**: 实施中（2026-11-22 用户同意开工，从阶段 A 做起；做完的任务打勾）
 
 ## 怎么读
 
@@ -25,14 +25,14 @@
 
 做法见计划 2.1。这一阶段加的代码还没有人调，代理的行为不变。
 
-- [ ] **T201 — `agent.toml` 的 `[watchdog]` 一节**
+- [x] **T201 — `agent.toml` 的 `[watchdog]` 一节**
   - **Acceptance**:
     - `AgentToml` 加 `watchdog` 一节，五个键：`enabled`（缺省 true）、`confirm_samples`（3）、`window_minutes`（10）、`max_restarts`（3）、`backoff_secs`（`[0, 30, 120]`）。
     - `DEFAULT_TOML` 加这一节，每个键一行中文注释，换行照现有的 `\r\n`。
     - 没有这一节：全用缺省。值不合理（连续 0 次、窗口 0、最多 0 次、退避是空的）：写一行代理日志，这个键用缺省，代理照常起。
     - `AgentConfig` 里放换算好的 `WatchdogConfig`（时长用 `Duration`），测试能直接改。
   - **Verify**: Rust 测试：缺省、照用、写错各一条；现有 config 测试不改全过。
-  - **Files**: `deploy-agent/src/config.rs`、`deploy-agent/src/watchdog.rs`（新，先放配置）、`deploy-agent/src/lib.rs`（`mod watchdog`）
+  - **Files**: `deploy-agent/src/config.rs`、`deploy-agent/src/watchdog.rs`（新，先放配置）、`deploy-agent/src/lib.rs`（`mod watchdog`）、`deploy-agent/src/server.rs`（起来时把没采用的值写进代理日志）
   - **Depends**: — · **Size**: S
 
 - [ ] **T202 — 判定的主干：数次数、交任务、等**
