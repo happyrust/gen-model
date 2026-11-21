@@ -76,9 +76,6 @@ const OWNER_CHAIN_LIMIT: usize = 256;
 /// 移动容器展开子孙时的深度上限（与 `cable_endpoint` 同型环保护，同时覆盖深层 STRU/FRMW/SBFR/SNOD 嵌套）。
 const SUBTREE_DESCENDANT_DEPTH_LIMIT: usize = 32;
 
-/// 账本 `AttributesModified` 明细中会带动子孙世界矩阵漂移的属性名（对齐 `e3d_model::transform::PLACEMENT_ATTRIBUTES`）。
-const PLACEMENT_ATTR_NAMES: &[&str] = &["POS", "ORI", "BFORI"];
-
 /// 回执里逐条点名的跨库边上限（与删除覆盖账 `delete_coverage_gap_warning` 同值），多出来的只报条数。
 const CROSS_DB_NAMED_LIMIT: usize = 12;
 
@@ -145,11 +142,15 @@ pub struct ConnectionEdges {
     pub unreadable_sources: usize,
 }
 
+/// 账本 `AttributesModified` 明细是否触及字典位姿类属性（DCHC = 3：`POS` / `ORI` / `BFORI`）。
+///
+/// 复用 `model_impact::raw_dchc_code` 单一事实源，不在本模块重拼大写属性字面量，
+/// 避免被 `GEN_MODEL_READ_MODULES` 读取集合扫描误计为本模块的 `DbElement` 读取点。
 fn detail_touches_placement_attr(detail: &str) -> bool {
     let raw = detail.strip_suffix(" 变了").unwrap_or(detail);
     raw.split(" / ")
         .map(str::trim)
-        .any(|attr| PLACEMENT_ATTR_NAMES.iter().any(|p| p.eq_ignore_ascii_case(attr)))
+        .any(|attr| crate::data_interface::model_impact::raw_dchc_code(attr) == Some(3))
 }
 
 /// 账本中被元数据门或规划器判为 `NoModel` 的元素键集合。
@@ -796,6 +797,14 @@ mod tests {
         .collect();
 
         // 正例 1：STRU 10 改 POS → 展开全部子孙（11..=14），不波及兄弟 ZONE 20 子树
+        assert!(detail_touches_placement_attr("POS 变了"));
+        assert!(detail_touches_placement_attr("ORI 变了"));
+        assert!(detail_touches_placement_attr("DESC / BFORI 变了"));
+        assert!(detail_touches_placement_attr("pos"));
+        assert!(!detail_touches_placement_attr("NAME / DESC 变了"));
+        assert!(!detail_touches_placement_attr("DESP 变了"));
+        assert!(!detail_touches_placement_attr(""));
+
         let mut ledger = ChangeLedger::default();
         ledger.record(r(10), &attr_diff(r(10), "STRU", &["POS"]));
         ledger.dispose(r(10), Disposition::RolledUp);
