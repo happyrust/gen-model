@@ -4065,11 +4065,15 @@ function deriveOverall(st, problems) {
   if (en.length && okN === en.length && !degraded && !red) return { key: 'ok', word: '全部正常', icon: 'check', tone: 'ok', count };
   return { key: 'partial', word: '部分异常', icon: red ? 'x' : 'alert', tone: red ? 'bad' : 'warn', count };
 }
+// 站点叫什么：站点名就是工程名（Spec 042，和代理给的站点清单一个口径），还没有工程名时才用 [stack] name
+function siteNameOf(st) {
+  return (st.project && st.project.name) || (st.stack && st.stack.name) || '';
+}
 function siteInfo(o, st) {
   const health = o.key === 'ok' ? 'ok' : o.key === 'partial' ? (o.tone === 'bad' ? 'bad' : 'warn')
     : o.key === 'badconfig' ? 'bad' : o.key === 'stopped' ? 'stopped' : (o.key === 'starting' || o.key === 'stopping') ? 'busy' : 'idle';
   const word = (o.key === 'ok' || o.key === 'partial') ? o.count : o.word;
-  const name = (st.stack && st.stack.name) || (st.project && st.project.name) || '';
+  const name = siteNameOf(st);
   return { health, word, full: o.word + (o.count ? ' ' + o.count : ''), name };
 }
 
@@ -4465,7 +4469,7 @@ function renderRoom(st) {
   setOff('btn-room-rebuild', !!never || !up || busy || running, never || (!up ? '后端没在跑' : busy ? '有任务在跑' : running ? '重新初始化正在进行，做完才能再点' : ''));
 }
 function renderTop(st) {
-  const name = (st.stack && st.stack.name) || '';
+  const name = curSite || siteNameOf(st);
   const host = byId('top-host');
   setText('top-host', name || (activeBase ? hostOf(activeBase) : location.host));
   setTip(host, `站点 ${name || '—'}\n${activeBase || location.origin}`);
