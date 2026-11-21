@@ -432,6 +432,24 @@ impl Shared {
         }
     }
 
+    /// 不是哪个请求做的事（服务守护，规范 045）进审计：来源 `local`、客户端「守护」，站点照它登记的名字，别的和 `audit` 一样。
+    pub(crate) fn audit_local(&self, site: &Site, action: &str, args: serde_json::Value, job_id: Option<u64>, result: &str) {
+        let entry = AuditEntry {
+            t: timefmt::now_iso(),
+            from_ip: crate::watchdog::FROM.to_string(),
+            client: crate::watchdog::BY.to_string(),
+            site: site.name.clone(),
+            action: action.to_string(),
+            args,
+            job_id,
+            confirm: None,
+            result: result.to_string(),
+        };
+        if let Err(e) = self.audit.append(&entry) {
+            self.agent_log(LogLevel::Error, format!("审计写不进去（{}）：{e}", self.audit.path().display()));
+        }
+    }
+
     /// 重新拼快照、`seq` 加一、叫醒长轮询。还没收到第一份快照时什么都不做。
     fn publish(&self, site: &Site) {
         let (active, last) = {
@@ -3976,5 +3994,31 @@ mod create_site_tests {
         assert_eq!(first_few(&list, 3), "a、b、c");
         assert_eq!(first_few(&list, 2), "a、b 等共 3 个");
         assert_eq!(first_few(&[], 2), "");
+    }
+
+    /// 守护做的事进审计：来源 `local`、客户端「守护」，安装根这个站点不写 `site`；字段和请求来的那种一样。
+    #[test]
+    fn audit_local_writes_local_and_the_watchdog_as_the_client() {
+        let root = std::env::temp_dir().join(format!("deploy-agent-audit-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut cfg = AgentConfig::new(&root);
+        cfg.listen = "127.0.0.1:0".parse().unwrap();
+        cfg.protect_token_file = false;
+        cfg.write_agent_log = false;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            let backend = crate::mock::MockBackend::new(crate::mock::MockOptions::default());
+            let agent = start_agent(cfg, Box::new(backend)).await.unwrap();
+            let sh = agent.shared.clone();
+            sh.audit_local(&sh.default_site, "watchdog.restart", serde_json::json!({ "service": "rs_server", "pid": 4321 }), Some(7), "accepted");
+            let text = std::fs::read_to_string(sh.cfg.audit_path()).unwrap();
+            let last: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+            assert_eq!((last["from_ip"].as_str(), last["client"].as_str()), (Some("local"), Some(crate::watchdog::BY)));
+            assert_eq!((last["action"].as_str(), last["args"]["service"].as_str(), last["job_id"].as_u64(), last["result"].as_str()), (Some("watchdog.restart"), Some("rs_server"), Some(7), Some("accepted")));
+            assert!(last.get("site").is_none(), "安装根这个站点不写 site");
+            assert!(last["confirm"].is_null());
+            agent.shutdown().await;
+        });
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

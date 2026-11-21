@@ -1,5 +1,6 @@
 //! 几个 Win32 小调用（手写 extern，不给 windows-sys 加特性：加了会让 tokio 等一串基础包连带重编）。
 //! 单实例：按安装根取名的命名互斥量 `Local\AiosDeployDashAgent-<根路径哈希>`（同 `winsys::acquire_single_instance`）。
+//! 探 `stack.lock`：看有没有 stack 命令正在起停（用标准库的 `share_mode`，不加 extern）。
 
 use std::path::Path;
 
@@ -28,9 +29,26 @@ pub fn acquire_single_instance(name: &str) -> std::io::Result<Option<InstanceGua
     imp::acquire(name)
 }
 
+/// 有没有 stack 命令（up、down、prepare）正在这个站点上起停（规范 045 R1）。
+///
+/// `stack.ps1` 起停时独占打开 `<站点根>\run\stack.lock`。这里不建文件、不共享地打开它，马上关上：文件不在或者打开得了是
+/// `Ok(false)`，被占着是 `Ok(true)`，因为别的原因打不开是 `Err`（调用方写日志，照占着算）。
+/// 打开的那一瞬间正好有 stack 命令来拿锁，那个命令会报「另一个 stack 命令在跑」（它只试一次）：只在守护要交任务之前探，
+/// 窗口很短，交上的任务自己也要拿这把锁。
+pub fn stack_lock_busy(root: &Path) -> Result<bool, String> {
+    let path = crate::config::site_paths::stack_lock(root);
+    match imp::open_exclusive(&path) {
+        Ok(()) => Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) if imp::is_sharing_violation(&e) => Ok(true),
+        Err(e) => Err(format!("探不了 {}：{e}", path.display())),
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use std::ffi::c_void;
+    use std::path::Path;
 
     use super::InstanceGuard;
 
@@ -68,14 +86,35 @@ mod imp {
             }
         }
     }
+
+    /// 不建文件、不和别人共享地打开，马上关上。要带读权限：不读不写的打开不查共享冲突。
+    pub fn open_exclusive(path: &Path) -> std::io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(0).open(path).map(drop)
+    }
+
+    /// ERROR_SHARING_VIOLATION（32）、ERROR_LOCK_VIOLATION（33）：别人开着它。
+    pub fn is_sharing_violation(e: &std::io::Error) -> bool {
+        matches!(e.raw_os_error(), Some(32 | 33))
+    }
 }
 
 #[cfg(not(windows))]
 mod imp {
+    use std::path::Path;
+
     use super::InstanceGuard;
 
     pub fn acquire(_name: &str) -> std::io::Result<Option<InstanceGuard>> {
         Ok(Some(InstanceGuard {}))
+    }
+
+    pub fn open_exclusive(path: &Path) -> std::io::Result<()> {
+        std::fs::File::open(path).map(drop)
+    }
+
+    pub fn is_sharing_violation(_e: &std::io::Error) -> bool {
+        false
     }
 }
 
@@ -91,6 +130,32 @@ mod tests {
         assert!(acquire_single_instance(&name).unwrap().is_none(), "第二个应当拿不到");
         drop(first);
         assert!(acquire_single_instance(&name).unwrap().is_some(), "第一个放掉之后能拿到");
+    }
+
+    #[test]
+    fn stack_lock_is_busy_only_while_someone_holds_it() {
+        let root = std::env::temp_dir().join(format!("deploy-agent-stack-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let lock = crate::config::site_paths::stack_lock(&root);
+        assert_eq!(stack_lock_busy(&root), Ok(false), "文件不在：没有 stack 命令在跑");
+        assert!(!lock.exists(), "探的时候不建文件");
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        std::fs::write(&lock, "").unwrap();
+        assert_eq!(stack_lock_busy(&root), Ok(false), "文件在、没人开着：没占");
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let held = std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&lock).unwrap();
+            assert_eq!(stack_lock_busy(&root), Ok(true), "像 stack.ps1 那样独占开着：占着");
+            drop(held);
+            assert_eq!(stack_lock_busy(&root), Ok(false), "放开以后：没占");
+
+            let odd = root.join("odd");
+            std::fs::create_dir_all(crate::config::site_paths::stack_lock(&odd)).unwrap();
+            let err = stack_lock_busy(&odd).unwrap_err();
+            assert!(err.contains("stack.lock"), "打不开又不是被占：原因带回去，照占着算：{err}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
