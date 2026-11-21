@@ -13,6 +13,7 @@ mod rvm_check;
 pub(crate) mod mesh_batch;
 /// 节点模型状态与生成预检（`GET /api/v1/node/model-status`，spec §4.5.3，ADR-099）：只读、不落库。
 pub(crate) mod node_model_status;
+pub use node_model_status::node_model_status_for_manager;
 /// 显示用粗网格回填（ADR-096）：`/api/v1/mesh-lod1/backfill`。
 mod mesh_lod1;
 /// 分组写侧（GPWL / GPSET / GPITEM）：`/api/v1/group/write`。
