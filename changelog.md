@@ -1,5 +1,18 @@
 ## 0.1.50 — 2026-11-20
 
+### 增量规划元数据门：接入 `UdaCatalog` 按 `UTYP` 放行非数值型 UDA 归入 `UnreadAttribute`，配合 `e3d-model` 顺序无关快筛清零 UDA 过度重建（GitHub #331）
+
+- **为什么**：Core3D `IDCHNG` 对所有 UDA 一律返回类别 0（不重画），而我方几何生成器里唯一读取 UDA 的通道是目录表达式 `ParamEnv::uda_number`（只对 `REAL`/`INT` 等数值型 UDA 如 `:HXYsize` 返回数，对 `TEXT`/`WORD`/`LOG`/`REF` 恒返 `None`）。此前 `change_metadata_tier` 未接入 UDA 字典，导致仅改非数值型 UDA（`A10-uda-text` `:EQNA`、`A10-uda-unset`、`A10-uda-member` `:MDSComment`、`A10-uda-zone-reset` `:G_ICS`/`:FABTARGET`）过不了元数据门、照旧做祖先闭包种子，触发整根或隐含管白算重建；另同窗清空 UDA 再按原值填回会改变显式流槽位顺序，触发 `e3d-model::element_diff` 误亮 `opaque` 致容器整棵子树保守级联（`W2-uda-all-back`、`W2-uda-zone-reset-merged`，GitHub #331）。
+- **改**：
+  - `src/data_interface/model_impact.rs`：新增 `uda_is_non_numeric_metadata` 与 `metadata_only_tier_with_uda`，对 `:Name` 形态且在 `UdaCatalog` 中全部同名定义均为非数值型（`TEXT`/`TEXTAR`/`WORD`/`WORDAR`/`LOG`/`REF`）的 UDA 放行归入 `NoModelTier::UnreadAttribute`；数值型 UDA（如 `:HXYsize`、`:WEIGHT`）、同名类型冲突、无字典、字典未定义及旧式 `UDA:<id>` 一律保持保守拒放；新增单测 `non_numeric_uda_passes_metadata_tier_while_numeric_and_unknown_stay_conservative`。
+  - `src/data_interface/window_root_plan.rs` & `src/fast_model/e3d_model_service.rs`：新增 `change_metadata_tier_with_uda` 与 `metadata_only_change_seeds_no_root_with_uda`，在窗口规划与单元差分生产两处统一接入 `target.uda_catalog()`，并同步更新源码接线守卫断言。
+  - 配套 `e3d-model` 修复（`fix/explicit-attr-order-331@d819cd5`）：`element_diff` 快筛改用按 `hash` 分桶的顺序无关比对 `explicit_attributes_equal_ignoring_order`，消除同窗 UDA 清空填回换位误亮 `opaque`。
+- **验证**：
+  - L0 单测：`e3d-model` `element_diff::tests::` **12 passed / 0 failed**；本仓 `window_root_plan::tests::`（非 live）**49 passed / 0 failed**、`model_impact::tests::` 新增非数值 UDA 门控单测通过（52 passed，仅余基线既有 `gen_read_set` 源码扫描漂移，与本改动无关）；
+  - L2 实测（真实 E3D 3.1 12 步 T3 UDA 会话归档 `replay-331/ams8000_0001.t3uda`，`1301→1324`，`increment_replay-rollup6.exe` 对照修前 `aios-database-rollup6.exe` vs 修后 `aios-database-331.exe`）：
+    - `t5-331-uda-split-verify`（`A10-uda-text` / `A10-uda-unset` / `A10-uda-member` / `A10-uda-zone-reset`，10 步 `1303→1323`）：修前在 `1303→1305` 复现红（`root_regen=1, unread_attribute=0`，`24384/33674` 误进交付）；修后 10 步全绿 **PASS**（384.78s，全步 `touched=0, regen=0, unread_attribute=1, cascades=0, unit_count=0`）；
+    - `t5-331-uda-merged-verify`（`W2-uda-all-back` `1303→1311` + `W2-uda-zone-reset-merged` `1317→1321`）：修前在 `1303→1311` 复现红（`cascades=1, regen=1, root_regen=1, unchanged=0`）；修后 3 窗全绿 **PASS**（174.99s，两端清空再填回并窗均 `unchanged=1, cascades=0, regen=0, root_regen=0, unit_count=0`）。
+
 ### 几何库：写面片前把三角网格整理一遍，贴着的体并干净，夹着角的壁切穿，套管的洞取目录件的洞长；通用图元照剖分的网格写面片，切穿的孔留在板截面里（e3d-model #79、#84、#85、#86、#87）
 
 - **为什么**：0.1.49 之后，几何库照着 E3D 导出的 RVM 逐件对，又收了五张跟进单，都是生成的模型与 E3D 对不上的地方：写出的面片里细得只剩一条线的三角形成片出现（AMS 159 350 只、APS 94 580 只）；一组贴着的体并完还留着零厚的缝（梯子侧轨 `15240/2087`）；扣负体时相邻两把刀之间夹着角的薄壁切不穿（楼板 `24381/38154` 多出一道一头尖的壁）；斜穿墙的套管，洞与本体同长、穿不透墙（GWALL `17496/118542`）；没扣过负体的通用图元（GENPRI）写出来比 E3D 少三角形（aps250162 的 10、13、14 号）；另有三维负体碰到的板，切穿的孔没留在板截面里。修正都在几何库里，后端带着新几何库重编一版，现场才拿得到。
