@@ -699,6 +699,9 @@ fn model_capabilities() -> Value {
         } else {
             "durable"
         },
+        // 节点版本表 `since_sesno` 走尾段快算与共享窗口差分/尾段缓存（GitHub #325）：
+        // 供前端与 #323 祖先传播能力联合判定，「取最新」可精准按节点版本表只重载真改动节点。
+        "node_versions_since_fastpath": crate::fast_model::node_versions::SINCE_FASTPATH_ENABLED,
     })
 }
 
@@ -8058,6 +8061,28 @@ mod tests {
                 "\"mesh_purge_keeps_shared\": crate::data_interface::mesh_purge::KEEPS_SHARED,"
             ),
             "这一格必须取自 mesh_purge 的声明，不许写死: {block}"
+        );
+    }
+
+    #[test]
+    fn health_declares_node_versions_since_fastpath() {
+        let capabilities = model_capabilities();
+        assert_eq!(capabilities["node_versions_since_fastpath"], true);
+        assert!(crate::fast_model::node_versions::SINCE_FASTPATH_ENABLED);
+
+        let source = include_str!("handlers.rs");
+        let block = source
+            .split_once("fn model_capabilities() -> Value {")
+            .expect("model_capabilities exists")
+            .1
+            .split_once("fn room_feature_status(")
+            .expect("model_capabilities end exists")
+            .0;
+        assert!(
+            block.contains(
+                "\"node_versions_since_fastpath\": crate::fast_model::node_versions::SINCE_FASTPATH_ENABLED,"
+            ),
+            "这一格必须取自 node_versions 的声明，不许写死: {block}"
         );
     }
 
