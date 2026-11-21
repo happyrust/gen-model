@@ -35,20 +35,20 @@
   - **Files**: `deploy-agent/src/config.rs`、`deploy-agent/src/watchdog.rs`（新，先放配置）、`deploy-agent/src/lib.rs`（`mod watchdog`）、`deploy-agent/src/server.rs`（起来时把没采用的值写进代理日志）
   - **Depends**: — · **Size**: S
 
-- [ ] **T202 — 判定的主干：数次数、交任务、等**
+- [x] **T202 — 判定的主干：数次数、交任务、等**
   - **Acceptance**:
     - 样本、动作、状态的类型照计划 2.1。
     - 只有启用的、状态是 `not_running` 的服务才数；连续 3 份样本才出 `Restart`；中间正常或者换了状态一次就清零。
     - `stopped`、停用、远端数据库、`health_failed`、`port_taken`、`db_disconnected`：不动手，回 `idle`。
     - 有任务在跑（不管是谁的）：`waiting`，不出 `Restart`；在跑的是守护自己交的：`restarting`。
-    - `lock_busy()` 以后这一轮不算交过，下一份样本再试，不重新数 3 次。
+    - `lock_busy()` 以后这一轮不算交过，下一份样本再试，不重新数 3 次。（实际叫 `not_submitted(svc, why)`：锁被占着、别的任务先进去了都走它。）
     - 开关关着：什么都不出，所有服务 `idle`。
     - 一轮最多出一个 `Restart`。只用传进来的时刻。
   - **Verify**: Rust 测试，每条一个用例（喂样本序列）。
   - **Files**: `deploy-agent/src/watchdog.rs`
   - **Depends**: T201 · **Size**: M
 
-- [ ] **T203 — 限流、退避、暂停和恢复（SC-4、Q5）**
+- [x] **T203 — 限流、退避、暂停和恢复（SC-4、Q5）**
   - **Acceptance**:
     - `finished` 成功：回 `idle`，下次再挂从头数；失败：进 `waiting`，退避到了直接再交（P4）。
     - 退避从上一次守护交的任务结束算：第 1 次 0 秒、第 2 次 30 秒、第 3 次 2 分钟（取配置）。
@@ -59,7 +59,7 @@
   - **Files**: `deploy-agent/src/watchdog.rs`
   - **Depends**: T202 · **Size**: M
 
-- [ ] **T204 — 依赖和原来的进程号（SC-5、US-8、P6、P7）**
+- [x] **T204 — 依赖和原来的进程号（SC-5、US-8、P6、P7）**
   - **Acceptance**:
     - 依赖表用 `state::dependencies`。
     - 数据库和后端都 `not_running`：先交数据库；数据库正常以前后端 `waiting`；数据库正常以后交后端。
@@ -69,6 +69,7 @@
   - **Verify**: Rust 测试，每条一个用例。
   - **Files**: `deploy-agent/src/watchdog.rs`
   - **Depends**: T203 · **Size**: M
+  - T202–T204 都在 `observe()` 这一个函数里，合成一个提交。
 
 - [ ] **T205 — `watchdog.json` 的读写（Q7、P10、P11）**
   - **Acceptance**:
