@@ -1131,87 +1131,114 @@ pub fn health_and_log_problems(service: &mut Service, step: &Step, what: &str) -
     problems
 }
 
+/// 目录版本核对（INC-E02 / E03）：独立函数供 `assert_step` 与 `hold_primary` 共用。
+pub fn assert_catalogue_reconcile(service: &mut Service, step: &Step, what: &str) {
+    let catalogue_timeout = Duration::from_secs(step.timeout_secs.unwrap_or(300));
+    // INC-E03（GitHub #67）：域外落后库在周期拍上**只点名、不出声、不排工**。
+    if !step.expect_catalogue_out_of_scope_behind.is_empty() {
+        let snapshot = service.wait_catalogue_out_of_scope_behind(
+            &step.expect_catalogue_out_of_scope_behind,
+            catalogue_timeout,
+            what,
+        );
+        let stale = snapshot
+            .get("stale_catalogue_dbnums")
+            .and_then(Value::as_array)
+            .map(|items| items.len())
+            .unwrap_or(0);
+        assert_eq!(
+            stale, 0,
+            "[{what}] 域外的库不该进点名 → 收窗 → 反查：stale_catalogue_dbnums 应空，实际 {snapshot:?}"
+        );
+        let planned = snapshot
+            .pointer("/catalogue_cascade/roots")
+            .and_then(Value::as_object)
+            .map(|roots| roots.len())
+            .unwrap_or(0);
+        assert_eq!(
+            planned, 0,
+            "[{what}] 域外落后库本进程不排工，反查却排了 {planned} 个库的根：{snapshot:?}"
+        );
+        let log = fs::read_to_string(&service.stdout_path).unwrap_or_default();
+        let noisy = log
+            .lines()
+            .filter(|line| line.contains("但在监听限定（"))
+            .collect::<Vec<_>>();
+        assert!(
+            noisy.is_empty(),
+            "[{what}] 域外落后库这一拍不该出声（周期拍没有别的过期库），日志里却有：{noisy:?}"
+        );
+        eprintln!(
+            "  [{what}] 域外落后库 {:?} 只在 /health 点名（trigger={:?}，stale 空、没排工），日志里没有那句横幅",
+            step.expect_catalogue_out_of_scope_behind,
+            snapshot.get("trigger")
+        );
+    }
+    // INC-E02（ADR-079）：域内落后、却一根都没被命中的库 → 一条只盖落款的空任务，盖完之后下一拍安静。
+    if !step.expect_catalogue_stamp_only.is_empty() {
+        let snapshot = service.wait_catalogue_stamp_only(
+            &step.expect_catalogue_stamp_only,
+            catalogue_timeout,
+            what,
+        );
+        eprintln!(
+            "  [{what}] 目录版本核对（trigger={:?}）排了只盖落款的空任务 {:?}，stale={:?}",
+            snapshot.get("trigger"),
+            step.expect_catalogue_stamp_only,
+            snapshot.get("stale_catalogue_dbnums")
+        );
+        for dbnum in &step.expect_catalogue_stamp_only {
+            let rows = service.store_rows(&format!(
+                "SELECT model_catalogue_sessions FROM dbnum_watermark:{dbnum};"
+            ));
+            let stamps = rows
+                .first()
+                .and_then(|row| row.get("model_catalogue_sessions"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let sessions = stamps
+                .iter()
+                .filter_map(|stamp| stamp.get("session").and_then(Value::as_u64))
+                .collect::<Vec<_>>();
+            assert!(
+                !sessions.is_empty() && sessions.iter().all(|session| *session > 0),
+                "[{what}] dbnum {dbnum} 的空任务跑完该把落款盖成当前会话，现在读到的还是 {stamps:?}"
+            );
+            eprintln!("  [{what}] dbnum {dbnum} 落款已盖上：{stamps:?}");
+        }
+        let at = snapshot.get("at").and_then(Value::as_str).unwrap_or("");
+        service.wait_catalogue_quiet(at, catalogue_timeout, what);
+    }
+}
+
+/// 改后的模型对上 E3D 在这个状态导出的 RVM；独立函数供 `assert_step` 与 `hold_primary` 共用。
+pub fn check_rvm_compare(
+    service: &mut Service,
+    step: &Step,
+    label: &str,
+    what: &str,
+) -> Option<String> {
+    let compare = step.rvm_compare.as_ref()?;
+    let snapshot = repo().join(&compare.snapshot);
+    let rvm = compare.rvm.as_ref().map(|path| repo().join(path));
+    match service.rvm_compare(&snapshot, rvm.as_deref(), label) {
+        Ok(()) => {
+            eprintln!(
+                "  [{what}] 生成结果对上了 E3D 导出的快照 {}",
+                compare.snapshot
+            );
+            None
+        }
+        Err(reason) => Some(reason),
+    }
+}
+
 pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) {
     {
         let mut problems = health_and_log_problems(service, step, what);
         // 目录版本核对（INC-E02 / E03）先等：它们等的是「下一拍对账」，与这一窗的数据水位无关。
-        let catalogue_timeout = Duration::from_secs(step.timeout_secs.unwrap_or(300));
-        // INC-E03（GitHub #67）：域外落后库在周期拍上**只点名、不出声、不排工**。
-        if !step.expect_catalogue_out_of_scope_behind.is_empty() {
-            let snapshot = service.wait_catalogue_out_of_scope_behind(
-                &step.expect_catalogue_out_of_scope_behind,
-                catalogue_timeout,
-                what,
-            );
-            let stale = snapshot
-                .get("stale_catalogue_dbnums")
-                .and_then(Value::as_array)
-                .map(|items| items.len())
-                .unwrap_or(0);
-            assert_eq!(
-                stale, 0,
-                "[{what}] 域外的库不该进点名 → 收窗 → 反查：stale_catalogue_dbnums 应空，实际 {snapshot:?}"
-            );
-            let planned = snapshot
-                .pointer("/catalogue_cascade/roots")
-                .and_then(Value::as_object)
-                .map(|roots| roots.len())
-                .unwrap_or(0);
-            assert_eq!(
-                planned, 0,
-                "[{what}] 域外落后库本进程不排工，反查却排了 {planned} 个库的根：{snapshot:?}"
-            );
-            let log = fs::read_to_string(&service.stdout_path).unwrap_or_default();
-            let noisy = log
-                .lines()
-                .filter(|line| line.contains("但在监听限定（"))
-                .collect::<Vec<_>>();
-            assert!(
-                noisy.is_empty(),
-                "[{what}] 域外落后库这一拍不该出声（周期拍没有别的过期库），日志里却有：{noisy:?}"
-            );
-            eprintln!(
-                "  [{what}] 域外落后库 {:?} 只在 /health 点名（trigger={:?}，stale 空、没排工），日志里没有那句横幅",
-                step.expect_catalogue_out_of_scope_behind,
-                snapshot.get("trigger")
-            );
-        }
-        // INC-E02（ADR-079）：域内落后、却一根都没被命中的库 → 一条只盖落款的空任务，盖完之后下一拍安静。
-        if !step.expect_catalogue_stamp_only.is_empty() {
-            let snapshot = service.wait_catalogue_stamp_only(
-                &step.expect_catalogue_stamp_only,
-                catalogue_timeout,
-                what,
-            );
-            eprintln!(
-                "  [{what}] 目录版本核对（trigger={:?}）排了只盖落款的空任务 {:?}，stale={:?}",
-                snapshot.get("trigger"),
-                step.expect_catalogue_stamp_only,
-                snapshot.get("stale_catalogue_dbnums")
-            );
-            for dbnum in &step.expect_catalogue_stamp_only {
-                let rows = service.store_rows(&format!(
-                    "SELECT model_catalogue_sessions FROM dbnum_watermark:{dbnum};"
-                ));
-                let stamps = rows
-                    .first()
-                    .and_then(|row| row.get("model_catalogue_sessions"))
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let sessions = stamps
-                    .iter()
-                    .filter_map(|stamp| stamp.get("session").and_then(Value::as_u64))
-                    .collect::<Vec<_>>();
-                assert!(
-                    !sessions.is_empty() && sessions.iter().all(|session| *session > 0),
-                    "[{what}] dbnum {dbnum} 的空任务跑完该把落款盖成当前会话，现在读到的还是 {stamps:?}"
-                );
-                eprintln!("  [{what}] dbnum {dbnum} 落款已盖上：{stamps:?}");
-            }
-            let at = snapshot.get("at").and_then(Value::as_str).unwrap_or("");
-            service.wait_catalogue_quiet(at, catalogue_timeout, what);
-        }
+        assert_catalogue_reconcile(service, step, what);
         // 赛跑步：单元 / 几何 / 房间断言落在追上来的后继窗（右端 next）上；被超越的那一窗另有断言。
         let end = step.race.as_ref().map_or(step.to, |race| race.next);
         if let Some(race) = &step.race {
@@ -1721,16 +1748,8 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
             }
         }
         // 改后的模型对上 E3D 在这个状态导出的 RVM。
-        if let Some(compare) = &step.rvm_compare {
-            let snapshot = repo().join(&compare.snapshot);
-            let rvm = compare.rvm.as_ref().map(|path| repo().join(path));
-            match service.rvm_compare(&snapshot, rvm.as_deref(), &step.to.to_string()) {
-                Ok(()) => eprintln!(
-                    "  [{what}] 生成结果对上了 E3D 导出的快照 {}",
-                    compare.snapshot
-                ),
-                Err(reason) => problems.push(reason),
-            }
+        if let Some(reason) = check_rvm_compare(service, step, &step.to.to_string(), what) {
+            problems.push(reason);
         }
         // 交付删除记录：读本库、从用例起点会话往后的全部记录，逐条对期望。
         if !step.datacenter_deletes.is_empty() {
