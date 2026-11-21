@@ -247,6 +247,8 @@ impl Watcher {
                 return;
             }
             Command::InjectFault(_) | Command::Fixture(_) => return,
+            // 只看的部署没有服务守护：快照里不带，界面上不出开关和恢复
+            Command::SetWatchdog(_) | Command::ResumeWatchdog(_) => return,
             Command::Up => ("一键启动", Some(JobKind::Up)),
             Command::Down { .. } => ("全部停止", Some(JobKind::Down)),
             Command::StartService(s) => ("启动服务", Some(JobKind::Start(*s))),
@@ -380,6 +382,7 @@ impl Watcher {
             guard: Guard::default(),
             backend_exe_note: String::new(),
             services,
+            watchdog: None,
         })));
     }
 
