@@ -91,6 +91,18 @@
   `cargo check` 通过；plant-ui `cargo test -p rs-plant -p plant-ui -p plant-ui-data` 608 过 / 0 失败 / 16 忽略、wasm32 `cargo check` 通过。
 
 ## 0.1.50 — 2026-11-20
+### 增量规划刚体便宜路：补齐 Core3D `EVALAT`（`0x1022C679`）强制重建排除名词 `POHE` / `POLYHE` / `FLRLAY` / `STRTWR` / `AID*`（GitHub #330）
+
+- **为什么**：Core3D `change/EVALAT`（`0x1022C679`）在进入 `UPGRPH` 的 `P23` 名单之前，另对入口 13 类（除 `P23` 与属主消费开孔外的 `FLRLAY`、`STRTWR`、`AIDLIN`/`AIDARC`/`AIDCIR`/`AIDPOI`/`AIDTEX` 及其组容器 `AIDGRO`）及中部多面体 `POHE`（`636109`，及同族现代多面体 `POLYHE`）强制走 `cls=4` 整件重建、禁走刚体便宜路。此前 `window_root_plan.rs::anchor_noun_exclusion` 未覆盖这批名词，`0.1.46` 实机已在 `D2-pohe-move`、`D2-polyhe-move`、`D2-strtwr-move`、`D2-aidgro-move` 四例上复现误走 `kind=transform`（GitHub #330）。
+- **改**：
+  - `src/data_interface/window_root_plan.rs`：新增 `EVALAT_FORCE_REBUILD_NOUNS`（`POHE`、`POLYHE`、`FLRLAY`、`STRTWR`、`AIDGRO`、`AIDLIN`、`AIDARC`、`AIDCIR`、`AIDPOI`、`AIDTEX`）与 `is_evalat_force_rebuild_noun`，在 `anchor_noun_exclusion` 中拒绝其走刚体前移（回执理由带 `0x1022C679, #330`）；保留非 P23 正向对照 `HANDRA` 走 `transform` 与既有 `PLOPEN`/`WLOPEN`/`BPOPEN` 属主消费口径；新增单测 `evalat_force_rebuild_nouns_never_qualify_for_rigid_motion_while_handra_passes`。
+- **验证**：
+  - L0 单测：`window_root_plan::tests::`（非 live）→ **50 passed / 0 failed**（0.02s）；
+  - L2 实测（隔离程序 `aios-database-330.exe` + `increment_replay-nondesi.exe` + `shadow-ams-nondesi`，`AIOS_REPLAY_STRICT_KEYS=1`）：
+    - `t5-330-p2-pohe-verify`（`D2-pohe-move` + `D2-pohe-vertex-move` + **5 态 E3D 3.1 RVM `02/04/06/08/10`**）：**PASS**（358.9s；`1175/1178` `POHE` 平移精准走 `regen`、`aabb_shift=[±500,0,0]`，全 5 态 RVM 对拍通过，还原逐行相等）；
+    - `t5-330-p3-polyhe-verify`（`D2-polyhe-move`，`1203→1204→1207`）：**PASS**（216.1s；`POLYHE` 平移精准走 `regen`、`aabb_shift=[±500,0,0]`，还原与 `1203` 逐行相等）；
+    - `t5-330-p4-strtwr-aidgro-verify`（`D2-strtwr-move` + `D2-aidgro-move` + `D2-handra-move` + `1198` teardown）：**PASS**（311.2s；`STRTWR` 与 `AIDGRO` 均在规划层命中 `transform=0` + `0x1022C679, #330` 并走 `regen`，正向对照 `HANDRA` 保持 `transform=2 (anchors=2) rejected=0` 不误杀）。
+
 ### 增量规划级联：设计引用（`POSREF`）命中的下游 `CWBRAN` / `EQUI` 二次传播至电缆端点/路由级联（GitHub #333）
 
 - **为什么**：`window_root_plan.rs` 此前将 `DesignReferenceCascade`（`POSREF` 等）与 `CableEndpointCascade`（规则 E `CWBRAN` 路由 / 规则 F `EQUI/ELCONN` 端点）完全并行执行且互不传递结果。当用户仅移动上游桥架路径点 `POINTR`（如 `D9-cwbran-rpath-move` 的 `PR-SRC2 24384/33605 +300 U`）时，`DesignReferenceCascade` 通过 `POSREF` 准确命中下游 `RN-DST2` 所属 `CWBRAN-DST (24384/33611)`，但该下游 `CWBRAN` 不在窗口账本里、未进入 `CableEndpointCascade`，导致经 `EXTGEO.ENDREF → RN-DST2` 挂在 `CWBRAN-DST` 上的跨区电缆 `CABLE (24384/33618)` 漏重建（GitHub #333）。

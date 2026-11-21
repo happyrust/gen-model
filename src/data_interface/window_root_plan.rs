@@ -892,6 +892,20 @@ fn owner_chain_in_set(set: &Arc<DbSet>, refno: RefNo) -> anyhow::Result<Vec<Refn
 ///   它们自己没有挂在自己 refno 上的记录，挪它 = 属主网格变；core 侧对应 `EVALAT` 规则 J（`HOLC` 孔洞 → 自身类别 4）
 ///   与规则 S（`POPF` 点 → `FNDEQP` 所属几何件类别 4）。
 ///
+/// Core3D `change/EVALAT`（`0x1022C679`，GitHub #330）在进 `UPGRPH` 之前直接强制 `cls = 4`
+/// （整件重建、禁走刚体便宜路）且未被 `P23`（`0x1022EAEE`）与属主消费规则覆盖的名词：
+/// - 入口 13 类中除 P23（`HRGATE`/`RAIL`/`KICKPL`/`HRPOST`）与开孔（`WLOPEN`/`BPOPEN`）之外：
+///   `FLRLAY`、`STRTWR`、`AIDLIN`、`AIDARC`、`AIDCIR`、`AIDPOI`、`AIDTEX`（并含承载辅助图形的组容器 `AIDGRO`）；
+/// - 中部显式强制 `cls = 4` 的多面体 `POHE`（`636109`）及同族现代多面体 `POLYHE`。
+const EVALAT_FORCE_REBUILD_NOUNS: [&str; 10] = [
+    "POHE", "POLYHE", "FLRLAY", "STRTWR", "AIDGRO", "AIDLIN", "AIDARC", "AIDCIR", "AIDPOI",
+    "AIDTEX",
+];
+
+fn is_evalat_force_rebuild_noun(noun: &str) -> bool {
+    EVALAT_FORCE_REBUILD_NOUNS.contains(&noun)
+}
+
 /// 返回 `Err(reason)` 时 reason 原样进 `CandidateKind::Anchor { rigid }`，回执 `transform_fallback_reason` 带出。
 fn anchor_noun_exclusion(refno: RefNo, noun: &str) -> Result<(), String> {
     let noun = noun.trim().to_ascii_uppercase();
@@ -903,6 +917,11 @@ fn anchor_noun_exclusion(refno: RefNo, noun: &str) -> Result<(), String> {
     if e3d_model::category::is_placement_derived(&noun) {
         return Err(format!(
             "anchor {refno} is a placement-derived noun ({noun}); core UPGRPH rebuilds it on POS/ORI (P23, 0x1022EAEE)"
+        ));
+    }
+    if is_evalat_force_rebuild_noun(&noun) {
+        return Err(format!(
+            "anchor {refno} is a core EVALAT force-rebuild noun ({noun}); core EVALAT forces cls=4 on POS/ORI (0x1022C679, #330)"
         ));
     }
     let category = e3d_model::category::classify(&noun);
@@ -4898,6 +4917,95 @@ mod tests {
             false,
         );
         assert!(off.transform.is_empty() && off.rejected.is_empty());
+    }
+
+    /// GitHub #330：Core3D `change/EVALAT`（`0x1022C679`）在进 `UPGRPH` 前强制 `cls=4` 的名词
+    /// （`POHE` / `POLYHE` / `FLRLAY` / `STRTWR` / `AIDGRO` / `AIDLIN` / `AIDARC` / `AIDCIR` / `AIDPOI` / `AIDTEX`）
+    /// 必须被 `anchor_noun_exclusion` 拒绝、不得走刚体便宜路；非 P23 正向对照 `HANDRA` 照旧放行。
+    #[test]
+    fn evalat_force_rebuild_nouns_never_qualify_for_rigid_motion_while_handra_passes() {
+        use crate::data_interface::rigid_motion::{
+            CandidateKind, WindowCandidate, classify_transform_roots,
+        };
+        let refno = RefNo::new(24384, 9);
+        for noun in EVALAT_FORCE_REBUILD_NOUNS {
+            let reason = anchor_noun_exclusion(refno, noun).expect_err(noun);
+            assert!(
+                reason.contains("EVALAT") && reason.contains("0x1022C679") && reason.contains(noun),
+                "{noun}: {reason}"
+            );
+            let lower = format!(" {} ", noun.to_ascii_lowercase());
+            assert!(anchor_noun_exclusion(refno, &lower).is_err(), "{lower}");
+        }
+        assert_eq!(anchor_noun_exclusion(refno, "HANDRA"), Ok(()));
+
+        // 覆盖 #330 全部四类真机漏拦截形状（POHE@EQUI、POLYHE@EQUI、STRTWR@STRU、AIDGRO 自身）
+        // 与 HANDRA 正向对照：前四类全部进 rejected -> regen，HANDRA 进 transform。
+        let anchor = |id: u32, noun: &str, chain_t: &[u32]| WindowCandidate {
+            refno: r(id),
+            kind: CandidateKind::Anchor {
+                delta: glam::DMat4::from_translation(glam::DVec3::new(500.0, 0.0, 0.0)),
+                rigid: anchor_noun_exclusion(RefNo::new(24384, id), noun),
+            },
+            chain_t: chain_t.iter().map(|n| r(*n)).collect(),
+            chain_s: Vec::new(),
+        };
+        let roots = vec![
+            root(10, "EQUI", GenerationRootKind::DeliveryUnit),
+            root(20, "EQUI", GenerationRootKind::DeliveryUnit),
+            root(30, "STRU", GenerationRootKind::DeliveryUnit),
+            root(31, "STRTWR", GenerationRootKind::DeliveryUnit),
+            root(40, "AIDGRO", GenerationRootKind::DeliveryUnit),
+            root(50, "HANDRA", GenerationRootKind::DeliveryUnit),
+        ];
+        let root_ancestors = BTreeMap::from([
+            (r(10), vec![r(1)]),
+            (r(20), vec![r(1)]),
+            (r(30), vec![r(1)]),
+            (r(31), vec![r(30), r(1)]),
+            (r(40), vec![r(1)]),
+            (r(50), vec![r(1)]),
+        ]);
+        let all: BTreeSet<RefnoEnum> = [10u32, 20, 30, 31, 40, 50].into_iter().map(r).collect();
+        let out = classify_transform_roots(
+            &roots,
+            &root_ancestors,
+            &all,
+            &all,
+            &BTreeSet::new(),
+            None,
+            &[
+                anchor(11, "POHE", &[10, 1]),
+                anchor(21, "POLYHE", &[20, 1]),
+                anchor(31, "STRTWR", &[30, 1]),
+                anchor(40, "AIDGRO", &[1]),
+                anchor(50, "HANDRA", &[1]),
+            ],
+            true,
+        );
+        assert_eq!(
+            out.transform.keys().copied().collect::<Vec<_>>(),
+            vec![r(50)],
+            "正向对照 HANDRA 必须保留在 transform 中，其余四类 #330 名词全部退回 regen"
+        );
+        let rejected: BTreeMap<RefnoEnum, String> = out.rejected.iter().cloned().collect();
+        assert_eq!(
+            rejected.keys().copied().collect::<Vec<_>>(),
+            vec![r(10), r(20), r(30), r(31), r(40)]
+        );
+        for (root_id, expected_noun) in [
+            (10, "POHE"),
+            (20, "POLYHE"),
+            (30, "STRTWR"),
+            (31, "STRTWR"),
+            (40, "AIDGRO"),
+        ] {
+            let reason = &rejected[&r(root_id)];
+            assert!(
+                reason.contains("0x1022C679") && reason.contains(expected_noun),
+                "root {root_id}: {reason}"
+            );
+        }
     }
 
     /// 合成一条 T 端谱系 `(refno, noun)`（自下而上、不含自身）。
