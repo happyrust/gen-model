@@ -13,7 +13,7 @@
 - 2026-11-20 只加（`schema` 仍是 1，Spec 043）：`jobs_summary.rows[]` 的行上多一格可缺省的 `waiting_on_link`（排着的行在等库连接，3.3）。
 - 2026-11-20 只加（`schema` 仍是 1，Spec 043）：行上的 `progress` 多两格可缺省的 `dependency_done`、`dependency_total`（目录依赖已写成 / 总笔数，3.3）。
 - 2026-11-20 只加（`schema` 仍是 1，Spec 043）：`services[].reason_code` 多 `db_disconnected`（后端有应答、只是连不上数据库；老面板读成 `Unknown`），这时后端那一格仍是 `bad`、`backend` 仍是 `null`，`jobs_summary` 照常给（3.3）。
-- 2026-11-21 文档追上实现（`schema` 仍是 1，接口没动）：升级签名照 `73ea7e28e`（2026-11-16）的做法写清——有升级密钥才验，没有时看 `[upgrade] require_key`，缺省 `false` 只凭令牌（第 1 节的鉴权和 403、第 2 节和第 5 节表里的「要签名」、5.1 第 6 条、6.8、6.9、第 9 节第 28 条）；6.12 补上免令牌模式下带站点路径的说法。
+- 2026-11-21 文档追上实现（`schema` 仍是 1，接口没动）：升级签名照 `73ea7e28e`（2026-11-16）的做法写清——有升级密钥才验，没有时看 `[upgrade] require_key`，缺省 `false` 只凭令牌（第 1 节的鉴权和 403、第 2 节和第 5 节表里的「要签名」、5.1 第 6 条、6.8、6.9、第 9 节第 28 条）；6.12 补上免令牌模式下带站点路径的说法；6.4 和第 1 节的 403 写明路径不在 `browse_roots` 里时用的错误码；6.10 写明整包升级以后免令牌还留不留。
 - 文中主机一律写 `<服务器地址>`，没有真实地址、口令、令牌。
 
 ---
@@ -45,7 +45,7 @@
 | 304 | `GET /v1/status?since=<seq>` 等满长轮询、`seq` 还没变（**没有体**） |
 | 400 | 请求认不出、参数不对（`bad_request`、`bad_manifest`）；新站点的名字不合法（`site_name_invalid`）、文件夹路径太长（`site_path_too_long`，6.12.1） |
 | 401 | 令牌不对或没带（`unauthorized`），带 `WWW-Authenticate: Bearer realm="deploy-agent"` |
-| 403 | 升级/推包被拒绝：要求密钥（`require_key = true`）而未生成升级密钥（`upgrade_disabled`）、指纹不匹配（`upgrade_key_mismatch`）、随机数失效（`upgrade_nonce`）、签名错误（`upgrade_signature`）、渠道或 `dirty` 策略拒绝（`channel_refused`） |
+| 403 | 升级/推包被拒绝：要求密钥（`require_key = true`）而未生成升级密钥（`upgrade_disabled`）、指纹不匹配（`upgrade_key_mismatch`）、随机数失效（`upgrade_nonce`）、签名错误（`upgrade_signature`）、渠道或 `dirty` 策略拒绝（`channel_refused`）；读盘的路径不在 `browse_roots` 里（`/v1/fs/probe`、`/v1/e3d/*`，错误码是 `bad_request`，见 6.4） |
 | 404 | 没有这个端点 / 任务（`not_found`）；非 mock 身份下的 `/v1/debug/*` 也是 404；会话不存在或过期（`session_state`）；内容不在清单中（`not_in_manifest`）；带站点的路径里没有这个站点（`site_not_found`，6.12） |
 | 405 | 端点在、方法不对（`method_not_allowed`），带 `Allow` |
 | 409 | 忙（`busy`，带 `busy_job_id`）、危险操作没带 `confirm`（`confirm_required`）、有服务在跑或状态未就绪不许改配置（`services_running`）、后端没在跑（`backend_down`）、后端拒绝（`rejected`）、非发布包（`not_managed`）、会话状态不符（`session_state`）、分块偏移不匹配（`offset_mismatch`，同时返回 `have` 与 `ErrorBody` 字段）、无备份可回滚（`nothing_to_rollback`）、代理种类不匹配（`agent_kind_mismatch`）；新建站点被拒绝：重名（`site_exists`）、工程代号被用了（`site_code_taken`）、端口冲突（`site_port_conflict`）、文件夹已经在了（`site_dir_exists`）、正在升级或换回（`upgrading`，带 `busy_job_id`），见 6.12.1；已有的站点改配置被拒绝：端口撞了别的站点（`site_port_conflict`）、工程名或工程代号和别的站点重了（`site_exists`、`site_code_taken`）、建好的站点换工程名（`site_name_readonly`），见 6.12.2 |
@@ -349,7 +349,7 @@
 
 ### 6.4 `GET /v1/fs/probe?path=<路径>`
 
-`FsProbe { path, exists, is_dir, readable }`。**只探这三样，不列目录、不回文件名和大小**〔出入：设计稿回 `dir_count` 和最多 5 个子目录名 `sample`，按派工去掉〕。`readable`：目录以读权限打开句柄（要的是「列目录」的权限，但不真去列），文件以读打开。`path` 要是完整路径；不收 UNC（`\\服务器\共享`）和设备路径（`\\?\`、`\\.\`）——探 UNC 会让代理去连别的机器、还可能交出账户凭据；有控制字符、超过 1024 字 → 400。5 秒没探完 → 504。
+`FsProbe { path, exists, is_dir, readable }`。**只探这三样，不列目录、不回文件名和大小**〔出入：设计稿回 `dir_count` 和最多 5 个子目录名 `sample`，按派工去掉〕。`readable`：目录以读权限打开句柄（要的是「列目录」的权限，但不真去列），文件以读打开。`path` 要是完整路径；不收 UNC（`\\服务器\共享`）和设备路径（`\\?\`、`\\.\`）——探 UNC 会让代理去连别的机器、还可能交出账户凭据；有控制字符、超过 1024 字 → 400。配了 `browse_roots` 时，`path` 要在其中一个或安装根的下面，否则 403，错误码是 `bad_request`；没配就不限。5 秒没探完 → 504。
 
 ### 6.4.1 `GET /v1/e3d/projects?root=<E3D 根目录>`、`GET /v1/e3d/mdbs?root=<E3D 根目录>&project=<文件夹名>`〔新增〕
 
@@ -404,6 +404,7 @@
 ### 6.10 免令牌模式与跨源（`no_auth` / `cors_origins`）
 
 - `agent.toml` 中 `no_auth = true`（缺省 `false`）：仅放行只读 `GET` 接口（读磁盘的 `/v1/fs/probe`、`/v1/e3d/*` 除外，照旧要令牌）；写接口（`POST` / `PUT` 等）仍强制要求 `Bearer` 令牌。免令牌模式下**不输出任何 CORS 应答头**（含 `OPTIONS`）。
+- 整包升级拉起的新代理不带命令行的 `--no-auth`，按缺省走令牌模式；`agent.toml` 里写的 `no_auth = true` 是配置，升级以后照旧生效。
 - 令牌模式下按 `cors_origins` 控制跨源：空列表放行所有 `Origin`（`*`）；非空列表仅对命中来源回显 `Access-Control-Allow-Origin` 并带 `Vary: Origin`。允许的请求头含 `Authorization, Content-Type, X-Client, X-Upgrade-Key-Id, X-Upgrade-Nonce, X-Upgrade-Signature`。
 
 ### 6.11 `GET /v1/rooms?fresh=0|1`〔新增〕
