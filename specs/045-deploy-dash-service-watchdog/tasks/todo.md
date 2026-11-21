@@ -257,13 +257,14 @@
   - **Depends**: T216 · **Size**: S
   - 实际：`AgentConfig.quiet_if_running`（`config.rs:42`，缺省 false）。`lib.rs` 把拿单实例互斥量那一步拆成 `acquire_instance`（`:108`，规矩不变：带 `--takeover` 或有交接单时最多等 15 秒），`run_inner` 碰到已经在跑且带参数时返回 `Ok(())`（`:141`）。只在 `run_inner` 认参数不够：独立代理和面板 exe 的 `--agent` 都是先往 `agent-worker.log` 写一行「代理启动」再拿锁，所以这两个入口带参数且不是接管时，在清旧 exe、开日志之前先 `acquire_instance`（`headless_agent.rs:328`、`main.rs:541`）：已经在跑就退 0，拿到了以 `TakeoverGuard::Held` 交给 `run_agent_with_factory`；`deploy-agent-dev` 前面不写东西，设 `cfg.quiet_if_running` 靠 `run_inner`（`:189`）。三个入口都认，`--help` 里有，和子命令一起给时报错。自更新拼新代理的参数时不带它（`upgrade_http.rs:1436`），免得换回不认它的老版本时起不来。测试：`run_inner` 这一层 3 个（不带参数是 `AlreadyRunning`；带参数返回 Ok 且根下什么都没留；`acquire_instance` 只给一次、不要单实例时不拿），三个入口的参数测试各 1 个，`build_takeover_args` 1 个；代理 384、面板 200 + 176 个全过。拿编好的 exe 实测（`plant-ui/.agent-tmp/quiet-check.ps1`，沙盒 `target/test-run/quiet-check`）：先起的代理带参数照常起；三个入口带参数再起都是退出码 0、没有输出，`agent-worker.log` 里「代理启动」还是 1 行；不带参数退出码 2、原来那句。安装说明里写这个参数留给 T223。
 
-- [ ] **T218 — 面板拉起的代理退出码 2 时接着等（R7、P14）**
+- [x] **T218 — 面板拉起的代理退出码 2 时接着等（R7、P14）**
   - **Acceptance**:
     - `ensure_local_agent_with`：拉起的代理退出码是 2 时不马上报错，接着 ping 到期限；期间通了就用；到期限还不通，报现在那句。
     - 别的退出码照旧马上报。
   - **Verify**: Rust 测试：用传进去的 `spawn` 造一个马上退出码 2、过一会儿才有人应答 ping 的场景，再造一个一直没人应答的。
   - **Files**: `deploy-dash/src/data/remote.rs`
   - **Depends**: — · **Size**: S
+  - 实际：`ensure_local_agent_with`（`remote.rs:418`）每轮先 ping、再看拉起的那个退没退：退出码 2 不报错，接着 ping 到期限；期间通了就用，拉起的那个已经退了时 `started` 是 false（应答的是这个根上原来那个代理，`main.rs` 那行日志不写「刚拉起」）；到期限还不通，报原来那句（「代理一起来就退了（退出码 2：这个根上已经有一个代理在跑，可它没在这个端口应答…）」）。别的退出码照旧马上报。测试 3 个（Windows 上用 `cmd /C exit N` 当拉起的代理）：退出码 2、0.8 秒后才有人应答 → 用上它且 `started` 是 false；退出码 2、一直没人应答 → 等满期限才报那句；退出码 1 → 马上报。假代理加 `start_at`，听在事先挑好、写进 agent.toml 的端口上。头一版 ping 通就跳出、没看拉起的那个，`started` 报成 true，测试抓到后改成每轮都看。面板 203 + 179 个测试全过，带界面的 exe 重编（04:19）。
 
 - [ ] **T219 — 任务 XML（P15–P17）**
   - **Acceptance**:
