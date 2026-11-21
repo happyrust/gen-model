@@ -287,7 +287,7 @@
   - **Depends**: T219 · **Size**: M
   - 实际：`install.rs` 在 `task_xml` 后面加「开机自启」一节。`boot_path_warnings`（`:453`）看安装根和 `stack.toml` 里所有字符串：`\\`、`//`、`\\?\UNC\`，还有 `canonical_root` 去掉前缀后剩下的 `UNC\`，算网络共享；`\\?\D:` 算本地；`X:` 开头的问 `sys::is_network_drive`（`GetDriveTypeW`）是不是映射的网络盘；`stack.toml` 读不懂就只看安装根。只提醒、不拦：网络共享建议 `--store-password`；映射盘的盘符开机时就没有，存密码也没用，提示改写成 `\\服务器\共享\…`。`boot_start_script`（`:474`）在提权的 Windows PowerShell 里跑：同名 `Register-ScheduledTask -Xml` 换掉登录型；删启动文件夹里的快捷方式；等注册时起的那一次跑完，读 `LastTaskResult`。2.5 秒还没起就自己 `Start-ScheduledTask`，至少等 4 秒、最多 10 秒。这个任务起的代理还在跑时不试：IgnoreNew 下试也试不到新装的。`--store-password` 时弹 `Get-Credential`，密码只在那个进程里交给 `Register-ScheduledTask`。`install_boot_start_preview`（`:566`）打印要做的事、脚本、注意事项和路径提示。`install_boot_start`（`:640`）在提权前取账户名和启动文件夹的快捷方式：账户名用 `sys::current_user`（`GetUserNameExW`，拿不到退到 USERDOMAIN\USERNAME），快捷方式按 `%APPDATA%` 推。`--apply` 这一步先返回 `Outcome::Manual`，把脚本交给人在管理员窗口里跑；T221 接上提权执行。三个入口加 `install-boot-start` 和 `--store-password`（只给它，别处给了报错），`--help` 里有。测试：脚本内容；预览文字（两种账户方式、有无路径提示）；路径检查；用 Windows PowerShell 5.1 的 `Parser::ParseInput` 解析生成的两份脚本，没有语法错（先确认过它对残缺的脚本会报错）；`nothing_runs_without_apply` 把它加进去；三个入口的参数测试各 1 个。代理 393 个（解析测试是后加的，单独跑过）、面板 204 + 181 个测试全过。带界面的 exe 重编（04:38），用它实际打了一遍预览（临时根，不带 `--apply`）。提交 aff7ef3f9。
 
-- [ ] **T221 — `install-boot-start --apply`：提权、试跑、清快捷方式（R13、P17–P19）**
+- [x] **T221 — `install-boot-start --apply`：提权、试跑、清快捷方式（R13、P17–P19）**
   - **Acceptance**:
     - 提权跑：用户名在提权前记下；脚本经 `-EncodedCommand`；结果写临时文件读回。用户在提权框点了「否」：说清楚、退出码非 0。
     - `--store-password`：提权脚本里弹 `Get-Credential`，密码不进参数、文件、日志。
@@ -296,6 +296,7 @@
   - **Verify**: Rust 测试。真机上跑放到 T225。
   - **Files**: `deploy-agent/src/install.rs`
   - **Depends**: T220 · **Size**: M
+  - 实际：注册、删快捷方式、试跑那段脚本在 T220 就拼好了（`boot_start_script`）；这里接上提权执行。`elevated_launcher`（`install.rs:546`）在普通的 Windows PowerShell 里用 `Process.Start`（`Verb = 'runas'`）起提权的 Windows PowerShell，`elevated_body`（`:526`）经 `-EncodedCommand` 交过去。不用 `Start-Process`：它把系统错误码丢了，分不出 UAC 里选了「否」（1223）和别的失败（开防火墙那条路把任何失败都当 1223）。提权那边把输出和报错一行一行收起来，跑完写临时文件（UTF-8），`execute_install_boot_start`（`:765`）读回、删掉。提权的窗口不藏，先说一句在做什么：存密码时的凭据框要有个看得见的主人。结论在 `boot_start_outcome`（`:589`，纯函数）：UAC 选「否」时说清楚「什么都没改」，退出码 1。没装上（比如凭据框点了取消）时把脚本交给人在管理员窗口里跑。装上了就按 `explain_trial`（`:570`）说试跑结果：0、267009、已有实例在跑（0x8004131F）算成了；0x80070569 缺「作为批处理作业登录」、0x8007052E 密码不对、0x80070005 拒绝访问、0x80070002/3 找不到、退出码 1，各有各的下一步，退出码 1。`Outcome` 加了 `Failed`：做了、结果不对，再跑同一段命令没用。`--apply` 时先把路径检查的提示打出来。`svc_upgrade::encode_base64` 改成 `pub(crate)` 拿来用。编码后的命令行约 1.2 万字符，实测过系统的启动接口（ShellExecuteEx，用 `Verb Open` 代替 `runas`，不弹 UAC）接得住 1.6 万字符。测试：启动脚本（runas、1223、等它跑完、长安装根时命令行仍小于 3 万字符）；解出来的 `-EncodedCommand` 正是包好的那层；试跑结果的说法；各种退出码和写回内容对应的结论；Windows PowerShell 5.1 解析四份脚本，没有语法错；不提权实跑包好的那层，输出和报错写回、退出码对。代理库 301 个测试全过。真弹 UAC 的那一步留给 T225。提交 44c8c9178。
 
 - [ ] **T222 — 登录自启加每 5 分钟；卸载两种都去掉（Q4）**
   - **Acceptance**:
