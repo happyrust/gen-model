@@ -1,5 +1,17 @@
 ## 0.1.50 — 2026-11-20
 
+### 跨库交接与模型输入缓存：追踪预开对等 live 设计库会话、禁止 `generate_refs` 丢弃现算快照，并在跨库交接前主动逐出缓存与作废旧回执（GitHub #337）
+
+- **为什么**：在 APS 双库同时监听（管道库 `250132` + 支撑库 `250104`）实测跨库 `COMPRE` 交接（`D11-compre-target-deleted`、`C3-compre-hstu-xdb`）时捕获两层叠加静默失效：当 `250132` 前移（如 `41→42` 删除被支撑支管）并交接 `250104@15` 重建 `/PS-01-00194` 时，① `build_set` 通过 `set.add_db` 预开的对等 live `DESI` 库未进 `dependency_sessions`，`GENERATION_INPUT_CACHE` 等三缓存命中时未核对其是否前移（且 `from_frozen_source` 因 `generation_identity.is_some()` 跳过核对），复用仍钉在 `250132@41` 的陈旧 `DbSet`；② 即使 `produce_slices` 现算出新的 `300 mm` 几何并装进 `memory_snapshots`，`persist_memory_batch → generate_refs` 因 `ModelTarget` 不含对等设计库、与 `ModelMemoryStore` 中 `250104@15` 旧回执逐位相等而误入 `cached` 短路，直接丢弃现算快照重盖旧章，导致输出几何差 `0/0/0`、与 E3D 3.1 RVM 偏差 `16.285 mm`（GitHub #337）。
+- **改**：
+  - `src/fast_model/e3d_model_service.rs`：为 `GenerationInput` 与 `CachedWindowInputs` 新增独立 `peer_sessions: Arc<BTreeMap<u32, u32>>`（不污染 `dependency_sessions` 与目录水位语义），`build_set_with_peers` 对每个预开 live 对等库（`pin.dbnum != target_dbnum && pin.sesno.is_none()`）经带 `FileStamp` 缓存的 `latest_source_version_of_file` 定格打开会话并记录；`generation_input` / `historical_input` / `UnitDeltaProducer::open` 命中时统一走 `generation_input_still_current`（仅整套冻结初始化 `!service.frozen_file_digests.is_empty()` 跳过）；新增 `forget_generation_inputs_for_peer_db`；`generate_refs` 仅在 `memory_snapshots.is_none()` 时允许 `cached` 短路；新增 3 项 L0 单测；
+  - `src/data_interface/cross_db_handoff.rs`：`hand_off_one` 入队 `ModelOnly` 前主动调用 `forget_generation_input(dbnum)`、`forget_generation_inputs_for_peer_db(source_dbnum)` 及 `ModelMemoryStore::invalidate_receipt(ProjectionScope::Current, root)`。
+- **验证**：
+  - L0 单测：`e3d_model_service::tests::` **78 passed / 0 failed**（0.07s）、`cross_db_handoff::tests::` **4 passed / 0 failed**（0.00s），合计 **82/82 PASS**；
+  - APS 双库 L2 + E3D 3.1 RVM 表面对拍（真实 E3D 3.1 23+22 步录制归档 + per-SUPPO `exportnp:` RVM 快照，隔离程序 `aios-database-peer332.exe` vs 修前 `aios-database-rollup6.exe`）：
+    - `t5-332-aps-xdb-handoff-verify`（**PASS**，254.64s）：修前在 `D11-compre-target-deleted`（`41→42`）复现红（`0/0/0`、RVM `L3 AABB 16.285 mm`）；修后 `D11-compre-target-deleted`（`moved=1/0/0, max_dz=+16.289 mm`，RVM `AABB max 0.028 mm / p95 0.039 mm`）、`S4-compre-target-recreated`（`250104` 15s 零任务 + RVM PASS）、`teardown`（还原逐行相等 + RVM PASS）及 `C3-compre-hstu-xdb` apply & restore（双根 `max_dz=±34.695 mm`，`/PS-01-00194` & `/PS-01-00195` RVM 全绿 + 还原逐行相等）全部 PASS；
+    - `t5-332-aps-null-verify`（**PASS**，254.60s）：`A2-anci-compre-null`、`A2-anci-compre-null-bore`、`A2-anci-compre-null-dn100` 3 例 + 5 态 E3D 3.1 RVM（`AABB ≤ 0.028 mm / p95 ≤ 0.039 mm`）全部 PASS。
+
 ### 模型生成输入缓存：目录库前移后校验并逐出持有旧目录会话的 `DbSet`（消除设计库未变时目录级联复用旧几何的静默缺陷）
 
 - **为什么**：`e3d_model_service::GENERATION_INPUT_CACHE`（以及 `HISTORICAL_INPUT_CACHE`、`WINDOW_PLAN_CACHE`）此前仅以 `(dbnum, source_sesno, design_file_identity)` 为键，缓存命中后不核对 `GenerationInput.dependency_sessions` 里经 `E3dDbResolver` 懒开的 CATA 目录库是否已前移到新会话。当设计库停在同一 `sesno`、而目录库连续两次变化（或设计库经历过任意一次常规增量后再改目录）时，目录级联排出的 `ModelOnly` 任务会命中缓存里仍打开着旧目录会话的 `DbSet`（及其 `element_cache`），静默用旧目录参数重算并把新目录落款盖成「已追平」，导致模型永久停留在旧尺寸。L2 实测 `t5-cata-c1-verify`（Paragon `db5052` `191→192→193`、`db8000` 停在 `1174`）在 `192→193` 还原步复现了该缺陷：`24384/33563` 的 `world_aabb.mins[0]` 仍停在 `192` 的 `9336.26` 而未回到 `1174` 基线的 `9365.31`。
