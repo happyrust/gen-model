@@ -2838,6 +2838,15 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   });
 }
 
+// ── 站点叫什么（Spec 042）：站点名就是工程名，顶栏、侧栏和站点清单一个口径；还没有工程名才用 [stack] name ──
+{
+  const sn = vm.createContext({});
+  vm.runInContext(grab(read('c2-status.js'), 'siteNameOf'), sn);
+  eq('站点名 换了工程：跟着工程名，不用还没改的 [stack] name', sn.siteNameOf({ stack: { name: 'AvevaMarineSample' }, project: { name: 'TEST' } }), 'TEST');
+  eq('站点名 还没有工程名：用 [stack] name', sn.siteNameOf({ stack: { name: 'AvevaMarineSample' }, project: null }), 'AvevaMarineSample');
+  eq('站点名 都没有：空串', sn.siteNameOf({}), '');
+}
+
 // ── 站点这一层（Spec 042）：每台服务器记住当前站点、读站点清单、侧栏和下拉框怎么画、站点打不开了回到默认站点 ──
 {
   const srv = read('c0-servers.js'), core = read('c1-core.js'), stat = read('c2-status.js');
