@@ -91,6 +91,21 @@
   `cargo check` 通过；plant-ui `cargo test -p rs-plant -p plant-ui -p plant-ui-data` 608 过 / 0 失败 / 16 忽略、wasm32 `cargo check` 通过。
 
 ## 0.1.50 — 2026-11-20
+## 未发布（分支 `fix/room-debt-sweep-targeted-153`，2026-11-21）
+
+### 跨库房间欠账清扫器升级为定向重算（#153 方案 S）
+
+- **为什么**：`debt_sweep`（`b3919c13a`）解决了跨库房间成员在目标库无新会话时长期陈旧的问题，但每拍仍对欠账库执行整库重算（`whole_library`）；在 `D8-room-panel-xdb` 与 `D8-room-rename-xdb` 实测中，`7998` 已精准反查并停放 1 个跨库元素给 `8000`，清扫器却重算了 `8000` 全部 756 根（单步 20–30 秒）。
+- **改**：
+  - `src/data_interface/room_recompute.rs`：抽出与任务路径共用的定向重算核心 `recompute_targeted_for_library`、统一盖章入口 `stamp_dbnum_room_generation` 及清扫准入纯函数 `plan_debt_sweep_scope`（复用 `scope_for_task` 准入链与 `unaccounted_stray_generations` 护栏，停放段优先、换代段次之、链断或定不了自动退整库）；`sweep_once` 切至 `recompute_dbnum_room_edges_for_debt_sweep`，盖章成功后仅按快照清消费过的停放段（`clear_consumed`）；`/health.room_build.debt_sweep.last_swept` 如实报告 `scope: "targeted"` / `recomputed_roots` / `elapsed_ms`，任务表记 `scope: "dbnum_targeted"`；新增 3 项方案 S 单测与源码钉。
+  - `src/data_interface/batch_worker.rs`：`run_targeted_room_recompute` 瘦身为委托 `recompute_targeted_for_library` 的薄壳，同步更新 2 条源码钉。
+- **验证**：
+  - L0 单测：`cargo test --offline --lib -- room`（297 passed / 0 failed / 11 ignored，含 11 项 `debt_sweep_*` 与全部 `room_rebuild_regression_tests`）、`cargo test --offline --lib -- batch_worker::tests::`（83 passed / 0 failed）。
+  - L2 实测回放 + 双步三张房间表全新初始化逐行对拍（`AIOS_REPLAY_STRICT_KEYS=1`）：
+    - `t4-room-panel-xdb-fresh`（PASS，451.6s）：`dbnum=8000` 清扫由 `756 根 / 19,989 ms & 30,170 ms` 降至 `1 根 / 38 ms & 31 ms`（提速 526× / 973×），`@661`（236/236/4578）与 `@663`（236/236/4579）三表与全新初始化逐行相等；
+    - `t4-room-rename-xdb-fresh`（PASS，438.3s）：`dbnum=8000` 清扫由 `756 根 / 22,755 ms & 26,736 ms` 降至 `1 根 / 23 ms & 36 ms`（提速 989× / 743×），`@665`（235/235/4578）与 `@667`（236/236/4579）三表与全新初始化逐行相等；
+    - `ams8000-equi-room-cross`（PASS，315.3s）：单库跨房位移、953 根整库重建逐边对拍与预算门（ok 3 / warn 1 / fail 0）零回归。
+
 
 ### 几何库：写面片前把三角网格整理一遍，贴着的体并干净，夹着角的壁切穿，套管的洞取目录件的洞长；通用图元照剖分的网格写面片，切穿的孔留在板截面里（e3d-model #79、#84、#85、#86、#87）
 
