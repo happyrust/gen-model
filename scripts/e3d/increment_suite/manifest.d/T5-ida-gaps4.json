@@ -98,13 +98,13 @@
                                      "why":  "清零 #330 刚体排除清单中 STRTWR 全仓 0 用例空白，在 0.1.46 实锤复现 STRTWR 未被排除而误进刚体 transform。"
                                  },
                       "status":  "macro_ok",
-                      "known_gap":  "gen-model#330",
+                      "known_gap":  null,
                       "evidence":  "T5/t5-gaps4-combined-v3",
                       "layers":  {
                                      "tty":  "pass（8000: apply 1180→1182, restore 1183→1185，STRTWR1 E 178000->178500->178000，0 报错）",
                                      "rvm_truth":  "pass（p4v3-03/04/05 15 成员全解析，同级 PANE 与对照区 0.00 mm 无漂移）",
-                                     "replay":  "已归档终稿 ams8000_0001.final（sesno 1198，T5/t5-gaps4-combined-v3）",
-                                     "l3":  "已知缺口（0.1.46 隔离后端 window 1174→1183 实锤复现 #330：STRTWR 24384/33566 与属主 STRU 24384/33565 双双误走 kind=transform、transform=2 (anchors=2)，未被刚体排除清单拦截）"
+                                     "replay":  "过（2026-11-21 t5-330-p4-strtwr-aidgro-verify，分支 fix/rigid-motion-evalat-exclusions-330@c2686c75b：1180→1183→1186 PASS，规划层精准 transform=0 命中 STRTWR / 0x1022C679, #330，24384/33565 与 24384/33566 双走 regen，还原与 1180 逐行相等；同链 1191→1197 正向对照 HANDRA 保持 transform=2 rejected=0 不误杀）",
+                                     "l3":  "已知缺口（0.1.46 隔离后端 window 1174→1183 曾复现 #330 误走 transform；已在分支 c2686c75b 修复并经 L2 端到端验证）"
                                  }
                   },
                   {
@@ -144,13 +144,13 @@
                                      "why":  "清零 #330 刚体排除清单中 AID* 辅助图形全仓 0 用例空白，以带真实 Line 几何的三态 RVM 与 0.1.46 实测双线钉死 AIDGRO 误进刚体 transform。"
                                  },
                       "status":  "macro_ok",
-                      "known_gap":  "gen-model#330",
+                      "known_gap":  null,
                       "evidence":  "T5/t5-gaps4-combined-v3",
                       "layers":  {
                                      "tty":  "pass（8000: apply 1186→1188, restore 1188→1190，AID1 与子 AIDLIN1 世界坐标精确 +500 E 并还原）",
                                      "rvm_truth":  "pass（p4v3-05/06/07：仅 AID1/AIDLIN1 dAABB=(+500.00,0,0,+500.00,0,0)，restore 0.00 mm）",
-                                     "replay":  "已归档终稿 ams8000_0001.final（sesno 1198，T5/t5-gaps4-combined-v3）",
-                                     "l3":  "已知缺口（0.1.46 隔离后端 window 1174→1188 与 1188→1189 均实锤复现 #330：AIDGRO 24384/33574 误走 kind=transform、transform=1 (anchors=1) rejected=0，未被刚体排除清单拦截）"
+                                     "replay":  "过（2026-11-21 t5-330-p4-strtwr-aidgro-verify，分支 fix/rigid-motion-evalat-exclusions-330@c2686c75b：1186→1188→1191 PASS，规划层精准 transform=0 命中 AIDGRO / 0x1022C679, #330，24384/33574 走 regen，还原与 1180 逐行相等）",
+                                     "l3":  "已知缺口（0.1.46 隔离后端 window 1174→1188 曾复现 #330 误走 transform；已在分支 c2686c75b 修复并经 L2 端到端验证）"
                                  }
                   },
                   {
