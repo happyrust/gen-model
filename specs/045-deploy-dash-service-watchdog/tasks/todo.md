@@ -101,7 +101,7 @@
   - **Depends**: — · **Size**: S
   - 实际另外动了 `config.rs`（`site_paths::stack_lock`）和 `watchdog.rs`：「守护」这个发起人和来源 `local` 两个常量放在 `watchdog.rs`（`BY`、`FROM`），不在 `jobs.rs`。
 
-- [ ] **T207 — 守护挂到站点上，交启动任务（SC-1、SC-3、P1–P3、P9）**
+- [x] **T207 — 守护挂到站点上，交启动任务（SC-1、SC-3、P1–P3、P9）**
   - **Acceptance**:
     - `Site` 多一份守护；站点打开时按 T201 的配置建，按 T205 读回开关和暂停。
     - 泵的快照分支调判定；有动作就交给这个站点的执行任务，泵自己不等锁、不等盘。
@@ -112,6 +112,7 @@
   - **Verify**: Rust 测试全过（现有的不改）；T209 的接口测试。
   - **Files**: `deploy-agent/src/server.rs`、`deploy-agent/src/jobs.rs`（「守护」这个发起人的常量）
   - **Depends**: T205、T206 · **Size**: L
+  - 实际：`jobs.rs` 没动（常量在 T206 放进了 `watchdog.rs`）。「再问一次判定」是 `watchdog.rs` 新加的 `confirm(svc, still_gone)`：开关关了、或者拿到提交锁时最新的快照里它已经不算没了，就当这次没交，配了单元测试。桌面面板 `--selftest-via-agent` / `--selftest-fleet` 起的模拟代理要关掉守护（它们注入 rs-server 退出后要看它一直红着），放在 T209 里做。
 
 - [ ] **T208 — 任务结果回到守护；存盘（SC-12、Q7）**
   - **Acceptance**:

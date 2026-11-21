@@ -35,6 +35,7 @@ use crate::upgrade_apply;
 use crate::upgrade_http::{self as upgrade, UpgradeHub, UpgradeRoute};
 use crate::upgrade_key::{self, SignHeaders};
 use crate::upgrade_store as store;
+use crate::watchdog::{self, Watchdog};
 use crate::{AGENT_VERSION, e3d_list, fsx, room_list, sites, stackcfg, svc_upgrade, sys, timefmt};
 
 const MAX_CONNECTIONS: usize = 128;
@@ -183,11 +184,14 @@ pub(crate) struct Site {
     jobs: Mutex<JobTable>,
     submit: tokio::sync::Mutex<()>,
     stack_tail: Mutex<FileTail>,
+    /// 服务守护（规范 045）：泵每拿到一份快照问它一次，这个站点的执行任务（[`watchdog_exec`]）照它说的交任务。
+    watchdog: Mutex<Watchdog>,
 }
 
 impl Site {
-    /// 一个站点的运行时状态。`table` 是从这个站点自己的任务目录读回来的；事件泵（[`pump`]）由调用方另起。
-    fn new(root: PathBuf, name: Option<String>, backend: Box<dyn AgentBackend>, table: JobTable, log_ring_lines: usize) -> Site {
+    /// 一个站点的运行时状态。`table` 是从这个站点自己的任务目录读回来的，`watchdog` 是 [`open_watchdog`] 按它的根读回来的；
+    /// 事件泵（[`pump`]）由调用方另起。
+    fn new(root: PathBuf, name: Option<String>, backend: Box<dyn AgentBackend>, table: JobTable, log_ring_lines: usize, watchdog: Watchdog) -> Site {
         Site {
             name,
             mock: backend.is_mock(),
@@ -203,6 +207,7 @@ impl Site {
             jobs: Mutex::new(table),
             submit: tokio::sync::Mutex::new(()),
             stack_tail: Mutex::new(FileTail::new(site_paths::stack_log_dir(&root))),
+            watchdog: Mutex::new(watchdog),
             root,
         }
     }
@@ -259,6 +264,13 @@ impl Site {
 
     pub(crate) fn stack(&self) -> Option<crate::backend::StackState> {
         read(&self.snap).stack.clone()
+    }
+
+    /// 往这个站点的通知里放一条。调用方另外发布快照，`notice_seq` 才变。
+    fn notify(&self, kind: NoticeKind, title: String, message: String) {
+        let mut ring = lock(&self.notices);
+        let n = ring.newest() + 1;
+        ring.push(Notice { n, at: timefmt::now_iso(), kind, title, message });
     }
 }
 
@@ -597,6 +609,15 @@ impl Shared {
         }
     }
 
+    /// 一份新快照之后问一次守护（规范 045）：要做的事交给这个站点的执行任务（[`watchdog_exec`]），这里不等锁、不碰盘。
+    fn ask_watchdog(&self, site: &Site, todo: &tokio_mpsc::UnboundedSender<watchdog::Action>) {
+        let Some(sample) = sample_of(site) else { return };
+        let actions = lock(&site.watchdog).observe(&sample, &watchdog_now());
+        for a in actions {
+            let _ = todo.send(a);
+        }
+    }
+
     fn url_host(&self, req: &Request) -> String {
         if let Some(h) = state::host_of_url(&self.cfg.public_url) {
             return h;
@@ -778,7 +799,8 @@ pub(crate) async fn start_agent_with_guard(
         .as_ref()
         .map(|p| (store::file_sha256(p).unwrap_or_default(), std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)))
         .unwrap_or_default();
-    let default_site = Arc::new(Site::new(config.root.clone(), None, backend, table, config.log_ring_lines));
+    let (site_watchdog, watchdog_note) = open_watchdog(&config, &config.root);
+    let default_site = Arc::new(Site::new(config.root.clone(), None, backend, table, config.log_ring_lines, site_watchdog));
     let shared = Arc::new(Shared {
         addr: Mutex::new(addr),
         instance,
@@ -845,6 +867,9 @@ pub(crate) async fn start_agent_with_guard(
     }
     for n in &shared.cfg.watchdog.notes {
         shared.agent_log(LogLevel::Warn, n.clone());
+    }
+    if let Some(n) = watchdog_note {
+        shared.agent_log(LogLevel::Warn, n);
     }
 
     // 先起事件泵，让快照通道处于活跃状态；在开始接 HTTP 连接前执行崩溃恢复 `recover()` 与 7 天清理 GC
@@ -963,7 +988,8 @@ fn open_site(sh: &Shared, factory: &BackendFactory, name: &str, root: PathBuf) -
     let mut backend = factory(&SiteSeed { root: root.clone(), name: name.to_string() });
     let (sink, stream) = EventSink::channel();
     backend.start(sink);
-    let site = Arc::new(Site::new(root, Some(name.to_string()), backend, table, sh.cfg.log_ring_lines));
+    let (site_watchdog, watchdog_note) = open_watchdog(&sh.cfg, &root);
+    let site = Arc::new(Site::new(root, Some(name.to_string()), backend, table, sh.cfg.log_ring_lines, site_watchdog));
     {
         let mut logs = lock(&site.logs);
         for l in restored {
@@ -973,10 +999,25 @@ fn open_site(sh: &Shared, factory: &BackendFactory, name: &str, root: PathBuf) -
     for n in notes {
         sh.agent_log(LogLevel::Info, format!("{}{n}", site.tag()));
     }
+    if let Some(n) = watchdog_note {
+        sh.agent_log(LogLevel::Warn, format!("{}{n}", site.tag()));
+    }
     (site, stream)
 }
 
+/// 一个站点的守护：照 `agent.toml [watchdog]` 建，读回上次存在 `run\gui\watchdog.json` 的开关、暂停和最近的记录。
+/// 读不了回一句原因，调用方写进代理日志；守护照缺省起来。
+fn open_watchdog(cfg: &AgentConfig, root: &Path) -> (Watchdog, Option<String>) {
+    match watchdog::load(&site_paths::watchdog_json(root)) {
+        Ok(Some(saved)) => (Watchdog::restore(cfg.watchdog.clone(), saved), None),
+        Ok(None) => (Watchdog::new(cfg.watchdog.clone()), None),
+        Err(e) => (Watchdog::new(cfg.watchdog.clone()), Some(format!("服务守护：{e}。这次照缺省起来：开关照 agent.toml，没有暂停的服务"))),
+    }
+}
+
 async fn pump(sh: Arc<Shared>, site: Arc<Site>, mut stream: EventStream, mut shutdown: watch::Receiver<bool>) {
+    let (watchdog_tx, watchdog_rx) = tokio_mpsc::unbounded_channel();
+    tokio::spawn(watchdog_exec(sh.clone(), site.clone(), watchdog_rx, shutdown.clone()));
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut ticks = 0u64;
@@ -984,14 +1025,19 @@ async fn pump(sh: Arc<Shared>, site: Arc<Site>, mut stream: EventStream, mut shu
         tokio::select! {
             ev = stream.recv() => {
                 let Some(ev) = ev else { break };
+                let mut sampled = matches!(ev, BackendEvent::Snapshot(_));
                 let mut dirty = sh.apply(&site, ev);
                 // 同一轮采样的快照、指标、后端任务一起到：攒 30 毫秒再发布，seq 只加一次
                 tokio::time::sleep(Duration::from_millis(30)).await;
                 while let Some(ev) = stream.try_recv() {
+                    sampled |= matches!(ev, BackendEvent::Snapshot(_));
                     dirty |= sh.apply(&site, ev);
                 }
                 if dirty {
                     sh.publish(&site);
+                }
+                if sampled {
+                    sh.ask_watchdog(&site, &watchdog_tx);
                 }
             }
             _ = tick.tick() => {
@@ -1017,6 +1063,100 @@ async fn pump(sh: Arc<Shared>, site: Arc<Site>, mut stream: EventStream, mut shu
             }
         }
     }
+}
+
+/// 守护看的样本：最新一份快照里四个服务的启用、状态、原因码、进程号，加上这个站点正在跑的任务。还没采到快照是 `None`。
+fn sample_of(site: &Site) -> Option<watchdog::Sample> {
+    let active_job = site.active_job_id();
+    let s = read(&site.snap);
+    s.stack.as_ref()?;
+    let services = s
+        .snapshot
+        .as_ref()?
+        .services
+        .iter()
+        .map(|v| watchdog::SvcView { svc: v.name, enabled: v.enabled, state: v.state, reason: v.reason_code, pid: v.pid })
+        .collect();
+    Some(watchdog::Sample { services, active_job })
+}
+
+fn watchdog_now() -> watchdog::Now {
+    watchdog::Now { mono: Instant::now(), wall: timefmt::now_iso() }
+}
+
+/// 守护的执行任务，一个站点一个，跟着泵起（规范 045）：泵把判定要做的事交过来，这里探锁、拿提交锁、交任务，发通知、写日志、记审计。
+/// 泵停了（站点收掉、代理要退）通道就断了，这里做完手上这件也停。
+async fn watchdog_exec(sh: Arc<Shared>, site: Arc<Site>, mut todo: tokio_mpsc::UnboundedReceiver<watchdog::Action>, shutdown: watch::Receiver<bool>) {
+    while let Some(action) = todo.recv().await {
+        if *shutdown.borrow() {
+            break;
+        }
+        match action {
+            watchdog::Action::Restart { svc, pid, why } => watchdog_restart(&sh, &site, svc, pid, why).await,
+            watchdog::Action::Remind { svc, why } => {
+                sh.agent_log(LogLevel::Warn, format!("{}服务守护：{why}", site.tag()));
+                site.notify(NoticeKind::Warning, format!("{}没有自动重启", svc.title()), why);
+                sh.publish(&site);
+            }
+            watchdog::Action::Pause { svc, why } => {
+                sh.agent_log(LogLevel::Warn, format!("{}服务守护暂停了{}的自动重启：{why}", site.tag(), svc.title()));
+                sh.audit_local(&site, "watchdog.pause", serde_json::json!({ "service": svc, "why": why }), None, "paused");
+                site.notify(NoticeKind::Warning, format!("{}暂停自动重启", svc.title()), format!("{why}。查明原因后手动启动它，起来以后守护接着管"));
+                sh.publish(&site);
+            }
+        }
+    }
+}
+
+/// 交守护的启动任务（计划 2.2）：探锁 → 拿提交锁 → 再看一次有没有任务、再问一次判定 → 用 `plan` 拼 → 收下、交给后端。
+/// 哪一步没过都告诉判定这次没交成，下一份快照再说。
+async fn watchdog_restart(sh: &Arc<Shared>, site: &Arc<Site>, svc: SvcName, pid: Option<u32>, why: String) {
+    let skip = |reason: String| lock(&site.watchdog).not_submitted(svc, &reason);
+    match sys::stack_lock_busy(&site.root) {
+        Ok(false) => {}
+        Ok(true) => return skip("有 stack 命令在起停（stack.lock 占着），等它结束".into()),
+        Err(e) => {
+            sh.agent_log(LogLevel::Warn, format!("{}服务守护：{e}，当作有 stack 命令在跑", site.tag()));
+            return skip(format!("{e}，当作有 stack 命令在跑"));
+        }
+    }
+    let _submitting = site.submit.lock().await;
+    if let Some(id) = site.active_job_id() {
+        return skip(format!("任务 #{id} 在跑，等它结束"));
+    }
+    let still_gone = sample_of(site).is_some_and(|s| s.services.iter().any(|v| v.svc == svc && v.gone()));
+    if !lock(&site.watchdog).confirm(svc, still_gone) {
+        return;
+    }
+    let jr = JobRequest { kind: JobKindName::Start, args: JobArgs { service: Some(svc), ..Default::default() }, confirm: false, note: why.clone() };
+    let (label, chain) = match plan(&jr) {
+        Ok(p) => p,
+        Err(e) => return skip(e),
+    };
+    let new = NewJob { kind: jr.kind, args: jr.args, label: label.clone(), by: watchdog::BY.into(), from: watchdog::FROM.into(), confirm: false, note: why.clone(), chain };
+    let s = site.clone();
+    let created = tokio::task::spawn_blocking(move || {
+        let mut table = lock(&s.jobs);
+        match table.active_id() {
+            Some(busy) => Err(busy),
+            None => Ok(table.create(new)),
+        }
+    })
+    .await;
+    let (id, first) = match created {
+        Ok(Ok(v)) => v,
+        Ok(Err(busy)) => return skip(format!("任务 #{busy} 在跑，等它结束")),
+        Err(e) => {
+            sh.agent_log(LogLevel::Error, format!("{}服务守护建任务时出了异常：{e}", site.tag()));
+            return skip(format!("建任务时出了异常：{e}"));
+        }
+    };
+    site.backend_send(first);
+    lock(&site.watchdog).started(svc, id, pid, &watchdog_now());
+    sh.audit_local(site, "watchdog.restart", serde_json::json!({ "service": svc, "pid": pid, "why": why }), Some(id), "accepted");
+    sh.agent_log(LogLevel::Info, format!("{}服务守护：{}的{why}，交了任务 {id}（{label}）", site.tag(), svc.title()));
+    site.notify(NoticeKind::Info, format!("自动重启{}", svc.title()), format!("{}的{why}，守护交了任务 #{id}（{label}）", svc.title()));
+    sh.publish(site);
 }
 
 async fn accept_loop(
