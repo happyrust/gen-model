@@ -299,6 +299,14 @@ pub enum FaultName {
     RsServerExit,
     /// 「现场故障」：rs-server 90 秒前退出、磁盘 15 分钟里从 15 GB 掉到 12 GB、后端有 2 条失败。
     FieldIncident,
+    /// 数据库进程退出（现在）。这一个往下的只有代理自带的模拟后端认（服务守护的接口测试用），面板的模拟数据没有。
+    DatabaseExit,
+    /// 后端进程退出（现在）。
+    BackendExit,
+    /// 前端进程退出（现在）。
+    FrontendExit,
+    /// rs-server 进程退出，而且再起也起不来，直到切固定场景。
+    RsServerStartFail,
     #[serde(other)]
     Unknown,
 }

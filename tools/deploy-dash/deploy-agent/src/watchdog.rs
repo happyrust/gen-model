@@ -385,6 +385,11 @@ impl Watchdog {
                 b.set(Phase::Suspect, format!("进程不在（连续第 {} 次）", b.seen));
                 continue;
             }
+            // 有任务在跑时，它依赖的服务可能正被这个任务起停：等任务结束再看依赖，不把一时的「停着」当成人停的去提醒
+            if let Some(id) = sample.active_job {
+                b.set(Phase::Waiting, format!("任务 #{id} 在跑，等它结束"));
+                continue;
+            }
             match gate(svc, &sample.services) {
                 Gate::Clear => b.reminded = false,
                 Gate::Wait(why) => {
@@ -401,10 +406,6 @@ impl Watchdog {
                     b.set(Phase::Blocked, why);
                     continue;
                 }
-            }
-            if let Some(id) = sample.active_job {
-                b.set(Phase::Waiting, format!("任务 #{id} 在跑，等它结束"));
-                continue;
             }
             if chose {
                 b.set(Phase::Waiting, "一次只起一个，先起前面的");
@@ -856,6 +857,20 @@ mod tests {
         assert_eq!(w.finished(1, true, "已起好", &c.at(3)), Some(SvcName::RsServer));
         assert_eq!(w.pending_job(), None);
         assert_eq!(restarts(&w.observe(&rs_back, &c.at(4))), vec![SvcName::Frontend]);
+    }
+
+    #[test]
+    fn a_dependency_stopped_only_while_a_job_runs_gets_no_reminder() {
+        let c = clock();
+        let mut w = Watchdog::new(quick());
+        let mut restarting_db = sample(gone(with(healthy(), SvcName::Database, SvcState::Stopped, ReasonCode::None), SvcName::RsServer));
+        restarting_db.active_job = Some(5);
+        for t in 0..4 {
+            assert!(w.observe(&restarting_db, &c.at(t)).is_empty(), "重启数据库的任务在跑：它一时停着不算人停的");
+        }
+        assert_eq!((phase(&w, SvcName::RsServer, &c.at(3)), reason(&w, SvcName::RsServer, &c.at(3)).as_str()), (Phase::Waiting, "任务 #5 在跑，等它结束"));
+        let db_back = sample(gone(healthy(), SvcName::RsServer));
+        assert_eq!(restarts(&w.observe(&db_back, &c.at(4))), vec![SvcName::RsServer], "任务结束、数据库好了就起");
     }
 
     #[test]

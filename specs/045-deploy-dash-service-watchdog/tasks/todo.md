@@ -125,7 +125,7 @@
   - **Depends**: T207 · **Size**: M
   - 实际：泵在每份快照、每个任务结束的事件之后给执行任务发一个 `Settle`，执行任务按任务号到任务表里核（`settle_watchdog`），结束了交给 `finished()`，再记一条 `watchdog.restart`（`ok` / `failed`，参数是服务和那句结果）。怎么算起好了在 `job_outcome`（做完、退出码 0 才算），配了单元测试。执行任务每做完一件、要存盘的东西变了就存（`save_watchdog`）；泵停的时候等执行任务存完最后一次才算停完。另外 `watchdog.rs` 的判定加了一条：守护上一个任务的结果没回来之前不交下一个（不然上一条记录会一直停在「在跑」），配了单元测试。
 
-- [ ] **T209 — 模拟后端的故障和守护的接口测试（P21、R19）**
+- [x] **T209 — 模拟后端的故障和守护的接口测试（P21、R19）**
   - **Acceptance**:
     - 模拟后端加：后端、数据库、前端各一个「退出」，一个「rs-server 起不来」。照 `RsServerExit` 的走法，故障名只加不改；桌面面板的故障枚举要跟着加就一起加。
     - 新文件 `deploy-agent/tests/watchdog_api.rs`，照 `http_api.rs` 的搭法；测试配置里把退避调到零点几秒、窗口调短。
@@ -141,6 +141,7 @@
   - **Verify**: Rust 测试，连跑三遍结果一样（带时间的测试最怕时好时坏）。
   - **Files**: `deploy-agent/src/mock.rs`、`deploy-dash-proto/src/common.rs`（故障名）、`deploy-agent/src/server.rs`（故障接线）、`deploy-agent/tests/watchdog_api.rs`（新）
   - **Depends**: T208 · **Size**: L
+  - 实际：故障名是 `database_exit`、`backend_exit`、`frontend_exit`、`rs_server_start_fail`（暂定，阶段 C 列协议名时一并确认）；只有代理自带的模拟后端认，桌面面板的模拟数据没有这几个，`agent_adapter.rs` 收到就丢掉。「rs-server 起不来」：起它的那一步失败，任务以退出码 1 结束，切固定场景才恢复。接口测试 9 个用例（`stack.lock` 那个只在 Windows 上跑）；「代理重启以后暂停还在」是让第二个代理从「全停」起来、一键启动时 rs-server 起不来，看守护不起它（开头就正常的话暂停会被清掉，看不出来）。写测试时发现判定的一处毛病，改了 `watchdog.rs`：有任务在跑时先等它结束再看依赖（不然人重启数据库的那几秒里会误报「数据库停着，不自动重启 rs-server」），配了单元测试。桌面面板 `selftest.rs` 起的模拟代理把守护关掉（T207 里说的）。接口测试连跑三遍都过。
 
 **检查点 B**: 接口测试过；本机起模拟代理，手动注入一次 rs-server 退出，现有的网页上看得到守护交的任务和通知；全部 Rust 测试过。
 
