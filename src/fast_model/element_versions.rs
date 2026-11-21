@@ -712,6 +712,55 @@ fn compute_table(
 mod tests {
     use super::*;
 
+    #[test]
+    fn ancestor_placement_filter_propagates_pose_and_owner_but_ignores_metadata_and_siblings() {
+        use crate::data_interface::ele_ops::EleData;
+        use aios_core::{NamedAttrValue, RefU64Vec};
+
+        let make_modified = |attrs: &[&str], children_changed: bool| {
+            let mut modified_attrs = HashMap::new();
+            for &name in attrs {
+                modified_attrs.insert(
+                    name.to_owned(),
+                    (
+                        NamedAttrValue::StringType("old".into()),
+                        NamedAttrValue::StringType("new".into()),
+                    ),
+                );
+            }
+            ModifiedElement {
+                noun: "ZONE".to_owned(),
+                current_data: EleData::default(),
+                added_attrs: HashMap::new(),
+                deleted_attrs: HashMap::new(),
+                modified_attrs,
+                added_explicit_attrs: HashMap::new(),
+                deleted_explicit_attrs: HashMap::new(),
+                modified_explicit_attrs: HashMap::new(),
+                added_uda_attrs: HashMap::new(),
+                deleted_uda_attrs: HashMap::new(),
+                modified_uda_attrs: HashMap::new(),
+                children_changed: children_changed
+                    .then(|| (RefU64Vec::default(), RefU64Vec::default())),
+            }
+        };
+
+        // 位姿三项与 OWNER 变化必须向下传播（#323）
+        for attr in ["POS", "ORI", "BFORI", "OWNER", "att.POS"] {
+            assert!(
+                modified_element_affects_descendant_placement(&make_modified(&[attr], false)),
+                "祖先改 {attr} 必须传播至下级节点"
+            );
+        }
+        // 元数据或同级兄弟增删不得误伤未动的下级节点
+        assert!(!modified_element_affects_descendant_placement(
+            &make_modified(&["DESC", "NAME", "CACHID"], false)
+        ));
+        assert!(!modified_element_affects_descendant_placement(
+            &make_modified(&[], true)
+        ));
+    }
+
     fn chain() -> Vec<(u32, Option<String>)> {
         vec![
             (1, Some("t1".to_owned())),
@@ -822,54 +871,5 @@ mod tests {
 
         let missing = slice_table(&table, Some(6), None, false).expect_err("6 不在链上");
         assert_eq!(missing.code, "SESSION_NOT_FOUND");
-    }
-
-    #[test]
-    fn ancestor_placement_filter_propagates_pose_and_owner_but_ignores_metadata_and_siblings() {
-        use crate::data_interface::ele_ops::EleData;
-        use aios_core::{NamedAttrValue, RefU64Vec};
-
-        let make_modified = |attrs: &[&str], children_changed: bool| {
-            let mut modified_attrs = HashMap::new();
-            for &name in attrs {
-                modified_attrs.insert(
-                    name.to_owned(),
-                    (
-                        NamedAttrValue::StringType("old".into()),
-                        NamedAttrValue::StringType("new".into()),
-                    ),
-                );
-            }
-            ModifiedElement {
-                noun: "ZONE".to_owned(),
-                current_data: EleData::default(),
-                added_attrs: HashMap::new(),
-                deleted_attrs: HashMap::new(),
-                modified_attrs,
-                added_explicit_attrs: HashMap::new(),
-                deleted_explicit_attrs: HashMap::new(),
-                modified_explicit_attrs: HashMap::new(),
-                added_uda_attrs: HashMap::new(),
-                deleted_uda_attrs: HashMap::new(),
-                modified_uda_attrs: HashMap::new(),
-                children_changed: children_changed
-                    .then(|| (RefU64Vec::default(), RefU64Vec::default())),
-            }
-        };
-
-        // 位姿三项与 OWNER 变化必须向下传播（#323）
-        for attr in ["POS", "ORI", "BFORI", "OWNER", "att.POS"] {
-            assert!(
-                modified_element_affects_descendant_placement(&make_modified(&[attr], false)),
-                "祖先改 {attr} 必须传播至下级节点"
-            );
-        }
-        // 元数据或同级兄弟增删不得误伤未动的下级节点
-        assert!(!modified_element_affects_descendant_placement(
-            &make_modified(&["DESC", "NAME", "CACHID"], false)
-        ));
-        assert!(!modified_element_affects_descendant_placement(
-            &make_modified(&[], true)
-        ));
     }
 }
