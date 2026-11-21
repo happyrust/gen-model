@@ -850,6 +850,7 @@ fn projection_record_to_query(
     record: ProjectedGeometry,
     root: e3d_io::refno::RefNo,
 ) -> GeomInstQuery {
+    use crate::fast_model::e3d_model_service::persisted_transform;
     // Durable inst_relate encodes every non-tube Baked projection with a
     // booled_id; canonical rows and tubi_relate rows do not have one.
     let has_neg = record.tube.is_none() && matches!(&record.shape, ProjectedShape::Baked);
@@ -862,9 +863,6 @@ fn projection_record_to_query(
         ) => *local_transform,
         _ => glam::DMat4::IDENTITY,
     };
-    let (local_scale, local_rotation, local_translation) =
-        local_transform.to_scale_rotation_translation();
-    let (scale, rotation, translation) = record.world_transform.to_scale_rotation_translation();
     let source = RefnoEnum::from(RefU64::from_two_nums(
         record.source_refno.word0,
         record.source_refno.word1,
@@ -877,18 +875,10 @@ fn projection_record_to_query(
             record.world_bounds[0].into(),
             record.world_bounds[1].into(),
         ),
-        world_trans: bevy_transform::components::Transform {
-            translation: translation.as_vec3(),
-            rotation: rotation.as_quat(),
-            scale: scale.as_vec3(),
-        },
+        world_trans: persisted_transform(record.world_transform),
         insts: vec![aios_core::ModelHashInst {
             geo_hash: record.mesh_id,
-            transform: bevy_transform::components::Transform {
-                translation: local_translation.as_vec3(),
-                rotation: local_rotation.as_quat(),
-                scale: local_scale.as_vec3(),
-            },
+            transform: persisted_transform(local_transform),
             is_tubi: record.tube.is_some(),
             is_invalid_tubi: record.tube.as_ref().is_some_and(|tube| tube.invalid),
         }],
@@ -993,7 +983,8 @@ mod tests {
     /// 库上行回读（`durable_room_inputs`，整库重算对不在投影里的根；这里用 `projection_record_to_query`
     /// 折出与库行同形的查询行）。标准图元元素两边都是 `world × local`；**标准隐式管身**存下的世界变换已折进本地
     /// 摆放、库行实例变换是单位阵，投影记录那一侧也**不许再乘**一次本地摆放——此前多乘了（2026-09-17 修）。
-    /// 库行经 f32 `Transform` 分解再合成，比到 f32 精度。
+    /// 两边都从落库的那份 f32 `Transform` 合成（`e3d_model_service::persisted_transform`），逐位相等；与 f64 的
+    /// `world × local` 只比到 f32 精度。
     #[test]
     fn a_canonical_implied_tube_has_the_same_mesh_to_world_on_the_projected_and_durable_paths() {
         use crate::fast_model::room_model::{RoomInput, durable_room_inputs};
@@ -1049,10 +1040,92 @@ mod tests {
             let rows = vec![super::projection_record_to_query(record, root)];
             let durable = durable_room_inputs(&rows);
             assert_eq!(durable.len(), 1, "{what}");
-            close(
-                durable[0].mesh_to_world(),
-                projected_path,
-                &format!("{what}：库行回读与投影记录同一个「网格 → 世界」"),
+            assert_eq!(
+                durable[0].mesh_to_world().to_cols_array().map(f64::to_bits),
+                projected_path.to_cols_array().map(f64::to_bits),
+                "{what}：库行回读与投影记录同一个「网格 → 世界」，逐位相等"
+            );
+        }
+    }
+
+    /// 贴着房间地板的构件，投影记录与库行回读判得一样。数据取自 AMS 那件 SCTN（24381_2293）：库上存的
+    /// 世界变换（f32 四元数与平移）和它截面底端的三个顶点（本地 z = 2720）；R230 的地板在 z = 300。e3d-model
+    /// 的 f64 矩阵把这三点放在 z = 300 整、正好在地板上，判进房间；库上那份 f32 变换合成的矩阵把它们放在
+    /// 299.99927，判在房间外。两条路都取后者（库里只存得下它），这件才不会在重新生成与整库重算之间来回进出房间。
+    #[test]
+    fn a_component_on_the_room_floor_gets_the_same_points_on_both_paths() {
+        use crate::fast_model::room_model::{
+            RoomInput, box_mesh_for_test, durable_room_inputs, world_points_of,
+        };
+        use crate::fast_model::room_predicate::{panel_tri_mesh, point_inside_panel};
+        use glam::{DQuat, DVec3, Mat4, Vec3};
+        let stored_rotation = [0.992_339_43_f32, -0.123_541_47, -5.566_983e-5, 7.361_796e-5];
+        let world = DMat4::from_rotation_translation(
+            DQuat::from_array(stored_rotation.map(f64::from)).normalize(),
+            DVec3::new(8784.68, -19834.59, 3020.0),
+        );
+        let mut record = projected(ProjectedShape::Baked, None);
+        record.world_transform = world;
+        let rows = vec![super::projection_record_to_query(
+            record.clone(),
+            RefNo::new(24381, 2293),
+        )];
+        let stored: bevy_transform::components::Transform =
+            serde_json::from_value(crate::fast_model::e3d_model_service::transform_value(world))
+                .unwrap();
+        assert_eq!(
+            stored, rows[0].world_trans,
+            "同形查询行就是库上读回来的那份变换"
+        );
+        assert_eq!(
+            stored.rotation.to_array(),
+            stored_rotation,
+            "库上存的四元数"
+        );
+        let durable = durable_room_inputs(&rows);
+        assert_eq!(
+            durable[0].mesh_to_world().to_cols_array().map(f64::to_bits),
+            record.mesh_to_world().to_cols_array().map(f64::to_bits)
+        );
+
+        let bottom = aios_core::shape::pdms_shape::PlantMesh {
+            indices: vec![0, 1, 2],
+            vertices: vec![
+                Vec3::new(-163.6788, -94.5, 2720.0),
+                Vec3::new(-174.0711, -100.5, 2720.0),
+                Vec3::new(174.0711, 100.5, 2720.0),
+            ],
+            normals: Vec::new(),
+            wire_vertices: Vec::new(),
+            aabb: None,
+        };
+        let room = panel_tri_mesh(
+            &box_mesh_for_test(
+                Vec3::new(8000.0, -21000.0, 300.0),
+                Vec3::new(10000.0, -19000.0, 2900.0),
+            ),
+            Mat4::IDENTITY,
+        )
+        .unwrap();
+        let bits = |points: &[parry3d::math::Point<f32>]| {
+            points
+                .iter()
+                .map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()])
+                .collect::<Vec<_>>()
+        };
+        let from_record = world_points_of(&bottom, record.mesh_to_world()).unwrap();
+        let from_row = world_points_of(&bottom, durable[0].mesh_to_world()).unwrap();
+        assert_eq!(bits(&from_record), bits(&from_row), "两条路同一组判定点");
+        assert_eq!(from_record.len(), 3);
+        for point in &from_record {
+            assert_eq!(point.z, 299.999_27, "{point:?}");
+            assert!(!point_inside_panel(&room, point), "{point:?}");
+        }
+        for point in &world_points_of(&bottom, world).unwrap() {
+            assert_eq!(point.z, 300.0, "f64 矩阵把它放在地板上: {point:?}");
+            assert!(
+                point_inside_panel(&room, point),
+                "落在地板上的点判在房间里: {point:?}"
             );
         }
     }
