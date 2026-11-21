@@ -291,9 +291,10 @@ impl MockAgent {
     fn spawn(job: &winsys::Job, root: PathBuf, port: u16, scenario: Option<&'static str>, ping_schema: Option<u32>) -> anyhow::Result<Self> {
         let gui = root.join("run").join("gui");
         std::fs::create_dir_all(&gui)?;
-        if let Some(s) = ping_schema {
-            std::fs::write(gui.join("agent.toml"), format!("mock_ping_schema = {s}\n"))?;
-        }
+        let mut toml = ping_schema.map(|s| format!("mock_ping_schema = {s}\n")).unwrap_or_default();
+        // 已知答案里注入的故障要一直红着：服务守护开着的话，几秒以后就把 rs-server 起回来了
+        toml.push_str("[watchdog]\nenabled = false\n");
+        std::fs::write(gui.join("agent.toml"), toml)?;
         let child = Self::start(&root, port, scenario)?;
         job.assign(&child).ok();
         Ok(Self { child, root, port, scenario })

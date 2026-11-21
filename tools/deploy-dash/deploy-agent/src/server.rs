@@ -1494,7 +1494,7 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         }
         ("POST", ["v1", "debug", "fault"]) if mock => match parse_body::<DebugFault>(&req) {
             Ok(f) if f.fault != FaultName::Unknown => h_debug(sh, site, &req, "debug.fault", serde_json::json!({ "fault": f.fault }), BackendCommand::InjectFault(f.fault)).await,
-            Ok(_) => err(400, code::BAD_REQUEST, "fault 只认 rs_server_exit、field_incident"),
+            Ok(_) => err(400, code::BAD_REQUEST, "fault 只认 rs_server_exit、field_incident、database_exit、backend_exit、frontend_exit、rs_server_start_fail"),
             Err(r) => r,
         },
         ("POST", ["v1", "debug", "fixture"]) if mock => match parse_body::<DebugFixture>(&req) {
