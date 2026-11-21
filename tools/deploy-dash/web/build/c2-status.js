@@ -1376,7 +1376,8 @@ function renderWatchdogToggle(v) {
   setText('wd-desc', v.desc);
 }
 // 服务状态下面守护的那一句。w 是快照 watchdog.services 里这个服务的一项（没有给 null），enabled 是开关，
-// s 是这个服务的状态（只看进程在不在）。text 是空串就不出这一句
+// s 是这个服务的状态（只看进程在不在）。text 是空串就不出这一句。
+// 句子要短、长短稳定：状态列是定宽的，放不下就省略；原因、任务号、进程号、结果原话都在提示里
 function watchdogLine(w, enabled, s) {
   const none = { text: '', tone: '', tip: '' };
   if (!enabled) {
@@ -1385,21 +1386,24 @@ function watchdogLine(w, enabled, s) {
   }
   if (!w) return none;
   const l = w.last;
-  const job = l ? `（任务 #${l.job_id}）` : '';
-  const res = !l ? '' : l.result === 'running' ? '进行中' : l.result === 'ok' ? (l.result_text || '已起好')
-    : l.result === 'failed' ? (l.result_text || '没起来') : '结果不明（代理中途重启过）';
-  const lastTip = l ? `${fmtDateTime(l.at)} ${l.pid ? `进程 ${l.pid} 不在了，` : ''}自动重启${job}：${res}` : '';
+  const word = !l ? '' : l.result === 'running' ? '进行中' : l.result === 'ok' ? '已起好' : l.result === 'failed' ? '没起来' : '结果不明';
+  const full = !l ? '' : l.result_text || (l.result === 'unknown' ? '结果不明（代理中途重启过）' : word);
+  const lastTip = l ? `${fmtDateTime(l.at)} ${l.pid ? `进程 ${l.pid} 不在了，` : ''}自动重启（任务 #${l.job_id}）：${full}` : '';
   if (w.paused) {
     return {
-      text: '自动重启已暂停：' + (w.paused_reason || '重启了几次还是不行'),
+      text: '自动重启已暂停',
       tone: 'warn',
-      tip: '不再替它自动重启。在右边的 ⋯ 菜单里点「恢复自动重启」，或者手动把它启动成功，就接着自动重启' + (lastTip ? '。最近一次：' + lastTip : '')
+      tip: (w.paused_reason || '重启了几次还是不行') + '，不再替它自动重启。在右边的 ⋯ 菜单里点「恢复自动重启」，或者手动把它启动成功，就接着自动重启' + (lastTip ? '。最近一次：' + lastTip : '')
     };
   }
-  if (w.state === 'blocked') return { text: w.reason || '依赖的服务停着，不自动重启', tone: 'warn', tip: '它依赖的服务是手动停的，不替你起；先把那个服务启动起来' };
-  if (w.state === 'suspect' || w.state === 'waiting' || w.state === 'restarting') return { text: '自动重启 · ' + (w.reason || '处理中'), tone: '', tip: '' };
+  if (w.state === 'blocked') {
+    const head = (w.reason || '').replace(/不自动重启.+$/, '不自动重启');
+    return { text: head || '依赖停着，不自动重启', tone: 'warn', tip: (w.reason ? w.reason + '。' : '') + '它依赖的服务是手动停的，不替你起；先把那个服务启动起来' };
+  }
+  const doing = { suspect: '确认中', waiting: '等待中', restarting: '正在起' }[w.state];
+  if (doing) return { text: '自动重启：' + doing, tone: '', tip: w.reason || '' };
   if (!l) return none;
-  return { text: `${fmtShortTime(l.at)} 自动重启${job}：${res}`.trim(), tone: l.result === 'failed' ? 'warn' : '', tip: lastTip };
+  return { text: `${fmtShortTime(l.at)} 自动重启：${word}`.trim(), tone: l.result === 'failed' ? 'warn' : '', tip: lastTip };
 }
 function watchdogLineHtml(s, wd) {
   if (!wd) return '';
