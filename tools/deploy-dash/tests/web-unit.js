@@ -2275,7 +2275,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     eq('站点向导 已有站点 打开：出说明，表单不显示，不能提交', view(), '表单不显示|这台服务器已经有站点了|不能提交');
     eq('站点向导 已有站点 打开：说明写明哪台服务器、现有站点叫什么', note().startsWith('10.0.0.5:8600 上已经有站点「YCYK」。'), true);
     eq('站点向导 已有站点 打开：说的是那台的代理版本旧、升级后能再建，不说只能有一个',
-      [note().includes('它上面的代理还不能在同一台机器上管几个站点（版本较旧）'), note().includes('升级到新版本以后，就能从这里再建站点'), note().includes('只能有一个'), note().includes('还没上线')].join('|'),
+      [note().includes('它上面的面板服务还不能在同一台机器上管几个站点（版本较旧）'), note().includes('升级到新版本以后，就能从这里再建站点'), note().includes('只能有一个'), note().includes('还没上线')].join('|'),
       'true|true|false|false');
     eq('站点向导 已有站点 打开：标题和按钮还是原来的字', el('site-modal-title').textContent + '|' + el('btn-create-site').textContent, '创建站点|创建站点并启动');
     eq('站点向导 已有站点 打开：是当前服务器，给「去设置」', el('site-gate-config').classList.contains('hidden'), false);
@@ -3010,7 +3010,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     [gone('B', { status: 404 }), gone('B', { status: 500, code: 'internal' }), gone('B', { status: 409, code: 'site_exists' }), gone('B', null), gone('B', new Error('网络断了'))].join('|'),
     'false|false|false|false|false');
   eq('站点打不开 site_not_found：照用代理说的原因', sv.siteGoneWhy({ status: 404, code: 'site_not_found', message: '这台机器上没有叫「B」的站点' }), '这台机器上没有叫「B」的站点');
-  eq('站点打不开 老代理：说它只有默认站点', sv.siteGoneWhy({ status: 404, code: 'not_found', message: '没有这个接口' }), '这台服务器上的代理版本较旧，只有默认站点');
+  eq('站点打不开 老代理：说它只有默认站点', sv.siteGoneWhy({ status: 404, code: 'not_found', message: '没有这个接口' }), '这台服务器上的面板服务版本较旧，只有默认站点');
   sv.curSite = 'PLANT-B';
   sv.leaveLostSite('这台机器上没有叫「PLANT-B」的站点');
   eq('站点打不开 提示是原因加一句「已回到默认站点」，然后换到默认站点', toasts.join() + ' / ' + switches.join(), 'warn|这台机器上没有叫「PLANT-B」的站点。已回到默认站点 / |-|');
