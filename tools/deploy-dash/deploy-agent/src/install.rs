@@ -296,6 +296,89 @@ pub fn agent_args(cfg: &AgentConfig, listen_explicit: bool) -> Vec<String> {
     v
 }
 
+// ───────────────────────── 计划任务 XML ─────────────────────────
+
+/// 起代理的计划任务（P15–P17）。两种同名（[`TASK_NAME`]），装一种就换掉另一种。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskKind {
+    /// 开机就起，不用登录；要管理员建。`store_password` 为 false 用 S4U：不存密码，起来的进程没有网络凭据；
+    /// 为 true 用 Password：密码注册时交给系统保管，不进 XML。
+    Boot { store_password: bool },
+    /// 这个账户登录时起，用登录会话的令牌；不要管理员。
+    Logon,
+}
+
+/// 计划任务起代理的参数：照 [`agent_args`]，后面加 `--quiet-if-running`——任务每 5 分钟起一次，代理已经在跑就安静地退。
+pub fn task_args(cfg: &AgentConfig, listen_explicit: bool) -> Vec<String> {
+    let mut v = agent_args(cfg, listen_explicit);
+    v.push("--quiet-if-running".into());
+    v
+}
+
+/// 任务 XML（1.2 版，Windows Server 2008 起都认）：开机或登录时起，之后每 5 分钟再起一次（重复不写时长就是不限）；
+/// 不提权、已在跑就不再起、不限运行时长、用电池也照跑、错过了补跑；优先级 4（正常。计划任务缺省给 7，
+/// stack 起的服务是代理的子孙，会继承下来）。`user` 写「域\用户名」。XML 里没有密码。
+pub fn task_xml(kind: TaskKind, user: &str, exe: &Path, args: &[String], workdir: &Path) -> String {
+    let user = xml_escape(user);
+    let (trigger, logon_type, desc) = match kind {
+        TaskKind::Boot { store_password } => (
+            "BootTrigger",
+            if store_password { "Password" } else { "S4U" },
+            "部署面板的 stack 代理：开机时在后台起（不用登录、不提权），之后每 5 分钟看一次，不在就再起",
+        ),
+        TaskKind::Logon => ("LogonTrigger", "InteractiveToken", "部署面板的 stack 代理：当前账户登录时在后台起（不提权），之后每 5 分钟看一次，不在就再起"),
+    };
+    let only_this_user = if kind == TaskKind::Logon { format!("\n      <UserId>{user}</UserId>") } else { String::new() };
+    let arg_line = args.iter().map(|a| win_quote(a)).collect::<Vec<_>>().join(" ");
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>{desc}</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <{trigger}>
+      <Repetition>
+        <Interval>PT5M</Interval>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+      <Enabled>true</Enabled>{only_this_user}
+    </{trigger}>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{user}</UserId>
+      <LogonType>{logon_type}</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>4</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{exe}</Command>
+      <Arguments>{args}</Arguments>
+      <WorkingDirectory>{dir}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+"#,
+        desc = xml_escape(desc),
+        exe = xml_escape(&exe.display().to_string()),
+        args = xml_escape(&arg_line),
+        dir = xml_escape(&workdir.display().to_string()),
+    )
+    .replace('\n', "\r\n")
+}
+
 /// 真去建任务计划（不提权）。
 pub fn execute_powershell(script: &str) -> Outcome {
     let out = windows_powershell_command(script).output();
@@ -822,6 +905,22 @@ pub fn win_quote(arg: &str) -> String {
     out
 }
 
+/// XML 里的文字（元素内容、属性值）：`&`、`<`、`>`、`"`、`'` 换成实体。
+pub fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 fn windows_powershell() -> std::path::PathBuf {
     std::env::var_os("SystemRoot")
         .map(std::path::PathBuf::from)
@@ -955,6 +1054,117 @@ mod tests {
     }
 
     #[test]
+    fn task_xml_for_boot_with_and_without_password_and_for_logon() {
+        let cfg = AgentConfig::new("D:\\<根> 1");
+        let exe = Path::new("D:\\<根> 1\\deploy-dash.exe");
+        let args = task_args(&cfg, false);
+        assert_eq!(args, ["--agent", "--root", "D:\\<根> 1", "--quiet-if-running"]);
+        let cases = [
+            (TaskKind::Boot { store_password: false }, "<BootTrigger>", "<LogonType>S4U</LogonType>"),
+            (TaskKind::Boot { store_password: true }, "<BootTrigger>", "<LogonType>Password</LogonType>"),
+            (TaskKind::Logon, "<LogonTrigger>", "<LogonType>InteractiveToken</LogonType>"),
+        ];
+        for (kind, trigger, logon_type) in cases {
+            let x = task_xml(kind, "PC\\ops", exe, &args, &cfg.root);
+            for want in [
+                "<Task version=\"1.2\" ",
+                trigger,
+                "<Interval>PT5M</Interval>",
+                "<StopAtDurationEnd>false</StopAtDurationEnd>",
+                "<UserId>PC\\ops</UserId>",
+                logon_type,
+                "<RunLevel>LeastPrivilege</RunLevel>",
+                "<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>",
+                "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
+                "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
+                "<StartWhenAvailable>true</StartWhenAvailable>",
+                "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
+                "<Priority>4</Priority>",
+                "<Command>D:\\&lt;根&gt; 1\\deploy-dash.exe</Command>",
+                "<Arguments>--agent --root &quot;D:\\&lt;根&gt; 1&quot; --quiet-if-running</Arguments>",
+                "<WorkingDirectory>D:\\&lt;根&gt; 1</WorkingDirectory>",
+            ] {
+                assert!(x.contains(want), "{kind:?} 里没有 {want}：\n{x}");
+            }
+            assert!(!x.contains("<Duration>"), "重复不写时长就是不限：\n{x}");
+            assert!(!x.contains("HighestAvailable"), "不提权：\n{x}");
+        }
+        let boot = task_xml(TaskKind::Boot { store_password: false }, "PC\\ops", exe, &args, &cfg.root);
+        assert!(!boot.contains("LogonTrigger"), "{boot}");
+        let logon = task_xml(TaskKind::Logon, "PC\\ops", exe, &args, &cfg.root);
+        assert!(!logon.contains("BootTrigger"), "{logon}");
+        assert!(logon.contains("<Enabled>true</Enabled>\r\n      <UserId>PC\\ops</UserId>\r\n    </LogonTrigger>"), "只在这个账户登录时：\n{logon}");
+        let mut cfg2 = AgentConfig::new("D:\\r");
+        cfg2.listen = "0.0.0.0:8600".parse().unwrap();
+        assert_eq!(task_args(&cfg2, true)[3..], ["--listen", "0.0.0.0:8600", "--quiet-if-running"]);
+    }
+
+    #[test]
+    fn task_xml_escapes_and_holds_no_password() {
+        let args: Vec<String> = vec!["--root".into(), "D:\\say \"hi\" & 'bye'".into()];
+        let x = task_xml(TaskKind::Boot { store_password: true }, "R&D\\o'neil", Path::new("D:\\a&b <c>\\deploy-dash.exe"), &args, Path::new("D:\\a&b <c>"));
+        assert!(x.contains("<UserId>R&amp;D\\o&apos;neil</UserId>"), "{x}");
+        assert!(x.contains("<Command>D:\\a&amp;b &lt;c&gt;\\deploy-dash.exe</Command>"), "{x}");
+        assert!(x.contains("<Arguments>--root &quot;D:\\say \\&quot;hi\\&quot; &amp; &apos;bye&apos;&quot;</Arguments>"), "{x}");
+        assert!(x.contains("<WorkingDirectory>D:\\a&amp;b &lt;c&gt;</WorkingDirectory>"), "{x}");
+        let bare = ["&amp;", "&lt;", "&gt;", "&quot;", "&apos;"].iter().fold(x.clone(), |s, e| s.replace(e, ""));
+        assert!(!bare.contains('&'), "每个 & 都是实体的开头：\n{x}");
+        assert!(x.contains("<LogonType>Password</LogonType>") && !x.to_lowercase().contains("<password"), "XML 里没有密码：\n{x}");
+        assert_eq!(xml_escape("a&b<c>\"d'"), "a&amp;b&lt;c&gt;&quot;d&apos;");
+    }
+
+    /// 交给任务计划程序自己的解析器（`ITaskDefinition.XmlText`，只解析、不注册）读一遍：元素名、顺序、取值写错了这里报错；
+    /// 转义过的账户名、路径、参数读回来要和原文一样。
+    #[cfg(windows)]
+    #[test]
+    fn task_scheduler_parses_the_xml_back() {
+        let user = "R&D\\o'neil";
+        let dir = Path::new("D:\\a&b <c> 'd'");
+        let exe = dir.join("deploy-dash.exe");
+        let args: Vec<String> = vec!["--agent".into(), "--root".into(), dir.display().to_string(), "--quiet-if-running".into()];
+        let kinds = [TaskKind::Boot { store_password: false }, TaskKind::Boot { store_password: true }, TaskKind::Logon];
+        let xmls = kinds.iter().map(|k| ps_quote(&task_xml(*k, user, &exe, &args, dir))).collect::<Vec<_>>().join(",\r\n");
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'\r\n\
+             $svc = New-Object -ComObject Schedule.Service\r\n\
+             $svc.Connect()\r\n\
+             $got = foreach ($x in @({xmls})) {{\r\n\
+             \x20   $d = $svc.NewTask(0)\r\n\
+             \x20   $d.XmlText = $x\r\n\
+             \x20   $t = $d.Triggers.Item(1)\r\n\
+             \x20   $s = $d.Settings\r\n\
+             \x20   $a = $d.Actions.Item(1)\r\n\
+             \x20   [pscustomobject]@{{ type = $t.Type; interval = $t.Repetition.Interval; duration = $t.Repetition.Duration; trigger_user = $t.UserId; \
+                     user = $d.Principal.UserId; logon = $d.Principal.LogonType; run_level = $d.Principal.RunLevel; \
+                     instances = $s.MultipleInstances; on_battery = -not $s.DisallowStartIfOnBatteries; stop_on_battery = $s.StopIfGoingOnBatteries; \
+                     catch_up = $s.StartWhenAvailable; limit = $s.ExecutionTimeLimit; priority = $s.Priority; \
+                     exe = $a.Path; args = $a.Arguments; dir = $a.WorkingDirectory }}\r\n\
+             }}\r\n\
+             ConvertTo-Json -InputObject @($got) -Compress\r\n"
+        );
+        let out = windows_powershell_command(&script).output().expect("起 PowerShell");
+        assert!(out.status.success(), "任务计划程序不认：{}", crate::token::decode_console(&out.stderr));
+        let got: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}：{}", crate::token::decode_console(&out.stdout)));
+        assert_eq!(got.len(), 3);
+        let arg_line = args.iter().map(|a| win_quote(a)).collect::<Vec<_>>().join(" ");
+        // 触发器类型 8 开机、9 登录；登录方式 1 Password、2 S4U、3 交互令牌
+        for (g, (kind, trigger_type, logon)) in got.iter().zip([(kinds[0], 8, 2), (kinds[1], 8, 1), (kinds[2], 9, 3)]) {
+            assert_eq!((g["type"].as_i64(), g["logon"].as_i64()), (Some(trigger_type), Some(logon)), "{kind:?}：{g}");
+            assert_eq!(g["interval"], "PT5M", "{kind:?}：{g}");
+            assert_eq!(g["duration"].as_str().unwrap_or(""), "", "{kind:?}：{g}");
+            assert_eq!(g["trigger_user"].as_str(), (kind == TaskKind::Logon).then_some(user), "{kind:?}：{g}");
+            assert_eq!(g["user"], user, "{kind:?}：{g}");
+            assert_eq!(g["run_level"], 0, "不提权 {kind:?}：{g}");
+            assert_eq!(g["instances"], 2, "IgnoreNew {kind:?}：{g}");
+            assert_eq!((&g["on_battery"], &g["stop_on_battery"], &g["catch_up"]), (&true.into(), &false.into(), &true.into()), "{kind:?}：{g}");
+            assert_eq!((&g["limit"], &g["priority"]), (&"PT0S".into(), &4.into()), "{kind:?}：{g}");
+            assert_eq!(g["exe"].as_str(), Some(exe.display().to_string().as_str()), "{kind:?}：{g}");
+            assert_eq!(g["args"].as_str(), Some(arg_line.as_str()), "{kind:?}：{g}");
+            assert_eq!(g["dir"].as_str(), Some("D:\\a&b <c> 'd'"), "{kind:?}：{g}");
+        }
+    }
+
+    #[test]
     fn quoting_rules() {
         assert_eq!(ps_quote("it's"), "'it''s'");
         assert_eq!(win_quote("plain"), "plain");
@@ -962,6 +1172,7 @@ mod tests {
         assert_eq!(win_quote("D:\\a b\\"), "\"D:\\a b\\\\\"");
         assert_eq!(win_quote("say \"hi\""), "\"say \\\"hi\\\"\"");
         assert_eq!(win_quote(""), "\"\"");
+        assert_eq!(xml_escape("plain 根"), "plain 根");
     }
 
     #[test]
