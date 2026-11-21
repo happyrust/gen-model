@@ -975,6 +975,19 @@ impl crate::upgrade_run::Env for SharedEnv {
         crate::stack_cli::run(&self.sh.cfg.root, args, on_line)
     }
 
+    fn backend_busy(&self) -> Option<crate::stack_cli::BusyCheck> {
+        if self.site.mock && !crate::stack_cli::script_of(&self.sh.cfg.root).is_file() {
+            return None;
+        }
+        match crate::svc_upgrade::query_backend_busy(&self.sh.cfg.root) {
+            Ok(busy) => Some(busy),
+            Err(e) => {
+                self.line(&format!("问后端忙不忙没问成（{e:#}），只看快照"));
+                None
+            }
+        }
+    }
+
     fn set_increments(&self, on: bool) -> Option<bool> {
         let stack = self.site.stack()?;
         if !stack.backend_ok() {

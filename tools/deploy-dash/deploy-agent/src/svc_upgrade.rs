@@ -2043,6 +2043,64 @@ fn ps_quote(p: &Path) -> String {
     p.display().to_string().replace('\'', "''")
 }
 
+/// 问一次后端忙不忙，和 `stack down` 停后端之前问的是同一句（包里 `stack.ps1` 的 `Get-BackendBusy`）。
+///
+/// 问法照 `down`：先把在跑的本套后端认领回来，只问本套在跑的后端。只在这一次运行里当它是本套的：不占运行目录锁、
+/// 不写状态文件，和别的 stack 命令撞上也不会被拒。起不了 PowerShell、脚本报错、没得到回答都是 `Err`。
+pub(crate) fn query_backend_busy(root: &Path) -> anyhow::Result<crate::stack_cli::BusyCheck> {
+    let script = ps_quote(&root.join("stack.ps1"));
+    let cfg = ps_quote(&root.join("stack.toml"));
+    let body = format!(
+        r#"$ErrorActionPreference = 'Stop'
+. '{script}' __lib
+try {{ [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding -ArgumentList $false }} catch {{ }}
+try {{
+    $cfg = Get-StackConfig '{cfg}'
+    $state = Read-StackState $cfg
+    [void](Invoke-Adopt $cfg $state $false @('backend') $true)
+    if (-not $state.ContainsKey('backend') -or -not (Test-RecordedProcess $cfg 'backend' $state['backend']).Ours) {{
+        Write-Output 'BACKEND_BUSY=not_running'
+        exit 0
+    }}
+    $busy = Get-BackendBusy $cfg
+    if (-not $busy.Known) {{
+        Write-Output 'BACKEND_BUSY=unknown'
+        exit 0
+    }}
+    foreach ($reason in $busy.Reasons) {{ Write-Output ('BACKEND_BUSY_REASON=' + $reason) }}
+    if ($busy.NoRecord) {{ Write-Output 'BACKEND_BUSY_NORECORD=1' }}
+    if ($busy.Busy) {{ Write-Output 'BACKEND_BUSY=busy' }} else {{ Write-Output 'BACKEND_BUSY=idle' }}
+    exit 0
+}} catch {{
+    Write-Output "✗ $($_.Exception.Message)"
+    exit 1
+}}"#
+    );
+    let (code, lines) = run_powershell_encoded(root, &body)?;
+    let mut answer = None;
+    let mut out = crate::stack_cli::BusyCheck::default();
+    for l in &lines {
+        if let Some(r) = l.strip_prefix("BACKEND_BUSY_REASON=") {
+            out.reasons.push(r.to_string());
+        } else if l == "BACKEND_BUSY_NORECORD=1" {
+            out.no_record = true;
+        } else if let Some(a) = l.strip_prefix("BACKEND_BUSY=") {
+            answer = Some(a.to_string());
+        }
+    }
+    let said = || lines.last().cloned().unwrap_or_else(|| format!("退出码 {code}"));
+    if code != 0 {
+        anyhow::bail!("{}", said());
+    }
+    match answer.as_deref() {
+        Some("busy") => out.known = true,
+        Some("idle") | Some("not_running") => out = crate::stack_cli::BusyCheck { known: true, ..Default::default() },
+        Some("unknown") => out = crate::stack_cli::BusyCheck::default(),
+        _ => anyhow::bail!("没得到回答：{}", said()),
+    }
+    Ok(out)
+}
+
 fn encode_base64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
@@ -2334,6 +2392,51 @@ function Stop-Stack($m, $c) { throw $m }
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn busy_query_gets_the_answer_down_would_get() {
+        use crate::stack_cli::BusyCheck;
+        let root = fresh_dir("busy-query");
+        fs::write(root.join("stack.toml"), "[backend]\n").unwrap();
+        // 假 stack.ps1 库：busy.txt 在 = 后端在忙（一行一个原因，UTF-8），noanswer.txt 在 = 接口没应答，
+        // norecord.txt 在 = 库里的版本记录还没写上，notours.txt 在 = 记着的后端不是本套的。
+        // 问一句不该占运行目录锁、不该写状态文件：那两样一碰就报错。
+        let fake_ps1 = r#"param([string]$Mode = '')
+$script:RootDir = Split-Path $MyInvocation.MyCommand.Path -Parent
+function Get-StackConfig($p) { return @{ Root = $script:RootDir } }
+function Enter-StackLock($c) { throw 'asked while holding the run-dir lock' }
+function Read-StackState($c) { return @{ backend = @{ pid = 1 } } }
+function Invoke-Adopt($c, $s, $persist, $names, $quiet) { if ($persist) { throw 'asked to persist the state file' } }
+function Test-RecordedProcess($c, $n, $r) { return @{ Ours = -not (Test-Path (Join-Path $script:RootDir 'notours.txt')) } }
+function Get-BackendBusy($c) {
+    $noRecord = Test-Path (Join-Path $script:RootDir 'norecord.txt')
+    if (Test-Path (Join-Path $script:RootDir 'noanswer.txt')) { return @{ Known = $false; Busy = $false; Reasons = @(); NoRecord = $false } }
+    $busy = Join-Path $script:RootDir 'busy.txt'
+    if (Test-Path $busy) { return @{ Known = $true; Busy = $true; Reasons = @(Get-Content -Encoding UTF8 $busy); NoRecord = $noRecord } }
+    return @{ Known = $true; Busy = $false; Reasons = @(); NoRecord = $noRecord }
+}
+"#;
+        fs::write(root.join("stack.ps1"), fake_ps1).unwrap();
+        let ask = || query_backend_busy(&root).unwrap();
+
+        assert_eq!(ask(), BusyCheck { known: true, ..Default::default() }, "不忙");
+        let queued = "队列里排着、还没跑：库 7352（model_only，design）";
+        fs::write(root.join("busy.txt"), format!("{queued}\n")).unwrap();
+        let b = ask();
+        assert_eq!(b.reasons, vec![queued.to_string()], "中文原话要原样回来：判「只剩排着的」靠它的开头");
+        assert!(b.known && b.only_queued() && !b.no_record, "{b:?}");
+        fs::write(root.join("norecord.txt"), "").unwrap();
+        assert!(ask().no_record);
+        fs::write(root.join("notours.txt"), "").unwrap();
+        assert_eq!(ask(), BusyCheck { known: true, ..Default::default() }, "本套的后端没在跑：down 不问它，这里也当不忙");
+        fs::remove_file(root.join("notours.txt")).unwrap();
+        fs::write(root.join("noanswer.txt"), "").unwrap();
+        assert_eq!(ask(), BusyCheck::default(), "没应答：判断不了");
+        // 脚本自己出错是 Err，调用方照老办法走
+        fs::write(root.join("stack.ps1"), "throw 'broken lib'\r\n").unwrap();
+        assert!(query_backend_busy(&root).is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

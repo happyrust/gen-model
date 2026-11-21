@@ -8,7 +8,7 @@
 //! - 路径把关（`bad_manifest`）与「本机改过不覆盖」（`kept_modified` / `conflicts`）。
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use deploy_agent::backend::{AgentBackend, BackendCommand, BackendEvent, EventSink};
@@ -746,6 +746,56 @@ exit 0\r\n"
     root
 }
 
+/// 同上，假 `stack.ps1` 还认得 `__lib`（升级等后端空下来时问的那一句 `Get-BackendBusy`）和 `down -Force`。
+///
+/// 后端手上的活一行一条：问的时候读 `<根>\busy.txt`；`down` 读 `<根>\down-busy.txt`（没有就也读 `busy.txt`），
+/// 有活又没带 `-Force` 就照真脚本的样子拒停（退出码 6）。`stack-calls.log` 里记的命令带着 `-Force`。
+/// 脚本带 BOM：Windows PowerShell 5.1 才按 UTF-8 读里面的中文。
+fn fake_stack_root_with_busy(tag: &str, busy: &[&str]) -> PathBuf {
+    let root = fake_stack_root(tag, false);
+    std::fs::create_dir_all(root.join("run")).unwrap();
+    std::fs::write(root.join("busy.txt"), busy.join("\n")).unwrap();
+    let script = r#"param([Parameter(Position=0)][string]$Command = 'help', [string]$Config = '', [switch]$NoInit, [switch]$Force)
+try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding -ArgumentList $false } catch { }
+$script:FakeRoot = Split-Path $MyInvocation.MyCommand.Path -Parent
+function Read-FakeBusy([string]$Name) {
+    $path = Join-Path $script:FakeRoot $Name
+    if (-not (Test-Path -LiteralPath $path)) { return @() }
+    return @(Get-Content -Encoding UTF8 -LiteralPath $path | Where-Object { $_ })
+}
+if ($Command -eq '__lib') {
+    function Get-StackConfig($p) { return @{ Root = $script:FakeRoot } }
+    function Read-StackState($c) { return @{ backend = @{ pid = 1 } } }
+    function Invoke-Adopt($c, $s, $persist, $names, $quiet) { }
+    function Test-RecordedProcess($c, $n, $r) { return @{ Ours = $true } }
+    function Get-BackendBusy($c) {
+        $reasons = @(Read-FakeBusy 'busy.txt')
+        return @{ Known = $true; Busy = ($reasons.Count -gt 0); Reasons = $reasons; NoRecord = $false }
+    }
+    return
+}
+$call = $Command
+if ($Force) { $call += ' -Force' }
+Add-Content -LiteralPath (Join-Path $script:FakeRoot 'run\stack-calls.log') -Value $call
+if ($Command -eq 'down' -and -not $Force) {
+    $reasons = @(Read-FakeBusy 'busy.txt')
+    if (Test-Path -LiteralPath (Join-Path $script:FakeRoot 'down-busy.txt')) { $reasons = @(Read-FakeBusy 'down-busy.txt') }
+    if ($reasons.Count -gt 0) {
+        Write-Output "stack down —— fake"
+        Write-Output "✗ 后端正在忙，这一次什么都没有停。它手上的活："
+        foreach ($reason in $reasons) { Write-Output "    · $reason" }
+        Write-Output "  下一步：等它做完再停；确实要现在停：stack down -Force"
+        Write-Output "          （双击「停止」的话，窗口最后会用英文问一句要不要照停，输入 Y 回车就是它。）"
+        exit 6
+    }
+}
+Write-Output "fake: $call"
+exit 0
+"#;
+    std::fs::write(root.join("stack.ps1"), format!("\u{feff}{script}")).unwrap();
+    root
+}
+
 /// 喂固定快照的后端：升级流程要读快照判「服务在不在跑、检查过没过」。
 /// 用 `ScriptedBackend` 一样的路子（`EventSink` 推事件），每 150 毫秒推一次。
 struct StaticBackend {
@@ -944,6 +994,68 @@ async fn real_upgrade_whose_down_fails_starts_services_again_and_writes_history(
     assert_eq!(inv.last.map(|r| r.failed_step), Some(proto::failed_step::DOWN.to_string()));
     assert!(!inv.can_rollback, "没换过文件，没有可回的版本");
 
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 交清单、传内容、下升级任务（把 `bin/aios-database.exe` 换成 `new_bytes`），等它结束，返回报告。
+async fn upgrade_backend_exe(root: &PathBuf, new_bytes: &[u8]) -> (AgentHandle, proto::UpgradeReport) {
+    let key = UpgradeKey::generate().unwrap();
+    upgrade_key::write_key(root, &key, false).unwrap();
+    let h = start_static(root).await;
+    let addr = h.local_addr();
+    let body = manifest_json(&[("bin/aios-database.exe", new_bytes)], Some(("v2", "rc")));
+    let session = open_session(addr).await;
+    assert_eq!(submit_manifest(addr, &session, &key, &body).await.status, 200);
+    put_blob(addr, &session, new_bytes).await;
+    let job_body = format!(r#"{{"kind":"upgrade","confirm":true,"args":{{"upgrade":{{"session":"{session}","wait_idle_secs":20}}}}}}"#);
+    let r = post_signed_job(addr, &key, &job_body).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let accepted: proto::JobAccepted = r.json();
+    let done = wait_job_done(addr, accepted.job_id, 60).await;
+    let report = done.job.result.as_ref().and_then(|r| r.upgrade.clone()).expect("要有升级报告");
+    (h, report)
+}
+
+/// 代理跑过的 `up` / `down`（带着 `-Force`）。
+fn stack_calls(root: &Path) -> Vec<String> {
+    let log = std::fs::read_to_string(root.join("run").join("stack-calls.log")).unwrap_or_default();
+    log.lines().map(str::trim).filter(|l| l.starts_with("up") || l.starts_with("down")).map(String::from).collect()
+}
+
+#[tokio::test]
+async fn real_upgrade_with_only_queued_rows_in_a_paused_queue_stops_with_force() {
+    // 2026-11-21 腾讯云：队列暂停着、里面排着一行，`stack down` 不带 -Force 就拒停（退出码 6），升级一次都成不了
+    let root = fake_stack_root_with_busy("e2e-queued", &["队列里排着、还没跑：库 7352（model_only，design）"]);
+    let new_bytes = b"new-backend-binary";
+    let (_h, report) = upgrade_backend_exe(&root, new_bytes).await;
+
+    assert_eq!(report.outcome, proto::UpgradeOutcome::Ok, "{}", report.message);
+    assert_eq!(std::fs::read(root.join("bin").join("aios-database.exe")).unwrap(), new_bytes, "文件换了");
+    assert_eq!(stack_calls(&root), vec!["down -Force", "up"]);
+    assert!(report.stopped_services && report.downtime_ms.is_some());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn real_upgrade_whose_down_refuses_stops_nothing_and_says_why() {
+    // 问的时候后端还闲，轮到 `stack down` 时又接了活：它在动任何一个服务之前就拒停（退出码 6）。
+    // 2026-11-21 腾讯云那次拒停以后，代理又跑了一次 up、报告写「停过服务」、原因是一句「输入 Y 回车就是它」。
+    let root = fake_stack_root_with_busy("e2e-down-refused", &[]);
+    std::fs::write(root.join("down-busy.txt"), "队列里正在跑：库 7997（init）").unwrap();
+    let (h, report) = upgrade_backend_exe(&root, b"new-backend-binary").await;
+
+    assert_eq!(report.outcome, proto::UpgradeOutcome::Failed, "{}", report.message);
+    assert_eq!(report.failed_step, proto::failed_step::DOWN);
+    assert!(report.message.contains("后端正在忙，这一次什么都没有停。它手上的活：队列里正在跑：库 7997（init）"), "{}", report.message);
+    assert!(!report.message.contains("输入 Y"), "{}", report.message);
+    assert!(!report.stopped_services, "没停过服务");
+    assert_eq!(report.downtime_ms, None);
+    assert_eq!(std::fs::read(root.join("bin").join("aios-database.exe")).unwrap(), b"old-backend", "文件一个都没换");
+    assert_eq!(stack_calls(&root), vec!["down"], "什么都没停，不用拉起来");
+    let hist: proto::UpgradeHistory = get(h.local_addr(), "/v1/upgrade/history").await.json();
+    assert_eq!(hist.items.len(), 1);
+    assert_eq!(hist.items[0].failed_step, proto::failed_step::DOWN);
+    assert!(!hist.items[0].stopped_services);
     let _ = std::fs::remove_dir_all(&root);
 }
 
