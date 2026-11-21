@@ -6001,7 +6001,7 @@ async function resumeWatchdog(svc) {
   try {
     await api('/v1/watchdog/resume', { method: 'POST', body: JSON.stringify({ service: svc }) }, base);
     if (base !== activeBase || ep !== switchEpoch) return;
-    toast(`${label} 恢复自动重启了：进程不在时接着替它起`, 'info');
+    toast(`${label} 恢复自动重启了：进程不在时接着替它起`, 'ok');
     refreshNow(base);
   } catch (e) {
     if (base !== activeBase || ep !== switchEpoch) return;

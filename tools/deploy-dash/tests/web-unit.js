@@ -3884,7 +3884,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     eq('守护开关 状态里没有守护：不发请求', calls.length, 0);
     await w.resumeWatchdog('rs_server');
     eq('守护恢复 发 POST /v1/watchdog/resume 带服务名，说一声再刷新', calls.join(' / ') + ' | ' + toasts.join(' / '),
-      'POST /v1/watchdog/resume {"service":"rs_server"} / 刷新 | info:rs-server 恢复自动重启了：进程不在时接着替它起');
+      'POST /v1/watchdog/resume {"service":"rs_server"} / 刷新 | ok:rs-server 恢复自动重启了：进程不在时接着替它起');
     toasts.length = 0;
     fail = Object.assign(new Error('服务器返回 HTTP 500'), { status: 500 });
     w.lastStatus = snap(true);
