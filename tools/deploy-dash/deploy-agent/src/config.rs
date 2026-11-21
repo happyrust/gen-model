@@ -359,6 +359,11 @@ pub mod site_paths {
     pub fn stack_log_dir(root: &Path) -> PathBuf {
         root.join("logs").join("stack")
     }
+
+    /// `<站点根>\run\gui\watchdog.json`：这个站点的守护开关、暂停的服务和最近几次自动重启（规范 045）。
+    pub fn watchdog_json(root: &Path) -> PathBuf {
+        root.join("run").join("gui").join("watchdog.json")
+    }
 }
 
 /// 从 `agent.toml` 现读模拟升级测试开关（只在 mock 下有效，运行中改了下一个任务就生效）。
