@@ -1,0 +1,362 @@
+# Task Breakdown: deploy-dash 服务守护与开机自启（Spec 045）
+
+**Spec**: `specs/045-deploy-dash-service-watchdog/spec.md`  
+**Plan**: `specs/045-deploy-dash-service-watchdog/tasks/plan.md`  
+**Status**: 已写（2026-11-22），等用户看。一个任务都还没有开始，改代码等用户发话
+
+## 怎么读
+
+- 任务号从 T201 起，免得和 042（T001–）、044（T101–）混。按依赖顺序排，一个任务一组提交。
+- 阶段 A、B、C 写到可以直接动手的粒度。阶段 D、E 是任务级，开工前按当时的代码再细化一次：别的线还在改这块。阶段 F 和 A–E 互不依赖，B 以后哪里插都行。
+- 标着「**先问**」的，是要先给用户看、用户点头才往下做的事（规范第 12 节「先问再做」）。
+- 每个任务都要守规范第 12 节的 Always 和 Never，下面不再逐条重复。括号里的 SC、R、US、Q 是规范的条目，P 是计划第 0 节的决定。
+- **Size**：S 是一两处、一个文件；M 是一个模块里的几处，或者两三个文件；L 是碰事件泵、任务表这种所有站点都走的地方，或者文件多。只说深浅，不估时间。
+- 简称和 044 的任务清单一样，命令原文在规范第 8 节：
+  - **拼装**：`node tools/deploy-dash/web/build/build.js --write`，再 `--check`
+  - **网页单测**：`node tools/deploy-dash/tests/web-unit.js`
+  - **接口检查**：`tools/deploy-dash/tests/webcheck.ps1`（对模拟代理）
+  - **走查**：`node tools/deploy-dash/tests/web-walk.js` 加场景文件
+  - **Rust 测试**：只经 `output\ops\with-build-lock.ps1` 跑；动了协议包时 `-CargoArgs` 里多带 `-p,deploy-dash-proto`。测完把 `target/debug` 里带界面的桌面面板 exe 按 `--features gui` 重编回去
+- 路径省略了前缀 `tools/deploy-dash/` 的，都在这个目录下。
+
+---
+
+## 阶段 A — W1 判定（只加，没人调）
+
+做法见计划 2.1。这一阶段加的代码还没有人调，代理的行为不变。
+
+- [ ] **T201 — `agent.toml` 的 `[watchdog]` 一节**
+  - **Acceptance**:
+    - `AgentToml` 加 `watchdog` 一节，五个键：`enabled`（缺省 true）、`confirm_samples`（3）、`window_minutes`（10）、`max_restarts`（3）、`backoff_secs`（`[0, 30, 120]`）。
+    - `DEFAULT_TOML` 加这一节，每个键一行中文注释，换行照现有的 `\r\n`。
+    - 没有这一节：全用缺省。值不合理（连续 0 次、窗口 0、最多 0 次、退避是空的）：写一行代理日志，这个键用缺省，代理照常起。
+    - `AgentConfig` 里放换算好的 `WatchdogConfig`（时长用 `Duration`），测试能直接改。
+  - **Verify**: Rust 测试：缺省、照用、写错各一条；现有 config 测试不改全过。
+  - **Files**: `deploy-agent/src/config.rs`、`deploy-agent/src/watchdog.rs`（新，先放配置）、`deploy-agent/src/lib.rs`（`mod watchdog`）
+  - **Depends**: — · **Size**: S
+
+- [ ] **T202 — 判定的主干：数次数、交任务、等**
+  - **Acceptance**:
+    - 样本、动作、状态的类型照计划 2.1。
+    - 只有启用的、状态是 `not_running` 的服务才数；连续 3 份样本才出 `Restart`；中间正常或者换了状态一次就清零。
+    - `stopped`、停用、远端数据库、`health_failed`、`port_taken`、`db_disconnected`：不动手，回 `idle`。
+    - 有任务在跑（不管是谁的）：`waiting`，不出 `Restart`；在跑的是守护自己交的：`restarting`。
+    - `lock_busy()` 以后这一轮不算交过，下一份样本再试，不重新数 3 次。
+    - 开关关着：什么都不出，所有服务 `idle`。
+    - 一轮最多出一个 `Restart`。只用传进来的时刻。
+  - **Verify**: Rust 测试，每条一个用例（喂样本序列）。
+  - **Files**: `deploy-agent/src/watchdog.rs`
+  - **Depends**: T201 · **Size**: M
+
+- [ ] **T203 — 限流、退避、暂停和恢复（SC-4、Q5）**
+  - **Acceptance**:
+    - `finished` 成功：回 `idle`，下次再挂从头数；失败：进 `waiting`，退避到了直接再交（P4）。
+    - 退避从上一次守护交的任务结束算：第 1 次 0 秒、第 2 次 30 秒、第 3 次 2 分钟（取配置）。
+    - 10 分钟里（按提交时刻，P5）已经交了 3 次，第 4 次该交时出 `Pause`，状态 `paused`，之后不再交。
+    - 三种恢复：看到它正常；`resume(svc)`；开关关了再开（清掉所有暂停）。
+    - `view()` 给出每个服务的状态、原因、窗口里的次数、暂停原因、最近一次（时间、任务号、结果）。
+  - **Verify**: Rust 测试：一个一起就退的服务按时间喂，交任务的时刻正好是 0、30 秒后、2 分钟后，第 4 次变暂停；三种恢复各一条。
+  - **Files**: `deploy-agent/src/watchdog.rs`
+  - **Depends**: T202 · **Size**: M
+
+- [ ] **T204 — 依赖和原来的进程号（SC-5、US-8、P6、P7）**
+  - **Acceptance**:
+    - 依赖表用 `state::dependencies`。
+    - 数据库和后端都 `not_running`：先交数据库；数据库正常以前后端 `waiting`；数据库正常以后交后端。
+    - 依赖是 `stopped`：这个服务 `blocked`，出一次 `Remind`；它或依赖的状态变了以后再遇到才再提醒。
+    - 依赖停用或是远端库：算满足。依赖在起着、等着、检查不过：`waiting`。
+    - `Restart` 带的进程号：守护上次看到它有进程时的号；没见过就不带。
+  - **Verify**: Rust 测试，每条一个用例。
+  - **Files**: `deploy-agent/src/watchdog.rs`
+  - **Depends**: T203 · **Size**: M
+
+- [ ] **T205 — `watchdog.json` 的读写（Q7、P10、P11）**
+  - **Acceptance**:
+    - 存：开关（没点过就不写，用 `agent.toml` 的缺省）、暂停的服务（什么时候、为什么）、最近 20 条自动重启（时间、服务、原来的进程号、任务号、结果）。带版本号。计数不存。
+    - 写：先写临时文件再换名。
+    - 读：文件不在就全用缺省；坏了或读不了：返回「没有」加一句原因，调用方写日志，不报错。
+    - 位置是 `<站点根>\run\gui\watchdog.json`，`site_paths` 加一项。
+  - **Verify**: Rust 测试：存了再读一样；坏文件；文件不在。
+  - **Files**: `deploy-agent/src/watchdog.rs`、`deploy-agent/src/config.rs`
+  - **Depends**: T204 · **Size**: S
+
+**检查点 A**: 规范第 11 节第一行列的每一种都有测试；现有测试不改全过；代理行为没变。
+
+---
+
+## 阶段 B — W2 接进代理
+
+做法见计划 2.2。这一阶段做完，守护就在干活了：现有的任务列表和通知看得到它交的任务。
+
+- [ ] **T206 — 探锁和不带请求的审计（R1、P8）**
+  - **Acceptance**:
+    - `sys.rs` 加 `stack_lock_busy(root)`：不建文件、不共享地打开 `<站点根>\run\stack.lock`，马上关。文件不在是没占；共享冲突是占着；别的错误也算占着，把错误带回去给调用方写日志。
+    - `Shared` 加 `audit_local(site, action, args, job_id, result)`：`from_ip` 是 `local`，`client` 是「守护」，别的照 `audit`（`server.rs:418`）。
+    - 审计里没有令牌、口令、密码（SC-12）。
+  - **Verify**: Rust 测试：探锁三种（测试自己独占打开那个文件、放开、文件不在）；`audit_local` 写出来的一条字段对。
+  - **Files**: `deploy-agent/src/sys.rs`、`deploy-agent/src/server.rs`
+  - **Depends**: — · **Size**: S
+
+- [ ] **T207 — 守护挂到站点上，交启动任务（SC-1、SC-3、P1–P3、P9）**
+  - **Acceptance**:
+    - `Site` 多一份守护；站点打开时按 T201 的配置建，按 T205 读回开关和暂停。
+    - 泵的快照分支调判定；有动作就交给这个站点的执行任务，泵自己不等锁、不等盘。
+    - 执行任务按计划 2.2：探锁 → 拿提交锁 → 再看一次有没有任务、再问一次判定还该不该交 → 用 `plan` 拼，`by`「守护」、`from` `local`、`note` 写原因 → `started()`。
+    - 交上以后发一条提示通知、写一行代理日志、记一条 `watchdog.restart`（`accepted`，带任务号）。
+    - 暂停：警告通知、代理日志、`watchdog.pause` 审计。被人停的依赖挡住：警告通知一次。
+    - 站点收掉（泵停）时执行任务也停。
+  - **Verify**: Rust 测试全过（现有的不改）；T209 的接口测试。
+  - **Files**: `deploy-agent/src/server.rs`、`deploy-agent/src/jobs.rs`（「守护」这个发起人的常量）
+  - **Depends**: T205、T206 · **Size**: L
+
+- [ ] **T208 — 任务结果回到守护；存盘（SC-12、Q7）**
+  - **Acceptance**:
+    - 守护交的任务结束时（任务结束的事件；超时这类不走事件的，每份快照按任务号到任务表里核一次），把结果交给 `finished()`。被拒、超时、丢了都算失败。
+    - 再记一条 `watchdog.restart`（`ok` 或 `failed`，带任务号）。
+    - 开关、暂停、最近记录变了就存盘；代理重启以后暂停照旧。
+    - 代理重启以后不追以前的任务（计数本来就不接着算）。
+  - **Verify**: Rust 测试全过；T209 的接口测试。
+  - **Files**: `deploy-agent/src/server.rs`
+  - **Depends**: T207 · **Size**: M
+
+- [ ] **T209 — 模拟后端的故障和守护的接口测试（P21、R19）**
+  - **Acceptance**:
+    - 模拟后端加：后端、数据库、前端各一个「退出」，一个「rs-server 起不来」。照 `RsServerExit` 的走法，故障名只加不改；桌面面板的故障枚举要跟着加就一起加。
+    - 新文件 `deploy-agent/tests/watchdog_api.rs`，照 `http_api.rs` 的搭法；测试配置里把退避调到零点几秒、窗口调短。
+    - 用例：
+      - rs-server 退出：十几秒内出现 `by` 是「守护」的启动任务，结束后服务正常；通知一条、审计两条（SC-1、SC-12）。
+      - 停掉的服务不被起：停止任务结束后观察一段，没有守护的任务（SC-2）。
+      - 有任务在跑时注入退出：不交；那个任务结束后才交（SC-3）。
+      - 测试自己独占打开 `stack.lock`：不交；放开以后交（SC-3）。
+      - 数据库和后端都退出：先数据库后后端；数据库是停掉的：后端不起，提醒只有一条（SC-5）。
+      - rs-server 起不来：守护的任务不超过 3 个，之后暂停、警告通知一条（SC-4）。
+      - 守护的提交和人的提交同时到：只有一个任务（R19）。
+      - 代理重启以后暂停还在。
+  - **Verify**: Rust 测试，连跑三遍结果一样（带时间的测试最怕时好时坏）。
+  - **Files**: `deploy-agent/src/mock.rs`、`deploy-dash-proto/src/common.rs`（故障名）、`deploy-agent/src/server.rs`（故障接线）、`deploy-agent/tests/watchdog_api.rs`（新）
+  - **Depends**: T208 · **Size**: L
+
+**检查点 B**: 接口测试过；本机起模拟代理，手动注入一次 rs-server 退出，现有的网页上看得到守护交的任务和通知；全部 Rust 测试过。
+
+---
+
+## 阶段 C — W3 协议和接口
+
+做法见计划 2.3。名字先按规范附录 A。
+
+- [ ] **T210 — 协议类型和快照里的一节（SC-11）**
+  - **Acceptance**:
+    - `deploy-dash-proto/src/watchdog.rs`（新）：能力名、快照的 `WatchdogView`、接口的请求和应答、重启记录；状态和结果的枚举带 `Unknown`。
+    - `StatusSnapshot` 加 `watchdog: Option<…>`，没有就不发。
+    - 快照经 `Extras`、`assemble` 带出 `view()`。
+    - 夹具：新快照；没有 `watchdog` 的老快照照样解；未知状态读成 `Unknown`。
+  - **Verify**: Rust 测试（带 `-p,deploy-dash-proto`）。
+  - **Files**: `deploy-dash-proto/src/watchdog.rs`（新）、`deploy-dash-proto/src/status.rs`、`deploy-dash-proto/src/lib.rs`、`deploy-dash-proto/tests/fixtures/`、`deploy-agent/src/state.rs`、`deploy-agent/src/server.rs`
+  - **Depends**: T208 · **Size**: M
+
+- [ ] **T211 — 开关和恢复的接口（SC-6、Q5）**
+  - **Acceptance**:
+    - `/v1/info` 的能力里有 `watchdog.v1`，每个站点都有。
+    - `GET /v1/watchdog`：快照那一节，加最近 20 条。
+    - `PUT /v1/watchdog` `{"enabled": false}`：要令牌；存盘；记审计 `watchdog.set`；回和 GET 一样的内容。
+    - `POST /v1/watchdog/resume` `{"service": "backend"}`：要令牌；服务名不认识回 400；没暂停回 200、什么都不改；记审计 `watchdog.resume`。
+    - 带站点的写法 `/v1/sites/<名字>/watchdog…` 能用；方法不对回 405；免令牌只读模式下写的两个照现有规矩拒绝。
+    - 接口测试补上：关掉以后注入故障，一段时间内没有守护的任务，服务照样是「进程不在」；开关在代理重启后照旧；暂停以后点恢复。
+  - **Verify**: Rust 测试；接口检查（`webcheck.ps1` 加几行）。
+  - **Files**: `deploy-agent/src/server.rs`、`deploy-agent/tests/watchdog_api.rs`、`tests/webcheck.ps1`
+  - **Depends**: T210 · **Size**: M
+
+- [ ] **T212 — `PROTOCOL.md` 加「服务守护」一节；先问：名字（Q9）**
+  - **Acceptance**:
+    - 一节写清：能力名、快照字段、三个接口、错误码、审计动作、守护交的任务长什么样、模拟故障名。端点一览、能力名各加一行。
+    - **先问**：把这一批名字（加上阶段 F 的子命令和参数名）列给用户看一次，用户说改就改，验收以后定稿。
+  - **Verify**: 对着代码核一遍。
+  - **Files**: `deploy-dash-proto/PROTOCOL.md`
+  - **Depends**: T211 · **Size**: S
+
+**检查点 C**: 名字列过；老快照夹具过；全部 Rust 测试过。
+
+---
+
+## 阶段 D — W4 网页面板（任务级，开工前再细化）
+
+做法见计划 2.4。
+
+- [ ] **T213 — 网页：开关、每个服务的一句、恢复（SC-7、SC-11）**
+  - **Acceptance**:
+    - 有 `watchdog.v1` 才出，老代理不出。
+    - 服务区标题旁的开关；没令牌、只读、连不上时置灰并提示原因；点了走 `PUT`。
+    - `watchdogLine` 写成纯函数：关、暂停、被挡住、最近一次自动重启几种文案。
+    - 服务菜单在暂停时多「恢复自动重启」，走 `POST …/resume`。
+  - **Verify**: 拼装；网页单测（加：开关出不出、各种文案、恢复项出不出）。
+  - **Files**: `web/build/c2-status.js`、`web/build/c3-actions.js`、`web/build/b-body.html`、`tests/web-unit.js`
+  - **Depends**: T211 · **Size**: M
+
+- [ ] **T214 — 走查场景；先问：截图**
+  - **Acceptance**:
+    - 走查场景（模拟环境）：注入 rs-server 退出，看到通知和守护的任务，卡片恢复正常；关掉开关再注入，卡片一直红；连续注入到暂停，点恢复。
+    - **先问**：截几张图（开关、暂停的一行、恢复菜单）给用户看，按意见改字和样子。
+  - **Verify**: 走查过。
+  - **Files**: `tests/walk-watchdog.json`（新）或 `tests/walk.json`
+  - **Depends**: T213 · **Size**: S
+
+**检查点 D**: 用户看过截图；网页单测、走查过。
+
+---
+
+## 阶段 E — W5 桌面面板（任务级，开工前再细化）
+
+- [ ] **T215 — 桌面面板：开关、一句、恢复（SC-7）**
+  - **Acceptance**:
+    - `data/remote.rs` 读能力名和快照的 `watchdog`；`model.rs` 放进模型；`app.rs` 服务表里出同样的一句、开关、「恢复」。
+    - 直连模式不出；连老代理不出。文案和网页一样。
+  - **Verify**: Rust 测试（`remote.rs` 解析的单测）；对着模拟代理手看一次。
+  - **Files**: `deploy-dash/src/data/remote.rs`、`deploy-dash/src/model.rs`、`deploy-dash/src/app.rs`
+  - **Depends**: T211 · **Size**: M
+
+**检查点 E**: 手看过；Rust 测试过；带界面的 exe 重编回去了。
+
+---
+
+## 阶段 F — W6 代理自己：锁、安静退出、开机自启（和 A–E 互不依赖）
+
+做法见计划 2.6。
+
+- [ ] **T216 — 单实例锁跨会话（SC-10、R5、P12）**
+  - **Acceptance**:
+    - 按根给出两个名字：`Global\AiosDeployDashAgent-…` 和原来的 `Local\…`。
+    - 一次拿两把，先 Global 后 Local；拿不全就都放；错误 5 算已占。建 Global 时出别的错：写一行日志，只用 Local，照常起。
+    - 调用点都改：`lib.rs:113`、`server.rs:340`、`:665–671`，`takeover.rs:39`、`:53`，桌面面板 `main.rs:947`。
+    - `sys.rs` 的测试改成新名字；加：同一个根拿两次，第二次拿不到；只占着 Local（模拟老代理）时也拿不到。
+    - 文档 `PROTOCOL.md:605`、`docs/INSTALL-remote.zh.md:165` 跟着改。
+  - **Verify**: Rust 测试；升级端到端测试（`tests/upgrade-e2e.ps1`）照跑。
+  - **Files**: `deploy-agent/src/sys.rs`、`deploy-agent/src/lib.rs`、`deploy-agent/src/server.rs`、`deploy-agent/src/takeover.rs`、`deploy-dash/src/main.rs`、`deploy-dash-proto/PROTOCOL.md`、`docs/INSTALL-remote.zh.md`
+  - **Depends**: — · **Size**: M
+
+- [ ] **T217 — 已在跑时安静退出（R11、P13）**
+  - **Acceptance**:
+    - 新参数（暂名 `--quiet-if-running`）：带上时，已经有代理在跑就退出码 0、不写日志、不打印。
+    - 不带时照旧：退出码 2、原来的提示。
+    - 三个入口都认，`--help` 里有。
+  - **Verify**: Rust 测试（`run_inner` 这一层）。
+  - **Files**: `deploy-agent/src/lib.rs`、`deploy-dash/src/headless_agent.rs`、`deploy-dash/src/main.rs`、`deploy-agent/src/bin/deploy-agent-dev.rs`
+  - **Depends**: T216 · **Size**: S
+
+- [ ] **T218 — 面板拉起的代理退出码 2 时接着等（R7、P14）**
+  - **Acceptance**:
+    - `ensure_local_agent_with`：拉起的代理退出码是 2 时不马上报错，接着 ping 到期限；期间通了就用；到期限还不通，报现在那句。
+    - 别的退出码照旧马上报。
+  - **Verify**: Rust 测试：用传进去的 `spawn` 造一个马上退出码 2、过一会儿才有人应答 ping 的场景，再造一个一直没人应答的。
+  - **Files**: `deploy-dash/src/data/remote.rs`
+  - **Depends**: — · **Size**: S
+
+- [ ] **T219 — 任务 XML（P15–P17）**
+  - **Acceptance**:
+    - 一个纯函数生成 1.2 版任务 XML：开机型（开机触发、每 5 分钟、不限时长；S4U 或 Password），登录型（登录触发、每 5 分钟；交互令牌）。共同：不提权、已在跑就不再起、不限运行时长、用电池也照跑、错过了补跑、优先级 4。
+    - 动作的拼法和 `agent_args` 一致，后面加 T217 的参数。
+    - 用户名、路径里的 `&`、`<`、`"` 等都转义。XML 里没有密码。
+  - **Verify**: Rust 测试：四种组合各一条；转义；没有密码。
+  - **Files**: `deploy-agent/src/install.rs`
+  - **Depends**: T217 · **Size**: M
+
+- [ ] **T220 — `install-boot-start`：预览和三个入口（R4、P20）**
+  - **Acceptance**:
+    - 不带 `--apply`：只打印要做的事和要跑的脚本（照 `open-firewall`），什么都不改；`nothing_runs_without_apply` 把它加进去。
+    - 打印里写清：要管理员确认一次；不存密码时要「作为批处理作业登录」的权限；工程在网络上时用 `--store-password`；会换掉登录自启。
+    - 路径检查：安装根、`stack.toml` 里的路径有 `\\` 开头或在映射的网络盘上，提示。
+    - 三个入口都接上，`--help` 里有。
+  - **Verify**: Rust 测试（预览文本、路径检查）。
+  - **Files**: `deploy-agent/src/install.rs`、`deploy-agent/src/bin/deploy-agent-dev.rs`、`deploy-dash/src/headless_agent.rs`、`deploy-dash/src/main.rs`
+  - **Depends**: T219 · **Size**: M
+
+- [ ] **T221 — `install-boot-start --apply`：提权、试跑、清快捷方式（R13、P17–P19）**
+  - **Acceptance**:
+    - 提权跑：用户名在提权前记下；脚本经 `-EncodedCommand`；结果写临时文件读回。用户在提权框点了「否」：说清楚、退出码非 0。
+    - `--store-password`：提权脚本里弹 `Get-Credential`，密码不进参数、文件、日志。
+    - 注册（同名，换掉登录型）、删启动文件夹的快捷方式、试跑一次读 `LastTaskResult`，把结果和下一步说清楚。
+    - 拼出来的脚本有单元测试（只拼不跑）。
+  - **Verify**: Rust 测试。真机上跑放到 T225。
+  - **Files**: `deploy-agent/src/install.rs`
+  - **Depends**: T220 · **Size**: M
+
+- [ ] **T222 — 登录自启加每 5 分钟；卸载两种都去掉（Q4）**
+  - **Acceptance**:
+    - `install-autostart` 改用登录型 XML（每 5 分钟、优先级 4），还是不要管理员。建不了计划任务时照旧退到启动文件夹的快捷方式，打印里说明这时没有每 5 分钟检查。
+    - `uninstall-autostart`：先照常删；遇到拒绝访问（开机型是提权建的）就提权再删；快捷方式照旧删。
+    - 现有测试 `autostart_is_current_user_at_logon_without_elevation` 跟着改，意思不变。
+  - **Verify**: Rust 测试。
+  - **Files**: `deploy-agent/src/install.rs`
+  - **Depends**: T219 · **Size**: S
+
+**检查点 F**: Rust 测试全过；升级端到端测试过。在哪台机器上装、本机改不改计划任务、什么时候重启，**先问**。
+
+---
+
+## 阶段 G — W7 文档和真机验收
+
+- [ ] **T223 — 文档**
+  - **Acceptance**:
+    - 安装说明：2.6（登录自启）改写；加「开机自启」一小节（两种账户方式怎么选、要管理员、批处理权限、网络路径、不要在任务计划程序里点结束、先升级代理再装、会话 0 里的服务怎么停）；第 5 节日志位置加上守护的记录在哪（`watchdog.json`、代理日志、审计）。
+    - 设计文档第 6、10、17 节；第 17 节记一句：开机自启做的是代理，不是面板窗口。
+    - `docs/UPGRADE-PLAN.md:158` 那个缺口标掉。
+  - **Verify**: 对着代码核一遍。
+  - **Files**: `docs/INSTALL-remote.zh.md`、`docs/DASHBOARD-DESIGN.md`、`docs/UPGRADE-PLAN.md`
+  - **Depends**: T212、T222 · **Size**: S
+
+- [ ] **T224 — 守护的真机验收（本机沙盒安装，Q10）**
+  - **Acceptance**:
+    - 在本机的沙盒安装上起真服务，不碰在用的站点。
+    - 任务管理器结束后端：自动起回来（SC-1）。结束数据库和后端：顺序对（SC-5）。面板停止后端：一直停着；命令行 `stack down` 时不误起（SC-2）。命令行占着锁时不动（SC-3）。
+    - 10 分钟里手动结束同一个服务 4 次：前 3 次起回来，第 4 次暂停；点恢复以后又管（SC-4）。
+    - 审计、通知、任务列表、代理日志对得上，里面没有令牌和口令（SC-12）。
+    - 写验收记录。
+  - **Verify**: 验收记录。
+  - **Files**: `specs/045-deploy-dash-service-watchdog/acceptance/watchdog-report.md`（新）
+  - **Depends**: T214、T215 · **Size**: M
+
+- [ ] **T225 — 开机自启的真机验收；先问：哪台机器、什么时候重启**
+  - **Acceptance**:
+    - 装开机型（缺省不存密码；那台机器的工程在网络上就存密码），试跑结果是 0。
+    - 重启、不登录：5 分钟内从另一台机器能打开网页，关机前在跑的服务都起来了、关机前停掉的没起（SC-9）。
+    - 登录后打开桌面面板，连上的是同一个代理，整台机器这个根的代理只有一个；再手工起一次代理，退出码 2（SC-10）。
+    - 结束代理进程：5 分钟内回来；登录型也验一次（SC-8）。
+    - 服务进程的优先级是「正常」（P16）。跑一次生成任务（R12）。在任务计划程序里对任务点一次「结束」，看服务是否一起没了、5 分钟内是否都回来（R14）。从登录后的命令行窗口停开机时起的服务，看 Ctrl+C 送不送得到（R6）。提权和不提权各起一次代理，都认得出对方（R16）。
+    - 卸载：任务、快捷方式都没了。
+    - 写进验收记录；没验到的（比如没有 2012 R2，R18）写明。
+  - **Verify**: 验收记录。
+  - **Files**: `specs/045-deploy-dash-service-watchdog/acceptance/boot-start-report.md`（新）
+  - **Depends**: T221、T222、T224 · **Size**: M
+
+**检查点 G**: SC-1–SC-12 逐条对照，每条写明怎么验的、结果是什么；规范附录 A 的名字定稿。
+
+---
+
+## 依赖关系
+
+```text
+阶段 A–C（一条线）
+T201 → T202 → T203 → T204 → T205 ─┐
+T206 ─────────────────────────────┴→ T207 → T208 → T209
+                                              └→ T210 → T211 → T212
+阶段 D、E（都只等 T211，可以并行）
+T211 → T213 → T214
+T211 → T215
+阶段 F（和上面互不依赖）
+T216 → T217 → T219 → T220 → T221
+                     └→ T222
+T218（谁都不等）
+阶段 G
+T212、T222 → T223
+T214、T215 → T224
+T221、T222、T224 → T225
+```
+
+## 没排进来的
+
+- 规范第 14 节的几条：卡死的自动重启、告警推送、面板窗口开机打开、做成 Windows 服务、直连模式的守护、守护 stack 以外的程序、在面板上调次数和退避。
+- 人的停止打断守护的启动任务（Q6 定了这一版不做）。
+- 重启次数跨代理重启接着算（Q7）。开机后专门等一会儿再起（Q8）。
+- 按服务单独开关自动重启：这一版只有站点级的开关和「暂停」。
+- 一台机器装了几个安装根时，计划任务同名会互相覆盖（现在的登录自启就这样，`install.rs:23` `TASK_NAME`）。要分开时任务名带上根，另说。
+- 替账户开「作为批处理作业登录」的权限：工具不改安全策略，安装说明写怎么做（R13）。
+- 腾讯云那台机器上的任何操作。
