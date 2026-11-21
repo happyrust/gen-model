@@ -462,6 +462,25 @@ impl WindowPlanCache {
         }
         Some(std::mem::replace(&mut cached.sets, Arc::new(bound)))
     }
+
+    fn remove_key(&mut self, key: &WindowPlanKey) -> Option<Arc<WindowPlanSets>> {
+        self.entries.remove(key).map(|cached| cached.sets)
+    }
+
+    fn forget_where(
+        &mut self,
+        mut predicate: impl FnMut(&WindowPlanSets) -> bool,
+    ) -> Vec<Arc<WindowPlanSets>> {
+        let matching: Vec<WindowPlanKey> = self
+            .entries
+            .iter()
+            .filter_map(|(key, cached)| predicate(&cached.sets).then(|| key.clone()))
+            .collect();
+        matching
+            .into_iter()
+            .filter_map(|key| self.entries.remove(&key).map(|cached| cached.sets))
+            .collect()
+    }
 }
 
 /// Issue #50：窗口计划缓存。规划器（`WindowRootSources::collect`）算出的 `plan_update(S→T)`
@@ -898,22 +917,34 @@ impl<'a> UnitDeltaProducer<'a> {
         // `window_plan_sets` 里同时写入，不会再出现「键是 B、输入是 A」。两端集合只在绑着打开它们的
         // 那张依赖会话表时复用（省掉 `generation_input` 的单库槽位乒乓逐出），否则只复用计划。
         let source_file = service.source_file(dbnum)?.to_path_buf();
-        let cached = cached_window_plan_sets(dbnum, &source_file, base_sesno, target_sesno);
+        let mut cached = cached_window_plan_sets(dbnum, &source_file, base_sesno, target_sesno);
         if let Some(plan) = &cached
             && let Some((base, target)) = plan
                 .inputs
                 .as_ref()
                 .and_then(CachedWindowInputs::generation_inputs)
         {
-            return Ok(Self {
-                service,
-                dbnum,
-                base_sesno,
-                target_sesno,
-                base,
-                target,
-                plan: plan.clone(),
-            });
+            if dependency_sessions_still_current(service, &base.dependency_sessions)
+                && dependency_sessions_still_current(service, &target.dependency_sessions)
+            {
+                return Ok(Self {
+                    service,
+                    dbnum,
+                    base_sesno,
+                    target_sesno,
+                    base,
+                    target,
+                    plan: plan.clone(),
+                });
+            }
+            // 所绑目录库等依赖会话已在磁盘前移：丢弃陈旧窗口缓存，重新打开两端 DbSet 并重算计划。
+            let stale_key = WindowPlanKey::new(dbnum, &source_file, base_sesno, target_sesno);
+            let evicted = window_plan_cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove_key(&stale_key);
+            drop(evicted);
+            cached = None;
         }
         let base = generation_input(service, dbnum, base_sesno)?;
         let target = generation_input(service, dbnum, target_sesno)?;
@@ -1792,6 +1823,23 @@ impl<V: Clone> DbnumLru<V> {
             .collect()
     }
 
+    /// 摘掉单条过期缓存（例如它打开的目录依赖库已前移），不计入按上限的逐出数。
+    fn remove_key(&mut self, key: &GenerationInputKey) -> Option<V> {
+        self.entries.remove(key).map(|(value, _)| value)
+    }
+
+    /// 按值条件摘掉所有过期条目（例如目录库前移后逐出所有打开过该目录库的 `GenerationInput`）。
+    fn forget_where(&mut self, mut predicate: impl FnMut(&V) -> bool) -> Vec<V> {
+        let keys: Vec<GenerationInputKey> = self
+            .entries
+            .iter()
+            .filter_map(|(key, (value, _))| predicate(value).then(|| key.clone()))
+            .collect();
+        keys.into_iter()
+            .filter_map(|key| self.entries.remove(&key).map(|(value, _)| value))
+            .collect()
+    }
+
     fn dbnum_count(&self) -> usize {
         self.entries
             .keys()
@@ -1851,6 +1899,65 @@ fn historical_input_cache() -> &'static HistoricalInputLru<GenerationInput> {
     HISTORICAL_INPUT_CACHE.get_or_init(HistoricalInputLru::with_configured_capacity)
 }
 
+/// 核对一份缓存 `GenerationInput` 通过 `E3dDbResolver` 懒开过的依赖库（CATA 等）
+/// 是否都还停在打开那刻的会话号上。先拷贝小表再放锁，绝不持锁做文件 I/O。
+fn dependency_sessions_match_current<F>(
+    dependency_sessions: &DependencySessions,
+    mut latest_session_of: F,
+) -> bool
+where
+    F: FnMut(u32, u32) -> Option<u32>,
+{
+    let snapshot: Vec<((u32, u32), u32)> = dependency_sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .map(|(&pair, &sesno)| (pair, sesno))
+        .collect();
+    snapshot
+        .into_iter()
+        .all(|((target_dbnum, dep_dbnum), opened_sesno)| {
+            latest_session_of(target_dbnum, dep_dbnum) == Some(opened_sesno)
+        })
+}
+
+/// 活服务（非冻结初始化快照）命中缓存 `GenerationInput` 时核对依赖库是否前移：
+/// `latest_source_version_of_file` 自带 `FileStamp` 缓存，文件未动时零盘读；一旦目录库
+/// 在 Paragon 等外部工具里保存了新会话，立即判过期并重建 `DbSet`，防止设计库会话不变时
+/// 复用旧 `DbSet` 里的陈旧目录句柄与元素缓存静默产出旧几何。
+fn dependency_sessions_still_current(
+    service: &E3dModelService,
+    dependency_sessions: &DependencySessions,
+) -> bool {
+    if service.generation_identity.is_some() {
+        return true;
+    }
+    dependency_sessions_match_current(dependency_sessions, |target_dbnum, dep_dbnum| {
+        let selected = service.dependency_file(target_dbnum, dep_dbnum)?;
+        crate::data_interface::model_source::latest_source_version_of_file(
+            dep_dbnum,
+            &selected.db_type,
+            &selected.path,
+        )
+        .ok()
+        .map(|version| version.sesno)
+    })
+}
+
+fn dependency_sessions_reference_any(
+    dependency_sessions: &DependencySessions,
+    dbnums: &BTreeSet<u32>,
+) -> bool {
+    if dbnums.is_empty() {
+        return false;
+    }
+    dependency_sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .keys()
+        .any(|(_, dep_dbnum)| dbnums.contains(dep_dbnum))
+}
+
 fn historical_input(
     service: &E3dModelService,
     dbnum: u32,
@@ -1862,6 +1969,12 @@ fn historical_input(
         source_sesno,
         generation_input_identity(service, dbnum),
     );
+    let value = historical_input_cache()
+        .get_or_build(key.clone(), || build_generation_input(service, dbnum, source_sesno))?;
+    if dependency_sessions_still_current(service, &value.dependency_sessions) {
+        return Ok(value);
+    }
+    historical_input_cache().forget_key(&key);
     historical_input_cache()
         .get_or_build(key, || build_generation_input(service, dbnum, source_sesno))
 }
@@ -1888,7 +2001,18 @@ fn generation_input(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get_touch(&key)
     {
-        return Ok(value);
+        if dependency_sessions_still_current(service, &value.dependency_sessions) {
+            return Ok(value);
+        }
+        let stale = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove_key(&key);
+        drop(stale);
+        drop(value);
+        log::info!(
+            "dbnum={dbnum} sesno={source_sesno} 生成输入缓存的依赖库会话已前移，丢弃陈旧 DbSet 重建"
+        );
     }
     let input = build_generation_input(service, dbnum, source_sesno)?;
     // 按库数上限（ADR-084，`model_generation_input_max_dbnums`，0 = 不限）：被替 / 被逐的那几份在锁外 drop。
@@ -2016,6 +2140,49 @@ pub(crate) fn forget_generation_input(dbnum: u32) -> usize {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .forget_dbnum(dbnum);
     removed.len()
+}
+
+/// 目录库前移后，主动逐出所有在其 `dependency_sessions` 里打开过这些目录库的
+/// `GENERATION_INPUT_CACHE` / `HISTORICAL_INPUT_CACHE` / `WINDOW_PLAN_CACHE` 条目。
+/// 被逐出的 `DbSet` 一律在缓存锁外 drop，释放旧目录句柄与元素缓存。
+pub(crate) fn forget_generation_inputs_for_catalogues(stale_catalogues: &[u32]) -> usize {
+    if stale_catalogues.is_empty() {
+        return 0;
+    }
+    let stale: BTreeSet<u32> = stale_catalogues.iter().copied().collect();
+    let mut dropped_total = 0usize;
+    if let Some(cache) = GENERATION_INPUT_CACHE.get() {
+        let removed: Vec<GenerationInput> = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forget_where(|input| {
+                dependency_sessions_reference_any(&input.dependency_sessions, &stale)
+            });
+        dropped_total += removed.len();
+        drop(removed);
+    }
+    if let Some(cache) = HISTORICAL_INPUT_CACHE.get() {
+        dropped_total += cache.forget_where(|input| {
+            dependency_sessions_reference_any(&input.dependency_sessions, &stale)
+        });
+    }
+    if let Some(cache) = WINDOW_PLAN_CACHE.get() {
+        let removed: Vec<Arc<WindowPlanSets>> = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forget_where(|sets| {
+                sets.inputs
+                    .as_ref()
+                    .and_then(|inputs| inputs.dependency_sessions.as_ref())
+                    .is_some_and(|(base, target)| {
+                        dependency_sessions_reference_any(base, &stale)
+                            || dependency_sessions_reference_any(target, &stale)
+                    })
+            });
+        dropped_total += removed.len();
+        drop(removed);
+    }
+    dropped_total
 }
 
 /// 释放模型生成输入缓存与窗口计划缓存里持有的 `DbSet`（共享盘失联 / 重挂时调用，
@@ -12461,5 +12628,62 @@ mod tests {
             service_hash,
             "DICT identity change must invalidate initialization_target_hash"
         );
+    }
+
+    #[test]
+    fn dependency_sessions_match_current_detects_moved_or_unreadable_catalogue() {
+        let sessions: DependencySessions = Arc::new(std::sync::Mutex::new(BTreeMap::from([
+            ((8000, 5052), 192),
+            ((8000, 7000), 274),
+        ])));
+        assert!(dependency_sessions_match_current(
+            &sessions,
+            |target, dep| match (target, dep) {
+                (8000, 5052) => Some(192),
+                (8000, 7000) => Some(274),
+                _ => None,
+            }
+        ));
+        assert!(
+            !dependency_sessions_match_current(&sessions, |target, dep| match (target, dep) {
+                (8000, 5052) => Some(193),
+                (8000, 7000) => Some(274),
+                _ => None,
+            }),
+            "CATA 5052 前移 192->193 必须把缓存 DbSet 判过期"
+        );
+        assert!(
+            !dependency_sessions_match_current(&sessions, |target, dep| match (target, dep) {
+                (8000, 5052) => None,
+                (8000, 7000) => Some(274),
+                _ => None,
+            }),
+            "依赖目录库不可读时不能继续复用旧缓存"
+        );
+        let empty: DependencySessions = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        assert!(dependency_sessions_match_current(&empty, |_, _| None));
+    }
+
+    #[test]
+    fn dbnum_lru_remove_key_and_forget_where_evict_stale_catalogue_entries_only() {
+        let mut lru: DbnumLru<DependencySessions> = DbnumLru::new();
+        let deps_8000: DependencySessions =
+            Arc::new(std::sync::Mutex::new(BTreeMap::from([((8000, 5052), 192)])));
+        let deps_7998: DependencySessions =
+            Arc::new(std::sync::Mutex::new(BTreeMap::from([((7998, 7000), 274)])));
+        let key_8000 = (8000, 1174, "ams8000_0001".to_string());
+        let key_7998 = (7998, 661, "ams7998_0001".to_string());
+        lru.insert(key_8000.clone(), deps_8000, 0);
+        lru.insert(key_7998.clone(), deps_7998, 0);
+
+        let stale = BTreeSet::from([5052]);
+        let evicted = lru.forget_where(|deps| dependency_sessions_reference_any(deps, &stale));
+        assert_eq!(evicted.len(), 1);
+        assert!(lru.get_touch(&key_8000).is_none(), "引用 5052 的 8000 缓存应被逐出");
+        assert!(lru.get_touch(&key_7998).is_some(), "未引用 5052 的 7998 缓存应保留");
+
+        assert!(lru.remove_key(&key_7998).is_some());
+        assert!(lru.remove_key(&key_7998).is_none());
+        assert_eq!(lru.dbnum_count(), 0);
     }
 }
