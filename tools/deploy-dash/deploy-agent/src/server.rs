@@ -186,6 +186,8 @@ pub(crate) struct Site {
     stack_tail: Mutex<FileTail>,
     /// 服务守护（规范 045）：泵每拿到一份快照问它一次，这个站点的执行任务（[`watchdog_exec`]）照它说的交任务。
     watchdog: Mutex<Watchdog>,
+    /// 存 `watchdog.json` 一次一个：执行任务和开关、恢复的接口都会存，后存的那份不能被先存的盖掉。
+    watchdog_save: tokio::sync::Mutex<()>,
 }
 
 impl Site {
@@ -208,6 +210,7 @@ impl Site {
             submit: tokio::sync::Mutex::new(()),
             stack_tail: Mutex::new(FileTail::new(site_paths::stack_log_dir(&root))),
             watchdog: Mutex::new(watchdog),
+            watchdog_save: tokio::sync::Mutex::new(()),
             root,
         }
     }
@@ -1216,6 +1219,7 @@ fn job_outcome(info: &proto::JobInfo) -> (bool, String) {
 /// 守护要存盘的东西（开关、暂停、最近的记录）变了就写 `run\gui\watchdog.json`（规范 045 Q7）。
 /// 写不进去记一行代理日志，下次再变时连同这次的一起写。
 async fn save_watchdog(sh: &Shared, site: &Site) {
+    let _one = site.watchdog_save.lock().await;
     let saved = {
         let mut w = lock(&site.watchdog);
         if !w.take_dirty() {
@@ -1230,6 +1234,44 @@ async fn save_watchdog(sh: &Shared, site: &Site) {
         Err(e) => format!("存盘时出了异常：{e}"),
     };
     sh.agent_log(LogLevel::Error, format!("{}服务守护：{err}", site.tag()));
+}
+
+/// `GET /v1/watchdog`：快照里那一节，外加最近 20 次自动重启（新的在前）。
+fn h_watchdog(site: &Site) -> Response {
+    let view = lock(&site.watchdog).view(Instant::now());
+    json(200, &view.response(AGENT_VERSION))
+}
+
+/// `PUT /v1/watchdog`：开关。关了再开，暂停都清掉（规范 Q5）。存完盘、记了审计 `watchdog.set`、重发了快照才回，回的和 `GET` 一样。
+async fn h_watchdog_set(sh: &Arc<Shared>, site: &Site, req: &Request) -> Response {
+    let body = match parse_body::<proto::WatchdogSetRequest>(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    lock(&site.watchdog).set_enabled(body.enabled);
+    sh.audit(req, "watchdog.set", serde_json::json!({ "enabled": body.enabled }), None, None, "ok");
+    sh.agent_log(LogLevel::Info, format!("{}服务守护{}", site.tag(), if body.enabled { "打开了" } else { "关掉了" }));
+    save_watchdog(sh, site).await;
+    sh.publish(site);
+    h_watchdog(site)
+}
+
+/// `POST /v1/watchdog/resume`：恢复一个暂停了的服务，窗口里的次数从头数（规范 Q5）。服务名不认识回 400；
+/// 没暂停回 200、什么都不改，审计结果记 `not_paused`。
+async fn h_watchdog_resume(sh: &Arc<Shared>, site: &Site, req: &Request) -> Response {
+    let svc = match parse_body::<proto::WatchdogResumeRequest>(req) {
+        Ok(b) if b.service.index().is_some() => b.service,
+        Ok(_) => return err(400, code::BAD_REQUEST, "service 只认 database、backend、rs_server、frontend"),
+        Err(r) => return r,
+    };
+    let resumed = lock(&site.watchdog).resume(svc);
+    sh.audit(req, "watchdog.resume", serde_json::json!({ "service": svc }), None, None, if resumed { "ok" } else { "not_paused" });
+    if resumed {
+        sh.agent_log(LogLevel::Info, format!("{}服务守护：恢复了{}的自动重启", site.tag(), svc.title()));
+        save_watchdog(sh, site).await;
+        sh.publish(site);
+    }
+    h_watchdog(site)
 }
 
 async fn accept_loop(
@@ -1404,6 +1446,9 @@ fn allowed(segs: &[&str]) -> Option<&'static str> {
         | ["v1", "debug", "fixture"] => "POST",
         ["v1", "services", "upload"] => "PUT",
         ["v1", "config", "project"] | ["v1", "config", "services"] => "PUT",
+        // 服务守护（规范 045）
+        ["v1", "watchdog"] => "GET, PUT",
+        ["v1", "watchdog", "resume"] => "POST",
         // 自动升级（设计第 4 节）
         ["v1", "upgrade", "inventory"] | ["v1", "upgrade", "history"] | ["v1", "upgrade", "sessions", _] => "GET",
         ["v1", "upgrade", "nonce"] | ["v1", "upgrade", "sessions"] => "POST",
@@ -1470,6 +1515,9 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         ("POST", ["v1", "jobs", id, "cancel"]) => h_job_cancel(sh, site, &req, id),
         ("POST", ["v1", "queue", "pause"]) => h_queue(sh, site, &req, false).await,
         ("POST", ["v1", "queue", "resume"]) => h_queue(sh, site, &req, true).await,
+        ("GET", ["v1", "watchdog"]) => h_watchdog(site),
+        ("PUT", ["v1", "watchdog"]) => h_watchdog_set(sh, site, &req).await,
+        ("POST", ["v1", "watchdog", "resume"]) => h_watchdog_resume(sh, site, &req).await,
         ("GET", ["v1", "dbnums"]) => h_dbnums(site).await,
         ("GET", ["v1", "rooms"]) => h_rooms(sh, site, &req).await,
         ("GET", ["v1", "config"]) => h_config(sh, site).await,
@@ -2592,6 +2640,8 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
         "services.push",
         "fs.probe",
         "refresh",
+        // 服务守护（规范 045）：快照里有 `watchdog` 一节，有开关和恢复的接口。守护每个站点各有一份，哪个站点都报。
+        proto::CAP_WATCHDOG,
         // 自动升级（设计 4.1）：有这一项 = 代理有 /v1/upgrade/* 的端点；开没开看 inventory 的 enabled。
         proto::CAP_UPGRADE,
         // 交清单时只要「这次真要换、盘上又没有」的内容（设计 4.4）。面板看到它才敢直接交整份清单。

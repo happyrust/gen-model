@@ -790,11 +790,14 @@ async fn no_auth_opens_only_reads_and_sends_no_cors_headers() {
     assert_eq!(r.status, 200, "{}", r.body);
     assert!(r.header("Access-Control-Allow-Origin").is_none(), "免令牌模式不给跨源");
     assert_eq!(call(addr, "GET", "/v1/info", None, None, None).await.status, 200);
+    assert_eq!(call(addr, "GET", "/v1/watchdog", None, None, None).await.status, 200, "守护的样子也是只读查看");
 
     for (m, path, body) in [
         ("POST", "/v1/jobs", r#"{"kind":"doctor"}"#),
         ("POST", "/v1/refresh", "{}"),
         ("PUT", "/v1/config/services", "{}"),
+        ("PUT", "/v1/watchdog", r#"{"enabled":false}"#),
+        ("POST", "/v1/watchdog/resume", r#"{"service":"backend"}"#),
         ("POST", "/v1/services/upgrade", "{}"),
         ("POST", "/v1/upgrade/sessions", "{}"),
     ] {

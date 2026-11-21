@@ -468,7 +468,13 @@ async fn no_auth_mode_treats_site_paths_like_plain_ones() {
     assert_eq!(get(addr, &format!("/v1/sites/{MOCK_SITE}/fs/probe?path={dir}")).await.status, 200, "带了令牌照常能用");
 
     // 写接口照旧要令牌
-    for (m, path, body) in [("POST", "jobs", r#"{"kind":"doctor"}"#), ("POST", "refresh", "{}"), ("PUT", "config/services", "{}")] {
+    for (m, path, body) in [
+        ("POST", "jobs", r#"{"kind":"doctor"}"#),
+        ("POST", "refresh", "{}"),
+        ("PUT", "config/services", "{}"),
+        ("PUT", "watchdog", r#"{"enabled":false}"#),
+        ("POST", "watchdog/resume", r#"{"service":"backend"}"#),
+    ] {
         let r = call(addr, m, &format!("/v1/sites/{MOCK_SITE}/{path}"), None, Some(body)).await;
         assert_eq!(r.outcome(), want(401, proto::error_code::UNAUTHORIZED), "{m} {path}");
     }
@@ -835,6 +841,12 @@ async fn registered_sites_run_side_by_side() {
     let kept: Vec<String> = plain.caps.iter().filter(|c| !default_only.contains(&c.as_str())).cloned().collect();
     assert_eq!(at_a.caps, kept, "别的能力和默认站点一样（都是模拟后端）");
     assert!(plain.caps.iter().any(|c| c == proto::CAP_SITES) && at_a.caps.iter().any(|c| c == proto::CAP_SITES));
+    // 守护每个站点各一份：哪个站点都报能力；带着站点 A 关掉开关，默认站点的不跟着变
+    assert!(at_a.caps.iter().any(|c| c == proto::CAP_WATCHDOG), "{:?}", at_a.caps);
+    let r = call(addr, "PUT", &format!("{pa}/watchdog"), Some(TOKEN), Some(r#"{"enabled":false}"#)).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(!get(addr, &format!("{pa}/watchdog")).await.json::<proto::WatchdogResponse>().view.enabled);
+    assert!(get(addr, "/v1/watchdog").await.json::<proto::WatchdogResponse>().view.enabled, "默认站点的开关不跟着变");
 
     // 关掉再起（同一个根）：各站点读回自己的任务和任务输出，编号各自接着编；登记表还是一个字节不动
     h.shutdown().await;

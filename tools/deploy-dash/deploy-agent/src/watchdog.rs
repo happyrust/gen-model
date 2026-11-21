@@ -235,6 +235,11 @@ impl View {
             .collect();
         proto::WatchdogView { enabled: self.enabled, services }
     }
+
+    /// `GET` / `PUT /v1/watchdog`、`POST /v1/watchdog/resume` 的应答：快照那一节，外加最近的记录（新的在前）。
+    pub fn response(&self, agent_version: &str) -> proto::WatchdogResponse {
+        proto::WatchdogResponse { schema: proto::SCHEMA, agent_version: agent_version.into(), view: self.wire(), recent: self.recent.iter().rev().map(Record::wire).collect() }
+    }
 }
 
 /// `<站点根>\run\gui\watchdog.json` 的内容（规范 Q7）。窗口里的次数不存，代理重启以后从头数。
@@ -1187,6 +1192,9 @@ mod tests {
         }
         let ids: Vec<u64> = w.view(c.at(30).mono).recent.iter().map(|r| r.job_id).collect();
         assert_eq!(ids, (5..25).collect::<Vec<u64>>());
+        let resp = w.view(c.at(30).mono).response("0.1.0");
+        assert_eq!(resp.recent.iter().map(|r| r.job_id).collect::<Vec<u64>>(), (5..25).rev().collect::<Vec<u64>>(), "应答里新的在前");
+        assert_eq!((resp.schema, resp.agent_version.as_str(), resp.view.enabled, resp.view.services.len()), (proto::SCHEMA, "0.1.0", true, 4));
         let mut saved = w.saved();
         saved.recent.extend(saved.recent.clone());
         let r = Watchdog::restore(WatchdogConfig::default(), saved);
