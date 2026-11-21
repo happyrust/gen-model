@@ -1,4 +1,4 @@
--- 登记: G05 | 语义: EQ-RM 下建两个 SUBE（SUBE-A、SUBE-B），各带一个 60 立方的 BOX，都在 R201-P2 墙板内 | expected_net: created | restore 搭档: room/sibling_sube_restore.mac
+-- 登记: G01 | 语义: EQ-RM 下建两个 SUBE（SUBE-A、SUBE-B），各带一个 60 立方的 BOX，都在 R201-P2 墙板内 | expected_net: added | restore 搭档: room/sibling_sube_restore.mac
 --
 -- 为什么：EQ-RM 是交付单元（EQUI），SUBE 不是生成根。restore 一次保存删掉两个 SUBE，不排删除清理，
 --   走 EQ-RM 整根重生成：刷盘时按单元退掉两个 BOX 的几何行和房间边。同一个生成根下两条删除清理
