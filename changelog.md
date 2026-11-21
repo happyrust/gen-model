@@ -12,8 +12,8 @@
     （`helper::deleted_geometry_members_under_on`），和请求节点一起交给 `delete_inst_relate_subtree`，房间边随之清掉。
     只收 `deleted = true` 的，同一窗口里挪走的活构件不动。
   - 找的范围是请求节点加上覆盖它的生成根。墓碑按生成根整根删几何：同一窗口里同一根下有两棵被删的子树时
-    （比如一台 EQUI 下的两个 SUBE 各带几何体），第一条清理的墓碑会把第二棵的行一起删掉，轮到第二条时按 `anc` 已经
-    找不回它的子件。
+    （比如没删的 STRU 下两个 FRMW 各带一块 PANE，两条清理都解到 STRU），第一条清理的墓碑会把第二棵的行一起删掉，
+    轮到第二条时按 `anc` 已经找不回它的子件。EQUI 下删 SUBE 不走这条路：EQUI 是交付单元，删成员是整根重生成。
   - 没用 `pe.owner` 找：那一列没有索引，大库上会整表扫。
 - **套件同批**：`scripts/e3d/increment_suite/room/member_move_apply.mac` 把 EQ-RM 移进 R202 时高度保持 U 6580。原来写
   U 1000，设备落在 R210 / R310，进不了 6430–6870 那层的 R202，用例期望的「R201 → R202」在几何上不可能。
@@ -25,8 +25,12 @@
     `deleted_members_under_the_generation_root_cover_sibling_subtrees`；`cargo check --lib` 通过；改动行 rustfmt 无差异。
   - 在增量套件的 AMS 私有副本和单独起的后端上（不是正式站点）换修复版复测：A01-bran-copy、A01-bran-del-member、
     G01-room-member、A02-equi-copy、A01-delete-box、A01-bran-add-member 六条、共 12 条腿，房间边逐条与整库重算一致。
-    那一版只按请求节点找；范围扩到生成根之后没再跑真机：扩大的部分只多清已删构件的边，整库重算里本来就没有这些边。
-    「同一根下两棵被删子树」只由单测看住。
+    那一版只按请求节点找。
+  - 范围扩到生成根之后，同一套环境补了两条用例（`scripts/e3d/increment_suite/room/sibling_*.mac`，还没登记进
+    `suite-manifest.json`）：
+    - G06：没删的 STRU 下一次删掉两个 FRMW。只按请求节点找的那一版，还原后增量结果比整库重算多一条边
+      （4568 / 4567，第二块 PANE 在 R201 的边）；连根一起找之后两边都是 4567。
+    - G05：EQ-RM 下一次删掉两个 SUBE。走整根重生成，两版都与整库重算一致，留作对照。
 
 ### Spec 045 Phase 3：AMS 落盘站点真机跑完（T027–T033）
 
