@@ -397,6 +397,16 @@ pub(crate) fn plan_totals_line(report: &IncrementReport) -> String {
 /// 就是这形状）。与 e3d-model 的 `is_placement_only` 是两个问题：那个问「除了摆放还动了别的没有」，
 /// 这个问「动的全是不影响模型的属性吗」。
 pub(crate) fn change_metadata_tier(diff: &ElementDiff) -> Option<NoModelTier> {
+    change_metadata_tier_with_uda(diff, None)
+}
+
+/// [`change_metadata_tier`] 的带 UDA 字典版（GitHub #331）：在原有四条结构门与两票基础上，
+/// 经 [`crate::data_interface::model_impact::metadata_only_tier_with_uda`] 放行字典明确定义为
+/// 非数值型的 `:Name` UDA（如 `TEXT`/`WORD`/`LOG`/`REF`）；数值型 UDA（如 `:HXYsize`）与未知 UDA 照旧保守拒放。
+pub(crate) fn change_metadata_tier_with_uda(
+    diff: &ElementDiff,
+    uda_catalog: Option<&e3d_io::uda_catalog::UdaCatalog>,
+) -> Option<NoModelTier> {
     if diff.type_changed.is_some()
         || diff.owner_changed.is_some()
         || diff.members.is_some()
@@ -404,8 +414,9 @@ pub(crate) fn change_metadata_tier(diff: &ElementDiff) -> Option<NoModelTier> {
     {
         return None;
     }
-    crate::data_interface::model_impact::metadata_only_tier(
+    crate::data_interface::model_impact::metadata_only_tier_with_uda(
         diff.attributes.iter().map(String::as_str),
+        uda_catalog,
     )
 }
 
@@ -431,7 +442,15 @@ pub(crate) fn change_is_metadata_only(diff: &ElementDiff) -> bool {
 /// `None`（门没放行）不归这里管——那样的候选本就该做种子。戳的名单只有 e3d-model 那一份
 /// （[`crate::data_interface::model_impact::attribute_is_cache_stamp`]），这里不点名。
 pub(crate) fn metadata_only_change_seeds_no_root(diff: &ElementDiff) -> bool {
-    match change_metadata_tier(diff) {
+    metadata_only_change_seeds_no_root_with_uda(diff, None)
+}
+
+/// [`metadata_only_change_seeds_no_root`] 的带 UDA 字典版（GitHub #331）。
+pub(crate) fn metadata_only_change_seeds_no_root_with_uda(
+    diff: &ElementDiff,
+    uda_catalog: Option<&e3d_io::uda_catalog::UdaCatalog>,
+) -> bool {
+    match change_metadata_tier_with_uda(diff, uda_catalog) {
         Some(NoModelTier::MetadataOnly) | Some(NoModelTier::UnreadAttribute) => !diff
             .attributes
             .iter()
@@ -1523,6 +1542,7 @@ impl WindowRootSources {
         // GitHub #76：放行的候选里，变了的属性**不带戳**的那些不做祖先闭包的种子（`metadata_only_change_seeds_no_root`）
         // ——它所在的根不再因它进 `regen`，按 `advance` 走。带戳的照旧做种子（2026-09-17 那条前置不碰）。
         let unseeded = std::cell::RefCell::new(BTreeSet::<(u32, u32)>::new());
+        let uda_catalog = target.uda_catalog().map(Arc::as_ref);
         let plan = if crate::options::model_skip_metadata_only_changes() {
             plan_update_with(
                 base,
@@ -1530,13 +1550,13 @@ impl WindowRootSources {
                 &window,
                 PlanLimits::default(),
                 |diff: &ElementDiff| {
-                    let tier = change_metadata_tier(diff);
+                    let tier = change_metadata_tier_with_uda(diff, uda_catalog);
                     if let (Some(tier), Some(key)) = (
                         tier,
                         crate::data_interface::task_change_list::parse_refno_key(&diff.refno),
                     ) {
                         tiers.borrow_mut().insert(key, tier);
-                        if metadata_only_change_seeds_no_root(diff) {
+                        if metadata_only_change_seeds_no_root_with_uda(diff, uda_catalog) {
                             unseeded.borrow_mut().insert(key);
                         }
                     }
@@ -5980,8 +6000,8 @@ mod tests {
             .find(concat!("plan_update_", "with("))
             .expect("开着走 plan_update_with");
         let predicate = gate
-            .find(concat!("change_metadata_", "tier(diff)"))
-            .expect("谓词必须是本文件的 change_metadata_tier");
+            .find(concat!("change_metadata_", "tier_with_uda(diff, uda_catalog)"))
+            .expect("谓词必须是本文件的 change_metadata_tier_with_uda");
         let off = gate
             .find(concat!("plan_update(", "base, target, &window)"))
             .expect("关着逐位走 plan_update");
@@ -6005,7 +6025,7 @@ mod tests {
             .expect("owner_chain_t follows predicate")
             .0;
         assert!(
-            predicate_body.contains(concat!("model_impact::metadata_", "only_tier(")),
+            predicate_body.contains(concat!("model_impact::metadata_", "only_tier_with_uda(")),
             "属性名单与分档只有 model_impact 那一份"
         );
         for structural in ["type_changed", "owner_changed", "members", "opaque"] {
