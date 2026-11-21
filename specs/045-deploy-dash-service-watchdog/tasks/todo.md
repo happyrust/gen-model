@@ -274,9 +274,9 @@
   - **Verify**: Rust 测试：四种组合各一条；转义；没有密码。
   - **Files**: `deploy-agent/src/install.rs`
   - **Depends**: T217 · **Size**: M
-  - 实际：`install.rs:303` `TaskKind`（`Boot { store_password }`、`Logon`）、`:312` `task_args`（`agent_args` 加 `--quiet-if-running`）、`:321` `task_xml(kind, user, exe, args, workdir)`、`:909` `xml_escape`。XML 用 1.2 版、声明 UTF-16，元素顺序照任务计划程序导出的样子；账户名由调用方传进来（T221 在提权前取）。「四种组合」只有三种有意义：计划 2.6 里登录型只用交互令牌，「登录型又存密码」没有用处，类型上写不出来。测试 3 个：三种各自的触发器、登录方式和共同设置；账户名、路径、参数里的 `&`、`'`、`<`、`"` 都转义，没有 `<Password>`；Windows 上把三份 XML 交给任务计划程序自己的解析器（`Schedule.Service` 的 `NewTask(0).XmlText`，只解析、不注册）读一遍，读回的触发器类型、每 5 分钟、不写时长、登录方式、不提权、IgnoreNew、电池、补跑、PT0S、优先级 4、命令和参数都和原文一样。顺带发现：无界面代理 `deploy-dash-agent.exe` 不认 `--agent`，它自己装的登录自启一起就退；改成认（不做什么），单独提交 07dc3aa67。代理库 387 个、面板 203 + 180 个测试全过。
+  - 实际：`install.rs:303` `TaskKind`（`Boot { store_password }`、`Logon`）、`:312` `task_args`（`agent_args` 加 `--quiet-if-running`）、`:321` `task_xml(kind, user, exe, args, workdir)`、`:909` `xml_escape`。XML 用 1.2 版、声明 UTF-16，元素顺序照任务计划程序导出的样子；账户名由调用方传进来（T221 在提权前取）。「四种组合」只有三种有意义：计划 2.6 里登录型只用交互令牌，「登录型又存密码」没有用处，类型上写不出来。测试 3 个：三种各自的触发器、登录方式和共同设置；账户名、路径、参数里的 `&`、`'`、`<`、`"` 都转义，没有 `<Password>`；Windows 上把三份 XML 交给任务计划程序自己的解析器（`Schedule.Service` 的 `NewTask(0).XmlText`，只解析、不注册）读一遍，读回的触发器类型、每 5 分钟、不写时长、登录方式、不提权、IgnoreNew、电池、补跑、PT0S、优先级 4、命令和参数都和原文一样。顺带发现：无界面代理 `deploy-dash-agent.exe` 不认 `--agent`，它自己装的登录自启一起就退；改成认（不做什么），单独提交 07dc3aa67。代理库 387 个、面板 203 + 180 个测试全过。之后补了注册触发器（73c242760）：开机、登录触发器上的「每 5 分钟」要到下次开机、登录才开始算，装好到那时之间没人看着；加一个注册时触发、同样每 5 分钟的触发器，装好就起一次，这一次也就是 T221 的试跑。任务计划程序读回的触发器是「8 或 9 PT5M、7 PT5M」。
 
-- [ ] **T220 — `install-boot-start`：预览和三个入口（R4、P20）**
+- [x] **T220 — `install-boot-start`：预览和三个入口（R4、P20）**
   - **Acceptance**:
     - 不带 `--apply`：只打印要做的事和要跑的脚本（照 `open-firewall`），什么都不改；`nothing_runs_without_apply` 把它加进去。
     - 打印里写清：要管理员确认一次；不存密码时要「作为批处理作业登录」的权限；工程在网络上时用 `--store-password`；会换掉登录自启。
@@ -285,6 +285,7 @@
   - **Verify**: Rust 测试（预览文本、路径检查）。
   - **Files**: `deploy-agent/src/install.rs`、`deploy-agent/src/bin/deploy-agent-dev.rs`、`deploy-dash/src/headless_agent.rs`、`deploy-dash/src/main.rs`
   - **Depends**: T219 · **Size**: M
+  - 实际：`install.rs` 在 `task_xml` 后面加「开机自启」一节。`boot_path_warnings`（`:453`）看安装根和 `stack.toml` 里所有字符串：`\\`、`//`、`\\?\UNC\`，还有 `canonical_root` 去掉前缀后剩下的 `UNC\`，算网络共享；`\\?\D:` 算本地；`X:` 开头的问 `sys::is_network_drive`（`GetDriveTypeW`）是不是映射的网络盘；`stack.toml` 读不懂就只看安装根。只提醒、不拦：网络共享建议 `--store-password`；映射盘的盘符开机时就没有，存密码也没用，提示改写成 `\\服务器\共享\…`。`boot_start_script`（`:474`）在提权的 Windows PowerShell 里跑：同名 `Register-ScheduledTask -Xml` 换掉登录型；删启动文件夹里的快捷方式；等注册时起的那一次跑完，读 `LastTaskResult`。2.5 秒还没起就自己 `Start-ScheduledTask`，至少等 4 秒、最多 10 秒。这个任务起的代理还在跑时不试：IgnoreNew 下试也试不到新装的。`--store-password` 时弹 `Get-Credential`，密码只在那个进程里交给 `Register-ScheduledTask`。`install_boot_start_preview`（`:566`）打印要做的事、脚本、注意事项和路径提示。`install_boot_start`（`:640`）在提权前取账户名和启动文件夹的快捷方式：账户名用 `sys::current_user`（`GetUserNameExW`，拿不到退到 USERDOMAIN\USERNAME），快捷方式按 `%APPDATA%` 推。`--apply` 这一步先返回 `Outcome::Manual`，把脚本交给人在管理员窗口里跑；T221 接上提权执行。三个入口加 `install-boot-start` 和 `--store-password`（只给它，别处给了报错），`--help` 里有。测试：脚本内容；预览文字（两种账户方式、有无路径提示）；路径检查；用 Windows PowerShell 5.1 的 `Parser::ParseInput` 解析生成的两份脚本，没有语法错（先确认过它对残缺的脚本会报错）；`nothing_runs_without_apply` 把它加进去；三个入口的参数测试各 1 个。代理 393 个（解析测试是后加的，单独跑过）、面板 204 + 181 个测试全过。带界面的 exe 重编（04:38），用它实际打了一遍预览（临时根，不带 `--apply`）。提交 aff7ef3f9。
 
 - [ ] **T221 — `install-boot-start --apply`：提权、试跑、清快捷方式（R13、P17–P19）**
   - **Acceptance**:
