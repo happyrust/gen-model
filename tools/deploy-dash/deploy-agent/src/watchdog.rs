@@ -328,6 +328,11 @@ impl Watchdog {
         self.enabled
     }
 
+    /// 守护交的、还没结束的任务号。
+    pub fn pending_job(&self) -> Option<u64> {
+        self.pending.map(|(_, id)| id)
+    }
+
     /// 看一份样本，说这一轮要做什么。一轮最多一个 `Restart`，按起的顺序先起前面的。
     pub fn observe(&mut self, sample: &Sample, now: &Now) -> Vec<Action> {
         for v in &sample.services {
@@ -340,7 +345,8 @@ impl Watchdog {
             self.calm();
             return out;
         }
-        let mut chose = self.submitting.is_some();
+        // 上一个守护任务的结果没回来之前不交下一个：那个结果要记到它自己的记录上
+        let mut chose = self.submitting.is_some() || self.pending.is_some();
         for (i, svc) in SvcName::ALL.into_iter().enumerate() {
             let view = sample.services.iter().find(|s| s.svc == svc);
             let gone = view.is_some_and(SvcView::gone);
@@ -835,6 +841,21 @@ mod tests {
         assert_eq!(w.finished(1, true, "已起好", &c.at(8)), Some(SvcName::RsServer));
         let rs_back = sample(gone(healthy(), SvcName::Frontend));
         assert_eq!(restarts(&w.observe(&rs_back, &c.at(10))), vec![SvcName::Frontend]);
+    }
+
+    #[test]
+    fn the_next_restart_waits_until_the_last_ones_result_is_in() {
+        let c = clock();
+        let mut w = Watchdog::new(quick());
+        let down = sample(gone(gone(healthy(), SvcName::RsServer), SvcName::Frontend));
+        assert_eq!(restarts(&w.observe(&down, &c.at(0))), vec![SvcName::RsServer]);
+        w.started(SvcName::RsServer, 1, Some(103), &c.at(0));
+        assert_eq!(w.pending_job(), Some(1));
+        let rs_back = sample(gone(healthy(), SvcName::Frontend));
+        assert!(w.observe(&rs_back, &c.at(2)).is_empty(), "任务已经不在跑了、结果还没回来：先不交下一个");
+        assert_eq!(w.finished(1, true, "已起好", &c.at(3)), Some(SvcName::RsServer));
+        assert_eq!(w.pending_job(), None);
+        assert_eq!(restarts(&w.observe(&rs_back, &c.at(4))), vec![SvcName::Frontend]);
     }
 
     #[test]

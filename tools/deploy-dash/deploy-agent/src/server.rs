@@ -610,11 +610,11 @@ impl Shared {
     }
 
     /// 一份新快照之后问一次守护（规范 045）：要做的事交给这个站点的执行任务（[`watchdog_exec`]），这里不等锁、不碰盘。
-    fn ask_watchdog(&self, site: &Site, todo: &tokio_mpsc::UnboundedSender<watchdog::Action>) {
+    fn ask_watchdog(&self, site: &Site, todo: &tokio_mpsc::UnboundedSender<WatchdogTodo>) {
         let Some(sample) = sample_of(site) else { return };
         let actions = lock(&site.watchdog).observe(&sample, &watchdog_now());
         for a in actions {
-            let _ = todo.send(a);
+            let _ = todo.send(WatchdogTodo::Act(a));
         }
     }
 
@@ -1017,7 +1017,7 @@ fn open_watchdog(cfg: &AgentConfig, root: &Path) -> (Watchdog, Option<String>) {
 
 async fn pump(sh: Arc<Shared>, site: Arc<Site>, mut stream: EventStream, mut shutdown: watch::Receiver<bool>) {
     let (watchdog_tx, watchdog_rx) = tokio_mpsc::unbounded_channel();
-    tokio::spawn(watchdog_exec(sh.clone(), site.clone(), watchdog_rx, shutdown.clone()));
+    let watchdog_task = tokio::spawn(watchdog_exec(sh.clone(), site.clone(), watchdog_rx, shutdown.clone()));
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut ticks = 0u64;
@@ -1026,15 +1026,20 @@ async fn pump(sh: Arc<Shared>, site: Arc<Site>, mut stream: EventStream, mut shu
             ev = stream.recv() => {
                 let Some(ev) = ev else { break };
                 let mut sampled = matches!(ev, BackendEvent::Snapshot(_));
+                let mut ended = matches!(ev, BackendEvent::JobFinished { .. });
                 let mut dirty = sh.apply(&site, ev);
                 // 同一轮采样的快照、指标、后端任务一起到：攒 30 毫秒再发布，seq 只加一次
                 tokio::time::sleep(Duration::from_millis(30)).await;
                 while let Some(ev) = stream.try_recv() {
                     sampled |= matches!(ev, BackendEvent::Snapshot(_));
+                    ended |= matches!(ev, BackendEvent::JobFinished { .. });
                     dirty |= sh.apply(&site, ev);
                 }
                 if dirty {
                     sh.publish(&site);
+                }
+                if sampled || ended {
+                    let _ = watchdog_tx.send(WatchdogTodo::Settle);
                 }
                 if sampled {
                     sh.ask_watchdog(&site, &watchdog_tx);
@@ -1063,6 +1068,8 @@ async fn pump(sh: Arc<Shared>, site: Arc<Site>, mut stream: EventStream, mut shu
             }
         }
     }
+    drop(watchdog_tx);
+    let _ = watchdog_task.await;
 }
 
 /// 守护看的样本：最新一份快照里四个服务的启用、状态、原因码、进程号，加上这个站点正在跑的任务。还没采到快照是 `None`。
@@ -1084,28 +1091,40 @@ fn watchdog_now() -> watchdog::Now {
     watchdog::Now { mono: Instant::now(), wall: timefmt::now_iso() }
 }
 
-/// 守护的执行任务，一个站点一个，跟着泵起（规范 045）：泵把判定要做的事交过来，这里探锁、拿提交锁、交任务，发通知、写日志、记审计。
-/// 泵停了（站点收掉、代理要退）通道就断了，这里做完手上这件也停。
-async fn watchdog_exec(sh: Arc<Shared>, site: Arc<Site>, mut todo: tokio_mpsc::UnboundedReceiver<watchdog::Action>, shutdown: watch::Receiver<bool>) {
-    while let Some(action) = todo.recv().await {
+/// 泵交给守护执行任务（[`watchdog_exec`]）的事。
+enum WatchdogTodo {
+    /// 判定说这一轮要做的事。
+    Act(watchdog::Action),
+    /// 来了一份快照，或者有任务结束了：核一下守护交的任务结束没有（[`settle_watchdog`]）。
+    Settle,
+}
+
+/// 守护的执行任务，一个站点一个，跟着泵起（规范 045）：泵把判定要做的事交过来，这里探锁、拿提交锁、交任务，发通知、写日志、记审计；
+/// 守护交的任务结束了把结果交回判定。每做完一件，要存盘的东西变了就存。
+/// 泵停了（站点收掉、代理要退）就不再有新的事，这里做完手上这件、再存一次盘也停；泵等它停了才算停完。
+async fn watchdog_exec(sh: Arc<Shared>, site: Arc<Site>, mut todo: tokio_mpsc::UnboundedReceiver<WatchdogTodo>, shutdown: watch::Receiver<bool>) {
+    while let Some(item) = todo.recv().await {
         if *shutdown.borrow() {
             break;
         }
-        match action {
-            watchdog::Action::Restart { svc, pid, why } => watchdog_restart(&sh, &site, svc, pid, why).await,
-            watchdog::Action::Remind { svc, why } => {
+        match item {
+            WatchdogTodo::Settle => settle_watchdog(&sh, &site),
+            WatchdogTodo::Act(watchdog::Action::Restart { svc, pid, why }) => watchdog_restart(&sh, &site, svc, pid, why).await,
+            WatchdogTodo::Act(watchdog::Action::Remind { svc, why }) => {
                 sh.agent_log(LogLevel::Warn, format!("{}服务守护：{why}", site.tag()));
                 site.notify(NoticeKind::Warning, format!("{}没有自动重启", svc.title()), why);
                 sh.publish(&site);
             }
-            watchdog::Action::Pause { svc, why } => {
+            WatchdogTodo::Act(watchdog::Action::Pause { svc, why }) => {
                 sh.agent_log(LogLevel::Warn, format!("{}服务守护暂停了{}的自动重启：{why}", site.tag(), svc.title()));
                 sh.audit_local(&site, "watchdog.pause", serde_json::json!({ "service": svc, "why": why }), None, "paused");
                 site.notify(NoticeKind::Warning, format!("{}暂停自动重启", svc.title()), format!("{why}。查明原因后手动启动它，起来以后守护接着管"));
                 sh.publish(&site);
             }
         }
+        save_watchdog(&sh, &site).await;
     }
+    save_watchdog(&sh, &site).await;
 }
 
 /// 交守护的启动任务（计划 2.2）：探锁 → 拿提交锁 → 再看一次有没有任务、再问一次判定 → 用 `plan` 拼 → 收下、交给后端。
@@ -1157,6 +1176,58 @@ async fn watchdog_restart(sh: &Arc<Shared>, site: &Arc<Site>, svc: SvcName, pid:
     sh.agent_log(LogLevel::Info, format!("{}服务守护：{}的{why}，交了任务 {id}（{label}）", site.tag(), svc.title()));
     site.notify(NoticeKind::Info, format!("自动重启{}", svc.title()), format!("{}的{why}，守护交了任务 #{id}（{label}）", svc.title()));
     sh.publish(site);
+}
+
+/// 守护交的任务结束了就把结果交给判定，再记一条 `watchdog.restart`（规范 045 T208）。按任务号到任务表里看，
+/// 不靠结束事件：超时丢了的、被拒的不一定有。代理重启以前交的不追：判定读回来时就不记得它。
+fn settle_watchdog(sh: &Shared, site: &Site) {
+    let Some(id) = lock(&site.watchdog).pending_job() else { return };
+    let (ok, text) = match lock(&site.jobs).get(id) {
+        Some(info) if info.state.is_active() => return,
+        Some(info) => job_outcome(info),
+        None => (false, "任务表里找不到这个任务".to_string()),
+    };
+    let Some(svc) = lock(&site.watchdog).finished(id, ok, &text, &watchdog_now()) else { return };
+    sh.audit_local(site, "watchdog.restart", serde_json::json!({ "service": svc, "message": text }), Some(id), if ok { "ok" } else { "failed" });
+    if ok {
+        sh.agent_log(LogLevel::Info, format!("{}服务守护：任务 {id} 把{}起好了", site.tag(), svc.title()));
+    } else {
+        sh.agent_log(LogLevel::Warn, format!("{}服务守护：任务 {id} 没把{}起来：{text}", site.tag(), svc.title()));
+    }
+}
+
+/// 守护交的任务结束得怎么样：做完、退出码 0 才算起好了；别的退出码、后端没接、取消、没等到结果都算没起来。
+/// 那句结果要进守护的记录、要存盘，太长的截掉。
+fn job_outcome(info: &proto::JobInfo) -> (bool, String) {
+    let head = match (info.state, info.exit_code) {
+        (proto::JobState::Done, Some(0)) => return (true, "已起好".to_string()),
+        (proto::JobState::Done, Some(code)) => format!("退出码 {code}"),
+        (proto::JobState::Rejected, _) => "后端没接".to_string(),
+        (proto::JobState::Cancelled, _) => "取消了".to_string(),
+        (proto::JobState::Lost, _) => "没等到结果".to_string(),
+        _ => "没起来".to_string(),
+    };
+    let text = if info.message.is_empty() { head } else { format!("{head}：{}", info.message) };
+    (false, text.chars().take(200).collect())
+}
+
+/// 守护要存盘的东西（开关、暂停、最近的记录）变了就写 `run\gui\watchdog.json`（规范 045 Q7）。
+/// 写不进去记一行代理日志，下次再变时连同这次的一起写。
+async fn save_watchdog(sh: &Shared, site: &Site) {
+    let saved = {
+        let mut w = lock(&site.watchdog);
+        if !w.take_dirty() {
+            return;
+        }
+        w.saved()
+    };
+    let path = site_paths::watchdog_json(&site.root);
+    let err = match tokio::task::spawn_blocking(move || watchdog::store(&path, &saved)).await {
+        Ok(Ok(())) => return,
+        Ok(Err(e)) => e,
+        Err(e) => format!("存盘时出了异常：{e}"),
+    };
+    sh.agent_log(LogLevel::Error, format!("{}服务守护：{err}", site.tag()));
 }
 
 async fn accept_loop(
@@ -4160,5 +4231,19 @@ mod create_site_tests {
             agent.shutdown().await;
         });
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 守护交的任务怎么算起好了：只有做完、退出码 0；别的都算没起来，带上任务自己的那句话。
+    #[test]
+    fn a_watchdog_job_counts_as_started_only_when_done_with_exit_code_zero() {
+        let job = |state: proto::JobState, exit_code: Option<i32>, message: &str| proto::JobInfo { state, exit_code, message: message.into(), ..Default::default() };
+        assert_eq!(job_outcome(&job(proto::JobState::Done, Some(0), "rs-server 已启动")), (true, "已起好".to_string()));
+        assert_eq!(job_outcome(&job(proto::JobState::Done, Some(1), "rs-server 没起来")), (false, "退出码 1：rs-server 没起来".to_string()));
+        assert_eq!(job_outcome(&job(proto::JobState::Rejected, None, "")), (false, "后端没接".to_string()));
+        assert_eq!(job_outcome(&job(proto::JobState::Cancelled, None, "")), (false, "取消了".to_string()));
+        assert_eq!(job_outcome(&job(proto::JobState::Lost, None, "后端 30 秒内没有开始这个任务")), (false, "没等到结果：后端 30 秒内没有开始这个任务".to_string()));
+        let (ok, text) = job_outcome(&job(proto::JobState::Done, Some(2), &"很长".repeat(300)));
+        assert!(!ok);
+        assert_eq!(text.chars().count(), 200, "太长的截掉");
     }
 }
