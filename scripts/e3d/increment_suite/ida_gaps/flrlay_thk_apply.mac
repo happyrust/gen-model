@@ -1,0 +1,15 @@
+-- 登记: D2-flrlay-thk-change（CT-D2 / CT-A4；GitHub #330；FLRLAY 无 POS/ORI，改厚度 FLLTHK 50->150 补齐 #330 最后名词实测）
+-- 语义: 仅修改 FLRLAY /AIOS-SUITE-T5-P5-FL1 的 FLLTHK（50mm -> 150mm），不动属主 FLRCOV 与 LOOP。
+-- expected_net: modified | restore 搭档: ida_gaps/flrlay_thk_restore.mac | 前置: ida_gaps/setup_p5.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-T5-FLRLAY-THK-APPLY-ALIVE
+/AIOS-SUITE-T5-P5-FL1
+Q REF
+Q NAME
+Q TYPE
+Q FLLTHK
+FLLTHK 150
+Q FLLTHK
+SAVEWORK 'AIOS suite T5 ida_gaps/flrlay_thk apply: FLRLAY FL1 FLLTHK 50->150'
+$P SUITE-T5-FLRLAY-THK-APPLY-DONE
+ALPHA LOG END

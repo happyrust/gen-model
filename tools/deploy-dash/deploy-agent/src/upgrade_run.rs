@@ -66,6 +66,10 @@ pub trait Env {
     fn snapshot(&self) -> Option<StackState>;
     /// 跑一次 `stack.ps1`（`down` / `up -NoInit`），每行输出交给回调。
     fn stack(&self, args: &[&str], on_line: &mut dyn FnMut(&str)) -> anyhow::Result<stack_cli::StackRun>;
+    /// 后端手上有没有活：和 `stack down` 停后端之前问的是同一句。问不了（没有 `stack.ps1`、脚本出错）是 `None`，只看快照。
+    fn backend_busy(&self) -> Option<stack_cli::BusyCheck> {
+        None
+    }
     /// 关 / 开增量同步。返回有没有成功（拿不到后端时 `None`）。
     fn set_increments(&self, on: bool) -> Option<bool>;
     /// 写一行任务输出（进「任务」日志来源）。
@@ -142,7 +146,7 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
     if p.kind == proto::JobKindName::Upgrade && decision.nothing_to_do() {
         let msg = "没有要换的文件：这一版和装的一样".to_string();
         say(env, &mut lines, msg.clone());
-        return Outcome { report: report_of(p, &pre_id, started_at, proto::UpgradeOutcome::NothingToDo, proto::failed_step::NONE, msg, services_running, None, 0, 0, 0, vec![], vec![]), lines, cancelled: false };
+        return Outcome { report: report_of(p, &pre_id, started_at, proto::UpgradeOutcome::NothingToDo, proto::failed_step::NONE, msg, false, None, 0, 0, 0, vec![], vec![]), lines, cancelled: false };
     }
 
     // 要换上去的内容得都在内容库里。交清单时盘上已经有的内容不收（设计 4.4），之后文件又被人动过的话，
@@ -171,7 +175,7 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
         Err(e) => {
             let msg = format!("建应用目录失败：{e}");
             say(env, &mut lines, msg.clone());
-            return Outcome { report: report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::PREFLIGHT, msg, services_running, None, 0, 0, 0, vec![], vec![]), lines, cancelled: false };
+            return Outcome { report: report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::PREFLIGHT, msg, false, None, 0, 0, 0, vec![], vec![]), lines, cancelled: false };
         }
     };
     let mut journal_begin = JournalLine {
@@ -186,7 +190,7 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
     if let Err(e) = applied.append(journal_begin) {
         let msg = format!("写换文件日志失败：{e}。什么都没动");
         say(env, &mut lines, msg.clone());
-        return Outcome { report: report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::PREFLIGHT, msg, services_running, None, 0, 0, 0, vec![], vec![]), lines, cancelled: false };
+        return Outcome { report: report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::PREFLIGHT, msg, false, None, 0, 0, 0, vec![], vec![]), lines, cancelled: false };
     }
 
     let mut downtime: Option<Instant> = None;
@@ -206,17 +210,17 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
             let text = "已取消升级（等待后端空闲阶段取消，尚未停止服务，已恢复增量同步）".to_string();
             let _ = applied.append(JournalLine { op: apply::op::ABORTED.into(), why: text.clone(), ..Default::default() });
             say(env, &mut lines, text.clone());
-            let report = report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::WAIT_IDLE, text, services_running, None, 0, 0, 0, vec![], vec![]);
+            let report = report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::WAIT_IDLE, text, false, None, 0, 0, 0, vec![], vec![]);
             return Outcome { report, lines, cancelled: true };
         }
-        match wait_idle(env, p.wait_idle_secs, p.ignore_unhealthy) {
-            WaitIdle::Ready => {}
+        let stop = match wait_idle(env, p.wait_idle_secs, p.ignore_unhealthy) {
+            WaitIdle::Ready(stop) => stop,
             WaitIdle::Cancelled => {
                 restore_increments(env, queue_paused);
                 let text = "已取消升级（等待后端空闲阶段取消，尚未停止服务，已恢复增量同步）".to_string();
                 let _ = applied.append(JournalLine { op: apply::op::ABORTED.into(), why: text.clone(), ..Default::default() });
                 say(env, &mut lines, text.clone());
-                let report = report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::WAIT_IDLE, text, services_running, None, 0, 0, 0, vec![], vec![]);
+                let report = report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::WAIT_IDLE, text, false, None, 0, 0, 0, vec![], vec![]);
                 return Outcome { report, lines, cancelled: true };
             }
             WaitIdle::Busy(msg) => {
@@ -225,23 +229,49 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
                 let text = format!("后端一直在忙（{msg}），没动手");
                 let _ = applied.append(JournalLine { op: apply::op::ABORTED.into(), why: text.clone(), ..Default::default() });
                 say(env, &mut lines, text.clone());
-                return Outcome { report: report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::WAIT_IDLE, text, services_running, None, 0, 0, 0, vec![], vec![]), lines, cancelled: false };
+                return Outcome { report: report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::WAIT_IDLE, text, false, None, 0, 0, 0, vec![], vec![]), lines, cancelled: false };
             }
-        }
-        say(env, &mut lines, "后端空下来了".into());
+        };
+        let down_args: &[&str] = match &stop {
+            Stop::Plain => {
+                say(env, &mut lines, "后端空下来了".into());
+                &["down"]
+            }
+            Stop::ForceQueued(queued) => {
+                say(
+                    env,
+                    &mut lines,
+                    format!("后端空下来了，只剩暂停着的队列里排着、还没开始跑的行（{queued}）：stack down 把它们算作忙、会拒停，所以带 -Force 停。这些行不会丢，后端起来以后照库里的记录重新排上"),
+                );
+                &["down", "-Force"]
+            }
+        };
 
         // ── 3. 停 ──
         let stop_began = Instant::now();
-        downtime = Some(stop_began);
-        let down_failed = match env.stack(&["down"], &mut |l| {
+        let down = env.stack(down_args, &mut |l| {
             env.line(l);
             lines.push(l.to_string());
-        }) {
+        });
+        let down_failed = match &down {
             Ok(r) if r.ok() => None,
-            Ok(r) => Some(format!("stack down 退出码 {}（{}）", r.code, r.last())),
+            Ok(r) => Some(format!("stack down 退出码 {}（{}）", r.code, r.reason())),
             Err(e) => Some(format!("{e:#}")),
         };
         if let Some(why) = down_failed {
+            if matches!(&down, Ok(r) if r.code == stack_cli::DOWN_REFUSED_BUSY) {
+                // 拒停在动任何一个服务之前：什么都没停，也就不用拉起来
+                restore_increments(env, queue_paused);
+                let text = format!("没停服务：{why}。什么都没换，服务一直在跑");
+                let _ = applied.append(JournalLine { op: apply::op::ABORTED.into(), why: text.clone(), ..Default::default() });
+                say(env, &mut lines, text.clone());
+                let mut report = report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::DOWN, text, false, None, 0, 0, 0, vec![], vec![]);
+                report.from = installed.as_ref().and_then(|i| i.release.clone());
+                if let Err(e) = apply::append_history(&p.root, &report) {
+                    say(env, &mut lines, format!("写升级历史失败：{e}"));
+                }
+                return Outcome { report, lines, cancelled: false };
+            }
             // 文件一个都没换。但 `stack down` 是一个一个停的，报错之前可能已经停掉了几个：
             // 升级前服务在跑，就先把它们拉回来再报失败，不能把机器留在停了一半的样子（不变量 4）。
             say(env, &mut lines, format!("停不下来：{why}。什么都没换，把可能已经停掉的服务重新拉起来"));
@@ -256,7 +286,7 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
             // 服务拉完才写收尾：在这之前代理被结束的话，下次启动的崩溃恢复会接着把服务拉起来
             let _ = applied.append(JournalLine { op: apply::op::ABORTED.into(), why: text.clone(), ..Default::default() });
             say(env, &mut lines, text.clone());
-            let mut report = report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::DOWN, text, services_running, downtime_ms, 0, 0, 0, vec![], vec![]);
+            let mut report = report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::DOWN, text, true, downtime_ms, 0, 0, 0, vec![], vec![]);
             report.from = installed.as_ref().and_then(|i| i.release.clone());
             // 动过服务了，这次失败要落历史：面板的「上一次结果」靠它
             if let Err(e) = apply::append_history(&p.root, &report) {
@@ -264,6 +294,7 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
             }
             return Outcome { report, lines, cancelled: false };
         }
+        downtime = Some(stop_began);
         say(env, &mut lines, "服务停了".into());
         if let Err(e) = applied.append(JournalLine { op: apply::op::STOPPED.into(), ..Default::default() }) {
             say(env, &mut lines, format!("写日志失败（stopped）：{e}"));
@@ -288,7 +319,7 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
                 let text = format!("回滚换文件没成功：{msg}");
                 say(env, &mut lines, text.clone());
                 let downtime_ms = downtime.map(|t| t.elapsed().as_millis() as u64);
-                let mut report = report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::SWAP, text, services_running, downtime_ms, 0, 0, 0, vec![], vec![]);
+                let mut report = report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::SWAP, text, downtime.is_some(), downtime_ms, 0, 0, 0, vec![], vec![]);
                 report.from = installed.as_ref().and_then(|i| i.release.clone());
                 if let Err(e) = apply::append_history(&p.root, &report) {
                     say(env, &mut lines, format!("写升级历史失败：{e}"));
@@ -316,7 +347,7 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
             };
             say(env, &mut lines, text.clone());
             let downtime_ms = downtime.map(|t| t.elapsed().as_millis() as u64);
-            let mut report = report_of(p, &applied_id, started_at, outcome, proto::failed_step::SWAP, text, services_running, downtime_ms, 0, 0, 0, vec![], vec![]);
+            let mut report = report_of(p, &applied_id, started_at, outcome, proto::failed_step::SWAP, text, downtime.is_some(), downtime_ms, 0, 0, 0, vec![], vec![]);
             report.from = installed.as_ref().and_then(|i| i.release.clone());
             report.to = p.manifest.as_ref().and_then(|m| m.release.clone());
             report.rollback = Some(proto::UpgradeRollbackResult {
@@ -350,16 +381,16 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
         }) {
             Ok(r) if r.ok() => say(env, &mut lines, "服务起来了".into()),
             Ok(r) => {
-                let why = format!("起不来：stack up 退出码 {}（{}）", r.code, r.last());
+                let why = format!("起不来：stack up 退出码 {}（{}）", r.code, r.reason());
                 if p.kind == proto::JobKindName::Rollback {
-                    return rollback_failed_after_swap(p, env, &mut lines, &applied, &applied_id, services_running, queue_paused, downtime, proto::failed_step::UP, why);
+                    return rollback_failed_after_swap(p, env, &mut lines, &applied, &applied_id, queue_paused, downtime, proto::failed_step::UP, why);
                 }
                 return rollback_and_report(p, env, &mut lines, applied, &applied_id, services_running, queue_paused, downtime, proto::failed_step::UP, why);
             }
             Err(e) => {
                 let why = format!("起不来：{e:#}");
                 if p.kind == proto::JobKindName::Rollback {
-                    return rollback_failed_after_swap(p, env, &mut lines, &applied, &applied_id, services_running, queue_paused, downtime, proto::failed_step::UP, why);
+                    return rollback_failed_after_swap(p, env, &mut lines, &applied, &applied_id, queue_paused, downtime, proto::failed_step::UP, why);
                 }
                 return rollback_and_report(p, env, &mut lines, applied, &applied_id, services_running, queue_paused, downtime, proto::failed_step::UP, why);
             }
@@ -375,7 +406,7 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
         Check::Unhealthy(why) => {
             let msg = format!("检查没过：{why}");
             if p.kind == proto::JobKindName::Rollback {
-                return rollback_failed_after_swap(p, env, &mut lines, &applied, &applied_id, services_running, queue_paused, downtime, proto::failed_step::CHECK, msg);
+                return rollback_failed_after_swap(p, env, &mut lines, &applied, &applied_id, queue_paused, downtime, proto::failed_step::CHECK, msg);
             }
             return rollback_and_report(p, env, &mut lines, applied, &applied_id, services_running, queue_paused, downtime, proto::failed_step::CHECK, msg);
         }
@@ -383,7 +414,7 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
             if !p.allow_storage_rebuild {
                 let msg = format!("这一版要重建库（{why}），没装；要装请勾上「新版要重建库也照装」");
                 if p.kind == proto::JobKindName::Rollback {
-                    return rollback_failed_after_swap(p, env, &mut lines, &applied, &applied_id, services_running, queue_paused, downtime, proto::failed_step::STORAGE, msg);
+                    return rollback_failed_after_swap(p, env, &mut lines, &applied, &applied_id, queue_paused, downtime, proto::failed_step::STORAGE, msg);
                 }
                 return rollback_and_report(
                     p,
@@ -423,7 +454,7 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
         }
     );
     say(env, &mut lines, text.clone());
-    let mut report = report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Ok, proto::failed_step::NONE, text, services_running, downtime_ms, added, replaced, deleted, kept, conflicts);
+    let mut report = report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Ok, proto::failed_step::NONE, text, downtime.is_some(), downtime_ms, added, replaced, deleted, kept, conflicts);
     report.from = installed.as_ref().and_then(|i| i.release.clone());
     report.to = p.manifest.as_ref().and_then(|m| m.release.clone());
     if let Err(e) = apply::append_history(&p.root, &report) {
@@ -539,7 +570,6 @@ fn rollback_failed_after_swap(
     lines: &mut Vec<String>,
     applied: &Applied,
     applied_id: &str,
-    services_running: bool,
     queue_paused: bool,
     downtime: Option<Instant>,
     step: &str,
@@ -551,7 +581,7 @@ fn rollback_failed_after_swap(
     lines.push(text.clone());
     let _ = applied.append(JournalLine { op: apply::op::ABORTED.into(), why: text.clone(), ..Default::default() });
     let downtime_ms = downtime.map(|t| t.elapsed().as_millis() as u64);
-    let mut report = report_of(p, applied_id, applied.started_at(), proto::UpgradeOutcome::Failed, step, text, services_running, downtime_ms, 0, 0, 0, vec![], vec![]);
+    let mut report = report_of(p, applied_id, applied.started_at(), proto::UpgradeOutcome::Failed, step, text, downtime.is_some(), downtime_ms, 0, 0, 0, vec![], vec![]);
     report.rollback = None;
     if let Err(e) = apply::append_history(&p.root, &report) {
         env.line(&format!("写升级历史失败：{e}"));
@@ -593,7 +623,7 @@ fn rollback_and_report(
     lines.push(text.clone());
     let outcome = if recover_ok { proto::UpgradeOutcome::RolledBack } else { proto::UpgradeOutcome::Failed };
     let downtime_ms = downtime.map(|t| t.elapsed().as_millis() as u64);
-    let mut report = report_of(p, applied_id, String::new(), outcome, step, text, services_running, downtime_ms, 0, 0, 0, vec![], vec![]);
+    let mut report = report_of(p, applied_id, String::new(), outcome, step, text, downtime.is_some(), downtime_ms, 0, 0, 0, vec![], vec![]);
     report.started_at = applied.started_at();
     report.rollback = Some(proto::UpgradeRollbackResult { ok: recover_ok, message: if recover_ok { "已换回旧文件并恢复服务".into() } else { "换回没成".into() } });
     if let Err(e) = apply::append_history(&p.root, &report) {
@@ -610,7 +640,7 @@ fn restart_and_check(p: &Plan, env: &dyn Env, lines: &mut Vec<String>) -> bool {
     }) {
         Ok(r) if r.ok() => {}
         Ok(r) => {
-            lines.push(format!("换回后服务没起来：stack up 退出码 {}（{}）", r.code, r.last()));
+            lines.push(format!("换回后服务没起来：stack up 退出码 {}（{}）", r.code, r.reason()));
             return false;
         }
         Err(e) => {
@@ -630,7 +660,7 @@ fn start_and_check(p: &Plan, env: &dyn Env, lines: &mut Vec<String>) -> Result<(
         lines.push(l.to_string());
     }) {
         Ok(r) if r.ok() => {}
-        Ok(r) => return Err(format!("stack up 退出码 {}（{}）", r.code, r.last())),
+        Ok(r) => return Err(format!("stack up 退出码 {}（{}）", r.code, r.reason())),
         Err(e) => return Err(format!("{e:#}")),
     }
     match check_services(p, env, true) {
@@ -639,8 +669,17 @@ fn start_and_check(p: &Plan, env: &dyn Env, lines: &mut Vec<String>) -> Result<(
     }
 }
 
+/// 停服务时怎么叫 `stack down`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Stop {
+    Plain,
+    /// 后端手上只剩暂停着的队列里排着、还没开始跑的行（`stack down` 会列出来的原话）：`down` 把它们算作忙，
+    /// 不带 `-Force` 就拒停；可队列停着，它们等多久也不会跑完。这时停后端打断不了任何正在做的事。
+    ForceQueued(String),
+}
+
 enum WaitIdle {
-    Ready,
+    Ready(Stop),
     Busy(String),
     Cancelled,
 }
@@ -652,34 +691,67 @@ impl Drop for CancelGuard<'_> {
     }
 }
 
-/// 等后端空下来（跑的和排的都是 0）。支持 `ignore_unhealthy` 与安全取消。
+/// 快照说后端闲下来以后，每隔这么多轮（一轮 250 毫秒）才再问一次 [`Env::backend_busy`]：问一次要起一个 PowerShell。
+const ASK_BUSY_EVERY_ROUNDS: u32 = 20;
+
+/// 等后端空下来。支持 `ignore_unhealthy` 与安全取消。
+///
+/// 快照（后端健康、工作线程闲了一会儿）看不到队列里排着的行，`stack down` 却把它们算作忙：快照说闲了以后，
+/// 再问和 `down` 一样的那一句（[`Env::backend_busy`]），问不了就只看快照。
 fn wait_idle(env: &dyn Env, secs: u32, ignore_unhealthy: bool) -> WaitIdle {
     env.set_cancellable(true);
     let _guard = CancelGuard(env);
     let deadline = Instant::now() + Duration::from_secs(secs.max(1) as u64);
+    let mut ask_in = 0u32;
+    let mut busy_why: Option<String> = None;
     loop {
         if env.is_cancelled() {
             return WaitIdle::Cancelled;
         }
-        if let Some(s) = env.snapshot() {
-            let backend_ok = s.backend.as_ref().map(|b| b.status == "ok").unwrap_or(false);
-            if !backend_ok && ignore_unhealthy {
-                return WaitIdle::Ready;
-            }
-            let idle = s.backend.as_ref().map(|b| b.worker_idle_secs > 0).unwrap_or(true);
-            if backend_ok && idle {
-                return WaitIdle::Ready;
-            }
-        } else {
+        let Some(s) = env.snapshot() else {
             // 没有快照：不知道忙不忙，别白等
-            return WaitIdle::Ready;
+            return WaitIdle::Ready(Stop::Plain);
+        };
+        let backend = s.backend.as_ref();
+        let backend_ok = backend.is_some_and(|b| b.status == "ok");
+        if !backend_ok && ignore_unhealthy {
+            return WaitIdle::Ready(Stop::Plain);
+        }
+        let idle = backend.is_none_or(|b| b.worker_idle_secs > 0);
+        if backend_ok && idle {
+            if ask_in == 0 {
+                ask_in = ASK_BUSY_EVERY_ROUNDS;
+                let Some(busy) = env.backend_busy() else { return WaitIdle::Ready(Stop::Plain) };
+                if busy.known && busy.reasons.is_empty() {
+                    return WaitIdle::Ready(Stop::Plain);
+                }
+                if busy.only_queued() && backend.is_some_and(|b| b.queue_paused) {
+                    return WaitIdle::Ready(Stop::ForceQueued(busy.reasons.join("；")));
+                }
+                busy_why = Some(busy_reason(&busy));
+            }
+            ask_in -= 1;
         }
         if Instant::now() >= deadline {
-            let why = env.snapshot().and_then(|s| s.backend.map(|b| format!("后端 {} 秒没闲下来", b.worker_idle_secs))).unwrap_or_else(|| "后端一直不闲".into());
+            let why = busy_why
+                .or_else(|| env.snapshot().and_then(|s| s.backend.map(|b| format!("后端 {} 秒没闲下来", b.worker_idle_secs))))
+                .unwrap_or_else(|| "后端一直不闲".into());
             return WaitIdle::Busy(why);
         }
         env.sleep(Duration::from_millis(250));
     }
+}
+
+/// 等不到时怎么说后端在忙什么：`stack down` 拒停时会列的那几句；库里的版本记录还没写上的话也说出来（那时不带 `-Force`）。
+fn busy_reason(busy: &stack_cli::BusyCheck) -> String {
+    if !busy.known {
+        return "后端的接口没有应答，判断不了它是不是正在写东西".into();
+    }
+    let mut why = busy.reasons.join("；");
+    if busy.no_record {
+        why.push_str("；库里的版本记录还没有写上（这时候停后端，之后它不会补写，rs-server 会起不来）");
+    }
+    why
 }
 
 /// 检查：每个启用的服务都在跑且 `ok`，后端自报健康 `ok`，库版本对得上。
@@ -947,6 +1019,10 @@ mod tests {
         increments: RefCell<Vec<bool>>,
         stack_calls: RefCell<Vec<String>>,
         cancelled: RefCell<bool>,
+        /// `backend_busy` 依次的回答，最后一个一直重复；空 = 问不了（`None`）。
+        busy: RefCell<Vec<Option<stack_cli::BusyCheck>>>,
+        /// `down` 的输出行；空就是一行 `fake stack down`。
+        down_lines: Vec<String>,
     }
 
     impl FakeEnv {
@@ -959,6 +1035,8 @@ mod tests {
                 increments: RefCell::new(Vec::new()),
                 stack_calls: RefCell::new(Vec::new()),
                 cancelled: RefCell::new(false),
+                busy: RefCell::new(Vec::new()),
+                down_lines: Vec::new(),
             }
         }
     }
@@ -980,8 +1058,18 @@ mod tests {
                 let mut c = self.stack_codes.borrow_mut();
                 if c.is_empty() { 0 } else { c.remove(0) }
             };
+            if args.first() == Some(&"down") && !self.down_lines.is_empty() {
+                for l in &self.down_lines {
+                    on_line(l);
+                }
+                return Ok(stack_cli::StackRun { code, lines: self.down_lines.clone() });
+            }
             on_line(&format!("fake stack {} -> {code}", args.join(" ")));
             Ok(stack_cli::StackRun { code, lines: vec![format!("fake stack {}", args.join(" "))] })
+        }
+        fn backend_busy(&self) -> Option<stack_cli::BusyCheck> {
+            let mut answers = self.busy.borrow_mut();
+            if answers.len() > 1 { answers.remove(0) } else { answers.first().cloned().flatten() }
         }
         fn set_increments(&self, on: bool) -> Option<bool> {
             self.increments.borrow_mut().push(on);
@@ -1031,6 +1119,21 @@ mod tests {
     fn healthy() -> Vec<ServiceState> {
         vec![svc(proto::SvcName::Database, proto::SvcState::Ok), svc(proto::SvcName::Backend, proto::SvcState::Ok)]
     }
+
+    /// 同一份快照，队列暂停着。
+    fn paused(mut s: StackState) -> StackState {
+        s.backend.as_mut().unwrap().queue_paused = true;
+        s
+    }
+
+    /// 后端应答了、手上有这些活（`stack.ps1` 的原话）。
+    fn busy(reasons: &[&str]) -> stack_cli::BusyCheck {
+        stack_cli::BusyCheck { known: true, reasons: reasons.iter().map(|r| r.to_string()).collect(), no_record: false }
+    }
+
+    /// 2026-11-21 腾讯云那台暂停着的队列里排着的一行。
+    const QUEUED_7352: &str = "队列里排着、还没跑：库 7352（model_only，design）";
+    const RUNNING_7997: &str = "队列里正在跑：库 7997（init）";
 
     #[test]
     fn happy_path_stops_swaps_starts_and_commits() {
@@ -1511,6 +1614,110 @@ mod tests {
         assert_eq!(std::fs::read(root.join("bin").join("a.exe")).unwrap(), b"new-service");
         assert_eq!(std::fs::read(root.join("deploy-dash-agent.exe")).unwrap(), b"old-running-agent", "普通换文件阶段不碰运行中的代理 exe");
         assert!(store::blobs_dir(&root).join(apply::sha256_hex(agent_new)).is_file(), "内容库里的代理 blob 留给后续 handover");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rows_only_queued_in_a_paused_queue_are_stopped_with_force() {
+        // 2026-11-21 腾讯云：队列暂停着、里面排着一行。快照说后端闲，`stack down` 却把那一行算作忙、拒停（退出码 6），
+        // 升级自己又不会去开队列：等多久都一样
+        let root = root_with_old_exe("queued-paused");
+        let p = plan(&root, &[("bin/a.exe", b"new-content")], proto::JobKindName::Upgrade);
+        let env = FakeEnv::new(&root, vec![paused(snap(healthy(), "ok", true, 5))], vec![0, 0]);
+        *env.busy.borrow_mut() = vec![Some(busy(&[QUEUED_7352]))];
+
+        let out = run(&p, &env);
+        assert_eq!(out.report.outcome, proto::UpgradeOutcome::Ok, "{}", out.report.message);
+        assert_eq!(env.stack_calls.borrow().clone(), vec!["down -Force", "up -NoInit"]);
+        assert!(out.lines.iter().any(|l| l.contains("带 -Force 停") && l.contains("库 7352")), "{:?}", out.lines);
+        assert_eq!(std::fs::read(root.join("bin").join("a.exe")).unwrap(), b"new-content");
+        assert!(out.report.stopped_services && out.report.downtime_ms.is_some());
+        assert_eq!(env.increments.borrow().clone(), vec![false], "队列原来就停着：不去开它，升级完也还停着");
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 先有正在跑的活，后来只剩排着的：接着等、再问一次
+        let root = root_with_old_exe("running-then-queued");
+        let p = plan(&root, &[("bin/a.exe", b"new-content")], proto::JobKindName::Upgrade);
+        let env = FakeEnv::new(&root, vec![paused(snap(healthy(), "ok", true, 5))], vec![0, 0]);
+        *env.busy.borrow_mut() = vec![Some(busy(&[RUNNING_7997, QUEUED_7352])), Some(busy(&[QUEUED_7352]))];
+        let out = run(&p, &env);
+        assert_eq!(out.report.outcome, proto::UpgradeOutcome::Ok, "{}", out.report.message);
+        assert_eq!(env.stack_calls.borrow().clone(), vec!["down -Force", "up -NoInit"]);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 问下来不忙：照常停，不带 -Force
+        let root = root_with_old_exe("asked-idle");
+        let p = plan(&root, &[("bin/a.exe", b"new-content")], proto::JobKindName::Upgrade);
+        let env = FakeEnv::new(&root, vec![paused(snap(healthy(), "ok", true, 5))], vec![0, 0]);
+        *env.busy.borrow_mut() = vec![Some(busy(&[]))];
+        let out = run(&p, &env);
+        assert_eq!(out.report.outcome, proto::UpgradeOutcome::Ok, "{}", out.report.message);
+        assert_eq!(env.stack_calls.borrow().clone(), vec!["down", "up -NoInit"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn work_that_never_ends_is_named_and_nothing_is_stopped() {
+        let cases = [
+            ("running", busy(&[RUNNING_7997, QUEUED_7352]), true, RUNNING_7997),
+            ("no-answer", stack_cli::BusyCheck::default(), true, "接口没有应答"),
+            ("no-record", stack_cli::BusyCheck { no_record: true, ..busy(&[QUEUED_7352]) }, true, "版本记录还没有写上"),
+            // 队列没停：排着的行会被接着跑，等它们跑完
+            ("not-paused", busy(&[QUEUED_7352]), false, QUEUED_7352),
+        ];
+        for (tag, answer, queue_paused, said) in cases {
+            let root = root_with_old_exe(&format!("never-idle-{tag}"));
+            let p = plan(&root, &[("bin/a.exe", b"new-content")], proto::JobKindName::Upgrade);
+            let s = snap(healthy(), "ok", true, 5);
+            let env = FakeEnv::new(&root, vec![if queue_paused { paused(s) } else { s }], vec![]);
+            *env.busy.borrow_mut() = vec![Some(answer)];
+            let out = run(&p, &env);
+            assert_eq!(out.report.outcome, proto::UpgradeOutcome::Failed, "{tag}");
+            assert_eq!(out.report.failed_step, proto::failed_step::WAIT_IDLE, "{tag}");
+            assert!(out.report.message.contains(said), "{tag}：{}", out.report.message);
+            assert!(env.stack_calls.borrow().is_empty(), "{tag}：一个服务都没停");
+            assert!(!out.report.stopped_services, "{tag}");
+            assert_eq!(out.report.downtime_ms, None, "{tag}");
+            assert_eq!(std::fs::read(root.join("bin").join("a.exe")).unwrap(), b"old", "{tag}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn down_refusing_stops_nothing_and_the_report_says_so() {
+        // 2026-11-21 腾讯云：`stack down` 拒停（退出码 6），升级却又跑了一次 `up`、报告写「停过服务」，
+        // 原因是最后一行「输入 Y 回车就是它」
+        let root = root_with_old_exe("down-refused");
+        let p = plan(&root, &[("bin/a.exe", b"new-content")], proto::JobKindName::Upgrade);
+        let mut env = FakeEnv::new(&root, vec![snap(healthy(), "ok", true, 5)], vec![stack_cli::DOWN_REFUSED_BUSY]);
+        env.down_lines = [
+            "stack down —— plant-stack",
+            "✗ 后端正在忙，这一次什么都没有停。它手上的活：",
+            "· 队列里排着、还没跑：库 7352（model_only，design）",
+            "为什么不停：后端没有「自己退出」的入口，停它只能直接结束进程。正在做的初始化、增量会停在半截，",
+            "下一步：等它做完再停（运行 stack status 或可在部署面板查看进度）；确实要现在停：stack down -Force",
+            "（双击「停止」的话，窗口最后会用英文问一句要不要照停，输入 Y 回车就是它。）",
+        ]
+        .map(String::from)
+        .to_vec();
+
+        let out = run(&p, &env);
+        assert_eq!(out.report.outcome, proto::UpgradeOutcome::Failed);
+        assert_eq!(out.report.failed_step, proto::failed_step::DOWN);
+        assert_eq!(env.stack_calls.borrow().clone(), vec!["down"], "什么都没停，不用拉起来");
+        assert!(
+            out.report.message.contains("后端正在忙，这一次什么都没有停。它手上的活：队列里排着、还没跑：库 7352（model_only，design）"),
+            "{}",
+            out.report.message
+        );
+        assert!(!out.report.message.contains("输入 Y"), "{}", out.report.message);
+        assert!(!out.report.stopped_services, "没停过服务");
+        assert_eq!(out.report.downtime_ms, None);
+        assert_eq!(std::fs::read(root.join("bin").join("a.exe")).unwrap(), b"old");
+        assert_eq!(env.increments.borrow().last(), Some(&true), "增量同步恢复成原来开着的样子");
+        let hist = std::fs::read_to_string(store::upgrade_dir(&root).join("history.jsonl")).expect("拒停也写历史");
+        assert!(hist.contains("\"failed_step\":\"down\"") && hist.contains("\"stopped_services\":false"), "{hist}");
+        assert!(recover(&root, &env).is_empty(), "日志收了尾");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

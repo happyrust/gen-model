@@ -461,6 +461,11 @@ function sitePath(path, site) {
 // =========================================================================
 // HTTP API（统一带 X-Client: web-dashboard）
 // =========================================================================
+// 401 时弹框怎么说：带了令牌还被拒，是令牌不对；没带，是还没填（免令牌模式下的写操作也走到这里）
+function authFailText(hadToken) {
+  return hadToken ? '令牌无效或已过期，请重新输入' : '还没填这台服务器的令牌，请输入';
+}
+
 // opts.site：这次请求指哪个站点（'' 是默认站点）。没写的，发往当前服务器就按当前站点；
 // 发往别的服务器（向导、导入、探测）不改写，那边有哪些站点和这边记着的当前站点没有关系。
 async function api(path, opts = {}, overrideBase = null, overrideToken = null) {
@@ -478,10 +483,11 @@ async function api(path, opts = {}, overrideBase = null, overrideToken = null) {
     if (!opts.silentAuth && base === activeBase) {
       needsToken = true;
       renderConn();
-      openTokenModal('令牌无效或已过期，请重新输入');
+      openTokenModal(authFailText(!!tok));
     }
     const err = new Error('需要目标服务器访问令牌 (401)');
     err.status = 401;
+    err.hadToken = !!tok;
     throw err;
   }
   if (resp.status === 304) return { notModified: true };

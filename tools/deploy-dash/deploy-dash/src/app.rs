@@ -1132,6 +1132,18 @@ impl DashApp {
         cx.notify();
     }
 
+    /// 「自动重启」开关（规范 045）：开关的样子以代理下一份快照为准。
+    pub(crate) fn set_watchdog(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.cmd(Command::SetWatchdog(on));
+        cx.notify();
+    }
+
+    /// 恢复一个被守护暂停了的服务。
+    pub(crate) fn resume_watchdog(&mut self, svc: Svc, cx: &mut Context<Self>) {
+        self.cmd(Command::ResumeWatchdog(svc));
+        cx.notify();
+    }
+
     // ───────────────────────── 多服务器 ─────────────────────────
 
     /// 换到另一台：选中那台的 slot 和后台那台对调；保留各自 dbnums/picked/generating。

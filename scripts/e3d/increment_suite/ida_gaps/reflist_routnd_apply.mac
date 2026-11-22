@@ -1,0 +1,15 @@
+-- 登记: A7-reflist-routnd-change（CT-A7 / CT-D6；补齐全仓 0 用例的引用列表属性 RefList 分类）
+-- 语义: 仅修改 CABLE /AIOS-SUITE-T5-P3-CBL1 的引用列表属性 ROUTND（2 项 /RN-DST1 /RN-DST2 -> 1 项 /RN-DST1），不动其他属性；
+--   验证 PostSetRefListAttribute 路径落库与还原（对照 INC-T01 离线单测）。
+-- expected_net: modified | restore 搭档: ida_gaps/reflist_routnd_restore.mac | 前置: ida_gaps/setup_p3.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-T5-REFLIST-ROUTND-APPLY-ALIVE
+/AIOS-SUITE-T5-P3-CBL1
+Q REF
+Q NAME
+Q ROUTND
+ROUTND /AIOS-SUITE-T5-P3-RN-DST1
+Q ROUTND
+SAVEWORK 'AIOS suite T5 ida_gaps/reflist_routnd apply: CABLE ROUTND 2->1 ref'
+$P SUITE-T5-REFLIST-ROUTND-APPLY-DONE
+ALPHA LOG END

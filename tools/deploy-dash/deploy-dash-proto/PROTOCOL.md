@@ -13,6 +13,9 @@
 - 2026-11-20 只加（`schema` 仍是 1，Spec 043）：`jobs_summary.rows[]` 的行上多一格可缺省的 `waiting_on_link`（排着的行在等库连接，3.3）。
 - 2026-11-20 只加（`schema` 仍是 1，Spec 043）：行上的 `progress` 多两格可缺省的 `dependency_done`、`dependency_total`（目录依赖已写成 / 总笔数，3.3）。
 - 2026-11-20 只加（`schema` 仍是 1，Spec 043）：`services[].reason_code` 多 `db_disconnected`（后端有应答、只是连不上数据库；老面板读成 `Unknown`），这时后端那一格仍是 `bad`、`backend` 仍是 `null`，`jobs_summary` 照常给（3.3）。
+- 2026-11-21 文档追上实现（`schema` 仍是 1，接口没动）：升级签名照 `73ea7e28e`（2026-11-16）的做法写清——有升级密钥才验，没有时看 `[upgrade] require_key`，缺省 `false` 只凭令牌（第 1 节的鉴权和 403、第 2 节和第 5 节表里的「要签名」、5.1 第 6 条、6.8、6.9、第 9 节第 28 条）；6.12 补上免令牌模式下带站点路径的说法；6.4 和第 1 节的 403 写明路径不在 `browse_roots` 里时用的错误码；6.10 写明整包升级以后免令牌还留不留。
+- 2026-11-22 只加（`schema` 仍是 1，Spec 045）：服务守护——快照多一节可缺省的 `watchdog`（3.3）；新端点 `GET` / `PUT /v1/watchdog`、`POST /v1/watchdog/resume`（6.13）；能力名 `watchdog.v1`（3.2）；审计动作 `watchdog.set`、`watchdog.resume`、`watchdog.restart`、`watchdog.pause`（第 7 节）；模拟故障多 `database_exit`、`backend_exit`、`frontend_exit`、`rs_server_start_fail`（6.6）；夹具多一份 `watchdog.json`。这一组名字照规范附录 A，动手前列给用户看过、照现在的写，规范 045 验收以后定稿。
+- 2026-11-22 定稿（Spec 045，检查点 G）：服务守护这一组名字在规范里原来标的是「提议」（附录 A）——6.13 的路径、类型名、字段和取值，能力名 `watchdog.v1`，审计动作 `watchdog.*`，模拟故障名，夹具 `watchdog.json`。成功标准逐条对过（`specs\045-deploy-dash-service-watchdog\acceptance\success-criteria.md`；守护在本机的沙盒安装上验过，见同目录的 `watchdog-report.md`），用户确认照现在的名字定稿，一个没改；6.13 和上面那条修改记录反引号里的名字，一共 100 个，逐个到 proto、代理、面板和网页的源码里找过，都找得到。从此和别的部分一样守上面那条规矩，只加不改。开机自启要重启机器的那部分验收还没做，它不碰协议。同一天第 7 节的安装类子命令补上 `install-boot-start`（和另外三个一样缺省只打印、加 `--apply` 才执行），接口没动。
 - 文中主机一律写 `<服务器地址>`，没有真实地址、口令、令牌。
 
 ---
@@ -28,7 +31,7 @@
 | 没有的值 | `null` 或空串，**不用 0 冒充**（进程不在时 `cpu_pct` 是 `null`、`pid` 是 0） |
 | 未知字段 | 客户端一律忽略（serde 缺省就是） |
 | 未知取值 | proto 的每个枚举都有 `Unknown` 兜底（`#[serde(other)]`），新代理多出来的取值不会让老面板整份解析失败 |
-| 鉴权 | 除 `GET /v1/ping`、`OPTIONS` 与内嵌面板静态页外都要 `Authorization: Bearer <令牌>`。不带、带错一律 401，不区分（`no_auth = true` 时仅只读 `GET` 放行，写接口仍须令牌）。涉及升级与程序推送的接口还须校验 `upgrade.key` HMAC-SHA256 签名头（见第 6.8 节） |
+| 鉴权 | 除 `GET /v1/ping`、`OPTIONS` 与内嵌面板静态页外都要 `Authorization: Bearer <令牌>`。不带、带错一律 401，不区分（`no_auth = true` 时仅只读 `GET` 放行，写接口仍须令牌）。涉及升级与程序推送的接口，服务器上有升级密钥（`upgrade.key`）时还须校验 HMAC-SHA256 签名头；没有密钥时看 `agent.toml` 的 `[upgrade] require_key`：缺省 `false` 只凭令牌，`true` 一律拒绝（见第 6.8 节） |
 | 客户端标识 | `X-Client: <计算机名>\<用户名>`：只进审计和任务的 `by`，不参与鉴权；代理去掉控制字符、截到 128 个字 |
 | `Host` | 代理按它拼快照里的网页地址（第 3.3 节）；没有就用连接的本地地址 |
 | 请求体 | 缺省上限 1 MiB；`PUT /v1/upgrade/sessions/<id>/blobs/<sha256>` 上限 **8 MiB**；`PUT /v1/services/upload` 上限 **4 MiB**。必须带唯一 `Content-Length`（重复 `Content-Length` → 400）；**不收分块**（`Transfer-Encoding` → 411）。请求头最大 16 KB（→ 431） |
@@ -44,7 +47,7 @@
 | 304 | `GET /v1/status?since=<seq>` 等满长轮询、`seq` 还没变（**没有体**） |
 | 400 | 请求认不出、参数不对（`bad_request`、`bad_manifest`）；新站点的名字不合法（`site_name_invalid`）、文件夹路径太长（`site_path_too_long`，6.12.1） |
 | 401 | 令牌不对或没带（`unauthorized`），带 `WWW-Authenticate: Bearer realm="deploy-agent"` |
-| 403 | 升级/推包被拒绝：未生成升级密钥（`upgrade_disabled`）、指纹不匹配（`upgrade_key_mismatch`）、随机数失效（`upgrade_nonce`）、签名错误（`upgrade_signature`）、渠道或 `dirty` 策略拒绝（`channel_refused`） |
+| 403 | 升级/推包被拒绝：要求密钥（`require_key = true`）而未生成升级密钥（`upgrade_disabled`）、指纹不匹配（`upgrade_key_mismatch`）、随机数失效（`upgrade_nonce`）、签名错误（`upgrade_signature`）、渠道或 `dirty` 策略拒绝（`channel_refused`）；读盘的路径不在 `browse_roots` 里（`/v1/fs/probe`、`/v1/e3d/*`，错误码是 `bad_request`，见 6.4） |
 | 404 | 没有这个端点 / 任务（`not_found`）；非 mock 身份下的 `/v1/debug/*` 也是 404；会话不存在或过期（`session_state`）；内容不在清单中（`not_in_manifest`）；带站点的路径里没有这个站点（`site_not_found`，6.12） |
 | 405 | 端点在、方法不对（`method_not_allowed`），带 `Allow` |
 | 409 | 忙（`busy`，带 `busy_job_id`）、危险操作没带 `confirm`（`confirm_required`）、有服务在跑或状态未就绪不许改配置（`services_running`）、后端没在跑（`backend_down`）、后端拒绝（`rejected`）、非发布包（`not_managed`）、会话状态不符（`session_state`）、分块偏移不匹配（`offset_mismatch`，同时返回 `have` 与 `ErrorBody` 字段）、无备份可回滚（`nothing_to_rollback`）、代理种类不匹配（`agent_kind_mismatch`）；新建站点被拒绝：重名（`site_exists`）、工程代号被用了（`site_code_taken`）、端口冲突（`site_port_conflict`）、文件夹已经在了（`site_dir_exists`）、正在升级或换回（`upgrading`，带 `busy_job_id`），见 6.12.1；已有的站点改配置被拒绝：端口撞了别的站点（`site_port_conflict`）、工程名或工程代号和别的站点重了（`site_exists`、`site_code_taken`）、建好的站点换工程名（`site_name_readonly`），见 6.12.2 |
@@ -109,22 +112,25 @@
 | `PUT /v1/config/project` | 改 `[project]`，然后自动 `doctor` | 202 `JobAccepted` | `configure-request.json`（请求） |
 | `PUT /v1/config/services` | 改服务端口与 `loopback_only` / `stack.name` / 房间开关与关键字，同步 `work\*\DbOption.toml` | 200 `OkResponse` | — |
 | `GET /v1/services/versions` | 查询四服务已安装 / 暂存 / 备份版本 | JSON | — |
-| `PUT /v1/services/upload` | 分块推包到单服务暂存区（上限 4 MiB，**要 `svc_push` HMAC 签名**） | JSON | — |
-| `POST /v1/services/compare-path` | 对比服务端允许目录内路径版本，可选暂存（**要 `svc_push` HMAC 签名**） | JSON | — |
-| `POST /v1/services/stage-clear` | 清空单服务暂存区（**要 `svc_push` HMAC 签名**） | 200 `OkResponse` | — |
-| `POST /v1/services/upgrade` | 应用单服务升级并健康检查（失败回滚，**要 `svc_push` HMAC 签名**） | JSON | — |
-| `POST /v1/services/rollback` | 回滚单服务到最近一次备份（**要 `svc_push` HMAC 签名**） | JSON | — |
+| `PUT /v1/services/upload` | 分块推包到单服务暂存区（上限 4 MiB，**有升级密钥时要 `svc_push` HMAC 签名**） | JSON | — |
+| `POST /v1/services/compare-path` | 对比服务端允许目录内路径版本，可选暂存（**有升级密钥时要 `svc_push` HMAC 签名**） | JSON | — |
+| `POST /v1/services/stage-clear` | 清空单服务暂存区（**有升级密钥时要 `svc_push` HMAC 签名**） | 200 `OkResponse` | — |
+| `POST /v1/services/upgrade` | 应用单服务升级并健康检查（失败回滚，**有升级密钥时要 `svc_push` HMAC 签名**） | JSON | — |
+| `POST /v1/services/rollback` | 回滚单服务到最近一次备份（**有升级密钥时要 `svc_push` HMAC 签名**） | JSON | — |
 | `GET /v1/upgrade/inventory?files=0\|1` | 自动升级：查看当前已装版本、文件清单与密钥指纹 | `UpgradeInventory` | `upgrade-inventory.json` |
 | `POST /v1/upgrade/nonce` | 自动升级：领一次性随机数（两分钟有效） | `UpgradeNonce` | `upgrade-nonce.json` |
 | `POST /v1/upgrade/sessions` | 自动升级：开一个会话 | 201 `UpgradeSessionCreated` | `upgrade-session-created.json` |
 | `GET /v1/upgrade/sessions/<id>` | 自动升级：查看会话状态与缺失列表 | `UpgradeSession` | `upgrade-session.json` |
-| `PUT /v1/upgrade/sessions/<id>/manifest` | 自动升级：交清单（**要 `manifest:<id>` HMAC 签名**） | `UpgradeSession` | `upgrade-manifest.json`、`upgrade-session.json` |
+| `PUT /v1/upgrade/sessions/<id>/manifest` | 自动升级：交清单（**有升级密钥时要 `manifest:<id>` HMAC 签名**） | `UpgradeSession` | `upgrade-manifest.json`、`upgrade-session.json` |
 | `PUT /v1/upgrade/sessions/<id>/blobs/<sha256>?offset=<n>` | 自动升级：分块传内容（上限 **8 MiB**） | `UpgradeBlobAck` | `upgrade-blob-ack.json` |
 | `GET /v1/upgrade/history?limit=10` | 自动升级：最近升级 / 换回历史 | `UpgradeHistory` | `upgrade-history.json` |
 | `GET /v1/fs/probe?path=` | 探服务器上的一个路径 | `FsProbe` | `fs-probe.json` |
 | `GET /v1/e3d/projects?root=` | E3D 根目录下认得出的工程（创建站点的下拉框） | `E3dProjectList` | `e3d-projects.json` |
 | `GET /v1/e3d/mdbs?root=&project=` | 一个工程系统库里的 MDB | `E3dMdbList` | `e3d-mdbs.json` |
 | `POST /v1/refresh` | 马上采一次样（`Command::RefreshNow`）〔新增〕 | 202 `OkResponse` | `refresh.json` |
+| `GET /v1/watchdog` | 服务守护：快照里那一节加最近 20 次自动重启（6.13）〔新增〕 | `WatchdogResponse` | `watchdog.json` |
+| `PUT /v1/watchdog` | 服务守护的开关（6.13）〔新增〕 | `WatchdogResponse` | — |
+| `POST /v1/watchdog/resume` | 恢复一个暂停了自动重启的服务（6.13）〔新增〕 | `WatchdogResponse` | — |
 | `POST /v1/debug/fault` | 注入故障（**只 mock**） | `DebugResponse` | `debug-fault.json`（请求）、`debug-response.json` |
 | `POST /v1/debug/fixture` | 切固定场景（**只 mock**）〔新增〕 | `DebugResponse` | `debug-fixture.json`（请求） |
 
@@ -150,7 +156,7 @@
 
 `AgentInfo`：`agent`、`instance`（这次运行的标识，`<启动时刻>-<进程号>`；变了 = 代理重启过）、`name`、`root`、`stack_version`、`agent_started_at`、`listen`（实际在听的地址）、`caps`、`backend`（「真实服务（stack）」/「模拟数据」，同 `StackDriver::source_label`）、`mock`。
 
-`caps` 现有：`status.long_poll`、`status.summary`、`logs`、`logs.wait`、`notices`、`jobs`、`jobs.output`、`jobs.cancel`、`queue`、`dbnums`、`rooms`（有 `GET /v1/rooms`；给不给得出清单看那个端点答复里的 `state`，见 6.11）、`config`、`config.project`、`config.services`、`services.versions`、`services.push`、`fs.probe`、`refresh`、`upgrade.v1`、`upgrade.skip_installed`（收升级清单时只要这次要换、盘上又没有的内容，现状里多给 `installed_sha256`、`release_json_sha256`，见 `docs/UPGRADE-DESIGN.md` 4.1、4.4）；当后端支持单服务停起时含 `jobs.stop_single`；mock 身份另有 `debug.fault`、`debug.fixture`；管得了多个站点的代理另有 `sites.v1`（6.12）。老面板据此知道新代理多了什么。
+`caps` 现有：`status.long_poll`、`status.summary`、`logs`、`logs.wait`、`notices`、`jobs`、`jobs.output`、`jobs.cancel`、`queue`、`dbnums`、`rooms`（有 `GET /v1/rooms`；给不给得出清单看那个端点答复里的 `state`，见 6.11）、`config`、`config.project`、`config.services`、`services.versions`、`services.push`、`fs.probe`、`refresh`、`upgrade.v1`、`upgrade.skip_installed`（收升级清单时只要这次要换、盘上又没有的内容，现状里多给 `installed_sha256`、`release_json_sha256`，见 `docs/UPGRADE-DESIGN.md` 4.1、4.4）；当后端支持单服务停起时含 `jobs.stop_single`；mock 身份另有 `debug.fault`、`debug.fixture`；管得了多个站点的代理另有 `sites.v1`（6.12）；有服务守护的代理另有 `watchdog.v1`（6.13，每个站点都报）。老面板据此知道新代理多了什么。
 
 ### 3.3 `GET /v1/status?since=<seq>&summary=0|1`
 
@@ -177,6 +183,7 @@
 | `notice_seq` | `/v1/notices` 最新一条的编号〔新增〕 | 变了就去取 |
 | `dbnums_seq` | 库列表每更新一次加一〔新增〕 | 变了就去取 `/v1/dbnums` |
 | `log_heads` | 每个日志来源最新的行号，键是来源名〔新增〕；跟着快照发布，最多晚一个采样周期 | 比手里的大就去取 |
+| `watchdog` | 服务守护 `{ enabled, services[] }`（6.13）〔新增〕；没有守护的老代理不发这个键，客户端读成「没有」 | 守护的开关、每个服务的一句 |
 
 `services[]` 每项：`name`（`database` / `backend` / `rs_server` / `frontend`）、`title`、`enabled`、`state`（`ok` / `stopped` / `waiting` / `bad` / `disabled`）、`reason_code`（`""` / `not_running` / `health_failed` / `port_taken` / `unreadable` / `waiting_storage_version` / `db_disconnected`；最后这个只落在后端那一格：后端有应答、只是连不上数据库，那一格仍是 `bad`，`jobs_summary` 照常给）、`reason`、`checked`、`next`、`port`、`pid`（进程不在是 0）、`ours`、`started_at`（可为 `null`）、`version`、`log`、`cpu_pct`、`mem_gb`（进程不在或没采到是 `null`）。
 
@@ -238,9 +245,9 @@
 | `configure` | `{ "project": { … } }` | `Configure`，成功后接着 `Doctor` | **是** |
 | `preview_update` | `{ "dbnums": […] }` | `PreviewUpdate`〔新增〕 | 否 |
 | `incremental_update` | `{ "dbnums": […] }` | `IncrementalUpdate`〔新增〕 | 否 |
-| `upgrade` | `{ "upgrade": { "session": "…", … } }` | 代理自跑（**要 `job` HMAC 签名**） | **是** |
-| `rollback` | `{ "upgrade": { … } }` | 代理自跑（**要 `job` HMAC 签名**） | **是** |
-| `upgrade_agent` | `{ "upgrade": { "session": "…", … } }` | 代理自跑（**要 `job` HMAC 签名**） | **是** |
+| `upgrade` | `{ "upgrade": { "session": "…", … } }` | 代理自跑（**有升级密钥时要 `job` HMAC 签名**） | **是** |
+| `rollback` | `{ "upgrade": { … } }` | 代理自跑（**有升级密钥时要 `job` HMAC 签名**） | **是** |
+| `upgrade_agent` | `{ "upgrade": { "session": "…", … } }` | 代理自跑（**有升级密钥时要 `job` HMAC 签名**） | **是** |
 
 `args` 没用到的字段不写（序列化时省掉）。`note` 原样进审计（截到 500 字）。
 
@@ -255,7 +262,7 @@
 3. `configure` 时尚未采到首份快照或有服务在跑（任一 `pid` 不是 0）→ 409 `services_running`。
 4. `stop`、运行中的 `restart`：后端声明不支持单服务停止（`AgentBackend::can_stop_single_service()` 为 false）→ 501 `not_supported`；真实模式下若后端支持单服务停止但依赖该服务的上游服务（`dependents(svc)`）仍在运行且未传 `force: true` → 409 `services_running`。
 5. 真实后端、`init` 时后端没在跑 → 409 `backend_down`。
-6. 升级类任务（`upgrade`、`rollback`、`upgrade_agent`）：先校验 `X-Upgrade-*` HMAC 签名（`403`），再检查参数 / 会话就绪（`400`）或回滚备份是否存在（`409 nothing_to_rollback`）。
+6. 升级类任务（`upgrade`、`rollback`、`upgrade_agent`）：先过签名这一关（有升级密钥时校验 `X-Upgrade-*` HMAC 签名；没有密钥时看 `require_key`，见 6.8；不过回 `403`），再检查参数 / 会话就绪（`400`）或回滚备份是否存在（`409 nothing_to_rollback`）。
 7. 同一时刻只跑一个任务：已有 `queued` / `running` 的 → 409 `busy`，带 `busy_job_id`。
 8. 收下：代理编号（重启后接着编）、写结果文件、交给后端（或起后台线程执行升级）、记审计 → **202 `JobAccepted`** `{ job_id, job }`。
 
@@ -348,7 +355,7 @@
 
 ### 6.4 `GET /v1/fs/probe?path=<路径>`
 
-`FsProbe { path, exists, is_dir, readable }`。**只探这三样，不列目录、不回文件名和大小**〔出入：设计稿回 `dir_count` 和最多 5 个子目录名 `sample`，按派工去掉〕。`readable`：目录以读权限打开句柄（要的是「列目录」的权限，但不真去列），文件以读打开。`path` 要是完整路径；不收 UNC（`\\服务器\共享`）和设备路径（`\\?\`、`\\.\`）——探 UNC 会让代理去连别的机器、还可能交出账户凭据；有控制字符、超过 1024 字 → 400。5 秒没探完 → 504。
+`FsProbe { path, exists, is_dir, readable }`。**只探这三样，不列目录、不回文件名和大小**〔出入：设计稿回 `dir_count` 和最多 5 个子目录名 `sample`，按派工去掉〕。`readable`：目录以读权限打开句柄（要的是「列目录」的权限，但不真去列），文件以读打开。`path` 要是完整路径；不收 UNC（`\\服务器\共享`）和设备路径（`\\?\`、`\\.\`）——探 UNC 会让代理去连别的机器、还可能交出账户凭据；有控制字符、超过 1024 字 → 400。配了 `browse_roots` 时，`path` 要在其中一个或安装根的下面，否则 403，错误码是 `bad_request`；没配就不限。5 秒没探完 → 504。
 
 ### 6.4.1 `GET /v1/e3d/projects?root=<E3D 根目录>`、`GET /v1/e3d/mdbs?root=<E3D 根目录>&project=<文件夹名>`〔新增〕
 
@@ -365,7 +372,9 @@
 
 ### 6.6 `POST /v1/debug/fault`、`POST /v1/debug/fixture`（只 mock）
 
-只在 mock 身份（`AgentBackend::is_mock()`）下开，否则 404。请求体 `{ "fault": "rs_server_exit" | "field_incident" }`、`{ "fixture": "unconfigured" | "stopped" | "running_healthy" }`；不认识的取值 400。代理交给后端、等它推一轮快照（最多 1 秒），回 `DebugResponse { ok, history_seed }`：切场景和「现场故障」带 15 分钟历史（`HistorySeed { step_secs: 5, states[4][], cpu[4][], mem[4][], disk[], commit[], queue[] }`，每个服务一组、按 数据库 / 后端 / rs-server / 前端；`cpu` / `mem` 里 `null` = 当时没有进程；`states[i][k] = { ago_secs, state }`），别的是 `null`。都进审计。〔`/v1/debug/fixture` 是新增的：面板 `Command::Fixture` 只有 mock 认，自检截图要它〕
+只在 mock 身份（`AgentBackend::is_mock()`）下开，否则 404。请求体 `{ "fault": "rs_server_exit" | "field_incident" | "database_exit" | "backend_exit" | "frontend_exit" | "rs_server_start_fail" }`、`{ "fixture": "unconfigured" | "stopped" | "running_healthy" }`；不认识的取值 400。代理交给后端、等它推一轮快照（最多 1 秒），回 `DebugResponse { ok, history_seed }`：切场景和「现场故障」带 15 分钟历史（`HistorySeed { step_secs: 5, states[4][], cpu[4][], mem[4][], disk[], commit[], queue[] }`，每个服务一组、按 数据库 / 后端 / rs-server / 前端；`cpu` / `mem` 里 `null` = 当时没有进程；`states[i][k] = { ago_secs, state }`），别的是 `null`。都进审计。〔`/v1/debug/fixture` 是新增的：面板 `Command::Fixture` 只有 mock 认，自检截图要它〕
+
+后四个故障是服务守护（6.13）测试用的〔新增〕：`database_exit`、`backend_exit`、`frontend_exit` 让那个服务「退出」（记录还在、进程没了，`bad` + `not_running`），和 `rs_server_exit` 一样；`rs_server_start_fail` 让 rs-server 退出，而且之后起它的那一步一直失败（任务以退出码 1 结束），切固定场景才恢复。只有代理自带的模拟后端认；桌面面板的模拟数据没有这几个，收到就丢掉。
 
 ### 6.7 `/v1/ping` 冒充别的协议版本（只 mock）〔新增〕
 
@@ -378,7 +387,10 @@
 
 ### 6.8 自动升级（`/v1/upgrade/*`）
 
-- 鉴权：除 `Bearer` 令牌外，**交清单**（`PUT /v1/upgrade/sessions/<id>/manifest`）与**下升级任务**（`POST /v1/jobs` 的 `upgrade` / `rollback` / `upgrade_agent`）必须附带三个签名头：`X-Upgrade-Key-Id`、`X-Upgrade-Nonce`、`X-Upgrade-Signature`。
+- 鉴权：除 `Bearer` 令牌外，要不要签名看服务器上有没有升级密钥（`<根>\run\gui\upgrade.key`，每次请求现读，换了立刻生效）和 `agent.toml` 的 `[upgrade] require_key`（缺省 `false`）：
+  - 有密钥：**交清单**（`PUT /v1/upgrade/sessions/<id>/manifest`）、**下升级任务**（`POST /v1/jobs` 的 `upgrade` / `rollback` / `upgrade_agent`）和单服务推包（6.9 的写入操作）必须附带三个签名头：`X-Upgrade-Key-Id`、`X-Upgrade-Nonce`、`X-Upgrade-Signature`。
+  - 没有密钥、`require_key = false`（缺省）：只凭令牌放行，不看签名头。
+  - 没有密钥、`require_key = true`：领随机数（`POST /v1/upgrade/nonce`）、开会话、交清单、下升级任务、单服务推包一律回 `403 upgrade_disabled`。正式服务器建议这样配，再生成密钥（`docs/INSTALL-remote.zh.md` 1.2、2.4）。
 - 签名文本四行（末尾无换行）：`aios-upgrade-v1\n<用途>\n<nonce>\n<请求体原始字节小写 sha256>`，算法为 `HMAC-SHA256(32字节密钥, 文本)` 输出小写 hex。用途：`manifest:<会话号>`、`job`、以及单服务推包 `svc_push:<METHOD> <路径>[?k=v&k=v]`（方法大写；路径去掉末尾 `/`；查询参数解码后按键排序，键和值按 RFC 3986 重新编码——只留 `A-Z a-z 0-9 - _ . ~`，其余字节写成大写 `%XX`；没有查询参数就不带 `?`）。
 - 会话号只允许 1–64 个 `[A-Za-z0-9_-]`；内容散列只允许 64 位小写 hex；所有清单文件路径必须通过安全校验且校验 `release_json.sha256`、`agent.sha256`。
 - `PUT /v1/upgrade/sessions/<id>/blobs/<sha256>?offset=<n>` 单块上限 **8 MiB**（`MAX_CHUNK_BYTES`）；`offset` 不等于服务端已收字节数时回 `409 offset_mismatch`（体同时包含 `ErrorBody` 字段与 `UpgradeBlobAck` 字段 `have` / `complete` / `sha256`）；收齐但 SHA-256 不对回 `422 hash_mismatch` 并删除 `.part`；磁盘不足回 `507 disk_full`。
@@ -389,7 +401,7 @@
 ### 6.9 单服务版本对比与推送升级（`/v1/services/*`）
 
 - 读操作：`GET /v1/services/versions`（只需 Bearer 令牌），纯只读二进制扫描版本与 SHA-256（**严禁执行任何本地或上传二进制**）。
-- 写入操作（需开启 `upgrade.key` 且全部校验 `X-Upgrade-*` HMAC-SHA256，用途见 6.8：`svc_push:<METHOD> <路径>[?k=v&k=v]`（方法大写；路径去掉末尾 `/`；查询参数解码后按键排序，键和值按 RFC 3986 重新编码——只留 `A-Z a-z 0-9 - _ . ~`，其余字节写成大写 `%XX`；没有查询参数就不带 `?`）。签名因此绑着路由和 `service` / `rel_path` / `offset` / `total` / `reset` / `finalize`，换一个就 `403 upgrade_signature`；同名查询参数出现两次回 `400`）：
+- 写入操作（有升级密钥时全部校验 `X-Upgrade-*` HMAC-SHA256，没有密钥时按 6.8 鉴权那一条的 `require_key` 规则；用途见 6.8：`svc_push:<METHOD> <路径>[?k=v&k=v]`（方法大写；路径去掉末尾 `/`；查询参数解码后按键排序，键和值按 RFC 3986 重新编码——只留 `A-Z a-z 0-9 - _ . ~`，其余字节写成大写 `%XX`；没有查询参数就不带 `?`）。签名因此绑着路由和 `service` / `rel_path` / `offset` / `total` / `reset` / `finalize`，换一个就 `403 upgrade_signature`；同名查询参数出现两次回 `400`）：
   - `PUT /v1/services/upload`：单块上限 **4 MiB**；必须提供 `total > 0`、`offset + body.len() <= total` 且 `total <= 512 MiB`。
   - `POST /v1/services/compare-path`：路径必须位于 `root` 或显式配置的工程根/浏览根目录内，禁止盘符根目录枚举，单次扫描上限 20,000 文件；`stage: false` 时候选结果放在 `candidate` 字段，不污染 `staged`。
   - `POST /v1/services/stage-clear`、`POST /v1/services/upgrade`、`POST /v1/services/rollback`：升级时按 `dependents(svc)` 停靠上游并在健康检查通过后恢复启动及清理暂存目录；无旧备份且启动失败时删除新写入目标。
@@ -400,6 +412,7 @@
 ### 6.10 免令牌模式与跨源（`no_auth` / `cors_origins`）
 
 - `agent.toml` 中 `no_auth = true`（缺省 `false`）：仅放行只读 `GET` 接口（读磁盘的 `/v1/fs/probe`、`/v1/e3d/*` 除外，照旧要令牌）；写接口（`POST` / `PUT` 等）仍强制要求 `Bearer` 令牌。免令牌模式下**不输出任何 CORS 应答头**（含 `OPTIONS`）。
+- 整包升级拉起的新代理不带命令行的 `--no-auth`，按缺省走令牌模式；`agent.toml` 里写的 `no_auth = true` 是配置，升级以后照旧生效。
 - 令牌模式下按 `cors_origins` 控制跨源：空列表放行所有 `Origin`（`*`）；非空列表仅对命中来源回显 `Access-Control-Allow-Origin` 并带 `Vary: Origin`。允许的请求头含 `Authorization, Content-Type, X-Client, X-Upgrade-Key-Id, X-Upgrade-Nonce, X-Upgrade-Signature`。
 
 ### 6.11 `GET /v1/rooms?fresh=0|1`〔新增〕
@@ -445,7 +458,7 @@
 - `<名字>` 是站点名字（= 工程名）按 UTF-8 做百分号编码之后的**一段**（网页用 `encodeURIComponent`）。代理先按 `/` 切分、再解这一段；这一段里 `+` 就是加号，不当空格。解不出来（`%` 后面不是两位十六进制，或者解出来不是 UTF-8）回 400 `bad_request`。
 - 名字不分大小写，不管首尾空白。不是这台机器上的站点回 404 `site_not_found`——和 `not_found` 分开：不认这种路径的老代理回的是 `not_found`。先认站点、再认端点：站点不在时，后面的端点有没有都回 `site_not_found`。
 - `<名字>` 后面不能是空的：`/v1/sites/<一段>` 不是带站点的写法，这一层留给代理自己的接口。现在有 `/v1/sites/new-defaults` 一个（6.12.1），别的回 404 `not_found`。名字正好叫 `new-defaults` 的站点照样用带站点的写法找（`/v1/sites/new-defaults/status` 是它的状态）。
-- 鉴权、方法、请求体（含大小上限）、应答都和去掉站点之后的那个路径一样（一律先过鉴权，再认站点名字；不带令牌时站点在不在都是 401）。`/v1/ping`（不要令牌，答的是代理自己）和 `/v1/sites`、`/v1/sites/new-defaults` 自己没有带站点的写法，带了回 404 `not_found`。
+- 鉴权、方法、请求体（含大小上限）、应答都和去掉站点之后的那个路径一样（一律先过鉴权，再认站点名字：要令牌的请求不带令牌，站点在不在都是 401。免令牌模式（6.10）下只读 `GET` 不要令牌，带站点的也一样，这时站点不在回 404 `site_not_found`）。`/v1/ping`（不要令牌，答的是代理自己）和 `/v1/sites`、`/v1/sites/new-defaults` 自己没有带站点的写法，带了回 404 `not_found`。
 - 推包签名（6.8 的 `svc_push:<METHOD> <路径>…`）里的路径是请求行里原样的那一条：带站点的写法连 `/v1/sites/<名字>` 一起签，名字按发来时的写法（不解码、不改大小写）。所以签给一个站点的请求不能挪到另一个站点，也不能在带站点和不带站点两种写法之间互换。审计里记的也是原样的路径。
 - 默认站点配置过之后有名字，带它的名字和不带是一回事；没配置时它没有名字，只能用不带站点的路径。
 - 认名字的顺序：先认登记的站点（默认站点以外的，按登记的名字），再看是不是默认站点现在的名字。
@@ -593,15 +606,54 @@
 
 老代理没有这一节的检查，也不报 `project_name_locked`。
 
+### 6.13 服务守护：`GET` / `PUT /v1/watchdog`、`POST /v1/watchdog/resume`〔新增〕
+
+Spec 045。stack 管的服务被外部关掉（记录还在、进程没了：`state = bad`、`reason_code = not_running`）时，代理里的守护交一个单服务启动任务把它起回来；人停的（`stopped`）、停用的（`disabled`；用远端数据库时本机的数据库就是这样）、别的毛病（`health_failed`、`port_taken`……）一概不动。守护每个站点各一份；带站点的写法照 6.12：`/v1/sites/<名字>/watchdog`、`/v1/sites/<名字>/watchdog/resume`。类型在 `deploy-dash-proto\src\watchdog.rs`，路径常量 `paths::WATCHDOG`、`paths::WATCHDOG_RESUME`；能力名 `watchdog.v1`（`CAP_WATCHDOG`），每个站点都报，没有这一项的代理不自动重启，客户端不显示守护的东西。
+
+**怎么判**（数在 `agent.toml` 的 `[watchdog]`：`enabled`、`confirm_samples`、`window_minutes`、`max_restarts`、`backoff_secs`，缺省是开、3、10、3、`[0, 30, 120]`）：
+
+- 连续 3 份快照（约 6 秒）都是「进程不在」才动手，中间好一次从头数。
+- 有任务在跑、`run\stack.lock` 被占着（有人在服务器上直接跑 stack 命令）时等；它依赖的服务也不在时先起依赖（比如先数据库、后后端），依赖是人停的就不起、提醒一次。
+- 一轮只起一个；守护上一个任务的结果回来之前不交下一个。第 n 次离上一次结束至少等 `backoff_secs` 的第 n 项（马上、30 秒、2 分钟）。
+- 10 分钟里自动重启了 3 次还起不住，再要起时就暂停这个服务、发一条警告通知。暂停存盘（`<站点根>\run\gui\watchdog.json`），代理重启以后照样暂停；窗口里的次数只在内存里，代理重启以后从头数。
+- 暂停以后三种办法恢复：人手动把它启动成功、`POST /v1/watchdog/resume`、开关关了再开。
+
+**快照里的 `watchdog`**（`WatchdogView`，3.3）：`{ enabled, services[] }`，`services` 固定四项，顺序同快照的 `services[]`。每项（`WatchdogService`）：
+
+- `service`；`state`：`idle`（没事：在跑、是停着的，或者开关关着）、`suspect`（看到进程不在，还没连续够次数）、`waiting`（要起，在等别的任务、依赖、退避，或者正在交任务）、`restarting`（守护交的任务在起它）、`blocked`（依赖是人停的：不起，提醒过一次）、`paused`（暂停了）；不认识的取值读成 `unknown`。
+- `reason`：为什么是这个状态，给人看（「进程不在（连续第 2 次）」「数据库停着，不自动重启后端」）；没什么好说的是空串。
+- `restarts_in_window`：窗口里已经自动重启了几次。`paused`、`paused_reason`（没暂停是空串）。
+- `last`：最近一次自动重启（`WatchdogRestart`），没有过是 `null`。
+
+守护在快照发出以后才看这一轮的样本，所以快照里的 `suspect`、`waiting` 比服务状态晚一轮（约 2 秒）；交了任务、发了提醒、暂停、任务结果核完、点了开关或恢复，都马上再发一份快照。
+
+`WatchdogRestart`：`{ at, service, pid, job_id, result, result_text }`。`at` 是交任务的时刻；`pid` 是被关掉的那个进程号，守护没见过它有进程是 `null`；`result`：`running`（任务还没结束）、`ok`（做完、退出码 0）、`failed`（别的退出码、后端没接、取消了、没等到结果）、`unknown`（代理中途重启过）；`result_text` 是结果那句话（「已起好」「退出码 1：…」，最多 200 字），任务还没结束是空串。
+
+**`GET /v1/watchdog`** → `WatchdogResponse`（样例 `watchdog.json`）：`schema`、`agent_version`，快照那一节的 `enabled`、`services` 平铺在顶层，外加 `recent[]`：最近 20 次自动重启（`WatchdogRestart`），新的在前。免令牌模式（6.10）下和别的只读接口一样不要令牌。
+
+**`PUT /v1/watchdog`**，请求体 `{ "enabled": false }`（`WatchdogSetRequest`）：要令牌。关了以后不再动手，每个服务回 `idle`；关了再开，暂停都清掉。点过开关，开关就记进 `watchdog.json`，代理重启以后照旧，不再跟着 `agent.toml`。存完盘、重发了快照才回，回的和 `GET` 一样。审计 `watchdog.set`：`args` 是 `{ enabled }`，`result` 是 `ok`。
+
+**`POST /v1/watchdog/resume`**，请求体 `{ "service": "backend" }`（`WatchdogResumeRequest`）：要令牌。恢复一个暂停了的服务：暂停清掉、窗口里的次数从头数，守护接着管（还是不在就照常数够次数再起）；存完盘、重发了快照才回。没暂停回 200、什么都不改。回的和 `GET` 一样。审计 `watchdog.resume`：`args` 是 `{ service }`，`result` 是 `ok`，没暂停是 `not_paused`。
+
+**错误**：请求体认不出、`service` 不是四个服务之一 → 400 `bad_request`，不记审计；没带令牌（免令牌模式下的两个写接口也一样）→ 401；方法不对 → 405（`/v1/watchdog` 带 `Allow: GET, PUT`，`/v1/watchdog/resume` 带 `Allow: POST`）；带站点的路径里没有这个站点 → 404 `site_not_found`。
+
+**守护交的任务**：种类还是 `start`（不加新的任务种类），`args.service` 是那个服务，`by` 是「守护」（`WATCHDOG_BY`），`from` 是 `local`（`WATCHDOG_FROM`），`note` 写原因（「进程 12345 不在了」）。和人交的任务过同一把提交锁、进同一张任务表：两边同时到只收一个，人晚了回 409 `busy`，守护晚了这一轮就不交。守护的任务在跑时人点停止，和别的任务在跑时一样回 409 `busy`，不打断它。
+
+**守护自己记的审计**：`from_ip` 是 `local`，`client` 是「守护」，`site` 照它登记的名字。`watchdog.restart`：交任务时一条，`result` 是 `accepted`，`args` 是 `{ service, pid, why }`；结果回来再一条，`result` 是 `ok` / `failed`，`args` 是 `{ service, message }`；两条都带 `job_id`。`watchdog.pause`：`result` 是 `paused`，`args` 是 `{ service, why }`。
+
+**通知**（`/v1/notices`）：交任务时「自动重启<服务>」（`info`）；依赖是人停的「<服务>没有自动重启」（`warning`，同一件事只提醒一次）；暂停时「<服务>暂停自动重启」（`warning`）。
+
+老代理没有这一节：不报 `watchdog.v1`，快照里没有 `watchdog`，这三个端点回 404。
+
 ---
 
 ## 7. 安全（服务端）
 
-- **监听**：`<根>\run\gui\agent.toml` 的 `listen`，**缺省 `127.0.0.1:8600`**；远程要显式改成 `0.0.0.0:8600` 或某块网卡的地址（命令行 `--listen` 优先）。端口不许在保护名单里（本机已知别人的端口 + stack.toml `[guard] protect_ports`）。按安装根取名的单实例互斥量 `Local\AiosDeployDashAgent-<根路径 SHA-256 前 16 位>`，第二个实例退出码 2。
-- **防火墙、登录自启**（安装类子命令，不过网）：`open-firewall`、`install-autostart`、`uninstall-autostart` **缺省只打印**要执行的命令（`--dry-run` 同义），加 `--apply` 才执行。`open-firewall` 的规则只放入站 TCP 本端口、只限代理的 exe、只在 Domain / Private，对方地址缺省本网段 `remoteip=localsubnet`；`--remote-ip <网段>` 可以换成具体的地址、网段、范围，`any`、`/0`、比 IPv4 /8（IPv6 /7）还宽的都不收——没有「不限地址」。
+- **监听**：`<根>\run\gui\agent.toml` 的 `listen`，**缺省 `127.0.0.1:8600`**；远程要显式改成 `0.0.0.0:8600` 或某块网卡的地址（命令行 `--listen` 优先）。端口不许在保护名单里（本机已知别人的端口 + stack.toml `[guard] protect_ports`）。按安装根取名的单实例互斥量，一次拿两个：`Global\AiosDeployDashAgent-<根路径 SHA-256 前 16 位>`（整台机器一个，开机时起在会话 0 的代理和登录后起的互相看得见）和同一哈希的 `Local\…`（老代理只认它，升级交接时新老互相认得）；拿不全就都放，打开时被拒绝访问也算已占。第二个实例退出码 2。
+- **防火墙、登录自启、开机自启**（安装类子命令，不过网）：`open-firewall`、`install-autostart`、`install-boot-start`、`uninstall-autostart` **缺省只打印**要执行的命令（`--dry-run` 同义），加 `--apply` 才执行。`open-firewall` 的规则只放入站 TCP 本端口、只限代理的 exe、只在 Domain / Private，对方地址缺省本网段 `remoteip=localsubnet`；`--remote-ip <网段>` 可以换成具体的地址、网段、范围，`any`、`/0`、比 IPv4 /8（IPv6 /7）还宽的都不收——没有「不限地址」。
 - **令牌**：第一次起来时生成（32 字节系统随机数，base64url 不带 `=`，43 个字），写 `<根>\run\gui\agent.token`：先建空文件、把它的权限表整个换成「不继承、只有当前账户一条 `(F)`」（`SetNamedSecurityInfoW`；文件上原来直接写着的别人的权限也一并换掉。拿不到当前账户的 SID 时退回 `icacls /inheritance:r /grant:r <账户名>:(F)`，这时直接写着的条目去不掉），再写内容、改名就位〔出入：设计写 `:R`；这里给当前账户 `(F)`，换令牌要改写文件；别的账户一样没有任何权限〕。内存里只留 SHA-256，比较是常量时间（`subtle`）。令牌文件换了（`rotate-token`）代理自己重读，旧令牌立刻 401。令牌不进日志、不进审计、`Debug` 打成 `••••`。
 - **401**：按来源 IP 轻量令牌桶限流（桶内短延迟、超阈值后立即拒绝不阻塞连接槽位），记审计（刷屏时每 20 次记一次）。
-- **审计**：`<根>\logs\gui\agent-audit.jsonl`，一行一个 JSON `{ t, from_ip, client, action, args, job_id, confirm, result }`；满 10 MB 改名 `.1`（盖掉旧的 `.1`）。请求是带着某个登记的站点来的（6.12），`client` 后面多一个 `site`（登记的名字）；对默认站点的操作没有这一项，写出来和只有一个站点时一样。`action`：`job.<kind>`（含被 400 / 409 / 501 挡下的，`result` 写原因）、`job.cancel`、`queue.pause` / `queue.resume`、`debug.fault` / `debug.fixture`、`auth.401`、`site.default_only`（只对默认站点开放的写接口被带着别的站点来调，`args` 是方法和路径）、`site.create`（新建站点，含被拒绝的，`result` 写原因；`args` 见 6.12.1）。`args` 是请求里的 `args`（没有口令：新建站点只记给没给口令）。
+- **审计**：`<根>\logs\gui\agent-audit.jsonl`，一行一个 JSON `{ t, from_ip, client, action, args, job_id, confirm, result }`；满 10 MB 改名 `.1`（盖掉旧的 `.1`）。请求是带着某个登记的站点来的（6.12），`client` 后面多一个 `site`（登记的名字）；对默认站点的操作没有这一项，写出来和只有一个站点时一样。`action`：`job.<kind>`（含被 400 / 409 / 501 挡下的，`result` 写原因）、`job.cancel`、`queue.pause` / `queue.resume`、`debug.fault` / `debug.fixture`、`auth.401`、`site.default_only`（只对默认站点开放的写接口被带着别的站点来调，`args` 是方法和路径）、`site.create`（新建站点，含被拒绝的，`result` 写原因；`args` 见 6.12.1）、`watchdog.set` / `watchdog.resume`（服务守护的开关和恢复，见 6.13）；服务守护自己动手的 `watchdog.restart`、`watchdog.pause` 不是哪个请求来的，`from_ip` 写 `local`、`client` 写「守护」（6.13）。`args` 是请求里的 `args`（没有口令：新建站点只记给没给口令）。
 - **能做的事的上限**：只会把白名单命令交给后端（第 5 节那张表）、读白名单文件、探路径（不列目录）、转发队列开关。没有「执行任意命令」「读任意文件」「写任意配置」的接口。
 - 代理自己的日志：`<根>\logs\gui\agent.log`（满 10 MB 改名 `.1`），也进 `agent` 日志来源。
 
@@ -646,3 +698,5 @@
 | 25 | 没有 | mock 的 `/v1/ping` 能报别的 `schema`（6.7） | 自检要测得到「老代理」那句 |
 | 26 | 没有 | 新增 `GET /v1/rooms`（6.11）、`caps` 的 `rooms`、`backend.room_generation` | 网页的「房间」页要一份按需读的清单；不进状态轮询，读清单不拖慢状态刷新（Spec 038） |
 | 27 | 没有 | 新增 `GET /v1/sites`、带站点的路径写法 `/v1/sites/<名字>/…`（6.12）、新建站点 `POST /v1/sites` 与 `GET /v1/sites/new-defaults`、任务种类 `create_site`（6.12.1）、已有站点改配置时的对照（6.12.2）、`ConfigSummary` 的 `project_name_locked`、能力名 `sites.v1`、站点这一组错误码 | 一台机器多个站点、按工程名区分（Spec 042）；不带站点的路径仍指默认站点，老客户端不受影响。2026-11-20 真机验收后定稿，名字没改 |
+| 28 | 三种升级任务都要签名（4.6）；没有升级密钥就是没开升级（5.9） | 有升级密钥才验签名；没有时看 `[upgrade] require_key`：缺省 `false` 只凭令牌放行，`true` 回 `403 upgrade_disabled`（6.8） | `73ea7e28e`（2026-11-16）改成缺省不要密钥；正式服务器写 `require_key = true` 恢复「必须签名」 |
+| 29 | 没有 | 新增服务守护：快照的 `watchdog`、`GET` / `PUT /v1/watchdog`、`POST /v1/watchdog/resume`（6.13）、能力名 `watchdog.v1`、审计 `watchdog.*`、四个模拟故障 | 服务被外部关掉（记录还在、进程没了）以后不用等人去点（Spec 045）；只加，老客户端不受影响。2026-11-22 成功标准对照后定稿，名字没改 |

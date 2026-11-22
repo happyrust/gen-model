@@ -1,0 +1,16 @@
+-- 登记: D2-wlopen-move（CT-D2 / CT-D3 / CT-A4；GitHub #330 验收项 3：墙开孔 WLOPEN 沿墙位移验证宿主 CTWALL 重算）
+-- 语义: 仅修改 CTWALL->WLFEAT 下 WLOPEN /AIOS-SUITE-T5-P5-WLO1 的 ZDIST（1000mm -> 1800mm），不动宿主 CTWALL 与 RPATH。
+-- expected_net: modified | restore 搭档: ida_gaps/wlopen_move_restore.mac | 前置: ida_gaps/setup_p5.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-T5-WLOPEN-MOVE-APPLY-ALIVE
+/AIOS-SUITE-T5-P5-WLO1
+Q REF
+Q NAME
+Q TYPE
+Q ZDIST
+Q VDIST
+ZDIST 1800
+Q ZDIST
+SAVEWORK 'AIOS suite T5 ida_gaps/wlopen_move apply: WLOPEN WLO1 ZDIST 1000->1800'
+$P SUITE-T5-WLOPEN-MOVE-APPLY-DONE
+ALPHA LOG END

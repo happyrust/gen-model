@@ -100,6 +100,10 @@ pub enum Command {
     IncrementalUpdate(Vec<u32>),
     /// 增量同步开（恢复出队）/ 关（暂停出队）：后端 `POST /api/v1/queue/resume|pause`。
     SetIncrements(bool),
+    /// 「自动重启」开关（规范 045）：`PUT /v1/watchdog`。界面只在快照里有守护时发，只有经代理的实现认。
+    SetWatchdog(bool),
+    /// 恢复一个被守护暂停了的服务：`POST /v1/watchdog/resume`。
+    ResumeWatchdog(Svc),
     RefreshNow,
     /// 只有模拟实现认。
     InjectFault(Fault),

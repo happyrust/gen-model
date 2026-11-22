@@ -1,0 +1,32 @@
+-- 登记: D7-gensec-spine-move（CT-D7 / CT-A3；现算标架级联：GENSEC SPINE 脊线点位移）
+-- 语义: 只移动 GENSEC 名下 SPINE 的端点 POINSP2（BY U 300），不改 GENSEC 自身属性；验证宿主 GENSEC 与其下 datum/FIXING 整棵子树重建。
+-- expected_net: modified | restore 搭档: ida_gaps/gensec_spine_move_restore.mac | 前置: ida_gaps/setup.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-T5-GENSEC-SPINE-MOVE-APPLY-ALIVE
+/AIOS-SUITE-T5-GENSEC-FR1-GE2
+Q REF
+Q NAME
+Q TYPE
+Q POS WRT /*
+Q CUTL
+/AIOS-SUITE-T5-GENSEC-SPINE
+Q REF
+Q NAME
+Q MEMB
+/AIOS-SUITE-T5-GENSEC-POINSP2
+Q REF
+Q NAME
+Q POS
+Q POS WRT /*
+BY U 300
+Q POS
+Q POS WRT /*
+/AIOS-SUITE-T5-GENSEC-FR1-GE2
+Q CUTL
+/AIOS-SUITE-T5-GENSEC-FR1-GE2-JL1-PL1-FI1
+Q REF
+Q NAME
+Q POS WRT /*
+SAVEWORK 'AIOS suite T5 ida_gaps/gensec_spine_move apply: POINSP2 BY U 300'
+$P SUITE-T5-GENSEC-SPINE-MOVE-APPLY-DONE
+ALPHA LOG END

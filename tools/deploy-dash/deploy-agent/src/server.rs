@@ -35,6 +35,7 @@ use crate::upgrade_apply;
 use crate::upgrade_http::{self as upgrade, UpgradeHub, UpgradeRoute};
 use crate::upgrade_key::{self, SignHeaders};
 use crate::upgrade_store as store;
+use crate::watchdog::{self, Watchdog};
 use crate::{AGENT_VERSION, e3d_list, fsx, room_list, sites, stackcfg, svc_upgrade, sys, timefmt};
 
 const MAX_CONNECTIONS: usize = 128;
@@ -183,11 +184,16 @@ pub(crate) struct Site {
     jobs: Mutex<JobTable>,
     submit: tokio::sync::Mutex<()>,
     stack_tail: Mutex<FileTail>,
+    /// 服务守护（规范 045）：泵每拿到一份快照问它一次，这个站点的执行任务（[`watchdog_exec`]）照它说的交任务。
+    watchdog: Mutex<Watchdog>,
+    /// 存 `watchdog.json` 一次一个：执行任务和开关、恢复的接口都会存，后存的那份不能被先存的盖掉。
+    watchdog_save: tokio::sync::Mutex<()>,
 }
 
 impl Site {
-    /// 一个站点的运行时状态。`table` 是从这个站点自己的任务目录读回来的；事件泵（[`pump`]）由调用方另起。
-    fn new(root: PathBuf, name: Option<String>, backend: Box<dyn AgentBackend>, table: JobTable, log_ring_lines: usize) -> Site {
+    /// 一个站点的运行时状态。`table` 是从这个站点自己的任务目录读回来的，`watchdog` 是 [`open_watchdog`] 按它的根读回来的；
+    /// 事件泵（[`pump`]）由调用方另起。
+    fn new(root: PathBuf, name: Option<String>, backend: Box<dyn AgentBackend>, table: JobTable, log_ring_lines: usize, watchdog: Watchdog) -> Site {
         Site {
             name,
             mock: backend.is_mock(),
@@ -203,6 +209,8 @@ impl Site {
             jobs: Mutex::new(table),
             submit: tokio::sync::Mutex::new(()),
             stack_tail: Mutex::new(FileTail::new(site_paths::stack_log_dir(&root))),
+            watchdog: Mutex::new(watchdog),
+            watchdog_save: tokio::sync::Mutex::new(()),
             root,
         }
     }
@@ -259,6 +267,13 @@ impl Site {
 
     pub(crate) fn stack(&self) -> Option<crate::backend::StackState> {
         read(&self.snap).stack.clone()
+    }
+
+    /// 往这个站点的通知里放一条。调用方另外发布快照，`notice_seq` 才变。
+    fn notify(&self, kind: NoticeKind, title: String, message: String) {
+        let mut ring = lock(&self.notices);
+        let n = ring.newest() + 1;
+        ring.push(Notice { n, at: timefmt::now_iso(), kind, title, message });
     }
 }
 
@@ -337,7 +352,7 @@ impl Shared {
 
     pub(crate) fn rollback_handover_rebind(&self) {
         if self.cfg.single_instance && lock(&self.instance_guard).is_none() {
-            if let Ok(Some(g)) = sys::acquire_single_instance(&sys::instance_mutex_name(&self.cfg.root)) {
+            if let Ok(Some(g)) = sys::acquire_single_instance(&sys::instance_mutex_names(&self.cfg.root)) {
                 *lock(&self.instance_guard) = Some(g);
             }
         }
@@ -432,6 +447,24 @@ impl Shared {
         }
     }
 
+    /// 不是哪个请求做的事（服务守护，规范 045）进审计：来源 `local`、客户端「守护」，站点照它登记的名字，别的和 `audit` 一样。
+    pub(crate) fn audit_local(&self, site: &Site, action: &str, args: serde_json::Value, job_id: Option<u64>, result: &str) {
+        let entry = AuditEntry {
+            t: timefmt::now_iso(),
+            from_ip: crate::watchdog::FROM.to_string(),
+            client: crate::watchdog::BY.to_string(),
+            site: site.name.clone(),
+            action: action.to_string(),
+            args,
+            job_id,
+            confirm: None,
+            result: result.to_string(),
+        };
+        if let Err(e) = self.audit.append(&entry) {
+            self.agent_log(LogLevel::Error, format!("审计写不进去（{}）：{e}", self.audit.path().display()));
+        }
+    }
+
     /// 重新拼快照、`seq` 加一、叫醒长轮询。还没收到第一份快照时什么都不做。
     fn publish(&self, site: &Site) {
         let (active, last) = {
@@ -440,13 +473,14 @@ impl Shared {
         };
         let notice_seq = lock(&site.notices).newest();
         let log_heads = lock(&site.logs).heads();
+        let watchdog = Some(lock(&site.watchdog).view(Instant::now()).wire());
         let seq = {
             let mut s = write(&site.snap);
             if s.stack.is_none() {
                 return;
             }
             s.seq += 1;
-            let x = Extras { agent_version: AGENT_VERSION, instance: &self.instance, active: active.as_ref(), last: last.as_ref(), notice_seq, log_heads };
+            let x = Extras { agent_version: AGENT_VERSION, instance: &self.instance, active: active.as_ref(), last: last.as_ref(), notice_seq, log_heads, watchdog };
             let assembled = state::assemble(&s, &x);
             s.snapshot = assembled;
             s.seq
@@ -579,6 +613,15 @@ impl Shared {
         }
     }
 
+    /// 一份新快照之后问一次守护（规范 045）：要做的事交给这个站点的执行任务（[`watchdog_exec`]），这里不等锁、不碰盘。
+    fn ask_watchdog(&self, site: &Site, todo: &tokio_mpsc::UnboundedSender<WatchdogTodo>) {
+        let Some(sample) = sample_of(site) else { return };
+        let actions = lock(&site.watchdog).observe(&sample, &watchdog_now());
+        for a in actions {
+            let _ = todo.send(WatchdogTodo::Act(a));
+        }
+    }
+
     fn url_host(&self, req: &Request) -> String {
         if let Some(h) = state::host_of_url(&self.cfg.public_url) {
             return h;
@@ -662,19 +705,23 @@ impl AgentHandle {
     pub(crate) fn take_instance_guard_later(&self) {
         let shared = self.shared.clone();
         std::thread::spawn(move || {
-            let name = sys::instance_mutex_name(&shared.cfg.root);
+            let names = sys::instance_mutex_names(&shared.cfg.root);
             let started = std::time::Instant::now();
             loop {
                 if lock(&shared.instance_guard).is_some() {
                     return;
                 }
-                if let Ok(Some(g)) = sys::acquire_single_instance(&name) {
+                if let Ok(Some(g)) = sys::acquire_single_instance(&names) {
+                    let note = g.note().map(str::to_owned);
                     let mut slot = lock(&shared.instance_guard);
                     if slot.is_none() {
                         *slot = Some(g);
                     }
                     drop(slot);
                     shared.agent_log(LogLevel::Info, format!("旧代理已退出，单实例互斥量补拿到了（等了 {:.1} 秒）", started.elapsed().as_secs_f32()));
+                    if let Some(n) = note {
+                        shared.agent_log(LogLevel::Warn, n);
+                    }
                     return;
                 }
                 // 旧进程正常一两秒就退出；老不退的（卡死了）慢慢看，反正它占着互斥量，别的代理也起不来
@@ -760,7 +807,8 @@ pub(crate) async fn start_agent_with_guard(
         .as_ref()
         .map(|p| (store::file_sha256(p).unwrap_or_default(), std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)))
         .unwrap_or_default();
-    let default_site = Arc::new(Site::new(config.root.clone(), None, backend, table, config.log_ring_lines));
+    let (site_watchdog, watchdog_note) = open_watchdog(&config, &config.root);
+    let default_site = Arc::new(Site::new(config.root.clone(), None, backend, table, config.log_ring_lines, site_watchdog));
     let shared = Arc::new(Shared {
         addr: Mutex::new(addr),
         instance,
@@ -786,6 +834,10 @@ pub(crate) async fn start_agent_with_guard(
     });
     lock(&shared.auth).refresh();
     shared.agent_log(LogLevel::Info, format!("代理 {AGENT_VERSION} 起来了：听 {addr}，安装根 {}，后端「{label}」", shared.cfg.root.display()));
+    let lock_note = lock(&shared.instance_guard).as_ref().and_then(|g| g.note().map(str::to_owned));
+    if let Some(n) = lock_note {
+        shared.agent_log(LogLevel::Warn, n);
+    }
     if created {
         shared.agent_log(LogLevel::Info, format!("第一次起来：生成了令牌文件 {}（{acl_note}）。在服务器上用 show-token 看", shared.cfg.token_path().display()));
     }
@@ -824,6 +876,12 @@ pub(crate) async fn start_agent_with_guard(
         }
         Some(_) => shared.agent_log(LogLevel::Warn, "mock_ping_schema 只在模拟数据时有效：这是真实后端，不理它"),
         None => {}
+    }
+    for n in &shared.cfg.watchdog.notes {
+        shared.agent_log(LogLevel::Warn, n.clone());
+    }
+    if let Some(n) = watchdog_note {
+        shared.agent_log(LogLevel::Warn, n);
     }
 
     // 先起事件泵，让快照通道处于活跃状态；在开始接 HTTP 连接前执行崩溃恢复 `recover()` 与 7 天清理 GC
@@ -942,7 +1000,8 @@ fn open_site(sh: &Shared, factory: &BackendFactory, name: &str, root: PathBuf) -
     let mut backend = factory(&SiteSeed { root: root.clone(), name: name.to_string() });
     let (sink, stream) = EventSink::channel();
     backend.start(sink);
-    let site = Arc::new(Site::new(root, Some(name.to_string()), backend, table, sh.cfg.log_ring_lines));
+    let (site_watchdog, watchdog_note) = open_watchdog(&sh.cfg, &root);
+    let site = Arc::new(Site::new(root, Some(name.to_string()), backend, table, sh.cfg.log_ring_lines, site_watchdog));
     {
         let mut logs = lock(&site.logs);
         for l in restored {
@@ -952,10 +1011,25 @@ fn open_site(sh: &Shared, factory: &BackendFactory, name: &str, root: PathBuf) -
     for n in notes {
         sh.agent_log(LogLevel::Info, format!("{}{n}", site.tag()));
     }
+    if let Some(n) = watchdog_note {
+        sh.agent_log(LogLevel::Warn, format!("{}{n}", site.tag()));
+    }
     (site, stream)
 }
 
+/// 一个站点的守护：照 `agent.toml [watchdog]` 建，读回上次存在 `run\gui\watchdog.json` 的开关、暂停和最近的记录。
+/// 读不了回一句原因，调用方写进代理日志；守护照缺省起来。
+fn open_watchdog(cfg: &AgentConfig, root: &Path) -> (Watchdog, Option<String>) {
+    match watchdog::load(&site_paths::watchdog_json(root)) {
+        Ok(Some(saved)) => (Watchdog::restore(cfg.watchdog.clone(), saved), None),
+        Ok(None) => (Watchdog::new(cfg.watchdog.clone()), None),
+        Err(e) => (Watchdog::new(cfg.watchdog.clone()), Some(format!("服务守护：{e}。这次照缺省起来：开关照 agent.toml，没有暂停的服务"))),
+    }
+}
+
 async fn pump(sh: Arc<Shared>, site: Arc<Site>, mut stream: EventStream, mut shutdown: watch::Receiver<bool>) {
+    let (watchdog_tx, watchdog_rx) = tokio_mpsc::unbounded_channel();
+    let watchdog_task = tokio::spawn(watchdog_exec(sh.clone(), site.clone(), watchdog_rx, shutdown.clone()));
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut ticks = 0u64;
@@ -963,14 +1037,24 @@ async fn pump(sh: Arc<Shared>, site: Arc<Site>, mut stream: EventStream, mut shu
         tokio::select! {
             ev = stream.recv() => {
                 let Some(ev) = ev else { break };
+                let mut sampled = matches!(ev, BackendEvent::Snapshot(_));
+                let mut ended = matches!(ev, BackendEvent::JobFinished { .. });
                 let mut dirty = sh.apply(&site, ev);
                 // 同一轮采样的快照、指标、后端任务一起到：攒 30 毫秒再发布，seq 只加一次
                 tokio::time::sleep(Duration::from_millis(30)).await;
                 while let Some(ev) = stream.try_recv() {
+                    sampled |= matches!(ev, BackendEvent::Snapshot(_));
+                    ended |= matches!(ev, BackendEvent::JobFinished { .. });
                     dirty |= sh.apply(&site, ev);
                 }
                 if dirty {
                     sh.publish(&site);
+                }
+                if sampled || ended {
+                    let _ = watchdog_tx.send(WatchdogTodo::Settle);
+                }
+                if sampled {
+                    sh.ask_watchdog(&site, &watchdog_tx);
                 }
             }
             _ = tick.tick() => {
@@ -996,6 +1080,206 @@ async fn pump(sh: Arc<Shared>, site: Arc<Site>, mut stream: EventStream, mut shu
             }
         }
     }
+    drop(watchdog_tx);
+    let _ = watchdog_task.await;
+}
+
+/// 守护看的样本：最新一份快照里四个服务的启用、状态、原因码、进程号，加上这个站点正在跑的任务。还没采到快照是 `None`。
+fn sample_of(site: &Site) -> Option<watchdog::Sample> {
+    let active_job = site.active_job_id();
+    let s = read(&site.snap);
+    s.stack.as_ref()?;
+    let services = s
+        .snapshot
+        .as_ref()?
+        .services
+        .iter()
+        .map(|v| watchdog::SvcView { svc: v.name, enabled: v.enabled, state: v.state, reason: v.reason_code, pid: v.pid })
+        .collect();
+    Some(watchdog::Sample { services, active_job })
+}
+
+fn watchdog_now() -> watchdog::Now {
+    watchdog::Now { mono: Instant::now(), wall: timefmt::now_iso() }
+}
+
+/// 泵交给守护执行任务（[`watchdog_exec`]）的事。
+enum WatchdogTodo {
+    /// 判定说这一轮要做的事。
+    Act(watchdog::Action),
+    /// 来了一份快照，或者有任务结束了：核一下守护交的任务结束没有（[`settle_watchdog`]）。
+    Settle,
+}
+
+/// 守护的执行任务，一个站点一个，跟着泵起（规范 045）：泵把判定要做的事交过来，这里探锁、拿提交锁、交任务，发通知、写日志、记审计；
+/// 守护交的任务结束了把结果交回判定。每做完一件，要存盘的东西变了就存。
+/// 泵停了（站点收掉、代理要退）就不再有新的事，这里做完手上这件、再存一次盘也停；泵等它停了才算停完。
+async fn watchdog_exec(sh: Arc<Shared>, site: Arc<Site>, mut todo: tokio_mpsc::UnboundedReceiver<WatchdogTodo>, shutdown: watch::Receiver<bool>) {
+    while let Some(item) = todo.recv().await {
+        if *shutdown.borrow() {
+            break;
+        }
+        match item {
+            WatchdogTodo::Settle => settle_watchdog(&sh, &site),
+            WatchdogTodo::Act(watchdog::Action::Restart { svc, pid, why }) => watchdog_restart(&sh, &site, svc, pid, why).await,
+            WatchdogTodo::Act(watchdog::Action::Remind { svc, why }) => {
+                sh.agent_log(LogLevel::Warn, format!("{}服务守护：{why}", site.tag()));
+                site.notify(NoticeKind::Warning, format!("{}没有自动重启", svc.title()), why);
+                sh.publish(&site);
+            }
+            WatchdogTodo::Act(watchdog::Action::Pause { svc, why }) => {
+                sh.agent_log(LogLevel::Warn, format!("{}服务守护暂停了{}的自动重启：{why}", site.tag(), svc.title()));
+                sh.audit_local(&site, "watchdog.pause", serde_json::json!({ "service": svc, "why": why }), None, "paused");
+                site.notify(NoticeKind::Warning, format!("{}暂停自动重启", svc.title()), format!("{why}。查明原因后手动启动它，起来以后守护接着管"));
+                sh.publish(&site);
+            }
+        }
+        save_watchdog(&sh, &site).await;
+    }
+    save_watchdog(&sh, &site).await;
+}
+
+/// 交守护的启动任务（计划 2.2）：探锁 → 拿提交锁 → 再看一次有没有任务、再问一次判定 → 用 `plan` 拼 → 收下、交给后端。
+/// 哪一步没过都告诉判定这次没交成，下一份快照再说。
+async fn watchdog_restart(sh: &Arc<Shared>, site: &Arc<Site>, svc: SvcName, pid: Option<u32>, why: String) {
+    let skip = |reason: String| lock(&site.watchdog).not_submitted(svc, &reason);
+    match sys::stack_lock_busy(&site.root) {
+        Ok(false) => {}
+        Ok(true) => return skip("有 stack 命令在起停（stack.lock 占着），等它结束".into()),
+        Err(e) => {
+            sh.agent_log(LogLevel::Warn, format!("{}服务守护：{e}，当作有 stack 命令在跑", site.tag()));
+            return skip(format!("{e}，当作有 stack 命令在跑"));
+        }
+    }
+    let _submitting = site.submit.lock().await;
+    if let Some(id) = site.active_job_id() {
+        return skip(format!("任务 #{id} 在跑，等它结束"));
+    }
+    let still_gone = sample_of(site).is_some_and(|s| s.services.iter().any(|v| v.svc == svc && v.gone()));
+    if !lock(&site.watchdog).confirm(svc, still_gone) {
+        return;
+    }
+    let jr = JobRequest { kind: JobKindName::Start, args: JobArgs { service: Some(svc), ..Default::default() }, confirm: false, note: why.clone() };
+    let (label, chain) = match plan(&jr) {
+        Ok(p) => p,
+        Err(e) => return skip(e),
+    };
+    let new = NewJob { kind: jr.kind, args: jr.args, label: label.clone(), by: watchdog::BY.into(), from: watchdog::FROM.into(), confirm: false, note: why.clone(), chain };
+    let s = site.clone();
+    let created = tokio::task::spawn_blocking(move || {
+        let mut table = lock(&s.jobs);
+        match table.active_id() {
+            Some(busy) => Err(busy),
+            None => Ok(table.create(new)),
+        }
+    })
+    .await;
+    let (id, first) = match created {
+        Ok(Ok(v)) => v,
+        Ok(Err(busy)) => return skip(format!("任务 #{busy} 在跑，等它结束")),
+        Err(e) => {
+            sh.agent_log(LogLevel::Error, format!("{}服务守护建任务时出了异常：{e}", site.tag()));
+            return skip(format!("建任务时出了异常：{e}"));
+        }
+    };
+    site.backend_send(first);
+    lock(&site.watchdog).started(svc, id, pid, &watchdog_now());
+    sh.audit_local(site, "watchdog.restart", serde_json::json!({ "service": svc, "pid": pid, "why": why }), Some(id), "accepted");
+    sh.agent_log(LogLevel::Info, format!("{}服务守护：{}的{why}，交了任务 {id}（{label}）", site.tag(), svc.title()));
+    site.notify(NoticeKind::Info, format!("自动重启{}", svc.title()), format!("{}的{why}，守护交了任务 #{id}（{label}）", svc.title()));
+    sh.publish(site);
+}
+
+/// 守护交的任务结束了就把结果交给判定，再记一条 `watchdog.restart`（规范 045 T208）。按任务号到任务表里看，
+/// 不靠结束事件：超时丢了的、被拒的不一定有。代理重启以前交的不追：判定读回来时就不记得它。
+fn settle_watchdog(sh: &Shared, site: &Site) {
+    let Some(id) = lock(&site.watchdog).pending_job() else { return };
+    let (ok, text) = match lock(&site.jobs).get(id) {
+        Some(info) if info.state.is_active() => return,
+        Some(info) => job_outcome(info),
+        None => (false, "任务表里找不到这个任务".to_string()),
+    };
+    let Some(svc) = lock(&site.watchdog).finished(id, ok, &text, &watchdog_now()) else { return };
+    sh.audit_local(site, "watchdog.restart", serde_json::json!({ "service": svc, "message": text }), Some(id), if ok { "ok" } else { "failed" });
+    if ok {
+        sh.agent_log(LogLevel::Info, format!("{}服务守护：任务 {id} 把{}起好了", site.tag(), svc.title()));
+    } else {
+        sh.agent_log(LogLevel::Warn, format!("{}服务守护：任务 {id} 没把{}起来：{text}", site.tag(), svc.title()));
+    }
+    sh.publish(site);
+}
+
+/// 守护交的任务结束得怎么样：做完、退出码 0 才算起好了；别的退出码、后端没接、取消、没等到结果都算没起来。
+/// 那句结果要进守护的记录、要存盘，太长的截掉。
+fn job_outcome(info: &proto::JobInfo) -> (bool, String) {
+    let head = match (info.state, info.exit_code) {
+        (proto::JobState::Done, Some(0)) => return (true, "已起好".to_string()),
+        (proto::JobState::Done, Some(code)) => format!("退出码 {code}"),
+        (proto::JobState::Rejected, _) => "后端没接".to_string(),
+        (proto::JobState::Cancelled, _) => "取消了".to_string(),
+        (proto::JobState::Lost, _) => "没等到结果".to_string(),
+        _ => "没起来".to_string(),
+    };
+    let text = if info.message.is_empty() { head } else { format!("{head}：{}", info.message) };
+    (false, text.chars().take(200).collect())
+}
+
+/// 守护要存盘的东西（开关、暂停、最近的记录）变了就写 `run\gui\watchdog.json`（规范 045 Q7）。
+/// 写不进去记一行代理日志，下次再变时连同这次的一起写。
+async fn save_watchdog(sh: &Shared, site: &Site) {
+    let _one = site.watchdog_save.lock().await;
+    let saved = {
+        let mut w = lock(&site.watchdog);
+        if !w.take_dirty() {
+            return;
+        }
+        w.saved()
+    };
+    let path = site_paths::watchdog_json(&site.root);
+    let err = match tokio::task::spawn_blocking(move || watchdog::store(&path, &saved)).await {
+        Ok(Ok(())) => return,
+        Ok(Err(e)) => e,
+        Err(e) => format!("存盘时出了异常：{e}"),
+    };
+    sh.agent_log(LogLevel::Error, format!("{}服务守护：{err}", site.tag()));
+}
+
+/// `GET /v1/watchdog`：快照里那一节，外加最近 20 次自动重启（新的在前）。
+fn h_watchdog(site: &Site) -> Response {
+    let view = lock(&site.watchdog).view(Instant::now());
+    json(200, &view.response(AGENT_VERSION))
+}
+
+/// `PUT /v1/watchdog`：开关。关了再开，暂停都清掉（规范 Q5）。存完盘、记了审计 `watchdog.set`、重发了快照才回，回的和 `GET` 一样。
+async fn h_watchdog_set(sh: &Arc<Shared>, site: &Site, req: &Request) -> Response {
+    let body = match parse_body::<proto::WatchdogSetRequest>(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    lock(&site.watchdog).set_enabled(body.enabled);
+    sh.audit(req, "watchdog.set", serde_json::json!({ "enabled": body.enabled }), None, None, "ok");
+    sh.agent_log(LogLevel::Info, format!("{}服务守护{}", site.tag(), if body.enabled { "打开了" } else { "关掉了" }));
+    save_watchdog(sh, site).await;
+    sh.publish(site);
+    h_watchdog(site)
+}
+
+/// `POST /v1/watchdog/resume`：恢复一个暂停了的服务，窗口里的次数从头数（规范 Q5）。服务名不认识回 400；
+/// 没暂停回 200、什么都不改，审计结果记 `not_paused`。
+async fn h_watchdog_resume(sh: &Arc<Shared>, site: &Site, req: &Request) -> Response {
+    let svc = match parse_body::<proto::WatchdogResumeRequest>(req) {
+        Ok(b) if b.service.index().is_some() => b.service,
+        Ok(_) => return err(400, code::BAD_REQUEST, "service 只认 database、backend、rs_server、frontend"),
+        Err(r) => return r,
+    };
+    let resumed = lock(&site.watchdog).resume(svc);
+    sh.audit(req, "watchdog.resume", serde_json::json!({ "service": svc }), None, None, if resumed { "ok" } else { "not_paused" });
+    if resumed {
+        sh.agent_log(LogLevel::Info, format!("{}服务守护：恢复了{}的自动重启", site.tag(), svc.title()));
+        save_watchdog(sh, site).await;
+        sh.publish(site);
+    }
+    h_watchdog(site)
 }
 
 async fn accept_loop(
@@ -1154,7 +1438,7 @@ fn parse_body<T: serde::de::DeserializeOwned>(req: &Request) -> Result<T, Respon
 fn allowed(segs: &[&str]) -> Option<&'static str> {
     Some(match segs {
         [] | ["index.html"] | ["dashboard"] => "GET",
-        ["v1", "ping"] | ["v1", "info"] | ["v1", "status"] | ["v1", "logs"] | ["v1", "logs", _] | ["v1", "notices"] | ["v1", "dbnums"] | ["v1", "rooms"] | ["v1", "config"] | ["v1", "fs", "probe"] | ["v1", "services", "versions"] => "GET",
+        ["v1", "ping"] | ["v1", "info"] | ["v1", "status"] | ["v1", "logs"] | ["v1", "logs", _] | ["v1", "notices"] | ["v1", "dbnums"] | ["v1", "rooms"] | ["v1", "config"] | ["v1", "fs", "probe"] | ["v1", "e3d", "projects"] | ["v1", "e3d", "mdbs"] | ["v1", "services", "versions"] => "GET",
         ["v1", "jobs"] | ["v1", "sites"] => "GET, POST",
         ["v1", "sites", "new-defaults"] => "GET",
         ["v1", "jobs", _] | ["v1", "jobs", _, "output"] => "GET",
@@ -1170,6 +1454,9 @@ fn allowed(segs: &[&str]) -> Option<&'static str> {
         | ["v1", "debug", "fixture"] => "POST",
         ["v1", "services", "upload"] => "PUT",
         ["v1", "config", "project"] | ["v1", "config", "services"] => "PUT",
+        // 服务守护（规范 045）
+        ["v1", "watchdog"] => "GET, PUT",
+        ["v1", "watchdog", "resume"] => "POST",
         // 自动升级（设计第 4 节）
         ["v1", "upgrade", "inventory"] | ["v1", "upgrade", "history"] | ["v1", "upgrade", "sessions", _] => "GET",
         ["v1", "upgrade", "nonce"] | ["v1", "upgrade", "sessions"] => "POST",
@@ -1236,6 +1523,9 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         ("POST", ["v1", "jobs", id, "cancel"]) => h_job_cancel(sh, site, &req, id),
         ("POST", ["v1", "queue", "pause"]) => h_queue(sh, site, &req, false).await,
         ("POST", ["v1", "queue", "resume"]) => h_queue(sh, site, &req, true).await,
+        ("GET", ["v1", "watchdog"]) => h_watchdog(site),
+        ("PUT", ["v1", "watchdog"]) => h_watchdog_set(sh, site, &req).await,
+        ("POST", ["v1", "watchdog", "resume"]) => h_watchdog_resume(sh, site, &req).await,
         ("GET", ["v1", "dbnums"]) => h_dbnums(site).await,
         ("GET", ["v1", "rooms"]) => h_rooms(sh, site, &req).await,
         ("GET", ["v1", "config"]) => h_config(sh, site).await,
@@ -1262,7 +1552,7 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         }
         ("POST", ["v1", "debug", "fault"]) if mock => match parse_body::<DebugFault>(&req) {
             Ok(f) if f.fault != FaultName::Unknown => h_debug(sh, site, &req, "debug.fault", serde_json::json!({ "fault": f.fault }), BackendCommand::InjectFault(f.fault)).await,
-            Ok(_) => err(400, code::BAD_REQUEST, "fault 只认 rs_server_exit、field_incident"),
+            Ok(_) => err(400, code::BAD_REQUEST, "fault 只认 rs_server_exit、field_incident、database_exit、backend_exit、frontend_exit、rs_server_start_fail"),
             Err(r) => r,
         },
         ("POST", ["v1", "debug", "fixture"]) if mock => match parse_body::<DebugFixture>(&req) {
@@ -2358,6 +2648,8 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
         "services.push",
         "fs.probe",
         "refresh",
+        // 服务守护（规范 045）：快照里有 `watchdog` 一节，有开关和恢复的接口。守护每个站点各有一份，哪个站点都报。
+        proto::CAP_WATCHDOG,
         // 自动升级（设计 4.1）：有这一项 = 代理有 /v1/upgrade/* 的端点；开没开看 inventory 的 enabled。
         proto::CAP_UPGRADE,
         // 交清单时只要「这次真要换、盘上又没有」的内容（设计 4.4）。面板看到它才敢直接交整份清单。
@@ -3973,5 +4265,45 @@ mod create_site_tests {
         assert_eq!(first_few(&list, 3), "a、b、c");
         assert_eq!(first_few(&list, 2), "a、b 等共 3 个");
         assert_eq!(first_few(&[], 2), "");
+    }
+
+    /// 守护做的事进审计：来源 `local`、客户端「守护」，安装根这个站点不写 `site`；字段和请求来的那种一样。
+    #[test]
+    fn audit_local_writes_local_and_the_watchdog_as_the_client() {
+        let root = std::env::temp_dir().join(format!("deploy-agent-audit-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut cfg = AgentConfig::new(&root);
+        cfg.listen = "127.0.0.1:0".parse().unwrap();
+        cfg.protect_token_file = false;
+        cfg.write_agent_log = false;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            let backend = crate::mock::MockBackend::new(crate::mock::MockOptions::default());
+            let agent = start_agent(cfg, Box::new(backend)).await.unwrap();
+            let sh = agent.shared.clone();
+            sh.audit_local(&sh.default_site, "watchdog.restart", serde_json::json!({ "service": "rs_server", "pid": 4321 }), Some(7), "accepted");
+            let text = std::fs::read_to_string(sh.cfg.audit_path()).unwrap();
+            let last: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+            assert_eq!((last["from_ip"].as_str(), last["client"].as_str()), (Some("local"), Some(crate::watchdog::BY)));
+            assert_eq!((last["action"].as_str(), last["args"]["service"].as_str(), last["job_id"].as_u64(), last["result"].as_str()), (Some("watchdog.restart"), Some("rs_server"), Some(7), Some("accepted")));
+            assert!(last.get("site").is_none(), "安装根这个站点不写 site");
+            assert!(last["confirm"].is_null());
+            agent.shutdown().await;
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 守护交的任务怎么算起好了：只有做完、退出码 0；别的都算没起来，带上任务自己的那句话。
+    #[test]
+    fn a_watchdog_job_counts_as_started_only_when_done_with_exit_code_zero() {
+        let job = |state: proto::JobState, exit_code: Option<i32>, message: &str| proto::JobInfo { state, exit_code, message: message.into(), ..Default::default() };
+        assert_eq!(job_outcome(&job(proto::JobState::Done, Some(0), "rs-server 已启动")), (true, "已起好".to_string()));
+        assert_eq!(job_outcome(&job(proto::JobState::Done, Some(1), "rs-server 没起来")), (false, "退出码 1：rs-server 没起来".to_string()));
+        assert_eq!(job_outcome(&job(proto::JobState::Rejected, None, "")), (false, "后端没接".to_string()));
+        assert_eq!(job_outcome(&job(proto::JobState::Cancelled, None, "")), (false, "取消了".to_string()));
+        assert_eq!(job_outcome(&job(proto::JobState::Lost, None, "后端 30 秒内没有开始这个任务")), (false, "没等到结果：后端 30 秒内没有开始这个任务".to_string()));
+        let (ok, text) = job_outcome(&job(proto::JobState::Done, Some(2), &"很长".repeat(300)));
+        assert!(!ok);
+        assert_eq!(text.chars().count(), 200, "太长的截掉");
     }
 }

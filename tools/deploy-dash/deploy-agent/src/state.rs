@@ -46,6 +46,7 @@ pub struct Extras<'a> {
     pub last: Option<&'a JobInfo>,
     pub notice_seq: u64,
     pub log_heads: BTreeMap<String, u64>,
+    pub watchdog: Option<proto::WatchdogView>,
 }
 
 impl StackState {
@@ -114,6 +115,7 @@ pub fn assemble(snap: &Snap, x: &Extras) -> Option<StatusSnapshot> {
         notice_seq: x.notice_seq,
         dbnums_seq: snap.dbnums_seq,
         log_heads: x.log_heads.clone(),
+        watchdog: x.watchdog.clone(),
     })
 }
 
@@ -377,7 +379,7 @@ mod tests {
     }
 
     fn extras<'a>(active: Option<&'a JobInfo>) -> Extras<'a> {
-        Extras { agent_version: "0.1.0", instance: "i", active, last: None, notice_seq: 0, log_heads: BTreeMap::new() }
+        Extras { agent_version: "0.1.0", instance: "i", active, last: None, notice_seq: 0, log_heads: BTreeMap::new(), watchdog: None }
     }
 
     #[test]

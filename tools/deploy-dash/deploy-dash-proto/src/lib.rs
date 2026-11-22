@@ -22,6 +22,7 @@ mod release_order;
 mod sites;
 mod status;
 mod upgrade;
+mod watchdog;
 
 pub use common::*;
 pub use jobs::*;
@@ -31,6 +32,7 @@ pub use release_order::*;
 pub use sites::*;
 pub use status::*;
 pub use upgrade::*;
+pub use watchdog::*;
 
 /// 协议版本。每个应答顶层都带。
 pub const SCHEMA: u32 = 1;
@@ -93,6 +95,10 @@ pub mod paths {
     pub const SITES: &str = "/v1/sites";
     /// `GET`：新建站点向导的缺省值（建议的一组空闲端口等）。它后面只有一段，不会被当成「叫 new-defaults 的站点」。
     pub const SITES_NEW_DEFAULTS: &str = "/v1/sites/new-defaults";
+    /// `GET`：服务守护的样子和最近几次自动重启（规范 045）；`PUT`：开关。
+    pub const WATCHDOG: &str = "/v1/watchdog";
+    /// `POST`：恢复一个暂停了的服务。
+    pub const WATCHDOG_RESUME: &str = "/v1/watchdog/resume";
 }
 
 /// 每个端点的样例 JSON（`tests\fixtures\*.json` 的原文）。两端的单测引用这些常量，不写相对路径。
@@ -154,6 +160,9 @@ pub mod fixtures {
     /// `POST /v1/sites` 的 `202`。
     pub const SITE_CREATE_ACCEPTED: &str = include_str!("../tests/fixtures/site-create-accepted.json");
     pub const SITE_NEW_DEFAULTS: &str = include_str!("../tests/fixtures/site-new-defaults.json");
+    // 服务守护（规范 045）
+    /// `GET /v1/watchdog`：后端自动重启过一次、起好了；rs-server 起不来暂停了；前端刚看到进程不在。
+    pub const WATCHDOG: &str = include_str!("../tests/fixtures/watchdog.json");
 }
 
 /// 把应答体解析成某个类型（客户端用；失败时的文字可以直接显示）。

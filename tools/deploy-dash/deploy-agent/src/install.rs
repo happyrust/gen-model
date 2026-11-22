@@ -1,18 +1,22 @@
-//! 安装类子命令（R7 / R8）：`open-firewall`、`install-autostart`、`uninstall-autostart`、`show-token`、`rotate-token`。
+//! 安装类子命令（R7 / R8、规范 045）：`open-firewall`、`install-autostart`、`install-boot-start`、`uninstall-autostart`、`show-token`、`rotate-token`。
 //!
-//! - 前三个会改这台机器：**缺省只打印**要执行的命令（`--dry-run` 是同义词），加 `--apply` 才真执行。
+//! - 前四个会改这台机器：**缺省只打印**要执行的命令（`--dry-run` 是同义词），加 `--apply` 才真执行。
 //!   真执行那条路还没在任何机器上跑过（留到验收时用户在场）。
 //! - `open-firewall`：只放行代理端口的入站 TCP，范围 Domain、Private（不含 Public），程序限定为代理的 exe，
 //!   对方地址缺省本网段（`remoteip=localsubnet`；`--remote-ip <网段>` 可以换，没有「不限地址」）。
 //!   要管理员权限：`--apply` 时经 PowerShell `Start-Process -Verb RunAs` 提权跑 `netsh`；提权失败或 netsh 报错，
 //!   就把 netsh 原文交回，让人复制到管理员窗口里自己跑。
-//! - `install-autostart`：当前账户登录时起代理的任务计划（`Register-ScheduledTask`，`-RunLevel Limited`，**不提权**）——
-//!   和平时双击 `开始.cmd` 的是同一个账户、同一个完整性级别（设计 3.3：起停服务要同样权限）。
+//! - `install-autostart`：当前账户登录时起代理、之后每 5 分钟看一次的任务计划（[`task_xml`] 的登录型，**不提权**）——
+//!   和平时双击 `开始.cmd` 的是同一个账户、同一个完整性级别（设计 3.3：起停服务要同样权限）。建不了任务计划时
+//!   退到「启动」文件夹的快捷方式（只在登录时起一次）。
+//! - `install-boot-start`：开机就起代理的任务计划，不用登录（同一个账户，不存密码用 S4U，`--store-password` 存密码），
+//!   换掉登录自启。开机时运行的任务只有管理员能建，`--apply` 时提权跑；装之前看一眼路径（网络共享、映射的网络盘）。
+//! - `uninstall-autostart`：两种任务计划都删，连同快捷方式；开机型是提权建的，普通账户删不了就提权再删。
 //! - 这些函数分三层：拼命令（纯函数，有单测）、只打印时的全文（`*_preview`，有单测）、真去执行（`execute_*`，单测不跑）。
-//!   `open_firewall` / `install_autostart` / `uninstall_autostart` 把三层串起来，`deploy-agent-dev` 和 `deploy-dash --agent` 共用。
+//!   `open_firewall` / `install_autostart` / `install_boot_start` / `uninstall_autostart` 把三层串起来，`deploy-agent-dev` 和 `deploy-dash --agent` 共用。
 
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::config::AgentConfig;
@@ -28,6 +32,8 @@ pub enum Outcome {
     Done(String),
     /// 没做成：原因 + 让人自己在管理员窗口里跑的那条命令。
     Manual { reason: String, command: String },
+    /// 做了，可结果不对：说明和下一步（再跑同一段命令没用）。
+    Failed(String),
 }
 
 // ───────────────────────── 对方地址 ─────────────────────────
@@ -221,23 +227,40 @@ pub fn execute_open_firewall_scoped(port: u16, program: &Path, remote: &RemoteIp
 
 // ───────────────────────── 登录自启 ─────────────────────────
 
-/// 登录自启的 PowerShell 脚本：当前账户、登录时、不提权、只起一个、不限运行时长。
-pub fn autostart_script(exe: &Path, args: &[String], workdir: &Path) -> String {
-    let arg_line = args.iter().map(|a| win_quote(a)).collect::<Vec<_>>().join(" ");
+/// 登录自启的脚本碰上提权建的同名任务（开机自启）时的退出码：普通账户改不了它，也不该退到快捷方式（那就有两份自启）。
+const BOOT_TASK_IN_THE_WAY: i32 = 3;
+/// 任务计划的 COM 接口报的「拒绝访问」（0x80070005）、「不存在」（0x80070002）：按错误码分，不看提示文字。
+const E_ACCESS_DENIED: i32 = 0x8007_0005_u32 as i32;
+const E_NOT_FOUND: i32 = 0x8007_0002_u32 as i32;
+
+/// 登录自启的 PowerShell 脚本（不提权跑）：按 `xml`（[`task_xml`] 的登录型）建任务计划。同名的任务是开机型、
+/// 或者有却读不了（提权建的），就不动它，以 [`BOOT_TASK_IN_THE_WAY`] 退出。
+pub fn autostart_script(xml: &str) -> String {
     format!(
         "$ErrorActionPreference = 'Stop'\r\n\
-         $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name\r\n\
-         $a = New-ScheduledTaskAction -Execute {exe} -Argument {args} -WorkingDirectory {dir}\r\n\
-         $t = New-ScheduledTaskTrigger -AtLogOn -User $user\r\n\
-         $p = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited\r\n\
-         $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -StartWhenAvailable\r\n\
-         Register-ScheduledTask -TaskName {name} -Action $a -Trigger $t -Principal $p -Settings $s -Description {desc} -Force | Out-Null\r\n\
-         Write-Output \"已建任务计划：$user 登录时起代理\"\r\n",
-        exe = ps_quote(&exe.display().to_string()),
-        args = ps_quote(&arg_line),
-        dir = ps_quote(&workdir.display().to_string()),
+         $name = {name}\r\n\
+         $svc = New-Object -ComObject Schedule.Service\r\n\
+         $svc.Connect()\r\n\
+         $boot = $false\r\n\
+         try {{\r\n\
+         \x20   $old = $svc.GetFolder('\\').GetTask($name)\r\n\
+         \x20   $boot = [bool]($old.Definition.Triggers | Where-Object {{ $_.Type -eq 8 }})\r\n\
+         }} catch {{\r\n\
+         \x20   $e = $_.Exception\r\n\
+         \x20   while ($e.InnerException) {{ $e = $e.InnerException }}\r\n\
+         \x20   if ($e.HResult -eq {denied}) {{ $boot = $true }} elseif ($e.HResult -ne {missing}) {{ throw }}\r\n\
+         }}\r\n\
+         if ($boot) {{\r\n\
+         \x20   Write-Output '已经装了开机自启（提权建的任务计划），普通账户改不了，没动它：要换成登录自启，先 uninstall-autostart --apply 卸掉（会弹 UAC）再装'\r\n\
+         \x20   exit {in_the_way}\r\n\
+         }}\r\n\
+         Register-ScheduledTask -TaskName $name -Xml {xml} -Force | Out-Null\r\n\
+         Write-Output '已建任务计划：登录时起代理，之后每 5 分钟看一次，不在就再起（现在就会先看一次）'\r\n",
         name = ps_quote(TASK_NAME),
-        desc = ps_quote("部署面板的 stack 代理：当前账户登录时在后台起（不提权）"),
+        denied = E_ACCESS_DENIED,
+        missing = E_NOT_FOUND,
+        in_the_way = BOOT_TASK_IN_THE_WAY,
+        xml = ps_quote(xml),
     )
 }
 
@@ -265,24 +288,57 @@ pub fn startup_shortcut_script(exe: &Path, args: &[String], workdir: &Path) -> S
     )
 }
 
-/// 删掉登录自启（同时清理计划任务和启动目录快捷方式）。
+/// 普通账户删不了任务计划时（开机型是提权建的）[`uninstall_autostart_script`] 的退出码：调用方提权再删。
+const TASK_NEEDS_ELEVATION: i32 = 5;
+
+/// 删掉自启：任务计划（登录型、开机型同名）和启动文件夹里的快捷方式。任务计划拒绝访问时快捷方式照删，以
+/// [`TASK_NEEDS_ELEVATION`] 退出；两样都没有时报错。
 pub fn uninstall_autostart_script() -> String {
+    uninstall_script_for(TASK_NAME)
+}
+
+fn uninstall_script_for(name: &str) -> String {
     format!(
         "$ErrorActionPreference = 'Stop'\r\n\
+         $name = {name}\r\n\
          $removed = $false\r\n\
+         $denied = $false\r\n\
+         $svc = New-Object -ComObject Schedule.Service\r\n\
+         $svc.Connect()\r\n\
          try {{\r\n\
-         \x20   Unregister-ScheduledTask -TaskName {name} -Confirm:$false -ErrorAction Stop\r\n\
+         \x20   $svc.GetFolder('\\').DeleteTask($name, 0)\r\n\
+         \x20   Write-Output '已删掉任务计划'\r\n\
          \x20   $removed = $true\r\n\
-         }} catch {{}}\r\n\
+         }} catch {{\r\n\
+         \x20   $e = $_.Exception\r\n\
+         \x20   while ($e.InnerException) {{ $e = $e.InnerException }}\r\n\
+         \x20   if ($e.HResult -eq {denied}) {{ $denied = $true }} elseif ($e.HResult -ne {missing}) {{ throw }}\r\n\
+         }}\r\n\
          $lnk = Join-Path ([Environment]::GetFolderPath('Startup')) {lnk}\r\n\
          if (Test-Path -LiteralPath $lnk) {{\r\n\
          \x20   Remove-Item -LiteralPath $lnk -Force\r\n\
+         \x20   Write-Output '已删掉启动文件夹里的快捷方式'\r\n\
          \x20   $removed = $true\r\n\
          }}\r\n\
-         if (-not $removed) {{ throw '没有找到计划任务或启动目录快捷方式' }}\r\n\
-         Write-Output '已删掉登录自启'\r\n",
+         if ($denied) {{ exit {elevate} }}\r\n\
+         if (-not $removed) {{ throw '没有找到任务计划或启动文件夹里的快捷方式' }}\r\n",
+        name = ps_quote(name),
+        denied = E_ACCESS_DENIED,
+        missing = E_NOT_FOUND,
+        lnk = ps_quote(&format!("{name}.lnk")),
+        elevate = TASK_NEEDS_ELEVATION,
+    )
+}
+
+/// 提权删任务计划的那段（开机型是提权建的，普通账户删不了）。
+fn unregister_task_script() -> String {
+    format!(
+        "$ErrorActionPreference = 'Stop'\r\n\
+         $svc = New-Object -ComObject Schedule.Service\r\n\
+         $svc.Connect()\r\n\
+         $svc.GetFolder('\\').DeleteTask({name}, 0)\r\n\
+         Write-Output '已删掉任务计划（提权）'\r\n",
         name = ps_quote(TASK_NAME),
-        lnk = ps_quote(&format!("{TASK_NAME}.lnk")),
     )
 }
 
@@ -294,6 +350,323 @@ pub fn agent_args(cfg: &AgentConfig, listen_explicit: bool) -> Vec<String> {
         v.push(cfg.listen.to_string());
     }
     v
+}
+
+// ───────────────────────── 计划任务 XML ─────────────────────────
+
+/// 起代理的计划任务（P15–P17）。两种同名（[`TASK_NAME`]），装一种就换掉另一种。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskKind {
+    /// 开机就起，不用登录；要管理员建。`store_password` 为 false 用 S4U：不存密码，起来的进程没有网络凭据；
+    /// 为 true 用 Password：密码注册时交给系统保管，不进 XML。
+    Boot { store_password: bool },
+    /// 这个账户登录时起，用登录会话的令牌；不要管理员。
+    Logon,
+}
+
+/// 计划任务起代理的参数：照 [`agent_args`]，后面加 `--quiet-if-running`——任务每 5 分钟起一次，代理已经在跑就安静地退。
+pub fn task_args(cfg: &AgentConfig, listen_explicit: bool) -> Vec<String> {
+    let mut v = agent_args(cfg, listen_explicit);
+    v.push("--quiet-if-running".into());
+    v
+}
+
+/// 任务 XML（1.2 版，Windows Server 2008 起都认）：开机或登录时起，注册时也起一次，之后每 5 分钟再起一次（重复不写时长就是不限）。
+/// 开机、登录触发器的重复要等下次开机、登录才开始；装好以后到那时候的这一段靠注册触发器，注册时起的那一次也就是试跑。
+/// 不提权、已在跑就不再起、不限运行时长、用电池也照跑、错过了补跑；优先级 4（正常。计划任务缺省给 7，
+/// stack 起的服务是代理的子孙，会继承下来）。`user` 写「域\用户名」。XML 里没有密码。
+pub fn task_xml(kind: TaskKind, user: &str, exe: &Path, args: &[String], workdir: &Path) -> String {
+    let user = xml_escape(user);
+    let (trigger, logon_type, desc) = match kind {
+        TaskKind::Boot { store_password } => (
+            "BootTrigger",
+            if store_password { "Password" } else { "S4U" },
+            "部署面板的 stack 代理：开机时在后台起（不用登录、不提权），之后每 5 分钟看一次，不在就再起",
+        ),
+        TaskKind::Logon => ("LogonTrigger", "InteractiveToken", "部署面板的 stack 代理：当前账户登录时在后台起（不提权），之后每 5 分钟看一次，不在就再起"),
+    };
+    let only_this_user = if kind == TaskKind::Logon { format!("\n      <UserId>{user}</UserId>") } else { String::new() };
+    let arg_line = args.iter().map(|a| win_quote(a)).collect::<Vec<_>>().join(" ");
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>{desc}</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <{trigger}>
+      <Repetition>
+        <Interval>PT5M</Interval>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+      <Enabled>true</Enabled>{only_this_user}
+    </{trigger}>
+    <RegistrationTrigger>
+      <Repetition>
+        <Interval>PT5M</Interval>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+      <Enabled>true</Enabled>
+    </RegistrationTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{user}</UserId>
+      <LogonType>{logon_type}</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>4</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{exe}</Command>
+      <Arguments>{args}</Arguments>
+      <WorkingDirectory>{dir}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+"#,
+        desc = xml_escape(desc),
+        exe = xml_escape(&exe.display().to_string()),
+        args = xml_escape(&arg_line),
+        dir = xml_escape(&workdir.display().to_string()),
+    )
+    .replace('\n', "\r\n")
+}
+
+// ───────────────────────── 开机自启 ─────────────────────────
+
+/// 登录自启降级时放在「启动」文件夹里的快捷方式，按当前账户的 `%APPDATA%` 推。要在提权之前取：提权以后可能换了账户。
+pub fn startup_shortcut() -> Option<PathBuf> {
+    let appdata = std::env::var_os("APPDATA").filter(|v| !v.is_empty())?;
+    Some(PathBuf::from(appdata).join("Microsoft\\Windows\\Start Menu\\Programs\\Startup").join(format!("{TASK_NAME}.lnk")))
+}
+
+/// 一个路径在哪。
+#[derive(Debug, PartialEq, Eq)]
+enum Place {
+    Local,
+    Share,
+    MappedDrive(char),
+}
+
+/// `\\服务器\共享`、`//服务器/共享`、`\\?\UNC\…` 是网络共享（`canonical_root` 去掉 `\\?\` 以后剩下的 `UNC\…` 也算）；
+/// `X:` 开头的看盘符是不是映射的网络盘；别的（相对路径、网址、普通的值）不管。
+fn place(path: &str, is_network_drive: &dyn Fn(char) -> bool) -> Place {
+    let p = path.trim().replace('/', "\\");
+    if p.starts_with("\\\\.\\") {
+        return Place::Local;
+    }
+    let p = match p.strip_prefix("\\\\?\\") {
+        Some(rest) => rest,
+        None if p.starts_with("\\\\") => return Place::Share,
+        None => p.as_str(),
+    };
+    if p.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("UNC\\")) {
+        return Place::Share;
+    }
+    let mut chars = p.chars();
+    match (chars.next(), chars.next(), chars.next()) {
+        (Some(d), Some(':'), None | Some('\\')) if d.is_ascii_alphabetic() => {
+            let d = d.to_ascii_uppercase();
+            if is_network_drive(d) { Place::MappedDrive(d) } else { Place::Local }
+        }
+        _ => Place::Local,
+    }
+}
+
+/// TOML 里所有的字符串值，带上它的键（`表.键`、`键[序号]`）。
+fn toml_strings(key: &str, value: &toml::Value, out: &mut Vec<(String, String)>) {
+    match value {
+        toml::Value::String(s) => out.push((key.to_string(), s.clone())),
+        toml::Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                toml_strings(&format!("{key}[{i}]"), item, out);
+            }
+        }
+        toml::Value::Table(table) => {
+            for (k, item) in table {
+                toml_strings(&if key.is_empty() { k.clone() } else { format!("{key}.{k}") }, item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 开机时起的代理碰不到的路径（P20）：安装根，加上 `stack.toml`（原文；读不懂就不看）里所有像路径的字符串。
+/// 在网络共享上、在映射的网络盘上的，一条一句；`is_network_drive` 回答一个盘符是不是映射的网络盘。
+pub fn boot_path_warnings(root: &Path, stack_toml: Option<&str>, is_network_drive: &dyn Fn(char) -> bool) -> Vec<String> {
+    let mut paths = vec![("安装根".to_string(), root.display().to_string())];
+    if let Some(table) = stack_toml.and_then(|t| t.trim_start_matches('\u{feff}').parse::<toml::Table>().ok()) {
+        let mut found = Vec::new();
+        toml_strings("", &toml::Value::Table(table), &mut found);
+        paths.extend(found.into_iter().map(|(key, p)| (format!("stack.toml 的 {key}"), p)));
+    }
+    paths
+        .into_iter()
+        .filter_map(|(whose, p)| match place(&p, is_network_drive) {
+            Place::Local => None,
+            Place::Share => Some(format!("{whose} 在网络共享上：{p}")),
+            Place::MappedDrive(d) => Some(format!("{whose} 在映射的网络盘 {d}: 上：{p}")),
+        })
+        .collect()
+}
+
+/// 装开机自启的脚本，在提权的 Windows PowerShell 里跑：按 XML 注册（同名，换掉登录型）、删启动文件夹里的快捷方式、
+/// 等注册时起的那一次跑完读结果（试跑，P19；一直没起就自己起一次）。这个任务起的代理还在跑时不试：
+/// 已在跑就不再起，试了也试不到新装的。存密码时弹系统凭据框，密码只在这个进程里交给 `Register-ScheduledTask`，
+/// 不进参数、文件、日志。`shortcut` 取不到时退回提权那边的启动文件夹。
+pub fn boot_start_script(xml: &str, user: &str, store_password: bool, shortcut: Option<&Path>) -> String {
+    let register = if store_password {
+        format!(
+            "$cred = Get-Credential -UserName {user} -Message {msg}\r\n\
+             if (-not $cred) {{ throw '没有输入密码，什么都没改' }}\r\n\
+             Register-ScheduledTask -TaskName $name -Xml $xml -User $cred.UserName -Password $cred.GetNetworkCredential().Password -Force | Out-Null\r\n",
+            user = ps_quote(user),
+            msg = ps_quote("开机自启要存这个账户的密码：交给系统保管，开机没人登录时代理也能访问网络共享"),
+        )
+    } else {
+        "Register-ScheduledTask -TaskName $name -Xml $xml -Force | Out-Null\r\n".to_string()
+    };
+    let lnk = match shortcut {
+        Some(p) => ps_quote(&p.display().to_string()),
+        None => format!("(Join-Path ([Environment]::GetFolderPath('Startup')) {})", ps_quote(&format!("{TASK_NAME}.lnk"))),
+    };
+    format!(
+        "$ErrorActionPreference = 'Stop'\r\n\
+         $name = {name}\r\n\
+         $xml = {xml}\r\n\
+         $running = [bool](Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue | Where-Object State -eq 'Running')\r\n\
+         $t0 = (Get-Date).AddSeconds(-2)\r\n\
+         {register}\
+         Write-Output '已建任务计划：开机时起代理，之后每 5 分钟看一次'\r\n\
+         $lnk = {lnk}\r\n\
+         if (Test-Path -LiteralPath $lnk) {{ Remove-Item -LiteralPath $lnk -Force; Write-Output \"已删掉启动文件夹里的快捷方式：$lnk\" }}\r\n\
+         if ($running) {{\r\n\
+         \x20   Write-Output '试跑结果：没试（这个任务起的代理还在跑，新装的下次开机生效）'\r\n\
+         }} else {{\r\n\
+         \x20   for ($i = 0; $i -lt 20; $i++) {{\r\n\
+         \x20       Start-Sleep -Milliseconds 500\r\n\
+         \x20       $info = Get-ScheduledTaskInfo -TaskName $name\r\n\
+         \x20       if ($i -eq 4 -and $info.LastRunTime -lt $t0) {{ Start-ScheduledTask -TaskName $name }}\r\n\
+         \x20       if ($i -ge 7 -and $info.LastRunTime -ge $t0) {{ break }}\r\n\
+         \x20   }}\r\n\
+         \x20   if ($info.LastRunTime -ge $t0) {{ Write-Output ('试跑结果：{{0}}' -f $info.LastTaskResult) }} else {{ Write-Output '试跑结果：没跑起来' }}\r\n\
+         }}\r\n",
+        name = ps_quote(TASK_NAME),
+        xml = ps_quote(xml),
+    )
+}
+
+/// `powershell.exe -EncodedCommand` 要的写法：UTF-16LE 再 base64。
+fn encoded_command(script: &str) -> String {
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    crate::svc_upgrade::encode_base64(&utf16)
+}
+
+/// 提权跑 `script` 的那一层（[`elevated_launcher`] 经 `-EncodedCommand` 交出去）：输出、报错一行一行收起来，跑完写进
+/// `result`（UTF-8），出错时退出码 1。提权的窗口不藏，先说一句在做什么（`doing`）：存密码时的凭据框要有个看得见的主人。
+fn elevated_body(doing: &str, script: &str, result: &Path) -> String {
+    format!(
+        "Write-Host {doing}\r\n\
+         $lines = New-Object System.Collections.Generic.List[string]\r\n\
+         $code = 0\r\n\
+         try {{\r\n\
+         \x20   & {{\r\n{script}}} 2>&1 | ForEach-Object {{ $lines.Add([string]$_) }}\r\n\
+         }} catch {{\r\n\
+         \x20   $lines.Add('出错：' + $_.Exception.Message)\r\n\
+         \x20   $code = 1\r\n\
+         }}\r\n\
+         [System.IO.File]::WriteAllLines({result}, $lines)\r\n\
+         exit $code\r\n",
+        doing = ps_quote(doing),
+        result = ps_quote(&result.display().to_string()),
+    )
+}
+
+/// 在普通的 Windows PowerShell 里跑：把 [`elevated_body`] 交给提权的 Windows PowerShell（会弹 UAC），等它跑完，以它的
+/// 退出码退出。UAC 里选了「否」退出码 1223；别的原因起不来时打印原因、退出码 1。用 `Process.Start` 不用 `Start-Process`：
+/// 后者把系统错误码丢掉了，分不出「选了否」和别的失败。
+pub fn elevated_launcher(doing: &str, script: &str, result: &Path) -> String {
+    format!(
+        "$si = New-Object System.Diagnostics.ProcessStartInfo\r\n\
+         $si.FileName = Join-Path $PSHOME 'powershell.exe'\r\n\
+         $si.Arguments = '-NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded}'\r\n\
+         $si.Verb = 'runas'\r\n\
+         $si.UseShellExecute = $true\r\n\
+         try {{\r\n\
+         \x20   $p = [System.Diagnostics.Process]::Start($si)\r\n\
+         }} catch {{\r\n\
+         \x20   $e = $_.Exception\r\n\
+         \x20   while ($e -and $e -isnot [System.ComponentModel.Win32Exception]) {{ $e = $e.InnerException }}\r\n\
+         \x20   if ($e -and $e.NativeErrorCode -eq 1223) {{ exit 1223 }}\r\n\
+         \x20   Write-Output $_.Exception.Message\r\n\
+         \x20   exit 1\r\n\
+         }}\r\n\
+         $p.WaitForExit()\r\n\
+         exit $p.ExitCode\r\n",
+        encoded = encoded_command(&elevated_body(doing, script, result)),
+    )
+}
+
+/// 试跑结果（任务的 `LastTaskResult`）翻成人话：成了没有、下一步做什么。
+/// 0（已经有代理在跑、试跑的那个安静地退了）、267009（0x41301，正在跑）、「已经有一个实例在跑」算成了。
+pub fn explain_trial(code: u32) -> (bool, String) {
+    let next = match code {
+        0 => "已经有代理在跑，试跑的那个安静地退了。开机自启装好了".to_string(),
+        0x0004_1301 => "任务起的代理正在跑。开机自启装好了".to_string(),
+        0x8004_131F => "任务已经有一个实例在跑（它起的代理还在）。开机自启装好了".to_string(),
+        0x8007_0569 => "这个账户没有「作为批处理作业登录」的权限，任务起不了代理：在「本地安全策略 → 本地策略 → 用户权限分配 → \
+                        作为批处理作业登录」里加上这个账户（域里的机器可能要请域管理员改组策略），再装一次"
+            .to_string(),
+        0x8007_052E => "账户名或密码不对：用 --store-password 再装一次，输入这个账户现在的密码".to_string(),
+        0x8007_0005 => "拒绝访问：任务起代理时没有权限。看安装根和 exe 的权限；它们在网络共享上时要用 --store-password".to_string(),
+        0x8007_0002 | 0x8007_0003 => "找不到程序或目录：看 exe 和安装根还在不在；在映射的网络盘上的，开机时就没有".to_string(),
+        1 => "代理一起来就退了（退出码 1）：看安装根下 logs\\gui\\agent-worker.log".to_string(),
+        _ => format!("没见过的结果：看任务计划程序里「{TASK_NAME}」的历史"),
+    };
+    (matches!(code, 0 | 0x0004_1301 | 0x8004_131F), format!("试跑结果 {code}（0x{code:08X}）：{next}。"))
+}
+
+/// 提权那边跑完以后的结论：`code` 是启动脚本的退出码（1223 是 UAC 里选了「否」），`lines` 是提权那边写回的输出，
+/// `launcher_out` 是启动脚本自己的输出。没装上时把 `script` 交给人在管理员窗口里跑；装上了、试跑不对是 `Failed`。
+fn boot_start_outcome(code: Option<i32>, lines: &str, launcher_out: &str, script: &str) -> Outcome {
+    let manual = |reason: String| Outcome::Manual { reason, command: script.to_string() };
+    if code == Some(1223) {
+        return manual("UAC 里选了「否」，什么都没改。要装就再跑一次、选「是」；也可以在「以管理员身份运行」的 Windows PowerShell 窗口里跑下面这段".into());
+    }
+    let said: Vec<&str> = lines.lines().chain(launcher_out.lines()).map(str::trim).filter(|l| !l.is_empty()).collect();
+    if code != Some(0) {
+        let code = code.map_or_else(|| "没有".to_string(), |c| c.to_string());
+        let what = if said.is_empty() { "提权那边什么也没写回".to_string() } else { said.join("；") };
+        return manual(format!("没装上（退出码 {code}）：{what}。可以在「以管理员身份运行」的 Windows PowerShell 窗口里跑下面这段"));
+    }
+    let mut out = Vec::new();
+    let mut trial = None;
+    for l in said {
+        match l.strip_prefix("试跑结果：") {
+            Some(r) => {
+                trial = Some(match r.parse::<u32>() {
+                    Ok(n) => explain_trial(n),
+                    Err(_) if r.starts_with("没试") => (true, l.to_string()),
+                    Err(_) => (false, format!("{l}：10 秒里没见任务跑起来，看任务计划程序里「{TASK_NAME}」的历史")),
+                })
+            }
+            None => out.push(l.to_string()),
+        }
+    }
+    let (ok, text) = trial.unwrap_or_else(|| (false, format!("没读到试跑结果：看任务计划程序里「{TASK_NAME}」的历史")));
+    out.push(text);
+    if ok { Outcome::Done(out.join("\n")) } else { Outcome::Failed(out.join("\n")) }
 }
 
 /// 真去建任务计划（不提权）。
@@ -333,16 +706,62 @@ pub fn open_firewall_preview(port: u16, program: &Path, remote: &RemoteIp) -> St
 }
 
 /// `install-autostart` 只打印时的全文。
-pub fn install_autostart_preview(cfg: &AgentConfig, program: &Path, listen_explicit: bool) -> String {
+pub fn install_autostart_preview(cfg: &AgentConfig, program: &Path, listen_explicit: bool, user: &str) -> String {
+    let xml = task_xml(TaskKind::Logon, user, program, &task_args(cfg, listen_explicit), &cfg.root);
     format!(
-        "（只打印，没执行）要在普通（不提权）的 Windows PowerShell 窗口里、用平时起停服务的那个账户跑的是：\n{}\n\n{APPLY_HINT}（无权建计划任务时将自动降级写入用户启动目录快捷方式）。",
-        autostart_script(program, &agent_args(cfg, listen_explicit), &cfg.root).trim_end()
+        "（只打印，没执行）登录自启：{user} 登录时起代理，之后每 5 分钟看一次，不在就再起；不提权。\n\
+         要在普通（不提权）的 Windows PowerShell 窗口里、用平时起停服务的那个账户跑的是：\n{}\n\n\
+         - 建不了任务计划时退到「启动」文件夹的快捷方式：只在登录时起一次，没有每 5 分钟的检查。\n\
+         - 已经装了开机自启（提权建的）就不动它：先 uninstall-autostart --apply 卸掉再装。\n\n{APPLY_HINT}。",
+        autostart_script(&xml).trim_end()
     )
 }
 
 /// `uninstall-autostart` 只打印时的全文。
 pub fn uninstall_autostart_preview() -> String {
-    format!("（只打印，没执行）要在普通的 Windows PowerShell 窗口里跑的是：\n{}\n\n{APPLY_HINT}。", uninstall_autostart_script().trim_end())
+    format!(
+        "（只打印，没执行）要在普通的 Windows PowerShell 窗口里跑的是：\n{}\n\n\
+         开机自启的任务计划是提权建的，普通账户删不了：这时 --apply 会弹 UAC，提权再删（快捷方式照删）。\n{APPLY_HINT}。",
+        uninstall_autostart_script().trim_end()
+    )
+}
+
+/// `install-boot-start` 只打印时的全文：要做的事、要在管理员窗口里跑的脚本、要注意的几件事、路径检查的结果。
+pub fn install_boot_start_preview(script: &str, user: &str, store_password: bool, warnings: &[String]) -> String {
+    let account = if store_password {
+        "存密码：执行时弹系统凭据框输入，密码交给系统保管，不经过这个程序"
+    } else {
+        "不存密码：开机时起的代理没有网络凭据，碰不到网络共享"
+    };
+    let mut notes = vec![
+        "要管理员确认一次：--apply 时会弹 UAC。".to_string(),
+        format!("会换掉登录自启（同名任务「{TASK_NAME}」），并删掉启动文件夹里登录自启的快捷方式。"),
+    ];
+    if store_password {
+        notes.push("账户改了密码以后，要再装一次。".into());
+    } else {
+        notes.push("这个账户要有「作为批处理作业登录」的权限；没有的话试跑会报出来，怎么开见安装说明。".into());
+        notes.push("工程文件夹、E3D 根目录、数据在网络共享上时，改用 --store-password。".into());
+    }
+    notes.push("试跑结果是 0 或 267009 就是成了：0 是已经有代理在跑、试跑的那个安静地退了；267009 是任务起的代理正在跑。".into());
+    let mut s = format!(
+        "（只打印，没执行）开机自启：开机就起代理，不用登录；装好时也起一次（就是试跑），之后每 5 分钟看一次，不在就再起。\n\
+         账户：{user}，{account}。\n\
+         要在「以管理员身份运行」的 Windows PowerShell 窗口里跑的是：\n{}\n\n注意：\n",
+        script.trim_end()
+    );
+    for n in notes {
+        s.push_str(&format!("- {n}\n"));
+    }
+    if !warnings.is_empty() {
+        s.push_str("\n路径检查：开机时没有登录会话，开机起的代理可能碰不到下面这些：\n");
+        for w in warnings {
+            s.push_str(&format!("- {w}\n"));
+        }
+        s.push_str("网络共享（\\\\ 开头）要用 --store-password；映射的网络盘的盘符开机时根本没有（存密码也一样）：安装根要放到本机盘上，stack.toml 里的改写成 \\\\服务器\\共享\\… 的写法。\n");
+    }
+    s.push_str(&format!("\n{APPLY_HINT}（会弹 UAC）。"));
+    s
 }
 
 /// `open-firewall` 子命令：缺省打印，`apply` 时提权执行。回进程退出码：0 = 打印了或做成了；1 = 没做成（原文已打出来）。
@@ -350,35 +769,148 @@ pub fn open_firewall(port: u16, program: &Path, remote: &RemoteIp, apply: bool) 
     print_or_apply(apply, || open_firewall_preview(port, program, remote), || execute_open_firewall_scoped(port, program, remote))
 }
 
-/// `install-autostart` 子命令：缺省打印，`apply` 时执行（不提权，无权时降级启动目录快捷方式）。退出码同上。
+/// `install-autostart` 子命令：缺省打印，`apply` 时执行（不提权，建不了任务计划时退到启动文件夹的快捷方式）。退出码同上。
 pub fn install_autostart(cfg: &AgentConfig, program: &Path, listen_explicit: bool, apply: bool) -> i32 {
+    let Some(user) = crate::sys::current_user() else {
+        println!("取不到当前账户名，登录自启没法装");
+        return 1;
+    };
     print_or_apply(
         apply,
-        || install_autostart_preview(cfg, program, listen_explicit),
-        || execute_install_autostart(cfg, program, listen_explicit),
+        || install_autostart_preview(cfg, program, listen_explicit, &user),
+        || execute_install_autostart(cfg, program, listen_explicit, &user),
     )
 }
 
-pub fn execute_install_autostart(cfg: &AgentConfig, program: &Path, listen_explicit: bool) -> Outcome {
-    let args = agent_args(cfg, listen_explicit);
-    match execute_powershell(&autostart_script(program, &args, &cfg.root)) {
-        Outcome::Done(msg) => Outcome::Done(msg),
-        Outcome::Manual { reason, command } => {
-            let shortcut = startup_shortcut_script(program, &args, &cfg.root);
-            match execute_powershell(&shortcut) {
-                Outcome::Done(s_msg) => Outcome::Done(format!("计划任务创建受限（{reason}），已降级：{s_msg}")),
-                Outcome::Manual { reason: s_reason, .. } => Outcome::Manual {
-                    reason: format!("{reason}；启动目录快捷方式降级也失败：{s_reason}"),
-                    command,
-                },
+pub fn execute_install_autostart(cfg: &AgentConfig, program: &Path, listen_explicit: bool, user: &str) -> Outcome {
+    let script = autostart_script(&task_xml(TaskKind::Logon, user, program, &task_args(cfg, listen_explicit), &cfg.root));
+    let reason = match windows_powershell_command(&script).output() {
+        Ok(o) => match autostart_result(o.status.code(), &token::decode_console(&o.stdout), &token::decode_console(&o.stderr)) {
+            Ok(outcome) => return outcome,
+            Err(reason) => reason,
+        },
+        Err(e) => format!("起不了 PowerShell：{e}"),
+    };
+    let shortcut = execute_powershell(&startup_shortcut_script(program, &agent_args(cfg, listen_explicit), &cfg.root));
+    shortcut_fallback(&reason, shortcut, script)
+}
+
+/// 登录自启那段脚本跑完以后：成了；提权建的同名任务挡着（照实说，不退到快捷方式）；别的失败由调用方退到快捷方式（`Err` 里是原因）。
+fn autostart_result(code: Option<i32>, stdout: &str, stderr: &str) -> Result<Outcome, String> {
+    match code {
+        Some(0) => Ok(Outcome::Done(stdout.trim().to_string())),
+        Some(BOOT_TASK_IN_THE_WAY) => Ok(Outcome::Failed(stdout.trim().to_string())),
+        code => Err(format!("退出码 {}：{}{}", code.map_or_else(|| "没有".to_string(), |c| c.to_string()), stdout.trim(), stderr.trim())),
+    }
+}
+
+/// 任务计划建不了（`reason`）、退到启动文件夹的快捷方式以后的结论。快捷方式也没成时交回建任务计划的 `script`。
+fn shortcut_fallback(reason: &str, shortcut: Outcome, script: String) -> Outcome {
+    match shortcut {
+        Outcome::Done(msg) => Outcome::Done(format!(
+            "任务计划建不了（{reason}），退到了启动文件夹的快捷方式：{msg}\n快捷方式只在登录时起一次代理，没有每 5 分钟的检查。"
+        )),
+        Outcome::Manual { reason: s_reason, .. } | Outcome::Failed(s_reason) => Outcome::Manual {
+            reason: format!("任务计划建不了（{reason}），退到启动文件夹的快捷方式也没成：{s_reason}"),
+            command: script,
+        },
+    }
+}
+
+/// `uninstall-autostart` 子命令：缺省打印，`apply` 时执行（任务计划拒绝访问时提权再删，会弹 UAC）。退出码同上。
+pub fn uninstall_autostart(apply: bool) -> i32 {
+    print_or_apply(apply, uninstall_autostart_preview, execute_uninstall_autostart)
+}
+
+/// 真去卸自启：先不提权删；任务计划拒绝访问（开机型是提权建的）就提权再删一次。
+pub fn execute_uninstall_autostart() -> Outcome {
+    let script = uninstall_autostart_script();
+    let o = match windows_powershell_command(&script).output() {
+        Ok(o) => o,
+        Err(e) => return Outcome::Manual { reason: format!("起不了 PowerShell：{e}"), command: script },
+    };
+    let said = token::decode_console(&o.stdout).trim().to_string();
+    match o.status.code() {
+        Some(0) => Outcome::Done(said),
+        Some(TASK_NEEDS_ELEVATION) => {
+            let elevated = unregister_task_script();
+            match run_elevated(REMOVING_TASK, &elevated) {
+                Ok((code, lines, launcher_out)) => elevated_uninstall_outcome(code, &said, &lines, &launcher_out, &elevated),
+                Err(e) => elevated_uninstall_outcome(None, &said, &format!("起不了 PowerShell：{e}"), "", &elevated),
             }
+        }
+        code => Outcome::Manual {
+            reason: format!(
+                "没删成（退出码 {}）：{said}{}",
+                code.map_or_else(|| "没有".to_string(), |c| c.to_string()),
+                token::decode_console(&o.stderr).trim()
+            ),
+            command: script,
+        },
+    }
+}
+
+/// 提权删任务计划以后的结论（`code`、`lines`、`launcher_out` 同 [`boot_start_outcome`]）；`already` 是不提权那一步已经做了的。
+fn elevated_uninstall_outcome(code: Option<i32>, already: &str, lines: &str, launcher_out: &str, script: &str) -> Outcome {
+    let already = if already.is_empty() { String::new() } else { format!("{already}\n") };
+    let manual = |why: String| Outcome::Manual {
+        reason: format!("{already}{why}。可以在「以管理员身份运行」的 Windows PowerShell 窗口里跑下面这段"),
+        command: script.to_string(),
+    };
+    let said: Vec<&str> = lines.lines().chain(launcher_out.lines()).map(str::trim).filter(|l| !l.is_empty()).collect();
+    match code {
+        Some(0) => Outcome::Done(format!("{already}{}", said.join("\n"))),
+        Some(1223) => manual("任务计划是提权建的，删它要管理员；UAC 里选了「否」，它还在".into()),
+        code => {
+            let code = code.map_or_else(|| "没有".to_string(), |c| c.to_string());
+            let what = if said.is_empty() { "提权那边什么也没写回".to_string() } else { said.join("；") };
+            manual(format!("提权删任务计划没成（退出码 {code}）：{what}"))
         }
     }
 }
 
-/// `uninstall-autostart` 子命令：缺省打印，`apply` 时执行。退出码同上。
-pub fn uninstall_autostart(apply: bool) -> i32 {
-    print_or_apply(apply, uninstall_autostart_preview, || execute_powershell(&uninstall_autostart_script()))
+/// `install-boot-start` 子命令：缺省打印，`apply` 时执行。退出码同上。账户名、启动文件夹在这里（提权之前）取。
+pub fn install_boot_start(cfg: &AgentConfig, program: &Path, listen_explicit: bool, store_password: bool, apply: bool) -> i32 {
+    let Some(user) = crate::sys::current_user() else {
+        println!("取不到当前账户名，开机自启没法装");
+        return 1;
+    };
+    let stack_toml = std::fs::read_to_string(cfg.stack_toml_path()).ok();
+    let warnings = boot_path_warnings(&cfg.root, stack_toml.as_deref(), &crate::sys::is_network_drive);
+    let xml = task_xml(TaskKind::Boot { store_password }, &user, program, &task_args(cfg, listen_explicit), &cfg.root);
+    let script = boot_start_script(&xml, &user, store_password, startup_shortcut().as_deref());
+    print_or_apply(
+        apply,
+        || install_boot_start_preview(&script, &user, store_password, &warnings),
+        || {
+            for w in &warnings {
+                println!("路径检查：{w}");
+            }
+            execute_install_boot_start(&script)
+        },
+    )
+}
+
+/// 真去装开机自启：提权跑 `script`（会弹 UAC），结论见 [`boot_start_outcome`]。
+pub fn execute_install_boot_start(script: &str) -> Outcome {
+    match run_elevated(INSTALLING_BOOT_START, script) {
+        Ok((code, lines, launcher_out)) => boot_start_outcome(code, &lines, &launcher_out, script),
+        Err(e) => Outcome::Manual { reason: format!("起不了 PowerShell：{e}"), command: script.to_string() },
+    }
+}
+
+/// 提权窗口里先说的那句。
+const INSTALLING_BOOT_START: &str = "正在装开机自启：注册任务计划、试跑一次，最多十几秒……";
+const REMOVING_TASK: &str = "正在删任务计划（开机自启是提权建的，普通账户删不了）……";
+
+/// 提权跑 `script`（会弹 UAC），输出经临时文件读回：启动脚本的退出码、提权那边写回的输出、启动脚本自己的输出。
+fn run_elevated(doing: &str, script: &str) -> std::io::Result<(Option<i32>, String, String)> {
+    let result = std::env::temp_dir().join(format!("deploy-agent-elevated-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&result);
+    let out = windows_powershell_command(&elevated_launcher(doing, script, &result)).output();
+    let lines = std::fs::read(&result).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let _ = std::fs::remove_file(&result);
+    out.map(|o| (o.status.code(), lines, token::decode_console(&o.stdout)))
 }
 
 fn print_or_apply(apply: bool, preview: impl FnOnce() -> String, execute: impl FnOnce() -> Outcome) -> i32 {
@@ -393,6 +925,10 @@ fn print_or_apply(apply: bool, preview: impl FnOnce() -> String, execute: impl F
         }
         Outcome::Manual { reason, command } => {
             println!("{reason}\n\n{command}");
+            1
+        }
+        Outcome::Failed(msg) => {
+            println!("{msg}");
             1
         }
     }
@@ -822,6 +1358,22 @@ pub fn win_quote(arg: &str) -> String {
     out
 }
 
+/// XML 里的文字（元素内容、属性值）：`&`、`<`、`>`、`"`、`'` 换成实体。
+pub fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 fn windows_powershell() -> std::path::PathBuf {
     std::env::var_os("SystemRoot")
         .map(std::path::PathBuf::from)
@@ -917,6 +1469,13 @@ mod tests {
         assert_eq!(print_or_apply(false, || "预览".into(), || panic!("不带 --apply 不该执行")), 0);
         assert_eq!(print_or_apply(true, || panic!("--apply 不打预览"), || Outcome::Done("做成了".into())), 0);
         assert_eq!(print_or_apply(true, String::new, || Outcome::Manual { reason: "没做成".into(), command: "netsh …".into() }), 1);
+        assert_eq!(print_or_apply(true, String::new, || Outcome::Failed("装上了，试跑不对".into())), 1);
+        #[cfg(windows)]
+        assert_eq!(
+            install_boot_start(&AgentConfig::new(std::env::temp_dir().join("deploy-agent-boot-preview")), Path::new("D:\\x\\deploy-dash.exe"), false, false, false),
+            0,
+            "install-boot-start 不带 --apply 只打印"
+        );
     }
 
     #[test]
@@ -928,11 +1487,21 @@ mod tests {
         let lan = open_firewall_preview(8600, &exe, &RemoteIp::parse("192.0.2.0/24").unwrap());
         assert!(lan.contains("remoteip=192.0.2.0/24") && lan.contains("对方地址只放 192.0.2.0/24"), "{lan}");
         let cfg = AgentConfig::new("D:\\<根>");
-        let auto = install_autostart_preview(&cfg, &exe, false);
-        assert!(auto.contains("Register-ScheduledTask -TaskName 'AIOS 部署代理'") && auto.contains("-RunLevel Limited"), "{auto}");
-        assert!(auto.contains(APPLY_HINT), "{auto}");
+        let auto = install_autostart_preview(&cfg, &exe, false, "PC\\ops");
+        for want in [
+            "PC\\ops 登录时起代理，之后每 5 分钟看一次",
+            "不提权",
+            "Register-ScheduledTask -TaskName $name -Xml",
+            "<LogonTrigger>",
+            "<RunLevel>LeastPrivilege</RunLevel>",
+            "没有每 5 分钟的检查",
+            "uninstall-autostart --apply",
+            APPLY_HINT,
+        ] {
+            assert!(auto.contains(want), "缺 {want}：\n{auto}");
+        }
         let un = uninstall_autostart_preview();
-        assert!(un.contains("Unregister-ScheduledTask -TaskName 'AIOS 部署代理'") && un.contains(APPLY_HINT), "{un}");
+        assert!(un.contains("DeleteTask($name, 0)") && un.contains("UAC") && un.contains(APPLY_HINT), "{un}");
     }
 
     #[test]
@@ -940,18 +1509,422 @@ mod tests {
         let cfg = AgentConfig::new("D:\\<根> 1");
         let args = agent_args(&cfg, false);
         assert_eq!(args, vec!["--agent", "--root", "D:\\<根> 1"]);
-        let s = autostart_script(Path::new("D:\\<根> 1\\deploy-dash.exe"), &args, &cfg.root);
-        assert!(s.contains("-AtLogOn -User $user"));
-        assert!(s.contains("-RunLevel Limited"));
-        assert!(!s.contains("Highest"));
-        assert!(s.contains("-Argument '--agent --root \"D:\\<根> 1\"'"), "{s}");
-        assert!(s.contains("-TaskName 'AIOS 部署代理'"));
-        assert!(s.contains("-MultipleInstances IgnoreNew"));
+        let xml = task_xml(TaskKind::Logon, "PC\\ops", Path::new("D:\\<根> 1\\deploy-dash.exe"), &task_args(&cfg, false), &cfg.root);
+        let s = autostart_script(&xml);
+        for want in [
+            "<LogonTrigger>",
+            "<UserId>PC\\ops</UserId>",
+            "<LogonType>InteractiveToken</LogonType>",
+            "<RunLevel>LeastPrivilege</RunLevel>",
+            "<Arguments>--agent --root &quot;D:\\&lt;根&gt; 1&quot; --quiet-if-running</Arguments>",
+            "<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>",
+            "$name = 'AIOS 部署代理'",
+            "Register-ScheduledTask -TaskName $name -Xml '",
+        ] {
+            assert!(s.contains(want), "缺 {want}：\n{s}");
+        }
+        assert!(!s.contains("Highest") && !s.contains("runas") && !s.contains("<BootTrigger>"), "{s}");
+        assert!(s.contains("$_.Type -eq 8") && s.contains(&format!("exit {BOOT_TASK_IN_THE_WAY}")), "提权建的开机型任务挡着时不动它：\n{s}");
         let u = uninstall_autostart_script();
-        assert!(u.contains("Unregister-ScheduledTask -TaskName 'AIOS 部署代理' -Confirm:$false"));
+        assert!(u.contains("$name = 'AIOS 部署代理'") && u.contains("DeleteTask($name, 0)") && u.contains("Remove-Item -LiteralPath $lnk"), "{u}");
+        assert!(u.contains(&format!("if ($denied) {{ exit {TASK_NEEDS_ELEVATION} }}")), "{u}");
         let mut cfg2 = AgentConfig::new("D:\\r");
         cfg2.listen = "0.0.0.0:8600".parse().unwrap();
         assert_eq!(agent_args(&cfg2, true)[3..], ["--listen".to_string(), "0.0.0.0:8600".to_string()]);
+    }
+
+    #[test]
+    fn task_xml_for_boot_with_and_without_password_and_for_logon() {
+        let cfg = AgentConfig::new("D:\\<根> 1");
+        let exe = Path::new("D:\\<根> 1\\deploy-dash.exe");
+        let args = task_args(&cfg, false);
+        assert_eq!(args, ["--agent", "--root", "D:\\<根> 1", "--quiet-if-running"]);
+        let cases = [
+            (TaskKind::Boot { store_password: false }, "<BootTrigger>", "<LogonType>S4U</LogonType>"),
+            (TaskKind::Boot { store_password: true }, "<BootTrigger>", "<LogonType>Password</LogonType>"),
+            (TaskKind::Logon, "<LogonTrigger>", "<LogonType>InteractiveToken</LogonType>"),
+        ];
+        for (kind, trigger, logon_type) in cases {
+            let x = task_xml(kind, "PC\\ops", exe, &args, &cfg.root);
+            for want in [
+                "<Task version=\"1.2\" ",
+                trigger,
+                "<RegistrationTrigger>",
+                "<Interval>PT5M</Interval>",
+                "<StopAtDurationEnd>false</StopAtDurationEnd>",
+                "<UserId>PC\\ops</UserId>",
+                logon_type,
+                "<RunLevel>LeastPrivilege</RunLevel>",
+                "<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>",
+                "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
+                "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
+                "<StartWhenAvailable>true</StartWhenAvailable>",
+                "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
+                "<Priority>4</Priority>",
+                "<Command>D:\\&lt;根&gt; 1\\deploy-dash.exe</Command>",
+                "<Arguments>--agent --root &quot;D:\\&lt;根&gt; 1&quot; --quiet-if-running</Arguments>",
+                "<WorkingDirectory>D:\\&lt;根&gt; 1</WorkingDirectory>",
+            ] {
+                assert!(x.contains(want), "{kind:?} 里没有 {want}：\n{x}");
+            }
+            assert_eq!(x.matches("<Interval>PT5M</Interval>").count(), 2, "两个触发器都每 5 分钟：\n{x}");
+            assert!(!x.contains("<Duration>"), "重复不写时长就是不限：\n{x}");
+            assert!(!x.contains("HighestAvailable"), "不提权：\n{x}");
+        }
+        let boot = task_xml(TaskKind::Boot { store_password: false }, "PC\\ops", exe, &args, &cfg.root);
+        assert!(!boot.contains("LogonTrigger"), "{boot}");
+        let logon = task_xml(TaskKind::Logon, "PC\\ops", exe, &args, &cfg.root);
+        assert!(!logon.contains("BootTrigger"), "{logon}");
+        assert!(logon.contains("<Enabled>true</Enabled>\r\n      <UserId>PC\\ops</UserId>\r\n    </LogonTrigger>"), "只在这个账户登录时：\n{logon}");
+        let mut cfg2 = AgentConfig::new("D:\\r");
+        cfg2.listen = "0.0.0.0:8600".parse().unwrap();
+        assert_eq!(task_args(&cfg2, true)[3..], ["--listen", "0.0.0.0:8600", "--quiet-if-running"]);
+    }
+
+    #[test]
+    fn task_xml_escapes_and_holds_no_password() {
+        let args: Vec<String> = vec!["--root".into(), "D:\\say \"hi\" & 'bye'".into()];
+        let x = task_xml(TaskKind::Boot { store_password: true }, "R&D\\o'neil", Path::new("D:\\a&b <c>\\deploy-dash.exe"), &args, Path::new("D:\\a&b <c>"));
+        assert!(x.contains("<UserId>R&amp;D\\o&apos;neil</UserId>"), "{x}");
+        assert!(x.contains("<Command>D:\\a&amp;b &lt;c&gt;\\deploy-dash.exe</Command>"), "{x}");
+        assert!(x.contains("<Arguments>--root &quot;D:\\say \\&quot;hi\\&quot; &amp; &apos;bye&apos;&quot;</Arguments>"), "{x}");
+        assert!(x.contains("<WorkingDirectory>D:\\a&amp;b &lt;c&gt;</WorkingDirectory>"), "{x}");
+        let bare = ["&amp;", "&lt;", "&gt;", "&quot;", "&apos;"].iter().fold(x.clone(), |s, e| s.replace(e, ""));
+        assert!(!bare.contains('&'), "每个 & 都是实体的开头：\n{x}");
+        assert!(x.contains("<LogonType>Password</LogonType>") && !x.to_lowercase().contains("<password"), "XML 里没有密码：\n{x}");
+        assert_eq!(xml_escape("a&b<c>\"d'"), "a&amp;b&lt;c&gt;&quot;d&apos;");
+    }
+
+    /// 交给任务计划程序自己的解析器（`ITaskDefinition.XmlText`，只解析、不注册）读一遍：元素名、顺序、取值写错了这里报错；
+    /// 转义过的账户名、路径、参数读回来要和原文一样。
+    #[cfg(windows)]
+    #[test]
+    fn task_scheduler_parses_the_xml_back() {
+        let user = "R&D\\o'neil";
+        let dir = Path::new("D:\\a&b <c> 'd'");
+        let exe = dir.join("deploy-dash.exe");
+        let args: Vec<String> = vec!["--agent".into(), "--root".into(), dir.display().to_string(), "--quiet-if-running".into()];
+        let kinds = [TaskKind::Boot { store_password: false }, TaskKind::Boot { store_password: true }, TaskKind::Logon];
+        let xmls = kinds.iter().map(|k| ps_quote(&task_xml(*k, user, &exe, &args, dir))).collect::<Vec<_>>().join(",\r\n");
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'\r\n\
+             $svc = New-Object -ComObject Schedule.Service\r\n\
+             $svc.Connect()\r\n\
+             $got = foreach ($x in @({xmls})) {{\r\n\
+             \x20   $d = $svc.NewTask(0)\r\n\
+             \x20   $d.XmlText = $x\r\n\
+             \x20   $t = $d.Triggers.Item(1)\r\n\
+             \x20   $s = $d.Settings\r\n\
+             \x20   $a = $d.Actions.Item(1)\r\n\
+             \x20   [pscustomobject]@{{ triggers = (@($d.Triggers | ForEach-Object {{ \"$($_.Type) $($_.Repetition.Interval) $($_.Repetition.Duration)\".Trim() }}) -join ','); trigger_user = $t.UserId; \
+                     user = $d.Principal.UserId; logon = $d.Principal.LogonType; run_level = $d.Principal.RunLevel; \
+                     instances = $s.MultipleInstances; on_battery = -not $s.DisallowStartIfOnBatteries; stop_on_battery = $s.StopIfGoingOnBatteries; \
+                     catch_up = $s.StartWhenAvailable; limit = $s.ExecutionTimeLimit; priority = $s.Priority; \
+                     exe = $a.Path; args = $a.Arguments; dir = $a.WorkingDirectory }}\r\n\
+             }}\r\n\
+             ConvertTo-Json -InputObject @($got) -Compress\r\n"
+        );
+        let out = windows_powershell_command(&script).output().expect("起 PowerShell");
+        assert!(out.status.success(), "任务计划程序不认：{}", crate::token::decode_console(&out.stderr));
+        let got: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}：{}", crate::token::decode_console(&out.stdout)));
+        assert_eq!(got.len(), 3);
+        let arg_line = args.iter().map(|a| win_quote(a)).collect::<Vec<_>>().join(" ");
+        // 触发器类型 7 注册、8 开机、9 登录，都每 5 分钟、不写时长；登录方式 1 Password、2 S4U、3 交互令牌
+        for (g, (kind, trigger_type, logon)) in got.iter().zip([(kinds[0], 8, 2), (kinds[1], 8, 1), (kinds[2], 9, 3)]) {
+            assert_eq!(g["triggers"], format!("{trigger_type} PT5M,7 PT5M"), "{kind:?}：{g}");
+            assert_eq!(g["logon"].as_i64(), Some(logon), "{kind:?}：{g}");
+            assert_eq!(g["trigger_user"].as_str(), (kind == TaskKind::Logon).then_some(user), "{kind:?}：{g}");
+            assert_eq!(g["user"], user, "{kind:?}：{g}");
+            assert_eq!(g["run_level"], 0, "不提权 {kind:?}：{g}");
+            assert_eq!(g["instances"], 2, "IgnoreNew {kind:?}：{g}");
+            assert_eq!((&g["on_battery"], &g["stop_on_battery"], &g["catch_up"]), (&true.into(), &false.into(), &true.into()), "{kind:?}：{g}");
+            assert_eq!((&g["limit"], &g["priority"]), (&"PT0S".into(), &4.into()), "{kind:?}：{g}");
+            assert_eq!(g["exe"].as_str(), Some(exe.display().to_string().as_str()), "{kind:?}：{g}");
+            assert_eq!(g["args"].as_str(), Some(arg_line.as_str()), "{kind:?}：{g}");
+            assert_eq!(g["dir"].as_str(), Some("D:\\a&b <c> 'd'"), "{kind:?}：{g}");
+        }
+    }
+
+    #[test]
+    fn boot_start_script_registers_removes_the_shortcut_and_tries_once() {
+        let s = boot_start_script("<Task/>", "R&D\\o'neil", false, Some(Path::new("C:\\it's\\AIOS 部署代理.lnk")));
+        for want in [
+            "$name = 'AIOS 部署代理'",
+            "$xml = '<Task/>'",
+            "Register-ScheduledTask -TaskName $name -Xml $xml -Force",
+            "$lnk = 'C:\\it''s\\AIOS 部署代理.lnk'",
+            "Remove-Item -LiteralPath $lnk",
+            "Get-ScheduledTaskInfo -TaskName $name",
+            "Start-ScheduledTask -TaskName $name",
+            "试跑结果：",
+        ] {
+            assert!(s.contains(want), "缺 {want}：\n{s}");
+        }
+        assert!(!s.contains("Get-Credential") && !s.contains("-Password"), "不存密码：\n{s}");
+        let p = boot_start_script("<Task/>", "R&D\\o'neil", true, None);
+        assert!(p.contains("Get-Credential -UserName 'R&D\\o''neil'"), "{p}");
+        assert!(p.contains("-User $cred.UserName -Password $cred.GetNetworkCredential().Password"), "密码只在提权的进程里交给注册：\n{p}");
+        assert!(p.contains("GetFolderPath('Startup')"), "取不到 APPDATA 时退回提权那边的启动文件夹：\n{p}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn install_scripts_parse_in_windows_powershell() {
+        let dir = Path::new("D:\\a&b <c> 'd'");
+        let args = task_args(&AgentConfig::new(dir), false);
+        let xml = |kind| task_xml(kind, "R&D\\o'neil", &dir.join("deploy-dash.exe"), &args, dir);
+        let [plain, with_password] = [false, true].map(|store_password| {
+            boot_start_script(&xml(TaskKind::Boot { store_password }), "R&D\\o'neil", store_password, Some(Path::new("C:\\it's\\x.lnk")))
+        });
+        let result = Path::new("C:\\Temp\\it's\\boot.txt");
+        let scripts = [
+            elevated_body("在做 'x'", &with_password, result),
+            elevated_launcher(INSTALLING_BOOT_START, &plain, result),
+            plain,
+            with_password,
+            autostart_script(&xml(TaskKind::Logon)),
+            uninstall_autostart_script(),
+            unregister_task_script(),
+        ];
+        let tmp = std::env::temp_dir().join(format!("deploy-agent-parse-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let files = scripts
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let f = tmp.join(format!("{i}.ps1"));
+                std::fs::write(&f, [b"\xEF\xBB\xBF".as_slice(), s.as_bytes()].concat()).unwrap();
+                ps_quote(&f.display().to_string())
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let check = format!(
+            "$ErrorActionPreference = 'Stop'\r\n\
+             foreach ($f in @({files})) {{\r\n\
+             \x20   $errs = $null\r\n\
+             \x20   [void][System.Management.Automation.Language.Parser]::ParseFile($f, [ref]$null, [ref]$errs)\r\n\
+             \x20   if ($errs) {{ $errs | ForEach-Object {{ $_.Message }} }} else {{ 'ok' }}\r\n\
+             }}\r\n"
+        );
+        let out = windows_powershell_command(&check).output().expect("起 PowerShell");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let stdout = crate::token::decode_console(&out.stdout);
+        assert!(out.status.success(), "解析本身没跑成：{stdout}{}", crate::token::decode_console(&out.stderr));
+        assert_eq!(stdout.split_whitespace().collect::<Vec<_>>(), ["ok"; 7], "{stdout}");
+    }
+
+    #[test]
+    fn boot_start_preview_says_what_it_needs() {
+        let cfg = AgentConfig::new("D:\\<根>");
+        let exe = Path::new("D:\\<根>\\deploy-dash.exe");
+        let preview = |store_password: bool, warnings: &[String]| {
+            let xml = task_xml(TaskKind::Boot { store_password }, "PC\\ops", exe, &task_args(&cfg, false), &cfg.root);
+            install_boot_start_preview(&boot_start_script(&xml, "PC\\ops", store_password, None), "PC\\ops", store_password, warnings)
+        };
+        let s4u = preview(false, &[]);
+        for want in [
+            "（只打印，没执行）",
+            "不用登录",
+            "每 5 分钟",
+            "账户：PC\\ops，不存密码",
+            "以管理员身份运行",
+            "UAC",
+            "换掉登录自启",
+            "启动文件夹",
+            "作为批处理作业登录",
+            "--store-password",
+            "267009",
+            "<LogonType>S4U</LogonType>",
+            APPLY_HINT,
+        ] {
+            assert!(s4u.contains(want), "缺 {want}：\n{s4u}");
+        }
+        assert!(!s4u.contains("路径检查"), "没有要提示的路径：\n{s4u}");
+        let pw = preview(true, &["安装根 在网络共享上：\\\\srv\\share\\pkg".into()]);
+        assert!(pw.contains("账户：PC\\ops，存密码") && pw.contains("Get-Credential") && pw.contains("改了密码"), "{pw}");
+        assert!(!pw.contains("作为批处理作业登录"), "{pw}");
+        assert!(pw.contains("路径检查") && pw.contains("- 安装根 在网络共享上：\\\\srv\\share\\pkg"), "{pw}");
+    }
+
+    #[test]
+    fn boot_path_warnings_flag_shares_and_mapped_drives() {
+        let stack_toml = r#"
+[project]
+e3d_root = "//fs01/projects/E3D"
+[database]
+exe = "D:/bin/surreal.exe"
+data_dir = "z:/data"
+[stack]
+root = "."
+[frontend]
+url = "http://127.0.0.1:8009"
+dirs = ["\\\\fs02\\web", "C:/web"]
+"#;
+        let z_is_mapped = |d: char| d == 'Z';
+        let w = boot_path_warnings(Path::new("D:\\pkg"), Some(stack_toml), &z_is_mapped);
+        assert_eq!(w.len(), 3, "{w:#?}");
+        assert!(w.iter().any(|x| x == "stack.toml 的 project.e3d_root 在网络共享上：//fs01/projects/E3D"), "{w:#?}");
+        assert!(w.iter().any(|x| x == "stack.toml 的 database.data_dir 在映射的网络盘 Z: 上：z:/data"), "{w:#?}");
+        assert!(w.iter().any(|x| x == "stack.toml 的 frontend.dirs[0] 在网络共享上：\\\\fs02\\web"), "{w:#?}");
+        let local = |_: char| false;
+        for (root, n) in [("\\\\srv\\share\\pkg", 1), ("\\\\?\\UNC\\srv\\share\\pkg", 1), ("UNC\\srv\\share\\pkg", 1), ("\\\\?\\D:\\pkg", 0), ("D:\\pkg", 0)] {
+            assert_eq!(boot_path_warnings(Path::new(root), None, &local).len(), n, "{root}");
+        }
+        assert_eq!(
+            boot_path_warnings(Path::new("Z:\\pkg"), Some("not = [valid"), &z_is_mapped),
+            ["安装根 在映射的网络盘 Z: 上：Z:\\pkg"],
+            "stack.toml 读不懂就只看安装根"
+        );
+    }
+
+    #[test]
+    fn elevated_launcher_hands_the_script_over_encoded() {
+        let result = Path::new("C:\\Temp\\it's\\boot.txt");
+        let launcher = elevated_launcher("在做 'x'", "Write-Output 'hi'\r\n", result);
+        for want in ["$si.Verb = 'runas'", "-EncodedCommand ", "NativeErrorCode -eq 1223) { exit 1223 }", "$p.WaitForExit()", "exit $p.ExitCode"] {
+            assert!(launcher.contains(want), "缺 {want}：\n{launcher}");
+        }
+        let b64 = launcher.split("-EncodedCommand ").nth(1).and_then(|s| s.split('\'').next()).unwrap();
+        let units: Vec<u16> = b64url_decode(b64).unwrap().chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let body = String::from_utf16(&units).unwrap();
+        assert_eq!(body, elevated_body("在做 'x'", "Write-Output 'hi'\r\n", result));
+        for want in ["Write-Host '在做 ''x'''\r\n", "& {\r\nWrite-Output 'hi'\r\n} 2>&1", "WriteAllLines('C:\\Temp\\it''s\\boot.txt', $lines)", "'出错：'", "exit $code"] {
+            assert!(body.contains(want), "缺 {want}：\n{body}");
+        }
+        let cfg = AgentConfig::new(format!("D:\\{}", "很长的安装根目录名字\\".repeat(10)));
+        let xml = task_xml(TaskKind::Boot { store_password: true }, "DOMAIN\\someone", &cfg.root.join("deploy-dash.exe"), &task_args(&cfg, true), &cfg.root);
+        let real = elevated_launcher(
+            INSTALLING_BOOT_START,
+            &boot_start_script(&xml, "DOMAIN\\someone", true, None),
+            &std::env::temp_dir().join("deploy-agent-elevated-1.txt"),
+        );
+        let units = real.encode_utf16().count();
+        assert!(units < 30_000, "命令行放不下：{units} 个字符");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn elevated_body_writes_back_output_and_errors() {
+        let dir = std::env::temp_dir().join(format!("deploy-agent-elevated-body-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let result = dir.join("it's result.txt");
+        let ps = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from).join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+        for (script, code, want) in [
+            ("$ErrorActionPreference = 'Stop'\r\nWrite-Output '第一行'\r\nWrite-Output ('试跑结果：{0}' -f 267009)\r\n", 0, vec!["第一行", "试跑结果：267009"]),
+            ("$ErrorActionPreference = 'Stop'\r\nWrite-Output '第一行'\r\nthrow '没有输入密码，什么都没改'\r\n", 1, vec!["第一行", "出错：没有输入密码，什么都没改"]),
+        ] {
+            let _ = std::fs::remove_file(&result);
+            let out = Command::new(&ps)
+                .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &encoded_command(&elevated_body("在做", script, &result))])
+                .output()
+                .expect("起 PowerShell");
+            assert_eq!(out.status.code(), Some(code), "{}", token::decode_console(&out.stderr));
+            let got = std::fs::read_to_string(&result).expect("结果文件");
+            assert_eq!(got.lines().collect::<Vec<_>>(), want);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autostart_falls_back_to_the_shortcut_only_when_the_task_cannot_be_made() {
+        assert_eq!(autostart_result(Some(0), "已建任务计划：…\r\n", ""), Ok(Outcome::Done("已建任务计划：…".into())));
+        assert_eq!(
+            autostart_result(Some(BOOT_TASK_IN_THE_WAY), "已经装了开机自启…\r\n", ""),
+            Ok(Outcome::Failed("已经装了开机自启…".into())),
+            "提权建的开机型任务挡着：照实说，不退到快捷方式"
+        );
+        let reason = autostart_result(Some(1), "", "Register-ScheduledTask : 拒绝访问。\r\n").unwrap_err();
+        assert!(reason.contains("退出码 1") && reason.contains("拒绝访问"), "{reason}");
+        match shortcut_fallback(&reason, Outcome::Done("已创建启动目录快捷方式：C:\\x.lnk".into()), "脚本".into()) {
+            Outcome::Done(m) => assert!(m.contains("拒绝访问") && m.contains("C:\\x.lnk") && m.contains("没有每 5 分钟的检查"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            shortcut_fallback(&reason, Outcome::Manual { reason: "COM 起不来".into(), command: "快捷方式那段".into() }, "脚本".into()),
+            Outcome::Manual { reason: format!("任务计划建不了（{reason}），退到启动文件夹的快捷方式也没成：COM 起不来"), command: "脚本".into() }
+        );
+    }
+
+    #[test]
+    fn uninstall_elevates_only_for_the_task() {
+        let script = unregister_task_script();
+        assert_eq!(
+            elevated_uninstall_outcome(Some(0), "已删掉启动文件夹里的快捷方式", "已删掉任务计划（提权）\r\n", "", &script),
+            Outcome::Done("已删掉启动文件夹里的快捷方式\n已删掉任务计划（提权）".into())
+        );
+        match elevated_uninstall_outcome(Some(1223), "", "", "", &script) {
+            Outcome::Manual { reason, command } => assert!(reason.starts_with("任务计划是提权建的") && reason.contains("还在") && command == script, "{reason}"),
+            other => panic!("{other:?}"),
+        }
+        match elevated_uninstall_outcome(Some(1), "已删掉启动文件夹里的快捷方式", "出错：拒绝访问。\r\n", "", &script) {
+            Outcome::Manual { reason, .. } => {
+                assert!(reason.starts_with("已删掉启动文件夹里的快捷方式\n提权删任务计划没成（退出码 1）：出错：拒绝访问。"), "{reason}")
+            }
+            other => panic!("{other:?}"),
+        }
+        match elevated_uninstall_outcome(None, "", "", "", &script) {
+            Outcome::Manual { reason, .. } => assert!(reason.contains("退出码 没有") && reason.contains("提权那边什么也没写回"), "{reason}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn uninstall_script_tells_a_missing_task_by_its_error_code() {
+        let name = format!("{TASK_NAME} 测试用 不存在 {}", std::process::id());
+        let out = windows_powershell_command(&uninstall_script_for(&name)).output().expect("起 PowerShell");
+        let stderr = token::decode_console(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{}{stderr}", token::decode_console(&out.stdout));
+        assert!(stderr.contains("没有找到任务计划或启动文件夹里的快捷方式"), "不存在（0x80070002）不该当成别的错：{stderr}");
+    }
+
+    #[test]
+    fn trial_results_say_what_to_do_next() {
+        for (code, ok, want) in [
+            (0, true, "装好了"),
+            (267009, true, "正在跑"),
+            (0x8004_131F, true, "装好了"),
+            (2147943785, false, "作为批处理作业登录"),
+            (0x8007_052E, false, "--store-password"),
+            (0x8007_0005, false, "拒绝访问"),
+            (0x8007_0002, false, "找不到"),
+            (1, false, "agent-worker.log"),
+            (12345, false, "没见过"),
+        ] {
+            let (got_ok, text) = explain_trial(code);
+            assert_eq!(got_ok, ok, "{code}：{text}");
+            assert!(text.contains(want) && text.contains(&format!("0x{code:08X}")), "{code}：{text}");
+        }
+    }
+
+    #[test]
+    fn boot_start_outcome_reads_what_came_back() {
+        let script = "<脚本>";
+        let done = "已建任务计划：开机时起代理，之后每 5 分钟看一次\n已删掉启动文件夹里的快捷方式：C:\\x.lnk\n";
+        match boot_start_outcome(Some(0), &format!("{done}试跑结果：267009\n"), "", script) {
+            Outcome::Done(msg) => assert!(msg.contains("已建任务计划") && msg.contains("已删掉") && msg.contains("267009（0x00041301）") && msg.contains("装好了"), "{msg}"),
+            other => panic!("{other:?}"),
+        }
+        match boot_start_outcome(Some(0), &format!("{done}试跑结果：2147943785\n"), "", script) {
+            Outcome::Failed(msg) => assert!(msg.contains("已建任务计划") && msg.contains("作为批处理作业登录"), "{msg}"),
+            other => panic!("{other:?}"),
+        }
+        let skipped = boot_start_outcome(Some(0), &format!("{done}试跑结果：没试（这个任务起的代理还在跑，新装的下次开机生效）\n"), "", script);
+        assert!(matches!(&skipped, Outcome::Done(m) if m.contains("没试")), "{skipped:?}");
+        let never = boot_start_outcome(Some(0), "试跑结果：没跑起来\n", "", script);
+        assert!(matches!(&never, Outcome::Failed(m) if m.contains("历史")), "{never:?}");
+        let silent = boot_start_outcome(Some(0), "", "", script);
+        assert!(matches!(&silent, Outcome::Failed(m) if m.contains("没读到试跑结果")), "{silent:?}");
+        match boot_start_outcome(Some(1223), "", "", script) {
+            Outcome::Manual { reason, command } => assert!(reason.contains("UAC") && reason.contains("什么都没改") && command == script, "{reason}"),
+            other => panic!("{other:?}"),
+        }
+        match boot_start_outcome(Some(1), "出错：没有输入密码，什么都没改\n", "", script) {
+            Outcome::Manual { reason, command } => assert!(reason.contains("退出码 1") && reason.contains("没有输入密码") && command == script, "{reason}"),
+            other => panic!("{other:?}"),
+        }
+        let killed = boot_start_outcome(None, "", "", script);
+        assert!(matches!(&killed, Outcome::Manual { reason, .. } if reason.contains("什么也没写回")), "{killed:?}");
     }
 
     #[test]
@@ -962,6 +1935,7 @@ mod tests {
         assert_eq!(win_quote("D:\\a b\\"), "\"D:\\a b\\\\\"");
         assert_eq!(win_quote("say \"hi\""), "\"say \\\"hi\\\"\"");
         assert_eq!(win_quote(""), "\"\"");
+        assert_eq!(xml_escape("plain 根"), "plain 根");
     }
 
     #[test]
