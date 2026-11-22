@@ -433,6 +433,31 @@ pub trait ElementAttributes: Send + Sync {
     fn noun_of(&self, _refno: RefU64) -> Option<String> {
         None
     }
+    /// 任意属性原文（UDA 与普通属性同口：`:Firezone`、`YKSX`、`ZD_FLUID`、`INSU`、`TEMP`、
+    /// `press`、`FUNCTION`、`:NPHSASR`…；规则识别谓词的统一属性口，GitHub #177）。
+    /// 生产实现走 `MdbReadStore::named_attmap`；读不出记录或属性不存在为 `None`。
+    fn attr_string_of(&self, _refno: RefU64, _key: &str) -> Option<String> {
+        None
+    }
+}
+
+/// `NamedAttrValue` → 属性原文。标量类给字符串，复合类型（数组/向量）与 `Invalid` 给 `None`——
+/// 调用方把「不是标量」当「读不出」，与属性不存在同一口径。
+pub fn named_attr_to_string(value: &aios_core::types::NamedAttrValue) -> Option<String> {
+    use aios_core::types::NamedAttrValue::*;
+    match value {
+        StringType(s) | ElementType(s) | WordType(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        IntegerType(i) => Some(i.to_string()),
+        LongType(i) => Some(i.to_string()),
+        F32Type(f) if f.is_finite() => Some(f.to_string()),
+        BoolType(b) => Some(b.to_string()),
+        RefU64Type(r) => Some(r.to_pdms_str()),
+        RefnoEnumType(r) => Some(r.refno().to_pdms_str()),
+        _ => None,
+    }
 }
 
 impl ElementAttributes for DirectTreeService {
@@ -473,6 +498,11 @@ impl ElementAttributes for DirectTreeService {
             .ok()
             .map(|noun| noun.trim().to_ascii_uppercase())
             .filter(|noun| !noun.is_empty())
+    }
+
+    fn attr_string_of(&self, refno: RefU64, key: &str) -> Option<String> {
+        let map = self.tree_store().named_attmap(refno).ok()?;
+        named_attr_to_string(map.get(key)?)
     }
 }
 

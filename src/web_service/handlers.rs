@@ -17,7 +17,7 @@ use crate::data_interface::initialization_phase::InitializationNotReady;
 use crate::data_interface::on_demand_model::{
     ModelGenerationInProgress, ModelStaleAfterGeneration, UnresolvableRoot,
 };
-use crate::fast_model::{spatial_clearance, spatial_query, surface_clearance};
+use crate::fast_model::{rule_check, spatial_clearance, spatial_query, surface_clearance};
 use crate::web_service::{ApiError, AppState, ServiceIdentity};
 
 #[derive(Debug, Default, Deserialize)]
@@ -2352,7 +2352,7 @@ async fn prepare_centerline(
 
 /// 读一条 BRAN 的成员序（`mbd::branch_query`，`spawn_blocking` 里读盘）。回 `(结果, 库号)`；
 /// refno 解析失败 400、库里没有 404、不是 BRAN / 拼不出 422（`mbd::api_error`）。
-async fn query_branch(
+pub(crate) async fn query_branch(
     branch: RefU64,
 ) -> Result<
     (
@@ -2672,6 +2672,157 @@ pub async fn spatial_nearest_clearance(
     let response =
         spatial_clearance::nearest_clearance(&params, centerline.as_ref(), service.as_ref())
             .await?;
+    Ok(Json(response))
+}
+
+/// `GET /api/v1/rule-check/rules` 与 `run` 共用的 query 串：身份三格 + `rules=` 逗号分隔规则 id。
+#[derive(Debug, Default, Deserialize)]
+pub struct RuleCheckReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    /// 逗号分隔的规则 id 列表；缺省跑全部内置规则。
+    #[serde(default)]
+    pub rules: Option<String>,
+    /// `bran/chain` / `rooms` 子接口用：元素 refno（`a_b` / `a/b`）。
+    #[serde(default)]
+    pub refno: Option<String>,
+}
+
+/// GET /api/v1/rule-check/rules — 规则校验目录（GitHub #175）：表驱动规则清单本身，
+/// 每条带 id / 专业 / 条目 / 阈值；加规则改表不改执行器。
+pub async fn rule_check_rules(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<Vec<rule_check::RuleCatalogRow>>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    Ok(Json(rule_check::rules_catalog()))
+}
+
+/// GET /api/v1/rule-check/run — 全量跑规则：默认全部内置规则，`rules=id1,id2` 指定子集。
+/// 空间树未就绪时结果为空（`tree_state`/`warnings` 说明），由调用方决定重试。
+pub async fn rule_check_run(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<rule_check::RuleCheckResponse>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let ids: Option<Vec<String>> = request.rules.as_deref().map(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    });
+    let service = state
+        .direct_tree
+        .get()
+        .await
+        .map_err(ApiError::from_domain)?;
+    let attrs: std::sync::Arc<dyn spatial_query::ElementAttributes> = service;
+    Ok(Json(rule_check::run(ids, attrs).await))
+}
+
+/// GET /api/v1/rule-check/bran/chain?refno=<bran> — BRAN 拓扑链自检视图（GitHub #176）：
+/// 成员序（=流向）+ 沿轴累计距 + 逐元件前后直管段长 + 焊缝定位/间距。
+/// 数据与 `/api/v1/spatial/centerline` 同源（`mbd::branch_query`）。
+pub async fn rule_check_bran_chain(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<rule_check::bran::BranChainJson>, SpatialApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let raw = request
+        .refno
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| {
+            SpatialApiError::from(ApiError::bad_request(
+                "refno 必填：一条 BRAN 的 refno（a_b / a/b）",
+            ))
+        })?;
+    let branch = RefU64::from_str(raw)
+        .ok()
+        .filter(RefU64::is_valid)
+        .ok_or_else(|| {
+            SpatialApiError::from(ApiError::bad_request(format!(
+                "refno 格式非法（应为 a/b 或 a_b）: {raw}"
+            )))
+        })?;
+    let (query, _dbnum) = query_branch(branch).await?;
+    let chain = rule_check::bran::BranchChain::from_query(branch, &query.result)
+        .map_err(|message| SpatialApiError::from(ApiError::precondition(message)))?;
+    Ok(Json(chain.to_json()))
+}
+
+/// GET /api/v1/rule-check/rooms — 房间语义自检（GitHub #177）：
+/// `refno` 缺省出全量房间块表；`refno=<a_b>` 追加该物项视图（持久化归属 +
+/// `:Firezone` 原文与安全序列 + 世界盒 + 几何候选房）。
+pub async fn rule_check_rooms(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<rule_check::room::RoomsResponse>, ApiError> {
+    use crate::fast_model::rule_check::room;
+
+    resolve_identity(&state, &request.identity)?;
+    let semantics = room::load().await.map_err(ApiError::from_domain)?;
+    let mut response = room::RoomsResponse {
+        rooms: semantics.rooms_json(),
+        element: None,
+    };
+
+    let Some(raw) = request
+        .refno
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    else {
+        return Ok(Json(response));
+    };
+    let refno = RefU64::from_str(raw)
+        .ok()
+        .filter(RefU64::is_valid)
+        .ok_or_else(|| ApiError::bad_request(format!("refno 格式非法（应为 a/b 或 a_b）: {raw}")))?;
+
+    let items = room::element_items(refno).await;
+    let aabb = room::element_aabb(refno, &items);
+    let candidate_rooms = aabb
+        .map(|a| {
+            semantics
+                .candidate_rooms(&a)
+                .iter()
+                .map(|b| b.room_num.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mut warnings = semantics.warnings.clone();
+    // `:Firezone` 是同步直读，挪阻塞线程不占 worker。
+    let service = state
+        .direct_tree
+        .get()
+        .await
+        .map_err(ApiError::from_domain)?;
+    let firezone = tokio::task::spawn_blocking(move || room::firezone_of(service.as_ref(), refno))
+        .await
+        .map_err(|join| ApiError::from_domain(anyhow::anyhow!("firezone task: {join}")))?;
+    let firezone_safety_train = firezone
+        .as_deref()
+        .and_then(room::parse_firezone)
+        .and_then(|info| info.safety_train);
+    let rooms = match room::rooms_of(&[refno]).await {
+        Ok(mut map) => map.remove(&refno).unwrap_or_default().into_iter().collect(),
+        Err(error) => {
+            warnings.push(format!("持久化归属读取失败: {error}"));
+            Vec::new()
+        }
+    };
+    response.element = Some(room::ElementRoomJson {
+        refno: refno.to_pdms_str(),
+        aabb: aabb.as_ref().map(Into::into),
+        rooms,
+        candidate_rooms,
+        firezone,
+        firezone_safety_train,
+        warnings,
+    });
     Ok(Json(response))
 }
 

@@ -752,6 +752,16 @@ async fn serve_with_ready(
             "/api/v1/spatial/surface-clearance",
             get(handlers::spatial_surface_clearance),
         )
+        // 规则校验（GitHub #175）：表驱动规则的批量净距评测；`rules` 只出目录，`run` 跑评测。
+        .route("/api/v1/rule-check/rules", get(handlers::rule_check_rules))
+        .route("/api/v1/rule-check/run", get(handlers::rule_check_run))
+        // BRAN 拓扑链自检视图（GitHub #176）：成员序/沿轴距/直管段/焊缝。
+        .route(
+            "/api/v1/rule-check/bran/chain",
+            get(handlers::rule_check_bran_chain),
+        )
+        // 房间语义自检（GitHub #177）：块表 / `?refno=` 物项归属+Firezone。
+        .route("/api/v1/rule-check/rooms", get(handlers::rule_check_rooms))
         // 单位网格的 GLB 形态。与下面 `/assets` 的 ServeDir 是同一份 `.mesh` 的两种口径：
         // 那条给 plant-ui（原生读 rkyv），这条给浏览器（只认 glTF）。
         .route("/api/v1/meshes/{file}", get(handlers::mesh_glb))
