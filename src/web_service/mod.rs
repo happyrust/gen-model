@@ -768,8 +768,16 @@ async fn serve_with_ready(
             "/api/v1/rule-check/bran/run",
             get(handlers::rule_check_bran_run),
         )
-        // 房间语义自检（GitHub #177）：块表 / `?refno=` 物项归属+Firezone。
+        // 房间语义自检（GitHub #177）与房间语义规则评测（GitHub #250–#273）。
         .route("/api/v1/rule-check/rooms", get(handlers::rule_check_rooms))
+        .route(
+            "/api/v1/rule-check/rooms/rules",
+            get(handlers::rule_check_room_rules),
+        )
+        .route(
+            "/api/v1/rule-check/rooms/run",
+            get(handlers::rule_check_room_run),
+        )
         // 单位网格的 GLB 形态。与下面 `/assets` 的 ServeDir 是同一份 `.mesh` 的两种口径：
         // 那条给 plant-ui（原生读 rkyv），这条给浏览器（只认 glTF）。
         .route("/api/v1/meshes/{file}", get(handlers::mesh_glb))
