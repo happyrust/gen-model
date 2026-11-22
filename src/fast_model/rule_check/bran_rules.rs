@@ -420,6 +420,14 @@ pub enum BranRuleKind {
     DoubleBendSupportPrinciple,
     /// 仪控#33（#231）：通风热式质量流量计（编号 MD）前后直管段前 10D 后 5D（半自动标注）。
     ThermalMassFlowMeterStraightRun10D5D,
+    /// 通风#17（#301）：风管连接位置前后尺寸与端点中心一致。
+    HvacDuctJointConsistency,
+    /// 通风#18（#302）：风管尾端无连接关系时应有盲板 CAP 或 MESH 风口。
+    HvacDuctTailCapOrMesh,
+    /// 通风#20（#303）：风管分支 BRCO 不得为 RSBRCO 且 DESPARAM[7] ≥ 100 mm。
+    HvacBrcoChamfer100,
+    /// 通风#21（#304）：矩形风管弯头 DESPARAM[9]=100 mm（圆管 DIAM 时 DESPARAM[9]=DESPARAM[3]）。
+    HvacBendInnerRadius,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -545,6 +553,38 @@ pub static BRAN_RULES: &[BranRuleSpec] = &[
         title: "通风热式质量流量计（编号 MD）前后直管段最小长度",
         requirement: "前10D后5D（半自动复核标注）",
         kind: BranRuleKind::ThermalMassFlowMeterStraightRun10D5D,
+    },
+    BranRuleSpec {
+        id: "hvac-017",
+        issue: 301,
+        discipline: "通风",
+        title: "风管连接位置前后尺寸、中心点一致",
+        requirement: "两风管长宽一致、连接端点同位置",
+        kind: BranRuleKind::HvacDuctJointConsistency,
+    },
+    BranRuleSpec {
+        id: "hvac-018",
+        issue: 302,
+        discipline: "通风",
+        title: "风管尾端应有盲板或 MESH 风口",
+        requirement: "尾端无连接关系时末端须为 CAP 或 MESH",
+        kind: BranRuleKind::HvacDuctTailCapOrMesh,
+    },
+    BranRuleSpec {
+        id: "hvac-020",
+        issue: 303,
+        discipline: "通风",
+        title: "风管分支处顺气流方向 100mm 导角",
+        requirement: "BRCO 不得为 RSBRCO，且 DESPARAM[7] ≥ 100 mm",
+        kind: BranRuleKind::HvacBrcoChamfer100,
+    },
+    BranRuleSpec {
+        id: "hvac-021",
+        issue: 304,
+        discipline: "通风",
+        title: "矩形风管弯头内径",
+        requirement: "矩形风管 DESPARAM[9]=100 mm（圆管 DIAM 时 =DESPARAM[3]）",
+        kind: BranRuleKind::HvacBendInnerRadius,
     },
 ];
 
@@ -1729,6 +1769,257 @@ fn evaluate_double_bend_support_principle(
     finalize_result(rule, checked_pairs, violations, warnings)
 }
 
+const HVAC_DUCT_MARKER_NOUNS: &[&str] = &[
+    "STRT", "TAPE", "TRNS", "BRCO", "OFST", "THRE", "MESH", "GRIL", "DAMP",
+];
+const HVAC_TRANSITION_NOUNS: &[&str] = &["TAPE", "TRNS", "REDU"];
+const DUCT_JOINT_POS_TOL_MM: f64 = 5.0;
+const DUCT_DIM_TOL_MM: f64 = 1.0;
+
+fn is_hvac_branch(chain: &BranchChain) -> bool {
+    chain
+        .elems
+        .iter()
+        .any(|e| HVAC_DUCT_MARKER_NOUNS.contains(&e.noun.as_str()))
+}
+
+/// 通风#17（#301）：风管连接位置前后尺寸、中心点一致。
+fn evaluate_hvac_duct_joint_consistency(
+    rule: &'static BranRuleSpec,
+    chain: &BranchChain,
+) -> BranRuleResultJson {
+    if !is_hvac_branch(chain) {
+        return finalize_result(rule, 0, Vec::new(), Vec::new());
+    }
+    let active: Vec<usize> = chain
+        .elems
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| !e.is_pass_through())
+        .map(|(i, _)| i)
+        .collect();
+    let mut checked_pairs = 0usize;
+    let mut violations = Vec::new();
+
+    for pair in active.windows(2) {
+        let a = &chain.elems[pair[0]];
+        let b = &chain.elems[pair[1]];
+        checked_pairs += 1;
+
+        let pos_gap = a.end.distance(b.start) as f64;
+        if pos_gap > DUCT_JOINT_POS_TOL_MM + MEASURE_EPS_MM {
+            let mut highlight_refnos = Vec::new();
+            push_real_refno(&mut highlight_refnos, a);
+            push_real_refno(&mut highlight_refnos, b);
+            violations.push(BranViolationJson {
+                source: BranElemRefJson::from_elem(a),
+                target: BranElemRefJson::from_elem(b),
+                measured_mm: pos_gap,
+                threshold_mm: DUCT_JOINT_POS_TOL_MM,
+                margin_mm: DUCT_JOINT_POS_TOL_MM - pos_gap,
+                outside_diameter_mm: a.outside_diameter_mm,
+                severity: None,
+                highlight_refnos,
+                detail: format!(
+                    "风管连接处 {} ↔ {} 端点中心错位 {:.1} mm > 允许容差 {:.1} mm",
+                    a.refno, b.refno, pos_gap, DUCT_JOINT_POS_TOL_MM
+                ),
+            });
+            continue;
+        }
+
+        if HVAC_TRANSITION_NOUNS.contains(&a.noun.as_str())
+            || HVAC_TRANSITION_NOUNS.contains(&b.noun.as_str())
+        {
+            continue;
+        }
+        let dim_mismatch = if a.desp.len() >= 2
+            && b.desp.len() >= 2
+            && a.desp[0] > 0.0
+            && a.desp[1] > 0.0
+            && b.desp[0] > 0.0
+            && b.desp[1] > 0.0
+        {
+            let dw = (a.desp[0] - b.desp[0]).abs();
+            let dh = (a.desp[1] - b.desp[1]).abs();
+            let max_d = dw.max(dh);
+            (max_d > DUCT_DIM_TOL_MM).then(|| {
+                (
+                    max_d,
+                    format!(
+                        "截面尺寸不一致（{:.0}×{:.0} vs {:.0}×{:.0} mm）",
+                        a.desp[0], a.desp[1], b.desp[0], b.desp[1]
+                    ),
+                )
+            })
+        } else if let (Some(od_a), Some(od_b)) = (a.outside_diameter_mm, b.outside_diameter_mm) {
+            let d = (od_a - od_b).abs();
+            (d > DUCT_DIM_TOL_MM)
+                .then(|| (d, format!("风管口径不一致（{od_a:.1} vs {od_b:.1} mm）")))
+        } else {
+            None
+        };
+        if let Some((diff, reason)) = dim_mismatch {
+            let mut highlight_refnos = Vec::new();
+            push_real_refno(&mut highlight_refnos, a);
+            push_real_refno(&mut highlight_refnos, b);
+            violations.push(BranViolationJson {
+                source: BranElemRefJson::from_elem(a),
+                target: BranElemRefJson::from_elem(b),
+                measured_mm: diff,
+                threshold_mm: DUCT_DIM_TOL_MM,
+                margin_mm: DUCT_DIM_TOL_MM - diff,
+                outside_diameter_mm: a.outside_diameter_mm,
+                severity: None,
+                highlight_refnos,
+                detail: format!("风管连接处 {} ↔ {} {}", a.refno, b.refno, reason),
+            });
+        }
+    }
+
+    finalize_result(rule, checked_pairs, violations, Vec::new())
+}
+
+/// 通风#18（#302）：风管尾端无连接关系时应有盲板 `CAP` 或 `MESH` 风口。
+fn evaluate_hvac_duct_tail_cap_or_mesh(
+    rule: &'static BranRuleSpec,
+    chain: &BranchChain,
+) -> BranRuleResultJson {
+    if !is_hvac_branch(chain) || chain.has_tail_connection {
+        return finalize_result(rule, 0, Vec::new(), Vec::new());
+    }
+    let Some(last) = chain
+        .elems
+        .iter()
+        .rev()
+        .find(|e| !e.implicit)
+        .or_else(|| chain.elems.last())
+    else {
+        return finalize_result(rule, 0, Vec::new(), Vec::new());
+    };
+    let mut violations = Vec::new();
+    if !matches!(last.noun.as_str(), "CAP" | "MESH") {
+        let mut highlight_refnos = Vec::new();
+        push_real_refno(&mut highlight_refnos, last);
+        violations.push(BranViolationJson {
+            source: BranElemRefJson::from_elem(last),
+            target: BranElemRefJson::from_elem(last),
+            measured_mm: 0.0,
+            threshold_mm: 1.0,
+            margin_mm: -1.0,
+            outside_diameter_mm: last.outside_diameter_mm,
+            severity: None,
+            highlight_refnos,
+            detail: format!(
+                "无尾端连接的风管分支末端件为 {}（{}），缺少盲板 CAP 或 MESH 风口",
+                last.refno, last.noun
+            ),
+        });
+    }
+    finalize_result(rule, 1, violations, Vec::new())
+}
+
+/// 通风#20（#303）：风管分支 `BRCO` 不得为 `RSBRCO`，且 `DESPARAM[7] ≥ 100 mm`。
+fn evaluate_hvac_brco_chamfer_100(
+    rule: &'static BranRuleSpec,
+    chain: &BranchChain,
+) -> BranRuleResultJson {
+    let mut checked_pairs = 0usize;
+    let mut violations = Vec::new();
+
+    for elem in &chain.elems {
+        if elem.implicit || elem.noun != "BRCO" {
+            continue;
+        }
+        checked_pairs += 1;
+        let text = elem_text_upper(elem);
+        let mut highlight_refnos = Vec::new();
+        push_real_refno(&mut highlight_refnos, elem);
+        if text.contains("RSBRCO") {
+            violations.push(BranViolationJson {
+                source: BranElemRefJson::from_elem(elem),
+                target: BranElemRefJson::from_elem(elem),
+                measured_mm: 0.0,
+                threshold_mm: 100.0,
+                margin_mm: -100.0,
+                outside_diameter_mm: elem.outside_diameter_mm,
+                severity: None,
+                highlight_refnos,
+                detail: format!("风管分支件 {} 为 RSBRCO 类型，规范禁止使用", elem.refno),
+            });
+            continue;
+        }
+        let chamfer = elem.desp.get(6).copied().unwrap_or(0.0);
+        if chamfer + MEASURE_EPS_MM < 100.0 {
+            violations.push(BranViolationJson {
+                source: BranElemRefJson::from_elem(elem),
+                target: BranElemRefJson::from_elem(elem),
+                measured_mm: chamfer,
+                threshold_mm: 100.0,
+                margin_mm: chamfer - 100.0,
+                outside_diameter_mm: elem.outside_diameter_mm,
+                severity: None,
+                highlight_refnos,
+                detail: format!(
+                    "风管分支件 {} 顺气流导角 DESPARAM[7]={:.1} mm < 规范最小 100 mm",
+                    elem.refno, chamfer
+                ),
+            });
+        }
+    }
+
+    finalize_result(rule, checked_pairs, violations, Vec::new())
+}
+
+/// 通风#21（#304）：矩形风管弯头 `DESPARAM[9] = 100 mm`；圆风管（含 `DIAM`）`DESPARAM[9] = DESPARAM[3]`。
+fn evaluate_hvac_bend_inner_radius(
+    rule: &'static BranRuleSpec,
+    chain: &BranchChain,
+) -> BranRuleResultJson {
+    let mut checked_pairs = 0usize;
+    let mut violations = Vec::new();
+
+    for elem in &chain.elems {
+        if !is_bend(elem) || elem.desp.len() < 9 {
+            continue;
+        }
+        let d3 = elem.desp[2];
+        let d9 = elem.desp[8];
+        if !d3.is_finite() || !d9.is_finite() || d3 <= 0.0 {
+            continue;
+        }
+        checked_pairs += 1;
+        let text = elem_text_upper(elem);
+        let is_round = text.contains("DIAM") || text.contains("ROUND");
+        let expected = if is_round { d3 } else { 100.0 };
+        if (d9 - expected).abs() > DUCT_DIM_TOL_MM {
+            let mut highlight_refnos = Vec::new();
+            push_real_refno(&mut highlight_refnos, elem);
+            let kind = if is_round {
+                "圆形风管弯头"
+            } else {
+                "矩形风管弯头"
+            };
+            violations.push(BranViolationJson {
+                source: BranElemRefJson::from_elem(elem),
+                target: BranElemRefJson::from_elem(elem),
+                measured_mm: d9,
+                threshold_mm: expected,
+                margin_mm: -(d9 - expected).abs(),
+                outside_diameter_mm: elem.outside_diameter_mm,
+                severity: None,
+                highlight_refnos,
+                detail: format!(
+                    "{kind} {} 内径 DESPARAM[9]={:.1} mm ≠ 规范要求 {:.1} mm（DESPARAM[3]={:.1}）",
+                    elem.refno, d9, expected, d3
+                ),
+            });
+        }
+    }
+
+    finalize_result(rule, checked_pairs, violations, Vec::new())
+}
+
 fn finalize_result(
     rule: &'static BranRuleSpec,
     checked_pairs: usize,
@@ -1821,6 +2112,12 @@ pub fn evaluate_chain(
                 5.0,
                 Some("semi_auto"),
             ),
+            BranRuleKind::HvacDuctJointConsistency => {
+                evaluate_hvac_duct_joint_consistency(rule, chain)
+            }
+            BranRuleKind::HvacDuctTailCapOrMesh => evaluate_hvac_duct_tail_cap_or_mesh(rule, chain),
+            BranRuleKind::HvacBrcoChamfer100 => evaluate_hvac_brco_chamfer_100(rule, chain),
+            BranRuleKind::HvacBendInnerRadius => evaluate_hvac_bend_inner_radius(rule, chain),
         })
         .collect();
 
@@ -3455,5 +3752,196 @@ mod tests {
                 .violation_total,
             0
         );
+    }
+
+    fn hvac_member(
+        refno: &str,
+        order: u32,
+        noun: &str,
+        start: [f64; 3],
+        end: [f64; 3],
+        spref: Option<&str>,
+        desp: Vec<f64>,
+    ) -> BranchMember {
+        serde_json::from_value(serde_json::json!({
+            "refno": refno,
+            "owner_refno": "1_200",
+            "start": start,
+            "end": end,
+            "pos": start,
+            "order": order,
+            "noun": noun,
+            "spref_name": spref,
+            "desp": desp,
+        }))
+        .expect("HVAC BranchMember 夹具")
+    }
+
+    #[test]
+    fn hvac_017_and_hvac_018_duct_joint_consistency_and_tail_cap_or_mesh() {
+        // 1) hvac-017: 尺寸不一致（400x300 vs 500x300）+ 端点错位 20 mm → 2 条违规；末端是 STRT 且无尾连接 → hvac-018 违规
+        let bad = build_chain(vec![
+            hvac_member(
+                "d1",
+                0,
+                "STRT",
+                [0.0, 0.0, 0.0],
+                [1000.0, 0.0, 0.0],
+                None,
+                vec![400.0, 300.0],
+            ),
+            hvac_member(
+                "d2",
+                1,
+                "STRT",
+                [1000.0, 0.0, 0.0],
+                [2000.0, 0.0, 0.0],
+                None,
+                vec![500.0, 300.0],
+            ),
+            hvac_member(
+                "d3",
+                2,
+                "STRT",
+                [2020.0, 0.0, 0.0],
+                [3000.0, 0.0, 0.0],
+                None,
+                vec![500.0, 300.0],
+            ),
+        ]);
+        let r = evaluate_chain(
+            &bad,
+            Some(&["hvac-017".to_string(), "hvac-018".to_string()]),
+            &BranRuleConfig::default(),
+        );
+        assert_eq!(r.results[0].violation_total, 2);
+        assert_eq!(r.results[1].violation_total, 1);
+
+        // 2) 对齐且同尺寸 + 末端 MESH → 0 违规
+        let ok = build_chain(vec![
+            hvac_member(
+                "d1",
+                0,
+                "STRT",
+                [0.0, 0.0, 0.0],
+                [1000.0, 0.0, 0.0],
+                None,
+                vec![400.0, 300.0],
+            ),
+            hvac_member(
+                "d2",
+                1,
+                "MESH",
+                [1000.0, 0.0, 0.0],
+                [1050.0, 0.0, 0.0],
+                None,
+                vec![400.0, 300.0],
+            ),
+        ]);
+        let r_ok = evaluate_chain(
+            &ok,
+            Some(&["hvac-017".to_string(), "hvac-018".to_string()]),
+            &BranRuleConfig::default(),
+        );
+        assert_eq!(r_ok.results[0].violation_total, 0);
+        assert_eq!(r_ok.results[1].violation_total, 0);
+    }
+
+    #[test]
+    fn hvac_020_brco_chamfer_and_hvac_021_bend_inner_radius() {
+        // hvac-020: RSBRCO 违规、DESPARAM[7]=80 (<100) 违规、DESPARAM[7]=100 通过
+        // hvac-021: 矩形弯头 DESPARAM[9]=80 (≠100) 违规、DESPARAM[9]=100 通过；
+        //           圆管弯头(DIAM) DESPARAM[3]=250、DESPARAM[9]=200 (≠250) 违规、DESPARAM[9]=250 通过
+        let mut d_brco_bad = vec![0.0; 7];
+        d_brco_bad[6] = 80.0;
+        let mut d_brco_ok = vec![0.0; 7];
+        d_brco_ok[6] = 100.0;
+        let mut rect_bad = vec![0.0; 9];
+        rect_bad[2] = 400.0;
+        rect_bad[8] = 80.0;
+        let mut rect_ok = vec![0.0; 9];
+        rect_ok[2] = 400.0;
+        rect_ok[8] = 100.0;
+        let mut round_bad = vec![0.0; 9];
+        round_bad[2] = 250.0;
+        round_bad[8] = 200.0;
+        let mut round_ok = vec![0.0; 9];
+        round_ok[2] = 250.0;
+        round_ok[8] = 250.0;
+
+        let chain = build_chain(vec![
+            hvac_member(
+                "brco1",
+                0,
+                "BRCO",
+                [0.0, 0.0, 0.0],
+                [100.0, 0.0, 0.0],
+                Some("/HVAC/RSBRCO-01"),
+                d_brco_ok.clone(),
+            ),
+            hvac_member(
+                "brco2",
+                1,
+                "BRCO",
+                [100.0, 0.0, 0.0],
+                [200.0, 0.0, 0.0],
+                Some("/HVAC/BRCO-02"),
+                d_brco_bad,
+            ),
+            hvac_member(
+                "brco3",
+                2,
+                "BRCO",
+                [200.0, 0.0, 0.0],
+                [300.0, 0.0, 0.0],
+                Some("/HVAC/BRCO-03"),
+                d_brco_ok,
+            ),
+            hvac_member(
+                "b1",
+                3,
+                "BEND",
+                [300.0, 0.0, 0.0],
+                [400.0, 100.0, 0.0],
+                Some("/HVAC/RECT-BEND"),
+                rect_bad,
+            ),
+            hvac_member(
+                "b2",
+                4,
+                "BEND",
+                [400.0, 100.0, 0.0],
+                [500.0, 200.0, 0.0],
+                Some("/HVAC/RECT-BEND"),
+                rect_ok,
+            ),
+            hvac_member(
+                "b3",
+                5,
+                "BEND",
+                [500.0, 200.0, 0.0],
+                [600.0, 300.0, 0.0],
+                Some("/HVAC/DIAM-BEND"),
+                round_bad,
+            ),
+            hvac_member(
+                "b4",
+                6,
+                "BEND",
+                [600.0, 300.0, 0.0],
+                [700.0, 400.0, 0.0],
+                Some("/HVAC/DIAM-BEND"),
+                round_ok,
+            ),
+        ]);
+        let r = evaluate_chain(
+            &chain,
+            Some(&["hvac-020".to_string(), "hvac-021".to_string()]),
+            &BranRuleConfig::default(),
+        );
+        assert_eq!(r.results[0].checked_pairs, 3);
+        assert_eq!(r.results[0].violation_total, 2); // brco1(RSBRCO) + brco2(80<100)
+        assert_eq!(r.results[1].checked_pairs, 4);
+        assert_eq!(r.results[1].violation_total, 2); // b1(rect 80≠100) + b3(round 200≠250)
     }
 }
