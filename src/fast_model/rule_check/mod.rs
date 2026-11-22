@@ -63,6 +63,11 @@ pub enum NamePredicate {
     Any,
     /// 仅匹配元素 `NAME`（避免单字符如 `"E"` 误命中 `SPREF` 中的 `"SPEC"`）。
     NameContains(&'static str),
+    /// 仅对指定 noun 子集要求元素 `NAME` 含关键字，其它白名单 noun 直接放行（布置#6：PCOM/FLBI 含 KD 为法兰）。
+    NameContainsWhenNoun {
+        nouns: &'static [&'static str],
+        needle: &'static str,
+    },
     /// 匹配元素 `NAME` / `SPREF` / `STEXT` / `DESC` 任一字段（用于 `CPK00492`、`ZV`、`VAF`、`VAI` 等）。
     NameOrSpecContains(&'static str),
 }
@@ -113,6 +118,8 @@ pub enum MeasureMode {
     Surface3D,
     /// XY 投影重叠且目标位于源上方：测 `cand.mins.z - item.maxs.z`（≥0）；`search_mm` 为向上探针高度。
     VerticalAbove { search_mm: f32 },
+    /// XY 投影重叠且目标位于源上方：测源底到目标底 `cand.mins.z - item.mins.z`（电气#7 桥架底到上层楼板底）。
+    VerticalBottomToAboveBottom { search_mm: f32 },
     /// XY 投影重叠且目标位于源下方：测 `item.mins.z - cand.maxs.z`（≥0）。
     VerticalBelow,
 }
@@ -234,11 +241,15 @@ const DUCT_NOUNS: &[&str] = &[
 /// 电缆桥架元件 noun（电气#62 桥架 BRANCH 周围高温管道检查）。
 const CABLE_TRAY_NOUNS: &[&str] = &["CTRAY", "FTUBE", "CABLE", "TRYB", "TRYS"];
 
+/// 布置#6 法兰集：`FLAN`/`FLANGE` 全收，`PCOM`/`FLBI` 仅收命名含 `KD` 者。
+const LAYOUT_FLANGE_NOUNS: &[&str] = &["FLAN", "FLANGE", "PCOM", "FLBI"];
+const LAYOUT_FLANGE_KD_ONLY_NOUNS: &[&str] = &["PCOM", "FLBI"];
+
 /// 内置规则表：新规则在这里加一行，执行器不用动。
 pub static RULES: &[RuleSpec] = &[
     RuleSpec {
         id: "layout-001",
-        issue: 175,
+        issue: 178,
         discipline: "布置",
         title: "管道与墙、柱、梁、下方楼板顶净距",
         requirement: "≥100mm",
@@ -252,7 +263,7 @@ pub static RULES: &[RuleSpec] = &[
     },
     RuleSpec {
         id: "layout-005",
-        issue: 175,
+        issue: 182,
         discipline: "布置",
         title: "两管道净空距离（不考虑法兰和阀门，需考虑保温和伴热）",
         requirement: "≥50mm",
@@ -732,6 +743,135 @@ pub static RULES: &[RuleSpec] = &[
         exclude_same_bran: false,
         dedup_pairs: false,
     },
+    RuleSpec {
+        id: "layout-002",
+        issue: 179,
+        discipline: "布置",
+        title: "法兰等管件外缘与墙、柱、梁、下方楼板顶净距",
+        requirement: "≥50 mm",
+        source: SetSpec::basic(FLANGE_NOUNS, false),
+        target: TargetSpec::Set(SetSpec::basic(STRUCTURE_NOUNS, false)),
+        measure: MeasureMode::Surface3D,
+        threshold_mm: 50.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: false,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "layout-003",
+        issue: 180,
+        discipline: "布置",
+        title: "阀门手轮与墙、柱、梁、下方楼板顶净距",
+        requirement: "≥100 mm",
+        source: SetSpec::basic(VALVE_NOUNS, false),
+        target: TargetSpec::Set(SetSpec::basic(STRUCTURE_NOUNS, false)),
+        measure: MeasureMode::Surface3D,
+        threshold_mm: 100.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: false,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "layout-004",
+        issue: 181,
+        discipline: "布置",
+        title: "管道与上方楼板底部净空",
+        requirement: "≥300 mm",
+        source: SetSpec {
+            nouns: PIPE_NOUNS,
+            include_tube_union: true,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: true,
+            name_predicate: NamePredicate::Any,
+            min_attr_f64: None,
+        },
+        target: TargetSpec::Set(SetSpec::basic(FLOOR_NOUNS, false)),
+        measure: MeasureMode::VerticalAbove { search_mm: 5000.0 },
+        threshold_mm: 300.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: false,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "layout-006",
+        issue: 183,
+        discipline: "布置",
+        title: "法兰突出外缘与管道净距",
+        requirement: "≥25 mm",
+        source: SetSpec {
+            nouns: LAYOUT_FLANGE_NOUNS,
+            include_tube_union: false,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::NameContainsWhenNoun {
+                nouns: LAYOUT_FLANGE_KD_ONLY_NOUNS,
+                needle: "KD",
+            },
+            min_attr_f64: None,
+        },
+        target: TargetSpec::Set(SetSpec::basic(PIPE_BODY_NOUNS, true)),
+        measure: MeasureMode::Surface3D,
+        threshold_mm: 25.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: true,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "layout-007",
+        issue: 184,
+        discipline: "布置",
+        title: "阀门手轮（含检修空间）上方净空",
+        requirement: "≥100 mm",
+        source: SetSpec::basic(VALVE_NOUNS, false),
+        target: TargetSpec::AnyOther,
+        measure: MeasureMode::VerticalAbove { search_mm: 500.0 },
+        threshold_mm: 100.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: true,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "layout-008",
+        issue: 185,
+        discipline: "布置",
+        title: "平行布置阀门整体的净距离",
+        requirement: "≥100 mm",
+        source: SetSpec::basic(VALVE_NOUNS, false),
+        target: TargetSpec::SameAsSource,
+        measure: MeasureMode::Surface3D,
+        threshold_mm: 100.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: false,
+        dedup_pairs: true,
+    },
+    RuleSpec {
+        id: "elec-007",
+        issue: 238,
+        discipline: "电气",
+        title: "水平电缆桥架底距上层地板底部距离",
+        requirement: "≥300 mm",
+        source: SetSpec::basic(CABLE_TRAY_NOUNS, false),
+        target: TargetSpec::Set(SetSpec::basic(FLOOR_NOUNS, false)),
+        measure: MeasureMode::VerticalBottomToAboveBottom { search_mm: 5000.0 },
+        threshold_mm: 300.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: false,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "elec-008",
+        issue: 239,
+        discipline: "电气",
+        title: "电缆桥架侧边距墙体最小距离",
+        requirement: "≥50 mm",
+        source: SetSpec::basic(CABLE_TRAY_NOUNS, false),
+        target: TargetSpec::Set(SetSpec::basic(WALL_NOUNS, false)),
+        measure: MeasureMode::Surface3D,
+        threshold_mm: 50.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: false,
+        dedup_pairs: false,
+    },
 ];
 
 /// `GET /api/v1/rule-check/rules` 的目录行。
@@ -937,7 +1077,8 @@ fn xy_overlaps(a: &Aabb, b: &Aabb) -> bool {
 fn build_probe(aabb: &Aabb, mode: MeasureMode, probe_r: f32) -> Aabb {
     match mode {
         MeasureMode::Surface3D => expand(aabb, probe_r),
-        MeasureMode::VerticalAbove { search_mm } => Aabb::new(
+        MeasureMode::VerticalAbove { search_mm }
+        | MeasureMode::VerticalBottomToAboveBottom { search_mm } => Aabb::new(
             Point::new(aabb.mins.x, aabb.mins.y, aabb.maxs.z - 1.0e-3),
             Point::new(aabb.maxs.x, aabb.maxs.y, aabb.maxs.z + search_mm),
         ),
@@ -957,6 +1098,12 @@ fn measure_clearance(mode: MeasureMode, source: &Aabb, target: &Aabb) -> Option<
             }
             Some((target.mins.z - source.maxs.z).max(0.0))
         }
+        MeasureMode::VerticalBottomToAboveBottom { .. } => {
+            if !xy_overlaps(source, target) || target.maxs.z <= source.maxs.z {
+                return None;
+            }
+            Some((target.mins.z - source.mins.z).max(0.0))
+        }
         MeasureMode::VerticalBelow => {
             if !xy_overlaps(source, target) || target.mins.z >= source.mins.z {
                 return None;
@@ -967,13 +1114,23 @@ fn measure_clearance(mode: MeasureMode, source: &Aabb, target: &Aabb) -> Option<
 }
 
 fn matches_name_predicate(
-    refno: RefU64,
+    item: &Item,
     predicate: NamePredicate,
     attrs: &dyn ElementAttributes,
 ) -> bool {
+    let refno = item.refno;
     match predicate {
         NamePredicate::Any => true,
         NamePredicate::NameContains(needle) => {
+            let upper = needle.to_ascii_uppercase();
+            attrs
+                .name_of(refno)
+                .is_some_and(|n| n.to_ascii_uppercase().contains(&upper))
+        }
+        NamePredicate::NameContainsWhenNoun { nouns, needle } => {
+            if !nouns.contains(&item.noun.as_str()) {
+                return true;
+            }
             let upper = needle.to_ascii_uppercase();
             attrs
                 .name_of(refno)
@@ -1091,7 +1248,7 @@ fn collect_set_items(
     }
     let mut filtered = Vec::with_capacity(items.len());
     for mut item in items {
-        if !matches_name_predicate(item.refno, spec.name_predicate, attrs) {
+        if !matches_name_predicate(&item, spec.name_predicate, attrs) {
             continue;
         }
         if let Some((key, min_val)) = spec.min_attr_f64 {
@@ -1962,5 +2119,125 @@ mod tests {
         assert_eq!(hgt_res.violation_total, 1);
         assert_eq!(hgt_res.violations[0].source.refno, RefU64(1));
         assert!((hgt_res.violations[0].measured_mm - 1000.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn layout_002_003_004_flange_valve_and_pipe_upper_slab_clearances() {
+        let r2 = select_rules(Some(&["layout-002".to_string()])).0[0];
+        let r3 = select_rules(Some(&["layout-003".to_string()])).0[0];
+        let r4 = select_rules(Some(&["layout-004".to_string()])).0[0];
+
+        let fl_entries = entries_of(&[
+            bbox(1, "FLAN", [0.0, 0.0, 0.0], [20.0, 20.0, 20.0]),
+            bbox(10, "COLU", [60.0, 0.0, 0.0], [80.0, 20.0, 20.0]), // 40 mm < 50 → 违规
+        ]);
+        assert_eq!(
+            evaluate(r2, &fl_entries, &HashMap::new(), &attrs()).violation_total,
+            1
+        );
+
+        let valv_entries = entries_of(&[
+            bbox(1, "VALV", [0.0, 0.0, 0.0], [50.0, 50.0, 50.0]),
+            bbox(10, "WALL", [130.0, 0.0, 0.0], [150.0, 50.0, 50.0]), // 80 mm < 100 → 违规
+        ]);
+        assert_eq!(
+            evaluate(r3, &valv_entries, &HashMap::new(), &attrs()).violation_total,
+            1
+        );
+
+        // layout-004: 管道顶 z=2750 距上板底 z=3000 为 250 mm < 300 → 违规；另一管顶 z=2650 为 350 mm ≥ 300 → 通过
+        let pipe_slab = entries_of(&[
+            bbox(1, "TUBE", [0.0, 0.0, 2650.0], [100.0, 50.0, 2750.0]),
+            bbox(2, "TUBE", [200.0, 0.0, 2550.0], [300.0, 50.0, 2650.0]),
+            bbox(
+                10,
+                "FLOOR",
+                [-100.0, -100.0, 3000.0],
+                [500.0, 200.0, 3200.0],
+            ),
+        ]);
+        let r4_res = evaluate(r4, &pipe_slab, &HashMap::new(), &attrs());
+        assert_eq!(r4_res.violation_total, 1);
+        assert_eq!(r4_res.violations[0].source.refno, RefU64(1));
+    }
+
+    #[test]
+    fn layout_006_007_008_kd_flange_valve_overhead_and_parallel_valves() {
+        let r6 = select_rules(Some(&["layout-006".to_string()])).0[0];
+        let r7 = select_rules(Some(&["layout-007".to_string()])).0[0];
+        let r8 = select_rules(Some(&["layout-008".to_string()])).0[0];
+
+        let mut stub = attrs();
+        stub.brans.insert(RefU64(1), RefU64(9000));
+        stub.brans.insert(RefU64(2), RefU64(9000));
+        stub.brans.insert(RefU64(3), RefU64(9000));
+        stub.brans.insert(RefU64(10), RefU64(9001));
+        stub.names.insert(RefU64(2), "/1PIPE-PCOM-KD01".to_string()); // PCOM 含 KD → 算法兰
+        stub.names.insert(RefU64(3), "/1PIPE-PCOM-MISC".to_string()); // PCOM 不含 KD → 过滤
+
+        let f_entries = entries_of(&[
+            bbox(1, "FLAN", [0.0, 0.0, 0.0], [20.0, 20.0, 20.0]),
+            bbox(2, "PCOM", [0.0, 100.0, 0.0], [20.0, 120.0, 20.0]),
+            bbox(3, "PCOM", [0.0, 200.0, 0.0], [20.0, 220.0, 20.0]),
+            bbox(10, "TUBE", [35.0, -10.0, 0.0], [55.0, 230.0, 20.0]), // 距 1/2/3 均为 15 mm < 25
+        ]);
+        let r6_res = evaluate(r6, &f_entries, &HashMap::new(), &stub);
+        assert_eq!(r6_res.source_items, 2); // 1 (FLAN) 与 2 (KD PCOM)，3 被排除
+        assert_eq!(r6_res.violation_total, 2);
+
+        // layout-007: 阀门上方 60 mm 处有梁 (<100 → 违规)
+        let v_up = entries_of(&[
+            bbox(1, "VALV", [0.0, 0.0, 1000.0], [100.0, 100.0, 1100.0]),
+            bbox(20, "BEAM", [0.0, 0.0, 1160.0], [100.0, 100.0, 1300.0]),
+        ]);
+        assert_eq!(
+            evaluate(r7, &v_up, &HashMap::new(), &stub).violation_total,
+            1
+        );
+
+        // layout-008: 同一根或跨管两阀门相距 80 mm < 100 → 去重 1 条违规
+        let v_pair = entries_of(&[
+            bbox(1, "VALV", [0.0, 0.0, 0.0], [50.0, 50.0, 50.0]),
+            bbox(2, "VALV", [130.0, 0.0, 0.0], [180.0, 50.0, 50.0]),
+        ]);
+        assert_eq!(
+            evaluate(r8, &v_pair, &HashMap::new(), &stub).violation_total,
+            1
+        );
+    }
+
+    #[test]
+    fn elec_007_and_elec_008_cable_tray_ceiling_bottom_to_bottom_and_wall() {
+        let r7 = select_rules(Some(&["elec-007".to_string()])).0[0];
+        let r8 = select_rules(Some(&["elec-008".to_string()])).0[0];
+
+        // elec-007: 上层楼板底 z=3000；
+        //   桥架 1 底 z=2750 顶 z=2850 → 桥架底到板底 = 250 mm < 300 → 违规
+        //   桥架 2 底 z=2650 顶 z=2750 → 桥架底到板底 = 350 mm ≥ 300 → 通过
+        let tray_slab = entries_of(&[
+            bbox(1, "CTRAY", [0.0, 0.0, 2750.0], [200.0, 100.0, 2850.0]),
+            bbox(2, "CTRAY", [300.0, 0.0, 2650.0], [500.0, 100.0, 2750.0]),
+            bbox(
+                10,
+                "FLOOR",
+                [-100.0, -100.0, 3000.0],
+                [600.0, 200.0, 3200.0],
+            ),
+        ]);
+        let r7_res = evaluate(r7, &tray_slab, &HashMap::new(), &attrs());
+        assert_eq!(r7_res.violation_total, 1);
+        assert_eq!(r7_res.violations[0].source.refno, RefU64(1));
+        assert!((r7_res.violations[0].measured_mm - 250.0).abs() < 1e-3);
+
+        // elec-008: 桥架侧边距墙 30 mm < 50 违规，60 mm 通过
+        let tray_wall = entries_of(&[
+            bbox(1, "CTRAY", [0.0, 0.0, 0.0], [100.0, 100.0, 50.0]),
+            bbox(10, "WALL", [130.0, -50.0, 0.0], [150.0, 150.0, 3000.0]),
+            bbox(2, "CTRAY", [0.0, 500.0, 0.0], [100.0, 600.0, 50.0]),
+            bbox(11, "WALL", [160.0, 450.0, 0.0], [180.0, 650.0, 3000.0]),
+        ]);
+        let r8_res = evaluate(r8, &tray_wall, &HashMap::new(), &attrs());
+        assert_eq!(r8_res.violation_total, 1);
+        assert_eq!(r8_res.violations[0].source.refno, RefU64(1));
     }
 }
