@@ -75,6 +75,10 @@ pub enum NamePredicate {
         keys: &'static [&'static str],
         needle: &'static str,
     },
+    /// 匹配元素 `NAME` 以任一后缀结尾（大小写不敏感，用于开关柜 `RD`/`DL`/`TB`）。
+    NameEndsWithAny(&'static [&'static str]),
+    /// 排除指定所属专业值（复用 `ElementAttributes::spec_value_of`，如蓄电池周界排查非电气专业工艺设备）。
+    ExcludeSpecValues(&'static [i64]),
 }
 
 /// 一侧物项集的识别式。
@@ -116,6 +120,15 @@ pub enum TargetSpec {
     AnyOtherExcept(&'static [&'static str]),
 }
 
+/// 机柜受检朝向面（电气#18 柜后 / 电气#19 侧面）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CabinetFace {
+    /// 柜背面（`-front_dir`）。
+    Back,
+    /// 柜左右两侧面（与 `front_dir` 水平正交的双侧）。
+    Side,
+}
+
 /// 距离度量口径。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MeasureMode {
@@ -135,10 +148,22 @@ pub enum MeasureMode {
         dir_attrs: &'static [&'static str],
         default_dir: [f32; 3],
     },
+    /// 水平主轴夹角 `≤ max_angle_deg`（平行）时的 3D 表面最近距（电气#1 桥架与保温高温管平行净距）。
+    ParallelSurface3D { max_angle_deg: f32 },
+    /// 水平主轴夹角 `> min_angle_deg`、XY 投影交叉且 Z 标高不同的竖向净距（电气#2 桥架↔保温管交叉 / 电气#5 桥架交叉顶到底）。
+    CrossingVertical { min_angle_deg: f32, search_mm: f32 },
+    /// 水平主轴夹角 `≤ max_angle_deg`、Z 标高重叠且沿主轴投影有重叠（并排）时的水平侧边净距（电气#6 桥架平行侧边净距）。
+    ParallelHorizontalSide { max_angle_deg: f32 },
+    /// 靠墙布置机柜指定面（背面或侧面）距墙净距：仅当面距 `< max_wall_mounted_mm`（判为靠墙）时纳入校验（电气#18/#19）。
+    CabinetWallFace {
+        face: CabinetFace,
+        dir_attrs: &'static [&'static str],
+        max_wall_mounted_mm: f32,
+    },
 }
 
-/// 阈值比较方向：`Gt`、`Gte`、`Lte`、`Eq`、`Range`（闭区间）、`OneOf`（离散允许值集合）
-/// 以及按源物项属性/最大轴长动态叠加基准值的 `GteSourceAttrOrSpanPlus`。
+/// 阈值比较方向：`Gt`、`Gte`、`Lte`、`Eq`、`Range`（闭区间）、`OneOf`（离散允许值集合）、
+/// 禁区开区间 `OutsideForbiddenRange` 以及动态叠加基准值的 `GteSourceAttrOrSpanPlus`。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CmpOp {
     Gt,
@@ -154,6 +179,12 @@ pub enum CmpOp {
     OneOf {
         values_mm: &'static [f64],
         tol_mm: f64,
+    },
+    /// 禁区开区间：`measured ≤ min_exclusive_mm`（视作同排并柜）或 `measured ≥ max_exclusive_mm` 均通过；
+    /// 落入 `(min_exclusive_mm, max_exclusive_mm)` 判违规（电气#B35：>200 mm 视为不同柜须 ≥800 mm）。
+    OutsideForbiddenRange {
+        min_exclusive_mm: f64,
+        max_exclusive_mm: f64,
     },
     /// 动态下限：`measured ≥ attr_f64(item, attr).unwrap_or(max_axis_span(item.aabb)) + rule.threshold_mm`。
     GteSourceAttrOrSpanPlus {
@@ -256,8 +287,8 @@ const DUCT_NOUNS: &[&str] = &[
     "STRT", "TAPE", "TRNS", "BRCO", "OFST", "THRE", "BEND", "ELBO", "TEE", "REDU", "CAP", "MESH",
 ];
 
-/// 电缆桥架元件 noun（电气#62 桥架 BRANCH 周围高温管道检查）。
-const CABLE_TRAY_NOUNS: &[&str] = &["CTRAY", "FTUBE", "CABLE", "TRYB", "TRYS"];
+/// 电缆桥架元件 noun（含 `FTUB`/`FTUBE`，覆盖电气#1/#2/#5/#6/#7/#8/#62）。
+const CABLE_TRAY_NOUNS: &[&str] = &["CTRAY", "FTUB", "FTUBE", "CABLE", "TRYB", "TRYS"];
 
 /// 布置#6 法兰集：`FLAN`/`FLANGE` 全收，`PCOM`/`FLBI` 仅收命名含 `KD` 者。
 const LAYOUT_FLANGE_NOUNS: &[&str] = &["FLAN", "FLANGE", "PCOM", "FLBI"];
@@ -274,6 +305,13 @@ const REMOTE_ACTUATOR_NOUNS: &[&str] = &["QUIP", "EQUI", "EQUIP"];
 const OLET_NOUNS: &[&str] = &["OLET"];
 const YKSX_ATTR_KEYS: &[&str] = &[":YKSX", "YKSX"];
 const OLET_DIR_ATTR_KEYS: &[&str] = &["P1_P2_DIR", "P2_DIR", "DIR", "ORI"];
+
+/// 配电开关柜命名后缀（电气#17/#18/#19/#B35：EQUI NAME 以 RD/DL/TB 结尾）。
+const CABINET_SUFFIXES: &[&str] = &["RD", "DL", "TB"];
+const CABINET_DIR_ATTR_KEYS: &[&str] = &["FRONT_DIR", "DIR", "ORI"];
+
+/// 电气专业 `spec_value`（与 `options::default_spec_value_rules` 的 `ELEC/DIANQI/电气 => 2` 一致）。
+const ELEC_SPEC_VALUES: &[i64] = &[2];
 
 /// 内置规则表：新规则在这里加一行，执行器不用动。
 pub static RULES: &[RuleSpec] = &[
@@ -1181,6 +1219,205 @@ pub static RULES: &[RuleSpec] = &[
         exclude_same_bran: true,
         dedup_pairs: false,
     },
+    RuleSpec {
+        id: "elec-001",
+        issue: 232,
+        discipline: "电气",
+        title: "桥架与保温层管道之间的平行净距（夹角≤5°）",
+        requirement: "≥500 mm",
+        source: SetSpec::basic(CABLE_TRAY_NOUNS, false),
+        target: TargetSpec::Set(SetSpec {
+            nouns: PIPE_NOUNS,
+            include_tube_union: true,
+            insulation_filter: InsulationFilter::InsulatedOnly,
+            expand_by_insulation: true,
+            name_predicate: NamePredicate::Any,
+            min_attr_f64: Some(("TEMP", 60.0)),
+        }),
+        measure: MeasureMode::ParallelSurface3D { max_angle_deg: 5.0 },
+        threshold_mm: 500.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: false,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "elec-002",
+        issue: 233,
+        discipline: "电气",
+        title: "桥架与保温层管道之间的交叉净距（夹角>5°）",
+        requirement: "≥300 mm",
+        source: SetSpec::basic(CABLE_TRAY_NOUNS, false),
+        target: TargetSpec::Set(SetSpec {
+            nouns: PIPE_NOUNS,
+            include_tube_union: true,
+            insulation_filter: InsulationFilter::InsulatedOnly,
+            expand_by_insulation: true,
+            name_predicate: NamePredicate::Any,
+            min_attr_f64: None,
+        }),
+        measure: MeasureMode::CrossingVertical {
+            min_angle_deg: 5.0,
+            search_mm: 500.0,
+        },
+        threshold_mm: 300.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: false,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "elec-005",
+        issue: 236,
+        discipline: "电气",
+        title: "电缆桥架交叉放置时顶到底最小距离",
+        requirement: "≥100 mm",
+        source: SetSpec::basic(CABLE_TRAY_NOUNS, false),
+        target: TargetSpec::SameAsSource,
+        measure: MeasureMode::CrossingVertical {
+            min_angle_deg: 5.0,
+            search_mm: 500.0,
+        },
+        threshold_mm: 100.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: true,
+        dedup_pairs: true,
+    },
+    RuleSpec {
+        id: "elec-006",
+        issue: 237,
+        discipline: "电气",
+        title: "电缆桥架平行放置时侧边最小距离",
+        requirement: "≥100 mm",
+        source: SetSpec::basic(CABLE_TRAY_NOUNS, false),
+        target: TargetSpec::SameAsSource,
+        measure: MeasureMode::ParallelHorizontalSide { max_angle_deg: 5.0 },
+        threshold_mm: 100.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: true,
+        dedup_pairs: true,
+    },
+    RuleSpec {
+        id: "elec-017",
+        issue: 246,
+        discipline: "电气",
+        title: "中压柜底标高与地板顶面净空",
+        requirement: "=10 mm（大于和小于均报错）",
+        source: SetSpec {
+            nouns: EQUI_NOUNS,
+            include_tube_union: false,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::NameEndsWithAny(CABINET_SUFFIXES),
+            min_attr_f64: None,
+        },
+        target: TargetSpec::Set(SetSpec::basic(FLOOR_NOUNS, false)),
+        measure: MeasureMode::VerticalBelow { search_mm: 500.0 },
+        threshold_mm: 10.0,
+        op: CmpOp::Eq { tol_mm: 1.0 },
+        exclude_same_bran: false,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "elec-018",
+        issue: 247,
+        discipline: "电气",
+        title: "固定式开关柜靠墙布置时柜后与墙净距",
+        requirement: "＞200 mm（距墙<400mm 判为靠墙布置）",
+        source: SetSpec {
+            nouns: EQUI_NOUNS,
+            include_tube_union: false,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::NameEndsWithAny(CABINET_SUFFIXES),
+            min_attr_f64: None,
+        },
+        target: TargetSpec::Set(SetSpec::basic(WALL_NOUNS, false)),
+        measure: MeasureMode::CabinetWallFace {
+            face: CabinetFace::Back,
+            dir_attrs: CABINET_DIR_ATTR_KEYS,
+            max_wall_mounted_mm: 400.0,
+        },
+        threshold_mm: 200.0,
+        op: CmpOp::Gt,
+        exclude_same_bran: false,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "elec-019",
+        issue: 248,
+        discipline: "电气",
+        title: "固定式开关柜靠墙布置时侧面与墙净距",
+        requirement: "＞200 mm（距墙<400mm 判为靠墙布置）",
+        source: SetSpec {
+            nouns: EQUI_NOUNS,
+            include_tube_union: false,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::NameEndsWithAny(CABINET_SUFFIXES),
+            min_attr_f64: None,
+        },
+        target: TargetSpec::Set(SetSpec::basic(WALL_NOUNS, false)),
+        measure: MeasureMode::CabinetWallFace {
+            face: CabinetFace::Side,
+            dir_attrs: CABINET_DIR_ATTR_KEYS,
+            max_wall_mounted_mm: 400.0,
+        },
+        threshold_mm: 200.0,
+        op: CmpOp::Gt,
+        exclude_same_bran: false,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "elec-b35",
+        issue: 263,
+        discipline: "电气",
+        title: "两机柜间距判定（>200mm 视为独立柜须 ≥800mm）",
+        requirement: "≤200 mm 或 ≥800 mm",
+        source: SetSpec {
+            nouns: EQUI_NOUNS,
+            include_tube_union: false,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::NameEndsWithAny(CABINET_SUFFIXES),
+            min_attr_f64: None,
+        },
+        target: TargetSpec::SameAsSource,
+        measure: MeasureMode::Surface3D,
+        threshold_mm: 800.0,
+        op: CmpOp::OutsideForbiddenRange {
+            min_exclusive_mm: 200.0,
+            max_exclusive_mm: 800.0,
+        },
+        exclude_same_bran: false,
+        dedup_pairs: true,
+    },
+    RuleSpec {
+        id: "elec-024",
+        issue: 267,
+        discipline: "电气",
+        title: "蓄电池组周围无其他工艺设备的范围",
+        requirement: "≥750 mm",
+        source: SetSpec {
+            nouns: EQUI_NOUNS,
+            include_tube_union: false,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::NameContains("BT"),
+            min_attr_f64: None,
+        },
+        target: TargetSpec::Set(SetSpec {
+            nouns: EQUI_NOUNS,
+            include_tube_union: false,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::ExcludeSpecValues(ELEC_SPEC_VALUES),
+            min_attr_f64: None,
+        }),
+        measure: MeasureMode::Surface3D,
+        threshold_mm: 750.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: false,
+        dedup_pairs: false,
+    },
 ];
 
 /// `GET /api/v1/rule-check/rules` 的目录行。
@@ -1349,6 +1586,10 @@ fn passes(op: CmpOp, measured: f32, threshold: f64) -> bool {
         CmpOp::Eq { tol_mm } => (m - threshold).abs() <= tol_mm,
         CmpOp::Range { min_mm, max_mm } => m >= min_mm && m <= max_mm,
         CmpOp::OneOf { values_mm, tol_mm } => values_mm.iter().any(|&v| (m - v).abs() <= tol_mm),
+        CmpOp::OutsideForbiddenRange {
+            min_exclusive_mm,
+            max_exclusive_mm,
+        } => m <= min_exclusive_mm || m >= max_exclusive_mm,
     }
 }
 
@@ -1375,12 +1616,106 @@ fn margin_for(op: CmpOp, measured: f32, threshold: f64) -> f32 {
                 .unwrap_or(threshold);
             measured - nearest as f32
         }
+        CmpOp::OutsideForbiddenRange {
+            max_exclusive_mm, ..
+        } => measured - max_exclusive_mm as f32,
         _ => measured - threshold as f32,
     }
 }
 
 fn xy_overlaps(a: &Aabb, b: &Aabb) -> bool {
     a.mins.x <= b.maxs.x && a.maxs.x >= b.mins.x && a.mins.y <= b.maxs.y && a.maxs.y >= b.mins.y
+}
+
+fn xy_min_distance(a: &Aabb, b: &Aabb) -> f32 {
+    let dx = (a.mins.x - b.maxs.x).max(b.mins.x - a.maxs.x).max(0.0);
+    let dy = (a.mins.y - b.maxs.y).max(b.mins.y - a.maxs.y).max(0.0);
+    dx.hypot(dy)
+}
+
+/// 成员水平主轴单位向量（XY 平面）：优先读 `AXIS`/`DIR`/`ORI` 属性，缺省取包围盒水平较长边。
+fn horizontal_axis_xy(aabb: &Aabb, refno: RefU64, attrs: &dyn ElementAttributes) -> [f32; 2] {
+    for key in ["AXIS", "DIR", "ORI"] {
+        if let Some(raw) = attrs.attr_string_of(refno, key)
+            && let Some(v) = parse_dir_vec3(&raw)
+        {
+            let h = v[0].hypot(v[1]);
+            if h > 1.0e-4 {
+                return [v[0] / h, v[1] / h];
+            }
+        }
+    }
+    let ext = aabb.extents();
+    if ext.x >= ext.y {
+        [1.0, 0.0]
+    } else {
+        [0.0, 1.0]
+    }
+}
+
+/// 两水平无向轴线之间的锐夹角（度，落在 `[0, 90]`）。
+fn xy_angle_deg(a: [f32; 2], b: [f32; 2]) -> f32 {
+    let dot = (a[0] * b[0] + a[1] * b[1]).abs().clamp(0.0, 1.0);
+    dot.acos().to_degrees()
+}
+
+/// 两个 AABB 在给定水平单位轴 `axis` 上的投影区间是否重叠（区分并排平行与首尾串联）。
+fn proj_overlaps_along_xy(a: &Aabb, b: &Aabb, axis: [f32; 2]) -> bool {
+    let proj = |box_: &Aabb| -> (f32, f32) {
+        let min_x = if axis[0] >= 0.0 {
+            box_.mins.x
+        } else {
+            box_.maxs.x
+        };
+        let max_x = if axis[0] >= 0.0 {
+            box_.maxs.x
+        } else {
+            box_.mins.x
+        };
+        let min_y = if axis[1] >= 0.0 {
+            box_.mins.y
+        } else {
+            box_.maxs.y
+        };
+        let max_y = if axis[1] >= 0.0 {
+            box_.maxs.y
+        } else {
+            box_.mins.y
+        };
+        (
+            min_x * axis[0] + min_y * axis[1],
+            max_x * axis[0] + max_y * axis[1],
+        )
+    };
+    let (a0, a1) = proj(a);
+    let (b0, b1) = proj(b);
+    a0 <= b1 && a1 >= b0
+}
+
+/// 机柜正面朝向（水平单位向量）：优先读 `dir_attrs`（如 `FRONT_DIR`/`DIR`/`ORI`），
+/// 缺省取机柜进深方向（较短水平边），保证宽 > 深的标准开关柜正面/背面与侧面天然正交。
+fn resolve_cabinet_front_xy(
+    aabb: &Aabb,
+    refno: RefU64,
+    dir_attrs: &[&str],
+    attrs: &dyn ElementAttributes,
+) -> [f32; 2] {
+    for key in dir_attrs {
+        if let Some(raw) = attrs.attr_string_of(refno, key)
+            && let Some(v) = parse_dir_vec3(&raw)
+        {
+            let h = v[0].hypot(v[1]);
+            if h > 1.0e-4 {
+                return [v[0] / h, v[1] / h];
+            }
+        }
+    }
+    let ext = aabb.extents();
+    if ext.x >= ext.y {
+        [0.0, -1.0]
+    } else {
+        [-1.0, 0.0]
+    }
 }
 
 /// 解析 3D 坐标/向量字符串（支持 `x,y,z`、`x y z`、`[x, y, z]`、`(x, y, z)`）。
@@ -1496,7 +1831,7 @@ fn directed_clearance_along(source: &Aabb, target: &Aabb, dir: [f32; 3]) -> Opti
 
 fn build_probe(aabb: &Aabb, mode: MeasureMode, probe_r: f32, dir: Option<[f32; 3]>) -> Aabb {
     match mode {
-        MeasureMode::Surface3D => expand(aabb, probe_r),
+        MeasureMode::Surface3D | MeasureMode::ParallelSurface3D { .. } => expand(aabb, probe_r),
         MeasureMode::VerticalAbove { search_mm }
         | MeasureMode::VerticalBottomToAboveBottom { search_mm } => Aabb::new(
             Point::new(aabb.mins.x, aabb.mins.y, aabb.maxs.z - 1.0e-3),
@@ -1533,15 +1868,39 @@ fn build_probe(aabb: &Aabb, mode: MeasureMode, probe_r: f32, dir: Option<[f32; 3
             }
             Aabb::new(mins, maxs)
         }
+        MeasureMode::CrossingVertical { search_mm, .. } => {
+            let reach = search_mm.max(probe_r);
+            Aabb::new(
+                Point::new(aabb.mins.x, aabb.mins.y, aabb.mins.z - reach),
+                Point::new(aabb.maxs.x, aabb.maxs.y, aabb.maxs.z + reach),
+            )
+        }
+        MeasureMode::ParallelHorizontalSide { .. } => Aabb::new(
+            Point::new(aabb.mins.x - probe_r, aabb.mins.y - probe_r, aabb.mins.z),
+            Point::new(aabb.maxs.x + probe_r, aabb.maxs.y + probe_r, aabb.maxs.z),
+        ),
+        MeasureMode::CabinetWallFace {
+            max_wall_mounted_mm,
+            ..
+        } => {
+            let reach = max_wall_mounted_mm.max(probe_r);
+            Aabb::new(
+                Point::new(aabb.mins.x - reach, aabb.mins.y - reach, aabb.mins.z),
+                Point::new(aabb.maxs.x + reach, aabb.maxs.y + reach, aabb.maxs.z),
+            )
+        }
     }
 }
 
 fn measure_clearance(
     mode: MeasureMode,
+    source_refno: RefU64,
     source: &Aabb,
+    target_refno: RefU64,
     target_noun: &str,
     target: &Aabb,
     dir: Option<[f32; 3]>,
+    attrs: &dyn ElementAttributes,
 ) -> Option<f32> {
     match mode {
         MeasureMode::Surface3D => Some(spatial_query::aabb_min_distance(source, target)),
@@ -1575,6 +1934,71 @@ fn measure_clearance(
         }
         MeasureMode::DirectedClearance { default_dir, .. } => {
             directed_clearance_along(source, target, dir.unwrap_or(default_dir))
+        }
+        MeasureMode::ParallelSurface3D { max_angle_deg } => {
+            let a = horizontal_axis_xy(source, source_refno, attrs);
+            let b = horizontal_axis_xy(target, target_refno, attrs);
+            if xy_angle_deg(a, b) > max_angle_deg {
+                return None;
+            }
+            Some(spatial_query::aabb_min_distance(source, target))
+        }
+        MeasureMode::CrossingVertical { min_angle_deg, .. } => {
+            if !xy_overlaps(source, target) {
+                return None;
+            }
+            let a = horizontal_axis_xy(source, source_refno, attrs);
+            let b = horizontal_axis_xy(target, target_refno, attrs);
+            if xy_angle_deg(a, b) <= min_angle_deg {
+                return None;
+            }
+            if target.mins.z >= source.maxs.z {
+                Some(target.mins.z - source.maxs.z)
+            } else if source.mins.z >= target.maxs.z {
+                Some(source.mins.z - target.maxs.z)
+            } else if (source.center().z - target.center().z).abs() > 1.0e-3 {
+                Some(0.0)
+            } else {
+                None
+            }
+        }
+        MeasureMode::ParallelHorizontalSide { max_angle_deg } => {
+            if source.mins.z > target.maxs.z || source.maxs.z < target.mins.z {
+                return None;
+            }
+            let a = horizontal_axis_xy(source, source_refno, attrs);
+            let b = horizontal_axis_xy(target, target_refno, attrs);
+            if xy_angle_deg(a, b) > max_angle_deg {
+                return None;
+            }
+            if !proj_overlaps_along_xy(source, target, a) {
+                return None;
+            }
+            Some(xy_min_distance(source, target))
+        }
+        MeasureMode::CabinetWallFace {
+            face,
+            dir_attrs,
+            max_wall_mounted_mm,
+        } => {
+            let front = resolve_cabinet_front_xy(source, source_refno, dir_attrs, attrs);
+            let dist = match face {
+                CabinetFace::Back => {
+                    directed_clearance_along(source, target, [-front[0], -front[1], 0.0])
+                }
+                CabinetFace::Side => {
+                    let left = directed_clearance_along(source, target, [-front[1], front[0], 0.0]);
+                    let right =
+                        directed_clearance_along(source, target, [front[1], -front[0], 0.0]);
+                    match (left, right) {
+                        (Some(l), Some(r)) => Some(l.min(r)),
+                        (Some(l), None) => Some(l),
+                        (None, Some(r)) => Some(r),
+                        (None, None) => None,
+                    }
+                }
+            }?;
+            (dist < max_wall_mounted_mm).then_some(dist)
         }
     }
 }
@@ -1627,6 +2051,15 @@ fn matches_name_predicate(
                     .attr_string_of(refno, key)
                     .is_some_and(|v| v.to_ascii_uppercase().contains(&upper))
             })
+        }
+        NamePredicate::NameEndsWithAny(suffixes) => attrs.name_of(refno).is_some_and(|n| {
+            let upper = n.trim().to_ascii_uppercase();
+            suffixes
+                .iter()
+                .any(|s| upper.ends_with(&s.to_ascii_uppercase()))
+        }),
+        NamePredicate::ExcludeSpecValues(excluded) => {
+            !excluded.contains(&attrs.spec_value_of(refno))
         }
     }
 }
@@ -1847,6 +2280,9 @@ fn evaluate(
             CmpOp::OneOf { values_mm, .. } => {
                 values_mm.iter().copied().fold(0.0f64, f64::max) as f32 + 500.0
             }
+            CmpOp::OutsideForbiddenRange {
+                max_exclusive_mm, ..
+            } => max_exclusive_mm as f32,
             _ => threshold_f32,
         };
         let source_bran = if rule.exclude_same_bran {
@@ -1868,11 +2304,27 @@ fn evaluate(
                     continue;
                 }
             }
-            let Some(d) =
-                measure_clearance(rule.measure, &item.aabb, &cand.noun, &cand.aabb, item_dir)
-            else {
+            let Some(d) = measure_clearance(
+                rule.measure,
+                item.refno,
+                &item.aabb,
+                cand.refno,
+                &cand.noun,
+                &cand.aabb,
+                item_dir,
+                attrs,
+            ) else {
                 continue;
             };
+            // 禁区开区间规则（如电气#B35：≤200 mm 视作同排并柜）须在挑最近目标之前过滤掉豁免项，
+            // 否则紧贴的同排邻柜会掩盖 550 mm 外的独立机柜真违规。
+            if let CmpOp::OutsideForbiddenRange {
+                min_exclusive_mm, ..
+            } = rule.op
+                && (d as f64) <= min_exclusive_mm
+            {
+                continue;
+            }
             if nearest.map_or(true, |(best, _)| d < best) {
                 nearest = Some((d, cand));
             }
@@ -2026,6 +2478,7 @@ mod tests {
         brans: HashMap<RefU64, RefU64>,
         names: HashMap<RefU64, String>,
         attrs: HashMap<(RefU64, &'static str), String>,
+        specs: HashMap<RefU64, i64>,
     }
 
     impl ElementAttributes for StubAttrs {
@@ -2034,6 +2487,12 @@ mod tests {
         }
         fn name_of(&self, refno: RefU64) -> Option<String> {
             self.names.get(&refno).cloned()
+        }
+        fn spec_value_of(&self, refno: RefU64) -> i64 {
+            self.specs
+                .get(&refno)
+                .copied()
+                .unwrap_or(crate::fast_model::spatial_discipline::SPEC_VALUE_OTHER)
         }
         fn branch_root_of(&self, refno: RefU64) -> Option<RefU64> {
             self.brans.get(&refno).copied()
@@ -2050,6 +2509,7 @@ mod tests {
             brans: HashMap::new(),
             names: HashMap::new(),
             attrs: HashMap::new(),
+            specs: HashMap::new(),
         }
     }
 
@@ -3025,5 +3485,188 @@ mod tests {
         assert_eq!(yt_res.violations[0].source.refno, RefU64(5));
         assert!((yt_res.violations[0].measured_mm - 350.0).abs() < 1e-3);
         assert!((yt_res.violations[0].threshold_mm - 377.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn elec_001_and_elec_002_cable_tray_parallel_and_crossing_insulated_pipes() {
+        let r1 = select_rules(Some(&["elec-001".to_string()])).0[0];
+        let r2 = select_rules(Some(&["elec-002".to_string()])).0[0];
+
+        let mut stub = attrs();
+        // 管 10：平行高温保温管（INSU=50, TEMP=120℃），外表面距桥架 1 为 250 mm < 500 → elec-001 违规
+        stub.attrs.insert((RefU64(10), "INSU"), "50mm".to_string());
+        stub.attrs.insert((RefU64(10), "TEMP"), "120℃".to_string());
+        // 管 11：平行低温保温管（TEMP=40℃ < 60℃）→ 不属高温管，elec-001 忽略
+        stub.attrs.insert((RefU64(11), "INSU"), "50".to_string());
+        stub.attrs.insert((RefU64(11), "TEMP"), "40".to_string());
+        // 管 12：正交（90° > 5°）高温保温管，在桥架 1 上方外表面竖向净距 200 mm → elec-001 忽略、elec-002 违规
+        stub.attrs.insert((RefU64(12), "INSU"), "50".to_string());
+        stub.attrs.insert((RefU64(12), "TEMP"), "120".to_string());
+        // 管 13：平行高温保温管，外表面距桥架 2 为 550 mm ≥ 500 → 通过
+        stub.attrs.insert((RefU64(13), "INSU"), "50".to_string());
+        stub.attrs.insert((RefU64(13), "TEMP"), "120".to_string());
+        // 管 14：正交保温管，在桥架 2 下方外表面竖向净距 350 mm ≥ 300 → elec-002 通过
+        stub.attrs.insert((RefU64(14), "INSU"), "50".to_string());
+
+        let entries = entries_of(&[
+            bbox(1, "FTUB", [0.0, 0.0, 1000.0], [2000.0, 200.0, 1100.0]),
+            bbox(10, "TUBE", [0.0, 500.0, 1000.0], [2000.0, 600.0, 1100.0]), // 扩 50 后 y=450..650 → 距 250 mm
+            bbox(11, "TUBE", [0.0, -250.0, 1000.0], [2000.0, -150.0, 1100.0]),
+            bbox(12, "TUBE", [900.0, -500.0, 1350.0], [1000.0, 700.0, 1450.0]), // 扩 50 后 z=1300..1500 → 上方净距 200 mm
+            bbox(2, "FTUB", [0.0, 5000.0, 1000.0], [2000.0, 5200.0, 1100.0]),
+            bbox(13, "TUBE", [0.0, 5800.0, 1000.0], [2000.0, 5900.0, 1100.0]), // 扩 50 后 y=5750 → 距 550 mm
+            bbox(14, "TUBE", [900.0, 4500.0, 500.0], [1000.0, 5700.0, 600.0]), // 扩 50 后 z=450..650 → 下方净距 350 mm
+        ]);
+
+        let r1_res = evaluate(r1, &entries, &HashMap::new(), &stub);
+        assert_eq!(r1_res.violation_total, 1);
+        assert_eq!(r1_res.violations[0].source.refno, RefU64(1));
+        assert_eq!(r1_res.violations[0].target.refno, RefU64(10));
+        assert!((r1_res.violations[0].measured_mm - 250.0).abs() < 1e-3);
+
+        let r2_res = evaluate(r2, &entries, &HashMap::new(), &stub);
+        assert_eq!(r2_res.violation_total, 1);
+        assert_eq!(r2_res.violations[0].source.refno, RefU64(1));
+        assert_eq!(r2_res.violations[0].target.refno, RefU64(12));
+        assert!((r2_res.violations[0].measured_mm - 200.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn elec_005_and_elec_006_cable_tray_crossing_vertical_and_parallel_side() {
+        let r5 = select_rules(Some(&["elec-005".to_string()])).0[0];
+        let r6 = select_rules(Some(&["elec-006".to_string()])).0[0];
+
+        let mut stub = attrs();
+        for id in 1u64..=8 {
+            stub.brans.insert(RefU64(id), RefU64(9500 + id));
+        }
+
+        // elec-005: 桥架 1(X) 与正交桥架 2(Y) 顶到底净距 60 mm < 100 → 去重 1 条违规；
+        //           正交桥架 3(Y) 净距 120 mm ≥ 100 → 通过；
+        //           独立区平行叠放的桥架 4/9(均沿 X，0° ≤ 5°，Z 距仅 40 mm) → 非交叉忽略
+        stub.brans.insert(RefU64(9), RefU64(9509));
+        let cross_entries = entries_of(&[
+            bbox(1, "CTRAY", [0.0, 0.0, 1000.0], [2000.0, 200.0, 1100.0]),
+            bbox(2, "CTRAY", [400.0, -500.0, 1160.0], [600.0, 700.0, 1260.0]),
+            bbox(
+                3,
+                "CTRAY",
+                [1400.0, -500.0, 1220.0],
+                [1600.0, 700.0, 1320.0],
+            ),
+            bbox(4, "CTRAY", [3000.0, 0.0, 1000.0], [5000.0, 200.0, 1100.0]),
+            bbox(9, "CTRAY", [3000.0, 0.0, 1140.0], [5000.0, 200.0, 1240.0]),
+        ]);
+        let r5_res = evaluate(r5, &cross_entries, &HashMap::new(), &stub);
+        assert_eq!(r5_res.violation_total, 1);
+        assert!((r5_res.violations[0].measured_mm - 60.0).abs() < 1e-3);
+
+        // elec-006: 桥架 5 与并排平行桥架 6 侧边净距 70 mm < 100 → 去重 1 条违规；
+        //           桥架 7 首尾串联（沿 X 不重叠，距 50 mm）→ 非并排忽略；
+        //           桥架 8 竖向叠放（Z 不重叠）→ 忽略
+        let side_entries = entries_of(&[
+            bbox(5, "FTUB", [0.0, 0.0, 1000.0], [2000.0, 200.0, 1100.0]),
+            bbox(6, "FTUB", [0.0, 270.0, 1000.0], [2000.0, 470.0, 1100.0]),
+            bbox(7, "FTUB", [2050.0, 0.0, 1000.0], [4000.0, 200.0, 1100.0]),
+            bbox(8, "FTUB", [0.0, 0.0, 1200.0], [2000.0, 200.0, 1300.0]),
+        ]);
+        let r6_res = evaluate(r6, &side_entries, &HashMap::new(), &stub);
+        assert_eq!(r6_res.violation_total, 1);
+        assert!((r6_res.violations[0].measured_mm - 70.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn elec_017_018_019_b35_switchgear_cabinet_elevation_wall_faces_and_spacing() {
+        let r17 = select_rules(Some(&["elec-017".to_string()])).0[0];
+        let r18 = select_rules(Some(&["elec-018".to_string()])).0[0];
+        let r19 = select_rules(Some(&["elec-019".to_string()])).0[0];
+        let rb35 = select_rules(Some(&["elec-b35".to_string()])).0[0];
+
+        let mut stub = attrs();
+        stub.names.insert(RefU64(1), "/1LHA001RD".to_string());
+        stub.names.insert(RefU64(2), "/1LHA002DL".to_string());
+        stub.names.insert(RefU64(3), "/1LHA003TB".to_string());
+        stub.names.insert(RefU64(4), "/1PUMP-01".to_string()); // 非 RD/DL/TB 结尾 → 过滤
+        stub.attrs
+            .insert((RefU64(1), "FRONT_DIR"), "+Y".to_string());
+        stub.attrs
+            .insert((RefU64(2), "FRONT_DIR"), "+Y".to_string());
+
+        // elec-017: 地板顶 z=0；柜 1 底 z=10 通过；柜 2 底 z=0 过低违规；柜 3 底 z=35 过高违规
+        let elev_entries = entries_of(&[
+            bbox(1, "EQUI", [0.0, 0.0, 10.0], [800.0, 600.0, 2210.0]),
+            bbox(2, "EQUI", [1500.0, 0.0, 0.0], [2300.0, 600.0, 2200.0]),
+            bbox(3, "EQUI", [3000.0, 0.0, 35.0], [3800.0, 600.0, 2235.0]),
+            bbox(4, "EQUI", [4500.0, 0.0, 0.0], [5000.0, 500.0, 1000.0]),
+            bbox(10, "FLOOR", [-500.0, -500.0, -200.0], [6000.0, 2000.0, 0.0]),
+        ]);
+        let r17_res = evaluate(r17, &elev_entries, &HashMap::new(), &stub);
+        assert_eq!(r17_res.source_items, 3);
+        assert_eq!(r17_res.violation_total, 2);
+        let bad17: HashSet<RefU64> = r17_res.violations.iter().map(|v| v.source.refno).collect();
+        assert!(bad17.contains(&RefU64(2)));
+        assert!(bad17.contains(&RefU64(3)));
+
+        // elec-018（柜后 -Y）与 elec-019（侧面 ±X）：
+        // 柜 1：后墙距 150 mm（靠墙且 ≤200 → 18 违规）、右侧墙距 180 mm（靠墙且 ≤200 → 19 违规）
+        // 柜 2：后墙距 250 mm（靠墙且 >200 → 18 通过）、右侧墙距 450 mm（≥400 非靠墙 → 19 通过）
+        let wall_entries = entries_of(&[
+            bbox(1, "EQUI", [0.0, 0.0, 10.0], [1000.0, 600.0, 2210.0]),
+            bbox(20, "WALL", [-100.0, -250.0, 0.0], [1100.0, -150.0, 3000.0]), // 后墙 150 mm
+            bbox(21, "WALL", [1180.0, -100.0, 0.0], [1280.0, 700.0, 3000.0]),  // 侧墙 180 mm
+            bbox(2, "EQUI", [5000.0, 0.0, 10.0], [6000.0, 600.0, 2210.0]),
+            bbox(22, "WALL", [4900.0, -350.0, 0.0], [6100.0, -250.0, 3000.0]), // 后墙 250 mm
+            bbox(23, "WALL", [6450.0, -100.0, 0.0], [6550.0, 700.0, 3000.0]),  // 侧墙 450 mm
+        ]);
+        let r18_res = evaluate(r18, &wall_entries, &HashMap::new(), &stub);
+        assert_eq!(r18_res.violation_total, 1);
+        assert_eq!(r18_res.violations[0].source.refno, RefU64(1));
+        assert_eq!(r18_res.violations[0].target.refno, RefU64(20));
+
+        let r19_res = evaluate(r19, &wall_entries, &HashMap::new(), &stub);
+        assert_eq!(r19_res.violation_total, 1);
+        assert_eq!(r19_res.violations[0].source.refno, RefU64(1));
+        assert_eq!(r19_res.violations[0].target.refno, RefU64(21));
+
+        // elec-b35: 柜 1(0..800) 与同排紧邻柜 2(850..1650，距 50 mm ≤200) 视为同排并柜不遮挡；
+        //           柜 2 与独立柜 3(2200..3000，距 550 mm ∈ (200,800)) → 必须报去重 1 条违规；
+        //           柜 5(4000..4800，距柜 3 为 1000 mm ≥800) → 通过
+        stub.names.insert(RefU64(5), "/1LHA005RD".to_string());
+        let space_entries = entries_of(&[
+            bbox(1, "EQUI", [0.0, 0.0, 10.0], [800.0, 600.0, 2210.0]),
+            bbox(2, "EQUI", [850.0, 0.0, 10.0], [1650.0, 600.0, 2210.0]),
+            bbox(3, "EQUI", [2200.0, 0.0, 10.0], [3000.0, 600.0, 2210.0]),
+            bbox(5, "EQUI", [4000.0, 0.0, 10.0], [4800.0, 600.0, 2210.0]),
+        ]);
+        let rb35_res = evaluate(rb35, &space_entries, &HashMap::new(), &stub);
+        assert_eq!(rb35_res.violation_total, 1);
+        assert!((rb35_res.violations[0].measured_mm - 550.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn elec_024_battery_bank_excludes_electrical_flags_process_equipment_within_750mm() {
+        let rule = select_rules(Some(&["elec-024".to_string()])).0[0];
+        let mut stub = attrs();
+        stub.names.insert(RefU64(1), "/1LBA-BT01".to_string());
+        stub.specs.insert(RefU64(1), 2); // 电气
+        stub.names.insert(RefU64(10), "/1LBA-PNL01".to_string());
+        stub.specs.insert(RefU64(10), 2); // 电气设备 → 排除
+        stub.names.insert(RefU64(11), "/1RCP-PUMP01".to_string());
+        stub.specs.insert(RefU64(11), 1); // 管道工艺设备，距 500 mm < 750 → 违规
+        stub.names.insert(RefU64(12), "/1HVAC-TANK02".to_string());
+        stub.specs.insert(RefU64(12), 4); // 通风设备，距 800 mm ≥ 750 → 通过
+
+        let entries = entries_of(&[
+            bbox(1, "EQUI", [0.0, 0.0, 0.0], [1000.0, 400.0, 1200.0]),
+            bbox(10, "EQUI", [1200.0, 0.0, 0.0], [1500.0, 400.0, 1200.0]),
+            bbox(11, "EQUI", [0.0, 900.0, 0.0], [500.0, 1300.0, 1200.0]),
+            bbox(12, "EQUI", [0.0, -1200.0, 0.0], [500.0, -800.0, 1200.0]),
+        ]);
+        let res = evaluate(rule, &entries, &HashMap::new(), &stub);
+        assert_eq!(res.source_items, 1);
+        assert_eq!(res.target_items, 2); // 排除 1 与 10（均为电气专业）
+        assert_eq!(res.violation_total, 1);
+        assert_eq!(res.violations[0].target.refno, RefU64(11));
+        assert!((res.violations[0].measured_mm - 500.0).abs() < 1e-3);
     }
 }
