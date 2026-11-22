@@ -101,6 +101,16 @@ pub enum NamePredicate {
     ElecOrInstCabinetZone,
     /// 挂墙式配电箱（电气#21：SITE 含 `ELEC`、ZONE 含 `CASE` 且类型/命名含 `CR`/`AR`/`BE`）。
     WallMountedCaseBox,
+    /// 气体介质取压根阀（布置#13：VALV 的 `:YKSX`/`YKSX` 非空且所属 BRAN 介质为气体/蒸汽）。
+    GasRootValve,
+    /// 中/低压桥架（电气#3：BRAN/NAME 首 `-` 前为 `MV`/`LV`，或 BXT 编码第二位为 `W`/`X`）。
+    TrayVoltageClassMvLv,
+    /// 控制/测量桥架（电气#4：BRAN/NAME 首 `-` 前为 `C`/`M`，或 BXT 编码第二位为 `Y`/`Z`）。
+    TrayVoltageClassCm,
+    /// 位于命名含 `PATH` 的 SITE 下的通道对象（电气#11 桥架距通道上方距离）。
+    UnderPathSite,
+    /// 电气预埋件（电气#25：NAME/SPREF/STEXT/DESC 含埋件关键字 `EMBED`/`YMJ`/`EP`/`埋件`/`预埋`）。
+    EmbeddedPlate,
 }
 
 /// 一侧物项集的识别式。
@@ -205,6 +215,8 @@ pub enum MeasureMode {
     VerticalAboveExpandedXY { expand_xy_mm: f32, search_mm: f32 },
     /// XY 外扩 `expand_xy_mm` 后位于源正下方的非电气物项竖向净距（电气#61 EE 孔洞外扩 100 下方 1 m 敷设空间）。
     BelowExpandedXYNonElec { expand_xy_mm: f32, search_mm: f32 },
+    /// XY 重叠且标高不同的多层桥架底到底高差 `|target.mins.z - source.mins.z|`（电气#3/#4）。
+    VerticalBottomToBottom { search_mm: f32 },
 }
 
 /// 阈值比较方向：`Gt`、`Gte`、`Lte`、`Eq`、`Range`（闭区间）、`OneOf`（离散允许值集合）、
@@ -372,6 +384,18 @@ const AHU_KEYWORDS: &[&str] = &["AHU", "ACU", "CLG", "空调"];
 
 /// TB 后缀配电柜（电气#20 开关柜侧面非靠墙布置）。
 const TB_CABINET_SUFFIXES: &[&str] = &["TB"];
+
+/// 人员通道包络盒 noun（电气#11）。
+const BOX_NOUNS: &[&str] = &["BOX"];
+
+/// 配电变压器命名后缀（电气#14/#16：EQUI NAME 以 TR 结尾）。
+const TRANSFORMER_SUFFIXES: &[&str] = &["TR"];
+
+/// 电气预埋件可能落入的 noun 与墙/孔洞目标集（电气#25）。
+const EMBEDDED_PLATE_NOUNS: &[&str] = &["PANE", "BOX", "FIXI", "FITT", "EQUI", "SCOM", "SUBE"];
+const WALL_AND_OPENING_NOUNS: &[&str] = &[
+    "WALL", "GWALL", "CWALL", "STWALL", "HOLE", "OPEN", "SLH", "NBOX", "NCYL",
+];
 
 /// 内置规则表：新规则在这里加一行，执行器不用动。
 pub static RULES: &[RuleSpec] = &[
@@ -1942,6 +1966,153 @@ pub static RULES: &[RuleSpec] = &[
         exclude_same_bran: false,
         dedup_pairs: false,
     },
+    RuleSpec {
+        id: "layout-013",
+        issue: 187,
+        discipline: "布置",
+        title: "测量气体取压口与上层楼板底的最小距离",
+        requirement: "≥2000 mm",
+        source: SetSpec {
+            nouns: VALVE_NOUNS,
+            include_tube_union: false,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::GasRootValve,
+            min_attr_f64: None,
+        },
+        target: TargetSpec::Set(SetSpec::basic(FLOOR_NOUNS, false)),
+        measure: MeasureMode::VerticalAbove { search_mm: 5000.0 },
+        threshold_mm: 2000.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: false,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "elec-003",
+        issue: 234,
+        discipline: "电气",
+        title: "中压、低压电缆桥架底到底最小距离（高差）",
+        requirement: "≥250 mm",
+        source: SetSpec {
+            nouns: CABLE_TRAY_NOUNS,
+            include_tube_union: false,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::TrayVoltageClassMvLv,
+            min_attr_f64: None,
+        },
+        target: TargetSpec::SameAsSource,
+        measure: MeasureMode::VerticalBottomToBottom { search_mm: 1000.0 },
+        threshold_mm: 250.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: true,
+        dedup_pairs: true,
+    },
+    RuleSpec {
+        id: "elec-004",
+        issue: 235,
+        discipline: "电气",
+        title: "控制、测量电缆桥架底到底最小距离（高差）",
+        requirement: "≥200 mm",
+        source: SetSpec {
+            nouns: CABLE_TRAY_NOUNS,
+            include_tube_union: false,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::TrayVoltageClassCm,
+            min_attr_f64: None,
+        },
+        target: TargetSpec::SameAsSource,
+        measure: MeasureMode::VerticalBottomToBottom { search_mm: 1000.0 },
+        threshold_mm: 200.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: true,
+        dedup_pairs: true,
+    },
+    RuleSpec {
+        id: "elec-011",
+        issue: 241,
+        discipline: "电气",
+        title: "电缆桥架底部距人员通行通道上方距离",
+        requirement: "≥200 mm",
+        source: SetSpec::basic(CABLE_TRAY_NOUNS, false),
+        target: TargetSpec::Set(SetSpec {
+            nouns: BOX_NOUNS,
+            include_tube_union: false,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::UnderPathSite,
+            min_attr_f64: None,
+        }),
+        measure: MeasureMode::VerticalBelow { search_mm: 1000.0 },
+        threshold_mm: 200.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: false,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "elec-014",
+        issue: 244,
+        discipline: "电气",
+        title: "中/低压配电变压器外壳与后壁侧壁净距",
+        requirement: "≥800 mm",
+        source: SetSpec {
+            nouns: EQUI_NOUNS,
+            include_tube_union: false,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::NameEndsWithAny(TRANSFORMER_SUFFIXES),
+            min_attr_f64: None,
+        },
+        target: TargetSpec::Set(SetSpec::basic(WALL_NOUNS, false)),
+        measure: MeasureMode::Surface3D,
+        threshold_mm: 800.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: false,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "elec-016",
+        issue: 245,
+        discipline: "电气",
+        title: "同房间多台变压器侧面金属外壳最小净距",
+        requirement: "≥800 mm",
+        source: SetSpec {
+            nouns: EQUI_NOUNS,
+            include_tube_union: false,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::NameEndsWithAny(TRANSFORMER_SUFFIXES),
+            min_attr_f64: None,
+        },
+        target: TargetSpec::SameAsSource,
+        measure: MeasureMode::Surface3D,
+        threshold_mm: 800.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: false,
+        dedup_pairs: true,
+    },
+    RuleSpec {
+        id: "elec-025",
+        issue: 268,
+        discipline: "电气",
+        title: "电气设备预埋件距墙边缘和孔洞边缘距离",
+        requirement: "≥150 mm",
+        source: SetSpec {
+            nouns: EMBEDDED_PLATE_NOUNS,
+            include_tube_union: false,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::EmbeddedPlate,
+            min_attr_f64: None,
+        },
+        target: TargetSpec::Set(SetSpec::basic(WALL_AND_OPENING_NOUNS, false)),
+        measure: MeasureMode::Surface3D,
+        threshold_mm: 150.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: false,
+        dedup_pairs: false,
+    },
 ];
 
 /// `GET /api/v1/rule-check/rules` 的目录行。
@@ -2446,6 +2617,13 @@ fn build_probe(aabb: &Aabb, mode: MeasureMode, probe_r: f32, dir: Option<[f32; 3
                 aabb.mins.z + 1.0e-3,
             ),
         ),
+        MeasureMode::VerticalBottomToBottom { search_mm } => {
+            let reach = search_mm.max(probe_r);
+            Aabb::new(
+                Point::new(aabb.mins.x, aabb.mins.y, aabb.mins.z - reach),
+                Point::new(aabb.maxs.x, aabb.maxs.y, aabb.maxs.z + reach),
+            )
+        }
     }
 }
 
@@ -2719,6 +2897,89 @@ fn is_elec_or_inst_cabinet_zone(item: &Item, attrs: &dyn ElementAttributes) -> b
     })
 }
 
+fn is_gas_root_valve(item: &Item, attrs: &dyn ElementAttributes) -> bool {
+    let has_tag = YKSX_ATTR_KEYS.iter().any(|k| {
+        attrs
+            .attr_string_of(item.refno, k)
+            .is_some_and(|v| !v.trim().is_empty())
+    });
+    if !has_tag {
+        return false;
+    }
+    let bran = bran_of(item, attrs);
+    let Some(fluid) = attr_string_with_bran_fallback(
+        item.refno,
+        bran,
+        &[":ZD_FLUID", "ZD_FLUID", "FLUID"],
+        attrs,
+    ) else {
+        return false;
+    };
+    let u = fluid.to_ascii_uppercase();
+    u.contains("GAS")
+        || u.contains("AIR")
+        || u.contains("STEAM")
+        || u.contains("H2")
+        || u.contains("N2")
+        || fluid.contains('气')
+        || fluid.contains('汽')
+}
+
+/// 桥架电压/类型等级识别（电气#3 MV/LV 或 BXT 二位 W/X；电气#4 C/M 或 BXT 二位 Y/Z）。
+fn tray_matches_voltage_class(
+    item: &Item,
+    prefixes: &[&str],
+    bxt_second_chars: &[char],
+    attrs: &dyn ElementAttributes,
+) -> bool {
+    let bran = bran_of(item, attrs);
+    let candidates = [
+        attrs.name_of(item.refno),
+        bran.and_then(|b| attrs.name_of(b)),
+        attr_string_with_bran_fallback(item.refno, bran, &["BXT", ":BXT", "SPREF"], attrs),
+    ];
+    for raw in candidates.into_iter().flatten() {
+        let trimmed = raw.trim().trim_start_matches('/').to_ascii_uppercase();
+        if let Some(first) = trimmed.split('-').next()
+            && prefixes.contains(&first)
+        {
+            return true;
+        }
+        // BXT 编码第二位（如 `1W...` / `BW...` 识别 W/X/Y/Z）
+        let chars: Vec<char> = trimmed.chars().collect();
+        if chars.len() >= 2 && bxt_second_chars.contains(&chars[1]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_under_path_site(item: &Item, attrs: &dyn ElementAttributes) -> bool {
+    let bran = bran_of(item, attrs);
+    ancestor_name_with_bran_fallback(item.refno, bran, "SITE", attrs)
+        .is_some_and(|(_, name)| name.to_ascii_uppercase().contains("PATH"))
+}
+
+fn is_embedded_plate(item: &Item, attrs: &dyn ElementAttributes) -> bool {
+    let text = [
+        attrs.name_of(item.refno),
+        attrs.attr_string_of(item.refno, "SPREF"),
+        attrs.attr_string_of(item.refno, "STEXT"),
+        attrs.attr_string_of(item.refno, "DESC"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" ");
+    let u = text.to_ascii_uppercase();
+    text.contains("埋件")
+        || text.contains("预埋")
+        || u.contains("EMBED")
+        || u.contains("YMJ")
+        || u.contains("-EP")
+        || u.contains("/EP")
+}
+
 fn is_wall_mounted_case_box(item: &Item, attrs: &dyn ElementAttributes) -> bool {
     let bran = bran_of(item, attrs);
     let site_elec = ancestor_name_with_bran_fallback(item.refno, bran, "SITE", attrs)
@@ -2905,6 +3166,13 @@ fn measure_clearance(
             }
             Some((target.mins.z - source.mins.z).max(0.0))
         }
+        MeasureMode::VerticalBottomToBottom { .. } => {
+            if !xy_overlaps(source, target) {
+                return None;
+            }
+            let dz = (target.mins.z - source.mins.z).abs();
+            (dz > 1.0).then_some(dz)
+        }
         MeasureMode::VerticalBelow { .. } => {
             if !xy_overlaps(source, target) || target.mins.z >= source.mins.z {
                 return None;
@@ -3081,6 +3349,15 @@ fn matches_name_predicate(
         NamePredicate::LiquidRootValve => is_liquid_root_valve(item, attrs),
         NamePredicate::ElecOrInstCabinetZone => is_elec_or_inst_cabinet_zone(item, attrs),
         NamePredicate::WallMountedCaseBox => is_wall_mounted_case_box(item, attrs),
+        NamePredicate::GasRootValve => is_gas_root_valve(item, attrs),
+        NamePredicate::TrayVoltageClassMvLv => {
+            tray_matches_voltage_class(item, &["MV", "LV"], &['W', 'X'], attrs)
+        }
+        NamePredicate::TrayVoltageClassCm => {
+            tray_matches_voltage_class(item, &["C", "M"], &['Y', 'Z'], attrs)
+        }
+        NamePredicate::UnderPathSite => is_under_path_site(item, attrs),
+        NamePredicate::EmbeddedPlate => is_embedded_plate(item, attrs),
     }
 }
 
@@ -5135,5 +5412,103 @@ mod tests {
         let r61_res = evaluate(r61, &e61, &HashMap::new(), &stub);
         assert_eq!(r61_res.violation_total, 1);
         assert_eq!(r61_res.violations[0].target.refno, RefU64(51));
+    }
+
+    #[test]
+    fn layout_013_gas_root_valve_and_elec_003_004_011_tray_vertical_clearances() {
+        let r13 = select_rules(Some(&["layout-013".to_string()])).0[0];
+        let r3 = select_rules(Some(&["elec-003".to_string()])).0[0];
+        let r4 = select_rules(Some(&["elec-004".to_string()])).0[0];
+        let r11 = select_rules(Some(&["elec-011".to_string()])).0[0];
+
+        let mut stub = attrs();
+        // layout-013: 气体根阀 1 距上板底 1500 < 2000 → 违规；2 距 2200 → 通过；液体根阀 3 排除
+        stub.attrs.insert((RefU64(1), ":YKSX"), "1RCP001MP".into());
+        stub.attrs.insert((RefU64(1), ":ZD_FLUID"), "GAS".into());
+        stub.attrs.insert((RefU64(2), ":YKSX"), "1RCP002MP".into());
+        stub.attrs.insert((RefU64(2), ":ZD_FLUID"), "蒸汽".into());
+        stub.attrs.insert((RefU64(3), ":YKSX"), "1RCP003MP".into());
+        stub.attrs.insert((RefU64(3), ":ZD_FLUID"), "WATER".into());
+        let g_entries = entries_of(&[
+            bbox(1, "VALV", [0.0, 0.0, 1450.0], [50.0, 50.0, 1500.0]),
+            bbox(2, "VALV", [300.0, 0.0, 750.0], [350.0, 50.0, 800.0]),
+            bbox(3, "VALV", [600.0, 0.0, 2500.0], [650.0, 50.0, 2550.0]),
+            bbox(
+                10,
+                "FLOOR",
+                [-100.0, -100.0, 3000.0],
+                [800.0, 200.0, 3200.0],
+            ),
+        ]);
+        let r13_res = evaluate(r13, &g_entries, &HashMap::new(), &stub);
+        assert_eq!(r13_res.source_items, 2);
+        assert_eq!(r13_res.violation_total, 1);
+        assert_eq!(r13_res.violations[0].source.refno, RefU64(1));
+
+        // elec-003 (MV/LV 底到底 ≥250) & elec-004 (C/M 底到底 ≥200)
+        for id in 20u64..=23 {
+            stub.brans.insert(RefU64(id), RefU64(9800 + id));
+        }
+        stub.names.insert(RefU64(20), "/MV-CO-01".into());
+        stub.names.insert(RefU64(21), "/LV-CO-02".into());
+        stub.names.insert(RefU64(22), "/C-YE-01".into());
+        stub.names.insert(RefU64(23), "/M-YE-02".into());
+        let tray_entries = entries_of(&[
+            bbox(20, "CTRAY", [0.0, 0.0, 1000.0], [1000.0, 300.0, 1100.0]),
+            bbox(21, "CTRAY", [0.0, 0.0, 1200.0], [1000.0, 300.0, 1300.0]), // 底到底 200 < 250 → 003 违规
+            bbox(22, "CTRAY", [2000.0, 0.0, 1000.0], [3000.0, 300.0, 1100.0]),
+            bbox(23, "CTRAY", [2000.0, 0.0, 1150.0], [3000.0, 300.0, 1250.0]), // 底到底 150 < 200 → 004 违规
+        ]);
+        assert_eq!(
+            evaluate(r3, &tray_entries, &HashMap::new(), &stub).violation_total,
+            1
+        );
+        assert_eq!(
+            evaluate(r4, &tray_entries, &HashMap::new(), &stub).violation_total,
+            1
+        );
+
+        // elec-011: 桥架底 z=2300 距 PATH BOX 顶 z=2200 仅 100 < 200 → 违规
+        stub.ancestors
+            .insert((RefU64(30), "SITE"), (RefU64(9900), "/1SITE-PATH".into()));
+        let path_entries = entries_of(&[
+            bbox(20, "CTRAY", [0.0, 0.0, 2300.0], [1000.0, 300.0, 2400.0]),
+            bbox(30, "BOX", [0.0, 0.0, 0.0], [1000.0, 800.0, 2200.0]),
+        ]);
+        assert_eq!(
+            evaluate(r11, &path_entries, &HashMap::new(), &stub).violation_total,
+            1
+        );
+    }
+
+    #[test]
+    fn elec_014_016_transformers_and_elec_025_embedded_plate_clearances() {
+        let r14 = select_rules(Some(&["elec-014".to_string()])).0[0];
+        let r16 = select_rules(Some(&["elec-016".to_string()])).0[0];
+        let r25 = select_rules(Some(&["elec-025".to_string()])).0[0];
+
+        let mut stub = attrs();
+        stub.names.insert(RefU64(1), "/1LHA001TR".into());
+        stub.names.insert(RefU64(2), "/1LHA002TR".into());
+        stub.names.insert(RefU64(3), "/1ELEC-EMBED-01".into());
+        let entries = entries_of(&[
+            bbox(1, "EQUI", [0.0, 0.0, 0.0], [1000.0, 1000.0, 2000.0]),
+            bbox(2, "EQUI", [1600.0, 0.0, 0.0], [2600.0, 1000.0, 2000.0]), // 两变压器距 600 < 800 → 016 违规
+            bbox(10, "WALL", [-600.0, -500.0, 0.0], [-500.0, 1500.0, 3000.0]), // 距 1 为 500 < 800 → 014 违规
+            bbox(3, "PANE", [5000.0, 0.0, 1000.0], [5200.0, 200.0, 1020.0]),
+            bbox(11, "HOLE", [5300.0, 0.0, 1000.0], [5500.0, 200.0, 1020.0]), // 距埋件 100 < 150 → 025 违规
+        ]);
+        assert_eq!(
+            evaluate(r14, &entries, &HashMap::new(), &stub).violation_total,
+            1
+        );
+        assert_eq!(
+            evaluate(r16, &entries, &HashMap::new(), &stub).violation_total,
+            1
+        );
+        assert_eq!(
+            evaluate(r25, &entries, &HashMap::new(), &stub).violation_total,
+            1
+        );
     }
 }
