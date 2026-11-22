@@ -79,6 +79,14 @@ pub enum NamePredicate {
     NameEndsWithAny(&'static [&'static str]),
     /// 排除指定所属专业值（复用 `ElementAttributes::spec_value_of`，如蓄电池周界排查非电气专业工艺设备）。
     ExcludeSpecValues(&'static [i64]),
+    /// 仪控仪表本体（仪控#1：`INSTHB` 结尾 `SITE` 下 `INST`，或 `ZONE` 名含 `INST` 下 `EQUI/EQUIP`）。
+    InstrumentDevice,
+    /// 仪表管线 `ITUB`（仪控#4/#5/#7–#10/#12/#21：`INSTHB` 结尾 `SITE` 下以 `ITUB` 结尾 `ZONE` 内的管件/管身）。
+    InstrumentTubing,
+    /// 非 `ITUB` 仪表管的普通工艺管道（仪控#10 区分保温工艺管与仪表管）。
+    NonInstrumentTubing,
+    /// 高能管道（仪控#1/#5：非仪表管，公称直径 `>25 mm` 且 `压力 > 2 MPa` 或 `温度 > 100℃`）。
+    HighEnergyPipe,
 }
 
 /// 一侧物项集的识别式。
@@ -129,6 +137,17 @@ pub enum CabinetFace {
     Side,
 }
 
+/// 成对候选预过滤策略（在挑最近目标前执行，避免豁免邻件遮挡真违规）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairExclusion {
+    /// 仅保留不同安全级/安全列/保护组（按 `:FUNCTION` 与 `PIPE` 名后缀判定；同 `PIPE` 或同组跳过，仪控#4）。
+    RequireDifferentSafetyGroup,
+    /// 跳过共用同一支架（`:NPHSasr`/`NPHSasr` 相同且非空）的管对（仪控#7 分别固定仪表管）。
+    ExcludeSharedSupport,
+    /// 跳过同 `PIPE`（成对敷设）及共用同一支架的管对（仪控#12 保温仪表管间距）。
+    ExcludeSamePipeAndSharedSupport,
+}
+
 /// 距离度量口径。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MeasureMode {
@@ -160,6 +179,10 @@ pub enum MeasureMode {
         dir_attrs: &'static [&'static str],
         max_wall_mounted_mm: f32,
     },
+    /// 沿墙敷设且不穿墙的 3D 表面距：自动排除穿墙管（标记穿墙或几何贯通墙体薄向两侧，仪控#8）。
+    AlongWallNonPenetrating,
+    /// 带成对预过滤策略的 3D 表面距（仪控#4 跨安全列 / 仪控#7 分别固定 / 仪控#12 排成对与共用支架）。
+    Surface3DWithPairFilter(PairExclusion),
 }
 
 /// 阈值比较方向：`Gt`、`Gte`、`Lte`、`Eq`、`Range`（闭区间）、`OneOf`（离散允许值集合）、
@@ -312,6 +335,15 @@ const CABINET_DIR_ATTR_KEYS: &[&str] = &["FRONT_DIR", "DIR", "ORI"];
 
 /// 电气专业 `spec_value`（与 `options::default_spec_value_rules` 的 `ELEC/DIANQI/电气 => 2` 一致）。
 const ELEC_SPEC_VALUES: &[i64] = &[2];
+
+/// 仪表本体及仪控设备 noun 合集（仪控#1/#2：`INST` 与 `EQUI/EQUIP`）。
+const INST_AND_EQUI_NOUNS: &[&str] = &["INST", "EQUI", "EQUIP"];
+
+/// 墙体与板墙目标集（仪控#8 保温仪表管沿墙敷设且不穿墙）。
+const WALL_AND_PANE_NOUNS: &[&str] = &["WALL", "GWALL", "CWALL", "STWALL", "PANE"];
+
+/// 安全级属性键（仪控#2/#4：`:FUNCTION` / `FUNCTION`）。
+const FUNCTION_ATTR_KEYS: &[&str] = &[":FUNCTION", "FUNCTION"];
 
 /// 内置规则表：新规则在这里加一行，执行器不用动。
 pub static RULES: &[RuleSpec] = &[
@@ -1418,6 +1450,259 @@ pub static RULES: &[RuleSpec] = &[
         exclude_same_bran: false,
         dedup_pairs: false,
     },
+    RuleSpec {
+        id: "inst-001",
+        issue: 202,
+        discipline: "仪控",
+        title: "仪表安装位置与高能管道最小间距",
+        requirement: "≥3000 mm（DN>25 且 press>2MPa 或 TEMP>100℃）",
+        source: SetSpec {
+            nouns: INST_AND_EQUI_NOUNS,
+            include_tube_union: false,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::InstrumentDevice,
+            min_attr_f64: None,
+        },
+        target: TargetSpec::Set(SetSpec {
+            nouns: PIPE_NOUNS,
+            include_tube_union: true,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::HighEnergyPipe,
+            min_attr_f64: None,
+        }),
+        measure: MeasureMode::Surface3D,
+        threshold_mm: 3000.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: true,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "inst-002",
+        issue: 203,
+        discipline: "仪控",
+        title: "不同安全级仪表（1E 与 NC）安装距离",
+        requirement: "≥1000 mm",
+        source: SetSpec {
+            nouns: INST_AND_EQUI_NOUNS,
+            include_tube_union: false,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::AttrContains {
+                keys: FUNCTION_ATTR_KEYS,
+                needle: "1E",
+            },
+            min_attr_f64: None,
+        },
+        target: TargetSpec::Set(SetSpec {
+            nouns: INST_AND_EQUI_NOUNS,
+            include_tube_union: false,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::AttrContains {
+                keys: FUNCTION_ATTR_KEYS,
+                needle: "NC",
+            },
+            min_attr_f64: None,
+        }),
+        measure: MeasureMode::Surface3D,
+        threshold_mm: 1000.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: false,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "inst-004",
+        issue: 204,
+        discipline: "仪控",
+        title: "不同安全级、安全列、保护组的仪表管最小间距",
+        requirement: "≥500 mm",
+        source: SetSpec {
+            nouns: PIPE_NOUNS,
+            include_tube_union: true,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::InstrumentTubing,
+            min_attr_f64: None,
+        },
+        target: TargetSpec::SameAsSource,
+        measure: MeasureMode::Surface3DWithPairFilter(PairExclusion::RequireDifferentSafetyGroup),
+        threshold_mm: 500.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: true,
+        dedup_pairs: true,
+    },
+    RuleSpec {
+        id: "inst-005",
+        issue: 205,
+        discipline: "仪控",
+        title: "仪表管道与高能管道最小间距",
+        requirement: "≥500 mm",
+        source: SetSpec {
+            nouns: PIPE_NOUNS,
+            include_tube_union: true,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::InstrumentTubing,
+            min_attr_f64: None,
+        },
+        target: TargetSpec::Set(SetSpec {
+            nouns: PIPE_NOUNS,
+            include_tube_union: true,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::HighEnergyPipe,
+            min_attr_f64: None,
+        }),
+        measure: MeasureMode::Surface3D,
+        threshold_mm: 500.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: true,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "inst-007",
+        issue: 207,
+        discipline: "仪控",
+        title: "两个分别固定的仪表管之间的最小间距",
+        requirement: "≥30 mm",
+        source: SetSpec {
+            nouns: PIPE_NOUNS,
+            include_tube_union: true,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::InstrumentTubing,
+            min_attr_f64: None,
+        },
+        target: TargetSpec::SameAsSource,
+        measure: MeasureMode::Surface3DWithPairFilter(PairExclusion::ExcludeSharedSupport),
+        threshold_mm: 30.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: true,
+        dedup_pairs: true,
+    },
+    RuleSpec {
+        id: "inst-008",
+        issue: 208,
+        discipline: "仪控",
+        title: "保温仪表管道沿墙敷设且不穿墙的最小间距",
+        requirement: "≥130 mm",
+        source: SetSpec {
+            nouns: PIPE_NOUNS,
+            include_tube_union: true,
+            insulation_filter: InsulationFilter::InsulatedOnly,
+            expand_by_insulation: true,
+            name_predicate: NamePredicate::InstrumentTubing,
+            min_attr_f64: None,
+        },
+        target: TargetSpec::Set(SetSpec::basic(WALL_AND_PANE_NOUNS, false)),
+        measure: MeasureMode::AlongWallNonPenetrating,
+        threshold_mm: 130.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: false,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "inst-009",
+        issue: 209,
+        discipline: "仪控",
+        title: "仪表管道与有保温层设备的最小距离",
+        requirement: "≥600 mm",
+        source: SetSpec {
+            nouns: PIPE_NOUNS,
+            include_tube_union: true,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::InstrumentTubing,
+            min_attr_f64: None,
+        },
+        target: TargetSpec::Set(SetSpec {
+            nouns: EQUI_NOUNS,
+            include_tube_union: false,
+            insulation_filter: InsulationFilter::InsulatedOnly,
+            expand_by_insulation: true,
+            name_predicate: NamePredicate::Any,
+            min_attr_f64: None,
+        }),
+        measure: MeasureMode::Surface3D,
+        threshold_mm: 600.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: false,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "inst-010",
+        issue: 210,
+        discipline: "仪控",
+        title: "仪表管道与有保温层工艺管道的最小距离",
+        requirement: "≥300 mm",
+        source: SetSpec {
+            nouns: PIPE_NOUNS,
+            include_tube_union: true,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::InstrumentTubing,
+            min_attr_f64: None,
+        },
+        target: TargetSpec::Set(SetSpec {
+            nouns: PIPE_NOUNS,
+            include_tube_union: true,
+            insulation_filter: InsulationFilter::InsulatedOnly,
+            expand_by_insulation: true,
+            name_predicate: NamePredicate::NonInstrumentTubing,
+            min_attr_f64: None,
+        }),
+        measure: MeasureMode::Surface3D,
+        threshold_mm: 300.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: true,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "inst-012",
+        issue: 212,
+        discipline: "仪控",
+        title: "相邻需保温仪表管线间最小距离（成对除外，除共用支架）",
+        requirement: "≥120 mm（保温厚度按 40 mm）",
+        source: SetSpec {
+            nouns: PIPE_NOUNS,
+            include_tube_union: true,
+            insulation_filter: InsulationFilter::InsulatedOnly,
+            expand_by_insulation: true,
+            name_predicate: NamePredicate::InstrumentTubing,
+            min_attr_f64: None,
+        },
+        target: TargetSpec::SameAsSource,
+        measure: MeasureMode::Surface3DWithPairFilter(
+            PairExclusion::ExcludeSamePipeAndSharedSupport,
+        ),
+        threshold_mm: 120.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: true,
+        dedup_pairs: true,
+    },
+    RuleSpec {
+        id: "inst-021",
+        issue: 221,
+        discipline: "仪控",
+        title: "保温仪表管线周围的预留空间最小距离",
+        requirement: "≥60 mm",
+        source: SetSpec {
+            nouns: PIPE_NOUNS,
+            include_tube_union: true,
+            insulation_filter: InsulationFilter::InsulatedOnly,
+            expand_by_insulation: true,
+            name_predicate: NamePredicate::InstrumentTubing,
+            min_attr_f64: None,
+        },
+        target: TargetSpec::AnyOther,
+        measure: MeasureMode::Surface3D,
+        threshold_mm: 60.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: true,
+        dedup_pairs: false,
+    },
 ];
 
 /// `GET /api/v1/rule-check/rules` 的目录行。
@@ -1831,7 +2116,10 @@ fn directed_clearance_along(source: &Aabb, target: &Aabb, dir: [f32; 3]) -> Opti
 
 fn build_probe(aabb: &Aabb, mode: MeasureMode, probe_r: f32, dir: Option<[f32; 3]>) -> Aabb {
     match mode {
-        MeasureMode::Surface3D | MeasureMode::ParallelSurface3D { .. } => expand(aabb, probe_r),
+        MeasureMode::Surface3D
+        | MeasureMode::ParallelSurface3D { .. }
+        | MeasureMode::AlongWallNonPenetrating
+        | MeasureMode::Surface3DWithPairFilter(_) => expand(aabb, probe_r),
         MeasureMode::VerticalAbove { search_mm }
         | MeasureMode::VerticalBottomToAboveBottom { search_mm } => Aabb::new(
             Point::new(aabb.mins.x, aabb.mins.y, aabb.maxs.z - 1.0e-3),
@@ -1892,11 +2180,271 @@ fn build_probe(aabb: &Aabb, mode: MeasureMode, probe_r: f32, dir: Option<[f32; 3
     }
 }
 
+/// 解析公称直径（支持 `50`、`50mm`、`DN50`、`dn 25`）。
+pub fn parse_bore_mm(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let without_prefix = upper.strip_prefix("DN").unwrap_or(&upper).trim();
+    parse_attr_f64(without_prefix).filter(|v| *v > 0.0)
+}
+
+/// 解析压力（统一折算为 MPa，支持 `MPa`、`bar`、`kPa` 或纯数值默认 MPa）。
+pub fn parse_pressure_mpa(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let (num_str, scale) = if let Some(s) = upper.strip_suffix("MPA") {
+        (s.trim(), 1.0)
+    } else if let Some(s) = upper.strip_suffix("KPA") {
+        (s.trim(), 0.001)
+    } else if let Some(s) = upper.strip_suffix("BAR") {
+        (s.trim(), 0.1)
+    } else {
+        (upper.as_str(), 1.0)
+    };
+    let v: f64 = num_str.parse().ok()?;
+    v.is_finite().then_some(v * scale)
+}
+
+fn ancestor_name_with_bran_fallback(
+    refno: RefU64,
+    bran: Option<RefU64>,
+    noun: &str,
+    attrs: &dyn ElementAttributes,
+) -> Option<(RefU64, String)> {
+    attrs.ancestor_of_noun(refno, noun).or_else(|| {
+        bran.filter(|&b| b != refno)
+            .and_then(|b| attrs.ancestor_of_noun(b, noun))
+    })
+}
+
+fn attr_string_with_bran_fallback(
+    refno: RefU64,
+    bran: Option<RefU64>,
+    keys: &[&str],
+    attrs: &dyn ElementAttributes,
+) -> Option<String> {
+    for &key in keys {
+        if let Some(v) = attrs.attr_string_of(refno, key)
+            && !v.trim().is_empty()
+        {
+            return Some(v);
+        }
+    }
+    if let Some(b) = bran
+        && b != refno
+    {
+        for &key in keys {
+            if let Some(v) = attrs.attr_string_of(b, key)
+                && !v.trim().is_empty()
+            {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// 仪控仪表本体判定（#202）：`INSTHB` 结尾 `SITE` 下 `INST`，或 `ZONE` 名含 `INST` 下 `INST`/`EQUI/EQUIP`。
+fn is_instrument_device(item: &Item, attrs: &dyn ElementAttributes) -> bool {
+    let bran = bran_of(item, attrs);
+    let zone_has_inst = ancestor_name_with_bran_fallback(item.refno, bran, "ZONE", attrs)
+        .is_some_and(|(_, name)| name.trim().to_ascii_uppercase().contains("INST"));
+    if item.noun == "INST" {
+        let site_ends_insthb = ancestor_name_with_bran_fallback(item.refno, bran, "SITE", attrs)
+            .is_some_and(|(_, name)| name.trim().to_ascii_uppercase().ends_with("INSTHB"));
+        site_ends_insthb || zone_has_inst
+    } else if EQUI_NOUNS.contains(&item.noun.as_str()) {
+        zone_has_inst
+    } else {
+        false
+    }
+}
+
+/// 仪表管 `ITUB` 判定（#204/#205/#207–#210/#212/#221）：
+/// `INSTHB` 结尾 `SITE` 下以 `ITUB` 结尾的 `ZONE`（无 `SITE` 信息时按 `ZONE` 以 `ITUB` 结尾判定）。
+fn is_instrument_tubing(item: &Item, attrs: &dyn ElementAttributes) -> bool {
+    let bran = bran_of(item, attrs);
+    let Some((_, zone_name)) = ancestor_name_with_bran_fallback(item.refno, bran, "ZONE", attrs)
+    else {
+        return false;
+    };
+    if !zone_name.trim().to_ascii_uppercase().ends_with("ITUB") {
+        return false;
+    }
+    match ancestor_name_with_bran_fallback(item.refno, bran, "SITE", attrs) {
+        Some((_, site_name)) => site_name.trim().to_ascii_uppercase().ends_with("INSTHB"),
+        None => true,
+    }
+}
+
+/// 高能管道判定（#202/#205）：非仪表管，`DN > 25 mm` 且（`press > 2 MPa` 或 `TEMP > 100℃`）。
+fn is_high_energy_pipe(item: &Item, attrs: &dyn ElementAttributes) -> bool {
+    if is_instrument_tubing(item, attrs) {
+        return false;
+    }
+    let bran = bran_of(item, attrs);
+    let bore_mm = attr_string_with_bran_fallback(
+        item.refno,
+        bran,
+        &["BORE", "HBOR", "TBOR", "ABORE", "LBORE", "DN"],
+        attrs,
+    )
+    .and_then(|raw| parse_bore_mm(&raw));
+    let Some(dn) = bore_mm else {
+        return false;
+    };
+    if dn <= 25.0 {
+        return false;
+    }
+    let press_mpa = attr_string_with_bran_fallback(
+        item.refno,
+        bran,
+        &["press", "PRESS", "PRES", ":PRESS"],
+        attrs,
+    )
+    .and_then(|raw| parse_pressure_mpa(&raw));
+    let temp_c = attr_string_with_bran_fallback(
+        item.refno,
+        bran,
+        &["TEMP", "temp", "DTEMP", ":TEMP"],
+        attrs,
+    )
+    .and_then(|raw| parse_attr_f64(&raw));
+    press_mpa.is_some_and(|p| p > 2.0) || temp_c.is_some_and(|t| t > 100.0)
+}
+
+/// 提取 `PIPE` 名称后缀（安全列/保护组标识，如 `/1RCP-ITUB-1A` → `1A`）。
+fn pipe_name_suffix(name: &str) -> Option<String> {
+    let trimmed = name.trim().trim_start_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let suffix = trimmed
+        .rsplit(['-', '_'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim()
+        .to_ascii_uppercase();
+    (!suffix.is_empty()).then_some(suffix)
+}
+
+fn safety_group_key(
+    refno: RefU64,
+    bran: Option<RefU64>,
+    attrs: &dyn ElementAttributes,
+) -> Option<String> {
+    let func = attr_string_with_bran_fallback(refno, bran, FUNCTION_ATTR_KEYS, attrs)
+        .map(|s| s.trim().to_ascii_uppercase());
+    let pipe_suffix = ancestor_name_with_bran_fallback(refno, bran, "PIPE", attrs)
+        .and_then(|(_, name)| pipe_name_suffix(&name));
+    match (func, pipe_suffix) {
+        (Some(f), Some(p)) => Some(format!("{f}|{p}")),
+        (Some(f), None) => Some(f),
+        (None, Some(p)) => Some(p),
+        (None, None) => None,
+    }
+}
+
+fn support_tag_of(
+    refno: RefU64,
+    bran: Option<RefU64>,
+    attrs: &dyn ElementAttributes,
+) -> Option<String> {
+    attr_string_with_bran_fallback(
+        refno,
+        bran,
+        &[":NPHSASR", ":NPHSasr", "NPHSASR", "NPHSasr"],
+        attrs,
+    )
+    .map(|s| s.trim().to_ascii_uppercase())
+}
+
+fn is_wall_penetrating(
+    source_refno: RefU64,
+    source_bran: Option<RefU64>,
+    source: &Aabb,
+    wall: &Aabb,
+    attrs: &dyn ElementAttributes,
+) -> bool {
+    if let Some(flag) = attr_string_with_bran_fallback(
+        source_refno,
+        source_bran,
+        &["THRUWALL", ":THRUWALL", "WALL_PENETRATION"],
+        attrs,
+    ) {
+        let u = flag.trim().to_ascii_uppercase();
+        if matches!(u.as_str(), "TRUE" | "1" | "Y" | "YES") {
+            return true;
+        }
+    }
+    let wall_ext = wall.extents();
+    let (thin_axis, long_axis) = if wall_ext.x <= wall_ext.y {
+        (0usize, 1usize)
+    } else {
+        (1usize, 0usize)
+    };
+    let crosses_thin = source.mins[thin_axis] < wall.mins[thin_axis]
+        && source.maxs[thin_axis] > wall.maxs[thin_axis];
+    let overlaps_long = source.mins[long_axis] <= wall.maxs[long_axis]
+        && source.maxs[long_axis] >= wall.mins[long_axis];
+    let overlaps_z = source.mins.z <= wall.maxs.z && source.maxs.z >= wall.mins.z;
+    crosses_thin && overlaps_long && overlaps_z
+}
+
+fn passes_pair_exclusion(
+    policy: PairExclusion,
+    source_refno: RefU64,
+    source_bran: Option<RefU64>,
+    target_refno: RefU64,
+    target_bran: Option<RefU64>,
+    attrs: &dyn ElementAttributes,
+) -> bool {
+    match policy {
+        PairExclusion::RequireDifferentSafetyGroup => {
+            let pipe_a = ancestor_name_with_bran_fallback(source_refno, source_bran, "PIPE", attrs)
+                .map(|(r, _)| r);
+            let pipe_b = ancestor_name_with_bran_fallback(target_refno, target_bran, "PIPE", attrs)
+                .map(|(r, _)| r);
+            if pipe_a.is_some() && pipe_a == pipe_b {
+                return false;
+            }
+            let ga = safety_group_key(source_refno, source_bran, attrs);
+            let gb = safety_group_key(target_refno, target_bran, attrs);
+            matches!((ga, gb), (Some(a), Some(b)) if a != b)
+        }
+        PairExclusion::ExcludeSharedSupport => {
+            let sa = support_tag_of(source_refno, source_bran, attrs);
+            let sb = support_tag_of(target_refno, target_bran, attrs);
+            !(sa.is_some() && sa == sb)
+        }
+        PairExclusion::ExcludeSamePipeAndSharedSupport => {
+            let pipe_a = ancestor_name_with_bran_fallback(source_refno, source_bran, "PIPE", attrs)
+                .map(|(r, _)| r);
+            let pipe_b = ancestor_name_with_bran_fallback(target_refno, target_bran, "PIPE", attrs)
+                .map(|(r, _)| r);
+            if pipe_a.is_some() && pipe_a == pipe_b {
+                return false;
+            }
+            let sa = support_tag_of(source_refno, source_bran, attrs);
+            let sb = support_tag_of(target_refno, target_bran, attrs);
+            !(sa.is_some() && sa == sb)
+        }
+    }
+}
+
 fn measure_clearance(
     mode: MeasureMode,
     source_refno: RefU64,
+    source_bran: Option<RefU64>,
     source: &Aabb,
     target_refno: RefU64,
+    target_bran: Option<RefU64>,
     target_noun: &str,
     target: &Aabb,
     dir: Option<[f32; 3]>,
@@ -1904,6 +2452,25 @@ fn measure_clearance(
 ) -> Option<f32> {
     match mode {
         MeasureMode::Surface3D => Some(spatial_query::aabb_min_distance(source, target)),
+        MeasureMode::AlongWallNonPenetrating => {
+            if is_wall_penetrating(source_refno, source_bran, source, target, attrs) {
+                return None;
+            }
+            Some(spatial_query::aabb_min_distance(source, target))
+        }
+        MeasureMode::Surface3DWithPairFilter(policy) => {
+            if !passes_pair_exclusion(
+                policy,
+                source_refno,
+                source_bran,
+                target_refno,
+                target_bran,
+                attrs,
+            ) {
+                return None;
+            }
+            Some(spatial_query::aabb_min_distance(source, target))
+        }
         MeasureMode::VerticalAbove { .. } => {
             if !xy_overlaps(source, target) || target.maxs.z <= source.maxs.z {
                 return None;
@@ -2061,6 +2628,10 @@ fn matches_name_predicate(
         NamePredicate::ExcludeSpecValues(excluded) => {
             !excluded.contains(&attrs.spec_value_of(refno))
         }
+        NamePredicate::InstrumentDevice => is_instrument_device(item, attrs),
+        NamePredicate::InstrumentTubing => is_instrument_tubing(item, attrs),
+        NamePredicate::NonInstrumentTubing => !is_instrument_tubing(item, attrs),
+        NamePredicate::HighEnergyPipe => is_high_energy_pipe(item, attrs),
     }
 }
 
@@ -2285,7 +2856,12 @@ fn evaluate(
             } => max_exclusive_mm as f32,
             _ => threshold_f32,
         };
-        let source_bran = if rule.exclude_same_bran {
+        let need_brans = rule.exclude_same_bran
+            || matches!(
+                rule.measure,
+                MeasureMode::AlongWallNonPenetrating | MeasureMode::Surface3DWithPairFilter(_)
+            );
+        let source_bran = if need_brans {
             bran_of(item, attrs)
         } else {
             None
@@ -2296,19 +2872,23 @@ fn evaluate(
             if cand.refno == item.refno {
                 continue;
             }
+            let target_bran = if need_brans {
+                target_bran_of(cand, attrs)
+            } else {
+                None
+            };
             // 同 BRAN 排除必须在挑最近目标之前做：相连的同管邻件间距为 0，
             // 若先挑最近再排除，会把远处但仍超阈值的跨 BRAN 真违规静默盖掉。
-            if rule.exclude_same_bran && source_bran.is_some() {
-                let target_bran = target_bran_of(cand, attrs);
-                if source_bran == target_bran {
-                    continue;
-                }
+            if rule.exclude_same_bran && source_bran.is_some() && source_bran == target_bran {
+                continue;
             }
             let Some(d) = measure_clearance(
                 rule.measure,
                 item.refno,
+                source_bran,
                 &item.aabb,
                 cand.refno,
+                target_bran,
                 &cand.noun,
                 &cand.aabb,
                 item_dir,
@@ -2479,6 +3059,7 @@ mod tests {
         names: HashMap<RefU64, String>,
         attrs: HashMap<(RefU64, &'static str), String>,
         specs: HashMap<RefU64, i64>,
+        ancestors: HashMap<(RefU64, &'static str), (RefU64, String)>,
     }
 
     impl ElementAttributes for StubAttrs {
@@ -2502,6 +3083,12 @@ mod tests {
                 .iter()
                 .find_map(|((r, k), v)| (*r == refno && *k == key).then(|| v.clone()))
         }
+        fn ancestor_of_noun(&self, refno: RefU64, noun: &str) -> Option<(RefU64, String)> {
+            let target = noun.trim().to_ascii_uppercase();
+            self.ancestors.iter().find_map(|((r, n), v)| {
+                (*r == refno && n.eq_ignore_ascii_case(&target)).then(|| v.clone())
+            })
+        }
     }
 
     fn attrs() -> StubAttrs {
@@ -2510,6 +3097,7 @@ mod tests {
             names: HashMap::new(),
             attrs: HashMap::new(),
             specs: HashMap::new(),
+            ancestors: HashMap::new(),
         }
     }
 
@@ -3668,5 +4256,262 @@ mod tests {
         assert_eq!(res.violation_total, 1);
         assert_eq!(res.violations[0].target.refno, RefU64(11));
         assert!((res.violations[0].measured_mm - 500.0).abs() < 1e-3);
+    }
+
+    fn set_itub_hierarchy(stub: &mut StubAttrs, id: u64, bran: u64, pipe: u64, pipe_name: &str) {
+        stub.brans.insert(RefU64(id), RefU64(bran));
+        stub.ancestors.insert(
+            (RefU64(bran), "SITE"),
+            (RefU64(70001), "/1RRA-INSTHB".to_string()),
+        );
+        stub.ancestors.insert(
+            (RefU64(bran), "ZONE"),
+            (RefU64(70002), "/1RCP-ITUB".to_string()),
+        );
+        stub.ancestors.insert(
+            (RefU64(bran), "PIPE"),
+            (RefU64(pipe), pipe_name.to_string()),
+        );
+    }
+
+    #[test]
+    fn inst_001_and_inst_005_high_energy_pipe_clearances_to_instrument_and_itub() {
+        let r1 = select_rules(Some(&["inst-001".to_string()])).0[0];
+        let r5 = select_rules(Some(&["inst-005".to_string()])).0[0];
+
+        let mut stub = attrs();
+        // 仪表 1：INSTHB SITE 下 INST，距高能管 10 为 2000 mm < 3000 → 违规
+        stub.ancestors.insert(
+            (RefU64(1), "SITE"),
+            (RefU64(70001), "/1RRA-INSTHB".to_string()),
+        );
+        // 仪表 2：ZONE 名含 INST 的 EQUI，距高能管 10 为 3500 mm ≥ 3000 → 通过
+        stub.ancestors.insert(
+            (RefU64(2), "ZONE"),
+            (RefU64(70003), "/1RRA-INST-01".to_string()),
+        );
+        // 普通设备 3（非 INSTHB/INST）：距高能管仅 500 mm 也不参与
+
+        // 高能管 10：DN50 + press 2.5 MPa（继承自 BRAN 910）
+        stub.brans.insert(RefU64(10), RefU64(910));
+        stub.attrs.insert((RefU64(910), "BORE"), "DN50".to_string());
+        stub.attrs
+            .insert((RefU64(910), "press"), "2.5MPa".to_string());
+        // 高能管 11：DN40 + TEMP 150℃（继承自 BRAN 911）
+        stub.brans.insert(RefU64(11), RefU64(911));
+        stub.attrs.insert((RefU64(911), "HBOR"), "40".to_string());
+        stub.attrs.insert((RefU64(911), "TEMP"), "150℃".to_string());
+        // 非高能管 12：DN20（≤25）即便 200℃ 也不算高能
+        stub.attrs.insert((RefU64(12), "BORE"), "20".to_string());
+        stub.attrs.insert((RefU64(12), "TEMP"), "200".to_string());
+        // 非高能管 13：DN50 但低压低温（1.5 MPa、80℃）→ 不算高能
+        stub.attrs.insert((RefU64(13), "BORE"), "50".to_string());
+        stub.attrs
+            .insert((RefU64(13), "press"), "15bar".to_string());
+        stub.attrs.insert((RefU64(13), "TEMP"), "80".to_string());
+
+        let r1_entries = entries_of(&[
+            bbox(1, "INST", [0.0, 0.0, 0.0], [50.0, 50.0, 50.0]),
+            bbox(2, "EQUI", [0.0, 3550.0, 0.0], [50.0, 3600.0, 50.0]),
+            bbox(3, "EQUI", [1500.0, 0.0, 0.0], [1550.0, 50.0, 50.0]),
+            bbox(10, "TUBE", [2050.0, 0.0, 0.0], [2150.0, 50.0, 50.0]),
+            bbox(12, "TUBE", [100.0, 0.0, 0.0], [120.0, 50.0, 50.0]),
+            bbox(13, "TUBE", [200.0, 0.0, 0.0], [250.0, 50.0, 50.0]),
+        ]);
+        let r1_res = evaluate(r1, &r1_entries, &HashMap::new(), &stub);
+        assert_eq!(r1_res.source_items, 2);
+        assert_eq!(r1_res.target_items, 1); // 仅管 10 为高能管
+        assert_eq!(r1_res.violation_total, 1);
+        assert_eq!(r1_res.violations[0].source.refno, RefU64(1));
+        assert!((r1_res.violations[0].measured_mm - 2000.0).abs() < 1e-3);
+
+        // inst-005: 仪表管 20 距高能管 11 为 350 mm < 500 → 违规；仪表管 21 距 600 mm ≥ 500 → 通过
+        set_itub_hierarchy(&mut stub, 20, 920, 820, "/1RCP-ITUB-1A");
+        set_itub_hierarchy(&mut stub, 21, 921, 821, "/1RCP-ITUB-2B");
+        let r5_entries = entries_of(&[
+            bbox(20, "TUBE", [0.0, 0.0, 0.0], [100.0, 20.0, 20.0]),
+            bbox(21, "TUBE", [0.0, 970.0, 0.0], [100.0, 990.0, 20.0]),
+            bbox(11, "TUBE", [0.0, 370.0, 0.0], [100.0, 420.0, 20.0]),
+            bbox(12, "TUBE", [0.0, 50.0, 0.0], [100.0, 70.0, 20.0]), // DN20 非高能 → 排除
+        ]);
+        let r5_res = evaluate(r5, &r5_entries, &HashMap::new(), &stub);
+        assert_eq!(r5_res.source_items, 2);
+        assert_eq!(r5_res.target_items, 1);
+        assert_eq!(r5_res.violation_total, 1);
+        assert_eq!(r5_res.violations[0].source.refno, RefU64(20));
+        assert!((r5_res.violations[0].measured_mm - 350.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn inst_002_safety_class_1e_and_nc_instruments_1000mm() {
+        let rule = select_rules(Some(&["inst-002".to_string()])).0[0];
+        let mut stub = attrs();
+        stub.attrs
+            .insert((RefU64(1), ":FUNCTION"), "1E".to_string());
+        stub.attrs
+            .insert((RefU64(2), ":FUNCTION"), "1E".to_string());
+        stub.attrs
+            .insert((RefU64(3), ":FUNCTION"), "NC".to_string());
+        stub.attrs.insert((RefU64(4), "FUNCTION"), "NC".to_string());
+
+        let entries = entries_of(&[
+            bbox(1, "INST", [0.0, 0.0, 0.0], [50.0, 50.0, 50.0]),
+            bbox(2, "INST", [250.0, 0.0, 0.0], [300.0, 50.0, 50.0]), // 同为 1E，距 200 mm → 不违规
+            bbox(3, "EQUI", [750.0, 0.0, 0.0], [800.0, 50.0, 50.0]), // NC 距 1 为 700 mm、距 2 为 450 mm → 2 条违规
+            bbox(4, "EQUI", [3000.0, 0.0, 0.0], [3050.0, 50.0, 50.0]), // NC 远距 → 通过
+        ]);
+        let res = evaluate(rule, &entries, &HashMap::new(), &stub);
+        assert_eq!(res.source_items, 2);
+        assert_eq!(res.target_items, 2);
+        assert_eq!(res.violation_total, 2);
+    }
+
+    #[test]
+    fn inst_004_and_inst_007_itub_safety_groups_and_separate_supports() {
+        let r4 = select_rules(Some(&["inst-004".to_string()])).0[0];
+        let r7 = select_rules(Some(&["inst-007".to_string()])).0[0];
+
+        let mut stub = attrs();
+        // 管 1/2 属同安全列 1A 且共用支架 SUPP-100（相距仅 10 mm，不得遮挡管 3！）
+        set_itub_hierarchy(&mut stub, 1, 901, 801, "/1RCP-ITUB-1A");
+        set_itub_hierarchy(&mut stub, 2, 902, 802, "/1RCP-ITUB-1A");
+        stub.attrs
+            .insert((RefU64(901), ":NPHSasr"), "SUPP-100".to_string());
+        stub.attrs
+            .insert((RefU64(902), ":NPHSasr"), "SUPP-100".to_string());
+        // 管 3 属不同安全列 2B 且独立支架 SUPP-200，距管 2 为 20 mm（同时触发 #4 <500 与 #7 <30）
+        set_itub_hierarchy(&mut stub, 3, 903, 803, "/1RCP-ITUB-2B");
+        stub.attrs
+            .insert((RefU64(903), ":NPHSasr"), "SUPP-200".to_string());
+        // 管 4 属不同安全列 3C 且独立支架 SUPP-300，距管 3 为 600 mm（均通过）
+        set_itub_hierarchy(&mut stub, 4, 904, 804, "/1RCP-ITUB-3C");
+        stub.attrs
+            .insert((RefU64(904), ":NPHSasr"), "SUPP-300".to_string());
+
+        let entries = entries_of(&[
+            bbox(1, "TUBE", [0.0, 0.0, 0.0], [500.0, 20.0, 20.0]),
+            bbox(2, "TUBE", [0.0, 30.0, 0.0], [500.0, 50.0, 20.0]), // 距 1 为 10 mm
+            bbox(3, "TUBE", [0.0, 70.0, 0.0], [500.0, 90.0, 20.0]), // 距 2 为 20 mm，距 1 为 50 mm
+            bbox(4, "TUBE", [0.0, 690.0, 0.0], [500.0, 710.0, 20.0]), // 距 3 为 600 mm
+        ]);
+
+        // inst-004: 同列 (1,2) 排除且不遮挡跨列 (1,3)/(2,3)；去重后 (1,3) 与 (2,3) 2 条违规
+        let r4_res = evaluate(r4, &entries, &HashMap::new(), &stub);
+        assert_eq!(r4_res.violation_total, 2);
+        assert!(
+            !r4_res
+                .violations
+                .iter()
+                .any(|v| { v.source.refno == RefU64(1) && v.target.refno == RefU64(2) }),
+            "同安全列 (1,2) 不得报违规"
+        );
+
+        // inst-007: 共用支架 (1,2) 排除且不遮挡独立支架 (2,3)（20 mm < 30）；(1,3) 为 50 mm ≥ 30 通过 → 仅 1 条违规
+        let r7_res = evaluate(r7, &entries, &HashMap::new(), &stub);
+        assert_eq!(r7_res.violation_total, 1);
+        assert!((r7_res.violations[0].measured_mm - 20.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn inst_008_and_inst_021_insulated_itub_along_wall_non_penetrating_and_reserved_space() {
+        let r8 = select_rules(Some(&["inst-008".to_string()])).0[0];
+        let r21 = select_rules(Some(&["inst-021".to_string()])).0[0];
+
+        let mut stub = attrs();
+        // 管 1：保温 40 mm 沿墙不穿墙，外表面距墙 90 mm < 130 → 违规
+        set_itub_hierarchy(&mut stub, 1, 931, 831, "/1RCP-ITUB-1A");
+        stub.attrs.insert((RefU64(931), "INSU"), "40".to_string());
+        // 管 2：保温 40 mm 直接穿墙（贯通墙体 x=0..200）→ 排除不误报
+        set_itub_hierarchy(&mut stub, 2, 932, 832, "/1RCP-ITUB-1A");
+        stub.attrs.insert((RefU64(932), "INSU"), "40".to_string());
+        // 管 3：保温 40 mm 沿墙外表面距墙 150 mm ≥ 130 → 通过
+        set_itub_hierarchy(&mut stub, 3, 933, 833, "/1RCP-ITUB-1A");
+        stub.attrs.insert((RefU64(933), "INSU"), "40".to_string());
+        // 管 4：裸管（无 INSU），距墙 20 mm、距柱 10 mm → #8 与 #21 均排除
+        set_itub_hierarchy(&mut stub, 4, 934, 834, "/1RCP-ITUB-1A");
+
+        let wall_entries = entries_of(&[
+            bbox(10, "WALL", [0.0, -500.0, 0.0], [200.0, 3000.0, 3000.0]),
+            bbox(1, "TUBE", [330.0, 0.0, 1000.0], [350.0, 500.0, 1020.0]), // 扩 40 后 min.x=290 → 距墙 90 mm
+            bbox(2, "TUBE", [-100.0, 1000.0, 1000.0], [400.0, 1020.0, 1020.0]), // 穿墙
+            bbox(3, "TUBE", [390.0, 2000.0, 1000.0], [410.0, 2500.0, 1020.0]), // 扩 40 后 min.x=350 → 距墙 150 mm
+            bbox(4, "TUBE", [220.0, 2600.0, 1000.0], [240.0, 2800.0, 1020.0]), // 裸管
+        ]);
+        let r8_res = evaluate(r8, &wall_entries, &HashMap::new(), &stub);
+        assert_eq!(r8_res.source_items, 3);
+        assert_eq!(r8_res.violation_total, 1);
+        assert_eq!(r8_res.violations[0].source.refno, RefU64(1));
+        assert!((r8_res.violations[0].measured_mm - 90.0).abs() < 1e-3);
+
+        // inst-021: 保温管 1 外扩 40 后距柱 20 为 40 mm < 60 → 违规；管 3 距柱 21 为 80 mm ≥ 60 → 通过
+        let resv_entries = entries_of(&[
+            bbox(1, "TUBE", [0.0, 0.0, 1000.0], [20.0, 500.0, 1020.0]), // 扩 40 后 max.x=60
+            bbox(20, "COLU", [100.0, 0.0, 0.0], [200.0, 500.0, 3000.0]), // 距 40 mm < 60
+            bbox(3, "TUBE", [1000.0, 0.0, 1000.0], [1020.0, 500.0, 1020.0]), // 扩 40 后 max.x=1060
+            bbox(21, "COLU", [1140.0, 0.0, 0.0], [1240.0, 500.0, 3000.0]), // 距 80 mm ≥ 60
+            bbox(4, "TUBE", [2000.0, 0.0, 1000.0], [2020.0, 500.0, 1020.0]), // 裸管
+            bbox(22, "COLU", [2030.0, 0.0, 0.0], [2100.0, 500.0, 3000.0]),
+        ]);
+        let r21_res = evaluate(r21, &resv_entries, &HashMap::new(), &stub);
+        assert_eq!(r21_res.violation_total, 1);
+        assert_eq!(r21_res.violations[0].source.refno, RefU64(1));
+        assert!((r21_res.violations[0].measured_mm - 40.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn inst_009_inst_010_inst_012_itub_to_insulated_equi_process_pipe_and_other_itub() {
+        let r9 = select_rules(Some(&["inst-009".to_string()])).0[0];
+        let r10 = select_rules(Some(&["inst-010".to_string()])).0[0];
+        let r12 = select_rules(Some(&["inst-012".to_string()])).0[0];
+
+        let mut stub = attrs();
+        // 仪表管 1/2：同 PIPE 840（成对敷设），保温 40 mm
+        set_itub_hierarchy(&mut stub, 1, 941, 840, "/1RCP-ITUB-PAIR");
+        set_itub_hierarchy(&mut stub, 2, 942, 840, "/1RCP-ITUB-PAIR");
+        stub.attrs.insert((RefU64(941), "INSU"), "40".to_string());
+        stub.attrs.insert((RefU64(942), "INSU"), "40".to_string());
+        // 仪表管 3：独立 PIPE 841、不同支架，保温 40 mm
+        set_itub_hierarchy(&mut stub, 3, 943, 841, "/1RCP-ITUB-SOLO");
+        stub.attrs.insert((RefU64(943), "INSU"), "40".to_string());
+        // 保温设备 10（INSU=50）与裸设备 11
+        stub.attrs.insert((RefU64(10), "INSU"), "50".to_string());
+        // 保温工艺管 20（非 ITUB，INSU=50）
+        stub.brans.insert(RefU64(20), RefU64(950));
+        stub.attrs.insert((RefU64(950), "INSU"), "50".to_string());
+
+        // inst-009: 仪表管 1 距保温设备 10 外表面 450 mm < 600 → 违规；裸设备 11 距 100 mm 排除
+        let e9 = entries_of(&[
+            bbox(1, "TUBE", [0.0, 0.0, 0.0], [100.0, 20.0, 20.0]),
+            bbox(10, "EQUI", [0.0, 520.0, 0.0], [100.0, 720.0, 200.0]), // 扩 50 后 min.y=470 → 距 450 mm
+            bbox(11, "EQUI", [0.0, -200.0, 0.0], [100.0, -100.0, 200.0]),
+        ]);
+        let r9_res = evaluate(r9, &e9, &HashMap::new(), &stub);
+        assert_eq!(r9_res.target_items, 1);
+        assert_eq!(r9_res.violation_total, 1);
+        assert!((r9_res.violations[0].measured_mm - 450.0).abs() < 1e-3);
+
+        // inst-010: 仪表管 1 距保温工艺管 20 外表面 200 mm < 300 → 违规；
+        //           保温仪表管 2 距管 1 仅 130 mm（不属工艺管被排除）、距工艺管 20 为 350 mm ≥ 300 → 通过
+        let e10 = entries_of(&[
+            bbox(1, "TUBE", [0.0, 0.0, 0.0], [100.0, 20.0, 20.0]),
+            bbox(2, "TUBE", [0.0, -150.0, 0.0], [100.0, -130.0, 20.0]),
+            bbox(20, "TUBE", [0.0, 270.0, 0.0], [100.0, 320.0, 20.0]), // 扩 50 后 min.y=220 → 距 1 为 200 mm，距 2 为 350 mm
+        ]);
+        let r10_res = evaluate(r10, &e10, &HashMap::new(), &stub);
+        assert_eq!(r10_res.target_items, 1);
+        assert_eq!(r10_res.violation_total, 1);
+        assert_eq!(r10_res.violations[0].source.refno, RefU64(1));
+        assert_eq!(r10_res.violations[0].target.refno, RefU64(20));
+
+        // inst-012: 1/2 同 PIPE 成对（外表面距 20 mm）排除且不遮挡独立管 3；
+        //           2（扩 40 后 max.y=180）与 3（扩 40 后 min.y=260）外表面距 80 mm < 120 → 去重 1 条违规
+        let e12 = entries_of(&[
+            bbox(1, "TUBE", [0.0, 0.0, 0.0], [500.0, 20.0, 20.0]), // 扩 40 后 y=-40..60
+            bbox(2, "TUBE", [0.0, 120.0, 0.0], [500.0, 140.0, 20.0]), // 扩 40 后 y=80..180（距 1 仅 20 mm，同 PIPE 排除）
+            bbox(3, "TUBE", [0.0, 300.0, 0.0], [500.0, 320.0, 20.0]), // 扩 40 后 y=260..360（距 2 为 80 mm < 120）
+        ]);
+        let r12_res = evaluate(r12, &e12, &HashMap::new(), &stub);
+        assert_eq!(r12_res.violation_total, 1);
+        assert!((r12_res.violations[0].measured_mm - 80.0).abs() < 1e-3);
     }
 }
