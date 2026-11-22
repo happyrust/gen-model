@@ -15,6 +15,7 @@
 - 2026-11-20 只加（`schema` 仍是 1，Spec 043）：`services[].reason_code` 多 `db_disconnected`（后端有应答、只是连不上数据库；老面板读成 `Unknown`），这时后端那一格仍是 `bad`、`backend` 仍是 `null`，`jobs_summary` 照常给（3.3）。
 - 2026-11-21 文档追上实现（`schema` 仍是 1，接口没动）：升级签名照 `73ea7e28e`（2026-11-16）的做法写清——有升级密钥才验，没有时看 `[upgrade] require_key`，缺省 `false` 只凭令牌（第 1 节的鉴权和 403、第 2 节和第 5 节表里的「要签名」、5.1 第 6 条、6.8、6.9、第 9 节第 28 条）；6.12 补上免令牌模式下带站点路径的说法；6.4 和第 1 节的 403 写明路径不在 `browse_roots` 里时用的错误码；6.10 写明整包升级以后免令牌还留不留。
 - 2026-11-22 只加（`schema` 仍是 1，Spec 045）：服务守护——快照多一节可缺省的 `watchdog`（3.3）；新端点 `GET` / `PUT /v1/watchdog`、`POST /v1/watchdog/resume`（6.13）；能力名 `watchdog.v1`（3.2）；审计动作 `watchdog.set`、`watchdog.resume`、`watchdog.restart`、`watchdog.pause`（第 7 节）；模拟故障多 `database_exit`、`backend_exit`、`frontend_exit`、`rs_server_start_fail`（6.6）；夹具多一份 `watchdog.json`。这一组名字照规范附录 A，动手前列给用户看过、照现在的写，规范 045 验收以后定稿。
+- 2026-11-22 定稿（Spec 045，检查点 G）：服务守护这一组名字在规范里原来标的是「提议」（附录 A）——6.13 的路径、类型名、字段和取值，能力名 `watchdog.v1`，审计动作 `watchdog.*`，模拟故障名，夹具 `watchdog.json`。成功标准逐条对过（`specs\045-deploy-dash-service-watchdog\acceptance\success-criteria.md`；守护在本机的沙盒安装上验过，见同目录的 `watchdog-report.md`），用户确认照现在的名字定稿，一个没改；6.13 和上面那条修改记录反引号里的名字，一共 100 个，逐个到 proto、代理、面板和网页的源码里找过，都找得到。从此和别的部分一样守上面那条规矩，只加不改。开机自启要重启机器的那部分验收还没做，它不碰协议。
 - 文中主机一律写 `<服务器地址>`，没有真实地址、口令、令牌。
 
 ---
@@ -698,4 +699,4 @@ Spec 045。stack 管的服务被外部关掉（记录还在、进程没了：`st
 | 26 | 没有 | 新增 `GET /v1/rooms`（6.11）、`caps` 的 `rooms`、`backend.room_generation` | 网页的「房间」页要一份按需读的清单；不进状态轮询，读清单不拖慢状态刷新（Spec 038） |
 | 27 | 没有 | 新增 `GET /v1/sites`、带站点的路径写法 `/v1/sites/<名字>/…`（6.12）、新建站点 `POST /v1/sites` 与 `GET /v1/sites/new-defaults`、任务种类 `create_site`（6.12.1）、已有站点改配置时的对照（6.12.2）、`ConfigSummary` 的 `project_name_locked`、能力名 `sites.v1`、站点这一组错误码 | 一台机器多个站点、按工程名区分（Spec 042）；不带站点的路径仍指默认站点，老客户端不受影响。2026-11-20 真机验收后定稿，名字没改 |
 | 28 | 三种升级任务都要签名（4.6）；没有升级密钥就是没开升级（5.9） | 有升级密钥才验签名；没有时看 `[upgrade] require_key`：缺省 `false` 只凭令牌放行，`true` 回 `403 upgrade_disabled`（6.8） | `73ea7e28e`（2026-11-16）改成缺省不要密钥；正式服务器写 `require_key = true` 恢复「必须签名」 |
-| 29 | 没有 | 新增服务守护：快照的 `watchdog`、`GET` / `PUT /v1/watchdog`、`POST /v1/watchdog/resume`（6.13）、能力名 `watchdog.v1`、审计 `watchdog.*`、四个模拟故障 | 服务被外部关掉（记录还在、进程没了）以后不用等人去点（Spec 045）；只加，老客户端不受影响 |
+| 29 | 没有 | 新增服务守护：快照的 `watchdog`、`GET` / `PUT /v1/watchdog`、`POST /v1/watchdog/resume`（6.13）、能力名 `watchdog.v1`、审计 `watchdog.*`、四个模拟故障 | 服务被外部关掉（记录还在、进程没了）以后不用等人去点（Spec 045）；只加，老客户端不受影响。2026-11-22 成功标准对照后定稿，名字没改 |

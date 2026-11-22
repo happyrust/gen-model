@@ -374,7 +374,7 @@ function watchdogLine(w, enabled) {
 
 **Ask first（先问再做）**
 
-- 协议的字段、路径、能力名、错误码（要改 `PROTOCOL.md`）。附录 A 是提议。
+- 协议的字段、路径、能力名、错误码（要改 `PROTOCOL.md`）。附录 A 是提议。**已定稿**（2026-11-22，检查点 G）：定稿前把名字又列给用户看了一次，用户确认照现在的名字定稿，一个没改，开机自启的子命令和参数名一起定了；以 `PROTOCOL.md` 6.13 为准，往后只加不改。要重启机器的验收还没做，它只验开机自启，不碰这些名字。
 - 对 `scripts/stack/` 的任何改动（本规范假设不改）。
 - 给后端接口（`AgentBackend`）加方法：桌面端的适配器要跟着改。
 - 引入新的依赖。
@@ -471,7 +471,9 @@ function watchdogLine(w, enabled) {
 
 ---
 
-## 附录 A　接口的提议（没有定稿）
+## 附录 A　接口的提议（2026-11-22 已定稿，名字没改）
+
+以 `PROTOCOL.md` 6.13 为准。实现时补上的、下面没写到的（`last` 多的字段、`result` 的取值、`GET /v1/watchdog` 应答的样子、用哪些已有的错误码、模拟故障名、夹具、配置的键、`--quiet-if-running`）对照见 `acceptance/success-criteria.md` 第 4 节。
 
 - 能力名：`watchdog.v1`，出现在 `/v1/info` 的 `caps` 里。
 - `GET /v1/status` 的快照多一节 `watchdog`（只加；老代理不发，客户端读成「没有」）：
