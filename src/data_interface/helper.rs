@@ -89,6 +89,47 @@ pub(crate) async fn collect_pe_ancestor_refnos_from(
     Ok(all)
 }
 
+/// `nodes` 名下已软删、几何行还挂在它们下面的构件（去重，不保序）。
+///
+/// 后代按 `inst_relate` / `tubi_relate` 的 `anc`（生成时记下的「自身 → 顶层」祖先链）走
+/// `idx_*_anc` 找、取行上的 `in`，不沿 `pe_owner`：父件连同子件一起删时，数据窗口写墓碑已经
+/// 拆掉了子件的 `pe_owner` 边，沿边只到得了父件自己，子件的房间边就一直留着。只收
+/// `deleted = true` 的：同一窗口里挪到别的父件下的活构件，归它新的根重算。
+///
+/// 按根删几何（`projection_removal::remove_subtree`）按同一个 `anc` 删掉这些行，要在那之前读。
+/// 墓碑删的是整个生成根，所以要把根也传进来：同一窗口里同一根下另一棵被删的子树，
+/// 行会跟着这一条的墓碑一起没掉，轮到它自己那条清理时已经找不回子件。
+pub(crate) async fn deleted_geometry_members_under_on(
+    db: &Surreal<Any>,
+    nodes: &[RefnoEnum],
+) -> anyhow::Result<Vec<RefnoEnum>> {
+    let mut queried = HashSet::new();
+    let mut members = HashSet::new();
+    for &node in nodes {
+        if !queried.insert(node) {
+            continue;
+        }
+        let mut response = db
+            .query(deleted_geometry_members_sql(node))
+            .await?
+            .check()?;
+        for thing in response.take::<Vec<Thing>>(1)? {
+            members.insert(pe_thing_to_refno(thing)?);
+        }
+    }
+    Ok(members.into_iter().collect())
+}
+
+fn deleted_geometry_members_sql(node: RefnoEnum) -> String {
+    let packed = node.refno().0;
+    format!(
+        "LET $members = array::union(\
+         (SELECT VALUE in FROM inst_relate WHERE anc CONTAINS {packed}), \
+         (SELECT VALUE in FROM tubi_relate WHERE anc CONTAINS {packed}));\n\
+         SELECT VALUE id FROM $members WHERE deleted = true;"
+    )
+}
+
 /// 渲染单个 refno 的级联删除，模型关系与该 refno 的直管出边共一个事务。
 ///
 /// 事务不是为了跨 refno 的原子性（那反而会让一个坏 refno 拖垮整批），而是因为
@@ -191,7 +232,11 @@ pub async fn delete_inst_relate_cascade(
 /// 因而**不会**进入 `save_instance_data(replace_exist)` 的删除集（那只删本次生成的键），
 /// 其旧 `inst_relate` 等会成为孤儿。这里按 `pe_owner` 子树（**不**过滤 deleted）收集
 /// self + 全部后代，再交给幂等的 [`delete_inst_relate_cascade`]（对无 inst_relate 的
-/// refno 为 no-op），从而无论删除是「逐元素记录」还是「只记顶层」都能清干净。
+/// refno 为 no-op）。
+///
+/// `pe_owner` 只走得到还在的边：父件连同子件一起删时子件的边已被数据窗口拆掉，只传父件
+/// 进来，子件的房间边就清不掉。这种删法调用方要先用 [`deleted_geometry_members_under_on`]
+/// 把子件找出来一起传（见 `AiosDBManager::delete_model_subtree`）。
 ///
 /// 子树收集失败必须上抛，让 pending/补偿任务保留并重试；否则只删根自身会把子件旧
 /// 模型永久遗留，同时错误地把任务标记为完成。
@@ -436,6 +481,225 @@ mod tests {
             body.contains("delete_room_membership(&candidates, chunk_size).await?"),
             "房间/空间树必须始终按原始候选补完: {body}"
         );
+    }
+
+    async fn mem_db() -> Surreal<Any> {
+        let db = surrealdb::engine::any::connect("mem://")
+            .await
+            .expect("mem:// 需要 kv-mem feature");
+        db.use_ns("helper").use_db("delete").await.unwrap();
+        db
+    }
+
+    /// 父件连同子件一起删之后的落库形态：子件的 `pe_owner` 边已被墓碑拆掉，几何行和
+    /// `anc` 还在。沿 `pe_owner` 只找得到父件；按 `anc`
+    /// 要找回两个已删子件和管身那一路挂着的分支自己，同一窗口里挪走的活构件、别的分支下的
+    /// 已删构件都不收。找回来的一起清房间边之后，只剩那两条不该动的边。两句 `anc` 读都要走
+    /// 索引——删一整个 ZONE 时这是大表。
+    #[tokio::test]
+    async fn deleted_members_are_found_through_anc_after_owner_edges_are_gone() {
+        let db = mem_db().await;
+        db.query(crate::fast_model::pdms_inst::INST_RELATE_INDEX_SQL)
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let pipe = "24383/71000";
+        let bran = "24383/71001";
+        let ftub = "24383/71002";
+        let bend = "24383/71003";
+        let moved = "24383/71004";
+        let elsewhere = "24383/71005";
+        let other_bran = "24383/71006";
+        let anc = |chain: &[&str]| {
+            chain
+                .iter()
+                .map(|raw| RefnoEnum::from(*raw).refno().0.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let setup = format!(
+            "CREATE pe:24383_71001 SET deleted = true;
+            CREATE pe:24383_71002 SET deleted = true;
+            CREATE pe:24383_71003 SET deleted = true;
+            CREATE pe:24383_71004 SET deleted = false;
+            CREATE pe:24383_71005 SET deleted = true;
+            INSERT RELATION INTO inst_relate [
+                {{ id: inst_relate:24383_71002, in: pe:24383_71002, out: inst_info:zz_71002, anc: [{}] }},
+                {{ id: inst_relate:24383_71003, in: pe:24383_71003, out: inst_info:zz_71003, anc: [{}] }},
+                {{ id: inst_relate:24383_71004, in: pe:24383_71004, out: inst_info:zz_71004, anc: [{}] }},
+                {{ id: inst_relate:24383_71005, in: pe:24383_71005, out: inst_info:zz_71005, anc: [{}] }}
+            ] RETURN NONE;
+            INSERT RELATION INTO tubi_relate [
+                {{ id: tubi_relate:zz_71001_0, in: pe:24383_71001, out: inst_info:zz_tube_71001, anc: [{}] }}
+            ] RETURN NONE;
+            INSERT RELATION INTO room_relate [
+                {{ id: room_relate:24383_10_24383_71002, in: pe:24383_10, out: pe:24383_71002, room_num: 'R1' }},
+                {{ id: room_relate:24383_10_24383_71003, in: pe:24383_10, out: pe:24383_71003, room_num: 'R1' }},
+                {{ id: room_relate:24383_10_24383_71004, in: pe:24383_10, out: pe:24383_71004, room_num: 'R1' }},
+                {{ id: room_relate:24383_10_24383_71005, in: pe:24383_10, out: pe:24383_71005, room_num: 'R1' }}
+            ] RETURN NONE;",
+            anc(&[ftub, bran, pipe]),
+            anc(&[bend, bran, pipe]),
+            anc(&[moved, bran, pipe]),
+            anc(&[elsewhere, other_bran, pipe]),
+            anc(&[bran, pipe]),
+        );
+        db.query(setup).await.unwrap().check().unwrap();
+        let node = RefnoEnum::from(bran);
+        let sorted = |mut refnos: Vec<RefnoEnum>| {
+            refnos.sort_by_key(RefnoEnum::to_string);
+            refnos
+        };
+
+        let walked = collect_pe_subtree_refnos_from(&db, &[node]).await.unwrap();
+        assert_eq!(walked, HashSet::from([node]));
+
+        let found = deleted_geometry_members_under_on(&db, &[node])
+            .await
+            .unwrap();
+        assert_eq!(
+            sorted(found.clone()),
+            sorted(vec![node, RefnoEnum::from(ftub), RefnoEnum::from(bend)])
+        );
+
+        let keys = walked
+            .into_iter()
+            .chain(found)
+            .map(|refno| refno.to_pe_key())
+            .collect::<Vec<_>>();
+        db.query(render_room_membership_delete(&keys))
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let mut response = db
+            .query("SELECT VALUE out FROM room_relate;")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let left = response
+            .take::<Vec<Thing>>(0)
+            .unwrap()
+            .into_iter()
+            .map(|thing| pe_thing_to_refno(thing).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sorted(left),
+            sorted(vec![RefnoEnum::from(moved), RefnoEnum::from(elsewhere)])
+        );
+
+        let sql = deleted_geometry_members_sql(node);
+        for table in ["inst_relate", "tubi_relate"] {
+            let select = format!(
+                "SELECT VALUE in FROM {table} WHERE anc CONTAINS {}",
+                node.refno().0
+            );
+            assert!(sql.contains(&format!("({select})")), "{sql}");
+            let mut response = db
+                .query(format!("{select} EXPLAIN FULL;"))
+                .await
+                .unwrap()
+                .check()
+                .unwrap();
+            let plan = response.take::<surrealdb::Value>(0).unwrap().to_string();
+            assert!(
+                plan.contains(&format!("idx_{table}_anc")) && !plan.contains("Iterate Table"),
+                "{plan}"
+            );
+        }
+    }
+
+    /// 同一窗口里同一个生成根下两棵被删的子树（没删的 STRU 下两个 FRMW 各带一块 PANE，增量套件 G06），
+    /// 清理按顶端逐条走，两条都解到 STRU，第一条的墓碑按 STRU 整根删几何，第二棵子树的行跟着没了。
+    /// 只按请求节点找，第一条只找回自己的子件；连根一起找，两棵子树的已删子件在第一条就都找回来、
+    /// 一起清房间边，根下的活构件不动。EQUI 下删 SUBE 不走这条路：EQUI 是交付单元，删成员是整根重生成。
+    #[tokio::test]
+    async fn deleted_members_under_the_generation_root_cover_sibling_subtrees() {
+        let db = mem_db().await;
+        db.query(crate::fast_model::pdms_inst::INST_RELATE_INDEX_SQL)
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let stru = "24383/72000";
+        let frmw_a = "24383/72001";
+        let pane_a = "24383/72002";
+        let frmw_b = "24383/72003";
+        let pane_b = "24383/72004";
+        let live = "24383/72005";
+        let anc = |chain: &[&str]| {
+            chain
+                .iter()
+                .map(|raw| RefnoEnum::from(*raw).refno().0.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let setup = format!(
+            "CREATE pe:24383_72000 SET deleted = false;
+            CREATE pe:24383_72001 SET deleted = true;
+            CREATE pe:24383_72002 SET deleted = true;
+            CREATE pe:24383_72003 SET deleted = true;
+            CREATE pe:24383_72004 SET deleted = true;
+            CREATE pe:24383_72005 SET deleted = false;
+            INSERT RELATION INTO inst_relate [
+                {{ id: inst_relate:24383_72002, in: pe:24383_72002, out: inst_info:zz_72002, anc: [{}] }},
+                {{ id: inst_relate:24383_72004, in: pe:24383_72004, out: inst_info:zz_72004, anc: [{}] }},
+                {{ id: inst_relate:24383_72005, in: pe:24383_72005, out: inst_info:zz_72005, anc: [{}] }}
+            ] RETURN NONE;
+            INSERT RELATION INTO room_relate [
+                {{ id: room_relate:24383_10_24383_72002, in: pe:24383_10, out: pe:24383_72002, room_num: 'R1' }},
+                {{ id: room_relate:24383_10_24383_72004, in: pe:24383_10, out: pe:24383_72004, room_num: 'R1' }},
+                {{ id: room_relate:24383_10_24383_72005, in: pe:24383_10, out: pe:24383_72005, room_num: 'R1' }}
+            ] RETURN NONE;",
+            anc(&[pane_a, frmw_a, stru]),
+            anc(&[pane_b, frmw_b, stru]),
+            anc(&[live, stru]),
+        );
+        db.query(setup).await.unwrap().check().unwrap();
+        let sorted = |mut refnos: Vec<RefnoEnum>| {
+            refnos.sort_by_key(RefnoEnum::to_string);
+            refnos
+        };
+        let first = RefnoEnum::from(frmw_a);
+        let root = RefnoEnum::from(stru);
+
+        let own = deleted_geometry_members_under_on(&db, &[first])
+            .await
+            .unwrap();
+        assert_eq!(own, vec![RefnoEnum::from(pane_a)]);
+
+        let found = deleted_geometry_members_under_on(&db, &[root, first, root])
+            .await
+            .unwrap();
+        assert_eq!(
+            sorted(found.clone()),
+            sorted(vec![RefnoEnum::from(pane_a), RefnoEnum::from(pane_b)])
+        );
+
+        let keys = std::iter::once(first)
+            .chain(found)
+            .map(|refno| refno.to_pe_key())
+            .collect::<Vec<_>>();
+        db.query(render_room_membership_delete(&keys))
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let mut response = db
+            .query("SELECT VALUE out FROM room_relate;")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let left = response
+            .take::<Vec<Thing>>(0)
+            .unwrap()
+            .into_iter()
+            .map(|thing| pe_thing_to_refno(thing).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(left, vec![RefnoEnum::from(live)]);
     }
 
     /// 直写删除必须把两个方向的房间边删除与 spatial epoch bump 放进同一个事务。

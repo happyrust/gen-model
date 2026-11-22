@@ -2689,6 +2689,58 @@ query 参数（`?project=&mdb=&namespace=` 身份门同 §4.10）：
 （`DirectTreeService` 取不到、MBD 服务不可用等）按 §3 统一信封 500。
 > 三维校审域（`/api/review/*`、`/api/users/*`、`/api/auth/*`、`/files/review_attachments/*`；plant3d-web 写死的契约路径，不在 `/api/v1` 下，响应沿用旧端 `{success,…}` 信封而非 §3 的 `ApiError`）另见 `docs/specs/review-api.md`（自 plant-model-gen `:3100` 移植，`docs/plans/2026-09-12-review-backend-port-plan.md` Q10）。
 
+#### 4.13.8 `GET /api/v1/element/rooms` — 一个构件的房间归属：自身 ∪ 全部后代，带房间体制状态与完备性（2026-11-20）
+
+出处：spec 045（`specs/045-element-room-membership/`）；实现 `web_service::room_membership_api::element_rooms` + `handlers::element_rooms`。
+plant-ui「房间」页签与「查看所属房间」在服务供数下只问这一条，不再自己拼 `room_relate` 图查询（那套写法依赖 `pe` / `pe_owner`，
+平表化库里恒为空）。路径不在 `/spatial/` 下，但状态词表、`source` 取值与 §4.13.4 同一份，所以放在这里。只过身份门，只读。
+
+请求：`?refno=24384/23934`（`a/b` 或 `a_b`）+ 身份三格。
+
+```json
+{ "refno": "24384_23934",
+  "caliber": "self_and_descendants",
+  "source": "durable | memory",
+  "status": "ready | degraded | initializing | disabled | unsupported | failed",
+  "reason": "…",
+  "settled": true,
+  "settled_reason": "…",
+  "memberships": [
+    { "room": "24381_34978", "room_num": "R321", "room_code": "1RX-R321", "panel": "24381_34980",
+      "inside_count": 8, "center_dist": 2586.29, "via_member": true } ] }
+```
+
+- **口径 `caliber`**：构件自身 ∪ 它的全部后代（落盘形态按 `inst_relate.anc CONTAINS`，读透形态按投影记录的祖先链 `ancestors`，
+  后代分属几个生成根时逐根算），每间房保留最强一条边（`inside_count` 降序 → `center_dist` 升序，平局保自身边），
+  按强度排序，首条即主归属。按房间 refno 归并：同房号的两间房各占一行。恒出现，目前只有这一个取值。
+  口径为什么是全部后代：房间边挂在有几何的叶子件上，BRAN 自己没有 `inst_relate` 行，只算直接子层时 PIPE 一件都
+  找不到（AMS 上 4 个 PIPE 全答空，它们的管件在 2–9 间房里）。
+- **`status` / `reason`**：与 §4.13.4 同一处折出（`spatial_rooms::rooms_availability`）。非 `ready` / `degraded` 时不读边：
+  `memberships` 为 `[]`、`settled` 为 `null`。这不是错误，照样 200。`reason` 只在 `status` 不是 `ready` 时出现。
+- **`settled`**：这份归属算完没有，**恒出现**。`true`：算完，空列表就是「不在任何房间」；`false`：还没算完——所在生成单元
+  还没按最新数据生成（或生成失败待重试）、所在库欠整库房间重算（与 §4.13.4 `owed_dbnums` 同一份判法），读透形态下房间模型正在按
+  新数据更新、或房间作业（整库重算、快照落盘）占着空间串行锁 3 秒内等不到（点查不陪长作业排队，答 `false`
+  让调用方重试）；`null`：判不了——构件不在任何生成单元里、生成凭证或欠账读不到。后代分属几个生成根时（PIPE 下的几条
+  BRAN）每一根都算完才是 `true`，有一根没算完就是 `false`、否则有一根判不了就是 `null`，`settled_reason` 点名是哪一根。
+  `settled_reason` 只在 `settled` 不是 `true` 时出现。调用方只有在 `settled = true` 时才能把空列表说成「不在任何房间」。
+  `settled = true` 时 `memberships` 不早于判定所依据的那次生成：服务端先判 `settled` 再读边（spec 045 FR-013），生成恰好落在
+  一次请求中途时，答复只会偏保守（`false`，或生成后的边），不会是生成前的边配 `true`。
+  `settled` 不是 `true` 时，落盘形态的 `memberships` 照样是读取那一刻的边——可能不全（有的根还没生成），也可能已过时
+  （待重新生成的根上挂的还是上一次生成的边）；读透形态这时是 `[]`。调用方可以先画出来，但要标明不是结论、不标
+  主归属（spec 045 FR-110）。
+- **每一格**：`room` 是房间 FRMW 的 `a_b`，面板不在册、或共用墙按房号也挑不出唯一一间时为 `null`；`room_code` 是
+  `{房间名首段}-{归一化房号}`（与 `fn::room_code` 同构，房间名与 §4.13.4 的 `name` 同源），算不出为 `null`；`inside_count`（0–8）/
+  `center_dist` 是那条边上的值，老边没有时为 `null`，**不补 0**；`via_member` 表示这条来自某个后代而不是构件自己。
+- **错误**（§3 信封）：400 `bad_request`（缺 `refno` 或解析不了）；404 `not_found`（构件在本 MDB 里不存在）；422 `container`
+  （构件是 WORL / SITE / ZONE 这类层级容器：全部后代太多，不在这里答，`message` 告诉用户去房间页签按房间看；与生成接口
+  拒绝容器同一个码）；500 `internal`（读出来的边或登记行有一格解析不了——整次失败并点名那条记录，不返回缺行的
+  列表；读库出错）。
+- **性能目标**：落盘形态 BRAN / PIPE 级构件一次查询在 AMS 上 p95 ≤ 50 ms（spec 045 FR-011；后代查询走 `idx_inst_relate_anc`）。
+- **调用方怎么认旧后端**（不要比版本号）：没有这条路由（0.1.49 及以前的正式版）→ 404 / 405 且包体**不是**错误信封；
+  只在测试站点上跑过的草稿构建 → 200 但**没有 `caliber`**（那一版不摊平边数组、按房号归并，会漏房间，不该照画）；
+  `caliber` 是 `self_and_direct_members` → 只到直接子层的旧口径（PIPE 这一层会漏房间），同样不该照画；带信封的
+  404 `not_found` 是「构件不存在」，不是没有路由。
+
 ### 4.14 `GET /api/v1/datacenter/deletes` — 交付删除记录（`datacenter_delete`）只读分页（2026-09-23，plant-ui #1）
 
 - 读的是 **交付删除事件**（CONTEXT 词条）：交付单元自身被删 / 改位号时，增量随窗语句记录「这个 refno 曾发生过删除或改名」。
