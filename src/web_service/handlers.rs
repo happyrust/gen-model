@@ -2753,6 +2753,58 @@ pub async fn rule_check_bran_chain(
     Ok(Json(chain.to_json()))
 }
 
+/// GET /api/v1/rule-check/bran/rules — BRAN 拓扑校验规则目录（GitHub #320 / #314）。
+pub async fn rule_check_bran_rules(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<Vec<rule_check::bran_rules::BranRuleCatalogRow>>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    Ok(Json(rule_check::bran_rules::bran_rules_catalog()))
+}
+
+/// GET /api/v1/rule-check/bran/run?refno=<bran>[&rules=hyd-007,hyd-002-3] —
+/// 对单条 BRAN 拓扑链执行表驱动规则校验并输出违规清单与高亮定位 refno。
+pub async fn rule_check_bran_run(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<rule_check::bran_rules::BranRuleCheckResponse>, SpatialApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let raw = request
+        .refno
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| {
+            SpatialApiError::from(ApiError::bad_request(
+                "refno 必填：一条 BRAN 的 refno（a_b / a/b）",
+            ))
+        })?;
+    let branch = RefU64::from_str(raw)
+        .ok()
+        .filter(RefU64::is_valid)
+        .ok_or_else(|| {
+            SpatialApiError::from(ApiError::bad_request(format!(
+                "refno 格式非法（应为 a/b 或 a_b）: {raw}"
+            )))
+        })?;
+    let ids: Option<Vec<String>> = request.rules.as_deref().map(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    });
+    let (query, _dbnum) = query_branch(branch).await?;
+    let chain = rule_check::bran::BranchChain::from_query(branch, &query.result)
+        .map_err(|message| SpatialApiError::from(ApiError::precondition(message)))?;
+    let config = rule_check::bran_rules::BranRuleConfig::default();
+    Ok(Json(rule_check::bran_rules::evaluate_chain(
+        &chain,
+        ids.as_deref(),
+        &config,
+    )))
+}
+
 /// GET /api/v1/rule-check/rooms — 房间语义自检（GitHub #177）：
 /// `refno` 缺省出全量房间块表；`refno=<a_b>` 追加该物项视图（持久化归属 +
 /// `:Firezone` 原文与安全序列 + 世界盒 + 几何候选房）。
