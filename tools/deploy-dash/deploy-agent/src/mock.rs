@@ -225,6 +225,8 @@ struct Sim {
     upgrade_fail: Option<String>,
     upgrade_busy_until: Option<Instant>,
     injected_up_fail_once: bool,
+    /// 注入了「rs-server 起不来」：起它的那一步总是失败，切固定场景时清掉。
+    rs_server_broken: bool,
 }
 
 const BOOT: [f64; 4] = [1.6, 3.2, 2.0, 1.4];
@@ -479,6 +481,7 @@ impl Sim {
             upgrade_fail: opts.upgrade_fail.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()),
             upgrade_busy_until: (opts.upgrade_busy_secs > 0).then(|| now + Duration::from_secs(opts.upgrade_busy_secs as u64)),
             injected_up_fail_once: false,
+            rs_server_broken: false,
         }
     }
 
@@ -681,7 +684,13 @@ impl Sim {
                         break;
                     }
                     if let Some(step) = job.steps.get(job.ix).copied() {
-                        self.finish_step(step, job.started);
+                        if let Err(msg) = self.finish_step(step, job.started) {
+                            let word = if job.kind.is_stopping() { "down" } else { "up" };
+                            self.log(LogSourceName::Job, format!("{word}：{msg}"));
+                            self.send(BackendEvent::JobFinished { id: job.id, kind: job.kind, exit_code: 1, message: msg });
+                            self.push_snapshot();
+                            return;
+                        }
                     }
                     job.ix += 1;
                     job.step_until = None;
@@ -995,10 +1004,21 @@ impl Sim {
         }
     }
 
-    fn finish_step(&mut self, step: Step, job_started: Instant) {
+    /// 一步做完。起不来的（注入了「rs-server 起不来」）回 `Err(原因)`，整个任务就停在这一步。
+    fn finish_step(&mut self, step: Step, job_started: Instant) -> Result<(), String> {
         match step {
             Step::Start(svc) => {
                 let i = ix(svc);
+                if svc == SvcName::RsServer && self.rs_server_broken {
+                    let s = &mut self.svcs[i];
+                    s.state = SvcState::Bad;
+                    s.reason = ReasonCode::NotRunning;
+                    s.pid = 0;
+                    s.started_at = None;
+                    s.booting_since = None;
+                    self.log(LogSourceName::RsServer, "ERROR 进程异常退出（退出码 1）".into());
+                    return Err(format!("{} 没起来：进程起来以后马上又退出了（模拟）", svc.title()));
+                }
                 self.svcs[i].state = SvcState::Ok;
                 self.svcs[i].reason = ReasonCode::None;
                 self.svcs[i].booting_since = None;
@@ -1021,6 +1041,7 @@ impl Sim {
                 }
             }
         }
+        Ok(())
     }
 
     fn backend_busy(&self) -> bool {
@@ -1067,18 +1088,13 @@ impl Sim {
 
     fn inject(&mut self, fault: FaultName) {
         match fault {
-            FaultName::RsServerExit => {
-                if self.svcs[2].pid == 0 {
-                    return;
-                }
-                self.log(LogSourceName::RsServer, "ERROR 连接数据库失败：连接被拒绝".into());
-                self.log(LogSourceName::RsServer, "ERROR 进程异常退出（退出码 1）".into());
-                let s = &mut self.svcs[2];
-                s.state = SvcState::Bad;
-                s.reason = ReasonCode::NotRunning;
-                s.pid = 0;
-                s.started_at = None;
-                self.push_snapshot();
+            FaultName::RsServerExit => self.exit(SvcName::RsServer),
+            FaultName::DatabaseExit => self.exit(SvcName::Database),
+            FaultName::BackendExit => self.exit(SvcName::Backend),
+            FaultName::FrontendExit => self.exit(SvcName::Frontend),
+            FaultName::RsServerStartFail => {
+                self.rs_server_broken = true;
+                self.exit(SvcName::RsServer);
             }
             FaultName::FieldIncident => {
                 self.set_running_for(Duration::from_secs(2 * 3600 + 14 * 60));
@@ -1113,6 +1129,25 @@ impl Sim {
         }
     }
 
+    /// 一个服务的进程退出：记录还在、进程没了（`bad` / `not_running`）。本来就没有进程的不动。
+    fn exit(&mut self, svc: SvcName) {
+        let i = ix(svc);
+        if self.svcs[i].pid == 0 {
+            return;
+        }
+        let src = LogSourceName::from_svc(svc);
+        if svc == SvcName::RsServer {
+            self.log(src, "ERROR 连接数据库失败：连接被拒绝".into());
+        }
+        self.log(src, "ERROR 进程异常退出（退出码 1）".into());
+        let s = &mut self.svcs[i];
+        s.state = SvcState::Bad;
+        s.reason = ReasonCode::NotRunning;
+        s.pid = 0;
+        s.started_at = None;
+        self.push_snapshot();
+    }
+
     fn set_running_for(&mut self, uptime: Duration) {
         self.configured = true;
         if self.project.is_none() {
@@ -1142,6 +1177,7 @@ impl Sim {
 
     fn apply_fixture(&mut self, f: FixtureName) {
         self.job = None;
+        self.rs_server_broken = false;
         self.reset_room();
         self.paused = false;
         self.failures.clear();

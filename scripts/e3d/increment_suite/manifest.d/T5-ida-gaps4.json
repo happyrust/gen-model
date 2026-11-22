@@ -1,0 +1,319 @@
+{
+    "version":  1,
+    "owner":  "T5",
+    "topic":  "ida-gaps4",
+    "copy":  "ams",
+    "mdb":  "/ALL",
+    "sites":  [
+                  "/AIOS-SUITE-T5-P4"
+              ],
+    "setup":  [
+                  "ida_gaps/setup_p4.mac@8000",
+                  "ida_gaps/c4_nondesi_setup.mac@5052"
+              ],
+    "teardown":  [
+                     "ida_gaps/teardown_p4.mac@8000",
+                     "ida_gaps/c4_nondesi_teardown.mac@5052"
+                 ],
+    "description":  "第五批逆向缺口与覆盖表冲刺增量测试（2026-11-20，见 GitHub #328/#330）：填补全仓首个 DCHC=3 特殊位姿属性 BFORI（BPANEL->BPFEAT->BPFITT，实证规约 R-P-2 拒绝刚体便宜路）、清零 #330 刚体排除清单剩余 0 用例名词 STRTWR 与 AIDGRO/AIDLIN（在 0.1.46 实锤复现漏进 transform）并以非 P23 容器 HANDRA 作正向对照，同时通过 Paragon 写非 DESI 库 5052 孤立 SCOM 清零覆盖表 45 类中 CT-C4 空白（38/45 -> 39/45）。全 5 例 14 步已于 2026-11-20 在 AMS 私有副本单趟联合跑通 E3D 3.1 TTY + 三态 RVM 导出 + 0.1.46 隔离后端实时 L3 跟库，并归档终稿 ams8000_0001.final（sesno 1198）与 ams5052_0001.final（sesno 194）。",
+    "cases":  [
+                  {
+                      "id":  "A3-bpfitt-bfori-change",
+                      "situation":  "用户仅修改 BPANEL->BPFEAT 下唯一携带 BFORI 属性的 BPFITT /AIOS-SUITE-T5-P4-BF1 的 BFORI（Y is N and Z is U -> Y is E and Z is U），不动 POS/ORI 与其他元素，然后保存；再改回 Y is N and Z is U 并保存。",
+                      "change_types":  [
+                                           "CT-A3"
+                                       ],
+                      "tickets":  [
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/bpfitt_bfori_apply.mac",
+                      "restore":  "ida_gaps/bpfitt_bfori_restore.mac",
+                      "db":  8000,
+                      "expected_net":  "modified",
+                      "expect":  {
+                                     "sessions":  {
+                                                      "8000":  "apply 1174→1176（导出 1177），restore 1177→1179（导出 1180）"
+                                                  },
+                                     "changed":  [
+                                                     "/AIOS-SUITE-T5-P4-BF1（BPFITT，=24384/33564）BFORI：Y is N and Z is U -> Y is E and Z is U"
+                                                 ],
+                                     "rebuild":  [
+                                                     "/AIOS-SUITE-T5-P4-BP-STRU 与 /AIOS-SUITE-T5-P4-BP-FR1（规约 R-P-2：BFORI 属于 DCHC=3 但严禁进刚体便宜路径，必须拒绝 transform 并回退 regen）"
+                                                 ],
+                                     "remove":  [
+
+                                                ],
+                                     "untouched":  [
+                                                       "/AIOS-SUITE-T5-P4-CTRL-EQ",
+                                                       "/AIOS-SUITE-T5-P4-CTRL-BOX",
+                                                       "/AIOS-SUITE-T5-P4-AID1"
+                                                   ],
+                                     "geometry":  "E3D 实测（p4v3-01/02/03，15 成员全解析）：TTY 实证 BPFITT BFORI 精确切换 Y is N -> Y is E -> Y is N；因自建最小 BPANEL 未配 RPATH，本件 RVM 0 几何，对照区 /AIOS-SUITE-T5-P4-CTRL-BOX 全程 0.00 mm 差异。",
+                                     "why":  "补齐全仓首个 DCHC=3 特殊位姿属性 BFORI 宏对与实时 L3 验证，钉死 R-P-2 规则对 BFORI 的刚体便宜路拦截。"
+                                 },
+                      "status":  "macro_ok",
+                      "known_gap":  null,
+                      "evidence":  "T5/t5-gaps4-combined-v3",
+                      "layers":  {
+                                     "tty":  "pass（8000: apply 1174→1176, restore 1177→1179，BFORI 切换与还原 0 报错）",
+                                     "rvm_truth":  "pass（p4v3-01/02/03 15 成员全解析，对照区 CTRL-BOX 0.00 mm 无扰动；最小 BPANEL 无 RPATH 故无子实体）",
+                                     "replay":  "已归档终稿 ams8000_0001.final（sesno 1198，T5/t5-gaps4-combined-v3）",
+                                     "l3":  "过（0.1.46 隔离后端 window 1174→1177 精准拒绝刚体便宜路：rejected=2 [24384/33560 & 24384/33561: 24384/33564 AttributesModified: BFORI / CACHID 变了]，完全符合 R-P-2；另观测到最小 BPANEL 24384/33562 缺 RPATH 时 regen 报缺属性 RPATH）"
+                                 }
+                  },
+                  {
+                      "id":  "D2-strtwr-move",
+                      "situation":  "用户仅平移楼梯塔容器 STRTWR /AIOS-SUITE-T5-P4-STRTWR1（BY E 500 WRT /*），不动其同级 FRMW/PANE 与其他对照元素，然后保存；再西移 500 mm 还原并保存。",
+                      "change_types":  [
+                                           "CT-D2",
+                                           "CT-A3"
+                                       ],
+                      "tickets":  [
+                                      "gen-model#330",
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/strtwr_move_apply.mac",
+                      "restore":  "ida_gaps/strtwr_move_restore.mac",
+                      "db":  8000,
+                      "expected_net":  "modified",
+                      "expect":  {
+                                     "sessions":  {
+                                                      "8000":  "apply 1180→1182（导出 1183），restore 1183→1185（导出 1186）"
+                                                  },
+                                     "changed":  [
+                                                     "/AIOS-SUITE-T5-P4-STRTWR1（STRTWR，=24384/33566）位置：E 178000 N 56000 U 0 -> E 178500 N 56000 U 0"
+                                                 ],
+                                     "rebuild":  [
+                                                     "/AIOS-SUITE-T5-P4-STRTWR1 与属主 /AIOS-SUITE-T5-P4-STW-STRU（Core3D.dll EVALAT 0x1022C679 入口 13 类强制 STRTWR 走 FNDTOP + cls=4 整件重建，禁走刚体便宜路）"
+                                                 ],
+                                     "remove":  [
+
+                                                ],
+                                     "untouched":  [
+                                                       "/AIOS-SUITE-T5-P4-CTRL-EQ",
+                                                       "/AIOS-SUITE-T5-P4-CTRL-BOX",
+                                                       "/AIOS-SUITE-T5-P4-AID1"
+                                                   ],
+                                     "geometry":  "E3D 实测（p4v3-03/04/05，15 成员全解析）：STRTWR1 POS 由 E 178000 -> E 178500 -> E 178000；实证 E3D 中 NEW FRMW 自动上跳挂在 STRU 下（与 STRTWR 同级），故 /AIOS-SUITE-T5-P4-STRTWR1-P1 留在原点 (0,0,0)-(1500,1000,20) 不随动，对照区 0.00 mm 差异。",
+                                     "why":  "清零 #330 刚体排除清单中 STRTWR 全仓 0 用例空白，在 0.1.46 实锤复现 STRTWR 未被排除而误进刚体 transform。"
+                                 },
+                      "status":  "macro_ok",
+                      "known_gap":  null,
+                      "evidence":  "T5/t5-gaps4-combined-v3",
+                      "layers":  {
+                                     "tty":  "pass（8000: apply 1180→1182, restore 1183→1185，STRTWR1 E 178000->178500->178000，0 报错）",
+                                     "rvm_truth":  "pass（p4v3-03/04/05 15 成员全解析，同级 PANE 与对照区 0.00 mm 无漂移）",
+                                     "replay":  "过（2026-11-21 t5-330-p4-strtwr-aidgro-verify，分支 fix/rigid-motion-evalat-exclusions-330@c2686c75b：1180→1183→1186 PASS，规划层精准 transform=0 命中 STRTWR / 0x1022C679, #330，24384/33565 与 24384/33566 双走 regen，还原与 1180 逐行相等；同链 1191→1197 正向对照 HANDRA 保持 transform=2 rejected=0 不误杀）",
+                                     "l3":  "已知缺口（0.1.46 隔离后端 window 1174→1183 曾复现 #330 误走 transform；已在分支 c2686c75b 修复并经 L2 端到端验证）"
+                                 }
+                  },
+                  {
+                      "id":  "D2-aidgro-move",
+                      "situation":  "用户仅平移辅助图形组 AIDGRO /AIOS-SUITE-T5-P4-AID1（BY E 500 WRT /*），不动其下 AIDLIN 与其他对照元素，然后保存；再西移 500 mm 还原并保存。",
+                      "change_types":  [
+                                           "CT-D2",
+                                           "CT-A3"
+                                       ],
+                      "tickets":  [
+                                      "gen-model#330",
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/aidgro_move_apply.mac",
+                      "restore":  "ida_gaps/aidgro_move_restore.mac",
+                      "db":  8000,
+                      "expected_net":  "modified",
+                      "expect":  {
+                                     "sessions":  {
+                                                      "8000":  "apply 1186→1188（导出 1188），restore 1188→1190（导出 1191）"
+                                                  },
+                                     "changed":  [
+                                                     "/AIOS-SUITE-T5-P4-AID1（AIDGRO，=24384/33574）位置：E 182000 -> E 182500（子 AIDLIN /AIOS-SUITE-T5-P4-AIDLIN1 世界坐标同步 E 182000 -> E 182500）"
+                                                 ],
+                                     "rebuild":  [
+                                                     "/AIOS-SUITE-T5-P4-AID1（Core3D.dll EVALAT 0x1022C679 入口 13 类对 AIDLIN/AIDARC/AIDCIR/AIDPOI/AIDTEX 强制 FNDTOP + cls=4 整件重建，#330 辅助图形族排除回归）"
+                                                 ],
+                                     "remove":  [
+
+                                                ],
+                                     "untouched":  [
+                                                       "/AIOS-SUITE-T5-P4-CTRL-EQ",
+                                                       "/AIOS-SUITE-T5-P4-CTRL-BOX",
+                                                       "/AIOS-SUITE-T5-P4-STRTWR1-P1"
+                                                   ],
+                                     "geometry":  "E3D 实测（p4v3-05/06/07，15 成员全解析）：仅 /AIOS-SUITE-T5-P4-AID1 与其下 /AIOS-SUITE-T5-P4-AIDLIN1（Line 图元）精确平移 dAABB=(+500.00, 0.00, 0.00, +500.00, 0.00, 0.00)（181995.00..182005.00 -> 182495.00..182505.00），其余 13 成员 0 变化；restore 后全 15 成员 0.00 mm 差异。",
+                                     "why":  "清零 #330 刚体排除清单中 AID* 辅助图形全仓 0 用例空白，以带真实 Line 几何的三态 RVM 与 0.1.46 实测双线钉死 AIDGRO 误进刚体 transform。"
+                                 },
+                      "status":  "macro_ok",
+                      "known_gap":  null,
+                      "evidence":  "T5/t5-gaps4-combined-v3",
+                      "layers":  {
+                                     "tty":  "pass（8000: apply 1186→1188, restore 1188→1190，AID1 与子 AIDLIN1 世界坐标精确 +500 E 并还原）",
+                                     "rvm_truth":  "pass（p4v3-05/06/07：仅 AID1/AIDLIN1 dAABB=(+500.00,0,0,+500.00,0,0)，restore 0.00 mm）",
+                                     "replay":  "过（2026-11-21 t5-330-p4-strtwr-aidgro-verify，分支 fix/rigid-motion-evalat-exclusions-330@c2686c75b：1186→1188→1191 PASS，规划层精准 transform=0 命中 AIDGRO / 0x1022C679, #330，24384/33574 走 regen，还原与 1180 逐行相等）",
+                                     "l3":  "已知缺口（0.1.46 隔离后端 window 1174→1188 曾复现 #330 误走 transform；已在分支 c2686c75b 修复并经 L2 端到端验证）"
+                                 }
+                  },
+                  {
+                      "id":  "D2-handra-move",
+                      "situation":  "用户仅平移栏杆容器 HANDRA /AIOS-SUITE-T5-P4-HR1（BY E 500 WRT /*），不动其他对照元素，然后保存；再西移 500 mm 还原并保存。",
+                      "change_types":  [
+                                           "CT-D2",
+                                           "CT-A3"
+                                       ],
+                      "tickets":  [
+                                      "gen-model#330",
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/handra_move_apply.mac",
+                      "restore":  "ida_gaps/handra_move_restore.mac",
+                      "db":  8000,
+                      "expected_net":  "modified",
+                      "expect":  {
+                                     "sessions":  {
+                                                      "8000":  "apply 1191→1193（导出 1194），restore 1194→1196（导出 1197）"
+                                                  },
+                                     "changed":  [
+                                                     "/AIOS-SUITE-T5-P4-HR1（HANDRA，=24384/33577）位置：E 186000 N 56000 U 0 -> E 186500 N 56000 U 0"
+                                                 ],
+                                     "rebuild":  [
+                                                     "/AIOS-SUITE-T5-P4-HR1 与属主 /AIOS-SUITE-T5-P4-HR-STRU（核对 Core3D.dll EVALAT/UPGRPH 名单：栏杆子件 HRPOST/HRTERM/HRGATE/HRPANE/KICKPL/RAIL 在 P23 排除名单，而 HANDRA 容器本体不在 P23，平移允许走刚体 transform，作正向边界对照）"
+                                                 ],
+                                     "remove":  [
+
+                                                ],
+                                     "untouched":  [
+                                                       "/AIOS-SUITE-T5-P4-CTRL-EQ",
+                                                       "/AIOS-SUITE-T5-P4-CTRL-BOX",
+                                                       "/AIOS-SUITE-T5-P4-AID1"
+                                                   ],
+                                     "geometry":  "E3D 实测（p4v3-07/08/09，15 成员全解析）：HANDRA HR1 POS 精确 E 186000 -> E 186500 -> E 186000（空容器无 RPATH 故 RVM 0 几何），其余对照成员全程 0.00 mm 差异。",
+                                     "why":  "作为 #330 刚体排除名单的正向边界对照：确认未列入 P23 与 EVALAT 13 类的 HANDRA 容器平移不被误杀，与 PLTFRM/STRTWR/AID* 构成精确正反对照。"
+                                 },
+                      "status":  "macro_ok",
+                      "known_gap":  null,
+                      "evidence":  "T5/t5-gaps4-combined-v3",
+                      "layers":  {
+                                     "tty":  "pass（8000: apply 1191→1193, restore 1194→1196，HR1 E 186000->186500->186000，0 报错）",
+                                     "rvm_truth":  "pass（p4v3-07/08/09 15 成员全解析，对照区 0.00 mm 无扰动）",
+                                     "replay":  "过（主线 96a8c4d57 实跑 t5-p4-handra-verify 1191→1198 + teardown 通过，11/11，228.7s：规划层精确判 transform=2 rejected=0）",
+                                     "l3":  "过（0.1.46 隔离后端 window 1191→1194 与 1194→1196 正向对照通过：STRU 24384/33576 与 HANDRA 24384/33577 均走 kind=transform、transform=2 (anchors=2) rejected=0，符合 Core3D 名单口径）"
+                                 }
+                  },
+                  {
+                      "id":  "C4-nondesi-cata-meta",
+                      "situation":  "用户在 Paragon 中仅修改非 DESI 库 5052（CNPESD/CATA）里无任何 DESI 引用的孤立目录件 /AIOS-T5-C4-ORPHAN 的 DESC 属性，设计库 8000/7998 一字未动，然后保存；再还原 DESC 并保存。",
+                      "change_types":  [
+                                           "CT-C4",
+                                           "CT-A1"
+                                       ],
+                      "tickets":  [
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/c4_nondesi_desc_apply.mac",
+                      "restore":  "ida_gaps/c4_nondesi_desc_restore.mac",
+                      "db":  5052,
+                      "expected_net":  "unchanged",
+                      "expect":  {
+                                     "sessions":  {
+                                                      "5052":  "setup 190→191, apply 191→192, restore 192→193, teardown 193→194（仅非 DESI 库前进）",
+                                                      "8000":  "1198→1198（设计库零写入）"
+                                                  },
+                                     "changed":  [
+                                                     "db5052 /AIOS-T5-C4-ORPHAN（孤立 SCOM）DESC：'AIOS T5 CT-C4 non-desi baseline' -> 'AIOS T5 CT-C4 non-desi modified'"
+                                                 ],
+                                     "rebuild":  [
+
+                                                 ],
+                                     "remove":  [
+
+                                                ],
+                                     "untouched":  [
+                                                       "db8000 全部 990 个 DESI 生成根（零写入、零重建）",
+                                                       "db7998 全部 DESI 生成根（零写入、零重建）"
+                                                   ],
+                                     "geometry":  "非 DESI 库 5052 写入与还原期间，DESI 库 8000（1198→1198）与 7998（650→650）均零写入、零几何变更。",
+                                     "why":  "清零全套覆盖表 45 类中 CT-C4（非 DESI 库变更，对应 INC-T03）的 0 用例空白，以 Paragon 实写非 DESI 库 5052（伴生 SYST 8191）实证 DESI 侧 0 重建（stamp_only / model_verdict=in_sync）。"
+                                 },
+                      "status":  "macro_ok",
+                      "known_gap":  null,
+                      "evidence":  "T5/t5-gaps4-combined-v3",
+                      "layers":  {
+                                     "tty":  "pass（Paragon 5052: setup 190→191, apply 191→192, restore 192→193, teardown 193→194；DESIGN 8000 期间 1198→1198 零写入）",
+                                     "rvm_truth":  "pass（非 DESI 写入期间 DESI 8000/7998 零写入 1198→1198 / 650→650，无任何 DESI 几何变更）",
+                                     "replay":  "过（2026-11-21 非 DESI 伙伴库回放 t5-nondesi-c4-verify，分支 feat/replay-nondesi-companions@deff09638：db5052 191→192→193 改/还原孤立 SCOM DESC、db8000 停 1174 零写入；主线 aios-database-e3d89.exe 111.8s 与修复版 e72cd4946 120.5s 双双 PASS，两步均精准 stamp_only=[8000]、units_exactly=[] 零重建、下一拍安静、对照根 24384/33558 逐行相等）",
+                                     "l3":  "过（0.1.46 隔离后端实时跟库：db5052 触发 catalogue_file_advanced 判 design_referrers=0、enqueued={}、stamp_only=[8000]，伴生 SYST db8191 1502→1505 均 units=0，DESI db8000 全程 model_verdict=in_sync、units=0 零重建）"
+                                 }
+                  }
+              ],
+    "replay_windows":  {
+                           "note":  "复用第五批终稿 ams8000_0001.final（sesno 1198）与 ams5052_0001.final（sesno 194）切并窗，验证多名词复合并窗与非 DESI 复原并窗净抵消。",
+                           "windows":  [
+                                           {
+                                               "id":  "W2-p4-rigid-exclusions-merged",
+                                               "shape":  "BPFITT BFORI、STRTWR、AIDGRO 与 HANDRA 四组 apply+restore 并成一窗（净效果为零）",
+                                               "from":  "ida_gaps/bpfitt_bfori_apply.mac",
+                                               "to":  "ida_gaps/handra_move_restore.mac",
+                                               "change_types":  [
+                                                                    "CT-W2",
+                                                                    "CT-W1",
+                                                                    "CT-D2",
+                                                                    "CT-A3"
+                                                                ],
+                                               "tickets":  [
+                                                               "gen-model#330",
+                                                               "gen-model#328"
+                                                           ],
+                                               "expect":  {
+                                                              "sessions":  {
+                                                                               "8000":  "1174 → 1197（跨 4 对 apply/restore 共 8 次写并窗）"
+                                                                           },
+                                                              "rebuild":  [
+
+                                                                          ],
+                                                              "remove":  [
+
+                                                                         ],
+                                                              "untouched":  [
+                                                                                "/AIOS-SUITE-T5-P4-CTRL-BOX",
+                                                                                "/AIOS-SUITE-T5-P4-AIDLIN1",
+                                                                                "/AIOS-SUITE-T5-P4-STRTWR1-P1"
+                                                                            ],
+                                                              "why":  "四组位姿/BFORI 改动往返并窗后净值为零，验证终态与基线 1174 全 15 成员 0.00 mm 一致。"
+                                                          },
+                                               "status":  "macro_ok"
+                                           },
+                                           {
+                                               "id":  "W2-c4-nondesi-merged",
+                                               "shape":  "非 DESI 库 5052 孤立 SCOM.DESC 修改再还原并成一窗（净效果为零，DESI 零写入）",
+                                               "from":  "ida_gaps/c4_nondesi_desc_apply.mac",
+                                               "to":  "ida_gaps/c4_nondesi_desc_restore.mac",
+                                               "change_types":  [
+                                                                    "CT-W2",
+                                                                    "CT-C4",
+                                                                    "CT-A1"
+                                                                ],
+                                               "tickets":  [
+                                                               "gen-model#328"
+                                                           ],
+                                               "expect":  {
+                                                              "sessions":  {
+                                                                               "5052":  "191 → 193（跨 apply 192 与 restore 193 并窗）",
+                                                                               "8000":  "1198（设计库零写入）"
+                                                                           },
+                                                              "rebuild":  [
+
+                                                                          ],
+                                                              "remove":  [
+
+                                                                         ],
+                                                              "untouched":  [
+                                                                                "db8000 全部 DESI 根",
+                                                                                "db7998 全部 DESI 根"
+                                                                            ],
+                                                              "why":  "非 DESI 库孤立元数据往返并窗净值为零，DESI 侧无任何重算与水位扰动。"
+                                                          },
+                                               "status":  "macro_ok"
+                                           }
+                                       ]
+                       }
+}

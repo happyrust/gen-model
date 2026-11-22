@@ -152,7 +152,12 @@ pub fn to_command(cmd: BackendCommand) -> Option<Command> {
         BackendCommand::InjectFault(f) => Command::InjectFault(match f {
             proto::FaultName::RsServerExit => Fault::RsServerExit,
             proto::FaultName::FieldIncident => Fault::FieldIncident,
-            proto::FaultName::Unknown => return None,
+            // 这几个只有代理自带的模拟后端认（服务守护的接口测试用），面板的模拟数据没有
+            proto::FaultName::DatabaseExit
+            | proto::FaultName::BackendExit
+            | proto::FaultName::FrontendExit
+            | proto::FaultName::RsServerStartFail
+            | proto::FaultName::Unknown => return None,
         }),
         BackendCommand::Fixture(f) => Command::Fixture(match f {
             proto::FixtureName::Unconfigured => Fixture::Unconfigured,
@@ -661,6 +666,7 @@ mod tests {
         assert!(matches!(to_command(BackendCommand::Fixture(proto::FixtureName::RunningHealthy)), Some(Command::Fixture(Fixture::RunningHealthy))));
         assert!(to_command(BackendCommand::StartService(proto::SvcName::Unknown)).is_none());
         assert!(to_command(BackendCommand::InjectFault(proto::FaultName::Unknown)).is_none());
+        assert!(to_command(BackendCommand::InjectFault(proto::FaultName::RsServerStartFail)).is_none(), "面板的模拟数据没有的故障也丢掉");
         assert!(to_command(BackendCommand::Fixture(proto::FixtureName::Unknown)).is_none());
     }
 
@@ -762,6 +768,7 @@ mod tests {
             guard: Default::default(),
             backend_exe_note: String::new(),
             services: Vec::new(),
+            watchdog: None,
         };
         let BackendEvent::Snapshot(st) = to_backend(UiEvent::Snapshot(Box::new(snapshot("g7")))) else { panic!() };
         let b = st.backend.as_ref().unwrap();

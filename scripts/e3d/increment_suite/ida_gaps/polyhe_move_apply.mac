@@ -1,0 +1,18 @@
+-- 登记: D2-polyhe-move（CT-D2 / CT-A3 / CT-A7；GitHub #330；闭合 6 面现代多面体 POLYHE 平移）
+-- 语义: 仅平移闭合 6 面现代多面体 POLYHE /AIOS-SUITE-T5-POLYHE1（POLPTL 8 共享点 + 6 个 LOOPTS.VXREFS 引用列表，BY E 500 WRT /*），
+--   与第二批 POHE 形成多面体双壁真值对照。
+-- expected_net: modified | restore 搭档: ida_gaps/polyhe_move_restore.mac | 前置: ida_gaps/setup_p3.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-T5-POLYHE-MOVE-APPLY-ALIVE
+/AIOS-SUITE-T5-POLYHE1
+Q REF
+Q NAME
+Q TYPE
+Q POS
+Q POS WRT /*
+BY E 500 WRT /*
+Q POS
+Q POS WRT /*
+SAVEWORK 'AIOS suite T5 ida_gaps/polyhe_move apply: POLYHE1 BY E 500'
+$P SUITE-T5-POLYHE-MOVE-APPLY-DONE
+ALPHA LOG END

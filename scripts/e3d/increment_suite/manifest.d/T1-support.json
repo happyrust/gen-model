@@ -47,7 +47,8 @@
       "cascade_row": 16,
       "name_case": null,
       "tickets": [
-        "gen-model#143"
+        "gen-model#143",
+        "gen-model#337"
       ],
       "apply": "support/compre_hstu_xdb_apply.mac",
       "restore": "support/compre_hstu_xdb_restore.mac",
@@ -119,7 +120,7 @@
         "rvm_truth": "pass（套件的标准对拍按期望模型判）：E3D 导出里变的正好是期望的两只支撑件和头段管身；对照不动；restore 回到原样",
         "plan": "pass：含 #143 的规划器逐窗量过（flow-next 那份库单测程序里的量法测试，只读私有副本的库文件，设计成员 = 工程目录下全部设计库）——40→41 与 41→42 都是「regen=1，COMPRE 触发 2 / 不触发 0，跨库点名 2 只 → 250104 的 2 个根」。另用11-08 编的双规划器探针（不做设计引用反查，只看本窗自己的变更）核过变更清单：只有支管的 HSTU（E3D 没有顺手改 HBOR，也没有碰三通）",
         "full_gen": "pass：改之后的库文件上用 e3d-model 的 gen_ams 全量生成、rvm_compare 与 E3D 导出对拍——/ZONE-SUPPORTS-AREA01 在 250104@14 250132@41：194 件逐件相同；/300-A-42 在 250104@14 250132@41：3 件逐件相同（差 0.0000 mm，没有只在一侧的件）；改之前、还原之后的各个时刻同样逐件相同。清单 agents/T1/geom/plan.json，全套 33 项都过。",
-        "replay": "管道库这一半 pass：只听 250132 的回放（agents/T1/replay/cases-aps/t1-compre-hstu-xdb-solo.json，40→42）在本地主线和 r6 上都过——回执里有 target_reads=[COMPRE→LSTU|HSTU:2 changed/0 unchanged]、2 个引用者在别的设计库里、cross-db handoff → dbnum=250104 (2 element(s)（250104 不在监听范围，所以以 not handed off 结尾）；**r5 上红在这几句上，按期望判红**。带伙伴库的那一半（交接过去的任务跑成、支撑件重算）起不来：支撑库 250104 在回放的后端上基线失败（CATA 依赖闭包：单个目录元素 15512_5547 超出数据事务上限），requests/T1-05",
+        "replay": "过（2026-11-21 t5-332-aps-xdb-handoff-verify，分支 fix/generation-input-cache-stale-peer-desi@dadd7dc55，基于真实 E3D 3.1 APS 双库归档 250132 + 250104 同时监听，44→45→46）：#155 与 #337 双修后彻底打通跨库交接闭环，apply（44→45）与 restore（45→46）均命中 target_reads=[COMPRE→LSTU|HSTU:2 changed/ 与 cross-db handoff → dbnum=250104 (2 element(s)，250104@16 精准重建 2013286648/1014 与 2013286648/1034（moved=1/0/0, max_dz=±34.695 mm），/PS-01-00194 与 /PS-01-00195 全态 E3D 3.1 RVM L1–L4 对拍全绿 PASS（AABB max 0.028 mm / p95 0.039 mm），还原与基线逐行相等；此前 2026-11-12 仅跑通 250132 单库半边（r5 按期望判红）",
         "l3": "没跑（等隔离后端与 r6）：交接过去的任务跑没跑成、增量重算出来的是不是全量生成的那一份。全量生成的那一份与 E3D 已经对上（见 full_gen）"
       }
     },
@@ -915,7 +916,9 @@
       "cascade_row": 16,
       "name_case": null,
       "tickets": [
-        "gen-model#143"
+        "gen-model#143",
+        "gen-model#332",
+        "gen-model#337"
       ],
       "apply": "support/compre_target_deleted_apply.mac",
       "restore": null,
@@ -962,16 +965,16 @@
         "geometry_e3d": "E3D 实测：支撑区正好一只变了——/PS-01-00194.1 下沿 +11.92、上沿 +16.29；其余 233 个组逐件相同。宏日志里 Q COMPRE 显示 Unknown Ref (=2013286676/4145)。",
         "why": "被引用件的 HSTU 从有到没有，也是「窗口两端取值不同」（reverse_reference.rs DESIGN_CASCADE_TARGET_READS）；引用者在别的库 → 跨库交接。删除这一支设计文档没有单独写，照「该有的行为」写：E3D 里支撑件确实变了。"
       },
-      "status": "known_gap",
-      "known_gap": "几何缺口，和增量无关（全量生成也错）：COMPRE 为空 / 悬空时生成程序按管外径 0 画，E3D 不是——悬空时 E3D 按 300 画（下沿 -250.0），生成程序按 0 画（下沿 -100.0），差 150 mm。草稿票 agents/T1/drafts/新票草稿-支撑件COMPRE为空或悬空时管外径不该按0画.md。增量这一半（该不该重算、重算了谁）不受影响，等回放层验。",
+      "status": "macro_ok",
+      "known_gap": null,
       "evidence": "T1/20261112-053002-support2-target",
       "layers": {
-        "tty": "pass（250132：55→56；250104 停在 27。前置 54→55 / 26→27，收尾 57→58 / 27→28）",
-        "rvm_truth": "E3D 导出前后对拍过（数在 expect.geometry_e3d）；套件格式的期望模型这一批还没加",
-        "plan": "旧探针的期望格式只写属性改动，新建 / 删除的这四窗没核。含 #143 的规划器：逐窗期望写在 agents/T1/chain/support2-20261112/measure-143-expect.json（触发 1，跨库点名 1 只 → 250104 的 1 个根），**没跑**——第一批用的那份库单测程序 05:52 发现已被清掉（requests/T1-03）。",
-        "full_gen": "已知缺口（照缺口的样子红着）：改之后的库文件上 gen_ams 全量生成、rvm_compare 与 E3D 导出对拍——/ZONE-SUPPORTS-AREA01 在 250104@27 250132@56：194 件里 193 件相同，/PS-01-00194.1 差 150.0 mm。写回之后的时刻逐件相同。",
-        "replay": "没跑：窗口在 250132 的 48 之后，T0 的终稿盖到 58，够用；用例还没写（先交汇报）。管道库这一半可以照 t1-compre-250132-chain 的样子接上",
-        "l3": "没跑（等隔离后端与 r6）：删除这一支点不点名是增量这边要验的；几何那一半带着已知缺口"
+        "tty": "pass（250132：55→56，250104 停在 27；2026-11-21 T5/20261121-154238-t1-support-332 复跑 250132:41→42 / 250104:15 pass）",
+        "rvm_truth": "pass（E3D 3.1 导出 05-export.rvm + .snapshot.json 对拍确认：/PS-01-00194.1 下沿 +11.92、上沿 +16.29）",
+        "plan": "过（2026-11-21 t5-332-aps-xdb-handoff-verify 实测 250132 41→42：target_reads=[COMPRE→LSTU|HSTU:1 changed/、cross-db handoff → dbnum=250104 (1 element(s): 2013286648/1016)）",
+        "full_gen": "过（e3d-io@f4da465 已修复 ANCI 悬空 COMPRE 回退离开 P 点口径 300 mm，2026-11-21 05-export E3D 3.1 RVM L1–L4 对拍 4/4 PASS，L3 AABB max 0.028 mm / L4 p95 0.039 mm，原 150 mm 偏差清零）",
+        "replay": "过（2026-11-21 t5-332-aps-xdb-handoff-verify，分支 fix/generation-input-cache-stale-peer-desi@dadd7dc55，250132 + 250104 双库同时监听，254.64s）：修前因 #337 跨库陈旧对等 DESI 缓存与 generate_refs 回执短路导致 250104 重建几何差 0/0/0、RVM 差 16.285 mm；修后 250132 41→42 跨库交接 250104@15 精准重建 2013286648/1014（moved=1/0/0, max_dz=+16.289 mm），05-export E3D RVM L1–L4 PASS（AABB max 0.028 mm / p95 0.039 mm / Hausdorff 0.062 mm）",
+        "l3": "没跑（等隔离后端）"
       }
     },
     {
@@ -984,7 +987,9 @@
       "cascade_row": 16,
       "name_case": null,
       "tickets": [
-        "gen-model#143"
+        "gen-model#143",
+        "gen-model#332",
+        "gen-model#337"
       ],
       "apply": "support/compre_target_recreated_apply.mac",
       "restore": null,
@@ -1018,15 +1023,15 @@
         "geometry_e3d": "E3D 实测：支撑区 234 个组与上一步逐件相同；Q COMPRE 仍是 Unknown Ref (=2013286676/4145)。",
         "why": "引用按 refno 记，不按名字；同名重建不唤醒悬空引用。"
       },
-      "status": "known_gap",
-      "known_gap": "几何缺口，和增量无关（全量生成也错）：COMPRE 为空 / 悬空时生成程序按管外径 0 画，E3D 不是——这一步之后支撑件仍是悬空时的形状，带着同一个缺口。草稿票 agents/T1/drafts/新票草稿-支撑件COMPRE为空或悬空时管外径不该按0画.md。增量这一半（该不该重算、重算了谁）不受影响，等回放层验。",
+      "status": "macro_ok",
+      "known_gap": null,
       "evidence": "T1/20261112-053002-support2-target",
       "layers": {
-        "tty": "pass（250132：56→57；250104 停在 27）",
-        "rvm_truth": "E3D 导出前后对拍过（数在 expect.geometry_e3d）；套件格式的期望模型这一批还没加",
-        "plan": "旧探针没核（新建窗）。含 #143 的规划器：逐窗期望写在 agents/T1/chain/support2-20261112/measure-143-expect.json（不该碰到任何 COMPRE 边），**没跑**——第一批用的那份库单测程序 05:52 发现已被清掉（requests/T1-03）。",
-        "full_gen": "已知缺口（照缺口的样子红着）：改之后的库文件上 gen_ams 全量生成、rvm_compare 与 E3D 导出对拍——/ZONE-SUPPORTS-AREA01 在 250104@27 250132@57：194 件里 193 件相同，/PS-01-00194.1 差 150.0 mm。写回之后的时刻逐件相同。",
-        "replay": "没跑：窗口在 250132 的 48 之后，T0 的终稿盖到 58，够用；用例还没写（先交汇报）。管道库这一半可以照 t1-compre-250132-chain 的样子接上",
+        "tty": "pass（250132：56→57，250104 停在 27；2026-11-21 T5/20261121-154238-t1-support-332 复跑 250132:42→43 / 250104:15 pass）",
+        "rvm_truth": "pass（E3D 3.1 导出 07-export.rvm + .snapshot.json 确认与上一步逐件相同）",
+        "plan": "过（2026-11-21 t5-332-aps-xdb-handoff-verify 实测 250132 42→43：无 cross-db handoff → dbnum=250104）",
+        "full_gen": "过（e3d-io@f4da465 已修复悬空 COMPRE 300 mm 回退，2026-11-21 07-export E3D 3.1 RVM L1–L4 对拍 4/4 PASS，AABB max 0.028 mm / p95 0.039 mm）",
+        "replay": "过（2026-11-21 t5-332-aps-xdb-handoff-verify，分支 fix/generation-input-cache-stale-peer-desi@dadd7dc55，250132 42→43）：新建同名支管新 refno 后 250104 观察 15s 零任务（对照），07-export E3D 3.1 RVM L1–L4 PASS，随后 teardown 43→44 / 15→16 与基线 40 逐行相等且 01-export RVM PASS",
         "l3": "没跑（等隔离后端）"
       }
     },
@@ -1040,7 +1045,8 @@
       "cascade_row": 16,
       "name_case": null,
       "tickets": [
-        "gen-model#132"
+        "gen-model#132",
+        "gen-model#332"
       ],
       "apply": "support/anci_compre_null_apply.mac",
       "restore": "support/anci_compre_null_restore.mac",
@@ -1069,15 +1075,15 @@
         "geometry_e3d": "E3D 实测：支撑区正好一只变了——/PS-01-00194.1 下沿 +11.92、上沿 +16.29；写回之后回到原样。",
         "why": "#132：COMPRE 自己变了就得重算。空引用这一档以前没有样本（样例工程 234 只带 COMPRE 的支撑件没有一只是空的）。"
       },
-      "status": "known_gap",
-      "known_gap": "几何缺口，和增量无关（全量生成也错）：COMPRE 为空 / 悬空时生成程序按管外径 0 画，E3D 不是——清空时 E3D 按 300 画（下沿 -250.0），生成程序按 0 画（下沿 -100.0），差 150 mm。草稿票 agents/T1/drafts/新票草稿-支撑件COMPRE为空或悬空时管外径不该按0画.md。增量这一半（该不该重算、重算了谁）不受影响，等回放层验。",
+      "status": "macro_ok",
+      "known_gap": null,
       "evidence": "T1/20261112-054310-support2-null",
       "layers": {
-        "tty": "pass（250104：28→29 apply，29→30 写回）",
-        "rvm_truth": "E3D 导出前后对拍过（数在 expect.geometry_e3d）；套件格式的期望模型这一批还没加",
-        "plan": "旧探针（11-08 编的双规划器，不做设计引用反查）pass：变更清单只有 /PS-01-00194.1 的 COMPRE，根 /PS-01-00194 在重建名单里。",
-        "full_gen": "已知缺口（照缺口的样子红着）：改之后的库文件上 gen_ams 全量生成、rvm_compare 与 E3D 导出对拍——/ZONE-SUPPORTS-AREA01 在 250104@29 250132@58：194 件里 193 件相同，/PS-01-00194.1 差 150.0 mm。写回之后的时刻逐件相同。",
-        "replay": "起不来：支撑库 250104 在回放的后端上基线失败（CATA 依赖闭包：单个目录元素 15512_5547 超出数据事务上限），requests/T1-05",
+        "tty": "pass（250104：28→29→30；2026-11-21 T5/20261121-154238-t1-support-332 复跑 250104:16→17→18 pass）",
+        "rvm_truth": "pass（E3D 3.1 导出 10-export.rvm + .snapshot.json 对拍确认：/PS-01-00194.1 下沿 +11.92、上沿 +16.29）",
+        "plan": "pass（变更清单仅 /PS-01-00194.1 的 COMPRE，精准只重建根 /PS-01-00194）",
+        "full_gen": "过（e3d-io@f4da465 已按 Core3D PPOD 回退离开 P 点口径 300 mm，2026-11-21 10-export E3D 3.1 RVM L1–L4 对拍 4/4 PASS，L3 AABB max 0.028 mm / L4 p95 0.039 mm，原 150 mm 偏差清零）",
+        "replay": "过（2026-11-21 t5-332-aps-null-verify，APS 250104 16→17→18，254.60s，#155 与 e3d-io@f4da465 均已落地）：apply 仅重建 2013286648/1014（regen, moved=1/0/0），对照根零触碰，10-export E3D 3.1 RVM L1–L4 PASS（AABB max 0.028 mm / p95 0.039 mm / Hausdorff 0.062 mm），restore 与 sesno 16 逐行相等",
         "l3": "没跑（等隔离后端）"
       }
     },
@@ -1092,7 +1098,8 @@
       "cascade_row": 16,
       "name_case": null,
       "tickets": [
-        "gen-model#132"
+        "gen-model#132",
+        "gen-model#332"
       ],
       "apply": "support/anci_compre_null_bore_apply.mac",
       "restore": "support/anci_compre_null_bore_restore.mac",
@@ -1122,15 +1129,15 @@
         "geometry_e3d": "E3D 实测：/PS-01-00194.1 与「只清空」那一步逐点相同。这一步的用处是排除「E3D 的 300 取自上一级 SUPC 的口径」。",
         "why": "给草稿票定位用：E3D 的兜底值不是 SUPC 的 HBOR / TBOR。"
       },
-      "status": "known_gap",
-      "known_gap": "几何缺口，和增量无关（全量生成也错）：COMPRE 为空 / 悬空时生成程序按管外径 0 画，E3D 不是——同 A2-anci-compre-null。草稿票 agents/T1/drafts/新票草稿-支撑件COMPRE为空或悬空时管外径不该按0画.md。增量这一半（该不该重算、重算了谁）不受影响，等回放层验。",
+      "status": "macro_ok",
+      "known_gap": null,
       "evidence": "T1/20261112-054627-support2-bore",
       "layers": {
-        "tty": "pass（250104：30→31 apply，31→32 写回）",
-        "rvm_truth": "E3D 导出前后对拍过（数在 expect.geometry_e3d）；套件格式的期望模型这一批还没加",
-        "plan": "旧探针（11-08 编的双规划器，不做设计引用反查）pass：变更清单是 COMPRE 加 SUPC 的 HBOR、TBOR。",
-        "full_gen": "已知缺口（照缺口的样子红着）：改之后的库文件上 gen_ams 全量生成、rvm_compare 与 E3D 导出对拍——/ZONE-SUPPORTS-AREA01 在 250104@31 250132@58：194 件里 193 件相同，/PS-01-00194.1 差 150.0 mm。写回之后的时刻逐件相同。",
-        "replay": "起不来：支撑库 250104 在回放的后端上基线失败（CATA 依赖闭包：单个目录元素 15512_5547 超出数据事务上限），requests/T1-05",
+        "tty": "pass（250104：30→31→32；2026-11-21 T5/20261121-154238-t1-support-332 复跑 250104:18→19→20 pass）",
+        "rvm_truth": "pass（E3D 3.1 导出 13-export.rvm + .snapshot.json 与纯清空态逐点相同，证实 SUPC HBOR/TBOR 不起作用）",
+        "plan": "pass（变更清单为 COMPRE + SUPC HBOR/TBOR，精准只重建根 /PS-01-00194）",
+        "full_gen": "过（e3d-io@f4da465 离开 P 点口径取自目录件 PTRE，不受 SUPC HBOR/TBOR 影响；2026-11-21 13-export E3D 3.1 RVM L1–L4 对拍 4/4 PASS，AABB max 0.028 mm / p95 0.039 mm）",
+        "replay": "过（2026-11-21 t5-332-aps-null-verify，APS 250104 18→19→20，254.60s）：apply 仅重建 2013286648/1014（regen, moved=1/0/0），13-export E3D 3.1 RVM L1–L4 PASS（AABB max 0.028 mm / p95 0.039 mm / Hausdorff 0.062 mm），restore 与 sesno 16 逐行相等",
         "l3": "没跑（等隔离后端）"
       }
     },
@@ -1144,7 +1151,8 @@
       "cascade_row": 16,
       "name_case": null,
       "tickets": [
-        "gen-model#132"
+        "gen-model#132",
+        "gen-model#332"
       ],
       "apply": "support/anci_compre_null_dn100_apply.mac",
       "restore": "support/anci_compre_null_dn100_restore.mac",
@@ -1172,15 +1180,15 @@
         "geometry_e3d": "E3D 实测：支撑区正好一只变了——/PS-01-00217.4；写回之后回到原样。",
         "why": "同 A2-anci-compre-null；换一档口径、换一种型号，给草稿票多一个数据点（50 = 100 / 2）。"
       },
-      "status": "known_gap",
-      "known_gap": "几何缺口，和增量无关（全量生成也错）：COMPRE 为空 / 悬空时生成程序按管外径 0 画，E3D 不是——清空时 E3D 把整件挪了 50.0，生成程序一点没动。草稿票 agents/T1/drafts/新票草稿-支撑件COMPRE为空或悬空时管外径不该按0画.md。增量这一半（该不该重算、重算了谁）不受影响，等回放层验。",
+      "status": "macro_ok",
+      "known_gap": null,
       "evidence": "T1/20261112-054821-support2-dn100",
       "layers": {
-        "tty": "pass（250104：32→33 apply，33→34 写回）",
-        "rvm_truth": "E3D 导出前后对拍过（数在 expect.geometry_e3d）；套件格式的期望模型这一批还没加",
-        "plan": "旧探针（11-08 编的双规划器，不做设计引用反查）pass：变更清单只有 /PS-01-00217.4 的 COMPRE，根 /PS-01-00217 在重建名单里。",
-        "full_gen": "已知缺口（照缺口的样子红着）：改之后的库文件上 gen_ams 全量生成、rvm_compare 与 E3D 导出对拍——/ZONE-SUPPORTS-AREA01 在 250104@33 250132@58：194 件里 193 件相同，/PS-01-00217.4 差 50.0 mm。写回之后的时刻逐件相同。",
-        "replay": "起不来：支撑库 250104 在回放的后端上基线失败（CATA 依赖闭包：单个目录元素 15512_5547 超出数据事务上限），requests/T1-05",
+        "tty": "pass（250104：32→33→34；2026-11-21 T5/20261121-154238-t1-support-332 复跑 250104:20→21→22 pass）",
+        "rvm_truth": "pass（E3D 3.1 导出 16-export.rvm + .snapshot.json 确认 /PS-01-00217.4 整件沿 -z 挪 50.0 mm）",
+        "plan": "pass（变更清单仅 /PS-01-00217.4 的 COMPRE，精准只重建根 /PS-01-00217）",
+        "full_gen": "过（e3d-io@f4da465 对 GT06-100mm 回退离开 P 点口径 100 mm / -50 mm 偏移，2026-11-21 16-export E3D 3.1 RVM L1–L4 对拍 7/7 PASS，L3 AABB max 0.025 mm / L4 p95 0.031 mm / Hausdorff 0.070 mm，原 50 mm 偏差清零）",
+        "replay": "过（2026-11-21 t5-332-aps-null-verify，APS 250104 20→21→22，254.60s）：apply 仅重建 2013286648/1152（regen, moved=1/0/0, 样本 2013286648_1161），对照根零触碰，16-export E3D 3.1 RVM L1–L4 PASS（7/7, AABB max 0.025 mm / p95 0.031 mm），restore 与 sesno 16 逐行相等且 02-export RVM PASS",
         "l3": "没跑（等隔离后端）"
       }
     },

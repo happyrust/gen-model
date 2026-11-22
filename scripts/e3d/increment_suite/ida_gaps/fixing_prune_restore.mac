@@ -1,0 +1,69 @@
+-- restore 搭档: ida_gaps/fixing_prune_apply.mac | 删掉重建 STRU /AIOS-SUITE-T5-PRUNE 并补名（复原 GENSEC->JLDATU->PLDATU->FIXING）
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-T5-FIXING-PRUNE-RESTORE-ALIVE
+/AIOS-SUITE-T5-PRUNE
+DELETE STRU
+/AIOS-SUITE-T5-IDA-Z
+NEW STRU /AIOS-SUITE-T5-PRUNE
+COPY /SUPPORT/FRAMES/BS/CT01/4
+POS E 156000 N 44000 U 0
+ORI Y IS N AND Z IS U
+/AIOS-SUITE-T5-PRUNE
+!n0 = !!CE.NAME
+!l1 = !!CE.MEMBERS
+!i1 = 0
+DO !e1 VALUES !l1
+  !!CE = !e1
+  !i1 = !i1 + 1
+  !t1 = !!CE.TYPE
+  !c1 = !t1.Substring(1,2)
+  !n1 = '$!n0-$!c1$!i1'
+  NAME $!n1
+  !l2 = !!CE.MEMBERS
+  !i2 = 0
+  DO !e2 VALUES !l2
+    !!CE = !e2
+    !i2 = !i2 + 1
+    !t2 = !!CE.TYPE
+    !c2 = !t2.Substring(1,2)
+    !n2 = '$!n1-$!c2$!i2'
+    NAME $!n2
+    !l3 = !!CE.MEMBERS
+    !i3 = 0
+    DO !e3 VALUES !l3
+      !!CE = !e3
+      !i3 = !i3 + 1
+      !t3 = !!CE.TYPE
+      !c3 = !t3.Substring(1,2)
+      !n3 = '$!n2-$!c3$!i3'
+      NAME $!n3
+      !l4 = !!CE.MEMBERS
+      !i4 = 0
+      DO !e4 VALUES !l4
+        !!CE = !e4
+        !i4 = !i4 + 1
+        !t4 = !!CE.TYPE
+        !c4 = !t4.Substring(1,2)
+        !n4 = '$!n3-$!c4$!i4'
+        NAME $!n4
+        !l5 = !!CE.MEMBERS
+        !i5 = 0
+        DO !e5 VALUES !l5
+          !!CE = !e5
+          !i5 = !i5 + 1
+          !t5 = !!CE.TYPE
+          !c5 = !t5.Substring(1,2)
+          !n5 = '$!n4-$!c5$!i5'
+          NAME $!n5
+        ENDDO
+      ENDDO
+    ENDDO
+  ENDDO
+ENDDO
+/AIOS-SUITE-T5-PRUNE-FR1-GE2-JL1-PL1-FI1
+Q REF
+Q NAME
+Q CREF
+SAVEWORK 'AIOS suite T5 ida_gaps/fixing_prune restore: STRU PRUNE recreated from /SUPPORT/FRAMES/BS/CT01/4'
+$P SUITE-T5-FIXING-PRUNE-RESTORE-DONE
+ALPHA LOG END

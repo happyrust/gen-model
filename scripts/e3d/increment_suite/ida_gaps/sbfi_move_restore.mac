@@ -1,0 +1,10 @@
+-- restore 搭档: ida_gaps/sbfi_move_apply.mac | 还原 SBFI-1 Delposition 至 E 0 N 0 U 0
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-T5-SBFI-MOVE-RESTORE-ALIVE
+/AIOS-SUITE-T5-CMPF-C1-SB1
+DELP E 0 N 0 U 0
+Q DELP
+Q POS WRT /*
+SAVEWORK 'AIOS suite T5 ida_gaps/sbfi_move restore: SBFI-1 DELP U 300 -> 0'
+$P SUITE-T5-SBFI-MOVE-RESTORE-DONE
+ALPHA LOG END
