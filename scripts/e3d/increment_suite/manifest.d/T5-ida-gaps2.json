@@ -1,0 +1,366 @@
+{
+    "version":  1,
+    "owner":  "T5",
+    "topic":  "ida-gaps2",
+    "copy":  "ams",
+    "mdb":  "/ALL",
+    "sites":  [
+                  "/AIOS-SUITE-T5-P2"
+              ],
+    "setup":  [
+                  "ida_gaps/setup_p2.mac"
+              ],
+    "teardown":  [
+                     "ida_gaps/teardown_p2.mac"
+                 ],
+    "description":  "第二批逆向缺口与真实语料增量测试（2026-11-20，见 GitHub #328/#330）：覆盖 #330 闭合 6 面多面体 POHE 平移与顶面 POIN 顶点位移（检验 POHE 刚体排除口径与 POIN-\u003ePOGO-\u003ePOHE 跨两层网格重算），以及真实目录 /GW-HOLE-GW 的 GWALL -\u003e CMPF -\u003e SBFI 沿墙水平移位、跨两层 DESP 变更与 E3D 2D 基准平面无几何影响对照（CMPF 竖向 U / SBFI.DELP 竖向偏移）。全部使用 run-owned 自建/副本元素，已于 2026-11-20 在 AMS 私有副本 E3D 3.1 TTY 全量跑通并导出三态 RVM 真值，已归档 db8000 终稿（sesno 1199 / 1217 / 1227）。",
+    "cases":  [
+                  {
+                      "id":  "D2-pohe-move",
+                      "situation":  "用户仅平移闭合 6 面多面体 POHE（BY E 500 WRT /*），不动其下任何 POGO/POIN 与同区对照元素，然后保存；再写回局部原点并保存。",
+                      "change_types":  [
+                                           "CT-D2",
+                                           "CT-A3"
+                                       ],
+                      "tickets":  [
+                                      "gen-model#330",
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/pohe_move_apply.mac",
+                      "restore":  "ida_gaps/pohe_move_restore.mac",
+                      "db":  8000,
+                      "expected_net":  "modified",
+                      "expect":  {
+                                     "sessions":  {
+                                                      "8000":  "apply 1174→1176，restore 1177→1179"
+                                                  },
+                                     "changed":  [
+                                                     "/AIOS-SUITE-T5-POHE1 位置：局部 E 0 -\u003e E 500（世界 E 172000 -\u003e E 172500）"
+                                                 ],
+                                     "rebuild":  [
+                                                     "/AIOS-SUITE-T5-POHE1（Core3D.dll EVALAT 0x1022C679 对 POHE 强制 cls=4，#330 刚体便宜路排除口径实测）"
+                                                 ],
+                                     "remove":  [
+
+                                                ],
+                                     "untouched":  [
+                                                       "/AIOS-SUITE-T5-P2-CTRL-BOX",
+                                                       "/AIOS-SUITE-T5-CMPF-GW1",
+                                                       "/AIOS-SUITE-T5-CMPF-C1-SB1"
+                                                   ],
+                                     "geometry":  "E3D 实测（export 02/04/06，12 成员全解析）：仅 /AIOS-SUITE-T5-POHE1 6 个 FacetGroup 整体 dAABB=(+500.00, 0.00, 0.00, +500.00, 0.00, 0.00)，其余 11 成员 0 变化；restore 后全 12 成员 0.00 mm 差异。",
+                                     "why":  "Core3D.dll EVALAT 0x1022C679 在刚体便宜路里显式排除 POHE；#330 指出全仓缺 POHE 增量真值与刚体排除回归用例。"
+                                 },
+                      "status":  "macro_ok",
+                      "known_gap":  null,
+                      "evidence":  "T5/20261120-194451-t5-p2-4cases-rvm",
+                      "layers":  {
+                                     "tty":  "pass（8000: apply 1174→1176, restore 1177→1179）",
+                                     "rvm_truth":  "pass（export 02/04/06：仅 POHE1 +500.00 E，restore 0.00 mm）",
+                                     "replay":  "过（2026-11-21 t5-330-p2-pohe-verify，分支 fix/rigid-motion-evalat-exclusions-330@c2686c75b：1174→1186 连跑 D2-pohe-move + D2-pohe-vertex-move + 02/04/06/08/10 五态 E3D 3.1 RVM 表面对拍全绿 PASS，358.9s；POHE 平移精准拒绝刚体走 regen、aabb_shift=[±500,0,0]，还原与 1174 逐行相等）",
+                                     "l3":  "已知缺口（0.1.46 隔离后端 1181→1183 曾复现 #330 误走 transform；已在分支 c2686c75b 修复并经 L2 + 5 态 RVM 由红转绿验证）"
+                                 }
+                  },
+                  {
+                      "id":  "D2-pohe-vertex-move",
+                      "situation":  "用户不动 POHE 自身属性，只将闭合 6 面 POHE 顶面（Z=600）全部 POIN 顶点上抬 300 mm（BY U 300），然后保存；再下移 300 mm 还原并保存。",
+                      "change_types":  [
+                                           "CT-D2",
+                                           "CT-A4",
+                                           "CT-D4"
+                                       ],
+                      "tickets":  [
+                                      "gen-model#330",
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/pohe_vertex_apply.mac",
+                      "restore":  "ida_gaps/pohe_vertex_restore.mac",
+                      "db":  8000,
+                      "expected_net":  "modified",
+                      "expect":  {
+                                     "sessions":  {
+                                                      "8000":  "apply 1180→1182，restore 1183→1185"
+                                                  },
+                                     "changed":  [
+                                                     "/AIOS-SUITE-T5-POHE1 顶面 F2-P1..P4 及 4 侧面顶边点 F3..F6-P3/P4 的 POS：U 600 -\u003e U 900"
+                                                 ],
+                                     "rebuild":  [
+                                                     "/AIOS-SUITE-T5-POHE1（仅动两层下子点 POIN，宿主 POHE 6 个面必须重算网格）"
+                                                 ],
+                                     "remove":  [
+
+                                                ],
+                                     "untouched":  [
+                                                       "/AIOS-SUITE-T5-P2-CTRL-BOX",
+                                                       "/AIOS-SUITE-T5-CMPF-GW1",
+                                                       "/AIOS-SUITE-T5-CMPF-C1-SB1"
+                                                   ],
+                                     "geometry":  "E3D 实测（export 06/08/10，12 成员全解析）：仅 /AIOS-SUITE-T5-POHE1 变更 dAABB=(0.00, 0.00, 0.00, 0.00, 0.00, +300.00)（高 600→900 mm），其余 11 成员 0 变化；restore 后 0.00 mm 差异。",
+                                     "why":  "验证多面体两层子点（POIN -\u003e POGO -\u003e POHE）改动向宿主 POHE 的几何级联，补齐 #330 网格形态变化覆盖。"
+                                 },
+                      "status":  "macro_ok",
+                      "known_gap":  null,
+                      "evidence":  "T5/20261120-194451-t5-p2-4cases-rvm",
+                      "layers":  {
+                                     "tty":  "pass（8000: apply 1180→1182, restore 1183→1185）",
+                                     "rvm_truth":  "pass（export 06/08/10：仅 POHE1 z_max +300.00 mm，restore 0.00 mm）",
+                                     "replay":  "过（主线 96a8c4d57 实跑 t5-p2-green-verify 1180→1186 + 06/08/10-export 三态 E3D RVM 表面对拍通过）",
+                                     "l3":  "过（0.1.46 隔离后端实时跟库 1182→1184：仅改顶面 12 个 POIN，属主 EQUI 24384/33629 走 regen，拒绝刚体 anchor is profile/path data POIN rule S）"
+                                 }
+                  },
+                  {
+                      "id":  "D3-cmpf-xy-move",
+                      "situation":  "真实 /GW-HOLE-GW 墙面开孔组合件挂在 GWALL 下；用户不动宿主 GWALL 与孙级 SBFI 属性，只沿墙面水平方向平移中间节点 CMPF（BY E 285 S 94 WRT /*），然后保存；再写回原位并保存。",
+                      "change_types":  [
+                                           "CT-D3",
+                                           "CT-A3"
+                                       ],
+                      "tickets":  [
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/cmpf_xy_move_apply.mac",
+                      "restore":  "ida_gaps/cmpf_xy_move_restore.mac",
+                      "db":  8000,
+                      "expected_net":  "modified",
+                      "expect":  {
+                                     "sessions":  {
+                                                      "8000":  "apply 1220→1222，restore 1223→1225"
+                                                  },
+                                     "changed":  [
+                                                     "/AIOS-SUITE-T5-CMPF-C1 位置：世界 E 5176 N 15614 D 20 -\u003e E 5461 N 15520 D 20（BY E 285 S 94 WRT /*）"
+                                                 ],
+                                     "rebuild":  [
+                                                     "/AIOS-SUITE-T5-CMPF-GW1（宿主墙面负实体开孔随 CMPF 沿墙面平移）",
+                                                     "/AIOS-SUITE-T5-CMPF-C1-SB1（下挂开孔框几何随 CMPF 精确平移 +285 E, -94 N）"
+                                                 ],
+                                     "remove":  [
+
+                                                ],
+                                     "untouched":  [
+                                                       "/AIOS-SUITE-T5-P2-CTRL-BOX",
+                                                       "/AIOS-SUITE-T5-POHE1"
+                                                   ],
+                                     "geometry":  "E3D 实测（export 02/04/06，12 成员全解析）：/AIOS-SUITE-T5-CMPF-C1-SB1 世界坐标与 RVM 同步平移 dAABB=(+285.00, -94.00, 0.00, +285.00, -94.00, 0.00)，GWALL 外盒不变但墙内布尔开孔随动；restore 后全 12 成员 0.00 mm 差异。",
+                                     "why":  "补齐真实目录 /GW-HOLE-GW 的 GWALL -\u003e CMPF -\u003e SBFI 沿墙水平位移三态 RVM 真值。"
+                                 },
+                      "status":  "macro_ok",
+                      "known_gap":  null,
+                      "evidence":  "T5/20261120-195708-t5-p2-cmpf-xy-move-rvm",
+                      "layers":  {
+                                     "tty":  "pass（8000: apply 1220→1222, restore 1223→1225）",
+                                     "rvm_truth":  "pass（export 02/04/06：SBFI dAABB=(+285,-94,0)，restore 0.00 mm）",
+                                     "replay":  "过（主线 96a8c4d57 实跑 t5-ida-gaps-p2-cmpf-xy 全 7 步 + 3 份 E3D RVM 表面对拍 + teardown 通过，11/11，349.1s）",
+                                     "l3":  "过（0.1.46 隔离后端实时跟库 1184→1186：沿墙平移 CMPF，宿主 STRU/FRMW 走 regen，拒绝刚体 owner GWALL consumes its members）"
+                                 }
+                  },
+                  {
+                      "id":  "D3-cmpf-sbfi-desp",
+                      "situation":  "用户不动宿主 GWALL 与中间父级 CMPF，仅修改下挂 SBFI 的设计参数 DESP（开孔高 124-\u003e300 mm、宽 1000-\u003e1400 mm），然后保存；再写回原 DESP 并保存。",
+                      "change_types":  [
+                                           "CT-D3",
+                                           "CT-A4"
+                                       ],
+                      "tickets":  [
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/cmpf_sbfi_desp_apply.mac",
+                      "restore":  "ida_gaps/cmpf_sbfi_desp_restore.mac",
+                      "db":  8000,
+                      "expected_net":  "modified",
+                      "expect":  {
+                                     "sessions":  {
+                                                      "8000":  "apply 1192→1194，restore 1195→1197"
+                                                  },
+                                     "changed":  [
+                                                     "/AIOS-SUITE-T5-CMPF-C1-SB1 DESP：100 124 12 1000 0 0 1400 2220 0 0 -\u003e 100 300 12 1400 0 0 1400 2220 0 0"
+                                                 ],
+                                     "rebuild":  [
+                                                     "/AIOS-SUITE-T5-CMPF-GW1（跨两层 SBFI -\u003e CMPF -\u003e GWALL 负实体开孔布尔网格重算）",
+                                                     "/AIOS-SUITE-T5-CMPF-C1-SB1（自身开孔框几何同步放大）"
+                                                 ],
+                                     "remove":  [
+
+                                                ],
+                                     "untouched":  [
+                                                       "/AIOS-SUITE-T5-P2-CTRL-BOX",
+                                                       "/AIOS-SUITE-T5-POHE1"
+                                                   ],
+                                     "geometry":  "E3D 实测（export 14/16/18，12 成员全解析）：/AIOS-SUITE-T5-CMPF-C1-SB1 网格 p34c36v160→p50c52v240、dAABB=(-83.53, -27.69, -88.00, +209.40, +407.37, +88.00)；宿主 /AIOS-SUITE-T5-CMPF-GW1 外盒不变但真实布尔开孔网格 p37c39v214→p41c43v238；restore 后全 12 成员 0 差异。",
+                                     "why":  "检验仅修改孙级 SBFI.DESP（不动宿主 GWALL 和父级 CMPF）时，跨两层向宿主取刀与布尔重建的增量语义。"
+                                 },
+                      "status":  "macro_ok",
+                      "known_gap":  null,
+                      "evidence":  "T5/20261120-194451-t5-p2-4cases-rvm",
+                      "layers":  {
+                                     "tty":  "pass（8000: apply 1192→1194, restore 1195→1197）",
+                                     "rvm_truth":  "pass（export 14/16/18：SBFI p34→p50 且宿主 GWALL p37→p41，restore 0 差异）",
+                                     "replay":  "过（主线 96a8c4d57 实跑 t5-p2-only-desp 1192→1199 + 14/16/18-export 三态 E3D RVM 表面对拍 + teardown 通过，11/11，289.8s）",
+                                     "l3":  "过（0.1.46 隔离后端实时跟库 1183→1185：仅改孙级 SBFI.DESP，宿主 STRU/FRMW 均走 regen，拒绝刚体 DESP/SPAMAP/UNIPAR 变了）"
+                                 }
+                  },
+                  {
+                      "id":  "D3-cmpf-z-noop",
+                      "situation":  "真实 /GW-HOLE-GW 墙面开孔组合件挂在 GWALL 下；用户仅改中间节点 CMPF 的竖向分量（BY U 300 WRT /*，不改水平 XY 与 SBFI.DESP[8] 标高），然后保存；再写回并保存。",
+                      "change_types":  [
+                                           "CT-D3",
+                                           "CT-A3"
+                                       ],
+                      "tickets":  [
+                                      "e3d-model#89",
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/cmpf_move_apply.mac",
+                      "restore":  "ida_gaps/cmpf_move_restore.mac",
+                      "db":  8000,
+                      "expected_net":  "unchanged",
+                      "expect":  {
+                                     "sessions":  {
+                                                      "8000":  "apply 1186→1188，restore 1189→1191"
+                                                  },
+                                     "changed":  [
+                                                     "/AIOS-SUITE-T5-CMPF-C1 POS：局部 U 0 -\u003e U 300（世界 D 20 -\u003e U 280），但名下 SBFI 世界坐标仍为 E 5176 N 15614 D 20"
+                                                 ],
+                                     "rebuild":  [
+
+                                                 ],
+                                     "remove":  [
+
+                                                ],
+                                     "untouched":  [
+                                                       "/AIOS-SUITE-T5-P2-CTRL-BOX",
+                                                       "/AIOS-SUITE-T5-POHE1",
+                                                       "/AIOS-SUITE-T5-CMPF-GW1",
+                                                       "/AIOS-SUITE-T5-CMPF-C1-SB1"
+                                                   ],
+                                     "geometry":  "E3D 实测（export 10/12/14，12 成员全解析）：前/后/还原全 12 成员 0.00 mm 且 0 网格差异。对照 D3-cmpf-xy-move 证实：E3D 中 GWALL 仅取 CMPF 在墙基 2D XY 平面上的投影，开孔标高由 SBFI.DESP[8] 控制，单改 CMPF 的 Z 分量不影响几何。",
+                                     "why":  "E3D 实证真值对照：防止增量或建模器把 CMPF.POS.Z 错误叠加到 SBFI/GWALL 开孔高度上。"
+                                 },
+                      "status":  "macro_ok",
+                      "known_gap":  null,
+                      "evidence":  "T5/20261120-194451-t5-p2-4cases-rvm",
+                      "layers":  {
+                                     "tty":  "pass（8000: apply 1186→1188, restore 1189→1191；CMPF Z 变但 SBFI 世界坐标不变）",
+                                     "rvm_truth":  "pass（export 10/12/14：全 12 成员 0 差异）",
+                                     "replay":  "过（a10328189 + e3d-model@f030a0c 实跑 t5-p2-sbfi-desp-verify 1186→1199 + 10/12/14/16/18-export 五态 E3D RVM 表面对拍 + teardown 通过，11/11，414.4s；1187 moved/added/removed=0/0/0，12-export L3 平移最大 0.000 mm / L4 p95 & Hausdorff 最大 0.016 mm，e3d-model#89 端到端由红转绿）",
+                                     "l3":  "过（0.1.46 隔离后端实时跟库 1186→1188：保守走 STRU/FRMW regen 超集，拒绝刚体 owner GWALL consumes its members）"
+                                 }
+                  },
+                  {
+                      "id":  "D3-sbfi-delp-noop",
+                      "situation":  "真实 /GW-HOLE-GW 下用户仅修改孙级 SBFI 的 Delposition（DELP E 0 N 0 U 0 -\u003e DELP E 0 N 0 U 300），不动 CMPF 水平坐标与 DESP[8]，然后保存；再改回 DELP 0 并保存。",
+                      "change_types":  [
+                                           "CT-D3",
+                                           "CT-A3"
+                                       ],
+                      "tickets":  [
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/sbfi_move_apply.mac",
+                      "restore":  "ida_gaps/sbfi_move_restore.mac",
+                      "db":  8000,
+                      "expected_net":  "unchanged",
+                      "expect":  {
+                                     "sessions":  {
+                                                      "8000":  "apply 1210→1212，restore 1213→1215"
+                                                  },
+                                     "changed":  [
+                                                     "/AIOS-SUITE-T5-CMPF-C1-SB1 DELP：E 0 N 0 U 0 -\u003e E 0 N 0 U 300（世界 POS 仍为 E 5176 N 15614 D 20）"
+                                                 ],
+                                     "rebuild":  [
+
+                                                 ],
+                                     "remove":  [
+
+                                                ],
+                                     "untouched":  [
+                                                       "/AIOS-SUITE-T5-P2-CTRL-BOX",
+                                                       "/AIOS-SUITE-T5-POHE1",
+                                                       "/AIOS-SUITE-T5-CMPF-GW1",
+                                                       "/AIOS-SUITE-T5-CMPF-C1-SB1"
+                                                   ],
+                                     "geometry":  "E3D 实测（export 02/04/06，12 成员全解析）：SBFI 无 POS 属性，仅改 DELP.U 0→300 会落库（+2 会话），但 /GW-HOLE-GW 元件库不消耗 DELP.U，全 12 成员 0.00 mm 且 0 网格差异。",
+                                     "why":  "E3D 实证真值对照：与 D3-cmpf-xy-move、D3-cmpf-sbfi-desp 共同标定 /GW-HOLE-GW 真实有效几何驱动参数边界。"
+                                 },
+                      "status":  "macro_ok",
+                      "known_gap":  null,
+                      "evidence":  "T5/20261120-195435-t5-p2-sbfi-delp-rvm",
+                      "layers":  {
+                                     "tty":  "pass（8000: apply 1210→1212, restore 1213→1215）",
+                                     "rvm_truth":  "pass（export 02/04/06：全 12 成员 0 差异）",
+                                     "replay":  "过（主线 96a8c4d57 实跑 t5-ida-gaps-p2-sbfi-delp 全 7 步 + 3 份 E3D RVM 表面对拍 + teardown 通过，11/11，351.1s）",
+                                     "l3":  "过（0.1.46 隔离后端实时跟库 1188→1190：保守走 STRU/FRMW regen 超集，拒绝刚体 AttributesModified DELP 变了）"
+                                 }
+                  }
+              ],
+    "replay_windows":  {
+                           "note":  "复用 T5 第二批终稿 ams8000_0001.sesno1199 直接切窗，覆盖多面体与跨两层开孔布尔的跨会话净抵消并窗（CT-W2）。",
+                           "windows":  [
+                                           {
+                                               "id":  "W2-pohe-roundtrip-merged",
+                                               "shape":  "闭合 6 面 POHE 平移 +500 E 再写回局部原点，两次保存并成一窗（净效果为零）",
+                                               "from":  "ida_gaps/pohe_move_apply.mac",
+                                               "to":  "ida_gaps/pohe_move_restore.mac",
+                                               "change_types":  [
+                                                                    "CT-W2",
+                                                                    "CT-D2",
+                                                                    "CT-A3"
+                                                                ],
+                                               "tickets":  [
+                                                               "gen-model#330",
+                                                               "gen-model#328"
+                                                           ],
+                                               "expect":  {
+                                                              "sessions":  {
+                                                                               "8000":  "1174 → 1180（跨 apply 1175 与 restore 1178 并窗）"
+                                                                           },
+                                                              "rebuild":  [
+
+                                                                          ],
+                                                              "remove":  [
+
+                                                                         ],
+                                                              "untouched":  [
+                                                                                "/AIOS-SUITE-T5-P2-CTRL-BOX",
+                                                                                "/AIOS-SUITE-T5-POHE1",
+                                                                                "/AIOS-SUITE-T5-CMPF-GW1"
+                                                                            ],
+                                                              "why":  "POHE1 移位后再写回局部原点，净窗口两端属性完全一致，验证 #330 多面体在跨会话净抵消窗下与基线 0 差异。"
+                                                          },
+                                               "status":  "macro_ok"
+                                           },
+                                           {
+                                               "id":  "W2-cmpf-desp-roundtrip-merged",
+                                               "shape":  "仅修改孙级 SBFI.DESP 放大开孔再写回原值，两次保存并成一窗（净效果为零）",
+                                               "from":  "ida_gaps/cmpf_sbfi_desp_apply.mac",
+                                               "to":  "ida_gaps/cmpf_sbfi_desp_restore.mac",
+                                               "change_types":  [
+                                                                    "CT-W2",
+                                                                    "CT-D3",
+                                                                    "CT-A4"
+                                                                ],
+                                               "tickets":  [
+                                                               "gen-model#328"
+                                                           ],
+                                               "expect":  {
+                                                              "sessions":  {
+                                                                               "8000":  "1192 → 1198（跨 apply 1193 与 restore 1196 并窗）"
+                                                                           },
+                                                              "rebuild":  [
+
+                                                                          ],
+                                                              "remove":  [
+
+                                                                         ],
+                                                              "untouched":  [
+                                                                                "/AIOS-SUITE-T5-P2-CTRL-BOX",
+                                                                                "/AIOS-SUITE-T5-POHE1",
+                                                                                "/AIOS-SUITE-T5-CMPF-GW1",
+                                                                                "/AIOS-SUITE-T5-CMPF-C1-SB1"
+                                                                            ],
+                                                              "why":  "SBFI.DESP 124×1000→300×1400→124×1000 净抵消后，跨两层宿主 GWALL 布尔网格（p37c39v214）与 SBFI 均与基线完全相等。"
+                                                          },
+                                               "status":  "macro_ok"
+                                           }
+                                       ]
+                       }
+}

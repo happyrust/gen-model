@@ -967,6 +967,8 @@ impl Worker {
                 self.notice(NoticeKind::Info, "增量更新", "真实模式下用「增量同步」开关：开 = 后端处理文件变化，关 = 先攒着不处理。");
             }
             Command::InjectFault(_) | Command::Fixture(_) => {}
+            // 直连没有服务守护：快照里不带，界面上不出开关和恢复
+            Command::SetWatchdog(_) | Command::ResumeWatchdog(_) => {}
         }
     }
 
@@ -2084,6 +2086,7 @@ impl Poller {
             guard: cfg.guard,
             backend_exe_note: backend_json.as_ref().map(|j| j.get("version").text()).filter(|v| !v.is_empty()).map(|v| format!("{v}（离线包）")).unwrap_or_else(|| "离线包".into()),
             services,
+            watchdog: None,
         };
         self.send(UiEvent::Snapshot(Box::new(snap)));
 

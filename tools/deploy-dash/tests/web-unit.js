@@ -2113,6 +2113,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
 {
   const gc = vm.createContext({});
   vm.runInContext(grab(read('f3-site.js'), 'siteCreateGate'), gc);
+  vm.runInContext(grab(read('c2-status.js'), 'siteNameOf'), gc);
   const gate = (st, info) => JSON.stringify(gc.siteCreateGate(st, info));
   const unknown = '{"ok":false,"reason":"unknown"}';
   const multi = { schema: 1, caps: ['rooms', 'sites.v1'] };
@@ -2120,15 +2121,17 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   eq('站点闸门 还没配置过、代理会管多个站点：还是先做首次配置', gate({ stack: { name: '', first_run: true } }, multi), '{"ok":true,"mode":"first"}');
   eq('站点闸门 已有站点、代理会管多个站点：放行，新建站点', gate({ stack: { name: 'YCYK', first_run: false, config_valid: true } }, multi), '{"ok":true,"mode":"new"}');
   eq('站点闸门 已有站点、能力表里没有 sites.v1：拦下', gate({ stack: { name: 'YCYK', first_run: false } }, { schema: 1, caps: ['rooms'] }),
-    '{"ok":false,"reason":"configured","stackName":"YCYK"}');
+    '{"ok":false,"reason":"configured","siteName":"YCYK"}');
   eq('站点闸门 已有站点、能力表不是数组：拦下', gate({ stack: { name: 'YCYK', first_run: false } }, { schema: 1, caps: 'sites.v1' }),
-    '{"ok":false,"reason":"configured","stackName":"YCYK"}');
+    '{"ok":false,"reason":"configured","siteName":"YCYK"}');
   eq('站点闸门 状态读不懂、代理会管多个站点：照样不放行', gate({ stack: { name: 'YCYK' } }, multi), unknown);
   eq('站点闸门 已有站点：拦下，带出现有站点的名字', gate({ stack: { name: 'YCYK', first_run: false, config_valid: true } }),
-    '{"ok":false,"reason":"configured","stackName":"YCYK"}');
+    '{"ok":false,"reason":"configured","siteName":"YCYK"}');
+  eq('站点闸门 已有站点、工程名和 [stack] name 不同：名字用工程名（和顶栏、站点清单一致）',
+    gate({ stack: { name: 'plant-stack', first_run: false }, project: { name: 'AvevaMarineSample' } }), '{"ok":false,"reason":"configured","siteName":"AvevaMarineSample"}');
   eq('站点闸门 已有站点但配置不合法：照样拦下', gate({ stack: { name: 'YCYK', first_run: false, config_valid: false } }),
-    '{"ok":false,"reason":"configured","stackName":"YCYK"}');
-  eq('站点闸门 已有站点、没报名字：名字给空串', gate({ stack: { first_run: false } }), '{"ok":false,"reason":"configured","stackName":""}');
+    '{"ok":false,"reason":"configured","siteName":"YCYK"}');
+  eq('站点闸门 已有站点、没报名字：名字给空串', gate({ stack: { first_run: false } }), '{"ok":false,"reason":"configured","siteName":""}');
   eq('站点闸门 没取到状态', gate(null), unknown);
   eq('站点闸门 状态里没有 stack', gate({ schema: 1, services: [] }), unknown);
   eq('站点闸门 stack 不是对象', gate({ stack: 'local-site' }), unknown);
@@ -2249,6 +2252,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   });
   vm.runInContext(grab(read('f2-config.js'), 'isLocalServiceRunning'), sc);
   vm.runInContext(grab(read('c1-core.js'), 'fmtFileSize'), sc);
+  vm.runInContext(grab(read('c2-status.js'), 'siteNameOf'), sc);
   for (const name of ['getSiteTarget', 'siteCreateGate', 'siteGateNow', 'readSiteGate', 'renderSiteGate', 'renderSiteStage', 'siteGateGoConfig', 'siteGateGoImport', 'setSiteRooms',
     'fillSiteFormFromConfig', 'fillSiteFormFromDefaults', 'renderSiteDefaults', 'readSiteDefaults', 'connectSiteTarget', 'openSiteModal', 'closeSiteModal', 'readSiteServices',
     'createAndStartSite', 'siteCreateSummary', 'createNewSite', 'siteJobActive', 'renderSiteJob', 'followSiteJob', 'resumeSiteJob', 'cancelSiteCreate', 'finishSiteJob',
@@ -2275,7 +2279,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     eq('站点向导 已有站点 打开：出说明，表单不显示，不能提交', view(), '表单不显示|这台服务器已经有站点了|不能提交');
     eq('站点向导 已有站点 打开：说明写明哪台服务器、现有站点叫什么', note().startsWith('10.0.0.5:8600 上已经有站点「YCYK」。'), true);
     eq('站点向导 已有站点 打开：说的是那台的代理版本旧、升级后能再建，不说只能有一个',
-      [note().includes('它上面的代理还不能在同一台机器上管几个站点（版本较旧）'), note().includes('升级到新版本以后，就能从这里再建站点'), note().includes('只能有一个'), note().includes('还没上线')].join('|'),
+      [note().includes('它上面的面板服务还不能在同一台机器上管几个站点（版本较旧）'), note().includes('升级到新版本以后，就能从这里再建站点'), note().includes('只能有一个'), note().includes('还没上线')].join('|'),
       'true|true|false|false');
     eq('站点向导 已有站点 打开：标题和按钮还是原来的字', el('site-modal-title').textContent + '|' + el('btn-create-site').textContent, '创建站点|创建站点并启动');
     eq('站点向导 已有站点 打开：是当前服务器，给「去设置」', el('site-gate-config').classList.contains('hidden'), false);
@@ -2738,6 +2742,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   });
   vm.runInContext(grab(read('c0-servers.js'), 'normalizeServerBase'), sx);
   vm.runInContext(grab(core, 'sitePath'), sx);
+  vm.runInContext(grab(core, 'authFailText'), sx);
   vm.runInContext(grab(core, 'api'), sx);
   const sp = sx.sitePath;
   const odd = '二期 A%?#';
@@ -2795,7 +2800,55 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     let caught = null;
     try { await sx.api('/v1/status'); } catch (e) { caught = e; }
     eq('api 站点不在：错误里带着状态码和错误码', caught && [caught.status, caught.code, caught.message].join('|'), '404|site_not_found|没有这个站点');
+
+    answer = () => ({ status: 401, ok: false, text: async () => '' });
+    const modal = [];
+    sx.openTokenModal = msg => modal.push(msg);
+    caught = null;
+    try { await sx.api('/v1/jobs', { method: 'POST', body: '{}' }); } catch (e) { caught = e; }
+    eq('api 401、带了令牌：错误里记着带了令牌，弹框说令牌不对', caught && [caught.status, caught.hadToken, modal.pop()].join('|'), '401|true|令牌无效或已过期，请重新输入');
+    caught = null;
+    try { await sx.api('/v1/jobs', { method: 'POST', body: '{}' }, null, ''); } catch (e) { caught = e; }
+    eq('api 401、没带令牌：弹框说还没填令牌，不说令牌失效', caught && [caught.status, caught.hadToken, modal.pop()].join('|'), '401|false|还没填这台服务器的令牌，请输入');
+    caught = null;
+    try { await sx.api('/v1/status', { silentAuth: true }); } catch (e) { caught = e; }
+    eq('api 401、silentAuth：不弹框，错误照样带着', caught && [caught.status, caught.hadToken, modal.length].join('|'), '401|true|0');
   });
+}
+
+// ── 下任务收到 401：带了令牌是令牌不对，没带是没填令牌（免令牌模式下的写操作），两种说法不混 ──
+{
+  const acts = read('c3-actions.js');
+  const toasts = [];
+  let fail = null;
+  const rj = vm.createContext({
+    activeBase: '',
+    switchEpoch: 0,
+    myJobs: new Set(),
+    svcLabel: s => ({ label: s }),
+    toast: (msg, tone) => toasts.push(tone + '|' + msg),
+    api: async () => { throw fail; }
+  });
+  vm.runInContext(acts.match(/^const JOB_NAME = \{[\s\S]*?\};$/m)[0], rj);
+  vm.runInContext(grab(acts, 'runJob'), rj);
+  const e401 = hadToken => Object.assign(new Error('需要目标服务器访问令牌 (401)'), { status: 401, hadToken });
+  asyncCases.push(async () => {
+    fail = e401(true);
+    eq('下任务 401、带了令牌：不当成功', await rj.runJob('init', {}), null);
+    eq('下任务 401、带了令牌：说令牌不对，不说没带令牌', toasts.pop(), 'bad|生成模型没做成：令牌无效或已过期，请重新输入令牌');
+    fail = e401(false);
+    await rj.runJob('rebuild_rooms', {});
+    eq('下任务 401、没带令牌：说写操作要带令牌、令牌在哪', /^bad\|重新初始化房间模型没做成：没有填令牌，写操作要带令牌（run\\gui\\agent\.token/.test(toasts.pop() || ''), true);
+  });
+}
+
+// ── 站点叫什么（Spec 042）：站点名就是工程名，顶栏、侧栏和站点清单一个口径；还没有工程名才用 [stack] name ──
+{
+  const sn = vm.createContext({});
+  vm.runInContext(grab(read('c2-status.js'), 'siteNameOf'), sn);
+  eq('站点名 换了工程：跟着工程名，不用还没改的 [stack] name', sn.siteNameOf({ stack: { name: 'AvevaMarineSample' }, project: { name: 'TEST' } }), 'TEST');
+  eq('站点名 还没有工程名：用 [stack] name', sn.siteNameOf({ stack: { name: 'AvevaMarineSample' }, project: null }), 'AvevaMarineSample');
+  eq('站点名 都没有：空串', sn.siteNameOf({}), '');
 }
 
 // ── 站点这一层（Spec 042）：每台服务器记住当前站点、读站点清单、侧栏和下拉框怎么画、站点打不开了回到默认站点 ──
@@ -2970,7 +3023,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     [gone('B', { status: 404 }), gone('B', { status: 500, code: 'internal' }), gone('B', { status: 409, code: 'site_exists' }), gone('B', null), gone('B', new Error('网络断了'))].join('|'),
     'false|false|false|false|false');
   eq('站点打不开 site_not_found：照用代理说的原因', sv.siteGoneWhy({ status: 404, code: 'site_not_found', message: '这台机器上没有叫「B」的站点' }), '这台机器上没有叫「B」的站点');
-  eq('站点打不开 老代理：说它只有默认站点', sv.siteGoneWhy({ status: 404, code: 'not_found', message: '没有这个接口' }), '这台服务器上的代理版本较旧，只有默认站点');
+  eq('站点打不开 老代理：说它只有默认站点', sv.siteGoneWhy({ status: 404, code: 'not_found', message: '没有这个接口' }), '这台服务器上的面板服务版本较旧，只有默认站点');
   sv.curSite = 'PLANT-B';
   sv.leaveLostSite('这台机器上没有叫「PLANT-B」的站点');
   eq('站点打不开 提示是原因加一句「已回到默认站点」，然后换到默认站点', toasts.join() + ' / ' + switches.join(), 'warn|这台机器上没有叫「PLANT-B」的站点。已回到默认站点 / |-|');
@@ -3704,6 +3757,160 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   eq('增量任务 页签排在「概览与日志」后面', /data-view="overview"[^\n]*\n\s*<button class="seg-btn" data-view="queue" onclick="switchView\('queue'\)">增量任务/.test(markup), true);
   eq('增量任务 概览卡片有「看队列 →」', /onclick="switchView\('queue'\)">看队列 →<\/button>/.test(markup), true);
   eq('增量任务 切页认得这一页', /const VIEWS = \[[^\]]*'queue'/.test(read('c3-actions.js')), true);
+}
+
+// ── 服务守护（规范 045）：开关出不出、为什么置灰、每个服务的一句、菜单里的「恢复自动重启」、开关和恢复发什么请求 ──
+{
+  const c2 = read('c2-status.js');
+  const w = { location: { origin: 'http://10.0.0.5:8600' }, console };
+  vm.createContext(w);
+  Object.assign(w, {
+    esc: s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+    fmtShortTime: s => 'T(' + s + ')',
+    fmtDateTime: s => 'D(' + s + ')'
+  });
+  for (const fn of ['watchdogToggleView', 'watchdogLine', 'watchdogLineHtml']) vm.runInContext(grab(c2, fn), w);
+
+  const info = { schema: 1, caps: ['jobs.v1', 'watchdog.v1'] };
+  const svc = (service, o) => Object.assign({ service, state: 'idle', reason: '', restarts_in_window: 0, paused: false, paused_reason: '', last: null }, o || {});
+  const snap = enabled => ({ services: [], watchdog: { enabled, services: ['database', 'backend', 'rs_server', 'frontend'].map(n => svc(n)) } });
+  const tv = v => [v.show, v.on, v.off, v.desc, v.tip].join('|');
+  eq('守护开关 代理不报 watchdog.v1：不出', w.watchdogToggleView({ schema: 1, caps: ['jobs.v1'] }, snap(true), 'ok', true).show, false);
+  eq('守护开关 还没读到代理信息：不出', w.watchdogToggleView(null, snap(true), 'ok', true).show, false);
+  eq('守护开关 开着', tv(w.watchdogToggleView(info, snap(true), 'ok', true)), 'true|true|false|开|开着：服务被外部关掉（进程没了）时自动起回来，手动停的不起。点一下关掉');
+  eq('守护开关 关着', tv(w.watchdogToggleView(info, snap(false), 'ok', true)), 'true|false|false|关|关着：服务被外部关掉也不自动起。点一下打开，暂停了的服务一并恢复');
+  eq('守护开关 没有令牌（只读）：照实显示开关，置灰说原因', tv(w.watchdogToggleView(info, snap(true), 'ok', false)), 'true|true|true|开|没有填访问令牌，现在只能看；要改先填令牌');
+  eq('守护开关 要令牌', tv(w.watchdogToggleView(info, snap(true), 'token', false)), 'true|true|true|开|需要访问令牌');
+  eq('守护开关 拿不到状态（还留着旧状态）', tv(w.watchdogToggleView(info, snap(true), 'error', true)), 'true|true|true|开|现在拿不到状态');
+  eq('守护开关 没有状态', [w.watchdogToggleView(info, null, 'error', true), w.watchdogToggleView(info, null, 'loading', true)].map(tv).join(' / '), 'true|false|true|—|现在拿不到状态 / true|false|true|—|正在读取状态');
+  eq('守护开关 状态里没有守护一节', tv(w.watchdogToggleView(info, { services: [] }, 'ok', true)), 'true|false|true|—|状态里没有自动重启的信息');
+  eq('守护开关 状态旧了照样能点', w.watchdogToggleView(info, snap(true), 'stale', true).off, false);
+
+  const line = (x, enabled, s) => { const v = w.watchdogLine(x, enabled, s); return v.text + '|' + v.tone; };
+  const gone = { name: 'rs_server', state: 'bad', reason_code: 'not_running', pid: 0, enabled: true };
+  const okSvc = { name: 'backend', state: 'ok', pid: 7, enabled: true };
+  const last = o => Object.assign({ at: '2026-11-21T10:12:03+08:00', service: 'backend', pid: 12346, job_id: 57, result: 'ok', result_text: '已起好' }, o || {});
+  const at = 'T(2026-11-21T10:12:03+08:00)';
+  eq('守护一句 关着、进程不在：写「自动重启关着」', line(svc('rs_server'), false, gone), '自动重启关着|');
+  eq('守护一句 关着、老代理没有 reason_code 但没有进程：一样写', line(svc('rs_server'), false, { name: 'rs_server', state: 'bad', pid: 0 }), '自动重启关着|');
+  eq('守护一句 关着、服务好好的或者只是检查没通过、没启用：不写',
+    [line(svc('backend', { last: last() }), false, okSvc), line(null, false, { name: 'backend', state: 'bad', reason_code: 'health_failed', pid: 9 }), line(null, false, Object.assign({}, gone, { enabled: false }))].join(' / '), '| / | / |');
+  eq('守护一句 开着、没事、从没自动重启过：不写', line(svc('backend'), true, okSvc), '|');
+  eq('守护一句 没有这个服务的守护信息：不写', line(null, true, gone), '|');
+  const pausedRs = svc('rs_server', { state: 'paused', reason: '10 分钟里自动重启了 3 次还是不行', paused: true, paused_reason: '10 分钟里自动重启了 3 次还是不行', restarts_in_window: 3,
+    last: last({ service: 'rs_server', pid: null, job_id: 61, result: 'failed', result_text: '退出码 1：没起来' }) });
+  eq('守护一句 暂停：短句、标黄（原因在提示里）', line(pausedRs, true, gone), '自动重启已暂停|warn');
+  eq('守护一句 暂停的提示：原因、怎么恢复、最近一次（没有进程号就不写）', w.watchdogLine(pausedRs, true, gone).tip,
+    '10 分钟里自动重启了 3 次还是不行，不再替它自动重启。在右边的 ⋯ 菜单里点「恢复自动重启」，或者手动把它启动成功，就接着自动重启。最近一次：D(2026-11-21T10:12:03+08:00) 自动重启（任务 #61）：退出码 1：没起来');
+  eq('守护一句 暂停但代理没给原因：提示里补一句', w.watchdogLine(svc('rs_server', { state: 'paused', paused: true, paused_reason: '' }), true, gone).tip.split('，')[0], '重启了几次还是不行');
+  eq('守护一句 开关关着时不说暂停', line(pausedRs, false, gone), '自动重启关着|');
+  eq('守护一句 依赖停着：代理给的原因去掉末尾的服务名、标黄', line(svc('backend', { state: 'blocked', reason: '数据库停着，不自动重启后端' }), true, gone), '数据库停着，不自动重启|warn');
+  eq('守护一句 依赖停着的提示：代理的原话、怎么办', w.watchdogLine(svc('backend', { state: 'blocked', reason: '数据库停着，不自动重启后端' }), true, gone).tip,
+    '数据库停着，不自动重启后端。它依赖的服务是手动停的，不替你起；先把那个服务启动起来');
+  eq('守护一句 依赖停着但没给原因', line(svc('backend', { state: 'blocked', reason: '' }), true, gone), '依赖停着，不自动重启|warn');
+  const doing = [['suspect', '进程不在（连续第 1 次）'], ['waiting', '退避：还要等 30 秒'], ['restarting', '任务 #62 在起它']].map(([st, why]) => w.watchdogLine(svc('rs_server', { state: st, reason: why, last: last() }), true, gone));
+  eq('守护一句 正在处理的几种：只说到哪一步', doing.map(v => v.text + '|' + v.tone).join(' / '), '自动重启：确认中| / 自动重启：等待中| / 自动重启：正在起|');
+  eq('守护一句 正在处理的提示：代理给的原因', doing.map(v => v.tip).join(' / '), '进程不在（连续第 1 次） / 退避：还要等 30 秒 / 任务 #62 在起它');
+  eq('守护一句 最近一次起好了', line(svc('backend', { last: last() }), true, okSvc), at + ' 自动重启：已起好|');
+  const failedLast = svc('backend', { last: last({ result: 'failed', result_text: '退出码 1：没起来' }) });
+  const sick = { name: 'backend', state: 'bad', reason_code: 'health_failed', pid: 9, enabled: true };
+  eq('守护一句 最近一次没起来、服务还没好：标黄，代理的原话在提示里', [w.watchdogLine(failedLast, true, sick)].map(v => v.text + '|' + v.tone + '|' + v.tip)[0],
+    at + ' 自动重启：没起来|warn|D(2026-11-21T10:12:03+08:00) 进程 12346 不在了，自动重启（任务 #57）：退出码 1：没起来');
+  eq('守护一句 最近一次没起来、后来手动起好了：只是历史，不标黄', line(failedLast, true, okSvc), at + ' 自动重启：没起来|');
+  eq('守护一句 最近一次还在跑 / 不知道结果',
+    [last({ result: 'running', result_text: '' }), last({ result: 'unknown', result_text: '' })].map(l => line(svc('backend', { last: l }), true, okSvc)).join(' / '),
+    at + ' 自动重启：进行中| / ' + at + ' 自动重启：结果不明|');
+  eq('守护一句 不知道结果的提示说为什么', w.watchdogLine(svc('backend', { last: last({ result: 'unknown', result_text: '' }) }), true, okSvc).tip, 'D(2026-11-21T10:12:03+08:00) 进程 12346 不在了，自动重启（任务 #57）：结果不明（代理中途重启过）');
+  eq('守护一句 最近一次的提示：时刻、进程号、任务号、结果', w.watchdogLine(svc('backend', { last: last() }), true, okSvc).tip, 'D(2026-11-21T10:12:03+08:00) 进程 12346 不在了，自动重启（任务 #57）：已起好');
+  eq('守护一句 拼成 HTML：转义、带提示、按服务名找', w.watchdogLineHtml({ name: 'backend' }, { enabled: true, services: [svc('database'), svc('backend', { state: 'blocked', reason: '<b>' })] }),
+    '<span class="wd-line warn" data-tip="&lt;b&gt;。它依赖的服务是手动停的，不替你起；先把那个服务启动起来">&lt;b&gt;</span>');
+  eq('守护一句 没有守护一节（老代理）、没什么好说：不出', [w.watchdogLineHtml({ name: 'backend' }, null), w.watchdogLineHtml({ name: 'backend' }, snap(true).watchdog)].join('|'), '|');
+
+  let pop = '';
+  Object.assign(w, {
+    icon: n => `<i:${n}>`,
+    connState: () => 'ok',
+    activeJob: () => null,
+    canStopSingleService: () => true,
+    singleStopDisabledTip: () => '',
+    hasProc: s => s.pid > 0,
+    rsServerDownReason: () => 'rs-server 没在跑',
+    serviceWebUrl: () => '',
+    upgradeOffWhy: () => '',
+    hasWatchdogCap: () => true,
+    getActiveToken: () => 'tok',
+    Pop: { open: (_a, html) => { pop = html; } }
+  });
+  vm.runInContext(grab(c2, 'openSvcMenu'), w);
+  const rsDown = { name: 'rs_server', title: 'rs-server', state: 'bad', reason_code: 'not_running', enabled: true, port: 3100, pid: 0 };
+  const menu = wd => { w.lastStatus = { services: [rsDown], watchdog: wd }; w.openSvcMenu('rs_server', {}); return pop; };
+  const pausedWd = () => ({ enabled: true, services: [pausedRs] });
+  eq('守护菜单 暂停了：有「恢复自动重启」，在「设置…」前面',
+    /role="menuitem" data-pop-act="wd-resume" data-svc="rs_server"><i:play>恢复自动重启</.test(menu(pausedWd())) && pop.indexOf('恢复自动重启') < pop.indexOf('设置…'), true);
+  eq('守护菜单 没暂停：没有', /wd-resume/.test(menu({ enabled: true, services: [svc('rs_server', { state: 'suspect' })] })), false);
+  eq('守护菜单 开关关着：没有', /wd-resume/.test(menu({ enabled: false, services: [pausedRs] })), false);
+  eq('守护菜单 状态里没有守护：没有', /wd-resume/.test(menu(undefined)), false);
+  w.hasWatchdogCap = () => false;
+  eq('守护菜单 代理不报 watchdog.v1：没有', /wd-resume/.test(menu(pausedWd())), false);
+  w.hasWatchdogCap = () => true;
+  w.getActiveToken = () => '';
+  eq('守护菜单 没有令牌：置灰说原因', /aria-disabled="true" data-tip="没有填访问令牌，现在只能看；要恢复先填令牌" data-pop-act="wd-resume"/.test(menu(pausedWd())), true);
+  w.getActiveToken = () => 'tok';
+  w.connState = () => 'error';
+  eq('守护菜单 拿不到状态：置灰', /aria-disabled="true" data-tip="现在拿不到状态" data-pop-act="wd-resume"/.test(menu(pausedWd())), true);
+  w.connState = () => 'ok';
+  w.activeJob = () => ({ id: 3, kind: 'up', state: 'running' });
+  eq('守护菜单 有任务在跑：照样能点（恢复不是任务）', /role="menuitem" data-pop-act="wd-resume"/.test(menu(pausedWd())), true);
+  w.activeJob = () => null;
+
+  const markup = read('b-body.html');
+  eq('守护开关 紧挨「服务」标题、默认藏着、是开关', /<h2 class="card-title">服务<\/h2>\s*<button type="button" class="toggle-wrap hidden" id="wd-toggle" role="switch" aria-checked="false" aria-disabled="true" onclick="toggleWatchdog\(\)">/.test(markup), true);
+  eq('守护开关 字是「自动重启」', /id="wd-switch"><\/span>\s*<span>自动重启<\/span>\s*<span class="toggle-desc" id="wd-desc">/.test(markup), true);
+  eq('守护菜单 点「恢复自动重启」交给 resumeWatchdog', /act === 'wd-resume'\) resumeWatchdog\(svc\)/.test(read('i-init.js')), true);
+  eq('守护一句 有样式：不撑宽状态列，长了省略', /\.wd-line\{[^}]*width:0;min-width:100%[^}]*text-overflow:ellipsis/.test(read('a-head.html')), true);
+
+  asyncCases.push(async () => {
+    const calls = [], toasts = [];
+    let fail = null;
+    Object.assign(w, {
+      activeBase: '', switchEpoch: 0,
+      api: async (p, o) => { calls.push(`${o.method} ${p} ${o.body}`); if (fail) throw fail; return {}; },
+      refreshNow: () => { calls.push('刷新'); },
+      toast: (m, k) => { toasts.push(`${k}:${m}`); },
+      svcLabel: s => ({ label: s === 'rs_server' ? 'rs-server' : s }),
+      actErrText: (what, e) => `${what}没做成：${e.message}`
+    });
+    const c3 = read('c3-actions.js');
+    for (const fn of ['toggleWatchdog', 'resumeWatchdog']) vm.runInContext(grab(c3, fn), w);
+    w.lastStatus = snap(true);
+    await w.toggleWatchdog();
+    w.lastStatus = snap(false);
+    await w.toggleWatchdog();
+    eq('守护开关 开着点一下发关、关着点一下发开，发完刷新', calls.join(' / '), 'PUT /v1/watchdog {"enabled":false} / 刷新 / PUT /v1/watchdog {"enabled":true} / 刷新');
+    calls.length = 0;
+    w.lastStatus = { services: [] };
+    await w.toggleWatchdog();
+    eq('守护开关 状态里没有守护：不发请求', calls.length, 0);
+    await w.resumeWatchdog('rs_server');
+    eq('守护恢复 发 POST /v1/watchdog/resume 带服务名，说一声再刷新', calls.join(' / ') + ' | ' + toasts.join(' / '),
+      'POST /v1/watchdog/resume {"service":"rs_server"} / 刷新 | ok:rs-server 恢复自动重启了：进程不在时接着替它起');
+    toasts.length = 0;
+    fail = Object.assign(new Error('服务器返回 HTTP 500'), { status: 500 });
+    w.lastStatus = snap(true);
+    await w.toggleWatchdog();
+    await w.resumeWatchdog('rs_server');
+    eq('守护 出错照实说', toasts.join(' / '), 'bad:关掉自动重启没做成：服务器返回 HTTP 500 / bad:恢复rs-server的自动重启没做成：服务器返回 HTTP 500');
+    toasts.length = 0;
+    fail = Object.assign(new Error('需要目标服务器访问令牌 (401)'), { status: 401 });
+    await w.toggleWatchdog();
+    await w.resumeWatchdog('rs_server');
+    eq('守护 401 不另外说（填令牌的框已经弹出来）', toasts.length, 0);
+    calls.length = 0;
+    fail = null;
+    w.api = async (p, o) => { calls.push(`${o.method} ${p}`); w.switchEpoch++; return {}; };
+    await w.resumeWatchdog('rs_server');
+    eq('守护 回话前切了服务器：不说也不刷新', calls.join(' / ') + ' | ' + toasts.length, 'POST /v1/watchdog/resume | 0');
+  });
 }
 
 (async () => {

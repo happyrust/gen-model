@@ -6227,12 +6227,24 @@ pub(crate) fn f32_values<const N: usize>(values: [f32; N]) -> Value {
     Value::Array(values.into_iter().map(f32_value).collect())
 }
 
-pub(crate) fn transform_value(matrix: DMat4) -> Value {
+/// 一个 f64 变换落库的那份 f32 `Transform`：f64 里分解、各分量折成 f32。[`transform_value`] 把它写进库，
+/// 整库重算 / 从零初始化读回来的就是它；房间判定的「网格 → 世界」（`room_model::projected_mesh_to_world`）也从
+/// 它合成——烘焙时、投影记录、库行回读三条路的判定点靠这一处定义逐位相同。
+pub(crate) fn persisted_transform(matrix: DMat4) -> bevy_transform::components::Transform {
     let (scale, rotation, translation) = matrix.to_scale_rotation_translation();
+    bevy_transform::components::Transform {
+        translation: translation.as_vec3(),
+        rotation: rotation.as_quat(),
+        scale: scale.as_vec3(),
+    }
+}
+
+pub(crate) fn transform_value(matrix: DMat4) -> Value {
+    let transform = persisted_transform(matrix);
     json!({
-        "translation": f32_values([translation.x as f32, translation.y as f32, translation.z as f32]),
-        "rotation": f32_values([rotation.x as f32, rotation.y as f32, rotation.z as f32, rotation.w as f32]),
-        "scale": f32_values([scale.x as f32, scale.y as f32, scale.z as f32])
+        "translation": f32_values(transform.translation.to_array()),
+        "rotation": f32_values(transform.rotation.to_array()),
+        "scale": f32_values(transform.scale.to_array())
     })
 }
 
@@ -7247,11 +7259,18 @@ mod tests {
                 record.mesh_to_world().to_cols_array(),
                 "「网格 → 世界」同一条公式: {shape}"
             );
-            assert_eq!(
-                record.mesh_to_world().to_cols_array(),
-                placed_once.to_cols_array(),
-                "本地摆放只乘一次（标准管身的已折进存下的世界变换）: {shape}"
-            );
+            // 「网格 → 世界」从落库的 f32 变换合成，与 f64 的摆放只比到 f32 精度。
+            for (got, want) in record
+                .mesh_to_world()
+                .to_cols_array()
+                .into_iter()
+                .zip(placed_once.to_cols_array())
+            {
+                assert!(
+                    (got - want).abs() <= 1e-3 * (1.0 + want.abs()),
+                    "本地摆放只乘一次（标准管身的已折进存下的世界变换）: {shape}"
+                );
+            }
         }
     }
 

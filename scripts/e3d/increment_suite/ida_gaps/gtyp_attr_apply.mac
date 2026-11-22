@@ -1,0 +1,17 @@
+-- 登记: A2-gtyp-attr-change（CT-A2；字典 DCHC=0 但生成器读取的属性，不得被元数据门误跳过）
+-- 语义: 仅修改 PANE /AIOS-SUITE-T5-A2-PANE 的 GTYP（'PLAT' -> 'WALL'），验证过不了 unread_attribute 而触发重算。
+-- expected_net: modified | restore 搭档: ida_gaps/gtyp_attr_restore.mac | 前置: ida_gaps/setup.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-T5-GTYP-ATTR-APPLY-ALIVE
+/AIOS-SUITE-T5-A2-PANE
+Q REF
+Q NAME
+Q TYPE
+Q GTYP
+Q POS WRT /*
+GTYP WALL
+Q GTYP
+Q POS WRT /*
+SAVEWORK 'AIOS suite T5 ida_gaps/gtyp_attr apply: PANE GTYP PLAT -> WALL (CT-A2)'
+$P SUITE-T5-GTYP-ATTR-APPLY-DONE
+ALPHA LOG END

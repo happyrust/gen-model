@@ -53,9 +53,43 @@ impl StackRun {
         self.code == 0
     }
 
-    /// 最后一行（失败时当原因用）。
+    /// 最后一行。
     pub fn last(&self) -> String {
         self.lines.iter().rev().find(|l| !l.trim().is_empty()).cloned().unwrap_or_default()
+    }
+
+    /// 失败时当原因用的话：脚本自己说的最后一句「✗ …」，连着它下面列的「· …」各项（`down` 拒停时列的是后端手上的活）。
+    /// 没有「✗」那一句才用最后一行——`down` 拒停时最后一行是教人双击「停止」后输入 Y 的提示，不是原因。
+    pub fn reason(&self) -> String {
+        let Some(at) = self.lines.iter().rposition(|l| l.starts_with('✗')) else { return self.last() };
+        let head = self.lines[at].trim_start_matches('✗').trim();
+        let items: Vec<&str> = self.lines[at + 1..].iter().map_while(|l| l.strip_prefix('·').map(str::trim)).collect();
+        if items.is_empty() { head.to_string() } else { format!("{head}{}", items.join("；")) }
+    }
+}
+
+/// `Get-BackendBusy`（`stack down` 停后端之前问的那一句）的回答。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BusyCheck {
+    /// 后端应答了、判断得了忙不忙。`false` 时 `stack down` 不带 `-Force` 会拒。
+    pub known: bool,
+    /// 忙的原因，`stack.ps1` 的原话，一样一条。空 = 不忙（本套的后端没在跑也是空）。
+    pub reasons: Vec<String>,
+    /// 库里的版本记录还没写上：这时候强停后端，后果比重做一遍重（见 `stack.ps1` 里 `Get-BackendBusy` 上面的说明）。
+    pub no_record: bool,
+}
+
+/// `Get-BackendBusy` 报「队列里有排着、还没开始跑的行」时那一条的开头。
+pub const QUEUED_REASON_PREFIX: &str = "队列里排着、还没跑：";
+
+/// `stack down` 不带 `-Force`、后端在忙（或问不到它忙不忙）时的退出码。它在动任何一个服务之前就拒了：什么都没停。
+pub const DOWN_REFUSED_BUSY: i32 = 6;
+
+impl BusyCheck {
+    /// 忙的只有队列里排着、还没开始跑的行。队列暂停着的话它们不会开始，这时停后端打断不了任何正在做的事，
+    /// 可 `stack down` 把它们也算忙。
+    pub fn only_queued(&self) -> bool {
+        self.known && !self.no_record && !self.reasons.is_empty() && self.reasons.iter().all(|r| r.starts_with(QUEUED_REASON_PREFIX))
     }
 }
 
@@ -199,6 +233,43 @@ mod tests {
         let root = Path::new("C:\\stack");
         assert_eq!(script_of(root), PathBuf::from("C:\\stack\\stack.ps1"));
         assert_eq!(config_of(root), PathBuf::from("C:\\stack\\stack.toml"));
+    }
+
+    #[test]
+    fn reason_is_the_scripts_own_cross_line_with_its_items_not_the_last_line() {
+        // 2026-11-21 腾讯云：`down` 拒停，升级报告里的原因却是最后一行「输入 Y 回车就是它」
+        let refused = StackRun {
+            code: 6,
+            lines: [
+                "stack down —— t",
+                "✗ 后端正在忙，这一次什么都没有停。它手上的活：",
+                "· 队列里排着、还没跑：库 7352（model_only，design）",
+                "为什么不停：后端没有「自己退出」的入口，停它只能直接结束进程。",
+                "下一步：等它做完再停；确实要现在停：stack down -Force",
+                "（双击「停止」的话，窗口最后会用英文问一句要不要照停，输入 Y 回车就是它。）",
+            ]
+            .map(String::from)
+            .to_vec(),
+        };
+        assert_eq!(refused.reason(), "后端正在忙，这一次什么都没有停。它手上的活：队列里排着、还没跑：库 7352（model_only，design）");
+        // 好几句「✗」：用最后那句（入口收尾时说的总结）
+        let up = StackRun { code: 4, lines: ["✗ 后端：等了 120 秒还没通过", "日志：x.log", "✗ 后端 在 120 秒内没有起好"].map(String::from).to_vec() };
+        assert_eq!(up.reason(), "后端 在 120 秒内没有起好");
+        // 没有「✗」那一句：照旧用最后一行
+        let plain = StackRun { code: 1, lines: vec!["a".into(), "b".into()] };
+        assert_eq!(plain.reason(), "b");
+    }
+
+    #[test]
+    fn only_queued_rows_are_told_apart_from_real_work() {
+        let queued = |r: &str| format!("{QUEUED_REASON_PREFIX}{r}");
+        let b = |reasons: Vec<String>, no_record: bool| BusyCheck { known: true, reasons, no_record };
+        assert!(b(vec![queued("库 7352（model_only，design）")], false).only_queued());
+        assert!(!b(vec![queued("库 7352"), "队列里正在跑：库 1".into()], false).only_queued(), "还有在跑的");
+        assert!(!b(vec!["生成好的模型还有 3 个根没写进数据库（写后台没清空）".into()], false).only_queued());
+        assert!(!b(vec![queued("库 7352")], true).only_queued(), "版本记录还没写上：不算");
+        assert!(!b(vec![], false).only_queued(), "不忙就不用强停");
+        assert!(!BusyCheck { known: false, reasons: vec![queued("库 7352")], no_record: false }.only_queued(), "问不到就不算");
     }
 
     #[test]

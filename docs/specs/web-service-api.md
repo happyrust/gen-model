@@ -245,7 +245,7 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
   探测端退回只按 `project` 保守判。`sul_db` 其余五键（connected / ping_ms /
   disconnects_total / last_disconnect_at / last_disconnect_error）语义不变。
 - `sul_db.link`（2026-11-20，Spec 043，ADR-104）：后端常驻探活对库连接的判断，写入 lane 与派发门认的也是这一份。
-  `{ state, since, misses, last_ok_at, settled }`。每 5 秒发一次 `RETURN 1;`、2 秒为限，连续 3 次没回判断开，
+  `{ state, since, misses, last_ok_at, settled, probe_ms }`。每 5 秒发一次 `RETURN 1;`、4 秒为限，连续 3 次没回判断开，
   一次回来判恢复。只在进程里，重启从 `unknown` 起。
     - `state`：`unknown`（刚起、还没探到）| `up` | `down`。库在进程里（mem 形态）恒为 `up`。
     - `since`：进入这个状态的时刻。`down` 是这一串没回的第一次，`up` 是第一次探到或恢复的那一次；`unknown` 为 `null`。
@@ -253,10 +253,13 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
     - `last_ok_at`：最近一次探活回来的时刻，从没回来过为 `null`。
     - `settled`：连着、且离最近一次「断开 → 恢复」已过 180 秒；进程起来第一次探到就是 `true`，`down` /
       `unknown` 恒为 `false`。派发门等的就是它：没落定一条不出队。
+    - `probe_ms`（T004 加）：常驻探活自己的耗时，只给人看、不进判定。`{ count, p50, p99, max, last, missed }`：
+      前五样取最近回了的至多 720 次（约一小时），毫秒、一位小数，一次都没回过时 `count` 为 0、其余为 `null`；
+      `missed` 是进程起来以来没回的次数。库在进程里（mem 形态）不探活，`count`、`missed` 恒为 0。
 - 顶层 `status`（2026-11-20，Spec 043 FR-030）：库连接断了一律 `degraded`——这一次现场探活没回
-  （`sul_db.connected=false`），或常驻探活已判断开（`sul_db.link.state=down`，记 `sul_db_link`）。还没探到、
-  恢复后还没落定都不降级。此前现场探活没回时顶层跟着 `core` 走，读面就绪就报 `ok`；改口径时核过，
-  plant3d-web、plant-ui 都不读顶层。
+  （`sul_db.connected=false`；2 秒为限，比常驻探活的短），或常驻探活已判断开（`sul_db.link.state=down`，
+  记 `sul_db_link`）。还没探到、恢复后还没落定都不降级。此前现场探活没回时顶层跟着 `core` 走，读面就绪就报 `ok`；
+  改口径时核过，plant3d-web、plant-ui 都不读顶层。
 
 ### 4.2 `POST /api/v1/update/preview` — 手动更新预览
 - 映射：`AiosDBManager::preview_manual_update(project)`（只读，可能刷新扫描观察字段，故用 POST）。
