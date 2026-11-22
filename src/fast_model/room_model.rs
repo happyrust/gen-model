@@ -2661,6 +2661,13 @@ impl MemoryRoomCalculator {
             .map
     }
 
+    /// 不做成员判定的面板：冻结那一刻的全部房间面板（`RoomPanelMap::all_panels`，在册与命名不合规的都算）。
+    /// [`Self::edges_for_record`] 跳过的就是这个集合；不属于任何房间的 PANE（甲板、舱壁一类结构板）照常算成员。
+    /// 反查（`room_reverse::affected_roots`）剔树上候选时必须用同一个集合。
+    pub(crate) fn room_panels(&self) -> &HashSet<RefnoEnum> {
+        &self.room_panel_map().all_panels
+    }
+
     /// 一根的两张房间边，拼进该根落库的**同一笔**事务（ADR-073 D1 / W2；模型行在前、这一段在后）。
     ///
     /// 按构件先删后插：这一根投影里每个构件各一句 `DELETE {element}<-room_relate`，再把算出来的
