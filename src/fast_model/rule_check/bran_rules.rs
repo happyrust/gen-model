@@ -72,6 +72,24 @@ pub const DEFAULT_WELD_GAP_MIN_MM: f64 = 100.0;
 /// 水工#2-4（#315）与布置#18（#189）表面焊缝/护板公式阈值封顶值（mm，两倍壁厚与 40 取小）。
 pub const DEFAULT_SURFACE_WELD_GAP_CAP_MM: f64 = 40.0;
 
+/// 水平/垂直管段判定的倾角分界值（度，#198/#201/#222/#225/#226：>85° 为立管/垂直段，<85° 为水平段）。
+pub const DEFAULT_VERTICAL_ANGLE_DEG: f64 = 85.0;
+/// 仪控#24（#222）仪表管线最小坡度（%）。
+pub const DEFAULT_MIN_SLOPE_PERCENT: f64 = 2.0;
+/// 仪控#25（#223）与 #30（#228）弯头侧支架最小距离（mm）。
+pub const DEFAULT_BEND_SUPPORT_MIN_MM: f64 = 150.0;
+/// 仪控#25（#223）弯头两侧至少一侧支架距弯心上限（mm）。
+pub const DEFAULT_BEND_SUPPORT_NEAR_MAX_MM: f64 = 400.0;
+/// 仪控#26（#224）首个仪表管支架距锚固点（CB/PF）最小/最大距离（mm）。
+pub const DEFAULT_ANCHOR_FIRST_SUPPORT_MIN_MM: f64 = 1000.0;
+pub const DEFAULT_ANCHOR_FIRST_SUPPORT_MAX_MM: f64 = 1600.0;
+/// 仪控#27（#225）水平直管段最大支撑间距（mm）。
+pub const DEFAULT_HORIZ_SUPPORT_MAX_SPAN_MM: f64 = 1200.0;
+/// 仪控#28（#226）垂直直管段最大支撑间距（mm）。
+pub const DEFAULT_VERT_SUPPORT_MAX_SPAN_MM: f64 = 1500.0;
+/// 仪控#30（#228）连续弯曲仪表管 A+B+C 分界总长（mm）。
+pub const DEFAULT_DOUBLE_BEND_SPAN_LIMIT_MM: f64 = 1000.0;
+
 /// 外径匹配容差（mm）：缺省表的最小相邻管径间隔为 3.4 mm（10.3 ↔ 13.7），1.0 mm 足以吸收浮点/换算误差且不会串档。
 pub const DEFAULT_OD_MATCH_TOL_MM: f64 = 1.0;
 
@@ -140,6 +158,34 @@ fn default_true() -> bool {
 
 fn default_surface_weld_gap_cap_mm() -> f64 {
     DEFAULT_SURFACE_WELD_GAP_CAP_MM
+}
+
+fn default_vertical_angle_deg() -> f64 {
+    DEFAULT_VERTICAL_ANGLE_DEG
+}
+fn default_min_slope_percent() -> f64 {
+    DEFAULT_MIN_SLOPE_PERCENT
+}
+fn default_bend_support_min_mm() -> f64 {
+    DEFAULT_BEND_SUPPORT_MIN_MM
+}
+fn default_bend_support_near_max_mm() -> f64 {
+    DEFAULT_BEND_SUPPORT_NEAR_MAX_MM
+}
+fn default_anchor_first_support_min_mm() -> f64 {
+    DEFAULT_ANCHOR_FIRST_SUPPORT_MIN_MM
+}
+fn default_anchor_first_support_max_mm() -> f64 {
+    DEFAULT_ANCHOR_FIRST_SUPPORT_MAX_MM
+}
+fn default_horiz_support_max_span_mm() -> f64 {
+    DEFAULT_HORIZ_SUPPORT_MAX_SPAN_MM
+}
+fn default_vert_support_max_span_mm() -> f64 {
+    DEFAULT_VERT_SUPPORT_MAX_SPAN_MM
+}
+fn default_double_bend_span_limit_mm() -> f64 {
+    DEFAULT_DOUBLE_BEND_SPAN_LIMIT_MM
 }
 
 fn default_od_wall_thickness_table() -> Vec<OdWallThicknessEntry> {
@@ -236,6 +282,32 @@ pub struct BranRuleConfig {
     /// 水工#2-4（#315）与布置#18（#189）：ATTA 管附件类型判定表。
     #[serde(default)]
     pub atta_type_table: AttaTypeTable,
+    /// 立管/垂直段与水平段的倾角分界（度，默认 85°）。
+    #[serde(default = "default_vertical_angle_deg")]
+    pub vertical_angle_deg: f64,
+    /// 仪控#24（#222）：仪表管线最小坡度（%，默认 2%）。
+    #[serde(default = "default_min_slope_percent")]
+    pub min_slope_percent: f64,
+    /// 仪控#25（#223）与 #30（#228）：弯头两侧支架最小距离（mm，默认 150）。
+    #[serde(default = "default_bend_support_min_mm")]
+    pub bend_support_min_mm: f64,
+    /// 仪控#25（#223）：弯头两侧至少一侧支架距弯心上限（mm，默认 400）。
+    #[serde(default = "default_bend_support_near_max_mm")]
+    pub bend_support_near_max_mm: f64,
+    /// 仪控#26（#224）：首个支架距锚固点（CB/PF）距离下限/上限（mm，默认 1000..=1600）。
+    #[serde(default = "default_anchor_first_support_min_mm")]
+    pub anchor_first_support_min_mm: f64,
+    #[serde(default = "default_anchor_first_support_max_mm")]
+    pub anchor_first_support_max_mm: f64,
+    /// 仪控#27（#225）：水平直管段最大支撑间距（mm，默认 1200）。
+    #[serde(default = "default_horiz_support_max_span_mm")]
+    pub horiz_support_max_span_mm: f64,
+    /// 仪控#28（#226）：垂直直管段最大支撑间距（mm，默认 1500）。
+    #[serde(default = "default_vert_support_max_span_mm")]
+    pub vert_support_max_span_mm: f64,
+    /// 仪控#30（#228）：连续弯曲仪表管 A+B+C 总长分界（mm，默认 1000）。
+    #[serde(default = "default_double_bend_span_limit_mm")]
+    pub double_bend_span_limit_mm: f64,
 }
 
 impl Default for BranRuleConfig {
@@ -253,6 +325,15 @@ impl Default for BranRuleConfig {
             surface_weld_gap_cap_mm: DEFAULT_SURFACE_WELD_GAP_CAP_MM,
             od_wall_thickness_table: default_od_wall_thickness_table(),
             atta_type_table: AttaTypeTable::default(),
+            vertical_angle_deg: DEFAULT_VERTICAL_ANGLE_DEG,
+            min_slope_percent: DEFAULT_MIN_SLOPE_PERCENT,
+            bend_support_min_mm: DEFAULT_BEND_SUPPORT_MIN_MM,
+            bend_support_near_max_mm: DEFAULT_BEND_SUPPORT_NEAR_MAX_MM,
+            anchor_first_support_min_mm: DEFAULT_ANCHOR_FIRST_SUPPORT_MIN_MM,
+            anchor_first_support_max_mm: DEFAULT_ANCHOR_FIRST_SUPPORT_MAX_MM,
+            horiz_support_max_span_mm: DEFAULT_HORIZ_SUPPORT_MAX_SPAN_MM,
+            vert_support_max_span_mm: DEFAULT_VERT_SUPPORT_MAX_SPAN_MM,
+            double_bend_span_limit_mm: DEFAULT_DOUBLE_BEND_SPAN_LIMIT_MM,
         }
     }
 }
@@ -319,6 +400,26 @@ pub enum BranRuleKind {
     LayoutWeldGapWithAttaFallback,
     /// 水工#2-4（#315）：环焊缝与焊接在表面的焊缝净距 ＞ min(2×壁厚, 40) mm。
     RingToSurfaceWeldGap,
+    /// 布置#14（#188）：在线流量仪表（INST，名含 SD/LD/MD）前后直管段前 5D 后 3D。
+    InlineFlowMeterStraightRun5D3D,
+    /// 布置#29（#198）：在线流量仪表（MD/LD/SD）不可装于自上而下流动的垂直管道。
+    InlineFlowMeterNoDownwardVertical,
+    /// 布置#36（#201）：检测阀门安装在立管上（标注为提醒级 `severity = "reminder"`）。
+    VerticalPipeValveReminder,
+    /// 仪控#24（#222）：根阀与传感器间仪表管线最小坡度 ≥2%（忽略“几”字形最后下行段）。
+    InstrumentTubeMinSlope,
+    /// 仪控#25（#223）：弯头两侧两个 SUPP 支架距弯心均 ≥150 mm 且至少一个 ≤400 mm。
+    BendFlankingSupports,
+    /// 仪控#26（#224）：首个仪表管 SUPP 支架与工艺管锚固点（CB/PF）距离 1000~1600 mm。
+    AnchorToFirstSupportRange,
+    /// 仪控#27（#225）：水平直管段（倾角 <85°）最大 SUPP 支撑间距 ≤1200 mm。
+    HorizontalSupportMaxSpan,
+    /// 仪控#28（#226）：垂直直管段（倾角 >85°）最大 SUPP 支撑间距 ≤1500 mm。
+    VerticalSupportMaxSpan,
+    /// 仪控#30（#228）：连续弯曲仪表管支架设置原则（A+B+C ≤1000 / >1000 + GL 支架）。
+    DoubleBendSupportPrinciple,
+    /// 仪控#33（#231）：通风热式质量流量计（编号 MD）前后直管段前 10D 后 5D（半自动标注）。
+    ThermalMassFlowMeterStraightRun10D5D,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -364,6 +465,86 @@ pub static BRAN_RULES: &[BranRuleSpec] = &[
         title: "环焊缝与焊接在表面的焊缝净距",
         requirement: "＞两倍管道壁厚或 40，取较小值 mm",
         kind: BranRuleKind::RingToSurfaceWeldGap,
+    },
+    BranRuleSpec {
+        id: "layout-014",
+        issue: 188,
+        discipline: "布置",
+        title: "在线流量仪表前后直管段最小长度",
+        requirement: "前5D后3D（D=公称外径） mm",
+        kind: BranRuleKind::InlineFlowMeterStraightRun5D3D,
+    },
+    BranRuleSpec {
+        id: "layout-029",
+        issue: 198,
+        discipline: "布置",
+        title: "在线流量仪表（MD/LD/SD）介质流向要求",
+        requirement: "不可装于自上而下流动的垂直管道",
+        kind: BranRuleKind::InlineFlowMeterNoDownwardVertical,
+    },
+    BranRuleSpec {
+        id: "layout-036",
+        issue: 201,
+        discipline: "布置",
+        title: "检测阀门安装在立管上",
+        requirement: "检测到标注为提醒",
+        kind: BranRuleKind::VerticalPipeValveReminder,
+    },
+    BranRuleSpec {
+        id: "inst-024",
+        issue: 222,
+        discipline: "仪控",
+        title: "根阀与传感器间仪表管线最小坡度",
+        requirement: "≥2%（忽略“几”字形最后下行段）",
+        kind: BranRuleKind::InstrumentTubeMinSlope,
+    },
+    BranRuleSpec {
+        id: "inst-025",
+        issue: 223,
+        discipline: "仪控",
+        title: "弯头两侧两个支架距弯头中心的距离",
+        requirement: "均≥150mm，且至少一个≤400mm",
+        kind: BranRuleKind::BendFlankingSupports,
+    },
+    BranRuleSpec {
+        id: "inst-026",
+        issue: 224,
+        discipline: "仪控",
+        title: "首个仪表管支架与工艺管锚固点（CB/PF）的距离范围",
+        requirement: "1000~1600 mm",
+        kind: BranRuleKind::AnchorToFirstSupportRange,
+    },
+    BranRuleSpec {
+        id: "inst-027",
+        issue: 225,
+        discipline: "仪控",
+        title: "水平直管段最大支撑距离（坡度<85° 算水平）",
+        requirement: "≤1200 mm",
+        kind: BranRuleKind::HorizontalSupportMaxSpan,
+    },
+    BranRuleSpec {
+        id: "inst-028",
+        issue: 226,
+        discipline: "仪控",
+        title: "垂直（>85°）直管段最大支撑距离",
+        requirement: "≤1500 mm",
+        kind: BranRuleKind::VerticalSupportMaxSpan,
+    },
+    BranRuleSpec {
+        id: "inst-030",
+        issue: 228,
+        discipline: "仪控",
+        title: "连续弯曲仪表管支架设置原则",
+        requirement: "A+B+C≤1000 则 C 段不设且 A、B 均>150；>1000 则 C 段设一 GL 支架",
+        kind: BranRuleKind::DoubleBendSupportPrinciple,
+    },
+    BranRuleSpec {
+        id: "inst-033",
+        issue: 231,
+        discipline: "仪控",
+        title: "通风热式质量流量计（编号 MD）前后直管段最小长度",
+        requirement: "前10D后5D（半自动复核标注）",
+        kind: BranRuleKind::ThermalMassFlowMeterStraightRun10D5D,
     },
 ];
 
@@ -445,6 +626,9 @@ pub struct BranViolationJson {
     pub margin_mm: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outside_diameter_mm: Option<f64>,
+    /// 附加级别标注（缺省 `None` 为违规；提醒类规则如 #201 为 `"reminder"`，半自动复核如 #231 为 `"semi_auto"`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub severity: Option<&'static str>,
     /// 供前端模型高亮定位的真实构件 refno 列表（排除 `~` 隐式管身）。
     pub highlight_refnos: Vec<String>,
     pub detail: String,
@@ -559,6 +743,7 @@ fn evaluate_adjacent_bend_straight_run(
             threshold_mm,
             margin_mm,
             outside_diameter_mm: Some(od_mm),
+            severity: None,
             highlight_refnos,
             detail: format!(
                 "相邻弯管 {} ↔ {}（OD {:.1} mm）间直管段 {:.1} mm < 规范最小 {:.1} mm（差 {:.1} mm）",
@@ -615,6 +800,7 @@ fn evaluate_adjacent_weld_gap(
             threshold_mm,
             margin_mm,
             outside_diameter_mm: None,
+            severity: None,
             highlight_refnos,
             detail: format!(
                 "相邻环焊缝 {}（{}）↔ {}（{}）净空 {:.1} mm < 规范最小 {:.1} mm（差 {:.1} mm）",
@@ -741,6 +927,7 @@ fn evaluate_atta_surface_weld_pairs(
                 threshold_mm,
                 margin_mm,
                 outside_diameter_mm: od_mm,
+                severity: None,
                 highlight_refnos,
                 detail: format!(
                     "{} {} ↔ 焊接附件 {} 表面焊缝净距 {:.1} mm {} 规范{cmp_req}{:.1} mm（沿轴 {:.1} mm，护板扣减 {:.1} mm）",
@@ -771,6 +958,775 @@ fn evaluate_layout_weld_gap_with_atta_fallback(
     } else {
         evaluate_atta_surface_weld_pairs(rule, chain, config, false)
     }
+}
+
+fn elem_text_upper(elem: &ChainElem) -> String {
+    [
+        elem.name.as_deref(),
+        elem.spref_name.as_deref(),
+        elem.cate_name.as_deref(),
+        elem.dtxr.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" ")
+    .to_ascii_uppercase()
+}
+
+/// 检查大写文本中是否含非字母边界的编码（如 `GL01`/`-GL`/`/CB`/`PF-2` 命中，而 `ANGLE`/`GLOBAL` 不误命中）。
+fn has_delimited_code(text_upper: &str, code: &str) -> bool {
+    let bytes = text_upper.as_bytes();
+    let code_bytes = code.as_bytes();
+    if code_bytes.is_empty() || bytes.len() < code_bytes.len() {
+        return false;
+    }
+    for start in 0..=bytes.len() - code_bytes.len() {
+        if &bytes[start..start + code_bytes.len()] != code_bytes {
+            continue;
+        }
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphabetic();
+        let end = start + code_bytes.len();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphabetic();
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_supp_atta(elem: &ChainElem) -> bool {
+    elem.is_atta() && elem_text_upper(elem).contains("SUPP")
+}
+
+fn is_gl_supp_atta(elem: &ChainElem) -> bool {
+    is_supp_atta(elem) && has_delimited_code(&elem_text_upper(elem), "GL")
+}
+
+fn is_anchor_cb_pf_atta(elem: &ChainElem) -> bool {
+    if !elem.is_atta() {
+        return false;
+    }
+    let text = elem_text_upper(elem);
+    has_delimited_code(&text, "CB") || has_delimited_code(&text, "PF")
+}
+
+fn is_inline_flow_meter(elem: &ChainElem, nouns: &[&str], keywords: &[&str]) -> bool {
+    if elem.implicit || !nouns.contains(&elem.noun.as_str()) {
+        return false;
+    }
+    let name = elem.name.as_deref().unwrap_or("").to_ascii_uppercase();
+    let spref = elem
+        .spref_name
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    keywords
+        .iter()
+        .any(|kw| name.contains(kw) || spref.contains(kw))
+}
+
+fn is_backward_flow(chain: &BranchChain) -> bool {
+    chain
+        .flow_direction
+        .as_deref()
+        .is_some_and(|f| f.trim().eq_ignore_ascii_case("BACKWARD"))
+}
+
+/// 沿链从 `idx` 附近解析局部管段向量 `(dx, dy, dz)`（mm）：优先元件自身非零向量，缺省取紧邻直管段。
+fn local_pipe_vector(chain: &BranchChain, idx: usize) -> Option<(f64, f64, f64)> {
+    let elem = &chain.elems[idx];
+    if elem.length_mm > 1.0e-3 {
+        let d = elem.end - elem.start;
+        return Some((d.x as f64, d.y as f64, d.z as f64));
+    }
+    for step in 1..chain.elems.len() {
+        if let Some(up) = idx.checked_sub(step) {
+            let e = &chain.elems[up];
+            if e.is_straight() && e.length_mm > 1.0e-3 {
+                let d = e.end - e.start;
+                return Some((d.x as f64, d.y as f64, d.z as f64));
+            }
+            if !e.is_pass_through() {
+                break;
+            }
+        }
+    }
+    for dn in (idx + 1)..chain.elems.len() {
+        let e = &chain.elems[dn];
+        if e.is_straight() && e.length_mm > 1.0e-3 {
+            let d = e.end - e.start;
+            return Some((d.x as f64, d.y as f64, d.z as f64));
+        }
+        if !e.is_pass_through() {
+            break;
+        }
+    }
+    None
+}
+
+/// 向量相对水平面的倾角（度，落在 `[0, 90]`）。
+fn angle_from_horizontal_deg(dx: f64, dy: f64, dz: f64) -> f64 {
+    let horiz = dx.hypot(dy);
+    dz.abs().atan2(horiz).to_degrees()
+}
+
+/// 在线流量仪表前后直管段校验（#188 前 5D 后 3D / #231 热式质量流量计前 10D 后 5D）。
+fn evaluate_flow_meter_straight_run(
+    rule: &'static BranRuleSpec,
+    chain: &BranchChain,
+    nouns: &[&str],
+    keywords: &[&str],
+    up_mult: f64,
+    down_mult: f64,
+    severity: Option<&'static str>,
+) -> BranRuleResultJson {
+    let backward = is_backward_flow(chain);
+    let up_dir = if backward {
+        Dir::Downstream
+    } else {
+        Dir::Upstream
+    };
+    let dn_dir = if backward {
+        Dir::Upstream
+    } else {
+        Dir::Downstream
+    };
+
+    let mut checked_pairs = 0usize;
+    let mut violations = Vec::new();
+    let mut warnings = Vec::new();
+
+    for (idx, elem) in chain.elems.iter().enumerate() {
+        if !is_inline_flow_meter(elem, nouns, keywords) {
+            continue;
+        }
+        let Some(od_mm) = resolve_local_od_mm(chain, idx) else {
+            warnings.push(format!(
+                "流量仪表 {} 缺少公称外径 D，跳过直管段倍数校验",
+                elem.refno
+            ));
+            continue;
+        };
+        let (up_len, up_bound) = chain.run_boundary(idx, up_dir);
+        let (dn_len, dn_bound) = chain.run_boundary(idx, dn_dir);
+        let up_req = up_mult * od_mm;
+        let dn_req = down_mult * od_mm;
+
+        checked_pairs += 1;
+        if up_len + MEASURE_EPS_MM < up_req {
+            let target_elem = up_bound.map(|i| &chain.elems[i]).unwrap_or(elem);
+            let mut highlight_refnos = Vec::new();
+            push_real_refno(&mut highlight_refnos, elem);
+            push_real_refno(&mut highlight_refnos, target_elem);
+            violations.push(BranViolationJson {
+                source: BranElemRefJson::from_elem(elem),
+                target: BranElemRefJson::from_elem(target_elem),
+                measured_mm: up_len,
+                threshold_mm: up_req,
+                margin_mm: up_len - up_req,
+                outside_diameter_mm: Some(od_mm),
+                severity,
+                highlight_refnos,
+                detail: format!(
+                    "流量仪表 {} 前直管段 {:.1} mm < 规范前{:.0}D（{:.1} mm，D={:.1} mm）",
+                    elem.refno, up_len, up_mult, up_req, od_mm
+                ),
+            });
+        }
+
+        checked_pairs += 1;
+        if dn_len + MEASURE_EPS_MM < dn_req {
+            let target_elem = dn_bound.map(|i| &chain.elems[i]).unwrap_or(elem);
+            let mut highlight_refnos = Vec::new();
+            push_real_refno(&mut highlight_refnos, elem);
+            push_real_refno(&mut highlight_refnos, target_elem);
+            violations.push(BranViolationJson {
+                source: BranElemRefJson::from_elem(elem),
+                target: BranElemRefJson::from_elem(target_elem),
+                measured_mm: dn_len,
+                threshold_mm: dn_req,
+                margin_mm: dn_len - dn_req,
+                outside_diameter_mm: Some(od_mm),
+                severity,
+                highlight_refnos,
+                detail: format!(
+                    "流量仪表 {} 后直管段 {:.1} mm < 规范后{:.0}D（{:.1} mm，D={:.1} mm）",
+                    elem.refno, dn_len, down_mult, dn_req, od_mm
+                ),
+            });
+        }
+    }
+
+    finalize_result(rule, checked_pairs, violations, warnings)
+}
+
+/// 布置#29（#198）：在线流量仪表（MD/LD/SD）不可装于自上而下流动的垂直管道。
+fn evaluate_flow_meter_no_downward_vertical(
+    rule: &'static BranRuleSpec,
+    chain: &BranchChain,
+    config: &BranRuleConfig,
+) -> BranRuleResultJson {
+    let backward = is_backward_flow(chain);
+    let mut checked_pairs = 0usize;
+    let mut violations = Vec::new();
+
+    for (idx, elem) in chain.elems.iter().enumerate() {
+        if !is_inline_flow_meter(elem, &["INST"], &["SD", "LD", "MD"]) {
+            continue;
+        }
+        let Some((dx, dy, dz_raw)) = local_pipe_vector(chain, idx) else {
+            continue;
+        };
+        let dz = if backward { -dz_raw } else { dz_raw };
+        let angle = angle_from_horizontal_deg(dx, dy, dz);
+        checked_pairs += 1;
+        if angle > config.vertical_angle_deg && dz < -MEASURE_EPS_MM {
+            let mut highlight_refnos = Vec::new();
+            push_real_refno(&mut highlight_refnos, elem);
+            violations.push(BranViolationJson {
+                source: BranElemRefJson::from_elem(elem),
+                target: BranElemRefJson::from_elem(elem),
+                measured_mm: angle,
+                threshold_mm: config.vertical_angle_deg,
+                margin_mm: config.vertical_angle_deg - angle,
+                outside_diameter_mm: resolve_local_od_mm(chain, idx),
+                severity: None,
+                highlight_refnos,
+                detail: format!(
+                    "在线流量仪表 {} 装于自上而下流动的垂直管段（倾角 {:.1}° > {:.1}°，沿流向 ΔZ={:.1} mm）",
+                    elem.refno, angle, config.vertical_angle_deg, dz
+                ),
+            });
+        }
+    }
+
+    finalize_result(rule, checked_pairs, violations, Vec::new())
+}
+
+/// 布置#36（#201）：检测阀门安装在立管上（标注为提醒级 `severity = Some("reminder")`）。
+fn evaluate_vertical_pipe_valve_reminder(
+    rule: &'static BranRuleSpec,
+    chain: &BranchChain,
+    config: &BranRuleConfig,
+) -> BranRuleResultJson {
+    let mut checked_pairs = 0usize;
+    let mut violations = Vec::new();
+
+    for (idx, elem) in chain.elems.iter().enumerate() {
+        if elem.implicit || elem.noun != "VALV" {
+            continue;
+        }
+        let Some((dx, dy, dz)) = local_pipe_vector(chain, idx) else {
+            continue;
+        };
+        let angle = angle_from_horizontal_deg(dx, dy, dz);
+        checked_pairs += 1;
+        if angle > config.vertical_angle_deg {
+            let mut highlight_refnos = Vec::new();
+            push_real_refno(&mut highlight_refnos, elem);
+            violations.push(BranViolationJson {
+                source: BranElemRefJson::from_elem(elem),
+                target: BranElemRefJson::from_elem(elem),
+                measured_mm: angle,
+                threshold_mm: config.vertical_angle_deg,
+                margin_mm: config.vertical_angle_deg - angle,
+                outside_diameter_mm: resolve_local_od_mm(chain, idx),
+                severity: Some("reminder"),
+                highlight_refnos,
+                detail: format!(
+                    "【提醒】阀门 {} 安装在立管上（管段倾角 {:.1}° > {:.1}°）",
+                    elem.refno, angle, config.vertical_angle_deg
+                ),
+            });
+        }
+    }
+
+    finalize_result(rule, checked_pairs, violations, Vec::new())
+}
+
+struct StraightRunSpan {
+    first_elem_idx: usize,
+    last_elem_idx: usize,
+    dz_mm: f64,
+    horiz_mm: f64,
+    angle_deg: f64,
+    supp_indices: Vec<usize>,
+}
+
+/// 把链按非直段管件切分为连续直管段（跨零长穿过件），并收集每段内的 `SUPP` ATTA。
+fn collect_straight_runs(chain: &BranchChain) -> Vec<StraightRunSpan> {
+    let mut runs = Vec::new();
+    let mut cur_first_straight: Option<usize> = None;
+    let mut cur_last_straight: Option<usize> = None;
+    let mut cur_supps: Vec<usize> = Vec::new();
+
+    let flush = |first: &mut Option<usize>,
+                 last: &mut Option<usize>,
+                 supps: &mut Vec<usize>,
+                 out: &mut Vec<StraightRunSpan>| {
+        if let (Some(f), Some(l)) = (*first, *last) {
+            let p0 = chain.elems[f].start;
+            let p1 = chain.elems[l].end;
+            let dx = (p1.x - p0.x) as f64;
+            let dy = (p1.y - p0.y) as f64;
+            let dz = (p1.z - p0.z) as f64;
+            let horiz = dx.hypot(dy);
+            if horiz.hypot(dz) > 1.0e-3 {
+                out.push(StraightRunSpan {
+                    first_elem_idx: f,
+                    last_elem_idx: l,
+                    dz_mm: dz,
+                    horiz_mm: horiz,
+                    angle_deg: angle_from_horizontal_deg(dx, dy, dz),
+                    supp_indices: std::mem::take(supps),
+                });
+            }
+        }
+        *first = None;
+        *last = None;
+        supps.clear();
+    };
+
+    for (idx, elem) in chain.elems.iter().enumerate() {
+        if elem.is_pass_through() {
+            if is_supp_atta(elem) {
+                cur_supps.push(idx);
+            }
+            continue;
+        }
+        if elem.is_straight() {
+            if cur_first_straight.is_none() {
+                cur_first_straight = Some(idx);
+            }
+            cur_last_straight = Some(idx);
+        } else {
+            flush(
+                &mut cur_first_straight,
+                &mut cur_last_straight,
+                &mut cur_supps,
+                &mut runs,
+            );
+        }
+    }
+    flush(
+        &mut cur_first_straight,
+        &mut cur_last_straight,
+        &mut cur_supps,
+        &mut runs,
+    );
+    runs
+}
+
+/// 仪控#24（#222）：根阀与传感器间仪表管线最小坡度 ≥2%（忽略“几”字形最后下行段）。
+fn evaluate_instrument_tube_min_slope(
+    rule: &'static BranRuleSpec,
+    chain: &BranchChain,
+    config: &BranRuleConfig,
+) -> BranRuleResultJson {
+    let runs = collect_straight_runs(chain);
+    // “几”字形判定：存在先升后降形态时，最后一段下行段（dz < -1 mm 且其后不再上升）豁免。
+    let first_rise = runs.iter().position(|r| r.dz_mm > 1.0);
+    let last_rise = runs.iter().rposition(|r| r.dz_mm > 1.0);
+    let last_descent = runs.iter().rposition(|r| r.dz_mm < -1.0);
+    let ignored_final_downleg = match (first_rise, last_rise, last_descent) {
+        (Some(_), Some(lr), Some(ld)) if ld > lr => Some(ld),
+        _ => None,
+    };
+
+    let min_slope = config.min_slope_percent;
+    let mut checked_pairs = 0usize;
+    let mut violations = Vec::new();
+
+    for (run_idx, run) in runs.iter().enumerate() {
+        if Some(run_idx) == ignored_final_downleg {
+            continue;
+        }
+        if run.angle_deg > config.vertical_angle_deg || run.horiz_mm <= 1.0e-3 {
+            continue;
+        }
+        let slope_pct = (run.dz_mm.abs() / run.horiz_mm) * 100.0;
+        checked_pairs += 1;
+        if slope_pct + MEASURE_EPS_MM >= min_slope {
+            continue;
+        }
+        let src_elem = &chain.elems[run.first_elem_idx];
+        let tgt_elem = &chain.elems[run.last_elem_idx];
+        let mut highlight_refnos = Vec::new();
+        push_real_refno(&mut highlight_refnos, src_elem);
+        push_real_refno(&mut highlight_refnos, tgt_elem);
+        violations.push(BranViolationJson {
+            source: BranElemRefJson::from_elem(src_elem),
+            target: BranElemRefJson::from_elem(tgt_elem),
+            measured_mm: slope_pct,
+            threshold_mm: min_slope,
+            margin_mm: slope_pct - min_slope,
+            outside_diameter_mm: resolve_local_od_mm(chain, run.first_elem_idx),
+            severity: None,
+            highlight_refnos,
+            detail: format!(
+                "仪表管直段 {}..{} 坡度 {:.2}% < 规范最小 {:.1}%（ΔZ={:.1} mm，水平投影 {:.1} mm）",
+                src_elem.refno, tgt_elem.refno, slope_pct, min_slope, run.dz_mm, run.horiz_mm
+            ),
+        });
+    }
+
+    finalize_result(rule, checked_pairs, violations, Vec::new())
+}
+
+/// 沿指定方向在紧邻直管段内找最近的 `SUPP` ATTA（不跨过其它非直段管件），返回 `(supp_idx, 距指定参考沿轴坐标的距离)`。
+fn nearest_supp_along_straight(
+    chain: &BranchChain,
+    from_idx: usize,
+    dir: Dir,
+    ref_along_mm: f64,
+) -> Option<(usize, f64)> {
+    let step: i64 = match dir {
+        Dir::Upstream => -1,
+        Dir::Downstream => 1,
+    };
+    let mut i = from_idx as i64 + step;
+    while i >= 0 && (i as usize) < chain.elems.len() {
+        let idx = i as usize;
+        let elem = &chain.elems[idx];
+        if is_supp_atta(elem) {
+            return Some((idx, (elem.along_start_mm - ref_along_mm).abs()));
+        }
+        if elem.is_pass_through() || elem.is_straight() {
+            i += step;
+            continue;
+        }
+        break;
+    }
+    None
+}
+
+/// 仪控#25（#223）：弯头两侧两个 `SUPP` 支架距弯心均 ≥150 mm 且至少一个 ≤400 mm（两侧均须设支架）。
+fn evaluate_bend_flanking_supports(
+    rule: &'static BranRuleSpec,
+    chain: &BranchChain,
+    config: &BranRuleConfig,
+) -> BranRuleResultJson {
+    let min_mm = config.bend_support_min_mm;
+    let near_max_mm = config.bend_support_near_max_mm;
+    let mut checked_pairs = 0usize;
+    let mut violations = Vec::new();
+
+    for (idx, bend) in chain.elems.iter().enumerate() {
+        if !is_bend(bend) {
+            continue;
+        }
+        let center_along = 0.5 * (bend.along_start_mm + bend.along_end_mm);
+        let up = nearest_supp_along_straight(chain, idx, Dir::Upstream, center_along);
+        let dn = nearest_supp_along_straight(chain, idx, Dir::Downstream, center_along);
+        checked_pairs += 1;
+
+        match (up, dn) {
+            (Some((up_idx, d_up)), Some((dn_idx, d_dn))) => {
+                if d_up + MEASURE_EPS_MM < min_mm || d_dn + MEASURE_EPS_MM < min_mm {
+                    let (bad_idx, bad_d) = if d_up <= d_dn {
+                        (up_idx, d_up)
+                    } else {
+                        (dn_idx, d_dn)
+                    };
+                    let supp = &chain.elems[bad_idx];
+                    let mut highlight_refnos = Vec::new();
+                    push_real_refno(&mut highlight_refnos, bend);
+                    push_real_refno(&mut highlight_refnos, supp);
+                    violations.push(BranViolationJson {
+                        source: BranElemRefJson::from_elem(bend),
+                        target: BranElemRefJson::from_elem(supp),
+                        measured_mm: bad_d,
+                        threshold_mm: min_mm,
+                        margin_mm: bad_d - min_mm,
+                        outside_diameter_mm: resolve_local_od_mm(chain, idx),
+                        severity: None,
+                        highlight_refnos,
+                        detail: format!(
+                            "弯头 {} 侧支架 {} 距弯心 {:.1} mm < 规范最小 {:.1} mm（上游 {:.1} / 下游 {:.1} mm）",
+                            bend.refno, supp.refno, bad_d, min_mm, d_up, d_dn
+                        ),
+                    });
+                } else if d_up - MEASURE_EPS_MM > near_max_mm && d_dn - MEASURE_EPS_MM > near_max_mm
+                {
+                    let (near_idx, near_d) = if d_up <= d_dn {
+                        (up_idx, d_up)
+                    } else {
+                        (dn_idx, d_dn)
+                    };
+                    let supp = &chain.elems[near_idx];
+                    let mut highlight_refnos = Vec::new();
+                    push_real_refno(&mut highlight_refnos, bend);
+                    push_real_refno(&mut highlight_refnos, supp);
+                    violations.push(BranViolationJson {
+                        source: BranElemRefJson::from_elem(bend),
+                        target: BranElemRefJson::from_elem(supp),
+                        measured_mm: near_d,
+                        threshold_mm: near_max_mm,
+                        margin_mm: near_max_mm - near_d,
+                        outside_diameter_mm: resolve_local_od_mm(chain, idx),
+                        severity: None,
+                        highlight_refnos,
+                        detail: format!(
+                            "弯头 {} 两侧支架均超 {:.1} mm（上游 {:.1} / 下游 {:.1} mm，要求至少一侧 ≤{:.1} mm）",
+                            bend.refno, near_max_mm, d_up, d_dn, near_max_mm
+                        ),
+                    });
+                }
+            }
+            _ => {
+                let missing = match (up.is_some(), dn.is_some()) {
+                    (false, false) => "上下游两侧均缺",
+                    (false, true) => "上游侧缺",
+                    (true, false) => "下游侧缺",
+                    (true, true) => unreachable!(),
+                };
+                let mut highlight_refnos = Vec::new();
+                push_real_refno(&mut highlight_refnos, bend);
+                violations.push(BranViolationJson {
+                    source: BranElemRefJson::from_elem(bend),
+                    target: BranElemRefJson::from_elem(bend),
+                    measured_mm: 0.0,
+                    threshold_mm: min_mm,
+                    margin_mm: -min_mm,
+                    outside_diameter_mm: resolve_local_od_mm(chain, idx),
+                    severity: None,
+                    highlight_refnos,
+                    detail: format!(
+                        "弯头 {} {missing} SUPP 支架（规范要求两侧各设支架）",
+                        bend.refno
+                    ),
+                });
+            }
+        }
+    }
+
+    finalize_result(rule, checked_pairs, violations, Vec::new())
+}
+
+/// 仪控#26（#224）：首个仪表管 `SUPP` 支架与工艺管锚固点（`CB`/`PF`）的距离范围 1000~1600 mm。
+fn evaluate_anchor_to_first_support_range(
+    rule: &'static BranRuleSpec,
+    chain: &BranchChain,
+    config: &BranRuleConfig,
+) -> BranRuleResultJson {
+    let min_mm = config.anchor_first_support_min_mm;
+    let max_mm = config.anchor_first_support_max_mm;
+    let mut checked_pairs = 0usize;
+    let mut violations = Vec::new();
+
+    for (idx, anchor) in chain.elems.iter().enumerate() {
+        if !is_anchor_cb_pf_atta(anchor) {
+            continue;
+        }
+        // 优先取下游首个 SUPP ATTA；若锚固点位于链尾，则回退上游首个 SUPP ATTA。
+        let first_supp = chain.elems[(idx + 1)..]
+            .iter()
+            .enumerate()
+            .find_map(|(off, e)| is_supp_atta(e).then_some(idx + 1 + off))
+            .or_else(|| {
+                chain.elems[..idx]
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(i, e)| is_supp_atta(e).then_some(i))
+            });
+        let Some(supp_idx) = first_supp else {
+            continue;
+        };
+        let supp = &chain.elems[supp_idx];
+        let dist = (supp.along_start_mm - anchor.along_start_mm).abs();
+        checked_pairs += 1;
+        if dist + MEASURE_EPS_MM >= min_mm && dist - MEASURE_EPS_MM <= max_mm {
+            continue;
+        }
+        let (threshold_mm, margin_mm) = if dist < min_mm {
+            (min_mm, dist - min_mm)
+        } else {
+            (max_mm, max_mm - dist)
+        };
+        let mut highlight_refnos = Vec::new();
+        push_real_refno(&mut highlight_refnos, anchor);
+        push_real_refno(&mut highlight_refnos, supp);
+        violations.push(BranViolationJson {
+            source: BranElemRefJson::from_elem(anchor),
+            target: BranElemRefJson::from_elem(supp),
+            measured_mm: dist,
+            threshold_mm,
+            margin_mm,
+            outside_diameter_mm: resolve_local_od_mm(chain, idx),
+            severity: None,
+            highlight_refnos,
+            detail: format!(
+                "锚固点 {} ↔ 首个支架 {} 距离 {:.1} mm 超出规范区间 [{:.0}, {:.0}] mm",
+                anchor.refno, supp.refno, dist, min_mm, max_mm
+            ),
+        });
+    }
+
+    finalize_result(rule, checked_pairs, violations, Vec::new())
+}
+
+/// 仪控#27（#225 水平 <85° ≤1200 mm）与 仪控#28（#226 垂直 >85° ≤1500 mm）直管段最大支撑间距。
+fn evaluate_straight_run_support_max_span(
+    rule: &'static BranRuleSpec,
+    chain: &BranchChain,
+    config: &BranRuleConfig,
+    vertical: bool,
+) -> BranRuleResultJson {
+    let max_span = if vertical {
+        config.vert_support_max_span_mm
+    } else {
+        config.horiz_support_max_span_mm
+    };
+    let kind_label = if vertical { "垂直" } else { "水平" };
+    let runs = collect_straight_runs(chain);
+    let mut checked_pairs = 0usize;
+    let mut violations = Vec::new();
+
+    for run in &runs {
+        let matches_orientation = if vertical {
+            run.angle_deg > config.vertical_angle_deg
+        } else {
+            run.angle_deg < config.vertical_angle_deg
+        };
+        if !matches_orientation || run.supp_indices.len() < 2 {
+            continue;
+        }
+        for pair in run.supp_indices.windows(2) {
+            let sa = &chain.elems[pair[0]];
+            let sb = &chain.elems[pair[1]];
+            let gap = (sb.along_start_mm - sa.along_start_mm).abs();
+            checked_pairs += 1;
+            if gap - MEASURE_EPS_MM <= max_span {
+                continue;
+            }
+            let mut highlight_refnos = Vec::new();
+            push_real_refno(&mut highlight_refnos, sa);
+            push_real_refno(&mut highlight_refnos, sb);
+            violations.push(BranViolationJson {
+                source: BranElemRefJson::from_elem(sa),
+                target: BranElemRefJson::from_elem(sb),
+                measured_mm: gap,
+                threshold_mm: max_span,
+                margin_mm: max_span - gap,
+                outside_diameter_mm: resolve_local_od_mm(chain, pair[0]),
+                severity: None,
+                highlight_refnos,
+                detail: format!(
+                    "{kind_label}直管段相邻支架 {} ↔ {} 间距 {:.1} mm > 规范上限 {:.1} mm（超 {:.1} mm）",
+                    sa.refno, sb.refno, gap, max_span, gap - max_span
+                ),
+            });
+        }
+    }
+
+    finalize_result(rule, checked_pairs, violations, Vec::new())
+}
+
+/// 仪控#30（#228）：连续弯曲仪表管支架设置原则：
+/// `A + B + C ≤ 1000 mm` 则 C 段不设支架且 A、B 均 `> 150 mm`；
+/// `A + B + C > 1000 mm` 则 C 段设 1 个 `GL` 支架。
+fn evaluate_double_bend_support_principle(
+    rule: &'static BranRuleSpec,
+    chain: &BranchChain,
+    config: &BranRuleConfig,
+) -> BranRuleResultJson {
+    let limit = config.double_bend_span_limit_mm;
+    let min_ab = config.bend_support_min_mm;
+    let mut checked_pairs = 0usize;
+    let mut violations = Vec::new();
+    let mut warnings = Vec::new();
+
+    for (idx_a, bend_a) in chain.elems.iter().enumerate() {
+        if !is_bend(bend_a) {
+            continue;
+        }
+        let (c_len, next_idx) = chain.run_boundary(idx_a, Dir::Downstream);
+        let Some(idx_b) = next_idx else {
+            continue;
+        };
+        let bend_b = &chain.elems[idx_b];
+        if !is_bend(bend_b) {
+            continue;
+        }
+        let up = nearest_supp_along_straight(chain, idx_a, Dir::Upstream, bend_a.along_start_mm);
+        let dn = nearest_supp_along_straight(chain, idx_b, Dir::Downstream, bend_b.along_end_mm);
+        let (Some((_, a_len)), Some((_, b_len))) = (up, dn) else {
+            warnings.push(format!(
+                "连续弯头 {} ↔ {} 缺少外侧 SUPP 支架，跳过 A+B+C 连续弯曲原则判定",
+                bend_a.refno, bend_b.refno
+            ));
+            continue;
+        };
+        let total = a_len + b_len + c_len;
+        let c_supps: Vec<usize> = ((idx_a + 1)..idx_b)
+            .filter(|&i| is_supp_atta(&chain.elems[i]))
+            .collect();
+        let c_gl_count = c_supps
+            .iter()
+            .filter(|&&i| is_gl_supp_atta(&chain.elems[i]))
+            .count();
+
+        checked_pairs += 1;
+        let mut highlight_refnos = Vec::new();
+        push_real_refno(&mut highlight_refnos, bend_a);
+        push_real_refno(&mut highlight_refnos, bend_b);
+
+        if total - MEASURE_EPS_MM <= limit {
+            if !c_supps.is_empty() {
+                let extra = &chain.elems[c_supps[0]];
+                push_real_refno(&mut highlight_refnos, extra);
+                violations.push(BranViolationJson {
+                    source: BranElemRefJson::from_elem(bend_a),
+                    target: BranElemRefJson::from_elem(extra),
+                    measured_mm: total,
+                    threshold_mm: limit,
+                    margin_mm: -(c_supps.len() as f64),
+                    outside_diameter_mm: resolve_local_od_mm(chain, idx_a),
+                    severity: None,
+                    highlight_refnos,
+                    detail: format!(
+                        "连续弯头 {} ↔ {}（A+B+C={:.1} mm ≤ {:.0} mm）C 段不应设支架，实测存在 {} 个（如 {}）",
+                        bend_a.refno, bend_b.refno, total, limit, c_supps.len(), extra.refno
+                    ),
+                });
+            } else if a_len <= min_ab + MEASURE_EPS_MM || b_len <= min_ab + MEASURE_EPS_MM {
+                let bad = a_len.min(b_len);
+                violations.push(BranViolationJson {
+                    source: BranElemRefJson::from_elem(bend_a),
+                    target: BranElemRefJson::from_elem(bend_b),
+                    measured_mm: bad,
+                    threshold_mm: min_ab,
+                    margin_mm: bad - min_ab,
+                    outside_diameter_mm: resolve_local_od_mm(chain, idx_a),
+                    severity: None,
+                    highlight_refnos,
+                    detail: format!(
+                        "连续弯头 {} ↔ {}（A+B+C={:.1} mm ≤ {:.0} mm）要求 A/B 均 >{:.0} mm，实测 A={:.1}、B={:.1} mm",
+                        bend_a.refno, bend_b.refno, total, limit, min_ab, a_len, b_len
+                    ),
+                });
+            }
+        } else if c_gl_count != 1 {
+            violations.push(BranViolationJson {
+                source: BranElemRefJson::from_elem(bend_a),
+                target: BranElemRefJson::from_elem(bend_b),
+                measured_mm: total,
+                threshold_mm: limit,
+                margin_mm: limit - total,
+                outside_diameter_mm: resolve_local_od_mm(chain, idx_a),
+                severity: None,
+                highlight_refnos,
+                detail: format!(
+                    "连续弯头 {} ↔ {}（A+B+C={:.1} mm > {:.0} mm）要求 C 段设 1 个 GL 支架，实测 {} 个",
+                    bend_a.refno, bend_b.refno, total, limit, c_gl_count
+                ),
+            });
+        }
+    }
+
+    finalize_result(rule, checked_pairs, violations, warnings)
 }
 
 fn finalize_result(
@@ -823,6 +1779,48 @@ pub fn evaluate_chain(
             BranRuleKind::RingToSurfaceWeldGap => {
                 evaluate_atta_surface_weld_pairs(rule, chain, config, true)
             }
+            BranRuleKind::InlineFlowMeterStraightRun5D3D => evaluate_flow_meter_straight_run(
+                rule,
+                chain,
+                &["INST"],
+                &["SD", "LD", "MD"],
+                5.0,
+                3.0,
+                None,
+            ),
+            BranRuleKind::InlineFlowMeterNoDownwardVertical => {
+                evaluate_flow_meter_no_downward_vertical(rule, chain, config)
+            }
+            BranRuleKind::VerticalPipeValveReminder => {
+                evaluate_vertical_pipe_valve_reminder(rule, chain, config)
+            }
+            BranRuleKind::InstrumentTubeMinSlope => {
+                evaluate_instrument_tube_min_slope(rule, chain, config)
+            }
+            BranRuleKind::BendFlankingSupports => {
+                evaluate_bend_flanking_supports(rule, chain, config)
+            }
+            BranRuleKind::AnchorToFirstSupportRange => {
+                evaluate_anchor_to_first_support_range(rule, chain, config)
+            }
+            BranRuleKind::HorizontalSupportMaxSpan => {
+                evaluate_straight_run_support_max_span(rule, chain, config, false)
+            }
+            BranRuleKind::VerticalSupportMaxSpan => {
+                evaluate_straight_run_support_max_span(rule, chain, config, true)
+            }
+            BranRuleKind::DoubleBendSupportPrinciple => {
+                evaluate_double_bend_support_principle(rule, chain, config)
+            }
+            BranRuleKind::ThermalMassFlowMeterStraightRun10D5D => evaluate_flow_meter_straight_run(
+                rule,
+                chain,
+                &["EQUI", "EQUIP", "INST"],
+                &["MD"],
+                10.0,
+                5.0,
+                Some("semi_auto"),
+            ),
         })
         .collect();
 
@@ -1684,6 +2682,774 @@ mod tests {
                 &no_weld_ok,
                 Some(&["layout-018".to_string()]),
                 &BranRuleConfig::default(),
+            )
+            .results[0]
+                .violation_total,
+            0
+        );
+    }
+
+    fn named_member(
+        refno: &str,
+        order: u32,
+        noun: &str,
+        name: &str,
+        start: [f64; 3],
+        end: [f64; 3],
+        od: Option<f64>,
+    ) -> BranchMember {
+        serde_json::from_value(serde_json::json!({
+            "refno": refno,
+            "owner_refno": "1_100",
+            "start": start,
+            "end": end,
+            "pos": start,
+            "order": order,
+            "noun": noun,
+            "name": name,
+            "outside_diameter": od,
+        }))
+        .expect("named BranchMember 夹具")
+    }
+
+    fn build_chain_with_flow(members: Vec<BranchMember>, flow: Option<&str>) -> BranchChain {
+        let query = BranchQueryResult {
+            branch_refno: "1_100".to_string(),
+            flow_direction: flow.map(str::to_string),
+            members,
+            ..Default::default()
+        };
+        BranchChain::from_query(RefU64(100), &query).expect("建链应成功")
+    }
+
+    #[test]
+    fn layout_014_and_inst_033_flow_meter_straight_runs_and_backward_flow() {
+        // OD=100 mm → layout-014 要求前 500 mm 后 300 mm；inst-033(MD) 要求前 1000 mm 后 500 mm（semi_auto）
+        let mk = |up_len: f64, dn_len: f64, flow: &str| {
+            build_chain_with_flow(
+                vec![
+                    member(
+                        "1_e1",
+                        0,
+                        "ELBO",
+                        [-100.0, 0.0, 0.0],
+                        [0.0, 0.0, 0.0],
+                        Some(100.0),
+                    ),
+                    member(
+                        "1_e1~1_m",
+                        1,
+                        "TUBI",
+                        [0.0, 0.0, 0.0],
+                        [up_len, 0.0, 0.0],
+                        Some(100.0),
+                    ),
+                    named_member(
+                        "1_m",
+                        2,
+                        "INST",
+                        "/1RCP-MD01",
+                        [up_len, 0.0, 0.0],
+                        [up_len + 50.0, 0.0, 0.0],
+                        Some(100.0),
+                    ),
+                    member(
+                        "1_m~1_e2",
+                        3,
+                        "TUBI",
+                        [up_len + 50.0, 0.0, 0.0],
+                        [up_len + 50.0 + dn_len, 0.0, 0.0],
+                        Some(100.0),
+                    ),
+                    member(
+                        "1_e2",
+                        4,
+                        "ELBO",
+                        [up_len + 50.0 + dn_len, 0.0, 0.0],
+                        [up_len + 50.0 + dn_len, 100.0, 0.0],
+                        Some(100.0),
+                    ),
+                ],
+                Some(flow),
+            )
+        };
+
+        // 正向：前 400 (<500 违规)、后 350 (≥300 通过)
+        let fwd_bad = mk(400.0, 350.0, "FORWARD");
+        let r14 = &evaluate_chain(
+            &fwd_bad,
+            Some(&["layout-014".to_string()]),
+            &BranRuleConfig::default(),
+        )
+        .results[0];
+        assert_eq!(r14.violation_total, 1);
+        assert!((r14.violations[0].measured_mm - 400.0).abs() < 1e-6);
+        assert!((r14.violations[0].threshold_mm - 500.0).abs() < 1e-6);
+
+        // 反向（BACKWARD）：此时 350 为前直段 (<500 违规)、400 为后直段 (≥300 通过)
+        let bwd_bad = mk(400.0, 350.0, "BACKWARD");
+        let r14_b = &evaluate_chain(
+            &bwd_bad,
+            Some(&["layout-014".to_string()]),
+            &BranRuleConfig::default(),
+        )
+        .results[0];
+        assert_eq!(r14_b.violation_total, 1);
+        assert!((r14_b.violations[0].measured_mm - 350.0).abs() < 1e-6);
+
+        // 正向达标：前 550 / 后 350 → layout-014 通过
+        let fwd_ok = mk(550.0, 350.0, "FORWARD");
+        assert_eq!(
+            evaluate_chain(
+                &fwd_ok,
+                Some(&["layout-014".to_string()]),
+                &BranRuleConfig::default(),
+            )
+            .results[0]
+                .violation_total,
+            0
+        );
+
+        // inst-033 (前 10D=1000 / 后 5D=500)：前 800 后 600 → 1 条 semi_auto 违规
+        let md_chain = mk(800.0, 600.0, "FORWARD");
+        let r33 = &evaluate_chain(
+            &md_chain,
+            Some(&["inst-033".to_string()]),
+            &BranRuleConfig::default(),
+        )
+        .results[0];
+        assert_eq!(r33.violation_total, 1);
+        assert_eq!(r33.violations[0].severity, Some("semi_auto"));
+        assert!((r33.violations[0].threshold_mm - 1000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn layout_029_and_layout_036_downward_flow_meter_and_vertical_valve_reminder() {
+        // 1) 自上而下垂直管（z: 1000 → 0）上的 MD 流量仪表 → layout-029 违规
+        let down = build_chain_with_flow(
+            vec![
+                member("t1", 0, "TUBI", [0.0, 0.0, 1000.0], [0.0, 0.0, 500.0], None),
+                named_member(
+                    "1_md",
+                    1,
+                    "INST",
+                    "/1RCP-MD01",
+                    [0.0, 0.0, 500.0],
+                    [0.0, 0.0, 450.0],
+                    None,
+                ),
+                member("t2", 2, "TUBI", [0.0, 0.0, 450.0], [0.0, 0.0, 0.0], None),
+            ],
+            Some("FORWARD"),
+        );
+        assert_eq!(
+            evaluate_chain(
+                &down,
+                Some(&["layout-029".to_string()]),
+                &BranRuleConfig::default(),
+            )
+            .results[0]
+                .violation_total,
+            1
+        );
+
+        // 2) 自下而上垂直管（z: 0 → 1000）：FORWARD 通过；BACKWARD 变为自上而下 → 违规
+        let up_members = vec![
+            member("t1", 0, "TUBI", [0.0, 0.0, 0.0], [0.0, 0.0, 500.0], None),
+            named_member(
+                "1_ld",
+                1,
+                "INST",
+                "/1RCP-LD01",
+                [0.0, 0.0, 500.0],
+                [0.0, 0.0, 550.0],
+                None,
+            ),
+            member("t2", 2, "TUBI", [0.0, 0.0, 550.0], [0.0, 0.0, 1000.0], None),
+        ];
+        let up_fwd = build_chain_with_flow(up_members.clone(), Some("FORWARD"));
+        assert_eq!(
+            evaluate_chain(
+                &up_fwd,
+                Some(&["layout-029".to_string()]),
+                &BranRuleConfig::default(),
+            )
+            .results[0]
+                .violation_total,
+            0
+        );
+        let up_bwd = build_chain_with_flow(up_members, Some("BACKWARD"));
+        assert_eq!(
+            evaluate_chain(
+                &up_bwd,
+                Some(&["layout-029".to_string()]),
+                &BranRuleConfig::default(),
+            )
+            .results[0]
+                .violation_total,
+            1
+        );
+
+        // 3) layout-036：立管上阀门报 reminder；水平管上阀门 0 条
+        let vert_valv = build_chain(vec![
+            member("t1", 0, "TUBI", [0.0, 0.0, 0.0], [0.0, 0.0, 500.0], None),
+            member(
+                "1_v1",
+                1,
+                "VALV",
+                [0.0, 0.0, 500.0],
+                [0.0, 0.0, 600.0],
+                None,
+            ),
+            member(
+                "t2",
+                2,
+                "TUBI",
+                [0.0, 0.0, 600.0],
+                [1000.0, 0.0, 600.0],
+                None,
+            ),
+            member(
+                "1_v2",
+                3,
+                "VALV",
+                [1000.0, 0.0, 600.0],
+                [1100.0, 0.0, 600.0],
+                None,
+            ),
+        ]);
+        let r36 = &evaluate_chain(
+            &vert_valv,
+            Some(&["layout-036".to_string()]),
+            &BranRuleConfig::default(),
+        )
+        .results[0];
+        assert_eq!(r36.violation_total, 1);
+        assert_eq!(r36.violations[0].source.refno, "1_v1");
+        assert_eq!(r36.violations[0].severity, Some("reminder"));
+    }
+
+    #[test]
+    fn inst_024_min_slope_2_percent_and_ji_shape_final_downleg_exempt() {
+        // 1) 单段坡度 1%（ΔZ=10 / 水平 1000）< 2% → 违规
+        let bad = build_chain(vec![member(
+            "t1",
+            0,
+            "TUBI",
+            [0.0, 0.0, 0.0],
+            [1000.0, 0.0, 10.0],
+            None,
+        )]);
+        let r_bad = &evaluate_chain(
+            &bad,
+            Some(&["inst-024".to_string()]),
+            &BranRuleConfig::default(),
+        )
+        .results[0];
+        assert_eq!(r_bad.violation_total, 1);
+        assert!((r_bad.violations[0].measured_mm - 1.0).abs() < 1e-3);
+
+        // 2) “几”字形管线：竖直上升(ΔZ=+500) → 顶部 3% 达标段(ΔZ=+30/1000) → 末段下行(ΔZ=-10/1000，1% 豁免) → 0 违规
+        let ji = build_chain(vec![
+            member("t_up", 0, "TUBI", [0.0, 0.0, 0.0], [0.0, 0.0, 500.0], None),
+            member("e1", 1, "ELBO", [0.0, 0.0, 500.0], [50.0, 0.0, 550.0], None),
+            member(
+                "t_top",
+                2,
+                "TUBI",
+                [50.0, 0.0, 550.0],
+                [1050.0, 0.0, 580.0],
+                None,
+            ),
+            member(
+                "e2",
+                3,
+                "ELBO",
+                [1050.0, 0.0, 580.0],
+                [1100.0, 0.0, 550.0],
+                None,
+            ),
+            member(
+                "t_down",
+                4,
+                "TUBI",
+                [1100.0, 0.0, 550.0],
+                [2100.0, 0.0, 540.0],
+                None,
+            ),
+        ]);
+        assert_eq!(
+            evaluate_chain(
+                &ji,
+                Some(&["inst-024".to_string()]),
+                &BranRuleConfig::default(),
+            )
+            .results[0]
+                .violation_total,
+            0
+        );
+    }
+
+    #[test]
+    fn inst_025_bend_flanking_supports_min_150_and_near_400_and_both_sides() {
+        // 弯头 e1：[500,0,0]→[500,20,0]（along 500..520，弯心 510）；上游支架在 510-u，下游支架在 510+d
+        let mk = |up: Option<f64>, dn: Option<f64>| {
+            let mut m = Vec::new();
+            let mut ord = 0u32;
+            if let Some(u) = up {
+                let pos = 510.0 - u;
+                m.push(member(
+                    "t0",
+                    ord,
+                    "TUBI",
+                    [0.0, 0.0, 0.0],
+                    [pos, 0.0, 0.0],
+                    None,
+                ));
+                ord += 1;
+                m.push(named_member(
+                    "s_up",
+                    ord,
+                    "ATTA",
+                    "/1SUPP-01",
+                    [pos, 0.0, 0.0],
+                    [pos, 0.0, 0.0],
+                    None,
+                ));
+                ord += 1;
+                m.push(member(
+                    "t1",
+                    ord,
+                    "TUBI",
+                    [pos, 0.0, 0.0],
+                    [500.0, 0.0, 0.0],
+                    None,
+                ));
+                ord += 1;
+            } else {
+                m.push(member(
+                    "t0",
+                    ord,
+                    "TUBI",
+                    [0.0, 0.0, 0.0],
+                    [500.0, 0.0, 0.0],
+                    None,
+                ));
+                ord += 1;
+            }
+            m.push(member(
+                "e1",
+                ord,
+                "ELBO",
+                [500.0, 0.0, 0.0],
+                [500.0, 20.0, 0.0],
+                None,
+            ));
+            ord += 1;
+            if let Some(d) = dn {
+                let y_end = 20.0 + (d - 10.0);
+                m.push(member(
+                    "t2",
+                    ord,
+                    "TUBI",
+                    [500.0, 20.0, 0.0],
+                    [500.0, y_end, 0.0],
+                    None,
+                ));
+                ord += 1;
+                m.push(named_member(
+                    "s_dn",
+                    ord,
+                    "ATTA",
+                    "/1SUPP-02",
+                    [500.0, y_end, 0.0],
+                    [500.0, y_end, 0.0],
+                    None,
+                ));
+                ord += 1;
+                m.push(member(
+                    "t3",
+                    ord,
+                    "TUBI",
+                    [500.0, y_end, 0.0],
+                    [500.0, y_end + 200.0, 0.0],
+                    None,
+                ));
+            } else {
+                m.push(member(
+                    "t2",
+                    ord,
+                    "TUBI",
+                    [500.0, 20.0, 0.0],
+                    [500.0, 520.0, 0.0],
+                    None,
+                ));
+            }
+            build_chain(m)
+        };
+
+        // 200 & 350 → 通过
+        assert_eq!(
+            evaluate_chain(
+                &mk(Some(200.0), Some(350.0)),
+                Some(&["inst-025".to_string()]),
+                &BranRuleConfig::default()
+            )
+            .results[0]
+                .violation_total,
+            0
+        );
+        // 100 (<150) & 300 → 违规
+        assert_eq!(
+            evaluate_chain(
+                &mk(Some(100.0), Some(300.0)),
+                Some(&["inst-025".to_string()]),
+                &BranRuleConfig::default()
+            )
+            .results[0]
+                .violation_total,
+            1
+        );
+        // 450 & 500（均 >400）→ 违规
+        assert_eq!(
+            evaluate_chain(
+                &mk(Some(450.0), Some(500.0)),
+                Some(&["inst-025".to_string()]),
+                &BranRuleConfig::default()
+            )
+            .results[0]
+                .violation_total,
+            1
+        );
+        // 缺下游支架 → 违规
+        assert_eq!(
+            evaluate_chain(
+                &mk(Some(200.0), None),
+                Some(&["inst-025".to_string()]),
+                &BranRuleConfig::default()
+            )
+            .results[0]
+                .violation_total,
+            1
+        );
+    }
+
+    #[test]
+    fn inst_026_027_028_anchor_first_support_and_horiz_vert_max_spans() {
+        // inst-026: 锚固点 CB 距首个 SUPP 1200 mm 通过；800 mm 违规；PF 距 1800 mm 违规
+        let anchor_ok = build_chain(vec![
+            named_member(
+                "a_cb",
+                0,
+                "ATTA",
+                "/1ATTA-CB-01",
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                None,
+            ),
+            member("t1", 1, "TUBI", [0.0, 0.0, 0.0], [1200.0, 0.0, 0.0], None),
+            named_member(
+                "s1",
+                2,
+                "ATTA",
+                "/1SUPP-01",
+                [1200.0, 0.0, 0.0],
+                [1200.0, 0.0, 0.0],
+                None,
+            ),
+        ]);
+        assert_eq!(
+            evaluate_chain(
+                &anchor_ok,
+                Some(&["inst-026".to_string()]),
+                &BranRuleConfig::default()
+            )
+            .results[0]
+                .violation_total,
+            0
+        );
+        let anchor_bad = build_chain(vec![
+            named_member(
+                "a_pf",
+                0,
+                "ATTA",
+                "/1ATTA-PF-01",
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                None,
+            ),
+            member("t1", 1, "TUBI", [0.0, 0.0, 0.0], [1800.0, 0.0, 0.0], None),
+            named_member(
+                "s1",
+                2,
+                "ATTA",
+                "/1SUPP-01",
+                [1800.0, 0.0, 0.0],
+                [1800.0, 0.0, 0.0],
+                None,
+            ),
+        ]);
+        assert_eq!(
+            evaluate_chain(
+                &anchor_bad,
+                Some(&["inst-026".to_string()]),
+                &BranRuleConfig::default()
+            )
+            .results[0]
+                .violation_total,
+            1
+        );
+
+        // inst-027（水平 ≤1200）与 inst-028（垂直 ≤1500）：
+        // 水平段两跨：1100（过）+ 1350（27 违规，28 忽略）；
+        // 垂直段两跨：1400（过）+ 1650（28 违规，27 忽略）
+        let spans = build_chain(vec![
+            named_member(
+                "sh1",
+                0,
+                "ATTA",
+                "/1SUPP-H1",
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                None,
+            ),
+            member("th1", 1, "TUBI", [0.0, 0.0, 0.0], [1100.0, 0.0, 0.0], None),
+            named_member(
+                "sh2",
+                2,
+                "ATTA",
+                "/1SUPP-H2",
+                [1100.0, 0.0, 0.0],
+                [1100.0, 0.0, 0.0],
+                None,
+            ),
+            member(
+                "th2",
+                3,
+                "TUBI",
+                [1100.0, 0.0, 0.0],
+                [2450.0, 0.0, 0.0],
+                None,
+            ),
+            named_member(
+                "sh3",
+                4,
+                "ATTA",
+                "/1SUPP-H3",
+                [2450.0, 0.0, 0.0],
+                [2450.0, 0.0, 0.0],
+                None,
+            ),
+            member(
+                "e1",
+                5,
+                "ELBO",
+                [2450.0, 0.0, 0.0],
+                [2500.0, 0.0, 50.0],
+                None,
+            ),
+            named_member(
+                "sv1",
+                6,
+                "ATTA",
+                "/1SUPP-V1",
+                [2500.0, 0.0, 50.0],
+                [2500.0, 0.0, 50.0],
+                None,
+            ),
+            member(
+                "tv1",
+                7,
+                "TUBI",
+                [2500.0, 0.0, 50.0],
+                [2500.0, 0.0, 1450.0],
+                None,
+            ),
+            named_member(
+                "sv2",
+                8,
+                "ATTA",
+                "/1SUPP-V2",
+                [2500.0, 0.0, 1450.0],
+                [2500.0, 0.0, 1450.0],
+                None,
+            ),
+            member(
+                "tv2",
+                9,
+                "TUBI",
+                [2500.0, 0.0, 1450.0],
+                [2500.0, 0.0, 3100.0],
+                None,
+            ),
+            named_member(
+                "sv3",
+                10,
+                "ATTA",
+                "/1SUPP-V3",
+                [2500.0, 0.0, 3100.0],
+                [2500.0, 0.0, 3100.0],
+                None,
+            ),
+        ]);
+        let r27 = &evaluate_chain(
+            &spans,
+            Some(&["inst-027".to_string()]),
+            &BranRuleConfig::default(),
+        )
+        .results[0];
+        assert_eq!(r27.checked_pairs, 2);
+        assert_eq!(r27.violation_total, 1);
+        assert!((r27.violations[0].measured_mm - 1350.0).abs() < 1e-6);
+
+        let r28 = &evaluate_chain(
+            &spans,
+            Some(&["inst-028".to_string()]),
+            &BranRuleConfig::default(),
+        )
+        .results[0];
+        assert_eq!(r28.checked_pairs, 2);
+        assert_eq!(r28.violation_total, 1);
+        assert!((r28.violations[0].measured_mm - 1650.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn inst_030_double_bend_support_principle_under_and_over_1000mm() {
+        let mk = |a: f64, c: f64, b: f64, c_supp_name: Option<&str>| {
+            let mut m = vec![
+                named_member(
+                    "sa",
+                    0,
+                    "ATTA",
+                    "/1SUPP-A",
+                    [0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0],
+                    None,
+                ),
+                member("ta", 1, "TUBI", [0.0, 0.0, 0.0], [a, 0.0, 0.0], None),
+                member("e1", 2, "ELBO", [a, 0.0, 0.0], [a, 20.0, 0.0], None),
+            ];
+            let mut ord = 3u32;
+            if let Some(cname) = c_supp_name {
+                m.push(member(
+                    "tc1",
+                    ord,
+                    "TUBI",
+                    [a, 20.0, 0.0],
+                    [a, 20.0 + c / 2.0, 0.0],
+                    None,
+                ));
+                ord += 1;
+                m.push(named_member(
+                    "sc",
+                    ord,
+                    "ATTA",
+                    cname,
+                    [a, 20.0 + c / 2.0, 0.0],
+                    [a, 20.0 + c / 2.0, 0.0],
+                    None,
+                ));
+                ord += 1;
+                m.push(member(
+                    "tc2",
+                    ord,
+                    "TUBI",
+                    [a, 20.0 + c / 2.0, 0.0],
+                    [a, 20.0 + c, 0.0],
+                    None,
+                ));
+                ord += 1;
+            } else {
+                m.push(member(
+                    "tc",
+                    ord,
+                    "TUBI",
+                    [a, 20.0, 0.0],
+                    [a, 20.0 + c, 0.0],
+                    None,
+                ));
+                ord += 1;
+            }
+            m.push(member(
+                "e2",
+                ord,
+                "ELBO",
+                [a, 20.0 + c, 0.0],
+                [a + 20.0, 20.0 + c, 0.0],
+                None,
+            ));
+            ord += 1;
+            m.push(member(
+                "tb",
+                ord,
+                "TUBI",
+                [a + 20.0, 20.0 + c, 0.0],
+                [a + 20.0 + b, 20.0 + c, 0.0],
+                None,
+            ));
+            ord += 1;
+            m.push(named_member(
+                "sb",
+                ord,
+                "ATTA",
+                "/1SUPP-B",
+                [a + 20.0 + b, 20.0 + c, 0.0],
+                [a + 20.0 + b, 20.0 + c, 0.0],
+                None,
+            ));
+            build_chain(m)
+        };
+
+        // A+B+C = 700 ≤ 1000, C 无支架, A=200>150, B=200>150 → 通过
+        assert_eq!(
+            evaluate_chain(
+                &mk(200.0, 300.0, 200.0, None),
+                Some(&["inst-030".to_string()]),
+                &BranRuleConfig::default()
+            )
+            .results[0]
+                .violation_total,
+            0
+        );
+        // A+B+C = 700 ≤ 1000 但 C 段设了支架 → 违规
+        assert_eq!(
+            evaluate_chain(
+                &mk(200.0, 300.0, 200.0, Some("/1SUPP-C")),
+                Some(&["inst-030".to_string()]),
+                &BranRuleConfig::default()
+            )
+            .results[0]
+                .violation_total,
+            1
+        );
+        // A+B+C = 620 ≤ 1000 但 A=120 ≤ 150 → 违规
+        assert_eq!(
+            evaluate_chain(
+                &mk(120.0, 300.0, 200.0, None),
+                Some(&["inst-030".to_string()]),
+                &BranRuleConfig::default()
+            )
+            .results[0]
+                .violation_total,
+            1
+        );
+        // A+B+C = 1300 > 1000 且 C 段无 GL 支架 → 违规
+        assert_eq!(
+            evaluate_chain(
+                &mk(400.0, 500.0, 400.0, None),
+                Some(&["inst-030".to_string()]),
+                &BranRuleConfig::default()
+            )
+            .results[0]
+                .violation_total,
+            1
+        );
+        // A+B+C = 1300 > 1000 且 C 段设 1 个 GL 支架 → 通过
+        assert_eq!(
+            evaluate_chain(
+                &mk(400.0, 500.0, 400.0, Some("/1SUPP-GL01")),
+                Some(&["inst-030".to_string()]),
+                &BranRuleConfig::default()
             )
             .results[0]
                 .violation_total,
