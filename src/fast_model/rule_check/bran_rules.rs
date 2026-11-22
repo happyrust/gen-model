@@ -487,6 +487,18 @@ pub enum BranRuleKind {
     HvacBendInnerRadius,
 }
 
+impl BranRuleKind {
+    pub const fn unit(self) -> &'static str {
+        match self {
+            Self::InstrumentTubeMinSlope => "%",
+            Self::InlineFlowMeterNoDownwardVertical
+            | Self::VerticalPipeValveReminder
+            | Self::HvacDuctTailCapOrMesh => "项",
+            _ => UNIT,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct BranRuleSpec {
     pub id: &'static str,
@@ -673,7 +685,7 @@ pub fn bran_rules_catalog() -> Vec<BranRuleCatalogRow> {
             discipline: r.discipline,
             title: r.title,
             requirement: r.requirement,
-            unit: UNIT,
+            unit: r.kind.unit(),
         })
         .collect()
 }
@@ -2209,7 +2221,7 @@ fn finalize_result(
         discipline: rule.discipline,
         title: rule.title,
         requirement: rule.requirement,
-        unit: UNIT,
+        unit: rule.kind.unit(),
         checked_pairs,
         violation_total,
         violations,
@@ -3442,6 +3454,7 @@ mod tests {
         )
         .results[0];
         assert_eq!(r_span.violation_total, 1);
+        assert_eq!(r_span.unit, "%");
         assert_eq!(
             r_span.violations[0].highlight_refnos,
             vec!["24381_145033", "24381_145035"]
