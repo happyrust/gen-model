@@ -121,6 +121,40 @@ pub struct BendStraightRunEntry {
     pub min_straight_mm: f64,
 }
 
+/// 仪控#29（#227）：按温度条件查弯头两侧支撑距离上下限（可外置配置覆盖）。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TemperatureSupportLimitEntry {
+    /// 适用温度上限（℃，升序查首个 `temp_c <= max_temp_c`）。
+    pub max_temp_c: f64,
+    pub min_mm: f64,
+    pub max_mm: f64,
+}
+
+fn default_temp_bend_support_table() -> Vec<TemperatureSupportLimitEntry> {
+    vec![
+        TemperatureSupportLimitEntry {
+            max_temp_c: 60.0,
+            min_mm: 150.0,
+            max_mm: 400.0,
+        },
+        TemperatureSupportLimitEntry {
+            max_temp_c: 150.0,
+            min_mm: 200.0,
+            max_mm: 500.0,
+        },
+        TemperatureSupportLimitEntry {
+            max_temp_c: 300.0,
+            min_mm: 300.0,
+            max_mm: 600.0,
+        },
+        TemperatureSupportLimitEntry {
+            max_temp_c: 1000.0,
+            min_mm: 400.0,
+            max_mm: 800.0,
+        },
+    ]
+}
+
 /// 外径 → 管道壁厚表项（可外置到配置文件，供水工#2-4 计算 `min(2×壁厚, 40)`）。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct OdWallThicknessEntry {
@@ -308,6 +342,12 @@ pub struct BranRuleConfig {
     /// 仪控#30（#228）：连续弯曲仪表管 A+B+C 总长分界（mm，默认 1000）。
     #[serde(default = "default_double_bend_span_limit_mm")]
     pub double_bend_span_limit_mm: f64,
+    /// 仪控#29（#227）：按温度条件查弯头两侧支撑距离上下限对照表。
+    #[serde(default = "default_temp_bend_support_table")]
+    pub temp_bend_support_table: Vec<TemperatureSupportLimitEntry>,
+    /// 仪控#29（#227）：相连工艺 BRAN 温度（℃）；缺省时从链上成员 `DTXR`/`TEMP` 解析。
+    #[serde(default)]
+    pub process_temp_c: Option<f64>,
 }
 
 impl Default for BranRuleConfig {
@@ -334,6 +374,8 @@ impl Default for BranRuleConfig {
             horiz_support_max_span_mm: DEFAULT_HORIZ_SUPPORT_MAX_SPAN_MM,
             vert_support_max_span_mm: DEFAULT_VERT_SUPPORT_MAX_SPAN_MM,
             double_bend_span_limit_mm: DEFAULT_DOUBLE_BEND_SPAN_LIMIT_MM,
+            temp_bend_support_table: default_temp_bend_support_table(),
+            process_temp_c: None,
         }
     }
 }
@@ -384,6 +426,19 @@ impl BranRuleConfig {
             .or_else(|| pad_height_mm.filter(|h| h.is_finite() && *h > 0.0))?;
         Some((2.0 * thickness).min(cap))
     }
+    /// 按温度条件查找弯头两侧支撑距离上下限（mm）。
+    pub fn bend_support_bounds_for_temp(&self, temp_c: f64) -> Option<(f64, f64)> {
+        if !temp_c.is_finite() || self.temp_bend_support_table.is_empty() {
+            return None;
+        }
+        let mut sorted = self.temp_bend_support_table.clone();
+        sorted.sort_by(|a, b| a.max_temp_c.total_cmp(&b.max_temp_c));
+        sorted
+            .iter()
+            .find(|e| temp_c <= e.max_temp_c)
+            .or_else(|| sorted.last())
+            .map(|e| (e.min_mm, e.max_mm))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -416,6 +471,8 @@ pub enum BranRuleKind {
     HorizontalSupportMaxSpan,
     /// 仪控#28（#226）：垂直直管段（倾角 >85°）最大 SUPP 支撑间距 ≤1500 mm。
     VerticalSupportMaxSpan,
+    /// 仪控#29（#227）：弯头两侧支撑距离要求（按工艺 BRAN 温度条件查表）。
+    BendSupportByTemperature,
     /// 仪控#30（#228）：连续弯曲仪表管支架设置原则（A+B+C ≤1000 / >1000 + GL 支架）。
     DoubleBendSupportPrinciple,
     /// 仪控#33（#231）：通风热式质量流量计（编号 MD）前后直管段前 10D 后 5D（半自动标注）。
@@ -537,6 +594,14 @@ pub static BRAN_RULES: &[BranRuleSpec] = &[
         title: "垂直（>85°）直管段最大支撑距离",
         requirement: "≤1500 mm",
         kind: BranRuleKind::VerticalSupportMaxSpan,
+    },
+    BranRuleSpec {
+        id: "inst-029",
+        issue: 227,
+        discipline: "仪控",
+        title: "弯头两侧的支撑距离要求（按温度条件）",
+        requirement: "按相连工艺管温度查支撑距离阶梯表 mm",
+        kind: BranRuleKind::BendSupportByTemperature,
     },
     BranRuleSpec {
         id: "inst-030",
@@ -2020,6 +2085,101 @@ fn evaluate_hvac_bend_inner_radius(
     finalize_result(rule, checked_pairs, violations, Vec::new())
 }
 
+fn extract_branch_temp_c(chain: &BranchChain) -> Option<f64> {
+    for elem in &chain.elems {
+        for raw in [elem.dtxr.as_deref(), elem.name.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            let u = raw.to_ascii_uppercase();
+            if let Some(pos) = u.find("TEMP=") {
+                let tail = &u[pos + 5..];
+                let token: String = tail
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+                    .collect();
+                if let Ok(v) = token.parse::<f64>()
+                    && v.is_finite()
+                {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 仪控#29（#227）：弯头两侧的支撑距离要求（按相连工艺 BRAN 温度条件查外置阶梯表）。
+fn evaluate_temp_bend_supports(
+    rule: &'static BranRuleSpec,
+    chain: &BranchChain,
+    config: &BranRuleConfig,
+) -> BranRuleResultJson {
+    let Some(temp_c) = config
+        .process_temp_c
+        .or_else(|| extract_branch_temp_c(chain))
+    else {
+        let mut warnings = Vec::new();
+        if chain.elems.iter().any(is_bend) {
+            warnings.push(
+                "缺少相连工艺 BRAN 温度（process_temp_c / TEMP=），跳过按温度弯头支撑距离判定"
+                    .into(),
+            );
+        }
+        return finalize_result(rule, 0, Vec::new(), warnings);
+    };
+    let Some((min_mm, max_mm)) = config.bend_support_bounds_for_temp(temp_c) else {
+        return finalize_result(
+            rule,
+            0,
+            Vec::new(),
+            vec!["温度支撑距离阶梯表为空，跳过判定".into()],
+        );
+    };
+    let mut checked_pairs = 0usize;
+    let mut violations = Vec::new();
+    for (idx, bend) in chain.elems.iter().enumerate() {
+        if !is_bend(bend) {
+            continue;
+        }
+        let center_along = 0.5 * (bend.along_start_mm + bend.along_end_mm);
+        for (dir, side_label) in [(Dir::Upstream, "上游"), (Dir::Downstream, "下游")] {
+            let Some((supp_idx, dist)) = nearest_supp_along_straight(chain, idx, dir, center_along)
+            else {
+                continue;
+            };
+            checked_pairs += 1;
+            if dist + MEASURE_EPS_MM >= min_mm && dist - MEASURE_EPS_MM <= max_mm {
+                continue;
+            }
+            let supp = &chain.elems[supp_idx];
+            let (threshold_mm, margin_mm) = if dist < min_mm {
+                (min_mm, dist - min_mm)
+            } else {
+                (max_mm, max_mm - dist)
+            };
+            let mut highlight_refnos = Vec::new();
+            push_real_refno(&mut highlight_refnos, bend);
+            push_real_refno(&mut highlight_refnos, supp);
+            violations.push(BranViolationJson {
+                source: BranElemRefJson::from_elem(bend),
+                target: BranElemRefJson::from_elem(supp),
+                measured_mm: dist,
+                threshold_mm,
+                margin_mm,
+                outside_diameter_mm: resolve_local_od_mm(chain, idx),
+                severity: None,
+                highlight_refnos,
+                detail: format!(
+                    "弯头 {} {}侧支架 {} 距弯心 {:.1} mm 超出温度 {:.0}℃ 允许区间 [{:.0}, {:.0}] mm",
+                    bend.refno, side_label, supp.refno, dist, temp_c, min_mm, max_mm
+                ),
+            });
+        }
+    }
+    finalize_result(rule, checked_pairs, violations, Vec::new())
+}
+
 fn finalize_result(
     rule: &'static BranRuleSpec,
     checked_pairs: usize,
@@ -2099,6 +2259,9 @@ pub fn evaluate_chain(
             }
             BranRuleKind::VerticalSupportMaxSpan => {
                 evaluate_straight_run_support_max_span(rule, chain, config, true)
+            }
+            BranRuleKind::BendSupportByTemperature => {
+                evaluate_temp_bend_supports(rule, chain, config)
             }
             BranRuleKind::DoubleBendSupportPrinciple => {
                 evaluate_double_bend_support_principle(rule, chain, config)
@@ -3943,5 +4106,62 @@ mod tests {
         assert_eq!(r.results[0].violation_total, 2); // brco1(RSBRCO) + brco2(80<100)
         assert_eq!(r.results[1].checked_pairs, 4);
         assert_eq!(r.results[1].violation_total, 2); // b1(rect 80≠100) + b3(round 200≠250)
+    }
+
+    #[test]
+    fn inst_029_bend_supports_vary_by_process_temperature_table() {
+        // 弯头 e1 (along 500..520, 中心 510)，上游支架距 250 mm，下游支架距 450 mm：
+        // - 50℃（≤60℃ 区间 [150, 400]）：下游 450 > 400 → 1 条违规
+        // - 200℃（≤300℃ 区间 [300, 600]）：上游 250 < 300 → 1 条违规
+        // - 120℃（≤150℃ 区间 [200, 500]）：250 与 450 均落入区间 → 0 违规
+        let chain = build_chain(vec![
+            member("t0", 0, "TUBI", [0.0, 0.0, 0.0], [260.0, 0.0, 0.0], None),
+            named_member(
+                "su",
+                1,
+                "ATTA",
+                "/1SUPP-U",
+                [260.0, 0.0, 0.0],
+                [260.0, 0.0, 0.0],
+                None,
+            ),
+            member("t1", 2, "TUBI", [260.0, 0.0, 0.0], [500.0, 0.0, 0.0], None),
+            member("e1", 3, "ELBO", [500.0, 0.0, 0.0], [500.0, 20.0, 0.0], None),
+            member(
+                "t2",
+                4,
+                "TUBI",
+                [500.0, 20.0, 0.0],
+                [500.0, 460.0, 0.0],
+                None,
+            ),
+            named_member(
+                "sd",
+                5,
+                "ATTA",
+                "/1SUPP-D",
+                [500.0, 460.0, 0.0],
+                [500.0, 460.0, 0.0],
+                None,
+            ),
+        ]);
+        let mut cfg50 = BranRuleConfig::default();
+        cfg50.process_temp_c = Some(50.0);
+        assert_eq!(
+            evaluate_chain(&chain, Some(&["inst-029".into()]), &cfg50).results[0].violation_total,
+            1
+        );
+        let mut cfg120 = BranRuleConfig::default();
+        cfg120.process_temp_c = Some(120.0);
+        assert_eq!(
+            evaluate_chain(&chain, Some(&["inst-029".into()]), &cfg120).results[0].violation_total,
+            0
+        );
+        let mut cfg200 = BranRuleConfig::default();
+        cfg200.process_temp_c = Some(200.0);
+        assert_eq!(
+            evaluate_chain(&chain, Some(&["inst-029".into()]), &cfg200).results[0].violation_total,
+            1
+        );
     }
 }
