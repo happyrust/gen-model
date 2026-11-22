@@ -2913,6 +2913,59 @@ pub async fn rule_check_room_run(
     Ok(Json(response))
 }
 
+/// GET /api/v1/rule-check/attrs/rules — 属性/命名/通道/桥架序列/火灾分区规则目录。
+pub async fn rule_check_attr_rules(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<Vec<rule_check::attr_rules::AttrRuleCatalogRow>>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    Ok(Json(rule_check::attr_rules::attr_rules_catalog()))
+}
+
+/// GET /api/v1/rule-check/attrs/run[?rules=layout-027,elec-042&refno=1_10,1_11] —
+/// 执行属性/命名/通道/桥架序列/火灾分区规则；`refno` 可选传逗号分隔的交互选集（SITE/ZONE/桥架）。
+pub async fn rule_check_attr_run(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<rule_check::attr_rules::AttrRuleCheckResponse>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let ids: Option<Vec<String>> = request.rules.as_deref().map(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    });
+    let scope: Option<std::collections::HashSet<RefU64>> = match request
+        .refno
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let mut set = std::collections::HashSet::new();
+            for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let r = RefU64::from_str(token)
+                    .ok()
+                    .filter(RefU64::is_valid)
+                    .ok_or_else(|| {
+                        ApiError::bad_request(format!("refno 格式非法（应为 a/b 或 a_b）: {token}"))
+                    })?;
+                set.insert(r);
+            }
+            (!set.is_empty()).then_some(set)
+        }
+        None => None,
+    };
+    let service = state
+        .direct_tree
+        .get()
+        .await
+        .map_err(ApiError::from_domain)?;
+    let attrs: std::sync::Arc<dyn spatial_query::ElementAttributes> = service;
+    Ok(Json(rule_check::attr_rules::run(ids, scope, attrs).await))
+}
+
 /// `GET /api/v1/spatial/surface-clearance` 的 query 串：身份三格 + 参数原文。
 #[derive(Debug, Default, Deserialize)]
 pub struct SpatialSurfaceClearanceReq {
