@@ -1,0 +1,93 @@
+08:51:33 ---- ===== T225 重启验收·重启前（r0）：装开机自启、起全套服务 =====
+08:51:33 ---- 这次开机：2026-11-21 03:33:01
+08:51:38 OK   重启前 r0 开始前：没有同名任务、没有快捷方式、代理和服务都没在跑、窗口不提权
+08:51:38 OK   agent.toml 的 listen 是 127.0.0.1:18690（面板和「开始」脚本按它找代理，不会去连 8600）  (listen = "127.0.0.1:18690")
+08:51:38 OK   代理程序是 daeb9b1de 编的那一份（sha256 开头 6465EB1AD3AC）  (sha256 开头 6465EB1AD3AC，7707136 字节)
+08:51:43 ---- install-boot-start --root <沙盒> --listen 127.0.0.1:18690 --apply：退出码 0，用时 5 秒；已建任务计划：开机时起代理，之后每 5 分钟看一次 / 试跑结果 267009（0x00041301）：任务起的代理正在跑。开机自启装好了。
+08:51:43 OK   重启前：install-boot-start --apply 退出码 0，试跑结果 267009（任务起的代理正在跑）  (退出码 0)
+08:51:44 OK   重启前：试跑把代理起来了（30 秒内应答）  (命令返回后 0.6 秒应答；任务 Running；上次 08:51:39 结果 0x41301)
+08:51:45 OK   重启前：任务起的代理在会话 0、优先级正常，这个根只有一个代理  (进程 38128，会话 0，优先级 Normal，起于 读不到，父进程 3892（svchost）；本根代理 1 个)
+08:51:45 OK   重启前：任务的定义（开机触发 + 注册触发、每 5 分钟；S4U、不提权；带 --quiet-if-running 和 18690）  (触发器 Boot+Registration；S4U；Limited；deploy-dash-agent.exe --agent --root D:\work\plant-code\old\gen-model-045-t224\sandbox --listen 127.0.0.1:18690 --quiet-if-running)
+08:51:45 OK   重启前：守护开着、四项、没有暂停的  (enabled=True；enabled=True database=idle backend=idle rs_server=idle frontend=idle)
+08:51:45 ---- 代理起来时四个服务：database=stopped/pid0 backend=stopped/pid0 rs_server=stopped/pid0 frontend=stopped/pid0
+08:52:03 OK   重启前：会话 0 的代理一键启动：up 任务做完  (HTTP 202，任务 27：done exit=0，17 秒 )
+08:52:03 OK   重启前：会话 0 的代理一键启动：四个服务都正常  (database=ok/pid38408 backend=ok/pid5992 rs_server=ok/pid39044 frontend=ok/pid35876)
+08:52:03 OK   重启前：服务都在会话 0、优先级正常  (aios-database(5992,会话0)=Normal nginx(32536,会话0)=Normal nginx(35876,会话0)=Normal surreal(38408,会话0)=Normal rs-server(39044,会话0)=Normal)
+08:52:03 ---- 代理 instance=20261122-085139-38128，deploy-dash-agent 0.1.5；database=ok/pid38408 backend=ok/pid5992 rs_server=ok/pid39044 frontend=ok/pid35876；enabled=True database=idle backend=idle rs_server=idle frontend=idle
+08:52:03 ---- r0 完：全部相符
+08:53:04 ---- ===== T225 重启验收·重启前（r1）：R12，会话 0 里跑一次生成任务 =====
+08:53:05 ---- 库列表：29 个（DESI 29），已初始化 0 个
+08:53:05 ---- 挑一个：6003（DESI SITE，42 KB，是没初始化的设计库里最小的）
+08:53:05 OK   R12：交 init 任务（一个库）  (HTTP 202，任务 28 )
+08:53:05 ---- 任务 28：running（第 0 秒）
+08:53:09 ---- 任务 28：done（第 4 秒）
+08:53:09 FAIL R12：init 任务做完、退出码 0（会话 0 里没有卡在要开窗口的地方）  (任务 28：done exit=4，4 秒)
+08:53:09 ---- 任务输出一共 15 行，最后 15 行：
+08:53:09 ----   输出 | 08:53:05.343 生成模型要走后端的批次队列：增量同步关着（队列暂停），先临时恢复出队，生成完再暂停回去
+08:53:09 ----   输出 | 08:53:05.343 生成模型：只给库 6003（stack init：解析进数据库并生成模型；房间关系随生成自动计算）
+08:53:09 ----   输出 | 08:53:05.346 stack init 6003（进程 PowerShell 5.1，输出也写到 D:\work\plant-code\old\gen-model-045-t224\sandbox\run\gui\jobs\stack\085305344-init.log）
+08:53:09 ----   输出 | 08:53:05.797 stack init —— plant-stack：库 6003
+08:53:09 ----   输出 | 08:53:07.666 初始化库 6003（解析数据并生成这些库的模型）
+08:53:09 ----   输出 | 08:53:07.766   已请求初始化库 6003：入队 17 个批次（系统库和字典库按后端的设计一并处理）
+08:53:09 ----   输出 | 08:53:07.772   后端提示：dbnum=6003: 在执行范围内，但本次扫描没有找到它的候选文件，没有可入队的批次
+08:53:09 ----   输出 | 08:53:07.773   后端提示：目录版本核对已随本次执行另起任务（目录库不进数据批次，前移只触发模型面重算引用它的根）：结果见 /health.catalogue_reconcile
+08:53:09 ----   输出 | 08:53:07.774   后端提示：生成器身份核对已随本次执行另起任务（库级生成器落款与本进程不一致的库整库重排）：结果见 /health.generator_reconcile
+08:53:09 ----   输出 | 08:53:07.781   ✗ 库 6003 后端没有入队，这一次不会初始化（原因见上面的「后端提示」）。
+08:53:09 ----   输出 | 08:53:07.782     后端只给「库文件在本项目目录里」的库排初始化：库文件在别的项目目录里的（MDB 里引用的外部库）、库文件不在的、库号不对的，都会这样。
+08:53:09 ----   输出 | 08:53:07.786 ✗ 库 6003 没有初始化：后端没有把它们入队（原因见上面的「后端提示」）。
+08:53:09 ----   输出 | 08:53:07.786   下一步：核对库号（界面的模型树上、stack smoke 的输出里都看得到）；库文件在别的项目目录里的库（MDB 里引用的外部库）这里初始化不了。
+08:53:09 ----   输出 | 08:53:07.816 stack 生成模型 结束：退出码 4，用时 2.5 秒
+08:53:09 ----   输出 | 08:53:07.819 生成结束：队列暂停回去，增量同步仍是关
+08:53:09 ---- 跑的时候服务进程拉起过的子进程：nginx.exe(32536,会话0,父35876)
+08:53:09 OK   R12：服务拉起的子进程都在会话 0  (1 个)
+08:53:09 OK   R12：跑完四个服务还都正常，守护没有动手  (database=ok/pid38408 backend=ok/pid5992 rs_server=ok/pid39044 frontend=ok/pid35876；enabled=True database=idle backend=idle rs_server=idle frontend=idle)
+08:54:14 FAIL R12：这个库在库列表里标成已初始化  (initialized=False，pieces=0)
+08:54:14 ---- r1 完：有不符
+08:55:03 ---- ===== T225 重启验收·重启前（r1）：R12，会话 0 里跑一次生成任务 =====
+08:55:05 ---- 库列表：29 个（DESI 29），已初始化 0 个
+08:55:05 ---- 挑一个：7352（DESI /MDS/TEMPLATES/ORI、/SUPPORT/FRAMES/ORI/BS，384 KB，指定的）
+08:55:05 OK   R12：交 init 任务（一个库）  (HTTP 202，任务 29 )
+08:55:05 ---- 任务 29：running（第 0 秒）
+08:55:20 ---- 任务 29：done（第 15 秒）
+08:55:20 OK   R12：init 任务做完、退出码 0（会话 0 里没有卡在要开窗口的地方）  (任务 29：done exit=0，15 秒)
+08:55:20 ---- 任务输出一共 14 行，最后 14 行：
+08:55:20 ----   输出 | 08:55:05.410 生成模型要走后端的批次队列：增量同步关着（队列暂停），先临时恢复出队，生成完再暂停回去
+08:55:20 ----   输出 | 08:55:05.410 生成模型：只给库 7352（stack init：解析进数据库并生成模型；房间关系随生成自动计算）
+08:55:20 ----   输出 | 08:55:05.412 stack init 7352（进程 PowerShell 5.1，输出也写到 D:\work\plant-code\old\gen-model-045-t224\sandbox\run\gui\jobs\stack\085505412-init.log）
+08:55:20 ----   输出 | 08:55:05.865 stack init —— plant-stack：库 7352
+08:55:20 ----   输出 | 08:55:07.954 初始化库 7352（解析数据并生成这些库的模型）
+08:55:20 ----   输出 | 08:55:08.055   已请求初始化库 7352：入队 1 个批次（系统库和字典库按后端的设计一并处理）
+08:55:20 ----   输出 | 08:55:08.060   后端提示：目录版本核对已随本次执行另起任务（目录库不进数据批次，前移只触发模型面重算引用它的根）：结果见 /health.catalogue_reconcile
+08:55:20 ----   输出 | 08:55:08.060   后端提示：生成器身份核对已随本次执行另起任务（库级生成器落款与本进程不一致的库整库重排）：结果见 /health.generator_reconcile
+08:55:20 ----   输出 | 08:55:18.954   ✓ 初始化完成（11 秒）
+08:55:20 ----   输出 | 08:55:18.955     库 7352：数据到会话 57（库文件最新 57）；模型 in_sync；现在从 database 取模型
+08:55:20 ----   输出 | 08:55:18.997   ✓ 房间归属自动计算已对齐（房间数 215，代号 121ce4d73c91d038194952323d6ab73091be9904c262c61193dfd7a2cc8674cd）
+08:55:20 ----   输出 | 08:55:18.998 初始化做完了。在 plant3d-web 里刷新一下就能看到这些库的模型；stack smoke 可以再核一遍。
+08:55:20 ----   输出 | 08:55:19.023 stack 生成模型 结束：退出码 0，用时 13.6 秒
+08:55:20 ----   输出 | 08:55:19.024 生成结束：队列暂停回去，增量同步仍是关
+08:55:20 ---- 跑的时候服务进程拉起过的子进程：nginx.exe(32536,会话0,父35876)
+08:55:20 OK   R12：服务拉起的子进程都在会话 0  (1 个)
+08:55:20 OK   R12：跑完四个服务还都正常，守护没有动手  (database=ok/pid38408 backend=ok/pid5992 rs_server=ok/pid39044 frontend=ok/pid35876；enabled=True database=idle backend=idle rs_server=idle frontend=idle)
+08:56:25 OK   R12：这个库在库列表里标成已初始化  (initialized=True，pieces=48)
+08:56:25 ---- r1 完：全部相符
+08:56:30 ---- ===== T225 重启验收·重启前（r2）：SC-10 前一半，登录会话里打开面板（「开始」脚本） =====
+08:56:31 OK   SC-10：先照「开始」脚本的认法核一遍——18690 上是这个根的代理  (ping.agent=deploy-dash-agent；root 对得上=True)
+08:56:31 ----   开始 |   AIOS Deploy Control Panel (Web Dashboard)
+08:56:31 ----   开始 |   Root:  D:\work\plant-code\old\gen-model-045-t224\sandbox
+08:56:31 ----   开始 |   URL:   http://127.0.0.1:18690/
+08:56:31 ----   开始 |   Auth:  run\gui\agent.token (auto-injected into local browser)
+08:56:31 ----   开始 |   CLI:   stack.cmd up / down / status
+08:56:31 OK   SC-10：在登录会话（会话 1）里跑「开始」脚本，退出码 0，给的网址就是 18690  (退出码 0，0.3 秒；URL:   http://127.0.0.1:18690/)
+08:56:33 OK   SC-10：没有另起代理（代理进程没多出来，「开始」起代理时写的日志没动）  (前 2 个、后 2 个，多出来 0 个；起代理日志没动)
+08:56:36 OK   SC-10：还是原来那个会话 0 的代理（instance 没变），这个根的代理只有一个  (instance 20261122-085139-38128 → 20261122-085139-38128；18690 上是 38128；本根代理 1 个)
+08:56:36 OK   SC-10：再手工起一次代理（换个端口），退出码 2（这个根已经有代理）  (退出码 2)
+08:56:36 OK   SC-10：之后代理、服务和守护照旧  (database=ok/pid38408 backend=ok/pid5992 rs_server=ok/pid39044 frontend=ok/pid35876；enabled=True database=idle backend=idle rs_server=idle frontend=idle；本根代理 1 个)
+08:56:36 ---- r2 完：全部相符
+08:57:42 ---- ===== T225 重启验收·重启前（r3）：人停前端，记下重启前的样子 =====
+08:57:42 OK   重启前：人停前端（stop 任务交上去）  (HTTP 202，任务 30 )
+08:57:45 OK   重启前：stop 任务做完、退出码 0  (#30 stop frontend done exit=0 by=t225-acceptance from=127.0.0.1 note=T225 重启验收：重启前人停前端)
+08:57:45 OK   重启前：前端停了，另外三个照常  (database=ok/pid38408 backend=ok/pid5992 rs_server=ok/pid39044 frontend=stopped/pid0)
+08:58:11 OK   重启前：25 秒后前端还停着，守护没去拉（人停的不管）  (database=ok/pid38408 backend=ok/pid5992 rs_server=ok/pid39044 frontend=stopped/pid0；enabled=True database=idle backend=idle rs_server=idle frontend=idle)
+08:58:13 ---- 重启前的样子记在 out\reboot-before.json：开机 11-21 03:33:01；代理 38128（会话 0，起于 11-22 08:51:39），instance 20261122-085139-38128；database=ok/pid38408 backend=ok/pid5992 rs_server=ok/pid39044 frontend=stopped/pid0；enabled=True database=idle backend=idle rs_server=idle frontend=idle；审计 45 行，代理日志 38 行，任务编号到 30；任务 Running；上次 08:56:39 结果 0x800710E0
+08:58:13 ---- r3 完：全部相符
+09:01:02 ---- 说明：上面 08:53:09 和 08:54:14 那两条 FAIL（R12 第一次）不是会话 0 的问题，是挑库挑错了。脚本按「最小的没初始化的设计库」挑到 6003（42 KB），它的库文件不在本项目目录里（ams000 下没有 ams6003_0001，是 MDB 里引用的外部库），后端「本次扫描没有找到它的候选文件」、不给排初始化，stack init 照规矩报退出码 4、把原因说清了；任务本身在会话 0 里正常跑完，服务一直正常。之后对着项目目录挑了库文件在 ams000 里的 7352（脚本加了 -Dbnum）重做，通过。
