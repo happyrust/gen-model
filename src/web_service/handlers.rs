@@ -2878,6 +2878,41 @@ pub async fn rule_check_rooms(
     Ok(Json(response))
 }
 
+/// GET /api/v1/rule-check/rooms/rules — 房间语义校验规则目录（配电室通道矩阵/蓄电池/出口数）。
+pub async fn rule_check_room_rules(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<Vec<rule_check::room_rules::RoomRuleCatalogRow>>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    Ok(Json(rule_check::room_rules::room_rules_catalog()))
+}
+
+/// GET /api/v1/rule-check/rooms/run[?rules=elec-b22,elec-031] —
+/// 对全部在册房间执行房间语义规则校验并输出违规清单与高亮定位 refno。
+pub async fn rule_check_room_run(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<rule_check::room_rules::RoomRuleCheckResponse>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let ids: Option<Vec<String>> = request.rules.as_deref().map(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    });
+    let service = state
+        .direct_tree
+        .get()
+        .await
+        .map_err(ApiError::from_domain)?;
+    let attrs: std::sync::Arc<dyn spatial_query::ElementAttributes> = service;
+    let response = rule_check::room_rules::run(ids, attrs)
+        .await
+        .map_err(ApiError::from_domain)?;
+    Ok(Json(response))
+}
+
 /// `GET /api/v1/spatial/surface-clearance` 的 query 串：身份三格 + 参数原文。
 #[derive(Debug, Default, Deserialize)]
 pub struct SpatialSurfaceClearanceReq {
