@@ -778,6 +778,15 @@ async fn serve_with_ready(
             "/api/v1/rule-check/rooms/run",
             get(handlers::rule_check_room_run),
         )
+        // 属性/命名/通道/桥架序列/火灾分区规则评测（GitHub #191–#284）。
+        .route(
+            "/api/v1/rule-check/attrs/rules",
+            get(handlers::rule_check_attr_rules),
+        )
+        .route(
+            "/api/v1/rule-check/attrs/run",
+            get(handlers::rule_check_attr_run),
+        )
         // 单位网格的 GLB 形态。与下面 `/assets` 的 ServeDir 是同一份 `.mesh` 的两种口径：
         // 那条给 plant-ui（原生读 rkyv），这条给浏览器（只认 glTF）。
         .route("/api/v1/meshes/{file}", get(handlers::mesh_glb))

@@ -38,6 +38,9 @@ pub mod room;
 /// 表驱动房间语义校验规则（S6 族，配电室通道矩阵、蓄电池通道与出口数，GitHub #250–#262 / #265–#266 / #271–#273）。
 pub mod room_rules;
 
+/// 属性 / 命名 / 人员通道 / 桥架分层序列 / 火灾分区规则（S4/S5/S6/S8 族，GitHub #191–#284）。
+pub mod attr_rules;
+
 pub const UNIT: &str = "mm";
 /// 每条规则最多回报多少条违规（再多的截断，由 `truncated` 标记说明）。
 pub const MAX_VIOLATIONS_PER_RULE: usize = 500;
