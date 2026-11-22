@@ -1387,7 +1387,7 @@ mod tests {
             );
         let delete_at = body
             .find("delete_inst_relate_subtree(&cleanup, 300)")
-            .expect("delete scope must remain the requested refno subtree");
+            .expect("cleanup must cover the requested refno and its deleted members");
         let forget_at = body
             .find("model_root_ledger::forget_root(")
             .expect("deleted roots leave the process ledger");

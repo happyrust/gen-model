@@ -21,7 +21,7 @@ fn round_trip<T: DeserializeOwned + Serialize>(name: &str) -> T {
 }
 
 /// 端点 → 夹具。新增端点时在这里加一行，`every_fixture_is_covered` 会盯着。
-const COVERED: [&str; 42] = [
+const COVERED: [&str; 43] = [
     "ping.json",
     "info.json",
     "status.json",
@@ -66,6 +66,8 @@ const COVERED: [&str; 42] = [
     "site-create-request.json",
     "site-create-accepted.json",
     "site-new-defaults.json",
+    // 服务守护（规范 045）
+    "watchdog.json",
 ];
 
 #[test]
@@ -114,6 +116,7 @@ fn fixture_constants_match_the_files() {
         ("site-create-request.json", f::SITE_CREATE_REQUEST),
         ("site-create-accepted.json", f::SITE_CREATE_ACCEPTED),
         ("site-new-defaults.json", f::SITE_NEW_DEFAULTS),
+        ("watchdog.json", f::WATCHDOG),
     ];
     assert_eq!(pairs.len(), COVERED.len());
     for (name, text) in pairs {
@@ -692,5 +695,57 @@ fn job_result_upgrade_report_coexists_with_backend_upgrade_progress() {
     let legacy: JobResult = decode(r#"{"exit_code":0,"message":"","doctor":null,"preview":null}"#).unwrap();
     assert!(legacy.upgrade.is_none(), "老夹具没有这个字段也能解析");
     assert_eq!(encode(&legacy), r#"{"exit_code":0,"message":"","doctor":null,"preview":null}"#, "没有时不写这个字段");
+}
+
+#[test]
+fn watchdog_names_and_the_get_response() {
+    assert_eq!((CAP_WATCHDOG, paths::WATCHDOG, paths::WATCHDOG_RESUME), ("watchdog.v1", "/v1/watchdog", "/v1/watchdog/resume"));
+    assert_eq!((WATCHDOG_BY, WATCHDOG_FROM), ("守护", "local"));
+
+    let w: WatchdogResponse = round_trip("watchdog.json");
+    assert!(w.view.enabled);
+    assert_eq!(w.view.services.iter().map(|s| s.service).collect::<Vec<_>>(), SvcName::ALL.to_vec());
+    let rs = w.view.service(SvcName::RsServer).unwrap();
+    assert_eq!((rs.state, rs.paused, rs.restarts_in_window), (WatchdogState::Paused, true, 3));
+    assert_eq!(rs.last.as_ref().map(|l| (l.job_id, l.result, l.pid)), Some((61, WatchdogResult::Failed, None)));
+    assert_eq!(w.view.service(SvcName::Frontend).unwrap().state, WatchdogState::Suspect);
+    assert_eq!(w.view.service(SvcName::Database).unwrap().last, None);
+    assert_eq!(w.recent.iter().map(|r| r.job_id).collect::<Vec<_>>(), vec![61, 60, 59, 57], "新的在前");
+}
+
+/// 老代理的快照没有 `watchdog`：读成「没有」，写回去也不多这个键；新代理带上的那一节往返不变。
+#[test]
+fn an_old_snapshot_has_no_watchdog_and_a_new_one_carries_it() {
+    let old: StatusSnapshot = decode(fixtures::STATUS).unwrap();
+    assert_eq!(old.watchdog, None);
+    let again: serde_json::Value = serde_json::from_str(&encode(&old)).unwrap();
+    assert!(again.get("watchdog").is_none(), "没有就不写这个键");
+
+    let w: WatchdogResponse = decode(fixtures::WATCHDOG).unwrap();
+    let mut s = old.clone();
+    s.watchdog = Some(w.view.clone());
+    let back: StatusSnapshot = decode(&encode(&s)).unwrap();
+    assert_eq!(back.watchdog.as_ref(), Some(&w.view));
+}
+
+#[test]
+fn watchdog_values_from_a_newer_agent_read_as_unknown() {
+    let text = r#"{"enabled":true,"services":[{"service":"rs_server","state":"cooling_down","last":{"at":"t","service":"rs_server","job_id":3,"result":"skipped"}}],"extra":1}"#;
+    let v: WatchdogView = decode(text).unwrap();
+    let rs = &v.services[0];
+    assert_eq!((rs.state, rs.last.as_ref().unwrap().result), (WatchdogState::Unknown, WatchdogResult::Unknown));
+    assert_eq!((rs.reason.as_str(), rs.paused, rs.restarts_in_window), ("", false, 0), "缺的字段取缺省");
+}
+
+#[test]
+fn watchdog_request_bodies() {
+    let r: WatchdogSetRequest = decode(r#"{"enabled":false}"#).unwrap();
+    assert!(!r.enabled);
+    let r: WatchdogResumeRequest = decode(r#"{"service":"rs_server"}"#).unwrap();
+    assert_eq!(r.service, SvcName::RsServer);
+    let r: WatchdogResumeRequest = decode(r#"{"service":"printer"}"#).unwrap();
+    assert_eq!(r.service, SvcName::Unknown, "不认识的服务名读成 Unknown，代理回 400");
+    let missing: Result<WatchdogResumeRequest, String> = decode("{}");
+    assert!(missing.is_err());
 }
 

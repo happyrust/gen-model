@@ -28,7 +28,9 @@
         "CT-C3"
       ],
       "name_case": null,
-      "tickets": [],
+      "tickets": [
+        "gen-model#153"
+      ],
       "apply": "pipeline/room_panel_xdb_apply.mac",
       "restore": "pipeline/room_panel_xdb_restore.mac",
       "db": 7998,
@@ -61,8 +63,8 @@
         "backend": "7998 这一窗重算 R901 的归属：8000 里的 EQ-RM1 的房间边没了，它的几何不重建、8000 没有新窗口；restore 之后边回来。",
         "why": "联动分类表第 7 类（房间归属：PANE 搬迁 → 整间重算）；房间在一个库、成员在另一个库是 AMS 样例的常态，登记表 INC-G03 待写、计划文档记着「跨库成员传播未验」。"
       },
-      "status": "known_gap",
-      "known_gap": "板挪走之后，别的库里成员的房间边还留着这间房。现在的表现：跨库的成员不在这一窗里重算，而是停放给成员所在的库，等那个库下一次有任务才接上；那个库没有新会话时，库上的房间边一直是旧的。新票草稿在这一轮工作区的 agents/T4/drafts/new-issue-cross-db-room-membership-parked.md。",
+      "status": "macro_ok",
+      "known_gap": null,
       "evidence": "T4/20261112-043232-cases1",
       "plan_check": "apply / restore 各 1 个设计候选（这块板，改的格是 POS 加 E3D 盖的戳），板这一个单元重建",
       "replay": [
@@ -73,7 +75,7 @@
         "macro": "pass（2026-11-12 04:33，13 条腿一批跑通）",
         "e3d_rvm": "没做（等 T0 的对拍配方）",
         "plan_offline": "核过（agents/T4/plan-check/summary.tsv，程序是 11-08 编的规划器对拍程序）",
-        "replay": "t4-room-panel-xdb：初始化后 EQ-RM1 在 R901 里（过）；板挪走那一窗之后「还留着 R901」（不过，已知缺口）。t4-room-panel-xdb-drained：8000 自己有一次不相干的任务之后，边更新了（过）。t4-room-panel-merged-stamp-only：板挪走又挪回并成一窗，交付 2 个单元、期望 0（不过，另一个已知缺口：只被盖戳的根整根重算）",
+        "replay": "t4-room-panel-xdb 实跑通过（2026-11-21：7998 挪板 659→661→663、8000 零新会话，经 #153 欠账清扫器自动消债 owed_dbnums=[]，8000 成员 24384/40600 房间边 R901→{}→R901，对照 24384/40602 稳留 R902；双步三张房间表与全新初始化逐行相等 @661=236/236/4578、@663=236/236/4579。主线 a10328189 整库清扫 756 根 19,989/30,170 ms；分支 fix/room-debt-sweep-targeted-153@b08ff9b08 方案 S 定向清扫 1 根 38/31 ms，451.6s）。注：并窗 t4-room-panel-merged-stamp-only 的盖戳重算问题另挂 W2-room-panel-there-and-back",
         "l3": "没跑（等隔离后端）"
       },
       "partner_db": 8000,
@@ -88,7 +90,9 @@
         "CT-C3"
       ],
       "name_case": null,
-      "tickets": [],
+      "tickets": [
+        "gen-model#153"
+      ],
       "apply": "pipeline/room_rename_xdb_apply.mac",
       "restore": "pipeline/room_rename_xdb_restore.mac",
       "db": 7998,
@@ -120,8 +124,8 @@
         "backend": "只改了名字，几何单元一个不重建；但 R901 这间房没了，8000 里 EQ-RM1 的房间边要跟着没；改回之后回来。",
         "why": "联动分类表第 7 类（改名 → 整间重算）；元数据门放行的改名，读账本的房间这一路仍然看得见（变更类型总表 CT-A1、CT-D8）。"
       },
-      "status": "known_gap",
-      "known_gap": "房间改回来之后，别的库里的成员没有被重新算进去。现在的表现：跨库的成员不在这一窗里重算，而是停放给成员所在的库，等那个库下一次有任务才接上；那个库没有新会话时，库上的房间边一直是旧的。新票草稿在这一轮工作区的 agents/T4/drafts/new-issue-cross-db-room-membership-parked.md。",
+      "status": "macro_ok",
+      "known_gap": null,
       "evidence": "T4/20261112-043232-cases1",
       "plan_check": "apply / restore 各 1 个设计候选（FRMW，只改 NAME），不进模型；并窗时记 unchanged",
       "replay": [
@@ -131,7 +135,7 @@
         "macro": "pass（2026-11-12 04:33，13 条腿一批跑通）",
         "e3d_rvm": "没做（等 T0 的对拍配方）",
         "plan_offline": "核过（agents/T4/plan-check/summary.tsv，程序是 11-08 编的规划器对拍程序）",
-        "replay": "t4-room-rename-xdb：改名那一窗是对的（房间没了，边跟着没了，零单元）；改回那一窗之后 EQ-RM1 的房间边「少了 R901」（不过，已知缺口）",
+        "replay": "t4-room-rename-xdb 实跑通过（2026-11-21：7998 FRMW 改名消失再改回 663→665→667，两步均 metadata_only=1 零模型单元、8000 零新会话，经 #153 欠账清扫器自动消债 owed_dbnums=[]，8000 成员 24384/40600 房间边 R901→{}→R901，对照 24384/40602 稳留 R902；双步三张房间表与全新初始化逐行相等 @665=235/235/4578、@667=236/236/4579。主线 a10328189 整库清扫 756 根 22,755/26,736 ms；分支 fix/room-debt-sweep-targeted-153@b08ff9b08 方案 S 定向清扫 1 根 23/36 ms，438.3s）",
         "l3": "没跑（等隔离后端）"
       },
       "partner_db": 8000,
@@ -298,13 +302,14 @@
       "evidence": "T4/20261112-043232-cases1",
       "plan_check": "0 个设计候选，只有记账记录被改",
       "replay": [
-        "t4-stamp-claim"
+        "t4-stamp-claim",
+        "t5-w3-claim-verify"
       ],
       "layers": {
-        "macro": "pass（2026-11-12 04:33，13 条腿一批跑通）",
+        "macro": "pass（2026-11-21 t4-w3-recheck 实跑通过，8000: 1368→1369，exit_status=0 / forced_after_done=false，Lclm false→true→false；此前 2026-11-20 l3x-t4-w3-claim 因驱动器 5s 宽限 forced_after_done 提前结束进程导致 QUIT 尾记账会话未落盘）",
         "e3d_rvm": "没做（等 T0 的对拍配方）",
         "plan_offline": "核过（agents/T4/plan-check/summary.tsv，程序是 11-08 编的规划器对拍程序）",
-        "replay": "t4-stamp-claim：过，零单元",
+        "replay": "pass（2026-11-21 t5-w3-claim-verify 实跑通过，主线 96a8c4d57，ams8000_0001.w3 1368→1369）：candidates=1（no_model=1）、cascades=0、units regen=0、touched=0、advance=994，EQ-CLM（24384/33798）与对照根回执均 AlreadyAvailable（24 ms）且记录与基线逐行相等；原 t4-stamp-claim 亦过",
         "l3": "没跑（等隔离后端）"
       },
       "registration": "A06"
@@ -335,13 +340,14 @@
       "evidence": "T4/20261112-043232-cases1",
       "plan_check": "两条腿都是 0 个设计候选",
       "replay": [
-        "t4-stamp-claim"
+        "t4-stamp-claim",
+        "t5-w3-claim-verify"
       ],
       "layers": {
-        "macro": "pass（2026-11-12 04:33，13 条腿一批跑通）",
+        "macro": "pass（2026-11-21 t4-w3-recheck 实跑通过，8000: 1369→1370 apply / 1370→1371 restore）",
         "e3d_rvm": "没做（等 T0 的对拍配方）",
         "plan_offline": "核过（agents/T4/plan-check/summary.tsv，程序是 11-08 编的规划器对拍程序）",
-        "replay": "t4-stamp-claim：过，两步都零单元",
+        "replay": "pass（2026-11-21 t5-w3-claim-verify 实跑通过，主线 96a8c4d57，ams8000_0001.w3 1369→1370→1371）：两步均 candidates=1（no_model=1）、cascades=0、units regen=0、touched=0、advance=994，EQ-CLM（24384/33798）与对照根回执均 AlreadyAvailable 且记录与基线逐行相等；原 t4-stamp-claim 亦过",
         "l3": "没跑（等隔离后端）"
       },
       "registration": "A06"

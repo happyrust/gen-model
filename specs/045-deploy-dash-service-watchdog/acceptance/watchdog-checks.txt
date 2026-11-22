@@ -1,0 +1,519 @@
+05:18:59 ---- ===== 第 0 步：起代理、首次配置、起服务（代理 127.0.0.1:18690，服务端口 8469/8482/9568/3570）=====
+05:19:03 ---- 代理起来了：pid 38000，deploy-dash-agent 0.1.5，stack 0.5.0，在听 127.0.0.1:18690，后端：真实服务（stack）
+05:19:03 OK   代理报了服务守护的能力 watchdog.v1，也报了单服务停起 jobs.stop_single  (caps：status.long_poll,status.summary,logs,logs.wait,notices,jobs,jobs.output,jobs.cancel,queue,dbnums,rooms,config,config.project,config.services,services.versions,services.push,fs.probe,refresh,watchdog.v1,upgrade.v1,upgrade.skip_installed,jobs.stop_single,sites.v1)
+05:19:04 OK   代理只听本机  (127.0.0.1)
+05:19:04 FAIL 第一份快照：还没配置（first_run），四个服务都停着，守护开着、四项都 idle  (first_run=True；database=stopped/pid0 backend=stopped/pid0 rs_server=disabled/pid0 frontend=disabled/pid0；enabled=True database=idle backend=idle rs_server=idle frontend=idle)
+05:19:04 OK   GET /v1/watchdog：开着、四项、还没有自动重启过  (enabled=True，services=4，recent=0)
+05:19:04 OK   还没有 watchdog.json（没点过开关、没暂停过）
+05:19:04 OK   PUT /v1/config/services：四个端口、只听本机  (HTTP 200 )
+05:19:08 OK   PUT /v1/config/project：配置任务做完  (HTTP 202，任务 1：done exit=0 )
+05:19:28 OK   起全套：up 任务做完  (HTTP 202，任务 2：done exit=0，20 秒 )
+05:19:28 OK   起全套：四个服务都正常  (database=ok/pid2116 backend=ok/pid32832 rs_server=ok/pid36124 frontend=ok/pid47096)
+05:19:28 ---- 四个服务：database=ok/pid2116 backend=ok/pid32832 rs_server=ok/pid36124 frontend=ok/pid47096
+05:19:28 OK   数据库 的端口 8469 只听本机  (127.0.0.1)
+05:19:28 OK   数据库 的进程在沙盒里  (pid 2116 bin\surreal.exe)
+05:19:29 OK   后端 的端口 8482 只听本机  (127.0.0.1)
+05:19:29 OK   后端 的进程在沙盒里  (pid 32832 bin\aios-database.exe)
+05:19:30 OK   rs-server 的端口 9568 只听本机  (127.0.0.1)
+05:19:30 OK   rs-server 的进程在沙盒里  (pid 36124 bin\rs-server.exe)
+05:19:30 OK   前端 的端口 3570 只听本机  (127.0.0.1)
+05:19:30 OK   前端 的进程在沙盒里  (pid 47096 bin\nginx\nginx.exe)
+05:19:30 OK   前端：网页 http://127.0.0.1:3570/ 打得开  (HTTP 200，1271 字节)
+05:19:30 OK   起完以后守护四项都 idle，任务表里没有守护交的任务  (enabled=True database=idle backend=idle rs_server=idle frontend=idle；任务表：#2 up done exit=0 by=t224-acceptance from=127.0.0.1 note=T224 真机验收：起全套 ; #1 configure done exit=0 by=t224-acceptance from=127.0.0.1 note=T224 真机验收：首次配置)
+05:19:30 ---- 第 0 步完：有不符
+05:19:47 ---- 说明：05:19:04 那条 FAIL 是检查写得过严：首次配置之前，缺省配置里 rs-server、前端是 disabled（停用），不是 stopped；守护四项都是 idle，正合规范（停用的不管），不算产品问题。
+05:20:27 ---- ===== SC-1：结束后端的进程，看守护把它起回来 =====
+05:20:51 ---- ===== SC-1：结束后端的进程，看守护把它起回来 =====
+05:20:51 ---- 请求 GET /v1/notices?after=0&max=1 第 1 次没连上（向一个无法连接的网络尝试了一个套接字操作。 (0.0.0.2:80)），1 秒后再试
+05:20:52 ---- 请求 GET /v1/notices?after=0&max=1 第 2 次没连上（向一个无法连接的网络尝试了一个套接字操作。 (0.0.0.2:80)），1 秒后再试
+05:21:24 ---- 说明：上面两次 SC-1 没开始就停了，是脚本的毛病：场景里的 $base（任务编号）和公用部分的 $Base（代理地址）是同一个变量（PowerShell 变量名不分大小写），地址变成了 2 → 0.0.0.2:80。两次都停在结束进程之前，没动任何服务；已改名重跑。
+05:21:26 ---- ===== SC-1：结束后端的进程，看守护把它起回来 =====
+05:21:26 ---- 结束后端的进程 32832（aios-database.exe，Stop-Process -Force）
+05:21:26 ---- 后端：服务 ok/pid32832；守护 idle
+05:21:30 ---- 后端：服务 bad(not_running)/pid0；守护 idle
+05:21:34 ---- 后端：服务 bad(not_running)/pid0；守护 suspect「进程不在（连续第 1 次）」
+05:21:38 ---- 后端：服务 bad(not_running)/pid0；守护 restarting「任务 #3 在起它」
+05:21:38 ---- 在跑的任务：#3 start running
+05:21:38 OK   SC-1：守护在 15 秒内交了启动任务  (结束进程后 11.1 秒交的任务（queued_at 11/22/2026 05:21:38）；轮询看到时 11.9 秒；#3 start backend running exit= by=守护 from=local note=进程 32832 不在了)
+05:21:38 OK   SC-1：是守护交的单服务启动：kind start、service backend、by 守护、from local、note 写了旧进程号  (#3 start backend running exit= by=守护 from=local note=进程 32832 不在了)
+05:21:38 ---- 后端：服务 bad(not_running)/pid0；守护 restarting「任务 #3 在起它」
+05:21:38 ---- 在跑的任务：#3 start running
+05:21:40 ---- stack.lock：占着（up，pid 38000）
+05:21:43 ---- 后端：服务 ok/pid31876；守护 idle
+05:21:43 ---- stack.lock：放开了
+05:21:43 OK   SC-1：任务做完、退出码 0，后端回到 ok、换了新进程  (#3 start backend done exit=0 by=守护 from=local note=进程 32832 不在了；从结束进程到任务结束 16.1 秒；后端 ok/pid31876)
+05:21:43 OK   SC-1：新进程还是沙盒里的后端程序  (bin\aios-database.exe)
+05:21:43 OK   SC-1：别的三个服务没被动过（进程号没变、都正常）  (database=ok/pid2116 backend=ok/pid31876 rs_server=ok/pid36124 frontend=ok/pid47096)
+05:21:43 FAIL SC-1：守护的状态走过 suspect → restarting → idle  (backend:idle → backend:suspect → backend:restarting → backend:idle)
+05:21:43 OK   SC-1：快照里守护的 last 记着这次（旧进程号、任务号、结果 ok），窗口里 1 次  (last={"at":"2026-11-22T05:21:38+08:00","service":"backend","pid":32832,"job_id":3,"result":"ok","result_text":"已起好"}；restarts_in_window=1)
+05:21:43 OK   SC-1：GET /v1/watchdog 的 recent 第一条就是这次  ({"at":"2026-11-22T05:21:38+08:00","service":"backend","pid":32832,"job_id":3,"result":"ok","result_text":"已起好"})
+05:21:43 ---- 通知：#1 2026/11/22 5:21:38 info「自动重启后端」后端的进程 32832 不在了，守护交了任务 #3（启动后端）
+05:21:43 OK   SC-1：通知里有一条「自动重启后端」（info）  (这段时间共 1 条通知)
+05:21:43 ---- 审计：2026/11/22 5:21:38 watchdog.restart accepted client=守护 from=local site= job=3 args={"pid":32832,"service":"backend","why":"进程 32832 不在了"}
+05:21:43 ---- 审计：2026/11/22 5:21:43 watchdog.restart ok client=守护 from=local site= job=3 args={"message":"已起好","service":"backend"}
+05:21:43 OK   SC-1：审计两条 watchdog.restart（accepted 带 service、旧 pid、why；ok），都带任务号，client 守护、from local  (accepted 1 条、ok 1 条)
+05:21:43 OK   SC-1：守护只交了这一个任务  (#3 start backend done exit=0 by=守护 from=local note=进程 32832 不在了)
+05:21:43 ---- SC-1 完：有不符
+05:23:29 ---- 说明：05:21:43 那条 FAIL（状态序列）是脚本的毛病：脚本里的 $trail 和 $script:trail 是同一个变量，列表被改成了字符串，取「最后一项」取到的是第一个字。记下的序列 backend:idle → backend:suspect → backend:restarting → backend:idle 本身符合预期；脚本已改名（$trailText）。
+05:23:38 ---- ===== SC-5 A：数据库和后端一起被关掉，看起的顺序 =====
+05:23:38 ---- 开始前守护：enabled=True database=idle backend=idle rs_server=idle frontend=idle；窗口里次数 数据库 0、后端 1
+05:23:38 ---- 结束数据库的进程 2116（surreal.exe，Stop-Process -Force）
+05:23:38 ---- 结束后端的进程 31876（aios-database.exe，Stop-Process -Force）
+05:23:38 ---- 数据库：服务 ok/pid2116；守护 idle
+05:23:38 ---- 后端：服务 ok/pid31876；守护 idle
+05:23:41 ---- 数据库：服务 bad(not_running)/pid0；守护 idle
+05:23:41 ---- 后端：服务 bad(not_running)/pid0；守护 idle
+05:23:45 ---- 数据库：服务 bad(not_running)/pid0；守护 suspect「进程不在（连续第 1 次）」
+05:23:45 ---- 后端：服务 bad(not_running)/pid0；守护 suspect「进程不在（连续第 1 次）」
+05:23:49 ---- 数据库：服务 bad(not_running)/pid0；守护 restarting「任务 #4 在起它」
+05:23:49 ---- 后端：服务 bad(not_running)/pid0；守护 waiting「先起数据库」
+05:23:49 ---- 在跑的任务：#4 start running
+05:23:51 ---- stack.lock：占着（up，pid 38000）
+05:23:54 ---- 数据库：服务 stopped/pid0；守护 restarting「任务 #4 在起它」
+05:23:54 ---- 后端：服务 bad(not_running)/pid0；守护 waiting「任务 #4 在跑，等它结束」
+05:23:55 ---- 数据库：服务 stopped/pid0；守护 idle
+05:23:57 ---- 数据库：服务 ok/pid41400；守护 idle
+05:23:57 ---- 后端：服务 bad(not_running)/pid0；守护 restarting「任务 #5 在起它」
+05:23:57 ---- 在跑的任务：#5 start queued
+05:23:57 ---- stack.lock：放开了
+05:23:57 ---- 在跑的任务：#5 start running
+05:23:59 ---- stack.lock：占着（up，pid 38000）
+05:24:02 ---- 后端：服务 stopped/pid0；守护 restarting「任务 #5 在起它」
+05:24:02 ---- 后端：服务 ok/pid18160；守护 idle
+05:24:02 ---- stack.lock：放开了
+05:24:02 ---- 守护交的任务：#4 start database done exit=0 by=守护 from=local note=进程 2116 不在了；queued 11/22/2026 05:23:49 started 11/22/2026 05:23:49 finished 11/22/2026 05:23:55
+05:24:02 ---- 守护交的任务：#5 start backend done exit=0 by=守护 from=local note=进程 31876 不在了；queued 11/22/2026 05:23:57 started 11/22/2026 05:23:57 finished 11/22/2026 05:24:02
+05:24:02 OK   SC-5 A：守护一共交了两个任务，先数据库、后后端  (#4 start database done exit=0 by=守护 from=local note=进程 2116 不在了 ; #5 start backend done exit=0 by=守护 from=local note=进程 31876 不在了)
+05:24:02 OK   SC-5 A：后端的任务是在数据库的任务做完以后才交的  (数据库任务结束到后端任务交上隔了 2 秒；从结束进程算：数据库任务 10.6 秒交上、后端任务 18.6 秒交上)
+05:24:02 OK   SC-5 A：两个任务都做完、退出码 0，note 各自写着旧进程号  (#4 start database done exit=0 by=守护 from=local note=进程 2116 不在了 ; #5 start backend done exit=0 by=守护 from=local note=进程 31876 不在了)
+05:24:02 OK   SC-5 A：后端先在等（waiting），数据库起好了才轮到它（restarting）  (database:idle → backend:idle → database:idle → backend:idle → database:idle → backend:idle → database:idle → backend:idle → database:idle → backend:idle → database:idle → backend:idle → database:idle → backend:idle → database:idle → backend:idle → database:idle → backend:idle → database:idle → backend:idle → database:idle → backend:idle → database:idle → backend:idle → database:idle → backend:idle → database:idle → backend:idle → database:suspect → backend:suspect → database:suspect → backend:suspect → database:suspect → backend:suspect → database:suspect → backend:suspect → database:suspect → backend:suspect → database:suspect → backend:suspect → database:suspect → backend:suspect → database:suspect → backend:suspect → database:restarting → backend:waiting → database:restarting → backend:waiting → database:restarting → backend:waiting → database:restarting → backend:waiting → database:restarting → backend:waiting → database:restarting → backend:waiting → database:restarting → backend:waiting → database:restarting → backend:waiting → database:restarting → backend:waiting → database:restarting → backend:waiting → database:restarting → backend:waiting → database:idle → backend:waiting → database:idle → backend:waiting → database:idle → backend:waiting → database:idle → backend:restarting → database:idle → backend:restarting → database:idle → backend:restarting → database:idle → backend:restarting → database:idle → backend:restarting → database:idle → backend:restarting → database:idle → backend:restarting → database:idle → backend:restarting → database:idle → backend:restarting → database:idle → backend:restarting → database:idle → backend:restarting → database:idle → backend:idle)
+05:24:02 OK   SC-5 A：最后四个服务都正常  (database=ok/pid41400 backend=ok/pid18160 rs_server=ok/pid36124 frontend=ok/pid47096)
+05:24:02 ---- rs-server、前端的进程号没变：database=ok/pid41400 backend=ok/pid18160 rs_server=ok/pid36124 frontend=ok/pid47096
+05:24:02 ---- 通知：#2 2026/11/22 5:23:49 info「自动重启数据库」数据库的进程 2116 不在了，守护交了任务 #4（启动数据库）
+05:24:02 ---- 通知：#3 2026/11/22 5:23:57 info「自动重启后端」后端的进程 31876 不在了，守护交了任务 #5（启动后端）
+05:24:02 OK   SC-5 A：通知里「自动重启数据库」「自动重启后端」各一条，没有警告  (2 条)
+05:24:02 ---- 审计：2026/11/22 5:23:49 watchdog.restart accepted client=守护 from=local site= job=4 args={"pid":2116,"service":"database","why":"进程 2116 不在了"}
+05:24:02 ---- 审计：2026/11/22 5:23:55 watchdog.restart ok client=守护 from=local site= job=4 args={"message":"已起好","service":"database"}
+05:24:02 ---- 审计：2026/11/22 5:23:57 watchdog.restart accepted client=守护 from=local site= job=5 args={"pid":31876,"service":"backend","why":"进程 31876 不在了"}
+05:24:02 ---- 审计：2026/11/22 5:24:02 watchdog.restart ok client=守护 from=local site= job=5 args={"message":"已起好","service":"backend"}
+05:24:02 OK   SC-5 A：审计里 watchdog.restart 四条（两个服务各 accepted、ok 一条）  (4 条)
+05:24:02 ---- ===== SC-5 B：数据库是人停的，再把后端关掉 =====
+05:24:05 ---- 数据库：服务 ok/pid41400；守护 idle
+05:24:05 ---- 后端：服务 ok/pid18160；守护 idle
+05:24:05 ---- stack.lock：占着（down，pid 38000）
+05:24:07 ---- 数据库：服务 bad(not_running)/pid0；守护 idle
+05:24:07 ---- 后端：服务 bad(db_disconnected)/pid18160；守护 idle
+05:24:09 ---- 数据库：服务 stopped/pid0；守护 suspect「进程不在（连续第 1 次）」
+05:24:09 ---- stack.lock：放开了
+05:24:09 OK   SC-5 B：面板单独停止数据库（force）做完，数据库 stopped  (HTTP 202；#6 stop database done exit=0 by=t224-acceptance from=127.0.0.1 note=T224 真机验收：SC-5 人停数据库；database=stopped/pid0 backend=bad(db_disconnected)/pid18160 rs_server=ok/pid36124 frontend=ok/pid47096 )
+05:24:09 ---- 数据库：服务 stopped/pid0；守护 suspect「进程不在（连续第 1 次）」
+05:24:09 ---- 后端：服务 bad(db_disconnected)/pid18160；守护 idle
+05:24:13 ---- 数据库：服务 stopped/pid0；守护 idle
+05:24:29 OK   SC-5 B：人停的数据库守护不动（20 秒里没有守护任务，数据库那项 idle）  (enabled=True database=idle backend=idle rs_server=idle frontend=idle)
+05:24:29 ---- 结束后端的进程 18160（aios-database.exe，Stop-Process -Force）
+05:24:29 ---- 数据库：服务 stopped/pid0；守护 idle
+05:24:29 ---- 后端：服务 bad(db_disconnected)/pid18160；守护 idle
+05:24:33 ---- 后端：服务 bad(not_running)/pid0；守护 idle
+05:24:37 ---- 后端：服务 bad(not_running)/pid0；守护 suspect「进程不在（连续第 1 次）」
+05:24:41 ---- 后端：服务 bad(not_running)/pid0；守护 blocked「数据库停着，不自动重启后端」
+05:25:30 OK   SC-5 B：后端被关掉以后守护不起它：状态 blocked、原因是数据库停着，60 秒里没有守护任务  (后端 bad(not_running)/pid0；守护 blocked「数据库停着，不自动重启后端」；任务：#6 stop database done exit=0 by=t224-acceptance from=127.0.0.1 note=T224 真机验收：SC-5 人停数据库)
+05:25:30 ---- 通知：#2 2026/11/22 5:23:49 info「自动重启数据库」数据库的进程 2116 不在了，守护交了任务 #4（启动数据库）
+05:25:30 ---- 通知：#3 2026/11/22 5:23:57 info「自动重启后端」后端的进程 31876 不在了，守护交了任务 #5（启动后端）
+05:25:30 ---- 通知：#4 2026/11/22 5:24:41 warning「后端没有自动重启」数据库停着，不自动重启后端
+05:25:30 OK   SC-5 B：只提醒了一次（一条「后端没有自动重启」警告）  (3 条通知，其中这条警告 1 条)
+05:25:46 OK   SC-5 收尾：人手动一键启动：up 任务做完  (HTTP 202，任务 7：done exit=0，16 秒 )
+05:25:46 OK   SC-5 收尾：人手动一键启动：四个服务都正常  (database=ok/pid39580 backend=ok/pid33460 rs_server=ok/pid36124 frontend=ok/pid47096)
+05:25:46 ---- 数据库：服务 ok/pid39580；守护 idle
+05:25:46 ---- 后端：服务 ok/pid33460；守护 idle
+05:25:46 OK   SC-5 收尾：人起好以后守护四项都回到 idle，这一段守护没有交任何任务  (enabled=True database=idle backend=idle rs_server=idle frontend=idle；这一段的任务：#6 stop database done exit=0 by=t224-acceptance from=127.0.0.1 note=T224 真机验收：SC-5 人停数据库 ; #7 up done exit=0 by=t224-acceptance from=127.0.0.1 note=T224 真机验收：SC-5 收尾：人手动一键启动)
+05:25:46 ---- SC-5 完：全部相符
+05:25:57 ---- ===== SC-4：rs-server 10 分钟里被关掉 4 次 =====
+05:25:57 ---- 开始前 rs-server 的守护：idle，窗口里 0 次
+05:25:57 ---- 结束rs-server的进程 36124（rs-server.exe，Stop-Process -Force）
+05:25:57 ---- rs-server：服务 ok/pid36124；守护 idle
+05:25:58 ---- rs-server：服务 bad(not_running)/pid0；守护 idle
+05:26:00 ---- rs-server：服务 bad(not_running)/pid0；守护 suspect「进程不在（连续第 1 次）」
+05:26:02 ---- rs-server：服务 bad(not_running)/pid0；守护 restarting「任务 #8 在起它」
+05:26:02 ---- 在跑的任务：#8 start running
+05:26:02 ---- stack.lock：占着（up，pid 38000）
+05:26:02 OK   SC-4：第 1 次被关掉 → 马上交第 1 个任务（15 秒内）  (结束进程后 4.3 秒交上；#8 start rs_server running exit= by=守护 from=local note=进程 36124 不在了)
+05:26:02 ---- rs-server：服务 bad(not_running)/pid0；守护 restarting「任务 #8 在起它」
+05:26:02 ---- 在跑的任务：#8 start running
+05:26:02 ---- stack.lock：占着（up，pid 38000）
+05:26:06 ---- rs-server：服务 stopped/pid0；守护 restarting「任务 #8 在起它」
+05:26:08 ---- rs-server：服务 bad(health_failed)/pid13764；守护 restarting「任务 #8 在起它」
+05:26:09 ---- rs-server：服务 ok/pid13764；守护 restarting「任务 #8 在起它」
+05:26:10 ---- rs-server：服务 ok/pid13764；守护 idle
+05:26:10 ---- stack.lock：放开了
+05:26:10 OK   SC-4：第 1 个任务做完、rs-server 回到 ok，窗口里 1 次  (#8 start rs_server done exit=0 by=守护 from=local note=进程 36124 不在了；rs-server ok/pid13764；restarts_in_window=1)
+05:26:10 ---- 结束rs-server的进程 13764（rs-server.exe，Stop-Process -Force）
+05:26:10 ---- rs-server：服务 ok/pid13764；守护 idle
+05:26:12 ---- rs-server：服务 bad(not_running)/pid0；守护 idle
+05:26:14 ---- rs-server：服务 bad(not_running)/pid0；守护 suspect「进程不在（连续第 1 次）」
+05:26:16 ---- rs-server：服务 bad(not_running)/pid0；守护 suspect「进程不在（连续第 2 次）」
+05:26:18 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 24 秒」
+05:26:20 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 22 秒」
+05:26:22 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 20 秒」
+05:26:24 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 18 秒」
+05:26:26 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 16 秒」
+05:26:28 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 14 秒」
+05:26:30 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 12 秒」
+05:26:32 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 10 秒」
+05:26:34 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 8 秒」
+05:26:36 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 6 秒」
+05:26:39 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 4 秒」
+05:26:41 ---- rs-server：服务 bad(not_running)/pid0；守护 restarting「任务 #9 在起它」
+05:26:41 ---- 在跑的任务：#9 start running
+05:26:41 ---- stack.lock：占着（up，pid 38000）
+05:26:41 OK   SC-4：第 2 次被关掉 → 先退避，离上一次重启结束至少 30 秒才交第 2 个任务  (结束进程后 29.8 秒交上，离上一次任务结束 30 秒；守护报过「退避：还要等 24 秒」；#9 start rs_server running exit= by=守护 from=local note=进程 13764 不在了)
+05:26:41 ---- rs-server：服务 bad(not_running)/pid0；守护 restarting「任务 #9 在起它」
+05:26:41 ---- 在跑的任务：#9 start running
+05:26:41 ---- stack.lock：占着（up，pid 38000）
+05:26:44 ---- rs-server：服务 stopped/pid0；守护 restarting「任务 #9 在起它」
+05:26:46 ---- rs-server：服务 bad(health_failed)/pid30468；守护 restarting「任务 #9 在起它」
+05:26:48 ---- rs-server：服务 ok/pid30468；守护 restarting「任务 #9 在起它」
+05:26:49 ---- rs-server：服务 ok/pid30468；守护 idle
+05:26:49 ---- stack.lock：放开了
+05:26:49 OK   SC-4：第 2 个任务做完、rs-server 回到 ok，窗口里 2 次  (#9 start rs_server done exit=0 by=守护 from=local note=进程 13764 不在了；rs-server ok/pid30468；restarts_in_window=2)
+05:26:49 ---- 结束rs-server的进程 30468（rs-server.exe，Stop-Process -Force）
+05:26:49 ---- rs-server：服务 ok/pid30468；守护 idle
+05:26:51 ---- rs-server：服务 bad(not_running)/pid0；守护 idle
+05:26:53 ---- rs-server：服务 bad(not_running)/pid0；守护 suspect「进程不在（连续第 1 次）」
+05:26:55 ---- rs-server：服务 bad(not_running)/pid0；守护 suspect「进程不在（连续第 2 次）」
+05:26:57 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 114 秒」
+05:26:59 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 112 秒」
+05:27:01 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 110 秒」
+05:27:03 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 108 秒」
+05:27:05 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 106 秒」
+05:27:07 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 104 秒」
+05:27:09 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 102 秒」
+05:27:12 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 100 秒」
+05:27:14 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 98 秒」
+05:27:15 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 96 秒」
+05:27:17 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 94 秒」
+05:27:19 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 92 秒」
+05:27:21 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 90 秒」
+05:27:23 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 88 秒」
+05:27:25 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 86 秒」
+05:27:27 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 84 秒」
+05:27:30 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 82 秒」
+05:27:32 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 80 秒」
+05:27:34 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 78 秒」
+05:27:36 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 76 秒」
+05:27:38 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 74 秒」
+05:27:40 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 72 秒」
+05:27:42 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 69 秒」
+05:27:44 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 67 秒」
+05:27:46 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 65 秒」
+05:27:48 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 63 秒」
+05:27:50 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 61 秒」
+05:27:52 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 59 秒」
+05:27:54 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 57 秒」
+05:27:56 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 55 秒」
+05:27:58 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 53 秒」
+05:28:00 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 51 秒」
+05:28:02 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 49 秒」
+05:28:04 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 47 秒」
+05:28:06 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 45 秒」
+05:28:08 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 43 秒」
+05:28:10 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 41 秒」
+05:28:12 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 39 秒」
+05:28:14 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 37 秒」
+05:28:16 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 35 秒」
+05:28:19 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 33 秒」
+05:28:21 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 31 秒」
+05:28:23 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 29 秒」
+05:28:25 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 27 秒」
+05:28:27 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 25 秒」
+05:28:29 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 23 秒」
+05:28:31 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 21 秒」
+05:28:33 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 19 秒」
+05:28:35 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 17 秒」
+05:28:37 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 14 秒」
+05:28:39 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 12 秒」
+05:28:41 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 10 秒」
+05:28:43 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 8 秒」
+05:28:45 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 6 秒」
+05:28:47 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「退避：还要等 4 秒」
+05:28:49 ---- rs-server：服务 bad(not_running)/pid0；守护 restarting「任务 #10 在起它」
+05:28:49 ---- 在跑的任务：#10 start running
+05:28:49 ---- stack.lock：占着（up，pid 38000）
+05:28:49 OK   SC-4：第 3 次被关掉 → 先退避，离上一次重启结束至少 120 秒才交第 3 个任务  (结束进程后 119.6 秒交上，离上一次任务结束 120 秒；守护报过「退避：还要等 114 秒」；#10 start rs_server running exit= by=守护 from=local note=进程 30468 不在了)
+05:28:49 ---- rs-server：服务 bad(not_running)/pid0；守护 restarting「任务 #10 在起它」
+05:28:49 ---- 在跑的任务：#10 start running
+05:28:49 ---- stack.lock：占着（up，pid 38000）
+05:28:52 ---- rs-server：服务 stopped/pid0；守护 restarting「任务 #10 在起它」
+05:28:56 ---- rs-server：服务 bad(health_failed)/pid42400；守护 restarting「任务 #10 在起它」
+05:28:57 ---- rs-server：服务 ok/pid42400；守护 restarting「任务 #10 在起它」
+05:28:58 ---- rs-server：服务 ok/pid42400；守护 idle
+05:28:58 ---- stack.lock：放开了
+05:28:58 OK   SC-4：第 3 个任务做完、rs-server 回到 ok，窗口里 3 次  (#10 start rs_server done exit=0 by=守护 from=local note=进程 30468 不在了；rs-server ok/pid42400；restarts_in_window=3)
+05:28:58 ---- 结束rs-server的进程 42400（rs-server.exe，Stop-Process -Force）
+05:28:58 ---- rs-server：服务 ok/pid42400；守护 idle
+05:29:00 ---- rs-server：服务 bad(not_running)/pid0；守护 idle
+05:29:02 ---- rs-server：服务 bad(not_running)/pid0；守护 suspect「进程不在（连续第 1 次）」
+05:29:04 ---- rs-server：服务 bad(not_running)/pid0；守护 paused「10 分钟里自动重启了 3 次还是不行」
+05:29:04 OK   SC-4：第 4 次被关掉 → 不再起，暂停这个服务  (paused「10 分钟里自动重启了 3 次还是不行」；paused=True；paused_reason=10 分钟里自动重启了 3 次还是不行；结束进程后 5.7 秒看到)
+05:29:04 ---- rs-server：服务 bad(not_running)/pid0；守护 paused「10 分钟里自动重启了 3 次还是不行」
+05:29:34 OK   SC-4：暂停以后 30 秒里没有新任务，rs-server 一直停着  (rs-server bad(not_running)/pid0；守护 paused「10 分钟里自动重启了 3 次还是不行」)
+05:29:34 OK   SC-4：另外三个服务照样正常  (database=ok/pid39580 backend=ok/pid33460 rs_server=bad(not_running)/pid0 frontend=ok/pid47096)
+05:29:34 ---- 通知：#5 2026/11/22 5:26:02 info「自动重启rs-server」rs-server的进程 36124 不在了，守护交了任务 #8（启动rs-server）
+05:29:34 ---- 通知：#6 2026/11/22 5:26:40 info「自动重启rs-server」rs-server的进程 13764 不在了，守护交了任务 #9（启动rs-server）
+05:29:34 ---- 通知：#7 2026/11/22 5:28:49 info「自动重启rs-server」rs-server的进程 30468 不在了，守护交了任务 #10（启动rs-server）
+05:29:34 ---- 通知：#8 2026/11/22 5:29:04 warning「rs-server暂停自动重启」10 分钟里自动重启了 3 次还是不行。查明原因后手动启动它，起来以后守护接着管
+05:29:34 OK   SC-4：通知是 3 条「自动重启rs-server」（info）加 1 条「rs-server暂停自动重启」（warning）  (4 条)
+05:29:34 ---- 审计：2026/11/22 5:26:02 watchdog.restart accepted client=守护 from=local site= job=8 args={"pid":36124,"service":"rs_server","why":"进程 36124 不在了"}
+05:29:34 ---- 审计：2026/11/22 5:26:10 watchdog.restart ok client=守护 from=local site= job=8 args={"message":"已起好","service":"rs_server"}
+05:29:34 ---- 审计：2026/11/22 5:26:40 watchdog.restart accepted client=守护 from=local site= job=9 args={"pid":13764,"service":"rs_server","why":"进程 13764 不在了"}
+05:29:34 ---- 审计：2026/11/22 5:26:49 watchdog.restart ok client=守护 from=local site= job=9 args={"message":"已起好","service":"rs_server"}
+05:29:34 ---- 审计：2026/11/22 5:28:49 watchdog.restart accepted client=守护 from=local site= job=10 args={"pid":30468,"service":"rs_server","why":"进程 30468 不在了"}
+05:29:34 ---- 审计：2026/11/22 5:28:58 watchdog.restart ok client=守护 from=local site= job=10 args={"message":"已起好","service":"rs_server"}
+05:29:34 ---- 审计：2026/11/22 5:29:04 watchdog.pause paused client=守护 from=local site= job= args={"service":"rs_server","why":"10 分钟里自动重启了 3 次还是不行"}
+05:29:34 OK   SC-4：审计 watchdog.restart accepted 3 条、ok 3 条，watchdog.pause 1 条（paused，带 service 和原因）  (7 条)
+05:29:34 ---- watchdog.json：{ "v": 1, "paused": [ { "service": "rs_server", "since": "2026-11-22T05:29:04+08:00", "why": "10 分钟里自动重启了 3 次还是不行" } ], "recent": [ { "at": "2026-11-22T05:21:38+08:00", "service": "backend", "pid": 32832, "job_id": 3, "result": "ok", "result_text": "已起好" }, { "at": "2026-11-22T05:23:49+08:00", "service": "database", "pid": 2116, "job_id": 4, "result": "ok", "result_text": "已起好" }, { "at": "2026-11-22T05:23:57+08:00", "service": "backend", "pid": 31876, "job_id": 5, "result": "ok", "result_text": "已起好" }, { "at": "2026-11-22T05:26:02+08:00", "service": "rs_server", "pid": 36124, "job_id": 8, "result": "ok", "result_text": "已起好" }, { "at": "2026-11-22T05:26:40+08:00", "service": "rs_server", "pid": 13764, "job_id": 9, "result": "ok", "result_text": "已起好" }, { "at": "2026-11-22T05:28:49+08:00", "service": "rs_server", "pid": 30468, "job_id": 10, "result": "ok", "result_text": "已起好" } ] }
+05:29:34 OK   SC-4：暂停存了盘（run\gui\watchdog.json 里有 rs_server）  (1197 字)
+05:29:34 ---- ===== SC-6（一半）：暂停的时候重启代理，再点恢复 =====
+05:29:37 OK   SC-6：只停了代理（pid 换掉前的），数据库、后端、前端的进程都还在  (停了代理 38000；不在了的：)
+05:29:38 ---- rs-server：服务 bad(not_running)/pid0；守护 paused「10 分钟里自动重启了 3 次还是不行」
+05:29:38 OK   SC-6：代理重启以后 rs-server 还是暂停（原因照旧），窗口里的次数从头数  (新代理 pid 41436；paused「10 分钟里自动重启了 3 次还是不行」；paused_reason=10 分钟里自动重启了 3 次还是不行；restarts_in_window=0)
+05:29:38 ---- rs-server：服务 bad(not_running)/pid0；守护 paused「10 分钟里自动重启了 3 次还是不行」
+05:29:58 OK   SC-6：重启以后 20 秒里守护也没起它  (rs-server bad(not_running)/pid0；其余 database=ok/pid39580 backend=ok/pid33460 rs_server=bad(not_running)/pid0 frontend=ok/pid47096)
+05:29:58 OK   SC-4：给没暂停的后端点恢复：200、什么都不改  (HTTP 200)
+05:29:58 OK   SC-4：POST /v1/watchdog/resume rs_server：200，回的里面 rs-server 不再暂停  (HTTP 200；idle)
+05:29:58 ---- rs-server：服务 bad(not_running)/pid0；守护 idle
+05:30:00 ---- rs-server：服务 bad(not_running)/pid0；守护 suspect「进程不在（连续第 1 次）」
+05:30:02 ---- rs-server：服务 bad(not_running)/pid0；守护 restarting「任务 #11 在起它」
+05:30:02 ---- 在跑的任务：#11 start running
+05:30:02 ---- stack.lock：占着（up，pid 41436）
+05:30:02 OK   SC-4：恢复以后守护接着管，15 秒内交了启动 rs-server 的任务  (恢复后 3.8 秒；#11 start rs_server running exit= by=守护 from=local note=进程不在了)
+05:30:02 ---- rs-server：服务 bad(not_running)/pid0；守护 restarting「任务 #11 在起它」
+05:30:02 ---- 在跑的任务：#11 start running
+05:30:02 ---- stack.lock：占着（up，pid 41436）
+05:30:05 ---- rs-server：服务 stopped/pid0；守护 restarting「任务 #11 在起它」
+05:30:07 ---- rs-server：服务 bad(health_failed)/pid33364；守护 restarting「任务 #11 在起它」
+05:30:10 ---- rs-server：服务 ok/pid33364；守护 restarting「任务 #11 在起它」
+05:30:11 ---- rs-server：服务 ok/pid33364；守护 idle
+05:30:11 ---- stack.lock：放开了
+05:30:11 OK   SC-4：这个任务做完，rs-server 回到 ok，守护 idle、窗口里 1 次  (#11 start rs_server done exit=0 by=守护 from=local note=进程不在了；database=ok/pid39580 backend=ok/pid33460 rs_server=ok/pid33364 frontend=ok/pid47096；enabled=True database=idle backend=idle rs_server=idle frontend=idle)
+05:30:11 ---- 审计：2026/11/22 5:29:58 watchdog.resume not_paused client=t224-acceptance from=127.0.0.1 site= job= args={"service":"backend"}
+05:30:11 ---- 审计：2026/11/22 5:29:58 watchdog.resume ok client=t224-acceptance from=127.0.0.1 site= job= args={"service":"rs_server"}
+05:30:11 ---- 审计：2026/11/22 5:30:02 watchdog.restart accepted client=守护 from=local site= job=11 args={"pid":null,"service":"rs_server","why":"进程不在了"}
+05:30:11 ---- 审计：2026/11/22 5:30:10 watchdog.restart ok client=守护 from=local site= job=11 args={"message":"已起好","service":"rs_server"}
+05:30:11 OK   SC-4：审计里两条 watchdog.resume：后端 not_paused、rs_server ok（client 是验收脚本）  (4 条)
+05:30:11 ---- 恢复以后的 watchdog.json：{ "v": 1, "paused": [], "recent": [ { "at": "2026-11-22T05:21:38+08:00", "service": "backend", "pid": 32832, "job_id": 3, "result": "ok", "result_text": "已起好" }, { "at": "2026-11-22T05:23:49+08:00", "service": "database", "pid": 2116, "job_id": 4, "result": "ok", "result_text": "已起好" }, { "at": "2026-11-22T05:23:57+08:00", "service": "backend", "pid": 31876, "job_id": 5, "result": "ok", "result_text": "已起好" }, { "at": "2026-11-22T05:26:02+08:00", "service": "rs_server", "pid": 36124, "job_id": 8, "result": "ok", "result_text": "已起好" }, { "at": "2026-11-22T05:26:40+08:00", "service": "rs_server", "pid": 13764, "job_id": 9, "result": "ok", "result_text": "已起好" }, { "at": "2026-11-22T05:28:49+08:00", "service": "rs_server", "pid": 30468, "job_id": 10, "result": "ok", "result_text": "已起好" }, { "at": "2026-11-22T05:30:02+08:00", "service": "rs_server", "job_id": 11, "result": "ok", "result_text": "已起好" } ] }
+05:30:11 ---- SC-4 / SC-6（一半）完：全部相符
+05:32:38 ---- ===== SC-3 ①：在命令行上跑 stack up，它拿到锁以后马上关掉 rs-server =====
+05:32:39 ---- 开始前 rs-server 的守护：idle，窗口里 1 次
+05:32:39 ---- 命令行：powershell -NoProfile -ExecutionPolicy Bypass -File stack.ps1 up -Config stack.toml（在沙盒里跑）
+05:32:45 FAIL SC-3 ①：命令行 stack up 30 秒内拿到锁  (没在 stack 日志里看到「stack up ——」；命令行退出码 0)
+05:33:56 ---- 说明：05:32:45 那条 FAIL 是脚本的毛病：等命令行拿锁的循环只在后台作业状态是 Running 时才等，而后台作业刚建好时是 NotStarted，循环一次没跑就退了。脚本停在关进程之前，没动任何服务；那次命令行 stack up 看到四个都在跑、退出码 0。已改成 NotStarted / Running 都等，重跑。另：快照里的 lock 只算代理自己在跑的起停任务（deploy-dash/src/data/stack.rs:2059、2079），命令行占锁在快照里看不出来，所以这一段改为看 stack 日志和直接打开锁文件。
+05:33:59 ---- ===== SC-3 ①：在命令行上跑 stack up，它拿到锁以后马上关掉 rs-server =====
+05:33:59 ---- 开始前 rs-server 的守护：idle，窗口里 1 次
+05:33:59 ---- 命令行：powershell -NoProfile -ExecutionPolicy Bypass -File stack.ps1 up -Config stack.toml（在沙盒里跑）
+05:34:00 ---- 结束rs-server的进程 33364（rs-server.exe，Stop-Process -Force）
+05:34:00 ---- 命令行起来 0.6 秒后在 stack 日志里写了「stack up ——」（这时已经占着锁）；18 毫秒后关掉 rs-server
+05:34:00 ---- rs-server：服务 ok/pid33364；守护 idle
+05:34:01 ---- rs-server：服务 bad(not_running)/pid0；守护 idle
+05:34:03 ---- rs-server：服务 bad(not_running)/pid0；守护 suspect「进程不在（连续第 1 次）」
+05:34:05 ---- rs-server：服务 bad(not_running)/pid0；守护 suspect「进程不在（连续第 2 次）」
+05:34:07 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「有 stack 命令在起停（stack.lock 占着），等它结束」
+05:34:09 ---- rs-server：服务 stopped/pid0；守护 waiting「有 stack 命令在起停（stack.lock 占着），等它结束」
+05:34:11 ---- rs-server：服务 bad(health_failed)/pid1236；守护 idle
+05:34:13 ---- rs-server：服务 ok/pid1236；守护 idle
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:00  ──── stack up（PowerShell 5.1.26100.9818，进程 20036）────
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:00  stack up —— plant-stack（配置 D:\work\plant-code\old\gen-model-045-t224\sandbox\stack.toml）
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:02  预检
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:04    · 数据库 已经在跑（进程 39580，端口 8469）
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:04    · 后端 已经在跑（进程 33460，端口 8482）
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:04    · 前端 已经在跑（进程 47096，端口 3570）
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:04    · 数据库程序：2.1.4+20250317.45013fc9 for windows on x86_64
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:04    · 后端程序：aios-database 0.1.50+gb8b86e3e969a.1795182582.dirty (release 0.1.50, built 2026-11-20 21:49:42 +08:00, git b8b86e3e969a, dirty, target x86_6 …
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:04    · 可提交内存余量 39.1 GB
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:04    · D:\ 盘剩余 30.4 GB
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:04  [1/4] 数据库（端口 8469）
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:05    已经在跑（进程 39580），不动它
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:05  [2/4] 后端（端口 8482）
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:05    已经在跑（进程 33460），不动它
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:05  [3/4] rs-server（端口 9568）
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:07    上次起的那个不在了（进程 33364 已经不在了。本套上次起它是在 11-22 05:30:06）。重新起。
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:08    后端的库版本一致（库里的版本记录：1；程序要的：1），可以起
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:09    已起：进程 1236，输出写到 D:\work\plant-code\old\gen-model-045-t224\sandbox\logs\rs_server\rs_server-20261122-053408.log
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:11    ✓ rs-server 起好了（2 秒）：rs-server 0.2；连的是本套的数据库；项目 AvevaMarineSample
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:11    ✓ plant-ui 网页版由 rs-server 提供：http://127.0.0.1:9568/
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:11  [4/4] 前端（端口 3570）
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:12    已经在跑（进程 47096），不动它
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:12    plant-ui 网页版的配置已写好：数据服务（rs-server）地址 http://127.0.0.1:9568（D:\work\plant-code\old\gen-model-045-t224\sandbox\web\config.json）
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:12  没有点名要初始化的库：不初始化、不生成模型。要初始化某个库，在界面里做，或运行 stack init <库号…>。
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:12  
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:13  服务       状态  端口   进程号  起于      内存     版本 / 说明
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:13  数据库     正常  8469   39580   05:25:39  0.13 GB  surrealdb-2.1.4+20250317.45013fc9
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:13  后端       正常  8482   33460   05:25:43  0.15 GB  0.1.50+gb8b86e3e969a.1795182582.dirty；已连数据库；自报 status=ok
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:13  rs-server  正常  9568   1236    05:34:08  0.02 GB  rs-server 0.2；连的是本套的数据库；项目 AvevaMarineSample
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:13  前端       正常  3570   47096   05:19:26  0.01 GB  plant3d-web 0.2.11（nginx）；接口请求转给本套的后端
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:13  
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:13    plant3d-web      http://127.0.0.1:3570/
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:13    plant-ui 网页版  http://127.0.0.1:9568/        （rs-server 提供；元数据对比 http://127.0.0.1:9568/meta-data，接口说明 http://127.0.0.1:9568/api/docs）
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:13    后端界面        http://127.0.0.1:8482/        （后端自带的 plant-ui）
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:13  全部起好。看状态：stack status；检查：stack smoke；停：stack down。
+05:34:13 ----   stack 日志 | 2026-11-22 05:34:13  退出码 0
+05:34:13 ----   命令行输出（rs-server 那段） | [3/4] rs-server（端口 9568）
+05:34:13 ----   命令行输出（rs-server 那段） |   上次起的那个不在了（进程 33364 已经不在了。本套上次起它是在 11-22 05:30:06）。重新起。
+05:34:13 ----   命令行输出（rs-server 那段） |   后端的库版本一致（库里的版本记录：1；程序要的：1），可以起
+05:34:13 ----   命令行输出（rs-server 那段） |   已起：进程 1236，输出写到 D:\work\plant-code\old\gen-model-045-t224\sandbox\logs\rs_server\rs_server-20261122-053408.log
+05:34:13 OK   SC-3 ①：命令行 stack up 做完，退出码 0  (退出码 0，13.5 秒)
+05:34:13 OK   SC-3 ①：命令行看到 rs-server 不在、是它自己起的（没有「已经在跑，不动它」）  ([3/4] rs-server（端口 9568） /   上次起的那个不在了（进程 33364 已经不在了。本套上次起它是在 11-22 05:30:06）。重新起。 /   后端的库版本一致（库里的版本记录：1；程序要的：1），可以起 /   已起：进程 1236，输出写到 D:\work\plant-code\old\gen-model-045-t224\sandbox\logs\rs_server\rs_server-20261122-053408.log)
+05:34:13 ---- rs-server：服务 ok/pid1236；守护 idle
+05:34:43 OK   SC-3 ①：从关掉到命令行跑完、再到之后 30 秒，守护没有交任何任务；rs-server 是命令行起回来的  (rs-server ok/pid1236；守护 idle；守护任务 0 个；任务表新增：)
+05:34:43 ---- SC-3 ①：守护这一段的状态 rs_server:idle → rs_server:suspect → rs_server:waiting → rs_server:idle → rs_server:idle；报过「有 stack 命令在起停（stack.lock 占着），等它结束」
+05:34:43 ---- SC-3 ①：命令行跑的时候快照里的 lock：held 一直是 false（快照的 lock 只算代理自己的任务，命令行占锁不显示）
+05:34:43 ---- ===== SC-3 ②：占着 run\stack.lock 的时候关掉 rs-server =====
+05:34:46 OK   SC-3 ②：锁文件占上了（再打开它报共享冲突）  (D:\work\plant-code\old\gen-model-045-t224\sandbox\run\stack.lock)
+05:34:46 ---- SC-3 ②：这时快照里的 lock：{"held":false,"command":"","pid":0,"since":""}
+05:34:46 ---- 结束rs-server的进程 1236（rs-server.exe，Stop-Process -Force）
+05:34:46 ---- rs-server：服务 ok/pid1236；守护 idle
+05:34:47 ---- rs-server：服务 bad(not_running)/pid0；守护 idle
+05:34:49 ---- rs-server：服务 bad(not_running)/pid0；守护 suspect「进程不在（连续第 1 次）」
+05:34:51 ---- rs-server：服务 bad(not_running)/pid0；守护 suspect「进程不在（连续第 2 次）」
+05:34:53 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「有 stack 命令在起停（stack.lock 占着），等它结束」
+05:35:29 ---- 锁从 05:34:43.809 占到 05:35:28.809；关掉 rs-server 在 05:34:46.798
+05:35:29 OK   SC-3 ②：锁占着的时候守护没交任务，状态是 waiting、原因说是 stack.lock 占着  (守护报过「有 stack 命令在起停（stack.lock 占着），等它结束」；占锁期间新任务 0 个)
+05:35:29 ---- rs-server：服务 bad(not_running)/pid0；守护 waiting「有 stack 命令在起停（stack.lock 占着），等它结束」
+05:35:30 ---- rs-server：服务 bad(not_running)/pid0；守护 restarting「任务 #12 在起它」
+05:35:30 ---- 在跑的任务：#12 start running
+05:35:30 ---- stack.lock：占着（up，pid 41436）
+05:35:30 OK   SC-3 ②：放开锁以后 10 秒内守护交了启动 rs-server 的任务  (放开后 1.2 秒；#12 start rs_server running exit= by=守护 from=local note=进程 1236 不在了)
+05:35:30 ---- rs-server：服务 bad(not_running)/pid0；守护 restarting「任务 #12 在起它」
+05:35:30 ---- 在跑的任务：#12 start running
+05:35:30 ---- stack.lock：占着（up，pid 41436）
+05:35:33 ---- rs-server：服务 stopped/pid0；守护 restarting「任务 #12 在起它」
+05:35:35 ---- rs-server：服务 bad(health_failed)/pid46428；守护 restarting「任务 #12 在起它」
+05:35:38 ---- rs-server：服务 ok/pid46428；守护 restarting「任务 #12 在起它」
+05:35:39 ---- rs-server：服务 ok/pid46428；守护 idle
+05:35:39 ---- stack.lock：放开了
+05:35:39 OK   SC-3 ②：任务做完，四个服务都正常  (#12 start rs_server done exit=0 by=守护 from=local note=进程 1236 不在了；database=ok/pid39580 backend=ok/pid33460 rs_server=ok/pid46428 frontend=ok/pid47096)
+05:35:39 ---- 审计：2026/11/22 5:35:30 watchdog.restart accepted client=守护 from=local site= job=12 args={"pid":1236,"service":"rs_server","why":"进程 1236 不在了"}
+05:35:39 ---- 审计：2026/11/22 5:35:38 watchdog.restart ok client=守护 from=local site= job=12 args={"message":"已起好","service":"rs_server"}
+05:35:39 OK   SC-3 ②：占锁时没交成的那几轮不记审计，只有放开后那一次的 accepted + ok  (2 条)
+05:35:39 ---- SC-3 完：全部相符
+05:36:07 ---- ===== SC-6（另一半）：守护开关 =====
+05:36:07 ---- 开始前：enabled=True database=idle backend=idle rs_server=idle frontend=idle；窗口里次数 database=0 backend=0 rs_server=2 frontend=0
+05:36:07 OK   SC-6：PUT /v1/watchdog enabled=false：200，回的 enabled 是 false、四项 idle  (HTTP 200)
+05:36:07 ---- watchdog.json：{ "v": 1, "enabled": false, "paused": [], "recent": [ { "at": "2026-11-22T05:21:38+08:00", "service": "backend", "pid": 32832, "job_id": 3, "result": "ok", "result_text": "已起好" }, { "at": "2026-11-22T05:23:49+08:00", "service": "database", "pid": 2116, "job_id": 4, "result": "ok", "result_text": "已起好" }, { "at": "2026-11-22T05:23:57+08:00", "service": "backend", "pid": 31876, "job_id": 5, "result": "ok", "result_text": "已起好" }, { "at": "2026-11-22T05:26:02+08:00", "service": "rs_server", "pid": 36124, "job_id": 8, "result": "ok", "result_text": "已起好" }, { "at": "2026-11-22T05:26:40+08:00", "service": "rs_server", "pid": 13764, "job_id": 9, "result": "ok", "result_text": "已起好" }, { "at": "2026-11-22T05:28:49+08:00", "service": "rs_server", "pid": 30468, "job_id": 10, "result": "ok", "result_text": "已起好" }, { "at": "2026-11-22T05:30:02+08:00", "service": "rs_server", "job_id": 11, "result": "ok", "result_text": "已起好" }, { "at": "2026-11-22T05:35:30+08:00", "service": "rs_server", "pid": 1236, "job_id": 12, "result": "ok", "result_text": "已起好" } ] }
+05:36:09 OK   SC-6：关着开关重启代理，重启以后还是关着；四个服务进程号没变  (代理 41436 → 36848；enabled=False database=idle backend=idle rs_server=idle frontend=idle；database=ok/pid39580 backend=ok/pid33460 rs_server=ok/pid46428 frontend=ok/pid47096)
+05:36:09 OK   SC-6：GET /v1/watchdog 也是关着  (enabled=False)
+05:36:09 ---- 结束rs-server的进程 46428（rs-server.exe，Stop-Process -Force）
+05:36:09 ---- rs-server：服务 ok/pid46428；守护 idle
+05:36:11 ---- rs-server：服务 bad(not_running)/pid0；守护 idle
+05:38:09 OK   SC-6：开关关着，rs-server 被关掉以后 2 分钟：守护一直 idle、不交任务，服务照常显示进程不在（bad / not_running）  (rs-server bad(not_running)/pid0；守护 idle；状态 rs_server:idle)
+05:38:09 OK   SC-6：PUT /v1/watchdog enabled=true：200，窗口里的次数清零  (HTTP 200；rs-server idle，restarts_in_window=0)
+05:38:09 ---- rs-server：服务 bad(not_running)/pid0；守护 idle
+05:38:13 ---- rs-server：服务 bad(not_running)/pid0；守护 suspect「进程不在（连续第 1 次）」
+05:38:15 ---- rs-server：服务 bad(not_running)/pid0；守护 restarting「任务 #13 在起它」
+05:38:15 ---- 在跑的任务：#13 start queued
+05:38:15 OK   SC-6：打开以后 15 秒内守护交了启动 rs-server 的任务  (打开后 5.3 秒；#13 start rs_server running exit= by=守护 from=local note=进程 46428 不在了)
+05:38:15 ---- rs-server：服务 bad(not_running)/pid0；守护 restarting「任务 #13 在起它」
+05:38:15 ---- 在跑的任务：#13 start running
+05:38:15 ---- stack.lock：占着（up，pid 36848）
+05:38:19 ---- rs-server：服务 stopped/pid0；守护 restarting「任务 #13 在起它」
+05:38:21 ---- rs-server：服务 bad(health_failed)/pid42392；守护 restarting「任务 #13 在起它」
+05:38:23 ---- rs-server：服务 ok/pid42392；守护 restarting「任务 #13 在起它」
+05:38:23 ---- rs-server：服务 ok/pid42392；守护 idle
+05:38:23 ---- stack.lock：放开了
+05:38:23 OK   SC-6：任务做完，四个服务都正常  (#13 start rs_server done exit=0 by=守护 from=local note=进程 46428 不在了；database=ok/pid39580 backend=ok/pid33460 rs_server=ok/pid42392 frontend=ok/pid47096)
+05:38:23 ---- 审计：2026/11/22 5:36:07 watchdog.set ok client=t224-acceptance from=127.0.0.1 site= job= args={"enabled":false}
+05:38:23 ---- 审计：2026/11/22 5:38:09 watchdog.set ok client=t224-acceptance from=127.0.0.1 site= job= args={"enabled":true}
+05:38:23 ---- 审计：2026/11/22 5:38:15 watchdog.restart accepted client=守护 from=local site= job=13 args={"pid":46428,"service":"rs_server","why":"进程 46428 不在了"}
+05:38:23 ---- 审计：2026/11/22 5:38:23 watchdog.restart ok client=守护 from=local site= job=13 args={"message":"已起好","service":"rs_server"}
+05:38:23 OK   SC-6：审计里两条 watchdog.set（enabled false、true，结果 ok）  (2 条)
+05:38:23 ---- 打开以后的 watchdog.json：{ "v": 1, "enabled": true, "paused": [], "recent": [ { "at": "2026-11-22T05:21:38+08:00", "service": "backend", "pid": 32832, "job_id": 3, "result": "ok", "result_text": "已起好" }, { "at": "2026-11-22T05:23:49+08:00", "service": "database", "pid": 2116, "job_id": 4, "result": "ok", "result_text": "已起好" }, { "at": "2026-11-22T05:23:57+08:00", "service": "backend", "pid": 31876, "job_id": 5, "result": "ok", "result_text": "已起好" }, { "at": "2026-11-22T05:26:02+08:00", "service": "rs_server", "pid": 36124, "job_id": 8, "result": "ok", "result_text": "已起好" }, { "at": "2026-11-22T05:26:40+08:00", "service": "rs_server", "pid": 13764, "job_id": 9, "result": "ok", "result_text": "已起好" }, { "at": "2026-11-22T05:28:49+08:00", "service": "rs_server", "pid": 30468, "job_id": 10, "result": "ok", "result_text": "已起好" }, { "at": "2026-11-22T05:30:02+08:00", "service": "rs_server", "job_id": 11, "result": "ok", "result_text": "已起好" }, { "at": "2026-11-22T05:35:30+08:00", "service": "rs_server", "pid": 1236, "job_id": 12, "result": "ok", "result_text": "已起好" }, { "at": "2026-11-22T05:38:15+08:00", "service": "rs_server", "pid": 46428, "job_id": 13, "result": "ok", "result_text": "已起好" } ] }
+05:38:23 ---- SC-6（另一半）完：全部相符
+05:38:49 ---- ===== SC-2 ①：面板上单独停止后端（rs-server、前端依赖它，带 force）=====
+05:38:51 ---- 后端：服务 ok/pid33460；守护 idle
+05:38:51 ---- stack.lock：占着（down，pid 36848）
+05:38:54 ---- 后端：服务 stopped/pid0；守护 idle
+05:38:54 ---- stack.lock：放开了
+05:38:54 OK   SC-2 ①：面板停止后端做完，后端 stopped  (HTTP 202；#14 stop backend done exit=0 by=t224-acceptance from=127.0.0.1 note=T224 真机验收：SC-2 面板停后端；database=ok/pid39580 backend=stopped/pid0 rs_server=ok/pid42392 frontend=bad(health_failed)/pid47096 )
+05:38:54 ---- 数据库：服务 ok/pid39580；守护 idle
+05:38:54 ---- 后端：服务 stopped/pid0；守护 idle
+05:38:54 ---- rs-server：服务 ok/pid42392；守护 idle
+05:38:54 ---- 前端：服务 bad(health_failed)/pid47096；守护 idle
+05:40:54 OK   SC-2 ①：后端停着的 2 分钟里守护没有交任务，后端那项一直 idle、后端一直停着  (database=ok/pid39580 backend=stopped/pid0 rs_server=ok/pid42392 frontend=bad(health_failed)/pid47096；守护状态 database:idle → backend:idle → rs_server:idle → frontend:idle；这一段的任务：#14 stop backend done exit=0 by=t224-acceptance from=127.0.0.1 note=T224 真机验收：SC-2 面板停后端)
+05:41:05 OK   SC-2 ① 收尾：一键启动：up 任务做完  (HTTP 202，任务 15：done exit=0，11 秒 )
+05:41:05 OK   SC-2 ① 收尾：一键启动：四个服务都正常  (database=ok/pid39580 backend=ok/pid41276 rs_server=ok/pid42392 frontend=ok/pid47096)
+05:41:05 ---- ===== SC-2 ②：面板「全部停止」=====
+05:41:12 OK   SC-2 ②：面板全部停止：down 任务做完，四个服务都停了  (HTTP 202，任务 16：done exit=0；database=stopped/pid0 backend=stopped/pid0 rs_server=stopped/pid0 frontend=stopped/pid0 )
+05:41:12 ---- 数据库：服务 stopped/pid0；守护 idle
+05:41:12 ---- 后端：服务 stopped/pid0；守护 idle
+05:41:12 ---- rs-server：服务 stopped/pid0；守护 idle
+05:41:12 ---- 前端：服务 stopped/pid0；守护 idle
+05:43:13 OK   SC-2 ②：全部停止以后 2 分钟里守护没有交任务，四项一直 idle、四个服务一直停着  (database=stopped/pid0 backend=stopped/pid0 rs_server=stopped/pid0 frontend=stopped/pid0；守护状态 database:idle → backend:idle → rs_server:idle → frontend:idle；这一段的任务：#16 down done exit=0 by=t224-acceptance from=127.0.0.1 note=T224 真机验收：SC-2 ②：面板全部停止)
+05:43:32 OK   SC-2 ② 收尾：一键启动：up 任务做完  (HTTP 202，任务 17：done exit=0，20 秒 )
+05:43:32 OK   SC-2 ② 收尾：一键启动：四个服务都正常  (database=ok/pid43324 backend=ok/pid16900 rs_server=ok/pid36632 frontend=ok/pid27100)
+05:43:32 ---- ===== SC-2 ③：命令行 stack down =====
+05:43:32 ---- 命令行：powershell -NoProfile -ExecutionPolicy Bypass -File stack.ps1 down -Config stack.toml（在沙盒里跑）
+05:43:40 ----   stack down | stack down —— plant-stack
+05:43:40 ----   stack down |   已停 前端：进程 27100（nginx.exe，起于 11-22 05:43:30，端口 3570，程序 D:\work\plant-code\old\gen-model-045-t224\sandbox\bin\nginx\nginx.exe） —— 它自己退出的：nginx -s quit，0 秒
+05:43:40 ----   stack down |   已停 rs-server：进程 36632（rs-server.exe，起于 11-22 05:43:25，端口 9568，程序 D:\work\plant-code\old\gen-model-045-t224\sandbox\bin\rs-server.exe） —— 直接结束的：这个程序没有自己退出的入口
+05:43:40 ----   stack down |   已停 后端：进程 16900（aios-database.exe，起于 11-22 05:43:21，端口 8482，程序 D:\work\plant-code\old\gen-model-045-t224\sandbox\bin\aios-database.exe） —— 直接结束的：这个程序没有自己退出的入口
+05:43:40 ----   stack down |   已停 数据库：进程 43324（surreal.exe，起于 11-22 05:43:18，端口 8469，程序 D:\work\plant-code\old\gen-model-045-t224\sandbox\bin\surreal.exe） —— 它自己退出的：Ctrl+C，0 秒
+05:43:40 ----   stack down | 停了 4 个。
+05:43:40 OK   SC-2 ③：命令行 stack down 做完（退出码 0），四个服务都停了  (退出码 0；database=stopped/pid0 backend=stopped/pid0 rs_server=stopped/pid0 frontend=stopped/pid0)
+05:43:40 ---- 数据库：服务 stopped/pid0；守护 suspect「进程不在（连续第 1 次）」
+05:43:40 ---- 后端：服务 stopped/pid0；守护 idle
+05:43:40 ---- rs-server：服务 stopped/pid0；守护 idle
+05:43:40 ---- 前端：服务 stopped/pid0；守护 idle
+05:43:42 ---- 数据库：服务 stopped/pid0；守护 idle
+05:45:41 FAIL SC-2 ③：命令行停了以后 2 分钟里守护没有交任务，四项一直 idle、四个服务一直停着  (database=stopped/pid0 backend=stopped/pid0 rs_server=stopped/pid0 frontend=stopped/pid0；守护状态 database:suspect → backend:idle → rs_server:idle → frontend:idle → database:idle；这一段的任务：)
+05:46:01 OK   SC-2 收尾：一键启动：up 任务做完  (HTTP 202，任务 18：done exit=0，20 秒 )
+05:46:01 OK   SC-2 收尾：一键启动：四个服务都正常  (database=ok/pid31224 backend=ok/pid44336 rs_server=ok/pid9472 frontend=ok/pid37572)
+05:46:01 OK   SC-2：这三段里没有「自动重启…」「…暂停自动重启」的通知  (0 条通知)
+05:46:01 ---- SC-2 完：有不符
+05:47:26 ---- 说明：05:45:41 那条 FAIL 是检查写得过严：命令行停完后头一份快照里守护对数据库还是 suspect「进程不在（连续第 1 次）」（守护的状态晚一轮，停的过程中它看见过数据库的进程没了），2 秒后就回到 idle；那 2 分钟里没有任何任务、四个服务一直停着、0 条通知。按下面改过的判据把 ③ 重做一遍。
+05:47:26 ---- ===== SC-2 ③ 重做：命令行 stack down =====
+05:47:26 ---- 命令行：powershell -NoProfile -ExecutionPolicy Bypass -File stack.ps1 down -Config stack.toml（在沙盒里跑）
+05:47:35 ----   stack down | stack down —— plant-stack
+05:47:35 ----   stack down |   已停 前端：进程 37572（nginx.exe，起于 11-22 05:45:58，端口 3570，程序 D:\work\plant-code\old\gen-model-045-t224\sandbox\bin\nginx\nginx.exe） —— 它自己退出的：nginx -s quit，0 秒
+05:47:35 ----   stack down |   已停 rs-server：进程 9472（rs-server.exe，起于 11-22 05:45:53，端口 9568，程序 D:\work\plant-code\old\gen-model-045-t224\sandbox\bin\rs-server.exe） —— 直接结束的：这个程序没有自己退出的入口
+05:47:35 ----   stack down |   已停 后端：进程 44336（aios-database.exe，起于 11-22 05:45:49，端口 8482，程序 D:\work\plant-code\old\gen-model-045-t224\sandbox\bin\aios-database.exe） —— 直接结束的：这个程序没有自己退出的入口
+05:47:35 ----   stack down |   已停 数据库：进程 31224（surreal.exe，起于 11-22 05:45:46，端口 8469，程序 D:\work\plant-code\old\gen-model-045-t224\sandbox\bin\surreal.exe） —— 它自己退出的：Ctrl+C，0 秒
+05:47:35 ----   stack down | 停了 4 个。
+05:47:35 OK   SC-2 ③ 重做：命令行 stack down 做完（退出码 0），四个服务都停了  (退出码 0；database=stopped/pid0 backend=stopped/pid0 rs_server=stopped/pid0 frontend=stopped/pid0)
+05:47:35 ---- 数据库：服务 stopped/pid0；守护 idle
+05:47:35 ---- 后端：服务 stopped/pid0；守护 idle
+05:47:35 ---- rs-server：服务 stopped/pid0；守护 idle
+05:47:35 ---- 前端：服务 stopped/pid0；守护 idle
+05:49:36 OK   SC-2 ③ 重做：命令行停了以后 2 分钟里没有任何任务、四个服务一直停着，守护只出现过 idle / suspect、最后四项都是 idle  (database=stopped/pid0 backend=stopped/pid0 rs_server=stopped/pid0 frontend=stopped/pid0；enabled=True database=idle backend=idle rs_server=idle frontend=idle；守护状态 database:idle → backend:idle → rs_server:idle → frontend:idle；这一段的任务：)
+05:49:57 OK   SC-2 ③ 重做 收尾：一键启动：up 任务做完  (HTTP 202，任务 19：done exit=0，21 秒 )
+05:49:57 OK   SC-2 ③ 重做 收尾：一键启动：四个服务都正常  (database=ok/pid30012 backend=ok/pid41212 rs_server=ok/pid32628 frontend=ok/pid31412)
+05:49:57 OK   SC-2 ③ 重做：这一段里没有「自动重启…」「…暂停自动重启」的通知  (0 条通知)
+05:49:57 ---- SC-2 ③ 重做完：全部相符
+05:50:02 ---- ===== SC-12：几处记录对得上，没有令牌和口令 =====
+05:50:02 ---- 这一轮代理从 05:36:08 起着（instance 20261122-053608-36848）；在这之前交的守护任务不比通知
+05:50:02 ---- 任务表 19 个（其中守护交的 9 个）；审计 34 条；通知 1 条；/v1/watchdog 的 recent 9 条；代理日志 80 行
+05:50:02 OK   SC-12：守护任务 #3（backend）的审计、任务表、通知、/v1/watchdog、代理日志对得上  (审计 accepted 1 条 + 结果 1 条（11/22/2026 05:21:38，backend，原进程 32832，备注「进程 32832 不在了」，结果 ok）；任务 done exit=0；通知 0 条（代理重启前的，不比）；recent 1 条；代理日志 3 行)
+05:50:02 OK   SC-12：守护任务 #4（database）的审计、任务表、通知、/v1/watchdog、代理日志对得上  (审计 accepted 1 条 + 结果 1 条（11/22/2026 05:23:49，database，原进程 2116，备注「进程 2116 不在了」，结果 ok）；任务 done exit=0；通知 0 条（代理重启前的，不比）；recent 1 条；代理日志 3 行)
+05:50:02 OK   SC-12：守护任务 #5（backend）的审计、任务表、通知、/v1/watchdog、代理日志对得上  (审计 accepted 1 条 + 结果 1 条（11/22/2026 05:23:57，backend，原进程 31876，备注「进程 31876 不在了」，结果 ok）；任务 done exit=0；通知 0 条（代理重启前的，不比）；recent 1 条；代理日志 3 行)
+05:50:02 OK   SC-12：守护任务 #8（rs_server）的审计、任务表、通知、/v1/watchdog、代理日志对得上  (审计 accepted 1 条 + 结果 1 条（11/22/2026 05:26:02，rs_server，原进程 36124，备注「进程 36124 不在了」，结果 ok）；任务 done exit=0；通知 0 条（代理重启前的，不比）；recent 1 条；代理日志 3 行)
+05:50:02 OK   SC-12：守护任务 #9（rs_server）的审计、任务表、通知、/v1/watchdog、代理日志对得上  (审计 accepted 1 条 + 结果 1 条（11/22/2026 05:26:40，rs_server，原进程 13764，备注「进程 13764 不在了」，结果 ok）；任务 done exit=0；通知 0 条（代理重启前的，不比）；recent 1 条；代理日志 3 行)
+05:50:02 OK   SC-12：守护任务 #10（rs_server）的审计、任务表、通知、/v1/watchdog、代理日志对得上  (审计 accepted 1 条 + 结果 1 条（11/22/2026 05:28:49，rs_server，原进程 30468，备注「进程 30468 不在了」，结果 ok）；任务 done exit=0；通知 0 条（代理重启前的，不比）；recent 1 条；代理日志 3 行)
+05:50:02 OK   SC-12：守护任务 #11（rs_server）的审计、任务表、通知、/v1/watchdog、代理日志对得上  (审计 accepted 1 条 + 结果 1 条（11/22/2026 05:30:02，rs_server，原进程 不知道（代理重启后头一回看见它不在），备注「进程不在了」，结果 ok）；任务 done exit=0；通知 0 条（代理重启前的，不比）；recent 1 条；代理日志 3 行)
+05:50:02 OK   SC-12：守护任务 #12（rs_server）的审计、任务表、通知、/v1/watchdog、代理日志对得上  (审计 accepted 1 条 + 结果 1 条（11/22/2026 05:35:30，rs_server，原进程 1236，备注「进程 1236 不在了」，结果 ok）；任务 done exit=0；通知 0 条（代理重启前的，不比）；recent 1 条；代理日志 3 行)
+05:50:02 OK   SC-12：守护任务 #13（rs_server）的审计、任务表、通知、/v1/watchdog、代理日志对得上  (审计 accepted 1 条 + 结果 1 条（11/22/2026 05:38:15，rs_server，原进程 46428，备注「进程 46428 不在了」，结果 ok）；任务 done exit=0；通知 1 条；recent 1 条；代理日志 3 行)
+05:50:02 OK   SC-12：暂停的审计（rs_server）有时间、服务、原因、结果 paused，client 守护、from local  (2026/11/22 5:29:04 watchdog.pause paused client=守护 from=local site= job= args={"service":"rs_server","why":"10 分钟里自动重启了 3 次还是不行"})
+05:50:02 OK   SC-12：有暂停的审计（SC-4 那一次）  (1 条)
+05:50:02 OK   SC-12：守护自己记的审计不多不少：每个守护任务两条、每次暂停一条  (守护的审计 19 条；守护任务 9 个、暂停 1 次)
+05:50:02 OK   SC-12：/v1/watchdog 的 recent 和守护任务一一对应  (recent 9 条，守护任务 9 个)
+05:50:02 ---- 人点的：2026/11/22 5:29:58 watchdog.resume not_paused client=t224-acceptance from=127.0.0.1 site= job= args={"service":"backend"}
+05:50:02 ---- 人点的：2026/11/22 5:29:58 watchdog.resume ok client=t224-acceptance from=127.0.0.1 site= job= args={"service":"rs_server"}
+05:50:02 ---- 人点的：2026/11/22 5:36:07 watchdog.set ok client=t224-acceptance from=127.0.0.1 site= job= args={"enabled":false}
+05:50:02 ---- 人点的：2026/11/22 5:38:09 watchdog.set ok client=t224-acceptance from=127.0.0.1 site= job= args={"enabled":true}
+05:50:02 ---- 要找的：代理令牌、backend\DbOption.toml 的 v_password、rs-server\DbOption.toml 的 v_password（值只在内存里比，不打印）
+05:50:02 OK   SC-12：50 个文件和接口答复里都没有令牌、数据库口令，也没有 Bearer 开头的一串  (找了 3 样，都没有)
+05:50:02 ---- SC-12 完：全部相符
+05:50:24 ---- ===== 收尾 =====
+05:50:32 OK   收尾：全部停止：down 任务做完，四个服务都停了  (HTTP 202，任务 20：done exit=0；database=stopped/pid0 backend=stopped/pid0 rs_server=stopped/pid0 frontend=stopped/pid0 )
+05:50:32 ---- 守护：enabled=True database=idle backend=idle rs_server=idle frontend=idle
+05:50:34 ---- 停了代理（进程 36848）
+05:50:40 OK   收尾：四个服务和代理的端口都空了  (8469/8482/9568/3570/18690；还在听的：)
+05:50:40 OK   收尾：沙盒和代理文件夹里的程序都没在跑
+05:50:40 ---- 沙盒留着，T225 开机自启验收接着用

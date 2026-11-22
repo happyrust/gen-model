@@ -241,7 +241,7 @@ core.dll 里 `DB_RecordCompare` 的四个构造函数，只有 `(element, int, t
 | CT-D5 | 结构关节（#12） | — | e3d-model 三道结构级联（单库内）。2026-11-12 起含带目录正体的主关节：改主关节 → 被它削的梁柱、改梁柱 → 认领它的主关节、挪 `PNOD` → 它名下的主关节，开关关着也重算。gen-model `structural_connection.rs` 默认关：开着时对端的根整根重算，跨库的对端交给跨库交接（分工见 09-04 第 12 类 ★1112） | — | 无 | 缺口 → 宏对：改梁端点，看 FIXING / SJOI 与另一端的梁（隔离副本）。主关节三种窗加两条对照的宏对已写（`joint/`，2026-11-12，待跑） |
 | CT-D6 | 电缆端点（#13） | — | `cable_endpoint.rs` 默认开（2026-10-17 起；同库版加跨库版） | — | 无 | 缺口 |
 | CT-D7 | 现算标架 / GENSEC datum | — | 现算标架级联（GENSEC / WALL / SCTN / STWALL / PFIT 板 / TREAD 梯段 / HANDRA） | — | 无 | 缺口 → 宏对：挪 GENSEC 的 SPINE 点（隔离副本） |
-| CT-D8 | 房间 | — | 房间触发读账本（元数据门放行的也看得见） | D05、F04、G01、G02、G03 | G01-room-member、G02-pane-move、G03-pave-move、G04-frmw-rename | — |
+| CT-D8 | 房间 | — | 房间触发读账本（元数据门放行的也看得见） | D05、F04、G01、G02、G03 | G01-room-member、G02-pane-move、G03-pave-move、G04-frmw-rename、G05-sibling-sube-delete、G06-sibling-frmw-delete | — |
 | CT-D9 | 桥架分支 | — | CWBRAN 子树任何变化 → 整条分支重建 | A04、B05 | 无 | 缺口（低） |
 | CT-D10 | 容器子树（#1） | 容器 TRASCN，只改矩阵 | 容器 POS/ORI → 整棵子树单元重建 | D06 | D06-zone-move（J/J）、D06-zone-ori（J/J） | 2026-11-04 实测 sesno 1515：ZONE-MV `BY E 500 WRT /*` 之后，Q POS WRT /* 显示 ZONE 自己到 E 500，BOX-MV1 / BOX-MV2 从 E 80000 到 E 80500。子件跟着 ZONE 的世界矩阵走。RVM 子树并集平移 [500,0,0]，件数不变。restore（sesno 1519）回到 E 0 / E 80000。同日 sesno 1647：`ORI Y IS W AND Z IS U WRT /*` 之后 ZONE 仍在原点，Q ORI 从 Y is N 变成 Y is W。两件 BOX 本地朝向不变，世界位置转到 W 20000 N 80000 / W 24000 N 80000。这不是平移，RVM 按两件 BOX 的绝对包围盒锁定：BOX-MV1 [-20200,79500,-100,-19800,80500,100]，BOX-MV2 [-24200,79500,-100,-23800,80500,100]。restore（sesno 1651）回到 before。生成侧整棵子树重建这次没对 |
 | CT-D11 | 支撑件的管外径（09-04 第 16 类；GitHub #143） | —（`ANCI` 一族经 `COMPRE` 指着被支撑的构件，读它的 `LSTU` / `HSTU` 走到管子的目录件取外径） | direct 窗口路径 `reverse_reference::DESIGN_CASCADE_TARGET_READS`：设计侧一跳查到 `COMPRE` 的引用者之后，被引用件这两格在窗口两端取值不同才算；同库支撑件的根并进 `touched`，别的库里的随计划交给跨库交接；反查超点查预算的窗 `COMPRE` 表整张走一遍、交接照常。挂在 `model_design_reference_cascade`（默认开）下，没有单独的开关。被指构件只挪位置 / 改名不触发 | — | 无 | **缺口**（2026-11-12 新增这一格）：语料只在 APS（234 条 `COMPRE` 边，224 条跨库；AMS 0 条）→ 宏对已写（`support/`，待跑）：跨库、同库、两条对照（只挪位置、没被支撑）、大窗 |
@@ -360,6 +360,7 @@ PLOPEN 不写进套件：`s4_db8000_plopen_in_pane_create.mac` 记过 `NEW PLOPE
 | INC-C05 | C05-pipe-whole |
 | INC-C06 | C06-noz-move、C06-nozz-move |
 | INC-C08 | C01-rot-u、C01-rot-e、C01-rot-n、C01-compound |
+| INC-G01 | G05-sibling-sube-delete、G06-sibling-frmw-delete |
 | INC-G02 | G01-room-member |
 | INC-G03 | G02-pane-move、G03-pave-move、G04-frmw-rename |
 | INC-H03 | H03-companion-move |

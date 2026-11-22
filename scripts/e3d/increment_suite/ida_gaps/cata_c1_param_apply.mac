@@ -1,0 +1,16 @@
+-- 登记: C1-cata-scom-param（CT-C1；Paragon 目录库真变化 -> DESI 依赖件联动重算）
+-- 语义: 仅在 Paragon（-module=81 -modulename=Paragon）修改目录库 5052 下 /AIOS-T5-C1-SCOM 的 PARA（宽 50->150、高 30->80），
+--   不碰设计库 8000 任何记录；验证 DESI 侧依赖件 /AIOS-SUITE-T5-C1-BEND1 几何随目录真变化自动重算。
+-- expected_net: modified | restore 搭档: ida_gaps/cata_c1_param_restore.mac | 库: db5052 (CATA)
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-T5-C1-PARAM-APPLY-ALIVE
+/AIOS-T5-C1-SCOM
+Q REF
+Q NAME
+Q DBNUM
+Q PARA
+PARA 150 20 200 2.8 10 BOXI 306 80 1.5 12.5 0
+Q PARA
+SAVEWORK 'AIOS suite T5 CT-C1 apply: SCOM PARA 50x30 -> 150x80 in db5052'
+$P SUITE-T5-C1-PARAM-APPLY-DONE
+ALPHA LOG END

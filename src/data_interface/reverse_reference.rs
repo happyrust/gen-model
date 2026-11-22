@@ -60,7 +60,9 @@ use serde::{Deserialize, Serialize};
 use crate::data_interface::generation_root::{
     GenerationNode, GenerationRoot, refno_from_e3d, refno_to_e3d, resolve_element_generation_root,
 };
-use crate::data_interface::structural_connection::roots_on_owner_chain;
+use crate::data_interface::structural_connection::{
+    placement_moved_descendants, roots_on_owner_chain,
+};
 
 /// 设计侧反向表**直接**指向的目录 noun（783 库语料：`SPRE`/`HSTU`/`LSTU` → `SPCO`，`ISPE` → `SPEC`，
 /// 设计库里的 `CATR` → `TABITE`）。退路 (ii) 只放行这一层——它们不需要目录内部闭包也能在设计库
@@ -957,6 +959,21 @@ pub fn changed_elements(plan: &UpdatePlan) -> Vec<RefNo> {
     out
 }
 
+/// 移动/旋转/改挂容器（GitHub #329）带动世界坐标变化、但自身不在 `direct_sources` 里的严格子孙。
+///
+/// 只用于点查 [`DESIGN_CASCADE_ATTRIBUTES`]（如 `POSREF`），不参与 [`DESIGN_CASCADE_TARGET_READS`]（`COMPRE` 读规格）。
+pub fn placement_cascade_descendants(
+    plan: &UpdatePlan,
+    owners: &BTreeMap<(u32, u32), RefNo>,
+    direct_sources: &[RefNo],
+) -> Vec<RefNo> {
+    let direct: BTreeSet<RefKey> = direct_sources.iter().copied().map(key).collect();
+    placement_moved_descendants(plan, owners)
+        .into_iter()
+        .filter(|refno| !direct.contains(&key(*refno)))
+        .collect()
+}
+
 /// I/O：对每个变更元素，在每个设计库的每张反向表里点查一次。
 ///
 /// 分两步：先把库全开了、表清单读出来（这一步的成本只跟**库数**有关），据此算出这一窗要发多少
@@ -970,11 +987,20 @@ pub fn read_design_referrer_edges(
     design_dbs: &[SourceDb],
     budget: usize,
 ) -> DesignReferrerEdges {
+    read_design_referrer_edges_with_placement(sources, &[], design_dbs, budget)
+}
+
+fn read_design_referrer_edges_with_placement(
+    sources: &[RefNo],
+    placement_descendants: &[RefNo],
+    design_dbs: &[SourceDb],
+    budget: usize,
+) -> DesignReferrerEdges {
     let mut out = DesignReferrerEdges {
-        sources: sources.len(),
+        sources: sources.len() + placement_descendants.len(),
         ..DesignReferrerEdges::default()
     };
-    if sources.is_empty() {
+    if sources.is_empty() && placement_descendants.is_empty() {
         return out;
     }
     // 远端共享上一轮实测：逐库 open（读文件头 + 逐表抽样判反向表）与逐表点查全串行是
@@ -1004,7 +1030,18 @@ pub fn read_design_referrer_edges(
             }
         }
     }
-    let planned = sources.len() * open.iter().map(|db| db.tables.len()).sum::<usize>();
+    let direct_planned = sources.len() * open.iter().map(|db| db.tables.len()).sum::<usize>();
+    let placement_planned = placement_descendants.len()
+        * open
+            .iter()
+            .map(|db| {
+                db.tables
+                    .iter()
+                    .filter(|(name, _)| DESIGN_CASCADE_ATTRIBUTES.contains(&name.as_str()))
+                    .count()
+            })
+            .sum::<usize>();
+    let planned = direct_planned + placement_planned;
     if planned > budget {
         out.over_budget = Some(planned);
         walk_target_read_tables(&mut open, sources, &mut out);
@@ -1034,6 +1071,32 @@ pub fn read_design_referrer_edges(
                             )
                         }
                         Err(_) => query_failures += 1,
+                    }
+                }
+            }
+            if !placement_descendants.is_empty() {
+                let placement_tables: Vec<&(String, u32)> = tables
+                    .iter()
+                    .filter(|(name, _)| DESIGN_CASCADE_ATTRIBUTES.contains(&name.as_str()))
+                    .collect();
+                for target in placement_descendants {
+                    for &(name, hash) in &placement_tables {
+                        queries += 1;
+                        match db.engine.referrers_of(*hash, *target) {
+                            Ok(referrers) => {
+                                edges.extend(
+                                    referrers
+                                        .into_iter()
+                                        .filter(RefNo::is_valid)
+                                        .map(|referrer| DesignReferrerEdge {
+                                            target: *target,
+                                            attribute: name.clone(),
+                                            referrer,
+                                        }),
+                                )
+                            }
+                            Err(_) => query_failures += 1,
+                        }
                     }
                 }
             }
@@ -1257,14 +1320,20 @@ impl DesignReferenceCascade {
         target: &Arc<DbSet>,
     ) -> Self {
         let sources = changed_elements(plan);
-        if sources.is_empty() {
+        let placement_descendants = placement_cascade_descendants(plan, owners, &sources);
+        if sources.is_empty() && placement_descendants.is_empty() {
             return Self {
                 enabled: true,
                 ..Self::default()
             };
         }
         let dbs = design_dbs_for_window(dbnum, file, target_sesno, design_dbs);
-        let edges = read_design_referrer_edges(&sources, &dbs, DESIGN_CASCADE_QUERY_BUDGET);
+        let edges = read_design_referrer_edges_with_placement(
+            &sources,
+            &placement_descendants,
+            &dbs,
+            DESIGN_CASCADE_QUERY_BUDGET,
+        );
         let root_keys: BTreeSet<(u32, u32)> = roots_t
             .iter()
             .map(|root| {
@@ -2529,6 +2598,95 @@ mod tests {
             &[spec(1), Absent],
             &[Unreadable, Absent]
         ));
+    }
+
+    /// 容器位姿变更（GitHub #329）：只改容器 `POS`/`ORI` 时，其严格子孙进入 `placement_cascade_descendants`
+    /// 供 `POSREF` 反查，且已直接出现在账本中的元素不重复；容器只改元数据（`NoModel`）或成员表时不展开。
+    #[test]
+    fn placement_cascade_descendants_covers_moved_container_children_and_deduplicates_direct() {
+        use e3d_model::element_diff::{ElementDiff, MemberDelta};
+        use e3d_model::increment::IncrementReport;
+        use e3d_model::ledger::{ChangeLedger, Disposition};
+
+        let r = |id: u32| RefNo::new(24384, id);
+        let make_plan = |ledger: ChangeLedger| UpdatePlan {
+            regenerate: BTreeSet::new(),
+            remove: BTreeSet::new(),
+            regenerate_derived: BTreeSet::new(),
+            derived_stale: BTreeSet::new(),
+            ledger,
+            full_rebuild: None,
+            report: IncrementReport::default(),
+        };
+        let attr_diff = |refno: RefNo, noun: &str, attrs: &[&str]| ElementDiff {
+            refno: refno.to_string(),
+            noun: noun.into(),
+            type_changed: None,
+            owner_changed: None,
+            members: None,
+            attributes: attrs.iter().map(|s| (*s).to_string()).collect(),
+            opaque: false,
+        };
+
+        // 10 (ZONE) -> 11 (EQUI) -> 12 (BOX)
+        let owners: BTreeMap<(u32, u32), RefNo> =
+            [((24384, 10), r(10)), ((24384, 11), r(10)), ((24384, 12), r(11))]
+                .into_iter()
+                .collect();
+
+        // ZONE 10 改 POS、且子 EQUI 11 同时在账本中 → 仅补未在账本中的孙级 BOX 12
+        let mut ledger = ChangeLedger::default();
+        ledger.record(r(10), &attr_diff(r(10), "ZONE", &["POS"]));
+        ledger.dispose(r(10), Disposition::RolledUp);
+        ledger.record(r(11), &attr_diff(r(11), "EQUI", &["DESC"]));
+        ledger.dispose(r(11), Disposition::NoModel);
+        let plan = make_plan(ledger);
+        let direct = changed_elements(&plan);
+        assert_eq!(
+            placement_cascade_descendants(&plan, &owners, &direct),
+            vec![r(12)]
+        );
+
+        // 仅 ZONE 10 改 POS → 子 EQUI 11 与孙 BOX 12 均补入
+        let mut ledger = ChangeLedger::default();
+        ledger.record(r(10), &attr_diff(r(10), "ZONE", &["POS"]));
+        ledger.dispose(r(10), Disposition::RolledUp);
+        let plan = make_plan(ledger);
+        let direct = changed_elements(&plan);
+        assert_eq!(
+            placement_cascade_descendants(&plan, &owners, &direct),
+            vec![r(11), r(12)]
+        );
+
+        // 反例：ZONE 10 只改 NAME（NoModel）或只改成员表 → 空
+        let mut ledger = ChangeLedger::default();
+        ledger.record(r(10), &attr_diff(r(10), "ZONE", &["NAME"]));
+        ledger.dispose(r(10), Disposition::NoModel);
+        let plan = make_plan(ledger);
+        let direct = changed_elements(&plan);
+        assert!(placement_cascade_descendants(&plan, &owners, &direct).is_empty());
+
+        let mut ledger = ChangeLedger::default();
+        ledger.record(
+            r(10),
+            &ElementDiff {
+                refno: r(10).to_string(),
+                noun: "ZONE".into(),
+                type_changed: None,
+                owner_changed: None,
+                members: Some(MemberDelta {
+                    added: vec![r(99).to_string()],
+                    removed: vec![],
+                    reordered: false,
+                }),
+                attributes: vec![],
+                opaque: false,
+            },
+        );
+        ledger.dispose(r(10), Disposition::RolledUp);
+        let plan = make_plan(ledger);
+        let direct = changed_elements(&plan);
+        assert!(placement_cascade_descendants(&plan, &owners, &direct).is_empty());
     }
 
     /// 名单与 e3d-io 的读点钉在一起：`ATTRIB POD` 经 `COMPRE` 走到被支撑的构件之后，在那只构件上读的入口属性

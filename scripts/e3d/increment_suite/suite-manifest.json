@@ -327,6 +327,25 @@
       "registration": "G03"
     },
     {
+      "id": "G05-sibling-sube-delete",
+      "apply": "room/sibling_sube_apply.mac",
+      "restore": "room/sibling_sube_restore.mac",
+      "expected_net": "cancelled",
+      "registration": "G01"
+    },
+    {
+      "id": "G06-sibling-frmw-delete",
+      "apply": "room/sibling_frmw_apply.mac",
+      "restore": "room/sibling_frmw_restore.mac",
+      "expected_net": "cancelled",
+      "registration": "G01",
+      "chain": [
+        "room/sibling_frmw_apply.mac",
+        "room/sibling_frmw_restore.mac",
+        "room/sibling_frmw_teardown.mac"
+      ]
+    },
+    {
       "id": "A01-compound-rename",
       "apply": "compound/rename_move_add_apply.mac",
       "restore": "compound/rename_move_add_restore.mac",

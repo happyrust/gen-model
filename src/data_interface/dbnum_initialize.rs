@@ -45,6 +45,7 @@ use crate::data_interface::persist_writer::{
 use crate::data_interface::task_end::{
     RoomGenerationStamp, TaskDataOutcome, TaskEnd, TaskModelOutcome,
 };
+use crate::data_interface::task_registry::TaskRegistry;
 use crate::sul_db_link::LinkHandle;
 use crate::versioned_db::baseline_ingest::{self, StreamedBaseline};
 
@@ -453,20 +454,53 @@ async fn wipe_and_bail<T>(
     anyhow::bail!("dbnum={dbnum} 初始化失败: {summary}")
 }
 
-/// 整库初始化的外壳（ADR-104 决定 3）：整段与库连接竞速，常驻探活判断开就丢下内层、直接失败，
-/// 不等哪一步挂到库回来。内层已起的写者自己会停；写入标记仍是 writing，库回来以后整库重来。
+/// 断开以后还等内层多久走到自己的出口。数据阶段断开时写入 lane 同一刻停下，内层随即走到不清库的出口，
+/// 带着 lane 的账回来（停在哪一笔、几笔排着没发）——这份账只有内层拿得到，外壳一断就丢下会把它丢掉。
+/// 到时没回来的（卡在不认库连接的一步，如模型生成）再丢下。
+const INNER_EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 整库初始化的外壳（ADR-104 决定 3）：整段与库连接竞速，常驻探活判断开后内层 [`INNER_EXIT_GRACE`] 内
+/// 没自己停下就丢下、直接失败，不等哪一步挂到库回来。内层已起的写者自己会停；写入标记仍是 writing，
+/// 库回来以后整库重来。
 ///
 /// 内层没走到不清库的出口（[`baseline_ingest::stop_without_wipe`]）就被截断时，这里补记一次断库停下，
-/// 批次收尾才认得、不去收标记；错误上补一句怎么解除，和那个出口同一个说法。内层自己从那个出口
-/// 停下的原样返回。
+/// 批次收尾才认得、不去收标记；错误上写明内层停在哪一步（[`stop_point`]）、怎么解除，后者和那个出口
+/// 同一个说法。内层自己从那个出口停下的原样返回。
 pub(crate) async fn bounded_by_link<T>(
+    link: &LinkHandle,
+    dbnum: u32,
+    inner: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let task_row = crate::data_interface::batch_worker::active_task_id()
+        .map(|task_id| (TaskRegistry::global(), task_id));
+    bounded_by_link_on(task_row, link, dbnum, inner).await
+}
+
+/// [`bounded_by_link`] 的本体。`task_row`：本任务的任务行（登记表、任务号），任务之外（命令行、单测）是 `None`。
+async fn bounded_by_link_on<T>(
+    task_row: Option<(&TaskRegistry, String)>,
     link: &LinkHandle,
     dbnum: u32,
     inner: impl std::future::Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<T> {
     let stops_before = baseline_ingest::link_lost_stops(dbnum);
     let what = format!("dbnum={dbnum} 整库初始化");
-    match crate::sul_db_link::on_link(link, &what, inner).await {
+    let mut inner = std::pin::pin!(inner);
+    let outcome = tokio::select! {
+        biased;
+        outcome = &mut inner => outcome,
+        () = link.until_down() => match tokio::time::timeout(INNER_EXIT_GRACE, &mut inner).await {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                let what = match task_row.and_then(|(registry, id)| stop_point(registry, &id)) {
+                    Some(stopped) => format!("{what}，{stopped}"),
+                    None => what,
+                };
+                crate::sul_db_link::on_link(link, &what, inner).await
+            }
+        },
+    };
+    match outcome {
         Err(error)
             if crate::sul_db_link::is_link_lost(&error)
                 && baseline_ingest::link_lost_stops(dbnum) == stops_before =>
@@ -478,6 +512,53 @@ pub(crate) async fn bounded_by_link<T>(
             )))
         }
         outcome => outcome,
+    }
+}
+
+/// 外壳丢下内层时内层停在哪：任务行上的步骤与进度，和面板看到的同一份。进度是采样器每秒抄进去的，
+/// 走到这里 lane 已停了一个宽限，写成的数早已不动。行上什么都没有时 `None`。
+fn stop_point(registry: &TaskRegistry, task_id: &str) -> Option<String> {
+    let row = registry.get(task_id)?;
+    let mut counts = Vec::new();
+    if let Some(data) = row.data_progress {
+        counts.push(format!("数据 {} 条", done_of(data.done, data.total)));
+    }
+    if let Some(dependency) = row.dependency_write_progress {
+        counts.push(format!(
+            "目录依赖 {} 笔",
+            done_of(dependency.done, dependency.total)
+        ));
+    }
+    if let Some(total) = row.total_units {
+        let done = row.units_done.unwrap_or(0);
+        counts.push(match row.units_failed.filter(|failed| *failed > 0) {
+            Some(failed) => format!("模型 {done} / {total} 根、其中失败 {failed} 根"),
+            None => format!("模型 {done} / {total} 根"),
+        });
+    }
+    let counts = counts.join("，");
+    let stage = row.current_stage.as_deref().map(stage_word);
+    match (stage, counts.is_empty()) {
+        (Some(stage), true) => Some(format!("停在「{stage}」")),
+        (Some(stage), false) => Some(format!("停在「{stage}」（{counts}）")),
+        (None, false) => Some(format!("停下时{counts}")),
+        (None, true) => None,
+    }
+}
+
+fn done_of(done: u64, total: Option<u64>) -> String {
+    total.map_or_else(|| done.to_string(), |total| format!("{done} / {total}"))
+}
+
+/// 步骤名用面板（`qStageWord`）的说法：回执在面板「原因：」里原样显示。外壳只包着初始化，只列这一路的步骤。
+fn stage_word(stage: &str) -> &str {
+    match stage {
+        "ingest_and_generate" => "解析保存与模型生成",
+        "dependency_index" | "dependency_closure" => "目录依赖",
+        "drain_lanes" => "等待写入完成",
+        "verify" => "核对",
+        "task_end" => "收尾提交",
+        other => other,
     }
 }
 
@@ -557,16 +638,26 @@ async fn model_half(
     if let Err(error) = crate::data_interface::initialization_phase::require_model_generation() {
         return ModelHalfReport::failed(format!("模型生成门未开: {error}"));
     }
-    let report = match model_half_inner(dbnum, frozen, sender).await {
+    let _release = ReleaseGenerationInput(dbnum);
+    match model_half_inner(dbnum, frozen, sender).await {
         Ok(report) => report,
         Err(error) => ModelHalfReport::failed(format!("{error:#}")),
-    };
-    // 跑完即弃：`initialization_roots` / `produce_slices` 用的生成输入（`DbSet` + 池级元素缓存 + 整库属主表）
-    // 留在进程级 `GENERATION_INPUT_CACHE` 里，键是本次冻结源的摘要——之后没有人再按这个键来取，
-    // 却要占到进程退出（7997 上元素缓存一项约 720 MB）。切片手里的 `Arc` 此刻都已消费完，这里放掉的就是最后一份。
-    let forgotten = crate::fast_model::e3d_model_service::forget_generation_input(dbnum);
-    log::info!("dbnum={dbnum} 初始化模型半边结束，释放生成输入缓存 {forgotten} 条");
-    report
+    }
+}
+
+/// 模型半边的生成输入（`initialization_roots` / `produce_slices` 用的 `DbSet` + 池级元素缓存 + 整库属主表）
+/// 留在进程级 `GENERATION_INPUT_CACHE` 里，键是本次冻结源的摘要——之后没有人再按这个键来取，
+/// 却要占到进程退出（7997 上元素缓存一项约 720 MB）。挂在 drop 上放：模型半边跑完时切片手里的 `Arc`
+/// 都已消费完，这里放掉的就是最后一份；被丢下时（数据半边出错 `try_join` 掐掉模型半边、库连接断开
+/// [`bounded_by_link`] 丢下整段）走不到末尾，也得放，还没停下的生成线程手里那几份等它们停下再放。
+struct ReleaseGenerationInput(u32);
+
+impl Drop for ReleaseGenerationInput {
+    fn drop(&mut self) {
+        let dbnum = self.0;
+        let forgotten = crate::fast_model::e3d_model_service::forget_generation_input(dbnum);
+        log::info!("dbnum={dbnum} 初始化模型半边结束，释放生成输入缓存 {forgotten} 条");
+    }
 }
 
 async fn model_half_inner(
@@ -1079,22 +1170,34 @@ mod tests {
 
     /// 跑完即弃：模型半边一结束就把本 dbnum 的生成输入（`DbSet` + 元素缓存 + 属主表）从进程级缓存里放掉。
     /// 初始化用冻结源摘要当键，之后没人再取；不放就要占到进程退出，多库长驻按 dbnum 累加。
+    /// 被丢下的模型半边（`try_join`、库连接断开时的外壳）走不到末尾，所以放缓存挂在守卫的 drop 上。
     #[test]
-    fn the_model_half_forgets_its_generation_input_when_it_is_done() {
+    fn the_model_half_forgets_its_generation_input_however_it_ends() {
         let body = production()
             .split_once("async fn model_half(")
             .expect("model_half")
             .1
-            .split_once("async fn model_half_inner(")
-            .expect("inner follows")
+            .split_once("struct ReleaseGenerationInput(")
+            .expect("the release guard follows model_half")
             .0;
+        let armed = body
+            .find("let _release = ReleaseGenerationInput(dbnum);")
+            .expect("model_half 在跑内层之前挂上放缓存的守卫");
         let inner = body
             .find("model_half_inner(dbnum, frozen, sender)")
             .expect("runs the inner half");
-        let forget = body
-            .find("forget_generation_input(dbnum)")
-            .expect("model_half 结束时必须释放生成输入缓存");
-        assert!(inner < forget, "先跑完模型半边，再放掉它的生成输入");
+        assert!(armed < inner, "守卫要在内层开跑之前挂上，内层一被丢下就放");
+        let release = production()
+            .split_once("impl Drop for ReleaseGenerationInput")
+            .expect("the guard releases on drop")
+            .1
+            .split_once("\n}")
+            .expect("impl ends")
+            .0;
+        assert!(
+            release.contains("forget_generation_input(dbnum)"),
+            "守卫 drop 时放掉本 dbnum 的生成输入缓存"
+        );
         assert!(
             code_lines_mentioning(
                 production()
@@ -1104,7 +1207,7 @@ mod tests {
                 "forget_generation_input"
             )
             .is_empty(),
-            "放缓存只在 model_half 一处，inner 里的切片还握着 Arc"
+            "放缓存只在守卫一处，inner 里的切片还握着 Arc"
         );
     }
 
@@ -1253,13 +1356,15 @@ mod tests {
             });
     }
 
-    /// ADR-104 决定 3：整库初始化的外壳。断开先到就丢下内层、直接失败，补记一次断库停下（批次收尾靠它
-    /// 不去收标记）、错误上写明怎么解除；内层自己从不清库的出口停下的不重记、不改话；连着时原样返回。
-    #[tokio::test]
+    /// ADR-104 决定 3：整库初始化的外壳。断开后内层在宽限内自己从不清库的出口停下的，原样返回（带着
+    /// lane 的账）、不重记；宽限到了还没停下的丢下、直接失败，补记一次断库停下（批次收尾靠它不去收标记）、
+    /// 错误上写明怎么解除；连着时原样返回。
+    #[tokio::test(start_paused = true)]
     async fn the_initialization_shell_drops_the_inner_when_the_link_is_lost() {
-        use super::{LinkHandle, bounded_by_link};
+        use super::{INNER_EXIT_GRACE, LinkHandle, bounded_by_link};
         use crate::sul_db_link::{LinkLost, SETTLE, is_link_lost};
         use crate::versioned_db::baseline_ingest::{link_lost_stops, stop_without_wipe};
+        use std::time::Duration;
         const DBNUM: u32 = 7953;
         let (link, manual) = LinkHandle::manual(SETTLE);
         let before = link_lost_stops(DBNUM);
@@ -1275,27 +1380,40 @@ mod tests {
         assert!(!is_link_lost(&error), "{error:#}");
         assert_eq!(link_lost_stops(DBNUM), before, "连着时不记");
 
-        let error = bounded_by_link::<()>(&link, DBNUM, async {
+        // 断开后 1 秒内层自己走到出口，在宽限内：它的错误原样回来。
+        let inner = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
             let lost = LinkLost {
                 since: None,
                 misses: 3,
-                what: "失败出口".to_string(),
+                what: "element batch tx#56 没写完".to_string(),
             };
             Err(stop_without_wipe("初始化", "x", DBNUM, lost, "s"))
-        })
-        .await
-        .unwrap_err();
+        };
+        let flip = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            manual.down();
+        };
+        let (outcome, ()) = tokio::join!(bounded_by_link::<()>(&link, DBNUM, inner), flip);
+        let error = outcome.unwrap_err();
         assert!(is_link_lost(&error), "{error:#}");
         assert_eq!(link_lost_stops(DBNUM), before + 1, "内层出口记过的不重记");
+        let text = format!("{error:#}");
         assert!(
-            !format!("{error:#}").contains("整库初始化停下"),
-            "{error:#}"
+            text.contains("tx#56 没写完") && !text.contains("整库初始化停下"),
+            "{text}"
         );
 
-        manual.down();
+        // 断着、内层挂住：宽限到了才丢下。
+        let started = tokio::time::Instant::now();
         let error = bounded_by_link::<()>(&link, DBNUM, std::future::pending())
             .await
             .unwrap_err();
+        let waited = started.elapsed();
+        assert!(
+            waited >= INNER_EXIT_GRACE && waited < INNER_EXIT_GRACE + Duration::from_secs(1),
+            "{waited:?}"
+        );
         assert!(is_link_lost(&error), "{error:#}");
         assert_eq!(link_lost_stops(DBNUM), before + 2, "外壳截断的补记一次");
         let text = format!("{error:#}");
@@ -1304,6 +1422,72 @@ mod tests {
                 && text.contains("写入标记仍是 writing")
                 && text.contains("人工执行这个库或重启后端"),
             "{text}"
+        );
+    }
+
+    /// 规格 SC-004：外壳丢下内层时，错误里写内层停在哪一步——任务行上的步骤（面板的说法）与进度；
+    /// 行上没有的格子不写，不认得的步骤照原名，没有任务行就和原来一样。
+    #[tokio::test(start_paused = true)]
+    async fn the_dropped_inner_leaves_where_it_stopped_in_the_error() {
+        use super::{LinkHandle, bounded_by_link_on, stop_point};
+        use crate::data_interface::task_registry::TaskRegistry;
+        use crate::sul_db_link::{SETTLE, is_link_lost};
+        const DBNUM: u32 = 7954;
+        let registry: &'static TaskRegistry = Box::leak(Box::new(TaskRegistry::default()));
+        for task_id in ["db-1", "db-2", "db-3"] {
+            registry.insert_queued_batch(task_id, "P", DBNUM, "DESI", 0, None, 2, None);
+        }
+        assert_eq!(stop_point(registry, "db-1"), None, "行上什么都没有");
+        assert_eq!(stop_point(registry, "db-9"), None, "没有这一行");
+
+        registry.set_stage("db-1", "ingest_and_generate");
+        registry.set_data_progress("db-1", 0, Some(170_085));
+        registry.set_unit_totals("db-1", 6_772);
+        registry.set_units_done("db-1", 2_128);
+        let (link, manual) = LinkHandle::manual(SETTLE);
+        manual.down();
+        let error = bounded_by_link_on::<()>(
+            Some((registry, "db-1".to_string())),
+            &link,
+            DBNUM,
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err();
+        assert!(is_link_lost(&error), "{error:#}");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains(
+                "dbnum=7954 整库初始化，停在「解析保存与模型生成」（数据 0 / 170085 条，\
+                 模型 2128 / 6772 根）"
+            ) && text.contains("dbnum=7954 整库初始化停下"),
+            "{text}"
+        );
+        let error = bounded_by_link_on::<()>(None, &link, DBNUM, std::future::pending())
+            .await
+            .unwrap_err();
+        assert!(!format!("{error:#}").contains("停在"), "{error:#}");
+
+        registry.set_stage("db-1", "dependency_closure");
+        registry.set_data_progress("db-1", 170_085, Some(170_085));
+        registry.set_dependency_write_progress("db-1", 12, 69);
+        registry.set_units_failed("db-1", 3);
+        assert_eq!(
+            stop_point(registry, "db-1").as_deref(),
+            Some(
+                "停在「目录依赖」（数据 170085 / 170085 条，目录依赖 12 / 69 笔，\
+                 模型 2128 / 6772 根、其中失败 3 根）"
+            )
+        );
+        registry.set_stage("db-2", "wipe_reinit");
+        assert_eq!(
+            stop_point(registry, "db-2").as_deref(),
+            Some("停在「wipe_reinit」")
+        );
+        registry.set_data_progress("db-3", 40, None);
+        assert_eq!(
+            stop_point(registry, "db-3").as_deref(),
+            Some("停下时数据 40 条")
         );
     }
 }

@@ -146,23 +146,31 @@ netsh advfirewall firewall show rule name="AIOS 部署代理" verbose
 
 > `open-firewall` 只放行代理自己的端口。各站点给别的机器用的端口（后端、rs-server、前端）要另外放行，见 7.3。
 
-### 2.6 登录自启与运行维护（`install-autostart`）
+### 2.6 登录自启（`install-autostart`）
 
-- 同样**缺省只打印 PowerShell 预览脚本，加 `--apply` 才注册计划任务**（需在**普通不提权**的 Windows PowerShell 窗口、使用平时启停服务的同一账户执行）：
+服务器上平时有人登录着、或者登录以后再起代理也行的，用这一种；开机后没人登录也要起代理的，用 2.7 的开机自启。两种建的是同一个任务计划 `AIOS 部署代理`，只能有一种。
+
+- 同样**缺省只打印 PowerShell 预览脚本，加 `--apply` 才注册任务计划**（需在**普通不提权**的 Windows PowerShell 窗口、使用平时启停服务的同一账户执行）：
   ```powershell
   # 预览
   deploy-dash.exe --agent install-autostart --root "<根>"
 
-  # 真建计划任务（-RunLevel Limited，不提权）
+  # 真建任务计划（不提权）
   deploy-dash.exe --agent install-autostart --root "<根>" --apply
   ```
+  无界面代理也一样：`deploy-dash-agent.exe install-autostart --root "<根>" --apply`，任务里起的就是 `deploy-dash-agent.exe`。平时起代理要在命令行上带 `--listen` 的，安装时带上同样的 `--listen`，任务里会照写；写在 `agent.toml` 里的不用带。
+- 任务做的事：这个账户登录时起代理，之后**每 5 分钟看一次**，代理不在就再起；装好时就先起一次。只起一个、不限运行时长、用电池也照跑、错过了补跑；进程优先级「正常」（任务计划缺省给「低于正常」，stack 起的服务会跟着继承）。
+- 任务里的命令行带 `--quiet-if-running`：这个根上已经有代理在跑时，那一次安静地退出（退出码 0，不打印、不写日志），所以每 5 分钟的检查不会起第二个代理，也不会把日志写满。
+- 建不了任务计划（比如组策略不让普通账户建）时，自动退到「启动」文件夹里的快捷方式 `AIOS 部署代理.lnk`：只在登录时起一次，**没有每 5 分钟的检查**，执行结果里会写明。
+- 已经装了开机自启（2.7，提权建的）时，这条命令不动它，也不退到快捷方式：提示先 `uninstall-autostart --apply` 卸掉（会弹 UAC）再装。
 - 手动立即启动与检查任务计划：
   ```powershell
   Start-ScheduledTask -TaskName 'AIOS 部署代理'
   Get-ScheduledTask -TaskName 'AIOS 部署代理' | Get-ScheduledTaskInfo
   ```
-  - `LastTaskResult` 为 `267009`（`0x41301`）：代理正在运行；
-  - 退出码 `2`：该 `<根>` 目录已有另一个代理实例在运行（单实例互斥量 `Local\AiosDeployDashAgent-<根哈希>`）。
+  - `LastTaskResult` 为 `0`：代理已经在跑，这一次安静地退了；`267009`（`0x41301`）：任务起的代理正在运行；
+  - 手工起代理（不带 `--quiet-if-running`）时退出码 `2`：这台机器上该 `<根>` 目录已有另一个代理实例在运行，哪个登录会话里起的都算（单实例互斥量 `Global\AiosDeployDashAgent-<根哈希>`，同时认老代理用的 `Local\…`）。
+- **回滚到这一版以前的代理**（4.3）以后，老代理不认任务里的 `--quiet-if-running`，任务起不来它：回滚后先 `uninstall-autostart --apply`，再用老版本的 `install-autostart --apply` 重装。
 - 无界面独立代理（`deploy-dash-agent.exe`）直接前台/后台运行方式：
   ```powershell
   # 带完整鉴权（推荐）
@@ -172,7 +180,51 @@ netsh advfirewall firewall show rule name="AIOS 部署代理" verbose
   deploy-dash-agent.exe --root "<根>" --listen 0.0.0.0:8600 --no-auth
   ```
 
-### 2.7 核对代理服务可用
+### 2.7 开机自启（`install-boot-start`）
+
+开机后没人登录也要起代理时用这一种。还是平时起停服务的那个账户、代理照样不提权，只是开机就起、不用登录；之后同样每 5 分钟看一次，不在就再起（也带 `--quiet-if-running`）。装上以后换掉 2.6 的登录自启（同名任务），「启动」文件夹里登录自启的快捷方式也一起删掉。
+
+- **要管理员确认一次**：开机时运行的任务只有管理员能建，`--apply` 时会弹 UAC，点「是」才装，点「否」什么都不改。用不了 UAC 的，把预览里的脚本复制到「以管理员身份运行」的 Windows PowerShell 窗口里跑。
+  ```powershell
+  # 预览：要做的事、账户、要在管理员窗口里跑的脚本、路径检查
+  deploy-dash.exe --agent install-boot-start --root "<根>"
+
+  # 真装，不存密码（缺省）
+  deploy-dash.exe --agent install-boot-start --root "<根>" --apply
+
+  # 真装，存密码（执行时弹系统凭据框）
+  deploy-dash.exe --agent install-boot-start --root "<根>" --store-password --apply
+  ```
+  无界面代理也一样：`deploy-dash-agent.exe install-boot-start --root "<根>" [--store-password] --apply`。`--listen` 的规矩同 2.6。
+- **先把代理升到这一版再装**：老代理只认它自己登录会话里的锁，开机起的新代理在会话 0 里看不见它，会去听同一个端口，听不上就退出，试跑结果就不是 0。
+- **两种账户方式怎么选**：
+
+  | | 不存密码（缺省） | 存密码（`--store-password`） |
+  |---|---|---|
+  | 密码 | 不存 | 执行时在提权窗口里弹系统凭据框输入，由系统保管，不经过这个程序，命令行、文件、日志里都没有 |
+  | 网络共享 | **碰不到**：开机起的代理没有网络凭据 | 能碰 `\\服务器\共享\…` |
+  | 账户改了密码以后 | 不用管 | 要再装一次，否则开机时起不来（试跑结果 `0x8007052E`） |
+
+  工程文件夹、E3D 根目录、数据都在本机盘上的，用缺省；有在网络共享上的，用 `--store-password`。映射的网络盘（`Z:` 这种）开机时根本没有，存密码也一样：安装根要放在本机盘上，`stack.toml` 里的路径改写成 `\\服务器\共享\…`。预览和执行时都会做一遍路径检查，开机时可能碰不到的会列出来。
+- **「作为批处理作业登录」怎么开**：不存密码的方式要这个账户有这个权限。管理员组的账户缺省就有，普通账户缺省可能没有。管理员打开「本地安全策略」（`secpol.msc`）→ 本地策略 → 用户权限分配 → 「作为批处理作业登录」→ 添加用户或组，加上这个账户；域里的机器这一项可能由组策略管着，要请域管理员改。这个工具不改安全策略；没有这个权限时，装的时候试跑就会报出来（`0x80070569`）。
+- **装完当场试跑一次**（装好时任务就起一次代理），结果翻成人话打出来。下面几种算成了：
+  - `0`：已经有代理在跑，试跑的那个安静地退了；
+  - `267009`（`0x41301`）：任务起的代理正在跑；
+  - `0x8004131F`：任务已经有一个实例在跑（它起的代理还在）。
+
+  没成的照提示处理：`0x80070569` 缺批处理权限（见上）；`0x8007052E` 账户名或密码不对，用 `--store-password` 输现在的密码再装；`0x80070005` 拒绝访问，看安装根和 exe 的权限，在网络共享上就要存密码；`0x80070002` / `0x80070003` 找不到程序或目录，多半是在映射的网络盘上；`1` 代理一起来就退了，看 `<根>\logs\gui\agent-worker.log`。
+
+  命令的退出码：`0` 装好且试跑成了；`1` 没装上（包括 UAC 里点了「否」），或者装上了但试跑不对，原因和下一步都打出来。
+
+  装好以后在任务计划程序里看「AIOS 部署代理」，代理跑着时「上次运行结果」多半是 `0x800710E0`（请求被拒绝），这是正常的：任务设的是已经有实例在跑就不起新的，开机起的那个实例就是代理本身，代理一直跑着，每 5 分钟那一拍就一直被拒。代理没了，下一拍就起新的。
+- **开机起的代理和服务在会话 0 里**，没有桌面，也不在你登录的那个会话里。登录以后不提权的窗口连它们的程序路径都读不到，也结束不了它们（拒绝访问），哪怕是同一个账户：
+  - 要停服务、全部停止，用面板（面板经代理，和服务在同一个会话）。
+  - 普通命令行窗口里跑 `stack.ps1 down` 停不了：它认不出这些进程，一个都不动（「读不到程序路径……没有停它，记录留着」），退出码 1。一定要在命令行上停，用「以管理员身份运行」的 Windows PowerShell：能停，但数据库收不到 Ctrl+C，是直接结束的（nginx 照样自己退出，后端和 rs-server 本来就是直接结束）。
+  - 服务或它调起的程序要开窗口的，在会话 0 里起不来或看不见。碰上这种站点改用登录自启（2.6，也有每 5 分钟的检查）。
+- **要停代理（比如改了 `agent.toml`），在任务计划程序里对「AIOS 部署代理」点「结束」**：只结束代理，stack 起的服务照常在跑（Windows 11 上实测；万一服务也一起没了，代理回来以后服务守护照依赖顺序把它们补起来）；普通账户就能点。下一个 5 分钟任务会再把代理起来，读的是新的 `agent.toml`；要一直停着先卸掉自启（6.2）。普通窗口里结束代理进程会被拒绝访问，要管理员权限。
+- 卸载用同一条 `uninstall-autostart --apply`（6.2）：开机自启的任务是提权建的，普通账户删不了，这时会弹 UAC 提权再删。
+
+### 2.8 核对代理服务可用
 
 在客户端或服务器执行：
 
@@ -273,18 +325,21 @@ CLI 参数与退出码：
 | `<根>\run\gui\agent.toml` | 代理配置文件（监听地址、CORS 白名单、`[upgrade]` 渠道策略等） |
 | `<根>\run\gui\agent.token` | 共享 Bearer 访问令牌（仅当前账户可读） |
 | `<根>\run\gui\upgrade.key` | 升级签名密钥（存在时升级与推送都要签名；`require_key = true` 时没有它就不能升级；仅当前账户可读） |
-| `<根>\run\gui\jobs\<id>.log` / `<id>.result.json` | 代理执行任务的逐行日志与结果对象 |
+| `<根>\run\gui\jobs\<id>.log` / `<id>.result.json` | 代理执行任务的逐行日志与结果对象（服务守护交的自动重启任务也在这里，发起者 `by` 是「守护」） |
 | `<根>\run\gui\jobs\stack\` | 代理代跑 `stack.ps1` 命令的原始输出 |
+| `<根>\run\gui\watchdog.json` | 服务守护：这个站点的守护开关、暂停了自动重启的服务、最近 20 次自动重启（代理读写，不要手改；坏了或读不了时代理照 `agent.toml` 的缺省起来，在 `agent.log` 里写一行） |
 | `<根>\run\gui\upgrade\blobs\` | 分块上传且经过 SHA-256 校验的内容库（跨会话去重复用，7 天清理） |
 | `<根>\run\gui\upgrade\sessions\<session>\` | 升级会话清单与传输进度状态 |
 | `<根>\run\gui\upgrade\applied\<seq>-<session>\` | 每次应用的 `journal.jsonl` 事务日志、`backup\` 备份与 `conflicts\` 冲突新版保留 |
 | `<根>\run\gui\upgrade\history.jsonl` | 历史每次升级与回滚的报告记录 |
-| `<根>\logs\gui\agent.log` / `agent-worker.log` | 代理服务层与后端驱动日志（满 10 MB 自动轮转 `.1`） |
-| `<根>\logs\gui\agent-audit.jsonl` | 安全审计日志（含 401、签名校验、任务与升级操作记录，绝不落盘明文令牌/密钥） |
+| `<根>\logs\gui\agent.log` / `agent-worker.log` | 代理服务层与后端驱动日志（满 10 MB 自动轮转 `.1`）；`watchdog.json` 读不了、`[watchdog]` 写得不对时的提示写在 `agent.log` |
+| `<根>\logs\gui\agent-audit.jsonl` | 安全审计日志（含 401、签名校验、任务与升级操作记录，绝不落盘明文令牌/密钥）；服务守护记 `watchdog.restart`（交了重启任务、任务结果）和 `watchdog.pause`（暂停自动重启），面板上点开关、恢复记 `watchdog.set`、`watchdog.resume` |
 | `<根>\sites\sites.toml` | 站点登记表：这台服务器上除默认站点以外的站点（代理维护，不要手改；见第 7 节） |
-| `<根>\sites\<工程名>\` | 一个非默认站点的全部文件：一份程序、它自己的 `stack.toml`、`data\`、`work\`、`logs\`，任务记录在它自己的 `run\gui\jobs\` |
+| `<根>\sites\<工程名>\` | 一个非默认站点的全部文件：一份程序、它自己的 `stack.toml`、`data\`、`work\`、`logs\`，任务记录在它自己的 `run\gui\jobs\`，守护的记录在它自己的 `run\gui\watchdog.json` |
 
 上表里 `<根>\run\gui\`、`<根>\logs\gui\` 下的东西是代理自己和默认站点的；新建站点的任务也记在默认站点的 `<根>\run\gui\jobs\` 里。
+
+服务守护怎么判、`agent.toml` 里 `[watchdog]` 一节五个键（开不开、确认几次、窗口多长、窗口里最多几次、每次等多久）的意思，见 `deploy-dash-proto/PROTOCOL.md` 6.13。
 
 ---
 
@@ -299,9 +354,11 @@ CLI 参数与退出码：
    - Nonce 过期（120 秒）或重放（验签失败一次即作废）→ 重新从 `POST /v1/upgrade/nonce` 领取；
    - 签名正文有误 → 严格核对 4 行格式及原始体字节 SHA-256（无末尾换行）。
 3. **跨源请求被浏览器拦截**：确认未开 `--no-auth`（免令牌下禁用 CORS），并核对 `agent.toml` 中 `cors_origins` 是否包含浏览器地址栏来源（如 `http://192.0.2.20:3000`）。
-4. **退出码 `2`（互斥量占用）**：该 `<根>` 已有代理实例运行；改完 `agent.toml` 需先停止该根的代理进程后再启动使其生效。
+4. **退出码 `2`（互斥量占用）**：该 `<根>` 已有代理实例运行；改完 `agent.toml` 需先停止该根的代理进程后再启动使其生效。装了自启的，结束代理进程以后不用手工起，5 分钟内任务计划会再起它（读的就是新的 `agent.toml`）。开机自启起的代理普通窗口结束不了，在任务计划程序里对任务点「结束」（2.7）。
 5. **PowerShell 7 中唤起 5.1 报错模块加载失败**：面板与代理进程内部已经清除继承的 `PSModulePath` 后再起 `powershell.exe`，手工执行命令行时若遇到可先置空 `$env:PSModulePath` 再调用。
 6. **新建站点被拒绝、站点显示「目录丢失」、非默认站点的升级入口是灰的**：分别见 7.2 的拒绝表、7.6 和 7.5。
+7. **装了开机自启，重启以后代理没起来**：在任务计划程序里看「AIOS 部署代理」的历史和上次运行结果，照 2.7 试跑结果的说明处理。常见的是缺「作为批处理作业登录」、账户改了密码没重装、路径在映射的网络盘上，或者装的时候机器上跑的还是老代理。
+8. **服务被外部关掉以后没有自动起回来**：看面板上那一行状态下面的那一句（「自动重启关着」「自动重启已暂停」「数据库停着，不自动重启」等），悬停有原因和怎么办；暂停了的，在那一行的菜单里点「恢复自动重启」。从面板、命令行停掉的服务，守护不会去起。记录在哪见第 5 节。
 
 ### 6.2 卸载或仅关闭远程/升级
 
@@ -311,11 +368,15 @@ CLI 参数与退出码：
   2. 将 `agent.toml` 中 `listen` 改回 `"127.0.0.1:8600"` 并重启代理；
   3. 执行 `rotate-token` 作废旧令牌。
 - **彻底卸载代理**：
-  1. 预览并删除登录自启任务：
+  1. 先删自启（登录自启、开机自启两种任务计划都删，连同「启动」文件夹的快捷方式；开机自启是提权建的，普通账户删不了，这时会弹 UAC 提权再删）：
      ```powershell
+     # 预览
+     deploy-dash.exe --agent uninstall-autostart
+
+     # 真删
      deploy-dash.exe --agent uninstall-autostart --apply
      ```
-  2. 停止代理进程（不影响四个业务服务），删除防火墙规则，并按需清理 `<根>\run\gui\` 与 `<根>\logs\gui\`。
+  2. 再停止代理进程（不影响四个业务服务；先删自启，不然 5 分钟内又被任务计划起来），删除防火墙规则，并按需清理 `<根>\run\gui\` 与 `<根>\logs\gui\`。开机自启起的代理普通窗口结束不了：在管理员窗口里结束它；或者在第 1 步之前先在任务计划程序里对任务点「结束」，紧接着删自启（隔了 5 分钟任务会再把它起来）。
   3. 在客户端清理 `%LOCALAPPDATA%\AiosDeployDash\`。
 
 ---
@@ -425,6 +486,7 @@ CLI 参数与退出码：
 ### 7.5 这一版的限制
 
 - **升级只对默认站点。**「版本与升级」、推送、回滚和 `upgrade` 命令行换的都是 `<根>` 里的那份程序。别的站点用的是新建时拷过去的那一份，停在当时的版本；页面上它的升级入口是灰的，接口回 501 `not_supported`。
+- **默认站点有任务在跑时不能新建站点。** 新建也记在默认站点的任务表里，一次只跑一个。默认站点正在生成模型、升级时，页面会说「没有新建：另一个任务……在跑」，等它做完再建。别的站点在跑任务不挡新建。
 - **不能删除站点，站点不能改名。** 不用的站点在面板里把它的服务停掉，就不占内存和端口了（还占磁盘）。登记表不要手改。
 - **整个卸掉**：先在面板里把每个站点的服务都停掉，再照 6.2 停掉代理，最后删掉 `<根>`（各站点都在它下面的 `sites\` 里）。只停代理的话，各站点的服务还留在后台（7.6）。
 - **桌面面板和 `upgrade` 命令行只认默认站点**，分享、导入也定位不到某个站点。别的站点用 Web 控制台看和管。
@@ -455,14 +517,17 @@ CLI 参数与退出码：
 | 入口与命令 | 作用 | 是否需要提权 |
 |---|---|---|
 | `deploy-dash.exe` | 打开桌面面板（旁有 `deploy-dash.real.toml` 时自动进入本机真实模式） | 不需要 |
-| `deploy-dash.exe --agent --root <根> [--listen 地址:端口] [--mock]` | 以代理身份启动（阻塞运行；退出码 0 正常 / 1 异常 / 2 已有实例） | 不需要 |
-| `deploy-dash-agent.exe --root <根> [--listen 地址:端口] [--mock] [--no-auth]` | 启动无界面独立代理（适配 Server 2012 R2；`--no-auth` 仅限内网只读） | 不需要 |
+| `deploy-dash.exe --agent --root <根> [--listen 地址:端口] [--mock] [--quiet-if-running]` | 以代理身份启动（阻塞运行；退出码 0 正常 / 1 异常 / 2 已有实例；带 `--quiet-if-running` 时已有实例就安静地退出、退出码 0，任务计划用） | 不需要 |
+| `deploy-dash-agent.exe --root <根> [--listen 地址:端口] [--mock] [--no-auth] [--quiet-if-running]` | 启动无界面独立代理（适配 Server 2012 R2；`--no-auth` 仅限内网只读；`--quiet-if-running` 同上） | 不需要 |
 | `... show-token --root <根>` | 查看（或首次生成）共享访问令牌 | 同服务账户 |
 | `... rotate-token --root <根>` | 轮换访问令牌（旧令牌立即失效，运行中代理自动重读） | 同服务账户 |
 | `... upgrade-key --root <根> [--rotate \| --disable \| --id]` | 生成 / 轮换 / 禁用 / 查看升级密钥指纹（`--agent` 与独立代理均支持） | 同服务账户 |
 | `deploy-dash.exe --agent open-firewall --root <根> [--remote-ip <网段>] [--apply]` | 预览或创建限定源网段/端口/程序的入站防火墙规则 | 仅 `--apply` 需 UAC |
-| `deploy-dash.exe --agent install-autostart --root <根> [--apply]` | 预览或注册当前账户登录时自启计划任务（`-RunLevel Limited`） | 不需要且**不要**提权 |
-| `deploy-dash.exe --agent uninstall-autostart [--apply]` | 预览或注销登录自启计划任务 | 同原账户 |
+| `deploy-dash.exe --agent install-autostart --root <根> [--listen 地址:端口] [--apply]` | 预览或注册登录自启任务计划：当前账户登录时起代理，之后每 5 分钟检查；建不了时退到启动文件夹的快捷方式（见 2.6） | 不需要且**不要**提权 |
+| `deploy-dash.exe --agent install-boot-start --root <根> [--listen 地址:端口] [--store-password] [--apply]` | 预览或注册开机自启任务计划：开机不用登录就起代理，之后每 5 分钟检查；装完当场试跑（见 2.7） | `--apply` 弹 UAC |
+| `deploy-dash.exe --agent uninstall-autostart [--apply]` | 预览或删掉自启：两种任务计划和启动文件夹的快捷方式 | 同原账户；删开机自启时弹 UAC |
 | `deploy-dash.exe upgrade --source <目录> (--all \| --servers <列表>) [选项]` | 命令行多机自动升级（`--canary` / `--yes` / `--json` / `--no-agent` 等） | 不需要 |
+
+`open-firewall`、`install-autostart`、`install-boot-start`、`uninstall-autostart` 也能用无界面代理跑：`deploy-dash-agent.exe <子命令> …`，参数相同。
 
 > 协议详情参阅：`tools/deploy-dash/deploy-dash-proto/PROTOCOL.md` 与 `tools/deploy-dash/docs/UPGRADE-API.md`。

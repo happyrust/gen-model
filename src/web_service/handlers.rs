@@ -1224,8 +1224,14 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "bind_addr": http_bind_addr,
         "public_addr": http_public_addr,
     });
-    // 与常驻探活共用一个探活函数：期限和没回的文字是同一套，断连账本里两边的原因对得上。
-    let sul_db_connected = match crate::sul_db_link::probe_once(&aios_core::SUL_DB).await {
+    // 与常驻探活共用一个探活函数：没回的文字是同一套，断连账本里两边的原因对得上。期限用现场的那个，
+    // 比常驻的短（见 `LIVE_PROBE_TIMEOUT`）。
+    let sul_db_connected = match crate::sul_db_link::probe_once(
+        &aios_core::SUL_DB,
+        crate::sul_db_link::LIVE_PROBE_TIMEOUT,
+    )
+    .await
+    {
         Ok(elapsed) => json!({
             "connected": true,
             "ping_ms": elapsed.as_millis() as u64,
@@ -7915,7 +7921,7 @@ mod tests {
     ///
     /// `connected` 必须来自**带超时**的现场探活——WS 死连接上的查询会无限挂起，
     /// 不包 timeout 的话持久层一断 /health 自己先失联，而运维恰恰在那种时刻查它。
-    /// 现场探活与常驻探活共用 `sul_db_link::probe_once`，期限是它的 `PROBE_TIMEOUT`。
+    /// 现场探活与常驻探活共用 `sul_db_link::probe_once`，期限是比常驻短的 `LIVE_PROBE_TIMEOUT`。
     /// 六个键（connected / ping_ms / disconnects_total / last_disconnect_at /
     /// last_disconnect_error / endpoint）是对外承诺，掉一个都是破坏性修改——
     /// `endpoint` 尤其是 `aios_db.full_init` 跨部署互踩探测的判据，掉了它探测
@@ -7932,13 +7938,15 @@ mod tests {
             .0;
 
         assert!(
-            body.contains("crate::sul_db_link::probe_once(&aios_core::SUL_DB)"),
-            "必须现场探活持久层，且与常驻探活共用一个探活函数"
+            body.contains("crate::sul_db_link::probe_once(")
+                && body.contains("&aios_core::SUL_DB,")
+                && body.contains("crate::sul_db_link::LIVE_PROBE_TIMEOUT,"),
+            "必须现场探活持久层，与常驻探活共用一个探活函数，期限用现场那个"
         );
         assert!(!body.contains(".query(\"RETURN 1;\")"), "不另写一份探活");
         assert!(
-            crate::sul_db_link::PROBE_TIMEOUT <= HEALTH_SECTION_BUDGET,
-            "探活必须带超时，且不长于分项上限"
+            crate::sul_db_link::LIVE_PROBE_TIMEOUT <= HEALTH_SECTION_BUDGET,
+            "现场探活必须带超时，且不长于分项上限"
         );
 
         for key in [

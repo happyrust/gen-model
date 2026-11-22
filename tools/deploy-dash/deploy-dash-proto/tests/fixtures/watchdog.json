@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "agent_version": "0.1.0",
+  "enabled": true,
+  "services": [
+    { "service": "database", "state": "idle", "reason": "", "restarts_in_window": 0, "paused": false, "paused_reason": "", "last": null },
+    { "service": "backend", "state": "idle", "reason": "", "restarts_in_window": 1, "paused": false, "paused_reason": "",
+      "last": { "at": "2026-11-21T10:12:03+08:00", "service": "backend", "pid": 12346, "job_id": 57, "result": "ok", "result_text": "已起好" } },
+    { "service": "rs_server", "state": "paused", "reason": "10 分钟里自动重启了 3 次还是不行", "restarts_in_window": 3, "paused": true, "paused_reason": "10 分钟里自动重启了 3 次还是不行",
+      "last": { "at": "2026-11-21T10:15:41+08:00", "service": "rs_server", "pid": null, "job_id": 61, "result": "failed", "result_text": "退出码 1：rs-server 没起来：进程起来以后马上又退出了" } },
+    { "service": "frontend", "state": "suspect", "reason": "进程不在（连续第 1 次）", "restarts_in_window": 0, "paused": false, "paused_reason": "", "last": null }
+  ],
+  "recent": [
+    { "at": "2026-11-21T10:15:41+08:00", "service": "rs_server", "pid": null, "job_id": 61, "result": "failed", "result_text": "退出码 1：rs-server 没起来：进程起来以后马上又退出了" },
+    { "at": "2026-11-21T10:13:35+08:00", "service": "rs_server", "pid": null, "job_id": 60, "result": "failed", "result_text": "退出码 1：rs-server 没起来：进程起来以后马上又退出了" },
+    { "at": "2026-11-21T10:13:01+08:00", "service": "rs_server", "pid": 12347, "job_id": 59, "result": "failed", "result_text": "退出码 1：rs-server 没起来：进程起来以后马上又退出了" },
+    { "at": "2026-11-21T10:12:03+08:00", "service": "backend", "pid": 12346, "job_id": 57, "result": "ok", "result_text": "已起好" }
+  ]
+}
