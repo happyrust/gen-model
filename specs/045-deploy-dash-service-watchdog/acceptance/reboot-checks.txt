@@ -91,3 +91,35 @@
 08:58:13 ---- 重启前的样子记在 out\reboot-before.json：开机 11-21 03:33:01；代理 38128（会话 0，起于 11-22 08:51:39），instance 20261122-085139-38128；database=ok/pid38408 backend=ok/pid5992 rs_server=ok/pid39044 frontend=stopped/pid0；enabled=True database=idle backend=idle rs_server=idle frontend=idle；审计 45 行，代理日志 38 行，任务编号到 30；任务 Running；上次 08:56:39 结果 0x800710E0
 08:58:13 ---- r3 完：全部相符
 09:01:02 ---- 说明：上面 08:53:09 和 08:54:14 那两条 FAIL（R12 第一次）不是会话 0 的问题，是挑库挑错了。脚本按「最小的没初始化的设计库」挑到 6003（42 KB），它的库文件不在本项目目录里（ams000 下没有 ams6003_0001，是 MDB 里引用的外部库），后端「本次扫描没有找到它的候选文件」、不给排初始化，stack init 照规矩报退出码 4、把原因说清了；任务本身在会话 0 里正常跑完，服务一直正常。之后对着项目目录挑了库文件在 ams000 里的 7352（脚本加了 -Dbnum）重做，通过。
+09:08:14 ---- ===== T225 重启验收·不重启的模拟（r5）：一下子结束会话 0 里本沙盒的代理和服务（相当于断电），等任务把代理起来、守护把服务起回来 =====
+09:08:15 OK   模拟开始前：会话 0 的代理在；数据库、后端、rs-server 在跑，前端人停着；守护开着、闲着；没有没做完的任务  (代理 38128；database=ok/pid38408 backend=ok/pid5992 rs_server=ok/pid39044 frontend=stopped/pid0；enabled=True database=idle backend=idle rs_server=idle frontend=idle)
+09:08:16 ---- 模拟前：instance 20261122-085139-38128；任务编号到 30，审计 45 行，代理日志 38 行；任务 Running；上次 09:06:39 结果 0x800710E0
+09:08:17 OK   模拟：提权的窗口起来了  (elevated=True session=1 )
+09:08:17 ----   结束 | 38128 | deploy-dash-agent.exe | 09:08:17.003 | 结束了
+09:08:17 ----   结束 | 38408 | surreal.exe | 09:08:17.017 | 结束了
+09:08:17 ----   结束 | 5992 | aios-database.exe | 09:08:17.018 | 结束了
+09:08:17 ----   结束 | 39044 | rs-server.exe | 09:08:17.019 | 结束了
+09:08:23 OK   模拟：会话 0 里本沙盒的代理和服务一下子全结束了，端口都空了  (left=0 killed=4 at=09:08:17.026 ；沙盒进程还在的 0 个；在听的服务端口 没有；任务 Ready；上次 09:06:39 结果 0xFFFFFFFF)
+09:08:23 ---- 等开机任务每 5 分钟那一拍把代理起来（最多等 6.5 分钟）
+09:11:42 OK   模拟：5 分钟内开机任务把代理起回来了（父进程是任务计划的 svchost），在会话 0，这个根只有这一个代理  (进程 47036，会话 0，优先级 Normal，起于 读不到，父进程 3892（svchost）；结束代理后 203.4 秒起来；任务 Running；上次 09:11:39 结果 0x41301)
+09:11:43 OK   模拟：任务在结束代理以后跑过  (任务 Running；上次 09:11:39 结果 0x41301)
+09:12:09 ---- 代理起来以后：数据库 9.4 秒后正常，后端 19.5 秒后正常，rs-server 28.6 秒后正常
+09:12:09 ----   任务 | #31 start database done exit=0 by=守护 from=local note=进程不在了；排上 09:11:43、开始 09:11:43、结束 09:11:48
+09:12:09 ----   任务 | #32 start backend done exit=0 by=守护 from=local note=进程不在了；排上 09:11:50、开始 09:11:50、结束 09:11:59
+09:12:09 ----   任务 | #33 start rs_server done exit=0 by=守护 from=local note=进程不在了；排上 09:12:01、开始 09:12:01、结束 09:12:08
+09:12:09 OK   模拟：是守护起的——数据库、后端、rs-server 各有做完的守护 start 任务，前端没有，也没有别人交的任务  (做完的：database、backend、rs_server；守护的 start 任务 3 个，模拟后任务一共 3 个)
+09:12:09 OK   模拟：后端在数据库起好以后才交（先数据库后后端）  (数据库任务 #31 结束 09:11:48；后端任务 #32 排上 09:11:50)
+09:12:09 OK   模拟：数据库、后端、rs-server 都起来了，是新进程、在会话 0、在代理之后起的  (database=ok/pid25928（原来 38408）/会话0/起于 09:11:46 backend=ok/pid30352（原来 5992）/会话0/起于 09:11:53 rs_server=ok/pid38132（原来 39044）/会话0/起于 09:12:04)
+09:12:09 OK   模拟：代理给的网页面板：网页 http://127.0.0.1:18690/ 打得开  (HTTP 200，566607 字节)
+09:12:35 OK   模拟：人停的前端没起（再等 25 秒也没起）  (frontend=stopped/pid0；enabled=True database=idle backend=idle rs_server=idle frontend=idle)
+09:12:36 OK   模拟：沙盒的服务进程都在会话 0、优先级正常  (surreal(25928,会话0)=Normal aios-database(30352,会话0)=Normal rs-server(38132,会话0)=Normal)
+09:12:36 OK   模拟：代理日志里模拟以后第一条「代理启动」就是现在这个代理  (1 条：09:11:39 PID 47036 听 127.0.0.1:18690)
+09:12:36 ----   审计 | 2026/11/22 9:11:43 watchdog.restart accepted client=守护 from=local site= job=31 args={"pid":null,"service":"database","why":"进程不在了"}
+09:12:36 ----   审计 | 2026/11/22 9:11:48 watchdog.restart ok client=守护 from=local site= job=31 args={"message":"已起好","service":"database"}
+09:12:36 ----   审计 | 2026/11/22 9:11:50 watchdog.restart accepted client=守护 from=local site= job=32 args={"pid":null,"service":"backend","why":"进程不在了"}
+09:12:36 ----   审计 | 2026/11/22 9:11:59 watchdog.restart ok client=守护 from=local site= job=32 args={"message":"已起好","service":"backend"}
+09:12:36 ----   审计 | 2026/11/22 9:12:01 watchdog.restart accepted client=守护 from=local site= job=33 args={"pid":null,"service":"rs_server","why":"进程不在了"}
+09:12:36 ----   审计 | 2026/11/22 9:12:08 watchdog.restart ok client=守护 from=local site= job=33 args={"message":"已起好","service":"rs_server"}
+09:12:36 OK   模拟：审计里三个服务都有守护拉起来的记录（watchdog.restart，结果 ok）  (有的：database、backend、rs_server；守护的审计 6 条，模拟后审计一共 6 条)
+09:12:37 ---- 重启前的样子重新记在 out\reboot-before.json（r3 记的那份留成 reboot-before-r3.json）：代理 47036（会话 0，起于 11-22 09:11:39），instance 20261122-091139-47036；database=ok/pid25928 backend=ok/pid30352 rs_server=ok/pid38132 frontend=stopped/pid0；enabled=True database=idle backend=idle rs_server=idle frontend=idle；审计 51 行，代理日志 40 行，任务编号到 33；任务 Running；上次 09:11:39 结果 0x41301
+09:12:37 ---- r5 完：全部相符
