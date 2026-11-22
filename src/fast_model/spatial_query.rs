@@ -439,6 +439,11 @@ pub trait ElementAttributes: Send + Sync {
     fn attr_string_of(&self, _refno: RefU64, _key: &str) -> Option<String> {
         None
     }
+    /// 属主链上首个指定 `noun`（如 `"SITE"` / `"ZONE"` / `"PIPE"`）祖先的 `(refno, name)`；
+    /// 用于规则校验识别 `INSTHB` 站点、`ITUB` 仪表管区、`PIPE` 名称安全列后缀等层级谓词。
+    fn ancestor_of_noun(&self, _refno: RefU64, _noun: &str) -> Option<(RefU64, String)> {
+        None
+    }
 }
 
 /// `NamedAttrValue` → 属性原文。标量类给字符串，复合类型（数组/向量）与 `Invalid` 给 `None`——
@@ -503,6 +508,24 @@ impl ElementAttributes for DirectTreeService {
     fn attr_string_of(&self, refno: RefU64, key: &str) -> Option<String> {
         let map = self.tree_store().named_attmap(refno).ok()?;
         named_attr_to_string(map.get(key)?)
+    }
+
+    fn ancestor_of_noun(&self, refno: RefU64, noun: &str) -> Option<(RefU64, String)> {
+        let target = noun.trim().to_ascii_uppercase();
+        self.ancestors(refno)
+            .ok()?
+            .into_iter()
+            .find_map(|ancestor| {
+                let root = ancestor.refno();
+                (ElementAttributes::noun_of(self, root).as_deref() == Some(target.as_str())).then(
+                    || {
+                        (
+                            root,
+                            DirectTreeService::name_of(self, root).unwrap_or_default(),
+                        )
+                    },
+                )
+            })
     }
 }
 
