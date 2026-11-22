@@ -3335,8 +3335,15 @@ async fn run_targeted_room_recompute(
     let mut affected = AffectedRoots::default();
     let mut foreign_by_swap = Vec::with_capacity(swaps.len());
     for swap in swaps {
-        let segment = match affected_roots(target.db(), store, dbnum, &swap.panels, &library_roots)
-            .await
+        let segment = match affected_roots(
+            target.db(),
+            store,
+            dbnum,
+            &swap.panels,
+            &library_roots,
+            rooms.room_panels(),
+        )
+        .await
         {
             Ok(ReverseLookup::Resolved(affected)) => affected,
             Ok(ReverseLookup::TreeUnavailable(state)) => {
