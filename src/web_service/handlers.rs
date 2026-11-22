@@ -125,6 +125,59 @@ pub async fn element_ensure(
         .map_err(|error| ApiError::from_domain(error.into()))
 }
 
+/// `GET /api/v1/element/rooms?refno=…` 的 query 串：身份三格 + `refno`。
+#[derive(Debug, Default, Deserialize)]
+pub struct ElementRoomsReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    #[serde(default)]
+    pub refno: Option<String>,
+}
+
+/// GET /api/v1/element/rooms — 一个构件的全部房间归属（契约见 `web-service-api.md` §4.13.8）。
+///
+/// 客户端（plant-ui）此前自己拼 `room_relate` 图查询，那套写法要求构件在库里有 `pe` 记录、
+/// 子层有 `pe_owner` 边；平表化库里这两张表空或不全时它恒返回空，于是同一个构件后端答得出
+/// R512、界面显示「无房间归属」。归属口径本来就该由服务端一处定义，这条接口把它收回来。
+///
+/// 房间体制没就绪、房间模型正在更新都不是错误：照样 200，由答复里的 `status` / `settled` 说清。只有请求不对
+/// （400）、构件不存在（404）、构件是 WORL / SITE / ZONE 这类层级容器（422 `container`）、读出来的行解析不了
+/// 或读库出错（500）走错误包封。
+pub async fn element_rooms(
+    State(state): State<AppState>,
+    Query(request): Query<ElementRoomsReq>,
+) -> Result<Json<super::room_membership_api::ElementRoomsReply>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let raw = request
+        .refno
+        .as_deref()
+        .ok_or_else(|| ApiError::bad_request("缺少 refno"))?;
+    let refno = RefnoEnum::from(RefU64::from_str(raw).map_err(|_| {
+        ApiError::bad_request(format!(
+            "refno 格式非法（应为 a/b，如 24381/100677）: {raw}"
+        ))
+    })?);
+    let tree = state
+        .direct_tree
+        .get()
+        .await
+        .map_err(ApiError::from_domain)?;
+    super::room_membership_api::element_rooms(
+        refno,
+        tree,
+        crate::options::data_face().is_read_through(),
+    )
+    .await
+    .map(Json)
+    .map_err(|error| {
+        if error.is::<super::room_membership_api::ContainerScope>() {
+            ApiError::container(format!("{error:#}"))
+        } else {
+            ApiError::from_domain(error)
+        }
+    })
+}
+
 fn empty_arguments() -> Value {
     json!({})
 }

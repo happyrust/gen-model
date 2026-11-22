@@ -1,3 +1,202 @@
+## 0.1.52 — 2026-11-22
+
+### 房间取点矩阵的修复换到房间站点
+
+- **为什么**：房间站点在跑的 0.1.51 不带下面「2026-11-22」一节的修复。重新生成和整库重算对贴着房间地面的构件
+  判得不一样，站点上多出 2 条房间边。要上站点得重编一版后端，版本号跟着升，免得两只不同的程序都自报 0.1.51。
+- **改**：本仓只升版本号（`Cargo.toml` / `Cargo.lock` / `python/aios_client.py` 的 `EXPECTED_SERVER_VERSION`）。
+  - 和站点在跑的 `efc9367b2` 比，后端源码只多 `c160e6ebd` 一笔（`src/fast_model/` 下的 `e3d_model_service.rs`、
+    `room_model.rs`、`model_record_reader.rs`），其余是文档。依赖检出不变。
+  - 只编后端程序换到房间站点，不出离线整包。
+- **升级时会看到的**：生成器指纹里有本仓版本号，升到这一版后第一次启动，已经生成过模型的库各整库重新生成一遍
+  （`reason=model_generator_changed`）。增量同步暂停时它只排着不跑，要把增量同步开一下、跑完再关回去。
+  房间站点上预期房间边正好少掉那 2 条，回到换 0.1.51 之前的样子。
+- **发布构建**：`252b4dce7` 经构建锁 `cargo build --release --locked --offline`，10 分 10 秒，退出码 0。exe 242 228 736 字节，
+  sha256 `3c79e203fab58366…`，构建号 `0.1.52+g252b4dce7a2a.1795282806`（工作树干净）。
+- **换站点**（11-22 01:50，脚本和日志在 `output\release-0152-rooms-20261122\`）：强制停、`data\surreal` 留底到
+  `upgrade-backup-0152-20261122`、换程序、起服务，停机 53 秒；旧程序留作 `aios-database.exe.0.1.51-gefc9367b273f.bak`。
+  起来后 7997、8000 按 `model_generator_changed` 排了整库重新生成；打开增量同步 208 秒跑完（失败 0），随后关回去。
+  `release.json` 里后端那 8 行同步成 0.1.52。
+- **核对**：模型 52 338 件逐件相同，网格集合不变。房间边 66 065 → 66 063，少的正是那 2 条
+  （SCTN `24381/2293` → R230、PANE `24381/34815` → R363），没有多出的；和换 0.1.51 之前那份（11-21 07:23 整库重算的结果）
+  逐条相同。这遍重新生成里 7997 有 6 451 个根的房间边随烘焙带来、23 个根在写库时用投影记录现算，8000 是 704 / 4，
+  两条改过的路都走到了。
+
+## 2026-11-22
+
+### 房间取点矩阵：重新生成、投影记录、整库重算三条路逐位相同
+
+- **为什么**：0.1.51 换到房间站点后多出 2 条房间边（SCTN `24381/2293` 进 R230、PANE `24381/34815` 进 R363），成因见下面
+  0.1.51 一节：重新生成（烘焙时算、投影记录现算）用几何库的 f64 世界矩阵摆构件网格，整库重算、从零初始化用库上存的
+  f32 变换重建矩阵；两件正好贴在房间地面上，几微米的差就让射线判定翻了。
+- **改**（`c160e6ebd`）：
+  - `e3d_model_service::persisted_transform`：一个 f64 变换落库的那份 f32 `Transform`（f64 里分解、各分量折成 f32）。
+    `transform_value` 改用它，写进库的内容不变。
+  - `room_model::projected_mesh_to_world`：世界变换和本地摆放先各自折成这份 `Transform`，再和库行回读
+    （`durable_room_inputs`）同一个乘法、同一个 `compute_matrix()`。`model_record_reader::projection_record_to_query`
+    也改用它。三条路对同一件几何取的点逐位相同。
+  - 面板一侧不动：常驻面板模型只从投影建，三条路本来就相同。
+  - 判定口径不变：贴在面上的点仍按射线奇偶一刀切，只是三条路喂进去的点现在一样。照这个改，那两件判为不属于
+    R230 / R363，和站点换 0.1.51 之前一样。
+- **单测**：
+  - 新增 `a_component_on_the_room_floor_gets_the_same_points_on_both_paths`：用 SCTN `24381/2293` 库里存的四元数、平移
+    和截面下端的一片三角，房间地面 z = 300。两条路取的点逐位相同，都落在 299.99927、判在外；按旧做法用 f64 矩阵落在
+    300、判在内。
+  - 标准图元 / 隐式管身的投影与库行两条路改成逐位相等；两条原先按 f64 矩阵逐位比的断言改为只比到 f32 精度。
+  - 房间和模型相关的 10 个模块 359 条全过（另 33 条本来标了忽略）。整套库单测 3 648 条：3 482 过、165 忽略、1 条失败。
+    失败的是 `cata_dependency` 的 `all_three_write_points_persist_catalogue_dependencies`，它抽查
+    `versioned_db/baseline_ingest.rs` 的源码文字，这次没动那个文件，与本改动无关。
+- **发布构建**（经构建锁，`cargo build --release --locked --offline`，12 分 46 秒）：构建号 `0.1.51+gc160e6ebd1e4.1795280864`
+  （工作树干净），exe 242,229,248 字节，SHA-256 `47a14a048e0fb64dea829c4b5d5c827fadeaa9e72b63dbcbc7694755e3f907c8`；
+  `--version` 自报 `aios-database 0.1.51 (built 2026-11-22 01:07:44 +08:00)`。
+- **回归**（隔离的房间后端 `backend-rooms`，盯 8000、7998；脚本和日志在 `output\rooms-matrix-fix-20261122\`）：
+  - 新加「重启对比」：跑着的后端留下的房间边、重启后的边、重启后立刻整库重算的边三份要逐条相同。重启后内存里没有投影，
+    整库重算全部读库行。回归集自己的整库重算对比测不到这一点：同一进程里两边用的都是投影。
+  - 对照（装着的 0.1.50）：房间边 4 567、面板边 234，三份一条不差。
+  - 换上这一版：生成器指纹变了，8000、7998 整库重新生成 995 个根，写了全部 4 567 条房间边（737 个根烘焙时算、
+    4 个根写库时用投影记录现算）。三份边逐条相同，也和对照组逐条相同。
+  - 回归集 run-11：12 个用例全过（237 项检查），24 次增量对整库重算都一条不差；G06 收尾后的整库重算对比也相同。
+  - 8000、7998 里没有正好贴在房间边界上、两种摆法会翻的构件（站点上那两件都在 7997），这轮回归只证明没带坏别的、
+    三条路一致；修前修后的差别靠上面那条真实数据单测。站点上那 2 条边要等换上这一版、重新生成后才会消失。
+  - 回归后后端换回原来的 0.1.50。它的库现在是 0.1.51 的落款，下次起会再整库重新生成一遍。
+- **上站点**：见上面 0.1.52 一节。上面这颗构建是没升版本号时编来做回归的，没有上站点。
+
+## 0.1.51 — 2026-11-21
+
+### 删构件时子件房间边残留的修复，重编后端换到房间站点
+
+- **为什么**：房间站点 `ams-rooms-e2e-20261120` 在跑的 `0.1.50+g421a07ee2788` 不带下面「2026-11-21」一节的修复
+  （父件连同子件一起删、同一生成根下一次删两棵子树时，子件的 `room_relate` 边留在库里）。要上站点得重编一版后端，
+  版本号跟着升，免得两只不同的程序都自报 0.1.50。
+- **改**：本仓只升版本号（`Cargo.toml` / `Cargo.lock` / `python/aios_client.py` 的 `EXPECTED_SERVER_VERSION`）。
+  - 和站点在跑的 `421a07ee2` 比，后端源码只多 `a9150270b`、`fedb84177` 两笔（`src/data_interface/` 下的 `helper.rs`、
+    `model_update_plan.rs`、`on_demand_model.rs`），其余是文档、套件用例和清单。
+  - 依赖都是干净检出，和站点那一版相同：e3d-model `f030a0c`、e3d-io `6f87917`、e3d-attlib `82c91d4`、
+    plant-mbd `3dbf13a`、old-aios-core `4567fc0`。
+  - 只编后端程序换到房间站点，不出离线整包。
+- **升级时会看到的**：生成器指纹里有本仓版本号，升到这一版后第一次启动，已经生成过模型的库各整库重新生成一遍
+  （`reason=model_generator_changed`）。增量同步暂停时它只排着不跑，要把增量同步开一下、跑完再关回去；排着的时候
+  后端答「正在忙」，在面板上单独升级、回滚后端要勾「若忙则强制停止」。
+  - 房间站点上是 7997、8000 两个库。它们的落款还是 0.1.50 包那版几何库（e3d-model `e891438`）：站点 11-21 早上
+    换上 `f030a0c` 那一版之后就排着同一遍重新生成（07:24 起来时排的），增量同步一直暂停着，没跑。
+- **发布构建**（经构建锁，`cargo build --release --locked`，21 分 22 秒）：构建号 `0.1.51+gefc9367b273f.1795277067`（工作树干净），
+  exe 242,276,352 字节，SHA-256 `bb97a5087f4a2e1f4fcc77ef03915ff8e656f8f5c66758590a1d7846fead0303`；`--version` 自报
+  `aios-database 0.1.51 (built 2026-11-22 00:04:27 +08:00)`。这一版只升版本号，库单测没有另跑。
+- **换到房间站点**（11-22 00:16，照 0.1.50 换装的做法；记录在 `output\ams-rooms-incr-20261121\report.md` 「上站点」一节）：
+  - 停机 80 秒。换之前的 `data\surreal`（24 个文件、810 MB）留底在站点的 `upgrade-backup-0151-20261122\`，旧程序留作
+    `bin\aios-database.exe.0.1.50-g421a07ee2788.bak`。后端自报 0.1.51、status ok，库版本 1 / 1，三个网页入口 200。
+  - 7997、8000 按 `model_generator_changed` 整库重排，开增量同步 229 秒跑完（6 772 + 954 个根，失败 0），再关回去。
+  - 与换之前逐件比：模型 52 338 件里 1 件换了网格（SBFI `24381/31126`，几何库 #89 点名的那件），没有增减。
+    房间边 66 063 → 66 065，少 0 多 2，都是包围盒只有几个角在房内的弱边：SCTN `24381/2293` 新进 R230（8 个角里 4 个；
+    它仍整件在 R320 里），PANE `24381/34815` 新进 R363（1 个角）。这两件和两块房间面板的网格都没变。
+  - 这 2 条不是本版或 #89 带来的（11-22 只读深查）。换之前那份边是 11-21 07:23 站点重启时整库重算的，换之后是
+    重新生成时算的。两条路判定相同，摆构件网格的矩阵不同：重新生成用几何库的 f64 世界矩阵
+    （`persisted_world_transform` 原样传 `world`），整库重算、从零初始化用库上存的 f32 四元数重建
+    （`durable_room_inputs` 的 `compute_matrix()`）。两件正好贴在房间地面上：SCTN 下端 z = 300 是 R230 的地面，
+    PANE 有个顶点在 R363 地面 z = −20 上、离墙几微米。点只差几微米，射线奇偶就翻了：存下的四元数重建出
+    `z_axis.z = -1.0000002`，SCTN 下端落在 299.99927，判在外；精确旋转是 −1，落在 300，判在内。重放脚本和结果见报告。
+    站点下次重启若走整库重算，这 2 条会再消失。11-22 照这个思路修了：重新生成那条路也用存下的 f32 变换重建矩阵，
+    配了一条用 SCTN 真实数据的单测（`c160e6ebd`，见上面「2026-11-22」一节）；站点还没换。
+  - 站点 `release.json` 里后端那 8 行改成 0.1.51，原件留在留底目录的 `files\`；后端那格的 `dirty` 照面板单独升级时的做法没动。
+
+## 2026-11-21
+
+### 父件连同子件一起删时，子件的房间边也清掉
+
+- **为什么**：E3D 把一根支管连同它的构件一起删掉时，数据窗口写入时已经拆掉了子件的 `pe_owner` 边，增量计划又把删除集收敛到
+  最顶端那一个；`delete_model_subtree` 沿 `pe_owner` 只走得到支管自己，构件的 `room_relate` 边就留在库里（几何按生成根、
+  按几何行的 `anc` 删，本来就干净）。房间增量验收里，A01-bran-copy 与 A01-bran-del-member 的还原腿比整库重算多出 36 条
+  和 16 条边，全是随支管一起删掉的构件。查过的接口（元素房间、房间列表成员数、房间树）都过滤已删元素，
+  用户眼下看不到，但残留只增不减，只有整库重算能清。
+- **改**：
+  - 按根删几何之前，先按 `inst_relate` / `tubi_relate` 的 `anc`（走 `idx_*_anc`）找出已软删、几何行还挂着的构件
+    （`helper::deleted_geometry_members_under_on`），和请求节点一起交给 `delete_inst_relate_subtree`，房间边随之清掉。
+    只收 `deleted = true` 的，同一窗口里挪走的活构件不动。
+  - 找的范围是请求节点加上覆盖它的生成根。墓碑按生成根整根删几何：同一窗口里同一根下有两棵被删的子树时
+    （比如没删的 STRU 下两个 FRMW 各带一块 PANE，两条清理都解到 STRU），第一条清理的墓碑会把第二棵的行一起删掉，
+    轮到第二条时按 `anc` 已经找不回它的子件。EQUI 下删 SUBE 不走这条路：EQUI 是交付单元，删成员是整根重生成。
+  - 没用 `pe.owner` 找：那一列没有索引，大库上会整表扫。
+- **套件同批**：`scripts/e3d/increment_suite/room/member_move_apply.mac` 把 EQ-RM 移进 R202 时高度保持 U 6580。原来写
+  U 1000，设备落在 R210 / R310，进不了 6430–6870 那层的 R202，用例期望的「R201 → R202」在几何上不可能。
+  `rvm-truth.json` 的位移随之从 `[8000, 0, -5580]` 改成 `[8000, 0, 0]`。
+- **验证**（cargo 一律经构建锁、`-Jobs 2`）：
+  - `cargo test --lib -- data_interface::helper data_interface::on_demand_model data_interface::model_update_plan`
+    58 过 / 0 失败 / 12 忽略（11 条要连真库或真工程、1 条是手动 SQL 探针），含 `mem://` 库上真跑的
+    `deleted_members_are_found_through_anc_after_owner_edges_are_gone`（两句 `anc` 读都钉了走索引）与
+    `deleted_members_under_the_generation_root_cover_sibling_subtrees`；`cargo check --lib` 通过；改动行 rustfmt 无差异。
+  - 在增量套件的 AMS 私有副本和单独起的后端上（不是正式站点）换修复版复测：A01-bran-copy、A01-bran-del-member、
+    G01-room-member、A02-equi-copy、A01-delete-box、A01-bran-add-member 六条、共 12 条腿，房间边逐条与整库重算一致。
+    那一版只按请求节点找。
+  - 范围扩到生成根之后，同一套环境补了两条用例（`scripts/e3d/increment_suite/room/sibling_*.mac`，已登记进
+    `suite-manifest.json`，挂在 INC-G01 下）：
+    - G06：没删的 STRU 下一次删掉两个 FRMW。只按请求节点找的那一版，还原后增量结果比整库重算多一条边
+      （4568 / 4567，第二块 PANE 在 R201 的边）；连根一起找之后两边都是 4567。
+    - G05：EQ-RM 下一次删掉两个 SUBE。走整根重生成，两版都与整库重算一致，留作对照。
+  - 连根一起找的这一版上，把上面六条和 G02–G04、C05-pipe-whole、G05、G06 共 12 条整套重跑：24 条腿的房间边
+    逐条与整库重算一致。
+
+### Spec 045 Phase 3：AMS 落盘站点真机跑完（T027–T033）
+
+- 站点换上 `0.1.50+g421a07ee2788` 后端和新网页包：14 个样本全部 MATCH（都是 `settled=true`），逐行核对 33 行 0 错 0 缺；
+  界面选中一步只发 1 次 `/element/rooms`、不新开 websocket；「还没算完」→ 生成 → 取回工作后页签换成房间列表（SC-006）；
+  读面对拍房间归属比了 187 个，全部一致。
+- 延迟以 70–140 次的大样本为准：p95 18–26 ms，达标。后端刚重启 1–4 分钟内是冷启动、不达标；脚本自己 14 个样本的
+  p95 就是最大值，不拿来判。稳态约 0.5% 的单个请求过 50 ms，没再查。逐条结果见 spec 045 任务清单 T027–T033，证据在
+  `docs/evidence/2026-11-21-element-room-membership/`（不进仓）。
+
+## 2026-11-20
+
+### 构件的房间归属由后端回答：`GET /api/v1/element/rooms`（Spec 045，接口文档 §4.13.8）
+
+- **为什么**：plant-ui「房间」页签与「查看所属房间」原来自己拼 `room_relate` 图查询，那套写法沿 `pe` / `pe_owner` 找子件，平表化库里恒为空——
+  复制粘贴出来的支管增量更新之后，房间边已经算好落库，页签里却还是没有房间。归属规则应由算房间的一方回答（宪章 II：一条规则一处实现）。
+- **改**：新端点按「自身 ∪ 全部后代」回答一个构件属于哪些房间（`web_service::room_membership_api`，`caliber = self_and_descendants`）：
+  - 落盘形态读 `room_relate` 与 `inst_relate.anc CONTAINS 构件`（全部后代，走 `idx_inst_relate_anc`），读透形态复用常驻房间模型
+    （`room_read_through::lookup_with_members`，后代分属几个生成根时逐根现算再合并）；每间房按房间 refno 归并、留最强一条边，平局保自身边；
+    共用墙的面板按房号挑房间，挑不出唯一一间时 `room` 为 `null`。
+  - 面板 → 房间按面板走图（`array::flatten(([..])<-room_panel_relate)`），不写 `WHERE out IN [..]`：谓词形式拿不到边索引、整表扫，
+    边表上只有 `(in, out)` 复合索引时还会静默回 0 行（代码审核 #334 第 3 条）。
+  - 为什么是全部后代：房间边挂在有几何的叶子件上，BRAN 自己没有 `inst_relate` 行；只到直接子层时选 PIPE 一件都找不到（AMS 落盘站点上
+    4 个 PIPE 全答空，它们的管件在 2–9 间房里），读透形态选 PIPE 还会一直答「房间模型未就绪」。WORL / SITE / ZONE 这类
+    层级容器的后代是整库级，回 422 `container`（与生成接口拒绝容器同一个判法与错误码），请用户按房间查看。
+  - 答复恒带 `caliber`、`status`（与 `/spatial/rooms` 同一处折出）与 `settled`（这份归属算完没有：所在生成单元的生成凭证 + 所在库的房间欠账，
+    后代分属几个生成根时每一根都算完才算完；读透形态下房间模型正在更新时为 `false`）。房间体制没就绪时照样 200 并写明原因，不回 409。
+  - 老边没有 `inside_count` / `center_dist` 时给 `null`，不补 0；读出来的边有一格解析不了，整次 500 并点名那条边，不返回缺行的列表。
+  - 落盘形态先判 `settled` 再读边（spec 045 FR-013）：生成凭证与整库房间对齐都在对应写入提交之后才记，两者并发读时，生成恰好落在两次读之间
+    会把生成前的边（新粘贴的构件就是空表）配上 `settled: true`。
+  - `settled` 不是 `true` 时，落盘形态的 `memberships` 照样是读取那一刻的边（可能不全或已过时），读透形态这时是空表；调用方可以
+    先画、但要标明不是结论（spec 045 FR-110；接口行为没变，只写进文档）。
+  - 房间名取 `DirectTreeService::name_of`，与 `/spatial/rooms` 同源；「构件不存在」的判法单抽成 `web_service::is_missing_element`，
+    404 分型与这里共用。
+- **调用方怎么认旧后端**：没有这条路由 → 404 / 405 且不是错误信封；只在测试站点上跑过的草稿构建 → 200 但没有 `caliber`，不该照画；
+  `caliber` 是 `self_and_direct_members` 的是只到直接子层的测试构建，PIPE 这一层会漏房间，同样不该照画。
+- **验证**（cargo 一律经构建锁、`-Jobs 2`）：
+  - 后端：`cargo test --lib -- web_service::room_membership_api data_interface::room_read_through fast_model::spatial_rooms`
+    41 过 / 0 失败 / 0 忽略（并入 0.1.50 之后的合并结果上跑；含 `mem://` 库上真跑的 `durable_edges_reach_every_room_of_descendants`：库里一条 `pe` 记录都没有，
+    PIPE 照样拿到两条分支的五间房；以及钉「先判后读」的 `durable_settled_is_judged_before_edges_are_read`）；`cargo check` 通过；
+    改动行 rustfmt 无差异。
+  - 同一批改动的 plant-ui（分支 `work/element-rooms-client-master`）：`cargo test -p rs-plant -p plant-ui -p plant-ui-data`
+    607 过 / 0 失败 / 16 忽略（忽略的都是要本机库或模型目录的手动探针；库供数老边那条在内；还没算完时带行的画法由三条
+    无头渲染测试钉住；「重试」只重问归属、不再重开房间 X-Ray 由一条源码形状测试钉住，spec 045 FR-111；房间详情的
+    成员遇老边照样列出由一条单测钉住，FR-112）；`cargo check`（native 与 wasm32）通过。
+  - 没做：AMS 落盘站点实测（spec 045 Phase 3，T027–T033：编发布构建、换后端、逐个构件对账、界面测），要另批。
+
+### 读透形态的房间点查不再陪长作业干等（Spec 045 代码审核，#334 第 1 条）
+
+- **为什么**：读透形态下 `/element/rooms` 与 `e3d.room.lookup` 现算归属要取空间串行锁，原来无限期排队：整库房间重算、快照落盘
+  这些长作业持锁时，plant-ui「房间」页签停在「查询中」，客户端 15 秒到点后变成「查询失败」。持锁期间还按生成根各建一台
+  `MemoryRoomCalculator`，每台都要按常驻模型填整套面板索引，PIPE 下分支越多持锁越久。
+- **改**：
+  - 点查等锁最多 3 秒（`room_read_through::LOOKUP_SERIAL_WAIT`），等不到按「还没算完」答：`/element/rooms` 回 `settled: false`
+    加原因、界面给「重试」，`e3d.room.lookup` 回 `UPDATING`。长作业照旧排队取锁，只有只读点查改用 `lock_spatial_serial_within`。
+  - 一次点查只建一台计算器、逐根复用；算完即放锁，之后核对输入有没有变的几步不持锁。计算本身仍在锁内：网格文件
+    可能在算的时候被写方清掉。
+  - `/health.spatial_serial.waiting` 的退账改在 `Drop` 里：等超时、或请求半路断开（取锁的 future 被丢）都不再让计数只增不减。
+- **plant-ui 同批**（#334 第 5 条）：库供数按模型树上的类型先拒 WORL / SITE / ZONE，库里缺 `pe` 行时不再先对整个站点跑后代查询。
+- **验证**（cargo 一律经构建锁、`-Jobs 2`）：后端 `cargo test --lib -- web_service::room_membership_api data_interface::room_read_through
+  fast_model::spatial_rooms fast_model::spatial_state` 51 过 / 0 失败 / 0 忽略（含在真锁上跑的 `a_bounded_wait_gives_up_while_the_lock_is_held`）、
+  `cargo check` 通过；plant-ui `cargo test -p rs-plant -p plant-ui -p plant-ui-data` 608 过 / 0 失败 / 16 忽略、wasm32 `cargo check` 通过。
+
 ## 0.1.50 — 2026-11-20
 
 ### 几何库：写面片前把三角网格整理一遍，贴着的体并干净，夹着角的壁切穿，套管的洞取目录件的洞长；通用图元照剖分的网格写面片，切穿的孔留在板截面里（e3d-model #79、#84、#85、#86、#87）

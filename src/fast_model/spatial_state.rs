@@ -16,7 +16,7 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// 空间树进程状态（方案 §2）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -123,21 +123,52 @@ pub fn spatial_serial_snapshot() -> SpatialSerialSnapshot {
     }
 }
 
-/// 取空间串行锁。锁序纪律：若同时需要 `DATA_COMMIT_SERIAL`，必须先取它；
-/// 若随后要 `GLOBAL_AABB_TREE` 写锁，必须在本锁**之后**取。
-pub(crate) async fn lock_spatial_serial() -> SpatialSerialGuard {
-    SPATIAL_SERIAL_WAITING.fetch_add(1, Ordering::Relaxed);
-    let started = Instant::now();
-    let guard = SPATIAL_STATE_SERIAL.lock().await;
-    SPATIAL_SERIAL_WAITING.fetch_sub(1, Ordering::Relaxed);
-    SPATIAL_SERIAL_WAIT_MICROS.fetch_add(
-        started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
-        Ordering::Relaxed,
-    );
+/// 一次排队取锁的等待簿记。取锁的 future 可能半路被丢（调用方给的上限到了、HTTP 连接断了），
+/// 所以「在等」的退账放在 `Drop` 里：取到、等超时、被丢，哪条路离开都恰好退一次。
+struct SerialWait(Instant);
+
+impl SerialWait {
+    fn start() -> Self {
+        SPATIAL_SERIAL_WAITING.fetch_add(1, Ordering::Relaxed);
+        Self(Instant::now())
+    }
+}
+
+impl Drop for SerialWait {
+    fn drop(&mut self) {
+        SPATIAL_SERIAL_WAITING.fetch_sub(1, Ordering::Relaxed);
+        SPATIAL_SERIAL_WAIT_MICROS.fetch_add(
+            self.0.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+fn serial_held(guard: tokio::sync::MutexGuard<'static, ()>) -> SpatialSerialGuard {
     SpatialSerialGuard {
         _guard: guard,
         acquired_at: Instant::now(),
     }
+}
+
+/// 取空间串行锁。锁序纪律：若同时需要 `DATA_COMMIT_SERIAL`，必须先取它；
+/// 若随后要 `GLOBAL_AABB_TREE` 写锁，必须在本锁**之后**取。
+pub(crate) async fn lock_spatial_serial() -> SpatialSerialGuard {
+    let wait = SerialWait::start();
+    let guard = SPATIAL_STATE_SERIAL.lock().await;
+    drop(wait);
+    serial_held(guard)
+}
+
+/// 同 [`lock_spatial_serial`]，但最多等 `limit`，等不到回 `None`。给只读的点查用：长作业
+/// （房间重算、快照落盘）持锁时，点查该很快答「稍后重试」，不陪着干等到客户端超时。锁序纪律相同。
+pub(crate) async fn lock_spatial_serial_within(limit: Duration) -> Option<SpatialSerialGuard> {
+    let wait = SerialWait::start();
+    let guard = tokio::time::timeout(limit, SPATIAL_STATE_SERIAL.lock())
+        .await
+        .ok();
+    drop(wait);
+    guard.map(serial_held)
 }
 
 /// 进程内状态与诊断簿记（health 曝光用）。std Mutex，绝不跨 await 持有。
@@ -555,5 +586,27 @@ mod tests {
         ensure_spatial_ready().expect("Ready 必须放行");
         // 复位，避免同进程其他测试受串扰。
         with_state(|cell| cell.state = SpatialTreeState::Uninitialized);
+    }
+
+    /// 有界取锁：锁被占着时到点回 `None`，放开后照常取到。两种取法都排在同一把锁上。
+    #[tokio::test]
+    async fn a_bounded_wait_gives_up_while_the_lock_is_held() {
+        let held = lock_spatial_serial().await;
+        assert!(
+            lock_spatial_serial_within(Duration::from_millis(50))
+                .await
+                .is_none()
+        );
+        drop(held);
+        let bounded = lock_spatial_serial_within(Duration::from_secs(30))
+            .await
+            .expect("锁放开后应取得到");
+        assert!(
+            lock_spatial_serial_within(Duration::from_millis(50))
+                .await
+                .is_none(),
+            "有界取到的也是同一把锁"
+        );
+        drop(bounded);
     }
 }
