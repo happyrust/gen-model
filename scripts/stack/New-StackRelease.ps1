@@ -1,4 +1,4 @@
-﻿﻿<#
+﻿<#
 出一个离线安装包：把已经编好的各个部件收进一个目录，写版本清单，压成 zip。
 
 这个脚本只做「拷贝 + 清单 + 压缩」：不编译任何东西，不起任何服务，不改任何源目录。
@@ -175,6 +175,7 @@ if (-not $mosqSrc) {
         New-Folder $dst
         $n = 0
         foreach ($file in @(Get-ChildItem -LiteralPath $mosqSrc -File -Force)) {
+            if ($file.Name -ieq 'Uninstall.exe') { continue }
             $keep = $file.Extension -in @('.exe', '.dll') -or $file.Name -in @('epl-v20', 'edl-v10', 'NOTICE.md', 'LICENSE', 'LICENSE.txt', 'README.md', 'ChangeLog.txt', 'SECURITY.md')
             if (-not $keep) { continue }
             [System.IO.File]::Copy($file.FullName, (Join-Path $dst $file.Name), $true)
