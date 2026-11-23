@@ -807,8 +807,8 @@ impl TaskRegistry {
     }
 
     /// 一次分组写侧（GPWL / GPSET / GPITEM）。一批可以跨库，所以 `dbnum` 留空，op 条数等请求形状
-    /// 记在 `detail` 里；进度只按阶段推进（`validating` → `done`），不细到逐条 op——写侧是
-    /// 一个库一个事务，中途的条数没有对外意义。
+    /// 记在 `detail` 里；进度只按阶段推进（`validating` → `writing` → `done`），不细到逐条 op——
+    /// 写侧是一个库一个事务，中途的条数没有对外意义。
     pub fn insert_running_group_write(
         &self,
         task_id: &str,
@@ -823,6 +823,46 @@ impl TaskRegistry {
         entry.stage_started_at = Some(now);
         entry.detail = Some(request);
         self.insert_entry(entry);
+    }
+
+    /// 在**同一把注册表锁**内原子检查并登记运行中的 `group_write` 任务：
+    /// 若当前已有处于 `Running` 状态的 `group_write`，返回 `Err(running_task_id)`；
+    /// 否则登记新行并返回 `Ok(())`，消除「先查忙放锁、再插表」的 TOCTOU 竞态。
+    pub fn try_insert_running_group_write(
+        &self,
+        task_id: &str,
+        project: &str,
+        request: serde_json::Value,
+    ) -> Result<(), String> {
+        let mut inner = self.entries();
+        if let Some(running) = inner
+            .values()
+            .rev()
+            .find(|entry| entry.kind == TASK_KIND_GROUP_WRITE && entry.state == TaskState::Running)
+        {
+            return Err(running.task_id.clone());
+        }
+        if inner.len() >= MAX_TASKS {
+            Self::evict_one(&mut inner);
+        }
+        let now = Local::now().to_rfc3339();
+        let mut entry = TaskEntry::blank(task_id, TASK_KIND_GROUP_WRITE, project);
+        entry.state = TaskState::Running;
+        entry.started_at = Some(now.clone());
+        entry.current_stage = Some("validating".to_string());
+        entry.stage_started_at = Some(now);
+        entry.detail = Some(request);
+        if let Some(existing) = inner.get(&entry.task_id) {
+            log::error!(
+                "task_id 撞键 {}：既有行(kind={} state={} dbnum={:?})将被分组写行覆盖",
+                entry.task_id,
+                existing.kind,
+                existing.state.as_str(),
+                existing.dbnum,
+            );
+        }
+        inner.insert(entry.task_id.clone(), entry);
+        Ok(())
     }
 
     pub fn set_dbnum(&self, task_id: &str, dbnum: u32, db_type: &str) {
@@ -2038,6 +2078,56 @@ mod tests {
             })
             .collect::<std::collections::HashSet<_>>();
         assert_eq!(task_ids.len(), 1, "every caller must receive the winner");
+    }
+
+    #[test]
+    fn concurrent_group_write_admission_allows_at_most_one_running() {
+        let registry = std::sync::Arc::new(TaskRegistry::default());
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles = (0..8)
+            .map(|index| {
+                let registry = registry.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let id = format!("group-write-race-{index}");
+                    barrier.wait();
+                    (
+                        id.clone(),
+                        registry.try_insert_running_group_write(
+                            &id,
+                            "P",
+                            serde_json::json!({ "ops": 1 }),
+                        ),
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        let results: Vec<(String, Result<(), String>)> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("admission thread"))
+            .collect();
+        let winners: Vec<&str> = results
+            .iter()
+            .filter_map(|(id, res)| res.is_ok().then_some(id.as_str()))
+            .collect();
+        assert_eq!(winners.len(), 1, "并发抢锁必须且只能放行一条 group_write");
+        let winner = winners[0];
+        for (_, res) in &results {
+            if let Err(running_id) = res {
+                assert_eq!(running_id, winner, "被拒方看到的应是唯一获胜者");
+            }
+        }
+
+        // 收口后允许下一批进入。
+        registry.finish(winner, TaskState::Succeeded, serde_json::json!({}));
+        assert_eq!(
+            registry.try_insert_running_group_write(
+                "group-write-next",
+                "P",
+                serde_json::json!({ "ops": 2 }),
+            ),
+            Ok(())
+        );
     }
 
     #[test]
