@@ -60,13 +60,15 @@ pub enum InsulationFilter {
 /// - `nouns`：noun 白名单；
 /// - `include_tube_union`：把 `tubi_relate` 的按 BRAN 合并盒并进集合；
 /// - `insulation_filter`：按 `INSU` 过滤裸管 / 隔热层管；
-/// - `expand_by_insulation`：按 `INSU` 厚度（mm）外扩 AABB，模拟隔热层外表面。
+/// - `expand_by_insulation`：按 `INSU` 厚度（mm）外扩 AABB，模拟隔热层外表面；
+/// - `name_contains`：按 `NAME` / `SPREF` / `STEXT` / `DESC` 大小写不敏感匹配物项编码（如喷头 `CPK00492`）。
 #[derive(Debug, Clone, Copy)]
 pub struct SetSpec {
     pub nouns: &'static [&'static str],
     pub include_tube_union: bool,
     pub insulation_filter: InsulationFilter,
     pub expand_by_insulation: bool,
+    pub name_contains: Option<&'static str>,
 }
 
 impl SetSpec {
@@ -76,6 +78,7 @@ impl SetSpec {
             include_tube_union,
             insulation_filter: InsulationFilter::Any,
             expand_by_insulation: false,
+            name_contains: None,
         }
     }
 }
@@ -87,13 +90,25 @@ pub enum TargetSpec {
     SameAsSource,
 }
 
-/// 阈值比较方向：`Gt`（实测 ≤ 阈值即违规）、`Gte`（实测 < 阈值即违规）、`Lte`、`Eq`。
+/// 距离度量口径。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MeasureMode {
+    /// 三维 AABB 表面最近距（默认）。
+    Surface3D,
+    /// XY 投影重叠且目标位于源上方：测 `cand.mins.z - item.maxs.z`（≥0）；`search_mm` 为向上探针高度。
+    VerticalAbove { search_mm: f32 },
+    /// XY 投影重叠且目标位于源下方：测 `item.mins.z - cand.maxs.z`（≥0）。
+    VerticalBelow,
+}
+
+/// 阈值比较方向：`Gt`（实测 ≤ 阈值违规）、`Gte`（实测 < 阈值违规）、`Lte`、`Eq`、`Range`（闭区间 `[min, max]`）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CmpOp {
     Gt,
     Gte,
     Lte,
     Eq { tol_mm: f64 },
+    Range { min_mm: f64, max_mm: f64 },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -110,6 +125,7 @@ pub struct RuleSpec {
     pub requirement: &'static str,
     pub source: SetSpec,
     pub target: TargetSpec,
+    pub measure: MeasureMode,
     pub threshold_mm: f64,
     pub op: CmpOp,
     /// 排除与源同一 BRAN 的目标（管-管净空类：同一根管道不算）。
@@ -122,6 +138,12 @@ pub struct RuleSpec {
 const STRUCTURE_NOUNS: &[&str] = &[
     "WALL", "GWALL", "CWALL", "STWALL", "PANE", "FLOOR", "COLU", "SCTN", "GENSEC", "BEAM",
 ];
+
+/// 纯墙体目标集（水工#4-1 洒水喷头与墙距离）。
+const WALL_NOUNS: &[&str] = &["WALL", "GWALL", "CWALL", "STWALL"];
+
+/// 楼板目标集（水工#4-2 上层楼板底 / 水工#5 下方楼板顶）。
+const FLOOR_NOUNS: &[&str] = &["FLOOR", "PANE"];
 
 /// 墙与楼板目标集（水工#2-2 焊缝与墙、板净空）。
 const WALL_FLOOR_NOUNS: &[&str] = &["WALL", "GWALL", "CWALL", "STWALL", "PANE", "FLOOR"];
@@ -140,6 +162,14 @@ const PIPE_BODY_NOUNS: &[&str] = &[
 /// 法兰类元件 noun（水工#1-1 / #1-3）。
 const FLANGE_NOUNS: &[&str] = &["FLAN", "FLANGE", "FLBI"];
 
+/// 阀门类元件 noun（水工#3-1 阀门手轮外缘净距）。
+const VALVE_NOUNS: &[&str] = &["VALV"];
+
+/// 洒水喷头可能落入的元件 noun（再经 `name_contains: Some("CPK00492")` 精确筛出）。
+const SPRINKLER_NOUNS: &[&str] = &[
+    "INST", "PCOM", "NOZZ", "EQUI", "VALV", "FITT", "FIXI", "ATTA", "SCOM", "SUBE",
+];
+
 /// 焊缝元件 noun（水工#2-1 / #2-2）。
 const WELD_NOUNS: &[&str] = &["WELD"];
 
@@ -156,6 +186,7 @@ pub static RULES: &[RuleSpec] = &[
         requirement: "≥100mm",
         source: SetSpec::basic(PIPE_NOUNS, true),
         target: TargetSpec::Set(SetSpec::basic(STRUCTURE_NOUNS, false)),
+        measure: MeasureMode::Surface3D,
         threshold_mm: 100.0,
         op: CmpOp::Gte,
         exclude_same_bran: false,
@@ -172,8 +203,10 @@ pub static RULES: &[RuleSpec] = &[
             include_tube_union: true,
             insulation_filter: InsulationFilter::Any,
             expand_by_insulation: true,
+            name_contains: None,
         },
         target: TargetSpec::SameAsSource,
+        measure: MeasureMode::Surface3D,
         threshold_mm: 50.0,
         op: CmpOp::Gte,
         exclude_same_bran: true,
@@ -190,8 +223,10 @@ pub static RULES: &[RuleSpec] = &[
             include_tube_union: true,
             insulation_filter: InsulationFilter::BareOnly,
             expand_by_insulation: false,
+            name_contains: None,
         },
         target: TargetSpec::Set(SetSpec::basic(FLANGE_NOUNS, false)),
+        measure: MeasureMode::Surface3D,
         threshold_mm: 25.0,
         op: CmpOp::Gt,
         exclude_same_bran: true,
@@ -208,8 +243,10 @@ pub static RULES: &[RuleSpec] = &[
             include_tube_union: true,
             insulation_filter: InsulationFilter::Any,
             expand_by_insulation: true,
+            name_contains: None,
         },
         target: TargetSpec::Set(SetSpec::basic(STRUCTURE_NOUNS, false)),
+        measure: MeasureMode::Surface3D,
         threshold_mm: 100.0,
         op: CmpOp::Gt,
         exclude_same_bran: false,
@@ -223,6 +260,7 @@ pub static RULES: &[RuleSpec] = &[
         requirement: "＞50 mm",
         source: SetSpec::basic(FLANGE_NOUNS, false),
         target: TargetSpec::Set(SetSpec::basic(STRUCTURE_NOUNS, false)),
+        measure: MeasureMode::Surface3D,
         threshold_mm: 50.0,
         op: CmpOp::Gt,
         exclude_same_bran: false,
@@ -239,8 +277,10 @@ pub static RULES: &[RuleSpec] = &[
             include_tube_union: true,
             insulation_filter: InsulationFilter::BareOnly,
             expand_by_insulation: false,
+            name_contains: None,
         },
         target: TargetSpec::SameAsSource,
+        measure: MeasureMode::Surface3D,
         threshold_mm: 50.0,
         op: CmpOp::Gt,
         exclude_same_bran: true,
@@ -257,13 +297,16 @@ pub static RULES: &[RuleSpec] = &[
             include_tube_union: true,
             insulation_filter: InsulationFilter::InsulatedOnly,
             expand_by_insulation: true,
+            name_contains: None,
         },
         target: TargetSpec::Set(SetSpec {
             nouns: PIPE_BODY_NOUNS,
             include_tube_union: true,
             insulation_filter: InsulationFilter::Any,
             expand_by_insulation: true,
+            name_contains: None,
         }),
+        measure: MeasureMode::Surface3D,
         threshold_mm: 50.0,
         op: CmpOp::Gt,
         exclude_same_bran: true,
@@ -277,6 +320,7 @@ pub static RULES: &[RuleSpec] = &[
         requirement: "≥50 mm",
         source: SetSpec::basic(WELD_NOUNS, false),
         target: TargetSpec::Set(SetSpec::basic(SUPPORT_NOUNS, false)),
+        measure: MeasureMode::Surface3D,
         threshold_mm: 50.0,
         op: CmpOp::Gte,
         exclude_same_bran: false,
@@ -290,7 +334,85 @@ pub static RULES: &[RuleSpec] = &[
         requirement: "≥100 mm",
         source: SetSpec::basic(WELD_NOUNS, false),
         target: TargetSpec::Set(SetSpec::basic(WALL_FLOOR_NOUNS, false)),
+        measure: MeasureMode::Surface3D,
         threshold_mm: 100.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: false,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "hyd-003-1",
+        issue: 316,
+        discipline: "水工",
+        title: "阀门手轮外缘之间净距",
+        requirement: "＞100 mm",
+        source: SetSpec::basic(VALVE_NOUNS, false),
+        target: TargetSpec::SameAsSource,
+        measure: MeasureMode::Surface3D,
+        threshold_mm: 100.0,
+        op: CmpOp::Gt,
+        exclude_same_bran: false,
+        dedup_pairs: true,
+    },
+    RuleSpec {
+        id: "hyd-004-1",
+        issue: 317,
+        discipline: "水工",
+        title: "直立/下垂型标准覆盖面积洒水喷头与墙距离",
+        requirement: "≥100 mm",
+        source: SetSpec {
+            nouns: SPRINKLER_NOUNS,
+            include_tube_union: false,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_contains: Some("CPK00492"),
+        },
+        target: TargetSpec::Set(SetSpec::basic(WALL_NOUNS, false)),
+        measure: MeasureMode::Surface3D,
+        threshold_mm: 100.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: false,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "hyd-004-2",
+        issue: 318,
+        discipline: "水工",
+        title: "直立/下垂标准覆盖及扩大覆盖喷头溅水盘与上层楼板底距离",
+        requirement: "75~150 mm",
+        source: SetSpec {
+            nouns: SPRINKLER_NOUNS,
+            include_tube_union: false,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_contains: Some("CPK00492"),
+        },
+        target: TargetSpec::Set(SetSpec::basic(FLOOR_NOUNS, false)),
+        measure: MeasureMode::VerticalAbove { search_mm: 5000.0 },
+        threshold_mm: 75.0,
+        op: CmpOp::Range {
+            min_mm: 75.0,
+            max_mm: 150.0,
+        },
+        exclude_same_bran: false,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "hyd-005",
+        issue: 319,
+        discipline: "水工",
+        title: "管道与楼板顶部（下方）净空",
+        requirement: "≥200 mm",
+        source: SetSpec {
+            nouns: PIPE_NOUNS,
+            include_tube_union: true,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: true,
+            name_contains: None,
+        },
+        target: TargetSpec::Set(SetSpec::basic(FLOOR_NOUNS, false)),
+        measure: MeasureMode::VerticalBelow,
+        threshold_mm: 200.0,
         op: CmpOp::Gte,
         exclude_same_bran: false,
         dedup_pairs: false,
@@ -450,12 +572,83 @@ fn target_bran_of(cand: &RStarBoundingBox, attrs: &dyn ElementAttributes) -> Opt
 }
 
 fn passes(op: CmpOp, measured: f32, threshold: f64) -> bool {
+    let m = measured as f64;
     match op {
-        CmpOp::Gt => (measured as f64) > threshold,
-        CmpOp::Gte => (measured as f64) >= threshold,
-        CmpOp::Lte => (measured as f64) <= threshold,
-        CmpOp::Eq { tol_mm } => ((measured as f64) - threshold).abs() <= tol_mm,
+        CmpOp::Gt => m > threshold,
+        CmpOp::Gte => m >= threshold,
+        CmpOp::Lte => m <= threshold,
+        CmpOp::Eq { tol_mm } => (m - threshold).abs() <= tol_mm,
+        CmpOp::Range { min_mm, max_mm } => m >= min_mm && m <= max_mm,
     }
+}
+
+fn margin_for(op: CmpOp, measured: f32, threshold: f64) -> f32 {
+    match op {
+        CmpOp::Range { min_mm, max_mm } => {
+            if (measured as f64) < min_mm {
+                measured - min_mm as f32
+            } else if (measured as f64) > max_mm {
+                measured - max_mm as f32
+            } else {
+                0.0
+            }
+        }
+        _ => measured - threshold as f32,
+    }
+}
+
+fn xy_overlaps(a: &Aabb, b: &Aabb) -> bool {
+    a.mins.x <= b.maxs.x && a.maxs.x >= b.mins.x && a.mins.y <= b.maxs.y && a.maxs.y >= b.mins.y
+}
+
+fn build_probe(aabb: &Aabb, mode: MeasureMode, probe_r: f32) -> Aabb {
+    match mode {
+        MeasureMode::Surface3D => expand(aabb, probe_r),
+        MeasureMode::VerticalAbove { search_mm } => Aabb::new(
+            Point::new(aabb.mins.x, aabb.mins.y, aabb.maxs.z - 1.0e-3),
+            Point::new(aabb.maxs.x, aabb.maxs.y, aabb.maxs.z + search_mm),
+        ),
+        MeasureMode::VerticalBelow => Aabb::new(
+            Point::new(aabb.mins.x, aabb.mins.y, aabb.mins.z - probe_r),
+            Point::new(aabb.maxs.x, aabb.maxs.y, aabb.mins.z + 1.0e-3),
+        ),
+    }
+}
+
+fn measure_clearance(mode: MeasureMode, source: &Aabb, target: &Aabb) -> Option<f32> {
+    match mode {
+        MeasureMode::Surface3D => Some(spatial_query::aabb_min_distance(source, target)),
+        MeasureMode::VerticalAbove { .. } => {
+            if !xy_overlaps(source, target) || target.maxs.z <= source.maxs.z {
+                return None;
+            }
+            Some((target.mins.z - source.maxs.z).max(0.0))
+        }
+        MeasureMode::VerticalBelow => {
+            if !xy_overlaps(source, target) || target.mins.z >= source.mins.z {
+                return None;
+            }
+            Some((source.mins.z - target.maxs.z).max(0.0))
+        }
+    }
+}
+
+fn matches_name_keyword(refno: RefU64, needle_upper: &str, attrs: &dyn ElementAttributes) -> bool {
+    if attrs
+        .name_of(refno)
+        .is_some_and(|n| n.to_ascii_uppercase().contains(needle_upper))
+    {
+        return true;
+    }
+    for key in ["SPREF", "STEXT", "DESC"] {
+        if attrs
+            .attr_string_of(refno, key)
+            .is_some_and(|v| v.to_ascii_uppercase().contains(needle_upper))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// 解析 `INSU` 属性里的隔热层厚度（mm）；空串、0、非数值（如 `NONE`）返回 `None`。
@@ -509,22 +702,33 @@ fn collect_set_items(
             bran_hint: Some(refno),
         }));
     }
-    if spec.insulation_filter == InsulationFilter::Any && !spec.expand_by_insulation {
+    if spec.insulation_filter == InsulationFilter::Any
+        && !spec.expand_by_insulation
+        && spec.name_contains.is_none()
+    {
         return items;
     }
+    let needle_upper = spec.name_contains.map(str::to_ascii_uppercase);
     let mut filtered = Vec::with_capacity(items.len());
     for mut item in items {
-        let insu_mm = insulation_mm_of(&item, attrs);
-        let keep = match spec.insulation_filter {
-            InsulationFilter::Any => true,
-            InsulationFilter::BareOnly => insu_mm <= 0.0,
-            InsulationFilter::InsulatedOnly => insu_mm > 0.0,
-        };
-        if !keep {
+        if let Some(ref needle) = needle_upper
+            && !matches_name_keyword(item.refno, needle, attrs)
+        {
             continue;
         }
-        if spec.expand_by_insulation && insu_mm > 0.0 {
-            item.aabb = expand(&item.aabb, insu_mm);
+        if spec.insulation_filter != InsulationFilter::Any || spec.expand_by_insulation {
+            let insu_mm = insulation_mm_of(&item, attrs);
+            let keep = match spec.insulation_filter {
+                InsulationFilter::Any => true,
+                InsulationFilter::BareOnly => insu_mm <= 0.0,
+                InsulationFilter::InsulatedOnly => insu_mm > 0.0,
+            };
+            if !keep {
+                continue;
+            }
+            if spec.expand_by_insulation && insu_mm > 0.0 {
+                item.aabb = expand(&item.aabb, insu_mm);
+            }
         }
         filtered.push(item);
     }
@@ -558,6 +762,7 @@ fn evaluate(
     let threshold_f32 = rule.threshold_mm as f32;
     let probe_r = match rule.op {
         CmpOp::Gt => threshold_f32 + 1.0e-3,
+        CmpOp::Range { max_mm, .. } => max_mm as f32 + 1.0e-3,
         _ => threshold_f32,
     };
     let mut violations: Vec<ViolationJson> = Vec::new();
@@ -568,7 +773,7 @@ fn evaluate(
         } else {
             None
         };
-        let probe = expand(&item.aabb, probe_r);
+        let probe = build_probe(&item.aabb, rule.measure, probe_r);
         let mut nearest: Option<(f32, &RStarBoundingBox)> = None;
         for cand in target_tree.locate_intersecting_bounds(&probe) {
             if cand.refno == item.refno {
@@ -582,7 +787,9 @@ fn evaluate(
                     continue;
                 }
             }
-            let d = spatial_query::aabb_min_distance(&item.aabb, &cand.aabb);
+            let Some(d) = measure_clearance(rule.measure, &item.aabb, &cand.aabb) else {
+                continue;
+            };
             if nearest.map_or(true, |(best, _)| d < best) {
                 nearest = Some((d, cand));
             }
@@ -614,7 +821,7 @@ fn evaluate(
             },
             measured_mm: measured,
             threshold_mm: rule.threshold_mm,
-            margin_mm: measured - threshold_f32,
+            margin_mm: margin_for(rule.op, measured, rule.threshold_mm),
             highlight_refnos: vec![item.refno.to_pdms_str(), cand.refno.to_pdms_str()],
         });
     }
@@ -729,6 +936,7 @@ mod tests {
 
     struct StubAttrs {
         brans: HashMap<RefU64, RefU64>,
+        names: HashMap<RefU64, String>,
         attrs: HashMap<(RefU64, &'static str), String>,
     }
 
@@ -736,8 +944,8 @@ mod tests {
         fn dbnum_of(&self, _refno: RefU64) -> Option<u32> {
             Some(1)
         }
-        fn name_of(&self, _refno: RefU64) -> Option<String> {
-            None
+        fn name_of(&self, refno: RefU64) -> Option<String> {
+            self.names.get(&refno).cloned()
         }
         fn branch_root_of(&self, refno: RefU64) -> Option<RefU64> {
             self.brans.get(&refno).copied()
@@ -752,6 +960,7 @@ mod tests {
     fn attrs() -> StubAttrs {
         StubAttrs {
             brans: HashMap::new(),
+            names: HashMap::new(),
             attrs: HashMap::new(),
         }
     }
@@ -992,5 +1201,111 @@ mod tests {
         assert_eq!(parse_insulation_mm("0"), None);
         assert_eq!(parse_insulation_mm("NONE"), None);
         assert_eq!(parse_insulation_mm(""), None);
+    }
+
+    #[test]
+    fn hyd_003_1_valve_handwheel_clearance_strict_gt_100mm_and_deduped() {
+        let rule = select_rules(Some(&["hyd-003-1".to_string()])).0[0];
+        let bad = entries_of(&[
+            bbox(1, "VALV", [0.0, 0.0, 0.0], [50.0, 50.0, 50.0]),
+            bbox(2, "VALV", [150.0, 0.0, 0.0], [200.0, 50.0, 50.0]), // 恰好 100 mm → 严格 ＞100 违规，去重 1 条
+        ]);
+        let res = evaluate(rule, &bad, &HashMap::new(), &attrs());
+        assert_eq!(res.violation_total, 1);
+        assert!((res.violations[0].measured_mm - 100.0).abs() < 1e-3);
+
+        let ok = entries_of(&[
+            bbox(1, "VALV", [0.0, 0.0, 0.0], [50.0, 50.0, 50.0]),
+            bbox(2, "VALV", [151.0, 0.0, 0.0], [200.0, 50.0, 50.0]), // 101 mm → 通过
+        ]);
+        assert_eq!(
+            evaluate(rule, &ok, &HashMap::new(), &attrs()).violation_total,
+            0
+        );
+    }
+
+    #[test]
+    fn hyd_004_1_sprinkler_cpk00492_to_wall_filters_by_item_code() {
+        let rule = select_rules(Some(&["hyd-004-1".to_string()])).0[0];
+        let mut stub = attrs();
+        stub.names.insert(RefU64(1), "/SPR-CPK00492-01".to_string());
+        stub.attrs
+            .insert((RefU64(2), "SPREF"), "/SPEC/cpk00492".to_string());
+        // 非 CPK00492 的仪表距墙仅 20 mm，不应误报
+        stub.names.insert(RefU64(3), "/OTHER-INST-01".to_string());
+
+        let entries = entries_of(&[
+            bbox(1, "INST", [0.0, 0.0, 0.0], [20.0, 20.0, 20.0]), // 距墙 60 mm < 100 → 违规
+            bbox(2, "PCOM", [0.0, 200.0, 0.0], [20.0, 220.0, 20.0]), // 距墙 120 mm ≥ 100 → 通过
+            bbox(3, "INST", [60.0, 400.0, 0.0], [80.0, 420.0, 20.0]), // 非喷头 → 过滤掉
+            bbox(10, "WALL", [80.0, -50.0, 0.0], [100.0, 100.0, 3000.0]),
+            bbox(11, "WALL", [140.0, 150.0, 0.0], [160.0, 300.0, 3000.0]),
+            bbox(12, "WALL", [100.0, 350.0, 0.0], [120.0, 450.0, 3000.0]),
+        ]);
+        let res = evaluate(rule, &entries, &HashMap::new(), &stub);
+        assert_eq!(res.source_items, 2);
+        assert_eq!(res.violation_total, 1);
+        assert_eq!(res.violations[0].source.refno, RefU64(1));
+        assert!((res.violations[0].measured_mm - 60.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn hyd_004_2_sprinkler_to_upper_slab_checks_both_75_and_150_bounds() {
+        let rule = select_rules(Some(&["hyd-004-2".to_string()])).0[0];
+        let mut stub = attrs();
+        for id in [1u64, 2, 3] {
+            stub.names.insert(RefU64(id), format!("/CPK00492-{id}"));
+        }
+        // 上层楼板底 z = 3000，厚度 200（3000..3200）
+        // 喷头 1 顶 z = 2950 → 距板底 50 mm < 75（过近违规，margin = -25）
+        // 喷头 2 顶 z = 2900 → 距板底 100 mm ∈ [75, 150]（通过）
+        // 喷头 3 顶 z = 2780 → 距板底 220 mm > 150（过远违规，margin = +70）
+        // 下方楼板 z = 0..200 不应被当成上层楼板
+        let entries = entries_of(&[
+            bbox(1, "INST", [0.0, 0.0, 2900.0], [50.0, 50.0, 2950.0]),
+            bbox(2, "INST", [200.0, 0.0, 2850.0], [250.0, 50.0, 2900.0]),
+            bbox(3, "INST", [400.0, 0.0, 2730.0], [450.0, 50.0, 2780.0]),
+            bbox(
+                10,
+                "FLOOR",
+                [-100.0, -100.0, 3000.0],
+                [600.0, 200.0, 3200.0],
+            ),
+            bbox(11, "FLOOR", [-100.0, -100.0, 0.0], [600.0, 200.0, 200.0]),
+        ]);
+        let res = evaluate(rule, &entries, &HashMap::new(), &stub);
+        assert_eq!(res.violation_total, 2);
+        assert_eq!(res.violations[0].source.refno, RefU64(1));
+        assert!((res.violations[0].measured_mm - 50.0).abs() < 1e-3);
+        assert!((res.violations[0].margin_mm - (-25.0)).abs() < 1e-3);
+        assert_eq!(res.violations[1].source.refno, RefU64(3));
+        assert!((res.violations[1].measured_mm - 220.0).abs() < 1e-3);
+        assert!((res.violations[1].margin_mm - 70.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn hyd_005_pipe_to_lower_floor_top_ignores_upper_ceiling_and_non_overlapping_slab() {
+        let rule = select_rules(Some(&["hyd-005".to_string()])).0[0];
+        // 下方楼板顶 z = 1000（800..1000），上方楼板底 z = 1350（1350..1550）
+        // 管 1 底 z = 1150 → 距下方楼板顶 150 mm < 200（违规）
+        // 管 2 底 z = 1220、顶 z = 1300 → 距下方楼板顶 220 mm ≥ 200（通过；尽管距上方楼板仅 50 mm！）
+        // 管 3 底 z = 1050 但在 XY 上不覆盖下方楼板 → 不误判
+        let entries = entries_of(&[
+            bbox(1, "TUBE", [0.0, 0.0, 1150.0], [100.0, 50.0, 1200.0]),
+            bbox(2, "TUBE", [200.0, 0.0, 1220.0], [300.0, 50.0, 1300.0]),
+            bbox(3, "TUBE", [800.0, 0.0, 1050.0], [900.0, 50.0, 1100.0]),
+            bbox(10, "FLOOR", [-100.0, -100.0, 800.0], [500.0, 200.0, 1000.0]),
+            bbox(
+                11,
+                "FLOOR",
+                [-100.0, -100.0, 1350.0],
+                [500.0, 200.0, 1550.0],
+            ),
+        ]);
+        let res = evaluate(rule, &entries, &HashMap::new(), &attrs());
+        assert_eq!(res.violation_total, 1);
+        assert_eq!(res.violations[0].source.refno, RefU64(1));
+        assert_eq!(res.violations[0].target.refno, RefU64(10));
+        assert!((res.violations[0].measured_mm - 150.0).abs() < 1e-3);
     }
 }
