@@ -373,6 +373,11 @@ pub mod site_paths {
     pub fn watchdog_json(root: &Path) -> PathBuf {
         root.join("run").join("gui").join("watchdog.json")
     }
+
+    /// `<站点根>\run\gui\collab.json`：这个站点上的协同组定义（规范 046）。不存密钥。
+    pub fn collab_json(root: &Path) -> PathBuf {
+        root.join("run").join("gui").join("collab.json")
+    }
 }
 
 /// 从 `agent.toml` 现读模拟升级测试开关（只在 mock 下有效，运行中改了下一个任务就生效）。

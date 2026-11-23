@@ -16,6 +16,7 @@
 - 2026-11-21 文档追上实现（`schema` 仍是 1，接口没动）：升级签名照 `73ea7e28e`（2026-11-16）的做法写清——有升级密钥才验，没有时看 `[upgrade] require_key`，缺省 `false` 只凭令牌（第 1 节的鉴权和 403、第 2 节和第 5 节表里的「要签名」、5.1 第 6 条、6.8、6.9、第 9 节第 28 条）；6.12 补上免令牌模式下带站点路径的说法；6.4 和第 1 节的 403 写明路径不在 `browse_roots` 里时用的错误码；6.10 写明整包升级以后免令牌还留不留。
 - 2026-11-22 只加（`schema` 仍是 1，Spec 045）：服务守护——快照多一节可缺省的 `watchdog`（3.3）；新端点 `GET` / `PUT /v1/watchdog`、`POST /v1/watchdog/resume`（6.13）；能力名 `watchdog.v1`（3.2）；审计动作 `watchdog.set`、`watchdog.resume`、`watchdog.restart`、`watchdog.pause`（第 7 节）；模拟故障多 `database_exit`、`backend_exit`、`frontend_exit`、`rs_server_start_fail`（6.6）；夹具多一份 `watchdog.json`。这一组名字照规范附录 A，动手前列给用户看过、照现在的写，规范 045 验收以后定稿。
 - 2026-11-22 定稿（Spec 045，检查点 G）：服务守护这一组名字在规范里原来标的是「提议」（附录 A）——6.13 的路径、类型名、字段和取值，能力名 `watchdog.v1`，审计动作 `watchdog.*`，模拟故障名，夹具 `watchdog.json`。成功标准逐条对过（`specs\045-deploy-dash-service-watchdog\acceptance\success-criteria.md`；守护在本机的沙盒安装上验过，见同目录的 `watchdog-report.md`），用户确认照现在的名字定稿，一个没改；6.13 和上面那条修改记录反引号里的名字，一共 100 个，逐个到 proto、代理、面板和网页的源码里找过，都找得到。从此和别的部分一样守上面那条规矩，只加不改。开机自启要重启机器的那部分验收还没做，它不碰协议。同一天第 7 节的安装类子命令补上 `install-boot-start`（和另外三个一样缺省只打印、加 `--apply` 才执行），接口没动。
+- 2026-11-23 定稿（Spec 046）：异地协同——`SiteSummary` 多可缺省的 `code`（6.12）；能力名 `collab.v1`、`broker.v1`（3.2）；`/v1/collab/*` 转发、`/v1/collab/group`、`/v1/broker/*`（6.14）；错误码 `collab_unsupported`、`broker_not_installed`、`broker_port_taken`；夹具 `collab-forward.json`、`collab-group.json`、`collab-group-put.json`、`broker-status.json`、`broker-start.json`、`broker-account-put.json`、`broker-account-delete.json`。名字以规范 046 第 8.3 节为准。
 - 文中主机一律写 `<服务器地址>`，没有真实地址、口令、令牌。
 
 ---
@@ -50,10 +51,10 @@
 | 403 | 升级/推包被拒绝：要求密钥（`require_key = true`）而未生成升级密钥（`upgrade_disabled`）、指纹不匹配（`upgrade_key_mismatch`）、随机数失效（`upgrade_nonce`）、签名错误（`upgrade_signature`）、渠道或 `dirty` 策略拒绝（`channel_refused`）；读盘的路径不在 `browse_roots` 里（`/v1/fs/probe`、`/v1/e3d/*`，错误码是 `bad_request`，见 6.4） |
 | 404 | 没有这个端点 / 任务（`not_found`）；非 mock 身份下的 `/v1/debug/*` 也是 404；会话不存在或过期（`session_state`）；内容不在清单中（`not_in_manifest`）；带站点的路径里没有这个站点（`site_not_found`，6.12） |
 | 405 | 端点在、方法不对（`method_not_allowed`），带 `Allow` |
-| 409 | 忙（`busy`，带 `busy_job_id`）、危险操作没带 `confirm`（`confirm_required`）、有服务在跑或状态未就绪不许改配置（`services_running`）、后端没在跑（`backend_down`）、后端拒绝（`rejected`）、非发布包（`not_managed`）、会话状态不符（`session_state`）、分块偏移不匹配（`offset_mismatch`，同时返回 `have` 与 `ErrorBody` 字段）、无备份可回滚（`nothing_to_rollback`）、代理种类不匹配（`agent_kind_mismatch`）；新建站点被拒绝：重名（`site_exists`）、工程代号被用了（`site_code_taken`）、端口冲突（`site_port_conflict`）、文件夹已经在了（`site_dir_exists`）、正在升级或换回（`upgrading`，带 `busy_job_id`），见 6.12.1；已有的站点改配置被拒绝：端口撞了别的站点（`site_port_conflict`）、工程名或工程代号和别的站点重了（`site_exists`、`site_code_taken`）、建好的站点换工程名（`site_name_readonly`），见 6.12.2 |
+| 409 | 忙（`busy`，带 `busy_job_id`）、危险操作没带 `confirm`（`confirm_required`）、有服务在跑或状态未就绪不许改配置（`services_running`）、后端没在跑（`backend_down`）、后端拒绝（`rejected`）、非发布包（`not_managed`）、会话状态不符（`session_state`）、分块偏移不匹配（`offset_mismatch`，同时返回 `have` 与 `ErrorBody` 字段）、无备份可回滚（`nothing_to_rollback`）、代理种类不匹配（`agent_kind_mismatch`）；新建站点被拒绝：重名（`site_exists`）、工程代号被用了（`site_code_taken`）、端口冲突（`site_port_conflict`）、文件夹已经在了（`site_dir_exists`）、正在升级或换回（`upgrading`，带 `busy_job_id`），见 6.12.1；已有的站点改配置被拒绝：端口撞了别的站点（`site_port_conflict`）、工程名或工程代号和别的站点重了（`site_exists`、`site_code_taken`）、建好的站点换工程名（`site_name_readonly`），见 6.12.2；异地协同：发布包里没有 mosquitto（`broker_not_installed`）、broker 端口被别的进程占着（`broker_port_taken`）、还没有 broker 账号就启动（`rejected`）、组定义的 `expect_rev` 对不上（`rejected`），见 6.14 |
 | 411 / 413 / 431 | 分块请求体 / 体太大 / 头太大 |
 | 422 | 升级分块收齐但 SHA-256 校验失败（`hash_mismatch`），服务端会删除 `.part` |
-| 501 | 这一版不支持（`not_supported`）：后端不支持单独停服务时，或非可安全中断阶段的取消任务；只对默认站点开放的接口带着别的站点来（6.12）；只管默认站点一个的代理收到新建站点的两个接口（6.12.1） |
+| 501 | 这一版不支持（`not_supported`）：后端不支持单独停服务时，或非可安全中断阶段的取消任务；只对默认站点开放的接口带着别的站点来（6.12）；只管默认站点一个的代理收到新建站点的两个接口（6.12.1）；后端没有异地协同（`collab_unsupported`，6.14） |
 | 503 | 代理刚起、还没有第一份快照（`not_ready`） |
 | 504 | `/v1/fs/probe` 5 秒没探完（掉线的网络盘）；`/v1/e3d/projects` 10 秒、`/v1/e3d/mdbs` 60 秒没读完 |
 | 507 | 磁盘空间不足（`disk_full`）：升级放不下，或者新建站点时拷不下一份程序 |
@@ -66,7 +67,7 @@
 { "schema": 1, "agent_version": "0.1.0", "error": "busy", "message": "另一个任务（17）在跑，等它结束再操作", "busy_job_id": 17 }
 ```
 
-`error` 取值见 `deploy_dash_proto::error_code`（`unauthorized`、`bad_request`、`not_found`、`method_not_allowed`、`busy`、`confirm_required`、`services_running`、`backend_down`、`rejected`、`payload_too_large`、`headers_too_large`、`not_supported`、`not_ready`、`internal`）、`deploy_dash_proto::upgrade_error_code`（`upgrade_disabled`、`upgrade_key_mismatch`、`upgrade_nonce`、`upgrade_signature`、`channel_refused`、`bad_manifest`、`not_managed`、`session_state`、`not_in_manifest`、`offset_mismatch`、`hash_mismatch`、`disk_full`、`nothing_to_rollback`、`agent_kind_mismatch`）及 `deploy_dash_proto::site_error_code`（`site_not_found`、`site_exists`、`site_code_taken`、`site_port_conflict`、`site_dir_exists`、`site_name_invalid`、`site_path_too_long`、`upgrading`、`site_name_readonly`，另有和升级共用的 `disk_full`、`not_managed`；见 6.12、6.12.1、6.12.2）。`message` 是给人看的中文，可以直接显示。`409 offset_mismatch` 同时返回 `ErrorBody` 字段和 `UpgradeBlobAck` 字段（`have`、`complete`、`sha256`、`schema`、`agent_version`）。〔出入〕设计稿 409 的体只有 `{ "busy_job_id" }`，这里统一成 `ErrorBody`。
+`error` 取值见 `deploy_dash_proto::error_code`（`unauthorized`、`bad_request`、`not_found`、`method_not_allowed`、`busy`、`confirm_required`、`services_running`、`backend_down`、`rejected`、`payload_too_large`、`headers_too_large`、`not_supported`、`not_ready`、`internal`、`collab_unsupported`、`broker_not_installed`、`broker_port_taken`）、`deploy_dash_proto::upgrade_error_code`（`upgrade_disabled`、`upgrade_key_mismatch`、`upgrade_nonce`、`upgrade_signature`、`channel_refused`、`bad_manifest`、`not_managed`、`session_state`、`not_in_manifest`、`offset_mismatch`、`hash_mismatch`、`disk_full`、`nothing_to_rollback`、`agent_kind_mismatch`）及 `deploy_dash_proto::site_error_code`（`site_not_found`、`site_exists`、`site_code_taken`、`site_port_conflict`、`site_dir_exists`、`site_name_invalid`、`site_path_too_long`、`upgrading`、`site_name_readonly`，另有和升级共用的 `disk_full`、`not_managed`；见 6.12、6.12.1、6.12.2）。`message` 是给人看的中文，可以直接显示。`409 offset_mismatch` 同时返回 `ErrorBody` 字段和 `UpgradeBlobAck` 字段（`have`、`complete`、`sha256`、`schema`、`agent_version`）。〔出入〕设计稿 409 的体只有 `{ "busy_job_id" }`，这里统一成 `ErrorBody`。
 
 ### 1.3 游标（日志、提示、任务输出共用）
 
@@ -133,6 +134,11 @@
 | `POST /v1/watchdog/resume` | 恢复一个暂停了自动重启的服务（6.13）〔新增〕 | `WatchdogResponse` | — |
 | `POST /v1/debug/fault` | 注入故障（**只 mock**） | `DebugResponse` | `debug-fault.json`（请求）、`debug-response.json` |
 | `POST /v1/debug/fixture` | 切固定场景（**只 mock**）〔新增〕 | `DebugResponse` | `debug-fixture.json`（请求） |
+| `GET /v1/collab/status` 等 | 异地协同：转给本机后端（6.14）〔新增〕 | `CollabForward` | `collab-forward.json` |
+| `GET` / `PUT` / `DELETE /v1/collab/group` | 协同组定义，落在站点上（6.14）〔新增〕 | JSON（`group` 是 `CollabGroup`） | `collab-group.json`、`collab-group-put.json`（请求） |
+| `GET /v1/broker/status` | 这台机器上的 mosquitto（6.14）〔新增〕 | `BrokerStatus` | `broker-status.json` |
+| `POST /v1/broker/start`、`POST /v1/broker/stop` | 拉起 / 停下 broker（6.14）〔新增〕 | `BrokerStatus` | `broker-start.json`（start 的请求） |
+| `GET` / `PUT` / `DELETE /v1/broker/accounts` | broker 账号（6.14）〔新增〕 | JSON | `broker-account-put.json`、`broker-account-delete.json`（请求） |
 
 错误体样例：`error-busy.json`、`error-unauthorized.json`。路径常量：`deploy_dash_proto::paths::*`。
 
@@ -156,7 +162,7 @@
 
 `AgentInfo`：`agent`、`instance`（这次运行的标识，`<启动时刻>-<进程号>`；变了 = 代理重启过）、`name`、`root`、`stack_version`、`agent_started_at`、`listen`（实际在听的地址）、`caps`、`backend`（「真实服务（stack）」/「模拟数据」，同 `StackDriver::source_label`）、`mock`。
 
-`caps` 现有：`status.long_poll`、`status.summary`、`logs`、`logs.wait`、`notices`、`jobs`、`jobs.output`、`jobs.cancel`、`queue`、`dbnums`、`rooms`（有 `GET /v1/rooms`；给不给得出清单看那个端点答复里的 `state`，见 6.11）、`config`、`config.project`、`config.services`、`services.versions`、`services.push`、`fs.probe`、`refresh`、`upgrade.v1`、`upgrade.skip_installed`（收升级清单时只要这次要换、盘上又没有的内容，现状里多给 `installed_sha256`、`release_json_sha256`，见 `docs/UPGRADE-DESIGN.md` 4.1、4.4）；当后端支持单服务停起时含 `jobs.stop_single`；mock 身份另有 `debug.fault`、`debug.fixture`；管得了多个站点的代理另有 `sites.v1`（6.12）；有服务守护的代理另有 `watchdog.v1`（6.13，每个站点都报）。老面板据此知道新代理多了什么。
+`caps` 现有：`status.long_poll`、`status.summary`、`logs`、`logs.wait`、`notices`、`jobs`、`jobs.output`、`jobs.cancel`、`queue`、`dbnums`、`rooms`（有 `GET /v1/rooms`；给不给得出清单看那个端点答复里的 `state`，见 6.11）、`config`、`config.project`、`config.services`、`services.versions`、`services.push`、`fs.probe`、`refresh`、`upgrade.v1`、`upgrade.skip_installed`（收升级清单时只要这次要换、盘上又没有的内容，现状里多给 `installed_sha256`、`release_json_sha256`，见 `docs/UPGRADE-DESIGN.md` 4.1、4.4）；当后端支持单服务停起时含 `jobs.stop_single`；mock 身份另有 `debug.fault`、`debug.fixture`；管得了多个站点的代理另有 `sites.v1`（6.12）；有服务守护的代理另有 `watchdog.v1`（6.13，每个站点都报）；有异地协同转发的代理另有 `collab.v1`（6.14，每个站点都报）；托管 mosquitto 的代理另有 `broker.v1`（6.14，只在默认站点的 `/v1/info` 报，带着别的站点来问时拿掉）。老面板据此知道新代理多了什么。
 
 ### 3.3 `GET /v1/status?since=<seq>&summary=0|1`
 
@@ -474,6 +480,7 @@
 | `ports` | `{ database, backend, rs_server, frontend }`：配置里写的端口，服务没启用也列出来；读不到这个站点的配置是 `null` |
 | `version` | 这个站点装的程序版本（它自己那份 `release.json` 里的 `version`）；不知道是空串 |
 | `services` | `{ enabled, ok }`：启用了几个服务、其中几个正常（按代理最近一次采到的状态）；还没采到是 `null`，不是 0 |
+| `code` | 工程参数里的工程代号，原样（不改大小写）。读不到或没填是空串；空串不写出这个键，老清单往返不变，新客户端按缺省读成空串（Spec 046） |
 
 `/v1/sites` 认 `GET`（读清单）和 `POST`（新建站点，6.12.1），其余方法 405 并带 `Allow: GET, POST`。读清单不改任何站点的状态序号。
 
@@ -647,14 +654,68 @@ Spec 045。stack 管的服务被外部关掉（记录还在、进程没了：`st
 
 ---
 
+### 6.14 异地协同：`/v1/collab/*`、`/v1/collab/group`、`/v1/broker/*`〔新增，2026-11-23 定稿〕
+
+规范 046 第 8.3 节。两样能力：
+
+- `collab.v1`（`CAP_COLLAB`）：代理有 `/v1/collab/*`（含组定义）。带站点、不带站点的 `/v1/info` 都报。有它只说明代理会转发，后端编没编协同看 `/v1/collab/status` 的结果。
+- `broker.v1`（`CAP_BROKER`）：代理有 `/v1/broker/*`。机器级，只在默认站点的 `/v1/info` 报（和升级那一组一样，带着别的站点来问时从 `caps` 里拿掉）。装没装 mosquitto 看 `GET /v1/broker/status` 的 `installed`，不看这项。
+
+路径照 6.12：不带站点是默认站点，带站点是 `/v1/sites/<名字>/collab/…`。都要令牌。`/v1/broker/*` **只认不带站点的路径**；`/v1/sites/<名字>/broker/…` 回 404 `not_found`，不管那个站点在不在。CBA 下载不经代理。
+
+**转发**（`CollabForward`：`{ schema, agent_version, site, data }`，`data` 是后端正文原样；`site` 是站点名，默认站点还没配置时是空串）。代理把请求转到 `127.0.0.1:<该站点后端端口>` 的同名路径，查询串只在收件箱列表上原样带上。
+
+| 代理 | 后端 | 超时 | 审计 |
+|---|---|---|---|
+| `GET /v1/collab/status` | `GET /api/v1/collab/status` | 10 秒 | — |
+| `GET /v1/collab/config` | `GET /api/v1/collab/config` | 10 秒 | — |
+| `PUT /v1/collab/config` | `PUT /api/v1/collab/config` | 10 秒 | `collab.config`（`check_only` 不记） |
+| `DELETE /v1/collab/config` | `DELETE /api/v1/collab/config` | 30 秒 | `collab.leave` |
+| `POST /v1/collab/activate` | `POST /api/v1/collab/activate` | 120 秒 | `collab.activate` |
+| `POST /v1/collab/stop` | `POST /api/v1/collab/stop` | 30 秒 | `collab.stop` |
+| `GET /v1/collab/peers` | `GET /api/v1/collab/peers` | 10 秒 | — |
+| `GET /v1/collab/doctor` | `GET /api/v1/collab/doctor` | 30 秒 | — |
+| `POST /v1/collab/test-broker` | `POST /api/v1/collab/test-broker` | 15 秒 | — |
+| `GET /v1/collab/inbox` | `GET /api/v1/collab/inbox`（查询串原样） | 10 秒 | — |
+| `POST /v1/collab/inbox/<id>/retry` | `POST /api/v1/collab/inbox/<id>/retry` | 10 秒 | `collab.inbox_retry` |
+| `POST /v1/collab/push` | `POST /api/v1/collab/push` | 10 秒 | `collab.push` |
+| `POST /v1/collab/pull` | `POST /api/v1/collab/pull` | 30 秒 | `collab.pull` |
+
+成功是上面的信封。失败是 `ErrorBody`：快照里后端没在跑 → 409 `backend_down`（「后端未运行」）；后端对协同接口回 404 且 `code` 不是 `collab.` 开头（没编特性或版本太旧）→ 501 `collab_unsupported`（「后端版本不支持异地协同」）；后端 4xx → 原状态码、原 `code`、原 `message`，`detail` 接在 `message` 末尾（`（字段 broker.port：…）`，只有 `param` 时是 `（参数 …）`）；后端 5xx、连不上、超时 → 502 `internal`。`PUT` / `DELETE /v1/collab/config`、`POST /v1/collab/activate`、`POST /v1/collab/stop` 在有任务跑着时回 409 `busy`（带 `busy_job_id`）。请求体上限 64 KiB。
+
+`collab.config` 的 `args` 只记 `{ group_id, location, location_dbs, broker_host, broker_port, password_set, shared_secret_set, check_only }`。口令和共享密钥原样转给后端，不进日志、不进审计、不进 `collab.json`。模拟站点（`mock`）用内存里的一份假实现答同一组路由，走查不连真后端。
+
+**组定义**落在 `<站点根>\run\gui\collab.json`（`CollabGroup`），代理只读写这个文件。`GET` 回 `{ schema, agent_version, site, group }`，文件不在时 `group` 是 `null`；读不懂时 `group` 仍是 `null`，并多一个 `parse_error`。`PUT` 的请求是 `PutGroupRequest`：`{ group, expect_rev }`。`expect_rev` 不是 `null` 且和文件里的 `rev` 不同 → 409 `rejected`，`message` 里带现有 `rev`。代理不自己改 `rev`。带 `password`、`shared_secret`、`token` 任何一个键（任意层级）→ 400 `bad_request`。还要过：`schema` 是 1，`group_id` 和各 `location` 合标识格式（`^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`），`location` 不分大小写互不相同，各成员的 `location_dbs` 内部不重复、成员之间两两不相交且每项在 1–2147483647，`members` 非空，工程代号、broker 主机、端口、用户名都有。不过 → 400 `bad_request`。写盘先写临时文件再改名。审计 `collab.group`（`args` 是 `{ group_id, rev, members }`）。`DELETE` 回 `{ removed }`，审计 `collab.group_delete`。
+
+**broker** 是安装根上的一个 mosquitto，不是某个站点的。程序在 `<安装根>\bin\mosquitto\`（`mosquitto.exe`、`mosquitto_passwd.exe`）。配置、口令文件、ACL、持久化在 `<安装根>\run\broker\`（`mosquitto.conf`、`passwd`、`acl`、`data\`、`broker.json`），日志在 `<安装根>\logs\broker.log`。这几处升级不覆盖。`broker.json` 记 `{ schema, desired, bind, port, accounts, pid, started_at, started_ticks, last_error }`，没有口令。`desired` 是 `running` 或 `stopped`。
+
+| 方法 | 路径 | 请求 | 应答 | 审计 |
+|---|---|---|---|---|
+| `GET` | `/v1/broker/status` | — | `BrokerStatus` | — |
+| `POST` | `/v1/broker/start` | `BrokerStartRequest`：`port`、`bind` 都可不写，缺省取 `broker.json`，再缺省 1883、`0.0.0.0` | `BrokerStatus` | `broker.start`（`args` 是 `{ port, bind }`） |
+| `POST` | `/v1/broker/stop` | — | `BrokerStatus`；`desired` 记 `stopped`，代理重启后不再拉起 | `broker.stop` |
+| `GET` | `/v1/broker/accounts` | — | `{ schema, agent_version, accounts }` | — |
+| `PUT` | `/v1/broker/accounts` | `PutBrokerAccountRequest`：`{ group_id, password }` | `{ schema, agent_version, username, created, reloaded }` | `broker.account`（只记 `group_id`、`created`） |
+| `DELETE` | `/v1/broker/accounts` | `DeleteBrokerAccountRequest`：`{ group_id }` | `{ removed, reloaded }` | `broker.account_delete` |
+
+账号名是 `collab-<group_id>`，全组成员共用。口令少于 16 个字符 → 400 `bad_request`。`group_id` 不合标识格式 → 400 `bad_request`。没装 mosquitto → 409 `broker_not_installed`。一个账号都没有就 `POST /v1/broker/start` → 409 `rejected`（「先建账号」）。端口被别的进程占着 → 409 `broker_port_taken`，`message` 里带占用者的 pid 和程序名。已经在跑、端口和绑定都没变：幂等，回现状。建或改账号时重写口令文件（`mosquitto_passwd`）和 ACL；broker 正在跑就重启它让配置生效（`reloaded: true`），重启失败 → 500 `internal`（账号已经写入）。ACL 每个账号三行、此外什么都没有：`user collab-<group_id>`、`topic readwrite Sync/E3d/<group_id>`、`topic readwrite Sync/E3d/<group_id>/#`。配置里 `allow_anonymous false`，并打开持久化。
+
+`BrokerStatus` 的 `firewall.command` 是一条 `netsh advfirewall firewall add rule`（规则名 `AiosCollabBroker-<端口>`），给管理员复制。代理不执行。`port_owner` 只在端口被**别的**进程占着时有 `{ pid, name }`，自己的 broker 占着是 `null`。`version` 是 mosquitto 自报的版本；没装是空串。
+
+代理启动时：`desired = running` 且记的进程不在（pid 加上启动时间对不上，或程序名不是 `mosquitto.exe`）就拉起。失败写 `last_error`，之后每 60 秒再试一次，同一种失败不反复记日志。整包升级换文件前停掉这个进程（不改 `desired`），换完或换回之后按 `desired` 拉起。broker 进程和代理不是父子关系，代理退出不影响它。
+
+老代理没有这些路径（404 `not_found`），`caps` 里也没有 `collab.v1` / `broker.v1`。
+
+---
+
 ## 7. 安全（服务端）
 
 - **监听**：`<根>\run\gui\agent.toml` 的 `listen`，**缺省 `127.0.0.1:8600`**；远程要显式改成 `0.0.0.0:8600` 或某块网卡的地址（命令行 `--listen` 优先）。端口不许在保护名单里（本机已知别人的端口 + stack.toml `[guard] protect_ports`）。按安装根取名的单实例互斥量，一次拿两个：`Global\AiosDeployDashAgent-<根路径 SHA-256 前 16 位>`（整台机器一个，开机时起在会话 0 的代理和登录后起的互相看得见）和同一哈希的 `Local\…`（老代理只认它，升级交接时新老互相认得）；拿不全就都放，打开时被拒绝访问也算已占。第二个实例退出码 2。
 - **防火墙、登录自启、开机自启**（安装类子命令，不过网）：`open-firewall`、`install-autostart`、`install-boot-start`、`uninstall-autostart` **缺省只打印**要执行的命令（`--dry-run` 同义），加 `--apply` 才执行。`open-firewall` 的规则只放入站 TCP 本端口、只限代理的 exe、只在 Domain / Private，对方地址缺省本网段 `remoteip=localsubnet`；`--remote-ip <网段>` 可以换成具体的地址、网段、范围，`any`、`/0`、比 IPv4 /8（IPv6 /7）还宽的都不收——没有「不限地址」。
 - **令牌**：第一次起来时生成（32 字节系统随机数，base64url 不带 `=`，43 个字），写 `<根>\run\gui\agent.token`：先建空文件、把它的权限表整个换成「不继承、只有当前账户一条 `(F)`」（`SetNamedSecurityInfoW`；文件上原来直接写着的别人的权限也一并换掉。拿不到当前账户的 SID 时退回 `icacls /inheritance:r /grant:r <账户名>:(F)`，这时直接写着的条目去不掉），再写内容、改名就位〔出入：设计写 `:R`；这里给当前账户 `(F)`，换令牌要改写文件；别的账户一样没有任何权限〕。内存里只留 SHA-256，比较是常量时间（`subtle`）。令牌文件换了（`rotate-token`）代理自己重读，旧令牌立刻 401。令牌不进日志、不进审计、`Debug` 打成 `••••`。
 - **401**：按来源 IP 轻量令牌桶限流（桶内短延迟、超阈值后立即拒绝不阻塞连接槽位），记审计（刷屏时每 20 次记一次）。
-- **审计**：`<根>\logs\gui\agent-audit.jsonl`，一行一个 JSON `{ t, from_ip, client, action, args, job_id, confirm, result }`；满 10 MB 改名 `.1`（盖掉旧的 `.1`）。请求是带着某个登记的站点来的（6.12），`client` 后面多一个 `site`（登记的名字）；对默认站点的操作没有这一项，写出来和只有一个站点时一样。`action`：`job.<kind>`（含被 400 / 409 / 501 挡下的，`result` 写原因）、`job.cancel`、`queue.pause` / `queue.resume`、`debug.fault` / `debug.fixture`、`auth.401`、`site.default_only`（只对默认站点开放的写接口被带着别的站点来调，`args` 是方法和路径）、`site.create`（新建站点，含被拒绝的，`result` 写原因；`args` 见 6.12.1）、`watchdog.set` / `watchdog.resume`（服务守护的开关和恢复，见 6.13）；服务守护自己动手的 `watchdog.restart`、`watchdog.pause` 不是哪个请求来的，`from_ip` 写 `local`、`client` 写「守护」（6.13）。`args` 是请求里的 `args`（没有口令：新建站点只记给没给口令）。
-- **能做的事的上限**：只会把白名单命令交给后端（第 5 节那张表）、读白名单文件、探路径（不列目录）、转发队列开关。没有「执行任意命令」「读任意文件」「写任意配置」的接口。
+- **审计**：`<根>\logs\gui\agent-audit.jsonl`，一行一个 JSON `{ t, from_ip, client, action, args, job_id, confirm, result }`；满 10 MB 改名 `.1`（盖掉旧的 `.1`）。请求是带着某个登记的站点来的（6.12），`client` 后面多一个 `site`（登记的名字）；对默认站点的操作没有这一项，写出来和只有一个站点时一样。`action`：`job.<kind>`（含被 400 / 409 / 501 挡下的，`result` 写原因）、`job.cancel`、`queue.pause` / `queue.resume`、`debug.fault` / `debug.fixture`、`auth.401`、`site.default_only`（只对默认站点开放的写接口被带着别的站点来调，`args` 是方法和路径）、`site.create`（新建站点，含被拒绝的，`result` 写原因；`args` 见 6.12.1）、`watchdog.set` / `watchdog.resume`（服务守护的开关和恢复，见 6.13）、`collab.config` / `collab.leave` / `collab.activate` / `collab.stop` / `collab.inbox_retry` / `collab.push` / `collab.pull` / `collab.group` / `collab.group_delete`、`broker.start` / `broker.stop` / `broker.account` / `broker.account_delete`（异地协同，见 6.14；`collab.config` 在 `check_only` 时不记，`broker.account` 只记 `group_id` 和 `created`）；服务守护自己动手的 `watchdog.restart`、`watchdog.pause` 不是哪个请求来的，`from_ip` 写 `local`、`client` 写「守护」（6.13）。`args` 是请求里的 `args`（没有口令：新建站点只记给没给口令；协同的口令和共享密钥不进审计）。
+- **能做的事的上限**：只会把白名单命令交给后端（第 5 节那张表）、读白名单文件、探路径（不列目录）、转发队列开关、把 `/v1/collab/*` 转到本机后端、按 6.14 读写组定义和托管安装根里的 mosquitto。没有「执行任意命令」「读任意文件」「写任意配置」的接口。防火墙仍只给命令、不代办。
 - 代理自己的日志：`<根>\logs\gui\agent.log`（满 10 MB 改名 `.1`），也进 `agent` 日志来源。
 
 ---

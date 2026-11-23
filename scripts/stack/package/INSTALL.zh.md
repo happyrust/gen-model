@@ -304,6 +304,12 @@
 
 每个文件的校验值、完整的版本信息在安装文件夹里的 `release.json`。
 
+### 异地协同的 broker（有 `bin\mosquitto` 才有）
+
+有的包在 `bin\mosquitto\` 里带了 Windows 版 Eclipse Mosquitto（`mosquitto.exe`、`mosquitto_passwd.exe` 和配套的 DLL）。许可证是 EPL-2.0 和 BSD-3，原文在同一目录的 `epl-v20`、`edl-v10`、`NOTICE.md`。部署代理用它做异地协同的消息中转：配置、口令文件和保留的消息在 `run\broker\`，日志在 `logs\broker.log`。升级覆盖程序时不碰这两处。
+
+代理只在界面上给出放行入站端口的命令（规则名 `AiosCollabBroker-<端口>`），不替你改防火墙。没有 `bin\mosquitto` 的包照常用，只是不能在这台机器上当协同的 broker。
+
 {{COMPONENTS}}
 
 ### 这一版带上了、和没带上的修复

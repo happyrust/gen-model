@@ -65,6 +65,10 @@ pub struct SiteSummary {
     pub version: String,
     /// 启用了几个服务、几个正常；还没采到这个站点的状态（代理刚起，或者文件夹不在了）是 `null`。
     pub services: Option<SiteServiceCount>,
+    /// 工程参数里的工程代号，原样（不改大小写）。读不到或没填是空串。
+    /// 空串不写出这个键：老的站点清单夹具往返不变，新客户端按缺省读成空串。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub code: String,
 }
 
 /// `GET /v1/sites`：这台机器上的站点。默认站点排第一条，其余按登记的先后。

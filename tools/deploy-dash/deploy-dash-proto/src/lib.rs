@@ -13,6 +13,7 @@
 pub use serde;
 pub use serde_json;
 
+mod collab;
 mod common;
 mod jobs;
 mod level;
@@ -24,6 +25,7 @@ mod status;
 mod upgrade;
 mod watchdog;
 
+pub use collab::*;
 pub use common::*;
 pub use jobs::*;
 pub use logs::*;
@@ -99,6 +101,25 @@ pub mod paths {
     pub const WATCHDOG: &str = "/v1/watchdog";
     /// `POST`：恢复一个暂停了的服务。
     pub const WATCHDOG_RESUME: &str = "/v1/watchdog/resume";
+    /// 异地协同（规范 046）。不带站点 = 默认站点；`/v1/sites/<名字>/collab/…` 是指定站点。
+    /// 后端正文在应答的 `data` 里。`inbox/<id>/retry` 的 `<id>` 是一段路径。
+    pub const COLLAB_STATUS: &str = "/v1/collab/status";
+    pub const COLLAB_CONFIG: &str = "/v1/collab/config";
+    pub const COLLAB_ACTIVATE: &str = "/v1/collab/activate";
+    pub const COLLAB_STOP: &str = "/v1/collab/stop";
+    pub const COLLAB_PEERS: &str = "/v1/collab/peers";
+    pub const COLLAB_DOCTOR: &str = "/v1/collab/doctor";
+    pub const COLLAB_TEST_BROKER: &str = "/v1/collab/test-broker";
+    pub const COLLAB_INBOX: &str = "/v1/collab/inbox";
+    pub const COLLAB_PUSH: &str = "/v1/collab/push";
+    pub const COLLAB_PULL: &str = "/v1/collab/pull";
+    /// 组定义，落在站点的 `run/gui/collab.json`，不转给后端。
+    pub const COLLAB_GROUP: &str = "/v1/collab/group";
+    /// 机器级 mosquitto。只认不带站点的路径。
+    pub const BROKER_STATUS: &str = "/v1/broker/status";
+    pub const BROKER_START: &str = "/v1/broker/start";
+    pub const BROKER_STOP: &str = "/v1/broker/stop";
+    pub const BROKER_ACCOUNTS: &str = "/v1/broker/accounts";
 }
 
 /// 每个端点的样例 JSON（`tests\fixtures\*.json` 的原文）。两端的单测引用这些常量，不写相对路径。
@@ -163,6 +184,21 @@ pub mod fixtures {
     // 服务守护（规范 045）
     /// `GET /v1/watchdog`：后端自动重启过一次、起好了；rs-server 起不来暂停了；前端刚看到进程不在。
     pub const WATCHDOG: &str = include_str!("../tests/fixtures/watchdog.json");
+    // 异地协同（规范 046）。口令那一项是占位符，不是哪台机器上的口令。
+    /// `GET /v1/collab/status` 成功时的信封；`data` 是后端正文原样。
+    pub const COLLAB_FORWARD: &str = include_str!("../tests/fixtures/collab-forward.json");
+    /// 一份组定义（`run/gui/collab.json` 的内容）。
+    pub const COLLAB_GROUP: &str = include_str!("../tests/fixtures/collab-group.json");
+    /// `PUT /v1/collab/group` 的请求体。
+    pub const COLLAB_GROUP_PUT: &str = include_str!("../tests/fixtures/collab-group-put.json");
+    /// `GET /v1/broker/status`。
+    pub const BROKER_STATUS: &str = include_str!("../tests/fixtures/broker-status.json");
+    /// `POST /v1/broker/start` 的请求体。
+    pub const BROKER_START: &str = include_str!("../tests/fixtures/broker-start.json");
+    /// `PUT /v1/broker/accounts` 的请求体（口令是占位符）。
+    pub const BROKER_ACCOUNT_PUT: &str = include_str!("../tests/fixtures/broker-account-put.json");
+    /// `DELETE /v1/broker/accounts` 的请求体。
+    pub const BROKER_ACCOUNT_DELETE: &str = include_str!("../tests/fixtures/broker-account-delete.json");
 }
 
 /// 把应答体解析成某个类型（客户端用；失败时的文字可以直接显示）。

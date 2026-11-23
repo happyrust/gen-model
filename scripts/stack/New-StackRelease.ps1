@@ -1,4 +1,4 @@
-﻿<#
+﻿﻿<#
 出一个离线安装包：把已经编好的各个部件收进一个目录，写版本清单，压成 zip。
 
 这个脚本只做「拷贝 + 清单 + 压缩」：不编译任何东西，不起任何服务，不改任何源目录。
@@ -19,6 +19,7 @@
   （可选，配了 sources.deploy_dash_exe / deploy_agent_exe 时）：
     deploy-dash.exe  deploy-dash-agent.exe  VC++ 运行时的 DLL（随工具目录提供；缺省在包根目录，可用 deploy_tools_dir 调整）
   bin\        surreal.exe  aios-database.exe  rs-server.exe  VC++ 运行时的 DLL   nginx\nginx.exe  nginx\conf\mime.types
+              mosquitto\   （可选）异地协同的 broker：mosquitto.exe、mosquitto_passwd.exe、配套 DLL 和许可证
   config\     DbOption.factory.toml（后端配置的模板）
   resource\   后端的 resource     schema\   E3D 库结构定义     web\   plant-ui 网页版     www\   plant3d-web 的构建产物
   rs-server\  resource\  assets\（rs-server 的运行文件；入口起它之前拷进它的运行目录）
@@ -153,6 +154,40 @@ $rsExe = Get-Source 'rs_server_exe' -Optional
 if ($rsExe) { Copy-One $rsExe 'bin\rs-server.exe' }
 Copy-One (Get-Source 'nginx_exe') 'bin\nginx\nginx.exe'
 Copy-One (Get-Source 'nginx_mime_types') 'bin\nginx\conf\mime.types'
+
+# 异地协同的 broker（可选）。sources.mosquitto_dir 没写、或目录不在、或里面没有 mosquitto.exe：只警告，包里不带，出包不失败。
+$mosquittoCopied = $false
+$mosquittoExe = ''
+$mosquittoVersion = ''
+$mosqSrc = [string](Opt $src 'mosquitto_dir' '')
+if (-not $mosqSrc) {
+    Write-Warning 'sources.mosquitto_dir 没写：包里不带 bin\mosquitto（这台机器就不能当异地协同的 broker）'
+} elseif (-not (Test-Path -LiteralPath $mosqSrc -PathType Container)) {
+    Write-Warning "sources.mosquitto_dir 指的目录不在，跳过 bin\mosquitto：$mosqSrc"
+} else {
+    $mosqSrc = (Resolve-Path -LiteralPath $mosqSrc).Path
+    $mosquittoExe = Join-Path $mosqSrc 'mosquitto.exe'
+    if (-not (Test-Path -LiteralPath $mosquittoExe -PathType Leaf)) {
+        Write-Warning "sources.mosquitto_dir 里没有 mosquitto.exe，跳过 bin\mosquitto：$mosqSrc"
+        $mosquittoExe = ''
+    } else {
+        $dst = Join-Path $stage 'bin\mosquitto'
+        New-Folder $dst
+        $n = 0
+        foreach ($file in @(Get-ChildItem -LiteralPath $mosqSrc -File -Force)) {
+            $keep = $file.Extension -in @('.exe', '.dll') -or $file.Name -in @('epl-v20', 'edl-v10', 'NOTICE.md', 'LICENSE', 'LICENSE.txt', 'README.md', 'ChangeLog.txt', 'SECURITY.md')
+            if (-not $keep) { continue }
+            [System.IO.File]::Copy($file.FullName, (Join-Path $dst $file.Name), $true)
+            $n += 1
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $dst 'mosquitto_passwd.exe') -PathType Leaf)) {
+            Write-Warning 'bin\mosquitto 里没有 mosquitto_passwd.exe：代理建不了账号'
+        }
+        $mosquittoCopied = $true
+        $mosquittoVersion = Get-ExeVersionString (Join-Path $dst 'mosquitto.exe') '2.1.2'
+        Step "  mosquitto $mosquittoVersion ：$n 个文件 → bin\mosquitto（EPL-2.0 / BSD-3）"
+    }
+}
 
 # 部署工具（可选，向后兼容）：deploy-dash.exe 与 deploy-dash-agent.exe
 $deployDashExe = Get-Source 'deploy_dash_exe' -Optional
@@ -450,6 +485,23 @@ function Ensure-ToolComponent([string[]]$Ids, [string]$DefaultId, [string]$Defau
 
 Ensure-ToolComponent @('deploy-dash', 'deploy_dash', 'panel') 'deploy-dash' '部署面板 deploy-dash' $deployDashRel $deployDashExe ([string](Opt $s 'deploy_dash_version' ''))
 Ensure-ToolComponent @('deploy-agent', 'deploy_agent', 'deploy-dash-agent', 'deploy_dash_agent', 'agent') 'deploy-agent' '无界面代理 deploy-dash-agent' $deployAgentRel $deployAgentExe ([string](Opt $s 'deploy_agent_version' ''))
+if ($mosquittoCopied) {
+    $haveMosq = $false
+    foreach ($c in $componentsList) {
+        if ([string](Opt $c 'id' '') -eq 'mosquitto') { $haveMosq = $true; break }
+    }
+    if (-not $haveMosq) {
+        [void]$componentsList.Add([pscustomobject][ordered]@{
+            id      = 'mosquitto'
+            title   = '协同 broker Eclipse Mosquitto'
+            version = $(if ($mosquittoVersion) { $mosquittoVersion } else { '2.1.2' })
+            path    = 'bin/mosquitto/mosquitto.exe'
+            source  = 'Eclipse Mosquitto（EPL-2.0 / BSD-3，许可证原文在 bin/mosquitto）'
+            dirty   = $false
+            note    = '由部署代理托管；配置和数据在 run\broker，升级不覆盖'
+        })
+    }
+}
 $components = $componentsList.ToArray()
 
 $notIncluded = @(Opt $s 'not_included_fixes' @())

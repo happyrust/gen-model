@@ -25,7 +25,8 @@
     "rs_server_assets": "<rs-server 的 assets 目录>",
     "vc_redist_installer": "<VC_redist.x64.exe 的位置>",
     "deploy_dash_exe": "<可选：deploy-dash.exe 的位置；打入发布包根目录（或 deploy_tools_dir）>",
-    "deploy_agent_exe": "<可选：deploy-dash-agent.exe 的位置；打入发布包根目录并在 release.json 记录 agent 指纹与元数据>"
+    "deploy_agent_exe": "<可选：deploy-dash-agent.exe 的位置；打入发布包根目录并在 release.json 记录 agent 指纹与元数据>",
+    "mosquitto_dir": "<可选：mosquitto 的目录，里面有 mosquitto.exe、mosquitto_passwd.exe、配套 DLL 和许可证文件 epl-v20、edl-v10。拷进包的 bin/mosquitto。不写、目录不在或没有 mosquitto.exe 时只警告，包里不带 broker>"
   },
   "_comment_deploy_tools": "deploy_tools_dir（可选，缺省空串表示包根目录）；copy_vc_runtime_to_tools_dir（可选，打包了 deploy_*_exe 且不在 bin/ 下时缺省 true，把 VC++ 运行时 DLL 一并拷到工具所在目录）；deploy_agent_version（可选，缺省读 exe 文件版本或 0.1.0）；deploy_agent_kind（可选，缺省 headless）。",
   "deploy_tools_dir": "",
