@@ -11259,6 +11259,13 @@ function collabRetryPlan(plan, result, onlyMember) {
   }
   if (!members[key] || members[key].ok !== false) return null;
   next.failure = { phase: 'member', member: key, op: members[key].failedOp };
+  const prevSteps = (result && result.steps) || [];
+  const prevMembers = (result && result.members) || {};
+  next.priorSteps = prevSteps.filter(s => s && s.member && s.member !== key && s.ok !== false);
+  next.priorMembers = {};
+  Object.keys(prevMembers).forEach(k => {
+    if (k !== key) next.priorMembers[k] = prevMembers[k];
+  });
   return Object.assign({}, plan, next);
 }
 function collabRemoveSteps(plan, memberKey) {
@@ -11330,13 +11337,52 @@ function collabConnWord(side) {
 function collabLagSummary(peers) {
   const items = (peers && peers.items) || [];
   let behind = 0;
-  let maxLag = 0;
+  let maxLag = null;
+  let numeric = false;
+  let lagRows = 0;
   for (let i = 0; i < items.length; i++) {
     behind += Number(items[i].behind_count) || 0;
     const lags = items[i].lag || [];
-    for (let j = 0; j < lags.length; j++) if (Number(lags[j].lag) > maxLag) maxLag = Number(lags[j].lag);
+    for (let j = 0; j < lags.length; j++) {
+      lagRows += 1;
+      const raw = lags[j] && lags[j].lag;
+      if (raw == null) continue;
+      const n = Number(raw);
+      if (!Number.isFinite(n)) continue;
+      numeric = true;
+      if (maxLag == null || n > maxLag) maxLag = n;
+    }
   }
+  if (!numeric) maxLag = (behind > 0 || lagRows > 0) ? null : 0;
   return { behind: behind, maxLag: maxLag };
+}
+function collabLagText(peers) {
+  const lag = collabLagSummary(peers);
+  const max = lag.maxLag == null ? '—' : String(lag.maxLag);
+  return String(lag.behind) + ' / ' + max;
+}
+function collabAccountNeedsStart(res) {
+  const st = collabUnwrap(res);
+  return !!(st && (st.reloaded === false || st.running === false));
+}
+function collabApplyPrior(result, plan) {
+  if (!result) return result;
+  const priorSteps = (plan && plan.priorSteps) || [];
+  const priorMembers = (plan && plan.priorMembers) || {};
+  if (!priorSteps.length && !Object.keys(priorMembers).length) return result;
+  const touched = {};
+  (result.steps || []).forEach(s => { if (s && s.member) touched[s.member] = true; });
+  const kept = [];
+  for (let i = 0; i < priorSteps.length; i++) {
+    const s = priorSteps[i];
+    if (s && s.member && !touched[s.member] && s.ok !== false) kept.push(s);
+  }
+  result.steps = kept.concat(result.steps || []);
+  result.members = result.members || {};
+  Object.keys(priorMembers).forEach(k => {
+    if (!touched[k] && priorMembers[k]) result.members[k] = priorMembers[k];
+  });
+  return result;
 }
 function collabUnwrap(res) {
   if (!res || typeof res !== 'object') return {};
@@ -11416,7 +11462,8 @@ function collabStepRequest(step, plan, secrets) {
     return { op: op, method: 'DELETE', path: '/v1/broker/accounts', site: '', base: collabApiBase(p.broker), body: { group_id: p.group_id } };
   }
   if (op === 'broker.status') {
-    return { op: op, method: 'GET', path: '/v1/broker/status', site: '', base: collabApiBase(p.broker) };
+    const port = Number((p.broker && p.broker.port) || 1883);
+    return { op: op, method: 'GET', path: '/v1/broker/status?port=' + encodeURIComponent(String(port)), site: '', base: collabApiBase(p.broker) };
   }
   const m = collabMemberByKey(p, step.member) || {};
   const common = { op: op, site: collabSiteArg(m), base: collabApiBase(m), member: step.member };
@@ -11550,6 +11597,19 @@ async function collabRunSteps(steps, plan, io) {
             const data = collabUnwrap(res);
             if (data && data.activated_at) result.activated_at[key] = data.activated_at;
           }
+          if (step.op === 'broker.account' && plan && plan.mode === 'rotate' && collabAccountNeedsStart(res)) {
+            try {
+              await collabExecStep({ op: 'broker.start', phase: 'broker', member: '' }, plan, secrets, call, io);
+              result.steps.push({ op: 'broker.start', phase: 'broker', member: '', ok: true });
+            } catch (e2) {
+              if (e2 && e2.aborted) { result.aborted = true; result.ok = false; return; }
+              result.ok = false;
+              result.steps.push({ op: 'broker.start', phase: 'broker', member: '', ok: false, message: collabErrMessage(e2) });
+              result.stopped = true;
+              result.brokerError = { op: 'broker.start', message: collabErrMessage(e2) };
+              return;
+            }
+          }
         } catch (e) {
           if (e && e.aborted) { result.aborted = true; result.ok = false; return; }
           result.ok = false;
@@ -11564,9 +11624,9 @@ async function collabRunSteps(steps, plan, io) {
         }
       }
     }));
-    if (result.stopped || result.aborted || !result.ok) return result;
+    if (result.stopped || result.aborted || !result.ok) return collabApplyPrior(result, plan);
   }
-  return result;
+  return collabApplyPrior(result, plan);
 }
 async function collabRunDeploy(plan, io) {
   const mode = plan && plan.mode;
@@ -11587,7 +11647,7 @@ async function collabPrecheck(plan, secrets, call) {
   let brokerOk = false;
   let brokerMsg = '';
   try {
-    const res = await call({ op: 'broker.status', method: 'GET', path: '/v1/broker/status', site: '', base: collabApiBase(plan && plan.broker) });
+    const res = await call(collabStepRequest({ op: 'broker.status', phase: 'broker', member: '' }, plan, secrets));
     const ready = collabBrokerReady(collabUnwrap(res));
     brokerOk = ready.ok;
     brokerMsg = ready.message;
@@ -11871,10 +11931,12 @@ function collabProgressHtml() {
     const key = collabMemberKey(m);
     const info = (result.members || {})[key] || { ok: true, message: '' };
     const last = (result.steps || []).filter(s => s.member === key).slice(-1)[0];
-    const word = info.ok ? (last ? '完成' : '未开始') : '失败';
-    const cls = info.ok ? (last ? 'ok' : 'dis') : 'bad';
+    const activated = !!(result.activated_at && result.activated_at[key]);
+    const word = info.ok ? (last ? '完成' : (activated ? '已激活' : '未开始')) : '失败';
+    const cls = info.ok ? ((last || activated) ? 'ok' : 'dis') : 'bad';
+    const stepLabel = last ? collabOpLabel(last.op) : (activated ? collabOpLabel('activate') : '—');
     const retry = !info.ok ? (collabSecrets ? collabBtn('retry-member', '重试这一台', 'btn-sm', collabBusy, '') : collabBtn('rotate', '轮换并重试', 'btn-sm', collabBusy, '')) : '';
-    lines.push('<tr data-member="' + esc(key) + '"><td>' + esc(m.location || m.site) + '</td><td>' + collabPill(cls, word) + '</td><td>' + esc(last ? collabOpLabel(last.op) : '—') + '</td><td>' + esc(info.message || '') + '</td><td>' + retry + '</td></tr>');
+    lines.push('<tr data-member="' + esc(key) + '"><td>' + esc(m.location || m.site) + '</td><td>' + collabPill(cls, word) + '</td><td>' + esc(stepLabel) + '</td><td>' + esc(info.message || '') + '</td><td>' + retry + '</td></tr>');
   });
   let extra = '';
   if (collabConverge && !collabConverge.ok) extra = '<div class="collab-banner collab-banner-warn">120 秒内还没收敛。' + esc((collabConverge.reasons || []).join('；')) + '</div>';
@@ -11904,14 +11966,14 @@ function collabStatusHtml() {
     const relay = collabRelayWord(snap.status);
     const pub = collabConnWord(snap.status && snap.status.publisher);
     const sub = collabConnWord(snap.status && snap.status.subscriber);
-    const lag = collabLagSummary(snap.peers);
+    const lag = collabLagText(snap.peers);
     const dead = snap.status && snap.status.inbox ? (Number(snap.status.inbox.dead) || 0) : 0;
     const doc = snap.doctorSummary ? (snap.doctorSummary.fail + ' 失败 / ' + snap.doctorSummary.warn + ' 警告') : '—';
     const where = (site && site.serverName) || collabHost(member.server) || member.server || '';
     return '<tr data-member="' + esc(key) + '"><td>' + esc(where) + '</td><td class="cell-mono">' + esc(member.site || '') + '</td><td class="cell-mono">' + esc(member.location || '') + '</td>'
       + '<td class="cell-mono">' + esc((member.location_dbs || []).join(', ') || '—') + '</td><td>' + collabPill(relay.cls, relay.text) + '</td>'
       + '<td>' + collabPill(pub.cls, '发布 ' + pub.text) + ' ' + collabPill(sub.cls, '订阅 ' + sub.text) + '</td>'
-      + '<td class="num">' + esc(lag.behind) + ' / ' + esc(lag.maxLag) + '</td><td class="num">' + esc(dead) + '</td><td>' + esc(doc) + '</td>'
+      + '<td class="num">' + esc(lag) + '</td><td class="num">' + esc(dead) + '</td><td>' + esc(doc) + '</td>'
       + '<td class="collab-acts">' + collabBtn('doctor', '预检', 'btn-sm', false, '') + collabBtn('remove', '移出', 'btn-sm', false, '') + '</td></tr>'
       + (collabDoctor && collabDoctor.key === key ? '<tr><td colspan="10">' + collabDoctorHtml() + '</td></tr>' : '');
   }).join('');
@@ -11923,7 +11985,13 @@ function collabDoctorHtml() {
   if (collabDoctor.error) return '<span class="field-msg err">' + esc(collabDoctor.error) + '</span>';
   const checks = collabDoctor.checks || [];
   if (!checks.length) return '<span class="card-note">没有预检项</span>';
-  return '<ul class="collab-check">' + checks.filter(c => c.status === 'fail' || c.status === 'warn').map(c => '<li>' + collabPill(c.status === 'fail' ? 'bad' : 'warn', c.status) + ' ' + esc(c.message || c.id) + (c.fix ? ' ' + esc(c.fix) : '') + '</li>').join('') + '</ul>';
+  const bad = checks.filter(c => c.status === 'fail' || c.status === 'warn');
+  if (!bad.length) {
+    let text = '全部 ' + checks.length + ' 项预检通过';
+    if (collabDoctor.latency_ms != null && collabDoctor.latency_ms !== '') text += '，耗时 ' + collabDoctor.latency_ms + ' ms';
+    return '<div class="collab-banner">' + collabPill('ok', text) + '</div>';
+  }
+  return '<ul class="collab-check">' + bad.map(c => '<li>' + collabPill(c.status === 'fail' ? 'bad' : 'warn', c.status) + ' ' + esc(c.message || c.id) + (c.fix ? ' ' + esc(c.fix) : '') + '</li>').join('') + '</ul>';
 }
 function collabShellHtml() {
   if (collabStage === 'list') return '<div data-collab-slot></div>';
@@ -12674,7 +12742,7 @@ async function collabToggleDoctor(memberKey) {
     const res = await api('/v1/collab/doctor', { site: collabSiteArg(m), silentAuth: true }, collabApiBase(m), getTokenForBase(collabApiBase(m)));
     if (epoch !== collabEpoch) return;
     const data = collabUnwrap(res);
-    collabDoctor = { key: memberKey, loading: false, checks: data.checks || [], error: '' };
+    collabDoctor = { key: memberKey, loading: false, checks: data.checks || [], error: '', latency_ms: data.latency_ms };
   } catch (e) {
     if (epoch !== collabEpoch) return;
     collabDoctor = { key: memberKey, loading: false, checks: [], error: collabErrMessage(e) };

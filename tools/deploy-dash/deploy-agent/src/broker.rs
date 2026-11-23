@@ -278,6 +278,14 @@ fn check_port(port: u16) -> Result<(), Fail> {
     }
 }
 
+/// `GET /v1/broker/status?port=`。空着、非数字、0 都拒绝；不传这个参数时状态接口保持原样。
+fn parse_probe_port(raw: &str) -> Result<u16, Fail> {
+    match raw.parse::<u16>() {
+        Ok(port) if port > 0 => Ok(port),
+        _ => Err(Fail::new(400, "invalid_input", "查询参数 port 要是 1–65535 的整数")),
+    }
+}
+
 fn check_group_id(group_id: &str) -> Result<(), Fail> {
     if proto::is_ident(group_id) {
         Ok(())
@@ -335,11 +343,17 @@ fn delete_passwd_user(root: &Path, username: &str) -> Result<(), String> {
     }
 }
 
-fn status_of(root: &Path, state: &FileState) -> proto::BrokerStatus {
+fn status_of(root: &Path, state: &FileState, probe: Option<u16>) -> proto::BrokerStatus {
     let exe = mosquitto_exe(root);
     let running = process_is_ours(state);
-    let owner = win::listener_on(state.port);
-    let port_owner = owner.filter(|o| !running || state.pid != Some(o.pid));
+    // 不带 ?port= 时仍看已保存端口，自己的进程占着不算占用。
+    // 带了别的端口就探测那个端口；问的正是自己正在听的端口则 port_owner 留空。
+    let target = probe.unwrap_or(state.port);
+    let port_owner = if probe.is_some() && running && target == state.port {
+        None
+    } else {
+        win::listener_on(target).filter(|o| !running || state.pid != Some(o.pid))
+    };
     proto::BrokerStatus {
         schema: SCHEMA,
         agent_version: AGENT_VERSION.into(),
@@ -648,7 +662,7 @@ pub(crate) async fn handle(sh: &std::sync::Arc<Shared>, req: &Request) -> Respon
     let method = req.method.as_str();
     let root = sh.cfg.root.clone();
     let outcome = match (method, segs.as_slice()) {
-        ("GET", ["v1", "broker", "status"]) => status_resp(&root).await,
+        ("GET", ["v1", "broker", "status"]) => status_resp(&root, req).await,
         ("POST", ["v1", "broker", "start"]) => start_resp(sh, req, &root).await,
         ("POST", ["v1", "broker", "stop"]) => stop_resp(sh, req, &root).await,
         ("GET", ["v1", "broker", "accounts"]) => accounts_resp(&root).await,
@@ -671,12 +685,19 @@ pub fn method_allow(segs: &[&str]) -> Option<&'static str> {
     })
 }
 
-async fn status_resp(root: &PathBuf) -> Response {
+async fn status_resp(root: &PathBuf, req: &Request) -> Response {
+    let probe = match req.query("port") {
+        None => None,
+        Some(raw) => match parse_probe_port(raw) {
+            Ok(port) => Some(port),
+            Err(f) => return err(f.status, f.code, f.message),
+        },
+    };
     let root = root.clone();
     let st = tokio::task::spawn_blocking(move || {
         let _g = lock();
         let state = load(&root);
-        status_of(&root, &state)
+        status_of(&root, &state, probe)
     })
     .await;
     match st {
@@ -740,7 +761,7 @@ fn do_start(root: &Path, port: Option<u16>, bind: Option<String>) -> Result<prot
         state.desired = "running".into();
         state.last_error = None;
         save(root, &state).map_err(|e| Fail::new(500, proto::error_code::INTERNAL, e))?;
-        return Ok(status_of(root, &state));
+        return Ok(status_of(root, &state, None));
     }
     if process_is_ours(&state) {
         let dying = state.pid;
@@ -759,7 +780,7 @@ fn do_start(root: &Path, port: Option<u16>, bind: Option<String>) -> Result<prot
         Ok(()) => {
             state.last_error = None;
             save(root, &state).map_err(|e| Fail::new(500, proto::error_code::INTERNAL, e))?;
-            Ok(status_of(root, &state))
+            Ok(status_of(root, &state, None))
         }
         Err(e) => {
             state.desired = "running".into();
@@ -806,7 +827,7 @@ fn do_stop(root: &Path) -> Result<proto::BrokerStatus, Fail> {
     state.desired = "stopped".into();
     state.last_error = None;
     save(root, &state).map_err(|e| Fail::new(500, proto::error_code::INTERNAL, e))?;
-    Ok(status_of(root, &state))
+    Ok(status_of(root, &state, None))
 }
 
 async fn put_resp(sh: &std::sync::Arc<Shared>, req: &Request, root: &Path) -> Response {

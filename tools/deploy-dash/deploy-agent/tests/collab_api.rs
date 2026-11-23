@@ -384,6 +384,32 @@ async fn forward_maps_success_and_backend_errors_and_does_not_log_secrets() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forward_does_not_treat_setup_mode_as_success() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let root = temp_root("setup-mode");
+    let (h, _) = start_scripted(&root, port, true).await;
+    let addr = h.local_addr();
+
+    let server = once(&listener, 200, r#"{"mode":"setup","http":{"bind_addr":"0.0.0.0:8022"}}"#);
+    let client = get(addr, "/v1/collab/status");
+    let (_req, resp) = tokio::join!(server, client);
+    assert_ne!(resp.status, 200, "设置模式不能装成协同成功：{}", resp.body);
+    assert_eq!((resp.status, resp.error().as_str()), (409, "backend_setup_mode"), "{}", resp.body);
+    assert!(resp.body.contains("后端处于设置模式，协同服务未就绪"), "{}", resp.body);
+
+    let server = once(&listener, 200, r#"{"mode":"setup","configured":false,"active":false}"#);
+    let client = get(addr, "/v1/collab/status");
+    let (_req, resp) = tokio::join!(server, client);
+    assert_eq!(resp.status, 200, "带协同字段的应答仍转发：{}", resp.body);
+    assert_eq!(resp.json::<serde_json::Value>()["data"]["configured"], false);
+
+    h.shutdown().await;
+    drop(listener);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forward_reports_backend_down_busy_and_a_refused_connection() {
     let root = temp_root("down");
     let (h, script) = start_scripted(&root, 9, false).await;

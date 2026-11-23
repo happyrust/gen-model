@@ -149,6 +149,37 @@ async fn without_mosquitto_start_and_accounts_are_refused_and_site_paths_are_abs
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_query_port_probes_the_requested_port_and_rejects_garbage() {
+    let root = temp_root("port-query");
+    let h = start(&root).await;
+    let addr = h.local_addr();
+
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = held.local_addr().unwrap().port();
+    let busy = call(addr, "GET", &format!("/v1/broker/status?port={taken}"), None).await;
+    assert_eq!(busy.status, 200, "{}", busy.body);
+    let busy: proto::BrokerStatus = busy.json();
+    let owner = busy.port_owner.as_ref().unwrap_or_else(|| panic!("目标端口被占着应报 port_owner：{busy:?}"));
+    assert_eq!(owner.pid, std::process::id(), "应是占着目标端口的本进程，不是已保存端口上的别人：{owner:?}");
+    assert_eq!(busy.port, 1883, "查询参数不改已保存的端口");
+    drop(held);
+
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let idle = call(addr, "GET", &format!("/v1/broker/status?port={port}"), None).await;
+    assert_eq!(idle.status, 200, "{}", idle.body);
+    let idle: proto::BrokerStatus = idle.json();
+    assert!(idle.port_owner.is_none(), "空闲端口不应报占用：{idle:?}");
+
+    let bad = call(addr, "GET", "/v1/broker/status?port=abc", None).await;
+    assert_eq!((bad.status, bad.error().as_str()), (400, "invalid_input"), "{}", bad.body);
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_real_mosquitto_starts_and_stops_on_a_random_port() {
     let root = temp_root("live");
     if !copy_mosquitto(&root) {
