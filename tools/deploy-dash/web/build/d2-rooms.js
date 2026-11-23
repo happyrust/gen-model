@@ -362,6 +362,7 @@ function roomsAutoRead() {
 // 读一次清单。fresh = 让面板服务重新向后端读（刷新、重试、自动重读），否则它可以直接给一分钟内的那份。
 // 除了进页、刷新 / 重试、自动重读，没有别的地方读（FR-030）。
 async function loadRooms(fresh) {
+  if (typeof loadRoomsRuleConfig === 'function') loadRoomsRuleConfig();
   const base = activeBase, ep = switchEpoch;
   roomsSt.want = false;
   // 面板服务太旧（/v1/info 的能力表里没有 rooms）：不发请求，直接写那句话
@@ -441,7 +442,12 @@ function syncRoomsView() {
 // ---- 渲染与操作 ----
 function roomsRowHtml(r, counts) {
   const dash = '<span class="cell-muted">—</span>';
-  return `<tr><td class="cell-mono">${r.room_num ? esc(r.room_num) : dash}</td><td>${r.name ? esc(r.name) : dash}</td>`
+  const numCell = r.room_num
+    ? (r.refno
+      ? `<button type="button" class="link-btn cell-mono" onclick="openPlantUiRoomRow(this)" data-tip="在 plant-ui 房间树中打开">${esc(r.room_num)} ↗</button>`
+      : esc(r.room_num))
+    : dash;
+  return `<tr><td class="cell-mono">${numCell}</td><td>${r.name ? esc(r.name) : dash}</td>`
     + `<td class="cell-mono cell-muted">${esc(r.refno)}</td><td class="cell-mono">${r.dbnum == null ? dash : r.dbnum}</td>`
     + `<td class="num">${r.panel_count == null ? dash : r.panel_count}</td>`
     + `<td class="num${r.member_count == null ? ' cell-muted' : ''}">${roomsCountCell(r, counts)}</td></tr>`;
