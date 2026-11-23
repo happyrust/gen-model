@@ -136,6 +136,8 @@ pub struct BranchChain {
     /// BRAN 的 `FLOWDIRECTION` 原文（`FORWARD`/`BACKWARD`/`BOTH`…）：`BACKWARD`/`BOTH` 时
     /// 「成员序即流向」不成立的信号，规则侧要按它裁定而不是假定正向。
     pub flow_direction: Option<String>,
+    /// 尾端 `TREF` 是否有外部连接目标（通风#18：无连接关系时末端须有 CAP 或 MESH）。
+    pub has_tail_connection: bool,
     /// 链总长（各成员 length 之和；弯头按弦长近似，与管轴长差留给精确版）。
     pub total_length_mm: f64,
     pub warnings: Vec<String>,
@@ -291,6 +293,8 @@ impl BranchChain {
             branch_refno,
             elems,
             flow_direction: result.flow_direction.clone(),
+            has_tail_connection: result.tail_connection.is_some()
+                || result.tail_connection_target.is_some(),
             total_length_mm: along,
             warnings,
         })

@@ -242,6 +242,13 @@ pub struct AttrRuleConfig {
     pub diffusive_fire: FireZoneThresholdConfig,
     #[serde(default = "FireZoneThresholdConfig::default_localized")]
     pub localized_fire: FireZoneThresholdConfig,
+    /// 通风#6（#292）手动按序点选支吊架最大间距阈值（mm，默认 3000 mm）。
+    #[serde(default = "default_hvac_support_max_span_mm")]
+    pub hvac_support_max_span_mm: f64,
+}
+
+fn default_hvac_support_max_span_mm() -> f64 {
+    3000.0
 }
 
 fn default_walkway_min_width_mm() -> f64 {
@@ -326,12 +333,13 @@ impl Default for AttrRuleConfig {
             tray_sequence: TraySequenceConfig::default(),
             diffusive_fire: FireZoneThresholdConfig::default_diffusive(),
             localized_fire: FireZoneThresholdConfig::default_localized(),
+            hvac_support_max_span_mm: default_hvac_support_max_span_mm(),
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// 规则目录（13 条）
+// 规则目录（15 条）
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -349,6 +357,8 @@ pub enum AttrRuleKind {
     DiffusiveFireZone,
     LocalizedFireZone,
     CableTrayFirezoneTrainMatch,
+    HvacOrderedSupportSpacing,
+    InstOperatorMaintenanceSpace,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -465,6 +475,22 @@ pub static ATTR_RULES: &[AttrRuleSpec] = &[
         title: "电缆桥架序列与防火分区序列一致性",
         requirement: "桥架序列与房间 :Firezone 末位字母一致",
         kind: AttrRuleKind::CableTrayFirezoneTrainMatch,
+    },
+    AttrRuleSpec {
+        id: "hvac-006",
+        issue: 292,
+        discipline: "通风",
+        title: "支吊架间距检测（手动按序点选工具）",
+        requirement: "按选定顺序逐对测距并标注方向不一致",
+        kind: AttrRuleKind::HvacOrderedSupportSpacing,
+    },
+    AttrRuleSpec {
+        id: "inst-020",
+        issue: 220,
+        discipline: "仪控",
+        title: "仪表或小三箱人员检修最小操作空间（2-3 人）",
+        requirement: "≥1.5×1.0 m、高 2.0 m（沿 P80/操作面，不考虑后空间）",
+        kind: AttrRuleKind::InstOperatorMaintenanceSpace,
     },
 ];
 
@@ -967,11 +993,13 @@ pub fn evaluate_attrs(
     semantics: &RoomSemantics,
     entries: &[RoomItem],
     ids: Option<&[String]>,
-    scope: Option<&HashSet<RefU64>>,
+    scope_order: Option<&[RefU64]>,
     attrs: &dyn ElementAttributes,
     config: &AttrRuleConfig,
 ) -> AttrRuleCheckResponse {
     let t0 = Instant::now();
+    let scope_set: Option<HashSet<RefU64>> = scope_order.map(|s| s.iter().copied().collect());
+    let scope = scope_set.as_ref();
     let (rules, unknown) = select_attr_rules(ids);
     let mut warnings = semantics.warnings.clone();
     for id in unknown {
@@ -1586,6 +1614,191 @@ pub fn evaluate_attrs(
                     }
                 }
             }
+            AttrRuleKind::HvacOrderedSupportSpacing => {
+                // 通风#6（#292）：手动按序点选支吊架，逐对测距并标注方向不一致
+                if let Some(ordered) = scope_order {
+                    let by_ref: HashMap<RefU64, &RoomItem> =
+                        entries.iter().map(|e| (e.refno, e)).collect();
+                    let selected: Vec<&RoomItem> = ordered
+                        .iter()
+                        .filter_map(|r| by_ref.get(r).copied())
+                        .collect();
+                    let mut prev_dir: Option<[f64; 3]> = None;
+                    for pair in selected.windows(2) {
+                        let a = pair[0];
+                        let b = pair[1];
+                        let ca = a.aabb.center();
+                        let cb = b.aabb.center();
+                        let dx = (cb.x - ca.x) as f64;
+                        let dy = (cb.y - ca.y) as f64;
+                        let dz = (cb.z - ca.z) as f64;
+                        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                        let cur_dir = (dist > 1.0e-3).then_some([dx / dist, dy / dist, dz / dist]);
+                        let dir_mismatch = match (prev_dir, cur_dir) {
+                            (Some(p), Some(c)) => p[0] * c[0] + p[1] * c[1] + p[2] * c[2] < 0.9,
+                            _ => false,
+                        };
+                        if cur_dir.is_some() {
+                            prev_dir = cur_dir;
+                        }
+                        checked_items += 1;
+                        let over_span = dist - MEASURE_EPS_MM > config.hvac_support_max_span_mm;
+                        if over_span || dir_mismatch {
+                            let mut tags = Vec::new();
+                            if over_span {
+                                tags.push(format!(
+                                    "间距 {:.1} mm > 上限 {:.0} mm",
+                                    dist, config.hvac_support_max_span_mm
+                                ));
+                            }
+                            if dir_mismatch {
+                                tags.push("【方向不一致】".into());
+                            }
+                            violations.push(AttrViolationJson {
+                                source_refno: a.refno.to_pdms_str(),
+                                source_noun: a.noun.clone(),
+                                target_refno: Some(b.refno.to_pdms_str()),
+                                room_num: None,
+                                measured_mm: Some(dist),
+                                threshold_mm: Some(config.hvac_support_max_span_mm),
+                                highlight_color: None,
+                                highlight_refnos: vec![
+                                    a.refno.to_pdms_str(),
+                                    b.refno.to_pdms_str(),
+                                ],
+                                detail: format!(
+                                    "支吊架 {} ↔ {} 实测间距 {:.1} mm（{}）",
+                                    a.refno.to_pdms_str(),
+                                    b.refno.to_pdms_str(),
+                                    dist,
+                                    tags.join("；")
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            AttrRuleKind::InstOperatorMaintenanceSpace => {
+                // 仪控#20（#220）：仪表（INSTHB SITE INST / INST ZONE EQUI）或小三箱（ELECHB SITE + YK ZONE EQUI）
+                // 前向（P80/操作面）1.5×1.0 m、高 2.0 m 检修操作空间内不得有障碍物
+                for item in entries {
+                    let is_inst = if item.noun == "INST" {
+                        attrs
+                            .ancestor_of_noun(item.refno, "SITE")
+                            .is_some_and(|(_, n)| n.to_ascii_uppercase().ends_with("INSTHB"))
+                            || attrs
+                                .ancestor_of_noun(item.refno, "ZONE")
+                                .is_some_and(|(_, n)| n.to_ascii_uppercase().contains("INST"))
+                    } else if EQUI_NOUNS.contains(&item.noun.as_str()) {
+                        let inst_zone = attrs
+                            .ancestor_of_noun(item.refno, "ZONE")
+                            .is_some_and(|(_, n)| n.to_ascii_uppercase().contains("INST"));
+                        let small_box = attrs
+                            .ancestor_of_noun(item.refno, "SITE")
+                            .is_some_and(|(_, n)| n.to_ascii_uppercase().contains("ELECHB"))
+                            && attrs
+                                .ancestor_of_noun(item.refno, "ZONE")
+                                .is_some_and(|(_, n)| n.to_ascii_uppercase().contains("YK"));
+                        inst_zone || small_box
+                    } else {
+                        false
+                    };
+                    if !is_inst {
+                        continue;
+                    }
+                    checked_items += 1;
+                    let front_xy = ["P80_DIR", "P80", "FRONT_DIR", "DIR", "ORI"]
+                        .iter()
+                        .find_map(|k| {
+                            attrs
+                                .attr_string_of(item.refno, k)
+                                .and_then(|s| super::parse_dir_vec3(&s))
+                                .and_then(|v| {
+                                    let h = v[0].hypot(v[1]);
+                                    (h > 1.0e-4).then_some([v[0] / h, v[1] / h])
+                                })
+                        })
+                        .unwrap_or([0.0, -1.0]);
+                    // 构造前方 1000 mm（进深）× 1500 mm（横宽）× 2000 mm（高度）操作空间包络盒
+                    let c = item.aabb.center();
+                    let depth = 1000.0f32;
+                    let half_w = 750.0f32;
+                    let height = 2000.0f32;
+                    let perp = [-front_xy[1], front_xy[0]];
+                    let face_x = if front_xy[0] > 0.5 {
+                        item.aabb.maxs.x
+                    } else if front_xy[0] < -0.5 {
+                        item.aabb.mins.x
+                    } else {
+                        c.x
+                    };
+                    let face_y = if front_xy[1] > 0.5 {
+                        item.aabb.maxs.y
+                    } else if front_xy[1] < -0.5 {
+                        item.aabb.mins.y
+                    } else {
+                        c.y
+                    };
+                    let corners = [
+                        (face_x + perp[0] * half_w, face_y + perp[1] * half_w),
+                        (face_x - perp[0] * half_w, face_y - perp[1] * half_w),
+                        (
+                            face_x + front_xy[0] * depth + perp[0] * half_w,
+                            face_y + front_xy[1] * depth + perp[1] * half_w,
+                        ),
+                        (
+                            face_x + front_xy[0] * depth - perp[0] * half_w,
+                            face_y + front_xy[1] * depth - perp[1] * half_w,
+                        ),
+                    ];
+                    let min_x = corners.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+                    let max_x = corners
+                        .iter()
+                        .map(|p| p.0)
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    let min_y = corners.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+                    let max_y = corners
+                        .iter()
+                        .map(|p| p.1)
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    let base_z = (item.aabb.mins.z - 1200.0).max(0.0);
+                    let op_box = Aabb::new(
+                        Point::new(min_x, min_y, base_z),
+                        Point::new(max_x, max_y, base_z + height),
+                    );
+                    let src_bran = attrs.branch_root_of(item.refno);
+                    for cand in entries {
+                        if cand.refno == item.refno {
+                            continue;
+                        }
+                        if src_bran.is_some() && attrs.branch_root_of(cand.refno) == src_bran {
+                            continue;
+                        }
+                        if op_box.intersects(&cand.aabb) {
+                            violations.push(AttrViolationJson {
+                                source_refno: item.refno.to_pdms_str(),
+                                source_noun: item.noun.clone(),
+                                target_refno: Some(cand.refno.to_pdms_str()),
+                                room_num: None,
+                                measured_mm: Some(0.0),
+                                threshold_mm: Some(1500.0),
+                                highlight_color: None,
+                                highlight_refnos: vec![
+                                    item.refno.to_pdms_str(),
+                                    cand.refno.to_pdms_str(),
+                                ],
+                                detail: format!(
+                                    "仪表/小三箱 {} 前方 1.5×1.0×2.0 m 检修操作空间被 {}（{}）侵入",
+                                    item.refno.to_pdms_str(),
+                                    cand.refno.to_pdms_str(),
+                                    cand.noun
+                                ),
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
         }
 
         let violation_total = violations.len();
@@ -1616,7 +1829,7 @@ pub fn evaluate_attrs(
 /// 生产入口（`GET /api/v1/rule-check/attrs/run[?rules=...&refno=...]`）。
 pub async fn run(
     ids: Option<Vec<String>>,
-    scope: Option<HashSet<RefU64>>,
+    scope: Option<Vec<RefU64>>,
     attrs: Arc<dyn ElementAttributes>,
 ) -> AttrRuleCheckResponse {
     let t0 = Instant::now();
@@ -1658,7 +1871,7 @@ pub async fn run(
             &semantics,
             &entries,
             ids.as_deref(),
-            scope.as_ref(),
+            scope.as_deref(),
             attrs.as_ref(),
             &config,
         )
@@ -1947,8 +2160,8 @@ mod tests {
     }
 
     #[test]
-    fn attr_rule_catalog_exposes_all_13_rules_and_reports_unknown_ids() {
-        assert_eq!(attr_rules_catalog().len(), 13);
+    fn attr_rule_catalog_exposes_all_15_rules_and_reports_unknown_ids() {
+        assert_eq!(attr_rules_catalog().len(), 15);
         let res = evaluate_attrs(
             &RoomSemantics::default(),
             &[],
@@ -1959,5 +2172,62 @@ mod tests {
         );
         assert_eq!(res.rules_run, 1);
         assert!(res.warnings.iter().any(|w| w.contains("no-such-attr-rule")));
+    }
+
+    #[test]
+    fn hvac_006_ordered_support_spacing_flags_over_span_and_direction_change() {
+        // 3 个支吊架按点选顺序：1(0,0) → 2(2500,0)（间距 2500 ≤ 3000 正常）→ 3(2500,3500)（间距 3500>3000 且转 90° 方向不一致）
+        let entries = vec![
+            item(1, "SUPP", [0.0, 0.0, 0.0], [50.0, 50.0, 50.0]),
+            item(2, "SUPP", [2500.0, 0.0, 0.0], [2550.0, 50.0, 50.0]),
+            item(3, "SUPP", [2500.0, 3500.0, 0.0], [2550.0, 3550.0, 50.0]),
+        ];
+        let order = [RefU64(1), RefU64(2), RefU64(3)];
+        let res = evaluate_attrs(
+            &RoomSemantics::default(),
+            &entries,
+            Some(&["hvac-006".into()]),
+            Some(&order),
+            &stub(),
+            &AttrRuleConfig::default(),
+        );
+        assert_eq!(res.results[0].checked_items, 2);
+        assert_eq!(res.results[0].violation_total, 1);
+        assert!(res.results[0].violations[0].detail.contains("方向不一致"));
+    }
+
+    #[test]
+    fn inst_020_instrument_and_small_box_maintenance_space() {
+        let mut st = stub();
+        // 小三箱 1：ELECHB SITE + YK ZONE 下 EQUI，正面 +Y，前方 500 mm 处有柱子侵入 1.5×1.0×2.0 m 空间 → 违规
+        st.ancestors
+            .insert((RefU64(1), "SITE"), (RefU64(901), "/1ELECHB-SITE".into()));
+        st.ancestors
+            .insert((RefU64(1), "ZONE"), (RefU64(902), "/1LHA-YK-01".into()));
+        st.attrs.insert((RefU64(1), "P80_DIR"), "+Y".into());
+        // 仪表 2：INSTHB SITE 下 INST，正面 +Y，前方空旷 → 通过
+        st.ancestors
+            .insert((RefU64(2), "SITE"), (RefU64(903), "/1RRA-INSTHB".into()));
+        st.attrs.insert((RefU64(2), "P80_DIR"), "+Y".into());
+
+        let entries = vec![
+            item(1, "EQUI", [0.0, 0.0, 1200.0], [400.0, 200.0, 1700.0]),
+            item(10, "COLU", [100.0, 600.0, 0.0], [300.0, 800.0, 2500.0]),
+            item(2, "INST", [5000.0, 0.0, 1200.0], [5100.0, 100.0, 1300.0]),
+        ];
+        let res = evaluate_attrs(
+            &RoomSemantics::default(),
+            &entries,
+            Some(&["inst-020".into()]),
+            None,
+            &st,
+            &AttrRuleConfig::default(),
+        );
+        assert_eq!(res.results[0].checked_items, 2);
+        assert_eq!(res.results[0].violation_total, 1);
+        assert_eq!(
+            res.results[0].violations[0].source_refno,
+            RefU64(1).to_pdms_str()
+        );
     }
 }

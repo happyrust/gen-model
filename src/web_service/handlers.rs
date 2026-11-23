@@ -2936,14 +2936,14 @@ pub async fn rule_check_attr_run(
             .map(str::to_string)
             .collect()
     });
-    let scope: Option<std::collections::HashSet<RefU64>> = match request
+    let scope: Option<Vec<RefU64>> = match request
         .refno
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
         Some(raw) => {
-            let mut set = std::collections::HashSet::new();
+            let mut ordered = Vec::new();
             for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 let r = RefU64::from_str(token)
                     .ok()
@@ -2951,9 +2951,9 @@ pub async fn rule_check_attr_run(
                     .ok_or_else(|| {
                         ApiError::bad_request(format!("refno 格式非法（应为 a/b 或 a_b）: {token}"))
                     })?;
-                set.insert(r);
+                ordered.push(r);
             }
-            (!set.is_empty()).then_some(set)
+            (!ordered.is_empty()).then_some(ordered)
         }
         None => None,
     };
