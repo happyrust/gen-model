@@ -561,10 +561,11 @@ pub async fn land_inbox_item(context: &RelayContext, row: &InboxRow, backup_keep
         }
     }
 
+    let safe_url = super::text::strip_url_query(&row.url);
     if url::Url::parse(&row.url).is_err() {
         return LandOutcome::Retry {
             status: VerifyStatus::CloneFailed,
-            error: format!("clone_failed: 下载地址不合法 {}", row.url),
+            error: format!("clone_failed: 下载地址不合法 {safe_url}"),
             sesno_seen: None,
         };
     }
@@ -575,9 +576,10 @@ pub async fn land_inbox_item(context: &RelayContext, row: &InboxRow, backup_keep
     let started = std::time::Instant::now();
     if let Err(error) = clone_to_incoming(&row.url, &path, &incoming).await {
         let _ = tokio::fs::remove_file(&incoming).await;
+        let detail = super::text::redact_url_queries(&format!("{error:#}"));
         return LandOutcome::Retry {
             status: VerifyStatus::CloneFailed,
-            error: format!("clone_failed: {error:#} (url={})", row.url),
+            error: super::text::redact_url_queries(&format!("clone_failed: {detail} (url={safe_url})")),
             sesno_seen: None,
         };
     }
@@ -701,18 +703,11 @@ async fn clone_to_incoming(url: &str, seed: &Path, incoming: &Path) -> anyhow::R
 }
 
 /// `swap_in_place` 期间登记最终库路径。只包最终路径，不包 `.incoming`。失败路径靠 Drop 收口。
-struct LandingWindow(PathBuf);
+struct LandingWindow(super::landing::WindowGuard);
 
 impl LandingWindow {
     fn open(path: &Path) -> Self {
-        super::landing::begin(path);
-        Self(path.to_path_buf())
-    }
-}
-
-impl Drop for LandingWindow {
-    fn drop(&mut self) {
-        super::landing::end(&self.0);
+        Self(super::landing::WindowGuard::open(path))
     }
 }
 
