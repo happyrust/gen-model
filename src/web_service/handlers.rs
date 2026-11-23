@@ -8913,7 +8913,7 @@ mod tests {
     fn group_contract_rule_store() -> crate::data_interface::group_membership::fake_store::FakeStore
     {
         use crate::data_interface::scosel::{
-            Scosel, ScoselExpr, ScoselQualifier, ScoselRule, encode,
+            ATTR_TYPE_TEXT, AttributeWrt, IdExpr, Scosel, ScoselExpr, ScoselRule, encode,
         };
         use crate::data_interface::scosel_eval::desc_attribute_hash;
 
@@ -8921,25 +8921,33 @@ mod tests {
         let mut store = group_contract_store();
         store.add(r(1, 8), "ZONE", &[]);
         let desc_rule = ScoselRule {
-            attr: CONTRACT_ZONE_HASH as i32,
+            class_noun: CONTRACT_ZONE_HASH,
             filter: ScoselExpr::StrEq(
                 Box::new(ScoselExpr::Attr {
-                    hash: desc_attribute_hash() as i32,
-                    tail: [1, 120, 0],
-                    qualifiers: vec![ScoselQualifier::Typed {
-                        words: vec![2, CONTRACT_ZONE_HASH as i32, 6, 1701],
-                    }],
+                    attr_type: ATTR_TYPE_TEXT,
+                    hash: desc_attribute_hash(),
+                    start_subscript: 1,
+                    end_subscript: 120,
+                    int_qualifier: 0,
+                    of: Some(IdExpr {
+                        words: vec![2, CONTRACT_ZONE_HASH as i32, 6],
+                    }),
+                    wrt: AttributeWrt::None,
                 }),
                 Box::new(ScoselExpr::Text("AREA01PIPE".into())),
             ),
         };
         let name_rule = ScoselRule {
-            attr: CONTRACT_ZONE_HASH as i32,
+            class_noun: CONTRACT_ZONE_HASH,
             filter: ScoselExpr::StrEq(
                 Box::new(ScoselExpr::Attr {
+                    attr_type: ATTR_TYPE_TEXT,
                     hash: 639_374, // NAME：求值器只认 DESC，这条必然进 unsupported
-                    tail: [1, 120, 0],
-                    qualifiers: Vec::new(),
+                    start_subscript: 1,
+                    end_subscript: 120,
+                    int_qualifier: 0,
+                    of: None,
+                    wrt: AttributeWrt::None,
                 }),
                 Box::new(ScoselExpr::Text("PIPE-100".into())),
             ),
@@ -9210,7 +9218,7 @@ mod tests {
             fake_store::FakeStore, resolved_members_with_rules,
         };
         use crate::data_interface::scosel::{
-            Scosel, ScoselExpr, ScoselQualifier, ScoselRule, encode,
+            ATTR_TYPE_TEXT, AttributeWrt, IdExpr, Scosel, ScoselExpr, ScoselRule, encode,
         };
         use crate::data_interface::scosel_eval::{ScoselScope, desc_attribute_hash};
 
@@ -9255,14 +9263,18 @@ mod tests {
         let rule = Scosel {
             classes: Vec::new(),
             rules: vec![ScoselRule {
-                attr: ZONE_HASH as i32,
+                class_noun: ZONE_HASH,
                 filter: ScoselExpr::StrEq(
                     Box::new(ScoselExpr::Attr {
-                        hash: desc_attribute_hash() as i32,
-                        tail: [1, 120, 0],
-                        qualifiers: vec![ScoselQualifier::Typed {
-                            words: vec![2, ZONE_HASH as i32, 6, 1701],
-                        }],
+                        attr_type: ATTR_TYPE_TEXT,
+                        hash: desc_attribute_hash(),
+                        start_subscript: 1,
+                        end_subscript: 120,
+                        int_qualifier: 0,
+                        of: Some(IdExpr {
+                            words: vec![2, ZONE_HASH as i32, 6],
+                        }),
+                        wrt: AttributeWrt::None,
                     }),
                     Box::new(ScoselExpr::Text("AREA01PIPE".into())),
                 ),
@@ -10648,7 +10660,7 @@ mod tests {
     /// `op` 用中文 `全串相等`：求值器只实现 `StrEq`（`402`），别的形状进 `unsupported`，
     /// 所以这里出现别的算子本身就说明夹具里混进了求值器不认的样本。
     fn rust_scosel_tuple(words: &[i32]) -> (String, String, String, Vec<String>) {
-        use crate::data_interface::scosel::{ScoselExpr, ScoselQualifier, decode};
+        use crate::data_interface::scosel::{ScoselExpr, decode};
 
         fn walk(
             expr: &ScoselExpr,
@@ -10661,7 +10673,7 @@ mod tests {
                     let ScoselExpr::Attr { hash, .. } = lhs.as_ref() else {
                         panic!("StrEq 左侧应是属性引用：{lhs:?}");
                     };
-                    let name = e3d_attlib::db1_dehash(*hash as u32)
+                    let name = e3d_attlib::db1_dehash(*hash)
                         .unwrap_or_else(|| panic!("属性 hash {hash} 反查不出名字"));
                     *attr = Some(name);
                     let ScoselExpr::Text(text) = rhs.as_ref() else {
@@ -10680,21 +10692,30 @@ mod tests {
 
         fn find_noun(expr: &ScoselExpr, noun: &mut Option<String>) {
             match expr {
-                ScoselExpr::Attr { qualifiers, .. } => {
-                    for qualifier in qualifiers {
-                        if let ScoselQualifier::Typed { words } = qualifier {
-                            assert_eq!(
-                                words[words.len() - 2],
-                                6,
-                                "限定类型码必须是 6（noun），实际 {words:?}"
-                            );
-                            let hash = words[words.len() - 3] as u32;
-                            *noun = Some(
-                                e3d_attlib::db1_dehash(hash)
-                                    .unwrap_or_else(|| panic!("noun hash {hash} 反查不出名字")),
-                            );
-                        }
-                    }
+                ScoselExpr::Attr {
+                    of: Some(id_expr), ..
+                } => {
+                    assert_eq!(
+                        id_expr.words.len(),
+                        3,
+                        "1602 OF 载荷必须是 [2, <noun>, 6]，实际 {:?}",
+                        id_expr.words
+                    );
+                    assert_eq!(
+                        id_expr.words[0], 2,
+                        "OF 导航模式码必须是 2，实际 {:?}",
+                        id_expr.words
+                    );
+                    assert_eq!(
+                        id_expr.words[2], 6,
+                        "DBE_IdNoun 类型码必须是 6，实际 {:?}",
+                        id_expr.words
+                    );
+                    let hash = id_expr.words[1] as u32;
+                    *noun = Some(
+                        e3d_attlib::db1_dehash(hash)
+                            .unwrap_or_else(|| panic!("noun hash {hash} 反查不出名字")),
+                    );
                 }
                 ScoselExpr::StrEq(lhs, rhs)
                 | ScoselExpr::Or(lhs, rhs)
@@ -10715,8 +10736,12 @@ mod tests {
         walk(&rule.filter, &mut attr, &mut texts, &mut op);
         let mut noun = None;
         find_noun(&rule.filter, &mut noun);
+        let noun = noun.unwrap_or_else(|| {
+            e3d_attlib::db1_dehash(rule.class_noun)
+                .unwrap_or_else(|| panic!("class_noun hash {} 反查不出名字", rule.class_noun))
+        });
         (
-            noun.expect("样本里应带 noun 限定"),
+            noun,
             attr.expect("样本里应带属性引用"),
             op.expect("样本里应带比较算子"),
             texts,

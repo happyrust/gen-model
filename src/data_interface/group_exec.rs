@@ -29,14 +29,17 @@ const SESSION_COMMENT: &str = "gen-model GPWL/GPSET group write";
 
 /// 执行结果：逐条回报，不做原子性承诺（跨库口径见设计文档 §3.4）。
 ///
-/// `created` / `added` 只收已提交的库：失败的那个库整批没写，它的条目不出现。
+/// `created` / `added` / `rules_set` / `skipped` 只收已提交的库：失败的那个库及未执行到的
+/// 后续库整批没写，它们的条目不出现。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExecReport {
     /// 已提交的库号，按提交顺序。
     pub committed: Vec<u32>,
     pub created: Vec<Created>,
     pub added: Vec<Added>,
-    /// 调用方传进来的 already_member 标记，原样带回；这些条目照样执行过，结果在 `added` 里。
+    /// 已提交库上成功写入规则的 `SetRules` 回执。
+    pub rules_set: Vec<RulesSet>,
+    /// 已提交库对应的 already_member 标记，按 Stage 实际提交后再追加，避免部分失败时失真。
     pub skipped: Vec<Skipped>,
     /// 失败即停，所以至多一条。
     pub errors: Vec<ExecError>,
@@ -54,6 +57,12 @@ pub struct Added {
     pub item: RefU64,
     /// 新建了 GPITEM 为 `true`；目标早已在组里、e3d-io 交回原有 GPITEM 为 `false`。
     pub inserted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RulesSet {
+    pub index: usize,
+    pub gpset: RefU64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,16 +95,15 @@ pub fn execute(
         comment: SESSION_COMMENT,
         clock: None,
     };
-    let mut report = ExecReport {
-        skipped: skipped.to_vec(),
-        ..ExecReport::default()
-    };
+    let mut report = ExecReport::default();
     for stage in stages {
         match run_stage(stage, &db_file, &mut provider, &request) {
-            Ok((created, added)) => {
+            Ok((created, added, rules_set)) => {
                 report.committed.push(stage.dbnum);
                 report.created.extend(created);
                 report.added.extend(added);
+                report.rules_set.extend(rules_set);
+                report.skipped.extend(stage_skipped(stage, skipped));
             }
             Err(error) => {
                 report.errors.push(error);
@@ -106,6 +114,21 @@ pub fn execute(
     Ok(report)
 }
 
+/// 挑出属于本 `Stage` 的 `skipped` 条目（按原批次下标匹配），只在 Stage 真正提交后追加进报告。
+fn stage_skipped(stage: &Stage, skipped: &[Skipped]) -> Vec<Skipped> {
+    skipped
+        .iter()
+        .copied()
+        .filter(|entry| {
+            stage.fills.iter().any(|fill| match fill {
+                Fill::AddMember { index, .. } | Fill::SetRules { index, .. } => {
+                    *index == entry.index
+                }
+            })
+        })
+        .collect()
+}
+
 /// 一个库：跑完 creates，再跑 fills，提交。交回的 refno 已按提交报告的 `reminted` 换成落盘的
 /// 编号——提交时库若已被别的会话推进，新建元素会被改号。
 fn run_stage(
@@ -113,7 +136,7 @@ fn run_stage(
     db_file: &impl Fn(u32) -> Option<PathBuf>,
     provider: &mut TemplateProvider,
     request: &SessionRequest<'_>,
-) -> Result<(Vec<Created>, Vec<Added>), ExecError> {
+) -> Result<(Vec<Created>, Vec<Added>, Vec<RulesSet>), ExecError> {
     let fail = |index: Option<usize>, error: String| ExecError {
         index,
         stage_dbnum: stage.dbnum,
@@ -143,6 +166,7 @@ fn run_stage(
     }
 
     let mut added = Vec::new();
+    let mut rules_set = Vec::new();
     for fill in &stage.fills {
         match fill {
             Fill::AddMember {
@@ -165,6 +189,7 @@ fn run_stage(
                 let gpset = container(*gpset, &minted).map_err(|e| fail(Some(*index), e))?;
                 tx.set_gpset_rules(gpset, scosel)
                     .map_err(|e| fail(Some(*index), e.to_string()))?;
+                rules_set.push((*index, gpset));
             }
         }
     }
@@ -195,7 +220,14 @@ fn run_stage(
             inserted: matches!(member, GpsetMember::Inserted(_)),
         })
         .collect();
-    Ok((created, added))
+    let rules_set = rules_set
+        .into_iter()
+        .map(|(index, gpset)| RulesSet {
+            index,
+            gpset: written(gpset),
+        })
+        .collect();
+    Ok((created, added, rules_set))
 }
 
 /// `Created(k)` 是本库第 k 个已建容器。`plan_stages` 只产出指向前面的槽；手拼的 Stage 指错了
@@ -299,6 +331,39 @@ mod tests {
             .map(|explicit| explicit.value.clone())
     }
 
+    /// 按读侧口径读回 `GPITEM` 的 `GPREF`：模板把它声明在隐式槽（`wide.word_offset != 0`）
+    /// 时走隐式数据，否则显式流兜底——与 `e3d_io::write::group::insert_gpset_member` 对偶。
+    fn gpref_of(path: &Path, item: RefNo) -> Option<RefNo> {
+        let gpref = db1_hash(attrs::GPREF);
+        let template_path = template_file_for(&template_dir(), DESIGN_DB_TYPE).ok()?;
+        let mut provider =
+            TemplateProvider::open(&template_path, Some(db1_hash(DESIGN_DB_TYPE))).ok()?;
+        let template = provider.template_for(db1_hash("GPITEM")).ok()??;
+        let slot = template
+            .attrs
+            .iter()
+            .find(|attr| attr.hash == gpref)
+            .map(|attr| attr.wide.location.word_offset())
+            .filter(|offset| *offset != 0);
+
+        let mut engine = ReadOnlyEngine::open(path).ok()?;
+        let view = engine.find_element(item).ok()??;
+        let mut parsed = ParsedElement::parse_as(&view.raw_bytes, engine.text_format()).ok()?;
+        engine.resolve_hunks(&mut parsed).ok()?;
+
+        if let Some(offset) = slot {
+            return e3d_io::record::attrs::read_refno(&parsed.implicit_data, offset);
+        }
+        parsed
+            .explicit_attributes
+            .iter()
+            .find(|attr| attr.hash == gpref)
+            .and_then(|attr| match &attr.value {
+                ExplicitValue::RefNo(target) => Some(*target),
+                _ => None,
+            })
+    }
+
     fn members_of(path: &Path, refno: RefNo) -> Vec<RefNo> {
         let mut engine = ReadOnlyEngine::open(path).expect("open");
         let view = engine.find_element(refno).expect("read").expect("exists");
@@ -396,11 +461,20 @@ mod tests {
             gpitems,
             "the GPSET lists both GPITEMs in order"
         );
+        assert_eq!(
+            report.rules_set,
+            [RulesSet {
+                index: 5,
+                gpset: ref_u64(rules_set),
+            }],
+            "SetRules 回执应记下原批次下标与目标 GPSET"
+        );
         for (gpitem, target) in gpitems.iter().zip([here, elsewhere]) {
-            match explicit_of(&group_db, *gpitem, attrs::GPREF) {
-                Some(ExplicitValue::RefNo(read)) => assert_eq!(read, target, "GPREF of {gpitem:?}"),
-                other => panic!("GPREF of {gpitem:?} reads back as {other:?}"),
-            }
+            assert_eq!(
+                gpref_of(&group_db, *gpitem),
+                Some(target),
+                "GPREF of {gpitem:?} must read back through implicit slot (or explicit fallback)"
+            );
         }
         let mut target_engine = ReadOnlyEngine::open(&target_db).expect("open the target copy");
         assert!(
@@ -451,5 +525,45 @@ mod tests {
             std::fs::read(&target_db).expect("read copy") == original,
             "the target database copy is untouched"
         );
+    }
+
+    #[test]
+    fn skipped_entries_of_failed_or_unreached_stages_are_not_reported() {
+        let ops = [
+            GroupWriteOp::AddMember {
+                gpset: ContainerRef::Existing(RefU64::from_two_nums(2, 11)),
+                target: RefU64::from_two_nums(1, 3),
+                at: MemberPosition::Last,
+            },
+            GroupWriteOp::AddMember {
+                gpset: ContainerRef::Existing(RefU64::from_two_nums(3, 11)),
+                target: RefU64::from_two_nums(1, 4),
+                at: MemberPosition::Last,
+            },
+        ];
+        let stages = plan_stages(&ops).expect("plan");
+        let skipped = [
+            Skipped {
+                index: 0,
+                reason: SkipReason::AlreadyMember,
+            },
+            Skipped {
+                index: 1,
+                reason: SkipReason::AlreadyMember,
+            },
+        ];
+        // 两个 stage 都只匹配不到文件：第 0 个 stage 失败即停，report.skipped 必须为空。
+        let report = execute(&template_dir(), |_| None, &stages, &skipped).expect("execute");
+        assert!(report.committed.is_empty());
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(report.errors[0].stage_dbnum, 2);
+        assert!(
+            report.skipped.is_empty(),
+            "未提交 stage 的 skipped 不应出现在部分失败报告里：{:?}",
+            report.skipped
+        );
+        // `stage_skipped` 只挑出归属本 stage 的条目。
+        assert_eq!(stage_skipped(&stages[0], &skipped), vec![skipped[0]]);
+        assert_eq!(stage_skipped(&stages[1], &skipped), vec![skipped[1]]);
     }
 }

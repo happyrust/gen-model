@@ -871,11 +871,10 @@ impl DirectStore {
 
     /// 读一个元素的显式 int 数组属性（按属性名），没写就 `None`。
     ///
-    /// 与 [`Self::element_snapshot`] 同一把会话锁、同一次 `parse`：`SCOSEL` 在真库里是
-    /// type-20 hunk，`parse` 之后 `resolve_hunks` 已经把它换成 `IntArray`（见
-    /// `e3d_io::db_element` 的 `parsed()`，那里显式调了 `engine.resolve_hunks`），所以这里
-    /// 读到的是**值**而不是五个地址字。`RawWords` 也照收：那说明 hunk 链没解开，把它按
-    /// 原字交给 `scosel::decode` 会当场报错——正是我们要的「不静默」。
+    /// 与 [`Self::element_snapshot`] 同一把会话锁：`SCOSEL` 在真库里是 type-20 hunk，
+    /// 解析后经 `resolve_hunks` 换成 `IntArray`；`RawWords` 也照收，交给 `scosel::decode` 报
+    /// 错；若属性存在但不是数组类型（如文本/引用），返回 `Err(DirectStoreError::Extract)`，
+    /// 绝不伪装成空数组而被上层的 `words.is_empty()` 短路吞掉。
     pub fn explicit_int_array(
         &self,
         refno: RefU64,
@@ -890,18 +889,31 @@ impl DirectStore {
         let mut session = session
             .lock()
             .map_err(|_| DirectStoreError::Poisoned { slot: "session" })?;
-        let parsed = self.parse(&mut session, dbnum, refno)?;
-        Ok(parsed
+        let mut parsed = self.parse(&mut session, dbnum, refno)?;
+        session
+            .engine
+            .resolve_hunks(&mut parsed)
+            .map_err(|error| DirectStoreError::Extract {
+                refno: refno.to_string(),
+                detail: error.to_string(),
+            })?;
+        parsed
             .explicit_attributes
             .iter()
             .find(|attribute| attribute.hash == hash)
             .map(|attribute| match &attribute.value {
-                ExplicitValue::IntArray(words) => words.clone(),
-                ExplicitValue::RawWords(words) => words.iter().map(|word| *word as i32).collect(),
-                // 不是数组：交空数组，让 `scosel::decode` 当场报「首字 word_count 与数组长度
-                // 不符」。假装这个属性不存在才是错的——那会静默变成「这条规则没命中」。
-                _ => Vec::new(),
-            }))
+                ExplicitValue::IntArray(words) => Ok(words.clone()),
+                ExplicitValue::RawWords(words) => {
+                    Ok(words.iter().map(|word| *word as i32).collect())
+                }
+                // 属性存在但不是数组：显式报错让上层记 `ScoselEvalFailed`，不交空数组以免被
+                // `words.is_empty()` 当成「空规则组」吞掉。
+                other => Err(DirectStoreError::Extract {
+                    refno: refno.to_string(),
+                    detail: format!("属性 {attr} 存在但不是整数数组（实际为 {other:?}）"),
+                }),
+            })
+            .transpose()
     }
 
     /// 一个元素的直接成员，**按记录里存的原序**。

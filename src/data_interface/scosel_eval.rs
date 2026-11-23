@@ -4,41 +4,32 @@
 //! 由现有机制自动继承。所以这里**不碰 store、不碰文件系统、不知道库和 MDB 的概念**——
 //! 「求值域是 MDB 全量跨库」是 [`ScoselScope`] 实现方的事。
 //!
-//! 语义全部来自真实字节，不来自任何文档叙述（`library/scosel-semantics.md` §5 的四处纠偏）：
+//! 语义经 `core.dll` IDA 反编译与 27 条真实样本双重确证：
 //!
-//! * `StrEq(Attr{hash: DESC}, Text(s))` 是**全串相等**（`402`），不是子串。`AREA01` 子串命中
-//!   20、全串 0；`PIPE` 子串 301、全串 0。
-//! * 属性只有 `DESC`（604480）认。27 条真实样本的 `106,4,<hash>` 全是它；按 `NAME` 查全库
-//!   命中 0。别的 hash 一律记 [`EvalIssueKind::UnsupportedAttribute`]，绝不静默返回空。
-//! * `Attr.qualifiers` 里的 `Typed{words}` 是 **noun 限定**（`1602` 的 `640493` 是 `ZONE`，
-//!   不是属性），形状 `[2, <noun_hash>, <类型码>, 1701]`——类型码在**倒数第二**字，末字
-//!   `1701` 是标记。全库没有任何元素的属性叫 ZONE，按属性筛选必然查空。
+//! * `StrEq(Attr{attr_type: 4, hash: DESC, start: 1, end > 0, qual: 0, of, wrt: None}, Text(s))`
+//!   是**全串相等**（`402` = `LicFeatureCheckOut_StrEq`，区分大小写、不裁剪尾空格、全串相等）。
+//! * 属性目前只认 `DESC`（604480）且类型为 Text（`attr_type == 4`）。别的属性 hash 或类型一律记
+//!   [`EvalIssueKind::UnsupportedAttribute`]，绝不静默返回空。
+//! * `Attr.of`（`1601` / `1602`）与规则头的 `rule.class_noun`（`100007`）：
+//!   - `of == Some(id_expr)` 时严格校验 `id_expr.words == [2, <noun_hash>, 6]`（`2` = OF 导航、
+//!     `6` = `DBE_IdNoun`），按该 noun 过滤；其他形态记 [`EvalIssueKind::UnsupportedQualifier`]；
+//!   - `of == None`（即 `1601`，无 `OF` 限定，如 `ALL ZONE WITH ( DESC EQ '...' )`）时，利用
+//!     规则头的 `rule.class_noun` 调用 `scope.refnos_of_noun(class_noun)` 缩窄候选集，避免跨全 MDB
+//!     所有 noun 误命中。
+//! * `start_subscript != 1`、`end_subscript <= 0`、`int_qualifier != 0` 或 `wrt != AttributeWrt::None`
+//!   均记 [`EvalIssueKind::UnsupportedQualifier`] 并返回空集，不静默误算。
 //! * `301` 是 OR（并集）、`302` 是 AND（交集）。
-//!
-//! 两处保守取值，都是「宁可漏命中，不可错命中」，并且**都不静默**：
-//!
-//! 1. **区分大小写**。真实语料的 DESC 全大写、无大小写混合样本，E3D 的真实口径无法判定；
-//!    首版不做任何大小写折叠，把原文原样交给 scope（契约 VAL-EVAL-009 钉住这个决定）。
-//! 2. **认不出的形状返回空集 + 记 issue**。`Before`、非 DESC 属性、非 noun 限定、hunk 值，
-//!    一律不进 members。空集是「这条规则没算出东西」，`unsupported` 才是「为什么没算出」——
-//!    上层据此出 `scosel_unsupported` 原因码，不会把「算不出来」误报成「命中 0 个」。
-//!
-//! **`ScoselRule.attr` 不参与筛选**：它是规则组的 noun hash（`640493` = ZONE），与
-//! `Attr.qualifiers` 里的 noun 限定在 27 条真实样本里逐条相同。不拿它再取一次交，是因为
-//! 那样一旦 scope 对某个 noun 没有索引，结果会被静默清零——正是本 mission 要消灭的失败模式。
-//! 求值域由 `Attr.qualifiers` 里的 noun 限定表达（`ALL ZONE WITH (...)` 的 ZONE 就在那里）。
 
 use std::collections::HashSet;
 
 use aios_core::RefU64;
 
-use super::scosel::{ScoselExpr, ScoselQualifier, ScoselRule, OP_QUALIFIER_TYPE};
+use super::scosel::{ATTR_TYPE_TEXT, AttributeWrt, IdExpr, ScoselExpr, ScoselRule};
 
-/// `Attr.qualifiers` 里表示 noun 限定的类型码（`Typed.words` 的倒数第二字）。
-///
-/// `6` 的取证：27 条真实样本的 `1602,4,2,<noun>,6,1701` 全是 `6`，noun 分别是
-/// `640493`（ZONE，24 条）与 `67635315`（REFGRD，3 条）。
-const QUALIFIER_NOUN_TYPE: i32 = 6;
+/// `DBE_IdExpression` 中 `OF <NOUN>` 的导航模式码。
+const ID_EXPR_OF_MODE: i32 = 2;
+/// `DBE_IdExpression` 中 `DBE_IdNoun` 的末字类型码。
+const ID_EXPR_NOUN_TYPE: i32 = 6;
 
 /// 规则里唯一被求值器认得的匹配属性：`DESC`。
 ///
@@ -72,9 +63,9 @@ pub struct EvalIssue {
 /// [`EvalIssue`] 的分类。四类对应四种「算不出来」，上层可以各自出不同的原因码。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvalIssueKind {
-    /// `Attr.hash` 不是 `DESC`（604480）。
+    /// `Attr.hash` 不是 `DESC`（604480）或 `Attr.attr_type` 不是 Text（`4`）。
     UnsupportedAttribute,
-    /// 限定形状认不出：`Typed.words` 的类型码不是 noun（`6`），或 `Value{..}`。
+    /// 限定/切片形状认不出：非 `[2, <noun>, 6]` 的 `OF`、非默认下标切片、非 0 整数限定符、或非空 `WRT`。
     UnsupportedQualifier,
     /// 操作符/操作数形状算不了：`Before(..)`、裸 `Attr` / 裸 `Text` 当条件。
     UnsupportedOp,
@@ -95,7 +86,7 @@ pub struct EvalOutcome {
 /// 入口。`rule` 是 `scosel::decode` 的产物。
 pub fn evaluate(rule: &ScoselRule, scope: &dyn ScoselScope) -> EvalOutcome {
     let mut unsupported = Vec::new();
-    let hits = eval_expr(&rule.filter, scope, &mut unsupported);
+    let hits = eval_expr(&rule.filter, rule.class_noun, scope, &mut unsupported);
     let mut members: Vec<RefU64> = hits.into_iter().collect();
     // `RefU64` 的 `Ord` 就是内层 u64 的序，但这里显式按键排序，把「按位模式」写明白。
     members.sort_unstable_by_key(|refno| refno.0);
@@ -111,19 +102,20 @@ pub fn evaluate(rule: &ScoselRule, scope: &dyn ScoselScope) -> EvalOutcome {
 /// 于是 `Or` 会保留另一侧的结果（部分命中），`And` 会归空（一侧算不出来就不能断言同时满足）。
 fn eval_expr(
     expr: &ScoselExpr,
+    class_noun: u32,
     scope: &dyn ScoselScope,
     issues: &mut Vec<EvalIssue>,
 ) -> HashSet<RefU64> {
     match expr {
-        ScoselExpr::StrEq(lhs, rhs) => eval_str_eq(lhs, rhs, scope, issues),
+        ScoselExpr::StrEq(lhs, rhs) => eval_str_eq(lhs, rhs, class_noun, scope, issues),
         ScoselExpr::Or(lhs, rhs) => {
-            let mut out = eval_expr(lhs, scope, issues);
-            out.extend(eval_expr(rhs, scope, issues));
+            let mut out = eval_expr(lhs, class_noun, scope, issues);
+            out.extend(eval_expr(rhs, class_noun, scope, issues));
             out
         }
         ScoselExpr::And(lhs, rhs) => {
-            let left = eval_expr(lhs, scope, issues);
-            let right = eval_expr(rhs, scope, issues);
+            let left = eval_expr(lhs, class_noun, scope, issues);
+            let right = eval_expr(rhs, class_noun, scope, issues);
             left.intersection(&right).copied().collect()
         }
         ScoselExpr::Before(lhs, rhs) => {
@@ -149,13 +141,13 @@ fn eval_expr(
     }
 }
 
-/// `StrEq` 的求值：文本全串相等 + 限定取交。
+/// `StrEq` 的求值：文本全串相等 + noun 限定取交。
 ///
-/// 27 条真实样本的形态是 `Attr{hash: DESC, qualifiers: [Typed{...}]} == Text(s)`，两侧顺序
-/// 在后缀写法里可能反过来，两种都认。
+/// 两侧顺序在后缀写法里可能反过来，两种都认。
 fn eval_str_eq(
     lhs: &ScoselExpr,
     rhs: &ScoselExpr,
+    class_noun: u32,
     scope: &dyn ScoselScope,
     issues: &mut Vec<EvalIssue>,
 ) -> HashSet<RefU64> {
@@ -163,8 +155,7 @@ fn eval_str_eq(
         (ScoselExpr::Attr { .. }, ScoselExpr::Text(text)) => (lhs, text.as_str()),
         (ScoselExpr::Text(text), ScoselExpr::Attr { .. }) => (rhs, text.as_str()),
         // 两侧都不是「属性 vs 文本」：hunk 值就是这种形态——`DESC` 超过 120 字符时原文落在
-        // hunk pages 里，`decode` 不产出 `Text`，这里做不了全串相等比较。用户决策是
-        // 「不静默，当前语料用不到」，所以记 `HunkValue` 而不是当成空条件。
+        // hunk pages 里，`decode` 不产出 `Text`，这里做不了全串相等比较。
         _ => {
             issues.push(EvalIssue {
                 kind: EvalIssueKind::HunkValue,
@@ -179,23 +170,28 @@ fn eval_str_eq(
     };
 
     let ScoselExpr::Attr {
-        hash, qualifiers, ..
+        attr_type,
+        hash,
+        start_subscript,
+        end_subscript,
+        int_qualifier,
+        of,
+        wrt,
     } = attr
     else {
-        // 上面的 match 已经保证 attr 是 Attr，这里只是拿不到引用的兜底。
         return HashSet::new();
     };
 
-    let Ok(hash) = u32::try_from(*hash) else {
+    if *attr_type != ATTR_TYPE_TEXT {
         issues.push(EvalIssue {
             kind: EvalIssueKind::UnsupportedAttribute,
-            detail: format!("属性 hash {hash} 不是合法的 u32"),
+            detail: format!("属性类型 {attr_type} 不是 Text（{ATTR_TYPE_TEXT}），首版只认文本属性"),
         });
         return HashSet::new();
-    };
+    }
 
     let desc = desc_attribute_hash();
-    if hash != desc {
+    if *hash != desc {
         issues.push(EvalIssue {
             kind: EvalIssueKind::UnsupportedAttribute,
             detail: format!("属性 hash {hash} 不是 DESC（{desc}），首版只认 DESC"),
@@ -203,69 +199,77 @@ fn eval_str_eq(
         return HashSet::new();
     }
 
-    let mut hits = scope.refnos_with_attr_text(hash, text);
-    // 限定段全部认得出，才允许把结果交出去：认不出的限定意味着「还有一条限制没生效」，
-    // 交出去就是错命中。与「非 DESC 属性返回空集」同一口径。
-    let mut fully_understood = true;
-    for qualifier in qualifiers {
-        match qualifier {
-            ScoselQualifier::Typed { words } => match noun_of_typed(words) {
-                Some(noun) => {
-                    let domain = scope.refnos_of_noun(noun);
-                    hits.retain(|refno| domain.contains(refno));
-                }
-                None => {
-                    issues.push(EvalIssue {
-                        kind: EvalIssueKind::UnsupportedQualifier,
-                        detail: format!("1602 限定段认不出 noun 限定：{words:?}"),
-                    });
-                    fully_understood = false;
-                }
-            },
-            ScoselQualifier::Value { value } => {
-                // 27 条真实样本里从不出现（`120,0` 被 `106` 的 4 字 body 吞进了 `Attr.tail`）。
+    if *start_subscript != 1 || *end_subscript <= 0 {
+        issues.push(EvalIssue {
+            kind: EvalIssueKind::UnsupportedQualifier,
+            detail: format!(
+                "属性下标切片 [{start_subscript}..{end_subscript}] 未实现求值（仅支持 start=1 且 end>0）"
+            ),
+        });
+        return HashSet::new();
+    }
+
+    if *int_qualifier != 0 {
+        issues.push(EvalIssue {
+            kind: EvalIssueKind::UnsupportedQualifier,
+            detail: format!("属性整数限定符 int_qualifier={int_qualifier} 未实现求值"),
+        });
+        return HashSet::new();
+    }
+
+    if *wrt != AttributeWrt::None {
+        issues.push(EvalIssue {
+            kind: EvalIssueKind::UnsupportedQualifier,
+            detail: format!("属性 WRT/\\NOUN 限定 {wrt:?} 未实现求值"),
+        });
+        return HashSet::new();
+    }
+
+    let noun = match of {
+        Some(id_expr) => match noun_of_id_expr(id_expr) {
+            Some(noun) => noun,
+            None => {
                 issues.push(EvalIssue {
                     kind: EvalIssueKind::UnsupportedQualifier,
-                    detail: format!("120 限定段（value={value}）未实现求值"),
+                    detail: format!("1602 OF 限定不是 [2, <noun>, 6] 形状：{:?}", id_expr.words),
                 });
-                fully_understood = false;
+                return HashSet::new();
             }
-        }
-    }
+        },
+        // `1601`（无 OF 限定，如 `ALL ZONE WITH ( DESC EQ '...' )`）：按规则头的 class_noun 缩窄，
+        // 避免跨全 MDB 所有 noun 误命中。
+        None => class_noun,
+    };
 
-    if fully_understood {
-        hits
-    } else {
-        HashSet::new()
-    }
+    let mut hits = scope.refnos_with_attr_text(*hash, text);
+    let domain = scope.refnos_of_noun(noun);
+    hits.retain(|refno| domain.contains(refno));
+    hits
 }
 
-/// `Typed.words` → noun hash。形状 `[2, <noun_hash>, <类型码>, 1701]`。
-///
-/// 类型码在**倒数第二**字，末字 `1701`（`OP_QUALIFIER_TYPE`）是标记——按「末字 = 类型码」
-/// 读会把 `1701` 当成类型，于是 27 条真实样本全部判成认不出（`library/scosel-semantics.md` §3）。
-/// `words[0]` 的 `2` 含义未查清，原样留着不解读。
-fn noun_of_typed(words: &[i32]) -> Option<u32> {
-    let len = words.len();
-    if len < 3 {
-        return None;
+/// 严格校验 `1602` 的 `DBE_IdExpression` 载荷为 `[2, <noun_hash>, 6]`（对应原序列
+/// `[len=4, mode=2, noun_hash, type=6]`）。其他形态返回 `None`，由调用方记 `UnsupportedQualifier`。
+fn noun_of_id_expr(id_expr: &IdExpr) -> Option<u32> {
+    match id_expr.words.as_slice() {
+        [ID_EXPR_OF_MODE, noun, ID_EXPR_NOUN_TYPE] => u32::try_from(*noun).ok(),
+        _ => None,
     }
-    if words[len - 1] != OP_QUALIFIER_TYPE {
-        return None;
-    }
-    if words[len - 2] != QUALIFIER_NOUN_TYPE {
-        return None;
-    }
-    u32::try_from(words[len - 3]).ok()
 }
 
 /// 把 AST 节点印成一句人可读的描述，进 issue 的 detail（排查时不用回看原始字节）。
 fn describe(expr: &ScoselExpr) -> String {
     match expr {
         ScoselExpr::Attr {
-            hash, qualifiers, ..
+            attr_type,
+            hash,
+            of,
+            wrt,
+            ..
         } => {
-            format!("Attr(hash={hash}, qualifiers={})", qualifiers.len())
+            format!(
+                "Attr(type={attr_type}, hash={hash}, of={}, wrt={wrt:?})",
+                of.is_some()
+            )
         }
         ScoselExpr::Text(text) => format!("Text({text:?})"),
         ScoselExpr::Before(..) => "Before(..)".to_string(),
@@ -288,9 +292,6 @@ mod tests {
     const REFGRD: u32 = 67_635_315;
 
     /// 夹具 scope：两张表 + 一份查询记录。
-    ///
-    /// 记录是给「大小写原样透传」这条断言用的：求值器不该替 scope 做任何规范化，
-    /// 所以测试要能看到它到底把什么原文问了出去。
     #[derive(Default)]
     struct FixtureScope {
         texts: HashMap<(u32, String), HashSet<RefU64>>,
@@ -328,25 +329,29 @@ mod tests {
         }
     }
 
-    /// `1602,4,2,<noun>,6,1701` 的 AST 形态。
-    fn noun_qualifier(noun: u32) -> ScoselQualifier {
-        ScoselQualifier::Typed {
-            words: vec![2, noun as i32, QUALIFIER_NOUN_TYPE, OP_QUALIFIER_TYPE],
+    /// `1602,4,2,<noun>,6` 的 AST 形态（不含 `1701`）。
+    fn of_noun(noun: u32) -> Option<IdExpr> {
+        Some(IdExpr {
+            words: vec![ID_EXPR_OF_MODE, noun as i32, ID_EXPR_NOUN_TYPE],
+        })
+    }
+
+    fn attr_node(hash: u32, of: Option<IdExpr>) -> ScoselExpr {
+        ScoselExpr::Attr {
+            attr_type: ATTR_TYPE_TEXT,
+            hash,
+            start_subscript: 1,
+            end_subscript: 120,
+            int_qualifier: 0,
+            of,
+            wrt: AttributeWrt::None,
         }
     }
 
-    fn typed_qualifier(words: Vec<i32>) -> ScoselQualifier {
-        ScoselQualifier::Typed { words }
-    }
-
-    /// `StrEq(Attr{hash, qualifiers}, Text(text))`。
-    fn str_eq(hash: u32, qualifiers: Vec<ScoselQualifier>, text: &str) -> ScoselExpr {
+    /// `StrEq(Attr{hash, of}, Text(text))`。
+    fn str_eq(hash: u32, of: Option<IdExpr>, text: &str) -> ScoselExpr {
         ScoselExpr::StrEq(
-            Box::new(ScoselExpr::Attr {
-                hash: hash as i32,
-                tail: [1, 120, 0],
-                qualifiers,
-            }),
+            Box::new(attr_node(hash, of)),
             Box::new(ScoselExpr::Text(text.to_string())),
         )
     }
@@ -354,8 +359,8 @@ mod tests {
     /// `/AREA01_PIPE` 形状：`ALL ZONE WITH (ATTRIB DESC OF ZONE EQ 'AREA01PIPE')`。
     fn desc_rule(noun: u32, text: &str) -> ScoselRule {
         ScoselRule {
-            attr: noun as i32,
-            filter: str_eq(desc_attribute_hash(), vec![noun_qualifier(noun)], text),
+            class_noun: noun,
+            filter: str_eq(desc_attribute_hash(), of_noun(noun), text),
         }
     }
 
@@ -364,8 +369,6 @@ mod tests {
     }
 
     /// VAL-EVAL-001：单条「属性全串相等 + noun 限定」求值 = 两次查表的交集。
-    ///
-    /// 夹具里 3 个元素 DESC=s，其中 2 个是 ZONE：求值只回这 2 个。
     #[test]
     fn a_desc_text_match_intersects_with_the_noun_qualifier() {
         let scope = FixtureScope::default()
@@ -386,6 +389,143 @@ mod tests {
         );
     }
 
+    /// `1601`（无 OF 限定，如 `ALL ZONE WITH ( DESC EQ 'AREA01PIPE' )`）必须按规则头
+    /// `rule.class_noun` 缩窄候选集，避免跨全 MDB 其他 noun 误命中。
+    #[test]
+    fn an_attr_without_of_narrows_by_the_rule_class_noun() {
+        let scope = FixtureScope::default()
+            .with_text("AREA01PIPE", &[11, 22, 33])
+            .with_noun(ZONE, &[11, 22])
+            .with_noun(REFGRD, &[33]);
+
+        let rule = ScoselRule {
+            class_noun: ZONE,
+            filter: str_eq(desc_attribute_hash(), None, "AREA01PIPE"),
+        };
+        let encoded = scosel::encode(&scosel::Scosel {
+            classes: vec![],
+            rules: vec![rule.clone()],
+        });
+        assert!(
+            encoded.contains(&scosel::OP_ATTR_NO_OF),
+            "无 OF 必须写出 1601：{encoded:?}"
+        );
+        let decoded = scosel::decode(&encoded).expect("1601 规则应能解码");
+        assert_eq!(decoded.rules, vec![rule]);
+
+        let outcome = evaluate(&decoded.rules[0], &scope);
+        assert_eq!(
+            outcome.members,
+            vec![RefU64(11), RefU64(22)],
+            "33 是 REFGRD 而非 ZONE，无 OF 时必须按 class_noun 缩窄掉"
+        );
+        assert!(outcome.unsupported.is_empty());
+    }
+
+    /// 非 `4`（非 Text）的 `attr_type` 应能无损编解码，并在求值时显式报 `UnsupportedAttribute`。
+    #[test]
+    fn a_non_text_attr_type_decodes_cleanly_and_is_unsupported_on_eval() {
+        let scope = FixtureScope::default()
+            .with_text("AREA01PIPE", &[11])
+            .with_noun(ZONE, &[11]);
+        let rule = ScoselRule {
+            class_noun: ZONE,
+            filter: ScoselExpr::StrEq(
+                Box::new(ScoselExpr::Attr {
+                    attr_type: 1, // Int，非 Text(4)
+                    hash: desc_attribute_hash(),
+                    start_subscript: 1,
+                    end_subscript: 120,
+                    int_qualifier: 0,
+                    of: of_noun(ZONE),
+                    wrt: AttributeWrt::None,
+                }),
+                Box::new(ScoselExpr::Text("AREA01PIPE".to_string())),
+            ),
+        };
+        let encoded = scosel::encode(&scosel::Scosel {
+            classes: vec![],
+            rules: vec![rule.clone()],
+        });
+        let decoded = scosel::decode(&encoded).expect("非 4 attr_type 应正常解码");
+        assert_eq!(decoded.rules, vec![rule]);
+
+        let outcome = evaluate(&decoded.rules[0], &scope);
+        assert!(outcome.members.is_empty());
+        assert_eq!(kinds(&outcome), vec![EvalIssueKind::UnsupportedAttribute]);
+    }
+
+    /// 自定义 `end_subscript`（如 50）可正常往返并求值；`start_subscript != 1` 或 `end_subscript <= 0`
+    /// 报 `UnsupportedQualifier`。
+    #[test]
+    fn custom_end_subscript_round_trips_and_subslice_is_unsupported() {
+        let scope = FixtureScope::default()
+            .with_text("AREA01PIPE", &[11])
+            .with_noun(ZONE, &[11]);
+        let custom_end = ScoselRule {
+            class_noun: ZONE,
+            filter: ScoselExpr::StrEq(
+                Box::new(ScoselExpr::Attr {
+                    attr_type: ATTR_TYPE_TEXT,
+                    hash: desc_attribute_hash(),
+                    start_subscript: 1,
+                    end_subscript: 50,
+                    int_qualifier: 0,
+                    of: of_noun(ZONE),
+                    wrt: AttributeWrt::None,
+                }),
+                Box::new(ScoselExpr::Text("AREA01PIPE".to_string())),
+            ),
+        };
+        let words = scosel::encode(&scosel::Scosel {
+            classes: vec![],
+            rules: vec![custom_end.clone()],
+        });
+        let decoded = scosel::decode(&words).expect("自定义 end_subscript 应正常解码");
+        assert_eq!(decoded.rules, vec![custom_end]);
+        let ok = evaluate(&decoded.rules[0], &scope);
+        assert_eq!(ok.members, vec![RefU64(11)]);
+        assert!(ok.unsupported.is_empty());
+
+        let slice_start = ScoselRule {
+            class_noun: ZONE,
+            filter: ScoselExpr::StrEq(
+                Box::new(ScoselExpr::Attr {
+                    attr_type: ATTR_TYPE_TEXT,
+                    hash: desc_attribute_hash(),
+                    start_subscript: 2,
+                    end_subscript: 120,
+                    int_qualifier: 0,
+                    of: of_noun(ZONE),
+                    wrt: AttributeWrt::None,
+                }),
+                Box::new(ScoselExpr::Text("AREA01PIPE".to_string())),
+            ),
+        };
+        let outcome = evaluate(&slice_start, &scope);
+        assert!(outcome.members.is_empty());
+        assert_eq!(kinds(&outcome), vec![EvalIssueKind::UnsupportedQualifier]);
+
+        let non_positive_end = ScoselRule {
+            class_noun: ZONE,
+            filter: ScoselExpr::StrEq(
+                Box::new(ScoselExpr::Attr {
+                    attr_type: ATTR_TYPE_TEXT,
+                    hash: desc_attribute_hash(),
+                    start_subscript: 1,
+                    end_subscript: 0,
+                    int_qualifier: 0,
+                    of: of_noun(ZONE),
+                    wrt: AttributeWrt::None,
+                }),
+                Box::new(ScoselExpr::Text("AREA01PIPE".to_string())),
+            ),
+        };
+        let outcome = evaluate(&non_positive_end, &scope);
+        assert!(outcome.members.is_empty());
+        assert_eq!(kinds(&outcome), vec![EvalIssueKind::UnsupportedQualifier]);
+    }
+
     /// VAL-EVAL-002：`Or` 求并集，并去重。
     #[test]
     fn or_takes_the_union_without_duplicates() {
@@ -394,16 +534,16 @@ mod tests {
             .with_text("PLANTGRID", &[2, 3])
             .with_noun(REFGRD, &[1, 2, 3]);
         let rule = ScoselRule {
-            attr: REFGRD as i32,
+            class_noun: REFGRD,
             filter: ScoselExpr::Or(
                 Box::new(str_eq(
                     desc_attribute_hash(),
-                    vec![noun_qualifier(REFGRD)],
+                    of_noun(REFGRD),
                     "AREA01GRID",
                 )),
                 Box::new(str_eq(
                     desc_attribute_hash(),
-                    vec![noun_qualifier(REFGRD)],
+                    of_noun(REFGRD),
                     "PLANTGRID",
                 )),
             ),
@@ -427,18 +567,10 @@ mod tests {
             .with_text("AREA02PIPE", &[2, 3, 4])
             .with_noun(ZONE, &[1, 2, 3, 4]);
         let rule = ScoselRule {
-            attr: ZONE as i32,
+            class_noun: ZONE,
             filter: ScoselExpr::And(
-                Box::new(str_eq(
-                    desc_attribute_hash(),
-                    vec![noun_qualifier(ZONE)],
-                    "AREA01PIPE",
-                )),
-                Box::new(str_eq(
-                    desc_attribute_hash(),
-                    vec![noun_qualifier(ZONE)],
-                    "AREA02PIPE",
-                )),
+                Box::new(str_eq(desc_attribute_hash(), of_noun(ZONE), "AREA01PIPE")),
+                Box::new(str_eq(desc_attribute_hash(), of_noun(ZONE), "AREA02PIPE")),
             ),
         };
 
@@ -453,9 +585,6 @@ mod tests {
     }
 
     /// VAL-EVAL-004：非 `DESC` 属性进 `unsupported`，绝不静默返回空。
-    ///
-    /// 这是本 mission 最在意的一条：`NAME`（639374）在真库全库命中 0，如果实现按属性名猜错，
-    /// 规则组就会永远空转且没人知道。所以「空 members」必须伴随一条 issue。
     #[test]
     fn an_attribute_other_than_desc_is_recorded_as_unsupported() {
         let scope = FixtureScope::default()
@@ -463,8 +592,8 @@ mod tests {
             .with_noun(ZONE, &[11]);
         let name = e3d_attlib::db1_hash("NAME");
         let rule = ScoselRule {
-            attr: ZONE as i32,
-            filter: str_eq(name, vec![noun_qualifier(ZONE)], "AREA01PIPE"),
+            class_noun: ZONE,
+            filter: str_eq(name, of_noun(ZONE), "AREA01PIPE"),
         };
 
         let outcome = evaluate(&rule, &scope);
@@ -487,13 +616,9 @@ mod tests {
     fn a_before_node_is_recorded_as_unsupported() {
         let scope = FixtureScope::default();
         let rule = ScoselRule {
-            attr: ZONE as i32,
+            class_noun: ZONE,
             filter: ScoselExpr::Before(
-                Box::new(ScoselExpr::Attr {
-                    hash: desc_attribute_hash() as i32,
-                    tail: [1, 120, 0],
-                    qualifiers: vec![noun_qualifier(ZONE)],
-                }),
+                Box::new(attr_node(desc_attribute_hash(), of_noun(ZONE))),
                 Box::new(ScoselExpr::Text("AREA01".to_string())),
             ),
         };
@@ -504,81 +629,95 @@ mod tests {
         assert_eq!(kinds(&outcome), vec![EvalIssueKind::UnsupportedOp]);
     }
 
-    /// VAL-EVAL-006：认不出的限定形状进 `unsupported`。
-    ///
-    /// 两个场景：`Typed.words` 的类型码是 `4`（不是 noun 的 `6`），以及 `Value{..}`。
-    /// 类型码在倒数第二字——把 `1701` 当类型码读的实现会在这里露馅（它会认不出真实样本）。
+    /// VAL-EVAL-006：畸形 `1602` OF、非 0 `int_qualifier`、非空 `WRT` 均进 `unsupported`。
     #[test]
     fn a_qualifier_that_is_not_a_noun_restriction_is_unsupported() {
         let scope = FixtureScope::default()
             .with_text("AREA01PIPE", &[11])
             .with_noun(ZONE, &[11]);
 
-        // 类型码 4：`1602,4,2,640493,4,1701`。
-        let typed_four = ScoselRule {
-            attr: ZONE as i32,
-            filter: str_eq(
-                desc_attribute_hash(),
-                vec![typed_qualifier(vec![2, ZONE as i32, 4, OP_QUALIFIER_TYPE])],
-                "AREA01PIPE",
+        for bad_of in [
+            vec![2, ZONE as i32, 4],
+            vec![2, ZONE as i32, 3],
+            vec![1, ZONE as i32, 6],
+            vec![2, ZONE as i32],
+            vec![2, ZONE as i32, 6, 1701],
+            vec![2, -1, 6],
+        ] {
+            let rule = ScoselRule {
+                class_noun: ZONE,
+                filter: str_eq(
+                    desc_attribute_hash(),
+                    Some(IdExpr {
+                        words: bad_of.clone(),
+                    }),
+                    "AREA01PIPE",
+                ),
+            };
+            let outcome = evaluate(&rule, &scope);
+            assert!(outcome.members.is_empty(), "畸形 OF {bad_of:?} 不应有命中");
+            assert_eq!(
+                kinds(&outcome),
+                vec![EvalIssueKind::UnsupportedQualifier],
+                "畸形 OF {bad_of:?} 应记 UnsupportedQualifier"
+            );
+        }
+
+        let with_int_qual = ScoselRule {
+            class_noun: ZONE,
+            filter: ScoselExpr::StrEq(
+                Box::new(ScoselExpr::Attr {
+                    attr_type: ATTR_TYPE_TEXT,
+                    hash: desc_attribute_hash(),
+                    start_subscript: 1,
+                    end_subscript: 120,
+                    int_qualifier: 1,
+                    of: of_noun(ZONE),
+                    wrt: AttributeWrt::None,
+                }),
+                Box::new(ScoselExpr::Text("AREA01PIPE".to_string())),
             ),
         };
-        let typed_outcome = evaluate(&typed_four, &scope);
-        assert!(typed_outcome.members.is_empty());
         assert_eq!(
-            kinds(&typed_outcome),
+            kinds(&evaluate(&with_int_qual, &scope)),
             vec![EvalIssueKind::UnsupportedQualifier]
         );
 
-        // 类型码 3：同样认不出。
-        let typed_three = ScoselRule {
-            attr: ZONE as i32,
-            filter: str_eq(
-                desc_attribute_hash(),
-                vec![typed_qualifier(vec![2, ZONE as i32, 3, OP_QUALIFIER_TYPE])],
-                "AREA01PIPE",
+        let with_wrt = ScoselRule {
+            class_noun: ZONE,
+            filter: ScoselExpr::StrEq(
+                Box::new(ScoselExpr::Attr {
+                    attr_type: ATTR_TYPE_TEXT,
+                    hash: desc_attribute_hash(),
+                    start_subscript: 1,
+                    end_subscript: 120,
+                    int_qualifier: 0,
+                    of: of_noun(ZONE),
+                    wrt: AttributeWrt::Noun {
+                        noun: ZONE,
+                        index: 1,
+                    },
+                }),
+                Box::new(ScoselExpr::Text("AREA01PIPE".to_string())),
             ),
         };
+        let wrt_outcome = evaluate(&with_wrt, &scope);
+        assert!(wrt_outcome.members.is_empty());
         assert_eq!(
-            kinds(&evaluate(&typed_three, &scope)),
-            vec![EvalIssueKind::UnsupportedQualifier]
-        );
-
-        // `120,<value>` 限定段。
-        let value_rule = ScoselRule {
-            attr: ZONE as i32,
-            filter: str_eq(
-                desc_attribute_hash(),
-                vec![ScoselQualifier::Value { value: 0 }],
-                "AREA01PIPE",
-            ),
-        };
-        let value_outcome = evaluate(&value_rule, &scope);
-        assert!(value_outcome.members.is_empty());
-        assert_eq!(
-            kinds(&value_outcome),
+            kinds(&wrt_outcome),
             vec![EvalIssueKind::UnsupportedQualifier]
         );
     }
 
     /// hunk 值：等值比较的两侧不是「属性 vs 文本」时记 `HunkValue`。
-    ///
-    /// hunk 原文在 hunk pages 里，`decode` 不产出 `Text`，AST 里只剩「属性对属性」这种形态。
-    /// 当前语料用不到（APS 全库 0 个 hunk 形态的 DESC），但不能静默当成空条件。
     #[test]
     fn a_comparison_without_a_text_literal_is_recorded_as_a_hunk_value() {
         let scope = FixtureScope::default()
             .with_text("AREA01PIPE", &[11])
             .with_noun(ZONE, &[11]);
-        let attr = || {
-            Box::new(ScoselExpr::Attr {
-                hash: desc_attribute_hash() as i32,
-                tail: [1, 120, 0],
-                qualifiers: vec![noun_qualifier(ZONE)],
-            })
-        };
+        let attr = || Box::new(attr_node(desc_attribute_hash(), of_noun(ZONE)));
         let rule = ScoselRule {
-            attr: ZONE as i32,
+            class_noun: ZONE,
             filter: ScoselExpr::StrEq(attr(), attr()),
         };
 
@@ -593,12 +732,8 @@ mod tests {
     fn a_bare_operand_in_condition_position_is_unsupported() {
         let scope = FixtureScope::default();
         let rule = ScoselRule {
-            attr: ZONE as i32,
-            filter: ScoselExpr::Attr {
-                hash: desc_attribute_hash() as i32,
-                tail: [1, 120, 0],
-                qualifiers: vec![noun_qualifier(ZONE)],
-            },
+            class_noun: ZONE,
+            filter: attr_node(desc_attribute_hash(), of_noun(ZONE)),
         };
 
         let outcome = evaluate(&rule, &scope);
@@ -608,16 +743,11 @@ mod tests {
     }
 
     /// VAL-EVAL-007：27 条真实样本全部 `decode` + `evaluate` 成功，`unsupported` 全空。
-    ///
-    /// 两个 noun 分支都要走到：24 条 ZONE、3 条 REFGRD（每条 GRID 规则有两个条件，都是 REFGRD）。
-    /// 断言样本数 `== 27`，与 `scosel.rs` 的既有两条测试同一口径。
     #[test]
     fn every_real_sample_evaluates_without_unsupported() {
         let samples = real_samples();
         assert_eq!(samples.len(), 27, "样本数");
 
-        // 夹具 scope 对任何 DESC 原文都回同一个 refno，两个 noun 域也都含它，
-        // 于是每条规则都应命中它一次——这样「求值走通了」才不是空集侥幸通过。
         let scope = AnyTextScope::default();
 
         let mut nouns_seen = HashSet::new();
@@ -650,7 +780,6 @@ mod tests {
         );
     }
 
-    /// 真实样本用的 scope：任何 DESC 原文都命中同一个 refno，两个 noun 域也都含它。
     #[derive(Default)]
     struct AnyTextScope {
         asked_nouns: RefCell<Vec<u32>>,
@@ -658,8 +787,6 @@ mod tests {
     }
 
     impl AnyTextScope {
-        /// 夹具里的假 refno：只要每条真实样本都命中同一个元素，就能证明求值走通了
-        /// （而不是「两边都空、交集也空」的侥幸通过）。
         const HIT: u64 = 42;
     }
 
@@ -697,11 +824,7 @@ mod tests {
         assert_eq!(second, third, "同一规则第三次求值要逐字相同");
     }
 
-    /// VAL-EVAL-009：首版区分大小写——求值器不做任何大小写折叠。
-    ///
-    /// 断言两件事：`area01pipe` 在只有 `AREA01PIPE` 的索引里命中 0；求值器交给 scope 的原文
-    /// 与规则里的字面量逐字相同（没有 `to_ascii_lowercase` / `to_ascii_uppercase`）。
-    /// 真实语料里 DESC 全大写、无大小写混合样本，这条只钉住实现决定，不代表与 E3D 一致。
+    /// VAL-EVAL-009：区分大小写、不裁剪尾空格（与 IDA `402` `LicFeatureCheckOut_StrEq` 对齐）。
     #[test]
     fn matching_is_case_sensitive_in_the_first_version() {
         let scope = FixtureScope::default()
@@ -722,31 +845,6 @@ mod tests {
 
         let exact = evaluate(&desc_rule(ZONE, "AREA01PIPE"), &scope);
         assert_eq!(exact.members, vec![RefU64(11)], "逐字相同的原文要命中");
-    }
-
-    /// 认得出的限定段缺了 `1701` 标记，同样算认不出（不猜末字语义）。
-    #[test]
-    fn a_typed_qualifier_without_the_type_marker_is_unsupported() {
-        let scope = FixtureScope::default()
-            .with_text("AREA01PIPE", &[11])
-            .with_noun(ZONE, &[11]);
-        let rule = ScoselRule {
-            attr: ZONE as i32,
-            filter: str_eq(
-                desc_attribute_hash(),
-                vec![typed_qualifier(vec![2, ZONE as i32, QUALIFIER_NOUN_TYPE])],
-                "AREA01PIPE",
-            ),
-        };
-
-        let outcome = evaluate(&rule, &scope);
-
-        assert!(outcome.members.is_empty());
-        assert_eq!(
-            kinds(&outcome),
-            vec![EvalIssueKind::UnsupportedQualifier],
-            "缺 1701 标记的限定段认不出"
-        );
     }
 
     /// `DESC` 的 hash 必须与真库 hash 表一致（`library/scosel-semantics.md` §4）。
