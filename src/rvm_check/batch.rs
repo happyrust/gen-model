@@ -225,16 +225,9 @@ pub struct BatchOutcome {
 
 /// 库里的批次编号：产物目录最后两级路径（`rvm-check-batch/20261107-full`），续跑同一目录就是同一批。
 pub fn batch_id_for(out_root: &Path) -> String {
-    let mut parts: Vec<String> = out_root
-        .components()
-        .rev()
-        .take(2)
-        .filter_map(|component| match component {
-            std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect();
-    parts.reverse();
+    let mut parts = crate::data_interface::project_paths::logical_components(out_root);
+    let start = parts.len().saturating_sub(2);
+    parts = parts.split_off(start);
     if parts.is_empty() {
         out_root.display().to_string()
     } else {
