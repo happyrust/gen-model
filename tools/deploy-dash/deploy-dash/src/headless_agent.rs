@@ -377,6 +377,7 @@ fn run() -> i32 {
     let what = if watched.is_some() { "只看（watch.toml）" } else { what };
 
     // 其它站点的后端由工厂造，和安装根那个站点用同一种驱动。只看的驱动管不了别的站点：不给工厂，这个代理就只有安装根这一个站点
+    let read_only = watched.is_some();
     let factory = watched.is_none().then(|| agent_adapter::backend_factory(args.mock));
     let driver: Box<dyn StackDriver> = if let Some(d) = watched {
         d
@@ -424,7 +425,8 @@ fn run() -> i32 {
     };
 
     // 接管时拿到的互斥量交给服务端保管（握在这里的话下次交接放不掉，这个代理就再也升级不了）
-    let ran = deploy_agent::run_agent_with_factory(cfg, Box::new(adapter), factory, takeover_guard);
+    let backend: Box<dyn deploy_agent::AgentBackend> = if read_only { Box::new(WatchOnlyBackend { inner: adapter }) } else { Box::new(adapter) };
+    let ran = deploy_agent::run_agent_with_factory(cfg, backend, factory, takeover_guard);
     match ran {
         Ok(()) => 0,
         Err(e) if e.downcast_ref::<deploy_agent::AlreadyRunning>().is_some() => {
@@ -436,6 +438,35 @@ fn run() -> i32 {
             eprintln!("代理退出：{e:#}");
             1
         }
+    }
+}
+
+/// `--watch` 只看驱动包一层：告诉代理这套不能起停、不能改配置、不能开关队列。
+struct WatchOnlyBackend {
+    inner: agent_adapter::AgentAdapter,
+}
+
+impl deploy_agent::AgentBackend for WatchOnlyBackend {
+    fn start(&mut self, sink: deploy_agent::EventSink) {
+        self.inner.start(sink);
+    }
+    fn send(&self, cmd: deploy_agent::BackendCommand) {
+        self.inner.send(cmd);
+    }
+    fn shutdown(&mut self) {
+        self.inner.shutdown();
+    }
+    fn label(&self) -> &'static str {
+        self.inner.label()
+    }
+    fn is_mock(&self) -> bool {
+        self.inner.is_mock()
+    }
+    fn can_stop_single_service(&self) -> bool {
+        self.inner.can_stop_single_service()
+    }
+    fn is_read_only(&self) -> bool {
+        true
     }
 }
 

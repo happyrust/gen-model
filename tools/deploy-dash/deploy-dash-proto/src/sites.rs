@@ -119,6 +119,18 @@ pub struct NewSiteServices {
     /// 房间名称关键字（含任一个即可）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub room_key_words: Option<Vec<String>>,
+    /// 房间节点类型（如 `FRMW`、`SBFR`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_noun: Option<String>,
+    /// 面板搜索层数（1..=8）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_panel_depth: Option<u32>,
+    /// 房间号提取正则（空串 = 默认按 `-` 分割取最后一段）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_extract_rule: Option<String>,
+    /// 房间号命名正则（空串 = 不校验）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_name_rule: Option<String>,
 }
 
 /// 口令不进调试输出：只写有没有给。

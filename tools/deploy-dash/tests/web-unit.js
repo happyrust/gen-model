@@ -526,21 +526,29 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     eq('validateProjectAndPorts 在保护名单里：rs-server', portSay({}, { protect_ports: [9098] }), 'rs-server 端口 9098 在保护名单 protect_ports 中，不能使用');
     eq('validateProjectAndPorts 在保护名单里：汉字的名字', portSay({}, { protect_ports: [3100] }), '前端端口 3100 在保护名单 protect_ports 中，不能使用');
 
-    // 设置页「房间」一块：关键字怎么拆、填错怎么说、请求体里放什么、下面那行说什么
-    for (const fn of ['roomKeywordsParse', 'roomKeywordsError', 'roomsUpdate', 'roomsConfigNote']) vm.runInContext(grab(f2, fn), ctx);
+    // 设置页「房间」一块：关键字与房间规则校验、请求体构造、下面那行说明
+    for (const fn of ['roomKeywordsParse', 'roomKeywordsError', 'roomNounError', 'roomPanelDepthError', 'roomNameRuleError', 'roomsUpdate', 'roomsConfigNote']) vm.runInContext(grab(f2, fn), ctx);
     eq('roomKeywordsParse 逗号分号空白都算分隔、去空去重', JSON.stringify(ctx.roomKeywordsParse(' -RM，ROOM; -RM  房间 ')), '["-RM","ROOM","房间"]');
     eq('roomKeywordsError 合规是空串', ctx.roomKeywordsError(['-RM', '房间']), '');
     eq('roomKeywordsError 一个不填 / 太长 / 带引号 / 带反斜杠', [[], ['x'.repeat(33)], ['a"b'], ['a\\b']].map(w => ctx.roomKeywordsError(w) ? '错' : '对').join(''), '错错错错');
+    eq('roomNounError 合法与非法节点类型', ['', 'FRMW', 'sbfr', 'BAD-NOUN'].map(v => ctx.roomNounError(v) ? '错' : '对').join(''), '对对对错');
+    eq('roomPanelDepthError 合法与非法面板层数', ['', '1', '2', '8', '0', '9', '1.5'].map(v => ctx.roomPanelDepthError(v) ? '错' : '对').join(''), '对对对对错错错');
+    eq('roomNameRuleError 合法与非法正则', ['', '^[A-Z]\\d{3}$', '[unclosed'].map(v => ctx.roomNameRuleError(v) ? '错' : '对').join(''), '对对错');
     const loadedRooms = { enabled: true, key_words: ['-RM'] };
-    eq('roomsUpdate 没改：开关照写、关键字不写', JSON.stringify(ctx.roomsUpdate(loadedRooms, true, ['-RM'])), '{"body":{"room_enabled":true},"err":"","changed":false}');
-    eq('roomsUpdate 关掉房间', JSON.stringify(ctx.roomsUpdate(loadedRooms, false, ['-RM'])), '{"body":{"room_enabled":false},"err":"","changed":true}');
-    eq('roomsUpdate 改了关键字', JSON.stringify(ctx.roomsUpdate(loadedRooms, true, ['-RM', 'ROOM'])), '{"body":{"room_enabled":true,"room_key_words":["-RM","ROOM"]},"err":"","changed":true}');
-    eq('roomsUpdate 开着却清空关键字：报错、什么都不写', JSON.stringify(ctx.roomsUpdate(loadedRooms, true, [])), '{"body":{},"err":"房间名称关键字至少要填一个（如 -RM）","changed":false}');
-    eq('roomsUpdate 关着清空关键字：关键字不写、不算错', JSON.stringify(ctx.roomsUpdate(loadedRooms, false, [])), '{"body":{"room_enabled":false},"err":"","changed":true}');
-    eq('roomsUpdate 本来就不知道关键字、也没填：不算错', JSON.stringify(ctx.roomsUpdate({ enabled: true, key_words: [] }, true, [])), '{"body":{"room_enabled":true},"err":"","changed":false}');
-    eq('roomsConfigNote 关着', ctx.roomsConfigNote(false, null), '关掉后后端不建房间模型、不算房间归属，房间清单为空；后端重启后生效。');
-    eq('roomsConfigNote 开着、后端报了现行规则', ctx.roomsConfigNote(true, { room_noun: 'FRMW', key_words: ['-RM'], name_rule_text: '房间号形如 R972', panel_depth: 2 }), '其余规则由后端内置、这里不改：节点类型 FRMW；房间号形如 R972；面板取房间节点下第 2 层。改动在后端重启后生效。');
-    eq('roomsConfigNote 开着、后端没报', ctx.roomsConfigNote(true, null), '其余规则由后端内置、这里不改（后端运行后显示）。改动在后端重启后生效。');
+    const pickBody = r => JSON.stringify({ body: r.body, err: r.err, changed: r.changed });
+    eq('roomsUpdate 没改：开关照写、关键字不写', pickBody(ctx.roomsUpdate(loadedRooms, true, ['-RM'])), '{"body":{"room_enabled":true},"err":"","changed":false}');
+    eq('roomsUpdate 关掉房间', pickBody(ctx.roomsUpdate(loadedRooms, false, ['-RM'])), '{"body":{"room_enabled":false},"err":"","changed":true}');
+    eq('roomsUpdate 改了关键字', pickBody(ctx.roomsUpdate(loadedRooms, true, ['-RM', 'ROOM'])), '{"body":{"room_enabled":true,"room_key_words":["-RM","ROOM"]},"err":"","changed":true}');
+    eq('roomsUpdate 开着却清空关键字：报错、什么都不写', pickBody(ctx.roomsUpdate(loadedRooms, true, [])), '{"body":{},"err":"房间名称关键字至少要填一个（如 -RM）","changed":false}');
+    eq('roomsUpdate 关着清空关键字：关键字不写、不算错', pickBody(ctx.roomsUpdate(loadedRooms, false, [])), '{"body":{"room_enabled":false},"err":"","changed":true}');
+    eq('roomsUpdate 本来就不知道关键字、也没填：不算错', pickBody(ctx.roomsUpdate({ enabled: true, key_words: [] }, true, [])), '{"body":{"room_enabled":true},"err":"","changed":false}');
+    const customUpd = ctx.roomsUpdate(loadedRooms, true, ['-R-'], { room_noun: 'sbfr', panel_depth: '1', extract_rule: '-R-(.+)$', name_rule: '^[A-Z0-9]+·\\d+$' });
+    eq('roomsUpdate 携带自定义房间规则与提取正则', JSON.stringify(customUpd.apiBody), '{"enabled":true,"key_words":["-R-"],"room_noun":"SBFR","panel_depth":1,"extract_rule":"-R-(.+)$","name_rule":"^[A-Z0-9]+·\\\\d+$"}');
+    eq('roomsUpdate 携带自定义房间规则 changed=true', customUpd.changed, true);
+    eq('b-body.html 房间页与设置页均提供两种预设模式按钮', /applyRoomRulePreset\('std_rm', 'rm'\)/.test(body) && /applyRoomRulePreset\('dash_r_code', 'rm'\)/.test(body) && /applyRoomRulePreset\('std_rm', 'cfg'\)/.test(body) && /applyRoomRulePreset\('dash_r_code', 'cfg'\)/.test(body), true);
+    eq('roomsConfigNote 关着', ctx.roomsConfigNote(false, null), '关掉后后端不建房间模型、不算房间归属，房间清单为空；点「保存房间规则」即可生效。');
+    eq('roomsConfigNote 开着、后端报了现行规则', ctx.roomsConfigNote(true, { room_noun: 'FRMW', key_words: ['-RM'], name_rule_text: '房间号形如 R972', panel_depth: 2 }), '后端当前生效：节点类型 FRMW；房间号形如 R972；面板取房间节点下第 2 层。修改房间规则无需重新部署，保存后点「保存并重新初始化房间模型」即可按新规则重建。');
+    eq('roomsConfigNote 开着、后端没报', ctx.roomsConfigNote(true, null), '修改房间规则无需重新部署，保存后点「保存并重新初始化房间模型」即可按新规则重建。');
 
     // 整包升级历史渲染
     ctx.fmtDateTime = s => String(s || '');
@@ -1174,7 +1182,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   // 设计库页上的门禁跟着状态走：停在那一页等初始化做完时，状态变了页面要自己变
   rc.selectedDbnums = new Set([7997]);
   rc.dbnumRows = () => [];
-  for (const name of ['syncDbnumSel', 'syncRoomGate']) vm.runInContext(grab(read('d-dbnums.js'), name), rc);
+  for (const name of ['isDesignDb', 'syncDbnumSel', 'syncRoomGate']) vm.runInContext(grab(read('d-dbnums.js'), name), rc);
   el('room-allow-degraded').checked = false;
   const gateBlocked = '房间参照模型初始化未通过，请先执行「重新初始化房间模型」';
   const gateLook = () => [hidden('dbnum-room-gate'), el('dbnum-room-gate').classList.contains('bad'), el('dbnum-room-gate-text').textContent, hidden('room-allow-wrap'), hidden('btn-dbnum-rebuild'), offs['btn-dbnums-run']].join('|');
@@ -1459,7 +1467,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   // 画出来的标记
   eq('房间行 名称为空、库号读不出写「—」', rp.roomsRowHtml(rows[2], 'ready').includes('<td><span class="cell-muted">—</span></td>') + '|' + rp.roomsRowHtml(rows[3], 'ready').includes('<td class="cell-mono"><span class="cell-muted">—</span></td>'), 'true|true');
   eq('房间行 构件数读不出写「未知」、是 0 就写 0', /class="num cell-muted">未知<\/td><\/tr>$/.test(rp.roomsRowHtml(rows[4], 'ready')) + '|' + /<td class="num">0<\/td><\/tr>$/.test(rp.roomsRowHtml(rows[2], 'ready')), 'true|true');
-  eq('房间行 文字要转义', rp.roomsRowHtml(rp.roomsRows([raw('1_<i>', 'R<1>', 'a&b', 1, 1, 1)])[0], 'ready').includes('R&lt;1&gt;</td><td>a&amp;b</td><td class="cell-mono cell-muted">1_&lt;i&gt;</td>'), true);
+  eq('房间行 文字要转义', rp.roomsRowHtml(rp.roomsRows([raw('1_<i>', 'R<1>', 'a&b', 1, 1, 1)])[0], 'ready').includes('R&lt;1&gt; ↗</button></td><td>a&amp;b</td><td class="cell-mono cell-muted">1_&lt;i&gt;</td>'), true);
   const noteHtml = rp.roomsNoteHtml({ tone: 'bad', text: '读取出错：<x>', more: ['下面是 10:15:42 读到的清单'], retry: true });
   eq('说明区的一条 色调、转义、「重试」、另起一行的话', [noteHtml.startsWith('<div class="rooms-note bad"><div>读取出错：&lt;x&gt; <button type="button" class="link-btn" onclick="loadRooms(true)">重试</button></div>'), noteHtml.endsWith('<div class="rooms-note-sub">下面是 10:15:42 读到的清单</div></div>')].join('|'), 'true|true');
   const markup = read('b-body.html');
@@ -2301,7 +2309,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     fresh();
     await sc.openSiteModal();
     eq('站点向导 还没配置过 打开：读状态、读配置', reqs.join(' '), 'GET 本机 /v1/status GET 本机 /v1/config');
-    eq('站点向导 还没配置过 打开：数据库地址的占位提示是本机', el('site-db-host').placeholder + '|' + el('site-db-user').placeholder, '默认本机 127.0.0.1|如 root');
+    eq('站点向导 还没配置过 打开：数据库地址的占位提示是本机', el('site-db-host').placeholder + '|' + el('site-db-user').placeholder, '默认本机 IP（如 127.0.0.1）|如 root');
     eq('站点向导 还没配置过 打开：表单照常、能提交，按配置填好', [view(), el('site-e3d-root').value, el('site-port-be').value, did.join(' ')].join('|'),
       '表单照常|没有说明|能提交|D:\\E3D|8022|开 site-modal 读工程下拉');
 
@@ -2489,7 +2497,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
       '站点就用这个名字，建好以后不能改。|true');
     eq('新建站点 打开：说一句新建前要空出多少磁盘（含余量，不叫「程序约占」）', formMsg(), 'form-msg field-msg|新站点要拷一份程序，连余量要空出 851.0 MB，磁盘还剩 120.0 GB。');
     eq('新建站点 打开：数据库三项的占位提示写明留空用发布包里的默认', ['site-db-host', 'site-db-user', 'site-db-pass'].map(id => el(id).placeholder).join('|'),
-      '留空用发布包里的默认|留空用发布包里的默认|留空用发布包里的默认');
+      '留空默认本机 IP（如 127.0.0.1）|留空用发布包里的默认|留空用发布包里的默认');
 
     // 提交前核对不过：把那台服务器的话摆出来，不问确认，不真提交
     fill();
@@ -2806,10 +2814,10 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     sx.openTokenModal = msg => modal.push(msg);
     caught = null;
     try { await sx.api('/v1/jobs', { method: 'POST', body: '{}' }); } catch (e) { caught = e; }
-    eq('api 401、带了令牌：错误里记着带了令牌，弹框说令牌不对', caught && [caught.status, caught.hadToken, modal.pop()].join('|'), '401|true|令牌无效或已过期，请重新输入');
+    eq('api 401、带了令牌：错误里记着带了令牌，弹框说登录失效', caught && [caught.status, caught.hadToken, modal.pop()].join('|'), '401|true|登录已失效或凭据无效，请重新登录');
     caught = null;
     try { await sx.api('/v1/jobs', { method: 'POST', body: '{}' }, null, ''); } catch (e) { caught = e; }
-    eq('api 401、没带令牌：弹框说还没填令牌，不说令牌失效', caught && [caught.status, caught.hadToken, modal.pop()].join('|'), '401|false|还没填这台服务器的令牌，请输入');
+    eq('api 401、没带令牌：弹框说还没登录，不说登录失效', caught && [caught.status, caught.hadToken, modal.pop()].join('|'), '401|false|请先使用账号密码登录（默认 admin / admin）');
     caught = null;
     try { await sx.api('/v1/status', { silentAuth: true }); } catch (e) { caught = e; }
     eq('api 401、silentAuth：不弹框，错误照样带着', caught && [caught.status, caught.hadToken, modal.length].join('|'), '401|true|0');
@@ -3680,25 +3688,44 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     '复核:done 解析保存:now 生成模型:now 目录依赖:now');
   eq('增量任务 目录依赖那一步：根数满了才打勾', qx.qSteps('初始化', 'dependency_index', { units_done: 6772, units_total: 6772 }).filter(s => s.state === 'now').map(s => s.label).join(), '目录依赖');
   eq('增量任务 增量那一路的目录依赖：按增量画', qx.qSteps('增量', 'dependency_closure').map(s => s.label + ':' + s.state).join(' '),
-    '复核:done 定会话窗口:done 收集变更:done 目录依赖:now 暂存应用:todo 提交对账:todo 模型增量:todo');
+    '复核:done 定会话窗口:done 收集变更:done 暂存应用:done 目录依赖:now 提交对账:todo 模型增量:todo 等待写入完成:todo 收尾提交:todo');
   const dep = qx.qRunHtml(Object.assign({}, run, { progress: Object.assign({}, run.progress, { stage: 'dependency_closure' }) }), false, now);
   eq('增量任务 目录依赖那一步：画步骤条、不露后端的名字', [/q-steps/.test(dep), dep.includes('步骤：目录依赖'), dep.includes('dependency_closure')].join(), 'true,true,false');
   eq('增量任务 后端会报的步骤名都给中文', ['dependency_closure', 'write_marker', 'durable_pending', 'room_calculator'].map(s => qx.qStageWord(s)).join(' '), '目录依赖 开始 等待写入完成 算房间');
   eq('增量任务 批次模型半边与收尾前那几步也给中文（不再露出「步骤：units」）',
     ['units', 'side_actions', 'pre_generation', 'generation', 'post_generation_aabb', 'equip_derived', 'mdb_reload', 'commit'].map(s => qx.qStageWord(s)).join(' | '),
     '生成模型 | 位姿 / 删除 / 级联 | 准备生成模型 | 生成模型 | 更新包围盒 | 算设备派生量 | 重读 MDB 声明 | 写回');
-  eq('增量任务 增量批次走了首次导入的路：按实际步骤画', qx.qSteps('增量', 'drain_lanes').filter(s => s.state === 'now').map(s => s.label).join(), '等待写入完成');
+  eq('增量任务 增量批次走了首次导入的路：按实际步骤画', qx.qSteps('增量', 'drain_lanes', { data_done: 10, data_total: 10 }).map(s => s.label + ':' + s.state).join(' '),
+    '复核:done 解析保存:done 生成模型:done 目录依赖:done 等待写入完成:now 核对:todo 收尾提交:todo');
+  eq('增量任务 durable_pending 映射到等待写入完成，步骤条不消失', qx.qSteps('初始化', 'durable_pending').filter(s => s.state === 'now').map(s => s.label).join(), '等待写入完成');
+  eq('增量任务 增量流程的 generation / rooms 子阶段不让步骤条消失',
+    [qx.qSteps('增量', 'generation').filter(s => s.state === 'now').map(s => s.label).join(),
+     qx.qSteps('增量', 'rooms').filter(s => s.state === 'now').map(s => s.label).join(),
+     qx.qSteps('补模型', 'units').filter(s => s.state === 'now').map(s => s.label).join()].join(' | '),
+    '模型增量 | 模型增量 | 生成模型');
   eq('增量任务 整库重建先清库', qx.qSteps('重新解析', 'wipe_reinit').map(s => s.label + ':' + s.state).slice(0, 3).join(' '), '复核:done 清库:now 解析保存:todo');
-  eq('增量任务 只生成模型的步骤条', qx.qSteps('补模型', 'model_generate').map(s => s.label + ':' + s.state).join(' '), '排模型:done 生成模型:now');
+  eq('增量任务 只生成模型的步骤条', qx.qSteps('补模型', 'model_generate').map(s => s.label + ':' + s.state).join(' '), '排模型:done 生成模型:now 等待写入完成:todo 收尾提交:todo');
   eq('增量任务 刚开始的批次停在复核', qx.qSteps('增量', 'data_parse')[0].state, 'now');
   eq('增量任务 认不出的步骤：不画步骤条', qx.qSteps('增量', 'something_new'), null);
+  const stepLabels = (intent, stage, p) => { const s = qx.qSteps(intent, stage, p); return s ? s.map(x => x.label).join(' ') : ''; };
+  const incFlow = '复核 定会话窗口 收集变更 暂存应用 目录依赖 提交对账 模型增量 等待写入完成 收尾提交';
+  const modelFlow = '排模型 生成模型 等待写入完成 收尾提交';
+  eq('增量 durable_pending / task_end 留在增量步骤条，不串到首次导入', [stepLabels('增量', 'durable_pending'), stepLabels('增量', 'task_end')].join(' || '), incFlow + ' || ' + incFlow);
+  eq('补模型 durable_pending / task_end / write_marker 留在补模型步骤条', [stepLabels('补模型', 'durable_pending'), stepLabels('补模型', 'task_end'), stepLabels('补模型', 'write_marker')].join(' || '), modelFlow + ' || ' + modelFlow + ' || ' + modelFlow);
+  eq('增量 durable_pending 停在等待写入完成，步骤里没有解析保存和核对', qx.qSteps('增量', 'durable_pending').filter(s => s.state === 'now').map(s => s.label).join() + '|' + stepLabels('增量', 'durable_pending').includes('解析保存') + '|' + stepLabels('增量', 'task_end').includes('核对'), '等待写入完成|false|false');
+  eq('补模型 write_marker 与 data_parse 停在排模型', [qx.qSteps('补模型', 'write_marker'), qx.qSteps('补模型', 'data_parse')].map(s => s.filter(x => x.state === 'now').map(x => x.label).join()).join(' | '), '排模型 | 排模型');
+  eq('增量 commit 停在提交对账，不提前点亮模型增量', qx.qSteps('增量', 'commit').filter(s => s.state === 'now').map(s => s.label).join() + '|' + qx.qSteps('增量', 'commit').filter(s => s.label === '模型增量').map(s => s.state).join(), '提交对账|todo');
+  eq('增量带解析数字时 commit 与 rooms 落在首次导入的收尾提交', [qx.qSteps('增量', 'commit', { data_done: 10, data_total: 10 }), qx.qSteps('增量', 'rooms', { data_done: 3, data_total: 3 })].map(s => s.map(x => x.label).join(' ') + '#' + s.filter(x => x.label === '收尾提交').map(x => x.state).join()).join(' | '),
+    '复核 解析保存 生成模型 目录依赖 等待写入完成 核对 收尾提交#now | 复核 解析保存 生成模型 目录依赖 等待写入完成 核对 收尾提交#now');
+  eq('增量 stage_apply 在目录依赖之前', qx.qSteps('增量', 'stage_apply').map(s => s.label + ':' + s.state).slice(2, 5).join(' '), '收集变更:done 暂存应用:now 目录依赖:todo');
+  eq('不认识的意图或没收录的阶段不借用别的步骤条', [qx.qSteps('其他', 'task_end'), qx.qSteps('增量', 'verify'), qx.qSteps('补模型', 'identity_check')].every(s => s === null), true);
   eq('增量任务 认不出的步骤：照原样写步骤名', qx.qStageWord('something_new'), 'something_new');
 
   eq('增量任务 五种来源', ['node_generate', 'manual', 'rollback', 'rescan', 'trigger'].map(s => qx.qSourceWord(s)).join(' '), '节点带出 人工 重启恢复 巡检 文件变更');
   eq('增量任务 要做的', ['初始化', '增量', '重新解析', '补模型', 'other'].map(s => qx.qIntentWord(s)).join(' '), '首次导入 增量 整库重建 只生成模型 other');
   eq('增量任务 会话区间（只生成模型写「到 N」）', fx.rows.map(r => qx.qRange(r)).join(' | '), '1 → 448 | 112 → 115 | 到 39 | 88 → 90');
   eq('增量任务 会话区间 没有起点 / 都没有', [qx.qRange({ intent: '增量', end_sesno: 9 }), qx.qRange({ intent: '增量' })].join(' | '), '到 9 | —');
-  eq('增量任务 类型', ['DESI', 'CATA', 'DICT', ''].map(t => qx.qTypeWord(t)).join(' | '), 'DESI 设计库 | CATA 系统库 | DICT | —');
+  eq('增量任务 类型', ['DESI', 'CATA', 'DICT', 'SYST', 'ISOD', ''].map(t => qx.qTypeWord(t)).join(' | '), 'DESI 设计库 | CATA 系统库 | DICT 字典库 | SYST 系统库 | ISOD 轴测图库 | —');
 
   let rows = qx.qTableRows(fx, now);
   eq('增量任务 队列表：在跑的不进表，暂停时不是节点带出的写「暂停中」，挂起的排最后', rows.map(r => line(r) + ' ' + r.wait).join(' | '),
@@ -3757,6 +3784,150 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   eq('增量任务 页签排在「概览与日志」后面', /data-view="overview"[^\n]*\n\s*<button class="seg-btn" data-view="queue" onclick="switchView\('queue'\)">增量任务/.test(markup), true);
   eq('增量任务 概览卡片有「看队列 →」', /onclick="switchView\('queue'\)">看队列 →<\/button>/.test(markup), true);
   eq('增量任务 切页认得这一页', /const VIEWS = \[[^\]]*'queue'/.test(read('c3-actions.js')), true);
+
+  eq('库阶段不是执行步骤', [qx.isDataPhase('system'), qx.isDataPhase('catalog'), qx.isDataPhase('design'), qx.isDataPhase('解析'), qx.isDataPhase('')].join(','), 'true,true,true,false,false');
+  const barePhase = (phase, stage) => qx.qRunHtml({ dbnum: 9, state: 'running', intent: '增量', phase, progress: stage ? { stage } : null }, false, now);
+  eq('在跑卡片不把库阶段 system/catalog/design 当步骤名', [barePhase('design'), barePhase('catalog'), barePhase('system')].every(h => !/步骤：|design|catalog|system/.test(h)), true);
+  eq('在跑卡片没有步骤名时仍写出模拟驱动的中文阶段', barePhase('解析').includes('解析'), true);
+  eq('在跑卡片有步骤名时写中文步骤、不写库阶段', [/步骤：写回/.test(barePhase('design', 'commit')), barePhase('design', 'commit').includes('design')].join(), 'true,false');
+  const blockedRow = { dbnum: 8000, state: 'queued', intent: '增量', db_type: 'DESI', waiting_on: [7333], waiting_on_blocked: [7333] };
+  const blockedStatus = qx.qStatus(blockedRow, false, false);
+  eq('前置库失败停跑：排队行标红「前置已停」', [blockedStatus.word, blockedStatus.tone, blockedStatus.sub].join('|'), '前置已停|bad|前置库 7333 失败停跑');
+  eq('前置库失败停跑：队列表用红色芯片', qx.qRowHtml(qx.qTableRows({ paused: false, rows: [blockedRow] }, now)[0]).includes('chip bad'), true);
+  eq('前置库失败停跑：缺省或空数组保持排队；挂起行仍写挂起', [qx.qStatus({ state: 'queued' }, false, false).word, qx.qStatus({ state: 'queued', waiting_on_blocked: [] }, false, false).word, qx.qStatus({ state: 'held', waiting_on_blocked: [1] }, false, false).word].join(' '), '排队 排队 挂起');
+
+  const qDom = {};
+  const qRec = { text: {}, html: {}, off: {}, tone: {}, pop: '' };
+  const qCls = () => ({ toggle() {}, add() {}, remove() {}, contains() { return false; } });
+  qx.byId = id => qDom[id] || (qDom[id] = { classList: qCls(), className: '', textContent: '', setAttribute() {}, getAttribute() { return null; }, hasAttribute() { return false; }, removeAttribute() {} });
+  qx.setText = (id, t) => { qRec.text[id] = t; };
+  qx.setHtml = (id, h) => { qRec.html[id] = h; };
+  qx.setHidden = () => {};
+  qx.setOff = (id, off, tip) => { qRec.off[id] = (off ? 'off' : 'on') + '|' + (tip || ''); };
+  qx.setTip = () => {};
+  qx.setLink = () => {};
+  qx.kpiTone = (id, t) => { qRec.tone[id] = t || ''; };
+  qx.srvNow = () => now;
+  qx.doctorFinding = null;
+  qx.recentNotices = [];
+  qx.TICK_TIP = '';
+  qx.hist = [];
+  qx.enabledSvcs = () => [];
+  qx.svcActing = () => false;
+  qx.activeJob = () => null;
+  qx.rootDisk = () => null;
+  qx.systemDisk = () => null;
+  qx.tickCells = () => [];
+  qx.ticksHtml = () => '';
+  qx.sparkSvg = () => '';
+  qx.plantUiLinks = () => ({ plantUi: '', why: '', backend: '' });
+  qx.URL = URL;
+  qx.Pop = { open: (_a, html) => { qRec.pop = html; } };
+  qx.curView = 'overview';
+  const c2src = read('c2-status.js');
+  for (const name of ['backendNoDb', 'backendUnresponsive', 'flagHtml', 'deriveProblems', 'openFailList', 'renderKpis', 'renderSubRow']) vm.runInContext(grab(c2src, name), qx);
+  vm.runInContext(grab(read('c1-core.js'), 'safeUrl'), qx);
+
+  const be = (extra) => ({ services: [Object.assign({ name: 'backend', state: 'stopped', pid: 0 }, extra)] });
+  eq('backendUnresponsive 健康检查没通过', qx.backendUnresponsive(be({ state: 'bad', pid: 4, reason_code: 'health_failed' })), true);
+  eq('backendUnresponsive 有进程但不是正常', qx.backendUnresponsive(be({ state: 'waiting', pid: 4 })), true);
+  eq('backendUnresponsive 进程不在', qx.backendUnresponsive(be({ state: 'stopped', pid: 0, reason_code: 'not_running' })), false);
+  eq('backendUnresponsive 连不上数据库不算', qx.backendUnresponsive(be({ state: 'bad', pid: 4, reason_code: 'db_disconnected' })), false);
+  eq('backendUnresponsive 正常或没有后端', qx.backendUnresponsive(be({ state: 'ok', pid: 4 })) === false && qx.backendUnresponsive({ services: [] }) === false, true);
+
+  qx.renderSubRow(Object.assign(be({ state: 'bad', pid: 15, reason_code: 'health_failed' }), { drift: [] }), { down: false });
+  eq('队列开关 健康检查未响应', qRec.off['queue-toggle'], 'off|后端健康检查未响应，现在改不了');
+  qx.renderSubRow(Object.assign(be({ state: 'stopped', pid: 0 }), { drift: [] }), { down: false });
+  eq('队列开关 进程不在才写没在跑', qRec.off['queue-toggle'], 'off|后端没在跑，现在改不了');
+  qx.renderSubRow(Object.assign(be({ state: 'bad', pid: 15, reason_code: 'db_disconnected' }), { drift: [] }), { down: false });
+  eq('队列开关 连不上数据库优先', qRec.off['queue-toggle'], 'off|后端连不上数据库，现在改不了');
+
+  const kCtx = { o: { key: 'ok' }, problems: [] };
+  const hostless = extra => Object.assign({ guard: {}, host: {}, drift: [] }, be(extra));
+  qx.renderKpis(hostless({ state: 'bad', pid: 20, reason_code: 'health_failed' }), kCtx);
+  eq('概览任务卡 健康检查未响应', qRec.html['kpi-job-f1'], '后端健康检查未响应');
+  qx.renderKpis(hostless({ state: 'stopped', pid: 0 }), kCtx);
+  eq('概览任务卡 进程不在', qRec.html['kpi-job-f1'], '后端没在跑');
+  qx.renderKpis(hostless({ state: 'bad', pid: 20, reason_code: 'db_disconnected' }), kCtx);
+  eq('概览任务卡 连不上数据库', qRec.html['kpi-job-f1'], '后端连不上数据库');
+
+  const rowOf = (phase, stage) => ({
+    services: [{ name: 'backend', state: 'ok', pid: 1 }], guard: {}, host: {},
+    jobs_summary: {
+      running: 1, queued: 0, held: 0, paused: false,
+      rows: [{ state: 'running', dbnum: 7997, intent: '增量', phase, since: 'not-a-time', progress: stage ? { stage } : null }],
+      failures_24h: [], done_24h: { ok: 1, failed: 0 }
+    }
+  });
+  qx.renderKpis(rowOf('design', 'commit'), kCtx);
+  eq('概览任务卡 没时刻时写步骤中文、不露库阶段', /写回/.test(qRec.html['kpi-job-f1']) && !/design/.test(qRec.html['kpi-job-f1']), true);
+  qx.renderKpis(rowOf('design', ''), kCtx);
+  eq('概览任务卡 只有库阶段时不写 design', /design/.test(qRec.html['kpi-job-f1']), false);
+  qx.renderKpis(rowOf('解析', ''), kCtx);
+  eq('概览任务卡 模拟驱动的中文阶段照旧写', /解析/.test(qRec.html['kpi-job-f1']), true);
+
+  const withFails = (fails, failed) => ({
+    services: [{ name: 'backend', state: 'ok', pid: 1 }], guard: {}, host: {},
+    jobs_summary: { running: 0, queued: 0, rows: [], failures_24h: fails, done_24h: { ok: 1, failed } }
+  });
+  qx.renderKpis(withFails([{ dbnum: 1, message: 'a', at: '2026-11-20T16:00:00+08:00' }], 3), kCtx);
+  eq('概览任务卡 失败次数取明细与 done_24h 的较大值，有明细就弹浮层', /data-act="fails"/.test(qRec.html['kpi-job-f2']) && /24 小时失败 3/.test(qRec.html['kpi-job-f2']) && qRec.tone['kpi-job'] === 'bad', true);
+  qx.renderKpis(withFails([], 2), kCtx);
+  eq('概览任务卡 只有 done_24h 失败数时红按钮跳增量任务', /data-act="fails"/.test(qRec.html['kpi-job-f2']) === false && /switchView\('queue'\)/.test(qRec.html['kpi-job-f2']) && /24 小时失败 2/.test(qRec.html['kpi-job-f2']) && qRec.tone['kpi-job'] === 'bad', true);
+  qx.renderKpis(withFails([], 0), kCtx);
+  eq('概览任务卡 没有失败不标红', qRec.html['kpi-job-f2'] === '' && qRec.tone['kpi-job'] === '', true);
+
+  const problemOf = js => qx.deriveProblems({ services: [], guard: {}, host: {}, drift: [], jobs_summary: js }, null, false).find(p => p.key === 'fails');
+  const both = problemOf({ failures_24h: [{ dbnum: 9, message: '写库失败', at: '2026-11-20T16:00:00+08:00' }], done_24h: { failed: 4, ok: 1 } });
+  eq('问题条 失败次数取较大值，主按钮去增量任务', both.text + '|' + both.sub + '|' + both.act.label, '后端任务近 24 小时失败 4 次|写库失败|看增量任务');
+  const jumped = [];
+  qx.switchView = name => jumped.push(name);
+  both.act.run();
+  eq('问题条 主按钮切到 queue', jumped.join(), 'queue');
+  const onlyDc = problemOf({ failures_24h: [], done_24h: { failed: 2, ok: 1 } });
+  eq('问题条 只有 done_24h 失败也列出来', onlyDc.text + '|' + onlyDc.sub, '后端任务近 24 小时失败 2 次|');
+  eq('问题条 没有失败不列', !!problemOf({ failures_24h: [], done_24h: { failed: 0, ok: 1 } }), false);
+
+  qx.curView = 'overview';
+  qx.lastStatus = { jobs_summary: { failures_24h: [{ dbnum: 9, message: '写库失败', at: '2026-11-20T16:00:00+08:00' }] }, urls: { ops: 'http://10.0.0.5:8022/ops' } };
+  qx.openFailList({});
+  eq('失败浮层 去增量任务页并打开运维面板，不再去任务记录', /switchView\('queue'\)/.test(qRec.pop) && /去增量任务页/.test(qRec.pop) && /打开后端运维面板/.test(qRec.pop) && /runAct\(\{ href:/.test(qRec.pop) && !/switchView\('jobs'\)/.test(qRec.pop), true);
+  qx.curView = 'queue';
+  qx.lastStatus = { jobs_summary: { failures_24h: [{ dbnum: 9, message: '', at: '2026-11-20T16:00:00+08:00' }] } };
+  qx.openFailList({});
+  eq('失败浮层 已在增量任务页且没有运维链接：不画空跳转', /pop-sep|switchView|去增量任务页|打开后端运维面板/.test(qRec.pop), false);
+  qx.lastStatus = { jobs_summary: { failures_24h: [] }, urls: { ops: 'http://10.0.0.5:8022/ops' } };
+  qx.openFailList({});
+  eq('失败浮层 已在增量任务页仍给出运维面板', /打开后端运维面板/.test(qRec.pop) && /pop-sep/.test(qRec.pop) && !/去增量任务页/.test(qRec.pop), true);
+  qx.lastStatus = { jobs_summary: { failures_24h: [] }, urls: { ops: 'javascript:alert(1)' } };
+  qx.openFailList({});
+  eq('失败浮层 不安全的运维链接不画', /pop-sep|打开后端运维面板/.test(qRec.pop), false);
+
+  qx.renderQueue(be({ state: 'bad', pid: 15, reason_code: 'health_failed' }), { down: false });
+  eq('增量页 健康检查未响应，不写没在跑', qRec.html['q-run'].includes('后端健康检查未响应') && qRec.html['q-body'].includes('后端健康检查未响应') && qRec.off['q-resume'] === 'off|后端健康检查未响应，现在改不了' && !qRec.html['q-run'].includes('后端没在跑'), true);
+  qx.renderQueue(be({ state: 'stopped', pid: 0 }), { down: false });
+  eq('增量页 进程不在才写没在跑', qRec.html['q-run'].includes('后端没在跑') && !qRec.html['q-run'].includes('健康检查'), true);
+  const dayFail = (dbnum, at) => ({ dbnum, at, message: '写失败' });
+  qx.renderQueue({
+    backend: {},
+    jobs_summary: {
+      running: 0, queued: 0, held: 1, paused: false,
+      rows: [{ dbnum: 7998, state: 'held', intent: '增量', waiting_on: [7333], waiting_on_blocked: [7333, 8000] }],
+      failures_24h: [dayFail(1, '2026-11-20T16:00:00+08:00'), dayFail(2, '2026-11-20T15:00:00+08:00')],
+      done_24h: { ok: 4, failed: 0 }, recent: []
+    }
+  }, { down: false });
+  eq('增量页 近 24 小时失败数取内存明细与 done_24h 的较大值', qRec.text['q-k-day-unit'], '完成 · 2 失败');
+  eq('增量页 挂起行的前置库失败停跑如实提示', qRec.text['q-k-held-f1'], '7998 前置库 7333、8000 失败停跑');
+  qx.renderQueue({
+    backend: {},
+    jobs_summary: {
+      running: 0, queued: 0, held: 1, paused: false, rows: [{ dbnum: 7998, state: 'held', waiting_on: [7333] }],
+      failures_24h: [dayFail(1, '2026-11-20T16:00:00+08:00')], done_24h: { ok: 4, failed: 5 }, recent: []
+    }
+  }, { down: false });
+  eq('增量页 done_24h 失败更多时用它', qRec.text['q-k-day-unit'], '完成 · 5 失败');
+  eq('增量页 挂起行没有 waiting_on_blocked 时照旧', qRec.text['q-k-held-f1'], '7998 等系统库 7333 跑完');
 }
 
 // ── 服务守护（规范 045）：开关出不出、为什么置灰、每个服务的一句、菜单里的「恢复自动重启」、开关和恢复发什么请求 ──
@@ -3911,6 +4082,101 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     await w.resumeWatchdog('rs_server');
     eq('守护 回话前切了服务器：不说也不刷新', calls.join(' / ') + ' | ' + toasts.length, 'POST /v1/watchdog/resume | 0');
   });
+}
+
+// 设计库表头排序：按库号、类型、名称、文件大小、模型升/降序排，相同值按库号升序稳定兜底
+{
+  const dx = {};
+  vm.createContext(dx);
+  const src = read('d-dbnums.js');
+  for (const name of ['dbnumModelRank', 'compareDbnums']) vm.runInContext(grab(src, name), dx);
+  const sample = [
+    { dbnum: 7998, db_type: 'DESI', name: '/PIPES', file_size: 4096, initialized: true, pieces: 120 },
+    { dbnum: 1112, db_type: 'DESI', name: '/EQUIP', file_size: 1024, initialized: false, pieces: 0 },
+    { dbnum: 7330, db_type: 'ISOD', name: '/MDS/SPECIALS', file_size: 8192, initialized: true, pieces: 364 },
+    { dbnum: 6003, db_type: 'DESI', name: '', file_size: null, initialized: false, pieces: 0 },
+  ];
+  const by = (key, desc) => sample.slice().sort((a, b) => dx.compareDbnums(a, b, key, desc)).map(d => d.dbnum).join(',');
+  eq('设计库排序 按库号升序/降序', by('dbnum', false) + ' | ' + by('dbnum', true), '1112,6003,7330,7998 | 7998,7330,6003,1112');
+  eq('设计库排序 按类型升序/降序', by('type', false) + ' | ' + by('type', true), '1112,6003,7998,7330 | 7330,1112,6003,7998');
+  eq('设计库排序 按名称升序/降序', by('name', false) + ' | ' + by('name', true), '6003,1112,7330,7998 | 7998,7330,1112,6003');
+  eq('设计库排序 按文件大小升序/降序（缺大小排最前/最后）', by('size', false) + ' | ' + by('size', true), '6003,1112,7998,7330 | 7330,7998,1112,6003');
+  eq('设计库排序 按模型（未生成 < 已生成件数）升序/降序', by('model', false) + ' | ' + by('model', true), '1112,6003,7998,7330 | 7330,7998,1112,6003');
+  dx.dbnumsList = sample;
+  vm.runInContext(grab(src, 'isDesignDb'), dx);
+  vm.runInContext(grab(src, 'uninitializedDbnums'), dx);
+  eq('设计库一键初始化 筛选全部未初始化库并升序排列', dx.uninitializedDbnums().join(','), '1112,6003');
+  eq('isDesignDb 只认空类型、DESI、ISOD', [dx.isDesignDb({ db_type: 'DESI' }), dx.isDesignDb({ db_type: 'cata' }), dx.isDesignDb({ db_type: 'SYST' }), dx.isDesignDb({ kind: 'ISOD' }), dx.isDesignDb({ db_type: 'DICT' }), dx.isDesignDb({}), dx.isDesignDb({ db_type: '  desi  ' })].join(','), 'true,false,false,true,false,true,true');
+  dx.dbnumsList = sample.concat([
+    { dbnum: 500, db_type: 'CATA', name: '/CATA', initialized: false },
+    { dbnum: 90, db_type: 'SYST', initialized: false },
+    { dbnum: 70, db_type: 'DICT', initialized: false },
+    { dbnum: 42, db_type: ' desi ', initialized: false },
+    { dbnum: 7, kind: 'ISOD', initialized: false },
+    { dbnum: 8, db_type: '', initialized: false }
+  ]);
+  eq('设计库一键初始化 丢掉元件库、系统库和字典库', dx.uninitializedDbnums().join(','), '7,8,42,1112,6003');
+
+  const els = {};
+  const mk = () => ({ textContent: '', className: '', checked: false, indeterminate: false, disabled: false, classList: { toggle() {} } });
+  const body = { html: '' };
+  Object.defineProperty(body, 'innerHTML', { get: () => body.html, set: v => { body.html = v; } });
+  const offs = {};
+  dx.byId = id => {
+    if (id === 'dbnums-head') return null;
+    if (id === 'dbnums-body') return body;
+    if (id === 'dbnum-filter') return { value: '' };
+    return els[id] || (els[id] = mk());
+  };
+  dx.setHidden = () => {};
+  dx.setText = () => {};
+  dx.setOff = (id, off, tip) => { offs[id] = (off ? 'off' : 'on') + '|' + (tip || ''); };
+  dx.roomBusy = () => false;
+  dx.roomGateText = () => '';
+  dx.lastStatus = { backend: { room_status: 'ready' } };
+  dx.selectedDbnums = new Set();
+  dx.dbnumRows = () => [];
+  dx.dbnumsErr = '';
+  dx.dbnumsSort = { key: 'dbnum', desc: false };
+  dx.esc = s => String(s == null ? '' : s);
+  dx.fmtFileSize = n => String(n);
+  for (const name of ['syncDbnumsSortHead', 'syncDbnumSel', 'renderDbnums']) vm.runInContext(grab(src, name), dx);
+  dx.dbnumsList = [
+    { dbnum: 1112, db_type: 'DESI', name: '/EQUIP', initialized: false },
+    { dbnum: 3, db_type: 'CATA', name: '/CATA', initialized: false },
+    { dbnum: 4, db_type: 'SYST', name: '/SYST', initialized: false },
+    { dbnum: 7330, db_type: 'ISOD', name: '/ISO', initialized: true, pieces: 2, file_size: 10 }
+  ];
+  dx.renderDbnums();
+  eq('设计库表不展示元件库和系统库', body.html.includes('1112') && body.html.includes('7330') && !body.html.includes('CATA') && !body.html.includes('SYST'), true);
+  dx.dbnumsList = [{ dbnum: 3, db_type: 'CATA', name: '/CATA', initialized: false }];
+  dx.renderDbnums();
+  eq('设计库表只有元件库时写没有设计库', body.html.includes('这个工程里没有设计库'), true);
+  dx.dbnumsList = [
+    { dbnum: 1, db_type: 'DESI', initialized: false },
+    { dbnum: 2, db_type: 'CATA', initialized: false },
+    { dbnum: 3, db_type: 'SYST', initialized: false },
+    { dbnum: 4, db_type: 'DESI', initialized: true }
+  ];
+  dx.syncDbnumSel();
+  eq('一键初始化全部不计元件库和系统库', dx.byId('btn-dbnums-init-all').textContent + '|' + offs['btn-dbnums-init-all'], '一键初始化全部 (1)…|on|无需勾选，将全部未初始化的设计库排入初始化队列');
+  dx.dbnumsList = [{ dbnum: 2, db_type: 'CATA', initialized: false }];
+  dx.syncDbnumSel();
+  eq('一键初始化全部 没有设计库时置灰', dx.byId('btn-dbnums-init-all').textContent + '|' + offs['btn-dbnums-init-all'], '一键初始化全部…|off|暂无可初始化的设计库');
+  dx.dbnumsList = Array.from({ length: 2000 }, (_, i) => ({ dbnum: i + 1, db_type: 'DESI', initialized: false }));
+  dx.syncDbnumSel();
+  eq('一键初始化全部 2000 个设计库仍可提交', offs['btn-dbnums-init-all'].startsWith('on|'), true);
+  dx.dbnumsList.push({ dbnum: 2001, db_type: 'DESI', initialized: false });
+  dx.syncDbnumSel();
+  eq('一键初始化全部 超过 2000 个设计库置灰', offs['btn-dbnums-init-all'], 'off|单次最多 2000 个库，请分批勾选初始化');
+  dx.dbnumsList = Array.from({ length: 2001 }, (_, i) => ({ dbnum: i + 1, db_type: i % 2 ? 'CATA' : 'SYST', initialized: false }));
+  dx.dbnumsList.push({ dbnum: 9000, db_type: 'DESI', initialized: false });
+  dx.syncDbnumSel();
+  eq('一键初始化全部 元件库和系统库不占 2000 名额', dx.byId('btn-dbnums-init-all').textContent + '|' + offs['btn-dbnums-init-all'].startsWith('on|'), '一键初始化全部 (1)…|true');
+  const proto = fs.readFileSync(path.join(__dirname, '..', 'deploy-dash-proto', 'PROTOCOL.md'), 'utf8');
+  const spec = fs.readFileSync(path.join(__dirname, '..', '..', '..', 'docs', 'specs', 'deploy-dash-acceptance-spec.md'), 'utf8');
+  eq('协议 init 库号上限写成 2000', /\{ "dbnums": \[u32…\] \}`（1–2000 个正整数）/.test(proto) && !/1–200 个正整数/.test(proto), true);
+  eq('验收 AC-06.2 与用户故事把设计库上限写成 2000', /2000 库上限护栏/.test(spec) && /超 `2000` 个库/.test(spec) && /`1\.\.2000`/.test(spec) && !/超 `200` 个库/.test(spec) && !/`1\.\.200`/.test(spec), true);
 }
 
 (async () => {

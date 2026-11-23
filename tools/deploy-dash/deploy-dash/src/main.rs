@@ -697,6 +697,7 @@ fn import_sites_into_store(store: &client_store::ClientStore, raw_share: &str) -
                 order,
                 upgrade_key: client_store::StoredToken::None,
                 auto_upgrade: false,
+                ..Default::default()
             });
             added += 1;
         }

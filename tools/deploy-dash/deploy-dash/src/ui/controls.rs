@@ -23,7 +23,7 @@ impl DashApp {
         let (incr_text, incr_color) = match incr {
             Some(true) => ("开 · 文件变了就处理", t.ink2),
             Some(false) => ("关 · 批次先攒着不处理", t.muted),
-            None => ("后端没在跑", t.muted),
+            None => (self.st.backend_down_label(), t.muted),
         };
         let generated = self.dbnums.iter().filter(|r| r.initialized).count();
         let gen_text = if generating {
