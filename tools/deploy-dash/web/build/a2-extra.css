@@ -254,3 +254,21 @@
 .kpi-bar{display:flex;align-items:center;gap:6px;flex:1;min-width:0}
 .kpi-bar .q-bar{flex:1}
 .kpi-bar b{font-weight:600;color:var(--ink);font-variant-numeric:tabular-nums}
+/* 异地协同（规范 046） */
+.collab-steps{display:flex;gap:8px;margin:0 0 12px;padding:0;list-style:none;flex-wrap:wrap}
+.collab-step{display:inline-flex;align-items:center;gap:6px;color:var(--muted);font-size:12px}
+.collab-step>span{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;border-radius:999px;background:var(--soft);font-variant-numeric:tabular-nums}
+.collab-step-on{color:var(--ink);font-weight:600}
+.collab-step-on>span{background:var(--accent-bg);color:var(--ink)}
+.collab-step-done{color:var(--ink2)}
+.collab-stack{display:flex;flex-direction:column;gap:12px}
+.collab-card{padding:12px;border:1px solid var(--line);border-radius:var(--radius)}
+.collab-card h3{margin:0 0 8px;font-size:13px;font-weight:600}
+.collab-dbs{display:flex;flex-wrap:wrap;gap:6px 12px;max-height:180px;overflow:auto;margin-top:8px}
+.collab-check{margin:0;padding:8px 16px 12px;list-style:none;display:flex;flex-direction:column;gap:6px}
+.collab-banner{margin:0 0 12px;padding:10px 12px;border-radius:var(--radius);background:var(--soft);font-size:13px}
+.collab-banner-warn{background:var(--warn-bg);color:var(--warn-ink)}
+.collab-acts{white-space:nowrap}
+.collab-acts .btn-sm{margin-right:4px}
+.collab-fw{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--ink2)}
+.collab-fw textarea{width:100%;font-family:var(--mono);font-size:12px}

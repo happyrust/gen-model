@@ -44,6 +44,7 @@
     <button class="seg-btn" data-view="queue" onclick="switchView('queue')">增量任务<span class="tab-badge hidden" id="q-tab-badge"></span></button>
     <button class="seg-btn" data-view="dbnums" onclick="switchView('dbnums')">设计库</button>
     <button class="seg-btn" data-view="rooms" onclick="switchView('rooms')">房间</button>
+    <button class="seg-btn hidden" id="tab-collab" data-view="collab" onclick="switchView('collab')">异地协同</button>
     <button class="seg-btn" data-view="config" onclick="switchView('config')">设置</button>
     <button class="seg-btn" data-view="jobs" onclick="switchView('jobs')">任务记录</button>
   </nav>
@@ -381,6 +382,18 @@
         <tbody id="rooms-body"></tbody>
       </table>
     </div>
+  </section>
+
+  <!-- 异地协同（规范 046）：组网向导和组状态。入口按 collab.v1 显隐。 -->
+  <section id="view-collab" class="panel-card hidden" aria-label="异地协同">
+    <div class="card-head">
+      <div class="card-head-left">
+        <h2 class="card-title">异地协同</h2>
+        <span class="card-note" id="collab-summary"></span>
+      </div>
+      <div class="card-tools" id="collab-tools"></div>
+    </div>
+    <div id="collab-body"></div>
   </section>
 
   <!-- 设置：按服务分组，服务菜单里的「设置…」会跳到对应的组 -->

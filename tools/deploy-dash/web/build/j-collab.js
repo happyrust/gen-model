@@ -1,0 +1,2006 @@
+// =========================================================================
+// 异地协同（规范 046 第 8.4 节）
+// 网页只调代理的 /v1/collab/*、/v1/collab/group、/v1/broker/*。
+// 密钥只留在本页内存：不进浏览器保存的数据，不进日志，组定义里也不写。
+// =========================================================================
+
+function collabIdOk(raw) {
+  return /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(String(raw == null ? '' : raw).trim());
+}
+function collabFitId(raw) {
+  let s = String(raw == null ? '' : raw).replace(/[^A-Za-z0-9_-]/g, '-').replace(/^[^A-Za-z0-9]+/, '');
+  if (!s) s = 'm';
+  if (s.length > 32) s = s.slice(0, 32);
+  return collabIdOk(s) ? s : 'm';
+}
+function collabCodeKey(raw) {
+  return String(raw == null ? '' : raw).trim().toLowerCase();
+}
+function collabHost(raw) {
+  const s = String(raw == null ? '' : raw).trim();
+  if (!s) return '';
+  try {
+    const u = new URL(/^https?:\/\//i.test(s) ? s : ('http://' + s));
+    return u.hostname || '';
+  } catch (_) {
+    return '';
+  }
+}
+function collabServerId(node) {
+  if (!node) return '';
+  if (typeof node === 'string') return node;
+  return String(node.origin || node.server || '');
+}
+function collabMemberKey(m) {
+  const origin = collabCodeKey(collabServerId(m));
+  const site = collabCodeKey(m && (m.site || m.name));
+  return origin + '|' + site;
+}
+function collabSiteArg(m) {
+  if (!m) return '';
+  if (m.siteKey != null) return String(m.siteKey);
+  if (m.isDefault || m.is_default) return '';
+  return String(m.site || m.name || '');
+}
+function collabApiBase(node) {
+  if (!node || node.base == null) return '';
+  return node.base;
+}
+function defaultLocation(server, site) {
+  let id = '';
+  if (server && typeof server === 'object') id = String(server.name || '').trim() || collabHost(server.origin || server.base) || 'local';
+  else id = String(server || '').trim() || 'local';
+  const siteName = String(site || '').trim() || 'site';
+  return collabFitId(id + '-' + siteName);
+}
+function brokerHostFor(member, broker) {
+  const a = collabCodeKey(collabServerId(member));
+  const b = collabCodeKey(collabServerId(broker));
+  if (a && a === b) return '127.0.0.1';
+  return collabHost(broker && (broker.host || broker.origin || broker.base));
+}
+function collabAdvertiseFor(member) {
+  const host = collabHost(member && (member.origin || member.base));
+  const port = member && Number(member.backendPort);
+  if (!host || !port) return '';
+  const shown = host.indexOf(':') >= 0 ? '[' + host + ']' : host;
+  return 'http://' + shown + ':' + port;
+}
+function collabAdvertiseOk(raw) {
+  try {
+    const u = new URL(String(raw || ''));
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    if (!u.hostname || !u.port) return false;
+    if (u.username || u.password || u.search || u.hash) return false;
+    if (u.pathname && u.pathname !== '/') return false;
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+function collabBrokerHostOk(raw) {
+  const s = String(raw == null ? '' : raw).trim();
+  if (!s || /:\/\/|[/\s]/.test(s)) return false;
+  return true;
+}
+function collabDbList(list) {
+  const out = [];
+  const arr = Array.isArray(list) ? list : [];
+  for (let i = 0; i < arr.length; i++) {
+    if (arr[i] === '' || arr[i] == null) continue;
+    const v = Number(arr[i]);
+    if (Number.isInteger(v)) out.push(v);
+  }
+  return out;
+}
+function collabMemberName(members, index) {
+  const m = members && members[index];
+  if (!m) return '成员' + (Number(index) + 1);
+  return m.location || m.site || m.name || ('成员' + (Number(index) + 1));
+}
+function validateCollabPlan(plan) {
+  const errors = [];
+  const members = (plan && Array.isArray(plan.members)) ? plan.members : [];
+  const gid = String((plan && plan.group_id) || '').trim();
+  if (!collabIdOk(gid)) errors.push({ rule: 'group_id', message: '组标识要以字母或数字开头，最长 32 个字符，只能含字母、数字、下划线和连字符' });
+  if (members.length < 2) errors.push({ rule: 'member_count', message: '至少勾选 2 个成员' });
+  const seenLoc = new Map();
+  for (let i = 0; i < members.length; i++) {
+    const m = members[i] || {};
+    const loc = String(m.location || '').trim();
+    if (!collabIdOk(loc)) errors.push({ rule: 'location', index: i, location: loc, message: '「' + collabMemberName(members, i) + '」的 location 不合格式' });
+    const lk = loc.toLowerCase();
+    if (lk && seenLoc.has(lk)) errors.push({ rule: 'location_dup', a: seenLoc.get(lk), b: i, location: loc, message: '「' + collabMemberName(members, seenLoc.get(lk)) + '」和「' + collabMemberName(members, i) + '」的 location 相同（不分大小写）' });
+    else if (lk) seenLoc.set(lk, i);
+    const dbs = collabDbList(m.location_dbs);
+    const raw = Array.isArray(m.location_dbs) ? m.location_dbs : [];
+    if (raw.length !== dbs.length) errors.push({ rule: 'db_range', index: i, message: '「' + collabMemberName(members, i) + '」有库号不是整数' });
+    const seenDb = new Set();
+    for (let d = 0; d < dbs.length; d++) {
+      const n = dbs[d];
+      if (n < 1 || n > 2147483647) errors.push({ rule: 'db_range', index: i, dbnum: n, message: '「' + collabMemberName(members, i) + '」的库号 ' + n + ' 不在 1 到 2147483647' });
+      if (seenDb.has(n)) errors.push({ rule: 'db_dup', index: i, dbnum: n, message: '「' + collabMemberName(members, i) + '」的自有库号 ' + n + ' 重复了' });
+      seenDb.add(n);
+    }
+    if (!collabBrokerHostOk(m.broker_host)) errors.push({ rule: 'broker_host', index: i, message: '「' + collabMemberName(members, i) + '」连接中继的主机名空着，或写成了带协议、斜杠的地址' });
+    if (!collabAdvertiseOk(m.advertise_base)) errors.push({ rule: 'advertise_bad', index: i, message: '「' + collabMemberName(members, i) + '」的对外地址要写成 http://主机:端口，不能带路径' });
+  }
+  for (let i = 0; i < members.length; i++) {
+    const left = new Set(collabDbList((members[i] || {}).location_dbs));
+    for (let j = i + 1; j < members.length; j++) {
+      const overlap = collabDbList((members[j] || {}).location_dbs).filter(n => left.has(n));
+      if (overlap.length) errors.push({ rule: 'db_overlap', a: i, b: j, dbnums: overlap, message: '「' + collabMemberName(members, i) + '」和「' + collabMemberName(members, j) + '」的自有库重叠：' + overlap.join('、') });
+    }
+  }
+  if (members.length && !members.some(m => collabDbList(m && m.location_dbs).length > 0)) errors.push({ rule: 'no_owned', message: '至少一个成员要有自有库，不能全组只收不发' });
+  if (members.length) {
+    const want = collabCodeKey(plan && plan.project_code);
+    let first = '';
+    let bad = false;
+    for (let i = 0; i < members.length; i++) {
+      const c = collabCodeKey(members[i] && members[i].code);
+      if (!c) bad = true;
+      else if (!first) first = c;
+      else if (c !== first) bad = true;
+      if (want && c !== want) bad = true;
+    }
+    if (bad) errors.push({ rule: 'code_mismatch', message: '成员的工程代号不一致' });
+  }
+  const byServer = new Map();
+  for (let i = 0; i < members.length; i++) {
+    const sid = collabCodeKey(collabServerId(members[i])) || ('#' + i);
+    if (!byServer.has(sid)) byServer.set(sid, []);
+    byServer.get(sid).push(i);
+  }
+  byServer.forEach(indexes => {
+    const seen = new Map();
+    for (let k = 0; k < indexes.length; k++) {
+      const i = indexes[k];
+      const adv = String((members[i] && members[i].advertise_base) || '').trim().toLowerCase();
+      if (!adv) continue;
+      if (seen.has(adv)) errors.push({ rule: 'advertise_dup', a: seen.get(adv), b: i, message: '「' + collabMemberName(members, seen.get(adv)) + '」和「' + collabMemberName(members, i) + '」在同一台服务器上，对外地址却相同' });
+      else seen.set(adv, i);
+    }
+  });
+  return { ok: errors.length === 0, errors: errors };
+}
+function collabEntryVisible(servers) {
+  return (servers || []).some(s => s && Array.isArray(s.caps) && s.caps.indexOf('collab.v1') >= 0);
+}
+function collabCandidateSite(server, site, code) {
+  const origin = collabServerId(server);
+  const isDefault = !!(site && (site.is_default || site.isDefault));
+  const siteName = String((site && (site.site || site.name)) || '');
+  const siteKey = site && site.siteKey != null ? String(site.siteKey) : (isDefault ? '' : siteName);
+  const ports = (site && site.ports) || {};
+  const backendPort = Number((site && site.backendPort) || ports.backend) || 0;
+  const group = site && site.group && site.group.group_id ? site.group : null;
+  const configGroupId = String((site && (site.configGroupId || (site.config && site.config.group_id))) || '');
+  return {
+    origin: origin,
+    base: server && server.base != null ? server.base : '',
+    serverName: String((server && (server.name || server.serverName)) || '') || collabHost(origin) || '当前面板',
+    site: siteName,
+    siteKey: siteKey,
+    isDefault: isDefault,
+    code: String(code || '').trim(),
+    state: (site && site.state) || '',
+    backend: (site && site.backend) || 'unknown',
+    backendPort: backendPort,
+    configGroupId: configGroupId,
+    group: group,
+    groupRev: group && group.rev != null ? Number(group.rev) : null,
+    parseError: !!(site && site.parseError),
+    dbnums: (site && site.dbnums) || null
+  };
+}
+function collabCandidates(servers) {
+  const list = Array.isArray(servers) ? servers : [];
+  const visible = collabEntryVisible(list);
+  const acc = new Map();
+  let skipped = 0;
+  for (let i = 0; i < list.length; i++) {
+    const server = list[i];
+    if (!collabEntryVisible([server])) { skipped += 1; continue; }
+    const sites = (server && server.sites) || [];
+    for (let j = 0; j < sites.length; j++) {
+      const code = String((sites[j] && sites[j].code) || '').trim();
+      const key = collabCodeKey(code);
+      if (!key) continue;
+      if (!acc.has(key)) acc.set(key, { code: code, key: key, sites: [] });
+      const bucket = acc.get(key);
+      if (bucket.code !== code && code && bucket.code.toLowerCase() === code.toLowerCase() && code !== code.toLowerCase()) bucket.code = code;
+      bucket.sites.push(collabCandidateSite(server, sites[j], code));
+    }
+  }
+  const projects = [];
+  acc.forEach(p => {
+    const merged = mergeGroups(p.sites.map(s => s.group).filter(Boolean));
+    p.group = merged.buckets.length ? merged : null;
+    p.inconsistent = !!merged.inconsistent;
+    projects.push(p);
+  });
+  projects.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  return { visible: visible, skipped: skipped, projects: projects };
+}
+function collabGroupSig(g) {
+  const members = ((g && g.members) || []).map(m => [
+    collabCodeKey(m.server), m.site, m.location, collabDbList(m.location_dbs).join(','), m.broker_host, m.advertise_base
+  ].join('|')).sort().join(';');
+  const b = (g && g.broker) || {};
+  return [collabCodeKey(g && g.group_id), collabCodeKey(g && g.project_code), b.server, b.host, b.port, b.username, members].join('#');
+}
+function mergeGroups(groups) {
+  const list = (Array.isArray(groups) ? groups : []).filter(g => g && String(g.group_id || '').trim());
+  const buckets = new Map();
+  for (let i = 0; i < list.length; i++) {
+    const g = list[i];
+    const key = collabCodeKey(g.group_id);
+    if (!buckets.has(key)) buckets.set(key, []);
+    buckets.get(key).push({ index: i, group: g, rev: Number(g.rev) || 0, at: Date.parse(g.updated_at) || 0 });
+  }
+  const out = [];
+  buckets.forEach(rows => {
+    let max = -1;
+    for (let i = 0; i < rows.length; i++) if (rows[i].rev > max) max = rows[i].rev;
+    const tops = rows.filter(r => r.rev === max);
+    tops.sort((a, b) => b.at - a.at);
+    const latest = tops[0];
+    const sig = collabGroupSig(latest.group);
+    const behind = rows.filter(r => r !== latest && (r.rev !== max || collabGroupSig(r.group) !== sig));
+    out.push({
+      group_id: latest.group.group_id,
+      key: collabCodeKey(latest.group.group_id),
+      latest: latest.group,
+      maxRev: max,
+      inconsistent: behind.length > 0,
+      behind: behind.map(r => ({ index: r.index, rev: r.rev, group: r.group }))
+    });
+  });
+  return {
+    buckets: out,
+    inconsistent: out.some(b => b.inconsistent) || out.length > 1,
+    latest: out.length ? out[0].latest : null
+  };
+}
+function collabDefaultGroupId(code) {
+  return collabFitId(collabCodeKey(code) || 'group');
+}
+function collabBrokerReady(status) {
+  if (!status || status.installed !== true) return { ok: false, message: '没装中继程序' };
+  const owner = status.port_owner;
+  if (owner && !(status.running && /mosquitto/i.test(String(owner.name || '')))) {
+    return { ok: false, message: '端口被占用（' + (owner.name || '其它进程') + ' pid ' + (owner.pid == null ? '?' : owner.pid) + '）' };
+  }
+  return { ok: true, message: '中继可用' };
+}
+function collabBrokerChoices(servers) {
+  const out = [];
+  const list = servers || [];
+  for (let i = 0; i < list.length; i++) {
+    const s = list[i];
+    if (!s || !Array.isArray(s.caps) || s.caps.indexOf('broker.v1') < 0) continue;
+    const b = s.broker || {};
+    let reason = '';
+    if (b.installed === false) reason = '没装中继程序';
+    else if (b.installed !== true) reason = '还没读到中继状态';
+    out.push({ server: s, selectable: !reason, reason: reason });
+  }
+  return out;
+}
+function collabMemberBlock(site, groupId) {
+  const backend = site && site.backend;
+  if (backend === 'down') return '后端没在跑';
+  if (backend === 'unsupported') return '后端版本不支持异地协同';
+  if (backend === 'unknown') return '没读到后端是否支持';
+  const have = String((site && site.configGroupId) || '').trim();
+  const want = String(groupId || '').trim();
+  if (have && collabCodeKey(have) !== collabCodeKey(want)) return '已经属于别的组（' + have + '）';
+  return '';
+}
+function collabGroupIdConflict(groupId, projectCode, groups) {
+  const g = collabCodeKey(groupId);
+  const p = collabCodeKey(projectCode);
+  const list = groups || [];
+  for (let i = 0; i < list.length; i++) {
+    const row = list[i];
+    if (!row || !g || collabCodeKey(row.group_id) !== g) continue;
+    const pc = collabCodeKey(row.project_code);
+    if (pc && p && pc !== p) return { conflict: true, group_id: row.group_id, project_code: row.project_code };
+  }
+  return { conflict: false };
+}
+function collabRevFor(oldRev, opts) {
+  const o = opts || {};
+  if (o.same) {
+    const rev = o.plannedRev != null ? Number(o.plannedRev) : (oldRev == null ? 1 : Number(oldRev));
+    return { rev: rev, expect_rev: oldRev == null ? null : Number(oldRev) };
+  }
+  if (oldRev == null || oldRev === '') return { rev: 1, expect_rev: null };
+  return { rev: Number(oldRev) + 1, expect_rev: Number(oldRev) };
+}
+function collabPlanRev(members) {
+  let max = 0;
+  let any = false;
+  const list = members || [];
+  for (let i = 0; i < list.length; i++) {
+    const m = list[i];
+    if (m && m.groupRev != null && m.groupRev !== '') {
+      any = true;
+      const n = Number(m.groupRev) || 0;
+      if (n > max) max = n;
+    }
+  }
+  return any ? max + 1 : 1;
+}
+function collabUsername(groupId) {
+  return 'collab-' + String(groupId || '').trim();
+}
+function collabBuildGroup(plan, revInfo, now) {
+  const p = plan || {};
+  const broker = p.broker || {};
+  const stamp = now || '';
+  const rev = revInfo && revInfo.rev != null ? Number(revInfo.rev) : 1;
+  return {
+    schema: 1,
+    group_id: String(p.group_id || '').trim(),
+    project_code: String(p.project_code || '').trim(),
+    rev: rev,
+    updated_at: stamp,
+    updated_by: 'web-dashboard',
+    broker: {
+      server: collabServerId(broker),
+      host: broker.host || collabHost(broker.origin || broker.base) || '',
+      port: Number(broker.port) || 1883,
+      username: collabUsername(p.group_id)
+    },
+    members: (p.members || []).map(m => ({
+      server: collabServerId(m),
+      agent_url: m.agent_url || m.origin || '',
+      site: m.site || m.name || '',
+      location: m.location,
+      location_dbs: collabDbList(m.location_dbs),
+      broker_host: m.broker_host,
+      advertise_base: m.advertise_base,
+      joined_at: m.joined_at || stamp
+    }))
+  };
+}
+function collabStripSecrets(value) {
+  if (Array.isArray(value)) return value.map(collabStripSecrets);
+  if (!value || typeof value !== 'object') return value;
+  const out = {};
+  const keys = Object.keys(value);
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i] === 'password' || keys[i] === 'shared_secret' || keys[i] === 'token') continue;
+    out[keys[i]] = collabStripSecrets(value[keys[i]]);
+  }
+  return out;
+}
+function collabHasSecretKey(value) {
+  if (Array.isArray(value)) return value.some(collabHasSecretKey);
+  if (!value || typeof value !== 'object') return false;
+  const keys = Object.keys(value);
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i] === 'password' || keys[i] === 'shared_secret' || keys[i] === 'token') return true;
+    if (collabHasSecretKey(value[keys[i]])) return true;
+  }
+  return false;
+}
+function collabMemberBody(plan, member, secrets, checkOnly) {
+  const p = plan || {};
+  const m = member || {};
+  const s = secrets || {};
+  const body = {
+    group_id: String(p.group_id || '').trim(),
+    project_code: String(m.code || p.project_code || '').trim(),
+    location: m.location,
+    location_dbs: collabDbList(m.location_dbs),
+    broker: {
+      host: m.broker_host,
+      port: Number((p.broker && p.broker.port) || 1883),
+      username: collabUsername(p.group_id)
+    },
+    advertise_base: m.advertise_base,
+    check_only: !!checkOnly
+  };
+  if (s.broker_password != null) body.broker.password = s.broker_password;
+  if (s.shared_secret != null) body.shared_secret = s.shared_secret;
+  return body;
+}
+function collabHex(n, fill) {
+  const buf = new Uint8Array(n);
+  fill(buf);
+  let s = '';
+  for (let i = 0; i < buf.length; i++) {
+    const h = buf[i].toString(16);
+    s += h.length < 2 ? '0' + h : h;
+  }
+  return s;
+}
+function collabGenerateSecrets(fill) {
+  const rng = fill || function (buf) { crypto.getRandomValues(buf); };
+  return { shared_secret: collabHex(32, rng), broker_password: collabHex(24, rng) };
+}
+function collabMemberByKey(plan, key) {
+  const list = (plan && plan.members) || [];
+  for (let i = 0; i < list.length; i++) if (collabMemberKey(list[i]) === key) return list[i];
+  return null;
+}
+function planSteps(plan) {
+  const p = plan || {};
+  const mode = p.mode || 'create';
+  const members = Array.isArray(p.members) ? p.members : [];
+  const steps = [];
+  const pushBroker = (ops) => {
+    for (let i = 0; i < ops.length; i++) steps.push({ phase: 'broker', op: ops[i], wave: 0, seq: i, member: '' });
+  };
+  const pushOps = (m, ops) => {
+    const key = collabMemberKey(m);
+    for (let i = 0; i < ops.length; i++) steps.push({ phase: 'member', op: ops[i], wave: 1, seq: i, member: key });
+  };
+  const full = ['config', 'group', 'test-broker', 'activate'];
+  if (mode === 'rotate') {
+    pushBroker(['broker.account']);
+    members.forEach(m => pushOps(m, ['config', 'activate']));
+  } else if (mode === 'retry') {
+    const fail = p.failure || {};
+    if (fail.phase === 'broker') {
+      const ops = ['broker.account', 'broker.start'];
+      const from = fail.op === 'broker.start' ? 1 : 0;
+      pushBroker(ops.slice(from));
+      if (p.continueMembers !== false) members.forEach(m => pushOps(m, full));
+    } else {
+      const from = full.indexOf(fail.op);
+      const slice = full.slice(from < 0 ? 0 : from);
+      members.filter(m => collabMemberKey(m) === fail.member).forEach(m => pushOps(m, slice));
+    }
+  } else if (mode === 'add') {
+    const rewrite = !p.secrets || p.forceRotate;
+    if (rewrite) pushBroker(['broker.account']);
+    members.forEach(m => {
+      if (rewrite) pushOps(m, m.existing ? ['config', 'group', 'activate'] : full);
+      else pushOps(m, m.existing ? ['group'] : full);
+    });
+  } else {
+    pushBroker(['broker.account', 'broker.start']);
+    members.forEach(m => pushOps(m, full));
+  }
+  steps.push({ phase: 'converge', op: 'converge', wave: 2, seq: 0, member: '' });
+  return steps.map((s, n) => Object.assign({ n: n }, s));
+}
+function collabRetryPlan(plan, result, onlyMember) {
+  const prev = {};
+  const at = (result && result.activated_at) || {};
+  Object.keys(at).forEach(k => { prev[k] = at[k]; });
+  const next = {
+    mode: 'retry',
+    revSame: true,
+    plannedRev: plan && plan.plannedRev,
+    activated_at: prev,
+    continueMembers: false,
+    failure: null,
+    secrets: plan && plan.secrets
+  };
+  if (result && result.brokerError && !onlyMember) {
+    next.failure = { phase: 'broker', op: result.brokerError.op };
+    next.continueMembers = true;
+    return Object.assign({}, plan, next);
+  }
+  const members = (result && result.members) || {};
+  let key = onlyMember || '';
+  if (!key) {
+    const failed = Object.keys(members).filter(k => members[k] && members[k].ok === false);
+    if (failed.length !== 1) return null;
+    key = failed[0];
+  }
+  if (!members[key] || members[key].ok !== false) return null;
+  next.failure = { phase: 'member', member: key, op: members[key].failedOp };
+  return Object.assign({}, plan, next);
+}
+function collabRemoveSteps(plan, memberKey) {
+  const steps = [];
+  const gone = collabMemberByKey(plan, memberKey);
+  if (!gone) return steps;
+  ['stop', 'delete-config', 'delete-group'].forEach((op, seq) => {
+    steps.push({ phase: 'member', op: op, member: memberKey, wave: 0, seq: seq });
+  });
+  (plan.members || []).forEach(m => {
+    const key = collabMemberKey(m);
+    if (key === memberKey) return;
+    steps.push({ phase: 'member', op: 'group', member: key, wave: 1, seq: 0 });
+  });
+  return steps;
+}
+function collabDissolveSteps(plan) {
+  const steps = [];
+  (plan.members || []).forEach(m => {
+    const key = collabMemberKey(m);
+    ['stop', 'delete-config', 'delete-group'].forEach((op, seq) => {
+      steps.push({ phase: 'member', op: op, member: key, wave: 0, seq: seq });
+    });
+  });
+  steps.push({ phase: 'broker', op: 'broker.delete-account', wave: 1, seq: 0, member: '' });
+  return steps;
+}
+function collabBroadcastSteps(plan, op) {
+  return (plan.members || []).map(m => ({ phase: 'member', op: op, member: collabMemberKey(m), wave: 0, seq: 0 }));
+}
+function collabWithoutMember(plan, memberKey) {
+  const members = (plan.members || []).filter(m => collabMemberKey(m) !== memberKey);
+  return Object.assign({}, plan, { members: members, plannedRev: collabPlanRev(members) });
+}
+function convergence(statuses, peers, n) {
+  const want = Number(n) || 0;
+  const st = Array.isArray(statuses) ? statuses : [];
+  const ps = Array.isArray(peers) ? peers : [];
+  const reasons = [];
+  if (st.length < want || ps.length < want) reasons.push('成员状态没齐');
+  for (let i = 0; i < want; i++) {
+    const s = st[i];
+    const who = (s && s.location) || ('成员' + (i + 1));
+    if (!s) { reasons.push(who + ' 没有状态'); continue; }
+    const pub = s.publisher && s.publisher.state;
+    const sub = s.subscriber && s.subscriber.state;
+    if (pub !== 'connected' || sub !== 'connected') reasons.push(who + ' 还没连上');
+    const peer = ps[i];
+    if (!peer) { reasons.push(who + ' 没有对端清单'); continue; }
+    if (Number(peer.total) !== want - 1) reasons.push(who + ' 的对端数不是 ' + (want - 1));
+    if (!Array.isArray(peer.warnings) || peer.warnings.length) reasons.push(who + ' 还有冲突警告');
+  }
+  return { ok: reasons.length === 0, reasons: reasons };
+}
+function collabRelayWord(status) {
+  if (!status || !status.configured) return { cls: 'dis', text: '未配置' };
+  if (status.active && status.intent === 'active') return { cls: 'ok', text: '在跑' };
+  if (!status.active && status.intent === 'active') return { cls: 'bad', text: '未在跑' };
+  if (status.intent === 'stopped') return { cls: 'off', text: '已停止' };
+  if (status.intent === 'never') return { cls: 'dis', text: '未激活' };
+  return { cls: 'off', text: '未知' };
+}
+function collabConnWord(side) {
+  if (!side) return { cls: 'dis', text: '—' };
+  if (side.state === 'connected') return { cls: 'ok', text: '已连接' };
+  if (side.state === 'disconnected') return { cls: 'bad', text: '断开' };
+  return { cls: 'off', text: '未运行' };
+}
+function collabLagSummary(peers) {
+  const items = (peers && peers.items) || [];
+  let behind = 0;
+  let maxLag = 0;
+  for (let i = 0; i < items.length; i++) {
+    behind += Number(items[i].behind_count) || 0;
+    const lags = items[i].lag || [];
+    for (let j = 0; j < lags.length; j++) if (Number(lags[j].lag) > maxLag) maxLag = Number(lags[j].lag);
+  }
+  return { behind: behind, maxLag: maxLag };
+}
+function collabUnwrap(res) {
+  if (!res || typeof res !== 'object') return {};
+  if (res.data && typeof res.data === 'object' && !Array.isArray(res.data)) return res.data;
+  return res;
+}
+function collabGroupOf(res) {
+  if (!res || typeof res !== 'object') return null;
+  if (res.group && typeof res.group === 'object') return res.group;
+  if (res.data && res.data.group && typeof res.data.group === 'object') return res.data.group;
+  return null;
+}
+function collabErrMessage(e) {
+  if (!e) return '失败';
+  if (e.status === 401) return '需要这台服务器的访问令牌';
+  const msg = String(e.message || '');
+  if (msg && !/^HTTP \d+$/.test(msg)) return msg;
+  if (e.status) return '服务器返回 HTTP ' + e.status;
+  return '连不上';
+}
+function collabClassifyBackend(err) {
+  if (!err) return 'up';
+  if (err.status === 501 || err.code === 'collab_unsupported') return 'unsupported';
+  if (err.code === 'backend_down') return 'down';
+  return 'unknown';
+}
+function collabActivateUncertain(e) {
+  if (!e) return false;
+  if (e.timeout) return true;
+  if (e.status === 502) return true;
+  return /超时|timeout/i.test(String(e.message || ''));
+}
+function collabOpLabel(op) {
+  const map = {
+    'broker.account': '写中继账号',
+    'broker.start': '启动中继',
+    'broker.delete-account': '删除中继账号',
+    'broker.status': '看中继状态',
+    config: '下发成员配置',
+    group: '写入组定义',
+    'test-broker': '探测中继',
+    activate: '激活',
+    stop: '停止',
+    push: '推送',
+    pull: '拉齐',
+    'delete-config': '删除成员配置',
+    'delete-group': '删除组定义',
+    converge: '等待收敛',
+    'group-get': '读取组定义'
+  };
+  return map[op] || op;
+}
+function collabPollDue(hidden, tick) {
+  if (!hidden) return true;
+  return Number(tick) % 6 === 0;
+}
+function collabDissolveMatch(typed, groupId) {
+  return String(typed == null ? '' : typed).trim() === String(groupId == null ? '' : groupId).trim();
+}
+function collabSameMember(site, member) {
+  if (!site || !member) return false;
+  const ss = collabCodeKey(site.origin || site.server);
+  const ms = collabCodeKey(member.server || member.origin);
+  if (!ss || !ms || ss !== ms) return false;
+  return collabCodeKey(site.site || site.name) === collabCodeKey(member.site);
+}
+function collabStepRequest(step, plan, secrets) {
+  const op = step.op;
+  const p = plan || {};
+  if (op === 'broker.account') {
+    return { op: op, method: 'PUT', path: '/v1/broker/accounts', site: '', base: collabApiBase(p.broker), body: { group_id: p.group_id, password: secrets && secrets.broker_password } };
+  }
+  if (op === 'broker.start') {
+    return { op: op, method: 'POST', path: '/v1/broker/start', site: '', base: collabApiBase(p.broker), body: { port: Number((p.broker && p.broker.port) || 1883), bind: '0.0.0.0' } };
+  }
+  if (op === 'broker.delete-account') {
+    return { op: op, method: 'DELETE', path: '/v1/broker/accounts', site: '', base: collabApiBase(p.broker), body: { group_id: p.group_id } };
+  }
+  if (op === 'broker.status') {
+    return { op: op, method: 'GET', path: '/v1/broker/status', site: '', base: collabApiBase(p.broker) };
+  }
+  const m = collabMemberByKey(p, step.member) || {};
+  const common = { op: op, site: collabSiteArg(m), base: collabApiBase(m), member: step.member };
+  if (op === 'config') return Object.assign(common, { method: 'PUT', path: '/v1/collab/config', body: collabMemberBody(p, m, secrets, false) });
+  if (op === 'group') {
+    const rev = p.plannedRev != null ? p.plannedRev : collabPlanRev(p.members);
+    const built = p.groupDoc || collabBuildGroup(p, { rev: rev }, p.updated_at || '');
+    const group = collabStripSecrets(built);
+    const expect = m.groupRev == null || m.groupRev === '' ? null : Number(m.groupRev);
+    return Object.assign(common, { method: 'PUT', path: '/v1/collab/group', body: { group: group, expect_rev: expect } });
+  }
+  if (op === 'test-broker') {
+    return Object.assign(common, {
+      method: 'POST', path: '/v1/collab/test-broker',
+      body: {
+        host: m.broker_host,
+        port: Number((p.broker && p.broker.port) || 1883),
+        username: collabUsername(p.group_id),
+        password: secrets && secrets.broker_password,
+        group_id: p.group_id
+      }
+    });
+  }
+  if (op === 'activate' || op === 'stop' || op === 'push' || op === 'pull') {
+    const path = op === 'activate' ? '/v1/collab/activate' : op === 'stop' ? '/v1/collab/stop' : op === 'push' ? '/v1/collab/push' : '/v1/collab/pull';
+    return Object.assign(common, { method: 'POST', path: path, body: {} });
+  }
+  if (op === 'delete-config') return Object.assign(common, { method: 'DELETE', path: '/v1/collab/config' });
+  if (op === 'delete-group') return Object.assign(common, { method: 'DELETE', path: '/v1/collab/group' });
+  if (op === 'status' || op === 'peers' || op === 'doctor') {
+    const path = op === 'status' ? '/v1/collab/status' : op === 'peers' ? '/v1/collab/peers' : '/v1/collab/doctor';
+    return Object.assign(common, { method: 'GET', path: path });
+  }
+  return Object.assign(common, { method: 'GET', path: '/v1/collab/status' });
+}
+function collabCoverRequest(site, latest) {
+  const expect = site && site.group && site.group.rev != null && !site.parseError ? Number(site.group.rev) : null;
+  return {
+    op: 'group',
+    method: 'PUT',
+    path: '/v1/collab/group',
+    site: collabSiteArg(site),
+    base: collabApiBase(site),
+    member: collabMemberKey(site),
+    body: { group: collabStripSecrets(latest), expect_rev: expect }
+  };
+}
+async function collabPollActivate(step, plan, secrets, call, io) {
+  const limit = io && io.activateWaitMs != null ? io.activateWaitMs : 120000;
+  const gap = io && io.activateGapMs != null ? io.activateGapMs : 5000;
+  const t0 = Date.now();
+  const statusReq = collabStepRequest({ op: 'status', phase: 'member', member: step.member }, plan, secrets);
+  for (;;) {
+    const st = await call(statusReq);
+    const data = collabUnwrap(st);
+    if (data && data.active) return { data: { activated_at: data.activated_at || '', active: true }, polled: true };
+    if (Date.now() - t0 >= limit) return null;
+    if (io && io.sleep) await io.sleep(gap);
+    else await sleep(gap);
+  }
+}
+async function collabExecStep(step, plan, secrets, call, io) {
+  if (!step || step.op === 'converge') return {};
+  if (io && io.alive && io.alive() === false) {
+    const err = new Error('已离开这一页');
+    err.aborted = true;
+    throw err;
+  }
+  const req = collabStepRequest(step, plan, secrets);
+  if (step.op === 'group' && plan && plan.mode === 'retry') {
+    const got = await call({ op: 'group-get', method: 'GET', path: '/v1/collab/group', site: req.site, base: req.base, member: req.member });
+    const g = collabGroupOf(got);
+    if (g && Number(g.rev) === Number(plan.plannedRev)) return got;
+    if (req.body) req.body.expect_rev = g && g.rev != null ? Number(g.rev) : null;
+  }
+  try {
+    const res = await call(req);
+    if (step.op === 'broker.start') {
+      const st = collabUnwrap(res);
+      if (st && st.running === false) throw new Error(st.last_error || '中继没启动');
+    }
+    if (step.op === 'test-broker') {
+      const data = collabUnwrap(res);
+      if (!data.reachable || data.subscribe_ok === false) throw new Error(data.message || '中继探测没通过');
+    }
+    return res;
+  } catch (e) {
+    if (e && e.aborted) throw e;
+    if ((step.op === 'delete-config' || step.op === 'delete-group' || step.op === 'broker.delete-account') && e && e.status === 404) return { removed: false };
+    if (step.op === 'activate' && collabActivateUncertain(e)) {
+      const polled = await collabPollActivate(step, plan, secrets, call, io);
+      if (polled) return polled;
+    }
+    throw e;
+  }
+}
+async function collabRunSteps(steps, plan, io) {
+  const call = io && io.call;
+  const secrets = (plan && plan.secrets) || {};
+  const result = { ok: true, stopped: false, aborted: false, steps: [], members: {}, activated_at: {}, brokerError: null };
+  const prevAt = (plan && plan.activated_at) || {};
+  Object.keys(prevAt).forEach(k => { result.activated_at[k] = prevAt[k]; });
+  ((plan && plan.members) || []).forEach(m => { result.members[collabMemberKey(m)] = { ok: true, failedOp: '', message: '' }; });
+  const waves = [];
+  (steps || []).forEach(step => {
+    if (!step || step.op === 'converge') return;
+    const w = step.wave || 0;
+    while (waves.length <= w) waves.push([]);
+    waves[w].push(step);
+  });
+  for (let w = 0; w < waves.length; w++) {
+    const list = waves[w];
+    if (!list || !list.length) continue;
+    const grouped = new Map();
+    const order = [];
+    for (let i = 0; i < list.length; i++) {
+      const step = list[i];
+      const key = step.phase === 'broker' ? '\0broker' : step.member;
+      if (!grouped.has(key)) { grouped.set(key, []); order.push(key); }
+      grouped.get(key).push(step);
+    }
+    await Promise.all(order.map(async key => {
+      const seq = grouped.get(key);
+      for (let i = 0; i < seq.length; i++) {
+        if (result.aborted || (key === '\0broker' && result.stopped)) return;
+        const step = seq[i];
+        try {
+          const res = await collabExecStep(step, plan, secrets, call, io);
+          result.steps.push({ op: step.op, phase: step.phase, member: step.member || '', ok: true });
+          if (step.op === 'activate') {
+            const data = collabUnwrap(res);
+            if (data && data.activated_at) result.activated_at[key] = data.activated_at;
+          }
+        } catch (e) {
+          if (e && e.aborted) { result.aborted = true; result.ok = false; return; }
+          result.ok = false;
+          result.steps.push({ op: step.op, phase: step.phase, member: step.member || '', ok: false, message: collabErrMessage(e) });
+          if (key === '\0broker') {
+            result.stopped = true;
+            result.brokerError = { op: step.op, message: collabErrMessage(e) };
+            return;
+          }
+          if (result.members[key]) result.members[key] = { ok: false, failedOp: step.op, message: collabErrMessage(e) };
+          return;
+        }
+      }
+    }));
+    if (result.stopped || result.aborted || !result.ok) return result;
+  }
+  return result;
+}
+async function collabRunDeploy(plan, io) {
+  const mode = plan && plan.mode;
+  if (mode !== 'retry') {
+    const check = validateCollabPlan(plan);
+    if (!check.ok) {
+      return {
+        ok: false, stopped: true, aborted: false, steps: [], members: {},
+        activated_at: Object.assign({}, (plan && plan.activated_at) || {}),
+        brokerError: { op: 'validate', message: (check.errors[0] && check.errors[0].message) || '校验没过' }
+      };
+    }
+  }
+  return collabRunSteps(planSteps(plan), plan, io);
+}
+async function collabPrecheck(plan, secrets, call) {
+  const rows = [];
+  let brokerOk = false;
+  let brokerMsg = '';
+  try {
+    const res = await call({ op: 'broker.status', method: 'GET', path: '/v1/broker/status', site: '', base: collabApiBase(plan && plan.broker) });
+    const ready = collabBrokerReady(collabUnwrap(res));
+    brokerOk = ready.ok;
+    brokerMsg = ready.message;
+  } catch (e) {
+    brokerMsg = collabErrMessage(e);
+  }
+  rows.push({ kind: 'broker', ok: brokerOk, message: brokerMsg });
+  const memberRows = await Promise.all(((plan && plan.members) || []).map(async m => {
+    const key = collabMemberKey(m);
+    const req = collabStepRequest({ op: 'config', member: key, phase: 'member' }, plan, secrets);
+    req.body = collabMemberBody(plan, m, secrets, true);
+    try {
+      await call(req);
+      return { kind: 'member', member: key, ok: true, message: '预检通过' };
+    } catch (e) {
+      return { kind: 'member', member: key, ok: false, message: collabErrMessage(e) };
+    }
+  }));
+  return { ok: brokerOk && memberRows.every(r => r.ok), rows: rows.concat(memberRows) };
+}
+
+// -------------------------------------------------------------------------
+// 页面状态。collabSecrets 只放这里，任何写入浏览器存储的路径都不经过它。
+// -------------------------------------------------------------------------
+let collabStage = 'list';
+let collabFleet = null;
+let collabProjects = [];
+let collabDraft = null;
+let collabSecrets = null;
+let collabBusy = false;
+let collabEpoch = 0;
+let collabEntryEpoch = 0;
+let collabFleetBusy = false;
+let collabTickN = 0;
+let collabPrecheckRows = null;
+let collabResult = null;
+let collabLive = '';
+let collabDissolveOpen = false;
+let collabGroupKey = '';
+let collabSnap = null;
+let collabDoctor = null;
+let collabOpened = false;
+let collabConverge = null;
+let collabBooted = false;
+
+function collabServerList() {
+  const selfOrigin = (typeof location !== 'undefined' && location.origin) ? location.origin : '';
+  const selfName = (typeof agentInfo !== 'undefined' && agentInfo && typeof activeBase !== 'undefined' && !activeBase && agentInfo.name) ? agentInfo.name : '';
+  const list = [{ base: '', origin: selfOrigin, name: selfName }];
+  const saved = typeof loadSavedServers === 'function' ? loadSavedServers() : [];
+  for (let i = 0; i < saved.length; i++) {
+    const s = saved[i];
+    if (!s || !s.base || s.base === selfOrigin) continue;
+    list.push({ base: s.base, origin: s.base, name: s.name || '' });
+  }
+  return list;
+}
+function collabProjectByKey(key) {
+  for (let i = 0; i < collabProjects.length; i++) if (collabProjects[i].key === key) return collabProjects[i];
+  return null;
+}
+function collabDraftMember(key) {
+  const list = (collabDraft && collabDraft.members) || [];
+  for (let i = 0; i < list.length; i++) if (collabMemberKey(list[i]) === key) return list[i];
+  return null;
+}
+function collabOpenBucket() {
+  const project = collabProjectByKey(collabGroupKey);
+  if (!project || !project.group || !project.group.buckets.length) return null;
+  return { project: project, bucket: project.group.buckets[0] };
+}
+function collabAllGroups() {
+  const out = [];
+  for (let i = 0; i < collabProjects.length; i++) {
+    const sites = collabProjects[i].sites || [];
+    for (let j = 0; j < sites.length; j++) if (sites[j].group && sites[j].group.group_id) out.push(sites[j].group);
+  }
+  return out;
+}
+function collabDraftBroker() {
+  const origin = (collabDraft && collabDraft.brokerOrigin) || '';
+  let found = null;
+  const fleet = collabFleet || [];
+  for (let i = 0; i < fleet.length; i++) if (fleet[i] && fleet[i].origin === origin) found = fleet[i];
+  return {
+    origin: origin,
+    base: found ? found.base : '',
+    host: collabHost(origin),
+    port: Number((collabDraft && collabDraft.brokerPort) || 1883),
+    name: found ? (found.name || '') : ''
+  };
+}
+function collabIntendGroupId() {
+  if (!collabDraft) return '';
+  if (collabDraft.group_id) return String(collabDraft.group_id).trim();
+  return collabDefaultGroupId(collabDraft.project_code);
+}
+function collabShellKey() {
+  const d = collabDraft;
+  return [collabStage, d && d.project_code || '', d && d.mode || '', collabDissolveOpen ? '1' : '0', collabGroupKey].join('|');
+}
+function collabSummaryText() {
+  if (collabStage === 'members') return '勾选要进组的站点，至少两个。后端没在跑、版本不支持，或已经属于别的组的不能勾。';
+  if (collabStage === 'broker') return '选一台装了中继程序的服务器。它不必是成员所在的那一台。组标识缺省是工程代号的小写。';
+  if (collabStage === 'assign') return '给每个成员定 location，并从它自己的设计库里勾自有库。两边都不能撞。';
+  if (collabStage === 'check') return '下面每一条都要通过，才能生成密钥并预检。';
+  if (collabStage === 'precheck') return collabSecrets ? '密钥已在本页生成，只留在内存里，这里不显示。刷新或关掉页面后要轮换。' : '还没有生成本次下发的密钥。';
+  if (collabStage === 'progress') return collabBusy ? (collabLive || '正在下发…') : (collabResult && collabResult.ok ? '下发做完了' : '下发停在失败的那一步');
+  if (collabStage === 'status') {
+    const open = collabOpenBucket();
+    if (!open) return '没有读到这一组';
+    return '组 ' + open.bucket.group_id + ' · ' + ((open.bucket.latest.members || []).length) + ' 个成员';
+  }
+  if (collabFleet == null) return '正在读取各台服务器上的同工程站点…';
+  return '按工程把各台服务器上的同工程站点编成一组，经一台中继互相收发模型库。';
+}
+function collabBtn(act, label, kind, off, tip) {
+  const dis = off ? ' aria-disabled="true"' : '';
+  const tipAttr = tip ? ` data-tip="${esc(tip)}"` : '';
+  return `<button type="button" class="${kind}" data-collab-act="${act}"${dis}${tipAttr}>${esc(label)}</button>`;
+}
+function collabToolsHtml() {
+  if (collabStage === 'list') return collabBtn('refresh', '刷新', 'btn-sm', collabFleetBusy, '');
+  if (collabStage === 'progress') return collabBtn('back-list', '返回工程列表', 'btn-sm', collabBusy, collabBusy ? '下发还没结束' : '');
+  if (collabStage === 'status') {
+    return collabBtn('refresh-status', '刷新', 'btn-sm', false, '')
+      + collabBtn('add', '加成员', 'btn-sm', false, '')
+      + collabBtn('start', '启动', 'btn-sm', false, '')
+      + collabBtn('push', '推送', 'btn-sm', false, '')
+      + collabBtn('pull', '拉齐', 'btn-sm', false, '')
+      + collabBtn('stop', '停止', 'btn-sm', false, '')
+      + collabBtn('dissolve', '解散组…', 'btn-sm', false, '')
+      + collabBtn('back-list', '返回', 'btn-sm', false, '');
+  }
+  const steps = ['members', 'broker', 'assign', 'check', 'precheck'];
+  const i = steps.indexOf(collabStage);
+  let html = collabBtn('back', i === 0 ? '返回' : '上一步', 'btn-sm', collabBusy, '');
+  if (collabStage === 'precheck') {
+    const ready = collabPrecheckRows && collabPrecheckRows.ok && !collabBusy;
+    html += collabBtn('deploy', '下发并激活', 'primary', !ready, ready ? '' : '预检通过后才能下发');
+  } else if (collabStage === 'check') {
+    html += collabBtn('next', '生成密钥并预检', 'primary', false, '');
+  } else {
+    html += collabBtn('next', '下一步', 'primary', false, '');
+  }
+  return html;
+}
+function collabStepsHtml() {
+  const steps = [['members', '成员'], ['broker', '中继'], ['assign', '库号'], ['check', '校验'], ['precheck', '预检']];
+  const idx = steps.findIndex(s => s[0] === collabStage);
+  if (idx < 0) return '';
+  return '<ol class="collab-steps">' + steps.map((s, n) => {
+    const stepCls = n === idx ? 'collab-step collab-step-on' : (n < idx ? 'collab-step collab-step-done' : 'collab-step');
+    return `<li class="${stepCls}"><span>${n + 1}</span>${esc(s[1])}</li>`;
+  }).join('') + '</ol>';
+}
+function collabPill(tone, text) {
+  return `<span class="st-pill ${tone}">${esc(text)}</span>`;
+}
+function collabBackendPill(backend) {
+  if (backend === 'up') return collabPill('ok', '后端在跑');
+  if (backend === 'down') return collabPill('bad', '后端没在跑');
+  if (backend === 'unsupported') return collabPill('dis', '后端不支持');
+  return collabPill('warn', '没读到');
+}
+function collabListHtml() {
+  if (collabFleet == null) return '<p class="empty-cell">正在读取各台服务器上的同工程站点…</p>';
+  if (!collabProjects.length) {
+    const skipped = (collabFleet || []).filter(s => !collabEntryVisible([s])).length;
+    const why = skipped ? '连着的服务器里，有 ' + skipped + ' 台面板服务没有异地协同能力（版本较旧），其余也没有读到带工程代号的站点。' : '没有读到带工程代号的站点。';
+    return '<p class="empty-cell">' + esc(why) + '</p>';
+  }
+  const rows = collabProjects.map(p => {
+    const names = p.sites.map(s => s.serverName + ' / ' + (s.site || '默认站点')).join('、');
+    let group = '还没有组';
+    let acts = collabBtn('open-wizard', '组网', 'btn-sm', false, '');
+    if (p.group && p.group.buckets.length) {
+      const b = p.group.buckets[0];
+      group = b.group_id + ' · ' + ((b.latest.members || []).length) + ' 个成员';
+      if (p.inconsistent) group += ' · 组定义不一致';
+      acts = collabBtn('open-status', '查看', 'btn-sm', false, '') + collabBtn('open-add', '加成员', 'btn-sm', false, '');
+    }
+    return '<tr data-collab-project="' + esc(p.key) + '"><td class="cell-mono">' + esc(p.code) + '</td><td>' + esc(String(p.sites.length)) + '<div class="card-note">' + esc(names) + '</div></td><td>' + esc(group) + '</td><td class="collab-acts">' + acts + '</td></tr>';
+  }).join('');
+  return '<div class="table-scroll"><table class="data-table"><thead><tr><th>工程代号</th><th>站点</th><th>组</th><th>操作</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+}
+function collabMembersHtml() {
+  const gid = collabIntendGroupId();
+  const rows = ((collabDraft && collabDraft.members) || []).map(m => {
+    const block = m.locked ? '' : collabMemberBlock(m, gid);
+    const off = !!block || !!m.locked;
+    const why = block || (m.locked ? '已在这组里' : '');
+    return '<tr><td><input type="checkbox" data-collab-field="pick" data-member="' + esc(collabMemberKey(m)) + '"' + (m.picked ? ' checked' : '') + (off ? ' disabled' : '') + ' aria-label="选择 ' + esc(m.site || m.serverName) + '"></td>'
+      + '<td>' + esc(m.serverName) + '</td><td class="cell-mono">' + esc(m.site || '默认站点') + '</td><td>' + collabBackendPill(m.backend) + '</td>'
+      + '<td>' + (why ? '<span class="card-note">' + esc(why) + '</span>' : '') + '</td></tr>';
+  }).join('');
+  return collabStepsHtml() + '<div class="table-scroll"><table class="data-table"><thead><tr><th></th><th>服务器</th><th>站点</th><th>后端</th><th>说明</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+}
+function collabBrokerHtml() {
+  const choices = collabBrokerChoices(collabFleet || []);
+  const gid = collabIntendGroupId();
+  const conflict = collabGroupIdConflict(gid, collabDraft && collabDraft.project_code, collabAllGroups());
+  let radios = choices.map(c => {
+    const s = c.server;
+    const on = collabDraft && collabDraft.brokerOrigin === s.origin ? ' checked' : '';
+    const label = (s.name || collabHost(s.origin) || '当前面板') + (c.reason ? ' · ' + c.reason : '');
+    return '<label class="check"><input type="radio" name="collab-broker" data-collab-field="broker" value="' + esc(s.origin) + '"' + on + (c.selectable ? '' : ' disabled') + '>' + esc(label) + '</label>';
+  }).join('');
+  if (!radios) radios = '<p class="card-note">没有服务器报 broker.v1。面板服务版本较旧，或还没读到。</p>';
+  const port = (collabDraft && collabDraft.brokerPort) || 1883;
+  const fw = collabFirewallText();
+  const msg = conflict.conflict ? '组标识和工程「' + conflict.project_code + '」的组撞了' : '';
+  return collabStepsHtml() + '<div class="collab-stack">' + radios
+    + '<div class="form-grid"><label>组标识<input data-collab-field="group-id" value="' + esc(gid) + '"' + (collabDraft && collabDraft.mode === 'add' ? ' readonly' : '') + '></label>'
+    + '<label>端口<input type="number" min="1" max="65535" data-collab-field="port" value="' + esc(port) + '"></label></div>'
+    + '<p class="field-msg' + (msg ? ' err' : '') + '" data-collab-broker-msg>' + esc(msg) + '</p>'
+    + (fw ? '<label class="collab-fw">防火墙命令（复制给管理员，面板不代执行）<textarea readonly rows="2">' + esc(fw) + '</textarea></label>' + collabBtn('copy-fw', '复制命令', 'btn-sm', false, '') : '')
+    + '</div>';
+}
+function collabFirewallText() {
+  const origin = collabDraft && collabDraft.brokerOrigin;
+  const fleet = collabFleet || [];
+  for (let i = 0; i < fleet.length; i++) {
+    if (fleet[i] && fleet[i].origin === origin && fleet[i].broker && fleet[i].broker.firewall) return String(fleet[i].broker.firewall.command || '');
+  }
+  return '';
+}
+function collabDbsHtml(m) {
+  if (!m || m.dbnums == null) return '<span class="card-note">正在读取设计库…</span>';
+  if (m.dbnumsErr) return '<span class="field-msg err">' + esc(m.dbnumsErr) + '</span> ' + collabBtn('reload-dbs', '再读一次', 'btn-sm', false, '');
+  if (!m.dbnums.length) return '<span class="card-note">这个站点没有设计库，可以只收不发。</span>';
+  const have = new Set(collabDbList(m.location_dbs));
+  return '<div class="collab-dbs">' + m.dbnums.map(d => {
+    const n = Number(d.dbnum);
+    const label = String(n) + (d.name ? ' ' + d.name : '');
+    return '<label class="check"><input type="checkbox" data-collab-db="' + esc(n) + '" data-member="' + esc(collabMemberKey(m)) + '" value="' + esc(n) + '"' + (have.has(n) ? ' checked' : '') + '>' + esc(label) + '</label>';
+  }).join('') + '</div>';
+}
+function collabAssignHtml() {
+  const cards = ((collabDraft && collabDraft.members) || []).filter(m => m.picked).map(m => {
+    const key = collabMemberKey(m);
+    return '<section class="collab-card"><h3>' + esc(m.serverName) + ' / ' + esc(m.site || '默认站点') + '</h3>'
+      + '<div class="form-grid"><label>location<input data-collab-field="location" data-member="' + esc(key) + '" value="' + esc(m.location || '') + '"></label>'
+      + '<label>连接中继的主机<input data-collab-field="broker-host" data-member="' + esc(key) + '" value="' + esc(m.broker_host || '') + '"></label>'
+      + '<label>对外地址<input data-collab-field="advertise" data-member="' + esc(key) + '" value="' + esc(m.advertise_base || '') + '"></label></div>'
+      + '<div data-collab-dbs="' + esc(key) + '">' + collabDbsHtml(m) + '</div></section>';
+  }).join('');
+  return collabStepsHtml() + '<div class="collab-stack">' + cards + '</div>';
+}
+function collabCheckHtml() {
+  const plan = collabPlanFromDraft();
+  const check = validateCollabPlan(plan);
+  const items = check.errors.length ? check.errors.map(e => '<li>' + collabPill('bad', '不过') + ' ' + esc(e.message) + '</li>').join('') : '<li>' + collabPill('ok', '通过') + ' 组标识、location、自有库、工程代号和对外地址都可以往下走</li>';
+  return collabStepsHtml() + '<ul class="collab-check">' + items + '</ul>';
+}
+function collabPrecheckHtml() {
+  const rows = (collabPrecheckRows && collabPrecheckRows.rows) || [];
+  if (!rows.length) return collabStepsHtml() + '<p class="empty-cell">正在预检…</p><p class="card-note">口令和共享密钥经这台面板下发，和访问令牌一样是明文，只留在这次打开的页面里。</p>';
+  const body = rows.map(r => {
+    const who = r.kind === 'broker' ? '中继' : collabMemberLabel(r.member);
+    return '<tr><td>' + esc(who) + '</td><td>' + collabPill(r.ok ? 'ok' : 'bad', r.ok ? '通过' : '没过') + '</td><td>' + esc(r.message || '') + '</td></tr>';
+  }).join('');
+  return collabStepsHtml() + '<p class="card-note">口令和共享密钥经这台面板下发，和访问令牌一样是明文，只留在这次打开的页面里。页面上不显示这两段值。</p>'
+    + '<div class="table-scroll"><table class="data-table"><thead><tr><th>对象</th><th>结果</th><th>说明</th></tr></thead><tbody>' + body + '</tbody></table></div>';
+}
+function collabMemberLabel(key) {
+  const m = (collabDraft && collabDraftMember(key)) || (collabResult && null);
+  if (m) return (m.serverName ? m.serverName + ' / ' : '') + (m.location || m.site || key);
+  const planMembers = (collabDraft && collabDraft._plan && collabDraft._plan.members) || [];
+  for (let i = 0; i < planMembers.length; i++) if (collabMemberKey(planMembers[i]) === key) return planMembers[i].location || planMembers[i].site || key;
+  return key;
+}
+function collabProgressHtml() {
+  const result = collabResult;
+  if (!result && collabBusy) return '<p class="empty-cell">' + esc(collabLive || '正在下发…') + '</p>';
+  if (!result) return '<p class="empty-cell">还没有下发</p>';
+  const lines = [];
+  if (result.brokerError) lines.push('<tr><td>中继</td><td>' + collabPill('bad', '失败') + '</td><td>' + esc(collabOpLabel(result.brokerError.op)) + '</td><td>' + esc(result.brokerError.message) + '</td><td>' + (collabSecrets ? collabBtn('retry-broker', '重试中继', 'btn-sm', collabBusy, '') : collabBtn('rotate', '轮换并重试', 'btn-sm', collabBusy, '')) + '</td></tr>');
+  const members = (collabDraft && collabDraft._plan && collabDraft._plan.members) || [];
+  members.forEach(m => {
+    const key = collabMemberKey(m);
+    const info = (result.members || {})[key] || { ok: true, message: '' };
+    const last = (result.steps || []).filter(s => s.member === key).slice(-1)[0];
+    const word = info.ok ? (last ? '完成' : '未开始') : '失败';
+    const cls = info.ok ? (last ? 'ok' : 'dis') : 'bad';
+    const retry = !info.ok ? (collabSecrets ? collabBtn('retry-member', '重试这一台', 'btn-sm', collabBusy, '') : collabBtn('rotate', '轮换并重试', 'btn-sm', collabBusy, '')) : '';
+    lines.push('<tr data-member="' + esc(key) + '"><td>' + esc(m.location || m.site) + '</td><td>' + collabPill(cls, word) + '</td><td>' + esc(last ? collabOpLabel(last.op) : '—') + '</td><td>' + esc(info.message || '') + '</td><td>' + retry + '</td></tr>');
+  });
+  let extra = '';
+  if (collabConverge && !collabConverge.ok) extra = '<div class="collab-banner collab-banner-warn">120 秒内还没收敛。' + esc((collabConverge.reasons || []).join('；')) + '</div>';
+  else if (collabConverge && collabConverge.ok) extra = '<div class="collab-banner">各成员的两条连接都已连上，对端也齐了。</div>';
+  const doctors = (collabSnap && collabSnap.doctors) || [];
+  if (doctors.length) extra += '<ul class="collab-check">' + doctors.map(d => '<li>' + collabPill(d.status === 'fail' ? 'bad' : 'warn', d.status) + ' ' + esc((d.location || '') + ' ' + (d.message || d.id || '')) + '</li>').join('') + '</ul>';
+  return extra + '<div class="table-scroll"><table class="data-table"><thead><tr><th>成员</th><th>结果</th><th>步骤</th><th>说明</th><th></th></tr></thead><tbody>' + lines.join('') + '</tbody></table></div>';
+}
+function collabStatusHtml() {
+  const open = collabOpenBucket();
+  if (!open) return '<p class="empty-cell">这一组已经不在了。</p>';
+  const latest = open.bucket.latest;
+  let banner = '';
+  if (open.project.inconsistent || open.bucket.inconsistent) {
+    banner = '<div class="collab-banner collab-banner-warn">这几台的组定义不一致（最新是 rev ' + esc(open.bucket.maxRev) + '）。<button type="button" class="btn-sm" data-collab-act="cover">以最新的覆盖</button></div>';
+  }
+  if (collabDissolveOpen) {
+    banner += '<div class="collab-banner collab-banner-warn"><p>解散会停掉每个成员的中继，删掉成员配置和组定义，并删掉中继上这个组的账号。已经落盘的外库副本还在。</p>'
+      + '<label>输入组标识确认<input data-collab-field="dissolve" value=""></label> '
+      + '<button type="button" class="danger-solid" data-collab-act="dissolve-go" aria-disabled="true" data-tip="先输入和组标识一模一样的文字">解散</button></div>';
+  }
+  const snapRows = (collabSnap && collabSnap.rows) || [];
+  const body = (latest.members || []).map(member => {
+    const site = (open.project.sites || []).find(s => collabSameMember(s, member));
+    const key = site ? collabMemberKey(site) : collabMemberKey({ origin: member.server, site: member.site });
+    const snap = snapRows.find(r => r.key === key) || {};
+    const relay = collabRelayWord(snap.status);
+    const pub = collabConnWord(snap.status && snap.status.publisher);
+    const sub = collabConnWord(snap.status && snap.status.subscriber);
+    const lag = collabLagSummary(snap.peers);
+    const dead = snap.status && snap.status.inbox ? (Number(snap.status.inbox.dead) || 0) : 0;
+    const doc = snap.doctorSummary ? (snap.doctorSummary.fail + ' 失败 / ' + snap.doctorSummary.warn + ' 警告') : '—';
+    const where = (site && site.serverName) || collabHost(member.server) || member.server || '';
+    return '<tr data-member="' + esc(key) + '"><td>' + esc(where) + '</td><td class="cell-mono">' + esc(member.site || '') + '</td><td class="cell-mono">' + esc(member.location || '') + '</td>'
+      + '<td class="cell-mono">' + esc((member.location_dbs || []).join(', ') || '—') + '</td><td>' + collabPill(relay.cls, relay.text) + '</td>'
+      + '<td>' + collabPill(pub.cls, '发布 ' + pub.text) + ' ' + collabPill(sub.cls, '订阅 ' + sub.text) + '</td>'
+      + '<td class="num">' + esc(lag.behind) + ' / ' + esc(lag.maxLag) + '</td><td class="num">' + esc(dead) + '</td><td>' + esc(doc) + '</td>'
+      + '<td class="collab-acts">' + collabBtn('doctor', '预检', 'btn-sm', false, '') + collabBtn('remove', '移出', 'btn-sm', false, '') + '</td></tr>'
+      + (collabDoctor && collabDoctor.key === key ? '<tr><td colspan="10">' + collabDoctorHtml() + '</td></tr>' : '');
+  }).join('');
+  return banner + '<div class="table-scroll"><table class="data-table"><thead><tr><th>服务器</th><th>站点</th><th>location</th><th>自有库</th><th>中继</th><th>两条连接</th><th>滞后 / 最大</th><th>死信</th><th>最近预检</th><th></th></tr></thead><tbody data-collab-rows>' + body + '</tbody></table></div>';
+}
+function collabDoctorHtml() {
+  if (!collabDoctor) return '';
+  if (collabDoctor.loading) return '<span class="card-note">正在预检…</span>';
+  if (collabDoctor.error) return '<span class="field-msg err">' + esc(collabDoctor.error) + '</span>';
+  const checks = collabDoctor.checks || [];
+  if (!checks.length) return '<span class="card-note">没有预检项</span>';
+  return '<ul class="collab-check">' + checks.filter(c => c.status === 'fail' || c.status === 'warn').map(c => '<li>' + collabPill(c.status === 'fail' ? 'bad' : 'warn', c.status) + ' ' + esc(c.message || c.id) + (c.fix ? ' ' + esc(c.fix) : '') + '</li>').join('') + '</ul>';
+}
+function collabShellHtml() {
+  if (collabStage === 'list') return '<div data-collab-slot></div>';
+  if (collabStage === 'members') return collabMembersHtml();
+  if (collabStage === 'broker') return collabBrokerHtml();
+  if (collabStage === 'assign') return collabAssignHtml();
+  if (collabStage === 'check') return collabCheckHtml();
+  if (collabStage === 'precheck' || collabStage === 'progress' || collabStage === 'status') return '<div data-collab-slot></div>';
+  return '';
+}
+function collabSlotHtml() {
+  if (collabStage === 'list') return collabListHtml();
+  if (collabStage === 'precheck') return collabPrecheckHtml();
+  if (collabStage === 'progress') return collabProgressHtml();
+  if (collabStage === 'status') return collabStatusHtml();
+  return '';
+}
+function renderCollab() {
+  const body = byId('collab-body');
+  if (!body) return;
+  setText('collab-summary', collabSummaryText());
+  const tools = byId('collab-tools');
+  const th = collabToolsHtml();
+  if (tools && tools._h !== th) { tools.innerHTML = th; tools._h = th; }
+  const key = collabShellKey();
+  if (body.dataset.key !== key) {
+    body.dataset.key = key;
+    body.innerHTML = collabShellHtml();
+  }
+  const slot = body.querySelector('[data-collab-slot]');
+  if (slot) {
+    const html = collabSlotHtml();
+    if (slot._h !== html) { slot.innerHTML = html; slot._h = html; }
+  }
+  collabFillDbs();
+}
+function collabFillDbs() {
+  const root = byId('collab-body');
+  if (!root || collabStage !== 'assign') return;
+  root.querySelectorAll('[data-collab-dbs]').forEach(box => {
+    const m = collabDraftMember(box.getAttribute('data-collab-dbs'));
+    if (!m) return;
+    const stamp = (m.dbnums ? String(m.dbnums.length) : 'x') + '|' + (m.dbnumsErr || '');
+    if (box.dataset.stamp === stamp) return;
+    box.dataset.stamp = stamp;
+    box.innerHTML = collabDbsHtml(m);
+  });
+}
+function collabPlanFromDraft() {
+  const draft = collabDraft || {};
+  const now = new Date().toISOString();
+  const broker = collabDraftBroker();
+  const members = (draft.members || []).filter(m => m.picked).map(m => ({
+    origin: m.origin,
+    base: m.base,
+    serverName: m.serverName,
+    site: m.site,
+    siteKey: m.siteKey,
+    isDefault: m.isDefault,
+    code: m.code,
+    location: String(m.location || '').trim(),
+    location_dbs: collabDbList(m.location_dbs),
+    broker_host: String(m.broker_host || '').trim(),
+    advertise_base: String(m.advertise_base || '').trim(),
+    groupRev: m.groupRev,
+    existing: !!m.locked,
+    joined_at: m.joined_at || now,
+    backendPort: m.backendPort,
+    agent_url: m.origin || ''
+  }));
+  return {
+    mode: draft.mode || 'create',
+    group_id: String(draft.group_id || '').trim(),
+    project_code: draft.project_code,
+    broker: broker,
+    members: members,
+    plannedRev: draft.plannedRev != null ? draft.plannedRev : collabPlanRev(members),
+    updated_at: now,
+    secrets: collabSecrets,
+    forceRotate: !!draft.forceRotate,
+    revSame: !!draft.revSame,
+    failure: draft.failure || null,
+    activated_at: draft.activated_at || {},
+    continueMembers: draft.continueMembers !== false
+  };
+}
+function collabReadBrokerDom() {
+  const root = byId('collab-body');
+  if (!root || !collabDraft) return;
+  const gid = root.querySelector('[data-collab-field="group-id"]');
+  if (gid && collabDraft.mode !== 'add') collabDraft.group_id = gid.value.trim();
+  const port = root.querySelector('[data-collab-field="port"]');
+  if (port) collabDraft.brokerPort = Number(port.value) || 1883;
+}
+function collabReadAssignDom() {
+  const root = byId('collab-body');
+  if (!root || !collabDraft) return;
+  root.querySelectorAll('[data-collab-field="location"], [data-collab-field="broker-host"], [data-collab-field="advertise"]').forEach(el => {
+    const m = collabDraftMember(el.getAttribute('data-member'));
+    if (!m) return;
+    const f = el.getAttribute('data-collab-field');
+    if (f === 'location') m.location = el.value.trim();
+    else if (f === 'broker-host') { m.broker_host = el.value.trim(); m.broker_host_edited = true; }
+    else if (f === 'advertise') { m.advertise_base = el.value.trim(); m.advertise_edited = true; }
+  });
+  root.querySelectorAll('[data-collab-dbs]').forEach(box => {
+    if (!box.querySelector('[data-collab-db]')) return;
+    const m = collabDraftMember(box.getAttribute('data-collab-dbs'));
+    if (!m) return;
+    const nums = [];
+    box.querySelectorAll('[data-collab-db]').forEach(el => { if (el.checked) nums.push(Number(el.value)); });
+    m.location_dbs = nums;
+  });
+}
+function collabPatchBrokerMsg() {
+  const root = byId('collab-body');
+  if (!root || !collabDraft) return;
+  collabReadBrokerDom();
+  const el = root.querySelector('[data-collab-broker-msg]');
+  if (!el) return;
+  const conflict = collabGroupIdConflict(collabIntendGroupId(), collabDraft.project_code, collabAllGroups());
+  const msg = conflict.conflict ? '组标识和工程「' + conflict.project_code + '」的组撞了' : '';
+  el.textContent = msg;
+  el.className = 'field-msg' + (msg ? ' err' : '');
+}
+function collabPatchDissolve() {
+  const root = byId('collab-body');
+  if (!root) return;
+  const input = root.querySelector('[data-collab-field="dissolve"]');
+  const btn = root.querySelector('[data-collab-act="dissolve-go"]');
+  if (!input || !btn) return;
+  const open = collabOpenBucket();
+  const ok = !!(open && collabDissolveMatch(input.value, open.bucket.group_id));
+  if (ok) btn.removeAttribute('aria-disabled');
+  else btn.setAttribute('aria-disabled', 'true');
+}
+function collabFillHosts() {
+  const broker = collabDraftBroker();
+  (collabDraft.members || []).forEach(m => {
+    if (!m.picked) return;
+    if (!m.broker_host_edited) m.broker_host = brokerHostFor(m, broker);
+    if (!m.advertise_edited) m.advertise_base = collabAdvertiseFor(m) || m.advertise_base;
+  });
+}
+function collabMakeDraft(project, mode) {
+  const bucket = project.group && project.group.buckets[0];
+  const gid = mode === 'add' && bucket ? bucket.group_id : collabDefaultGroupId(project.code);
+  const members = project.sites.map(s => {
+    const prev = bucket && (bucket.latest.members || []).find(m => collabSameMember(s, m));
+    const inGroup = !!(prev || (bucket && collabCodeKey(s.configGroupId) === collabCodeKey(gid)));
+    const block = collabMemberBlock(s, gid);
+    return {
+      origin: s.origin, base: s.base, serverName: s.serverName, site: s.site, siteKey: s.siteKey, isDefault: s.isDefault,
+      code: s.code, backend: s.backend, backendPort: s.backendPort, configGroupId: s.configGroupId,
+      groupRev: s.groupRev,
+      location: (prev && prev.location) || defaultLocation({ name: s.serverName, origin: s.origin }, s.site || 'site'),
+      location_dbs: prev && prev.location_dbs ? prev.location_dbs.slice() : [],
+      broker_host: (prev && prev.broker_host) || '',
+      broker_host_edited: !!(prev && prev.broker_host),
+      advertise_base: (prev && prev.advertise_base) || collabAdvertiseFor(s),
+      advertise_edited: !!(prev && prev.advertise_base),
+      picked: mode === 'add' && inGroup && !block, locked: mode === 'add' && inGroup && !block,
+      dbnums: null, dbnumsErr: '', joined_at: (prev && prev.joined_at) || ''
+    };
+  });
+  const keepSecrets = mode === 'add' ? collabSecrets : null;
+  collabDraft = {
+    mode: mode, project_code: project.code, projectKey: project.key, group_id: gid,
+    brokerOrigin: (mode === 'add' && bucket && bucket.latest.broker && bucket.latest.broker.server) || '',
+    brokerPort: (mode === 'add' && bucket && bucket.latest.broker && bucket.latest.broker.port) || 1883,
+    members: members, plannedRev: null, forceRotate: false
+  };
+  collabSecrets = keepSecrets;
+  collabPrecheckRows = null;
+  collabResult = null;
+  collabConverge = null;
+}
+async function collabLoadDbnums(member, epoch) {
+  try {
+    const res = await api('/v1/dbnums', { site: collabSiteArg(member), silentAuth: true }, collabApiBase(member), getTokenForBase(collabApiBase(member)));
+    if (epoch !== collabEpoch) return;
+    if (res && res.at == null && (!(res.dbnums) || !res.dbnums.length)) {
+      member.dbnums = [];
+      member.dbnumsErr = '设计库清单还没到，过一会儿再读';
+    } else {
+      member.dbnums = (res && res.dbnums) || [];
+      member.dbnumsErr = '';
+    }
+  } catch (e) {
+    if (epoch !== collabEpoch) return;
+    member.dbnums = [];
+    member.dbnumsErr = collabErrMessage(e);
+  }
+  collabFillDbs();
+}
+function collabEnsureDbnums() {
+  const epoch = collabEpoch;
+  (collabDraft.members || []).forEach(m => {
+    if (!m.picked || m.dbnums) return;
+    m.dbnums = null;
+    collabLoadDbnums(m, epoch);
+  });
+}
+async function collabProbeSite(server, row, stale) {
+  const base = server.base;
+  const token = getTokenForBase(base);
+  const isDefault = !!(row && row.is_default);
+  const siteArg = isDefault ? '' : String((row && row.name) || '');
+  const opt = { site: siteArg, silentAuth: true };
+  let code = String((row && row.code) || '').trim();
+  let backendPort = row && row.ports && row.ports.backend || 0;
+  let siteName = String((row && row.name) || '');
+  if (!code || !backendPort) {
+    try {
+      const cfg = await api('/v1/config', opt, base, token);
+      const p = cfg && cfg.project;
+      if (!code && p && p.code) code = String(p.code).trim();
+      if (!siteName && p && p.name) siteName = String(p.name);
+      if (!backendPort && cfg && Array.isArray(cfg.services)) {
+        const be = cfg.services.find(s => s && s.name === 'backend');
+        if (be && be.port) backendPort = Number(be.port) || 0;
+      }
+    } catch (_) {}
+  }
+  if (stale()) return null;
+  let backend = 'unknown';
+  let status = null;
+  try {
+    const res = await api('/v1/collab/status', opt, base, token);
+    status = collabUnwrap(res);
+    backend = 'up';
+  } catch (e) {
+    backend = collabClassifyBackend(e);
+  }
+  if (stale()) return null;
+  let configGroupId = '';
+  try {
+    const res = await api('/v1/collab/config', opt, base, token);
+    const cfg = collabUnwrap(res);
+    const c = cfg && cfg.config ? cfg.config : null;
+    if (c && c.group_id) configGroupId = String(c.group_id);
+  } catch (_) {}
+  let group = null;
+  let parseError = false;
+  try {
+    const res = await api('/v1/collab/group', opt, base, token);
+    if (res && res.parse_error) parseError = true;
+    group = collabGroupOf(res);
+  } catch (_) {}
+  if (stale()) return null;
+  return {
+    name: siteName, site: siteName, is_default: isDefault, siteKey: siteArg, code: code, state: (row && row.state) || '',
+    ports: { backend: backendPort }, backend: backend, backendPort: backendPort,
+    configGroupId: configGroupId, group: group, parseError: parseError, status: status
+  };
+}
+async function collabProbeServer(server, stale) {
+  const base = server.base || '';
+  const token = getTokenForBase(base);
+  const quiet = { site: '', silentAuth: true };
+  let info = null;
+  try {
+    info = await api('/v1/info', quiet, base, token);
+  } catch (e) {
+    if (stale()) return null;
+    return { origin: server.origin, base: base, name: server.name || '', caps: [], error: collabErrMessage(e), sites: [], broker: null };
+  }
+  if (stale()) return null;
+  const caps = info && Array.isArray(info.caps) ? info.caps.slice() : [];
+  const out = { origin: server.origin, base: base, name: server.name || (info && info.name) || '', caps: caps, error: '', sites: [], broker: null };
+  if (caps.indexOf('broker.v1') >= 0) {
+    try { out.broker = await api('/v1/broker/status', quiet, base, token); }
+    catch (e) { out.broker = { error: collabErrMessage(e) }; }
+  }
+  if (stale()) return null;
+  if (caps.indexOf('collab.v1') < 0) return out;
+  let rows = null;
+  try {
+    const list = await api('/v1/sites', quiet, base, token);
+    if (list && Array.isArray(list.sites)) rows = list.sites;
+  } catch (_) {}
+  if (stale()) return null;
+  if (!rows) rows = [{ name: '', is_default: true, state: 'configured', ports: null, code: '' }];
+  const sites = [];
+  for (let i = 0; i < rows.length; i++) {
+    if (rows[i] && rows[i].state === 'missing') continue;
+    const one = await collabProbeSite(out, rows[i], stale);
+    if (stale()) return null;
+    if (one && String(one.code || '').trim()) sites.push(one);
+  }
+  out.sites = sites;
+  return stale() ? null : out;
+}
+async function collabRefreshEntry() {
+  const epoch = ++collabEntryEpoch;
+  const servers = collabServerList();
+  const caps = await Promise.all(servers.map(async s => {
+    try {
+      const info = await api('/v1/info', { site: '', silentAuth: true }, s.base, getTokenForBase(s.base));
+      return info && Array.isArray(info.caps) ? info.caps : [];
+    } catch (_) { return []; }
+  }));
+  if (epoch !== collabEntryEpoch) return;
+  const show = collabEntryVisible(caps.map(c => ({ caps: c })));
+  setHidden('tab-collab', !show);
+  if (!show && curView === 'collab') switchView('overview');
+}
+async function collabRefreshFleet() {
+  if (collabFleetBusy) return;
+  collabFleetBusy = true;
+  const epoch = collabEpoch;
+  try {
+    const servers = collabServerList();
+    const probed = await Promise.all(servers.map(s => collabProbeServer(s, () => epoch !== collabEpoch)));
+    if (epoch !== collabEpoch) return;
+    collabFleet = probed.filter(Boolean);
+    const found = collabCandidates(collabFleet);
+    collabProjects = found.projects;
+    setHidden('tab-collab', !found.visible);
+    if (!found.visible && curView === 'collab') switchView('overview');
+    else if (curView === 'collab') renderCollab();
+  } finally {
+    collabFleetBusy = false;
+  }
+}
+async function collabSend(req) {
+  const base = req.base || '';
+  const opts = { method: req.method || 'GET', site: req.site == null ? '' : req.site };
+  if (req.silent) opts.silentAuth = true;
+  if (req.body !== undefined) opts.body = JSON.stringify(req.body);
+  return api(req.path, opts, base, getTokenForBase(base));
+}
+function collabIo(epoch) {
+  return {
+    activateWaitMs: 120000,
+    activateGapMs: 5000,
+    sleep: ms => sleep(ms),
+    alive: () => epoch === collabEpoch,
+    call: async req => {
+      collabLive = collabOpLabel(req.op);
+      if (curView === 'collab') renderCollab();
+      const sent = Object.assign({}, req, { silent: false });
+      return collabSend(sent);
+    }
+  };
+}
+async function collabStartPrecheck() {
+  const epoch = ++collabEpoch;
+  collabStage = 'precheck';
+  collabBusy = true;
+  collabPrecheckRows = null;
+  if (!collabSecrets) collabSecrets = collabGenerateSecrets();
+  const plan = collabPlanFromDraft();
+  collabDraft._plan = plan;
+  renderCollab();
+  try {
+    const rows = await collabPrecheck(plan, collabSecrets, req => collabSend(Object.assign({ silent: true }, req)));
+    if (epoch !== collabEpoch) return;
+    collabPrecheckRows = rows;
+  } catch (e) {
+    if (epoch !== collabEpoch) return;
+    collabPrecheckRows = { ok: false, rows: [{ kind: 'broker', ok: false, message: collabErrMessage(e) }] };
+  } finally {
+    if (epoch === collabEpoch) collabBusy = false;
+  }
+  if (epoch === collabEpoch) renderCollab();
+}
+async function collabStartDeploy(plan) {
+  const epoch = ++collabEpoch;
+  collabStage = 'progress';
+  collabBusy = true;
+  collabResult = null;
+  collabConverge = null;
+  collabLive = '正在下发…';
+  if (collabDraft) collabDraft._plan = plan;
+  renderCollab();
+  let result = null;
+  try {
+    result = await collabRunDeploy(plan, collabIo(epoch));
+  } finally {
+    if (epoch === collabEpoch) collabBusy = false;
+  }
+  if (epoch !== collabEpoch) return;
+  collabResult = result;
+  collabLive = '';
+  renderCollab();
+  if (result && result.ok && !result.stopped) await collabWaitConverge(plan, epoch);
+  if (epoch === collabEpoch) renderCollab();
+}
+async function collabReadSnap(plan, epoch) {
+  const members = (plan && plan.members) || [];
+  const rows = await Promise.all(members.map(async m => {
+    const key = collabMemberKey(m);
+    const base = collabApiBase(m);
+    const site = collabSiteArg(m);
+    let status = null;
+    let peers = null;
+    try { status = collabUnwrap(await api('/v1/collab/status', { site: site, silentAuth: true }, base, getTokenForBase(base))); }
+    catch (e) { status = null; }
+    try { peers = collabUnwrap(await api('/v1/collab/peers', { site: site, silentAuth: true }, base, getTokenForBase(base))); }
+    catch (e) { peers = null; }
+    return { key: key, location: m.location, status: status, peers: peers };
+  }));
+  if (epoch != null && epoch !== collabEpoch) return null;
+  return rows;
+}
+async function collabWaitConverge(plan, epoch) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < 120000) {
+    if (epoch !== collabEpoch) return;
+    const rows = await collabReadSnap(plan, epoch);
+    if (!rows || epoch !== collabEpoch) return;
+    collabSnap = { rows: rows, doctors: [] };
+    const got = convergence(rows.map(r => r.status), rows.map(r => r.peers), rows.length);
+    collabConverge = got;
+    renderCollab();
+    if (got.ok) return;
+    await sleep(5000);
+  }
+  if (epoch !== collabEpoch) return;
+  collabConverge = collabConverge || { ok: false, reasons: ['120 秒内还没收敛'] };
+  const rows = (collabSnap && collabSnap.rows) || [];
+  const doctors = [];
+  for (let i = 0; i < rows.length; i++) {
+    if (epoch !== collabEpoch) return;
+    try {
+      const m = (plan.members || [])[i];
+      const res = await api('/v1/collab/doctor', { site: collabSiteArg(m), silentAuth: true }, collabApiBase(m), getTokenForBase(collabApiBase(m)));
+      const data = collabUnwrap(res);
+      (data.checks || []).forEach(c => {
+        if (c && (c.status === 'fail' || c.status === 'warn')) doctors.push(Object.assign({ location: m.location }, c));
+      });
+    } catch (_) {}
+  }
+  if (collabSnap) collabSnap.doctors = doctors;
+  renderCollab();
+}
+async function collabRefreshStatus() {
+  const open = collabOpenBucket();
+  if (!open || collabBusy) return;
+  const epoch = collabEpoch;
+  const members = (open.bucket.latest.members || []).map(member => {
+    const site = (open.project.sites || []).find(s => collabSameMember(s, member));
+    return site || { origin: member.server, server: member.server, site: member.site, siteKey: '', base: '', location: member.location };
+  });
+  const rows = await collabReadSnap({ members: members }, epoch);
+  if (!rows || epoch !== collabEpoch || collabStage !== 'status') return;
+  collabSnap = { rows: rows, doctors: (collabSnap && collabSnap.doctors) || [] };
+  renderCollab();
+}
+function collabStatusPlan() {
+  const open = collabOpenBucket();
+  if (!open) return null;
+  const latest = open.bucket.latest;
+  const members = (latest.members || []).map(member => {
+    const site = (open.project.sites || []).find(s => collabSameMember(s, member));
+    return {
+      origin: (site && site.origin) || member.server,
+      base: site ? site.base : '',
+      site: member.site,
+      siteKey: site ? site.siteKey : '',
+      location: member.location,
+      location_dbs: member.location_dbs || [],
+      broker_host: member.broker_host,
+      advertise_base: member.advertise_base,
+      code: latest.project_code,
+      groupRev: site && site.groupRev != null ? site.groupRev : latest.rev,
+      serverName: site ? site.serverName : collabHost(member.server)
+    };
+  });
+  return {
+    mode: 'create',
+    group_id: latest.group_id,
+    project_code: latest.project_code,
+    broker: { origin: (latest.broker && latest.broker.server) || '', base: collabBrokerBase(latest), host: latest.broker && latest.broker.host, port: latest.broker && latest.broker.port },
+    members: members,
+    plannedRev: latest.rev,
+    secrets: collabSecrets,
+    updated_at: new Date().toISOString()
+  };
+}
+function collabBrokerBase(group) {
+  const origin = group && group.broker && group.broker.server;
+  const fleet = collabFleet || [];
+  for (let i = 0; i < fleet.length; i++) if (fleet[i] && fleet[i].origin === origin) return fleet[i].base;
+  if (origin && typeof location !== 'undefined' && origin === location.origin) return '';
+  return origin || '';
+}
+async function collabRunOpList(steps, plan) {
+  const epoch = ++collabEpoch;
+  collabBusy = true;
+  renderCollab();
+  const result = await collabRunSteps(steps, plan, collabIo(epoch));
+  if (epoch !== collabEpoch) return null;
+  collabBusy = false;
+  return result;
+}
+function collabGoWizard(project, mode) {
+  collabMakeDraft(project, mode);
+  collabStage = 'members';
+  collabGroupKey = '';
+  collabDissolveOpen = false;
+  renderCollab();
+}
+function collabGoStatus(project) {
+  collabStage = 'status';
+  collabGroupKey = project.key;
+  collabDissolveOpen = false;
+  collabDoctor = null;
+  collabEpoch += 1;
+  renderCollab();
+  collabRefreshStatus();
+}
+async function collabOnAct(act, el) {
+  if (collabBusy && act !== 'back-list') return;
+  const projectKey = el && el.closest ? (el.closest('[data-collab-project]') && el.closest('[data-collab-project]').getAttribute('data-collab-project')) : '';
+  const memberKey = el && el.closest ? (el.closest('[data-member]') && el.closest('[data-member]').getAttribute('data-member')) : '';
+  if (act === 'refresh') { collabRefreshFleet(); return; }
+  if (act === 'refresh-status') { collabRefreshStatus(); return; }
+  if (act === 'open-wizard' || act === 'open-add' || act === 'open-status' || act === 'add') {
+    const key = projectKey || collabGroupKey;
+    const project = collabProjectByKey(key);
+    if (!project) return;
+    if (act === 'open-status') collabGoStatus(project);
+    else collabGoWizard(project, (act === 'open-add' || act === 'add') ? 'add' : 'create');
+    return;
+  }
+  if (act === 'back' || act === 'back-list') {
+    if (collabStage !== 'list' && collabStage !== 'status' && act === 'back' && ['broker', 'assign', 'check', 'precheck'].indexOf(collabStage) >= 0) {
+      const order = ['members', 'broker', 'assign', 'check', 'precheck'];
+      const i = order.indexOf(collabStage);
+      if (collabStage === 'assign' || collabStage === 'broker') collabReadAssignDom();
+      if (collabStage === 'broker') collabReadBrokerDom();
+      collabStage = order[Math.max(0, i - 1)];
+      renderCollab();
+      return;
+    }
+    if (collabBusy) return;
+    collabEpoch += 1;
+    collabBusy = false;
+    collabStage = 'list';
+    collabDraft = null;
+    collabSecrets = null;
+    collabDissolveOpen = false;
+    renderCollab();
+    return;
+  }
+  if (act === 'next') { collabNext(); return; }
+  if (act === 'deploy') { collabConfirmDeploy(); return; }
+  if (act === 'copy-fw') { collabCopyFw(); return; }
+  if (act === 'reload-dbs') {
+    const key = el.getAttribute('data-member') || memberKey;
+    const m = collabDraftMember(key);
+    if (!m) return;
+    m.dbnums = null;
+    m.dbnumsErr = '';
+    const root = byId('collab-body');
+    const boxes = root ? root.querySelectorAll('[data-collab-dbs]') : [];
+    for (let i = 0; i < boxes.length; i++) if (boxes[i].getAttribute('data-collab-dbs') === key) boxes[i].dataset.stamp = '';
+    collabLoadDbnums(m, collabEpoch);
+    return;
+  }
+  if (act === 'retry-broker' || act === 'retry-member') { collabRetryFrom(act, memberKey); return; }
+  if (act === 'rotate') { collabRotate(); return; }
+  if (act === 'stop' || act === 'start' || act === 'push' || act === 'pull') { collabBroadcast(act); return; }
+  if (act === 'remove') { collabRemove(memberKey); return; }
+  if (act === 'dissolve') { collabDissolveOpen = true; renderCollab(); return; }
+  if (act === 'dissolve-go') { collabDissolve(); return; }
+  if (act === 'cover') { collabCover(); return; }
+  if (act === 'doctor') { collabToggleDoctor(memberKey); return; }
+}
+function collabNext() {
+  if (!collabDraft) return;
+  if (collabStage === 'members') {
+    const root = byId('collab-body');
+    if (root) root.querySelectorAll('[data-collab-field="pick"]').forEach(el => {
+      const m = collabDraftMember(el.getAttribute('data-member'));
+      if (m && !m.locked && !el.disabled) m.picked = !!el.checked;
+    });
+    const gidNow = collabIntendGroupId();
+    (collabDraft.members || []).forEach(m => {
+      if (m.locked) m.picked = true;
+      else if (collabMemberBlock(m, gidNow)) m.picked = false;
+    });
+    const picked = (collabDraft.members || []).filter(m => m.picked);
+    const fresh = picked.filter(m => !m.locked);
+    if (picked.length < 2) { toast('至少勾选 2 个成员', 'warn'); return; }
+    if (collabDraft.mode === 'add' && !fresh.length) { toast('先勾一个还没进组的站点', 'warn'); return; }
+    collabStage = 'broker';
+    renderCollab();
+    return;
+  }
+  if (collabStage === 'broker') {
+    collabReadBrokerDom();
+    if (!collabIdOk(collabDraft.group_id)) { toast('组标识不合格式', 'warn'); return; }
+    const conflict = collabGroupIdConflict(collabDraft.group_id, collabDraft.project_code, collabAllGroups());
+    if (conflict.conflict) { toast('这个组标识已经用在工程「' + conflict.project_code + '」上', 'warn'); return; }
+    if (!collabDraft.brokerOrigin) { toast('先选一台中继', 'warn'); return; }
+    const port = Number(collabDraft.brokerPort);
+    if (!port || port < 1 || port > 65535) { toast('端口要在 1 到 65535', 'warn'); return; }
+    collabFillHosts();
+    collabStage = 'assign';
+    renderCollab();
+    collabEnsureDbnums();
+    return;
+  }
+  if (collabStage === 'assign') {
+    collabReadAssignDom();
+    const check = validateCollabPlan(collabPlanFromDraft());
+    collabStage = 'check';
+    renderCollab();
+    if (!check.ok) toast(check.errors[0].message, 'warn');
+    return;
+  }
+  if (collabStage === 'check') {
+    collabReadAssignDom();
+    const check = validateCollabPlan(collabPlanFromDraft());
+    if (!check.ok) { toast(check.errors[0].message, 'warn'); renderCollab(); return; }
+    if (!collabSecrets && collabDraft.mode === 'add') {
+      collabDraft.forceRotate = true;
+      toast('这页没有上次的密钥，加成员会轮换全组密钥', 'warn');
+    }
+    collabStartPrecheck();
+  }
+}
+async function collabConfirmDeploy() {
+  if (!collabPrecheckRows || !collabPrecheckRows.ok || !collabSecrets) return;
+  const plan = collabPlanFromDraft();
+  const ok = await askConfirm({
+    title: '下发并激活？',
+    body: '将向 ' + plan.members.length + ' 个成员写入协同配置并激活。口令和共享密钥只在这次下发里使用，不写进组定义。',
+    okLabel: '下发并激活'
+  });
+  if (!ok) return;
+  collabDraft.plannedRev = plan.plannedRev;
+  await collabStartDeploy(collabPlanFromDraft());
+}
+function collabRetryFrom(act, memberKey) {
+  const plan = collabDraft && collabDraft._plan;
+  if (!plan || !collabResult || !collabSecrets) { collabRotate(); return; }
+  const next = act === 'retry-broker' ? collabRetryPlan(plan, collabResult) : collabRetryPlan(plan, collabResult, memberKey);
+  if (!next) { toast('没有可以单独重试的那一步', 'warn'); return; }
+  next.secrets = collabSecrets;
+  collabStartDeploy(next);
+}
+async function collabRotate() {
+  const plan = (collabDraft && collabDraft._plan) || collabStatusPlan();
+  if (!plan) return;
+  const ok = await askConfirm({
+    title: '轮换全组密钥？',
+    body: '页面上已经没有上次的密钥。继续会重新生成口令和共享密钥，重写中继账号和每个成员的配置，再逐个激活。这段时间验签会失败，收敛后恢复。',
+    okLabel: '轮换并下发',
+    danger: true
+  });
+  if (!ok) return;
+  collabSecrets = collabGenerateSecrets();
+  const next = Object.assign({}, plan, { mode: 'rotate', secrets: collabSecrets, revSame: true });
+  if (collabDraft) collabDraft._plan = next;
+  await collabStartDeploy(next);
+}
+async function collabBroadcast(act) {
+  const plan = collabStatusPlan();
+  if (!plan) return;
+  const op = act === 'start' ? 'activate' : act;
+  if (act === 'stop') {
+    const ok = await askConfirm({ title: '停止全组？', body: '每个成员的中继都会停。组定义还在，可以再启动。', okLabel: '停止', danger: true });
+    if (!ok) return;
+  }
+  const result = await collabRunOpList(collabBroadcastSteps(plan, op), plan);
+  if (!result) return;
+  toast(result.ok ? (collabOpLabel(op) + '已发给每个成员') : '有成员没做成', result.ok ? 'ok' : 'bad');
+  collabRefreshStatus();
+}
+async function collabRemove(memberKey) {
+  const plan = collabStatusPlan();
+  if (!plan || !memberKey) return;
+  const who = collabMemberByKey(plan, memberKey);
+  const ok = await askConfirm({
+    title: '移出这个成员？',
+    body: '会停止「' + ((who && who.location) || '该成员') + '」的中继，删掉它的成员配置和组定义。其余成员改写组定义，不再包含它。外库副本的只读属性要另外清。',
+    okLabel: '移出',
+    danger: true
+  });
+  if (!ok) return;
+  const reduced = collabWithoutMember(plan, memberKey);
+  const doc = collabBuildGroup(reduced, { rev: reduced.plannedRev }, new Date().toISOString());
+  const runPlan = Object.assign({}, plan, { groupDoc: doc, plannedRev: doc.rev, secrets: collabSecrets });
+  const result = await collabRunOpList(collabRemoveSteps(plan, memberKey), runPlan);
+  if (!result) return;
+  toast(result.ok ? '已移出。建议轮换密钥。' : '移出没全部做成', result.ok ? 'ok' : 'bad');
+  if (result.ok) {
+    toast('建议轮换密钥。点了就重新生成并下发。', 'warn', { actionLabel: '轮换密钥', onAction: () => collabRotate(), sticky: true });
+  }
+  collabEpoch += 1;
+  collabRefreshFleet();
+}
+async function collabDissolve() {
+  const open = collabOpenBucket();
+  const plan = collabStatusPlan();
+  if (!open || !plan) return;
+  const root = byId('collab-body');
+  const input = root && root.querySelector('[data-collab-field="dissolve"]');
+  if (!input || !collabDissolveMatch(input.value, open.bucket.group_id)) {
+    toast('输入的组标识和「' + open.bucket.group_id + '」不一致', 'warn');
+    return;
+  }
+  const result = await collabRunOpList(collabDissolveSteps(plan), plan);
+  if (!result) return;
+  toast(result.ok ? '组已解散' : '解散没全部做成', result.ok ? 'ok' : 'bad');
+  collabSecrets = null;
+  collabDissolveOpen = false;
+  collabStage = 'list';
+  collabEpoch += 1;
+  collabRefreshFleet();
+}
+async function collabCover() {
+  const open = collabOpenBucket();
+  if (!open) return;
+  const latest = open.bucket.latest;
+  const sites = (open.project.sites || []).filter(s => {
+    if (!s.group && !s.parseError) return false;
+    if (s.group && collabCodeKey(s.group.group_id) !== open.bucket.key) return false;
+    return s.parseError || !s.group || Number(s.group.rev) !== open.bucket.maxRev;
+  });
+  if (!sites.length) { toast('没有落后的成员', 'info'); return; }
+  const epoch = ++collabEpoch;
+  collabBusy = true;
+  renderCollab();
+  let bad = 0;
+  for (let i = 0; i < sites.length; i++) {
+    if (epoch !== collabEpoch) return;
+    try { await collabSend(collabCoverRequest(sites[i], latest)); }
+    catch (e) { bad += 1; toast(collabErrMessage(e), 'bad'); }
+  }
+  collabBusy = false;
+  if (epoch === collabEpoch) toast(bad ? '还有成员没盖上' : '已用最新的组定义覆盖', bad ? 'warn' : 'ok');
+  collabRefreshFleet();
+}
+async function collabToggleDoctor(memberKey) {
+  if (collabDoctor && collabDoctor.key === memberKey && !collabDoctor.loading) { collabDoctor = null; renderCollab(); return; }
+  const plan = collabStatusPlan();
+  const m = plan && collabMemberByKey(plan, memberKey);
+  if (!m) return;
+  collabDoctor = { key: memberKey, loading: true, checks: [], error: '' };
+  renderCollab();
+  const epoch = collabEpoch;
+  try {
+    const res = await api('/v1/collab/doctor', { site: collabSiteArg(m), silentAuth: true }, collabApiBase(m), getTokenForBase(collabApiBase(m)));
+    if (epoch !== collabEpoch) return;
+    const data = collabUnwrap(res);
+    collabDoctor = { key: memberKey, loading: false, checks: data.checks || [], error: '' };
+  } catch (e) {
+    if (epoch !== collabEpoch) return;
+    collabDoctor = { key: memberKey, loading: false, checks: [], error: collabErrMessage(e) };
+  }
+  renderCollab();
+}
+async function collabCopyFw() {
+  const text = collabFirewallText();
+  if (!text) return;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      toast('已复制防火墙命令', 'ok');
+      return;
+    }
+  } catch (_) {}
+  toast('没能复制，请选中命令自己复制', 'warn');
+}
+function collabOnField(el) {
+  if (!el || !collabDraft && el.getAttribute('data-collab-field') !== 'dissolve') {
+    if (el && el.getAttribute('data-collab-field') === 'dissolve') collabPatchDissolve();
+    return;
+  }
+  const field = el.getAttribute('data-collab-field');
+  if (field === 'dissolve') { collabPatchDissolve(); return; }
+  if (field === 'group-id' || field === 'port') { collabPatchBrokerMsg(); return; }
+  if (field === 'broker') { collabDraft.brokerOrigin = el.value; return; }
+  if (field === 'pick') {
+    const m = collabDraftMember(el.getAttribute('data-member'));
+    if (m && !m.locked) m.picked = !!el.checked;
+    return;
+  }
+  const m = collabDraftMember(el.getAttribute('data-member'));
+  if (!m) return;
+  if (field === 'location') m.location = el.value.trim();
+  else if (field === 'broker-host') { m.broker_host = el.value.trim(); m.broker_host_edited = true; }
+  else if (field === 'advertise') { m.advertise_base = el.value.trim(); m.advertise_edited = true; }
+}
+function collabOnDb(el) {
+  const box = el.closest && el.closest('[data-collab-dbs]');
+  const m = box ? collabDraftMember(box.getAttribute('data-collab-dbs')) : null;
+  if (!m) return;
+  const nums = [];
+  box.querySelectorAll('[data-collab-db]').forEach(boxEl => { if (boxEl.checked) nums.push(Number(boxEl.value)); });
+  m.location_dbs = nums;
+}
+function enterCollab() {
+  if (!collabOpened) {
+    collabOpened = true;
+    collabStage = 'list';
+  }
+  renderCollab();
+  if (collabStage === 'list') collabRefreshFleet();
+  else if (collabStage === 'status') collabRefreshStatus();
+}
+function collabTick() {
+  collabTickN += 1;
+  const hidden = typeof document !== 'undefined' && !!document.hidden;
+  if (!collabPollDue(hidden, collabTickN)) return;
+  if (typeof agentInfo !== 'undefined' && agentInfo && Array.isArray(agentInfo.caps) && agentInfo.caps.indexOf('collab.v1') >= 0) setHidden('tab-collab', false);
+  if (curView === 'collab' && collabStage === 'status' && !collabBusy) { collabRefreshStatus(); return; }
+  if (collabTickN % 6 === 0) {
+    if (curView === 'collab' && collabStage === 'list' && !collabBusy) collabRefreshFleet();
+    else collabRefreshEntry();
+  }
+}
+function collabBoot() {
+  if (collabBooted) return;
+  const root = byId('view-collab');
+  if (!root) return;
+  collabBooted = true;
+  root.addEventListener('click', e => {
+    const btn = e.target && e.target.closest ? e.target.closest('[data-collab-act]') : null;
+    if (!btn || btn.getAttribute('aria-disabled') === 'true') return;
+    collabOnAct(btn.getAttribute('data-collab-act'), btn);
+  });
+  root.addEventListener('input', e => {
+    const el = e.target;
+    if (!el || !el.getAttribute) return;
+    if (el.getAttribute('data-collab-db') != null) collabOnDb(el);
+    else if (el.getAttribute('data-collab-field')) collabOnField(el);
+  });
+  root.addEventListener('change', e => {
+    const el = e.target;
+    if (!el || !el.getAttribute) return;
+    if (el.getAttribute('data-collab-db') != null) collabOnDb(el);
+    else if (el.getAttribute('data-collab-field')) collabOnField(el);
+  });
+  collabRefreshEntry();
+  setInterval(collabTick, 10000);
+}
+collabBoot();
