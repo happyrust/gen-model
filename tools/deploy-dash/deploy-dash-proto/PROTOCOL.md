@@ -681,17 +681,17 @@ Spec 045。stack 管的服务被外部关掉（记录还在、进程没了：`st
 | `POST /v1/collab/push` | `POST /api/v1/collab/push` | 10 秒 | `collab.push` |
 | `POST /v1/collab/pull` | `POST /api/v1/collab/pull` | 30 秒 | `collab.pull` |
 
-成功是上面的信封。失败是 `ErrorBody`：快照里后端没在跑 → 409 `backend_down`（「后端未运行」）；后端对协同接口回 404 且 `code` 不是 `collab.` 开头（没编特性或版本太旧）→ 501 `collab_unsupported`（「后端版本不支持异地协同」）；后端 4xx → 原状态码、原 `code`、原 `message`，`detail` 接在 `message` 末尾（`（字段 broker.port：…）`，只有 `param` 时是 `（参数 …）`）；后端 5xx、连不上、超时 → 502 `internal`。`PUT` / `DELETE /v1/collab/config`、`POST /v1/collab/activate`、`POST /v1/collab/stop` 在有任务跑着时回 409 `busy`（带 `busy_job_id`）。请求体上限 64 KiB。
+成功是上面的信封。失败是 `ErrorBody`：快照里后端没在跑 → 409 `backend_down`（「后端未运行」）；后端对协同接口回 404 且 `code` 不是 `collab.` 开头（没编特性或版本太旧）→ 501 `collab_unsupported`（「后端版本不支持异地协同」）；后端处于设置模式时拒绝：后端回 503 `collab.setup_mode`（「后端处于设置模式，协同服务未就绪」）；老版本设置模式把未挂上的路径回成 200（正文 `mode` 为 `setup`）时，代理兜底拦截为非 200 错误，不再包成成功；后端 4xx → 原状态码、原 `code`、原 `message`，`detail` 接在 `message` 末尾（`（字段 broker.port：…）`，只有 `param` 时是 `（参数 …）`）；后端 5xx、连不上、超时 → 502 `internal`。`PUT` / `DELETE /v1/collab/config`、`POST /v1/collab/activate`、`POST /v1/collab/stop` 在有任务跑着时回 409 `busy`（带 `busy_job_id`）。请求体上限 64 KiB。
 
 `collab.config` 的 `args` 只记 `{ group_id, location, location_dbs, broker_host, broker_port, password_set, shared_secret_set, check_only }`。口令和共享密钥原样转给后端，不进日志、不进审计、不进 `collab.json`。模拟站点（`mock`）用内存里的一份假实现答同一组路由，走查不连真后端。
 
 **组定义**落在 `<站点根>\run\gui\collab.json`（`CollabGroup`），代理只读写这个文件。`GET` 回 `{ schema, agent_version, site, group }`，文件不在时 `group` 是 `null`；读不懂时 `group` 仍是 `null`，并多一个 `parse_error`。`PUT` 的请求是 `PutGroupRequest`：`{ group, expect_rev }`。`expect_rev` 不是 `null` 且和文件里的 `rev` 不同 → 409 `rejected`，`message` 里带现有 `rev`。代理不自己改 `rev`。带 `password`、`shared_secret`、`token` 任何一个键（任意层级）→ 400 `bad_request`。还要过：`schema` 是 1，`group_id` 和各 `location` 合标识格式（`^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`），`location` 不分大小写互不相同，各成员的 `location_dbs` 内部不重复、成员之间两两不相交且每项在 1–2147483647，`members` 非空，工程代号、broker 主机、端口、用户名都有。不过 → 400 `bad_request`。写盘先写临时文件再改名。审计 `collab.group`（`args` 是 `{ group_id, rev, members }`）。`DELETE` 回 `{ removed }`，审计 `collab.group_delete`。
 
-**broker** 是安装根上的一个 mosquitto，不是某个站点的。程序在 `<安装根>\bin\mosquitto\`（`mosquitto.exe`、`mosquitto_passwd.exe`）。配置、口令文件、ACL、持久化在 `<安装根>\run\broker\`（`mosquitto.conf`、`passwd`、`acl`、`data\`、`broker.json`），日志在 `<安装根>\logs\broker.log`。这几处升级不覆盖。`broker.json` 记 `{ schema, desired, bind, port, accounts, pid, started_at, started_ticks, last_error }`，没有口令。`desired` 是 `running` 或 `stopped`。
+**broker** 是安装根上的一个 mosquitto，不是某个站点的。程序在 `<安装根>\bin\mosquitto\`（`mosquitto.exe`、`mosquitto_passwd.exe`）。配置、口令文件、ACL、持久化在 `<安装根>\run\broker\`（`mosquitto.conf`、`passwd`、`acl`、`data\`、`broker.json`），日志在 `<安装根>\logs\broker.log`，启动失败的标准错误在 `<安装根>\logs\broker.err`。这几处升级不覆盖。`broker.json` 记 `{ schema, desired, bind, port, accounts, pid, started_at, started_ticks, last_error }`，没有口令。`desired` 是 `running` 或 `stopped`。
 
 | 方法 | 路径 | 请求 | 应答 | 审计 |
 |---|---|---|---|---|
-| `GET` | `/v1/broker/status` | — | `BrokerStatus` | — |
+| `GET` | `/v1/broker/status` | 查询串可不写；可带 `?port=<u16>` | `BrokerStatus` | — |
 | `POST` | `/v1/broker/start` | `BrokerStartRequest`：`port`、`bind` 都可不写，缺省取 `broker.json`，再缺省 1883、`0.0.0.0` | `BrokerStatus` | `broker.start`（`args` 是 `{ port, bind }`） |
 | `POST` | `/v1/broker/stop` | — | `BrokerStatus`；`desired` 记 `stopped`，代理重启后不再拉起 | `broker.stop` |
 | `GET` | `/v1/broker/accounts` | — | `{ schema, agent_version, accounts }` | — |
@@ -700,11 +700,22 @@ Spec 045。stack 管的服务被外部关掉（记录还在、进程没了：`st
 
 账号名是 `collab-<group_id>`，全组成员共用。口令少于 16 个字符 → 400 `bad_request`。`group_id` 不合标识格式 → 400 `bad_request`。没装 mosquitto → 409 `broker_not_installed`。一个账号都没有就 `POST /v1/broker/start` → 409 `rejected`（「先建账号」）。端口被别的进程占着 → 409 `broker_port_taken`，`message` 里带占用者的 pid 和程序名。已经在跑、端口和绑定都没变：幂等，回现状。建或改账号时重写口令文件（`mosquitto_passwd`）和 ACL；broker 正在跑就重启它让配置生效（`reloaded: true`），重启失败 → 500 `internal`（账号已经写入）。ACL 每个账号三行、此外什么都没有：`user collab-<group_id>`、`topic readwrite Sync/E3d/<group_id>`、`topic readwrite Sync/E3d/<group_id>/#`。配置里 `allow_anonymous false`，并打开持久化。
 
-`BrokerStatus` 的 `firewall.command` 是一条 `netsh advfirewall firewall add rule`（规则名 `AiosCollabBroker-<端口>`），给管理员复制。代理不执行。`port_owner` 只在端口被**别的**进程占着时有 `{ pid, name }`，自己的 broker 占着是 `null`。`version` 是 mosquitto 自报的版本；没装是空串。
+`BrokerStatus` 的 `firewall.command` 是一条 `netsh advfirewall firewall add rule`（规则名 `AiosCollabBroker-<端口>`），给管理员复制。代理不执行。`port_owner` 只在端口被**别的**进程占着时有 `{ pid, name }`，自己的 broker 占着是 `null`。`GET /v1/broker/status` 可带 `?port=<u16>`：传入时 `port_owner` 改探这个端口（向导预检还没保存的新端口）；不传仍探已保存的端口。非法端口回 400 `invalid_input`。`version` 是 mosquitto 自报的版本；没装是空串。
 
 代理启动时：`desired = running` 且记的进程不在（pid 加上启动时间对不上，或程序名不是 `mosquitto.exe`）就拉起。失败写 `last_error`，之后每 60 秒再试一次，同一种失败不反复记日志。整包升级换文件前停掉这个进程（不改 `desired`），换完或换回之后按 `desired` 拉起。broker 进程和代理不是父子关系，代理退出不影响它。
 
 老代理没有这些路径（404 `not_found`），`caps` 里也没有 `collab.v1` / `broker.v1`。
+
+**和规范 046 对过、有意留下的差别**（以本段和代码为准，不另改规范）：
+
+- 站点 `code` 为空不写出这个键（6.12 的 `SiteSummary` 表已经写了：空串按缺省读成空串）。
+- `broker.json` 比规范 8.3.4 多 `last_error`、`started_ticks`（上面的字段已经列上）。
+- 启动失败的标准错误在 `logs\broker.err`，不只 `logs\broker.log`。
+- `mosquitto.conf` 里的路径写成正斜杠、不加引号：mosquitto 2.1 会把引号当成路径的一部分。安装根路径因此不能含空格，空格会被切成下一项。
+- 口令经 `mosquitto_passwd -b` 写入，会短暂出现在该进程的命令行上。不进 `broker.json`、不进日志、不进审计。
+- broker 正在跑时改账号或删账号，随后重启失败回 500 `internal`，账号变更已经写入（上一节已经写了改账号的那一种）。
+- 查询串 `?mock=` 只被模拟站点的协同路由读取，用来换假场景。真实站点不解释它；收件箱那条仍把查询串原样转给后端。
+- 后端（`/api/v1/collab/*`，除上面的设置模式外代理原样转发）：没有 `shared_secret` 时下载 CBA 回 404 `collab.not_configured`。对端水位或本站水位缺一边时，peers 里该项的 `lag` 是 `null`。回环检查也放行 IPv4 映射地址 `::ffff:127.0.0.1`。还没有被拒的对端清单时，doctor 的 `peers.signature` 是 `ok`。探测 broker 用的 MQTT client id 是 `probe-<进程号>-<时间戳>-<序号>`（进程内唯一，避免并发探测互踢）。对外时间是 RFC3339，UTC 写成带 `+00:00`，不写成 `Z`。
 
 ---
 

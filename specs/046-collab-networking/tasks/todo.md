@@ -2,7 +2,7 @@
 
 **Spec**: `specs/046-collab-networking/spec.md`  
 **Plan**: `specs/046-collab-networking/tasks/plan.md`  
-**Status**: 已写（2026-11-23）。M0 完成；M1–M2（T301–T316）完成；M4（T331–T337）完成；M3 见 `acceptance/`；M5、M6 未开始
+**Status**: M0–M2、M4–M5 完成；M6 的 T351、T352 与单机联调/UI走查完成；M3 双站实跑（T321–T325）与真机联调（T353）待两台真实机器验收（2026-11-24）
 
 ## 怎么读
 
@@ -169,17 +169,21 @@
 - [x] **T342 — 入口与工程列表**（**先问**：出截图）
   - **Acceptance**: 有 `collab.v1` 的服务器才出入口；按 `code` 归并列工程；已有组的工程进组状态。
   - **Files**: `web/build/{j-collab.js,b-body.html,c3-actions.js,build.js,a2-extra.css}`、`deploy-agent/src/dashboard.html`（生成）
+  - 证据：`specs/046-collab-networking/acceptance/collab-list-2026-11-24.png`；走查 `specs/046-collab-networking/acceptance/ui-walkthrough-2026-11-24.md`。
 
 - [x] **T343 — 向导五屏与下发进度**（**先问**：出截图）
   - **Acceptance**: 8.4 第 1–7 步；密钥只在内存；每成员进度行；失败单独重试；刷新后重试走轮换。
   - **Verify**: 走查：3 成员一次收敛（SC-8 模拟）；注入一个成员失败再重试，其余成员 `activated_at` 不变（SC-9）。
+  - 证据：`specs/046-collab-networking/acceptance/collab-wizard-config-2026-11-24.png`、`specs/046-collab-networking/acceptance/collab-wizard-deploy-2026-11-24.png`；走查 `specs/046-collab-networking/acceptance/ui-walkthrough-2026-11-24.md`。
 
 - [x] **T344 — 组状态表与操作**
   - **Acceptance**: 8.4「组状态与操作」全部；解散要输组标识确认；组定义不一致时能覆盖。
   - **Verify**: 走查：移出成员、解散组、拉齐、推送。
+  - 证据：`specs/046-collab-networking/acceptance/collab-status-2026-11-24.png`；走查 `specs/046-collab-networking/acceptance/ui-walkthrough-2026-11-24.md`。
 
-- [ ] **T345 — 秘密不外泄的走查断言（SC-5）**
+- [x] **T345 — 秘密不外泄的走查断言（SC-5）**
   - **Acceptance**: 走查用哨兵秘密走完一遍，`localStorage`、网络应答、代理审计、`collab.json`、`broker.json` 里搜不到。
+  - 证据：`specs/046-collab-networking/acceptance/ui-walkthrough-2026-11-24.md`（浏览器内存、存储零秘密）；`specs/046-collab-networking/acceptance/e2e-real-2026-11-24.md`（审计、日志、broker 文件零秘密）。
 
 **检查点 M5**: 拼装、网页单测、走查过；截图用户看过。
 
@@ -187,11 +191,11 @@
 
 ## M6 — 收尾
 
-- [ ] **T351 — 退役旧 `mqtt` 代码**（**先问**：删除操作）
+- [x] **T351 — 退役旧 `mqtt` 代码**（**先问**：删除操作）
   - **Acceptance**: 删 `sync_publisher`、`mqtt_service`、`poll_sync_e3d_mqtt_events`、`AiosDBManager.mqtt_client` 与 `mqtt` 特性；`cargo check` 各特性组合过；现有测试不改全过。
   - **Files**: `src/data_interface/sync_publisher.rs`、`src/mqtt_service/`、引用处、`Cargo.toml`
 
-- [ ] **T352 — 文档**
+- [x] **T352 — 文档**
   - **Acceptance**: `PROTOCOL.md` 标定稿；`DASHBOARD-DESIGN.md` 加视图；`docs/INSTALL-remote.zh.md` 加协同一节（端口与防火墙命令、轮换密钥、移出成员后清只读属性、明文传输的说明）；验收清单新增一节；`changelog.md`。文档里不出现口令、令牌、内网地址。
 
 - [ ] **T353 — 真机联调与收口**（**先问**：机器与时间）

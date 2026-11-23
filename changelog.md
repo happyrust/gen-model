@@ -1,3 +1,14 @@
+## 2026-11-23
+
+### 异地协同组网进部署面板；旧 mqtt 特性退役
+
+- **为什么**：多台服务器上工程代号相同的站点要经一台 mosquitto 互传库文件。仓库里原有的 `mqtt` 特性（`sync_publisher`、`mqtt_service`）线格式不同，已确认删掉，不再推荐打开。
+- **改**：
+  - 后端默认带 `collab_relay`：中继收发库文件，控制面是 `/api/v1/collab/*`（只收回环）。
+  - 部署代理转发这组接口、在站点上存组定义、在安装根托管 mosquitto。网页增加「异地协同」页（有 `collab.v1` 才出现入口）。
+  - 删掉 `mqtt` 特性、`src/mqtt_service/`、`src/data_interface/sync_publisher.rs`、只给旧路径用的 `src/data_interface/file_sync/`，以及 `AiosDBManager.mqtt_client`。`rumqttc` 仍给中继用，依赖保留。`aios_core` 上的 `mqtt_host` / `mqtt_port` 是外部仓库的字段，配置里还留着，本仓不再拿它们组网。
+- **还没做**：两台真实机器互传库文件。规范 SC-1、SC-2、SC-4、SC-6（任务 T321–T325）以及 SC-8、SC-10 的真机那半，留到两台机器再验。
+
 ## 0.1.53 — 2026-11-22
 
 ### 两条线合成一版出整包：几何库逐顶点对 E3D 的一批修正（e3d-model #89、#90），加上房间线的 0.1.51、0.1.52
