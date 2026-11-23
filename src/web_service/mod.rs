@@ -755,10 +755,18 @@ async fn serve_with_ready(
         // 规则校验（GitHub #175）：表驱动规则的批量净距评测；`rules` 只出目录，`run` 跑评测。
         .route("/api/v1/rule-check/rules", get(handlers::rule_check_rules))
         .route("/api/v1/rule-check/run", get(handlers::rule_check_run))
-        // BRAN 拓扑链自检视图（GitHub #176）：成员序/沿轴距/直管段/焊缝。
+        // BRAN 拓扑链自检视图（GitHub #176）与 BRAN 规则评测（GitHub #320 / #314）。
         .route(
             "/api/v1/rule-check/bran/chain",
             get(handlers::rule_check_bran_chain),
+        )
+        .route(
+            "/api/v1/rule-check/bran/rules",
+            get(handlers::rule_check_bran_rules),
+        )
+        .route(
+            "/api/v1/rule-check/bran/run",
+            get(handlers::rule_check_bran_run),
         )
         // 房间语义自检（GitHub #177）：块表 / `?refno=` 物项归属+Firezone。
         .route("/api/v1/rule-check/rooms", get(handlers::rule_check_rooms))

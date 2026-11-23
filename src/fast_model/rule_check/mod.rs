@@ -28,6 +28,9 @@ use crate::fast_model::{spatial_state, spatial_tube_index};
 /// 直管段、坡度、流向、焊缝间距类规则（S3 族）共用。
 pub mod bran;
 
+/// 表驱动 BRAN 拓扑校验规则（S3 族，GitHub #320 / #314）。
+pub mod bran_rules;
+
 /// 房间/区域语义原语（GitHub #177）：room_no、房间块、`:Firezone`、区域 SITE 发现，
 /// 电气房间矩阵、火灾分区、室内无关管道类规则（S6 族）共用。
 pub mod room;
