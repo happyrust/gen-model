@@ -560,9 +560,9 @@ fn wnoevt_no_event_names() -> &'static HashSet<String> {
 ///
 /// S6 之前这里问的是「效果表 [`AttributeEffect::DataOnly`] ∧ DCHC = 0」，恰好放行五个名字；
 /// 那张手写表退成报表分类与 `no_model` 的分档依据（[`attribute_is_curated_metadata`]），不再是判决输入。
-/// 字典 3941 个 DCHC = 0 的名字里，读取集合挡 `BRAD CMPR COMPRE DIR ELDATA FILL GTYP HREF HSPE JFRE MINBEN NARE
-/// NGMR OUTD PKEY PSPE TREF UKEY VXREF` 十九个（core 不重画、我们却真拿来生成的输入；`COMPRE` 是 e3d-io 目录求值
-/// 替生成器在设计件上读的，GitHub #132），其余 3922 个都放行。其中 11 个被
+/// 字典 3941 个 DCHC = 0 的名字里，读取集合挡 `BRAD CMPR COMPRE DIR ELDATA FILL GRDREF GTYP HREF HSPE JFRE MINBEN NARE
+/// NGMR OUTD PKEY PSPE TREF UKEY VXREF` 二十个（core 不重画、我们却真拿来生成的输入；`COMPRE` 是 e3d-io 目录求值
+/// 替生成器在设计件上读的，GitHub #132；`GRDREF` 是 REFGLN 对侧网格面），其余 3921 个都放行。其中 11 个被
 /// 手写表登记成几何 / 级联输入（`DKEY DDPR FSPREF SCREF STYP CURD PTYP` 与 `SIZE MAXA ORRF PTOF`）：
 /// 它们既不是 core 的重画输入、生成器也不读——手写表那一格是当年按语义猜的，判决以两票为准；
 /// [`tests::the_two_votes_override_the_hand_tables_for_exactly_eleven_names`] 逐个点名钉住，名单变了就得重新问
@@ -3113,11 +3113,11 @@ mod tests {
                 "{name} 老名单必须是新门的子集"
             );
         }
-        // 规模：字典 3941 个 DCHC=0 的名字，读取集合挡十九个（第十一个是 GENPRI 归档的 `ELDATA`，
+        // 规模：字典 3941 个 DCHC=0 的名字，读取集合挡二十个（第十一个是 GENPRI 归档的 `ELDATA`，
         // 第十二到十五个是 AMS 九库收口带进的 `HREF` / `HSPE` / `PSPE` / `TREF`，第十六个是
         // 2026-11-06 `JFRE`，第十七个是 2026-11-10 电缆连接弯半径的 `BRAD`，第十八个是同日 PJOI 现算标架
         // 找中性轴线的 `NARE`，第十九个是 2026-11-11 支撑件找被支撑构件的 `COMPRE`——e3d-io 目录求值在设计件上
-        // 读的，GitHub #132），其余全部放行。
+        // 读的，GitHub #132，第二十个是 2026-11-24 REFGLN 对侧网格面的 `GRDREF`），其余全部放行。
         let zero: Vec<&String> = dchc_change_classes()
             .iter()
             .filter(|(_, code)| **code == 0)
@@ -3130,7 +3130,7 @@ mod tests {
             .count();
         assert_eq!(
             admitted,
-            3941 - 19,
+            3941 - 20,
             "放行数 = DCHC=0 − 读取集合里的 DCHC=0 成员"
         );
     }
