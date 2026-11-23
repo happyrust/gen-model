@@ -224,6 +224,10 @@ fn map_backend(status: u16, text: &str, site: &str) -> Response {
         let Some(data) = parsed else {
             return err(502, proto::error_code::INTERNAL, "后端返回的不是 JSON");
         };
+        // 老后端或设置向导回落会用 200 `{"mode":"setup"}` 冒充成功。没有协同业务字段时不当成转发成功。
+        if setup_mode_fallback(&data) {
+            return err(409, "backend_setup_mode", "后端处于设置模式，协同服务未就绪");
+        }
         return envelope(site, &data);
     }
     let code = parsed.as_ref().and_then(|v| v.get("code")).and_then(|c| c.as_str()).unwrap_or("");
@@ -258,6 +262,22 @@ pub fn with_detail(message: &str, detail: Option<&Value>) -> String {
 
 fn clip(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
+}
+
+/// 顶层是设置模式、且没有协同应答字段。`{"mode":"setup","http":...}` 是健康检查回落，不是协同结果。
+fn setup_mode_fallback(data: &Value) -> bool {
+    let Some(obj) = data.as_object() else { return false };
+    if obj.get("mode").and_then(Value::as_str) != Some("setup") {
+        return false;
+    }
+    const BUSINESS: &[&str] = &[
+        "configured", "active", "intent", "group_id", "location", "location_dbs", "project_code", "publisher", "subscriber", "watch", "subscription", "manifest", "inbox", "resume", "conflicts", "checks", "summary", "saved", "config", "removed", "was_active", "pending_activation", "reachable", "items", "counts", "requested", "queued", "peers", "activated_at", "auth", "connack", "subscribe_ok", "backend_version",
+    ];
+    !obj.keys().any(|k| BUSINESS.contains(&k.as_str()))
+}
+
+fn archives_url(advertise: &str) -> String {
+    format!("{}/api/v1/collab/archives", advertise.trim_end_matches('/'))
 }
 
 fn query_string(req: &Request) -> String {
@@ -646,7 +666,7 @@ fn mock_put_config(site: &Site, st: &mut MockState, body: Option<&Value>) -> Res
         "broker": { "host": host, "port": port, "username": username, "password_set": st.password_set },
         "shared_secret_set": st.secret_set,
         "advertise_base": advertise,
-        "archives_url": format!("{advertise}/api/v1/collab/archives"),
+        "archives_url": archives_url(&advertise),
         "manifest_interval_secs": body.get("manifest_interval_secs").and_then(|v| v.as_u64()).unwrap_or(300),
         "detect_interval_secs": body.get("detect_interval_secs").and_then(|v| v.as_u64()).unwrap_or(30),
         "require_signature": body.get("require_signature").and_then(|v| v.as_bool()).unwrap_or(true),
@@ -949,6 +969,21 @@ mod tests {
         assert!(has_secret_key(&json!({"broker": {"password": "x"}})));
         assert!(has_secret_key(&json!({"members": [{"token": "x"}]})));
         assert!(!has_secret_key(&json!({"group_id": "scb-main", "note": "token-like"})));
+    }
+
+    #[test]
+    fn archives_url_drops_trailing_slashes() {
+        assert_eq!(archives_url("http://a.example:8022"), "http://a.example:8022/api/v1/collab/archives");
+        assert_eq!(archives_url("http://a.example:8022/"), "http://a.example:8022/api/v1/collab/archives");
+        assert_eq!(archives_url("http://a.example:8022///"), "http://a.example:8022/api/v1/collab/archives");
+    }
+
+    #[test]
+    fn setup_mode_without_collab_fields_is_not_a_collab_payload() {
+        assert!(setup_mode_fallback(&json!({"mode": "setup", "http": {"bind_addr": "0.0.0.0:8022"}})));
+        assert!(!setup_mode_fallback(&json!({"mode": "setup", "configured": false})));
+        assert!(!setup_mode_fallback(&json!({"echo": true})));
+        assert!(!setup_mode_fallback(&json!("setup")));
     }
 
     #[test]

@@ -3920,6 +3920,7 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     Uint8Array, Date, Number, String, Object, Array, Math, JSON, Promise, encodeURIComponent, URL, Map, Set,
     crypto: globalThis.crypto
   });
+  vm.runInContext(grab(read('c1-core.js'), 'esc'), cx);
   const names = [
     'collabIdOk', 'collabFitId', 'collabCodeKey', 'collabHost', 'collabServerId', 'collabMemberKey', 'collabSiteArg', 'collabApiBase',
     'defaultLocation', 'brokerHostFor', 'collabAdvertiseFor', 'collabAdvertiseOk', 'collabBrokerHostOk', 'collabDbList', 'collabMemberName',
@@ -3928,7 +3929,9 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     'collabRevFor', 'collabPlanRev', 'collabUsername', 'collabBuildGroup', 'collabStripSecrets', 'collabHasSecretKey', 'collabMemberBody',
     'collabHex', 'collabGenerateSecrets', 'collabMemberByKey', 'planSteps', 'collabRetryPlan', 'collabRemoveSteps', 'collabDissolveSteps',
     'collabBroadcastSteps', 'collabWithoutMember', 'convergence', 'collabRelayWord', 'collabConnWord', 'collabLagSummary',
+    'collabLagText', 'collabAccountNeedsStart', 'collabApplyPrior',
     'collabUnwrap', 'collabGroupOf', 'collabErrMessage', 'collabClassifyBackend', 'collabActivateUncertain', 'collabOpLabel',
+    'collabPill', 'collabBtn', 'collabProgressHtml', 'collabDoctorHtml',
     'collabPollDue', 'collabDissolveMatch', 'collabSameMember', 'collabStepRequest', 'collabCoverRequest',
     'collabPollActivate', 'collabExecStep', 'collabRunSteps', 'collabRunDeploy', 'collabPrecheck'
   ];
@@ -4074,6 +4077,23 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   eq('协同 后端 501 视为不支持', cx.collabClassifyBackend({ status: 501, code: 'collab_unsupported' }), 'unsupported');
   eq('协同 后端没在跑', cx.collabClassifyBackend({ status: 409, code: 'backend_down' }), 'down');
   eq('协同 激活超时或 502 改为看状态', cx.collabActivateUncertain({ status: 502, message: '超时' }) && cx.collabActivateUncertain({ timeout: true }), true);
+  const nullLag = cx.collabLagSummary({ items: [{ behind_count: 1, lag: [{ db: 1, lag: null }] }] });
+  eq('协同 水位缺一边时 lag 为 null 不当成 0', nullLag.maxLag, null);
+  eq('协同 落后库数仍计入', nullLag.behind, 1);
+  eq('协同 lag 为 null 时界面用破折号', cx.collabLagText({ items: [{ behind_count: 1, lag: [{ lag: null }] }] }), '1 / —');
+  eq('协同 聚合最大滞后时跳过 null', cx.collabLagSummary({ items: [{ behind_count: 2, lag: [{ lag: null }, { lag: 4 }, { lag: 1 }] }] }).maxLag, 4);
+  eq('协同 有效滞后 0 仍显示 0', cx.collabLagSummary({ items: [{ behind_count: 0, lag: [{ lag: 0 }] }] }).maxLag, 0);
+  eq('协同 非有限滞后不参与最大滞后', cx.collabLagSummary({ items: [{ behind_count: 1, lag: [{ lag: Infinity }, { lag: null }] }] }).maxLag, null);
+  eq('协同 没有滞后条目时最大滞后仍是 0', cx.collabLagText({ items: [{ behind_count: 0, lag: [] }] }), '0 / 0');
+  eq('协同 轮换账号没重载时需要补启动', cx.collabAccountNeedsStart({ reloaded: false }) === true && cx.collabAccountNeedsStart({ reloaded: true }) === false && cx.collabAccountNeedsStart({ running: false }) === true, true);
+  const okChecks = [];
+  for (let i = 0; i < 19; i++) okChecks.push({ id: 'c' + i, status: 'ok', message: '正常' });
+  cx.collabDoctor = { key: 'k', loading: false, checks: okChecks, error: '', latency_ms: 37 };
+  const docOk = cx.collabDoctorHtml();
+  eq('协同 预检全部通过时展开行有绿色摘要', docOk.indexOf('全部 19 项预检通过') >= 0 && docOk.indexOf('37') >= 0 && docOk.indexOf('collab-check') < 0, true);
+  cx.collabDoctor = { key: 'k', loading: false, checks: [{ id: 'x', status: 'fail', message: '连不上 broker' }, { id: 'y', status: 'ok', message: '正常' }], error: '' };
+  const docBad = cx.collabDoctorHtml();
+  eq('协同 预检有失败项时仍只列失败', docBad.indexOf('连不上 broker') >= 0 && docBad.indexOf('正常') < 0, true);
   eq('协同页源码不写浏览器存储、不打日志', /localStorage|console\./.test(src), false);
 
   const markup = read('b-body.html');
@@ -4175,6 +4195,60 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     await cx.collabRunSteps(cx.planSteps(retryGroup), retryGroup, io);
     const groupPut = calls.filter(c => c.op === 'group')[0];
     eq('协同 重试写组定义前先读，旧 rev 对不上就用读到的 expect_rev，rev 不加号', groupPut && groupPut.body.expect_rev === 1 && groupPut.body.group.rev === 2, true);
+
+    eq('协同 重试成功后先前激活的成员步骤还在', second.steps.some(s => s.member === keyA && s.op === 'activate' && s.ok), true);
+    cx.collabBusy = false;
+    cx.collabSecrets = plan.secrets;
+    cx.collabConverge = null;
+    cx.collabSnap = null;
+    cx.collabLive = '';
+    cx.collabDraft = { _plan: plan };
+    cx.collabResult = second;
+    const progress = cx.collabProgressHtml();
+    const rowA = (progress.split('data-member="' + keyA + '"')[1] || '').split('</tr>')[0];
+    eq('协同 重试后先前成员仍显示完成', rowA.indexOf('未开始') < 0 && rowA.indexOf('完成') >= 0, true);
+    cx.collabResult = {
+      ok: true,
+      steps: [{ op: 'activate', phase: 'member', member: keyB, ok: true }],
+      members: { [keyA]: { ok: true, message: '' }, [keyB]: { ok: true, message: '' } },
+      activated_at: { [keyA]: 't0', [keyB]: 't1' },
+      brokerError: null
+    };
+    const onlyAt = cx.collabProgressHtml();
+    const rowAt = (onlyAt.split('data-member="' + keyA + '"')[1] || '').split('</tr>')[0];
+    eq('协同 只有激活时刻、本轮没有步骤时显示已激活', rowAt.indexOf('未开始') < 0 && rowAt.indexOf('已激活') >= 0, true);
+
+    calls.length = 0;
+    const rotatePlan = Object.assign(basePlan(), { mode: 'rotate', secrets: plan.secrets, broker: Object.assign({}, basePlan().broker, { port: 18873 }) });
+    io.call = async (req) => {
+      calls.push({ op: req.op, path: req.path, port: req.body && req.body.port });
+      if (req.op === 'broker.account') return { reloaded: false, created: false };
+      if (req.op === 'broker.start') return { running: true };
+      if (req.op === 'activate') return { data: { activated_at: 'rot' } };
+      return { data: {} };
+    };
+    const rotated = await cx.collabRunDeploy(rotatePlan, io);
+    const brokerOps = calls.filter(c => c.op === 'broker.account' || c.op === 'broker.start').map(c => c.op);
+    eq('协同 轮换时中继已停会再发 broker.start', rotated.ok === true && brokerOps.join(',') === 'broker.account,broker.start', true);
+    eq('协同 轮换补启动用的是向导端口', calls.filter(c => c.op === 'broker.start')[0].port, 18873);
+    calls.length = 0;
+    io.call = async (req) => {
+      calls.push(req.op);
+      if (req.op === 'broker.account') return { reloaded: true };
+      if (req.op === 'activate') return { data: { activated_at: 'rot' } };
+      return { data: {} };
+    };
+    await cx.collabRunDeploy(Object.assign(basePlan(), { mode: 'rotate', secrets: plan.secrets }), io);
+    eq('协同 轮换时中继已重载就不再启动', calls.indexOf('broker.start') < 0, true);
+
+    calls.length = 0;
+    const prePort = await cx.collabPrecheck(basePlan({ broker: { origin: 'http://10.0.0.8:8600', base: 'http://10.0.0.8:8600', port: 18873 } }), plan.secrets, async (req) => {
+      calls.push(req);
+      if (req.op === 'broker.status') return { installed: true, running: false, port_owner: null };
+      return { data: {} };
+    });
+    eq('协同 预检向导端口写进 broker status 查询', calls.filter(c => c.op === 'broker.status')[0].path, '/v1/broker/status?port=18873');
+    eq('协同 目标端口空闲时预检可以通过', prePort.ok, true);
   });
 }
 
