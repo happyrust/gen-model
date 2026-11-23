@@ -16,6 +16,7 @@
 //! （设备先用，支架找墙与土建随后共用），土建 / 建筑 [`civil_query`]（M6）。
 
 pub mod branch_query;
+pub mod cache;
 pub mod civil_faces;
 pub mod civil_query;
 pub mod equipment_query;
@@ -38,12 +39,14 @@ pub use branch_query::{
     BranchQueryError, EmptyBranch, EmptyVerdict, branch_query, branch_query_for_layout,
     branch_query_with_diameters, empty_view_verdict, wire_refno,
 };
+pub use cache::{DEFAULT_MBD_CACHE_CAPACITY, MbdCacheKey, MbdPackageCache};
 pub use civil_faces::{CivilFaceError, civil_candidate, locate_candidates};
 pub use civil_query::{CivilMode, CivilQueryError, DoorRule, query_civil, query_civil_with};
 pub use equipment_query::{EquipmentQueryError, query_equipment};
 pub use object::{
     Classified, MbdTypeRules, ObjectQueryError, SubjectKind, classify, classify_with,
-    equipment_view, layout_classified, layout_object_refno, support_parts,
+    equipment_view, layout_classified, layout_classified_cached, layout_object_refno,
+    support_parts,
 };
 
 /// `source_mm → design_m`：16 元素**列主序**（THREE `Matrix4.fromArray` 布局，平移在 12–14）。

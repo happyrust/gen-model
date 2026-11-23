@@ -382,10 +382,11 @@ fn dependency_unavailable(
 
 /// 这几个 503 是「等一等再来」，值得给客户端一个退避时长；别的 503 是「现在不行」，
 /// 不承诺什么时候行，给了反而像承诺。
-const RETRY_AFTER_CODES: [&str; 3] = [
+const RETRY_AFTER_CODES: [&str; 4] = [
     "overlay_rejected",
     "dependency_db_initializing",
     "dependency_db_unreadable",
+    "SOURCE_CHANGED",
 ];
 
 /// 浏览器端要读的响应头（实时历史几何 + 忙拒绝）。
@@ -844,6 +845,8 @@ async fn serve_with_ready(
         // 全标注类型的统一端点（plant3d-web#103 M7）：任意元素按 `[mbd_type_rules]` 判型、取归属对象，
         // 管道与 `/pipe` 同一份图元；同样不在 /api/v1 下。
         .route("/api/mbd/v2/object/{refno}", get(mbd::mbd_v2_object))
+        // 多对象批量端点：同 dbnum 共享单次 DbSet，同归属对象去重复用。
+        .route("/api/mbd/v2/objects", post(mbd::mbd_v2_objects))
         // 三维校审域：同样是 plant3d-web 写死的契约路径（reviewApi.ts），响应沿用旧端
         // `{success,…}` 信封而不是本服务的 ApiError；路由清单与鉴权在 `web_service::review` 内。
         // 必须在 `.layer(...)` 之前合入，CORS / trace 才会覆盖到它。
