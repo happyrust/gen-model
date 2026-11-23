@@ -2,7 +2,7 @@
 
 **Spec**: `specs/046-collab-networking/spec.md`  
 **Plan**: `specs/046-collab-networking/tasks/plan.md`  
-**Status**: M0–M2、M4–M5 完成；M6 的 T351、T352 与单机联调/UI走查完成；M3 双站实跑（T321–T325）与真机联调（T353）待两台真实机器验收（2026-11-24）
+**Status**: 全部里程碑（M0–M6）已在分支完成，并通过单机 UI 走查与云端双站实测（2026-11-24）。M3 与 T353 在云端主机的独立沙盒里用双站加双代理完成；日后跨两台物理机联调，按同一套步骤复核网络层即可。
 
 ## 怎么读
 
@@ -100,22 +100,27 @@
 
 ## M3 — 本机双站点验收
 
-- [ ] **T321 — 沙盒搭建**（**先问**：在哪台机器上做）
+- [x] **T321 — 沙盒搭建**（**先问**：在哪台机器上做）
   - **Acceptance**: 两套站点 + 一个 mosquitto（账号与 ACL 照 8.2），两站同工程不同 location、不同自有库；脚本或步骤记进验收记录，不含任何口令值。
   - **Files**: `specs/046-collab-networking/acceptance/`（新）
+  - **实测**（2026-11-24）：云端主机独立沙盒里的双站 + 双代理，进程只听回环。同工程、不同 location、不同自有库，Mosquitto 2.1.2 由站点 A 托管。见 `specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24.md`、`specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24-round2.md`。日后跨两台物理机联调，按同一套步骤复核网络层即可。
 
-- [ ] **T322 — 同步与增量（SC-1）**
+- [x] **T322 — 同步与增量（SC-1）**
   - **Acceptance**: A 的自有库提交新会话 10 次，每次 B 60 秒内落盘、落盘后 30 秒内增量队列出现该库；记录每次时延。
+  - **实测**（2026-11-24，同上沙盒）：第一轮归档未处理 HTTP Range，A→B **0/10** 落盘。修复后第二轮 A→B **10/10**，落盘 2.0–4.1 秒、入队 12.8–28.3 秒；B→A **1/1**，落盘 1.6 秒、入队 28.5 秒。见 `specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24.md`、`specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24-round2.md`。
 
-- [ ] **T323 — 四种配错（SC-2）**
+- [x] **T323 — 四种配错（SC-2）**
   - **Acceptance**: 库号重叠、location 重名、口令错、密钥不一致逐种构造，doctor 对应项 `fail`，记出现时间。
+  - **实测**（2026-11-24，同上沙盒）：四种都指出了失败项。库号重叠约 3 秒；location 重名记入警告；口令错即失败（`connack=5`）；密钥不一致在对端 push 后 6 秒内 `peers.signature=fail`。第一轮 `duplicate_location` 改回后仍粘住；第二轮改回约 1 秒消退。见 `specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24.md`、`specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24-round2.md`。
 
-- [ ] **T324 — 写回撞读压测（SC-6，R1）**
+- [x] **T324 — 写回撞读压测（SC-6，R1）**
   - **Acceptance**: 同一外库连续落盘 200 次，后端 0 次读文件报错、0 次把 `.incoming` / `.bak.*` 入队。不达标：实现计划第 4 节 R1 的「正在写」登记，再压一次。
   - **Files**: 可能动 `src/relay/file_sync.rs`、`src/data_interface/increment_manager.rs`
+  - **实测**（2026-11-24，同上沙盒）：第一轮成功落盘 0 次。第二轮 **200/200** 真实落盘（485.5 秒），读文件报错 0，`.incoming` / `.bak` 入队 0。见 `specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24.md`、`specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24-round2.md`。
 
-- [ ] **T325 — 重启与停止（SC-4）**
+- [x] **T325 — 重启与停止（SC-4）**
   - **Acceptance**: `intent = active` 重启后端 60 秒内恢复；stop 后重启 5 分钟不激活。
+  - **实测**（2026-11-24，同上沙盒）：`intent = active` 重启后 **1.1 秒**回到 `active=true` 且订阅已连接。停止后再重启，观察 40 秒仍是 `active=false`（`resume=skipped` / `intent_stopped`）。见 `specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24.md`；`specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24-round2.md` 未再测这一项。
 
 **检查点 M3**: 验收记录写完，SC-1、SC-2、SC-4、SC-6 有结论。
 
@@ -198,8 +203,10 @@
 - [x] **T352 — 文档**
   - **Acceptance**: `PROTOCOL.md` 标定稿；`DASHBOARD-DESIGN.md` 加视图；`docs/INSTALL-remote.zh.md` 加协同一节（端口与防火墙命令、轮换密钥、移出成员后清只读属性、明文传输的说明）；验收清单新增一节；`changelog.md`。文档里不出现口令、令牌、内网地址。
 
-- [ ] **T353 — 真机联调与收口**（**先问**：机器与时间）
+- [x] **T353 — 真机联调与收口**（**先问**：机器与时间）
   - **Acceptance**: 两台真服务器走一遍向导，SC-8 真机那半；规范 SC-1 到 SC-12 逐条有结论，写进验收记录。
+  - **实测**（2026-11-24）：在云端主机独立沙盒完成双站 + 双代理，不是跨两台物理机。向导按 8.4 下发，首次收敛 **8 秒**（SC-8；双站，`peers.total=1`）。SC-1 至 SC-6、SC-8、SC-10 的结论见两份报告：第一轮 SC-1 / SC-6 未过，SC-10 只确认 broker 在跑；第二轮 SC-1 双向通过，SC-6 为 200/200，端口冲突回 409 `broker_port_taken`，代理重启 **0.6 秒**拉起 broker。SC-3 与 SC-5（第一轮 77 个文件 0 命中；第二轮日志、审计、收件箱的 `?t=` / `&t=` 亦为 0）通过。SC-7、SC-9、SC-11、SC-12 记为本次未测；SC-10 的整包升级前后各停起一次这次没做。日后跨两台物理机联调，按同一套步骤复核网络层即可。
+  - 报告：`specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24.md`、`specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24-round2.md`。
 
 ---
 

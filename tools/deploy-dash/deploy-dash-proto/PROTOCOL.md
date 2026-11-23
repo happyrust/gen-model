@@ -716,6 +716,7 @@ Spec 045。stack 管的服务被外部关掉（记录还在、进程没了：`st
 - broker 正在跑时改账号或删账号，随后重启失败回 500 `internal`，账号变更已经写入（上一节已经写了改账号的那一种）。
 - 查询串 `?mock=` 只被模拟站点的协同路由读取，用来换假场景。真实站点不解释它；收件箱那条仍把查询串原样转给后端。
 - 后端（`/api/v1/collab/*`，除上面的设置模式外代理原样转发）：没有 `shared_secret` 时下载 CBA 回 404 `collab.not_configured`。对端水位或本站水位缺一边时，peers 里该项的 `lag` 是 `null`。回环检查也放行 IPv4 映射地址 `::ffff:127.0.0.1`。还没有被拒的对端清单时，doctor 的 `peers.signature` 是 `ok`。探测 broker 用的 MQTT client id 是 `probe-<进程号>-<时间戳>-<序号>`（进程内唯一，避免并发探测互踢）。对外时间是 RFC3339，UTC 写成带 `+00:00`，不写成 `Z`。
+- 后端 `/api/v1/collab/archives/{name}` 支持 `GET` / `HEAD` 与 HTTP `Range`（`206 Partial Content` / `416`，`Accept-Ranges: bytes`）。
 
 ---
 
