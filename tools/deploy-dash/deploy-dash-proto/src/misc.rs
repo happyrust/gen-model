@@ -421,4 +421,10 @@ pub mod error_code {
     pub const NOT_READY: &str = "not_ready";
     /// 500：代理内部出错。
     pub const INTERNAL: &str = "internal";
+    /// 501：后端没编异地协同，或版本太旧（规范 046）。
+    pub const COLLAB_UNSUPPORTED: &str = "collab_unsupported";
+    /// 409：发布包里没有 mosquitto。
+    pub const BROKER_NOT_INSTALLED: &str = "broker_not_installed";
+    /// 409：broker 要听的端口被别的进程占着。
+    pub const BROKER_PORT_TAKEN: &str = "broker_port_taken";
 }

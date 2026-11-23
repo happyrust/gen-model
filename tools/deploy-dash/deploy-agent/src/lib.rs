@@ -11,6 +11,8 @@
 
 pub mod audit;
 pub mod backend;
+pub mod broker;
+pub mod collab;
 pub mod config;
 pub mod e3d_list;
 pub mod fsx;
