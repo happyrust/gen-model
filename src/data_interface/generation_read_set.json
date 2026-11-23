@@ -228,13 +228,16 @@
 "src/data_interface/rigid_motion.rs"
 ],
 "names":[
+"BFORI",
 "CFRA",
 "CREF",
 "ENDREF",
 "JOIE",
 "JOIS",
+"ORI",
 "PARA",
 "PFRE",
+"POS",
 "STAREF"
 ],
 "non_attribute_literals":[
@@ -327,6 +330,7 @@
 "ANGL",
 "ARRI",
 "BANG",
+"BFORI",
 "BRAD",
 "CATR",
 "CFRA",
