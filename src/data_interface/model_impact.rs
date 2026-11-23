@@ -2559,11 +2559,12 @@ mod tests {
             other,
             "gen_model.non_attribute_literals 与源码重扫不一致，重跑 output/gen_read_set.py"
         );
-        // 2026-09-15：目录参数 + 结构连接五个 + 电缆端点两个。
+        // 目录参数、结构连接、电缆端点，再加上刚体前移读的 BFORI / ORI / POS。
         assert_eq!(
             file.gen_model.names,
             [
-                "CFRA", "CREF", "ENDREF", "JOIE", "JOIS", "PARA", "PFRE", "STAREF"
+                "BFORI", "CFRA", "CREF", "ENDREF", "JOIE", "JOIS", "ORI", "PARA", "PFRE", "POS",
+                "STAREF",
             ]
         );
 
@@ -2831,7 +2832,8 @@ mod tests {
         // increment 读 `CMPF.CFRA`。**并集条数不变（207）**：`PFRE` 与 `CFRA` 早就由 `gen_model` 那一半
         // （反查级联读 `CMPF.CFRA` / `COFI.PFRE`）进了 `names`，这次只是 `e3d_model` 一半从 204 追到 206
         // ——`the_generation_read_set_mirrors_e3d_model_and_the_model_side_modules` 钉的是那一半。
-        assert_eq!(generation_read_set().len(), 207, "读取集合条数漂移");
+        // 2026-11-23：结构连接在设计元素上读 `BFORI`（`POS` / `ORI` 本来就在并集里），条数 207 → 208。
+        assert_eq!(generation_read_set().len(), 208, "读取集合条数漂移");
     }
 
     /// `PLCF`（开发计划 2026-09-15 S1 / D4）：三态与字典快照对得上，且**只作报表**——

@@ -531,7 +531,8 @@ impl DirectSchema {
              template_dir={} attlib={} validated_templates={template_validation} \
              elapsed_ms={elapsed_ms}",
             self.template_dir.display(),
-            self.template_dir.join("attlib.dat").display()
+            crate::data_interface::project_paths::logical_join(&self.template_dir, "attlib.dat")
+                .display()
         )
     }
 
