@@ -52,6 +52,7 @@ const JS_MODULES = [
   'g2-upgrade-cmp.js',
   'h-upgrade-progress.js',
   'g3-upgrade-exec.js',
+  'j-collab.js',
   'i-init.js'
 ];
 
