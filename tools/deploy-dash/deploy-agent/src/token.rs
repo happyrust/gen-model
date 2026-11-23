@@ -11,8 +11,11 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+
+type HmacSha256 = Hmac<Sha256>;
 
 /// 令牌明文（只在生成、写文件、`show-token` 时出现）。
 #[derive(Clone, PartialEq, Eq)]
@@ -59,6 +62,81 @@ impl TokenHash {
         let other = TokenHash::of(presented);
         bool::from(self.0.ct_eq(&other.0))
     }
+
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+/// 常量时间比对用户名和密码（先各自 SHA-256 再逐字节比）。
+pub fn verify_credentials(expected_user: &str, expected_pass: &str, user: &str, pass: &str) -> bool {
+    let eu: [u8; 32] = Sha256::digest(expected_user.trim().as_bytes()).into();
+    let pu: [u8; 32] = Sha256::digest(user.trim().as_bytes()).into();
+    let ep: [u8; 32] = Sha256::digest(expected_pass.as_bytes()).into();
+    let pp: [u8; 32] = Sha256::digest(pass.as_bytes()).into();
+    bool::from(eu.ct_eq(&pu) & ep.ct_eq(&pp))
+}
+
+/// 签发短期会话令牌：`sess1.<过期时间戳>.<用户名base64url>.<HMAC-SHA256>`。
+pub fn issue_session_token(secret: &TokenHash, username: &str, now_unix: u64, ttl_secs: u64) -> String {
+    let exp = now_unix.saturating_add(ttl_secs);
+    let user_b64 = base64url(username.as_bytes());
+    let payload = format!("sess1.{exp}.{user_b64}");
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("32-byte key");
+    mac.update(payload.as_bytes());
+    let sig = base64url(&mac.finalize().into_bytes());
+    format!("{payload}.{sig}")
+}
+
+/// 验签会话令牌：未过期且签名一致时返回用户名。
+pub fn verify_session_token(secret: &TokenHash, token: &str, now_unix: u64) -> Option<String> {
+    let rest = token.trim().strip_prefix("sess1.")?;
+    let (exp_s, rest) = rest.split_once('.')?;
+    let (user_b64, sig_b64) = rest.split_once('.')?;
+    if sig_b64.contains('.') {
+        return None;
+    }
+    let exp: u64 = exp_s.parse().ok()?;
+    if now_unix > exp {
+        return None;
+    }
+    let payload = format!("sess1.{exp_s}.{user_b64}");
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).ok()?;
+    mac.update(payload.as_bytes());
+    let expected_sig = mac.finalize().into_bytes();
+    let got_sig = base64url_decode(sig_b64)?;
+    if got_sig.len() != expected_sig.len() || !bool::from(got_sig.ct_eq(&expected_sig)) {
+        return None;
+    }
+    let user_bytes = base64url_decode(user_b64)?;
+    String::from_utf8(user_bytes).ok().filter(|u| !u.is_empty())
+}
+
+pub fn base64url_decode(raw: &str) -> Option<Vec<u8>> {
+    let clean = raw.trim().trim_end_matches('=');
+    if clean.is_empty() || clean.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in clean.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
 }
 
 impl fmt::Debug for TokenHash {
@@ -130,6 +208,24 @@ pub fn write(path: &Path, token: &Token, protect: bool) -> anyhow::Result<String
     std::fs::write(&tmp, format!("{}\r\n", token.expose()))?;
     std::fs::rename(&tmp, path)?;
     Ok(note)
+}
+
+/// 写受保护的文本/JSON 文件（临时文件 → 设 ACL → 写内容 → 改名替换）。
+pub fn write_protected_bytes(path: &Path, content: &[u8], protect: bool) -> anyhow::Result<()> {
+    let dir = path.parent().ok_or_else(|| anyhow::anyhow!("路径没有上级目录"))?;
+    std::fs::create_dir_all(dir)?;
+    let tmp = tmp_path(path);
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::write(&tmp, b"")?;
+    if protect {
+        if let Err(e) = protect_file(&tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(anyhow::anyhow!("没能把文件设成只有当前账户能读：{e:#}"));
+        }
+    }
+    std::fs::write(&tmp, content)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 /// 换一个新令牌（`rotate-token`）。在跑的代理看到文件变了会重读，旧令牌立刻失效。
@@ -491,5 +587,22 @@ mod tests {
         assert_eq!(decode_console("正常UTF8".as_bytes()), "正常UTF8");
         // GBK/CP936 "测试" = B2 E2 CA D4
         assert_eq!(decode_console(&[0xB2, 0xE2, 0xCA, 0xD4]), "测试");
+    }
+
+    #[test]
+    fn session_token_issue_verify_and_credentials() {
+        assert!(verify_credentials("admin", "admin", " admin ", "admin"));
+        assert!(!verify_credentials("admin", "admin", "admin", "wrong"));
+        assert!(!verify_credentials("admin", "admin", "user", "admin"));
+
+        let secret = TokenHash::of("server-secret-key");
+        let tok = issue_session_token(&secret, "admin", 1000, 3600);
+        assert_eq!(verify_session_token(&secret, &tok, 1000).as_deref(), Some("admin"));
+        assert_eq!(verify_session_token(&secret, &tok, 4600).as_deref(), Some("admin"));
+        assert_eq!(verify_session_token(&secret, &tok, 4601), None);
+
+        let wrong_secret = TokenHash::of("other-secret");
+        assert_eq!(verify_session_token(&wrong_secret, &tok, 1000), None);
+        assert_eq!(verify_session_token(&secret, &(tok + "x"), 1000), None);
     }
 }

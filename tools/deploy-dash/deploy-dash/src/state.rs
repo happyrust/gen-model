@@ -488,9 +488,43 @@ impl DashState {
         self.queue.seed(now, step, &wrap(&seed.queue));
     }
 
-    /// 后端是否在跑（后端任务只在这时问）。
+    /// 后端是否在跑（健康检查通过）。
     pub fn backend_up(&self) -> bool {
         self.snapshot.as_ref().and_then(|s| s.svc(Svc::Backend)).is_some_and(|b| b.state == SvcState::Ok)
+    }
+
+    /// 后端有应答、只是连不上数据库（Spec 043）。
+    pub fn backend_no_db(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .and_then(|s| s.svc(Svc::Backend))
+            .is_some_and(|b| b.reason_code == ReasonCode::DbDisconnected)
+    }
+
+    /// 后端有应答（正常或仅连不上数据库）：此时队列照常展示（Spec 043）。
+    pub fn backend_answering(&self) -> bool {
+        self.backend_up() || self.backend_no_db()
+    }
+
+    /// 进程在，但健康检查没有应答。
+    pub fn backend_health_failed(&self) -> bool {
+        self.snapshot.as_ref().and_then(|s| s.svc(Svc::Backend)).is_some_and(|b| b.pid != 0 && b.reason_code == ReasonCode::HealthFailed)
+    }
+
+    /// 队列照常展示：有应答，或者进程在、只是健康检查没回。
+    pub fn backend_jobs_visible(&self) -> bool {
+        self.backend_answering() || self.backend_health_failed()
+    }
+
+    /// 顶栏、任务磁贴和右栏空态用的同一句。
+    pub fn backend_down_label(&self) -> &'static str {
+        if self.backend_no_db() {
+            "后端连不上数据库"
+        } else if self.backend_health_failed() {
+            "后端健康检查未响应"
+        } else {
+            "后端没在跑"
+        }
     }
 
     pub fn row_kind(&self, svc: Svc) -> RowKind {
@@ -731,13 +765,13 @@ impl DashState {
         }
         if let Some(j) = &self.backend_jobs
             && self.backend_up()
-            && !j.failures_24h.is_empty()
+            && j.failure_count_24h() > 0
         {
             out.push(Problem {
                 sev: Sev::Red,
                 rank: 40,
                 machine_only: false,
-                text: format!("后端任务失败 {} · 近 24 小时", j.failures_24h.len()),
+                text: format!("后端任务失败 {} · 近 24 小时", j.failure_count_24h()),
                 fix: Fix::ViewJobs,
                 fix_label: "看失败".into(),
             });
