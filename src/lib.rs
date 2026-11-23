@@ -630,10 +630,7 @@ pub mod test_support;
 
 pub mod versioned_db;
 
-pub mod mqtt_service;
-
 /// 异地协同中继（Spec 046）。特性 `collab_relay` 打开才编译。
-/// 与旧 `mqtt` 特性的订阅循环不并存：两者都开时只跑文件监视，不起旧的 `poll_sync_e3d_mqtt_events`。
 #[cfg(feature = "collab_relay")]
 pub mod relay;
 
@@ -1420,18 +1417,6 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
     let watch_task = {
         let mgr = mgr.clone();
         tokio::spawn(async move {
-            #[cfg(all(feature = "mqtt", not(feature = "collab_relay")))]
-            {
-                let (watch_result, _) = tokio::join!(
-                    mgr.async_watch(),
-                    AiosDBManager::poll_sync_e3d_mqtt_events(mgr.watcher.clone()),
-                );
-                if let Err(error) = watch_result {
-                    log::error!("async_watch 退出，增量看门狗已停止: {error:?}");
-                    eprintln!("async_watch 退出，增量看门狗已停止: {error:?}");
-                }
-            }
-            #[cfg(not(all(feature = "mqtt", not(feature = "collab_relay"))))]
             if let Err(error) = mgr.async_watch().await {
                 log::error!("async_watch 退出，增量看门狗已停止: {error:?}");
                 eprintln!("async_watch 退出，增量看门狗已停止: {error:?}");

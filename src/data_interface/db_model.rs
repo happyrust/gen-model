@@ -1,12 +1,8 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
-use aios_core::SUL_DB;
 use aios_core::accel_tree::acceleration_tree::{AccelerationTree, RStarBoundingBox};
-use aios_core::get_db_option;
 use aios_core::options::DbOption;
 use aios_core::pdms_types::*;
 use dashmap::DashMap;
@@ -14,23 +10,17 @@ use futures::StreamExt;
 use glam::Vec3;
 use indexmap::IndexMap;
 use itertools::Itertools;
-use log::{error, info};
 use once_cell::sync::Lazy;
 use parry3d::bounding_volume::{Aabb, BoundingVolume};
 use parry3d::math::Vector;
 use parry3d::query::{Ray, RayCast};
 use rayon::prelude::*;
-use rumqttc::Event::Incoming;
-use rumqttc::{Packet, QoS};
-use tokio::sync::Mutex;
 
 use crate::consts::*;
 use crate::data_interface::db_file_registry::DbFileRegistry;
-use crate::data_interface::file_sync::clone::{CloneOptions, execute_clone};
 use crate::data_interface::interface::PdmsDataInterface;
 use crate::data_interface::tidb_manager::AiosDBManager;
 use crate::defines::{CACHED_MDB_SITE_MAP, CACHED_REFNO_BASIC_MAP};
-use crate::mqtt_service::{SyncE3dFileMsg, new_mqtt_inst};
 
 pub const TUBI_TOL: f32 = 0.1f32;
 
@@ -73,9 +63,6 @@ static PDMS_GNERAL_TYPE_NAMES_MAP: Lazy<HashMap<&'static str, PdmsGenericType>> 
     m
 });
 
-//创建一个监控mqtt是否连接的全局变量,使用Mutex<bool>
-pub static MQTT_CONNECT_STATUS: Lazy<Mutex<Option<bool>>> = Lazy::new(|| Mutex::new(None));
-
 impl AiosDBManager {
     /// 从默认配置文件初始化
     pub async fn init_form_config() -> anyhow::Result<Self> {
@@ -97,76 +84,6 @@ impl AiosDBManager {
         Ok(())
     }
 
-    //开启定时同步更新任务
-    pub async fn run_e3d_clone_bg_task(mgr: Arc<AiosDBManager>) -> anyhow::Result<()> {
-        dbg!("定时同步数据任务开启");
-        let forever = tokio::spawn(async move {
-            //10分钟强制刷一遍
-            let mut interval = tokio::time::interval(Duration::from_secs(60 * 10));
-            loop {
-                interval.tick().await;
-                //todo，需要配置各个db对应的映射, 不同区域对应不同的db
-                // Self::exec_delta_clone_remotes(&mgr.watcher, &[]).await.unwrap();
-            }
-        });
-        forever.await?
-    }
-
-    //增量从服务器里的数据clone到本地
-    pub async fn exec_delta_clone_remotes(
-        watcher: &DbFileRegistry,
-        sync_msg: SyncE3dFileMsg,
-    ) -> anyhow::Result<bool> {
-        if sync_msg.file_names.is_empty() {
-            return Ok(false);
-        }
-        let loc_dbs = &get_db_option().location_dbs;
-        let remote_url = sync_msg.file_server_host.as_str();
-        for file_name in &sync_msg.file_names {
-            let url = format!("{}/{}.cba", remote_url, file_name);
-            dbg!(&file_name);
-            //todo 如果没有需要新加数据
-            let Some(pb) = watcher.file_name_full_path_map.get(file_name) else {
-                continue;
-            };
-            dbg!(&pb);
-
-            //还需要检查location dbnum，如果不一致，就需要clone
-            //必须不是当前区域的db 才能clone, 只能clone别的区域的数据
-            if let Some(dbno) = watcher.get_dbno(&pb) {
-                dbg!(dbno);
-                //跳过当前区域的dbnos
-                if let Some(dbs) = loc_dbs {
-                    if dbs.contains(&dbno) {
-                        continue;
-                    }
-                }
-            }
-
-            println!(
-                "Start delta clone db files num: {} from {}",
-                sync_msg.file_names.len(),
-                &url
-            );
-            let e3d_file: PathBuf = pb.value().clone();
-            let mut clone_time = Instant::now();
-            let remote_clone_opt = CloneOptions::new_remote(url.as_str(), e3d_file);
-            if let Ok(r) = execute_clone(remote_clone_opt).await {
-                if r {
-                    //需要保存更新记录
-                    println!(
-                        "Clone {} cost: {:?}s",
-                        file_name,
-                        clone_time.elapsed().as_secs_f64()
-                    );
-                    //clone完了,再执行增量更新
-                }
-            }
-        }
-
-        Ok(true)
-    }
-
     pub async fn spawn_exec_watcher(mgr: Arc<AiosDBManager>) -> anyhow::Result<()> {
         let f = tokio::spawn(async move {
             // 后台任务里 panic 只会毒死这一个 task 且往往无人查看，改为显式告警（T903）。
@@ -182,97 +99,6 @@ impl AiosDBManager {
             }
         });
         Ok(f.await?)
-    }
-
-    pub async fn demo_mqtt_requests() {
-        let mut mqtt_inst = new_mqtt_inst("test-1");
-        let client = mqtt_inst.client.clone();
-        let f = tokio::spawn(async move {
-            for i in 1..=10000 {
-                let test_data = SyncE3dFileMsg {
-                    file_names: vec![format!("Hello-{}", i)],
-                    file_hashes: vec![],
-                    file_server_host: "http://50c170h624.zicp.vip:56785/assets/archives"
-                        .to_string(),
-                    location: "bj".to_string(),
-                    timestamp: Default::default(),
-                };
-                let _ = client
-                    .publish("Sync/E3d", QoS::ExactlyOnce, false, test_data)
-                    .await
-                    .unwrap();
-
-                dbg!(i);
-
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-            // tokio::time::sleep(Duration::from_secs(120)).await;
-        });
-
-        loop {
-            let event = mqtt_inst.el.poll().await;
-        }
-
-        f.await.expect("demo_mqtt_requests panic");
-    }
-
-    ///另外将里面可能有关联的db，也要同步检查后一下？？
-    ///处理mqtt的消息, 通知需要处理的db 文件名，然后对应的归属地也需要发送
-    pub async fn poll_sync_e3d_mqtt_events(watcher: Arc<DbFileRegistry>) {
-        let db_option = get_db_option();
-        let location = db_option.location.clone();
-        let f = tokio::spawn(async move {
-            //订阅消息处理更新
-            let mut mqtt_inst = new_mqtt_inst(&format!(
-                "{}-{}-sub",
-                db_option.location.as_str(),
-                db_option.project_code
-            ));
-            mqtt_inst
-                .client
-                .subscribe("Sync/E3d", QoS::ExactlyOnce)
-                .await
-                .unwrap();
-            mqtt_inst.el.network_options.set_connection_timeout(10000);
-            loop {
-                let event = mqtt_inst.el.poll().await;
-                match &event {
-                    Ok(v) => {
-                        match v {
-                            Incoming(Packet::Publish(p)) => {
-                                let sync_e3d = SyncE3dFileMsg::from(p.payload.to_vec());
-                                // println!("payload = {:?}", &sync_e3d);
-                                //检查是否和本地的location一致，如果不一致，才发生更新
-                                if sync_e3d.location != location {
-                                    //自己本地也要保存, todo 后续还是要配置哪些dbs，哪个地方能修改，哪个地方是不能改的
-                                    SUL_DB
-                                        .query(format!(
-                                            "INSERT IGNORE INTO e3d_sync {} ",
-                                            serde_json::to_string(&sync_e3d).unwrap()
-                                        ))
-                                        .await
-                                        .unwrap();
-                                    //执行指定文件的clone
-                                    Self::exec_delta_clone_remotes(&watcher, sync_e3d)
-                                        .await
-                                        .unwrap();
-                                }
-                            }
-                            _ => {
-                                // dbg!(v);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        // println!("Error = {e:?}");
-                        // return Ok(());
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                    }
-                    _ => {}
-                }
-            }
-        });
-        f.await.expect("demo_mqtt_requests panic");
     }
 
     ///快速获得table名称
@@ -468,63 +294,12 @@ impl AiosDBManager {
             dbg!(watcher.headers.len());
             dbg!(watcher.file_name_full_path_map.len());
         }
-        let mut mqtt_inst = new_mqtt_inst(&format!(
-            "{}-{}-pub",
-            db_option.location.as_str(),
-            db_option.project_code
-        ));
-        let mqtt_client = Arc::new(mqtt_inst.client);
-        #[cfg(all(feature = "mqtt", not(feature = "collab_relay")))]
-        tokio::task::spawn(async move {
-            loop {
-                let event = mqtt_inst.el.poll().await;
-                match event {
-                    Ok(event) => match event {
-                        rumqttc::Event::Incoming(Packet::Publish(_)) => {
-                            // Currently unused, but we can subscribe to topics to get messages here
-                        }
-                        rumqttc::Event::Incoming(Packet::ConnAck(_)) => {
-                            // Connection was established. Notify the client to send all discovery messages
-                            // info!("Connected to MQTT broker.");
-
-                            //判断MQTT_CONNECT_STATUS,如果为false,则发送连接成功的消息,修改为true
-                            let mut mqtt_connect_status = MQTT_CONNECT_STATUS.lock().await;
-                            if mqtt_connect_status.is_none() {
-                                *mqtt_connect_status = Some(true);
-                                info!("Init connected to MQTT broker.");
-                            } else {
-                                if !(*mqtt_connect_status).unwrap() {
-                                    *mqtt_connect_status = Some(true);
-                                    info!("Connected to MQTT broker.");
-                                }
-                            }
-                        }
-                        _ => {}
-                    },
-                    Err(e) => {
-                        let mut mqtt_connect_status = MQTT_CONNECT_STATUS.lock().await;
-                        if mqtt_connect_status.is_none() {
-                            *mqtt_connect_status = Some(false);
-                            error!("Init MQTT Connection error encountered: {}", e);
-                        } else {
-                            if (*mqtt_connect_status).unwrap() {
-                                *mqtt_connect_status = Some(false);
-                                error!("MQTT Connection error encountered: {}", e);
-                            }
-                        }
-
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                    }
-                }
-            }
-        });
         Ok(Self {
             projects,
             needed_parse_files: None,
             project_path: dir,
             db_option: db_option.clone(),
             watcher: Arc::new(watcher),
-            mqtt_client,
             rtree: None,
         })
     }
