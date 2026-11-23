@@ -38,7 +38,7 @@ pub use config::{
 };
 pub use report::{
     Judgement, RvmCheckReport, RvmCounts, RvmMismatch, RvmTimingsMs, RvmVerdict, failed_report,
-    judge_compare, judge_report, judge_report_full, verdict_message,
+    judge_compare, judge_report, judge_report_full, verdict_message, verdict_message_with_root,
 };
 
 // 一次比对停在哪一步。库里 `rvm_check_run.stage` 只有这四个取值，页面单根、批量命令
@@ -581,7 +581,11 @@ fn execute_steps(
         Ok((judgement, checks, version_mismatch)) => {
             let (page_mismatches, truncated) = judgement.page_mismatches();
             report.verdict = judgement.verdict.as_str().to_string();
-            report.message = verdict_message(judgement.verdict, &judgement.counts);
+            report.message = verdict_message_with_root(
+                judgement.verdict,
+                &judgement.counts,
+                judgement.root_name_mismatch.as_deref(),
+            );
             report.stage = STAGE_COMPARE.to_string();
             report.counts = judgement.counts;
             report.mismatches = page_mismatches;
@@ -885,7 +889,12 @@ pub(crate) fn generate_ours_scoped(
         element_cache_limit,
         ..open_options(spec, node, start_refno, ours.clone())?
     };
-    if let Some(scope) = scope {
+    // 命名根写进导出头（e3d-model#54）：对拍拿它跟基准最外一层比。
+    // `--scope` 为了比对范围已经算过一次 `scope_anchor`，导出根就是这次的 DFS 起点，
+    // 复用那一次的名字路径，不再为同一只 refno 开第二遍库。没给 `--scope` 时，
+    // `opts.root` 有值才现算；算失败只打日志，`root_path` 留 `None`，生成照旧往下走。
+    // 不改 `model_name`。
+    let anchor_name = if let Some(scope) = scope {
         let (compare_scope, anchor) = scope_compare_scope(&opts, scope)?;
         println!(
             "比对范围 {}：选中 ={}，名字路径 {:?}（noun {} / 属主 {:?} / 序号 {}）",
@@ -903,6 +912,24 @@ pub(crate) fn generate_ours_scoped(
         // 落盘给父进程：比对在父进程里跑，而它手里只有 `DirectTreeService`，
         // 没有 `DbSet` / `UdetCatalog`，算不出 E3D 显示名路径。
         write_scope_file(task_dir, scope, &anchor)?;
+        Some(anchor.name_path)
+    } else if let Some(root) = opts.root {
+        match e3d_model::rvm_export::scope_anchor(&opts, root) {
+            Ok(anchor) => Some(anchor.name_path),
+            Err(error) => {
+                eprintln!(
+                    "警告：={}：算命名根路径失败，导出头不写 root_path：{}",
+                    spec.refno,
+                    redact(&format!("{error:#}"), &spec.password)
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(name_path) = anchor_name.as_deref() {
+        assign_root_path(&mut opts, name_path);
     }
     let deadline = Deadline(Instant::now() + spec.tools.timeout);
     // 库句柄、元素缓存都是 export_rvm 自己的局部量，返回时随之释放；跨 SITE 只留进程级的
@@ -971,6 +998,15 @@ pub(crate) fn generate_ours_scoped(
         element::write_sources(task_dir, &outcome.member_sources)?;
     }
     Ok(())
+}
+
+/// `scope_anchor` 的名字路径。去掉空白后还有字才写入 [`RvmExportOptions::root_path`]；
+/// 空白保持 `None`，`MODL` 与顶层容器与没接这条之前相同。不改 `model_name`。
+fn assign_root_path(opts: &mut RvmExportOptions, name_path: &str) {
+    let name_path = name_path.trim();
+    if !name_path.is_empty() {
+        opts.root_path = Some(name_path.to_string());
+    }
 }
 
 /// `--scope` → vendor 的 [`e3d_model::rvm_compare::CompareScope`]。
@@ -1572,6 +1608,32 @@ mod tests {
         );
     }
 
+    /// e3d-model#54：`scope_anchor` 的名字路径去掉空白后还有字才写 `root_path`。
+    /// 空白保持不写。不改 `model_name`。锚算失败时调用方不把名字交进来，同样不写。
+    #[test]
+    fn root_path_follows_the_anchor_name_and_blank_stays_unset() {
+        let mut opts = RvmExportOptions::default();
+        assert!(opts.model_name.is_none());
+        assert!(opts.root_path.is_none());
+        assign_root_path(&mut opts, "  /MDS/TEMPLATES-OGL  ");
+        assert_eq!(opts.root_path.as_deref(), Some("/MDS/TEMPLATES-OGL"));
+        assert!(
+            opts.model_name.is_none(),
+            "接线只写 root_path，不改 model_name"
+        );
+
+        let mut blank = RvmExportOptions::default();
+        blank.model_name = Some("APS".to_string());
+        assign_root_path(&mut blank, "   ");
+        assign_root_path(&mut blank, "");
+        assert!(blank.root_path.is_none(), "空白名字不能写成命名根");
+        assert_eq!(
+            blank.model_name.as_deref(),
+            Some("APS"),
+            "空白名字也不改 model_name"
+        );
+    }
+
     /// GitHub #162：日志里的 refno 对不上、或读不回来，判失败并且不留文件；对上了文件留着。
     #[test]
     fn a_mismatched_named_export_fails_and_drops_the_file() {
@@ -1849,6 +1911,14 @@ mod tests {
             None
         }
 
+        // e3d-model#54：这四份文件名里的库号和 refno 是 aps7343 的，实际内容是按名字补导
+        // 得到的 aps7324 同名 ZONE（SITE `/MDS/TEMPLATES` 下）：
+        // `aps7343_23727_2.rvm` = `/MDS/FRAMES/FT04-HORI`，
+        // `aps7343_23727_21.rvm` = `/FT09`，
+        // `aps7343_23727_76.rvm` = `/FT14-HORI`，
+        // `aps7343_23727_92.rvm` = `/FT19-HORI`。
+        // 对回 aps7324 是 173 对全 exact。留在登记里是为了保住这 173 对现成真值，
+        // 不从数组或回归里删掉。
         let known_bad = [
             "aps-sandbox-mounted-20261112/aps7343_23727_2.rvm",
             "aps-sandbox-mounted-20261112/aps7343_23727_21.rvm",
