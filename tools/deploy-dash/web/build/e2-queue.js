@@ -26,7 +26,7 @@ function qSourceWord(source) {
   return ({ node_generate: '节点带出', manual: '人工', rollback: '重启恢复', rescan: '巡检', trigger: '文件变更' })[source] || source || '';
 }
 function qTypeWord(dbType) {
-  const w = ({ DESI: '设计库', CATA: '系统库' })[dbType];
+  const w = ({ DESI: '设计库', CATA: '系统库', DICT: '字典库', SYST: '系统库', ISOD: '轴测图库' })[dbType];
   return dbType ? (w ? `${dbType} ${w}` : dbType) : '—';
 }
 // 会话区间：只生成模型写「到 N」，其余写「起 → 止」。
@@ -53,26 +53,35 @@ function qStageWord(stage) {
     post_generation_aabb: '更新包围盒', equip_derived: '算设备派生量', mdb_reload: '重读 MDB 声明', commit: '写回'
   })[stage] || stage || '';
 }
-// 步骤条：按后端实际会走的步骤排，当前这步之前的算做完。认不出的步骤给 null（只写步骤名，不画条）。
+// 步骤条：按这个意图实际会走的步骤排，当前这步之前的算做完。
+// 认不出的意图、或这一路没收录的步骤，给 null（只写步骤名，不画条），不借用别的意图的步骤条。
 // 首次导入的「解析保存」「生成模型」在同一步里并行，画成两格一起走；过了这一步两边都可能还在写（写成才算），
 // 哪一边的数没满就不给哪一格打勾。
-// 目录依赖两条路都会走：带解析保存数字的只会是走首次导入那条路的任务（增量那一路的数据部分不报数），按首次导入画。
+// 带解析保存数字的增量任务走的是首次导入那条双 lane（增量那一路的数据部分不报数），按首次导入画。
 function qSteps(intent, stage, p) {
   const init = ['identity_check', 'ingest_and_generate', 'dependency_closure', 'drain_lanes', 'verify', 'task_end'];
   const flows = {
     初始化: init,
     重新解析: ['identity_check', 'wipe_reinit', ...init.slice(1)],
-    增量: ['identity_check', 'resolve_window', 'collect_window', 'dependency_closure', 'stage_apply', 'commit_reconcile', 'model_increment'],
-    补模型: ['model_plan', 'model_generate']
+    增量: ['identity_check', 'resolve_window', 'collect_window', 'stage_apply', 'dependency_closure', 'commit_reconcile', 'model_increment', 'drain_lanes', 'task_end'],
+    补模型: ['model_plan', 'model_generate', 'drain_lanes', 'task_end']
   };
-  const s = ({
-    data_parse: 'identity_check', write_marker: 'identity_check', initial_load: 'ingest_and_generate',
-    dependency_index: 'dependency_closure', dependency_write: 'dependency_closure'
-  })[stage] || stage;
   const num = v => typeof v === 'number';
   const loading = !!p && (num(p.data_done) || num(p.data_total));
-  const flow = [loading && intent === '增量' ? init : flows[intent], ...Object.values(flows)].find(f => f && f.includes(s));
-  if (!flow) return null;
+  const modelStep = intent === '补模型' ? 'model_generate' : intent === '增量' ? 'model_increment' : 'ingest_and_generate';
+  const startStep = intent === '补模型' ? 'model_plan' : 'identity_check';
+  const commitStep = intent === '增量' && !loading ? 'commit_reconcile' : 'task_end';
+  const roomStep = intent === '增量' && !loading ? 'model_increment' : intent === '补模型' ? 'model_generate' : 'task_end';
+  const s = ({
+    data_parse: startStep, write_marker: startStep, initial_load: 'ingest_and_generate',
+    dependency_index: 'dependency_closure', dependency_write: 'dependency_closure',
+    durable_pending: 'drain_lanes', commit: commitStep,
+    pre_generation: modelStep, generation: modelStep, post_generation_aabb: modelStep,
+    side_actions: modelStep, units: modelStep, equip_derived: modelStep,
+    rooms: roomStep, rooms_after: roomStep, room_reference: roomStep, room_calculator: roomStep, room_alignment: roomStep, mdb_reload: roomStep
+  })[stage] || stage;
+  const flow = loading && intent === '增量' ? init : flows[intent];
+  if (!flow || !flow.includes(s)) return null;
   const left = (done, total) => !!p && num(p[total]) && p[total] > 0 && (num(p[done]) ? p[done] : 0) < p[total];
   const at = flow.indexOf(s), out = [];
   flow.forEach((k, i) => {
@@ -126,6 +135,9 @@ function qStatus(r, paused, next) {
   const w = (r.waiting_on || []).join('、');
   const sub = w ? `等系统库 ${w}` : '';
   if (r.state === 'held') return { word: '挂起', tone: 'warn', sub, tip: '巡检发现的变更：这个库来一次真实变更、或者后端空闲时才跑' };
+  if (Array.isArray(r.waiting_on_blocked) && r.waiting_on_blocked.length > 0) {
+    return { word: '前置已停', tone: 'bad', sub: '前置库 ' + r.waiting_on_blocked.join('、') + ' 失败停跑', tip: '它依赖的前置库入库失败已停止自动重跑，需先处理前置库才能继续' };
+  }
   if (r.waiting_on_link) {
     return { word: '等库连接', tone: 'warn', sub: qLinkWait(r.waiting_on_link), tip: '后端连不上数据库时不开新批次：排着的行留在队里、不记失败，连上并稳定后按原顺序出队' };
   }
@@ -174,6 +186,8 @@ function qBarHtml(label, x, cls) {
     + `<span class="q-bar-pct">${x.pct === null ? '—' : x.pct + '%'}</span>`
     + (x.note ? `<span class="q-bar-note">${esc(x.note)}</span>` : '') + '</div>';
 }
+// /api/v1/queue 的 phase 是库阶段（system / catalog / design），不是执行步骤名。模拟驱动里 phase 才是中文步骤。
+function isDataPhase(p) { return p === 'system' || p === 'catalog' || p === 'design'; }
 // 「正在跑」卡片：库号与标签、进度条（目录依赖那条有总数才有）、步骤条、开始与已用时间、节点带出的系统库进度。
 function qRunHtml(r, paused, now) {
   if (!r) return '<div class="q-run-head"><span class="q-dot"></span><span class="q-run-title">现在没有在跑的库</span></div><div class="q-note">排到的库会出现在这里</div>';
@@ -194,7 +208,7 @@ function qRunHtml(r, paused, now) {
   const t0 = parseTs((p && p.started_at) || r.since);
   const left = [];
   if (p && p.stage) left.push('步骤：' + qStageWord(p.stage));
-  else if (r.phase) left.push(r.phase);
+  else if (r.phase && !isDataPhase(r.phase)) left.push(r.phase);
   if (!isNaN(t0)) left.push(`开始 ${fmtClock(t0)}`, `已用 ${qClock(now - t0)}`);
   if ((b.data && b.data.pct === null && b.data.fill > 0) || (b.units && b.units.pct === null)) left.push('总数出来前只显示已完成的数和已用时间，不估剩余');
   const pq = r.prerequisites;
@@ -224,13 +238,13 @@ function qMiniBars(p) {
 
 function renderQueue(st, ctx) {
   const js = st && !ctx.down ? st.jobs_summary || null : null;
-  const now = srvNow(), paused = !!(js && js.paused), noDb = !ctx.down && backendNoDb(st);
-  const why = ctx.down ? '现在拿不到状态' : !st ? '正在读取…' : noDb ? '后端连不上数据库' : '后端没在跑';
+  const now = srvNow(), paused = !!(js && js.paused), noDb = !ctx.down && backendNoDb(st), unresponsive = backendUnresponsive(st);
+  const why = ctx.down ? '现在拿不到状态' : !st ? '正在读取…' : noDb ? '后端连不上数据库' : unresponsive ? '后端健康检查未响应' : '后端没在跑';
   const badge = js ? (js.queued || 0) + (js.held || 0) : 0;
   setText('q-tab-badge', badge ? String(badge) : '');
   setHidden('q-tab-badge', !badge);
   setHidden('q-paused', !paused);
-  setOff('q-resume', !(st && st.backend), noDb ? '后端连不上数据库，现在改不了' : '后端没在跑，现在改不了');
+  setOff('q-resume', !(st && st.backend), noDb ? '后端连不上数据库，现在改不了' : unresponsive ? '后端健康检查未响应，现在改不了' : '后端没在跑，现在改不了');
 
   const rows = (js && js.rows) || [];
   const run = rows.find(r => r.state === 'running') || null;
@@ -253,18 +267,22 @@ function renderQueue(st, ctx) {
 
   setText('q-k-held-val', js ? String(js.held || 0) : '—');
   const h0 = held[0];
+  const hBlocked = h0 && Array.isArray(h0.waiting_on_blocked) && h0.waiting_on_blocked.length ? h0.waiting_on_blocked : null;
   setText('q-k-held-f1', !js ? '' : h0
-    ? (h0.waiting_on && h0.waiting_on.length ? `${h0.dbnum} 等系统库 ${h0.waiting_on.join('、')} 跑完` : `${h0.dbnum} 等这个库来一次真实变更`)
+    ? (hBlocked ? `${h0.dbnum} 前置库 ${hBlocked.join('、')} 失败停跑`
+      : (h0.waiting_on && h0.waiting_on.length ? `${h0.dbnum} 等系统库 ${h0.waiting_on.join('、')} 跑完` : `${h0.dbnum} 等这个库来一次真实变更`))
     : js.held > 0 ? '' : '没有挂起的');
 
   const dc = (js && js.done_24h) || null, fails = recentFails(js);
   const lf = fails[0];
+  const hasFail = !!(lf || (dc && dc.failed > 0));
   setText('q-k-day-val', dc ? String(dc.ok) : '—');
-  setText('q-k-day-unit', dc ? `完成 · ${dc.failed} 失败` : '');
+  setText('q-k-day-unit', dc ? `完成 · ${Math.max(dc.failed, fails.length)} 失败` : '');
   setHtml('q-k-day-f1', lf ? flagHtml([`库 ${lf.dbnum} 失败`, fmtShortTime(lf.at)].filter(Boolean).join(' · '), 'bad')
-    : esc(!js ? '' : dc ? (dc.failed ? '' : '没有失败的') : '还没读到后端的任务列表'));
+    : dc && dc.failed > 0 ? flagHtml(`近 24 小时有 ${dc.failed} 次失败`, 'bad')
+    : esc(!js ? '' : dc ? '没有失败的' : '还没读到后端的任务列表'));
   setHidden('q-k-day-go', !fails.length);
-  kpiTone('q-k-day', lf ? 'bad' : '');
+  kpiTone('q-k-day', hasFail ? 'bad' : '');
 
   setHtml('q-run', js ? qRunHtml(run, paused, now) : `<div class="q-note">${why}</div>`);
   byId('q-run').classList.toggle('on', !!run);
