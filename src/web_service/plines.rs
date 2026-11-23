@@ -35,9 +35,12 @@
 //!   "snap_points": [{ "refno": "24381/177316", "noun": "SNOD", "kind": "node", "zdis": 435.56, "position": [x,y,z] },
 //!                   { "refno": "24381/177317", "noun": "SJOI", "kind": "joint", "zdis": 435.56, "position": [x,y,z] }],
 //!   "reason": null,
-//!   "notes": []
+//!   "notes": [],
+//!   "source_version": { "dbnum": 7997, "sesno": 812, "databases": [ … ] }
 //! }
 //! ```
+//!
+//! `source_version`（#62）：与 `element/ptset` 同一口径的缓存版本令牌（[`crate::mbd::host::source_version`]）。
 //!
 //! 状态语义：
 //! - `200`：构件存在。不是 SCTN / GENSEC、没有 `SPRE`、目录链断、SPRF 无 `PSTR`、GENSEC 含弧 →
@@ -131,6 +134,8 @@ pub struct ElementPlinesResponse {
     pub reason: Option<String>,
     /// 截面求值 / SPINE 建路径过程中的非致命记录（与实体生成的 notes 同一来源）。
     pub notes: Vec<String>,
+    /// 本次读所钉的会话（前端缓存版本令牌）。
+    pub source_version: Option<plant_mbd::MbdV2SourceVersion>,
 }
 
 /// POST /api/v1/element/plines
@@ -167,10 +172,15 @@ pub fn respond(set: &Arc<DbSet>, refno: RefNo) -> Result<ElementPlinesResponse, 
             wire_refno(refno)
         )));
     }
-    element_dto(&element).map_err(|error| match error {
+    let mut response = element_dto(&element).map_err(|error| match error {
         SectionError::Db(db) => db_error(db),
         other => ApiError::from_domain(other.into()),
-    })
+    })?;
+    response.source_version = Some(
+        crate::mbd::host::source_version(set, refno.dbno())
+            .map_err(super::ptset::source_version_error)?,
+    );
+    Ok(response)
 }
 
 /// 截面标架就位后的一段：`local` 把截面平面 `(x, y, z)` 放进构件（属主）局部系，`z ∈ [0, length]`。
@@ -195,6 +205,7 @@ fn element_dto(element: &DbElement) -> Result<ElementPlinesResponse, SectionErro
         snap_points: Vec::new(),
         reason: None,
         notes: Vec::new(),
+        source_version: None,
     };
     if noun != "SCTN" && noun != "GENSEC" {
         response.reason = Some(format!("{noun} 不是 SCTN / GENSEC，没有 PLINE"));
@@ -682,9 +693,15 @@ mod tests {
             }],
             reason: None,
             notes: Vec::new(),
+            source_version: Some(plant_mbd::MbdV2SourceVersion {
+                dbnum: 7997,
+                sesno: 812,
+                databases: Vec::new(),
+            }),
         };
         let json = serde_json::to_value(&response).unwrap();
         assert_eq!(json["source"], "e3d-model");
+        assert_eq!(json["source_version"]["sesno"], 812);
         assert_eq!(json["plines"][0]["key"], "NA");
         assert!(json["plines"][0].get("start_cut").is_none());
         assert_eq!(json["snap_points"][0]["kind"], "node");
