@@ -70,6 +70,11 @@ pub enum NamePredicate {
     },
     /// 匹配元素 `NAME` / `SPREF` / `STEXT` / `DESC` 任一字段（用于 `CPK00492`、`ZV`、`VAF`、`VAI` 等）。
     NameOrSpecContains(&'static str),
+    /// 匹配元素任意指定属性（如 `[":YKSX", "YKSX"]`）含关键字（布置#22–#25 仪控管座识别）。
+    AttrContains {
+        keys: &'static [&'static str],
+        needle: &'static str,
+    },
 }
 
 /// 一侧物项集的识别式。
@@ -124,6 +129,12 @@ pub enum MeasureMode {
     VerticalBelow { search_mm: f32 },
     /// 对墙体测 3D 表面距，对楼板仅测 XY 重叠且位于源上方的上层楼板底垂直距（忽略下方地面楼板）。
     WallOrUpperSlab { search_mm: f32 },
+    /// 沿物项指定方向（优先 `P1`/`P2` 坐标差 `P1→P2`，其次 `dir_attrs` 方向向量/PDMS 轴向词，
+    /// 缺省回退 `default_dir`）的定向安装走廊净距：基于 Minkowski 差射线–AABB 求交（布置#22–#25 管座上方空间）。
+    DirectedClearance {
+        dir_attrs: &'static [&'static str],
+        default_dir: [f32; 3],
+    },
 }
 
 /// 阈值比较方向：`Gt`、`Gte`、`Lte`、`Eq`、`Range`（闭区间）、`OneOf`（离散允许值集合）
@@ -254,6 +265,15 @@ const LAYOUT_FLANGE_KD_ONLY_NOUNS: &[&str] = &["PCOM", "FLBI"];
 
 /// 仪表元件 noun（仪控#17 带毛细管通风温度开关：INST 名含 ST）。
 const INST_NOUNS: &[&str] = &["INST"];
+
+/// 执行机构与阀门远传 noun（布置#19：VALV 全收，QUIP/EQUI/EQUIP 仅收命名含 `-YC` 者）。
+const ACTUATOR_NOUNS: &[&str] = &["VALV", "QUIP", "EQUI", "EQUIP"];
+const REMOTE_ACTUATOR_NOUNS: &[&str] = &["QUIP", "EQUI", "EQUIP"];
+
+/// 仪控管座 noun（布置#22–#25：OLET 的 `:YKSX`/`YKSX` 含仪表位号）。
+const OLET_NOUNS: &[&str] = &["OLET"];
+const YKSX_ATTR_KEYS: &[&str] = &[":YKSX", "YKSX"];
+const OLET_DIR_ATTR_KEYS: &[&str] = &["P1_P2_DIR", "P2_DIR", "DIR", "ORI"];
 
 /// 内置规则表：新规则在这里加一行，执行器不用动。
 pub static RULES: &[RuleSpec] = &[
@@ -1029,6 +1049,138 @@ pub static RULES: &[RuleSpec] = &[
         exclude_same_bran: false,
         dedup_pairs: false,
     },
+    RuleSpec {
+        id: "layout-019",
+        issue: 190,
+        discipline: "布置",
+        title: "执行机构边缘（阀门、阀门远传 -YC）与周围物体净空",
+        requirement: "≥200 mm",
+        source: SetSpec {
+            nouns: ACTUATOR_NOUNS,
+            include_tube_union: false,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::NameContainsWhenNoun {
+                nouns: REMOTE_ACTUATOR_NOUNS,
+                needle: "-YC",
+            },
+            min_attr_f64: None,
+        },
+        target: TargetSpec::AnyOther,
+        measure: MeasureMode::Surface3D,
+        threshold_mm: 200.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: true,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "layout-022",
+        issue: 192,
+        discipline: "布置",
+        title: "双金属温度计（编号 LT）管座上方最小安装空间",
+        requirement: "≥插入深度L1+67mm+表头(按100mm) mm",
+        source: SetSpec {
+            nouns: OLET_NOUNS,
+            include_tube_union: false,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::AttrContains {
+                keys: YKSX_ATTR_KEYS,
+                needle: "LT",
+            },
+            min_attr_f64: None,
+        },
+        target: TargetSpec::AnyOther,
+        measure: MeasureMode::DirectedClearance {
+            dir_attrs: OLET_DIR_ATTR_KEYS,
+            default_dir: [0.0, 0.0, 1.0],
+        },
+        threshold_mm: 167.0,
+        op: CmpOp::GteSourceAttrOrSpanPlus { attr: "INSDEPTH" },
+        exclude_same_bran: true,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "layout-023",
+        issue: 193,
+        discipline: "布置",
+        title: "压力式温度计（编号 LT）管座上方最小安装空间",
+        requirement: "≥插入深度L1+67mm+表头或毛细管弯曲空间(按100mm) mm",
+        source: SetSpec {
+            nouns: OLET_NOUNS,
+            include_tube_union: false,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::AttrContains {
+                keys: YKSX_ATTR_KEYS,
+                needle: "LT",
+            },
+            min_attr_f64: None,
+        },
+        target: TargetSpec::AnyOther,
+        measure: MeasureMode::DirectedClearance {
+            dir_attrs: OLET_DIR_ATTR_KEYS,
+            default_dir: [0.0, 0.0, 1.0],
+        },
+        threshold_mm: 167.0,
+        op: CmpOp::GteSourceAttrOrSpanPlus { attr: "INSDEPTH" },
+        exclude_same_bran: true,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "layout-024",
+        issue: 194,
+        discipline: "布置",
+        title: "温度开关（编号 ST）管座上方最小安装空间",
+        requirement: "≥插入深度L1+67mm+毛细管弯曲半径(按100mm) mm",
+        source: SetSpec {
+            nouns: OLET_NOUNS,
+            include_tube_union: false,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::AttrContains {
+                keys: YKSX_ATTR_KEYS,
+                needle: "ST",
+            },
+            min_attr_f64: None,
+        },
+        target: TargetSpec::AnyOther,
+        measure: MeasureMode::DirectedClearance {
+            dir_attrs: OLET_DIR_ATTR_KEYS,
+            default_dir: [0.0, 0.0, 1.0],
+        },
+        threshold_mm: 167.0,
+        op: CmpOp::GteSourceAttrOrSpanPlus { attr: "INSDEPTH" },
+        exclude_same_bran: true,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "layout-025",
+        issue: 195,
+        discipline: "布置",
+        title: "试验仪表（编号 YT）管座上方最小安装空间",
+        requirement: "≥67mm+表头(按100mm)+插入深度L1+延长段(按110mm) mm",
+        source: SetSpec {
+            nouns: OLET_NOUNS,
+            include_tube_union: false,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::AttrContains {
+                keys: YKSX_ATTR_KEYS,
+                needle: "YT",
+            },
+            min_attr_f64: None,
+        },
+        target: TargetSpec::AnyOther,
+        measure: MeasureMode::DirectedClearance {
+            dir_attrs: OLET_DIR_ATTR_KEYS,
+            default_dir: [0.0, 0.0, 1.0],
+        },
+        threshold_mm: 277.0,
+        op: CmpOp::GteSourceAttrOrSpanPlus { attr: "INSDEPTH" },
+        exclude_same_bran: true,
+        dedup_pairs: false,
+    },
 ];
 
 /// `GET /api/v1/rule-check/rules` 的目录行。
@@ -1231,7 +1383,118 @@ fn xy_overlaps(a: &Aabb, b: &Aabb) -> bool {
     a.mins.x <= b.maxs.x && a.maxs.x >= b.mins.x && a.mins.y <= b.maxs.y && a.maxs.y >= b.mins.y
 }
 
-fn build_probe(aabb: &Aabb, mode: MeasureMode, probe_r: f32) -> Aabb {
+/// 解析 3D 坐标/向量字符串（支持 `x,y,z`、`x y z`、`[x, y, z]`、`(x, y, z)`）。
+fn parse_point_vec3(raw: &str) -> Option<[f32; 3]> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches(['[', '('])
+        .trim_end_matches([']', ')'])
+        .trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let x: f32 = parts[0].parse().ok()?;
+    let y: f32 = parts[1].parse().ok()?;
+    let z: f32 = parts[2].parse().ok()?;
+    (x.is_finite() && y.is_finite() && z.is_finite()).then_some([x, y, z])
+}
+
+fn normalize_dir3(v: [f32; 3]) -> Option<[f32; 3]> {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if !len.is_finite() || len <= 1.0e-6 {
+        return None;
+    }
+    Some([v[0] / len, v[1] / len, v[2] / len])
+}
+
+/// 解析方向字符串：支持 PDMS 轴向词（`U`/`D`/`E`/`W`/`N`/`S`/`+Z` 等）与三维向量。
+fn parse_dir_vec3(raw: &str) -> Option<[f32; 3]> {
+    let upper = raw.trim().to_ascii_uppercase();
+    match upper.as_str() {
+        "U" | "UP" | "+Z" | "Z" => return Some([0.0, 0.0, 1.0]),
+        "D" | "DOWN" | "-Z" => return Some([0.0, 0.0, -1.0]),
+        "E" | "EAST" | "+X" | "X" => return Some([1.0, 0.0, 0.0]),
+        "W" | "WEST" | "-X" => return Some([-1.0, 0.0, 0.0]),
+        "N" | "NORTH" | "+Y" | "Y" => return Some([0.0, 1.0, 0.0]),
+        "S" | "SOUTH" | "-Y" => return Some([0.0, -1.0, 0.0]),
+        _ => {}
+    }
+    parse_point_vec3(raw).and_then(normalize_dir3)
+}
+
+/// 解析物项安装空间方向：优先 `P1`/`P2` 坐标差 `P1→P2`，其次 `dir_attrs`，缺省回退 `default_dir`。
+fn resolve_item_direction(
+    item: &Item,
+    dir_attrs: &[&str],
+    default_dir: [f32; 3],
+    attrs: &dyn ElementAttributes,
+) -> [f32; 3] {
+    let p1 = attrs
+        .attr_string_of(item.refno, "P1")
+        .or_else(|| attrs.attr_string_of(item.refno, ":P1"))
+        .and_then(|s| parse_point_vec3(&s));
+    let p2 = attrs
+        .attr_string_of(item.refno, "P2")
+        .or_else(|| attrs.attr_string_of(item.refno, ":P2"))
+        .and_then(|s| parse_point_vec3(&s));
+    if let (Some(a), Some(b)) = (p1, p2)
+        && let Some(dir) = normalize_dir3([b[0] - a[0], b[1] - a[1], b[2] - a[2]])
+    {
+        return dir;
+    }
+    for key in dir_attrs {
+        if let Some(raw) = attrs.attr_string_of(item.refno, key)
+            && let Some(dir) = parse_dir_vec3(&raw)
+        {
+            return dir;
+        }
+    }
+    normalize_dir3(default_dir).unwrap_or([0.0, 0.0, 1.0])
+}
+
+/// Minkowski 差射线–AABB 求交：求 `source` 沿单位方向 `dir` 平移至首次触碰 `target` 的距离 `t ≥ 0`。
+/// 目标完全位于背面或侧向走廊外返回 `None`；背面贴靠（`t_exit ≤ 1e-4`）亦自动排除。
+fn directed_clearance_along(source: &Aabb, target: &Aabb, dir: [f32; 3]) -> Option<f32> {
+    let m_min = [
+        target.mins.x - source.maxs.x,
+        target.mins.y - source.maxs.y,
+        target.mins.z - source.maxs.z,
+    ];
+    let m_max = [
+        target.maxs.x - source.mins.x,
+        target.maxs.y - source.mins.y,
+        target.maxs.z - source.mins.z,
+    ];
+    let mut t_enter = f32::NEG_INFINITY;
+    let mut t_exit = f32::INFINITY;
+    for axis in 0..3 {
+        let d = dir[axis];
+        if d.abs() < 1.0e-6 {
+            if m_min[axis] > 0.0 || m_max[axis] < 0.0 {
+                return None;
+            }
+        } else {
+            let t0 = m_min[axis] / d;
+            let t1 = m_max[axis] / d;
+            t_enter = t_enter.max(t0.min(t1));
+            t_exit = t_exit.min(t0.max(t1));
+        }
+    }
+    if t_enter <= t_exit && t_exit > 1.0e-4 {
+        Some(t_enter.max(0.0))
+    } else {
+        None
+    }
+}
+
+fn build_probe(aabb: &Aabb, mode: MeasureMode, probe_r: f32, dir: Option<[f32; 3]>) -> Aabb {
     match mode {
         MeasureMode::Surface3D => expand(aabb, probe_r),
         MeasureMode::VerticalAbove { search_mm }
@@ -1255,6 +1518,21 @@ fn build_probe(aabb: &Aabb, mode: MeasureMode, probe_r: f32) -> Aabb {
                 aabb.maxs.z + search_mm.max(probe_r),
             ),
         ),
+        MeasureMode::DirectedClearance { default_dir, .. } => {
+            let d = dir.unwrap_or(default_dir);
+            let reach = probe_r + 1.0e-3;
+            let mut mins = aabb.mins;
+            let mut maxs = aabb.maxs;
+            for axis in 0..3 {
+                let delta = d[axis] * reach;
+                if delta >= 0.0 {
+                    maxs[axis] += delta;
+                } else {
+                    mins[axis] += delta;
+                }
+            }
+            Aabb::new(mins, maxs)
+        }
     }
 }
 
@@ -1263,6 +1541,7 @@ fn measure_clearance(
     source: &Aabb,
     target_noun: &str,
     target: &Aabb,
+    dir: Option<[f32; 3]>,
 ) -> Option<f32> {
     match mode {
         MeasureMode::Surface3D => Some(spatial_query::aabb_min_distance(source, target)),
@@ -1293,6 +1572,9 @@ fn measure_clearance(
             } else {
                 Some(spatial_query::aabb_min_distance(source, target))
             }
+        }
+        MeasureMode::DirectedClearance { default_dir, .. } => {
+            directed_clearance_along(source, target, dir.unwrap_or(default_dir))
         }
     }
 }
@@ -1337,6 +1619,14 @@ fn matches_name_predicate(
                 }
             }
             false
+        }
+        NamePredicate::AttrContains { keys, needle } => {
+            let upper = needle.to_ascii_uppercase();
+            keys.iter().any(|key| {
+                attrs
+                    .attr_string_of(refno, key)
+                    .is_some_and(|v| v.to_ascii_uppercase().contains(&upper))
+            })
         }
     }
 }
@@ -1520,13 +1810,34 @@ fn evaluate(
     for item in &source {
         let effective_threshold = match rule.op {
             CmpOp::GteSourceAttrOrSpanPlus { attr } => {
-                let depth = attr_f64_of(item, attr, attrs).unwrap_or_else(|| {
-                    let ext = item.aabb.extents();
-                    ext.x.max(ext.y).max(ext.z) as f64
-                });
+                let depth = attr_f64_of(item, attr, attrs)
+                    .or_else(|| {
+                        (!attr.starts_with(':'))
+                            .then(|| attr_f64_of(item, &format!(":{attr}"), attrs))
+                            .flatten()
+                    })
+                    .or_else(|| {
+                        (attr == "INSDEPTH")
+                            .then(|| {
+                                attr_f64_of(item, "L1", attrs)
+                                    .or_else(|| attr_f64_of(item, ":L1", attrs))
+                            })
+                            .flatten()
+                    })
+                    .unwrap_or_else(|| {
+                        let ext = item.aabb.extents();
+                        ext.x.max(ext.y).max(ext.z) as f64
+                    });
                 depth + rule.threshold_mm
             }
             _ => rule.threshold_mm,
+        };
+        let item_dir = match rule.measure {
+            MeasureMode::DirectedClearance {
+                dir_attrs,
+                default_dir,
+            } => Some(resolve_item_direction(item, dir_attrs, default_dir, attrs)),
+            _ => None,
         };
         // 严格大于（`Gt`）时探针外扩微量余量；`OneOf` 离散值规则外扩 500 mm 以便捞出偏离目标。
         let threshold_f32 = effective_threshold as f32;
@@ -1543,7 +1854,7 @@ fn evaluate(
         } else {
             None
         };
-        let probe = build_probe(&item.aabb, rule.measure, probe_r);
+        let probe = build_probe(&item.aabb, rule.measure, probe_r, item_dir);
         let mut nearest: Option<(f32, &RStarBoundingBox)> = None;
         for cand in target_tree.locate_intersecting_bounds(&probe) {
             if cand.refno == item.refno {
@@ -1557,7 +1868,8 @@ fn evaluate(
                     continue;
                 }
             }
-            let Some(d) = measure_clearance(rule.measure, &item.aabb, &cand.noun, &cand.aabb)
+            let Some(d) =
+                measure_clearance(rule.measure, &item.aabb, &cand.noun, &cand.aabb, item_dir)
             else {
                 continue;
             };
@@ -2588,5 +2900,130 @@ mod tests {
         assert_eq!(res.violation_total, 1);
         assert_eq!(res.violations[0].source.refno, RefU64(2));
         assert!((res.violations[0].measured_mm - 800.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn layout_019_actuator_valve_and_remote_yc_clearance_200mm() {
+        let rule = select_rules(Some(&["layout-019".to_string()])).0[0];
+        let mut stub = attrs();
+        stub.brans.insert(RefU64(1), RefU64(8100));
+        stub.brans.insert(RefU64(10), RefU64(8100)); // 与阀门同 BRAN 紧挨着的管，应排除
+        stub.names.insert(RefU64(2), "/1VALV-YC-01".to_string()); // QUIP 远传 -YC
+        stub.names.insert(RefU64(3), "/1VALV-YC-02".to_string()); // EQUI 远传 -YC
+        stub.names.insert(RefU64(4), "/1PUMP-01".to_string()); // 普通设备无 -YC → 过滤
+
+        let entries = entries_of(&[
+            // 1: VALV 紧贴同 BRAN 管（排除），距柱 150 mm < 200 → 违规
+            bbox(1, "VALV", [0.0, 0.0, 0.0], [50.0, 50.0, 50.0]),
+            bbox(10, "TUBE", [50.0, 0.0, 0.0], [200.0, 50.0, 50.0]),
+            bbox(11, "COLU", [0.0, 200.0, 0.0], [50.0, 250.0, 50.0]),
+            // 2: QUIP 名含 -YC，距墙 120 mm < 200 → 违规
+            bbox(2, "QUIP", [1000.0, 0.0, 0.0], [1050.0, 50.0, 50.0]),
+            bbox(12, "WALL", [1170.0, -50.0, 0.0], [1190.0, 100.0, 3000.0]),
+            // 3: EQUI 名含 -YC，距墙 220 mm ≥ 200 → 通过
+            bbox(3, "EQUI", [2000.0, 0.0, 0.0], [2050.0, 50.0, 50.0]),
+            bbox(13, "WALL", [2270.0, -50.0, 0.0], [2290.0, 100.0, 3000.0]),
+            // 4: 普通 EQUI 无 -YC，即使距墙 50 mm 也不参与
+            bbox(4, "EQUI", [3000.0, 0.0, 0.0], [3050.0, 50.0, 50.0]),
+            bbox(14, "WALL", [3100.0, -50.0, 0.0], [3120.0, 100.0, 3000.0]),
+        ]);
+        let res = evaluate(rule, &entries, &HashMap::new(), &stub);
+        assert_eq!(res.source_items, 3);
+        assert_eq!(res.violation_total, 2);
+        let src_ids: HashSet<RefU64> = res.violations.iter().map(|v| v.source.refno).collect();
+        assert!(src_ids.contains(&RefU64(1)));
+        assert!(src_ids.contains(&RefU64(2)));
+    }
+
+    #[test]
+    fn layout_022_to_025_olet_instrument_nozzle_directed_space_and_dynamic_l1() {
+        let r22 = select_rules(Some(&["layout-022".to_string()])).0[0];
+        let r23 = select_rules(Some(&["layout-023".to_string()])).0[0];
+        let r24 = select_rules(Some(&["layout-024".to_string()])).0[0];
+        let r25 = select_rules(Some(&["layout-025".to_string()])).0[0];
+
+        let mut stub = attrs();
+        // OLET 1/2: LT 温度计管座，显式 L1=200mm → 阈值 200 + 167 = 367 mm；方向沿 +X（P1→P2）
+        stub.brans.insert(RefU64(1), RefU64(8200));
+        stub.brans.insert(RefU64(10), RefU64(8200)); // 同 BRAN 主管，应排除
+        stub.attrs
+            .insert((RefU64(1), ":YKSX"), "1RCP001LT".to_string());
+        stub.attrs.insert((RefU64(1), "L1"), "200mm".to_string());
+        stub.attrs.insert((RefU64(1), "P1"), "0,0,1000".to_string());
+        stub.attrs
+            .insert((RefU64(1), "P2"), "100,0,1000".to_string());
+
+        stub.attrs
+            .insert((RefU64(2), ":YKSX"), "1RCP002LT".to_string());
+        stub.attrs.insert((RefU64(2), "L1"), "200".to_string());
+        stub.attrs
+            .insert((RefU64(2), "P1"), "0,1000,1000".to_string());
+        stub.attrs
+            .insert((RefU64(2), "P2"), "100,1000,1000".to_string());
+
+        // OLET 3: 普通非仪表管座（无 YKSX）→ 不参与
+        // OLET 4: ST 温度开关管座（无冒号 YKSX），45° 斜向 P1→P2，INSDEPTH=100 → 阈值 267 mm
+        stub.attrs
+            .insert((RefU64(4), "YKSX"), "1RCP004ST".to_string());
+        stub.attrs
+            .insert((RefU64(4), "INSDEPTH"), "100".to_string());
+        stub.attrs.insert((RefU64(4), "P1"), "0,0,0".to_string());
+        stub.attrs
+            .insert((RefU64(4), "P2"), "100,0,100".to_string());
+
+        // OLET 5/6: YT 试验仪表管座，缺省 L1 回退包围盒最大轴长 100 → 阈值 100 + 277 = 377 mm，默认 +Z
+        stub.attrs
+            .insert((RefU64(5), ":YKSX"), "1RCP005YT".to_string());
+        stub.attrs
+            .insert((RefU64(6), ":YKSX"), "1RCP006YT".to_string());
+
+        // 1) LT（layout-022 / layout-023）
+        let lt_entries = entries_of(&[
+            bbox(1, "OLET", [0.0, 0.0, 1000.0], [50.0, 50.0, 1050.0]),
+            bbox(10, "TUBE", [-20.0, 0.0, 1000.0], [0.0, 50.0, 1050.0]), // 同 BRAN 贴背面 → 排除
+            bbox(11, "BEAM", [0.0, 0.0, 1150.0], [50.0, 50.0, 1250.0]), // 正上方 +Z 仅 100 mm，但不在 +X 走廊内 → 忽略
+            bbox(12, "WALL", [-100.0, 0.0, 1000.0], [-50.0, 50.0, 1050.0]), // 背面 -X → 忽略
+            bbox(13, "COLU", [350.0, 0.0, 1000.0], [400.0, 50.0, 1050.0]), // 前方 +X 距 300 mm < 367 → 违规
+            bbox(2, "OLET", [0.0, 1000.0, 1000.0], [50.0, 1050.0, 1050.0]),
+            bbox(14, "COLU", [450.0, 1000.0, 1000.0], [500.0, 1050.0, 1050.0]), // 前方 +X 距 400 mm ≥ 367 → 通过
+            bbox(3, "OLET", [0.0, 2000.0, 1000.0], [50.0, 2050.0, 1050.0]),
+            bbox(15, "COLU", [60.0, 2000.0, 1000.0], [100.0, 2050.0, 1050.0]), // 非仪表管座 → 过滤
+            bbox(4, "OLET", [0.0, 3000.0, 0.0], [20.0, 3020.0, 20.0]),         // ST 不属于 LT
+        ]);
+        for lt_rule in [r22, r23] {
+            let res = evaluate(lt_rule, &lt_entries, &HashMap::new(), &stub);
+            assert_eq!(res.source_items, 2);
+            assert_eq!(res.violation_total, 1);
+            assert_eq!(res.violations[0].source.refno, RefU64(1));
+            assert_eq!(res.violations[0].target.refno, RefU64(13));
+            assert!((res.violations[0].measured_mm - 300.0).abs() < 1e-3);
+            assert!((res.violations[0].threshold_mm - 367.0).abs() < 1e-3);
+        }
+
+        // 2) ST（layout-024）：45° 斜向净距 100*√2 ≈ 141.42 mm < 267 mm → 违规
+        let st_entries = entries_of(&[
+            bbox(4, "OLET", [0.0, 0.0, 0.0], [20.0, 20.0, 20.0]),
+            bbox(20, "BEAM", [120.0, 0.0, 120.0], [140.0, 20.0, 140.0]),
+            bbox(1, "OLET", [0.0, 500.0, 0.0], [20.0, 520.0, 20.0]), // LT 不属于 ST
+        ]);
+        let st_res = evaluate(r24, &st_entries, &HashMap::new(), &stub);
+        assert_eq!(st_res.source_items, 1);
+        assert_eq!(st_res.violation_total, 1);
+        assert!((st_res.violations[0].measured_mm - 141.42136).abs() < 0.05);
+        assert!((st_res.violations[0].threshold_mm - 267.0).abs() < 1e-3);
+
+        // 3) YT（layout-025）：缺省 L1 回退包围盒最大轴长 100 → 阈值 100 + 277 = 377 mm，默认 +Z
+        let yt_entries = entries_of(&[
+            bbox(5, "OLET", [0.0, 0.0, 1000.0], [50.0, 50.0, 1100.0]), // 轴长 100，上方 350 mm < 377 → 违规
+            bbox(30, "FLOOR", [-50.0, -50.0, 1450.0], [100.0, 100.0, 1600.0]),
+            bbox(6, "OLET", [500.0, 0.0, 1000.0], [550.0, 50.0, 1100.0]), // 上方 400 mm ≥ 377 → 通过
+            bbox(31, "FLOOR", [450.0, -50.0, 1500.0], [600.0, 100.0, 1650.0]),
+        ]);
+        let yt_res = evaluate(r25, &yt_entries, &HashMap::new(), &stub);
+        assert_eq!(yt_res.source_items, 2);
+        assert_eq!(yt_res.violation_total, 1);
+        assert_eq!(yt_res.violations[0].source.refno, RefU64(5));
+        assert!((yt_res.violations[0].measured_mm - 350.0).abs() < 1e-3);
+        assert!((yt_res.violations[0].threshold_mm - 377.0).abs() < 1e-3);
     }
 }

@@ -57,6 +57,24 @@ pub struct ChainElem {
     pub adjust_len: Option<f64>,
     /// 成员自身 `pos`（穿过件用它定位）。
     pub pos: Option<Vec3>,
+    /// 库里存的 `NAME` 原文。
+    pub name: Option<String>,
+    /// `SPRE` 名原文（ATTA 管附件类型识别与参数分派用）。
+    pub spref_name: Option<String>,
+    /// 目录 `CATE` 名原文。
+    pub cate_name: Option<String>,
+    /// 目录参数 `PARA` 原序。
+    pub para: Vec<f64>,
+    /// 设计参数 `DESP` 原序。
+    pub desp: Vec<f64>,
+    /// ATTA 垫板/护板厚度 `rpro dthi`（mm）。
+    pub rpro_dthi: Option<f64>,
+    /// ATTA 护板沿管轴宽（mm）：优先 `SRTO.phei`，回退 `*Tuser*` 的 `desp[2]` / `para[8]` / `desp[0]`。
+    pub pad_width_mm: Option<f64>,
+    /// ATTA 护板高度/厚度（mm）：优先 `rpro_dthi`，回退 `SRTO.pdia` / `desp[1]`。
+    pub pad_height_mm: Option<f64>,
+    /// ATTA 目录原语中是否存在可见 `SRTO` 护板/挡块圆环段。
+    pub has_srto_pad: bool,
 }
 
 impl ChainElem {
@@ -74,6 +92,11 @@ impl ChainElem {
     /// 焊缝件。
     pub fn is_weld(&self) -> bool {
         self.noun == "WELD"
+    }
+
+    /// 管附件件（`ATTA`）。
+    pub fn is_atta(&self) -> bool {
+        !self.implicit && self.noun == "ATTA"
     }
 
     /// 焊缝类别：`DTXR` 含 `ADJUST` → 调整焊；含 `SHOP` → 车间焊；否则现场焊。
@@ -145,6 +168,55 @@ pub struct WeldGap {
     pub gap_mm: f64,
 }
 
+fn positive_finite(v: Option<f64>) -> Option<f64> {
+    v.filter(|x| x.is_finite() && *x > 0.0)
+}
+
+/// 从 `BranchMember` 提取 ATTA 护板宽（沿管轴向）与护板高/厚（径向/焊脚高），以及是否携带可见 `SRTO` 原语。
+fn extract_atta_pad_dims(member: &plant_mbd::BranchMember) -> (Option<f64>, Option<f64>, bool) {
+    let mut srto_width: Option<f64> = None;
+    let mut srto_height: Option<f64> = None;
+    let mut has_srto = false;
+    for prim in &member.catalogue_primitives {
+        let visible = if prim.level.is_none() && prim.tuflag.is_none() && prim.obstruction.is_none()
+        {
+            true
+        } else {
+            prim.is_design_visible()
+        };
+        if !visible {
+            continue;
+        }
+        if prim.kind.eq_ignore_ascii_case("SRTO") {
+            has_srto = true;
+            if let Some(w) = positive_finite(prim.phei.map(f64::abs)) {
+                srto_width = Some(srto_width.map_or(w, |cur| cur.max(w)));
+            }
+            if let Some(h) = positive_finite(prim.pdia.map(f64::abs)) {
+                srto_height = Some(srto_height.map_or(h, |cur| cur.max(h)));
+            }
+        }
+    }
+
+    let is_tuser = member
+        .spref_name
+        .as_deref()
+        .is_some_and(|s| s.to_ascii_uppercase().contains("TUSER"));
+    let width = srto_width
+        .or_else(|| {
+            is_tuser
+                .then(|| positive_finite(member.desp.get(2).copied()))
+                .flatten()
+        })
+        .or_else(|| positive_finite(member.para.get(8).copied()))
+        .or_else(|| positive_finite(member.desp.first().copied()));
+    let height = positive_finite(member.rpro_dthi)
+        .or(srto_height)
+        .or_else(|| positive_finite(member.desp.get(1).copied()));
+
+    (width, height, has_srto)
+}
+
 impl BranchChain {
     /// 从 `branch_query` 结果建链：成员按 `order` 排序，累计沿轴距。
     /// 成员表为空 → `Err`（整条 BRAN 没有成员）。
@@ -180,6 +252,11 @@ impl BranchChain {
                     .map(|n| n.to_uppercase())
                     .unwrap_or_else(|| "UNKNOWN".to_string())
             };
+            let (pad_width_mm, pad_height_mm, has_srto_pad) = if !implicit && noun == "ATTA" {
+                extract_atta_pad_dims(member)
+            } else {
+                (None, None, false)
+            };
             let elem = ChainElem {
                 refno: member.refno.clone(),
                 noun,
@@ -197,6 +274,15 @@ impl BranchChain {
                 dtxr: member.dtxr.clone(),
                 adjust_len: member.adjust_len,
                 pos: member.pos.map(v3),
+                name: member.name.clone(),
+                spref_name: member.spref_name.clone(),
+                cate_name: member.cate_name.clone(),
+                para: member.para.clone(),
+                desp: member.desp.clone(),
+                rpro_dthi: positive_finite(member.rpro_dthi),
+                pad_width_mm,
+                pad_height_mm,
+                has_srto_pad,
             };
             elems.push(elem);
             along += length;
