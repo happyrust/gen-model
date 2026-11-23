@@ -275,7 +275,8 @@ impl InputArchive {
     fn source(&self) -> String {
         match self {
             Self::Local(path) => path.display().to_string(),
-            Self::Remote(input) => input.url.to_string(),
+            // 日志和错误上下文不带签名 query；真正的 HTTP 请求仍用完整 `url`。
+            Self::Remote(input) => super::text::strip_url_query(input.url.as_str()),
         }
     }
 }
@@ -302,7 +303,12 @@ impl CloneOptions {
     }
 
     pub fn new_remote(url: &str, output: impl AsRef<Path>) -> Result<Self> {
-        let url = url.parse::<Url>().with_context(|| format!("归档地址不合法: {url}"))?;
+        let url = url.parse::<Url>().with_context(|| {
+            format!(
+                "归档地址不合法: {}",
+                super::text::strip_url_query(url)
+            )
+        })?;
         Ok(Self::new(
             InputArchive::Remote(RemoteInput {
                 url,

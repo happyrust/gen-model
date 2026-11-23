@@ -5,6 +5,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
@@ -1040,6 +1041,18 @@ struct Probe {
     latency_ms: u64,
 }
 
+/// `probe-<pid>-<unix_ms>-<seq>`。刚创建的 `Instant` 立刻取 elapsed 几乎恒为 0，
+/// doctor 与 test-broker 会抢同一个 `probe-<pid>-0`。序号加毫秒戳，且只含 ASCII。
+fn probe_client_id() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0);
+    format!("probe-{}-{unix_ms}-{seq}", std::process::id())
+}
+
 fn probe_json(probe: &Probe) -> Value {
     json!({
         "reachable": probe.reachable,
@@ -1061,11 +1074,7 @@ async fn probe_broker(
     use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS};
     let started = Instant::now();
     let auth = if username.is_empty() { "anonymous" } else { "password" };
-    let client_id = format!(
-        "probe-{}-{}",
-        std::process::id(),
-        started.elapsed().as_nanos()
-    );
+    let client_id = probe_client_id();
     let mut options = MqttOptions::new(client_id, host, port);
     options.set_keep_alive(Duration::from_secs(30));
     options.set_clean_session(true);
@@ -1251,7 +1260,7 @@ async fn inbox_list(
                 "state": row.state,
                 "attempts": row.attempts,
                 "next_retry_at": row.next_retry_at,
-                "last_error": row.last_error,
+                "last_error": row.last_error.as_deref().map(crate::relay::text::redact_url_queries),
                 "last_status": row.last_status,
                 "created_at": row.created_at,
                 "updated_at": row.updated_at,
@@ -1266,7 +1275,7 @@ async fn inbox_list(
 }
 
 fn strip_query(url: &str) -> String {
-    url.split_once('?').map(|(left, _)| left.to_string()).unwrap_or_else(|| url.to_string())
+    crate::relay::text::strip_url_query(url)
 }
 
 async fn inbox_retry(State(ctx): State<CollabCtx>, AxumPath(id): AxumPath<String>) -> Result<Json<Value>, ApiError> {
@@ -1864,5 +1873,169 @@ mod tests {
             socket.read_exact(&mut body).await.ok()?;
         }
         Some(body)
+    }
+
+    struct RelayLog;
+
+    static RELAY_LOG: RelayLog = RelayLog;
+    static RELAY_LOG_LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    impl log::Log for RelayLog {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            let target = metadata.target();
+            target.contains("relay") || target.contains("dpcsync")
+        }
+
+        fn log(&self, record: &log::Record) {
+            if self.enabled(record.metadata())
+                && let Ok(mut lines) = RELAY_LOG_LINES.lock()
+            {
+                lines.push(format!("{}", record.args()));
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    fn install_relay_log() {
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            let _ = log::set_logger(&RELAY_LOG);
+            log::set_max_level(log::LevelFilter::Info);
+        });
+    }
+
+    #[test]
+    fn probe_client_ids_differ_and_stay_short_ascii() {
+        let first = probe_client_id();
+        let second = probe_client_id();
+        assert_ne!(first, second);
+        for id in [&first, &second] {
+            assert!(id.starts_with("probe-"), "{id}");
+            assert!(id.len() < 64, "{id}");
+            assert!(
+                id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-'),
+                "{id}"
+            );
+            assert_eq!(id.matches('-').count(), 3, "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn download_failure_does_not_leak_the_url_token() {
+        use crate::relay::config::RelayConfig;
+        use crate::relay::context::RelayContext;
+        use crate::relay::db_index::LocalFileIndex;
+        use crate::relay::file_sync::LandOutcome;
+        use crate::relay::inbox::InboxItem;
+
+        install_relay_log();
+        RELAY_LOG_LINES.lock().unwrap().clear();
+
+        fn assert_no_token(label: &str, text: &str) {
+            assert!(!text.contains("SENTINEL_TOKEN"), "{label} 泄漏令牌: {text}");
+            assert!(!text.contains("t="), "{label} 残留查询串: {text}");
+        }
+
+        let _guard = lock_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx_in(dir.path());
+        paths::set_active(ctx.paths.clone());
+        let target = dir.path().join("scb7001_0001");
+        let token_url =
+            "http://127.0.0.1:1/scb7001_0001.cba?e=9999999999&t=SENTINEL_TOKEN".to_string();
+        let item = InboxItem {
+            msg_id: "m-sentinel".into(),
+            location: "site-b".into(),
+            file_name: "scb7001_0001".into(),
+            dbnum: None,
+            url: token_url.clone(),
+            declared_hash: None,
+            declared_sesno: None,
+            msg_timestamp: None,
+            target_path: Some(target.display().to_string()),
+        };
+        let outcomes = inbox::enqueue(vec![item]).await;
+        let inbox::EnqueueOutcome::Queued { id, .. } = &outcomes[0] else {
+            panic!("{outcomes:?}")
+        };
+        let row = inbox::list(None, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|row| &row.id == id)
+            .expect("刚入队的行");
+        let relay_ctx = RelayContext {
+            config: Arc::new(RelayConfig::for_test("scb-main", "site-a")),
+            paths: ctx.paths.clone(),
+            project_roots: Vec::new(),
+            files: Arc::new(LocalFileIndex::default()),
+        };
+        let outcome = file_sync::land_inbox_item(&relay_ctx, &row, 2).await;
+        let LandOutcome::Retry { error, .. } = &outcome else {
+            panic!("下载应当失败: {outcome:?}")
+        };
+        assert_no_token("错误文本", error);
+        inbox::settle(row, outcome, 12).await;
+
+        let logged = RELAY_LOG_LINES.lock().unwrap().clone();
+        let relevant: Vec<&String> = logged
+            .iter()
+            .filter(|line| {
+                line.contains("scb7001_0001")
+                    || line.contains("clone_failed")
+                    || line.contains("Cloning archive")
+                    || line.contains("Failed to read archive")
+                    || line.contains("SENTINEL")
+            })
+            .collect();
+        assert!(
+            relevant.iter().any(|line| line.contains("scb7001_0001")),
+            "应当记下这次失败: {logged:?}"
+        );
+        for line in &relevant {
+            assert_no_token("日志", line);
+        }
+        assert!(
+            logged.iter().all(|line| !line.contains("SENTINEL_TOKEN")),
+            "日志缓冲区含令牌: {logged:?}"
+        );
+
+        let conn = rusqlite::Connection::open(&ctx.paths.sqlite).unwrap();
+        let last_error: String = conn
+            .query_row(
+                "SELECT last_error FROM relay_inbox WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let detail: String = conn
+            .query_row(
+                "SELECT verify_detail FROM e3d_sync_ledger WHERE file_name = 'scb7001_0001'",
+                (),
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_no_token("last_error", &last_error);
+        assert_no_token("verify_detail", &detail);
+        drop(conn);
+
+        let (status, body) = call(app(ctx.clone(), "127.0.0.1:9"), "GET", "/api/v1/collab/inbox", "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_no_token("inbox 应答", &body.to_string());
+
+        let conn = rusqlite::Connection::open(&ctx.paths.sqlite).unwrap();
+        conn.execute(
+            "UPDATE relay_inbox SET last_error = ?1 WHERE id = ?2",
+            (
+                "历史: error sending request for url (http://127.0.0.1:1/scb7001_0001.cba?e=9999999999&t=SENTINEL_TOKEN)",
+                id,
+            ),
+        )
+        .unwrap();
+        drop(conn);
+        let (status, poisoned) = call(app(ctx, "127.0.0.1:9"), "GET", "/api/v1/collab/inbox", "").await;
+        assert_eq!(status, StatusCode::OK, "{poisoned}");
+        assert_no_token("历史 last_error", &poisoned.to_string());
     }
 }

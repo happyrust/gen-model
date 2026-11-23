@@ -546,7 +546,7 @@ pub async fn run_worker(shared: SharedContext, max_attempts: u32, backup_keep: u
 }
 
 /// 把一次落盘结果写回收件箱 + 台账。
-async fn settle(row: InboxRow, outcome: super::file_sync::LandOutcome, max_attempts: u32) {
+pub(crate) async fn settle(row: InboxRow, outcome: super::file_sync::LandOutcome, max_attempts: u32) {
     use super::file_sync::LandOutcome;
     use super::ledger::{Direction, LedgerRow, VerifyStatus};
 
@@ -588,6 +588,7 @@ async fn settle(row: InboxRow, outcome: super::file_sync::LandOutcome, max_attem
             .await;
         }
         LandOutcome::Retry { status, error, sesno_seen } => {
+            let error = super::text::redact_url_queries(&error);
             let attempts = row.attempts + 1;
             let dead = attempts >= max_attempts;
             let wait = backoff_secs(attempts);
