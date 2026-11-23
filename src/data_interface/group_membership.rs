@@ -222,11 +222,24 @@ pub fn resolved_members_with_rules(
         return Ok(out);
     }
     // 判据 3：没有 SCOSEL 就不是规则组。空数组（len=0 的 hunk）同样是「没有规则」——
-    // `group_write.rs` 的 SetRules 注释说明空 Vec 写的是 len=0 的 hunk，读侧「空数组」与
-    // 「没这个属性」都要当成没有规则，否则清完规则的组会变成一条坏槽。
-    let Some(words) = store.explicit_int_array(parent, GROUP_RULE_ATTRIBUTE)? else {
-        note_empty_group(store, parent, &mut out)?;
-        return Ok(out);
+    // 若属性存在但不是数组类型，store 会返回 `DirectStoreError::Extract`，此处记为
+    // `ScoselEvalFailed`，绝不静默吞成空规则组。
+    let words = match store.explicit_int_array(parent, GROUP_RULE_ATTRIBUTE) {
+        Ok(Some(words)) => words,
+        Ok(None) => {
+            note_empty_group(store, parent, &mut out)?;
+            return Ok(out);
+        }
+        Err(DirectStoreError::Extract { detail, .. }) => {
+            log::warn!("GPSET {parent} 的 SCOSEL 读取失败（非整数数组或 hunk 异常）：{detail}");
+            out.unresolved.push(UnresolvedSlot {
+                via: parent,
+                target: None,
+                reason: UnresolvedReason::ScoselEvalFailed,
+            });
+            return Ok(out);
+        }
+        Err(other) => return Err(other.into()),
     };
     if words.is_empty() {
         note_empty_group(store, parent, &mut out)?;
@@ -246,19 +259,23 @@ pub fn resolved_members_with_rules(
             return Ok(out);
         }
     };
+    if decoded.rules.is_empty() {
+        note_empty_group(store, parent, &mut out)?;
+        return Ok(out);
+    }
     let mut seen: HashSet<RefU64> = out.members.iter().map(ResolvedMember::element).collect();
     let mut unsupported: Vec<String> = Vec::new();
-    // 本次规则一共算出几个成员（去重后）。用来判「规则完整解出但一个都没命中」——
-    // 那种情况必须出一条 `scosel_no_match`，否则前端看到的就是「0 行 + 无原因」的静默空转。
+    // 统计规则求值器原始命中的元素数（在 `seen.insert` 去重之前累计）：
+    // 若规则命中恰好全部与存储 GPITEM 重叠，规则本身确实命中了，不应误报 `scosel_no_match`。
     let mut rule_hits = 0usize;
     for rule in &decoded.rules {
         let outcome = evaluate(rule, scope);
         for issue in &outcome.unsupported {
             unsupported.push(format!("{:?}: {}", issue.kind, issue.detail));
         }
+        rule_hits += outcome.members.len();
         for refno in outcome.members {
             if seen.insert(refno) {
-                rule_hits += 1;
                 out.members.push(ResolvedMember::Rule { element: refno });
             }
         }
@@ -484,6 +501,8 @@ pub(crate) mod fake_store {
         elements: HashMap<RefU64, (&'static str, Vec<RefU64>, Option<RefU64>)>,
         /// 显式 int 数组属性（只有 `SCOSEL` 用得上），按属性名存原字。
         int_arrays: HashMap<(RefU64, String), Vec<i32>>,
+        /// 存在但非整数数组的显式属性（模拟非 `IntArray`/`RawWords` 的异常 `SCOSEL`）。
+        non_array_attrs: HashSet<(RefU64, String)>,
         /// 这些高位字的库不在 MDB，指过去回 `DbNotInMdb`；其余缺失回 `NoSuchElement`。
         pub(crate) foreign: HashSet<u32>,
     }
@@ -500,8 +519,18 @@ pub(crate) mod fake_store {
 
         /// 给元素挂一段 `SCOSEL` 原字（夹具里的规则组用）。
         pub(crate) fn scosel(&mut self, refno: RefU64, words: &[i32]) {
+            self.non_array_attrs
+                .remove(&(refno, GROUP_RULE_ATTRIBUTE.to_string()));
             self.int_arrays
                 .insert((refno, GROUP_RULE_ATTRIBUTE.to_string()), words.to_vec());
+        }
+
+        /// 模拟 `SCOSEL` 属性存在但存储类型不是数组（触发 `DirectStoreError::Extract`）。
+        pub(crate) fn scosel_non_array(&mut self, refno: RefU64) {
+            self.int_arrays
+                .remove(&(refno, GROUP_RULE_ATTRIBUTE.to_string()));
+            self.non_array_attrs
+                .insert((refno, GROUP_RULE_ATTRIBUTE.to_string()));
         }
 
         fn missing(&self, refno: RefU64) -> DirectStoreError {
@@ -556,6 +585,12 @@ pub(crate) mod fake_store {
             // 元素在但没这个属性才回 `None`。
             if !self.elements.contains_key(&refno) {
                 return Err(self.missing(refno));
+            }
+            if self.non_array_attrs.contains(&(refno, attr.to_string())) {
+                return Err(DirectStoreError::Extract {
+                    refno: refno.to_string(),
+                    detail: format!("属性 {attr} 存在但不是整数数组"),
+                });
             }
             Ok(self.int_arrays.get(&(refno, attr.to_string())).cloned())
         }
@@ -787,8 +822,7 @@ mod tests {
     /// 逐字照 `library/scosel-semantics.md` §2 的 35 字真实样本，只换文本。
     fn zone_rule_words(text: &str) -> Vec<i32> {
         use super::super::scosel::{
-            OP_ATTR_QUALIFIER, OP_ATTRIBUTE_ID, OP_CLASS, OP_FILTER, OP_RULE_GROUP, OP_STR_EQ,
-            OP_TEXT,
+            OP_ATTR_OF, OP_ATTRIBUTE_ID, OP_CLASS, OP_FILTER, OP_RULE_GROUP, OP_STR_EQ, OP_TEXT,
         };
         let chars: Vec<i32> = text.chars().map(|c| c as i32).collect();
         let mut words = vec![
@@ -810,7 +844,7 @@ mod tests {
             120,
             0,
             // 1602,4,2,<ZONE>,6,1701
-            OP_ATTR_QUALIFIER,
+            OP_ATTR_OF,
             4,
             2,
             ZONE_HASH as i32,
@@ -1246,6 +1280,87 @@ mod tests {
         assert!(
             index.parents_of(r(1, 3)).is_empty(),
             "规则成员没有经由的 GPITEM，反查表不该给它编一条"
+        );
+    }
+
+    /// P1-1：非数组类型的 `SCOSEL` 不得被吞成空规则组，必须记 `scosel_eval_failed`。
+    #[test]
+    fn a_non_array_scosel_reports_scosel_eval_failed_instead_of_empty() {
+        let mut store = sample();
+        store.add(r(2, 11), "GPSET", &[]);
+        store.scosel_non_array(r(2, 11));
+        let scope = RuleScope::default();
+        let _on = crate::options::GroupScoselOverride::set(true);
+        let resolved = resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap();
+        assert!(resolved.members.is_empty());
+        assert_eq!(
+            resolved
+                .unresolved
+                .iter()
+                .map(|slot| slot.reason.as_str())
+                .collect::<Vec<_>>(),
+            vec!["scosel_eval_failed"],
+            "SCOSEL 属性存在但非数组时必须报 scosel_eval_failed，不能走 group_empty"
+        );
+    }
+
+    /// P1-2：规则命中恰好全部与存储 GPITEM 重叠时，规则本身确实命中了，不误报 `scosel_no_match`。
+    #[test]
+    fn rule_hits_fully_overlapping_stored_gpitems_do_not_report_scosel_no_match() {
+        let mut store = sample();
+        // 存储 GPITEM 2/12 已收录 ZONE 1/3，规则也只命中 ZONE 1/3。
+        store.add(r(2, 11), "GPSET", &[r(2, 12)]);
+        store.scosel(r(2, 11), &zone_rule_words("AREA01PIPE"));
+        let scope = RuleScope::default()
+            .with_text("AREA01PIPE", &[r(1, 3)])
+            .with_noun(ZONE_HASH, &[r(1, 3)]);
+        let _on = crate::options::GroupScoselOverride::set(true);
+        let resolved = resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap();
+        assert_eq!(
+            resolved.members,
+            vec![ResolvedMember::Reference {
+                via: r(2, 12),
+                target: r(1, 3),
+            }],
+            "存储成员优先保留且不重复"
+        );
+        assert!(
+            resolved.unresolved.is_empty(),
+            "规则命中全部与存储成员重叠时不该误报 scosel_no_match：{:?}",
+            resolved.unresolved
+        );
+    }
+
+    /// P1-2：合法解码但 `decoded.rules` 为空（如 `encode(&Scosel::default())`）走 `note_empty_group`，
+    /// 不误报 `scosel_no_match`。
+    #[test]
+    fn a_decoded_scosel_with_no_rules_reports_group_empty_not_scosel_no_match() {
+        let empty_rules_words = super::super::scosel::encode(&super::super::scosel::Scosel::default());
+        let mut store = sample();
+        store.add(r(2, 11), "GPSET", &[]);
+        store.scosel(r(2, 11), &empty_rules_words);
+        let scope = RuleScope::default();
+        let _on = crate::options::GroupScoselOverride::set(true);
+        let resolved = resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap();
+        assert!(resolved.members.is_empty());
+        assert_eq!(
+            resolved
+                .unresolved
+                .iter()
+                .map(|slot| slot.reason.as_str())
+                .collect::<Vec<_>>(),
+            vec!["group_empty"],
+            "无存储成员且 decoded.rules 为空时应报 group_empty 而非 scosel_no_match"
+        );
+
+        // 有存储成员时，decoded.rules 为空既不报 group_empty 也不报 scosel_no_match。
+        store.add(r(2, 11), "GPSET", &[r(2, 12)]);
+        let resolved = resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap();
+        assert_eq!(resolved.members.len(), 1);
+        assert!(
+            resolved.unresolved.is_empty(),
+            "有存储成员且 decoded.rules 为空不应出任何坏槽：{:?}",
+            resolved.unresolved
         );
     }
 }
