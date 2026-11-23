@@ -3418,6 +3418,9 @@ mod tests {
         assert!(should_exclude_file(Path::new("system.sys")));
         assert!(should_exclude_file(Path::new("temp.tmp")));
         assert!(should_exclude_file(Path::new("backup.bak")));
+        assert!(should_exclude_file(Path::new("ams7334_0001.incoming")));
+        assert!(should_exclude_file(Path::new("ams7334_0001.bak.s12")));
+        assert!(should_exclude_file(Path::new("ams7334_0001.bak.1700000000")));
         assert!(should_exclude_file(Path::new("debug.log")));
         assert!(should_exclude_file(Path::new("cache.cache")));
 
@@ -4755,6 +4758,16 @@ fn should_exclude_file(file_path: &std::path::Path) -> bool {
                     log::debug!("排除文件（系统文件）: {:?}", file_path);
                     return true;
                 }
+            }
+
+            // 中继落盘的临时文件：`.incoming` 与 `.bak.*`（`name.bak.s12` 的扩展名不是 bak，
+            // 上面的扩展名黑名单挡不住）。正式库文件没有这些后缀。
+            if name_lower.ends_with(".incoming")
+                || name_lower.ends_with(".bak")
+                || name_lower.contains(".bak.")
+            {
+                log::debug!("排除文件（中继落盘临时文件）: {:?}", file_path);
+                return true;
             }
 
             // 排除以点开头的隐藏文件（Unix风格）
@@ -7664,7 +7677,7 @@ impl AiosDBManager {
                 }
 
                 // 只有开启MQTT功能时，才需要初始化压缩数据包用于异地同步
-                #[cfg(feature = "mqtt")]
+                #[cfg(all(feature = "mqtt", not(feature = "collab_relay")))]
                 if ensure_archives {
                     use crate::data_interface::sync_publisher::SyncPublisher;
                     if let Err(e) = SyncPublisher::ensure_archive(&path.to_path_buf()).await {
@@ -8677,7 +8690,7 @@ impl AiosDBManager {
             }
 
             // 只有开启MQTT功能时，才需要初始化压缩数据包用于异地同步
-            #[cfg(feature = "mqtt")]
+            #[cfg(all(feature = "mqtt", not(feature = "collab_relay")))]
             if ensure_archives {
                 use crate::data_interface::sync_publisher::SyncPublisher;
                 if let Err(e) = SyncPublisher::ensure_archive(&path.to_path_buf()).await {
