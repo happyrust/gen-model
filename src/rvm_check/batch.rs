@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     FusedCompare, RunInput, RunSpec, RvmCounts, RvmMismatch, RvmVerdict, driver_with_grace,
     evidence_text, export_e3d, export_macro, generate_ours_scoped, prepare_connection, redact,
-    resolve_node, tail, verdict_message,
+    resolve_node, tail, verdict_message, verdict_message_with_root,
 };
 use crate::data_interface::direct_tree::DirectTreeService;
 
@@ -2266,7 +2266,11 @@ fn process_root(
                 .mismatch();
             }
             let verdict = judgement.verdict;
-            record.message = verdict_message(verdict, &judgement.counts);
+            record.message = verdict_message_with_root(
+                verdict,
+                &judgement.counts,
+                judgement.root_name_mismatch.as_deref(),
+            );
             record.status = match verdict {
                 RvmVerdict::Pass if judgement.counts.both == 0 => status::EMPTY,
                 RvmVerdict::Pass => status::PASS,
@@ -4137,6 +4141,7 @@ mod tests {
             counts: RvmCounts::default(),
             mismatches: vec![off("/A"), off("/B")],
             centreline_only_baseline: vec!["SNOD 1 of SCTN /S".to_string()],
+            root_name_mismatch: None,
         };
         std::fs::write(
             dir.join("judgement.json"),

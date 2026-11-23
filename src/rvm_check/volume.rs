@@ -1847,6 +1847,7 @@ mod tests {
             aabb_from_snapshot: 0,
             dbnum: None,
             root_name: None,
+            root_name_mismatch: None,
             export_scope: Some("rvm".to_string()),
             baseline_members: Some(7),
             baseline_geometries: Some(7),
