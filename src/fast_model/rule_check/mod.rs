@@ -56,19 +56,30 @@ pub enum InsulationFilter {
     InsulatedOnly,
 }
 
+/// 物项名称/编码过滤谓词（大小写不敏感）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamePredicate {
+    /// 不按名称/编码过滤。
+    Any,
+    /// 仅匹配元素 `NAME`（避免单字符如 `"E"` 误命中 `SPREF` 中的 `"SPEC"`）。
+    NameContains(&'static str),
+    /// 匹配元素 `NAME` / `SPREF` / `STEXT` / `DESC` 任一字段（用于 `CPK00492`、`ZV`、`VAF`、`VAI` 等）。
+    NameOrSpecContains(&'static str),
+}
+
 /// 一侧物项集的识别式。
 /// - `nouns`：noun 白名单；
 /// - `include_tube_union`：把 `tubi_relate` 的按 BRAN 合并盒并进集合；
 /// - `insulation_filter`：按 `INSU` 过滤裸管 / 隔热层管；
 /// - `expand_by_insulation`：按 `INSU` 厚度（mm）外扩 AABB，模拟隔热层外表面；
-/// - `name_contains`：按 `NAME` / `SPREF` / `STEXT` / `DESC` 大小写不敏感匹配物项编码（如喷头 `CPK00492`）。
+/// - `name_predicate`：名称/编码匹配谓词。
 #[derive(Debug, Clone, Copy)]
 pub struct SetSpec {
     pub nouns: &'static [&'static str],
     pub include_tube_union: bool,
     pub insulation_filter: InsulationFilter,
     pub expand_by_insulation: bool,
-    pub name_contains: Option<&'static str>,
+    pub name_predicate: NamePredicate,
 }
 
 impl SetSpec {
@@ -78,16 +89,17 @@ impl SetSpec {
             include_tube_union,
             insulation_filter: InsulationFilter::Any,
             expand_by_insulation: false,
-            name_contains: None,
+            name_predicate: NamePredicate::Any,
         }
     }
 }
 
-/// 目标物项集：独立识别式，或与源集相同（物项互检类规则）。
+/// 目标物项集：独立识别式、与源集相同，或全空间树任意其他物项（用于风机/执行机构净距）。
 #[derive(Debug, Clone, Copy)]
 pub enum TargetSpec {
     Set(SetSpec),
     SameAsSource,
+    AnyOther,
 }
 
 /// 距离度量口径。
@@ -101,14 +113,23 @@ pub enum MeasureMode {
     VerticalBelow,
 }
 
-/// 阈值比较方向：`Gt`（实测 ≤ 阈值违规）、`Gte`（实测 < 阈值违规）、`Lte`、`Eq`、`Range`（闭区间 `[min, max]`）。
+/// 阈值比较方向：`Gt`、`Gte`、`Lte`、`Eq`、`Range`（闭区间）与 `OneOf`（离散允许值集合）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CmpOp {
     Gt,
     Gte,
     Lte,
-    Eq { tol_mm: f64 },
-    Range { min_mm: f64, max_mm: f64 },
+    Eq {
+        tol_mm: f64,
+    },
+    Range {
+        min_mm: f64,
+        max_mm: f64,
+    },
+    OneOf {
+        values_mm: &'static [f64],
+        tol_mm: f64,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -176,6 +197,31 @@ const WELD_NOUNS: &[&str] = &["WELD"];
 /// 支吊架类元件 noun（水工#2-1）。
 const SUPPORT_NOUNS: &[&str] = &["SUPP", "HANG", "HANGER", "ANCI", "REST", "ATTA", "FIXI"];
 
+/// 通风排风口/风口 noun（通风#5）。
+const GRIL_NOUNS: &[&str] = &["GRIL"];
+
+/// 防火阀 / 风阀 noun（通风#7 / #9）。
+const DAMP_NOUNS: &[&str] = &["DAMP"];
+
+/// 防火阀与电动隔离阀（通风#14 / #15：DAMP 或 VALV，再经 VAF/VAI 关键字筛选）。
+const DAMPER_VALVE_NOUNS: &[&str] = &["DAMP", "VALV"];
+
+/// 孔洞类元件 noun（通风#9 / #10）。
+const OPENING_NOUNS: &[&str] = &["HOLE", "OPEN", "SLH", "FITT", "FIXI", "NBOX", "NCYL"];
+
+/// 管道与风管合集（通风#10 管道与孔洞四周净距）。
+const PIPE_AND_DUCT_NOUNS: &[&str] = &[
+    "TUBE", "ELBO", "BEND", "TEE", "REDU", "OLET", "CAP", "WELD", "PCOM", "SPBL", "FLAN", "FLANGE",
+    "FLBI", "VALV", "GASK", "ATTA", "VTEX", "FIXI", "SEAM", "SCOM", "STRT", "TAPE", "TRNS", "BRCO",
+    "OFST", "THRE", "MESH",
+];
+
+/// 设备 noun（通风#12 风机：含 ZV 关键字的 EQUI/EQUIP）。
+const EQUI_NOUNS: &[&str] = &["EQUI", "EQUIP"];
+
+/// 通风#7 防火阀允许入墙距离（mm）。
+const FIRE_DAMPER_WALL_DIST_MM: &[f64] = &[175.0, 225.0];
+
 /// 内置规则表：新规则在这里加一行，执行器不用动。
 pub static RULES: &[RuleSpec] = &[
     RuleSpec {
@@ -203,7 +249,7 @@ pub static RULES: &[RuleSpec] = &[
             include_tube_union: true,
             insulation_filter: InsulationFilter::Any,
             expand_by_insulation: true,
-            name_contains: None,
+            name_predicate: NamePredicate::Any,
         },
         target: TargetSpec::SameAsSource,
         measure: MeasureMode::Surface3D,
@@ -223,7 +269,7 @@ pub static RULES: &[RuleSpec] = &[
             include_tube_union: true,
             insulation_filter: InsulationFilter::BareOnly,
             expand_by_insulation: false,
-            name_contains: None,
+            name_predicate: NamePredicate::Any,
         },
         target: TargetSpec::Set(SetSpec::basic(FLANGE_NOUNS, false)),
         measure: MeasureMode::Surface3D,
@@ -243,7 +289,7 @@ pub static RULES: &[RuleSpec] = &[
             include_tube_union: true,
             insulation_filter: InsulationFilter::Any,
             expand_by_insulation: true,
-            name_contains: None,
+            name_predicate: NamePredicate::Any,
         },
         target: TargetSpec::Set(SetSpec::basic(STRUCTURE_NOUNS, false)),
         measure: MeasureMode::Surface3D,
@@ -277,7 +323,7 @@ pub static RULES: &[RuleSpec] = &[
             include_tube_union: true,
             insulation_filter: InsulationFilter::BareOnly,
             expand_by_insulation: false,
-            name_contains: None,
+            name_predicate: NamePredicate::Any,
         },
         target: TargetSpec::SameAsSource,
         measure: MeasureMode::Surface3D,
@@ -297,14 +343,14 @@ pub static RULES: &[RuleSpec] = &[
             include_tube_union: true,
             insulation_filter: InsulationFilter::InsulatedOnly,
             expand_by_insulation: true,
-            name_contains: None,
+            name_predicate: NamePredicate::Any,
         },
         target: TargetSpec::Set(SetSpec {
             nouns: PIPE_BODY_NOUNS,
             include_tube_union: true,
             insulation_filter: InsulationFilter::Any,
             expand_by_insulation: true,
-            name_contains: None,
+            name_predicate: NamePredicate::Any,
         }),
         measure: MeasureMode::Surface3D,
         threshold_mm: 50.0,
@@ -365,7 +411,7 @@ pub static RULES: &[RuleSpec] = &[
             include_tube_union: false,
             insulation_filter: InsulationFilter::Any,
             expand_by_insulation: false,
-            name_contains: Some("CPK00492"),
+            name_predicate: NamePredicate::NameOrSpecContains("CPK00492"),
         },
         target: TargetSpec::Set(SetSpec::basic(WALL_NOUNS, false)),
         measure: MeasureMode::Surface3D,
@@ -385,7 +431,7 @@ pub static RULES: &[RuleSpec] = &[
             include_tube_union: false,
             insulation_filter: InsulationFilter::Any,
             expand_by_insulation: false,
-            name_contains: Some("CPK00492"),
+            name_predicate: NamePredicate::NameOrSpecContains("CPK00492"),
         },
         target: TargetSpec::Set(SetSpec::basic(FLOOR_NOUNS, false)),
         measure: MeasureMode::VerticalAbove { search_mm: 5000.0 },
@@ -408,13 +454,138 @@ pub static RULES: &[RuleSpec] = &[
             include_tube_union: true,
             insulation_filter: InsulationFilter::Any,
             expand_by_insulation: true,
-            name_contains: None,
+            name_predicate: NamePredicate::Any,
         },
         target: TargetSpec::Set(SetSpec::basic(FLOOR_NOUNS, false)),
         measure: MeasureMode::VerticalBelow,
         threshold_mm: 200.0,
         op: CmpOp::Gte,
         exclude_same_bran: false,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "hvac-005",
+        issue: 291,
+        discipline: "通风",
+        title: "蓄电池间排风口（字符 E）上边缘与上层楼板距离",
+        requirement: "≤100 mm",
+        source: SetSpec {
+            nouns: GRIL_NOUNS,
+            include_tube_union: false,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::NameContains("E"),
+        },
+        target: TargetSpec::Set(SetSpec::basic(FLOOR_NOUNS, false)),
+        measure: MeasureMode::VerticalAbove { search_mm: 5000.0 },
+        threshold_mm: 100.0,
+        op: CmpOp::Lte,
+        exclude_same_bran: false,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "hvac-007",
+        issue: 293,
+        discipline: "通风",
+        title: "防火阀入墙距离",
+        requirement: "=175 或 225 mm",
+        source: SetSpec::basic(DAMP_NOUNS, false),
+        target: TargetSpec::Set(SetSpec::basic(WALL_NOUNS, false)),
+        measure: MeasureMode::Surface3D,
+        threshold_mm: 175.0,
+        op: CmpOp::OneOf {
+            values_mm: FIRE_DAMPER_WALL_DIST_MM,
+            tol_mm: 5.0,
+        },
+        exclude_same_bran: false,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "hvac-009",
+        issue: 295,
+        discipline: "通风",
+        title: "防火阀与孔洞四周净距",
+        requirement: "≥150 mm",
+        source: SetSpec::basic(DAMP_NOUNS, false),
+        target: TargetSpec::Set(SetSpec::basic(OPENING_NOUNS, false)),
+        measure: MeasureMode::Surface3D,
+        threshold_mm: 150.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: false,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "hvac-010",
+        issue: 296,
+        discipline: "通风",
+        title: "管道与孔洞四周净距",
+        requirement: "≥100 mm",
+        source: SetSpec::basic(PIPE_AND_DUCT_NOUNS, true),
+        target: TargetSpec::Set(SetSpec::basic(OPENING_NOUNS, false)),
+        measure: MeasureMode::Surface3D,
+        threshold_mm: 100.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: false,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "hvac-012",
+        issue: 298,
+        discipline: "通风",
+        title: "风机与其他物项净距",
+        requirement: "≥800 mm",
+        source: SetSpec {
+            nouns: EQUI_NOUNS,
+            include_tube_union: false,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::NameOrSpecContains("ZV"),
+        },
+        target: TargetSpec::AnyOther,
+        measure: MeasureMode::Surface3D,
+        threshold_mm: 800.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: false,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "hvac-014",
+        issue: 299,
+        discipline: "通风",
+        title: "防火阀（VAF）执行机构侧与其他物项净距",
+        requirement: "≥350 mm",
+        source: SetSpec {
+            nouns: DAMPER_VALVE_NOUNS,
+            include_tube_union: false,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::NameOrSpecContains("VAF"),
+        },
+        target: TargetSpec::AnyOther,
+        measure: MeasureMode::Surface3D,
+        threshold_mm: 350.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: true,
+        dedup_pairs: false,
+    },
+    RuleSpec {
+        id: "hvac-015",
+        issue: 300,
+        discipline: "通风",
+        title: "电动隔离阀（VAI）执行机构侧与其他物项净距",
+        requirement: "≥700 mm",
+        source: SetSpec {
+            nouns: DAMPER_VALVE_NOUNS,
+            include_tube_union: false,
+            insulation_filter: InsulationFilter::Any,
+            expand_by_insulation: false,
+            name_predicate: NamePredicate::NameOrSpecContains("VAI"),
+        },
+        target: TargetSpec::AnyOther,
+        measure: MeasureMode::Surface3D,
+        threshold_mm: 700.0,
+        op: CmpOp::Gte,
+        exclude_same_bran: true,
         dedup_pairs: false,
     },
 ];
@@ -531,13 +702,13 @@ fn expand(aabb: &Aabb, d: f32) -> Aabb {
     Aabb::new(aabb.mins - Vector::repeat(d), aabb.maxs + Vector::repeat(d))
 }
 
-fn collect_tree_entries(tree: &AccelerationTree, nouns: &HashSet<String>) -> Vec<Item> {
+fn collect_tree_entries(tree: &AccelerationTree, nouns: Option<&HashSet<String>>) -> Vec<Item> {
     let probe = Aabb::new(
         Point::new(-WORLD_EXTENT, -WORLD_EXTENT, -WORLD_EXTENT),
         Point::new(WORLD_EXTENT, WORLD_EXTENT, WORLD_EXTENT),
     );
     tree.locate_intersecting_bounds(&probe)
-        .filter(|e| nouns.contains(e.noun.as_str()))
+        .filter(|e| nouns.is_none_or(|set| set.contains(e.noun.as_str())))
         .map(|e| Item {
             refno: e.refno,
             noun: e.noun.clone(),
@@ -547,15 +718,20 @@ fn collect_tree_entries(tree: &AccelerationTree, nouns: &HashSet<String>) -> Vec
         .collect()
 }
 
-fn all_nouns(rules: &[&'static RuleSpec]) -> HashSet<String> {
+/// 返回本批规则需要捞取的 noun 白名单；任一规则含 `TargetSpec::AnyOther` 时返回 `None`（全量捞取）。
+fn all_nouns(rules: &[&'static RuleSpec]) -> Option<HashSet<String>> {
     let mut set = HashSet::new();
     for rule in rules {
         set.extend(rule.source.nouns.iter().map(|s| s.to_string()));
-        if let TargetSpec::Set(target) = rule.target {
-            set.extend(target.nouns.iter().map(|s| s.to_string()));
+        match rule.target {
+            TargetSpec::Set(target) => {
+                set.extend(target.nouns.iter().map(|s| s.to_string()));
+            }
+            TargetSpec::AnyOther => return None,
+            TargetSpec::SameAsSource => {}
         }
     }
-    set
+    Some(set)
 }
 
 fn bran_of(item: &Item, attrs: &dyn ElementAttributes) -> Option<RefU64> {
@@ -579,6 +755,7 @@ fn passes(op: CmpOp, measured: f32, threshold: f64) -> bool {
         CmpOp::Lte => m <= threshold,
         CmpOp::Eq { tol_mm } => (m - threshold).abs() <= tol_mm,
         CmpOp::Range { min_mm, max_mm } => m >= min_mm && m <= max_mm,
+        CmpOp::OneOf { values_mm, tol_mm } => values_mm.iter().any(|&v| (m - v).abs() <= tol_mm),
     }
 }
 
@@ -592,6 +769,18 @@ fn margin_for(op: CmpOp, measured: f32, threshold: f64) -> f32 {
             } else {
                 0.0
             }
+        }
+        CmpOp::OneOf { values_mm, .. } => {
+            let nearest = values_mm
+                .iter()
+                .copied()
+                .min_by(|a, b| {
+                    ((measured as f64) - *a)
+                        .abs()
+                        .total_cmp(&((measured as f64) - *b).abs())
+                })
+                .unwrap_or(threshold);
+            measured - nearest as f32
         }
         _ => measured - threshold as f32,
     }
@@ -633,22 +822,38 @@ fn measure_clearance(mode: MeasureMode, source: &Aabb, target: &Aabb) -> Option<
     }
 }
 
-fn matches_name_keyword(refno: RefU64, needle_upper: &str, attrs: &dyn ElementAttributes) -> bool {
-    if attrs
-        .name_of(refno)
-        .is_some_and(|n| n.to_ascii_uppercase().contains(needle_upper))
-    {
-        return true;
-    }
-    for key in ["SPREF", "STEXT", "DESC"] {
-        if attrs
-            .attr_string_of(refno, key)
-            .is_some_and(|v| v.to_ascii_uppercase().contains(needle_upper))
-        {
-            return true;
+fn matches_name_predicate(
+    refno: RefU64,
+    predicate: NamePredicate,
+    attrs: &dyn ElementAttributes,
+) -> bool {
+    match predicate {
+        NamePredicate::Any => true,
+        NamePredicate::NameContains(needle) => {
+            let upper = needle.to_ascii_uppercase();
+            attrs
+                .name_of(refno)
+                .is_some_and(|n| n.to_ascii_uppercase().contains(&upper))
+        }
+        NamePredicate::NameOrSpecContains(needle) => {
+            let upper = needle.to_ascii_uppercase();
+            if attrs
+                .name_of(refno)
+                .is_some_and(|n| n.to_ascii_uppercase().contains(&upper))
+            {
+                return true;
+            }
+            for key in ["SPREF", "STEXT", "DESC"] {
+                if attrs
+                    .attr_string_of(refno, key)
+                    .is_some_and(|v| v.to_ascii_uppercase().contains(&upper))
+                {
+                    return true;
+                }
+            }
+            false
         }
     }
-    false
 }
 
 /// 解析 `INSU` 属性里的隔热层厚度（mm）；空串、0、非数值（如 `NONE`）返回 `None`。
@@ -704,16 +909,13 @@ fn collect_set_items(
     }
     if spec.insulation_filter == InsulationFilter::Any
         && !spec.expand_by_insulation
-        && spec.name_contains.is_none()
+        && spec.name_predicate == NamePredicate::Any
     {
         return items;
     }
-    let needle_upper = spec.name_contains.map(str::to_ascii_uppercase);
     let mut filtered = Vec::with_capacity(items.len());
     for mut item in items {
-        if let Some(ref needle) = needle_upper
-            && !matches_name_keyword(item.refno, needle, attrs)
-        {
+        if !matches_name_predicate(item.refno, spec.name_predicate, attrs) {
             continue;
         }
         if spec.insulation_filter != InsulationFilter::Any || spec.expand_by_insulation {
@@ -746,6 +948,16 @@ fn evaluate(
     let target_items = match &rule.target {
         TargetSpec::Set(spec) => collect_set_items(spec, entries, tubes, attrs),
         TargetSpec::SameAsSource => source.clone(),
+        TargetSpec::AnyOther => {
+            let mut all = entries.to_vec();
+            all.extend(tubes.iter().map(|(&refno, &aabb)| Item {
+                refno,
+                noun: "TUBI".to_string(),
+                aabb,
+                bran_hint: Some(refno),
+            }));
+            all
+        }
     };
     let target_tree = AccelerationTree::load(
         target_items
@@ -758,11 +970,14 @@ fn evaluate(
             .collect(),
     );
 
-    // 严格大于（`Gt`）时探针外扩微量余量，保证恰好等于阈值的目标也能被 R* 树捞出判违规。
+    // 严格大于（`Gt`）时探针外扩微量余量；`OneOf` 离散值规则外扩 500 mm 以便捞出偏离目标。
     let threshold_f32 = rule.threshold_mm as f32;
     let probe_r = match rule.op {
         CmpOp::Gt => threshold_f32 + 1.0e-3,
         CmpOp::Range { max_mm, .. } => max_mm as f32 + 1.0e-3,
+        CmpOp::OneOf { values_mm, .. } => {
+            values_mm.iter().copied().fold(0.0f64, f64::max) as f32 + 500.0
+        }
         _ => threshold_f32,
     };
     let mut violations: Vec<ViolationJson> = Vec::new();
@@ -866,7 +1081,8 @@ pub async fn run(ids: Option<Vec<String>>, attrs: Arc<dyn ElementAttributes>) ->
         let tree = GLOBAL_AABB_TREE.read().await;
         let state = spatial_state::current_state();
         let entries = if state.is_ready() {
-            collect_tree_entries(&tree, &all_nouns(&rules))
+            let nouns = all_nouns(&rules);
+            collect_tree_entries(&tree, nouns.as_ref())
         } else {
             Vec::new()
         };
@@ -876,10 +1092,11 @@ pub async fn run(ids: Option<Vec<String>>, attrs: Arc<dyn ElementAttributes>) ->
         warnings.push(format!("空间树未就绪（{tree_state}），结果为空"));
     }
 
-    // 隐式管身并集盒：仅当本批规则任一侧需要时读库。
+    // 隐式管身并集盒：任一规则的源、目标或全物项对撞需要时读库。
     let need_tube = rules.iter().any(|r| {
         r.source.include_tube_union
             || matches!(r.target, TargetSpec::Set(spec) if spec.include_tube_union)
+            || matches!(r.target, TargetSpec::AnyOther)
     });
     let tubes = if need_tube {
         match spatial_tube_index::read_from(&SUL_DB).await {
@@ -1307,5 +1524,120 @@ mod tests {
         assert_eq!(res.violations[0].source.refno, RefU64(1));
         assert_eq!(res.violations[0].target.refno, RefU64(10));
         assert!((res.violations[0].measured_mm - 150.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn hvac_005_battery_exhaust_grille_e_to_upper_slab_lte_100mm() {
+        let rule = select_rules(Some(&["hvac-005".to_string()])).0[0];
+        let mut stub = attrs();
+        stub.names.insert(RefU64(1), "/1DVL-GRIL-E01".to_string());
+        stub.names.insert(RefU64(2), "/1DVL-GRIL-E02".to_string());
+        // 送风口名不含 E，即使 SPREF 含 "SPEC" 也不得误匹配
+        stub.names.insert(RefU64(3), "/1DVL-GRIL-S01".to_string());
+        stub.attrs
+            .insert((RefU64(3), "SPREF"), "/SPEC/GRIL-SUPPLY".to_string());
+
+        let entries = entries_of(&[
+            bbox(1, "GRIL", [0.0, 0.0, 2820.0], [100.0, 100.0, 2920.0]), // 距上板底 80 mm ≤ 100 → 通过
+            bbox(2, "GRIL", [200.0, 0.0, 2750.0], [300.0, 100.0, 2850.0]), // 距上板底 150 mm > 100 → 违规
+            bbox(3, "GRIL", [400.0, 0.0, 2700.0], [500.0, 100.0, 2800.0]), // 非排风口 → 过滤
+            bbox(
+                10,
+                "FLOOR",
+                [-100.0, -100.0, 3000.0],
+                [600.0, 200.0, 3200.0],
+            ),
+        ]);
+        let res = evaluate(rule, &entries, &HashMap::new(), &stub);
+        assert_eq!(res.source_items, 2);
+        assert_eq!(res.violation_total, 1);
+        assert_eq!(res.violations[0].source.refno, RefU64(2));
+        assert!((res.violations[0].measured_mm - 150.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn hvac_007_fire_damper_wall_distance_accepts_175_and_225_flags_others() {
+        let rule = select_rules(Some(&["hvac-007".to_string()])).0[0];
+        let entries = entries_of(&[
+            bbox(1, "DAMP", [0.0, 0.0, 0.0], [50.0, 50.0, 50.0]), // 距墙 175 mm → 通过
+            bbox(10, "WALL", [225.0, -50.0, 0.0], [250.0, 100.0, 1000.0]),
+            bbox(2, "DAMP", [0.0, 500.0, 0.0], [50.0, 550.0, 50.0]), // 距墙 225 mm → 通过
+            bbox(11, "WALL", [275.0, 450.0, 0.0], [300.0, 600.0, 1000.0]),
+            bbox(3, "DAMP", [0.0, 1000.0, 0.0], [50.0, 1050.0, 50.0]), // 距墙 200 mm ≠ 175/225 → 违规
+            bbox(12, "WALL", [250.0, 950.0, 0.0], [275.0, 1100.0, 1000.0]),
+        ]);
+        let res = evaluate(rule, &entries, &HashMap::new(), &attrs());
+        assert_eq!(res.violation_total, 1);
+        assert_eq!(res.violations[0].source.refno, RefU64(3));
+        assert!((res.violations[0].measured_mm - 200.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn hvac_009_and_hvac_010_clearances_to_openings() {
+        let damp_rule = select_rules(Some(&["hvac-009".to_string()])).0[0];
+        let pipe_rule = select_rules(Some(&["hvac-010".to_string()])).0[0];
+
+        let damp_entries = entries_of(&[
+            bbox(1, "DAMP", [0.0, 0.0, 0.0], [50.0, 50.0, 50.0]),
+            bbox(2, "HOLE", [170.0, 0.0, 0.0], [200.0, 50.0, 50.0]), // 120 mm < 150 → 违规
+            bbox(3, "DAMP", [0.0, 400.0, 0.0], [50.0, 450.0, 50.0]),
+            bbox(4, "HOLE", [210.0, 400.0, 0.0], [240.0, 450.0, 50.0]), // 160 mm ≥ 150 → 通过
+        ]);
+        let damp_res = evaluate(damp_rule, &damp_entries, &HashMap::new(), &attrs());
+        assert_eq!(damp_res.violation_total, 1);
+        assert_eq!(damp_res.violations[0].source.refno, RefU64(1));
+
+        let duct_entries = entries_of(&[
+            bbox(1, "STRT", [0.0, 0.0, 0.0], [50.0, 50.0, 50.0]),
+            bbox(2, "OPEN", [130.0, 0.0, 0.0], [160.0, 50.0, 50.0]), // 80 mm < 100 → 违规
+            bbox(3, "TUBE", [0.0, 400.0, 0.0], [50.0, 450.0, 50.0]),
+            bbox(4, "OPEN", [160.0, 400.0, 0.0], [190.0, 450.0, 50.0]), // 110 mm ≥ 100 → 通过
+        ]);
+        let duct_res = evaluate(pipe_rule, &duct_entries, &HashMap::new(), &attrs());
+        assert_eq!(duct_res.violation_total, 1);
+        assert_eq!(duct_res.violations[0].source.refno, RefU64(1));
+    }
+
+    #[test]
+    fn hvac_012_014_015_fan_and_actuator_clearances_against_any_other_item() {
+        let fan_rule = select_rules(Some(&["hvac-012".to_string()])).0[0];
+        let vaf_rule = select_rules(Some(&["hvac-014".to_string()])).0[0];
+        let vai_rule = select_rules(Some(&["hvac-015".to_string()])).0[0];
+
+        let mut stub = attrs();
+        stub.names.insert(RefU64(1), "/1DVL-ZV001".to_string());
+        stub.names.insert(RefU64(2), "/1DVL-PUMP01".to_string()); // 非风机，过滤
+        stub.names.insert(RefU64(3), "/1DVL-VAF-01".to_string());
+        stub.names.insert(RefU64(4), "/1DVL-VAI-01".to_string());
+        stub.brans.insert(RefU64(3), RefU64(8000));
+        stub.brans.insert(RefU64(20), RefU64(8000)); // 与 VAF 同 BRAN 的风管，不误报
+
+        let fan_entries = entries_of(&[
+            bbox(1, "EQUI", [0.0, 0.0, 0.0], [200.0, 200.0, 200.0]),
+            bbox(2, "EQUI", [0.0, 2000.0, 0.0], [200.0, 2200.0, 200.0]),
+            bbox(10, "CTRAY", [800.0, 0.0, 0.0], [850.0, 200.0, 200.0]), // 距风机 600 mm < 800 → 违规
+            bbox(11, "CTRAY", [300.0, 2000.0, 0.0], [350.0, 2200.0, 200.0]), // 距非风机 100 mm，不应触发
+        ]);
+        let fan_res = evaluate(fan_rule, &fan_entries, &HashMap::new(), &stub);
+        assert_eq!(fan_res.source_items, 1);
+        assert_eq!(fan_res.violation_total, 1);
+        assert_eq!(fan_res.violations[0].target.refno, RefU64(10));
+
+        let vaf_entries = entries_of(&[
+            bbox(3, "DAMP", [0.0, 0.0, 0.0], [100.0, 100.0, 100.0]),
+            bbox(20, "STRT", [100.0, 0.0, 0.0], [300.0, 100.0, 100.0]), // 同 BRAN 紧挨着（0 mm）→ 排除
+            bbox(21, "COLU", [0.0, 350.0, 0.0], [100.0, 450.0, 100.0]), // 跨物项 250 mm < 350 → 违规
+        ]);
+        let vaf_res = evaluate(vaf_rule, &vaf_entries, &HashMap::new(), &stub);
+        assert_eq!(vaf_res.violation_total, 1);
+        assert_eq!(vaf_res.violations[0].target.refno, RefU64(21));
+
+        let vai_entries = entries_of(&[
+            bbox(4, "VALV", [0.0, 0.0, 0.0], [100.0, 100.0, 100.0]),
+            bbox(22, "WALL", [0.0, 650.0, 0.0], [100.0, 750.0, 100.0]), // 550 mm < 700 → 违规
+        ]);
+        let vai_res = evaluate(vai_rule, &vai_entries, &HashMap::new(), &stub);
+        assert_eq!(vai_res.violation_total, 1);
+        assert_eq!(vai_res.violations[0].target.refno, RefU64(22));
     }
 }
