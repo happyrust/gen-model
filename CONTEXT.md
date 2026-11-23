@@ -944,3 +944,29 @@ _Avoid_: 校审开关 / 功能开关（它不是配置项，是介质派生的�
 环境变量 `PLANT_REVIEW_ALLOW_EPHEMERAL_STORE=1`：在 `mem` 档下**显式**放行校审域，只给演示 / 联调 / 走查——数据随进程消失，启动横幅每次都继续喊「活不过重启」（`ephemeral_override=true`）。对 `rocksdb` 无意义（不会把它标成「放行来的」）。plant3d-web 开发者用出厂 `mem` 起 gen-model 时校审面表现为 `mock-disabled`，是预期行为，不是故障（d-398 边界）。
 
 _Avoid_: 写进出厂配置或发布包（d-398 明令）、当成「`mem` 下也持久」的办法（要那个得另立决策，不得靠松闸实现）、`AIOS_STORE_MODE`（那是换介质，不是放行）。
+
+## 分组二级层级（Group Secondary Hierarchy）
+
+**分组二级层级 (Group Secondary Hierarchy)**：
+E3D 的现代分组结构 `WORL → GPWL（Group World）→ GPSET（Group Set）→ GPITEM / SCOSEL`：通过次级收录把任意设计元素（可跨库）归进逻辑分组，**不改变目标元素的主 `OWNER` 与几何**，也不拥有模型（`DELETE /model/subtree` 与 `POST /model/generate force=true` 对分组回 `422 group_scope`；增量侧属 `no_model` 零重建）。与传统 `GROU`（`primaryList=false`、走 `GADD`/`GREM` 次级列表；`Core3D.dll` `DB_PseudoOldGroupSEXPND` 仅递归展开 `GROU`/`GPSET`、不含 `GPWL`）是两套独立机制。
+_Avoid_: 把分组当主层级容器、把 `GPWL` 当生成根、对分组用 `add_reference_member`（那是 `GROU` 的路）
+
+**`GPREF` / `GPRFTY`**：
+`GPITEM` 指向目标设计元素的隐式引用槽（`desvir.dat` wide `word_offset=11`、2 字、type 16），支持跨库引用。E3D 命令行 `SITEM`（`Core3D.dll` `DB_PseudoGroupSITEM::getAtt`/`putAtt`）与 `GPREF` 读写同一个隐式槽；只写显式流会让 E3D 与读侧读不到值而静默变空。`GPRFTY` 由 E3D 用来区分引用目标是否为隐含管身 `TUBI`（`TUBI` 与管件共享 refno）。失效或越出当前 MDB 的 `GPREF` 在 E3D 侧经 `isValid()` 静默跳过，在 gen-model 读侧显式记入 `unresolved[]`（`gpref_missing` / `db_not_in_mdb` / `target_missing`）。
+_Avoid_: 把 `GPREF` 当显式流属性、把 `SITEM` 当独立于 `GPREF` 的第二个存储属性
+
+**`SCOSEL` 规则成员 (SCOSEL Rule Membership)**：
+`GPSET` 上存储动态分组规则的 type-20 int 数组 hunk：容器层含版本头 `100016`、`100009` class 段（`100007 <noun_hash>` 是 `ALL <NOUN>` 而非属性 hash）与可选 `100015` 过滤表达式段；表达式层是标准**纯后缀栈机**（`core.dll` `DBE_Attribute::constructFromIntArray` 一次消费 `106` 整段 12 字，`118` 为 UTF-32 码点数组，`402` 为区分大小写且不裁剪尾空格的全串相等）。求值域是当前 MDB 声明范围（`MdbScoselScope`，含所有有文件的元素库，不是全盘全扫也不是仅单库）；展开顺序为存储成员（`GPITEM`）在前、规则成员在后，保序去重（与 `Core3D.dll` `DB_PseudoGroupSMEMB`/`SEXPND` 同口径）。
+_Avoid_: 把 `100007` 当属性 hash、把 `402` 当 `startswith` 或大小写不敏感比较、把 `120` 误认为独立 opcode（在 12 字 `DBE_Attribute` 中它是 `DESC` 的 `end_subscript`）
+
+**`group_scosel` 开关**：
+控制规则成员求值的配置开关（`DbOption.toml` `group_scosel`，默认 `false`，环境变量 `AIOS_GROUP_SCOSEL` 可覆盖）。关着时不读 `SCOSEL`、不建 `MdbScoselScope`、不产出 `rule: true` 行及 `scosel_*` / `group_empty` 坏槽，与 M2 既有契约快照（GPITEM 行带 `"rule": false`，纯规则组 `nodes: []`）逐字相同；开着时才求值并追加规则成员与规则族坏槽（`scosel_eval_failed` / `scosel_unsupported` / `scosel_no_match` / `group_empty`）。
+_Avoid_: 声称「开关关着时 `rule` 键完全不出现」（GPITEM 行在 M2 快照里本就带 `"rule": false`）
+
+**解析视图 (`resolved`)**：
+`GET /api/v1/tree/children?refno=<分组>&resolved=1` 返回的分组展开视图（默认视图为 `"view": "stored"`，直接返回原始成员表）。解析视图把 `GPITEM` 替换成其 `GPREF` 指向的设计元素并在开关开时追加 `SCOSEL` 命中成员，按三键矩阵区分行类型：主链子节点三键不出现；GPITEM 显式成员 `via: <GPITEM>, secondary: true, rule: false`；规则成员 `via: null, secondary: true, rule: true`（`via` 键必须出现）。解析失败的槽位汇总在顶层 `unresolved[]`（空表省略该键），与 `/model/generate` 和 `/model/records` 的分组回执同形。
+_Avoid_: 在规则成员上省略 `via` 键、拿 `via` 渲染规则族/空组坏槽（它们的 `via` 填分组自身 refno）
+
+**二级父节点 (`secondary_parents`)**：
+`GET /api/v1/tree/ancestors` 附带的反查列表：主链 `refnos` 上各级元素被哪些分组经 `GPITEM` 显式收录，每项为 `{ member, group, group_noun, group_name, via }`（由 `GroupIndex` 反查生成）。仅收录有 `via` 的显式 `GPITEM` 成员，不含无 `via` 的 `SCOSEL` 规则成员；反查表不可用时省略整个 `secondary_parents` 键（不回 `[]`），不阻断主链定位。
+_Avoid_: 把 `secondary_parents` 当主 `OWNER` 链、反查失败时回空数组 `[]` 掩盖故障
