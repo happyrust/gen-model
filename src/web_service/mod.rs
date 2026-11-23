@@ -752,6 +752,14 @@ async fn serve_with_ready(
             "/api/v1/spatial/surface-clearance",
             get(handlers::spatial_surface_clearance),
         )
+        .route(
+            "/api/v1/spatial/point-to-surface",
+            get(handlers::spatial_point_to_surface),
+        )
+        .route(
+            "/api/v1/spatial/pipe-clearance",
+            get(handlers::spatial_pipe_clearance),
+        )
         // 规则校验（GitHub #175）：表驱动规则的批量净距评测；`rules` 只出目录，`run` 跑评测。
         .route("/api/v1/rule-check/rules", get(handlers::rule_check_rules))
         .route("/api/v1/rule-check/run", get(handlers::rule_check_run))
@@ -1287,6 +1295,8 @@ mod tests {
             "\"/api/v1/spatial/nearest-clearance\",\n            get(handlers::spatial_nearest_clearance)",
             "\"/api/v1/spatial/centerline\",\n            get(handlers::spatial_centerline)",
             "\"/api/v1/spatial/surface-clearance\",\n            get(handlers::spatial_surface_clearance)",
+            "\"/api/v1/spatial/point-to-surface\",\n            get(handlers::spatial_point_to_surface)",
+            "\"/api/v1/spatial/pipe-clearance\",\n            get(handlers::spatial_pipe_clearance)",
             ".route(\"/api/v1/spatial/rooms\", get(handlers::spatial_rooms))",
             "\"/api/v1/spatial/rooms/{refno}/tree\",\n            get(handlers::spatial_room_tree)",
         ] {

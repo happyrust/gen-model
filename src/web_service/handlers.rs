@@ -2334,6 +2334,22 @@ async fn prepare_centerline(
     source_mode: spatial_query::SourceMode,
     branch: Option<RefU64>,
 ) -> Result<Option<crate::fast_model::spatial_centerline::BranCenterline>, SpatialApiError> {
+    prepare_centerline_versioned(source_mode, branch)
+        .await
+        .map(|prepared| prepared.map(|(centerline, _version)| centerline))
+}
+
+/// 同 [`prepare_centerline`]，另回这次读成员序钉住的源库版本（`branch_query` 的 `source_version`）。
+async fn prepare_centerline_versioned(
+    source_mode: spatial_query::SourceMode,
+    branch: Option<RefU64>,
+) -> Result<
+    Option<(
+        crate::fast_model::spatial_centerline::BranCenterline,
+        spatial_clearance::ModelVersionJson,
+    )>,
+    SpatialApiError,
+> {
     use crate::fast_model::spatial_centerline::BranCenterline;
 
     if source_mode != spatial_query::SourceMode::BranCenterline {
@@ -2345,8 +2361,12 @@ async fn prepare_centerline(
         );
     };
     let (query, _dbnum) = query_branch(branch).await?;
+    let version = spatial_clearance::ModelVersionJson {
+        dbnum: query.source_version.dbnum,
+        sesno: query.source_version.sesno,
+    };
     BranCenterline::from_branch(branch, &query.result)
-        .map(Some)
+        .map(|centerline| Some((centerline, version)))
         .map_err(|message| ApiError::precondition(message).into())
 }
 
@@ -2663,15 +2683,23 @@ pub async fn spatial_nearest_clearance(
     resolve_identity(&state, &request.identity)?;
     let params =
         spatial_clearance::ClearanceParams::parse(&request.query).map_err(ApiError::bad_request)?;
-    let centerline = prepare_centerline(params.source_mode, Some(params.source)).await?;
+    let prepared = prepare_centerline_versioned(params.source_mode, Some(params.source)).await?;
+    let (centerline, model_version) = match prepared {
+        Some((centerline, version)) => (Some(centerline), Some(version)),
+        None => (None, None),
+    };
     let service = state
         .direct_tree
         .get()
         .await
         .map_err(ApiError::from_domain)?;
-    let response =
-        spatial_clearance::nearest_clearance(&params, centerline.as_ref(), service.as_ref())
-            .await?;
+    let response = spatial_clearance::nearest_clearance(
+        &params,
+        centerline.as_ref(),
+        model_version,
+        service.as_ref(),
+    )
+    .await?;
     Ok(Json(response))
 }
 
@@ -3000,41 +3028,135 @@ pub async fn spatial_surface_clearance(
     let meshes_dir = crate::options::meshes_dir();
     let response = surface_clearance::run(&aios_core::SUL_DB, meshes_dir, &params, nouns)
         .await
-        .map_err(|error| match error {
-            surface_clearance::SurfaceClearanceError::NoModelMesh { refno, detail } => {
-                ApiError::not_found(format!("{refno} 没有可用的模型网格: {detail}"))
-                    .with_detail(serde_json::json!({ "reason": "no_model_mesh", "refno": refno }))
-            }
-            surface_clearance::SurfaceClearanceError::TargetNotWall { refno, noun } => {
-                ApiError::precondition(format!(
-                    "target_kind=wall 要求目标是墙族（{}），{refno} 是 {}",
-                    surface_clearance::WALL_NOUNS.join(" / "),
-                    if noun.is_empty() {
-                        "未知类型"
-                    } else {
-                        noun.as_str()
-                    }
-                ))
-                .with_detail(serde_json::json!({
-                    "reason": "target_not_wall", "refno": refno, "noun": noun,
-                    "wall_nouns": surface_clearance::WALL_NOUNS,
-                }))
-            }
-            surface_clearance::SurfaceClearanceError::SharedLeavesOnly {
-                source,
-                target,
-                trimmed_side,
-            } => ApiError::precondition(format!(
-                "{source} 与 {target} 在模型面上是同一批叶子（{} 侧剔除与另一侧重合的叶子后为空），没有可比的第二个表面",
-                trimmed_side.as_str()
+        .map_err(surface_clearance_api_error)?;
+    Ok(Json(response))
+}
+
+/// `surface-clearance` / `point-to-surface` 共用的错误映射。
+fn surface_clearance_api_error(error: surface_clearance::SurfaceClearanceError) -> ApiError {
+    match error {
+        surface_clearance::SurfaceClearanceError::NoModelMesh { refno, detail } => {
+            ApiError::not_found(format!("{refno} 没有可用的模型网格: {detail}"))
+                .with_detail(serde_json::json!({ "reason": "no_model_mesh", "refno": refno }))
+        }
+        surface_clearance::SurfaceClearanceError::TargetNotWall { refno, noun } => {
+            ApiError::precondition(format!(
+                "target_kind=wall 要求目标是墙族（{}），{refno} 是 {}",
+                surface_clearance::WALL_NOUNS.join(" / "),
+                if noun.is_empty() {
+                    "未知类型"
+                } else {
+                    noun.as_str()
+                }
             ))
             .with_detail(serde_json::json!({
-                "reason": "shared_leaves_only", "source": source, "target": target,
-                "trimmed_side": trimmed_side.as_str(),
-            })),
-            surface_clearance::SurfaceClearanceError::Other(error) => ApiError::from_domain(error),
-        })?;
+                "reason": "target_not_wall", "refno": refno, "noun": noun,
+                "wall_nouns": surface_clearance::WALL_NOUNS,
+            }))
+        }
+        surface_clearance::SurfaceClearanceError::SharedLeavesOnly {
+            source,
+            target,
+            trimmed_side,
+        } => ApiError::precondition(format!(
+            "{source} 与 {target} 在模型面上是同一批叶子（{} 侧剔除与另一侧重合的叶子后为空），没有可比的第二个表面",
+            trimmed_side.as_str()
+        ))
+        .with_detail(serde_json::json!({
+            "reason": "shared_leaves_only", "source": source, "target": target,
+            "trimmed_side": trimmed_side.as_str(),
+        })),
+        surface_clearance::SurfaceClearanceError::Other(error) => ApiError::from_domain(error),
+    }
+}
+
+/// `GET /api/v1/spatial/point-to-surface` 的 query 串：身份三格 + 参数原文。
+#[derive(Debug, Default, Deserialize)]
+pub struct SpatialPointToSurfaceReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    #[serde(flatten)]
+    pub query: surface_clearance::RawPointToSurfaceQuery,
+}
+
+/// GET /api/v1/spatial/point-to-surface — 一个世界点（mm）到构件真实三角网格外表面的最近点与法向
+/// （plant3d-web #61）。网格与 `surface-clearance` 同源同缓存，目标不限墙族；错误映射相同。
+pub async fn spatial_point_to_surface(
+    State(state): State<AppState>,
+    Query(request): Query<SpatialPointToSurfaceReq>,
+) -> Result<Json<surface_clearance::PointToSurfaceResponse>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let params = surface_clearance::PointToSurfaceParams::parse(&request.query)
+        .map_err(ApiError::bad_request)?;
+    let noun = match state.direct_tree.get().await {
+        Ok(service) => service.noun_of(params.target).unwrap_or_default(),
+        Err(_) => String::new(),
+    };
+    let response = surface_clearance::run_point_to_surface(
+        &aios_core::SUL_DB,
+        crate::options::meshes_dir(),
+        &params,
+        noun,
+    )
+    .await
+    .map_err(surface_clearance_api_error)?;
     Ok(Json(response))
+}
+
+/// `GET /api/v1/spatial/pipe-clearance` 的 query 串：身份三格 + 参数原文。
+#[derive(Debug, Default, Deserialize)]
+pub struct SpatialPipeClearanceReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    #[serde(flatten)]
+    pub query: crate::fast_model::pipe_clearance::RawPipeClearanceQuery,
+}
+
+/// GET /api/v1/spatial/pipe-clearance — 两条 BRAN 直管身之间的解析外表面净距（plant3d-web #61）：
+/// 轴线与段外径都取 `branch_query`（与 `/centerline` 同源），不碰空间树与网格。错误映射同
+/// `source_mode=bran_centerline`（不是 BRAN / 拼不出 422）。
+pub async fn spatial_pipe_clearance(
+    State(state): State<AppState>,
+    Query(request): Query<SpatialPipeClearanceReq>,
+) -> Result<Json<crate::fast_model::pipe_clearance::PipeClearanceResponse>, SpatialApiError> {
+    use crate::fast_model::pipe_clearance::{self, PipeClearanceParams, PipeSide};
+
+    resolve_identity(&state, &request.identity)?;
+    let params = PipeClearanceParams::parse(&request.query).map_err(ApiError::bad_request)?;
+    let (source, target) =
+        tokio::try_join!(query_branch(params.source), query_branch(params.target))?;
+    let version = |query: &crate::mbd::branch_query::BranchQueryWithDiameters| {
+        spatial_clearance::ModelVersionJson {
+            dbnum: query.source_version.dbnum,
+            sesno: query.source_version.sesno,
+        }
+    };
+    let mut warnings = Vec::new();
+    let source_pipes = pipe_clearance::straight_pipes(
+        &source.0.result,
+        params.source_segment.as_deref(),
+        &mut warnings,
+    );
+    let target_pipes = pipe_clearance::straight_pipes(
+        &target.0.result,
+        params.target_segment.as_deref(),
+        &mut warnings,
+    );
+    Ok(Json(pipe_clearance::assemble(
+        PipeSide {
+            refno: params.source,
+            pipes: &source_pipes,
+            insulation_mm: params.source_insulation_mm,
+            model_version: version(&source.0),
+        },
+        PipeSide {
+            refno: params.target,
+            pipes: &target_pipes,
+            insulation_mm: params.target_insulation_mm,
+            model_version: version(&target.0),
+        },
+        warnings,
+    )))
 }
 
 /// GET /api/v1/spatial/negative-nouns — 负实体 noun 清单（`TOTAL_NEG_NOUN_NAMES` 去重）。
