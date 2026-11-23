@@ -487,6 +487,18 @@ pub enum BranRuleKind {
     HvacBendInnerRadius,
 }
 
+impl BranRuleKind {
+    pub const fn unit(self) -> &'static str {
+        match self {
+            Self::InstrumentTubeMinSlope => "%",
+            Self::InlineFlowMeterNoDownwardVertical
+            | Self::VerticalPipeValveReminder
+            | Self::HvacDuctTailCapOrMesh => "项",
+            _ => UNIT,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct BranRuleSpec {
     pub id: &'static str,
@@ -673,7 +685,7 @@ pub fn bran_rules_catalog() -> Vec<BranRuleCatalogRow> {
             discipline: r.discipline,
             title: r.title,
             requirement: r.requirement,
-            unit: UNIT,
+            unit: r.kind.unit(),
         })
         .collect()
 }
@@ -774,8 +786,18 @@ fn is_bend(elem: &ChainElem) -> bool {
 }
 
 fn push_real_refno(out: &mut Vec<String>, elem: &ChainElem) {
-    if !elem.implicit && !out.iter().any(|r| r == &elem.refno) {
-        out.push(elem.refno.clone());
+    if !elem.implicit {
+        if !out.iter().any(|r| r == &elem.refno) {
+            out.push(elem.refno.clone());
+        }
+        return;
+    }
+    // 隐含直管（TUBI）的合成键为 `<上游实件>~<下游实件>`（两端可能含 HEAD/TAIL 占位）：
+    // 拆出真实的构件 refno 供三维视口定位高亮。
+    for part in elem.refno.split('~').map(str::trim).filter(|s| !s.is_empty()) {
+        if (part.contains('_') || part.contains('/')) && !out.iter().any(|r| r == part) {
+            out.push(part.to_string());
+        }
     }
 }
 
@@ -1460,6 +1482,9 @@ fn evaluate_instrument_tube_min_slope(
         let mut highlight_refnos = Vec::new();
         push_real_refno(&mut highlight_refnos, src_elem);
         push_real_refno(&mut highlight_refnos, tgt_elem);
+        if highlight_refnos.is_empty() {
+            highlight_refnos.push(chain.branch_refno.to_string());
+        }
         violations.push(BranViolationJson {
             source: BranElemRefJson::from_elem(src_elem),
             target: BranElemRefJson::from_elem(tgt_elem),
@@ -2196,7 +2221,7 @@ fn finalize_result(
         discipline: rule.discipline,
         title: rule.title,
         requirement: rule.requirement,
-        unit: UNIT,
+        unit: rule.kind.unit(),
         checked_pairs,
         violation_total,
         violations,
@@ -3408,6 +3433,32 @@ mod tests {
         .results[0];
         assert_eq!(r_bad.violation_total, 1);
         assert!((r_bad.violations[0].measured_mm - 1.0).abs() < 1e-3);
+        assert!(
+            !r_bad.violations[0].highlight_refnos.is_empty(),
+            "无实件端点时应回退到 BRAN 自身 refno 以便三维定位"
+        );
+
+        // 1b) 实测形如 `24381_145033~24381_145035` 的隐含 TUBI 段应拆出两端实件 refno 供高亮
+        let tubi_span = build_chain(vec![member(
+            "24381_145033~24381_145035",
+            0,
+            "TUBI",
+            [0.0, 0.0, 0.0],
+            [1000.0, 0.0, 0.0],
+            None,
+        )]);
+        let r_span = &evaluate_chain(
+            &tubi_span,
+            Some(&["inst-024".to_string()]),
+            &BranRuleConfig::default(),
+        )
+        .results[0];
+        assert_eq!(r_span.violation_total, 1);
+        assert_eq!(r_span.unit, "%");
+        assert_eq!(
+            r_span.violations[0].highlight_refnos,
+            vec!["24381_145033", "24381_145035"]
+        );
 
         // 2) “几”字形管线：竖直上升(ΔZ=+500) → 顶部 3% 达标段(ΔZ=+30/1000) → 末段下行(ΔZ=-10/1000，1% 豁免) → 0 违规
         let ji = build_chain(vec![
