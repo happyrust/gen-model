@@ -102,6 +102,12 @@ fn hosts_differ(left: &str, right: &str) -> bool {
     !left.is_empty() && left != right
 }
 
+fn same_host(left: &str, right: &str) -> bool {
+    let left = host_key(left);
+    let right = host_key(right);
+    !left.is_empty() && left == right
+}
+
 /// `Sync/E3d/<group>/manifest/<location>`。对不上这个形状就当没有主题里的身份。
 fn manifest_topic_parts(topic: &str) -> Option<(&str, &str)> {
     let rest = topic.strip_prefix("Sync/E3d/")?;
@@ -435,6 +441,8 @@ pub(crate) async fn store_cache(dbnum: u32, file_name: &str, sesno: u32, fingerp
 /// 收到一条清单：验签 → 组 / 回声 → 存 `relay_peers` → 对账入收件箱。
 /// 组不对：`outcome = rejected`，`detail` 含 `group_mismatch`，不对账。
 /// 本站 location 的回声丢掉；`file_server_host` 不是本站的则记 `duplicate_location`。
+/// 本站自己的回声（地址对得上）则清掉重名警告。换走 location 之后，旧主题上留下的
+/// retained 清单地址仍是本站，不当成对端，避免 `peer_host_flip` 把警告再粘回去。
 pub async fn handle_incoming(context: &RelayContext, topic: &str, payload: &[u8]) {
     let manifest: Manifest = match serde_json::from_slice(payload) {
         Ok(parsed) => parsed,
@@ -453,23 +461,37 @@ pub async fn handle_incoming(context: &RelayContext, topic: &str, payload: &[u8]
     let group_bad = (!topic_group.is_empty() && !config::same_ident(topic_group, &context.config.group_id))
         || !config::same_ident(&manifest.group_id, &context.config.group_id);
     let own_echo = config::same_ident(&manifest.location, &context.config.location);
-    if own_echo && hosts_differ(&manifest.file_server_host, &context.config.archives_url()) {
-        super::conflicts::record_duplicate_location(
-            &manifest.location,
-            &context.config.archives_url(),
-            &manifest.file_server_host,
-            "manifest_on_own_topic",
-        );
-    }
-    if own_echo && !group_bad {
-        return;
-    }
+    let our_host = context.config.archives_url();
+    let self_host = same_host(&manifest.file_server_host, &our_host);
     let sig_rejected = match signing::verify_bytes(payload, context.config.shared_secret_opt()) {
         SignatureVerdict::Valid | SignatureVerdict::NotRequired => None,
         SignatureVerdict::Missing if !context.config.require_signature => None,
         SignatureVerdict::Missing => Some("rejected: 清单未签名而本站要求签名".to_string()),
         SignatureVerdict::Mismatch => Some("rejected: 清单签名校验不通过".to_string()),
     };
+    // broker 按主题留最后一条 retained。本站改回不重名的 location 后，旧主题上仍是我们自己
+    // 发出的清单；若再当成对端，会改写 relay_peers，并因地址翻转重新记 duplicate_location。
+    if self_host && !own_echo && sig_rejected.is_none() {
+        if forget_stored_self(&manifest.location, &our_host).await {
+            super::conflicts::clear_dbnums_overlap(&manifest.location);
+        }
+        super::conflicts::clear_duplicate_location(&manifest.location);
+        log::debug!("relay-manifest 忽略本站留在旧 location={} 上的清单", manifest.location);
+        return;
+    }
+    if own_echo && hosts_differ(&manifest.file_server_host, &our_host) {
+        super::conflicts::record_duplicate_location(
+            &manifest.location,
+            &our_host,
+            &manifest.file_server_host,
+            "manifest_on_own_topic",
+        );
+    } else if own_echo && self_host && !group_bad && sig_rejected.is_none() {
+        super::conflicts::clear_duplicate_location(&manifest.location);
+    }
+    if own_echo && !group_bad {
+        return;
+    }
     let rejected = match (group_bad, sig_rejected) {
         (false, reason) => reason,
         (true, None) => Some("rejected: group_mismatch".to_string()),
@@ -483,7 +505,9 @@ pub async fn handle_incoming(context: &RelayContext, topic: &str, payload: &[u8]
             .copied()
             .filter(|db| context.config.location_dbs.contains(db))
             .collect();
-        if !overlap.is_empty() {
+        if overlap.is_empty() {
+            super::conflicts::clear_dbnums_overlap(&manifest.location);
+        } else {
             super::conflicts::record_dbnums_overlap(&manifest.location, &overlap);
         }
     }
@@ -498,6 +522,37 @@ pub async fn handle_incoming(context: &RelayContext, topic: &str, payload: &[u8]
     } else {
         log::debug!("relay-manifest 来自 {} 的清单对账：无需补", manifest.location);
     }
+}
+
+/// 删掉「这个 location 的清单地址就是本站」的那一行。真实对端（地址不同）留着。
+async fn forget_stored_self(location: &str, our_host: &str) -> bool {
+    let location = location.to_string();
+    let our_host = our_host.to_string();
+    tokio::task::spawn_blocking(move || -> rusqlite::Result<bool> {
+        let conn = ledger::open_shared()?;
+        let rows: Vec<(String, String)> = {
+            let mut stmt = conn.prepare("SELECT location, manifest FROM relay_peers")?;
+            let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let Some(stored) = rows.into_iter().find_map(|(stored, body)| {
+            if !config::same_ident(&stored, &location) {
+                return None;
+            }
+            let Ok(previous) = serde_json::from_str::<Manifest>(&body) else {
+                return None;
+            };
+            same_host(&previous.file_server_host, &our_host).then_some(stored)
+        }) else {
+            return Ok(false);
+        };
+        conn.execute("DELETE FROM relay_peers WHERE location = ?1", params![stored])?;
+        Ok(true)
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or(false)
 }
 
 async fn store_peer(manifest: &Manifest, payload: &[u8], rejected: Option<&str>) {
@@ -1079,5 +1134,99 @@ mod tests {
         state.last_published = Some(Instant::now());
         assert!(!state.due(300, false));
         assert!(state.due(300, true), "force 不看节拍");
+    }
+
+    fn warns(kind: &str, location: &str) -> bool {
+        crate::relay::conflicts::as_warnings()
+            .iter()
+            .any(|warning| warning["kind"] == kind && warning["location"] == location)
+    }
+
+    fn wire(location: &str, host: &str, dbs: &[u32]) -> Vec<u8> {
+        let manifest = Manifest {
+            version: MANIFEST_VERSION,
+            group_id: "stkgrp".into(),
+            location: location.into(),
+            project_code: "SCB".into(),
+            location_dbs: dbs.to_vec(),
+            file_server_host: host.into(),
+            relay_version: "0".into(),
+            generated_at: "2026-11-24T00:00:00Z".into(),
+            owned: Vec::new(),
+            held: Vec::new(),
+            sig: String::new(),
+        };
+        serde_json::to_vec(&manifest).unwrap()
+    }
+
+    /// location / 自有库改回去之后，旧冲突必须消退；本站留在旧主题上的清单不能再记一次。
+    #[tokio::test]
+    async fn changed_location_does_not_keep_a_stale_duplicate_warning() {
+        let _guard = crate::relay::paths::test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let relay_paths = crate::relay::paths::RelayPaths::under(dir.path().join("relay"));
+        relay_paths.ensure_dirs().unwrap();
+        let previous = crate::relay::paths::active();
+        crate::relay::paths::set_active(relay_paths.clone());
+        crate::relay::ledger::ensure_schema_blocking().unwrap();
+
+        let mut config = RelayConfig::for_test("stkgrp", "stkb");
+        config.shared_secret.clear();
+        config.require_signature = false;
+        config.location_dbs = vec![6003];
+        config.advertise_base = "http://10.8.8.8:9".into();
+        let our_host = config.archives_url();
+        let context = RelayContext {
+            config: std::sync::Arc::new(config),
+            paths: relay_paths.clone(),
+            project_roots: Vec::new(),
+            files: std::sync::Arc::new(crate::relay::db_index::LocalFileIndex::default()),
+        };
+        let peer_host = "http://10.9.9.9:9/api/v1/collab/archives";
+        let topic = |location: &str| format!("Sync/E3d/stkgrp/manifest/{location}");
+
+        handle_incoming(&context, &topic("stkp"), &wire("stkp", peer_host, &[6002, 6003])).await;
+        assert!(warns("dbnums_overlap", "stkp"), "库号重叠应当记上");
+        handle_incoming(&context, &topic("stkp"), &wire("stkp", peer_host, &[6002])).await;
+        assert!(!warns("dbnums_overlap", "stkp"), "对端改回不重叠的库号后警告应消退");
+
+        handle_incoming(&context, &topic("stkb"), &wire("stkb", peer_host, &[6002])).await;
+        assert!(warns("duplicate_location", "stkb"), "本站主题上来了别人的地址");
+        handle_incoming(&context, &topic("stkb"), &wire("stkb", &our_host, &[6003])).await;
+        assert!(!warns("duplicate_location", "stkb"), "本站回声应当把重名警告清掉");
+
+        handle_incoming(&context, &topic("stkp"), &wire("stkp", peer_host, &[6003, 6002])).await;
+        assert!(warns("dbnums_overlap", "stkp"));
+        handle_incoming(&context, &topic("stkp"), &wire("stkp", &our_host, &[6003, 6002])).await;
+        assert!(warns("dbnums_overlap", "stkp"), "真实对端的重叠不能被本站旧清单清掉");
+        let peers = load_peers().await;
+        let stored = peers.iter().find(|peer| peer.location == "stkp").expect("对端清单还在");
+        assert!(stored.manifest.contains(peer_host), "不能用本站旧清单覆盖真实对端");
+        assert!(!warns("duplicate_location", "stkp"), "本站旧清单不能记成地址翻转");
+
+        let stale = wire("stkold", &our_host, &[6003]);
+        {
+            let conn = rusqlite::Connection::open(&relay_paths.sqlite).unwrap();
+            conn.execute(
+                "INSERT INTO relay_peers (location, manifest, outcome, detail, received_at) VALUES (?1, ?2, 'ok', NULL, 't')",
+                rusqlite::params!["stkold", String::from_utf8(stale.clone()).unwrap()],
+            )
+            .unwrap();
+        }
+        crate::relay::conflicts::record_duplicate_location("stkold", &our_host, peer_host, "peer_host_flip");
+        crate::relay::conflicts::record_dbnums_overlap("stkold", &[6003]);
+        handle_incoming(&context, &topic("stkold"), &stale).await;
+        assert!(!warns("duplicate_location", "stkold"));
+        assert!(!warns("dbnums_overlap", "stkold"));
+        assert!(
+            load_peers().await.iter().all(|peer| peer.location != "stkold"),
+            "本站自己的旧清单行应当删掉"
+        );
+        assert!(warns("dbnums_overlap", "stkp"), "清旧行时不能波及仍在重叠的对端");
+
+        match previous {
+            Some(paths) => crate::relay::paths::set_active(paths),
+            None => crate::relay::paths::clear_active(),
+        }
     }
 }

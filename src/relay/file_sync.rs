@@ -968,13 +968,18 @@ pub async fn handle_sync_publish(context: &RelayContext, payload: &[u8]) {
     }
     if super::config::same_ident(&sync_message.location, &context.config.location) {
         let ours = context.config.archives_url();
-        if sync_message.file_server_host.trim_end_matches('/') != ours.trim_end_matches('/') {
+        let theirs = sync_message.file_server_host.trim_end_matches('/');
+        let ours_host = ours.trim_end_matches('/');
+        if theirs != ours_host {
             super::conflicts::record_duplicate_location(
                 &sync_message.location,
                 &ours,
                 &sync_message.file_server_host,
                 "sync_on_own_location",
             );
+        } else if !ours_host.is_empty() {
+            // 本站自己的回声说明这个 location 目前只有我们在用，重名警告消退。
+            super::conflicts::clear_duplicate_location(&sync_message.location);
         }
         return;
     }

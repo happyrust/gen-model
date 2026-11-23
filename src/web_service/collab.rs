@@ -2,6 +2,7 @@
 //!
 //! 秘密字段只写进 `relay.toml`，任何应答都不带回。
 
+use std::io::SeekFrom;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,13 +11,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, head, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::relay::clock::now_rfc3339;
 use crate::relay::config::{self, FieldError, RelayConfig};
@@ -106,7 +108,10 @@ pub fn router(ctx: CollabCtx) -> Router {
     let archives = Router::new()
         .route("/api/v1/collab/archives", get(archives_root))
         .route("/api/v1/collab/archives/", get(archives_root))
-        .route("/api/v1/collab/archives/{name}", get(archives_file));
+        .route(
+            "/api/v1/collab/archives/{name}",
+            get(archives_file).head(archives_file),
+        );
     control.merge(archives).with_state(ctx)
 }
 
@@ -1324,8 +1329,150 @@ fn archive_name_ok(name: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
 }
 
+/// `dpcsync` 的 `HttpReader` 只发单区间 `bytes=start-end`（含首尾）。多区间退回整文件。
+enum ByteRange {
+    Entire,
+    /// 闭区间，且已经落在 `0..total` 内。
+    Partial { start: u64, end_inclusive: u64 },
+    Unsatisfiable,
+}
+
+fn byte_range(header: Option<&str>, total: u64) -> ByteRange {
+    let Some(header) = header.map(str::trim).filter(|value| !value.is_empty()) else {
+        return ByteRange::Entire;
+    };
+    let Some(spec) = header.strip_prefix("bytes=") else {
+        return ByteRange::Entire;
+    };
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return ByteRange::Unsatisfiable;
+    }
+    if spec.contains(',') {
+        return ByteRange::Entire;
+    }
+    if let Some(suffix) = spec.strip_prefix('-') {
+        return suffix_range(suffix.trim(), total);
+    }
+    let Some((start_raw, end_raw)) = spec.split_once('-') else {
+        return ByteRange::Unsatisfiable;
+    };
+    let start_raw = start_raw.trim();
+    if start_raw.is_empty() {
+        return ByteRange::Unsatisfiable;
+    }
+    let Ok(start) = start_raw.parse::<u64>() else {
+        return ByteRange::Unsatisfiable;
+    };
+    if start >= total {
+        return ByteRange::Unsatisfiable;
+    }
+    let end_raw = end_raw.trim();
+    let end_inclusive = if end_raw.is_empty() {
+        total - 1
+    } else {
+        let Ok(end) = end_raw.parse::<u64>() else {
+            return ByteRange::Unsatisfiable;
+        };
+        if end < start {
+            return ByteRange::Unsatisfiable;
+        }
+        end.min(total - 1)
+    };
+    ByteRange::Partial { start, end_inclusive }
+}
+
+fn suffix_range(suffix: &str, total: u64) -> ByteRange {
+    let Ok(len) = suffix.parse::<u64>() else {
+        return ByteRange::Unsatisfiable;
+    };
+    if len == 0 || total == 0 {
+        return ByteRange::Unsatisfiable;
+    }
+    let len = len.min(total);
+    ByteRange::Partial {
+        start: total - len,
+        end_inclusive: total - 1,
+    }
+}
+
+fn apply_archive_headers(response: &mut Response, len: u64, content_range: Option<&str>) {
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Ok(value) = HeaderValue::from_str(&len.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, value);
+    }
+    if let Some(content_range) = content_range
+        && let Ok(value) = HeaderValue::from_str(content_range)
+    {
+        headers.insert(header::CONTENT_RANGE, value);
+    }
+}
+
+fn range_not_satisfiable(total: u64) -> Response {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+    let headers = response.headers_mut();
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+    if let Ok(value) = HeaderValue::from_str(&format!("bytes */{total}")) {
+        headers.insert(header::CONTENT_RANGE, value);
+    }
+    response
+}
+
+fn file_body(file: tokio::fs::File, len: u64) -> Body {
+    if len == 0 {
+        return Body::empty();
+    }
+    let limited = file.take(len);
+    let stream = futures_util::stream::unfold(limited, |mut file| async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        match file.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(buf)), file))
+            }
+            Err(error) => Some((Err(error), file)),
+        }
+    });
+    Body::from_stream(stream)
+}
+
+async fn archive_bytes(
+    status: StatusCode,
+    content_length: u64,
+    content_range: Option<String>,
+    head: bool,
+    mut file: tokio::fs::File,
+    start: u64,
+    len: u64,
+) -> Result<Response, ApiError> {
+    if !head && start > 0 {
+        file.seek(SeekFrom::Start(start)).await.map_err(|error| {
+            ApiError::coded(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                format!("读取 CBA 失败：{error}"),
+            )
+        })?;
+    }
+    let body = if head { Body::empty() } else { file_body(file, len) };
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    apply_archive_headers(&mut response, content_length, content_range.as_deref());
+    Ok(response)
+}
+
 async fn archives_file(
     State(ctx): State<CollabCtx>,
+    method: Method,
+    headers: HeaderMap,
     AxumPath(name): AxumPath<String>,
     uri: axum::http::Uri,
 ) -> Result<Response, ApiError> {
@@ -1362,28 +1509,33 @@ async fn archives_file(
             ));
         }
     };
-    let length = file.metadata().await.map(|meta| meta.len()).unwrap_or(0);
-    let stream = futures_util::stream::unfold(file, |mut file| async move {
-        let mut buf = vec![0u8; 64 * 1024];
-        match tokio::io::AsyncReadExt::read(&mut file, &mut buf).await {
-            Ok(0) => None,
-            Ok(n) => {
-                buf.truncate(n);
-                Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(buf)), file))
-            }
-            Err(error) => Some((Err(error), file)),
+    let total = file.metadata().await.map(|meta| meta.len()).map_err(|error| {
+        ApiError::coded(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            format!("读取 CBA 失败：{error}"),
+        )
+    })?;
+    let head = method == Method::HEAD;
+    let requested = headers.get(header::RANGE).and_then(|value| value.to_str().ok());
+    match byte_range(requested, total) {
+        ByteRange::Entire => archive_bytes(StatusCode::OK, total, None, head, file, 0, total).await,
+        ByteRange::Partial { start, end_inclusive } => {
+            let len = end_inclusive - start + 1;
+            let content_range = format!("bytes {start}-{end_inclusive}/{total}");
+            archive_bytes(
+                StatusCode::PARTIAL_CONTENT,
+                len,
+                Some(content_range),
+                head,
+                file,
+                start,
+                len,
+            )
+            .await
         }
-    });
-    let mut response = Response::new(Body::from_stream(stream));
-    *response.status_mut() = StatusCode::OK;
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/octet-stream"),
-    );
-    if let Ok(value) = HeaderValue::from_str(&length.to_string()) {
-        response.headers_mut().insert(header::CONTENT_LENGTH, value);
+        ByteRange::Unsatisfiable => Ok(range_not_satisfiable(total)),
     }
-    Ok(response)
 }
 
 #[cfg(test)]
@@ -2037,5 +2189,165 @@ mod tests {
         let (status, poisoned) = call(app(ctx, "127.0.0.1:9"), "GET", "/api/v1/collab/inbox", "").await;
         assert_eq!(status, StatusCode::OK, "{poisoned}");
         assert_no_token("历史 last_error", &poisoned.to_string());
+    }
+
+    fn header_text(response: &Response, name: &header::HeaderName) -> String {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    }
+
+    async fn archive_request(app: Router, method: &str, uri: &str, range: Option<&str>) -> Response {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(range) = range {
+            builder = builder.header(header::RANGE, range);
+        }
+        app.oneshot(builder.body(Body::empty()).unwrap()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn archives_supports_head_range_206_and_416() {
+        let _guard = lock_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx_in(dir.path());
+        let secret = "0123456789abcdef0123456789abcdef";
+        let (status, saved) = call(app(ctx.clone(), "127.0.0.1:9"), "PUT", "/api/v1/collab/config", &sample_body(secret)).await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        ctx.paths.ensure_dirs().unwrap();
+        let data: Vec<u8> = (0u8..100).collect();
+        std::fs::write(ctx.paths.archives.join("lib.cba"), &data).unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let token = signing::download_token(secret, "lib.cba", now + 100);
+        let uri = format!("/api/v1/collab/archives/lib.cba?e={}&t={token}", now + 100);
+
+        let head = archive_request(app(ctx.clone(), "10.1.2.3:9"), "HEAD", &uri, None).await;
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(header_text(&head, &header::ACCEPT_RANGES), "bytes");
+        assert_eq!(header_text(&head, &header::CONTENT_TYPE), "application/octet-stream");
+        assert_eq!(header_text(&head, &header::CONTENT_LENGTH), "100");
+        assert!(to_bytes(head.into_body(), 1024).await.unwrap().is_empty());
+
+        let partial = archive_request(app(ctx.clone(), "10.1.2.3:9"), "GET", &uri, Some("bytes=14-40")).await;
+        assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(header_text(&partial, &header::ACCEPT_RANGES), "bytes");
+        assert_eq!(header_text(&partial, &header::CONTENT_TYPE), "application/octet-stream");
+        assert_eq!(header_text(&partial, &header::CONTENT_RANGE), "bytes 14-40/100");
+        assert_eq!(header_text(&partial, &header::CONTENT_LENGTH), "27");
+        let slice = to_bytes(partial.into_body(), 1024).await.unwrap();
+        assert_eq!(slice.as_ref(), &data[14..=40]);
+        assert_eq!(slice[0], 14, "偏移 14 不能被文件头的字节冒充");
+
+        let tail = archive_request(app(ctx.clone(), "10.1.2.3:9"), "GET", &uri, Some("bytes=10-")).await;
+        assert_eq!(tail.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(header_text(&tail, &header::CONTENT_RANGE), "bytes 10-99/100");
+        assert_eq!(header_text(&tail, &header::CONTENT_LENGTH), "90");
+        assert_eq!(to_bytes(tail.into_body(), 1024).await.unwrap().as_ref(), &data[10..]);
+
+        let suffix = archive_request(app(ctx.clone(), "10.1.2.3:9"), "GET", &uri, Some("bytes=-8")).await;
+        assert_eq!(suffix.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(header_text(&suffix, &header::CONTENT_RANGE), "bytes 92-99/100");
+        assert_eq!(header_text(&suffix, &header::CONTENT_LENGTH), "8");
+        assert_eq!(to_bytes(suffix.into_body(), 1024).await.unwrap().as_ref(), &data[92..]);
+
+        let head_range = archive_request(app(ctx.clone(), "10.1.2.3:9"), "HEAD", &uri, Some("bytes=14-40")).await;
+        assert_eq!(head_range.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(header_text(&head_range, &header::CONTENT_RANGE), "bytes 14-40/100");
+        assert_eq!(header_text(&head_range, &header::CONTENT_LENGTH), "27");
+        assert_eq!(header_text(&head_range, &header::ACCEPT_RANGES), "bytes");
+        assert!(to_bytes(head_range.into_body(), 1024).await.unwrap().is_empty());
+
+        let missing = archive_request(app(ctx.clone(), "10.1.2.3:9"), "GET", &uri, Some("bytes=1000-1001")).await;
+        assert_eq!(missing.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(header_text(&missing, &header::CONTENT_RANGE), "bytes */100");
+
+        let denied = archive_request(app(ctx, "10.1.2.3:9"), "HEAD", "/api/v1/collab/archives/lib.cba", None).await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn archives_http_cba_clone_round_trip() {
+        let _guard = lock_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx_in(dir.path());
+        let secret = "0123456789abcdef0123456789abcdef";
+        let (status, saved) = call(app(ctx.clone(), "127.0.0.1:9"), "PUT", "/api/v1/collab/config", &sample_body(secret)).await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        ctx.paths.ensure_dirs().unwrap();
+
+        let old = {
+            let mut x = 0x5eed_u64;
+            let mut out = Vec::with_capacity(16 * 1024);
+            while out.len() < 16 * 1024 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+            out.truncate(16 * 1024);
+            out
+        };
+        let mut current = old.clone();
+        current[4000..4500].copy_from_slice(&[0x5a; 500]);
+        current.extend_from_slice(&[0x11; 800]);
+        let source = dir.path().join("sample_0001");
+        let seed = dir.path().join("sample_old");
+        std::fs::write(&source, &current).unwrap();
+        std::fs::write(&seed, &old).unwrap();
+        let archive_name = "sample_0001.cba";
+        let archive = ctx.paths.archives.join(archive_name);
+        crate::relay::cba::execute_compress(crate::relay::cba::CompressOptions::new(
+            &source,
+            &archive,
+            &ctx.paths.temp,
+        ))
+        .await
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let served = router(ctx.clone()).into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, served).await;
+        });
+        let probe = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().unwrap();
+        let root = format!("http://127.0.0.1:{port}/api/v1/collab/archives/");
+        let mut up = false;
+        for _ in 0..50 {
+            if probe.get(&root).send().await.ok().is_some_and(|response| response.status().is_success()) {
+                up = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(up, "archives 端口没有起来");
+
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let token = signing::download_token(secret, archive_name, now + 3600);
+        let url = format!("http://127.0.0.1:{port}/api/v1/collab/archives/{archive_name}?e={}&t={token}", now + 3600);
+
+        let plain = dir.path().join("plain");
+        let mut bare = crate::relay::cba::CloneOptions::new_remote(&url, &plain).unwrap();
+        bare.seed_output = false;
+        bare.seed_files.clear();
+        if let crate::relay::cba::InputArchive::Remote(input) = &mut bare.input_archive {
+            input.retries = 1;
+            input.retry_delay = Duration::from_millis(50);
+        }
+        assert!(crate::relay::cba::execute_clone(bare).await.unwrap(), "空种子 HTTP 克隆失败");
+        assert_eq!(std::fs::read(&plain).unwrap(), current, "空种子还原与原文件不一致");
+
+        let seeded_path = dir.path().join("seeded");
+        let mut seeded = crate::relay::cba::CloneOptions::new_remote(&url, &seeded_path).unwrap();
+        seeded.seed_output = false;
+        seeded.seed_files.push(seed);
+        if let crate::relay::cba::InputArchive::Remote(input) = &mut seeded.input_archive {
+            input.retries = 1;
+            input.retry_delay = Duration::from_millis(50);
+        }
+        assert!(crate::relay::cba::execute_clone(seeded).await.unwrap(), "旧版本种子 HTTP 克隆失败");
+        assert_eq!(std::fs::read(&seeded_path).unwrap(), current, "旧版本种子还原与原文件不一致");
     }
 }

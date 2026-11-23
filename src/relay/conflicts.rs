@@ -205,9 +205,23 @@ pub fn as_warnings() -> Vec<Value> {
         .collect()
 }
 
-/// 测试 / 重新激活时清空。
+/// 测试、停止、重新激活时清空。登记簿只增不减，不在配置切换时清掉，警告会粘 15 分钟。
 pub fn clear() {
     registry().lock().unwrap_or_else(|p| p.into_inner()).clear();
+}
+
+fn remove_key(key: &str) {
+    registry().lock().unwrap_or_else(|p| p.into_inner()).remove(key);
+}
+
+/// 最新清单已经说明这个 location 不再重名。
+pub fn clear_duplicate_location(location: &str) {
+    remove_key(&format!("duplicate_location:{location}"));
+}
+
+/// 最新清单的自有库已经不再和本站重叠。
+pub fn clear_dbnums_overlap(location: &str) {
+    remove_key(&format!("dbnums_overlap:{location}"));
 }
 
 #[cfg(test)]
@@ -228,6 +242,19 @@ mod tests {
         let warning = as_warnings().into_iter().find(|w| w["location"] == loc).expect("warning for the location");
         assert_eq!(warning, json!({"kind": "duplicate_location", "location": loc}));
         assert_eq!(list[0].source, "peer_host_flip", "最近一次线索的来源留在登记簿上");
+    }
+
+    #[test]
+    fn resolved_conflict_drops_without_waiting_for_ttl() {
+        let loc = "unit-conflict-cleared";
+        record_duplicate_location(loc, "http://a/x", "http://b/x", "manifest_on_own_topic");
+        record_dbnums_overlap(loc, &[6003, 6002]);
+        assert!(as_warnings().iter().any(|w| w["kind"] == "duplicate_location" && w["location"] == loc));
+        assert!(as_warnings().iter().any(|w| w["kind"] == "dbnums_overlap" && w["location"] == loc));
+        clear_duplicate_location(loc);
+        assert!(as_warnings().iter().all(|w| w["location"] != loc || w["kind"] != "duplicate_location"));
+        clear_dbnums_overlap(loc);
+        assert!(as_warnings().iter().all(|w| w["location"] != loc));
     }
 
     #[test]
