@@ -147,6 +147,9 @@ pub enum RoomRuleKind {
     BatteryDoubleSideAisle,
     ElectricalRoomExitsOver7m,
     ElectricalRoomExitsOver60m,
+    RoomEquipmentSequenceSeparation,
+    SwitchgearRoomNoIrrelevantPipes,
+    BatteryRoomNoIrrelevantItems,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -303,6 +306,30 @@ pub static ROOM_RULES: &[RoomRuleSpec] = &[
         title: "配电室长度 >60 m 时出口数量与门距",
         requirement: "≥3 个出口且门洞各自间距 >6000 mm",
         kind: RoomRuleKind::ElectricalRoomExitsOver60m,
+    },
+    RoomRuleSpec {
+        id: "elec-027",
+        issue: 270,
+        discipline: "电气",
+        title: "不同序列的中/低压电气设备不应布置在同一房间",
+        requirement: "同房间内电气设备不得存在互斥安全序列",
+        kind: RoomRuleKind::RoomEquipmentSequenceSeparation,
+    },
+    RoomRuleSpec {
+        id: "elec-033",
+        issue: 274,
+        discipline: "电气",
+        title: "配电室内不应有与其无关的管道和线路通过",
+        requirement: "零通过（非电非通风全报；HAVC 无 TR*/VES-HAVC 无 VAF 判无关）",
+        kind: RoomRuleKind::SwitchgearRoomNoIrrelevantPipes,
+    },
+    RoomRuleSpec {
+        id: "elec-034",
+        issue: 275,
+        discipline: "电气",
+        title: "蓄电池室内不应有与蓄电池无关的设备和管道",
+        requirement: "零通过（蓄电池室内无关设备与管道判定同 #33）",
+        kind: RoomRuleKind::BatteryRoomNoIrrelevantItems,
     },
 ];
 
@@ -904,6 +931,7 @@ pub fn evaluate_rooms(
         walls: Vec<&'a RoomItem>,
         columns: Vec<&'a RoomItem>,
         doors: Vec<&'a RoomItem>,
+        room_items: Vec<&'a RoomItem>,
         cabinet_groups: Vec<(RoomCabinetLayout, Vec<CabinetRow>)>,
         all_cabinet_rows: Vec<CabinetRow>,
         battery_rows: Vec<CabinetRow>,
@@ -918,6 +946,7 @@ pub fn evaluate_rooms(
         let mut walls = Vec::new();
         let mut columns = Vec::new();
         let mut doors = Vec::new();
+        let mut room_items = Vec::new();
         let mut seen_doors: HashSet<RefU64> = HashSet::new();
         let mut cabinets = Vec::new();
         let mut batteries = Vec::new();
@@ -932,6 +961,7 @@ pub fn evaluate_rooms(
             if !item.aabb.intersects(&room_aabb) {
                 continue;
             }
+            room_items.push(item);
             if WALL_NOUNS.contains(&item.noun.as_str()) {
                 walls.push(item);
             } else if COLUMN_NOUNS.contains(&item.noun.as_str()) {
@@ -974,6 +1004,7 @@ pub fn evaluate_rooms(
             walls,
             columns,
             doors,
+            room_items,
             cabinet_groups,
             all_cabinet_rows,
             battery_rows,
@@ -1536,6 +1567,199 @@ pub fn evaluate_rooms(
                         });
                     }
                 }
+                RoomRuleKind::RoomEquipmentSequenceSeparation => {
+                    // 电气#27（#270）：不同序列的中/低压电气设备不应布置在同一房间
+                    let seq_cfg = super::attr_rules::TraySequenceConfig::default();
+                    let elec_equis: Vec<(&RoomItem, String)> = scene
+                        .room_items
+                        .iter()
+                        .copied()
+                        .filter(|e| {
+                            CABINET_NOUNS.contains(&e.noun.as_str())
+                                && (attrs.spec_value_of(e.refno) == 2
+                                    || is_cabinet_item(e, attrs)
+                                    || attrs.name_of(e.refno).is_some_and(|n| {
+                                        n.trim().to_ascii_uppercase().ends_with("TR")
+                                    }))
+                        })
+                        .filter_map(|e| {
+                            let name = attrs.name_of(e.refno)?;
+                            seq_cfg.resolve_group(&name).map(|g| (e, g))
+                        })
+                        .collect();
+                    if elec_equis.len() < 2 {
+                        continue;
+                    }
+                    rooms_checked += 1;
+                    let mut reported_pairs: HashSet<(RefU64, RefU64)> = HashSet::new();
+                    for i in 0..elec_equis.len() {
+                        for j in (i + 1)..elec_equis.len() {
+                            let (a, ref ga) = elec_equis[i];
+                            let (b, ref gb) = elec_equis[j];
+                            if !seq_cfg.is_mutually_exclusive(ga, gb) {
+                                continue;
+                            }
+                            let pair = if a.refno < b.refno {
+                                (a.refno, b.refno)
+                            } else {
+                                (b.refno, a.refno)
+                            };
+                            if !reported_pairs.insert(pair) {
+                                continue;
+                            }
+                            violations.push(RoomViolationJson {
+                                room_num: room_num.to_string(),
+                                source_refnos: vec![a.refno.to_pdms_str()],
+                                target_refnos: vec![b.refno.to_pdms_str()],
+                                measured_mm: 0.0,
+                                threshold_mm: 0.0,
+                                margin_mm: -1.0,
+                                has_column: false,
+                                highlight_refnos: vec![
+                                    a.refno.to_pdms_str(),
+                                    b.refno.to_pdms_str(),
+                                ],
+                                detail: format!(
+                                    "房间 {} 混放互斥安全序列电气设备：{}（{}）与 {}（{}）",
+                                    room_num,
+                                    a.refno.to_pdms_str(),
+                                    ga,
+                                    b.refno.to_pdms_str(),
+                                    gb
+                                ),
+                            });
+                        }
+                    }
+                }
+                RoomRuleKind::SwitchgearRoomNoIrrelevantPipes
+                | RoomRuleKind::BatteryRoomNoIrrelevantItems => {
+                    let is_battery_room = rule.kind == RoomRuleKind::BatteryRoomNoIrrelevantItems;
+                    let qualifies = if is_battery_room {
+                        !scene.battery_rows.is_empty()
+                    } else {
+                        !scene.all_cabinet_rows.is_empty()
+                    };
+                    if !qualifies {
+                        continue;
+                    }
+                    rooms_checked += 1;
+                    let room_label = if is_battery_room {
+                        "蓄电池室"
+                    } else {
+                        "配电室"
+                    };
+                    const PIPE_OR_DUCT_NOUNS: &[&str] = &[
+                        "TUBE", "TUBI", "ELBO", "BEND", "TEE", "REDU", "OLET", "VALV", "FLAN",
+                        "STRT", "TAPE", "TRNS", "BRCO", "OFST", "THRE", "DAMP", "GRIL", "MESH",
+                    ];
+                    // 汇总房内各 BRAN 的组合文本（判断 HAVC 管下是否含 TR/TRS/TRSAG/TRAG、VES-HAVC 管下是否含 VAF）
+                    let mut bran_text: std::collections::HashMap<RefU64, String> =
+                        std::collections::HashMap::new();
+                    for item in &scene.room_items {
+                        if let Some(bran) = attrs.branch_root_of(item.refno) {
+                            let entry = bran_text.entry(bran).or_default();
+                            if let Some(n) = attrs.name_of(item.refno) {
+                                entry.push(' ');
+                                entry.push_str(&n.to_ascii_uppercase());
+                            }
+                            if let Some(sp) = attrs.attr_string_of(item.refno, "SPREF") {
+                                entry.push(' ');
+                                entry.push_str(&sp.to_ascii_uppercase());
+                            }
+                        }
+                    }
+                    for (&bran, txt) in &mut bran_text {
+                        if let Some(bn) = attrs.name_of(bran) {
+                            txt.push(' ');
+                            txt.push_str(&bn.to_ascii_uppercase());
+                        }
+                    }
+
+                    for item in &scene.room_items {
+                        let is_pipe_or_duct = PIPE_OR_DUCT_NOUNS.contains(&item.noun.as_str());
+                        let is_foreign_equi = is_battery_room
+                            && CABINET_NOUNS.contains(&item.noun.as_str())
+                            && !is_battery_item(item, attrs)
+                            && attrs.spec_value_of(item.refno) != 2;
+                        if !is_pipe_or_duct && !is_foreign_equi {
+                            continue;
+                        }
+                        if is_foreign_equi {
+                            violations.push(RoomViolationJson {
+                                room_num: room_num.to_string(),
+                                source_refnos: vec![item.refno.to_pdms_str()],
+                                target_refnos: vec![scene.block.room.refno().to_pdms_str()],
+                                measured_mm: 0.0,
+                                threshold_mm: 0.0,
+                                margin_mm: -1.0,
+                                has_column: false,
+                                highlight_refnos: vec![item.refno.to_pdms_str()],
+                                detail: format!(
+                                    "{room_label} {} 内存在无关设备 {}（{}）",
+                                    room_num,
+                                    item.refno.to_pdms_str(),
+                                    item.noun
+                                ),
+                            });
+                            continue;
+                        }
+                        let spec = attrs.spec_value_of(item.refno);
+                        let bran = attrs.branch_root_of(item.refno);
+                        let site_upper = attrs
+                            .ancestor_of_noun(item.refno, "SITE")
+                            .or_else(|| bran.and_then(|b| attrs.ancestor_of_noun(b, "SITE")))
+                            .map(|(_, n)| n.to_ascii_uppercase())
+                            .unwrap_or_default();
+                        let is_elec = spec == 2 || site_upper.contains("ELEC");
+                        if is_elec {
+                            continue;
+                        }
+                        let is_ves_hvac =
+                            site_upper.contains("VES-HAVC") || site_upper.contains("VES-HVAC");
+                        let is_hvac =
+                            spec == 4 || site_upper.contains("HVAC") || site_upper.contains("HAVC");
+                        let combined = bran
+                            .and_then(|b| bran_text.get(&b))
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                attrs
+                                    .name_of(item.refno)
+                                    .unwrap_or_default()
+                                    .to_ascii_uppercase()
+                            });
+                        let irrelevant_reason: Option<&str> = if is_ves_hvac {
+                            (!combined.contains("VAF"))
+                                .then_some("排烟管道（VES-HAVC）所属 BRAN 缺少 VAF，判为无关")
+                        } else if is_hvac {
+                            let has_tr = ["TRSAG", "TRAG", "TRS", "TR"]
+                                .iter()
+                                .any(|kw| combined.contains(kw));
+                            (!has_tr).then_some(
+                                "通风管道（HAVC）所属 BRAN 缺少 TR/TRS/TRSAG/TRAG，判为无关",
+                            )
+                        } else {
+                            Some("非电气非通风工艺管道通过")
+                        };
+                        if let Some(reason) = irrelevant_reason {
+                            violations.push(RoomViolationJson {
+                                room_num: room_num.to_string(),
+                                source_refnos: vec![item.refno.to_pdms_str()],
+                                target_refnos: vec![scene.block.room.refno().to_pdms_str()],
+                                measured_mm: 0.0,
+                                threshold_mm: 0.0,
+                                margin_mm: -1.0,
+                                has_column: false,
+                                highlight_refnos: vec![item.refno.to_pdms_str()],
+                                detail: format!(
+                                    "{room_label} {} 内管道 {}（{}）：{reason}",
+                                    room_num,
+                                    item.refno.to_pdms_str(),
+                                    item.noun
+                                ),
+                            });
+                        }
+                    }
+                }
             }
         }
 
@@ -1630,6 +1854,9 @@ mod tests {
     struct StubAttrs {
         names: HashMap<RefU64, String>,
         attrs: HashMap<(RefU64, &'static str), String>,
+        specs: HashMap<RefU64, i64>,
+        brans: HashMap<RefU64, RefU64>,
+        ancestors: HashMap<(RefU64, &'static str), (RefU64, String)>,
     }
 
     impl ElementAttributes for StubAttrs {
@@ -1639,10 +1866,21 @@ mod tests {
         fn name_of(&self, refno: RefU64) -> Option<String> {
             self.names.get(&refno).cloned()
         }
+        fn spec_value_of(&self, refno: RefU64) -> i64 {
+            self.specs.get(&refno).copied().unwrap_or(0)
+        }
+        fn branch_root_of(&self, refno: RefU64) -> Option<RefU64> {
+            self.brans.get(&refno).copied()
+        }
         fn attr_string_of(&self, refno: RefU64, key: &str) -> Option<String> {
             self.attrs
                 .iter()
                 .find_map(|((r, k), v)| (*r == refno && *k == key).then(|| v.clone()))
+        }
+        fn ancestor_of_noun(&self, refno: RefU64, noun: &str) -> Option<(RefU64, String)> {
+            self.ancestors.iter().find_map(|((r, n), v)| {
+                (*r == refno && n.eq_ignore_ascii_case(noun)).then(|| v.clone())
+            })
         }
     }
 
@@ -1650,6 +1888,9 @@ mod tests {
         StubAttrs {
             names: HashMap::new(),
             attrs: HashMap::new(),
+            specs: HashMap::new(),
+            brans: HashMap::new(),
+            ancestors: HashMap::new(),
         }
     }
 
@@ -1937,8 +2178,8 @@ mod tests {
     }
 
     #[test]
-    fn room_rule_catalog_exposes_all_18_rules_and_reports_unknown_ids() {
-        assert_eq!(room_rules_catalog().len(), 18);
+    fn room_rule_catalog_exposes_all_21_rules_and_reports_unknown_ids() {
+        assert_eq!(room_rules_catalog().len(), 21);
         let sem = single_room("R-EMPTY", 9, [0.0, 0.0, 0.0], [5000.0, 5000.0, 3000.0]);
         let res = evaluate_rooms(
             &sem,
@@ -1949,5 +2190,98 @@ mod tests {
         );
         assert_eq!(res.rules_run, 1);
         assert!(res.warnings.iter().any(|w| w.contains("no-such-room-rule")));
+    }
+
+    #[test]
+    fn elec_027_033_034_room_sequence_separation_and_irrelevant_pipes_and_equipment() {
+        let mut st = stub();
+        // 配电室 R-SWG：A 列机柜 1(/1CO-RD) + B 列机柜 2(/1GR-DL) → elec-027 违规；
+        //   工艺管 10(spec=1) → 033 违规；
+        //   HAVC 管 11(BRAN 含 TRS) → 放行；HAVC 管 12(BRAN 无 TR*) → 033 违规；
+        //   VES-HAVC 管 13(BRAN 无 VAF) → 033 违规；VES-HAVC 管 14(BRAN 含 VAF) → 放行
+        let sem_swg = single_room("R-SWG", 10, [0.0, 0.0, 0.0], [6000.0, 5000.0, 3500.0]);
+        st.names.insert(RefU64(1), "/1LHA-CO-RD".into());
+        st.names.insert(RefU64(2), "/1LHA-GR-DL".into());
+        st.specs.insert(RefU64(10), 1);
+        st.brans.insert(RefU64(11), RefU64(911));
+        st.ancestors
+            .insert((RefU64(911), "SITE"), (RefU64(711), "/1HVAC-SITE".into()));
+        st.names.insert(RefU64(911), "/1HVAC-TRS-01".into());
+        st.brans.insert(RefU64(12), RefU64(912));
+        st.ancestors
+            .insert((RefU64(912), "SITE"), (RefU64(712), "/1HAVC-SITE".into()));
+        st.names.insert(RefU64(912), "/1HAVC-DUCT-02".into());
+        st.brans.insert(RefU64(13), RefU64(913));
+        st.ancestors
+            .insert((RefU64(913), "SITE"), (RefU64(713), "/1VES-HAVC".into()));
+        st.names.insert(RefU64(913), "/1VES-DUCT-03".into());
+        st.brans.insert(RefU64(14), RefU64(914));
+        st.ancestors
+            .insert((RefU64(914), "SITE"), (RefU64(714), "/1VES-HAVC".into()));
+        st.names.insert(RefU64(914), "/1VES-VAF-04".into());
+
+        let e_swg = vec![
+            item(1, "EQUI", [1000.0, 1000.0, 10.0], [1800.0, 1600.0, 2210.0]),
+            item(2, "EQUI", [3000.0, 1000.0, 10.0], [3800.0, 1600.0, 2210.0]),
+            item(10, "TUBE", [500.0, 500.0, 2500.0], [5500.0, 550.0, 2550.0]),
+            item(
+                11,
+                "STRT",
+                [500.0, 1000.0, 2600.0],
+                [2000.0, 1200.0, 2800.0],
+            ),
+            item(
+                12,
+                "STRT",
+                [500.0, 2000.0, 2600.0],
+                [2000.0, 2200.0, 2800.0],
+            ),
+            item(
+                13,
+                "STRT",
+                [500.0, 3000.0, 2600.0],
+                [2000.0, 3200.0, 2800.0],
+            ),
+            item(
+                14,
+                "STRT",
+                [500.0, 4000.0, 2600.0],
+                [2000.0, 4200.0, 2800.0],
+            ),
+        ];
+        let res_swg = evaluate_rooms(
+            &sem_swg,
+            &e_swg,
+            Some(&["elec-027".into(), "elec-033".into()]),
+            &st,
+            &RoomRuleConfig::default(),
+        );
+        assert_eq!(res_swg.results[0].violation_total, 1); // 027: A vs B
+        assert_eq!(res_swg.results[1].violation_total, 3); // 033: 10(工艺) + 12(HAVC无TR) + 13(VES无VAF)
+
+        // 蓄电池室 R-BAT：蓄电池 20 + 无关工艺设备 21(spec=1) + 无关工艺管 10(spec=1) → elec-034 报 2 条
+        let sem_bat = single_room("R-BAT", 11, [0.0, 0.0, 0.0], [4000.0, 3000.0, 3000.0]);
+        st.names.insert(RefU64(20), "/1LBA-BT01".into());
+        st.specs.insert(RefU64(20), 2);
+        st.names.insert(RefU64(21), "/1RCP-PUMP01".into());
+        st.specs.insert(RefU64(21), 1);
+        let e_bat = vec![
+            item(20, "EQUI", [500.0, 200.0, 0.0], [2500.0, 600.0, 1200.0]),
+            item(21, "EQUI", [2800.0, 200.0, 0.0], [3400.0, 800.0, 1200.0]),
+            item(
+                10,
+                "TUBE",
+                [500.0, 1500.0, 2000.0],
+                [3500.0, 1550.0, 2050.0],
+            ),
+        ];
+        let res_bat = evaluate_rooms(
+            &sem_bat,
+            &e_bat,
+            Some(&["elec-034".into()]),
+            &st,
+            &RoomRuleConfig::default(),
+        );
+        assert_eq!(res_bat.results[0].violation_total, 2);
     }
 }
