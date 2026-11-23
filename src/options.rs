@@ -2522,11 +2522,12 @@ pub struct MbdTypeRuleConfig {
 /// 这张表比 getmbdtype 宽（读代码）：getmbdtype 只把 SITE 名含 INST / PIPE 的站点里的 BRAN 当管道、EQUI 当设备；
 /// 暖通、电气站点的 BRAN 给 HVAC / ELEC（L40-43），暖通站点的设备给 HVACEQUI（L71-72），都归 MBD 模块之外的窗体；
 /// L73 的 ELECPIPE 先被 L69 的 PIPE 截走，电气站点的设备、以及名字里没有这几个关键字的站点都不给类型。这张表把这些
-/// 站点的 BRAN 照 EM4 管道标、设备照 EM4 设备标。这里原先引的「决定（plant3d-web#103）」在 #103 里查不到；
-/// 2026-11-12 用户确认缺省表这一期不动，要不要照 getmbdtype 收窄另开票。样例库与各项目实际怎么判由项目配置
-/// `DbOption.toml` 的 `[mbd_type_rules]` 决定（写了 `rules` 就整表替换这张缺省表的规则）。另：AMS 的 EM4 管道金样
-/// `24383_99996` 在电气站点下，是 10 根 `/ACP1000-Ventilated` FTUB 组成的通风电缆桥架，不是真管道（2026-11-12
-/// 核对）；AMS 电气站点下的 BRAN 都是电缆桥架，照这张表按 EM4 管道出图。
+/// 站点的 BRAN 照 EM4 管道标、设备照 EM4 设备标。2026-11-23 用户在 plant3d-web#151 正式决定**保持当前较宽的缺省表**：
+/// 未写项目配置时避免误伤非标准命名或无关键字站点下的工艺管/设备；各项目需要收窄（如 AMS 排除电缆桥架站点、
+/// 或按专业站点区分）时，统一通过项目配置 `DbOption.toml` 的 `[mbd_type_rules]` 整表替换（写了 `rules` 就整表替换
+/// 这张缺省表的规则）。另：AMS 的 EM4 管道金样 `24383_99996` 在电气站点下，是 10 根 `/ACP1000-Ventilated` FTUB
+/// 组成的通风电缆桥架，不是真管道（2026-11-12 核对）；AMS 电气站点下的 BRAN 都是电缆桥架，未收窄配置时照这张表
+/// 按 EM4 管道出图。
 pub fn default_mbd_type_rules() -> MbdTypeRulesConfig {
     let words = |items: &[&str]| {
         items
