@@ -4687,7 +4687,7 @@ async fn execute_frozen_batch_body(
     side_effect_failed |= settlement_failed;
 
     // 异地同步发布（与旧自动路径对齐：数据批次成功才发布该文件）。
-    #[cfg(feature = "mqtt")]
+    #[cfg(all(feature = "mqtt", not(feature = "collab_relay")))]
     if applied {
         // 报真正应用到的会话号，与紧邻的 SYST 派生入账同口径；`job.end_sesno`
         // 是入队时的预期上界，冻结重扫之后可能已经不是它了。
@@ -6401,7 +6401,7 @@ fn assert_refresh_candidate_snapshot_contract() {
 }
 
 /// 数据批次成功后的异地同步发布（与旧 `execute_incr_update` 成功路径对齐）。
-#[cfg(feature = "mqtt")]
+#[cfg(all(feature = "mqtt", not(feature = "collab_relay")))]
 async fn publish_sync(mgr: &Arc<AiosDBManager>, job: &FrozenBatch, _end_sesno: i32) {
     use crate::data_interface::sync_publisher::SyncPublisher;
 

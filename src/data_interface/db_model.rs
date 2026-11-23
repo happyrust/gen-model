@@ -474,7 +474,7 @@ impl AiosDBManager {
             db_option.project_code
         ));
         let mqtt_client = Arc::new(mqtt_inst.client);
-        #[cfg(feature = "mqtt")]
+        #[cfg(all(feature = "mqtt", not(feature = "collab_relay")))]
         tokio::task::spawn(async move {
             loop {
                 let event = mqtt_inst.el.poll().await;
