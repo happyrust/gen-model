@@ -2731,11 +2731,11 @@ mod tests {
         }
     }
 
-    /// S5 验收：集合里 DCHC=0 的成员逐个点名（今天十九个。十八个来自 e3d-model：`DIR` catalogue_point、
+    /// S5 验收：集合里 DCHC=0 的成员逐个点名（今天二十个。十九个来自 e3d-model：`DIR` catalogue_point、
     /// `FILL`/`PKEY` section、`GTYP` route、`UKEY` udet、`VXREF` polyhedron、`NGMR` catalogue 的宿主扣减、
     /// 电缆在途段的 `CMPR`/`OUTD`/`MINBEN` 与连接弯半径 `BRAD`、GENPRI 归档里的 B-rep `ELDATA`、跨管分支点接管的
     /// `HREF`/`TREF`（route）、吊架与竖井 spec 门 `HSPE`/`PSPE`（route / pipeline）、PJOI 现算标架找目录件
-    /// 中性轴线的 `NARE`、SJOI 现算标架里关节留不留在站位的 `JFRE`（datum）；一个来自 e3d-io 目录求值的设计侧读点：支撑件的管外径经 `COMPRE` 找被支撑的构件
+    /// 中性轴线的 `NARE`、SJOI 现算标架里关节留不留在站位的 `JFRE`（datum）、REFGLN 对侧网格面的 `GRDREF`；一个来自 e3d-io 目录求值的设计侧读点：支撑件的管外径经 `COMPRE` 找被支撑的构件
     /// （[`E3D_IO_DESIGN_SIDE_READS`]，GitHub #132）——core 会话内不为它们重画，我们却真拿它们生成，S6 的第二票就是
     /// 为它们立的）；老五个元数据名一个都不在（S6 「`NAME` 等仍放行」的前提）。
     #[test]
@@ -2749,8 +2749,8 @@ mod tests {
         assert_eq!(
             zero,
             [
-                "BRAD", "CMPR", "COMPRE", "DIR", "ELDATA", "FILL", "GTYP", "HREF", "HSPE", "JFRE",
-                "MINBEN", "NARE", "NGMR", "OUTD", "PKEY", "PSPE", "TREF", "UKEY", "VXREF"
+                "BRAD", "CMPR", "COMPRE", "DIR", "ELDATA", "FILL", "GRDREF", "GTYP", "HREF", "HSPE",
+                "JFRE", "MINBEN", "NARE", "NGMR", "OUTD", "PKEY", "PSPE", "TREF", "UKEY", "VXREF"
             ]
         );
         for name in DATA_ONLY_ATTR_NAMES {
@@ -2833,7 +2833,10 @@ mod tests {
         // （反查级联读 `CMPF.CFRA` / `COFI.PFRE`）进了 `names`，这次只是 `e3d_model` 一半从 204 追到 206
         // ——`the_generation_read_set_mirrors_e3d_model_and_the_model_side_modules` 钉的是那一半。
         // 2026-11-23：结构连接在设计元素上读 `BFORI`（`POS` / `ORI` 本来就在并集里），条数 207 → 208。
-        assert_eq!(generation_read_set().len(), 208, "读取集合条数漂移");
+        // 2026-11-24：e3d-model `4bac94c`（REFGLN 按两张 GRIDPL 的交线裁网格参考线）读 `GRDREF` /
+        // `LVIS` / `RADIPL`。`e3d_model` 一半 206 → 209，并集 208 → 211。`GRDREF` 是字典 DCHC=0，
+        // 上面那一列从 19 个变成 20 个；`LVIS` 是 DCHC=4，`RADIPL` 不在字典里。
+        assert_eq!(generation_read_set().len(), 211, "读取集合条数漂移");
     }
 
     /// `PLCF`（开发计划 2026-09-15 S1 / D4）：三态与字典快照对得上，且**只作报表**——
