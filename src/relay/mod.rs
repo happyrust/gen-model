@@ -212,6 +212,7 @@ pub async fn start(request: StartRequest) -> anyhow::Result<StartOutcome> {
         }
     };
 
+    // 重新激活先清空。订阅端若再收到仍冲突的清单会重新登记；不再冲突的旧记录不会粘住。
     conflicts::clear();
     let publisher_health = ConnCellHandle::new_not_running_labeled("publisher", &config.location);
     publisher_health.reset_for_activation(activated_at);
@@ -318,6 +319,8 @@ pub async fn stop() {
         runtime.publisher_health.mark_stopped(now);
         runtime.subscriber_health.mark_stopped(now);
         runtime.watch_health.mark_stopped();
+        // 停掉再换 location 时清掉登记簿。它只增不减，不清的话改回不重名之后警告还会留在 peers 里。
+        conflicts::clear();
     }
 }
 
