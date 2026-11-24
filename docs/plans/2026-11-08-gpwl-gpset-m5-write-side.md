@@ -16,7 +16,8 @@
 | `Transaction::rename` / `move_to` / `reorder` / `delete` | 763 / 598 / 669 / 854 | 改名、换 owner、排序、删 |
 | `Transaction::add_reference_member(group, member, at)` | 697 | **引用列表**成员（`member_list_is_referenced` 为真的 noun，如 `GROU`） |
 | `Transaction::commit(request)` / `commit_reporting` / `stage` | 940 / 950 / 893 | 提交 / 带报告提交 / 只校验不写 |
-| `RecordDraft::set_explicit_refno(hash, RefNo)` | record.rs:490 | **写 `GPREF`** 正是这一条 |
+| `RecordDraft::set_implicit_refno(hash, RefNo, word_offset)` | record.rs | **写 `GPREF` 的主路径**：`desvir.dat` 中 `GPITEM.GPREF` 为 wide 隐式槽（`word_offset = 11`，2 字，type 16）；`set_explicit_refno` 仅在模板声明 `word_offset == 0` 时兜底 |
+| `RecordDraft::set_explicit_refno(hash, RefNo)` | record.rs:490 | 显式流写 refno（`GPREF` 兜底路径，非 `desvir.dat` 默认槽位） |
 | `RecordDraft::set_int_array_hunk(hash, &[i32])` | record.rs:567 | **写 `SCOSEL`** 正是这一条 |
 | `RecordDraft::set_explicit_words(hash, type_code, Vec<u32>)` | record.rs:474 | 裸字数组 |
 | `RecordDraft::set_explicit_text_ascii(hash, text)` | record.rs:429 | ASCII 文本属性 |
@@ -24,7 +25,7 @@
 属性名 → hash 走 `e3d_attlib::db1_hash(name)`（`transaction.rs:431` 就是这么做的），不需要硬编码 hash。
 
 **缺口**：上层要写「一个 GPSET 收一个设计元素」时，得自己 `insert(GPSET, GPITEM)` → 拿到 refno →
-`set_explicit_refno(db1_hash("GPREF"), target)` → 再管去重、跨库、成员位置。这段是分组语义，
+按模板隐式槽（`word_offset = 11`）调 `set_implicit_refno(db1_hash("GPREF"), target, offset)`（显式流兜底）→ 再管去重、跨库、成员位置。这段是分组语义，
 散在调用方就会各写各的。
 
 ## 2. 建议新增的 API（e3d-io `write/group.rs`）
@@ -57,26 +58,30 @@ impl<'a> Transaction<'a> {
 四条都只是把已有原语串起来，不新增底层能力：
 
 - `insert_gpwl` / `insert_gpset` = `insert(owner, noun, Some(name), |_, _| Ok(()))`；
-- `insert_gpset_member` = `insert(gpset, GPITEM, None, |draft, _| draft.set_explicit_refno(db1_hash("GPREF"), target))`，
-  外加「同 target 已存在就回已有的」这条去重（读一遍现有成员，比新增一次便宜）；
+- `insert_gpset_member` = `insert(gpset, GPITEM, None, |draft, template| ...)`，先从模板查 `GPREF` 的 `wide.location.word_offset()`（`desvir.dat` 中为 `11`），非 0 走 `draft.set_implicit_refno(gpref, target, offset)`，仅当模板声明 `word_offset == 0` 时回落 `draft.set_explicit_refno(gpref, target)`；外加「同 target 已存在就回已有的」去重（`gpref_of` 同样先读隐式槽再兜底显式流，保证与写入口径对偶）；
 - `set_gpset_rules` 直接走 `set_int_array_hunk`，type-20 二进制 hunk，无文本中转、无 0x3FFF 上限
-  （e3d-io `write/group.rs:110-118` → `record.rs:567-570` 的 `set_hunk_words(hash, 20, len, payload)`）。
+  （e3d-io `write/group.rs:124-134` → `record.rs:567-570` 的 `set_hunk_words(hash, 20, len, payload)`）。
 
 ## 3. 三个必须做对的点
 
-**3.1 GPREF 是隐式属性，不是成员链**
+**3.1 `GPREF` 是隐式槽属性（`word_offset = 11`），不是显式流，也不是成员链**
 
-`GPITEM` 是 GPSET 的成员链成员（`owner = GPSET`），真身靠 `GPREF` 隐式属性指过去。
-所以「加成员」= 插一个 GPITEM + 写它的 GPREF，**不是** `add_reference_member`。
-后者是 `GROU` 那种引用列表 noun 的路径（`member_list_is_referenced` 判定），GPITEM 不走这条。
-搞混的后果是成员链上出现真身 refno，而 E3D 展开时找不到 GPITEM，分组变空。
+`GPITEM` 是 GPSET 的成员链成员（`owner = GPSET`），真身靠 `GPREF` 隐式槽属性指过去。
+所以「加成员」= 插一个 `GPITEM` + 写它的 `GPREF` 隐式槽，**不是** `add_reference_member`。
+后者是 `GROU` 那种引用列表 noun 的路径（`member_list_is_referenced` 判定），`GPITEM` 不走这条。
+搞混的后果是成员链上出现真身 refno，而 E3D 展开时找不到 `GPITEM`，分组变空。
+
+- **为什么不能只写显式流**：`desvir.dat` 里 `GPITEM` 把 `GPREF` 声明在 wide 隐式区 `word_offset = 11`（2 字，type 16），E3D 与读侧都按 wide 偏移从隐式区取值；只写显式流时读侧拿不到值、静默回落为模板默认 `0`，分组变空。`e3d-io` 实作按模板 `word_offset` 优先调用 `RecordDraft::set_implicit_refno(gpref, target, 11)`，仅在 `word_offset == 0` 时兜底 `set_explicit_refno`。
+- **E3D `SITEM` 与 `GPREF` 等价**：`desvir.dat` 只声明 `GPREF`；E3D 命令行的 `SITEM`（`Core3D.dll` `DB_PseudoGroupSITEM::getAtt`/`putAtt` @ `0x108B4700`/`0x108BAB50`）读写的就是同一个 `word_offset = 11` 隐式槽，已由 E3D TTY 副本实测印证。
+- **IDA 核验 `GPITEM` 隐式区字 `6..10` 安全性**：`core.dll`（`sub_5AB2D40` / `sub_5AEA500` / `sub_5AEC110`）反编译证实，元素隐式区字 `6..9` 为显式属性流与成员块的盘址、字 `10` 为打包头 `0x20000000 | (explicit_words << 14) | member_words`。`e3d-io` 新建 `GPITEM` 时将字 `6..10` 写为 `[0, 0, 0, 0, 0x20000000]` 完全符合 dabacon 格式，安全无副作用。
+- **`GPRFTY`（隐含 `TUBI`）注意事项**：`DB_PseudoGroupSITEM::getAtt`/`putAtt`（`Core3D.dll` `0x108B4700`/`0x108BAB50`）通过 `GPITEM.GPRFTY` 区分目标是否为隐含管身 `TUBI`（隐含 `TUBI` 与其所属/离开侧管件共享 refno）。当前 `insert_gpset_member` 仅面向常规具名/refno 设计元素（`GPRFTY` 保持模板默认）；若后续支持把隐含 `TUBI` 加入分组，必须同步写入 `GPRFTY`。
 
 **3.2 跨库 GPREF**
 
 `target` 可以在别的库（真库样本里 GPITEM 在 250218、GPREF 指向 250209）。
 `Transaction` 是按单库文件打开的（`Transaction::open(path, ...)`），所以跨库成员要：
-- 在 GPITEM 所在的库里写 GPREF（refno 的 dbno 段原样带上，`RefNo` 自带）；
-- 目标库不需要同时开着——`set_explicit_refno` 只写 refno 值，不校验目标存在。
+- 在 GPITEM 所在的库里写 `GPREF` 隐式槽（refno 的 dbno 段原样带上，`RefNo` 自带）；
+- 目标库不需要同时开着——`set_implicit_refno` / `set_explicit_refno` 只写 refno 值，不校验目标存在。
 
 但**校验目标存在**这件事得由调用方（gen-model）在写之前做，否则写进一个悬空引用，
 读侧就会落到 `target_missing` 那个坏槽。这条和读侧三原因码是对偶的。

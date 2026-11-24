@@ -107,6 +107,43 @@
                                  }
                   },
                   {
+                      "id":  "A13-gpitem-gpref-vs-sitem",
+                      "situation":  "用户在 GPWL /AIOS-SUITE-T5-P5-GPWL 下分别建两个 GPSET 与各自 GPITEM：其一通过 E3D 命令 SITEM 指向 /AIOS-SUITE-T5-P5-EQ1，其二直接写隐式属性 GPREF 指向 /AIOS-SUITE-T5-P5-EQ2，对照两者在 Q ATT / Q SMEMB / Q SEXPND 上的完全等价性并保存；随后删除两个 GPSET（连同 GPITEM）并保存还原。",
+                      "change_types":  [
+                                           "CT-A13",
+                                           "CT-S1",
+                                           "CT-S3"
+                                       ],
+                      "tickets":  [
+                                      "gen-model#328"
+                                  ],
+                      "apply":  "ida_gaps/gpitem_gpref_vs_sitem_apply.mac",
+                      "restore":  "ida_gaps/gpitem_gpref_vs_sitem_restore.mac",
+                      "db":  8000,
+                      "expected_net":  "modified",
+                      "expect":  {
+                                     "changed":  [
+                                                     "/AIOS-SUITE-T5-P5-GPWL 下新增/删除 GPSET-SITEM（GPITEM SITEM -> /EQ1）与 GPSET-GPREF（GPITEM GPREF -> /EQ2），两者均写入 GPITEM wide 隐式槽 word_offset=11 且 Q SMEMB/SEXPND 均正确解析出目标设备"
+                                                 ],
+                                     "rebuild":  [
+
+                                                 ],
+                                     "remove":  [
+
+                                                ],
+                                     "untouched":  [
+                                                       "/AIOS-SUITE-T5-P5-CTRL-EQ",
+                                                       "/AIOS-SUITE-T5-P5-EQ1",
+                                                       "/AIOS-SUITE-T5-P5-EQ2"
+                                                   ],
+                                     "geometry":  "预期与 A13-gpset-gpitem-secondary 同口径：SITEM 与 GPREF 写入同一隐式槽，不改变任何目标设备主 OWNER 与几何（全 21 成员 0.00 mm 差异，DESI 零重建）。",
+                                     "why":  "固化 2026-11-23 APS 副本实测（output/gp-group-audit/_cases/T4-sitem-vs-gpref-write.mac）与 IDA 结论（Core3D.dll DB_PseudoGroupSITEM::getAtt/putAtt）：证明 E3D 命令行 SITEM 与底层隐式属性 GPREF（word_offset=11）完全等价，为 e3d-io set_implicit_refno 写侧路径提供可重复的回归验证。"
+                                 },
+                      "status":  "draft",
+                      "known_gap":  null,
+                      "evidence":  "output/gp-group-audit/_cases/T4-sitem-vs-gpref-write.mac（APS 副本 TTY 实测通过；AMS db8000 套件宏对已就绪待跑）"
+                  },
+                  {
                       "id":  "D2-flrcov-move",
                       "situation":  "用户在 BBLOCK->BLEVEL->ROOM->DETGRP 下仅平移 P23 地面铺层 FLRCOV /AIOS-SUITE-T5-P5-FC1（BY E 500 WRT /*），不动其下 FLRLAY 与 LOOP 顶点，然后保存；再西移 500 mm 还原并保存。",
                       "change_types":  [

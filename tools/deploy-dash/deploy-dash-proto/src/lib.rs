@@ -40,6 +40,10 @@ pub const SCHEMA: u32 = 1;
 pub const AGENT_NAME: &str = "deploy-dash-agent";
 /// 代理缺省端口（设计第 10 节第 5 条）。
 pub const DEFAULT_PORT: u16 = 8600;
+/// 管理员默认登录账号（未单独配置时）。
+pub const DEFAULT_ADMIN_USERNAME: &str = "admin";
+/// 管理员默认登录密码（未单独配置时）。
+pub const DEFAULT_ADMIN_PASSWORD: &str = "admin";
 /// 客户端标识头（给审计用，不参与鉴权）：`<计算机名>\<用户名>`。
 pub const HEADER_CLIENT: &str = "X-Client";
 /// 每个日志来源的环形缓冲行数。
@@ -53,6 +57,10 @@ pub const LOGS_MAX_LIMIT: usize = 5000;
 /// 端点路径。
 pub mod paths {
     pub const PING: &str = "/v1/ping";
+    pub const AUTH_LOGIN: &str = "/v1/auth/login";
+    pub const AUTH_LOGOUT: &str = "/v1/auth/logout";
+    pub const AUTH_ME: &str = "/v1/auth/me";
+    pub const AUTH_PASSWORD: &str = "/v1/auth/password";
     pub const INFO: &str = "/v1/info";
     /// `?since=<seq>&summary=0|1`
     pub const STATUS: &str = "/v1/status";
