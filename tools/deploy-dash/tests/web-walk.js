@@ -9,6 +9,8 @@
 // shot 带 sels（选择器数组）只截这些元素合起来的那一块，四周留 pad（缺省 8）像素；不滚动页面，弹出的菜单不会被滚动关掉。
 // 单步出错记为失败但不中断后续收集；全部断言通过返回退出码 0，有任何失败返回退出码 1。
 // typefile / typefileif 读到的文件内容只送进页面，不打印。
+// --reqlog <文件>：把页面发往 /v1/ 的请求逐条记下来（方法、路径、排序后的查询串、请求体），给 reqlog-diff.js 对拍两个页面用（规范 048）。
+// 请求体里名字像口令、令牌、密钥的字段只记摘要，不记原值；请求头只记带没带令牌和自定义头的名字。不加这个参数时什么都不记。
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -44,6 +46,21 @@ const tokenFile = path.resolve(opt('--token-file') || path.join(mockRoot, 'run',
 const upgradeKeyFile = path.resolve(opt('--upgrade-key-file') || path.join(mockRoot, 'run', 'gui', 'upgrade.key'));
 const pick1 = path.resolve(opt('--pick1') || path.join(runDir, 'web', 'pick', 'rs-server.exe'));
 const pick2 = path.resolve(opt('--pick2') || path.join(runDir, 'web', 'pick2', 'rs-server.exe'));
+const reqLogFile = opt('--reqlog') ? path.resolve(opt('--reqlog')) : '';
+
+// 请求体里像秘密的字段只留摘要：对拍要比的是「是不是同一个值」，用不着原值
+function redactBody(text) {
+  const digest = s => 'sha256:' + crypto.createHash('sha256').update(String(s)).digest('hex').slice(0, 12);
+  let v;
+  try { v = JSON.parse(text); } catch (_) { return { notJson: digest(text), bytes: Buffer.byteLength(String(text)) }; }
+  const walk = (x, key) => {
+    if (Array.isArray(x)) return x.map(y => walk(y, key));
+    if (x && typeof x === 'object') return Object.fromEntries(Object.entries(x).map(([k, y]) => [k, walk(y, k)]));
+    if (typeof x === 'string' && /pass|token|secret|key/i.test(key || '')) return digest(x);
+    return x;
+  };
+  return walk(v, '');
+}
 
 function sha256File(filePath) {
   try {
@@ -95,6 +112,8 @@ async function main() {
   let id = 0;
   const pending = new Map();
   const logs = [];
+  const reqs = [];
+  let stepNo = 0, stepOp = '', stepLabel = '';
   let loadFired = null;
   const send = (method, params = {}) => new Promise((res, rej) => {
     const i = ++id;
@@ -122,12 +141,31 @@ async function main() {
     } else if (m.method === 'Page.javascriptDialogOpening') {
       logs.push('[dialog.' + m.params.type + '] ' + m.params.message);
       send('Page.handleJavaScriptDialog', { accept: true }).catch(() => {});
+    } else if (m.method === 'Network.requestWillBeSent' && reqLogFile) {
+      const r = m.params.request;
+      let u, pageOrigin = '';
+      try { u = new URL(r.url); } catch (_) { return; }
+      if (!u.pathname.startsWith('/v1/')) return;
+      try { pageOrigin = new URL(m.params.documentURL).origin; } catch (_) { /* 没有文档地址就当作跨源 */ }
+      const names = Object.keys(r.headers || {}).map(h => h.toLowerCase());
+      reqs.push({
+        step: stepNo, op: stepOp, label: stepLabel,
+        method: r.method,
+        // 发给页面自己这个源的不记源（两个页面的源可以不同）；发给别的服务器的记下来
+        origin: u.origin === pageOrigin ? '' : u.origin,
+        path: u.pathname,
+        query: [...u.searchParams.entries()].map(([k, v]) => k + '=' + v).sort(),
+        auth: names.includes('authorization'),
+        xHeaders: names.filter(h => h.startsWith('x-')).sort(),
+        body: r.postData === undefined ? (r.hasPostData ? { omitted: true } : null) : redactBody(r.postData)
+      });
     }
   };
   await send('Page.enable');
   await send('Runtime.enable');
   await send('Log.enable');
   await send('DOM.enable');
+  if (reqLogFile) await send('Network.enable');
   const evalJs = async (js) => {
     const r = await send('Runtime.evaluate', { expression: js, awaitPromise: true, returnByValue: true });
     if (r.exceptionDetails) throw new Error('eval: ' + ((r.exceptionDetails.exception && r.exceptionDetails.exception.description) || r.exceptionDetails.text));
@@ -161,6 +199,7 @@ async function main() {
   };
   const show = v => (typeof v === 'string' ? v : JSON.stringify(v));
   for (const s of steps) {
+    stepNo++; stepOp = s.op; stepLabel = s.label || s.sel || '';
     try {
       switch (s.op) {
         case 'size':
@@ -315,6 +354,11 @@ async function main() {
       results.push({ label: 'step ' + s.op + ' ' + what, ok: false });
       console.log('STEP-FAIL ' + s.op + ' ' + what + ': ' + e.message);
     }
+  }
+  if (reqLogFile) {
+    fs.mkdirSync(path.dirname(reqLogFile), { recursive: true });
+    fs.writeFileSync(reqLogFile, reqs.map(r => JSON.stringify(r)).join('\n') + (reqs.length ? '\n' : ''));
+    console.log('reqlog> ' + reqs.length + ' 个请求记在 ' + reqLogFile);
   }
   const failed = results.filter(r => !r.ok).length;
   console.log(`== ${results.length - failed}/${results.length} 通过` + (failed ? `，${failed} 项不符` : ''));

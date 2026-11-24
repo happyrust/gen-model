@@ -1,0 +1,63 @@
+// 对拍两份请求记录（web-walk.js --reqlog 写的），规范 048 的 SC-2：新页面发给面板服务的请求要和旧页面一致。
+//   node reqlog-diff.js <旧页面.jsonl> <新页面.jsonl> [--ignore-query k1,k2] [--ignore-body k1,k2]
+//
+// 规则：
+//   写请求（GET 以外）：逐条比，顺序、目标、路径、查询串、请求体、带没带令牌、自定义头的名字都要一致。
+//   读请求（GET）：按「目标、路径、查询键的集合」比有没有，不比次数——轮询发几次和时机有关。
+//   路径里纯数字的一段（任务号这类，模拟代理每次运行接着往下编）不比具体的数，只比位置：/v1/jobs/12 和 /v1/jobs/20 算同一种。
+//   --ignore-query / --ignore-body：每次都变的查询参数或请求体字段（时间戳、随机数），只比有没有这个键，不比值。
+// 全部一致退出码 0，有差异退出码 1，用法不对退出码 2。
+'use strict';
+const fs = require('fs');
+
+const [, , fileA, fileB, ...rest] = process.argv;
+if (!fileA || !fileB) {
+  console.error('用法: node reqlog-diff.js <旧页面.jsonl> <新页面.jsonl> [--ignore-query k1,k2] [--ignore-body k1,k2]');
+  process.exit(2);
+}
+const list = name => { const i = rest.indexOf(name); return new Set(i >= 0 ? String(rest[i + 1] || '').split(',').filter(Boolean) : []); };
+const ignoreQuery = list('--ignore-query');
+const ignoreBody = list('--ignore-body');
+const load = f => fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l));
+
+// 请求体：键排序；要忽略的字段只留个占位
+const norm = x => {
+  if (Array.isArray(x)) return x.map(norm);
+  if (x && typeof x === 'object') {
+    return Object.fromEntries(Object.keys(x).sort().map(k => [k, ignoreBody.has(k) ? '(不比)' : norm(x[k])]));
+  }
+  return x;
+};
+const pathOf = r => String(r.path).replace(/\/\d+(?=\/|$)/g, '/:n');
+const queryOf = r => (r.query || []).map(q => (ignoreQuery.has(q.split('=')[0]) ? q.split('=')[0] + '=(不比)' : q));
+const writeKey = r => JSON.stringify([r.method, r.origin || '', pathOf(r), queryOf(r), !!r.auth, r.xHeaders || [], norm(r.body)]);
+const readKey = r => JSON.stringify([r.origin || '', pathOf(r), [...new Set((r.query || []).map(q => q.split('=')[0]))].sort()]);
+const show = r => `${r.method} ${r.origin || ''}${r.path}${(r.query || []).length ? '?' + r.query.join('&') : ''}${r.body ? ' ' + JSON.stringify(r.body).slice(0, 200) : ''}  （第 ${r.step} 步 ${r.op}${r.label ? '：' + String(r.label).slice(0, 40) : ''}）`;
+
+const a = load(fileA);
+const b = load(fileB);
+const isWrite = r => r.method !== 'GET';
+const wa = a.filter(isWrite);
+const wb = b.filter(isWrite);
+const problems = [];
+
+for (let i = 0; i < Math.max(wa.length, wb.length); i++) {
+  if (!wa[i]) problems.push(`写请求 #${i + 1}：新页面多发了一条\n    新：${show(wb[i])}`);
+  else if (!wb[i]) problems.push(`写请求 #${i + 1}：新页面少发了一条\n    旧：${show(wa[i])}`);
+  else if (writeKey(wa[i]) !== writeKey(wb[i])) problems.push(`写请求 #${i + 1} 不一致\n    旧：${show(wa[i])}\n    新：${show(wb[i])}`);
+  if (problems.length >= 20) { problems.push('（写请求的差异太多，后面的不列了）'); break; }
+}
+
+const ra = new Map(a.filter(r => !isWrite(r)).map(r => [readKey(r), r]));
+const rb = new Map(b.filter(r => !isWrite(r)).map(r => [readKey(r), r]));
+for (const [k, r] of ra) if (!rb.has(k)) problems.push(`读请求：新页面没有发过\n    旧：${show(r)}`);
+for (const [k, r] of rb) if (!ra.has(k)) problems.push(`读请求：旧页面没有发过\n    新：${show(r)}`);
+
+console.log(`旧页面：写请求 ${wa.length} 条，读请求 ${ra.size} 种（共 ${a.length - wa.length} 条）`);
+console.log(`新页面：写请求 ${wb.length} 条，读请求 ${rb.size} 种（共 ${b.length - wb.length} 条）`);
+if (problems.length) {
+  for (const p of problems) console.log('不一致：' + p);
+  console.log(`== 有 ${problems.length} 处不一致`);
+  process.exit(1);
+}
+console.log('== 请求一致');
