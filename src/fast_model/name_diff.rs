@@ -1472,4 +1472,4 @@ pub fn summarize_units(
 
 #[cfg(test)]
 #[path = "name_diff_tests.rs"]
-mod tests;
+pub(crate) mod tests;

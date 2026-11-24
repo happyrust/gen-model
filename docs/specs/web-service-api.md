@@ -3390,6 +3390,35 @@ A 时不存在 → `kind: "created"`；B 时不存在 → `"deleted"`；两头�
   404 `SESSION_NOT_FOUND`（会话不在链上）、404 `REFNO_NOT_FOUND`（范围节点两侧都不存在）、503 `SOURCE_NOT_FOUND` / `SOURCE_CHANGED`、
   504 `COMPUTATION_TIMEOUT`（超过 300 秒）、422 `identity_mismatch`（§3）。
 
+#### 4.17.1 缺省入口：以上一次提资为基准（2026-11-25，gen-model #137）
+
+- 不给 `a`、`b` 就是缺省入口：rs-server 提资（#99，`rows=0`）与提资预览（#100）用它。应答 `baseline: "published"`、`a: null`。
+- **目标一侧**取这个库的**应用水位**（`dbnum_watermark` 的 `applied_sesno`，rs-server 提资读的就是数据库里这个会话的状态），写在 `target_sesno` 上；
+  库还没有入库（应用水位为 0）回 409 `DB_NOT_INGESTED`。范围节点要在应用水位上存在，否则 404 `REFNO_NOT_FOUND`。
+- **列单元**：范围里当前有真实名字的最小交付单元。没有真实名字的单元不处理，只计 `skipped.unnamed_units`；同名的单元进 `duplicates[]`、不出汇总。
+- **逐个单元找基准**（读 `datacenter_version` 与本库的 `datacenter_delete`，都只读）：
+
+  | 情形 | 基准 | `baseline_source` / `baseline_problem` |
+  |---|---|---|
+  | 版本记录上有「提资时的会话号」`published_sesno`（rs-server #99 写入） | 它 | `published_sesno` |
+  | 没有 `published_sesno`，指纹里有 `published_fingerprint.max_sesno` | 它 | `fingerprint_sesno` |
+  | 两个都没有 | 无，单元按 `modified` 处理、不出元素行 | `no_baseline` |
+  | 基准会话不在会话链上（会话被合并），或晚于应用水位 | 无，同上 | `baseline_not_on_chain`（另记一条 `warnings`） |
+  | 自己没有版本记录，但本库交付删除记录里有一条旧位号等于它的名称、类型相同、旧参考号有版本记录（**接替**；原因是删除还是改名都算） | 旧参考号版本记录上的基准（同上两档） | `superseded_record`；`superseded_refno` / `old_refno` 是旧参考号，`renumbered` 按新旧参考号是否不同 |
+  | 都没有 | 不比：单元与属于它的行都是 `added`，`never_published: true` | — |
+
+- 把单元按基准会话分组，每组做一次两会话对比（与显式入口同一套算法，范围是这一组单元的新参考号与被接替的旧参考号）。
+- **删除与改名**：已提资（有版本记录）、在应用水位上已经不是有真实名字的单元、也没有被谁接替的，在它的基准会话上确认它当时是范围里的、
+  有真实名字的单元，旧名称出一行 `deleted`。元素还在、只是改了名的，新名称那一行 `added` 并与旧名称互相指明（`renamed_from` / `renamed_to`），
+  它有自己的版本记录，**不标** `never_published`。读不回基准的这类记录记一条 `warnings`，调用方对它们走现有路径。
+- **跨单元对账**：各组结果合并时，同一个名称、类型、类别只留一行，同一个单元只留一条汇总（`added` / `deleted` 优先于 `modified`，`modified`
+  优先于 `unchanged`）。有名构件从一个单元挪到另一个单元：一行 `modified`，两个单元都判 `modified`。改名后旧名称被别的新构件占用的，以接替为准。
+- **不出这些行**：不属于任何单元的容器（SITE、ZONE、PIPE 等）、所在单元没有真实名字的有名构件。
+- `stats` 多两格：`baseline_groups`（不同基准会话的组数，每组一次对比，冷算开销主要在这里，#137 V6）、`non_unit_version_records`
+  （版本记录对到的元素在应用水位上存在、但类型不属于最小交付单元的条数——工艺、仪控支吊架的 `:SUPP` ZONE、电气接地 STRU 等；它们不在结果里，
+  调用方走现有路径，#137 V10）。
+- **只读**：这条路由对 `datacenter_version`、`datacenter_delete` 一条写语句都不发。
+
 ## 5. WebSocket 协议（`GET /api/v1/ws`）
 
 ### 5.1 信封

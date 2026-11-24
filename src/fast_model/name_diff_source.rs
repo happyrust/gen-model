@@ -381,6 +381,10 @@ pub struct NameDiffStats {
     pub index_diff_ms: u128,
     pub scan_ms: u128,
     pub compare_ms: u128,
+    /// 缺省入口：不同基准会话的组数（每组一次两会话对比）。
+    pub baseline_groups: usize,
+    /// 缺省入口：版本记录对到的元素在应用水位上存在、但类型不属于最小交付单元的条数（V10）。
+    pub non_unit_version_records: usize,
 }
 
 /// `GET /api/v1/name-diff` 的应答。
@@ -466,7 +470,7 @@ pub fn shape_report(
     (counts, units, page, truncated, next_cursor)
 }
 
-fn cap_warnings(warnings: &mut Vec<String>) {
+pub(crate) fn cap_warnings(warnings: &mut Vec<String>) {
     let total = warnings.len();
     if total > MAX_WARNINGS {
         warnings.truncate(MAX_WARNINGS);
@@ -524,18 +528,22 @@ pub fn compare_sessions(
         Ok(())
     };
     let diff_started = Instant::now();
-    let window = e3d_model::increment::collect_window(file, a, b).map_err(|e| {
-        UnitVersionsError::new(
-            "INDEX_DIFF_FAILED",
-            format!("e3d-io 索引差分 {a}→{b} 失败（{}）：{e}", file.display()),
-        )
-    })?;
-    let candidates: Vec<Key> = window
-        .diff
-        .changes
-        .iter()
-        .map(|candidate| key_of(candidate.refno()))
-        .collect();
+    let candidates: Vec<Key> = if a == b {
+        Vec::new()
+    } else {
+        e3d_model::increment::collect_window(file, a, b)
+            .map_err(|e| {
+                UnitVersionsError::new(
+                    "INDEX_DIFF_FAILED",
+                    format!("e3d-io 索引差分 {a}→{b} 失败（{}）：{e}", file.display()),
+                )
+            })?
+            .diff
+            .changes
+            .iter()
+            .map(|candidate| key_of(candidate.refno()))
+            .collect()
+    };
     stats.candidates += candidates.len();
     stats.index_diff_ms += diff_started.elapsed().as_millis();
     budget("索引差分")?;
