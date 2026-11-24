@@ -343,6 +343,20 @@ pub struct Step {
     /// 「一半」的位置用延时钩撑开（`service_env` 里的 `AIOS_TEST_DELAY_BEFORE_FROZEN_VERIFY` 之类）。
     #[serde(default)]
     pub kill_on_log: Option<String>,
+    /// 日志出现这一句时，停掉**本次**回放启动的 surreal（只按 harness 保存的 child PID），
+    /// 隔 [`Self::restart_surreal_after_ms`] 毫秒后用同一数据目录与端口再拉起。杀的是库，不是服务。
+    /// 与 `kill_on_log` 互斥。成对、时限和断库链断言见 [`db_link_fault_error`]。
+    #[serde(default)]
+    pub stop_surreal_on_log: Option<String>,
+    /// 停库后隔多少毫秒再起。必须与 `stop_surreal_on_log` 成对，且在 1..=180000。
+    #[serde(default)]
+    pub restart_surreal_after_ms: Option<u64>,
+    /// 库重新起来之后，这些表还得有行、这些水位不得被抹空。
+    #[serde(default)]
+    pub db_not_wiped: Option<DbNotWiped>,
+    /// 起库之后打一枪 `POST /api/v1/update/execute`（只勾选本库），再等三水位追平到这一步的 `to`。
+    #[serde(default)]
+    pub execute_then_in_sync: bool,
     /// 窗口规划那一行（`window_root_plan::plan_totals_line`，在 `result.warnings` 里）按字段比，只比写了的键：
     /// `candidates` / `added` / `modified` / `deleted` / `rolled_up` / `unchanged` / `no_model` / `metadata_only` /
     /// `unread_attribute` / `cache_stamp` / `unresolved` / `cascades` / `regen` / `remove` / `derived`。
@@ -365,6 +379,19 @@ pub struct Step {
     /// 这一步之后，库里的生成结果要对得上 E3D 在这个状态导出的 RVM（见 [`RvmCompare`]）。
     #[serde(default)]
     pub rvm_compare: Option<RvmCompare>,
+}
+
+/// 断库之后「没清库」的断言。表名和水位键只能是标识符，harness 会把它们拼进只读 SurrealQL。
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct DbNotWiped {
+    /// `SELECT count() FROM <表> GROUP ALL` 必须 ≥ `min_rows`（缺省 1）。
+    pub tables: Vec<String>,
+    #[serde(default)]
+    pub min_rows: Option<u64>,
+    /// `dbnum_watermark:{本库}` 上这些键必须是 ≥ `watermark_floor`（缺省 1）的数。
+    pub watermarks: Vec<String>,
+    #[serde(default)]
+    pub watermark_floor: Option<i64>,
 }
 
 /// `/health` 里一格的期望。`path` 是 JSON 指针（如 `/model_root_backoff/backing_off`）。四种判法写一种：
@@ -594,6 +621,106 @@ pub fn check_companions(case: &Case) {
     }
 }
 
+fn sql_ident(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {
+            chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        }
+        _ => false,
+    }
+}
+
+/// 断库开关不合法时的原因。合法的一步要么完全不写这组字段，要么成对写上，并且带上
+/// 「任务 failed、没清库、起库后人工执行追平」这三句断言。
+pub fn db_link_fault_error(case: &Case) -> Result<(), String> {
+    if let Some(init) = &case.init
+        && (init.stop_surreal_on_log.is_some()
+            || init.restart_surreal_after_ms.is_some()
+            || init.db_not_wiped.is_some()
+            || init.execute_then_in_sync)
+    {
+        return Err("init 不能停库".into());
+    }
+    for step in &case.steps {
+        match (&step.stop_surreal_on_log, step.restart_surreal_after_ms) {
+            (None, None) => {
+                if step.execute_then_in_sync {
+                    return Err(format!(
+                        "步 {} 开了 execute_then_in_sync，但没有 stop_surreal_on_log",
+                        step.to
+                    ));
+                }
+                if step.db_not_wiped.is_some() {
+                    return Err(format!(
+                        "步 {} 写了 db_not_wiped，但没有 stop_surreal_on_log",
+                        step.to
+                    ));
+                }
+            }
+            (Some(needle), Some(ms)) => {
+                if needle.trim().is_empty() {
+                    return Err(format!("步 {} 的 stop_surreal_on_log 是空的", step.to));
+                }
+                if !(1..=180_000).contains(&ms) {
+                    return Err(format!(
+                        "步 {} 的 restart_surreal_after_ms 必须在 1..=180000，现在是 {ms}",
+                        step.to
+                    ));
+                }
+                if step.kill_on_log.is_some() {
+                    return Err(format!(
+                        "步 {} 不能同时 kill_on_log（杀服务）和 stop_surreal_on_log（停库）",
+                        step.to
+                    ));
+                }
+                if step.push_while_down || step.hold_primary {
+                    return Err(format!(
+                        "步 {} 的停库要发生在主库文件已经推进、服务还活着的时候",
+                        step.to
+                    ));
+                }
+                if step.task_state.as_deref() != Some("failed") {
+                    return Err(format!("步 {} 断库后的 task_state 必须是 failed", step.to));
+                }
+                if !step.execute_then_in_sync {
+                    return Err(format!(
+                        "步 {} 断库链要在起库后人工执行追平（execute_then_in_sync）",
+                        step.to
+                    ));
+                }
+                let Some(guard) = &step.db_not_wiped else {
+                    return Err(format!("步 {} 断库链要声明 db_not_wiped", step.to));
+                };
+                if guard.tables.is_empty() || guard.watermarks.is_empty() {
+                    return Err(format!("步 {} 的 db_not_wiped 要同时有表和水位", step.to));
+                }
+                for name in guard.tables.iter().chain(guard.watermarks.iter()) {
+                    if !sql_ident(name) {
+                        return Err(format!(
+                            "步 {} 的 db_not_wiped 名字 {name:?} 不是 SurrealQL 标识符",
+                            step.to
+                        ));
+                    }
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "步 {} 的 stop_surreal_on_log 与 restart_surreal_after_ms 必须成对出现",
+                    step.to
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn check_db_link_fault(case: &Case) {
+    if let Err(error) = db_link_fault_error(case) {
+        panic!("用例 {} 的断库开关不合法：{error}", case.name);
+    }
+}
+
 /// 起别名的键：用例里写别名也算认识。
 const KEY_ALIASES: &[(&str, &str)] = &[("warnings_not_contain", "warnings_absent")];
 
@@ -645,6 +772,7 @@ pub fn load_cases() -> Vec<Case> {
         let mut case: Case = serde_json::from_str(&text)
             .unwrap_or_else(|e| panic!("用例 {} 解不开：{e}", path.display()));
         check_companions(&case);
+        check_db_link_fault(&case);
         let original: Value = serde_json::from_str(&text).expect("刚解过一遍");
         let known = serde_json::to_value(&case).expect("用例结构能序列化");
         unknown_keys(&original, &known, "", &mut case.unknown_keys);

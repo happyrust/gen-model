@@ -1828,3 +1828,98 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
         eprintln!("  [{what}] 断言全过");
     }
 }
+
+fn count_value(row: Option<&Value>) -> u64 {
+    match row {
+        Some(Value::Number(number)) => number.as_u64().unwrap_or(0),
+        Some(row) => ["n", "count"]
+            .iter()
+            .find_map(|key| {
+                row.get(*key).and_then(|value| {
+                    value
+                        .as_u64()
+                        .or_else(|| value.as_i64().and_then(|number| u64::try_from(number).ok()))
+                })
+            })
+            .unwrap_or(0),
+        None => 0,
+    }
+}
+
+/// 断库链的后半：库已经按本次 child PID 停过并重新拉起。任务要在时限内落成 `failed`，
+/// 声明的表和水位还在，然后人工 `POST /update/execute` 把本库追平到这一步的 `to`。
+pub fn assert_db_link_recovered(service: &mut Service, case: &Case, step: &Step, what: &str) {
+    let timeout = Duration::from_secs(step.timeout_secs.unwrap_or(180));
+    let deadline = Instant::now() + timeout;
+    let task = loop {
+        service.assert_alive(what);
+        if let Some(task) = service.latest_terminal_task(case.dbnum, step.to) {
+            break task;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "[{what}] {timeout:?} 内 dbnum {} 右端 {} 的任务没有落终态；日志 {}",
+            case.dbnum,
+            step.to,
+            service.stdout_path.display()
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    let state = task.get("state").and_then(Value::as_str).unwrap_or("");
+    let expect = step.task_state.as_deref().unwrap_or("failed");
+    assert_eq!(
+        state, expect,
+        "[{what}] 任务状态是 {state}，期望 {expect}；任务 {task}"
+    );
+    eprintln!(
+        "  [{what}] 任务 {} 落成 {state}",
+        task.get("task_id").and_then(Value::as_str).unwrap_or("")
+    );
+
+    if let Some(guard) = &step.db_not_wiped {
+        let min_rows = guard.min_rows.unwrap_or(1);
+        for table in &guard.tables {
+            let rows = service.store_rows(&format!("SELECT count() AS n FROM {table} GROUP ALL;"));
+            let n = count_value(rows.first());
+            assert!(
+                n >= min_rows,
+                "[{what}] 表 {table} 只有 {n} 行（至少要 {min_rows}），疑似被清库"
+            );
+            eprintln!("  [{what}] 表 {table} 还有 {n} 行");
+        }
+        let floor = guard.watermark_floor.unwrap_or(1);
+        let rows = service.store_rows(&format!(
+            "SELECT {} FROM dbnum_watermark:{};",
+            guard.watermarks.join(", "),
+            case.dbnum
+        ));
+        let row = rows.first().unwrap_or_else(|| {
+            panic!(
+                "[{what}] dbnum_watermark:{} 没有行，水位被抹掉了",
+                case.dbnum
+            )
+        });
+        for key in &guard.watermarks {
+            let value = row.get(key).and_then(Value::as_i64);
+            assert!(
+                value.is_some_and(|value| value >= floor),
+                "[{what}] 水位 {key}={value:?}，低于 {floor}，疑似被抹空；行 {row}"
+            );
+        }
+        eprintln!("  [{what}] 水位还在：{row}");
+    }
+
+    if step.execute_then_in_sync {
+        let receipt = service.post(
+            "update/execute",
+            serde_json::json!({ "dbnums": [case.dbnum] }),
+        );
+        eprintln!("  [{what}] 人工执行 → {receipt}");
+        service.wait_in_sync(
+            case.dbnum,
+            step.to,
+            timeout,
+            &format!("{what} 人工执行追平"),
+        );
+    }
+}

@@ -18,6 +18,7 @@
 
 mod assertions;
 mod case;
+mod db_link;
 mod harness;
 
 use std::collections::BTreeMap;
@@ -28,10 +29,10 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::assertions::{
-    assert_catalogue_reconcile, assert_companion_tasks, assert_operator_surface,
-    assert_rebuild_parity, assert_room_edges, assert_step, assert_task_history,
-    check_increment_budget, check_rvm_compare, compare_with_stash, health_and_log_problems,
-    parse_plan_totals, records_differ, restart_parity,
+    assert_catalogue_reconcile, assert_companion_tasks, assert_db_link_recovered,
+    assert_operator_surface, assert_rebuild_parity, assert_room_edges, assert_step,
+    assert_task_history, check_increment_budget, check_rvm_compare, compare_with_stash,
+    health_and_log_problems, parse_plan_totals, records_differ, restart_parity,
 };
 use crate::case::{
     Case, Step, check_companions, companion_args, companion_of, known_red_allowed, load_cases,
@@ -271,6 +272,24 @@ fn run_case(env: &Env, case: &Case) {
                 eprintln!("  [kill_on_log] {line}");
                 service.restart("一窗做到一半杀进程");
             }
+            if let Some(needle) = &step.stop_surreal_on_log {
+                let wait_ms = step
+                    .restart_surreal_after_ms
+                    .expect("断库开关成对，load_cases 已查过");
+                let line = service
+                    .wait_for_log_after_mark(needle, Duration::from_secs(180), "stop_surreal_on_log")
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "[step → {}] 180 s 内日志里没出现「{needle}」，停不到库；日志 {}",
+                            step.to,
+                            service.stdout_path.display()
+                        )
+                    });
+                eprintln!("  [stop_surreal_on_log] {line}");
+                service.stop_owned_surreal("断库");
+                std::thread::sleep(Duration::from_millis(wait_ms));
+                service.restart_owned_surreal("起库");
+            }
         }
         if step.no_wait {
             continue;
@@ -345,6 +364,10 @@ fn run_case(env: &Env, case: &Case) {
             format!("step → {}", step.to)
         };
         let timeout = Duration::from_secs(step.timeout_secs.unwrap_or(180));
+        if step.stop_surreal_on_log.is_some() {
+            assert_db_link_recovered(&mut service, case, step, &what);
+            continue;
+        }
         if let Some(stay) = step.expect_model_sesno_stay {
             // 预期失败的那一窗不能等三水位（它们不该追上来）：等任务落终态，然后只判 model_sesno 没被推。
             let deadline = Instant::now() + timeout;

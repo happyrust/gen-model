@@ -1,0 +1,42 @@
+{
+  "name": "ams8000-db-link-loss-recover",
+  "registry": ["INC-H06"],
+  "_doc": "specs/043 T609：把停库那一轮收成可复跑的回放。夹具与 ams8000-equi-fail-inject 同一条安全链（ams8000-equi-move-chain，725 起步）。726 先正常走过（只记账）。727 用 AIOS_TEST_DELAY_BEFORE_FROZEN_VERIFY=727:1500 把「[测试钩] 窗口右端 727」打出来并睡 1.5 秒；harness 看到这句后只停本次启动的 surreal（保存的 child PID，不按进程名杀），隔 20 秒再用同一数据目录和端口拉起。这 20 秒盖过延时钩剩下的睡眠，管道接下来的读写撞上断着的库。判三件：任务在 timeout 内落成 failed；pe 与 dbnum_watermark 还有行，applied/file_latest/model 三条水位都不低于 725（没被抹空）；起库后 POST /api/v1/update/execute 只勾选 8000，三水位追平 727。",
+  "dbnum": 8000,
+  "db_file": "AvevaMarineSample/ams000/ams8000_0001",
+  "fixture_dir": "tests/fixtures/sessions/ams8000-equi-move-chain",
+  "start": 725,
+  "service_env": {
+    "AIOS_WATCH_RECONCILE_SECS": "2",
+    "AIOS_WATCH_MIN_SWEEP_GAP_SECS": "1",
+    "AIOS_WATCH_POLL_SECS": "1",
+    "AIOS_TEST_DELAY_BEFORE_FROZEN_VERIFY": "727:1500"
+  },
+  "init": {
+    "to": 725,
+    "records_present": ["24384/24776", "24384/23257"],
+    "generate_prime": ["24384/24776", "24384/23257"]
+  },
+  "steps": [
+    {
+      "to": 726,
+      "task_state": "succeeded",
+      "unit_count": 0,
+      "generate_already_available": ["24384/24776", "24384/23257"]
+    },
+    {
+      "to": 727,
+      "stop_surreal_on_log": "[测试钩] 窗口右端 727",
+      "restart_surreal_after_ms": 20000,
+      "task_state": "failed",
+      "timeout_secs": 600,
+      "db_not_wiped": {
+        "tables": ["pe", "dbnum_watermark"],
+        "min_rows": 1,
+        "watermarks": ["applied_sesno", "file_latest_sesno", "model_sesno"],
+        "watermark_floor": 725
+      },
+      "execute_then_in_sync": true
+    }
+  ]
+}
