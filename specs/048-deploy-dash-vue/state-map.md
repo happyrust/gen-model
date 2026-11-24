@@ -15,14 +15,14 @@
 
 | 名字 | 行 | 声明 | 初值 | 引用 | 去向 | 说明 |
 |---|---:|---|---|---:|---|---|
-| `token` | 347 | let | `consumeUrlHashToken() \|\| localStorage.getIte…` | 8 | | |
-| `pendingBootImport` | 348 | let | `consumeUrlHashImport()` | 1 | | |
-| `activeBase` | 349 | let | `normalizeServerBase(localStorage.getItem(ACT…` | 82 | | |
-| `curSite` | 353 | let | `rememberedSite(activeBase)` | 18 | | |
-| `siteRows` | 355 | let | `null` | 7 | | |
-| `sitesSeq` | 356 | let | `0` | 1 | | |
-| `switchEpoch` | 357 | let | `0` | 54 | | |
-| `probingSites` | 358 | let | `false` | 1 | | |
+| `token` | 347 | let | `consumeUrlHashToken() \|\| localStorage.getIte…` | 8 | `fleetStore.token` | 本页所在那台服务器的令牌 |
+| `pendingBootImport` | 348 | let | `consumeUrlHashImport()` | 1 | 模块私有（`fleetStore`） | 由 `takePendingImport()` 取走 |
+| `activeBase` | 349 | let | `normalizeServerBase(localStorage.getItem(ACT…` | 82 | `fleetStore.activeBase` |  |
+| `curSite` | 353 | let | `rememberedSite(activeBase)` | 18 | `fleetStore.curSite` |  |
+| `siteRows` | 355 | let | `null` | 7 | `fleetStore.siteRows` | 整体替换，不做深层代理 |
+| `sitesSeq` | 356 | let | `0` | 1 | 模块私有（`fleetStore`） |  |
+| `switchEpoch` | 357 | let | `0` | 54 | `fleetStore.epoch` | 只由 `switchTarget()` 加一（S1）；旧代码到处比它，现在由 `apiClient` 统一判断（S2） |
+| `probingSites` | 358 | let | `false` | 1 | 模块私有（`fleetStore`） |  |
 | `editingServerBase` | 359 | let | `''` | 6 | | |
 | `shareModalSelected` | 360 | let | `new Set()` | 6 | | |
 | `shareLastEncoded` | 361 | let | `null` | 2 | | |
@@ -34,16 +34,16 @@
 
 | 名字 | 行 | 声明 | 初值 | 引用 | 去向 | 说明 |
 |---|---:|---|---|---:|---|---|
-| `modalStack` | 290 | const | `[]` | 2 | | |
-| `confirmResolve` | 337 | let | `null` | 2 | | |
-| `lastSeq` | 366 | let | `0` | 3 | | |
-| `lastInstance` | 367 | let | `''` | 3 | | |
+| `modalStack` | 290 | const | `[]` | 2 | `uiStore.modalStack` |  |
+| `confirmResolve` | 337 | let | `null` | 2 | 模块私有（`uiStore`） |  |
+| `lastSeq` | 366 | let | `0` | 3 | 模块私有（`statusStore`） |  |
+| `lastInstance` | 367 | let | `''` | 3 | 模块私有（`statusStore`） |  |
 | `lastNoticeSeq` | 368 | let | `0` | 6 | | |
 | `noticeReady` | 369 | let | `false` | 4 | | |
 | `noticeFetching` | 370 | let | `false` | 1 | | |
 | `recentNotices` | 371 | let | `[]` | 5 | | |
-| `lastStatus` | 372 | let | `null` | 49 | | |
-| `agentInfo` | 373 | let | `null` | 19 | | |
+| `lastStatus` | 372 | let | `null` | 49 | `statusStore.lastStatus` | 整体替换，不做深层代理（S6） |
+| `agentInfo` | 373 | let | `null` | 19 | `fleetStore.agentInfo` | 属于「当前目标」：有没有多站点能力要看它 |
 | `logSource` | 374 | let | `'backend'` | 5 | | |
 | `logLevel` | 375 | let | `'all'` | 2 | | |
 | `logAfter` | 376 | let | `-1` | 2 | | |
@@ -64,16 +64,16 @@
 | `upgradeKeys` | 392 | let | `{}` | 7 | | |
 | `upgradeModalSvc` | 393 | let | `'backend'` | 16 | | |
 | `upgradeBusy` | 394 | let | `false` | 11 | | |
-| `fleetCache` | 395 | let | `{}` | 6 | | |
-| `curView` | 396 | let | `'overview'` | 16 | | |
-| `needsToken` | 397 | let | `false` | 10 | | |
-| `clockOffset` | 398 | let | `0` | 3 | | |
+| `fleetCache` | 395 | let | `{}` | 6 | `fleetStore.fleetCache` |  |
+| `curView` | 396 | let | `'overview'` | 16 | `uiStore.curView` |  |
+| `needsToken` | 397 | let | `false` | 10 | `statusStore.needsToken` |  |
+| `clockOffset` | 398 | let | `0` | 3 | `statusStore.clockOffset` |  |
 
 ## c2-status.js（15 个）
 
 | 名字 | 行 | 声明 | 初值 | 引用 | 去向 | 说明 |
 |---|---:|---|---|---:|---|---|
-| `conn` | 7 | let | `newConn()` | 5 | | |
+| `conn` | 7 | let | `newConn()` | 5 | `statusStore.conn` |  |
 | `hist` | 65 | let | `[]` | 7 | | |
 | `histWorst` | 66 | let | `{}` | 3 | | |
 | `histLastAt` | 67 | let | `0` | 2 | | |
@@ -81,10 +81,10 @@
 | `stateSince` | 213 | let | `{}` | 3 | | |
 | `doctorFinding` | 244 | let | `null` | 5 | | |
 | `curProblems` | 361 | let | `[]` | 4 | | |
-| `activeSiteInfo` | 362 | let | `null` | 5 | | |
-| `statusEpoch` | 1630 | let | `0` | 2 | | |
-| `statusAbort` | 1630 | let | `null` | 2 | | |
-| `myJobs` | 1689 | const | `new Set()` | 4 | | |
+| `activeSiteInfo` | 362 | let | `null` | 5 | `statusStore.activeSiteInfo` | 改成计算值，不再在画页面时顺手赋值 |
+| `statusEpoch` | 1630 | let | `0` | 2 | 模块私有（`statusStore`） |  |
+| `statusAbort` | 1630 | let | `null` | 2 | 模块私有（`statusStore`） |  |
+| `myJobs` | 1689 | const | `new Set()` | 4 | `jobsStore.myJobs` |  |
 | `jobWatchReady` | 1690 | let | `false` | 2 | | |
 | `lastJobId` | 1690 | let | `null` | 2 | | |
 | `plantUiPending` | 1833 | const | `new Map()` | 3 | | |
@@ -208,8 +208,8 @@
 
 | 名字 | 行 | 声明 | 初值 | 引用 | 去向 | 说明 |
 |---|---:|---|---|---:|---|---|
-| `loopsStarted` | 1 | let | `false` | 1 | | |
-| `probeTickCounter` | 2 | let | `0` | 1 | | |
+| `loopsStarted` | 1 | let | `false` | 1 | 模块私有（`stores/boot.ts`） |  |
+| `probeTickCounter` | 2 | let | `0` | 1 | 模块私有（`stores/boot.ts`） |  |
 
 ## 纪元与序号计数器
 

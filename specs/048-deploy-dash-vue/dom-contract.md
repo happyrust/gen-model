@@ -13,7 +13,7 @@
 | `btn-pkg-compare` | M2 | |
 | `btn-refresh-versions` | M2 | |
 | `btn-site-done` | M4 | |
-| `btn-theme` | M1 | |
+| `btn-theme` | M1 | `TopHeader.vue` |
 | `btn-up-apply` | M4 | |
 | `btn-up-rollback` | M4 | |
 | `btn-up-stage-only` | M4 | |
@@ -26,19 +26,19 @@
 | `cfg-port-rs` | M3 | |
 | `cfg-target-label` | M3 | |
 | `cmp-server-select` | M2 | |
-| `confirm-body` | M1 | |
-| `confirm-modal` | M1 | |
-| `confirm-ok` | M1 | |
-| `confirm-title` | M1 | |
-| `conn-text` | M1 | |
-| `fleet-rows` | M1 | |
-| `hero-count` | M2 | |
-| `hero-fix-btn` | M2 | |
-| `hero-title` | M2 | |
-| `link-api` | M2 | |
-| `link-be` | M2 | |
-| `login-password` | M1 | |
-| `pop` | M1 | |
+| `confirm-body` | M1 | `ConfirmModal.vue` |
+| `confirm-modal` | M1 | `ConfirmModal.vue` |
+| `confirm-ok` | M1 | `ConfirmModal.vue` |
+| `confirm-title` | M1 | `ConfirmModal.vue` |
+| `conn-text` | M1 | `HeroStatusRow.vue` |
+| `fleet-rows` | M1 | `FleetSidebar.vue` |
+| `hero-count` | M2 | `HeroStatusRow.vue`（M1 只占位，M2 接上） |
+| `hero-fix-btn` | M2 | `HeroStatusRow.vue`（M1 只占位，M2 接上） |
+| `hero-title` | M2 | `HeroStatusRow.vue`（M1 只占位，M2 接上） |
+| `link-api` | M2 | `HeroStatusRow.vue`（M1 只占位，M2 接上） |
+| `link-be` | M2 | `HeroStatusRow.vue`（M1 只占位，M2 接上） |
+| `login-password` | M1 | `TokenLoginModal.vue` |
+| `pop` | M1 | `AppPopover.vue` |
 | `preset-local` | M4 | |
 | `rooms-body` | M3 | |
 | `rooms-notes` | M3 | |
@@ -68,15 +68,15 @@
 | `site-port-db` | M4 | |
 | `site-port-fe` | M4 | |
 | `site-port-rs` | M4 | |
-| `site-select-wrap` | M1 | |
+| `site-select-wrap` | M1 | `TopHeader.vue` |
 | `site-target-host` | M4 | |
 | `svc-upgrade-modal` | M4 | |
-| `target-site-select` | M1 | |
-| `tip` | M1 | |
-| `toasts` | M1 | |
-| `token-err` | M1 | |
-| `token-modal` | M1 | |
-| `token-modal-title` | M1 | |
+| `target-site-select` | M1 | `TopHeader.vue` |
+| `tip` | M1 | `AppTooltip.vue` |
+| `toasts` | M1 | `AppToast.vue` |
+| `token-err` | M1 | `TokenLoginModal.vue` |
+| `token-modal` | M1 | `TokenLoginModal.vue` |
+| `token-modal-title` | M1 | `TokenLoginModal.vue` |
 | `up-cur-bytes` | M4 | |
 | `up-cur-path` | M4 | |
 | `up-cur-sha` | M4 | |
@@ -93,10 +93,10 @@
 | `up-progress-text` | M4 | |
 | `up-site-note` | M4 | |
 | `up-svc-tabs` | M4 | |
-| `view-config` | M1 | |
-| `view-jobs` | M1 | |
-| `view-overview` | M1 | |
-| `view-rooms` | M1 | |
+| `view-config` | M1 | `ConfigView.vue`（M1 是空容器） |
+| `view-jobs` | M1 | `JobsView.vue`（M1 是空容器） |
+| `view-overview` | M1 | `OverviewView.vue`（M1 是空容器） |
+| `view-rooms` | M1 | `RoomsView.vue`（M1 是空容器） |
 | `wd-desc` | M2 | |
 | `wd-switch` | M2 | |
 | `wd-toggle` | M2 | |
@@ -122,18 +122,60 @@
 
 | 名字 | 旧代码里是 | 场景中用到 | 新代码转给谁 |
 |---|---|---:|---|
-| `getActiveToken` | 函数（c0-servers.js） | 29 | |
-| `curSite` | let 变量（c0-servers.js） | 8 | |
-| `api` | 函数（c1-core.js） | 4 | |
-| `Tip` | const 变量（c1-core.js） | 3 | |
-| `siteRows` | let 变量（c0-servers.js） | 3 | |
-| `loadAgentInfo` | 函数（c2-status.js） | 2 | |
-| `agentInfo` | let 变量（c1-core.js） | 2 | |
-| `siteMode` | let 变量（f3-site.js） | 2 | |
-| `switchView` | 函数（c3-actions.js） | 2 | |
-| `curView` | let 变量（c1-core.js） | 2 | |
-| `isLocalServiceRunning` | 函数（f2-config.js） | 1 | |
-| `createAndStartSite` | 函数（f3-site.js） | 1 | |
+| `getActiveToken` | 函数（c0-servers.js） | 29 | `fleetStore.getActiveToken()` |
+| `curSite` | let 变量（c0-servers.js） | 8 | 只读取值，读 `fleetStore.curSite` |
+| `api` | 函数（c1-core.js） | 4 | `apiClient.api()`，按旧签名的四个参数转过去；不绑定纪元，答复总是交回给场景 |
+| `Tip` | const 变量（c1-core.js） | 3 | `uiStore` 的 `tipHide()`、`tipNow()`、`tipSync()` |
+| `siteRows` | let 变量（c0-servers.js） | 3 | 只读取值，读 `fleetStore.siteRows` |
+| `loadAgentInfo` | 函数（c2-status.js） | 2 | `fleetStore.loadAgentInfo()` |
+| `agentInfo` | let 变量（c1-core.js） | 2 | 只读取值，读 `fleetStore.agentInfo` |
+| `siteMode` | let 变量（f3-site.js） | 2 | M4 |
+| `switchView` | 函数（c3-actions.js） | 2 | `uiStore.switchView()` |
+| `curView` | let 变量（c1-core.js） | 2 | 只读取值，读 `uiStore.curView` |
+| `isLocalServiceRunning` | 函数（f2-config.js） | 1 | `domain/config.js` 里照搬的同名函数 |
+| `createAndStartSite` | 函数（f3-site.js） | 1 | M4 |
+
+## C10 输入框的值以页面上的为准（M1 新增）
+
+场景有 6 步直接给输入框的 `value` 赋值、不派发 `input` 事件（`walk.json` 第 11、67、79、92、103 步，改的是登录框和创建站点向导），
+靠的是旧代码「动手那一刻才从页面上读值」。所以新页面的表单也这样做：
+
+- 输入框不用 `v-model`。绑了状态的话，状态里还是旧值，组件下一次重画会把输入框改回去。
+- 要用值的时候（提交、校验）从元素上现读；要预填或清空的时候直接写元素的 `value`。
+- 需要边输边校验的，监听 `input`、`change` 事件，不靠绑定。
+- 下拉框同理：场景改 `value` 以后会派发 `change`，处理函数从事件的元素上读值。
+
+`tests/components/overlays.test.ts` 里有一条用例专门看着这件事（直接改 `value`、重画以后不会被改回去）。
+
+## 场景对页面的其他依赖（M1 补查）
+
+M0 盘点的是 id、`data-*`、类名和全局名。把 4 份场景的选择器逐条看过以后，还有下面几种，新页面一并保持：
+
+| 依赖 | 出现在 | 怎么保持 |
+|---|---|---|
+| 按钮的文字：`.pop-item`「版本与升级」、`#hero-fix-btn`「开始配置」、`#svc-upgrade-modal button`「关闭」 | `walk.json`、`walk2.json` | 文案不改（方案 §1.3） |
+| `aria-label`：`#site-modal button[aria-label='关闭']`，升级密钥输入框的备选选择器 `input[aria-label*='升级密钥']`、`input[placeholder*='升级密钥']` | `walk.json`、`walk2.json` | `aria-label`、`placeholder` 照抄旧标记 |
+| 标签结构：`#services-tbody tr`、`tr[data-svc=…]`、`#rooms-body tr`、`#view-jobs tbody tr`、`#up-svc-tabs .seg-btn.active` | 四份都有 | 表格还是表格，行还是 `tr` |
+| **内联事件属性**：`button[onclick='openSiteModal()']` | `walk.json` 第 76 步 | **新页面保持不了**，见下 |
+
+**`button[onclick='openSiteModal()']` 这一处（2026-11-24 已定按办法 1 做）。** 新页面不写内联事件属性（ESLint 报错级，方案 §4.1），也没有 `openSiteModal` 这个全局名。当时列的两个办法：
+
+1. （已采纳）M4 开工前，把场景里这一步的选择器换成 `button[aria-label='创建站点']`（旧标记里这个按钮本来就有这个 `aria-label`，旧页面不用改），在旧页面上重跑 `walk.json`，确认结果和请求记录与原基线一样。只改这一步的选择器，点的还是同一个按钮。
+2. 新页面给这个按钮留一个真的 `onclick="openSiteModal()"`，再加第 13 个全局名。这要为它单独关掉一条门禁，不建议。
+
+新页面里这个按钮从 M1 起就按办法 1 写（有 `aria-label`，没有 `onclick` 属性）。场景的改动在 T401（看板 CT-18）做。
+
+## 有意的差别（M1）
+
+新页面和旧页面在页面结构上不一样、而且是有意这样做的地方。都不在场景依赖的范围里。
+
+| 差别 | 原因 |
+|---|---|
+| 弹窗不再带 `data-close="函数名"` | 旧代码按 Esc 时用它到 `window` 上找关闭函数。新页面的弹窗在 `uiStore` 登记自己的关闭做法，不经过 `window` |
+| 所有元素都没有 `onclick`、`onchange`、`onkeydown` 属性 | 事件在模板里用 `@事件` 绑定 |
+| `body` 带一个 `data-v-app` 属性，子元素首尾各有一个空文本节点 | 应用直接挂在 `body` 上（旧样式把 `body` 当纵向弹性容器，顶栏、主体、页脚、弹窗必须是它的直接子元素） |
+| `#tip`、`#pop` 一直带着 `style="left:…;top:…"` | 位置由状态绑定；旧页面是第一次显示时才写 |
+| `#top-host` 还没读到状态时没有提示 | 旧页面切换目标后、新状态到达前会留着上一个站点的提示 |
 
 ## 豁免表
 

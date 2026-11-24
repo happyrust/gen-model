@@ -45,17 +45,17 @@
 
 | # | 断言 | 类别 | 涉及的非照搬函数 | 去向 | 状态 |
 |---:|---|---|---|---|---|
-| 1 | safeUrl 反斜杠相对路径（浏览器会当成 //evil.com） | 改签名 | `safeUrl` |  | 未处置 |
-| 2 | safeUrl 两个反斜杠 | 改签名 | `safeUrl` |  | 未处置 |
-| 3 | safeUrl 协议相对地址 | 改签名 | `safeUrl` |  | 未处置 |
-| 4 | safeUrl javascript: | 改签名 | `safeUrl` |  | 未处置 |
-| 5 | safeUrl 协议名里夹制表符 | 改签名 | `safeUrl` |  | 未处置 |
-| 6 | safeUrl data: | 改签名 | `safeUrl` |  | 未处置 |
-| 7 | safeUrl 绝对地址里带反斜杠 | 改签名 | `safeUrl` |  | 未处置 |
-| 8 | safeUrl 空 | 改签名 | `safeUrl` |  | 未处置 |
-| 9 | safeUrl 正常相对路径 | 改签名 | `safeUrl` |  | 未处置 |
-| 10 | safeUrl 相对路径按解析后的写法给 | 改签名 | `safeUrl` |  | 未处置 |
-| 11 | safeUrl 正常绝对地址 | 改签名 | `safeUrl` |  | 未处置 |
+| 1 | safeUrl 反斜杠相对路径（浏览器会当成 //evil.com） | 改签名 | `safeUrl` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
+| 2 | safeUrl 两个反斜杠 | 改签名 | `safeUrl` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
+| 3 | safeUrl 协议相对地址 | 改签名 | `safeUrl` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
+| 4 | safeUrl javascript: | 改签名 | `safeUrl` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
+| 5 | safeUrl 协议名里夹制表符 | 改签名 | `safeUrl` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
+| 6 | safeUrl data: | 改签名 | `safeUrl` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
+| 7 | safeUrl 绝对地址里带反斜杠 | 改签名 | `safeUrl` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
+| 8 | safeUrl 空 | 改签名 | `safeUrl` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
+| 9 | safeUrl 正常相对路径 | 改签名 | `safeUrl` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
+| 10 | safeUrl 相对路径按解析后的写法给 | 改签名 | `safeUrl` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
+| 11 | safeUrl 正常绝对地址 | 改签名 | `safeUrl` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
 
 ## 段 2（—）svcPushUse：和代理那头 deploy_dash_proto::svc_push_use 的单测是同一组期望值
 
@@ -861,24 +861,24 @@
 | 723 | sitePath 只是名字以 ping、sites 开头的接口照样改写 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 724 | sitePath 升级那一组也改写（漏写 site 的会被代理拒绝，不会悄悄落到默认站点上） | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 725 | sitePath 不是 /v1/ 下的路径不动 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 726 | api 默认站点：路径原样 | 改写 | `api` |  | 未处置 |
-| 727 | api 发往当前服务器：按当前站点改写 | 改写 | `api` |  | 未处置 |
-| 728 | api 调用处把当前服务器原样传回来：照样改写 | 改写 | `api` |  | 未处置 |
-| 729 | api 传的是本页自己的地址：也是当前服务器 | 改写 | `api` |  | 未处置 |
-| 730 | api 发往别的服务器：不改写 | 改写 | `api` |  | 未处置 |
-| 731 | api 发往别的服务器、调用处写明了站点：按写明的 | 改写 | `api` |  | 未处置 |
-| 732 | api 调用处写明默认站点：发往当前服务器也不改写 | 改写 | `api` |  | 未处置 |
-| 733 | api site、silentAuth 不传给 fetch，别的原样 | 文本 |  |  | 未处置 |
-| 734 | api 调用处写明另一个站点：按写明的，不按当前站点 | 改写 | `api` |  | 未处置 |
-| 735 | api ping 和站点清单不带站点 | 改写 | `api` |  | 未处置 |
-| 736 | api 令牌按服务器取 | 改写* | `api` |  | 未处置 |
-| 737 | api 当前服务器是另一台：带那台的地址和当前站点 | 改写 | `api` |  | 未处置 |
-| 738 | api 地址写法不同（结尾多个斜杠）也认得是当前服务器 | 改写 | `api` |  | 未处置 |
-| 739 | api 这时发往本页所在的服务器：算别的服务器，不改写 | 改写 | `api` |  | 未处置 |
-| 740 | api 站点不在：错误里带着状态码和错误码 | 改写 | `api` |  | 未处置 |
-| 741 | api 401、带了令牌：错误里记着带了令牌，弹框说登录失效 | 改写 | `api` |  | 未处置 |
-| 742 | api 401、没带令牌：弹框说还没登录，不说登录失效 | 改写 | `api` |  | 未处置 |
-| 743 | api 401、silentAuth：不弹框，错误照样带着 | 改写 | `api` |  | 未处置 |
+| 726 | api 默认站点：路径原样 | 改写 | `api` | `web-vue/tests/services/apiClient.test.ts`（同名用例） | 已移植 |
+| 727 | api 发往当前服务器：按当前站点改写 | 改写 | `api` | `web-vue/tests/services/apiClient.test.ts`（同名用例） | 已移植 |
+| 728 | api 调用处把当前服务器原样传回来：照样改写 | 改写 | `api` | `web-vue/tests/services/apiClient.test.ts`（同名用例） | 已移植 |
+| 729 | api 传的是本页自己的地址：也是当前服务器 | 改写 | `api` | `web-vue/tests/services/apiClient.test.ts`（同名用例） | 已移植 |
+| 730 | api 发往别的服务器：不改写 | 改写 | `api` | `web-vue/tests/services/apiClient.test.ts`（同名用例） | 已移植 |
+| 731 | api 发往别的服务器、调用处写明了站点：按写明的 | 改写 | `api` | `web-vue/tests/services/apiClient.test.ts`（同名用例） | 已移植 |
+| 732 | api 调用处写明默认站点：发往当前服务器也不改写 | 改写 | `api` | `web-vue/tests/services/apiClient.test.ts`（同名用例） | 已移植 |
+| 733 | api site、silentAuth 不传给 fetch，别的原样 | 文本 |  | `web-vue/tests/services/apiClient.test.ts`（同名用例） | 已移植 |
+| 734 | api 调用处写明另一个站点：按写明的，不按当前站点 | 改写 | `api` | `web-vue/tests/services/apiClient.test.ts`（同名用例） | 已移植 |
+| 735 | api ping 和站点清单不带站点 | 改写 | `api` | `web-vue/tests/services/apiClient.test.ts`（同名用例） | 已移植 |
+| 736 | api 令牌按服务器取 | 改写* | `api` | `web-vue/tests/services/apiClient.test.ts`（同名用例） | 已移植 |
+| 737 | api 当前服务器是另一台：带那台的地址和当前站点 | 改写 | `api` | `web-vue/tests/services/apiClient.test.ts`（同名用例） | 已移植 |
+| 738 | api 地址写法不同（结尾多个斜杠）也认得是当前服务器 | 改写 | `api` | `web-vue/tests/services/apiClient.test.ts`（同名用例） | 已移植 |
+| 739 | api 这时发往本页所在的服务器：算别的服务器，不改写 | 改写 | `api` | `web-vue/tests/services/apiClient.test.ts`（同名用例） | 已移植 |
+| 740 | api 站点不在：错误里带着状态码和错误码 | 改写 | `api` | `web-vue/tests/services/apiClient.test.ts`（同名用例） | 已移植 |
+| 741 | api 401、带了令牌：错误里记着带了令牌，弹框说登录失效 | 改写 | `api` | `web-vue/tests/services/apiClient.test.ts`（同名用例） | 已移植 |
+| 742 | api 401、没带令牌：弹框说还没登录，不说登录失效 | 改写 | `api` | `web-vue/tests/services/apiClient.test.ts`（同名用例） | 已移植 |
+| 743 | api 401、silentAuth：不弹框，错误照样带着 | 改写 | `api` | `web-vue/tests/services/apiClient.test.ts`（同名用例） | 已移植 |
 
 ## 段 15（M1）下任务收到 401：带了令牌是令牌不对，没带是没填令牌（免令牌模式下的写操作），两种说法不混
 
@@ -886,9 +886,9 @@
 
 | # | 断言 | 类别 | 涉及的非照搬函数 | 去向 | 状态 |
 |---:|---|---|---|---|---|
-| 744 | 下任务 401、带了令牌：不当成功 | 改写 | `runJob` |  | 未处置 |
-| 745 | 下任务 401、带了令牌：说令牌不对，不说没带令牌 | 改写* | `runJob` |  | 未处置 |
-| 746 | 下任务 401、没带令牌：说写操作要带令牌、令牌在哪 | 改写 | `runJob` |  | 未处置 |
+| 744 | 下任务 401、带了令牌：不当成功 | 改写 | `runJob` | `web-vue/tests/stores/jobsStore.test.ts`（同名用例） | 已移植 |
+| 745 | 下任务 401、带了令牌：说令牌不对，不说没带令牌 | 改写* | `runJob` | `web-vue/tests/stores/jobsStore.test.ts`（同名用例） | 已移植 |
+| 746 | 下任务 401、没带令牌：说写操作要带令牌、令牌在哪 | 改写 | `runJob` | `web-vue/tests/stores/jobsStore.test.ts`（同名用例） | 已移植 |
 
 ## 段 16（—）站点叫什么（Spec 042）：站点名就是工程名，顶栏、侧栏和站点清单一个口径；还没有工程名才用 [stack] name
 
@@ -907,85 +907,85 @@
 | # | 断言 | 类别 | 涉及的非照搬函数 | 去向 | 状态 |
 |---:|---|---|---|---|---|
 | 750 | 站点名 哪些像、哪些不像 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 751 | 当前站点的记忆 什么都没存：默认站点 | 改写 | `rememberedSite` `loadCurSites` |  | 未处置 |
-| 752 | 当前站点的记忆 每台服务器各记各的 | 改写 | `rememberSite` `loadCurSites` `rememberedSite` |  | 未处置 |
-| 753 | 当前站点的记忆 存的是一份 JSON，本页所在的服务器记在 local 下 | 改写* | `rememberSite` `loadCurSites` `rememberedSite` |  | 未处置 |
-| 754 | 当前站点的记忆 回到默认站点就是不记 | 改写 | `rememberSite` `loadCurSites` |  | 未处置 |
-| 755 | 当前站点的记忆 不像站点名的不记，原来记着的也清掉 | 改写 | `rememberSite` `loadCurSites` |  | 未处置 |
-| 756 | 当前站点的记忆 存的东西坏了（不是 JSON）：当默认站点 | 改写 | `rememberedSite` `loadCurSites` |  | 未处置 |
-| 757 | 当前站点的记忆 存的东西坏了（是个数组）：当默认站点 | 改写 | `rememberedSite` `loadCurSites` |  | 未处置 |
-| 758 | 当前站点的记忆 存的东西坏了（名字带斜杠）：当默认站点 | 改写 | `rememberedSite` `loadCurSites` |  | 未处置 |
-| 759 | 当前站点的记忆 存的东西坏了（名字不是字符串）：当默认站点 | 改写 | `rememberedSite` `loadCurSites` |  | 未处置 |
-| 760 | 当前站点的记忆 存的东西坏了（是 null）：当默认站点 | 改写 | `rememberedSite` `loadCurSites` |  | 未处置 |
-| 761 | 当前站点的记忆 不拿对象自带的属性当记忆 | 改写 | `rememberedSite` `loadCurSites` |  | 未处置 |
-| 762 | 站点清单 显示几条：没有清单、空清单、只有一个没配置的默认站点都不显示 | 改签名 | `shownSites` |  | 未处置 |
+| 751 | 当前站点的记忆 什么都没存：默认站点 | 改写 | `rememberedSite` `loadCurSites` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 752 | 当前站点的记忆 每台服务器各记各的 | 改写 | `rememberSite` `loadCurSites` `rememberedSite` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 753 | 当前站点的记忆 存的是一份 JSON，本页所在的服务器记在 local 下 | 改写* | `rememberSite` `loadCurSites` `rememberedSite` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 754 | 当前站点的记忆 回到默认站点就是不记 | 改写 | `rememberSite` `loadCurSites` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 755 | 当前站点的记忆 不像站点名的不记，原来记着的也清掉 | 改写 | `rememberSite` `loadCurSites` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 756 | 当前站点的记忆 存的东西坏了（不是 JSON）：当默认站点 | 改写 | `rememberedSite` `loadCurSites` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 757 | 当前站点的记忆 存的东西坏了（是个数组）：当默认站点 | 改写 | `rememberedSite` `loadCurSites` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 758 | 当前站点的记忆 存的东西坏了（名字带斜杠）：当默认站点 | 改写 | `rememberedSite` `loadCurSites` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 759 | 当前站点的记忆 存的东西坏了（名字不是字符串）：当默认站点 | 改写 | `rememberedSite` `loadCurSites` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 760 | 当前站点的记忆 存的东西坏了（是 null）：当默认站点 | 改写 | `rememberedSite` `loadCurSites` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 761 | 当前站点的记忆 不拿对象自带的属性当记忆 | 改写 | `rememberedSite` `loadCurSites` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 762 | 站点清单 显示几条：没有清单、空清单、只有一个没配置的默认站点都不显示 | 改签名 | `shownSites` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
 | 763 | 站点清单 一行对应的当前站点取值：默认站点是空串 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 764 | 当前站点的名字 默认站点从清单里取 | 改签名 | `curSiteName` |  | 未处置 |
-| 765 | 当前站点的名字 别的站点就是它的名字 | 改签名 | `curSiteName` |  | 未处置 |
-| 766 | 当前站点的名字 没有清单：不知道 | 改签名 | `curSiteName` |  | 未处置 |
-| 767 | 站点行 当前站点用眼前这份状态 | 改签名 | `siteRowInfo` |  | 未处置 |
-| 768 | 站点行 默认站点用探测到的（和服务器那一行一致） | 改签名 | `siteRowInfo` |  | 未处置 |
-| 769 | 站点行 默认站点还没探测到：用清单里的数 | 改签名 | `siteRowInfo` |  | 未处置 |
-| 770 | 站点行 别的站点：部分正常 | 改签名 | `siteRowInfo` |  | 未处置 |
-| 771 | 站点行 一个都不正常 | 改签名 | `siteRowInfo` |  | 未处置 |
-| 772 | 站点行 没有启用的服务 | 改签名 | `siteRowInfo` |  | 未处置 |
-| 773 | 站点行 还没采到状态 | 改签名 | `siteRowInfo` |  | 未处置 |
-| 774 | 站点行 文件夹不在了 | 改签名 | `siteRowInfo` |  | 未处置 |
-| 775 | 站点行 未配置 | 改签名 | `siteRowInfo` |  | 未处置 |
-| 776 | 站点行 当前服务器是另一台：默认站点取那一台探测到的 | 改签名 | `siteRowInfo` |  | 未处置 |
-| 777 | 侧栏站点行 代理没有多站点能力：不画 | 改写 | `siteKidsHtml` `shownSites` |  | 未处置 |
-| 778 | 侧栏站点行 只有一个还没配置的默认站点：不画 | 改写 | `siteKidsHtml` `shownSites` |  | 未处置 |
-| 779 | 侧栏站点行 只有一个站点：一条，是当前站点，不标「默认」 | 改写 | `siteKidsHtml` `shownSites` `siteRowInfo` 等 4 个 |  | 未处置 |
-| 780 | 侧栏站点行 三个站点：三条，默认站点排第一并标「默认」 | 改写 | `siteKidsHtml` `shownSites` `siteRowInfo` 等 5 个 |  | 未处置 |
-| 781 | 侧栏站点行 当前站点高亮，别的不高亮 | 改写* | `siteKidsHtml` `shownSites` `siteRowInfo` 等 5 个 |  | 未处置 |
-| 782 | 侧栏站点行 文件夹不在了的：置灰、点不了，提示里说怎么办 | 改写* | `siteKidsHtml` `shownSites` `siteRowInfo` 等 5 个 |  | 未处置 |
-| 783 | 侧栏站点行 提示里有四个端口 | 改写* | `siteKidsHtml` `shownSites` `siteRowInfo` 等 5 个 |  | 未处置 |
-| 784 | 侧栏站点行 提示里有这个站点自己的程序版本；不知道版本的不写这一行 | 改写* | `siteKidsHtml` `shownSites` `siteRowInfo` 等 5 个 |  | 未处置 |
-| 785 | 侧栏站点行 名字里的尖括号、引号都转义 | 改写 | `siteKidsHtml` `shownSites` `siteRowInfo` 等 5 个 |  | 未处置 |
-| 786 | 站点下拉框 只有一个站点：不出现 | 改写 | `renderSiteSelect` `shownSites` |  | 未处置 |
-| 787 | 站点下拉框 两个以上站点：出现，选着当前站点 | 改写 | `renderSiteSelect` `shownSites` `curSiteName` |  | 未处置 |
-| 788 | 站点下拉框 各项的写法：默认站点标出来，文件夹不在了的选不了 | 改写* | `renderSiteSelect` `shownSites` `curSiteName` |  | 未处置 |
-| 789 | 站点下拉框 看着默认站点：选着空值那一项，提示里是它的工程名 | 改写 | `renderSiteSelect` `shownSites` `curSiteName` |  | 未处置 |
-| 790 | 设置页的目标 只有一个站点：只写服务器，和以前一样 | 改签名 | `cfgTargetText` `shownSites` |  | 未处置 |
-| 791 | 设置页的目标 两个以上站点：接着写明站点 | 改签名 | `cfgTargetText` `shownSites` `curSiteName` |  | 未处置 |
-| 792 | 设置页的目标 另一台服务器上的另一个站点 | 改签名 | `cfgTargetText` `shownSites` `curSiteName` |  | 未处置 |
-| 793 | 站点打不开 看着默认站点时不算 | 改签名 | `siteGone` |  | 未处置 |
-| 794 | 站点打不开 site_not_found | 改签名 | `siteGone` |  | 未处置 |
-| 795 | 站点打不开 老代理不认带站点的路径（not_found） | 改签名 | `siteGone` |  | 未处置 |
-| 796 | 站点打不开 别的情况都不算 | 改签名 | `siteGone` |  | 未处置 |
+| 764 | 当前站点的名字 默认站点从清单里取 | 改签名 | `curSiteName` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
+| 765 | 当前站点的名字 别的站点就是它的名字 | 改签名 | `curSiteName` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
+| 766 | 当前站点的名字 没有清单：不知道 | 改签名 | `curSiteName` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
+| 767 | 站点行 当前站点用眼前这份状态 | 改签名 | `siteRowInfo` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
+| 768 | 站点行 默认站点用探测到的（和服务器那一行一致） | 改签名 | `siteRowInfo` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
+| 769 | 站点行 默认站点还没探测到：用清单里的数 | 改签名 | `siteRowInfo` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
+| 770 | 站点行 别的站点：部分正常 | 改签名 | `siteRowInfo` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
+| 771 | 站点行 一个都不正常 | 改签名 | `siteRowInfo` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
+| 772 | 站点行 没有启用的服务 | 改签名 | `siteRowInfo` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
+| 773 | 站点行 还没采到状态 | 改签名 | `siteRowInfo` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
+| 774 | 站点行 文件夹不在了 | 改签名 | `siteRowInfo` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
+| 775 | 站点行 未配置 | 改签名 | `siteRowInfo` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
+| 776 | 站点行 当前服务器是另一台：默认站点取那一台探测到的 | 改签名 | `siteRowInfo` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
+| 777 | 侧栏站点行 代理没有多站点能力：不画 | 改写 | `siteKidsHtml` `shownSites` | `web-vue/tests/components/shell.test.ts`（同名用例） | 已移植 |
+| 778 | 侧栏站点行 只有一个还没配置的默认站点：不画 | 改写 | `siteKidsHtml` `shownSites` | `web-vue/tests/components/shell.test.ts`（同名用例） | 已移植 |
+| 779 | 侧栏站点行 只有一个站点：一条，是当前站点，不标「默认」 | 改写 | `siteKidsHtml` `shownSites` `siteRowInfo` 等 4 个 | `web-vue/tests/components/shell.test.ts`（同名用例） | 已移植 |
+| 780 | 侧栏站点行 三个站点：三条，默认站点排第一并标「默认」 | 改写 | `siteKidsHtml` `shownSites` `siteRowInfo` 等 5 个 | `web-vue/tests/components/shell.test.ts`（同名用例） | 已移植 |
+| 781 | 侧栏站点行 当前站点高亮，别的不高亮 | 改写* | `siteKidsHtml` `shownSites` `siteRowInfo` 等 5 个 | `web-vue/tests/components/shell.test.ts`（同名用例） | 已移植 |
+| 782 | 侧栏站点行 文件夹不在了的：置灰、点不了，提示里说怎么办 | 改写* | `siteKidsHtml` `shownSites` `siteRowInfo` 等 5 个 | `web-vue/tests/components/shell.test.ts`（同名用例） | 已移植 |
+| 783 | 侧栏站点行 提示里有四个端口 | 改写* | `siteKidsHtml` `shownSites` `siteRowInfo` 等 5 个 | `web-vue/tests/components/shell.test.ts`（同名用例） | 已移植 |
+| 784 | 侧栏站点行 提示里有这个站点自己的程序版本；不知道版本的不写这一行 | 改写* | `siteKidsHtml` `shownSites` `siteRowInfo` 等 5 个 | `web-vue/tests/components/shell.test.ts`（同名用例） | 已移植 |
+| 785 | 侧栏站点行 名字里的尖括号、引号都转义 | 改写 | `siteKidsHtml` `shownSites` `siteRowInfo` 等 5 个 | `web-vue/tests/components/shell.test.ts`（同名用例） | 已移植 |
+| 786 | 站点下拉框 只有一个站点：不出现 | 改写 | `renderSiteSelect` `shownSites` | `web-vue/tests/components/shell.test.ts`（同名用例） | 已移植 |
+| 787 | 站点下拉框 两个以上站点：出现，选着当前站点 | 改写 | `renderSiteSelect` `shownSites` `curSiteName` | `web-vue/tests/components/shell.test.ts`（同名用例） | 已移植 |
+| 788 | 站点下拉框 各项的写法：默认站点标出来，文件夹不在了的选不了 | 改写* | `renderSiteSelect` `shownSites` `curSiteName` | `web-vue/tests/components/shell.test.ts`（同名用例） | 已移植 |
+| 789 | 站点下拉框 看着默认站点：选着空值那一项，提示里是它的工程名 | 改写 | `renderSiteSelect` `shownSites` `curSiteName` | `web-vue/tests/components/shell.test.ts`（同名用例） | 已移植 |
+| 790 | 设置页的目标 只有一个站点：只写服务器，和以前一样 | 改签名 | `cfgTargetText` `shownSites` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
+| 791 | 设置页的目标 两个以上站点：接着写明站点 | 改签名 | `cfgTargetText` `shownSites` `curSiteName` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
+| 792 | 设置页的目标 另一台服务器上的另一个站点 | 改签名 | `cfgTargetText` `shownSites` `curSiteName` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
+| 793 | 站点打不开 看着默认站点时不算 | 改签名 | `siteGone` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
+| 794 | 站点打不开 site_not_found | 改签名 | `siteGone` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
+| 795 | 站点打不开 老代理不认带站点的路径（not_found） | 改签名 | `siteGone` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
+| 796 | 站点打不开 别的情况都不算 | 改签名 | `siteGone` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
 | 797 | 站点打不开 site_not_found：照用代理说的原因 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 798 | 站点打不开 老代理：说它只有默认站点 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 799 | 站点打不开 提示是原因加一句「已回到默认站点」，然后换到默认站点 | 改写 | `leaveLostSite` `switchSite` |  | 未处置 |
-| 800 | 站点打不开 本来就在默认站点：不提示也不换 | 改写 | `leaveLostSite` |  | 未处置 |
-| 801 | 历史曲线的键 默认站点和以前一样 | 改签名 | `histKey` |  | 未处置 |
-| 802 | 历史曲线的键 别的站点各存各的，不分大小写 | 改签名 | `histKey` |  | 未处置 |
-| 803 | 切换站点 已经是它：什么都不做 | 改写 | `switchSite` |  | 未处置 |
-| 804 | 切换站点 走换服务器那条路，服务器不变；不像站点名的当默认站点 | 改写 | `switchSite` |  | 未处置 |
-| 805 | 切换站点 看着默认站点时给了个不像站点名的：不动 | 改写 | `switchSite` |  | 未处置 |
-| 806 | 换站点 同一台服务器：清单留着，当前站点换过去并记下来，在路上的请求作废 | 改写 | `switchTargetServer` `rememberSite` `loadCurSites` 等 4 个 |  | 未处置 |
-| 807 | 换站点 旧站点的历史曲线先存好再换，新站点的在换了以后读 | 改写* | `switchTargetServer` `rememberSite` `loadCurSites` 等 4 个 |  | 未处置 |
-| 808 | 换站点 页面上原来那个站点的东西都清掉 | 改写* | `switchTargetServer` `rememberSite` `loadCurSites` 等 4 个 |  | 未处置 |
-| 809 | 换服务器 站点清单清掉，看那台上次看的站点（没记过就是默认站点） | 改写 | `switchTargetServer` `rememberedSite` `loadCurSites` |  | 未处置 |
-| 810 | 换服务器 先存的是原来那个站点的历史曲线 | 改写* | `switchTargetServer` `rememberedSite` `loadCurSites` |  | 未处置 |
-| 811 | 换回来 接着看上次那个站点 | 改写 | `switchTargetServer` `rememberedSite` `loadCurSites` |  | 未处置 |
-| 812 | 换站点 指明回默认站点（地址写成本页自己的也一样）：不再记着 | 改写 | `switchTargetServer` `rememberSite` `loadCurSites` 等 4 个 |  | 未处置 |
-| 813 | 换站点 给的站点不像站点名：当默认站点 | 改写 | `switchTargetServer` `rememberSite` `loadCurSites` 等 4 个 |  | 未处置 |
-| 814 | 换服务器 升级弹窗开着：看那台的默认站点，不看它上次看的那个 | 改写 | `switchTargetServer` `rememberedSite` `loadCurSites` 等 4 个 |  | 未处置 |
-| 815 | 换站点 升级弹窗开着但指明了站点：照指明的来 | 改写 | `switchTargetServer` `rememberSite` `loadCurSites` 等 4 个 |  | 未处置 |
-| 816 | 换服务器 升级弹窗关着：照旧看那台上次看的站点 | 改写 | `switchTargetServer` `rememberedSite` `loadCurSites` |  | 未处置 |
-| 817 | 读站点清单 代理信息还没到：不发请求 | 改写 | `loadSites` |  | 未处置 |
-| 818 | 读站点清单 老代理（没有 sites.v1）：不发请求，不重画 | 改写 | `loadSites` `hasSitesCap` |  | 未处置 |
-| 819 | 读站点清单 这个地址上换成了老代理：清单收掉，站点这一层不再显示 | 改写 | `loadSites` `hasSitesCap` `renderSiteLevel` 等 6 个 |  | 未处置 |
-| 820 | 读站点清单 有 sites.v1：问 /v1/sites，不弹令牌框 | 改写 | `loadSites` `hasSitesCap` `settleCurSite` 等 8 个 |  | 未处置 |
-| 821 | 读站点清单 读到了：记下来并重画 | 改写* | `loadSites` `hasSitesCap` `settleCurSite` 等 8 个 |  | 未处置 |
-| 822 | 读站点清单 读到了：版本、升级那几个入口也跟着重画 | 改写* | `loadSites` `hasSitesCap` `settleCurSite` 等 8 个 |  | 未处置 |
-| 823 | 读站点清单 等的时候换了服务器或站点：这份答复不要 | 改写 | `loadSites` `hasSitesCap` |  | 未处置 |
-| 824 | 读站点清单 先发的后到：以后发的那次为准 | 改写 | `loadSites` `hasSitesCap` `settleCurSite` 等 8 个 |  | 未处置 |
-| 825 | 读站点清单 答复不认识或者没读到：清单保持原样 | 改写 | `loadSites` `hasSitesCap` |  | 未处置 |
-| 826 | 读站点清单 记着的名字大小写不同：照清单里的写法，不算换站点 | 改写 | `rememberSite` `loadCurSites` `loadSites` 等 11 个 |  | 未处置 |
-| 827 | 读站点清单 记着的站点不在清单里：说一声，回到默认站点 | 改写 | `loadSites` `hasSitesCap` `settleCurSite` 等 5 个 |  | 未处置 |
-| 828 | 读站点清单 记着的站点文件夹不在了：说一声，回到默认站点 | 改写 | `loadSites` `hasSitesCap` `settleCurSite` 等 5 个 |  | 未处置 |
-| 829 | 读站点清单 记着的名字现在是默认站点的：不提示，改走不带站点的路径 | 改写 | `loadSites` `hasSitesCap` `settleCurSite` 等 4 个 |  | 未处置 |
+| 799 | 站点打不开 提示是原因加一句「已回到默认站点」，然后换到默认站点 | 改写 | `leaveLostSite` `switchSite` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 800 | 站点打不开 本来就在默认站点：不提示也不换 | 改写 | `leaveLostSite` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 801 | 历史曲线的键 默认站点和以前一样 | 改签名 | `histKey` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
+| 802 | 历史曲线的键 别的站点各存各的，不分大小写 | 改签名 | `histKey` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
+| 803 | 切换站点 已经是它：什么都不做 | 改写 | `switchSite` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 804 | 切换站点 走换服务器那条路，服务器不变；不像站点名的当默认站点 | 改写 | `switchSite` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 805 | 切换站点 看着默认站点时给了个不像站点名的：不动 | 改写 | `switchSite` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 806 | 换站点 同一台服务器：清单留着，当前站点换过去并记下来，在路上的请求作废 | 改写 | `switchTargetServer` `rememberSite` `loadCurSites` 等 4 个 | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 807 | 换站点 旧站点的历史曲线先存好再换，新站点的在换了以后读 | 改写* | `switchTargetServer` `rememberSite` `loadCurSites` 等 4 个 | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 808 | 换站点 页面上原来那个站点的东西都清掉 | 改写* | `switchTargetServer` `rememberSite` `loadCurSites` 等 4 个 | `web-vue/tests/stores/fleetStore.test.ts`（同名用例）和 `web-vue/tests/stores/statusStore.test.ts`（同名用例） | 已移植 |
+| 809 | 换服务器 站点清单清掉，看那台上次看的站点（没记过就是默认站点） | 改写 | `switchTargetServer` `rememberedSite` `loadCurSites` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 810 | 换服务器 先存的是原来那个站点的历史曲线 | 改写* | `switchTargetServer` `rememberedSite` `loadCurSites` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 811 | 换回来 接着看上次那个站点 | 改写 | `switchTargetServer` `rememberedSite` `loadCurSites` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 812 | 换站点 指明回默认站点（地址写成本页自己的也一样）：不再记着 | 改写 | `switchTargetServer` `rememberSite` `loadCurSites` 等 4 个 | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 813 | 换站点 给的站点不像站点名：当默认站点 | 改写 | `switchTargetServer` `rememberSite` `loadCurSites` 等 4 个 | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 814 | 换服务器 升级弹窗开着：看那台的默认站点，不看它上次看的那个 | 改写 | `switchTargetServer` `rememberedSite` `loadCurSites` 等 4 个 | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 815 | 换站点 升级弹窗开着但指明了站点：照指明的来 | 改写 | `switchTargetServer` `rememberSite` `loadCurSites` 等 4 个 | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 816 | 换服务器 升级弹窗关着：照旧看那台上次看的站点 | 改写 | `switchTargetServer` `rememberedSite` `loadCurSites` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 817 | 读站点清单 代理信息还没到：不发请求 | 改写 | `loadSites` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 818 | 读站点清单 老代理（没有 sites.v1）：不发请求，不重画 | 改写 | `loadSites` `hasSitesCap` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 819 | 读站点清单 这个地址上换成了老代理：清单收掉，站点这一层不再显示 | 改写 | `loadSites` `hasSitesCap` `renderSiteLevel` 等 6 个 | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 820 | 读站点清单 有 sites.v1：问 /v1/sites，不弹令牌框 | 改写 | `loadSites` `hasSitesCap` `settleCurSite` 等 8 个 | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 821 | 读站点清单 读到了：记下来并重画 | 改写* | `loadSites` `hasSitesCap` `settleCurSite` 等 8 个 | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 822 | 读站点清单 读到了：版本、升级那几个入口也跟着重画 | 改写* | `loadSites` `hasSitesCap` `settleCurSite` 等 8 个 | 留到 M4：版本、升级入口的置灰由升级那一组组件负责，届时写组件测试 | 未处置 |
+| 823 | 读站点清单 等的时候换了服务器或站点：这份答复不要 | 改写 | `loadSites` `hasSitesCap` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 824 | 读站点清单 先发的后到：以后发的那次为准 | 改写 | `loadSites` `hasSitesCap` `settleCurSite` 等 8 个 | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 825 | 读站点清单 答复不认识或者没读到：清单保持原样 | 改写 | `loadSites` `hasSitesCap` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 826 | 读站点清单 记着的名字大小写不同：照清单里的写法，不算换站点 | 改写 | `rememberSite` `loadCurSites` `loadSites` 等 11 个 | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 827 | 读站点清单 记着的站点不在清单里：说一声，回到默认站点 | 改写 | `loadSites` `hasSitesCap` `settleCurSite` 等 5 个 | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 828 | 读站点清单 记着的站点文件夹不在了：说一声，回到默认站点 | 改写 | `loadSites` `hasSitesCap` `settleCurSite` 等 5 个 | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 829 | 读站点清单 记着的名字现在是默认站点的：不提示，改走不带站点的路径 | 改写 | `loadSites` `hasSitesCap` `settleCurSite` 等 4 个 | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
 
 ## 段 18（M3）设置页（Spec 042）：工程名锁着时只读；保存前对照别的站点的端口；被别的站点挡住时说清这次做到了哪一步
 

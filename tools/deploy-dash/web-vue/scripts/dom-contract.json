@@ -29,7 +29,7 @@
     {
       "id": "btn-theme",
       "milestone": "M1",
-      "done": false
+      "done": true
     },
     {
       "id": "btn-up-apply",
@@ -94,67 +94,67 @@
     {
       "id": "confirm-body",
       "milestone": "M1",
-      "done": false
+      "done": true
     },
     {
       "id": "confirm-modal",
       "milestone": "M1",
-      "done": false
+      "done": true
     },
     {
       "id": "confirm-ok",
       "milestone": "M1",
-      "done": false
+      "done": true
     },
     {
       "id": "confirm-title",
       "milestone": "M1",
-      "done": false
+      "done": true
     },
     {
       "id": "conn-text",
       "milestone": "M1",
-      "done": false
+      "done": true
     },
     {
       "id": "fleet-rows",
       "milestone": "M1",
-      "done": false
+      "done": true
     },
     {
       "id": "hero-count",
       "milestone": "M2",
-      "done": false
+      "done": true
     },
     {
       "id": "hero-fix-btn",
       "milestone": "M2",
-      "done": false
+      "done": true
     },
     {
       "id": "hero-title",
       "milestone": "M2",
-      "done": false
+      "done": true
     },
     {
       "id": "link-api",
       "milestone": "M2",
-      "done": false
+      "done": true
     },
     {
       "id": "link-be",
       "milestone": "M2",
-      "done": false
+      "done": true
     },
     {
       "id": "login-password",
       "milestone": "M1",
-      "done": false
+      "done": true
     },
     {
       "id": "pop",
       "milestone": "M1",
-      "done": false
+      "done": true
     },
     {
       "id": "preset-local",
@@ -274,7 +274,7 @@
     {
       "id": "site-name",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "site-name-msg",
@@ -304,7 +304,7 @@
     {
       "id": "site-select-wrap",
       "milestone": "M1",
-      "done": false
+      "done": true
     },
     {
       "id": "site-target-host",
@@ -314,37 +314,37 @@
     {
       "id": "svc-upgrade-modal",
       "milestone": "M4",
-      "done": false
+      "done": true
     },
     {
       "id": "target-site-select",
       "milestone": "M1",
-      "done": false
+      "done": true
     },
     {
       "id": "tip",
       "milestone": "M1",
-      "done": false
+      "done": true
     },
     {
       "id": "toasts",
       "milestone": "M1",
-      "done": false
+      "done": true
     },
     {
       "id": "token-err",
       "milestone": "M1",
-      "done": false
+      "done": true
     },
     {
       "id": "token-modal",
       "milestone": "M1",
-      "done": false
+      "done": true
     },
     {
       "id": "token-modal-title",
       "milestone": "M1",
-      "done": false
+      "done": true
     },
     {
       "id": "up-cur-bytes",
@@ -429,22 +429,22 @@
     {
       "id": "view-config",
       "milestone": "M1",
-      "done": false
+      "done": true
     },
     {
       "id": "view-jobs",
       "milestone": "M1",
-      "done": false
+      "done": true
     },
     {
       "id": "view-overview",
       "milestone": "M1",
-      "done": false
+      "done": true
     },
     {
       "id": "view-rooms",
       "milestone": "M1",
-      "done": false
+      "done": true
     },
     {
       "id": "wd-desc",
@@ -473,7 +473,7 @@
     },
     {
       "name": "data-site",
-      "done": false
+      "done": true
     },
     {
       "name": "data-svc",
@@ -485,53 +485,53 @@
     },
     {
       "name": "data-view",
-      "done": false
+      "done": true
     }
   ],
   "classes": [
     {
       "name": "active",
-      "done": false
+      "done": true
     },
     {
       "name": "bad",
-      "done": false
+      "done": true
     },
     {
       "name": "err",
-      "done": false
+      "done": true
     },
     {
       "name": "hidden",
-      "done": false
+      "done": true
     },
     {
       "name": "off",
-      "done": false
+      "done": true
     },
     {
       "name": "on",
-      "done": false
+      "done": true
     },
     {
       "name": "pop-item",
-      "done": false
+      "done": true
     },
     {
       "name": "seg-btn",
-      "done": false
+      "done": true
     },
     {
       "name": "site-kid",
-      "done": false
+      "done": true
     },
     {
       "name": "site-kid-name",
-      "done": false
+      "done": true
     },
     {
       "name": "site-kid-tag",
-      "done": false
+      "done": true
     },
     {
       "name": "st-pill",
@@ -539,11 +539,11 @@
     },
     {
       "name": "toast",
-      "done": false
+      "done": true
     },
     {
       "name": "warn",
-      "done": false
+      "done": true
     },
     {
       "name": "wd-line",
@@ -551,7 +551,7 @@
     },
     {
       "name": "why",
-      "done": false
+      "done": true
     }
   ],
   "globals": [
@@ -559,43 +559,43 @@
       "name": "getActiveToken",
       "kind": "function",
       "uses": 29,
-      "done": false
+      "done": true
     },
     {
       "name": "curSite",
       "kind": "let",
       "uses": 8,
-      "done": false
+      "done": true
     },
     {
       "name": "api",
       "kind": "function",
       "uses": 4,
-      "done": false
+      "done": true
     },
     {
       "name": "Tip",
       "kind": "const",
       "uses": 3,
-      "done": false
+      "done": true
     },
     {
       "name": "siteRows",
       "kind": "let",
       "uses": 3,
-      "done": false
+      "done": true
     },
     {
       "name": "loadAgentInfo",
       "kind": "function",
       "uses": 2,
-      "done": false
+      "done": true
     },
     {
       "name": "agentInfo",
       "kind": "let",
       "uses": 2,
-      "done": false
+      "done": true
     },
     {
       "name": "siteMode",
@@ -607,19 +607,19 @@
       "name": "switchView",
       "kind": "function",
       "uses": 2,
-      "done": false
+      "done": true
     },
     {
       "name": "curView",
       "kind": "let",
       "uses": 2,
-      "done": false
+      "done": true
     },
     {
       "name": "isLocalServiceRunning",
       "kind": "function",
       "uses": 1,
-      "done": false
+      "done": true
     },
     {
       "name": "createAndStartSite",
