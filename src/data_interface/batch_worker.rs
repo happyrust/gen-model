@@ -3893,6 +3893,13 @@ async fn execute_model_only_body(
     let room_recompute = if failed || whole_library_model_only(job) {
         None
     } else {
+        if let Some(note) = crate::data_interface::room_recompute::redundant_room_only(
+            &side_actions,
+            Some(&room_reference),
+            alignment.as_ref(),
+        ) {
+            warnings.push(format!("dbnum={}: {note}", job.dbnum));
+        }
         crate::data_interface::room_recompute::request_for_task(
             &side_actions,
             Some(&room_reference),
@@ -4590,6 +4597,13 @@ async fn execute_frozen_batch_body(
     let room_recompute = if defer_model_phase || settlement_failed {
         None
     } else {
+        if let Some(note) = crate::data_interface::room_recompute::redundant_room_only(
+            &side_actions,
+            room_reference.as_ref(),
+            alignment.as_ref(),
+        ) {
+            warnings.push(format!("dbnum={}: {note}", job.dbnum));
+        }
         crate::data_interface::room_recompute::request_for_task(
             &side_actions,
             room_reference.as_ref(),

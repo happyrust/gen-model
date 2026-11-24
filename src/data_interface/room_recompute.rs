@@ -10,8 +10,9 @@
 //! 1. **规划期**：窗口规划器看本窗变更集（e3d-model 的 `ChangeLedger`），碰到房间定义族的
 //!    元素（[`ROOM_DEFINITION_NOUNS`]，增 / 删 / 改属主 / 改成员 / 改属性都算）→ 给本库排一条
 //!    `ModelWorkAction::RoomOnly` 工作项（[`room_only_work_item`]）。**不解析 `detail` 散文**
-//!    ——DESC 之类只改元数据的面板改动会多触发一次整库重算，接受：那是 O(本库构件) 的内存判定
-//!    加一批边的重写，而漏掉一次就是静默陈旧。
+//!    ——DESC 之类只改元数据的面板改动照样排上：漏掉一次就是静默陈旧。执行期再收口
+//!    （[`redundant_room_only`]）：开工前对齐拿文件核过常驻、代号没变，库上又已对齐到这一代，这一条就说不出
+//!    新东西，不跑整库——那一遍不是 O(本库构件) 的小账，站点规模下是 20–42 s 的同边重写。
 //! 2. **执行期**：任务开工前对齐（ADR-073 D12）换了房间代号——别的库的面板 / 房间变了、进了
 //!    常驻——本库的成员边同样可能陈旧，一并重算（跨库那一半只覆盖「变了之后第一个开工的库」，
 //!    §未决 U3 仍开着）。
@@ -111,6 +112,41 @@ pub(crate) fn room_only_work_item(dbnum: u32, db_type: &str, end_sesno: i32) -> 
         target_refno: format!("dbnum={dbnum}"),
         noun: String::new(),
     }
+}
+
+/// 第一条触发在执行期的收口：规划器排了 `RoomOnly`，本任务开工前对齐拿文件核过常驻（`Unchanged`，或重建了而
+/// 计算输入的摘要没变），库上那一格也已对齐到这一代、什么都不欠（含 F3 落库 stray 欠账）——这一条就说不出新东西。
+/// 房间边只由计算器那一代与根的几何定：这一代就是库上每一条边算出来用的那一代，本窗动过的根已各自按它算过，整库再来一遍
+/// 只会把同样的边重写一次（站点：只给面板加描述 20 s、面板挪走又挪回合成一窗 42 s，边都没变）。`Some(说明)` 给任务日志；
+/// F3 点名的根不归这里，照旧由 [`request_for_task`] 定向。对齐没核过常驻（`NotApplicable` / `Failed` / `Deferred` /
+/// 没有回执）、换了代（②）、库上欠着（③ 或 F3 stray）都不算。
+pub(crate) fn redundant_room_only(
+    side_actions: &[ModelWorkItem],
+    refresh: Option<&RoomReferenceRefresh>,
+    alignment: Option<&DurableAlignment>,
+) -> Option<String> {
+    let verified = matches!(
+        refresh,
+        Some(
+            RoomReferenceRefresh::Unchanged { .. }
+                | RoomReferenceRefresh::Rebuilt {
+                    generation_changed: false,
+                    ..
+                }
+        )
+    );
+    if !verified
+        || !side_actions
+            .iter()
+            .any(|item| item.action == ModelWorkAction::RoomOnly)
+    {
+        return None;
+    }
+    let alignment = alignment.filter(|alignment| alignment.owed().is_none())?;
+    Some(format!(
+        "本窗变更集碰到房间定义族，但开工前对齐核过常驻、代号没变，库上也已对齐到这一代 {}：整库房间重算只会重写同样的边，不跑",
+        alignment.resident.chars().take(12).collect::<String>()
+    ))
 }
 
 /// 第三条触发（电平型，2026-09-17）的纯函数形态：库上 durable 侧的整库对齐代号
@@ -740,7 +776,8 @@ pub(crate) fn parked_for_task(dbnum: u32, alignment: Option<&DurableAlignment>) 
 /// （本窗碰了房间定义族）、开工前对齐换了房间代号、库上整库对齐代号欠着（[`DurableAlignment::owed`]）；第四句是
 /// F3——投影里有 ACK 房间代号不在准入链上的根（`acked`，[`acked_roots_for_task`]），库上与常驻同代、前三条都没点亮时
 /// 单独也触发（空段定向）。都没有 = `None`。范围由 [`scope_for_task`] 定（账本里的换代段 `swaps` + 停放链 `parked` +
-/// 点名的 `stale_roots`）；库上已与常驻同代却被 ①/② 问到仍按整库办——它们说不出欠什么，整库覆盖 F3 点名的那几根。
+/// 点名的 `stale_roots`）；库上已与常驻同代却被 ①/② 问到仍按整库办——它们说不出欠什么，整库覆盖 F3 点名的那几根；
+/// 开工前对齐核过常驻、代号没变时 ① 不算数（[`redundant_room_only`]），只剩 F3 点名的根。
 /// 定向里接了哪几段、点名了几根，原因各多一句。
 pub(crate) fn request_for_task(
     side_actions: &[ModelWorkItem],
@@ -754,6 +791,7 @@ pub(crate) fn request_for_task(
     if side_actions
         .iter()
         .any(|item| item.action == ModelWorkAction::RoomOnly)
+        && redundant_room_only(side_actions, refresh, alignment).is_none()
     {
         reasons.push("本窗变更集碰到房间定义族（PANE / FRMW / SBFR / CWALL / CFLOOR）".to_string());
     }
@@ -773,7 +811,7 @@ pub(crate) fn request_for_task(
     if let Some(owed) = alignment.and_then(DurableAlignment::owed) {
         reasons.push(owed);
     }
-    // 库上已与常驻同代却被 ①/② 问到：它们说不出欠什么，整库（与今天同；F3 点名的根整库也覆盖）。其余由准入链定，
+    // 库上已与常驻同代却被 ①/② 问到：它们说不出欠什么，整库（与今天同；F3 点名的根整库也覆盖；核过常驻的 ① 上面已不算数）。其余由准入链定，
     // 投影里 ACK 代号不在链上的根一并点名（F3）——库上与常驻同代、前三条都没点亮时，它单独就是一条触发。
     let library_current = alignment.is_some_and(|alignment| alignment.owed().is_none());
     let mut scope = if library_current && !reasons.is_empty() {
@@ -4694,6 +4732,122 @@ mod tests {
         );
     }
 
+    /// ① 在执行期的收口：开工前对齐核过常驻（`Unchanged` / 重建了而代号没变）、库上已对齐到这一代时，`RoomOnly`
+    /// 说不出新东西——不跑整库，任务日志留一句；对齐没核过（`NotApplicable` / `Failed` / `Deferred` / 没有回执）、
+    /// 换了代（②）、库上欠着（③ 或 F3 落库 stray 欠账）或读不到库上那一格都照旧。
+    #[test]
+    fn a_room_only_trigger_is_dropped_when_the_resident_is_verified_and_the_library_is_aligned() {
+        let item = room_only_work_item(7997, "DESI", 487);
+        let room_only = std::slice::from_ref(&item);
+        let current = alignment(Some("g1"), "g1");
+        let unchanged = RoomReferenceRefresh::Unchanged { key: "k".into() };
+        let same_generation = RoomReferenceRefresh::Rebuilt {
+            previous_key: Some("k1".into()),
+            key: "k2".into(),
+            generation_changed: false,
+            generation: "g1".into(),
+            previous_generation: Some("g1".into()),
+            diff: None,
+            panels: None,
+            elapsed_ms: 1,
+        };
+        for refresh in [&unchanged, &same_generation] {
+            let note = redundant_room_only(room_only, Some(refresh), Some(&current))
+                .unwrap_or_else(|| panic!("{refresh:?}：核过常驻、库上同代，① 不算数"));
+            assert!(note.contains("房间定义族") && note.contains("g1"), "{note}");
+            assert!(
+                request_for_task(room_only, Some(refresh), Some(&current), &[], &[], &[]).is_none(),
+                "{refresh:?}：不跑整库"
+            );
+        }
+        assert!(
+            redundant_room_only(&[], Some(&unchanged), Some(&current)).is_none(),
+            "没排 RoomOnly 就没什么可收口"
+        );
+        let unverified = [
+            None,
+            Some(RoomReferenceRefresh::NotApplicable),
+            Some(RoomReferenceRefresh::Failed {
+                error: "mesh".into(),
+                kept_previous: true,
+            }),
+            Some(RoomReferenceRefresh::Deferred {
+                key: "k".into(),
+                error: "mesh".into(),
+                kept_previous: true,
+                failures: 1,
+                retry_in_ms: 1,
+            }),
+        ];
+        for refresh in &unverified {
+            assert!(
+                redundant_room_only(room_only, refresh.as_ref(), Some(&current)).is_none(),
+                "{refresh:?}"
+            );
+            let request =
+                request_for_task(room_only, refresh.as_ref(), Some(&current), &[], &[], &[])
+                    .unwrap_or_else(|| panic!("{refresh:?}：对齐没核过常驻，① 照旧"));
+            assert_eq!(
+                request.scope,
+                RoomRecomputeScope::WholeLibrary,
+                "{refresh:?}"
+            );
+        }
+        let swapped_back = RoomReferenceRefresh::Rebuilt {
+            previous_key: Some("k1".into()),
+            key: "k2".into(),
+            generation_changed: true,
+            generation: "g1".into(),
+            previous_generation: Some("g2".into()),
+            diff: None,
+            panels: None,
+            elapsed_ms: 1,
+        };
+        assert!(redundant_room_only(room_only, Some(&swapped_back), Some(&current)).is_none());
+        let request = request_for_task(
+            room_only,
+            Some(&swapped_back),
+            Some(&current),
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(request.scope, RoomRecomputeScope::WholeLibrary);
+        assert!(
+            request.reason.contains("房间定义族") && request.reason.contains("换了房间代号"),
+            "{}",
+            request.reason
+        );
+        let owed = alignment(Some("g0"), "g1");
+        assert!(redundant_room_only(room_only, Some(&unchanged), Some(&owed)).is_none());
+        assert!(redundant_room_only(room_only, Some(&unchanged), None).is_none());
+        let request =
+            request_for_task(room_only, Some(&unchanged), Some(&owed), &[], &[], &[]).unwrap();
+        assert!(
+            request.reason.contains("房间定义族") && request.reason.contains("g0"),
+            "{}",
+            request.reason
+        );
+        // F3 落库 stray 欠账：即使 library == resident，库上仍有另代写过的根，`owed()` 非空，不许误跳过。
+        let stray_owed = DurableAlignment {
+            library: Some("g1".into()),
+            resident: "g1".into(),
+            stray: vec!["g0".into()],
+            stray_written_here: Vec::new(),
+        };
+        assert!(redundant_room_only(room_only, Some(&unchanged), Some(&stray_owed)).is_none());
+        let stray_request =
+            request_for_task(room_only, Some(&unchanged), Some(&stray_owed), &[], &[], &[])
+                .unwrap();
+        assert_eq!(stray_request.scope, RoomRecomputeScope::WholeLibrary);
+        assert!(
+            stray_request.reason.contains("F3 落库"),
+            "{}",
+            stray_request.reason
+        );
+    }
+
     fn swap(from: &str, to: &str, panels: PanelDelta) -> PanelSwap {
         PanelSwap {
             from_generation: from.into(),
@@ -5097,7 +5251,8 @@ mod tests {
     /// 按 g2 生成了几根、常驻又回到 g1：库上 g1 == 常驻 g1，③ 不欠、账本没段，那几根的边却是 g2 算的。投影里 ACK 的房间代号
     /// 是唯一证据：库上已与常驻同代时，代号 ≠ 这一代的根（没算房间的 `None` 也算）走空段定向、只算它们；都对得上才是「不欠」；
     /// 链接得通时，代号不在链上任一代的根一并点名，在链上的不点（各段反查过）；链断退整库时不看。`request_for_task`：
-    /// F3 单独就是一条触发；库上同代却被 ①/② 问到仍整库（它们说不出欠什么）；说不出常驻代号时 ACK 不看。
+    /// F3 单独就是一条触发；库上同代却被 ② 或对齐没核过常驻的 ① 问到仍整库（它们说不出欠什么），核过的 ① 不算数、F3 照旧；
+    /// 说不出常驻代号时 ACK 不看。
     #[test]
     fn a_stale_ack_in_an_aligned_library_is_the_debt_itself_and_goes_targeted_on_its_own() {
         let stale_two = [
@@ -5183,7 +5338,7 @@ mod tests {
             .is_none(),
             "都对得上：不欠"
         );
-        // 库上同代却被 ① 问到：整库（① 说不出欠什么），F3 那一句不加。
+        // 库上同代、开工前对齐核过常驻（`Unchanged`）却被 ① 问到：① 不算数，F3 照旧空段定向、只那一句。
         let item = room_only_work_item(7997, "DESI", 163);
         let planned = request_for_task(
             std::slice::from_ref(&item),
@@ -5194,8 +5349,28 @@ mod tests {
             &stale_two,
         )
         .unwrap();
-        assert_eq!(planned.scope, RoomRecomputeScope::WholeLibrary);
-        assert!(!planned.reason.contains("F3"), "{}", planned.reason);
+        assert_eq!(planned.scope, empty_segment);
+        assert!(
+            planned.reason.contains("F3") && !planned.reason.contains("房间定义族"),
+            "{}",
+            planned.reason
+        );
+        // 对齐没核过常驻（重建失败、留着旧的）却被 ① 问到：整库（① 说不出欠什么），F3 那一句不加。
+        let failed = RoomReferenceRefresh::Failed {
+            error: "mesh".into(),
+            kept_previous: true,
+        };
+        let unverified = request_for_task(
+            std::slice::from_ref(&item),
+            Some(&failed),
+            Some(&current),
+            &[],
+            &[],
+            &stale_two,
+        )
+        .unwrap();
+        assert_eq!(unverified.scope, RoomRecomputeScope::WholeLibrary);
+        assert!(!unverified.reason.contains("F3"), "{}", unverified.reason);
         // ② 同理：本任务刚换回这一代。
         let back = RoomReferenceRefresh::Rebuilt {
             previous_key: Some("k2".into()),
