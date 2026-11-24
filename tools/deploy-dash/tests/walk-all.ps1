@@ -5,17 +5,20 @@
 为什么要它：跑法以前只写在提交说明里（先停模拟代理、重置根目录、切到 running_healthy、浏览器用新的资料夹），
 少一步就会有几条断言不过。规范 048 要拿同一组场景对拍新旧两个页面，跑法得固定下来。
 
-分三轮，每一轮都用刚备好的模拟环境和新的浏览器资料夹：
+分四轮，每一轮都用刚备好的模拟环境和新的浏览器资料夹：
   main      walk.json，接着 walk2.json（同一个浏览器页面）
   plantui   walk-plantui.json
   watchdog  walk-watchdog.json（这一轮用 deploy-agent-dev.exe：场景要注入「rs-server 退出」的故障，deploy-dash-agent 的模拟数据不认）
+  shell     walk-shell.json（规范 048 M1 补的：登录、切页、深浅色、侧栏、切换服务器和站点）
 
 要用到的程序都在 -ExeDir：deploy-dash-agent.exe（cargo build -p deploy-dash）和 deploy-agent-dev.exe
 （cargo build -p deploy-agent --bin deploy-agent-dev），都经 output\ops\with-build-lock.ps1 编。
 
 用法：
   pwsh tests\walk-all.ps1                                   对着模拟代理自带的页面（内嵌的 dashboard.html）跑
-  pwsh tests\walk-all.ps1 -PageUrl http://127.0.0.1:4173    页面从别处打开（比如 web-vue 的 vite preview，它把 /v1 代理到模拟代理）
+  pwsh tests\walk-all.ps1 -Vue                              对着 web-vue 的构建产物跑：本脚本起 vite preview（它把 /v1 代理到模拟代理），跑完停掉。
+                                                            先在 web-vue 里 npm.cmd run build
+  pwsh tests\walk-all.ps1 -PageUrl http://127.0.0.1:4173    页面从别处打开（自己起的预览服务）
   pwsh tests\walk-all.ps1 -Rounds main,plantui -Out <目录>         只跑其中几轮（逗号分开）
 
 结果在 -Out：每个场景一份 <场景>.log（走查输出）和 <场景>.reqlog.jsonl（请求记录），shots\<轮>\ 里是截图，另有 summary.txt。
@@ -32,8 +35,11 @@ param(
     [string]$Out = (Join-Path $PSScriptRoot '..\target\test-run\walk-out'),
     # 页面从哪里打开。缺省是模拟代理自己
     [string]$PageUrl = '',
-    # 跑哪几轮：main、plantui、watchdog，逗号分开
-    [string[]]$Rounds = @('main', 'plantui', 'watchdog'),
+    # 页面换成 web-vue 的构建产物（web-vue\dist）：起 vite preview 托管它，页面地址指过去
+    [switch]$Vue,
+    [int]$VuePort = 14173,
+    # 跑哪几轮：main、plantui、watchdog、shell，逗号分开
+    [string[]]$Rounds = @('main', 'plantui', 'watchdog', 'shell'),
     # 浏览器程序。缺省找 Chrome，没有就找 Edge
     [string]$Browser = ''
 )
@@ -50,12 +56,15 @@ $devExe = Join-Path $ExeDir 'deploy-agent-dev.exe'
 $agentUrl = "http://127.0.0.1:$Port"
 if (-not $PageUrl) { $PageUrl = $agentUrl }
 $PageUrl = $PageUrl.TrimEnd('/')
-$scenarios = @{ main = @('walk.json', 'walk2.json'); plantui = @('walk-plantui.json'); watchdog = @('walk-watchdog.json') }
+$scenarios = @{ main = @('walk.json', 'walk2.json'); plantui = @('walk-plantui.json'); watchdog = @('walk-watchdog.json'); shell = @('walk-shell.json') }
+$vueDir = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\web-vue'))
+$vueProc = $null
+if ($Vue) { $PageUrl = "http://127.0.0.1:$VuePort" }
 # 用 pwsh -File 调用时数组参数会变成一个带逗号的字符串，这里拆开
 $Rounds = @($Rounds | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 $unknown = @($Rounds | Where-Object { -not $scenarios.ContainsKey($_) })
 if ($unknown.Count -gt 0) {
-    Write-Output "不认识的轮：$($unknown -join '、')。可以写 main、plantui、watchdog"
+    Write-Output "不认识的轮：$($unknown -join '、')。可以写 main、plantui、watchdog、shell"
     [Console]::OutputEncoding = $oldEncoding
     exit 2
 }
@@ -67,6 +76,10 @@ function Exit-Early([string]$msg) { Write-Output "环境没备好：$msg"; [Cons
 
 if (-not (Test-Path -LiteralPath $agentExe)) {
     Exit-Early "缺代理程序 $agentExe。先经 output\ops\with-build-lock.ps1 编 deploy-dash（编法见 tools\deploy-dash\Cargo.toml 开头的说明）"
+}
+# walk-embedded.ps1 临时把新页面嵌进代理时会在这里留一个标记，编回旧页面以后删掉。标记还在说明没编回去
+if (Test-Path -LiteralPath (Join-Path $ExeDir 'EMBEDS-VUE.txt')) {
+    Exit-Early "$ExeDir 里的代理嵌的是 web-vue 的新页面（见该目录下的 EMBEDS-VUE.txt）。先编回旧页面；要跑新页面用 walk-embedded.ps1 或 -Vue"
 }
 if (-not $Browser) {
     $Browser = @(
@@ -112,6 +125,21 @@ function Wait-Http([string]$url, [int]$secs) {
 }
 
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
+if ($Vue) {
+    $viteJs = Join-Path $vueDir 'node_modules\vite\bin\vite.js'
+    if (-not (Test-Path -LiteralPath (Join-Path $vueDir 'dist\index.html'))) { Exit-Early "没有 $vueDir\dist\index.html。先在 web-vue 里 npm.cmd run build" }
+    if (-not (Test-Path -LiteralPath $viteJs)) { Exit-Early "没有 $viteJs。先在 web-vue 里 npm.cmd ci" }
+    if (Test-Listening $VuePort) { Exit-Early "端口 $VuePort 被别的程序占着，用 -VuePort 换一个" }
+    # vite.config.ts 从 AGENT_URL 读「/v1 代理到哪里」
+    $env:AGENT_URL = $agentUrl
+    $vueProc = Start-Process -FilePath (Get-Command node).Source -WorkingDirectory $vueDir -WindowStyle Hidden -PassThru `
+        -ArgumentList @("`"$viteJs`"", 'preview', '--host', '127.0.0.1', '--port', "$VuePort", '--strictPort') `
+        -RedirectStandardOutput (Join-Path $Out 'vite-preview.log') -RedirectStandardError (Join-Path $Out 'vite-preview.log.stderr')
+    if (-not (Wait-Http "$PageUrl/" 30)) {
+        Stop-Process -Id $vueProc.Id -Force -ErrorAction SilentlyContinue
+        Exit-Early "vite preview 30 秒内没有应答，看 $Out\vite-preview.log"
+    }
+}
 $summary = [System.Collections.Generic.List[string]]::new()
 $anyFail = $false
 $pageSha = ''
@@ -191,6 +219,8 @@ try {
     $summary.Add("环境没备好，中途停下：$envError")
 } finally {
     Stop-OurAgents
+    # 只停本次起的那个预览进程
+    if ($vueProc) { Stop-Process -Id $vueProc.Id -Force -ErrorAction SilentlyContinue }
     Get-ChildItem -LiteralPath $Out -Directory -Filter 'profile-*' -ErrorAction SilentlyContinue | ForEach-Object { Stop-OurBrowser $_.FullName }
     $head = @(
         "走查结果（$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')）",
