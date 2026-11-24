@@ -4581,7 +4581,8 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
 {
   const src = read('j3-collab-live.js');
   const lx = vm.createContext({ Date: Date, Math: Math, String: String, Number: Number, Object: Object, Array: Array, isNaN: isNaN });
-  for (const name of ['livePollMs', 'liveFallback', 'liveMerge', 'liveEvents']) vm.runInContext(grab(src, name), lx);
+  for (const name of ['livePollMs', 'liveFallback', 'liveMerge', 'liveEvents', 'collabGuideModel', 'collabStepTipHtml']) vm.runInContext(grab(src, name), lx);
+  vm.runInContext(grab(read('c1-core.js'), 'esc'), lx);
 
   // SC-7：轮询频率与可见性
   eq('实况轮询 拓扑视图且可见时每 2 秒一次', lx.livePollMs({ hidden: false, viewMode: 'topo', stage: 'status', paused: false }), 2000);
@@ -4708,6 +4709,20 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   wx.collabStage = 'members';
   const stepsHtml = wx.collabStepsHtml();
   eq('4步向导 步骤条合并为 4 步', (stepsHtml.match(/<li /g) || []).length === 4 && /成员与 broker/.test(stepsHtml) && /分库与地址/.test(stepsHtml) && /预检/.test(stepsHtml) && /下发并激活/.test(stepsHtml), true);
+
+  // 5 步快速组网教学向导与步骤内嵌提示
+  const gEmpty = lx.collabGuideModel([], [], 0);
+  eq('组网教学向导 固定 5 步且缺服务器时第 1 步提示待添加', gEmpty.steps.length === 5 && gEmpty.current.tone === 'warn' && gEmpty.current.act === 'guide-import', true);
+  const gReady = lx.collabGuideModel(
+    [
+      { origin: 'http://10.0.0.12:8600', caps: ['collab.v1', 'broker.v1'], broker: { installed: true, running: true } },
+      { origin: 'http://10.0.0.19:8600', caps: ['collab.v1'] }
+    ],
+    [{ key: 'ams', code: 'AMS', sites: [{ backend: 'up' }, { backend: 'up' }], group: null }],
+    1
+  );
+  eq('组网教学向导 有可组网工程时第 2 步提供一键开启向导动作', gReady.current.tone === 'ok' && gReady.current.act === 'guide-start-wizard' && gReady.current.targetKey === 'ams', true);
+  eq('组网教学向导 向导内嵌填写提示覆盖第 1 至第 4 步', /第 1 步怎么选/.test(lx.collabStepTipHtml('members')) && /第 2 步怎么填/.test(lx.collabStepTipHtml('assign')) && /第 3 步做什么/.test(lx.collabStepTipHtml('precheck')) && /第 4 步说明/.test(lx.collabStepTipHtml('progress')), true);
 }
 
 // 设计库表头排序：按库号、类型、名称、文件大小、模型升/降序排，相同值按库号升序稳定兜底

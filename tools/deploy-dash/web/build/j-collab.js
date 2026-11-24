@@ -1013,7 +1013,11 @@ function collabBtn(act, label, kind, off, tip) {
   return `<button type="button" class="${kind}" data-collab-act="${act}"${dis}${tipAttr}>${esc(label)}</button>`;
 }
 function collabToolsHtml() {
-  if (collabStage === 'list') return collabBtn('refresh', '刷新', 'btn-sm', collabFleetBusy, '');
+  if (collabStage === 'list') {
+    const guideOpen = collabGuideOpen == null ? (!collabProjects.some(p => p && p.group && p.group.buckets && p.group.buckets.length)) : !!collabGuideOpen;
+    return collabBtn('toggle-guide', guideOpen ? '收起组网教程' : '组网教程…', 'btn-sm', false, '5 步快速学会异地协同组网')
+      + collabBtn('refresh', '刷新', 'btn-sm', collabFleetBusy, '');
+  }
   if (collabStage === 'progress') return collabBtn('back-list', '返回工程列表', 'btn-sm', collabBusy, collabBusy ? '下发还没结束' : '');
   if (collabStage === 'status') return '';
   const isFirst = collabStage === 'members';
@@ -1042,10 +1046,11 @@ function collabStepsHtml() {
   if (cur === 'check') cur = 'assign';
   const idx = steps.findIndex(s => s[0] === cur);
   if (idx < 0) return '';
+  const tip = typeof collabStepTipHtml === 'function' ? collabStepTipHtml(collabStage) : '';
   return '<ol class="collab-steps">' + steps.map((s, n) => {
     const stepCls = n === idx ? 'collab-step collab-step-on' : (n < idx ? 'collab-step collab-step-done' : 'collab-step');
     return `<li class="${stepCls}"><span>${n + 1}</span>${esc(s[1])}</li>`;
-  }).join('') + '</ol>';
+  }).join('') + '</ol>' + tip;
 }
 function collabPill(tone, text) {
   return `<span class="st-pill ${tone}">${esc(text)}</span>`;
@@ -1058,10 +1063,11 @@ function collabBackendPill(backend) {
 }
 function collabListHtml() {
   if (collabFleet == null) return '<p class="empty-cell">正在读取各台服务器上的同工程站点…</p>';
+  const guideHtml = typeof collabGuideCardHtml === 'function' ? collabGuideCardHtml(collabFleet, collabProjects) : '';
   if (!collabProjects.length) {
     const skipped = (collabFleet || []).filter(s => !collabEntryVisible([s])).length;
     const why = skipped ? '连着的服务器里，有 ' + skipped + ' 台面板服务没有异地协同能力（版本较旧），其余也没有读到带工程代号的站点。' : '没有读到带工程代号的站点。';
-    return '<p class="empty-cell">' + esc(why) + '</p>';
+    return '<div class="ct-page">' + guideHtml + '<p class="empty-cell">' + esc(why) + '</p></div>';
   }
   // 顶部汇总指标与三块布局（Spec 047 S15：协同组卡 + 可组网工程表 + 右栏 broker 主机卡）
   const groupCards = [];
@@ -1133,7 +1139,7 @@ function collabListHtml() {
   const groupSec = groupCards.length
     ? '<section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">协同组</h3></div><div class="ct-group-list">' + groupCards.join('') + '</div></section>'
     : '';
-  return '<div class="ct-page">' + kpis
+  return '<div class="ct-page">' + kpis + guideHtml
     + '<div class="ct-main"><div class="collab-stack">' + groupSec
     + '<section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">可组网的工程</h3></div>'
     + '<div class="table-scroll"><table class="data-table"><thead><tr><th>工程代号</th><th>站点</th><th>组</th><th>操作</th></tr></thead><tbody>' + rows + '</tbody></table></div></section></div>'
@@ -2717,6 +2723,58 @@ async function collabOnAct(act, el) {
     return;
   }
   if (act === 'view-list' || act === 'view-topo') { collabSetView(act === 'view-topo' ? 'topo' : 'list'); return; }
+  if (act === 'toggle-guide') {
+    const autoOpen = !collabProjects.some(p => p && p.group && p.group.buckets && p.group.buckets.length);
+    const curOpen = collabGuideOpen == null ? autoOpen : !!collabGuideOpen;
+    collabGuideOpen = !curOpen;
+    renderCollab();
+    return;
+  }
+  if (act === 'guide-step') {
+    collabGuideStep = Math.max(0, Math.min(4, Number(el.getAttribute('data-step')) || 0));
+    collabGuideOpen = true;
+    renderCollab();
+    return;
+  }
+  if (act === 'guide-prev') {
+    collabGuideStep = Math.max(0, (Number(collabGuideStep) || 0) - 1);
+    collabGuideOpen = true;
+    renderCollab();
+    return;
+  }
+  if (act === 'guide-next') {
+    collabGuideStep = Math.min(4, (Number(collabGuideStep) || 0) + 1);
+    collabGuideOpen = true;
+    renderCollab();
+    return;
+  }
+  if (act === 'open-guide-step') {
+    if (collabBusy) return;
+    collabGuideStep = Math.max(0, Math.min(4, Number(el.getAttribute('data-step')) || 0));
+    collabGuideOpen = true;
+    collabStage = 'list';
+    renderCollab();
+    return;
+  }
+  if (act === 'guide-import') {
+    if (typeof openImportSitesModal === 'function') openImportSitesModal();
+    return;
+  }
+  if (act === 'guide-start-wizard') {
+    const key = el.getAttribute('data-collab-project') || projectKey;
+    const project = collabProjectByKey(key) || collabProjects[0];
+    if (project) collabGoWizard(project, 'create');
+    return;
+  }
+  if (act === 'guide-open-topo') {
+    const key = el.getAttribute('data-collab-project') || projectKey;
+    const project = collabProjectByKey(key);
+    if (project) {
+      collabSetView('topo');
+      collabGoStatus(project);
+    }
+    return;
+  }
   if (act === 'live-pause') { collabLivePaused = !collabLivePaused; renderCollab(); return; }
   if (act === 'live-filter') { collabLiveOnlyActive = !collabLiveOnlyActive; renderCollab(); return; }
   if (act === 'go-task') {

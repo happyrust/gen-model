@@ -401,6 +401,19 @@
 .ct-tl-run{background:var(--accent)}
 .ct-tl-bad{background:var(--bad)}
 .ct-live-degraded{padding:4px 8px;border-radius:4px;background:var(--warn-bg);color:var(--warn-ink);font-size:12px}
+.ct-guide-card{border-color:var(--accent)}
+.ct-guide-tabs{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;padding:8px 12px;border-bottom:1px solid var(--line);background:var(--soft)}
+.ct-guide-tab{display:inline-flex;align-items:center;gap:6px;padding:6px 8px;border:1px solid var(--line);border-radius:var(--radius);background:var(--page);color:var(--ink2);font-size:12px;cursor:pointer;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ct-guide-tab-on{border-color:var(--accent);background:var(--accent-bg);color:var(--ink);font-weight:600}
+.ct-guide-num{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;border-radius:999px;background:var(--soft);font-size:11px;font-variant-numeric:tabular-nums;flex-shrink:0}
+.ct-guide-tab-on .ct-guide-num{background:var(--accent);color:var(--page)}
+.ct-guide-body{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(240px,1fr);gap:12px;padding:12px;align-items:start}
+.ct-guide-left{display:flex;flex-direction:column;gap:8px;min-width:0}
+.ct-guide-title{font-size:14px;font-weight:600;color:var(--ink)}
+.ct-guide-points{margin:0;padding:0 0 0 18px;display:flex;flex-direction:column;gap:6px;font-size:13px;color:var(--ink);line-height:1.5}
+.ct-guide-foot{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-top:4px}
+.ct-guide-right{border:1px solid var(--line);border-radius:var(--radius);background:var(--soft);min-width:0}
+.ct-step-tip{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
 .ct-reduced-motion .ct-edge-flow .ct-line,.ct-reduced-motion .ct-fly-dot,.ct-reduced-motion .ct-node-flash{animation:none}
 @keyframes ctDashFlow{to{stroke-dashoffset:-20}}
 @keyframes ctPulse{from{opacity:.4;transform:scale(.85)}to{opacity:1;transform:scale(1.15)}}
