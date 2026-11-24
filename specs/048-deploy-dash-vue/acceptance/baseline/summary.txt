@@ -1,0 +1,9 @@
+走查结果（2026-11-24 20:34:52）
+页面：http://127.0.0.1:18691/（sha256 开头 d6c931c878b70a08）；模拟代理：http://127.0.0.1:18691
+轮：main、plantui、watchdog
+
+walk.json              == 32/33 通过，1 项不符  (退出码 1)
+    FAIL 手机宽度不横向溢出  (400 / 390)
+walk2.json             == 8/8 通过  (退出码 0)
+walk-plantui.json      == 6/6 通过  (退出码 0)
+walk-watchdog.json     == 15/15 通过  (退出码 0)
