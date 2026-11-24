@@ -9,7 +9,9 @@
     "apply.reload：取最新之后名下的模型该换成新的那几个装着的节点（没有就写 []）。apply.withdrawn：取最新之后名下的模型该没了的那几个（比如里面唯一的基本体被删掉或换到别的上级名下）。",
     "apply.geometry：几何怎么变。kind = translate（by_mm：东、北、上，毫米；说的是 reload 里的每个节点，另有所指就写 roots）/ rotate / resize / add / remove / reparent / respec / members / none。平移由「和用例表写明的改动对得上」这一项按数核对；其余几种写在这里给人看，几何由「场景 = 后端」「场景 = E3D」两项判。",
     "apply.e3d_truth：场景里拿去和 E3D 导出比的节点（一个名字、几个名字，或 null = 这条用例不导、不比）。导的时候每条腿导的是所写的库的整个测试根（defaults.truth_export），和定起点时留的那份导出是同一个元素：这样同一个库里的对照节点也在里面，改动前后的两份能逐项比。",
-    "truth_compare：和 E3D 比的时候用哪种比法。per-item = 逐件对包围盒；count-union = 比件数和总包围盒（导出里有对不上参考号的匿名件时用）。用例里写的合并到 defaults 的上面。",
+    "truth_compare：和 E3D 比的时候用哪种比法。per-item = 逐件对包围盒；count-union = 比件数和总包围盒（导出里有对不上参考号的匿名件时用）。用例里写的合并到 defaults 的上面。页面 judge 只认这两种；别的字符串会在真跑时抛 TypeError。",
+    "w4_per_item：K24–K27 必须写 true。活路径的 /AIOS-SUITE-PIPE-P 仍是 count-union（匿名管段没有参考号，per-item 会把它们列进 unplaced，W4 判红）。逐件键在快照成员的 compare_key，离线比对用它，不写进页面 runner 的 mode。",
+    "zero_signal：改一个装着的节点，断言同库另一个已装节点零重载。changed 在 apply.reload 里，control 装着但不在 reload / withdrawn 里，w5 必须是 strict（不再把同库陪着重载记成 KG3）。至少要有一条。",
     "apply.then_load：加装（可选）。apply 这条腿点完「取最新」、记完之后，在同一个页面的树上再装上的节点：起点时它们是空的、装不进场景（所以不在 load 里），apply 把几何搬到了它们名下。装上之后把页面和后端再记一遍：「场景 = 后端」按装着的全部节点再判一回，「场景 = E3D」拿它们去和这条腿的导出比（所以它们要在 truth_compare 里有比法，这条用例要写 e3d_truth），两回都并进这条腿原来的那一格，不多开 E3D。之后它们一直装着：restore 这条腿存盘时它们名下有模型，行上该出信号。手动路径的用例不支持。",
     "restore：same_as_before = 还原之后和 apply 之前逐项一样（参考号也一样）；rebuild = 删掉重建，参考号换了，按名字路径、成员次序、类型和几何比。rebuild 的用例跑完要先回到起点再跑下一条（起点的导出是按参考号记的）。",
     "mode：auto（不写就是它）= 后端自动跟库文件，行上自己出信号；manual = 后端不自动跟库文件：存盘之后行上先出「更新」，脚本在一个受影响的节点的行上点一次「更新」（让后端把这个库更新到最新），等后端追上、行上出「重载」，再点「取最新」。手动路径的用例，受影响的节点要都在同一个库里（「更新」是按库点的，一条腿只点一次）。",
@@ -65,7 +67,13 @@
         "geometry": { "kind": "translate", "by_mm": [500, 0, 0] },
         "e3d_truth": "/AIOS-SUITE-EQ-A"
       },
-      "restore": "same_as_before"
+      "restore": "same_as_before",
+      "zero_signal": {
+        "changed": "/AIOS-SUITE-EQ-A",
+        "control": "/AIOS-SUITE-EQ-NBX",
+        "w5": "strict"
+      },
+      "notes": ["同库零信号专例：只改 EQ-A，断言同库已装的 EQ-NBX 没有重载信号。W5 严格门控，不放行 KG3。页面 judge 在配套改造之前仍会把 KG3 记成已知缺口；这张表不把那一格写成可以放过。"]
     },
     {
       "id": "K17",
@@ -170,6 +178,7 @@
       "title": "管道分支加成员：/AIOS-SUITE-BRAN-S 里复制出一段直管 /AIOS-SUITE-FTUB-NEW，再删掉",
       "expand": ["/AIOS-SUITE-8000-Z", "/AIOS-SUITE-EQ-A", "/AIOS-SUITE-BRAN-S", "/AIOS-SUITE-ZONE-MV", "/AIOS-SUITE-7998-EQ"],
       "truth_compare": { "/AIOS-SUITE-PIPE-P": "count-union" },
+      "w4_per_item": true,
       "apply": {
         "tree": { "added": ["/AIOS-SUITE-FTUB-NEW"] },
         "reload": ["/AIOS-SUITE-PIPE-P"],
@@ -184,6 +193,7 @@
       "title": "管道分支删成员：删掉 /AIOS-SUITE-BRAN-S 的一段直管，再把整个分支删掉重建",
       "expand": ["/AIOS-SUITE-8000-Z", "/AIOS-SUITE-EQ-A", "/AIOS-SUITE-BRAN-S", "/AIOS-SUITE-ZONE-MV", "/AIOS-SUITE-7998-EQ"],
       "truth_compare": { "/AIOS-SUITE-PIPE-P": "count-union" },
+      "w4_per_item": true,
       "apply": {
         "tree": { "deleted": ["/AIOS-SUITE-BRAN-S-M5"] },
         "reload": ["/AIOS-SUITE-PIPE-P"],
@@ -199,6 +209,7 @@
       "title": "换等级件：/AIOS-SUITE-BRAN-S-M2 换一个等级引用（位置、朝向不变），再换回",
       "expand": ["/AIOS-SUITE-8000-Z", "/AIOS-SUITE-EQ-A", "/AIOS-SUITE-BRAN-S", "/AIOS-SUITE-ZONE-MV", "/AIOS-SUITE-7998-EQ"],
       "truth_compare": { "/AIOS-SUITE-PIPE-P": "count-union" },
+      "w4_per_item": true,
       "apply": {
         "tree": "unchanged",
         "reload": ["/AIOS-SUITE-PIPE-P"],
@@ -212,6 +223,7 @@
       "suite_case": "C05-pipe-whole",
       "title": "整根管道平移：/AIOS-SUITE-PIPE-P 的每个分支东移 500 mm，再移回",
       "truth_compare": { "/AIOS-SUITE-PIPE-P": "count-union" },
+      "w4_per_item": true,
       "apply": {
         "tree": "unchanged",
         "reload": ["/AIOS-SUITE-PIPE-P"],

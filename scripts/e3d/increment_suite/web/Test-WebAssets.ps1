@@ -80,6 +80,12 @@ if ($SelfTest) {
         @{ name = '加装的节点没写比法'; expect = 'truth-no-mode'; change = { param($d) (& $withThenLoad $d).PSObject.Properties.Remove('truth_compare') } }
         @{ name = '加装一个 setup 不会建的名字'; expect = 'name-not-in-setup'; change = { param($d) (& $withThenLoad $d).apply.then_load = @('/AIOS-SUITE-NO-SUCH-NODE') } }
         @{ name = '套件用例的宏文件不在'; expect = 'macro-missing'; fake = $true; change = { param($d) $d.cases[0].suite_case = 'SELFTEST-NO-MACRO' } }
+        @{ name = '拿掉同库零信号专例'; expect = 'zero-signal-missing'; change = { param($d) @($d.cases | Where-Object { $_.id -eq 'K16' })[0].PSObject.Properties.Remove('zero_signal') } }
+        @{ name = '零信号专例把 W5 放回 KG3'; expect = 'zero-signal-strict'; change = { param($d) @($d.cases | Where-Object { $_.id -eq 'K16' })[0].zero_signal.w5 = 'kg3' } }
+        @{ name = '零信号的对照节点也写进重载'; expect = 'zero-signal-control'; change = { param($d) @($d.cases | Where-Object { $_.id -eq 'K16' })[0].apply.reload = @('/AIOS-SUITE-EQ-A', '/AIOS-SUITE-EQ-NBX') } }
+        @{ name = '零信号的对照节点不在同一个库'; expect = 'zero-signal-library'; change = { param($d) @($d.cases | Where-Object { $_.id -eq 'K16' })[0].zero_signal.control = '/AIOS-SUITE-7998-EQ' } }
+        @{ name = '管道用例拿掉逐件契约'; expect = 'pipe-per-item-missing'; change = { param($d) @($d.cases | Where-Object { $_.id -eq 'K26' })[0].PSObject.Properties.Remove('w4_per_item') } }
+        @{ name = '管道活路径改成 per-item'; expect = 'pipe-live-mode'; change = { param($d) @($d.cases | Where-Object { $_.id -eq 'K26' })[0].truth_compare.PSObject.Properties['/AIOS-SUITE-PIPE-P'].Value = 'per-item' } }
     )
     $failed = 0
     foreach ($t in $tests) {
@@ -94,7 +100,37 @@ if ($SelfTest) {
         Write-Host ("  [{0}] {1}：{2}；{3}" -f $(if ($ok) { '过' } else { '没过' }), $t.name, $saw, $want)
         if (-not $ok -and -not $Quiet) { foreach ($p in $found) { Write-Host "        [$($p.code)] $($p.where)：$($p.text)" } }
     }
-    Write-Host "用例表检查的自测：$($tests.Count) 项，没过 $failed 项"
+    $holeBefore = @(
+        [pscustomobject]@{ key = 'elbow'; box = @(0, 0, 0, 100, 10, 10) }
+        [pscustomobject]@{ key = 'tube'; box = @(10, 0, 0, 20, 5, 5) }
+    )
+    $holeAfter = @(
+        [pscustomobject]@{ key = 'elbow'; box = @(0, 0, 0, 100, 10, 10) }
+        [pscustomobject]@{ key = 'tube-other'; box = @(10, 0, 0, 20, 5, 5) }
+    )
+    $hole = Compare-WebTruthItems $holeBefore $holeAfter
+    $holeOk = ($hole.count_union_same -eq $true) -and (@($hole.per_item).Count -gt 0)
+    if (-not $holeOk) { $failed++ }
+    Write-Host ("  [{0}] 件数和总包围盒不变、逐件键变了：count-union 相同={1}，逐件问题 {2} 条；该是 count-union 放行、逐件判红" -f $(if ($holeOk) { '过' } else { '没过' }), $hole.count_union_same, $hole.per_item.Count)
+    $inside = Compare-WebTruthItems $holeBefore @(
+        [pscustomobject]@{ key = 'elbow'; box = @(0, 0, 0, 100, 10, 10) }
+        [pscustomobject]@{ key = 'tube'; box = @(40, 0, 0, 50, 5, 5) }
+    )
+    $insideOk = $inside.count_union_same -and @($inside.per_item | Where-Object { $_ -eq 'box:tube' }).Count -eq 1
+    if (-not $insideOk) { $failed++ }
+    Write-Host ("  [{0}] 一件在总包围盒里挪了位置：count-union 相同={1}，逐件 {2}；该是 count-union 放行、逐件点出 box:tube" -f $(if ($insideOk) { '过' } else { '没过' }), $inside.count_union_same, ($inside.per_item -join '、'))
+    $kg3 = Test-WebW5StrictControl ([pscustomobject]@{ added = 0; removed = 0; total = 4 })
+    $quiet = Test-WebW5StrictControl $null
+    $grew = Test-WebW5StrictControl ([pscustomobject]@{ added = 1; removed = 0; total = 2 })
+    $w5Ok = $kg3 -and -not $quiet -and $grew
+    if (-not $w5Ok) { $failed++ }
+    Write-Host ("  [{0}] W5 严格门控：KG3 形状（新增 0 撤下 0）判红={1}，没重载放过={2}，构件有增减判红={3}" -f $(if ($w5Ok) { '过' } else { '没过' }), [bool]$kg3, (-not $quiet), [bool]$grew)
+    $keyed = Get-WebMemberCompareKey ([pscustomobject]@{ compare_key = 'tube:24384/9#2'; refno = $null; resolved = $false; path = '/P/T'; ordinal = 2 })
+    $byRef = Get-WebMemberCompareKey ([pscustomobject]@{ refno = '24384_10'; resolved = $true })
+    $keyOk = $keyed -ceq 'tube:24384/9#2' -and $byRef -ceq '24384/10'
+    if (-not $keyOk) { $failed++ }
+    Write-Host ("  [{0}] 逐件键：匿名管段 {1}，有参考号 {2}" -f $(if ($keyOk) { '过' } else { '没过' }), $keyed, $byRef)
+    Write-Host "用例表检查的自测：$($tests.Count) 项加 4 项离线反例，没过 $failed 项"
     exit $(if ($failed) { 1 } else { 0 })
 }
 

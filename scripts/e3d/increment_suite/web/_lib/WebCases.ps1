@@ -24,6 +24,10 @@ $script:WebCaseTreeLists = @('added', 'deleted', 'renamed', 'moved')
 $script:WebCaseNameShape = '^/[A-Za-z0-9_.-]+$'
 # hold_before_click_s 最多写到多少秒（写大了一条腿白等；页面最慢每 60 秒重新核对一次行的状态，等两个这样的间隔就到头了）
 $script:WebCaseHoldMaxSecs = 120
+# 管道逐件比对还不能交给页面 judge（它的 per-item 只认参考号，匿名管段会进 unplaced）。
+# 这四条保持 count-union，同时必须声明 w4_per_item，离线契约才认。
+$script:WebCasePipePerItemIds = @('K24', 'K25', 'K26', 'K27')
+$script:WebCasePipeRoot = '/AIOS-SUITE-PIPE-P'
 
 function Test-WebCaseKey($Object, [string]$Name) {
     # JSON 对象里有没有这个键（值是 null、空数组也算有：「没写」和「写了空的」是两回事）。
@@ -242,8 +246,24 @@ function Test-WebCaseTable {
         }
     }
 
+    # 名字是哪几份 setup、在哪个库建出来的。零信号专例要核对「改的和对照的在同一个库」。
+    $setupDbsOf = {
+        param([string]$name)
+        $found = @()
+        foreach ($macro in $setups) {
+            $names = & $created $macro
+            if (-not $names) { continue }
+            $hit = $names.literal.Contains($name)
+            if (-not $hit) { foreach ($pattern in $names.patterns) { if ($name -cmatch $pattern) { $hit = $true; break } } }
+            if ($hit -and [string]$macro -match '@([0-9]+)') { $found += $Matches[1] }
+        }
+        @($found | Select-Object -Unique)
+    }
+
     # ── 逐条用例 ──
     $seen = @{}
+    $zeroSignalCases = 0
+    $pipePerItemSeen = @{}
     $index = 0
     foreach ($case in $cases) {
         $index++
@@ -391,12 +411,131 @@ function Test-WebCaseTable {
                 if (-not $exports) { & $add 'then-load-bad' $where 'apply.then_load 装上之后要和这条腿的 E3D 导出比，但 apply.e3d_truth 是空的（这条用例不导出）' }
                 if ((Test-WebCaseKey $case 'mode') -and [string]$case.mode -ceq 'manual') { & $add 'then-load-bad' $where '手动路径（mode 是 manual）的用例不支持 apply.then_load' }
             }
+            # 管道逐件（WEB-3）：活路径必须仍是 count-union。页面 judge 的 per-item 不认匿名管段，改过去真机会把 W4 判红。
+            if ((Test-WebCaseKey $case 'w4_per_item') -and $case.w4_per_item -eq $true) {
+                if ($id) { $pipePerItemSeen[$id] = $true }
+                $pipeMode = if ($compare.ContainsKey($script:WebCasePipeRoot)) { [string]$compare[$script:WebCasePipeRoot] } else { '' }
+                if ($pipeMode -cne 'count-union') {
+                    & $add 'pipe-live-mode' $where "声明了 w4_per_item，但 $script:WebCasePipeRoot 的活路径比法是 $(if ($pipeMode) { $pipeMode } else { '（没写）' })。页面 judge 只按参考号做 per-item，匿名管段会进 unplaced；活路径保持 count-union，逐件比由离线 compare_key 契约守"
+                }
+            }
+            # 同库零信号（WEB-2）：改一个装着的节点，另一个同库已装节点不得被重载。W5 不放行 KG3。
+            if (Test-WebCaseKey $case 'zero_signal') {
+                $zero = $case.zero_signal
+                if ($zero -isnot [pscustomobject]) { & $add 'zero-signal-bad' $where 'zero_signal 要写成 { changed, control, w5: "strict" }' }
+                else {
+                    $changed = if (Test-WebCaseKey $zero 'changed') { [string]$zero.changed } else { '' }
+                    $control = if (Test-WebCaseKey $zero 'control') { [string]$zero.control } else { '' }
+                    $w5 = if (Test-WebCaseKey $zero 'w5') { [string]$zero.w5 } else { '' }
+                    if (-not (& $isName $changed) -or -not (& $isName $control)) { & $add 'zero-signal-bad' $where 'zero_signal.changed 和 control 都要是 /节点名' }
+                    elseif ($changed -ceq $control) { & $add 'zero-signal-bad' $where 'zero_signal 的 changed 和 control 是同一个节点' }
+                    else {
+                        & $loaded @($changed, $control) 'zero_signal'
+                        if ($reload -cnotcontains $changed) { & $add 'zero-signal-control' $where "zero_signal.changed $changed 不在 apply.reload 里：这条专例要真的改一个装着的节点" }
+                        if (($reload + $withdrawn) -ccontains $control) { & $add 'zero-signal-control' $where "zero_signal.control $control 写进了 reload 或 withdrawn：它该是同库里不该有信号的那个节点" }
+                        if ($w5 -cne 'strict') { & $add 'zero-signal-strict' $where 'zero_signal.w5 必须是 strict：W5 不再把同库陪着重载记成已知缺口 KG3' }
+                        if ($db) {
+                            $changedDbs = @(& $setupDbsOf $changed)
+                            $controlDbs = @(& $setupDbsOf $control)
+                            if ($changedDbs -notcontains $db -or $controlDbs -notcontains $db) {
+                                & $add 'zero-signal-library' $where "zero_signal 的 $changed 与 $control 不都是库 $db 的 setup 建出来的（changed 在 $($changedDbs -join '、')，control 在 $($controlDbs -join '、')）"
+                            }
+                        }
+                    }
+                    if ($w5 -ceq 'strict' -and (& $isName $changed) -and (& $isName $control) -and $changed -cne $control) { $zeroSignalCases++ }
+                }
+            }
         }
         if ((Test-WebCaseKey $case 'restore') -and "$($case.restore)" -ne '' -and @($script:WebCaseRestoreModes.Keys) -cnotcontains [string]$case.restore) {
             & $add 'restore-bad' $where "restore 要是 $(@($script:WebCaseRestoreModes.Keys) -join ' 或 ')"
         }
     }
+    if ($cases.Count -and $zeroSignalCases -lt 1) {
+        & $add 'zero-signal-missing' '表' '缺一条同库零信号专例：改一个装着的节点（zero_signal.changed 在 apply.reload 里），断言同库另一个已装节点（control）零重载，且 zero_signal.w5 是 strict'
+    }
+    foreach ($pipeId in $script:WebCasePipePerItemIds) {
+        if (-not $pipePerItemSeen.ContainsKey($pipeId)) {
+            & $add 'pipe-per-item-missing' "用例 $pipeId" '管道用例要声明 w4_per_item: true。活路径仍是 count-union；逐件键在快照的 compare_key，由离线契约核对'
+        }
+    }
     return $problems.ToArray()
+}
+
+function Test-WebBoxesClose($Left, $Right, [double]$ToleranceMm) {
+    $a = @($Left); $b = @($Right)
+    if ($a.Count -ne 6 -or $b.Count -ne 6) { return $false }
+    for ($i = 0; $i -lt 6; $i++) {
+        if ([math]::Abs([double]$a[$i] - [double]$b[$i]) -gt $ToleranceMm) { return $false }
+    }
+    return $true
+}
+
+function Get-WebUnionBox($Boxes) {
+    $out = @(1e300, 1e300, 1e300, -1e300, -1e300, -1e300)
+    $n = 0
+    foreach ($box in @($Boxes)) {
+        $b = @($box)
+        if ($b.Count -ne 6) { continue }
+        $n++
+        for ($i = 0; $i -lt 3; $i++) { if ([double]$b[$i] -lt $out[$i]) { $out[$i] = [double]$b[$i] } }
+        for ($i = 3; $i -lt 6; $i++) { if ([double]$b[$i] -gt $out[$i]) { $out[$i] = [double]$b[$i] } }
+    }
+    if (-not $n) { return @() }
+    return $out
+}
+
+function Get-WebMemberCompareKey($Member) {
+    <#
+        与 src/rvm_baseline/snapshot.rs 的 assign_web_compare_keys 同一把键，给离线自测用。
+        有 compare_key 就用它；否则有参考号用参考号（下划线改成斜杠）；再否则 path#序号。
+        页面 judge 不读 compare_key。见该函数的注释。
+    #>
+    if ($Member -and (Test-WebCaseKey $Member 'compare_key') -and [string]$Member.compare_key) { return [string]$Member.compare_key }
+    $resolved = -not ($Member -and (Test-WebCaseKey $Member 'resolved') -and $Member.resolved -eq $false)
+    if ($resolved -and $Member -and (Test-WebCaseKey $Member 'refno') -and [string]$Member.refno) {
+        $refno = ([string]$Member.refno).Trim().TrimStart('=')
+        if ($refno -notmatch '/') { $refno = $refno.Replace('_', '/') }
+        return $refno
+    }
+    $ordinal = 0
+    if ($Member -and (Test-WebCaseKey $Member 'ordinal') -and $null -ne $Member.ordinal) { $ordinal = [int]$Member.ordinal }
+    $path = if ($Member -and (Test-WebCaseKey $Member 'path')) { [string]$Member.path } else { '' }
+    return "path:${path}#${ordinal}"
+}
+
+function Compare-WebTruthItems {
+    <#
+        两批「键 → 包围盒」逐件比，同时报件数加总包围盒是否一样。
+        用来钉住 count-union 会漏的那种错：件数不变、总包围盒不变，但某一件换了或挪到了总包围盒里面。
+    #>
+    param($Before, $After, [double]$ToleranceMm = 1)
+    $left = @{}; $right = @{}
+    foreach ($item in @($Before)) { $left[[string]$item.key] = @($item.box) }
+    foreach ($item in @($After)) { $right[[string]$item.key] = @($item.box) }
+    $problems = [Collections.Generic.List[string]]::new()
+    foreach ($key in @($left.Keys | Sort-Object)) {
+        if (-not $right.ContainsKey($key)) { $problems.Add("missing:$key"); continue }
+        if (-not (Test-WebBoxesClose $left[$key] $right[$key] $ToleranceMm)) { $problems.Add("box:$key") }
+    }
+    foreach ($key in @($right.Keys | Sort-Object)) { if (-not $left.ContainsKey($key)) { $problems.Add("extra:$key") } }
+    $countUnion = ($left.Count -eq $right.Count)
+    if ($left.Count -and $right.Count) {
+        $countUnion = $countUnion -and (Test-WebBoxesClose (Get-WebUnionBox @($left.Values)) (Get-WebUnionBox @($right.Values)) $ToleranceMm)
+    }
+    return [pscustomobject]@{ per_item = @($problems); count_union_same = [bool]$countUnion }
+}
+
+function Test-WebW5StrictControl {
+    <#
+        W5 严格门控：对照根只要出现在回执的重载名单里就算不过，哪怕新增 0、撤下 0。
+        那一种正是页面 judge 记成 KG3 的形状（judge.mjs judgeUnexpectedReload）。这里不再放行。
+        没有重载（$Reloaded 为 $null）回 $null。
+    #>
+    param($Reloaded)
+    if ($null -eq $Reloaded) { return $null }
+    $added = if ($Reloaded.PSObject.Properties['added']) { $Reloaded.added } else { '?' }
+    $removed = if ($Reloaded.PSObject.Properties['removed']) { $Reloaded.removed } else { '?' }
+    return "对照根被重载了（added=$added removed=$removed）。W5 严格门控不把「同库陪着重载、构件没有增减」记成 KG3"
 }
 
 function Get-WebSuiteNodes {
