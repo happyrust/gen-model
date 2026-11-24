@@ -256,6 +256,10 @@ pub fn post(port: u16, path: &str, body: &str, timeout: Duration) -> anyhow::Res
     request("POST", port, path, Some(body), timeout)
 }
 
+pub fn put(port: u16, path: &str, body: &str, timeout: Duration) -> anyhow::Result<Resp> {
+    request("PUT", port, path, Some(body), timeout)
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader};

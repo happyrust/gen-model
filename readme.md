@@ -29,7 +29,7 @@
 
 GPSET 规则组的成员不是 GPITEM 槽，而是一段 `SCOSEL` 规则：后端求值后按解析视图返回成员行。三键形状区分成员类型——GPITEM 成员 `via: <refno>` + `secondary: true` + `rule: false`；规则组解析出的成员 `via: null` + `secondary: true` + `rule: true`；主链子节点三个键都不出现。
 
-开关 `group_scosel`（配置项，默认 `false`），环境变量 `AIOS_GROUP_SCOSEL` 可覆盖；关着时所有响应与改动前逐字相同，`rule` 键完全不出现。
+开关 `group_scosel`（配置项，默认 `false`），环境变量 `AIOS_GROUP_SCOSEL` 可覆盖；关着时不读 `SCOSEL`、不建 `MdbScoselScope`、不产出 `rule: true` 行及 `scosel_*` / `group_empty` 坏槽，与 M2 既有快照（GPITEM 行带 `"rule": false`，纯规则组 `nodes: []`）逐字相同。
 
 求值域是 MDB 声明范围（`element_databases()` 里 `path.is_some()` 的库），不是全库全扫。APS 实测：MDB 范围内 28 个 GPSET（27 条规则组 + `/ACCEPT-GROUP`），27 条中 24 条有命中、合计 57 个成员，3 条出 `scosel_no_match`，`/ACCEPT-GROUP` 出 `group_empty`。
 

@@ -964,14 +964,9 @@ impl DirectTreeService {
             }
             worlds.extend(metadata.worlds.get(&db.dbnum).copied());
         }
-        // 反查表也要认规则成员：嵌套规则组（规则命中一个分组）要按解析成员继续往下展开。
-        // 规则成员自己没有 `via`，不进这张表；`scope = None` 时与 G3 引入前逐字相同。
-        let scope = self.resolved_scope()?;
-        let index = Arc::new(GroupIndex::build_with_scope(
-            self.store.as_ref(),
-            &worlds,
-            scope_ref(&scope),
-        )?);
+        // `secondary_parents` 当前口径为 GPITEM 显式收录（`GroupIndex` 只记录 `via().is_some()` 的条目），
+        // 不走 `SCOSEL` 全 MDB 索引，避免 `/tree/ancestors` 首次调用时触发约 1.3s 的全库索引冷建。
+        let index = Arc::new(GroupIndex::build(self.store.as_ref(), &worlds)?);
         *slot = Some(index.clone());
         Ok(index)
     }

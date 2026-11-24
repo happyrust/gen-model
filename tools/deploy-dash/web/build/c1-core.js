@@ -414,33 +414,77 @@ function toggleTheme() {
 }
 
 // =========================================================================
-// 访问令牌
+// 账号登录（POST /v1/auth/login -> 会话令牌）
 // =========================================================================
+async function loginWithPassword(base, username, password) {
+  const b = base && base !== location.origin ? normalizeServerBase(base) : '';
+  const u = String(username || '').trim() || 'admin';
+  const p = String(password || '');
+  if (!p) throw new Error('请输入密码（默认 admin）');
+  const resp = await fetch((b || '') + '/v1/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Client': 'web-dashboard' },
+    body: JSON.stringify({ username: u, password: p }),
+    signal: typeof timeoutSignal === 'function' ? timeoutSignal(5000) : undefined
+  });
+  const text = await resp.text();
+  let data = {};
+  try { data = text ? JSON.parse(text) : {}; } catch (_) {}
+  if (!resp.ok) {
+    throw new Error(data.message || data.error || (resp.status === 401 ? '账号或密码不对' : '登录失败 HTTP ' + resp.status));
+  }
+  if (!data.token) throw new Error('代理未返回会话令牌');
+  return { token: String(data.token), username: String(data.username || u) };
+}
+
 function openTokenModal(msg) {
   const m = byId('token-modal');
   byId('token-err').textContent = msg || '';
   if (!m.classList.contains('hidden')) return;
-  const input = byId('token-input');
-  input.value = getActiveToken();
-  showModal('token-modal', '#token-input');
-  input.select();
+  const userEl = byId('login-username');
+  const passEl = byId('login-password');
+  const saved = activeBase && typeof loadSavedServers === 'function'
+    ? loadSavedServers().find(x => x.base === activeBase)
+    : null;
+  if (userEl) userEl.value = (saved && saved.username) || localStorage.getItem('aios_agent_username') || 'admin';
+  if (passEl) passEl.value = '';
+  showModal('token-modal', '#login-password');
 }
 function closeTokenModal() { hideModal('token-modal'); }
-function saveToken() {
-  const val = byId('token-input').value.trim();
-  if (activeBase) saveServerEntry(activeBase, val);
-  else { token = val; localStorage.setItem(TOKEN_KEY, val); }
-  closeTokenModal();
-  lastSeq = 0;
-  lastInstance = '';
-  lastNoticeSeq = 0;
-  noticeReady = false;
-  resetLogs();
-  needsToken = false;
-  conn = newConn();
-  renderServerSelect();
-  probeAllSites();
-  startLoops();
+async function saveToken() {
+  const errEl = byId('token-err');
+  const userEl = byId('login-username');
+  const passEl = byId('login-password');
+  const username = (userEl ? userEl.value.trim() : '') || 'admin';
+  const password = passEl ? passEl.value : '';
+  if (!password) {
+    errEl.textContent = '请输入密码（默认 admin）';
+    if (passEl) passEl.focus();
+    return;
+  }
+  errEl.textContent = '正在登录…';
+  try {
+    const res = await loginWithPassword(activeBase, username, password);
+    if (activeBase) saveServerEntry(activeBase, res.token, { username: res.username });
+    else {
+      token = res.token;
+      localStorage.setItem(TOKEN_KEY, res.token);
+      localStorage.setItem('aios_agent_username', res.username);
+    }
+    closeTokenModal();
+    lastSeq = 0;
+    lastInstance = '';
+    lastNoticeSeq = 0;
+    noticeReady = false;
+    resetLogs();
+    needsToken = false;
+    conn = newConn();
+    renderServerSelect();
+    probeAllSites();
+    startLoops();
+  } catch (e) {
+    errEl.textContent = e && e.message ? e.message : '登录失败';
+  }
 }
 
 // =========================================================================
@@ -453,17 +497,17 @@ function saveToken() {
 function sitePath(path, site) {
   if (!site || !path.startsWith('/v1/')) return path;
   const bare = path.split('?')[0];
-  // 这两个没有带站点的写法（带了是 404）：问的是代理自己，或者这台机器上有哪些站点。已经带着站点的路径也走这里，不再套一层
-  if (['/v1/ping', '/v1/sites'].some(p => bare === p || bare.startsWith(p + '/'))) return path;
+  // 这几个没有带站点的写法（带了是 404）：问的是代理自己，或者这台机器上有哪些站点。已经带着站点的路径也走这里，不再套一层
+  if (['/v1/ping', '/v1/sites', '/v1/auth'].some(p => bare === p || bare.startsWith(p + '/'))) return path;
   return '/v1/sites/' + encodeURIComponent(site) + path.slice(3);
 }
 
 // =========================================================================
 // HTTP API（统一带 X-Client: web-dashboard）
 // =========================================================================
-// 401 时弹框怎么说：带了令牌还被拒，是令牌不对；没带，是还没填（免令牌模式下的写操作也走到这里）
+// 401 时弹框怎么说：带了会话令牌还被拒，是登录失效；没带，是还没登录（免令牌模式下的写操作也走到这里）
 function authFailText(hadToken) {
-  return hadToken ? '令牌无效或已过期，请重新输入' : '还没填这台服务器的令牌，请输入';
+  return hadToken ? '登录已失效或凭据无效，请重新登录' : '请先使用账号密码登录（默认 admin / admin）';
 }
 
 // opts.site：这次请求指哪个站点（'' 是默认站点）。没写的，发往当前服务器就按当前站点；
