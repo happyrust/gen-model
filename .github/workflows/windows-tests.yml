@@ -593,7 +593,9 @@ jobs:
   #   2. Rust stable 校验 tools/deploy-dash 工作空间（proto / agent / dash / headless-agent）编译与全部单测；
   #      工作目录落在 gen-model 之外（${{ github.workspace }}）并覆写 RUSTFLAGS / CARGO_TARGET_DIR，
   #      避免受根 .cargo/config.toml 中 nightly 专属 `-Z threads=8` 影响；
-  #   3. 运行 scripts/stack/tests/Run-StackTests.ps1（含 __lib 导出契约与打包回归测试）。
+  #   3. 运行 scripts/stack/tests/Run-StackTests.ps1（含 __lib 导出契约与打包回归测试）；
+  #   4. 验收总控自查 tools/deploy-dash/tests/acceptance-selftest.ps1（汇总与门禁规则、验收矩阵与规格 049 编号一致）。
+  #   本地全量验收（mock 代理、升级端到端、无头浏览器、桌面自检）走 tools/deploy-dash/tests/acceptance.ps1 -Mode full。
   deploy-dash-checks:
     runs-on: windows-latest
     timeout-minutes: 60
@@ -695,6 +697,8 @@ jobs:
               throw "PowerShell syntax error in $($f.FullName): $msg"
             }
           }
+          pwsh -NoProfile -File tools\deploy-dash\tests\acceptance-selftest.ps1
+          if ($LASTEXITCODE -ne 0) { throw "acceptance-selftest.ps1 failed ($LASTEXITCODE)" }
           pwsh -NoProfile -File scripts\stack\tests\Run-StackTests.ps1
           if ($LASTEXITCODE -ne 0) { throw "Run-StackTests.ps1 (pwsh) failed ($LASTEXITCODE)" }
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts\stack\tests\Run-StackTests.ps1
