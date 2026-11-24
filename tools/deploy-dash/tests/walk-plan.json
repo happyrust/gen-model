@@ -1,0 +1,27 @@
+{
+  "说明": [
+    "走查的计划（规范 048）。walk-all.ps1 从 rounds 读「每一轮跑哪些场景」，walk-verdict.js 从 milestones 读「每个里程碑的出口要过什么」。",
+    "milestones.<名字>.rounds：出口要跑的轮。",
+    "milestones.<名字>.paths：请求对拍只比路径符合这个正则的接口（还没做到的页面不会发它们的请求）。M6 不写，全量比。",
+    "milestones.<名字>.scenarios.<场景>：这份场景在这个里程碑只做了一部分时写。required 列出现在就必须通过的断言；skip 写原因，整份先不看。不写就是整份都不能比基线差。",
+    "milestones.<名字>.shots：超出容差的截图逐张登记原因（SC-6）。键是「轮/文件名」，整轮都还没做到时可以写「轮/*」。没登记的超差算不过。"
+  ],
+  "rounds": {
+    "main": ["walk.json", "walk2.json"],
+    "plantui": ["walk-plantui.json"],
+    "watchdog": ["walk-watchdog.json"],
+    "shell": ["walk-shell.json"]
+  },
+  "baseline": "../../../specs/048-deploy-dash-vue/acceptance/baseline",
+  "milestones": {
+    "M1": {
+      "rounds": ["shell"],
+      "paths": "^/v1/(sites/[^/]+/)?(status|info|refresh)$|^/v1/sites$|^/v1/auth/login$",
+      "shots": {
+        "shell/s02-topbar.png": "顶栏页签还缺两样：「增量任务」页签上的角标（M2 做）和「异地协同」页签（M5 做）。品牌区和右侧按钮区单独截的 s02a、s02b 与基线逐像素相同",
+        "shell/s05-topbar-dark.png": "同 s02-topbar（深色主题）",
+        "shell/s11-topbar-two-sites.png": "同 s02-topbar（两个站点时）"
+      }
+    }
+  }
+}

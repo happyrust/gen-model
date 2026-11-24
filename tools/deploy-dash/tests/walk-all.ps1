@@ -5,11 +5,12 @@
 为什么要它：跑法以前只写在提交说明里（先停模拟代理、重置根目录、切到 running_healthy、浏览器用新的资料夹），
 少一步就会有几条断言不过。规范 048 要拿同一组场景对拍新旧两个页面，跑法得固定下来。
 
-分四轮，每一轮都用刚备好的模拟环境和新的浏览器资料夹：
+分几轮跑，每一轮都用刚备好的模拟环境和新的浏览器资料夹。每一轮跑哪些场景写在 walk-plan.json 的 rounds 里（walk-verdict.js 也读它）：
   main      walk.json，接着 walk2.json（同一个浏览器页面）
   plantui   walk-plantui.json
   watchdog  walk-watchdog.json（这一轮用 deploy-agent-dev.exe：场景要注入「rs-server 退出」的故障，deploy-dash-agent 的模拟数据不认）
   shell     walk-shell.json（规范 048 M1 补的：登录、切页、深浅色、侧栏、切换服务器和站点）
+  规范 048 后面的里程碑补的轮也在 walk-plan.json 里
 
 要用到的程序都在 -ExeDir：deploy-dash-agent.exe（cargo build -p deploy-dash）和 deploy-agent-dev.exe
 （cargo build -p deploy-agent --bin deploy-agent-dev），都经 output\ops\with-build-lock.ps1 编。
@@ -38,8 +39,8 @@ param(
     # 页面换成 web-vue 的构建产物（web-vue\dist）：起 vite preview 托管它，页面地址指过去
     [switch]$Vue,
     [int]$VuePort = 14173,
-    # 跑哪几轮：main、plantui、watchdog、shell，逗号分开
-    [string[]]$Rounds = @('main', 'plantui', 'watchdog', 'shell'),
+    # 跑哪几轮，逗号分开；不写就跑 walk-plan.json 里的全部
+    [string[]]$Rounds = @(),
     # 浏览器程序。缺省找 Chrome，没有就找 Edge
     [string]$Browser = ''
 )
@@ -56,15 +57,16 @@ $devExe = Join-Path $ExeDir 'deploy-agent-dev.exe'
 $agentUrl = "http://127.0.0.1:$Port"
 if (-not $PageUrl) { $PageUrl = $agentUrl }
 $PageUrl = $PageUrl.TrimEnd('/')
-$scenarios = @{ main = @('walk.json', 'walk2.json'); plantui = @('walk-plantui.json'); watchdog = @('walk-watchdog.json'); shell = @('walk-shell.json') }
+$scenarios = (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'walk-plan.json') -Encoding utf8 | ConvertFrom-Json -AsHashtable).rounds
 $vueDir = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\web-vue'))
 $vueProc = $null
 if ($Vue) { $PageUrl = "http://127.0.0.1:$VuePort" }
 # 用 pwsh -File 调用时数组参数会变成一个带逗号的字符串，这里拆开
 $Rounds = @($Rounds | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+if ($Rounds.Count -eq 0) { $Rounds = @($scenarios.Keys) }
 $unknown = @($Rounds | Where-Object { -not $scenarios.ContainsKey($_) })
 if ($unknown.Count -gt 0) {
-    Write-Output "不认识的轮：$($unknown -join '、')。可以写 main、plantui、watchdog、shell"
+    Write-Output "不认识的轮：$($unknown -join '、')。可以写 $(@($scenarios.Keys) -join '、')"
     [Console]::OutputEncoding = $oldEncoding
     exit 2
 }
