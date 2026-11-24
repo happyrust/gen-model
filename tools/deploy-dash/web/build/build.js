@@ -53,6 +53,8 @@ const JS_MODULES = [
   'h-upgrade-progress.js',
   'g3-upgrade-exec.js',
   'j-collab.js',
+  'j2-collab-topo.js',
+  'j3-collab-live.js',
   'i-init.js'
 ];
 

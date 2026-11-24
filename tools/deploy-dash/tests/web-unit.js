@@ -4267,7 +4267,9 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   cx.collabDoctor = { key: 'k', loading: false, checks: [{ id: 'x', status: 'fail', message: '连不上 broker' }, { id: 'y', status: 'ok', message: '正常' }], error: '' };
   const docBad = cx.collabDoctorHtml();
   eq('协同 预检有失败项时仍只列失败', docBad.indexOf('连不上 broker') >= 0 && docBad.indexOf('正常') < 0, true);
-  eq('协同页源码不写浏览器存储、不打日志', /localStorage|console\./.test(src), false);
+  eq('协同页源码不打日志', /console\./.test(src), false);
+  const stores = [...src.matchAll(/localStorage\.(?:getItem|setItem)\(\s*'([^']+)'/g)].map(m => m[1]);
+  eq('协同页只把视图选择写进浏览器', stores.join(','), 'aios_collab_status_view,aios_collab_status_view');
 
   const markup = read('b-body.html');
   eq('异地协同 页签排在「房间」后面', /data-view="rooms"[^\n]*\n\s*<button class="seg-btn hidden" id="tab-collab" data-view="collab" onclick="switchView\('collab'\)">异地协同<\/button>/.test(markup), true);
@@ -4423,6 +4425,289 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     eq('协同 预检向导端口写进 broker status 查询', calls.filter(c => c.op === 'broker.status')[0].path, '/v1/broker/status?port=18873');
     eq('协同 目标端口空闲时预检可以通过', prePort.ok, true);
   });
+}
+
+// ── 异地协同拓扑（规范 047）：布局、连线、边状态 ──
+{
+  const src = read('j2-collab-topo.js');
+  const tx = vm.createContext({ URL: URL, Math: Math, String: String, Number: Number, Array: Array });
+  for (const name of ['topoLayout', 'topoEdges', 'topoEdgeState']) vm.runInContext(grab(src, name), tx);
+  const hit = (a, b) => a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+  const inside = (a, b) => a.x >= b.x - 0.01 && a.y >= b.y - 0.01 && a.x + a.w <= b.x + b.w + 0.01 && a.y + a.h <= b.y + b.h + 0.01;
+  const fitReport = (layout) => {
+    const canvas = { x: 0, y: 0, w: layout.width, h: layout.height };
+    const nodes = layout.nodes || [];
+    const machines = layout.machines || [];
+    if (!inside(layout.broker, canvas)) return 'broker 超出画布';
+    for (let i = 0; i < nodes.length; i++) {
+      if (!inside(nodes[i], canvas)) return '节点超出画布 ' + nodes[i].key;
+      const home = machines.filter(m => m.key === nodes[i].machineKey)[0];
+      if (!home) return '节点没有机器 ' + nodes[i].key;
+      if (!inside(nodes[i], home)) return '节点不在机器框内 ' + nodes[i].key;
+      for (let j = i + 1; j < nodes.length; j++) if (hit(nodes[i], nodes[j])) return '节点重叠 ' + nodes[i].key + ' ' + nodes[j].key;
+    }
+    for (let i = 0; i < machines.length; i++) {
+      if (!inside(machines[i], canvas)) return '机器超出画布 ' + machines[i].key;
+      if (hit(machines[i], layout.broker)) return '机器压住 broker ' + machines[i].key;
+      for (let j = i + 1; j < machines.length; j++) if (hit(machines[i], machines[j])) return '机器重叠 ' + machines[i].key;
+    }
+    return '';
+  };
+  const overMembers = [];
+  for (let i = 0; i < 9; i++) overMembers.push({ server: 'http://10.0.0.1:8600', location: 'm' + i, location_dbs: [i + 1] });
+  const overN = tx.topoLayout({ broker: { port: 1883 }, members: overMembers }, { width: 836 });
+  eq('拓扑 成员超过 8 个', overN.overflow, true);
+  eq('拓扑 超限写出人数', overN.memberCount, 9);
+  eq('拓扑 超限原因', overN.reason, '成员超过 8 个或机器超过 4 台，请改看列表视图');
+  const overM = [];
+  for (let i = 0; i < 5; i++) overM.push({ server: 'http://10.0.0.' + (i + 1) + ':8600', location: 's' + i, location_dbs: [i + 1] });
+  const overMachines = tx.topoLayout({ members: overM }, { width: 836 });
+  eq('拓扑 机器超过 4 台', overMachines.overflow, true);
+  eq('拓扑 超限写出机器数', overMachines.machineCount, 5);
+  const bigMembers = [];
+  for (let m = 0; m < 4; m++) {
+    for (let k = 0; k < 2; k++) {
+      bigMembers.push({
+        server: 'http://10.0.0.' + (m + 1) + ':8600',
+        site: 'S' + m,
+        location: 'l' + m + k,
+        location_dbs: [1000 + m * 10 + k],
+        broker_host: '10.9.9.9',
+        advertise_base: 'http://10.0.0.' + (m + 1) + ':8022'
+      });
+    }
+  }
+  const big = tx.topoLayout({ broker: { host: '10.9.9.9', port: 1883 }, members: bigMembers }, { width: 836 });
+  eq('拓扑 8 成员 4 机器不超限', big.overflow, false);
+  eq('拓扑 8 成员都有卡片', big.nodes.length, 8);
+  eq('拓扑 4 台机器各一个框', big.machines.length, 4);
+  eq('拓扑 8 成员 4 机器无重叠且都在框内', fitReport(big), '');
+  eq('拓扑 broker 在顶部居中', Math.abs((big.broker.x + big.broker.w / 2) - big.width / 2) <= 1 && big.broker.y < big.nodes[0].y, true);
+  const grouped = tx.topoLayout({
+    broker: { port: 1883 },
+    members: [
+      { server: 'HTTP://10.0.0.5:8600', location: 'a', location_dbs: [1] },
+      { origin: 'http://10.0.0.5:8600/', location: 'b', location_dbs: [2] },
+      { server: 'http://10.0.0.6:8600', location: 'c', location_dbs: [] }
+    ]
+  }, { width: 836 });
+  eq('拓扑 同一台机器归进一个框', grouped.machines.length, 2);
+  eq('拓扑 机器框包住同机成员', grouped.machines.filter(m => m.members.length === 2).length, 1);
+  const quiet = {
+    broker: { port: 1883 },
+    members: [
+      { server: 'http://10.0.0.1:8600', location: 'aa', location_dbs: [1], broker_host: '10.1.1.1' },
+      { server: 'http://10.0.0.2:8600', location: 'bb', location_dbs: [], broker_host: '10.1.1.1' }
+    ]
+  };
+  const quietEdges = tx.topoEdges(quiet, tx.topoLayout(quiet, { width: 836 }));
+  const quietDl = quietEdges.filter(e => e.kind === 'download');
+  eq('拓扑 只收不发没有出边', quietDl.length === 1 && quietDl[0].key === 'dl:aa->bb', true);
+  quietDl[0].dbs.push(99);
+  eq('拓扑 下载库号是副本', quiet.members[0].location_dbs.length, 1);
+  eq('拓扑 每个成员一条 MQTT', quietEdges.filter(e => e.kind === 'mqtt').map(e => e.key).sort().join(','), 'mqtt:aa,mqtt:bb');
+  eq('拓扑 MQTT 标签是主机和端口', quietEdges.filter(e => e.key === 'mqtt:aa')[0].label, '10.1.1.1:1883');
+  const net = {
+    broker: { port: 1883 },
+    members: [
+      { server: 'http://10.0.0.1:8600', location: 'aa', location_dbs: [6000, 6001], broker_host: '10.9.9.9' },
+      { server: 'http://10.0.0.2:8600', location: 'mm', location_dbs: [8000], broker_host: '10.9.9.9' },
+      { server: 'http://10.0.0.3:8600', location: 'zz', location_dbs: [7000], broker_host: '10.9.9.9' }
+    ]
+  };
+  const netLayout = tx.topoLayout(net, { width: 836 });
+  const netEdges = tx.topoEdges(net, netLayout);
+  const go = netEdges.filter(e => e.key === 'dl:aa->mm')[0];
+  const back = netEdges.filter(e => e.key === 'dl:mm->aa')[0];
+  const cross = netEdges.filter(e => e.key === 'dl:aa->zz')[0];
+  const crossBack = netEdges.filter(e => e.key === 'dl:zz->aa')[0];
+  const mid = netLayout.nodes.filter(n => n.location === 'mm')[0];
+  eq('拓扑 相邻双向边上下错开', !!(go && back && go.points.length === 2 && back.points.length === 2 && go.points[0][1] !== back.points[0][1]), true);
+  eq('拓扑 跨节点走底部折线', !!(cross && cross.points.length >= 4 && cross.points[1][1] > mid.y + mid.h && cross.points[2][1] > mid.y + mid.h), true);
+  eq('拓扑 双向折线错开', !!(cross && crossBack && cross.points[1][1] !== crossBack.points[1][1]), true);
+  eq('拓扑 空组不抛', tx.topoLayout(null).overflow, false);
+  eq('拓扑 超限没有连线', tx.topoEdges(net, { overflow: true }).length, 0);
+  eq('拓扑 空状态', tx.topoEdgeState(null, null).length, 0);
+  const marked = tx.topoEdgeState([
+    { key: 'dl:a->b', kind: 'download', from: 'a', to: 'b', dbs: [1], points: [[0, 0], [1, 1]] },
+    { key: 'dl:b->a', kind: 'download', from: 'b', to: 'a', dbs: [2], points: [[1, 1], [0, 0]] },
+    { key: 'mqtt:a', kind: 'mqtt', from: 'a', to: 'broker', label: 'h:1883', points: [[0, 0], [1, 1]] },
+    { key: 'mqtt:b', kind: 'mqtt', from: 'b', to: 'broker', label: 'h:1883', points: [[0, 0], [1, 1]] }
+  ], [
+    {
+      location: 'a',
+      status: { publisher: { state: 'connected' }, subscriber: { state: 'connected' } },
+      peers: { items: [{ location: 'b', behind_count: 1, lag: [{ dbnum: 1, status: 'behind' }, { dbnum: 2, status: 'synced' }] }] },
+      inbox: { items: [] }
+    },
+    {
+      location: 'b',
+      status: { publisher: { state: 'disconnected', last_error: '连接断开' }, subscriber: { state: 'connected' } },
+      peers: { items: [] },
+      inbox: { items: [{ id: 'd1', location: 'a', state: 'dead', dbnum: 6000, last_error: '403 token', declared_sesno: 12 }] }
+    }
+  ]);
+  const deadEdge = marked.filter(e => e.key === 'dl:a->b')[0];
+  const okEdge = marked.filter(e => e.key === 'dl:b->a')[0];
+  eq('拓扑 收方死信把下载边标红', deadEdge.state === 'bad' && deadEdge.deadCount === 1 && deadEdge.deadItems[0].id === 'd1' && deadEdge.reason.indexOf('403 token') >= 0, true);
+  eq('拓扑 死信边仍记下滞后', deadEdge.lagCount, 1);
+  eq('拓扑 没有死信也没有滞后是通的', okEdge.state, 'ok');
+  eq('拓扑 发布订阅都连上', marked.filter(e => e.key === 'mqtt:a')[0].state, 'ok');
+  eq('拓扑 连接断开是坏的', marked.filter(e => e.key === 'mqtt:b')[0].state, 'bad');
+  const lagged = tx.topoEdgeState([
+    { key: 'dl:a->b', kind: 'download', from: 'a', to: 'b' }
+  ], [
+    { location: 'a', peers: { items: [{ location: 'b', lag: [{ dbnum: 7, status: 'never_received' }] }] }, inbox: { items: [] } },
+    { location: 'b', inbox: { items: [] }, peers: { items: [] } }
+  ]);
+  eq('拓扑 从未收到算滞后', lagged[0].state === 'warn' && lagged[0].lagCount === 1, true);
+  const wrongBox = tx.topoEdgeState([
+    { key: 'dl:a->b', kind: 'download', from: 'a', to: 'b' }
+  ], [
+    { location: 'a', inbox: { items: [{ id: 'x', from: 'b', state: 'dead', last_error: 'nope' }] }, peers: { items: [] } },
+    { location: 'b', inbox: { items: [{ id: 'y', from: 'zzz', state: 'dead', last_error: 'other' }] } }
+  ]);
+  eq('拓扑 不是这条边的死信不算', wrongBox[0].state, 'ok');
+  const aliased = tx.topoEdgeState([
+    { key: 'dl:a->b', kind: 'download', from: 'a', to: 'b' }
+  ], [
+    { location: 'b', inbox: { items: [{ id: 'z', from: 'a', state: 'dead', last_error: 'token' }] } }
+  ]);
+  eq('拓扑 死信可以用 from 指来源', aliased[0].state === 'bad' && aliased[0].deadItems[0].id === 'z', true);
+  eq('拓扑 没有快照的边是空闲', tx.topoEdgeState([{ key: 'dl:a->b', kind: 'download', from: 'a', to: 'b' }], [])[0].state, 'idle');
+}
+
+// ── 异地协同拓扑实况（规范 047 M3 + M4）：livePollMs / liveFallback / liveMerge / liveEvents / 4步向导 ──
+{
+  const src = read('j3-collab-live.js');
+  const lx = vm.createContext({ Date: Date, Math: Math, String: String, Number: Number, Object: Object, Array: Array, isNaN: isNaN });
+  for (const name of ['livePollMs', 'liveFallback', 'liveMerge', 'liveEvents']) vm.runInContext(grab(src, name), lx);
+
+  // SC-7：轮询频率与可见性
+  eq('实况轮询 拓扑视图且可见时每 2 秒一次', lx.livePollMs({ hidden: false, viewMode: 'topo', stage: 'status', paused: false }), 2000);
+  eq('实况轮询 列表视图且可见时每 10 秒一次', lx.livePollMs({ hidden: false, viewMode: 'list', stage: 'status', paused: false }), 10000);
+  eq('实况轮询 页面不可见时请求为 0', lx.livePollMs({ hidden: true, viewMode: 'topo', stage: 'status', paused: false }), 0);
+  eq('实况轮询 手动暂停时请求为 0', lx.livePollMs({ hidden: false, viewMode: 'topo', stage: 'status', paused: true }), 0);
+  eq('实况轮询 不在组状态页时为 0', lx.livePollMs({ hidden: false, viewMode: 'topo', stage: 'members', paused: false }), 0);
+  eq('实况轮询 位置参数签名兼容', lx.livePollMs(false, 'topo', false) + '|' + lx.livePollMs(true, 'topo', false), '2000|0');
+
+  // SC-5 & SC-6：老后端或老代理降级，且错误文本剥掉 URL 查询串
+  const fbOldCap = lx.liveFallback({
+    location: 'ding-scb',
+    status: { inbox: { pending: 2 } },
+    inbox: {
+      items: [
+        { id: 'in-1', location: 'yi-scb', file_name: 'scb6000_0001', declared_sesno: 113, state: 'running', attempts: 0, updated_at: '2026-11-24T07:52:05Z' },
+        { id: 'in-2', location: 'yi-scb', file_name: 'scb7000_0001', declared_sesno: 35, state: 'dead', attempts: 3, last_error: 'fail http://10.0.0.12:8022/a.cba?e=99&t=SENTINEL_SECRET', updated_at: '2026-11-24T07:50:00Z' }
+      ]
+    }
+  }, ['collab.v1']);
+  eq('实况降级 标记 degraded 且给出说明', fbOldCap.degraded === true && /collab\.activity\.v1/.test(fbOldCap.reason), true);
+  eq('实况降级 从 running 行提取在途下载且无百分比', fbOldCap.in_flight && fbOldCap.in_flight.dbnum === 6000 && fbOldCap.in_flight.sesno === 113 && fbOldCap.in_flight.bytes_total === null, true);
+  eq('实况降级 错误文本去掉查询串不漏哨兵秘密', fbOldCap.landed.length === 1 && fbOldCap.landed[0].error.indexOf('SENTINEL_SECRET') < 0 && fbOldCap.landed[0].error.indexOf('t=') < 0, true);
+
+  // SC-1 / SC-2 / SC-3 / SC-4：实况合并、五段进度、阶段与百分比单调不回退、增量任务关联与并发合并
+  const nowMs = Date.parse('2026-11-24T07:52:08Z');
+  const group = {
+    group_id: 'scb-main',
+    project_code: 'SCB',
+    members: [
+      { location: 'yi-scb', site: 'SCB', server: 'http://10.0.0.12:8600', location_dbs: [6000] },
+      { location: 'ding-scb', site: 'SCB', server: 'http://10.0.0.19:8600', location_dbs: [7000] },
+      { location: 'ding-scb-check', site: 'SCB-校对', server: 'http://10.0.0.19:8600', location_dbs: [] }
+    ]
+  };
+  const snap1 = [
+    {
+      location: 'yi-scb',
+      caps: ['collab.v1', 'collab.activity.v1'],
+      activity: {
+        generated_at: '2026-11-24T07:52:08Z',
+        location: 'yi-scb',
+        queued: 0,
+        in_flight: null,
+        published: [
+          { at: '2026-11-24T07:52:06Z', file_name: 'scb6000_0001', dbnum: 6000, sesno_from: 112, sesno_to: 113, cba_bytes: 4200000, diff: { inserted: 3, deleted: 0, modified: 12 }, status: 'ok' }
+        ],
+        landed: [
+          { inbox_id: 'u-7000', from: 'ding-scb', file_name: 'scb7000_0001', dbnum: 7000, sesno: 35, received_at: '2026-11-24T07:51:40Z', finished_at: '2026-11-24T07:51:45Z', outcome: 'landed', error: null, next_retry_at: null, increment: { state: 'running', task_id: 't-inc-7000' } }
+        ]
+      }
+    },
+    {
+      location: 'ding-scb',
+      caps: ['collab.v1', 'collab.activity.v1'],
+      activity: {
+        generated_at: '2026-11-24T07:52:08Z',
+        location: 'ding-scb',
+        queued: 0,
+        in_flight: {
+          inbox_id: 'u-6000-a', from: 'yi-scb', file_name: 'scb6000_0001', dbnum: 6000, sesno: 113,
+          stage: 'download', started_at: '2026-11-24T07:52:06Z', attempt: 1, bytes_done: 2604000, bytes_total: 4200000
+        },
+        published: [
+          { at: '2026-11-24T07:51:39Z', file_name: 'scb7000_0001', dbnum: 7000, sesno_from: 34, sesno_to: 35, cba_bytes: 800000, diff: { inserted: 1, deleted: 0, modified: 2 }, status: 'ok' }
+        ],
+        landed: []
+      }
+    },
+    {
+      location: 'ding-scb-check',
+      caps: ['collab.v1', 'collab.activity.v1'],
+      activity: {
+        generated_at: '2026-11-24T07:52:08Z',
+        location: 'ding-scb-check',
+        queued: 0,
+        in_flight: {
+          inbox_id: 'u-6000-b', from: 'yi-scb', file_name: 'scb6000_0001', dbnum: 6000, sesno: 113,
+          stage: 'swap', started_at: '2026-11-24T07:52:06Z', attempt: 1, bytes_done: 4200000, bytes_total: 4200000
+        },
+        published: [],
+        landed: []
+      }
+    }
+  ];
+  const m1 = lx.liveMerge(group, snap1, nowMs, null);
+  eq('实况合并 识别正在同步的 6000·s113 与已落盘的 7000·s35', m1.items.length === 2 && m1.items[0].code === '6000·s113' && m1.items[0].state === 'running', true);
+  eq('实况合并 下载百分比算成 62%', m1.edgeLive['dl:yi-scb->ding-scb'].percent === 62 && /6000·s113 62%/.test(m1.edgeLive['dl:yi-scb->ding-scb'].chip), true);
+  eq('实况合并 落盘阶段显示落盘中且停止虚线流动', m1.edgeLive['dl:yi-scb->ding-scb-check'].liveState === 'landing' && m1.edgeLive['dl:yi-scb->ding-scb-check'].flowing === false, true);
+  eq('实况合并 刚发布的 MQTT 线带紫点广播', m1.edgeLive['mqtt:yi-scb'].liveState === 'broadcast' && m1.edgeLive['mqtt:yi-scb'].flying === true, true);
+  eq('实况合并 增量状态写入节点活动行并保留 task_id', m1.nodeLive['yi-scb'].state === 'publish' && m1.items[1].receivers.filter(r => r.to === 'yi-scb')[0].increment.task_id === 't-inc-7000', true);
+  eq('实况合并 10 分钟时间轴固定 20 格', m1.timeline.length, 20);
+
+  // SC-2：即使下一拍网络乱序报了更早的 stage 或更小的 bytes_done，合并结果也不回退
+  const snapRegress = JSON.parse(JSON.stringify(snap1));
+  snapRegress[1].activity.in_flight.stage = 'judge';
+  snapRegress[1].activity.in_flight.bytes_done = 1000000;
+  const m2 = lx.liveMerge(group, snapRegress, nowMs + 2000, m1);
+  const recDing = m2.items[0].receivers.filter(r => r.to === 'ding-scb')[0];
+  eq('实况合并 阶段与百分比单调不回退', recDing.stage === 'download' && recDing.percent === 62, true);
+
+  // SC-2：小文件没抓到在途、直接在下一拍出现在 landed 时，liveEvents 自动补齐四步重放
+  const fastPrev = [{ location: 'ding-scb', activity: { in_flight: null, landed: [] } }];
+  const fastNext = [{
+    location: 'ding-scb',
+    activity: {
+      in_flight: null,
+      landed: [{ inbox_id: 'fast-1', from: 'yi-scb', dbnum: 6001, sesno: 9, outcome: 'landed', finished_at: '2026-11-24T07:52:10Z' }]
+    }
+  }];
+  const evs = lx.liveEvents(fastPrev, fastNext, nowMs + 2000);
+  eq('实况事件 小文件未抓到在途时补齐四步重放', evs.map(e => e.stage).join(','), 'publish,broadcast,download,landed');
+  eq('实况事件 补齐的四步时间偏移单调递增', evs.every((e, idx) => e.synthetic === true && (idx === 0 || e.offsetMs > evs[idx - 1].offsetMs)), true);
+
+  // SC-9：CSS 包含 prefers-reduced-motion 与 .ct-reduced-motion 禁用动画
+  const css = read('a2-extra.css');
+  eq('减少动态效果 CSS 禁用流动与闪烁动画', /@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*animation:\s*none/.test(css) && /\.ct-reduced-motion[\s\S]*animation:\s*none/.test(css), true);
+
+  // M4：4 步向导步骤条与第 2 步前置校验
+  const jCollab = read('j-collab.js');
+  const wx = vm.createContext({ Date, Number, String, Object, Array, Math, JSON, URL, Map, Set });
+  vm.runInContext(grab(read('c1-core.js'), 'esc'), wx);
+  for (const fn of ['collabIdOk', 'collabCodeKey', 'collabStepsHtml']) vm.runInContext(grab(jCollab, fn), wx);
+  wx.collabStage = 'members';
+  const stepsHtml = wx.collabStepsHtml();
+  eq('4步向导 步骤条合并为 4 步', (stepsHtml.match(/<li /g) || []).length === 4 && /成员与 broker/.test(stepsHtml) && /分库与地址/.test(stepsHtml) && /预检/.test(stepsHtml) && /下发并激活/.test(stepsHtml), true);
 }
 
 // 设计库表头排序：按库号、类型、名称、文件大小、模型升/降序排，相同值按库号升序稳定兜底

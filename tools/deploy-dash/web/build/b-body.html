@@ -976,6 +976,38 @@
   </div>
 </div>
 
+<!-- 异地协同：解散、移出、轮换 -->
+<div id="collab-op-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="collab-op-title" data-close="collabOpCancel">
+  <div class="modal ct-modal">
+    <div class="modal-head">
+      <h2 id="collab-op-title">请确认</h2>
+    </div>
+    <div class="modal-body" id="collab-op-body">
+      <div id="collab-op-dissolve" class="hidden">
+        <ul class="ct-op-steps" id="collab-dissolve-steps"></ul>
+        <p class="ct-op-bad">解散后各站不再互相同步。别站库的副本仍是只读，需要手工清除。</p>
+        <label class="ct-op-label" for="collab-dissolve-input"><span id="collab-dissolve-label">输入组标识确认</span>
+          <input id="collab-dissolve-input" type="text" autocomplete="off" spellcheck="false">
+        </label>
+        <p class="card-note">一个成员失败不影响其他成员；失败的会列出来，可再操作。</p>
+      </div>
+      <div id="collab-op-remove" class="hidden">
+        <ul class="ct-op-steps" id="collab-remove-steps"></ul>
+        <label class="check" for="collab-remove-rotate"><input id="collab-remove-rotate" type="checkbox">移出后轮换全组密钥</label>
+        <p class="card-note">建议勾上：它还知道旧密钥。</p>
+      </div>
+      <div id="collab-op-rotate" class="hidden">
+        <ul class="ct-op-steps" id="collab-rotate-steps"></ul>
+        <p class="ct-op-warn">轮换期间大约十几秒会有验签失败，收敛后恢复。密钥只留在本页内存，不回显。</p>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" id="collab-op-cancel" onclick="collabOpCancel()">取消</button>
+      <button type="button" id="collab-op-ok" class="danger-solid" onclick="collabOpOk()">确定</button>
+    </div>
+  </div>
+</div>
+
 <!-- 确认 -->
 <div id="confirm-modal" class="modal-backdrop hidden" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-body" data-close="cancelConfirm">
   <div class="modal">

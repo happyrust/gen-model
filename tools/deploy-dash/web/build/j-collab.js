@@ -922,10 +922,15 @@ let collabTickN = 0;
 let collabPrecheckRows = null;
 let collabResult = null;
 let collabLive = '';
-let collabDissolveOpen = false;
 let collabGroupKey = '';
 let collabSnap = null;
 let collabDoctor = null;
+let collabViewMode = collabStoredView();
+let collabMemberOpen = '';
+let collabTopoSel = '';
+let collabTopoCache = null;
+let collabOpKind = '';
+let collabOpMember = '';
 let collabOpened = false;
 let collabConverge = null;
 let collabBooted = false;
@@ -982,22 +987,23 @@ function collabIntendGroupId() {
   if (collabDraft.group_id) return String(collabDraft.group_id).trim();
   return collabDefaultGroupId(collabDraft.project_code);
 }
+function collabStoredView() {
+  try {
+    const v = localStorage.getItem('aios_collab_status_view');
+    if (v === 'topo') return 'topo';
+  } catch (_) {}
+  return 'list';
+}
 function collabShellKey() {
   const d = collabDraft;
-  return [collabStage, d && d.project_code || '', d && d.mode || '', collabDissolveOpen ? '1' : '0', collabGroupKey].join('|');
+  return [collabStage, d && d.project_code || '', d && d.mode || '', collabGroupKey].join('|');
 }
 function collabSummaryText() {
-  if (collabStage === 'members') return '勾选要进组的站点，至少两个。后端没在跑、版本不支持，或已经属于别的组的不能勾。';
-  if (collabStage === 'broker') return '选一台装了中继程序的服务器。它不必是成员所在的那一台。组标识缺省是工程代号的小写。';
-  if (collabStage === 'assign') return '给每个成员定 location，并从它自己的设计库里勾自有库。两边都不能撞。';
-  if (collabStage === 'check') return '下面每一条都要通过，才能生成密钥并预检。';
+  if (collabStage === 'members' || collabStage === 'broker') return '勾选要进组的站点（至少两个），并选一台装了中继程序的服务器作为 broker。';
+  if (collabStage === 'assign' || collabStage === 'check') return '给每个成员定 location 并勾自有库，右栏实时做前置校验与组网拓扑预览。';
   if (collabStage === 'precheck') return collabSecrets ? '密钥已在本页生成，只留在内存里，这里不显示。刷新或关掉页面后要轮换。' : '还没有生成本次下发的密钥。';
   if (collabStage === 'progress') return collabBusy ? (collabLive || '正在下发…') : (collabResult && collabResult.ok ? '下发做完了' : '下发停在失败的那一步');
-  if (collabStage === 'status') {
-    const open = collabOpenBucket();
-    if (!open) return '没有读到这一组';
-    return '组 ' + open.bucket.group_id + ' · ' + ((open.bucket.latest.members || []).length) + ' 个成员';
-  }
+  if (collabStage === 'status') return '';
   if (collabFleet == null) return '正在读取各台服务器上的同工程站点…';
   return '按工程把各台服务器上的同工程站点编成一组，经一台中继互相收发模型库。';
 }
@@ -1009,32 +1015,32 @@ function collabBtn(act, label, kind, off, tip) {
 function collabToolsHtml() {
   if (collabStage === 'list') return collabBtn('refresh', '刷新', 'btn-sm', collabFleetBusy, '');
   if (collabStage === 'progress') return collabBtn('back-list', '返回工程列表', 'btn-sm', collabBusy, collabBusy ? '下发还没结束' : '');
-  if (collabStage === 'status') {
-    return collabBtn('refresh-status', '刷新', 'btn-sm', false, '')
-      + collabBtn('add', '加成员', 'btn-sm', false, '')
-      + collabBtn('start', '启动', 'btn-sm', false, '')
-      + collabBtn('push', '推送', 'btn-sm', false, '')
-      + collabBtn('pull', '拉齐', 'btn-sm', false, '')
-      + collabBtn('stop', '停止', 'btn-sm', false, '')
-      + collabBtn('dissolve', '解散组…', 'btn-sm', false, '')
-      + collabBtn('back-list', '返回', 'btn-sm', false, '');
-  }
-  const steps = ['members', 'broker', 'assign', 'check', 'precheck'];
-  const i = steps.indexOf(collabStage);
-  let html = collabBtn('back', i === 0 ? '返回' : '上一步', 'btn-sm', collabBusy, '');
+  if (collabStage === 'status') return '';
+  const isFirst = collabStage === 'members';
+  let html = collabBtn('back', isFirst ? '返回' : '上一步', 'btn-sm', collabBusy, '');
   if (collabStage === 'precheck') {
     const ready = collabPrecheckRows && collabPrecheckRows.ok && !collabBusy;
     html += collabBtn('deploy', '下发并激活', 'primary', !ready, ready ? '' : '预检通过后才能下发');
-  } else if (collabStage === 'check') {
-    html += collabBtn('next', '生成密钥并预检', 'primary', false, '');
+  } else if (collabStage === 'assign' || collabStage === 'check') {
+    const ok = validateCollabPlan(collabPlanFromDraft()).ok;
+    html += collabBtn('next', '下一步：预检', 'primary', !ok, ok ? '' : '先解决前置校验里的错误');
   } else {
-    html += collabBtn('next', '下一步', 'primary', false, '');
+    html += collabBtn('next', '下一步：分库与地址', 'primary', false, '');
   }
   return html;
 }
 function collabStepsHtml() {
-  const steps = [['members', '成员'], ['broker', '中继'], ['assign', '库号'], ['check', '校验'], ['precheck', '预检']];
-  const idx = steps.findIndex(s => s[0] === collabStage);
+  // 4 步向导（Spec 047 S16–S19）：① 成员与 broker → ② 分库与地址 → ③ 预检 → ④ 下发并激活
+  const steps = [
+    ['members', '成员与 broker'],
+    ['assign', '分库与地址'],
+    ['precheck', '预检'],
+    ['progress', '下发并激活']
+  ];
+  let cur = collabStage;
+  if (cur === 'broker') cur = 'members';
+  if (cur === 'check') cur = 'assign';
+  const idx = steps.findIndex(s => s[0] === cur);
   if (idx < 0) return '';
   return '<ol class="collab-steps">' + steps.map((s, n) => {
     const stepCls = n === idx ? 'collab-step collab-step-on' : (n < idx ? 'collab-step collab-step-done' : 'collab-step');
@@ -1057,6 +1063,48 @@ function collabListHtml() {
     const why = skipped ? '连着的服务器里，有 ' + skipped + ' 台面板服务没有异地协同能力（版本较旧），其余也没有读到带工程代号的站点。' : '没有读到带工程代号的站点。';
     return '<p class="empty-cell">' + esc(why) + '</p>';
   }
+  // 顶部汇总指标与三块布局（Spec 047 S15：协同组卡 + 可组网工程表 + 右栏 broker 主机卡）
+  const groupCards = [];
+  let groupCount = 0;
+  let readyProjects = 0;
+  collabProjects.forEach(p => {
+    if (p.group && p.group.buckets.length) {
+      groupCount += p.group.buckets.length;
+      const b = p.group.buckets[0];
+      const latest = b.latest || {};
+      const members = latest.members || [];
+      const bSrv = collabCodeKey(latest.broker && latest.broker.server);
+      const chips = members.map(m => {
+        const isBrokerHost = bSrv && collabCodeKey(m.server) === bSrv;
+        const dbs = (m.location_dbs || []).length ? ('库 ' + m.location_dbs.join(', ')) : '只收不发';
+        return '<span class="ct-member-chip"><b>' + esc(m.location || m.site || '') + '</b> · ' + esc(dbs) + (isBrokerHost ? ' · broker 在这台' : '') + '</span>';
+      }).join('');
+      const stPill = p.inconsistent ? collabPill('warn', '组定义不一致') : collabPill('ok', '已建组');
+      const acts = collabBtn('open-status', '查看', 'primary btn-sm', false, '') + collabBtn('open-add', '加成员', 'btn-sm', false, '');
+      groupCards.push('<div class="ct-group-card" data-collab-project="' + esc(p.key) + '">'
+        + '<div class="ct-group-head"><span class="ct-gid">' + esc(b.group_id) + '</span><span class="tag-pill">工程 ' + esc(p.code) + '</span>'
+        + '<span class="tag-pill">' + members.length + ' 个成员</span>' + stPill + '<div class="collab-acts">' + acts + '</div></div>'
+        + '<div class="ct-chip-row">' + chips + '</div></div>');
+    } else {
+      const avail = (p.sites || []).filter(s => !collabMemberBlock(s, collabDefaultGroupId(p.code))).length;
+      if (avail >= 2) readyProjects += 1;
+    }
+  });
+  const choices = collabBrokerChoices(collabFleet || []);
+  let runningBrokers = 0;
+  let anyFw = '';
+  const brokerRows = choices.map(c => {
+    const s = c.server;
+    const b = s.broker || {};
+    if (b.running) runningBrokers += 1;
+    if (!anyFw && b.firewall && b.firewall.command) anyFw = String(b.firewall.command);
+    const label = s.name || collabHost(s.origin) || '当前面板';
+    const st = b.running ? collabPill('ok', '在跑 :' + (b.port || 1883)) : (c.selectable ? collabPill('off', '已装 · 未启动') : collabPill('dis', c.reason || '不可用'));
+    return '<div class="ct-define-row"><span>' + esc(label) + '</span><span>' + st + '</span></div>';
+  }).join('') || '<p class="card-note ct-foot-note">还没有读到支持 broker.v1 的服务器。</p>';
+  const brokerFw = anyFw
+    ? '<div class="ct-pad"><label class="collab-fw">放行入站端口命令<textarea readonly rows="2">' + esc(anyFw) + '</textarea></label>' + collabBtn('copy-fw', '复制命令', 'btn-sm', false, '') + '</div>'
+    : '';
   const rows = collabProjects.map(p => {
     const names = p.sites.map(s => s.serverName + ' / ' + (s.site || '默认站点')).join('、');
     let group = '还没有组';
@@ -1066,27 +1114,40 @@ function collabListHtml() {
       group = b.group_id + ' · ' + ((b.latest.members || []).length) + ' 个成员';
       if (p.inconsistent) group += ' · 组定义不一致';
       acts = collabBtn('open-status', '查看', 'btn-sm', false, '') + collabBtn('open-add', '加成员', 'btn-sm', false, '');
+    } else if (p.sites.length < 2) {
+      group = '只有 ' + p.sites.length + ' 个站点，至少要 2 个';
+      acts = collabBtn('open-wizard', '组网', 'btn-sm', true, group);
+    } else {
+      const readyN = p.sites.filter(s => !collabMemberBlock(s, collabDefaultGroupId(p.code))).length;
+      group = readyN >= 2 ? ('可以组网（' + readyN + ' 个站点可用）') : ('仅 ' + readyN + ' 个站点可勾');
+      if (readyN < 2) acts = collabBtn('open-wizard', '组网', 'btn-sm', true, group);
     }
     return '<tr data-collab-project="' + esc(p.key) + '"><td class="cell-mono">' + esc(p.code) + '</td><td>' + esc(String(p.sites.length)) + '<div class="card-note">' + esc(names) + '</div></td><td>' + esc(group) + '</td><td class="collab-acts">' + acts + '</td></tr>';
   }).join('');
-  return '<div class="table-scroll"><table class="data-table"><thead><tr><th>工程代号</th><th>站点</th><th>组</th><th>操作</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+  const kpis = '<div class="ct-kpis">'
+    + collabKpi(groupCount ? 'ok' : '', '协同组', String(groupCount), '个', groupCount ? '点击查看进入组状态与拓扑实况' : '还没有建立协同组')
+    + collabKpi('', '可组网工程', String(readyProjects), '个', '同代号至少 2 个站点可用')
+    + collabKpi(runningBrokers ? 'ok' : '', 'broker 主机', String(runningBrokers), '台在跑', choices.length + ' 台服务器支持 broker.v1')
+    + collabKpi('', '工程总数', String(collabProjects.length), '个', '按工程代号自动归并')
+    + '</div>';
+  const groupSec = groupCards.length
+    ? '<section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">协同组</h3></div><div class="ct-group-list">' + groupCards.join('') + '</div></section>'
+    : '';
+  return '<div class="ct-page">' + kpis
+    + '<div class="ct-main"><div class="collab-stack">' + groupSec
+    + '<section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">可组网的工程</h3></div>'
+    + '<div class="table-scroll"><table class="data-table"><thead><tr><th>工程代号</th><th>站点</th><th>组</th><th>操作</th></tr></thead><tbody>' + rows + '</tbody></table></div></section></div>'
+    + '<div class="ct-side"><section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">broker 主机</h3></div>' + brokerRows + brokerFw + '</section>'
+    + '<section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">怎么同步</h3></div><p class="card-note ct-foot-note">每个成员勾选自己的自有库（可写），其余成员自动订阅并在收到通知后直接拉取 CBA 增量包落盘。</p></section></div></div></div>';
 }
-function collabMembersHtml() {
-  const gid = collabIntendGroupId();
-  const rows = ((collabDraft && collabDraft.members) || []).map(m => {
-    const block = m.locked ? '' : collabMemberBlock(m, gid);
-    const off = !!block || !!m.locked;
-    const why = block || (m.locked ? '已在这组里' : '');
-    return '<tr><td><input type="checkbox" data-collab-field="pick" data-member="' + esc(collabMemberKey(m)) + '"' + (m.picked ? ' checked' : '') + (off ? ' disabled' : '') + ' aria-label="选择 ' + esc(m.site || m.serverName) + '"></td>'
-      + '<td>' + esc(m.serverName) + '</td><td class="cell-mono">' + esc(m.site || '默认站点') + '</td><td>' + collabBackendPill(m.backend) + '</td>'
-      + '<td>' + (why ? '<span class="card-note">' + esc(why) + '</span>' : '') + '</td></tr>';
-  }).join('');
-  return collabStepsHtml() + '<div class="table-scroll"><table class="data-table"><thead><tr><th></th><th>服务器</th><th>站点</th><th>后端</th><th>说明</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
-}
-function collabBrokerHtml() {
+function collabBrokerCardHtml() {
   const choices = collabBrokerChoices(collabFleet || []);
   const gid = collabIntendGroupId();
   const conflict = collabGroupIdConflict(gid, collabDraft && collabDraft.project_code, collabAllGroups());
+  if (collabDraft && !collabDraft.brokerOrigin) {
+    const firstOk = choices.find(c => c.selectable);
+    if (firstOk && firstOk.server) collabDraft.brokerOrigin = firstOk.server.origin;
+  }
   let radios = choices.map(c => {
     const s = c.server;
     const on = collabDraft && collabDraft.brokerOrigin === s.origin ? ' checked' : '';
@@ -1097,18 +1158,40 @@ function collabBrokerHtml() {
   const port = (collabDraft && collabDraft.brokerPort) || 1883;
   const fw = collabFirewallText();
   const msg = conflict.conflict ? '组标识和工程「' + conflict.project_code + '」的组撞了' : '';
-  return collabStepsHtml() + '<div class="collab-stack">' + radios
+  return '<div class="collab-stack">' + radios
     + '<div class="form-grid"><label>组标识<input data-collab-field="group-id" value="' + esc(gid) + '"' + (collabDraft && collabDraft.mode === 'add' ? ' readonly' : '') + '></label>'
     + '<label>端口<input type="number" min="1" max="65535" data-collab-field="port" value="' + esc(port) + '"></label></div>'
     + '<p class="field-msg' + (msg ? ' err' : '') + '" data-collab-broker-msg>' + esc(msg) + '</p>'
     + (fw ? '<label class="collab-fw">防火墙命令（复制给管理员，面板不代执行）<textarea readonly rows="2">' + esc(fw) + '</textarea></label>' + collabBtn('copy-fw', '复制命令', 'btn-sm', false, '') : '')
     + '</div>';
 }
+function collabMembersHtml() {
+  const gid = collabIntendGroupId();
+  const list = (collabDraft && collabDraft.members) || [];
+  const pickedCount = list.filter(m => m.picked).length;
+  const rows = list.map(m => {
+    const block = m.locked ? '' : collabMemberBlock(m, gid);
+    const off = !!block || !!m.locked;
+    const why = block || (m.locked ? '已在这组里' : '支持异地协同');
+    return '<tr><td><input type="checkbox" data-collab-field="pick" data-member="' + esc(collabMemberKey(m)) + '"' + (m.picked ? ' checked' : '') + (off ? ' disabled' : '') + ' aria-label="选择 ' + esc(m.site || m.serverName) + '"></td>'
+      + '<td>' + esc(m.serverName) + '</td><td class="cell-mono">' + esc(m.site || '默认站点') + '</td><td>' + collabBackendPill(m.backend) + '</td>'
+      + '<td>' + (why ? '<span class="card-note">' + esc(why) + '</span>' : '') + '</td></tr>';
+  }).join('');
+  const bName = collabServerNameOf(collabDraft && collabDraft.brokerOrigin) || '未选';
+  return collabStepsHtml()
+    + '<div class="ct-main"><div class="collab-stack"><section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">选成员</h3><span class="card-note">已勾 ' + pickedCount + ' 个</span></div>'
+    + '<div class="table-scroll"><table class="data-table"><thead><tr><th></th><th>服务器</th><th>站点</th><th>后端</th><th>说明</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
+    + '<p class="card-note ct-foot-note">已勾选成员的后端版本一致 · broker 主机：' + esc(bName) + ' · 下一步分库号与地址</p></section></div>'
+    + '<div class="ct-side"><section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">broker 主机与组标识</h3></div><div class="ct-pad">' + collabBrokerCardHtml() + '</div></section></div></div>';
+}
+function collabBrokerHtml() {
+  return collabStepsHtml() + collabBrokerCardHtml();
+}
 function collabFirewallText() {
   const origin = collabDraft && collabDraft.brokerOrigin;
   const fleet = collabFleet || [];
   for (let i = 0; i < fleet.length; i++) {
-    if (fleet[i] && fleet[i].origin === origin && fleet[i].broker && fleet[i].broker.firewall) return String(fleet[i].broker.firewall.command || '');
+    if (fleet[i] && (!origin || fleet[i].origin === origin) && fleet[i].broker && fleet[i].broker.firewall) return String(fleet[i].broker.firewall.command || '');
   }
   return '';
 }
@@ -1123,32 +1206,98 @@ function collabDbsHtml(m) {
     return '<label class="check"><input type="checkbox" data-collab-db="' + esc(n) + '" data-member="' + esc(collabMemberKey(m)) + '" value="' + esc(n) + '"' + (have.has(n) ? ' checked' : '') + '>' + esc(label) + '</label>';
   }).join('') + '</div>';
 }
+// 按 S17 展示全部 6 类前置校验项，通过标绿、未过标红并写出原因
+function collabAssignCheckBoxHtml() {
+  const plan = collabPlanFromDraft();
+  const check = validateCollabPlan(plan);
+  const byRule = {};
+  for (let i = 0; i < check.errors.length; i++) {
+    const e = check.errors[i];
+    if (!byRule[e.rule]) byRule[e.rule] = [];
+    byRule[e.rule].push(e.message);
+  }
+  const rules = [
+    { label: '组标识与成员人数', errs: (byRule.group_id || []).concat(byRule.member_count || []) },
+    { label: '成员 location 唯一且合法', errs: (byRule.location || []).concat(byRule.location_dup || []) },
+    { label: '自有库两两不重叠', errs: (byRule.db_overlap || []).concat(byRule.db_dup || []).concat(byRule.db_range || []) },
+    { label: '至少一个成员有自有库', errs: byRule.no_owned || [] },
+    { label: '成员工程代号一致', errs: byRule.code_mismatch || [] },
+    { label: '中继与对外下载地址合法', errs: (byRule.broker_host || []).concat(byRule.advertise_bad || []).concat(byRule.advertise_dup || []) }
+  ];
+  const badge = check.ok ? collabPill('ok', '全部通过') : collabPill('bad', check.errors.length + ' 项没过');
+  const items = rules.map(r => {
+    if (r.errs.length) {
+      return '<li>' + collabPill('bad', '不过') + ' <b>' + esc(r.label) + '</b>：' + esc(r.errs.join('；')) + '</li>';
+    }
+    return '<li>' + collabPill('ok', '通过') + ' ' + esc(r.label) + '</li>';
+  }).join('');
+  return '<div class="ct-card-head"><h3 class="ct-card-title">前置校验</h3>' + badge + '</div><ul class="collab-check">' + items + '</ul>';
+}
+// 计算单个成员在 S17 卡片内的局部错误提示（如自有库重叠）
+function collabMemberIssueText(memberIdx, check) {
+  const errs = (check && check.errors) || [];
+  const msgs = [];
+  for (let i = 0; i < errs.length; i++) {
+    const e = errs[i];
+    if (e.index === memberIdx || e.a === memberIdx || e.b === memberIdx) msgs.push(e.message);
+  }
+  return msgs.join('；');
+}
 function collabAssignHtml() {
-  const cards = ((collabDraft && collabDraft.members) || []).filter(m => m.picked).map(m => {
+  const bOrigin = collabCodeKey(collabDraft && collabDraft.brokerOrigin);
+  const plan = collabPlanFromDraft();
+  const check = validateCollabPlan(plan);
+  const pickedList = ((collabDraft && collabDraft.members) || []).filter(m => m.picked);
+  const cards = pickedList.map((m, idx) => {
     const key = collabMemberKey(m);
-    return '<section class="collab-card"><h3>' + esc(m.serverName) + ' / ' + esc(m.site || '默认站点') + '</h3>'
+    const onBroker = bOrigin && collabCodeKey(m.origin) === bOrigin;
+    const issue = collabMemberIssueText(idx, check);
+    return '<section class="collab-card"><h3>' + esc(m.serverName) + ' / ' + esc(m.site || '默认站点')
+      + (onBroker ? ' <span class="tag-pill">broker 在这台</span>' : '')
+      + ' <span data-collab-member-badge="' + esc(key) + '">' + (issue ? collabPill('bad', '需修正') : '') + '</span></h3>'
       + '<div class="form-grid"><label>location<input data-collab-field="location" data-member="' + esc(key) + '" value="' + esc(m.location || '') + '"></label>'
       + '<label>连接中继的主机<input data-collab-field="broker-host" data-member="' + esc(key) + '" value="' + esc(m.broker_host || '') + '"></label>'
       + '<label>对外地址<input data-collab-field="advertise" data-member="' + esc(key) + '" value="' + esc(m.advertise_base || '') + '"></label></div>'
-      + '<div data-collab-dbs="' + esc(key) + '">' + collabDbsHtml(m) + '</div></section>';
+      + '<div data-collab-dbs="' + esc(key) + '">' + collabDbsHtml(m) + '</div>'
+      + '<p class="field-msg' + (issue ? ' err' : '') + '" data-collab-member-err="' + esc(key) + '">' + esc(issue) + '</p></section>';
   }).join('');
-  return collabStepsHtml() + '<div class="collab-stack">' + cards + '</div>';
+  return collabStepsHtml()
+    + '<div class="ct-main"><div class="collab-stack">' + cards + '</div>'
+    + '<div class="ct-side"><section class="ct-card" data-collab-assign-check>' + collabAssignCheckBoxHtml() + '</section>'
+    + '<section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">将组成的网</h3></div>'
+    + '<div class="ct-topo"><div data-collab-assign-topo class="ct-host"></div></div>'
+    + '<p class="card-note ct-foot-note">改库号或地址后实时更新拓扑预览。</p></section></div></div>';
 }
 function collabCheckHtml() {
-  const plan = collabPlanFromDraft();
-  const check = validateCollabPlan(plan);
-  const items = check.errors.length ? check.errors.map(e => '<li>' + collabPill('bad', '不过') + ' ' + esc(e.message) + '</li>').join('') : '<li>' + collabPill('ok', '通过') + ' 组标识、location、自有库、工程代号和对外地址都可以往下走</li>';
-  return collabStepsHtml() + '<ul class="collab-check">' + items + '</ul>';
+  return collabStepsHtml() + '<section class="ct-card">' + collabAssignCheckBoxHtml() + '</section>';
 }
 function collabPrecheckHtml() {
   const rows = (collabPrecheckRows && collabPrecheckRows.rows) || [];
-  if (!rows.length) return collabStepsHtml() + '<p class="empty-cell">正在预检…</p><p class="card-note">口令和共享密钥经这台面板下发，和访问令牌一样是明文，只留在这次打开的页面里。</p>';
+  const gid = collabIntendGroupId();
+  const keyCard = '<section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">密钥</h3>'
+    + (collabSecrets ? collabPill('ok', '已生成') : collabPill('warn', '未生成')) + '</div>'
+    + '<div class="ct-define-row"><span>共享密钥（64 位十六进制）</span><span class="cell-mono">••••••••••••••••</span></div>'
+    + '<div class="ct-define-row"><span>broker 口令（48 位 · 账号 ' + esc(collabUsername(gid)) + '）</span><span class="cell-mono">••••••••••••</span></div>'
+    + '<p class="card-note ct-foot-note">口令和共享密钥经这台面板下发，和访问令牌一样是明文，只留在这次打开的页面里。页面上不显示这两段值。</p></section>';
+  if (!rows.length) {
+    return collabStepsHtml() + '<div class="collab-stack">' + keyCard + '<p class="empty-cell">正在预检…</p></div>';
+  }
+  const passCount = rows.filter(r => r.ok).length;
   const body = rows.map(r => {
     const who = r.kind === 'broker' ? '中继' : collabMemberLabel(r.member);
     return '<tr><td>' + esc(who) + '</td><td>' + collabPill(r.ok ? 'ok' : 'bad', r.ok ? '通过' : '没过') + '</td><td>' + esc(r.message || '') + '</td></tr>';
   }).join('');
-  return collabStepsHtml() + '<p class="card-note">口令和共享密钥经这台面板下发，和访问令牌一样是明文，只留在这次打开的页面里。页面上不显示这两段值。</p>'
-    + '<div class="table-scroll"><table class="data-table"><thead><tr><th>对象</th><th>结果</th><th>说明</th></tr></thead><tbody>' + body + '</tbody></table></div>';
+  const fw = collabFirewallText();
+  const sideCard = '<div class="ct-side"><section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">下发步骤</h3></div>'
+    + '<ol class="ct-op-steps"><li>在 broker 创建或更新账号 ' + esc(collabUsername(gid)) + ' 并启动</li>'
+    + '<li>并发向各成员写配置、写组定义、测 broker、激活</li>'
+    + '<li>轮询等待全组连通与对端收敛（最多 120 秒）</li></ol></section>'
+    + (fw ? '<section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">需放行的端口</h3></div><div class="ct-pad"><label class="collab-fw"><textarea readonly rows="2">' + esc(fw) + '</textarea></label>' + collabBtn('copy-fw', '复制命令', 'btn-sm', false, '') + '</div></section>' : '')
+    + '</div>';
+  return collabStepsHtml() + '<div class="ct-main"><div class="collab-stack">' + keyCard
+    + '<section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">逐台预检</h3><span class="card-note">' + passCount + '/' + rows.length + ' 通过</span></div>'
+    + '<div class="table-scroll"><table class="data-table"><thead><tr><th>对象</th><th>结果</th><th>说明</th></tr></thead><tbody>' + body + '</tbody></table></div></section></div>'
+    + sideCard + '</div>';
 }
 function collabMemberLabel(key) {
   const m = (collabDraft && collabDraftMember(key)) || (collabResult && null);
@@ -1158,63 +1307,593 @@ function collabMemberLabel(key) {
   return key;
 }
 function collabProgressHtml() {
+  const stepBar = typeof collabStepsHtml === 'function' ? collabStepsHtml() : '';
   const result = collabResult;
-  if (!result && collabBusy) return '<p class="empty-cell">' + esc(collabLive || '正在下发…') + '</p>';
-  if (!result) return '<p class="empty-cell">还没有下发</p>';
+  if (!result && collabBusy) return stepBar + '<p class="empty-cell">' + esc(collabLive || '正在下发…') + '</p>';
+  if (!result) return stepBar + '<p class="empty-cell">还没有下发</p>';
   const lines = [];
-  if (result.brokerError) lines.push('<tr><td>中继</td><td>' + collabPill('bad', '失败') + '</td><td>' + esc(collabOpLabel(result.brokerError.op)) + '</td><td>' + esc(result.brokerError.message) + '</td><td>' + (collabSecrets ? collabBtn('retry-broker', '重试中继', 'btn-sm', collabBusy, '') : collabBtn('rotate', '轮换并重试', 'btn-sm', collabBusy, '')) + '</td></tr>');
+  if (result.brokerError) {
+    lines.push('<tr><td>中继</td><td>' + collabPill('bad', '失败') + '</td><td>' + esc(collabOpLabel(result.brokerError.op)) + '</td><td>' + esc(result.brokerError.message) + '</td><td>' + (collabSecrets ? collabBtn('retry-broker', '重试中继', 'btn-sm', collabBusy, '') : collabBtn('rotate', '轮换并重试', 'btn-sm', collabBusy, '')) + '</td></tr>');
+  } else {
+    lines.push('<tr><td>中继</td><td>' + collabPill('ok', '完成') + '</td><td>启动中继</td><td>账号与进程已就绪</td><td></td></tr>');
+  }
   const members = (collabDraft && collabDraft._plan && collabDraft._plan.members) || [];
+  const pipeOps = ['config', 'group', 'test-broker', 'activate'];
   members.forEach(m => {
     const key = collabMemberKey(m);
     const info = (result.members || {})[key] || { ok: true, message: '' };
-    const last = (result.steps || []).filter(s => s.member === key).slice(-1)[0];
+    const mSteps = (result.steps || []).filter(s => s.member === key);
+    const last = mSteps.slice(-1)[0];
     const activated = !!(result.activated_at && result.activated_at[key]);
     const word = info.ok ? (last ? '完成' : (activated ? '已激活' : '未开始')) : '失败';
     const cls = info.ok ? ((last || activated) ? 'ok' : 'dis') : 'bad';
     const stepLabel = last ? collabOpLabel(last.op) : (activated ? collabOpLabel('activate') : '—');
+    const pipePills = pipeOps.map(op => {
+      const done = mSteps.some(s => s.op === op && s.ok !== false) || (op === 'activate' && activated && info.ok);
+      const failed = !info.ok && info.failedOp === op;
+      if (failed) return '<span class="ct-step ct-step-bad">' + esc(collabOpLabel(op)) + '</span>';
+      if (done) return '<span class="ct-step ct-step-done">' + esc(collabOpLabel(op)) + '</span>';
+      return '<span class="ct-step">' + esc(collabOpLabel(op)) + '</span>';
+    }).join('');
     const retry = !info.ok ? (collabSecrets ? collabBtn('retry-member', '重试这一台', 'btn-sm', collabBusy, '') : collabBtn('rotate', '轮换并重试', 'btn-sm', collabBusy, '')) : '';
-    lines.push('<tr data-member="' + esc(key) + '"><td>' + esc(m.location || m.site) + '</td><td>' + collabPill(cls, word) + '</td><td>' + esc(stepLabel) + '</td><td>' + esc(info.message || '') + '</td><td>' + retry + '</td></tr>');
+    const errBox = !info.ok && info.message
+      ? '<div class="ct-op-bad">' + esc(info.message) + '</div>'
+      : '';
+    lines.push('<tr data-member="' + esc(key) + '"><td>' + esc(m.location || m.site) + '</td><td>' + collabPill(cls, word) + '</td><td>' + esc(stepLabel) + '<div class="ct-steps">' + pipePills + '</div></td><td>' + (errBox || esc(info.message || '正常')) + '</td><td>' + retry + '</td></tr>');
   });
   let extra = '';
   if (collabConverge && !collabConverge.ok) extra = '<div class="collab-banner collab-banner-warn">120 秒内还没收敛。' + esc((collabConverge.reasons || []).join('；')) + '</div>';
   else if (collabConverge && collabConverge.ok) extra = '<div class="collab-banner">各成员的两条连接都已连上，对端也齐了。</div>';
   const doctors = (collabSnap && collabSnap.doctors) || [];
   if (doctors.length) extra += '<ul class="collab-check">' + doctors.map(d => '<li>' + collabPill(d.status === 'fail' ? 'bad' : 'warn', d.status) + ' ' + esc((d.location || '') + ' ' + (d.message || d.id || '')) + '</li>').join('') + '</ul>';
-  return extra + '<div class="table-scroll"><table class="data-table"><thead><tr><th>成员</th><th>结果</th><th>步骤</th><th>说明</th><th></th></tr></thead><tbody>' + lines.join('') + '</tbody></table></div>';
-}
-function collabStatusHtml() {
-  const open = collabOpenBucket();
-  if (!open) return '<p class="empty-cell">这一组已经不在了。</p>';
-  const latest = open.bucket.latest;
-  let banner = '';
-  if (open.project.inconsistent || open.bucket.inconsistent) {
-    banner = '<div class="collab-banner collab-banner-warn">这几台的组定义不一致（最新是 rev ' + esc(open.bucket.maxRev) + '）。<button type="button" class="btn-sm" data-collab-act="cover">以最新的覆盖</button></div>';
-  }
-  if (collabDissolveOpen) {
-    banner += '<div class="collab-banner collab-banner-warn"><p>解散会停掉每个成员的中继，删掉成员配置和组定义，并删掉中继上这个组的账号。已经落盘的外库副本还在。</p>'
-      + '<label>输入组标识确认<input data-collab-field="dissolve" value=""></label> '
-      + '<button type="button" class="danger-solid" data-collab-act="dissolve-go" aria-disabled="true" data-tip="先输入和组标识一模一样的文字">解散</button></div>';
-  }
   const snapRows = (collabSnap && collabSnap.rows) || [];
-  const body = (latest.members || []).map(member => {
-    const site = (open.project.sites || []).find(s => collabSameMember(s, member));
+  const eviRows = snapRows.map(r => {
+    const st = r && r.status;
+    const up = !!(st && st.publisher && st.publisher.state === 'connected' && st.subscriber && st.subscriber.state === 'connected');
+    const peerN = r && r.peers && r.peers.total != null ? r.peers.total : 0;
+    return '<div class="ct-define-row"><span>' + esc((r && r.location) || '') + '</span><span>' + (up ? ('已连上 · 对端 ' + peerN) : '未连上') + '</span></div>';
+  }).join('') || '<p class="card-note ct-foot-note">正在等待收敛快照…</p>';
+  return stepBar + extra
+    + '<div class="ct-main"><section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">逐个进度</h3></div>'
+    + '<div class="table-scroll"><table class="data-table"><thead><tr><th>成员</th><th>结果</th><th>步骤</th><th>说明</th><th></th></tr></thead><tbody>' + lines.join('') + '</tbody></table></div></section>'
+    + '<div class="ct-side"><section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">收敛与证据</h3></div>' + eviRows
+    + '<p class="card-note ct-foot-note">刷新页面会丢失本页内存里的临时密钥，之后重试需走全组轮换。</p></section></div></div>';
+}
+function collabSetHtml(el, html) {
+  if (!el || el._h === html) return;
+  el._h = html;
+  el.innerHTML = html;
+}
+function collabSetView(view) {
+  collabViewMode = view === 'topo' ? 'topo' : 'list';
+  try { localStorage.setItem('aios_collab_status_view', collabViewMode); } catch (_) {}
+  renderCollab();
+}
+function collabServerNameOf(origin) {
+  const fleet = collabFleet || [];
+  const key = collabCodeKey(origin);
+  for (let i = 0; i < fleet.length; i++) {
+    if (fleet[i] && key && collabCodeKey(fleet[i].origin) === key) return fleet[i].name || collabHost(origin);
+  }
+  return collabHost(origin);
+}
+function collabStatusEntries(open) {
+  if (!open) return [];
+  const latest = open.bucket.latest || {};
+  const sites = (open.project && open.project.sites) || [];
+  const rows = (collabSnap && collabSnap.rows) || [];
+  return (latest.members || []).map(member => {
+    const site = sites.find(s => collabSameMember(s, member));
     const key = site ? collabMemberKey(site) : collabMemberKey({ origin: member.server, site: member.site });
-    const snap = snapRows.find(r => r.key === key) || {};
-    const relay = collabRelayWord(snap.status);
-    const pub = collabConnWord(snap.status && snap.status.publisher);
-    const sub = collabConnWord(snap.status && snap.status.subscriber);
-    const lag = collabLagText(snap.peers);
-    const dead = snap.status && snap.status.inbox ? (Number(snap.status.inbox.dead) || 0) : 0;
-    const doc = snap.doctorSummary ? (snap.doctorSummary.fail + ' 失败 / ' + snap.doctorSummary.warn + ' 警告') : '—';
-    const where = (site && site.serverName) || collabHost(member.server) || member.server || '';
-    return '<tr data-member="' + esc(key) + '"><td>' + esc(where) + '</td><td class="cell-mono">' + esc(member.site || '') + '</td><td class="cell-mono">' + esc(member.location || '') + '</td>'
-      + '<td class="cell-mono">' + esc((member.location_dbs || []).join(', ') || '—') + '</td><td>' + collabPill(relay.cls, relay.text) + '</td>'
-      + '<td>' + collabPill(pub.cls, '发布 ' + pub.text) + ' ' + collabPill(sub.cls, '订阅 ' + sub.text) + '</td>'
-      + '<td class="num">' + esc(lag) + '</td><td class="num">' + esc(dead) + '</td><td>' + esc(doc) + '</td>'
-      + '<td class="collab-acts">' + collabBtn('doctor', '预检', 'btn-sm', false, '') + collabBtn('remove', '移出', 'btn-sm', false, '') + '</td></tr>'
-      + (collabDoctor && collabDoctor.key === key ? '<tr><td colspan="10">' + collabDoctorHtml() + '</td></tr>' : '');
-  }).join('');
-  return banner + '<div class="table-scroll"><table class="data-table"><thead><tr><th>服务器</th><th>站点</th><th>location</th><th>自有库</th><th>中继</th><th>两条连接</th><th>滞后 / 最大</th><th>死信</th><th>最近预检</th><th></th></tr></thead><tbody data-collab-rows>' + body + '</tbody></table></div>';
+    let snap = null;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].key === key || rows[i].location === member.location) { snap = rows[i]; break; }
+    }
+    return { member: member, site: site || null, key: key, snap: snap || {} };
+  });
+}
+function collabLinkUp(snap) {
+  const st = snap && snap.status;
+  if (!st) return false;
+  return st.publisher && st.publisher.state === 'connected' && st.subscriber && st.subscriber.state === 'connected';
+}
+function collabAllQuiet(entries) {
+  let known = 0;
+  for (let i = 0; i < entries.length; i++) {
+    const st = entries[i].snap && entries[i].snap.status;
+    if (!st) continue;
+    known += 1;
+    if (st.active || st.intent === 'active') return false;
+  }
+  return known > 0;
+}
+function collabDeadItems(snap) {
+  const box = snap && snap.inbox;
+  const items = !box ? [] : (Array.isArray(box) ? box : (box.items || []));
+  const out = [];
+  for (let i = 0; i < items.length; i++) if (items[i] && items[i].state === 'dead') out.push(items[i]);
+  return out;
+}
+function collabDeadCount(entry) {
+  const box = entry.snap && entry.snap.status && entry.snap.status.inbox;
+  if (box && box.dead != null) return Number(box.dead) || 0;
+  return collabDeadItems(entry.snap).length;
+}
+function collabInboxTotals(entries) {
+  let pending = 0;
+  let dead = 0;
+  let done = 0;
+  for (let i = 0; i < entries.length; i++) {
+    const box = entries[i].snap && entries[i].snap.status && entries[i].snap.status.inbox;
+    if (!box) continue;
+    pending += (Number(box.pending) || 0) + (Number(box.running) || 0) + (Number(box.retrying) || 0);
+    dead += Number(box.dead) || 0;
+    done += Number(box.done) || 0;
+  }
+  return { pending: pending, dead: dead, done: done };
+}
+function collabLagTotals(entries) {
+  let behind = 0;
+  let maxLag = null;
+  let numeric = false;
+  for (let i = 0; i < entries.length; i++) {
+    const sum = collabLagSummary(entries[i].snap && entries[i].snap.peers);
+    behind += sum.behind;
+    if (sum.maxLag != null) {
+      numeric = true;
+      if (maxLag == null || sum.maxLag > maxLag) maxLag = sum.maxLag;
+    }
+  }
+  return { behind: behind, maxLag: numeric ? maxLag : (behind > 0 ? null : 0) };
+}
+function collabClock(s) {
+  const t = parseTs(s);
+  if (isNaN(t)) return '—';
+  return fmtClock(t);
+}
+function collabInboxWord(it) {
+  const state = it && it.state;
+  if (state === 'dead') return { cls: 'bad', text: '死信' };
+  if (state === 'done' && it.last_status === 'skipped') return { cls: 'off', text: '已跳过' };
+  if (state === 'done') return { cls: 'ok', text: '已落盘' };
+  if (state === 'running') return { cls: 'warn', text: '传输中' };
+  if (state === 'pending') return { cls: 'warn', text: '待处理' };
+  if (state === 'superseded') return { cls: 'off', text: '已取代' };
+  return { cls: 'off', text: state || '未知' };
+}
+function collabKpi(tone, label, value, unit, foot) {
+  const inner = '<div class="ct-kpi-label">' + esc(label) + '</div><div class="ct-kpi-val">' + esc(String(value))
+    + (unit ? '<span class="ct-kpi-unit">' + esc(unit) + '</span>' : '') + '</div><div class="ct-kpi-foot">' + esc(foot) + '</div>';
+  if (tone === 'bad') return '<section class="ct-kpi ct-kpi-bad">' + inner + '</section>';
+  if (tone === 'warn') return '<section class="ct-kpi ct-kpi-warn">' + inner + '</section>';
+  if (tone === 'ok') return '<section class="ct-kpi ct-kpi-ok">' + inner + '</section>';
+  return '<section class="ct-kpi">' + inner + '</section>';
+}
+function collabStatusTopHtml(open, entries) {
+  const latest = open.bucket.latest || {};
+  const n = entries.length;
+  let up = 0;
+  for (let i = 0; i < entries.length; i++) if (collabLinkUp(entries[i].snap)) up += 1;
+  let connCls = 'off';
+  let connText = '读取中';
+  if (collabSnap && n && up === n) { connCls = 'ok'; connText = '全部连通'; }
+  else if (collabSnap && up > 0) { connCls = 'warn'; connText = '部分连通'; }
+  else if (collabSnap) { connCls = 'bad'; connText = '未连通'; }
+  const stamp = collabSnap && collabSnap.at ? ('更新于 ' + fmtClock(collabSnap.at) + ' · 每 10 秒') : '还没刷新';
+  const dis = collabBusy ? ' aria-disabled="true"' : '';
+  const runBtn = collabAllQuiet(entries)
+    ? '<button type="button" class="btn-sm" data-collab-act="start"' + dis + '>' + icon('play') + '启动全组</button>'
+    : '<button type="button" class="btn-sm" data-collab-act="stop"' + dis + '>' + icon('square') + '停止全组</button>';
+  return '<div class="ct-top"><div class="ct-top-left">'
+    + '<button type="button" class="btn-sm" data-collab-act="back-list">返回</button>'
+    + '<span class="ct-gid">' + esc(latest.group_id || open.bucket.group_id || '') + '</span>'
+    + '<span class="tag-pill">工程 ' + esc(latest.project_code || '') + '</span>'
+    + '<span class="tag-pill">' + n + ' 个成员</span>'
+    + collabPill(connCls, connText)
+    + '<span class="card-note">' + esc(stamp) + '</span>'
+    + '</div><div class="ct-top-actions">'
+    + '<button type="button" class="btn-sm" data-collab-act="push"' + dis + '>' + icon('upload') + '推送</button>'
+    + '<button type="button" class="btn-sm" data-collab-act="pull"' + dis + '>' + icon('down') + '拉齐</button>'
+    + runBtn
+    + '<button type="button" class="btn-sm" data-collab-act="add"' + dis + '>' + icon('plus') + '加成员…</button>'
+    + '<button type="button" class="btn-sm" data-collab-act="rotate"' + dis + '>' + icon('key') + '轮换密钥…</button>'
+    + '<button type="button" class="danger btn-sm" data-collab-act="dissolve"' + dis + '>解散组…</button>'
+    + '</div></div>';
+}
+function collabKpisHtml(open, entries) {
+  const n = entries.length;
+  let up = 0;
+  for (let i = 0; i < entries.length; i++) if (collabLinkUp(entries[i].snap)) up += 1;
+  const lag = collabLagTotals(entries);
+  const box = collabInboxTotals(entries);
+  const latest = open.bucket.latest || {};
+  const b = latest.broker || {};
+  const st = collabSnap && collabSnap.broker;
+  const port = b.port || (st && st.port) || 1883;
+  const host = b.host || collabHost(b.server) || '';
+  const user = b.username || collabUsername(latest.group_id);
+  const max = lag.maxLag == null ? '—' : String(lag.maxLag);
+  const connTone = collabSnap && n && up === n ? 'ok' : (collabSnap && up === 0 ? 'bad' : (up ? 'warn' : ''));
+  const inVal = box.dead > 0 ? String(box.dead) : String(box.pending);
+  const inUnit = box.dead > 0 ? '条死信' : '待处理';
+  const brokerVal = st ? (st.running ? '在跑' : '没在跑') : '—';
+  const brokerFoot = [host && (host + ':' + port), user, st && st.version].filter(Boolean).join(' · ') || '—';
+  return '<div class="ct-kpis">'
+    + collabKpi(connTone, '连通', up + ' / ' + n, '个成员', up === n && n ? '发布与订阅都已连上' : '发布与订阅')
+    + collabKpi(lag.behind > 0 ? 'warn' : '', '对端滞后', String(lag.behind), '个库', '最大滞后 ' + max + ' 个会话')
+    + collabKpi(box.dead > 0 ? 'bad' : '', '收件箱', inVal, inUnit, '待处理 ' + box.pending + ' · 死信 ' + box.dead + ' · 已完成 ' + box.done)
+    + collabKpi(st ? (st.running ? 'ok' : 'bad') : '', 'broker', brokerVal, '', brokerFoot)
+    + '</div>';
+}
+function collabMemberHeadHtml() {
+  const listOn = collabViewMode !== 'topo';
+  const listBtn = listOn
+    ? '<button type="button" class="seg-btn active" data-collab-act="view-list" aria-pressed="true">列表</button>'
+    : '<button type="button" class="seg-btn" data-collab-act="view-list" aria-pressed="false">列表</button>';
+  const topoBtn = listOn
+    ? '<button type="button" class="seg-btn" data-collab-act="view-topo" aria-pressed="false">拓扑</button>'
+    : '<button type="button" class="seg-btn active" data-collab-act="view-topo" aria-pressed="true">拓扑</button>';
+  return '<div class="ct-card-head"><h3 class="ct-card-title">成员</h3><div class="seg-tabs" role="group" aria-label="成员视图">' + listBtn + topoBtn + '</div></div>';
+}
+function collabPreviewWord(entry) {
+  if (collabDoctor && collabDoctor.key === entry.key && !collabDoctor.loading) {
+    if (collabDoctor.error) return { cls: 'bad', text: '预检失败' };
+    const checks = collabDoctor.checks || [];
+    const fail = checks.filter(c => c.status === 'fail').length;
+    const warn = checks.filter(c => c.status === 'warn').length;
+    if (!fail && !warn) return { cls: 'ok', text: checks.length + ' 项通过' };
+    const bits = [];
+    if (fail) bits.push(fail + ' 项失败');
+    if (warn) bits.push(warn + ' 项提醒');
+    return { cls: fail ? 'bad' : 'warn', text: bits.join(' · ') };
+  }
+  const deadN = collabDeadCount(entry);
+  if (deadN) return { cls: 'bad', text: '死信 ' + deadN };
+  const relay = collabRelayWord(entry.snap && entry.snap.status);
+  if (relay.cls === 'ok') return { cls: 'ok', text: '在跑' };
+  return { cls: relay.cls, text: relay.text };
+}
+function collabExpandHtml(entry) {
+  const dead = collabDeadItems(entry.snap);
+  const deadN = collabDeadCount(entry);
+  let html = '';
+  if (deadN) {
+    const errs = [];
+    const froms = [];
+    for (let i = 0; i < dead.length; i++) {
+      const it = dead[i];
+      const src = it.location || it.from || '';
+      if (src && froms.indexOf(src) < 0) froms.push(src);
+      const db = it.dbnum != null ? ('库 ' + it.dbnum) : (it.file_name || '一条');
+      errs.push(db + '：' + (it.last_error || '死信') + (it.declared_sesno != null ? ('，会话 ' + it.declared_sesno) : ''));
+    }
+    let push = '';
+    for (let i = 0; i < froms.length && i < 3; i++) {
+      push += '<button type="button" class="btn-sm" data-collab-act="push-loc" data-loc="' + esc(froms[i]) + '">让 ' + esc(froms[i]) + ' 推送</button>';
+    }
+    const more = deadN > dead.length ? (' 还有 ' + (deadN - dead.length) + ' 条没出现在最近 15 条里。') : '';
+    html += '<div class="ct-dead"><div class="ct-dead-text">' + esc('收件箱有 ' + deadN + ' 条死信。' + errs.join('；') + more) + '</div>' + push + '</div>';
+  }
+  if (collabDoctor && collabDoctor.key === entry.key) html += collabDoctorHtml();
+  else html += '<p class="card-note">点「重新预检」看这一台的检查项。</p>';
+  const retryOff = dead.length ? '' : ' aria-disabled="true"';
+  html += '<div class="ct-detail-acts">'
+    + '<button type="button" class="primary btn-sm" data-collab-act="retry-member-dead" data-member="' + esc(entry.key) + '"' + retryOff + '>重试死信</button>'
+    + '<button type="button" class="btn-sm" data-collab-act="doctor" data-member="' + esc(entry.key) + '">重新预检</button>'
+    + '<button type="button" class="danger btn-sm" data-collab-act="remove" data-member="' + esc(entry.key) + '">移出这个成员…</button>'
+    + '</div>';
+  return html;
+}
+function collabStatusListHtml(entries) {
+  if (!entries.length) return '<p class="empty-cell">这组还没有成员。</p>';
+  const rows = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const m = entry.member;
+    const where = (entry.site && entry.site.serverName) || collabServerNameOf(m.server) || '';
+    const relay = collabRelayWord(entry.snap && entry.snap.status);
+    const pub = collabConnWord(entry.snap && entry.snap.status && entry.snap.status.publisher);
+    const sub = collabConnWord(entry.snap && entry.snap.status && entry.snap.status.subscriber);
+    const preview = collabPreviewWord(entry);
+    const deadN = collabDeadCount(entry);
+    const open = collabMemberOpen === entry.key;
+    const dbs = (m.location_dbs || []).join(' ');
+    const chev = open
+      ? '<button type="button" class="icon-btn sm" data-collab-act="member-open" data-member="' + esc(entry.key) + '" aria-label="收起"><span class="ct-chev ct-chev-on">' + icon('down') + '</span></button>'
+      : '<button type="button" class="icon-btn sm" data-collab-act="member-open" data-member="' + esc(entry.key) + '" aria-label="展开"><span class="ct-chev">' + icon('down') + '</span></button>';
+    rows.push('<tr class="ct-row" data-member="' + esc(entry.key) + '" data-collab-act="member-open"><td>' + esc(where) + (m.site ? (' · ' + esc(m.site)) : '') + '<div class="ct-member-loc">' + esc(m.location || '') + '</div></td>'
+      + '<td class="cell-mono">' + esc(dbs || '只收不发') + '</td>'
+      + '<td>' + collabPill(relay.cls, relay.text) + '<div class="card-note">发 ' + esc(pub.text) + ' · 订 ' + esc(sub.text) + '</div></td>'
+      + '<td class="num">' + esc(collabLagText(entry.snap && entry.snap.peers)) + '</td>'
+      + '<td class="num">' + (deadN ? collabPill('bad', String(deadN)) : '0') + '</td>'
+      + '<td>' + collabPill(preview.cls, preview.text) + '</td><td>' + chev + '</td></tr>');
+    if (open) rows.push('<tr class="ct-expand" data-member="' + esc(entry.key) + '"><td colspan="7">' + collabExpandHtml(entry) + '</td></tr>');
+  }
+  return '<div class="table-scroll"><table class="data-table"><thead><tr><th>站点 / location</th><th>自有库</th><th>中继 / 连接</th><th>对端滞后</th><th>死信</th><th>预检</th><th></th></tr></thead><tbody>' + rows.join('') + '</tbody></table></div>'
+    + '<p class="card-note ct-foot-note">滞后是我的自有库水位减去对方已收到的水位。只收不发的成员没有出站下载。</p>';
+}
+function collabRecentItems(entries) {
+  const out = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const box = entry.snap && entry.snap.inbox;
+    const items = !box ? [] : (Array.isArray(box) ? box : (box.items || []));
+    for (let j = 0; j < items.length; j++) {
+      const it = items[j];
+      if (!it) continue;
+      out.push({ item: it, entry: entry, at: Date.parse(it.updated_at || it.created_at || it.msg_timestamp || '') || 0 });
+    }
+  }
+  out.sort(function (a, b) { return b.at - a.at; });
+  return out.slice(0, 15);
+}
+function collabRecentRow(row) {
+  const it = row.item;
+  const word = collabInboxWord(it);
+  const from = it.location || it.from || '—';
+  const to = row.entry.member.location || '—';
+  const db = it.dbnum != null ? ('库 ' + it.dbnum) : (it.file_name || '');
+  const ses = it.declared_sesno != null ? ('会话 ' + it.declared_sesno) : '';
+  const retry = it.state === 'dead' && it.id
+    ? '<button type="button" class="btn-sm" data-collab-act="retry-inbox" data-member="' + esc(row.entry.key) + '" data-inbox-id="' + esc(it.id) + '">重试</button>'
+    : '';
+  const meta = '<div class="ct-recent-meta">' + esc(collabClock(it.updated_at || it.created_at || it.msg_timestamp)) + '</div>';
+  const route = '<div class="ct-recent-route">' + esc([db, ses].filter(Boolean).join(' ')) + '<div class="card-note">' + esc(from + ' → ' + to) + '</div></div>';
+  const side = '<div class="ct-recent-meta">' + collabPill(word.cls, word.text) + retry + '</div>';
+  if (it.state === 'dead') return '<div class="ct-recent-row ct-recent-row-dead">' + meta + route + side + '</div>';
+  return '<div class="ct-recent-row">' + meta + route + side + '</div>';
+}
+function collabRecentHtml(entries) {
+  const totals = collabInboxTotals(entries);
+  const items = collabRecentItems(entries);
+  let body = '<p class="empty-cell">最近没有同步记录</p>';
+  if (!collabSnap) body = '<p class="empty-cell">正在读取…</p>';
+  else if (!items.length) {
+    let missing = entries.length > 0;
+    for (let i = 0; i < entries.length; i++) if (entries[i].snap && entries[i].snap.inbox) missing = false;
+    body = '<p class="empty-cell">' + (missing ? '没读到收件箱' : '最近没有同步记录') + '</p>';
+  } else {
+    const rows = [];
+    for (let i = 0; i < items.length; i++) rows.push(collabRecentRow(items[i]));
+    body = '<div class="ct-recent-list">' + rows.join('') + '</div>';
+  }
+  return '<div class="ct-card-head"><h3 class="ct-card-title">最近同步</h3></div>' + body
+    + '<p class="card-note ct-foot-note">待处理 ' + totals.pending + ' · 死信 ' + totals.dead + ' · 已完成 ' + totals.done + ' · 各成员最近 15 条</p>';
+}
+function collabDefineHtml(open) {
+  const latest = open.bucket.latest || {};
+  const bad = !!(open.project.inconsistent || open.bucket.inconsistent);
+  const rev = latest.rev != null ? latest.rev : open.bucket.maxRev;
+  const b = latest.broker || {};
+  const port = b.port || 1883;
+  const host = b.host || collabHost(b.server) || '';
+  const who = collabServerNameOf(b.server);
+  const user = b.username || collabUsername(latest.group_id);
+  const secret = collabSecrets ? '已设置，只写不回显' : '本页没有上次的密钥。轮换会重新生成，只写不回显';
+  const when = latest.updated_at ? (fmtDateTime(latest.updated_at) + (latest.updated_by ? (' · ' + latest.updated_by) : '')) : '—';
+  return '<div class="ct-card-head"><h3 class="ct-card-title">组定义</h3><span class="card-note">rev ' + esc(rev) + '</span>' + (bad ? collabPill('warn', '不一致') : collabPill('ok', '一致')) + '</div>'
+    + '<div class="ct-define-row"><span>broker</span><span>' + esc([who, host && (host + ':' + port), user].filter(Boolean).join(' · ')) + '</span></div>'
+    + '<div class="ct-define-row"><span>密钥</span><span>' + esc(secret) + '</span></div>'
+    + '<div class="ct-define-row"><span>最近修改</span><span>' + esc(when) + '</span></div>'
+    + '<div class="ct-define-acts"><button type="button" class="btn-sm" data-collab-act="rotate">轮换密钥…</button><button type="button" class="danger btn-sm" data-collab-act="dissolve">解散组…</button></div>';
+}
+function collabBrokerFace(open, entries) {
+  const latest = open.bucket.latest || {};
+  const b = latest.broker || {};
+  const st = collabSnap && collabSnap.broker;
+  const port = b.port || (st && st.port) || 1883;
+  const host = b.host || collabHost(b.server) || '';
+  const running = !!(st && st.running);
+  let links = 0;
+  for (let i = 0; i < entries.length; i++) if (collabLinkUp(entries[i].snap)) links += 1;
+  const bits = [];
+  if (st && st.version) bits.push(String(st.version));
+  bits.push(st ? (running ? '在跑' : '没在跑') : '状态未知');
+  bits.push(links + ' 个连接');
+  let up = '';
+  if (st && st.started_at && running) {
+    const t = parseTs(st.started_at);
+    if (!isNaN(t)) up = '已运行 ' + fmtDur(Date.now() - t);
+  }
+  return {
+    a: bits.join(' · '),
+    b: [collabServerNameOf(b.server), host ? (host + ':' + port) : '', up].filter(Boolean).join(' · '),
+    state: st ? (running ? 'ok' : 'bad') : 'idle'
+  };
+}
+function collabTopoFaces(entries) {
+  const faces = {};
+  const nodeLive = (collabLiveState && collabLiveState.nodeLive) || {};
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const m = entry.member;
+    const where = (entry.site && entry.site.serverName) || collabServerNameOf(m.server) || '';
+    const relay = collabRelayWord(entry.snap && entry.snap.status);
+    const deadN = collabDeadCount(entry);
+    const dbs = (m.location_dbs || []).join(' ');
+    const live = nodeLive[m.location] || {};
+    let state = 'idle';
+    if (deadN || relay.cls === 'bad' || live.state === 'failed') state = 'bad';
+    else if (relay.cls === 'ok') state = 'ok';
+    else if (relay.cls === 'warn' || relay.cls === 'off') state = 'warn';
+    faces[m.location] = {
+      name: (where ? where + ' · ' : '') + (m.site || ''),
+      loc: m.location || '',
+      dbs: dbs || '只收不发',
+      meta: relay.text + (deadN ? (' · 死信 ' + deadN) : ''),
+      state: state,
+      liveText: live.text || '',
+      liveState: live.state || 'idle',
+      percent: live.percent != null ? live.percent : null,
+      flash: !!live.flash,
+      taskId: live.taskId || ''
+    };
+  }
+  return faces;
+}
+function collabEdgeDetailHtml(edge, entries) {
+  let sender = null;
+  let receiver = null;
+  for (let i = 0; i < entries.length; i++) {
+    if (entries[i].member.location === edge.from) sender = entries[i];
+    if (entries[i].member.location === edge.to) receiver = entries[i];
+  }
+  const title = edge.kind === 'mqtt' ? (edge.from + ' → broker') : (edge.from + ' → ' + edge.to);
+  const dbs = edge.dbs && edge.dbs.length ? ('库 ' + edge.dbs.join(' ')) : '';
+  const addr = sender && sender.member.advertise_base ? ('下载地址 ' + sender.member.advertise_base) : '';
+  const lagBit = edge.lagCount && !(edge.reason && edge.reason.indexOf('滞后') >= 0) ? ('滞后 ' + edge.lagCount + ' 个库') : '';
+  let liveBit = '';
+  if (edge.kind === 'download' && collabLiveState && Array.isArray(collabLiveState.items)) {
+    const subBits = [];
+    for (let i = 0; i < collabLiveState.items.length; i++) {
+      const it = collabLiveState.items[i];
+      if (it.from !== edge.from) continue;
+      for (let r = 0; r < it.receivers.length; r++) {
+        const rec = it.receivers[r];
+        if (rec.to !== edge.to) continue;
+        if (!rec.inFlight && !it.active && rec.outcome !== 'dead' && rec.outcome !== 'retrying') continue;
+        const sizeStr = collabFmtBytes(it.cba_bytes);
+        const diffStr = it.diff ? ('变更 +' + it.diff.inserted + '/-' + it.diff.deleted + '/~' + it.diff.modified) : '';
+        const stStr = rec.inFlight
+          ? (rec.stage + (rec.percent != null ? (' ' + rec.percent + '%') : ''))
+          : (rec.outcome || '已落盘');
+        subBits.push([it.code, stStr, sizeStr, diffStr].filter(Boolean).join(' '));
+      }
+    }
+    if (subBits.length) liveBit = '实况：' + subBits.join('；');
+  }
+  const text = esc([edge.kind === 'mqtt' ? 'MQTT 连线' : 'CBA 下载', dbs, liveBit, edge.reason || '', lagBit, addr].filter(Boolean).join(' · '));
+  let acts = '';
+  if (edge.kind === 'download') {
+    acts += '<button type="button" class="btn-sm" data-collab-act="push-loc" data-loc="' + esc(edge.from) + '">让 ' + esc(edge.from) + ' 推送</button>';
+    acts += '<button type="button" class="primary btn-sm" data-collab-act="retry-selected"' + (edge.deadCount ? '' : ' aria-disabled="true"') + '>重试死信</button>';
+  } else if (sender) {
+    acts += '<button type="button" class="btn-sm" data-collab-act="doctor" data-member="' + esc(sender.key) + '">重新预检</button>';
+  }
+  return '<div class="ct-detail-text"><b>' + esc(title) + '</b> ' + text + '</div><div class="ct-detail-acts">' + acts + '</div>';
+}
+function collabNodeDetailHtml(entry) {
+  const m = entry.member;
+  const relay = collabRelayWord(entry.snap && entry.snap.status);
+  const pub = collabConnWord(entry.snap && entry.snap.status && entry.snap.status.publisher);
+  const sub = collabConnWord(entry.snap && entry.snap.status && entry.snap.status.subscriber);
+  const dead = collabDeadItems(entry.snap);
+  const deadN = collabDeadCount(entry);
+  const dbs = (m.location_dbs || []).join(' ') || '只收不发';
+  const text = esc([dbs, relay.text, '发布 ' + pub.text, '订阅 ' + sub.text, '滞后 ' + collabLagText(entry.snap && entry.snap.peers), deadN ? ('死信 ' + deadN) : '', m.advertise_base ? ('下载地址 ' + m.advertise_base) : ''].filter(Boolean).join(' · '));
+  const acts = '<button type="button" class="btn-sm" data-collab-act="push-loc" data-loc="' + esc(m.location) + '">让 ' + esc(m.location) + ' 推送</button>'
+    + '<button type="button" class="primary btn-sm" data-collab-act="retry-member-dead" data-member="' + esc(entry.key) + '"' + (dead.length ? '' : ' aria-disabled="true"') + '>重试死信</button>'
+    + '<button type="button" class="btn-sm" data-collab-act="doctor" data-member="' + esc(entry.key) + '">重新预检</button>'
+    + '<button type="button" class="danger btn-sm" data-collab-act="remove" data-member="' + esc(entry.key) + '">移出这个成员…</button>';
+  return '<div class="ct-detail-text"><b>' + esc(m.location || '') + '</b> ' + text + '</div><div class="ct-detail-acts">' + acts + '</div>';
+}
+function collabTopoDetailHtml(open, entries) {
+  if (!collabTopoSel) return '';
+  if (collabTopoSel.indexOf('edge:') === 0) {
+    const key = collabTopoSel.slice(5);
+    const edges = (collabTopoCache && collabTopoCache.edges) || [];
+    let edge = null;
+    for (let i = 0; i < edges.length; i++) if (edges[i].key === key) edge = edges[i];
+    if (!edge) return '<div class="ct-detail-text">这条连线已经不在当前布局里。</div>';
+    return collabEdgeDetailHtml(edge, entries);
+  }
+  if (collabTopoSel.indexOf('node:') === 0) {
+    const key = collabTopoSel.slice(5);
+    if (key === 'broker') {
+      const face = collabBrokerFace(open, entries);
+      const user = ((open.bucket.latest || {}).broker || {}).username || collabUsername(open.bucket.group_id);
+      return '<div class="ct-detail-text"><b>broker</b> ' + esc([face.a, face.b, '账号 ' + user].filter(Boolean).join(' · ')) + '</div>';
+    }
+    let entry = null;
+    for (let i = 0; i < entries.length; i++) if (entries[i].member.location === key) entry = entries[i];
+    if (!entry) return '<div class="ct-detail-text">这个节点已经不在组里。</div>';
+    return collabNodeDetailHtml(entry);
+  }
+  return '';
+}
+function collabPaintTopo(host, open, entries) {
+  if (!host || !open) return;
+  const group = open.bucket.latest || { members: [] };
+  const width = host.clientWidth >= 320 ? host.clientWidth : 836;
+  const layout = topoLayout(group, { width: width });
+  if (layout.overflow) {
+    if (host.dataset.mode !== 'overflow') {
+      host.dataset.mode = 'overflow';
+      host.style.height = '';
+      host.innerHTML = '<p class="ct-overflow">' + esc(layout.reason) + '</p><p class="ct-overflow"><button type="button" class="btn-sm" data-collab-act="view-list">改看列表</button></p>';
+    }
+    collabTopoCache = { layout: layout, edges: [] };
+    return;
+  }
+  if (host.dataset.mode !== 'canvas') {
+    host.dataset.mode = 'canvas';
+    host.textContent = '';
+  }
+  const edges = topoEdgeState(topoEdges(group, layout), (collabSnap && collabSnap.rows) || []);
+  const edgeLive = (collabLiveState && collabLiveState.edgeLive) || {};
+  for (let i = 0; i < edges.length; i++) {
+    const elv = edgeLive[edges[i].key];
+    if (!elv) continue;
+    edges[i].liveState = elv.liveState || '';
+    edges[i].flying = !!elv.flying;
+    edges[i].flowing = !!elv.flowing;
+    edges[i].liveChip = elv.chip || '';
+    edges[i].concurrentCount = elv.concurrentCount || 1;
+  }
+  collabTopoCache = { layout: layout, edges: edges };
+  const hidden = typeof document !== 'undefined' && !!document.hidden;
+  topoMount(host, {
+    layout: layout,
+    edges: edges,
+    selected: collabTopoSel,
+    faces: collabTopoFaces(entries),
+    broker: collabBrokerFace(open, entries),
+    reducedMotion: collabReducedMotion() || hidden
+  });
+}
+function collabStatusShellHtml() {
+  return '<div class="ct-page"><div data-collab-status-top></div><div data-collab-status-banner></div><div data-collab-status-kpis></div>'
+    + '<div class="ct-main"><section class="ct-card ct-members"><div data-collab-member-head></div><div data-collab-list></div>'
+    + '<div data-collab-topo class="ct-topo"><div data-collab-topo-host class="ct-host"></div><div data-collab-topo-detail class="ct-detail"></div>'
+    + '<div class="ct-legend"><span class="ct-swatch">MQTT 连线</span><span class="ct-swatch ct-swatch-bc">广播</span><span class="ct-swatch ct-swatch-dl">CBA 下载</span><span class="ct-swatch ct-swatch-done">刚落盘</span><span class="ct-swatch ct-swatch-bad">死信 / 失败</span></div>'
+    + '<div data-collab-topo-live></div>'
+    + '</div></section><div class="ct-side"><section class="ct-card" data-collab-recent></section><section class="ct-card" data-collab-define></section></div></div></div>';
+}
+function collabPaintStatus() {
+  const root = byId('collab-body');
+  if (!root) return;
+  const open = collabOpenBucket();
+  if (!open) {
+    collabSetHtml(root.querySelector('[data-collab-status-top]'), '<p class="empty-cell">这一组已经不在了。</p>');
+    collabSetHtml(root.querySelector('[data-collab-status-banner]'), '');
+    collabSetHtml(root.querySelector('[data-collab-status-kpis]'), '');
+    collabSetHtml(root.querySelector('[data-collab-member-head]'), '');
+    collabSetHtml(root.querySelector('[data-collab-list]'), '');
+    collabSetHtml(root.querySelector('[data-collab-recent]'), '');
+    collabSetHtml(root.querySelector('[data-collab-define]'), '');
+    return;
+  }
+  const entries = collabStatusEntries(open);
+  collabSetHtml(root.querySelector('[data-collab-status-top]'), collabStatusTopHtml(open, entries));
+  const banner = (open.project.inconsistent || open.bucket.inconsistent)
+    ? '<div class="collab-banner collab-banner-warn">这几台的组定义不一致（最新是 rev ' + esc(open.bucket.maxRev) + '）。<button type="button" class="btn-sm" data-collab-act="cover">以最新的覆盖</button></div>'
+    : '';
+  collabSetHtml(root.querySelector('[data-collab-status-banner]'), banner);
+  collabSetHtml(root.querySelector('[data-collab-status-kpis]'), collabKpisHtml(open, entries));
+  collabSetHtml(root.querySelector('[data-collab-member-head]'), collabMemberHeadHtml());
+  const listBox = root.querySelector('[data-collab-list]');
+  const topoBox = root.querySelector('[data-collab-topo]');
+  const topo = collabViewMode === 'topo';
+  if (listBox) listBox.classList.toggle('hidden', topo);
+  if (topoBox) topoBox.classList.toggle('hidden', !topo);
+  if (!topo) collabSetHtml(listBox, collabStatusListHtml(entries));
+  else {
+    collabPaintTopo(root.querySelector('[data-collab-topo-host]'), open, entries);
+    collabSetHtml(root.querySelector('[data-collab-topo-detail]'), collabTopoDetailHtml(open, entries));
+    collabSetHtml(root.querySelector('[data-collab-topo-live]'), collabLiveBarHtml(collabLiveState));
+  }
+  collabSetHtml(root.querySelector('[data-collab-recent]'), topo && collabLiveState ? collabLiveSideHtml(entries, collabLiveState) : collabRecentHtml(entries));
+  collabSetHtml(root.querySelector('[data-collab-define]'), collabDefineHtml(open));
 }
 function collabDoctorHtml() {
   if (!collabDoctor) return '';
@@ -1236,19 +1915,21 @@ function collabShellHtml() {
   if (collabStage === 'broker') return collabBrokerHtml();
   if (collabStage === 'assign') return collabAssignHtml();
   if (collabStage === 'check') return collabCheckHtml();
-  if (collabStage === 'precheck' || collabStage === 'progress' || collabStage === 'status') return '<div data-collab-slot></div>';
+  if (collabStage === 'precheck' || collabStage === 'progress') return '<div data-collab-slot></div>';
+  if (collabStage === 'status') return collabStatusShellHtml();
   return '';
 }
 function collabSlotHtml() {
   if (collabStage === 'list') return collabListHtml();
   if (collabStage === 'precheck') return collabPrecheckHtml();
   if (collabStage === 'progress') return collabProgressHtml();
-  if (collabStage === 'status') return collabStatusHtml();
   return '';
 }
 function renderCollab() {
   const body = byId('collab-body');
   if (!body) return;
+  const sec = byId('view-collab');
+  if (sec) sec.classList.toggle('ct-status-on', collabStage === 'status');
   setText('collab-summary', collabSummaryText());
   const tools = byId('collab-tools');
   const th = collabToolsHtml();
@@ -1258,12 +1939,77 @@ function renderCollab() {
     body.dataset.key = key;
     body.innerHTML = collabShellHtml();
   }
-  const slot = body.querySelector('[data-collab-slot]');
-  if (slot) {
-    const html = collabSlotHtml();
-    if (slot._h !== html) { slot.innerHTML = html; slot._h = html; }
+  if (collabStage === 'status') collabPaintStatus();
+  else {
+    const slot = body.querySelector('[data-collab-slot]');
+    if (slot) {
+      const html = collabSlotHtml();
+      if (slot._h !== html) { slot.innerHTML = html; slot._h = html; }
+    }
   }
   collabFillDbs();
+  if (collabStage === 'assign') collabPaintAssignPreview();
+}
+function collabPaintAssignPreview() {
+  const root = byId('collab-body');
+  if (!root || collabStage !== 'assign') return;
+  const plan = collabPlanFromDraft();
+  const check = validateCollabPlan(plan);
+  const checkBox = root.querySelector('[data-collab-assign-check]');
+  if (checkBox) collabSetHtml(checkBox, collabAssignCheckBoxHtml());
+  const pickedList = ((collabDraft && collabDraft.members) || []).filter(m => m.picked);
+  pickedList.forEach((m, idx) => {
+    const key = collabMemberKey(m);
+    const issue = collabMemberIssueText(idx, check);
+    const errEl = root.querySelector('[data-collab-member-err="' + key + '"]');
+    if (errEl) {
+      errEl.textContent = issue;
+      errEl.className = 'field-msg' + (issue ? ' err' : '');
+    }
+    const badgeEl = root.querySelector('[data-collab-member-badge="' + key + '"]');
+    if (badgeEl) collabSetHtml(badgeEl, issue ? collabPill('bad', '需修正') : '');
+  });
+  const tools = byId('collab-tools');
+  const th = collabToolsHtml();
+  if (tools && tools._h !== th) { tools.innerHTML = th; tools._h = th; }
+  const host = root.querySelector('[data-collab-assign-topo]');
+  if (!host) return;
+  const groupDoc = collabBuildGroup(plan, { rev: 1 }, '');
+  const width = host.clientWidth >= 280 ? host.clientWidth : 360;
+  const layout = topoLayout(groupDoc, { width: width });
+  if (layout.overflow) {
+    host.dataset.mode = 'overflow';
+    host.style.height = '';
+    host.innerHTML = '<p class="ct-overflow">' + esc(layout.reason) + '</p>';
+    return;
+  }
+  if (host.dataset.mode !== 'canvas') {
+    host.dataset.mode = 'canvas';
+    host.textContent = '';
+  }
+  const edges = topoEdges(groupDoc, layout);
+  const faces = {};
+  (groupDoc.members || []).forEach(m => {
+    faces[m.location] = {
+      name: m.site || m.location,
+      loc: m.location || '',
+      dbs: (m.location_dbs || []).join(' ') || '只收不发',
+      meta: m.advertise_base || '',
+      state: 'ok'
+    };
+  });
+  topoMount(host, {
+    layout: layout,
+    edges: edges,
+    selected: '',
+    faces: faces,
+    broker: {
+      a: (groupDoc.broker.host || '') + ':' + (groupDoc.broker.port || 1883),
+      b: groupDoc.broker.username || '',
+      state: 'ok'
+    },
+    reducedMotion: true
+  });
 }
 function collabFillDbs() {
   const root = byId('collab-body');
@@ -1354,16 +2100,113 @@ function collabPatchBrokerMsg() {
   el.textContent = msg;
   el.className = 'field-msg' + (msg ? ' err' : '');
 }
-function collabPatchDissolve() {
-  const root = byId('collab-body');
-  if (!root) return;
-  const input = root.querySelector('[data-collab-field="dissolve"]');
-  const btn = root.querySelector('[data-collab-act="dissolve-go"]');
-  if (!input || !btn) return;
+function collabFillSteps(id, lines) {
+  const ul = byId(id);
+  if (!ul) return;
+  const html = (lines || []).map(t => '<li>' + esc(t) + '</li>').join('');
+  if (ul._h === html) return;
+  ul._h = html;
+  ul.innerHTML = html;
+}
+function collabOpShow(kind) {
+  const names = ['dissolve', 'remove', 'rotate'];
+  for (let i = 0; i < names.length; i++) {
+    const el = byId('collab-op-' + names[i]);
+    if (el) el.classList.toggle('hidden', names[i] !== kind);
+  }
+}
+function collabOpSync() {
+  const ok = byId('collab-op-ok');
+  if (!ok) return;
+  let on = collabOpKind === 'remove' || collabOpKind === 'rotate';
+  if (collabOpKind === 'dissolve') {
+    const open = collabOpenBucket();
+    const input = byId('collab-dissolve-input');
+    on = !!(open && input && collabDissolveMatch(input.value, open.bucket.group_id));
+  }
+  ok.disabled = !on;
+  if (on) ok.removeAttribute('aria-disabled');
+  else ok.setAttribute('aria-disabled', 'true');
+}
+function collabOpCancel() {
+  collabOpKind = '';
+  hideModal('collab-op-modal');
+}
+function collabOpOpenDissolve() {
   const open = collabOpenBucket();
-  const ok = !!(open && collabDissolveMatch(input.value, open.bucket.group_id));
-  if (ok) btn.removeAttribute('aria-disabled');
-  else btn.setAttribute('aria-disabled', 'true');
+  if (!open) return;
+  const latest = open.bucket.latest || {};
+  const n = (latest.members || []).length;
+  const b = latest.broker || {};
+  const who = collabServerNameOf(b.server) || '中继';
+  const user = b.username || collabUsername(latest.group_id || open.bucket.group_id);
+  collabOpKind = 'dissolve';
+  collabOpMember = '';
+  setText('collab-op-title', '解散协同组 ' + (latest.group_id || open.bucket.group_id || '') + '？');
+  setText('collab-dissolve-label', '输入组标识 ' + (latest.group_id || open.bucket.group_id || '') + ' 确认');
+  collabFillSteps('collab-dissolve-steps', [
+    n + ' 个成员依次：停止中继 → 删除协同配置 → 删除组定义',
+    'broker ' + who + '：删除账号 ' + user + '（broker 本身继续跑，其他组不受影响）',
+    '保留：各站的台账和压缩包，再加入时接着用'
+  ]);
+  const input = byId('collab-dissolve-input');
+  if (input) input.value = '';
+  collabOpShow('dissolve');
+  const ok = byId('collab-op-ok');
+  if (ok) { ok.className = 'danger-solid'; ok.textContent = '解散组'; }
+  collabOpSync();
+  showModal('collab-op-modal', '#collab-dissolve-input');
+}
+function collabOpOpenRemove(memberKey) {
+  const plan = collabStatusPlan();
+  const who = plan && collabMemberByKey(plan, memberKey);
+  if (!who) return;
+  const left = Math.max(0, ((plan.members || []).length) - 1);
+  collabOpKind = 'remove';
+  collabOpMember = memberKey;
+  setText('collab-op-title', '移出成员 ' + (who.location || '') + '？');
+  collabFillSteps('collab-remove-steps', [
+    '先停止它的中继',
+    '删除它的协同配置和组定义',
+    '其余 ' + left + ' 个成员改写组定义，不再包含它'
+  ]);
+  const box = byId('collab-remove-rotate');
+  if (box) box.checked = true;
+  collabOpShow('remove');
+  const ok = byId('collab-op-ok');
+  if (ok) { ok.className = 'danger-solid'; ok.textContent = '移出'; }
+  collabOpSync();
+  showModal('collab-op-modal', '#collab-op-cancel');
+}
+function collabOpOpenRotate() {
+  const plan = (collabDraft && collabDraft._plan) || collabStatusPlan();
+  if (!plan) return;
+  const n = (plan.members || []).length;
+  const who = collabServerNameOf(plan.broker && (plan.broker.origin || plan.broker.server)) || '中继';
+  collabOpKind = 'rotate';
+  collabOpMember = '';
+  setText('collab-op-title', '轮换全组密钥？');
+  collabFillSteps('collab-rotate-steps', [
+    '重新生成共享密钥和 broker 口令（只在本页内存）',
+    'broker ' + who + '：更新账号的口令并重启',
+    n + ' 个成员逐个写新配置并重新激活'
+  ]);
+  collabOpShow('rotate');
+  const ok = byId('collab-op-ok');
+  if (ok) { ok.className = 'primary'; ok.textContent = '开始轮换'; }
+  collabOpSync();
+  showModal('collab-op-modal', '#collab-op-cancel');
+}
+async function collabOpOk() {
+  const ok = byId('collab-op-ok');
+  if (!ok || ok.disabled || collabBusy) return;
+  const kind = collabOpKind;
+  const member = collabOpMember;
+  const rotate = !!(byId('collab-remove-rotate') && byId('collab-remove-rotate').checked);
+  collabOpCancel();
+  if (kind === 'dissolve') await collabDissolve();
+  else if (kind === 'remove') await collabRemove(member, rotate);
+  else if (kind === 'rotate') await collabRotate(true);
 }
 function collabFillHosts() {
   const broker = collabDraftBroker();
@@ -1618,19 +2461,45 @@ async function collabStartDeploy(plan) {
   if (result && result.ok && !result.stopped) await collabWaitConverge(plan, epoch);
   if (epoch === collabEpoch) renderCollab();
 }
+function collabServerCapsOf(member) {
+  const origin = collabCodeKey(collabServerId(member));
+  const fleet = collabFleet || [];
+  for (let i = 0; i < fleet.length; i++) {
+    if (fleet[i] && origin && collabCodeKey(fleet[i].origin) === origin && Array.isArray(fleet[i].caps)) {
+      return fleet[i].caps;
+    }
+  }
+  if (!origin && typeof agentInfo !== 'undefined' && agentInfo && Array.isArray(agentInfo.caps)) return agentInfo.caps;
+  return null;
+}
 async function collabReadSnap(plan, epoch) {
   const members = (plan && plan.members) || [];
   const rows = await Promise.all(members.map(async m => {
     const key = collabMemberKey(m);
     const base = collabApiBase(m);
     const site = collabSiteArg(m);
+    const caps = collabServerCapsOf(m);
+    const hasActivityCap = !caps || caps.indexOf('collab.activity.v1') >= 0;
     let status = null;
     let peers = null;
     try { status = collabUnwrap(await api('/v1/collab/status', { site: site, silentAuth: true }, base, getTokenForBase(base))); }
     catch (e) { status = null; }
     try { peers = collabUnwrap(await api('/v1/collab/peers', { site: site, silentAuth: true }, base, getTokenForBase(base))); }
     catch (e) { peers = null; }
-    return { key: key, location: m.location, status: status, peers: peers };
+    let inbox = null;
+    try { inbox = collabUnwrap(await api('/v1/collab/inbox?limit=15', { site: site, silentAuth: true }, base, getTokenForBase(base))); }
+    catch (e) { inbox = null; }
+    let activity = null;
+    let activityDegraded = !hasActivityCap;
+    if (hasActivityCap) {
+      try {
+        activity = collabUnwrap(await api('/v1/collab/activity?recent=20', { site: site, silentAuth: true }, base, getTokenForBase(base)));
+      } catch (e) {
+        activity = null;
+        activityDegraded = true;
+      }
+    }
+    return { key: key, location: m.location, status: status, peers: peers, inbox: inbox, activity: activity, activityDegraded: activityDegraded, caps: caps };
   }));
   if (epoch != null && epoch !== collabEpoch) return null;
   return rows;
@@ -1666,17 +2535,86 @@ async function collabWaitConverge(plan, epoch) {
   if (collabSnap) collabSnap.doctors = doctors;
   renderCollab();
 }
+async function collabReadBroker(latest) {
+  if (!latest || !latest.broker) return null;
+  const base = collabBrokerBase(latest);
+  const port = Number(latest.broker.port) || 1883;
+  try {
+    return collabUnwrap(await api('/v1/broker/status?port=' + encodeURIComponent(String(port)), { site: '', silentAuth: true }, base, getTokenForBase(base)));
+  } catch (_) {
+    return null;
+  }
+}
 async function collabRefreshStatus() {
   const open = collabOpenBucket();
   if (!open || collabBusy) return;
   const epoch = collabEpoch;
-  const members = (open.bucket.latest.members || []).map(member => {
+  const latest = open.bucket.latest;
+  const members = (latest.members || []).map(member => {
     const site = (open.project.sites || []).find(s => collabSameMember(s, member));
     return site || { origin: member.server, server: member.server, site: member.site, siteKey: '', base: '', location: member.location };
   });
-  const rows = await collabReadSnap({ members: members }, epoch);
-  if (!rows || epoch !== collabEpoch || collabStage !== 'status') return;
-  collabSnap = { rows: rows, doctors: (collabSnap && collabSnap.doctors) || [] };
+  const pair = await Promise.all([collabReadSnap({ members: members }, epoch), collabReadBroker(latest)]);
+  if (!pair[0] || epoch !== collabEpoch || collabStage !== 'status') return;
+  const now = Date.now();
+  collabSnap = { rows: pair[0], doctors: (collabSnap && collabSnap.doctors) || [], broker: pair[1], at: now };
+  collabLiveEvents = liveEvents(collabLiveState, { rows: pair[0] }, now);
+  collabLiveState = liveMerge(latest, pair[0], now, collabLiveState);
+  renderCollab();
+}
+// 拓扑视图下每 2 秒只拉一次各成员的 activity（SC-7）
+async function collabRefreshLiveOnly() {
+  const open = collabOpenBucket();
+  if (!open || collabBusy || collabStage !== 'status') return;
+  const epoch = collabEpoch;
+  const latest = open.bucket.latest;
+  const prevRows = (collabSnap && collabSnap.rows) || [];
+  const members = (latest.members || []).map(member => {
+    const site = (open.project.sites || []).find(s => collabSameMember(s, member));
+    return site || { origin: member.server, server: member.server, site: member.site, siteKey: '', base: '', location: member.location };
+  });
+  const rows = await Promise.all(members.map(async m => {
+    const key = collabMemberKey(m);
+    const base = collabApiBase(m);
+    const site = collabSiteArg(m);
+    const caps = collabServerCapsOf(m);
+    let prev = null;
+    for (let i = 0; i < prevRows.length; i++) {
+      if (prevRows[i].key === key || prevRows[i].location === m.location) { prev = prevRows[i]; break; }
+    }
+    const hasActivityCap = (!caps || caps.indexOf('collab.activity.v1') >= 0) && !(prev && prev.activityDegraded);
+    let activity = null;
+    let activityDegraded = !hasActivityCap;
+    let inbox = prev ? prev.inbox : null;
+    if (hasActivityCap) {
+      try {
+        activity = collabUnwrap(await api('/v1/collab/activity?recent=20', { site: site, silentAuth: true }, base, getTokenForBase(base)));
+      } catch (e) {
+        activity = null;
+        activityDegraded = true;
+      }
+    }
+    if (activityDegraded) {
+      try {
+        inbox = collabUnwrap(await api('/v1/collab/inbox?limit=15', { site: site, silentAuth: true }, base, getTokenForBase(base)));
+      } catch (_) {}
+    }
+    return {
+      key: key,
+      location: m.location,
+      status: prev ? prev.status : null,
+      peers: prev ? prev.peers : null,
+      inbox: inbox,
+      activity: activity,
+      activityDegraded: activityDegraded,
+      caps: caps
+    };
+  }));
+  if (epoch !== collabEpoch || collabStage !== 'status') return;
+  const now = Date.now();
+  collabSnap = { rows: rows, doctors: (collabSnap && collabSnap.doctors) || [], broker: collabSnap && collabSnap.broker, at: now };
+  collabLiveEvents = liveEvents(collabLiveState, { rows: rows }, now);
+  collabLiveState = liveMerge(latest, rows, now, collabLiveState);
   renderCollab();
 }
 function collabStatusPlan() {
@@ -1730,20 +2668,22 @@ function collabGoWizard(project, mode) {
   collabMakeDraft(project, mode);
   collabStage = 'members';
   collabGroupKey = '';
-  collabDissolveOpen = false;
   renderCollab();
 }
 function collabGoStatus(project) {
   collabStage = 'status';
   collabGroupKey = project.key;
-  collabDissolveOpen = false;
   collabDoctor = null;
+  collabMemberOpen = '';
+  collabTopoSel = '';
+  collabTopoCache = null;
   collabEpoch += 1;
   renderCollab();
   collabRefreshStatus();
 }
 async function collabOnAct(act, el) {
-  if (collabBusy && act !== 'back-list') return;
+  const viewOnly = act === 'back-list' || act === 'view-list' || act === 'view-topo' || act === 'member-open' || act === 'topo-edge' || act === 'topo-node';
+  if (collabBusy && !viewOnly) return;
   const projectKey = el && el.closest ? (el.closest('[data-collab-project]') && el.closest('[data-collab-project]').getAttribute('data-collab-project')) : '';
   const memberKey = el && el.closest ? (el.closest('[data-member]') && el.closest('[data-member]').getAttribute('data-member')) : '';
   if (act === 'refresh') { collabRefreshFleet(); return; }
@@ -1758,11 +2698,10 @@ async function collabOnAct(act, el) {
   }
   if (act === 'back' || act === 'back-list') {
     if (collabStage !== 'list' && collabStage !== 'status' && act === 'back' && ['broker', 'assign', 'check', 'precheck'].indexOf(collabStage) >= 0) {
-      const order = ['members', 'broker', 'assign', 'check', 'precheck'];
-      const i = order.indexOf(collabStage);
       if (collabStage === 'assign' || collabStage === 'broker') collabReadAssignDom();
       if (collabStage === 'broker') collabReadBrokerDom();
-      collabStage = order[Math.max(0, i - 1)];
+      if (collabStage === 'precheck') collabStage = 'assign';
+      else collabStage = 'members';
       renderCollab();
       return;
     }
@@ -1772,10 +2711,41 @@ async function collabOnAct(act, el) {
     collabStage = 'list';
     collabDraft = null;
     collabSecrets = null;
-    collabDissolveOpen = false;
+    collabMemberOpen = '';
+    collabTopoSel = '';
     renderCollab();
     return;
   }
+  if (act === 'view-list' || act === 'view-topo') { collabSetView(act === 'view-topo' ? 'topo' : 'list'); return; }
+  if (act === 'live-pause') { collabLivePaused = !collabLivePaused; renderCollab(); return; }
+  if (act === 'live-filter') { collabLiveOnlyActive = !collabLiveOnlyActive; renderCollab(); return; }
+  if (act === 'go-task') {
+    if (typeof switchView === 'function') switchView('jobs');
+    return;
+  }
+  if (act === 'member-open') {
+    collabMemberOpen = collabMemberOpen === memberKey ? '' : memberKey;
+    renderCollab();
+    return;
+  }
+  if (act === 'topo-edge') {
+    const key = el.getAttribute('data-edge-key') || '';
+    const sel = 'edge:' + key;
+    collabTopoSel = collabTopoSel === sel ? '' : sel;
+    renderCollab();
+    return;
+  }
+  if (act === 'topo-node') {
+    const key = el.getAttribute('data-node-key') || '';
+    const sel = 'node:' + key;
+    collabTopoSel = collabTopoSel === sel ? '' : sel;
+    renderCollab();
+    return;
+  }
+  if (act === 'retry-inbox') { collabRetryInbox(memberKey, [el.getAttribute('data-inbox-id') || '']); return; }
+  if (act === 'retry-member-dead') { collabRetryMemberDead(memberKey); return; }
+  if (act === 'retry-selected') { collabRetrySelected(); return; }
+  if (act === 'push-loc') { collabPushLocations([el.getAttribute('data-loc') || '']); return; }
   if (act === 'next') { collabNext(); return; }
   if (act === 'deploy') { collabConfirmDeploy(); return; }
   if (act === 'copy-fw') { collabCopyFw(); return; }
@@ -1794,21 +2764,23 @@ async function collabOnAct(act, el) {
   if (act === 'retry-broker' || act === 'retry-member') { collabRetryFrom(act, memberKey); return; }
   if (act === 'rotate') { collabRotate(); return; }
   if (act === 'stop' || act === 'start' || act === 'push' || act === 'pull') { collabBroadcast(act); return; }
-  if (act === 'remove') { collabRemove(memberKey); return; }
-  if (act === 'dissolve') { collabDissolveOpen = true; renderCollab(); return; }
+  if (act === 'remove') { collabOpOpenRemove(memberKey); return; }
+  if (act === 'dissolve') { collabOpOpenDissolve(); return; }
   if (act === 'dissolve-go') { collabDissolve(); return; }
   if (act === 'cover') { collabCover(); return; }
   if (act === 'doctor') { collabToggleDoctor(memberKey); return; }
 }
 function collabNext() {
   if (!collabDraft) return;
-  if (collabStage === 'members') {
+  if (collabStage === 'members' || collabStage === 'broker') {
     const root = byId('collab-body');
     if (root) root.querySelectorAll('[data-collab-field="pick"]').forEach(el => {
       const m = collabDraftMember(el.getAttribute('data-member'));
       if (m && !m.locked && !el.disabled) m.picked = !!el.checked;
     });
+    collabReadBrokerDom();
     const gidNow = collabIntendGroupId();
+    collabDraft.group_id = gidNow;
     (collabDraft.members || []).forEach(m => {
       if (m.locked) m.picked = true;
       else if (collabMemberBlock(m, gidNow)) m.picked = false;
@@ -1817,12 +2789,6 @@ function collabNext() {
     const fresh = picked.filter(m => !m.locked);
     if (picked.length < 2) { toast('至少勾选 2 个成员', 'warn'); return; }
     if (collabDraft.mode === 'add' && !fresh.length) { toast('先勾一个还没进组的站点', 'warn'); return; }
-    collabStage = 'broker';
-    renderCollab();
-    return;
-  }
-  if (collabStage === 'broker') {
-    collabReadBrokerDom();
     if (!collabIdOk(collabDraft.group_id)) { toast('组标识不合格式', 'warn'); return; }
     const conflict = collabGroupIdConflict(collabDraft.group_id, collabDraft.project_code, collabAllGroups());
     if (conflict.conflict) { toast('这个组标识已经用在工程「' + conflict.project_code + '」上', 'warn'); return; }
@@ -1835,15 +2801,7 @@ function collabNext() {
     collabEnsureDbnums();
     return;
   }
-  if (collabStage === 'assign') {
-    collabReadAssignDom();
-    const check = validateCollabPlan(collabPlanFromDraft());
-    collabStage = 'check';
-    renderCollab();
-    if (!check.ok) toast(check.errors[0].message, 'warn');
-    return;
-  }
-  if (collabStage === 'check') {
+  if (collabStage === 'assign' || collabStage === 'check') {
     collabReadAssignDom();
     const check = validateCollabPlan(collabPlanFromDraft());
     if (!check.ok) { toast(check.errors[0].message, 'warn'); renderCollab(); return; }
@@ -1874,16 +2832,10 @@ function collabRetryFrom(act, memberKey) {
   next.secrets = collabSecrets;
   collabStartDeploy(next);
 }
-async function collabRotate() {
+async function collabRotate(skipConfirm) {
   const plan = (collabDraft && collabDraft._plan) || collabStatusPlan();
   if (!plan) return;
-  const ok = await askConfirm({
-    title: '轮换全组密钥？',
-    body: '页面上已经没有上次的密钥。继续会重新生成口令和共享密钥，重写中继账号和每个成员的配置，再逐个激活。这段时间验签会失败，收敛后恢复。',
-    okLabel: '轮换并下发',
-    danger: true
-  });
-  if (!ok) return;
+  if (!skipConfirm) { collabOpOpenRotate(); return; }
   collabSecrets = collabGenerateSecrets();
   const next = Object.assign({}, plan, { mode: 'rotate', secrets: collabSecrets, revSame: true });
   if (collabDraft) collabDraft._plan = next;
@@ -1902,35 +2854,26 @@ async function collabBroadcast(act) {
   toast(result.ok ? (collabOpLabel(op) + '已发给每个成员') : '有成员没做成', result.ok ? 'ok' : 'bad');
   collabRefreshStatus();
 }
-async function collabRemove(memberKey) {
+async function collabRemove(memberKey, rotateAfter) {
   const plan = collabStatusPlan();
   if (!plan || !memberKey) return;
-  const who = collabMemberByKey(plan, memberKey);
-  const ok = await askConfirm({
-    title: '移出这个成员？',
-    body: '会停止「' + ((who && who.location) || '该成员') + '」的中继，删掉它的成员配置和组定义。其余成员改写组定义，不再包含它。外库副本的只读属性要另外清。',
-    okLabel: '移出',
-    danger: true
-  });
-  if (!ok) return;
   const reduced = collabWithoutMember(plan, memberKey);
   const doc = collabBuildGroup(reduced, { rev: reduced.plannedRev }, new Date().toISOString());
   const runPlan = Object.assign({}, plan, { groupDoc: doc, plannedRev: doc.rev, secrets: collabSecrets });
   const result = await collabRunOpList(collabRemoveSteps(plan, memberKey), runPlan);
   if (!result) return;
-  toast(result.ok ? '已移出。建议轮换密钥。' : '移出没全部做成', result.ok ? 'ok' : 'bad');
-  if (result.ok) {
-    toast('建议轮换密钥。点了就重新生成并下发。', 'warn', { actionLabel: '轮换密钥', onAction: () => collabRotate(), sticky: true });
-  }
+  toast(result.ok ? '已移出' : '移出没全部做成', result.ok ? 'ok' : 'bad');
+  if (result.ok && rotateAfter) { await collabRotate(true); return; }
+  if (result.ok) toast('建议轮换密钥。', 'warn', { actionLabel: '轮换密钥', onAction: function () { collabRotate(); }, sticky: true });
   collabEpoch += 1;
-  collabRefreshFleet();
+  await collabRefreshFleet();
+  if (collabStage === 'status') collabRefreshStatus();
 }
 async function collabDissolve() {
   const open = collabOpenBucket();
   const plan = collabStatusPlan();
   if (!open || !plan) return;
-  const root = byId('collab-body');
-  const input = root && root.querySelector('[data-collab-field="dissolve"]');
+  const input = byId('collab-dissolve-input');
   if (!input || !collabDissolveMatch(input.value, open.bucket.group_id)) {
     toast('输入的组标识和「' + open.bucket.group_id + '」不一致', 'warn');
     return;
@@ -1939,10 +2882,82 @@ async function collabDissolve() {
   if (!result) return;
   toast(result.ok ? '组已解散' : '解散没全部做成', result.ok ? 'ok' : 'bad');
   collabSecrets = null;
-  collabDissolveOpen = false;
   collabStage = 'list';
+  collabMemberOpen = '';
+  collabTopoSel = '';
   collabEpoch += 1;
   collabRefreshFleet();
+}
+async function collabRetryInbox(memberKey, ids) {
+  const plan = collabStatusPlan();
+  const m = plan && collabMemberByKey(plan, memberKey);
+  const list = (ids || []).filter(Boolean);
+  if (!m) { toast('没有这个成员', 'warn'); return; }
+  if (!list.length) { toast('没有可重试的死信', 'warn'); return; }
+  let bad = 0;
+  for (let i = 0; i < list.length; i++) {
+    try {
+      await collabSend({
+        method: 'POST',
+        path: '/v1/collab/inbox/' + encodeURIComponent(String(list[i])) + '/retry',
+        site: collabSiteArg(m),
+        base: collabApiBase(m),
+        silent: true,
+        body: {}
+      });
+    } catch (e) {
+      bad += 1;
+      toast(collabErrMessage(e), 'bad');
+    }
+  }
+  if (!bad) toast('已把死信放回队列', 'ok');
+  else if (bad < list.length) toast('还有死信没能重试', 'warn');
+  collabRefreshStatus();
+}
+function collabRetryMemberDead(memberKey) {
+  const entries = collabStatusEntries(collabOpenBucket());
+  let entry = null;
+  for (let i = 0; i < entries.length; i++) if (entries[i].key === memberKey) entry = entries[i];
+  if (!entry) return;
+  const ids = [];
+  const dead = collabDeadItems(entry.snap);
+  for (let i = 0; i < dead.length; i++) if (dead[i].id) ids.push(dead[i].id);
+  collabRetryInbox(memberKey, ids);
+}
+function collabSelectedEdge() {
+  if (!collabTopoSel || collabTopoSel.indexOf('edge:') !== 0) return null;
+  const key = collabTopoSel.slice(5);
+  const edges = (collabTopoCache && collabTopoCache.edges) || [];
+  for (let i = 0; i < edges.length; i++) if (edges[i].key === key) return edges[i];
+  return null;
+}
+function collabRetrySelected() {
+  const edge = collabSelectedEdge();
+  if (!edge) return;
+  const entries = collabStatusEntries(collabOpenBucket());
+  let entry = null;
+  for (let i = 0; i < entries.length; i++) if (entries[i].member.location === edge.to) entry = entries[i];
+  if (!entry) return;
+  const ids = [];
+  const items = edge.deadItems || [];
+  for (let i = 0; i < items.length; i++) if (items[i].id) ids.push(items[i].id);
+  collabRetryInbox(entry.key, ids);
+}
+async function collabPushLocations(locs) {
+  const plan = collabStatusPlan();
+  if (!plan) return;
+  const keys = [];
+  const members = plan.members || [];
+  for (let i = 0; i < members.length; i++) {
+    if (locs.indexOf(members[i].location) >= 0) keys.push(collabMemberKey(members[i]));
+  }
+  if (!keys.length) { toast('没有这个成员', 'warn'); return; }
+  const steps = [];
+  for (let i = 0; i < keys.length; i++) steps.push({ phase: 'member', op: 'push', member: keys[i], wave: 0, seq: 0 });
+  const result = await collabRunOpList(steps, plan);
+  if (!result) return;
+  toast(result.ok ? '已让它推送' : '推送没做成', result.ok ? 'ok' : 'bad');
+  collabRefreshStatus();
 }
 async function collabCover() {
   const open = collabOpenBucket();
@@ -1968,10 +2983,10 @@ async function collabCover() {
   collabRefreshFleet();
 }
 async function collabToggleDoctor(memberKey) {
-  if (collabDoctor && collabDoctor.key === memberKey && !collabDoctor.loading) { collabDoctor = null; renderCollab(); return; }
   const plan = collabStatusPlan();
   const m = plan && collabMemberByKey(plan, memberKey);
   if (!m) return;
+  collabMemberOpen = memberKey;
   collabDoctor = { key: memberKey, loading: true, checks: [], error: '' };
   renderCollab();
   const epoch = collabEpoch;
@@ -1999,12 +3014,10 @@ async function collabCopyFw() {
   toast('没能复制，请选中命令自己复制', 'warn');
 }
 function collabOnField(el) {
-  if (!el || !collabDraft && el.getAttribute('data-collab-field') !== 'dissolve') {
-    if (el && el.getAttribute('data-collab-field') === 'dissolve') collabPatchDissolve();
-    return;
-  }
+  if (!el || !el.getAttribute) return;
   const field = el.getAttribute('data-collab-field');
-  if (field === 'dissolve') { collabPatchDissolve(); return; }
+  if (field === 'dissolve') { collabOpSync(); return; }
+  if (!collabDraft) return;
   if (field === 'group-id' || field === 'port') { collabPatchBrokerMsg(); return; }
   if (field === 'broker') { collabDraft.brokerOrigin = el.value; return; }
   if (field === 'pick') {
@@ -2017,6 +3030,7 @@ function collabOnField(el) {
   if (field === 'location') m.location = el.value.trim();
   else if (field === 'broker-host') { m.broker_host = el.value.trim(); m.broker_host_edited = true; }
   else if (field === 'advertise') { m.advertise_base = el.value.trim(); m.advertise_edited = true; }
+  if (collabStage === 'assign') collabPaintAssignPreview();
 }
 function collabOnDb(el) {
   const box = el.closest && el.closest('[data-collab-dbs]');
@@ -2025,6 +3039,7 @@ function collabOnDb(el) {
   const nums = [];
   box.querySelectorAll('[data-collab-db]').forEach(boxEl => { if (boxEl.checked) nums.push(Number(boxEl.value)); });
   m.location_dbs = nums;
+  if (collabStage === 'assign') collabPaintAssignPreview();
 }
 function enterCollab() {
   if (!collabOpened) {
@@ -2034,6 +3049,12 @@ function enterCollab() {
   renderCollab();
   if (collabStage === 'list') collabRefreshFleet();
   else if (collabStage === 'status') collabRefreshStatus();
+}
+function collabLiveTick() {
+  if (curView !== 'collab') return;
+  const hidden = typeof document !== 'undefined' && !!document.hidden;
+  const ms = livePollMs({ hidden: hidden, viewMode: collabViewMode, stage: collabStage, paused: collabLivePaused });
+  if (ms === 2000 && !collabBusy) collabRefreshLiveOnly();
 }
 function collabTick() {
   collabTickN += 1;
@@ -2068,7 +3089,13 @@ function collabBoot() {
     if (el.getAttribute('data-collab-db') != null) collabOnDb(el);
     else if (el.getAttribute('data-collab-field')) collabOnField(el);
   });
+  const opModal = byId('collab-op-modal');
+  if (opModal) {
+    opModal.addEventListener('input', collabOpSync);
+    opModal.addEventListener('change', collabOpSync);
+  }
   collabRefreshEntry();
   setInterval(collabTick, 10000);
+  setInterval(collabLiveTick, 2000);
 }
 collabBoot();
