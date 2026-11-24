@@ -1233,5 +1233,223 @@ mod tests {
         assert_eq!(impact, UnitVersionImpact::Mesh);
         assert_eq!(self_impact, Some(UnitVersionImpact::Mesh));
         assert_eq!((changed, touched), (1, 1));
+
+        // 上级 SITE 仅挪位、被查节点是其下的纯容器（无所属交付单元，unit_root=None）时，
+        // 仍必须折为 placement 而非 noop，且 self_impact 保持 None。
+        let mut container_under_moved_site = WindowChanges::new();
+        container_under_moved_site.push(None, OperationImpact::TransformOnly);
+        let (impact, self_impact, changed, touched) =
+            fold_window(&container_under_moved_site).expect("container under moved ancestor");
+        assert_eq!(impact, UnitVersionImpact::Placement);
+        assert_eq!(self_impact, None);
+        assert_eq!((changed, touched), (0, 0));
+    }
+
+    /// CT-D10 / #323 离线双会话行为契约：基于仓内离线基线夹具（`db8000` sesno 24，
+    /// `ZONE 24384/24775 -> EQUI 24384/24778 -> BOX 24384/24779`）在临时副本上仅改
+    /// 父容器 `ZONE` 的 `POS` / `ORI`（再追加一个仅改 `DESC` 的对照会话），确认：
+    /// 1. 下级 `EQUI` 与 `BOX` 均未直接出现在索引差分候选中；
+    /// 2. 父容器 `ZONE` 仅改 `POS` 或仅改 `ORI` 时，`strict_ancestors_of` + `ancestor_placement_changed`
+    ///    与 `fold_window` 路径将下级折叠为 `UnitVersionImpact::Placement`（绝非 `Noop`）；
+    /// 3. 父容器 `ZONE` 仅改 `DESC` 时不触发祖先位姿传播，避免误伤未动下级。
+    #[test]
+    fn ct_d10_ancestor_container_pos_or_ori_only_produces_placement_when_descendant_absent_from_diff()
+    {
+        use e3d_attlib::db1_hash;
+        use e3d_io::db_element::DbFilePin;
+        use e3d_io::record::descriptor::DescriptorValue;
+        use e3d_io::record::template::TemplateProvider;
+        use e3d_io::record::text::TextFormat;
+        use e3d_io::write::{SessionRequest, SpatialPolicy, Transaction, set_attribute};
+        use std::fs::File;
+        use std::io::copy;
+        use tempfile::TempDir;
+        use zip::ZipArchive;
+
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let tpl_dir = repo.join("tests/fixtures/e3d-templates");
+        let zip_path = repo.join(
+            "tests/fixtures/issues/issue-019-cross-session-parent-child-delete/db8000-sesno24-26.zip",
+        );
+        let mut archive = ZipArchive::new(File::open(&zip_path).expect("open baseline zip"))
+            .expect("read zip");
+        let mut entry = archive
+            .by_name("sesno-024-baseline/ams8000_0001")
+            .expect("baseline entry");
+        let tmp = TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("ams8000_0001");
+        copy(&mut entry, &mut File::create(&db_path).expect("create db")).expect("extract db");
+
+        let zone = RefNo::new(24384, 24775);
+        let equi = RefNo::new(24384, 24778);
+        let child_box = RefNo::new(24384, 24779);
+        let text_fmt = TextFormat::from_header(None);
+        let mut templates =
+            TemplateProvider::open(tpl_dir.join("desvir.dat"), None).expect("open desvir.dat");
+
+        // 会话 24 -> 25：父容器 ZONE 仅改 POS
+        let ses_pos = {
+            let mut tx = Transaction::open(&db_path, &mut templates)
+                .expect("open tx for POS")
+                .with_spatial(SpatialPolicy::Off);
+            tx.update(zone, |draft, tpl| {
+                set_attribute(
+                    draft,
+                    tpl,
+                    db1_hash("POS"),
+                    &DescriptorValue::RealArray(vec![1500.0, 2500.0, 3500.0]),
+                    text_fmt,
+                )?;
+                Ok(())
+            })
+            .expect("update ZONE POS");
+            tx.commit(&SessionRequest {
+                user: "CTD10",
+                comment: "zone pos only",
+                clock: None,
+            })
+            .expect("commit POS")
+            .written
+            .sesno
+        };
+
+        // 会话 25 -> 26：父容器 ZONE 仅改 ORI（Dabacon ORI 存 3 个欧拉角实数）
+        let ses_ori = {
+            let mut tx = Transaction::open(&db_path, &mut templates)
+                .expect("open tx for ORI")
+                .with_spatial(SpatialPolicy::Off);
+            tx.update(zone, |draft, tpl| {
+                set_attribute(
+                    draft,
+                    tpl,
+                    db1_hash("ORI"),
+                    &DescriptorValue::RealArray(vec![90.0, 0.0, 0.0]),
+                    text_fmt,
+                )?;
+                Ok(())
+            })
+            .expect("update ZONE ORI");
+            tx.commit(&SessionRequest {
+                user: "CTD10",
+                comment: "zone ori only",
+                clock: None,
+            })
+            .expect("commit ORI")
+            .written
+            .sesno
+        };
+
+        // 会话 26 -> 27：父容器 ZONE 仅改 DESC（元数据对照，不得误触发）
+        let ses_desc = {
+            let mut tx = Transaction::open(&db_path, &mut templates)
+                .expect("open tx for DESC")
+                .with_spatial(SpatialPolicy::Off);
+            tx.update(zone, |draft, tpl| {
+                set_attribute(
+                    draft,
+                    tpl,
+                    db1_hash("DESC"),
+                    &DescriptorValue::Text("ct-d10 metadata control".to_owned()),
+                    text_fmt,
+                )?;
+                Ok(())
+            })
+            .expect("update ZONE DESC");
+            tx.commit(&SessionRequest {
+                user: "CTD10",
+                comment: "zone desc only",
+                clock: None,
+            })
+            .expect("commit DESC")
+            .written
+            .sesno
+        };
+
+        let open_at = |sesno: u32| -> Arc<DbSet> {
+            let set = Arc::new(
+                DbSet::with_attlib_file(&tpl_dir.join("attlib.dat")).expect("open attlib"),
+            );
+            set.add_db(DbFilePin {
+                file: db_path.clone(),
+                template: tpl_dir.join("desvir.dat"),
+                db_type: Some("DESI".into()),
+                sesno: Some(sesno),
+            })
+            .expect("pin db");
+            set
+        };
+
+        let unit_types = configured_delivery_unit_types();
+        let eval_descendant_window = |base_sesno: u32, target_sesno: u32, node: RefNo| {
+            let window = e3d_model::increment::collect_window(&db_path, base_sesno, target_sesno)
+                .expect("collect window");
+            // 关键前提：下级节点未直接出现在索引差分候选中，仅父容器 ZONE 在候选中。
+            assert!(
+                !window.diff.changes.iter().any(|c| c.refno() == node),
+                "下级节点 {} 不应出现在 {base_sesno}->{target_sesno} 索引差分中",
+                refno_text(node)
+            );
+            assert!(
+                window.diff.changes.iter().any(|c| c.refno() == zone),
+                "父容器 ZONE 必须出现在 {base_sesno}->{target_sesno} 索引差分中"
+            );
+
+            let base_set = open_at(base_sesno);
+            let target_set = open_at(target_sesno);
+            let ancestors = strict_ancestors_of(&target_set, node);
+            assert!(
+                ancestors.contains(&zone),
+                "严格祖先链必须包含 ZONE"
+            );
+
+            let mut changes = WindowChanges::new();
+            for candidate in &window.diff.changes {
+                let other = candidate.refno();
+                let (in_scope, _) =
+                    ascend(&target_set, other, node, &unit_types).expect("ascend");
+                assert!(!in_scope, "父容器 ZONE 不在子节点子树内");
+                if matches!(candidate, IndexCandidate::Modified { .. })
+                    && ancestors.contains(&other)
+                    && ancestor_placement_changed(&base_set, &target_set, other)
+                        .expect("check ancestor placement")
+                {
+                    let unit_root = resolve_unit_root(&target_set, node, &unit_types)
+                        .expect("resolve unit root")
+                        .map(|(root, _)| root);
+                    changes.push(unit_root, OperationImpact::TransformOnly);
+                }
+            }
+            fold_window(&changes)
+        };
+
+        // 1. ZONE 仅改 POS：下级 EQUI 与 BOX 均折出 Placement（非 Noop），self_impact=None，units_changed=1
+        for node in [equi, child_box] {
+            let (impact, self_impact, changed, touched) = eval_descendant_window(24, ses_pos, node)
+                .expect("ZONE POS change must surface on descendant");
+            assert_eq!(impact, UnitVersionImpact::Placement);
+            assert_ne!(impact, UnitVersionImpact::Noop);
+            assert_eq!(self_impact, None);
+            assert_eq!((changed, touched), (1, 1));
+        }
+
+        // 2. ZONE 仅改 ORI：下级 EQUI 与 BOX 同样折出 Placement（非 Noop）
+        for node in [equi, child_box] {
+            let (impact, self_impact, changed, touched) =
+                eval_descendant_window(ses_pos, ses_ori, node)
+                    .expect("ZONE ORI change must surface on descendant");
+            assert_eq!(impact, UnitVersionImpact::Placement);
+            assert_ne!(impact, UnitVersionImpact::Noop);
+            assert_eq!(self_impact, None);
+            assert_eq!((changed, touched), (1, 1));
+        }
+
+        // 3. ZONE 仅改 DESC：不得误向下级传播版本
+        for node in [equi, child_box] {
+            assert_eq!(
+                eval_descendant_window(ses_ori, ses_desc, node),
+                None,
+                "父容器仅改 DESC 元数据时不得对未动下级产出版本"
+            );
+        }
     }
 }

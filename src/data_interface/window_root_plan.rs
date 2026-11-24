@@ -5028,6 +5028,117 @@ mod tests {
         }
     }
 
+    /// CT-D2（显式 10 名词直击契约）：不依赖循环常量本身，逐一硬编码全部 10 个 Core3D `EVALAT`
+    /// 强制重建排除名词（`POHE` / `POLYHE` / `FLRLAY` / `STRTWR` / `AIDGRO` / `AIDLIN` / `AIDARC` /
+    /// `AIDCIR` / `AIDPOI` / `AIDTEX`），直击 `anchor_noun_exclusion` 返回 `Err` 并全量喂入
+    /// `classify_transform_roots` 断言全部退回 `regen`，同时校验正向对照 `HANDRA` 返回 `Ok(())`
+    /// 且正常进入 `transform`。
+    #[test]
+    fn ct_d2_all_ten_evalat_force_rebuild_nouns_are_explicitly_excluded_and_rejected() {
+        use crate::data_interface::rigid_motion::{
+            CandidateKind, WindowCandidate, classify_transform_roots,
+        };
+
+        const EXPECTED_TEN: [&str; 10] = [
+            "POHE", "POLYHE", "FLRLAY", "STRTWR", "AIDGRO", "AIDLIN", "AIDARC", "AIDCIR",
+            "AIDPOI", "AIDTEX",
+        ];
+        assert_eq!(
+            EVALAT_FORCE_REBUILD_NOUNS.len(),
+            EXPECTED_TEN.len(),
+            "EVALAT_FORCE_REBUILD_NOUNS 数量必须保持全部 10 项"
+        );
+
+        let probe_ref = RefNo::new(24384, 99);
+        for noun in EXPECTED_TEN {
+            let err = anchor_noun_exclusion(probe_ref, noun)
+                .unwrap_err();
+            assert!(
+                err.contains("EVALAT") && err.contains("0x1022C679") && err.contains(noun),
+                "CT-D2: {noun} 拒绝原因应带 EVALAT/0x1022C679/名词，实得: {err}"
+            );
+            let padded_lower = format!("  {}  ", noun.to_ascii_lowercase());
+            assert!(
+                anchor_noun_exclusion(probe_ref, &padded_lower).is_err(),
+                "CT-D2: 小写加空白的 {padded_lower:?} 也必须被拒绝"
+            );
+        }
+        assert_eq!(
+            anchor_noun_exclusion(probe_ref, "HANDRA"),
+            Ok(()),
+            "CT-D2: 正向对照 HANDRA 必须返回 Ok(())"
+        );
+        assert_eq!(
+            anchor_noun_exclusion(probe_ref, " handra "),
+            Ok(()),
+            "CT-D2: 正向对照小写加空白 handra 也必须返回 Ok(())"
+        );
+
+        // 将全部 10 个排除名词作为各自交付单元根的锚点，连同正向对照 HANDRA 一起过 classify_transform_roots。
+        let mut roots = Vec::with_capacity(EXPECTED_TEN.len() + 1);
+        let mut root_ancestors = BTreeMap::new();
+        let mut all = BTreeSet::new();
+        let mut candidates = Vec::with_capacity(EXPECTED_TEN.len() + 1);
+
+        for (idx, noun) in EXPECTED_TEN.iter().enumerate() {
+            let root_id = 100 + idx as u32;
+            roots.push(root(root_id, noun, GenerationRootKind::DeliveryUnit));
+            root_ancestors.insert(r(root_id), vec![r(1)]);
+            all.insert(r(root_id));
+            candidates.push(WindowCandidate {
+                refno: r(root_id),
+                kind: CandidateKind::Anchor {
+                    delta: glam::DMat4::from_translation(glam::DVec3::new(250.0, 0.0, 0.0)),
+                    rigid: anchor_noun_exclusion(RefNo::new(24384, root_id), noun),
+                },
+                chain_t: vec![r(1)],
+                chain_s: Vec::new(),
+            });
+        }
+
+        let handra_id = 200u32;
+        roots.push(root(handra_id, "HANDRA", GenerationRootKind::DeliveryUnit));
+        root_ancestors.insert(r(handra_id), vec![r(1)]);
+        all.insert(r(handra_id));
+        candidates.push(WindowCandidate {
+            refno: r(handra_id),
+            kind: CandidateKind::Anchor {
+                delta: glam::DMat4::from_translation(glam::DVec3::new(250.0, 0.0, 0.0)),
+                rigid: anchor_noun_exclusion(RefNo::new(24384, handra_id), "HANDRA"),
+            },
+            chain_t: vec![r(1)],
+            chain_s: Vec::new(),
+        });
+
+        let out = classify_transform_roots(
+            &roots,
+            &root_ancestors,
+            &all,
+            &all,
+            &BTreeSet::new(),
+            None,
+            &candidates,
+            true,
+        );
+        assert_eq!(
+            out.transform.keys().copied().collect::<Vec<_>>(),
+            vec![r(handra_id)],
+            "10 个 EVALAT 强制重建名词不得走 transform，仅 HANDRA 放行"
+        );
+        let rejected: BTreeMap<RefnoEnum, String> = out.rejected.iter().cloned().collect();
+        assert_eq!(rejected.len(), EXPECTED_TEN.len());
+        for (idx, noun) in EXPECTED_TEN.iter().enumerate() {
+            let root_id = 100 + idx as u32;
+            let reason = rejected
+                .get(&r(root_id))
+                .unwrap_or_else(|| panic!("CT-D2: {noun} (root {root_id}) 必须进入 rejected"));
+            assert!(
+                reason.contains("0x1022C679") && reason.contains(noun),
+                "CT-D2: {noun} rejected 原因不对: {reason}"
+            );
+        }
+    }
+
     /// 合成一条 T 端谱系 `(refno, noun)`（自下而上、不含自身）。
     fn lineage(pairs: &[(u32, &str)]) -> Vec<(RefnoEnum, String)> {
         pairs
