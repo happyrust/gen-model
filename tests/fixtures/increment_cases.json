@@ -1091,6 +1091,21 @@
       ]
     },
     {
+      "id": "INC-H06",
+      "group": "H",
+      "layer": "L2",
+      "title": "断库：日志命中后只停本次 surreal（保存的 child PID）、隔一段时间再起同一数据目录与端口；任务 failed、表行和水位未被抹空、起库后 POST /update/execute 追平 in_sync（T609）",
+      "oracle": [
+        "O3",
+        "O2"
+      ],
+      "status": "has",
+      "stage": "P3",
+      "tests": [
+        "replay:ams8000-db-link-loss-recover"
+      ]
+    },
+    {
       "id": "INC-I01",
       "group": "I",
       "layer": "L2",
@@ -1194,12 +1209,15 @@
       "id": "INC-I06",
       "group": "I",
       "layer": "L2",
-      "title": "e3d.room.lookup 点查 ≤ 100 ms（现值 16–48 ms）。边目标读法已源码钉（FROM $pe<-room_relate、禁 out= 全表扫）；可复跑的计时承载仍欠 2026-11-17 实测钉住：populated 回放 store（ams8000-room-structure-chain 尾部，4567 条 room_relate 边）上对生产同句 `pe:xxx<-room_relate` 边目标查询 60 次采样 min 15.4 / p50 29.1 / p95 41.3 / max 53.6 ms（surreal /sql HTTP 往返含开销，进程内更便宜）——≤100ms 达标；lib 测试钉住边目标索引写法",
+      "title": "e3d.room.lookup 点查 ≤ 100 ms（离线 mem://：索引命中与 HTTP 落盘边查询都量单次并核对房间号；预算门 room_lookup_ms 上限 100，没有点查样本的回放链 required=false 不挡）。边目标读法已源码钉（FROM $pe<-room_relate、禁 out= 全表扫）；populated 回放 store（ams8000-room-structure-chain 尾部，4567 条 room_relate 边）上对生产同句采样 min 15.4 / p50 29.1 / p95 41.3 / max 53.6 ms——≤100ms 达标；lib 测试钉住边目标索引写法",
       "oracle": [
         "O5"
       ],
       "status": "has",
       "tests": [
+        "test:inc_i06_room_lookup_timing",
+        "script:scripts/increment_budget.py",
+        "fixture:tests/fixtures/increment_budget_baseline.json",
         "lib:room_lookup_marks_membership_disabled_instead_of_reusing_the_model_watermark"
       ],
       "issues": [

@@ -53,6 +53,13 @@
       "registry": "INC-I05",
       "note": "冷初始化 / 重启后首次 /model/generate 走「补常驻根」重算；实测 394–1269。只记不判（gate=false）：一根 EQUI/BRAN 的重算随根大小走，700 只是参考值。"
     },
+    "room_lookup_ms": {
+      "baseline_ms": 20,
+      "limit_ms": 100,
+      "required": false,
+      "registry": "INC-I06",
+      "note": "e3d.room.lookup 索引点查（[e3d.room.lookup] elapsed_ms）。计划现值 HTTP 往返 16–48 ms，绝对上限 100。索引命中往往更低，中位数低于基线一半只 WARN。没有点查的回放链没有样本，required=false 不挡。"
+    },
     "task_queue_ms": {
       "baseline_ms": 10,
       "limit_ms": null,

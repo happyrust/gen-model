@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use crate::assertions::{record_identity, refno_u64};
 use crate::case::{Case, ProjectSpec};
+use crate::db_link::{SurrealClaim, restart_surreal_claim, stop_surreal_claim};
 
 pub fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -335,6 +336,12 @@ pub type RoomTables = BTreeMap<&'static str, Vec<RoomRow>>;
 pub struct Service {
     pub child: Child,
     surreal: Child,
+    /// 本次 surreal 的身份。停库 / 起库只认这里记下的 PID，不按进程名去找。
+    surreal_claim: SurrealClaim,
+    surreal_exe: PathBuf,
+    surreal_store: PathBuf,
+    /// 第几次把库拉起来（0 是开局那次）。重启日志用 `surreal-restartN`，不覆盖第一次的日志。
+    surreal_generation: u32,
     base: String,
     surreal_port: u16,
     surreal_ns: String,
@@ -349,6 +356,48 @@ pub struct Service {
     restarts: u32,
     /// 当前日志文件里「这一步开始」的字节位置（`mark_log` 记，重启换了日志文件就归零）。
     log_mark: u64,
+}
+
+/// 起一台 surreal。调用方必须已经决定端口和数据目录；这里不扫描、不按名字结束任何进程。
+fn spawn_surreal(exe: &Path, port: u16, store: &Path, run_dir: &Path, tag: &str) -> Child {
+    let stdout_path = run_dir.join(format!("{tag}.log"));
+    let stderr_path = run_dir.join(format!("{tag}.err"));
+    Command::new(exe)
+        .args(["start", "--user", "root", "--pass", "root", "--bind"])
+        .arg(format!("127.0.0.1:{port}"))
+        .arg(format!("rocksdb:{}", store.display()))
+        .stdout(Stdio::from(
+            fs::File::create(&stdout_path)
+                .unwrap_or_else(|error| panic!("create {}: {error}", stdout_path.display())),
+        ))
+        .stderr(Stdio::from(
+            fs::File::create(&stderr_path)
+                .unwrap_or_else(|error| panic!("create {}: {error}", stderr_path.display())),
+        ))
+        .spawn()
+        .unwrap_or_else(|error| panic!("spawn {}: {error}", exe.display()))
+}
+
+/// 等到这一个子进程开始监听。进程自己退出就立刻失败，不去找另一台 surreal。
+fn wait_surreal(child: &mut Child, port: u16, what: &str) {
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                panic!("[{what}] surreal 还没监听 {port} 就退出了：{status}")
+            }
+            Ok(None) => {}
+            Err(error) => panic!("[{what}] 看 surreal 进程状态失败：{error}"),
+        }
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "[{what}] 60 s 内 surreal {port} 没有起来"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 /// 把仓根 `resource/surreal/*`（普通文件）拷进 `<run_dir>/resource/surreal`，在 spawn 服务之前调。
@@ -444,28 +493,15 @@ impl Service {
         surreal_port: u16,
         extra_env: &BTreeMap<String, String>,
     ) -> Self {
-        // 一次性 rocksdb surreal：库目录在运行目录里，跑完就是废纸。
+        // 一次性 rocksdb surreal：库目录在运行目录里，跑完就是废纸。只保留这个子进程的句柄。
         let store = run_dir.join("store");
-        let surreal = Command::new(&env.surreal_exe)
-            .args(["start", "--user", "root", "--pass", "root", "--bind"])
-            .arg(format!("127.0.0.1:{surreal_port}"))
-            .arg(format!("rocksdb:{}", store.display()))
-            .stdout(Stdio::from(
-                fs::File::create(run_dir.join("surreal.log")).expect("surreal log"),
-            ))
-            .stderr(Stdio::from(
-                fs::File::create(run_dir.join("surreal.err")).expect("surreal err"),
-            ))
-            .spawn()
-            .unwrap_or_else(|e| panic!("spawn {}: {e}", env.surreal_exe.display()));
-        let started = Instant::now();
-        while std::net::TcpStream::connect(("127.0.0.1", surreal_port)).is_err() {
-            assert!(
-                started.elapsed() < Duration::from_secs(60),
-                "60 s 内 surreal {surreal_port} 没有起来"
-            );
-            std::thread::sleep(Duration::from_millis(500));
-        }
+        let mut surreal = spawn_surreal(&env.surreal_exe, surreal_port, &store, run_dir, "surreal");
+        wait_surreal(&mut surreal, surreal_port, "起库");
+        let surreal_pid = surreal.id();
+        assert!(
+            surreal_pid != 0,
+            "surreal 子进程 PID 是 0，拒绝按进程名去找（那样会误伤本机别的 surreal）"
+        );
 
         // 服务以运行目录为 CWD，连库时按 CWD 找 `resource/surreal`：脚本得在 spawn 之前就位。
         stage_surreal_scripts(&repo(), run_dir);
@@ -483,6 +519,15 @@ impl Service {
         Self {
             child,
             surreal,
+            surreal_claim: SurrealClaim {
+                pid: surreal_pid,
+                data_dir: store.display().to_string(),
+                port: surreal_port,
+                running: true,
+            },
+            surreal_exe: env.surreal_exe.clone(),
+            surreal_store: store,
+            surreal_generation: 0,
             surreal_port,
             surreal_ns: config_value("surreal_ns"),
             surreal_db: config_value("project_name"),
@@ -549,6 +594,64 @@ impl Service {
             }
             std::thread::sleep(Duration::from_millis(200));
         }
+    }
+
+    /// 停掉**本次**启动的 surreal。只对保存的 child 句柄 `kill`，并且先核对句柄上的 PID 仍是启动时记下的那一个。
+    /// 不按映像名或端口去找别的进程。数据目录和端口留着，给 [`Self::restart_owned_surreal`] 用。
+    pub fn stop_owned_surreal(&mut self, what: &str) {
+        let actual = self.surreal.id();
+        self.surreal_claim =
+            stop_surreal_claim(&self.surreal_claim, Some(actual)).unwrap_or_else(|error| {
+                panic!("[{what}] 拒绝停库：{error}")
+            });
+        let _ = self.surreal.kill();
+        let _ = self.surreal.wait();
+        eprintln!(
+            "  [{what}] 已停本次 surreal pid={}（数据目录 {}，端口 {}）",
+            self.surreal_claim.pid, self.surreal_claim.data_dir, self.surreal_claim.port
+        );
+    }
+
+    /// 用启动时的同一个数据目录和端口再拉起一台 surreal，并记下新的 child PID。
+    pub fn restart_owned_surreal(&mut self, what: &str) {
+        self.surreal_generation += 1;
+        let tag = format!("surreal-restart{}", self.surreal_generation);
+        let mut child = spawn_surreal(
+            &self.surreal_exe,
+            self.surreal_port,
+            &self.surreal_store,
+            &self.run_dir,
+            &tag,
+        );
+        let new_pid = child.id();
+        if new_pid == 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("[{what}] 新 surreal 的 PID 是 0，拒绝把它当成拉起成功");
+        }
+        let data_dir = self.surreal_store.display().to_string();
+        assert_eq!(
+            data_dir, self.surreal_claim.data_dir,
+            "[{what}] 重启 surreal 换了数据目录"
+        );
+        assert_eq!(
+            self.surreal_port, self.surreal_claim.port,
+            "[{what}] 重启 surreal 换了端口"
+        );
+        match restart_surreal_claim(&self.surreal_claim, new_pid) {
+            Ok(claim) => self.surreal_claim = claim,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("[{what}] 拒绝起库：{error}");
+            }
+        }
+        wait_surreal(&mut child, self.surreal_port, what);
+        self.surreal = child;
+        eprintln!(
+            "  [{what}] 已重新拉起 surreal pid={}（数据目录 {}，端口 {}）",
+            self.surreal_claim.pid, self.surreal_claim.data_dir, self.surreal_claim.port
+        );
     }
 
     /// 停服务（surreal 不动，库是持久的）。配 [`Self::start_again`] 用：停着的时候推文件，再拉起来。
@@ -1522,7 +1625,7 @@ impl Service {
 
 impl Drop for Service {
     fn drop(&mut self) {
-        // 只杀自己起的两个子进程（按句柄），不按名字杀；先服务后库。
+        // 只杀自己起的两个子进程（按句柄），不按名字杀；先服务后库。库若已按 PID 停过，这次 kill 落在已退出的句柄上，无效果。
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = self.surreal.kill();

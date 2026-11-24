@@ -5,9 +5,9 @@
 #   常用：-SkipLib（跳过 3500 条单测）、-ReplayOnly、-NoShadowRoot（影子根不存在也不造，回放只跑自测+skip）
 #
 # 顺序：登记表钉 → pml 契约 → lib → 回放。回放层：
-#   - $env:AIOS_REPLAY_PROJECT_ROOT 已指影子根 → 14 条独立 #[ignore] 回放链实跑（--include-ignored，约 30 分钟，含预算门）；
+#   - $env:AIOS_REPLAY_PROJECT_ROOT 已指影子根 → 15 条独立 #[ignore] 回放链实跑（--include-ignored，约 30 分钟，含预算门）；
 #   - 未设且本机有 D:\AVEVA\Projects\E3D3.1 → 自动在 _runs\l2-<用户名>\shadowroot 造一份（幂等、硬链接，不动真工程）；
-#   - 造不了或 -NoShadowRoot → 不带 --include-ignored，只跑 harness 自测，14 条回放用例显式记 ignored 不算红。
+#   - 造不了或 -NoShadowRoot → 不带 --include-ignored，只跑 harness 自测，15 条回放用例显式记 ignored 不算红。
 # 出口码：0 全过；非 0 有红。
 
 [CmdletBinding()]

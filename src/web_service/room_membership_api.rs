@@ -349,6 +349,40 @@ fn panel_rooms_sql(panel_keys: &[String]) -> String {
     )
 }
 
+/// `GET /api/v1/element/rooms` 落盘读口的一条边（自身 ∪ 全部后代，尚未按房间归并）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DurableRoomEdgeHit {
+    /// 面板，`a_b`。
+    pub panel: String,
+    pub room_num: String,
+    /// 边挂在谁身上（问的构件或某个后代），`a_b`。
+    pub holder: String,
+    pub inside_count: Option<u8>,
+    pub center_dist: Option<f32>,
+}
+
+/// 落盘形态点查：与 [`read_edges_on`] 同一条 SQL（`inst_relate.anc` 找后代，再按边目标读 `room_relate`）。
+///
+/// `refno` 接受 `a/b` 或 `a_b`。这是 HTTP `GET /api/v1/element/rooms` 落到库上的那一步，不含树服务与房间名。
+pub async fn lookup_durable_room_edges(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+    refno: &str,
+) -> Result<Vec<DurableRoomEdgeHit>> {
+    let parsed = RefU64::from_str(refno)
+        .map_err(|_| anyhow!("refno 格式非法（应为 a/b 或 a_b）: {refno}"))?;
+    let edges = read_edges_on(db, RefnoEnum::from(parsed)).await?;
+    Ok(edges
+        .into_iter()
+        .map(|edge| DurableRoomEdgeHit {
+            panel: edge.panel.to_string(),
+            room_num: edge.room_num,
+            holder: edge.holder.to_string(),
+            inside_count: edge.inside_count,
+            center_dist: edge.center_dist,
+        })
+        .collect())
+}
+
 /// 从库上读一个构件的全部归属边（落盘形态）。`room` 留给 [`resolve_room`] 填。
 async fn read_edges_on(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,

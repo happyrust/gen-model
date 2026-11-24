@@ -343,6 +343,21 @@ pub struct Step {
     /// 「一半」的位置用延时钩撑开（`service_env` 里的 `AIOS_TEST_DELAY_BEFORE_FROZEN_VERIFY` 之类）。
     #[serde(default)]
     pub kill_on_log: Option<String>,
+    /// 日志出现这一句时，停掉**本次**回放启动的 surreal（只按 harness 保存的 child PID），
+    /// 隔 [`Self::restart_surreal_after_ms`] 毫秒后用同一数据目录与端口再拉起。杀的是库，不是服务。
+    /// 与 `kill_on_log` 互斥。成对、时限和断库链断言见 [`db_link_fault_error`]。
+    #[serde(default)]
+    pub stop_surreal_on_log: Option<String>,
+    /// 停库后隔多少毫秒再起。必须与 `stop_surreal_on_log` 成对，且在 1..=180000。
+    #[serde(default)]
+    pub restart_surreal_after_ms: Option<u64>,
+    /// 库重新起来之后，这些表还得有行、这些水位不得被抹空。
+    /// 整库初始化中途停库时水位还没盖上，改看 [`DbNotWiped::expect_writing`]。
+    #[serde(default)]
+    pub db_not_wiped: Option<DbNotWiped>,
+    /// 起库之后打一枪 `POST /api/v1/update/execute`（只勾选本库），再等三水位追平到这一步的 `to`。
+    #[serde(default)]
+    pub execute_then_in_sync: bool,
     /// 窗口规划那一行（`window_root_plan::plan_totals_line`，在 `result.warnings` 里）按字段比，只比写了的键：
     /// `candidates` / `added` / `modified` / `deleted` / `rolled_up` / `unchanged` / `no_model` / `metadata_only` /
     /// `unread_attribute` / `cache_stamp` / `unresolved` / `cascades` / `regen` / `remove` / `derived`。
@@ -375,6 +390,25 @@ pub struct Step {
     /// （几分钟），挑关键的步开；`init` 上和不等主库水位的步上不能开（[`fresh_init_step_problems`]）。
     #[serde(default)]
     pub rooms_equal_fresh_init: bool,
+}
+
+/// 断库之后「没清库」的断言。表名和水位键只能是标识符，harness 会把它们拼进只读 SurrealQL。
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct DbNotWiped {
+    /// `SELECT count() FROM <表> GROUP ALL` 必须 ≥ `min_rows`（缺省 1）。
+    pub tables: Vec<String>,
+    #[serde(default)]
+    pub min_rows: Option<u64>,
+    /// `dbnum_watermark:{本库}` 上这些键必须是 ≥ `watermark_floor`（缺省 1）的数。
+    /// 初始化中途失败时收尾还没写水位，可以留空，但那时必须开 [`Self::expect_writing`]。
+    #[serde(default)]
+    pub watermarks: Vec<String>,
+    #[serde(default)]
+    pub watermark_floor: Option<i64>,
+    /// 写入标记 `dbnum_write_state:{本库}.status` 必须仍是 `writing`：初始化被断库打断时
+    /// 收尾那一笔不发，清库也不会把这一行删掉。
+    #[serde(default)]
+    pub expect_writing: bool,
 }
 
 /// `/health` 里一格的期望。`path` 是 JSON 指针（如 `/model_root_backoff/backing_off`）。四种判法写一种：
@@ -604,6 +638,118 @@ pub fn check_companions(case: &Case) {
     }
 }
 
+fn sql_ident(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {
+            chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        }
+        _ => false,
+    }
+}
+
+/// 断库开关不合法时的原因。`init` 或某一步可以挂，不能两处都挂。
+/// 挂上的那一处要成对写停、起，并带上「任务 failed、没清库、起库后人工执行追平」。
+///
+/// 停在整库初始化上（`init`）才打得到 ADR-104 包住的那条路。增量窗口在飞时不与探活竞速。
+pub fn db_link_fault_error(case: &Case) -> Result<(), String> {
+    let init_stops = case
+        .init
+        .as_ref()
+        .is_some_and(|step| step.stop_surreal_on_log.is_some());
+    if let Some(init) = &case.init {
+        check_fault_site("init", init)?;
+    }
+    let mut step_stops = false;
+    for step in &case.steps {
+        if step.stop_surreal_on_log.is_some() {
+            step_stops = true;
+        }
+        check_fault_site(&format!("步 {}", step.to), step)?;
+    }
+    if init_stops && step_stops {
+        return Err("断库只能挂在 init 或某一步，不能两处都挂".into());
+    }
+    if init_stops && !case.companions.is_empty() {
+        return Err("init 停库的用例不能带伙伴库".into());
+    }
+    Ok(())
+}
+
+fn check_fault_site(label: &str, step: &Step) -> Result<(), String> {
+    match (&step.stop_surreal_on_log, step.restart_surreal_after_ms) {
+        (None, None) => {
+            if step.execute_then_in_sync {
+                return Err(format!(
+                    "{label} 开了 execute_then_in_sync，但没有 stop_surreal_on_log"
+                ));
+            }
+            if step.db_not_wiped.is_some() {
+                return Err(format!(
+                    "{label} 写了 db_not_wiped，但没有 stop_surreal_on_log"
+                ));
+            }
+            Ok(())
+        }
+        (Some(needle), Some(ms)) => {
+            if needle.trim().is_empty() {
+                return Err(format!("{label} 的 stop_surreal_on_log 是空的"));
+            }
+            if !(1..=180_000).contains(&ms) {
+                return Err(format!(
+                    "{label} 的 restart_surreal_after_ms 必须在 1..=180000，现在是 {ms}"
+                ));
+            }
+            if step.kill_on_log.is_some() {
+                return Err(format!(
+                    "{label} 不能同时 kill_on_log（杀服务）和 stop_surreal_on_log（停库）"
+                ));
+            }
+            if step.push_while_down || step.hold_primary {
+                return Err(format!(
+                    "{label} 的停库要发生在服务还活着、文件已经就位的时候"
+                ));
+            }
+            if step.task_state.as_deref() != Some("failed") {
+                return Err(format!("{label} 断库后的 task_state 必须是 failed"));
+            }
+            if !step.execute_then_in_sync {
+                return Err(format!(
+                    "{label} 断库链要在起库后人工执行追平（execute_then_in_sync）"
+                ));
+            }
+            let Some(guard) = &step.db_not_wiped else {
+                return Err(format!("{label} 断库链要声明 db_not_wiped"));
+            };
+            if guard.tables.is_empty() {
+                return Err(format!("{label} 的 db_not_wiped 至少要有一张表"));
+            }
+            if guard.watermarks.is_empty() && !guard.expect_writing {
+                return Err(format!(
+                    "{label} 的 db_not_wiped 要有水位，或声明 expect_writing（初始化失败时水位还没盖上）"
+                ));
+            }
+            for name in guard.tables.iter().chain(guard.watermarks.iter()) {
+                if !sql_ident(name) {
+                    return Err(format!(
+                        "{label} 的 db_not_wiped 名字 {name:?} 不是 SurrealQL 标识符"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        _ => Err(format!(
+            "{label} 的 stop_surreal_on_log 与 restart_surreal_after_ms 必须成对出现"
+        )),
+    }
+}
+
+pub fn check_db_link_fault(case: &Case) {
+    if let Err(error) = db_link_fault_error(case) {
+        panic!("用例 {} 的断库开关不合法：{error}", case.name);
+    }
+}
+
 /// `rooms_equal_fresh_init` 只能开在「推文件、等主库三水位到 `to`」的步上：对拍要把工作文件重置到这一步的时刻再
 /// 初始化一遍，那个时刻得是一个完整的会话。`init` 本身就是初始化，没有可比的；半截、赛跑、主库不动、
 /// 预期失败 / 停跑的步，库停在哪里不由 `to` 决定。回写错的地方（空 = 没写错）；[`load_cases`] 载入时就报，不等跑到那一步。
@@ -699,6 +845,7 @@ pub fn load_cases() -> Vec<Case> {
         let mut case: Case = serde_json::from_str(&text)
             .unwrap_or_else(|e| panic!("用例 {} 解不开：{e}", path.display()));
         check_companions(&case);
+        check_db_link_fault(&case);
         let misplaced = fresh_init_step_problems(&case);
         assert!(
             misplaced.is_empty(),

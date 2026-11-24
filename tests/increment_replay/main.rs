@@ -14,7 +14,7 @@
 //! - 仓根 `DbOption.toml`（本机开发配置，模板 / 资产路径从它来）。
 //!
 //! 跑法：
-//! - 仅编译与自测（CI / 无影子根）：`cargo test --test increment_replay`（14 条回放用例显式记 `ignored`）；
+//! - 仅编译与自测（CI / 无影子根）：`cargo test --test increment_replay`（15 条回放用例显式记 `ignored`）；
 //! - 本机全量回放：`cargo test --test increment_replay -- --include-ignored --nocapture --test-threads=1`；
 //! - 只跑单条：`cargo test --test increment_replay <test_name> -- --include-ignored --nocapture`
 //!   （亦兼容旧环境变量 `AIOS_REPLAY_CASE=<name>`）。
@@ -22,6 +22,7 @@
 
 mod assertions;
 mod case;
+mod db_link;
 mod harness;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,14 +33,14 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::assertions::{
-    assert_catalogue_reconcile, assert_companion_tasks, assert_operator_surface,
-    assert_rebuild_parity, assert_room_edges, assert_step, assert_task_history,
-    check_increment_budget, check_rvm_compare, compare_with_stash, health_and_log_problems,
-    parse_plan_totals, records_differ, restart_parity, room_tables_differ,
+    assert_catalogue_reconcile, assert_companion_tasks, assert_db_link_recovered,
+    assert_operator_surface, assert_rebuild_parity, assert_room_edges, assert_step,
+    assert_task_history, check_increment_budget, check_rvm_compare, compare_with_stash,
+    health_and_log_problems, parse_plan_totals, records_differ, restart_parity, room_tables_differ,
 };
 use crate::case::{
-    Case, Step, check_companions, companion_args, companion_of, fresh_init_step_problems,
-    known_red_allowed, load_cases, unknown_keys, watch_list,
+    Case, Step, check_companions, check_db_link_fault, companion_args, companion_of,
+    fresh_init_step_problems, known_red_allowed, load_cases, unknown_keys, watch_list,
 };
 use crate::harness::{
     Env, RoomRow, RoomTables, Service, data_batch_still_closing_from_tasks, derive_config,
@@ -156,28 +157,6 @@ fn run_case(env: &Env, case: &Case) {
         );
         std::thread::sleep(Duration::from_millis(1000));
     }
-    service.wait_in_sync(case.dbnum, case.start, Duration::from_secs(600), "init");
-    for companion in &case.companions {
-        if companion.non_desi {
-            eprintln!(
-                "  [init] 非 DESI 伙伴库 {} 已就位在会话 {}（跳过 DESI 三水位等待）",
-                companion.dbnum, companion.start
-            );
-            continue;
-        }
-        service.wait_in_sync(
-            companion.dbnum,
-            companion.start,
-            Duration::from_secs(600),
-            &format!("init 伙伴库 {}", companion.dbnum),
-        );
-    }
-    // 前置状态（`seed`）：只在这里造得了的东西——库级目录落款只有真跑过整库生成才会写，
-    // 而「落后」要一个钉在旧会话上的落款。写在 init 断言之前，断言块就在同一拍里等对账。
-    for sql in &case.seed {
-        let rows = service.store_rows(sql);
-        eprintln!("  [seed] {sql} → {} 行", rows.len());
-    }
     let mut stash: BTreeMap<(u32, String), Vec<Value>> = BTreeMap::new();
     let stash_after = |service: &Service,
                        stash: &mut BTreeMap<(u32, String), Vec<Value>>,
@@ -195,10 +174,55 @@ fn run_case(env: &Env, case: &Case) {
             stash.insert((at, root.clone()), items);
         }
     };
-    if let Some(init_checks) = &case.init {
-        assert_step(&mut service, case, init_checks, "init");
-        // `init` 里的 `stash_records` 按起点会话存：给后面「改了又改回去」的对拍当基线。
-        stash_after(&service, &mut stash, case.start, init_checks, "init");
+    // 整库初始化中途停库（ADR-104 包住的那条路）。增量窗口在飞时不与探活竞速，
+    // 停在冻结复核前只会干等到库回来再成功。整份 stdout 都扫：这一句可能早于 /health。
+    let init_outage = case
+        .init
+        .as_ref()
+        .is_some_and(|step| step.stop_surreal_on_log.is_some());
+    if init_outage {
+        let step = case.init.as_ref().expect("init 断库");
+        let needle = step
+            .stop_surreal_on_log
+            .as_deref()
+            .expect("断库开关成对，load_cases 已查过");
+        let wait_ms = step
+            .restart_surreal_after_ms
+            .expect("断库开关成对，load_cases 已查过");
+        let line = service.wait_for_log_line(needle, Duration::from_secs(600), "init 停库");
+        eprintln!("  [stop_surreal_on_log] {line}");
+        service.stop_owned_surreal("断库");
+        std::thread::sleep(Duration::from_millis(wait_ms));
+        service.restart_owned_surreal("起库");
+        assert_db_link_recovered(&mut service, case, step, "init");
+    } else {
+        service.wait_in_sync(case.dbnum, case.start, Duration::from_secs(600), "init");
+        for companion in &case.companions {
+            if companion.non_desi {
+                eprintln!(
+                    "  [init] 非 DESI 伙伴库 {} 已就位在会话 {}（跳过 DESI 三水位等待）",
+                    companion.dbnum, companion.start
+                );
+                continue;
+            }
+            service.wait_in_sync(
+                companion.dbnum,
+                companion.start,
+                Duration::from_secs(600),
+                &format!("init 伙伴库 {}", companion.dbnum),
+            );
+        }
+        // 前置状态（`seed`）：只在这里造得了的东西——库级目录落款只有真跑过整库生成才会写，
+        // 而「落后」要一个钉在旧会话上的落款。写在 init 断言之前，断言块就在同一拍里等对账。
+        for sql in &case.seed {
+            let rows = service.store_rows(sql);
+            eprintln!("  [seed] {sql} → {} 行", rows.len());
+        }
+        if let Some(init_checks) = &case.init {
+            assert_step(&mut service, case, init_checks, "init");
+            // `init` 里的 `stash_records` 按起点会话存：给后面「改了又改回去」的对拍当基线。
+            stash_after(&service, &mut stash, case.start, init_checks, "init");
+        }
     }
 
     // 3. 逐步回放。
@@ -301,6 +325,24 @@ fn run_case(env: &Env, case: &Case) {
                 eprintln!("  [kill_on_log] {line}");
                 service.restart("一窗做到一半杀进程");
             }
+            if let Some(needle) = &step.stop_surreal_on_log {
+                let wait_ms = step
+                    .restart_surreal_after_ms
+                    .expect("断库开关成对，load_cases 已查过");
+                let line = service
+                    .wait_for_log_after_mark(needle, Duration::from_secs(180), "stop_surreal_on_log")
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "[step → {}] 180 s 内日志里没出现「{needle}」，停不到库；日志 {}",
+                            step.to,
+                            service.stdout_path.display()
+                        )
+                    });
+                eprintln!("  [stop_surreal_on_log] {line}");
+                service.stop_owned_surreal("断库");
+                std::thread::sleep(Duration::from_millis(wait_ms));
+                service.restart_owned_surreal("起库");
+            }
         }
         if step.no_wait {
             continue;
@@ -375,6 +417,10 @@ fn run_case(env: &Env, case: &Case) {
             format!("step → {}", step.to)
         };
         let timeout = Duration::from_secs(step.timeout_secs.unwrap_or(180));
+        if step.stop_surreal_on_log.is_some() {
+            assert_db_link_recovered(&mut service, case, step, &what);
+            continue;
+        }
         if let Some(stay) = step.expect_model_sesno_stay {
             // 预期失败的那一窗不能等三水位（它们不该追上来）：等任务落终态，然后只判 model_sesno 没被推。
             let deadline = Instant::now() + timeout;
@@ -694,6 +740,7 @@ fn load_named_case(file: &str) -> Case {
     let mut case: Case = serde_json::from_str(&text)
         .unwrap_or_else(|e| panic!("用例 {} 解不开：{e}", path.display()));
     check_companions(&case);
+    check_db_link_fault(&case);
     let misplaced = fresh_init_step_problems(&case);
     assert!(
         misplaced.is_empty(),
@@ -759,6 +806,7 @@ replay_cases! {
     replay_ams7997_plan_chain => "ams7997-plan-chain.json",
     replay_ams8000_catalogue_out_of_scope => "ams8000-catalogue-out-of-scope.json",
     replay_ams8000_catalogue_stamp_only => "ams8000-catalogue-stamp-only.json",
+    replay_ams8000_db_link_loss_recover => "ams8000-db-link-loss-recover.json",
     replay_ams8000_equi_data_fail_park => "ams8000-equi-data-fail-park.json",
     replay_ams8000_equi_fail_inject => "ams8000-equi-fail-inject.json",
     replay_ams8000_equi_move_chain => "ams8000-equi-move-chain.json",

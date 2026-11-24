@@ -1,6 +1,6 @@
 # 模型增量更新 · 自动化测试套件导览
 
-> 状态快照：2026-11-24。登记表 96 条 = `has` 93 / `corpus` 2（INC-C07/E04，Paragon 语料）/ `wontfix` 1（INC-B07，已决关单）——`partial`/`todo` 双清零；`has` 守门拆账（按最高门互斥，`python scripts/increment_cases_report.py --summary`）：**CI 自动守门 74（79.6%）/ 本机影子根 14（15.1%）/ 本机真数据 5（5.4%）/ 仅手工证据 0**（可叠加命中：CI 74、影子根 30、真数据 6、手工/证据 10）。
+> 状态快照：2026-11-24。登记表 97 条 = `has` 93 / `partial` 1（INC-H06，断库恢复链，待本机影子根实跑）/ `corpus` 2（INC-C07/E04，Paragon 语料）/ `wontfix` 1（INC-B07，已决关单）——`todo` 清零；`has` 守门拆账（按最高门互斥，`python scripts/increment_cases_report.py --summary`，不含这条 partial）：**CI 自动守门 74（79.6%）/ 本机影子根 14（15.1%）/ 本机真数据 5（5.4%）/ 仅手工证据 0**（可叠加命中：CI 74、影子根 30、真数据 6、手工/证据 10）。
 > 权威数据源：`tests/fixtures/increment_cases.json`（登记表本体）、`tests/increment_replay/cases/*.json`（L2 用例）、`tests/fixtures/increment_budget_baseline.json`（预算基线）。
 > 分层与裁判的原始定义：`docs/plans/2026-10-25-incremental-update-automated-test-suite-plan.md`；收口规格：`docs/plans/2026-11-16-increment-test-completion-spec.md`。
 
@@ -21,7 +21,7 @@ scripts\nightly-local.ps1          # lib + registry + pml 契约 + 全量 L2 回
 | L0 PML 契约 | `cd pml_increment_contract; cargo test; cd ..` | 无 | PR/CI 必挡（独立 crate，秒级，17 断言） |
 | L1 离线夹具 | `cargo test --test pipe26229_increment --test equi_increment --test hvac_bran_increment --test ctray_increment --test model_impact --test increment_edge_cases --test increment_c3_and_room_e2e --test db8000_two_delete_fixture --test db_session_fixture_selfcheck --test db8000_session_pairs` | 无 | PR/CI 必挡（含新增 `increment_edge_cases` 11 条离线边界契约与 `increment_c3_and_room_e2e` 10 条 C3-1/2/3/5 落库回收及 CT-D8 房间增量离线端到端用例；CI job `offline-increment-regression`） |
 | L2 回放（CI 保编译/自测） | `cargo test --test increment_replay` | 无 | PR/CI 必挡：默认显示 `15 passed; 14 ignored`（含 `DECLARED` 与 `cases/*.json` 一致性钉；保编译不假绿） |
-| L2 回放（本机全量） | `cargo test --test increment_replay -- --include-ignored --test-threads=1` | `AIOS_REPLAY_PROJECT_ROOT=<影子工程根>` + 仓根 `DbOption.toml` | 本机 nightly 必绿；14 条独立 `#[ignore]` 用例实跑，缺 `AIOS_REPLAY_PROJECT_ROOT` 显式 `panic!` |
+| L2 回放（本机全量） | `cargo test --test increment_replay -- --include-ignored --test-threads=1` | `AIOS_REPLAY_PROJECT_ROOT=<影子工程根>` + 仓根 `DbOption.toml` | 本机 nightly 必绿；15 条独立 `#[ignore]` 用例实跑，缺 `AIOS_REPLAY_PROJECT_ROOT` 显式 `panic!` |
 | L2 单案直跑 | `cargo test --test increment_replay replay_<case> -- --include-ignored --exact` | 同上 | 开发用（亦兼容 `AIOS_REPLAY_CASE=<name>`；缺 `AIOS_REPLAY_PROJECT_ROOT` 显式 `panic!`） |
 | 预算门 | `python scripts/increment_budget.py collect <run_dir> --check` | 跑过 L2 的运行目录 | 用例 JSON 里 `budget_gate:true` 的链自动挂 |
 | core3d 对账报告 | `cargo test --lib -- --ignored report_noun --nocapture` | 语料 | 报告轨，不挡门 |
@@ -119,7 +119,7 @@ main.rs::run_case
 
 ## 3. 已覆盖的情况
 
-### 3.1 L2 回放链（14 条独立 `#[ignore]` 用例，全绿）
+### 3.1 L2 回放链（15 条独立 `#[ignore]` 用例；断库恢复链待本机影子根实跑）
 
 | 用例 | 库 | 台账 | 登记项 | 演的是什么 |
 |---|---|---|---|---|
@@ -137,11 +137,12 @@ main.rs::run_case
 | db8000-two-delete | 8000 | init→24，2 步 | B01 I01/02/04/05 J01/02 | issue-019 父子跨会话删除净窗口=终态；链尾 /update/execute 回执形状 + /health 目录格 |
 | amssys-sys-batch | 8191 SYST | init→1455，1 步 | I03 | 真 SYST 库 1455→1456 一窗一改 DBMDAT（R4 补齐 `unit_count=0` 与 `warnings_contain` 断言）：620/736ms ≤2000 入 sys_batch_ms 门；顺带钉住 meta 覆盖门早退 |
 | t4-whole-library-retry-limit | 8000 | init→725，2 步 | GH-170 | seed 整库重试上限场景（hold_primary + 注入） |
+| ams8000-db-link-loss-recover | 8000 | init→725，2 步 | H06 | 727 日志命中后只停本次 surreal，隔 20s 再起同一数据目录与端口；任务 failed、表与水位未被抹空，起库后 execute 追平（T609，登记 partial，待本机实跑） |
 
-### 3.2 登记表 96 条（按组，status 全量与守门拆账）
+### 3.2 登记表 97 条（按组，status 全量与守门拆账）
 
-**守门位置拆账（2026-11-24，`python scripts/increment_cases_report.py --summary`）**：
-- 总账：96 条 = `has` 93 / `partial` 0 / `todo` 0 / `corpus` 2 / `wontfix` 1（有承载占 97%；待落地段 `P2:11 P3:4 P5:2`）；
+**守门位置拆账（2026-11-24，`python scripts/increment_cases_report.py --summary`；INC-H06 为新增 partial，未计入下面 93 条 has 拆账）**：
+- 总账：97 条 = `has` 93 / `partial` 1 / `todo` 0 / `corpus` 2 / `wontfix` 1（有承载 94/97；待落地段在原 `P2:11 P3:4 P5:2` 上另加 INC-H06 的 P3）；
 - `has` 按最高自动守门位置互斥拆账（93 条）：**CI 自动守门 74（79.6%，151 条引用）** / **本机影子根 14（15.1%，无 CI 承载）** / **本机真数据 5（5.4%，无 CI/影子根承载）** / **仅手工证据 0（0.0%）**；
 - 可叠加命中：CI 74、影子根 30、真数据 6、手工/证据 10。
 - **L1 离线边界契约集（`tests/increment_edge_cases.rs`，11 条全绿，零外部依赖）**：覆盖 CT-S4 删后同名重建、CT-A1/A2 元数据门与 DCHC=0 读属性/混合属性升级、CT-S3 同窗折抵与祖先删除下传（2 条）、CT-A3 操作级刚体/BFORI/点容器与根级排除/幂等闸（2 条）、CT-W3 仅戳扫库 30% 比例护栏净扣、CT-C4 非 DESI 路由/无几何入口门/队列隔离、CT-S6 成员增删与重排 `primaryList` 门控、C2/R2 XGEOMETRY 五态边界与带环反向引用级联、CT-S5 跨单元改挂双端归根与删除覆盖缺口审计；已通过 `test:increment_edge_cases` 挂接到 18 条对应 `INC-*` 条目（其中 `INC-C03` / `INC-C04` 同步获得 CI 自动守门，CI 互斥覆盖由 70 升至 72）。

@@ -1,0 +1,23 @@
+{
+  "name": "ams8000-db-link-loss-recover",
+  "registry": ["INC-H06"],
+  "_doc": "specs/043 T609 / ADR-104。停库必须打在整库初始化（initialize_dbnum_baseline_in → bounded_by_link）上。增量窗口的 stage_apply 不与探活竞速（计划写明不包 execute_frozen_batch）；常驻探活每 5 秒一次、每次 4 秒为限、连续 3 次没回才判断开，T004 实测停库后约 20–24 秒任务才 failed。旧钩子「[测试钩] 窗口右端 727」在冻结源复核之前，只停 20 秒，同一条 stage_apply 干等重连后成功。现在：文件先放到 725，服务做首次初始化；日志出现「dbnum=8000 初始化模型生成开始」（写入标记已经落成 writing，属性 lane 已在并行写）时只停本次 surreal，隔 60 秒（盖过判断开和 5 秒宽限，任务先 failed 再起库）用同一数据目录和端口拉起。判：任务 failed 且回执含「库连接已断」；没走清库出口；pe 还有行；dbnum_write_state 仍是 writing；POST /api/v1/update/execute 只勾选 8000，等落定后三水位追平 725。",
+  "dbnum": 8000,
+  "db_file": "AvevaMarineSample/ams000/ams8000_0001",
+  "fixture_dir": "tests/fixtures/sessions/ams8000-equi-move-chain",
+  "start": 725,
+  "init": {
+    "to": 725,
+    "stop_surreal_on_log": "dbnum=8000 初始化模型生成开始",
+    "restart_surreal_after_ms": 60000,
+    "task_state": "failed",
+    "timeout_secs": 600,
+    "db_not_wiped": {
+      "tables": ["pe"],
+      "min_rows": 1,
+      "expect_writing": true
+    },
+    "execute_then_in_sync": true
+  },
+  "steps": []
+}

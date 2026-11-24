@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""增量性能预算（计划 2026-10-25 §5.4 / INC-I01 I02 I04 I05）：从一次 L2 回放运行目录里把服务日志解成
+"""增量性能预算（计划 2026-10-25 §5.4 / INC-I01 I02 I04 I05 I06）：从一次 L2 回放运行目录里把服务日志解成
 `{metric, value_ms, …}` 样本，写成 `output/increment-budget/<case>-<stamp>.json`；再拿基线文件对：
 「中位数超基线 50 % 或最大值超绝对上限即红；中位数低于基线 50 % 打 WARN（可能是没干活）」。
 基线里 `required` 的指标一个样本都没采到也是红——多半是服务日志改了格式、这里的正则没跟上，门不能因为没量到就
@@ -21,6 +21,8 @@
                           没有 `[准备模型数据源] … roots=[这根]` 的那些（凭证命中也有 `[模型后台任务开始]`，
                           只有真要算的才开数据源）；
 - `generate_rebuild_ms`   有后台任务的（补常驻根 / 真生成），只记不判（基线里 `"gate": false`）。
+- `room_lookup_ms`        `e3d.room.lookup` 索引点查（INC-I06）：`[e3d.room.lookup] refno=… memberships=N elapsed_ms=…`。
+                          样本带 `refno` 与 `memberships`。没有点查的回放链没有样本，基线里 `required: false`。
 - `room_topology_ms`      每窗房间拓扑重算 `[ams-phase] phase=room_topology ... elapsed_ms`（只收非 `cached=true` 的
                           真重算；ams7997 链 2026-11-17 实测 7.5s/窗——文件版本变导致组缓存失效，是 batch 第一大头）；
 - `task_queue_ms`         排队段 = 任务 `started_at` − `created_at`（`logs/task-history-*.jsonl` 的账，INC-I04 排队半边）；
@@ -72,6 +74,9 @@ RE_ROOM_TOPO = re.compile(
 RE_GEN_START = re.compile(r"\[http\.model\.generate\] op=(?P<op>\d+) refno=(?P<refno>\S+)")
 RE_GEN_PREPARE = re.compile(r"\[准备模型数据源\] op=\d+ dbnum=\d+ roots=\[(?P<roots>[^\]]*)\]")
 RE_GEN_END = re.compile(r"\[处理结束\] op=(?P<op>\d+) elapsed_ms=(?P<ms>\d+) generated refno=(?P<refno>\S+)")
+RE_ROOM_LOOKUP = re.compile(
+    r"\[e3d\.room\.lookup\] refno=(?P<refno>\S+) memberships=(?P<memberships>\d+) elapsed_ms=(?P<ms>\d+)"
+)
 
 
 def read_dbnums(run_dir: Path) -> set[int] | None:
@@ -260,6 +265,10 @@ def collect(run_dir: Path, case: str | None, dbnums: set[int] | None) -> dict:
                         continue
                     metric = "generate_rebuild_ms" if entry["background"] else "generate_cached_ms"
                     samples.append({"metric": metric, "value_ms": int(m["ms"]), "refno": m["refno"], "at": where})
+                    continue
+                if m := RE_ROOM_LOOKUP.search(line):
+                    samples.append({"metric": "room_lookup_ms", "value_ms": int(m["ms"]),
+                                    "refno": m["refno"], "memberships": int(m["memberships"]), "at": where})
     samples.extend(collect_queue_samples(run_dir, dbnums))
     samples.extend(collect_listener_samples(run_dir, dbnums))
     return {
