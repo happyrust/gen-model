@@ -637,6 +637,39 @@ pub fn attribute_is_curated_metadata(raw_name: &str) -> bool {
         && raw_dchc_code(raw_name) == Some(0)
 }
 
+/// 判断一个 `:Name` 形态的 UDA 在 `UdaCatalog` 里是否明确定义为**非数值型**（GitHub #331）。
+///
+/// Core3D `IDCHNG` 对所有 UDA 一律返回类别 0（不重画），而我方几何生成器里**唯一**读 UDA
+/// 的通道是目录表达式 `ParamEnv::uda_number`（`e3d-io::db_param_env::uda_value_number` /
+/// `e3d-model::hvac_tube::uda_value_number`），它只对数值型（`REAL` / `INT` 等，例如
+/// `:HXYsize`）返回数，对 `TEXT` / `TEXTAR` / `WORD` / `WORDAR` / `LOG` / `REF` 恒返 `None`。
+/// 只要字典里有该 UDA 定义、且所有同名定义的 `UTYP` 均属于非数值类型，修改它就不可能影响几何；
+/// 数值型 UDA（如 `:HXYsize`）、无字典、字典未定义、或旧式无名 `UDA:<id>` 一律返回 `false`（保守触发）。
+pub fn uda_is_non_numeric_metadata(
+    raw_name: &str,
+    uda_catalog: Option<&e3d_io::uda_catalog::UdaCatalog>,
+) -> bool {
+    let Some(bare) = raw_name.trim().strip_prefix(':') else {
+        return false;
+    };
+    if bare.is_empty() {
+        return false;
+    }
+    let Some(catalog) = uda_catalog else {
+        return false;
+    };
+    let defs = catalog.by_name(bare);
+    !defs.is_empty()
+        && defs.iter().all(|def| {
+            def.value_type.as_deref().is_some_and(|vt| {
+                matches!(
+                    vt.trim().to_ascii_uppercase().as_str(),
+                    "TEXT" | "TEXTAR" | "WORD" | "WORDAR" | "LOG" | "REF"
+                )
+            })
+        })
+}
+
 /// 一次改动的全部属性名过元数据门的结论：`None` = 至少一个属性没拿到两票（或一个属性都没有），
 /// 照常上卷；`Some(档)` = 全部放行，档位按 [`attribute_is_curated_metadata`] 分——全在老名单里是
 /// [`NoModelTier::MetadataOnly`]，否则 [`NoModelTier::UnreadAttribute`]。戳（[`attribute_is_cache_stamp`]）
@@ -646,10 +679,20 @@ pub fn attribute_is_curated_metadata(raw_name: &str) -> bool {
 /// 这是 `window_root_plan::change_metadata_tier` 与 [`classify_operation_effects`] 共问的那一份名单
 /// （0908 纪律：预览与执行同一谓词）；结构条件（类型 / 属主 / 成员 / opaque）在调用方判。
 pub fn metadata_only_tier<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<NoModelTier> {
+    metadata_only_tier_with_uda(names, None)
+}
+
+/// [`metadata_only_tier`] 的带 UDA 字典版（GitHub #331）：除原有两票规则外，对 `:Name` 形态且在
+/// `uda_catalog` 中全部同名定义均为非数值型（`TEXT`/`WORD`/`LOG`/`REF`）的 UDA 放行归入
+/// [`NoModelTier::UnreadAttribute`]；数值型 UDA（如 `:HXYsize`）与未知 UDA 照旧保守拒放。
+pub fn metadata_only_tier_with_uda<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    uda_catalog: Option<&e3d_io::uda_catalog::UdaCatalog>,
+) -> Option<NoModelTier> {
     let mut tier: Option<NoModelTier> = None;
     let mut any = false;
     for name in names {
-        if !attribute_is_metadata_only(name) {
+        if !attribute_is_metadata_only(name) && !uda_is_non_numeric_metadata(name, uda_catalog) {
             return None;
         }
         any = true;
@@ -3427,5 +3470,77 @@ mod tests {
         assert!(total > 100, "att_meta 属性过少: {total}");
         assert!(refs > 0, "未发现 ELEMENT 引用属性");
         println!("att_meta 覆盖：共 {total} 属性，引用类 {refs} 个，全部有判定且引用类均影响模型");
+    }
+
+    /// GitHub #331：非数值型 UDA（TEXT/TEXTAR/WORD/WORDAR/LOG/REF）过元数据门落 `UnreadAttribute`；
+    /// 数值型 UDA（REAL/INT，如目录表达式可读的 `:HXYsize`）、未知 UDA、无字典及旧式 `UDA:<id>` 一律保守拒绝。
+    #[test]
+    fn non_numeric_uda_passes_metadata_tier_while_numeric_and_unknown_stay_conservative() {
+        use e3d_io::RefNo;
+        use e3d_io::uda_catalog::{UdaCatalog, UdaDefinition};
+
+        let def = |key: u32, name: &str, vt: &str| UdaDefinition {
+            refno: RefNo::new(7006, key),
+            owner: RefNo::new(7006, 1),
+            key,
+            old_key: None,
+            element_name: format!("/UDA/{name}"),
+            name: name.to_string(),
+            dynamic_name: false,
+            is_pseudo: false,
+            value_type_hash: 0,
+            value_type: Some(vt.to_string()),
+            length: 1,
+            applicable_nouns: vec![],
+            default_is_defined: false,
+            default_type: None,
+            default_mode: 0,
+            default_text: None,
+            default_real: None,
+            default_location: None,
+            default_attribute: None,
+            default_expression: None,
+        };
+        let catalog = UdaCatalog::from_definitions(vec![
+            def(1, "EQNA", "TEXT"),
+            def(2, "MDSComment", "TEXT"),
+            def(3, "G_ICS", "TEXT"),
+            def(4, "FABTARGET", "WORD"),
+            def(5, "FLAG", "LOG"),
+            def(6, "HXYsize", "REAL"),
+            def(7, "COUNT", "INT"),
+            // 同名冲突（一边 TEXT、一边 REAL）：必须保守拒绝。
+            def(8, "MIXED", "TEXT"),
+            def(9, "MIXED", "REAL"),
+        ]);
+
+        for safe in [":EQNA", ":eqna", ":MDSComment", ":G_ICS", ":FABTARGET", ":FLAG"] {
+            assert_eq!(
+                metadata_only_tier_with_uda([safe], Some(&catalog)),
+                Some(NoModelTier::UnreadAttribute),
+                "{safe} 是非数值型 UDA，应放行进 UnreadAttribute"
+            );
+        }
+        assert_eq!(
+            metadata_only_tier_with_uda(["NAME", ":EQNA", "CACHID"], Some(&catalog)),
+            Some(NoModelTier::UnreadAttribute)
+        );
+        for unsafe_attr in [":HXYsize", ":COUNT", ":MIXED", ":NOT_IN_DICT", "UDA:42"] {
+            assert_eq!(
+                metadata_only_tier_with_uda([unsafe_attr], Some(&catalog)),
+                None,
+                "{unsafe_attr} 必须保守拒绝"
+            );
+        }
+        assert_eq!(
+            metadata_only_tier_with_uda([":EQNA"], None),
+            None,
+            "无 UDA 字典时必须保守拒绝"
+        );
+        assert_eq!(
+            metadata_only_tier_with_uda([":EQNA", "POS"], Some(&catalog)),
+            None,
+            "混入几何/摆放属性时必须保守拒绝"
+        );
     }
 }
