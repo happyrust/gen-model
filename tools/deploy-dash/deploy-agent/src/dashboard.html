@@ -808,6 +808,166 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
 .collab-acts .btn-sm{margin-right:4px}
 .collab-fw{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--ink2)}
 .collab-fw textarea{width:100%;font-family:var(--mono);font-size:12px}
+/* 异地协同组状态（规范 047） */
+.ct-status-on>.card-head{display:none}
+.ct-page{display:flex;flex-direction:column;gap:12px;padding:12px 16px 16px}
+.ct-top{display:flex;align-items:center;justify-content:space-between;gap:8px 12px;flex-wrap:wrap}
+.ct-top-left,.ct-top-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.ct-gid{font-size:16px;font-weight:600;font-family:var(--mono)}
+.ct-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+.ct-kpi{min-width:0;padding:10px 12px;border:1px solid var(--line);border-radius:var(--radius-lg);background:var(--page);display:flex;flex-direction:column;gap:2px}
+.ct-kpi-ok{border-color:var(--ok-soft)}
+.ct-kpi-warn{border-color:var(--warn-line);background:var(--warn-bg)}
+.ct-kpi-bad{border-color:var(--bad-border);background:var(--bad-bg)}
+.ct-kpi-label{font-size:12px;color:var(--ink2)}
+.ct-kpi-val{font-size:22px;line-height:28px;font-weight:600;font-variant-numeric:tabular-nums}
+.ct-kpi-unit{margin-left:4px;font-size:12px;font-weight:500;color:var(--ink2)}
+.ct-kpi-foot{font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ct-main{display:grid;grid-template-columns:minmax(0,1.8fr) minmax(240px,.85fr);gap:12px;align-items:start}
+.ct-side{display:flex;flex-direction:column;gap:12px;min-width:0}
+.ct-card{min-width:0;border:1px solid var(--line);border-radius:var(--radius-lg);background:var(--page)}
+.ct-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:44px;padding:8px 12px;border-bottom:1px solid var(--line)}
+.ct-card-title{margin:0;font-size:14px;font-weight:600}
+.ct-members .table-scroll{border-radius:0}
+.ct-row{cursor:pointer}
+.ct-member-loc{font-family:var(--mono);font-size:12px;color:var(--muted)}
+.ct-chev{display:inline-flex;transition:transform .15s}
+.ct-chev-on{transform:rotate(180deg)}
+.ct-expand td{background:var(--soft)}
+.ct-expand .card-note{padding:8px 12px 0}
+.ct-expand .ct-detail-acts{padding:0 12px 12px}
+.ct-dead{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 12px;padding:10px 12px;border-radius:var(--radius);background:var(--warn-bg);color:var(--warn-ink)}
+.ct-dead-text{flex:1;min-width:180px;font-size:13px}
+.ct-foot-note{padding:8px 12px}
+.ct-topo{padding:0 12px 12px}
+.ct-host{position:relative;width:100%;min-height:80px}
+.ct-layer{position:absolute;inset:0}
+.ct-svg{position:absolute;left:0;top:0;width:100%;height:100%;overflow:visible;pointer-events:none}
+.ct-cards{z-index:2;pointer-events:none}
+.ct-cards .ct-node,.ct-cards .ct-broker{pointer-events:auto}
+.ct-machine{position:absolute;border:1px dashed var(--line-strong);border-radius:var(--radius-lg);background:var(--soft);pointer-events:none}
+.ct-machine-name{position:absolute;left:10px;right:10px;bottom:4px;font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ct-node,.ct-broker{position:absolute;box-sizing:border-box;overflow:hidden;cursor:pointer}
+.ct-node{padding:8px 10px;border:1px solid var(--line);border-radius:var(--radius);background:var(--page)}
+.ct-broker{padding:8px 12px;border:1px solid transparent;border-radius:var(--radius-lg);background:var(--primary-bg);color:var(--primary-ink)}
+.ct-k{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ct-node .ct-k::before{content:"";display:inline-block;width:6px;height:6px;margin-right:6px;border-radius:50%;background:var(--muted);vertical-align:1px}
+.ct-node[data-state="ok"] .ct-k::before{background:var(--ok)}
+.ct-node[data-state="warn"]{border-color:var(--warn-line)}
+.ct-node[data-state="warn"] .ct-k::before{background:var(--warn)}
+.ct-node[data-state="bad"]{border-color:var(--bad-border)}
+.ct-node[data-state="bad"] .ct-k::before{background:var(--bad)}
+.ct-node-on{border-color:var(--warn);box-shadow:0 0 0 1px var(--warn)}
+.ct-broker-on{box-shadow:0 0 0 2px var(--warn)}
+.ct-loc,.ct-dbs,.ct-meta,.ct-sub{font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ct-loc{font-family:var(--mono)}
+.ct-broker .ct-sub{color:inherit;opacity:.8}
+.ct-line{fill:none;stroke:var(--ink2);stroke-width:1.5}
+.ct-arrow{fill:var(--ink2);stroke:none}
+.ct-hit{fill:none;stroke:transparent;stroke-width:12px;pointer-events:stroke;cursor:pointer}
+.ct-elabel{font-size:11px;fill:var(--ink2);font-family:var(--sans)}
+.ct-edge{cursor:pointer}
+.ct-edge-mqtt .ct-line{stroke:var(--ink2)}
+.ct-edge-mqtt .ct-arrow{fill:var(--ink2)}
+.ct-edge-download .ct-line{stroke:var(--accent)}
+.ct-edge-download .ct-arrow{fill:var(--accent)}
+.ct-edge-ok{cursor:pointer}
+.ct-edge-warn .ct-line{stroke:var(--warn)}
+.ct-edge-warn .ct-arrow{fill:var(--warn)}
+.ct-edge-bad .ct-line{stroke:var(--bad);stroke-dasharray:4 3}
+.ct-edge-bad .ct-arrow{fill:var(--bad)}
+.ct-edge-idle .ct-line{stroke:var(--muted)}
+.ct-edge-idle .ct-arrow{fill:var(--muted)}
+.ct-edge-on .ct-line{stroke-width:2.5}
+.ct-legend{display:flex;flex-wrap:wrap;gap:12px;padding:8px 4px 0;font-size:12px;color:var(--muted)}
+.ct-swatch{display:inline-flex;align-items:center;gap:6px}
+.ct-swatch::before{content:"";width:18px;border-top:2px solid var(--ink2)}
+.ct-swatch-dl::before{border-top-color:var(--accent)}
+.ct-swatch-bc::before{border-top-color:var(--accent)}
+.ct-swatch-done::before{border-top-color:var(--ok)}
+.ct-swatch-bad::before{border-top-style:dashed;border-top-color:var(--bad)}
+.ct-pad{padding:12px}
+.ct-group-list{display:flex;flex-direction:column;gap:10px;padding:12px}
+.ct-group-card{padding:10px 12px;border:1px solid var(--line);border-radius:var(--radius);background:var(--soft);display:flex;flex-direction:column;gap:8px}
+.ct-group-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.ct-group-head .collab-acts{margin-left:auto}
+.ct-chip-row{display:flex;flex-wrap:wrap;gap:6px}
+.ct-member-chip{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border:1px solid var(--line);border-radius:999px;background:var(--page);font-size:12px;color:var(--ink2)}
+.ct-live-line{font-size:11px;color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px}
+.ct-live-line[data-live-state="downloading"],.ct-live-line[data-live-state="publish"]{color:var(--accent);font-weight:500}
+.ct-live-line[data-live-state="landing"]{color:var(--ok);font-weight:500}
+.ct-live-line[data-live-state="failed"]{color:var(--bad);font-weight:500}
+.ct-task-jump{font-size:11px;padding:0;margin-left:4px}
+.btn-link{border:0;background:transparent;color:var(--accent);cursor:pointer;font-size:12px;padding:0;text-decoration:underline}
+.ct-node-prog{height:3px;border-radius:2px;background:var(--line);overflow:hidden;margin-top:2px}
+.ct-node-prog-fill{height:100%;background:var(--accent);transition:width .25s}
+.ct-node-flash{animation:ctFlash .6s ease-out}
+.ct-fly-dot{fill:var(--accent);animation:ctPulse .8s infinite alternate}
+.ct-live-broadcast .ct-line{stroke:var(--accent);stroke-width:2}
+.ct-live-broadcast .ct-arrow{fill:var(--accent)}
+.ct-live-downloading .ct-line{stroke:var(--accent);stroke-width:2;stroke-dasharray:6 4}
+.ct-live-downloading .ct-arrow{fill:var(--accent)}
+.ct-edge-flow .ct-line{animation:ctDashFlow .8s linear infinite}
+.ct-live-landing .ct-line{stroke:var(--accent);stroke-width:2}
+.ct-live-landing .ct-arrow{fill:var(--accent)}
+.ct-live-done .ct-line{stroke:var(--ok);stroke-width:2}
+.ct-live-done .ct-arrow{fill:var(--ok)}
+.ct-live-failed .ct-line{stroke:var(--bad);stroke-width:2;stroke-dasharray:4 3}
+.ct-live-failed .ct-arrow{fill:var(--bad)}
+.ct-sync-list{display:flex;flex-direction:column}
+.ct-sync-item{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border-top:1px solid var(--line)}
+.ct-sync-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px}
+.ct-sync-rec{display:flex;flex-direction:column;gap:4px;padding:6px 8px;border-radius:var(--radius);background:var(--soft)}
+.ct-sync-rec-top{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px}
+.ct-sync-note{font-size:12px;color:var(--ink2)}
+.ct-steps{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:4px}
+.ct-step{text-align:center;font-size:11px;padding:2px 4px;border-radius:4px;background:var(--page);color:var(--muted);border:1px solid var(--line)}
+.ct-step-done{background:var(--ok-bg);color:var(--ok);border-color:var(--ok-soft)}
+.ct-step-active{background:var(--accent-bg);color:var(--ink);border-color:var(--accent);font-weight:600}
+.ct-step-bad{background:var(--bad-bg);color:var(--bad-ink);border-color:var(--bad-border)}
+.ct-prog{height:4px;border-radius:2px;background:var(--line);overflow:hidden}
+.ct-prog-fill{height:100%;background:var(--accent);transition:width .25s}
+.ct-live-bar{display:flex;flex-direction:column;gap:6px;margin-top:8px;padding:8px 12px;border:1px solid var(--line);border-radius:var(--radius);background:var(--soft);font-size:12px}
+.ct-live-top{display:flex;align-items:center;justify-content:space-between;gap:8px 12px;flex-wrap:wrap}
+.ct-live-metrics,.ct-live-Right{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.ct-live-badge{padding:2px 8px;border-radius:999px;background:var(--accent-bg);color:var(--ink);font-weight:600}
+.ct-tl{display:inline-flex;align-items:center;gap:3px}
+.ct-tl-dot{width:6px;height:10px;border-radius:2px;background:var(--line-strong)}
+.ct-tl-ok{background:var(--ok)}
+.ct-tl-run{background:var(--accent)}
+.ct-tl-bad{background:var(--bad)}
+.ct-live-degraded{padding:4px 8px;border-radius:4px;background:var(--warn-bg);color:var(--warn-ink);font-size:12px}
+.ct-reduced-motion .ct-edge-flow .ct-line,.ct-reduced-motion .ct-fly-dot,.ct-reduced-motion .ct-node-flash{animation:none}
+@keyframes ctDashFlow{to{stroke-dashoffset:-20}}
+@keyframes ctPulse{from{opacity:.4;transform:scale(.85)}to{opacity:1;transform:scale(1.15)}}
+@keyframes ctFlash{0%{box-shadow:0 0 0 3px var(--accent)}100%{box-shadow:none}}
+.ct-detail{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px;padding:10px 12px;border:1px solid var(--line);border-radius:var(--radius);background:var(--soft)}
+.ct-detail:empty{display:none}
+.ct-detail-text{flex:1;min-width:200px;font-size:13px;color:var(--ink);word-break:break-word}
+.ct-detail-acts{display:flex;flex-wrap:wrap;gap:8px}
+.ct-overflow{margin:24px 12px;text-align:center;color:var(--muted)}
+.ct-recent-list{display:flex;flex-direction:column}
+.ct-recent-row{display:grid;grid-template-columns:72px minmax(0,1fr) auto;gap:8px;align-items:center;padding:8px 12px;border-top:1px solid var(--line)}
+.ct-recent-row-dead{background:var(--bad-bg)}
+.ct-recent-meta{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.ct-recent-route{font-size:13px;min-width:0}
+.ct-define-row{display:flex;justify-content:space-between;gap:12px;padding:6px 12px;font-size:13px}
+.ct-define-row span:last-child{color:var(--ink2);text-align:right;min-width:0}
+.ct-define-acts{display:flex;justify-content:flex-end;gap:8px;padding:8px 12px 12px}
+.ct-modal{width:480px}
+.ct-op-steps{margin:0;padding:10px 12px 10px 28px;border-radius:var(--radius);background:var(--soft);color:var(--ink);font-size:13px;display:flex;flex-direction:column;gap:6px}
+.ct-op-label{display:flex;flex-direction:column;gap:6px;font-size:13px;color:var(--ink2)}
+.ct-op-label input{width:100%}
+.ct-op-bad{margin:0;padding:10px 12px;border-radius:var(--radius);background:var(--bad-bg);color:var(--bad-ink);font-size:13px}
+.ct-op-warn{margin:0;padding:10px 12px;border-radius:var(--radius);background:var(--warn-bg);color:var(--warn-ink);font-size:13px}
+@media (max-width:1100px){
+  .ct-kpis{grid-template-columns:1fr 1fr}
+  .ct-main{grid-template-columns:1fr}
+}
+@media (prefers-reduced-motion:reduce){
+  .ct-chev,.ct-node-prog-fill,.ct-prog-fill{transition:none}
+  .ct-edge-flow .ct-line,.ct-fly-dot,.ct-node-flash{animation:none}
+}
 </style>
 </head>
 
@@ -1785,6 +1945,38 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
     <div class="modal-foot">
       <button onclick="closeTokenModal()">取消</button>
       <button class="primary" onclick="saveToken()">登录</button>
+    </div>
+  </div>
+</div>
+
+<!-- 异地协同：解散、移出、轮换 -->
+<div id="collab-op-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="collab-op-title" data-close="collabOpCancel">
+  <div class="modal ct-modal">
+    <div class="modal-head">
+      <h2 id="collab-op-title">请确认</h2>
+    </div>
+    <div class="modal-body" id="collab-op-body">
+      <div id="collab-op-dissolve" class="hidden">
+        <ul class="ct-op-steps" id="collab-dissolve-steps"></ul>
+        <p class="ct-op-bad">解散后各站不再互相同步。别站库的副本仍是只读，需要手工清除。</p>
+        <label class="ct-op-label" for="collab-dissolve-input"><span id="collab-dissolve-label">输入组标识确认</span>
+          <input id="collab-dissolve-input" type="text" autocomplete="off" spellcheck="false">
+        </label>
+        <p class="card-note">一个成员失败不影响其他成员；失败的会列出来，可再操作。</p>
+      </div>
+      <div id="collab-op-remove" class="hidden">
+        <ul class="ct-op-steps" id="collab-remove-steps"></ul>
+        <label class="check" for="collab-remove-rotate"><input id="collab-remove-rotate" type="checkbox">移出后轮换全组密钥</label>
+        <p class="card-note">建议勾上：它还知道旧密钥。</p>
+      </div>
+      <div id="collab-op-rotate" class="hidden">
+        <ul class="ct-op-steps" id="collab-rotate-steps"></ul>
+        <p class="ct-op-warn">轮换期间大约十几秒会有验签失败，收敛后恢复。密钥只留在本页内存，不回显。</p>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" id="collab-op-cancel" onclick="collabOpCancel()">取消</button>
+      <button type="button" id="collab-op-ok" class="danger-solid" onclick="collabOpOk()">确定</button>
     </div>
   </div>
 </div>
@@ -12386,10 +12578,15 @@ let collabTickN = 0;
 let collabPrecheckRows = null;
 let collabResult = null;
 let collabLive = '';
-let collabDissolveOpen = false;
 let collabGroupKey = '';
 let collabSnap = null;
 let collabDoctor = null;
+let collabViewMode = collabStoredView();
+let collabMemberOpen = '';
+let collabTopoSel = '';
+let collabTopoCache = null;
+let collabOpKind = '';
+let collabOpMember = '';
 let collabOpened = false;
 let collabConverge = null;
 let collabBooted = false;
@@ -12446,22 +12643,23 @@ function collabIntendGroupId() {
   if (collabDraft.group_id) return String(collabDraft.group_id).trim();
   return collabDefaultGroupId(collabDraft.project_code);
 }
+function collabStoredView() {
+  try {
+    const v = localStorage.getItem('aios_collab_status_view');
+    if (v === 'topo') return 'topo';
+  } catch (_) {}
+  return 'list';
+}
 function collabShellKey() {
   const d = collabDraft;
-  return [collabStage, d && d.project_code || '', d && d.mode || '', collabDissolveOpen ? '1' : '0', collabGroupKey].join('|');
+  return [collabStage, d && d.project_code || '', d && d.mode || '', collabGroupKey].join('|');
 }
 function collabSummaryText() {
-  if (collabStage === 'members') return '勾选要进组的站点，至少两个。后端没在跑、版本不支持，或已经属于别的组的不能勾。';
-  if (collabStage === 'broker') return '选一台装了中继程序的服务器。它不必是成员所在的那一台。组标识缺省是工程代号的小写。';
-  if (collabStage === 'assign') return '给每个成员定 location，并从它自己的设计库里勾自有库。两边都不能撞。';
-  if (collabStage === 'check') return '下面每一条都要通过，才能生成密钥并预检。';
+  if (collabStage === 'members' || collabStage === 'broker') return '勾选要进组的站点（至少两个），并选一台装了中继程序的服务器作为 broker。';
+  if (collabStage === 'assign' || collabStage === 'check') return '给每个成员定 location 并勾自有库，右栏实时做前置校验与组网拓扑预览。';
   if (collabStage === 'precheck') return collabSecrets ? '密钥已在本页生成，只留在内存里，这里不显示。刷新或关掉页面后要轮换。' : '还没有生成本次下发的密钥。';
   if (collabStage === 'progress') return collabBusy ? (collabLive || '正在下发…') : (collabResult && collabResult.ok ? '下发做完了' : '下发停在失败的那一步');
-  if (collabStage === 'status') {
-    const open = collabOpenBucket();
-    if (!open) return '没有读到这一组';
-    return '组 ' + open.bucket.group_id + ' · ' + ((open.bucket.latest.members || []).length) + ' 个成员';
-  }
+  if (collabStage === 'status') return '';
   if (collabFleet == null) return '正在读取各台服务器上的同工程站点…';
   return '按工程把各台服务器上的同工程站点编成一组，经一台中继互相收发模型库。';
 }
@@ -12473,32 +12671,32 @@ function collabBtn(act, label, kind, off, tip) {
 function collabToolsHtml() {
   if (collabStage === 'list') return collabBtn('refresh', '刷新', 'btn-sm', collabFleetBusy, '');
   if (collabStage === 'progress') return collabBtn('back-list', '返回工程列表', 'btn-sm', collabBusy, collabBusy ? '下发还没结束' : '');
-  if (collabStage === 'status') {
-    return collabBtn('refresh-status', '刷新', 'btn-sm', false, '')
-      + collabBtn('add', '加成员', 'btn-sm', false, '')
-      + collabBtn('start', '启动', 'btn-sm', false, '')
-      + collabBtn('push', '推送', 'btn-sm', false, '')
-      + collabBtn('pull', '拉齐', 'btn-sm', false, '')
-      + collabBtn('stop', '停止', 'btn-sm', false, '')
-      + collabBtn('dissolve', '解散组…', 'btn-sm', false, '')
-      + collabBtn('back-list', '返回', 'btn-sm', false, '');
-  }
-  const steps = ['members', 'broker', 'assign', 'check', 'precheck'];
-  const i = steps.indexOf(collabStage);
-  let html = collabBtn('back', i === 0 ? '返回' : '上一步', 'btn-sm', collabBusy, '');
+  if (collabStage === 'status') return '';
+  const isFirst = collabStage === 'members';
+  let html = collabBtn('back', isFirst ? '返回' : '上一步', 'btn-sm', collabBusy, '');
   if (collabStage === 'precheck') {
     const ready = collabPrecheckRows && collabPrecheckRows.ok && !collabBusy;
     html += collabBtn('deploy', '下发并激活', 'primary', !ready, ready ? '' : '预检通过后才能下发');
-  } else if (collabStage === 'check') {
-    html += collabBtn('next', '生成密钥并预检', 'primary', false, '');
+  } else if (collabStage === 'assign' || collabStage === 'check') {
+    const ok = validateCollabPlan(collabPlanFromDraft()).ok;
+    html += collabBtn('next', '下一步：预检', 'primary', !ok, ok ? '' : '先解决前置校验里的错误');
   } else {
-    html += collabBtn('next', '下一步', 'primary', false, '');
+    html += collabBtn('next', '下一步：分库与地址', 'primary', false, '');
   }
   return html;
 }
 function collabStepsHtml() {
-  const steps = [['members', '成员'], ['broker', '中继'], ['assign', '库号'], ['check', '校验'], ['precheck', '预检']];
-  const idx = steps.findIndex(s => s[0] === collabStage);
+  // 4 步向导（Spec 047 S16–S19）：① 成员与 broker → ② 分库与地址 → ③ 预检 → ④ 下发并激活
+  const steps = [
+    ['members', '成员与 broker'],
+    ['assign', '分库与地址'],
+    ['precheck', '预检'],
+    ['progress', '下发并激活']
+  ];
+  let cur = collabStage;
+  if (cur === 'broker') cur = 'members';
+  if (cur === 'check') cur = 'assign';
+  const idx = steps.findIndex(s => s[0] === cur);
   if (idx < 0) return '';
   return '<ol class="collab-steps">' + steps.map((s, n) => {
     const stepCls = n === idx ? 'collab-step collab-step-on' : (n < idx ? 'collab-step collab-step-done' : 'collab-step');
@@ -12521,6 +12719,48 @@ function collabListHtml() {
     const why = skipped ? '连着的服务器里，有 ' + skipped + ' 台面板服务没有异地协同能力（版本较旧），其余也没有读到带工程代号的站点。' : '没有读到带工程代号的站点。';
     return '<p class="empty-cell">' + esc(why) + '</p>';
   }
+  // 顶部汇总指标与三块布局（Spec 047 S15：协同组卡 + 可组网工程表 + 右栏 broker 主机卡）
+  const groupCards = [];
+  let groupCount = 0;
+  let readyProjects = 0;
+  collabProjects.forEach(p => {
+    if (p.group && p.group.buckets.length) {
+      groupCount += p.group.buckets.length;
+      const b = p.group.buckets[0];
+      const latest = b.latest || {};
+      const members = latest.members || [];
+      const bSrv = collabCodeKey(latest.broker && latest.broker.server);
+      const chips = members.map(m => {
+        const isBrokerHost = bSrv && collabCodeKey(m.server) === bSrv;
+        const dbs = (m.location_dbs || []).length ? ('库 ' + m.location_dbs.join(', ')) : '只收不发';
+        return '<span class="ct-member-chip"><b>' + esc(m.location || m.site || '') + '</b> · ' + esc(dbs) + (isBrokerHost ? ' · broker 在这台' : '') + '</span>';
+      }).join('');
+      const stPill = p.inconsistent ? collabPill('warn', '组定义不一致') : collabPill('ok', '已建组');
+      const acts = collabBtn('open-status', '查看', 'primary btn-sm', false, '') + collabBtn('open-add', '加成员', 'btn-sm', false, '');
+      groupCards.push('<div class="ct-group-card" data-collab-project="' + esc(p.key) + '">'
+        + '<div class="ct-group-head"><span class="ct-gid">' + esc(b.group_id) + '</span><span class="tag-pill">工程 ' + esc(p.code) + '</span>'
+        + '<span class="tag-pill">' + members.length + ' 个成员</span>' + stPill + '<div class="collab-acts">' + acts + '</div></div>'
+        + '<div class="ct-chip-row">' + chips + '</div></div>');
+    } else {
+      const avail = (p.sites || []).filter(s => !collabMemberBlock(s, collabDefaultGroupId(p.code))).length;
+      if (avail >= 2) readyProjects += 1;
+    }
+  });
+  const choices = collabBrokerChoices(collabFleet || []);
+  let runningBrokers = 0;
+  let anyFw = '';
+  const brokerRows = choices.map(c => {
+    const s = c.server;
+    const b = s.broker || {};
+    if (b.running) runningBrokers += 1;
+    if (!anyFw && b.firewall && b.firewall.command) anyFw = String(b.firewall.command);
+    const label = s.name || collabHost(s.origin) || '当前面板';
+    const st = b.running ? collabPill('ok', '在跑 :' + (b.port || 1883)) : (c.selectable ? collabPill('off', '已装 · 未启动') : collabPill('dis', c.reason || '不可用'));
+    return '<div class="ct-define-row"><span>' + esc(label) + '</span><span>' + st + '</span></div>';
+  }).join('') || '<p class="card-note ct-foot-note">还没有读到支持 broker.v1 的服务器。</p>';
+  const brokerFw = anyFw
+    ? '<div class="ct-pad"><label class="collab-fw">放行入站端口命令<textarea readonly rows="2">' + esc(anyFw) + '</textarea></label>' + collabBtn('copy-fw', '复制命令', 'btn-sm', false, '') + '</div>'
+    : '';
   const rows = collabProjects.map(p => {
     const names = p.sites.map(s => s.serverName + ' / ' + (s.site || '默认站点')).join('、');
     let group = '还没有组';
@@ -12530,27 +12770,40 @@ function collabListHtml() {
       group = b.group_id + ' · ' + ((b.latest.members || []).length) + ' 个成员';
       if (p.inconsistent) group += ' · 组定义不一致';
       acts = collabBtn('open-status', '查看', 'btn-sm', false, '') + collabBtn('open-add', '加成员', 'btn-sm', false, '');
+    } else if (p.sites.length < 2) {
+      group = '只有 ' + p.sites.length + ' 个站点，至少要 2 个';
+      acts = collabBtn('open-wizard', '组网', 'btn-sm', true, group);
+    } else {
+      const readyN = p.sites.filter(s => !collabMemberBlock(s, collabDefaultGroupId(p.code))).length;
+      group = readyN >= 2 ? ('可以组网（' + readyN + ' 个站点可用）') : ('仅 ' + readyN + ' 个站点可勾');
+      if (readyN < 2) acts = collabBtn('open-wizard', '组网', 'btn-sm', true, group);
     }
     return '<tr data-collab-project="' + esc(p.key) + '"><td class="cell-mono">' + esc(p.code) + '</td><td>' + esc(String(p.sites.length)) + '<div class="card-note">' + esc(names) + '</div></td><td>' + esc(group) + '</td><td class="collab-acts">' + acts + '</td></tr>';
   }).join('');
-  return '<div class="table-scroll"><table class="data-table"><thead><tr><th>工程代号</th><th>站点</th><th>组</th><th>操作</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+  const kpis = '<div class="ct-kpis">'
+    + collabKpi(groupCount ? 'ok' : '', '协同组', String(groupCount), '个', groupCount ? '点击查看进入组状态与拓扑实况' : '还没有建立协同组')
+    + collabKpi('', '可组网工程', String(readyProjects), '个', '同代号至少 2 个站点可用')
+    + collabKpi(runningBrokers ? 'ok' : '', 'broker 主机', String(runningBrokers), '台在跑', choices.length + ' 台服务器支持 broker.v1')
+    + collabKpi('', '工程总数', String(collabProjects.length), '个', '按工程代号自动归并')
+    + '</div>';
+  const groupSec = groupCards.length
+    ? '<section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">协同组</h3></div><div class="ct-group-list">' + groupCards.join('') + '</div></section>'
+    : '';
+  return '<div class="ct-page">' + kpis
+    + '<div class="ct-main"><div class="collab-stack">' + groupSec
+    + '<section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">可组网的工程</h3></div>'
+    + '<div class="table-scroll"><table class="data-table"><thead><tr><th>工程代号</th><th>站点</th><th>组</th><th>操作</th></tr></thead><tbody>' + rows + '</tbody></table></div></section></div>'
+    + '<div class="ct-side"><section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">broker 主机</h3></div>' + brokerRows + brokerFw + '</section>'
+    + '<section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">怎么同步</h3></div><p class="card-note ct-foot-note">每个成员勾选自己的自有库（可写），其余成员自动订阅并在收到通知后直接拉取 CBA 增量包落盘。</p></section></div></div></div>';
 }
-function collabMembersHtml() {
-  const gid = collabIntendGroupId();
-  const rows = ((collabDraft && collabDraft.members) || []).map(m => {
-    const block = m.locked ? '' : collabMemberBlock(m, gid);
-    const off = !!block || !!m.locked;
-    const why = block || (m.locked ? '已在这组里' : '');
-    return '<tr><td><input type="checkbox" data-collab-field="pick" data-member="' + esc(collabMemberKey(m)) + '"' + (m.picked ? ' checked' : '') + (off ? ' disabled' : '') + ' aria-label="选择 ' + esc(m.site || m.serverName) + '"></td>'
-      + '<td>' + esc(m.serverName) + '</td><td class="cell-mono">' + esc(m.site || '默认站点') + '</td><td>' + collabBackendPill(m.backend) + '</td>'
-      + '<td>' + (why ? '<span class="card-note">' + esc(why) + '</span>' : '') + '</td></tr>';
-  }).join('');
-  return collabStepsHtml() + '<div class="table-scroll"><table class="data-table"><thead><tr><th></th><th>服务器</th><th>站点</th><th>后端</th><th>说明</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
-}
-function collabBrokerHtml() {
+function collabBrokerCardHtml() {
   const choices = collabBrokerChoices(collabFleet || []);
   const gid = collabIntendGroupId();
   const conflict = collabGroupIdConflict(gid, collabDraft && collabDraft.project_code, collabAllGroups());
+  if (collabDraft && !collabDraft.brokerOrigin) {
+    const firstOk = choices.find(c => c.selectable);
+    if (firstOk && firstOk.server) collabDraft.brokerOrigin = firstOk.server.origin;
+  }
   let radios = choices.map(c => {
     const s = c.server;
     const on = collabDraft && collabDraft.brokerOrigin === s.origin ? ' checked' : '';
@@ -12561,18 +12814,40 @@ function collabBrokerHtml() {
   const port = (collabDraft && collabDraft.brokerPort) || 1883;
   const fw = collabFirewallText();
   const msg = conflict.conflict ? '组标识和工程「' + conflict.project_code + '」的组撞了' : '';
-  return collabStepsHtml() + '<div class="collab-stack">' + radios
+  return '<div class="collab-stack">' + radios
     + '<div class="form-grid"><label>组标识<input data-collab-field="group-id" value="' + esc(gid) + '"' + (collabDraft && collabDraft.mode === 'add' ? ' readonly' : '') + '></label>'
     + '<label>端口<input type="number" min="1" max="65535" data-collab-field="port" value="' + esc(port) + '"></label></div>'
     + '<p class="field-msg' + (msg ? ' err' : '') + '" data-collab-broker-msg>' + esc(msg) + '</p>'
     + (fw ? '<label class="collab-fw">防火墙命令（复制给管理员，面板不代执行）<textarea readonly rows="2">' + esc(fw) + '</textarea></label>' + collabBtn('copy-fw', '复制命令', 'btn-sm', false, '') : '')
     + '</div>';
 }
+function collabMembersHtml() {
+  const gid = collabIntendGroupId();
+  const list = (collabDraft && collabDraft.members) || [];
+  const pickedCount = list.filter(m => m.picked).length;
+  const rows = list.map(m => {
+    const block = m.locked ? '' : collabMemberBlock(m, gid);
+    const off = !!block || !!m.locked;
+    const why = block || (m.locked ? '已在这组里' : '支持异地协同');
+    return '<tr><td><input type="checkbox" data-collab-field="pick" data-member="' + esc(collabMemberKey(m)) + '"' + (m.picked ? ' checked' : '') + (off ? ' disabled' : '') + ' aria-label="选择 ' + esc(m.site || m.serverName) + '"></td>'
+      + '<td>' + esc(m.serverName) + '</td><td class="cell-mono">' + esc(m.site || '默认站点') + '</td><td>' + collabBackendPill(m.backend) + '</td>'
+      + '<td>' + (why ? '<span class="card-note">' + esc(why) + '</span>' : '') + '</td></tr>';
+  }).join('');
+  const bName = collabServerNameOf(collabDraft && collabDraft.brokerOrigin) || '未选';
+  return collabStepsHtml()
+    + '<div class="ct-main"><div class="collab-stack"><section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">选成员</h3><span class="card-note">已勾 ' + pickedCount + ' 个</span></div>'
+    + '<div class="table-scroll"><table class="data-table"><thead><tr><th></th><th>服务器</th><th>站点</th><th>后端</th><th>说明</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
+    + '<p class="card-note ct-foot-note">已勾选成员的后端版本一致 · broker 主机：' + esc(bName) + ' · 下一步分库号与地址</p></section></div>'
+    + '<div class="ct-side"><section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">broker 主机与组标识</h3></div><div class="ct-pad">' + collabBrokerCardHtml() + '</div></section></div></div>';
+}
+function collabBrokerHtml() {
+  return collabStepsHtml() + collabBrokerCardHtml();
+}
 function collabFirewallText() {
   const origin = collabDraft && collabDraft.brokerOrigin;
   const fleet = collabFleet || [];
   for (let i = 0; i < fleet.length; i++) {
-    if (fleet[i] && fleet[i].origin === origin && fleet[i].broker && fleet[i].broker.firewall) return String(fleet[i].broker.firewall.command || '');
+    if (fleet[i] && (!origin || fleet[i].origin === origin) && fleet[i].broker && fleet[i].broker.firewall) return String(fleet[i].broker.firewall.command || '');
   }
   return '';
 }
@@ -12587,32 +12862,98 @@ function collabDbsHtml(m) {
     return '<label class="check"><input type="checkbox" data-collab-db="' + esc(n) + '" data-member="' + esc(collabMemberKey(m)) + '" value="' + esc(n) + '"' + (have.has(n) ? ' checked' : '') + '>' + esc(label) + '</label>';
   }).join('') + '</div>';
 }
+// 按 S17 展示全部 6 类前置校验项，通过标绿、未过标红并写出原因
+function collabAssignCheckBoxHtml() {
+  const plan = collabPlanFromDraft();
+  const check = validateCollabPlan(plan);
+  const byRule = {};
+  for (let i = 0; i < check.errors.length; i++) {
+    const e = check.errors[i];
+    if (!byRule[e.rule]) byRule[e.rule] = [];
+    byRule[e.rule].push(e.message);
+  }
+  const rules = [
+    { label: '组标识与成员人数', errs: (byRule.group_id || []).concat(byRule.member_count || []) },
+    { label: '成员 location 唯一且合法', errs: (byRule.location || []).concat(byRule.location_dup || []) },
+    { label: '自有库两两不重叠', errs: (byRule.db_overlap || []).concat(byRule.db_dup || []).concat(byRule.db_range || []) },
+    { label: '至少一个成员有自有库', errs: byRule.no_owned || [] },
+    { label: '成员工程代号一致', errs: byRule.code_mismatch || [] },
+    { label: '中继与对外下载地址合法', errs: (byRule.broker_host || []).concat(byRule.advertise_bad || []).concat(byRule.advertise_dup || []) }
+  ];
+  const badge = check.ok ? collabPill('ok', '全部通过') : collabPill('bad', check.errors.length + ' 项没过');
+  const items = rules.map(r => {
+    if (r.errs.length) {
+      return '<li>' + collabPill('bad', '不过') + ' <b>' + esc(r.label) + '</b>：' + esc(r.errs.join('；')) + '</li>';
+    }
+    return '<li>' + collabPill('ok', '通过') + ' ' + esc(r.label) + '</li>';
+  }).join('');
+  return '<div class="ct-card-head"><h3 class="ct-card-title">前置校验</h3>' + badge + '</div><ul class="collab-check">' + items + '</ul>';
+}
+// 计算单个成员在 S17 卡片内的局部错误提示（如自有库重叠）
+function collabMemberIssueText(memberIdx, check) {
+  const errs = (check && check.errors) || [];
+  const msgs = [];
+  for (let i = 0; i < errs.length; i++) {
+    const e = errs[i];
+    if (e.index === memberIdx || e.a === memberIdx || e.b === memberIdx) msgs.push(e.message);
+  }
+  return msgs.join('；');
+}
 function collabAssignHtml() {
-  const cards = ((collabDraft && collabDraft.members) || []).filter(m => m.picked).map(m => {
+  const bOrigin = collabCodeKey(collabDraft && collabDraft.brokerOrigin);
+  const plan = collabPlanFromDraft();
+  const check = validateCollabPlan(plan);
+  const pickedList = ((collabDraft && collabDraft.members) || []).filter(m => m.picked);
+  const cards = pickedList.map((m, idx) => {
     const key = collabMemberKey(m);
-    return '<section class="collab-card"><h3>' + esc(m.serverName) + ' / ' + esc(m.site || '默认站点') + '</h3>'
+    const onBroker = bOrigin && collabCodeKey(m.origin) === bOrigin;
+    const issue = collabMemberIssueText(idx, check);
+    return '<section class="collab-card"><h3>' + esc(m.serverName) + ' / ' + esc(m.site || '默认站点')
+      + (onBroker ? ' <span class="tag-pill">broker 在这台</span>' : '')
+      + ' <span data-collab-member-badge="' + esc(key) + '">' + (issue ? collabPill('bad', '需修正') : '') + '</span></h3>'
       + '<div class="form-grid"><label>location<input data-collab-field="location" data-member="' + esc(key) + '" value="' + esc(m.location || '') + '"></label>'
       + '<label>连接中继的主机<input data-collab-field="broker-host" data-member="' + esc(key) + '" value="' + esc(m.broker_host || '') + '"></label>'
       + '<label>对外地址<input data-collab-field="advertise" data-member="' + esc(key) + '" value="' + esc(m.advertise_base || '') + '"></label></div>'
-      + '<div data-collab-dbs="' + esc(key) + '">' + collabDbsHtml(m) + '</div></section>';
+      + '<div data-collab-dbs="' + esc(key) + '">' + collabDbsHtml(m) + '</div>'
+      + '<p class="field-msg' + (issue ? ' err' : '') + '" data-collab-member-err="' + esc(key) + '">' + esc(issue) + '</p></section>';
   }).join('');
-  return collabStepsHtml() + '<div class="collab-stack">' + cards + '</div>';
+  return collabStepsHtml()
+    + '<div class="ct-main"><div class="collab-stack">' + cards + '</div>'
+    + '<div class="ct-side"><section class="ct-card" data-collab-assign-check>' + collabAssignCheckBoxHtml() + '</section>'
+    + '<section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">将组成的网</h3></div>'
+    + '<div class="ct-topo"><div data-collab-assign-topo class="ct-host"></div></div>'
+    + '<p class="card-note ct-foot-note">改库号或地址后实时更新拓扑预览。</p></section></div></div>';
 }
 function collabCheckHtml() {
-  const plan = collabPlanFromDraft();
-  const check = validateCollabPlan(plan);
-  const items = check.errors.length ? check.errors.map(e => '<li>' + collabPill('bad', '不过') + ' ' + esc(e.message) + '</li>').join('') : '<li>' + collabPill('ok', '通过') + ' 组标识、location、自有库、工程代号和对外地址都可以往下走</li>';
-  return collabStepsHtml() + '<ul class="collab-check">' + items + '</ul>';
+  return collabStepsHtml() + '<section class="ct-card">' + collabAssignCheckBoxHtml() + '</section>';
 }
 function collabPrecheckHtml() {
   const rows = (collabPrecheckRows && collabPrecheckRows.rows) || [];
-  if (!rows.length) return collabStepsHtml() + '<p class="empty-cell">正在预检…</p><p class="card-note">口令和共享密钥经这台面板下发，和访问令牌一样是明文，只留在这次打开的页面里。</p>';
+  const gid = collabIntendGroupId();
+  const keyCard = '<section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">密钥</h3>'
+    + (collabSecrets ? collabPill('ok', '已生成') : collabPill('warn', '未生成')) + '</div>'
+    + '<div class="ct-define-row"><span>共享密钥（64 位十六进制）</span><span class="cell-mono">••••••••••••••••</span></div>'
+    + '<div class="ct-define-row"><span>broker 口令（48 位 · 账号 ' + esc(collabUsername(gid)) + '）</span><span class="cell-mono">••••••••••••</span></div>'
+    + '<p class="card-note ct-foot-note">口令和共享密钥经这台面板下发，和访问令牌一样是明文，只留在这次打开的页面里。页面上不显示这两段值。</p></section>';
+  if (!rows.length) {
+    return collabStepsHtml() + '<div class="collab-stack">' + keyCard + '<p class="empty-cell">正在预检…</p></div>';
+  }
+  const passCount = rows.filter(r => r.ok).length;
   const body = rows.map(r => {
     const who = r.kind === 'broker' ? '中继' : collabMemberLabel(r.member);
     return '<tr><td>' + esc(who) + '</td><td>' + collabPill(r.ok ? 'ok' : 'bad', r.ok ? '通过' : '没过') + '</td><td>' + esc(r.message || '') + '</td></tr>';
   }).join('');
-  return collabStepsHtml() + '<p class="card-note">口令和共享密钥经这台面板下发，和访问令牌一样是明文，只留在这次打开的页面里。页面上不显示这两段值。</p>'
-    + '<div class="table-scroll"><table class="data-table"><thead><tr><th>对象</th><th>结果</th><th>说明</th></tr></thead><tbody>' + body + '</tbody></table></div>';
+  const fw = collabFirewallText();
+  const sideCard = '<div class="ct-side"><section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">下发步骤</h3></div>'
+    + '<ol class="ct-op-steps"><li>在 broker 创建或更新账号 ' + esc(collabUsername(gid)) + ' 并启动</li>'
+    + '<li>并发向各成员写配置、写组定义、测 broker、激活</li>'
+    + '<li>轮询等待全组连通与对端收敛（最多 120 秒）</li></ol></section>'
+    + (fw ? '<section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">需放行的端口</h3></div><div class="ct-pad"><label class="collab-fw"><textarea readonly rows="2">' + esc(fw) + '</textarea></label>' + collabBtn('copy-fw', '复制命令', 'btn-sm', false, '') + '</div></section>' : '')
+    + '</div>';
+  return collabStepsHtml() + '<div class="ct-main"><div class="collab-stack">' + keyCard
+    + '<section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">逐台预检</h3><span class="card-note">' + passCount + '/' + rows.length + ' 通过</span></div>'
+    + '<div class="table-scroll"><table class="data-table"><thead><tr><th>对象</th><th>结果</th><th>说明</th></tr></thead><tbody>' + body + '</tbody></table></div></section></div>'
+    + sideCard + '</div>';
 }
 function collabMemberLabel(key) {
   const m = (collabDraft && collabDraftMember(key)) || (collabResult && null);
@@ -12622,63 +12963,593 @@ function collabMemberLabel(key) {
   return key;
 }
 function collabProgressHtml() {
+  const stepBar = typeof collabStepsHtml === 'function' ? collabStepsHtml() : '';
   const result = collabResult;
-  if (!result && collabBusy) return '<p class="empty-cell">' + esc(collabLive || '正在下发…') + '</p>';
-  if (!result) return '<p class="empty-cell">还没有下发</p>';
+  if (!result && collabBusy) return stepBar + '<p class="empty-cell">' + esc(collabLive || '正在下发…') + '</p>';
+  if (!result) return stepBar + '<p class="empty-cell">还没有下发</p>';
   const lines = [];
-  if (result.brokerError) lines.push('<tr><td>中继</td><td>' + collabPill('bad', '失败') + '</td><td>' + esc(collabOpLabel(result.brokerError.op)) + '</td><td>' + esc(result.brokerError.message) + '</td><td>' + (collabSecrets ? collabBtn('retry-broker', '重试中继', 'btn-sm', collabBusy, '') : collabBtn('rotate', '轮换并重试', 'btn-sm', collabBusy, '')) + '</td></tr>');
+  if (result.brokerError) {
+    lines.push('<tr><td>中继</td><td>' + collabPill('bad', '失败') + '</td><td>' + esc(collabOpLabel(result.brokerError.op)) + '</td><td>' + esc(result.brokerError.message) + '</td><td>' + (collabSecrets ? collabBtn('retry-broker', '重试中继', 'btn-sm', collabBusy, '') : collabBtn('rotate', '轮换并重试', 'btn-sm', collabBusy, '')) + '</td></tr>');
+  } else {
+    lines.push('<tr><td>中继</td><td>' + collabPill('ok', '完成') + '</td><td>启动中继</td><td>账号与进程已就绪</td><td></td></tr>');
+  }
   const members = (collabDraft && collabDraft._plan && collabDraft._plan.members) || [];
+  const pipeOps = ['config', 'group', 'test-broker', 'activate'];
   members.forEach(m => {
     const key = collabMemberKey(m);
     const info = (result.members || {})[key] || { ok: true, message: '' };
-    const last = (result.steps || []).filter(s => s.member === key).slice(-1)[0];
+    const mSteps = (result.steps || []).filter(s => s.member === key);
+    const last = mSteps.slice(-1)[0];
     const activated = !!(result.activated_at && result.activated_at[key]);
     const word = info.ok ? (last ? '完成' : (activated ? '已激活' : '未开始')) : '失败';
     const cls = info.ok ? ((last || activated) ? 'ok' : 'dis') : 'bad';
     const stepLabel = last ? collabOpLabel(last.op) : (activated ? collabOpLabel('activate') : '—');
+    const pipePills = pipeOps.map(op => {
+      const done = mSteps.some(s => s.op === op && s.ok !== false) || (op === 'activate' && activated && info.ok);
+      const failed = !info.ok && info.failedOp === op;
+      if (failed) return '<span class="ct-step ct-step-bad">' + esc(collabOpLabel(op)) + '</span>';
+      if (done) return '<span class="ct-step ct-step-done">' + esc(collabOpLabel(op)) + '</span>';
+      return '<span class="ct-step">' + esc(collabOpLabel(op)) + '</span>';
+    }).join('');
     const retry = !info.ok ? (collabSecrets ? collabBtn('retry-member', '重试这一台', 'btn-sm', collabBusy, '') : collabBtn('rotate', '轮换并重试', 'btn-sm', collabBusy, '')) : '';
-    lines.push('<tr data-member="' + esc(key) + '"><td>' + esc(m.location || m.site) + '</td><td>' + collabPill(cls, word) + '</td><td>' + esc(stepLabel) + '</td><td>' + esc(info.message || '') + '</td><td>' + retry + '</td></tr>');
+    const errBox = !info.ok && info.message
+      ? '<div class="ct-op-bad">' + esc(info.message) + '</div>'
+      : '';
+    lines.push('<tr data-member="' + esc(key) + '"><td>' + esc(m.location || m.site) + '</td><td>' + collabPill(cls, word) + '</td><td>' + esc(stepLabel) + '<div class="ct-steps">' + pipePills + '</div></td><td>' + (errBox || esc(info.message || '正常')) + '</td><td>' + retry + '</td></tr>');
   });
   let extra = '';
   if (collabConverge && !collabConverge.ok) extra = '<div class="collab-banner collab-banner-warn">120 秒内还没收敛。' + esc((collabConverge.reasons || []).join('；')) + '</div>';
   else if (collabConverge && collabConverge.ok) extra = '<div class="collab-banner">各成员的两条连接都已连上，对端也齐了。</div>';
   const doctors = (collabSnap && collabSnap.doctors) || [];
   if (doctors.length) extra += '<ul class="collab-check">' + doctors.map(d => '<li>' + collabPill(d.status === 'fail' ? 'bad' : 'warn', d.status) + ' ' + esc((d.location || '') + ' ' + (d.message || d.id || '')) + '</li>').join('') + '</ul>';
-  return extra + '<div class="table-scroll"><table class="data-table"><thead><tr><th>成员</th><th>结果</th><th>步骤</th><th>说明</th><th></th></tr></thead><tbody>' + lines.join('') + '</tbody></table></div>';
-}
-function collabStatusHtml() {
-  const open = collabOpenBucket();
-  if (!open) return '<p class="empty-cell">这一组已经不在了。</p>';
-  const latest = open.bucket.latest;
-  let banner = '';
-  if (open.project.inconsistent || open.bucket.inconsistent) {
-    banner = '<div class="collab-banner collab-banner-warn">这几台的组定义不一致（最新是 rev ' + esc(open.bucket.maxRev) + '）。<button type="button" class="btn-sm" data-collab-act="cover">以最新的覆盖</button></div>';
-  }
-  if (collabDissolveOpen) {
-    banner += '<div class="collab-banner collab-banner-warn"><p>解散会停掉每个成员的中继，删掉成员配置和组定义，并删掉中继上这个组的账号。已经落盘的外库副本还在。</p>'
-      + '<label>输入组标识确认<input data-collab-field="dissolve" value=""></label> '
-      + '<button type="button" class="danger-solid" data-collab-act="dissolve-go" aria-disabled="true" data-tip="先输入和组标识一模一样的文字">解散</button></div>';
-  }
   const snapRows = (collabSnap && collabSnap.rows) || [];
-  const body = (latest.members || []).map(member => {
-    const site = (open.project.sites || []).find(s => collabSameMember(s, member));
+  const eviRows = snapRows.map(r => {
+    const st = r && r.status;
+    const up = !!(st && st.publisher && st.publisher.state === 'connected' && st.subscriber && st.subscriber.state === 'connected');
+    const peerN = r && r.peers && r.peers.total != null ? r.peers.total : 0;
+    return '<div class="ct-define-row"><span>' + esc((r && r.location) || '') + '</span><span>' + (up ? ('已连上 · 对端 ' + peerN) : '未连上') + '</span></div>';
+  }).join('') || '<p class="card-note ct-foot-note">正在等待收敛快照…</p>';
+  return stepBar + extra
+    + '<div class="ct-main"><section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">逐个进度</h3></div>'
+    + '<div class="table-scroll"><table class="data-table"><thead><tr><th>成员</th><th>结果</th><th>步骤</th><th>说明</th><th></th></tr></thead><tbody>' + lines.join('') + '</tbody></table></div></section>'
+    + '<div class="ct-side"><section class="ct-card"><div class="ct-card-head"><h3 class="ct-card-title">收敛与证据</h3></div>' + eviRows
+    + '<p class="card-note ct-foot-note">刷新页面会丢失本页内存里的临时密钥，之后重试需走全组轮换。</p></section></div></div>';
+}
+function collabSetHtml(el, html) {
+  if (!el || el._h === html) return;
+  el._h = html;
+  el.innerHTML = html;
+}
+function collabSetView(view) {
+  collabViewMode = view === 'topo' ? 'topo' : 'list';
+  try { localStorage.setItem('aios_collab_status_view', collabViewMode); } catch (_) {}
+  renderCollab();
+}
+function collabServerNameOf(origin) {
+  const fleet = collabFleet || [];
+  const key = collabCodeKey(origin);
+  for (let i = 0; i < fleet.length; i++) {
+    if (fleet[i] && key && collabCodeKey(fleet[i].origin) === key) return fleet[i].name || collabHost(origin);
+  }
+  return collabHost(origin);
+}
+function collabStatusEntries(open) {
+  if (!open) return [];
+  const latest = open.bucket.latest || {};
+  const sites = (open.project && open.project.sites) || [];
+  const rows = (collabSnap && collabSnap.rows) || [];
+  return (latest.members || []).map(member => {
+    const site = sites.find(s => collabSameMember(s, member));
     const key = site ? collabMemberKey(site) : collabMemberKey({ origin: member.server, site: member.site });
-    const snap = snapRows.find(r => r.key === key) || {};
-    const relay = collabRelayWord(snap.status);
-    const pub = collabConnWord(snap.status && snap.status.publisher);
-    const sub = collabConnWord(snap.status && snap.status.subscriber);
-    const lag = collabLagText(snap.peers);
-    const dead = snap.status && snap.status.inbox ? (Number(snap.status.inbox.dead) || 0) : 0;
-    const doc = snap.doctorSummary ? (snap.doctorSummary.fail + ' 失败 / ' + snap.doctorSummary.warn + ' 警告') : '—';
-    const where = (site && site.serverName) || collabHost(member.server) || member.server || '';
-    return '<tr data-member="' + esc(key) + '"><td>' + esc(where) + '</td><td class="cell-mono">' + esc(member.site || '') + '</td><td class="cell-mono">' + esc(member.location || '') + '</td>'
-      + '<td class="cell-mono">' + esc((member.location_dbs || []).join(', ') || '—') + '</td><td>' + collabPill(relay.cls, relay.text) + '</td>'
-      + '<td>' + collabPill(pub.cls, '发布 ' + pub.text) + ' ' + collabPill(sub.cls, '订阅 ' + sub.text) + '</td>'
-      + '<td class="num">' + esc(lag) + '</td><td class="num">' + esc(dead) + '</td><td>' + esc(doc) + '</td>'
-      + '<td class="collab-acts">' + collabBtn('doctor', '预检', 'btn-sm', false, '') + collabBtn('remove', '移出', 'btn-sm', false, '') + '</td></tr>'
-      + (collabDoctor && collabDoctor.key === key ? '<tr><td colspan="10">' + collabDoctorHtml() + '</td></tr>' : '');
-  }).join('');
-  return banner + '<div class="table-scroll"><table class="data-table"><thead><tr><th>服务器</th><th>站点</th><th>location</th><th>自有库</th><th>中继</th><th>两条连接</th><th>滞后 / 最大</th><th>死信</th><th>最近预检</th><th></th></tr></thead><tbody data-collab-rows>' + body + '</tbody></table></div>';
+    let snap = null;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].key === key || rows[i].location === member.location) { snap = rows[i]; break; }
+    }
+    return { member: member, site: site || null, key: key, snap: snap || {} };
+  });
+}
+function collabLinkUp(snap) {
+  const st = snap && snap.status;
+  if (!st) return false;
+  return st.publisher && st.publisher.state === 'connected' && st.subscriber && st.subscriber.state === 'connected';
+}
+function collabAllQuiet(entries) {
+  let known = 0;
+  for (let i = 0; i < entries.length; i++) {
+    const st = entries[i].snap && entries[i].snap.status;
+    if (!st) continue;
+    known += 1;
+    if (st.active || st.intent === 'active') return false;
+  }
+  return known > 0;
+}
+function collabDeadItems(snap) {
+  const box = snap && snap.inbox;
+  const items = !box ? [] : (Array.isArray(box) ? box : (box.items || []));
+  const out = [];
+  for (let i = 0; i < items.length; i++) if (items[i] && items[i].state === 'dead') out.push(items[i]);
+  return out;
+}
+function collabDeadCount(entry) {
+  const box = entry.snap && entry.snap.status && entry.snap.status.inbox;
+  if (box && box.dead != null) return Number(box.dead) || 0;
+  return collabDeadItems(entry.snap).length;
+}
+function collabInboxTotals(entries) {
+  let pending = 0;
+  let dead = 0;
+  let done = 0;
+  for (let i = 0; i < entries.length; i++) {
+    const box = entries[i].snap && entries[i].snap.status && entries[i].snap.status.inbox;
+    if (!box) continue;
+    pending += (Number(box.pending) || 0) + (Number(box.running) || 0) + (Number(box.retrying) || 0);
+    dead += Number(box.dead) || 0;
+    done += Number(box.done) || 0;
+  }
+  return { pending: pending, dead: dead, done: done };
+}
+function collabLagTotals(entries) {
+  let behind = 0;
+  let maxLag = null;
+  let numeric = false;
+  for (let i = 0; i < entries.length; i++) {
+    const sum = collabLagSummary(entries[i].snap && entries[i].snap.peers);
+    behind += sum.behind;
+    if (sum.maxLag != null) {
+      numeric = true;
+      if (maxLag == null || sum.maxLag > maxLag) maxLag = sum.maxLag;
+    }
+  }
+  return { behind: behind, maxLag: numeric ? maxLag : (behind > 0 ? null : 0) };
+}
+function collabClock(s) {
+  const t = parseTs(s);
+  if (isNaN(t)) return '—';
+  return fmtClock(t);
+}
+function collabInboxWord(it) {
+  const state = it && it.state;
+  if (state === 'dead') return { cls: 'bad', text: '死信' };
+  if (state === 'done' && it.last_status === 'skipped') return { cls: 'off', text: '已跳过' };
+  if (state === 'done') return { cls: 'ok', text: '已落盘' };
+  if (state === 'running') return { cls: 'warn', text: '传输中' };
+  if (state === 'pending') return { cls: 'warn', text: '待处理' };
+  if (state === 'superseded') return { cls: 'off', text: '已取代' };
+  return { cls: 'off', text: state || '未知' };
+}
+function collabKpi(tone, label, value, unit, foot) {
+  const inner = '<div class="ct-kpi-label">' + esc(label) + '</div><div class="ct-kpi-val">' + esc(String(value))
+    + (unit ? '<span class="ct-kpi-unit">' + esc(unit) + '</span>' : '') + '</div><div class="ct-kpi-foot">' + esc(foot) + '</div>';
+  if (tone === 'bad') return '<section class="ct-kpi ct-kpi-bad">' + inner + '</section>';
+  if (tone === 'warn') return '<section class="ct-kpi ct-kpi-warn">' + inner + '</section>';
+  if (tone === 'ok') return '<section class="ct-kpi ct-kpi-ok">' + inner + '</section>';
+  return '<section class="ct-kpi">' + inner + '</section>';
+}
+function collabStatusTopHtml(open, entries) {
+  const latest = open.bucket.latest || {};
+  const n = entries.length;
+  let up = 0;
+  for (let i = 0; i < entries.length; i++) if (collabLinkUp(entries[i].snap)) up += 1;
+  let connCls = 'off';
+  let connText = '读取中';
+  if (collabSnap && n && up === n) { connCls = 'ok'; connText = '全部连通'; }
+  else if (collabSnap && up > 0) { connCls = 'warn'; connText = '部分连通'; }
+  else if (collabSnap) { connCls = 'bad'; connText = '未连通'; }
+  const stamp = collabSnap && collabSnap.at ? ('更新于 ' + fmtClock(collabSnap.at) + ' · 每 10 秒') : '还没刷新';
+  const dis = collabBusy ? ' aria-disabled="true"' : '';
+  const runBtn = collabAllQuiet(entries)
+    ? '<button type="button" class="btn-sm" data-collab-act="start"' + dis + '>' + icon('play') + '启动全组</button>'
+    : '<button type="button" class="btn-sm" data-collab-act="stop"' + dis + '>' + icon('square') + '停止全组</button>';
+  return '<div class="ct-top"><div class="ct-top-left">'
+    + '<button type="button" class="btn-sm" data-collab-act="back-list">返回</button>'
+    + '<span class="ct-gid">' + esc(latest.group_id || open.bucket.group_id || '') + '</span>'
+    + '<span class="tag-pill">工程 ' + esc(latest.project_code || '') + '</span>'
+    + '<span class="tag-pill">' + n + ' 个成员</span>'
+    + collabPill(connCls, connText)
+    + '<span class="card-note">' + esc(stamp) + '</span>'
+    + '</div><div class="ct-top-actions">'
+    + '<button type="button" class="btn-sm" data-collab-act="push"' + dis + '>' + icon('upload') + '推送</button>'
+    + '<button type="button" class="btn-sm" data-collab-act="pull"' + dis + '>' + icon('down') + '拉齐</button>'
+    + runBtn
+    + '<button type="button" class="btn-sm" data-collab-act="add"' + dis + '>' + icon('plus') + '加成员…</button>'
+    + '<button type="button" class="btn-sm" data-collab-act="rotate"' + dis + '>' + icon('key') + '轮换密钥…</button>'
+    + '<button type="button" class="danger btn-sm" data-collab-act="dissolve"' + dis + '>解散组…</button>'
+    + '</div></div>';
+}
+function collabKpisHtml(open, entries) {
+  const n = entries.length;
+  let up = 0;
+  for (let i = 0; i < entries.length; i++) if (collabLinkUp(entries[i].snap)) up += 1;
+  const lag = collabLagTotals(entries);
+  const box = collabInboxTotals(entries);
+  const latest = open.bucket.latest || {};
+  const b = latest.broker || {};
+  const st = collabSnap && collabSnap.broker;
+  const port = b.port || (st && st.port) || 1883;
+  const host = b.host || collabHost(b.server) || '';
+  const user = b.username || collabUsername(latest.group_id);
+  const max = lag.maxLag == null ? '—' : String(lag.maxLag);
+  const connTone = collabSnap && n && up === n ? 'ok' : (collabSnap && up === 0 ? 'bad' : (up ? 'warn' : ''));
+  const inVal = box.dead > 0 ? String(box.dead) : String(box.pending);
+  const inUnit = box.dead > 0 ? '条死信' : '待处理';
+  const brokerVal = st ? (st.running ? '在跑' : '没在跑') : '—';
+  const brokerFoot = [host && (host + ':' + port), user, st && st.version].filter(Boolean).join(' · ') || '—';
+  return '<div class="ct-kpis">'
+    + collabKpi(connTone, '连通', up + ' / ' + n, '个成员', up === n && n ? '发布与订阅都已连上' : '发布与订阅')
+    + collabKpi(lag.behind > 0 ? 'warn' : '', '对端滞后', String(lag.behind), '个库', '最大滞后 ' + max + ' 个会话')
+    + collabKpi(box.dead > 0 ? 'bad' : '', '收件箱', inVal, inUnit, '待处理 ' + box.pending + ' · 死信 ' + box.dead + ' · 已完成 ' + box.done)
+    + collabKpi(st ? (st.running ? 'ok' : 'bad') : '', 'broker', brokerVal, '', brokerFoot)
+    + '</div>';
+}
+function collabMemberHeadHtml() {
+  const listOn = collabViewMode !== 'topo';
+  const listBtn = listOn
+    ? '<button type="button" class="seg-btn active" data-collab-act="view-list" aria-pressed="true">列表</button>'
+    : '<button type="button" class="seg-btn" data-collab-act="view-list" aria-pressed="false">列表</button>';
+  const topoBtn = listOn
+    ? '<button type="button" class="seg-btn" data-collab-act="view-topo" aria-pressed="false">拓扑</button>'
+    : '<button type="button" class="seg-btn active" data-collab-act="view-topo" aria-pressed="true">拓扑</button>';
+  return '<div class="ct-card-head"><h3 class="ct-card-title">成员</h3><div class="seg-tabs" role="group" aria-label="成员视图">' + listBtn + topoBtn + '</div></div>';
+}
+function collabPreviewWord(entry) {
+  if (collabDoctor && collabDoctor.key === entry.key && !collabDoctor.loading) {
+    if (collabDoctor.error) return { cls: 'bad', text: '预检失败' };
+    const checks = collabDoctor.checks || [];
+    const fail = checks.filter(c => c.status === 'fail').length;
+    const warn = checks.filter(c => c.status === 'warn').length;
+    if (!fail && !warn) return { cls: 'ok', text: checks.length + ' 项通过' };
+    const bits = [];
+    if (fail) bits.push(fail + ' 项失败');
+    if (warn) bits.push(warn + ' 项提醒');
+    return { cls: fail ? 'bad' : 'warn', text: bits.join(' · ') };
+  }
+  const deadN = collabDeadCount(entry);
+  if (deadN) return { cls: 'bad', text: '死信 ' + deadN };
+  const relay = collabRelayWord(entry.snap && entry.snap.status);
+  if (relay.cls === 'ok') return { cls: 'ok', text: '在跑' };
+  return { cls: relay.cls, text: relay.text };
+}
+function collabExpandHtml(entry) {
+  const dead = collabDeadItems(entry.snap);
+  const deadN = collabDeadCount(entry);
+  let html = '';
+  if (deadN) {
+    const errs = [];
+    const froms = [];
+    for (let i = 0; i < dead.length; i++) {
+      const it = dead[i];
+      const src = it.location || it.from || '';
+      if (src && froms.indexOf(src) < 0) froms.push(src);
+      const db = it.dbnum != null ? ('库 ' + it.dbnum) : (it.file_name || '一条');
+      errs.push(db + '：' + (it.last_error || '死信') + (it.declared_sesno != null ? ('，会话 ' + it.declared_sesno) : ''));
+    }
+    let push = '';
+    for (let i = 0; i < froms.length && i < 3; i++) {
+      push += '<button type="button" class="btn-sm" data-collab-act="push-loc" data-loc="' + esc(froms[i]) + '">让 ' + esc(froms[i]) + ' 推送</button>';
+    }
+    const more = deadN > dead.length ? (' 还有 ' + (deadN - dead.length) + ' 条没出现在最近 15 条里。') : '';
+    html += '<div class="ct-dead"><div class="ct-dead-text">' + esc('收件箱有 ' + deadN + ' 条死信。' + errs.join('；') + more) + '</div>' + push + '</div>';
+  }
+  if (collabDoctor && collabDoctor.key === entry.key) html += collabDoctorHtml();
+  else html += '<p class="card-note">点「重新预检」看这一台的检查项。</p>';
+  const retryOff = dead.length ? '' : ' aria-disabled="true"';
+  html += '<div class="ct-detail-acts">'
+    + '<button type="button" class="primary btn-sm" data-collab-act="retry-member-dead" data-member="' + esc(entry.key) + '"' + retryOff + '>重试死信</button>'
+    + '<button type="button" class="btn-sm" data-collab-act="doctor" data-member="' + esc(entry.key) + '">重新预检</button>'
+    + '<button type="button" class="danger btn-sm" data-collab-act="remove" data-member="' + esc(entry.key) + '">移出这个成员…</button>'
+    + '</div>';
+  return html;
+}
+function collabStatusListHtml(entries) {
+  if (!entries.length) return '<p class="empty-cell">这组还没有成员。</p>';
+  const rows = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const m = entry.member;
+    const where = (entry.site && entry.site.serverName) || collabServerNameOf(m.server) || '';
+    const relay = collabRelayWord(entry.snap && entry.snap.status);
+    const pub = collabConnWord(entry.snap && entry.snap.status && entry.snap.status.publisher);
+    const sub = collabConnWord(entry.snap && entry.snap.status && entry.snap.status.subscriber);
+    const preview = collabPreviewWord(entry);
+    const deadN = collabDeadCount(entry);
+    const open = collabMemberOpen === entry.key;
+    const dbs = (m.location_dbs || []).join(' ');
+    const chev = open
+      ? '<button type="button" class="icon-btn sm" data-collab-act="member-open" data-member="' + esc(entry.key) + '" aria-label="收起"><span class="ct-chev ct-chev-on">' + icon('down') + '</span></button>'
+      : '<button type="button" class="icon-btn sm" data-collab-act="member-open" data-member="' + esc(entry.key) + '" aria-label="展开"><span class="ct-chev">' + icon('down') + '</span></button>';
+    rows.push('<tr class="ct-row" data-member="' + esc(entry.key) + '" data-collab-act="member-open"><td>' + esc(where) + (m.site ? (' · ' + esc(m.site)) : '') + '<div class="ct-member-loc">' + esc(m.location || '') + '</div></td>'
+      + '<td class="cell-mono">' + esc(dbs || '只收不发') + '</td>'
+      + '<td>' + collabPill(relay.cls, relay.text) + '<div class="card-note">发 ' + esc(pub.text) + ' · 订 ' + esc(sub.text) + '</div></td>'
+      + '<td class="num">' + esc(collabLagText(entry.snap && entry.snap.peers)) + '</td>'
+      + '<td class="num">' + (deadN ? collabPill('bad', String(deadN)) : '0') + '</td>'
+      + '<td>' + collabPill(preview.cls, preview.text) + '</td><td>' + chev + '</td></tr>');
+    if (open) rows.push('<tr class="ct-expand" data-member="' + esc(entry.key) + '"><td colspan="7">' + collabExpandHtml(entry) + '</td></tr>');
+  }
+  return '<div class="table-scroll"><table class="data-table"><thead><tr><th>站点 / location</th><th>自有库</th><th>中继 / 连接</th><th>对端滞后</th><th>死信</th><th>预检</th><th></th></tr></thead><tbody>' + rows.join('') + '</tbody></table></div>'
+    + '<p class="card-note ct-foot-note">滞后是我的自有库水位减去对方已收到的水位。只收不发的成员没有出站下载。</p>';
+}
+function collabRecentItems(entries) {
+  const out = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const box = entry.snap && entry.snap.inbox;
+    const items = !box ? [] : (Array.isArray(box) ? box : (box.items || []));
+    for (let j = 0; j < items.length; j++) {
+      const it = items[j];
+      if (!it) continue;
+      out.push({ item: it, entry: entry, at: Date.parse(it.updated_at || it.created_at || it.msg_timestamp || '') || 0 });
+    }
+  }
+  out.sort(function (a, b) { return b.at - a.at; });
+  return out.slice(0, 15);
+}
+function collabRecentRow(row) {
+  const it = row.item;
+  const word = collabInboxWord(it);
+  const from = it.location || it.from || '—';
+  const to = row.entry.member.location || '—';
+  const db = it.dbnum != null ? ('库 ' + it.dbnum) : (it.file_name || '');
+  const ses = it.declared_sesno != null ? ('会话 ' + it.declared_sesno) : '';
+  const retry = it.state === 'dead' && it.id
+    ? '<button type="button" class="btn-sm" data-collab-act="retry-inbox" data-member="' + esc(row.entry.key) + '" data-inbox-id="' + esc(it.id) + '">重试</button>'
+    : '';
+  const meta = '<div class="ct-recent-meta">' + esc(collabClock(it.updated_at || it.created_at || it.msg_timestamp)) + '</div>';
+  const route = '<div class="ct-recent-route">' + esc([db, ses].filter(Boolean).join(' ')) + '<div class="card-note">' + esc(from + ' → ' + to) + '</div></div>';
+  const side = '<div class="ct-recent-meta">' + collabPill(word.cls, word.text) + retry + '</div>';
+  if (it.state === 'dead') return '<div class="ct-recent-row ct-recent-row-dead">' + meta + route + side + '</div>';
+  return '<div class="ct-recent-row">' + meta + route + side + '</div>';
+}
+function collabRecentHtml(entries) {
+  const totals = collabInboxTotals(entries);
+  const items = collabRecentItems(entries);
+  let body = '<p class="empty-cell">最近没有同步记录</p>';
+  if (!collabSnap) body = '<p class="empty-cell">正在读取…</p>';
+  else if (!items.length) {
+    let missing = entries.length > 0;
+    for (let i = 0; i < entries.length; i++) if (entries[i].snap && entries[i].snap.inbox) missing = false;
+    body = '<p class="empty-cell">' + (missing ? '没读到收件箱' : '最近没有同步记录') + '</p>';
+  } else {
+    const rows = [];
+    for (let i = 0; i < items.length; i++) rows.push(collabRecentRow(items[i]));
+    body = '<div class="ct-recent-list">' + rows.join('') + '</div>';
+  }
+  return '<div class="ct-card-head"><h3 class="ct-card-title">最近同步</h3></div>' + body
+    + '<p class="card-note ct-foot-note">待处理 ' + totals.pending + ' · 死信 ' + totals.dead + ' · 已完成 ' + totals.done + ' · 各成员最近 15 条</p>';
+}
+function collabDefineHtml(open) {
+  const latest = open.bucket.latest || {};
+  const bad = !!(open.project.inconsistent || open.bucket.inconsistent);
+  const rev = latest.rev != null ? latest.rev : open.bucket.maxRev;
+  const b = latest.broker || {};
+  const port = b.port || 1883;
+  const host = b.host || collabHost(b.server) || '';
+  const who = collabServerNameOf(b.server);
+  const user = b.username || collabUsername(latest.group_id);
+  const secret = collabSecrets ? '已设置，只写不回显' : '本页没有上次的密钥。轮换会重新生成，只写不回显';
+  const when = latest.updated_at ? (fmtDateTime(latest.updated_at) + (latest.updated_by ? (' · ' + latest.updated_by) : '')) : '—';
+  return '<div class="ct-card-head"><h3 class="ct-card-title">组定义</h3><span class="card-note">rev ' + esc(rev) + '</span>' + (bad ? collabPill('warn', '不一致') : collabPill('ok', '一致')) + '</div>'
+    + '<div class="ct-define-row"><span>broker</span><span>' + esc([who, host && (host + ':' + port), user].filter(Boolean).join(' · ')) + '</span></div>'
+    + '<div class="ct-define-row"><span>密钥</span><span>' + esc(secret) + '</span></div>'
+    + '<div class="ct-define-row"><span>最近修改</span><span>' + esc(when) + '</span></div>'
+    + '<div class="ct-define-acts"><button type="button" class="btn-sm" data-collab-act="rotate">轮换密钥…</button><button type="button" class="danger btn-sm" data-collab-act="dissolve">解散组…</button></div>';
+}
+function collabBrokerFace(open, entries) {
+  const latest = open.bucket.latest || {};
+  const b = latest.broker || {};
+  const st = collabSnap && collabSnap.broker;
+  const port = b.port || (st && st.port) || 1883;
+  const host = b.host || collabHost(b.server) || '';
+  const running = !!(st && st.running);
+  let links = 0;
+  for (let i = 0; i < entries.length; i++) if (collabLinkUp(entries[i].snap)) links += 1;
+  const bits = [];
+  if (st && st.version) bits.push(String(st.version));
+  bits.push(st ? (running ? '在跑' : '没在跑') : '状态未知');
+  bits.push(links + ' 个连接');
+  let up = '';
+  if (st && st.started_at && running) {
+    const t = parseTs(st.started_at);
+    if (!isNaN(t)) up = '已运行 ' + fmtDur(Date.now() - t);
+  }
+  return {
+    a: bits.join(' · '),
+    b: [collabServerNameOf(b.server), host ? (host + ':' + port) : '', up].filter(Boolean).join(' · '),
+    state: st ? (running ? 'ok' : 'bad') : 'idle'
+  };
+}
+function collabTopoFaces(entries) {
+  const faces = {};
+  const nodeLive = (collabLiveState && collabLiveState.nodeLive) || {};
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const m = entry.member;
+    const where = (entry.site && entry.site.serverName) || collabServerNameOf(m.server) || '';
+    const relay = collabRelayWord(entry.snap && entry.snap.status);
+    const deadN = collabDeadCount(entry);
+    const dbs = (m.location_dbs || []).join(' ');
+    const live = nodeLive[m.location] || {};
+    let state = 'idle';
+    if (deadN || relay.cls === 'bad' || live.state === 'failed') state = 'bad';
+    else if (relay.cls === 'ok') state = 'ok';
+    else if (relay.cls === 'warn' || relay.cls === 'off') state = 'warn';
+    faces[m.location] = {
+      name: (where ? where + ' · ' : '') + (m.site || ''),
+      loc: m.location || '',
+      dbs: dbs || '只收不发',
+      meta: relay.text + (deadN ? (' · 死信 ' + deadN) : ''),
+      state: state,
+      liveText: live.text || '',
+      liveState: live.state || 'idle',
+      percent: live.percent != null ? live.percent : null,
+      flash: !!live.flash,
+      taskId: live.taskId || ''
+    };
+  }
+  return faces;
+}
+function collabEdgeDetailHtml(edge, entries) {
+  let sender = null;
+  let receiver = null;
+  for (let i = 0; i < entries.length; i++) {
+    if (entries[i].member.location === edge.from) sender = entries[i];
+    if (entries[i].member.location === edge.to) receiver = entries[i];
+  }
+  const title = edge.kind === 'mqtt' ? (edge.from + ' → broker') : (edge.from + ' → ' + edge.to);
+  const dbs = edge.dbs && edge.dbs.length ? ('库 ' + edge.dbs.join(' ')) : '';
+  const addr = sender && sender.member.advertise_base ? ('下载地址 ' + sender.member.advertise_base) : '';
+  const lagBit = edge.lagCount && !(edge.reason && edge.reason.indexOf('滞后') >= 0) ? ('滞后 ' + edge.lagCount + ' 个库') : '';
+  let liveBit = '';
+  if (edge.kind === 'download' && collabLiveState && Array.isArray(collabLiveState.items)) {
+    const subBits = [];
+    for (let i = 0; i < collabLiveState.items.length; i++) {
+      const it = collabLiveState.items[i];
+      if (it.from !== edge.from) continue;
+      for (let r = 0; r < it.receivers.length; r++) {
+        const rec = it.receivers[r];
+        if (rec.to !== edge.to) continue;
+        if (!rec.inFlight && !it.active && rec.outcome !== 'dead' && rec.outcome !== 'retrying') continue;
+        const sizeStr = collabFmtBytes(it.cba_bytes);
+        const diffStr = it.diff ? ('变更 +' + it.diff.inserted + '/-' + it.diff.deleted + '/~' + it.diff.modified) : '';
+        const stStr = rec.inFlight
+          ? (rec.stage + (rec.percent != null ? (' ' + rec.percent + '%') : ''))
+          : (rec.outcome || '已落盘');
+        subBits.push([it.code, stStr, sizeStr, diffStr].filter(Boolean).join(' '));
+      }
+    }
+    if (subBits.length) liveBit = '实况：' + subBits.join('；');
+  }
+  const text = esc([edge.kind === 'mqtt' ? 'MQTT 连线' : 'CBA 下载', dbs, liveBit, edge.reason || '', lagBit, addr].filter(Boolean).join(' · '));
+  let acts = '';
+  if (edge.kind === 'download') {
+    acts += '<button type="button" class="btn-sm" data-collab-act="push-loc" data-loc="' + esc(edge.from) + '">让 ' + esc(edge.from) + ' 推送</button>';
+    acts += '<button type="button" class="primary btn-sm" data-collab-act="retry-selected"' + (edge.deadCount ? '' : ' aria-disabled="true"') + '>重试死信</button>';
+  } else if (sender) {
+    acts += '<button type="button" class="btn-sm" data-collab-act="doctor" data-member="' + esc(sender.key) + '">重新预检</button>';
+  }
+  return '<div class="ct-detail-text"><b>' + esc(title) + '</b> ' + text + '</div><div class="ct-detail-acts">' + acts + '</div>';
+}
+function collabNodeDetailHtml(entry) {
+  const m = entry.member;
+  const relay = collabRelayWord(entry.snap && entry.snap.status);
+  const pub = collabConnWord(entry.snap && entry.snap.status && entry.snap.status.publisher);
+  const sub = collabConnWord(entry.snap && entry.snap.status && entry.snap.status.subscriber);
+  const dead = collabDeadItems(entry.snap);
+  const deadN = collabDeadCount(entry);
+  const dbs = (m.location_dbs || []).join(' ') || '只收不发';
+  const text = esc([dbs, relay.text, '发布 ' + pub.text, '订阅 ' + sub.text, '滞后 ' + collabLagText(entry.snap && entry.snap.peers), deadN ? ('死信 ' + deadN) : '', m.advertise_base ? ('下载地址 ' + m.advertise_base) : ''].filter(Boolean).join(' · '));
+  const acts = '<button type="button" class="btn-sm" data-collab-act="push-loc" data-loc="' + esc(m.location) + '">让 ' + esc(m.location) + ' 推送</button>'
+    + '<button type="button" class="primary btn-sm" data-collab-act="retry-member-dead" data-member="' + esc(entry.key) + '"' + (dead.length ? '' : ' aria-disabled="true"') + '>重试死信</button>'
+    + '<button type="button" class="btn-sm" data-collab-act="doctor" data-member="' + esc(entry.key) + '">重新预检</button>'
+    + '<button type="button" class="danger btn-sm" data-collab-act="remove" data-member="' + esc(entry.key) + '">移出这个成员…</button>';
+  return '<div class="ct-detail-text"><b>' + esc(m.location || '') + '</b> ' + text + '</div><div class="ct-detail-acts">' + acts + '</div>';
+}
+function collabTopoDetailHtml(open, entries) {
+  if (!collabTopoSel) return '';
+  if (collabTopoSel.indexOf('edge:') === 0) {
+    const key = collabTopoSel.slice(5);
+    const edges = (collabTopoCache && collabTopoCache.edges) || [];
+    let edge = null;
+    for (let i = 0; i < edges.length; i++) if (edges[i].key === key) edge = edges[i];
+    if (!edge) return '<div class="ct-detail-text">这条连线已经不在当前布局里。</div>';
+    return collabEdgeDetailHtml(edge, entries);
+  }
+  if (collabTopoSel.indexOf('node:') === 0) {
+    const key = collabTopoSel.slice(5);
+    if (key === 'broker') {
+      const face = collabBrokerFace(open, entries);
+      const user = ((open.bucket.latest || {}).broker || {}).username || collabUsername(open.bucket.group_id);
+      return '<div class="ct-detail-text"><b>broker</b> ' + esc([face.a, face.b, '账号 ' + user].filter(Boolean).join(' · ')) + '</div>';
+    }
+    let entry = null;
+    for (let i = 0; i < entries.length; i++) if (entries[i].member.location === key) entry = entries[i];
+    if (!entry) return '<div class="ct-detail-text">这个节点已经不在组里。</div>';
+    return collabNodeDetailHtml(entry);
+  }
+  return '';
+}
+function collabPaintTopo(host, open, entries) {
+  if (!host || !open) return;
+  const group = open.bucket.latest || { members: [] };
+  const width = host.clientWidth >= 320 ? host.clientWidth : 836;
+  const layout = topoLayout(group, { width: width });
+  if (layout.overflow) {
+    if (host.dataset.mode !== 'overflow') {
+      host.dataset.mode = 'overflow';
+      host.style.height = '';
+      host.innerHTML = '<p class="ct-overflow">' + esc(layout.reason) + '</p><p class="ct-overflow"><button type="button" class="btn-sm" data-collab-act="view-list">改看列表</button></p>';
+    }
+    collabTopoCache = { layout: layout, edges: [] };
+    return;
+  }
+  if (host.dataset.mode !== 'canvas') {
+    host.dataset.mode = 'canvas';
+    host.textContent = '';
+  }
+  const edges = topoEdgeState(topoEdges(group, layout), (collabSnap && collabSnap.rows) || []);
+  const edgeLive = (collabLiveState && collabLiveState.edgeLive) || {};
+  for (let i = 0; i < edges.length; i++) {
+    const elv = edgeLive[edges[i].key];
+    if (!elv) continue;
+    edges[i].liveState = elv.liveState || '';
+    edges[i].flying = !!elv.flying;
+    edges[i].flowing = !!elv.flowing;
+    edges[i].liveChip = elv.chip || '';
+    edges[i].concurrentCount = elv.concurrentCount || 1;
+  }
+  collabTopoCache = { layout: layout, edges: edges };
+  const hidden = typeof document !== 'undefined' && !!document.hidden;
+  topoMount(host, {
+    layout: layout,
+    edges: edges,
+    selected: collabTopoSel,
+    faces: collabTopoFaces(entries),
+    broker: collabBrokerFace(open, entries),
+    reducedMotion: collabReducedMotion() || hidden
+  });
+}
+function collabStatusShellHtml() {
+  return '<div class="ct-page"><div data-collab-status-top></div><div data-collab-status-banner></div><div data-collab-status-kpis></div>'
+    + '<div class="ct-main"><section class="ct-card ct-members"><div data-collab-member-head></div><div data-collab-list></div>'
+    + '<div data-collab-topo class="ct-topo"><div data-collab-topo-host class="ct-host"></div><div data-collab-topo-detail class="ct-detail"></div>'
+    + '<div class="ct-legend"><span class="ct-swatch">MQTT 连线</span><span class="ct-swatch ct-swatch-bc">广播</span><span class="ct-swatch ct-swatch-dl">CBA 下载</span><span class="ct-swatch ct-swatch-done">刚落盘</span><span class="ct-swatch ct-swatch-bad">死信 / 失败</span></div>'
+    + '<div data-collab-topo-live></div>'
+    + '</div></section><div class="ct-side"><section class="ct-card" data-collab-recent></section><section class="ct-card" data-collab-define></section></div></div></div>';
+}
+function collabPaintStatus() {
+  const root = byId('collab-body');
+  if (!root) return;
+  const open = collabOpenBucket();
+  if (!open) {
+    collabSetHtml(root.querySelector('[data-collab-status-top]'), '<p class="empty-cell">这一组已经不在了。</p>');
+    collabSetHtml(root.querySelector('[data-collab-status-banner]'), '');
+    collabSetHtml(root.querySelector('[data-collab-status-kpis]'), '');
+    collabSetHtml(root.querySelector('[data-collab-member-head]'), '');
+    collabSetHtml(root.querySelector('[data-collab-list]'), '');
+    collabSetHtml(root.querySelector('[data-collab-recent]'), '');
+    collabSetHtml(root.querySelector('[data-collab-define]'), '');
+    return;
+  }
+  const entries = collabStatusEntries(open);
+  collabSetHtml(root.querySelector('[data-collab-status-top]'), collabStatusTopHtml(open, entries));
+  const banner = (open.project.inconsistent || open.bucket.inconsistent)
+    ? '<div class="collab-banner collab-banner-warn">这几台的组定义不一致（最新是 rev ' + esc(open.bucket.maxRev) + '）。<button type="button" class="btn-sm" data-collab-act="cover">以最新的覆盖</button></div>'
+    : '';
+  collabSetHtml(root.querySelector('[data-collab-status-banner]'), banner);
+  collabSetHtml(root.querySelector('[data-collab-status-kpis]'), collabKpisHtml(open, entries));
+  collabSetHtml(root.querySelector('[data-collab-member-head]'), collabMemberHeadHtml());
+  const listBox = root.querySelector('[data-collab-list]');
+  const topoBox = root.querySelector('[data-collab-topo]');
+  const topo = collabViewMode === 'topo';
+  if (listBox) listBox.classList.toggle('hidden', topo);
+  if (topoBox) topoBox.classList.toggle('hidden', !topo);
+  if (!topo) collabSetHtml(listBox, collabStatusListHtml(entries));
+  else {
+    collabPaintTopo(root.querySelector('[data-collab-topo-host]'), open, entries);
+    collabSetHtml(root.querySelector('[data-collab-topo-detail]'), collabTopoDetailHtml(open, entries));
+    collabSetHtml(root.querySelector('[data-collab-topo-live]'), collabLiveBarHtml(collabLiveState));
+  }
+  collabSetHtml(root.querySelector('[data-collab-recent]'), topo && collabLiveState ? collabLiveSideHtml(entries, collabLiveState) : collabRecentHtml(entries));
+  collabSetHtml(root.querySelector('[data-collab-define]'), collabDefineHtml(open));
 }
 function collabDoctorHtml() {
   if (!collabDoctor) return '';
@@ -12700,19 +13571,21 @@ function collabShellHtml() {
   if (collabStage === 'broker') return collabBrokerHtml();
   if (collabStage === 'assign') return collabAssignHtml();
   if (collabStage === 'check') return collabCheckHtml();
-  if (collabStage === 'precheck' || collabStage === 'progress' || collabStage === 'status') return '<div data-collab-slot></div>';
+  if (collabStage === 'precheck' || collabStage === 'progress') return '<div data-collab-slot></div>';
+  if (collabStage === 'status') return collabStatusShellHtml();
   return '';
 }
 function collabSlotHtml() {
   if (collabStage === 'list') return collabListHtml();
   if (collabStage === 'precheck') return collabPrecheckHtml();
   if (collabStage === 'progress') return collabProgressHtml();
-  if (collabStage === 'status') return collabStatusHtml();
   return '';
 }
 function renderCollab() {
   const body = byId('collab-body');
   if (!body) return;
+  const sec = byId('view-collab');
+  if (sec) sec.classList.toggle('ct-status-on', collabStage === 'status');
   setText('collab-summary', collabSummaryText());
   const tools = byId('collab-tools');
   const th = collabToolsHtml();
@@ -12722,12 +13595,77 @@ function renderCollab() {
     body.dataset.key = key;
     body.innerHTML = collabShellHtml();
   }
-  const slot = body.querySelector('[data-collab-slot]');
-  if (slot) {
-    const html = collabSlotHtml();
-    if (slot._h !== html) { slot.innerHTML = html; slot._h = html; }
+  if (collabStage === 'status') collabPaintStatus();
+  else {
+    const slot = body.querySelector('[data-collab-slot]');
+    if (slot) {
+      const html = collabSlotHtml();
+      if (slot._h !== html) { slot.innerHTML = html; slot._h = html; }
+    }
   }
   collabFillDbs();
+  if (collabStage === 'assign') collabPaintAssignPreview();
+}
+function collabPaintAssignPreview() {
+  const root = byId('collab-body');
+  if (!root || collabStage !== 'assign') return;
+  const plan = collabPlanFromDraft();
+  const check = validateCollabPlan(plan);
+  const checkBox = root.querySelector('[data-collab-assign-check]');
+  if (checkBox) collabSetHtml(checkBox, collabAssignCheckBoxHtml());
+  const pickedList = ((collabDraft && collabDraft.members) || []).filter(m => m.picked);
+  pickedList.forEach((m, idx) => {
+    const key = collabMemberKey(m);
+    const issue = collabMemberIssueText(idx, check);
+    const errEl = root.querySelector('[data-collab-member-err="' + key + '"]');
+    if (errEl) {
+      errEl.textContent = issue;
+      errEl.className = 'field-msg' + (issue ? ' err' : '');
+    }
+    const badgeEl = root.querySelector('[data-collab-member-badge="' + key + '"]');
+    if (badgeEl) collabSetHtml(badgeEl, issue ? collabPill('bad', '需修正') : '');
+  });
+  const tools = byId('collab-tools');
+  const th = collabToolsHtml();
+  if (tools && tools._h !== th) { tools.innerHTML = th; tools._h = th; }
+  const host = root.querySelector('[data-collab-assign-topo]');
+  if (!host) return;
+  const groupDoc = collabBuildGroup(plan, { rev: 1 }, '');
+  const width = host.clientWidth >= 280 ? host.clientWidth : 360;
+  const layout = topoLayout(groupDoc, { width: width });
+  if (layout.overflow) {
+    host.dataset.mode = 'overflow';
+    host.style.height = '';
+    host.innerHTML = '<p class="ct-overflow">' + esc(layout.reason) + '</p>';
+    return;
+  }
+  if (host.dataset.mode !== 'canvas') {
+    host.dataset.mode = 'canvas';
+    host.textContent = '';
+  }
+  const edges = topoEdges(groupDoc, layout);
+  const faces = {};
+  (groupDoc.members || []).forEach(m => {
+    faces[m.location] = {
+      name: m.site || m.location,
+      loc: m.location || '',
+      dbs: (m.location_dbs || []).join(' ') || '只收不发',
+      meta: m.advertise_base || '',
+      state: 'ok'
+    };
+  });
+  topoMount(host, {
+    layout: layout,
+    edges: edges,
+    selected: '',
+    faces: faces,
+    broker: {
+      a: (groupDoc.broker.host || '') + ':' + (groupDoc.broker.port || 1883),
+      b: groupDoc.broker.username || '',
+      state: 'ok'
+    },
+    reducedMotion: true
+  });
 }
 function collabFillDbs() {
   const root = byId('collab-body');
@@ -12818,16 +13756,113 @@ function collabPatchBrokerMsg() {
   el.textContent = msg;
   el.className = 'field-msg' + (msg ? ' err' : '');
 }
-function collabPatchDissolve() {
-  const root = byId('collab-body');
-  if (!root) return;
-  const input = root.querySelector('[data-collab-field="dissolve"]');
-  const btn = root.querySelector('[data-collab-act="dissolve-go"]');
-  if (!input || !btn) return;
+function collabFillSteps(id, lines) {
+  const ul = byId(id);
+  if (!ul) return;
+  const html = (lines || []).map(t => '<li>' + esc(t) + '</li>').join('');
+  if (ul._h === html) return;
+  ul._h = html;
+  ul.innerHTML = html;
+}
+function collabOpShow(kind) {
+  const names = ['dissolve', 'remove', 'rotate'];
+  for (let i = 0; i < names.length; i++) {
+    const el = byId('collab-op-' + names[i]);
+    if (el) el.classList.toggle('hidden', names[i] !== kind);
+  }
+}
+function collabOpSync() {
+  const ok = byId('collab-op-ok');
+  if (!ok) return;
+  let on = collabOpKind === 'remove' || collabOpKind === 'rotate';
+  if (collabOpKind === 'dissolve') {
+    const open = collabOpenBucket();
+    const input = byId('collab-dissolve-input');
+    on = !!(open && input && collabDissolveMatch(input.value, open.bucket.group_id));
+  }
+  ok.disabled = !on;
+  if (on) ok.removeAttribute('aria-disabled');
+  else ok.setAttribute('aria-disabled', 'true');
+}
+function collabOpCancel() {
+  collabOpKind = '';
+  hideModal('collab-op-modal');
+}
+function collabOpOpenDissolve() {
   const open = collabOpenBucket();
-  const ok = !!(open && collabDissolveMatch(input.value, open.bucket.group_id));
-  if (ok) btn.removeAttribute('aria-disabled');
-  else btn.setAttribute('aria-disabled', 'true');
+  if (!open) return;
+  const latest = open.bucket.latest || {};
+  const n = (latest.members || []).length;
+  const b = latest.broker || {};
+  const who = collabServerNameOf(b.server) || '中继';
+  const user = b.username || collabUsername(latest.group_id || open.bucket.group_id);
+  collabOpKind = 'dissolve';
+  collabOpMember = '';
+  setText('collab-op-title', '解散协同组 ' + (latest.group_id || open.bucket.group_id || '') + '？');
+  setText('collab-dissolve-label', '输入组标识 ' + (latest.group_id || open.bucket.group_id || '') + ' 确认');
+  collabFillSteps('collab-dissolve-steps', [
+    n + ' 个成员依次：停止中继 → 删除协同配置 → 删除组定义',
+    'broker ' + who + '：删除账号 ' + user + '（broker 本身继续跑，其他组不受影响）',
+    '保留：各站的台账和压缩包，再加入时接着用'
+  ]);
+  const input = byId('collab-dissolve-input');
+  if (input) input.value = '';
+  collabOpShow('dissolve');
+  const ok = byId('collab-op-ok');
+  if (ok) { ok.className = 'danger-solid'; ok.textContent = '解散组'; }
+  collabOpSync();
+  showModal('collab-op-modal', '#collab-dissolve-input');
+}
+function collabOpOpenRemove(memberKey) {
+  const plan = collabStatusPlan();
+  const who = plan && collabMemberByKey(plan, memberKey);
+  if (!who) return;
+  const left = Math.max(0, ((plan.members || []).length) - 1);
+  collabOpKind = 'remove';
+  collabOpMember = memberKey;
+  setText('collab-op-title', '移出成员 ' + (who.location || '') + '？');
+  collabFillSteps('collab-remove-steps', [
+    '先停止它的中继',
+    '删除它的协同配置和组定义',
+    '其余 ' + left + ' 个成员改写组定义，不再包含它'
+  ]);
+  const box = byId('collab-remove-rotate');
+  if (box) box.checked = true;
+  collabOpShow('remove');
+  const ok = byId('collab-op-ok');
+  if (ok) { ok.className = 'danger-solid'; ok.textContent = '移出'; }
+  collabOpSync();
+  showModal('collab-op-modal', '#collab-op-cancel');
+}
+function collabOpOpenRotate() {
+  const plan = (collabDraft && collabDraft._plan) || collabStatusPlan();
+  if (!plan) return;
+  const n = (plan.members || []).length;
+  const who = collabServerNameOf(plan.broker && (plan.broker.origin || plan.broker.server)) || '中继';
+  collabOpKind = 'rotate';
+  collabOpMember = '';
+  setText('collab-op-title', '轮换全组密钥？');
+  collabFillSteps('collab-rotate-steps', [
+    '重新生成共享密钥和 broker 口令（只在本页内存）',
+    'broker ' + who + '：更新账号的口令并重启',
+    n + ' 个成员逐个写新配置并重新激活'
+  ]);
+  collabOpShow('rotate');
+  const ok = byId('collab-op-ok');
+  if (ok) { ok.className = 'primary'; ok.textContent = '开始轮换'; }
+  collabOpSync();
+  showModal('collab-op-modal', '#collab-op-cancel');
+}
+async function collabOpOk() {
+  const ok = byId('collab-op-ok');
+  if (!ok || ok.disabled || collabBusy) return;
+  const kind = collabOpKind;
+  const member = collabOpMember;
+  const rotate = !!(byId('collab-remove-rotate') && byId('collab-remove-rotate').checked);
+  collabOpCancel();
+  if (kind === 'dissolve') await collabDissolve();
+  else if (kind === 'remove') await collabRemove(member, rotate);
+  else if (kind === 'rotate') await collabRotate(true);
 }
 function collabFillHosts() {
   const broker = collabDraftBroker();
@@ -13082,19 +14117,45 @@ async function collabStartDeploy(plan) {
   if (result && result.ok && !result.stopped) await collabWaitConverge(plan, epoch);
   if (epoch === collabEpoch) renderCollab();
 }
+function collabServerCapsOf(member) {
+  const origin = collabCodeKey(collabServerId(member));
+  const fleet = collabFleet || [];
+  for (let i = 0; i < fleet.length; i++) {
+    if (fleet[i] && origin && collabCodeKey(fleet[i].origin) === origin && Array.isArray(fleet[i].caps)) {
+      return fleet[i].caps;
+    }
+  }
+  if (!origin && typeof agentInfo !== 'undefined' && agentInfo && Array.isArray(agentInfo.caps)) return agentInfo.caps;
+  return null;
+}
 async function collabReadSnap(plan, epoch) {
   const members = (plan && plan.members) || [];
   const rows = await Promise.all(members.map(async m => {
     const key = collabMemberKey(m);
     const base = collabApiBase(m);
     const site = collabSiteArg(m);
+    const caps = collabServerCapsOf(m);
+    const hasActivityCap = !caps || caps.indexOf('collab.activity.v1') >= 0;
     let status = null;
     let peers = null;
     try { status = collabUnwrap(await api('/v1/collab/status', { site: site, silentAuth: true }, base, getTokenForBase(base))); }
     catch (e) { status = null; }
     try { peers = collabUnwrap(await api('/v1/collab/peers', { site: site, silentAuth: true }, base, getTokenForBase(base))); }
     catch (e) { peers = null; }
-    return { key: key, location: m.location, status: status, peers: peers };
+    let inbox = null;
+    try { inbox = collabUnwrap(await api('/v1/collab/inbox?limit=15', { site: site, silentAuth: true }, base, getTokenForBase(base))); }
+    catch (e) { inbox = null; }
+    let activity = null;
+    let activityDegraded = !hasActivityCap;
+    if (hasActivityCap) {
+      try {
+        activity = collabUnwrap(await api('/v1/collab/activity?recent=20', { site: site, silentAuth: true }, base, getTokenForBase(base)));
+      } catch (e) {
+        activity = null;
+        activityDegraded = true;
+      }
+    }
+    return { key: key, location: m.location, status: status, peers: peers, inbox: inbox, activity: activity, activityDegraded: activityDegraded, caps: caps };
   }));
   if (epoch != null && epoch !== collabEpoch) return null;
   return rows;
@@ -13130,17 +14191,86 @@ async function collabWaitConverge(plan, epoch) {
   if (collabSnap) collabSnap.doctors = doctors;
   renderCollab();
 }
+async function collabReadBroker(latest) {
+  if (!latest || !latest.broker) return null;
+  const base = collabBrokerBase(latest);
+  const port = Number(latest.broker.port) || 1883;
+  try {
+    return collabUnwrap(await api('/v1/broker/status?port=' + encodeURIComponent(String(port)), { site: '', silentAuth: true }, base, getTokenForBase(base)));
+  } catch (_) {
+    return null;
+  }
+}
 async function collabRefreshStatus() {
   const open = collabOpenBucket();
   if (!open || collabBusy) return;
   const epoch = collabEpoch;
-  const members = (open.bucket.latest.members || []).map(member => {
+  const latest = open.bucket.latest;
+  const members = (latest.members || []).map(member => {
     const site = (open.project.sites || []).find(s => collabSameMember(s, member));
     return site || { origin: member.server, server: member.server, site: member.site, siteKey: '', base: '', location: member.location };
   });
-  const rows = await collabReadSnap({ members: members }, epoch);
-  if (!rows || epoch !== collabEpoch || collabStage !== 'status') return;
-  collabSnap = { rows: rows, doctors: (collabSnap && collabSnap.doctors) || [] };
+  const pair = await Promise.all([collabReadSnap({ members: members }, epoch), collabReadBroker(latest)]);
+  if (!pair[0] || epoch !== collabEpoch || collabStage !== 'status') return;
+  const now = Date.now();
+  collabSnap = { rows: pair[0], doctors: (collabSnap && collabSnap.doctors) || [], broker: pair[1], at: now };
+  collabLiveEvents = liveEvents(collabLiveState, { rows: pair[0] }, now);
+  collabLiveState = liveMerge(latest, pair[0], now, collabLiveState);
+  renderCollab();
+}
+// 拓扑视图下每 2 秒只拉一次各成员的 activity（SC-7）
+async function collabRefreshLiveOnly() {
+  const open = collabOpenBucket();
+  if (!open || collabBusy || collabStage !== 'status') return;
+  const epoch = collabEpoch;
+  const latest = open.bucket.latest;
+  const prevRows = (collabSnap && collabSnap.rows) || [];
+  const members = (latest.members || []).map(member => {
+    const site = (open.project.sites || []).find(s => collabSameMember(s, member));
+    return site || { origin: member.server, server: member.server, site: member.site, siteKey: '', base: '', location: member.location };
+  });
+  const rows = await Promise.all(members.map(async m => {
+    const key = collabMemberKey(m);
+    const base = collabApiBase(m);
+    const site = collabSiteArg(m);
+    const caps = collabServerCapsOf(m);
+    let prev = null;
+    for (let i = 0; i < prevRows.length; i++) {
+      if (prevRows[i].key === key || prevRows[i].location === m.location) { prev = prevRows[i]; break; }
+    }
+    const hasActivityCap = (!caps || caps.indexOf('collab.activity.v1') >= 0) && !(prev && prev.activityDegraded);
+    let activity = null;
+    let activityDegraded = !hasActivityCap;
+    let inbox = prev ? prev.inbox : null;
+    if (hasActivityCap) {
+      try {
+        activity = collabUnwrap(await api('/v1/collab/activity?recent=20', { site: site, silentAuth: true }, base, getTokenForBase(base)));
+      } catch (e) {
+        activity = null;
+        activityDegraded = true;
+      }
+    }
+    if (activityDegraded) {
+      try {
+        inbox = collabUnwrap(await api('/v1/collab/inbox?limit=15', { site: site, silentAuth: true }, base, getTokenForBase(base)));
+      } catch (_) {}
+    }
+    return {
+      key: key,
+      location: m.location,
+      status: prev ? prev.status : null,
+      peers: prev ? prev.peers : null,
+      inbox: inbox,
+      activity: activity,
+      activityDegraded: activityDegraded,
+      caps: caps
+    };
+  }));
+  if (epoch !== collabEpoch || collabStage !== 'status') return;
+  const now = Date.now();
+  collabSnap = { rows: rows, doctors: (collabSnap && collabSnap.doctors) || [], broker: collabSnap && collabSnap.broker, at: now };
+  collabLiveEvents = liveEvents(collabLiveState, { rows: rows }, now);
+  collabLiveState = liveMerge(latest, rows, now, collabLiveState);
   renderCollab();
 }
 function collabStatusPlan() {
@@ -13194,20 +14324,22 @@ function collabGoWizard(project, mode) {
   collabMakeDraft(project, mode);
   collabStage = 'members';
   collabGroupKey = '';
-  collabDissolveOpen = false;
   renderCollab();
 }
 function collabGoStatus(project) {
   collabStage = 'status';
   collabGroupKey = project.key;
-  collabDissolveOpen = false;
   collabDoctor = null;
+  collabMemberOpen = '';
+  collabTopoSel = '';
+  collabTopoCache = null;
   collabEpoch += 1;
   renderCollab();
   collabRefreshStatus();
 }
 async function collabOnAct(act, el) {
-  if (collabBusy && act !== 'back-list') return;
+  const viewOnly = act === 'back-list' || act === 'view-list' || act === 'view-topo' || act === 'member-open' || act === 'topo-edge' || act === 'topo-node';
+  if (collabBusy && !viewOnly) return;
   const projectKey = el && el.closest ? (el.closest('[data-collab-project]') && el.closest('[data-collab-project]').getAttribute('data-collab-project')) : '';
   const memberKey = el && el.closest ? (el.closest('[data-member]') && el.closest('[data-member]').getAttribute('data-member')) : '';
   if (act === 'refresh') { collabRefreshFleet(); return; }
@@ -13222,11 +14354,10 @@ async function collabOnAct(act, el) {
   }
   if (act === 'back' || act === 'back-list') {
     if (collabStage !== 'list' && collabStage !== 'status' && act === 'back' && ['broker', 'assign', 'check', 'precheck'].indexOf(collabStage) >= 0) {
-      const order = ['members', 'broker', 'assign', 'check', 'precheck'];
-      const i = order.indexOf(collabStage);
       if (collabStage === 'assign' || collabStage === 'broker') collabReadAssignDom();
       if (collabStage === 'broker') collabReadBrokerDom();
-      collabStage = order[Math.max(0, i - 1)];
+      if (collabStage === 'precheck') collabStage = 'assign';
+      else collabStage = 'members';
       renderCollab();
       return;
     }
@@ -13236,10 +14367,41 @@ async function collabOnAct(act, el) {
     collabStage = 'list';
     collabDraft = null;
     collabSecrets = null;
-    collabDissolveOpen = false;
+    collabMemberOpen = '';
+    collabTopoSel = '';
     renderCollab();
     return;
   }
+  if (act === 'view-list' || act === 'view-topo') { collabSetView(act === 'view-topo' ? 'topo' : 'list'); return; }
+  if (act === 'live-pause') { collabLivePaused = !collabLivePaused; renderCollab(); return; }
+  if (act === 'live-filter') { collabLiveOnlyActive = !collabLiveOnlyActive; renderCollab(); return; }
+  if (act === 'go-task') {
+    if (typeof switchView === 'function') switchView('jobs');
+    return;
+  }
+  if (act === 'member-open') {
+    collabMemberOpen = collabMemberOpen === memberKey ? '' : memberKey;
+    renderCollab();
+    return;
+  }
+  if (act === 'topo-edge') {
+    const key = el.getAttribute('data-edge-key') || '';
+    const sel = 'edge:' + key;
+    collabTopoSel = collabTopoSel === sel ? '' : sel;
+    renderCollab();
+    return;
+  }
+  if (act === 'topo-node') {
+    const key = el.getAttribute('data-node-key') || '';
+    const sel = 'node:' + key;
+    collabTopoSel = collabTopoSel === sel ? '' : sel;
+    renderCollab();
+    return;
+  }
+  if (act === 'retry-inbox') { collabRetryInbox(memberKey, [el.getAttribute('data-inbox-id') || '']); return; }
+  if (act === 'retry-member-dead') { collabRetryMemberDead(memberKey); return; }
+  if (act === 'retry-selected') { collabRetrySelected(); return; }
+  if (act === 'push-loc') { collabPushLocations([el.getAttribute('data-loc') || '']); return; }
   if (act === 'next') { collabNext(); return; }
   if (act === 'deploy') { collabConfirmDeploy(); return; }
   if (act === 'copy-fw') { collabCopyFw(); return; }
@@ -13258,21 +14420,23 @@ async function collabOnAct(act, el) {
   if (act === 'retry-broker' || act === 'retry-member') { collabRetryFrom(act, memberKey); return; }
   if (act === 'rotate') { collabRotate(); return; }
   if (act === 'stop' || act === 'start' || act === 'push' || act === 'pull') { collabBroadcast(act); return; }
-  if (act === 'remove') { collabRemove(memberKey); return; }
-  if (act === 'dissolve') { collabDissolveOpen = true; renderCollab(); return; }
+  if (act === 'remove') { collabOpOpenRemove(memberKey); return; }
+  if (act === 'dissolve') { collabOpOpenDissolve(); return; }
   if (act === 'dissolve-go') { collabDissolve(); return; }
   if (act === 'cover') { collabCover(); return; }
   if (act === 'doctor') { collabToggleDoctor(memberKey); return; }
 }
 function collabNext() {
   if (!collabDraft) return;
-  if (collabStage === 'members') {
+  if (collabStage === 'members' || collabStage === 'broker') {
     const root = byId('collab-body');
     if (root) root.querySelectorAll('[data-collab-field="pick"]').forEach(el => {
       const m = collabDraftMember(el.getAttribute('data-member'));
       if (m && !m.locked && !el.disabled) m.picked = !!el.checked;
     });
+    collabReadBrokerDom();
     const gidNow = collabIntendGroupId();
+    collabDraft.group_id = gidNow;
     (collabDraft.members || []).forEach(m => {
       if (m.locked) m.picked = true;
       else if (collabMemberBlock(m, gidNow)) m.picked = false;
@@ -13281,12 +14445,6 @@ function collabNext() {
     const fresh = picked.filter(m => !m.locked);
     if (picked.length < 2) { toast('至少勾选 2 个成员', 'warn'); return; }
     if (collabDraft.mode === 'add' && !fresh.length) { toast('先勾一个还没进组的站点', 'warn'); return; }
-    collabStage = 'broker';
-    renderCollab();
-    return;
-  }
-  if (collabStage === 'broker') {
-    collabReadBrokerDom();
     if (!collabIdOk(collabDraft.group_id)) { toast('组标识不合格式', 'warn'); return; }
     const conflict = collabGroupIdConflict(collabDraft.group_id, collabDraft.project_code, collabAllGroups());
     if (conflict.conflict) { toast('这个组标识已经用在工程「' + conflict.project_code + '」上', 'warn'); return; }
@@ -13299,15 +14457,7 @@ function collabNext() {
     collabEnsureDbnums();
     return;
   }
-  if (collabStage === 'assign') {
-    collabReadAssignDom();
-    const check = validateCollabPlan(collabPlanFromDraft());
-    collabStage = 'check';
-    renderCollab();
-    if (!check.ok) toast(check.errors[0].message, 'warn');
-    return;
-  }
-  if (collabStage === 'check') {
+  if (collabStage === 'assign' || collabStage === 'check') {
     collabReadAssignDom();
     const check = validateCollabPlan(collabPlanFromDraft());
     if (!check.ok) { toast(check.errors[0].message, 'warn'); renderCollab(); return; }
@@ -13338,16 +14488,10 @@ function collabRetryFrom(act, memberKey) {
   next.secrets = collabSecrets;
   collabStartDeploy(next);
 }
-async function collabRotate() {
+async function collabRotate(skipConfirm) {
   const plan = (collabDraft && collabDraft._plan) || collabStatusPlan();
   if (!plan) return;
-  const ok = await askConfirm({
-    title: '轮换全组密钥？',
-    body: '页面上已经没有上次的密钥。继续会重新生成口令和共享密钥，重写中继账号和每个成员的配置，再逐个激活。这段时间验签会失败，收敛后恢复。',
-    okLabel: '轮换并下发',
-    danger: true
-  });
-  if (!ok) return;
+  if (!skipConfirm) { collabOpOpenRotate(); return; }
   collabSecrets = collabGenerateSecrets();
   const next = Object.assign({}, plan, { mode: 'rotate', secrets: collabSecrets, revSame: true });
   if (collabDraft) collabDraft._plan = next;
@@ -13366,35 +14510,26 @@ async function collabBroadcast(act) {
   toast(result.ok ? (collabOpLabel(op) + '已发给每个成员') : '有成员没做成', result.ok ? 'ok' : 'bad');
   collabRefreshStatus();
 }
-async function collabRemove(memberKey) {
+async function collabRemove(memberKey, rotateAfter) {
   const plan = collabStatusPlan();
   if (!plan || !memberKey) return;
-  const who = collabMemberByKey(plan, memberKey);
-  const ok = await askConfirm({
-    title: '移出这个成员？',
-    body: '会停止「' + ((who && who.location) || '该成员') + '」的中继，删掉它的成员配置和组定义。其余成员改写组定义，不再包含它。外库副本的只读属性要另外清。',
-    okLabel: '移出',
-    danger: true
-  });
-  if (!ok) return;
   const reduced = collabWithoutMember(plan, memberKey);
   const doc = collabBuildGroup(reduced, { rev: reduced.plannedRev }, new Date().toISOString());
   const runPlan = Object.assign({}, plan, { groupDoc: doc, plannedRev: doc.rev, secrets: collabSecrets });
   const result = await collabRunOpList(collabRemoveSteps(plan, memberKey), runPlan);
   if (!result) return;
-  toast(result.ok ? '已移出。建议轮换密钥。' : '移出没全部做成', result.ok ? 'ok' : 'bad');
-  if (result.ok) {
-    toast('建议轮换密钥。点了就重新生成并下发。', 'warn', { actionLabel: '轮换密钥', onAction: () => collabRotate(), sticky: true });
-  }
+  toast(result.ok ? '已移出' : '移出没全部做成', result.ok ? 'ok' : 'bad');
+  if (result.ok && rotateAfter) { await collabRotate(true); return; }
+  if (result.ok) toast('建议轮换密钥。', 'warn', { actionLabel: '轮换密钥', onAction: function () { collabRotate(); }, sticky: true });
   collabEpoch += 1;
-  collabRefreshFleet();
+  await collabRefreshFleet();
+  if (collabStage === 'status') collabRefreshStatus();
 }
 async function collabDissolve() {
   const open = collabOpenBucket();
   const plan = collabStatusPlan();
   if (!open || !plan) return;
-  const root = byId('collab-body');
-  const input = root && root.querySelector('[data-collab-field="dissolve"]');
+  const input = byId('collab-dissolve-input');
   if (!input || !collabDissolveMatch(input.value, open.bucket.group_id)) {
     toast('输入的组标识和「' + open.bucket.group_id + '」不一致', 'warn');
     return;
@@ -13403,10 +14538,82 @@ async function collabDissolve() {
   if (!result) return;
   toast(result.ok ? '组已解散' : '解散没全部做成', result.ok ? 'ok' : 'bad');
   collabSecrets = null;
-  collabDissolveOpen = false;
   collabStage = 'list';
+  collabMemberOpen = '';
+  collabTopoSel = '';
   collabEpoch += 1;
   collabRefreshFleet();
+}
+async function collabRetryInbox(memberKey, ids) {
+  const plan = collabStatusPlan();
+  const m = plan && collabMemberByKey(plan, memberKey);
+  const list = (ids || []).filter(Boolean);
+  if (!m) { toast('没有这个成员', 'warn'); return; }
+  if (!list.length) { toast('没有可重试的死信', 'warn'); return; }
+  let bad = 0;
+  for (let i = 0; i < list.length; i++) {
+    try {
+      await collabSend({
+        method: 'POST',
+        path: '/v1/collab/inbox/' + encodeURIComponent(String(list[i])) + '/retry',
+        site: collabSiteArg(m),
+        base: collabApiBase(m),
+        silent: true,
+        body: {}
+      });
+    } catch (e) {
+      bad += 1;
+      toast(collabErrMessage(e), 'bad');
+    }
+  }
+  if (!bad) toast('已把死信放回队列', 'ok');
+  else if (bad < list.length) toast('还有死信没能重试', 'warn');
+  collabRefreshStatus();
+}
+function collabRetryMemberDead(memberKey) {
+  const entries = collabStatusEntries(collabOpenBucket());
+  let entry = null;
+  for (let i = 0; i < entries.length; i++) if (entries[i].key === memberKey) entry = entries[i];
+  if (!entry) return;
+  const ids = [];
+  const dead = collabDeadItems(entry.snap);
+  for (let i = 0; i < dead.length; i++) if (dead[i].id) ids.push(dead[i].id);
+  collabRetryInbox(memberKey, ids);
+}
+function collabSelectedEdge() {
+  if (!collabTopoSel || collabTopoSel.indexOf('edge:') !== 0) return null;
+  const key = collabTopoSel.slice(5);
+  const edges = (collabTopoCache && collabTopoCache.edges) || [];
+  for (let i = 0; i < edges.length; i++) if (edges[i].key === key) return edges[i];
+  return null;
+}
+function collabRetrySelected() {
+  const edge = collabSelectedEdge();
+  if (!edge) return;
+  const entries = collabStatusEntries(collabOpenBucket());
+  let entry = null;
+  for (let i = 0; i < entries.length; i++) if (entries[i].member.location === edge.to) entry = entries[i];
+  if (!entry) return;
+  const ids = [];
+  const items = edge.deadItems || [];
+  for (let i = 0; i < items.length; i++) if (items[i].id) ids.push(items[i].id);
+  collabRetryInbox(entry.key, ids);
+}
+async function collabPushLocations(locs) {
+  const plan = collabStatusPlan();
+  if (!plan) return;
+  const keys = [];
+  const members = plan.members || [];
+  for (let i = 0; i < members.length; i++) {
+    if (locs.indexOf(members[i].location) >= 0) keys.push(collabMemberKey(members[i]));
+  }
+  if (!keys.length) { toast('没有这个成员', 'warn'); return; }
+  const steps = [];
+  for (let i = 0; i < keys.length; i++) steps.push({ phase: 'member', op: 'push', member: keys[i], wave: 0, seq: 0 });
+  const result = await collabRunOpList(steps, plan);
+  if (!result) return;
+  toast(result.ok ? '已让它推送' : '推送没做成', result.ok ? 'ok' : 'bad');
+  collabRefreshStatus();
 }
 async function collabCover() {
   const open = collabOpenBucket();
@@ -13432,10 +14639,10 @@ async function collabCover() {
   collabRefreshFleet();
 }
 async function collabToggleDoctor(memberKey) {
-  if (collabDoctor && collabDoctor.key === memberKey && !collabDoctor.loading) { collabDoctor = null; renderCollab(); return; }
   const plan = collabStatusPlan();
   const m = plan && collabMemberByKey(plan, memberKey);
   if (!m) return;
+  collabMemberOpen = memberKey;
   collabDoctor = { key: memberKey, loading: true, checks: [], error: '' };
   renderCollab();
   const epoch = collabEpoch;
@@ -13463,12 +14670,10 @@ async function collabCopyFw() {
   toast('没能复制，请选中命令自己复制', 'warn');
 }
 function collabOnField(el) {
-  if (!el || !collabDraft && el.getAttribute('data-collab-field') !== 'dissolve') {
-    if (el && el.getAttribute('data-collab-field') === 'dissolve') collabPatchDissolve();
-    return;
-  }
+  if (!el || !el.getAttribute) return;
   const field = el.getAttribute('data-collab-field');
-  if (field === 'dissolve') { collabPatchDissolve(); return; }
+  if (field === 'dissolve') { collabOpSync(); return; }
+  if (!collabDraft) return;
   if (field === 'group-id' || field === 'port') { collabPatchBrokerMsg(); return; }
   if (field === 'broker') { collabDraft.brokerOrigin = el.value; return; }
   if (field === 'pick') {
@@ -13481,6 +14686,7 @@ function collabOnField(el) {
   if (field === 'location') m.location = el.value.trim();
   else if (field === 'broker-host') { m.broker_host = el.value.trim(); m.broker_host_edited = true; }
   else if (field === 'advertise') { m.advertise_base = el.value.trim(); m.advertise_edited = true; }
+  if (collabStage === 'assign') collabPaintAssignPreview();
 }
 function collabOnDb(el) {
   const box = el.closest && el.closest('[data-collab-dbs]');
@@ -13489,6 +14695,7 @@ function collabOnDb(el) {
   const nums = [];
   box.querySelectorAll('[data-collab-db]').forEach(boxEl => { if (boxEl.checked) nums.push(Number(boxEl.value)); });
   m.location_dbs = nums;
+  if (collabStage === 'assign') collabPaintAssignPreview();
 }
 function enterCollab() {
   if (!collabOpened) {
@@ -13498,6 +14705,12 @@ function enterCollab() {
   renderCollab();
   if (collabStage === 'list') collabRefreshFleet();
   else if (collabStage === 'status') collabRefreshStatus();
+}
+function collabLiveTick() {
+  if (curView !== 'collab') return;
+  const hidden = typeof document !== 'undefined' && !!document.hidden;
+  const ms = livePollMs({ hidden: hidden, viewMode: collabViewMode, stage: collabStage, paused: collabLivePaused });
+  if (ms === 2000 && !collabBusy) collabRefreshLiveOnly();
 }
 function collabTick() {
   collabTickN += 1;
@@ -13532,10 +14745,1671 @@ function collabBoot() {
     if (el.getAttribute('data-collab-db') != null) collabOnDb(el);
     else if (el.getAttribute('data-collab-field')) collabOnField(el);
   });
+  const opModal = byId('collab-op-modal');
+  if (opModal) {
+    opModal.addEventListener('input', collabOpSync);
+    opModal.addEventListener('change', collabOpSync);
+  }
   collabRefreshEntry();
   setInterval(collabTick, 10000);
+  setInterval(collabLiveTick, 2000);
 }
 collabBoot();
+
+// =========================================================================
+// 异地协同拓扑（规范 047 M1）
+// topoLayout / topoEdges / topoEdgeState 是纯函数，可被 web-unit.js 的 grab() 单独抽出来测。
+// topoMount 按 data-node-key / data-edge-key 打补丁，刷新时不拆掉容器，留给实况动效。
+// =========================================================================
+
+function topoLayout(group, opts) {
+  function normOrigin(raw) {
+    const s = String(raw == null ? '' : raw).trim();
+    if (!s) return '';
+    try {
+      const u = new URL(/^https?:\/\//i.test(s) ? s : ('http://' + s));
+      return (u.protocol + '//' + u.host).toLowerCase();
+    } catch (_) {
+      return s.toLowerCase().replace(/\/+$/, '');
+    }
+  }
+  function hostOf(raw) {
+    const s = String(raw == null ? '' : raw).trim();
+    if (!s) return '';
+    try {
+      const u = new URL(/^https?:\/\//i.test(s) ? s : ('http://' + s));
+      return u.host || s;
+    } catch (_) {
+      return s;
+    }
+  }
+  const members = Array.isArray(group && group.members) ? group.members : [];
+  const buckets = [];
+  const byKey = {};
+  for (let i = 0; i < members.length; i++) {
+    const m = members[i] || {};
+    const raw = String(m.server || m.origin || '').trim();
+    const key = normOrigin(raw) || 'unknown';
+    if (!byKey[key]) {
+      const host = hostOf(raw) || key;
+      const bucket = { key: key, name: host, host: host, members: [], raws: [] };
+      byKey[key] = bucket;
+      buckets.push(bucket);
+    }
+    byKey[key].raws.push(m);
+  }
+  const memberCount = members.length;
+  const machineCount = buckets.length;
+  if (memberCount > 8 || machineCount > 4) {
+    return {
+      overflow: true,
+      reason: '成员超过 8 个或机器超过 4 台，请改看列表视图',
+      memberCount: memberCount,
+      machineCount: machineCount
+    };
+  }
+  const width = Math.max(320, Math.floor(Number(opts && opts.width) || 836));
+  const pad = 8;
+  const gapX = 12;
+  const gapY = 12;
+  const brokerW = 220;
+  const brokerH = 64;
+  const brokerSrc = (group && group.broker) || {};
+  const broker = {
+    key: 'broker',
+    x: Math.round((width - brokerW) / 2),
+    y: 8,
+    w: brokerW,
+    h: brokerH,
+    host: String(brokerSrc.host || hostOf(brokerSrc.server || brokerSrc.origin || '') || ''),
+    port: Number(brokerSrc.port) || 1883,
+    username: String(brokerSrc.username || ''),
+    server: String(brokerSrc.server || brokerSrc.origin || '')
+  };
+  let cols = 1;
+  if (machineCount === 2) cols = 2;
+  else if (machineCount > 2) {
+    const across = (width - pad * 2 - gapX * (machineCount - 1)) / machineCount;
+    cols = across >= 200 ? machineCount : 2;
+  }
+  const machineW = Math.floor((width - pad * 2 - gapX * Math.max(0, cols - 1)) / cols);
+  const innerPad = 10;
+  const nameH = 22;
+  const nodeGap = 8;
+  const nodeH = 72;
+  const wantW = 168;
+  const innerW = Math.max(40, machineW - innerPad * 2);
+  let per = Math.floor((innerW + nodeGap) / (wantW + nodeGap));
+  if (per < 1) per = 1;
+  let nodeW = wantW;
+  if (per * wantW + (per - 1) * nodeGap > innerW) {
+    per = 1;
+    nodeW = innerW;
+  }
+  const specs = buckets.map(bucket => {
+    const n = bucket.raws.length;
+    const rows = Math.max(1, Math.ceil(n / per));
+    const nodesH = rows * nodeH + (rows - 1) * nodeGap;
+    return { bucket: bucket, rows: rows, blockH: innerPad + nodesH + nameH };
+  });
+  const rowCount = Math.max(1, Math.ceil(machineCount / cols));
+  const rowH = [];
+  for (let r = 0; r < rowCount; r++) {
+    let h = 0;
+    for (let c = 0; c < cols; c++) {
+      const spec = specs[r * cols + c];
+      if (spec && spec.blockH > h) h = spec.blockH;
+    }
+    rowH.push(h);
+  }
+  const top0 = broker.y + broker.h + 28;
+  const yOf = [];
+  let cursor = top0;
+  for (let r = 0; r < rowCount; r++) {
+    yOf.push(cursor);
+    cursor += (rowH[r] || 0) + gapY;
+  }
+  const machines = [];
+  const nodes = [];
+  for (let i = 0; i < specs.length; i++) {
+    const spec = specs[i];
+    const col = i % cols;
+    const row = Math.floor(i / cols);
+    const machine = {
+      key: spec.bucket.key,
+      name: spec.bucket.name,
+      host: spec.bucket.host,
+      x: pad + col * (machineW + gapX),
+      y: yOf[row],
+      w: machineW,
+      h: spec.blockH,
+      members: []
+    };
+    const list = spec.bucket.raws;
+    for (let n = 0; n < list.length; n++) {
+      const m = list[n];
+      const loc = String(m.location || ('m' + nodes.length));
+      const rowIn = Math.floor(n / per);
+      const colIn = n % per;
+      const inRow = Math.min(per, list.length - rowIn * per);
+      const used = inRow * nodeW + (inRow - 1) * nodeGap;
+      const x0 = machine.x + innerPad + Math.floor(Math.max(0, innerW - used) / 2);
+      const node = {
+        key: loc,
+        location: loc,
+        machineKey: machine.key,
+        x: x0 + colIn * (nodeW + nodeGap),
+        y: machine.y + innerPad + rowIn * (nodeH + nodeGap),
+        w: nodeW,
+        h: nodeH,
+        site: String(m.site || ''),
+        server: String(m.server || m.origin || ''),
+        location_dbs: Array.isArray(m.location_dbs) ? m.location_dbs.slice() : [],
+        broker_host: String(m.broker_host || ''),
+        advertise_base: String(m.advertise_base || '')
+      };
+      machine.members.push(node);
+      nodes.push(node);
+    }
+    machines.push(machine);
+  }
+  let bottom = broker.y + broker.h;
+  for (let i = 0; i < machines.length; i++) bottom = Math.max(bottom, machines[i].y + machines[i].h);
+  return {
+    overflow: false,
+    width: width,
+    height: bottom + 72,
+    broker: broker,
+    machines: machines,
+    nodes: nodes
+  };
+}
+
+function topoEdges(group, layout) {
+  function hits(x1, y1, x2, y2, nodes, a, b, pad) {
+    const steps = 32;
+    for (let i = 1; i < steps; i++) {
+      const t = i / steps;
+      const x = x1 + (x2 - x1) * t;
+      const y = y1 + (y2 - y1) * t;
+      for (let k = 0; k < nodes.length; k++) {
+        const n = nodes[k];
+        if (!n || n === a || n === b || n.location === a.location || n.location === b.location) continue;
+        if (x > n.x - pad && x < n.x + n.w + pad && y > n.y - pad && y < n.y + n.h + pad) return true;
+      }
+    }
+    return false;
+  }
+  function sideLine(a, b, sign) {
+    const off = sign * 7;
+    const acx = a.x + a.w / 2;
+    const acy = a.y + a.h / 2;
+    const bcx = b.x + b.w / 2;
+    const bcy = b.y + b.h / 2;
+    if (Math.abs(acx - bcx) + 1 < Math.abs(acy - bcy)) {
+      const y1 = acy <= bcy ? a.y + a.h : a.y;
+      const y2 = acy <= bcy ? b.y : b.y + b.h;
+      return [[acx + off, y1], [bcx + off, y2]];
+    }
+    const leftToRight = acx <= bcx;
+    const x1 = leftToRight ? a.x + a.w : a.x;
+    const x2 = leftToRight ? b.x : b.x + b.w;
+    return [[x1, acy + off], [x2, bcy + off]];
+  }
+  function clearX(node, y1, y2, nodes) {
+    const candidates = [node.x + node.w / 2, node.x - 6, node.x + node.w + 6];
+    for (let i = 0; i < candidates.length; i++) {
+      const x = candidates[i];
+      if (!hits(x, y1, x, y2, nodes, node, node, 0)) return x;
+    }
+    return node.x + node.w / 2;
+  }
+  if (!layout || layout.overflow) return [];
+  const members = Array.isArray(group && group.members) ? group.members : [];
+  const nodes = layout.nodes || [];
+  const byLoc = {};
+  for (let i = 0; i < nodes.length; i++) byLoc[nodes[i].location] = nodes[i];
+  const port = Number(group && group.broker && group.broker.port) || 1883;
+  const broker = layout.broker;
+  const edges = [];
+  for (let i = 0; i < members.length; i++) {
+    const m = members[i] || {};
+    const loc = String(m.location || ('m' + i));
+    const node = byLoc[loc];
+    if (!node || !broker) continue;
+    edges.push({
+      key: 'mqtt:' + loc,
+      kind: 'mqtt',
+      from: loc,
+      to: 'broker',
+      label: String(m.broker_host || '') + ':' + port,
+      points: [[broker.x + broker.w / 2, broker.y + broker.h], [node.x + node.w / 2, node.y]]
+    });
+  }
+  for (let i = 0; i < members.length; i++) {
+    const a = members[i] || {};
+    const dbs = Array.isArray(a.location_dbs) ? a.location_dbs : [];
+    if (!dbs.length) continue;
+    const locA = String(a.location || ('m' + i));
+    const na = byLoc[locA];
+    if (!na) continue;
+    for (let j = 0; j < members.length; j++) {
+      if (i === j) continue;
+      const b = members[j] || {};
+      const locB = String(b.location || ('m' + j));
+      if (locA === locB) continue;
+      const nb = byLoc[locB];
+      if (!nb) continue;
+      const sign = locA < locB ? 1 : -1;
+      const acx = na.x + na.w / 2;
+      const acy = na.y + na.h / 2;
+      const bcx = nb.x + nb.w / 2;
+      const bcy = nb.y + nb.h / 2;
+      let points;
+      if (!hits(acx, acy, bcx, bcy, nodes, na, nb, 6)) {
+        points = sideLine(na, nb, sign);
+      } else {
+        let lane = Math.max(na.y + na.h, nb.y + nb.h) + (sign > 0 ? 12 : 26);
+        for (let guard = 0; guard < 6; guard++) {
+          if (!hits(acx, lane, bcx, lane, nodes, na, nb, 1)) break;
+          lane += 16;
+        }
+        const x1 = clearX(na, na.y + na.h, lane, nodes);
+        const x2 = clearX(nb, nb.y + nb.h, lane, nodes);
+        points = [[x1, na.y + na.h], [x1, lane], [x2, lane], [x2, nb.y + nb.h]];
+      }
+      edges.push({
+        key: 'dl:' + locA + '->' + locB,
+        kind: 'download',
+        from: locA,
+        to: locB,
+        dbs: dbs.slice(),
+        points: points
+      });
+    }
+  }
+  return edges;
+}
+
+function topoEdgeState(edges, snapRows) {
+  function rowMap(rows) {
+    const map = {};
+    const list = Array.isArray(rows) ? rows : [];
+    for (let i = 0; i < list.length; i++) {
+      const row = list[i];
+      if (row && row.location) map[row.location] = row;
+    }
+    return map;
+  }
+  function inboxItems(row) {
+    const box = row && row.inbox;
+    if (!box) return [];
+    if (Array.isArray(box)) return box;
+    return Array.isArray(box.items) ? box.items : [];
+  }
+  function peerItems(row) {
+    const box = row && row.peers;
+    if (!box) return [];
+    if (Array.isArray(box)) return box;
+    return Array.isArray(box.items) ? box.items : [];
+  }
+  const byLoc = rowMap(snapRows);
+  const list = Array.isArray(edges) ? edges : [];
+  const out = [];
+  for (let i = 0; i < list.length; i++) {
+    const edge = list[i] || {};
+    const fromRow = byLoc[edge.from];
+    const toRow = byLoc[edge.to];
+    let state = 'idle';
+    let deadCount = 0;
+    let lagCount = 0;
+    let reason = '';
+    const deadItems = [];
+    if (edge.kind === 'mqtt') {
+      const st = fromRow && fromRow.status;
+      if (!st) state = 'idle';
+      else {
+        const pub = st.publisher && st.publisher.state;
+        const sub = st.subscriber && st.subscriber.state;
+        if (pub === 'connected' && sub === 'connected') state = 'ok';
+        else if (pub === 'disconnected' || sub === 'disconnected') {
+          state = 'bad';
+          reason = (st.publisher && st.publisher.last_error) || (st.subscriber && st.subscriber.last_error) || '连接断开';
+        } else state = 'warn';
+      }
+    } else {
+      const items = inboxItems(toRow);
+      for (let k = 0; k < items.length; k++) {
+        const it = items[k];
+        if (!it || it.state !== 'dead') continue;
+        const src = it.location || it.from || '';
+        if (src !== edge.from) continue;
+        deadCount += 1;
+        deadItems.push({
+          id: it.id || '',
+          dbnum: it.dbnum,
+          file_name: it.file_name || '',
+          last_error: it.last_error || '',
+          declared_sesno: it.declared_sesno,
+          location: src,
+          state: it.state
+        });
+      }
+      const peers = peerItems(fromRow);
+      const lagDbs = [];
+      for (let p = 0; p < peers.length; p++) {
+        const peer = peers[p];
+        if (!peer || peer.location !== edge.to) continue;
+        const lags = Array.isArray(peer.lag) ? peer.lag : [];
+        let saw = false;
+        for (let j = 0; j < lags.length; j++) {
+          const lag = lags[j];
+          if (!lag || (lag.status !== 'behind' && lag.status !== 'never_received')) continue;
+          saw = true;
+          lagCount += 1;
+          if (lag.dbnum != null) lagDbs.push(lag.dbnum);
+        }
+        if (!saw && Number(peer.behind_count) > 0) lagCount += Number(peer.behind_count);
+      }
+      if (deadCount) {
+        state = 'bad';
+        const bits = [];
+        for (let d = 0; d < deadItems.length; d++) {
+          const item = deadItems[d];
+          const db = item.dbnum != null ? ('库 ' + item.dbnum + '：') : '';
+          bits.push(db + (item.last_error || '死信'));
+        }
+        reason = bits.join('；');
+      } else if (lagCount) {
+        state = 'warn';
+        reason = lagDbs.length ? ('滞后 ' + lagDbs.join('、')) : ('滞后 ' + lagCount + ' 个库');
+      } else if (fromRow || toRow) state = 'ok';
+      else state = 'idle';
+    }
+    const next = {
+      key: edge.key,
+      kind: edge.kind,
+      from: edge.from,
+      to: edge.to,
+      label: edge.label,
+      points: edge.points,
+      state: state,
+      deadCount: deadCount,
+      lagCount: lagCount,
+      reason: reason,
+      deadItems: deadItems
+    };
+    if (edge.dbs) next.dbs = edge.dbs;
+    out.push(next);
+  }
+  return out;
+}
+
+function topoByKey(root, attr, key) {
+  if (!root) return null;
+  const kids = root.children || [];
+  for (let i = 0; i < kids.length; i++) {
+    if (kids[i].getAttribute(attr) === key) return kids[i];
+  }
+  return null;
+}
+
+function topoDropMissing(root, attr, keep) {
+  if (!root) return;
+  const gone = [];
+  const kids = root.children || [];
+  for (let i = 0; i < kids.length; i++) {
+    if (!keep[kids[i].getAttribute(attr)]) gone.push(kids[i]);
+  }
+  for (let i = 0; i < gone.length; i++) gone[i].remove();
+}
+
+function topoPlace(el, box) {
+  el.style.left = box.x + 'px';
+  el.style.top = box.y + 'px';
+  el.style.width = box.w + 'px';
+  el.style.height = box.h + 'px';
+}
+
+function topoSlot(el, name, text) {
+  const node = el.querySelector('[data-slot="' + name + '"]');
+  const value = text == null ? '' : String(text);
+  if (node && node.textContent !== value) node.textContent = value;
+}
+
+function topoPathD(points) {
+  if (!points || !points.length) return '';
+  let d = 'M' + points[0][0] + ' ' + points[0][1];
+  for (let i = 1; i < points.length; i++) d += ' L' + points[i][0] + ' ' + points[i][1];
+  return d;
+}
+
+function topoArrowPoints(points) {
+  if (!points || points.length < 2) return '';
+  const b = points[points.length - 1];
+  const a = points[points.length - 2];
+  const dx = b[0] - a[0];
+  const dy = b[1] - a[1];
+  const len = Math.sqrt(dx * dx + dy * dy) || 1;
+  const ux = dx / len;
+  const uy = dy / len;
+  const p1x = b[0] - ux * 8 - uy * 4;
+  const p1y = b[1] - uy * 8 + ux * 4;
+  const p2x = b[0] - ux * 8 + uy * 4;
+  const p2y = b[1] - uy * 8 - ux * 4;
+  return b[0] + ',' + b[1] + ' ' + p1x + ',' + p1y + ' ' + p2x + ',' + p2y;
+}
+
+function topoEnsureCard(parent, key, kind) {
+  let el = topoByKey(parent, 'data-node-key', key);
+  if (el) return el;
+  el = document.createElement('div');
+  el.setAttribute('data-node-key', key);
+  el.setAttribute('data-collab-act', 'topo-node');
+  if (kind === 'broker') {
+    el.className = 'ct-broker';
+    el.innerHTML = '<div class="ct-k">broker</div><div class="ct-sub" data-slot="a"></div><div class="ct-sub" data-slot="b"></div>';
+  } else if (kind === 'machine') {
+    el.className = 'ct-machine';
+    el.removeAttribute('data-collab-act');
+    el.innerHTML = '<div class="ct-machine-name" data-slot="name"></div>';
+  } else {
+    el.className = 'ct-node';
+    el.innerHTML = '<div class="ct-k" data-slot="name"></div><div class="ct-loc" data-slot="loc"></div><div class="ct-dbs" data-slot="dbs"></div><div class="ct-meta" data-slot="meta"></div><div class="ct-live-line" data-slot="live"></div><div class="ct-node-prog hidden" data-slot="prog"><div class="ct-node-prog-fill" data-slot="prog-fill"></div></div>';
+  }
+  parent.appendChild(el);
+  return el;
+}
+
+function topoEnsureEdge(svg, key) {
+  let g = topoByKey(svg, 'data-edge-key', key);
+  if (g) return g;
+  const ns = 'http://www.w3.org/2000/svg';
+  g = document.createElementNS(ns, 'g');
+  g.setAttribute('data-edge-key', key);
+  g.setAttribute('data-collab-act', 'topo-edge');
+  const hit = document.createElementNS(ns, 'path');
+  hit.setAttribute('class', 'ct-hit');
+  const line = document.createElementNS(ns, 'path');
+  line.setAttribute('class', 'ct-line');
+  const arrow = document.createElementNS(ns, 'polygon');
+  arrow.setAttribute('class', 'ct-arrow');
+  const dot = document.createElementNS(ns, 'circle');
+  dot.setAttribute('class', 'ct-fly-dot hidden');
+  dot.setAttribute('r', '4');
+  const text = document.createElementNS(ns, 'text');
+  text.setAttribute('class', 'ct-elabel');
+  text.setAttribute('text-anchor', 'middle');
+  g.appendChild(hit);
+  g.appendChild(line);
+  g.appendChild(arrow);
+  g.appendChild(dot);
+  g.appendChild(text);
+  svg.appendChild(g);
+  return g;
+}
+
+function topoMount(host, model) {
+  if (!host || !model || !model.layout || model.layout.overflow) return;
+  const layout = model.layout;
+  const edges = model.edges || [];
+  const selected = model.selected || '';
+  let machines = host.querySelector('[data-collab-topo-machines]');
+  let svg = host.querySelector('[data-collab-topo-svg]');
+  let cards = host.querySelector('[data-collab-topo-nodes]');
+  if (!machines || !svg || !cards) {
+    host.textContent = '';
+    machines = document.createElement('div');
+    machines.setAttribute('data-collab-topo-machines', '');
+    machines.className = 'ct-layer';
+    svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('data-collab-topo-svg', '');
+    svg.setAttribute('class', 'ct-svg');
+    cards = document.createElement('div');
+    cards.setAttribute('data-collab-topo-nodes', '');
+    cards.className = 'ct-layer ct-cards';
+    host.appendChild(machines);
+    host.appendChild(svg);
+    host.appendChild(cards);
+  }
+  host.style.height = layout.height + 'px';
+  host.classList.toggle('ct-reduced-motion', !!model.reducedMotion);
+  svg.setAttribute('viewBox', '0 0 ' + layout.width + ' ' + layout.height);
+  svg.setAttribute('width', String(layout.width));
+  svg.setAttribute('height', String(layout.height));
+  const keepM = {};
+  const list = layout.machines || [];
+  for (let i = 0; i < list.length; i++) {
+    const m = list[i];
+    keepM[m.key] = true;
+    const el = topoEnsureCard(machines, m.key, 'machine');
+    topoPlace(el, m);
+    topoSlot(el, 'name', m.name || m.host || '');
+  }
+  topoDropMissing(machines, 'data-node-key', keepM);
+  const keepN = { broker: true };
+  const brokerEl = topoEnsureCard(cards, 'broker', 'broker');
+  topoPlace(brokerEl, layout.broker);
+  const brokerFace = model.broker || {};
+  topoSlot(brokerEl, 'a', brokerFace.a || '');
+  topoSlot(brokerEl, 'b', brokerFace.b || '');
+  brokerEl.setAttribute('data-state', brokerFace.state || '');
+  brokerEl.classList.toggle('ct-broker-on', selected === 'node:broker');
+  const faces = model.faces || {};
+  const nodes = layout.nodes || [];
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
+    keepN[node.key] = true;
+    const el = topoEnsureCard(cards, node.key, 'node');
+    topoPlace(el, node);
+    const face = faces[node.key] || {};
+    topoSlot(el, 'name', face.name || node.site || node.location);
+    topoSlot(el, 'loc', face.loc || node.location);
+    topoSlot(el, 'dbs', face.dbs || '');
+    topoSlot(el, 'meta', face.meta || '');
+    const liveSlot = el.querySelector('[data-slot="live"]');
+    if (liveSlot) {
+      const liveText = face.liveText || '';
+      const taskId = face.taskId || '';
+      if (taskId) {
+        const html = esc(liveText) + ' <button type="button" class="btn-link ct-task-jump" data-collab-act="go-task" data-task-id="' + esc(taskId) + '">查看 →</button>';
+        if (liveSlot._h !== html) { liveSlot._h = html; liveSlot.innerHTML = html; }
+      } else {
+        liveSlot._h = '';
+        if (liveSlot.textContent !== liveText) liveSlot.textContent = liveText;
+      }
+      liveSlot.setAttribute('data-live-state', face.liveState || 'idle');
+    }
+    const progBox = el.querySelector('[data-slot="prog"]');
+    const progFill = el.querySelector('[data-slot="prog-fill"]');
+    if (progBox && progFill) {
+      const showProg = face.percent != null && (face.liveState === 'downloading' || face.liveState === 'landing');
+      progBox.classList.toggle('hidden', !showProg);
+      if (showProg) progFill.style.width = Math.max(0, Math.min(100, Number(face.percent) || 0)) + '%';
+    }
+    el.setAttribute('data-state', face.state || '');
+    el.classList.toggle('ct-node-flash', !!(face.flash && !model.reducedMotion));
+    el.classList.toggle('ct-node-on', selected === 'node:' + node.key);
+  }
+  topoDropMissing(cards, 'data-node-key', keepN);
+  const keepE = {};
+  for (let i = 0; i < edges.length; i++) {
+    const edge = edges[i];
+    if (!edge || !edge.key) continue;
+    keepE[edge.key] = true;
+    const g = topoEnsureEdge(svg, edge.key);
+    const kind = edge.kind === 'download' ? 'ct-edge-download' : 'ct-edge-mqtt';
+    const st = edge.state || 'idle';
+    const liveSt = edge.liveState ? (' ct-live-' + edge.liveState) : '';
+    const flowCls = edge.flowing && !model.reducedMotion ? ' ct-edge-flow' : '';
+    const on = selected === 'edge:' + edge.key;
+    g.setAttribute('class', 'ct-edge ' + kind + ' ct-edge-' + st + liveSt + flowCls + (on ? ' ct-edge-on' : ''));
+    const d = topoPathD(edge.points);
+    const paths = g.querySelectorAll('path');
+    if (paths[0]) paths[0].setAttribute('d', d);
+    if (paths[1]) paths[1].setAttribute('d', d);
+    const poly = g.querySelector('polygon');
+    if (poly) poly.setAttribute('points', topoArrowPoints(edge.points));
+    const dot = g.querySelector('circle');
+    if (dot) {
+      const showDot = !!(edge.flying && !model.reducedMotion && edge.points && edge.points.length >= 2);
+      dot.classList.toggle('hidden', !showDot);
+      if (showDot) {
+        const p0 = edge.points[0];
+        const p1 = edge.points[edge.points.length - 1];
+        dot.setAttribute('cx', String((p0[0] + p1[0]) / 2));
+        dot.setAttribute('cy', String((p0[1] + p1[1]) / 2));
+      }
+    }
+    const text = g.querySelector('text');
+    if (text && edge.points && edge.points.length) {
+      const pts = edge.points;
+      let lx;
+      let ly;
+      if (pts.length >= 4) {
+        lx = (pts[1][0] + pts[2][0]) / 2;
+        ly = pts[1][1] - 4;
+      } else {
+        lx = (pts[0][0] + pts[pts.length - 1][0]) / 2;
+        ly = (pts[0][1] + pts[pts.length - 1][1]) / 2 - 6;
+      }
+      text.setAttribute('x', String(lx));
+      text.setAttribute('y', String(ly));
+      let label = edge.liveChip || edge.label || '';
+      if (!label && edge.dbs && edge.dbs.length) label = edge.dbs.join(' ');
+      if (!edge.liveChip && edge.deadCount) label = (label ? label + ' ' : '') + '死信 ' + edge.deadCount;
+      else if (!edge.liveChip && edge.lagCount) label = (label ? label + ' ' : '') + '滞后 ' + edge.lagCount;
+      if (text.textContent !== label) text.textContent = label;
+    }
+  }
+  topoDropMissing(svg, 'data-edge-key', keepE);
+}
+
+// =========================================================================
+// 异地协同拓扑实况（规范 047 M3）
+// livePollMs / liveFallback / liveMerge / liveEvents 是纯函数，可被 web-unit.js 单独抽取测试。
+// 后面是拓扑动效叠层、节点活动行、右栏「正在同步」五段进度与底部 10 分钟时间轴渲染。
+// =========================================================================
+
+// 计算实况轮询间隔（毫秒）：页面隐藏或暂停时为 0，拓扑视图 2 秒，其余 10 秒
+function livePollMs(opts, viewArg, pausedArg) {
+  let hidden = false;
+  let viewMode = 'list';
+  let stage = 'status';
+  let paused = false;
+  if (opts && typeof opts === 'object') {
+    hidden = !!opts.hidden;
+    viewMode = String(opts.viewMode || opts.view || 'list');
+    stage = opts.stage ? String(opts.stage) : 'status';
+    paused = !!opts.paused;
+  } else {
+    hidden = !!opts;
+    viewMode = String(viewArg || 'list');
+    paused = !!pausedArg;
+  }
+  if (hidden || paused) return 0;
+  if (stage !== 'status') return 0;
+  return viewMode === 'topo' ? 2000 : 10000;
+}
+
+// 老代理或老后端不支持 collab.activity.v1 时，用已有的 status + inbox 拼出降级数据
+function liveFallback(row, serverCaps) {
+  function dbOf(name, rawDb) {
+    if (rawDb != null && rawDb !== '') {
+      const n = Number(rawDb);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+    const m = String(name || '').match(/(\d{3,10})/);
+    return m ? Number(m[1]) : null;
+  }
+  function stripUrlQuery(text) {
+    return String(text == null ? '' : text).replace(/(https?:\/\/[^\s)?#]+)\?[^\s)#]*/gi, '$1');
+  }
+  const r = row || {};
+  const caps = Array.isArray(serverCaps) ? serverCaps : (Array.isArray(r.caps) ? r.caps : null);
+  const capMissing = Array.isArray(caps) && caps.indexOf('collab.activity.v1') < 0;
+  if (r.activity && typeof r.activity === 'object' && !r.activityDegraded && !capMissing) {
+    return Object.assign({ degraded: false, reason: '' }, r.activity);
+  }
+  const loc = r.location || (r.status && r.status.location) || null;
+  const box = r.inbox;
+  const items = !box ? [] : (Array.isArray(box) ? box : (Array.isArray(box.items) ? box.items : []));
+  const statusBox = r.status && r.status.inbox;
+  let queued = statusBox && statusBox.pending != null ? (Number(statusBox.pending) || 0) : 0;
+  if (!statusBox) {
+    for (let i = 0; i < items.length; i++) {
+      if (items[i] && items[i].state === 'pending') queued += 1;
+    }
+  }
+  let inFlight = null;
+  const landed = [];
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (!it) continue;
+    const from = String(it.location || it.from || '');
+    const fileName = String(it.file_name || '');
+    const dbnum = dbOf(fileName, it.dbnum);
+    const sesno = it.declared_sesno != null ? Number(it.declared_sesno) : (it.sesno != null ? Number(it.sesno) : null);
+    if (it.state === 'running' && !inFlight) {
+      inFlight = {
+        inbox_id: String(it.id || it.inbox_id || ''),
+        from: from,
+        file_name: fileName,
+        dbnum: dbnum,
+        sesno: sesno,
+        stage: 'download',
+        started_at: String(it.updated_at || it.created_at || ''),
+        attempt: (Number(it.attempts) || 0) + 1,
+        bytes_done: 0,
+        bytes_total: null,
+        degraded: true
+      };
+      continue;
+    }
+    if (it.state === 'done' || it.state === 'dead' || (it.state === 'pending' && Number(it.attempts) > 0)) {
+      let outcome = 'landed';
+      if (it.state === 'dead') outcome = 'dead';
+      else if (it.state === 'pending') outcome = 'retrying';
+      else if (it.last_status === 'skipped') outcome = 'skipped';
+      landed.push({
+        inbox_id: String(it.id || it.inbox_id || ''),
+        from: from,
+        file_name: fileName,
+        dbnum: dbnum,
+        sesno: sesno,
+        received_at: String(it.created_at || ''),
+        finished_at: String(it.updated_at || it.created_at || ''),
+        outcome: outcome,
+        error: it.last_error ? stripUrlQuery(it.last_error) : null,
+        next_retry_at: it.state === 'pending' ? (it.next_retry_at || null) : null,
+        increment: null,
+        degraded: true
+      });
+    }
+  }
+  const why = capMissing
+    ? '部分代理未报 collab.activity.v1，已改用收件箱摘要（不显示百分比、大小、变更数与增量状态）'
+    : '部分后端不支持 /api/v1/collab/activity，已改用收件箱摘要（不显示百分比、大小、变更数与增量状态）';
+  return {
+    generated_at: String(r.at || ''),
+    location: loc,
+    queued: queued,
+    in_flight: inFlight,
+    published: [],
+    landed: landed,
+    degraded: true,
+    reason: why
+  };
+}
+
+// 把各成员的 activity 合并成同步批次、连线动效、节点活动行、底部摘要与 10 分钟时间轴
+function liveMerge(group, snapRows, nowInput, prevState) {
+  function toMs(v) {
+    if (typeof v === 'number' && Number.isFinite(v)) return v;
+    if (!v) return 0;
+    const t = Date.parse(String(v));
+    return isNaN(t) ? 0 : t;
+  }
+  function dbOf(name, rawDb) {
+    if (rawDb != null && rawDb !== '') {
+      const n = Number(rawDb);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+    const m = String(name || '').match(/(\d{3,10})/);
+    return m ? Number(m[1]) : null;
+  }
+  function stageRank(stage) {
+    if (stage === 'publish') return 1;
+    if (stage === 'broadcast') return 2;
+    if (stage === 'judge') return 3;
+    if (stage === 'download') return 4;
+    if (stage === 'verify') return 5;
+    if (stage === 'swap') return 6;
+    if (stage === 'landed' || stage === 'skipped') return 7;
+    return 0;
+  }
+  function rankStage(rank) {
+    if (rank >= 7) return 'landed';
+    if (rank === 6) return 'swap';
+    if (rank === 5) return 'verify';
+    if (rank === 4) return 'download';
+    if (rank === 3) return 'judge';
+    if (rank === 2) return 'broadcast';
+    return 'publish';
+  }
+  function codeLabel(dbnum, sesno, fileName) {
+    const head = dbnum != null ? String(dbnum) : (fileName || '文件');
+    return sesno != null ? (head + '·s' + sesno) : head;
+  }
+  function buildFiveSteps(stage, outcome, incState) {
+    const names = [
+      { key: 'publish', label: '发布' },
+      { key: 'broadcast', label: '广播' },
+      { key: 'download', label: '下载' },
+      { key: 'swap', label: '落盘' },
+      { key: 'increment', label: '增量' }
+    ];
+    let idx = 1;
+    let failedIdx = 0;
+    if (outcome === 'dead' || outcome === 'retrying' || stage === 'dead' || stage === 'retrying') {
+      idx = 3;
+      failedIdx = 3;
+    } else if (outcome === 'landed' || outcome === 'skipped' || stage === 'landed') {
+      idx = 5;
+      if (incState === 'failed') failedIdx = 5;
+    } else if (stage === 'verify' || stage === 'swap') {
+      idx = 4;
+    } else if (stage === 'judge' || stage === 'download') {
+      idx = 3;
+    } else if (stage === 'broadcast') {
+      idx = 2;
+    }
+    return names.map((s, i) => {
+      const pos = i + 1;
+      let st = 'todo';
+      if (failedIdx === pos) st = 'bad';
+      else if (pos < idx) st = 'done';
+      else if (pos === idx) {
+        if (pos === 5) {
+          if (incState === 'done' || outcome === 'skipped') st = 'done';
+          else if (incState === 'running' || incState === 'queued' || incState === 'waiting') st = 'active';
+          else st = 'done';
+        } else {
+          st = 'active';
+        }
+      }
+      return { key: s.key, label: s.label, state: st };
+    });
+  }
+  function incWordOf(state) {
+    if (state === 'waiting') return '等待触发';
+    if (state === 'queued') return '排队中';
+    if (state === 'running') return '运行中';
+    if (state === 'done') return '已完成';
+    if (state === 'failed') return '失败';
+    return '未知';
+  }
+
+  const nowMs = toMs(nowInput) || Date.now();
+  const members = Array.isArray(group && group.members) ? group.members : [];
+  const memberLocs = [];
+  for (let i = 0; i < members.length; i++) {
+    const loc = String((members[i] && members[i].location) || '').trim();
+    if (loc && memberLocs.indexOf(loc) < 0) memberLocs.push(loc);
+  }
+  const rows = Array.isArray(snapRows) ? snapRows : [];
+  for (let i = 0; i < rows.length; i++) {
+    const loc = String((rows[i] && (rows[i].location || (rows[i].activity && rows[i].activity.location))) || '').trim();
+    if (loc && memberLocs.indexOf(loc) < 0) memberLocs.push(loc);
+  }
+
+  // 读取上一拍记忆，保证同一接收方同一批次阶段和百分比不回退
+  const prevMap = {};
+  if (prevState && prevState.memory && typeof prevState.memory === 'object') {
+    Object.keys(prevState.memory).forEach(k => { prevMap[k] = prevState.memory[k]; });
+  } else if (prevState && Array.isArray(prevState.items)) {
+    for (let i = 0; i < prevState.items.length; i++) {
+      const it = prevState.items[i];
+      const recs = (it && it.receivers) || [];
+      for (let j = 0; j < recs.length; j++) {
+        const r = recs[j];
+        if (r && r.to) prevMap[it.key + '->' + r.to] = { stage: r.stage, percent: r.percent };
+      }
+    }
+  }
+  const nextMemory = {};
+
+  const actsByLoc = {};
+  const degradedLocations = [];
+  let degradedNote = '';
+  let totalQueued = 0;
+  let landedLastMin = 0;
+
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i] || {};
+    const act = typeof liveFallback === 'function'
+      ? liveFallback(row, row.caps)
+      : (row.activity || { queued: 0, in_flight: null, published: [], landed: [], degraded: true });
+    const loc = String(row.location || act.location || '').trim();
+    if (!loc) continue;
+    actsByLoc[loc] = act;
+    totalQueued += Number(act.queued) || 0;
+    if (act.degraded) {
+      if (degradedLocations.indexOf(loc) < 0) degradedLocations.push(loc);
+      if (!degradedNote && act.reason) degradedNote = act.reason;
+    }
+  }
+
+  const batches = {};
+  const batchOrder = [];
+  function ensureBatch(from, dbnum, sesno, fileName) {
+    const f = String(from || 'unknown');
+    const db = dbOf(fileName, dbnum);
+    const ses = sesno != null && sesno !== '' && Number.isFinite(Number(sesno)) ? Number(sesno) : null;
+    const idPart = db != null ? String(db) : String(fileName || 'unknown');
+    const sesPart = ses != null ? String(ses) : 'na';
+    const key = f + ':' + idPart + ':' + sesPart;
+    if (!batches[key]) {
+      batches[key] = {
+        key: key,
+        from: f,
+        dbnum: db,
+        sesno_from: null,
+        sesno_to: ses,
+        sesno: ses,
+        file_name: String(fileName || ''),
+        cba_bytes: null,
+        diff: null,
+        published_at: '',
+        updated_at: '',
+        updatedMs: 0,
+        degraded: false,
+        byReceiver: {}
+      };
+      batchOrder.push(key);
+    }
+    if (fileName && !batches[key].file_name) batches[key].file_name = String(fileName);
+    return batches[key];
+  }
+
+  // 1. 汇入各成员的发布台账
+  Object.keys(actsByLoc).forEach(loc => {
+    const act = actsByLoc[loc];
+    const pubList = Array.isArray(act.published) ? act.published : [];
+    for (let i = 0; i < pubList.length; i++) {
+      const p = pubList[i];
+      if (!p) continue;
+      const sesTo = p.sesno_to != null ? Number(p.sesno_to) : (p.sesno != null ? Number(p.sesno) : null);
+      const b = ensureBatch(loc, p.dbnum, sesTo, p.file_name);
+      if (p.sesno_from != null) b.sesno_from = Number(p.sesno_from);
+      if (sesTo != null) { b.sesno_to = sesTo; b.sesno = sesTo; }
+      if (p.cba_bytes != null) b.cba_bytes = Number(p.cba_bytes);
+      if (p.diff && typeof p.diff === 'object') {
+        b.diff = {
+          inserted: Number(p.diff.inserted) || 0,
+          deleted: Number(p.diff.deleted) || 0,
+          modified: Number(p.diff.modified) || 0
+        };
+      }
+      if (p.at) {
+        b.published_at = String(p.at);
+        const ms = toMs(p.at);
+        if (ms > b.updatedMs) { b.updatedMs = ms; b.updated_at = String(p.at); }
+      }
+    }
+  });
+
+  // 2. 汇入各成员的已落盘/死信/重试记录
+  Object.keys(actsByLoc).forEach(toLoc => {
+    const act = actsByLoc[toLoc];
+    const landedList = Array.isArray(act.landed) ? act.landed : [];
+    for (let i = 0; i < landedList.length; i++) {
+      const l = landedList[i];
+      if (!l) continue;
+      const b = ensureBatch(l.from || 'unknown', l.dbnum, l.sesno, l.file_name);
+      if (act.degraded || l.degraded) b.degraded = true;
+      const finMs = toMs(l.finished_at || l.received_at);
+      if (finMs > b.updatedMs) {
+        b.updatedMs = finMs;
+        b.updated_at = String(l.finished_at || l.received_at || '');
+      }
+      if (l.outcome === 'landed' && finMs > 0 && nowMs - finMs <= 60000 && nowMs >= finMs - 5000) {
+        landedLastMin += 1;
+      }
+      const prevRec = b.byReceiver[toLoc];
+      if (prevRec && prevRec.inFlight) continue;
+      if (prevRec && prevRec.finishedMs > finMs) continue;
+      const stage = l.outcome === 'dead' ? 'dead' : (l.outcome === 'retrying' ? 'retrying' : 'landed');
+      b.byReceiver[toLoc] = {
+        to: toLoc,
+        inbox_id: String(l.inbox_id || ''),
+        inFlight: false,
+        stage: stage,
+        percent: l.outcome === 'landed' || l.outcome === 'skipped' ? 100 : null,
+        bytes_done: 0,
+        bytes_total: null,
+        outcome: String(l.outcome || 'landed'),
+        error: l.error || null,
+        next_retry_at: l.next_retry_at || null,
+        increment: l.increment && typeof l.increment === 'object'
+          ? { state: String(l.increment.state || 'unknown'), task_id: l.increment.task_id || null }
+          : null,
+        started_at: String(l.received_at || ''),
+        finished_at: String(l.finished_at || ''),
+        finishedMs: finMs,
+        degraded: !!(act.degraded || l.degraded)
+      };
+    }
+  });
+
+  // 3. 汇入各成员正在处理的 in_flight（优先级高于历史 landed）
+  Object.keys(actsByLoc).forEach(toLoc => {
+    const act = actsByLoc[toLoc];
+    const f = act && act.in_flight;
+    if (!f || typeof f !== 'object') return;
+    const b = ensureBatch(f.from || 'unknown', f.dbnum, f.sesno, f.file_name);
+    if (act.degraded || f.degraded) b.degraded = true;
+    const stMs = toMs(f.started_at) || nowMs;
+    if (stMs > b.updatedMs) {
+      b.updatedMs = stMs;
+      b.updated_at = String(f.started_at || '');
+    }
+    const memKey = b.key + '->' + toLoc;
+    const mem = prevMap[memKey];
+    let stage = String(f.stage || 'download');
+    if (mem && mem.stage && stageRank(mem.stage) > stageRank(stage) && stageRank(mem.stage) <= 6) {
+      stage = rankStage(stageRank(mem.stage));
+    }
+    const done = Math.max(0, Number(f.bytes_done) || 0);
+    const total = f.bytes_total != null && Number(f.bytes_total) > 0 ? Number(f.bytes_total) : null;
+    let pct = total ? Math.min(100, Math.floor((done * 100) / total)) : null;
+    if (mem && mem.percent != null && pct != null && pct < mem.percent) {
+      pct = mem.percent;
+    }
+    nextMemory[memKey] = { stage: stage, percent: pct };
+    b.byReceiver[toLoc] = {
+      to: toLoc,
+      inbox_id: String(f.inbox_id || ''),
+      inFlight: true,
+      stage: stage,
+      percent: pct,
+      bytes_done: done,
+      bytes_total: total,
+      attempt: Number(f.attempt) || 1,
+      outcome: null,
+      error: null,
+      next_retry_at: null,
+      increment: null,
+      started_at: String(f.started_at || ''),
+      finished_at: '',
+      finishedMs: stMs,
+      degraded: !!(act.degraded || f.degraded)
+    };
+  });
+
+  // 4. 组装批次列表与每个批次的接收方五段进度
+  const items = [];
+  let ongoingCount = 0;
+  for (let i = 0; i < batchOrder.length; i++) {
+    const b = batches[batchOrder[i]];
+    const targets = [];
+    for (let m = 0; m < memberLocs.length; m++) {
+      if (memberLocs[m] !== b.from) targets.push(memberLocs[m]);
+    }
+    Object.keys(b.byReceiver).forEach(toLoc => {
+      if (toLoc !== b.from && targets.indexOf(toLoc) < 0) targets.push(toLoc);
+    });
+    const pubMs = toMs(b.published_at);
+    const recentPub = pubMs > 0 && nowMs - pubMs <= 4000;
+    const receivers = [];
+    let anyRunning = false;
+    let anyFailed = false;
+    let anyRetrying = false;
+    let anyRecentDone = false;
+
+    for (let t = 0; t < targets.length; t++) {
+      const toLoc = targets[t];
+      let rec = b.byReceiver[toLoc];
+      if (!rec) {
+        if (!b.published_at) continue;
+        const initStage = recentPub ? 'broadcast' : 'publish';
+        rec = {
+          to: toLoc,
+          inbox_id: '',
+          inFlight: recentPub,
+          stage: initStage,
+          percent: null,
+          bytes_done: 0,
+          bytes_total: null,
+          outcome: null,
+          error: null,
+          next_retry_at: null,
+          increment: null,
+          started_at: b.published_at,
+          finished_at: '',
+          finishedMs: pubMs,
+          degraded: b.degraded
+        };
+      }
+      const incState = rec.increment && rec.increment.state ? rec.increment.state : '';
+      const steps = buildFiveSteps(rec.stage, rec.outcome, incState);
+      const isFreshDone = (rec.outcome === 'landed' || rec.outcome === 'skipped') && rec.finishedMs > 0 && (nowMs - rec.finishedMs <= 10000);
+      const isIncActive = incState === 'waiting' || incState === 'queued' || incState === 'running';
+      if (rec.inFlight || isIncActive) anyRunning = true;
+      if (rec.outcome === 'dead' || incState === 'failed') anyFailed = true;
+      if (rec.outcome === 'retrying') anyRetrying = true;
+      if (isFreshDone) anyRecentDone = true;
+      nextMemory[b.key + '->' + toLoc] = { stage: rec.stage, percent: rec.percent };
+      receivers.push(Object.assign({}, rec, {
+        code: codeLabel(b.dbnum, b.sesno, b.file_name),
+        steps: steps
+      }));
+    }
+
+    let batchState = 'landed';
+    if (anyRunning) batchState = 'running';
+    else if (anyFailed) batchState = 'failed';
+    else if (anyRetrying) batchState = 'retrying';
+    const active = anyRunning || anyRetrying || anyRecentDone || recentPub;
+    if (anyRunning || anyRetrying) ongoingCount += 1;
+
+    items.push({
+      key: b.key,
+      from: b.from,
+      dbnum: b.dbnum,
+      sesno_from: b.sesno_from,
+      sesno_to: b.sesno_to,
+      sesno: b.sesno,
+      file_name: b.file_name,
+      code: codeLabel(b.dbnum, b.sesno, b.file_name),
+      cba_bytes: b.cba_bytes,
+      diff: b.diff,
+      published_at: b.published_at,
+      updated_at: b.updated_at || b.published_at,
+      updatedMs: b.updatedMs || pubMs,
+      active: active,
+      state: batchState,
+      degraded: b.degraded,
+      receivers: receivers
+    });
+  }
+
+  items.sort((a, b) => {
+    if (a.active !== b.active) return a.active ? -1 : 1;
+    return (b.updatedMs || 0) - (a.updatedMs || 0);
+  });
+
+  // 5. 计算每条拓扑连线的实况状态（并发多条自动合并为「6000·s113 等 N 项」）
+  const edgeLive = {};
+  const pairBuckets = {};
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const pubMs = toMs(it.published_at);
+    if (pubMs > 0 && nowMs - pubMs <= 4000) {
+      const mKey = 'mqtt:' + it.from;
+      if (!edgeLive[mKey]) {
+        edgeLive[mKey] = {
+          key: mKey,
+          liveState: 'broadcast',
+          flying: true,
+          flowing: false,
+          chip: '广播 ' + it.code,
+          concurrentCount: 1,
+          items: [it.code]
+        };
+      }
+    }
+    for (let j = 0; j < it.receivers.length; j++) {
+      const rec = it.receivers[j];
+      const dKey = 'dl:' + it.from + '->' + rec.to;
+      const isFreshDone = (rec.outcome === 'landed' || rec.outcome === 'skipped') && rec.finishedMs > 0 && (nowMs - rec.finishedMs <= 10000);
+      const isFailed = rec.outcome === 'dead' || rec.outcome === 'retrying';
+      if (!rec.inFlight && !isFreshDone && !isFailed) continue;
+      if (rec.inFlight && (rec.stage === 'broadcast' || rec.stage === 'judge') && (nowMs - rec.finishedMs <= 2000)) {
+        const subMqtt = 'mqtt:' + rec.to;
+        if (!edgeLive[subMqtt]) {
+          edgeLive[subMqtt] = {
+            key: subMqtt,
+            liveState: 'broadcast',
+            flying: true,
+            flowing: false,
+            chip: '投递 ' + it.code,
+            concurrentCount: 1,
+            items: [it.code]
+          };
+        }
+      }
+      if (!pairBuckets[dKey]) pairBuckets[dKey] = [];
+      pairBuckets[dKey].push({ item: it, rec: rec, isFreshDone: isFreshDone, isFailed: isFailed });
+    }
+  }
+
+  Object.keys(pairBuckets).forEach(dKey => {
+    const list = pairBuckets[dKey];
+    if (!list || !list.length) return;
+    list.sort((a, b) => {
+      const aRun = a.rec.inFlight ? 3 : (a.isFailed ? 2 : 1);
+      const bRun = b.rec.inFlight ? 3 : (b.isFailed ? 2 : 1);
+      if (aRun !== bRun) return bRun - aRun;
+      return (b.rec.finishedMs || 0) - (a.rec.finishedMs || 0);
+    });
+    const top = list[0];
+    const code = top.item.code;
+    let liveState = 'done';
+    let flowing = false;
+    let chip = '✓ ' + code + ' 已落盘';
+    let percent = top.rec.percent;
+    if (top.rec.inFlight) {
+      if (top.rec.stage === 'verify' || top.rec.stage === 'swap') {
+        liveState = 'landing';
+        flowing = false;
+        chip = code + ' 落盘中';
+      } else {
+        liveState = 'downloading';
+        flowing = true;
+        chip = code + (percent != null ? (' ' + percent + '%') : ' 下载中');
+      }
+    } else if (top.isFailed) {
+      liveState = 'failed';
+      flowing = false;
+      chip = code + ' ' + (top.rec.outcome === 'retrying' ? '待重试' : (top.rec.error || '死信'));
+    }
+    if (list.length > 1) {
+      chip = code + ' 等 ' + list.length + ' 项' + (liveState === 'downloading' && percent != null ? (' · ' + percent + '%') : '');
+    }
+    edgeLive[dKey] = {
+      key: dKey,
+      liveState: liveState,
+      flying: false,
+      flowing: flowing,
+      percent: percent,
+      chip: chip,
+      concurrentCount: list.length,
+      items: list.map(x => x.item.code)
+    };
+  });
+
+  // 6. 计算每个成员节点的实况活动行
+  const nodeLive = {};
+  for (let i = 0; i < memberLocs.length; i++) {
+    const loc = memberLocs[i];
+    let picked = null;
+    for (let k = 0; k < items.length; k++) {
+      const it = items[k];
+      for (let r = 0; r < it.receivers.length; r++) {
+        const rec = it.receivers[r];
+        if (rec.to !== loc) continue;
+        if (rec.inFlight) {
+          const isSwap = rec.stage === 'verify' || rec.stage === 'swap';
+          picked = {
+            location: loc,
+            state: isSwap ? 'landing' : 'downloading',
+            text: isSwap
+              ? ('落盘中 · ' + it.code)
+              : ('下载 ' + it.code + (rec.percent != null ? (' ' + rec.percent + '%') : '')),
+            percent: isSwap ? 100 : rec.percent,
+            flash: false,
+            taskId: '',
+            incrementState: ''
+          };
+          break;
+        }
+      }
+      if (picked) break;
+    }
+    if (!picked) {
+      for (let k = 0; k < items.length; k++) {
+        const it = items[k];
+        const pubMs = toMs(it.published_at);
+        if (it.from === loc && pubMs > 0 && nowMs - pubMs <= 5000) {
+          picked = {
+            location: loc,
+            state: 'publish',
+            text: '发布 ' + it.code,
+            percent: null,
+            flash: nowMs - pubMs <= 2000,
+            taskId: '',
+            incrementState: ''
+          };
+          break;
+        }
+      }
+    }
+    if (!picked) {
+      for (let k = 0; k < items.length; k++) {
+        const it = items[k];
+        for (let r = 0; r < it.receivers.length; r++) {
+          const rec = it.receivers[r];
+          if (rec.to !== loc) continue;
+          if (rec.increment && rec.increment.state && rec.increment.state !== 'unknown') {
+            const st = rec.increment.state;
+            picked = {
+              location: loc,
+              state: st === 'failed' ? 'failed' : 'increment',
+              text: '增量 · 收到 ' + (it.dbnum != null ? it.dbnum : it.code) + ' ' + incWordOf(st),
+              percent: null,
+              flash: false,
+              taskId: rec.increment.task_id ? String(rec.increment.task_id) : '',
+              incrementState: st
+            };
+            break;
+          }
+          if (rec.outcome === 'dead' || rec.outcome === 'retrying') {
+            picked = {
+              location: loc,
+              state: 'failed',
+              text: (rec.outcome === 'retrying' ? '重试中 · ' : '死信 · ') + it.code,
+              percent: null,
+              flash: false,
+              taskId: '',
+              incrementState: ''
+            };
+            break;
+          }
+        }
+        if (picked) break;
+      }
+    }
+    nodeLive[loc] = picked || {
+      location: loc,
+      state: 'idle',
+      text: '空闲',
+      percent: null,
+      flash: false,
+      taskId: '',
+      incrementState: ''
+    };
+  }
+
+  // 7. 构建近 10 分钟时间轴（20 格，每格 30 秒）
+  const bucketCount = 20;
+  const bucketSpan = 30000;
+  const startWindow = nowMs - bucketCount * bucketSpan;
+  const timeline = [];
+  for (let b = 0; b < bucketCount; b++) {
+    const bStart = startWindow + b * bucketSpan;
+    const bEnd = bStart + bucketSpan;
+    let state = 'idle';
+    let count = 0;
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      for (let r = 0; r < it.receivers.length; r++) {
+        const rec = it.receivers[r];
+        const t = rec.finishedMs || it.updatedMs || 0;
+        if (t > bStart && t <= bEnd) {
+          count += 1;
+          if (rec.outcome === 'dead' || rec.outcome === 'retrying') state = 'bad';
+          else if (rec.inFlight && state !== 'bad') state = 'running';
+          else if (state === 'idle') state = 'ok';
+        }
+      }
+    }
+    timeline.push({
+      index: b,
+      startMs: bStart,
+      endMs: bEnd,
+      state: state,
+      count: count
+    });
+  }
+
+  return {
+    nowMs: nowMs,
+    items: items,
+    edgeLive: edgeLive,
+    nodeLive: nodeLive,
+    memory: nextMemory,
+    summary: {
+      ongoing: ongoingCount,
+      queued: totalQueued,
+      landedLastMin: landedLastMin,
+      degraded: degradedLocations.length > 0,
+      degradedLocations: degradedLocations,
+      note: degradedLocations.length > 0
+        ? (degradedNote || ('成员 ' + degradedLocations.join('、') + ' 未提供实况接口，已降级为收件箱摘要'))
+        : ''
+    },
+    timeline: timeline
+  };
+}
+
+// 比较前后两次快照生成动效事件；小文件没抓到在途时自动补齐四步重放（SC-2）
+function liveEvents(prevSnap, nextSnap, nowInput) {
+  function stageRank(stage) {
+    if (stage === 'publish') return 1;
+    if (stage === 'broadcast') return 2;
+    if (stage === 'judge') return 3;
+    if (stage === 'download') return 4;
+    if (stage === 'verify') return 5;
+    if (stage === 'swap') return 6;
+    if (stage === 'landed' || stage === 'skipped') return 7;
+    return 0;
+  }
+  function extractRecords(snap) {
+    const map = {};
+    if (!snap) return map;
+    if (Array.isArray(snap.items)) {
+      for (let i = 0; i < snap.items.length; i++) {
+        const it = snap.items[i];
+        const recs = (it && it.receivers) || [];
+        for (let r = 0; r < recs.length; r++) {
+          const rec = recs[r];
+          const k = (rec.inbox_id ? ('id:' + rec.inbox_id) : (it.key + '->' + rec.to));
+          map[k] = {
+            key: k,
+            batchKey: it.key,
+            from: it.from,
+            to: rec.to,
+            dbnum: it.dbnum,
+            sesno: it.sesno,
+            stage: rec.stage,
+            percent: rec.percent,
+            outcome: rec.outcome
+          };
+        }
+      }
+      return map;
+    }
+    const rows = Array.isArray(snap) ? snap : (Array.isArray(snap.rows) ? snap.rows : []);
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i] || {};
+      const act = row.activity || row;
+      const to = String(row.location || act.location || '');
+      const f = act.in_flight;
+      if (f && typeof f === 'object') {
+        const k = f.inbox_id ? ('id:' + f.inbox_id) : (f.from + ':' + (f.dbnum || f.file_name || '') + ':' + (f.sesno || '') + '->' + to);
+        const total = f.bytes_total != null && Number(f.bytes_total) > 0 ? Number(f.bytes_total) : null;
+        const pct = total ? Math.min(100, Math.floor(((Number(f.bytes_done) || 0) * 100) / total)) : null;
+        map[k] = {
+          key: k,
+          from: String(f.from || ''),
+          to: to,
+          dbnum: f.dbnum != null ? Number(f.dbnum) : null,
+          sesno: f.sesno != null ? Number(f.sesno) : null,
+          stage: String(f.stage || 'download'),
+          percent: pct,
+          outcome: null
+        };
+      }
+      const landed = Array.isArray(act.landed) ? act.landed : [];
+      for (let j = 0; j < landed.length; j++) {
+        const l = landed[j];
+        if (!l) continue;
+        const k = l.inbox_id ? ('id:' + l.inbox_id) : (l.from + ':' + (l.dbnum || l.file_name || '') + ':' + (l.sesno || '') + '->' + to);
+        if (map[k]) continue;
+        map[k] = {
+          key: k,
+          from: String(l.from || ''),
+          to: to,
+          dbnum: l.dbnum != null ? Number(l.dbnum) : null,
+          sesno: l.sesno != null ? Number(l.sesno) : null,
+          stage: l.outcome === 'dead' ? 'dead' : (l.outcome === 'retrying' ? 'retrying' : 'landed'),
+          percent: l.outcome === 'landed' || l.outcome === 'skipped' ? 100 : null,
+          outcome: String(l.outcome || 'landed')
+        };
+      }
+    }
+    return map;
+  }
+
+  const nowMs = typeof nowInput === 'number' && Number.isFinite(nowInput) ? nowInput : Date.now();
+  const prevMap = extractRecords(prevSnap);
+  const nextMap = extractRecords(nextSnap);
+  const events = [];
+
+  Object.keys(nextMap).forEach(k => {
+    const cur = nextMap[k];
+    const prev = prevMap[k];
+    if (!prev) {
+      // 小文件在两次轮询间直接落盘，没抓到在途：补齐完整四步重放（SC-2）
+      if (cur.stage === 'landed' || cur.outcome === 'landed' || cur.outcome === 'skipped') {
+        const steps = [
+          { stage: 'publish', offsetMs: 0 },
+          { stage: 'broadcast', offsetMs: 400 },
+          { stage: 'download', offsetMs: 800 },
+          { stage: 'landed', offsetMs: 1400 }
+        ];
+        for (let s = 0; s < steps.length; s++) {
+          events.push({
+            key: cur.key,
+            from: cur.from,
+            to: cur.to,
+            dbnum: cur.dbnum,
+            sesno: cur.sesno,
+            stage: steps[s].stage,
+            rank: stageRank(steps[s].stage),
+            offsetMs: steps[s].offsetMs,
+            atMs: nowMs + steps[s].offsetMs,
+            synthetic: true
+          });
+        }
+      } else {
+        events.push({
+          key: cur.key,
+          from: cur.from,
+          to: cur.to,
+          dbnum: cur.dbnum,
+          sesno: cur.sesno,
+          stage: cur.stage,
+          rank: stageRank(cur.stage),
+          percent: cur.percent,
+          offsetMs: 0,
+          atMs: nowMs,
+          synthetic: false
+        });
+      }
+      return;
+    }
+    const prevR = stageRank(prev.stage);
+    const curR = stageRank(cur.stage);
+    // 阶段只增不退
+    if (curR > prevR) {
+      events.push({
+        key: cur.key,
+        from: cur.from,
+        to: cur.to,
+        dbnum: cur.dbnum,
+        sesno: cur.sesno,
+        stage: cur.stage,
+        rank: curR,
+        percent: cur.percent,
+        offsetMs: 0,
+        atMs: nowMs,
+        synthetic: false
+      });
+    } else if (curR === prevR && cur.percent != null && (prev.percent == null || cur.percent > prev.percent)) {
+      events.push({
+        key: cur.key,
+        from: cur.from,
+        to: cur.to,
+        dbnum: cur.dbnum,
+        sesno: cur.sesno,
+        stage: cur.stage,
+        rank: curR,
+        percent: cur.percent,
+        offsetMs: 0,
+        atMs: nowMs,
+        synthetic: false
+      });
+    } else if ((cur.stage === 'dead' || cur.stage === 'retrying') && prev.stage !== cur.stage) {
+      events.push({
+        key: cur.key,
+        from: cur.from,
+        to: cur.to,
+        dbnum: cur.dbnum,
+        sesno: cur.sesno,
+        stage: cur.stage,
+        rank: 0,
+        offsetMs: 0,
+        atMs: nowMs,
+        synthetic: false
+      });
+    }
+  });
+
+  return events;
+}
+
+// -------------------------------------------------------------------------
+// 实况状态与页面渲染辅助
+// -------------------------------------------------------------------------
+let collabLivePaused = false;
+let collabLiveOnlyActive = false;
+let collabLiveState = null;
+let collabLiveEvents = [];
+
+function collabReducedMotion() {
+  try {
+    return typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+  } catch (_) {
+    return false;
+  }
+}
+
+function collabFmtBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  return (n / (1024 * 1024)).toFixed(1) + ' MB';
+}
+
+// 渲染右栏「正在同步」与最近同步合并卡（对应 S24 右栏）
+function collabLiveSideHtml(entries, live) {
+  if (!live) return collabRecentHtml(entries);
+  const allItems = live.items || [];
+  const shown = collabLiveOnlyActive ? allItems.filter(it => it.active) : allItems.slice(0, 12);
+  const filterBtn = collabLiveOnlyActive
+    ? '<button type="button" class="btn-sm active" data-collab-act="live-filter" aria-pressed="true">只看进行中</button>'
+    : '<button type="button" class="btn-sm" data-collab-act="live-filter" aria-pressed="false">只看进行中</button>';
+  let body = '';
+  if (!shown.length) {
+    body = '<p class="empty-cell">' + (collabLiveOnlyActive ? '当前没有正在同步的批次' : '最近没有同步记录') + '</p>';
+  } else {
+    const cards = [];
+    for (let i = 0; i < shown.length; i++) {
+      const it = shown[i];
+      const sesRange = it.sesno_from != null && it.sesno_to != null
+        ? ('会话 ' + it.sesno_from + ' → ' + it.sesno_to)
+        : (it.sesno != null ? ('会话 ' + it.sesno) : '');
+      const sizeText = collabFmtBytes(it.cba_bytes);
+      let diffText = '';
+      if (it.diff) {
+        diffText = '+' + it.diff.inserted + ' / -' + it.diff.deleted + ' / ~' + it.diff.modified;
+      }
+      const badgeTone = it.state === 'running' ? 'warn' : (it.state === 'failed' || it.state === 'retrying' ? 'bad' : 'ok');
+      const badgeWord = it.state === 'running' ? '同步中' : (it.state === 'failed' ? '失败' : (it.state === 'retrying' ? '待重试' : '已落盘'));
+      const metaBits = ['发布方 ' + it.from, sesRange, sizeText, diffText].filter(Boolean).join(' · ');
+      const recRows = [];
+      for (let r = 0; r < it.receivers.length; r++) {
+        const rec = it.receivers[r];
+        const stepPills = (rec.steps || []).map(st => {
+          if (st.state === 'done') return '<span class="ct-step ct-step-done">' + esc(st.label) + '</span>';
+          if (st.state === 'active') return '<span class="ct-step ct-step-active">' + esc(st.label) + '</span>';
+          if (st.state === 'bad') return '<span class="ct-step ct-step-bad">' + esc(st.label) + '</span>';
+          return '<span class="ct-step">' + esc(st.label) + '</span>';
+        }).join('');
+        let rightNote = '';
+        if (rec.inFlight) {
+          rightNote = rec.stage === 'verify' || rec.stage === 'swap'
+            ? '落盘中'
+            : (rec.percent != null ? ('下载 ' + rec.percent + '%') : '下载中');
+        } else if (rec.outcome === 'dead') {
+          rightNote = '死信：' + (rec.error || '失败');
+        } else if (rec.outcome === 'retrying') {
+          rightNote = '待重试';
+        } else if (rec.increment && rec.increment.state && rec.increment.state !== 'unknown') {
+          const taskBtn = rec.increment.task_id
+            ? ' <button type="button" class="btn-link" data-collab-act="go-task" data-task-id="' + esc(rec.increment.task_id) + '">增量任务 →</button>'
+            : '';
+          rightNote = '增量 ' + esc(rec.increment.state) + taskBtn;
+        } else {
+          rightNote = rec.outcome === 'skipped' ? '已跳过' : '已落盘';
+        }
+        const bar = rec.inFlight && rec.percent != null
+          ? '<div class="ct-prog"><div class="ct-prog-fill" style="width:' + Math.max(0, Math.min(100, rec.percent)) + '%"></div></div>'
+          : '';
+        recRows.push('<div class="ct-sync-rec"><div class="ct-sync-rec-top"><span class="cell-mono">' + esc(it.from + ' → ' + rec.to) + '</span><span class="ct-sync-note">' + rightNote + '</span></div>'
+          + '<div class="ct-steps">' + stepPills + '</div>' + bar + '</div>');
+      }
+      cards.push('<div class="ct-sync-item"><div class="ct-sync-head"><b>' + esc(it.dbnum != null ? ('库 ' + it.dbnum) : it.code) + '</b>'
+        + collabPill(badgeTone, badgeWord) + '</div>'
+        + '<div class="card-note">' + esc(metaBits) + '</div>'
+        + recRows.join('') + '</div>');
+    }
+    body = '<div class="ct-sync-list">' + cards.join('') + '</div>';
+  }
+  const sum = live.summary || { ongoing: 0, queued: 0, landedLastMin: 0 };
+  return '<div class="ct-card-head"><h3 class="ct-card-title">正在同步</h3>' + filterBtn + '</div>'
+    + body
+    + '<p class="card-note ct-foot-note">进行中 ' + sum.ongoing + ' · 排队 ' + sum.queued + ' · 近 1 分钟落盘 ' + sum.landedLastMin + '</p>';
+}
+
+// 渲染拓扑底部的实况条与近 10 分钟时间轴（对应 S24 底部）
+function collabLiveBarHtml(live) {
+  if (!live) return '';
+  const sum = live.summary || { ongoing: 0, queued: 0, landedLastMin: 0, degraded: false, note: '' };
+  const pauseBtn = collabLivePaused
+    ? '<button type="button" class="btn-sm active" data-collab-act="live-pause" aria-pressed="true">继续实况</button>'
+    : '<button type="button" class="btn-sm" data-collab-act="live-pause" aria-pressed="false">暂停实况</button>';
+  const dots = (live.timeline || []).map(slot => {
+    if (slot.state === 'bad') return '<span class="ct-tl-dot ct-tl-bad"></span>';
+    if (slot.state === 'running') return '<span class="ct-tl-dot ct-tl-run"></span>';
+    if (slot.state === 'ok') return '<span class="ct-tl-dot ct-tl-ok"></span>';
+    return '<span class="ct-tl-dot"></span>';
+  }).join('');
+  const degBanner = sum.degraded && sum.note
+    ? '<div class="ct-live-degraded">' + esc(sum.note) + '</div>'
+    : '';
+  return '<div class="ct-live-bar"><div class="ct-live-top"><div class="ct-live-metrics">'
+    + '<span class="ct-live-badge">' + (collabLivePaused ? '已暂停' : '实况 · 每 2 秒') + '</span>'
+    + '<span>进行中 <b>' + sum.ongoing + '</b></span>'
+    + '<span>排队 <b>' + sum.queued + '</b></span>'
+    + '<span>近 1 分钟落盘 <b>' + sum.landedLastMin + '</b></span>'
+    + '</div><div class="ct-live-Right">'
+    + '<span class="card-note">近 10 分钟</span><div class="ct-tl">' + dots + '</div>' + pauseBtn
+    + '</div></div>' + degBanner + '</div>';
+}
 
 let loopsStarted = false;
 let probeTickCounter = 0;
