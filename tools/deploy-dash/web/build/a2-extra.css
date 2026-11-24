@@ -423,6 +423,7 @@
 .ct-tl-run{background:var(--accent)}
 .ct-tl-bad{background:var(--bad)}
 .ct-live-degraded{padding:4px 8px;border-radius:4px;background:var(--warn-bg);color:var(--warn-ink);font-size:12px}
+.ct-flash-highlight{box-shadow:0 0 0 3px var(--accent-bg),0 4px 12px rgba(37,99,235,.15);transition:box-shadow .3s ease}
 .ct-guide-card{border-color:var(--accent)}
 .ct-guide-tabs{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;padding:8px 12px;border-bottom:1px solid var(--line);background:var(--soft)}
 .ct-guide-tab{display:inline-flex;align-items:center;gap:6px;padding:6px 8px;border:1px solid var(--line);border-radius:var(--radius);background:var(--page);color:var(--ink2);font-size:12px;cursor:pointer;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
