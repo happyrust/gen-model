@@ -1132,6 +1132,32 @@ impl IncrementPipeline {
         // live e3d-model parity test.  Other modes retain the established
         // CATA temporarily keeps its isolated ref_rev cascade planner.
         let base_sesno = model_plan_base_sesno(*requested_range.start(), model_floor);
+        // MERGE CHANGES（CT-W6 / INC-T04）：水位可能指着被并入邻会话、链上不再留存的
+        // 会话，`DbSet@S` 的 Exact 打开对它硬错、把整窗停跑。按锚解析层同判据把基锚
+        // 滑到不晚于它的最近留存会话，被并区间的变化随 S→T 差分照旧重报；滑不到
+        // （水位比最早留存会话还旧）保持原值，由下游开窗报错走 ModelOnly 整库重排。
+        let base_sesno = match collected.frozen.as_ref() {
+            Some(frozen) => {
+                let chain = frozen.session_chain()?;
+                match crate::data_interface::e3d_collector::retained_sesno_at_or_before(
+                    &chain, base_sesno,
+                ) {
+                    Some(retained) => {
+                        if retained != base_sesno {
+                            let note = format!(
+                                "模型计划基锚 {base_sesno} 已不在链上（MERGE CHANGES），\
+                                 滑到留存会话 {retained}——被并区间的变化随本窗差分重报"
+                            );
+                            println!("  [MERGE] {note}");
+                            warnings.push(note);
+                        }
+                        retained
+                    }
+                    None => base_sesno,
+                }
+            }
+            None => base_sesno,
+        };
         let mut model_plan = StageTimings::measure(
             &mut timings.plan,
             crate::data_interface::window_root_plan::build_effective_model_update_plan(
@@ -3299,6 +3325,71 @@ mod fold_tests {
         assert_eq!(removed, 1);
         assert!(!plan.units[0].will_generate);
         assert!(plan.units[1].will_generate);
+    }
+
+    /// C2-5 / 核对表 R28：排了 `RegenRoot(X)`，同一窗口里 X 消失 → 执行阶段跳过。
+    ///
+    /// 存活复核要同时管住三处：`units`（已由
+    /// [`crash_replay_disables_phantom_generation_units`] 钉住）、`work_items`
+    /// （`RegenRoot` / `Transform` 条目丢掉）、`design_refnos`（生成前的文件
+    /// 补参同样不许再碰它）。`DeleteCleanup` 不受复核——对已经消失的根再跑
+    /// 一遍幂等清理是安全空转，不是错误。
+    #[test]
+    fn regen_root_is_dropped_when_the_target_disappears() {
+        use crate::data_interface::model_update_plan::{ModelWorkAction, ModelWorkItem};
+
+        let dead = refno(1);
+        let alive = refno(2);
+        let removed = refno(3);
+        let item = |action: ModelWorkAction, target: RefU64| ModelWorkItem {
+            dbnum: 7997,
+            db_type: "DESI".into(),
+            source_end_sesno: 42,
+            action,
+            target_refno: RefnoEnum::from(target).to_pdms_str(),
+            noun: String::new(),
+        };
+        let mut plan = crate::data_interface::model_update_plan::ModelUpdatePlan {
+            work_items: vec![
+                item(ModelWorkAction::RegenRoot, dead),
+                item(ModelWorkAction::Transform, alive),
+                item(ModelWorkAction::DeleteCleanup, removed),
+            ],
+            design_refnos: vec![
+                RefnoEnum::from(dead).to_pdms_str(),
+                RefnoEnum::from(alive).to_pdms_str(),
+            ],
+            ..Default::default()
+        };
+        let live = std::collections::HashSet::from([alive]);
+
+        let dropped = reconcile_plan_with_live_set(&mut plan, &live);
+
+        assert_eq!(dropped, 2, "design_refnos 与 RegenRoot 各去一条");
+        let targets: Vec<(ModelWorkAction, String)> = plan
+            .work_items
+            .iter()
+            .map(|item| (item.action, item.target_refno.clone()))
+            .collect();
+        assert_eq!(
+            targets,
+            vec![
+                (
+                    ModelWorkAction::Transform,
+                    RefnoEnum::from(alive).to_pdms_str()
+                ),
+                (
+                    ModelWorkAction::DeleteCleanup,
+                    RefnoEnum::from(removed).to_pdms_str()
+                ),
+            ],
+            "消失目标的 RegenRoot 要被丢掉；DeleteCleanup 是幂等清理，不受存活复核: {targets:?}"
+        );
+        assert_eq!(
+            plan.design_refnos,
+            vec![RefnoEnum::from(alive).to_pdms_str()],
+            "design_refnos 同样只留存活元素"
+        );
     }
 
     #[test]

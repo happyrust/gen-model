@@ -379,6 +379,16 @@ pub struct Step {
     /// 这一步之后，库里的生成结果要对得上 E3D 在这个状态导出的 RVM（见 [`RvmCompare`]）。
     #[serde(default)]
     pub rvm_compare: Option<RvmCompare>,
+    /// 这一步落库之后的三张房间表（`room_relate` / `room_panel_relate` / `room_panel_anchor`），要与**另起一台空库、
+    /// 直接初始化到同一时刻**得到的三张表逐行相同（主库到这一步的 `to`，伙伴库到它们当时所在的会话）。
+    /// 增量路改房间的每一种走法——成员挪房、改房间定义、面板与成员不在一个库——都该落在全量初始化会落的那一份上。
+    /// `rebuild_edges_equal` 比的是点名的根在**同一台**服务里整库重建前后的边；这一格是整表、换一台从零来，
+    /// 库里留着不该留的行（退了册的面板、旧房间的边）也看得见。
+    /// 做法：这一步的断言过完、房间欠账收敛之后把三张表读下来；整条链跑完、被测服务退出之后，把工作文件重置到
+    /// 这一时刻再初始化一遍，读出来对拍（`main.rs` 的 `assert_rooms_equal_fresh_init`）。每开一格多一次初始化
+    /// （几分钟），挑关键的步开；`init` 上和不等主库水位的步上不能开（[`fresh_init_step_problems`]）。
+    #[serde(default)]
+    pub rooms_equal_fresh_init: bool,
 }
 
 /// 断库之后「没清库」的断言。表名和水位键只能是标识符，harness 会把它们拼进只读 SurrealQL。
@@ -721,6 +731,50 @@ pub fn check_db_link_fault(case: &Case) {
     }
 }
 
+/// `rooms_equal_fresh_init` 只能开在「推文件、等主库三水位到 `to`」的步上：对拍要把工作文件重置到这一步的时刻再
+/// 初始化一遍，那个时刻得是一个完整的会话。`init` 本身就是初始化，没有可比的；半截、赛跑、主库不动、
+/// 预期失败 / 停跑的步，库停在哪里不由 `to` 决定。回写错的地方（空 = 没写错）；[`load_cases`] 载入时就报，不等跑到那一步。
+pub fn fresh_init_step_problems(case: &Case) -> Vec<String> {
+    let mut problems = Vec::new();
+    if case
+        .init
+        .as_ref()
+        .is_some_and(|init| init.rooms_equal_fresh_init)
+    {
+        problems.push(
+            "init 上写了 rooms_equal_fresh_init：init 本身就是初始化，这一格要写在步上".to_string(),
+        );
+    }
+    for step in &case.steps {
+        if !step.rooms_equal_fresh_init {
+            continue;
+        }
+        let odd = [
+            ("race", step.race.is_some()),
+            ("half", step.half.is_some()),
+            ("no_wait", step.no_wait),
+            ("hold_primary", step.hold_primary),
+            (
+                "expect_model_sesno_stay",
+                step.expect_model_sesno_stay.is_some(),
+            ),
+            ("expect_batch_parked", step.expect_batch_parked),
+        ]
+        .iter()
+        .filter(|(_, set)| *set)
+        .map(|(name, _)| *name)
+        .collect::<Vec<_>>();
+        if !odd.is_empty() {
+            problems.push(format!(
+                "步 → {} 既写了 rooms_equal_fresh_init 又写了 {}：这样的步库停在哪一时刻不由 to 决定，没法和全新初始化对拍",
+                step.to,
+                odd.join("、")
+            ));
+        }
+    }
+    problems
+}
+
 /// 起别名的键：用例里写别名也算认识。
 const KEY_ALIASES: &[(&str, &str)] = &[("warnings_not_contain", "warnings_absent")];
 
@@ -773,6 +827,13 @@ pub fn load_cases() -> Vec<Case> {
             .unwrap_or_else(|e| panic!("用例 {} 解不开：{e}", path.display()));
         check_companions(&case);
         check_db_link_fault(&case);
+        let misplaced = fresh_init_step_problems(&case);
+        assert!(
+            misplaced.is_empty(),
+            "用例 {} 的 rooms_equal_fresh_init 写错了地方：\n{}",
+            case.name,
+            misplaced.join("\n")
+        );
         let original: Value = serde_json::from_str(&text).expect("刚解过一遍");
         let known = serde_json::to_value(&case).expect("用例结构能序列化");
         unknown_keys(&original, &known, "", &mut case.unknown_keys);

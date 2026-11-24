@@ -13,6 +13,8 @@
 - `plan_ms`               窗口规划器 `plan=`（INC-I02），每个增量窗一样；样本带 `elements`（`元素=`）；
 - `window_batch_ms`       增量窗批次 `总耗时`（INC-I04 的批次半边；不含监听器轮询与排队），只计 succeeded 的增量窗（起点 > 1）；
                           样本带 `elements`（`合计=`）与 `sessions`（会话区间跨几个会话）；
+- `sys_batch_ms`          `window_batch_ms` 的子集分流：批次库在任务史里登记 db_type ∈ {SYST, DICT, COMM, MISC, GLB, GLOB}
+                          （与 `DataPhase::of_db_type` 的 Meta 名单一致）时同值再记一条（INC-I03：SYS 批次 ≤ 2 s）；
 - `room_snapshot_ms_per_root`  `[单元快照] 开工前 / 刷盘后` 的房间毫秒 ÷ 根数（INC-I01），根数 0 不计；也认 0.1.43 及以前
                           的 `收尾后 … 房间 X ms 几何 Y ms`（#71 把房间的「后」改到刷盘 ACK 之后单独打一行）；
 - `generate_cached_ms`    未触根 `/model/generate` 往返（INC-I05）：`[http.model.generate]` 到同 op 的 `[处理结束]` 之间
@@ -21,6 +23,13 @@
 - `generate_rebuild_ms`   有后台任务的（补常驻根 / 真生成），只记不判（基线里 `"gate": false`）。
 - `room_lookup_ms`        `e3d.room.lookup` 索引点查（INC-I06）：`[e3d.room.lookup] refno=… memberships=N elapsed_ms=…`。
                           样本带 `refno` 与 `memberships`。没有点查的回放链没有样本，基线里 `required: false`。
+- `room_topology_ms`      每窗房间拓扑重算 `[ams-phase] phase=room_topology ... elapsed_ms`（只收非 `cached=true` 的
+                          真重算；ams7997 链 2026-11-17 实测 7.5s/窗——文件版本变导致组缓存失效，是 batch 第一大头）；
+- `task_queue_ms`         排队段 = 任务 `started_at` − `created_at`（`logs/task-history-*.jsonl` 的账，INC-I04 排队半边）；
+                          只取 `kind=data_batch` 且 `state=succeeded` 且增量窗（start_sesno > 1）的样本；被 supersede / 重排
+                          过的任务这段可以很大，属正常，所以基线里 `"gate": false` 只记不判；
+- `listener_ms`           落盘→检测段 = 任务 `created_at` − harness `steps.jsonl` 的 `applied_at`（INC-I04 前半，
+                          锚键 dbnum+end_sesno；回放用例才产 steps.jsonl，没有就无样本——不算欠）。
 
 用法：
     python scripts/increment_budget.py collect <run_dir> [--case NAME] [--dbnum N]... [--out FILE]
@@ -58,6 +67,10 @@ RE_SNAP_BEFORE = re.compile(
 # 0.1.43 及以前：房间与几何的「后」在单元收尾时同一行；#71 之后房间的「后」在刷盘 ACK 之后单独打 `刷盘后`。
 RE_SNAP_AFTER = re.compile(r"\[单元快照\] 收尾后 根=(?P<roots>\d+) 房间 (?P<room>\d+)ms 几何 (?P<geom>\d+)ms")
 RE_SNAP_FLUSHED = re.compile(r"\[单元快照\] 刷盘后 根=(?P<roots>\d+) 房间 (?P<room>\d+)ms（拍到 (?P<room_roots>\d+) 根")
+RE_ROOM_TOPO = re.compile(
+    r"\[ams-phase\] phase=room_topology dbnum=(?P<dbnum>\d+) sesno=(?P<sesno>\d+)"
+    r"(?:\s+cached=(?P<cached>\w+))?.*?elapsed_ms=(?P<ms>\d+)"
+)
 RE_GEN_START = re.compile(r"\[http\.model\.generate\] op=(?P<op>\d+) refno=(?P<refno>\S+)")
 RE_GEN_PREPARE = re.compile(r"\[准备模型数据源\] op=\d+ dbnum=\d+ roots=\[(?P<roots>[^\]]*)\]")
 RE_GEN_END = re.compile(r"\[处理结束\] op=(?P<op>\d+) elapsed_ms=(?P<ms>\d+) generated refno=(?P<refno>\S+)")
@@ -84,8 +97,118 @@ def service_logs(run_dir: Path) -> list[Path]:
     return sorted(run_dir.glob("stdout*.log"))
 
 
+def task_history_logs(run_dir: Path) -> list[Path]:
+    # 任务表的日转账：logs/task-history-YYYY-MM-DD.jsonl，一行一个终态任务。
+    return sorted((run_dir / "logs").glob("task-history-*.jsonl"))
+
+
+# 与 `DataPhase::of_db_type` 的 Meta 名单同一份（SYST/DICT/COMM/MISC/GLB/GLOB 无模型半边）。
+META_DB_TYPES = {"SYST", "DICT", "COMM", "MISC", "GLB", "GLOB"}
+
+
+def db_types(run_dir: Path) -> dict[int, str]:
+    # dbnum → db_type：任务史每行自带 `db_type`（`dbnum_watermark` 里登记的那份），
+    # 任何一条批次/房间账都能提供；取先看到的那份即可，类型不会中途变。
+    types: dict[int, str] = {}
+    for path in task_history_logs(run_dir):
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                dbnum, db_type = entry.get("dbnum"), entry.get("db_type")
+                if isinstance(dbnum, int) and isinstance(db_type, str) and dbnum not in types:
+                    types[dbnum] = db_type
+    return types
+
+
+def collect_queue_samples(run_dir: Path, dbnums: set[int] | None) -> list[dict]:
+    samples: list[dict] = []
+    for path in task_history_logs(run_dir):
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            for lineno, line in enumerate(handle, 1):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if (entry.get("kind") != "data_batch" or entry.get("state") != "succeeded"
+                        or int(entry.get("start_sesno") or 0) <= 1):
+                    continue
+                if dbnums is not None and entry.get("dbnum") not in dbnums:
+                    continue
+                try:
+                    created = datetime.fromisoformat(entry["created_at"])
+                    started = datetime.fromisoformat(entry["started_at"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                samples.append({
+                    "metric": "task_queue_ms",
+                    "value_ms": round((started - created).total_seconds() * 1000, 1),
+                    "task": entry.get("task_id"),
+                    "dbnum": entry.get("dbnum"),
+                    "window": f"{entry.get('start_sesno')}..={entry.get('end_sesno')}",
+                    "at": f"{path.name}:{lineno}",
+                })
+    return samples
+
+
+def collect_listener_samples(run_dir: Path, dbnums: set[int] | None) -> list[dict]:
+    """INC-I04 落盘→检测段：harness `steps.jsonl` 的 `applied_at`（fixture 写盘完成时刻）对
+    task-history 里 `data_batch` 任务的 `created_at`，锚键 = (dbnum, end_sesno)——一步把文件
+    推到 S，监听器检测后建的任务窗尾正是 S。锚点比真实写盘晚一个子进程收尾，只记不判。"""
+    steps_path = run_dir / "steps.jsonl"
+    if not steps_path.is_file():
+        return []
+    applied: dict[tuple[int, int], datetime] = {}
+    for line in steps_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            entry = json.loads(line)
+            key = (int(entry["dbnum"]), int(entry["applied_sesno"]))
+            applied[key] = datetime.fromisoformat(entry["applied_at"])
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+            continue
+    samples: list[dict] = []
+    for path in task_history_logs(run_dir):
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            for lineno, line in enumerate(handle, 1):
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if (entry.get("kind") != "data_batch" or entry.get("state") != "succeeded"
+                        or int(entry.get("start_sesno") or 0) <= 1):
+                    continue
+                if dbnums is not None and entry.get("dbnum") not in dbnums:
+                    continue
+                try:
+                    created = datetime.fromisoformat(entry["created_at"])
+                    key = (int(entry["dbnum"]), int(entry["end_sesno"]))
+                except (KeyError, TypeError, ValueError):
+                    continue
+                applied_at = applied.get(key)
+                if applied_at is None:
+                    continue
+                samples.append({
+                    "metric": "listener_ms",
+                    "value_ms": round((created - applied_at).total_seconds() * 1000, 1),
+                    "task": entry.get("task_id"),
+                    "dbnum": entry.get("dbnum"),
+                    "window": f"{entry.get('start_sesno')}..={entry.get('end_sesno')}",
+                    "at": f"{path.name}:{lineno}",
+                })
+    return samples
+
+
 def collect(run_dir: Path, case: str | None, dbnums: set[int] | None) -> dict:
     dbnums = dbnums or read_dbnums(run_dir)
+    types = db_types(run_dir)
     samples: list[dict] = []
     for log in service_logs(run_dir):
         pending_generate: dict[str, dict] = {}
@@ -100,9 +223,13 @@ def collect(run_dir: Path, case: str | None, dbnums: set[int] | None) -> dict:
                 if (m := RE_TOTAL.search(line)) and (dbnums is None or int(m["dbnum"]) in dbnums):
                     start, end = int(m["start"]), int(m["end"])
                     if m["state"] == "succeeded" and start > 1:
-                        samples.append({"metric": "window_batch_ms", "value_ms": int(m["total"]),
-                                        "elements": int(m["elements"]), "sessions": end - start + 1,
-                                        "window": f"{start}..={end}", "task": m["task"], "dbnum": int(m["dbnum"]), "at": where})
+                        sample = {"metric": "window_batch_ms", "value_ms": int(m["total"]),
+                                  "elements": int(m["elements"]), "sessions": end - start + 1,
+                                  "window": f"{start}..={end}", "task": m["task"], "dbnum": int(m["dbnum"]), "at": where}
+                        samples.append(sample)
+                        db_type = types.get(int(m["dbnum"]))
+                        if db_type in META_DB_TYPES:
+                            samples.append({**sample, "metric": "sys_batch_ms", "db_type": db_type})
                     continue
                 if m := RE_SNAP_BEFORE.search(line):
                     roots = int(m["roots"])
@@ -115,6 +242,12 @@ def collect(run_dir: Path, case: str | None, dbnums: set[int] | None) -> dict:
                     if roots > 0:
                         samples.append({"metric": "room_snapshot_ms_per_root", "value_ms": int(m["room"]) / roots,
                                         "phase": "after", "roots": roots, "at": where})
+                    continue
+                if (m := RE_ROOM_TOPO.search(line)) and (dbnums is None or int(m["dbnum"]) in dbnums):
+                    # cached=true 的对账轮是 0ms 的，过滤掉只剩真重算；值照样全记（含 0）在 cached=false 样本上没区别。
+                    if m["cached"] != "true":
+                        samples.append({"metric": "room_topology_ms", "value_ms": int(m["ms"]),
+                                        "dbnum": int(m["dbnum"]), "sesno": int(m["sesno"]), "at": where})
                     continue
                 if m := RE_GEN_START.search(line):
                     pending_generate[m["op"]] = {"refno": m["refno"], "background": False, "at": where}
@@ -136,6 +269,8 @@ def collect(run_dir: Path, case: str | None, dbnums: set[int] | None) -> dict:
                 if m := RE_ROOM_LOOKUP.search(line):
                     samples.append({"metric": "room_lookup_ms", "value_ms": int(m["ms"]),
                                     "refno": m["refno"], "memberships": int(m["memberships"]), "at": where})
+    samples.extend(collect_queue_samples(run_dir, dbnums))
+    samples.extend(collect_listener_samples(run_dir, dbnums))
     return {
         "format": FORMAT,
         "run_dir": str(run_dir),
@@ -170,12 +305,29 @@ def check(budgets: list[dict], baseline: dict) -> tuple[list[str], list[str], li
     `required` 的指标一个样本都没有判 FAIL（日志格式一漂样本就全空，不能当没事）；`"gate": false` 的只记不判、
     进 notes；`max_elements` 只拿 `elements` 不超过它的样本算中位数 / 最大值，全都超了打 WARN（量到了，只是比
     基线口径大）。统计按样本现算，不读 budget 里的 summary（那是全部样本的）。
+
+    `case_overrides`：基线文件里按用例名对单条指标的覆盖（如某用例的窗天然没有该指标的工作——required:false
+    不再算欠样本，只记 note）。覆盖只允许 `required` 与 `note` 两个键、`required:false` 必须附原因——能改
+    `limit_ms`/`baseline_ms`/`gate`/`max_elements` 就成了后门降闸通道，所以白名单外的键一律判 FAIL。
+    这是显式声明不适用，不是静默放行格式漂移。
     """
     fails, warns, oks, notes = [], [], [], []
+    allowed_keys = {"required", "note"}
+    for case_label, case_ov in baseline.get("case_overrides", {}).items():
+        for metric, ov in case_ov.items():
+            bad = set(ov) - allowed_keys
+            if bad:
+                fails.append(f"[{case_label}] {metric}: case_overrides 含白名单外字段 {sorted(bad)}"
+                             "（只许 required/note，降闸改基线请改 metrics 并留评审痕迹）")
+            if ov.get("required") is False and not str(ov.get("note", "")).strip():
+                fails.append(f"[{case_label}] {metric}: case_overrides 豁免 required 却没写 note 原因")
     for budget in budgets:
         label = budget.get("case", "?")
         samples = budget.get("samples", [])
+        overrides = baseline.get("case_overrides", {}).get(label, {})
         for metric, rule in baseline["metrics"].items():
+            if metric in overrides:
+                rule = {**rule, **overrides[metric]}
             gated = rule.get("gate", True)
             max_elements = rule.get("max_elements")
             mine = [sample for sample in samples if sample.get("metric") == metric]
@@ -187,6 +339,9 @@ def check(budgets: list[dict], baseline: dict) -> tuple[list[str], list[str], li
                         f"[{label}] {metric}: {wider} 个样本全是超过 {max_elements} 元素的窗，不对基线")
                 elif gated and rule.get("required", True):
                     fails.append(f"[{label}] {metric}: 没有样本——服务日志改了格式，还是这次运行没走到这条路？")
+                elif gated:
+                    tag = "case_overrides" if metric in overrides else "required=false"
+                    notes.append(f"[{label}] {metric}: 无样本（{tag}：{rule.get('note', '见基线')}）")
                 continue
             stats = stats_of([float(sample["value_ms"]) for sample in judged])
             base = float(rule["baseline_ms"])

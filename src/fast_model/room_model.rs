@@ -1965,6 +1965,12 @@ pub(crate) fn durable_room_inputs(rows: &[GeomInstQuery]) -> Vec<DurableRoomGeom
 // `e3d_persist_smoke --batched` 要拿着它传；字段仍然私有。
 pub struct MemoryRoomCalculator {
     panels: PanelIndex,
+    /// 仅由纯内存构造口（[`Self::from_memory_panels`]）填充；走常驻模型（[`Self::new`]）时为 `None`。
+    inline_map: Option<RoomPanelMap>,
+    /// 可选的纯内存构件网格表（`mesh_id -> PlantMesh`），用于在跨面板边界触发
+    /// `NeedsPointCheck` 时直接经 [`world_points_of`] 取世界判定点、免磁盘 `.mesh` I/O；
+    /// 未命中时回退至 `panels.mesh_dir()`。
+    inline_component_meshes: HashMap<String, PlantMesh>,
     definition_version: String,
 }
 
@@ -2541,8 +2547,141 @@ impl MemoryRoomCalculator {
         fill_panel_index_from_resident(&mut panels, &model.map, &registered, &model);
         Ok(Self {
             panels,
+            inline_map: None,
+            inline_component_meshes: HashMap::new(),
             definition_version: model.input_version(),
         })
+    }
+
+    /// 纯内存构造最小房间计算器：仅接收房间面板映射与面板内存三角网（`(panel, mesh, world_transform)`），
+    /// 无需常驻模型、E3D 文件或磁盘 `.mesh` 目录，可直接传入
+    /// [`crate::fast_model::model_db_adapter::persist_roots_batched`] 与
+    /// [`crate::fast_model::model_db_adapter::recompute_dbnum_room_edges`]。
+    ///
+    /// 与 [`Self::new`] 遵循同一口径：
+    /// - 在册且提供了有效闭合网格的面板进入候选索引，三角网常驻于条目内存缓存中；
+    /// - 在册但未提供几何的面板进入 [`Self::missing_panel_refnos`] 保护集（ADR-073 D9），逐根写边时不删不写；
+    /// - `definition_version` 由房间映射与全部在册可用面板的包围盒/网格指纹经 SHA-256 确定性算出。
+    pub fn from_memory_panels(
+        map: RoomPanelMap,
+        panel_meshes: impl IntoIterator<Item = (RefnoEnum, PlantMesh, Mat4)>,
+    ) -> anyhow::Result<Self> {
+        use sha2::{Digest, Sha256};
+
+        let mut grouped: std::collections::BTreeMap<RefnoEnum, (Aabb, PanelMeshes)> =
+            std::collections::BTreeMap::new();
+        for (panel, mesh, transform) in panel_meshes {
+            if map.room_num_of(panel).is_none() {
+                continue;
+            }
+            let tri_mesh = crate::fast_model::room_predicate::panel_tri_mesh(&mesh, transform)
+                .ok_or_else(|| anyhow::anyhow!("invalid in-memory room panel mesh: {panel}"))?;
+            let piece_aabb = *tri_mesh.local_aabb();
+            anyhow::ensure!(
+                aabb_is_usable(&piece_aabb),
+                "invalid in-memory room panel bounds: {panel}"
+            );
+            let entry = grouped.entry(panel).or_insert_with(|| {
+                (
+                    piece_aabb,
+                    PanelMeshes {
+                        world_aabbs: Vec::new(),
+                        tri_meshes: Vec::new(),
+                        failures: Vec::new(),
+                    },
+                )
+            });
+            entry.0.merge(&piece_aabb);
+            entry.1.world_aabbs.push(piece_aabb);
+            entry.1.tri_meshes.push(Arc::new(tri_mesh));
+        }
+
+        let registered: Vec<RefnoEnum> = map
+            .rooms
+            .iter()
+            .flat_map(|room| room.panels.iter().copied())
+            .unique()
+            .collect();
+        let mut panels = PanelIndex::default();
+        let mut geom_fingerprint: Vec<(String, [u32; 6], Vec<(usize, usize)>)> = Vec::new();
+        for panel in &registered {
+            let Some(room_num) = map.room_num_of(*panel) else {
+                continue;
+            };
+            if let Some((world_aabb, built_meshes)) = grouped.remove(panel) {
+                let mesh_sig: Vec<(usize, usize)> = built_meshes
+                    .tri_meshes
+                    .iter()
+                    .map(|tri| (tri.vertices().len(), tri.indices().len()))
+                    .collect();
+                geom_fingerprint.push((
+                    panel.to_string(),
+                    [
+                        world_aabb.mins.x.to_bits(),
+                        world_aabb.mins.y.to_bits(),
+                        world_aabb.mins.z.to_bits(),
+                        world_aabb.maxs.x.to_bits(),
+                        world_aabb.maxs.y.to_bits(),
+                        world_aabb.maxs.z.to_bits(),
+                    ],
+                    mesh_sig,
+                ));
+                panels.boxes.push(world_aabb);
+                panels.entries.push(PanelEntry {
+                    panel: *panel,
+                    room_num: room_num.to_string(),
+                    world_aabb,
+                    inst: None,
+                    mesh_cache: OnceLock::from(built_meshes),
+                });
+            } else {
+                panels.missing.push(*panel);
+            }
+        }
+        panels.missing.sort_by_key(RefnoEnum::to_string);
+
+        let mut rooms_sig: Vec<_> = map
+            .rooms
+            .iter()
+            .map(|room| {
+                let mut sorted_panels = room.panels.clone();
+                sorted_panels.sort();
+                (room.room.to_string(), room.room_num.clone(), sorted_panels)
+            })
+            .collect();
+        rooms_sig.sort();
+        let mut excluded_sig: Vec<_> = map.all_panels.iter().copied().collect();
+        excluded_sig.sort();
+        geom_fingerprint.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut digest = Sha256::new();
+        digest.update(b"room-memory-inline-v1");
+        digest.update(format!("{rooms_sig:?}:{excluded_sig:?}:{geom_fingerprint:?}").as_bytes());
+        let definition_version = hex::encode(digest.finalize());
+
+        Ok(Self {
+            panels,
+            inline_map: Some(map),
+            inline_component_meshes: HashMap::new(),
+            definition_version,
+        })
+    }
+
+    /// 附加纯内存构件网格查找表（`mesh_id -> PlantMesh`），使跨面板边界触发
+    /// `NeedsPointCheck` 的构件也能在零磁盘 I/O 环境下经 [`world_points_of`] 完成逐点判定。
+    pub fn with_component_meshes(mut self, meshes: HashMap<String, PlantMesh>) -> Self {
+        self.inline_component_meshes = meshes;
+        self
+    }
+
+    /// 本台计算器冻结的房间定义版本摘要（与落库回执 `PublicationAck::room_generation` 同源）。
+    pub fn definition_version(&self) -> &str {
+        &self.definition_version
+    }
+
+    /// 在册但无可用几何的保护集面板列表（ADR-073 D9）。
+    pub fn missing_panel_refnos(&self) -> &[RefnoEnum] {
+        self.missing_panels()
     }
 
     /// 在册却没进索引的面板（[`PanelIndex::missing_panels`] 同一份）：逐根写边的保护集，
@@ -2560,6 +2699,15 @@ impl MemoryRoomCalculator {
             .resident
             .as_deref()
             .map(|model| model.expected_dbnums.as_slice())
+    }
+
+    fn resolve_world_points<G: RoomInput>(&self, record: &G) -> anyhow::Result<Vec<Point<Real>>> {
+        if let Some(mesh) = self.inline_component_meshes.get(record.mesh_id()) {
+            world_points_of(mesh, record.mesh_to_world())
+                .with_context(|| format!("in-memory component mesh {}", record.mesh_id()))
+        } else {
+            memory_model_world_points(record, self.panels.mesh_dir())
+        }
     }
 
     /// `model_sesno`：记录的 `source_sesno` 不得越过它（算的是哪一版模型）；
@@ -2584,7 +2732,7 @@ impl MemoryRoomCalculator {
                 {
                     *reads.entry(record.mesh_id.clone()).or_default() += 1;
                 }
-                memory_model_world_points(record, self.panels.mesh_dir())
+                self.resolve_world_points(record)
             },
         );
         #[cfg(test)]
@@ -2638,9 +2786,7 @@ impl MemoryRoomCalculator {
         &self,
         records: &[G],
     ) -> anyhow::Result<Vec<ElementRoomEdge>> {
-        self.calculate_edges(records, |record| {
-            memory_model_world_points(record, self.panels.mesh_dir())
-        })
+        self.calculate_edges(records, |record| self.resolve_world_points(record))
     }
 
     /// 这台计算器冻结的 resident generation——**计算输入的摘要**（`ResidentRoomModel::input_version`：
@@ -2653,12 +2799,13 @@ impl MemoryRoomCalculator {
 
     /// 冻结那一刻的房间 → 面板现状（谁是面板、面板属于哪间在册的房）。
     fn room_panel_map(&self) -> &RoomPanelMap {
-        &self
-            .panels
-            .resident
-            .as_ref()
-            .expect("a memory room calculator is always built from a resident model")
-            .map
+        if let Some(model) = self.panels.resident.as_deref() {
+            &model.map
+        } else {
+            self.inline_map
+                .as_ref()
+                .expect("a memory room calculator always carries a room panel map")
+        }
     }
 
     /// 不做成员判定的面板：冻结那一刻的全部房间面板（`RoomPanelMap::all_panels`，在册与命名不合规的都算）。

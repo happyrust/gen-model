@@ -1,6 +1,8 @@
 /target
 # 并发验证用的隔离 CARGO_TARGET_DIR（共享 target 会给出 stale rlib）。
 /target-*
+# 独立契约 crate 自带 [workspace]，产物落在它自己目录下；上面的 /target 只挡仓根那一份。
+/pml_increment_contract/target/
 .idea/
 /assets/
 /asset/
