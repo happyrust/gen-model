@@ -1,0 +1,27 @@
+OK   登录通过，服务表出来了
+OK   rs-server 正常：plant-ui 指 rs-server、可点；后端界面在且可点  ({"rs":"ok","api":"http://127.0.0.1:5393/","apiText":"plant-ui","urlsRs":"http://127.0.0.1:5393/","be":"http://127.0.0.1:5392/","beText":"后端界面","beCls":"ext-link"})
+shot> pu1-rs-ok.png
+eval> 关掉自动重启：这一段要看 rs-server 停着的样子，开着的话守护几秒内就把它起回来了: 200
+eval> 注入：rs-server 进程退出: 200
+OK   rs-server 退出：plant-ui 置灰并说明原因，后端界面照常可点  ({"rsState":"bad","rsReason":"not_running","apiCls":"ext-link off why","tip":"rs-server 异常（进程不在），起好后才能打开 plant-ui 网页版。后端自带的 plant-ui 在「后端界面」里。","pe":"auto","beCls":"ext-link"})
+OK   点置灰的 plant-ui：默认动作被拦掉，不会打开新窗口  ({"defaultPrevented":true})
+shot> pu2-rs-down.png
+eval> 恢复 running_healthy: 200
+OK   rs-server 回来：plant-ui 恢复可点、指 rs-server  ({"api":"http://127.0.0.1:5393/","apiCls":"ext-link","tip":"http://127.0.0.1:5393/"})
+shot> pu3-rs-back.png
+eval> 自动重启打开回去: 200
+OK   这一段没有未捕获的脚本异常  (0 个未捕获异常)
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/info
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/services/versions
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/status
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/status?summary=1
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/logs?source=backend&after=0&max=1&wait=0
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/info
+reqlog> 70 个请求记在 D:\work\plant-code\old\wt92-dash-vue\gen-model\tools\deploy-dash\target\test-run\walk-baseline\walk-plantui.reqlog.jsonl
+== 6/6 通过

@@ -1,0 +1,25 @@
+OK   接着上一段的页面（令牌还在）  (http://127.0.0.1:18691/)
+OK   这台服务器现在有两个站点：升级弹窗里写明换的是默认站点的程序  ({"sites":["AvevaMarineSample","走查二号"],"note":"升级换的是默认站点「AvevaMarineSample」的程序。这台服务器上别的站点各有一份自己的程序，不跟着变。"})
+eval> 升级前服务器上的版本: {"sha":"60e3bced9b4d9953","bytes":"332 B","rollbackVisible":false}
+skip> 输入框已有值：#up-upgrade-key, #up-key-input, #upgrade-key-input, input[data-upgrade-key], input[placeholder*='升级密钥'], input[aria-label*='升级密钥']
+eval> 选了第二版之后: {"newBytes":"334 B（+2 B）","banner":"本地包：0.3.2 → cc00033-dirty — 构建标识不同（当前 rs-server aa00011-dirty → 候选 rs-server cc00033-dirty）"}
+shot> w20-picked-v2.png
+OK   第二次升级：换上新版，出现「回滚上一版」  ({"sha":"347d2d89f5cfc32a","want":"347d2d89","before":"60e3bced9b4d9953","rollbackVisible":true,"progress":"rs-server 升级完成","logs":" D:\\work\\plant-code\\old\\wt92-dash-vue\\gen-model\\tools\\deploy-dash\\target\\test-run\\mock\\bin/rs-server.exe...\n[20:30:14] [升级 rs-server] 4/4 启动 rs-server 并等待健康检查...\n[20:30:15] [fake-stack] start rs_server\n[20:30:15] [fake-stack] ready rs_server\n[20:30:15] [升级 rs-server] ✓ 升级完成\n[20:30:15] 升级完成：rs-server"})
+shot> w21-upgraded-v2.png
+shot> w22-confirm-rollback.png
+OK   回滚上一版：服务器上恢复成升级前版本  ({"sha":"60e3bced9b4d9953","before":"60e3bced9b4d9953","progress":"rs-server 回滚完成","logs":":29] [回滚 rs-server] 2/3 从备份还原文件到 D:\\work\\plant-code\\old\\wt92-dash-vue\\gen-model\\tools\\deploy-dash\\target\\test-run\\mock\\bin/rs-server.exe...\n[20:30:29] [回滚 rs-server] 3/3 重新启动 rs-server...\n[20:30:30] [fake-stack] start rs_server\n[20:30:30] [fake-stack] ready rs_server\n[20:30:30] [回滚 rs-server] ✓ 回滚完成"})
+eval> 服务器端版本记录（API）: 200 {"service":"rs_server","title":"rs-server","installed":{"exists":true,"is_dir":false,"path":"bin/rs-server.exe","version":"rs-server aa00011-dirty","build_id":"rs-server aa00011-dirty","commit":"aa00011-dirty","built_at":"","modified_at":"2026-11-24T20:28:06+08:00","bytes":332,"file_count":1,"sha256":"60e3bced9b4d995317d382c0fb853ad912ff998df89766766ffb8a96dc79e951","short_sha":"60e3bced","note":""},"staged":null,"diff":null,"backup":{"exists":false,"saved_at":"","artifact":null}}
+shot> w23-rolled-back.png
+skip> #confirm-ok 不在
+eval> 任务页（前三条）: 14 单服务回滚 rs-server 完成 20:30 1 秒 rs-server 回滚完成 | 13 单服务升级 rs-server 完成 20:30 1 秒 rs-server 升级完成 | 12 新建站点「走查二号」 完成 20:29 0 秒 站点「走查二号」建好了（文件夹 sites\走查二号），启动任务已经提交给它
+shot> w24-jobs-after.png
+eval> 用顶栏的站点下拉框换到第二个站点: 走查二号
+OK   在第二个站点上：行菜单里的「版本与升级…」和服务卡片上的三个入口都是灰的，写明升级只对默认站点开放；页面没有去读这个站点读不到的版本信息（没有 501）  ({"site":"走查二号","item":"true","off":["btn-pkg-compare","btn-open-upgrade","btn-refresh-versions"],"requests":30,"statusSeen":30,"bad":[],"rows":4})
+shot> w25-site2-upgrade-off.png
+OK   在第二个站点上点灰着的「版本推送…」：弹窗不打开，只给出原因  (升级目前只对默认站点开放。这个站点用的是新建时拷过来的那份程序，暂时不能在这里升级。)
+eval> 用顶栏的站点下拉框换回默认站点: AvevaMarineSample（默认） | 走查二号
+OK   换回默认站点：四个服务照常，升级入口又可用了  ({"off":[],"rows":4})
+OK   这一段没有未捕获的脚本异常  (0 个未捕获异常)
+(no console output)
+reqlog> 223 个请求记在 D:\work\plant-code\old\wt92-dash-vue\gen-model\tools\deploy-dash\target\test-run\walk-baseline\walk2.reqlog.jsonl
+== 8/8 通过
