@@ -28,16 +28,18 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::assertions::{
-    assert_companion_tasks, assert_operator_surface, assert_rebuild_parity, assert_room_edges,
-    assert_step, assert_task_history, check_increment_budget, compare_with_stash,
-    health_and_log_problems, parse_plan_totals, records_differ, restart_parity,
+    assert_catalogue_reconcile, assert_companion_tasks, assert_operator_surface,
+    assert_rebuild_parity, assert_room_edges, assert_step, assert_task_history,
+    check_increment_budget, check_rvm_compare, compare_with_stash, health_and_log_problems,
+    parse_plan_totals, records_differ, restart_parity,
 };
 use crate::case::{
-    Case, Step, companion_args, companion_of, known_red_allowed, load_cases, unknown_keys,
-    watch_list,
+    Case, Step, check_companions, companion_args, companion_of, known_red_allowed, load_cases,
+    unknown_keys, watch_list,
 };
 use crate::harness::{
-    Env, Service, derive_config, environment, free_port, repo, run_fixture_tool, source_args,
+    Env, Service, data_batch_still_closing_from_tasks, derive_config, environment, free_port,
+    is_meta_db_type, repo, run_fixture_tool, source_args,
 };
 
 fn run_case(env: &Env, case: &Case) {
@@ -140,6 +142,13 @@ fn run_case(env: &Env, case: &Case) {
     }
     service.wait_in_sync(case.dbnum, case.start, Duration::from_secs(600), "init");
     for companion in &case.companions {
+        if companion.non_desi {
+            eprintln!(
+                "  [init] 非 DESI 伙伴库 {} 已就位在会话 {}（跳过 DESI 三水位等待）",
+                companion.dbnum, companion.start
+            );
+            continue;
+        }
         service.wait_in_sync(
             companion.dbnum,
             companion.start,
@@ -214,6 +223,15 @@ fn run_case(env: &Env, case: &Case) {
             let rows = service.store_rows(sql);
             eprintln!("  [seed → {}] {sql} → {} 行", step.to, rows.len());
         }
+        // 别的库（或 hold_primary 时的主库）上「因这一步多出来的任务」与日志锚点都要在推任何文件之前记下，
+        // 防止非 DESI 伙伴库刚一落盘就被监听器抢跑触发级联而漏捉。
+        let tasks_before: BTreeMap<u32, std::collections::BTreeSet<String>> = step
+            .companion_tasks
+            .iter()
+            .map(|expect| (expect.dbnum, service.task_ids(expect.dbnum)))
+            .collect();
+        // 这一步的日志从这里算起（`log_must_contain`、`kill_on_log` 只看这之后的）。
+        service.mark_log();
         for (&dbnum, &to) in &step.companion_to {
             let companion = companion_of(case, dbnum);
             let mut args = vec!["replay-step".to_string()];
@@ -230,14 +248,6 @@ fn run_case(env: &Env, case: &Case) {
             let report = run_fixture_tool(&env.fixture_exe, &args);
             eprintln!("  replay-step 伙伴库 {dbnum} → {report}");
         }
-        // 别的库上「因这一步多出来的任务」要和推文件之前比，所以先记下它们现有的任务号。
-        let tasks_before: BTreeMap<u32, std::collections::BTreeSet<String>> = step
-            .companion_tasks
-            .iter()
-            .map(|expect| (expect.dbnum, service.task_ids(expect.dbnum)))
-            .collect();
-        // 这一步的日志从这里算起（`log_must_contain`、`kill_on_log` 只看这之后的）。
-        service.mark_log();
         if !step.hold_primary {
             if step.push_while_down {
                 // 后端停着的时候有人保存：停 → 推文件 → 拉起，启动时要自己发现落后并补上。
@@ -271,15 +281,44 @@ fn run_case(env: &Env, case: &Case) {
             service.wait_in_sync(dbnum, sesno, step_timeout, &what);
         }
         if step.hold_primary && !step.expect_batch_parked {
-            // 主库不动的步：不等水位、不跑主库断言，只看后端自己的状态（`/health` 的格子、这一步的日志）。
-            let what = format!("step（主库不动）→ {}", step.to);
-            let problems = health_and_log_problems(&mut service, step, &what);
+            // 主库不动的步：不等主库 DESI 水位，但照常核 `/health`、日志、目录对账（stamp_only / out_of_scope）、
+            // 非 DESI 伙伴库触发的级联任务（`companion_tasks`）、行对拍（`records_equal_to_step`）与 RVM 表面对拍。
+            let companion_suffix = if step.companion_to.is_empty() {
+                String::new()
+            } else {
+                let parts: Vec<String> = step
+                    .companion_to
+                    .iter()
+                    .map(|(db, to)| format!("c{db}-{to}"))
+                    .collect();
+                format!("-{}", parts.join("_"))
+            };
+            let what = format!("step（主库不动）→ {}{companion_suffix}", step.to);
+            let mut problems = health_and_log_problems(&mut service, step, &what);
+            assert_catalogue_reconcile(&mut service, step, &what);
+            if !step.companion_tasks.is_empty() {
+                assert_companion_tasks(
+                    &mut service,
+                    &step.companion_tasks,
+                    &tasks_before,
+                    &stash,
+                    &what,
+                );
+            }
+            if let Some(at) = step.records_equal_to_step {
+                compare_with_stash(&service, &stash, at, step.records_equal_tolerance, &what);
+            }
+            let rvm_label = format!("{}{companion_suffix}", step.to);
+            if let Some(reason) = check_rvm_compare(&mut service, step, &rvm_label, &what) {
+                problems.push(reason);
+            }
             assert!(
                 problems.is_empty(),
                 "[{what}] 断言不过：\n{}\n日志 {}",
                 problems.join("\n"),
                 service.stdout_path.display()
             );
+            stash_after(&service, &mut stash, step.to, step, &what);
             continue;
         }
         if let Some(race) = &step.race {
@@ -374,6 +413,7 @@ fn run_case(env: &Env, case: &Case) {
         }
         service.wait_in_sync(case.dbnum, step.to, timeout, &what);
         if step.expect_batch_failure_cleared {
+            let _ = service.wait_terminal_task(case.dbnum, step.to, Duration::from_secs(15), &what);
             let left = service.batch_failure(case.dbnum);
             assert!(
                 left.is_none(),
@@ -645,9 +685,10 @@ fn cases_without_companions_keep_the_single_dbnum_shape() {
         };
         assert_eq!(watch_list(&case), before, "{}", case.name);
         assert!(
-            case.init.iter().chain(&case.steps).all(|step| {
-                step.companion_to.is_empty() && step.expect_in_sync.is_empty() && !step.hold_primary
-            }),
+            case.init
+                .iter()
+                .chain(&case.steps)
+                .all(|step| step.companion_to.is_empty() && step.expect_in_sync.is_empty()),
             "{} 没有伙伴库却用了伙伴库字段",
             case.name
         );
@@ -839,4 +880,137 @@ fn cases_accept_a_local_final_file_and_unit_level_expectations() {
     assert!(step.datacenter_deletes[0].present);
     assert!(!step.datacenter_deletes[1].present);
     assert_eq!(step.datacenter_deletes[0].sesno, Some(11));
+}
+
+/// 非 DESI 伙伴库（如目录库 CATA 5052）：不进 `watch_list`，`strict_keys` 认识 `non_desi`，
+/// `hold_primary` 步允许用 `companion_tasks` 核对主库收到的目录级联任务。
+#[test]
+fn non_desi_companions_skip_watch_list_and_allow_primary_tasks_when_held() {
+    let raw = serde_json::json!({
+        "name": "nondesi-cata-shape",
+        "dbnum": 8000,
+        "db_file": "AvevaMarineSample/ams000/ams8000_0001",
+        "source_file": "runs/ams8000.final",
+        "start": 1174,
+        "companions": [
+            {
+                "dbnum": 5052,
+                "db_file": "AvevaMarineSample/ams000/ams5052_0001",
+                "source_file": "runs/ams5052.final",
+                "start": 191,
+                "non_desi": true
+            }
+        ],
+        "steps": [
+            {
+                "to": 1174,
+                "hold_primary": true,
+                "companion_to": { "5052": 192 },
+                "companion_tasks": [
+                    { "dbnum": 8000, "intent_contains": "model_only", "units_exactly": ["24384/34393"] }
+                ]
+            },
+            {
+                "to": 1174,
+                "hold_primary": true,
+                "companion_to": { "5052": 193 },
+                "expect_catalogue_stamp_only": [8000],
+                "companion_tasks": [
+                    { "dbnum": 8000, "absent": true }
+                ]
+            }
+        ]
+    });
+    let case: Case = serde_json::from_value(raw.clone()).expect("非 DESI 伙伴库用例解得开");
+    assert!(case.companions[0].non_desi);
+    assert_eq!(watch_list(&case), vec![8000]);
+    check_companions(&case);
+    let known = serde_json::to_value(&case).expect("能序列化回 JSON");
+    let mut unknown = Vec::new();
+    unknown_keys(&raw, &known, "", &mut unknown);
+    assert!(unknown.is_empty(), "strict_keys 不应误报：{unknown:?}");
+}
+
+#[test]
+#[should_panic(expected = "expect_in_sync")]
+fn expect_in_sync_rejects_non_desi_companion() {
+    let case: Case = serde_json::from_value(serde_json::json!({
+        "name": "bad-nondesi-sync",
+        "dbnum": 8000,
+        "db_file": "AvevaMarineSample/ams000/ams8000_0001",
+        "source_file": "runs/ams8000.final",
+        "start": 1174,
+        "companions": [{
+            "dbnum": 5052,
+            "db_file": "AvevaMarineSample/ams000/ams5052_0001",
+            "source_file": "runs/ams5052.final",
+            "start": 191,
+            "non_desi": true
+        }],
+        "steps": [{
+            "to": 1174,
+            "hold_primary": true,
+            "companion_to": { "5052": 192 },
+            "expect_in_sync": { "5052": 192 }
+        }]
+    }))
+    .expect("JSON 解得开");
+    check_companions(&case);
+}
+
+#[test]
+fn data_batch_still_closing_handles_syst_window_rollback_and_reconcile_requeue() {
+    let task = |dbnum: u64, end_sesno: u64, state: &str| {
+        serde_json::json!({
+            "kind": "data_batch",
+            "dbnum": dbnum,
+            "end_sesno": end_sesno,
+            "state": state,
+        })
+    };
+
+    // 1. SYST 写完水位但在 mdb_reload / task_end 阶段仍为 running → 需继续等待收尾
+    assert!(data_batch_still_closing_from_tasks(
+        &[task(8191, 1456, "running")],
+        8191,
+        1456
+    ));
+    // 2. 回退后重跑：历史里已有更早的同右端 succeeded，但新任务仍在 running → 仍须等待
+    assert!(data_batch_still_closing_from_tasks(
+        &[task(8000, 729, "running"), task(8000, 729, "succeeded")],
+        8000,
+        729
+    ));
+    // 3. 仅有 queued 且尚无任何终态任务 → 须等待
+    assert!(data_batch_still_closing_from_tasks(
+        &[task(8191, 1456, "queued")],
+        8191,
+        1456
+    ));
+    // 4. 2026-10-27 场景：已有终态任务、仅对账轮随后新排了一条 queued → 不拦
+    assert!(!data_batch_still_closing_from_tasks(
+        &[task(8000, 728, "queued"), task(8000, 728, "succeeded")],
+        8000,
+        728
+    ));
+    // 5. 已落终态或冷重启空表或其它库/其它右端 running → 立即放行
+    assert!(!data_batch_still_closing_from_tasks(
+        &[task(8191, 1456, "succeeded")],
+        8191,
+        1456
+    ));
+    assert!(!data_batch_still_closing_from_tasks(&[], 8000, 730));
+    assert!(!data_batch_still_closing_from_tasks(
+        &[task(8000, 725, "running"), task(8191, 1455, "running")],
+        8191,
+        1456
+    ));
+
+    // Meta 库判相名单与 DataPhase::of_db_type 一致
+    for meta in ["SYST", "syst", "DICT", "COMM", "MISC", "GLB", "GLOB"] {
+        assert!(is_meta_db_type(meta), "{meta} 应判为 meta 库");
+    }
+    for non_meta in ["DESI", "CATA", "PADD", ""] {
+        assert!(!is_meta_db_type(non_meta), "{non_meta} 不应判为 meta 库");
+    }
 }
