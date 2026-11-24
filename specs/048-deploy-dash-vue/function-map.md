@@ -1,0 +1,851 @@
+# 函数去向表（Spec 048）
+
+由 `web-vue/scripts/inventory.mjs --write` 生成骨架，之后手工维护。重新生成会覆盖手工填的内容，所以默认不覆盖已有文件。
+
+旧面板 740 个顶层函数（含 1 个类）：照搬 260 个，改签名 65 个，重写 415 个。分类口径见 plan.md §2.2。
+
+- **照搬**：已经在 `web-vue/src/domain/`，由同步检查保证和旧分片逐字节一致。
+- **改签名**：轮到所属里程碑时，把读到的状态或环境值改成入参后写进 `domain/`，在「去向」里填新签名。
+- **重写**：由 store、组件或模板取代，在「去向」里填接替它的文件和名字。
+
+「原因」一栏里，前面没有「经由调用」的是函数自己直接做的事，带「经由调用」的是它调用的函数带来的。
+
+## c0-servers.js（80 个）
+
+| 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
+|---|---:|---:|---|---|---|
+| `normalizeServerBase` | 12 | 19 | 照搬 |  | `domain/servers.js` |
+| `consumeUrlHashToken` | 32 | 22 | 重写 | 读环境值、碰 DOM、存储或网络 |  |
+| `utf8ToBase64Url` | 57 | 14 | 照搬 |  | `domain/servers.js` |
+| `base64UrlToUtf8` | 72 | 17 | 照搬 |  | `domain/servers.js` |
+| `isLoopbackOriginOrHost` | 90 | 11 | 照搬 |  | `domain/servers.js` |
+| `maskTokenPreview` | 102 | 6 | 照搬 |  | `domain/servers.js` |
+| `sanitizeStrictShareOrigin` | 109 | 6 | 照搬 |  | `domain/servers.js` |
+| `encodeSiteSharePayload` | 116 | 34 | 照搬 |  | `domain/servers.js` |
+| `normalizeParsedShareObject` | 151 | 26 | 照搬 |  | `domain/servers.js` |
+| `parseSiteShareInput` | 178 | 61 | 照搬 |  | `domain/servers.js` |
+| `planSiteShareMerge` | 240 | 54 | 照搬 |  | `domain/servers.js` |
+| `consumeUrlHashImport` | 295 | 21 | 重写 | 读环境值、碰 DOM、存储或网络 |  |
+| `isSiteName` | 320 | 6 | 照搬 |  | `domain/servers.js` |
+| `loadCurSites` | 326 | 8 | 重写 | 碰 DOM、存储或网络 |  |
+| `rememberedSite` | 334 | 5 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+| `rememberSite` | 340 | 6 | 重写 | 碰 DOM、存储或网络 |  |
+| `loadSavedServers` | 366 | 23 | 重写 | 碰 DOM、存储或网络、读环境值 |  |
+| `saveServerEntry` | 390 | 24 | 重写 | 读环境值、读写顶层状态、碰 DOM、存储或网络 |  |
+| `getTokenForBase` | 415 | 5 | 重写 | 读环境值、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `getActiveToken` | 421 | 3 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络 |  |
+| `renderServerSelect` | 425 | 27 | 重写 | 拼 HTML、读环境值、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `onModalTargetServerChange` | 453 | 27 | 重写 | 读写顶层状态；经由调用：拼 HTML、读环境值、碰 DOM、存储或网络 |  |
+| `applySidebarState` | 481 | 8 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+| `toggleSidebar` | 490 | 7 | 重写 | 碰 DOM、存储或网络 |  |
+| `summarizeSiteHealth` | 506 | 3 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `siteList` | 510 | 10 | 重写 | 读环境值；经由调用：碰 DOM、存储或网络 |  |
+| `renderFleetSidebar` | 521 | 33 | 重写 | 拼 HTML、读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络 |  |
+| `siteMarkHtml` | 555 | 4 | 重写 | 拼 HTML |  |
+| `hasSitesCap` | 563 | 3 | 改签名 | 读写顶层状态 |  |
+| `shownSites` | 567 | 5 | 改签名 | 读写顶层状态 |  |
+| `siteKey` | 573 | 3 | 照搬 |  | `domain/servers.js` |
+| `siteTitle` | 576 | 3 | 照搬 |  | `domain/servers.js` |
+| `curSiteName` | 580 | 5 | 改签名 | 读写顶层状态 |  |
+| `siteRowInfo` | 588 | 14 | 改签名 | 读写顶层状态 |  |
+| `siteKidsHtml` | 604 | 27 | 重写 | 拼 HTML、读写顶层状态 |  |
+| `renderSiteSelect` | 633 | 15 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `onSiteSelectChange` | 649 | 3 | 重写 | 经由调用：读写顶层状态、读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `cfgTargetText` | 654 | 4 | 改签名 | 读写顶层状态、读环境值 |  |
+| `upgradeOffWhy` | 662 | 3 | 改签名 | 读写顶层状态 |  |
+| `upgradeModalOpen` | 665 | 4 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+| `renderUpgradeEntries` | 677 | 5 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络 |  |
+| `renderSiteLevel` | 684 | 7 | 重写 | 经由调用：碰 DOM、存储或网络、读写顶层状态、读环境值、拼 HTML |  |
+| `loadSites` | 693 | 18 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
+| `settleCurSite` | 714 | 19 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
+| `leaveLostSite` | 736 | 6 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 |  |
+| `switchSite` | 744 | 5 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `removeSavedServer` | 750 | 24 | 重写 | 碰 DOM、存储或网络、读写顶层状态；经由调用：读环境值、拼 HTML |  |
+| `probeAllSites` | 775 | 36 | 重写 | 读写顶层状态、碰 DOM、存储或网络、读环境值；经由调用：拼 HTML |  |
+| `switchTargetServer` | 816 | 51 | 重写 | 读环境值、读写顶层状态、碰 DOM、存储或网络；经由调用：拼 HTML |  |
+| `onServerSelectChange` | 868 | 13 | 重写 | 经由调用：拼 HTML、读环境值、读写顶层状态、碰 DOM、存储或网络 |  |
+| `promptAddServer` | 882 | 16 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `promptAddCompareServer` | 899 | 16 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `openEditServerModal` | 916 | 19 | 重写 | 读环境值、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `closeServerModal` | 936 | 5 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `testServerModalConnection` | 942 | 80 | 重写 | 读环境值、读写顶层状态、碰 DOM、存储或网络 |  |
+| `submitServerModal` | 1023 | 86 | 重写 | 读写顶层状态、读环境值、碰 DOM、存储或网络；经由调用：拼 HTML |  |
+| `copyTextWithFallback` | 1113 | 25 | 重写 | 读环境值、碰 DOM、存储或网络 |  |
+| `collectShareSiteCandidates` | 1139 | 25 | 重写 | 读写顶层状态、碰 DOM、存储或网络、读环境值 |  |
+| `getLocalAgentLanIps` | 1165 | 4 | 改签名 | 读写顶层状态 |  |
+| `defaultHostIp` | 1170 | 15 | 改签名 | 读写顶层状态、读环境值 |  |
+| `ensureLocalAgentLanIps` | 1186 | 13 | 重写 | 碰 DOM、存储或网络、读写顶层状态 |  |
+| `renderShareLoopbackHelper` | 1200 | 30 | 重写 | 拼 HTML、读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络 |  |
+| `renderShareSiteChecklist` | 1231 | 15 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 |  |
+| `refreshShareOutput` | 1247 | 62 | 重写 | 拼 HTML、读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络 |  |
+| `openShareSitesModal` | 1310 | 21 | 重写 | 读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络、拼 HTML |  |
+| `closeShareSitesModal` | 1332 | 3 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络 |  |
+| `toggleAllShareSites` | 1336 | 6 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
+| `onShareSelfHostInput` | 1343 | 3 | 重写 | 经由调用：拼 HTML、读写顶层状态、读环境值、碰 DOM、存储或网络 |  |
+| `copyShareOutput` | 1347 | 15 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `switchManualToImportModal` | 1363 | 4 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `switchImportToManualAdd` | 1368 | 4 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络 |  |
+| `syncImportConfirmButton` | 1373 | 6 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `renderImportPreviewList` | 1380 | 27 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `probeImportCandidates` | 1408 | 48 | 重写 | 读写顶层状态、读环境值、碰 DOM、存储或网络 |  |
+| `applyParsedImportResult` | 1457 | 25 | 重写 | 读写顶层状态、碰 DOM、存储或网络、读环境值；经由调用：拼 HTML |  |
+| `onImportInputChanged` | 1483 | 13 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `openImportSitesModal` | 1497 | 24 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `closeImportSitesModal` | 1522 | 4 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `confirmImportSites` | 1527 | 50 | 重写 | 读写顶层状态、读环境值、碰 DOM、存储或网络；经由调用：拼 HTML |  |
+| `checkPendingHashImport` | 1578 | 7 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+
+## c1-core.js（41 个）
+
+| 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
+|---|---:|---:|---|---|---|
+| `byId` | 4 | 1 | 重写 | 碰 DOM、存储或网络 |  |
+| `esc` | 5 | 3 | 照搬 |  | `domain/core.js` |
+| `safeUrl` | 8 | 23 | 改签名 | 读环境值 |  |
+| `icon` | 31 | 3 | 重写 | 拼 HTML |  |
+| `sleep` | 34 | 1 | 照搬 |  | `domain/core.js` |
+| `pad2` | 35 | 1 | 照搬 |  | `domain/core.js` |
+| `fmtClock` | 36 | 1 | 照搬 |  | `domain/core.js` |
+| `fmtNow` | 37 | 1 | 照搬 |  | `domain/core.js` |
+| `parseTs` | 38 | 1 | 照搬 |  | `domain/core.js` |
+| `fmtDateTime` | 39 | 6 | 照搬 |  | `domain/core.js` |
+| `fmtDur` | 46 | 14 | 照搬 |  | `domain/core.js` |
+| `fmtSpan` | 61 | 7 | 照搬 |  | `domain/core.js` |
+| `fmtAgo` | 68 | 7 | 照搬 |  | `domain/core.js` |
+| `fmtGb` | 75 | 1 | 照搬 |  | `domain/core.js` |
+| `fmtMem` | 76 | 1 | 照搬 |  | `domain/core.js` |
+| `fmtPct` | 77 | 1 | 照搬 |  | `domain/core.js` |
+| `fmtFileSize` | 78 | 6 | 照搬 |  | `domain/core.js` |
+| `hostOf` | 84 | 1 | 照搬 |  | `domain/core.js` |
+| `timeoutSignal` | 85 | 6 | 照搬 |  | `domain/core.js` |
+| `setText` | 93 | 1 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+| `setHtml` | 94 | 1 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+| `setTip` | 95 | 5 | 照搬 |  | `domain/core.js` |
+| `setHidden` | 100 | 1 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+| `setOff` | 102 | 7 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+| `toast` | 257 | 29 | 重写 | 拼 HTML、碰 DOM、存储或网络 |  |
+| `focusables` | 291 | 4 | 照搬 |  | `domain/core.js` |
+| `showModal` | 295 | 13 | 重写 | 碰 DOM、存储或网络、读写顶层状态 |  |
+| `hideModal` | 308 | 10 | 重写 | 读写顶层状态、碰 DOM、存储或网络 |  |
+| `askConfirm` | 338 | 17 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `settleConfirm` | 355 | 6 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `cancelConfirm` | 361 | 1 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络 |  |
+| `srvNow` | 399 | 1 | 改签名 | 读写顶层状态 |  |
+| `syncThemeButton` | 404 | 6 | 重写 | 碰 DOM、存储或网络 |  |
+| `toggleTheme` | 410 | 5 | 重写 | 碰 DOM、存储或网络 |  |
+| `loginWithPassword` | 419 | 20 | 重写 | 读环境值、碰 DOM、存储或网络 |  |
+| `openTokenModal` | 440 | 13 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值 |  |
+| `closeTokenModal` | 453 | 1 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络 |  |
+| `saveToken` | 454 | 35 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值、拼 HTML |  |
+| `sitePath` | 497 | 7 | 照搬 |  | `domain/core.js` |
+| `authFailText` | 509 | 3 | 照搬 |  | `domain/core.js` |
+| `api` | 515 | 35 | 重写 | 读写顶层状态、读环境值、碰 DOM、存储或网络 |  |
+
+## c2-status.js（119 个）
+
+| 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
+|---|---:|---:|---|---|---|
+| `newConn` | 6 | 1 | 照搬 |  | `domain/status.js` |
+| `connState` | 8 | 8 | 改签名 | 读写顶层状态 |  |
+| `connErrText` | 16 | 6 | 改签名 | 读写顶层状态、读环境值 |  |
+| `renderConn` | 22 | 33 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `retryNow` | 55 | 4 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
+| `tickCode` | 68 | 5 | 照搬 |  | `domain/status.js` |
+| `histKey` | 74 | 3 | 改签名 | 读写顶层状态 |  |
+| `histLoad` | 77 | 9 | 重写 | 读写顶层状态、碰 DOM、存储或网络 |  |
+| `histSave` | 86 | 4 | 重写 | 碰 DOM、存储或网络、读写顶层状态 |  |
+| `histNote` | 90 | 7 | 改签名 | 读写顶层状态 |  |
+| `histSample` | 97 | 22 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `tickCells` | 121 | 11 | 改签名 | 读写顶层状态 |  |
+| `ticksHtml` | 132 | 1 | 重写 | 拼 HTML |  |
+| `sparkSvg` | 135 | 21 | 重写 | 拼 HTML |  |
+| `rootDisk` | 161 | 4 | 照搬 |  | `domain/status.js` |
+| `systemDisk` | 165 | 4 | 照搬 |  | `domain/status.js` |
+| `driveLetter` | 169 | 1 | 照搬 |  | `domain/status.js` |
+| `enabledSvcs` | 170 | 1 | 照搬 |  | `domain/status.js` |
+| `hasProc` | 171 | 1 | 照搬 |  | `domain/status.js` |
+| `canStopSingleService` | 172 | 6 | 改签名 | 读写顶层状态 |  |
+| `singleStopDisabledTip` | 178 | 4 | 改签名 | 读写顶层状态 |  |
+| `activeJob` | 182 | 4 | 照搬 |  | `domain/status.js` |
+| `svcActing` | 186 | 1 | 照搬 |  | `domain/status.js` |
+| `reasonPhrase` | 187 | 12 | 照搬 |  | `domain/status.js` |
+| `backendNoDb` | 200 | 4 | 照搬 |  | `domain/status.js` |
+| `backendUnresponsive` | 205 | 4 | 照搬 |  | `domain/status.js` |
+| `stateWord` | 209 | 3 | 照搬 |  | `domain/status.js` |
+| `noteStateSince` | 214 | 13 | 改签名 | 读写顶层状态 |  |
+| `waitingMs` | 227 | 4 | 改签名 | 读写顶层状态 |  |
+| `diskTrend` | 232 | 11 | 改签名 | 读写顶层状态 |  |
+| `deriveProblems` | 245 | 82 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `deriveOverall` | 328 | 18 | 照搬 |  | `domain/status.js` |
+| `siteNameOf` | 347 | 3 | 照搬 |  | `domain/status.js` |
+| `siteInfo` | 350 | 7 | 照搬 |  | `domain/status.js` |
+| `svcIcon` | 364 | 9 | 重写 | 拼 HTML |  |
+| `flagHtml` | 373 | 3 | 重写 | 拼 HTML |  |
+| `kpiTone` | 376 | 4 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+| `setLink` | 381 | 18 | 重写 | 经由调用：碰 DOM、存储或网络、读环境值 |  |
+| `rsServerDownReason` | 399 | 7 | 照搬 |  | `domain/status.js` |
+| `hostPortUrl` | 406 | 9 | 改签名 | 读写顶层状态、读环境值 |  |
+| `serviceWebUrl` | 415 | 8 | 改签名 | 经由调用：读环境值、读写顶层状态 |  |
+| `plantUiLinks` | 425 | 8 | 改签名 | 经由调用：读环境值 |  |
+| `fmtShortTime` | 433 | 6 | 照搬 |  | `domain/status.js` |
+| `runAct` | 439 | 10 | 重写 | 碰 DOM、存储或网络；经由调用：读环境值、拼 HTML |  |
+| `runProblemAct` | 449 | 1 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
+| `heroSet` | 451 | 9 | 重写 | 拼 HTML；经由调用：碰 DOM、存储或网络 |  |
+| `heroFix` | 460 | 11 | 重写 | 经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
+| `renderAll` | 472 | 4 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `renderStatus` | 477 | 32 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：拼 HTML、读环境值 |  |
+| `renderEmpty` | 510 | 51 | 重写 | 拼 HTML、读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络 |  |
+| `roomWord` | 562 | 3 | 照搬 |  | `domain/status.js` |
+| `roomPhaseWord` | 565 | 3 | 照搬 |  | `domain/status.js` |
+| `roomReinitCompleting` | 570 | 3 | 照搬 |  | `domain/status.js` |
+| `roomBusy` | 575 | 5 | 照搬 |  | `domain/status.js` |
+| `roomNum` | 580 | 3 | 照搬 |  | `domain/status.js` |
+| `roomClock` | 584 | 5 | 照搬 |  | `domain/status.js` |
+| `roomDur` | 590 | 7 | 照搬 |  | `domain/status.js` |
+| `roomTook` | 597 | 3 | 照搬 |  | `domain/status.js` |
+| `roomProgressText` | 601 | 4 | 照搬 |  | `domain/status.js` |
+| `roomReinitResult` | 606 | 10 | 照搬 |  | `domain/status.js` |
+| `roomReinitHeadline` | 617 | 16 | 照搬 |  | `domain/status.js` |
+| `roomReinitHint` | 634 | 7 | 照搬 |  | `domain/status.js` |
+| `roomFunnelText` | 642 | 5 | 照搬 |  | `domain/status.js` |
+| `roomRuleText` | 648 | 8 | 照搬 |  | `domain/status.js` |
+| `roomView` | 660 | 47 | 照搬 |  | `domain/status.js` |
+| `setRoomLines` | 707 | 4 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+| `renderRoom` | 711 | 40 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+| `renderTop` | 751 | 14 | 重写 | 读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络 |  |
+| `renderHero` | 766 | 43 | 重写 | 经由调用：拼 HTML、碰 DOM、存储或网络、读写顶层状态、读环境值 |  |
+| `renderSubRow` | 810 | 27 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 |  |
+| `openDriftList` | 837 | 5 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `openProblemList` | 842 | 7 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `openNoticeList` | 849 | 9 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `renderJobBanner` | 859 | 15 | 重写 | 经由调用：碰 DOM、存储或网络、读写顶层状态 |  |
+| `cjkSpace` | 874 | 3 | 照搬 |  | `domain/status.js` |
+| `jobLabel` | 877 | 1 | 照搬 |  | `domain/status.js` |
+| `jobWho` | 878 | 3 | 照搬 |  | `domain/status.js` |
+| `renderKpis` | 882 | 156 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `recentFails` | 1039 | 5 | 照搬 |  | `domain/status.js` |
+| `openFailList` | 1044 | 11 | 重写 | 拼 HTML、读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络 |  |
+| `svcBusyWord` | 1057 | 18 | 照搬 |  | `domain/status.js` |
+| `svcStateCell` | 1075 | 27 | 重写 | 拼 HTML；经由调用：读写顶层状态 |  |
+| `splitCleanServiceVersion` | 1102 | 16 | 照搬 |  | `domain/status.js` |
+| `compactServiceBuildTag` | 1119 | 34 | 照搬 |  | `domain/status.js` |
+| `sameServiceVersion` | 1156 | 11 | 照搬 |  | `domain/status.js` |
+| `normalizeServiceVersionCell` | 1168 | 58 | 照搬 |  | `domain/status.js` |
+| `describeCandidateComparison` | 1227 | 63 | 照搬 |  | `domain/status.js` |
+| `renderServiceVersionCell` | 1291 | 74 | 重写 | 拼 HTML |  |
+| `hasWatchdogCap` | 1368 | 3 | 改签名 | 读写顶层状态 |  |
+| `watchdogToggleView` | 1372 | 15 | 照搬 |  | `domain/status.js` |
+| `renderWatchdogToggle` | 1387 | 8 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+| `watchdogLine` | 1398 | 28 | 照搬 |  | `domain/status.js` |
+| `watchdogLineHtml` | 1426 | 6 | 重写 | 拼 HTML |  |
+| `svcRow` | 1433 | 59 | 重写 | 拼 HTML、读写顶层状态；经由调用：读环境值 |  |
+| `patchRows` | 1492 | 16 | 重写 | 拼 HTML |  |
+| `renderServices` | 1508 | 13 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 |  |
+| `openSvcMenu` | 1521 | 41 | 重写 | 拼 HTML、读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络 |  |
+| `renderFooter` | 1563 | 9 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `loadAgentInfo` | 1576 | 15 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `siteGone` | 1594 | 3 | 改签名 | 读写顶层状态 |  |
+| `siteGoneWhy` | 1598 | 3 | 照搬 |  | `domain/status.js` |
+| `fetchNotices` | 1602 | 24 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `restartStatusPoll` | 1631 | 5 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
+| `pollStatus` | 1636 | 52 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值、拼 HTML |  |
+| `ingestStatus` | 1691 | 22 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
+| `seedDoctor` | 1714 | 19 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `handleBusyStopJob` | 1734 | 27 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `onJobFinished` | 1762 | 27 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 |  |
+| `jobFailText` | 1791 | 4 | 照搬 |  | `domain/status.js` |
+| `startedPlantUiAct` | 1797 | 8 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `plantUiAutoOpenBlocker` | 1807 | 9 | 照搬 |  | `domain/status.js` |
+| `isLoopbackHost` | 1816 | 4 | 照搬 |  | `domain/status.js` |
+| `plantUiAfterStart` | 1821 | 8 | 改签名 | 经由调用：读环境值 |  |
+| `withPlantUiNote` | 1829 | 3 | 照搬 |  | `domain/status.js` |
+| `openPlantUiWaitingTab` | 1835 | 9 | 重写 | 碰 DOM、存储或网络 |  |
+| `settlePlantUiOpen` | 1845 | 17 | 改签名 | 读写顶层状态；经由调用：读环境值 |  |
+| `dropPlantUiOpens` | 1863 | 9 | 改签名 | 读写顶层状态 |  |
+| `reportDoctor` | 1872 | 21 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `tick` | 1893 | 5 | 重写 | 碰 DOM、存储或网络；经由调用：读写顶层状态、拼 HTML、读环境值 |  |
+
+## c3-actions.js（33 个）
+
+| 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
+|---|---:|---:|---|---|---|
+| `logLv` | 13 | 4 | 照搬 |  | `domain/status.js` |
+| `logPush` | 17 | 1 | 改签名 | 读写顶层状态 |  |
+| `hlText` | 18 | 14 | 重写 | 拼 HTML |  |
+| `logText` | 34 | 5 | 照搬 |  | `domain/status.js` |
+| `logRowHtml` | 39 | 7 | 重写 | 拼 HTML、读写顶层状态 |  |
+| `renderLogJump` | 46 | 5 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML |  |
+| `onLogSearchInput` | 51 | 6 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML |  |
+| `renderLogs` | 57 | 54 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `onLogScroll` | 111 | 9 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML |  |
+| `jumpLogBottom` | 120 | 7 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML |  |
+| `pollAllLogSources` | 128 | 48 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `pollLogs` | 177 | 65 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值、拼 HTML |  |
+| `setPillState` | 243 | 7 | 重写 | 碰 DOM、存储或网络 |  |
+| `resetLogs` | 250 | 5 | 改签名 | 读写顶层状态 |  |
+| `setLogSource` | 255 | 9 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `focusLog` | 264 | 6 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：拼 HTML、读环境值 |  |
+| `setLogLevel` | 270 | 5 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML |  |
+| `togglePauseLog` | 275 | 7 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `clearLogs` | 282 | 4 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络 |  |
+| `errWhy` | 292 | 4 | 改签名 | 读写顶层状态、读环境值 |  |
+| `actErrText` | 296 | 1 | 改签名 | 经由调用：读写顶层状态、读环境值 |  |
+| `jobIdOf` | 297 | 4 | 照搬 |  | `domain/status.js` |
+| `runJob` | 301 | 25 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `confirmRebuildRooms` | 326 | 10 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络、读环境值、拼 HTML |  |
+| `confirmDown` | 336 | 14 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
+| `refreshNow` | 350 | 5 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络 |  |
+| `toggleQueue` | 355 | 15 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `toggleWatchdog` | 371 | 14 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `resumeWatchdog` | 385 | 13 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `openFrontend` | 398 | 10 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值、拼 HTML |  |
+| `openServiceWeb` | 408 | 20 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：拼 HTML、读环境值 |  |
+| `switchView` | 430 | 16 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：拼 HTML、读环境值 |  |
+| `goDbnums` | 446 | 1 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+
+## d-dbnums.js（17 个）
+
+| 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
+|---|---:|---:|---|---|---|
+| `dbnumModelRank` | 3 | 3 | 照搬 |  | `domain/dbnums.js` |
+| `compareDbnums` | 6 | 18 | 照搬 |  | `domain/dbnums.js` |
+| `sortDbnums` | 24 | 9 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络 |  |
+| `syncDbnumsSortHead` | 33 | 11 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `loadDbnums` | 44 | 17 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 |  |
+| `isDesignDb` | 61 | 4 | 照搬 |  | `domain/dbnums.js` |
+| `renderDbnums` | 65 | 24 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `dbnumRows` | 89 | 1 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+| `markDbRow` | 90 | 5 | 照搬 |  | `domain/dbnums.js` |
+| `toggleDb` | 95 | 9 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `toggleAllDbnums` | 104 | 9 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `roomGateText` | 113 | 9 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `syncDbnumSel` | 122 | 46 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `syncRoomGate` | 170 | 7 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `uninitializedDbnums` | 177 | 3 | 改签名 | 读写顶层状态 |  |
+| `triggerInitAllDbnums` | 180 | 33 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 |  |
+| `triggerDbnums` | 213 | 27 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 |  |
+
+## d2-rooms.js（41 个）
+
+| 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
+|---|---:|---:|---|---|---|
+| `roomsCompare` | 15 | 3 | 照搬 |  | `domain/rooms.js` |
+| `roomsInt` | 19 | 3 | 照搬 |  | `domain/rooms.js` |
+| `roomsRows` | 24 | 18 | 照搬 |  | `domain/rooms.js` |
+| `roomsTerm` | 43 | 3 | 照搬 |  | `domain/rooms.js` |
+| `roomsMatch` | 47 | 3 | 照搬 |  | `domain/rooms.js` |
+| `roomsLibKey` | 51 | 3 | 照搬 |  | `domain/rooms.js` |
+| `roomsFilter` | 55 | 6 | 照搬 |  | `domain/rooms.js` |
+| `roomsSort` | 63 | 14 | 照搬 |  | `domain/rooms.js` |
+| `roomsSummary` | 78 | 9 | 照搬 |  | `domain/rooms.js` |
+| `roomsSummaryText` | 89 | 7 | 照搬 |  | `domain/rooms.js` |
+| `roomsLibOptions` | 97 | 10 | 照搬 |  | `domain/rooms.js` |
+| `roomsCountCell` | 108 | 4 | 照搬 |  | `domain/rooms.js` |
+| `roomsNorm` | 115 | 16 | 照搬 |  | `domain/rooms.js` |
+| `roomsKeepOld` | 134 | 3 | 照搬 |  | `domain/rooms.js` |
+| `roomsStale` | 138 | 3 | 照搬 |  | `domain/rooms.js` |
+| `roomsLive` | 144 | 14 | 照搬 |  | `domain/rooms.js` |
+| `roomsLagging` | 159 | 3 | 照搬 |  | `domain/rooms.js` |
+| `roomsCase` | 164 | 12 | 照搬 |  | `domain/rooms.js` |
+| `roomsLine` | 177 | 4 | 照搬 |  | `domain/rooms.js` |
+| `roomsNote` | 182 | 14 | 照搬 |  | `domain/rooms.js` |
+| `roomsListNotes` | 197 | 14 | 照搬 |  | `domain/rooms.js` |
+| `roomsEmptyWhy` | 212 | 7 | 照搬 |  | `domain/rooms.js` |
+| `roomsView` | 221 | 47 | 照搬 |  | `domain/rooms.js` |
+| `roomsTake` | 288 | 11 | 改签名 | 读写顶层状态 |  |
+| `roomsAutoDue` | 310 | 42 | 照搬 |  | `domain/rooms.js` |
+| `roomsAutoRead` | 353 | 9 | 重写 | 读写顶层状态；经由调用：拼 HTML、读环境值、碰 DOM、存储或网络 |  |
+| `loadRooms` | 364 | 41 | 重写 | 读写顶层状态；经由调用：拼 HTML、读环境值、碰 DOM、存储或网络 |  |
+| `enterRooms` | 406 | 3 | 重写 | 读写顶层状态；经由调用：拼 HTML、读环境值、碰 DOM、存储或网络 |  |
+| `resetRooms` | 411 | 15 | 重写 | 读写顶层状态；经由调用：拼 HTML、读环境值、碰 DOM、存储或网络 |  |
+| `syncRoomsView` | 427 | 14 | 重写 | 读写顶层状态；经由调用：拼 HTML、读环境值、碰 DOM、存储或网络 |  |
+| `roomsRowHtml` | 443 | 12 | 重写 | 拼 HTML |  |
+| `roomsNoteHtml` | 455 | 5 | 重写 | 拼 HTML |  |
+| `roomsAfterPaint` | 472 | 3 | 重写 | 碰 DOM、存储或网络 |  |
+| `roomsRowsInView` | 476 | 5 | 重写 | 碰 DOM、存储或网络 |  |
+| `roomsPaintBody` | 481 | 21 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `renderRooms` | 502 | 30 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `sortRooms` | 533 | 9 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络 |  |
+| `setRoomsOnlyEmpty` | 542 | 4 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络 |  |
+| `openRoomsLibs` | 547 | 8 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `toggleRoomsLib` | 555 | 7 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络 |  |
+| `clearRoomsLibs` | 562 | 4 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络 |  |
+
+## e-jobs.js（6 个）
+
+| 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
+|---|---:|---:|---|---|---|
+| `jobStateHtml` | 2 | 12 | 重写 | 拼 HTML |  |
+| `loadJobs` | 14 | 25 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 |  |
+| `doctorHtml` | 39 | 15 | 重写 | 拼 HTML |  |
+| `upgradeReportHtml` | 54 | 25 | 重写 | 拼 HTML |  |
+| `viewJobOut` | 79 | 49 | 重写 | 拼 HTML、读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值 |  |
+| `showJob` | 128 | 5 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+
+## e2-queue.js（23 个）
+
+| 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
+|---|---:|---:|---|---|---|
+| `qPct` | 6 | 4 | 照搬 |  | `domain/queue.js` |
+| `qNum` | 10 | 3 | 照搬 |  | `domain/queue.js` |
+| `qClock` | 14 | 4 | 照搬 |  | `domain/queue.js` |
+| `qIntentWord` | 19 | 3 | 照搬 |  | `domain/queue.js` |
+| `qIntentTone` | 22 | 3 | 照搬 |  | `domain/queue.js` |
+| `qSourceWord` | 25 | 3 | 照搬 |  | `domain/queue.js` |
+| `qTypeWord` | 28 | 4 | 照搬 |  | `domain/queue.js` |
+| `qRange` | 33 | 9 | 照搬 |  | `domain/queue.js` |
+| `qStageWord` | 43 | 13 | 照搬 |  | `domain/queue.js` |
+| `qSteps` | 61 | 35 | 照搬 |  | `domain/queue.js` |
+| `qBars` | 98 | 26 | 照搬 |  | `domain/queue.js` |
+| `qLinkWait` | 125 | 7 | 照搬 |  | `domain/queue.js` |
+| `qStatus` | 134 | 17 | 照搬 |  | `domain/queue.js` |
+| `qTableRows` | 152 | 20 | 照搬 |  | `domain/queue.js` |
+| `qRowHtml` | 172 | 9 | 重写 | 拼 HTML |  |
+| `qBarHtml` | 181 | 8 | 重写 | 拼 HTML |  |
+| `isDataPhase` | 190 | 1 | 照搬 |  | `domain/queue.js` |
+| `qRunHtml` | 192 | 26 | 重写 | 拼 HTML |  |
+| `qTookLabel` | 219 | 4 | 照搬 |  | `domain/queue.js` |
+| `qRecentSummaryHtml` | 224 | 17 | 重写 | 拼 HTML |  |
+| `qRecentHtml` | 242 | 15 | 重写 | 拼 HTML |  |
+| `qMiniBars` | 258 | 7 | 重写 | 拼 HTML |  |
+| `renderQueue` | 266 | 66 | 重写 | 拼 HTML；经由调用：读写顶层状态、碰 DOM、存储或网络 |  |
+
+## f-svc.js（5 个）
+
+| 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
+|---|---:|---:|---|---|---|
+| `svcLabel` | 2 | 4 | 改签名 | 读写顶层状态 |  |
+| `upSvcName` | 7 | 4 | 改签名 | 读写顶层状态 |  |
+| `startSingleService` | 12 | 10 | 重写 | 读环境值、读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML |  |
+| `stopSingleService` | 22 | 15 | 重写 | 经由调用：读写顶层状态、拼 HTML、碰 DOM、存储或网络、读环境值 |  |
+| `restartSingleService` | 38 | 15 | 重写 | 经由调用：读写顶层状态、拼 HTML、碰 DOM、存储或网络、读环境值 |  |
+
+## f2-config.js（46 个）
+
+| 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
+|---|---:|---:|---|---|---|
+| `isLocalServiceRunning` | 16 | 3 | 照搬 |  | `domain/config.js` |
+| `setCfgNavActive` | 20 | 7 | 重写 | 碰 DOM、存储或网络 |  |
+| `syncCfgOffsets` | 31 | 8 | 重写 | 碰 DOM、存储或网络 |  |
+| `spyConfigGroups` | 41 | 12 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `initConfigGroups` | 54 | 14 | 重写 | 碰 DOM、存储或网络、读写顶层状态；经由调用：拼 HTML |  |
+| `renderConfigGroupStates` | 69 | 18 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `gotoConfigGroup` | 90 | 10 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `scrollToConfigGroup` | 102 | 15 | 重写 | 读写顶层状态、碰 DOM、存储或网络 |  |
+| `openServiceConfig` | 119 | 4 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：拼 HTML、读环境值 |  |
+| `openRoomsConfig` | 125 | 17 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：拼 HTML、读环境值 |  |
+| `setSelectValueWithFallback` | 143 | 12 | 重写 | 碰 DOM、存储或网络 |  |
+| `renderConfigExtras` | 156 | 39 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `roomKeywordsParse` | 197 | 7 | 照搬 |  | `domain/config.js` |
+| `roomKeywordsError` | 205 | 9 | 照搬 |  | `domain/config.js` |
+| `roomNounError` | 214 | 6 | 照搬 |  | `domain/config.js` |
+| `roomPanelDepthError` | 220 | 7 | 照搬 |  | `domain/config.js` |
+| `roomNameRuleError` | 227 | 9 | 照搬 |  | `domain/config.js` |
+| `roomsUpdate` | 240 | 54 | 照搬 |  | `domain/config.js` |
+| `roomsConfigNote` | 295 | 9 | 照搬 |  | `domain/config.js` |
+| `applyRoomRulePreset` | 325 | 23 | 重写 | 经由调用：碰 DOM、存储或网络、读写顶层状态 |  |
+| `toggleRoomsRulePanel` | 349 | 7 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+| `loadRoomsRuleConfig` | 358 | 14 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络 |  |
+| `renderRoomsPanel` | 373 | 23 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `renderRoomsConfig` | 396 | 7 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `syncRoomsConfig` | 403 | 21 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `readRoomsForm` | 424 | 29 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `previewRoomRules` | 455 | 41 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
+| `plantUiRoomUrl` | 497 | 13 | 改签名 | 读写顶层状态；经由调用：读环境值 |  |
+| `openPlantUiRoom` | 511 | 8 | 重写 | 碰 DOM、存储或网络；经由调用：读写顶层状态、读环境值、拼 HTML |  |
+| `openPlantUiRoomRow` | 520 | 6 | 重写 | 经由调用：碰 DOM、存储或网络、读写顶层状态、读环境值、拼 HTML |  |
+| `renderRoomPreview` | 527 | 31 | 重写 | 拼 HTML；经由调用：碰 DOM、存储或网络 |  |
+| `pushRoomRules` | 560 | 32 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 |  |
+| `saveRoomRulesOnly` | 593 | 4 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 |  |
+| `saveAndReinitRooms` | 598 | 15 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
+| `renderConfigNameLock` | 616 | 4 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+| `loadConfig` | 622 | 49 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
+| `readConfigForm` | 672 | 10 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+| `readServicesForm` | 683 | 16 | 重写 | 经由调用：碰 DOM、存储或网络、读写顶层状态、读环境值 |  |
+| `svcWord` | 703 | 4 | 照搬 |  | `domain/config.js` |
+| `validateProjectAndPorts` | 708 | 66 | 照搬 |  | `domain/config.js` |
+| `waitJobDone` | 776 | 38 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络 |  |
+| `portsClashWithSites` | 818 | 17 | 照搬 |  | `domain/config.js` |
+| `sitePortsClashNow` | 840 | 11 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络 |  |
+| `saveClashNote` | 854 | 7 | 照搬 |  | `domain/config.js` |
+| `saveConfigOnly` | 862 | 65 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
+| `saveAndRedeploy` | 928 | 87 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
+
+## f3-site.js（45 个）
+
+| 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
+|---|---:|---:|---|---|---|
+| `getSiteTarget` | 4 | 8 | 重写 | 读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络 |  |
+| `siteCreateGate` | 18 | 8 | 照搬 |  | `domain/siteGate.js` |
+| `siteGateNow` | 39 | 6 | 改签名 | 读写顶层状态 |  |
+| `readSiteGate` | 50 | 13 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络 |  |
+| `renderSiteGate` | 67 | 37 | 重写 | 读环境值、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `renderSiteStage` | 107 | 11 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+| `siteGateGoConfig` | 119 | 4 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `siteGateGoImport` | 124 | 4 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `setSiteRooms` | 130 | 4 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+| `fillSiteFormFromConfig` | 136 | 26 | 重写 | 经由调用：碰 DOM、存储或网络、读写顶层状态、读环境值 |  |
+| `fillSiteFormFromDefaults` | 166 | 20 | 重写 | 经由调用：碰 DOM、存储或网络、读写顶层状态、读环境值 |  |
+| `renderSiteDefaults` | 191 | 22 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+| `readSiteDefaults` | 215 | 7 | 重写 | 经由调用：读写顶层状态、读环境值、碰 DOM、存储或网络 |  |
+| `connectSiteTarget` | 223 | 51 | 重写 | 读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络、拼 HTML |  |
+| `openSiteModal` | 275 | 43 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
+| `closeSiteModal` | 320 | 4 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `applySitePreset` | 325 | 14 | 重写 | 经由调用：读写顶层状态、读环境值、碰 DOM、存储或网络 |  |
+| `probeSitePath` | 340 | 35 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 |  |
+| `setSiteFieldMsg` | 380 | 5 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+| `fillSitePick` | 386 | 12 | 重写 | 碰 DOM、存储或网络 |  |
+| `siteProjectFolder` | 399 | 3 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+| `clearSiteMdbs` | 403 | 6 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `resetSitePicks` | 410 | 6 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `loadSiteProjects` | 417 | 33 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 |  |
+| `syncSiteProjectPick` | 451 | 4 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `onSiteProjectEdited` | 456 | 4 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络、读环境值 |  |
+| `pickSiteProject` | 461 | 6 | 重写 | 经由调用：碰 DOM、存储或网络、读写顶层状态、读环境值 |  |
+| `loadSiteMdbs` | 468 | 26 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 |  |
+| `syncSiteMdbPick` | 500 | 20 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `pickSiteMdb` | 521 | 5 | 重写 | 经由调用：碰 DOM、存储或网络、读写顶层状态 |  |
+| `siteMdbProblem` | 529 | 6 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `readSiteServices` | 538 | 23 | 重写 | 经由调用：碰 DOM、存储或网络、读写顶层状态、读环境值 |  |
+| `createAndStartSite` | 562 | 128 | 重写 | 读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络、拼 HTML |  |
+| `siteCreateSummary` | 695 | 12 | 照搬 |  | `domain/siteGate.js` |
+| `createNewSite` | 710 | 42 | 重写 | 读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络、拼 HTML |  |
+| `siteJobActive` | 759 | 3 | 照搬 |  | `domain/siteGate.js` |
+| `renderSiteJob` | 765 | 10 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+| `followSiteJob` | 778 | 39 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
+| `resumeSiteJob` | 820 | 7 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
+| `cancelSiteCreate` | 829 | 16 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 |  |
+| `finishSiteJob` | 848 | 34 | 重写 | 读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络、拼 HTML |  |
+| `siteFwRuleName` | 884 | 4 | 照搬 |  | `domain/siteGate.js` |
+| `siteFwCommand` | 890 | 4 | 照搬 |  | `domain/siteGate.js` |
+| `renderSiteDone` | 897 | 10 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+| `copySiteFwCommand` | 908 | 10 | 重写 | 经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
+
+## g1-sha256.js（16 个）
+
+| 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
+|---|---:|---:|---|---|---|
+| `Sha256` | 4 | 90 | 照搬 |  | `domain/sha256.js` |
+| `sha256Bytes` | 95 | 5 | 照搬 |  | `domain/sha256.js` |
+| `sha256Hex` | 101 | 5 | 照搬 |  | `domain/sha256.js` |
+| `hmacSha256` | 107 | 19 | 照搬 |  | `domain/sha256.js` |
+| `parseHexKeyBytes` | 127 | 7 | 照搬 |  | `domain/sha256.js` |
+| `scanRsServerCommit` | 135 | 17 | 照搬 |  | `domain/sha256.js` |
+| `extractExeMetaFromChunk` | 153 | 43 | 照搬 |  | `domain/sha256.js` |
+| `findReleaseComponent` | 197 | 9 | 照搬 |  | `domain/sha256.js` |
+| `analyzeLocalSingleFile` | 207 | 60 | 照搬 |  | `domain/sha256.js` |
+| `analyzeFrontendDirFiles` | 268 | 40 | 照搬 |  | `domain/sha256.js` |
+| `normalizeFrontendDirItems` | 309 | 14 | 照搬 |  | `domain/sha256.js` |
+| `normalizeSemverTuple` | 324 | 5 | 照搬 |  | `domain/sha256.js` |
+| `compareSemverStr` | 330 | 9 | 照搬 |  | `domain/sha256.js` |
+| `diffUiMeta` | 340 | 15 | 照搬 |  | `domain/sha256.js` |
+| `computeClientVersionDiff` | 356 | 23 | 照搬 |  | `domain/sha256.js` |
+| `fmtBytesMB` | 380 | 6 | 照搬 |  | `domain/sha256.js` |
+
+## g-upgrade-open.js（15 个）
+
+| 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
+|---|---:|---:|---|---|---|
+| `hasSvcUpgradeDiff` | 9 | 12 | 改签名 | 读写顶层状态 |  |
+| `setCmpFieldTone` | 22 | 5 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+| `artifactBuildText` | 28 | 3 | 照搬 |  | `domain/upgrade.js` |
+| `artifactTimeText` | 32 | 4 | 照搬 |  | `domain/upgrade.js` |
+| `runStateSig` | 40 | 3 | 照搬 |  | `domain/upgrade.js` |
+| `syncUpgradeModalRunState` | 43 | 5 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `fmtBytesWithDelta` | 49 | 10 | 照搬 |  | `domain/upgrade.js` |
+| `syncUpgradeTabs` | 60 | 17 | 重写 | 拼 HTML、碰 DOM、存储或网络、读写顶层状态 |  |
+| `upgradeSiteNoteText` | 79 | 6 | 改签名 | 读写顶层状态 |  |
+| `renderUpgradeSiteNote` | 85 | 5 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络 |  |
+| `openUpgradeModal` | 91 | 16 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 |  |
+| `closeUpgradeModal` | 108 | 12 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `switchUpgradeSvc` | 121 | 12 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 |  |
+| `renderReleaseHistoryHtml` | 134 | 9 | 重写 | 拼 HTML |  |
+| `renderUpgradeModal` | 144 | 222 | 重写 | 拼 HTML、读写顶层状态、读环境值；经由调用：碰 DOM、存储或网络 |  |
+
+## g2-upgrade-cmp.js（19 个）
+
+| 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
+|---|---:|---:|---|---|---|
+| `onUpgradeKeyInput` | 14 | 5 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `renderUpgradeKeyStatus` | 20 | 50 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `loadUpgradeInventory` | 71 | 16 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `loadUpgradeHistory` | 88 | 15 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `onPickReleaseDir` | 104 | 91 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `resolveEffectivePeerServer` | 196 | 25 | 改签名 | 读环境值 |  |
+| `renderCompareServerSelects` | 222 | 34 | 重写 | 拼 HTML、读环境值、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `onCompareServerChange` | 257 | 11 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：拼 HTML、读环境值 |  |
+| `updatePkgCompareSummary` | 271 | 13 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `updatePeerCompareSummary` | 285 | 35 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `loadPeerServerVersions` | 321 | 46 | 重写 | 读写顶层状态、读环境值；经由调用：拼 HTML、碰 DOM、存储或网络 |  |
+| `refreshVersionsAndPeer` | 368 | 4 | 重写 | 经由调用：读写顶层状态、读环境值、拼 HTML、碰 DOM、存储或网络 |  |
+| `switchToPeerServerUpgrade` | 373 | 12 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值、拼 HTML |  |
+| `loadServiceVersions` | 386 | 24 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `onPickSingleUpgradeFile` | 411 | 21 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `onPickFrontendDir` | 433 | 25 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 |  |
+| `handleComparePackageDir` | 459 | 64 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `compareServerPath` | 524 | 48 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `clearServiceStage` | 573 | 17 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+
+## h-upgrade-progress.js（4 个）
+
+| 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
+|---|---:|---:|---|---|---|
+| `appendUpLog` | 2 | 7 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+| `noteUpStep` | 11 | 4 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+| `setUpgradeBusy` | 16 | 8 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `setUploadProgress` | 25 | 6 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+
+## g3-upgrade-exec.js（15 个）
+
+| 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
+|---|---:|---:|---|---|---|
+| `svcPushUse` | 8 | 20 | 照搬 |  | `domain/upgrade.js` |
+| `buildUpgradeUseHeaders` | 29 | 63 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
+| `buildSvcPushHeaders` | 93 | 3 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络、读环境值、拼 HTML |  |
+| `localKeyIdSafe` | 97 | 3 | 照搬 |  | `domain/upgrade.js` |
+| `postSvcSigned` | 101 | 6 | 重写 | 经由调用：读写顶层状态、碰 DOM、存储或网络、读环境值、拼 HTML |  |
+| `postSvcFollowingJob` | 111 | 45 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `uploadChunkRaw` | 158 | 37 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值、拼 HTML |  |
+| `uploadLocalSelectionToStage` | 196 | 62 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
+| `pushSelectedToStage` | 259 | 19 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `waitUpgradeJobResilient` | 279 | 24 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络 |  |
+| `uploadReleaseBlob` | 305 | 28 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值 |  |
+| `executeReleaseUpgrade` | 334 | 107 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 |  |
+| `executeReleaseRollback` | 442 | 37 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `pushAndUpgradeSelected` | 480 | 52 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 |  |
+| `rollbackServiceVersion` | 533 | 40 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+
+## j-collab.js（188 个）
+
+| 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
+|---|---:|---:|---|---|---|
+| `collabIdOk` | 7 | 3 | 照搬 |  | `domain/collabPlan.js` |
+| `collabFitId` | 10 | 6 | 照搬 |  | `domain/collabPlan.js` |
+| `collabCodeKey` | 16 | 3 | 照搬 |  | `domain/collabPlan.js` |
+| `collabHost` | 19 | 10 | 照搬 |  | `domain/collabPlan.js` |
+| `collabServerId` | 29 | 5 | 照搬 |  | `domain/collabPlan.js` |
+| `collabMemberKey` | 34 | 5 | 照搬 |  | `domain/collabPlan.js` |
+| `collabSiteArg` | 39 | 6 | 照搬 |  | `domain/collabPlan.js` |
+| `collabApiBase` | 45 | 4 | 照搬 |  | `domain/collabPlan.js` |
+| `defaultLocation` | 49 | 7 | 照搬 |  | `domain/collabPlan.js` |
+| `brokerHostFor` | 56 | 6 | 照搬 |  | `domain/collabPlan.js` |
+| `collabAdvertiseFor` | 62 | 7 | 照搬 |  | `domain/collabPlan.js` |
+| `collabAdvertiseOk` | 69 | 12 | 照搬 |  | `domain/collabPlan.js` |
+| `collabBrokerHostOk` | 81 | 5 | 照搬 |  | `domain/collabPlan.js` |
+| `collabDbList` | 86 | 10 | 照搬 |  | `domain/collabPlan.js` |
+| `collabMemberName` | 96 | 5 | 照搬 |  | `domain/collabPlan.js` |
+| `validateCollabPlan` | 101 | 66 | 照搬 |  | `domain/collabPlan.js` |
+| `collabEntryVisible` | 167 | 3 | 照搬 |  | `domain/collabPlan.js` |
+| `collabCandidateSite` | 170 | 27 | 照搬 |  | `domain/collabPlan.js` |
+| `collabCandidates` | 197 | 29 | 照搬 |  | `domain/collabPlan.js` |
+| `collabGroupSig` | 226 | 7 | 照搬 |  | `domain/collabPlan.js` |
+| `mergeGroups` | 233 | 33 | 照搬 |  | `domain/collabPlan.js` |
+| `collabDefaultGroupId` | 266 | 3 | 照搬 |  | `domain/collabPlan.js` |
+| `collabBrokerReady` | 269 | 8 | 照搬 |  | `domain/collabPlan.js` |
+| `collabBrokerChoices` | 277 | 14 | 照搬 |  | `domain/collabPlan.js` |
+| `collabMemberBlock` | 291 | 10 | 照搬 |  | `domain/collabPlan.js` |
+| `collabGroupIdConflict` | 301 | 12 | 照搬 |  | `domain/collabPlan.js` |
+| `collabRevFor` | 313 | 9 | 照搬 |  | `domain/collabPlan.js` |
+| `collabPlanRev` | 322 | 14 | 照搬 |  | `domain/collabPlan.js` |
+| `collabUsername` | 336 | 3 | 照搬 |  | `domain/collabPlan.js` |
+| `collabBuildGroup` | 339 | 30 | 照搬 |  | `domain/collabPlan.js` |
+| `collabStripSecrets` | 369 | 11 | 照搬 |  | `domain/collabPlan.js` |
+| `collabHasSecretKey` | 380 | 10 | 照搬 |  | `domain/collabPlan.js` |
+| `collabMemberBody` | 390 | 21 | 照搬 |  | `domain/collabPlan.js` |
+| `collabHex` | 411 | 10 | 照搬 |  | `domain/collabPlan.js` |
+| `collabGenerateSecrets` | 421 | 4 | 照搬 |  | `domain/collabPlan.js` |
+| `collabMemberByKey` | 425 | 5 | 照搬 |  | `domain/collabPlan.js` |
+| `planSteps` | 430 | 47 | 照搬 |  | `domain/collabPlan.js` |
+| `collabRetryPlan` | 477 | 36 | 照搬 |  | `domain/collabPlan.js` |
+| `collabRemoveSteps` | 513 | 14 | 照搬 |  | `domain/collabPlan.js` |
+| `collabDissolveSteps` | 527 | 11 | 照搬 |  | `domain/collabPlan.js` |
+| `collabBroadcastSteps` | 538 | 3 | 照搬 |  | `domain/collabPlan.js` |
+| `collabWithoutMember` | 541 | 4 | 照搬 |  | `domain/collabPlan.js` |
+| `convergence` | 545 | 20 | 照搬 |  | `domain/collabPlan.js` |
+| `collabRelayWord` | 565 | 8 | 照搬 |  | `domain/collabPlan.js` |
+| `collabConnWord` | 573 | 6 | 照搬 |  | `domain/collabPlan.js` |
+| `collabLagSummary` | 579 | 22 | 照搬 |  | `domain/collabPlan.js` |
+| `collabLagText` | 601 | 5 | 照搬 |  | `domain/collabPlan.js` |
+| `collabAccountNeedsStart` | 606 | 4 | 照搬 |  | `domain/collabPlan.js` |
+| `collabApplyPrior` | 610 | 19 | 照搬 |  | `domain/collabPlan.js` |
+| `collabUnwrap` | 629 | 5 | 照搬 |  | `domain/collabPlan.js` |
+| `collabGroupOf` | 634 | 6 | 照搬 |  | `domain/collabPlan.js` |
+| `collabErrMessage` | 640 | 8 | 照搬 |  | `domain/collabPlan.js` |
+| `collabClassifyBackend` | 648 | 6 | 照搬 |  | `domain/collabPlan.js` |
+| `collabActivateUncertain` | 654 | 6 | 照搬 |  | `domain/collabPlan.js` |
+| `collabOpLabel` | 660 | 20 | 照搬 |  | `domain/collabPlan.js` |
+| `collabPollDue` | 680 | 4 | 照搬 |  | `domain/collabPlan.js` |
+| `collabDissolveMatch` | 684 | 3 | 照搬 |  | `domain/collabPlan.js` |
+| `collabSameMember` | 687 | 7 | 照搬 |  | `domain/collabPlan.js` |
+| `collabStepRequest` | 694 | 50 | 照搬 |  | `domain/collabPlan.js` |
+| `collabCoverRequest` | 744 | 12 | 照搬 |  | `domain/collabPlan.js` |
+| `collabPollActivate` | 756 | 14 | 照搬 |  | `domain/collabPlan.js` |
+| `collabExecStep` | 770 | 35 | 照搬 |  | `domain/collabPlan.js` |
+| `collabRunSteps` | 805 | 68 | 照搬 |  | `domain/collabPlan.js` |
+| `collabRunDeploy` | 873 | 14 | 照搬 |  | `domain/collabPlan.js` |
+| `collabPrecheck` | 887 | 26 | 照搬 |  | `domain/collabPlan.js` |
+| `collabServerList` | 946 | 12 | 重写 | 读环境值、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `collabProjectByKey` | 958 | 4 | 改签名 | 读写顶层状态 |  |
+| `collabDraftMember` | 962 | 5 | 改签名 | 读写顶层状态 |  |
+| `collabOpenBucket` | 967 | 5 | 改签名 | 读写顶层状态 |  |
+| `collabAllGroups` | 972 | 8 | 改签名 | 读写顶层状态 |  |
+| `collabDraftBroker` | 980 | 13 | 改签名 | 读写顶层状态 |  |
+| `collabIntendGroupId` | 993 | 5 | 改签名 | 读写顶层状态 |  |
+| `collabStoredView` | 998 | 7 | 重写 | 碰 DOM、存储或网络 |  |
+| `collabShellKey` | 1005 | 4 | 改签名 | 读写顶层状态 |  |
+| `collabSummaryText` | 1009 | 9 | 改签名 | 读写顶层状态 |  |
+| `collabBtn` | 1018 | 5 | 重写 | 拼 HTML |  |
+| `collabToolsHtml` | 1023 | 21 | 重写 | 读写顶层状态；经由调用：拼 HTML |  |
+| `collabStepsHtml` | 1044 | 19 | 重写 | 拼 HTML、读写顶层状态 |  |
+| `collabPill` | 1063 | 3 | 重写 | 拼 HTML |  |
+| `collabBackendPill` | 1066 | 6 | 重写 | 经由调用：拼 HTML |  |
+| `collabListHtml` | 1072 | 89 | 重写 | 拼 HTML、读写顶层状态 |  |
+| `collabBrokerCardHtml` | 1161 | 32 | 重写 | 拼 HTML、读写顶层状态 |  |
+| `collabMembersHtml` | 1193 | 19 | 重写 | 拼 HTML、读写顶层状态 |  |
+| `collabPatchMembersMeta` | 1212 | 14 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `collabBrokerHtml` | 1226 | 3 | 重写 | 拼 HTML；经由调用：读写顶层状态 |  |
+| `collabFirewallText` | 1229 | 8 | 改签名 | 读写顶层状态 |  |
+| `collabDbsHtml` | 1237 | 15 | 重写 | 拼 HTML |  |
+| `collabAssignCheckBoxHtml` | 1253 | 26 | 重写 | 拼 HTML；经由调用：读写顶层状态 |  |
+| `collabMemberIssueText` | 1280 | 9 | 照搬 |  | `domain/collabPlan.js` |
+| `collabAssignHtml` | 1289 | 26 | 重写 | 拼 HTML、读写顶层状态 |  |
+| `collabCheckHtml` | 1315 | 3 | 重写 | 拼 HTML；经由调用：读写顶层状态 |  |
+| `collabPrecheckHtml` | 1318 | 28 | 重写 | 拼 HTML、读写顶层状态 |  |
+| `collabMemberLabel` | 1346 | 7 | 改签名 | 读写顶层状态 |  |
+| `collabProgressHtml` | 1353 | 53 | 重写 | 拼 HTML、读写顶层状态 |  |
+| `collabSetHtml` | 1406 | 5 | 照搬 |  | `domain/collabPlan.js` |
+| `collabSetView` | 1411 | 5 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：拼 HTML、读环境值 |  |
+| `collabServerNameOf` | 1416 | 8 | 改签名 | 读写顶层状态 |  |
+| `collabStatusEntries` | 1424 | 15 | 改签名 | 读写顶层状态 |  |
+| `collabLinkUp` | 1439 | 5 | 照搬 |  | `domain/collabPlan.js` |
+| `collabAllQuiet` | 1444 | 10 | 照搬 |  | `domain/collabPlan.js` |
+| `collabDeadItems` | 1454 | 7 | 照搬 |  | `domain/collabPlan.js` |
+| `collabDeadCount` | 1461 | 5 | 照搬 |  | `domain/collabPlan.js` |
+| `collabInboxTotals` | 1466 | 13 | 照搬 |  | `domain/collabPlan.js` |
+| `collabLagTotals` | 1479 | 14 | 照搬 |  | `domain/collabPlan.js` |
+| `collabClock` | 1493 | 5 | 照搬 |  | `domain/collabPlan.js` |
+| `collabInboxWord` | 1498 | 10 | 照搬 |  | `domain/collabPlan.js` |
+| `collabKpi` | 1508 | 8 | 重写 | 拼 HTML |  |
+| `collabStatusTopHtml` | 1516 | 32 | 重写 | 拼 HTML、读写顶层状态 |  |
+| `collabKpisHtml` | 1548 | 25 | 重写 | 拼 HTML、读写顶层状态 |  |
+| `collabMemberHeadHtml` | 1573 | 10 | 重写 | 拼 HTML、读写顶层状态 |  |
+| `collabPreviewWord` | 1583 | 18 | 改签名 | 读写顶层状态 |  |
+| `collabExpandHtml` | 1601 | 31 | 重写 | 拼 HTML、读写顶层状态 |  |
+| `collabStatusListHtml` | 1632 | 28 | 重写 | 拼 HTML、读写顶层状态 |  |
+| `collabRecentItems` | 1660 | 15 | 照搬 |  | `domain/collabPlan.js` |
+| `collabRecentRow` | 1675 | 16 | 重写 | 拼 HTML |  |
+| `collabRecentHtml` | 1691 | 17 | 重写 | 拼 HTML、读写顶层状态 |  |
+| `collabDefineHtml` | 1708 | 17 | 重写 | 拼 HTML、读写顶层状态 |  |
+| `collabBrokerFace` | 1725 | 24 | 改签名 | 读写顶层状态 |  |
+| `collabTopoFaces` | 1749 | 30 | 改签名 | 读写顶层状态 |  |
+| `collabEdgeDetailHtml` | 1779 | 41 | 重写 | 拼 HTML、读写顶层状态 |  |
+| `collabNodeDetailHtml` | 1820 | 15 | 重写 | 拼 HTML |  |
+| `collabTopoDetailHtml` | 1835 | 24 | 重写 | 拼 HTML、读写顶层状态 |  |
+| `collabPaintTopo` | 1859 | 40 | 重写 | 拼 HTML、读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值 |  |
+| `collabStatusShellHtml` | 1899 | 8 | 重写 | 拼 HTML |  |
+| `collabPaintStatus` | 1907 | 36 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值 |  |
+| `collabDoctorHtml` | 1943 | 14 | 重写 | 拼 HTML、读写顶层状态 |  |
+| `collabShellHtml` | 1957 | 10 | 重写 | 拼 HTML、读写顶层状态 |  |
+| `collabSlotHtml` | 1967 | 6 | 重写 | 读写顶层状态；经由调用：拼 HTML |  |
+| `renderCollab` | 1973 | 25 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `collabPaintAssignPreview` | 1998 | 61 | 重写 | 拼 HTML、读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `collabFillDbs` | 2059 | 12 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML |  |
+| `collabPlanFromDraft` | 2071 | 38 | 改签名 | 读写顶层状态 |  |
+| `collabReadBrokerDom` | 2109 | 8 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `collabReadAssignDom` | 2117 | 20 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `collabPatchBrokerMsg` | 2137 | 11 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `collabFillSteps` | 2148 | 8 | 重写 | 拼 HTML；经由调用：碰 DOM、存储或网络 |  |
+| `collabOpShow` | 2156 | 7 | 重写 | 经由调用：碰 DOM、存储或网络 |  |
+| `collabOpSync` | 2163 | 13 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `collabOpCancel` | 2176 | 4 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络 |  |
+| `collabOpOpenDissolve` | 2180 | 25 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML |  |
+| `collabOpOpenRemove` | 2205 | 21 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `collabOpOpenRotate` | 2226 | 19 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `collabOpOk` | 2245 | 11 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
+| `collabFillHosts` | 2256 | 8 | 改签名 | 读写顶层状态 |  |
+| `collabMakeDraft` | 2264 | 34 | 改签名 | 读写顶层状态 |  |
+| `collabLoadDbnums` | 2298 | 18 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `collabEnsureDbnums` | 2316 | 8 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `collabProbeSite` | 2324 | 53 | 重写 | 经由调用：读环境值、读写顶层状态、碰 DOM、存储或网络 |  |
+| `collabProbeServer` | 2377 | 37 | 重写 | 经由调用：读环境值、读写顶层状态、碰 DOM、存储或网络 |  |
+| `collabRefreshEntry` | 2414 | 14 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `collabRefreshFleet` | 2428 | 18 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `collabSend` | 2446 | 7 | 重写 | 经由调用：读写顶层状态、读环境值、碰 DOM、存储或网络 |  |
+| `collabIo` | 2453 | 14 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `collabStartPrecheck` | 2467 | 21 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `collabStartDeploy` | 2488 | 22 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `collabServerCapsOf` | 2510 | 11 | 改签名 | 读写顶层状态 |  |
+| `collabReadSnap` | 2521 | 32 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络 |  |
+| `collabWaitConverge` | 2553 | 31 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `collabReadBroker` | 2584 | 10 | 重写 | 经由调用：读写顶层状态、读环境值、碰 DOM、存储或网络 |  |
+| `collabRefreshStatus` | 2594 | 24 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `collabRefreshLiveOnly` | 2619 | 56 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `collabStatusPlan` | 2675 | 31 | 改签名 | 读写顶层状态；经由调用：读环境值 |  |
+| `collabBrokerBase` | 2706 | 7 | 改签名 | 读写顶层状态、读环境值 |  |
+| `collabRunOpList` | 2713 | 9 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `collabGoWizard` | 2722 | 14 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `collabGoStatus` | 2736 | 11 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `collabOnAct` | 2747 | 154 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `collabNext` | 2901 | 42 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `collabConfirmDeploy` | 2943 | 12 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `collabRetryFrom` | 2955 | 8 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 |  |
+| `collabRotate` | 2963 | 9 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `collabBroadcast` | 2972 | 13 | 重写 | 经由调用：读写顶层状态、读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `collabRemove` | 2985 | 15 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `collabDissolve` | 3000 | 19 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `collabRetryInbox` | 3019 | 26 | 重写 | 经由调用：读写顶层状态、读环境值、拼 HTML、碰 DOM、存储或网络 |  |
+| `collabRetryMemberDead` | 3045 | 10 | 重写 | 经由调用：读写顶层状态、读环境值、拼 HTML、碰 DOM、存储或网络 |  |
+| `collabSelectedEdge` | 3055 | 7 | 改签名 | 读写顶层状态 |  |
+| `collabRetrySelected` | 3062 | 12 | 重写 | 经由调用：读写顶层状态、读环境值、拼 HTML、碰 DOM、存储或网络 |  |
+| `collabPushLocations` | 3074 | 16 | 重写 | 经由调用：读写顶层状态、读环境值、拼 HTML、碰 DOM、存储或网络 |  |
+| `collabCover` | 3090 | 23 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络、读环境值 |  |
+| `collabToggleDoctor` | 3113 | 19 | 重写 | 读写顶层状态；经由调用：读环境值、碰 DOM、存储或网络、拼 HTML |  |
+| `collabCopyFw` | 3132 | 12 | 重写 | 读环境值；经由调用：读写顶层状态、拼 HTML、碰 DOM、存储或网络 |  |
+| `collabOnField` | 3144 | 20 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML |  |
+| `collabOnDb` | 3164 | 13 | 重写 | 读写顶层状态；经由调用：拼 HTML、碰 DOM、存储或网络 |  |
+| `enterCollab` | 3177 | 9 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、拼 HTML、读环境值 |  |
+| `collabLiveTick` | 3186 | 6 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值、拼 HTML |  |
+| `collabTick` | 3192 | 11 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值、拼 HTML |  |
+| `collabBoot` | 3203 | 31 | 重写 | 读写顶层状态；经由调用：碰 DOM、存储或网络、读环境值、拼 HTML |  |
+
+## j2-collab-topo.js（12 个）
+
+| 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
+|---|---:|---:|---|---|---|
+| `topoLayout` | 7 | 162 | 照搬 |  | `domain/collabTopo.js` |
+| `topoEdges` | 170 | 105 | 照搬 |  | `domain/collabTopo.js` |
+| `topoEdgeState` | 276 | 113 | 照搬 |  | `domain/collabTopo.js` |
+| `topoByKey` | 390 | 8 | 照搬 |  | `domain/collabTopo.js` |
+| `topoDropMissing` | 399 | 9 | 照搬 |  | `domain/collabTopo.js` |
+| `topoPlace` | 409 | 6 | 照搬 |  | `domain/collabTopo.js` |
+| `topoSlot` | 416 | 5 | 照搬 |  | `domain/collabTopo.js` |
+| `topoPathD` | 422 | 6 | 照搬 |  | `domain/collabTopo.js` |
+| `topoArrowPoints` | 429 | 15 | 照搬 |  | `domain/collabTopo.js` |
+| `topoEnsureCard` | 445 | 20 | 重写 | 拼 HTML、碰 DOM、存储或网络 |  |
+| `topoEnsureEdge` | 466 | 27 | 重写 | 碰 DOM、存储或网络 |  |
+| `topoMount` | 494 | 160 | 重写 | 拼 HTML、碰 DOM、存储或网络 |  |
+
+## j3-collab-live.js（13 个）
+
+| 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
+|---|---:|---:|---|---|---|
+| `livePollMs` | 8 | 19 | 照搬 |  | `domain/collabLive.js` |
+| `liveFallback` | 29 | 88 | 照搬 |  | `domain/collabLive.js` |
+| `liveMerge` | 119 | 609 | 照搬 |  | `domain/collabLive.js` |
+| `liveEvents` | 730 | 175 | 照搬 |  | `domain/collabLive.js` |
+| `collabReducedMotion` | 914 | 7 | 改签名 | 读环境值 |  |
+| `collabClearReplayTimers` | 923 | 6 | 改签名 | 读写顶层状态 |  |
+| `collabScheduleSyntheticReplay` | 931 | 51 | 重写 | 读写顶层状态；经由调用：读环境值、拼 HTML、碰 DOM、存储或网络 |  |
+| `collabFmtBytes` | 983 | 7 | 照搬 |  | `domain/collabLive.js` |
+| `collabLiveSideHtml` | 992 | 69 | 重写 | 拼 HTML、读写顶层状态 |  |
+| `collabLiveBarHtml` | 1063 | 24 | 重写 | 拼 HTML、读写顶层状态 |  |
+| `collabGuideModel` | 1096 | 179 | 照搬 |  | `domain/collabLive.js` |
+| `collabGuideCardHtml` | 1277 | 41 | 重写 | 拼 HTML、读写顶层状态 |  |
+| `collabStepTipHtml` | 1320 | 26 | 重写 | 拼 HTML |  |
+
+## i-init.js（2 个）
+
+| 名字 | 行 | 行数 | 分类 | 原因 | 去向 |
+|---|---:|---:|---|---|---|
+| `startLoops` | 4 | 15 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值、拼 HTML |  |
+| `bindUi` | 21 | 139 | 重写 | 读写顶层状态、碰 DOM、存储或网络；经由调用：读环境值、拼 HTML |  |
