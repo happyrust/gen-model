@@ -2409,6 +2409,8 @@ mod tests {
     }
 
     // ── 生成读取集合（S5）：与 output/gen_read_set.py 逐字同一条扫描规则 ─────────────────
+    // 只认引号里的属性名字面量，不展开常量表，也不把 `raw_dchc_code == Some(3)` 这种
+    // 账本明细分类当成 DbElement 读点（结构连接的 POS/ORI/BFORI 就是这条）。
 
     /// 截到第一个 cfg(test) 标记（测试模块都在文件尾）。
     fn strip_test_module(source: &str) -> &str {
@@ -2602,13 +2604,27 @@ mod tests {
             other,
             "gen_model.non_attribute_literals 与源码重扫不一致，重跑 output/gen_read_set.py"
         );
-        // 目录参数、结构连接、电缆端点，再加上刚体前移读的 BFORI / ORI / POS。
+        // 目录参数 PARA、结构连接 CFRA/CREF/JOIE/JOIS/PFRE、电缆端点 ENDREF/STAREF。
+        // POS/ORI/BFORI 不是这 11 个模块的 DbElement 读点：刚体前移不拼属性名；结构连接
+        // （#338，`51e91ffa6`）只按 `raw_dchc_code == Some(3)` 认账本明细，故意不留这三字面量，
+        // 扫描器因此不能把它们记进 `gen_model.names`。POS/ORI 仍由 e3d-model 一半留在并集；
+        // BFORI 字典 DCHC=3，元数据门第一票就不放行。GRDREF/LVIS/RADIPL 在 e3d_model 一半，
+        // 与 `e3d_model::attribute_read_set()` 逐名相同；COMPRE 在 design_side_names。
         assert_eq!(
             file.gen_model.names,
             [
-                "BFORI", "CFRA", "CREF", "ENDREF", "JOIE", "JOIS", "ORI", "PARA", "PFRE", "POS",
-                "STAREF",
+                "CFRA", "CREF", "ENDREF", "JOIE", "JOIS", "PARA", "PFRE", "STAREF",
             ]
+        );
+        for name in ["POS", "ORI", "GRDREF", "LVIS", "RADIPL", "COMPRE"] {
+            assert!(
+                generation_reads_attribute(name),
+                "{name} 是真实读取，必须留在判决用的并集里"
+            );
+        }
+        assert!(
+            !file.gen_model.names.iter().any(|name| name == "BFORI"),
+            "BFORI 只出现在账本明细的 DCHC 判断里，不是模型面模块的读取点"
         );
 
         // 投票的侧全部名字本来就在票里，不另点名。
@@ -2875,11 +2891,14 @@ mod tests {
         // increment 读 `CMPF.CFRA`。**并集条数不变（207）**：`PFRE` 与 `CFRA` 早就由 `gen_model` 那一半
         // （反查级联读 `CMPF.CFRA` / `COFI.PFRE`）进了 `names`，这次只是 `e3d_model` 一半从 204 追到 206
         // ——`the_generation_read_set_mirrors_e3d_model_and_the_model_side_modules` 钉的是那一半。
-        // 2026-11-23：结构连接在设计元素上读 `BFORI`（`POS` / `ORI` 本来就在并集里），条数 207 → 208。
+        // 2026-11-23：结构连接曾把 `POS` / `ORI` / `BFORI` 写成字面量，扫描误计成模型面读点，
+        // 并集 207 → 208（多出来的是 `BFORI`；`POS` / `ORI` 本来就在 e3d-model 一半）。
         // 2026-11-24：e3d-model `4bac94c`（REFGLN 按两张 GRIDPL 的交线裁网格参考线）读 `GRDREF` /
-        // `LVIS` / `RADIPL`。`e3d_model` 一半 206 → 209，并集 208 → 211。`GRDREF` 是字典 DCHC=0，
-        // 上面那一列从 19 个变成 20 个；`LVIS` 是 DCHC=4，`RADIPL` 不在字典里。
-        assert_eq!(generation_read_set().len(), 211, "读取集合条数漂移");
+        // `LVIS` / `RADIPL`。`e3d_model` 一半 206 → 209，与 `attribute_read_set()` 逐名相同。
+        // `GRDREF` 是字典 DCHC=0，上面那一列从 19 个变成 20 个；`LVIS` 是 DCHC=4，`RADIPL` 不在字典里。
+        // 2026-11-24：#338（`51e91ffa6`）起结构连接不再拼这三名，只按 `raw_dchc_code == Some(3)`
+        // 认账本明细。重扫后 `gen_model.names` 去掉这三名，并集只少掉并非 e3d-model 读点的 `BFORI`：211 → 210。
+        assert_eq!(generation_read_set().len(), 210, "读取集合条数漂移");
     }
 
     /// `PLCF`（开发计划 2026-09-15 S1 / D4）：三态与字典快照对得上，且**只作报表**——

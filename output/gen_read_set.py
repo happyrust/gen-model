@@ -12,6 +12,10 @@ so the rule errs wide and the guard tests re-derive the same scan.
 Rule (mirrored byte-for-byte by the guard tests, keep them in sync):
   * literal  = `"` [A-Z][A-Z0-9]{1,7} `"` anywhere in a .rs file;
   * each file is cut at its first `#[cfg(test)]` (test modules trail);
+  * do not expand name tables or DCHC-class checks. structural_connection (#338,
+    51e91ffa6) recognizes POS/ORI/BFORI only via raw_dchc_code == 3 on a ledger
+    detail; those are not DbElement reads, and spelling them again would put
+    BFORI back into gen_model.names. Same rule as model_impact's scan.
   * attribute universe = dictionary names (dchc_change_classes.json) ∪ runtime
     schema names (all_attr_info.json noun_attr_info_map);
   * a literal in the universe is a *name*, and so is any literal passed straight
