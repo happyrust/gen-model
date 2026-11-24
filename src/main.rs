@@ -261,6 +261,9 @@ struct RvmCheckArgs {
     /// 一次 E3D 导出会话的超时（秒）。
     #[arg(long, default_value_t = 3600)]
     e3d_timeout_secs: u64,
+    /// 导基准时每块几个单元一次 E3D 会话：一块失败只影响这一块，连续两块失败余下的不再导；0 = 整库一次会话。
+    #[arg(long, default_value_t = 200, value_name = "N")]
+    export_chunk: usize,
     /// E3D 安装目录（`des.exe` 所在，要能跑 `des.exe -tty`）。导基准时必填。
     #[arg(long, value_name = "DIR")]
     install_dir: Option<PathBuf>,
@@ -523,6 +526,7 @@ fn run_rvm_check(args: RvmCheckArgs) -> anyhow::Result<()> {
         min_commit_free_gb: args.min_commit_free_gb,
         gen_timeout: std::time::Duration::from_secs(args.gen_timeout_secs),
         e3d_timeout: std::time::Duration::from_secs(args.e3d_timeout_secs),
+        export_chunk: args.export_chunk,
         fused_compare,
         emit_rvm,
         compare_memory_mb: args.compare_memory_mb,

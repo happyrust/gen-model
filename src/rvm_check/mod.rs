@@ -24,6 +24,7 @@ use crate::e3d_query::{
 
 pub mod baseline;
 pub mod batch;
+mod chunk;
 mod config;
 pub mod element;
 #[path = "macro.rs"]
