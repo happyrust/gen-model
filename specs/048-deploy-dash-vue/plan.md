@@ -1,6 +1,6 @@
 # AIOS 部署面板（deploy-dash）网页面板 Vue 3 移植方案（Spec 048）
 
-- **版本**：v2.3，2026-11-24。v2 已经批准（plannotator，无批注）；v2.1 到 v2.3 是 M0、M1 实施中按实测结果和你后来的决定做的更新。v1 原稿存在 `drafts/plan-v1.md`，改动见文末「修订记录」。
+- **版本**：v2.4，2026-11-25。v2 已经批准（plannotator，无批注）；v2.1 到 v2.4 是 M0、M1、M2 实施中按实测结果和你后来的决定做的更新。v1 原稿存在 `drafts/plan-v1.md`，改动见文末「修订记录」。
 - **工作树**：`D:\work\plant-code\old\wt92-dash-vue\gen-model`
 - **分支**：`feat/048-deploy-dash-vue`，基于 `origin/refactor @ dc288f4b9`（2026-11-24 已从 `1970f4906` 变基，T001）。
 - **最终产物**：`tools/deploy-dash/deploy-agent/src/dashboard.html`。单文件，`server.rs` 用 `include_str!` 内嵌，Rust 端不改。
@@ -406,7 +406,8 @@ tools/deploy-dash/
 - **代理模式（日常用）。** `vite preview` 托管构建产物，把 `/v1` 代理到模拟代理；`web-walk.js` 用 `--var AGENT_URL=…` 指过去。个别依赖页面地址的步骤在这种模式下可能不过，名单在 T007 确认后固定下来。
 - **内嵌模式（里程碑出口用）。** 临时把 Vue 产物写进 `dashboard.html`，经 `with-build-lock.ps1` 编出模拟代理，跑完用 `git checkout` 还原。出口以这种模式的结果为准。
 - `tests/walk-all.ps1` 把准备模拟根目录、起代理、起 Chrome、跑场景、收结果串成一条命令，分轮跑。守护那一轮用 `deploy-agent-dev --mock`，因为场景要注入的故障只有它认；其余的轮用 `deploy-dash-agent --mock`。
-- **出口判定。** `tests/walk-plan.json` 写明每一轮跑哪些场景，以及每个里程碑的出口要过哪些轮、请求比哪些接口、哪些截图差异已经登记了原因。`tests/walk-verdict.js <结果目录> --milestone <M几>` 按它判定一次走查：跑的是当前的构建产物（比 sha256）、断言不比基线差、请求一致、截图超差的都已登记，四项全过退出码才是 0。没登记的截图超差算不过，这样 SC-6 要求的「逐张登记原因」就有了去处。
+- **出口判定。** `tests/walk-plan.json` 写明每一轮跑哪些场景，以及每个里程碑的出口要过哪些轮、请求比哪些接口、哪些截图差异已经登记了原因。`tests/walk-verdict.js <结果目录> --milestone <M几>` 按它判定一次走查：跑的是当前的构建产物（比 sha256）、断言不比基线差、请求一致、截图超差的都已登记、页面结构不一样的都已登记，五项全过退出码才是 0。没登记的截图超差算不过，这样 SC-6 要求的「逐张登记原因」就有了去处。
+- **结构对拍（M2 起）。** 截图只能说明「看起来一样」，契约 C1–C3 要的是「元素、类名、属性一样」。场景里新加一种 `dom` 操作，把指定的几块页面规整成文本存下来（数字换成 `#`，属性和类名排序，藏着的元素只记一行，规则写在 `web-walk.js` 里），`tests/dom-diff.js` 拿新页面的和旧页面基线的逐行比。M2 以后新补的场景都带这一项；早先录的几轮（main、plantui、watchdog、shell）基线里没有结构记录，不比。
 
 ### 4.4 请求对拍
 
@@ -624,6 +625,13 @@ up-site-note up-svc-tabs view-config view-jobs view-overview view-rooms wd-desc 
 ---
 
 ## 修订记录
+
+**v2.4（2026-11-25，M2 开工）相对 v2.3 的改动**
+
+- 新增 M2 的场景 `tests/walk-overview.json`（47 条断言），已在旧页面上录成基线（`acceptance/baseline-2026-11-24.md` 的追加一节）。`walk-plan.json` 多了 overview 一轮。
+- 新增结构对拍（§4.3）：场景的 `dom` 操作、`tests/dom-diff.js`，`walk-verdict.js` 的判定从四项变成五项。原因：截图对拍看不出类名、属性、元素层次的差别，而这些正是契约 C1–C3 要保的。
+- 写场景和读旧代码时又发现旧页面的两个问题（`legacy-changes.md` 的 L5、L6），按已定的办法处理：不修，新页面保持同样的表现，验收报告里单列。
+- 版本读取和「和另一台服务器对比版本」的读这一半（`upgradeStore` 的一部分）从 M4 提前到 M2：旧页面一打开就读它们，服务表的「版本」一列和「服务」标题旁的摘要要用。对比本地包、推送、回滚和弹窗仍在 M4。
 
 **v2.3（2026-11-24，M1 出口）相对 v2.2 的改动**
 
