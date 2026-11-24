@@ -8,7 +8,7 @@ M6 切换之前，旧面板（`tools/deploy-dash/web/build/` 和 `deploy-agent/s
 
 | 日期 | 提交 | 改了什么 | 移植到新页面 |
 |---|---|---|---|
-| — | — | 截至 M1 出口（2026-11-24），旧面板没有任何改动 | — |
+| — | — | 截至 M2 出口（2026-11-25），旧面板没有任何改动 | — |
 
 `tools/deploy-dash/tests/` 下的改动（对拍工具、场景）不是旧面板的改动，记在 `plan.md` 和 `tasks.md`。
 
@@ -25,3 +25,4 @@ M6 切换之前，旧面板（`tools/deploy-dash/web/build/` 和 `deploy-agent/s
 | L4 | 换了服务器或站点、新状态还没到时，顶栏站点名上的提示还是上一个站点的 | `c2-status.js` 的 `renderEmpty()` 没有清 `#top-host` 的 `data-tip` | 这时不显示提示（有意的差别，记在 `dom-contract.md`） |
 | L5 | 日志来源选「全部」时往上翻不住：每来一批新行，日志区整段重画并滚回底部，「回到最新」按钮也就不会出现。单个来源没有这个问题 | `c3-actions.js` 的 `pollAllLogSources()` 有新行时调 `renderLogs(false)`（合并后行的次序会变，所以整段重画），整段重画时 `logFollow` 被置回 `true`。2026-11-25 写 `walk-overview.json` 时发现 | `stores/logStore.ts` 保持同样的表现；场景里「往上翻以后不再自动滚到底」改在单个来源（后端）上测 |
 | L6 | 问题清单（点结论栏的「另 N 项」）打开以后，点清单里的按钮是按「第几项」去取此刻的问题来执行：清单开着的这几秒里问题变了（排在前面的好了、或新来了一个），点到的按钮执行的可能是另一项的动作 | `c2-status.js` 的 `openProblemList()` 在按钮上写 `data-idx`，`runProblemAct(i)` 读的是每次重画都会换掉的 `curProblems[i]`。2026-11-25 读代码时发现 | `components/pops/ProblemListPop.vue` 保持同样的表现 |
+| L7 | 和 L4 同一类：换了服务器或站点、新状态还没到时，概览页四张卡（后端任务、磁盘、内存）上有几处提示还是上一个目标的 | `c2-status.js` 的 `renderEmpty()` 只把数字换成占位，没有清这几处的 `data-tip`。2026-11-25 移植四张卡时发现 | 这时不显示提示（有意的差别，记在 `dom-contract.md`）。同一个目标上读到过状态以后，旧页面「提示没清」的地方（后端停了、代理没报磁盘或内存）`KpiCardsGrid.vue` 照样留着，走查的结构对拍要求两边一样 |
