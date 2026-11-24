@@ -24,4 +24,4 @@
 
 ## M5 — 验收与文档
 - [x] **T409** 本机门禁：`web-unit.js`、`build.js --check`、Rust 测试（经构建锁）、`mission-gate.ps1`。
-- [x] **T410** 真实大文件 HTTP 全量克隆百分比递增与双站验收，写 `specs/047-collab-topology-live/acceptance/`，更新 `DASHBOARD-DESIGN.md` 与 `changelog.md`。
+- [x] **T410** 腾讯云沙盒验收：新包双站真实 TTY 创建/修改/删除三轮 + 大文件全量（109 MB `ams7000_0001` 采到 90 个单调递增百分比），写 `specs/047-collab-topology-live/acceptance/cloud-tty-live-2026-11-24.md`，更新 `DASHBOARD-DESIGN.md` 与 `changelog.md`。
