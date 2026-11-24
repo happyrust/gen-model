@@ -1615,18 +1615,25 @@ fn query_published(
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    // 单次请求内对归档文件名做局部缓存，避免 2 秒高频轮询下对同名 .cba 重复调用 fs::metadata
+    let mut size_cache: std::collections::HashMap<String, Option<u64>> =
+        std::collections::HashMap::new();
     Ok(rows
         .into_iter()
         .map(
             |(file_name, sesno_from, sesno_to, inserted, deleted, modified, status, at)| {
                 let sesno_to = opt_u32(sesno_to);
+                let cba_name = file_sync::cba_file_name(&file_name, sesno_to);
+                let cba_bytes = *size_cache.entry(cba_name).or_insert_with(|| {
+                    cba_len(archives, &file_name, sesno_to)
+                });
                 json!({
                     "at": at,
                     "file_name": file_name,
                     "dbnum": dbnum_from_file_name(&file_name),
                     "sesno_from": opt_u32(sesno_from),
                     "sesno_to": sesno_to,
-                    "cba_bytes": cba_len(archives, &file_name, sesno_to),
+                    "cba_bytes": cba_bytes,
                     "diff": diff_value(inserted, deleted, modified),
                     "status": status,
                 })

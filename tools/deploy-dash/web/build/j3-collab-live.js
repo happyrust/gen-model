@@ -919,6 +919,67 @@ function collabReducedMotion() {
   }
 }
 
+// 清理上一轮未执行完的小文件合成回放定时器
+function collabClearReplayTimers() {
+  if (typeof collabReplayTimers === 'undefined' || !Array.isArray(collabReplayTimers)) return;
+  while (collabReplayTimers.length) {
+    clearTimeout(collabReplayTimers.pop());
+  }
+}
+
+// 将小文件在两次轮询间直接落盘的四步合成事件（0 / 400 / 800 / 1400ms）驱动到拓扑图过渡帧
+function collabScheduleSyntheticReplay(events, latest, baseRows, baseNow) {
+  collabClearReplayTimers();
+  if (!Array.isArray(events) || !events.length || collabReducedMotion()) return;
+  const syn = events.filter(ev => ev && ev.synthetic && ev.from && ev.to);
+  if (!syn.length) return;
+  const offsets = [0, 400, 800, 1400];
+  offsets.forEach(offsetMs => {
+    const frameEvs = syn.filter(ev => Number(ev.offsetMs) === offsetMs);
+    if (!frameEvs.length) return;
+    const applyFrame = () => {
+      if (typeof collabStage !== 'undefined' && collabStage !== 'status') return;
+      if (!collabLiveState || typeof collabPaintStatus !== 'function') return;
+      for (let i = 0; i < frameEvs.length; i++) {
+        const ev = frameEvs[i];
+        const code = (ev.dbnum != null ? String(ev.dbnum) : '文件') + (ev.sesno != null ? ('·s' + ev.sesno) : '');
+        const mKey = 'mqtt:' + ev.from;
+        const subKey = 'mqtt:' + ev.to;
+        const dKey = 'dl:' + ev.from + '->' + ev.to;
+        if (ev.stage === 'publish') {
+          collabLiveState.nodeLive[ev.from] = {
+            location: ev.from, state: 'publish', text: '发布 ' + code, percent: null, flash: true, taskId: '', incrementState: ''
+          };
+          collabLiveState.edgeLive[mKey] = {
+            key: mKey, liveState: 'broadcast', flying: true, flowing: false, chip: '广播 ' + code, concurrentCount: 1, items: [code]
+          };
+        } else if (ev.stage === 'broadcast') {
+          collabLiveState.edgeLive[subKey] = {
+            key: subKey, liveState: 'broadcast', flying: true, flowing: false, chip: '投递 ' + code, concurrentCount: 1, items: [code]
+          };
+        } else if (ev.stage === 'download') {
+          delete collabLiveState.edgeLive[mKey];
+          delete collabLiveState.edgeLive[subKey];
+          collabLiveState.edgeLive[dKey] = {
+            key: dKey, liveState: 'downloading', flying: false, flowing: true, percent: 65, chip: code + ' 下载中', concurrentCount: 1, items: [code]
+          };
+          collabLiveState.nodeLive[ev.to] = {
+            location: ev.to, state: 'downloading', text: '下载 ' + code, percent: 65, flash: false, taskId: '', incrementState: ''
+          };
+        } else if (ev.stage === 'landed') {
+          collabLiveState = liveMerge(latest, baseRows, (baseNow || Date.now()) + offsetMs, collabLiveState);
+        }
+      }
+      collabPaintStatus();
+    };
+    if (offsetMs <= 0) {
+      applyFrame();
+    } else if (typeof collabReplayTimers !== 'undefined' && Array.isArray(collabReplayTimers)) {
+      collabReplayTimers.push(setTimeout(applyFrame, offsetMs));
+    }
+  });
+}
+
 function collabFmtBytes(bytes) {
   const n = Number(bytes);
   if (!Number.isFinite(n) || n <= 0) return '';

@@ -4723,6 +4723,59 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   );
   eq('组网教学向导 有可组网工程时第 2 步提供一键开启向导动作', gReady.current.tone === 'ok' && gReady.current.act === 'guide-start-wizard' && gReady.current.targetKey === 'ams', true);
   eq('组网教学向导 向导内嵌填写提示覆盖第 1 至第 4 步', /第 1 步怎么选/.test(lx.collabStepTipHtml('members')) && /第 2 步怎么填/.test(lx.collabStepTipHtml('assign')) && /第 3 步做什么/.test(lx.collabStepTipHtml('precheck')) && /第 4 步说明/.test(lx.collabStepTipHtml('progress')), true);
+
+  // 审查改进验证：edit 模式（直接改分库/地址）步骤编排
+  for (const fn of ['collabCodeKey', 'collabServerId', 'collabMemberKey', 'planSteps']) vm.runInContext(grab(jCollab, fn), wx);
+  const editPlanWithSec = {
+    mode: 'edit',
+    secrets: { shared_secret: 's', broker_password: 'p' },
+    forceRotate: false,
+    members: [
+      { origin: 'http://10.0.0.12:8600', site: 's1' },
+      { origin: 'http://10.0.0.19:8600', site: 's2' }
+    ]
+  };
+  const editSteps1 = wx.planSteps(editPlanWithSec);
+  eq('改分库模式 有密钥时不重写 broker 账号，全员重写 config+group+activate',
+    editSteps1.map(s => s.op).join(','),
+    'config,group,activate,config,group,activate,converge');
+  const editSteps2 = wx.planSteps(Object.assign({}, editPlanWithSec, { secrets: null }));
+  eq('改分库模式 无内存密钥时先更新 broker.account 再全员重写 config+group+activate',
+    editSteps2.map(s => s.op).join(','),
+    'broker.account,config,group,activate,config,group,activate,converge');
+
+  // 审查改进验证：小文件四步合成重放调度器（0/400/800/1400ms）
+  const scheduled = [];
+  const rx = vm.createContext({
+    Date, Number, String, Object, Array, Math, JSON,
+    collabReplayTimers: [],
+    collabStage: 'status',
+    collabLiveState: { nodeLive: {}, edgeLive: {} },
+    liveMerge: lx.liveMerge,
+    setTimeout: (fn, ms) => { scheduled.push({ fn, ms }); return scheduled.length; },
+    clearTimeout: () => {}
+  });
+  let paintCount = 0;
+  rx.collabPaintStatus = () => { paintCount += 1; };
+  for (const fn of ['collabReducedMotion', 'collabClearReplayTimers', 'collabScheduleSyntheticReplay']) {
+    vm.runInContext(grab(read('j3-collab-live.js'), fn), rx);
+  }
+  rx.collabScheduleSyntheticReplay(evs, group, fastNext, nowMs + 2000);
+  eq('四步合成重放 0ms 立即触发 publish 帧且排队 400/800/1400ms 三帧',
+    paintCount === 1 && rx.collabLiveState.nodeLive['yi-scb'].state === 'publish' && scheduled.map(s => s.ms).join(',') === '400,800,1400',
+    true);
+  scheduled[0].fn();
+  eq('四步合成重放 400ms 触发订阅端 MQTT 投递飞点',
+    rx.collabLiveState.edgeLive['mqtt:ding-scb'].liveState === 'broadcast' && rx.collabLiveState.edgeLive['mqtt:ding-scb'].flying === true,
+    true);
+  scheduled[1].fn();
+  eq('四步合成重放 800ms 触发 CBA 下载虚线流动',
+    rx.collabLiveState.edgeLive['dl:yi-scb->ding-scb'].liveState === 'downloading' && rx.collabLiveState.edgeLive['dl:yi-scb->ding-scb'].flowing === true,
+    true);
+  scheduled[2].fn();
+  eq('四步合成重放 1400ms 收敛到已落盘终态',
+    rx.collabLiveState.edgeLive['dl:yi-scb->ding-scb'].liveState === 'done',
+    true);
 }
 
 // 设计库表头排序：按库号、类型、名称、文件大小、模型升/降序排，相同值按库号升序稳定兜底

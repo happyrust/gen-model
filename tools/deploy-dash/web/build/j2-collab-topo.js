@@ -594,13 +594,38 @@ function topoMount(host, model) {
     if (poly) poly.setAttribute('points', topoArrowPoints(edge.points));
     const dot = g.querySelector('circle');
     if (dot) {
-      const showDot = !!(edge.flying && !model.reducedMotion && edge.points && edge.points.length >= 2);
+      const pts = edge.points || [];
+      const showDot = !!(edge.flying && !model.reducedMotion && pts.length >= 2);
       dot.classList.toggle('hidden', !showDot);
       if (showDot) {
-        const p0 = edge.points[0];
-        const p1 = edge.points[edge.points.length - 1];
-        dot.setAttribute('cx', String((p0[0] + p1[0]) / 2));
-        dot.setAttribute('cy', String((p0[1] + p1[1]) / 2));
+        // 4 点绕障折线取水平中间段中点，避免飞点偏离折线落到其它节点卡片上
+        let mx;
+        let my;
+        if (pts.length >= 4) {
+          mx = (pts[1][0] + pts[2][0]) / 2;
+          my = (pts[1][1] + pts[2][1]) / 2;
+        } else {
+          const p0 = pts[0];
+          const p1 = pts[pts.length - 1];
+          mx = (p0[0] + p1[0]) / 2;
+          my = (p0[1] + p1[1]) / 2;
+        }
+        dot.setAttribute('cx', String(mx));
+        dot.setAttribute('cy', String(my));
+        let anim = dot.querySelector('animateMotion');
+        if (typeof document.createElementNS === 'function') {
+          if (!anim) {
+            anim = document.createElementNS('http://www.w3.org/2000/svg', 'animateMotion');
+            anim.setAttribute('dur', '0.9s');
+            anim.setAttribute('repeatCount', 'indefinite');
+            dot.appendChild(anim);
+          }
+          if (anim.setAttribute) {
+            dot.setAttribute('cx', '0');
+            dot.setAttribute('cy', '0');
+            anim.setAttribute('path', d);
+          }
+        }
       }
     }
     const text = g.querySelector('text');
