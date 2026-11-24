@@ -1,5 +1,5 @@
 # #confirm-modal
-<div aria-describedby="confirm-body" aria-labelledby="confirm-title" aria-modal="true" class="modal-backdrop" data-close="cancelConfirm" id="confirm-modal" role="alertdialog">
+<div aria-describedby="confirm-body" aria-labelledby="confirm-title" aria-modal="true" class="modal-backdrop" id="confirm-modal" role="alertdialog">
   <div class="modal">
     <div class="modal-head">
       <h2 id="confirm-title">

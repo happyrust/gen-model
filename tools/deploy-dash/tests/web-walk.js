@@ -52,18 +52,20 @@ const reqLogFile = opt('--reqlog') ? path.resolve(opt('--reqlog')) : '';
 const domDir = path.resolve(opt('--dom') || path.join(runDir, 'dom'));
 
 // 在页面里执行：把几个元素的结构写成一行一个节点的文本。两个页面画出来一样、只是写法不同的地方要规整掉，不然全是噪声：
-//   属性按名字排序，类名按字母排序；内联事件属性（on*）和注释节点不记；空的 class、style 不记；
+//   属性按名字排序，类名按字母排序；内联事件属性（on*）和注释节点不记；data-close 也不记（旧页面用它写「关这个弹窗调哪个全局函数」，
+//   和内联事件属性是一回事）；空的 class、style 不记；
 //   相邻的文本节点合成一段，空白压成一个空格（父元素是 white-space: pre 一类的除外）；
 //   只有空白的文本：两边都是行内元素、父元素又不是弹性、网格、表格布局时才会画出一个空格，记成 ␣，其余不记；空的文本节点不记；
 //   藏着的元素（display: none）只记它在、是藏着的（标签、id、class），里面的内容和别的属性不记：看不见的内容两个页面可以不一样
 //   （旧页面藏起一个按钮时不清它上一次的字）；
 //   文字和属性里的数（时刻、用时、百分比、进程号）每次运行都不一样，换成 #；id、class、data-act 这类定位用的属性不换；
+//   页面把今天的时刻写成「时:分」、不是今天的写成「月-日 时:分」，跨过午夜录的和白天录的就不一样：前面的「月-日」去掉再换；
 //   近 15 分钟的曲线和状态格子随采样点数变：曲线的路径（d）只记形状（ML、MH），一排状态格子（.ticks 里的 i.tick）只记个数；
 //   输入框另记当时的值（.value）和勾没勾上（.checked）。
 const DOM_DUMP = `(sels => {
   const BOX = /^(flex|inline-flex|grid|inline-grid|table|inline-table|table-row|table-row-group|table-header-group|table-footer-group)$/;
-  const KEEP = /^(id|class|for|name|type|role|rel|target|colspan|rowspan|tabindex|viewBox|preserveAspectRatio|data-(act|svc|view|pop-act|pop-close|src|lv|chip|site|base|log|open-svc|up|share|edit|del|cfg-goto|close|upgrade-key)|aria-(hidden|haspopup|expanded|pressed|checked|disabled|current|modal|live|labelledby|describedby))$/;
-  const mask = s => String(s).replace(/\\d+(?:[.,:\\/]\\d+)*/g, '#');
+  const KEEP = /^(id|class|for|name|type|role|rel|target|colspan|rowspan|tabindex|viewBox|preserveAspectRatio|data-(act|svc|view|pop-act|pop-close|src|lv|chip|site|base|log|open-svc|up|share|edit|del|cfg-goto|upgrade-key)|aria-(hidden|haspopup|expanded|pressed|checked|disabled|current|modal|live|labelledby|describedby))$/;
+  const mask = s => String(s).replace(/(?<![\\d-])\\d{2}-\\d{2} (\\d{2}:\\d{2})(?![:\\d])/g, '$1').replace(/\\d+(?:[.,:\\/]\\d+)*/g, '#');
   const inl = e => /^inline/.test(getComputedStyle(e).display);
   const lines = [];
   const walk = (n, depth) => {
@@ -77,7 +79,7 @@ const DOM_DUMP = `(sels => {
     }
     const attrs = [];
     for (const a of [...n.attributes].sort((x, y) => (x.name < y.name ? -1 : x.name > y.name ? 1 : 0))) {
-      if (/^on/.test(a.name)) continue;
+      if (/^on/.test(a.name) || a.name === 'data-close') continue;
       let v = a.value;
       if (a.name === 'class') v = v.split(/\\s+/).filter(Boolean).sort().join(' ');
       else if (a.name === 'style') v = mask(v.replace(/\\s+/g, '').replace(/;$/, ''));
