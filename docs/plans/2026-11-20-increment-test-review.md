@@ -20,7 +20,7 @@
 |---|---|---|---|
 | L0 lib 单测、登记表钉 | CI | 登记表引用 103 个 lib/matrix 测试 | 能 |
 | L1 `tests/*.rs` 契约 | CI | `pipe26229_increment`、`equi_increment`、`hvac_bran_increment`、`ctray_increment` 等 | 能 |
-| 契约 crate `pml_increment_contract` | 只在本机 | 17 条 | 没进 git、没接 CI |
+| 契约 crate `pml_increment_contract` | 只在本机 | 17 条 | 没进 git、没接 CI（2026-11-24 已入库，并接入 `windows-tests.yml` 的 `offline-increment-regression`） |
 | L2 回放 | 只在有影子工程根的机器 | 14 条链（5 条未跟踪） | 不能：缺环境即通过 |
 | L3 PML 宏套件 | 真 E3D，私有副本 | 143 条：verified 14、macro_ok 68、known_gap 15、主清单旧格式 46 | 报告轨 |
 | 页面验收 K16–K32 | 真 E3D + 隔离后端 + 页面 | 17 条，三轮都是退出码 1，只有 K30 全过 | 不能：#321 让结论每轮不同 |

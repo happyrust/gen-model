@@ -225,3 +225,8 @@ P2 对账差集收敛为 **0 个真缺口 + 1 个有意豁免（AIDTEX 开关）
 
 - **`structural_connection.rs` 读取集守卫转绿**：移除重复硬编码的大写属性名数组 `PLACEMENT_ATTR_NAMES`，位姿判定改走 `model_impact::raw_dchc_code(attr) == Some(3)` 单一事实源（POS / ORI / BFORI），消除 L0 读取集守卫误报——该修复已随 #338 进入 `refactor`；本轮补 `ZONE` 改 `BFORI` 带动子孙展开的端到端正例。
 - **4 个回放入口脚本 R1 同步**：`scripts/nightly-local.ps1`、`scripts/replay/Run-L2Replay.ps1`、`scripts/e3d/increment_suite/Invoke-SuiteReplay.ps1`、`scripts/mission-gate.ps1` 已统一适配 R1 拆分后的 `cargo test --test increment_replay -- --include-ignored --test-threads=1` 与单案直跑口径。
+
+### 7.6 `pml_increment_contract` 入库并接入 CI
+
+- 独立契约 crate（`pml_increment_contract/`，自带 `[workspace]`，只依赖 `serde` / `serde_json`，不进根 crate 依赖图）随本轮入库；根 `.gitignore` 补 `/pml_increment_contract/target/`（原有的 `/target` 只挡仓根那一份）。
+- `windows-tests.yml` 的 `offline-increment-regression` 在登记表钉之后加一步 `cargo test --locked --manifest-path pml_increment_contract/Cargo.toml`：17 条纯文件契约（登记表形状与计划分组、变更类型编号与总表一致、套件主清单 / 清单片段形状与用例号不撞车、宏文件可达、日志与哨兵配对、占位符可识别、探针不存盘、apply / restore 配对、缺口记录带下一步），不接 E3D、不接库。

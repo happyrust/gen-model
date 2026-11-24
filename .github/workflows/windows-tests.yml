@@ -74,7 +74,7 @@ jobs:
   # 现含 增量纯规划与离线端到端契约（pipe/equi/hvac/ctray + model_impact + increment_edge_cases
   # + increment_c3_and_room_e2e）、issue-019 增量夹具、
   # 通用会话切割自检、db8000 会话对回归、基线流回归、读透行级对拍、
-  # 删除清理的 lib 用例，以及整个单测层（cargo test --lib，U1–U13）。
+  # 删除清理的 lib 用例、增量案例登记表与 PML 增量契约 crate，以及整个单测层（cargo test --lib，U1–U13）。
   # （原名 db8000-model-increment，范围早已超出 db8000 一个库。）
   offline-increment-regression:
     runs-on: windows-latest
@@ -363,6 +363,16 @@ jobs:
           --test increment_cases_registry
           --no-default-features
           --features ws,gen_model,manifold,project_hd
+          -- --nocapture
+
+      # PML 增量测试资产的独立契约 crate（pml_increment_contract/，自带 [workspace]，只依赖 serde_json）：
+      # 登记表、套件主清单与清单片段、.mac 宏、变更类型总表这一层纯文件契约——宏文件可达、日志 / 哨兵
+      # 配对、探针不存盘、apply / restore 配对、变更类型编号合法。不接 E3D、不接库，不进根 crate 依赖图，秒级。
+      - name: Run the PML increment contract crate
+        shell: pwsh
+        run: >-
+          cargo test --locked
+          --manifest-path pml_increment_contract/Cargo.toml
           -- --nocapture
 
       # L2 回放 harness（TH-5 / R1）：CI 只保编译与离线自测——14 条回放链已拆为独立 #[ignore]
