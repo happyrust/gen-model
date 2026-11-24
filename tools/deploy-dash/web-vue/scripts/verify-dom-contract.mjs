@@ -26,8 +26,11 @@ const bridge = join((s) => s.file.split(path.sep).includes('compat'));
 
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const has = (name, text) => new RegExp('(?<![\\w-])' + escapeRe(name) + '(?![\\w-])').test(text);
+// id 要真的写在模板里才算：写死的 id="x"，或者绑定的 :id="…'x'…"。别处（类名、注释、脚本里的字符串）提到同一个词不算
+const hasId = (id) => new RegExp('\\sid="' + escapeRe(id) + '"').test(templates)
+  || new RegExp(':id="[^"]*\'' + escapeRe(id) + '\'[^"]*"').test(templates);
 const GROUPS = [
-  { key: 'ids', label: 'id', name: (e) => e.id, present: (e) => has(e.id, all) },
+  { key: 'ids', label: 'id', name: (e) => e.id, present: (e) => hasId(e.id) },
   { key: 'dataAttrs', label: 'data-*', name: (e) => e.name, present: (e) => has(e.name, templates) },
   { key: 'classes', label: '类名', name: (e) => e.name, present: (e) => has(e.name, all) },
   { key: 'globals', label: '全局名', name: (e) => e.name, present: (e) => has(e.name, bridge) }
