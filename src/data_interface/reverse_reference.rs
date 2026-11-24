@@ -996,6 +996,18 @@ fn read_design_referrer_edges_with_placement(
     design_dbs: &[SourceDb],
     budget: usize,
 ) -> DesignReferrerEdges {
+    // 开库与点查是远端阻塞 IO：跑在专用池上，不与生成等 CPU 任务抢 rayon 全局池（GitHub #159）。
+    crate::fast_model::e3d_model_service::remote_io_pool().install(|| {
+        read_design_referrer_edges_on_io_pool(sources, placement_descendants, design_dbs, budget)
+    })
+}
+
+fn read_design_referrer_edges_on_io_pool(
+    sources: &[RefNo],
+    placement_descendants: &[RefNo],
+    design_dbs: &[SourceDb],
+    budget: usize,
+) -> DesignReferrerEdges {
     let mut out = DesignReferrerEdges {
         sources: sources.len() + placement_descendants.len(),
         ..DesignReferrerEdges::default()

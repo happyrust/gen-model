@@ -4740,6 +4740,11 @@ fn reregister_duplicate_dbnos(
     Ok(())
 }
 
+/// 远端开库、点查这类阻塞 IO 的专用池（与开库同一份），不占 rayon 全局池（GitHub #159）。
+pub(crate) fn remote_io_pool() -> &'static rayon::ThreadPool {
+    shadowed_header_pool()
+}
+
 fn shadowed_header_pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     POOL.get_or_init(|| {
@@ -4957,16 +4962,18 @@ fn design_members(
     // 看不出是文件被占、不在盘上还是会话头读挂（GitHub #159）。每个失败成员报一次，
     // 同一库同一条原因只报一次（逐库循环里会反复进来）。
     use rayon::prelude::*;
-    pins.par_iter()
-        .filter(|pin| pin.db_type.eq_ignore_ascii_case("DESI"))
-        .map(|pin| {
-            let resolved = session(pin);
-            if let Err(error) = &resolved {
-                warn_design_member_session_once(pin.dbnum as u32, &pin.file, error);
-            }
-            (pin.dbnum as u32, pin.file.clone(), resolved.ok())
-        })
-        .collect()
+    remote_io_pool().install(|| {
+        pins.par_iter()
+            .filter(|pin| pin.db_type.eq_ignore_ascii_case("DESI"))
+            .map(|pin| {
+                let resolved = session(pin);
+                if let Err(error) = &resolved {
+                    warn_design_member_session_once(pin.dbnum as u32, &pin.file, error);
+                }
+                (pin.dbnum as u32, pin.file.clone(), resolved.ok())
+            })
+            .collect()
+    })
 }
 
 /// `design_members` 里某个成员问不出会话时的告警，按 `(dbnum, 文件)` 去重。
@@ -6339,6 +6346,36 @@ mod tests {
             body.matches("shadowed_header_pool().install(").count(),
             1,
             "一处就够，重复包一层只是多一次上下文切换: {body}"
+        );
+    }
+
+    /// GitHub #159 第 3 点：成员会话解析与设计侧反查的开库、点查都是远端阻塞 IO，
+    /// 和 `build_set` 一样跑在专用池上，不占 rayon 全局池。钉源码，理由同上一条。
+    #[test]
+    fn design_member_sessions_and_referrer_lookups_run_on_the_remote_io_pool() {
+        let members = include_str!("e3d_model_service.rs")
+            .split_once("\nfn design_members(")
+            .expect("design_members 未找到")
+            .1
+            .split_once("\nfn warn_design_member_session_once(")
+            .expect("design_members 结束标记")
+            .0;
+        let install = members
+            .find("remote_io_pool().install(")
+            .unwrap_or_else(|| panic!("会话解析要在专用池里: {members}"));
+        let par = members.find("par_iter()").expect("会话解析仍是并发的");
+        assert!(install < par, "{members}");
+
+        let referrers = include_str!("../data_interface/reverse_reference.rs")
+            .split_once("fn read_design_referrer_edges_with_placement(")
+            .expect("反查入口未找到")
+            .1
+            .split_once("fn read_design_referrer_edges_on_io_pool(")
+            .expect("反查入口之后应当是池内实现")
+            .0;
+        assert!(
+            referrers.contains("remote_io_pool().install("),
+            "反查的开库与点查要在专用池里: {referrers}"
         );
     }
 
