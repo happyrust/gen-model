@@ -783,6 +783,34 @@ mod tests {
         );
     }
 
+    /// GitHub #160 ①④：一个前缀都没命中时退回全量、不算收窄，告警按**前缀**说——
+    /// 之后重挂轮新发现目录、仍然没命中时不许再刷一遍；有命中才算收窄，调用方只在
+    /// 收窄时卸下退回全量那阵挂上的冷目录。
+    #[test]
+    fn poll_surface_narrows_only_when_a_prefix_hits_and_warns_once_per_prefix() {
+        let ams = PathBuf::from("/share160/AvevaMarineSample/ams000");
+        let acp = PathBuf::from("/share160/AvevaCatalogue/acp000");
+        let prefixes = vec![PathBuf::from("/share160/Late")];
+
+        let fallback = poll_surface(vec![ams.clone(), acp.clone()], &prefixes);
+        assert!(!fallback.narrowed, "一个都没命中 = 退回全量，不算收窄");
+        assert_eq!(fallback.dirs, vec![ams.clone(), acp.clone()]);
+        assert_eq!(fallback.warned, 1, "全不中按前缀报，一条前缀一行");
+
+        let more = PathBuf::from("/share160/AvevaPlantSample/aps000");
+        let still_missing = poll_surface(vec![ams.clone(), acp.clone(), more.clone()], &prefixes);
+        assert!(!still_missing.narrowed);
+        assert_eq!(still_missing.warned, 0, "命中情况没变，新发现目录不能再触发告警");
+
+        let late = PathBuf::from("/share160/Late/lat000");
+        let narrowed = poll_surface(vec![ams, acp, more, late.clone()], &prefixes);
+        assert!(narrowed.narrowed, "后来命中了就收窄");
+        assert_eq!(narrowed.dirs, vec![late]);
+
+        let unset = poll_surface(vec![PathBuf::from("/share160/x/x000")], &[]);
+        assert!(!unset.narrowed, "没配置前缀不收窄");
+    }
+
     #[test]
     fn unreadable_files_are_not_treated_as_e3d_databases() {
         assert!(try_parse_db_basic_info(Path::new("missing-e3d-db")).is_none());
@@ -5693,6 +5721,62 @@ fn unmatched_prefixes(watch_dirs: &[PathBuf], prefixes: &[PathBuf]) -> Vec<PathB
         .collect()
 }
 
+/// PollWatcher 这一轮的监控面。
+#[derive(Debug)]
+struct PollSurface {
+    dirs: Vec<PathBuf>,
+    /// 前缀有命中、监控面真的缩到了热目录。退回全量与没配置都是 `false`。
+    narrowed: bool,
+    /// 这一轮新报出来的告警条数（去重之后）。
+    warned: usize,
+}
+
+/// `AIOS_WATCH_HOT_DIRS` 的取舍与告警：没配置不收窄；一个前缀都没命中退回全量、按前缀告警；
+/// 部分命中收窄并点名没命中的前缀。告警按前缀去重，命中情况不变时不重复说（GitHub #160）。
+fn poll_surface(watch_dirs: Vec<PathBuf>, prefixes: &[PathBuf]) -> PollSurface {
+    if prefixes.is_empty() {
+        return PollSurface {
+            dirs: watch_dirs,
+            narrowed: false,
+            warned: 0,
+        };
+    }
+    let hot = hot_dirs_among(&watch_dirs, prefixes);
+    if hot.is_empty() {
+        let warned = if watch_dirs.is_empty() {
+            0
+        } else {
+            warn_hot_dirs_once(
+                "AIOS_WATCH_HOT_DIRS 一个前缀都没命中任何监控目录，已退回全量轮询",
+                prefixes,
+                prefixes,
+            )
+        };
+        return PollSurface {
+            dirs: watch_dirs,
+            narrowed: false,
+            warned,
+        };
+    }
+    // 部分命中同样要说：写错一个前缀的人以为自己收窄了那一块，实际它一直在全量
+    // 轮询里陪跑——这不会报错，只会慢，而慢很难归因到拼写。
+    let unmatched = unmatched_prefixes(&watch_dirs, prefixes);
+    let warned = if unmatched.is_empty() {
+        0
+    } else {
+        warn_hot_dirs_once(
+            "AIOS_WATCH_HOT_DIRS 里这些前缀没命中任何监控目录（其余前缀照常生效）",
+            &unmatched,
+            prefixes,
+        )
+    };
+    PollSurface {
+        dirs: hot,
+        narrowed: true,
+        warned,
+    }
+}
+
 /// 热目录告警的按前缀去重（GitHub #160）。
 ///
 /// `poll_watch_dirs` 每 `AIOS_WATCH_POLL_SECS`（默认 30s）跑一次，不去重的话一条
@@ -6707,7 +6791,10 @@ impl AiosDBManager {
     /// 前缀一个都没命中时退回全量并告警：收窄到零个目录等于事件路径全灭，
     /// 比不收窄更糟，静默挂着的看门狗是最难发现的失效形态。
     fn poll_watch_dirs(&self) -> Vec<PathBuf> {
-        let dirs = self.watch_dirs();
+        self.poll_watch_surface().dirs
+    }
+
+    fn poll_watch_surface(&self) -> PollSurface {
         let prefixes: Vec<PathBuf> = std::env::var("AIOS_WATCH_HOT_DIRS")
             .unwrap_or_default()
             .split([';', ','])
@@ -6715,29 +6802,7 @@ impl AiosDBManager {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .collect();
-        if prefixes.is_empty() {
-            return dirs;
-        }
-        let hot = hot_dirs_among(&dirs, &prefixes);
-        if hot.is_empty() && !dirs.is_empty() {
-            warn_hot_dirs_once(
-                "AIOS_WATCH_HOT_DIRS 一个前缀都没命中任何监控目录，已退回全量轮询",
-                &dirs,
-                &prefixes,
-            );
-            return dirs;
-        }
-        // 部分命中同样要说：写错一个前缀的人以为自己收窄了那一块，实际它一直在全量
-        // 轮询里陪跑——这不会报错，只会慢，而慢很难归因到拼写（GitHub #160）。
-        let unmatched = unmatched_prefixes(&dirs, &prefixes);
-        if !unmatched.is_empty() {
-            warn_hot_dirs_once(
-                "AIOS_WATCH_HOT_DIRS 里这些前缀没命中任何监控目录（其余前缀照常生效）",
-                &unmatched,
-                &prefixes,
-            );
-        }
-        hot
+        poll_surface(self.watch_dirs(), &prefixes)
     }
 
     /// 文件的归属项目：看它落在哪个监控目录下。
@@ -9442,7 +9507,22 @@ impl AiosDBManager {
         // 再重挂——直接重挂会让 PollWatcher 把同一个目录列两遍，F6 立刻整库阻断。
         // 复查与补挂都只面对 PollWatcher 的监控面（AIOS_WATCH_HOT_DIRS 收窄后的那批），
         // 冷目录本来就不该被挂上，算进 missing 只会让重挂轮每拍都白跑。
-        let dirs = self.poll_watch_dirs();
+        let surface = self.poll_watch_surface();
+        let dirs = surface.dirs;
+        // 启动时一个前缀都没命中、退回全量挂上的冷目录，在前缀开始命中后卸掉：
+        // 留着的话照旧被轮询，下面的健康复查却只看监控面（GitHub #160）。
+        if surface.narrowed {
+            let released = mounted.release_outside(watcher, &dirs);
+            if !released.is_empty() {
+                let message = format!(
+                    "[watch] AIOS_WATCH_HOT_DIRS 开始命中，PollWatcher 监控面收窄到 {} 个目录，卸下 {} 个冷目录（由 init/reconcile/scope-refresh 整面重扫兜底）: {released:?}",
+                    dirs.len(),
+                    released.len()
+                );
+                log::warn!("{message}");
+                eprintln!("{message}");
+            }
+        }
         let mut probe_dirs = dirs.clone();
         probe_dirs.extend(mounted.lost_dirs().iter().cloned());
         let reachable = probe_existing_dirs(probe_dirs).await;
@@ -9603,7 +9683,17 @@ impl AiosDBManager {
         native_watcher: &mut RecommendedWatcher,
         native_mounted: &mut MountState,
     ) {
-        let dirs = self.poll_watch_dirs();
+        let surface = self.poll_watch_surface();
+        let dirs = surface.dirs;
+        if surface.narrowed {
+            let released = native_mounted.release_outside(native_watcher, &dirs);
+            if !released.is_empty() {
+                println!(
+                    "[watch] RecommendedWatcher 随监控面收窄卸下 {} 个冷目录: {released:?}",
+                    released.len()
+                );
+            }
+        }
         let mut probe_dirs = dirs.clone();
         probe_dirs.extend(native_mounted.lost_dirs().iter().cloned());
         let reachable = probe_existing_dirs(probe_dirs).await;

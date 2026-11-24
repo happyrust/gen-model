@@ -320,7 +320,9 @@ pub struct MountState {
     /// 两个不同的 key。用 identity 当主键的话，掉线目录既查不出「已挂载」（重挂轮
     /// 看不见它失联），恢复后又会被当成新目录**再 watch 一次**——PollWatcher 把它列
     /// 两遍，F6 立刻把里面每个库判成同号重复而整库阻断。
-    mounted: HashMap<String, String>,
+    ///
+    /// 值里留着挂载时的原始路径：卸下（`unwatch`）要的是当初 `watch` 的那个写法。
+    mounted: HashMap<String, (String, PathBuf)>,
     /// 已挂目录的 identity 集合，只用来挡「同一个物理目录的两种写法」。
     identities: HashSet<String>,
     /// 曾经挂上、但目录当下不可达的那些。留着原始路径是为了恢复后能 unwatch + 重挂。
@@ -372,7 +374,8 @@ impl MountState {
             match watcher.watch(dir.as_path(), notify::RecursiveMode::NonRecursive) {
                 Ok(()) => {
                     let identity = path_identity(dir);
-                    self.mounted.insert(path_key(dir), identity.clone());
+                    self.mounted
+                        .insert(path_key(dir), (identity.clone(), dir.clone()));
                     self.identities.insert(identity);
                 }
                 Err(error) => {
@@ -424,7 +427,7 @@ impl MountState {
             if !self.mounted.contains_key(&key) || is_dir(dir) {
                 continue;
             }
-            if let Some(identity) = self.mounted.remove(&key) {
+            if let Some((identity, _)) = self.mounted.remove(&key) {
                 self.identities.remove(&identity);
             }
             if !self.lost.iter().any(|existing| path_key(existing) == key) {
@@ -460,6 +463,47 @@ impl MountState {
                     log::debug!("解除监听 {dir:?} 未成功（可能本就未挂载）: {error}");
                 }
             }
+            false
+        });
+        released
+    }
+
+    /// 卸下 `keep` 以外的已挂目录，失联记录里 `keep` 以外的一并丢掉，返回卸下的目录。
+    ///
+    /// 监控面收窄（`AIOS_WATCH_HOT_DIRS` 从「一个都没命中、退回全量」变成命中）之后，
+    /// 退回全量那阵挂上的冷目录要卸掉（GitHub #160）：健康复查只看监控面，留着的冷目录
+    /// PollWatcher 照旧每轮 stat，掉线了却没人知道。比对用 [`path_key`]，与挂载时同口径。
+    pub fn release_outside<W: notify::Watcher>(
+        &mut self,
+        watcher: &mut W,
+        keep: &[PathBuf],
+    ) -> Vec<PathBuf> {
+        let keep: HashSet<String> = keep.iter().map(|dir| path_key(dir)).collect();
+        let cold: Vec<String> = self
+            .mounted
+            .keys()
+            .filter(|key| !keep.contains(*key))
+            .cloned()
+            .collect();
+        let mut released = Vec::with_capacity(cold.len());
+        for key in cold {
+            let Some((identity, dir)) = self.mounted.remove(&key) else {
+                continue;
+            };
+            self.identities.remove(&identity);
+            if let Err(error) = watcher.unwatch(dir.as_path()) {
+                log::debug!("卸下冷目录 {dir:?} 的监听未成功（可能本就未挂载）: {error}");
+            }
+            released.push(dir);
+        }
+        self.lost.retain(|dir| {
+            if keep.contains(&path_key(dir)) {
+                return true;
+            }
+            if let Err(error) = watcher.unwatch(dir.as_path()) {
+                log::debug!("卸下失联冷目录 {dir:?} 的监听未成功（可能本就未挂载）: {error}");
+            }
+            released.push(dir.clone());
             false
         });
         released
@@ -1090,5 +1134,69 @@ mod tests {
                 .is_empty()
         );
         let _ = dir;
+    }
+
+    #[derive(Default)]
+    struct RecordingWatcher {
+        watched: Vec<PathBuf>,
+        unwatched: Vec<PathBuf>,
+    }
+
+    impl notify::Watcher for RecordingWatcher {
+        fn new<F: notify::EventHandler>(_: F, _: notify::Config) -> notify::Result<Self> {
+            Ok(Self::default())
+        }
+        fn watch(&mut self, path: &Path, _: notify::RecursiveMode) -> notify::Result<()> {
+            self.watched.push(path.to_path_buf());
+            Ok(())
+        }
+        fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
+            self.unwatched.push(path.to_path_buf());
+            Ok(())
+        }
+        fn kind() -> notify::WatcherKind {
+            notify::WatcherKind::PollWatcher
+        }
+    }
+
+    /// GitHub #160 ④：启动时 `AIOS_WATCH_HOT_DIRS` 一个都没命中，退回全量把所有目录
+    /// 都挂上了；之后重挂轮发现的新目录命中前缀，监控面缩到热目录。此时冷目录必须
+    /// 卸下——留着的话 PollWatcher 照旧每轮 stat 它们，健康复查却只看热目录，掉线了
+    /// 也没人知道。失联记录里的冷目录同样丢掉，不能等它恢复后又被补挂回来。
+    #[test]
+    fn narrowing_after_fallback_releases_cold_dirs_including_lost_ones() {
+        let hot = PathBuf::from("/share160/Late/lat000");
+        let cold = PathBuf::from("/share160/AvevaMarineSample/ams000");
+        let cold_lost = PathBuf::from("/share160/AvevaCatalogue/acp000");
+        let mut watcher = RecordingWatcher::default();
+        let mut mounted = MountState::new();
+
+        let all = vec![cold.clone(), cold_lost.clone(), hot.clone()];
+        assert!(mounted.mount_with(&mut watcher, &all, |_| true).is_empty());
+        assert_eq!(mounted.len(), 3);
+        mounted.refresh_health_with(&[cold_lost.clone()], |_| false);
+        assert_eq!(mounted.lost_dirs().len(), 1);
+
+        let released = mounted.release_outside(&mut watcher, &[hot.clone()]);
+        assert_eq!(
+            identities(&released),
+            identities(&[cold.clone(), cold_lost.clone()])
+        );
+        assert_eq!(
+            identities(&watcher.unwatched),
+            identities(&[cold, cold_lost])
+        );
+        assert_eq!(mounted.len(), 1, "只剩热目录");
+        assert!(mounted.lost_dirs().is_empty(), "冷目录的失联记录一并丢掉");
+        assert!(
+            mounted.missing_with(vec![hot.clone()], |_| true).is_empty(),
+            "热目录不能被误卸"
+        );
+
+        assert!(
+            mounted.release_outside(&mut watcher, &[hot]).is_empty(),
+            "收窄稳定之后每拍都是空操作"
+        );
+        assert_eq!(watcher.unwatched.len(), 2);
     }
 }

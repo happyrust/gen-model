@@ -79,7 +79,7 @@ build_cate_relate = false
 # append_delivery_unit_types = ["PIPE"]
 
 #meshes_path = "E:/RustProject/new/rs-plant3-d/assets/meshes"
-#【APS 探路 2026-09-13】网格目录必须跟别的会话分家（lib.rs:193 明写 meshes_path 是共享盘面）：
+#【APS 探路 2026-09-13】网格目录必须跟别的会话分家（lib.rs 的 instance_lock_skip_reason 明写 meshes_path 是共享盘面）：
 # 默认 assets/meshes 在仓库根，本机还有 5 个 aios-database 在跑，共用会互相盖。
 meshes_path = "D:/work/plant-code/old/_runs/aps-explore/meshes"
 
