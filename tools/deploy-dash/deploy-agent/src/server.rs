@@ -2813,6 +2813,8 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
         proto::CAP_WATCHDOG,
         // 异地协同（规范 046）：每个站点都能转发 `/v1/collab/*`。后端支不支持看那个接口的结果，不看这项。
         proto::CAP_COLLAB,
+        // 协同实况（规范 047）：`GET /v1/collab/activity`。每个站点都报，不进下面的 `default_only`。
+        proto::CAP_COLLAB_ACTIVITY,
         // 机器级 broker。只对默认站点报，带着别的站点来问时下面会拿掉。
         proto::CAP_BROKER,
         // 自动升级（设计 4.1）：有这一项 = 代理有 /v1/upgrade/* 的端点；开没开看 inventory 的 enabled。

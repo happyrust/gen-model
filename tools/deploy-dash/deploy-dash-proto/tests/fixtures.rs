@@ -21,7 +21,7 @@ fn round_trip<T: DeserializeOwned + Serialize>(name: &str) -> T {
 }
 
 /// 端点 → 夹具。新增端点时在这里加一行，`every_fixture_is_covered` 会盯着。
-const COVERED: [&str; 50] = [
+const COVERED: [&str; 51] = [
     "ping.json",
     "info.json",
     "status.json",
@@ -68,8 +68,9 @@ const COVERED: [&str; 50] = [
     "site-new-defaults.json",
     // 服务守护（规范 045）
     "watchdog.json",
-    // 异地协同（规范 046）
+    // 异地协同（规范 046、047）
     "collab-forward.json",
+    "collab-activity.json",
     "collab-group.json",
     "collab-group-put.json",
     "broker-status.json",
@@ -126,6 +127,7 @@ fn fixture_constants_match_the_files() {
         ("site-new-defaults.json", f::SITE_NEW_DEFAULTS),
         ("watchdog.json", f::WATCHDOG),
         ("collab-forward.json", f::COLLAB_FORWARD),
+        ("collab-activity.json", f::COLLAB_ACTIVITY),
         ("collab-group.json", f::COLLAB_GROUP),
         ("collab-group-put.json", f::COLLAB_GROUP_PUT),
         ("broker-status.json", f::BROKER_STATUS),
@@ -784,10 +786,12 @@ fn watchdog_request_bodies() {
     assert!(missing.is_err());
 }
 
-/// 异地协同（规范 046）：能力名、路径、错误码、组定义和 broker 账。口令不进调试输出。
+/// 异地协同（规范 046、047）：能力名、路径、错误码、组定义、实况和 broker 账。口令不进调试输出。
 #[test]
 fn collab_and_broker_names_and_fixtures() {
-    assert_eq!((CAP_COLLAB, CAP_BROKER), ("collab.v1", "broker.v1"));
+    assert_eq!((CAP_COLLAB, CAP_COLLAB_ACTIVITY, CAP_BROKER), ("collab.v1", "collab.activity.v1", "broker.v1"));
+    assert_eq!(COLLAB_ACTIVITY, "/v1/collab/activity");
+    assert_eq!(paths::COLLAB_ACTIVITY, COLLAB_ACTIVITY);
     assert_eq!(
         (paths::COLLAB_STATUS, paths::COLLAB_CONFIG, paths::COLLAB_GROUP, paths::BROKER_STATUS, paths::BROKER_ACCOUNTS),
         ("/v1/collab/status", "/v1/collab/config", "/v1/collab/group", "/v1/broker/status", "/v1/broker/accounts")
@@ -802,6 +806,16 @@ fn collab_and_broker_names_and_fixtures() {
     assert_eq!((env.schema, env.site.as_str(), env.data["group_id"].as_str()), (SCHEMA, "SCB", Some("scb-main")));
     let bare: CollabForward<serde_json::Value> = decode(r#"{"schema":1,"agent_version":"0.1.6","data":{}}"#).unwrap();
     assert!(bare.site.is_empty(), "老应答没写 site 时读成空串");
+
+    let act: CollabForward<serde_json::Value> = round_trip("collab-activity.json");
+    assert_eq!(act.data["location"].as_str(), Some("ding-scb"));
+    assert_eq!(act.data["queued"].as_u64(), Some(0));
+    assert_eq!(act.data["in_flight"]["stage"].as_str(), Some("download"));
+    assert_eq!((act.data["in_flight"]["bytes_done"].as_u64(), act.data["in_flight"]["bytes_total"].as_u64()), (Some(2_604_000), Some(4_200_000)));
+    assert_eq!(act.data["published"][0]["diff"]["modified"].as_u64(), Some(12));
+    assert_eq!(act.data["landed"][0]["outcome"].as_str(), Some("landed"));
+    assert_eq!(act.data["landed"][0]["increment"]["state"].as_str(), Some("queued"));
+    assert!(act.data["landed"][0]["error"].is_null() && act.data["landed"][0]["next_retry_at"].is_null());
 
     let group: CollabGroup = round_trip("collab-group.json");
     assert_eq!((group.group_id.as_str(), group.rev, group.members.len()), ("scb-main", 3, 2));

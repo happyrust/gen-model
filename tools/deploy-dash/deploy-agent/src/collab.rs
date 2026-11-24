@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -45,7 +45,7 @@ impl Default for MockState {
 
 pub fn method_allow(segs: &[&str]) -> Option<&'static str> {
     Some(match segs {
-        ["v1", "collab", "status"] | ["v1", "collab", "peers"] | ["v1", "collab", "doctor"] | ["v1", "collab", "inbox"] => "GET",
+        ["v1", "collab", "status"] | ["v1", "collab", "peers"] | ["v1", "collab", "doctor"] | ["v1", "collab", "inbox"] | ["v1", "collab", "activity"] => "GET",
         ["v1", "collab", "config"] => "GET, PUT, DELETE",
         ["v1", "collab", "activate"]
         | ["v1", "collab", "stop"]
@@ -87,6 +87,7 @@ fn classify(method: &str, segs: &[&str]) -> Option<Fwd> {
         ("GET", ["v1", "collab", "doctor"]) => fwd("GET", "doctor", 30, None, false, false),
         ("POST", ["v1", "collab", "test-broker"]) => fwd("POST", "test-broker", 15, None, false, false),
         ("GET", ["v1", "collab", "inbox"]) => fwd("GET", "inbox", 10, None, false, true),
+        ("GET", ["v1", "collab", "activity"]) => fwd("GET", "activity", 10, None, false, true),
         ("POST", ["v1", "collab", "push"]) => fwd("POST", "push", 10, Some("collab.push"), false, false),
         ("POST", ["v1", "collab", "pull"]) => fwd("POST", "pull", 30, Some("collab.pull"), false, false),
         ("POST", ["v1", "collab", "inbox", id, "retry"]) if safe_id(id) => {
@@ -271,7 +272,7 @@ fn setup_mode_fallback(data: &Value) -> bool {
         return false;
     }
     const BUSINESS: &[&str] = &[
-        "configured", "active", "intent", "group_id", "location", "location_dbs", "project_code", "publisher", "subscriber", "watch", "subscription", "manifest", "inbox", "resume", "conflicts", "checks", "summary", "saved", "config", "removed", "was_active", "pending_activation", "reachable", "items", "counts", "requested", "queued", "peers", "activated_at", "auth", "connack", "subscribe_ok", "backend_version",
+        "configured", "active", "intent", "group_id", "location", "location_dbs", "project_code", "publisher", "subscriber", "watch", "subscription", "manifest", "inbox", "resume", "conflicts", "checks", "summary", "saved", "config", "removed", "was_active", "pending_activation", "reachable", "items", "counts", "requested", "queued", "peers", "activated_at", "auth", "connack", "subscribe_ok", "backend_version", "in_flight", "published", "landed",
     ];
     !obj.keys().any(|k| BUSINESS.contains(&k.as_str()))
 }
@@ -554,6 +555,7 @@ fn mock_call(site: &Site, req: &Request, site_label: &str, fwd: &Fwd, body: Opti
         ("GET", "doctor") => Ok(mock_doctor(&st, scene)),
         ("POST", "test-broker") => mock_test_broker(&st, body),
         ("GET", "inbox") => Ok(mock_inbox()),
+        ("GET", "activity") => Ok(mock_activity_for(site, &st, unix_now(), activity_recent(req))),
         ("POST", "push") => mock_push_pull(&st, true),
         ("POST", "pull") => mock_push_pull(&st, false),
         ("POST", _) if tail.starts_with("inbox/") => Err(err(404, "collab.inbox_not_found", "收件箱里没有这一行")),
@@ -896,6 +898,157 @@ fn mock_inbox() -> Value {
     })
 }
 
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn activity_recent(req: &Request) -> usize {
+    req.query("recent").and_then(|s| s.parse().ok()).map(|n: usize| n.clamp(1, 50)).unwrap_or(20)
+}
+
+fn iso_unix(secs: u64) -> String {
+    timefmt::iso(UNIX_EPOCH + Duration::from_secs(secs))
+}
+
+fn mock_activity_for(site: &Site, st: &MockState, unix_secs: u64, recent: usize) -> Value {
+    let mut val = mock_activity(unix_secs, recent);
+    let Some(own_loc) = st.config.as_ref().and_then(|c| c.get("location")).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+        return val;
+    };
+    val["location"] = json!(own_loc);
+    if let Ok(ReadGroup::Parsed(g)) = read_group(&site_paths::collab_json(site.root()))
+        && let Some(peer) = g.members.iter().find(|m| !m.location.eq_ignore_ascii_case(own_loc))
+    {
+        let peer_loc = peer.location.clone();
+        let peer_db = peer.location_dbs.first().copied().unwrap_or(6000);
+        if let Some(flight) = val.get_mut("in_flight").and_then(|v| v.as_object_mut()) {
+            flight.insert("from".into(), json!(peer_loc));
+            flight.insert("dbnum".into(), json!(peer_db));
+            flight.insert("file_name".into(), json!(format!("db{peer_db}_0001")));
+        }
+        if let Some(landed) = val.get_mut("landed").and_then(|v| v.as_array_mut()) {
+            for item in landed {
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("from".into(), json!(peer_loc));
+                    obj.insert("dbnum".into(), json!(peer_db));
+                    obj.insert("file_name".into(), json!(format!("db{peer_db}_0001")));
+                }
+            }
+        }
+    }
+    val
+}
+
+/// 模拟实况。12 秒一圈、每 2 秒一拍：`judge` → `download` 25% → 62% → 95% → `verify` → `swap`。
+/// 上一笔落盘的 `increment.state` 在同一圈里走 `queued`（0–4 秒）、`running`（4–8 秒）、`done`（8–12 秒）；
+/// 圈一结束，刚换完的那一笔出现在 `landed` 顶部，增量从 `queued` 再走一遍。
+fn mock_activity(unix_secs: u64, recent: usize) -> Value {
+    let recent = recent.clamp(1, 50);
+    let cycle = unix_secs / 12;
+    let phase = ((unix_secs % 12) / 2) as usize;
+    let total = 4_200_000u64;
+    let sesno = 113 + cycle;
+    let (stage, done, bytes_total): (&str, u64, Value) = match phase {
+        0 => ("judge", 0, Value::Null),
+        1 => ("download", total * 25 / 100, json!(total)),
+        2 => ("download", total * 62 / 100, json!(total)),
+        3 => ("download", total * 95 / 100, json!(total)),
+        4 => ("verify", total, json!(total)),
+        _ => ("swap", total, json!(total)),
+    };
+    let inc = match (unix_secs % 12) / 4 {
+        0 => "queued",
+        1 => "running",
+        _ => "done",
+    };
+    let cycle_start = cycle * 12;
+    let prev = sesno - 1;
+    let mut published = vec![
+        json!({
+            "at": iso_unix(cycle_start),
+            "file_name": "scb6000_0001",
+            "dbnum": 6000,
+            "sesno_from": prev.saturating_sub(1),
+            "sesno_to": prev,
+            "cba_bytes": total,
+            "diff": { "inserted": 3, "deleted": 0, "modified": 12 },
+            "status": "ok"
+        }),
+        json!({
+            "at": iso_unix(cycle_start.saturating_sub(48)),
+            "file_name": "scb7999_0004",
+            "dbnum": 7999,
+            "sesno_from": 20,
+            "sesno_to": 21,
+            "cba_bytes": 1_800_000,
+            "diff": { "inserted": 1, "deleted": 2, "modified": 4 },
+            "status": "ok"
+        }),
+    ];
+    let mut landed = vec![
+        json!({
+            "inbox_id": format!("mock-{prev:04}-landed"),
+            "from": "yi-scb",
+            "file_name": "scb6000_0001",
+            "dbnum": 6000,
+            "sesno": prev,
+            "received_at": iso_unix(cycle_start.saturating_sub(12)),
+            "finished_at": iso_unix(cycle_start),
+            "outcome": "landed",
+            "error": null,
+            "next_retry_at": null,
+            "increment": { "state": inc, "task_id": format!("t-{prev}") }
+        }),
+        json!({
+            "inbox_id": format!("mock-{:04}-done", prev.saturating_sub(1)),
+            "from": "yi-scb",
+            "file_name": "scb6000_0001",
+            "dbnum": 6000,
+            "sesno": prev.saturating_sub(1),
+            "received_at": iso_unix(cycle_start.saturating_sub(40)),
+            "finished_at": iso_unix(cycle_start.saturating_sub(30)),
+            "outcome": "landed",
+            "error": null,
+            "next_retry_at": null,
+            "increment": { "state": "done", "task_id": format!("t-{}", prev.saturating_sub(1)) }
+        }),
+        json!({
+            "inbox_id": "mock-6001-skipped",
+            "from": "yi-scb",
+            "file_name": "scb6001_0002",
+            "dbnum": 6001,
+            "sesno": 40,
+            "received_at": iso_unix(cycle_start.saturating_sub(90)),
+            "finished_at": iso_unix(cycle_start.saturating_sub(80)),
+            "outcome": "skipped",
+            "error": null,
+            "next_retry_at": null,
+            "increment": null
+        }),
+    ];
+    published.truncate(recent);
+    landed.truncate(recent);
+    json!({
+        "generated_at": iso_unix(unix_secs),
+        "location": "ding-scb",
+        "queued": if phase < 4 { 1 } else { 0 },
+        "in_flight": {
+            "inbox_id": format!("mock-{sesno:04}-in"),
+            "from": "yi-scb",
+            "file_name": "scb6000_0001",
+            "dbnum": 6000,
+            "sesno": sesno,
+            "stage": stage,
+            "started_at": iso_unix(cycle_start),
+            "attempt": 1,
+            "bytes_done": done,
+            "bytes_total": bytes_total
+        },
+        "published": published,
+        "landed": landed
+    })
+}
+
 fn mock_push_pull(st: &MockState, push: bool) -> Result<Value, Response> {
     if !st.active {
         return Err(err(409, "collab.not_active", "中继没在跑"));
@@ -982,8 +1135,36 @@ mod tests {
     fn setup_mode_without_collab_fields_is_not_a_collab_payload() {
         assert!(setup_mode_fallback(&json!({"mode": "setup", "http": {"bind_addr": "0.0.0.0:8022"}})));
         assert!(!setup_mode_fallback(&json!({"mode": "setup", "configured": false})));
+        assert!(!setup_mode_fallback(&json!({"mode": "setup", "in_flight": null, "published": [], "landed": []})));
         assert!(!setup_mode_fallback(&json!({"echo": true})));
         assert!(!setup_mode_fallback(&json!("setup")));
+    }
+
+    #[test]
+    fn mock_activity_walks_a_twelve_second_cycle() {
+        let at = |secs| mock_activity(secs, 20);
+        let stage = |secs: u64| at(secs)["in_flight"]["stage"].as_str().unwrap().to_string();
+        assert_eq!(stage(0), "judge");
+        assert!(at(0)["in_flight"]["bytes_total"].is_null());
+        assert_eq!(at(1)["in_flight"]["stage"].as_str(), Some("judge"), "两秒一拍");
+        assert_eq!(stage(2), "download");
+        assert_eq!(at(2)["in_flight"]["bytes_done"].as_u64(), Some(1_050_000));
+        assert_eq!(at(4)["in_flight"]["bytes_done"].as_u64(), Some(2_604_000));
+        assert_eq!(at(6)["in_flight"]["bytes_done"].as_u64(), Some(3_990_000));
+        assert_eq!(stage(8), "verify");
+        assert_eq!(stage(10), "swap");
+        assert_eq!(stage(12), "judge");
+        assert_ne!(at(0)["in_flight"]["sesno"].as_u64(), at(12)["in_flight"]["sesno"].as_u64());
+        let inc = |secs: u64| at(secs)["landed"][0]["increment"]["state"].as_str().unwrap().to_string();
+        assert_eq!((inc(0), inc(4), inc(8), inc(12)), ("queued".to_string(), "running".into(), "done".into(), "queued".into()));
+        assert_eq!(at(12)["landed"][0]["sesno"].as_u64(), at(0)["in_flight"]["sesno"].as_u64(), "换完的那一笔下一圈出现在落盘顶部");
+        let published = at(0)["published"].as_array().unwrap().clone();
+        assert_eq!(published.len(), 2);
+        assert!(published.iter().all(|p| p["diff"]["inserted"].is_number() && p["diff"]["modified"].is_number()));
+        assert!(at(0)["landed"].as_array().is_some_and(|rows| rows.len() >= 3));
+        assert_eq!(at(0)["location"].as_str(), Some("ding-scb"));
+        let short = mock_activity(0, 1);
+        assert_eq!((short["published"].as_array().unwrap().len(), short["landed"].as_array().unwrap().len()), (1, 1));
     }
 
     #[test]

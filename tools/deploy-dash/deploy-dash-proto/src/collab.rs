@@ -1,4 +1,4 @@
-//! 异地协同（规范 046 第 8.3 节）：能力名、路径、组定义和机器级 broker 的类型。
+//! 异地协同（规范 046 第 8.3 节，规范 047 的实况）：能力名、路径、组定义和机器级 broker 的类型。
 //!
 //! 后端正文不在这里复制，转发应答用 [`CollabForward`] 包一层，`data` 是后端 JSON 原样。
 //! 秘密（broker 口令、共享密钥）不进这些类型的持久形状：组定义和 broker 账里都没有。
@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 
 /// 代理有 `/v1/collab/*`（含组定义）。每个站点的 `/v1/info` 都报。有它不代表后端支持。
 pub const CAP_COLLAB: &str = "collab.v1";
+/// 代理有 `GET /v1/collab/activity`。每个站点的 `/v1/info` 都报，不进只对默认站点开放的那一组。有它不代表后端支持。
+pub const CAP_COLLAB_ACTIVITY: &str = "collab.activity.v1";
+/// `GET /v1/collab/activity`（带站点是 `/v1/sites/<名字>/collab/activity`）。查询串原样转发。
+pub const COLLAB_ACTIVITY: &str = "/v1/collab/activity";
 /// 代理有 `/v1/broker/*`。机器级：只在默认站点的 `/v1/info` 报。装没装看 `installed`。
 pub const CAP_BROKER: &str = "broker.v1";
 

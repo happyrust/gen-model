@@ -216,6 +216,7 @@ async fn info_reports_collab_and_sites_carry_the_project_code() {
     let addr = h.local_addr();
     let info: proto::AgentInfo = get(addr, "/v1/info").await.json();
     assert!(info.caps.iter().any(|c| c == proto::CAP_COLLAB), "{:?}", info.caps);
+    assert!(info.caps.iter().any(|c| c == proto::CAP_COLLAB_ACTIVITY), "{:?}", info.caps);
     assert!(info.caps.iter().any(|c| c == proto::CAP_BROKER), "{:?}", info.caps);
     let list: proto::SiteList = get(addr, "/v1/sites").await.json();
     assert_eq!(list.sites[0].code, "1516");
@@ -456,6 +457,57 @@ async fn a_silent_backend_times_out_as_bad_gateway() {
     assert!(resp.body.contains("超时"), "{}", resp.body);
     assert!(started.elapsed() < Duration::from_secs(20), "peers 的超时是 10 秒，实际 {:?}", started.elapsed());
     hang.abort();
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn activity_forwards_recent_and_maps_a_missing_route_without_audit() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let root = temp_root("activity");
+    let (h, _) = start_scripted(&root, port, true).await;
+    let addr = h.local_addr();
+    let audit_path = root.join("logs").join("gui").join("agent-audit.jsonl");
+    let before = std::fs::read_to_string(&audit_path).unwrap_or_default();
+
+    let body = r#"{"generated_at":"2026-11-24T07:52:08Z","location":"ding-scb","queued":0,"in_flight":null,"published":[],"landed":[]}"#;
+    let server = once(&listener, 200, body);
+    let client = get(addr, "/v1/collab/activity?recent=10");
+    let (req, resp) = tokio::join!(server, client);
+    assert!(req.starts_with("GET /api/v1/collab/activity?recent=10 "), "假后端看到：{req}");
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    let env: proto::CollabForward<serde_json::Value> = resp.json();
+    assert_eq!(env.schema, 1);
+    assert!(env.data.get("in_flight").is_some() && env.data.get("published").is_some() && env.data.get("landed").is_some(), "{}", resp.body);
+
+    let server = once(&listener, 404, r#"{"code":"not_found","message":"no"}"#);
+    let client = get(addr, "/v1/collab/activity");
+    let (_req, resp) = tokio::join!(server, client);
+    assert_eq!((resp.status, resp.error().as_str()), (501, proto::error_code::COLLAB_UNSUPPORTED), "{}", resp.body);
+
+    let after = std::fs::read_to_string(&audit_path).unwrap_or_default();
+    assert_eq!(before, after, "GET /v1/collab/activity 不记审计");
+    h.shutdown().await;
+    drop(listener);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mock_activity_returns_in_flight_published_and_landed() {
+    let root = temp_root("activity-mock");
+    let h = start_mock(&root).await;
+    let resp = get(h.local_addr(), "/v1/collab/activity").await;
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    let env: proto::CollabForward<serde_json::Value> = resp.json();
+    for key in ["in_flight", "published", "landed"] {
+        assert!(env.data.get(key).is_some(), "{key} 缺失：{}", resp.body);
+    }
+    assert!(env.data["in_flight"].is_object(), "{}", resp.body);
+    let stage = env.data["in_flight"]["stage"].as_str().unwrap_or("");
+    assert!(matches!(stage, "judge" | "download" | "verify" | "swap"), "{stage}");
+    assert!(env.data["published"].as_array().is_some_and(|rows| rows.len() >= 2 && rows.iter().all(|p| p.get("diff").is_some())), "{}", resp.body);
+    assert!(env.data["landed"].as_array().is_some_and(|rows| !rows.is_empty()), "{}", resp.body);
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
