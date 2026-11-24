@@ -95,6 +95,13 @@ fn format_opt_f32(value: Option<f32>) -> String {
     }
 }
 
+fn format_opt_u32(value: Option<u32>) -> String {
+    match value {
+        Some(v) => v.to_string(),
+        None => "NONE".to_string(),
+    }
+}
+
 fn build_anchor_statement_blocks(
     model: &ResidentRoomModel,
     hierarchy: RoomHierarchy,
@@ -139,8 +146,10 @@ fn build_anchor_statement_blocks(
             None => (None, None),
         };
         let panel_id = record_id_of(panel);
+        let panel_dbnum = crate::data_interface::refno_route::refno_dbnum(panel.refno());
         statements.push(format!(
             "UPSERT room_panel_anchor:⟨{}⟩ SET \
+             dbnum = {}, \
              panel_refno = '{}', \
              room_refno = '{}', \
              room_name = '{}', \
@@ -150,6 +159,7 @@ fn build_anchor_statement_blocks(
              max_z = {}, \
              generation = '{}';",
             escape_surql_str(&panel_id),
+            format_opt_u32(panel_dbnum),
             escape_surql_str(&panel.to_string()),
             escape_surql_str(&room_refno.to_string()),
             escape_surql_str(room_name),
@@ -535,8 +545,8 @@ mod tests {
                 "SELECT count() AS count FROM pe GROUP ALL; \
                  SELECT count() AS count FROM inst_relate GROUP ALL; \
                  SELECT count() AS count FROM room_panel_relate GROUP ALL; \
-                 SELECT room_code, min_z, max_z FROM ONLY room_panel_anchor:⟨24381_101⟩; \
-                 SELECT room_code, min_z, max_z FROM ONLY room_panel_anchor:⟨24381_102⟩;",
+                 SELECT dbnum, room_code, min_z, max_z FROM ONLY room_panel_anchor:⟨24381_101⟩; \
+                 SELECT dbnum, room_code, min_z, max_z FROM ONLY room_panel_anchor:⟨24381_102⟩;",
             )
             .await
             .unwrap()
@@ -551,10 +561,12 @@ mod tests {
         assert_eq!(inst_n.first().map_or(0, |r| r.count), 0);
         assert_eq!(rel_n.first().map_or(0, |r| r.count), 2);
         let anchor_a = anchor_a.expect("panel_a anchor exists");
+        assert_eq!(anchor_a["dbnum"], 7997);
         assert_eq!(anchor_a["room_code"], "1RX-R144");
         assert_eq!(anchor_a["min_z"], -20.0);
         assert_eq!(anchor_a["max_z"], 2705.0);
         let anchor_b = anchor_b.expect("missing-geom panel_b still gets room_code anchor");
+        assert_eq!(anchor_b["dbnum"], 7997);
         assert_eq!(anchor_b["room_code"], "1RX-R144");
         assert!(anchor_b["min_z"].is_null());
 
