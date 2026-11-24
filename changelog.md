@@ -281,6 +281,70 @@
   `cargo check` 通过；plant-ui `cargo test -p rs-plant -p plant-ui -p plant-ui-data` 608 过 / 0 失败 / 16 忽略、wasm32 `cargo check` 通过。
 
 ## 0.1.50 — 2026-11-20
+### 增量规划刚体便宜路：补齐 Core3D `EVALAT`（`0x1022C679`）强制重建排除名词 `POHE` / `POLYHE` / `FLRLAY` / `STRTWR` / `AID*`（GitHub #330）
+
+- **为什么**：Core3D `change/EVALAT`（`0x1022C679`）在进入 `UPGRPH` 的 `P23` 名单之前，另对入口 13 类（除 `P23` 与属主消费开孔外的 `FLRLAY`、`STRTWR`、`AIDLIN`/`AIDARC`/`AIDCIR`/`AIDPOI`/`AIDTEX` 及其组容器 `AIDGRO`）及中部多面体 `POHE`（`636109`，及同族现代多面体 `POLYHE`）强制走 `cls=4` 整件重建、禁走刚体便宜路。此前 `window_root_plan.rs::anchor_noun_exclusion` 未覆盖这批名词，`0.1.46` 实机已在 `D2-pohe-move`、`D2-polyhe-move`、`D2-strtwr-move`、`D2-aidgro-move` 四例上复现误走 `kind=transform`（GitHub #330）。
+- **改**：
+  - `src/data_interface/window_root_plan.rs`：新增 `EVALAT_FORCE_REBUILD_NOUNS`（`POHE`、`POLYHE`、`FLRLAY`、`STRTWR`、`AIDGRO`、`AIDLIN`、`AIDARC`、`AIDCIR`、`AIDPOI`、`AIDTEX`）与 `is_evalat_force_rebuild_noun`，在 `anchor_noun_exclusion` 中拒绝其走刚体前移（回执理由带 `0x1022C679, #330`）；保留非 P23 正向对照 `HANDRA` 走 `transform` 与既有 `PLOPEN`/`WLOPEN`/`BPOPEN` 属主消费口径；新增单测 `evalat_force_rebuild_nouns_never_qualify_for_rigid_motion_while_handra_passes`。
+- **验证**：
+  - L0 单测：`window_root_plan::tests::`（非 live）→ **50 passed / 0 failed**（0.02s）；
+  - L2 实测（隔离程序 `aios-database-330.exe` + `increment_replay-nondesi.exe` + `shadow-ams-nondesi`，`AIOS_REPLAY_STRICT_KEYS=1`）：
+    - `t5-330-p2-pohe-verify`（`D2-pohe-move` + `D2-pohe-vertex-move` + **5 态 E3D 3.1 RVM `02/04/06/08/10`**）：**PASS**（358.9s；`1175/1178` `POHE` 平移精准走 `regen`、`aabb_shift=[±500,0,0]`，全 5 态 RVM 对拍通过，还原逐行相等）；
+    - `t5-330-p3-polyhe-verify`（`D2-polyhe-move`，`1203→1204→1207`）：**PASS**（216.1s；`POLYHE` 平移精准走 `regen`、`aabb_shift=[±500,0,0]`，还原与 `1203` 逐行相等）；
+    - `t5-330-p4-strtwr-aidgro-verify`（`D2-strtwr-move` + `D2-aidgro-move` + `D2-handra-move` + `1198` teardown）：**PASS**（311.2s；`STRTWR` 与 `AIDGRO` 均在规划层命中 `transform=0` + `0x1022C679, #330` 并走 `regen`，正向对照 `HANDRA` 保持 `transform=2 (anchors=2) rejected=0` 不误杀）。
+
+### 增量规划级联：设计引用（`POSREF`）命中的下游 `CWBRAN` / `EQUI` 二次传播至电缆端点/路由级联（GitHub #333）
+
+- **为什么**：`window_root_plan.rs` 此前将 `DesignReferenceCascade`（`POSREF` 等）与 `CableEndpointCascade`（规则 E `CWBRAN` 路由 / 规则 F `EQUI/ELCONN` 端点）完全并行执行且互不传递结果。当用户仅移动上游桥架路径点 `POINTR`（如 `D9-cwbran-rpath-move` 的 `PR-SRC2 24384/33605 +300 U`）时，`DesignReferenceCascade` 通过 `POSREF` 准确命中下游 `RN-DST2` 所属 `CWBRAN-DST (24384/33611)`，但该下游 `CWBRAN` 不在窗口账本里、未进入 `CableEndpointCascade`，导致经 `EXTGEO.ENDREF → RN-DST2` 挂在 `CWBRAN-DST` 上的跨区电缆 `CABLE (24384/33618)` 漏重建（GitHub #333）。
+- **改**：
+  - `src/data_interface/cable_endpoint.rs`：新增纯函数 `secondary_sources_from_roots`（从 `DesignReferenceCascade::referrer_roots` 提取落到 `CWBRAN` 的 `Rule::Route` 二次源与落到 `EQUI`/`ELCONN` 的 `Rule::Endpoint` 二次源并沿 `owners` 展开子孙覆盖 `ELCONN`）、`with_foreign_members_for_sources` 及 `CableEndpointCascade::absorb`；新增 2 项单测；
+  - `src/data_interface/window_root_plan.rs`：`std::thread::scope` 汇合三路级联后，当 `cable_on && design_on && !design_reference.referrer_roots.is_empty()` 且提取到二次源时补跑一次 `CableEndpointCascade::from_sources`（含跨库交接）并 `absorb` 合并进 `cable_endpoint`；无 `CWBRAN`/`EQUI` 命中时零 I/O。
+- **验证**：
+  - L0 单测：`cable_endpoint::tests::` + `window_root_plan::tests::` → 非 live **62 passed / 0 failed**（0.02s）+ 真库 live **4/4 passed**（`live_zdj7200`、`live_aps`、`live_ams8000`、`live_existing_windows`），合计 **66 passed / 0 failed**；
+  - L2 实测（`increment_replay-nondesi.exe` + `shadow-ams-nondesi`，`AIOS_REPLAY_STRICT_KEYS=1`）：
+    - `t5-d9-cwbran-verify`（`D9-cwbran-rpath-move`，`1174→1180`）：修前主线 `aios-database-e3d89.exe` 在 `1175` 复现红（`touched=2`，漏 `24384/33618`）；修后 `aios-database-d9-333.exe` **PASS**（265.1s，`1175` 与 `1178` 均 `touched=3` 拉齐 `24384/33602`、`24384/33611`、`24384/33618` 走 `regen`，4 个记账尾会话 `unit_count=0`，还原后与 `1174` 逐行相等）；
+    - `t5-d9-w2-merged-verify`（`W2-cwbran-roundtrip-merged`，`1174→1180` 并窗净抵消）：**PASS**（145.7s）；
+    - `t5-329-d10-verify`（`D10-zone-move-cable-posref`，`#329`）：**PASS**（144.5s，零回归）。
+
+### L2 增量回放框架：支持非 DESI 伙伴库（`Companion::non_desi`）演进与 `hold_primary` 完整目录级联/行对拍/RVM 断言
+
+- **为什么**：此前 `tests/increment_replay` 将全部 `companions` 无条件并入 `watch_dbnums` 并在 `init` 等待 DESI 三水位，导致无法在 L2 回放中驱动非 DESI 目录库（如 CATA `db5052`）推进以验收 `CT-C1`（目录真变化）、`CT-C4`（非 DESI 孤立目录变更）与 `CT-W2`（目录并窗净抵消）；同时 `hold_primary` 分支未串起目录对账（`expect_catalogue_stamp_only` / `expect_catalogue_out_of_scope_behind`）、级联任务（`companion_tasks`）、行对拍（`records_equal_to_step`）与 E3D RVM 表面对拍。
+- **改**：
+  - `tests/increment_replay/case.rs`：`Companion` 新增 `non_desi: bool`（默认 `false`）；`watch_list` 跳过 `non_desi` 伙伴库；`check_companions` 禁止 `expect_in_sync` 点名 `non_desi` 伙伴库，允许 `hold_primary` 步上的 `companion_tasks` 核对主库收到的目录级联任务；
+  - `tests/increment_replay/assertions.rs`：将 `assert_catalogue_reconcile` 与 `check_rvm_compare` 抽成共享函数供 `assert_step` 与 `hold_primary` 共用；
+  - `tests/increment_replay/main.rs`：`init` 跳过 `non_desi` 伙伴库的 DESI 三水位等待；将 `tasks_before` 与 `mark_log` 提至推伙伴库文件之前消除监听器抢跑竞态；`hold_primary` 分支串联目录对账、级联任务、行对拍、`rvm_compare` 与 `stash_after`；新增 2 项单测并同步 `cases_without_companions_keep_the_single_dbnum_shape` 兼容单库 `hold_primary` 用例。
+- **验证**：
+  - 离线单测：`increment_replay-nondesi.exe --skip replay_cases_land_in_sync_and_match_their_expectations` → **10 passed / 0 failed**（0.01s）；
+  - L2 实测（`AIOS_REPLAY_STRICT_KEYS=1` + `shadow-ams-nondesi`）：在主线 `aios-database-e3d89.exe` 上打通 `t5-nondesi-c4-verify`（PASS，111.8s）与 `t5-cata-c1-w2-merged`（PASS，116.6s），并在 `t5-cata-c1-verify` 捕获目录前移后 `GENERATION_INPUT_CACHE` 复用陈旧 `DbSet` 的实质缺陷；配合修复版 `aios-database-catacache.exe` 三链全绿：`t5-cata-c1-verify`（121.8s，三态 E3D 3.1 RVM L4 `p95 ≤ 0.004 mm / Hausdorff ≤ 0.016 mm`）、`t5-nondesi-c4-verify`（120.5s）、`t5-cata-c1-w2-merged`（123.5s）。
+
+## 未发布（分支 `fix/durable-hydrate-multi-root-epoch`，2026-11-21）
+
+### 修复同库多根批量回读自抬 `commit_epochs` 导致第 2+ 根必然误回退
+
+- **为什么**：冷缓存（整库初始化或重启后）下同一窗口命中的同一库多根（含嵌套根）进入刚体前移或单元级发布时，`durable_root_hydrate::load_on` 对所有根拍下同一个 `observed_epoch = E`；随后 `install_armed` 逐根调 `ModelMemoryStore::restore_root` 装入内存，第 1 根经 `state.insert` 抬高了该库的 `commit_epochs`，导致同批第 2 根及之后的所有根在比对 `commit_epochs != E` 时必然失败，误报 `durable hydrate failed: projection epoch changed while reading root ...` 并被迫退回 `unit` / `regen`。这正是 `ams8000-room-structure-chain@1925`（`24384/103786 + 103787`）与 `t4-room-panel-xdb@661`（`24382/1895 + 1896`）第 2 根在冷缓存首窗双双掉出 `transform` 的根因。
+- **改**：
+  - `src/fast_model/model_memory_store.rs`：`restore_root` 改为返回 `Option<u64>`（装入成功后返回推进后的当前库纪元，纪元不符返 `None`）。
+  - `src/fast_model/durable_root_hydrate.rs`：`install_armed` / `install_one` 按库记录 `(起点纪元, 本批推进后的当前纪元)`，同起点纪元的后续根接续比对新纪元；外部并发真实提交仍打破纪元并照旧拒绝陈旧镜像；补齐多根/嵌套根同库批量装入与并发提交拒旧 2 项单测。
+- **验证**：
+  - L0 单测：`cargo test --offline --lib -- durable_root_hydrate`（8 passed / 0 failed，0.47s）、`cargo test --offline --lib -- model_memory_store::tests::`（45 passed / 0 failed，1.56s）。
+  - L2 实测（隔离程序 `aios-database-hydratefix.exe` + `increment_replay-96a8c4d57.exe`）：
+    - `t4-room-panel-xdb`（PASS，237.7s）：`step → 661` 双嵌套根 `24382/1895` 与 `24382/1896` 均直接走成 `kind=transform` 零回退；
+    - `ams8000-room-structure-chain-both-transform`（PASS，646.5s）：`step → 1925` 双嵌套根 `24384/103786` 与 `24384/103787` 均直接走成 `kind=transform`（`units` 段耗时 `407ms → 318ms`），全 6 步及 `@1925`（236/236/4567）、`@1933`（236/236/4567）、`@1941`（234/234/4566）三处三张房间表均与全新初始化逐行相等。注：主工作区未跟踪用例 `tests/increment_replay/cases/ams8000-room-structure-chain.json` 的 `step 1925` 当初按旧 bug 行为写死了 `103787: "regen"`，合入本修复时需同步改为 `"transform"`。
+
+## 未发布（分支 `fix/room-debt-sweep-targeted-153`，2026-11-21）
+
+### 跨库房间欠账清扫器升级为定向重算（#153 方案 S）
+
+- **为什么**：`debt_sweep`（`b3919c13a`）解决了跨库房间成员在目标库无新会话时长期陈旧的问题，但每拍仍对欠账库执行整库重算（`whole_library`）；在 `D8-room-panel-xdb` 与 `D8-room-rename-xdb` 实测中，`7998` 已精准反查并停放 1 个跨库元素给 `8000`，清扫器却重算了 `8000` 全部 756 根（单步 20–30 秒）。
+- **改**：
+  - `src/data_interface/room_recompute.rs`：抽出与任务路径共用的定向重算核心 `recompute_targeted_for_library`、统一盖章入口 `stamp_dbnum_room_generation` 及清扫准入纯函数 `plan_debt_sweep_scope`（复用 `scope_for_task` 准入链与 `unaccounted_stray_generations` 护栏，停放段优先、换代段次之、链断或定不了自动退整库）；`sweep_once` 切至 `recompute_dbnum_room_edges_for_debt_sweep`，盖章成功后仅按快照清消费过的停放段（`clear_consumed`）；`/health.room_build.debt_sweep.last_swept` 如实报告 `scope: "targeted"` / `recomputed_roots` / `elapsed_ms`，任务表记 `scope: "dbnum_targeted"`；新增 3 项方案 S 单测与源码钉。
+  - `src/data_interface/batch_worker.rs`：`run_targeted_room_recompute` 瘦身为委托 `recompute_targeted_for_library` 的薄壳，同步更新 2 条源码钉。
+- **验证**：
+  - L0 单测：`cargo test --offline --lib -- room`（297 passed / 0 failed / 11 ignored，含 11 项 `debt_sweep_*` 与全部 `room_rebuild_regression_tests`）、`cargo test --offline --lib -- batch_worker::tests::`（83 passed / 0 failed）。
+  - L2 实测回放 + 双步三张房间表全新初始化逐行对拍（`AIOS_REPLAY_STRICT_KEYS=1`）：
+    - `t4-room-panel-xdb-fresh`（PASS，451.6s）：`dbnum=8000` 清扫由 `756 根 / 19,989 ms & 30,170 ms` 降至 `1 根 / 38 ms & 31 ms`（提速 526× / 973×），`@661`（236/236/4578）与 `@663`（236/236/4579）三表与全新初始化逐行相等；
+    - `t4-room-rename-xdb-fresh`（PASS，438.3s）：`dbnum=8000` 清扫由 `756 根 / 22,755 ms & 26,736 ms` 降至 `1 根 / 23 ms & 36 ms`（提速 989× / 743×），`@665`（235/235/4578）与 `@667`（236/236/4579）三表与全新初始化逐行相等；
+    - `ams8000-equi-room-cross`（PASS，315.3s）：单库跨房位移、953 根整库重建逐边对拍与预算门（ok 3 / warn 1 / fail 0）零回归。
 
 ### 增量规划元数据门：接入 `UdaCatalog` 按 `UTYP` 放行非数值型 UDA 归入 `UnreadAttribute`，配合 `e3d-model` 顺序无关快筛清零 UDA 过度重建（GitHub #331）
 
