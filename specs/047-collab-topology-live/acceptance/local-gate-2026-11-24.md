@@ -17,7 +17,7 @@
 4. **后端中继与控制面测试（经 `with-build-lock.ps1`）**：
    - `cargo test --lib relay::activity`：3/3 通过（阶段序列化、`InFlightGuard` 槽位保护、字节进度单调性）。
    - `cargo test --lib relay::cba::tests`：7/7 通过（含 `clone_progress_counts_are_monotonic_and_capped` 与 `clone_reports_source_progress_up_to_the_archive_size`）。
-   - `cargo test --lib web_service::collab::tests`：19/19 通过（含 `activity_rejects_non_loopback`、`activity_rejects_recent_outside_1_to_50`、`activity_without_sqlite_is_empty`、`activity_reports_inflight_published_and_landed`、`dbnum_reads_the_first_number_and_increment_matching_follows_the_spec`）。
+   - `cargo test --lib web_service::collab::tests`：20/20 通过（含 `activity_rejects_non_loopback`、`activity_rejects_recent_outside_1_to_50`、`activity_without_sqlite_is_empty`、`activity_reports_inflight_published_and_landed`、`dbnum_reads_the_first_number_and_increment_matching_follows_the_spec`、`activity_http_large_archive_clone_records_at_least_three_monotonic_percentages`）。
 
 ## 2. 成功标准（SC-1 – SC-10）对照
 
@@ -25,7 +25,7 @@
 |---|---|---|
 | SC-1 | 发布方提交新会话后，面板在 5 秒内出现这次同步 | 通过（拓扑视图每 2 秒轮询 `activity`，`liveMerge` 即时合成发布与在途批次） |
 | SC-2 | 阶段顺序正确、不回退；小文件没抓到在途时也完整重放一遍 | 通过（`web-unit.js` 验证乱序快照下阶段与百分比单调不回退；未抓到在途直接 `landed` 时 `liveEvents` 补齐 `publish,broadcast,download,landed` 四步重放） |
-| SC-3 | 大文件全量下载期间百分比单调上升 | 通过（`relay::cba::tests::clone_reports_source_progress_up_to_the_archive_size` 与 `relay::activity::tests::bytes_only_move_forward_for_the_active_inbox` 验证） |
+| SC-3 | 大文件全量下载期间百分比单调上升 | 通过（`web_service::collab::tests::activity_http_large_archive_clone_records_at_least_three_monotonic_percentages`、`relay::cba::tests::clone_reports_source_progress_up_to_the_archive_size` 验证 512 KiB 多块真实 HTTP 下载期间百分比单调上升且至少出现 3 个不同值） |
 | SC-4 | 增量任务入队后节点活动行显示其状态并能跳到该任务 | 通过（`web_service::collab::tests` 与 `web-unit.js` 验证 `TaskRegistry` 关联及 `go-task` 跳转） |
 | SC-5 | 老后端或老代理下页面不报错，按降级规则显示并给出一行说明 | 通过（`liveFallback` 单测验证缺失 `collab.activity.v1` 时退回 `inbox` 摘要并输出降级说明） |
 | SC-6 | `activity` 非回环来源回 403；哨兵秘密在应答里命中 0 次且无 `t=` | 通过（`activity_rejects_non_loopback`、`activity_reports_inflight_published_and_landed` 与 `liveFallback` 单测验证） |
