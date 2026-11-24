@@ -86,8 +86,9 @@ const v = computed(() => {
   return { name, main: vm.main as string, fullTip, acts, sub, upOff };
 });
 
-// 点标签：打开「版本与升级」弹窗（M4）
+// 点标签：打开「版本与升级」弹窗（M4）。置灰的（拿不到状态时）点了不动
 function openUpgrade(): void {
+  if (v.value.upOff) return;
   ui.notYet('M4', '版本与升级');
 }
 </script>

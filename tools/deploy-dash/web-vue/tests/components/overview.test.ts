@@ -268,6 +268,17 @@ describe('版本格：常态、对比新版本、版本一致、较旧候选包�
     const b = w.find('button.ver-up-btn');
     expect([b.attributes('data-up'), b.attributes('aria-disabled'), b.attributes('data-tip')].join(' | ')).toBe('backend | true | 需要访问令牌');
   });
+  // 旧单测「i-init.js 对 aria-disabled="true" 的 [data-up] 点击做拦截」查的是源码里有没有那一行，这里查点了以后的行为
+  it('置灰的版本标签（aria-disabled）点了不动；没置灰的点了有交代（弹窗在 M4 做）', async () => {
+    const s = { name: 'backend', title: '后端', pid: 0, state: 'stopped', version: '' };
+    const v = { installed: { exists: false, version: '' }, backup: { exists: false } };
+    const off = show(ServiceVersionCell, (st) => { seed(st.status, { services: [s] }); st.status.needsToken = true; st.upgrade.svcVersions = { backend: v }; }, { s });
+    await off.w.find('[data-up]').trigger('click');
+    const on = show(ServiceVersionCell, (st) => { seed(st.status, { services: [s] }); st.upgrade.svcVersions = { backend: v }; }, { s });
+    await on.w.find('[data-up]').trigger('click');
+    expect([off.w.find('[data-up]').attributes('aria-disabled'), off.ui.toasts.length, on.w.find('[data-up]').attributes('aria-disabled') || '没置灰', on.ui.toasts.map((t) => t.text).join()].join(' | '))
+      .toBe('true | 0 | 没置灰 | 「版本与升级」在新页面里还没做（M4）');
+  });
   it('不给版本信息和对比（看着别的站点）：只写运行版本，没有升级、回滚、对比的标签', () => {
     const w = cell({ name: 'backend', title: '后端', pid: 70336, state: 'ok', version: '0.1.46' }, { site: 'PLANT-B' });
     expect([w.find('.ver-main').text(), w.find('[data-up]').exists(), w.find('.ver-badge').exists(), w.find('.ver-up-btn').exists()].join(' | ')).toBe('0.1.46 | false | false | false');
