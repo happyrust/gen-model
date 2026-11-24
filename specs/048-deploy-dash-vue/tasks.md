@@ -51,7 +51,7 @@
 
 ## M2 概览与日志、增量任务、任务记录（看板 CT-4 到 CT-11）
 
-- [ ] T201 在旧页面上补走查：增量任务页、日志的来源和级别筛选、任务输出（`tests/walk-overview.json`），更新基线
+- [x] T201 在旧页面上补走查：增量任务页、日志的来源和级别筛选、任务输出（`tests/walk-overview.json`），更新基线。实际做的比这句多：概览首屏、四张卡、服务表和行菜单、日志、增量任务页、自检和任务记录、现场故障、都停着、一键启动、强行停止，47 条断言；旧页面两遍都是 47/47。同时加了结构对拍（`dom` 操作、`tests/dom-diff.js`、`walk-verdict.js` 第五项）
 - [ ] T202 `src/domain/status.js`、`queue.js` 手写段：本里程碑要用的改签名函数（`histNote`、`tickCells`、`diskTrend`、`noteStateSince`、`waitingMs`、`serviceWebUrl`、`plantUiLinks`、`hasWatchdogCap` 等）
 - [ ] T203 `src/stores/statusStore.ts` 补全：15 分钟历史（sessionStorage）、问题与首屏结论、通知、任务盯守与自检结论、服务动作（启停重启、打开网页）、增量同步开关、服务守护
 - [ ] T204 [P] `src/stores/logStore.ts`：日志缓冲（800 行）、来源、级别、关键字、增量游标、跟随滚动
