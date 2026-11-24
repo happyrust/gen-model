@@ -86,17 +86,17 @@
 
 | # | 断言 | 类别 | 涉及的非照搬函数 | 去向 | 状态 |
 |---:|---|---|---|---|---|
-| 21 | plantUiLinks rs-server 起好了：plant-ui 指它 | 改签名 | `plantUiLinks` `safeUrl` |  | 未处置 |
-| 22 | plantUiLinks rs-server 起好了：后端另列 | 改签名* | `plantUiLinks` `safeUrl` |  | 未处置 |
-| 23 | plantUiLinks rs-server 起好了：不带原因 | 改签名* | `plantUiLinks` `safeUrl` |  | 未处置 |
-| 24 | plantUiLinks rs-server 没起好：plant-ui 置灰 | 改签名 | `plantUiLinks` `safeUrl` |  | 未处置 |
-| 25 | plantUiLinks rs-server 等库版本：说原因 | 改签名* | `plantUiLinks` `safeUrl` |  | 未处置 |
-| 26 | plantUiLinks rs-server 没起好：后端界面照样给 | 改签名* | `plantUiLinks` `safeUrl` |  | 未处置 |
-| 27 | plantUiLinks rs-server 没在跑：说原因 | 改签名 | `plantUiLinks` `safeUrl` |  | 未处置 |
-| 28 | plantUiLinks rs-server 异常：说原因 | 改签名 | `plantUiLinks` `safeUrl` |  | 未处置 |
-| 29 | plantUiLinks rs-server 没启用：plant-ui 指后端 | 改签名 | `plantUiLinks` |  | 未处置 |
-| 30 | plantUiLinks rs-server 地址不安全：退回后端 | 改签名 | `plantUiLinks` `safeUrl` |  | 未处置 |
-| 31 | plantUiLinks 没有状态 | 改签名 | `plantUiLinks` |  | 未处置 |
+| 21 | plantUiLinks rs-server 起好了：plant-ui 指它 | 改签名 | `plantUiLinks` `safeUrl` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 22 | plantUiLinks rs-server 起好了：后端另列 | 改签名* | `plantUiLinks` `safeUrl` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 23 | plantUiLinks rs-server 起好了：不带原因 | 改签名* | `plantUiLinks` `safeUrl` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 24 | plantUiLinks rs-server 没起好：plant-ui 置灰 | 改签名 | `plantUiLinks` `safeUrl` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 25 | plantUiLinks rs-server 等库版本：说原因 | 改签名* | `plantUiLinks` `safeUrl` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 26 | plantUiLinks rs-server 没起好：后端界面照样给 | 改签名* | `plantUiLinks` `safeUrl` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 27 | plantUiLinks rs-server 没在跑：说原因 | 改签名 | `plantUiLinks` `safeUrl` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 28 | plantUiLinks rs-server 异常：说原因 | 改签名 | `plantUiLinks` `safeUrl` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 29 | plantUiLinks rs-server 没启用：plant-ui 指后端 | 改签名 | `plantUiLinks` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 30 | plantUiLinks rs-server 地址不安全：退回后端 | 改签名 | `plantUiLinks` `safeUrl` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 31 | plantUiLinks 没有状态 | 改签名 | `plantUiLinks` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
 
 ## 段 5（M2）后端有应答、只是连不上数据库（Spec 043）：原因短语，以及该写「后端连不上数据库」的判断
 
@@ -108,11 +108,11 @@
 | 33 | backendNoDb 后端连不上数据库 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 34 | backendNoDb 别的检查没通过不算 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 35 | backendNoDb 没有状态 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 36 | startedPlantUiAct 全部启动做成：给按钮 | 改写 | `startedPlantUiAct` `safeUrl` |  | 未处置 |
-| 37 | startedPlantUiAct 单独起 rs-server：给按钮 | 改写 | `startedPlantUiAct` `safeUrl` |  | 未处置 |
-| 38 | startedPlantUiAct 单独起后端：不给 | 改写 | `startedPlantUiAct` |  | 未处置 |
-| 39 | startedPlantUiAct 停止：不给 | 改写 | `startedPlantUiAct` |  | 未处置 |
-| 40 | startedPlantUiAct 没启用 rs-server：不给 | 改写 | `startedPlantUiAct` |  | 未处置 |
+| 36 | startedPlantUiAct 全部启动做成：给按钮 | 改写 | `startedPlantUiAct` `safeUrl` | `web-vue/tests/stores/jobsStore.test.ts`（同名用例） | 已移植 |
+| 37 | startedPlantUiAct 单独起 rs-server：给按钮 | 改写 | `startedPlantUiAct` `safeUrl` | `web-vue/tests/stores/jobsStore.test.ts`（同名用例） | 已移植 |
+| 38 | startedPlantUiAct 单独起后端：不给 | 改写 | `startedPlantUiAct` | `web-vue/tests/stores/jobsStore.test.ts`（同名用例） | 已移植 |
+| 39 | startedPlantUiAct 停止：不给 | 改写 | `startedPlantUiAct` | `web-vue/tests/stores/jobsStore.test.ts`（同名用例） | 已移植 |
+| 40 | startedPlantUiAct 没启用 rs-server：不给 | 改写 | `startedPlantUiAct` | `web-vue/tests/stores/jobsStore.test.ts`（同名用例） | 已移植 |
 
 ## 段 6（M2）单击「启动 rs-server」自动打开 plant-ui
 
@@ -127,27 +127,27 @@
 | 45 | plantUiAutoOpenBlocker 从别的机器上打开的面板 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 46 | plantUiAutoOpenBlocker 看的是另一台服务器 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 47 | plantUiAutoOpenBlocker 服务器地址读不懂 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 48 | plantUiAfterStart 做成了：导到 rs-server | 改签名 | `plantUiAfterStart` `safeUrl` |  | 未处置 |
-| 49 | plantUiAfterStart 没做成：不导 | 改签名 | `plantUiAfterStart` |  | 未处置 |
-| 50 | plantUiAfterStart 没做成：说原因 | 改签名 | `plantUiAfterStart` |  | 未处置 |
-| 51 | plantUiAfterStart 被拒：说原因 | 改签名 | `plantUiAfterStart` |  | 未处置 |
-| 52 | plantUiAfterStart 已取消：说原因 | 改签名 | `plantUiAfterStart` |  | 未处置 |
-| 53 | plantUiAfterStart 地址不安全：不导 | 改签名 | `plantUiAfterStart` `safeUrl` |  | 未处置 |
+| 48 | plantUiAfterStart 做成了：导到 rs-server | 改签名 | `plantUiAfterStart` `safeUrl` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 49 | plantUiAfterStart 没做成：不导 | 改签名 | `plantUiAfterStart` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 50 | plantUiAfterStart 没做成：说原因 | 改签名 | `plantUiAfterStart` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 51 | plantUiAfterStart 被拒：说原因 | 改签名 | `plantUiAfterStart` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 52 | plantUiAfterStart 已取消：说原因 | 改签名 | `plantUiAfterStart` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 53 | plantUiAfterStart 地址不安全：不导 | 改签名 | `plantUiAfterStart` `safeUrl` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
 | 54 | withPlantUiNote 没有说明：原样 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 55 | withPlantUiNote 接上说明 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 56 | jobIdOf job_id | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 57 | jobIdOf job.id | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 58 | jobIdOf 没有回应 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 59 | settlePlantUiOpen 做成了：等待页导到 plant-ui | 改签名 | `settlePlantUiOpen` `plantUiAfterStart` `safeUrl` |  | 未处置 |
-| 60 | settlePlantUiOpen 做成了：断开 opener | 改签名* | `settlePlantUiOpen` `plantUiAfterStart` `safeUrl` |  | 未处置 |
-| 61 | settlePlantUiOpen 只收一次 | 改签名* | `settlePlantUiOpen` `plantUiAfterStart` `safeUrl` |  | 未处置 |
-| 62 | settlePlantUiOpen 没做成：等待页不导 | 改签名 | `settlePlantUiOpen` `plantUiAfterStart` |  | 未处置 |
-| 63 | settlePlantUiOpen 没做成：等待页说原因 | 文本 |  |  | 未处置 |
-| 64 | settlePlantUiOpen 别的机器：提示里说原因 | 改签名 | `settlePlantUiOpen` `plantUiAfterStart` `safeUrl` |  | 未处置 |
-| 65 | settlePlantUiOpen 别的机器且没做成：不多说 | 改签名 | `settlePlantUiOpen` `plantUiAfterStart` |  | 未处置 |
-| 66 | settlePlantUiOpen 不是等着的任务 | 改签名 | `settlePlantUiOpen` |  | 未处置 |
-| 67 | dropPlantUiOpens 等待页说原因 | 改签名 | `dropPlantUiOpens` |  | 未处置 |
-| 68 | dropPlantUiOpens 清空 | 改签名* | `dropPlantUiOpens` |  | 未处置 |
+| 59 | settlePlantUiOpen 做成了：等待页导到 plant-ui | 改签名 | `settlePlantUiOpen` `plantUiAfterStart` `safeUrl` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 60 | settlePlantUiOpen 做成了：断开 opener | 改签名* | `settlePlantUiOpen` `plantUiAfterStart` `safeUrl` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 61 | settlePlantUiOpen 只收一次 | 改签名* | `settlePlantUiOpen` `plantUiAfterStart` `safeUrl` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 62 | settlePlantUiOpen 没做成：等待页不导 | 改签名 | `settlePlantUiOpen` `plantUiAfterStart` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 63 | settlePlantUiOpen 没做成：等待页说原因 | 文本 |  | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 64 | settlePlantUiOpen 别的机器：提示里说原因 | 改签名 | `settlePlantUiOpen` `plantUiAfterStart` `safeUrl` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 65 | settlePlantUiOpen 别的机器且没做成：不多说 | 改签名 | `settlePlantUiOpen` `plantUiAfterStart` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 66 | settlePlantUiOpen 不是等着的任务 | 改签名 | `settlePlantUiOpen` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 67 | dropPlantUiOpens 等待页说原因 | 改签名 | `dropPlantUiOpens` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 68 | dropPlantUiOpens 清空 | 改签名* | `dropPlantUiOpens` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
 
 ## 段 7（M2）服务行直达 rs-plant（使用 rs-server 自身地址，而非外层/后端）
 
@@ -155,11 +155,11 @@
 
 | # | 断言 | 类别 | 涉及的非照搬函数 | 去向 | 状态 |
 |---:|---|---|---|---|---|
-| 69 | serviceWebUrl rs_server 优先用 urls.rs_server | 改签名 | `serviceWebUrl` `safeUrl` |  | 未处置 |
-| 70 | serviceWebUrl rs_server 缺 urls.rs_server 时按端口兜底 | 改签名 | `serviceWebUrl` `safeUrl` `hostPortUrl` |  | 未处置 |
-| 71 | openServiceWeb rs_server 正常：直接打开 rs-server 地址 | 改写 | `openServiceWeb` `serviceWebUrl` `safeUrl` |  | 未处置 |
-| 72 | openServiceWeb rs_server 正常：同步切到 rs_server 日志 | 改写* | `openServiceWeb` `serviceWebUrl` `safeUrl` |  | 未处置 |
-| 73 | openServiceWeb rs_server 停止：不打开窗口并提示原因 | 改写 | `openServiceWeb` |  | 未处置 |
+| 69 | serviceWebUrl rs_server 优先用 urls.rs_server | 改签名 | `serviceWebUrl` `safeUrl` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 70 | serviceWebUrl rs_server 缺 urls.rs_server 时按端口兜底 | 改签名 | `serviceWebUrl` `safeUrl` `hostPortUrl` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 71 | openServiceWeb rs_server 正常：直接打开 rs-server 地址 | 改写 | `openServiceWeb` `serviceWebUrl` `safeUrl` | `web-vue/tests/stores/statusStore.test.ts`（同名用例） | 已移植 |
+| 72 | openServiceWeb rs_server 正常：同步切到 rs_server 日志 | 改写* | `openServiceWeb` `serviceWebUrl` `safeUrl` | `web-vue/tests/stores/statusStore.test.ts`（同名用例） | 已移植 |
+| 73 | openServiceWeb rs_server 停止：不打开窗口并提示原因 | 改写 | `openServiceWeb` | `web-vue/tests/stores/statusStore.test.ts`（同名用例） | 已移植 |
 
 ## 段 8（M2–M4）服务菜单「设置…」→ 设置页里对应的服务分组
 
@@ -167,91 +167,91 @@
 
 | # | 断言 | 类别 | 涉及的非照搬函数 | 去向 | 状态 |
 |---:|---|---|---|---|---|
-| 74 | CFG_GROUPS 定义存在 | 文本 |  |  | 未处置 |
-| 75 | 设置页有 database 的分组 | 文本 |  |  | 未处置 |
-| 76 | 设置页有 backend 的分组 | 文本 |  |  | 未处置 |
-| 77 | 设置页有 rs_server 的分组 | 文本 |  |  | 未处置 |
-| 78 | 设置页有 frontend 的分组 | 文本 |  |  | 未处置 |
-| 79 | 分组导航能跳到 general | 文本 |  |  | 未处置 |
-| 80 | 分组导航能跳到 database | 文本 |  |  | 未处置 |
-| 81 | 分组导航能跳到 backend | 文本 |  |  | 未处置 |
-| 82 | 分组导航能跳到 rs_server | 文本 |  |  | 未处置 |
-| 83 | 分组导航能跳到 frontend | 文本 |  |  | 未处置 |
-| 84 | 设置项 cfg-e3d-root 只出现一次 | 文本 |  |  | 未处置 |
-| 85 | 设置项 cfg-name 只出现一次 | 文本 |  |  | 未处置 |
-| 86 | 设置项 cfg-dir 只出现一次 | 文本 |  |  | 未处置 |
-| 87 | 设置项 cfg-code 只出现一次 | 文本 |  |  | 未处置 |
-| 88 | 设置项 cfg-version 只出现一次 | 文本 |  |  | 未处置 |
-| 89 | 设置项 cfg-mdb 只出现一次 | 文本 |  |  | 未处置 |
-| 90 | 设置项 cfg-db-host 只出现一次 | 文本 |  |  | 未处置 |
-| 91 | 设置项 cfg-port-db 只出现一次 | 文本 |  |  | 未处置 |
-| 92 | 设置项 cfg-db-user 只出现一次 | 文本 |  |  | 未处置 |
-| 93 | 设置项 cfg-db-pass 只出现一次 | 文本 |  |  | 未处置 |
-| 94 | 设置项 cfg-port-be 只出现一次 | 文本 |  |  | 未处置 |
-| 95 | 设置项 cfg-port-rs 只出现一次 | 文本 |  |  | 未处置 |
-| 96 | 设置项 cfg-port-fe 只出现一次 | 文本 |  |  | 未处置 |
-| 97 | 设置项 cfg-loopback 只出现一次 | 文本 |  |  | 未处置 |
-| 98 | 设置项 cfg-guard-box 只出现一次 | 文本 |  |  | 未处置 |
-| 99 | 设置项 cfg-drift-box 只出现一次 | 文本 |  |  | 未处置 |
-| 100 | openSvcMenu 有「设置…」并指向本服务 | 改写 | `openSvcMenu` `serviceWebUrl` `safeUrl` |  | 未处置 |
-| 101 | openSvcMenu「设置…」在「版本与升级…」前面 | 改写* | `openSvcMenu` `serviceWebUrl` `safeUrl` |  | 未处置 |
-| 102 | openSvcMenu 看着默认站点：「版本与升级…」能点 | 改写* | `openSvcMenu` `serviceWebUrl` `safeUrl` |  | 未处置 |
-| 103 | openSvcMenu 看着别的站点：「版本与升级…」置灰并说明原因，「设置…」照常 | 改写 | `openSvcMenu` `serviceWebUrl` `safeUrl` |  | 未处置 |
-| 104 | openServiceConfig 切到设置页 | 改写 | `openServiceConfig` `gotoConfigGroup` `scrollToConfigGroup` 等 4 个 |  | 未处置 |
-| 105 | openServiceConfig 滚到 rs-server 分组 | 改写* | `openServiceConfig` `gotoConfigGroup` `scrollToConfigGroup` 等 4 个 |  | 未处置 |
-| 106 | openServiceConfig 高亮 rs-server 分组 | 改写* | `openServiceConfig` `gotoConfigGroup` `scrollToConfigGroup` 等 4 个 |  | 未处置 |
-| 107 | openServiceConfig 聚焦组里第一个输入框且不再滚动 | 改写* | `openServiceConfig` `gotoConfigGroup` `scrollToConfigGroup` 等 4 个 |  | 未处置 |
-| 108 | openServiceConfig 导航亮在 rs-server | 改写* | `openServiceConfig` `gotoConfigGroup` `scrollToConfigGroup` 等 4 个 |  | 未处置 |
-| 109 | 已在设置页时不再切页 | 改写 | `openServiceConfig` `gotoConfigGroup` `scrollToConfigGroup` 等 4 个 |  | 未处置 |
-| 110 | 已在设置页时直接跳到后端分组 | 改写* | `openServiceConfig` `gotoConfigGroup` `scrollToConfigGroup` 等 4 个 |  | 未处置 |
-| 111 | 不认识的分组落到通用 | 改写 | `gotoConfigGroup` `scrollToConfigGroup` `setCfgNavActive` |  | 未处置 |
-| 112 | gotoConfigGroup 设置还在读时先不滚 | 改写 | `gotoConfigGroup` |  | 未处置 |
-| 113 | gotoConfigGroup 等读取最多等 1.5 秒 | 改写* | `gotoConfigGroup` |  | 未处置 |
-| 114 | gotoConfigGroup 读完时又有一次读取在进行，接着等 | 改写* | `gotoConfigGroup` |  | 未处置 |
-| 115 | gotoConfigGroup 读完以后才滚 | 改写 | `scrollToConfigGroup` `setCfgNavActive` |  | 未处置 |
-| 116 | gotoConfigGroup 已经滚过，1.5 秒到时不再滚一次 | 改写* | `scrollToConfigGroup` `setCfgNavActive` |  | 未处置 |
-| 117 | gotoConfigGroup 等过 1.5 秒还没读完也照样滚 | 改写 | `gotoConfigGroup` `scrollToConfigGroup` `setCfgNavActive` |  | 未处置 |
-| 118 | gotoConfigGroup 超时滚过以后，读完不再滚一次 | 改写* | `gotoConfigGroup` `scrollToConfigGroup` `setCfgNavActive` |  | 未处置 |
-| 119 | 分组按钮包在按钮条里 | 文本 |  |  | 未处置 |
-| 120 | 按钮条吸顶、带底色、让开 --cfg-top | 文本 |  |  | 未处置 |
-| 121 | 跳转落点让开 --cfg-top 和按钮条 | 文本 |  |  | 未处置 |
-| 122 | 设置页底下垫了空白（宽屏、窄屏各一条） | 文本 |  |  | 未处置 |
-| 123 | 进设置页时先量偏移、再按当前位置亮按钮 | 文本 |  |  | 未处置 |
-| 124 | syncCfgOffsets 顶栏不吸顶（宽屏）--cfg-top 写 0 | 改写 | `syncCfgOffsets` |  | 未处置 |
-| 125 | syncCfgOffsets 设置页没显示、量不到按钮条时不写 --cfg-bar | 改写* | `syncCfgOffsets` |  | 未处置 |
-| 126 | syncCfgOffsets 顶栏吸顶（窄屏）--cfg-top 写它的高度 | 改写 | `syncCfgOffsets` |  | 未处置 |
-| 127 | syncCfgOffsets 按钮折成两行时 --cfg-bar 写按钮条的实际高度 | 改写* | `syncCfgOffsets` |  | 未处置 |
-| 128 | spyConfigGroups 刚跳到数据库（落点在线内）亮数据库 | 改写 | `spyConfigGroups` `setCfgNavActive` |  | 未处置 |
-| 129 | spyConfigGroups 数据库还差 1px 没到线，亮通用 | 改写 | `spyConfigGroups` `setCfgNavActive` |  | 未处置 |
-| 130 | spyConfigGroups 谁都没到线时亮第一组 | 改写 | `spyConfigGroups` `setCfgNavActive` |  | 未处置 |
-| 131 | spyConfigGroups 后端还占着按钮条下面时亮后端 | 改写 | `spyConfigGroups` `setCfgNavActive` |  | 未处置 |
-| 132 | spyConfigGroups 滚到底亮最后一组 | 改写 | `spyConfigGroups` `setCfgNavActive` |  | 未处置 |
-| 133 | spyConfigGroups 跳转刚发生的那一会儿不改按钮 | 改写 | `spyConfigGroups` |  | 未处置 |
-| 134 | spyConfigGroups 不在设置页时不动 | 改写 | `spyConfigGroups` |  | 未处置 |
-| 135 | loadConfig 一开始就记下「正在读」 | 改写 | `loadConfig` `syncCfgOffsets` `spyConfigGroups` |  | 未处置 |
-| 136 | loadConfig 没读回来时跳转等着 | 改写 | `gotoConfigGroup` |  | 未处置 |
-| 137 | loadConfig 读回来以后先摆提示框、再滚 | 改写 | `renderConfigNameLock` `scrollToConfigGroup` `setCfgNavActive` |  | 未处置 |
-| 138 | loadConfig 读完清掉「正在读」 | 改写* | `renderConfigNameLock` `scrollToConfigGroup` `setCfgNavActive` |  | 未处置 |
-| 139 | loadConfig 读取失败也放行等着的跳转 | 改写 | `loadConfig` `syncCfgOffsets` `spyConfigGroups` 等 6 个 |  | 未处置 |
-| 140 | loadConfig 读取失败也清掉「正在读」 | 改写* | `loadConfig` `syncCfgOffsets` `spyConfigGroups` 等 6 个 |  | 未处置 |
-| 141 | loadConfig 读取失败照旧报错 | 改写* | `loadConfig` `syncCfgOffsets` `spyConfigGroups` 等 6 个 |  | 未处置 |
-| 142 | loadConfig 前一次读完、后一次还在读：记着的是后一次，跳转接着等 | 改写 | `loadConfig` `syncCfgOffsets` `spyConfigGroups` 等 5 个 |  | 未处置 |
-| 143 | loadConfig 最后一次读完才滚 | 改写 | `renderConfigNameLock` `scrollToConfigGroup` `setCfgNavActive` |  | 未处置 |
-| 144 | loadConfig 都读完以后「正在读」清掉 | 改写* | `renderConfigNameLock` `scrollToConfigGroup` `setCfgNavActive` |  | 未处置 |
-| 145 | saveConfigOnly 先写端口与库配置再写工程参数并跑自检 | 改写 | `saveConfigOnly` `sitePortsClashNow` `loadConfig` 等 6 个 |  | 未处置 |
-| 146 | 只保存成功、重新读取完以后，「已保存」的提示还在 | 改写* | `saveConfigOnly` `sitePortsClashNow` `loadConfig` 等 6 个 |  | 未处置 |
-| 147 | 只保存后的那次重新读取读完了（「正在读」已清掉） | 改写* | `saveConfigOnly` `sitePortsClashNow` `loadConfig` 等 6 个 |  | 未处置 |
-| 148 | saveConfigOnly 房间开关并进 services 请求体 | 改写 | `saveConfigOnly` `sitePortsClashNow` `loadConfig` 等 6 个 |  | 未处置 |
-| 149 | saveConfigOnly 改了房间设置：说清什么时候生效 | 文本 |  |  | 未处置 |
-| 150 | saveConfigOnly 房间填错：报错、不写 | 改写 | `saveConfigOnly` |  | 未处置 |
-| 151 | 平时读取成功照旧清掉提示 | 改写 | `loadConfig` `syncCfgOffsets` `spyConfigGroups` 等 4 个 |  | 未处置 |
+| 74 | CFG_GROUPS 定义存在 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
+| 75 | 设置页有 database 的分组 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
+| 76 | 设置页有 backend 的分组 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
+| 77 | 设置页有 rs_server 的分组 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
+| 78 | 设置页有 frontend 的分组 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
+| 79 | 分组导航能跳到 general | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
+| 80 | 分组导航能跳到 database | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
+| 81 | 分组导航能跳到 backend | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
+| 82 | 分组导航能跳到 rs_server | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
+| 83 | 分组导航能跳到 frontend | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
+| 84 | 设置项 cfg-e3d-root 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
+| 85 | 设置项 cfg-name 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
+| 86 | 设置项 cfg-dir 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
+| 87 | 设置项 cfg-code 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
+| 88 | 设置项 cfg-version 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
+| 89 | 设置项 cfg-mdb 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
+| 90 | 设置项 cfg-db-host 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
+| 91 | 设置项 cfg-port-db 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
+| 92 | 设置项 cfg-db-user 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
+| 93 | 设置项 cfg-db-pass 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
+| 94 | 设置项 cfg-port-be 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
+| 95 | 设置项 cfg-port-rs 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
+| 96 | 设置项 cfg-port-fe 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
+| 97 | 设置项 cfg-loopback 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
+| 98 | 设置项 cfg-guard-box 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
+| 99 | 设置项 cfg-drift-box 只出现一次 | 文本 |  | M3：设置页的分组和设置项在设置页里，随设置页一起处置 | 未处置 |
+| 100 | openSvcMenu 有「设置…」并指向本服务 | 改写 | `openSvcMenu` `serviceWebUrl` `safeUrl` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 101 | openSvcMenu「设置…」在「版本与升级…」前面 | 改写* | `openSvcMenu` `serviceWebUrl` `safeUrl` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 102 | openSvcMenu 看着默认站点：「版本与升级…」能点 | 改写* | `openSvcMenu` `serviceWebUrl` `safeUrl` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 103 | openSvcMenu 看着别的站点：「版本与升级…」置灰并说明原因，「设置…」照常 | 改写 | `openSvcMenu` `serviceWebUrl` `safeUrl` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 104 | openServiceConfig 切到设置页 | 改写 | `openServiceConfig` `gotoConfigGroup` `scrollToConfigGroup` 等 4 个 | M3：分组跳转（滚动、高亮、聚焦、等设置读完）在设置页里实现；M2 只接了「切到设置页」这一步 | 未处置 |
+| 105 | openServiceConfig 滚到 rs-server 分组 | 改写* | `openServiceConfig` `gotoConfigGroup` `scrollToConfigGroup` 等 4 个 | M3：分组跳转（滚动、高亮、聚焦、等设置读完）在设置页里实现；M2 只接了「切到设置页」这一步 | 未处置 |
+| 106 | openServiceConfig 高亮 rs-server 分组 | 改写* | `openServiceConfig` `gotoConfigGroup` `scrollToConfigGroup` 等 4 个 | M3：分组跳转（滚动、高亮、聚焦、等设置读完）在设置页里实现；M2 只接了「切到设置页」这一步 | 未处置 |
+| 107 | openServiceConfig 聚焦组里第一个输入框且不再滚动 | 改写* | `openServiceConfig` `gotoConfigGroup` `scrollToConfigGroup` 等 4 个 | M3：分组跳转（滚动、高亮、聚焦、等设置读完）在设置页里实现；M2 只接了「切到设置页」这一步 | 未处置 |
+| 108 | openServiceConfig 导航亮在 rs-server | 改写* | `openServiceConfig` `gotoConfigGroup` `scrollToConfigGroup` 等 4 个 | M3：分组跳转（滚动、高亮、聚焦、等设置读完）在设置页里实现；M2 只接了「切到设置页」这一步 | 未处置 |
+| 109 | 已在设置页时不再切页 | 改写 | `openServiceConfig` `gotoConfigGroup` `scrollToConfigGroup` 等 4 个 | M3：分组跳转（滚动、高亮、聚焦、等设置读完）在设置页里实现；M2 只接了「切到设置页」这一步 | 未处置 |
+| 110 | 已在设置页时直接跳到后端分组 | 改写* | `openServiceConfig` `gotoConfigGroup` `scrollToConfigGroup` 等 4 个 | M3：分组跳转（滚动、高亮、聚焦、等设置读完）在设置页里实现；M2 只接了「切到设置页」这一步 | 未处置 |
+| 111 | 不认识的分组落到通用 | 改写 | `gotoConfigGroup` `scrollToConfigGroup` `setCfgNavActive` | M3：分组跳转（滚动、高亮、聚焦、等设置读完）在设置页里实现；M2 只接了「切到设置页」这一步 | 未处置 |
+| 112 | gotoConfigGroup 设置还在读时先不滚 | 改写 | `gotoConfigGroup` | M3：分组跳转（滚动、高亮、聚焦、等设置读完）在设置页里实现；M2 只接了「切到设置页」这一步 | 未处置 |
+| 113 | gotoConfigGroup 等读取最多等 1.5 秒 | 改写* | `gotoConfigGroup` | M3：分组跳转（滚动、高亮、聚焦、等设置读完）在设置页里实现；M2 只接了「切到设置页」这一步 | 未处置 |
+| 114 | gotoConfigGroup 读完时又有一次读取在进行，接着等 | 改写* | `gotoConfigGroup` | M3：分组跳转（滚动、高亮、聚焦、等设置读完）在设置页里实现；M2 只接了「切到设置页」这一步 | 未处置 |
+| 115 | gotoConfigGroup 读完以后才滚 | 改写 | `scrollToConfigGroup` `setCfgNavActive` | M3：分组跳转（滚动、高亮、聚焦、等设置读完）在设置页里实现；M2 只接了「切到设置页」这一步 | 未处置 |
+| 116 | gotoConfigGroup 已经滚过，1.5 秒到时不再滚一次 | 改写* | `scrollToConfigGroup` `setCfgNavActive` | M3：分组跳转（滚动、高亮、聚焦、等设置读完）在设置页里实现；M2 只接了「切到设置页」这一步 | 未处置 |
+| 117 | gotoConfigGroup 等过 1.5 秒还没读完也照样滚 | 改写 | `gotoConfigGroup` `scrollToConfigGroup` `setCfgNavActive` | M3：分组跳转（滚动、高亮、聚焦、等设置读完）在设置页里实现；M2 只接了「切到设置页」这一步 | 未处置 |
+| 118 | gotoConfigGroup 超时滚过以后，读完不再滚一次 | 改写* | `gotoConfigGroup` `scrollToConfigGroup` `setCfgNavActive` | M3：分组跳转（滚动、高亮、聚焦、等设置读完）在设置页里实现；M2 只接了「切到设置页」这一步 | 未处置 |
+| 119 | 分组按钮包在按钮条里 | 文本 |  | M3：设置页的布局和样式，随设置页一起处置 | 未处置 |
+| 120 | 按钮条吸顶、带底色、让开 --cfg-top | 文本 |  | M3：设置页的布局和样式，随设置页一起处置 | 未处置 |
+| 121 | 跳转落点让开 --cfg-top 和按钮条 | 文本 |  | M3：设置页的布局和样式，随设置页一起处置 | 未处置 |
+| 122 | 设置页底下垫了空白（宽屏、窄屏各一条） | 文本 |  | M3：设置页的布局和样式，随设置页一起处置 | 未处置 |
+| 123 | 进设置页时先量偏移、再按当前位置亮按钮 | 文本 |  | M3：设置页的布局和样式，随设置页一起处置 | 未处置 |
+| 124 | syncCfgOffsets 顶栏不吸顶（宽屏）--cfg-top 写 0 | 改写 | `syncCfgOffsets` | M3：设置页的吸顶偏移和滚动时亮哪个分组，随设置页一起处置 | 未处置 |
+| 125 | syncCfgOffsets 设置页没显示、量不到按钮条时不写 --cfg-bar | 改写* | `syncCfgOffsets` | M3：设置页的吸顶偏移和滚动时亮哪个分组，随设置页一起处置 | 未处置 |
+| 126 | syncCfgOffsets 顶栏吸顶（窄屏）--cfg-top 写它的高度 | 改写 | `syncCfgOffsets` | M3：设置页的吸顶偏移和滚动时亮哪个分组，随设置页一起处置 | 未处置 |
+| 127 | syncCfgOffsets 按钮折成两行时 --cfg-bar 写按钮条的实际高度 | 改写* | `syncCfgOffsets` | M3：设置页的吸顶偏移和滚动时亮哪个分组，随设置页一起处置 | 未处置 |
+| 128 | spyConfigGroups 刚跳到数据库（落点在线内）亮数据库 | 改写 | `spyConfigGroups` `setCfgNavActive` | M3：设置页的吸顶偏移和滚动时亮哪个分组，随设置页一起处置 | 未处置 |
+| 129 | spyConfigGroups 数据库还差 1px 没到线，亮通用 | 改写 | `spyConfigGroups` `setCfgNavActive` | M3：设置页的吸顶偏移和滚动时亮哪个分组，随设置页一起处置 | 未处置 |
+| 130 | spyConfigGroups 谁都没到线时亮第一组 | 改写 | `spyConfigGroups` `setCfgNavActive` | M3：设置页的吸顶偏移和滚动时亮哪个分组，随设置页一起处置 | 未处置 |
+| 131 | spyConfigGroups 后端还占着按钮条下面时亮后端 | 改写 | `spyConfigGroups` `setCfgNavActive` | M3：设置页的吸顶偏移和滚动时亮哪个分组，随设置页一起处置 | 未处置 |
+| 132 | spyConfigGroups 滚到底亮最后一组 | 改写 | `spyConfigGroups` `setCfgNavActive` | M3：设置页的吸顶偏移和滚动时亮哪个分组，随设置页一起处置 | 未处置 |
+| 133 | spyConfigGroups 跳转刚发生的那一会儿不改按钮 | 改写 | `spyConfigGroups` | M3：设置页的吸顶偏移和滚动时亮哪个分组，随设置页一起处置 | 未处置 |
+| 134 | spyConfigGroups 不在设置页时不动 | 改写 | `spyConfigGroups` | M3：设置页的吸顶偏移和滚动时亮哪个分组，随设置页一起处置 | 未处置 |
+| 135 | loadConfig 一开始就记下「正在读」 | 改写 | `loadConfig` `syncCfgOffsets` `spyConfigGroups` | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
+| 136 | loadConfig 没读回来时跳转等着 | 改写 | `gotoConfigGroup` | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
+| 137 | loadConfig 读回来以后先摆提示框、再滚 | 改写 | `renderConfigNameLock` `scrollToConfigGroup` `setCfgNavActive` | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
+| 138 | loadConfig 读完清掉「正在读」 | 改写* | `renderConfigNameLock` `scrollToConfigGroup` `setCfgNavActive` | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
+| 139 | loadConfig 读取失败也放行等着的跳转 | 改写 | `loadConfig` `syncCfgOffsets` `spyConfigGroups` 等 6 个 | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
+| 140 | loadConfig 读取失败也清掉「正在读」 | 改写* | `loadConfig` `syncCfgOffsets` `spyConfigGroups` 等 6 个 | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
+| 141 | loadConfig 读取失败照旧报错 | 改写* | `loadConfig` `syncCfgOffsets` `spyConfigGroups` 等 6 个 | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
+| 142 | loadConfig 前一次读完、后一次还在读：记着的是后一次，跳转接着等 | 改写 | `loadConfig` `syncCfgOffsets` `spyConfigGroups` 等 5 个 | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
+| 143 | loadConfig 最后一次读完才滚 | 改写 | `renderConfigNameLock` `scrollToConfigGroup` `setCfgNavActive` | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
+| 144 | loadConfig 都读完以后「正在读」清掉 | 改写* | `renderConfigNameLock` `scrollToConfigGroup` `setCfgNavActive` | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
+| 145 | saveConfigOnly 先写端口与库配置再写工程参数并跑自检 | 改写 | `saveConfigOnly` `sitePortsClashNow` `loadConfig` 等 6 个 | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
+| 146 | 只保存成功、重新读取完以后，「已保存」的提示还在 | 改写* | `saveConfigOnly` `sitePortsClashNow` `loadConfig` 等 6 个 | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
+| 147 | 只保存后的那次重新读取读完了（「正在读」已清掉） | 改写* | `saveConfigOnly` `sitePortsClashNow` `loadConfig` 等 6 个 | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
+| 148 | saveConfigOnly 房间开关并进 services 请求体 | 改写 | `saveConfigOnly` `sitePortsClashNow` `loadConfig` 等 6 个 | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
+| 149 | saveConfigOnly 改了房间设置：说清什么时候生效 | 文本 |  | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
+| 150 | saveConfigOnly 房间填错：报错、不写 | 改写 | `saveConfigOnly` | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
+| 151 | 平时读取成功照旧清掉提示 | 改写 | `loadConfig` `syncCfgOffsets` `spyConfigGroups` 等 4 个 | M3：设置的读取和保存，随设置页一起处置 | 未处置 |
 | 152 | isLocalServiceRunning 远程数据库 pid=0 不算本机运行 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 153 | isLocalServiceRunning 本机数据库 pid>0 算运行 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 154 | isLocalServiceRunning 本机后端 state=ok 算运行 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 155 | consumeUrlHashToken 解码并保存令牌 | 改写 | `consumeUrlHashToken` |  | 未处置 |
-| 156 | consumeUrlHashToken 擦除地址栏 token 并保留其他 hash 参数 | 改写* | `consumeUrlHashToken` |  | 未处置 |
-| 157 | buildSvcPushHeaders 无 release.json 且免密钥时直接放行不索要密钥 | 改写 | `buildSvcPushHeaders` `buildUpgradeUseHeaders` |  | 未处置 |
-| 158 | buildSvcPushHeaders managed=true 且缺 upgrade.key 时明确提示原因 | 改写 | `buildSvcPushHeaders` `buildUpgradeUseHeaders` |  | 未处置 |
+| 155 | consumeUrlHashToken 解码并保存令牌 | 改写 | `consumeUrlHashToken` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 156 | consumeUrlHashToken 擦除地址栏 token 并保留其他 hash 参数 | 改写* | `consumeUrlHashToken` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
+| 157 | buildSvcPushHeaders 无 release.json 且免密钥时直接放行不索要密钥 | 改写 | `buildSvcPushHeaders` `buildUpgradeUseHeaders` | M4：版本推送的请求头，随升级弹窗一起处置 | 未处置 |
+| 158 | buildSvcPushHeaders managed=true 且缺 upgrade.key 时明确提示原因 | 改写 | `buildSvcPushHeaders` `buildUpgradeUseHeaders` | M4：版本推送的请求头，随升级弹窗一起处置 | 未处置 |
 | 159 | validateProjectAndPorts 允许含反斜杠与双引号的数据库口令 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 160 | validateProjectAndPorts 拒绝含控制字符的数据库口令 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 161 | validateProjectAndPorts 端口不在 1 到 65535：rs-server 后面空一格 | 照搬 |  | 留在 `web-unit.js` | 不动 |
@@ -274,14 +274,14 @@
 | 178 | roomsUpdate 关着清空关键字：关键字不写、不算错 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 179 | roomsUpdate 本来就不知道关键字、也没填：不算错 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 180 | roomsUpdate 携带自定义房间规则与提取正则 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 181 | roomsUpdate 携带自定义房间规则 changed=true | 文本 |  |  | 未处置 |
-| 182 | b-body.html 房间页与设置页均提供两种预设模式按钮 | 文本 |  |  | 未处置 |
+| 181 | roomsUpdate 携带自定义房间规则 changed=true | 文本 |  | M3：房间规则和预设模式按钮，随房间页、设置页一起处置 | 未处置 |
+| 182 | b-body.html 房间页与设置页均提供两种预设模式按钮 | 文本 |  | M3：房间规则和预设模式按钮，随房间页、设置页一起处置 | 未处置 |
 | 183 | roomsConfigNote 关着 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 184 | roomsConfigNote 开着、后端报了现行规则 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 185 | roomsConfigNote 开着、后端没报 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 186 | renderReleaseHistoryHtml 展示版本变迁与结果 | 改写 | `renderReleaseHistoryHtml` |  | 未处置 |
-| 187 | b-body.html 提供 #i-upgrade 升级图标符号 | 文本 |  |  | 未处置 |
-| 188 | a-head.html 定义 .ver-up-btn 与单行省略 .ver-sub | 文本 |  |  | 未处置 |
+| 186 | renderReleaseHistoryHtml 展示版本变迁与结果 | 改写 | `renderReleaseHistoryHtml` | M4：版本变迁记录在升级弹窗里，随升级弹窗一起处置 | 未处置 |
+| 187 | b-body.html 提供 #i-upgrade 升级图标符号 | 文本 |  | 留在 `web-unit.js`：查的是旧 b-body.html 里有没有这个图标符号；新页面的样式和图标由 sync-styles.mjs 保证和旧文件逐字节相同（npm run styles:check），不另写用例 | 不动 |
+| 188 | a-head.html 定义 .ver-up-btn 与单行省略 .ver-sub | 文本 |  | 留在 `web-unit.js`：查的是旧 a-head.html 里的样式文本；新页面的样式和图标由 sync-styles.mjs 保证和旧文件逐字节相同（npm run styles:check），不另写用例 | 不动 |
 | 189 | database 版本提纯：主版本 2.1.4 + 构建号归副行 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 190 | database 悬停提示保留完整原始版本串 | 照搬* |  | 留在 `web-unit.js` | 不动 |
 | 191 | backend 版本去重：不重复 0.1.46+ 且收敛超长构建串 | 照搬 |  | 留在 `web-unit.js` | 不动 |
@@ -298,30 +298,30 @@
 | 202 | compactServiceBuildTag 旧发版脚本的 +release. 也收成提交号，+patch. 没有提交号照原样 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 203 | artifactBuildText 构建号优先，没有给提交号，都没有给 -- | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 204 | artifactTimeText 编译时间优先，都过 fmtDateTime | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 205 | syncUpgradeModalRunState 服务起来了重画一次；状态没变、弹窗关着、整包页签都不重画 | 改写 | `renderUpgradeModal` `syncUpgradeModalRunState` |  | 未处置 |
+| 205 | syncUpgradeModalRunState 服务起来了重画一次；状态没变、弹窗关着、整包页签都不重画 | 改写 | `renderUpgradeModal` `syncUpgradeModalRunState` | M4：升级弹窗的运行状态同步，随升级弹窗一起处置 | 未处置 |
 | 206 | frontend 版本提纯：剥离中文/英文括号（nginx）且不重复 0.2.11 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 207 | 常态（已安装且无差异）不展示升级图标，保持干净版本号 | 改写 | `renderServiceVersionCell` |  | 未处置 |
-| 208 | 可升级差异态渲染带升级图标的胶囊且不重复并排两个升级按钮 | 改写 | `renderServiceVersionCell` |  | 未处置 |
-| 209 | 版本一致态仅渲染安静「一致」胶囊，不展示升级图标 | 改写 | `renderServiceVersionCell` |  | 未处置 |
-| 210 | 候选包版本低于当前线上时不展示向上升级图标 | 改写 | `renderServiceVersionCell` |  | 未处置 |
-| 211 | 仅有备份时展示「可回滚」胶囊，不额外展示升级图标 | 改写 | `renderServiceVersionCell` |  | 未处置 |
-| 212 | 本机运行版本与磁盘版本不一致时显示「待重启」胶囊且不挂升级图标 | 改写 | `renderServiceVersionCell` |  | 未处置 |
-| 213 | 远程数据库 pid=0 时不误报本机「待重启」 | 改写 | `renderServiceVersionCell` |  | 未处置 |
-| 214 | 未安装需要首次部署时显示 —、未安装及带 #i-upgrade 的首次部署按钮 | 改写 | `renderServiceVersionCell` |  | 未处置 |
-| 215 | 缺令牌/离线态时未安装行的升级图标置 aria-disabled 且提示需要访问令牌 | 改写 | `renderServiceVersionCell` |  | 未处置 |
-| 216 | i-init.js 对 aria-disabled="true" 的 [data-up] 点击做拦截 | 文本 |  |  | 未处置 |
-| 217 | 不给版本信息和对比（看着别的站点）：只写运行版本，没有升级、回滚、对比的标签 | 改写 | `renderServiceVersionCell` |  | 未处置 |
-| 218 | c2-status.js 的服务行在别的站点上这样画版本格 | 文本 |  |  | 未处置 |
-| 219 | 本机视角仅有 1 台远端服务器时自动配对为待升级服 | 改签名 | `resolveEffectivePeerServer` |  | 未处置 |
-| 220 | 远端待升级服务器视角默认自动对比本机面板 | 改签名 | `resolveEffectivePeerServer` |  | 未处置 |
-| 221 | 显式选不对比时返回 null | 改签名 | `resolveEffectivePeerServer` |  | 未处置 |
-| 222 | 本机对比待升级服：主行显示 0.1.46 + 胶囊「待升级服 0.1.44」不重复自身版本 | 改写 | `renderServiceVersionCell` |  | 未处置 |
-| 223 | 本机对比待升级服：第二行单行内嵌目标服地址、版本号、构建号与短哈希 | 改写* | `renderServiceVersionCell` |  | 未处置 |
-| 224 | 远端服对比本机：主行显示 0.1.44 + 胶囊「本机 → 0.1.46」 | 改写 | `renderServiceVersionCell` |  | 未处置 |
-| 225 | 远端服对比本机：第二行内嵌本机版本号与构建摘要 | 改写* | `renderServiceVersionCell` |  | 未处置 |
-| 226 | 同版本号不同哈希时胶囊显式列出目标服短哈希 | 改写 | `renderServiceVersionCell` |  | 未处置 |
-| 227 | 服务端暂存包无 label 时胶囊显示「待推 → 0.2.12」且单行合并详情 | 改写 | `renderServiceVersionCell` |  | 未处置 |
-| 228 | 升级弹窗顶部包含目标服务器与对比参考对称确认栏 | 文本 |  |  | 未处置 |
+| 207 | 常态（已安装且无差异）不展示升级图标，保持干净版本号 | 改写 | `renderServiceVersionCell` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 208 | 可升级差异态渲染带升级图标的胶囊且不重复并排两个升级按钮 | 改写 | `renderServiceVersionCell` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 209 | 版本一致态仅渲染安静「一致」胶囊，不展示升级图标 | 改写 | `renderServiceVersionCell` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 210 | 候选包版本低于当前线上时不展示向上升级图标 | 改写 | `renderServiceVersionCell` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 211 | 仅有备份时展示「可回滚」胶囊，不额外展示升级图标 | 改写 | `renderServiceVersionCell` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 212 | 本机运行版本与磁盘版本不一致时显示「待重启」胶囊且不挂升级图标 | 改写 | `renderServiceVersionCell` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 213 | 远程数据库 pid=0 时不误报本机「待重启」 | 改写 | `renderServiceVersionCell` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 214 | 未安装需要首次部署时显示 —、未安装及带 #i-upgrade 的首次部署按钮 | 改写 | `renderServiceVersionCell` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 215 | 缺令牌/离线态时未安装行的升级图标置 aria-disabled 且提示需要访问令牌 | 改写 | `renderServiceVersionCell` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 216 | i-init.js 对 aria-disabled="true" 的 [data-up] 点击做拦截 | 文本 |  | `web-vue/tests/components/overview.test.ts`（用例「置灰的版本标签（aria-disabled）点了不动；没置灰的点了有交代（弹窗在 M4 做）」。旧断言查 i-init.js 源码里有没有拦截那一行，这里查点了以后的行为） | 已移植 |
+| 217 | 不给版本信息和对比（看着别的站点）：只写运行版本，没有升级、回滚、对比的标签 | 改写 | `renderServiceVersionCell` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 218 | c2-status.js 的服务行在别的站点上这样画版本格 | 文本 |  | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 219 | 本机视角仅有 1 台远端服务器时自动配对为待升级服 | 改签名 | `resolveEffectivePeerServer` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 220 | 远端待升级服务器视角默认自动对比本机面板 | 改签名 | `resolveEffectivePeerServer` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 221 | 显式选不对比时返回 null | 改签名 | `resolveEffectivePeerServer` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 222 | 本机对比待升级服：主行显示 0.1.46 + 胶囊「待升级服 0.1.44」不重复自身版本 | 改写 | `renderServiceVersionCell` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 223 | 本机对比待升级服：第二行单行内嵌目标服地址、版本号、构建号与短哈希 | 改写* | `renderServiceVersionCell` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 224 | 远端服对比本机：主行显示 0.1.44 + 胶囊「本机 → 0.1.46」 | 改写 | `renderServiceVersionCell` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 225 | 远端服对比本机：第二行内嵌本机版本号与构建摘要 | 改写* | `renderServiceVersionCell` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 226 | 同版本号不同哈希时胶囊显式列出目标服短哈希 | 改写 | `renderServiceVersionCell` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 227 | 服务端暂存包无 label 时胶囊显示「待推 → 0.2.12」且单行合并详情 | 改写 | `renderServiceVersionCell` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 228 | 升级弹窗顶部包含目标服务器与对比参考对称确认栏 | 文本 |  | M4：升级弹窗顶部的确认栏，随升级弹窗一起处置 | 未处置 |
 | 229 | fmtBytesWithDelta 显式标注正负体积差值 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 230 | encodeSiteSharePayload 生成客户机 #import= 链接与 aios-site:// 口令 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 231 | parseSiteShareInput 往返无损还原多站点中文名称、备注与特殊字符令牌 | 照搬 |  | 留在 `web-unit.js` | 不动 |
@@ -330,7 +330,7 @@
 | 234 | parseSiteShareInput 兼容单台服务器直连 #token= 链接 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 235 | parseSiteShareInput 兼容多行 IP:端口 [令牌] [别名] 快捷输入 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 236 | parseSiteShareInput 严格拒绝非 http(s) 与双斜杠伪造地址 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 237 | consumeUrlHashImport 提取分享站点并第一时间擦除地址栏 #import 保留其余参数 | 改写 | `consumeUrlHashImport` |  | 未处置 |
+| 237 | consumeUrlHashImport 提取分享站点并第一时间擦除地址栏 #import 保留其余参数 | 改写 | `consumeUrlHashImport` | `web-vue/tests/domain/shell.test.ts`（同名用例） | 已移植 |
 | 238 | maskTokenPreview 脱敏展示令牌尾号不裸露完整明文 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 239 | isLoopbackOriginOrHost 准确识别回环地址与局域网地址 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 240 | planSiteShareMerge 识别本机自身、保留本地已有令牌且标记新增站点 | 照搬 |  | 留在 `web-unit.js` | 不动 |
@@ -402,40 +402,40 @@
 | 299 | roomView 原因不是一回事：两句都留 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 300 | roomView 被中断：黄色提示 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 301 | roomView 做成的回执：摘要四行、没有提示 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 302 | renderRoom 进行中：状态词与色调 | 改写 | `renderRoom` `setRoomLines` |  | 未处置 |
-| 303 | renderRoom 进行中：标题与当前阶段 | 改写* | `renderRoom` `setRoomLines` |  | 未处置 |
-| 304 | renderRoom 进行中：回执那几行露出来 | 改写* | `renderRoom` `setRoomLines` |  | 未处置 |
-| 305 | renderRoom 进行中：没有提示、没有 0 间房说明 | 改写* | `renderRoom` `setRoomLines` |  | 未处置 |
-| 306 | renderRoom 进行中：别处发起的一趟在做，按钮置灰 | 改写* | `renderRoom` `setRoomLines` |  | 未处置 |
-| 307 | renderRoom 进行中：本面板的任务在跑 | 改写 | `renderRoom` `setRoomLines` |  | 未处置 |
-| 308 | renderRoom 被中断：黄色提示露出来 | 改写 | `renderRoom` `setRoomLines` |  | 未处置 |
-| 309 | renderRoom 被中断：状态照健康接口、按钮可点 | 改写* | `renderRoom` `setRoomLines` |  | 未处置 |
-| 310 | renderRoom 失败：红色提示、原因在回执里 | 改写 | `renderRoom` `setRoomLines` |  | 未处置 |
-| 311 | renderRoom 0 间房：状态词、标题、说明两行 | 改写 | `renderRoom` `setRoomLines` |  | 未处置 |
-| 312 | renderRoom 0 间房：上一次的提示和回执收起来 | 改写* | `renderRoom` `setRoomLines` |  | 未处置 |
-| 313 | renderRoom 读不到回执（老后端）：和以前一样 | 改写 | `renderRoom` `setRoomLines` |  | 未处置 |
-| 314 | renderRoom 读不到回执（老后端）：新加的三行都收着 | 改写* | `renderRoom` `setRoomLines` |  | 未处置 |
-| 315 | renderRoom 后端没在跑：按钮置灰 | 改写 | `renderRoom` `setRoomLines` |  | 未处置 |
-| 316 | renderRoom 站点关了房间：原因灰字、按钮置灰并说去哪儿打开 | 改写 | `renderRoom` `setRoomLines` |  | 未处置 |
-| 317 | renderRoom 后端不支持房间：按钮置灰 | 改写 | `renderRoom` `setRoomLines` |  | 未处置 |
-| 318 | renderRoom 健康接口没报房间模型 | 改写 | `renderRoom` `setRoomLines` |  | 未处置 |
-| 319 | renderRoom 健康接口没报房间模型：上一次的回执和提示收起来 | 改写* | `renderRoom` `setRoomLines` |  | 未处置 |
-| 320 | renderRoom 还没有状态 | 改写 | `renderRoom` `setRoomLines` |  | 未处置 |
-| 321 | roomGateText 回执进行中、状态写着 ready：挡 | 改写 | `roomGateText` |  | 未处置 |
-| 322 | roomGateText 重启后补齐中盖过有缺口 | 改写 | `roomGateText` |  | 未处置 |
-| 323 | roomGateText 回执进行中盖过未通过 | 改写 | `roomGateText` |  | 未处置 |
-| 324 | roomGateText 有缺口没勾确认 | 改写 | `roomGateText` |  | 未处置 |
-| 325 | roomGateText 有缺口勾了确认 | 改写 | `roomGateText` |  | 未处置 |
-| 326 | roomGateText 就绪、回执做成：放行 | 改写 | `roomGateText` |  | 未处置 |
-| 327 | roomGateText 老后端没报房间状态：放行 | 改写 | `roomGateText` |  | 未处置 |
-| 328 | roomGateText 还没有状态：放行 | 改写 | `roomGateText` |  | 未处置 |
-| 329 | syncRoomGate 回执进行中：门禁露出、不标红、没有忽略缺口的勾、两个按钮都收住 | 改写 | `syncRoomGate` `syncDbnumSel` `roomGateText` |  | 未处置 |
-| 330 | syncRoomGate 做完了：门禁自己收起、生成按钮恢复 | 改写 | `syncRoomGate` `syncDbnumSel` `roomGateText` |  | 未处置 |
-| 331 | syncRoomGate 房间这几样没变：不动页面 | 改写 | `syncRoomGate` |  | 未处置 |
-| 332 | syncRoomGate 变成未通过：标红 | 改写 | `syncRoomGate` `syncDbnumSel` `roomGateText` |  | 未处置 |
-| 333 | syncRoomGate 变成有缺口：给出忽略缺口的勾 | 改写 | `syncRoomGate` `syncDbnumSel` `roomGateText` |  | 未处置 |
-| 334 | syncRoomGate 站点关了房间：不挡生成、说明改成不算房间 | 改写 | `syncRoomGate` `syncDbnumSel` `roomGateText` |  | 未处置 |
-| 335 | syncRoomGate 没有状态了：门禁收起 | 改写 | `syncRoomGate` `syncDbnumSel` `roomGateText` |  | 未处置 |
+| 302 | renderRoom 进行中：状态词与色调 | 改写 | `renderRoom` `setRoomLines` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 303 | renderRoom 进行中：标题与当前阶段 | 改写* | `renderRoom` `setRoomLines` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 304 | renderRoom 进行中：回执那几行露出来 | 改写* | `renderRoom` `setRoomLines` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 305 | renderRoom 进行中：没有提示、没有 0 间房说明 | 改写* | `renderRoom` `setRoomLines` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 306 | renderRoom 进行中：别处发起的一趟在做，按钮置灰 | 改写* | `renderRoom` `setRoomLines` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 307 | renderRoom 进行中：本面板的任务在跑 | 改写 | `renderRoom` `setRoomLines` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 308 | renderRoom 被中断：黄色提示露出来 | 改写 | `renderRoom` `setRoomLines` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 309 | renderRoom 被中断：状态照健康接口、按钮可点 | 改写* | `renderRoom` `setRoomLines` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 310 | renderRoom 失败：红色提示、原因在回执里 | 改写 | `renderRoom` `setRoomLines` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 311 | renderRoom 0 间房：状态词、标题、说明两行 | 改写 | `renderRoom` `setRoomLines` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 312 | renderRoom 0 间房：上一次的提示和回执收起来 | 改写* | `renderRoom` `setRoomLines` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 313 | renderRoom 读不到回执（老后端）：和以前一样 | 改写 | `renderRoom` `setRoomLines` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 314 | renderRoom 读不到回执（老后端）：新加的三行都收着 | 改写* | `renderRoom` `setRoomLines` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 315 | renderRoom 后端没在跑：按钮置灰 | 改写 | `renderRoom` `setRoomLines` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 316 | renderRoom 站点关了房间：原因灰字、按钮置灰并说去哪儿打开 | 改写 | `renderRoom` `setRoomLines` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 317 | renderRoom 后端不支持房间：按钮置灰 | 改写 | `renderRoom` `setRoomLines` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 318 | renderRoom 健康接口没报房间模型 | 改写 | `renderRoom` `setRoomLines` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 319 | renderRoom 健康接口没报房间模型：上一次的回执和提示收起来 | 改写* | `renderRoom` `setRoomLines` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 320 | renderRoom 还没有状态 | 改写 | `renderRoom` `setRoomLines` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 321 | roomGateText 回执进行中、状态写着 ready：挡 | 改写 | `roomGateText` | M3：roomGateText / syncRoomGate 是设计库页「生成模型」前的房间门禁，随设计库页一起处置 | 未处置 |
+| 322 | roomGateText 重启后补齐中盖过有缺口 | 改写 | `roomGateText` | M3：roomGateText / syncRoomGate 是设计库页「生成模型」前的房间门禁，随设计库页一起处置 | 未处置 |
+| 323 | roomGateText 回执进行中盖过未通过 | 改写 | `roomGateText` | M3：roomGateText / syncRoomGate 是设计库页「生成模型」前的房间门禁，随设计库页一起处置 | 未处置 |
+| 324 | roomGateText 有缺口没勾确认 | 改写 | `roomGateText` | M3：roomGateText / syncRoomGate 是设计库页「生成模型」前的房间门禁，随设计库页一起处置 | 未处置 |
+| 325 | roomGateText 有缺口勾了确认 | 改写 | `roomGateText` | M3：roomGateText / syncRoomGate 是设计库页「生成模型」前的房间门禁，随设计库页一起处置 | 未处置 |
+| 326 | roomGateText 就绪、回执做成：放行 | 改写 | `roomGateText` | M3：roomGateText / syncRoomGate 是设计库页「生成模型」前的房间门禁，随设计库页一起处置 | 未处置 |
+| 327 | roomGateText 老后端没报房间状态：放行 | 改写 | `roomGateText` | M3：roomGateText / syncRoomGate 是设计库页「生成模型」前的房间门禁，随设计库页一起处置 | 未处置 |
+| 328 | roomGateText 还没有状态：放行 | 改写 | `roomGateText` | M3：roomGateText / syncRoomGate 是设计库页「生成模型」前的房间门禁，随设计库页一起处置 | 未处置 |
+| 329 | syncRoomGate 回执进行中：门禁露出、不标红、没有忽略缺口的勾、两个按钮都收住 | 改写 | `syncRoomGate` `syncDbnumSel` `roomGateText` | M3：roomGateText / syncRoomGate 是设计库页「生成模型」前的房间门禁，随设计库页一起处置 | 未处置 |
+| 330 | syncRoomGate 做完了：门禁自己收起、生成按钮恢复 | 改写 | `syncRoomGate` `syncDbnumSel` `roomGateText` | M3：roomGateText / syncRoomGate 是设计库页「生成模型」前的房间门禁，随设计库页一起处置 | 未处置 |
+| 331 | syncRoomGate 房间这几样没变：不动页面 | 改写 | `syncRoomGate` | M3：roomGateText / syncRoomGate 是设计库页「生成模型」前的房间门禁，随设计库页一起处置 | 未处置 |
+| 332 | syncRoomGate 变成未通过：标红 | 改写 | `syncRoomGate` `syncDbnumSel` `roomGateText` | M3：roomGateText / syncRoomGate 是设计库页「生成模型」前的房间门禁，随设计库页一起处置 | 未处置 |
+| 333 | syncRoomGate 变成有缺口：给出忽略缺口的勾 | 改写 | `syncRoomGate` `syncDbnumSel` `roomGateText` | M3：roomGateText / syncRoomGate 是设计库页「生成模型」前的房间门禁，随设计库页一起处置 | 未处置 |
+| 334 | syncRoomGate 站点关了房间：不挡生成、说明改成不算房间 | 改写 | `syncRoomGate` `syncDbnumSel` `roomGateText` | M3：roomGateText / syncRoomGate 是设计库页「生成模型」前的房间门禁，随设计库页一起处置 | 未处置 |
+| 335 | syncRoomGate 没有状态了：门禁收起 | 改写 | `syncRoomGate` `syncDbnumSel` `roomGateText` | M3：roomGateText / syncRoomGate 是设计库页「生成模型」前的房间门禁，随设计库页一起处置 | 未处置 |
 | 336 | jobFailText 重新初始化失败：直接用结果句 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 337 | jobFailText 重新初始化被中断：直接用结果句 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 338 | jobFailText 重新初始化没做全：直接用结果句 | 照搬 |  | 留在 `web-unit.js` | 不动 |
@@ -978,7 +978,7 @@
 | 819 | 读站点清单 这个地址上换成了老代理：清单收掉，站点这一层不再显示 | 改写 | `loadSites` `hasSitesCap` `renderSiteLevel` 等 6 个 | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
 | 820 | 读站点清单 有 sites.v1：问 /v1/sites，不弹令牌框 | 改写 | `loadSites` `hasSitesCap` `settleCurSite` 等 8 个 | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
 | 821 | 读站点清单 读到了：记下来并重画 | 改写* | `loadSites` `hasSitesCap` `settleCurSite` 等 8 个 | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
-| 822 | 读站点清单 读到了：版本、升级那几个入口也跟着重画 | 改写* | `loadSites` `hasSitesCap` `settleCurSite` 等 8 个 | 留到 M4：版本、升级入口的置灰由升级那一组组件负责，届时写组件测试 | 未处置 |
+| 822 | 读站点清单 读到了：版本、升级那几个入口也跟着重画 | 改写* | `loadSites` `hasSitesCap` `settleCurSite` 等 8 个 | M4：版本、升级入口的置灰由升级那一组组件负责，届时写组件测试 | 未处置 |
 | 823 | 读站点清单 等的时候换了服务器或站点：这份答复不要 | 改写 | `loadSites` `hasSitesCap` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
 | 824 | 读站点清单 先发的后到：以后发的那次为准 | 改写 | `loadSites` `hasSitesCap` `settleCurSite` 等 8 个 | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
 | 825 | 读站点清单 答复不认识或者没读到：清单保持原样 | 改写 | `loadSites` `hasSitesCap` | `web-vue/tests/stores/fleetStore.test.ts`（同名用例） | 已移植 |
@@ -1081,30 +1081,30 @@
 | 901 | 增量任务 两组数：生成模型带失败数 | 照搬* |  | 留在 `web-unit.js` | 不动 |
 | 902 | 增量任务 只有一组：另一条不画 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 903 | 增量任务 没有总数：只写已完成的数，不给百分比 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 904 | 增量任务 没有总数：卡片底下说不估剩余 | 改写 | `qRunHtml` `qBarHtml` |  | 未处置 |
+| 904 | 增量任务 没有总数：卡片底下说不估剩余 | 改写 | `qRunHtml` `qBarHtml` | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
 | 905 | 增量任务 解析中：数据还是 0 时写说明 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 906 | 增量任务 解析中：一个数都还没有也画数据条 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 907 | 增量任务 不在解析那一步：不写解析中 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 908 | 增量任务 没有进度格子：两条都不画 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 909 | 增量任务 没有进度格子：概览卡片照旧画曲线 | 改写 | `qMiniBars` |  | 未处置 |
-| 910 | 增量任务 没有进度格子：正在跑卡片不画条、不画步骤 | 改写 | `qRunHtml` `qBarHtml` |  | 未处置 |
+| 909 | 增量任务 没有进度格子：概览卡片照旧画曲线 | 改写 | `qMiniBars` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 910 | 增量任务 没有进度格子：正在跑卡片不画条、不画步骤 | 改写 | `qRunHtml` `qBarHtml` | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
 | 911 | 增量任务 百分比向下取整 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 912 | 增量任务 已完成比总数多：封顶 100 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 913 | 增量任务 总数是 0：不给百分比 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 914 | 增量任务 一个没完成：0% | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 915 | 增量任务 概览卡片的两根小条 | 改写 | `qMiniBars` |  | 未处置 |
-| 916 | 增量任务 概览卡片 超过总数也不超过 100% | 改写 | `qMiniBars` |  | 未处置 |
+| 915 | 增量任务 概览卡片的两根小条 | 改写 | `qMiniBars` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 916 | 增量任务 概览卡片 超过总数也不超过 100% | 改写 | `qMiniBars` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
 | 917 | 增量任务 目录依赖：有总数画一条，按笔数 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 918 | 增量任务 目录依赖：解析保存那条照旧 | 照搬* |  | 留在 `web-unit.js` | 不动 |
 | 919 | 增量任务 目录依赖：分子超过分母也封顶 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 920 | 增量任务 目录依赖：没有总数、总数是 0、老后端，都不画 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 921 | 增量任务 目录依赖：在跑卡片三条，解析保存、目录依赖、生成模型依次排 | 改写 | `qRunHtml` `qBarHtml` |  | 未处置 |
-| 922 | 增量任务 目录依赖：条上写笔数与百分比 | 改写* | `qRunHtml` `qBarHtml` |  | 未处置 |
-| 923 | 增量任务 目录依赖：概览卡片还是两根小条 | 改写 | `qMiniBars` |  | 未处置 |
-| 924 | 增量任务 节点带出：写节点号 | 改写 | `qRunHtml` `qBarHtml` |  | 未处置 |
-| 925 | 增量任务 节点带出：系统库进度 | 改写* | `qRunHtml` `qBarHtml` |  | 未处置 |
-| 926 | 增量任务 系统库有失败的也写出来 | 改写 | `qRunHtml` `qBarHtml` |  | 未处置 |
-| 927 | 增量任务 暂停中照样跑的库：标「暂停中放行」 | 改写 | `qRunHtml` `qBarHtml` |  | 未处置 |
+| 921 | 增量任务 目录依赖：在跑卡片三条，解析保存、目录依赖、生成模型依次排 | 改写 | `qRunHtml` `qBarHtml` | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
+| 922 | 增量任务 目录依赖：条上写笔数与百分比 | 改写* | `qRunHtml` `qBarHtml` | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
+| 923 | 增量任务 目录依赖：概览卡片还是两根小条 | 改写 | `qMiniBars` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 924 | 增量任务 节点带出：写节点号 | 改写 | `qRunHtml` `qBarHtml` | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
+| 925 | 增量任务 节点带出：系统库进度 | 改写* | `qRunHtml` `qBarHtml` | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
+| 926 | 增量任务 系统库有失败的也写出来 | 改写 | `qRunHtml` `qBarHtml` | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
+| 927 | 增量任务 暂停中照样跑的库：标「暂停中放行」 | 改写 | `qRunHtml` `qBarHtml` | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
 | 928 | 增量任务 开始时刻与已用时间 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 929 | 增量任务 不估剩余时间 | 照搬* |  | 留在 `web-unit.js` | 不动 |
 | 930 | 增量任务 首次导入的步骤条 | 照搬 |  | 留在 `web-unit.js` | 不动 |
@@ -1112,7 +1112,7 @@
 | 932 | 增量任务 目录依赖那一步：元素还没写完，解析保存也不打勾 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 933 | 增量任务 目录依赖那一步：根数满了才打勾 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 934 | 增量任务 增量那一路的目录依赖：按增量画 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 935 | 增量任务 目录依赖那一步：画步骤条、不露后端的名字 | 改写 | `qRunHtml` `qBarHtml` |  | 未处置 |
+| 935 | 增量任务 目录依赖那一步：画步骤条、不露后端的名字 | 改写 | `qRunHtml` `qBarHtml` | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
 | 936 | 增量任务 后端会报的步骤名都给中文 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 937 | 增量任务 批次模型半边与收尾前那几步也给中文（不再露出「步骤：units」） | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 938 | 增量任务 增量批次走了首次导入的路：按实际步骤画 | 照搬 |  | 留在 `web-unit.js` | 不动 |
@@ -1138,8 +1138,8 @@
 | 958 | 增量任务 类型 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 959 | 增量任务 队列表：在跑的不进表，暂停时不是节点带出的写「暂停中」，挂起的排最后 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 960 | 增量任务 暂停时只有节点带出的行写「放行」并排最前 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 961 | 增量任务 放行的行高亮、挂起的行标黄 | 文本 |  |  | 未处置 |
-| 962 | 增量任务 节点带出的行写系统库走到哪 | 文本 |  |  | 未处置 |
+| 961 | 增量任务 放行的行高亮、挂起的行标黄 | 文本 |  | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
+| 962 | 增量任务 节点带出的行写系统库走到哪 | 文本 |  | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
 | 963 | 增量任务 没暂停：按原顺序编位次，节点带出也只是排队 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 964 | 增量任务 没暂停：没有高亮的放行行 | 照搬* |  | 留在 `web-unit.js` | 不动 |
 | 965 | 增量任务 库连接断着：排着的行写「等库连接」和从几点断的，位次照旧 | 照搬 |  | 留在 `web-unit.js` | 不动 |
@@ -1147,62 +1147,62 @@
 | 967 | 增量任务 暂停中又断库：放行的行写「等库连接」，其余照旧「暂停中」 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 968 | 增量任务 暂停中又断库：放行的行照旧高亮 | 照搬* |  | 留在 `web-unit.js` | 不动 |
 | 969 | 增量任务 库连接的几种等法 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 970 | 增量任务 队列表的行把字转义 | 改写 | `qRowHtml` |  | 未处置 |
+| 970 | 增量任务 队列表的行把字转义 | 改写 | `qRowHtml` | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
 | 971 | 增量任务 没有队列数据：空表 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 972 | 增量任务 最近完成：成功的写做了什么、用时与变化 | 改写 | `qRecentHtml` `qRecentSummaryHtml` `icon` |  | 未处置 |
-| 973 | 增量任务 最近完成：失败的写失败与原因 | 改写* | `qRecentHtml` `qRecentSummaryHtml` `icon` |  | 未处置 |
-| 974 | 增量任务 最近完成：用时过一分钟写分秒 | 改写 | `qRecentHtml` `qRecentSummaryHtml` `icon` |  | 未处置 |
-| 975 | 增量任务 最近完成：没读到任务列表不说「没有」 | 改写 | `qRecentHtml` |  | 未处置 |
-| 976 | 增量任务 最近完成：读到了但是空的 | 改写 | `qRecentHtml` |  | 未处置 |
-| 977 | 增量任务 最近完成：多批耗时对比写平均与最慢库号及相对耗时条 | 改写 | `qRecentHtml` `qRecentSummaryHtml` `icon` |  | 未处置 |
-| 978 | 增量任务 最近完成：没有耗时数字时不画耗时汇总条 | 改写 | `qRecentHtml` `qRecentSummaryHtml` `icon` |  | 未处置 |
+| 972 | 增量任务 最近完成：成功的写做了什么、用时与变化 | 改写 | `qRecentHtml` `qRecentSummaryHtml` `icon` | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
+| 973 | 增量任务 最近完成：失败的写失败与原因 | 改写* | `qRecentHtml` `qRecentSummaryHtml` `icon` | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
+| 974 | 增量任务 最近完成：用时过一分钟写分秒 | 改写 | `qRecentHtml` `qRecentSummaryHtml` `icon` | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
+| 975 | 增量任务 最近完成：没读到任务列表不说「没有」 | 改写 | `qRecentHtml` | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
+| 976 | 增量任务 最近完成：读到了但是空的 | 改写 | `qRecentHtml` | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
+| 977 | 增量任务 最近完成：多批耗时对比写平均与最慢库号及相对耗时条 | 改写 | `qRecentHtml` `qRecentSummaryHtml` `icon` | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
+| 978 | 增量任务 最近完成：没有耗时数字时不画耗时汇总条 | 改写 | `qRecentHtml` `qRecentSummaryHtml` `icon` | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
 | 979 | 近 24 小时失败 后端给的新的在前：照旧 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 980 | 近 24 小时失败 旧的在前的也排成新的在前 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 981 | 近 24 小时失败 没有时刻、时刻读不懂的排最后，彼此保持原次序 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 982 | 近 24 小时失败 没读到任务摘要：空 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 983 | 近 24 小时失败 不改代理给的数组 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 984 | 近 24 小时失败 网页不再把最后一条当最近那次 | 文本 |  |  | 未处置 |
-| 985 | 增量任务 页签排在「概览与日志」后面 | 文本 |  |  | 未处置 |
-| 986 | 增量任务 概览卡片有「看队列 →」 | 文本 |  |  | 未处置 |
-| 987 | 增量任务 切页认得这一页 | 文本 |  |  | 未处置 |
+| 984 | 近 24 小时失败 网页不再把最后一条当最近那次 | 文本 |  | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
+| 985 | 增量任务 页签排在「概览与日志」后面 | 文本 |  | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
+| 986 | 增量任务 概览卡片有「看队列 →」 | 文本 |  | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 987 | 增量任务 切页认得这一页 | 文本 |  | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
 | 988 | 库阶段不是执行步骤 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 989 | 在跑卡片不把库阶段 system/catalog/design 当步骤名 | 改写 | `qRunHtml` `qBarHtml` |  | 未处置 |
-| 990 | 在跑卡片没有步骤名时仍写出模拟驱动的中文阶段 | 改写 | `qRunHtml` `qBarHtml` |  | 未处置 |
-| 991 | 在跑卡片有步骤名时写中文步骤、不写库阶段 | 改写 | `qRunHtml` `qBarHtml` |  | 未处置 |
+| 989 | 在跑卡片不把库阶段 system/catalog/design 当步骤名 | 改写 | `qRunHtml` `qBarHtml` | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
+| 990 | 在跑卡片没有步骤名时仍写出模拟驱动的中文阶段 | 改写 | `qRunHtml` `qBarHtml` | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
+| 991 | 在跑卡片有步骤名时写中文步骤、不写库阶段 | 改写 | `qRunHtml` `qBarHtml` | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
 | 992 | 前置库失败停跑：排队行标红「前置已停」 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 993 | 前置库失败停跑：队列表用红色芯片 | 改写 | `qRowHtml` |  | 未处置 |
+| 993 | 前置库失败停跑：队列表用红色芯片 | 改写 | `qRowHtml` | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
 | 994 | 前置库失败停跑：缺省或空数组保持排队；挂起行仍写挂起 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 995 | backendUnresponsive 健康检查没通过 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 996 | backendUnresponsive 有进程但不是正常 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 997 | backendUnresponsive 进程不在 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 998 | backendUnresponsive 连不上数据库不算 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 999 | backendUnresponsive 正常或没有后端 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 1000 | 队列开关 健康检查未响应 | 改写 | `renderSubRow` |  | 未处置 |
-| 1001 | 队列开关 进程不在才写没在跑 | 改写 | `renderSubRow` |  | 未处置 |
-| 1002 | 队列开关 连不上数据库优先 | 改写 | `renderSubRow` |  | 未处置 |
-| 1003 | 概览任务卡 健康检查未响应 | 改写 | `renderKpis` `flagHtml` |  | 未处置 |
-| 1004 | 概览任务卡 进程不在 | 改写 | `renderKpis` `flagHtml` |  | 未处置 |
-| 1005 | 概览任务卡 连不上数据库 | 改写 | `renderKpis` `flagHtml` |  | 未处置 |
-| 1006 | 概览任务卡 没时刻时写步骤中文、不露库阶段 | 改写 | `renderKpis` `flagHtml` `qMiniBars` |  | 未处置 |
-| 1007 | 概览任务卡 只有库阶段时不写 design | 改写 | `renderKpis` `flagHtml` `qMiniBars` |  | 未处置 |
-| 1008 | 概览任务卡 模拟驱动的中文阶段照旧写 | 改写 | `renderKpis` `flagHtml` `qMiniBars` |  | 未处置 |
-| 1009 | 概览任务卡 失败次数取明细与 done_24h 的较大值，有明细就弹浮层 | 改写 | `renderKpis` `flagHtml` `icon` |  | 未处置 |
-| 1010 | 概览任务卡 只有 done_24h 失败数时红按钮跳增量任务 | 改写 | `renderKpis` `flagHtml` `icon` |  | 未处置 |
-| 1011 | 概览任务卡 没有失败不标红 | 改写 | `renderKpis` `flagHtml` |  | 未处置 |
-| 1012 | 问题条 失败次数取较大值，主按钮去增量任务 | 改写 | `deriveProblems` |  | 未处置 |
-| 1013 | 问题条 主按钮切到 queue | 改写* | `deriveProblems` |  | 未处置 |
-| 1014 | 问题条 只有 done_24h 失败也列出来 | 改写 | `deriveProblems` |  | 未处置 |
-| 1015 | 问题条 没有失败不列 | 改写 | `deriveProblems` |  | 未处置 |
-| 1016 | 失败浮层 去增量任务页并打开运维面板，不再去任务记录 | 改写 | `openFailList` `icon` `safeUrl` |  | 未处置 |
-| 1017 | 失败浮层 已在增量任务页且没有运维链接：不画空跳转 | 改写 | `openFailList` `icon` |  | 未处置 |
-| 1018 | 失败浮层 已在增量任务页仍给出运维面板 | 改写 | `openFailList` `safeUrl` `icon` |  | 未处置 |
-| 1019 | 失败浮层 不安全的运维链接不画 | 改写 | `openFailList` `safeUrl` |  | 未处置 |
-| 1020 | 增量页 健康检查未响应，不写没在跑 | 改写 | `renderQueue` |  | 未处置 |
-| 1021 | 增量页 进程不在才写没在跑 | 改写 | `renderQueue` |  | 未处置 |
-| 1022 | 增量页 近 24 小时失败数取内存明细与 done_24h 的较大值 | 改写 | `renderQueue` `flagHtml` `icon` 等 6 个 |  | 未处置 |
-| 1023 | 增量页 挂起行的前置库失败停跑如实提示 | 改写* | `renderQueue` `flagHtml` `icon` 等 6 个 |  | 未处置 |
-| 1024 | 增量页 done_24h 失败更多时用它 | 改写 | `renderQueue` `flagHtml` `icon` 等 6 个 |  | 未处置 |
-| 1025 | 增量页 挂起行没有 waiting_on_blocked 时照旧 | 改写* | `renderQueue` `flagHtml` `icon` 等 6 个 |  | 未处置 |
+| 1000 | 队列开关 健康检查未响应 | 改写 | `renderSubRow` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 1001 | 队列开关 进程不在才写没在跑 | 改写 | `renderSubRow` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 1002 | 队列开关 连不上数据库优先 | 改写 | `renderSubRow` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 1003 | 概览任务卡 健康检查未响应 | 改写 | `renderKpis` `flagHtml` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 1004 | 概览任务卡 进程不在 | 改写 | `renderKpis` `flagHtml` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 1005 | 概览任务卡 连不上数据库 | 改写 | `renderKpis` `flagHtml` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 1006 | 概览任务卡 没时刻时写步骤中文、不露库阶段 | 改写 | `renderKpis` `flagHtml` `qMiniBars` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 1007 | 概览任务卡 只有库阶段时不写 design | 改写 | `renderKpis` `flagHtml` `qMiniBars` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 1008 | 概览任务卡 模拟驱动的中文阶段照旧写 | 改写 | `renderKpis` `flagHtml` `qMiniBars` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 1009 | 概览任务卡 失败次数取明细与 done_24h 的较大值，有明细就弹浮层 | 改写 | `renderKpis` `flagHtml` `icon` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 1010 | 概览任务卡 只有 done_24h 失败数时红按钮跳增量任务 | 改写 | `renderKpis` `flagHtml` `icon` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 1011 | 概览任务卡 没有失败不标红 | 改写 | `renderKpis` `flagHtml` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 1012 | 问题条 失败次数取较大值，主按钮去增量任务 | 改写 | `deriveProblems` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 1013 | 问题条 主按钮切到 queue | 改写* | `deriveProblems` | `web-vue/tests/stores/statusStore.test.ts`（同名用例） | 已移植 |
+| 1014 | 问题条 只有 done_24h 失败也列出来 | 改写 | `deriveProblems` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 1015 | 问题条 没有失败不列 | 改写 | `deriveProblems` | `web-vue/tests/domain/overview.test.ts`（同名用例） | 已移植 |
+| 1016 | 失败浮层 去增量任务页并打开运维面板，不再去任务记录 | 改写 | `openFailList` `icon` `safeUrl` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 1017 | 失败浮层 已在增量任务页且没有运维链接：不画空跳转 | 改写 | `openFailList` `icon` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 1018 | 失败浮层 已在增量任务页仍给出运维面板 | 改写 | `openFailList` `safeUrl` `icon` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 1019 | 失败浮层 不安全的运维链接不画 | 改写 | `openFailList` `safeUrl` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 1020 | 增量页 健康检查未响应，不写没在跑 | 改写 | `renderQueue` | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
+| 1021 | 增量页 进程不在才写没在跑 | 改写 | `renderQueue` | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
+| 1022 | 增量页 近 24 小时失败数取内存明细与 done_24h 的较大值 | 改写 | `renderQueue` `flagHtml` `icon` 等 6 个 | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
+| 1023 | 增量页 挂起行的前置库失败停跑如实提示 | 改写* | `renderQueue` `flagHtml` `icon` 等 6 个 | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
+| 1024 | 增量页 done_24h 失败更多时用它 | 改写 | `renderQueue` `flagHtml` `icon` 等 6 个 | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
+| 1025 | 增量页 挂起行没有 waiting_on_blocked 时照旧 | 改写* | `renderQueue` `flagHtml` `icon` 等 6 个 | `web-vue/tests/components/queue.test.ts`（同名用例） | 已移植 |
 
 ## 段 21（M2）服务守护（规范 045）：开关出不出、为什么置灰、每个服务的一句、菜单里的「恢复自动重启」、开关和恢复发什么请求
 
@@ -1240,26 +1240,26 @@
 | 1053 | 守护一句 最近一次还在跑 / 不知道结果 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 1054 | 守护一句 不知道结果的提示说为什么 | 照搬 |  | 留在 `web-unit.js` | 不动 |
 | 1055 | 守护一句 最近一次的提示：时刻、进程号、任务号、结果 | 照搬 |  | 留在 `web-unit.js` | 不动 |
-| 1056 | 守护一句 拼成 HTML：转义、带提示、按服务名找 | 改写 | `watchdogLineHtml` |  | 未处置 |
-| 1057 | 守护一句 没有守护一节（老代理）、没什么好说：不出 | 改写 | `watchdogLineHtml` |  | 未处置 |
-| 1058 | 守护菜单 暂停了：有「恢复自动重启」，在「设置…」前面 | 改写 | `openSvcMenu` |  | 未处置 |
-| 1059 | 守护菜单 没暂停：没有 | 改写 | `openSvcMenu` |  | 未处置 |
-| 1060 | 守护菜单 开关关着：没有 | 改写 | `openSvcMenu` |  | 未处置 |
-| 1061 | 守护菜单 状态里没有守护：没有 | 改写 | `openSvcMenu` |  | 未处置 |
-| 1062 | 守护菜单 代理不报 watchdog.v1：没有 | 改写 | `openSvcMenu` |  | 未处置 |
-| 1063 | 守护菜单 没有令牌：置灰说原因 | 改写 | `openSvcMenu` |  | 未处置 |
-| 1064 | 守护菜单 拿不到状态：置灰 | 改写 | `openSvcMenu` |  | 未处置 |
-| 1065 | 守护菜单 有任务在跑：照样能点（恢复不是任务） | 改写 | `openSvcMenu` |  | 未处置 |
-| 1066 | 守护开关 紧挨「服务」标题、默认藏着、是开关 | 文本 |  |  | 未处置 |
-| 1067 | 守护开关 字是「自动重启」 | 文本 |  |  | 未处置 |
-| 1068 | 守护菜单 点「恢复自动重启」交给 resumeWatchdog | 文本 |  |  | 未处置 |
-| 1069 | 守护一句 有样式：不撑宽状态列，长了省略 | 文本 |  |  | 未处置 |
-| 1070 | 守护开关 开着点一下发关、关着点一下发开，发完刷新 | 改写 | `toggleWatchdog` |  | 未处置 |
-| 1071 | 守护开关 状态里没有守护：不发请求 | 改写 | `toggleWatchdog` |  | 未处置 |
-| 1072 | 守护恢复 发 POST /v1/watchdog/resume 带服务名，说一声再刷新 | 改写 | `resumeWatchdog` |  | 未处置 |
-| 1073 | 守护 出错照实说 | 改写 | `toggleWatchdog` `resumeWatchdog` |  | 未处置 |
-| 1074 | 守护 401 不另外说（填令牌的框已经弹出来） | 改写 | `toggleWatchdog` `resumeWatchdog` |  | 未处置 |
-| 1075 | 守护 回话前切了服务器：不说也不刷新 | 改写 | `resumeWatchdog` |  | 未处置 |
+| 1056 | 守护一句 拼成 HTML：转义、带提示、按服务名找 | 改写 | `watchdogLineHtml` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 1057 | 守护一句 没有守护一节（老代理）、没什么好说：不出 | 改写 | `watchdogLineHtml` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 1058 | 守护菜单 暂停了：有「恢复自动重启」，在「设置…」前面 | 改写 | `openSvcMenu` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 1059 | 守护菜单 没暂停：没有 | 改写 | `openSvcMenu` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 1060 | 守护菜单 开关关着：没有 | 改写 | `openSvcMenu` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 1061 | 守护菜单 状态里没有守护：没有 | 改写 | `openSvcMenu` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 1062 | 守护菜单 代理不报 watchdog.v1：没有 | 改写 | `openSvcMenu` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 1063 | 守护菜单 没有令牌：置灰说原因 | 改写 | `openSvcMenu` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 1064 | 守护菜单 拿不到状态：置灰 | 改写 | `openSvcMenu` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 1065 | 守护菜单 有任务在跑：照样能点（恢复不是任务） | 改写 | `openSvcMenu` | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 1066 | 守护开关 紧挨「服务」标题、默认藏着、是开关 | 文本 |  | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 1067 | 守护开关 字是「自动重启」 | 文本 |  | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 1068 | 守护菜单 点「恢复自动重启」交给 resumeWatchdog | 文本 |  | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 1069 | 守护一句 有样式：不撑宽状态列，长了省略 | 文本 |  | `web-vue/tests/components/overview.test.ts`（同名用例） | 已移植 |
+| 1070 | 守护开关 开着点一下发关、关着点一下发开，发完刷新 | 改写 | `toggleWatchdog` | `web-vue/tests/stores/statusStore.test.ts`（同名用例） | 已移植 |
+| 1071 | 守护开关 状态里没有守护：不发请求 | 改写 | `toggleWatchdog` | `web-vue/tests/stores/statusStore.test.ts`（同名用例） | 已移植 |
+| 1072 | 守护恢复 发 POST /v1/watchdog/resume 带服务名，说一声再刷新 | 改写 | `resumeWatchdog` | `web-vue/tests/stores/statusStore.test.ts`（同名用例） | 已移植 |
+| 1073 | 守护 出错照实说 | 改写 | `toggleWatchdog` `resumeWatchdog` | `web-vue/tests/stores/statusStore.test.ts`（同名用例） | 已移植 |
+| 1074 | 守护 401 不另外说（填令牌的框已经弹出来） | 改写 | `toggleWatchdog` `resumeWatchdog` | `web-vue/tests/stores/statusStore.test.ts`（同名用例） | 已移植 |
+| 1075 | 守护 回话前切了服务器：不说也不刷新 | 改写 | `resumeWatchdog` | `web-vue/tests/stores/statusStore.test.ts`（同名用例） | 已移植 |
 
 ## 段 22（M5）异地协同（规范 046）：校验、成员匹配、下发编排、密钥只在内存
 

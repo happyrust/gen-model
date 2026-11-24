@@ -9,9 +9,9 @@
 | id | 里程碑 | 所在组件 |
 |---|---|---|
 | `btn-create-site` | M4 | |
-| `btn-open-upgrade` | M2 | |
-| `btn-pkg-compare` | M2 | |
-| `btn-refresh-versions` | M2 | |
+| `btn-open-upgrade` | M2 | `ServicesCard.vue`（按钮在；点了打开的弹窗在 M4） |
+| `btn-pkg-compare` | M2 | `ServicesCard.vue`（按钮在；点了要做的对比在 M4） |
+| `btn-refresh-versions` | M2 | `ServicesCard.vue` |
 | `btn-site-done` | M4 | |
 | `btn-theme` | M1 | `TopHeader.vue` |
 | `btn-up-apply` | M4 | |
@@ -25,7 +25,7 @@
 | `cfg-port-fe` | M3 | |
 | `cfg-port-rs` | M3 | |
 | `cfg-target-label` | M3 | |
-| `cmp-server-select` | M2 | |
+| `cmp-server-select` | M2 | `ServicesCard.vue` |
 | `confirm-body` | M1 | `ConfirmModal.vue` |
 | `confirm-modal` | M1 | `ConfirmModal.vue` |
 | `confirm-ok` | M1 | `ConfirmModal.vue` |
@@ -43,8 +43,8 @@
 | `rooms-body` | M3 | |
 | `rooms-notes` | M3 | |
 | `rooms-summary` | M3 | |
-| `services-card` | M2 | |
-| `services-tbody` | M2 | |
+| `services-card` | M2 | `ServicesCard.vue` |
+| `services-tbody` | M2 | `ServicesCard.vue` |
 | `site-code` | M4 | |
 | `site-dir` | M4 | |
 | `site-done` | M4 | |
@@ -94,12 +94,12 @@
 | `up-site-note` | M4 | |
 | `up-svc-tabs` | M4 | |
 | `view-config` | M1 | `ConfigView.vue`（M1 是空容器） |
-| `view-jobs` | M1 | `JobsView.vue`（M1 是空容器） |
-| `view-overview` | M1 | `OverviewView.vue`（M1 是空容器） |
+| `view-jobs` | M1 | `JobsView.vue`（M1 是空容器，M2 接上） |
+| `view-overview` | M1 | `OverviewView.vue`（M1 是空容器，M2 接上） |
 | `view-rooms` | M1 | `RoomsView.vue`（M1 是空容器） |
-| `wd-desc` | M2 | |
-| `wd-switch` | M2 | |
-| `wd-toggle` | M2 | |
+| `wd-desc` | M2 | `ServicesCard.vue` |
+| `wd-switch` | M2 | `ServicesCard.vue` |
+| `wd-toggle` | M2 | `ServicesCard.vue` |
 
 场景的选择器里还出现了下面这些 id。它们不在旧的静态标记里，是运行时生成的，或者只是备选选择器。逐个确认后写明结论：
 
@@ -176,6 +176,24 @@ M0 盘点的是 id、`data-*`、类名和全局名。把 4 份场景的选择器
 | `body` 带一个 `data-v-app` 属性，子元素首尾各有一个空文本节点 | 应用直接挂在 `body` 上（旧样式把 `body` 当纵向弹性容器，顶栏、主体、页脚、弹窗必须是它的直接子元素） |
 | `#tip`、`#pop` 一直带着 `style="left:…;top:…"` | 位置由状态绑定；旧页面是第一次显示时才写 |
 | `#top-host` 还没读到状态时没有提示 | 旧页面切换目标后、新状态到达前会留着上一个站点的提示 |
+
+## 有意的差别（M2）
+
+| 差别 | 原因 |
+|---|---|
+| 还没读到状态时（刚打开、刚切换目标），四张卡上不带上一份状态留下的提示 | 旧页面这时只把数字换成占位，提示还是上一个目标的，和上面 `#top-host` 是同一类。读到过状态以后，旧页面那几处「提示没清」的现象照样保留（比如后端停了以后，「后端任务」卡上空着的那一条还带着上次的提示），这一点对拍要求一致 |
+| 下拉框（服务器、站点、对比服务器）的选中项由指令 `v-select-value` 写到元素的 `value` 上 | 用框架的 `:value` 或 `:selected` 绑定，会在元素上多出旧页面没有的属性；指令只改选中状态，页面结构和旧页面一样。不算页面上的差别，记在这里是提醒后面的下拉框都这样写 |
+
+## 暂时的差别
+
+做到对应的里程碑就消失。M6 出口时这张表应该是空的（看板 CT-32 收口检查）。
+
+| 差别 | 到哪个里程碑消失 |
+|---|---|
+| 「异地协同」页签（`#tab-collab`）一直藏着。旧页面在代理有 `collab.v1` 能力时会显示它 | M5 |
+| 这些入口点了只弹一条「在新页面里还没做」的消息：创建站点、连接服务器、编辑服务器、分享站点配置、导入分享的站点（M1 起），版本与升级、对比本地包、版本推送、对比下拉框里的「添加…」、首屏的「开始配置…」（M2 起） | M4（看板 CT-22 收口） |
+| 服务菜单的「设置…」只切到设置页，不滚到对应的分组 | M3 |
+| 设计库、房间、设置、异地协同四页还是空容器 | M3、M5 |
 
 ## 豁免表
 

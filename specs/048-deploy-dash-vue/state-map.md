@@ -38,26 +38,26 @@
 | `confirmResolve` | 337 | let | `null` | 2 | 模块私有（`uiStore`） |  |
 | `lastSeq` | 366 | let | `0` | 3 | 模块私有（`statusStore`） |  |
 | `lastInstance` | 367 | let | `''` | 3 | 模块私有（`statusStore`） |  |
-| `lastNoticeSeq` | 368 | let | `0` | 6 | | |
-| `noticeReady` | 369 | let | `false` | 4 | | |
-| `noticeFetching` | 370 | let | `false` | 1 | | |
-| `recentNotices` | 371 | let | `[]` | 5 | | |
+| `lastNoticeSeq` | 368 | let | `0` | 6 | 模块私有（`statusStore`） | 已经看过的通知序号；别处要比它时用 `statusStore.lastNoticeSeq()` 读 |
+| `noticeReady` | 369 | let | `false` | 4 | 模块私有（`statusStore`） |  |
+| `noticeFetching` | 370 | let | `false` | 1 | 模块私有（`statusStore`） |  |
+| `recentNotices` | 371 | let | `[]` | 5 | `statusStore.recentNotices` | 整体替换，不做深层代理（S6） |
 | `lastStatus` | 372 | let | `null` | 49 | `statusStore.lastStatus` | 整体替换，不做深层代理（S6） |
 | `agentInfo` | 373 | let | `null` | 19 | `fleetStore.agentInfo` | 属于「当前目标」：有没有多站点能力要看它 |
-| `logSource` | 374 | let | `'backend'` | 5 | | |
-| `logLevel` | 375 | let | `'all'` | 2 | | |
-| `logAfter` | 376 | let | `-1` | 2 | | |
-| `logLines` | 377 | let | `[]` | 6 | | |
-| `logPaused` | 378 | let | `false` | 3 | | |
+| `logSource` | 374 | let | `'backend'` | 5 | `logStore.logSource` |  |
+| `logLevel` | 375 | let | `'all'` | 2 | `logStore.logLevel` |  |
+| `logAfter` | 376 | let | `-1` | 2 | 模块私有（`logStore`） | 读日志的游标 |
+| `logLines` | 377 | let | `[]` | 6 | 模块私有（`logStore`） | 缓冲里的行；要显示的那些算出来放在 `logStore.rows` |
+| `logPaused` | 378 | let | `false` | 3 | `logStore.logPaused` |  |
 | `dbnumsList` | 379 | let | `[]` | 8 | | |
 | `selectedDbnums` | 380 | let | `new Set()` | 7 | | |
-| `svcVersions` | 381 | let | `{}` | 16 | | |
-| `svcCompareMap` | 382 | let | `{}` | 12 | | |
-| `localComparisons` | 383 | let | `{}` | 14 | | |
-| `pkgCmpArts` | 384 | let | `null` | 4 | | |
-| `cmpServerPref` | 386 | let | `localStorage.getItem(CMP_SERVER_KEY) \|\| ''` | 6 | | |
+| `svcVersions` | 381 | let | `{}` | 16 | `upgradeStore.svcVersions` | M2 只有读（`loadServiceVersions`）；升级弹窗里的写入在 M4 |
+| `svcCompareMap` | 382 | let | `{}` | 12 | `upgradeStore.svcCompareMap` | 按路径对比的结果；M2 只有版本格读它，写入在 M4 |
+| `localComparisons` | 383 | let | `{}` | 14 | `upgradeStore.localComparisons` | 对比本地包的结果；M2 只有版本格读它，写入在 M4 |
+| `pkgCmpArts` | 384 | let | `null` | 4 | `upgradeStore.pkgCmpArts` | 写入在 M4 |
+| `cmpServerPref` | 386 | let | `localStorage.getItem(CMP_SERVER_KEY) \|\| ''` | 6 | `upgradeStore.cmpServerPref` |  |
 | `addingForCompare` | 387 | let | `false` | 5 | | |
-| `peerCompare` | 388 | let | `{ base: null, host: '', role: '', loading: f…` | 6 | | |
+| `peerCompare` | 388 | let | `{ base: null, host: '', role: '', loading: f…` | 6 | `upgradeStore.peerCompare` | 整体替换 |
 | `upgradeInventory` | 389 | let | `{}` | 6 | | |
 | `upgradeHistory` | 390 | let | `{}` | 3 | | |
 | `releaseSelection` | 391 | let | `null` | 4 | | |
@@ -74,37 +74,37 @@
 | 名字 | 行 | 声明 | 初值 | 引用 | 去向 | 说明 |
 |---|---:|---|---|---:|---|---|
 | `conn` | 7 | let | `newConn()` | 5 | `statusStore.conn` |  |
-| `hist` | 65 | let | `[]` | 7 | | |
-| `histWorst` | 66 | let | `{}` | 3 | | |
-| `histLastAt` | 67 | let | `0` | 2 | | |
-| `histSavedAt` | 67 | let | `0` | 2 | | |
-| `stateSince` | 213 | let | `{}` | 3 | | |
-| `doctorFinding` | 244 | let | `null` | 5 | | |
-| `curProblems` | 361 | let | `[]` | 4 | | |
+| `hist` | 65 | let | `[]` | 7 | `statusStore.hist` | 整体替换，不做深层代理（S6） |
+| `histWorst` | 66 | let | `{}` | 3 | 模块私有（`statusStore`） |  |
+| `histLastAt` | 67 | let | `0` | 2 | 模块私有（`statusStore`） |  |
+| `histSavedAt` | 67 | let | `0` | 2 | 模块私有（`statusStore`） |  |
+| `stateSince` | 213 | let | `{}` | 3 | 模块私有（`statusStore`） | 各服务从什么时候起是现在这个状态；外面用 `statusStore.waitingMsOf(s)` |
+| `doctorFinding` | 244 | let | `null` | 5 | `jobsStore.doctorFinding` |  |
+| `curProblems` | 361 | let | `[]` | 4 | `statusStore.ctx.problems` | 改成计算值。问题清单浮层打开时拿当时的一份来画，点的时候按当前的清单做（旧行为，见 legacy-changes.md 的 L6） |
 | `activeSiteInfo` | 362 | let | `null` | 5 | `statusStore.activeSiteInfo` | 改成计算值，不再在画页面时顺手赋值 |
 | `statusEpoch` | 1630 | let | `0` | 2 | 模块私有（`statusStore`） |  |
 | `statusAbort` | 1630 | let | `null` | 2 | 模块私有（`statusStore`） |  |
 | `myJobs` | 1689 | const | `new Set()` | 4 | `jobsStore.myJobs` |  |
-| `jobWatchReady` | 1690 | let | `false` | 2 | | |
-| `lastJobId` | 1690 | let | `null` | 2 | | |
-| `plantUiPending` | 1833 | const | `new Map()` | 3 | | |
+| `jobWatchReady` | 1690 | let | `false` | 2 | 模块私有（`jobsStore`） |  |
+| `lastJobId` | 1690 | let | `null` | 2 | 模块私有（`jobsStore`） |  |
+| `plantUiPending` | 1833 | const | `new Map()` | 3 | `jobsStore.plantUiPending` | 普通的 Map，不需要响应式 |
 
 ## c3-actions.js（12 个）
 
 | 名字 | 行 | 声明 | 初值 | 引用 | 去向 | 说明 |
 |---|---:|---|---|---:|---|---|
-| `logEpoch` | 7 | let | `0` | 4 | | |
-| `logLoaded` | 7 | let | `false` | 5 | | |
-| `logErr` | 7 | let | `''` | 5 | | |
-| `logFollow` | 8 | let | `true` | 6 | | |
-| `logUnseen` | 8 | let | `0` | 6 | | |
-| `logUid` | 8 | let | `0` | 3 | | |
-| `logAbort` | 8 | let | `null` | 2 | | |
-| `logFile` | 8 | let | `''` | 3 | | |
-| `logCleared` | 8 | let | `false` | 5 | | |
-| `logDom` | 9 | let | `{ key: '', upto: 0, rows: false }` | 2 | | |
-| `allLogCursors` | 10 | let | `{}` | 2 | | |
-| `logSearchTimer` | 11 | let | `0` | 1 | | |
+| `logEpoch` | 7 | let | `0` | 4 | 模块私有（`logStore`） |  |
+| `logLoaded` | 7 | let | `false` | 5 | 模块私有（`logStore`） |  |
+| `logErr` | 7 | let | `''` | 5 | 模块私有（`logStore`） |  |
+| `logFollow` | 8 | let | `true` | 6 | `logStore.logFollow` |  |
+| `logUnseen` | 8 | let | `0` | 6 | `logStore.logUnseen` |  |
+| `logUid` | 8 | let | `0` | 3 | 模块私有（`logStore`） |  |
+| `logAbort` | 8 | let | `null` | 2 | 模块私有（`logStore`） |  |
+| `logFile` | 8 | let | `''` | 3 | 模块私有（`logStore`） |  |
+| `logCleared` | 8 | let | `false` | 5 | 模块私有（`logStore`） |  |
+| `logDom` | 9 | let | `{ key: '', upto: 0, rows: false }` | 2 | 模块私有（`logStore`） | 记着上一次显示用的筛选条件和显示到第几行，用来判断能不能只接上新行；不再代表页面上的元素 |
+| `allLogCursors` | 10 | let | `{}` | 2 | 模块私有（`logStore`） |  |
+| `logSearchTimer` | 11 | let | `0` | 1 | 组件局部（`LogCard.vue` 的 `searchTimer`） |  |
 
 ## d-dbnums.js（2 个）
 
@@ -125,7 +125,7 @@
 
 | 名字 | 行 | 声明 | 初值 | 引用 | 去向 | 说明 |
 |---|---:|---|---|---:|---|---|
-| `selectedJobId` | 1 | let | `null` | 4 | | |
+| `selectedJobId` | 1 | let | `null` | 4 | `jobsStore.selectedJobId` |  |
 
 ## f2-config.js（9 个）
 
@@ -217,13 +217,13 @@
 
 | 名字 | 分片 | 引用 | 接替机制 |
 |---|---|---:|---|
-| `sitesSeq` | c0-servers.js | 1 | |
-| `switchEpoch` | c0-servers.js | 54 | |
+| `sitesSeq` | c0-servers.js | 1 | 模块私有的序号（`fleetStore`）：读站点清单只认最后发的那一次 |
+| `switchEpoch` | c0-servers.js | 54 | `fleetStore.epoch`：只由 `switchTarget()` 加一（S1），迟到的答复由 `apiClient` 统一丢弃（S2） |
 | `importProbeSeq` | c0-servers.js | 3 | |
-| `lastSeq` | c1-core.js | 3 | |
-| `lastNoticeSeq` | c1-core.js | 6 | |
-| `statusEpoch` | c2-status.js | 2 | |
-| `logEpoch` | c3-actions.js | 4 | |
+| `lastSeq` | c1-core.js | 3 | 是游标不是守卫：状态的序号，下一轮带着去问（`statusStore` 模块私有） |
+| `lastNoticeSeq` | c1-core.js | 6 | 是游标不是守卫：已经看过的通知序号（`statusStore` 模块私有） |
+| `statusEpoch` | c2-status.js | 2 | 模块私有的纪元（`statusStore`）：重起状态轮询时加一，旧的那一轮循环自己退出；换目标后迟到的答复另由 `fleetStore.epoch` 挡 |
+| `logEpoch` | c3-actions.js | 4 | 模块私有的纪元（`logStore`）：换来源、换目标、代理重启时加一，路上的答复作废 |
 | `roomsPaintSeq` | d2-rooms.js | 1 | |
 | `siteGateSeq` | f3-site.js | 3 | |
 | `siteProjSeq` | f3-site.js | 2 | |
@@ -238,14 +238,14 @@
 
 | 位置 | 所在函数 | 种类 | 调用 | 周期与暂停条件 | 接替 |
 |---|---|---|---|---|---|
-| c1-core.js:34 | `sleep` | setTimeout | `setTimeout(r, ms)` | | |
-| c1-core.js:88 | `timeoutSignal` | setTimeout | `setTimeout(() => c.abort(), ms)` | | |
-| c1-core.js:150 | `Tip` | setTimeout | `setTimeout(() => { if (cur === t && document.contains(t)) show(t); }, ` | | |
-| c1-core.js:283 | `toast` | setTimeout | `setTimeout(() => t.remove(), ttl)` | | |
-| c2-status.js:1643 | `pollStatus` | setTimeout | `setTimeout(() => { timedOut = true; ctl.abort(); }, STATUS_TIMEOUT)` | | |
-| c2-status.js:1770 | `onJobFinished` | setTimeout | `setTimeout(() => loadServiceVersions(true), 1500)` | | |
-| c3-actions.js:55 | `onLogSearchInput` | setTimeout | `setTimeout(() => renderLogs(), 180)` | | |
-| c3-actions.js:184 | `pollLogs` | setTimeout | `setTimeout(() => ctl.abort(), 15000)` | | |
+| c1-core.js:34 | `sleep` | setTimeout | `setTimeout(r, ms)` | 按调用处给的毫秒数等一次 | 照搬：`domain/core.js` `sleep(ms)` |
+| c1-core.js:88 | `timeoutSignal` | setTimeout | `setTimeout(() => c.abort(), ms)` | 按调用处给的毫秒数，到时中止请求（探测各台服务器 4 秒，立即刷新 5 秒；连接服务器弹窗里的几处在 M4） | 照搬：`domain/core.js` `timeoutSignal(ms)`，由 `services/apiClient.ts` 用 |
+| c1-core.js:150 | `Tip` | setTimeout | `setTimeout(() => { if (cur === t && document.contains(t)) show(t); }, ` | 鼠标停留 350 毫秒后出提示框；键盘焦点马上出 | `uiStore` 的提示框（`tipArm`，同样的延时） |
+| c1-core.js:283 | `toast` | setTimeout | `setTimeout(() => t.remove(), ttl)` | 出错的消息留 10 秒，其余 4.5 秒；指明一直留着的不自动消失 | `uiStore.toast()`（同样的时长） |
+| c2-status.js:1643 | `pollStatus` | setTimeout | `setTimeout(() => { timedOut = true; ctl.abort(); }, STATUS_TIMEOUT)` | 一次状态请求最多等 40 秒（长轮询最长挂 25 秒，再宽限 15 秒） | `statusStore` 的状态轮询（同样的超时，常量 `STATUS_TIMEOUT` 照搬） |
+| c2-status.js:1770 | `onJobFinished` | setTimeout | `setTimeout(() => loadServiceVersions(true), 1500)` | 启停类任务做完 1.5 秒后重读一次服务版本 | `jobsStore` 的 `onJobFinished`（同样的延时） |
+| c3-actions.js:55 | `onLogSearchInput` | setTimeout | `setTimeout(() => renderLogs(), 180)` | 输入停 180 毫秒再筛；清空搜索词不等 | 组件内的延时：`LogCard.vue` `onSearchInput()` |
+| c3-actions.js:184 | `pollLogs` | setTimeout | `setTimeout(() => ctl.abort(), 15000)` | 一次日志请求最多等 15 秒 | `logStore` 的日志轮询（同样的超时） |
 | d2-rooms.js:473 | `roomsAfterPaint` | setTimeout | `setTimeout(fn, 0)` | | |
 | f2-config.js:98 | `gotoConfigGroup` | setTimeout | `setTimeout(go, 1500)` | | |
 | f2-config.js:113 | `scrollToConfigGroup` | setTimeout | `setTimeout(() => el.classList.remove('flash'), 1600)` | | |
@@ -254,8 +254,8 @@
 | j-collab.js:3231 | `collabBoot` | setInterval | `setInterval(collabTick, 10000)` | | |
 | j-collab.js:3232 | `collabBoot` | setInterval | `setInterval(collabLiveTick, 2000)` | | |
 | j3-collab-live.js:978 | `collabScheduleSyntheticReplay` | setTimeout | `setTimeout(applyFrame, offsetMs)` | | |
-| i-init.js:9 | `startLoops` | setInterval | `setInterval(tick, 1000)` | | |
-| i-init.js:10 | `startLoops` | setInterval | `setInterval(() => { if (document.hidden && (++probeTickCounter %` | | |
+| i-init.js:9 | `startLoops` | setInterval | `setInterval(tick, 1000)` | 每秒一次；标签页在后台时不做 | `stores/boot.ts` `startLoops()` 里每秒的定时：`statusStore.tick()`、`uiStore.tick()`、`fleetStore.refreshSaved()` |
+| i-init.js:10 | `startLoops` | setInterval | `setInterval(() => { if (document.hidden && (++probeTickCounter %` | 每 10 秒探测一遍各台服务器；标签页在后台时每 6 次才做一次（每分钟） | `stores/boot.ts` `startLoops()` 里 10 秒的定时：`fleetStore.probeAll()` |
 
 ## 浏览器存储的键
 
@@ -263,13 +263,13 @@
 
 | 存储 | 键 | 操作 | 位置 | 值的格式 | 接管的 store |
 |---|---|---|---|---|---|
-| localStorage | `aios_agent_token` | getItem、setItem | c0-servers.js:347 c0-servers.js:395 c0-servers.js:781 c0-servers.js:1142 等 8 处 | | |
-| localStorage | `aios_agent_username` | setItem、getItem | c0-servers.js:1069 c1-core.js:449 c1-core.js:472 | | |
+| localStorage | `aios_agent_token` | getItem、setItem | c0-servers.js:347 c0-servers.js:395 c0-servers.js:781 c0-servers.js:1142 等 8 处 | 令牌原文（本页所在那台服务器的） | `fleetStore` |
+| localStorage | `aios_agent_username` | setItem、getItem | c0-servers.js:1069 c1-core.js:449 c1-core.js:472 | 上次登录用的账号名 | `fleetStore` |
 | localStorage | `aios_collab_status_view` | getItem、setItem | j-collab.js:1000 j-collab.js:1413 | | |
-| localStorage | `aios_dash_active_server` | getItem、setItem | c0-servers.js:349 c0-servers.js:825 | | |
-| localStorage | `aios_dash_cmp_server` | removeItem、setItem、getItem | c0-servers.js:766 c0-servers.js:1078 c1-core.js:386 g2-upgrade-cmp.js:264 等 5 处 | | |
-| localStorage | `aios_dash_cur_sites` | getItem、setItem | c0-servers.js:328 c0-servers.js:344 | | |
-| localStorage | `aios_dash_servers` | getItem、setItem | c0-servers.js:368 c0-servers.js:411 c0-servers.js:758 c0-servers.js:1064 等 5 处 | | |
-| localStorage | `aios_dash_sidebar_collapsed` | setItem、getItem | c0-servers.js:495 i-init.js:161 | | |
-| localStorage | `aios_dash_theme` | setItem | c1-core.js:412 | | |
-| sessionStorage | `（计算得出）histKey()` | getItem、setItem | c2-status.js:80 c2-status.js:87 | | |
+| localStorage | `aios_dash_active_server` | getItem、setItem | c0-servers.js:349 c0-servers.js:825 | 正看着的服务器地址（规范化后的 `http://主机:端口`）；本页所在的那台存空串 | `fleetStore` |
+| localStorage | `aios_dash_cmp_server` | removeItem、setItem、getItem | c0-servers.js:766 c0-servers.js:1078 c1-core.js:386 g2-upgrade-cmp.js:264 等 5 处 | `__none__`（不对比）、`__local__`（比本页所在的那台）或一台服务器的地址；没选过就没有这个键 | `upgradeStore`（从列表移除那台服务器时，`fleetStore` 通知它清掉） |
+| localStorage | `aios_dash_cur_sites` | getItem、setItem | c0-servers.js:328 c0-servers.js:344 | JSON 对象：键是服务器地址（本页所在的那台是 `local`），值是上次看的站点名；看默认站点就不记 | `fleetStore` |
+| localStorage | `aios_dash_servers` | getItem、setItem | c0-servers.js:368 c0-servers.js:411 c0-servers.js:758 c0-servers.js:1064 等 5 处 | JSON 数组，每项 `{ base, token, username, name, note }`（别名最长 64 字，备注最长 120 字） | `fleetStore` |
+| localStorage | `aios_dash_sidebar_collapsed` | setItem、getItem | c0-servers.js:495 i-init.js:161 | `1` 收起，`0` 展开 | `uiStore` |
+| localStorage | `aios_dash_theme` | setItem | c1-core.js:412 | `dark` 或 `light` | `uiStore` 写；读在 index.html 开头的内联脚本里（首帧之前，和旧页面一样） |
+| sessionStorage | `（计算得出）histKey()` | getItem、setItem | c2-status.js:80 c2-status.js:87 | 键是 `aios_dash_hist:` 加服务器地址（本页所在的那台是 `local`），看别的站点时再加 `\|站点名小写`；值是 JSON `{ v: 1, samples: [采样点] }` | `statusStore` |
