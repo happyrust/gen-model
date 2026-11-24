@@ -292,6 +292,10 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
 .st-pill.dis{box-shadow:inset 0 0 0 1px var(--line-strong);color:var(--muted)}
 .st-pill .ico{width:12px;height:12px;stroke-width:2;color:inherit}
 .st-why{font-size:12px;color:var(--muted)}
+/* 状态下面守护的一句（规范 045）：一行写不下就省略，完整的在提示里。width:0 + min-width:100% 让它不参与列宽：
+   句子变了，状态列不跟着跳 */
+.wd-line{display:block;width:0;min-width:100%;margin-top:2px;font-size:11.5px;line-height:1.35;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:default}
+.wd-line.warn{color:var(--warn-text)}
 /* 「等待 · 1 分 35 秒」里的时长：分隔点由样式加，手机上时长折到下一行时不带这个点 */
 .st-dur{margin-left:-2px}
 .st-dur::before{content:"·";margin-right:4px}
@@ -521,7 +525,7 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
   /* 手机：原因、时长折到状态下面一行；进程号和行内的「日志」不显示（点服务名一样看日志）。三列正好放下，有异常时也不用横着滑才够得到「重启」 */
   .svc-table .col-state{width:88px}
   .st{flex-wrap:wrap;row-gap:2px}
-  .st-why,.st-dur{white-space:normal}
+  .st-why,.st-dur,.wd-line{white-space:normal}
   .st-dur{margin-left:0}
   .st-dur::before{content:none}
   .svc-pid{display:none}
@@ -843,7 +847,7 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
     <div class="select-wrap site-select-wrap hidden" id="site-select-wrap"><select id="target-site-select" onchange="onSiteSelectChange(this.value)" aria-label="当前管理的站点"></select></div>
     <button onclick="openSiteModal()" aria-label="创建站点" data-tip="创建站点：给还没配置过的服务器做首次配置，或者在已经有站点的服务器上再建一个"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg><span class="top-add-label">创建站点</span></button>
     <button class="icon-btn" id="btn-theme" onclick="toggleTheme()" aria-label="切换深浅色" data-tip="切到深色"><svg class="ico" aria-hidden="true"><use id="theme-ico" href="#i-moon"/></svg></button>
-    <button class="icon-btn" onclick="openTokenModal()" aria-label="访问令牌" data-tip="访问令牌"><svg class="ico" aria-hidden="true"><use href="#i-key"/></svg></button>
+    <button class="icon-btn" onclick="openTokenModal()" aria-label="账号登录" data-tip="账号登录"><svg class="ico" aria-hidden="true"><use href="#i-key"/></svg></button>
   </div>
 </header>
 
@@ -946,6 +950,11 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
       <div class="card-head">
         <div class="card-head-left">
           <h2 class="card-title">服务</h2>
+          <button type="button" class="toggle-wrap hidden" id="wd-toggle" role="switch" aria-checked="false" aria-disabled="true" onclick="toggleWatchdog()">
+            <span class="switch" id="wd-switch"></span>
+            <span>自动重启</span>
+            <span class="toggle-desc" id="wd-desc">—</span>
+          </button>
           <span id="pkg-cmp-summary" class="card-note"></span>
         </div>
         <div class="card-tools">
@@ -1116,6 +1125,7 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
       </div>
       <div class="card-tools">
         <span class="card-note" id="dbnum-sel-count"></span>
+        <button class="btn-sm" id="btn-dbnums-init-all" onclick="triggerInitAllDbnums()" aria-disabled="true" data-tip="无需勾选，将全部未初始化的设计库排入初始化队列">一键初始化全部…</button>
         <button class="primary" id="btn-dbnums-run" onclick="triggerDbnums()" aria-disabled="true" data-tip="先勾选至少一个库">生成所选库的模型…</button>
       </div>
     </div>
@@ -1127,9 +1137,13 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
     <p class="card-note" id="dbnum-room-note">生成模型时会自动计算房间关系。</p>
     <div class="table-scroll tall">
       <table class="data-table">
-        <thead><tr>
+        <thead id="dbnums-head"><tr>
           <th class="col-check"><input type="checkbox" id="dbnum-all" aria-label="全选当前列表" onchange="toggleAllDbnums(this.checked)"></th>
-          <th>库号</th><th>类型</th><th>名称</th><th class="num">文件大小</th><th>模型</th>
+          <th aria-sort="ascending"><button type="button" class="th-sort active" data-sort="dbnum" data-dir="asc" onclick="sortDbnums('dbnum')">库号</button></th>
+          <th aria-sort="none"><button type="button" class="th-sort" data-sort="type" onclick="sortDbnums('type')">类型</button></th>
+          <th aria-sort="none"><button type="button" class="th-sort" data-sort="name" onclick="sortDbnums('name')">名称</button></th>
+          <th class="num" aria-sort="none"><button type="button" class="th-sort" data-sort="size" onclick="sortDbnums('size')">文件大小</button></th>
+          <th aria-sort="none"><button type="button" class="th-sort" data-sort="model" onclick="sortDbnums('model')">模型</button></th>
         </tr></thead>
         <tbody id="dbnums-body"><tr><td colspan="6" class="empty-cell">正在读取…</td></tr></tbody>
       </table>
@@ -1149,7 +1163,47 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
         <button class="btn-sm" id="rooms-lib-btn" aria-haspopup="menu" aria-expanded="false" aria-disabled="true" onclick="openRoomsLibs(this)"><span id="rooms-lib-label">所在库</span><svg class="ico sm" aria-hidden="true"><use href="#i-down"/></svg></button>
         <label class="check" id="rooms-empty-wrap"><input type="checkbox" id="rooms-only-empty" disabled onchange="setRoomsOnlyEmpty(this.checked)"><span>只看无构件的房间</span></label>
         <span class="card-note" id="rooms-match"></span>
+        <button class="btn-sm" id="rooms-rule-btn" onclick="toggleRoomsRulePanel()">收起规则配置</button>
         <button class="btn-sm ghost icon-only" id="rooms-refresh" onclick="loadRooms(true)" aria-label="重新读取房间清单" data-tip="重新读取"><svg class="ico sm" aria-hidden="true"><use href="#i-restart"/></svg></button>
+      </div>
+    </div>
+    <div id="rooms-rule-panel" class="cfg-section-box" style="margin:0 0 12px 0">
+      <div class="cfg-section-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <span>房间规则配置（无需重新部署，改完可先预览，满意后保存并重新初始化）</span>
+        <label class="check" style="font-weight:400"><input type="checkbox" id="rm-room-enabled" checked onchange="syncRoomsConfig('rm')"><span>启用房间模型</span></label>
+      </div>
+      <div class="preset-row" style="margin-top:8px">
+        <span class="card-note" style="align-self:center">快捷预设：</span>
+        <button type="button" class="btn-sm" id="rm-preset-rm" onclick="applyRoomRulePreset('std_rm', 'rm')">标准 -RM 模式（FRMW · 如 R972）</button>
+        <button type="button" class="btn-sm" id="rm-preset-r-code" onclick="applyRoomRulePreset('dash_r_code', 'rm')">-R- 编码模式（FRMW · 如 UJA10·30001）</button>
+      </div>
+      <div class="form-grid" style="margin-top:8px">
+        <label for="rm-room-keywords">房间名称关键字</label><input type="text" id="rm-room-keywords" placeholder="如 -RM、-R-（多个用逗号隔开）">
+        <label for="rm-room-noun">房间节点类型</label><input type="text" id="rm-room-noun" list="cfg-room-noun-list" placeholder="如 FRMW、SBFR">
+        <label for="rm-room-panel-depth">面板搜索层数</label><input type="number" id="rm-room-panel-depth" min="1" max="8" placeholder="1~8，如 2">
+        <label for="rm-room-extract-rule">房间号提取正则</label><input type="text" id="rm-room-extract-rule" placeholder="留空按 - 分割取最后一段；填正则如 -R-([^-]+) 或 ([A-Z0-9]+·\d+)（有捕获组取第 1 组）">
+        <label for="rm-room-name-rule">房间号命名正则</label><input type="text" id="rm-room-name-rule" placeholder="如 ^[A-Z]\d{3}$ 或 ^[A-Z0-9]+·\d+$；留空表示不校验房间号">
+        <div id="rm-room-note" class="field-msg"></div>
+      </div>
+      <div class="form-actions" style="margin-top:8px">
+        <button type="button" id="rm-btn-room-preview" onclick="previewRoomRules('rm')">预览房间号</button>
+        <button type="button" id="rm-btn-room-save" onclick="saveRoomRulesOnly('rm')">保存房间规则</button>
+        <button type="button" class="primary" id="rm-btn-room-save-reinit" onclick="saveAndReinitRooms('rm')">保存并重新初始化房间模型</button>
+        <button type="button" class="ghost" onclick="loadRooms(true)">刷新房间数据</button>
+        <button type="button" class="ghost" id="rm-btn-open-plantui" onclick="openPlantUiRoom('')">打开 plant-ui 房间树 ↗</button>
+        <span id="rm-room-save-msg" class="form-msg" role="status"></span>
+      </div>
+      <div id="rm-room-preview" class="cfg-section-box hidden" style="margin-top:10px">
+        <div class="cfg-section-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+          <span id="rm-room-preview-summary">房间号提取预览</span>
+          <button type="button" class="btn-sm ghost" onclick="setHidden('rm-room-preview', true)">收起</button>
+        </div>
+        <div class="table-scroll short" style="max-height:260px">
+          <table class="cfg-drift-table">
+            <thead><tr><th>节点名称</th><th>提取的房间号</th><th class="num">面板数</th><th>状态</th></tr></thead>
+            <tbody id="rm-room-preview-body"></tbody>
+          </table>
+        </div>
       </div>
     </div>
     <div class="rooms-notes hidden" id="rooms-notes"></div>
@@ -1220,7 +1274,7 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
             <span class="cfg-group-state" id="cfg-state-database"></span>
           </header>
           <div class="form-grid">
-            <label for="cfg-db-host">数据库 IP</label><input type="text" id="cfg-db-host" placeholder="默认本机 127.0.0.1">
+            <label for="cfg-db-host">数据库 IP</label><input type="text" id="cfg-db-host" placeholder="默认本机 IP">
             <label for="cfg-port-db">数据库端口</label><input type="number" id="cfg-port-db" min="1" max="65535" placeholder="如 8009">
             <label for="cfg-db-user">数据库用户名</label><input type="text" id="cfg-db-user" placeholder="如 root">
             <label for="cfg-db-pass">数据库密码</label><input type="password" id="cfg-db-pass" autocomplete="new-password" placeholder="留空不修改（或按模板默认）">
@@ -1238,7 +1292,7 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
           </div>
           <div class="cfg-sub-title">工程参数</div>
           <div class="form-grid">
-            <label for="cfg-e3d-root">E3D 根目录</label><input type="text" id="cfg-e3d-root" placeholder="如 D:/AVEVA/Projects/E3D3.1">
+            <label for="cfg-e3d-root">E3D 根目录</label><input type="text" id="cfg-e3d-root" placeholder="如 D:\AVEVA\Projects\E3D3.1 或 \\服务器\共享\E3D">
             <label for="cfg-name">工程名称</label><input type="text" id="cfg-name" placeholder="如 AvevaPlantSample">
             <div id="cfg-name-msg" class="field-msg"></div>
             <label for="cfg-dir">工程子目录（可选）</label><input type="text" id="cfg-dir" placeholder="留空表示直接使用 E3D 根目录">
@@ -1252,11 +1306,46 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
           </div>
           <div id="cfg-rooms" class="hidden">
             <div class="cfg-sub-title">房间</div>
+            <div class="preset-row" style="margin:6px 0 8px">
+              <span class="card-note" style="align-self:center">快捷预设：</span>
+              <button type="button" class="btn-sm" id="cfg-preset-rm" onclick="applyRoomRulePreset('std_rm', 'cfg')">标准 -RM 模式（FRMW · 如 R972）</button>
+              <button type="button" class="btn-sm" id="cfg-preset-r-code" onclick="applyRoomRulePreset('dash_r_code', 'cfg')">-R- 编码模式（FRMW · 如 UJA10·30001）</button>
+            </div>
             <div class="form-grid">
               <label for="cfg-room-enabled">房间开关</label>
               <label class="check"><input type="checkbox" id="cfg-room-enabled" checked onchange="syncRoomsConfig()"><span>本站点有房间（没有房间的站点关掉）</span></label>
               <label for="cfg-room-keywords">房间名称关键字</label><input type="text" id="cfg-room-keywords" placeholder="名称里带这些字的节点算房间，多个用逗号隔开，如 -RM">
+              <label for="cfg-room-noun">房间节点类型</label>
+              <input type="text" id="cfg-room-noun" list="cfg-room-noun-list" placeholder="如 FRMW、SBFR（留空按后端默认）">
+              <datalist id="cfg-room-noun-list">
+                <option value="FRMW"></option>
+                <option value="SBFR"></option>
+              </datalist>
+              <label for="cfg-room-panel-depth">面板搜索层数</label>
+              <input type="number" id="cfg-room-panel-depth" min="1" max="8" placeholder="面板在房间节点下最多搜几层，如 2（留空按后端默认）">
+              <label for="cfg-room-extract-rule">房间号提取正则</label>
+              <input type="text" id="cfg-room-extract-rule" placeholder="留空按 - 分割取最后一段；填正则如 -R-([^-]+) 或 ([A-Z0-9]+·\d+)（有捕获组取第 1 组）">
+              <label for="cfg-room-name-rule">房间号命名正则</label>
+              <input type="text" id="cfg-room-name-rule" placeholder="如 ^[A-Z]\d{3}$ 或 ^[A-Z0-9]+·\d+$；留空表示不校验房间号">
               <div id="cfg-room-note" class="field-msg"></div>
+            </div>
+            <div class="form-actions" style="margin-top:8px">
+              <button type="button" id="btn-room-preview" onclick="previewRoomRules()">预览房间号</button>
+              <button type="button" id="btn-room-save" onclick="saveRoomRulesOnly()">保存房间规则</button>
+              <button type="button" class="primary" id="btn-room-save-reinit" onclick="saveAndReinitRooms()">保存并重新初始化房间模型</button>
+              <span id="cfg-room-save-msg" class="form-msg" role="status"></span>
+            </div>
+            <div id="cfg-room-preview" class="cfg-section-box hidden" style="margin-top:10px">
+              <div class="cfg-section-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+                <span id="cfg-room-preview-summary">房间号提取预览</span>
+                <button type="button" class="btn-sm ghost" onclick="setHidden('cfg-room-preview', true)">收起</button>
+              </div>
+              <div class="table-scroll short" style="max-height:260px">
+                <table class="cfg-drift-table">
+                  <thead><tr><th>节点名称</th><th>提取的房间号</th><th class="num">面板数</th><th>状态</th></tr></thead>
+                  <tbody id="cfg-room-preview-body"></tbody>
+                </table>
+              </div>
             </div>
           </div>
           <div id="cfg-drift-box" class="cfg-section-box hidden">
@@ -1339,7 +1428,7 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
     <div class="modal-body">
       <p class="modal-desc" id="site-modal-desc">配好并启动一个站点：校验工程目录，写入配置，再把全套服务重新启动。</p>
       <div class="preset-row">
-        <button type="button" class="btn-sm" id="preset-local" onclick="applySitePreset('local')">本地站点 · 127.0.0.1 · 8009 / 8022 / 9098 / 3100</button>
+        <button type="button" class="btn-sm" id="preset-local" onclick="applySitePreset('local')">默认站点 · 本机 IP · 8009 / 8022 / 9098 / 3100</button>
         <button type="button" class="btn-sm" id="preset-net" onclick="applySitePreset('net')">网络站点 · 0.0.0.0 · 允许外部访问</button>
       </div>
       <div class="form-grid">
@@ -1352,7 +1441,7 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
         <div id="site-target-msg" class="field-msg" role="status"></div>
         <label for="site-e3d-root">E3D 根目录</label>
         <div class="field-row">
-          <input type="text" id="site-e3d-root" placeholder="如 D:\AVEVA\Projects\E3D3.1" onchange="loadSiteProjects()">
+          <input type="text" id="site-e3d-root" placeholder="如 D:\AVEVA\Projects\E3D3.1 或 \\服务器\共享\E3D" onchange="loadSiteProjects()">
           <button type="button" onclick="probeSitePath()">检测目录</button>
         </div>
         <div id="site-probe-msg" class="field-msg" role="status"></div>
@@ -1380,7 +1469,7 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
           <option value="true">只有本机（127.0.0.1）</option>
           <option value="false">全部网卡（0.0.0.0，局域网和公网）</option>
         </select></div>
-        <label for="site-db-host">数据库 IP</label><input type="text" id="site-db-host" placeholder="默认本机 127.0.0.1">
+        <label for="site-db-host">数据库 IP</label><input type="text" id="site-db-host" placeholder="默认本机 IP">
         <label for="site-db-user">数据库用户名</label><input type="text" id="site-db-user" placeholder="如 root">
         <label for="site-db-pass">数据库密码</label><input type="password" id="site-db-pass" autocomplete="new-password" placeholder="留空保留原有或按模板默认">
         <label id="site-ports-label">服务端口</label>
@@ -1554,11 +1643,12 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
       <div class="form-grid">
         <label for="server-host">地址</label><input type="text" id="server-host" placeholder="如 192.168.1.20 或 192.168.1.20:8600" onkeydown="if(event.key==='Enter')submitServerModal()">
         <label for="server-name">备注名称（可选）</label><input type="text" id="server-name" placeholder="如 二号车间生产服（留空自动取远端站点名）" maxlength="64" onkeydown="if(event.key==='Enter')submitServerModal()">
-        <label for="server-token">访问令牌</label><input type="password" id="server-token" placeholder="仅查看且对方开了 --no-auth 可留空；写操作仍需令牌且禁用 CORS" autocomplete="off" onkeydown="if(event.key==='Enter')submitServerModal()">
+        <label for="server-username">登录账号</label><input type="text" id="server-username" value="admin" placeholder="默认 admin" autocomplete="username" onkeydown="if(event.key==='Enter')submitServerModal()">
+        <label for="server-password">登录密码</label><input type="password" id="server-password" placeholder="默认 admin（编辑时留空保持原登录状态）" autocomplete="current-password" onkeydown="if(event.key==='Enter')submitServerModal()">
         <div id="server-err" class="field-msg err" role="alert"></div>
         <div id="server-test-msg" class="field-msg" role="status"></div>
       </div>
-      <p class="form-note">只填主机或 IP 且不写端口时默认用 8600（完整 http:// / https:// 或显式 :80/:443 保留原端口）。服务端开启 --no-auth 时仅放行只读 GET，写操作仍需令牌且会禁用跨域 CORS。</p>
+      <p class="form-note">只填主机或 IP 且不写端口时默认用 8600（完整 http:// / https:// 或显式 :80/:443 保留原端口）。默认管理员账号密码为 <code>admin</code> / <code>admin</code>。</p>
     </div>
     <div class="modal-foot">
       <div class="grow">
@@ -1644,21 +1734,26 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
   </div>
 </div>
 
-<!-- 访问令牌：服务器返回 401 或点钥匙按钮时出现 -->
+<!-- 账号登录：服务器返回 401 或点钥匙按钮时出现 -->
 <div id="token-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="token-modal-title" data-close="closeTokenModal">
   <div class="modal">
     <div class="modal-head">
-      <h2 id="token-modal-title">访问令牌</h2>
+      <h2 id="token-modal-title">账号登录</h2>
       <button class="icon-btn" onclick="closeTokenModal()" aria-label="关闭"><svg class="ico" aria-hidden="true"><use href="#i-x"/></svg></button>
     </div>
     <div class="modal-body">
-      <p class="modal-desc">这台服务器开了令牌鉴权。在服务器上运行 <code>show-token.cmd</code> 可以看到令牌。</p>
-      <input type="password" id="token-input" placeholder="粘贴访问令牌" aria-label="访问令牌" autocomplete="off" onkeydown="if(event.key==='Enter')saveToken()">
+      <p class="modal-desc">请使用管理员账号密码登录部署代理（默认账号 <code>admin</code>，默认密码 <code>admin</code>）。</p>
+      <div class="form-grid">
+        <label for="login-username">账号</label>
+        <input type="text" id="login-username" value="admin" placeholder="输入账号（默认 admin）" aria-label="账号" autocomplete="username" onkeydown="if(event.key==='Enter')byId('login-password').focus()">
+        <label for="login-password">密码</label>
+        <input type="password" id="login-password" placeholder="输入密码（默认 admin）" aria-label="密码" autocomplete="current-password" onkeydown="if(event.key==='Enter')saveToken()">
+      </div>
       <div id="token-err" class="field-msg err" role="alert"></div>
     </div>
     <div class="modal-foot">
       <button onclick="closeTokenModal()">取消</button>
-      <button class="primary" onclick="saveToken()">连接</button>
+      <button class="primary" onclick="saveToken()">登录</button>
     </div>
   </div>
 </div>
@@ -2080,11 +2175,12 @@ function saveServerEntry(base, tok, meta) {
   }
   const list = loadSavedServers();
   const idx = list.findIndex(x => x.base === b);
-  const prev = idx >= 0 ? list[idx] : { base: b, token: '', name: '', note: '' };
+  const prev = idx >= 0 ? list[idx] : { base: b, token: '', username: 'admin', name: '', note: '' };
   const m = meta || {};
   const entry = {
     base: b,
     token: tok !== undefined ? tok : prev.token,
+    username: m.username !== undefined ? (String(m.username || '').trim() || 'admin') : (prev.username || 'admin'),
     name: m.name !== undefined ? String(m.name || '').trim().slice(0, 64) : (prev.name || ''),
     note: m.note !== undefined ? String(m.note || '').trim().slice(0, 120) : (prev.note || '')
   };
@@ -2568,7 +2664,8 @@ function promptAddServer() {
   setHidden('btn-server-to-import', false);
   byId('server-host').value = activeBase ? hostOf(activeBase) : '';
   byId('server-name').value = '';
-  byId('server-token').value = '';
+  byId('server-username').value = 'admin';
+  byId('server-password').value = '';
   byId('server-err').textContent = '';
   const tm = byId('server-test-msg');
   tm.textContent = '';
@@ -2584,7 +2681,8 @@ function promptAddCompareServer() {
   setHidden('btn-server-to-import', false);
   byId('server-host').value = '';
   byId('server-name').value = '';
-  byId('server-token').value = '';
+  byId('server-username').value = 'admin';
+  byId('server-password').value = '';
   byId('server-err').textContent = '';
   const tm = byId('server-test-msg');
   tm.textContent = '保存后留在当前页面，直接拉取该服务器四个服务的版本号做实时对比。';
@@ -2603,10 +2701,11 @@ function openEditServerModal(base) {
   setHidden('btn-server-to-import', true);
   byId('server-host').value = hostOf(b);
   byId('server-name').value = (saved && saved.name) || '';
-  byId('server-token').value = '';
+  byId('server-username').value = (saved && saved.username) || 'admin';
+  byId('server-password').value = '';
   byId('server-err').textContent = '';
   const tm = byId('server-test-msg');
-  tm.textContent = '令牌已隐藏保存；留空表示保持原令牌不变。';
+  tm.textContent = '留空密码表示保持当前登录状态不变；填写新密码会重新登录。';
   tm.className = 'field-msg';
   showModal('server-modal', '#server-host');
 }
@@ -2635,11 +2734,12 @@ async function testServerModalConnection() {
     return;
   }
   const targetBase = b === location.origin ? '' : b;
-  const tokInput = byId('server-token').value.trim();
-  const tok = tokInput || getTokenForBase(targetBase || editingServerBase);
+  const username = byId('server-username').value.trim() || 'admin';
+  const password = byId('server-password').value;
+  let tok = getTokenForBase(targetBase || editingServerBase);
   btn.disabled = true;
   msgEl.className = 'field-msg';
-  msgEl.textContent = '正在测试连接（/v1/ping + /v1/info）…';
+  msgEl.textContent = password ? '正在登录并测试连接（/v1/auth/login + /v1/info）…' : '正在测试连接（/v1/ping + /v1/info）…';
   try {
     const t0 = performance.now();
     const pr = await fetch((targetBase || '') + '/v1/ping', {
@@ -2656,11 +2756,15 @@ async function testServerModalConnection() {
         ? `代理协议过旧（schema ${ping.schema}，需要 1），请整包更新服务器代理`
         : `代理协议过新（schema ${ping.schema}，面板仅支持 1），请更新面板`);
     }
+    if (password) {
+      const loginRes = await loginWithPassword(targetBase, username, password);
+      tok = loginRes.token;
+    }
     const headers = { 'X-Client': 'web-dashboard' };
     if (tok) headers['Authorization'] = 'Bearer ' + tok;
     const ir = await fetch((targetBase || '') + '/v1/info', { headers, signal: timeoutSignal(4000) });
     if (ir.status === 401) {
-      throw new Error(`代理在线（v${ping.agent_version || '—'}），但访问令牌无效或未填写 (401)`);
+      throw new Error(`代理在线（v${ping.agent_version || '—'}），但未登录或凭据已失效 (401)`);
     }
     if (!ir.ok) throw new Error('/v1/info 返回 HTTP ' + ir.status);
     const info = await ir.json();
@@ -2675,9 +2779,9 @@ async function testServerModalConnection() {
       });
       if (wr.status === 401) {
         if (tok) {
-          throw new Error(`代理在线（v${ping.agent_version || '—'}），但所填访问令牌无效 (401)`);
+          throw new Error(`代理在线（v${ping.agent_version || '—'}），但登录凭据无效 (401)`);
         }
-        writeModeNote = ' · 免令牌只读（执行操作需填令牌）';
+        writeModeNote = ' · 免登录只读（执行操作需先登录）';
       }
     } catch (we) {
       if (we && /401/.test(we.message)) throw we;
@@ -2693,7 +2797,7 @@ async function testServerModalConnection() {
   }
 }
 
-function submitServerModal() {
+async function submitServerModal() {
   const errEl = byId('server-err');
   errEl.textContent = '';
   const raw = byId('server-host').value.trim();
@@ -2708,10 +2812,27 @@ function submitServerModal() {
     byId('server-host').focus();
     return;
   }
-  const tok = byId('server-token').value.trim();
+  const username = byId('server-username').value.trim() || 'admin';
+  const password = byId('server-password').value;
   const alias = byId('server-name').value.trim().slice(0, 64);
   const prevEdit = editingServerBase;
   const wasCompare = addingForCompare;
+  const targetBase = (!b || b === location.origin) ? '' : b;
+
+  let tok = '';
+  if (password) {
+    const btn = byId('btn-server-submit');
+    if (btn) btn.disabled = true;
+    try {
+      const loginRes = await loginWithPassword(targetBase, username, password);
+      tok = loginRes.token;
+    } catch (e) {
+      errEl.textContent = e && e.message ? e.message : '登录失败';
+      return;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
   closeServerModal();
 
   if (!b || b === location.origin) {
@@ -2721,13 +2842,15 @@ function submitServerModal() {
       delete fleetCache[prevEdit];
     }
     if (b === location.origin) toast('输入的是当前面板地址，已切换回当前面板', 'info');
-    if (tok) switchTargetServer('', tok);
-    else switchTargetServer('');
+    if (tok) {
+      localStorage.setItem('aios_agent_username', username);
+      switchTargetServer('', tok);
+    } else switchTargetServer('');
     return;
   }
 
   if (wasCompare && !prevEdit) {
-    saveServerEntry(b, tok || undefined, { name: alias });
+    saveServerEntry(b, tok || undefined, { name: alias, username });
     cmpServerPref = b;
     localStorage.setItem(CMP_SERVER_KEY, b);
     renderServerSelect();
@@ -2746,7 +2869,7 @@ function submitServerModal() {
       if (upgradeKeys[prevEdit] && !upgradeKeys[b]) upgradeKeys[b] = upgradeKeys[prevEdit];
       delete upgradeKeys[prevEdit];
     }
-    saveServerEntry(b, finalTok, { name: alias });
+    saveServerEntry(b, finalTok, { name: alias, username });
     if (activeBase === prevEdit || activeBase === b) {
       switchTargetServer(b, finalTok);
     } else {
@@ -2757,7 +2880,7 @@ function submitServerModal() {
   }
 
   const known = loadSavedServers().find(x => x.base === b);
-  saveServerEntry(b, tok || (known ? undefined : ''), { name: alias || (known ? known.name : '') });
+  saveServerEntry(b, tok || (known ? undefined : ''), { name: alias || (known ? known.name : ''), username });
   switchTargetServer(b);
 }
 
@@ -2819,6 +2942,22 @@ function collectShareSiteCandidates() {
 function getLocalAgentLanIps() {
   if (agentInfo && !activeBase && Array.isArray(agentInfo.lan_ips)) return agentInfo.lan_ips;
   return [];
+}
+
+function defaultHostIp(targetBase) {
+  const b = (targetBase !== undefined ? targetBase : activeBase) || '';
+  if (b) {
+    try {
+      const h = new URL(b).hostname;
+      if (h && !isLoopbackOriginOrHost(h)) return h;
+    } catch (_) {}
+  }
+  const ips = (agentInfo && Array.isArray(agentInfo.lan_ips)) ? agentInfo.lan_ips : [];
+  if (ips.length) return ips[0];
+  if (typeof location !== 'undefined' && location.hostname && !isLoopbackOriginOrHost(location.hostname)) {
+    return location.hostname;
+  }
+  return '127.0.0.1';
 }
 
 async function ensureLocalAgentLanIps() {
@@ -3637,33 +3776,77 @@ function toggleTheme() {
 }
 
 // =========================================================================
-// 访问令牌
+// 账号登录（POST /v1/auth/login -> 会话令牌）
 // =========================================================================
+async function loginWithPassword(base, username, password) {
+  const b = base && base !== location.origin ? normalizeServerBase(base) : '';
+  const u = String(username || '').trim() || 'admin';
+  const p = String(password || '');
+  if (!p) throw new Error('请输入密码（默认 admin）');
+  const resp = await fetch((b || '') + '/v1/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Client': 'web-dashboard' },
+    body: JSON.stringify({ username: u, password: p }),
+    signal: typeof timeoutSignal === 'function' ? timeoutSignal(5000) : undefined
+  });
+  const text = await resp.text();
+  let data = {};
+  try { data = text ? JSON.parse(text) : {}; } catch (_) {}
+  if (!resp.ok) {
+    throw new Error(data.message || data.error || (resp.status === 401 ? '账号或密码不对' : '登录失败 HTTP ' + resp.status));
+  }
+  if (!data.token) throw new Error('代理未返回会话令牌');
+  return { token: String(data.token), username: String(data.username || u) };
+}
+
 function openTokenModal(msg) {
   const m = byId('token-modal');
   byId('token-err').textContent = msg || '';
   if (!m.classList.contains('hidden')) return;
-  const input = byId('token-input');
-  input.value = getActiveToken();
-  showModal('token-modal', '#token-input');
-  input.select();
+  const userEl = byId('login-username');
+  const passEl = byId('login-password');
+  const saved = activeBase && typeof loadSavedServers === 'function'
+    ? loadSavedServers().find(x => x.base === activeBase)
+    : null;
+  if (userEl) userEl.value = (saved && saved.username) || localStorage.getItem('aios_agent_username') || 'admin';
+  if (passEl) passEl.value = '';
+  showModal('token-modal', '#login-password');
 }
 function closeTokenModal() { hideModal('token-modal'); }
-function saveToken() {
-  const val = byId('token-input').value.trim();
-  if (activeBase) saveServerEntry(activeBase, val);
-  else { token = val; localStorage.setItem(TOKEN_KEY, val); }
-  closeTokenModal();
-  lastSeq = 0;
-  lastInstance = '';
-  lastNoticeSeq = 0;
-  noticeReady = false;
-  resetLogs();
-  needsToken = false;
-  conn = newConn();
-  renderServerSelect();
-  probeAllSites();
-  startLoops();
+async function saveToken() {
+  const errEl = byId('token-err');
+  const userEl = byId('login-username');
+  const passEl = byId('login-password');
+  const username = (userEl ? userEl.value.trim() : '') || 'admin';
+  const password = passEl ? passEl.value : '';
+  if (!password) {
+    errEl.textContent = '请输入密码（默认 admin）';
+    if (passEl) passEl.focus();
+    return;
+  }
+  errEl.textContent = '正在登录…';
+  try {
+    const res = await loginWithPassword(activeBase, username, password);
+    if (activeBase) saveServerEntry(activeBase, res.token, { username: res.username });
+    else {
+      token = res.token;
+      localStorage.setItem(TOKEN_KEY, res.token);
+      localStorage.setItem('aios_agent_username', res.username);
+    }
+    closeTokenModal();
+    lastSeq = 0;
+    lastInstance = '';
+    lastNoticeSeq = 0;
+    noticeReady = false;
+    resetLogs();
+    needsToken = false;
+    conn = newConn();
+    renderServerSelect();
+    probeAllSites();
+    startLoops();
+  } catch (e) {
+    errEl.textContent = e && e.message ? e.message : '登录失败';
+  }
 }
 
 // =========================================================================
@@ -3676,14 +3859,19 @@ function saveToken() {
 function sitePath(path, site) {
   if (!site || !path.startsWith('/v1/')) return path;
   const bare = path.split('?')[0];
-  // 这两个没有带站点的写法（带了是 404）：问的是代理自己，或者这台机器上有哪些站点。已经带着站点的路径也走这里，不再套一层
-  if (['/v1/ping', '/v1/sites'].some(p => bare === p || bare.startsWith(p + '/'))) return path;
+  // 这几个没有带站点的写法（带了是 404）：问的是代理自己，或者这台机器上有哪些站点。已经带着站点的路径也走这里，不再套一层
+  if (['/v1/ping', '/v1/sites', '/v1/auth'].some(p => bare === p || bare.startsWith(p + '/'))) return path;
   return '/v1/sites/' + encodeURIComponent(site) + path.slice(3);
 }
 
 // =========================================================================
 // HTTP API（统一带 X-Client: web-dashboard）
 // =========================================================================
+// 401 时弹框怎么说：带了会话令牌还被拒，是登录失效；没带，是还没登录（免令牌模式下的写操作也走到这里）
+function authFailText(hadToken) {
+  return hadToken ? '登录已失效或凭据无效，请重新登录' : '请先使用账号密码登录（默认 admin / admin）';
+}
+
 // opts.site：这次请求指哪个站点（'' 是默认站点）。没写的，发往当前服务器就按当前站点；
 // 发往别的服务器（向导、导入、探测）不改写，那边有哪些站点和这边记着的当前站点没有关系。
 async function api(path, opts = {}, overrideBase = null, overrideToken = null) {
@@ -3701,10 +3889,11 @@ async function api(path, opts = {}, overrideBase = null, overrideToken = null) {
     if (!opts.silentAuth && base === activeBase) {
       needsToken = true;
       renderConn();
-      openTokenModal('令牌无效或已过期，请重新输入');
+      openTokenModal(authFailText(!!tok));
     }
     const err = new Error('需要目标服务器访问令牌 (401)');
     err.status = 401;
+    err.hadToken = !!tok;
     throw err;
   }
   if (resp.status === 304) return { notModified: true };
@@ -3924,6 +4113,11 @@ function backendNoDb(st) {
   const be = st && (st.services || []).find(s => s.name === 'backend');
   return !!(be && be.reason_code === 'db_disconnected');
 }
+// 后端进程还在、或健康检查明确没通过：别写成「后端没在跑」。连不上数据库另有说法。
+function backendUnresponsive(st) {
+  const be = st && (st.services || []).find(s => s.name === 'backend');
+  return !!(be && !backendNoDb(st) && be.state !== 'ok' && (be.pid > 0 || be.reason_code === 'health_failed'));
+}
 function stateWord(state) {
   return ({ ok: '正常', stopped: '已停止', waiting: '等待', bad: '异常', disabled: '未启用', unknown: '未知' })[state] || state || '—';
 }
@@ -4019,9 +4213,11 @@ function deriveProblems(st, trend, live) {
     out.push({ rank: 5, sev: 'warn', key: 'room-degraded', svc: 'backend', text: `房间模型有缺口 · ${detail}`, sub: '可以重新初始化，或在生成模型时确认忽略缺口', act: { label: '重新初始化房间模型', run: () => confirmRebuildRooms() } });
   }
   const fails = recentFails(st.jobs_summary);
-  if (fails.length) {
-    out.push({ rank: 6, sev: 'bad', key: 'fails', text: `后端任务近 24 小时失败 ${fails.length} 次`, sub: fails[0].message || '',
-      act: { label: '看任务记录', run: () => switchView('jobs') } });
+  const dc = st.jobs_summary && st.jobs_summary.done_24h;
+  const failN = Math.max(fails.length, (dc && dc.failed) || 0);
+  if (failN > 0) {
+    out.push({ rank: 6, sev: 'bad', key: 'fails', text: `后端任务近 24 小时失败 ${failN} 次`, sub: (fails[0] && fails[0].message) || '',
+      act: { label: '看增量任务', run: () => switchView('queue') } });
   }
   if (live) {
     for (const s of enabledSvcs(st)) {
@@ -4059,11 +4255,15 @@ function deriveOverall(st, problems) {
   if (en.length && okN === en.length && !degraded && !red) return { key: 'ok', word: '全部正常', icon: 'check', tone: 'ok', count };
   return { key: 'partial', word: '部分异常', icon: red ? 'x' : 'alert', tone: red ? 'bad' : 'warn', count };
 }
+// 站点叫什么：站点名就是工程名（Spec 042，和代理给的站点清单一个口径），还没有工程名时才用 [stack] name
+function siteNameOf(st) {
+  return (st.project && st.project.name) || (st.stack && st.stack.name) || '';
+}
 function siteInfo(o, st) {
   const health = o.key === 'ok' ? 'ok' : o.key === 'partial' ? (o.tone === 'bad' ? 'bad' : 'warn')
     : o.key === 'badconfig' ? 'bad' : o.key === 'stopped' ? 'stopped' : (o.key === 'starting' || o.key === 'stopping') ? 'busy' : 'idle';
   const word = (o.key === 'ok' || o.key === 'partial') ? o.count : o.word;
-  const name = (st.stack && st.stack.name) || (st.project && st.project.name) || '';
+  const name = siteNameOf(st);
   return { health, word, full: o.word + (o.count ? ' ' + o.count : ''), name };
 }
 
@@ -4200,7 +4400,8 @@ function renderStatus(st) {
   const extLock = !job && st.lock && st.lock.held ? st.lock : null;
   const busyTip = job ? `正在跑：${jobLabel(job)}`
     : extLock ? `另一个 ${extLock.command || '命令'} 在跑（进程号 ${extLock.pid || '—'}${extLock.since ? '，起于 ' + fmtDateTime(extLock.since) : ''}）` : '';
-  const ctx = { cs, down, o, problems, trend, job, extLock, busyTip, busy: !!(job || extLock) };
+  const wd = hasWatchdogCap() && st.watchdog ? st.watchdog : null;
+  const ctx = { cs, down, o, problems, trend, job, extLock, busyTip, busy: !!(job || extLock), wd };
   document.querySelectorAll('#kpi-grid .skel').forEach(e => e.classList.remove('skel'));
   renderTop(st);
   renderHero(st, ctx);
@@ -4235,6 +4436,7 @@ function renderEmpty(cs) {
   byId('queue-switch').classList.remove('on');
   byId('queue-toggle').setAttribute('aria-checked', 'false');
   setText('queue-desc', '—');
+  renderWatchdogToggle(watchdogToggleView(agentInfo, null, cs, !!getActiveToken()));
   setHtml('hero-chips', '');
   setLink('link-web', '');
   setLink('link-api', '');
@@ -4459,7 +4661,7 @@ function renderRoom(st) {
   setOff('btn-room-rebuild', !!never || !up || busy || running, never || (!up ? '后端没在跑' : busy ? '有任务在跑' : running ? '重新初始化正在进行，做完才能再点' : ''));
 }
 function renderTop(st) {
-  const name = (st.stack && st.stack.name) || '';
+  const name = curSite || siteNameOf(st);
   const host = byId('top-host');
   setText('top-host', name || (activeBase ? hostOf(activeBase) : location.host));
   setTip(host, `站点 ${name || '—'}\n${activeBase || location.origin}`);
@@ -4522,7 +4724,7 @@ function renderSubRow(st, ctx) {
   if (!bh || ctx.down) {
     sw.classList.remove('on');
     tog.setAttribute('aria-checked', 'false');
-    setOff('queue-toggle', true, ctx.down ? '现在拿不到状态' : backendNoDb(st) ? '后端连不上数据库，现在改不了' : '后端没在跑，现在改不了');
+    setOff('queue-toggle', true, ctx.down ? '现在拿不到状态' : backendNoDb(st) ? '后端连不上数据库，现在改不了' : backendUnresponsive(st) ? '后端健康检查未响应，现在改不了' : '后端没在跑，现在改不了');
     setText('queue-desc', '—');
   } else {
     const on = !bh.queue_paused;
@@ -4634,11 +4836,13 @@ function renderKpis(st, ctx) {
     setTip(byId('kpi-job-hint'), '');
     setTip(byId('kpi-job-unit'), '');
     setHtml('kpi-job-ticks', '');
-    setHtml('kpi-job-f1', unconf ? '还没配置' : backendNoDb(st) ? '后端连不上数据库' : '后端没在跑');
+    setHtml('kpi-job-f1', unconf ? '还没配置' : backendNoDb(st) ? '后端连不上数据库' : backendUnresponsive(st) ? '后端健康检查未响应' : '后端没在跑');
     setHtml('kpi-job-f2', '');
     kpiTone('kpi-job', '');
   } else {
-    const fails = js.failures_24h || [];
+    const fails = recentFails(js);
+    const dc = js.done_24h;
+    const failN = Math.max(fails.length, (dc && dc.failed) || 0);
     setText('kpi-job-val', String(js.running || 0));
     setText('kpi-job-unit', `在跑 · ${js.queued || 0} 排队` + (js.held > 0 ? ` · ${js.held} 挂起` : ''));
     setTip(byId('kpi-job-unit'), js.held > 0 ? `${js.held} 批挂起：巡检发现的变更，等对应的库来一次真实变更、或者后端空闲时才跑。` : '');
@@ -4652,13 +4856,17 @@ function renderKpis(st, ctx) {
     if (js.upgrade && js.upgrade.total > 0) jf1 = `库升级 ${js.upgrade.done}/${js.upgrade.total}`;
     else if (row) {
       const t0 = parseTs((row.progress && row.progress.started_at) || row.since);
-      jf1 = [`库 ${row.dbnum}`, qIntentWord(row.intent), isNaN(t0) ? row.phase : '已用 ' + qClock(srvNow() - t0)].filter(Boolean).join(' · ');
+      const phaseFallback = (row.progress && row.progress.stage ? qStageWord(row.progress.stage) : '') || (!isDataPhase(row.phase) ? row.phase : '');
+      jf1 = [`库 ${row.dbnum}`, qIntentWord(row.intent), isNaN(t0) ? phaseFallback : '已用 ' + qClock(srvNow() - t0)].filter(Boolean).join(' · ');
     }
     else if ((js.queued || 0) > 0) jf1 = js.paused ? '排着队，暂停中' : '排着队';
     setHtml('kpi-job-f1', esc(jf1));
     setHtml('kpi-job-f2', fails.length
-      ? `<button type="button" class="flag bad" data-act="fails" aria-haspopup="true" aria-expanded="false">${icon('x', 'sm')}24 小时失败 ${fails.length}</button>` : '');
-    kpiTone('kpi-job', fails.length ? 'bad' : '');
+      ? `<button type="button" class="flag bad" data-act="fails" aria-haspopup="true" aria-expanded="false">${icon('x', 'sm')}24 小时失败 ${failN}</button>`
+      : failN > 0
+        ? `<button type="button" class="flag bad" onclick="switchView('queue')">${icon('x', 'sm')}24 小时失败 ${failN}</button>`
+        : '');
+    kpiTone('kpi-job', failN ? 'bad' : '');
   }
 
   const root = rootDisk(st), sys = systemDisk(st);
@@ -4749,8 +4957,12 @@ function openFailList(anchor) {
   const st = lastStatus;
   const fails = recentFails(st && st.jobs_summary);
   const rows = fails.map(f => `<div class="pop-row bad">${icon('x', 'sm')}<span class="pop-row-text">${esc(fmtShortTime(f.at))}　库 ${esc(f.dbnum)}<span class="pop-row-sub">${esc(f.message || '')}</span></span></div>`).join('');
+  const ops = st && st.urls && safeUrl(st.urls.ops);
+  const foot = [];
+  if (curView !== 'queue') foot.push(`<button type="button" class="pop-item" onclick="Pop.close();switchView('queue')">${icon('ext')}去增量任务页</button>`);
+  if (ops) foot.push(`<button type="button" class="pop-item" onclick="runAct({ href: ${esc(JSON.stringify(ops))} })">${icon('ext')}打开后端运维面板</button>`);
   Pop.open(anchor, `<div class="pop-title">近 24 小时失败 ${fails.length} 次</div>${rows}`
-    + `<div class="pop-sep"></div><button type="button" class="pop-item" onclick="Pop.close();switchView('jobs')">${icon('ext')}查看任务记录</button>`, { align: 'end' });
+    + (foot.length ? `<div class="pop-sep"></div>${foot.join('')}` : ''), { align: 'end' });
 }
 
 // —— 服务表 ——
@@ -5063,6 +5275,73 @@ function renderServiceVersionCell(s, vEntry, localCmp, pathCmp, ctx, peerCtx) {
   return `<div class="ver"><div class="ver-line"><span class="ver-main"${mainTipAttr}>${esc(vm.main)}</span>${actions}</div>${subHtml}</div>`;
 }
 
+// ── 服务守护（规范 045）：「服务」标题旁的「自动重启」开关、每个服务状态下面的一句、菜单里的「恢复自动重启」──
+// 代理不报 watchdog.v1 就一样都不出：老代理不自动重启，不能让人以为它会
+function hasWatchdogCap() {
+  return !!(agentInfo && Array.isArray(agentInfo.caps) && agentInfo.caps.includes('watchdog.v1'));
+}
+// 开关的样子。cs 是 connState()，hasToken 是手上有没有这台服务器的访问令牌：没有就是只读的，只能看
+function watchdogToggleView(info, st, cs, hasToken) {
+  if (!(info && Array.isArray(info.caps) && info.caps.includes('watchdog.v1'))) return { show: false, on: false, off: true, tip: '', desc: '' };
+  const wd = st && st.watchdog;
+  const on = !!(wd && wd.enabled);
+  const why = cs === 'token' ? '需要访问令牌'
+    : !st ? (cs === 'loading' ? '正在读取状态' : '现在拿不到状态')
+    : cs === 'error' ? '现在拿不到状态'
+    : !wd ? '状态里没有自动重启的信息'
+    : !hasToken ? '没有填访问令牌，现在只能看；要改先填令牌'
+    : '';
+  const tip = why || (on
+    ? '开着：服务被外部关掉（进程没了）时自动起回来，手动停的不起。点一下关掉'
+    : '关着：服务被外部关掉也不自动起。点一下打开，暂停了的服务一并恢复');
+  return { show: true, on, off: !!why, tip, desc: wd ? (on ? '开' : '关') : '—' };
+}
+function renderWatchdogToggle(v) {
+  setHidden('wd-toggle', !v.show);
+  if (!v.show) return;
+  byId('wd-switch').classList.toggle('on', v.on);
+  byId('wd-toggle').setAttribute('aria-checked', v.on ? 'true' : 'false');
+  setOff('wd-toggle', v.off, v.tip);
+  setText('wd-desc', v.desc);
+}
+// 服务状态下面守护的那一句。w 是快照 watchdog.services 里这个服务的一项（没有给 null），enabled 是开关，
+// s 是这个服务的状态（看进程在不在、现在好没好）。text 是空串就不出这一句。
+// 句子要短、长短稳定：状态列是定宽的，放不下就省略；原因、任务号、进程号、结果原话都在提示里
+function watchdogLine(w, enabled, s) {
+  const none = { text: '', tone: '', tip: '' };
+  if (!enabled) {
+    const gone = !!s && s.enabled !== false && s.state === 'bad' && (s.reason_code ? s.reason_code === 'not_running' : !(s.pid > 0));
+    return gone ? { text: '自动重启关着', tone: '', tip: '自动重启关着，进程没了也不会自动起。手动启动它，或者打开「服务」旁边的「自动重启」' } : none;
+  }
+  if (!w) return none;
+  const l = w.last;
+  const word = !l ? '' : l.result === 'running' ? '进行中' : l.result === 'ok' ? '已起好' : l.result === 'failed' ? '没起来' : '结果不明';
+  const full = !l ? '' : l.result_text || (l.result === 'unknown' ? '结果不明（代理中途重启过）' : word);
+  const lastTip = l ? `${fmtDateTime(l.at)} ${l.pid ? `进程 ${l.pid} 不在了，` : ''}自动重启（任务 #${l.job_id}）：${full}` : '';
+  if (w.paused) {
+    return {
+      text: '自动重启已暂停',
+      tone: 'warn',
+      tip: (w.paused_reason || '重启了几次还是不行') + '，不再替它自动重启。在右边的 ⋯ 菜单里点「恢复自动重启」，或者手动把它启动成功，就接着自动重启' + (lastTip ? '。最近一次：' + lastTip : '')
+    };
+  }
+  if (w.state === 'blocked') {
+    const head = (w.reason || '').replace(/不自动重启.+$/, '不自动重启');
+    return { text: head || '依赖停着，不自动重启', tone: 'warn', tip: (w.reason ? w.reason + '。' : '') + '它依赖的服务是手动停的，不替你起；先把那个服务启动起来' };
+  }
+  const doing = { suspect: '确认中', waiting: '等待中', restarting: '正在起' }[w.state];
+  if (doing) return { text: '自动重启：' + doing, tone: '', tip: w.reason || '' };
+  if (!l) return none;
+  // 没起来只在服务还没好时标黄；后来手动起好了，这句就只是历史，绿色状态下面再挂黄字像是还有问题
+  return { text: `${fmtShortTime(l.at)} 自动重启：${word}`.trim(), tone: l.result === 'failed' && !(s && s.state === 'ok') ? 'warn' : '', tip: lastTip };
+}
+function watchdogLineHtml(s, wd) {
+  if (!wd) return '';
+  const v = watchdogLine((wd.services || []).find(x => x.service === s.name) || null, !!wd.enabled, s);
+  if (!v.text) return '';
+  return `<span class="wd-line${v.tone ? ' ' + v.tone : ''}"${v.tip ? ` data-tip="${esc(v.tip)}"` : ''}>${esc(v.text)}</span>`;
+}
+
 function svcRow(s, st, ctx) {
   const n = esc(s.name), title = s.title || s.name;
   const enabled = s.enabled !== false && s.state !== 'disabled';
@@ -5083,7 +5362,7 @@ function svcRow(s, st, ctx) {
     + `<button type="button" class="svc-ttl" ${ttlAttr}>${esc(title)}${rsOpenUrl ? icon('ext', 'sm') : ''}</button>`
     + `<span class="svc-sub"${subTip ? ` data-tip="${subTip}"` : ''}>${subHtml}</span></span></div>`;
 
-  const c1 = svcStateCell(s, ctx, busyWord);
+  const c1 = svcStateCell(s, ctx, busyWord) + watchdogLineHtml(s, ctx.wd);
   const c2 = enabled ? `<div class="ticks mini" data-tip="${esc(TICK_TIP)}">${ticksHtml(tickCells(p => p.s[s.name] || ''))}</div>` : dash;
   const c3 = proc && typeof s.cpu_pct === 'number'
     ? `<span class="metric">${sparkSvg(hist.map(p => ({ t: p.t, v: p.c[s.name] })), { floor: 10 })}<span class="metric-val">${fmtPct(s.cpu_pct)}</span></span>` : dash;
@@ -5139,6 +5418,7 @@ function patchRows(tbody, rows) {
   });
 }
 function renderServices(st, ctx) {
+  renderWatchdogToggle(watchdogToggleView(agentInfo, st, ctx.cs, !!getActiveToken()));
   const idx = s => { const i = SVC_ORDER.indexOf(s.name); return i < 0 ? 99 : i; };
   const svcs = (st.services || []).slice().sort((a, b) => idx(a) - idx(b));
   const tbody = byId('services-tbody');
@@ -5177,6 +5457,12 @@ function openSvcMenu(name, anchor) {
     if (hasProc(s)) items.push(`<button type="button" class="pop-item danger" role="menuitem"${stopOff} data-pop-act="stop" data-svc="${n}">${icon('square')}停止…</button>`);
   }
   const downOff = (cs === 'error' || cs === 'token') ? ` aria-disabled="true" data-tip="${esc(busyTip)}"` : '';
+  // 守护把它暂停了（规范 045）：恢复不是任务，有任务在跑也能点；没有令牌只能看
+  const wdSvc = st.watchdog && st.watchdog.enabled && hasWatchdogCap() ? (st.watchdog.services || []).find(x => x.service === name) : null;
+  if (wdSvc && wdSvc.paused) {
+    const wdOff = downOff || (getActiveToken() ? '' : ` aria-disabled="true" data-tip="${esc('没有填访问令牌，现在只能看；要恢复先填令牌')}"`);
+    items.push(`<button type="button" class="pop-item" role="menuitem"${wdOff} data-pop-act="wd-resume" data-svc="${n}">${icon('play')}恢复自动重启</button>`);
+  }
   // 看着默认站点以外的站点：置灰，提示说明升级只对默认站点
   const upWhy = upgradeOffWhy();
   const upOff = upWhy ? ` aria-disabled="true" data-tip="${esc(upWhy)}"` : downOff;
@@ -5222,7 +5508,7 @@ function siteGone(e) {
 }
 // 为什么打不开。site_not_found 的那句话是代理自己说的（没有这个站点，或者它的文件夹不在了、该怎么办），照用
 function siteGoneWhy(e) {
-  return e.code === 'site_not_found' && e.message ? String(e.message) : '这台服务器上的代理版本较旧，只有默认站点';
+  return e.code === 'site_not_found' && e.message ? String(e.message) : '这台服务器上的面板服务版本较旧，只有默认站点';
 }
 
 async function fetchNotices(base, ep, silentSeed) {
@@ -5834,10 +6120,13 @@ async function runJob(kind, args, confirmReq) {
     if (base !== activeBase || ep !== switchEpoch) return null;
     // 401 也要说（2026-11-18）：免令牌模式（--no-auth）只放行只读 GET，写操作一律被拒。
     // 此前 401 被静默吞掉，用户点「重新初始化房间模型」看到的就是「点了没反应」。
+    // 带了令牌还是 401，是令牌不对（过期、轮换过），不能说成没带令牌。
     const svc = args && args.service ? ' ' + svcLabel(args.service).label : '';
     const what = (JOB_NAME[kind] || kind) + svc;
     if (e && e.status === 401) {
-      toast(`${what}没做成：这个面板是免令牌模式，只开放查看；写操作要带令牌（run\\gui\\agent.token，页面地址里带 #token= 即可）`, 'bad');
+      toast(`${what}没做成：` + (e.hadToken
+        ? '令牌无效或已过期，请重新输入令牌'
+        : '没有填令牌，写操作要带令牌（run\\gui\\agent.token，页面地址里带 #token= 即可）'), 'bad');
     } else {
       toast(actErrText(what, e), 'bad');
     }
@@ -5886,6 +6175,34 @@ async function toggleQueue() {
   } catch (e) {
     if (base !== activeBase || ep !== switchEpoch) return;
     if (!(e && e.status === 401)) toast(actErrText(pausing ? '暂停增量同步' : '恢复增量同步', e), 'bad');
+  }
+}
+// 服务守护的开关和恢复（规范 045）。401 不在这里说：api() 已经弹出填令牌的框
+async function toggleWatchdog() {
+  const wd = lastStatus && lastStatus.watchdog;
+  if (!wd || !hasWatchdogCap()) return;
+  const on = !wd.enabled;
+  const base = activeBase, ep = switchEpoch;
+  try {
+    await api('/v1/watchdog', { method: 'PUT', body: JSON.stringify({ enabled: on }) }, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
+    refreshNow(base);
+  } catch (e) {
+    if (base !== activeBase || ep !== switchEpoch) return;
+    if (!(e && e.status === 401)) toast(actErrText(on ? '打开自动重启' : '关掉自动重启', e), 'bad');
+  }
+}
+async function resumeWatchdog(svc) {
+  const { label } = svcLabel(svc);
+  const base = activeBase, ep = switchEpoch;
+  try {
+    await api('/v1/watchdog/resume', { method: 'POST', body: JSON.stringify({ service: svc }) }, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
+    toast(`${label} 恢复自动重启了：进程不在时接着替它起`, 'ok');
+    refreshNow(base);
+  } catch (e) {
+    if (base !== activeBase || ep !== switchEpoch) return;
+    if (!(e && e.status === 401)) toast(actErrText(`恢复${label}的自动重启`, e), 'bad');
   }
 }
 function openFrontend() {
@@ -5938,6 +6255,48 @@ function switchView(name) {
 function goDbnums() { switchView('dbnums'); }
 
 let dbnumsErr = '';
+const dbnumsSort = { key: 'dbnum', desc: false };
+function dbnumModelRank(d) {
+  return d && d.initialized ? (Number(d.pieces) || 0) : -1;
+}
+function compareDbnums(a, b, key, desc) {
+  let c = 0;
+  if (key === 'type') {
+    c = String(a.db_type || a.kind || '').toLowerCase().localeCompare(String(b.db_type || b.kind || '').toLowerCase());
+  } else if (key === 'name') {
+    c = String(a.name || '').toLowerCase().localeCompare(String(b.name || '').toLowerCase());
+  } else if (key === 'size') {
+    const sa = a.file_size != null ? Number(a.file_size) : -1;
+    const sb = b.file_size != null ? Number(b.file_size) : -1;
+    c = sa - sb;
+  } else if (key === 'model') {
+    c = dbnumModelRank(a) - dbnumModelRank(b);
+  } else {
+    c = (Number(a.dbnum) || 0) - (Number(b.dbnum) || 0);
+  }
+  if (c !== 0) return desc ? -c : c;
+  return (Number(a.dbnum) || 0) - (Number(b.dbnum) || 0);
+}
+function sortDbnums(key) {
+  if (dbnumsSort.key === key) {
+    dbnumsSort.desc = !dbnumsSort.desc;
+  } else {
+    dbnumsSort.key = key;
+    dbnumsSort.desc = false;
+  }
+  renderDbnums();
+}
+function syncDbnumsSortHead() {
+  const head = byId('dbnums-head');
+  if (!head) return;
+  for (const btn of head.querySelectorAll('.th-sort')) {
+    const on = btn.dataset.sort === dbnumsSort.key;
+    btn.classList.toggle('active', on);
+    if (on) btn.setAttribute('data-dir', dbnumsSort.desc ? 'desc' : 'asc');
+    else btn.removeAttribute('data-dir');
+    if (btn.parentNode) btn.parentNode.setAttribute('aria-sort', !on ? 'none' : dbnumsSort.desc ? 'descending' : 'ascending');
+  }
+}
 async function loadDbnums() {
   const base = activeBase, ep = switchEpoch;
   if (!dbnumsList.length) byId('dbnums-body').innerHTML = '<tr><td colspan="6" class="empty-cell">正在读取…</td></tr>';
@@ -5955,6 +6314,10 @@ async function loadDbnums() {
   }
   renderDbnums();
 }
+function isDesignDb(d) {
+  const t = String((d && (d.db_type || d.kind)) || '').trim().toUpperCase();
+  return !t || t === 'DESI' || t === 'ISOD';
+}
 function renderDbnums() {
   const body = byId('dbnums-body');
   if (dbnumsErr && !dbnumsList.length) {
@@ -5963,7 +6326,12 @@ function renderDbnums() {
     return;
   }
   const q = (byId('dbnum-filter').value || '').trim().toLowerCase();
-  const rows = dbnumsList.filter(d => !q || String(d.dbnum).includes(q) || String(d.name || '').toLowerCase().includes(q));
+  const design = dbnumsList.filter(isDesignDb);
+  const rows = design
+    .filter(d => !q || String(d.dbnum).includes(q) || String(d.name || '').toLowerCase().includes(q))
+    .slice()
+    .sort((a, b) => compareDbnums(a, b, dbnumsSort.key, dbnumsSort.desc));
+  syncDbnumsSortHead();
   body.innerHTML = rows.map(d => {
     const on = selectedDbnums.has(d.dbnum);
     const model = d.initialized ? `已生成 · ${esc(d.pieces || 0)} 构件` : '<span class="cell-muted">未生成</span>';
@@ -5971,7 +6339,7 @@ function renderDbnums() {
       + `<td class="col-check"><input type="checkbox"${on ? ' checked' : ''} aria-label="选中库 ${esc(d.dbnum)}"></td>`
       + `<td class="cell-mono">${esc(d.dbnum)}</td><td>${esc(d.db_type || d.kind || '—')}</td><td>${esc(d.name || '—')}</td>`
       + `<td class="num">${d.file_size != null ? esc(fmtFileSize(d.file_size)) : '—'}</td><td>${model}</td></tr>`;
-  }).join('') || `<tr><td colspan="6" class="empty-cell">${dbnumsList.length ? '没有符合的库' : '这个工程里没有设计库'}</td></tr>`;
+  }).join('') || `<tr><td colspan="6" class="empty-cell">${design.length ? '没有符合的库' : '这个工程里没有设计库'}</td></tr>`;
   syncDbnumSel();
 }
 function dbnumRows() { return [...byId('dbnums-body').querySelectorAll('tr.pick')]; }
@@ -6027,10 +6395,25 @@ function syncDbnumSel() {
   setHidden('btn-dbnum-rebuild', !!(b && b.room_reinit && b.room_reinit.state === 'running'));
   const cntEl = byId('dbnum-sel-count');
   if (cntEl) {
-    cntEl.textContent = n > 200 ? `已选 ${n} 个库（单次上限 200）` : (n ? `已选 ${n} 个库` : '');
-    cntEl.className = 'card-note' + (n > 200 ? ' field-msg err' : '');
+    cntEl.textContent = n > 2000 ? `已选 ${n} 个库（单次上限 2000）` : (n ? `已选 ${n} 个库` : '');
+    cntEl.className = 'card-note' + (n > 2000 ? ' field-msg err' : '');
   }
-  setOff('btn-dbnums-run', n === 0 || n > 200 || !!gate, n === 0 ? '先勾选至少一个库' : (n > 200 ? '单次最多 200 个库，请取消多余勾选' : gate));
+  setOff('btn-dbnums-run', n === 0 || n > 2000 || !!gate, n === 0 ? '先勾选至少一个库' : (n > 2000 ? '单次最多 2000 个库，请取消多余勾选' : gate));
+  const initAllBtn = byId('btn-dbnums-init-all');
+  if (initAllBtn) {
+    const list = (typeof dbnumsList !== 'undefined' && Array.isArray(dbnumsList) ? dbnumsList : []).filter(isDesignDb);
+    const targets = list.filter(d => !d.initialized);
+    const total = list.length;
+    initAllBtn.textContent = targets.length ? `一键初始化全部 (${targets.length})…` : '一键初始化全部…';
+    const why = !total
+      ? '暂无可初始化的设计库'
+      : !targets.length
+        ? '全部设计库均已初始化'
+        : targets.length > 2000
+          ? '单次最多 2000 个库，请分批勾选初始化'
+          : gate;
+    setOff('btn-dbnums-init-all', !targets.length || targets.length > 2000 || !!gate, why || '无需勾选，将全部未初始化的设计库排入初始化队列');
+  }
   const rows = dbnumRows();
   const sel = rows.filter(r => r.classList.contains('selected')).length;
   const all = byId('dbnum-all');
@@ -6047,14 +6430,50 @@ function syncRoomGate() {
   syncRoomGate.key = key;
   syncDbnumSel();
 }
+function uninitializedDbnums() {
+  return dbnumsList.filter(d => isDesignDb(d) && !d.initialized).map(d => d.dbnum).sort((a, b) => a - b);
+}
+async function triggerInitAllDbnums() {
+  const design = dbnumsList.filter(isDesignDb);
+  const arr = uninitializedDbnums();
+  if (!design.length) {
+    toast('当前没有可初始化的设计库', 'bad');
+    return;
+  }
+  if (!arr.length) {
+    toast('全部设计库均已初始化，无需重复入队', 'ok');
+    return;
+  }
+  if (arr.length > 2000) {
+    toast(`单次最多初始化 2000 个库（当前待初始化 ${arr.length} 个），请分批勾选`, 'bad');
+    return;
+  }
+  const gate = roomGateText();
+  if (gate) { toast(gate, gate.indexOf('未通过') >= 0 ? 'bad' : 'warn'); return; }
+  const b = lastStatus && lastStatus.backend;
+  const degraded = b && b.room_status === 'degraded';
+  const allow = !!(byId('room-allow-degraded') && byId('room-allow-degraded').checked);
+  const doneCount = design.length - arr.length;
+  const skipNote = doneCount > 0 ? `（已跳过 ${doneCount} 个已生成的库）` : '';
+  const ok = await askConfirm({
+    title: `一键初始化全部 ${arr.length} 个设计库？`,
+    body: `将以下全部未初始化设计库排入初始化队列${skipNote}：\n库号：` + arr.slice(0, 40).join('、') + (arr.length > 40 ? ` 等 ${arr.length} 个` : '') + '\n生成模型时会自动计算房间关系。',
+    okLabel: '全部入队初始化'
+  });
+  if (!ok) return;
+  const args = { dbnums: arr };
+  if (degraded && allow) args.allow_degraded_rooms = true;
+  const res = await runJob('init', args, true);
+  if (res) switchView('queue');
+}
 async function triggerDbnums() {
   const arr = [...selectedDbnums];
   if (arr.length < 1) {
     toast('请先勾选至少 1 个设计库', 'bad');
     return;
   }
-  if (arr.length > 200) {
-    toast(`单次最多生成 200 个库的模型（当前已选 ${arr.length} 个），请取消部分勾选后再试`, 'bad');
+  if (arr.length > 2000) {
+    toast(`单次最多生成 2000 个库的模型（当前已选 ${arr.length} 个），请取消部分勾选后再试`, 'bad');
     return;
   }
   const gate = roomGateText();
@@ -6439,6 +6858,7 @@ function roomsAutoRead() {
 // 读一次清单。fresh = 让面板服务重新向后端读（刷新、重试、自动重读），否则它可以直接给一分钟内的那份。
 // 除了进页、刷新 / 重试、自动重读，没有别的地方读（FR-030）。
 async function loadRooms(fresh) {
+  if (typeof loadRoomsRuleConfig === 'function') loadRoomsRuleConfig();
   const base = activeBase, ep = switchEpoch;
   roomsSt.want = false;
   // 面板服务太旧（/v1/info 的能力表里没有 rooms）：不发请求，直接写那句话
@@ -6518,7 +6938,12 @@ function syncRoomsView() {
 // ---- 渲染与操作 ----
 function roomsRowHtml(r, counts) {
   const dash = '<span class="cell-muted">—</span>';
-  return `<tr><td class="cell-mono">${r.room_num ? esc(r.room_num) : dash}</td><td>${r.name ? esc(r.name) : dash}</td>`
+  const numCell = r.room_num
+    ? (r.refno
+      ? `<button type="button" class="link-btn cell-mono" onclick="openPlantUiRoomRow(this)" data-tip="在 plant-ui 房间树中打开">${esc(r.room_num)} ↗</button>`
+      : esc(r.room_num))
+    : dash;
+  return `<tr><td class="cell-mono">${numCell}</td><td>${r.name ? esc(r.name) : dash}</td>`
     + `<td class="cell-mono cell-muted">${esc(r.refno)}</td><td class="cell-mono">${r.dbnum == null ? dash : r.dbnum}</td>`
     + `<td class="num">${r.panel_count == null ? dash : r.panel_count}</td>`
     + `<td class="num${r.member_count == null ? ' cell-muted' : ''}">${roomsCountCell(r, counts)}</td></tr>`;
@@ -6796,7 +7221,7 @@ function qSourceWord(source) {
   return ({ node_generate: '节点带出', manual: '人工', rollback: '重启恢复', rescan: '巡检', trigger: '文件变更' })[source] || source || '';
 }
 function qTypeWord(dbType) {
-  const w = ({ DESI: '设计库', CATA: '系统库' })[dbType];
+  const w = ({ DESI: '设计库', CATA: '系统库', DICT: '字典库', SYST: '系统库', ISOD: '轴测图库' })[dbType];
   return dbType ? (w ? `${dbType} ${w}` : dbType) : '—';
 }
 // 会话区间：只生成模型写「到 N」，其余写「起 → 止」。
@@ -6823,26 +7248,35 @@ function qStageWord(stage) {
     post_generation_aabb: '更新包围盒', equip_derived: '算设备派生量', mdb_reload: '重读 MDB 声明', commit: '写回'
   })[stage] || stage || '';
 }
-// 步骤条：按后端实际会走的步骤排，当前这步之前的算做完。认不出的步骤给 null（只写步骤名，不画条）。
+// 步骤条：按这个意图实际会走的步骤排，当前这步之前的算做完。
+// 认不出的意图、或这一路没收录的步骤，给 null（只写步骤名，不画条），不借用别的意图的步骤条。
 // 首次导入的「解析保存」「生成模型」在同一步里并行，画成两格一起走；过了这一步两边都可能还在写（写成才算），
 // 哪一边的数没满就不给哪一格打勾。
-// 目录依赖两条路都会走：带解析保存数字的只会是走首次导入那条路的任务（增量那一路的数据部分不报数），按首次导入画。
+// 带解析保存数字的增量任务走的是首次导入那条双 lane（增量那一路的数据部分不报数），按首次导入画。
 function qSteps(intent, stage, p) {
   const init = ['identity_check', 'ingest_and_generate', 'dependency_closure', 'drain_lanes', 'verify', 'task_end'];
   const flows = {
     初始化: init,
     重新解析: ['identity_check', 'wipe_reinit', ...init.slice(1)],
-    增量: ['identity_check', 'resolve_window', 'collect_window', 'dependency_closure', 'stage_apply', 'commit_reconcile', 'model_increment'],
-    补模型: ['model_plan', 'model_generate']
+    增量: ['identity_check', 'resolve_window', 'collect_window', 'stage_apply', 'dependency_closure', 'commit_reconcile', 'model_increment', 'drain_lanes', 'task_end'],
+    补模型: ['model_plan', 'model_generate', 'drain_lanes', 'task_end']
   };
-  const s = ({
-    data_parse: 'identity_check', write_marker: 'identity_check', initial_load: 'ingest_and_generate',
-    dependency_index: 'dependency_closure', dependency_write: 'dependency_closure'
-  })[stage] || stage;
   const num = v => typeof v === 'number';
   const loading = !!p && (num(p.data_done) || num(p.data_total));
-  const flow = [loading && intent === '增量' ? init : flows[intent], ...Object.values(flows)].find(f => f && f.includes(s));
-  if (!flow) return null;
+  const modelStep = intent === '补模型' ? 'model_generate' : intent === '增量' ? 'model_increment' : 'ingest_and_generate';
+  const startStep = intent === '补模型' ? 'model_plan' : 'identity_check';
+  const commitStep = intent === '增量' && !loading ? 'commit_reconcile' : 'task_end';
+  const roomStep = intent === '增量' && !loading ? 'model_increment' : intent === '补模型' ? 'model_generate' : 'task_end';
+  const s = ({
+    data_parse: startStep, write_marker: startStep, initial_load: 'ingest_and_generate',
+    dependency_index: 'dependency_closure', dependency_write: 'dependency_closure',
+    durable_pending: 'drain_lanes', commit: commitStep,
+    pre_generation: modelStep, generation: modelStep, post_generation_aabb: modelStep,
+    side_actions: modelStep, units: modelStep, equip_derived: modelStep,
+    rooms: roomStep, rooms_after: roomStep, room_reference: roomStep, room_calculator: roomStep, room_alignment: roomStep, mdb_reload: roomStep
+  })[stage] || stage;
+  const flow = loading && intent === '增量' ? init : flows[intent];
+  if (!flow || !flow.includes(s)) return null;
   const left = (done, total) => !!p && num(p[total]) && p[total] > 0 && (num(p[done]) ? p[done] : 0) < p[total];
   const at = flow.indexOf(s), out = [];
   flow.forEach((k, i) => {
@@ -6896,6 +7330,9 @@ function qStatus(r, paused, next) {
   const w = (r.waiting_on || []).join('、');
   const sub = w ? `等系统库 ${w}` : '';
   if (r.state === 'held') return { word: '挂起', tone: 'warn', sub, tip: '巡检发现的变更：这个库来一次真实变更、或者后端空闲时才跑' };
+  if (Array.isArray(r.waiting_on_blocked) && r.waiting_on_blocked.length > 0) {
+    return { word: '前置已停', tone: 'bad', sub: '前置库 ' + r.waiting_on_blocked.join('、') + ' 失败停跑', tip: '它依赖的前置库入库失败已停止自动重跑，需先处理前置库才能继续' };
+  }
   if (r.waiting_on_link) {
     return { word: '等库连接', tone: 'warn', sub: qLinkWait(r.waiting_on_link), tip: '后端连不上数据库时不开新批次：排着的行留在队里、不记失败，连上并稳定后按原顺序出队' };
   }
@@ -6944,6 +7381,8 @@ function qBarHtml(label, x, cls) {
     + `<span class="q-bar-pct">${x.pct === null ? '—' : x.pct + '%'}</span>`
     + (x.note ? `<span class="q-bar-note">${esc(x.note)}</span>` : '') + '</div>';
 }
+// /api/v1/queue 的 phase 是库阶段（system / catalog / design），不是执行步骤名。模拟驱动里 phase 才是中文步骤。
+function isDataPhase(p) { return p === 'system' || p === 'catalog' || p === 'design'; }
 // 「正在跑」卡片：库号与标签、进度条（目录依赖那条有总数才有）、步骤条、开始与已用时间、节点带出的系统库进度。
 function qRunHtml(r, paused, now) {
   if (!r) return '<div class="q-run-head"><span class="q-dot"></span><span class="q-run-title">现在没有在跑的库</span></div><div class="q-note">排到的库会出现在这里</div>';
@@ -6964,7 +7403,7 @@ function qRunHtml(r, paused, now) {
   const t0 = parseTs((p && p.started_at) || r.since);
   const left = [];
   if (p && p.stage) left.push('步骤：' + qStageWord(p.stage));
-  else if (r.phase) left.push(r.phase);
+  else if (r.phase && !isDataPhase(r.phase)) left.push(r.phase);
   if (!isNaN(t0)) left.push(`开始 ${fmtClock(t0)}`, `已用 ${qClock(now - t0)}`);
   if ((b.data && b.data.pct === null && b.data.fill > 0) || (b.units && b.units.pct === null)) left.push('总数出来前只显示已完成的数和已用时间，不估剩余');
   const pq = r.prerequisites;
@@ -6994,13 +7433,13 @@ function qMiniBars(p) {
 
 function renderQueue(st, ctx) {
   const js = st && !ctx.down ? st.jobs_summary || null : null;
-  const now = srvNow(), paused = !!(js && js.paused), noDb = !ctx.down && backendNoDb(st);
-  const why = ctx.down ? '现在拿不到状态' : !st ? '正在读取…' : noDb ? '后端连不上数据库' : '后端没在跑';
+  const now = srvNow(), paused = !!(js && js.paused), noDb = !ctx.down && backendNoDb(st), unresponsive = backendUnresponsive(st);
+  const why = ctx.down ? '现在拿不到状态' : !st ? '正在读取…' : noDb ? '后端连不上数据库' : unresponsive ? '后端健康检查未响应' : '后端没在跑';
   const badge = js ? (js.queued || 0) + (js.held || 0) : 0;
   setText('q-tab-badge', badge ? String(badge) : '');
   setHidden('q-tab-badge', !badge);
   setHidden('q-paused', !paused);
-  setOff('q-resume', !(st && st.backend), noDb ? '后端连不上数据库，现在改不了' : '后端没在跑，现在改不了');
+  setOff('q-resume', !(st && st.backend), noDb ? '后端连不上数据库，现在改不了' : unresponsive ? '后端健康检查未响应，现在改不了' : '后端没在跑，现在改不了');
 
   const rows = (js && js.rows) || [];
   const run = rows.find(r => r.state === 'running') || null;
@@ -7023,18 +7462,22 @@ function renderQueue(st, ctx) {
 
   setText('q-k-held-val', js ? String(js.held || 0) : '—');
   const h0 = held[0];
+  const hBlocked = h0 && Array.isArray(h0.waiting_on_blocked) && h0.waiting_on_blocked.length ? h0.waiting_on_blocked : null;
   setText('q-k-held-f1', !js ? '' : h0
-    ? (h0.waiting_on && h0.waiting_on.length ? `${h0.dbnum} 等系统库 ${h0.waiting_on.join('、')} 跑完` : `${h0.dbnum} 等这个库来一次真实变更`)
+    ? (hBlocked ? `${h0.dbnum} 前置库 ${hBlocked.join('、')} 失败停跑`
+      : (h0.waiting_on && h0.waiting_on.length ? `${h0.dbnum} 等系统库 ${h0.waiting_on.join('、')} 跑完` : `${h0.dbnum} 等这个库来一次真实变更`))
     : js.held > 0 ? '' : '没有挂起的');
 
   const dc = (js && js.done_24h) || null, fails = recentFails(js);
   const lf = fails[0];
+  const hasFail = !!(lf || (dc && dc.failed > 0));
   setText('q-k-day-val', dc ? String(dc.ok) : '—');
-  setText('q-k-day-unit', dc ? `完成 · ${dc.failed} 失败` : '');
+  setText('q-k-day-unit', dc ? `完成 · ${Math.max(dc.failed, fails.length)} 失败` : '');
   setHtml('q-k-day-f1', lf ? flagHtml([`库 ${lf.dbnum} 失败`, fmtShortTime(lf.at)].filter(Boolean).join(' · '), 'bad')
-    : esc(!js ? '' : dc ? (dc.failed ? '' : '没有失败的') : '还没读到后端的任务列表'));
+    : dc && dc.failed > 0 ? flagHtml(`近 24 小时有 ${dc.failed} 次失败`, 'bad')
+    : esc(!js ? '' : dc ? '没有失败的' : '还没读到后端的任务列表'));
   setHidden('q-k-day-go', !fails.length);
-  kpiTone('q-k-day', lf ? 'bad' : '');
+  kpiTone('q-k-day', hasFail ? 'bad' : '');
 
   setHtml('q-run', js ? qRunHtml(run, paused, now) : `<div class="q-note">${why}</div>`);
   byId('q-run').classList.toggle('on', !!run);
@@ -7231,6 +7674,25 @@ function openServiceConfig(svc) {
   requestAnimationFrame(() => gotoConfigGroup(svc));
 }
 
+// 房间页里的「房间规则设置…」快捷入口：切到设置页并滚到「后端 → 房间」配置栏
+function openRoomsConfig() {
+  if (curView !== 'config') switchView('config');
+  requestAnimationFrame(() => {
+    const go = () => {
+      const el = byId('cfg-rooms');
+      if (el && !el.classList.contains('hidden')) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        const first = byId('cfg-room-keywords');
+        if (first) first.focus({ preventScroll: true });
+      } else {
+        scrollToConfigGroup('backend');
+      }
+    };
+    const pending = cfgLoading;
+    if (pending) pending.then(go); else go();
+  });
+}
+
 function setSelectValueWithFallback(id, val, defVal) {
   const sel = byId(id);
   if (!sel) return;
@@ -7302,44 +7764,404 @@ function roomKeywordsError(words) {
   }
   return '';
 }
+function roomNounError(raw) {
+  const s = String(raw == null ? '' : raw).trim().toUpperCase();
+  if (!s) return '';
+  if (s.length > 16 || !/^[A-Z0-9_]+$/.test(s)) return '房间节点类型须为 1~16 位字母或数字（如 FRMW、SBFR）';
+  return '';
+}
+function roomPanelDepthError(raw) {
+  const s = String(raw == null ? '' : raw).trim();
+  if (!s) return '';
+  const n = Number(s);
+  if (!Number.isInteger(n) || n < 1 || n > 8) return '面板搜索层数须为 1 到 8 之间的整数';
+  return '';
+}
+function roomNameRuleError(raw, label) {
+  const s = String(raw == null ? '' : raw).trim();
+  if (!s) return '';
+  const name = label || '房间号命名正则';
+  if ([...s].length > 256) return `${name}太长（最多 256 个字符）`;
+  if (/[\x00-\x1f\x7f]/.test(s)) return `${name}不能含控制字符`;
+  try { new RegExp(s); } catch (e) { return `${name}不合法：${e && e.message ? e.message : s}`; }
+  return '';
+}
 // 要并进 PUT /v1/config/services 的房间那几项。开关每次都写：站点的选择记在 stack.toml 里，重建工作目录也不丢。
 // 关键字改了才写，不把模板的缺省值钉进站点配置；空着的时候，房间关着、或本来就不知道关键字，就不写也不算错。
-// loaded 是读到的 { enabled, key_words }。返回 { body, err, changed }：changed 是和读到的比有没有改。
-function roomsUpdate(loaded, on, words) {
+// loaded 是读到的 { enabled, key_words, room_noun?, panel_depth?, extract_rule?, name_rule? }。
+// 返回 { body, apiBody, err, changed }：body 给 PUT /v1/config/services，apiBody 给 PUT /v1/config/rooms。
+function roomsUpdate(loaded, on, words, ruleOpts) {
   const old = Array.isArray(loaded.key_words) ? loaded.key_words : [];
   const skip = !words.length && (!on || !old.length);
-  const err = skip ? '' : roomKeywordsError(words);
-  if (err) return { body: {}, err, changed: false };
+  let err = skip ? '' : roomKeywordsError(words);
+  const hasRuleOpts = !!ruleOpts;
+  const noun = hasRuleOpts ? String(ruleOpts.room_noun == null ? '' : ruleOpts.room_noun).trim().toUpperCase() : '';
+  const depthRaw = hasRuleOpts ? String(ruleOpts.panel_depth == null ? '' : ruleOpts.panel_depth).trim() : '';
+  const extractRule = hasRuleOpts ? String(ruleOpts.extract_rule == null ? '' : ruleOpts.extract_rule).trim() : null;
+  const nameRule = hasRuleOpts ? String(ruleOpts.name_rule == null ? '' : ruleOpts.name_rule).trim() : null;
+  if (!err && hasRuleOpts && on) {
+    err = roomNounError(noun)
+      || roomPanelDepthError(depthRaw)
+      || roomNameRuleError(extractRule, '房间号提取正则')
+      || roomNameRuleError(nameRule, '房间号命名正则');
+  }
+  if (err) return { body: {}, apiBody: {}, err, changed: false };
   const body = { room_enabled: on };
+  const apiBody = { enabled: on };
   if (!skip && words.join('\n') !== old.join('\n')) body.room_key_words = words;
-  return { body, err: '', changed: on !== (loaded.enabled !== false) || !!body.room_key_words };
+  if (!skip) apiBody.key_words = words;
+  let ruleChanged = false;
+  if (hasRuleOpts) {
+    const oldNoun = String(loaded.room_noun || '').trim().toUpperCase();
+    const oldDepth = loaded.panel_depth != null && loaded.panel_depth > 0 ? String(loaded.panel_depth) : '';
+    const oldExtractRule = loaded.extract_rule == null ? null : String(loaded.extract_rule).trim();
+    const oldNameRule = loaded.name_rule == null ? null : String(loaded.name_rule).trim();
+    if (noun) {
+      apiBody.room_noun = noun;
+      if (noun !== oldNoun) { body.room_noun = noun; ruleChanged = true; }
+    }
+    if (depthRaw) {
+      const depthNum = Number(depthRaw);
+      apiBody.panel_depth = depthNum;
+      if (depthRaw !== oldDepth) { body.room_panel_depth = depthNum; ruleChanged = true; }
+    }
+    if (extractRule !== null && (extractRule !== '' || oldExtractRule !== null)) {
+      apiBody.extract_rule = extractRule;
+      if (extractRule !== (oldExtractRule == null ? '' : oldExtractRule)) { body.room_extract_rule = extractRule; ruleChanged = true; }
+    } else if (extractRule === '' && oldExtractRule === null && ruleOpts.explicit_extract_rule) {
+      apiBody.extract_rule = '';
+      body.room_extract_rule = '';
+      ruleChanged = true;
+    }
+    if (nameRule !== null && (nameRule !== '' || oldNameRule !== null)) {
+      apiBody.name_rule = nameRule;
+      if (nameRule !== (oldNameRule == null ? '' : oldNameRule)) { body.room_name_rule = nameRule; ruleChanged = true; }
+    } else if (nameRule === '' && oldNameRule === null && ruleOpts.explicit_name_rule) {
+      apiBody.name_rule = '';
+      body.room_name_rule = '';
+      ruleChanged = true;
+    }
+  }
+  return { body, apiBody, err: '', changed: on !== (loaded.enabled !== false) || !!body.room_key_words || ruleChanged };
 }
-// 房间一块下面那一行：关着时说关了会怎样；开着时列出这里改不了的其余规则。rule 是后端报的现行规则（status.backend.room_rule）。
+// 房间一块下面那一行：关着时说关了会怎样；开着时说明当前后端生效规则以及无需重新部署的生效方式。
 function roomsConfigNote(on, rule) {
-  if (!on) return '关掉后后端不建房间模型、不算房间归属，房间清单为空；后端重启后生效。';
+  if (!on) return '关掉后后端不建房间模型、不算房间归属，房间清单为空；点「保存房间规则」即可生效。';
   const parts = [];
   if (rule && rule.room_noun) parts.push(`节点类型 ${rule.room_noun}`);
   if (rule && rule.name_rule_text) parts.push(rule.name_rule_text);
   if (rule && rule.panel_depth > 0) parts.push(`面板取房间节点下第 ${rule.panel_depth} 层`);
-  const fixed = parts.length ? `其余规则由后端内置、这里不改：${parts.join('；')}。` : '其余规则由后端内置、这里不改（后端运行后显示）。';
-  return `${fixed}改动在后端重启后生效。`;
+  const cur = parts.length ? `后端当前生效：${parts.join('；')}。` : '';
+  return `${cur}修改房间规则无需重新部署，保存后点「保存并重新初始化房间模型」即可按新规则重建。`;
+}
+const ROOM_RULE_PRESETS = {
+  std_rm: {
+    label: '标准 -RM 模式',
+    enabled: true,
+    room_noun: 'FRMW',
+    panel_depth: 2,
+    key_words: ['-RM'],
+    extract_rule: '',
+    name_rule: '^[A-Z]\\d{3}$'
+  },
+  dash_r_code: {
+    label: '-R- 编码模式',
+    enabled: true,
+    room_noun: 'FRMW',
+    panel_depth: 2,
+    key_words: ['-R-'],
+    extract_rule: '-R-([^-]+)',
+    name_rule: '^[A-Z0-9]+[·.]\\d+$'
+  }
+};
+
+function applyRoomRulePreset(key, prefix) {
+  const preset = ROOM_RULE_PRESETS[key];
+  if (!preset) return;
+  const p = prefix === 'rm' ? 'rm' : 'cfg';
+  const enEl = byId(p + '-room-enabled');
+  if (enEl) enEl.checked = preset.enabled !== false;
+  const kwEl = byId(p + '-room-keywords');
+  if (kwEl) kwEl.value = (preset.key_words || []).join(', ');
+  const nounEl = byId(p + '-room-noun');
+  if (nounEl) nounEl.value = preset.room_noun || '';
+  const depthEl = byId(p + '-room-panel-depth');
+  if (depthEl) depthEl.value = preset.panel_depth ? String(preset.panel_depth) : '';
+  const extractEl = byId(p + '-room-extract-rule');
+  if (extractEl) extractEl.value = preset.extract_rule || '';
+  const ruleEl = byId(p + '-room-name-rule');
+  if (ruleEl) ruleEl.value = preset.name_rule || '';
+  syncRoomsConfig(p);
+  const msg = byId(p + '-room-save-msg');
+  if (msg) {
+    msg.className = 'form-msg field-msg';
+    msg.textContent = `已填入「${preset.label}」，可点「预览房间号」查看匹配效果`;
+  }
+}
+
+function toggleRoomsRulePanel() {
+  const panel = byId('rooms-rule-panel');
+  const btn = byId('rooms-rule-btn');
+  if (!panel) return;
+  const hidden = panel.classList.toggle('hidden');
+  if (btn) btn.textContent = hidden ? '展开规则配置' : '收起规则配置';
+}
+
+let roomsRuleConfigLoading = false;
+async function loadRoomsRuleConfig() {
+  if (roomsRuleConfigLoading) return;
+  const base = activeBase, ep = switchEpoch;
+  roomsRuleConfigLoading = true;
+  try {
+    const res = await api('/v1/config', {}, base);
+    if (base !== activeBase || ep !== switchEpoch) return;
+    if (res && res.rooms) renderRoomsConfig(res.rooms);
+  } catch (_) {
+    // 房间清单页已有自己的错误提示，这里静默容错
+  } finally {
+    roomsRuleConfigLoading = false;
+  }
+}
+
+function renderRoomsPanel(prefix, rooms) {
+  const liveRule = (lastStatus && lastStatus.backend && lastStatus.backend.room_rule) || null;
+  const enEl = byId(prefix + '-room-enabled');
+  if (!enEl) return;
+  enEl.checked = rooms.enabled !== false;
+  const kwEl = byId(prefix + '-room-keywords');
+  if (kwEl) kwEl.value = (rooms.key_words || (liveRule && liveRule.key_words) || []).join(', ');
+  const nounEl = byId(prefix + '-room-noun');
+  if (nounEl) nounEl.value = rooms.room_noun || (liveRule && liveRule.room_noun) || '';
+  const depthEl = byId(prefix + '-room-panel-depth');
+  if (depthEl) depthEl.value = (rooms.panel_depth != null && rooms.panel_depth > 0) ? String(rooms.panel_depth) : ((liveRule && liveRule.panel_depth > 0) ? String(liveRule.panel_depth) : '');
+  const extractEl = byId(prefix + '-room-extract-rule');
+  if (extractEl) {
+    if (rooms.extract_rule !== undefined && rooms.extract_rule !== null) extractEl.value = rooms.extract_rule;
+    else extractEl.value = (liveRule && liveRule.extract_rule) || '';
+  }
+  const ruleEl = byId(prefix + '-room-name-rule');
+  if (ruleEl) {
+    if (rooms.name_rule !== undefined && rooms.name_rule !== null) ruleEl.value = rooms.name_rule;
+    else ruleEl.value = (liveRule && liveRule.name_rule) || '';
+  }
+  syncRoomsConfig(prefix);
 }
 function renderRoomsConfig(rooms) {
   lastConfigRooms = rooms || null;
   setHidden('cfg-rooms', !rooms);
   if (!rooms) return;
-  byId('cfg-room-enabled').checked = rooms.enabled !== false;
-  byId('cfg-room-keywords').value = (rooms.key_words || []).join(', ');
-  syncRoomsConfig();
+  renderRoomsPanel('cfg', rooms);
+  renderRoomsPanel('rm', rooms);
 }
-function syncRoomsConfig() {
-  const on = byId('cfg-room-enabled').checked;
-  byId('cfg-room-keywords').disabled = !on;
-  setText('cfg-room-note', roomsConfigNote(on, lastStatus && lastStatus.backend && lastStatus.backend.room_rule));
+function syncRoomsConfig(prefix) {
+  const p = prefix === 'rm' ? 'rm' : 'cfg';
+  const enEl = byId(p + '-room-enabled');
+  if (!enEl) return;
+  const on = enEl.checked;
+  const kwEl = byId(p + '-room-keywords');
+  if (kwEl) kwEl.disabled = !on;
+  const nounEl = byId(p + '-room-noun');
+  if (nounEl) nounEl.disabled = !on;
+  const depthEl = byId(p + '-room-panel-depth');
+  if (depthEl) depthEl.disabled = !on;
+  const extractEl = byId(p + '-room-extract-rule');
+  if (extractEl) extractEl.disabled = !on;
+  const ruleEl = byId(p + '-room-name-rule');
+  if (ruleEl) ruleEl.disabled = !on;
+  const previewBtn = byId(p === 'rm' ? 'rm-btn-room-preview' : 'btn-room-preview');
+  if (previewBtn) previewBtn.disabled = !on;
+  const reinitBtn = byId(p === 'rm' ? 'rm-btn-room-save-reinit' : 'btn-room-save-reinit');
+  if (reinitBtn) reinitBtn.disabled = !on;
+  setText(p + '-room-note', roomsConfigNote(on, lastStatus && lastStatus.backend && lastStatus.backend.room_rule));
 }
-function readRoomsForm() {
-  if (!lastConfigRooms) return { body: {}, err: '', changed: false };
-  return roomsUpdate(lastConfigRooms, byId('cfg-room-enabled').checked, roomKeywordsParse(byId('cfg-room-keywords').value));
+function readRoomsForm(prefix) {
+  const p = prefix === 'rm' ? 'rm' : 'cfg';
+  const loaded = lastConfigRooms || { enabled: true, key_words: [] };
+  if (!lastConfigRooms && p === 'cfg') return { body: {}, apiBody: {}, err: '', changed: false };
+  const liveRule = (lastStatus && lastStatus.backend && lastStatus.backend.room_rule) || null;
+  const enEl = byId(p + '-room-enabled');
+  const kwEl = byId(p + '-room-keywords');
+  const nounEl = byId(p + '-room-noun');
+  const depthEl = byId(p + '-room-panel-depth');
+  const extractEl = byId(p + '-room-extract-rule');
+  const ruleEl = byId(p + '-room-name-rule');
+  const extractVal = extractEl ? extractEl.value.trim() : '';
+  const ruleVal = ruleEl ? ruleEl.value.trim() : '';
+  const hadLiveExtract = !!(liveRule && liveRule.extract_rule);
+  const hadLiveRule = !!(liveRule && liveRule.name_rule);
+  return roomsUpdate(
+    loaded,
+    enEl ? enEl.checked : true,
+    roomKeywordsParse(kwEl ? kwEl.value : ''),
+    {
+      room_noun: nounEl ? nounEl.value : '',
+      panel_depth: depthEl ? depthEl.value : '',
+      extract_rule: extractVal,
+      explicit_extract_rule: extractVal === '' && hadLiveExtract,
+      name_rule: ruleVal,
+      explicit_name_rule: ruleVal === '' && hadLiveRule
+    }
+  );
+}
+
+let roomRulePreviewing = false;
+async function previewRoomRules(prefix) {
+  if (roomRulePreviewing) return;
+  const p = prefix === 'rm' ? 'rm' : 'cfg';
+  const msg = byId(p + '-room-save-msg');
+  const rooms = readRoomsForm(p);
+  if (rooms.err) {
+    msg.className = 'form-msg field-msg err';
+    msg.textContent = rooms.err;
+    return;
+  }
+  const kwEl = byId(p + '-room-keywords');
+  const nounEl = byId(p + '-room-noun');
+  const depthEl = byId(p + '-room-panel-depth');
+  const extractEl = byId(p + '-room-extract-rule');
+  const ruleEl = byId(p + '-room-name-rule');
+  const previewBody = {
+    key_words: roomKeywordsParse(kwEl ? kwEl.value : ''),
+    room_noun: (nounEl && nounEl.value.trim().toUpperCase()) || undefined,
+    panel_depth: (depthEl && depthEl.value.trim()) ? Number(depthEl.value.trim()) : undefined,
+    extract_rule: extractEl ? extractEl.value.trim() : '',
+    name_rule: ruleEl ? ruleEl.value.trim() : ''
+  };
+  roomRulePreviewing = true;
+  const btn = byId(p === 'rm' ? 'rm-btn-room-preview' : 'btn-room-preview');
+  if (btn) btn.disabled = true;
+  msg.className = 'form-msg field-msg';
+  msg.textContent = '正在扫描模型并预览房间号…';
+  try {
+    const res = await api('/v1/config/rooms/preview', { method: 'POST', body: JSON.stringify(previewBody) });
+    renderRoomPreview(res, p);
+    msg.className = 'form-msg field-msg ok';
+    const f = (res && res.funnel) || {};
+    msg.textContent = `预览完成：共命中 ${f.compliant ?? 0} 间房（不改动现行规则）`;
+  } catch (e) {
+    msg.className = 'form-msg field-msg err';
+    msg.textContent = '预览失败: ' + errWhy(e);
+  } finally {
+    roomRulePreviewing = false;
+    syncRoomsConfig(p);
+  }
+}
+
+function plantUiRoomUrl(refno) {
+  const link = typeof plantUiLinks === 'function' ? plantUiLinks(lastStatus) : { plantUi: '', backend: '' };
+  const base = safeUrl(link.plantUi || link.backend || '');
+  if (!base) return '';
+  try {
+    const u = new URL(base);
+    u.searchParams.set('tab', 'room_tree');
+    if (refno) u.searchParams.set('room', String(refno));
+    return u.toString();
+  } catch (_) {
+    return '';
+  }
+}
+
+function openPlantUiRoom(refno) {
+  const url = plantUiRoomUrl(refno);
+  if (!url) {
+    toast('plant-ui 服务未就绪，请先启动 rs-server 或后端', 'bad');
+    return;
+  }
+  window.open(url, '_blank', 'noopener,noreferrer');
+}
+
+function openPlantUiRoomRow(btn) {
+  const tr = btn && btn.closest ? btn.closest('tr') : null;
+  const cells = tr ? tr.querySelectorAll('td') : null;
+  const refno = cells && cells[2] ? cells[2].textContent.trim() : '';
+  openPlantUiRoom(refno);
+}
+
+function renderRoomPreview(res, prefix) {
+  const p = prefix === 'rm' ? 'rm' : 'cfg';
+  const box = byId(p + '-room-preview');
+  if (!box) return;
+  setHidden(p + '-room-preview', false);
+  const f = (res && res.funnel) || {};
+  const r = (res && res.rule) || {};
+  const kws = Array.isArray(r.key_words) ? r.key_words.join(', ') : '';
+  const total = Number(res && res.total_matched) || 0;
+  const samples = Array.isArray(res && res.samples) ? res.samples : [];
+  const rejected = Array.isArray(res && res.rejected) ? res.rejected : [];
+  const more = total > samples.length ? `（展示前 ${samples.length} 条）` : '';
+  setText(
+    p + '-room-preview-summary',
+    `预览：候选 ${r.room_noun || 'FRMW'} 节点 ${f.candidates ?? 0} 个 → 含关键字（${kws || '无'}）${f.keyword_hits ?? 0} 个 → 提取并合规 ${f.compliant ?? 0} 间房${more}`
+  );
+  const rows = [];
+  for (const s of samples) {
+    const numCell = s.refno
+      ? `<button type="button" class="link-btn cell-mono" onclick="openPlantUiRoom('${esc(s.refno)}')" data-tip="在 plant-ui 房间树中打开"><strong>${esc(s.room_num)}</strong> ↗</button>`
+      : `<strong>${esc(s.room_num)}</strong>`;
+    rows.push(`<tr><td class="cell-mono">${esc(s.name)}</td><td class="cell-mono">${numCell}</td><td class="num">${esc(s.panels)}</td><td><span class="st-pill ok">匹配</span></td></tr>`);
+  }
+  for (const x of rejected) {
+    rows.push(`<tr><td class="cell-mono">${esc(x.name)}</td><td class="cell-mono">${esc(x.room_num || '—')}</td><td class="num">${esc(x.panels)}</td><td><span class="st-pill bad">${esc(x.reason || '未通过')}</span></td></tr>`);
+  }
+  if (!rows.length) {
+    rows.push('<tr><td colspan="4" class="empty-cell">当前规则没有匹配到任何房间节点，请检查节点类型、关键字或正则表达式</td></tr>');
+  }
+  setHtml(p + '-room-preview-body', rows.join(''));
+}
+
+let roomRuleSaving = false;
+async function pushRoomRules(prefix) {
+  const p = prefix === 'rm' ? 'rm' : 'cfg';
+  const msg = byId(p + '-room-save-msg');
+  const rooms = readRoomsForm(p);
+  if (rooms.err) {
+    msg.className = 'form-msg field-msg err';
+    msg.textContent = rooms.err;
+    return null;
+  }
+  roomRuleSaving = true;
+  const saveBtn = byId(p === 'rm' ? 'rm-btn-room-save' : 'btn-room-save');
+  const reinitBtn = byId(p === 'rm' ? 'rm-btn-room-save-reinit' : 'btn-room-save-reinit');
+  if (saveBtn) saveBtn.disabled = true;
+  if (reinitBtn) reinitBtn.disabled = true;
+  msg.className = 'form-msg field-msg';
+  msg.textContent = '正在保存房间规则…';
+  try {
+    const res = await api('/v1/config/rooms', { method: 'PUT', body: JSON.stringify(rooms.apiBody) });
+    msg.className = 'form-msg field-msg ok';
+    msg.textContent = (res && res.message) || '房间规则已保存';
+    await loadRoomsRuleConfig();
+    return res || { ok: true, applied_live: true };
+  } catch (e) {
+    msg.className = 'form-msg field-msg err';
+    msg.textContent = '保存失败: ' + errWhy(e);
+    return null;
+  } finally {
+    roomRuleSaving = false;
+    if (saveBtn) saveBtn.disabled = false;
+    syncRoomsConfig(p);
+  }
+}
+
+async function saveRoomRulesOnly(prefix) {
+  if (roomRuleSaving) return;
+  await pushRoomRules(prefix);
+}
+
+async function saveAndReinitRooms(prefix) {
+  if (roomRuleSaving) return;
+  const p = prefix === 'rm' ? 'rm' : 'cfg';
+  const res = await pushRoomRules(p);
+  if (!res) return;
+  if (res.applied_live === false) return;
+  const be = ((lastStatus && lastStatus.services) || []).find(s => s.name === 'backend');
+  if (!be || be.state !== 'ok') {
+    const msg = byId(p + '-room-save-msg');
+    msg.className = 'form-msg field-msg ok';
+    msg.textContent = '房间规则已保存；后端未运行，启动后端后将按新规则初始化';
+    return;
+  }
+  await confirmRebuildRooms();
 }
 
 // 工程名锁没锁（GET …/config 的 project_name_locked，规范 042）：站点的名字就是工程名，建好以后不能改。
@@ -7373,7 +8195,7 @@ async function loadConfig(keepMsg) {
     const svcs = {};
     for (const s of (res.services || [])) svcs[s.name] = s.port;
     const db = res.database || {};
-    byId('cfg-db-host').value = db.host || '127.0.0.1';
+    byId('cfg-db-host').value = db.host || (typeof defaultHostIp === 'function' ? defaultHostIp() : '127.0.0.1');
     byId('cfg-db-user').value = db.user || '';
     const passEl = byId('cfg-db-pass');
     passEl.value = '';
@@ -7412,7 +8234,7 @@ function readConfigForm() {
 }
 
 function readServicesForm() {
-  const dbHost = byId('cfg-db-host').value.trim() || '127.0.0.1';
+  const dbHost = byId('cfg-db-host').value.trim() || (typeof defaultHostIp === 'function' ? defaultHostIp() : '127.0.0.1');
   const dbUser = byId('cfg-db-user').value.trim();
   const dbPass = byId('cfg-db-pass').value;
   const out = {
@@ -7469,7 +8291,7 @@ function validateProjectAndPorts(proj, svcs, requireProject, guardObj) {
   }
   if (svcs && svcs.database_host != null) {
     const host = String(svcs.database_host).trim();
-    if (!host) return '数据库 IP 不能为空（默认本机 127.0.0.1）';
+    if (!host) return '数据库 IP 不能为空（默认本机 IP）';
     if (host.length > 253) return '数据库 IP 不能超过 253 个字符';
     if (/[\s"\\/\x00-\x1f\x7f]/.test(host)) return '数据库 IP 不能包含空白、引号、斜杠或控制字符';
     if ((host.match(/:/g) || []).length === 1) return '数据库 IP 请只填地址或主机名，端口请在「数据库端口」里填';
@@ -7767,7 +8589,7 @@ function siteCreateGate(st, info) {
   if (stack.first_run === true) return { ok: true, mode: 'first' };
   if (stack.first_run !== false) return { ok: false, reason: 'unknown' };
   if (info && Array.isArray(info.caps) && info.caps.includes('sites.v1')) return { ok: true, mode: 'new' };
-  return { ok: false, reason: 'configured', stackName: String(stack.name || '') };
+  return { ok: false, reason: 'configured', siteName: siteNameOf(st) };
 }
 
 // 打开向导、点「连接并读取」各判一次，记个序号：晚到的旧结果不再改界面。
@@ -7820,8 +8642,8 @@ function renderSiteGate(g, base, why) {
     tip = '正在确认目标服务器的配置状态';
   } else if (g.reason === 'configured') {
     title = '这台服务器已经有站点了';
-    text = host + ' 上已经有站点' + (g.stackName ? '「' + g.stackName + '」' : '') + '。'
-      + '它上面的代理还不能在同一台机器上管几个站点（版本较旧）；从这里提交会改写现有站点，所以不再写入。'
+    text = host + ' 上已经有站点' + (g.siteName ? '「' + g.siteName + '」' : '') + '。'
+      + '它上面的面板服务还不能在同一台机器上管几个站点（版本较旧）；从这里提交会改写现有站点，所以不再写入。'
       + '把那台服务器升级到新版本以后，就能从这里再建站点。'
       + (base === activeBase ? '要改现有站点，请到「设置」页。' : '要管理这台服务器，请用「连接 / 导入站点…」把它加进来。')
       + '要给另一台还没配置过的服务器做首次配置，把上面的「目标服务器」换成它，再点「连接并读取」。';
@@ -7891,8 +8713,9 @@ function fillSiteFormFromConfig(cfg) {
   byId('site-mdb').value = p.mdb || 'ALL';
   byId('site-loopback').value = String(!!(cfg && cfg.listen && cfg.listen.loopback_only));
   const db = (cfg && cfg.database) || {};
-  byId('site-db-host').value = db.host || '127.0.0.1';
-  byId('site-db-host').placeholder = '默认本机 127.0.0.1';
+  const defIp = typeof defaultHostIp === 'function' ? defaultHostIp(typeof getSiteTarget === 'function' ? getSiteTarget().base : '') : '127.0.0.1';
+  byId('site-db-host').value = db.host || defIp;
+  byId('site-db-host').placeholder = `默认本机 IP（如 ${defIp}）`;
   byId('site-db-user').value = db.user || '';
   byId('site-db-user').placeholder = '如 root';
   const passEl = byId('site-db-pass');
@@ -7913,8 +8736,10 @@ function fillSiteFormFromDefaults(d) {
   for (const id of ['site-e3d-root', 'site-name', 'site-dir', 'site-code', 'site-db-host', 'site-db-user']) byId(id).value = '';
   setSelectValueWithFallback('site-version', d.e3d_version, 'e3d31');
   byId('site-mdb').value = d.mdb || 'ALL';
-  byId('site-loopback').value = String(d.loopback_only !== false);
-  byId('site-db-host').placeholder = '留空用发布包里的默认';
+  byId('site-loopback').value = String(!!d.loopback_only);
+  const defIp = typeof defaultHostIp === 'function' ? defaultHostIp(typeof getSiteTarget === 'function' ? getSiteTarget().base : '') : '127.0.0.1';
+  byId('site-db-host').value = defIp !== '127.0.0.1' ? defIp : '';
+  byId('site-db-host').placeholder = `留空默认本机 IP（如 ${defIp}）`;
   byId('site-db-user').placeholder = '留空用发布包里的默认';
   const passEl = byId('site-db-pass');
   passEl.value = '';
@@ -8066,15 +8891,17 @@ function closeSiteModal() {
 }
 
 function applySitePreset(mode) {
+  const defIp = typeof defaultHostIp === 'function' ? defaultHostIp(typeof getSiteTarget === 'function' ? getSiteTarget().base : '') : '127.0.0.1';
   if (mode === 'local') {
-    byId('site-loopback').value = 'true';
-    byId('site-db-host').value = '127.0.0.1';
+    byId('site-loopback').value = 'false';
+    byId('site-db-host').value = defIp;
     byId('site-port-db').value = 8009;
     byId('site-port-be').value = 8022;
     byId('site-port-rs').value = 9098;
     byId('site-port-fe').value = 3100;
   } else {
     byId('site-loopback').value = 'false';
+    if (!byId('site-db-host').value.trim()) byId('site-db-host').value = defIp;
   }
 }
 
@@ -8291,7 +9118,7 @@ function readSiteServices(fresh, name) {
     if (dbHost) svcs.database_host = dbHost;
     if (dbUser) svcs.database_user = dbUser;
   } else {
-    svcs.database_host = dbHost || '127.0.0.1';
+    svcs.database_host = dbHost || (typeof defaultHostIp === 'function' ? defaultHostIp(typeof getSiteTarget === 'function' ? getSiteTarget().base : '') : '127.0.0.1');
     svcs.database_user = dbUser;
     svcs.stack_name = name || null;
   }
@@ -10206,10 +11033,11 @@ async function uploadChunkRaw(urlPath, u8, base, ep) {
     if (base === activeBase) {
       needsToken = true;
       renderConn();
-      openTokenModal('令牌无效或已过期，请重新输入');
+      openTokenModal(authFailText(!!tok));
     }
     const err = new Error('需要目标服务器访问令牌 (401)');
     err.status = 401;
+    err.hadToken = !!tok;
     throw err;
   }
   const text = await resp.text();
@@ -10698,6 +11526,7 @@ function bindUi() {
     else if (act === 'start') startSingleService(svc);
     else if (act === 'restart') restartSingleService(svc);
     else if (act === 'stop') stopSingleService(svc);
+    else if (act === 'wd-resume') resumeWatchdog(svc);
     else if (act === 'upgrade') openUpgradeModal(svc);
     else if (act === 'config') openServiceConfig(svc);
     else if (act === 'goto-config') switchView('config');

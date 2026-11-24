@@ -203,6 +203,10 @@ pub struct RoomRule {
     pub panel_depth: u32,
     /// 名称里要带的关键字（带任何一个就算），如 `-RM`。
     pub key_words: Vec<String>,
+    /// 房间号提取正则；`None` = 默认按 `-` 分割取最后一段。
+    pub extract_rule: Option<String>,
+    /// 房间号命名规则的正则原文；`None` = 不校验房间号。
+    pub name_rule: Option<String>,
     /// 房间号命名规则的说明。
     pub name_rule_text: String,
 }
@@ -589,6 +593,9 @@ pub struct StackSnapshot {
     pub guard: Guard,
     pub backend_exe_note: String,
     pub services: Vec<ServiceSnap>,
+    /// 服务守护（规范 045）。只有报了 `watchdog.v1` 的代理给；直连、模拟数据、老代理都是 None，界面上守护的东西一样都不出：
+    /// 老代理不自动重启，不能让人以为它会。
+    pub watchdog: Option<Watchdog>,
 }
 
 impl StackSnapshot {
@@ -603,6 +610,135 @@ impl StackSnapshot {
     pub fn svc(&self, svc: Svc) -> Option<&ServiceSnap> {
         self.services.iter().find(|s| s.svc == svc)
     }
+}
+
+/// 快照里的 `watchdog` 一节：「自动重启」开关和每个服务的守护状态。
+#[derive(Clone, Debug, Default)]
+pub struct Watchdog {
+    pub enabled: bool,
+    pub services: Vec<SvcWatch>,
+}
+
+impl Watchdog {
+    pub fn svc(&self, svc: Svc) -> Option<&SvcWatch> {
+        self.services.iter().find(|w| w.svc == svc)
+    }
+}
+
+/// 一个服务在守护眼里的状态。代理多出来的状态当 `Idle`：不说话总比说错强。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchState {
+    Idle,
+    /// 看到进程不在，还没连续够次数。
+    Suspect,
+    /// 要起，在等：别的任务、依赖、退避。
+    Waiting,
+    Restarting,
+    /// 它依赖的服务是人停的：不起。
+    Blocked,
+    /// 窗口里自动重启的次数到顶了还是不行：不再起，等人处理。
+    Paused,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchResult {
+    Running,
+    Ok,
+    Failed,
+    /// 代理中途重启过，不知道。
+    Unknown,
+}
+
+/// 守护的一次自动重启。
+#[derive(Clone, Debug)]
+pub struct WatchRestart {
+    /// 交任务的时刻；认不出来是 None。
+    pub at: Option<SystemTime>,
+    /// 被关掉的那个进程号；守护没见过它有进程是 None。
+    pub pid: Option<u32>,
+    pub job_id: u64,
+    pub result: WatchResult,
+    /// 代理给的结果原话（「已起好」「退出码 1：…」）；任务还没结束是空串。
+    pub result_text: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SvcWatch {
+    pub svc: Svc,
+    pub state: WatchState,
+    /// 代理说的原因（「进程不在（连续第 2 次）」「数据库停着，不自动重启后端」）；没什么好说的是空串。
+    pub reason: String,
+    pub paused: bool,
+    pub paused_reason: String,
+    pub last: Option<WatchRestart>,
+}
+
+/// 服务状态下面守护的那一句。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchLine {
+    pub text: String,
+    pub warn: bool,
+    /// 悬停提示；空串就不挂。
+    pub tip: String,
+}
+
+/// 规则和字同网页面板的 `watchdogLine`，只有说位置的话按桌面的样子写（开关在服务表右上角、菜单是 ⋮）。
+/// `w` 是这个服务的守护状态，`enabled` 是开关，`s` 是这个服务的状态（看进程在不在、现在好没好）。None 就不出这一句。
+/// 句子要短：状态格是定宽的，放不下就省略；原因、任务号、进程号、结果原话都在提示里。
+pub fn watch_line(w: Option<&SvcWatch>, enabled: bool, s: Option<&ServiceSnap>) -> Option<WatchLine> {
+    use crate::ui::format::{clock, date_clock};
+    let line = |text: &str, warn: bool, tip: String| Some(WatchLine { text: text.to_string(), warn, tip });
+    if !enabled {
+        let gone = s.is_some_and(|s| {
+            s.enabled && s.state == SvcState::Bad && if s.reason_code == ReasonCode::None { s.pid == 0 } else { s.reason_code == ReasonCode::NotRunning }
+        });
+        return if gone { line("自动重启关着", false, "自动重启关着，进程没了也不会自动起。手动启动它，或者打开服务表右上角的「自动重启」".into()) } else { None };
+    }
+    let w = w?;
+    let word = |l: &WatchRestart| match l.result {
+        WatchResult::Running => "进行中",
+        WatchResult::Ok => "已起好",
+        WatchResult::Failed => "没起来",
+        WatchResult::Unknown => "结果不明",
+    };
+    let last_tip = w.last.as_ref().map(|l| {
+        let full = if !l.result_text.is_empty() {
+            l.result_text.as_str()
+        } else if l.result == WatchResult::Unknown {
+            "结果不明（代理中途重启过）"
+        } else {
+            word(l)
+        };
+        let at = l.at.map(|t| date_clock(t) + " ").unwrap_or_default();
+        let pid = l.pid.map(|p| format!("进程 {p} 不在了，")).unwrap_or_default();
+        format!("{at}{pid}自动重启（任务 #{}）：{full}", l.job_id)
+    });
+    if w.paused {
+        let why = if w.paused_reason.is_empty() { "重启了几次还是不行" } else { w.paused_reason.as_str() };
+        let then = last_tip.map(|t| format!("。最近一次：{t}")).unwrap_or_default();
+        return line("自动重启已暂停", true, format!("{why}，不再替它自动重启。在右边的 ⋮ 菜单里点「恢复自动重启」，或者手动把它启动成功，就接着自动重启{then}"));
+    }
+    if w.state == WatchState::Blocked {
+        // 代理的原话「数据库停着，不自动重启后端」：这一句写到「不自动重启」为止，整句放提示
+        const CUT: &str = "不自动重启";
+        let head = w.reason.find(CUT).map_or(w.reason.as_str(), |i| &w.reason[..i + CUT.len()]);
+        let why = if w.reason.is_empty() { String::new() } else { format!("{}。", w.reason) };
+        return line(if head.is_empty() { "依赖停着，不自动重启" } else { head }, true, format!("{why}它依赖的服务是手动停的，不替你起；先把那个服务启动起来"));
+    }
+    let doing = match w.state {
+        WatchState::Suspect => "确认中",
+        WatchState::Waiting => "等待中",
+        WatchState::Restarting => "正在起",
+        _ => "",
+    };
+    if !doing.is_empty() {
+        return line(&format!("自动重启：{doing}"), false, w.reason.clone());
+    }
+    let l = w.last.as_ref()?;
+    let at = l.at.map(|t| clock(t)[..5].to_string() + " ").unwrap_or_default();
+    // 没起来只在服务还没好时标黄；后来手动起好了，这句就只是历史，正常下面挂黄字像是还有问题
+    let warn = l.result == WatchResult::Failed && !s.is_some_and(|s| s.state == SvcState::Ok);
+    line(&format!("{at}自动重启：{}", word(l)), warn, last_tip.unwrap_or_default())
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -661,6 +797,8 @@ pub struct QueueRowExtra {
     /// `node_generate` / `manual` / `rollback` / `rescan` / `trigger`。
     pub source: String,
     pub waiting_on: Vec<u32>,
+    /// `waiting_on` 里已经失败或停跑（出现在队列顶层 `blockers` 里）的库号。
+    pub waiting_on_blocked: Vec<u32>,
     pub origin_refno: String,
     /// `node_generate` / `prerequisite`：队列暂停时照样出队。
     pub pause_release: String,
@@ -706,6 +844,40 @@ pub struct PrereqProgress {
     pub running_dbnum: Option<u32>,
 }
 
+/// 后端 `DataPhase`：库的数据阶段，不是任务步骤名。桌面任务行不拿它当步骤展示。
+pub fn is_data_phase(s: &str) -> bool {
+    matches!(s, "system" | "catalog" | "design")
+}
+
+/// 后端步骤名 → 中文，对齐网页 `qStageWord`。认不出的原样返回。
+pub fn stage_word(stage: &str) -> &str {
+    match stage {
+        "data_parse" | "write_marker" => "开始",
+        "model_plan" => "排模型",
+        "identity_check" => "复核",
+        "wipe_reinit" => "清库",
+        "initial_load" | "ingest_and_generate" => "解析保存与模型生成",
+        "dependency_index" | "dependency_closure" | "dependency_write" => "目录依赖",
+        "drain_lanes" | "durable_pending" => "等待写入完成",
+        "verify" => "核对",
+        "task_end" => "收尾提交",
+        "rooms" | "rooms_after" | "room_reference" | "room_calculator" | "room_alignment" => "算房间",
+        "resolve_window" => "定会话窗口",
+        "collect_window" => "收集变更",
+        "stage_apply" => "暂存应用",
+        "commit_reconcile" => "提交对账",
+        "model_increment" => "模型增量",
+        "model_generate" | "units" | "generation" => "生成模型",
+        "side_actions" => "位姿 / 删除 / 级联",
+        "pre_generation" => "准备生成模型",
+        "post_generation_aabb" => "更新包围盒",
+        "equip_derived" => "算设备派生量",
+        "mdb_reload" => "重读 MDB 声明",
+        "commit" => "写回",
+        other => other,
+    }
+}
+
 impl QueueState {
     /// 桌面版任务行上的状态字（挂起的在桌面版叫「积压」，与磁贴、任务单的口径一致）。
     pub fn label(self) -> &'static str {
@@ -718,17 +890,33 @@ impl QueueState {
 }
 
 impl QueueRow {
-    /// 桌面版任务行在阶段名那一格写什么：在等库连接就是 [`LinkWaitRow::text`]，有进度就是
-    /// [`RowProgress::brief`]，否则后端报的阶段名。
+    /// 桌面版任务行在阶段名那一格写什么。
+    ///
+    /// 前置库已经失败停跑优先；其次是等库连接、进度摘要、非数据阶段的阶段名（模拟数据里的
+    /// 「解析」「生成模型」仍原样）、等着的系统库；都没有就写状态字。`system` / `catalog` / `design`
+    /// 是数据阶段，不当步骤名。
     pub fn status_text(&self) -> String {
+        if !self.extra.waiting_on_blocked.is_empty() {
+            return format!("前置库 {} 失败停跑", join_dbnums(&self.extra.waiting_on_blocked));
+        }
         if let Some(wait) = &self.extra.waiting_on_link {
             return wait.text();
         }
-        match self.extra.progress.as_ref().map(RowProgress::brief) {
-            Some(s) if !s.is_empty() => s,
-            _ => self.phase.clone(),
+        if let Some(s) = self.extra.progress.as_ref().map(RowProgress::brief).filter(|s| !s.is_empty()) {
+            return s;
         }
+        if !self.phase.is_empty() && !is_data_phase(&self.phase) {
+            return self.phase.clone();
+        }
+        if !self.extra.waiting_on.is_empty() {
+            return format!("等系统库 {}", join_dbnums(&self.extra.waiting_on));
+        }
+        self.state.label().to_string()
     }
+}
+
+fn join_dbnums(ids: &[u32]) -> String {
+    ids.iter().map(|n| n.to_string()).collect::<Vec<_>>().join("、")
 }
 
 impl LinkWaitRow {
@@ -753,7 +941,7 @@ impl LinkWaitRow {
 impl RowProgress {
     /// 一句话的进度：「解析保存 75% · 目录依赖 3 / 68 笔 · 模型 61% · 失败 2」。没有总数的只写已完成的数
     /// （「已存 12,000」），数据还是 0 而步骤在解析保存时写「解析中」；目录依赖没有总数就不写；百分比向下取整、
-    /// 不超过 100%。什么数都没有是空串。
+    /// 不超过 100%。什么数都没有、但有步骤名时写中文步骤（「收集变更」）；步骤名也空才是空串。
     pub fn brief(&self) -> String {
         use crate::ui::format::thousands;
         let pct = |done: u64, total: u64| format!("{}%", done.min(total) * 100 / total);
@@ -775,7 +963,8 @@ impl RowProgress {
         if let Some(n) = self.units_failed.filter(|n| *n > 0) {
             parts.push(format!("失败 {n}"));
         }
-        parts.join(" · ")
+        let text = parts.join(" · ");
+        if text.is_empty() && !self.stage.is_empty() { stage_word(&self.stage).to_string() } else { text }
     }
 }
 
@@ -822,6 +1011,12 @@ impl BackendJobs {
     }
     pub fn queued(&self) -> usize {
         self.rows.iter().filter(|r| r.state == QueueState::Queued).count()
+    }
+
+    /// 近 24 小时失败条数：落盘失败账和任务列表里的失败数取较大的那个。
+    /// 后端重启后 `done_24h` 的失败数会变小，落盘账还在，两边用同一个数才不会打架。
+    pub fn failure_count_24h(&self) -> usize {
+        self.failures_24h.len().max(self.done_24h.map_or(0, |(_, f)| f as usize))
     }
 }
 
@@ -1081,7 +1276,7 @@ mod room_tests {
     fn zero_rooms_are_explained_and_old_backends_look_as_before() {
         let mut b = ready(0, 0);
         b.room_funnel = Some(RoomFunnel { candidates: 7339, keyword_hits: 0, compliant: 0 });
-        b.room_rule = Some(RoomRule { room_noun: "FRMW".into(), panel_depth: 2, key_words: vec!["-ZZ".into()], name_rule_text: "房间号须为 1 位大写字母加 3 位数字，如 R972".into() });
+        b.room_rule = Some(RoomRule { room_noun: "FRMW".into(), panel_depth: 2, key_words: vec!["-ZZ".into()], extract_rule: None, name_rule: Some(r"^[A-Z]\d{3}$".into()), name_rule_text: "房间号须为 1 位大写字母加 3 位数字，如 R972".into() });
         let v = room_view(&b);
         assert_eq!((v.tone, v.badge, v.headline.as_str()), ("off", "无房间", "没有符合规则的房间"));
         assert_eq!(
@@ -1180,8 +1375,24 @@ mod queue_tests {
         assert_eq!(parsing.brief(), "解析中 · 模型 13% · 失败 2");
         let over = RowProgress { data_done: Some(171_000), units_done: Some(7_000), units_failed: None, ..both };
         assert_eq!(over.brief(), "解析保存 100% · 模型 100%");
-        assert_eq!(row(None).status_text(), "design", "没有进度格子：照旧写阶段名");
-        assert_eq!(row(Some(RowProgress::default())).status_text(), "design");
+        assert_eq!(row(None).status_text(), "在跑", "design 是数据阶段，不当步骤名");
+        assert_eq!(row(Some(RowProgress::default())).status_text(), "在跑");
+        assert_eq!(RowProgress { stage: "collect_window".into(), ..Default::default() }.brief(), "收集变更");
+        assert_eq!(RowProgress { stage: "stage_apply".into(), ..Default::default() }.brief(), "暂存应用");
+        assert_eq!(RowProgress { stage: "commit_reconcile".into(), ..Default::default() }.brief(), "提交对账");
+        assert_eq!(stage_word("not_a_stage"), "not_a_stage");
+        let mut named = row(None);
+        named.phase = "解析".into();
+        assert_eq!(named.status_text(), "解析", "模拟数据里的中文阶段名照旧");
+        named.phase = "生成模型".into();
+        assert_eq!(named.status_text(), "生成模型");
+        let mut blocked = row(None);
+        blocked.extra.waiting_on_blocked = vec![1112, 8000];
+        assert_eq!(blocked.status_text(), "前置库 1112、8000 失败停跑");
+        let mut waiting = row(None);
+        waiting.phase = "catalog".into();
+        waiting.extra.waiting_on = vec![24381];
+        assert_eq!(waiting.status_text(), "等系统库 24381");
         assert_eq!([QueueState::Running, QueueState::Queued, QueueState::Held].map(QueueState::label), ["在跑", "排队", "积压"]);
     }
 
@@ -1227,5 +1438,133 @@ mod queue_tests {
         );
         assert_eq!(waiting("settling", None, Some("不是时刻".into())), "库连接刚恢复，等落定");
         assert_eq!(waiting("unknown", None, None), "等库连接（还没探到）");
+    }
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+    use crate::ui::format::{clock, date_clock};
+
+    fn at() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_795_255_923)
+    }
+
+    fn svc(state: SvcState, reason_code: ReasonCode, pid: u32) -> ServiceSnap {
+        ServiceSnap {
+            svc: Svc::RsServer,
+            enabled: true,
+            state,
+            reason_code,
+            reason: String::new(),
+            checked: String::new(),
+            next: String::new(),
+            port: 9098,
+            pid,
+            ours: pid != 0,
+            started_at: None,
+            version: String::new(),
+            log: String::new(),
+        }
+    }
+
+    fn watch(state: WatchState, reason: &str, last: Option<WatchRestart>) -> SvcWatch {
+        SvcWatch { svc: Svc::RsServer, state, reason: reason.into(), paused: false, paused_reason: String::new(), last }
+    }
+
+    fn restart(result: WatchResult, text: &str) -> Option<WatchRestart> {
+        Some(WatchRestart { at: Some(at()), pid: Some(12347), job_id: 61, result, result_text: text.into() })
+    }
+
+    fn shown(l: Option<WatchLine>) -> String {
+        l.map(|l| format!("{}|{}", l.text, if l.warn { "warn" } else { "" })).unwrap_or_default()
+    }
+
+    fn tip(l: Option<WatchLine>) -> String {
+        l.map(|l| l.tip).unwrap_or_default()
+    }
+
+    #[test]
+    fn switch_off_only_speaks_when_the_process_is_gone() {
+        let gone = svc(SvcState::Bad, ReasonCode::NotRunning, 0);
+        assert_eq!(shown(watch_line(None, false, Some(&gone))), "自动重启关着|");
+        assert_eq!(tip(watch_line(None, false, Some(&gone))), "自动重启关着，进程没了也不会自动起。手动启动它，或者打开服务表右上角的「自动重启」");
+        assert_eq!(shown(watch_line(None, false, Some(&svc(SvcState::Bad, ReasonCode::None, 0)))), "自动重启关着|", "没有原因代号时看进程号");
+        assert_eq!(shown(watch_line(None, false, Some(&svc(SvcState::Bad, ReasonCode::None, 4242)))), "", "进程在、只是检查没过：守护本来就不管");
+        assert_eq!(shown(watch_line(None, false, Some(&svc(SvcState::Bad, ReasonCode::HealthFailed, 0)))), "");
+        assert_eq!(shown(watch_line(None, false, Some(&svc(SvcState::Ok, ReasonCode::None, 4242)))), "");
+        let off = ServiceSnap { enabled: false, ..gone.clone() };
+        assert_eq!(shown(watch_line(None, false, Some(&off))), "", "没启用的服务不说");
+        let paused = SvcWatch { paused: true, ..watch(WatchState::Paused, "", None) };
+        assert_eq!(shown(watch_line(Some(&paused), false, Some(&svc(SvcState::Ok, ReasonCode::None, 4242)))), "", "开关关着时不说暂停");
+    }
+
+    #[test]
+    fn paused_is_short_and_amber_with_the_details_in_the_tip() {
+        let gone = svc(SvcState::Bad, ReasonCode::NotRunning, 0);
+        let paused = SvcWatch {
+            paused: true,
+            paused_reason: "10 分钟里自动重启了 3 次还是不行".into(),
+            ..watch(WatchState::Paused, "", restart(WatchResult::Failed, "退出码 1：没起来"))
+        };
+        assert_eq!(shown(watch_line(Some(&paused), true, Some(&gone))), "自动重启已暂停|warn");
+        assert_eq!(
+            tip(watch_line(Some(&paused), true, Some(&gone))),
+            format!(
+                "10 分钟里自动重启了 3 次还是不行，不再替它自动重启。在右边的 ⋮ 菜单里点「恢复自动重启」，或者手动把它启动成功，就接着自动重启。最近一次：{} 进程 12347 不在了，自动重启（任务 #61）：退出码 1：没起来",
+                date_clock(at())
+            )
+        );
+        let bare = SvcWatch { paused: true, ..watch(WatchState::Paused, "", None) };
+        assert_eq!(
+            tip(watch_line(Some(&bare), true, Some(&gone))),
+            "重启了几次还是不行，不再替它自动重启。在右边的 ⋮ 菜单里点「恢复自动重启」，或者手动把它启动成功，就接着自动重启",
+            "没有原因、没有最近一次：只说怎么办"
+        );
+    }
+
+    #[test]
+    fn blocked_keeps_the_head_of_the_agents_sentence() {
+        let db = watch(WatchState::Blocked, "数据库停着，不自动重启后端", None);
+        assert_eq!(shown(watch_line(Some(&db), true, None)), "数据库停着，不自动重启|warn");
+        assert_eq!(tip(watch_line(Some(&db), true, None)), "数据库停着，不自动重启后端。它依赖的服务是手动停的，不替你起；先把那个服务启动起来");
+        let bare = watch(WatchState::Blocked, "", None);
+        assert_eq!(shown(watch_line(Some(&bare), true, None)), "依赖停着，不自动重启|warn");
+        assert_eq!(tip(watch_line(Some(&bare), true, None)), "它依赖的服务是手动停的，不替你起；先把那个服务启动起来");
+    }
+
+    #[test]
+    fn work_in_progress_and_the_last_restart() {
+        let gone = svc(SvcState::Bad, ReasonCode::NotRunning, 0);
+        let suspect = watch(WatchState::Suspect, "进程不在（连续第 2 次）", restart(WatchResult::Ok, "已起好"));
+        assert_eq!(shown(watch_line(Some(&suspect), true, Some(&gone))), "自动重启：确认中|");
+        assert_eq!(tip(watch_line(Some(&suspect), true, Some(&gone))), "进程不在（连续第 2 次）");
+        assert_eq!(shown(watch_line(Some(&watch(WatchState::Waiting, "", None)), true, Some(&gone))), "自动重启：等待中|");
+        assert_eq!(shown(watch_line(Some(&watch(WatchState::Restarting, "", None)), true, Some(&gone))), "自动重启：正在起|");
+
+        let hm = clock(at())[..5].to_string();
+        let ok = svc(SvcState::Ok, ReasonCode::None, 12350);
+        let done = watch(WatchState::Idle, "", restart(WatchResult::Ok, "已起好"));
+        assert_eq!(shown(watch_line(Some(&done), true, Some(&ok))), format!("{hm} 自动重启：已起好|"));
+        assert_eq!(tip(watch_line(Some(&done), true, Some(&ok))), format!("{} 进程 12347 不在了，自动重启（任务 #61）：已起好", date_clock(at())));
+
+        let failed = watch(WatchState::Idle, "", restart(WatchResult::Failed, "退出码 1：没起来"));
+        let sick = svc(SvcState::Bad, ReasonCode::HealthFailed, 12350);
+        assert_eq!(shown(watch_line(Some(&failed), true, Some(&sick))), format!("{hm} 自动重启：没起来|warn"));
+        assert_eq!(shown(watch_line(Some(&failed), true, Some(&ok))), format!("{hm} 自动重启：没起来|"), "后来手动起好了：只是历史，不标黄");
+
+        let running = watch(WatchState::Idle, "", restart(WatchResult::Running, ""));
+        assert_eq!(shown(watch_line(Some(&running), true, Some(&gone))), format!("{hm} 自动重启：进行中|"));
+        assert!(tip(watch_line(Some(&running), true, Some(&gone))).ends_with("（任务 #61）：进行中"));
+        let unknown = watch(WatchState::Idle, "", restart(WatchResult::Unknown, ""));
+        assert_eq!(shown(watch_line(Some(&unknown), true, Some(&ok))), format!("{hm} 自动重启：结果不明|"));
+        assert!(tip(watch_line(Some(&unknown), true, Some(&ok))).ends_with("：结果不明（代理中途重启过）"));
+
+        let vague = watch(WatchState::Idle, "", Some(WatchRestart { at: None, pid: None, job_id: 7, result: WatchResult::Ok, result_text: String::new() }));
+        assert_eq!(shown(watch_line(Some(&vague), true, Some(&ok))), "自动重启：已起好|", "时刻认不出来就不写时刻");
+        assert_eq!(tip(watch_line(Some(&vague), true, Some(&ok))), "自动重启（任务 #7）：已起好");
+
+        assert_eq!(shown(watch_line(Some(&watch(WatchState::Idle, "", None)), true, Some(&ok))), "", "没自动重启过：不说");
+        assert_eq!(shown(watch_line(None, true, Some(&gone))), "", "快照里没有这个服务的守护状态：不说");
     }
 }

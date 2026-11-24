@@ -124,7 +124,7 @@ impl From<UnitVersionsError> for RealtimeError {
             "REFNO_NOT_FOUND" => 404,
             "NOT_A_DELIVERY_UNIT_ROOT" => 422,
             "COMPUTATION_TIMEOUT" => 504,
-            "SOURCE_NOT_FOUND" | "SESSION_TIME_UNAVAILABLE" => 503,
+            "SOURCE_NOT_FOUND" | "SESSION_TIME_UNAVAILABLE" | "SOURCE_CHANGED" => 503,
             _ => 500,
         };
         let mapped = Self::new(status, error.code, error.message);
@@ -143,7 +143,7 @@ impl From<HistoricalModelError> for RealtimeError {
             "TIME_BEFORE_OLDEST_SESSION" | "NO_RESOLVABLE_SESSION" => 422,
             "GENERATION_LIMIT_EXCEEDED" => 413,
             "GENERATION_CANCELLED" => 504,
-            "SESSION_TIME_UNAVAILABLE" | "SOURCE_NOT_FOUND" => 503,
+            "SESSION_TIME_UNAVAILABLE" | "SOURCE_NOT_FOUND" | "SOURCE_CHANGED" => 503,
             _ => 500,
         };
         Self::new(status, error.code, error.message)
@@ -785,6 +785,7 @@ mod tests {
             ("COMPUTATION_TIMEOUT", 504),
             ("SOURCE_NOT_FOUND", 503),
             ("SESSION_TIME_UNAVAILABLE", 503),
+            ("SOURCE_CHANGED", 503),
             ("SOMETHING_NEW", 500),
         ];
         for (code, want) in cases {
@@ -812,6 +813,7 @@ mod tests {
             ("GENERATION_CANCELLED", 504),
             ("SESSION_TIME_UNAVAILABLE", 503),
             ("SOURCE_NOT_FOUND", 503),
+            ("SOURCE_CHANGED", 503),
             ("internal", 500),
         ];
         for (code, want) in cases {

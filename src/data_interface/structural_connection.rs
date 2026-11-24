@@ -66,12 +66,15 @@ use aios_core::RefnoEnum;
 use e3d_io::db_element::{DbElement, DbElementError, DbSet};
 use e3d_io::refno::RefNo;
 use e3d_model::increment::UpdatePlan;
-use e3d_model::ledger::ChangeKind;
+use e3d_model::ledger::{ChangeKind, Disposition, LedgerEntry};
 
 use crate::data_interface::generation_root::{GenerationRoot, refno_from_e3d, refno_to_e3d};
 
 /// owner 链上溯的步数上限（与 `window_root_plan` 里其它链走法同值）。
 const OWNER_CHAIN_LIMIT: usize = 256;
+
+/// 移动容器展开子孙时的深度上限（与 `cable_endpoint` 同型环保护，同时覆盖深层 STRU/FRMW/SBFR/SNOD 嵌套）。
+const SUBTREE_DESCENDANT_DEPTH_LIMIT: usize = 32;
 
 /// 回执里逐条点名的跨库边上限（与删除覆盖账 `delete_coverage_gap_warning` 同值），多出来的只报条数。
 const CROSS_DB_NAMED_LIMIT: usize = 12;
@@ -139,6 +142,127 @@ pub struct ConnectionEdges {
     pub unreadable_sources: usize,
 }
 
+/// 账本 `AttributesModified` 明细是否触及字典位姿类属性（DCHC = 3：`POS` / `ORI` / `BFORI`）。
+///
+/// 复用 `model_impact::raw_dchc_code` 单一事实源，不在本模块重拼大写属性字面量，
+/// 避免被 `GEN_MODEL_READ_MODULES` 读取集合扫描误计为本模块的 `DbElement` 读取点。
+fn detail_touches_placement_attr(detail: &str) -> bool {
+    let raw = detail.strip_suffix(" 变了").unwrap_or(detail);
+    raw.split(" / ")
+        .map(str::trim)
+        .any(|attr| crate::data_interface::model_impact::raw_dchc_code(attr) == Some(3))
+}
+
+/// 账本中被元数据门或规划器判为 `NoModel` 的元素键集合。
+pub(crate) fn no_model_keys(plan: &UpdatePlan) -> BTreeSet<(u32, u32)> {
+    plan.ledger
+        .dispositions()
+        .iter()
+        .filter_map(|&(key, disposition)| (disposition == Disposition::NoModel).then_some(key))
+        .collect()
+}
+
+/// 这条账本改动会不会带动其子孙的世界位姿变化（对齐 `Core3D.dll::change/ADSTCH` `0x1022D774` 的 `XTREE` 与 `ElementDiff::placement_input_changed`）。
+///
+/// `NoModel` 放行条目、仅改成员表、以及 `WORL` 都不展开，避免元数据或增删兄弟误拉整棵子树。
+pub(crate) fn entry_moves_subtree_placement(
+    plan: &UpdatePlan,
+    entry: &LedgerEntry,
+    no_model: &BTreeSet<(u32, u32)>,
+) -> bool {
+    if entry.noun.trim().eq_ignore_ascii_case("WORL") {
+        return false;
+    }
+    let key = (entry.refno.word0, entry.refno.word1);
+    if no_model.contains(&key) {
+        return false;
+    }
+    if plan.ledger.placement_only().contains(&key) {
+        return true;
+    }
+    match entry.kind {
+        ChangeKind::Reparented | ChangeKind::TypeChanged | ChangeKind::OpaqueRecordChange => true,
+        ChangeKind::AttributesModified => detail_touches_placement_attr(&entry.detail),
+        ChangeKind::Created
+        | ChangeKind::Deleted
+        | ChangeKind::MembersChanged
+        | ChangeKind::Unresolved => false,
+    }
+}
+
+/// 本窗中会带动子孙世界位姿变化的源元素（按 refno 去重，保持账本出现序）。
+pub(crate) fn placement_moved_roots(plan: &UpdatePlan) -> Vec<(RefNo, String)> {
+    let no_model = no_model_keys(plan);
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for entry in plan.ledger.entries() {
+        if !entry_moves_subtree_placement(plan, entry, &no_model) {
+            continue;
+        }
+        if seen.insert((entry.refno.word0, entry.refno.word1)) {
+            out.push((entry.refno, entry.noun.clone()));
+        }
+    }
+    out
+}
+
+/// 由 T 端 `owners` 索引倒排出的直接子成员表（只在确实存在位姿漂移源时惰性构造）。
+pub(crate) fn children_index_from_owners(
+    owners: &BTreeMap<(u32, u32), RefNo>,
+) -> BTreeMap<(u32, u32), Vec<RefNo>> {
+    let mut out: BTreeMap<(u32, u32), Vec<RefNo>> = BTreeMap::new();
+    for (&(word0, word1), owner) in owners {
+        let key = (owner.word0, owner.word1);
+        if !owner.is_valid() || key == (word0, word1) {
+            continue;
+        }
+        out.entry(key).or_default().push(RefNo::new(word0, word1));
+    }
+    out
+}
+
+/// 收集所有因祖先位姿漂移（容器 `POS`/`ORI`/改挂/类型变/opaque）而世界坐标改变的**严格子孙**。
+///
+/// 无位姿漂移源或 `owners` 为空时零分配返回空。
+pub(crate) fn placement_moved_descendants(
+    plan: &UpdatePlan,
+    owners: &BTreeMap<(u32, u32), RefNo>,
+) -> Vec<RefNo> {
+    if owners.is_empty() {
+        return Vec::new();
+    }
+    let moved_roots = placement_moved_roots(plan);
+    if moved_roots.is_empty() {
+        return Vec::new();
+    }
+    let children = children_index_from_owners(owners);
+    let mut visited: BTreeSet<(u32, u32)> = moved_roots
+        .iter()
+        .map(|(refno, _)| (refno.word0, refno.word1))
+        .collect();
+    let mut frontier: Vec<RefNo> = moved_roots.into_iter().map(|(refno, _)| refno).collect();
+    let mut out = Vec::new();
+    for _ in 0..SUBTREE_DESCENDANT_DEPTH_LIMIT {
+        let mut next = Vec::new();
+        for parent in &frontier {
+            let Some(kids) = children.get(&(parent.word0, parent.word1)) else {
+                continue;
+            };
+            for &child in kids {
+                if visited.insert((child.word0, child.word1)) {
+                    out.push(child);
+                    next.push(child);
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    out
+}
+
 /// I/O：从账本挑结构 noun 的变更元素，正向读连接属性，到对端核对回指。
 ///
 /// 账本 noun 先做零 I/O 粗筛，所以没有结构改动的窗口一次文件读都不发生；`TypeChanged`
@@ -147,6 +271,17 @@ pub fn read_connection_edges(
     plan: &UpdatePlan,
     base: &Arc<DbSet>,
     target: &Arc<DbSet>,
+) -> ConnectionEdges {
+    read_connection_edges_with_owners(plan, base, target, &BTreeMap::new())
+}
+
+/// I/O：在 [`read_connection_edges`] 基础上，对发生位姿漂移的容器沿 T 端 `owners` 展开子孙，
+/// 补齐 `Core3D.dll::change/ADSTCH`（`0x1022D774`）的 `XTREE` 子树级联（GitHub #329）。
+pub fn read_connection_edges_with_owners(
+    plan: &UpdatePlan,
+    base: &Arc<DbSet>,
+    target: &Arc<DbSet>,
+    owners: &BTreeMap<(u32, u32), RefNo>,
 ) -> ConnectionEdges {
     let mut out = ConnectionEdges::default();
     let mut seen = BTreeSet::new();
@@ -168,9 +303,19 @@ pub fn read_connection_edges(
                 WindowSide::Target => target,
             };
             match read_edges_of(set, entry.refno, side, &mut out.edges) {
-                Ok(()) => out.sources_read += 1,
+                Ok(_) => out.sources_read += 1,
                 Err(_) => out.unreadable_sources += 1,
             }
+        }
+    }
+    for descendant in placement_moved_descendants(plan, owners) {
+        if !seen.insert((descendant.word0, descendant.word1, WindowSide::Target)) {
+            continue;
+        }
+        match read_edges_of(target, descendant, WindowSide::Target, &mut out.edges) {
+            Ok(true) => out.sources_read += 1,
+            Ok(false) => {}
+            Err(_) => out.unreadable_sources += 1,
         }
     }
     out
@@ -181,15 +326,15 @@ fn read_edges_of(
     refno: RefNo,
     side: WindowSide,
     edges: &mut Vec<ConnectionEdge>,
-) -> Result<(), DbElementError> {
+) -> Result<bool, DbElementError> {
     let element = set.element(refno);
     if !element.exists()? {
-        return Ok(());
+        return Ok(false);
     }
     let noun = element.element_type()?;
     let attributes = forward_attributes(&noun);
     if attributes.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let under_stru = under_stru(&element);
     for &attribute in attributes {
@@ -210,7 +355,7 @@ fn read_edges_of(
             under_stru,
         });
     }
-    Ok(())
+    Ok(true)
 }
 
 /// 对端的回指属性里有没有一个等于 `source`。`None` = 对端不存在或读挂。
@@ -388,7 +533,7 @@ impl StructuralConnectionCascade {
         owners: &BTreeMap<(u32, u32), RefNo>,
         roots_t: &[GenerationRoot],
     ) -> Self {
-        let edges = read_connection_edges(plan, base, target);
+        let edges = read_connection_edges_with_owners(plan, base, target, owners);
         let root_keys: BTreeSet<(u32, u32)> = roots_t
             .iter()
             .map(|root| {
@@ -606,6 +751,129 @@ mod tests {
         assert_eq!(cascade.far_end_without_root, 1);
         assert!(cascade.far_end_cross_db.is_empty());
         assert!(cascade.far_end_roots.is_empty());
+    }
+
+    /// 容器位姿变更（`POS`/`ORI`/改挂）必须沿 `owners` 展开子孙以覆盖跨根/跨库结构连接（GitHub #329）；
+    /// 仅改元数据（`NAME`/`DESC`/`NoModel`）、仅改成员表、或 `WORL` 不得展开子孙；成环安全收口。
+    #[test]
+    fn placement_moved_container_expands_descendants_while_metadata_and_members_do_not() {
+        use e3d_model::element_diff::{ElementDiff, MemberDelta};
+        use e3d_model::increment::IncrementReport;
+        use e3d_model::ledger::ChangeLedger;
+
+        let make_plan = |ledger: ChangeLedger| UpdatePlan {
+            regenerate: BTreeSet::new(),
+            remove: BTreeSet::new(),
+            regenerate_derived: BTreeSet::new(),
+            derived_stale: BTreeSet::new(),
+            ledger,
+            full_rebuild: None,
+            report: IncrementReport::default(),
+        };
+        let attr_diff = |refno: RefNo, noun: &str, attrs: &[&str]| ElementDiff {
+            refno: refno.to_string(),
+            noun: noun.into(),
+            type_changed: None,
+            owner_changed: None,
+            members: None,
+            attributes: attrs.iter().map(|s| (*s).to_string()).collect(),
+            opaque: false,
+        };
+
+        // 1 (WORL) -> 10 (STRU) -> 11 (FRMW) -> 12 (SCTN) -> 13 (SNOD) -> 14 (SJOI)
+        //          -> 20 (ZONE) -> 21 (FRMW) -> 22 (GENSEC)
+        let owners: BTreeMap<(u32, u32), RefNo> = [
+            ((DB, 1), r(1)),
+            ((DB, 10), r(1)),
+            ((DB, 11), r(10)),
+            ((DB, 12), r(11)),
+            ((DB, 13), r(12)),
+            ((DB, 14), r(13)),
+            ((DB, 20), r(1)),
+            ((DB, 21), r(20)),
+            ((DB, 22), r(21)),
+        ]
+        .into_iter()
+        .collect();
+
+        // 正例 1：STRU 10 改 POS → 展开全部子孙（11..=14），不波及兄弟 ZONE 20 子树
+        assert!(detail_touches_placement_attr("POS 变了"));
+        assert!(detail_touches_placement_attr("ORI 变了"));
+        assert!(detail_touches_placement_attr("DESC / BFORI 变了"));
+        assert!(detail_touches_placement_attr("pos"));
+        assert!(!detail_touches_placement_attr("NAME / DESC 变了"));
+        assert!(!detail_touches_placement_attr("DESP 变了"));
+        assert!(!detail_touches_placement_attr(""));
+
+        let mut ledger = ChangeLedger::default();
+        ledger.record(r(10), &attr_diff(r(10), "STRU", &["POS"]));
+        ledger.dispose(r(10), Disposition::RolledUp);
+        let desc = placement_moved_descendants(&make_plan(ledger), &owners);
+        assert_eq!(desc, vec![r(11), r(12), r(13), r(14)]);
+
+        // 正例 2：FRMW 21 改挂（Reparented）且同时改了 DESC → 仍展开子孙 22
+        let mut ledger = ChangeLedger::default();
+        ledger.record(
+            r(21),
+            &ElementDiff {
+                refno: r(21).to_string(),
+                noun: "FRMW".into(),
+                type_changed: None,
+                owner_changed: Some((Some(r(10).to_string()), Some(r(20).to_string()))),
+                members: None,
+                attributes: vec!["DESC".into()],
+                opaque: false,
+            },
+        );
+        ledger.dispose(r(21), Disposition::RolledUp);
+        let desc = placement_moved_descendants(&make_plan(ledger), &owners);
+        assert_eq!(desc, vec![r(22)]);
+
+        // 正例 3：ZONE 20 同时改 ORI 与 DESC（非 placement_only，但触及 ORI）→ 仍展开子孙 21, 22
+        let mut ledger = ChangeLedger::default();
+        ledger.record(r(20), &attr_diff(r(20), "ZONE", &["ORI", "DESC"]));
+        ledger.dispose(r(20), Disposition::RolledUp);
+        let desc = placement_moved_descendants(&make_plan(ledger), &owners);
+        assert_eq!(desc, vec![r(21), r(22)]);
+
+        // 反例 1：STRU 10 只改 NAME（NoModel）+ ZONE 20 只改成员表 + WORL 1 改 POS → 全部 0 展开
+        let mut ledger = ChangeLedger::default();
+        ledger.record(r(10), &attr_diff(r(10), "STRU", &["NAME"]));
+        ledger.dispose(r(10), Disposition::NoModel);
+        ledger.record(
+            r(20),
+            &ElementDiff {
+                refno: r(20).to_string(),
+                noun: "ZONE".into(),
+                type_changed: None,
+                owner_changed: None,
+                members: Some(MemberDelta {
+                    added: vec![r(99).to_string()],
+                    removed: vec![],
+                    reordered: false,
+                }),
+                attributes: vec![],
+                opaque: false,
+            },
+        );
+        ledger.dispose(r(20), Disposition::RolledUp);
+        ledger.record(r(1), &attr_diff(r(1), "WORL", &["POS"]));
+        ledger.dispose(r(1), Disposition::RolledUp);
+        assert!(
+            placement_moved_descendants(&make_plan(ledger), &owners).is_empty(),
+            "元数据 / 仅成员表 / WORL 不得展开子孙"
+        );
+
+        // 坏数据成环保护：30 <-> 31 互为 owner 不死循环
+        let cyclic: BTreeMap<(u32, u32), RefNo> =
+            [((DB, 30), r(31)), ((DB, 31), r(30))].into_iter().collect();
+        let mut ledger = ChangeLedger::default();
+        ledger.record(r(30), &attr_diff(r(30), "STRU", &["POS"]));
+        ledger.dispose(r(30), Disposition::RolledUp);
+        assert_eq!(
+            placement_moved_descendants(&make_plan(ledger), &cyclic),
+            vec![r(31)]
+        );
     }
 
     /// 跨库对端（#34 前置 1）：对端库号与源不同 → 记进 `far_end_cross_db` 并在回执里点名，不拿本窗的根链去查、

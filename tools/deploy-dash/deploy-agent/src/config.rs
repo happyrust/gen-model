@@ -1,4 +1,4 @@
-//! 代理配置：`<根>\run\gui\agent.toml`（设计第 6 节、R1）。缺省只听 `127.0.0.1:8600`，要远程必须显式改。
+//! 代理配置：`<根>\run\gui\agent.toml`（设计第 6 节、R1）。缺省监听 `0.0.0.0:8600`（允许局域网/外网通过本机 IP 访问）。
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -7,12 +7,14 @@ use std::time::Duration;
 use deploy_dash_proto as proto;
 use serde::Deserialize;
 
+use crate::watchdog::WatchdogConfig;
+
 /// 代理运行时的全部配置。路径都从 `root` 推出来。
 #[derive(Clone, Debug)]
 pub struct AgentConfig {
     /// 安装根（`stack.ps1`、`stack.toml` 所在的目录）。
     pub root: PathBuf,
-    /// 监听地址；缺省 `127.0.0.1:8600`。
+    /// 监听地址；缺省 `0.0.0.0:8600`。
     pub listen: SocketAddr,
     /// 对外地址（可空）。配了就用它的主机名拼快照里的 `urls`，不看请求的 `Host` 头。
     pub public_url: String,
@@ -35,6 +37,9 @@ pub struct AgentConfig {
     pub redact_keywords: Vec<String>,
     /// 按安装根取名的单实例互斥量；正式身份和开发 bin 是 true，单测是 false。
     pub single_instance: bool,
+    /// 这个根已经有代理在跑时安静地退（`--quiet-if-running`）：[`crate::run_agent`] 返回 `Ok(())`，不打印、不写日志。
+    /// 计划任务每 5 分钟起一次代理用；缺省 false，照旧返回 [`crate::AlreadyRunning`]（退出码 2）。
+    pub quiet_if_running: bool,
     /// 起来时给令牌文件设 ACL（只给当前账户）；单测可以关掉省时间。
     pub protect_token_file: bool,
     /// 代理自己的日志行同时打到标准输出（开发 bin 用）。
@@ -55,6 +60,29 @@ pub struct AgentConfig {
     pub no_auth: bool,
     /// 跨源（CORS）放行的来源，只在令牌模式下给；空 = 任何来源（请求照样要带令牌）。
     pub cors_origins: Vec<String>,
+    /// 服务守护（规范 045）：没点过开关的站点开不开、连续几次才动手、限流和退避。
+    pub watchdog: WatchdogConfig,
+    /// 登录账号配置（未配置时默认 admin / admin）。
+    pub auth: AuthConfig,
+}
+
+/// 管理员登录账号配置。
+#[derive(Clone)]
+pub struct AuthConfig {
+    pub username: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthConfig").field("username", &self.username).field("password", &"••••").finish()
+    }
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self { username: proto::DEFAULT_ADMIN_USERNAME.to_string(), password: proto::DEFAULT_ADMIN_PASSWORD.to_string() }
+    }
 }
 
 /// `agent.toml` 的 `[upgrade]` 一节（设计 5.9），都可以不写。
@@ -102,6 +130,16 @@ struct AgentToml {
     no_auth: Option<bool>,
     cors_origins: Option<Vec<String>>,
     upgrade: UpgradeToml,
+    watchdog: WatchdogToml,
+    auth: AuthToml,
+}
+
+/// `[auth]` 一节。
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct AuthToml {
+    username: Option<String>,
+    password: Option<String>,
 }
 
 /// `[upgrade]` 一节。
@@ -115,10 +153,53 @@ struct UpgradeToml {
     require_key: Option<bool>,
 }
 
+/// `[watchdog]` 一节。
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct WatchdogToml {
+    enabled: Option<bool>,
+    confirm_samples: Option<u32>,
+    window_minutes: Option<u32>,
+    max_restarts: Option<u32>,
+    backoff_secs: Option<Vec<u64>>,
+}
+
+/// `[watchdog]` 换算成 [`WatchdogConfig`]。写错的值不用、用缺省，记一句原因：限流不对劲时要查得到为什么。
+fn watchdog_from_toml(w: WatchdogToml) -> WatchdogConfig {
+    let mut c = WatchdogConfig::default();
+    if let Some(b) = w.enabled {
+        c.enabled = b;
+    }
+    match w.confirm_samples {
+        Some(0) => c.notes.push(format!("agent.toml [watchdog] confirm_samples = 0 不行（至少 1），用缺省 {}", c.confirm_samples)),
+        Some(n) => c.confirm_samples = n,
+        None => {}
+    }
+    match w.window_minutes {
+        Some(0) => c.notes.push(format!("agent.toml [watchdog] window_minutes = 0 不行（至少 1），用缺省 {}", c.window.as_secs() / 60)),
+        Some(m) => c.window = Duration::from_secs(u64::from(m) * 60),
+        None => {}
+    }
+    match w.max_restarts {
+        Some(0) => c.notes.push(format!(
+            "agent.toml [watchdog] max_restarts = 0 不行（至少 1；不要自动重启就写 enabled = false），用缺省 {}",
+            c.max_restarts
+        )),
+        Some(n) => c.max_restarts = n,
+        None => {}
+    }
+    match w.backoff_secs {
+        Some(v) if v.is_empty() => c.notes.push("agent.toml [watchdog] backoff_secs 是空的，用缺省 [0, 30, 120]".to_string()),
+        Some(v) => c.backoff = v.into_iter().map(Duration::from_secs).collect(),
+        None => {}
+    }
+    c
+}
+
 const DEFAULT_TOML: &str = "# 部署面板 stack 代理的配置（第一次起来时自动写的，可以改，改完重启代理）。\r\n\
-# 缺省只听本机：面板装在这台服务器上时够用。要让局域网里别的电脑连，改成 \"0.0.0.0:8600\" 或某块网卡的地址，\r\n\
-# 再用 open-firewall 子命令打出放行这个端口的命令（只放 Domain、Private 和本网段，不放 Public；加 --apply 才真建）。\r\n\
-listen = \"127.0.0.1:8600\"\r\n\
+# 缺省监听所有网卡（0.0.0.0:8600），允许局域网/外网通过本机 IP 访问；如仅限本机访问可改为 \"127.0.0.1:8600\"。\r\n\
+# 如需在防火墙放行端口，可用 open-firewall 子命令打出放行命令（加 --apply 才真建）。\r\n\
+listen = \"0.0.0.0:8600\"\r\n\
 \r\n\
 # 对外地址（可空）。经过端口映射、或者有域名时填，例如 \"http://<服务器地址>\"；\r\n\
 # 配了就用它的主机名拼面板上「打开网页」的地址，不看请求里的 Host。\r\n\
@@ -144,14 +225,26 @@ keep_backups = 2\r\n\
 check_secs = 90\r\n\
 # 交清单 / 下升级任务 / 网页推包要不要升级密钥的签名。\r\n\
 # false（缺省）= 只要有令牌就能推；true = 必须有 run\\gui\\upgrade.key，且请求带三个 X-Upgrade-* 头。\r\n\
-require_key = false\r\n";
+require_key = false\r\n\
+\r\n\
+# 服务守护：stack 起的服务被外部关掉（记录还在、进程没了）时自动起回来；面板和命令行停掉的不起。\r\n\
+# 每个站点在面板上开关，存在那个站点的 run\\gui\\watchdog.json；这里的 enabled 是没点过开关的站点用的。\r\n\
+[watchdog]\r\n\
+enabled = true\r\n\
+# 连续几次采样（约 2 秒一次）都是「进程不在」才动手。\r\n\
+confirm_samples = 3\r\n\
+# 同一个服务 window_minutes 分钟里最多自动重启 max_restarts 次；再要重启就暂停、发警告，等人处理。\r\n\
+window_minutes = 10\r\n\
+max_restarts = 3\r\n\
+# 第 1、2、3 次自动重启离上一次结束至少等几秒；次数更多时用最后一个。\r\n\
+backoff_secs = [0, 30, 120]\r\n";
 
 impl AgentConfig {
     /// 全部取缺省值。
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
-            listen: SocketAddr::from(([127, 0, 0, 1], proto::DEFAULT_PORT)),
+            listen: SocketAddr::from(([0, 0, 0, 0], proto::DEFAULT_PORT)),
             public_url: String::new(),
             log_ring_lines: proto::LOG_RING_LINES,
             audit_rotate_bytes: 10 * 1024 * 1024,
@@ -163,6 +256,7 @@ impl AgentConfig {
             browse_roots: Vec::new(),
             redact_keywords: DEFAULT_REDACT_KEYWORDS.iter().map(|s| s.to_string()).collect(),
             single_instance: true,
+            quiet_if_running: false,
             protect_token_file: true,
             echo_log: false,
             write_agent_log: true,
@@ -171,6 +265,8 @@ impl AgentConfig {
             headless: false,
             no_auth: false,
             cors_origins: Vec::new(),
+            watchdog: WatchdogConfig::default(),
+            auth: AuthConfig::default(),
         }
     }
 
@@ -211,6 +307,13 @@ impl AgentConfig {
                 if let Some(b) = u.require_key {
                     cfg.upgrade.require_key = b;
                 }
+                cfg.watchdog = watchdog_from_toml(t.watchdog);
+                if let Some(u) = t.auth.username.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                    cfg.auth.username = u;
+                }
+                if let Some(p) = t.auth.password.filter(|s| !s.is_empty()) {
+                    cfg.auth.password = p;
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if let Some(dir) = path.parent() {
@@ -249,6 +352,10 @@ impl AgentConfig {
 
     pub fn token_path(&self) -> PathBuf {
         self.run_dir().join("agent.token")
+    }
+
+    pub fn auth_path(&self) -> PathBuf {
+        self.run_dir().join("agent.auth.json")
     }
 
     /// 安装根这个站点的任务目录：任务输出 `<编号>.log` 和结果 `<编号>.result.json`。
@@ -297,6 +404,16 @@ pub mod site_paths {
     pub fn stack_log_dir(root: &Path) -> PathBuf {
         root.join("logs").join("stack")
     }
+
+    /// `<站点根>\run\stack.lock`：`stack.ps1` 起停（up、down、prepare）时独占开着它；守护交任务前探一下（规范 045）。
+    pub fn stack_lock(root: &Path) -> PathBuf {
+        root.join("run").join("stack.lock")
+    }
+
+    /// `<站点根>\run\gui\watchdog.json`：这个站点的守护开关、暂停的服务和最近几次自动重启（规范 045）。
+    pub fn watchdog_json(root: &Path) -> PathBuf {
+        root.join("run").join("gui").join("watchdog.json")
+    }
 }
 
 /// 从 `agent.toml` 现读模拟升级测试开关（只在 mock 下有效，运行中改了下一个任务就生效）。
@@ -332,7 +449,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("deploy-agent-config-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let cfg = AgentConfig::load(&root, None).unwrap();
-        assert_eq!((cfg.listen.to_string().as_str(), cfg.mock_ping_schema), ("127.0.0.1:8600", None));
+        assert_eq!((cfg.listen.to_string().as_str(), cfg.mock_ping_schema), ("0.0.0.0:8600", None));
         let default_text = std::fs::read_to_string(cfg.toml_path()).unwrap();
         assert!(default_text.contains("--apply"), "缺省文件写了说明");
         assert!(!default_text.contains("mock_ping_schema"), "自检用的开关不写进缺省文件");
@@ -372,6 +489,38 @@ mod tests {
         std::fs::create_dir_all(cfg.run_dir()).unwrap();
         std::fs::write(cfg.toml_path(), "mock_upgrade_fail = \"UP\"\nmock_upgrade_busy_secs = 7\n").unwrap();
         assert_eq!(read_mock_upgrade_opts(&cfg.toml_path()), (Some("up".into()), 7));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn watchdog_section_defaults_on_is_read_from_the_file_and_bad_values_fall_back_with_a_note() {
+        let root = std::env::temp_dir().join(format!("deploy-agent-config-watchdog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cfg = AgentConfig::load(&root, None).unwrap();
+        assert_eq!(cfg.watchdog, WatchdogConfig::default(), "没有 agent.toml：全用缺省");
+        assert!(cfg.watchdog.enabled, "缺省开（规范 045 Q1）");
+        let default_text = std::fs::read_to_string(cfg.toml_path()).unwrap();
+        assert!(default_text.contains("[watchdog]") && default_text.contains("backoff_secs = [0, 30, 120]"), "缺省文件写了这一节");
+        assert_eq!(AgentConfig::load(&root, None).unwrap().watchdog, WatchdogConfig::default(), "缺省文件读回来和缺省一样");
+
+        std::fs::write(cfg.toml_path(), "listen = \"127.0.0.1:8600\"\n").unwrap();
+        assert_eq!(AgentConfig::load(&root, None).unwrap().watchdog, WatchdogConfig::default(), "老文件没有这一节：缺省");
+
+        std::fs::write(cfg.toml_path(), "[watchdog]\nenabled = false\nconfirm_samples = 5\nwindow_minutes = 30\nmax_restarts = 2\nbackoff_secs = [1, 2]\n").unwrap();
+        let w = AgentConfig::load(&root, None).unwrap().watchdog;
+        assert_eq!(
+            (w.enabled, w.confirm_samples, w.window, w.max_restarts, w.backoff.clone()),
+            (false, 5, Duration::from_secs(1800), 2, vec![Duration::from_secs(1), Duration::from_secs(2)])
+        );
+        assert!(w.notes.is_empty());
+        assert_eq!((w.backoff_for(0), w.backoff_for(1), w.backoff_for(7)), (Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(2)), "次数更多时用最后一个");
+
+        std::fs::write(cfg.toml_path(), "[watchdog]\nconfirm_samples = 0\nwindow_minutes = 0\nmax_restarts = 0\nbackoff_secs = []\n").unwrap();
+        let w = AgentConfig::load(&root, None).unwrap().watchdog;
+        let d = WatchdogConfig::default();
+        assert_eq!((w.confirm_samples, w.window, w.max_restarts, w.backoff.clone()), (d.confirm_samples, d.window, d.max_restarts, d.backoff), "写错的值用缺省");
+        assert_eq!(w.notes.len(), 4, "每个写错的键记一句：{:?}", w.notes);
+        assert!(w.notes.iter().all(|n| n.contains("[watchdog]")));
         let _ = std::fs::remove_dir_all(&root);
     }
 

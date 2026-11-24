@@ -17,7 +17,7 @@ use crate::data_interface::initialization_phase::InitializationNotReady;
 use crate::data_interface::on_demand_model::{
     ModelGenerationInProgress, ModelStaleAfterGeneration, UnresolvableRoot,
 };
-use crate::fast_model::{spatial_clearance, spatial_query, surface_clearance};
+use crate::fast_model::{rule_check, spatial_clearance, spatial_query, surface_clearance};
 use crate::web_service::{ApiError, AppState, ServiceIdentity};
 
 #[derive(Debug, Default, Deserialize)]
@@ -693,12 +693,17 @@ fn model_capabilities() -> Value {
         // 清几何不带走别的根、别的库共用的东西（GitHub #142，spec §4.1 / §4.5.1）。恒为 true，不是开关：
         // 旧后端没有这一格 = 没修，客户端在那上面发强制重新生成 / 带 purge_meshes 的清理之前要先警告。
         "mesh_purge_keeps_shared": crate::data_interface::mesh_purge::KEEPS_SHARED,
+        // 节点版本表纳入严格祖先位姿与 OWNER 变更传播（GitHub #323）：供前端与 #325 尾段快算联合决定「取最新」是否改查版本表。
+        "node_versions_ancestor_placement": crate::fast_model::node_versions::ANCESTOR_PLACEMENT_PROPAGATED,
         "room_complete_publication_ack": true,
         "room_rebuild_executor": if crate::options::data_face().is_read_through() {
             "memory"
         } else {
             "durable"
         },
+        // 节点版本表 `since_sesno` 走尾段快算与共享窗口差分/尾段缓存（GitHub #325）：
+        // 供前端与 #323 祖先传播能力联合判定，「取最新」可精准按节点版本表只重载真改动节点。
+        "node_versions_since_fastpath": crate::fast_model::node_versions::SINCE_FASTPATH_ENABLED,
     })
 }
 
@@ -1224,8 +1229,14 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "bind_addr": http_bind_addr,
         "public_addr": http_public_addr,
     });
-    // 与常驻探活共用一个探活函数：期限和没回的文字是同一套，断连账本里两边的原因对得上。
-    let sul_db_connected = match crate::sul_db_link::probe_once(&aios_core::SUL_DB).await {
+    // 与常驻探活共用一个探活函数：没回的文字是同一套，断连账本里两边的原因对得上。期限用现场的那个，
+    // 比常驻的短（见 `LIVE_PROBE_TIMEOUT`）。
+    let sul_db_connected = match crate::sul_db_link::probe_once(
+        &aios_core::SUL_DB,
+        crate::sul_db_link::LIVE_PROBE_TIMEOUT,
+    )
+    .await
+    {
         Ok(elapsed) => json!({
             "connected": true,
             "ping_ms": elapsed.as_millis() as u64,
@@ -2328,6 +2339,22 @@ async fn prepare_centerline(
     source_mode: spatial_query::SourceMode,
     branch: Option<RefU64>,
 ) -> Result<Option<crate::fast_model::spatial_centerline::BranCenterline>, SpatialApiError> {
+    prepare_centerline_versioned(source_mode, branch)
+        .await
+        .map(|prepared| prepared.map(|(centerline, _version)| centerline))
+}
+
+/// 同 [`prepare_centerline`]，另回这次读成员序钉住的源库版本（`branch_query` 的 `source_version`）。
+async fn prepare_centerline_versioned(
+    source_mode: spatial_query::SourceMode,
+    branch: Option<RefU64>,
+) -> Result<
+    Option<(
+        crate::fast_model::spatial_centerline::BranCenterline,
+        spatial_clearance::ModelVersionJson,
+    )>,
+    SpatialApiError,
+> {
     use crate::fast_model::spatial_centerline::BranCenterline;
 
     if source_mode != spatial_query::SourceMode::BranCenterline {
@@ -2339,14 +2366,18 @@ async fn prepare_centerline(
         );
     };
     let (query, _dbnum) = query_branch(branch).await?;
+    let version = spatial_clearance::ModelVersionJson {
+        dbnum: query.source_version.dbnum,
+        sesno: query.source_version.sesno,
+    };
     BranCenterline::from_branch(branch, &query.result)
-        .map(Some)
+        .map(|centerline| Some((centerline, version)))
         .map_err(|message| ApiError::precondition(message).into())
 }
 
 /// 读一条 BRAN 的成员序（`mbd::branch_query`，`spawn_blocking` 里读盘）。回 `(结果, 库号)`；
 /// refno 解析失败 400、库里没有 404、不是 BRAN / 拼不出 422（`mbd::api_error`）。
-async fn query_branch(
+pub(crate) async fn query_branch(
     branch: RefU64,
 ) -> Result<
     (
@@ -2657,16 +2688,315 @@ pub async fn spatial_nearest_clearance(
     resolve_identity(&state, &request.identity)?;
     let params =
         spatial_clearance::ClearanceParams::parse(&request.query).map_err(ApiError::bad_request)?;
-    let centerline = prepare_centerline(params.source_mode, Some(params.source)).await?;
+    let prepared = prepare_centerline_versioned(params.source_mode, Some(params.source)).await?;
+    let (centerline, model_version) = match prepared {
+        Some((centerline, version)) => (Some(centerline), Some(version)),
+        None => (None, None),
+    };
     let service = state
         .direct_tree
         .get()
         .await
         .map_err(ApiError::from_domain)?;
-    let response =
-        spatial_clearance::nearest_clearance(&params, centerline.as_ref(), service.as_ref())
-            .await?;
+    let response = spatial_clearance::nearest_clearance(
+        &params,
+        centerline.as_ref(),
+        model_version,
+        service.as_ref(),
+    )
+    .await?;
     Ok(Json(response))
+}
+
+/// `GET /api/v1/rule-check/rules` 与 `run` 共用的 query 串：身份三格 + `rules=` 逗号分隔规则 id。
+#[derive(Debug, Default, Deserialize)]
+pub struct RuleCheckReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    /// 逗号分隔的规则 id 列表；缺省跑全部内置规则。
+    #[serde(default)]
+    pub rules: Option<String>,
+    /// `bran/chain` / `rooms` 子接口用：元素 refno（`a_b` / `a/b`）。
+    #[serde(default)]
+    pub refno: Option<String>,
+}
+
+/// GET /api/v1/rule-check/rules — 规则校验目录（GitHub #175）：表驱动规则清单本身，
+/// 每条带 id / 专业 / 条目 / 阈值；加规则改表不改执行器。
+pub async fn rule_check_rules(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<Vec<rule_check::RuleCatalogRow>>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    Ok(Json(rule_check::rules_catalog()))
+}
+
+/// GET /api/v1/rule-check/run — 全量跑规则：默认全部内置规则，`rules=id1,id2` 指定子集。
+/// 空间树未就绪时结果为空（`tree_state`/`warnings` 说明），由调用方决定重试。
+pub async fn rule_check_run(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<rule_check::RuleCheckResponse>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let ids: Option<Vec<String>> = request.rules.as_deref().map(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    });
+    let service = state
+        .direct_tree
+        .get()
+        .await
+        .map_err(ApiError::from_domain)?;
+    let attrs: std::sync::Arc<dyn spatial_query::ElementAttributes> = service;
+    Ok(Json(rule_check::run(ids, attrs).await))
+}
+
+/// GET /api/v1/rule-check/bran/chain?refno=<bran> — BRAN 拓扑链自检视图（GitHub #176）：
+/// 成员序（=流向）+ 沿轴累计距 + 逐元件前后直管段长 + 焊缝定位/间距。
+/// 数据与 `/api/v1/spatial/centerline` 同源（`mbd::branch_query`）。
+pub async fn rule_check_bran_chain(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<rule_check::bran::BranChainJson>, SpatialApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let raw = request
+        .refno
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| {
+            SpatialApiError::from(ApiError::bad_request(
+                "refno 必填：一条 BRAN 的 refno（a_b / a/b）",
+            ))
+        })?;
+    let branch = RefU64::from_str(raw)
+        .ok()
+        .filter(RefU64::is_valid)
+        .ok_or_else(|| {
+            SpatialApiError::from(ApiError::bad_request(format!(
+                "refno 格式非法（应为 a/b 或 a_b）: {raw}"
+            )))
+        })?;
+    let (query, _dbnum) = query_branch(branch).await?;
+    let chain = rule_check::bran::BranchChain::from_query(branch, &query.result)
+        .map_err(|message| SpatialApiError::from(ApiError::precondition(message)))?;
+    Ok(Json(chain.to_json()))
+}
+
+/// GET /api/v1/rule-check/bran/rules — BRAN 拓扑校验规则目录（GitHub #320 / #314）。
+pub async fn rule_check_bran_rules(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<Vec<rule_check::bran_rules::BranRuleCatalogRow>>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    Ok(Json(rule_check::bran_rules::bran_rules_catalog()))
+}
+
+/// GET /api/v1/rule-check/bran/run?refno=<bran>[&rules=hyd-007,hyd-002-3] —
+/// 对单条 BRAN 拓扑链执行表驱动规则校验并输出违规清单与高亮定位 refno。
+pub async fn rule_check_bran_run(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<rule_check::bran_rules::BranRuleCheckResponse>, SpatialApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let raw = request
+        .refno
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| {
+            SpatialApiError::from(ApiError::bad_request(
+                "refno 必填：一条 BRAN 的 refno（a_b / a/b）",
+            ))
+        })?;
+    let branch = RefU64::from_str(raw)
+        .ok()
+        .filter(RefU64::is_valid)
+        .ok_or_else(|| {
+            SpatialApiError::from(ApiError::bad_request(format!(
+                "refno 格式非法（应为 a/b 或 a_b）: {raw}"
+            )))
+        })?;
+    let ids: Option<Vec<String>> = request.rules.as_deref().map(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    });
+    let (query, _dbnum) = query_branch(branch).await?;
+    let chain = rule_check::bran::BranchChain::from_query(branch, &query.result)
+        .map_err(|message| SpatialApiError::from(ApiError::precondition(message)))?;
+    let config = rule_check::bran_rules::BranRuleConfig::default();
+    Ok(Json(rule_check::bran_rules::evaluate_chain(
+        &chain,
+        ids.as_deref(),
+        &config,
+    )))
+}
+
+/// GET /api/v1/rule-check/rooms — 房间语义自检（GitHub #177）：
+/// `refno` 缺省出全量房间块表；`refno=<a_b>` 追加该物项视图（持久化归属 +
+/// `:Firezone` 原文与安全序列 + 世界盒 + 几何候选房）。
+pub async fn rule_check_rooms(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<rule_check::room::RoomsResponse>, ApiError> {
+    use crate::fast_model::rule_check::room;
+
+    resolve_identity(&state, &request.identity)?;
+    let semantics = room::load().await.map_err(ApiError::from_domain)?;
+    let mut response = room::RoomsResponse {
+        rooms: semantics.rooms_json(),
+        element: None,
+    };
+
+    let Some(raw) = request
+        .refno
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    else {
+        return Ok(Json(response));
+    };
+    let refno = RefU64::from_str(raw)
+        .ok()
+        .filter(RefU64::is_valid)
+        .ok_or_else(|| ApiError::bad_request(format!("refno 格式非法（应为 a/b 或 a_b）: {raw}")))?;
+
+    let items = room::element_items(refno).await;
+    let aabb = room::element_aabb(refno, &items);
+    let candidate_rooms = aabb
+        .map(|a| {
+            semantics
+                .candidate_rooms(&a)
+                .iter()
+                .map(|b| b.room_num.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mut warnings = semantics.warnings.clone();
+    // `:Firezone` 是同步直读，挪阻塞线程不占 worker。
+    let service = state
+        .direct_tree
+        .get()
+        .await
+        .map_err(ApiError::from_domain)?;
+    let firezone = tokio::task::spawn_blocking(move || room::firezone_of(service.as_ref(), refno))
+        .await
+        .map_err(|join| ApiError::from_domain(anyhow::anyhow!("firezone task: {join}")))?;
+    let firezone_safety_train = firezone
+        .as_deref()
+        .and_then(room::parse_firezone)
+        .and_then(|info| info.safety_train);
+    let rooms = match room::rooms_of(&[refno]).await {
+        Ok(mut map) => map.remove(&refno).unwrap_or_default().into_iter().collect(),
+        Err(error) => {
+            warnings.push(format!("持久化归属读取失败: {error}"));
+            Vec::new()
+        }
+    };
+    response.element = Some(room::ElementRoomJson {
+        refno: refno.to_pdms_str(),
+        aabb: aabb.as_ref().map(Into::into),
+        rooms,
+        candidate_rooms,
+        firezone,
+        firezone_safety_train,
+        warnings,
+    });
+    Ok(Json(response))
+}
+
+/// GET /api/v1/rule-check/rooms/rules — 房间语义校验规则目录（配电室通道矩阵/蓄电池/出口数）。
+pub async fn rule_check_room_rules(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<Vec<rule_check::room_rules::RoomRuleCatalogRow>>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    Ok(Json(rule_check::room_rules::room_rules_catalog()))
+}
+
+/// GET /api/v1/rule-check/rooms/run[?rules=elec-b22,elec-031] —
+/// 对全部在册房间执行房间语义规则校验并输出违规清单与高亮定位 refno。
+pub async fn rule_check_room_run(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<rule_check::room_rules::RoomRuleCheckResponse>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let ids: Option<Vec<String>> = request.rules.as_deref().map(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    });
+    let service = state
+        .direct_tree
+        .get()
+        .await
+        .map_err(ApiError::from_domain)?;
+    let attrs: std::sync::Arc<dyn spatial_query::ElementAttributes> = service;
+    let response = rule_check::room_rules::run(ids, attrs)
+        .await
+        .map_err(ApiError::from_domain)?;
+    Ok(Json(response))
+}
+
+/// GET /api/v1/rule-check/attrs/rules — 属性/命名/通道/桥架序列/火灾分区规则目录。
+pub async fn rule_check_attr_rules(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<Vec<rule_check::attr_rules::AttrRuleCatalogRow>>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    Ok(Json(rule_check::attr_rules::attr_rules_catalog()))
+}
+
+/// GET /api/v1/rule-check/attrs/run[?rules=layout-027,elec-042&refno=1_10,1_11] —
+/// 执行属性/命名/通道/桥架序列/火灾分区规则；`refno` 可选传逗号分隔的交互选集（SITE/ZONE/桥架）。
+pub async fn rule_check_attr_run(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<rule_check::attr_rules::AttrRuleCheckResponse>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let ids: Option<Vec<String>> = request.rules.as_deref().map(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    });
+    let scope: Option<Vec<RefU64>> = match request
+        .refno
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let mut ordered = Vec::new();
+            for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let r = RefU64::from_str(token)
+                    .ok()
+                    .filter(RefU64::is_valid)
+                    .ok_or_else(|| {
+                        ApiError::bad_request(format!("refno 格式非法（应为 a/b 或 a_b）: {token}"))
+                    })?;
+                ordered.push(r);
+            }
+            (!ordered.is_empty()).then_some(ordered)
+        }
+        None => None,
+    };
+    let service = state
+        .direct_tree
+        .get()
+        .await
+        .map_err(ApiError::from_domain)?;
+    let attrs: std::sync::Arc<dyn spatial_query::ElementAttributes> = service;
+    Ok(Json(rule_check::attr_rules::run(ids, scope, attrs).await))
 }
 
 /// `GET /api/v1/spatial/surface-clearance` 的 query 串：身份三格 + 参数原文。
@@ -2703,41 +3033,135 @@ pub async fn spatial_surface_clearance(
     let meshes_dir = crate::options::meshes_dir();
     let response = surface_clearance::run(&aios_core::SUL_DB, meshes_dir, &params, nouns)
         .await
-        .map_err(|error| match error {
-            surface_clearance::SurfaceClearanceError::NoModelMesh { refno, detail } => {
-                ApiError::not_found(format!("{refno} 没有可用的模型网格: {detail}"))
-                    .with_detail(serde_json::json!({ "reason": "no_model_mesh", "refno": refno }))
-            }
-            surface_clearance::SurfaceClearanceError::TargetNotWall { refno, noun } => {
-                ApiError::precondition(format!(
-                    "target_kind=wall 要求目标是墙族（{}），{refno} 是 {}",
-                    surface_clearance::WALL_NOUNS.join(" / "),
-                    if noun.is_empty() {
-                        "未知类型"
-                    } else {
-                        noun.as_str()
-                    }
-                ))
-                .with_detail(serde_json::json!({
-                    "reason": "target_not_wall", "refno": refno, "noun": noun,
-                    "wall_nouns": surface_clearance::WALL_NOUNS,
-                }))
-            }
-            surface_clearance::SurfaceClearanceError::SharedLeavesOnly {
-                source,
-                target,
-                trimmed_side,
-            } => ApiError::precondition(format!(
-                "{source} 与 {target} 在模型面上是同一批叶子（{} 侧剔除与另一侧重合的叶子后为空），没有可比的第二个表面",
-                trimmed_side.as_str()
+        .map_err(surface_clearance_api_error)?;
+    Ok(Json(response))
+}
+
+/// `surface-clearance` / `point-to-surface` 共用的错误映射。
+fn surface_clearance_api_error(error: surface_clearance::SurfaceClearanceError) -> ApiError {
+    match error {
+        surface_clearance::SurfaceClearanceError::NoModelMesh { refno, detail } => {
+            ApiError::not_found(format!("{refno} 没有可用的模型网格: {detail}"))
+                .with_detail(serde_json::json!({ "reason": "no_model_mesh", "refno": refno }))
+        }
+        surface_clearance::SurfaceClearanceError::TargetNotWall { refno, noun } => {
+            ApiError::precondition(format!(
+                "target_kind=wall 要求目标是墙族（{}），{refno} 是 {}",
+                surface_clearance::WALL_NOUNS.join(" / "),
+                if noun.is_empty() {
+                    "未知类型"
+                } else {
+                    noun.as_str()
+                }
             ))
             .with_detail(serde_json::json!({
-                "reason": "shared_leaves_only", "source": source, "target": target,
-                "trimmed_side": trimmed_side.as_str(),
-            })),
-            surface_clearance::SurfaceClearanceError::Other(error) => ApiError::from_domain(error),
-        })?;
+                "reason": "target_not_wall", "refno": refno, "noun": noun,
+                "wall_nouns": surface_clearance::WALL_NOUNS,
+            }))
+        }
+        surface_clearance::SurfaceClearanceError::SharedLeavesOnly {
+            source,
+            target,
+            trimmed_side,
+        } => ApiError::precondition(format!(
+            "{source} 与 {target} 在模型面上是同一批叶子（{} 侧剔除与另一侧重合的叶子后为空），没有可比的第二个表面",
+            trimmed_side.as_str()
+        ))
+        .with_detail(serde_json::json!({
+            "reason": "shared_leaves_only", "source": source, "target": target,
+            "trimmed_side": trimmed_side.as_str(),
+        })),
+        surface_clearance::SurfaceClearanceError::Other(error) => ApiError::from_domain(error),
+    }
+}
+
+/// `GET /api/v1/spatial/point-to-surface` 的 query 串：身份三格 + 参数原文。
+#[derive(Debug, Default, Deserialize)]
+pub struct SpatialPointToSurfaceReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    #[serde(flatten)]
+    pub query: surface_clearance::RawPointToSurfaceQuery,
+}
+
+/// GET /api/v1/spatial/point-to-surface — 一个世界点（mm）到构件真实三角网格外表面的最近点与法向
+/// （plant3d-web #61）。网格与 `surface-clearance` 同源同缓存，目标不限墙族；错误映射相同。
+pub async fn spatial_point_to_surface(
+    State(state): State<AppState>,
+    Query(request): Query<SpatialPointToSurfaceReq>,
+) -> Result<Json<surface_clearance::PointToSurfaceResponse>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let params = surface_clearance::PointToSurfaceParams::parse(&request.query)
+        .map_err(ApiError::bad_request)?;
+    let noun = match state.direct_tree.get().await {
+        Ok(service) => service.noun_of(params.target).unwrap_or_default(),
+        Err(_) => String::new(),
+    };
+    let response = surface_clearance::run_point_to_surface(
+        &aios_core::SUL_DB,
+        crate::options::meshes_dir(),
+        &params,
+        noun,
+    )
+    .await
+    .map_err(surface_clearance_api_error)?;
     Ok(Json(response))
+}
+
+/// `GET /api/v1/spatial/pipe-clearance` 的 query 串：身份三格 + 参数原文。
+#[derive(Debug, Default, Deserialize)]
+pub struct SpatialPipeClearanceReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    #[serde(flatten)]
+    pub query: crate::fast_model::pipe_clearance::RawPipeClearanceQuery,
+}
+
+/// GET /api/v1/spatial/pipe-clearance — 两条 BRAN 直管身之间的解析外表面净距（plant3d-web #61）：
+/// 轴线与段外径都取 `branch_query`（与 `/centerline` 同源），不碰空间树与网格。错误映射同
+/// `source_mode=bran_centerline`（不是 BRAN / 拼不出 422）。
+pub async fn spatial_pipe_clearance(
+    State(state): State<AppState>,
+    Query(request): Query<SpatialPipeClearanceReq>,
+) -> Result<Json<crate::fast_model::pipe_clearance::PipeClearanceResponse>, SpatialApiError> {
+    use crate::fast_model::pipe_clearance::{self, PipeClearanceParams, PipeSide};
+
+    resolve_identity(&state, &request.identity)?;
+    let params = PipeClearanceParams::parse(&request.query).map_err(ApiError::bad_request)?;
+    let (source, target) =
+        tokio::try_join!(query_branch(params.source), query_branch(params.target))?;
+    let version = |query: &crate::mbd::branch_query::BranchQueryWithDiameters| {
+        spatial_clearance::ModelVersionJson {
+            dbnum: query.source_version.dbnum,
+            sesno: query.source_version.sesno,
+        }
+    };
+    let mut warnings = Vec::new();
+    let source_pipes = pipe_clearance::straight_pipes(
+        &source.0.result,
+        params.source_segment.as_deref(),
+        &mut warnings,
+    );
+    let target_pipes = pipe_clearance::straight_pipes(
+        &target.0.result,
+        params.target_segment.as_deref(),
+        &mut warnings,
+    );
+    Ok(Json(pipe_clearance::assemble(
+        PipeSide {
+            refno: params.source,
+            pipes: &source_pipes,
+            insulation_mm: params.source_insulation_mm,
+            model_version: version(&source.0),
+        },
+        PipeSide {
+            refno: params.target,
+            pipes: &target_pipes,
+            insulation_mm: params.target_insulation_mm,
+            model_version: version(&target.0),
+        },
+        warnings,
+    )))
 }
 
 /// GET /api/v1/spatial/negative-nouns — 负实体 noun 清单（`TOTAL_NEG_NOUN_NAMES` 去重）。
@@ -3125,13 +3549,17 @@ pub struct ModelVersionsReq {
     pub limit: Option<usize>,
 }
 
-fn unit_versions_error(error: crate::fast_model::unit_versions::UnitVersionsError) -> ApiError {
+pub(crate) fn unit_versions_error(
+    error: crate::fast_model::unit_versions::UnitVersionsError,
+) -> ApiError {
     let status = match error.code {
         "INVALID_REFNO" | "INVALID_VERSION_PAIR" => StatusCode::BAD_REQUEST,
         "REFNO_NOT_FOUND" | "SESSION_NOT_FOUND" => StatusCode::NOT_FOUND,
         "NOT_A_DELIVERY_UNIT_ROOT" => StatusCode::UNPROCESSABLE_ENTITY,
         "COMPUTATION_TIMEOUT" => StatusCode::GATEWAY_TIMEOUT,
-        "SOURCE_NOT_FOUND" | "SESSION_TIME_UNAVAILABLE" => StatusCode::SERVICE_UNAVAILABLE,
+        "SOURCE_NOT_FOUND" | "SESSION_TIME_UNAVAILABLE" | "SOURCE_CHANGED" => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     let api = ApiError::coded(status, error.code, error.message);
@@ -7915,7 +8343,7 @@ mod tests {
     ///
     /// `connected` 必须来自**带超时**的现场探活——WS 死连接上的查询会无限挂起，
     /// 不包 timeout 的话持久层一断 /health 自己先失联，而运维恰恰在那种时刻查它。
-    /// 现场探活与常驻探活共用 `sul_db_link::probe_once`，期限是它的 `PROBE_TIMEOUT`。
+    /// 现场探活与常驻探活共用 `sul_db_link::probe_once`，期限是比常驻短的 `LIVE_PROBE_TIMEOUT`。
     /// 六个键（connected / ping_ms / disconnects_total / last_disconnect_at /
     /// last_disconnect_error / endpoint）是对外承诺，掉一个都是破坏性修改——
     /// `endpoint` 尤其是 `aios_db.full_init` 跨部署互踩探测的判据，掉了它探测
@@ -7932,13 +8360,15 @@ mod tests {
             .0;
 
         assert!(
-            body.contains("crate::sul_db_link::probe_once(&aios_core::SUL_DB)"),
-            "必须现场探活持久层，且与常驻探活共用一个探活函数"
+            body.contains("crate::sul_db_link::probe_once(")
+                && body.contains("&aios_core::SUL_DB,")
+                && body.contains("crate::sul_db_link::LIVE_PROBE_TIMEOUT,"),
+            "必须现场探活持久层，与常驻探活共用一个探活函数，期限用现场那个"
         );
         assert!(!body.contains(".query(\"RETURN 1;\")"), "不另写一份探活");
         assert!(
-            crate::sul_db_link::PROBE_TIMEOUT <= HEALTH_SECTION_BUDGET,
-            "探活必须带超时，且不长于分项上限"
+            crate::sul_db_link::LIVE_PROBE_TIMEOUT <= HEALTH_SECTION_BUDGET,
+            "现场探活必须带超时，且不长于分项上限"
         );
 
         for key in [
@@ -8036,6 +8466,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn health_declares_node_versions_ancestor_placement() {
+        let capabilities = model_capabilities();
+        assert_eq!(capabilities["node_versions_ancestor_placement"], true);
+        assert!(crate::fast_model::node_versions::ANCESTOR_PLACEMENT_PROPAGATED);
+
+        let source = include_str!("handlers.rs");
+        let block = source
+            .split_once("fn model_capabilities() -> Value {")
+            .expect("model_capabilities exists")
+            .1
+            .split_once("fn room_feature_status(")
+            .expect("model_capabilities end exists")
+            .0;
+        assert!(
+            block.contains(
+                "\"node_versions_ancestor_placement\": crate::fast_model::node_versions::ANCESTOR_PLACEMENT_PROPAGATED,"
+            ),
+            "这一格必须取自 node_versions 的声明，不许写死: {block}"
+        );
+    }
+
     /// `capabilities.mesh_purge_keeps_shared`（spec §4.1，GitHub #142）：清几何不带走别的根、别的库共用的东西。
     /// 键名和取值是给前端的契约——它没有这一格就在「强制重新生成」之前先警告，所以名字不许改、值恒为 `true`；
     /// 值取自 `mesh_purge` 里立在那两道闸旁边的声明，不在这里另写一个 `true`（闸撤了声明跟着撤，这一格也跟着变）。
@@ -8058,6 +8510,28 @@ mod tests {
                 "\"mesh_purge_keeps_shared\": crate::data_interface::mesh_purge::KEEPS_SHARED,"
             ),
             "这一格必须取自 mesh_purge 的声明，不许写死: {block}"
+        );
+    }
+
+    #[test]
+    fn health_declares_node_versions_since_fastpath() {
+        let capabilities = model_capabilities();
+        assert_eq!(capabilities["node_versions_since_fastpath"], true);
+        assert!(crate::fast_model::node_versions::SINCE_FASTPATH_ENABLED);
+
+        let source = include_str!("handlers.rs");
+        let block = source
+            .split_once("fn model_capabilities() -> Value {")
+            .expect("model_capabilities exists")
+            .1
+            .split_once("fn room_feature_status(")
+            .expect("model_capabilities end exists")
+            .0;
+        assert!(
+            block.contains(
+                "\"node_versions_since_fastpath\": crate::fast_model::node_versions::SINCE_FASTPATH_ENABLED,"
+            ),
+            "这一格必须取自 node_versions 的声明，不许写死: {block}"
         );
     }
 
@@ -8614,7 +9088,7 @@ mod tests {
     fn group_contract_rule_store() -> crate::data_interface::group_membership::fake_store::FakeStore
     {
         use crate::data_interface::scosel::{
-            Scosel, ScoselExpr, ScoselQualifier, ScoselRule, encode,
+            ATTR_TYPE_TEXT, AttributeWrt, IdExpr, Scosel, ScoselExpr, ScoselRule, encode,
         };
         use crate::data_interface::scosel_eval::desc_attribute_hash;
 
@@ -8622,25 +9096,33 @@ mod tests {
         let mut store = group_contract_store();
         store.add(r(1, 8), "ZONE", &[]);
         let desc_rule = ScoselRule {
-            attr: CONTRACT_ZONE_HASH as i32,
+            class_noun: CONTRACT_ZONE_HASH,
             filter: ScoselExpr::StrEq(
                 Box::new(ScoselExpr::Attr {
-                    hash: desc_attribute_hash() as i32,
-                    tail: [1, 120, 0],
-                    qualifiers: vec![ScoselQualifier::Typed {
-                        words: vec![2, CONTRACT_ZONE_HASH as i32, 6, 1701],
-                    }],
+                    attr_type: ATTR_TYPE_TEXT,
+                    hash: desc_attribute_hash(),
+                    start_subscript: 1,
+                    end_subscript: 120,
+                    int_qualifier: 0,
+                    of: Some(IdExpr {
+                        words: vec![2, CONTRACT_ZONE_HASH as i32, 6],
+                    }),
+                    wrt: AttributeWrt::None,
                 }),
                 Box::new(ScoselExpr::Text("AREA01PIPE".into())),
             ),
         };
         let name_rule = ScoselRule {
-            attr: CONTRACT_ZONE_HASH as i32,
+            class_noun: CONTRACT_ZONE_HASH,
             filter: ScoselExpr::StrEq(
                 Box::new(ScoselExpr::Attr {
+                    attr_type: ATTR_TYPE_TEXT,
                     hash: 639_374, // NAME：求值器只认 DESC，这条必然进 unsupported
-                    tail: [1, 120, 0],
-                    qualifiers: Vec::new(),
+                    start_subscript: 1,
+                    end_subscript: 120,
+                    int_qualifier: 0,
+                    of: None,
+                    wrt: AttributeWrt::None,
                 }),
                 Box::new(ScoselExpr::Text("PIPE-100".into())),
             ),
@@ -8911,7 +9393,7 @@ mod tests {
             fake_store::FakeStore, resolved_members_with_rules,
         };
         use crate::data_interface::scosel::{
-            Scosel, ScoselExpr, ScoselQualifier, ScoselRule, encode,
+            ATTR_TYPE_TEXT, AttributeWrt, IdExpr, Scosel, ScoselExpr, ScoselRule, encode,
         };
         use crate::data_interface::scosel_eval::{ScoselScope, desc_attribute_hash};
 
@@ -8956,14 +9438,18 @@ mod tests {
         let rule = Scosel {
             classes: Vec::new(),
             rules: vec![ScoselRule {
-                attr: ZONE_HASH as i32,
+                class_noun: ZONE_HASH,
                 filter: ScoselExpr::StrEq(
                     Box::new(ScoselExpr::Attr {
-                        hash: desc_attribute_hash() as i32,
-                        tail: [1, 120, 0],
-                        qualifiers: vec![ScoselQualifier::Typed {
-                            words: vec![2, ZONE_HASH as i32, 6, 1701],
-                        }],
+                        attr_type: ATTR_TYPE_TEXT,
+                        hash: desc_attribute_hash(),
+                        start_subscript: 1,
+                        end_subscript: 120,
+                        int_qualifier: 0,
+                        of: Some(IdExpr {
+                            words: vec![2, ZONE_HASH as i32, 6],
+                        }),
+                        wrt: AttributeWrt::None,
                     }),
                     Box::new(ScoselExpr::Text("AREA01PIPE".into())),
                 ),
@@ -10349,7 +10835,7 @@ mod tests {
     /// `op` 用中文 `全串相等`：求值器只实现 `StrEq`（`402`），别的形状进 `unsupported`，
     /// 所以这里出现别的算子本身就说明夹具里混进了求值器不认的样本。
     fn rust_scosel_tuple(words: &[i32]) -> (String, String, String, Vec<String>) {
-        use crate::data_interface::scosel::{ScoselExpr, ScoselQualifier, decode};
+        use crate::data_interface::scosel::{ScoselExpr, decode};
 
         fn walk(
             expr: &ScoselExpr,
@@ -10362,7 +10848,7 @@ mod tests {
                     let ScoselExpr::Attr { hash, .. } = lhs.as_ref() else {
                         panic!("StrEq 左侧应是属性引用：{lhs:?}");
                     };
-                    let name = e3d_attlib::db1_dehash(*hash as u32)
+                    let name = e3d_attlib::db1_dehash(*hash)
                         .unwrap_or_else(|| panic!("属性 hash {hash} 反查不出名字"));
                     *attr = Some(name);
                     let ScoselExpr::Text(text) = rhs.as_ref() else {
@@ -10381,21 +10867,30 @@ mod tests {
 
         fn find_noun(expr: &ScoselExpr, noun: &mut Option<String>) {
             match expr {
-                ScoselExpr::Attr { qualifiers, .. } => {
-                    for qualifier in qualifiers {
-                        if let ScoselQualifier::Typed { words } = qualifier {
-                            assert_eq!(
-                                words[words.len() - 2],
-                                6,
-                                "限定类型码必须是 6（noun），实际 {words:?}"
-                            );
-                            let hash = words[words.len() - 3] as u32;
-                            *noun = Some(
-                                e3d_attlib::db1_dehash(hash)
-                                    .unwrap_or_else(|| panic!("noun hash {hash} 反查不出名字")),
-                            );
-                        }
-                    }
+                ScoselExpr::Attr {
+                    of: Some(id_expr), ..
+                } => {
+                    assert_eq!(
+                        id_expr.words.len(),
+                        3,
+                        "1602 OF 载荷必须是 [2, <noun>, 6]，实际 {:?}",
+                        id_expr.words
+                    );
+                    assert_eq!(
+                        id_expr.words[0], 2,
+                        "OF 导航模式码必须是 2，实际 {:?}",
+                        id_expr.words
+                    );
+                    assert_eq!(
+                        id_expr.words[2], 6,
+                        "DBE_IdNoun 类型码必须是 6，实际 {:?}",
+                        id_expr.words
+                    );
+                    let hash = id_expr.words[1] as u32;
+                    *noun = Some(
+                        e3d_attlib::db1_dehash(hash)
+                            .unwrap_or_else(|| panic!("noun hash {hash} 反查不出名字")),
+                    );
                 }
                 ScoselExpr::StrEq(lhs, rhs)
                 | ScoselExpr::Or(lhs, rhs)
@@ -10416,8 +10911,12 @@ mod tests {
         walk(&rule.filter, &mut attr, &mut texts, &mut op);
         let mut noun = None;
         find_noun(&rule.filter, &mut noun);
+        let noun = noun.unwrap_or_else(|| {
+            e3d_attlib::db1_dehash(rule.class_noun)
+                .unwrap_or_else(|| panic!("class_noun hash {} 反查不出名字", rule.class_noun))
+        });
         (
-            noun.expect("样本里应带 noun 限定"),
+            noun,
             attr.expect("样本里应带属性引用"),
             op.expect("样本里应带比较算子"),
             texts,

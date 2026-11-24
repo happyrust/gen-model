@@ -611,9 +611,10 @@ mod tests {
         }
     }
 
-    /// 同一窗口里同一台设备下两棵被删的子树（两个 SUBE 各带一个几何体），清理按顶端逐条走，
-    /// 第一条的墓碑按生成根（EQUI）删几何，第二棵子树的行跟着没了。只按请求节点找，第一条只找回
-    /// 自己的子件；连根一起找，两棵子树的已删子件在第一条就都找回来、一起清房间边，根下的活构件不动。
+    /// 同一窗口里同一个生成根下两棵被删的子树（没删的 STRU 下两个 FRMW 各带一块 PANE，增量套件 G06），
+    /// 清理按顶端逐条走，两条都解到 STRU，第一条的墓碑按 STRU 整根删几何，第二棵子树的行跟着没了。
+    /// 只按请求节点找，第一条只找回自己的子件；连根一起找，两棵子树的已删子件在第一条就都找回来、
+    /// 一起清房间边，根下的活构件不动。EQUI 下删 SUBE 不走这条路：EQUI 是交付单元，删成员是整根重生成。
     #[tokio::test]
     async fn deleted_members_under_the_generation_root_cover_sibling_subtrees() {
         let db = mem_db().await;
@@ -622,11 +623,11 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        let equi = "24383/72000";
-        let sube_a = "24383/72001";
-        let box_a = "24383/72002";
-        let sube_b = "24383/72003";
-        let box_b = "24383/72004";
+        let stru = "24383/72000";
+        let frmw_a = "24383/72001";
+        let pane_a = "24383/72002";
+        let frmw_b = "24383/72003";
+        let pane_b = "24383/72004";
         let live = "24383/72005";
         let anc = |chain: &[&str]| {
             chain
@@ -652,29 +653,29 @@ mod tests {
                 {{ id: room_relate:24383_10_24383_72004, in: pe:24383_10, out: pe:24383_72004, room_num: 'R1' }},
                 {{ id: room_relate:24383_10_24383_72005, in: pe:24383_10, out: pe:24383_72005, room_num: 'R1' }}
             ] RETURN NONE;",
-            anc(&[box_a, sube_a, equi]),
-            anc(&[box_b, sube_b, equi]),
-            anc(&[live, equi]),
+            anc(&[pane_a, frmw_a, stru]),
+            anc(&[pane_b, frmw_b, stru]),
+            anc(&[live, stru]),
         );
         db.query(setup).await.unwrap().check().unwrap();
         let sorted = |mut refnos: Vec<RefnoEnum>| {
             refnos.sort_by_key(RefnoEnum::to_string);
             refnos
         };
-        let first = RefnoEnum::from(sube_a);
-        let root = RefnoEnum::from(equi);
+        let first = RefnoEnum::from(frmw_a);
+        let root = RefnoEnum::from(stru);
 
         let own = deleted_geometry_members_under_on(&db, &[first])
             .await
             .unwrap();
-        assert_eq!(own, vec![RefnoEnum::from(box_a)]);
+        assert_eq!(own, vec![RefnoEnum::from(pane_a)]);
 
         let found = deleted_geometry_members_under_on(&db, &[root, first, root])
             .await
             .unwrap();
         assert_eq!(
             sorted(found.clone()),
-            sorted(vec![RefnoEnum::from(box_a), RefnoEnum::from(box_b)])
+            sorted(vec![RefnoEnum::from(pane_a), RefnoEnum::from(pane_b)])
         );
 
         let keys = std::iter::once(first)

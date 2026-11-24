@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     FusedCompare, RunInput, RunSpec, RvmCounts, RvmMismatch, RvmVerdict, driver_with_grace,
     evidence_text, export_e3d, export_macro, generate_ours_scoped, prepare_connection, redact,
-    resolve_node, tail, verdict_message,
+    resolve_node, tail, verdict_message, verdict_message_with_root,
 };
 use crate::data_interface::direct_tree::DirectTreeService;
 
@@ -225,16 +225,9 @@ pub struct BatchOutcome {
 
 /// 库里的批次编号：产物目录最后两级路径（`rvm-check-batch/20261107-full`），续跑同一目录就是同一批。
 pub fn batch_id_for(out_root: &Path) -> String {
-    let mut parts: Vec<String> = out_root
-        .components()
-        .rev()
-        .take(2)
-        .filter_map(|component| match component {
-            std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect();
-    parts.reverse();
+    let mut parts = crate::data_interface::project_paths::logical_components(out_root);
+    let start = parts.len().saturating_sub(2);
+    parts = parts.split_off(start);
     if parts.is_empty() {
         out_root.display().to_string()
     } else {
@@ -427,6 +420,11 @@ pub struct RootRecord {
     pub resumed: bool,
     #[serde(default)]
     pub export: Option<StageRecord>,
+    /// 单独补导成功时记下是按 `refno` 还是按 `name`（GitHub #162）。
+    /// 批量会话一次导出（`batch`）、复用旧基准（`reuse`）不写这一格，普通 `run.json` 与加它之前逐字节相同。
+    /// 入库运行行的 `e3d_export_by` 优先用这一格；老记录没有它时仍从阶段 `exit` 取。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e3d_export_by: Option<String>,
     #[serde(default, rename = "gen")]
     pub generate: Option<StageRecord>,
     #[serde(default)]
@@ -1637,6 +1635,7 @@ impl RootRecord {
             message: String::new(),
             resumed: false,
             export: None,
+            e3d_export_by: None,
             generate: None,
             compare: None,
             counts: None,
@@ -1768,10 +1767,11 @@ impl RootRecord {
                 self.mismatches_all.clone()
             },
             centreline_only_baseline: self.centreline_names.clone(),
-            e3d_export_by: self
-                .export
-                .as_ref()
-                .and_then(|e| e.exit.as_str().map(str::to_string)),
+            e3d_export_by: self.e3d_export_by.clone().or_else(|| {
+                self.export
+                    .as_ref()
+                    .and_then(|stage| stage.exit.as_str().map(str::to_string))
+            }),
             seconds: StageSeconds {
                 resolve: 0.0,
                 generate: seconds(&self.generate),
@@ -1880,6 +1880,22 @@ fn place_baseline_from_dir(dir: &Path, job: &RootJob, started: Instant) -> Expor
 /// （`output/rvm-check-batch/20261108-e3d21-full` 那一路是 `batch_id_for`，这里按库取）。
 fn batch_id_of_export(tag: &str) -> String {
     format!("{}-{tag}", chrono::Local::now().format("%Y%m%d"))
+}
+
+/// 单独补导成功时，把 `refno` / `name` 写到运行记录上（GitHub #162）。
+///
+/// 以前这一次是按名字导的，只写在阶段记录的 `exit` 里。`run.json` 与入库运行行要能直接看见。
+/// 批量会话一次导出是 `batch`，复用旧文件是 `reuse`，都不写这一格。
+fn stamp_export_method(record: &mut RootRecord) {
+    let Some(method) = record
+        .export
+        .as_ref()
+        .and_then(|stage| stage.exit.as_str())
+        .filter(|method| *method == "name" || *method == "refno")
+    else {
+        return;
+    };
+    record.e3d_export_by = Some(method.to_string());
 }
 
 /// 导出线程：每个库一次 TTY 会话导全部根；没落出来的根再单独补导。
@@ -2082,6 +2098,7 @@ fn process_root(
         let fused = if opts.fused_compare {
             let outcome = board.wait(index);
             record.export = Some(outcome.record().clone());
+            stamp_export_method(&mut record);
             export_seen = true;
             match fused_from(&outcome, job, opts) {
                 Ok(fused) => {
@@ -2182,6 +2199,7 @@ fn process_root(
     if opts.stage != Stage::Generate && !export_seen {
         let outcome = board.wait(index);
         record.export = Some(outcome.record().clone());
+        stamp_export_method(&mut record);
         if let ExportOutcome::Missing(export) = &outcome
             && record.status.is_empty()
         {
@@ -2273,7 +2291,11 @@ fn process_root(
                 .mismatch();
             }
             let verdict = judgement.verdict;
-            record.message = verdict_message(verdict, &judgement.counts);
+            record.message = verdict_message_with_root(
+                verdict,
+                &judgement.counts,
+                judgement.root_name_mismatch.as_deref(),
+            );
             record.status = match verdict {
                 RvmVerdict::Pass if judgement.counts.both == 0 => status::EMPTY,
                 RvmVerdict::Pass => status::PASS,
@@ -4103,6 +4125,64 @@ mod tests {
         assert_eq!(rows[0].root_refno.as_deref(), Some("9304/2"));
     }
 
+    /// GitHub #162：按名字补导成功要写进 `run.json` 和入库运行行，不能只埋在阶段 `exit` 里。
+    /// 批量会话一次导出（`batch`）不多这一格。没有这一格的老 `run.json` 仍从 `exit` 入库。
+    #[test]
+    fn a_named_export_is_recorded_on_the_run_and_in_run_json() {
+        let spec = run_spec();
+        let mut named = RootRecord::new(&zone_job("23727/2", "15516/2"));
+        named.export = Some(StageRecord::new(
+            "name",
+            Instant::now(),
+            "批量会话里没落出文件，单独补导成功",
+        ));
+        stamp_export_method(&mut named);
+        let json = serde_json::to_value(&named).unwrap();
+        assert_eq!(json["export"]["exit"], "name");
+        assert_eq!(json["e3d_export_by"], "name");
+        let facts = named.run_facts("b", &spec);
+        let (row, _) = super::super::store::build_rows(&facts);
+        assert_eq!(row.e3d_export_by.as_deref(), Some("name"));
+
+        let mut by_refno = RootRecord::new(&zone_job("23727/21", "15516/2"));
+        by_refno.export = Some(StageRecord::new("refno", Instant::now(), "单独补导成功"));
+        stamp_export_method(&mut by_refno);
+        assert_eq!(
+            serde_json::to_value(&by_refno).unwrap()["e3d_export_by"],
+            "refno"
+        );
+        assert_eq!(
+            by_refno.run_facts("b", &spec).e3d_export_by.as_deref(),
+            Some("refno")
+        );
+
+        let mut batch = RootRecord::new(&zone_job("23727/76", "15516/2"));
+        batch.export = Some(StageRecord::new("batch", Instant::now(), ""));
+        stamp_export_method(&mut batch);
+        let batch_json = serde_json::to_value(&batch).unwrap();
+        assert!(
+            batch_json.get("e3d_export_by").is_none(),
+            "一次会话导出成功不多这一格: {batch_json}"
+        );
+        assert_eq!(
+            batch.run_facts("b", &spec).e3d_export_by.as_deref(),
+            Some("batch"),
+            "老路径仍从阶段 exit 入库"
+        );
+
+        let mut old = named.clone();
+        old.e3d_export_by = None;
+        let mut value = serde_json::to_value(&old).unwrap();
+        value.as_object_mut().unwrap().remove("e3d_export_by");
+        let restored: RootRecord = serde_json::from_value(value).unwrap();
+        assert!(restored.e3d_export_by.is_none());
+        assert_eq!(
+            restored.run_facts("b", &spec).e3d_export_by.as_deref(),
+            Some("name"),
+            "没有这一格的老 run.json 仍从 exit 认出按名字导的"
+        );
+    }
+
     /// 续跑补入库要全量的差异清单：`run.json` 里那份截断过时，读文件比对的作业从 `compare.json` 重判，
     /// 生成即比对的作业读它留下的 `judgement.json`（两个都在时用后者）；清单本来就全的不去读大文件。
     #[test]
@@ -4144,6 +4224,7 @@ mod tests {
             counts: RvmCounts::default(),
             mismatches: vec![off("/A"), off("/B")],
             centreline_only_baseline: vec!["SNOD 1 of SCTN /S".to_string()],
+            root_name_mismatch: None,
         };
         std::fs::write(
             dir.join("judgement.json"),

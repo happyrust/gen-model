@@ -4,13 +4,19 @@
 $script:InitSaid = New-Object System.Collections.ArrayList
 $script:InitSleeps = 0
 $script:InitPosted = New-Object System.Collections.ArrayList
+$script:InitPostSeq = New-Object System.Collections.ArrayList
 $script:InitRequested = $false
 $script:InitReply = '{"enqueued":[],"warnings":[]}'
 $script:InitDbnums = @()          # 库列表里有哪些库
+$script:InitAlreadyReady = @()    # 请求之前就已经是「已初始化」的库
 $script:InitBecomeReady = @()     # 请求发出之后，这些库变成「已初始化」
+$script:InitServiceHealthBody = '{"status":"ok"}'
+$script:InitResumeOk = $true
+$script:InitPauseOk = $true
+$script:InitExecuteOk = $true
 function Say([string]$Text = '', [string]$Color = '') { [void]$script:InitSaid.Add($Text) }
 function Start-Sleep { param([double]$Milliseconds = 0, [double]$Seconds = 0) $script:InitSleeps += 1 }
-function Test-ServiceHealth($Cfg, [string]$Name) { return @{ Ok = $true; Json = (ConvertFrom-JsonSafe '{"status":"ok"}') } }
+function Test-ServiceHealth($Cfg, [string]$Name) { return @{ Ok = $true; Json = (ConvertFrom-JsonSafe $script:InitServiceHealthBody) } }
 function Test-BackendIdle($Cfg) { return $true }
 function Get-FailedInitTasks($Cfg, [int[]]$Dbnums, [datetime]$Since) { return @() }
 function Test-RecordedProcess($Cfg, [string]$Name, $Record) { return @{ Alive = $true; Ours = $true; Unreadable = $false; Why = ''; Proc = $null } }
@@ -19,7 +25,7 @@ function Get-ServiceNames($Cfg) { return , @('database', 'backend') }
 function Get-DbnumRows($Cfg) {
     $rows = @()
     foreach ($db in $script:InitDbnums) {
-        $ready = ($script:InitRequested -and $script:InitBecomeReady -contains $db)
+        $ready = ($script:InitAlreadyReady -contains $db) -or ($script:InitRequested -and $script:InitBecomeReady -contains $db)
         $rows += [pscustomobject]@{ dbnum = $db; db_type = 'DESI'; initialized = $ready; applied_sesno = 57; file_latest_sesno = 57; model_verdict = 'in_sync'; model_source = 'database' }
     }
     return $rows
@@ -33,16 +39,42 @@ function Invoke-StackHttp([string]$Method, [string]$Url, [string]$BodyJson = '',
         if ($null -ne $script:InitHealthQueue -and $script:InitHealthQueue.Count -gt 0) { $body = [string]$script:InitHealthQueue.Dequeue() }
         return @{ Ok = $true; Status = 200; Body = $body; Bytes = $body.Length; Error = '' }
     }
-    if ($Method -eq 'POST') { [void]$script:InitPosted.Add($BodyJson); $script:InitRequested = $true }
+    if ($Method -eq 'POST' -and $Url -match '/api/v1/queue/resume') {
+        [void]$script:InitPostSeq.Add('resume')
+        if (-not $script:InitResumeOk) {
+            return @{ Ok = $false; Status = 500; Body = 'resume denied'; Bytes = 13; Error = 'HTTP 500' }
+        }
+        return @{ Ok = $true; Status = 200; Body = '{"paused":false}'; Bytes = 16; Error = '' }
+    }
+    if ($Method -eq 'POST' -and $Url -match '/api/v1/queue/pause') {
+        [void]$script:InitPostSeq.Add('pause')
+        if (-not $script:InitPauseOk) {
+            return @{ Ok = $false; Status = 500; Body = 'pause denied'; Bytes = 12; Error = 'HTTP 500' }
+        }
+        return @{ Ok = $true; Status = 200; Body = '{"paused":true}'; Bytes = 15; Error = '' }
+    }
+    if ($Method -eq 'POST') {
+        [void]$script:InitPostSeq.Add('execute')
+        [void]$script:InitPosted.Add($BodyJson)
+        if (-not $script:InitExecuteOk) {
+            return @{ Ok = $false; Status = 500; Body = 'execute failed'; Bytes = 14; Error = 'HTTP 500' }
+        }
+        $script:InitRequested = $true
+    }
     return @{ Ok = $true; Status = 200; Body = $script:InitReply; Bytes = $script:InitReply.Length; Error = '' }
 }
 $initCfg = @{ Guard = @{ ProtectPorts = @() }; Backend = @{ Port = 51022 }; Project = @{ Name = 'Sample' }; Timeouts = @{ InitSec = 600 } }
 $initState = @{ backend = @{ pid = 400; log = 'backend.log' } }
 function Reset-Init {
-    $script:InitSaid.Clear(); $script:InitPosted.Clear()
+    $script:InitSaid.Clear(); $script:InitPosted.Clear(); $script:InitPostSeq.Clear()
     $script:InitSleeps = 0; $script:InitRequested = $false
+    $script:InitAlreadyReady = @()
+    $script:InitServiceHealthBody = '{"status":"ok"}'
     $script:InitHealthBody = '{"status":"ok"}'
     $script:InitHealthQueue = $null
+    $script:InitResumeOk = $true
+    $script:InitPauseOk = $true
+    $script:InitExecuteOk = $true
     $script:StackRoomDebtWaitSec = $null
 }
 function New-HealthQueue([string[]]$Bodies) {
@@ -215,4 +247,89 @@ Test '房间归属的欠账一直在：说出来，不把库初始化说成失�
     Invoke-Init $initCfg $initState @(7352) -AllowDegradedRooms
     Assert-Match (Get-InitSaid) '✓ 初始化完成' '库本身做完了'
     Assert-Match (Get-InitSaid) '仍在欠账里：7352' '点了还欠着的库号'
+}
+
+Test '队列处于暂停状态（部署面板默认站点）：先临时恢复出队，初始化完成后自动暂停回去' {
+    Reset-Init
+    $script:InitDbnums = @(7352)
+    $script:InitBecomeReady = @(7352)
+    $script:InitReply = '{"enqueued":[{"dbnum":7352}],"warnings":[]}'
+    $pausedHealth = '{"status":"ok","queue_paused":true,"room_build":{"resident":{"status":"ready","generation":"gen-a","rooms":6,"registered_panels":6,"panels_ready":6,"problems":[]}}}'
+    $script:InitServiceHealthBody = $pausedHealth
+    $script:InitHealthBody = $pausedHealth
+    Invoke-Init $initCfg $initState @(7352)
+    Assert-Equal @('resume', 'execute', 'pause') @($script:InitPostSeq) '顺序必须是：先 resume，再 execute，最后 pause'
+    Assert-Equal 1 @($script:InitPosted).Count '发了一次初始化请求'
+    Assert-Match (Get-InitSaid) '先临时恢复出队，初始化完成后再暂停回去' '说明了临时恢复'
+    Assert-Match (Get-InitSaid) '✓ 初始化完成' '初始化做完了'
+    Assert-Match (Get-InitSaid) '后端任务队列已暂停回去' '结束后暂停回去了'
+}
+
+Test '队列暂停时初始化出错或全部跳过：退出前仍经 finally 把队列暂停回去' {
+    $pausedHealth = '{"status":"ok","queue_paused":true}'
+
+    # 场景 A：POST /api/v1/update/execute 返回失败
+    Reset-Init
+    $script:InitDbnums = @(7352)
+    $script:InitServiceHealthBody = $pausedHealth
+    $script:InitHealthBody = $pausedHealth
+    $script:InitExecuteOk = $false
+    Assert-StackError { Invoke-Init $initCfg $initState @(7352) } 4 '后端没有接受初始化请求' '初始化请求失败' | Out-Null
+    Assert-Equal @('resume', 'execute', 'pause') @($script:InitPostSeq) '初始化失败也要把队列暂停回去'
+
+    # 场景 B：所有点名的库都被后端跳过，提前 return
+    Reset-Init
+    $script:InitDbnums = @(6003)
+    $script:InitServiceHealthBody = $pausedHealth
+    $script:InitHealthBody = $pausedHealth
+    $script:InitReply = '{"enqueued":[],"warnings":["' + $noFile + '"]}'
+    Invoke-Init $initCfg $initState @(6003)
+    Assert-Equal @('resume', 'execute', 'pause') @($script:InitPostSeq) '全部跳过提前 return 也要把队列暂停回去'
+}
+
+Test '队列暂停但临时恢复接口失败：立停且不发初始化请求，也不再调用暂停' {
+    Reset-Init
+    $script:InitDbnums = @(7352)
+    $script:InitServiceHealthBody = '{"status":"ok","queue_paused":true}'
+    $script:InitHealthBody = '{"status":"ok","queue_paused":true}'
+    $script:InitResumeOk = $false
+    Assert-StackError { Invoke-Init $initCfg $initState @(7352) } 4 '临时恢复出队失败' '立停并指明原因' | Out-Null
+    Assert-Equal @('resume') @($script:InitPostSeq) '只试了 resume，没有发 execute 也没有发 pause'
+    Assert-Equal 0 @($script:InitPosted).Count '没有把批次排进已暂停的队列'
+}
+
+Test '队列未暂停（含部署面板已先恢复、或房间等待期间被恢复）：不发 resume 也不发 pause' {
+    # 场景 A：queue_paused=false
+    Reset-Init
+    $script:InitDbnums = @(7352)
+    $script:InitBecomeReady = @(7352)
+    $script:InitReply = '{"enqueued":[{"dbnum":7352}],"warnings":[]}'
+    $script:InitServiceHealthBody = '{"status":"ok","queue_paused":false}'
+    $script:InitHealthBody = '{"status":"ok","queue_paused":false}'
+    Invoke-Init $initCfg $initState @(7352)
+    Assert-Equal @('execute') @($script:InitPostSeq) '队列开着时不碰 resume/pause'
+
+    # 场景 B：开始时暂停，但等房间就绪后已经变成 queue_paused=false（以最新状态为准）
+    Reset-Init
+    $script:InitDbnums = @(7352)
+    $script:InitBecomeReady = @(7352)
+    $script:InitReply = '{"enqueued":[{"dbnum":7352}],"warnings":[]}'
+    $script:InitServiceHealthBody = '{"status":"ok","queue_paused":true}'
+    $loadingPaused = '{"status":"ok","queue_paused":true,"room_build":{"resident":{"status":"loading","phase":"spatial-tree","rooms":0,"registered_panels":0,"panels_ready":0,"problems":[],"progress":{"phase":"spatial-tree","edge_recompute_in_flight":false}}}}'
+    $readyUnpaused = '{"status":"ok","queue_paused":false,"room_build":{"resident":{"status":"ready","generation":"gen-a","rooms":6,"registered_panels":6,"panels_ready":6,"problems":[]}}}'
+    $script:InitHealthQueue = New-HealthQueue @($loadingPaused, $readyUnpaused)
+    $script:InitHealthBody = $readyUnpaused
+    Invoke-Init $initCfg $initState @(7352)
+    Assert-Equal @('execute') @($script:InitPostSeq) '房间就绪时队列已恢复，就不再重复 resume/pause'
+}
+
+Test '点名的库都已初始化：即便队列暂停也不碰队列开关' {
+    Reset-Init
+    $script:InitDbnums = @(7352)
+    $script:InitAlreadyReady = @(7352)
+    $script:InitServiceHealthBody = '{"status":"ok","queue_paused":true}'
+    $script:InitHealthBody = '{"status":"ok","queue_paused":true}'
+    Invoke-Init $initCfg $initState @(7352)
+    Assert-Equal 0 @($script:InitPostSeq).Count '不需要初始化时不发任何队列或执行请求'
+    Assert-Match (Get-InitSaid) '都已经初始化过了，不重复做' '直接确认完成'
 }

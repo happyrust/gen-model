@@ -11,8 +11,9 @@
 //!
 //! 判断开之后，有界包装 [`on_link`] 与写入 lane 都给出 [`LinkLost`]；认它只用 [`is_link_lost`]。
 
+use std::collections::VecDeque;
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use aios_core::SUL_DB;
@@ -25,13 +26,18 @@ use crate::options::StoreMode;
 
 /// 探活间隔。
 pub const PROBE_EVERY: Duration = Duration::from_secs(5);
-/// 一次探活的期限，过了就算这一次没回。
-pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// 常驻探活一次的期限，过了就算这一次没回。要盖得住同机满负载时库自己卡的那几秒（T004 实测 2 – 4 秒）；
+/// 短于 [`PROBE_EVERY`]：断着时每次都等满期限，长了判断开就跟着慢。
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+/// `/health` 现场探活一次的期限。部署面板等 `/health` 5 秒，库断时整个 `/health` 得在那之前回来。
+pub const LIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// 连续几次没回判断开。
 pub const DOWN_AFTER: u32 = 3;
 /// 恢复后过多久放行新任务。不能短于写入 lane 单笔事务期限的上限：重连后才执行的迟到写入
 /// 可能正是一笔大事务。
 pub const SETTLE: Duration = Duration::from_secs(180);
+/// `/health` 上留最近这么多次回了的探活耗时（每 [`PROBE_EVERY`] 一次，约一小时）。
+const PROBE_TIMES_KEPT: usize = 720;
 
 /// 一个时刻。判定与落定只看单调时钟，墙上时钟只给人看。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,13 +289,14 @@ pub async fn on_link<T>(
     }
 }
 
-/// 探一次：`RETURN 1;`，以 [`PROBE_TIMEOUT`] 为限。库答了就算回来，语句结果不看。
-pub async fn probe_once(db: &Surreal<Any>) -> Result<Duration, ProbeMiss> {
+/// 探一次：`RETURN 1;`，以 `within` 为限（常驻探活用 [`PROBE_TIMEOUT`]，`/health` 用 [`LIVE_PROBE_TIMEOUT`]）。
+/// 库答了就算回来，语句结果不看。
+pub async fn probe_once(db: &Surreal<Any>, within: Duration) -> Result<Duration, ProbeMiss> {
     let started = Instant::now();
-    match tokio::time::timeout(PROBE_TIMEOUT, db.query("RETURN 1;")).await {
+    match tokio::time::timeout(within, db.query("RETURN 1;")).await {
         Ok(Ok(_)) => Ok(started.elapsed()),
         Ok(Err(error)) => Err(ProbeMiss::Failed(error.to_string())),
-        Err(_) => Err(ProbeMiss::TimedOut(PROBE_TIMEOUT)),
+        Err(_) => Err(ProbeMiss::TimedOut(within)),
     }
 }
 
@@ -370,12 +377,57 @@ fn report_transition(prev: &LinkStatus, next: &LinkStatus, settle: Duration) {
     }
 }
 
-async fn run_probe(tx: watch::Sender<LinkStatus>) {
+/// 常驻探活的耗时：回了的留最近 [`PROBE_TIMES_KEPT`] 次，没回的只计数。只给人看、不进判定，
+/// 拿它核对 [`PROBE_TIMEOUT`] 与 [`DOWN_AFTER`] 留的余量。
+#[derive(Debug, Default)]
+struct ProbeTimes {
+    answered: VecDeque<Duration>,
+    missed: u64,
+}
+
+impl ProbeTimes {
+    fn record(&mut self, probe: &Result<Duration, ProbeMiss>) {
+        match probe {
+            Ok(took) => {
+                if self.answered.len() == PROBE_TIMES_KEPT {
+                    self.answered.pop_front();
+                }
+                self.answered.push_back(*took);
+            }
+            Err(_) => self.missed += 1,
+        }
+    }
+
+    /// 毫秒、一位小数：留着的几次的中位、p99、最大与最近一次；`missed` 从进程起来算。
+    fn view(&self) -> serde_json::Value {
+        let ms = |took: Duration| (took.as_secs_f64() * 10_000.0).round() / 10.0;
+        let mut sorted: Vec<Duration> = self.answered.iter().copied().collect();
+        sorted.sort_unstable();
+        let rank = |q: f64| {
+            let n = sorted.len();
+            (n > 0).then(|| ms(sorted[((q * n as f64).ceil() as usize).clamp(1, n) - 1]))
+        };
+        serde_json::json!({
+            "count": sorted.len(),
+            "p50": rank(0.5),
+            "p99": rank(0.99),
+            "max": sorted.last().copied().map(ms),
+            "last": self.answered.back().copied().map(ms),
+            "missed": self.missed,
+        })
+    }
+}
+
+async fn run_probe(tx: watch::Sender<LinkStatus>, times: Arc<Mutex<ProbeTimes>>) {
     let mut ticker = tokio::time::interval(PROBE_EVERY);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
-        let probe = probe_once(&SUL_DB).await;
+        let probe = probe_once(&SUL_DB, PROBE_TIMEOUT).await;
+        times
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .record(&probe);
         let prev = tx.borrow().clone();
         let next = judge(&prev, &probe, Stamp::now(), DOWN_AFTER);
         report_transition(&prev, &next, SETTLE);
@@ -394,6 +446,7 @@ fn needs_probe(mode: StoreMode) -> bool {
 pub struct LinkHandle {
     rx: watch::Receiver<LinkStatus>,
     settle: Duration,
+    times: Arc<Mutex<ProbeTimes>>,
 }
 
 impl LinkHandle {
@@ -406,7 +459,11 @@ impl LinkHandle {
     /// 状态永远不变的句柄：发送端当场丢掉，读得到最后的值，等变化永远等不到。
     fn fixed(status: LinkStatus) -> Self {
         let (_, rx) = watch::channel(status);
-        Self { rx, settle: SETTLE }
+        Self {
+            rx,
+            settle: SETTLE,
+            times: Arc::default(),
+        }
     }
 
     pub fn current(&self) -> LinkStatus {
@@ -464,14 +521,21 @@ impl LinkHandle {
 
     /// `/health` 的 `sul_db.link` 一格，和库连接算不算降级：常驻探活判断开才算。还没探到时由那一次
     /// 现场探活说，恢复后还没落定只在 `settled` 上说。两样取自同一份状态，一次应答里对得上。
+    /// `probe_ms` 是常驻探活最近的耗时（见 `ProbeTimes`）。
     pub fn health_view(&self) -> (serde_json::Value, bool) {
         let status = self.current();
+        let probe_ms = self
+            .times
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .view();
         let view = serde_json::json!({
             "state": status.kind.as_str(),
             "since": status.since.map(|at| at.wall.to_rfc3339()),
             "misses": status.misses,
             "last_ok_at": status.last_ok_at.map(|at| at.wall.to_rfc3339()),
             "settled": status.is_settled(Instant::now(), self.settle),
+            "probe_ms": probe_ms,
         });
         (view, status.kind == LinkKind::Down)
     }
@@ -486,7 +550,12 @@ impl LinkHandle {
     #[cfg(test)]
     pub(crate) fn manual(settle: Duration) -> (Self, ManualLink) {
         let (tx, rx) = watch::channel(LinkStatus::unknown());
-        (Self { rx, settle }, ManualLink { tx })
+        let link = Self {
+            rx,
+            settle,
+            times: Arc::default(),
+        };
+        (link, ManualLink { tx })
     }
 }
 
@@ -503,6 +572,8 @@ fn start_process_link() -> LinkHandle {
         return LinkHandle::fixed(LinkStatus::always_up());
     }
     let (tx, rx) = watch::channel(LinkStatus::unknown());
+    let times = Arc::<Mutex<ProbeTimes>>::default();
+    let recorder = Arc::clone(&times);
     let started = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -510,11 +581,15 @@ fn start_process_link() -> LinkHandle {
         .and_then(|runtime| {
             std::thread::Builder::new()
                 .name("sul-db-link".to_string())
-                .spawn(move || runtime.block_on(run_probe(tx)))
+                .spawn(move || runtime.block_on(run_probe(tx, recorder)))
                 .map_err(anyhow::Error::from)
         });
     match started {
-        Ok(_) => LinkHandle { rx, settle: SETTLE },
+        Ok(_) => LinkHandle {
+            rx,
+            settle: SETTLE,
+            times,
+        },
         Err(error) => {
             log::error!("库连接探活起不来，按连着处理（断开时不会提前失败）：{error:#}");
             LinkHandle::fixed(LinkStatus::always_up())
@@ -799,6 +874,11 @@ mod tests {
     }
 
     #[test]
+    fn a_probe_ends_before_the_next_one_is_due() {
+        assert!(PROBE_TIMEOUT < PROBE_EVERY);
+    }
+
+    #[test]
     fn only_durable_stores_are_probed() {
         assert!(!needs_probe(StoreMode::Mem));
         assert!(needs_probe(StoreMode::RocksDb));
@@ -807,8 +887,12 @@ mod tests {
     #[test]
     fn miss_texts_match_the_health_probe_wording() {
         assert_eq!(
-            ProbeMiss::TimedOut(PROBE_TIMEOUT).to_string(),
+            ProbeMiss::TimedOut(LIVE_PROBE_TIMEOUT).to_string(),
             "超过 2 秒未响应"
+        );
+        assert_eq!(
+            ProbeMiss::TimedOut(PROBE_TIMEOUT).to_string(),
+            "超过 4 秒未响应"
         );
         assert_eq!(
             ProbeMiss::Failed("connection reset".to_string()).to_string(),
@@ -822,7 +906,7 @@ mod tests {
             .await
             .expect("mem://");
         db.use_ns("probe").use_db("probe").await.expect("ns/db");
-        assert!(probe_once(&db).await.is_ok());
+        assert!(probe_once(&db, PROBE_TIMEOUT).await.is_ok());
     }
 
     async fn let_tasks_run() {
@@ -905,6 +989,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn probe_times_keep_the_recent_answers_and_count_misses() {
+        let mut times = ProbeTimes::default();
+        let view = times.view();
+        assert_eq!(view["count"], 0);
+        assert!(view["p50"].is_null() && view["max"].is_null() && view["last"].is_null());
+
+        for ms in [4, 1, 3, 2] {
+            times.record(&Ok(Duration::from_millis(ms)));
+        }
+        times.record(&miss());
+        times.record(&Ok(Duration::from_micros(1_240)));
+        let view = times.view();
+        assert_eq!(view["count"], 5);
+        assert_eq!(view["p50"], 2.0);
+        assert_eq!(view["p99"], 4.0);
+        assert_eq!(view["max"], 4.0);
+        assert_eq!(view["last"], 1.2);
+        assert_eq!(view["missed"], 1);
+
+        for _ in 0..PROBE_TIMES_KEPT {
+            times.record(&Ok(Duration::from_millis(7)));
+        }
+        let view = times.view();
+        assert_eq!(view["count"], PROBE_TIMES_KEPT);
+        assert_eq!(view["max"], 7.0, "早先那几次已被挤出去");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn health_view_carries_the_link_fields() {
         let (link, manual) = LinkHandle::manual(SETTLE);
@@ -919,6 +1031,7 @@ mod tests {
         assert_eq!(view["misses"], 1);
         assert_eq!(view["settled"], false);
         assert!(view["since"].is_null());
+        assert_eq!(view["probe_ms"]["count"], 0);
         assert!(!down, "还没探到不算降级，由现场探活说");
 
         manual.down();

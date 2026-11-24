@@ -36,7 +36,7 @@ use crate::http;
 use crate::model::{
     BackendHealth, BackendJobs, DbnumRow, DiskInfo, DoctorProblem, DoctorReport, DriftItem, FailureRow, Guard, HistorySeed, JobKind,
     LockInfo, MetricSample, ProcMetric, ProjectForm, ProjectInfo, QueueRow, QueueState, ReasonCode, ServiceSnap, StackSnapshot, Svc,
-    SvcState, Urls,
+    SvcState, SvcWatch, Urls, WatchRestart, WatchResult, WatchState, Watchdog,
 };
 
 /// 缺省退避（秒，设计 3.4）：第 1 次、第 2 次失败之后，以后都按最后一格。
@@ -111,6 +111,9 @@ pub struct AgentClientOptions {
     pub host: String,
     pub port: u16,
     pub token: Token,
+    /// 可选账号密码：有且 token 为空（或遇到 401）时自动调 `POST /v1/auth/login` 换取会话令牌。
+    pub username: Option<String>,
+    pub password: Option<Token>,
     /// 要拉哪些日志来源。缺省四个服务 + `job`（stack 命令的输出和代理里业务流程的说明）；
     /// `stack` 的内容和 `job` 重复，`agent` 是代理自己的日志，都不默认拉。
     pub log_sources: Vec<LogSourceName>,
@@ -124,6 +127,8 @@ impl AgentClientOptions {
             host: host.into(),
             port,
             token,
+            username: None,
+            password: None,
             log_sources: vec![
                 LogSourceName::Database,
                 LogSourceName::Backend,
@@ -138,6 +143,15 @@ impl AgentClientOptions {
     /// 本机模式（R5）：127.0.0.1 上的代理，端口和令牌来自 [`ensure_local_agent`]。
     pub fn local(agent: &LocalAgent) -> Self {
         Self::new("本机", "127.0.0.1", agent.port, agent.token.clone())
+    }
+
+    pub fn with_credentials(mut self, username: impl Into<String>, password: Token) -> Self {
+        let u = username.into().trim().to_string();
+        if !u.is_empty() && !password.0.is_empty() {
+            self.username = Some(u);
+            self.password = Some(password);
+        }
+        self
     }
 }
 
@@ -292,7 +306,15 @@ pub struct AgentClient {
 impl AgentClient {
     pub fn new(opts: AgentClientOptions) -> Self {
         let display_name = opts.name.clone();
-        let link = Link { name: opts.name, host: opts.host, port: opts.port, token: opts.token, client: client_id() };
+        let link = Link {
+            name: opts.name,
+            host: opts.host,
+            port: opts.port,
+            token: Mutex::new(opts.token),
+            username: opts.username,
+            password: opts.password,
+            client: client_id(),
+        };
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let shared = Arc::new(Shared::new(display_name, opts.log_sources));
         Self {
@@ -384,10 +406,54 @@ impl Drop for AgentClient {
     }
 }
 
+/// 使用账号密码登录代理（`POST /v1/auth/login`），返回会话令牌。
+pub fn login(host: &str, port: u16, username: &str, password: &str) -> Result<Token, ConnState> {
+    let link = Link {
+        name: String::new(),
+        host: host.to_string(),
+        port,
+        token: Mutex::new(Token::new("")),
+        username: None,
+        password: None,
+        client: client_id(),
+    };
+    let target = link.target().map_err(|reason| ConnState::Unreachable { reason })?;
+    let body = proto::encode(&proto::LoginRequest { username: username.trim().to_string(), password: password.to_string() });
+    let headers = [(proto::HEADER_CLIENT, link.client.clone())];
+    match http::request_to("POST", target, port, proto::paths::AUTH_LOGIN, Some(&body), &headers, SHORT) {
+        Ok(r) if r.ok() => {
+            let res: proto::LoginResponse = proto::decode(&r.body).map_err(|why| ConnState::Unreachable { reason: why })?;
+            Ok(Token::new(res.token))
+        }
+        Ok(r) if r.status == 401 => Err(ConnState::Unauthorized),
+        Ok(r) => Err(ConnState::Unreachable { reason: format!("/v1/auth/login 回 HTTP {}", r.status) }),
+        Err(e) => Err(ConnState::Unreachable { reason: format!("{e:#}") }),
+    }
+}
+
+/// 先尝试账号密码登录（若给了密码），再探测 `/v1/ping` + `/v1/info`。
+pub fn test_connection_with_login(host: &str, port: u16, username: &str, password: &str, saved_token: &Token) -> Result<(AgentProbe, Option<Token>), ConnState> {
+    if !password.is_empty() {
+        let tok = login(host, port, username, password)?;
+        let probe = test_connection(host, port, &tok)?;
+        return Ok((probe, Some(tok)));
+    }
+    let probe = test_connection(host, port, saved_token)?;
+    Ok((probe, None))
+}
+
 /// 「测试连接」（服务器抽屉）：不建 `AgentClient`，问一次 `/v1/ping` 和 `/v1/info`。
 /// 失败时用 `ConnState` 说清是哪一种：连不上、令牌不对、不是部署代理或版本对不上。
 pub fn test_connection(host: &str, port: u16, token: &Token) -> Result<AgentProbe, ConnState> {
-    let link = Link { name: String::new(), host: host.to_string(), port, token: token.clone(), client: client_id() };
+    let link = Link {
+        name: String::new(),
+        host: host.to_string(),
+        port,
+        token: Mutex::new(token.clone()),
+        username: None,
+        password: None,
+        client: client_id(),
+    };
     greet(&link).map_err(|f| match f {
         Fail::Denied => ConnState::Unauthorized,
         Fail::Mismatch { agent_version, schema } => ConnState::Incompatible { agent_version, schema },
@@ -410,6 +476,7 @@ pub struct LocalAgent {
 /// 本机模式：确保 `<根>` 的代理在跑。读 `<根>\run\gui\agent.toml` 的 `listen`（没有这个文件就是缺省端口 8600），
 /// `/v1/ping` 不通就以 `<本 exe> --agent --root <根>` 隐藏拉起（照 child.rs 的 `Detached`：不挂控制台、独立进程组、
 /// 能脱离作业就脱离），最多等 10 秒 ping 通，再读 `<根>\run\gui\agent.token`。拉起的代理不归面板管，关面板时它留着。
+/// 拉起的那个退出码 2（这个根上已经有一个代理拿着锁，比如开机时起的还没开始听端口）不算失败，接着等到期限。
 pub fn ensure_local_agent(root: &Path) -> Result<LocalAgent, String> {
     ensure_local_agent_with(root, LOCAL_AGENT_WAIT, spawn_agent)
 }
@@ -423,21 +490,30 @@ fn ensure_local_agent_with(root: &Path, wait: Duration, spawn: impl FnOnce(&Path
         Ping::Nothing => {
             let mut child = spawn(root)?;
             let until = Instant::now() + wait;
+            let mut exited = None;
             loop {
                 std::thread::sleep(Duration::from_millis(200));
-                if ping(port) == Ping::Agent {
+                let answered = ping(port) == Ping::Agent;
+                if exited.is_none() {
+                    exited = child.as_mut().and_then(|c| c.try_wait().ok().flatten()).map(|s| s.code().unwrap_or(-1));
+                }
+                if answered {
                     break;
                 }
-                if let Some(status) = child.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
-                    let code = status.code().unwrap_or(-1);
-                    let why = if code == 2 { "：这个根上已经有一个代理在跑，可它没在这个端口应答（agent.toml 的 listen 改过？）" } else { "" };
-                    return Err(format!("代理一起来就退了（退出码 {code}{why}）；看 {}", log.display()));
+                match exited {
+                    None | Some(2) => {}
+                    Some(code) => return Err(format!("代理一起来就退了（退出码 {code}）；看 {}", log.display())),
                 }
                 if Instant::now() >= until {
-                    return Err(format!("拉起代理后等了 {} 秒，127.0.0.1:{port} 还没有应答；看 {}", wait.as_secs_f64().round(), log.display()));
+                    return Err(if exited.is_some() {
+                        format!("代理一起来就退了（退出码 2：这个根上已经有一个代理在跑，可它没在这个端口应答（agent.toml 的 listen 改过？））；看 {}", log.display())
+                    } else {
+                        format!("拉起代理后等了 {} 秒，127.0.0.1:{port} 还没有应答；看 {}", wait.as_secs_f64().round(), log.display())
+                    });
                 }
             }
-            true
+            // 拉起的那个已经退了还有人应答：应答的是这个根上原来那个代理
+            exited.is_none()
         }
     };
     let token = read_token(root)?;
@@ -529,7 +605,9 @@ struct Link {
     name: String,
     host: String,
     port: u16,
-    token: Token,
+    token: Mutex<Token>,
+    username: Option<String>,
+    password: Option<Token>,
     /// `X-Client`：`<计算机名>\<用户名>`，给代理的审计用。
     client: String,
 }
@@ -585,7 +663,8 @@ impl Link {
         };
         let mut headers: Vec<(&str, String)> = vec![(proto::HEADER_CLIENT, self.client.clone())];
         if auth {
-            headers.push(("Authorization", self.token.bearer()));
+            let bearer = lock(&self.token).bearer();
+            headers.push(("Authorization", bearer));
         }
         match http::request_to(method, host, self.port, path, body, &headers, timeout) {
             Ok(r) if r.status == 401 => Reply::Denied,
@@ -620,6 +699,12 @@ enum Fail {
 
 /// 握手：`/v1/ping`（不要令牌）认对方是不是部署代理、协议版本对不对；`/v1/info` 问代理是谁、是不是模拟数据。
 fn greet(link: &Link) -> Result<AgentProbe, Fail> {
+    if lock(&link.token).0.is_empty()
+        && let (Some(u), Some(p)) = (&link.username, &link.password)
+        && let Ok(tok) = login(&link.host, link.port, u, &p.0)
+    {
+        *lock(&link.token) = tok;
+    }
     let port = link.port;
     let t0 = Instant::now();
     let ping = match link.call("GET", proto::paths::PING, None, false, SHORT) {
@@ -634,7 +719,17 @@ fn greet(link: &Link) -> Result<AgentProbe, Fail> {
     }
     match link.fetch::<proto::AgentInfo>(proto::paths::INFO, SHORT) {
         Ok(info) => Ok(AgentProbe { info, rtt_ms }),
-        Err(Reply::Denied) => Err(Fail::Denied),
+        Err(Reply::Denied) => {
+            if let (Some(u), Some(p)) = (&link.username, &link.password)
+                && let Ok(tok) = login(&link.host, link.port, u, &p.0)
+            {
+                *lock(&link.token) = tok;
+                if let Ok(info) = link.fetch::<proto::AgentInfo>(proto::paths::INFO, SHORT) {
+                    return Ok(AgentProbe { info, rtt_ms });
+                }
+            }
+            Err(Fail::Denied)
+        }
         Err(Reply::Refused(r)) => Err(Fail::Down(format!("/v1/info 回 {}", r.text()))),
         Err(Reply::Down(why)) => Err(Fail::Down(why)),
         Err(Reply::Ok(_)) => Err(Fail::Down("/v1/info 的应答认不出来".into())),
@@ -697,6 +792,8 @@ struct Shared {
     stop: AtomicBool,
     mode: AtomicU8,
     can_stop_single: AtomicBool,
+    /// 代理报了 `watchdog.v1`：只有这时快照里的守护一节才交给界面。
+    watchdog: AtomicBool,
     focus: AtomicU8,
     /// 刚从后台切回选中：日志游标落下太多时只补最后 800 行。
     refocused: AtomicBool,
@@ -728,6 +825,7 @@ impl Shared {
             stop: AtomicBool::new(false),
             mode: AtomicU8::new(MODE_UNKNOWN),
             can_stop_single: AtomicBool::new(true),
+            watchdog: AtomicBool::new(false),
             focus: AtomicU8::new(Focus::Selected as u8),
             refocused: AtomicBool::new(false),
             display_name: Mutex::new(display_name),
@@ -793,7 +891,12 @@ impl Out {
 
     /// 一份完整快照拆成界面的三种事件，并记下来（304 时重发、摘要给服务器列表）。
     fn snapshot(&self, snap: &proto::StatusSnapshot) {
-        self.send(UiEvent::Snapshot(Box::new(snapshot_of(snap))));
+        let mut m = snapshot_of(snap);
+        // 没报 watchdog.v1 的代理不会自动重启，快照里就算有这一节也不给界面，免得让人以为它会
+        if !self.sh.watchdog.load(Ordering::Relaxed) {
+            m.watchdog = None;
+        }
+        self.send(UiEvent::Snapshot(Box::new(m)));
         if let Some(m) = metrics_of(snap) {
             self.send(UiEvent::Metrics(Box::new(m)));
         }
@@ -1038,6 +1141,7 @@ impl Poller {
             self.out.sh.mode.store(if probe.info.mock { MODE_MOCK } else { MODE_REAL }, Ordering::Relaxed);
             let single_ok = probe.info.caps.is_empty() || probe.info.caps.iter().any(|c| c == "jobs.stop_single");
             self.out.sh.can_stop_single.store(single_ok, Ordering::Relaxed);
+            self.out.sh.watchdog.store(probe.info.caps.iter().any(|c| c == proto::CAP_WATCHDOG), Ordering::Relaxed);
             *lock(&self.out.sh.agent) = Some(probe.clone());
             self.greeted = Some(probe);
         }
@@ -1304,6 +1408,8 @@ impl Commander {
                 self.out.send(UiEvent::Rooms(Box::new(read)));
             }
             Command::SetIncrements(on) => self.queue(on),
+            Command::SetWatchdog(on) => self.watchdog_set(on),
+            Command::ResumeWatchdog(svc) => self.watchdog_resume(svc),
             Command::RefreshNow => {
                 let _ = self.out.link.call("POST", proto::paths::REFRESH, Some("{}"), true, SHORT);
                 let _ = self.wake.send(());
@@ -1424,6 +1530,36 @@ impl Commander {
         }
     }
 
+    /// 「自动重启」开关。代理先换好快照再回话，开关的新样子跟着下一份快照来；成功不另外提示（同网页）。
+    fn watchdog_set(&mut self, on: bool) {
+        let body = proto::encode(&proto::WatchdogSetRequest { enabled: on });
+        self.watchdog_call(if on { "打开自动重启" } else { "关掉自动重启" }, "PUT", proto::paths::WATCHDOG, &body);
+    }
+
+    fn watchdog_resume(&mut self, svc: Svc) {
+        let body = proto::encode(&proto::WatchdogResumeRequest { service: wire_svc(svc) });
+        let t = svc.title();
+        let pad = if t.is_ascii() { " " } else { "" };
+        if self.watchdog_call(&format!("恢复{pad}{t}{pad}的自动重启"), "POST", proto::paths::WATCHDOG_RESUME, &body) {
+            self.out.notice(NoticeKind::Success, format!("{t} 恢复自动重启了"), "进程不在时接着替它起");
+        }
+    }
+
+    /// 没做成弹「<做什么>没做成」，字同网页。
+    fn watchdog_call(&mut self, what: &str, method: &str, path: &str, body: &str) -> bool {
+        let title = format!("{what}没做成");
+        match self.out.link.call(method, path, Some(body), true, SHORT) {
+            Reply::Ok(_) => return true,
+            Reply::Refused(r) => {
+                let message = if r.message.is_empty() { r.text() } else { r.message };
+                self.out.notice(NoticeKind::Warning, title, message)
+            }
+            Reply::Denied => self.out.notice(NoticeKind::Error, title, format!("{} 拒绝了令牌", self.out.link.name)),
+            Reply::Down(why) => self.out.notice(NoticeKind::Error, title, format!("连不上 {}：{why}", self.out.link.name)),
+        }
+        false
+    }
+
     /// 故障注入、切场景：只有模拟代理认（同 stack.rs 不认）。刚启动还没握手时最多等 3 秒问清是不是模拟。
     fn debug(&mut self, path: &str, body: String) {
         let until = Instant::now() + Duration::from_secs(3);
@@ -1465,6 +1601,43 @@ fn wire_svc(s: Svc) -> proto::SvcName {
         Svc::RsServer => proto::SvcName::RsServer,
         Svc::Frontend => proto::SvcName::Frontend,
     }
+}
+
+/// 快照里的守护一节。不认识的服务丢掉；代理多出来的状态当没事。
+fn watchdog_of(w: &proto::WatchdogView) -> Watchdog {
+    let services = w
+        .services
+        .iter()
+        .filter_map(|x| {
+            Some(SvcWatch {
+                svc: svc_of(x.service)?,
+                state: match x.state {
+                    proto::WatchdogState::Suspect => WatchState::Suspect,
+                    proto::WatchdogState::Waiting => WatchState::Waiting,
+                    proto::WatchdogState::Restarting => WatchState::Restarting,
+                    proto::WatchdogState::Blocked => WatchState::Blocked,
+                    proto::WatchdogState::Paused => WatchState::Paused,
+                    proto::WatchdogState::Idle | proto::WatchdogState::Unknown => WatchState::Idle,
+                },
+                reason: x.reason.clone(),
+                paused: x.paused,
+                paused_reason: x.paused_reason.clone(),
+                last: x.last.as_ref().map(|l| WatchRestart {
+                    at: parse_time(&l.at),
+                    pid: l.pid.filter(|p| *p != 0),
+                    job_id: l.job_id,
+                    result: match l.result {
+                        proto::WatchdogResult::Running => WatchResult::Running,
+                        proto::WatchdogResult::Ok => WatchResult::Ok,
+                        proto::WatchdogResult::Failed => WatchResult::Failed,
+                        proto::WatchdogResult::Unknown => WatchResult::Unknown,
+                    },
+                    result_text: l.result_text.clone(),
+                }),
+            })
+        })
+        .collect();
+    Watchdog { enabled: w.enabled, services }
 }
 
 /// 新代理多出来的状态按「异常」显示，原因文字照代理给的。
@@ -1556,6 +1729,8 @@ fn snapshot_of(s: &proto::StatusSnapshot) -> StackSnapshot {
                 room_noun: r.room_noun.clone(),
                 panel_depth: r.panel_depth,
                 key_words: r.key_words.clone(),
+                extract_rule: r.extract_rule.clone(),
+                name_rule: r.name_rule.clone(),
                 name_rule_text: r.name_rule_text.clone(),
             }),
             room_reinit: b.room_reinit.as_ref().map(|r| crate::model::RoomReinit {
@@ -1587,6 +1762,7 @@ fn snapshot_of(s: &proto::StatusSnapshot) -> StackSnapshot {
             min_disk_free_gb: s.guard.min_disk_free_gb,
         },
         backend_exe_note: s.backend_exe_note.clone(),
+        watchdog: s.watchdog.as_ref().map(watchdog_of),
         services: s
             .services
             .iter()
@@ -1695,6 +1871,7 @@ fn row_extra_of(task_id: &str, x: &proto::QueueRowExtra) -> crate::model::QueueR
         model_start_sesno: x.model_start_sesno,
         source: x.source.clone(),
         waiting_on: x.waiting_on.clone(),
+        waiting_on_blocked: x.waiting_on_blocked.clone(),
         origin_refno: x.origin_refno.clone(),
         pause_release: x.pause_release.clone(),
         prerequisites: x
@@ -1904,7 +2081,15 @@ mod tests {
 
         /// 听在别的回环地址上（Windows 上 127.0.0.0/8 都是本机，不出网卡）。
         fn start_on(ip: &str, route: impl Fn(&Seen) -> (u16, String) + Send + Sync + 'static) -> Self {
-            let listener = TcpListener::bind((ip, 0)).expect("绑本机回环上的空闲端口");
+            Self::listen_with(TcpListener::bind((ip, 0)).expect("绑本机回环上的空闲端口"), route)
+        }
+
+        /// 听在挑好的端口上：先用 `dead_port` 挑一个写进 agent.toml，过一会儿才有人应答。
+        fn start_at(port: u16, route: impl Fn(&Seen) -> (u16, String) + Send + Sync + 'static) -> Self {
+            Self::listen_with(TcpListener::bind(("127.0.0.1", port)).expect("绑回挑好的端口"), route)
+        }
+
+        fn listen_with(listener: TcpListener, route: impl Fn(&Seen) -> (u16, String) + Send + Sync + 'static) -> Self {
             let port = listener.local_addr().unwrap().port();
             listener.set_nonblocking(true).unwrap();
             let seen = Arc::new(Mutex::new(Vec::new()));
@@ -2489,6 +2674,126 @@ mod tests {
         assert_eq!(reasons, ["库 7997 正在初始化（解析）"]);
     }
 
+    fn info_with(caps: &[&str]) -> (u16, String) {
+        let i = proto::AgentInfo {
+            schema: proto::SCHEMA,
+            agent_version: "0.1.0".into(),
+            agent: proto::AGENT_NAME.into(),
+            caps: caps.iter().map(|c| c.to_string()).collect(),
+            ..Default::default()
+        };
+        (200, proto::encode(&i))
+    }
+
+    /// 守护一节：后端自动重启过一次、起好了；rs-server 重启 3 次还不行，暂停了；前端是代理新加的状态。
+    fn sample_watchdog() -> proto::WatchdogView {
+        use proto::{SvcName as N, WatchdogResult as R, WatchdogState as W};
+        let idle = |service: N| proto::WatchdogService { service, state: W::Idle, ..Default::default() };
+        let restart = |service: N, at: &str, pid: Option<u32>, job_id: u64, result: R, text: &str| proto::WatchdogRestart {
+            at: at.into(),
+            service,
+            pid,
+            job_id,
+            result,
+            result_text: text.into(),
+        };
+        proto::WatchdogView {
+            enabled: true,
+            services: vec![
+                idle(N::Database),
+                proto::WatchdogService { last: Some(restart(N::Backend, "2026-11-12T19:12:03+08:00", Some(12340), 58, R::Ok, "已起好")), ..idle(N::Backend) },
+                proto::WatchdogService {
+                    state: W::Paused,
+                    restarts_in_window: 3,
+                    paused: true,
+                    paused_reason: "10 分钟里自动重启了 3 次还是不行".into(),
+                    last: Some(restart(N::RsServer, "2026-11-12T19:18:40+08:00", Some(0), 61, R::Failed, "退出码 1：没起来")),
+                    ..idle(N::RsServer)
+                },
+                proto::WatchdogService { state: W::Unknown, reason: "代理新加的状态".into(), ..idle(N::Frontend) },
+            ],
+        }
+    }
+
+    /// 带守护的代理：`/v1/info` 报 `caps`，快照带 [`sample_watchdog`]；开关、恢复照收，只有打开开关回 500。
+    fn watchdog_agent(caps: &'static [&'static str]) -> impl Fn(&Seen) -> (u16, String) + Send + Sync + 'static {
+        let first = proto::StatusSnapshot { watchdog: Some(sample_watchdog()), ..sample_status(7) };
+        let answer = || (200, proto::encode(&proto::WatchdogResponse { schema: proto::SCHEMA, agent_version: "0.1.0".into(), view: sample_watchdog(), recent: Vec::new() }));
+        move |req| match (req.method.as_str(), req.route()) {
+            (_, "/v1/ping") => ping_ok(),
+            (_, "/v1/info") => info_with(caps),
+            (_, "/v1/status") if req.query("since").is_none() => (200, proto::encode(&first)),
+            (_, "/v1/status") => not_modified(),
+            ("PUT", "/v1/watchdog") if req.body.contains("true") => error(500, "internal", "写 agent.toml 失败：拒绝访问"),
+            ("PUT", "/v1/watchdog") | ("POST", "/v1/watchdog/resume") => answer(),
+            _ => error(404, "not_found", "没有这个端点"),
+        }
+    }
+
+    fn first_snapshot(evs: &[UiEvent]) -> StackSnapshot {
+        evs.iter().find_map(|e| if let UiEvent::Snapshot(s) = e { Some(s.as_ref().clone()) } else { None }).expect("应收到快照")
+    }
+
+    #[test]
+    fn watchdog_section_reaches_the_panel_only_from_agents_that_report_it() {
+        let agent = FakeAgent::start(watchdog_agent(&["jobs.stop_single", proto::CAP_WATCHDOG]));
+        let (mut c, rx) = client(agent.port);
+        let evs = collect(&rx, 5.0, |e| matches!(e, UiEvent::Snapshot(_)));
+        c.shutdown(true);
+        let w = first_snapshot(&evs).watchdog.expect("报了 watchdog.v1：快照里有守护");
+        assert!(w.enabled);
+        assert_eq!(w.services.len(), 4);
+        let rs = w.svc(Svc::RsServer).unwrap();
+        assert_eq!((rs.state, rs.paused, rs.paused_reason.as_str()), (WatchState::Paused, true, "10 分钟里自动重启了 3 次还是不行"));
+        let last = rs.last.as_ref().unwrap();
+        assert_eq!((last.job_id, last.result, last.pid, last.result_text.as_str()), (61, WatchResult::Failed, None, "退出码 1：没起来"), "进程号 0 当没有");
+        assert_eq!(last.at, Some(UNIX_EPOCH + Duration::from_secs(1_794_482_320)));
+        let be = w.svc(Svc::Backend).and_then(|b| b.last.as_ref()).unwrap();
+        assert_eq!((be.pid, be.job_id, be.result), (Some(12340), 58, WatchResult::Ok));
+        assert_eq!(w.svc(Svc::Frontend).map(|f| (f.state, f.reason.as_str())), Some((WatchState::Idle, "代理新加的状态")), "代理多出来的状态当没事");
+
+        let old = FakeAgent::start(watchdog_agent(&["jobs.stop_single"]));
+        let (mut c, rx) = client(old.port);
+        let evs = collect(&rx, 5.0, |e| matches!(e, UiEvent::Snapshot(_)));
+        c.shutdown(true);
+        assert!(first_snapshot(&evs).watchdog.is_none(), "没报 watchdog.v1 的代理不会自动重启：界面上不出");
+    }
+
+    #[test]
+    fn watchdog_switch_and_resume_go_to_the_agent() {
+        let agent = FakeAgent::start(watchdog_agent(&["jobs.stop_single", proto::CAP_WATCHDOG]));
+        let (mut c, rx) = client(agent.port);
+        collect(&rx, 5.0, |e| matches!(e, UiEvent::Snapshot(_)));
+        c.send(Command::SetWatchdog(false));
+        c.send(Command::ResumeWatchdog(Svc::RsServer));
+        let evs = collect(&rx, 5.0, |e| matches!(e, UiEvent::Notice { kind: NoticeKind::Success, .. }));
+        c.send(Command::SetWatchdog(true));
+        let evs2 = collect(&rx, 5.0, |e| matches!(e, UiEvent::Notice { kind: NoticeKind::Warning, .. }));
+        c.shutdown(true);
+
+        let seen = agent.seen();
+        let sets: Vec<(String, bool)> = seen
+            .iter()
+            .filter(|s| s.route() == "/v1/watchdog")
+            .map(|s| (s.method.clone(), proto::decode::<proto::WatchdogSetRequest>(&s.body).unwrap().enabled))
+            .collect();
+        assert_eq!(sets, [("PUT".to_string(), false), ("PUT".to_string(), true)]);
+        let resume = seen.iter().find(|s| s.route() == "/v1/watchdog/resume").expect("应发恢复");
+        assert_eq!(resume.method, "POST");
+        assert_eq!(proto::decode::<proto::WatchdogResumeRequest>(&resume.body).unwrap().service, proto::SvcName::RsServer);
+        assert!(seen.iter().filter(|s| s.route().starts_with("/v1/watchdog")).all(|s| s.auth.as_deref() == Some(format!("Bearer {TEST_TOKEN}").as_str())));
+
+        let said = |evs: &[UiEvent], want: NoticeKind| {
+            evs.iter().find_map(|e| match e {
+                UiEvent::Notice { kind, title, message, .. } if *kind == want => Some((title.clone(), message.clone())),
+                _ => None,
+            })
+        };
+        assert_eq!(said(&evs, NoticeKind::Success), Some(("rs-server 恢复自动重启了".to_string(), "进程不在时接着替它起".to_string())));
+        assert!(!notices(&evs).iter().any(|(k, _)| matches!(k, NoticeKind::Warning | NoticeKind::Error)), "关掉开关成功不弹提示：{:?}", notices(&evs));
+        assert_eq!(said(&evs2, NoticeKind::Warning), Some(("打开自动重启没做成".to_string(), "写 agent.toml 失败：拒绝访问".to_string())));
+    }
+
     #[test]
     fn queued_doctor_job_is_followed_until_its_report() {
         let job_calls = Arc::new(AtomicU32::new(0));
@@ -2684,6 +2989,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(windows)]
+    fn exits_with(code: i32) -> std::process::Child {
+        std::process::Command::new("cmd").args(["/C", &format!("exit {code}")]).spawn().unwrap()
+    }
+
+    /// 开机时起的代理拿着锁、还没开始听端口：面板拉起的那个退出码 2，面板接着等，那个代理应答了就用它。
+    #[cfg(windows)]
+    #[test]
+    fn ensure_local_agent_keeps_waiting_when_the_spawned_one_exits_2() {
+        let root = temp_root("exit2-late");
+        let port = dead_port();
+        write_agent_files(&root, port, Some(TEST_TOKEN));
+        let late: Arc<Mutex<Option<FakeAgent>>> = Arc::default();
+        let slot = late.clone();
+        let got = ensure_local_agent_with(&root, Duration::from_secs(8), move |_| {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(800));
+                let agent = FakeAgent::start_at(port, |req| if req.route() == "/v1/ping" { ping_ok() } else { error(404, "not_found", "") });
+                *slot.lock().unwrap() = Some(agent);
+            });
+            Ok(Some(exits_with(2)))
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        let got = got.expect("等到另一个代理应答就用它");
+        assert_eq!((got.port, got.started), (port, false), "应答的不是这次拉起的");
+        assert!(late.lock().unwrap().is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ensure_local_agent_reports_exit_2_only_at_the_deadline() {
+        let root = temp_root("exit2-never");
+        write_agent_files(&root, dead_port(), Some(TEST_TOKEN));
+        let t0 = Instant::now();
+        let err = ensure_local_agent_with(&root, Duration::from_millis(1200), |_| Ok(Some(exits_with(2)))).unwrap_err();
+        let waited = t0.elapsed();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(waited >= Duration::from_millis(1200), "退出码 2 要等到期限：只等了 {waited:?}");
+        assert!(err.contains("退出码 2") && err.contains("已经有一个代理在跑"), "{err}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ensure_local_agent_reports_other_exit_codes_at_once() {
+        let root = temp_root("exit1");
+        write_agent_files(&root, dead_port(), Some(TEST_TOKEN));
+        let t0 = Instant::now();
+        let err = ensure_local_agent_with(&root, Duration::from_secs(20), |_| Ok(Some(exits_with(1)))).unwrap_err();
+        let waited = t0.elapsed();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(waited < Duration::from_secs(10), "别的退出码马上报：等了 {waited:?}");
+        assert!(err.contains("退出码 1") && !err.contains("已经有一个代理"), "{err}");
+    }
+
     /// 带进度的队列（Spec 041）：挂起行留下，新格子原样进面板的模型，最近完成的时间认得出。
     #[test]
     fn jobs_summary_progress_maps_to_model() {
@@ -2731,7 +3090,7 @@ mod tests {
 
         // 任务结果：down 退出码 6 → JobFinished + DownBusy；configure 带 doctor 时一并推 UiEvent::Doctor；preview 带预览；被拒的 stop 不出事件
         let (tx, rx) = async_channel::bounded(100);
-        let link = Link { name: "夹具".into(), host: "127.0.0.1".into(), port: 1, token: Token::new(TEST_TOKEN), client: client_id() };
+        let link = Link { name: "夹具".into(), host: "127.0.0.1".into(), port: 1, token: Mutex::new(Token::new(TEST_TOKEN)), username: None, password: None, client: client_id() };
         let out = Out { ui: tx, link: Arc::new(link), sh: Arc::new(Shared::default()) };
         let job: proto::JobDetail = proto::decode(fx::JOB).unwrap();
         let jobs: proto::JobList = proto::decode(fx::JOBS).unwrap();
@@ -2848,7 +3207,7 @@ mod tests {
 
     #[test]
     fn https_hosts_fail_clearly_and_backoff_follows_the_design() {
-        let link = Link { name: "服务器乙".into(), host: "HTTPS://<服务器地址>".into(), port: 8600, token: Token::new(TEST_TOKEN), client: client_id() };
+        let link = Link { name: "服务器乙".into(), host: "HTTPS://<服务器地址>".into(), port: 8600, token: Mutex::new(Token::new(TEST_TOKEN)), username: None, password: None, client: client_id() };
         let Reply::Down(why) = link.call("GET", proto::paths::PING, None, false, SHORT) else { panic!("https 这一版应当直接失败") };
         assert!(why.contains("https") && why.contains("第二版") && !why.contains(TEST_TOKEN), "{why}");
         let err = test_connection("https://<服务器地址>", 8600, &Token::new(TEST_TOKEN)).unwrap_err();

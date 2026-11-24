@@ -1840,6 +1840,12 @@ impl RoomInput for crate::fast_model::model_memory_store::ProjectedGeometry {
 /// **只有这一处定义**：投影记录（[`RoomInput`] for `ProjectedGeometry`）与 bake 时的同一件几何
 /// （[`BakedRoomInput`]，`e3d_model_service::bake_element`）都经它——两边算出的判定点才逐位相等。
 ///
+/// **按库上那份 f32 变换合成**：世界变换与本地摆放先各自折成落库的那份 `Transform`
+/// （`e3d_model_service::persisted_transform`），再与库行回读（[`durable_room_inputs`]）同一个乘法、同一个
+/// `compute_matrix()`——bake 时、投影记录、整库重算 / 从零初始化三条路对同一件几何的判定点逐位相同。库里只存得下
+/// f32，所以向它对齐：直接用 e3d-model 的 f64 矩阵会与库行合成的差几微米，正好贴着房间边界的构件（AMS SCTN
+/// 24381_2293 的底面就落在 R230 的地板上）会在重新生成与整库重算之间来回进出房间。
+///
 /// **隐式管身例外**（`implied_tube`）：它存下的世界变换已经把标准图元的本地摆放折进去了
 /// （`e3d_model_service::persisted_world_transform`——隐式管身只向 Plant UI 暴露一个变换），库上
 /// `tubi_relate` 行读回的实例变换也是单位阵（`model_record_reader::projection_record_to_query` /
@@ -1851,10 +1857,14 @@ pub(crate) fn projected_mesh_to_world(
     canonical_local: Option<DMat4>,
     implied_tube: bool,
 ) -> DMat4 {
-    match canonical_local {
-        Some(local_transform) if !implied_tube => world_transform * local_transform,
-        _ => world_transform,
-    }
+    use crate::fast_model::e3d_model_service::persisted_transform;
+    let local = match canonical_local {
+        Some(local_transform) if !implied_tube => persisted_transform(local_transform),
+        _ => Transform::IDENTITY,
+    };
+    (persisted_transform(world_transform) * local)
+        .compute_matrix()
+        .as_dmat4()
 }
 
 /// bake 时手上的一件几何（`e3d_model_service::BakedElement` 折成房间判定要的形状，B/T2）：与它随后
@@ -2049,7 +2059,7 @@ mod memory_calculation_tests {
         let old = crate::fast_model::room_resident::build_tri_mesh(
             dir.path(),
             "mesh1",
-            input.world_transform.as_mat4(),
+            input.mesh_to_world().as_mat4(),
         )
         .unwrap();
         let bits = |points: &[Point<Real>]| {
@@ -2649,6 +2659,13 @@ impl MemoryRoomCalculator {
             .as_ref()
             .expect("a memory room calculator is always built from a resident model")
             .map
+    }
+
+    /// 不做成员判定的面板：冻结那一刻的全部房间面板（`RoomPanelMap::all_panels`，在册与命名不合规的都算）。
+    /// [`Self::edges_for_record`] 跳过的就是这个集合；不属于任何房间的 PANE（甲板、舱壁一类结构板）照常算成员。
+    /// 反查（`room_reverse::affected_roots`）剔树上候选时必须用同一个集合。
+    pub(crate) fn room_panels(&self) -> &HashSet<RefnoEnum> {
+        &self.room_panel_map().all_panels
     }
 
     /// 一根的两张房间边，拼进该根落库的**同一笔**事务（ADR-073 D1 / W2；模型行在前、这一段在后）。

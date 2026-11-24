@@ -136,10 +136,7 @@ pub(crate) fn model_only_batch(
         epoch_id: 0,
         intent: crate::data_interface::batch_queue::BatchIntent::ModelOnly,
         model_start_sesno: Some(latest),
-        file_name: version
-            .file
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
+        file_name: crate::data_interface::project_paths::logical_file_name(&version.file)
             .unwrap_or_default(),
         path: version.file.clone(),
         applied_sesno: latest,
@@ -259,11 +256,28 @@ async fn hand_off_one(source_dbnum: u32, dbnum: u32, refnos: &[String]) -> Strin
         .iter()
         .map(|root| format!("{} {}", root.refno, root.noun))
         .collect();
+    let handoff_root_refnos: Vec<RefNo> = folded
+        .roots
+        .iter()
+        .filter_map(|root| parse_refno(&root.refno))
+        .collect();
     let found = model_only_batch(
         aios_core::get_db_option().project_name.clone(),
         &version,
         folded.roots,
     );
+    // 源库已前移并交接对端库重算：入队前主动逐出对端库自身及引用旧源库句柄的生成输入缓存，
+    // 并作废对端交接根在 ModelMemoryStore 里的旧回执（对端库会话号与目录未变时 ModelTarget
+    // 仍逐位相等，不作废会导致按需查询与投影发布把它当成未过期跳过）。
+    crate::fast_model::e3d_model_service::forget_generation_input(dbnum);
+    crate::fast_model::e3d_model_service::forget_generation_inputs_for_peer_db(source_dbnum);
+    let memory_store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
+    for root in handoff_root_refnos {
+        memory_store.invalidate_receipt(
+            crate::fast_model::model_memory_store::ProjectionScope::Current,
+            root,
+        );
+    }
     let outcome = crate::data_interface::batch_scheduler::BatchScheduler::global().enqueue(
         crate::data_interface::task_registry::TaskRegistry::global(),
         &found,

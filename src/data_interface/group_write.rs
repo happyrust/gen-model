@@ -22,6 +22,8 @@ use super::refno_route::refno_dbnum;
 
 /// 每个库的根；GPWL 建在它下面。
 const WORLD_NOUN: &str = "WORL";
+/// 系统成员编号节点；E3D 不允许它作为 `GPREF` 目标。
+const MNUM_NOUN: &str = "MNUM";
 
 /// 容器：库里已有的元素，或本批第几条 `CreateWorld` / `CreateSet` 的产物。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -80,8 +82,10 @@ pub enum RejectReason {
     /// 同一 GPSET 下同一 target 在本批里第二次出现。已在现有成员里的不算，见
     /// [`SkipReason::AlreadyMember`]。
     DuplicateMember,
-    /// target 本身是 GPWL / GPSET / GPITEM：分组不收分组容器当显式成员。
+    /// target 本身是 GPWL / GPSET / GPITEM / WORL / MNUM：分组不收分组容器或系统根节点当显式成员。
     NotAnElement,
+    /// `SetRules` 的 `scosel` 字节未通过 `scosel::decode` 校验（空/截断/畸形/未支持 opcode）。
+    InvalidScosel,
 }
 
 impl RejectReason {
@@ -92,6 +96,7 @@ impl RejectReason {
             Self::NotAGroup => "not_a_group",
             Self::DuplicateMember => "duplicate_member",
             Self::NotAnElement => "not_an_element",
+            Self::InvalidScosel => "invalid_scosel",
         }
     }
 }
@@ -165,8 +170,8 @@ pub fn validate_ops(store: &dyn TreeStore, ops: &[GroupWriteOp]) -> anyhow::Resu
             GroupWriteOp::CreateSet { gpwl, .. } => {
                 container_verdict(store, ops, index, *gpwl, GROUP_WORLD_NOUN)?
             }
-            GroupWriteOp::SetRules { gpset, .. } => {
-                container_verdict(store, ops, index, *gpset, GROUP_SET_NOUN)?
+            GroupWriteOp::SetRules { gpset, scosel } => {
+                rules_verdict(store, ops, index, *gpset, scosel)?
             }
             GroupWriteOp::AddMember { gpset, target, .. } => member_verdict(
                 store,
@@ -214,6 +219,22 @@ fn container_verdict(
     })
 }
 
+fn rules_verdict(
+    store: &dyn TreeStore,
+    ops: &[GroupWriteOp],
+    index: usize,
+    gpset: ContainerRef,
+    scosel: &[i32],
+) -> anyhow::Result<Verdict> {
+    if !container_is(store, ops, index, gpset, GROUP_SET_NOUN)? {
+        return Ok(Verdict::Reject(RejectReason::NotAGroup));
+    }
+    if super::scosel::decode(scosel).is_err() {
+        return Ok(Verdict::Reject(RejectReason::InvalidScosel));
+    }
+    Ok(Verdict::Pass)
+}
+
 fn member_verdict(
     store: &dyn TreeStore,
     ops: &[GroupWriteOp],
@@ -230,7 +251,11 @@ fn member_verdict(
         Ok(noun) => noun,
         Err(reason) => return Ok(Verdict::Reject(reason)),
     };
-    if is_group_noun(&noun) || noun == GROUP_ITEM_NOUN {
+    if is_group_noun(&noun)
+        || noun == GROUP_ITEM_NOUN
+        || noun == WORLD_NOUN
+        || noun == MNUM_NOUN
+    {
         return Ok(Verdict::Reject(RejectReason::NotAnElement));
     }
     if !added.insert((gpset, target)) {
@@ -682,6 +707,73 @@ mod tests {
         assert_eq!(
             rejected(&ops),
             [0, 1, 2, 3].map(|index| (index, "not_an_element"))
+        );
+    }
+
+    #[test]
+    fn world_and_mnum_cannot_be_explicit_members() {
+        let mut store = sample();
+        store.add(r(1, 6), "MNUM", &[]);
+        let ops = [
+            add(Existing(r(2, 14)), r(1, 1)),
+            add(Existing(r(2, 14)), r(2, 1)),
+            add(Existing(r(2, 14)), r(1, 6)),
+        ];
+        let ValidatedBatch::Rejected(rejections) = validate_ops(&store, &ops).unwrap() else {
+            panic!("WORL / MNUM 应被拒");
+        };
+        let got: Vec<(usize, &'static str)> = rejections
+            .iter()
+            .map(|r| (r.index, r.reason.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (0, "not_an_element"),
+                (1, "not_an_element"),
+                (2, "not_an_element")
+            ]
+        );
+    }
+
+    #[test]
+    fn set_rules_rejects_invalid_truncated_and_unsupported_scosel() {
+        let ops = [
+            // 容器不对时先报 not_a_group
+            GroupWriteOp::SetRules {
+                gpset: Existing(r(1, 3)),
+                scosel: vec![],
+            },
+            // 空字节（截断）
+            GroupWriteOp::SetRules {
+                gpset: Existing(r(2, 14)),
+                scosel: vec![],
+            },
+            // 畸形首字长度
+            GroupWriteOp::SetRules {
+                gpset: Existing(r(2, 14)),
+                scosel: vec![9, 9, 9],
+            },
+            // 未支持 opcode
+            GroupWriteOp::SetRules {
+                gpset: Existing(r(2, 14)),
+                scosel: vec![7, 100_016, 1, 100_009, 1, 100_046, 0],
+            },
+            // 孤立 100007 缺少 100015
+            GroupWriteOp::SetRules {
+                gpset: Existing(r(2, 14)),
+                scosel: vec![7, 100_016, 1, 100_009, 3, 100_007, 640_493],
+            },
+        ];
+        assert_eq!(
+            rejected(&ops),
+            [
+                (0, "not_a_group"),
+                (1, "invalid_scosel"),
+                (2, "invalid_scosel"),
+                (3, "invalid_scosel"),
+                (4, "invalid_scosel"),
+            ]
         );
     }
 

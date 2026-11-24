@@ -82,10 +82,15 @@ pub fn parse_extract_file_name(name: &str) -> Option<ExtractFileName> {
 /// Directory sibling of an extract leaf: strip `_NNNN` → unsuffixed master name.
 /// Does not check that the file exists.
 pub fn parent_path_of(leaf: &Path) -> Option<PathBuf> {
-    let name = leaf.file_name()?.to_str()?;
-    let parsed = parse_extract_file_name(name)?;
+    let name = crate::data_interface::project_paths::logical_file_name(leaf)?;
+    let parsed = parse_extract_file_name(&name)?;
     parsed.extract?;
-    Some(leaf.with_file_name(format!("{}{}", parsed.prefix, parsed.dbnum)))
+    Some(
+        crate::data_interface::project_paths::logical_with_file_name(
+            leaf,
+            &format!("{}{}", parsed.prefix, parsed.dbnum),
+        ),
+    )
 }
 
 /// Collapse same-project numbered extract families before Duplicate.

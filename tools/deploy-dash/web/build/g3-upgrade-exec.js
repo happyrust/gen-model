@@ -174,10 +174,11 @@ async function uploadChunkRaw(urlPath, u8, base, ep) {
     if (base === activeBase) {
       needsToken = true;
       renderConn();
-      openTokenModal('令牌无效或已过期，请重新输入');
+      openTokenModal(authFailText(!!tok));
     }
     const err = new Error('需要目标服务器访问令牌 (401)');
     err.status = 401;
+    err.hadToken = !!tok;
     throw err;
   }
   const text = await resp.text();

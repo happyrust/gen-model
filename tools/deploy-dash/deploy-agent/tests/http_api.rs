@@ -602,6 +602,25 @@ async fn rejected_job_notices_and_refresh() {
 /// 包真实驱动的适配器：不能单独停一个服务。
 struct NoStopBackend(Script);
 
+/// `--watch` 只看驱动：不起停、不改配置、不开关队列。
+struct ReadOnlyBackend(Script);
+
+impl AgentBackend for ReadOnlyBackend {
+    fn start(&mut self, sink: EventSink) {
+        *self.0.sink.lock().unwrap() = Some(sink);
+    }
+    fn send(&self, cmd: BackendCommand) {
+        self.0.sent.lock().unwrap().push(cmd);
+    }
+    fn shutdown(&mut self) {}
+    fn label(&self) -> &'static str {
+        "单测脚本（只看）"
+    }
+    fn is_read_only(&self) -> bool {
+        true
+    }
+}
+
 impl AgentBackend for NoStopBackend {
     fn start(&mut self, sink: EventSink) {
         *self.0.sink.lock().unwrap() = Some(sink);
@@ -720,7 +739,9 @@ async fn config_configure_and_fs_probe() {
     let f: proto::FsProbe = probe(root.join("没有这个目录").display().to_string()).await.json();
     assert!(!f.exists);
     assert_eq!(probe("relative\\dir".into()).await.status, 400);
-    assert_eq!(probe("\\\\server\\share".into()).await.status, 400);
+    assert_eq!(probe("\\\\server".into()).await.status, 400);
+    assert_eq!(probe("\\\\?\\C:\\x".into()).await.status, 400);
+    assert_eq!(probe("\\\\.\\COM1".into()).await.status, 400);
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -790,11 +811,14 @@ async fn no_auth_opens_only_reads_and_sends_no_cors_headers() {
     assert_eq!(r.status, 200, "{}", r.body);
     assert!(r.header("Access-Control-Allow-Origin").is_none(), "免令牌模式不给跨源");
     assert_eq!(call(addr, "GET", "/v1/info", None, None, None).await.status, 200);
+    assert_eq!(call(addr, "GET", "/v1/watchdog", None, None, None).await.status, 200, "守护的样子也是只读查看");
 
     for (m, path, body) in [
         ("POST", "/v1/jobs", r#"{"kind":"doctor"}"#),
         ("POST", "/v1/refresh", "{}"),
         ("PUT", "/v1/config/services", "{}"),
+        ("PUT", "/v1/watchdog", r#"{"enabled":false}"#),
+        ("POST", "/v1/watchdog/resume", r#"{"service":"backend"}"#),
         ("POST", "/v1/services/upgrade", "{}"),
         ("POST", "/v1/upgrade/sessions", "{}"),
     ] {
@@ -1318,7 +1342,7 @@ async fn auth_before_body_probe_roots_and_svc_upgrade_job_mutex() {
 }
 
 /// `GET /v1/e3d/projects`、`GET /v1/e3d/mdbs`：只回认得出的工程；免令牌模式照旧要令牌，`browse_roots` 外回 403；
-/// 工程名不是一段文件夹名、工程里没有系统库都回 400。
+/// 工程名不是一段文件夹名、工程里没有系统库都回 400；只认 GET，别的方法 405 且 `Allow: GET`。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e3d_projects_and_mdbs_need_the_token_and_stay_inside_browse_roots() {
     let root = temp_root("e3d-list");
@@ -1356,6 +1380,12 @@ async fn e3d_projects_and_mdbs_need_the_token_and_stay_inside_browse_roots() {
     let r = get(addr, &mdbs("NoSys")).await;
     assert_eq!(r.status, 400);
     assert!(r.json::<proto::ErrorBody>().message.contains("没找到 E3D 系统库"));
+
+    for p in [list.clone(), mdbs("Plant")] {
+        let r = post(addr, &p, "").await;
+        assert_eq!((r.status, r.error()), (405, proto::error_code::METHOD_NOT_ALLOWED.to_string()), "{p}：{}", r.body);
+        assert_eq!(r.header("Allow"), Some("GET"), "{p}");
+    }
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -1711,6 +1741,109 @@ async fn rooms_11_every_kind_of_result_arrives_unchanged() {
     assert_eq!(list_rooms_sent(&script), 4, "读成了的 0 间房可以直接给");
     let down = read_rooms(addr, &script, "/v1/rooms?fresh=1", cases[0].clone()).await;
     assert_eq!(down.read.owed_dbnums, None);
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 账号密码登录（默认 admin / admin）、会话令牌、退出注销与修改密码。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auth_login_logout_and_password_change_work() {
+    let root = temp_root("auth-login");
+    let h = start_mock(&root, FixtureName::RunningHealthy).await;
+    let addr = h.local_addr();
+
+    // 1. 错密码登录 -> 401
+    let bad = call(addr, "POST", "/v1/auth/login", None, Some(r#"{"username":"admin","password":"wrong"}"#), None).await;
+    assert_eq!(bad.status, 401);
+
+    // 2. 默认 admin / admin 登录 -> 200 并拿到会话令牌
+    let ok = call(addr, "POST", "/v1/auth/login", None, Some(r#"{"username":"admin","password":"admin"}"#), None).await;
+    assert_eq!(ok.status, 200, "{}", ok.body);
+    let login_res: proto::LoginResponse = ok.json();
+    assert_eq!(login_res.username, "admin");
+    assert!(login_res.token.starts_with("sess1."));
+
+    // 3. 用拿到的会话令牌访问 /v1/auth/me 和 /v1/info
+    let me = call(addr, "GET", "/v1/auth/me", Some(&login_res.token), None, None).await;
+    assert_eq!(me.status, 200, "{}", me.body);
+    assert_eq!(me.json::<proto::AuthMeResponse>().username, "admin");
+    let info = call(addr, "GET", "/v1/info", Some(&login_res.token), None, None).await;
+    assert_eq!(info.status, 200, "{}", info.body);
+
+    // 4. 修改密码 -> 旧密码失效，新密码可登录
+    let chg = call(addr, "PUT", "/v1/auth/password", Some(&login_res.token), Some(r#"{"current_password":"admin","new_password":"newpass123"}"#), None).await;
+    assert_eq!(chg.status, 200, "{}", chg.body);
+    let old_try = call(addr, "POST", "/v1/auth/login", None, Some(r#"{"username":"admin","password":"admin"}"#), None).await;
+    assert_eq!(old_try.status, 401);
+    let new_try = call(addr, "POST", "/v1/auth/login", None, Some(r#"{"username":"admin","password":"newpass123"}"#), None).await;
+    assert_eq!(new_try.status, 200, "{}", new_try.body);
+
+    // 5. 退出登录后该会话令牌立即失效
+    let out = call(addr, "POST", "/v1/auth/logout", Some(&login_res.token), Some("{}"), None).await;
+    assert_eq!(out.status, 200);
+    let after_logout = call(addr, "GET", "/v1/info", Some(&login_res.token), None, None).await;
+    assert_eq!(after_logout.status, 401);
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 真实模式不收按库预览 / 单次增量：立刻 501，不占任务槽，随后的 doctor 不会 409。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_backend_rejects_preview_and_incremental_without_occupying_the_slot() {
+    let root = temp_root("no-preview");
+    let (h, script) = start_scripted(&root).await;
+    let addr = h.local_addr();
+    for kind in ["preview_update", "incremental_update"] {
+        let t0 = Instant::now();
+        let body = format!(r#"{{"kind":"{kind}","args":{{"dbnums":[7997]}}}}"#);
+        let r = post(addr, "/v1/jobs", &body).await;
+        assert!(t0.elapsed() < Duration::from_secs(3), "{kind} 不应干等：{:?}", t0.elapsed());
+        assert_eq!(r.status, 501, "{kind}: {}", r.body);
+        let e: proto::ErrorBody = r.json();
+        assert_eq!(e.error, "not_supported");
+        assert!(e.message.contains("真实模式下不支持"), "{}", e.message);
+    }
+    assert!(script.sent().is_empty(), "拒单不能交给后端：{:?}", script.sent());
+    let r = post(addr, "/v1/jobs", r#"{"kind":"doctor"}"#).await;
+    assert_eq!(r.status, 202, "预览任务不应占住唯一槽位：{}", r.body);
+    assert_eq!(script.sent(), vec![BackendCommand::Doctor]);
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 只看驱动：提交任务和开关增量同步都立刻 501，不挂 20 秒或 120 秒，也不建任务。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_only_backend_rejects_jobs_and_queue_switch_immediately() {
+    let root = temp_root("readonly");
+    let script = Script::default();
+    let h = start_agent(test_config(&root), Box::new(ReadOnlyBackend(script.clone()))).await.unwrap();
+    script.push(BackendEvent::Snapshot(Box::new(stack_state(true))));
+    wait_ready(h.local_addr()).await;
+    let addr = h.local_addr();
+
+    let t0 = Instant::now();
+    let r = post(addr, "/v1/jobs", r#"{"kind":"up","confirm":true}"#).await;
+    assert!(t0.elapsed() < Duration::from_secs(3), "只看拒单不应干等 120 秒：{:?}", t0.elapsed());
+    assert_eq!(r.status, 501, "{}", r.body);
+    let e: proto::ErrorBody = r.json();
+    assert_eq!(e.error, "not_supported");
+    assert!(e.message.contains("只看"), "{}", e.message);
+
+    let t0 = Instant::now();
+    let r = post(addr, "/v1/queue/pause", "").await;
+    assert!(t0.elapsed() < Duration::from_secs(3), "只看开关队列不应干等 20 秒：{:?}", t0.elapsed());
+    assert_eq!(r.status, 501, "{}", r.body);
+    let e: proto::ErrorBody = r.json();
+    assert_eq!(e.error, "not_supported");
+    assert!(e.message.contains("不支持开关增量同步"), "{}", e.message);
+    assert!(script.sent().is_empty(), "只看模式不应把命令交给驱动：{:?}", script.sent());
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let s: proto::StatusSnapshot = get(addr, "/v1/status").await.json();
+    assert!(s.job.is_none(), "只看拒单不应建任务");
 
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);

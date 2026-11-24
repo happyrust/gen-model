@@ -46,9 +46,64 @@ pub fn is_absolute_input(raw: &str) -> bool {
     let trimmed = raw.trim().trim_matches('"');
     // `Path::is_absolute` 认不出只写到主机名的 `\\host`（缺 share 段时没有 root），
     // 而那种写法本来就该按「网络路径写错了」报出来，不能当成相对目录名去拼。
+    // 盘符路径（`D:\...` / `D:/...`）在 Linux 上 `Path::is_absolute` 也认不出，但配置和
+    // 测试夹具按 Windows 绝对路径写，校验不能把它当成相对目录。
     trimmed.starts_with("\\\\")
         || trimmed.starts_with("//")
+        || looks_like_windows_drive(trimmed)
         || normalize_path_input(trimmed).is_absolute()
+}
+
+fn looks_like_windows_drive(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+/// 文件名：`/` 和 `\` 都是分隔符。Linux 上 `Path::file_name` 会把 `D:\a\b` 整段当成一个名字。
+pub fn logical_file_name(path: &Path) -> Option<String> {
+    path.to_string_lossy()
+        .rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .map(str::to_string)
+}
+
+/// 在目录后面接一个名字。路径里已经有 `\` 就继续用 `\`，避免 Linux 上 `Path::join` 把 `C:\dir` 接成 `C:\dir/child`。
+pub fn logical_join(path: &Path, child: &str) -> PathBuf {
+    let text = path.to_string_lossy();
+    if text.contains('\\') {
+        let sep = if text.ends_with(['\\', '/']) {
+            ""
+        } else {
+            "\\"
+        };
+        PathBuf::from(format!("{text}{sep}{child}"))
+    } else {
+        path.join(child)
+    }
+}
+
+/// 换成另一个文件名，保留原路径用的那种斜杠，这样 Windows 夹具在 Linux 上仍得到 `D:\dir\name`。
+pub fn logical_with_file_name(path: &Path, file_name: &str) -> PathBuf {
+    let text = path.to_string_lossy();
+    match text.rfind(['/', '\\']) {
+        Some(index) => {
+            let sep = text[index..].chars().next().unwrap_or('/');
+            PathBuf::from(format!("{}{sep}{file_name}", &text[..index]))
+        }
+        None => PathBuf::from(file_name),
+    }
+}
+
+/// 路径段：两种斜杠都切开，空段丢掉。盘符 `D:` 自己是一段。
+pub fn logical_components(path: &Path) -> Vec<String> {
+    path.to_string_lossy()
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// 闭包里一个项目的目录：主项目（`project_name`）或 MDB 声明的外部项目，按项目名
@@ -234,9 +289,12 @@ pub fn path_identity(path: &Path) -> String {
 /// （根的去重、闭包缓存的 key）必须用这个，不能用 identity；identity 留给已经扫到、确知可达
 /// 的目录（联接与目标、8.3 短名这类字面不同实为一处的写法只有它认得出）。
 pub fn path_key(path: &Path) -> String {
-    let mut text = path.to_string_lossy().to_string();
+    // 两种斜杠都折成当前平台的分隔符，否则 Linux 上 `D:\a\b` 是一整段，前缀比较永远失败。
+    let mut text = path
+        .to_string_lossy()
+        .replace(['/', '\\'], &SEP.to_string());
     if cfg!(windows) {
-        text = text.replace('/', "\\").to_ascii_lowercase();
+        text = text.to_ascii_lowercase();
     }
     let trimmed = text.trim_end_matches(SEP);
     // 根本身（`/`、`C:\`）修完会变空，那时保留原值。
