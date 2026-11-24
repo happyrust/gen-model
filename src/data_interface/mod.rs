@@ -127,6 +127,7 @@ pub mod database_writer_lock;
 /// 交付删除记录（`datacenter_delete`）的只读读者：`GET /api/v1/datacenter/deletes{,/tree}` 的数据面
 /// （spec §4.14 / §4.14.1）。
 pub mod datacenter_delete_reader;
+pub mod name_keyed_ledger;
 pub mod fast_delete;
 
 pub mod manual_update;

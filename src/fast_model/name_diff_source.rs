@@ -1,0 +1,694 @@
+//! 名称口径接库文件的那一层：按会话钉住读库文件，喂给 [`crate::fast_model::name_diff`] 的纯逻辑。
+//!
+//! - 名称表：每一侧一次 Named 档全库扫描（`ReadOnlyEngine::scan_elements`），得到每个元素的类型、属主、
+//!   名称原文；进进程内缓存，键是（库号、会话号、文件指纹）。不逐个名称去全库查找。
+//! - 内容：两侧各一个会话钉死的 `DbSet`（[`SessionSets`]），按需读成员表与存着的属性
+//!   （只取文件里真存了的，模板默认值与推导值不算；显式流里名字表之外的条目按 `#%08X` 伪名带上）。
+//! - 动过的元素：`e3d_model::increment::collect_window` 的索引差分候选。
+//!
+//! 只读：不写任何表，结果不落库。
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+use e3d_io::db_element::DbSet;
+use e3d_io::record::descriptor::{AttributeExtractionStatus, DescriptorValue};
+use e3d_io::record::explicit::ExplicitValue;
+use e3d_io::refno::RefNo;
+use e3d_io::{ReadOnlyEngine, ScanTier};
+use serde::Serialize;
+
+use crate::data_interface::db_file_header::session_chain;
+use crate::data_interface::generation_root::configured_delivery_unit_types;
+use crate::fast_model::element_versions::SessionSets;
+use crate::fast_model::historical_model::{source_fingerprint, source_service};
+use crate::fast_model::name_diff::{
+    AttrValue, Category, ContentSource, DiffInput, DiffOutcome, Duplicate, Header, Key, NameRow,
+    NameRules, PureMetadata, Side, SideIndex, Skipped, UnitSummary, diff_by_name, key_text,
+};
+use crate::fast_model::unit_versions::{COMPUTE_BUDGET, DEFAULT_LIMIT, MAX_LIMIT, UnitVersionsError};
+
+/// 名称表缓存最多留几张；满了整体清空。
+const SIDE_CACHE_CAPACITY: usize = 16;
+/// 回执里最多带几条告警。
+const MAX_WARNINGS: usize = 20;
+
+fn key_of(refno: RefNo) -> Key {
+    (refno.word0, refno.word1)
+}
+
+fn refno_of(key: Key) -> RefNo {
+    RefNo::new(key.0, key.1)
+}
+
+/// 项目配置的命名规则（`name_keyed_auto_name_prefixes`，缺省两条）。
+pub fn configured_name_rules() -> NameRules {
+    static INSTANCE: OnceLock<NameRules> = OnceLock::new();
+    INSTANCE
+        .get_or_init(|| {
+            let ext = crate::options::get_db_option_ext();
+            NameRules::from_config(ext.name_keyed_auto_name_prefixes.as_deref())
+        })
+        .clone()
+}
+
+// ── 名称表 ────────────────────────────────────────────────────────────────
+
+type SideCacheKey = (u32, u32, String);
+
+static SIDE_CACHE: OnceLock<Mutex<HashMap<SideCacheKey, Arc<SideIndex>>>> = OnceLock::new();
+
+/// 一侧的元素头（缓存）。扫描里读坏的元素不进表，记一条告警：它们在内容里按读不出处理（判修改）。
+pub fn side_index(
+    file: &Path,
+    dbnum: u32,
+    sesno: u32,
+    warnings: &mut Vec<String>,
+) -> Result<Arc<SideIndex>, UnitVersionsError> {
+    let fingerprint = source_fingerprint(file)
+        .map_err(|e| UnitVersionsError::new("SOURCE_NOT_FOUND", format!("{e:#}")))?;
+    let key = (dbnum, sesno, fingerprint);
+    let cache = SIDE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .cloned()
+    {
+        return Ok(hit);
+    }
+    let (index, bad) = scan_side(file, sesno)?;
+    if bad > 0 {
+        warnings.push(format!("会话 {sesno} 的名称表里有 {bad} 个元素读不出，涉及它们的内容按修改处理"));
+    }
+    let index = Arc::new(index);
+    let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() >= SIDE_CACHE_CAPACITY {
+        guard.clear();
+    }
+    guard.insert(key, index.clone());
+    Ok(index)
+}
+
+/// 一次 Named 档扫描：每个元素的类型、属主、名称原文。返回（表, 读坏的元素数）。
+pub fn scan_side(file: &Path, sesno: u32) -> Result<(SideIndex, usize), UnitVersionsError> {
+    let mut engine = ReadOnlyEngine::open_at(file, sesno).map_err(|e| {
+        UnitVersionsError::new(
+            "SESSION_NOT_FOUND",
+            format!("以会话 {sesno} 打开 {} 失败: {e}", file.display()),
+        )
+    })?;
+    let scan = engine.scan_elements(ScanTier::Named).map_err(|e| {
+        UnitVersionsError::new(
+            "SOURCE_NOT_FOUND",
+            format!("扫描 {} 会话 {sesno} 失败: {e}", file.display()),
+        )
+    })?;
+    let mut headers = Vec::new();
+    let mut bad = 0usize;
+    for item in scan {
+        let Ok(element) = item else {
+            bad += 1;
+            continue;
+        };
+        let noun = e3d_attlib::db1_dehash(element.noun_hash)
+            .unwrap_or_else(|| format!("#{:08X}", element.noun_hash));
+        headers.push((
+            key_of(element.refno),
+            Header {
+                noun,
+                owner: element.owner.is_valid().then(|| key_of(element.owner)),
+                name: element.name,
+            },
+        ));
+    }
+    Ok((SideIndex::new(sesno, headers), bad))
+}
+
+// ── 内容 ──────────────────────────────────────────────────────────────────
+
+/// 会话钉死的 `DbSet` 上按需读成员表与属性。
+pub struct SetContent {
+    set: Arc<DbSet>,
+}
+
+impl SetContent {
+    pub fn new(set: Arc<DbSet>) -> Self {
+        Self { set }
+    }
+}
+
+fn persisted(status: &AttributeExtractionStatus) -> bool {
+    matches!(
+        status,
+        AttributeExtractionStatus::Decoded | AttributeExtractionStatus::DecodedExplicit
+    )
+}
+
+fn descriptor_value(value: &DescriptorValue) -> AttrValue {
+    match value {
+        DescriptorValue::RefNo(refno) => AttrValue::Refs(vec![key_of(*refno)]),
+        DescriptorValue::RefNoArray(refnos) => {
+            AttrValue::Refs(refnos.iter().map(|refno| key_of(*refno)).collect())
+        }
+        other => AttrValue::Text(other.to_string()),
+    }
+}
+
+fn explicit_value(value: &ExplicitValue) -> AttrValue {
+    match value {
+        ExplicitValue::RefNo(refno) => AttrValue::Refs(vec![key_of(*refno)]),
+        ExplicitValue::RefNoArray(refnos) => {
+            AttrValue::Refs(refnos.iter().map(|refno| key_of(*refno)).collect())
+        }
+        other => AttrValue::Text(format!("{other:?}")),
+    }
+}
+
+impl ContentSource for SetContent {
+    fn members(&self, key: Key) -> Result<Vec<Key>, String> {
+        self.set
+            .element(refno_of(key))
+            .member_refnos()
+            .map(|members| members.into_iter().map(key_of).collect())
+            .map_err(|e| format!("读 {} 的成员失败: {e}", key_text(key)))
+    }
+
+    fn attributes(&self, key: Key) -> Result<Vec<(String, AttrValue)>, String> {
+        let element = self.set.element(refno_of(key));
+        let extraction = element
+            .extraction()
+            .map_err(|e| format!("读 {} 的属性失败: {e}", key_text(key)))?;
+        let mut out = Vec::new();
+        let mut known = BTreeSet::new();
+        for attribute in &extraction.attributes {
+            known.insert(attribute.hash);
+            if !persisted(&attribute.status) {
+                continue;
+            }
+            match &attribute.value {
+                None | Some(DescriptorValue::Unset) => {}
+                Some(value) => out.push((attribute.name.clone(), descriptor_value(value))),
+            }
+        }
+        let parsed = element
+            .parsed()
+            .map_err(|e| format!("读 {} 的记录失败: {e}", key_text(key)))?;
+        for attribute in &parsed.explicit_attributes {
+            if !known.contains(&attribute.hash) {
+                out.push((format!("#{:08X}", attribute.hash), explicit_value(&attribute.value)));
+            }
+        }
+        Ok(out)
+    }
+}
+
+// ── 显式两会话入口 ────────────────────────────────────────────────────────
+
+/// 未修改的行出不出。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UnchangedRows {
+    /// 只出换了号的（缺省）。
+    #[default]
+    Renumbered,
+    All,
+    None,
+}
+
+impl UnchangedRows {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "renumbered" => Some(Self::Renumbered),
+            "all" => Some(Self::All),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
+/// 出参的取舍：类别筛选、未修改的行、要不要元素行、分页。
+#[derive(Debug, Clone, Default)]
+pub struct NameDiffQuery {
+    /// 空 = 四类都要。
+    pub categories: BTreeSet<Category>,
+    pub unchanged: UnchangedRows,
+    /// `false` = 只出单元汇总（rs-server 提资时用）。
+    pub rows: bool,
+    pub limit: Option<usize>,
+    pub cursor: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReadManifestRef {
+    pub repo: String,
+    pub commit: String,
+    pub path: String,
+}
+
+/// 本次用的规则，联调时两边对一下是不是同一份。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RulesEcho {
+    pub auto_name_prefixes: Vec<String>,
+    /// `stamps_only` | `manifest`
+    pub pure_metadata: &'static str,
+    pub read_manifest: Option<ReadManifestRef>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct NameDiffCounts {
+    pub added: usize,
+    pub deleted: usize,
+    pub modified: usize,
+    pub unchanged: usize,
+    pub renumbered: usize,
+    pub never_published: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SameNameElsewhere {
+    pub name: String,
+    pub dbnum: u32,
+    pub refno: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct NameDiffStats {
+    /// 两侧名称表的元素数
+    pub base_elements: usize,
+    pub target_elements: usize,
+    /// 索引差分的候选数
+    pub candidates: usize,
+    /// 逐个比过内容的名称数
+    pub compared: usize,
+    pub index_diff_ms: u128,
+    pub scan_ms: u128,
+    pub compare_ms: u128,
+}
+
+/// `GET /api/v1/name-diff` 的应答。
+#[derive(Debug, Clone, Serialize)]
+pub struct NameDiffReport {
+    pub dbnum: u32,
+    /// `sessions`（显式两会话）| `published`（以上一次提资为基准）
+    pub baseline: &'static str,
+    /// 显式入口的基准会话号；缺省入口为 `null`（每个单元的基准在 `units[].baseline_sesno`）。
+    pub a: Option<u32>,
+    pub target_sesno: u32,
+    pub rules: RulesEcho,
+    pub counts: NameDiffCounts,
+    pub units: Vec<UnitSummary>,
+    pub rows: Vec<NameRow>,
+    pub duplicates: Vec<Duplicate>,
+    pub same_name_elsewhere: Vec<SameNameElsewhere>,
+    pub skipped: Skipped,
+    pub truncated: bool,
+    pub next_cursor: Option<String>,
+    pub elapsed_ms: u128,
+    pub stats: NameDiffStats,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+pub fn rules_echo(rules: &NameRules, metadata: &PureMetadata) -> RulesEcho {
+    RulesEcho {
+        auto_name_prefixes: rules.auto_name_prefixes.clone(),
+        pure_metadata: metadata.mode,
+        read_manifest: None,
+    }
+}
+
+/// 计数、筛选、分页（纯函数）：计数按筛选之前的全部行；行按类别与 `unchanged` 筛，再按 `cursor` / `limit` 切。
+pub fn shape_report(
+    outcome: DiffOutcome,
+    query: &NameDiffQuery,
+) -> (NameDiffCounts, Vec<UnitSummary>, Vec<NameRow>, bool, Option<String>) {
+    let mut counts = NameDiffCounts::default();
+    for row in &outcome.rows {
+        match row.category {
+            Category::Added => counts.added += 1,
+            Category::Deleted => counts.deleted += 1,
+            Category::Modified => counts.modified += 1,
+            Category::Unchanged => counts.unchanged += 1,
+        }
+        if row.renumbered {
+            counts.renumbered += 1;
+        }
+        if row.never_published {
+            counts.never_published += 1;
+        }
+    }
+    let wanted = |category: Category| query.categories.is_empty() || query.categories.contains(&category);
+    let units = outcome
+        .units
+        .into_iter()
+        .filter(|unit| wanted(unit.category))
+        .collect();
+    if !query.rows {
+        return (counts, units, Vec::new(), false, None);
+    }
+    let filtered: Vec<NameRow> = outcome
+        .rows
+        .into_iter()
+        .filter(|row| wanted(row.category))
+        .filter(|row| {
+            row.category != Category::Unchanged
+                || match query.unchanged {
+                    UnchangedRows::All => true,
+                    UnchangedRows::Renumbered => row.renumbered,
+                    UnchangedRows::None => false,
+                }
+        })
+        .collect();
+    let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let start = query.cursor.min(filtered.len());
+    let end = (start + limit).min(filtered.len());
+    let truncated = end < filtered.len();
+    let next_cursor = truncated.then(|| end.to_string());
+    let page = filtered.into_iter().skip(start).take(end - start).collect();
+    (counts, units, page, truncated, next_cursor)
+}
+
+fn cap_warnings(warnings: &mut Vec<String>) {
+    let total = warnings.len();
+    if total > MAX_WARNINGS {
+        warnings.truncate(MAX_WARNINGS);
+        warnings.push(format!("…另有 {} 条告警未列出", total - MAX_WARNINGS));
+    }
+}
+
+/// 校验 `a`、`b` 都在会话链上且 `a` 在前（按链序）。
+pub fn check_session_pair(file: &Path, dbnum: u32, a: u32, b: u32) -> Result<(), UnitVersionsError> {
+    let chain = session_chain(file)
+        .map_err(|e| UnitVersionsError::new("SESSION_TIME_UNAVAILABLE", format!("{e:#}")))?;
+    let position = |sesno: u32| chain.iter().position(|stamp| stamp.sesno == sesno);
+    let (Some(pos_a), Some(pos_b)) = (position(a), position(b)) else {
+        let missing = if position(a).is_none() { a } else { b };
+        return Err(UnitVersionsError::new(
+            "SESSION_NOT_FOUND",
+            format!("会话 {missing} 不在 dbnum {dbnum} 的会话链上"),
+        ));
+    };
+    if pos_a >= pos_b {
+        return Err(UnitVersionsError::new(
+            "INVALID_VERSION_PAIR",
+            format!("a 必须早于 b（链序）：a={a} b={b}"),
+        ));
+    }
+    Ok(())
+}
+
+/// 一次两会话对比（不分页、不筛选）：给缺省入口按基准分组复用。
+#[allow(clippy::too_many_arguments)]
+pub fn compare_sessions(
+    file: &Path,
+    sets: &mut SessionSets,
+    dbnum: u32,
+    a: u32,
+    b: u32,
+    scope: &[Key],
+    rules: &NameRules,
+    metadata: &PureMetadata,
+    stats: &mut NameDiffStats,
+    warnings: &mut Vec<String>,
+    started: Instant,
+) -> Result<DiffOutcome, UnitVersionsError> {
+    let budget = |stage: &str| -> Result<(), UnitVersionsError> {
+        if started.elapsed() > COMPUTE_BUDGET {
+            return Err(UnitVersionsError::new(
+                "COMPUTATION_TIMEOUT",
+                format!(
+                    "dbnum {dbnum} 名称口径对比 {a}→{b} 在{stage}时已超过 {} s，放弃",
+                    COMPUTE_BUDGET.as_secs()
+                ),
+            ));
+        }
+        Ok(())
+    };
+    let diff_started = Instant::now();
+    let window = e3d_model::increment::collect_window(file, a, b).map_err(|e| {
+        UnitVersionsError::new(
+            "INDEX_DIFF_FAILED",
+            format!("e3d-io 索引差分 {a}→{b} 失败（{}）：{e}", file.display()),
+        )
+    })?;
+    let candidates: Vec<Key> = window
+        .diff
+        .changes
+        .iter()
+        .map(|candidate| key_of(candidate.refno()))
+        .collect();
+    stats.candidates += candidates.len();
+    stats.index_diff_ms += diff_started.elapsed().as_millis();
+    budget("索引差分")?;
+
+    let scan_started = Instant::now();
+    let index_a = side_index(file, dbnum, a, warnings)?;
+    let index_b = side_index(file, dbnum, b, warnings)?;
+    stats.base_elements = index_a.len();
+    stats.target_elements = index_b.len();
+    stats.scan_ms += scan_started.elapsed().as_millis();
+    budget("建名称表")?;
+
+    let compare_started = Instant::now();
+    let content_a = SetContent::new(sets.at(a)?);
+    let content_b = SetContent::new(sets.at(b)?);
+    let unit_types = configured_delivery_unit_types();
+    let outcome = diff_by_name(&DiffInput {
+        dbnum,
+        a: Side {
+            index: &index_a,
+            source: &content_a,
+        },
+        b: Side {
+            index: &index_b,
+            source: &content_b,
+        },
+        scope,
+        candidates: Some(&candidates),
+        unit_types: &unit_types,
+        rules,
+        metadata,
+    });
+    stats.compared += outcome.compared;
+    stats.compare_ms += compare_started.elapsed().as_millis();
+    budget("比内容")?;
+    Ok(outcome)
+}
+
+/// 显式两会话入口：同一个库的会话 `a`、`b` 之间按名称对比。同步、重 I/O，调用方负责 `spawn_blocking`。
+pub fn name_diff_sessions(
+    dbnum: u32,
+    a: u32,
+    b: u32,
+    scope: &[RefNo],
+    query: &NameDiffQuery,
+) -> Result<NameDiffReport, UnitVersionsError> {
+    let started = Instant::now();
+    if let Some(foreign) = scope.iter().find(|refno| refno.dbno() != dbnum) {
+        return Err(UnitVersionsError::new(
+            "INVALID_REFNO",
+            format!(
+                "refno {}/{} 属于 dbnum {}，不是请求的 dbnum {dbnum}",
+                foreign.word0,
+                foreign.word1,
+                foreign.dbno()
+            ),
+        ));
+    }
+    let service = source_service()
+        .map_err(|e| UnitVersionsError::new("SOURCE_NOT_FOUND", format!("{e:#}")))?;
+    let file = service
+        .source_file(dbnum)
+        .map_err(|e| UnitVersionsError::new("SOURCE_NOT_FOUND", format!("{e:#}")))?
+        .to_path_buf();
+    check_session_pair(&file, dbnum, a, b)?;
+
+    let mut warnings = Vec::new();
+    let mut stats = NameDiffStats::default();
+    let scope: Vec<Key> = scope.iter().map(|refno| key_of(*refno)).collect();
+    for node in &scope {
+        let found = [a, b].iter().any(|sesno| {
+            side_index(&file, dbnum, *sesno, &mut Vec::new())
+                .is_ok_and(|index| index.header(*node).is_some())
+        });
+        if !found {
+            return Err(UnitVersionsError::new(
+                "REFNO_NOT_FOUND",
+                format!("{} 在会话 {a} 与 {b} 都不存在", key_text(*node)),
+            ));
+        }
+    }
+    let rules = configured_name_rules();
+    let metadata = PureMetadata::default();
+    let mut sets = SessionSets::open(&service, dbnum)?;
+    let outcome = compare_sessions(
+        &file,
+        &mut sets,
+        dbnum,
+        a,
+        b,
+        &scope,
+        &rules,
+        &metadata,
+        &mut stats,
+        &mut warnings,
+        started,
+    )?;
+    let duplicates = outcome.duplicates.clone();
+    let skipped = outcome.skipped.clone();
+    warnings.extend(outcome.warnings.iter().cloned());
+    let (counts, units, rows, truncated, next_cursor) = shape_report(outcome, query);
+    cap_warnings(&mut warnings);
+    Ok(NameDiffReport {
+        dbnum,
+        baseline: "sessions",
+        a: Some(a),
+        target_sesno: b,
+        rules: rules_echo(&rules, &metadata),
+        counts,
+        units,
+        rows,
+        duplicates,
+        same_name_elsewhere: Vec::new(),
+        skipped,
+        truncated,
+        next_cursor,
+        elapsed_ms: started.elapsed().as_millis(),
+        stats,
+        warnings,
+    })
+}
+
+/// 应答里新增、删除两类行与单元的名称：拿去查别的库里有没有同名元素（只提示，不配对）。
+pub fn names_to_check_elsewhere(report: &NameDiffReport) -> Vec<String> {
+    let mut names: BTreeSet<String> = report
+        .rows
+        .iter()
+        .filter(|row| matches!(row.category, Category::Added | Category::Deleted))
+        .map(|row| row.name.clone())
+        .collect();
+    names.extend(
+        report
+            .units
+            .iter()
+            .filter(|unit| matches!(unit.category, Category::Added | Category::Deleted))
+            .map(|unit| unit.name.clone()),
+    );
+    names.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fast_model::name_diff::Category;
+
+    fn row(name: &str, category: Category, renumbered: bool) -> NameRow {
+        NameRow {
+            name: name.to_string(),
+            noun: "EQUI".to_string(),
+            category,
+            old_refno: None,
+            new_refno: None,
+            renumbered,
+            never_published: false,
+            unit: None,
+            unit_scope: None,
+            changes: Vec::new(),
+            changes_truncated: false,
+            renamed_from: None,
+            renamed_to: None,
+            moved_from: None,
+            noun_changed: false,
+            unit_identity: None,
+            moved_from_unit: None,
+        }
+    }
+
+    fn outcome() -> DiffOutcome {
+        DiffOutcome {
+            rows: vec![
+                row("/A", Category::Added, false),
+                row("/B", Category::Unchanged, true),
+                row("/C", Category::Unchanged, false),
+                row("/D", Category::Modified, true),
+                row("/E", Category::Deleted, false),
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn counts_cover_every_row_and_unchanged_rows_default_to_renumbered_only() {
+        let query = NameDiffQuery {
+            rows: true,
+            ..Default::default()
+        };
+        let (counts, _, rows, truncated, next) = shape_report(outcome(), &query);
+        assert_eq!(
+            counts,
+            NameDiffCounts {
+                added: 1,
+                deleted: 1,
+                modified: 1,
+                unchanged: 2,
+                renumbered: 2,
+                never_published: 0
+            }
+        );
+        let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(names, vec!["/A", "/B", "/D", "/E"]);
+        assert!(!truncated);
+        assert_eq!(next, None);
+    }
+
+    #[test]
+    fn category_filter_unchanged_modes_rows_off_and_paging() {
+        let only = |categories: &[Category], unchanged: UnchangedRows| NameDiffQuery {
+            categories: categories.iter().copied().collect(),
+            unchanged,
+            rows: true,
+            ..Default::default()
+        };
+        let names = |query: &NameDiffQuery| -> Vec<String> {
+            shape_report(outcome(), query).2.into_iter().map(|row| row.name).collect()
+        };
+        assert_eq!(names(&only(&[Category::Unchanged], UnchangedRows::All)), vec!["/B", "/C"]);
+        assert_eq!(names(&only(&[], UnchangedRows::None)), vec!["/A", "/D", "/E"]);
+        assert_eq!(names(&only(&[Category::Added, Category::Deleted], UnchangedRows::All)), vec!["/A", "/E"]);
+
+        let units_only = NameDiffQuery::default();
+        let (counts, _, rows, truncated, _) = shape_report(outcome(), &units_only);
+        assert!(rows.is_empty(), "rows=0 只出单元汇总");
+        assert!(!truncated);
+        assert_eq!(counts.added, 1, "计数照算");
+
+        let page = NameDiffQuery {
+            unchanged: UnchangedRows::All,
+            rows: true,
+            limit: Some(2),
+            cursor: 2,
+            ..Default::default()
+        };
+        let (_, _, rows, truncated, next) = shape_report(outcome(), &page);
+        assert_eq!(rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(), vec!["/C", "/D"]);
+        assert!(truncated);
+        assert_eq!(next.as_deref(), Some("4"));
+    }
+
+    #[test]
+    fn unchanged_param_and_rules_echo() {
+        assert_eq!(UnchangedRows::parse(" ALL "), Some(UnchangedRows::All));
+        assert_eq!(UnchangedRows::parse("some"), None);
+        let echo = rules_echo(&NameRules::default(), &PureMetadata::default());
+        assert_eq!(
+            serde_json::to_value(&echo).unwrap(),
+            serde_json::json!({
+                "auto_name_prefixes": ["/Copy-of-", "/Copy-({n})-of-"],
+                "pure_metadata": "stamps_only",
+                "read_manifest": null
+            })
+        );
+    }
+}
