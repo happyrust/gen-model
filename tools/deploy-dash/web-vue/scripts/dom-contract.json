@@ -274,7 +274,7 @@
     {
       "id": "site-name",
       "milestone": "M4",
-      "done": true
+      "done": false
     },
     {
       "id": "site-name-msg",
@@ -314,7 +314,7 @@
     {
       "id": "svc-upgrade-modal",
       "milestone": "M4",
-      "done": true
+      "done": false
     },
     {
       "id": "target-site-select",

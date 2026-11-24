@@ -1,8 +1,8 @@
 // 改坏抽查（方案 §4.2，对应宪法第 VI 条「若回退到旧写法就会红」）：
 // 故意把实现改坏一处，确认看着它的用例会失败；跑完把文件改回去。用例移植走了样（测试通过但没护住行为）在这里会露出来。
 //
-//   node scripts/mutation-check.mjs           跑 scripts/mutations.mjs 里的全部
-//   node scripts/mutation-check.mjs m1-04     只跑编号以它开头的
+//   node scripts/mutation-check.mjs              跑 scripts/mutations.mjs 里的全部
+//   node scripts/mutation-check.mjs --only m2    只跑编号以它开头的（一个里程碑的，或者单独一条 m1-04；--only 可以省略）
 //
 // 每个里程碑往 mutations.mjs 里加自己的几条（不少于新用例的 5%），出口时跑一遍。它要跑几十遍测试，不进 npm run check。
 // 全部「改坏以后用例确实失败」退出码 0；有改坏了测试还通过的，或者要改的那一处找不到，退出码 1。
@@ -12,7 +12,8 @@ import { spawnSync } from 'node:child_process';
 import { WEB_VUE } from './lib/legacy.mjs';
 import mutations from './mutations.mjs';
 
-const only = process.argv[2] || '';
+const argv = process.argv.slice(2);
+const only = (argv[0] === '--only' ? argv[1] : argv[0]) || '';
 const vitest = path.join(WEB_VUE, 'node_modules', 'vitest', 'vitest.mjs');
 const BACKUP = '.before-mutation';
 

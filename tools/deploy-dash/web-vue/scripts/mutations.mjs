@@ -119,5 +119,196 @@ export default [
     replace: '(!err.hadToken',
     tests: ['tests/stores/jobsStore.test.ts'],
     expect: '下任务 401、带了令牌：说令牌不对，不说没带令牌'
+  },
+
+  // ── M2 概览、增量任务、任务记录 ──
+  {
+    id: 'm2-01',
+    what: '历史不满 1 分钟也给磁盘趋势',
+    file: 'src/domain/status.js',
+    find: '  if (spanMin < 1) return null;',
+    replace: '  if (spanMin < 0) return null;',
+    tests: ['tests/domain/overview.test.ts'],
+    expect: '历史不满 1 分钟、或不足两个点：还说不出趋势'
+  },
+  {
+    id: 'm2-02',
+    what: 'rs-server 没起好时 plant-ui 的链接照样能点',
+    file: 'src/domain/status.js',
+    find: "  if (rs.state === 'ok') return { plantUi: urls.rs_server, why: '', backend };",
+    replace: "  if (rs) return { plantUi: urls.rs_server, why: '', backend };",
+    tests: ['tests/domain/overview.test.ts'],
+    expect: 'plantUiLinks rs-server 没起好：plant-ui 置灰'
+  },
+  {
+    id: 'm2-03',
+    what: '启动任务做完以后，等着的 plant-ui 等待页不从名单里划掉',
+    file: 'src/domain/status.js',
+    find: '  pending.delete(String(j.id));\n',
+    replace: '',
+    tests: ['tests/domain/overview.test.ts'],
+    expect: 'settlePlantUiOpen 只收一次'
+  },
+  {
+    id: 'm2-04',
+    what: '状态格子一格里不再取最差的，后来的盖掉前面的',
+    file: 'src/domain/status.js',
+    find: '    if (c && (!cells[i] || SEV[c] > SEV[cells[i]])) cells[i] = c;',
+    replace: '    if (c) cells[i] = c;',
+    tests: ['tests/domain/overview.test.ts'],
+    expect: '状态格子：30 格、每格 30 秒、最右边是现在；一格里取最差的'
+  },
+  {
+    id: 'm2-05',
+    what: '明确选了「不对比」还是自动找一台来比',
+    file: 'src/domain/upgrade.js',
+    find: "  if (pref === '__none__') return null;\n",
+    replace: '',
+    tests: ['tests/domain/overview.test.ts'],
+    expect: '显式选不对比时返回 null'
+  },
+  {
+    id: 'm2-06',
+    what: '守护开关发反了：开着点一下还是发开',
+    file: 'src/stores/statusStore.ts',
+    find: '    const on = !wd.enabled;',
+    replace: '    const on = wd.enabled;',
+    tests: ['tests/stores/statusStore.test.ts'],
+    expect: '守护开关 开着点一下发关、关着点一下发开，发完刷新'
+  },
+  {
+    id: 'm2-07',
+    what: '点服务名打开网页时不再顺手换日志来源',
+    file: 'src/stores/statusStore.ts',
+    find: '    if (switchLog) useLogStore().setLogSource(svc);\n',
+    replace: '',
+    tests: ['tests/stores/statusStore.test.ts'],
+    expect: 'openServiceWeb rs_server 正常：同步切到 rs_server 日志'
+  },
+  {
+    id: 'm2-08',
+    what: '历史曲线每收到一份状态就采一个点，不等满 5 秒',
+    file: 'src/stores/statusStore.ts',
+    find: ' || now - histLastAt < HIST_STEP - 250) return;',
+    replace: ') return;',
+    tests: ['tests/stores/statusStore.test.ts'],
+    expect: '收到状态就采第一个点，之后满 5 秒才再采；连接不正常时不采'
+  },
+  {
+    id: 'm2-09',
+    what: '最近做完的任务没换，也当成有任务刚做完',
+    file: 'src/stores/jobsStore.ts',
+    find: '    } else if (id && id !== lastJobId) {',
+    replace: '    } else if (id) {',
+    tests: ['tests/stores/jobsStore.test.ts'],
+    expect: '第一份状态只记起点（顺便看最近一次自检），不把以前做完的任务当成刚做完'
+  },
+  {
+    id: 'm2-10',
+    what: '又点了另一条任务，前一条迟到的答复不再作废',
+    file: 'src/stores/jobsStore.ts',
+    find: '    const seq = ++outSeq;',
+    replace: '    const seq = outSeq;',
+    tests: ['tests/stores/jobsStore.test.ts'],
+    expect: '又点了另一条：前一条还在路上的答复作废'
+  },
+  {
+    id: 'm2-11',
+    what: '等人回答「要不要强行停止」的时候换了目标，照样去停',
+    file: 'src/stores/jobsStore.ts',
+    find: '      if (fleet.epoch !== ep || !ok) return;',
+    replace: '      if (!ok) return;',
+    tests: ['tests/stores/jobsStore.test.ts'],
+    expect: '停止一个服务没执行：确认后强行停的还是那一个服务；不确认就不停；等人回答的时候换了目标也不停'
+  },
+  {
+    id: 'm2-12',
+    what: '人往上翻以后，不再记新来了几行日志',
+    file: 'src/stores/logStore.ts',
+    find: '      else logUnseen.value += appended;',
+    replace: '      else logUnseen.value += 0;',
+    tests: ['tests/stores/logStore.test.ts'],
+    expect: '新来的行接在后面；人往上翻以后不再跟随，记着新来了几行'
+  },
+  {
+    id: 'm2-13',
+    what: '按级别或关键字筛日志时，「中间有几行没取」的占位行照样显示',
+    file: 'src/stores/logStore.ts',
+    find: "      if (ln.gap) return !q && logLevel.value === 'all';",
+    replace: '      if (ln.gap) return true;',
+    tests: ['tests/stores/logStore.test.ts'],
+    expect: '页面里只留最近 800 行；中间没取的用一行占位（筛选时不显示占位）'
+  },
+  {
+    id: 'm2-14',
+    what: '清空日志的搜索词以后不马上恢复，也要等 180 毫秒',
+    file: 'src/views/overview/LogCard.vue',
+    find: '  if (!q) { log.renderLogs(); return; }\n',
+    replace: '',
+    tests: ['tests/components/logCard.test.ts'],
+    expect: '搜索：输入停 180 毫秒再筛，命中的字标出来'
+  },
+  {
+    id: 'm2-15',
+    what: '做完但退出码不是 0 的任务也写成「完成」',
+    file: 'src/views/jobs/JobStateCell.vue',
+    find: "  if (j.state === 'done' && !j.exit_code) return plain('ok');",
+    replace: "  if (j.state === 'done') return plain('ok');",
+    tests: ['tests/components/jobs.test.ts'],
+    expect: '做完但退出码不是 0：红底「失败」，后面写退出码'
+  },
+  {
+    id: 'm2-16',
+    what: '置灰的版本标签点了照样有反应',
+    file: 'src/views/overview/ServiceVersionCell.vue',
+    find: '  if (v.value.upOff) return;\n',
+    replace: '',
+    tests: ['tests/components/overview.test.ts'],
+    expect: '置灰的版本标签（aria-disabled）点了不动'
+  },
+  {
+    id: 'm2-17',
+    what: '「增量任务」页签上的角标只数排队的，不数挂起的',
+    file: 'src/components/layout/TopHeader.vue',
+    find: '  return js ? (js.queued || 0) + (js.held || 0) : 0;',
+    replace: '  return js ? (js.queued || 0) : 0;',
+    tests: ['tests/components/queue.test.ts'],
+    expect: '页签上的角标是排队加挂起的批数'
+  },
+  {
+    id: 'm2-18',
+    what: '守护没暂停这个服务，菜单里也出「恢复自动重启」',
+    file: 'src/components/pops/ServiceRowMenu.vue',
+    find: 'const showWdResume = !!(wdSvc && wdSvc.paused);',
+    replace: 'const showWdResume = !!wdSvc;',
+    tests: ['tests/components/overview.test.ts'],
+    expect: '守护菜单 没暂停：没有'
+  },
+  {
+    id: 'm2-19',
+    what: '增量同步开关置灰时不再单说「后端连不上数据库」，当成后端没在跑',
+    file: 'src/components/layout/HeroStatusRow.vue',
+    find: "backendNoDb(st) ? '后端连不上数据库，现在改不了' : backendUnresponsive(st) ? ",
+    replace: 'backendUnresponsive(st) ? ',
+    tests: ['tests/components/overview.test.ts'],
+    expect: '队列开关 连不上数据库优先'
+  },
+  {
+    id: 'm2-20',
+    what: '对比下拉框选「添加…」也当成换了对比对象',
+    file: 'src/stores/upgradeStore.ts',
+    find: "    if (val === '__add__') {",
+    replace: "    if (val === '__never__') {",
+    tests: ['tests/components/overview.test.ts'],
+    expect: '换了对比对象：记进浏览器并去读对方的版本（不带站点）；选「添加…」不算换'
+  },
+  {
+    id: 'm2-21',
+    what: '解析保存还没有总数时，「正在跑」卡片不再说明不估剩余时间',
+    file: 'src/views/queue/QueueRunningCard.vue',
+    find: '  if ((b.data && b.data.pct === null && b.data.fill > 0) || (b.units && b.units.pct === null)) left.push(',
+    replace: '  if (b.units && b.units.pct === null) left.push(',
+    tests: ['tests/components/queue.test.ts'],
+    expect: '增量任务 没有总数：卡片底下说不估剩余'
   }
 ];

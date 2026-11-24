@@ -20,9 +20,10 @@
     "styles:sync": "node scripts/sync-styles.mjs --write",
     "styles:check": "node scripts/sync-styles.mjs",
     "dom:check": "node scripts/verify-dom-contract.mjs",
+    "ledger:check": "node scripts/ledger-check.mjs --ported",
     "gate": "node scripts/gate.mjs",
     "mutation": "node scripts/mutation-check.mjs",
-    "check": "npm run lint && npm run typecheck && npm run test && npm run domain:check && npm run styles:check && npm run dom:check && npm run gate"
+    "check": "npm run lint && npm run typecheck && npm run test && npm run domain:check && npm run styles:check && npm run dom:check && npm run ledger:check && npm run gate"
   },
   "dependencies": {
     "@vue/devtools-api": "8.2.1",
