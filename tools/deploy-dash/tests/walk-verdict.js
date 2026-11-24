@@ -2,13 +2,15 @@
 //   node walk-verdict.js <走查结果目录> --milestone M1 [--mode embedded|proxy] [--dist <web-vue/dist/index.html>] [--plan <walk-plan.json>]
 //
 // <走查结果目录> 是 walk-all.ps1 / walk-embedded.ps1 的 -Out。要过什么写在 walk-plan.json 的 milestones 里。
-// 依次查四件事，全过退出码 0，有一件不过退出码 1，用法或环境不对退出码 2：
+// 依次查五件事，全过退出码 0，有一件不过退出码 1，用法或环境不对退出码 2：
 //   1. 跑的是当前的构建产物：summary.txt 里页面的 sha256 开头和 dist/index.html 的一样；该跑的轮都跑了。
 //      内嵌模式（缺省，里程碑出口用）下页面地址就是模拟代理的地址；代理模式（日常用）下不是。
 //   2. 断言不比旧页面的基线差：基线里通过的断言这次都通过，基线里没有的步骤失败（STEP-FAIL）这次也不能有。
 //      只做了一部分的场景（plan 里写了 required）只看列出的那些断言。
 //   3. 请求和基线一致：reqlog-diff.js，里程碑期间只比 plan 里 paths 圈定的接口。
 //   4. 截图和基线一致：shot-diff.js，超出容差的每一张都要在 plan 的 shots 里登记了原因。
+//   5. 页面结构和基线一致：dom-diff.js 比场景里 dom 操作存下的结构（元素、类名、属性、文字），不一样的每一份都要在 plan 的 dom 里登记了原因。
+//      基线里没有结构记录的轮（早先录的那几轮）不比。
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -186,6 +188,41 @@ for (const r of rounds) {
     else fail(`${key} 超出容差且没有登记原因：${m[3]}`);
   }
   note(`${r}：${okCount} 张在容差内` + (explained.length ? `，${explained.length} 张超出但已登记原因` : ''));
+  for (const e of explained) console.log('      ' + e);
+}
+
+// ── 5. 页面结构和基线一致 ──
+console.log('── 5. 页面结构和基线比');
+const domRegistered = ms.dom || {};
+for (const r of rounds) {
+  const a = path.join(baseline, 'dom', r);
+  const b = path.join(runDir, 'dom', r);
+  if (!fs.existsSync(a)) { note(`${r}：基线里这一轮没有结构记录`); continue; }
+  if (!fs.existsSync(b)) { fail(`${r}：这次没有结构记录`); continue; }
+  const res = spawnSync(process.execPath, [tool('dom-diff.js'), a, b], { encoding: 'utf8' });
+  if (res.status !== 0 && res.status !== 1) { fail(`${r}：dom-diff.js 没跑成：${String(res.stderr || res.stdout).trim().slice(0, 200)}`); continue; }
+  let okCount = 0;
+  const explained = [];
+  let printing = false;
+  for (const line of String(res.stdout || '').split('\n')) {
+    const m = /^(OK {3}|DIFF )(\S+) {2}(.*)$/.exec(line);
+    if (!m) {
+      // 不一样的地方跟在 DIFF 那一行后面：没登记原因的打印出来
+      if (printing && line.startsWith('      ')) console.log('  ' + line);
+      continue;
+    }
+    printing = false;
+    const key = `${r}/${m[2]}`;
+    if (m[1].startsWith('OK')) {
+      okCount++;
+      if (domRegistered[key]) note(`${key} 已经和基线一致，walk-plan.json 里的登记可以去掉了`);
+      continue;
+    }
+    const why = domRegistered[key] || domRegistered[`${r}/*`];
+    if (why) explained.push(`${m[2]}（${m[3]}）：${why}`);
+    else { fail(`${key} 的结构和基线不一样且没有登记原因：${m[3]}`); printing = true; }
+  }
+  note(`${r}：${okCount} 份和基线一致` + (explained.length ? `，${explained.length} 份不一样但已登记原因` : ''));
   for (const e of explained) console.log('      ' + e);
 }
 
