@@ -382,10 +382,11 @@ fn dependency_unavailable(
 
 /// 这几个 503 是「等一等再来」，值得给客户端一个退避时长；别的 503 是「现在不行」，
 /// 不承诺什么时候行，给了反而像承诺。
-const RETRY_AFTER_CODES: [&str; 3] = [
+const RETRY_AFTER_CODES: [&str; 4] = [
     "overlay_rejected",
     "dependency_db_initializing",
     "dependency_db_unreadable",
+    "SOURCE_CHANGED",
 ];
 
 /// 浏览器端要读的响应头（实时历史几何 + 忙拒绝）。
@@ -1804,6 +1805,42 @@ mod tests {
         assert_eq!(
             response.headers().get(axum::http::header::RETRY_AFTER),
             Some(&HeaderValue::from_static("2"))
+        );
+    }
+
+    /// #321：版本表打开冻结会话时遇 E3D 正在写文件，必须回 503 `SOURCE_CHANGED` + `Retry-After`，
+    /// 不得误报 404 `SESSION_NOT_FOUND`；真缺会话照旧 404 且不给 `Retry-After`。
+    #[test]
+    fn version_table_source_changed_maps_to_retryable_503_while_missing_session_stays_404() {
+        let changing = handlers::unit_versions_error(
+            crate::fast_model::unit_versions::UnitVersionsError::new(
+                "SOURCE_CHANGED",
+                "打开 dbnum 8000 会话 1200 时库文件正在写入，请稍后重试",
+            ),
+        );
+        assert_eq!(changing.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(changing.code, "SOURCE_CHANGED");
+        let changing_resp = changing.into_response();
+        assert_eq!(changing_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            changing_resp.headers().get(axum::http::header::RETRY_AFTER),
+            Some(&HeaderValue::from_static("2"))
+        );
+
+        let missing = handlers::unit_versions_error(
+            crate::fast_model::unit_versions::UnitVersionsError::new(
+                "SESSION_NOT_FOUND",
+                "以会话 9999 打开 dbnum 8000 失败: session 9999 not found",
+            ),
+        );
+        assert_eq!(missing.status, StatusCode::NOT_FOUND);
+        let missing_resp = missing.into_response();
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+        assert!(
+            missing_resp
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .is_none()
         );
     }
 

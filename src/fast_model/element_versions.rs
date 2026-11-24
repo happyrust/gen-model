@@ -293,23 +293,14 @@ impl SessionSets {
             return Ok(set.clone());
         }
         let started = Instant::now();
-        let set = DbSet::new(self.attlib.clone()).with_element_cache();
-        set.add_db(DbFilePin {
-            file: self.file.clone(),
-            template: self.template.clone(),
-            db_type: Some(self.db_type.clone()),
-            sesno: Some(sesno),
-        })
-        .map_err(|e| {
-            UnitVersionsError::new(
-                "SESSION_NOT_FOUND",
-                format!(
-                    "以会话 {sesno} 打开 dbnum {}（{}）失败: {e}",
-                    self.dbnum,
-                    self.file.display()
-                ),
-            )
-        })?;
+        let set = open_pinned_session_with_retry(
+            self.attlib.clone(),
+            &self.file,
+            &self.template,
+            &self.db_type,
+            self.dbnum,
+            sesno,
+        )?;
         let set = Arc::new(set);
         self.built += 1;
         self.build_time += started.elapsed();
@@ -322,6 +313,100 @@ impl SessionSets {
         self.sets.insert(sesno, set.clone());
         Ok(set)
     }
+}
+
+/// E3D 存盘 / 退出瞬间文件正在写时，按会话打开冻结快照会报 `source changed while opening`；
+/// 短退避重试三次（共 850 ms），绝大多数写入重叠在进程内直接消化；持续在写时回 503 `SOURCE_CHANGED`（#321）。
+const SOURCE_CHANGED_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_millis(100),
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+];
+
+pub(crate) fn is_source_changed_text(text: &str) -> bool {
+    text.contains("source changed while opening")
+}
+
+pub(crate) fn is_source_changed_db_error(error: &e3d_io::DbElementError) -> bool {
+    match error {
+        e3d_io::DbElementError::Open { detail, .. } => is_source_changed_text(detail),
+        _ => is_source_changed_text(&error.to_string()),
+    }
+}
+
+fn session_open_error_detail(error: &e3d_io::DbElementError) -> String {
+    match error {
+        e3d_io::DbElementError::Open { detail, .. } => detail.clone(),
+        e3d_io::DbElementError::DbTypeMismatch {
+            expected, actual, ..
+        } => format!("库类型不匹配（期望 {expected}，实际 {actual}）"),
+        other => other.to_string(),
+    }
+}
+
+fn map_session_open_error(dbnum: u32, sesno: u32, error: &e3d_io::DbElementError) -> UnitVersionsError {
+    if is_source_changed_db_error(error) {
+        UnitVersionsError::new(
+            "SOURCE_CHANGED",
+            format!("打开 dbnum {dbnum} 会话 {sesno} 时库文件正在写入，请稍后重试"),
+        )
+    } else {
+        UnitVersionsError::new(
+            "SESSION_NOT_FOUND",
+            format!(
+                "以会话 {sesno} 打开 dbnum {dbnum} 失败: {}",
+                session_open_error_detail(error)
+            ),
+        )
+    }
+}
+
+fn open_with_retry_delays<T, F>(
+    dbnum: u32,
+    sesno: u32,
+    delays: &[Duration],
+    mut attempt: F,
+) -> Result<T, UnitVersionsError>
+where
+    F: FnMut() -> Result<T, e3d_io::DbElementError>,
+{
+    let mut attempt_idx = 0usize;
+    loop {
+        match attempt() {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                if is_source_changed_db_error(&error) && attempt_idx < delays.len() {
+                    let delay = delays[attempt_idx];
+                    attempt_idx += 1;
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
+                    }
+                    continue;
+                }
+                return Err(map_session_open_error(dbnum, sesno, &error));
+            }
+        }
+    }
+}
+
+pub(crate) fn open_pinned_session_with_retry(
+    attlib: Arc<e3d_attlib::AttlibData>,
+    file: &Path,
+    template: &Path,
+    db_type: &str,
+    dbnum: u32,
+    sesno: u32,
+) -> Result<DbSet, UnitVersionsError> {
+    open_with_retry_delays(dbnum, sesno, &SOURCE_CHANGED_RETRY_DELAYS, || {
+        let set = DbSet::new(attlib.clone()).with_element_cache();
+        set.add_db(DbFilePin {
+            file: file.to_path_buf(),
+            template: template.to_path_buf(),
+            db_type: Some(db_type.to_owned()),
+            sesno: Some(sesno),
+        })?;
+        Ok(set)
+    })
 }
 
 /// 元素级影响 → 版本词表。与单元表折叠用的是同一把尺子，只是这里没有「折叠」可言。
@@ -751,5 +836,69 @@ mod tests {
 
         let missing = slice_table(&table, Some(6), None, false).expect_err("6 不在链上");
         assert_eq!(missing.code, "SESSION_NOT_FOUND");
+    }
+
+    #[test]
+    fn source_changed_mid_open_retries_and_succeeds_when_write_settles() {
+        let secret_path = PathBuf::from("/srv/private/project/ams8000_0001");
+        let mut attempts = 0usize;
+        let delays = [Duration::ZERO, Duration::ZERO, Duration::ZERO];
+        let result = open_with_retry_delays(8000, 1200, &delays, || {
+            attempts += 1;
+            if attempts < 3 {
+                Err(e3d_io::DbElementError::Open {
+                    file: secret_path.clone(),
+                    detail: "source changed while opening frozen session".into(),
+                })
+            } else {
+                Ok(42u32)
+            }
+        });
+        assert_eq!(result.expect("第 3 次重试应收敛成功"), 42);
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn persistent_source_changed_returns_503_code_without_leaking_server_path() {
+        let secret_path = PathBuf::from("/srv/private/project/ams8000_0001");
+        let mut attempts = 0usize;
+        let delays = [Duration::ZERO, Duration::ZERO, Duration::ZERO];
+        let err = open_with_retry_delays::<(), _>(8000, 1200, &delays, || {
+            attempts += 1;
+            Err(e3d_io::DbElementError::Open {
+                file: secret_path.clone(),
+                detail: "source changed while opening frozen session".into(),
+            })
+        })
+        .expect_err("持续在写应返回可重试错误");
+        assert_eq!(attempts, 4, "首试 + 3 次重试共 4 次");
+        assert_eq!(err.code, "SOURCE_CHANGED");
+        assert!(
+            !err.message.contains("/srv/private"),
+            "对外报错不得泄露服务端完整路径：{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn missing_session_fails_immediately_as_session_not_found_without_leaking_path() {
+        let secret_path = PathBuf::from("/srv/private/project/ams8000_0001");
+        let mut attempts = 0usize;
+        let delays = [Duration::ZERO, Duration::ZERO, Duration::ZERO];
+        let err = open_with_retry_delays::<(), _>(8000, 9999, &delays, || {
+            attempts += 1;
+            Err(e3d_io::DbElementError::Open {
+                file: secret_path.clone(),
+                detail: "open at Some(9999): session 9999 not found".into(),
+            })
+        })
+        .expect_err("真实缺会话应返回 SESSION_NOT_FOUND");
+        assert_eq!(attempts, 1, "真实缺会话不得做无谓重试");
+        assert_eq!(err.code, "SESSION_NOT_FOUND");
+        assert!(
+            !err.message.contains("/srv/private"),
+            "对外报错不得泄露服务端完整路径：{}",
+            err.message
+        );
     }
 }
