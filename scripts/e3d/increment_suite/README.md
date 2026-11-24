@@ -177,12 +177,19 @@ increment_suite/
   room/      8 个           房间：成员移入 / PANE 移动 / PAVE 顶点 / FRMW 改名
   compound/  4 个           复合动作：改名+移动+增子件 / 两棵树同窗改
   h03/       5 个           H03 双库：7998 探针 / 基线 / 前进腿
+  name_keyed/ 14 个         名称口径（ADR-098，#139）验收用例 4–8：重建改尺寸 / 重建换名 / 只改 FUNC / 改复制件的无名成员 /
+                            无名设备 / Copy-of 成员与设备。登记在片段 manifest.d/T6-name-keyed.json（status 都是 draft，还没在 E3D 上跑过）
   rvm-truth.json           RVM 验证模型：每条写腿应有的几何变化（见下「RVM 真值」节）
   Export-SuiteRvmTruth.ps1 每腿之后只读导出 RVM → rvm-truth/<sesno>.json，并对拍
   Compare-SuiteRvmTruth.ps1 两份快照按名对拍 + 按模型判定
 ```
 
-共 **75 个 `.mac`**，全部通过 `Record-Db8000SessionChain.ps1:70-94` 的录制纪律检查。
+共 **75 个 `.mac`**，全部通过 `Record-Db8000SessionChain.ps1:70-94` 的录制纪律检查。`name_keyed/` 的 14 个是之后加的，
+2026-11-25 按同一套规则（恰好一个 `SAVEWORK`、不带 `QUIT` / `FINISH` / `MERGE` / `PURGE` / `COMPACT`、`ALPHA LOG` 成对、有 `Q REF` 与 `Q NAME`）
+静态检查过；其中 `name_keyed/eqa_func_restore.mac` 的 `FUNC UNSET` 没在 TTY 上试过，首跑先经入口 `-DryRun`。
+
+名称口径的方案用例 1–3 用的是已有的宏（`attr/rename_apply.mac`、`connect/bran_del_member_apply.mac` + `connect/bran_del_member_restore.mac`、
+`delete/recreate_same_name_apply.mac`），它们在名称口径下的期望写在主清单对应用例的 `name_keyed` 键与片段的 `baseline_cases` 里。
 
 ## 占位符
 
