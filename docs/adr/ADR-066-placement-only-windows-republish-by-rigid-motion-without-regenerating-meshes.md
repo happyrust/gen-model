@@ -148,12 +148,14 @@ e3d-model `ElementDiff::is_placement_only` 现成，四项排除（类型 / 属�
    （2026-09-14 起走目录构件 GMRE），只有这一条接得住「FIXING 在 SCTN 下挪位」；我们今天不把它的 `TMPL` 负体扣到宿主上，但 core 那一票是「重建」，
    少算方向两票缺一不放行。结构件**自己**挪位不在此列（它的网格只依赖自身属性 + 目录）。
    **第六 / 七 / 八类（2026-09-30 修订 · GitHub #36）：越过锚点边界的几何依赖。** e3d-model 09-27 起 GENSEC 两端扣 `JOIS` / `JOIE`
-   关节 FIXING 名下的负体（`elmodl::collect_joint_negatives`），09-15 起 WALL / GWALL 扣名下刀的世界体（`collect_host_fixings` /
-   `collect_host_sleeves`），WALL 名下 FIXING 的实例标架由 `fixing_host_frame` 沿墙 spine 现算——三处都读锚点子树**之外**的东西，
+   关节 FIXING 名下的负体（`elmodl::collect_joint_negatives`），09-15 起 WALL / GWALL 扣名下刀的世界体（`collect_host_cutters`；
+   2026-11-12 之前是 `collect_host_fixings` / `collect_host_sleeves` 两份），WALL 名下 FIXING 的实例标架由 `fixing_host_frame` 沿墙 spine 现算——三处都读锚点子树**之外**的东西，
    前五类只看锚点及其祖先的 noun，接不住。判在 `window_root_plan::anchor_subtree_exclusion`（事实由 `anchor_subtree_facts` 沿 T 端
    成员表把锚点子树走一遍收齐，子树超过 20 万元素就不审、判不刚），排在前五类与路由容器之后：
    (d) **宿主墙上的刀**：锚点之上有 WALL / GWALL（中间没隔着同名刀），锚点自己或名下有那面墙开洞用的刀（WALL 名下 `DESP` 凑得齐
    10 项的 FIXING、GWALL 名下的 SBFI，与 e3d-model 的收刀同一种下钻）——挪刀不挪墙，洞停在原处。原因带 `host cutter owner <宿主>`；
+   （2026-11-14 并入 e3d-model #64 之后：弧墙 WALL 名下 datum 树里的 FIXING 改按目录负体开洞，不再走 `collect_host_cutters`；
+   WALL 这一行照 `DESP` 留着只会多判不刚，datum 树里的件另由 (e) 一律判不刚。）
    (e) **WALL datum 的现算标架**：锚点之上有 WALL 名下的 `JLDATU` / `PLDATU`——这两级没有 POS/ORI，`world_matrix` 在这条链上折出的 Δ
    不是 FIXING 真正的位移（GENSEC 名下的 datum `world_matrix` 认得，且已被规则 M 挡住）；
    (f) **跨锚点边界的结构连接**：子树里的 GENSEC 的关节 FIXING 在子树外（梁端的刀口不随 Δ 走），或子树里的关节 FIXING 被子树外的
@@ -288,3 +290,18 @@ Baked / Canonical 在这条规则下没有区别，不必补本地盒字段。
   `bake_element` 的 `world_bounds` 是世界网格顶点的紧 AABB（`e3d_model_service.rs:1535-1543`），本地盒过矩阵对含旋转的 `Δ` 一律偏松。
   D3 改成「纯平移加 `t`；含旋转读网格顶点」，两种形状都不需要本地盒，不补字段。
 - **Q2** `published_via` 要不要进 `/dbnums` 四格的陈述（「已追平：其中 N 根为前移」）——先只落行，看 live #2 用不用得上。
+
+## 实现状态（2026-10-27 追记）
+
+> 依据：`docs/specs/incr-gen-audit/spec.md` R-B-11 / R-P-16 / R-P-19 / R-C-18（审计按 2026-10-27 工作树）。
+> 本节只追记，D1 与既有追记原文不改；冲突处以本节为准。
+
+- **T-P-3 · D1 的 `transform` 不是并列去向，是 `regen` 的子集加提示。** 生产 DESI 上 `transform ⊆ regen`，另给
+  `transform_units` 提示，`work_items` / `units` 的动作不变（`model_update_plan.rs:144-147`；`window_root_plan.rs:1909-1911,2362-2365`）。
+  窗口去向仍是四个：`regen` / `delete` / `advance` / `lazy`（`window_root_plan.rs:12-27,163-171,238-270`）。
+- **T-P-3 · 「默认仍关」作废。** 刚体开关 `model_transform_cheap_path` 未配置时为开（`options.rs:2310-2342`；
+  R-C-18 `options.rs:2335-2342`）。
+- **T-P-3 · 刚体分桶以 P4（设计引用级联）开为前置。** P4 关时 `rigid_motion_cascade_off`、不分桶；级联扩进来的根
+  一律不走便宜路；刚体开关关时 `classify_transform_roots` 空返回（`window_root_plan.rs:1754-1757,1797-1806`；
+  `rigid_motion.rs:90-91,107-110,143-147`）。
+

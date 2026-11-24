@@ -1,0 +1,9 @@
+-- restore 搭档: ida_gaps/c4_nondesi_desc_apply.mac | 还原孤立 SCOM DESC 回基线文本
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-T5-C4-RESTORE-ALIVE
+/AIOS-T5-C4-ORPHAN
+DESC 'AIOS T5 CT-C4 non-desi baseline'
+Q DESC
+SAVEWORK 'AIOS suite T5 CT-C4 restore: orphan SCOM DESC restored in non-DESI db5052'
+$P SUITE-T5-C4-RESTORE-DONE
+ALPHA LOG END

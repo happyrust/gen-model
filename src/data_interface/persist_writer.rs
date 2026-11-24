@@ -18,13 +18,21 @@
 //! 失败不中断消费：**队列必须被排空**，否则生产者卡在 `send` 上永远收不了尾。要不要在第一笔
 //! 失败之后继续往库里写，由 [`OnWriteError`] 决定——账都记着，由调用方最后裁决。
 //!
+//! 例外是库连接断了（[`crate::sul_db_link`] 判断开，ADR-104）：排空要等的正是那条断了的连接。
+//! 这时写者停收——在飞那笔不等期限、记一笔失败，队里排着的计入 [`WriterOutcome::abandoned`]，
+//! 接收端随写者一起丢掉，生产者下一次 `send` 立刻报错。两档 [`OnWriteError`] 在这里一样。
+//!
 //! 每一笔都带期限（[`transaction_timeout`]）：WS router 会把 pending response 留到重连，一次挂起
 //! 就是一条 lane 永远收不了尾（2026-09-06 run-ad 16:38）。超时按可重试处理再试一次，仍超就记账。
 
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use aios_core::SUL_DB;
 use surrealdb::{Surreal, engine::any::Any};
+
+use crate::sul_db_link::{LinkHandle, LinkLost};
 
 /// 属性 lane 的有界队列容量：解析最多领先写者这么多笔事务。
 pub(crate) const QUEUE_CAPACITY: usize = 100;
@@ -53,6 +61,20 @@ pub(crate) fn transaction_timeout(sql_bytes: usize) -> Duration {
 pub struct WriteJob {
     pub sql: String,
     pub label: String,
+    /// 这一笔写成之后算多少条已存（入库进度的分子，`ingest_progress`）。缺省 0 = 不计数。
+    pub units: u64,
+    /// 这一笔算哪一段。目录依赖段写成一笔另记一笔（[`Lane::written_dependency`]），不动 `units` 那个数。
+    pub segment: WriteSegment,
+}
+
+/// 一笔事务属于入库的哪一段（Spec 043 FR-041）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WriteSegment {
+    /// 元素批、模型切片，以及不单列进度的那些笔。
+    #[default]
+    Elements,
+    /// 基线收尾的目录依赖事务：进度里单列「目录依赖 a / b 笔」。
+    Dependency,
 }
 
 impl WriteJob {
@@ -60,7 +82,19 @@ impl WriteJob {
         Self {
             sql: sql.into(),
             label: label.into(),
+            units: 0,
+            segment: WriteSegment::Elements,
         }
+    }
+
+    pub(crate) fn with_units(mut self, units: u64) -> Self {
+        self.units = units;
+        self
+    }
+
+    pub(crate) fn in_segment(mut self, segment: WriteSegment) -> Self {
+        self.segment = segment;
+        self
     }
 }
 
@@ -93,6 +127,10 @@ pub struct WriterOutcome {
     /// 两半都收工——按「到排空」算，模型 lane 的账会被数据半边的收工时刻顶上去（7997 实测：模型半边
     /// 58 s 就写完了，账上却是 110 s）。
     pub elapsed_ms: u64,
+    /// 库连接断了、整条 lane 提前收工时的那一次断开（ADR-104）。
+    pub link_lost: Option<LinkLost>,
+    /// 断开时还排在队里、没发的笔数。丢接收端那一刻正卡在 `send` 上的那一笔可能漏计，所以是「至少」。
+    pub abandoned: usize,
 }
 
 impl WriterOutcome {
@@ -107,8 +145,13 @@ impl WriterOutcome {
     /// 把账折成一句话；`None` = 干净。
     pub(crate) fn failure(&self, what: &str) -> Option<String> {
         (self.errors > 0).then(|| {
+            let left_behind = if self.link_lost.is_some() {
+                format!("; 库连接已断，至少 {} 笔排着没发", self.abandoned)
+            } else {
+                String::new()
+            };
             format!(
-                "{what} SurrealDB write failed {} time(s); samples: {}",
+                "{what} SurrealDB write failed {} time(s); samples: {}{left_behind}",
                 self.errors,
                 self.samples.join("; ")
             )
@@ -118,8 +161,15 @@ impl WriterOutcome {
     /// 排空时打的那一行账（ADR-077 后果 6）。
     pub(crate) fn summary(&self, lane: &str) -> String {
         format!(
-            "persist lane drained: lane={lane} transactions={} bytes={} elapsed_ms={} conflict_retries={} timeouts={} errors={}",
-            self.transactions, self.bytes, self.elapsed_ms, self.conflict_retries, self.timeouts, self.errors
+            "persist lane drained: lane={lane} transactions={} bytes={} elapsed_ms={} conflict_retries={} timeouts={} errors={} link_lost={} abandoned={}",
+            self.transactions,
+            self.bytes,
+            self.elapsed_ms,
+            self.conflict_retries,
+            self.timeouts,
+            self.errors,
+            self.link_lost.is_some(),
+            self.abandoned
         )
     }
 }
@@ -130,61 +180,89 @@ enum Attempt {
     Conflict(anyhow::Error),
     TimedOut,
     Failed(anyhow::Error),
+    /// 库连接判断开了：这一笔不等期限，整条 lane 收工。
+    LinkLost,
 }
 
-async fn attempt_once(db: &Surreal<Any>, job: &WriteJob, context: &str) -> Attempt {
-    let request = async {
-        let mut response = db
-            .query(job.sql.clone())
-            .await
-            .map_err(|error| anyhow::anyhow!("{context} transport failed: {error}"))?;
-        // 回滚掉的事务会给出错语句之前的每一条都报一句笼统的「事务失败」，只看第一条永远看不到
-        // 真正的原因：全部摘出来、按语句序排好。
-        let mut errors = response.take_errors().into_iter().collect::<Vec<_>>();
-        errors.sort_by_key(|(index, _)| *index);
-        if !errors.is_empty() {
-            anyhow::bail!(
-                "{context} statements failed: {}",
-                errors
-                    .into_iter()
-                    .map(|(index, error)| format!("statement {index}: {error}"))
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            );
-        }
-        Ok::<(), anyhow::Error>(())
-    };
-    match tokio::time::timeout(transaction_timeout(job.sql.len()), request).await {
-        Ok(Ok(())) => Attempt::Done,
-        Ok(Err(error))
-            if crate::surreal_retry::is_retryable_surreal_write_error(&error.to_string()) =>
-        {
-            Attempt::Conflict(error)
-        }
-        Ok(Err(error)) => Attempt::Failed(error),
-        Err(_) => Attempt::TimedOut,
+/// 生产的「发一笔」：把事务文本发给 `db`、等它回话。传输失败与语句失败都成 `Err`，文字带 `context`。
+async fn send_to(db: &Surreal<Any>, sql: String, context: &str) -> anyhow::Result<()> {
+    let mut response = db
+        .query(sql)
+        .await
+        .map_err(|error| anyhow::anyhow!("{context} transport failed: {error}"))?;
+    // 回滚掉的事务会给出错语句之前的每一条都报一句笼统的「事务失败」，只看第一条永远看不到
+    // 真正的原因：全部摘出来、按语句序排好。
+    let mut errors = response.take_errors().into_iter().collect::<Vec<_>>();
+    errors.sort_by_key(|(index, _)| *index);
+    if !errors.is_empty() {
+        anyhow::bail!(
+            "{context} statements failed: {}",
+            errors
+                .into_iter()
+                .map(|(index, error)| format!("statement {index}: {error}"))
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
+    }
+    Ok(())
+}
+
+/// 发一次：请求（带期限）与断开信号竞速，已经断着就不发。
+async fn attempt_once<S, F>(send: &S, job: &WriteJob, link: &LinkHandle) -> Attempt
+where
+    S: Fn(String) -> F,
+    F: Future<Output = anyhow::Result<()>>,
+{
+    let request = tokio::time::timeout(transaction_timeout(job.sql.len()), send(job.sql.clone()));
+    tokio::select! {
+        biased;
+        () = link.until_down() => Attempt::LinkLost,
+        result = request => match result {
+            Ok(Ok(())) => Attempt::Done,
+            Ok(Err(error))
+                if crate::surreal_retry::is_retryable_surreal_write_error(&error.to_string()) =>
+            {
+                Attempt::Conflict(error)
+            }
+            Ok(Err(error)) => Attempt::Failed(error),
+            Err(_) => Attempt::TimedOut,
+        },
     }
 }
 
-/// 执行一笔：冲突按指数退避重试、超时再试一次，其余错误原样返回。账记在 `outcome` 上。
+/// 一笔没写成：库连接断了（整条 lane 收工），或者别的失败（记账，按 [`OnWriteError`] 走）。
+enum JobFailure {
+    LinkLost(LinkLost),
+    Failed(anyhow::Error),
+}
+
+/// 执行一笔：冲突按指数退避重试、超时再试一次，其余错误原样返回；库连接断了立刻返回、不再重试。
+/// 账记在 `outcome` 上。
 ///
 /// **要求事务文本幂等。** 冲突时整笔一行都没落、原样重发是安全的；超时那一档库那头可能已经提交，
 /// 重发靠 `INSERT IGNORE` / `UPSERT` 收敛——两条 lane 渲的行都是这个形状。
-async fn execute_job(
-    db: &Surreal<Any>,
+async fn execute_job<S, F>(
+    send: &S,
     job: &WriteJob,
     context: &str,
+    link: &LinkHandle,
     outcome: &mut WriterOutcome,
-) -> anyhow::Result<()> {
+) -> Result<(), JobFailure>
+where
+    S: Fn(String) -> F,
+    F: Future<Output = anyhow::Result<()>>,
+{
     let mut conflicts = 0usize;
     let mut timeouts = 0usize;
     loop {
-        match attempt_once(db, job, context).await {
+        match attempt_once(send, job, link).await {
             Attempt::Done => return Ok(()),
             Attempt::Conflict(error) => {
                 conflicts += 1;
                 if conflicts >= CONFLICT_ATTEMPTS {
-                    return Err(error.context(format!("{}: conflict retries exhausted", job.label)));
+                    return Err(JobFailure::Failed(
+                        error.context(format!("{}: conflict retries exhausted", job.label)),
+                    ));
                 }
                 outcome.conflict_retries += 1;
                 tokio::time::sleep(crate::surreal_retry::conflict_retry_backoff(conflicts)).await;
@@ -193,49 +271,109 @@ async fn execute_job(
                 timeouts += 1;
                 outcome.timeouts += 1;
                 if timeouts > TIMEOUT_RETRIES {
-                    anyhow::bail!(
+                    return Err(JobFailure::Failed(anyhow::anyhow!(
                         "{context} timed out {timeouts} time(s) after {:?} each ({} bytes): {}",
                         transaction_timeout(job.sql.len()),
                         job.sql.len(),
                         job.label
-                    );
+                    )));
                 }
             }
-            Attempt::Failed(error) => return Err(error.context(job.label.clone())),
+            Attempt::Failed(error) => {
+                return Err(JobFailure::Failed(error.context(job.label.clone())));
+            }
+            Attempt::LinkLost => {
+                return Err(JobFailure::LinkLost(LinkLost::from_status(
+                    &link.current(),
+                    format!("{} 没写完", job.label),
+                )));
+            }
         }
     }
 }
 
-/// 起一个单写者：逐笔从队列取事务、逐笔执行（含期限与冲突重试），直到队列关闭并排空。
-pub(crate) fn spawn_writer(
-    receiver: flume::Receiver<WriteJob>,
-    context: &'static str,
-    on_error: OnWriteError,
-) -> tokio::task::JoinHandle<WriterOutcome> {
-    spawn_writer_on(SUL_DB.clone(), receiver, context, on_error)
-}
-
-/// [`spawn_writer`] 的显式句柄版（测试对一次性 `mem://` 实例用）。
+/// 起一个单写者：逐笔从队列取事务、逐笔执行（含期限与冲突重试），直到队列关闭并排空；
+/// 库连接断了就停收（见模块注释）。
+///
+/// 库由调用方给（测试对一次性 `mem://` 实例用）。过去还有一个取本进程 `SUL_DB` 的包装，
+/// 它没有任何调用方——写者要写哪个库是任务自己的事，不该由这里默认成进程那一个。
+///
+/// `written_units` 只在一笔**写成**之后加上它的 [`WriteJob::units`]：队里等着的、写失败的、
+/// `StopWriting` 丢掉的都不算——进度只报库里真有的。`written_dependency` 同一个口径，数的是
+/// [`WriteSegment::Dependency`] 写成的笔数。
 pub(crate) fn spawn_writer_on(
     db: Surreal<Any>,
     receiver: flume::Receiver<WriteJob>,
     context: &'static str,
     on_error: OnWriteError,
+    written_units: Arc<AtomicU64>,
+    written_dependency: Arc<AtomicU64>,
+    link: LinkHandle,
 ) -> tokio::task::JoinHandle<WriterOutcome> {
+    let send = move |sql: String| {
+        let db = db.clone();
+        async move { send_to(&db, sql, context).await }
+    };
+    spawn_writer_with(
+        send,
+        receiver,
+        context,
+        on_error,
+        written_units,
+        written_dependency,
+        link,
+    )
+}
+
+/// [`spawn_writer_on`] 的本体，「发一笔」由调用方给：测试注入永不返回的 future，模拟请求挂在断了的连接上。
+fn spawn_writer_with<S, F>(
+    send: S,
+    receiver: flume::Receiver<WriteJob>,
+    context: &'static str,
+    on_error: OnWriteError,
+    written_units: Arc<AtomicU64>,
+    written_dependency: Arc<AtomicU64>,
+    link: LinkHandle,
+) -> tokio::task::JoinHandle<WriterOutcome>
+where
+    S: Fn(String) -> F + Send + Sync + 'static,
+    F: Future<Output = anyhow::Result<()>> + Send + 'static,
+{
     tokio::task::spawn(async move {
         let started = Instant::now();
         let mut last_write_done: Option<Duration> = None;
         let mut outcome = WriterOutcome::default();
-        while let Ok(job) = receiver.recv_async().await {
+        loop {
+            let job = tokio::select! {
+                biased;
+                () = link.until_down() => {
+                    let lost = LinkLost::from_status(&link.current(), format!("{context} 停收"));
+                    give_up(&mut outcome, &receiver, context, lost);
+                    break;
+                }
+                received = receiver.recv_async() => match received {
+                    Ok(job) => job,
+                    Err(_) => break,
+                },
+            };
             if outcome.errors > 0 && on_error == OnWriteError::StopWriting {
                 continue;
             }
-            match execute_job(&db, &job, context, &mut outcome).await {
+            match execute_job(&send, &job, context, &link, &mut outcome).await {
                 Ok(()) => {
                     outcome.transactions += 1;
                     outcome.bytes += job.sql.len();
+                    written_units.fetch_add(job.units, Ordering::Relaxed);
+                    if job.segment == WriteSegment::Dependency {
+                        written_dependency.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
-                Err(error) => outcome.record(context, error),
+                Err(JobFailure::Failed(error)) => outcome.record(context, error),
+                Err(JobFailure::LinkLost(lost)) => {
+                    give_up(&mut outcome, &receiver, context, lost);
+                    last_write_done = Some(started.elapsed());
+                    break;
+                }
             }
             last_write_done = Some(started.elapsed());
         }
@@ -244,6 +382,19 @@ pub(crate) fn spawn_writer_on(
             .as_millis() as u64;
         outcome
     })
+}
+
+/// 库连接断了：记一笔失败、记下这次断开，队里已有的非阻塞取出计入 `abandoned`。调用方随即结束写者，
+/// 接收端跟着丢掉，生产者的 `send` 立刻报错。
+fn give_up(
+    outcome: &mut WriterOutcome,
+    receiver: &flume::Receiver<WriteJob>,
+    context: &str,
+    lost: LinkLost,
+) {
+    outcome.record(context, anyhow::Error::new(lost.clone()));
+    outcome.link_lost = Some(lost);
+    outcome.abandoned += receiver.drain().count();
 }
 
 /// 收尾写入管线：先关闭 sender、等写者把队列排空，再把账交出去。
@@ -270,31 +421,51 @@ pub struct Lane {
     name: &'static str,
     sender: Option<flume::Sender<WriteJob>>,
     writer: tokio::task::JoinHandle<WriterOutcome>,
+    written_units: Arc<AtomicU64>,
+    written_dependency: Arc<AtomicU64>,
 }
 
 impl Lane {
-    /// 在 `SUL_DB` 上起一条 lane。
-    pub(crate) fn spawn(name: &'static str, capacity: usize, on_error: OnWriteError) -> Self {
-        Self::spawn_on(SUL_DB.clone(), name, capacity, on_error)
-    }
-
-    /// [`Lane::spawn`] 的显式句柄版（测试用）。
+    /// 在 `db` 上起一条 lane。库与库连接状态都由调用方显式给——`Lane` 自己不设默认。
     pub(crate) fn spawn_on(
         db: Surreal<Any>,
         name: &'static str,
         capacity: usize,
         on_error: OnWriteError,
+        link: LinkHandle,
     ) -> Self {
         let (sender, receiver) = flume::bounded::<WriteJob>(capacity.max(1));
+        let written_units = Arc::new(AtomicU64::new(0));
+        let written_dependency = Arc::new(AtomicU64::new(0));
         Self {
             name,
             sender: Some(sender),
-            writer: spawn_writer_on(db, receiver, name, on_error),
+            writer: spawn_writer_on(
+                db,
+                receiver,
+                name,
+                on_error,
+                written_units.clone(),
+                written_dependency.clone(),
+                link,
+            ),
+            written_units,
+            written_dependency,
         }
     }
 
     pub(crate) fn name(&self) -> &'static str {
         self.name
+    }
+
+    /// 写成的那些笔的 [`WriteJob::units`] 之和，边写边涨；进度采样器拿着它读，不等排空。
+    pub(crate) fn written_units(&self) -> Arc<AtomicU64> {
+        self.written_units.clone()
+    }
+
+    /// 目录依赖段（[`WriteSegment::Dependency`]）写成的笔数，边写边涨。
+    pub(crate) fn written_dependency(&self) -> Arc<AtomicU64> {
+        self.written_dependency.clone()
     }
 
     /// 给生产者的那一头。`drain` 之后再调是编程错误。
@@ -359,8 +530,14 @@ mod tests {
     #[test]
     fn the_transaction_timeout_grows_with_bytes_and_caps() {
         assert_eq!(transaction_timeout(0), Duration::from_secs(30));
-        assert_eq!(transaction_timeout(2 * 1024 * 1024), Duration::from_secs(46));
-        assert_eq!(transaction_timeout(64 * 1024 * 1024), Duration::from_secs(180));
+        assert_eq!(
+            transaction_timeout(2 * 1024 * 1024),
+            Duration::from_secs(46)
+        );
+        assert_eq!(
+            transaction_timeout(64 * 1024 * 1024),
+            Duration::from_secs(180)
+        );
     }
 
     /// 解析失败时也要先排空写者：不等待就返回的实现会把已解析的数据连同通道一起丢掉，
@@ -410,7 +587,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_lane_lands_every_job_and_keeps_the_account() {
         let db = database("lane").await;
-        let lane = Lane::spawn_on(db.clone(), "element batch", 4, OnWriteError::Continue);
+        let lane = Lane::spawn_on(
+            db.clone(),
+            "element batch",
+            4,
+            OnWriteError::Continue,
+            LinkHandle::steady(),
+        );
         let sender = lane.sender();
         let mut bytes = 0usize;
         for n in 0..10 {
@@ -446,7 +629,13 @@ mod tests {
         }
         let db = database("idle_tail").await;
         let spawned = Instant::now();
-        let lane = Lane::spawn_on(db.clone(), "model slice", 2, OnWriteError::StopWriting);
+        let lane = Lane::spawn_on(
+            db.clone(),
+            "model slice",
+            2,
+            OnWriteError::StopWriting,
+            LinkHandle::steady(),
+        );
         let sender = lane.sender();
         sender.send_async(pe_job(9, 0)).await.unwrap();
         sender.send_async(pe_job(9, 1)).await.unwrap();
@@ -481,8 +670,20 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn two_lanes_write_the_same_database_concurrently() {
         let db = database("two_lanes").await;
-        let attributes = Lane::spawn_on(db.clone(), "element batch", 4, OnWriteError::Continue);
-        let model = Lane::spawn_on(db.clone(), "model slice", 2, OnWriteError::StopWriting);
+        let attributes = Lane::spawn_on(
+            db.clone(),
+            "element batch",
+            4,
+            OnWriteError::Continue,
+            LinkHandle::steady(),
+        );
+        let model = Lane::spawn_on(
+            db.clone(),
+            "model slice",
+            2,
+            OnWriteError::StopWriting,
+            LinkHandle::steady(),
+        );
         let attribute_sender = attributes.sender();
         let model_sender = model.sender();
         let producers = tokio::join!(
@@ -527,7 +728,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_statement_error_is_recorded_and_stop_writing_skips_the_rest() {
         let db = database("stop").await;
-        let lane = Lane::spawn_on(db.clone(), "model slice", 2, OnWriteError::StopWriting);
+        let lane = Lane::spawn_on(
+            db.clone(),
+            "model slice",
+            2,
+            OnWriteError::StopWriting,
+            LinkHandle::steady(),
+        );
         let sender = lane.sender();
         sender
             .send_async(WriteJob::new(
@@ -565,7 +772,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn continue_keeps_writing_after_a_failure() {
         let db = database("continue").await;
-        let lane = Lane::spawn_on(db.clone(), "element batch", 2, OnWriteError::Continue);
+        let lane = Lane::spawn_on(
+            db.clone(),
+            "element batch",
+            2,
+            OnWriteError::Continue,
+            LinkHandle::steady(),
+        );
         let sender = lane.sender();
         sender
             .send_async(WriteJob::new(
@@ -579,5 +792,282 @@ mod tests {
         let outcome = lane.drain().await;
         assert_eq!(outcome.errors, 1);
         assert_eq!(outcome.transactions, 1);
+    }
+
+    /// 入库进度的分子：只认写成的笔，而且边写边涨——等到排空才有数的话，采样器在任务里一直读到 0。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_written_units_count_only_landed_jobs_while_the_lane_runs() {
+        let db = database("units").await;
+        let lane = Lane::spawn_on(
+            db.clone(),
+            "element batch",
+            2,
+            OnWriteError::Continue,
+            LinkHandle::steady(),
+        );
+        let written = lane.written_units();
+        let sender = lane.sender();
+        sender.send_async(pe_job(5, 0).with_units(3)).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while written.load(Ordering::Relaxed) < 3 {
+            assert!(Instant::now() < deadline, "写成的那笔没有在排空之前计进去");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        sender
+            .send_async(
+                WriteJob::new(
+                    "BEGIN TRANSACTION; THROW 'bad batch'; COMMIT TRANSACTION;",
+                    "element batch #1",
+                )
+                .with_units(5),
+            )
+            .await
+            .unwrap();
+        sender.send_async(pe_job(5, 2).with_units(2)).await.unwrap();
+        sender.send_async(pe_job(5, 3)).await.unwrap();
+        drop(sender);
+        let outcome = lane.drain().await;
+        assert_eq!(outcome.errors, 1);
+        assert_eq!(outcome.transactions, 3);
+        assert_eq!(
+            written.load(Ordering::Relaxed),
+            5,
+            "写失败的那笔带的 5 条不算，不带条数的那笔算 0"
+        );
+    }
+
+    /// 模型 lane（`StopWriting`）坏了一笔之后，后面交进来的都不写、也不计数：库断了以后模型段的进度停在那一刻，
+    /// 不会跟着还在交片的生产端涨到总数。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_lane_counts_nothing_after_the_failure() {
+        let db = database("stopped-units").await;
+        let lane = Lane::spawn_on(
+            db.clone(),
+            "model slice",
+            2,
+            OnWriteError::StopWriting,
+            LinkHandle::steady(),
+        );
+        let written = lane.written_units();
+        let sender = lane.sender();
+        sender.send_async(pe_job(6, 0).with_units(2)).await.unwrap();
+        sender
+            .send_async(
+                WriteJob::new(
+                    "BEGIN TRANSACTION; THROW 'database gone'; COMMIT TRANSACTION;",
+                    "model slice roots=[6/1]",
+                )
+                .with_units(3),
+            )
+            .await
+            .unwrap();
+        sender.send_async(pe_job(6, 2).with_units(4)).await.unwrap();
+        drop(sender);
+        let outcome = lane.drain().await;
+        assert_eq!(
+            (outcome.transactions, outcome.errors),
+            (1, 1),
+            "{:?}",
+            outcome.samples
+        );
+        assert_eq!(
+            written.load(Ordering::Relaxed),
+            2,
+            "坏的那笔与它之后交进来的都不算"
+        );
+    }
+
+    /// 目录依赖段（Spec 043 FR-041）另计写成的笔数：写失败的那笔不算，元素段的条数照旧只认 `units`。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_dependency_segment_counts_its_own_landed_jobs() {
+        let db = database("dependency-units").await;
+        let lane = Lane::spawn_on(
+            db.clone(),
+            "element batch",
+            4,
+            OnWriteError::Continue,
+            LinkHandle::steady(),
+        );
+        let (units, dependency) = (lane.written_units(), lane.written_dependency());
+        let sender = lane.sender();
+        sender.send_async(pe_job(7, 0).with_units(3)).await.unwrap();
+        sender
+            .send_async(pe_job(7, 1).in_segment(WriteSegment::Dependency))
+            .await
+            .unwrap();
+        sender
+            .send_async(
+                WriteJob::new(
+                    "BEGIN TRANSACTION; THROW 'bad dependency'; COMMIT TRANSACTION;",
+                    "cata dependency dbnum=7 cata=1 tx#1",
+                )
+                .in_segment(WriteSegment::Dependency),
+            )
+            .await
+            .unwrap();
+        sender
+            .send_async(pe_job(7, 2).in_segment(WriteSegment::Dependency))
+            .await
+            .unwrap();
+        drop(sender);
+        let outcome = lane.drain().await;
+        assert_eq!(
+            (outcome.transactions, outcome.errors),
+            (3, 1),
+            "{:?}",
+            outcome.samples
+        );
+        assert_eq!(dependency.load(Ordering::Relaxed), 2, "写失败的那笔不算");
+        assert_eq!(
+            units.load(Ordering::Relaxed),
+            3,
+            "目录依赖的笔不动元素段的条数"
+        );
+    }
+
+    /// 注入的「发一笔」：记下发了几笔，每一笔都挂着不回——请求卡在断了的连接上就是这样。
+    fn hanging_send(
+        sent: &Arc<AtomicUsize>,
+    ) -> impl Fn(String) -> std::future::Pending<anyhow::Result<()>> + Send + Sync + 'static {
+        let sent = sent.clone();
+        move |_sql| {
+            sent.fetch_add(1, Ordering::SeqCst);
+            std::future::pending()
+        }
+    }
+
+    /// 断开信号一到：在飞那笔不等期限就失败，排着的计入 `abandoned`，之后生产者的 `send` 立刻报错；两档一样。
+    /// 不竞速的写法在这里每笔都要等满两次期限，排完三笔还在等生产者，写者永远不收工。
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_link_ends_the_lane_without_waiting_out_the_deadline() {
+        for on_error in [OnWriteError::Continue, OnWriteError::StopWriting] {
+            let (link, manual) = LinkHandle::manual(crate::sul_db_link::SETTLE);
+            manual.up();
+            let sent = Arc::new(AtomicUsize::new(0));
+            let (sender, receiver) = flume::bounded::<WriteJob>(4);
+            let writer = spawn_writer_with(
+                hanging_send(&sent),
+                receiver,
+                "element batch",
+                on_error,
+                Arc::new(AtomicU64::new(0)),
+                Arc::new(AtomicU64::new(0)),
+                link,
+            );
+            for n in 0..3 {
+                sender.send_async(pe_job(8, n)).await.unwrap();
+            }
+            while sent.load(Ordering::SeqCst) < 1 {
+                tokio::task::yield_now().await;
+            }
+
+            let lost_at = tokio::time::Instant::now();
+            manual.down();
+            let outcome = tokio::time::timeout(Duration::from_secs(600), writer)
+                .await
+                .unwrap_or_else(|_| panic!("{on_error:?}: 断开之后写者没收工"))
+                .expect("writer joins");
+            assert!(
+                lost_at.elapsed() < transaction_timeout(0),
+                "{on_error:?}: 断开之后还等了 {:?}",
+                lost_at.elapsed()
+            );
+            assert!(outcome.link_lost.is_some(), "{on_error:?}");
+            assert_eq!(outcome.errors, 1, "{on_error:?}: {:?}", outcome.samples);
+            assert!(
+                outcome.samples[0].contains("库连接已断")
+                    && outcome.samples[0].contains("#0 没写完"),
+                "{:?}",
+                outcome.samples
+            );
+            assert_eq!(outcome.abandoned, 2, "{on_error:?}");
+            assert_eq!(outcome.transactions, 0);
+            assert_eq!(sent.load(Ordering::SeqCst), 1, "排着的不许再发");
+            assert!(
+                sender.send_async(pe_job(8, 9)).await.is_err(),
+                "{on_error:?}: 写者停收之后 send 要立刻报错"
+            );
+        }
+    }
+
+    /// 已经断着：写者一起来就收工，一笔都不发；生产者第一笔 `send` 就报错。
+    #[tokio::test(start_paused = true)]
+    async fn a_lane_on_a_lost_link_sends_nothing() {
+        let (link, manual) = LinkHandle::manual(crate::sul_db_link::SETTLE);
+        manual.down();
+        let sent = Arc::new(AtomicUsize::new(0));
+        let (sender, receiver) = flume::bounded::<WriteJob>(4);
+        let writer = spawn_writer_with(
+            hanging_send(&sent),
+            receiver,
+            "model slice",
+            OnWriteError::StopWriting,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            link,
+        );
+        let outcome = tokio::time::timeout(Duration::from_secs(600), writer)
+            .await
+            .expect("已经断着，写者立刻收工")
+            .expect("writer joins");
+        assert!(outcome.link_lost.is_some());
+        assert_eq!((outcome.errors, outcome.abandoned), (1, 0));
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
+        assert!(sender.send_async(pe_job(8, 0)).await.is_err());
+    }
+
+    /// 队里空着、写者在等下一笔时断开：不等生产者再交一笔，写者自己收工。
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_lane_stops_when_the_link_drops() {
+        let (link, manual) = LinkHandle::manual(crate::sul_db_link::SETTLE);
+        manual.up();
+        let written = Arc::new(AtomicU64::new(0));
+        let (sender, receiver) = flume::bounded::<WriteJob>(4);
+        let writer = spawn_writer_with(
+            |_sql: String| std::future::ready(Ok::<(), anyhow::Error>(())),
+            receiver,
+            "element batch",
+            OnWriteError::Continue,
+            written.clone(),
+            Arc::new(AtomicU64::new(0)),
+            link,
+        );
+        sender.send_async(pe_job(8, 0).with_units(1)).await.unwrap();
+        while written.load(Ordering::Relaxed) < 1 {
+            tokio::task::yield_now().await;
+        }
+
+        manual.down();
+        let outcome = tokio::time::timeout(Duration::from_secs(600), writer)
+            .await
+            .expect("空等时断开，写者自己收工")
+            .expect("writer joins");
+        assert_eq!(outcome.transactions, 1);
+        assert!(outcome.link_lost.is_some());
+        assert!(sender.send_async(pe_job(8, 1)).await.is_err());
+    }
+
+    #[test]
+    fn the_account_names_a_lost_link_and_the_jobs_left_behind() {
+        let mut outcome = WriterOutcome::default();
+        let lost = LinkLost {
+            since: None,
+            misses: 3,
+            what: "element batch #2 没写完".to_string(),
+        };
+        outcome.record("element batch", anyhow::Error::new(lost.clone()));
+        outcome.link_lost = Some(lost);
+        outcome.abandoned = 7;
+        let failure = outcome.failure("increment").expect("failure summary");
+        assert!(failure.contains("库连接已断"), "{failure}");
+        assert!(
+            failure.ends_with("; 库连接已断，至少 7 笔排着没发"),
+            "{failure}"
+        );
+        let summary = outcome.summary("element batch");
+        assert!(
+            summary.ends_with("errors=1 link_lost=true abandoned=7"),
+            "{summary}"
+        );
     }
 }

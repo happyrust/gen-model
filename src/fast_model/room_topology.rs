@@ -22,7 +22,7 @@
 //! 缓存只留两代（[`GROUP_CACHE_GENERATIONS`]，常驻房间模型 P2-b）。
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use aios_core::RefnoEnum;
@@ -244,20 +244,20 @@ fn insert_groups(
     }
 }
 
-/// 命中顺序：先在 `composite` 自己那一代里找；没有，再从新到旧看别的代里有没有
-/// **同一份文件**（dbnum、sesno、冻结令牌逐字相同，且层级同口径）——有就地**提升**进
-/// 当前 composite 的那一代再返回（Q16「跨代命中即提升」）。这样任一邻库前进（composite
-/// 变、没变文件的令牌不变）时，没变的文件连磁盘工件都不用读；且命中跟着代走，连续
-/// 两次换代也不会随最老一代出局。令牌不同（同号换文件）或层级不同，一律不借。
-fn cached_groups(
+fn cached_groups_in(
+    cache: &mut VecDeque<GroupGeneration>,
     key: (u32, u32, String, RoomHierarchy),
     token: &str,
+    mut on_promote: impl FnMut(
+        &mut VecDeque<GroupGeneration>,
+        (String, RoomHierarchy),
+        (u32, u32),
+        String,
+        Arc<Vec<RoomGroup>>,
+    ),
 ) -> Option<Arc<Vec<RoomGroup>>> {
     let (dbnum, sesno, composite, hierarchy) = key;
     let ident = (composite, hierarchy);
-    let mut cache = group_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(generation) = cache.iter().find(|generation| generation.ident == ident) {
         if let Some(entry) = generation.files.get(&(dbnum, sesno)) {
             if entry.token == token {
@@ -276,18 +276,31 @@ fn cached_groups(
                 .filter(|entry| entry.token == token)
                 .map(|entry| entry.groups.clone())
         })?;
-    insert_groups(
-        &mut cache,
-        ident,
-        (dbnum, sesno),
-        token.to_string(),
-        promoted.clone(),
-    );
+    on_promote(cache, ident, (dbnum, sesno), token.to_string(), promoted.clone());
     Some(promoted)
+}
+
+/// 命中顺序：先在 `composite` 自己那一代里找；没有，再从新到旧看别的代里有没有
+/// **同一份文件**（dbnum、sesno、冻结令牌逐字相同，且层级同口径）——有就地**提升**进
+/// 当前 composite 的那一代再返回（Q16「跨代命中即提升」）。这样任一邻库前进（composite
+/// 变、没变文件的令牌不变）时，没变的文件连磁盘工件都不用读；且命中跟着代走，连续
+/// 两次换代也不会随最老一代出局。令牌不同（同号换文件）或层级不同，一律不借。
+#[cfg(test)]
+fn cached_groups(
+    key: (u32, u32, String, RoomHierarchy),
+    token: &str,
+) -> Option<Arc<Vec<RoomGroup>>> {
+    let mut cache = group_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cached_groups_in(&mut cache, key, token, |cache, ident, file_key, token, groups| {
+        insert_groups(cache, ident, file_key, token, groups);
+    })
 }
 
 /// 记一条。命中已有的那一代就并进去（不重排——同一代里各文件是一起读出来的，先后无意义）；
 /// 是新的一代才排到队尾，队首那一代随之出局（见 [`insert_groups`]）。
+#[cfg(test)]
 fn remember_groups(
     key: (u32, u32, String, RoomHierarchy),
     token: String,
@@ -387,26 +400,27 @@ pub(crate) async fn latest_frozen_sources() -> anyhow::Result<FrozenDesignSource
             })?;
     let missing_design = membership.missing_design_files();
     let (pins, _) = crate::fast_model::e3d_model_service::current_mdb_sources()?;
-    let mut sources = Vec::new();
-    for pin in pins
-        .iter()
+    let desi_pins: Vec<_> = pins
+        .into_iter()
         .filter(|pin| pin.db_type.eq_ignore_ascii_case("DESI"))
-    {
-        let sesno = match pin.sesno {
-            Some(sesno) => sesno,
-            None => {
-                crate::data_interface::model_source::latest_source_version_of_file(
-                    pin.dbnum as u32,
-                    &pin.db_type,
-                    &pin.file,
-                )?
-                .sesno
-            }
-        };
-        sources.push(
-            crate::data_interface::frozen_source::FrozenSource::capture_at(&pin.file, sesno)?,
-        );
-    }
+        .collect();
+    let capture_tasks = desi_pins.into_iter().map(|pin| {
+        crate::data_interface::increment_manager::remote_io(move || {
+            let sesno = match pin.sesno {
+                Some(sesno) => sesno,
+                None => {
+                    crate::data_interface::model_source::latest_source_version_of_file(
+                        pin.dbnum as u32,
+                        &pin.db_type,
+                        &pin.file,
+                    )?
+                    .sesno
+                }
+            };
+            crate::data_interface::frozen_source::FrozenSource::capture_at(&pin.file, sesno)
+        })
+    });
+    let mut sources = futures::future::try_join_all(capture_tasks).await?;
     sources.sort_by_key(|source| source.dbnum());
     let tokens = sources
         .iter()
@@ -419,6 +433,147 @@ pub(crate) async fn latest_frozen_sources() -> anyhow::Result<FrozenDesignSource
         sources,
         missing_design,
     })
+}
+
+#[derive(Clone)]
+struct PendingTopologyMiss {
+    index: usize,
+    dbnum: u32,
+    sesno: u32,
+    source: crate::data_interface::frozen_source::FrozenSource,
+    file_token: String,
+    key: (u32, u32, String, RoomHierarchy),
+    artifact_key: String,
+}
+
+async fn load_topology_groups_with_cache<F, Fut>(
+    sources: &[crate::data_interface::frozen_source::FrozenSource],
+    composite: &str,
+    hierarchy: RoomHierarchy,
+    cache_dir: &Path,
+    cache: &GroupCache,
+    mut build_misses: F,
+) -> anyhow::Result<Vec<(u32, Vec<RoomGroup>)>>
+where
+    F: FnMut(Vec<PendingTopologyMiss>) -> Fut,
+    Fut: std::future::Future<
+        Output = anyhow::Result<
+            Vec<(
+                usize,
+                u32,
+                u32,
+                String,
+                (u32, u32, String, RoomHierarchy),
+                String,
+                Vec<RoomGroup>,
+                u128,
+            )>,
+        >,
+    >,
+{
+    let total = sources.len();
+    crate::fast_model::room_resident::note_source_files_total(total);
+    let mut slots: Vec<Option<(u32, Vec<RoomGroup>)>> = vec![None; total];
+    let mut misses = Vec::new();
+
+    for (index, source) in sources.iter().enumerate() {
+        let started = std::time::Instant::now();
+        let dbnum = source.dbnum() as u32;
+        let sesno = source.target_sesno();
+        let file_token = source.commit_token_json()?;
+        let key = (dbnum, sesno, composite.to_string(), hierarchy);
+        let artifact_key = format!("room-groups-v2:{dbnum}:{sesno}:{file_token}:{hierarchy:?}");
+        let hit = {
+            let mut guard = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cached_groups_in(&mut guard, key.clone(), &file_token, |c, ident, file_key, token, groups| {
+                insert_groups(c, ident, file_key, token, groups);
+            })
+        };
+        if let Some(cached) = hit {
+            println!(
+                "[ams-phase] phase=room_topology dbnum={dbnum} sesno={sesno} cached=true groups={} elapsed_ms={}",
+                cached.len(),
+                started.elapsed().as_millis()
+            );
+            slots[index] = Some((dbnum, cached.as_ref().clone()));
+            crate::fast_model::room_resident::note_source_file_done();
+            continue;
+        }
+        if let Some(groups) =
+            crate::fast_model::model_artifact::load_value::<Vec<RoomGroup>>(cache_dir, &artifact_key)
+        {
+            let groups = Arc::new(groups);
+            {
+                let mut guard = cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                insert_groups(
+                    &mut guard,
+                    (key.2, key.3),
+                    (key.0, key.1),
+                    file_token,
+                    groups.clone(),
+                );
+            }
+            println!(
+                "[ams-phase] phase=room_topology dbnum={dbnum} sesno={sesno} cached=true groups={} elapsed_ms={}",
+                groups.len(),
+                started.elapsed().as_millis()
+            );
+            slots[index] = Some((dbnum, groups.as_ref().clone()));
+            crate::fast_model::room_resident::note_source_file_done();
+            continue;
+        }
+        misses.push(PendingTopologyMiss {
+            index,
+            dbnum,
+            sesno,
+            source: source.clone(),
+            file_token,
+            key,
+            artifact_key,
+        });
+    }
+
+    if !misses.is_empty() {
+        let built = build_misses(misses).await?;
+        for (index, dbnum, sesno, file_token, key, artifact_key, fresh, elapsed_ms) in built {
+            let slot = slots.get_mut(index).with_context(|| {
+                format!("room topology slot {index} out of bounds (total {total})")
+            })?;
+            anyhow::ensure!(slot.is_none(), "duplicate room topology slot {index}");
+            crate::fast_model::model_artifact::store_value(cache_dir, &artifact_key, &fresh)?;
+            let fresh = Arc::new(fresh);
+            {
+                let mut guard = cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                insert_groups(
+                    &mut guard,
+                    (key.2, key.3),
+                    (key.0, key.1),
+                    file_token,
+                    fresh.clone(),
+                );
+            }
+            println!(
+                "[ams-phase] phase=room_topology dbnum={dbnum} sesno={sesno} groups={} elapsed_ms={}",
+                fresh.len(),
+                elapsed_ms
+            );
+            *slot = Some((dbnum, fresh.as_ref().clone()));
+            crate::fast_model::room_resident::note_source_file_done();
+        }
+    }
+    slots
+        .into_iter()
+        .enumerate()
+        .map(|(index, slot)| {
+            slot.with_context(|| format!("room topology slot {index} missing after load"))
+        })
+        .collect()
 }
 
 /// [`load_room_panel_map_from_files`] 的下半截：当前 MDB 全部设计库文件的**原始**分组
@@ -435,80 +590,56 @@ pub(crate) async fn load_room_groups_from_files(
         sources,
         missing_design,
     } = frozen;
-    let service =
-        crate::fast_model::e3d_model_service::E3dModelService::from_frozen_sources(&sources, true)
-            .await?;
-    // `source-snapshot` 段的进度条数据源（`/health.room_build.resident.progress`）：逐文件计数。
-    crate::fast_model::room_resident::note_source_files_total(sources.len());
-    let mut by_file: Vec<(u32, Vec<RoomGroup>)> = Vec::new();
-    for source in sources {
-        let started = std::time::Instant::now();
-        let (dbnum, file, sesno) = (
-            source.dbnum() as u32,
-            source.path().to_path_buf(),
-            source.target_sesno(),
-        );
-        let key = (dbnum, sesno, composite.clone(), hierarchy);
-        let cache_dir = crate::options::meshes_dir().join("room-input-cache");
-        // 磁盘工件按**本文件**的冻结令牌寻址，不含 composite：一个文件的解析产物只由它
-        // 自己的内容 + 会话 + 层级口径决定，把整组文件的 composite 编进键里，等于任一
-        // 邻库前进就把没变文件的工件全部作废、整份重解析（ams7997 实测 6–7 s / 文件，
-        // 审核 2026-09-09 §3）。令牌带文件身份，同号换文件不会误命中旧产物；原文入键即可
-        // ——工件信封自己会把键哈希成文件名、装载时逐字节比对（`model_artifact::path` /
-        // `load_value`），这里**不另算摘要**（读透变更键只许 `latest_frozen_sources` 一处
-        // 定义，钉 `the_read_through_change_key_has_exactly_one_definition`）。进程内
-        // GroupCache 两代语义（composite 为代键）不动，跨代按同一份令牌**命中即提升**
-        // （Q16，T4.0）：没变的文件先内存跨代命中，其次磁盘工件，最后才重解析。
-        let file_token = source.commit_token_json()?;
-        let artifact_key = format!("room-groups-v2:{dbnum}:{sesno}:{file_token}:{hierarchy:?}");
-        let cached = match cached_groups(key.clone(), &file_token) {
-            Some(cached) => cached,
-            None => {
-                if let Some(groups) = crate::fast_model::model_artifact::load_value::<Vec<RoomGroup>>(
-                    &cache_dir,
-                    &artifact_key,
-                ) {
-                    let groups = Arc::new(groups);
-                    remember_groups(key, file_token.clone(), groups.clone());
-                    println!(
-                        "[ams-phase] phase=room_topology dbnum={dbnum} sesno={sesno} cached=true groups={} elapsed_ms={}",
-                        groups.len(),
-                        started.elapsed().as_millis()
-                    );
-                    by_file.push((dbnum, groups.as_ref().clone()));
-                    crate::fast_model::room_resident::note_source_file_done();
-                    continue;
-                }
-                let set = service.build_set(dbnum, Some(sesno))?;
-                let file: PathBuf = file.clone();
-                let fresh =
-                    tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<RoomGroup>> {
-                        let index =
-                            crate::fast_model::e3d_model_service::scan_index(&file, Some(sesno))
-                                .with_context(|| {
-                                    format!("scan index of {} at {sesno}", file.display())
-                                })?;
-                        room_groups_from_set(&set, &index.roots, hierarchy).with_context(|| {
-                            format!("collect room groups of {} at {sesno}", file.display())
-                        })
-                    })
-                    .await
-                    .map_err(|error| anyhow::anyhow!("room topology task failed: {error}"))??;
-                source.reopen_verified()?;
-                crate::fast_model::model_artifact::store_value(&cache_dir, &artifact_key, &fresh)?;
-                let fresh = Arc::new(fresh);
-                remember_groups(key, file_token.clone(), fresh.clone());
-                fresh
-            }
-        };
-        println!(
-            "[ams-phase] phase=room_topology dbnum={dbnum} sesno={sesno} groups={} elapsed_ms={}",
-            cached.len(),
-            started.elapsed().as_millis()
-        );
-        by_file.push((dbnum, cached.as_ref().clone()));
-        crate::fast_model::room_resident::note_source_file_done();
-    }
+    let cache_dir = crate::options::meshes_dir().join("room-input-cache");
+    let by_file = load_topology_groups_with_cache(
+        &sources,
+        &composite,
+        hierarchy,
+        &cache_dir,
+        group_cache(),
+        |misses| async move {
+            let missed_sources: Vec<_> = misses.iter().map(|m| m.source.clone()).collect();
+            let service =
+                crate::fast_model::e3d_model_service::E3dModelService::from_frozen_sources(
+                    &missed_sources,
+                    true,
+                )
+                .await?;
+            let set = tokio::task::spawn_blocking(move || service.build_topology_set())
+                .await
+                .map_err(|error| anyhow::anyhow!("room topology build_topology_set failed: {error}"))??;
+            let tasks = misses.into_iter().map(|miss| {
+                let set = Arc::clone(&set);
+                crate::data_interface::increment_manager::remote_io(move || {
+                    let started = std::time::Instant::now();
+                    let file = miss.source.path().to_path_buf();
+                    let dbnum = miss.dbnum;
+                    let sesno = miss.sesno;
+                    let index =
+                        crate::fast_model::e3d_model_service::scan_index(&file, Some(sesno))
+                            .with_context(|| {
+                                format!("scan index of {} at {sesno}", file.display())
+                            })?;
+                    let fresh = room_groups_from_set(&set, &index.roots, hierarchy).with_context(
+                        || format!("collect room groups of {} at {sesno}", file.display()),
+                    )?;
+                    miss.source.reopen_verified()?;
+                    Ok::<_, anyhow::Error>((
+                        miss.index,
+                        dbnum,
+                        sesno,
+                        miss.file_token,
+                        miss.key,
+                        miss.artifact_key,
+                        fresh,
+                        started.elapsed().as_millis(),
+                    ))
+                })
+            });
+            futures::future::try_join_all(tasks).await
+        },
+    )
+    .await?;
     Ok(RoomGroupsFromFiles {
         composite,
         tokens,
@@ -988,7 +1119,11 @@ mod tests {
                 && insert.contains("cache.pop_front()"),
             "写入之后必须淘汰超出上限的老代: {insert}"
         );
-        for writer in ["fn remember_groups(", "fn cached_groups("] {
+        for writer in [
+            "fn remember_groups(",
+            "fn cached_groups(",
+            "async fn load_topology_groups_with_cache<",
+        ] {
             let body = source
                 .split_once(writer)
                 .expect("写入方必须存在")
@@ -997,10 +1132,16 @@ mod tests {
                 .expect("函数体必须闭合")
                 .0;
             assert!(
-                body.contains("insert_groups(") && !body.contains("push_back"),
+                (body.contains("insert_groups(") || body.contains("cached_groups_in("))
+                    && !body.contains("push_back"),
                 "{writer} 必须经 insert_groups 写入，不得自带第二条写入路径"
             );
         }
+        assert_eq!(
+            source.matches("push_back(").count(),
+            1,
+            "room_topology.rs 只许 insert_groups 一处往队列写代"
+        );
     }
 
     /// 回退即红（审核 2026-09-09）：磁盘工件键只认**本文件**的身份（dbnum / sesno / 本文件
@@ -1028,5 +1169,190 @@ mod tests {
             !key_line.contains("{composite}"),
             "工件键不许把 composite 编回去: {key_line}"
         );
+    }
+
+    #[tokio::test]
+    async fn parallel_topology_loader_preserves_order_handles_partial_hits_and_propagates_errors() {
+        use crate::data_interface::frozen_source::FrozenSource;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _serial = group_cache_test_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let tag = format!("par-topo-{:?}", std::thread::current().id());
+        let composite = format!("{tag}-composite");
+        let sources = vec![
+            FrozenSource::synthetic(r"C:\fixture\ams7001_0001", 7001, "DESI", 10),
+            FrozenSource::synthetic(r"C:\fixture\ams7002_0001", 7002, "DESI", 20),
+            FrozenSource::synthetic(r"C:\fixture\ams7003_0001", 7003, "DESI", 30),
+        ];
+        let token_7001 = sources[0].commit_token_json().unwrap();
+        let cached_7001 = vec![RoomGroup {
+            room: r(1),
+            name: "/1RX-RM01-R101".into(),
+            panels: vec![r(11)],
+        }];
+        let artifact_7001 = format!(
+            "room-groups-v2:7001:10:{token_7001}:{:?}",
+            RoomHierarchy::Hd
+        );
+        crate::fast_model::model_artifact::store_value(dir.path(), &artifact_7001, &cached_7001)
+            .unwrap();
+
+        let misses_seen = Arc::new(Mutex::new(Vec::new()));
+        let build_calls = Arc::new(AtomicUsize::new(0));
+        let misses_seen_ref = Arc::clone(&misses_seen);
+        let build_calls_ref = Arc::clone(&build_calls);
+
+        let local_cache: GroupCache = Mutex::new(VecDeque::new());
+
+        let result = load_topology_groups_with_cache(
+            &sources,
+            &composite,
+            RoomHierarchy::Hd,
+            dir.path(),
+            &local_cache,
+            move |misses| {
+                let misses_seen_ref = Arc::clone(&misses_seen_ref);
+                let build_calls_ref = Arc::clone(&build_calls_ref);
+                async move {
+                    build_calls_ref.fetch_add(1, Ordering::SeqCst);
+                    misses_seen_ref
+                        .lock()
+                        .unwrap()
+                        .extend(misses.iter().map(|m| m.dbnum));
+                    // Return in reverse order to verify slot-index deterministic ordering.
+                    let mut out = Vec::new();
+                    for miss in misses.into_iter().rev() {
+                        let id_base = miss.dbnum - 7000;
+                        let groups = vec![RoomGroup {
+                            room: r(id_base),
+                            name: format!("/1RX-RM01-R10{id_base}"),
+                            panels: vec![r(id_base + 10)],
+                        }];
+                        out.push((
+                            miss.index,
+                            miss.dbnum,
+                            miss.sesno,
+                            miss.file_token,
+                            miss.key,
+                            miss.artifact_key,
+                            groups,
+                            1,
+                        ));
+                    }
+                    Ok(out)
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(build_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*misses_seen.lock().unwrap(), vec![7002, 7003]);
+        assert_eq!(
+            result
+                .iter()
+                .map(|(dbnum, groups)| (*dbnum, groups[0].name.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (7001, "/1RX-RM01-R101".to_string()),
+                (7002, "/1RX-RM01-R102".to_string()),
+                (7003, "/1RX-RM01-R103".to_string()),
+            ]
+        );
+
+        // Second call under same composite hits 100% cache and skips miss builder altogether.
+        let build_calls_2 = Arc::new(AtomicUsize::new(0));
+        let build_calls_2_ref = Arc::clone(&build_calls_2);
+        let second = load_topology_groups_with_cache(
+            &sources,
+            &composite,
+            RoomHierarchy::Hd,
+            dir.path(),
+            &local_cache,
+            move |_| {
+                let build_calls_2_ref = Arc::clone(&build_calls_2_ref);
+                async move {
+                    build_calls_2_ref.fetch_add(1, Ordering::SeqCst);
+                    Ok(Vec::new())
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(build_calls_2.load(Ordering::SeqCst), 0);
+        assert_eq!(second, result);
+
+        // Failure in miss builder propagates cleanly without filling partial slots.
+        let composite_err = format!("{tag}-err");
+        let dir_err = tempfile::tempdir().unwrap();
+        let err_cache: GroupCache = Mutex::new(VecDeque::new());
+        let err = load_topology_groups_with_cache(
+            &sources,
+            &composite_err,
+            RoomHierarchy::Hd,
+            dir_err.path(),
+            &err_cache,
+            |_| async move { anyhow::bail!("injected topology miss failure") },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("injected topology miss failure"));
+    }
+
+    #[test]
+    fn group_cache_concurrent_insert_and_lookup_respects_eviction_bound() {
+        let _serial = group_cache_test_guard();
+        let shared: GroupCache = Mutex::new(VecDeque::new());
+        let tag = format!("concurrent-{:?}", std::thread::current().id());
+        std::thread::scope(|scope| {
+            for worker in 0..8u32 {
+                let shared = &shared;
+                let tag = &tag;
+                scope.spawn(move || {
+                    for step in 0..20u32 {
+                        let era = (worker + step) % 5;
+                        let key = (
+                            7000 + worker,
+                            step,
+                            format!("{tag}-era-{era}"),
+                            RoomHierarchy::Hd,
+                        );
+                        let token = format!("{tag}-tok-{worker}-{step}");
+                        let groups = Arc::new(vec![RoomGroup {
+                            room: r(worker * 100 + step),
+                            name: format!("/1RX-RM01-R{:03}", worker * 10 + (step % 10)),
+                            panels: vec![r(worker * 1000 + step)],
+                        }]);
+                        {
+                            let mut guard = shared.lock().unwrap();
+                            insert_groups(
+                                &mut guard,
+                                (key.2.clone(), key.3),
+                                (key.0, key.1),
+                                token.clone(),
+                                groups.clone(),
+                            );
+                            assert!(guard.len() <= GROUP_CACHE_GENERATIONS);
+                        }
+                        let mut guard = shared.lock().unwrap();
+                        let got = cached_groups_in(
+                            &mut guard,
+                            key,
+                            &token,
+                            |c, ident, file_key, tok, g| {
+                                insert_groups(c, ident, file_key, tok, g);
+                            },
+                        );
+                        if let Some(found) = got {
+                            assert_eq!(found, groups);
+                        }
+                        assert!(guard.len() <= GROUP_CACHE_GENERATIONS);
+                    }
+                });
+            }
+        });
+        let guard = shared.lock().unwrap();
+        assert!(guard.len() <= GROUP_CACHE_GENERATIONS);
     }
 }

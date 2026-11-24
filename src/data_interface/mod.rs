@@ -1,20 +1,19 @@
 /// CATA 依赖闭包按需入库：每一批 DESI 写回都把它依赖的目录元素一起写进库（plan 2026-09-06 §3 D5–D7）。
 pub mod cata_dependency;
-pub mod uda_catalog_provider;
-pub mod mdb_read_store;
 pub mod db_model;
-pub mod dbnum_stats;
+/// 一个 dbnum 初始化的编排（ADR-077）：解析 ∥ 生成 ∥ 两条写入 lane → 核对 → 一笔收尾。
+pub mod dbnum_initialize;
 /// 元素数据行的批量渲染器：先删后插、每表一条 `INSERT IGNORE`（plan 2026-09-06 §3 D1/D2）。
 /// rocksdb 形态下基线与增量唯一的写法出口。
 pub mod element_batch;
+pub mod mdb_read_store;
 /// PE 写事务的包装（`BEGIN / COMMIT`、上限、切块、执行；原 `dbnum_stats`，ADR-071 D6 / S7 搬出）。
 pub mod pe_batch;
 /// 落盘写者（ADR-077）：按 lane 的有界通道 + 后台单写者，属性 / 模型各一条 lane，不同 lane 并发、同 lane 串行。
 pub mod persist_writer;
-/// 一个 dbnum 初始化的编排（ADR-077）：解析 ∥ 生成 ∥ 两条写入 lane → 核对 → 一笔收尾。
-pub mod dbnum_initialize;
 /// 数据面事务切块上限（plan 2026-09-06 §3 D3）：2 MiB / 5000 行 / 1000 元素，可配。
 pub mod tx_limits;
+pub mod uda_catalog_provider;
 // pub mod spatial_model;
 pub mod interface;
 pub mod structs;
@@ -64,10 +63,10 @@ pub mod sesno_range;
 /// 数据面的元素记录 `EleData`（自 old-parse-pdms-db `parse::EleData` 原样搬入，e3d-io 收集器的产物）。
 pub mod ele_data;
 
-/// 数据面操作类型与 SurrealQL 渲染（`EleOperationData` 家族，自 old-pdms-io `io.rs` 原样搬入）。
-pub mod ele_ops;
 pub mod direct_pipe_catalog;
 pub mod direct_spec_catalog;
+/// 数据面操作类型与 SurrealQL 渲染（`EleOperationData` 家族，自 old-pdms-io `io.rs` 原样搬入）。
+pub mod ele_ops;
 pub mod pipe_model_adapter;
 
 /// UKEY → UDA 定义 refno（`ATT_UDA` 行 `u` 链接的来源；替代 `aios_core::get_uda_refno` 的逐个点查）。
@@ -86,9 +85,9 @@ pub mod dabacon_tag_summary;
 /// 冻结源：收集时冻住的文件世代与目标会话（替代 `SnapshotToken` / `DabaconSnapshot`）。
 pub mod frozen_source;
 
-/// dbnum 任务收尾的一笔控制面事务：模型 / 房间水位 + Ref0 统计，事实全来自任务内存
-/// （ADR-071 D3 / D6）。
-pub(crate) mod task_end;
+/// dbnum 任务收尾的一笔控制面事务：数据 / 模型 / 房间水位 + 写入标记，事实全来自任务内存
+/// （ADR-071 D3）。
+pub mod task_end;
 
 /// 一个 dbnum 任务这一版攒下的副作用集合（空间刷新 / 删除、房间清边）——内存里的那本，
 /// 替掉「文件轮次」那一行的写进去又读回来（ADR-071 D1）。
@@ -108,8 +107,8 @@ pub mod element_attributes;
 /// 文件观察登记：监控目录、文件名→全路径、文件头缓存（替代 old-pdms-io `PdmsWatcher` 的状态部分）。
 pub mod db_file_registry;
 
-/// 库文件分发：`.cba` 归档压缩与远端增量 clone（自 old-pdms-io `sync` 搬入）。
-pub mod file_sync;
+// `file_sync`（`.cba` 压缩与远端 clone）2026-11-23 随 feature `mqtt` 退役。
+// 现存的归档与 clone 在 `crate::relay::cba`。
 
 pub mod dbnum_state;
 
@@ -125,9 +124,9 @@ pub mod data_face_signature;
 /// 机器级写者锁：按端点 + namespace + database 一台库只许一个写者（2026-09-10 数据窗口计划 §2）。
 pub mod database_writer_lock;
 
-pub mod fast_delete;
 /// 交付删除记录（`datacenter_delete`）的只读读者：`GET /api/v1/datacenter/deletes` 的数据面（spec §4.14）。
 pub mod datacenter_delete_reader;
+pub mod fast_delete;
 
 pub mod manual_update;
 
@@ -148,8 +147,6 @@ pub mod model_root_ledger;
 /// 强制范围重生成（先删后生成）的未完成留痕（issue #59）：水位不跟着那一删退，进程死在中途时
 /// 只有它记得哪片范围还没补回来；启动就绪后以 `force = false` 续跑。
 pub mod model_scope_regen;
-/// Ref0 统计快照的生产者：目标索引 `DbSet@T` 按 Ref0 数活元素（ADR-071 D6）。
-pub mod ref0_snapshot;
 /// 数据窗口的内存产物 + 同步落库口（原 `model_publish_queue/{structured_data_sink,
 /// increment_window_artifact}.rs`，ADR-071 S7 搬出）。
 pub mod window_landing;
@@ -158,16 +155,27 @@ pub mod update_scope;
 
 pub mod on_demand_model;
 
+/// 节点缺数据时、经人确认后带出所属库整库入库（Spec 041，ADR-103）：判定「库里有没有这个节点的数据」
+/// 与入队前的只读检查，生成预检与 `POST /api/v1/node/data-ingest` 共用。
+pub mod node_generate_ingest;
+
+/// 整库解析保存那一趟的入库进度（Spec 041）：任务上下文里的一组计数 + 每秒抄进任务行的采样器。
+pub(crate) mod ingest_progress;
+
+/// 投影删除的入口：根锁 → 库级生成锁 → 结算受影响的根 → 墓碑 → 删除提交，锁序只在这里定。
+pub(crate) mod projection_removal;
+
 pub(crate) mod on_demand_db;
 
-pub mod sync_publisher;
+// `sync_publisher` 2026-11-23 随 feature `mqtt` 退役。
 
 pub mod helper;
 
 /// 清理模型「一并删网格文件」那一格：一片范围引用过的内容寻址几何（`inst_geo` 行 + `.mesh`）
-/// 的收集与删除。只给 `on_demand_model::clear_model_scope` / `fast_delete::wipe_dbnum_model_face` 用，
-/// HTTP 层只传 `ClearGeometry` 开关。
-pub(crate) mod mesh_purge;
+/// 的收集与删除。已是 `pub mod`：`on_demand_model::clear_model_scope` /
+/// `fast_delete::wipe_dbnum_model_face` 与外部绑定 `aios-py`（`model.delete_subtree` /
+/// `model.delete_dbnum`）都调用它；HTTP 层只传 `ClearGeometry` 开关。
+pub mod mesh_purge;
 
 pub mod cata_closure;
 /// 依赖闭包的进程级解析缓存（plan 2026-09-15）：目录元素解析一次、跨调用复用；RocksDB 仍是唯一事实。
@@ -197,14 +205,23 @@ pub mod geom_error;
 
 pub mod embedded_surql;
 
+pub(crate) mod generation_flight;
 pub mod generation_root;
+pub mod group_exec;
+/// GPWL / GPSET 分组的二级成员解析（GPITEM.GPREF → 设计元素），只供解析视图用，存储视图口径不变。
+pub mod group_membership;
+pub mod group_write;
+/// 分组写侧的任务体：校验 → 拆阶段 → 执行，交回可序列化的报告（`POST /api/v1/group/write` 的活儿）。
+pub mod group_write_task;
 pub(crate) mod room_read_through;
 /// 面板自身的变化 → 本库整库房间归属重算（`RoomOnly`，d-819 / ADR-073 D13）：变更集里的房间定义族
 /// 与开工前对齐换代两条触发，任务在本批根刷盘之后、收尾之前用现有几何重写两张边。
 pub(crate) mod room_recompute;
 /// 反向传播（ADR-073 D13 反查）：面板变了 → 拿新盒查全局树 / 管身（谁进来）+ 库上名下的成员边（谁离开）→ 折成本库受影响的根，整库重算降为兜底。
 pub(crate) mod room_reverse;
-pub(crate) mod generation_flight;
+pub mod scosel;
+/// SCOSEL 规则的纯函数求值器（M1）：只回答「这条规则命中了哪些元素」，不碰 store、不碰文件。
+pub mod scosel_eval;
 
 /// Core3D 粒度/去重规则的可执行参考模型。**不在生产路径上**——它是给
 /// `generation_root` / `model_update_plan` 当契约的，见模块头。
@@ -260,10 +277,10 @@ pub mod startup_reconcile;
 
 pub mod model_concurrency;
 
-pub mod model_rebuild;
 /// 生成器身份核对（GitHub #73）：水位行的库级落款 `model_generator` 与本进程指纹不一致就整库排
 /// `ModelOnly` 起点 0（启动复核与 `update/execute` 两个入口）。
 pub mod generator_reconcile;
+pub mod model_rebuild;
 
 /// 数据库架构版本核对：库里 `storage_version:current.version` 与本进程
 /// `aios_core::model_storage::MODEL_STORAGE_VERSION` 不一致时只点名、不自动升级。
@@ -292,10 +309,10 @@ pub mod task_history_log;
 /// 交付单元开工前 / 收尾后的房间归属快照（单元回执的 `rooms_before` / `rooms_after`，计划 2026-10-24 W1）。
 pub mod unit_room_snapshot;
 
-/// 交付单元开工前 / 收尾后的几何快照（单元回执的 `geometry_before` / `geometry_after` / `geometry_diff`，计划 2026-10-24 W4）。
-pub mod unit_geometry_snapshot;
 /// 一批的元素级变化清单（`GET /tasks/{id}/changes`，计划 2026-10-24 W3）。
 pub mod task_change_list;
+/// 交付单元开工前 / 收尾后的几何快照（单元回执的 `geometry_before` / `geometry_after` / `geometry_diff`，计划 2026-10-24 W4）。
+pub mod unit_geometry_snapshot;
 
 /// 持久层逐表对拍与「mem:// 实例 + 生产 schema」的中性载体（与暂存无关，P3 不删）。
 pub mod table_parity;
@@ -304,6 +321,10 @@ pub mod table_parity;
 /// 同一固定区间重放 → 与一次成功逐表一致。
 #[cfg(test)]
 mod direct_window_replay_parity;
+
+/// 删除投影的现行契约：统一删除入口接手前后都要成立。
+#[cfg(test)]
+mod projection_removal_contract;
 
 pub mod staging;
 

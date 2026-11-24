@@ -16,12 +16,15 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use aios_database::mbd::civil_faces::{
-    SectionBox, civil_candidate, civil_candidates_of, civil_shape_of, main_piece,
-    sloped_wall_faces, straight_wall_faces, wall_pieces,
+    SectionBox, civil_candidate, civil_candidates_of, civil_shape_of, lacks_solid, main_piece,
+    sloped_wall_faces, straight_wall_faces, wall_pieces, wall_without_solid,
 };
 use aios_database::mbd::civil_query::{CivilMode, DoorRule, abakt_names, query_civil_with};
+use aios_database::mbd::civil_query::{
+    floor_wall_site, floor_wall_site_admits, floor_wall_site_passes,
+};
 use aios_database::mbd::host;
-use aios_database::mbd::object::MbdTypeRules;
+use aios_database::mbd::object::{MbdTypeRules, RULE_CIVIL_WALL_WITHOUT_SOLID};
 use aios_database::mbd::{SOURCE_TO_DESIGN_MM_TO_M, classify_with, layout_classified};
 use aios_database::options::MbdCivilConfig;
 use e3d_io::db_element::DbSet;
@@ -30,7 +33,7 @@ use e3d_model::section::{SectionCutPlane, SectionCuts, SpinePath, SpineSegment};
 use glam::{DMat4, DVec3};
 use plant_mbd::{
     AnnotationType, CivilElement, CivilFace, CivilMember, CivilQueryResult, InMemoryMbdSource,
-    MbdV2PipeData, ObjectLayoutRequest, layout_object,
+    IssueSeverity, MbdV2PipeData, ObjectLayoutRequest, layout_object,
 };
 
 // ---- 不开库 --------------------------------------------------------------------------------------
@@ -596,12 +599,21 @@ fn floor_38695_negatives_and_room_r301() {
         .find(|m| m.noun == "NRTO")
         .expect("NRTO");
     assert!(nrto.lines.len() > 12, "{}", nrto.lines.len());
-    // 房间 /1RX-RM03-R301：SBFR -VOLU 下两块 PANE，各给下表面——一块在 z = −20，一块在 z = 2705。
-    let room = view
+    // 房间 /1RX-RM03-R301：SBFR -VOLU 下两块 PANE，各给下表面——一块在 z = −20，一块在 z = 2705。第一个标注点在
+    // z = 2705，离这块板的板顶（80）超过 1000，不归这块板（决定 #3 选 B）；土建里归 17496/100202，房间号写在那块板上。
+    assert!(
+        !view
+            .rooms
+            .iter()
+            .any(|room| room.frmw_name == "/1RX-RM03-R301"),
+        "R301 belongs to another floor"
+    );
+    let owner = query(&set, r(17496, 100202), CivilMode::Civil);
+    let room = owner
         .rooms
         .iter()
         .find(|room| room.frmw_name == "/1RX-RM03-R301")
-        .expect("room R301 above the floor");
+        .expect("room R301 on the floor it belongs to");
     let mut levels: Vec<f64> = room.panes.iter().map(|face| face.vertices[0][2]).collect();
     levels.sort_by(f64::total_cmp);
     assert_eq!(levels.len(), 2);
@@ -609,7 +621,7 @@ fn floor_38695_negatives_and_room_r301() {
         (levels[0] + 20.0).abs() < 0.01 && (levels[1] - 2705.0).abs() < 0.01,
         "{levels:?}"
     );
-    let data = solve(&view, AnnotationType::Civil);
+    let data = solve(&owner, AnnotationType::Civil);
     assert_laid_out(&data);
     assert!(
         data.primitives.iter().any(|primitive| {
@@ -862,6 +874,41 @@ fn pfit_sleeves_hang_on_the_slab_face_not_on_their_pos() {
     assert!(largest_offset > 100.0, "{largest_offset}");
 }
 
+/// 房间号每个房间只归一块楼板（决定 #3 选 B，裁决 D-CIVIL-017，plant3d-web#125）：R212 原先四块建筑楼板都收进来，
+/// 现在只留在 24381/39088（板顶盖住它、板顶标高离房间最近）；土建楼板另算，同一个房间在土建里归 17496/99203。
+/// R101 同理：建筑归 24381/39796，土建归 17496/99813。与 solver2 按同一组板算的 `b4-6-assign` 一致。
+#[test]
+fn each_room_stays_on_the_one_floor_it_belongs_to() {
+    let Some(set) = sample_set() else {
+        return;
+    };
+    let has = |floor: RefNo, mode: CivilMode, room: &str| {
+        query(&set, floor, mode)
+            .rooms
+            .iter()
+            .any(|kept| kept.frmw_name == room)
+    };
+    let r212 = "/1RX-RM02-R212";
+    for (floor, owns) in [
+        (r(24381, 38695), false),
+        (r(24381, 39088), true),
+        (r(24381, 39170), false),
+        (r(24381, 39319), false),
+    ] {
+        assert_eq!(has(floor, CivilMode::Arch, r212), owns, "{floor}");
+    }
+    assert!(has(r(17496, 99203), CivilMode::Civil, r212));
+    assert!(!has(r(17496, 108516), CivilMode::Civil, r212));
+    let r101 = "/1RX-RM01-R101";
+    assert!(has(r(24381, 39796), CivilMode::Arch, r101));
+    assert!(has(r(17496, 99813), CivilMode::Civil, r101));
+    assert!(!has(r(17496, 100019), CivilMode::Civil, r101));
+    // 一块板都不盖住的房间归平面上最近的那块，候选只算同一个查询也收这个房间的板：R511 归 17496/79785、R221 归
+    // 17496/98660——近处还有不收它们的同类楼板，算进来就会被抢走。
+    assert!(has(r(17496, 79785), CivilMode::Civil, "/1RX-RM05-R511"));
+    assert!(has(r(17496, 98660), CivilMode::Civil, "/1RX-RM02-R221"));
+}
+
 #[test]
 fn arch_floor_carries_the_doors_of_its_walls() {
     let Some(set) = sample_set() else {
@@ -901,6 +948,88 @@ fn arch_floor_carries_the_doors_of_its_walls() {
     );
 }
 
+/// 楼板收板旁的墙的 SITE 条件（PML `getonwallindices` L1823 `not(matchwild(name of site,'/MDS*'))`）：标准件 /
+/// 模板站点（名字以 `/MDS` 开头）的墙不收，没有 SITE 的墙不收；没存名的 SITE（`=w0/w1`）与别的站点照收。
+#[test]
+fn the_floor_wall_site_condition_follows_pml() {
+    assert!(floor_wall_site_admits(Some("/1RX-ARCHHB")));
+    assert!(floor_wall_site_admits(Some("=14195/1")));
+    assert!(floor_wall_site_admits(Some("/SITE-MDS")));
+    assert!(!floor_wall_site_admits(Some("/MDS")));
+    assert!(!floor_wall_site_admits(Some("/MDS/TEMPLATES")));
+    assert!(!floor_wall_site_admits(Some("/MDS-Standards-Supports")));
+    assert!(!floor_wall_site_admits(None));
+}
+
+/// 判据用的 SITE 名在真库上：模板世界里的墙（acp7009 的 15201/379，属主链上没有 SITE）取不到；`/MDS/TEMPLATES` 站点
+/// 下的元素（7329 的 STRU 23713/2345——AMS 的 `/MDS…` 站点下一块墙板都没有，拿同一站点的别的元素核对）取到站点名，
+/// 两者在建筑与土建楼板上都判「不收」（PML 两个窗体收板旁的墙是同一句）。建筑楼板 24381/38695 旁的 62 面墙都在设计站点里，
+/// 照旧全收。
+#[test]
+fn floor_walls_leave_out_mds_and_siteless_walls() {
+    use e3d_io::db_element::{DbFilePin, template_file_for};
+    use std::path::Path;
+
+    if let Some(set) = mbd_db::open_with_uda(&["ams7329_0001"]) {
+        let mds = set.element(r(23713, 2345));
+        let site = floor_wall_site(&mds).expect("reads");
+        assert_eq!(site.as_deref(), Some("/MDS/TEMPLATES"));
+        assert!(!floor_wall_site_admits(site.as_deref()));
+        for mode in [CivilMode::Arch, CivilMode::Civil] {
+            assert!(
+                !floor_wall_site_passes(mode, &mds).expect("reads"),
+                "{mode:?}"
+            );
+        }
+    }
+    if let Some(set) = mbd_db::open_with_uda(&["ams1112_0001"]) {
+        let template_db = Path::new(mbd_db::ACP000).join("acp7009_0001");
+        if template_db.is_file() {
+            set.add_db(DbFilePin {
+                file: template_db,
+                template: template_file_for(&mbd_db::template_dir(), "DESI")
+                    .expect("DESI template"),
+                db_type: Some("DESI".to_string()),
+                sesno: None,
+            })
+            .expect("pin acp7009");
+            let template = set.element(r(15201, 379));
+            let site = floor_wall_site(&template).expect("reads");
+            assert_eq!(site, None);
+            assert!(!floor_wall_site_admits(site.as_deref()));
+            let designed = set.element(r(17496, 106424));
+            let site = floor_wall_site(&designed).expect("reads");
+            assert_eq!(site.as_deref(), Some("/1RS-CIVI"));
+            for mode in [CivilMode::Arch, CivilMode::Civil] {
+                assert!(
+                    !floor_wall_site_passes(mode, &template).expect("reads"),
+                    "{mode:?}"
+                );
+                assert!(
+                    floor_wall_site_passes(mode, &designed).expect("reads"),
+                    "{mode:?}"
+                );
+            }
+        }
+    }
+
+    let Some(set) = sample_set() else {
+        return;
+    };
+    let view = query(&set, r(24381, 38695), CivilMode::Arch);
+    assert_eq!(view.walls.len(), 62);
+    for wall in &view.walls {
+        let (word0, word1) = wall.refno.split_once('_').expect("w0_w1");
+        let refno = r(word0.parse().unwrap(), word1.parse().unwrap());
+        let site = floor_wall_site(&set.element(refno)).expect("reads");
+        assert!(
+            floor_wall_site_admits(site.as_deref()),
+            "{}: {site:?}",
+            wall.refno
+        );
+    }
+}
+
 #[test]
 fn endpoint_layouts_carry_primitives() {
     let Some(set) = sample_set() else {
@@ -938,5 +1067,169 @@ fn endpoint_layouts_carry_primitives() {
             assert!(!data.primitives.is_empty(), "{input}: {:?}", data.issues);
         }
         assert!(data.meta.source_version.is_some());
+    }
+}
+
+/// 楼板旁的墙不收没有 `SPRE` 的 STWALL（E3D 里没有实体，`civil_faces::stwall_without_solid`）。
+///
+/// AMS 的 MDB 里有三面：AvevaCatalogue 设计库 acp7009 里 `TPWL /Concrete_Template_World › TMPL /Y-Wall` 下的
+/// 15201/379-381，摆在世界原点。1112 的楼板 17496/100380（`/1RS-WF03-F-C-F002`，围着原点 ±5100 的一块板）的盒子罩着
+/// 它们：2026-11-12 之前三面都进了「板上的墙」，出了 15 条量模板墙的尺寸。
+#[test]
+fn floor_walls_leave_out_stwalls_without_a_section() {
+    use e3d_io::db_element::{DbFilePin, template_file_for};
+    use std::path::Path;
+
+    let Some(set) = mbd_db::open_with_uda(&["ams1112_0001"]) else {
+        return;
+    };
+    let template_db = Path::new(mbd_db::ACP000).join("acp7009_0001");
+    if !template_db.is_file() {
+        eprintln!("SKIP: {template_db:?} not present");
+        return;
+    }
+    set.add_db(DbFilePin {
+        file: template_db,
+        template: template_file_for(&mbd_db::template_dir(), "DESI").expect("DESI template"),
+        db_type: Some("DESI".to_string()),
+        sesno: None,
+    })
+    .expect("pin acp7009");
+    // 前提：模板墙的 SPAMAP 盒就在这块板的盒子里（外扩 5 mm）。
+    let floor_box = host::spamap_index(&set, 1112)
+        .expect("SPAMAP reads")
+        .expect("1112 has a SPAMAP table")
+        .get(r(17496, 100380))
+        .expect("the floor has a SPAMAP entry");
+    let wall_box = host::spamap_index(&set, 7009)
+        .expect("SPAMAP reads")
+        .expect("7009 has a SPAMAP table")
+        .get(r(15201, 379))
+        .expect("the template wall has a SPAMAP entry");
+    assert!(
+        floor_box.intersects(&wall_box),
+        "the premise: floor {floor_box:?} holds the template wall {wall_box:?}"
+    );
+
+    let view = query(&set, r(17496, 100380), CivilMode::Civil);
+    assert!(
+        view.walls
+            .iter()
+            .all(|wall| !wall.refno.starts_with("15201_")),
+        "{:?}",
+        view.walls
+            .iter()
+            .map(|wall| wall.refno.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !view.issues.iter().any(|issue| issue.contains("15201_")),
+        "{:?}",
+        view.issues
+    );
+    // 板自己照常出图，图元里不再有量模板墙的。
+    let data = solve(&view, AnnotationType::Civil);
+    assert_laid_out(&data);
+    let on_template = data
+        .primitives
+        .iter()
+        .filter(|primitive| {
+            serde_json::to_value(primitive)
+                .expect("primitive serialises")
+                .to_string()
+                .contains("15201_")
+        })
+        .count();
+    assert_eq!(on_template, 0, "no primitive refers to a template wall");
+}
+
+/// 没有截面的墙的判据：STWALL / WALL 且截面链是「没有 `SPRE`」；别的墙板类型不看截面链。AMS 里没有缺截面的 WALL，
+/// 这一支只有这里守着。
+#[test]
+fn only_stwalls_and_walls_without_spre_lack_a_solid() {
+    assert!(lacks_solid("STWALL", || true));
+    assert!(lacks_solid("WALL", || true));
+    assert!(!lacks_solid("STWALL", || false));
+    assert!(!lacks_solid("WALL", || false));
+    for noun in ["GWALL", "FLOOR", "SCTN"] {
+        assert!(
+            !lacks_solid(noun, || panic!("{noun}: section chain is not read")),
+            "{noun}"
+        );
+    }
+}
+
+/// 1112 加上 AvevaCatalogue 的设计库 acp7009（模板世界 TPWL 下有三面没有 `SPRE` 的 STWALL 15201/379-381）。
+fn set_with_template_world() -> Option<Arc<DbSet>> {
+    use e3d_io::db_element::{DbFilePin, template_file_for};
+    use std::path::Path;
+
+    let set = mbd_db::open_with_uda(&["ams1112_0001"])?;
+    let template_db = Path::new(mbd_db::ACP000).join("acp7009_0001");
+    if !template_db.is_file() {
+        eprintln!("SKIP: {template_db:?} not present");
+        return None;
+    }
+    set.add_db(DbFilePin {
+        file: template_db,
+        template: template_file_for(&mbd_db::template_dir(), "DESI").expect("DESI template"),
+        db_type: Some("DESI".to_string()),
+        sesno: None,
+    })
+    .expect("pin acp7009");
+    Some(set)
+}
+
+/// 没有截面的 STWALL 被直接打开：照 PML 不标，回空包与一条 Info，不再按 DESP 矩形凭空标一堵墙（2026-11-12 之前
+/// 15201/379 出 35 个图元：厚度、标高、局部坐标系）。有截面的 STWALL 与 WALL 照常出图。
+#[test]
+fn a_wall_without_a_section_opened_directly_is_an_empty_package() {
+    let Some(set) = set_with_template_world() else {
+        return;
+    };
+    let rules = MbdTypeRules::defaults();
+    for word1 in [379, 380, 381] {
+        let wall = set.element(r(15201, word1));
+        assert!(wall_without_solid(&wall), "15201/{word1}");
+        let classified = classify_with(&set, r(15201, word1), &rules).expect("classifies");
+        // 模板世界里没有 SITE：缺省表里不带 SITE 关键字的土建规则收下它。
+        assert_eq!(classified.annotation_type, AnnotationType::Civil);
+        let input = format!("15201_{word1}");
+        let data = layout_classified(&set, &classified, &input).expect("lays out");
+        assert!(
+            data.primitives.is_empty(),
+            "{input}: {:?}",
+            primitive_counts(&data)
+        );
+        assert_eq!(data.issues.len(), 1, "{input}: {:?}", rule_counts(&data));
+        let issue = &data.issues[0];
+        assert_eq!(
+            issue.rule_id.as_deref(),
+            Some(RULE_CIVIL_WALL_WITHOUT_SOLID)
+        );
+        assert_eq!(issue.severity, IssueSeverity::Info);
+        assert!(issue.message.contains("没有截面"), "{}", issue.message);
+        assert_eq!(issue.refno.as_deref(), Some(input.as_str()));
+        assert_eq!(data.annotation_type, Some(AnnotationType::Civil));
+        let subject = data.subject.as_ref().expect("subject");
+        assert_eq!(
+            (subject.refno.as_str(), subject.noun.as_str()),
+            (input.as_str(), "STWALL")
+        );
+        assert_eq!(data.branch_refno, input);
+        assert_eq!(data.meta.layout_mode.as_deref(), Some("civil"));
+        assert_eq!(data.meta.coverage.as_deref(), Some(&[][..]));
+        assert_eq!(data.meta.source_to_design, Some(SOURCE_TO_DESIGN_MM_TO_M));
+        assert!(data.meta.source_version.is_some());
+    }
+
+    // 有截面的 STWALL、WALL 不受影响。
+    for (refno, noun) in [(r(17496, 106424), "STWALL"), (r(17496, 106207), "WALL")] {
+        assert!(!wall_without_solid(&set.element(refno)), "{refno}");
+        let classified = classify_with(&set, refno, &rules).expect("classifies");
+        assert_eq!(classified.subject_noun, noun);
+        let data = layout_classified(&set, &classified, &refno.to_string()).expect("lays out");
+        assert_laid_out(&data);
+        assert!(!has_rule(&data, RULE_CIVIL_WALL_WITHOUT_SOLID), "{refno}");
     }
 }

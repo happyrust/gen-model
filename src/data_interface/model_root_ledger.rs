@@ -23,6 +23,7 @@
 //! 全部同步、无锁等待之外的 I/O，一把 `RwLock` 够用——每根一条小记录，AMS 全量 12 万根量级。
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -129,6 +130,13 @@ struct Ledger {
 }
 
 static LEDGER: LazyLock<RwLock<Ledger>> = LazyLock::new(|| RwLock::new(Ledger::default()));
+static FORGET_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// 删根 / 清库 / 回退时递增的世代号：供只读缓存（如 `DURABLE_COUNTS`）感知删除与清库，
+/// 避免库水位未降或同为 0 时错命中删除前的行数缓存。
+pub(crate) fn forget_epoch() -> u64 {
+    FORGET_EPOCH.load(Ordering::Acquire)
+}
 
 fn read() -> std::sync::RwLockReadGuard<'static, Ledger> {
     LEDGER
@@ -309,6 +317,7 @@ pub fn record_failed_str(
 
 /// 这一根不再是根 / 已被删掉：从账本里摘掉。
 pub fn forget_root(dbnum: u32, root: RefnoEnum) {
+    FORGET_EPOCH.fetch_add(1, Ordering::AcqRel);
     let mut ledger = write();
     if let Some(roots) = ledger.roots.get_mut(&dbnum) {
         roots.remove(&root);
@@ -326,6 +335,7 @@ pub(crate) fn restore(dbnum: u32, root: RefnoEnum, entry: RootEntry) {
 
 /// 整库清空 / 回退 / 重初始化：这个库的账本整页作废。
 pub fn forget_dbnum(dbnum: u32) {
+    FORGET_EPOCH.fetch_add(1, Ordering::AcqRel);
     write().roots.remove(&dbnum);
 }
 
@@ -382,7 +392,12 @@ pub struct Deferral {
 ///
 /// 退避中的根照样留在计划里、照样拦水位：只有任务的单元执行体按这一句跳过生成、单元记失败，
 /// 这一窗就不会被判追平——退避只省重算，不替水位担保什么。
-pub fn deferral(dbnum: u32, root: RefnoEnum, source_end_sesno: i32, now: Instant) -> Option<Deferral> {
+pub fn deferral(
+    dbnum: u32,
+    root: RefnoEnum,
+    source_end_sesno: i32,
+    now: Instant,
+) -> Option<Deferral> {
     let ledger = read();
     let entry = ledger.roots.get(&dbnum)?.get(&root)?;
     if !entry.backing_off(now) {
@@ -392,12 +407,32 @@ pub fn deferral(dbnum: u32, root: RefnoEnum, source_end_sesno: i32, now: Instant
         return None;
     }
     Some(Deferral {
-        remaining: entry
-            .retry_at
-            .map_or(Duration::ZERO, |retry_at| retry_at.saturating_duration_since(now)),
+        remaining: entry.retry_at.map_or(Duration::ZERO, |retry_at| {
+            retry_at.saturating_duration_since(now)
+        }),
         consecutive_failures: entry.consecutive_failures,
         error: entry.error().unwrap_or_default().to_owned(),
     })
+}
+
+/// 人工执行是显式的重试指令（`manual_update::release_model_retry`，2026-11-12）：这个库还在赶的根里退避期没过的
+/// 那些这就可以重算。只清「等到什么时候」——连败的两个数原样留着：再败，退避接着上一档翻倍，同错连败照样数到判死线
+/// （[`DEAD_ROOT_STREAK`]）。已放弃的根不动：它们本来就不退避，落在窗口里的下一条任务照样重算
+/// （`batch_worker::data_failure_booking`）。返回清了几根。
+pub(crate) fn clear_backoff(dbnum: u32) -> usize {
+    let now = Instant::now();
+    let mut ledger = write();
+    let Some(roots) = ledger.roots.get_mut(&dbnum) else {
+        return 0;
+    };
+    let mut cleared = 0;
+    for entry in roots.values_mut() {
+        if entry.backing_off(now) {
+            entry.retry_at = None;
+            cleared += 1;
+        }
+    }
+    cleared
 }
 
 /// `/health.model_root_backoff`：`null` = 没有根在退避；否则 `backing_off` 是总数，`samples` 点名
@@ -409,9 +444,9 @@ pub fn backoff_snapshot() -> serde_json::Value {
     for (dbnum, roots) in &ledger.roots {
         for (root, entry) in roots {
             if entry.backing_off(now) {
-                let remaining = entry
-                    .retry_at
-                    .map_or(Duration::ZERO, |retry_at| retry_at.saturating_duration_since(now));
+                let remaining = entry.retry_at.map_or(Duration::ZERO, |retry_at| {
+                    retry_at.saturating_duration_since(now)
+                });
                 backing_off.push((remaining, *dbnum, *root, entry));
             }
         }
@@ -676,14 +711,27 @@ mod tests {
             "{:?}",
             first.remaining
         );
-        assert!(entry(dbnum, r(1)).unwrap().is_chasing(), "退避中仍在赶、拦水位");
-        assert_eq!(chasing_roots(dbnum), BTreeSet::from([r(1)]), "规划器照样把它并进计划");
+        assert!(
+            entry(dbnum, r(1)).unwrap().is_chasing(),
+            "退避中仍在赶、拦水位"
+        );
+        assert_eq!(
+            chasing_roots(dbnum),
+            BTreeSet::from([r(1)]),
+            "规划器照样把它并进计划"
+        );
         assert!(
             deferral(dbnum, r(1), 27, now).is_none(),
             "右端前进 = 数据又变了，立刻重算"
         );
         assert!(
-            deferral(dbnum, r(1), 26, now + RETRY_BACKOFF_BASE + Duration::from_secs(1)).is_none(),
+            deferral(
+                dbnum,
+                r(1),
+                26,
+                now + RETRY_BACKOFF_BASE + Duration::from_secs(1)
+            )
+            .is_none(),
             "到期就放行"
         );
         assert!(!backoff_snapshot().is_null(), "/health 点得出退避中的根");
@@ -691,7 +739,11 @@ mod tests {
         record_transient_failure(dbnum, r(1), "BRAN", 26, "write-behind exhausted");
         let second = deferral(dbnum, r(1), 26, Instant::now()).expect("无关失败也退避");
         assert_eq!(second.consecutive_failures, 2);
-        assert!(second.remaining > Duration::from_secs(55), "{:?}", second.remaining);
+        assert!(
+            second.remaining > Duration::from_secs(55),
+            "{:?}",
+            second.remaining
+        );
         assert_eq!(entry(dbnum, r(1)).unwrap().failure_streak, 0, "但不攒连败");
 
         record_generated(dbnum, r(1), "BRAN", 27);
@@ -712,6 +764,68 @@ mod tests {
         assert_eq!(dead.retry_at, None, "判死的根不在赶，也就不退避");
         assert!(deferral(dbnum, r(3), 26, Instant::now()).is_none());
         forget_dbnum(dbnum);
+    }
+
+    /// 人工执行清退避（2026-11-12）：还在退避的根这就可以重算，连败的两个数不动——再败接着上一档翻倍、
+    /// 同错连败照样数到判死线；已放弃的根、已追平的根、别的库都不碰。
+    #[test]
+    fn clearing_the_backoff_lets_failed_roots_run_now_without_forgetting_their_streaks() {
+        let dbnum = 990_008;
+        let other = 990_009;
+        forget_dbnum(dbnum);
+        forget_dbnum(other);
+        assert_eq!(clear_backoff(dbnum), 0, "账本上没有这个库：没有可清的");
+
+        record_failed(dbnum, r(1), "BRAN", 26, "boom");
+        record_failed(dbnum, r(1), "BRAN", 26, "boom");
+        record_transient_failure(dbnum, r(2), "EQUI", 26, "write-behind exhausted");
+        record_generated(dbnum, r(3), "EQUI", 26);
+        for _ in 0..DEAD_ROOT_STREAK {
+            record_failed(dbnum, r(4), "BRAN", 26, "dead");
+        }
+        record_failed(other, r(1), "BRAN", 26, "boom");
+        let before = entry(dbnum, r(1)).expect("entry");
+        assert_eq!((before.failure_streak, before.consecutive_failures), (2, 2));
+        assert!(deferral(dbnum, r(1), 26, Instant::now()).is_some());
+        assert!(deferral(dbnum, r(2), 26, Instant::now()).is_some());
+        let dead_before = entry(dbnum, r(4)).expect("dead");
+
+        assert_eq!(clear_backoff(dbnum), 2, "还在赶、退避期没过的两根");
+        assert!(deferral(dbnum, r(1), 26, Instant::now()).is_none());
+        assert!(deferral(dbnum, r(2), 26, Instant::now()).is_none());
+        let after = entry(dbnum, r(1)).expect("entry");
+        assert!(after.is_chasing(), "还在赶：清的只是等多久，不是失败本身");
+        assert_eq!(
+            (after.failure_streak, after.consecutive_failures),
+            (2, 2),
+            "连败的两个数原样留着"
+        );
+        assert_eq!(after.retry_at, None);
+        assert_eq!(
+            entry(dbnum, r(4)).as_ref(),
+            Some(&dead_before),
+            "已放弃的根不动"
+        );
+        assert!(dead_before.is_refused());
+        assert!(entry(dbnum, r(3)).unwrap().is_settled());
+        assert!(
+            deferral(other, r(1), 26, Instant::now()).is_some(),
+            "别的库不碰"
+        );
+        assert_eq!(clear_backoff(dbnum), 0, "清过了，再清没有");
+
+        // 再败一次：第 3 次连败，退避接着翻到 120 s；同错连败数到 3，判死线照样在前面等着。
+        record_failed(dbnum, r(1), "BRAN", 26, "boom");
+        let third = deferral(dbnum, r(1), 26, Instant::now()).expect("再败照样退避");
+        assert_eq!(third.consecutive_failures, 3);
+        assert!(
+            third.remaining > Duration::from_secs(115),
+            "{:?}",
+            third.remaining
+        );
+        assert_eq!(entry(dbnum, r(1)).unwrap().failure_streak, 3);
+        forget_dbnum(dbnum);
+        forget_dbnum(other);
     }
 
     #[test]

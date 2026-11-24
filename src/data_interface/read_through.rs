@@ -39,9 +39,9 @@ use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
 use super::db_file_header::session_chain;
-use super::pe_batch;
 use super::e3d_collector::{PageSessions, read_ele_data, read_ele_data_with_uda_catalog};
 use super::ele_ops::{ElementRows, UdaKeyMap, UdaRowPolicy};
+use super::pe_batch;
 
 /// 一次读透读的是哪个 DESI 库的哪一版文件。
 ///
@@ -475,8 +475,11 @@ pub(crate) fn spool_write_through(
     let started = Instant::now();
     let option = aios_core::get_db_option();
     let membership = super::mdb_membership::get(&option.project_name, &option.mdb_name)
-        .map(Ok).unwrap_or_else(|| super::mdb_membership::resolve(
-            option, &option.project_name, &option.mdb_name).map(Arc::new))?;
+        .map(Ok)
+        .unwrap_or_else(|| {
+            super::mdb_membership::resolve(option, &option.project_name, &option.mdb_name)
+                .map(Arc::new)
+        })?;
     let schema = Arc::new(super::direct_store::DirectSchema::open_from_env()?);
     let provider = super::uda_catalog_provider::UdaCatalogProvider::shared(&membership, schema);
     // Dictionary epoch and the source (dbnum, sesno) below describe this job;
@@ -713,8 +716,8 @@ mod tests {
             .soft_delete_missing(&db, 8000, 6, &[refno.to_string()])
             .await
             .unwrap();
-        // A stale read must not restore the tombstone. pe 统计不再随写事务逐笔记账（ADR-071 D6），
-        // 读透这条路上没有任务收尾，`dbnum_info_table` 就该一行都没有。
+        // A stale read must not restore the tombstone. Ref0 统计已退役（ADR-071 D6），
+        // 读透写入不会把 `dbnum_info_table` 写出来。
         execute_serial(&db, &rendered, &source, None, &[])
             .await
             .unwrap();

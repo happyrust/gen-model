@@ -130,6 +130,7 @@ fn model_generate_base_shape_and_route_enrichment_are_frozen() {
         generation_roots: vec!["24381/145018".to_string()],
         cached_root_count: 0,
         generated_root_count: 1,
+        generated_root_refnos: Vec::new(),
         failed_root_count: 0,
         failed_roots: Vec::new(),
     };

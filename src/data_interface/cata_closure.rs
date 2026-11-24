@@ -18,15 +18,18 @@
 //! 依赖缓存 `CataDepCache` / `preload_cata_for_roots`、env 开关 `AIOS_CATA_CLOSURE_MODE`、
 //! 开/关几何冒烟 `geo_smoke_digest`（`bin/cata_smoke`）。目录行进库只有 `cata_dependency` 一个出口。
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use aios_core::SUL_DB;
+use aios_core::options::DbOption;
 use aios_core::{NamedAttrMap, NamedAttrValue, RefU64, RefnoEnum, get_db_option};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
+use surrealdb::{Surreal, engine::any::Any};
 use tokio::sync::Mutex as TokioMutex;
 
 use crate::data_interface::cata_closure_cache::{
@@ -54,7 +57,9 @@ pub(crate) fn is_valid_ref0(ref0: u32) -> bool {
 /// 便于替换实现与单测。语义与参考项目 `data_interface::cata_closure::CataDbLocator` 对齐。
 pub trait CataDbLocator {
     /// Membership is independent of source-file availability.
-    fn contains_dbnum(&self, dbnum: u32) -> bool { self.file_of(dbnum).is_some() }
+    fn contains_dbnum(&self, dbnum: u32) -> bool {
+        self.file_of(dbnum).is_some()
+    }
     /// `ref0`（`RefU64::get_0()`）-> 所属 dbnum。
     fn dbnum_of_ref0(&self, ref0: u32) -> Option<u32>;
     /// Resolve an affiliation without hiding an ambiguous Ref0 behind iteration order.
@@ -135,6 +140,54 @@ static DEPENDENCY_IDENTITY_MANIFEST: Lazy<RwLock<Vec<DependencyIdentityFile>>> =
     Lazy::new(|| RwLock::new(Vec::new()));
 static DEPENDENCY_MANIFEST_VERSION: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    static PRECOMPUTED_LOCATOR_FINGERPRINTS: RefCell<Option<HashMap<PathBuf, String>>> =
+        const { RefCell::new(None) };
+}
+
+/// Scoped override for `locator_fingerprint(path)` so synchronous manifest
+/// installation inside `EPOCH_ACTIVATION_GATE` performs O(1) in-memory lookups
+/// instead of blocking on hundreds of SMB stats.
+pub(crate) struct PrecomputedFingerprintsGuard {
+    prev: Option<HashMap<PathBuf, String>>,
+}
+
+impl PrecomputedFingerprintsGuard {
+    pub(crate) fn enter(map: HashMap<PathBuf, String>) -> Self {
+        let prev = PRECOMPUTED_LOCATOR_FINGERPRINTS.with(|cell| cell.borrow_mut().replace(map));
+        Self { prev }
+    }
+}
+
+impl Drop for PrecomputedFingerprintsGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        PRECOMPUTED_LOCATOR_FINGERPRINTS.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+pub(crate) fn dependency_manifest_fingerprints_snapshot() -> HashMap<PathBuf, String> {
+    let mut out = HashMap::new();
+    for entry in DEPENDENCY_MANIFEST
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+    {
+        out.insert(entry.path.clone(), entry.fingerprint.clone());
+    }
+    for entry in DEPENDENCY_IDENTITY_MANIFEST
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+    {
+        out.entry(entry.path.clone())
+            .or_insert_with(|| entry.fingerprint.clone());
+    }
+    out
+}
+
 pub fn install_dependency_manifest(
     entries: impl IntoIterator<Item = (String, u32, PathBuf)>,
 ) -> u64 {
@@ -207,12 +260,25 @@ pub fn dependency_identity_manifest_snapshot() -> Vec<DependencyIdentityFile> {
         .clone()
 }
 
+/// 项目 locator 缓存，只存本进程库（[`is_process_db`]）建出来的：别的库登记的文件身份与本进程
+/// 不同源，按工程名共用一格会两边串。
 static LOCATOR_CACHE: Lazy<TokioMutex<HashMap<String, (u64, InMemoryCataLocator)>>> =
     Lazy::new(|| TokioMutex::new(HashMap::new()));
 
-/// 文件身份门控改变后丢弃项目 locator；下一次按当前 watermark 身份重建。
-pub(crate) async fn invalidate_project_locator(project: &str) {
-    LOCATOR_CACHE.lock().await.remove(project);
+fn is_process_db(db: &Surreal<Any>) -> bool {
+    std::ptr::eq(db, &*SUL_DB)
+}
+
+/// 文件身份门控改变后丢弃项目 locator；下一次按当前 watermark 身份重建。别的库没进过缓存，无格可丢。
+pub(crate) async fn invalidate_project_locator_on(db: &Surreal<Any>, project: &str) {
+    if is_process_db(db) {
+        LOCATOR_CACHE.lock().await.remove(project);
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn project_locator_cached(project: &str) -> bool {
+    LOCATOR_CACHE.lock().await.contains_key(project)
 }
 
 impl InMemoryCataLocator {
@@ -255,15 +321,36 @@ impl InMemoryCataLocator {
     ///
     /// `project`：工程名（legacy/compare 回读语义需要 + `file_of` 返回）。
     pub async fn build_for_project(project: &str) -> anyhow::Result<Self> {
+        Self::build_for_project_on(&SUL_DB, get_db_option(), project).await
+    }
+
+    /// 同 [`Self::build_for_project`]，文件身份从 `db` 读、目录根按 `option` 解析。不是本进程的库就每次
+    /// 现建，不读也不写 [`LOCATOR_CACHE`]。
+    pub async fn build_for_project_on(
+        db: &Surreal<Any>,
+        option: &DbOption,
+        project: &str,
+    ) -> anyhow::Result<Self> {
+        let cacheable = is_process_db(db);
         let manifest_version = DEPENDENCY_MANIFEST_VERSION.load(Ordering::SeqCst);
-        if let Some((version, locator)) = LOCATOR_CACHE.lock().await.get(project).cloned()
+        if cacheable
+            && let Some((version, locator)) = LOCATOR_CACHE.lock().await.get(project).cloned()
             && version == manifest_version
         {
             return Ok(locator);
         }
 
-        let mut dbnum_files = load_dbnum_files_from_watermark(project).await?;
+        // 步骤名先于读库换上（Spec 043 FR-040）：读库挂住时任务行停在这一步，而不是上一步。
         let manifest = dependency_manifest_snapshot();
+        crate::data_interface::batch_worker::note_dependency_progress(
+            "dependency_index",
+            None,
+            None,
+            manifest.len() as u64,
+            0,
+            0,
+        );
+        let mut dbnum_files = load_dbnum_files_from_watermark_on(db, project).await?;
         let identity_manifest = dependency_identity_manifest_snapshot();
         for entry in &identity_manifest {
             dbnum_files.insert(
@@ -275,14 +362,6 @@ impl InMemoryCataLocator {
                 },
             );
         }
-        crate::data_interface::batch_worker::note_dependency_progress(
-            "dependency_index",
-            None,
-            None,
-            manifest.len() as u64,
-            0,
-            0,
-        );
         if crate::data_interface::watch_scope::active() {
             if manifest.is_empty() {
                 anyhow::bail!("监听限定模式缺少经优先级裁决的 CATA 依赖清单");
@@ -377,7 +456,7 @@ impl InMemoryCataLocator {
         }
 
         // 扫库是同步的，攒下的扫描失败在这里落库（见 `scan_db_ref0s`）。
-        if let Err(error) = crate::data_interface::parse_error::flush().await {
+        if let Err(error) = crate::data_interface::parse_error::flush_on(db).await {
             log::warn!("{error:#}");
         }
 
@@ -398,7 +477,6 @@ impl InMemoryCataLocator {
         // every configured dependency project and merge the deterministic CATA
         // selection.  Watcher mode keeps using its authoritative manifest.
         if manifest.is_empty() {
-            let option = get_db_option();
             let mut projects = vec![project.to_string()];
             // 依赖项目 = MDB 闭包（ADR-078），不再是 `included_projects`。
             projects.extend(crate::data_interface::project_paths::project_names(option));
@@ -421,10 +499,12 @@ impl InMemoryCataLocator {
             }
         }
 
-        LOCATOR_CACHE
-            .lock()
-            .await
-            .insert(project.to_string(), (manifest_version, locator.clone()));
+        if cacheable {
+            LOCATOR_CACHE
+                .lock()
+                .await
+                .insert(project.to_string(), (manifest_version, locator.clone()));
+        }
         Ok(locator)
     }
 
@@ -613,7 +693,8 @@ struct WatermarkFileRow {
 ///
 /// 该表在（只读）扫描期即被 `DbnumState::record_scan` 登记，含**未解析**的 CATA 库，
 /// 因此按需定位不依赖 CATA 是否已整库解析。
-async fn load_dbnum_files_from_watermark(
+async fn load_dbnum_files_from_watermark_on(
+    db: &Surreal<Any>,
     project: &str,
 ) -> anyhow::Result<HashMap<u32, DbFileEntry>> {
     let sql = format!("SELECT dbnum, db_type, file_path FROM {WATERMARK_TABLE};");
@@ -621,7 +702,7 @@ async fn load_dbnum_files_from_watermark(
     // `take(0).unwrap_or_default()` 把语句/解码失败静默降级成「一个登记行都没有」，
     // 整轮闭包的每个 ref0 都会被解析成 missing——一次读表失败被伪装成「登记缺失」，
     // 排障方向从持久层故障被带偏到扫描/登记链路上。
-    let mut response = SUL_DB
+    let mut response = db
         .query(sql)
         .await
         .map_err(|e| anyhow::anyhow!("读取 dbnum_watermark 文件身份失败（CATA 定位器）: {e}"))?
@@ -714,6 +795,17 @@ fn scan_db_header(path: &Path) -> Option<crate::data_interface::db_file_header::
 }
 
 fn locator_fingerprint(path: &Path) -> String {
+    if let Some(hit) = PRECOMPUTED_LOCATOR_FINGERPRINTS.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|map| map.get(path).cloned())
+    }) {
+        return hit;
+    }
+    compute_locator_fingerprint(path)
+}
+
+fn compute_locator_fingerprint(path: &Path) -> String {
     let leaf = file_fingerprint(path);
     match crate::data_interface::extract_family::parent_path_of(path)
         .filter(|parent| parent.is_file())
@@ -723,19 +815,128 @@ fn locator_fingerprint(path: &Path) -> String {
     }
 }
 
+fn locator_fingerprint_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::env::var("AIOS_REMOTE_IO_PERMITS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(16)
+            .clamp(1, 32);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|index| format!("cata-fp-{index}"))
+            .build()
+            .expect("build cata fingerprint thread pool")
+    })
+}
+
+pub(crate) fn locator_fingerprints_for_paths(
+    paths: &[PathBuf],
+    known_existing: Option<&HashSet<PathBuf>>,
+    known_file_fingerprints: Option<&HashMap<PathBuf, String>>,
+) -> HashMap<PathBuf, String> {
+    use rayon::prelude::*;
+
+    let mut resolved = HashMap::with_capacity(paths.len());
+    let mut uncovered: Vec<(PathBuf, Option<String>)> = Vec::new();
+    let mut seen = HashSet::with_capacity(paths.len());
+
+    for path in paths {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let known_leaf = known_file_fingerprints.and_then(|map| map.get(path).cloned());
+        let parent_opt = crate::data_interface::extract_family::parent_path_of(path);
+        match (known_leaf, parent_opt) {
+            (Some(leaf), None) => {
+                resolved.insert(path.clone(), leaf);
+            }
+            (Some(leaf), Some(parent)) => {
+                if let Some(parent_fp) = known_file_fingerprints.and_then(|map| map.get(&parent)) {
+                    resolved.insert(path.clone(), format!("{leaf}|{parent_fp}"));
+                } else if known_existing.is_some_and(|existing| !existing.contains(&parent)) {
+                    resolved.insert(path.clone(), leaf);
+                } else {
+                    uncovered.push((path.clone(), Some(leaf)));
+                }
+            }
+            (None, _) => {
+                uncovered.push((path.clone(), None));
+            }
+        }
+    }
+
+    if !uncovered.is_empty() {
+        let compute_one = |(path, known_leaf): (PathBuf, Option<String>)| {
+            let fp = match known_leaf {
+                Some(leaf) => {
+                    match crate::data_interface::extract_family::parent_path_of(&path)
+                        .filter(|parent| parent.is_file())
+                    {
+                        Some(parent) => format!("{leaf}|{}", file_fingerprint(&parent)),
+                        None => leaf,
+                    }
+                }
+                None => {
+                    let leaf = file_fingerprint(&path);
+                    match crate::data_interface::extract_family::parent_path_of(&path) {
+                        Some(parent) => {
+                            if let Some(parent_fp) =
+                                known_file_fingerprints.and_then(|map| map.get(&parent))
+                            {
+                                format!("{leaf}|{parent_fp}")
+                            } else if known_existing
+                                .is_some_and(|existing| !existing.contains(&parent))
+                            {
+                                leaf
+                            } else if parent.is_file() {
+                                format!("{leaf}|{}", file_fingerprint(&parent))
+                            } else {
+                                leaf
+                            }
+                        }
+                        None => leaf,
+                    }
+                }
+            };
+            (path, fp)
+        };
+
+        if uncovered.len() <= 2 {
+            for item in uncovered {
+                let (path, fp) = compute_one(item);
+                resolved.insert(path, fp);
+            }
+        } else {
+            let computed: Vec<(PathBuf, String)> = locator_fingerprint_pool()
+                .install(|| uncovered.into_par_iter().map(compute_one).collect());
+            resolved.extend(computed);
+        }
+    }
+
+    resolved
+}
+
+pub(crate) fn metadata_modified_ms(meta: &std::fs::Metadata) -> Option<u128> {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+}
+
+pub(crate) fn format_file_fingerprint(size: u64, modified_ms: Option<u128>) -> String {
+    format!("{size}:{}", modified_ms.unwrap_or(0))
+}
+
 /// 文件指纹（size + mtime 毫秒）；无法取得时为空串（视为始终“脏”，强制重扫）。
 fn file_fingerprint(path: &Path) -> String {
     let Ok(meta) = std::fs::metadata(path) else {
         return String::new();
     };
     let size = meta.len();
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    format!("{size}:{mtime}")
+    let modified_ms = metadata_modified_ms(&meta);
+    format_file_fingerprint(size, modified_ms)
 }
 
 /// 每 dbnum 的 `ref0` 扫描缓存条目。
@@ -892,7 +1093,9 @@ pub(crate) fn dedupe_members(refno: RefU64, raw: &[RefU64]) -> Vec<RefU64> {
 /// 用已打开会话解析一批 refno（不重读文件 / 不重建索引）。
 ///
 /// `attmap_sink`：可选保留完整属性表（Phase 3 惰性兜底落库需要；闭包发现 pass 传 `None` 省内存）。
+/// 这一批的解析失败落到 `db`。
 async fn parse_refnos_with_session(
+    db: &Surreal<Any>,
     session: &mut OnDemandDbSession,
     refnos: &[RefU64],
     mut attmap_sink: Option<&mut HashMap<RefU64, (NamedAttrMap, Vec<RefU64>)>>,
@@ -941,7 +1144,7 @@ async fn parse_refnos_with_session(
     }
     // 攒在进程内的这一批在这里落库：本函数是逐元素循环最近的 async 收口点，
     // 循环里逐条 UPSERT 会把「一个坏文件」变成「解析卡死」。
-    if let Err(error) = crate::data_interface::parse_error::flush().await {
+    if let Err(error) = crate::data_interface::parse_error::flush_on(db).await {
         log::warn!("{error:#}");
     }
     Ok(out)
@@ -957,7 +1160,7 @@ pub async fn parse_db_refnos(
         return Ok(HashMap::new());
     }
     let mut session = open_db_session(project, path)?;
-    parse_refnos_with_session(&mut session, refnos, None).await
+    parse_refnos_with_session(&SUL_DB, &mut session, refnos, None).await
 }
 
 /// 闭包行为配置。
@@ -1206,6 +1409,8 @@ pub struct CataClosureResolver<'a, L: CataDbLocator> {
     /// 库身份怎么取：默认读真文件（[`catalogue_identity`]）。单测换成桩，好在没有真 dabacon
     /// 文件的情况下走完「查缓存 → 命中扩边」这条路。
     identity_probe: fn(&Path) -> Option<CatalogueIdentity>,
+    /// 解析失败账本落到哪个库：默认本进程库，任务链用 [`Self::with_db`] 换成自己的。
+    db: &'a Surreal<Any>,
 }
 
 impl<'a, L: CataDbLocator> CataClosureResolver<'a, L> {
@@ -1220,12 +1425,18 @@ impl<'a, L: CataDbLocator> CataClosureResolver<'a, L> {
             attmaps: HashMap::new(),
             catalogue_scopes: HashMap::new(),
             identity_probe: catalogue_identity,
+            db: &SUL_DB,
         }
     }
 
     /// 开启属性表保留（小闭包惰性兜底场景；大闭包慎用，内存随 visited 线性增长）。
     pub fn with_retain_attmaps(mut self, retain: bool) -> Self {
         self.retain_attmaps = retain;
+        self
+    }
+
+    pub fn with_db(mut self, db: &'a Surreal<Any>) -> Self {
+        self.db = db;
         self
     }
 
@@ -1282,6 +1493,7 @@ impl<'a, L: CataDbLocator> CataClosureResolver<'a, L> {
             .map(|t| t.to_uppercase())
             .collect();
         let excluded_dbnums = self.cfg.excluded_dbnums.clone();
+        let db = self.db;
 
         let seed_count = self.frontier.len();
         let mut by_dbnum: BTreeMap<u32, BTreeSet<RefU64>> = BTreeMap::new();
@@ -1453,7 +1665,8 @@ impl<'a, L: CataDbLocator> CataClosureResolver<'a, L> {
                             };
                             let parse_started = std::time::Instant::now();
                             let parsed =
-                                parse_refnos_with_session(session, &misses, attmap_sink).await?;
+                                parse_refnos_with_session(db, session, &misses, attmap_sink)
+                                    .await?;
                             parse_spent += parse_started.elapsed();
                             parsed
                         };
@@ -1486,10 +1699,8 @@ impl<'a, L: CataDbLocator> CataClosureResolver<'a, L> {
                 // 命中的元素也要交出属性表——渲染那一侧分不出这一行是解出来的还是缓存来的。
                 if self.retain_attmaps {
                     for (refno, entry) in &cached {
-                        self.attmaps.insert(
-                            *refno,
-                            (entry.att.clone(), entry.parsed.children.clone()),
-                        );
+                        self.attmaps
+                            .insert(*refno, (entry.att.clone(), entry.parsed.children.clone()));
                     }
                 }
 
@@ -1784,11 +1995,39 @@ mod tests {
         );
     }
 
+    /// Spec 043 FR-040：目录依赖那一步的步骤名在读 `dbnum_watermark` 之前换上。读库没有期限，挂住时
+    /// 任务行要停在这一步；读完才换的话，三成处停库那一轮一直显示上一步 `ingest_and_generate`。
+    #[test]
+    fn the_dependency_step_is_announced_before_the_watermark_read() {
+        let source = include_str!("cata_closure.rs");
+        let build = source
+            .split_once("pub async fn build_for_project_on(")
+            .expect("build_for_project_on")
+            .1
+            .split_once("pub(crate) fn merge_cata_files")
+            .expect("build boundary")
+            .0;
+        let announced = build
+            .find("note_dependency_progress(")
+            .expect("build_for_project_on 要报目录依赖那一步");
+        assert!(
+            build[announced..]
+                .trim_start_matches("note_dependency_progress(")
+                .trim_start()
+                .starts_with("\"dependency_index\""),
+            "头一声报的就是 dependency_index"
+        );
+        let read = build
+            .find("load_dbnum_files_from_watermark_on(")
+            .expect("定位器读 dbnum_watermark");
+        assert!(announced < read, "步骤名要在读库之前换上");
+    }
+
     #[test]
     fn locator_stays_on_the_persistent_store() {
         let source = include_str!("cata_closure.rs");
         let locator = source
-            .split_once("async fn load_dbnum_files_from_watermark(")
+            .split_once("async fn load_dbnum_files_from_watermark_on(")
             .expect("watermark locator exists")
             .1
             .split_once("fn scan_db_ref0s(")
@@ -1796,7 +2035,7 @@ mod tests {
             .0;
         // 定位器读的是持久层（登记契约在 dbnum_watermark），不许被路由进暂存。
         assert!(
-            locator.contains("SUL_DB") && locator.contains(".query("),
+            locator.contains("let mut response = db") && locator.contains(".query("),
             "{locator}"
         );
     }
@@ -1809,7 +2048,7 @@ mod tests {
     fn a_failed_watermark_read_surfaces_instead_of_an_empty_locator() {
         let source = include_str!("cata_closure.rs");
         let body = source
-            .split_once("async fn load_dbnum_files_from_watermark(")
+            .split_once("async fn load_dbnum_files_from_watermark_on(")
             .expect("watermark locator exists")
             .1
             .split_once("fn scan_db_ref0s(")
@@ -1835,6 +2074,89 @@ mod tests {
             window.contains("map_err"),
             "take 失败必须带上下文上浮: {window}"
         );
+    }
+
+    /// 文件身份从调用方给的库读：任务库里登记的就是它自己的身份。空路径只留 CATA 的阻断墓碑，
+    /// 没有路径的行跳过。
+    #[tokio::test]
+    async fn watermark_identities_are_read_from_the_given_database() {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("cata").use_db("watermark").await.unwrap();
+        db.query(format!(
+            "CREATE {WATERMARK_TABLE} SET dbnum = 7600, db_type = 'CATA', \
+               file_path = 'D:/p/aps000/aps7600'; \
+             CREATE {WATERMARK_TABLE} SET dbnum = 7601, db_type = 'CATA', file_path = ''; \
+             CREATE {WATERMARK_TABLE} SET dbnum = 1112, db_type = 'DESI', file_path = ''; \
+             CREATE {WATERMARK_TABLE} SET dbnum = 1113, db_type = 'DESI';"
+        ))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+
+        let files = load_dbnum_files_from_watermark_on(&db, "Q5Project")
+            .await
+            .unwrap();
+        let mut dbnums: Vec<u32> = files.keys().copied().collect();
+        dbnums.sort_unstable();
+        assert_eq!(dbnums, vec![7600, 7601]);
+        let cata = &files[&7600];
+        assert_eq!(cata.db_type, "CATA");
+        assert_eq!(cata.project, "Q5Project");
+        assert_eq!(cata.path, PathBuf::from("D:/p/aps000/aps7600"));
+        assert!(files[&7601].path.as_os_str().is_empty());
+    }
+
+    /// 非本进程的库建出来的 locator 不进 [`LOCATOR_CACHE`]：缓存按工程名存，任务库与本进程库的
+    /// 同名工程共用一格就会互相顶替。
+    #[test]
+    fn a_locator_built_on_another_database_is_not_cached() {
+        use crate::data_interface::watch_scope;
+        // 建 locator 的收尾会 flush_on 进程级解析失败账本，和 parse_error 的测试共用一把锁。
+        crate::data_interface::parse_error::with_ledger_locked(async {
+            // 监听限定域是进程级的，跟着 DbOption.toml 的 watch_dbnums 走；开着时依赖清单为空，
+            // build_for_project_on 直接报错。这条测的是缓存，先压成空表，收尾还原成未解析。
+            let _watch = watch_scope::test_guard();
+            watch_scope::set_dbnums_for_tests(Vec::new(), watch_scope::Origin::Config);
+            let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+            db.use_ns("cata").use_db("uncached").await.unwrap();
+            let project = format!("Q5Uncached{}", std::process::id());
+            // 空搜索根：目录兜底不碰任何真实项目目录。
+            let mut option = DbOption::default();
+            option.project_path = String::new();
+            option.project_name = project.clone();
+            option.mdb_name = format!("Q5UNCACHED-{}", std::process::id());
+            option.project_dirs = None;
+
+            let locator = InMemoryCataLocator::build_for_project_on(&db, &option, &project)
+                .await
+                .unwrap();
+            assert_eq!(locator.dbnum_count(), 0);
+            assert!(
+                !LOCATOR_CACHE.lock().await.contains_key(&project),
+                "非本进程库建出的 locator 不得写进缓存"
+            );
+            watch_scope::clear_for_tests();
+        });
+    }
+
+    /// 失效只动本进程那一格：别的库从没进过缓存，拿它失效不得顶掉本进程的 locator。
+    #[tokio::test]
+    async fn invalidation_only_touches_the_process_cell() {
+        let other = Surreal::<Any>::init();
+        let project = format!("Q5Invalidate{}", std::process::id());
+        LOCATOR_CACHE.lock().await.insert(
+            project.clone(),
+            (
+                0,
+                InMemoryCataLocator::from_parts(HashMap::new(), HashMap::new()),
+            ),
+        );
+
+        invalidate_project_locator_on(&other, &project).await;
+        assert!(LOCATOR_CACHE.lock().await.contains_key(&project));
+        invalidate_project_locator_on(&SUL_DB, &project).await;
+        assert!(!LOCATOR_CACHE.lock().await.contains_key(&project));
     }
 
     /// 登记行缺 db_type 时不许被静默当「非 CATA」跳过（2026-08-13 审计 P3）：
@@ -1973,11 +2295,7 @@ mod tests {
             HashMap::from([(dbnum, dbnum)]),
             HashMap::from([(
                 dbnum,
-                (
-                    "CATA".to_string(),
-                    project.to_string(),
-                    PathBuf::from(path),
-                ),
+                ("CATA".to_string(), project.to_string(), PathBuf::from(path)),
             )]),
         )
     }
@@ -2020,7 +2338,10 @@ mod tests {
         assert_eq!(manifest.missing, 0, "一个都没去文件里找");
         assert_eq!(manifest.account.cache_hits, 2);
         assert_eq!(manifest.account.cache_misses, 0);
-        assert_eq!(manifest.account.parse_requests, 0, "命中路不许调 parse_element");
+        assert_eq!(
+            manifest.account.parse_requests, 0,
+            "命中路不许调 parse_element"
+        );
         assert_eq!(manifest.account.sessions_opened, 0, "全命中的库不开会话");
 
         let attmaps = resolver.take_attmaps();
@@ -2057,8 +2378,14 @@ mod tests {
             let manifest = resolver.resolve().await.expect("resolve");
             assert_eq!(manifest.missing, 1, "第 {attempt} 次：打不开就是缺失");
             assert!(manifest.by_dbnum.is_empty(), "第 {attempt} 次：没有行");
-            assert_eq!(manifest.account.cache_hits, 0, "第 {attempt} 次：不该有命中");
-            assert_eq!(manifest.account.cache_misses, 1, "第 {attempt} 次：查了缓存、没有");
+            assert_eq!(
+                manifest.account.cache_hits, 0,
+                "第 {attempt} 次：不该有命中"
+            );
+            assert_eq!(
+                manifest.account.cache_misses, 1,
+                "第 {attempt} 次：查了缓存、没有"
+            );
         }
     }
 
@@ -2359,6 +2686,116 @@ mod tests {
         assert!(
             !allow.contains("PSTR"),
             "PSTR 是属性名不是 noun，写进名单等于没写"
+        );
+    }
+
+    #[test]
+    fn precomputed_fingerprints_guard_and_batch_lookup_match_locator_fingerprint() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let leaf_with_parent = tmp.path().join("ams7355_0001");
+        let parent_file = tmp.path().join("ams7355");
+        let standalone_leaf = tmp.path().join("ams8000_0001");
+        let missing_parent = tmp.path().join("ams8000");
+        std::fs::write(&leaf_with_parent, b"leaf-data-1").expect("write leaf 1");
+        std::fs::write(&parent_file, b"parent-data-1").expect("write parent 1");
+        std::fs::write(&standalone_leaf, b"leaf-data-2").expect("write leaf 2");
+
+        let meta_fp = |p: &Path| {
+            let meta = std::fs::metadata(p).expect("metadata");
+            format_file_fingerprint(meta.len(), metadata_modified_ms(&meta))
+        };
+
+        let known_existing = HashSet::from([
+            leaf_with_parent.clone(),
+            parent_file.clone(),
+            standalone_leaf.clone(),
+        ]);
+        let known_file_fingerprints = HashMap::from([
+            (leaf_with_parent.clone(), meta_fp(&leaf_with_parent)),
+            (parent_file.clone(), meta_fp(&parent_file)),
+            (standalone_leaf.clone(), meta_fp(&standalone_leaf)),
+        ]);
+
+        let expected_with_parent = locator_fingerprint(&leaf_with_parent);
+        let expected_standalone = locator_fingerprint(&standalone_leaf);
+
+        let batch = locator_fingerprints_for_paths(
+            &[leaf_with_parent.clone(), standalone_leaf.clone()],
+            Some(&known_existing),
+            Some(&known_file_fingerprints),
+        );
+        assert_eq!(batch.get(&leaf_with_parent), Some(&expected_with_parent));
+        assert_eq!(batch.get(&standalone_leaf), Some(&expected_standalone));
+
+        // Now create `missing_parent` on disk AFTER `known_existing` was captured:
+        // when `known_existing` is supplied and omits `missing_parent`, batch lookup
+        // must NOT stat the missing parent on disk.
+        std::fs::write(&missing_parent, b"late-parent").expect("write late parent");
+        let no_stat_batch = locator_fingerprints_for_paths(
+            &[standalone_leaf.clone()],
+            Some(&known_existing),
+            Some(&known_file_fingerprints),
+        );
+        assert_eq!(
+            no_stat_batch.get(&standalone_leaf),
+            Some(&expected_standalone)
+        );
+        // Without `known_existing`, disk probe sees the newly created parent.
+        let disk_batch = locator_fingerprints_for_paths(
+            &[standalone_leaf.clone()],
+            None,
+            Some(&known_file_fingerprints),
+        );
+        assert_eq!(
+            disk_batch.get(&standalone_leaf),
+            Some(&locator_fingerprint(&standalone_leaf))
+        );
+
+        // PrecomputedFingerprintsGuard overrides locator_fingerprint on the current thread
+        // and restores previous state on drop.
+        let sentinel = "999:123456".to_string();
+        {
+            let _guard = PrecomputedFingerprintsGuard::enter(HashMap::from([(
+                standalone_leaf.clone(),
+                sentinel.clone(),
+            )]));
+            assert_eq!(locator_fingerprint(&standalone_leaf), sentinel);
+            // Uncovered path still falls back cleanly to disk computation.
+            assert_eq!(locator_fingerprint(&leaf_with_parent), expected_with_parent);
+        }
+        assert_ne!(locator_fingerprint(&standalone_leaf), sentinel);
+
+        // Verify dependency_manifest_fingerprints_snapshot reflects installed manifests
+        // under the guard without overwriting unrelated manifests permanently.
+        let before_dep = dependency_manifest_snapshot();
+        let before_id = dependency_identity_manifest_snapshot();
+        {
+            let _guard = PrecomputedFingerprintsGuard::enter(batch.clone());
+            install_dependency_manifest(vec![(
+                "TestProj".to_string(),
+                8000,
+                standalone_leaf.clone(),
+            )]);
+            install_dependency_identity_manifest(vec![(
+                "TestProj".to_string(),
+                7355,
+                "CATA".to_string(),
+                leaf_with_parent.clone(),
+            )]);
+        }
+        let fp_snap = dependency_manifest_fingerprints_snapshot();
+        assert_eq!(fp_snap.get(&standalone_leaf), Some(&expected_standalone));
+        assert_eq!(fp_snap.get(&leaf_with_parent), Some(&expected_with_parent));
+
+        install_dependency_manifest(
+            before_dep
+                .into_iter()
+                .map(|entry| (entry.project, entry.dbnum, entry.path)),
+        );
+        install_dependency_identity_manifest(
+            before_id
+                .into_iter()
+                .map(|entry| (entry.project, entry.dbnum, entry.db_type, entry.path)),
         );
     }
 }

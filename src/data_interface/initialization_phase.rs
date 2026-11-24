@@ -94,6 +94,10 @@ pub struct PhaseBlocker {
     /// ——指向一个不存在的记录比不给更费人时间。
     pub reason_ref: Option<String>,
     pub message: String,
+    /// 只挡 `dbnum` 这一个库（数据批次失败 / park 这类肇事者明确的阻断）；false = 挡整相（扫描期阻断）。
+    /// 不进 `/health`：`blocked_by` 的形状不变。
+    #[serde(skip)]
+    pub dbnum_scoped: bool,
 }
 
 impl PhaseBlocker {
@@ -105,6 +109,7 @@ impl PhaseBlocker {
             task_id: None,
             reason_ref: None,
             message: message.into(),
+            dbnum_scoped: false,
         }
     }
 
@@ -127,6 +132,23 @@ impl PhaseBlocker {
     pub fn with_failure_record(mut self, task_id: impl Into<String>) -> Self {
         self.reason_ref = Some(task_id.into());
         self
+    }
+
+    /// 肇事者明确的阻断（数据批次失败 / park）只挡它自己那个库，同相的兄弟库照常放行。
+    /// 扫描期阻断不走这里：它们认不准是谁的错，仍挡整相。
+    pub fn scoped_to(mut self, dbnum: u32) -> Self {
+        self.dbnum = Some(dbnum);
+        self.dbnum_scoped = true;
+        self
+    }
+
+    pub fn blocks_whole_phase(&self) -> bool {
+        !self.dbnum_scoped
+    }
+
+    /// `dbnum = None`（不指名库的问法）时只看相，只挡某一个库的阻断也算挡。
+    pub fn blocks(&self, phase: DataPhase, dbnum: Option<u32>) -> bool {
+        self.phase == phase && (!self.dbnum_scoped || dbnum.is_none() || self.dbnum == dbnum)
     }
 
     /// 兼容旧消费者的那一行字符串。形状不许变：`/health` 的 `blockers` 与
@@ -390,6 +412,31 @@ impl InitializationCoordinator {
         })
     }
 
+    /// 按当前的 `phases` / `blockers` 重算屏障：当前相、数据就绪、当前相是否被整相阻断。
+    ///
+    /// 返回值是「当前相被整相阻断」。三处调用方（装清单、并入阻断、收养行）各有自己的
+    /// `status` 口径，但「屏障落在哪一相」只能有一个算法——它过去是复制粘贴的三份，
+    /// 任一份漏掉 `blockers` 的相就会让 `data_ready` 提前为真。
+    ///
+    /// 相的口径是「还有 pending 或 running 的行」，不是「`phases` 里有这个键」：行跑完
+    /// 之后键还在，按键算会把已清零的相永远当成屏障。
+    fn recompute_barrier(state: &mut CoordinatorState) -> bool {
+        state.current_phase = state
+            .phases
+            .iter()
+            .find_map(|(phase, counts)| ((counts.pending + counts.running) > 0).then_some(*phase))
+            .into_iter()
+            .chain(state.blockers.iter().map(|blocker| blocker.phase))
+            .min();
+        state.data_ready = state.current_phase.is_none();
+        state.current_phase.is_some_and(|current| {
+            state
+                .blockers
+                .iter()
+                .any(|blocker| blocker.phase == current && blocker.blocks_whole_phase())
+        })
+    }
+
     /// Start a complete observation pass.  No model write is admitted until
     /// the resulting manifest is installed and all of its data rows settle.
     pub fn begin_discovery(&self) -> u64 {
@@ -434,23 +481,11 @@ impl InitializationCoordinator {
         for phase in blocked_phases {
             state.phases.entry(phase).or_default().blocked += 1;
         }
-        state.current_phase = state
-            .blockers
-            .iter()
-            .map(|blocker| blocker.phase)
-            .chain(state.phases.keys().copied())
-            .min();
-        state.data_ready = state.current_phase.is_none();
         state.model_ready = false;
         // 清单装好 = 文件身份解析完成，模型面即刻开工（ADR-058 D7）；此前这里还要
         // `data_ready`，那是「生成器要读 pe」时代的前置，ADR-056 N7 之后已不成立。
         state.model_phase_open = !state.full_model_required;
-        let current_is_blocked = state.current_phase.is_some_and(|current| {
-            state
-                .blockers
-                .iter()
-                .any(|blocker| blocker.phase == current)
-        });
+        let current_is_blocked = Self::recompute_barrier(&mut state);
         state.status = if current_is_blocked {
             InitializationStatus::Blocked
         } else if state.data_ready {
@@ -471,6 +506,11 @@ impl InitializationCoordinator {
     }
 
     pub fn allows(&self, phase: DataPhase, epoch_id: u64) -> bool {
+        self.allows_dbnum(phase, epoch_id, None)
+    }
+
+    /// 调度按行问：给了 `dbnum`，只挡它自己的阻断（[`PhaseBlocker::scoped_to`]）不再连坐同相兄弟库。
+    pub fn allows_dbnum(&self, phase: DataPhase, epoch_id: u64, dbnum: Option<u32>) -> bool {
         // Legacy/direct test callers that do not participate in an installed
         // manifest remain executable; production discovery always uses a
         // positive epoch.
@@ -482,7 +522,10 @@ impl InitializationCoordinator {
             && state.status == InitializationStatus::Running
             && state.current_phase == Some(phase)
             && !state.model_in_flight
-            && !state.blockers.iter().any(|blocker| blocker.phase == phase)
+            && !state
+                .blockers
+                .iter()
+                .any(|blocker| blocker.blocks(phase, dbnum))
     }
 
     /// Recompute the active barrier from the queue after a row settles.  The
@@ -519,17 +562,31 @@ impl InitializationCoordinator {
             .chain(state.blockers.iter().map(|blocker| blocker.phase))
             .min();
         if state.current_phase != previous_phase {
-            // A barrier transition is not complete merely because the current
-            // in-memory rows drained.  The authoritative file snapshot must be
-            // rebuilt before a later phase (or models) can run.
-            state.status = InitializationStatus::Discovering;
-            state.data_ready = false;
-            state.needs_rescan = true;
+            if previous_phase == Some(DataPhase::Design) && state.current_phase.is_none() {
+                state.data_ready = state.blockers.is_empty();
+                state.status = if state.data_ready {
+                    if state.model_ready {
+                        InitializationStatus::ModelReady
+                    } else {
+                        InitializationStatus::DataReady
+                    }
+                } else {
+                    InitializationStatus::Blocked
+                };
+                state.needs_rescan = false;
+            } else {
+                // A barrier transition is not complete merely because the current
+                // in-memory rows drained.  The authoritative file snapshot must be
+                // rebuilt before a later phase (or models) can run.
+                state.status = InitializationStatus::Discovering;
+                state.data_ready = false;
+                state.needs_rescan = true;
+            }
         } else if state.current_phase.is_some_and(|current| {
             state
                 .blockers
                 .iter()
-                .any(|blocker| blocker.phase == current)
+                .any(|blocker| blocker.phase == current && blocker.blocks_whole_phase())
         }) {
             state.status = InitializationStatus::Blocked;
             state.data_ready = false;
@@ -549,8 +606,12 @@ impl InitializationCoordinator {
             return;
         }
         let phase = blocker.phase;
-        state.status = InitializationStatus::Blocked;
-        state.current_phase = Some(phase);
+        if blocker.blocks_whole_phase() {
+            state.status = InitializationStatus::Blocked;
+            state.current_phase = Some(phase);
+        } else {
+            state.current_phase = state.current_phase.into_iter().chain([phase]).min();
+        }
         state.data_ready = false;
         state.model_ready = false;
         state.phases.entry(phase).or_default().failed += 1;
@@ -562,6 +623,79 @@ impl InitializationCoordinator {
         if epoch_id == state.epoch_id {
             state.shadowed = shadowed;
         }
+    }
+
+    /// 把本轮发现新查出来的阻断**追加**进当前清单，而不是整份替换。
+    ///
+    /// 文件事件快道只核对了本轮变了的那几份文件，它的 `blockers` 是「局部清单」：
+    /// 拿它去 `install_manifest` 等于宣称「别的库这轮都没阻断」——上一轮整面重扫给
+    /// 其它库记的阻断就此消失，`data_ready` 假绿，模型门跟着开（GitHub #167）。
+    ///
+    /// 去重键是 `(phase, dbnum, project, message)`：同一个库同一条原因反复出现只算一条，
+    /// 而同一库不同原因（例如先「同号多文件」后「窗口判断失败」）两条都留——后者不是
+    /// 前者的重述，抹掉它人就少看见一种成因。`task_id` / `reason_ref` / `dbnum_scoped`
+    /// 不进键：它们描述的是「这条阻断怎么来的」，同一个库同一条原因换了任务号仍是同一条。
+    ///
+    /// 返回真正追加进去的条数。epoch 对不上（清单期）一条都不加，返回 0。
+    pub fn merge_blockers(
+        &self,
+        epoch_id: u64,
+        blockers: impl IntoIterator<Item = PhaseBlocker>,
+    ) -> usize {
+        let mut state = self.state();
+        if epoch_id == 0 || epoch_id != state.epoch_id {
+            return 0;
+        }
+        let mut added = 0usize;
+        for blocker in blockers {
+            let duplicate = state.blockers.iter().any(|existing| {
+                existing.phase == blocker.phase
+                    && existing.dbnum == blocker.dbnum
+                    && existing.project == blocker.project
+                    && existing.message == blocker.message
+            });
+            if duplicate {
+                continue;
+            }
+            // 与 `install_manifest` 同口径：`blocked` 数的是「这个相有几条阻断」，
+            // 只挡单库的阻断也算该相的一条。
+            state.phases.entry(blocker.phase).or_default().blocked += 1;
+            state.blockers.push(blocker);
+            added += 1;
+        }
+        if added == 0 {
+            return 0;
+        }
+        let current_is_blocked = Self::recompute_barrier(&mut state);
+        // 只往上收，不往下放：并入阻断只会让清单更严，不会让已经就绪的数据面重新就绪，
+        // 也不会替人上弦。模型门不动——它等的是清单，不是阻断。
+        state.model_ready = false;
+        if current_is_blocked {
+            state.status = InitializationStatus::Blocked;
+        } else if !state.data_ready && state.status == InitializationStatus::DataReady {
+            state.status = InitializationStatus::Running;
+        }
+        added
+    }
+
+    /// 把本轮新查出来的遮蔽名单**追加**进当前清单（同 [`Self::merge_blockers`] 的理由）。
+    ///
+    /// 按字符串去重：遮蔽串的形状是 `{db_type}:{dbnum}:{project}:{path}`，同一个文件被
+    /// 两轮都判为遮蔽是同一条，重复留只会让 `/health` 越读越长。返回真正追加的条数。
+    pub fn merge_shadowed(&self, epoch_id: u64, shadowed: impl IntoIterator<Item = String>) -> usize {
+        let mut state = self.state();
+        if epoch_id == 0 || epoch_id != state.epoch_id {
+            return 0;
+        }
+        let mut added = 0usize;
+        for entry in shadowed {
+            if state.shadowed.contains(&entry) {
+                continue;
+            }
+            state.shadowed.push(entry);
+            added += 1;
+        }
+        added
     }
 
     pub fn set_phase_totals(&self, epoch_id: u64, phases: impl IntoIterator<Item = DataPhase>) {
@@ -612,23 +746,10 @@ impl InitializationCoordinator {
         if adopted == 0 {
             return 0;
         }
-        state.current_phase = state
-            .phases
-            .iter()
-            .find_map(|(phase, counts)| ((counts.pending + counts.running) > 0).then_some(*phase))
-            .into_iter()
-            .chain(state.blockers.iter().map(|blocker| blocker.phase))
-            .min();
-        state.data_ready = state.current_phase.is_none();
+        let current_is_blocked = Self::recompute_barrier(&mut state);
         if !state.data_ready {
             state.model_ready = false;
         }
-        let current_is_blocked = state.current_phase.is_some_and(|current| {
-            state
-                .blockers
-                .iter()
-                .any(|blocker| blocker.phase == current)
-        });
         state.status = if current_is_blocked {
             InitializationStatus::Blocked
         } else if state.data_ready {
@@ -1003,6 +1124,7 @@ impl CatalogueBlocker {
             task_id: None,
             reason_ref: None,
             message: self.message,
+            dbnum_scoped: false,
         }
     }
 }
@@ -1795,5 +1917,320 @@ mod tests {
         let blocker = CatalogueBlocker::new("目录清单不可读").into_phase(DataPhase::Meta);
         assert_eq!(blocker.task_id, None);
         assert_eq!(blocker.reason_ref, None);
+    }
+
+    /// T-O-1：一库数据批次失败 / park 只挡它自己，同相兄弟库照常出队；扫描期阻断仍挡整相。
+    #[test]
+    fn a_parked_dbnum_does_not_block_its_siblings_in_the_same_phase() {
+        let coordinator = coordinator();
+        let epoch = coordinator.begin_discovery();
+        coordinator.install_manifest(
+            epoch,
+            [DataPhase::Design],
+            false,
+            [PhaseBlocker::new(
+                DataPhase::Design,
+                "dbnum=8000 数据批次已失败，已暂停自动重试",
+            )
+            .scoped_to(8000)],
+        );
+        assert_eq!(coordinator.snapshot().status, "running");
+        assert!(coordinator.allows_dbnum(DataPhase::Design, epoch, Some(7997)));
+        assert!(!coordinator.allows_dbnum(DataPhase::Design, epoch, Some(8000)));
+        assert!(
+            !coordinator.allows(DataPhase::Design, epoch),
+            "不指名库的问法仍按整相"
+        );
+        assert!(!coordinator.data_ready(), "park 未解，数据面不算就绪");
+
+        coordinator.mark_failed(
+            epoch,
+            PhaseBlocker::new(DataPhase::Design, "dbnum=7999 数据批次未完整收口").scoped_to(7999),
+        );
+        assert_eq!(coordinator.snapshot().status, "running");
+        assert!(coordinator.allows_dbnum(DataPhase::Design, epoch, Some(7997)));
+        assert!(!coordinator.allows_dbnum(DataPhase::Design, epoch, Some(7999)));
+
+        let scan_time = self::coordinator();
+        let epoch = scan_time.begin_discovery();
+        scan_time.install_manifest(
+            epoch,
+            [DataPhase::Design],
+            false,
+            [PhaseBlocker::new(DataPhase::Design, "dbnum=8000 同号多文件").with_dbnum(8000)],
+        );
+        assert!(
+            !scan_time.allows_dbnum(DataPhase::Design, epoch, Some(7997)),
+            "扫描期阻断仍挡整相"
+        );
+    }
+
+    /// ADR-094 D1 的另一半。上一条手拼的 `.scoped_to(..)` 只证明协调器认得「只挡一库」的阻断；数据批次
+    /// 失败时**生产代码真正挂上来的那一条**（`batch_worker::data_batch_failure_blocker`，失败收口与 panic
+    /// 隔离壳共用）也得是它。此前那两处拼的是 `.with_dbnum(..)`：一个库的批次一失败，协调器 `Blocked`，
+    /// 同一轮清单里别的库的数据行全部出不了队，要等下一次发现轮（文件事件或周期重扫）重装清单。
+    #[test]
+    fn a_failed_data_batch_blocks_only_its_own_dbnum() {
+        let coordinator = coordinator();
+        let epoch = coordinator.begin_discovery();
+        coordinator.install_manifest(epoch, [DataPhase::Design, DataPhase::Design], false, []);
+        assert!(coordinator.allows_dbnum(DataPhase::Design, epoch, Some(8000)));
+
+        coordinator.mark_failed(
+            epoch,
+            crate::data_interface::batch_worker::data_batch_failure_blocker(
+                DataPhase::Design,
+                7997,
+                "AvevaMarineSample",
+                "db-20261111-025512-000000",
+                "首次按需初始化失败: dbnum=7997 仍有 5086 行模型面残留",
+            )
+            .with_failure_record("db-20261111-025512-000000"),
+        );
+
+        let snapshot = coordinator.snapshot();
+        assert_eq!(
+            snapshot.status, "running",
+            "只挡一库的阻断不把整相判 blocked"
+        );
+        assert!(
+            coordinator.allows_dbnum(DataPhase::Design, epoch, Some(8000)),
+            "同相的兄弟库照常出队"
+        );
+        assert!(
+            !coordinator.allows_dbnum(DataPhase::Design, epoch, Some(7997)),
+            "肇事库自己被挡"
+        );
+        assert!(!coordinator.data_ready(), "阻断未解，数据面不算就绪");
+        // `/health` 那一份照旧点得出是谁、去哪儿取全文原因。
+        let blocker = snapshot.blocked_by.first().expect("one blocker");
+        assert_eq!(blocker.dbnum, Some(7997));
+        assert_eq!(blocker.project.as_deref(), Some("AvevaMarineSample"));
+        assert_eq!(
+            blocker.task_id.as_deref(),
+            Some("db-20261111-025512-000000")
+        );
+        assert_eq!(
+            blocker.reason_ref.as_deref(),
+            Some("db-20261111-025512-000000")
+        );
+    }
+
+    #[test]
+    fn draining_design_phase_settles_without_requesting_rescan_while_meta_barrier_still_rescans() {
+        let meta_to_design = coordinator();
+        let epoch = meta_to_design.begin_discovery();
+        meta_to_design.install_manifest(epoch, [DataPhase::Meta, DataPhase::Design], false, []);
+        meta_to_design.reconcile_pending(epoch, [(DataPhase::Design, false)]);
+        let snap = meta_to_design.snapshot();
+        assert_eq!(snap.current_phase, Some("design"));
+        assert_eq!(snap.status, "discovering");
+        assert!(!snap.data_ready);
+        assert!(meta_to_design.take_rescan_requested());
+
+        let meta_to_none = coordinator();
+        let epoch = meta_to_none.begin_discovery();
+        meta_to_none.install_manifest(epoch, [DataPhase::Meta], false, []);
+        meta_to_none.reconcile_pending(epoch, []);
+        let snap = meta_to_none.snapshot();
+        assert_eq!(snap.current_phase, None);
+        assert_eq!(snap.status, "discovering");
+        assert!(!snap.data_ready);
+        assert!(meta_to_none.take_rescan_requested());
+
+        let design_to_none = coordinator();
+        let epoch = design_to_none.begin_discovery();
+        design_to_none.install_manifest(epoch, [DataPhase::Design], false, []);
+        design_to_none.reconcile_pending(epoch, []);
+        let snap = design_to_none.snapshot();
+        assert_eq!(snap.current_phase, None);
+        assert_eq!(snap.status, "data_ready");
+        assert!(snap.data_ready);
+        assert!(!design_to_none.take_rescan_requested());
+    }
+
+    /// GitHub #167：文件事件快道只核对本轮变了的那几份文件，它的 blocker 是**局部**
+    /// 清单。并入只能追加，不能把上一轮整面重扫给别的库记的阻断顶掉——顶掉之后
+    /// `data_ready` 假绿，模型门跟着开。
+    #[test]
+    fn merging_a_local_manifest_keeps_the_other_databases_blocked() {
+        let coordinator = coordinator();
+        let epoch = coordinator.begin_discovery();
+        coordinator.install_manifest(
+            epoch,
+            [DataPhase::Meta, DataPhase::Design],
+            false,
+            [
+                PhaseBlocker::new(DataPhase::Meta, "dbnum=8191 头不可读")
+                    .with_dbnum(8191)
+                    .with_project("AvevaMarineSample"),
+                PhaseBlocker::new(DataPhase::Design, "dbnum=8000 同号多文件")
+                    .with_dbnum(8000)
+                    .with_project("AvevaMarineSample"),
+            ],
+        );
+        assert_eq!(coordinator.snapshot().status, "blocked");
+        let before = coordinator.snapshot();
+
+        // 快道报了一条全新库的阻断（本轮事件命中的那个库）。
+        let added = coordinator.merge_blockers(
+            epoch,
+            [PhaseBlocker::new(DataPhase::Design, "dbnum=7998 最新会话号读取失败")
+                .with_dbnum(7998)
+                .with_project("AvevaMarineSample")],
+        );
+        assert_eq!(added, 1);
+
+        let after = coordinator.snapshot();
+        assert_eq!(
+            after.blocked_by.len(),
+            before.blocked_by.len() + 1,
+            "别的库的阻断必须原样留着: {:?}",
+            after.blocked_by
+        );
+        assert_eq!(
+            after.blockers,
+            before
+                .blockers
+                .iter()
+                .cloned()
+                .chain(["design: dbnum=7998 最新会话号读取失败".to_string()])
+                .collect::<Vec<_>>(),
+            "旧阻断的顺序与渲染串都不该被重排"
+        );
+        assert_eq!(after.current_phase, Some("meta"), "屏障仍在最早的相上");
+        assert_eq!(after.status, "blocked");
+        assert!(!after.data_ready);
+        assert_eq!(after.phases["design"].blocked, 2, "两条 design 阻断都算");
+        assert_eq!(after.phases["meta"].blocked, 1);
+    }
+
+    /// 同一条阻断反复并入只算一条：快道每轮都会重报同一个读失败，不去重的话
+    /// `/health` 的 `blocked_by` 会随轮数线性膨胀。
+    #[test]
+    fn merging_the_same_blocker_twice_counts_once() {
+        let coordinator = coordinator();
+        let epoch = coordinator.begin_discovery();
+        coordinator.install_manifest(epoch, [DataPhase::Design], false, []);
+        let blocker = || {
+            PhaseBlocker::new(DataPhase::Design, "dbnum=7998 最新会话号读取失败")
+                .with_dbnum(7998)
+                .with_project("AvevaMarineSample")
+        };
+        assert_eq!(coordinator.merge_blockers(epoch, [blocker()]), 1);
+        assert_eq!(coordinator.merge_blockers(epoch, [blocker()]), 0);
+        assert_eq!(coordinator.snapshot().blocked_by.len(), 1);
+        assert_eq!(coordinator.snapshot().phases["design"].blocked, 1);
+        // 同一库不同原因不是重述，两条都留：抹掉它人就少看见一种成因。
+        assert_eq!(
+            coordinator.merge_blockers(
+                epoch,
+                [PhaseBlocker::new(DataPhase::Design, "dbnum=7998 同号多文件").with_dbnum(7998)]
+            ),
+            1
+        );
+        assert_eq!(coordinator.snapshot().blocked_by.len(), 2);
+    }
+
+    /// 清单期（epoch 对不上）与 epoch 0 都不收：那时没有清单可并，追加进去的阻断
+    /// 会被下一次 `install_manifest` 清零，计数只会错。
+    #[test]
+    fn merging_refuses_epochs_without_a_live_manifest() {
+        let coordinator = coordinator();
+        assert_eq!(
+            coordinator.merge_blockers(0, [PhaseBlocker::new(DataPhase::Meta, "x")]),
+            0
+        );
+        assert_eq!(
+            coordinator.merge_shadowed(0, ["DICT:7000:p:/x".to_string()]),
+            0
+        );
+        let old = coordinator.begin_discovery();
+        let current = coordinator.begin_discovery();
+        coordinator.install_manifest(current, [], false, []);
+        assert_eq!(
+            coordinator.merge_blockers(old, [PhaseBlocker::new(DataPhase::Meta, "x")]),
+            0
+        );
+        assert_eq!(
+            coordinator.merge_shadowed(old, ["DICT:7000:p:/x".to_string()]),
+            0
+        );
+        let snap = coordinator.snapshot();
+        assert!(snap.blocked_by.is_empty() && snap.shadowed.is_empty());
+        assert!(snap.data_ready, "对不上号的并入不许改任何状态");
+    }
+
+    /// 并入的阻断若挡住当前相，状态必须从 `data_ready` / `running` 拨回 `blocked`：
+    /// 这正是「阻断被顶掉」的另一半——顶掉是漏报，留着却不判 blocked 也是漏报。
+    #[test]
+    fn a_merged_whole_phase_blocker_flips_the_status_back_to_blocked() {
+        let coordinator = coordinator();
+        let epoch = coordinator.begin_discovery();
+        coordinator.install_manifest(epoch, [], false, []);
+        assert_eq!(coordinator.snapshot().status, "data_ready");
+
+        assert_eq!(
+            coordinator.merge_blockers(
+                epoch,
+                [PhaseBlocker::new(DataPhase::Meta, "监控目录枚举失败，本轮清单未刷新")]
+            ),
+            1
+        );
+        let snap = coordinator.snapshot();
+        assert_eq!(snap.status, "blocked");
+        assert!(!snap.data_ready);
+        assert_eq!(snap.current_phase, Some("meta"));
+
+        // 只挡单库的阻断不把整相判 blocked：兄弟库照常出队。
+        let scoped = self::coordinator();
+        let epoch = scoped.begin_discovery();
+        scoped.install_manifest(epoch, [], false, []);
+        assert_eq!(
+            scoped.merge_blockers(
+                epoch,
+                [PhaseBlocker::new(DataPhase::Design, "dbnum=8000 已 park").scoped_to(8000)]
+            ),
+            1
+        );
+        let snap = scoped.snapshot();
+        assert_ne!(snap.status, "blocked");
+        assert!(!snap.data_ready, "阻断未解，数据面不算就绪");
+        assert!(scoped.allows_dbnum(DataPhase::Design, epoch, Some(7997)));
+        assert!(!scoped.allows_dbnum(DataPhase::Design, epoch, Some(8000)));
+    }
+
+    /// 遮蔽名单同理：快道只看得见本轮事件命中的文件，它的名单不许覆盖整面重扫的。
+    #[test]
+    fn merging_a_local_shadow_list_keeps_the_whole_sweep_entries() {
+        let coordinator = coordinator();
+        let epoch = coordinator.begin_discovery();
+        coordinator.install_manifest(epoch, [], false, []);
+        coordinator.set_shadowed(
+            epoch,
+            vec![
+                "DICT:7000:AvevaCatalogue:C:/x/acp7000_0001".to_string(),
+                "CATA:7001:AvevaCatalogue:C:/x/acp7001_0001".to_string(),
+            ],
+        );
+        assert_eq!(
+            coordinator.merge_shadowed(
+                epoch,
+                [
+                    "CATA:7001:AvevaCatalogue:C:/x/acp7001_0001".to_string(),
+                    "CATA:7002:AvevaCatalogue:C:/x/acp7002_0001".to_string(),
+                ]
+            ),
+            1,
+            "已在名单上的那条不重复追加"
+        );
+        assert_eq!(
+            coordinator.snapshot().shadowed,
+            vec![
+                "DICT:7000:AvevaCatalogue:C:/x/acp7000_0001".to_string(),
+                "CATA:7001:AvevaCatalogue:C:/x/acp7001_0001".to_string(),
+                "CATA:7002:AvevaCatalogue:C:/x/acp7002_0001".to_string(),
+            ]
+        );
     }
 }

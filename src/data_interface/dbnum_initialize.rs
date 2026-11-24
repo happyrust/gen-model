@@ -15,7 +15,7 @@
 //! * **投影不参与。** 初始化的模型行不进 `ModelMemoryStore`、不登记 `ModelWriteBehind`（ADR-076 D11 / ADR-077 D5）；
 //!   根回执**不落库**（ADR-079：`gen_root` 退役）——两 lane 排空成功后逐根成败进进程内账本
 //!   （`model_root_ledger`），空间树的盒子在内存里攒着、同一刻收敛一次。
-//! * **水位一个写者。** `applied_sesno` + `model_sesno` + 写入标记 `finished` + Ref0 统计在收尾那**一笔**
+//! * **水位一个写者。** `applied_sesno` + `model_sesno` + 写入标记 `finished` 在收尾那**一笔**
 //!   （`task_end::TaskEnd::data`，ADR-077 D7）。这一笔之前库里有行没水位，崩了就是写入标记 `writing` →
 //!   下次整库重来（ADR-073 D3）。
 //!
@@ -33,9 +33,11 @@ use std::time::Instant;
 use aios_core::options::DbOption;
 use anyhow::Context;
 use e3d_io::refno::RefNo;
+use surrealdb::{Surreal, engine::any::Any};
 
 use crate::data_interface::frozen_source::FrozenSource;
 use crate::data_interface::generation_root::GenerationRoot;
+use crate::data_interface::ingest_progress;
 use crate::data_interface::manual_update::{ModelUnitResult, UnitGenStatus, UnitKind};
 use crate::data_interface::persist_writer::{
     Lane, MODEL_LANE_DEPTH, OnWriteError, QUEUE_CAPACITY, WriteJob, WriterOutcome,
@@ -43,6 +45,8 @@ use crate::data_interface::persist_writer::{
 use crate::data_interface::task_end::{
     RoomGenerationStamp, TaskDataOutcome, TaskEnd, TaskModelOutcome,
 };
+use crate::data_interface::task_registry::TaskRegistry;
+use crate::sul_db_link::LinkHandle;
 use crate::versioned_db::baseline_ingest::{self, StreamedBaseline};
 
 /// 模型半边跑不跑。
@@ -92,8 +96,10 @@ pub struct InitializationOutcome {
 /// 模型半边的产物（内存里的，写者那半在 lane 的账上）。
 #[derive(Default)]
 struct ModelHalfReport {
-    /// 没跑（Skip / 非 DESI / 阶段关着）；`Some(理由)` 进 warnings。
+    /// 没跑，模型工作留到以后（Skip / 阶段关着）；`Some(理由)` 进 warnings。
     skipped: Option<String>,
+    /// 非 DESI 库本来就没有模型：和 `skipped` 一样不写模型结论，但没有欠下的模型工作，不进 warnings。
+    no_models: bool,
     units: Vec<ModelUnitResult>,
     /// 交给模型 lane 的事务数与记录数。
     transactions: usize,
@@ -128,12 +134,19 @@ impl ModelHalfReport {
         }
     }
 
+    fn no_models() -> Self {
+        Self {
+            no_models: true,
+            ..Self::default()
+        }
+    }
+
     /// 收尾那一笔要写的模型结论：跑了才有；跑了而一根没成 / 半边报错 = `all_roots_ok: false`。
     /// 整库都成才连库级目录落款一起盖（ADR-079）：初始化生成的是这个库的**每一个**根，它们照的
     /// 目录版本就是整个库的目录版本。durable 侧的房间就绪承诺（ADR-073 D14）同一条纪律、同一个
     /// 理由：每个根都是这一代算的，所以初始化说得了「整库的边对齐到这一代」。
     fn outcome(&self) -> Option<TaskModelOutcome> {
-        if self.skipped.is_some() {
+        if self.skipped.is_some() || self.no_models {
             return None;
         }
         let dead_roots = self
@@ -152,6 +165,20 @@ impl ModelHalfReport {
                 (true, None) => RoomGenerationStamp::Cleared,
             },
         })
+    }
+
+    /// 进任务回执 `warnings` 的句子：模型工作留到以后、半边自己的错。
+    fn warnings(&self, dbnum: u32) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if let Some(reason) = &self.skipped {
+            warnings.push(format!("dbnum={dbnum} 初始化未生成模型：{reason}"));
+        }
+        if let Some(reason) = &self.failure {
+            warnings.push(format!(
+                "dbnum={dbnum} 初始化模型半边失败（属性面已落库，模型水位不盖）：{reason}"
+            ));
+        }
+        warnings
     }
 
     /// 两 lane 排空成功之后，把逐根成败记进进程内账本（ADR-079：`gen_root` 回执 / 死信留痕的替身）。
@@ -192,13 +219,20 @@ struct DataHalfReport {
 }
 
 /// 跑一次初始化。返回 `Err` = 库里已经清干净（或清不干净也已经报出来），下一轮从 0 重来。
+///
+/// 写入标记、两条写入 lane、解析失败落库、核对计数、失败清库与收尾一笔都走 `db`。
 pub(crate) async fn initialize(
+    db: &Surreal<Any>,
     db_option: &DbOption,
     request: InitializationRequest<'_>,
 ) -> anyhow::Result<InitializationOutcome> {
     let dbnum = request.dbnum;
-    let target_sesno = u32::try_from(request.file_latest_sesno)
-        .with_context(|| format!("dbnum={dbnum} 目标会话 {} 不合法", request.file_latest_sesno))?;
+    let target_sesno = u32::try_from(request.file_latest_sesno).with_context(|| {
+        format!(
+            "dbnum={dbnum} 目标会话 {} 不合法",
+            request.file_latest_sesno
+        )
+    })?;
     let started = Instant::now();
     let frozen = baseline_ingest::frozen_source_for(
         request.file_path,
@@ -207,47 +241,70 @@ pub(crate) async fn initialize(
         Some(target_sesno),
     )?;
     // 写入标记 `writing{0, T}`（ADR-072 D1）：从这里起到收尾那一笔之间崩，下次启动整库重来。
-    baseline_ingest::mark_initialization_writing(dbnum, frozen.target_sesno()).await?;
+    baseline_ingest::mark_initialization_writing_on(db, dbnum, frozen.target_sesno()).await?;
 
-    // 从这里起有写者在跑：之后的任何失败都要先排空、再清库。
+    // 从这里起有写者在跑：之后的任何失败都要先排空、再清库。库连接断了 lane 不排空、自己提前收工（ADR-104）。
     crate::data_interface::batch_worker::set_active_task_stage("ingest_and_generate");
-    let attributes = Lane::spawn("element batch", QUEUE_CAPACITY, OnWriteError::Continue);
-    let model_lane = Lane::spawn("model slice", MODEL_LANE_DEPTH, OnWriteError::StopWriting);
-
-    let data = data_half(
-        db_option,
-        request.project,
-        &frozen,
-        request.file_path,
-        request.extract_parent,
-        attributes.sender(),
+    let link = LinkHandle::process();
+    let attributes = Lane::spawn_on(
+        db.clone(),
+        "element batch",
+        QUEUE_CAPACITY,
+        OnWriteError::Continue,
+        link.clone(),
     );
-    let model = model_half(
-        request.model,
-        dbnum,
-        request.db_type,
-        &frozen,
-        model_lane.sender(),
+    let model_lane = Lane::spawn_on(
+        db.clone(),
+        "model slice",
+        MODEL_LANE_DEPTH,
+        OnWriteError::StopWriting,
+        link.clone(),
+    );
+
+    // 入库进度（spec 041，目录依赖一段 spec 043）：各段的分子是两条 lane 各自写成的数，总数与失败由
+    // 两半边记进同一份计数；数据任务里每秒抄进任务行，排空之后抄最后一次。
+    let progress = ingest_progress::Run::start(
+        attributes.written_units(),
+        attributes.written_dependency(),
+        model_lane.written_units(),
+    );
+    let data = ingest_progress::scoped(
+        progress.progress(),
+        data_half(
+            db_option,
+            request.project,
+            &frozen,
+            request.file_path,
+            request.extract_parent,
+            attributes.sender(),
+        ),
+    );
+    let model = ingest_progress::scoped(
+        progress.progress(),
+        model_half(
+            request.model,
+            dbnum,
+            request.db_type,
+            &frozen,
+            model_lane.sender(),
+        ),
     );
     // 数据半边一错就掐掉模型半边（`try_join` 丢掉另一个 future → 生产端下一次 hand-off 自己停）；
     // 模型半边自己的错不是 lane 失败，包成 `Ok` 让数据半边跑完。
-    let halves = futures::future::try_join(data, async { Ok::<_, anyhow::Error>(model.await) }).await;
+    let halves =
+        futures::future::try_join(data, async { Ok::<_, anyhow::Error>(model.await) }).await;
 
     crate::data_interface::batch_worker::set_active_task_stage("drain_lanes");
     let (attribute_writer, model_writer) =
         futures::future::join(attributes.drain(), model_lane.drain()).await;
+    drop(progress);
     // 解析任务是 spawn 出去的，攒下的属性解析失败在这里落库；排在裁决之前——解析失败恰恰是最需要留痕的那一次。
-    if let Err(error) = crate::data_interface::parse_error::flush().await {
+    if let Err(error) = crate::data_interface::parse_error::flush_on(db).await {
         log::warn!("{error:#}");
     }
 
-    // ── 裁决：lane 失败 → 清库 → Err ────────────────────────────────────────────────
-    let (data, model) = match halves {
-        Ok((data, model)) => (data, model),
-        Err(error) => {
-            return wipe_and_bail(dbnum, request.file_name, format!("{error:#}")).await;
-        }
-    };
+    // ── 裁决：lane 失败 → 清库 → Err；库连接断了不清库（ADR-104）───────────────────────────
+    let writers = [&attribute_writer, &model_writer];
     let writer_failures = [
         attribute_writer.failure("attribute lane"),
         model_writer.failure("model lane"),
@@ -255,8 +312,20 @@ pub(crate) async fn initialize(
     .into_iter()
     .flatten()
     .collect::<Vec<_>>();
+    let (data, model) = match halves {
+        Ok((data, model)) => (data, model),
+        Err(error) => {
+            // lane 停收时半边那头只看得到 send 失败，断开的来龙去脉在 lane 的账里，一并带上。
+            let summary = std::iter::once(format!("{error:#}"))
+                .chain(writer_failures)
+                .collect::<Vec<_>>()
+                .join("；");
+            return wipe_and_bail(db, &link, &writers, dbnum, request.file_name, summary).await;
+        }
+    };
     if !writer_failures.is_empty() {
-        return wipe_and_bail(dbnum, request.file_name, writer_failures.join("；")).await;
+        let summary = writer_failures.join("；");
+        return wipe_and_bail(db, &link, &writers, dbnum, request.file_name, summary).await;
     }
     data.leaf.acknowledge(started);
     // 模型 lane 排空成功 = 交出去的每一笔都在库里了：逐根成败进进程内账本（ADR-079）。
@@ -264,7 +333,7 @@ pub(crate) async fn initialize(
 
     // ── 核对（ADR-077 D11）：属性面照旧数两次 `pe`；模型面不数库，任务手里的清单就是证据 ────
     crate::data_interface::batch_worker::set_active_task_stage("verify");
-    let (pe_count, root_count) = baseline_counts(dbnum).await?;
+    let (pe_count, root_count) = baseline_counts_on(db, dbnum).await?;
     let parsed_count = (!data.parent_filled).then_some(data.leaf.stats.elements);
     let confirmed_empty = crate::data_interface::manual_update::baseline_parse_confirmed_empty(
         parsed_count,
@@ -272,27 +341,20 @@ pub(crate) async fn initialize(
         root_count,
     );
     if !confirmed_empty {
-        anyhow::ensure!(
-            pe_count > 0,
-            "dbnum={dbnum} 基线解析完成后仍没有 PE 数据"
-        );
+        anyhow::ensure!(pe_count > 0, "dbnum={dbnum} 基线解析完成后仍没有 PE 数据");
         if let Some(parsed_count) = parsed_count {
             anyhow::ensure!(
                 crate::data_interface::manual_update::baseline_parse_matches(
-                    pe_count, root_count, parsed_count
+                    pe_count,
+                    root_count,
+                    parsed_count
                 ),
                 "dbnum={dbnum} 基线不完整: PE={pe_count} WORL={root_count} 本次成功解析={parsed_count}; 不推进 applied_sesno"
             );
         }
     }
 
-    let mut warnings = Vec::new();
-    if let Some(reason) = &model.skipped {
-        warnings.push(format!("dbnum={dbnum} 初始化未生成模型：{reason}"));
-    }
-    if let Some(reason) = &model.failure {
-        warnings.push(format!("dbnum={dbnum} 初始化模型半边失败（属性面已落库，模型水位不盖）：{reason}"));
-    }
+    let warnings = model.warnings(dbnum);
 
     // ── 空间树：盒子在内存里攒着，两 lane 都排空成功了才进树（ADR-077 D5 (b)）──────────────
     if !model.tree_boxes.is_empty() || !model.refreshed.is_empty() {
@@ -305,31 +367,8 @@ pub(crate) async fn initialize(
         log::info!("dbnum={dbnum} 初始化后空间树收敛：{synced} 条进树");
     }
 
-    // ── 收尾一笔（ADR-077 D7）：Ref0 统计 + applied + 写入标记 finished + model ──────────────
+    // ── 收尾一笔（ADR-077 D7）：applied + 写入标记 finished + model ──────────────────────
     crate::data_interface::batch_worker::set_active_task_stage("task_end");
-    let info = {
-        let source = crate::data_interface::ref0_snapshot::SnapshotSource {
-            frozen: Some(frozen.clone()),
-            path: request.file_path.to_path_buf(),
-            file_name: request.file_name.to_owned(),
-            db_type: request.db_type.to_owned(),
-        };
-        match tokio::task::spawn_blocking(move || {
-            crate::data_interface::ref0_snapshot::snapshot_at(&source, target_sesno)
-        })
-        .await
-        .map_err(|error| anyhow::anyhow!("Ref0 统计快照任务异常: {error}"))
-        .and_then(|snapshot| snapshot)
-        {
-            Ok(snapshot) => Some(snapshot),
-            Err(error) => {
-                warnings.push(format!(
-                    "Ref0 统计快照未取到（数据行与水位不受影响，下次任务再序列化） dbnum={dbnum} sesno={target_sesno}: {error:#}"
-                ));
-                None
-            }
-        }
-    };
     let model_outcome = model.outcome();
     let end = TaskEnd {
         dbnum,
@@ -337,12 +376,14 @@ pub(crate) async fn initialize(
         target_time: request.target_time.clone(),
         data: Some(TaskDataOutcome { confirmed_empty }),
         model: model_outcome.clone(),
-        info,
-        closes_task: true,
+        // 初始化从 0 起算整库，连续性闸恒真（ADR-092 D2）。
+        model_base_sesno: Some(0),
     };
-    let receipt = crate::data_interface::task_end::commit_task_end_on(&aios_core::SUL_DB, &end)
+    let receipt = crate::data_interface::task_end::commit_task_end_on(db, &end)
         .await
-        .with_context(|| format!("dbnum={dbnum} 初始化收尾一笔未落（写入标记仍是 writing，下次启动整库重来）"))?;
+        .with_context(|| {
+            format!("dbnum={dbnum} 初始化收尾一笔未落（写入标记仍是 writing，下次启动整库重来）")
+        })?;
 
     println!(
         "dbnum={dbnum} 初始化完成 耗时={}ms pe={pe_count} worl={root_count} 属性 lane: tx={} bytes={} 冲突重试={} 超时={}；模型 lane: tx={} bytes={} 冲突重试={} 超时={} 根={} 失败根={} 记录={} 房间边={} model_sesno={}",
@@ -369,6 +410,10 @@ pub(crate) async fn initialize(
             .unwrap_or_else(|| "未盖".to_owned()),
     );
 
+    if request.db_type.eq_ignore_ascii_case("DESI") {
+        crate::data_interface::room_recompute::trigger_immediate_debt_sweep();
+    }
+
     Ok(InitializationOutcome {
         elements: pe_count,
         confirmed_empty,
@@ -382,11 +427,139 @@ pub(crate) async fn initialize(
 }
 
 /// lane 失败的出口：清库、报错。清库自己失败也要 Err——两个原因并成一句。
-async fn wipe_and_bail<T>(dbnum: u32, file_name: &str, summary: String) -> anyhow::Result<T> {
+///
+/// 库连接断了就不清（ADR-104）：lane 的账里记着断开，或探活此刻判断开——清不动，只会挂在断了的连接上；
+/// 写入标记仍是 writing，库回来以后整库重来。清库途中才断开的这里接不住，要靠外层的
+/// [`bounded_by_link`]。
+async fn wipe_and_bail<T>(
+    db: &Surreal<Any>,
+    link: &LinkHandle,
+    writers: &[&WriterOutcome],
+    dbnum: u32,
+    file_name: &str,
+    summary: String,
+) -> anyhow::Result<T> {
+    if let Some(lost) = baseline_ingest::link_lost_at_failure(writers, link) {
+        return Err(baseline_ingest::stop_without_wipe(
+            "初始化",
+            file_name,
+            dbnum,
+            lost,
+            &summary,
+        ));
+    }
     log::error!("initialization failed: file={file_name} dbnum={dbnum}: {summary}");
     println!("{file_name}: 初始化失败，清库后重来（dbnum={dbnum}）: {summary}");
-    baseline_ingest::wipe_after_failure(dbnum).await?;
+    baseline_ingest::wipe_after_failure_on(db, dbnum).await?;
     anyhow::bail!("dbnum={dbnum} 初始化失败: {summary}")
+}
+
+/// 断开以后还等内层多久走到自己的出口。数据阶段断开时写入 lane 同一刻停下，内层随即走到不清库的出口，
+/// 带着 lane 的账回来（停在哪一笔、几笔排着没发）——这份账只有内层拿得到，外壳一断就丢下会把它丢掉。
+/// 到时没回来的（卡在不认库连接的一步，如模型生成）再丢下。
+const INNER_EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 整库初始化的外壳（ADR-104 决定 3）：整段与库连接竞速，常驻探活判断开后内层 [`INNER_EXIT_GRACE`] 内
+/// 没自己停下就丢下、直接失败，不等哪一步挂到库回来。内层已起的写者自己会停；写入标记仍是 writing，
+/// 库回来以后整库重来。
+///
+/// 内层没走到不清库的出口（[`baseline_ingest::stop_without_wipe`]）就被截断时，这里补记一次断库停下，
+/// 批次收尾才认得、不去收标记；错误上写明内层停在哪一步（[`stop_point`]）、怎么解除，后者和那个出口
+/// 同一个说法。内层自己从那个出口停下的原样返回。
+pub(crate) async fn bounded_by_link<T>(
+    link: &LinkHandle,
+    dbnum: u32,
+    inner: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let task_row = crate::data_interface::batch_worker::active_task_id()
+        .map(|task_id| (TaskRegistry::global(), task_id));
+    bounded_by_link_on(task_row, link, dbnum, inner).await
+}
+
+/// [`bounded_by_link`] 的本体。`task_row`：本任务的任务行（登记表、任务号），任务之外（命令行、单测）是 `None`。
+async fn bounded_by_link_on<T>(
+    task_row: Option<(&TaskRegistry, String)>,
+    link: &LinkHandle,
+    dbnum: u32,
+    inner: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let stops_before = baseline_ingest::link_lost_stops(dbnum);
+    let what = format!("dbnum={dbnum} 整库初始化");
+    let mut inner = std::pin::pin!(inner);
+    let outcome = tokio::select! {
+        biased;
+        outcome = &mut inner => outcome,
+        () = link.until_down() => match tokio::time::timeout(INNER_EXIT_GRACE, &mut inner).await {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                let what = match task_row.and_then(|(registry, id)| stop_point(registry, &id)) {
+                    Some(stopped) => format!("{what}，{stopped}"),
+                    None => what,
+                };
+                crate::sul_db_link::on_link(link, &what, inner).await
+            }
+        },
+    };
+    match outcome {
+        Err(error)
+            if crate::sul_db_link::is_link_lost(&error)
+                && baseline_ingest::link_lost_stops(dbnum) == stops_before =>
+        {
+            baseline_ingest::note_link_lost_stop(dbnum);
+            Err(error.context(format!(
+                "dbnum={dbnum} 整库初始化停下：库连接断了，写入标记仍是 writing；\
+                 库恢复后人工执行这个库或重启后端，整库重来"
+            )))
+        }
+        outcome => outcome,
+    }
+}
+
+/// 外壳丢下内层时内层停在哪：任务行上的步骤与进度，和面板看到的同一份。进度是采样器每秒抄进去的，
+/// 走到这里 lane 已停了一个宽限，写成的数早已不动。行上什么都没有时 `None`。
+fn stop_point(registry: &TaskRegistry, task_id: &str) -> Option<String> {
+    let row = registry.get(task_id)?;
+    let mut counts = Vec::new();
+    if let Some(data) = row.data_progress {
+        counts.push(format!("数据 {} 条", done_of(data.done, data.total)));
+    }
+    if let Some(dependency) = row.dependency_write_progress {
+        counts.push(format!(
+            "目录依赖 {} 笔",
+            done_of(dependency.done, dependency.total)
+        ));
+    }
+    if let Some(total) = row.total_units {
+        let done = row.units_done.unwrap_or(0);
+        counts.push(match row.units_failed.filter(|failed| *failed > 0) {
+            Some(failed) => format!("模型 {done} / {total} 根、其中失败 {failed} 根"),
+            None => format!("模型 {done} / {total} 根"),
+        });
+    }
+    let counts = counts.join("，");
+    let stage = row.current_stage.as_deref().map(stage_word);
+    match (stage, counts.is_empty()) {
+        (Some(stage), true) => Some(format!("停在「{stage}」")),
+        (Some(stage), false) => Some(format!("停在「{stage}」（{counts}）")),
+        (None, false) => Some(format!("停下时{counts}")),
+        (None, true) => None,
+    }
+}
+
+fn done_of(done: u64, total: Option<u64>) -> String {
+    total.map_or_else(|| done.to_string(), |total| format!("{done} / {total}"))
+}
+
+/// 步骤名用面板（`qStageWord`）的说法：回执在面板「原因：」里原样显示。外壳只包着初始化，只列这一路的步骤。
+fn stage_word(stage: &str) -> &str {
+    match stage {
+        "ingest_and_generate" => "解析保存与模型生成",
+        "dependency_index" | "dependency_closure" => "目录依赖",
+        "drain_lanes" => "等待写入完成",
+        "verify" => "核对",
+        "task_end" => "收尾提交",
+        other => other,
+    }
 }
 
 /// 属性半边：叶子文件流进属性 lane；叶子缺号时母库整库再流一遍（`Fresh`，已有行赢）。
@@ -415,12 +588,8 @@ async fn data_half(
                 );
                 // 母库整库再摄入进同一个 dbnum：`Fresh` 已有行赢，叶子 extract 里正在改的版本不会被
                 // 母库的旧版本覆盖；目标会话取母库最新。
-                let parent_frozen = baseline_ingest::frozen_source_for(
-                    &parent,
-                    dbnum,
-                    &leaf.db_type,
-                    None,
-                )?;
+                let parent_frozen =
+                    baseline_ingest::frozen_source_for(&parent, dbnum, &leaf.db_type, None)?;
                 baseline_ingest::stream_frozen_into(db_option, project, &parent_frozen, &sender)
                     .await
                     .with_context(|| {
@@ -438,7 +607,10 @@ async fn data_half(
         }
     }
     drop(sender);
-    Ok(DataHalfReport { leaf, parent_filled })
+    Ok(DataHalfReport {
+        leaf,
+        parent_filled,
+    })
 }
 
 /// 模型半边：从文件枚举交付单元根 → 并行生成 → 逐片渲成事务文本 → 模型 lane。
@@ -455,26 +627,37 @@ async fn model_half(
         return ModelHalfReport::skipped("调用方只要属性面（模型留给启动核对）".to_owned());
     }
     if !db_type.eq_ignore_ascii_case("DESI") {
-        return ModelHalfReport::skipped(format!("{db_type} 库没有模型"));
+        return ModelHalfReport::no_models();
     }
     if !crate::options::model_incremental() {
         return ModelHalfReport::skipped(
-            "model_incremental=false，本窗模型工作不执行，模型阶段开启后由恢复任务按凭证缺口重排".to_owned(),
+            "model_incremental=false，本窗模型工作不执行，模型阶段开启后由恢复任务按凭证缺口重排"
+                .to_owned(),
         );
     }
     if let Err(error) = crate::data_interface::initialization_phase::require_model_generation() {
         return ModelHalfReport::failed(format!("模型生成门未开: {error}"));
     }
-    let report = match model_half_inner(dbnum, frozen, sender).await {
+    let _release = ReleaseGenerationInput(dbnum);
+    match model_half_inner(dbnum, frozen, sender).await {
         Ok(report) => report,
         Err(error) => ModelHalfReport::failed(format!("{error:#}")),
-    };
-    // 跑完即弃：`initialization_roots` / `produce_slices` 用的生成输入（`DbSet` + 池级元素缓存 + 整库属主表）
-    // 留在进程级 `GENERATION_INPUT_CACHE` 里，键是本次冻结源的摘要——之后没有人再按这个键来取，
-    // 却要占到进程退出（7997 上元素缓存一项约 720 MB）。切片手里的 `Arc` 此刻都已消费完，这里放掉的就是最后一份。
-    let forgotten = crate::fast_model::e3d_model_service::forget_generation_input(dbnum);
-    log::info!("dbnum={dbnum} 初始化模型半边结束，释放生成输入缓存 {forgotten} 条");
-    report
+    }
+}
+
+/// 模型半边的生成输入（`initialization_roots` / `produce_slices` 用的 `DbSet` + 池级元素缓存 + 整库属主表）
+/// 留在进程级 `GENERATION_INPUT_CACHE` 里，键是本次冻结源的摘要——之后没有人再按这个键来取，
+/// 却要占到进程退出（7997 上元素缓存一项约 720 MB）。挂在 drop 上放：模型半边跑完时切片手里的 `Arc`
+/// 都已消费完，这里放掉的就是最后一份；被丢下时（数据半边出错 `try_join` 掐掉模型半边、库连接断开
+/// [`bounded_by_link`] 丢下整段）走不到末尾，也得放，还没停下的生成线程手里那几份等它们停下再放。
+struct ReleaseGenerationInput(u32);
+
+impl Drop for ReleaseGenerationInput {
+    fn drop(&mut self) {
+        let dbnum = self.0;
+        let forgotten = crate::fast_model::e3d_model_service::forget_generation_input(dbnum);
+        log::info!("dbnum={dbnum} 初始化模型半边结束，释放生成输入缓存 {forgotten} 条");
+    }
 }
 
 async fn model_half_inner(
@@ -511,6 +694,9 @@ async fn model_half_inner(
         println!("dbnum={dbnum} 初始化：没有交付单元根可生成");
         return Ok(report);
     }
+    // 入库进度（spec 041）：总数是放行的根；每笔事务带上它的根数，模型 lane 写成才算完成，失败的另记。
+    let progress = ingest_progress::current().unwrap_or_default();
+    progress.set_model_total(nouns.len() as u64);
     // 冻计算器之前先把常驻房间模型对齐到此刻的文件版本（ADR-073 D12）：初始化的库多半就是刚出现 /
     // 刚前进的那个文件，它自己的房间与面板要进常驻才算得到。
     crate::fast_model::model_db_adapter::refresh_room_reference_before_task(dbnum).await;
@@ -522,6 +708,7 @@ async fn model_half_inner(
             for (root, noun) in &nouns {
                 report.units.push(failed_unit(dbnum, *root, noun, &reason));
             }
+            progress.model_failed(nouns.len() as u64);
             report.failure = Some(reason);
             return Ok(report);
         }
@@ -534,7 +721,8 @@ async fn model_half_inner(
         "dbnum={dbnum} 初始化模型生成开始：交付单元根={}（并行生成 → 切片 → 模型 lane 直写）",
         root_strings.len()
     );
-    let failure_policy = crate::data_interface::geom_error::GeometryFailurePolicy::BestEffortFallback;
+    let failure_policy =
+        crate::data_interface::geom_error::GeometryFailurePolicy::BestEffortFallback;
     let cap = crate::fast_model::model_initial_persist::default_transaction_cap();
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let produce = async {
@@ -582,26 +770,26 @@ async fn model_half_inner(
                 for root in &transaction.roots {
                     report.units.push(generated_unit(dbnum, *root, &nouns));
                 }
+                let roots = transaction.roots.len() as u64;
                 report.transactions += 1;
                 report.records += transaction.records;
                 report.room_edges += transaction.room_edges;
                 report.tree_boxes.extend(transaction.tree_boxes);
                 report.refreshed.extend(transaction.refreshed);
                 sender
-                    .send_async(WriteJob::new(transaction.sql, label))
+                    .send_async(WriteJob::new(transaction.sql, label).with_units(roots))
                     .await
-                    .map_err(|_| anyhow::anyhow!("model lane closed before the slice was queued"))?;
+                    .map_err(|_| {
+                        anyhow::anyhow!("model lane closed before the slice was queued")
+                    })?;
             }
-            for (root, reason) in projection
-                .failures
-                .into_iter()
-                .chain(rendered.dead_letters)
-            {
+            for (root, reason) in projection.failures.into_iter().chain(rendered.dead_letters) {
                 log::error!("dbnum={dbnum} 初始化根 {root} 失败：{reason}");
                 let noun = nouns.get(&root).cloned().unwrap_or_default();
                 // 死信不再往库里写痕（`gen_root` 退役，ADR-079）：失败只进进程内账本
                 // （收尾时随单元清单一起记），`model_sesno` 不盖就是它在库里的全部说法。
                 report.units.push(failed_unit(dbnum, root, &noun, &reason));
+                progress.model_failed(1);
             }
             // GitHub #74：有失败元素却按冷根口径发布了幸存件的根——提交在上面的事务里、单元已记 `generated`，
             // 这里只把「哪几件没算出来」写进 message 点名。不进失败账、水位照盖（与增量路的 `partial_roots` 同一口径：
@@ -630,9 +818,13 @@ async fn model_half_inner(
     for (root, noun) in &nouns {
         let key = format!("{}/{}", root.word0, root.word1);
         if !seen.contains(&key) {
-            report
-                .units
-                .push(failed_unit(dbnum, *root, noun, "root was neither generated nor reported"));
+            report.units.push(failed_unit(
+                dbnum,
+                *root,
+                noun,
+                "root was neither generated nor reported",
+            ));
+            progress.model_failed(1);
         }
     }
     drop(sender);
@@ -694,29 +886,154 @@ fn note_published_survivors(units: &mut [ModelUnitResult], root: RefNo, reason: 
     }
 }
 
-/// pe 行数与 WORL 根数（`pe_dbnum_noun` 整键索引，见 `common.surql` 注释）。
-pub(crate) async fn baseline_counts(dbnum: u32) -> anyhow::Result<(usize, usize)> {
+/// `db` 那个库里的 pe 行数与 WORL 根数（`pe_dbnum_noun` 整键索引，见 `common.surql` 注释）。
+pub(crate) async fn baseline_counts_on(
+    db: &Surreal<Any>,
+    dbnum: u32,
+) -> anyhow::Result<(usize, usize)> {
     #[derive(serde::Deserialize)]
     struct CountRow {
         count: usize,
     }
-    async fn scalar_count(sql: String) -> anyhow::Result<usize> {
-        let rows = aios_core::SUL_DB
-            .query(sql)
-            .await?
-            .check()?
-            .take::<Vec<CountRow>>(0)?;
+    async fn scalar_count(db: &Surreal<Any>, sql: String) -> anyhow::Result<usize> {
+        let rows = db.query(sql).await?.check()?.take::<Vec<CountRow>>(0)?;
         Ok(rows.first().map(|row| row.count).unwrap_or_default())
     }
-    let pe_count = scalar_count(format!(
-        "SELECT count() AS count FROM pe WHERE dbnum = {dbnum} GROUP ALL"
-    ))
+    let pe_count = scalar_count(
+        db,
+        format!("SELECT count() AS count FROM pe WHERE dbnum = {dbnum} GROUP ALL"),
+    )
     .await?;
-    let root_count = scalar_count(format!(
-        "SELECT count() AS count FROM pe WHERE dbnum = {dbnum} AND noun = 'WORL' GROUP ALL"
-    ))
+    let root_count = scalar_count(
+        db,
+        format!(
+            "SELECT count() AS count FROM pe WHERE dbnum = {dbnum} AND noun = 'WORL' GROUP ALL"
+        ),
+    )
     .await?;
     Ok((pe_count, root_count))
+}
+
+/// 初始化直写前清模型面残留（T-D-6）：`Initial` 是 `INSERT IGNORE` 幂等写，旧
+/// `inst_relate` / `tubi_relate` 指针行不清会让新行输掉冲突、几何永久指向旧 mesh。
+/// 残留按本库 Ref0 区间删，与整库模型清理同一份渲染；清不干净不开工。
+///
+/// Ref0 有两个来源：本库 `pe` 行的 id 前缀，和残留行自己的 id（`fast_delete::model_face_scope_on`，与两个
+/// 清理接口共用一份）。后一个是必需的——唯一的调用点（`manual_update` 的基线入口）走到这里时本库 `pe` 恒为 0
+/// （要么本来没有，要么上一步刚整库清过），而「`pe` 没有行、模型面有行」这个状态系统自己就造得出来：按需生成对
+/// 基线还没落的库照样经写后台落库（2026-11-11 用户定：允许，由这里接住），初始化中途库进程死掉也会留下。
+/// 只认 `pe` 的话，这样的库每次初始化都被这里拒掉，只能人工清库（2026-11-10 / 11 的 7997）。`pe` 没圈到的
+/// Ref0 逐个按位解码核对：解出来是本库才进区间；解到别的库说明这些行的 `dbnum` 列与 id 对不上，按区间删会
+/// 删到别人的行——照旧拒开工、点名。
+///
+/// **先清后建不丢东西**：这些行是从文件算出来的，初始化随后把这个库的每一根都重新生成一遍；清掉到重新写出
+/// 之间，按需生成的那几根照旧由进程内投影供数（这里不动投影）。不清反而不行——`Initial` 只插不删，旧行会赢，
+/// 这一版已经不存在的构件的行会一直留着。
+///
+/// **房间归属只清本库构件的**（2026-11-22）：`room_relate` 归构件所在的库管，随后的初始化重算的也只是本库的构件，
+/// 所以清的是构件在本库的边；别的库的构件算在本库面板名下的边不在清的范围里（`fast_delete::room_member_scope_of`）。
+/// 此前按面板端清——面板所在的库有按需生成的残留时，别的库已经算好的房间归属被这一步删掉、没有人写回来。
+///
+/// **清的时候还有行落进来**（[`ENTRY_CLEAR_PASSES`]）：按需生成不等初始化，它发布的根由写后台随时落库。
+/// 一批恰好落在「清完」与「复查」之间时，复查会看到行——那不是清不干净，再圈一遍、再清一遍就是了
+/// （每一遍都重新核对归属）。复查通过之后才落进来的行不碍事：写后台是整根一笔、先删后插，`Initial` 遇到已有的行
+/// 让它赢，两边都是从文件算出来的整根（文件其间又存了新会话的话，差的那一截由下一个增量窗口重算）。
+/// 连清几遍都还有，才拒绝开工。
+///
+/// 返回按 `dbnum` 列看见的残留行数（区间里没带 `dbnum` 列的旧行照删但不进计数），几遍累计。
+pub(crate) async fn clear_model_face_before_initial_on(
+    db: &Surreal<Any>,
+    dbnum: u32,
+) -> anyhow::Result<usize> {
+    if dbnum == 0 {
+        anyhow::bail!("dbnum must be greater than zero");
+    }
+    let mut cleared = 0usize;
+    for pass in 1..=ENTRY_CLEAR_PASSES {
+        let scope = crate::data_interface::fast_delete::model_face_scope_on(db, dbnum)
+            .await
+            .context("拒绝 Initial 直写（先人工核对这些行）")?;
+        if scope.is_empty() {
+            return Ok(cleared);
+        }
+        if !scope.vouched_by_decoding.is_empty() {
+            println!(
+                "dbnum={dbnum} 模型面残留落在 pe 圈不到的 Ref0 {:?} 上\
+                 （按位解码确认属于本库），按这些 Ref0 清模型面",
+                scope.vouched_by_decoding
+            );
+        }
+        cleared += scope.residue_rows;
+        crate::data_interface::fast_delete::wipe_model_face_residue_on(db, dbnum, scope.ref0s)
+            .await?;
+        #[cfg(test)]
+        if let Ok(Some(landing)) =
+            ROWS_LANDING_DURING_ENTRY_CLEAR.try_with(|landing| landing.borrow_mut().pop())
+        {
+            db.query(landing).await?.check()?;
+        }
+        // 区间之外、`dbnum` 列还点得到的残留 wipe 够不着——删完复查。
+        let leftover =
+            crate::data_interface::fast_delete::model_face_residue_rows_on(db, dbnum).await?;
+        if leftover == 0 {
+            return Ok(cleared);
+        }
+        if pass == ENTRY_CLEAR_PASSES {
+            anyhow::bail!(
+                "dbnum={dbnum} 模型面连清 {ENTRY_CLEAR_PASSES} 遍，复查仍有 {leftover} 行按 dbnum 列点得到的残留\
+                 （清理期间一直有行落进这个库，或者这些行落在 Ref0 区间够不着的地方），拒绝 Initial 直写"
+            );
+        }
+        println!(
+            "dbnum={dbnum} 模型面清完复查又有 {leftover} 行（清理期间有按需生成的根落库），\
+             再圈一遍、再清（第 {pass} / {ENTRY_CLEAR_PASSES} 遍）"
+        );
+    }
+    unreachable!("the last pass returns or bails")
+}
+
+/// 初始化入口清模型面最多清几遍（[`clear_model_face_before_initial_on`]）。一遍够用是常态；多出来的两遍只为
+/// 「清的时候写后台正好落进来一批」——写后台 250 ms 轮询一次、一批最多 512 根，连着三遍都撞上不是这种事。
+pub(crate) const ENTRY_CLEAR_PASSES: usize = 3;
+
+#[cfg(test)]
+tokio::task_local! {
+    /// 测试钩：每清完一遍、复查之前要在库上执行的语句——模拟清理期间写后台落进来的一批。从末尾取，取完为止。
+    pub(crate) static ROWS_LANDING_DURING_ENTRY_CLEAR: std::cell::RefCell<Vec<String>>;
+}
+
+/// `clear_model_face_before_initial_on` 的生产入口（`SUL_DB`）。
+pub(crate) async fn clear_model_face_before_initial(dbnum: u32) -> anyhow::Result<usize> {
+    clear_model_face_before_initial_on(&aios_core::SUL_DB, dbnum).await
+}
+
+/// 测试夹具：两个互不相干的 `mem://` 库，同一个 `dbnum` 各有一份 `pe`（行号前缀都是 `ref0`）：
+/// `a` 三行、一个 WORL；`b` 五行、两个 WORL。
+#[cfg(test)]
+pub(crate) async fn two_databases_sharing_a_dbnum(
+    dbnum: u32,
+    ref0: u32,
+) -> (Surreal<Any>, Surreal<Any>) {
+    async fn seeded(name: &str, dbnum: u32, ref0: u32, nouns: &[&str]) -> Surreal<Any> {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("two_databases").use_db(name).await.unwrap();
+        let sql = nouns
+            .iter()
+            .enumerate()
+            .map(|(n, noun)| {
+                format!(
+                    "CREATE pe:{ref0}_{} SET dbnum = {dbnum}, noun = '{noun}';",
+                    n + 1
+                )
+            })
+            .collect::<String>();
+        db.query(sql).await.unwrap().check().unwrap();
+        db
+    }
+    (
+        seeded("a", dbnum, ref0, &["WORL", "SITE", "ZONE"]).await,
+        seeded("b", dbnum, ref0, &["WORL", "WORL", "SITE", "ZONE", "EQUI"]).await,
+    )
 }
 
 #[cfg(test)]
@@ -750,7 +1067,11 @@ mod tests {
             generated_unit(7330, partial, &nouns),
             failed_unit(7330, dead, "FRMW", "producer failed"),
         ];
-        note_published_survivors(&mut units, partial, "1 geometry element(s) failed: 23714/1013");
+        note_published_survivors(
+            &mut units,
+            partial,
+            "1 geometry element(s) failed: 23714/1013",
+        );
         note_published_survivors(&mut units, dead, "must not replace the failure");
         assert_eq!(units[0].status, UnitGenStatus::Generated);
         assert_eq!(
@@ -780,7 +1101,7 @@ mod tests {
     }
 
     /// ADR-077 D7 / D8：先两 lane 都 `drain`，再裁决清库，再核对，最后才是收尾那一笔；
-    /// 收尾一笔同时带 `data`、`closes_task: true`。
+    /// 收尾一笔同时带 `data`（`finished` 恒在这一笔里）。
     #[test]
     fn drains_precede_the_verdict_and_the_single_closing_transaction() {
         let body = production()
@@ -794,11 +1115,15 @@ mod tests {
             .find("futures::future::join(attributes.drain(), model_lane.drain())")
             .expect("both lanes drain together");
         let wipe = body.find("wipe_and_bail(").expect("lane failure wipes");
-        let counts = body.find("baseline_counts(dbnum)").expect("verification counts");
+        let counts = body
+            .find("baseline_counts_on(db, dbnum)")
+            .expect("verification counts");
         let converge = body
             .find("converge_tree_after_persist(")
             .expect("tree convergence after the drains");
-        let tail = body.find("commit_task_end_on(").expect("closing transaction");
+        let tail = body
+            .find("commit_task_end_on(")
+            .expect("closing transaction");
         assert!(
             drain < wipe && wipe < counts && counts < converge && converge < tail,
             "顺序必须是 排空两 lane → 裁决清库 → 核对 → 空间树 → 收尾一笔"
@@ -809,32 +1134,74 @@ mod tests {
             "收尾只有一笔"
         );
         assert!(
-            body.contains("data: Some(TaskDataOutcome { confirmed_empty })")
-                && body.contains("closes_task: true"),
+            body.contains("data: Some(TaskDataOutcome { confirmed_empty })"),
             "收尾那一笔同时盖 applied、收写入标记"
         );
         assert!(
-            body.find("mark_initialization_writing(").unwrap() < body.find("Lane::spawn(").unwrap(),
+            body.find("mark_initialization_writing_on(").unwrap()
+                < body.find("Lane::spawn_on(").unwrap(),
             "写入标记落在任何写者起来之前（ADR-072 W1）"
         );
     }
 
+    /// 写入标记、两条写入 lane、解析失败落库与收尾一笔都写调用方给的 `db`。
+    #[test]
+    fn the_marker_the_lanes_the_ledger_and_the_tail_write_to_the_given_database() {
+        let body = production()
+            .split_once("pub(crate) async fn initialize(")
+            .expect("initialize")
+            .1
+            .split_once("async fn wipe_and_bail<")
+            .expect("wipe helper follows")
+            .0;
+        for global in ["SUL_DB", "get_db_option", "Lane::spawn("] {
+            assert!(
+                code_lines_mentioning(body, global).is_empty(),
+                "initialize 体内不许直接用 `{global}`"
+            );
+        }
+        for on_db in [
+            "mark_initialization_writing_on(db, ",
+            "parse_error::flush_on(db)",
+            "commit_task_end_on(db, &end)",
+        ] {
+            assert!(
+                body.contains(on_db),
+                "initialize 里缺 `{on_db}`：这一笔要落在给定的库"
+            );
+        }
+    }
+
     /// 跑完即弃：模型半边一结束就把本 dbnum 的生成输入（`DbSet` + 元素缓存 + 属主表）从进程级缓存里放掉。
     /// 初始化用冻结源摘要当键，之后没人再取；不放就要占到进程退出，多库长驻按 dbnum 累加。
+    /// 被丢下的模型半边（`try_join`、库连接断开时的外壳）走不到末尾，所以放缓存挂在守卫的 drop 上。
     #[test]
-    fn the_model_half_forgets_its_generation_input_when_it_is_done() {
+    fn the_model_half_forgets_its_generation_input_however_it_ends() {
         let body = production()
             .split_once("async fn model_half(")
             .expect("model_half")
             .1
-            .split_once("async fn model_half_inner(")
-            .expect("inner follows")
+            .split_once("struct ReleaseGenerationInput(")
+            .expect("the release guard follows model_half")
             .0;
-        let inner = body.find("model_half_inner(dbnum, frozen, sender)").expect("runs the inner half");
-        let forget = body
-            .find("forget_generation_input(dbnum)")
-            .expect("model_half 结束时必须释放生成输入缓存");
-        assert!(inner < forget, "先跑完模型半边，再放掉它的生成输入");
+        let armed = body
+            .find("let _release = ReleaseGenerationInput(dbnum);")
+            .expect("model_half 在跑内层之前挂上放缓存的守卫");
+        let inner = body
+            .find("model_half_inner(dbnum, frozen, sender)")
+            .expect("runs the inner half");
+        assert!(armed < inner, "守卫要在内层开跑之前挂上，内层一被丢下就放");
+        let release = production()
+            .split_once("impl Drop for ReleaseGenerationInput")
+            .expect("the guard releases on drop")
+            .1
+            .split_once("\n}")
+            .expect("impl ends")
+            .0;
+        assert!(
+            release.contains("forget_generation_input(dbnum)"),
+            "守卫 drop 时放掉本 dbnum 的生成输入缓存"
+        );
         assert!(
             code_lines_mentioning(
                 production()
@@ -844,7 +1211,43 @@ mod tests {
                 "forget_generation_input"
             )
             .is_empty(),
-            "放缓存只在 model_half 一处，inner 里的切片还握着 Arc"
+            "放缓存只在守卫一处，inner 里的切片还握着 Arc"
+        );
+    }
+
+    /// 非 DESI 库本来就没有模型：不进回执告警（系统库、字典库每个都在批次汇总行记一条「告警=1」，
+    /// 而没有事要办），也照旧不写模型结论；模型工作留到以后、半边自己出错照旧告警。
+    #[test]
+    fn a_library_without_models_is_not_a_warning() {
+        use super::ModelHalfReport;
+
+        let no_models = ModelHalfReport::no_models();
+        assert!(no_models.warnings(7).is_empty());
+        assert!(no_models.outcome().is_none());
+
+        let deferred = ModelHalfReport::skipped("model_incremental=false".to_owned());
+        assert_eq!(
+            deferred.warnings(7),
+            ["dbnum=7 初始化未生成模型：model_incremental=false"]
+        );
+        assert!(deferred.outcome().is_none());
+
+        let failed = ModelHalfReport::failed("服务打不开".to_owned());
+        assert_eq!(
+            failed.warnings(7),
+            ["dbnum=7 初始化模型半边失败（属性面已落库，模型水位不盖）：服务打不开"]
+        );
+
+        let body = production()
+            .split_once("async fn model_half(")
+            .expect("model_half")
+            .1
+            .split_once("async fn model_half_inner(")
+            .expect("inner follows")
+            .0;
+        assert!(
+            body.contains("return ModelHalfReport::no_models();"),
+            "非 DESI 那条出口给 no_models，不给 skipped"
         );
     }
 
@@ -864,12 +1267,231 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n");
             assert!(!body.is_empty(), "{half} 的函数体为空");
-            for forbidden in ["Lane::spawn", "drain(", "wipe_after_failure(", "commit_task_end_on("] {
+            for forbidden in [
+                "Lane::spawn",
+                "drain(",
+                "wipe_after_failure_on(",
+                "commit_task_end_on(",
+            ] {
                 assert!(
                     code_lines_mentioning(&body, forbidden).is_empty(),
                     "{half} 不许 `{forbidden}`"
                 );
             }
         }
+    }
+
+    /// `baseline_counts_on` 数给它的那个库：两个库同一 dbnum 行数不同，各数各的。
+    #[tokio::test]
+    async fn baseline_counts_on_counts_the_database_it_is_given() {
+        let (a, b) = super::two_databases_sharing_a_dbnum(7961, 24361).await;
+
+        assert_eq!(super::baseline_counts_on(&a, 7961).await.unwrap(), (3, 1));
+        assert_eq!(super::baseline_counts_on(&b, 7961).await.unwrap(), (5, 2));
+        assert_eq!(
+            super::baseline_counts_on(&a, 7962).await.unwrap(),
+            (0, 0),
+            "别的 dbnum 不算"
+        );
+    }
+
+    /// ADR-104：库连接断了，失败出口不清库、直接 `Err`（错误链里带着那次断开）；连着时照旧清库。
+    /// 清库会整份作废进程级目录记忆，拿着 memo 单测那把锁跑；锁留在同步栈上，不跨 `.await`。
+    #[test]
+    fn a_lost_link_fails_without_wiping() {
+        use super::{
+            LinkHandle, WriterOutcome, baseline_counts_on, two_databases_sharing_a_dbnum,
+            wipe_and_bail,
+        };
+        use crate::sul_db_link::{LinkLost, SETTLE, is_link_lost};
+        let _memo = crate::data_interface::cata_dependency::memo_test_guard();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (a, b) = two_databases_sharing_a_dbnum(7959, 24359).await;
+                let (link, manual) = LinkHandle::manual(SETTLE);
+                let clean = WriterOutcome::default();
+                let lost = WriterOutcome {
+                    errors: 1,
+                    link_lost: Some(LinkLost {
+                        since: None,
+                        misses: 3,
+                        what: "element batch #2 没写完".to_string(),
+                    }),
+                    abandoned: 5,
+                    ..WriterOutcome::default()
+                };
+
+                manual.up();
+                let error = wipe_and_bail::<()>(&a, &link, &[&lost, &clean], 7959, "x", "s".into())
+                    .await
+                    .unwrap_err();
+                assert!(is_link_lost(&error), "{error:#}");
+                assert!(format!("{error:#}").contains("没清库"), "{error:#}");
+                assert_eq!(
+                    baseline_counts_on(&a, 7959).await.unwrap(),
+                    (3, 1),
+                    "lane 的账里记着断开：一行不清"
+                );
+
+                manual.down();
+                let error = wipe_and_bail::<()>(&a, &link, &[&clean], 7959, "x", "s".into())
+                    .await
+                    .unwrap_err();
+                assert!(is_link_lost(&error), "{error:#}");
+                assert_eq!(
+                    baseline_counts_on(&a, 7959).await.unwrap(),
+                    (3, 1),
+                    "探活此刻判断开：一行不清"
+                );
+
+                manual.up();
+                let error = wipe_and_bail::<()>(&b, &link, &[&clean], 7959, "x", "s".into())
+                    .await
+                    .unwrap_err();
+                assert!(!is_link_lost(&error), "{error:#}");
+                assert_eq!(
+                    baseline_counts_on(&b, 7959).await.unwrap(),
+                    (0, 0),
+                    "连着、账里也没记：照旧清库"
+                );
+            });
+    }
+
+    /// ADR-104 决定 3：整库初始化的外壳。断开后内层在宽限内自己从不清库的出口停下的，原样返回（带着
+    /// lane 的账）、不重记；宽限到了还没停下的丢下、直接失败，补记一次断库停下（批次收尾靠它不去收标记）、
+    /// 错误上写明怎么解除；连着时原样返回。
+    #[tokio::test(start_paused = true)]
+    async fn the_initialization_shell_drops_the_inner_when_the_link_is_lost() {
+        use super::{INNER_EXIT_GRACE, LinkHandle, bounded_by_link};
+        use crate::sul_db_link::{LinkLost, SETTLE, is_link_lost};
+        use crate::versioned_db::baseline_ingest::{link_lost_stops, stop_without_wipe};
+        use std::time::Duration;
+        const DBNUM: u32 = 7953;
+        let (link, manual) = LinkHandle::manual(SETTLE);
+        let before = link_lost_stops(DBNUM);
+
+        manual.up();
+        assert_eq!(
+            bounded_by_link(&link, DBNUM, async { Ok(7) }).await.unwrap(),
+            7
+        );
+        let error = bounded_by_link::<()>(&link, DBNUM, async { anyhow::bail!("核对不过") })
+            .await
+            .unwrap_err();
+        assert!(!is_link_lost(&error), "{error:#}");
+        assert_eq!(link_lost_stops(DBNUM), before, "连着时不记");
+
+        // 断开后 1 秒内层自己走到出口，在宽限内：它的错误原样回来。
+        let inner = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let lost = LinkLost {
+                since: None,
+                misses: 3,
+                what: "element batch tx#56 没写完".to_string(),
+            };
+            Err(stop_without_wipe("初始化", "x", DBNUM, lost, "s"))
+        };
+        let flip = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            manual.down();
+        };
+        let (outcome, ()) = tokio::join!(bounded_by_link::<()>(&link, DBNUM, inner), flip);
+        let error = outcome.unwrap_err();
+        assert!(is_link_lost(&error), "{error:#}");
+        assert_eq!(link_lost_stops(DBNUM), before + 1, "内层出口记过的不重记");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("tx#56 没写完") && !text.contains("整库初始化停下"),
+            "{text}"
+        );
+
+        // 断着、内层挂住：宽限到了才丢下。
+        let started = tokio::time::Instant::now();
+        let error = bounded_by_link::<()>(&link, DBNUM, std::future::pending())
+            .await
+            .unwrap_err();
+        let waited = started.elapsed();
+        assert!(
+            waited >= INNER_EXIT_GRACE && waited < INNER_EXIT_GRACE + Duration::from_secs(1),
+            "{waited:?}"
+        );
+        assert!(is_link_lost(&error), "{error:#}");
+        assert_eq!(link_lost_stops(DBNUM), before + 2, "外壳截断的补记一次");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("dbnum=7953 整库初始化停下")
+                && text.contains("写入标记仍是 writing")
+                && text.contains("人工执行这个库或重启后端"),
+            "{text}"
+        );
+    }
+
+    /// 规格 SC-004：外壳丢下内层时，错误里写内层停在哪一步——任务行上的步骤（面板的说法）与进度；
+    /// 行上没有的格子不写，不认得的步骤照原名，没有任务行就和原来一样。
+    #[tokio::test(start_paused = true)]
+    async fn the_dropped_inner_leaves_where_it_stopped_in_the_error() {
+        use super::{LinkHandle, bounded_by_link_on, stop_point};
+        use crate::data_interface::task_registry::TaskRegistry;
+        use crate::sul_db_link::{SETTLE, is_link_lost};
+        const DBNUM: u32 = 7954;
+        let registry: &'static TaskRegistry = Box::leak(Box::new(TaskRegistry::default()));
+        for task_id in ["db-1", "db-2", "db-3"] {
+            registry.insert_queued_batch(task_id, "P", DBNUM, "DESI", 0, None, 2, None);
+        }
+        assert_eq!(stop_point(registry, "db-1"), None, "行上什么都没有");
+        assert_eq!(stop_point(registry, "db-9"), None, "没有这一行");
+
+        registry.set_stage("db-1", "ingest_and_generate");
+        registry.set_data_progress("db-1", 0, Some(170_085));
+        registry.set_unit_totals("db-1", 6_772);
+        registry.set_units_done("db-1", 2_128);
+        let (link, manual) = LinkHandle::manual(SETTLE);
+        manual.down();
+        let error = bounded_by_link_on::<()>(
+            Some((registry, "db-1".to_string())),
+            &link,
+            DBNUM,
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err();
+        assert!(is_link_lost(&error), "{error:#}");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains(
+                "dbnum=7954 整库初始化，停在「解析保存与模型生成」（数据 0 / 170085 条，\
+                 模型 2128 / 6772 根）"
+            ) && text.contains("dbnum=7954 整库初始化停下"),
+            "{text}"
+        );
+        let error = bounded_by_link_on::<()>(None, &link, DBNUM, std::future::pending())
+            .await
+            .unwrap_err();
+        assert!(!format!("{error:#}").contains("停在"), "{error:#}");
+
+        registry.set_stage("db-1", "dependency_closure");
+        registry.set_data_progress("db-1", 170_085, Some(170_085));
+        registry.set_dependency_write_progress("db-1", 12, 69);
+        registry.set_units_failed("db-1", 3);
+        assert_eq!(
+            stop_point(registry, "db-1").as_deref(),
+            Some(
+                "停在「目录依赖」（数据 170085 / 170085 条，目录依赖 12 / 69 笔，\
+                 模型 2128 / 6772 根、其中失败 3 根）"
+            )
+        );
+        registry.set_stage("db-2", "wipe_reinit");
+        assert_eq!(
+            stop_point(registry, "db-2").as_deref(),
+            Some("停在「wipe_reinit」")
+        );
+        registry.set_data_progress("db-3", 40, None);
+        assert_eq!(
+            stop_point(registry, "db-3").as_deref(),
+            Some("停下时数据 40 条")
+        );
     }
 }

@@ -10,7 +10,7 @@
 //! | 渲染 | [`baseline::render_baseline_batches`] → `element_batch`（`Fresh`，事务不带统计观测） |
 //! | 执行 | [`persist_writer`]（落盘写者：有界队列 → 单写者，含期限与乐观冲突退避重试） |
 //! | CATA 依赖 | [`cata_dependency`]（seed 流式攒、文件收尾一次闭包、同一条 lane） |
-//! | 统计 | **不在这里**：`dbnum_info_table` 由 dbnum 任务在数据批次应用之后从目标索引序列化（`ref0_snapshot` → `task_end`，ADR-071 D6），基线与增量同一笔 |
+//! | 统计 | **没有**：Ref0 统计已整体退役（ADR-071 D6），dbnum 归属由 refno 直接算出（`refno_route::refno_dbnum`） |
 //!
 //! 形状：`spawn_blocking` 里流式收集 → 每块渲成若干笔事务（每条队列消息 = 一笔事务 SQL）→
 //! 属性 lane（[`QUEUE_CAPACITY`] 有界队列 → **单写者**；SurrealDB 2.1 乐观事务下同一面多写者在共享表 /
@@ -31,7 +31,7 @@
 //!   dbnum 时，叶子 extract 里正在改的版本不许被母库的旧版本覆盖。
 //! * 冻结源反哈希出的 `dbnum / db_type` 必须等于调用方给的（[`check_identity`]），不等一行都不落。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -40,9 +40,14 @@ use aios_core::RefU64;
 use aios_core::options::DbOption;
 use anyhow::Context;
 
-use crate::data_interface::e3d_collector::{BaselineChunk, BaselineStats, stream_baseline};
+use crate::data_interface::e3d_collector::{
+    BaselineChunk, BaselineStats, stream_baseline_with_progress,
+};
+use crate::data_interface::ingest_progress::{self, IngestProgress};
 use crate::data_interface::frozen_source::FrozenSource;
+use crate::data_interface::persist_writer::WriteSegment;
 use crate::data_interface::uda_keys::UdaKeyMap;
+use crate::sul_db_link::{LinkHandle, LinkKind, LinkLost};
 use crate::versioned_db::baseline::{render_baseline_batches, source_for_file};
 
 /// 队列、单写者与它们的纪律都在 [`persist_writer`] 里，模型 lane 用的是同一份。
@@ -165,12 +170,8 @@ pub(crate) fn failure_summary(
     if let Some(error) = dependency {
         parts.push(format!("CATA 依赖闭包失败: {error:#}"));
     }
-    if writer.errors > 0 {
-        parts.push(format!(
-            "baseline SurrealDB write failed {} time(s); samples: {}",
-            writer.errors,
-            writer.samples.join("; ")
-        ));
+    if let Some(failure) = writer.failure("baseline") {
+        parts.push(failure);
     }
     (!parts.is_empty()).then(|| parts.join("；"))
 }
@@ -195,9 +196,12 @@ pub(crate) fn frozen_source_for(
 }
 
 /// 把一个库文件按 `Fresh` 整库写进当前 SurrealDB——**单 lane 版**：自己起属性 lane、自己排空、
-/// 自己清库。不推进水位。给不带模型半边的调用方用；双 lane 初始化走
+/// 自己清库（库连接断了不清，见 [`stop_without_wipe`]）。不推进水位。给不带模型半边的调用方用；双 lane 初始化走
 /// `data_interface::dbnum_initialize`（它自己拿 [`stream_frozen_into`]）。
+///
+/// 写入标记、属性 lane、解析失败落库与失败清库都写 `db`。
 pub async fn ingest_file(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
     db_option: &DbOption,
     project: &str,
     path: &Path,
@@ -209,26 +213,43 @@ pub async fn ingest_file(
     let started = Instant::now();
     // 写入标记 `writing{0, T}`（ADR-072 D1 / 计划 §4.2-1）：基线的起点恒为 0——库里没有
     // 「S 版本」可退，崩在中途的回退就是整库 wipe 再重排（D2 第 1 条）。
-    mark_initialization_writing(dbnum, frozen.target_sesno()).await?;
+    mark_initialization_writing_on(db, dbnum, frozen.target_sesno()).await?;
 
-    // 从这里起有写者在跑：之后的任何失败都要先排空、再清库。
-    let lane = Lane::spawn("element batch", QUEUE_CAPACITY, OnWriteError::Continue);
+    // 从这里起有写者在跑：之后的任何失败都要先排空、再清库。库连接断了 lane 不排空、自己提前收工，
+    // 失败出口也不清库（ADR-104）。
+    let link = LinkHandle::process();
+    let lane = Lane::spawn_on(
+        db.clone(),
+        "element batch",
+        QUEUE_CAPACITY,
+        OnWriteError::Continue,
+        link.clone(),
+    );
     let sender = lane.sender();
     let streamed = stream_frozen_into(db_option, project, &frozen, &sender).await;
     drop(sender);
     let writer = lane.drain().await;
     // 解析任务是 spawn 出去的，攒下的属性解析失败在这里落库（见 `note_attrs_failure`）。
     // 排在裁决之前：解析失败恰恰是最需要留痕的那一次。
-    if let Err(error) = crate::data_interface::parse_error::flush().await {
+    if let Err(error) = crate::data_interface::parse_error::flush_on(db).await {
         log::warn!("{error:#}");
     }
     let streamed = match judge_streamed(streamed, &writer) {
         Ok(streamed) => streamed,
         Err(summary) => {
             let file_name = file_name_of(&frozen);
+            if let Some(lost) = link_lost_at_failure(&[&writer], &link) {
+                return Err(stop_without_wipe(
+                    "基线摄入",
+                    &file_name,
+                    dbnum,
+                    lost,
+                    &summary,
+                ));
+            }
             log::error!("baseline failed: file={file_name} dbnum={dbnum}: {summary}");
             println!("{file_name}: 基线失败，清库后重来（dbnum={dbnum}）: {summary}");
-            wipe_after_failure(dbnum).await?;
+            wipe_after_failure_on(db, dbnum).await?;
             anyhow::bail!("dbnum={dbnum} 基线摄入失败: {summary}");
         }
     };
@@ -243,13 +264,18 @@ pub async fn ingest_file(
     })
 }
 
-/// 基线 / 初始化开工的写入标记 `writing{0, T}`（ADR-072 D1）。
+/// 基线 / 初始化开工的写入标记 `writing{0, T}`（ADR-072 D1），落在 `db` 那个库。
 ///
 /// 数据批次 worker 在冻结点已经落过一次标记，这里**重写**是为了把 S 与 intent 修正成初始化那一档：
 /// 走到基线说明冻结点重解窗口判了「按首次导入」，worker 那一刻按队列行算出来的 S 可能不是 0
 /// （回退检出的 `Reinitialize` 行尤其如此）。标记只有一行，重写即纠正。
-pub(crate) async fn mark_initialization_writing(dbnum: u32, target_sesno: u32) -> anyhow::Result<()> {
-    crate::data_interface::write_state::mark_writing(
+pub(crate) async fn mark_initialization_writing_on(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+    dbnum: u32,
+    target_sesno: u32,
+) -> anyhow::Result<()> {
+    crate::data_interface::write_state::mark_writing_on(
+        db,
         dbnum,
         0,
         target_sesno as i32,
@@ -296,6 +322,17 @@ pub(crate) async fn stream_frozen_into(
     frozen: &FrozenSource,
     sender: &flume::Sender<WriteJob>,
 ) -> anyhow::Result<StreamedBaseline> {
+    stream_frozen_into_on(&aios_core::SUL_DB, db_option, project, frozen, sender).await
+}
+
+/// 同 [`stream_frozen_into`]：摘 legacy 事件走 `db` 那个库；UDA 键表仍读本进程的库。
+pub(crate) async fn stream_frozen_into_on(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+    db_option: &DbOption,
+    project: &str,
+    frozen: &FrozenSource,
+    sender: &flume::Sender<WriteJob>,
+) -> anyhow::Result<StreamedBaseline> {
     anyhow::ensure!(
         db_option.is_save_db(),
         "save_db = false 下不做基线：基线的唯一产出就是库里的行"
@@ -320,10 +357,10 @@ pub(crate) async fn stream_frozen_into(
     );
 
     // 老库摘 legacy 事件；`execute_on` 里的 `require_no_event_on` 是硬闸，这一步让老库能过闸。
-    crate::versioned_db::database::retire_dbnum_event().await?;
+    crate::data_interface::pe_batch::retire_event_on(db).await?;
     // `ATT_UDA` 的 `u` 链接要把 UKEY 换成 `UDA:<refno>`；DICT 相先于 DESI 相，定义此时已在库里。
     // 查不到的键记账、随文件回执打一行，不静默丢。
-    let uda_keys = Arc::new(UdaKeyMap::load().await.with_context(|| {
+    let uda_keys = Arc::new(UdaKeyMap::load_on(db).await.with_context(|| {
         format!("baseline UDA key table failed: file={file_name} dbnum={dbnum}")
     })?);
     let chunk_size = db_option
@@ -336,33 +373,42 @@ pub(crate) async fn stream_frozen_into(
     // CATA 依赖 seed：流式收集时顺手攒本库每个 DESI 元素的目录链引用，文件收尾一次闭包，
     // 经同一条 lane 入库（单写者不变），排在调用方的收尾之前。
     let dependency_seeds = Arc::new(Mutex::new(BTreeSet::<RefU64>::new()));
+    // 入库进度（spec 041）：只有初始化作用域里的第一条流计数。阻塞线程不继承 task-local，在这里先拿到。
+    let progress = ingest_progress::current().filter(|progress| progress.claim_data_stream());
     let parser = {
         let frozen = frozen.clone();
         let db_type = db_type.clone();
         let sender = sender.clone();
         let uda_keys = uda_keys.clone();
         let dependency_seeds = dependency_seeds.clone();
+        let progress = progress.clone();
         // 文件 I/O + 解码是同步的 CPU 活，放阻塞池；有界队列的同步 `send` 只阻塞这条阻塞线程，
         // 写者任务照常在运行时上消费。
         tokio::task::spawn_blocking(move || {
-            stream_baseline(&frozen, &db_type, chunk_size, |chunk| {
-                dispatch_chunk(
-                    &chunk,
-                    dbnum,
-                    is_design,
-                    &uda_keys,
-                    &dependency_seeds,
-                    &sender,
-                )
-            })
+            stream_baseline_with_progress(
+                &frozen,
+                &db_type,
+                chunk_size,
+                |indexed| {
+                    if let Some(progress) = &progress {
+                        progress.set_data_total(indexed as u64);
+                    }
+                },
+                |chunk| {
+                    dispatch_chunk(
+                        &chunk,
+                        dbnum,
+                        is_design,
+                        &uda_keys,
+                        &dependency_seeds,
+                        &sender,
+                        progress.as_deref(),
+                    )
+                },
+            )
         })
-        .await
     };
-    let stats = match parser {
-        Ok(Ok(stats)) => stats,
-        Ok(Err(error)) => return Err(error.context("基线收集失败")),
-        Err(join_error) => anyhow::bail!("基线收集失败: baseline task panicked: {join_error}"),
-    };
+    let stats = parsed_or_lane_gone(parser, sender).await?;
 
     // 闭包缺失（库不在 MDB / 元素不在）只出声；解析器本身出错按基线失败处理（缺依赖的基线
     // 不算落地，与稳态窗口同纪律）。
@@ -373,9 +419,19 @@ pub(crate) async fn stream_frozen_into(
     );
     let dependency = if is_design && !seeds.is_empty() {
         Some(
-            persist_dependency_closure(project, dbnum, &file_name, &seeds, &uda_keys, sender)
-                .await
-                .context("CATA 依赖闭包失败")?,
+            persist_dependency_closure(
+                db,
+                db_option,
+                project,
+                dbnum,
+                &file_name,
+                &seeds,
+                &uda_keys,
+                sender,
+                progress.as_deref(),
+            )
+            .await
+            .context("CATA 依赖闭包失败")?,
         )
     } else {
         None
@@ -392,6 +448,37 @@ pub(crate) async fn stream_frozen_into(
     })
 }
 
+/// 解析线程还没收尾时，隔多久看一眼写入 lane 还在不在（[`parsed_or_lane_gone`]）。
+const LANE_GONE_POLL: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// 等解析线程收尾、交出它的结果；写入 lane 先没了（写者丢了接收端：库连接断了提前收工，或写者自己没了）
+/// 就不等。解析线程要到下一次 `send` 才知道，之后还要放掉整块解析结果，同机满负载时这一截能拖过整库
+/// 初始化外壳的宽限，外壳只好丢下内层，lane 的账（哪一笔没写完、几笔排着没发）就带不出来（ADR-104）。
+/// 不等它，调用方随即排空、裁决，带着写者的账走不清库的出口。线程留在阻塞池里自己收尾；它不碰库，
+/// 不挡清库。
+async fn parsed_or_lane_gone<T>(
+    mut parser: tokio::task::JoinHandle<anyhow::Result<T>>,
+    sender: &flume::Sender<WriteJob>,
+) -> anyhow::Result<T> {
+    let mut poll = tokio::time::interval(LANE_GONE_POLL);
+    let joined = loop {
+        tokio::select! {
+            biased;
+            joined = &mut parser => break joined,
+            _ = poll.tick() => {
+                if sender.is_disconnected() {
+                    anyhow::bail!("基线收集停下：写入 lane 已停收，没等解析线程收尾");
+                }
+            }
+        }
+    };
+    match joined {
+        Ok(Ok(stats)) => Ok(stats),
+        Ok(Err(error)) => Err(error.context("基线收集失败")),
+        Err(join_error) => anyhow::bail!("基线收集失败: baseline task panicked: {join_error}"),
+    }
+}
+
 /// 一块基线元素 → 若干笔事务 → lane。队列满 / 写者退出以 `Err` 冒出 sink，让 `stream_baseline`
 /// 中止并归因到本库；这里不许 panic（panic 绕过失败裁决，会留下一个半写的库）。
 fn dispatch_chunk(
@@ -401,6 +488,7 @@ fn dispatch_chunk(
     uda_keys: &UdaKeyMap,
     dependency_seeds: &Mutex<BTreeSet<RefU64>>,
     sender: &flume::Sender<WriteJob>,
+    progress: Option<&IngestProgress>,
 ) -> anyhow::Result<()> {
     for ignored in &chunk.ignored {
         crate::data_interface::parse_error::note_element_failure(
@@ -418,35 +506,70 @@ fn dispatch_chunk(
             .extend(seeds);
     }
     // 与增量路同一个渲染器（`element_batch`，Fresh）：每笔事务就是一条消息，切块按 `tx_limits`。
-    let (transactions, _report) = render_baseline_batches(chunk, dbnum as i32, uda_keys)?;
+    let (transactions, report) = render_baseline_batches(chunk, dbnum as i32, uda_keys)?;
+    if let Some(notice) = report.split_notice(dbnum) {
+        println!("{notice}");
+    }
     let first = chunk
         .elements
         .first()
         .map(|(_, element)| element.refno.to_string())
         .unwrap_or_default();
-    for (index, sql) in transactions.into_iter().enumerate() {
+    let (units, direct) = match progress {
+        Some(_) => chunk_units(chunk.elements.len(), chunk.ignored.len(), transactions.len()),
+        None => (vec![0; transactions.len()], 0),
+    };
+    if let Some(progress) = progress {
+        progress.add_data_done(direct);
+    }
+    for ((index, sql), units) in transactions.into_iter().enumerate().zip(units) {
         sender
-            .send(WriteJob::new(
-                sql,
-                format!("element batch dbnum={dbnum} chunk-first={first} tx#{index}"),
-            ))
+            .send(
+                WriteJob::new(
+                    sql,
+                    format!("element batch dbnum={dbnum} chunk-first={first} tx#{index}"),
+                )
+                .with_units(units),
+            )
             .map_err(|error| anyhow::anyhow!("baseline dispatch failed: {error}"))?;
     }
     Ok(())
 }
 
+/// 一块的条数怎么摊到它的几笔事务上（入库进度的分子）：元素按笔均摊、余数记在最后一笔，被跳过的记录
+/// 记在第一笔——它们没有行可写，跟着这一块的头一笔「存好」。一笔事务都没有时整块直接算数（第二项）。
+/// 块内只是近似，块末精确：各块之和就是索引条数，与分母同一个口径。
+fn chunk_units(elements: usize, ignored: usize, transactions: usize) -> (Vec<u64>, u64) {
+    if transactions == 0 {
+        return (Vec::new(), (elements + ignored) as u64);
+    }
+    let share = elements / transactions;
+    let mut units = vec![share as u64; transactions];
+    units[transactions - 1] += (elements % transactions) as u64;
+    units[0] += ignored as u64;
+    (units, 0)
+}
+
 /// 文件收尾的 CATA 依赖闭包：本库 DESI 元素依赖的目录链元素经同一条 lane `Fresh` 入库，
 /// 每个目录库再补一行 `cata_dependency_state`（不是水位）。
+///
+/// 入库进度（spec 043 FR-041）：`progress` 只有认领到数据段的那条流才有。有就在交给写者之前定总笔数
+/// （依赖事务 + 每个目录库一行状态），每笔标成目录依赖段。父层补缺那条不标：总数只认叶子那一份，
+/// 它的笔数算进分子就会提前到顶。
 async fn persist_dependency_closure(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+    db_option: &DbOption,
     project: &str,
     dbnum: u32,
     file_name: &str,
     seeds: &BTreeSet<RefU64>,
     uda_keys: &UdaKeyMap,
     sender: &flume::Sender<WriteJob>,
+    progress: Option<&IngestProgress>,
 ) -> anyhow::Result<DependencySummary> {
     use crate::data_interface::cata_dependency;
-    let rows = cata_dependency::resolve_dependency_rows(project, dbnum, seeds).await?;
+    let rows =
+        cata_dependency::resolve_dependency_rows_on(db, db_option, project, dbnum, seeds).await?;
     let render_started = std::time::Instant::now();
     // D6：只查不记（plan Q3 第一阶段）——这条 lane 是异步单写者，成功要等 drain，
     // 记不了「写成功之后」那一刻；已经被同步出口落过的行照样不必再发一遍。
@@ -462,25 +585,32 @@ async fn persist_dependency_closure(
         .flat_map(|(_, batch)| batch.transactions.iter())
         .map(String::len)
         .sum();
+    let segment = dependency_segment(&batches, progress);
     for (cata_dbnum, batch) in &batches.by_dbnum {
         for (index, sql) in batch.transactions.iter().enumerate() {
             sender
-                .send_async(WriteJob::new(
-                    sql.clone(),
-                    format!("cata dependency dbnum={dbnum} cata={cata_dbnum} tx#{index}"),
-                ))
+                .send_async(
+                    WriteJob::new(
+                        sql.clone(),
+                        format!("cata dependency dbnum={dbnum} cata={cata_dbnum} tx#{index}"),
+                    )
+                    .in_segment(segment),
+                )
                 .await
                 .map_err(|error| anyhow::anyhow!("dependency dispatch failed: {error}"))?;
         }
         sender
-            .send_async(WriteJob::new(
-                cata_dependency::render_dependency_state(
-                    *cata_dbnum,
-                    batch.sesno,
-                    batch.refnos.len(),
-                ),
-                format!("cata dependency state dbnum={dbnum} cata={cata_dbnum}"),
-            ))
+            .send_async(
+                WriteJob::new(
+                    cata_dependency::render_dependency_state(
+                        *cata_dbnum,
+                        batch.sesno,
+                        batch.refnos.len(),
+                    ),
+                    format!("cata dependency state dbnum={dbnum} cata={cata_dbnum}"),
+                )
+                .in_segment(segment),
+            )
             .await
             .map_err(|error| anyhow::anyhow!("dependency state dispatch failed: {error}"))?;
     }
@@ -527,14 +657,97 @@ async fn persist_dependency_closure(
     Ok(summary)
 }
 
-/// 失败收尾：清掉这个 dbnum 的全部行（水位清值不删行，下一轮按首次导入重来）。
-pub(crate) async fn wipe_after_failure(dbnum: u32) -> anyhow::Result<()> {
-    crate::data_interface::fast_delete::wipe_dbnum_for_reinit(dbnum)
+/// 这一批目录依赖记在哪一段（spec 043 FR-041）。有认领到的计数就先定总笔数：每个目录库的依赖事务，
+/// 加它那一行状态；没有就照旧记在元素段，不计。一笔都不用写（都落过库）时不定总数，任务行上就没有这一格。
+fn dependency_segment(
+    batches: &crate::data_interface::cata_dependency::DependencyBatches,
+    progress: Option<&IngestProgress>,
+) -> WriteSegment {
+    let Some(progress) = progress else {
+        return WriteSegment::Elements;
+    };
+    let jobs: usize = batches
+        .by_dbnum
+        .iter()
+        .map(|(_, batch)| batch.transactions.len() + 1)
+        .sum();
+    if jobs > 0 {
+        progress.set_dependency_total(jobs as u64);
+    }
+    WriteSegment::Dependency
+}
+
+/// 失败收尾：清掉 `db` 那个库里这个 dbnum 的全部行（水位清值不删行，下一轮按首次导入重来）。
+pub(crate) async fn wipe_after_failure_on(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+    dbnum: u32,
+) -> anyhow::Result<()> {
+    crate::data_interface::fast_delete::wipe_dbnum_for_reinit_on(db, dbnum)
         .await
         .map(|wiped| {
             println!("dbnum={dbnum} 基线失败清库完成：PE={}", wiped.pe_rows);
         })
         .with_context(|| format!("baseline chunk 失败后的清库未完成: dbnum={dbnum}"))
+}
+
+/// 失败出口先问库连接断了没有：lane 的账里记着断开就是断了，否则看探活此刻的判断（只认探活，ADR-104）。
+/// 断着去清库只会挂在断了的连接上。
+pub(crate) fn link_lost_at_failure(
+    writers: &[&WriterOutcome],
+    link: &LinkHandle,
+) -> Option<LinkLost> {
+    writers
+        .iter()
+        .find_map(|writer| writer.link_lost.clone())
+        .or_else(|| {
+            let status = link.current();
+            (status.kind == LinkKind::Down).then(|| LinkLost::from_status(&status, "失败出口"))
+        })
+}
+
+/// 各库断库停下过几次（进程内，只增）：走 [`stop_without_wipe`] 的，加上整库初始化外壳截断内层的
+/// （[`note_link_lost_stop`]）。批次开工前、收尾时各读一次，多了就是这一批断库停下的：收尾一笔与
+/// 写入标记兜底都不发，库已经回来也不发。
+static LINK_LOST_STOPS: Mutex<BTreeMap<u32, u64>> = Mutex::new(BTreeMap::new());
+
+pub(crate) fn link_lost_stops(dbnum: u32) -> u64 {
+    LINK_LOST_STOPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&dbnum)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// 记一次断库停下（[`link_lost_stops`] 加一）。
+pub(crate) fn note_link_lost_stop(dbnum: u32) {
+    *LINK_LOST_STOPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(dbnum)
+        .or_default() += 1;
+}
+
+/// 库连接断了的失败出口：不清库，error 日志一行，返回的错误链里带着那次断开
+/// （上游用 [`crate::sul_db_link::is_link_lost`] 认；停在哪一笔、哪条 lane 在它的文字里）。
+/// 写入标记仍是 writing：库回来以后下一次开工整库重来（ADR-072 D1）；批次收尾认 [`link_lost_stops`]，
+/// 不去收它。数据批次失败一次就停自动重跑，所以文字里写明怎么解除：人工执行这个库，或重启后端。
+pub(crate) fn stop_without_wipe(
+    what: &str,
+    file_name: &str,
+    dbnum: u32,
+    lost: LinkLost,
+    summary: &str,
+) -> anyhow::Error {
+    log::error!(
+        "{what} stopped on a lost database link, no wipe: file={file_name} dbnum={dbnum}: {summary}"
+    );
+    println!("{file_name}: {what}停下，库连接断了，没清库（dbnum={dbnum}）: {summary}");
+    note_link_lost_stop(dbnum);
+    anyhow::Error::new(lost).context(format!(
+        "dbnum={dbnum} {what}失败：库连接断了，没清库，写入标记仍是 writing；\
+         库恢复后人工执行这个库或重启后端，整库重来；{summary}"
+    ))
 }
 
 #[cfg(test)]
@@ -558,6 +771,62 @@ mod tests {
             "{wrong_type}"
         );
         assert!(check_identity(-1, "DESI", 7999, "DESI").is_err());
+    }
+
+    /// 入库进度的分子：一块摊到各笔事务上的条数之和，恰好是这一块的元素数 + 跳过数——各块加起来才对得上
+    /// 索引条数那个分母。一笔事务都没有的块不经写者，直接算数。
+    #[test]
+    fn chunk_units_add_up_to_the_chunk() {
+        assert_eq!(chunk_units(10, 0, 3), (vec![3, 3, 4], 0));
+        assert_eq!(chunk_units(10, 2, 3), (vec![5, 3, 4], 0));
+        assert_eq!(chunk_units(2, 1, 4), (vec![1, 0, 0, 2], 0));
+        assert_eq!(chunk_units(7, 0, 1), (vec![7], 0));
+        assert_eq!(chunk_units(0, 5, 0), (Vec::new(), 5));
+        for (elements, ignored, transactions) in [(1000, 3, 7), (5, 0, 5), (0, 0, 2), (513, 17, 9)] {
+            let (units, direct) = chunk_units(elements, ignored, transactions);
+            assert_eq!(units.len(), transactions);
+            assert_eq!(
+                units.iter().sum::<u64>() + direct,
+                (elements + ignored) as u64,
+                "elements={elements} ignored={ignored} transactions={transactions}"
+            );
+        }
+    }
+
+    /// 目录依赖一段（spec 043 FR-041）：总笔数 = 各目录库的依赖事务 + 每库一行状态，与写者数的是同一批笔；
+    /// 没认领到计数的那条流（父层补缺）不定总数、不标段。
+    #[test]
+    fn only_the_claimed_stream_marks_the_dependency_segment() {
+        use crate::data_interface::cata_dependency::{CatalogueBatch, DependencyBatches};
+        let batch = |transactions: usize| CatalogueBatch {
+            sesno: 1,
+            refnos: Vec::new(),
+            transactions: vec![String::new(); transactions],
+        };
+        let batches = DependencyBatches {
+            by_dbnum: vec![(7, batch(3)), (9, batch(1))],
+            skipped: 0,
+        };
+        assert_eq!(dependency_segment(&batches, None), WriteSegment::Elements);
+
+        let progress = IngestProgress::default();
+        assert_eq!(
+            dependency_segment(&batches, Some(&progress)),
+            WriteSegment::Dependency
+        );
+        assert_eq!(progress.snapshot().dependency_total, Some(6));
+
+        let all_persisted = DependencyBatches {
+            by_dbnum: Vec::new(),
+            skipped: 40,
+        };
+        let progress = IngestProgress::default();
+        dependency_segment(&all_persisted, Some(&progress));
+        assert_eq!(
+            progress.snapshot().dependency_total,
+            None,
+            "一笔都不用写：不定总数"
+        );
     }
 
     /// I4：三条失败路各自都要进裁决，写者的账不因解析成功而被忽略。
@@ -612,11 +881,8 @@ mod tests {
         let summary = judge_streamed(Ok(streamed()), &writer).unwrap_err();
         assert!(summary.contains("1 time(s)"), "{summary}");
 
-        let summary = judge_streamed(
-            Err(anyhow::anyhow!("boom").context("基线收集失败")),
-            &clean,
-        )
-        .unwrap_err();
+        let summary = judge_streamed(Err(anyhow::anyhow!("boom").context("基线收集失败")), &clean)
+            .unwrap_err();
         assert!(summary.contains("基线收集失败"), "{summary}");
     }
 
@@ -720,10 +986,10 @@ mod tests {
             "Lane::spawn",
             "spawn_writer",
             "drain(",
-            "wipe_after_failure(",
-            "mark_writing(",
-            "mark_initialization_writing(",
-            "finalize_baseline(",
+            "wipe_after_failure",
+            "mark_writing",
+            "mark_initialization_writing",
+            "finalize_baseline",
             "render_watermark_advance(",
         ] {
             assert!(
@@ -731,6 +997,50 @@ mod tests {
                 "stream_frozen_into 不许 `{forbidden}`：写者与清库归拥有两条 lane 的编排层"
             );
         }
+    }
+
+    /// ADR-104：写入 lane 没了（写者丢了接收端）就不等解析线程收尾——它要到下一次 `send` 才知道，再放掉
+    /// 整块解析结果，同机满负载时能拖过整库初始化外壳的宽限。lane 还在时照常交出解析的结果与错误。
+    #[tokio::test]
+    async fn the_stream_stops_waiting_for_the_parser_once_the_lane_is_gone() {
+        use std::time::Duration;
+        let (sender, receiver) = flume::bounded::<WriteJob>(1);
+        let (release, parked) = std::sync::mpsc::channel::<()>();
+        let parser = tokio::task::spawn_blocking(move || {
+            let _ = parked.recv();
+            Ok::<_, anyhow::Error>(7_u32)
+        });
+        drop(receiver);
+        let waited = tokio::time::timeout(
+            Duration::from_secs(5),
+            parsed_or_lane_gone(parser, &sender),
+        )
+        .await;
+        let _ = release.send(());
+        let error = waited.expect("lane 没了就不等解析线程").unwrap_err();
+        assert!(format!("{error:#}").contains("写入 lane 已停收"), "{error:#}");
+
+        let (sender, _receiver) = flume::bounded::<WriteJob>(1);
+        let parser = tokio::task::spawn_blocking(|| Ok::<_, anyhow::Error>(7_u32));
+        assert_eq!(parsed_or_lane_gone(parser, &sender).await.unwrap(), 7);
+        let parser =
+            tokio::task::spawn_blocking(|| -> anyhow::Result<u32> { anyhow::bail!("坏块") });
+        assert_eq!(
+            format!("{:#}", parsed_or_lane_gone(parser, &sender).await.unwrap_err()),
+            "基线收集失败: 坏块"
+        );
+
+        let body = include_str!("baseline_ingest.rs")
+            .split_once("pub(crate) async fn stream_frozen_into_on(")
+            .expect("stream_frozen_into_on")
+            .1
+            .split_once("async fn parsed_or_lane_gone<")
+            .expect("the parser wait follows")
+            .0;
+        assert!(
+            body.contains("parsed_or_lane_gone(parser, sender).await?"),
+            "解析线程经 parsed_or_lane_gone 等，不直接 await"
+        );
     }
 
     /// I4（单 lane 版）：清库只发生在写者排空之后，且排在成功回执之前。
@@ -741,13 +1051,13 @@ mod tests {
             .split_once("pub async fn ingest_file(")
             .expect("ingest_file")
             .1
-            .split_once("pub(crate) async fn mark_initialization_writing(")
+            .split_once("pub(crate) async fn mark_initialization_writing_on(")
             .expect("marker helper follows")
             .0;
         let drain = body.find("lane.drain().await").expect("writer drain");
         let judge = body.find("judge_streamed(").expect("failure judgement");
         let wipe = body
-            .find("wipe_after_failure(dbnum).await?")
+            .find("wipe_after_failure_on(db, dbnum).await?")
             .expect("failure cleanup");
         let success = body.find("Ok(BaselineIngest {").expect("success receipt");
         assert!(
@@ -755,9 +1065,198 @@ mod tests {
             "顺序必须是 排空写者 → 裁决 → 清库 → 成功回执"
         );
         assert_eq!(
-            body.matches("wipe_after_failure(dbnum).await?").count(),
+            body.matches("wipe_after_failure_on(db, dbnum).await?")
+                .count(),
             1,
             "裁决失败那条路要清库，且只有这一处"
         );
+    }
+
+    /// ADR-104（单 lane 版）：失败出口先问库连接断了没有，断了就不清库。
+    #[test]
+    fn the_failure_exit_asks_about_the_link_before_wiping() {
+        let source = include_str!("baseline_ingest.rs");
+        let body = source
+            .split_once("pub async fn ingest_file(")
+            .expect("ingest_file")
+            .1
+            .split_once("pub(crate) async fn mark_initialization_writing_on(")
+            .expect("marker helper follows")
+            .0;
+        let ask = body
+            .find("link_lost_at_failure(&[&writer], &link)")
+            .expect("失败出口要问库连接");
+        let stop = body.find("stop_without_wipe(").expect("断了走不清库的出口");
+        let wipe = body
+            .find("wipe_after_failure_on(db, dbnum).await?")
+            .expect("failure cleanup");
+        assert!(
+            ask < stop && stop < wipe,
+            "先问库连接、断了就走，连着才清库"
+        );
+    }
+
+    /// 初始化写入标记 `writing{0, T}` 落在给它的库里。
+    #[tokio::test]
+    async fn the_initialization_marker_lands_in_the_given_database() {
+        use crate::data_interface::write_state::{WriteIntent, load_on};
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("baseline_ingest").use_db("marker").await.unwrap();
+
+        mark_initialization_writing_on(&db, 7997, 43).await.unwrap();
+
+        let marker = load_on(&db, 7997)
+            .await
+            .unwrap()
+            .expect("写入标记必须落在给定的库里");
+        assert!(marker.is_writing(), "{marker:?}");
+        assert_eq!(
+            (marker.start_sesno, marker.end_sesno, marker.intent),
+            (0, 43, WriteIntent::Initialize)
+        );
+    }
+
+    /// 流那一半摘 legacy 事件摘的是给它的库。拼出来的冻结源不指向真实文件，所以这一趟本身
+    /// 必然失败——这里只看事件有没有从给定的库里摘掉。
+    #[tokio::test]
+    async fn the_streaming_half_retires_the_legacy_event_on_the_given_database() {
+        use crate::data_interface::pe_batch::require_no_event_on;
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("baseline_ingest").use_db("retire").await.unwrap();
+        db.query("DEFINE EVENT update_dbnum_event ON pe WHEN true THEN { RETURN NONE; };")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        assert!(require_no_event_on(&db).await.is_err());
+        let frozen = FrozenSource::synthetic("ams8000", 8000, "DESI", 42);
+        let (sender, _receiver) = flume::unbounded();
+
+        let streamed =
+            stream_frozen_into_on(&db, &DbOption::default(), "AMS", &frozen, &sender).await;
+
+        assert!(streamed.is_err(), "拼出来的冻结源不该流得通");
+        require_no_event_on(&db).await.unwrap();
+    }
+
+    /// UDA 键表从给它的库读：本进程的库在单测里没连，读它会停在「UDA 键表失败」；读给定的库
+    /// 则走到冻结源本身（拼出来的，不指向真实文件）才失败。
+    #[tokio::test]
+    async fn the_streaming_half_reads_uda_keys_from_the_given_database() {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("baseline_ingest").use_db("uda").await.unwrap();
+        let frozen = FrozenSource::synthetic("ams8000", 8000, "DESI", 42);
+        let (sender, _receiver) = flume::unbounded();
+
+        let Err(error) =
+            stream_frozen_into_on(&db, &DbOption::default(), "AMS", &frozen, &sender).await
+        else {
+            panic!("拼出来的冻结源不该流得通");
+        };
+        let message = format!("{error:#}");
+        assert!(
+            !message.contains("baseline UDA key table failed"),
+            "{message}"
+        );
+        assert!(message.contains("基线收集失败"), "{message}");
+    }
+
+    /// 失败收尾只清给它的那个库（夹具与 `wipe_dbnum_for_reinit_on` 那条共用）。
+    /// 清库会整份作废进程级目录记忆，拿着 memo 单测那把锁跑；锁留在同步栈上，不跨 `.await`。
+    #[test]
+    fn the_failure_wipe_clears_only_the_given_database() {
+        use crate::data_interface::dbnum_initialize::{
+            baseline_counts_on, two_databases_sharing_a_dbnum,
+        };
+        let _memo = crate::data_interface::cata_dependency::memo_test_guard();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (a, b) = two_databases_sharing_a_dbnum(7964, 24364).await;
+
+                wipe_after_failure_on(&b, 7964).await.unwrap();
+
+                assert_eq!(baseline_counts_on(&b, 7964).await.unwrap(), (0, 0));
+                assert_eq!(
+                    baseline_counts_on(&a, 7964).await.unwrap(),
+                    (3, 1),
+                    "另一个库一行不动"
+                );
+            });
+    }
+
+    fn lost_link(what: &str) -> LinkLost {
+        LinkLost {
+            since: None,
+            misses: 3,
+            what: what.to_string(),
+        }
+    }
+
+    /// ADR-104：失败出口先看 lane 的账，其次看探活此刻的判断；没探到过不算断。
+    #[test]
+    fn the_failure_exit_sees_a_lost_link_in_the_account_or_the_probe() {
+        use crate::sul_db_link::{LinkStatus, SETTLE};
+        let (link, manual) = LinkHandle::manual(SETTLE);
+        let clean = WriterOutcome::default();
+        let lost = WriterOutcome {
+            link_lost: Some(lost_link("element batch #2 没写完")),
+            ..WriterOutcome::default()
+        };
+        let what = |found: Option<LinkLost>| found.map(|loss| loss.what);
+
+        manual.set(LinkStatus::unknown());
+        assert_eq!(
+            what(link_lost_at_failure(&[&clean], &link)),
+            None,
+            "没探到过不算断"
+        );
+        manual.up();
+        assert_eq!(what(link_lost_at_failure(&[&clean], &link)), None);
+        assert_eq!(
+            what(link_lost_at_failure(&[&clean, &lost], &link)),
+            Some("element batch #2 没写完".to_string()),
+            "账里记着断开，探活此刻回来了也算"
+        );
+        manual.down();
+        assert_eq!(
+            what(link_lost_at_failure(&[&clean], &link)),
+            Some("失败出口".to_string())
+        );
+    }
+
+    #[test]
+    fn stopping_on_a_lost_link_says_why_and_keeps_the_loss_in_the_chain() {
+        let error = stop_without_wipe(
+            "基线摄入",
+            "ams7999_0001",
+            7999,
+            lost_link("element batch #2 没写完"),
+            "baseline SurrealDB write failed 1 time(s)",
+        );
+        assert!(crate::sul_db_link::is_link_lost(&error));
+        let text = format!("{error:#}");
+        for needle in [
+            "dbnum=7999 基线摄入失败",
+            "没清库",
+            "写入标记仍是 writing",
+            "库恢复后人工执行这个库或重启后端，整库重来",
+            "baseline SurrealDB write failed 1 time(s)",
+            "element batch #2 没写完",
+        ] {
+            assert!(text.contains(needle), "缺「{needle}」：{text}");
+        }
+    }
+
+    /// 不清库的出口按库记一次：批次收尾靠这个数认出「这一批断库停下」，别的库不受影响。
+    #[test]
+    fn stopping_on_a_lost_link_is_counted_for_that_dbnum_only() {
+        let (dbnum, other) = (70_301, 70_302);
+        let (before, other_before) = (link_lost_stops(dbnum), link_lost_stops(other));
+        let _ = stop_without_wipe("初始化", "ams70301_0001", dbnum, lost_link("测试"), "");
+        assert_eq!(link_lost_stops(dbnum), before + 1);
+        assert_eq!(link_lost_stops(other), other_before);
     }
 }

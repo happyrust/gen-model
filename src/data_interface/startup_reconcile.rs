@@ -9,14 +9,20 @@
 //! 上一进程死在写库中途的库另有出路：写入标记 `writing{S,T}` → 整库 `Reinitialize`（ADR-073 D3，
 //! [`schedule_unfinished_writes_for_reinitialize`]）。
 //!
-//! 搬出 `model_update_pending.rs` 是计划 §4 **S5a**（缺口 G1）；三个调用点（`lib.rs`、
-//! `increment_manager.rs`、`web_service::handlers`）一律写
+//! 搬出 `model_update_pending.rs` 是计划 §4 **S5a**（缺口 G1）；两个调用点（`lib.rs:1348` 的服务启动、
+//! `web_service::handlers:2068` 的人工 `update/execute`）一律写
 //! `startup_reconcile::reconcile_model_coverage_at_startup`。
+//!
+//! 周期对账那一拍另有一个窄得多的调用点：稳态补偿 [`reconcile_model_catch_up`]——只在
+//! 「数据追平、模型落后」时补 `ModelOnly`（WP-E / ADR-090 D1），判据复用
+//! [`startup_model_recovery_plan`]，范围与节流另见它自己的文档。
 //!
 //! 还留在隔壁的一样：目录版本核对 `model_coverage::reconcile_catalogue_versions`——它同时服务
 //! 运行期 sweep，不只服务启动。
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use crate::data_interface::initialization_phase::{StartupCoverage, StartupReconcile};
 use crate::data_interface::model_coverage::{CatalogueReconcile, reconcile_catalogue_versions};
@@ -444,16 +450,15 @@ async fn reconcile_model_coverage_at_startup_inner() -> StartupCoverage {
     // GitHub #73：库级生成器落款。读不到（`None`）这一轮不按生成器排——不许一次库抖动把每个库都排一遍。
     let generator = crate::data_interface::generator_reconcile::current_generator();
     let generator_rebuild_enabled = crate::options::model_rebuild_on_generator_change();
-    let stamped_generators =
-        match crate::data_interface::generator_reconcile::stamped_generators().await {
-            Ok(map) => Some(map),
-            Err(error) => {
-                println!(
-                    "生成器核对：读不到水位行的生成器落款，本次启动不按生成器排重算: {error:#}"
-                );
-                None
-            }
-        };
+    let stamped_generators = match crate::data_interface::generator_reconcile::stamped_generators()
+        .await
+    {
+        Ok(map) => Some(map),
+        Err(error) => {
+            println!("生成器核对：读不到水位行的生成器落款，本次启动不按生成器排重算: {error:#}");
+            None
+        }
+    };
     let mut generator_stale: Vec<u32> = Vec::new();
 
     let mut examined = 0usize;
@@ -649,6 +654,296 @@ async fn reconcile_model_coverage_at_startup_inner() -> StartupCoverage {
     coverage
 }
 
+/// `/health.model_catch_up_enqueued_total`：本进程稳态补偿累计排了几条 `ModelOnly`（进程内计数）。
+static MODEL_CATCH_UP_ENQUEUED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// `/health` 用：稳态补偿累计入队数。
+pub(crate) fn model_catch_up_enqueued_total() -> u64 {
+    MODEL_CATCH_UP_ENQUEUED_TOTAL.load(Ordering::Relaxed)
+}
+
+/// [`steady_catch_up_verdict`] 只问「排不排」的形态：真值表与跨模块的几条单测按它写。判据只有那一份——
+/// 这里是它的 `.ok()`；生产路径（[`reconcile_model_catch_up_for`]）直接读带原因的那一句。
+#[cfg(test)]
+pub(crate) fn steady_catch_up_plan(
+    applied_sesno: i32,
+    model_sesno: i32,
+    file_latest_sesno: i32,
+    queue_has_row: bool,
+    all_chasing_backing_off: bool,
+    parked: bool,
+) -> Option<StartupModelRecoveryPlan> {
+    steady_catch_up_verdict(
+        applied_sesno,
+        model_sesno,
+        file_latest_sesno,
+        queue_has_row,
+        all_chasing_backing_off,
+        parked,
+    )
+    .ok()
+}
+
+/// 稳态补偿的入队判定（WP-E / ADR-090 D1）：一库的水位三格 + 三条节流事实 → 这一拍排不排；
+/// 不排时带上是哪一格挡的（先到的先说）。纯函数，独立于 MDB / 队列 / 账本：真值表单测与生产用同一条判据。
+///
+/// - 「稳态」=`applied_sesno == file_latest_sesno`：没有新会话可追，落后不是「数据还没落」
+///   造成的；文件回退（`applied` 反超 `file_latest`）同样不算稳态；
+/// - 水位判据复用 [`startup_model_recovery_plan`]：`applied <= 0` 或 `model >= applied` 不排；
+/// - 三条节流闸任一命中不排：队列已有该库行（任何状态）、欠账根全在退避期、数据批次 park。
+///   `all_chasing_backing_off` 由调用方按「该库欠账根非空且逐根 `deferral` 命中」算——
+///   空集不算「全在退避」：没有欠账根时排了真能把水位盖上。
+///
+/// 原因那一句是给人工执行用的（`update/execute`，2026-11-12）：它放行一个库之后要把「排上了没有、
+/// 没排是为什么」写回回执；周期对账那一拍只看排不排。
+pub(crate) fn steady_catch_up_verdict(
+    applied_sesno: i32,
+    model_sesno: i32,
+    file_latest_sesno: i32,
+    queue_has_row: bool,
+    all_chasing_backing_off: bool,
+    parked: bool,
+) -> Result<StartupModelRecoveryPlan, &'static str> {
+    if applied_sesno != file_latest_sesno {
+        return Err(
+            "数据水位与文件最新会话不一致（有窗口待应用，或文件回退过）：模型跟着数据批次走",
+        );
+    }
+    let Some(plan) = startup_model_recovery_plan(applied_sesno, model_sesno) else {
+        return Err("模型水位已追平数据水位（或数据水位还没建立），没有欠着的");
+    };
+    if queue_has_row {
+        return Err("队列里已经有这个库的任务");
+    }
+    if all_chasing_backing_off {
+        return Err("欠账的根全在退避期");
+    }
+    if parked {
+        return Err("失败账上还停着");
+    }
+    Ok(plan)
+}
+
+/// 稳态补偿这一拍对一个库的去向（[`reconcile_model_catch_up_for`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CatchUpOutcome {
+    /// 排了一条 `ModelOnly`（新排、并入既有行或接在运行批次之后）：从 `model_sesno` 补到 `applied_sesno`
+    /// （`model_sesno = 0` 是整库重排）。
+    Enqueued {
+        task_id: String,
+        model_sesno: i32,
+        applied_sesno: i32,
+    },
+    /// 没排，一句话说为什么。
+    Skipped(String),
+}
+
+/// [`steady_catch_up_verdict`] 的第二道闸：这个库的欠账根（生成根账本里还在赶的）是不是**全**在退避期。
+///
+/// 全在退避期才挡：任务真排了也只会把这些根再 defer 一遍（`batch_worker::split_backing_off_units`
+/// 按 `source_end_sesno = applied` 问同一句 `deferral`），排了等于空转。有一根到期就放行——失败的根
+/// 就是这样按退避重试的（GitHub #72 / ADR-090 D1）。空欠账集不算「全在退避」。
+pub(crate) fn all_chasing_backing_off(dbnum: u32, applied_sesno: i32, now: Instant) -> bool {
+    let chasing = crate::data_interface::model_root_ledger::chasing_entries(dbnum);
+    !chasing.is_empty()
+        && chasing.iter().all(|(root, _)| {
+            crate::data_interface::model_root_ledger::deferral(dbnum, *root, applied_sesno, now)
+                .is_some()
+        })
+}
+
+/// 周期对账拍上的稳态模型补偿（WP-E）：数据追平、模型却落后的库各补一条 `ModelOnly`——
+/// 与启动核对同一枚水位判据、同一个入队形状（`intent=ModelOnly`，`model_start_sesno = model_sesno`，
+/// 右端 `applied`），范围收窄到「监听域（`watch_scope::admits`）∩ 当前 MDB 的 DESI 成员」，
+/// 并多三条节流闸（见 [`steady_catch_up_verdict`]）。一拍一库最多一条。
+///
+/// 任何一步出错都只告警、不挡下一拍——本函数自己返回 `()`，调用点在
+/// `increment_manager` 的 `reconcile` 分支、`sweep_watch_dirs` 之后。
+pub(crate) async fn reconcile_model_catch_up() {
+    reconcile_model_catch_up_for(None).await;
+}
+
+/// [`reconcile_model_catch_up`] 的本体。`only = None` 是周期对账那一拍：看范围里的每个库，不看返回值。
+///
+/// `only = Some(名单)` 是人工执行（`update/execute`，2026-11-12）：它刚给名单里的库清了失败账与失败根的退避
+/// （`manual_update::release_model_retry`），模型补算这就该重排——排法还是这里的同一枚水位判据、同一个入队形状，
+/// 不另写一条入队路。只看名单里的库（别的库照旧归周期对账那一拍），并回每个库的去向：名单里的每个库都有一格，
+/// 人工执行据此把「排上了没有、没排是为什么」写回回执。
+pub(crate) async fn reconcile_model_catch_up_for(
+    only: Option<&BTreeSet<u32>>,
+) -> BTreeMap<u32, CatchUpOutcome> {
+    let mut outcomes: BTreeMap<u32, CatchUpOutcome> = BTreeMap::new();
+    // 这一拍整个没跑成：名单里的库各记一句（周期对账没有名单，只留日志）。
+    let aborted = |reason: &str| -> BTreeMap<u32, CatchUpOutcome> {
+        only.into_iter()
+            .flatten()
+            .map(|dbnum| (*dbnum, CatchUpOutcome::Skipped(reason.to_owned())))
+            .collect()
+    };
+    let declared = match current_mdb_design_dbnums().await {
+        Ok(dbnums) => dbnums,
+        Err(error) => {
+            log::warn!(
+                "[reconcile] model catch-up：取不到当前 MDB 的 DESI 成员，这一拍不排: {error:#}"
+            );
+            return aborted("取不到当前 MDB 的 DESI 成员，这一拍没跑成（见服务日志）");
+        }
+    };
+    if let Some(only) = only {
+        for dbnum in only.difference(&declared) {
+            outcomes.insert(
+                *dbnum,
+                CatchUpOutcome::Skipped("不在当前 MDB 的 DESI 成员里，稳态补偿不管它".to_owned()),
+            );
+        }
+    }
+    if declared.is_empty() {
+        return outcomes;
+    }
+    let registered = match crate::data_interface::dbnum_state::DbnumState::list_registered().await {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|state| (state.dbnum, state))
+            .collect::<BTreeMap<_, _>>(),
+        Err(error) => {
+            log::warn!("[reconcile] model catch-up：读不到 DBNUM 注册表，这一拍不排: {error:#}");
+            return aborted("读不到 DBNUM 注册表，这一拍没跑成（见服务日志）");
+        }
+    };
+    // 队列行取一次快照：这一拍的入队决定都按它看；上一拍排的行在里面，
+    // 天然挡住「同一库连拍重排」。
+    let queued: BTreeSet<u32> = crate::data_interface::batch_scheduler::BatchScheduler::global()
+        .snapshot()
+        .into_iter()
+        .map(|row| row.dbnum)
+        .collect();
+    let now = Instant::now();
+    let mut enqueued = 0usize;
+    for dbnum in declared {
+        if only.is_some_and(|only| !only.contains(&dbnum)) {
+            continue;
+        }
+        // 去向只在有名单时记（人工执行要回话）；周期对账那一拍不看，不为它攒几百句话。
+        let mut skip = |reason: &str| {
+            if only.is_some() {
+                outcomes.insert(dbnum, CatchUpOutcome::Skipped(reason.to_owned()));
+            }
+        };
+        if !crate::data_interface::watch_scope::admits(dbnum) {
+            skip("不在监听范围内，稳态补偿不管它");
+            continue;
+        }
+        let Some(state) = registered.get(&dbnum) else {
+            skip("DBNUM 注册表里没有它");
+            continue;
+        };
+        if !state.db_type.eq_ignore_ascii_case("DESI") {
+            skip("登记的不是 DESI 库");
+            continue;
+        }
+        let all_backing_off = all_chasing_backing_off(dbnum, state.applied_sesno, now);
+        let plan = match steady_catch_up_verdict(
+            state.applied_sesno,
+            state.model_sesno,
+            state.file_latest_sesno,
+            queued.contains(&dbnum),
+            all_backing_off,
+            crate::data_interface::batch_worker::batch_failure_parked(
+                dbnum,
+                state.file_latest_sesno,
+            )
+            .is_some(),
+        ) {
+            Ok(plan) => plan,
+            Err(reason) => {
+                skip(reason);
+                continue;
+            }
+        };
+        // 文件身份与启动核对同一把尺：MDB 声明文件 + 它的最新会话。读不到这一库只跳过
+        // （按「本轮未确认」），不中止整拍。
+        let source = match tokio::task::spawn_blocking(move || {
+            crate::data_interface::model_source::latest_source_version(dbnum)
+        })
+        .await
+        {
+            Ok(Ok(source)) => source,
+            Ok(Err(error)) => {
+                log::warn!(
+                    "[reconcile] model catch-up 跳过 dbnum={dbnum}（取不到文件最新会话）: {error:#}"
+                );
+                skip("取不到文件最新会话（见服务日志）");
+                continue;
+            }
+            Err(error) => {
+                log::warn!(
+                    "[reconcile] model catch-up 跳过 dbnum={dbnum}（取文件最新会话的阻塞任务异常）: {error}"
+                );
+                skip("取不到文件最新会话（见服务日志）");
+                continue;
+            }
+        };
+        // 文件比 applied 还旧 = 源回退过：这超出稳态补偿能修的范围，等数据面裁决（回退重建）。
+        if source.sesno < state.applied_sesno as u32 {
+            skip("文件比数据水位还旧（回退过）：等数据面裁决");
+            continue;
+        }
+        let model_start_sesno = plan.model_start_sesno;
+        let found = crate::data_interface::batch_scheduler::DiscoveredBatch {
+            project: state.owner_project.clone(),
+            dbnum,
+            db_type: state.db_type.clone(),
+            phase: crate::data_interface::initialization_phase::DataPhase::Design,
+            epoch_id: 0,
+            intent: crate::data_interface::batch_queue::BatchIntent::ModelOnly,
+            model_start_sesno: Some(model_start_sesno),
+            path: source.file.clone(),
+            file_name: source
+                .file
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| state.file_name.clone()),
+            applied_sesno: state.applied_sesno,
+            file_latest_sesno: state.applied_sesno,
+            previous_observed_sesno: state.applied_sesno,
+            first_pending_sesno_time: None,
+            file_latest_sesno_time: state.applied_sesno_time.clone(),
+            reinit_requested: false,
+            regen_roots: Vec::new(),
+            catalogue_stamps: BTreeMap::new(),
+        };
+        let outcome = crate::data_interface::batch_scheduler::BatchScheduler::global().enqueue(
+            crate::data_interface::task_registry::TaskRegistry::global(),
+            &found,
+            false,
+        );
+        if outcome.outcome == crate::data_interface::batch_queue::Enqueued::AlreadyCovered {
+            skip("队列里已有覆盖它的任务");
+            continue;
+        }
+        enqueued += 1;
+        MODEL_CATCH_UP_ENQUEUED_TOTAL.fetch_add(1, Ordering::Relaxed);
+        println!(
+            "[reconcile] model catch-up dbnum={dbnum} model={} applied={} reason={} task={}",
+            state.model_sesno, state.applied_sesno, plan.reason, outcome.info.task_id
+        );
+        if only.is_some() {
+            outcomes.insert(
+                dbnum,
+                CatchUpOutcome::Enqueued {
+                    task_id: outcome.info.task_id.clone(),
+                    model_sesno: state.model_sesno,
+                    applied_sesno: state.applied_sesno,
+                },
+            );
+        }
+    }
+    if enqueued > 0 {
+        crate::data_interface::batch_scheduler::BatchScheduler::global().wake();
+    }
+    outcomes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -748,5 +1043,120 @@ mod tests {
             truncated.contains("13 个元素库") && truncated.contains("11、12 …。"),
             "超过 12 个只列前 12 个: {truncated}"
         );
+    }
+
+    /// WP-E 入队真值表（applied / model / file_latest / 队列有行 / 欠账根全退避 / park）：
+    /// 稳态落后才排，任一节流闸或「还没追平的数据」都不排。空欠账集不算「全在退避」。
+    #[test]
+    fn steady_state_catch_up_truth_table() {
+        let enqueues = |applied, model, latest, queued, backoff, parked| {
+            steady_catch_up_plan(applied, model, latest, queued, backoff, parked).is_some()
+        };
+        // 稳态且落后 → 排，左端就是 model_sesno。
+        let plan = steady_catch_up_plan(26, 20, 26, false, false, false).expect("稳态落后要排");
+        assert_eq!(plan.model_start_sesno, 20);
+        assert_eq!(plan.reason, "model_watermark_behind");
+        // model <= 0 = 从没追平过：整库重排，左端 0。
+        let never = steady_catch_up_plan(26, 0, 26, false, false, false).expect("没盖过也要排");
+        assert_eq!(never.model_start_sesno, 0);
+        assert_eq!(never.reason, "model_never_stamped");
+        // 追平 / 反超 → 不排。
+        assert!(!enqueues(26, 26, 26, false, false, false));
+        assert!(!enqueues(26, 30, 26, false, false, false));
+        // 数据水位未建立 → 不排（没有东西可对）。
+        assert!(!enqueues(0, 0, 0, false, false, false));
+        // 非稳态：文件已前进（数据批会连模型一起带）或文件回退（等数据面裁决）。
+        assert!(!enqueues(26, 20, 30, false, false, false));
+        assert!(!enqueues(26, 20, 10, false, false, false));
+        // 三条节流闸各自为真都不排。
+        assert!(!enqueues(26, 20, 26, true, false, false), "队列已有该库行");
+        assert!(
+            !enqueues(26, 20, 26, false, true, false),
+            "欠账根全在退避期"
+        );
+        assert!(!enqueues(26, 20, 26, false, false, true), "数据批次 park");
+
+        // 不排时说得出是哪一格挡的（人工执行放行之后拿它回话）：与上面逐格对应，先到的先说。
+        let why = |applied, model, latest, queued, backoff, parked| {
+            steady_catch_up_verdict(applied, model, latest, queued, backoff, parked)
+                .expect_err("这一格不排")
+        };
+        assert!(why(26, 20, 30, true, true, true).contains("数据水位与文件最新会话不一致"));
+        assert!(why(26, 26, 26, true, true, true).contains("模型水位已追平"));
+        assert!(why(0, 0, 0, false, false, false).contains("模型水位已追平"));
+        assert!(why(26, 20, 26, true, true, true).contains("队列里已经有这个库的任务"));
+        assert!(why(26, 20, 26, false, true, true).contains("欠账的根全在退避期"));
+        assert!(why(26, 20, 26, false, false, true).contains("失败账上还停着"));
+        assert_eq!(
+            steady_catch_up_verdict(26, 20, 26, false, false, false).ok(),
+            steady_catch_up_plan(26, 20, 26, false, false, false),
+            "排的那一格两个函数是同一个答案"
+        );
+    }
+
+    /// GitHub #72 / ADR-090 D1 的重试那一半，从账本接到入队判定：`ModelOnly` 里一根失败之后
+    /// （它不再被数据批次停跑账接走，`parked = false`），补偿在它的退避期里不排、到期就排，再败一次
+    /// 退避翻倍后同理；两根欠账里有一根到期就放行。修之前那次失败是被记成数据批次 park 的——最后一句
+    /// 断言就是那时的样子：到期也不排。
+    #[test]
+    fn the_steady_catch_up_waits_out_a_failed_roots_backoff_and_then_retries() {
+        use crate::data_interface::model_root_ledger as ledger;
+        use std::time::Duration;
+        // 账本是进程全局的：用自己的 dbnum。
+        let dbnum = 995_001;
+        ledger::forget_dbnum(dbnum);
+        let root = ledger::parse_root("24384/7").expect("refno");
+        let enqueues = |at: Instant, parked: bool| {
+            steady_catch_up_plan(
+                1139,
+                1138,
+                1139,
+                false,
+                all_chasing_backing_off(dbnum, 1139, at),
+                parked,
+            )
+            .is_some()
+        };
+
+        assert!(
+            !all_chasing_backing_off(dbnum, 1139, Instant::now()),
+            "没有欠账根不算「全在退避」"
+        );
+        ledger::record_failed(dbnum, root, "EQUI", 1139, "boom");
+        let failed_at = Instant::now();
+        assert!(!enqueues(failed_at, false), "刚失败：退避期里不排");
+        let first_due = failed_at + ledger::RETRY_BACKOFF_BASE + Duration::from_secs(1);
+        assert!(enqueues(first_due, false), "30 s 退避到期：排一条重试");
+
+        ledger::record_failed(dbnum, root, "EQUI", 1139, "boom");
+        let failed_again = Instant::now();
+        assert!(
+            !enqueues(
+                failed_again + ledger::RETRY_BACKOFF_BASE + Duration::from_secs(1),
+                false
+            ),
+            "再败一次退避翻倍：30 s 之后还不排"
+        );
+        assert!(
+            enqueues(
+                failed_again + ledger::RETRY_BACKOFF_BASE * 2 + Duration::from_secs(1),
+                false
+            ),
+            "60 s 到期再排"
+        );
+
+        // 欠账根有两根、只有一根到期：放行（任务里没到期的那根照旧 defer）。
+        let other = ledger::parse_root("24384/8").expect("refno");
+        ledger::record_failed(dbnum, other, "BRAN", 1139, "boom");
+        let both_failed = Instant::now();
+        assert!(!enqueues(both_failed, false));
+        assert!(enqueues(
+            both_failed + ledger::RETRY_BACKOFF_BASE + Duration::from_secs(1),
+            false
+        ));
+
+        // 修之前：`ModelOnly` 的根失败被记成数据批次 park，退避到期也没人排。
+        assert!(!enqueues(first_due, true));
+        ledger::forget_dbnum(dbnum);
     }
 }

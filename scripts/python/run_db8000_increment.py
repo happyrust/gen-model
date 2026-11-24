@@ -20,7 +20,13 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--from-sesno", type=int, required=True)
     result.add_argument("--to-sesno", type=int, required=True)
     result.add_argument("--dbnum", type=int, default=8000)
-    result.add_argument("--api", default="http://127.0.0.1:3000")
+    result.add_argument("--api", default="http://127.0.0.1:8022")
+    result.add_argument(
+        "--watermark-timeout",
+        type=float,
+        default=3600.0,
+        help="wait_for_watermark 的超时秒数；db8000 增量经常超过客户端默认的 120 秒",
+    )
     result.add_argument("--project", default="AMS")
     result.add_argument("--mdb", default="/ALL")
     result.add_argument("--namespace", default="ams")
@@ -74,7 +80,11 @@ def main() -> int:
         summary["preview"] = client.preview()
         if args.execute:
             summary["execute"] = client.execute([args.dbnum])
-            summary["watermark"] = client.wait_for_watermark(args.dbnum, args.to_sesno)
+            summary["watermark"] = client.wait_for_watermark(
+                args.dbnum,
+                args.to_sesno,
+                timeout=args.watermark_timeout,
+            )
     except BaseException as exc:
         failure = exc
         summary["error"] = f"{type(exc).__name__}: {exc}"

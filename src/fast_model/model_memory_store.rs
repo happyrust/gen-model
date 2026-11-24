@@ -31,6 +31,7 @@ use e3d_model::primitive_instance::PrimitiveMeshKey;
 use glam::DMat4;
 use serde::{Deserialize, Serialize};
 
+use crate::data_interface::projection_removal::RemovalAuthority;
 use crate::fast_model::e3d_model_service::ModelTarget;
 
 /// 一条记录落在哪个投影域里。
@@ -493,8 +494,16 @@ impl ScopeState {
                 bounds = Some(match bounds {
                     None => [min, max],
                     Some([cmin, cmax]) => [
-                        [cmin[0].min(min[0]), cmin[1].min(min[1]), cmin[2].min(min[2])],
-                        [cmax[0].max(max[0]), cmax[1].max(max[1]), cmax[2].max(max[2])],
+                        [
+                            cmin[0].min(min[0]),
+                            cmin[1].min(min[1]),
+                            cmin[2].min(min[2]),
+                        ],
+                        [
+                            cmax[0].max(max[0]),
+                            cmax[1].max(max[1]),
+                            cmax[2].max(max[2]),
+                        ],
                     ],
                 });
             }
@@ -506,7 +515,8 @@ impl ScopeState {
     }
 
     fn refresh_root_bounds(&mut self, packed_root: i64) {
-        if self.receipts.contains_key(&packed_root) || self.invalidated_roots.contains(&packed_root) {
+        if self.receipts.contains_key(&packed_root) || self.invalidated_roots.contains(&packed_root)
+        {
             let summary = self.compute_root_bounds(packed_root);
             self.root_bounds.insert(packed_root, summary);
         } else {
@@ -729,6 +739,15 @@ impl ScopeState {
         removed
     }
 
+    /// 只摘回执与 ACK、记录留着；摘之前有回执的记为已作废（仍算常驻根）。
+    fn invalidate_receipt(&mut self, root: RefNo) {
+        let packed = packed_refno(root);
+        if self.receipts.remove(&packed).is_some() {
+            self.invalidated_roots.insert(packed);
+        }
+        self.publication_acks.remove(&packed);
+    }
+
     /// 这枚 ACK 是不是 F3 的证据（ADR-073 F3；d-149 补丁 2026-09-22）：房间代号是本进程这一世写进
     /// `model_room_stray_generations` 的代号之一（`stray_generations_written`），而库上最近一次盖章
     /// （`stamped_room_generations`）不是这一代。`room_recompute::request_for_task` 靠「本进程写过的根 ACK 都在
@@ -831,6 +850,18 @@ impl ScopeState {
 pub struct ProjectedRootBounds {
     pub bounds: Option<[[f32; 3]; 2]>,
     pub has_invalid_bounds: bool,
+}
+
+/// 删几棵子树要结算的投影（[`ModelMemoryStore::subtree_closure`]）。根都是常驻的（有回执或已作废），
+/// 按打包 refno 升序（与 [`ModelMemoryStore::roots`] 同序）。
+#[derive(Debug, Clone, Default)]
+pub struct SubtreeClosure {
+    /// 祖先链经过任一子树根的记录，按 record_id 升序、去重（只删一棵时与 [`ModelMemoryStore::records_of_root`] 同一份）。
+    pub records: Vec<ProjectedGeometry>,
+    /// 整根落在子树里的根：子树根自己，以及记录的祖先链上排在子树根之前的根。名下一条不剩，退役。
+    pub removed_roots: Vec<RefNo>,
+    /// 子树根头上、与被删记录共有记录的根：只少了一部分，回执作废。已在 `removed_roots` 里的不重复列。
+    pub outer_roots: Vec<RefNo>,
 }
 
 /// 写后台控制器当前不收件，这一批投影原样退回。没有任何一部分被装进 overlay。
@@ -1013,6 +1044,7 @@ static STORE: OnceLock<ModelMemoryStore> = OnceLock::new();
 impl ModelMemoryStore {
     /// A restored projection has no complete deletion history. Until an exact
     /// room ACK, compare against the complete local membership baseline.
+    #[cfg(test)]
     pub(crate) fn room_baseline_known(&self, dbnum: u32) -> bool {
         self.read()
             .get(&ScopeKey::Current)
@@ -1074,21 +1106,6 @@ impl ModelMemoryStore {
             .unwrap_or_default()
     }
 
-    pub(crate) fn room_member_records(
-        &self,
-        dbnum: u32,
-        members: &BTreeSet<i64>,
-    ) -> Vec<ProjectedGeometry> {
-        let scopes = self.read();
-        let Some(state) = scopes.get(&ScopeKey::Current) else {
-            return Vec::new();
-        };
-        members
-            .iter()
-            .flat_map(|member| state.by_source.get(&(dbnum, *member)).into_iter().flatten())
-            .filter_map(|id| state.geometries.get(id).cloned())
-            .collect()
-    }
     /// Ref0 is not a dbnum. Resolve requested sources against the resident
     /// per-db indexes rather than guessing ownership or querying database geometry.
     pub(crate) fn room_records_for_members(
@@ -1114,6 +1131,7 @@ impl ModelMemoryStore {
             .filter_map(|id| state.geometries.get(id).cloned())
             .collect()
     }
+    #[cfg(test)]
     pub(crate) fn room_snapshot(
         &self,
         dbnum: u32,
@@ -1157,6 +1175,7 @@ impl ModelMemoryStore {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn ack_rooms(&self, dbnum: u32, epoch: u64) -> bool {
         let mut scopes = self.write();
         let Some(state) = scopes.get_mut(&ScopeKey::Current) else {
@@ -1298,7 +1317,8 @@ impl ModelMemoryStore {
     /// 不同。但这根的 ACK / 提交序号 / 失效标记要跟回执一起掉（2026-09-22 审核 D3）：此前只删记录与回执，
     /// `publication_acks` / `commit_ticks` 留下孤儿——逐出候选按 `receipts` 迭代，永远收不到它们，
     /// 随源上删根数累积（症状 `/health.model_cache.overlay.acks > roots`）。
-    pub fn evict_missing_root(&self, root: RefNo, expected_epoch: u64) -> bool {
+    #[cfg(test)]
+    pub(crate) fn evict_missing_root(&self, root: RefNo, expected_epoch: u64) -> bool {
         let dbnum = root.dbno();
         let mut scopes = self.write();
         let Some(state) = scopes.get_mut(&ProjectionScope::Current.key()) else {
@@ -1309,7 +1329,11 @@ impl ModelMemoryStore {
         }
         let ids = state.record_ids_under(root);
         for id in ids {
-            if state.geometries.get(&id).is_some_and(|row| row.dbnum == dbnum) {
+            if state
+                .geometries
+                .get(&id)
+                .is_some_and(|row| row.dbnum == dbnum)
+            {
                 state.remove(&id);
             }
         }
@@ -1378,7 +1402,9 @@ impl ModelMemoryStore {
             state.receipts.insert(packed, receipt);
             state.refresh_root_bounds(packed);
         }
-        state.root_bounds.retain(|packed, _| state.receipts.contains_key(packed) || state.invalidated_roots.contains(packed));
+        state.root_bounds.retain(|packed, _| {
+            state.receipts.contains_key(packed) || state.invalidated_roots.contains(packed)
+        });
         true
     }
 
@@ -1387,20 +1413,19 @@ impl ModelMemoryStore {
     /// observed before its database read. A concurrent generation commit wins and
     /// makes this load retry instead of allowing an older disk image to overwrite it.
     #[must_use = "a stale root load must be retried"]
-    #[cfg(test)]
-    fn restore_root(
+    pub(crate) fn restore_root(
         &self,
         root: RefNo,
         records: Vec<ProjectedGeometry>,
         receipt: RootReceipt,
         expected_epoch: u64,
-    ) -> bool {
+    ) -> Option<u64> {
         let dbnum = root.dbno();
         let packed = packed_refno(root);
         let mut scopes = self.write();
         let state = scopes.entry(ScopeKey::Current).or_default();
         if state.commit_epochs.get(&dbnum).copied().unwrap_or(0) != expected_epoch {
-            return false;
+            return None;
         }
 
         let loaded_ids = records
@@ -1430,7 +1455,7 @@ impl ModelMemoryStore {
         state.invalidated_roots.remove(&packed);
         state.receipts.insert(packed, receipt);
         state.refresh_root_bounds(packed);
-        true
+        Some(state.commit_epochs.get(&dbnum).copied().unwrap_or(0))
     }
 
     /// Drop one resident cache entry because the durable point lookup says it no
@@ -1456,7 +1481,11 @@ impl ModelMemoryStore {
     ///
     /// 调用时机归调用方守：每次发布之后、每次 durable ACK 记下之后（`model_write_behind`），且只在
     /// `store_mode().is_durable()` 下——嵌入 kv-mem 时 overlay 就是唯一一份。
-    pub fn enforce_root_limit(&self, limit: usize, room_membership_enabled: bool) -> OverlayEviction {
+    pub fn enforce_root_limit(
+        &self,
+        limit: usize,
+        room_membership_enabled: bool,
+    ) -> OverlayEviction {
         let mut scopes = self.write();
         let Some(state) = scopes.get_mut(&ScopeKey::Current) else {
             return OverlayEviction {
@@ -1485,7 +1514,7 @@ impl ModelMemoryStore {
     /// A whole-dbnum reinitialize invalidates the process projection immediately.
     /// The epoch bump also prevents an in-flight database snapshot from restoring
     /// the pre-wipe image after this point.
-    pub fn clear_dbnum(&self, dbnum: u32) {
+    pub(crate) fn clear_dbnum(&self, _authority: &RemovalAuthority, dbnum: u32) {
         let mut scopes = self.write();
         let state = scopes.entry(ProjectionScope::Current.key()).or_default();
         state.room_baselines.remove(&dbnum);
@@ -1616,6 +1645,7 @@ impl ModelMemoryStore {
 
     /// Immutable file view and its version from one read lock. Room consumers
     /// check this epoch again before committing their results.
+    #[cfg(test)]
     pub(crate) fn snapshot_dbnum(&self, dbnum: u32) -> (u64, Vec<ProjectedGeometry>) {
         let scopes = self.read();
         let Some(state) = scopes.get(&ScopeKey::Current) else {
@@ -1736,6 +1766,54 @@ impl ModelMemoryStore {
             .map(|packed| RefNo::new((packed >> 32) as u32, packed as u32))
     }
 
+    /// 删 `nodes` 这几棵子树要结算的投影：祖先链经过它们的记录，以及与这些记录有交集的常驻根。嵌套根靠
+    /// 祖先链共享记录，按链上的位置分两类：链由近到远，排在子树根之前（含子树根自己）的根整根落在子树里，
+    /// 之后的是头上的外层根。子树根自己常驻也算落在里面，哪怕名下一条记录都没有。
+    /// 一把读锁里按记录的祖先链反查，不逐根扫记录。
+    pub(crate) fn subtree_closure(
+        &self,
+        scope: ProjectionScope<'_>,
+        nodes: &[RefNo],
+    ) -> SubtreeClosure {
+        let scopes = self.read();
+        let Some(state) = scopes.get(&scope.key()) else {
+            return SubtreeClosure::default();
+        };
+        let resident = |packed: &i64| {
+            state.receipts.contains_key(packed) || state.invalidated_roots.contains(packed)
+        };
+        let mut records = BTreeMap::new();
+        let mut removed = BTreeSet::new();
+        let mut outer = BTreeSet::new();
+        for node in nodes {
+            let packed_node = packed_refno(*node);
+            if resident(&packed_node) {
+                removed.insert(packed_node);
+            }
+            for record_id in state.record_ids_under(*node) {
+                let Some(record) = state.geometries.get(&record_id) else {
+                    continue;
+                };
+                // 链里找不到子树根（索引与链对不上）就整条当外层：作废只摘回执，退役会把那根名下的记录全清掉。
+                let split = record
+                    .ancestors
+                    .iter()
+                    .position(|packed| *packed == packed_node)
+                    .map_or(0, |position| position + 1);
+                let (inside, above) = record.ancestors.split_at(split);
+                removed.extend(inside.iter().copied().filter(|packed| resident(packed)));
+                outer.extend(above.iter().copied().filter(|packed| resident(packed)));
+                records.entry(record_id).or_insert_with(|| record.clone());
+            }
+        }
+        let unpack = |packed: i64| RefNo::new((packed >> 32) as u32, packed as u32);
+        SubtreeClosure {
+            records: records.into_values().collect(),
+            outer_roots: outer.difference(&removed).copied().map(unpack).collect(),
+            removed_roots: removed.into_iter().map(unpack).collect(),
+        }
+    }
+
     /// Called only after source absence and output deletion have succeeded.
     pub fn forget_retired_root(&self, scope: ProjectionScope<'_>, root: RefNo) {
         if let Some(state) = self.write().get_mut(&scope.key()) {
@@ -1751,12 +1829,37 @@ impl ModelMemoryStore {
     /// 删掉一根的进程内投影：记录与回执同一把写锁。记录已经没了也要摘回执。
     ///
     /// 返回摘掉的记录数。没有这个投影域时是 0。
+    #[cfg(test)]
     pub(crate) fn retire_deleted_root(&self, scope: ProjectionScope<'_>, root: RefNo) -> usize {
         let mut scopes = self.write();
         let Some(state) = scopes.get_mut(&scope.key()) else {
             return 0;
         };
         state.retire_deleted_root(root)
+    }
+
+    /// 一次删除的结算（[`Self::subtree_closure`] 分好的两类根），同一把写锁：`removed` 整根退役——记录、回执、
+    /// 作废标记、点集、包围盒、提交序号一起摘，记录已经没了也要摘回执；`outer` 只作废回执（同
+    /// [`Self::invalidate_receipt`]），剩下的记录照旧可显示。返回退役时摘掉的记录数。
+    pub(crate) fn retire_roots(
+        &self,
+        _authority: &RemovalAuthority,
+        scope: ProjectionScope<'_>,
+        removed: &[RefNo],
+        outer: &[RefNo],
+    ) -> usize {
+        let mut scopes = self.write();
+        let Some(state) = scopes.get_mut(&scope.key()) else {
+            return 0;
+        };
+        let retired = removed
+            .iter()
+            .map(|root| state.retire_deleted_root(*root))
+            .sum();
+        for root in outer {
+            state.invalidate_receipt(*root);
+        }
+        retired
     }
 
     /// 这根最近一次整根提交带来的路由成员 P 点集（`pe_ptset` 行的来源）。`None` = 本进程这一世没有带着点集提交过
@@ -1785,6 +1888,25 @@ impl ModelMemoryStore {
                 .cloned()
         };
         receipt
+    }
+
+    /// 一批根各自的回执生成会话（没有回执为 `None`），与 `roots` 逐项对应。一把读锁、不复制回执：
+    /// 节点模型状态（ADR-099）与 `/model/generate` 回执的逐根会话按根数调它，一个 SITE 下可以有几千根，
+    /// 而回执上还挂着模型目标和（落库确认之前的）房间边，逐根 [`Self::receipt`] 复制不起。
+    pub fn receipt_sesnos(&self, scope: ProjectionScope<'_>, roots: &[RefNo]) -> Vec<Option<u32>> {
+        let scopes = self.read();
+        let Some(state) = scopes.get(&scope.key()) else {
+            return vec![None; roots.len()];
+        };
+        roots
+            .iter()
+            .map(|root| {
+                state
+                    .receipts
+                    .get(&packed_refno(*root))
+                    .map(|receipt| receipt.source_sesno)
+            })
+            .collect()
     }
 
     pub fn publication_ack(
@@ -1850,19 +1972,13 @@ impl ModelMemoryStore {
     }
 
     /// Current-memory roots of one database whose exact receipt has not yet
-    /// been acknowledged by the durable store. This is the write-behind
-    /// pipeline's reconciliation set; it never reads or hydrates RocksDB.
-    pub fn pending_roots_of_dbnum(&self, dbnum: u32) -> Vec<RefNo> {
+    /// been acknowledged by the durable store. Never reads or hydrates RocksDB.
+    #[cfg(test)]
+    pub(crate) fn pending_roots_of_dbnum(&self, dbnum: u32) -> Vec<RefNo> {
         self.roots(ProjectionScope::Current)
             .into_iter()
             .filter(|root| root.dbno() == dbnum && self.root_needs_persist(*root))
             .collect()
-    }
-
-    pub fn invalidate_publication_ack(&self, scope: ProjectionScope<'_>, root: RefNo) {
-        if let Some(state) = self.write().get_mut(&scope.key()) {
-            state.publication_acks.remove(&packed_refno(root));
-        }
     }
 
     /// Remove only the publication marker for a root while retaining its
@@ -1871,20 +1987,16 @@ impl ModelMemoryStore {
     /// must retry publication instead of treating the in-memory rows as done.
     pub fn invalidate_receipt(&self, scope: ProjectionScope<'_>, root: RefNo) {
         if let Some(state) = self.write().get_mut(&scope.key()) {
-            if state.receipts.contains_key(&packed_refno(root)) {
-                state.invalidated_roots.insert(packed_refno(root));
-            }
-            state.receipts.remove(&packed_refno(root));
-            state.publication_acks.remove(&packed_refno(root));
+            state.invalidate_receipt(root);
         }
     }
 
     /// Invalidate every publication marker in a projection scope without
-    /// discarding the records that are still safe to display.  A source
-    /// snapshot swap uses this as a cheap global fence: the next `ensure`
+    /// discarding the records that are still safe to display: the next `ensure`
     /// must compare against and publish from the new epoch before it can call
     /// the projection current again.
-    pub fn invalidate_all_receipts(&self, scope: ProjectionScope<'_>) -> usize {
+    #[cfg(test)]
+    pub(crate) fn invalidate_all_receipts(&self, scope: ProjectionScope<'_>) -> usize {
         let mut scopes = self.write();
         let Some(state) = scopes.get_mut(&scope.key()) else {
             return 0;
@@ -2040,12 +2152,7 @@ mod tests {
         let upserts = (0..9u32)
             .map(|index| {
                 let source = RefNo::new(24384, 26313 + index);
-                record(
-                    &format!("24384_{}", 26313 + index),
-                    source,
-                    root,
-                    8000,
-                )
+                record(&format!("24384_{}", 26313 + index), source, root, 8000)
             })
             .collect::<Vec<_>>();
         let sibling = record("24384_9", RefNo::new(24384, 9), other, 8000);
@@ -2086,13 +2193,20 @@ mod tests {
 
         assert_eq!(store.retire_deleted_root(ProjectionScope::Current, root), 0);
         assert!(store.receipt(ProjectionScope::Current, root).is_none());
-        assert!(store.root_snapshot(ProjectionScope::Current, root).is_none());
+        assert!(
+            store
+                .root_snapshot(ProjectionScope::Current, root)
+                .is_none()
+        );
         assert_eq!(
             store.retire_deleted_root(ProjectionScope::Current, root),
             0,
             "a second delete is a no-op"
         );
-        assert_eq!(store.records_of_root(ProjectionScope::Current, other).len(), 1);
+        assert_eq!(
+            store.records_of_root(ProjectionScope::Current, other).len(),
+            1
+        );
         assert!(store.receipt(ProjectionScope::Current, other).is_some());
 
         let again = (0..9u32)
@@ -2114,9 +2228,20 @@ mod tests {
             }],
         );
         assert_eq!(store.retire_deleted_root(ProjectionScope::Current, root), 9);
-        assert!(store.root_snapshot(ProjectionScope::Current, root).is_none());
-        assert!(store.records_of_root(ProjectionScope::Current, root).is_empty());
-        assert_eq!(store.records_of_root(ProjectionScope::Current, other).len(), 1);
+        assert!(
+            store
+                .root_snapshot(ProjectionScope::Current, root)
+                .is_none()
+        );
+        assert!(
+            store
+                .records_of_root(ProjectionScope::Current, root)
+                .is_empty()
+        );
+        assert_eq!(
+            store.records_of_root(ProjectionScope::Current, other).len(),
+            1
+        );
     }
 
     /// `Current` 里某个库、盒与给定任一盒相交的记录的构件（打包 refno）。替代 2026-09-22 删掉的每库房间
@@ -2134,7 +2259,11 @@ mod tests {
             .records(ProjectionScope::Current)
             .iter()
             .filter(|record| record.dbnum == dbnum)
-            .filter(|record| bounds.iter().any(|probe| intersects(&record.world_bounds, probe)))
+            .filter(|record| {
+                bounds
+                    .iter()
+                    .any(|probe| intersects(&record.world_bounds, probe))
+            })
             .map(|record| packed_refno(record.source_refno))
             .collect()
     }
@@ -2727,7 +2856,7 @@ mod tests {
         );
 
         store.record_publication_ack(ProjectionScope::Current, root, ack);
-        store.clear_dbnum(7997);
+        store.clear_dbnum(&RemovalAuthority::for_tests(), 7997);
         assert!(
             store
                 .publication_ack(ProjectionScope::Current, root)
@@ -2741,13 +2870,22 @@ mod tests {
         let root = RefNo::new(24384, 1);
         let other = RefNo::new(24384, 2);
         assert_eq!(root.dbno(), 8000);
-        let receipt = RootReceipt { source_sesno: 1, model_target: None,
-            manifest_hash: "test".into(), geometry_count: 1, published_via: "regen".into(), room: None };
+        let receipt = RootReceipt {
+            source_sesno: 1,
+            model_target: None,
+            manifest_hash: "test".into(),
+            geometry_count: 1,
+            published_via: "regen".into(),
+            room: None,
+        };
         let commit = ProjectionCommit {
-            upserts: vec![record("deleted", root, root, 8000),
+            upserts: vec![
+                record("deleted", root, root, 8000),
                 record("same-db-survivor", other, other, 8000),
-                record("other-db-survivor", root, root, 7997)],
-            receipt: Some((root, receipt)), ..Default::default()
+                record("other-db-survivor", root, root, 7997),
+            ],
+            receipt: Some((root, receipt)),
+            ..Default::default()
         };
         store.commit(ProjectionScope::Current, vec![commit.clone()]);
         store.commit(ProjectionScope::Historical("before"), vec![commit]);
@@ -2755,8 +2893,14 @@ mod tests {
         let epoch = store.commit_epoch(8000);
         assert!(store.evict_missing_root(root, epoch));
         assert_eq!(store.current_counts(), (2, 0));
-        assert_eq!(store.records_of_root(ProjectionScope::Current, other).len(), 1);
-        assert_eq!(store.records(ProjectionScope::Historical("before")).len(), 3);
+        assert_eq!(
+            store.records_of_root(ProjectionScope::Current, other).len(),
+            1
+        );
+        assert_eq!(
+            store.records(ProjectionScope::Historical("before")).len(),
+            3
+        );
         assert_eq!(store.commit_epoch(7997), other_epoch);
         assert!(store.commit_epoch(8000) > epoch);
         let epoch = store.commit_epoch(8000);
@@ -2768,9 +2912,15 @@ mod tests {
     fn missing_root_eviction_rejects_a_concurrent_publication() {
         let store = store();
         let root = RefNo::new(24384, 1);
-        let put = || store.commit(ProjectionScope::Current, vec![ProjectionCommit {
-            upserts: vec![record("model", root, root, 8000)], ..Default::default()
-        }]);
+        let put = || {
+            store.commit(
+                ProjectionScope::Current,
+                vec![ProjectionCommit {
+                    upserts: vec![record("model", root, root, 8000)],
+                    ..Default::default()
+                }],
+            )
+        };
         put();
         let epoch = store.commit_epoch(8000);
         put();
@@ -2907,7 +3057,7 @@ mod tests {
         assert!(store.receipt(ProjectionScope::Current, root_a).is_some());
         let epoch = store.commit_epoch(7997);
 
-        store.clear_dbnum(7997);
+        store.clear_dbnum(&RemovalAuthority::for_tests(), 7997);
 
         assert!(store.commit_epoch(7997) > epoch);
         assert!(
@@ -2959,7 +3109,8 @@ mod tests {
         );
         assert!(members_intersecting(&store, 7997, &[original.world_bounds]).is_empty());
         assert!(
-            members_intersecting(&store, 7997, &[moved.world_bounds]).contains(&packed_refno(member))
+            members_intersecting(&store, 7997, &[moved.world_bounds])
+                .contains(&packed_refno(member))
         );
         store.commit(
             ProjectionScope::Current,
@@ -3547,6 +3698,31 @@ mod tests {
         receipt
     }
 
+    /// ADR-099：一批根的回执会话与输入逐项对应；没有回执、回执被作废的根是 `None`；别的投影域里的回执不算。
+    #[test]
+    fn receipt_sesnos_answer_each_root_in_order_and_only_for_live_receipts() {
+        let store = store();
+        let generated = RefNo::new(7997, 11);
+        let never = RefNo::new(7997, 12);
+        let invalidated = RefNo::new(7997, 13);
+        commit_root(&store, generated, "g");
+        commit_root(&store, invalidated, "i");
+        store.invalidate_receipt(ProjectionScope::Current, invalidated);
+
+        assert_eq!(
+            store.receipt_sesnos(
+                ProjectionScope::Current,
+                &[never, generated, invalidated, generated]
+            ),
+            vec![None, Some(42), None, Some(42)]
+        );
+        assert_eq!(
+            store.receipt_sesnos(ProjectionScope::Historical("7997_11@42"), &[generated]),
+            vec![None]
+        );
+        assert!(store.receipt_sesnos(ProjectionScope::Current, &[]).is_empty());
+    }
+
     /// ADR-086 D1：拿一个不是生成根的祖先来问，展成投影里它名下盖过章的根（按打包 refno 升序）；
     /// 祖先自己就是根时只有它自己；名下一根都没有就是空——`/model/records` 据此回 200 空而不是 409。
     #[test]
@@ -3581,9 +3757,11 @@ mod tests {
             store.receipt_roots_under(ProjectionScope::Current, bran_a),
             vec![bran_a]
         );
-        assert!(store
-            .receipt_roots_under(ProjectionScope::Current, RefNo::new(7997, 99))
-            .is_empty());
+        assert!(
+            store
+                .receipt_roots_under(ProjectionScope::Current, RefNo::new(7997, 99))
+                .is_empty()
+        );
         // 根以下的节点：顺着它名下记录的祖先链找到头上盖过章的根；根自己、没记录的节点都不算。
         assert_eq!(
             store.receipt_root_above(ProjectionScope::Current, RefNo::new(7997, 1011)),
@@ -3840,7 +4018,11 @@ mod tests {
         // 房间开关关着盖章（`Cleared`）：没有库上那一代可比，只看 stray 集合——仍是证据。
         store.note_room_generation_stamped(7997, None);
         let cleared = store.enforce_root_limit(1, false);
-        assert_eq!((cleared.evicted, cleared.resident_after), (0, 2), "{cleared:?}");
+        assert_eq!(
+            (cleared.evicted, cleared.resident_after),
+            (0, 2),
+            "{cleared:?}"
+        );
 
         // 库上盖到 g2：这一代的边就是库上的边，ACK 不再是证据——最旧的 evidence_a 出，收到上限。
         store.note_room_generation_stamped(7997, Some("g2"));
@@ -3972,17 +4154,31 @@ mod tests {
             },
             "{outcome:?}"
         );
-        assert!(store.receipt(ProjectionScope::Current, owed).is_some(), "欠房间边的根留着");
-        assert!(store.receipt(ProjectionScope::Current, with_rooms).is_none());
+        assert!(
+            store.receipt(ProjectionScope::Current, owed).is_some(),
+            "欠房间边的根留着"
+        );
+        assert!(
+            store
+                .receipt(ProjectionScope::Current, with_rooms)
+                .is_none()
+        );
 
         commit_root(&store, RefNo::new(7997, 3), "third");
         let stuck = store.enforce_root_limit(1, true);
         assert_eq!((stuck.evicted, stuck.resident_after), (0, 2), "{stuck:?}");
-        assert!(stuck.still_over_limit(), "owed 不进候选、third 没 ACK：收不下去");
+        assert!(
+            stuck.still_over_limit(),
+            "owed 不进候选、third 没 ACK：收不下去"
+        );
 
         // 开关关着：房间边没人问，owed 就是一根普通的已落盘根——按提交序出。
         let released = store.enforce_root_limit(1, false);
-        assert_eq!((released.evicted, released.resident_after), (1, 1), "{released:?}");
+        assert_eq!(
+            (released.evicted, released.resident_after),
+            (1, 1),
+            "{released:?}"
+        );
         assert!(store.receipt(ProjectionScope::Current, owed).is_none());
         assert_eq!(store.overlay_evictions_total(), 2);
     }
@@ -4018,8 +4214,16 @@ mod tests {
             (1, 1, 1),
             "ACK 跟回执一起走，不留孤儿: {after:?}"
         );
-        assert!(store.publication_ack(ProjectionScope::Current, gone).is_none());
-        assert!(store.publication_ack(ProjectionScope::Current, kept).is_some());
+        assert!(
+            store
+                .publication_ack(ProjectionScope::Current, gone)
+                .is_none()
+        );
+        assert!(
+            store
+                .publication_ack(ProjectionScope::Current, kept)
+                .is_some()
+        );
         {
             let scopes = store.read();
             let state = scopes.get(&ScopeKey::Current).expect("current scope");
@@ -4043,7 +4247,11 @@ mod tests {
         // 只剩 kept 一根、上限 1：数的是回执，不逐——孤儿不会把 resident_before 数错。
         let outcome = store.enforce_root_limit(1, false);
         assert_eq!(
-            (outcome.resident_before, outcome.evicted, outcome.resident_after),
+            (
+                outcome.resident_before,
+                outcome.evicted,
+                outcome.resident_after
+            ),
             (1, 0, 1),
             "{outcome:?}"
         );
@@ -4218,7 +4426,7 @@ mod tests {
         assert_eq!(with_more.records, 3);
         assert!(with_more.approx_bytes > with_ack.approx_bytes);
 
-        store.clear_dbnum(7997);
+        store.clear_dbnum(&RemovalAuthority::for_tests(), 7997);
         let cleared = store.overlay_footprint();
         assert_eq!(
             (
@@ -4334,7 +4542,11 @@ mod tests {
         assert_eq!(
             scopes
                 .iter()
-                .map(|scope| (scope.snapshot_key.as_str(), scope.footprint.records, scope.footprint.roots))
+                .map(|scope| (
+                    scope.snapshot_key.as_str(),
+                    scope.footprint.records,
+                    scope.footprint.roots
+                ))
                 .collect::<Vec<_>>(),
             vec![("a@1", 2, 1), ("b@2", 1, 0)],
             "按键升序、Current 不在里面: {scopes:?}"
@@ -4514,7 +4726,7 @@ mod tests {
             ProjectionScope::Current,
             vec![whole_root("v5", Some(vec![set(5)]))],
         );
-        store.clear_dbnum(7997);
+        store.clear_dbnum(&RemovalAuthority::for_tests(), 7997);
         assert!(
             store
                 .point_sets_of_root(ProjectionScope::Current, root)

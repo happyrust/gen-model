@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     一键产出 AMS 本地运行包（程序 + Web；不带 workspace\）。
 
@@ -16,6 +16,9 @@
           schema\e3d210|e3d31\         e3d_version 选择的 attlib / *vir.dat（未配置默认 e3d210）
           DbOption.toml                不带本机路径的出厂配置
           .first-run-pending           首跑哨兵，向导「完成」时删除
+          tools\gen_ams.exe            RVM 比对页：生成我们的 RVM
+          tools\rvm_compare.exe        RVM 比对页：和 E3D 导出的 RVM 对拍
+          scripts\e3d\                 run_ams_c_entrymacro.bat、launch_detached.ps1（des.exe -tty）
           Start-AMS.ps1 / .cmd         通过 -Workspace / AMS_WORKSPACE 指向外部运行环境
           Start-Surreal.ps1            用包根 bin\surreal.exe 起一台本地 rocksdb 库
           Rollback.ps1
@@ -63,10 +66,12 @@
     适合后端单独发版，避免把 plant-ui 工作树中的未提交改动夹进同一版本号。
 
 .PARAMETER BuildId
-    本次后端二进制的唯一构建号。正常构建默认生成
-    <Cargo版本>+release.<UTC时间戳>.g<提交>[.dirty]，写入 EXE ProductVersion、
+    本次后端二进制的唯一构建号。正常构建默认生成与 build.rs 缺省同形的
+    <Cargo版本>+g<提交12位>.<构建Unix秒>[.dirty]，写入 EXE ProductVersion、
     version --json 与 release.json；默认 ZIP 文件名也带这个构建号，禁止同一 Cargo
     版本的后续包覆盖前一份 patch 基线。-SkipBuild 时必须沿用源 EXE 自报的构建号。
+    部署面板（网页「对比本地包」、代理的路径对比与单服务升级）只认这个形状，
+    别的形状在面板上是「未识别版本号」「未知版本」。
 
 .PARAMETER SkipSmoke
     跳过冒烟门，产物标「未冒烟（-SkipSmoke）」。
@@ -290,7 +295,6 @@ if ($SkipBuild) {
 else {
     $buildEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     if (-not $BuildId) {
-        $stamp = [DateTimeOffset]::UtcNow.ToString('yyyyMMddHHmmss')
         $gitCommit = ((& git -C $RepoRoot rev-parse --short=12 HEAD 2>$null) -join '').Trim()
         if ($LASTEXITCODE -ne 0 -or -not $gitCommit) {
             throw "无法读取 git 提交，不能生成可追溯的发布构建号"
@@ -300,7 +304,7 @@ else {
             throw "无法读取 git 工作树状态，不能判断发布构建是否 dirty"
         }
         $dirtySuffix = if ($gitStatus.Count -gt 0) { '.dirty' } else { '' }
-        $BuildId = "$BackendVersion+release.$stamp.g$gitCommit$dirtySuffix"
+        $BuildId = "$BackendVersion+g$gitCommit.$buildEpoch$dirtySuffix"
     }
 }
 $BuildId = $BuildId.Trim()
@@ -311,6 +315,9 @@ if (-not $BuildId.StartsWith("$BackendVersion+", [StringComparison]::Ordinal)) {
     else {
         throw "构建号必须以 Cargo 版本加 '+' 开头：期望 $BackendVersion+...，实际 $BuildId"
     }
+}
+if ($BuildId -notmatch '^\d+\.\d+\.\d+\+g[0-9a-f]+(\.[0-9]+)*(\.dirty)?$') {
+    Write-Warn2 "构建号 $BuildId 不是 <版本>+g<提交>.<Unix秒>[.dirty] 形状：部署面板认不出这个后端（对比本地包显示「未识别版本号」，路径对比显示「未知版本」）"
 }
 
 # 只剩这一档：workspace\ 不再进包，runtime-workspace / full 两档随两个开关一起退役。
@@ -466,10 +473,7 @@ if ([string]$backendBuildInfo.build_id -ne [string]$BuildId) {
     throw "后端构建号与发布名不一致：期望 $BuildId，EXE 自报 $($backendBuildInfo.build_id)"
 }
 Write-Step "后端构建身份：$($backendBuildInfo.build_id)"
-# 配置向导页的磁盘副本（exe 内嵌版兜底；磁盘版便于现场热替换——与 ops.html 同一套逻辑）
-$setupHtml = Join-Path $RepoRoot 'web\setup.html'
-if (Test-Path -LiteralPath $setupHtml) { Copy-Item -LiteralPath $setupHtml -Destination (Join-Path $webStage 'setup.html') -Force }
-else { Write-Warn2 "缺 $setupHtml —— 包内只有 exe 内嵌的向导页副本" }
+# 旧内嵌向导页 gen-model/web 已淘汰，由 deploy-dash 与 setup API 承担。
 # 浏览器包必须以当前页面 origin 为服务地址，不能把打包机的 127.0.0.1:9099/8022
 # 烘进发给别人的 ZIP。即使 -SkipBuild 复用旧 Web，也用前端仓当前入口覆盖。
 $browserIndex = Join-Path $PlantUiRoot 'web\public\index.html'
@@ -575,6 +579,96 @@ if ((Get-Sha256Compat $SurrealExe) -ne
     throw "surreal.exe 复制后校验失败：$packagedSurrealExe"
 }
 Write-Step "SurrealDB 二进制已就绪：$packagedSurrealExe / $surrealVersion"
+
+# RVM 比对页要的两只工具和 E3D 启动脚本。SkipBuild 从源包 tools\ 拷，拷不到只警告；
+# 正常构建则编 e3d-model 的 gen_ams / rvm_compare（它不在 gen-model 的 workspace 里）。
+$toolStage = Join-Path $stage 'tools'
+New-Item -ItemType Directory -Force $toolStage | Out-Null
+$e3dScriptStage = Join-Path $stage 'scripts\e3d'
+New-Item -ItemType Directory -Force $e3dScriptStage | Out-Null
+foreach ($scriptName in 'run_ams_c_entrymacro.bat', 'launch_detached.ps1') {
+    $scriptSource = Join-Path $RepoRoot "scripts\e3d\$scriptName"
+    if (-not (Test-Path -LiteralPath $scriptSource -PathType Leaf)) {
+        throw "缺 E3D 启动脚本：$scriptSource"
+    }
+    Copy-Item -LiteralPath $scriptSource -Destination (Join-Path $e3dScriptStage $scriptName) -Force
+}
+function Copy-RvmTool([string]$FileName, [string]$BuiltPath) {
+    $dest = Join-Path $toolStage $FileName
+    if (-not (Test-Path -LiteralPath $BuiltPath -PathType Leaf)) { return $false }
+    Copy-Item -LiteralPath $BuiltPath -Destination $dest -Force
+    return $true
+}
+if ($SkipBuild) {
+    foreach ($fileName in 'gen_ams.exe', 'rvm_compare.exe') {
+        $fromPackage = Join-Path $SourcePackage "tools\$fileName"
+        if (Copy-RvmTool $fileName $fromPackage) {
+            Write-Step "沿用源包工具：$fromPackage"
+        } else {
+            Write-Warn2 "源包没有 tools\$fileName，这次离线包的 RVM 比对页找不到它"
+        }
+    }
+} else {
+    $e3dModelManifest = Join-Path (Split-Path -Parent $RepoRoot) 'vendor\e3d-model\Cargo.toml'
+    if (-not (Test-Path -LiteralPath $e3dModelManifest -PathType Leaf)) {
+        throw "找不到 e3d-model：$e3dModelManifest"
+    }
+    Write-Step "构建 gen_ams / rvm_compare（$e3dModelManifest）"
+    Push-Location (Split-Path -Parent $e3dModelManifest)
+    try {
+        if ($BackendTargetDir) { $env:CARGO_TARGET_DIR = $BackendTargetDir }
+        cargo build --release --bin gen_ams --bin rvm_compare --manifest-path $e3dModelManifest
+        if ($LASTEXITCODE) { throw "gen_ams / rvm_compare 构建失败（exit $LASTEXITCODE）" }
+    } finally {
+        Pop-Location
+    }
+    $toolTarget = if ($BackendTargetDir) { $BackendTargetDir } elseif ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path (Split-Path -Parent $e3dModelManifest) 'target' }
+    foreach ($fileName in 'gen_ams.exe', 'rvm_compare.exe') {
+        $built = Join-Path $toolTarget "release\$fileName"
+        $fallback = Join-Path 'D:\Rust\target\release' $fileName
+        if (-not (Copy-RvmTool $fileName $built) -and -not (Copy-RvmTool $fileName $fallback)) {
+            throw "构建后找不到 $built"
+        }
+    }
+    Write-Step "RVM 比对工具已放进 tools\"
+}
+
+# VC++ 2015-2022 运行时随包（GitHub #115）：目标机可能没装新版 Redist——Win2012R2 自带的
+# MSVCP140 14.0.24215 会在模型生成阶段 0xC0000005（实测 fault offset 0x18c34）。exe 同目录
+# 优先于 System32 加载，副本放包根（aios-database.exe）；tools\ 目录若已存在也各补一份
+# （gen_ams / rvm_compare 同为 MSVC Rust 二进制）。只在 x64 打包机上拷：别的架构 System32
+# 里是别的架构 DLL，放进去反而让 x64 exe 起不来。
+$vcRuntimeDlls = @(
+    'concrt140.dll', 'msvcp140.dll', 'msvcp140_1.dll', 'msvcp140_2.dll',
+    'msvcp140_atomic_wait.dll', 'msvcp140_codecvt_ids.dll',
+    'vcruntime140.dll', 'vcruntime140_1.dll', 'vcruntime140_threads.dll'
+)
+if ($env:PROCESSOR_ARCHITECTURE -eq 'AMD64') {
+    $system32 = Join-Path $env:SystemRoot 'System32'
+    $vcRuntimeDirs = @($stage)
+    $vcToolsDir = Join-Path $stage 'tools'
+    if (Test-Path -LiteralPath $vcToolsDir -PathType Container) { $vcRuntimeDirs += $vcToolsDir }
+    $vcCopied = 0
+    foreach ($dll in $vcRuntimeDlls) {
+        $src = Join-Path $system32 $dll
+        if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
+            Write-Warn2 "System32 缺 $dll，这份不进包（目标机需自备对应 Redist）"
+            continue
+        }
+        foreach ($dir in $vcRuntimeDirs) {
+            $dst = Join-Path $dir $dll
+            Copy-Item -LiteralPath $src -Destination $dst -Force
+            if ((Get-Sha256Compat $src) -ne (Get-Sha256Compat $dst)) {
+                throw "VC++ 运行时复制后校验失败：$dll -> $dir"
+            }
+        }
+        $vcCopied++
+    }
+    Write-Step "VC++ 运行时已随包：$vcCopied 个 DLL × $($vcRuntimeDirs.Count) 处"
+}
+else {
+    Write-Warn2 "打包机架构 $env:PROCESSOR_ARCHITECTURE 不是 x64，跳过 VC++ 运行时打包（目标机需自备 Redist）"
+}
 
 # ── 4. 生成包内脚本与文档 ────────────────────────────────────────────────────
 Write-Step "生成 Start-AMS / Rollback / Start-Surreal / README / CHANGELOG"
@@ -715,13 +809,11 @@ if ($existing) {
     $env:PLANT_UI_WEB_ROOT = Join-Path $root 'web'
     $env:PLANT_ASSET_ROOT = Join-Path $Workspace 'assets'
     $env:AIOS_E3D_SCHEMA_ROOT = Join-Path $root 'schema'
-    # 房间归属默认开（服务缺键即 true，DbOption.toml 也是 true）：AIOS_ROOM_MEMBERSHIP /
-    # AIOS_SKIP_STARTUP_ROOM_BUILD 是「压配置」的一次性覆盖，调用方环境里漏进来会让服务
-    # 静默降级——/health 报 room_membership=false、房间边一条不写。部署包清掉这两个临时
-    # 开关，让配置说了算；要关请在 DbOption.toml 里关。AIOS_SPATIAL_COMPUTE 是能力开关
-    # （机器算不了房间时的主动降级），不动。
+    # 房间归属与空间计算现已恒开：AIOS_ROOM_MEMBERSHIP / AIOS_SKIP_STARTUP_ROOM_BUILD /
+    # AIOS_SPATIAL_COMPUTE 均已退役，部署包启动前清掉这些遗留环境变量，避免残留触发退役告警。
     Remove-Item Env:AIOS_ROOM_MEMBERSHIP -ErrorAction SilentlyContinue
     Remove-Item Env:AIOS_SKIP_STARTUP_ROOM_BUILD -ErrorAction SilentlyContinue
+    Remove-Item Env:AIOS_SPATIAL_COMPUTE -ErrorAction SilentlyContinue
     # 服务不拉库（ADR-074 D2）：本机那台库由上面那段起，这里不再递 AIOS_SURREAL_EXE。
     # 介质随环境变量 AIOS_STORE_MODE 进服务（cmd → 服务两层都继承）；日志里点一句，免得对着配置猜。
     # 上面已经保证它非空（不给 -StoreMode 时按文件 store_mode 或回填 rocksdb），所以这里打出来的
@@ -861,6 +953,7 @@ $firstRunNote
 
 ## 包内布局（一体化，解压即跑）
 - ``aios-database.exe`` —— 后端服务（gen-model $BackendVersion）
+- ``msvcp140*.dll`` / ``vcruntime140*.dll`` / ``concrt140.dll`` —— VC++ 2015-2022 运行时；目标机没装 Redist（如 Win2012R2 自带旧版会 0xC0000005）也能跑，``tools\`` 下另有一份给 gen_ams / rvm_compare
 - ``web\`` —— plant-ui $WebVersion 的 Web 静态资源（wasm + 字体 + 贴图）
 - ``resource\surreal\`` —— 与后端同版的数据库函数脚本；直接启动时不可缺（``Start-AMS.ps1 -Workspace`` 指向外部目录时，起服务前会把它整目录放进那个工作区）
 - ``schema\e3d210|e3d31\`` —— ``e3d_version`` 选用的 attlib / *vir.dat；未配置时默认 e3d210
@@ -1072,8 +1165,8 @@ function Invoke-Smoke {
     return $result
 }
 
-# 冒烟第二腿（计划 2026-09-09 向导 §7）：出厂配置 + 哨兵起服务，考「设置模式」面——
-# /api/v1/health 报 mode=setup、/setup.html 200 且含向导标记。这一腿不连库、不扫描，几秒就完。
+# 冒烟第二腿（计划 2026-09-09 向导 §7）：出厂配置起服务，考「设置模式」面——
+# /api/v1/health 报 mode=setup、/api/v1/setup/state 200。这一腿不连库、不扫描，几秒就完。
 function Invoke-SetupSmoke {
     $exe = Join-Path $stage 'aios-database.exe'
     $listener = Get-NetTCPConnection -LocalPort $SmokeHttpPort -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -1110,9 +1203,9 @@ function Invoke-SetupSmoke {
             if ($proc.HasExited) { $result.reason = "backend exited $($proc.ExitCode)"; break }
             try {
                 $h = Invoke-WebRequest -Uri "http://127.0.0.1:$SmokeHttpPort/api/v1/health" -UseBasicParsing -TimeoutSec 3
-                $p = Invoke-WebRequest -Uri "http://127.0.0.1:$SmokeHttpPort/setup.html" -UseBasicParsing -TimeoutSec 3
-                if ($h.StatusCode -eq 200 -and $h.Content.Contains('"mode":"setup"') -and $p.Content.Contains('ams-setup-wizard')) {
-                    $result.status = 'passed'; $result.reason = 'health mode=setup + /setup.html 含向导标记'; break
+                $s = Invoke-WebRequest -Uri "http://127.0.0.1:$SmokeHttpPort/api/v1/setup/state" -UseBasicParsing -TimeoutSec 3
+                if ($h.StatusCode -eq 200 -and $h.Content.Contains('"mode":"setup"') -and $s.StatusCode -eq 200 -and $s.Content.Contains('"mode":"setup"')) {
+                    $result.status = 'passed'; $result.reason = 'health + /api/v1/setup/state 均报 mode=setup'; break
                 }
                 if ($h.StatusCode -eq 200 -and -not $h.Content.Contains('"mode":"setup"')) {
                     $result.reason = '起来了但不在设置模式（出厂配置该判「配置无效」）'; break

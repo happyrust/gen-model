@@ -6,16 +6,17 @@
 //! request performs generation.
 
 use aios_core::{RefnoEnum, SUL_DB};
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 use crate::data_interface::generation_root::{
     configured_delivery_unit_types, is_coarse_hierarchy_noun, resolve_live_element_generation_root,
 };
 use crate::data_interface::manual_update::{generate_unit_model, generation_root_lock};
+use crate::data_interface::mesh_purge::{self, ClearGeometry, MeshPurgeReport};
 use crate::data_interface::model_coverage::{
     generation_root_cache_current, generation_roots_cache_current,
 };
-use crate::data_interface::mesh_purge::{self, ClearGeometry, MeshPurgeReport};
 use crate::data_interface::model_scope_regen;
 use crate::data_interface::room_read_through::SessionRule;
 use crate::data_interface::tidb_manager::AiosDBManager;
@@ -55,6 +56,10 @@ pub struct OnDemandModelResult {
     /// 本次确实执行生成的生成根数。
     #[serde(default)]
     pub generated_root_count: usize,
+    /// 本次实际跑过生成的根（`AlreadyAvailable` 不在里面）。不进 HTTP JSON：
+    /// 响应形状保持原契约，只给返回前的落盘确认用。
+    #[serde(skip)]
+    pub generated_root_refnos: Vec<String>,
     /// 本次范围里报错被跳过的生成根数。范围生成逐根记错、其余根照常跑完（不再首错中止整片），
     /// 客户端拿 `failed_root_count > 0` 以 `force = false` 重发同一范围补齐缺口。
     #[serde(default)]
@@ -97,10 +102,10 @@ impl AiosDBManager {
     /// - 读透形态：同上，另把同一笔删除渲成墓碑进 mirror spool（它的持久面）；
     /// - 摄入形态走 [`Self::delete_model_subtree`]（库 + 投影 + 账本，过初始化门）。
     ///
-    /// 三路清之前都先对范围内的生成根 `try_generation_root`（摄入形态在 `delete_model_subtree`
-    /// 里拿），被占就按「正在后台生成」回 409、一行不删。投影删法自己只等库级锁，而同库每一次
-    /// 生成全程都攥着那把锁：不先拿根锁的话，它会排队等完同库任何在飞的生成，再把别人刚发布的
-    /// 那一根清掉重算。根锁清完即放，之后逐根生成各自再拿——与摄入形态同一个窗口。
+    /// 三路清之前都先对范围内的生成根 `try_generation_root`（都在删除入口 `projection_removal` 里拿），
+    /// 被占就按「正在后台生成」回 409、一行不删。拿齐根锁再等库级锁，而同库每一次生成全程都攥着那把锁：
+    /// 不先拿根锁的话，删除会排队等完同库任何在飞的生成，再把别人刚发布的那一根清掉重算。根锁清完即放，
+    /// 之后逐根生成各自再拿。
     ///
     /// 代价（有意为之）：清掉到重新发布之间，这个范围在 `/model/records` 上是空的；某根重算失败时
     /// 它的旧产物也不再保留（原来 `IncompleteRoot::Discard` 会「保旧」），回执按失败报、要重试再点一次。
@@ -118,9 +123,10 @@ impl AiosDBManager {
     ) -> anyhow::Result<Option<MeshPurgeReport>> {
         let memory_only = crate::data_interface::model_read_route::memory_only_scope().is_some();
         let read_through = crate::options::data_face().is_read_through();
-        // 库是权威面才有权威行可收、可删；「只写内存」/ 读透只有投影那一份（也不该在
-        // `scope_memory_only` 作用域里回头去碰那个库）。
-        let durable = !(memory_only || read_through);
+        let unbaselined_durable =
+            memory_only && !read_through && crate::options::store_mode().is_durable();
+        // 库是权威面或未建立水位的持久库有已落盘行可收、可删；只有纯内存 / 读透只清投影。
+        let durable = !(memory_only || read_through) || unbaselined_durable;
         // 几何键在删行之前收：行一删掉，库与投影都再也说不出这片范围引用过哪些网格。
         // 收不动就整趟中止（一行不删）——半成品比不删更难收拾。
         let keys = if geometry.purges() {
@@ -131,6 +137,36 @@ impl AiosDBManager {
         if memory_only || read_through {
             self.clear_projected_scope(requested_refno, roots, read_through)
                 .await?;
+            if unbaselined_durable {
+                // 未建立库级水位的持久库：按需生成结果也会经写后台落进 RocksDB（GitHub #146）。
+                // 重启回读放行后，显式删子树或强制重生成若只清内存投影会把旧库行留下来，
+                // 因此同步清掉这片作用域的持久行并摘掉账本记录。
+                let target = crate::data_interface::generation_root::refno_to_e3d(requested_refno);
+                let mut targets = if roots.is_empty() {
+                    vec![target]
+                } else {
+                    roots
+                        .iter()
+                        .map(|root| crate::data_interface::generation_root::refno_to_e3d(root.root))
+                        .collect()
+                };
+                targets.push(target);
+                targets.sort_unstable_by_key(|r| (r.word0, r.word1));
+                targets.dedup();
+                for scope_root in &targets {
+                    let tombstone = crate::fast_model::model_db_adapter::render_spooled_scope_deletion(
+                        *scope_root,
+                        &targets,
+                        &[],
+                    );
+                    SUL_DB.query(tombstone).await?.check()?;
+                }
+                for scope_root in &targets {
+                    let dbnum = scope_root.dbno();
+                    let refno = crate::data_interface::generation_root::refno_from_e3d(*scope_root);
+                    crate::data_interface::model_root_ledger::forget_root(dbnum, refno);
+                }
+            }
         } else {
             self.delete_model_subtree(requested_refno).await?;
         }
@@ -143,8 +179,8 @@ impl AiosDBManager {
         }
     }
 
-    /// 「只写内存」/ 读透那一路的范围清理：先对范围内的生成根逐个 `try_generation_root`（没解出根就对
-    /// 请求节点自己拿），被占回 409、一行不删；拿齐再进 [`Self::delete_projected_subtree`]。根锁清完即放。
+    /// 「只写内存」/ 读透那一路的范围清理，交给删除入口 `projection_removal::remove_subtree`：范围内的生成根
+    /// 逐个 try-lock（没解出根就对请求节点自己拿），被占回 409、一行不删；拿齐再等库级锁、清投影。根锁清完即放。
     /// 从 [`Self::clear_model_scope`] 与读透形态的 [`Self::delete_model_subtree`] 两处进，投影删法只有这一条路。
     async fn clear_projected_scope(
         &self,
@@ -152,139 +188,32 @@ impl AiosDBManager {
         roots: &[crate::data_interface::generation_root::GenerationRoot],
         spool_tombstone: bool,
     ) -> anyhow::Result<()> {
-        let mut lock_roots = roots
-            .iter()
-            .map(|root| root.root.to_pdms_str())
-            .collect::<Vec<_>>();
-        if lock_roots.is_empty() {
-            lock_roots.push(requested_refno.to_pdms_str());
-        }
-        lock_roots.sort_unstable();
-        lock_roots.dedup();
-        let _guards = lock_roots
-            .iter()
-            .map(|root| try_generation_root(root))
-            .collect::<Result<Vec<_>, _>>()?;
-        self.delete_projected_subtree(requested_refno, spool_tombstone)
-            .await
-    }
-
-    /// 只清**进程内投影**里 `requested_refno` 子树下已发布的产物：记录按祖先链取、隐式管身所在的分支
-    /// 一并重置、受影响的根（含与之共有记录的嵌套根）回执作废，让下一次生成必须整根重新发布。
-    ///
-    /// `spool_tombstone = true` 时同一笔删除还渲成 SurrealDB 事务进 mirror spool，由 durable 镜像那条线
-    /// 落到库里（读透形态的持久面）；「只写内存」的库没有持久面，给 `false`。
-    async fn delete_projected_subtree(
-        &self,
-        requested_refno: RefnoEnum,
-        spool_tombstone: bool,
-    ) -> anyhow::Result<()> {
-        let root = crate::data_interface::generation_root::refno_to_e3d(requested_refno);
-        let _generation_guard =
-            crate::fast_model::e3d_model_service::lock_db_generation(root.dbno()).await;
-        let store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
-        let scope = crate::fast_model::model_memory_store::ProjectionScope::Current;
-        let records = store.records_of_root(scope, root);
-        let record_ids = records
-            .iter()
-            .map(|record| record.record_id.clone())
-            .collect::<std::collections::HashSet<_>>();
-        let mut affected_roots = store
-            .roots(scope)
-            .into_iter()
-            .filter(|candidate| {
-                *candidate == root
-                    || store
-                        .records_of_root(scope, *candidate)
-                        .iter()
-                        .any(|record| record_ids.contains(&record.record_id))
-            })
-            .collect::<Vec<_>>();
-        if affected_roots.is_empty() {
-            affected_roots.push(root);
-        }
-        let tube_branches = records
-            .iter()
-            .filter(|record| record.tube.is_some())
-            .map(|record| record.source_refno)
-            .collect::<Vec<_>>();
-        if spool_tombstone {
-            let option = aios_core::get_db_option();
-            let mut sessions = records
-                .iter()
-                .map(|record| (record.dbnum, record.source_sesno))
-                .collect::<Vec<_>>();
-            sessions.extend(affected_roots.iter().filter_map(|affected| {
-                store
-                    .receipt(scope, *affected)
-                    .map(|receipt| (affected.dbno(), receipt.source_sesno))
-            }));
-            if sessions.is_empty() {
-                sessions.extend(
-                    crate::data_interface::mdb_memory_store::get(
-                        &option.project_name,
-                        &option.mdb_name,
-                    )
-                    .into_iter()
-                    .flat_map(|snapshot| snapshot.session_fingerprint())
-                    .map(|(dbnum, _, sesno)| (dbnum, sesno)),
-                );
-            }
-            sessions.sort_unstable();
-            sessions.dedup();
-            let source_sesno_epoch = sessions
-                .iter()
-                .map(|(_, sesno)| u64::from(*sesno))
-                .max()
-                .unwrap_or_default();
-            let epoch = crate::data_interface::mdb_memory_store::get(
-                &option.project_name,
-                &option.mdb_name,
-            )
-            .map(|snapshot| snapshot.epoch())
-            .unwrap_or(source_sesno_epoch);
-            let transaction = crate::fast_model::model_db_adapter::render_spooled_scope_deletion(
-                root,
-                &affected_roots,
-                &tube_branches,
-            );
-            crate::data_interface::mirror_spool::MirrorSpool::for_process(
-                &option.surreal_ns,
-                &option.project_name,
-                &option.mdb_name,
-            )?
-            .persist(
-                epoch,
-                sessions,
-                format!("model-tombstone:{root}"),
-                vec![transaction],
-            )?;
-        }
-
-        crate::fast_model::model_write_behind::publish(vec![
-            crate::fast_model::model_memory_store::ProjectionCommit {
-                tube_branch_resets: tube_branches,
-                removals: record_ids.into_iter().collect(),
-                ..Default::default()
+        use crate::data_interface::projection_removal::{self, RemovalRequest, TombstoneSink};
+        projection_removal::remove_subtree(RemovalRequest {
+            subtrees: vec![requested_refno],
+            lock_roots: roots.iter().map(|root| root.root.to_pdms_str()).collect(),
+            tombstone: if spool_tombstone {
+                TombstoneSink::Spool
+            } else {
+                TombstoneSink::None
             },
-        ])?;
-        for affected in affected_roots {
-            store.invalidate_receipt(scope, affected);
-        }
+        })
+        .await?;
         Ok(())
     }
 
-    /// Delete the generated-model data rooted at exactly `requested_refno`.
+    /// 摄入形态的删法（库 + 投影 + 账本，过初始化门）：解出覆盖 `requested_refno` 的生成根，交给删除入口
+    /// `projection_removal::remove_subtree` **整根**删——投影与库里的几何按根结算、墓碑直接写库；`inst_relate`
+    /// 与房间边按请求的 PE 子树删，再加上几何行 `anc` 还挂在它或这几个根下面的已删构件：和它一起删的
+    /// 子件已经没有 `pe_owner` 边；同一窗口里同根下别的被删子树，行也随这次墓碑没了。入口拿的根锁与
+    /// 库级生成锁随返回值一直攥到账本摘完。
     ///
-    /// Root resolution is used only to share the same concurrency locks as
-    /// generation. The deletion scope remains the requested PE subtree.
-    ///
-    /// 摄入形态的删法（库 + 投影 + 账本，过初始化门）。读透形态没有 `pe` 可解根、也没有权威库可删，
-    /// 转给 [`Self::clear_projected_scope`]（对请求节点 try-lock 后只清投影、进 spool 墓碑）——
-    /// 不在这里另写一份投影删法。HTTP 入口 `DELETE /model/subtree` 不直接调这里，走
+    /// 读透形态没有 `pe` 可解根、也没有权威库可删，转给 [`Self::clear_projected_scope`]（对请求节点 try-lock
+    /// 后只清投影、进 spool 墓碑）。HTTP 入口 `DELETE /model/subtree` 不直接调这里，走
     /// [`Self::clear_model_scope`]（带骨架解出的根与读路由作用域）；这里剩下的直接调用方是增量窗口的
     /// `DeleteCleanup` 与 CLI，都是摄入形态语义。
     pub async fn delete_model_subtree(&self, requested_refno: RefnoEnum) -> anyhow::Result<()> {
+        use crate::data_interface::projection_removal::{self, RemovalRequest, TombstoneSink};
         crate::data_interface::initialization_phase::require_model_generation()?;
 
         if crate::options::data_face().is_read_through() {
@@ -299,40 +228,38 @@ impl AiosDBManager {
         subtree.sort_by_key(RefnoEnum::to_string);
 
         let unit_types = configured_delivery_unit_types();
-        let mut lock_roots = crate::data_interface::generation_root::resolve_generation_roots_on(
+        let mut roots = crate::data_interface::generation_root::resolve_generation_roots_on(
             &SUL_DB,
             &subtree,
             &unit_types,
         )
         .await?
         .into_iter()
-        .map(|root| root.root.to_pdms_str())
+        .map(|root| root.root)
         .collect::<Vec<_>>();
-        if lock_roots.is_empty() {
-            lock_roots.push(requested_refno.to_pdms_str());
+        if roots.is_empty() {
+            roots.push(requested_refno);
         }
-        lock_roots.sort_unstable();
-        lock_roots.dedup();
+        let lock_roots = roots.iter().map(RefnoEnum::to_pdms_str).collect::<Vec<_>>();
 
-        let mut guards = Vec::with_capacity(lock_roots.len());
-        for root in &lock_roots {
-            guards.push(try_generation_root(root)?);
-        }
+        // 墓碑按根、按同一个 `anc` 删几何行，删完就认不出这些已删构件了。
+        let member_scope = [roots.as_slice(), &[requested_refno]].concat();
+        let deleted_members = crate::data_interface::helper::deleted_geometry_members_under_on(
+            &SUL_DB,
+            &member_scope,
+        )
+        .await
+        .map_err(|e| e.context(format!("collect deleted members under {requested_refno}")))?;
 
-        for root in &lock_roots {
-            let (word0, word1) = root
-                .split_once('/')
-                .ok_or_else(|| anyhow::anyhow!("invalid generation root {root}"))?;
-            let root = e3d_io::RefNo::new(word0.parse()?, word1.parse()?);
-            crate::fast_model::e3d_model_service::delete_persisted_geometry_root(root).await?;
-            let tombstone = crate::fast_model::model_db_adapter::render_spooled_scope_deletion(
-                root,
-                &[root],
-                &[],
-            );
-            SUL_DB.query(tombstone).await?.check()?;
-        }
-        crate::data_interface::helper::delete_inst_relate_subtree(&[requested_refno], 300).await?;
+        let _removal = projection_removal::remove_subtree(RemovalRequest {
+            subtrees: roots,
+            lock_roots: lock_roots.clone(),
+            tombstone: TombstoneSink::Database,
+        })
+        .await?;
+        let mut cleanup = vec![requested_refno];
+        cleanup.extend(deleted_members);
+        crate::data_interface::helper::delete_inst_relate_subtree(&cleanup, 300).await?;
 
         // 库里没有逐根凭证行可删（`gen_root` 退役，ADR-079）：这些根在进程内账本上的那一条摘掉，
         // 别让「上一版成了」的记录把刚删掉的几何当成还在。
@@ -359,7 +286,7 @@ impl AiosDBManager {
         force: bool,
     ) -> anyhow::Result<OnDemandModelResult> {
         let (root, root_noun) = resolve_generation_root(requested_refno).await?;
-        self.ensure_exact_generation_root(requested_refno, root, &root_noun, force)
+        self.ensure_exact_generation_root(requested_refno, root, &root_noun, force, true)
             .await
     }
 
@@ -373,42 +300,75 @@ impl AiosDBManager {
         root: RefnoEnum,
         root_noun: &str,
         force: bool,
+        align_rooms: bool,
     ) -> anyhow::Result<OnDemandModelResult> {
         // Detached producers must never lose an active transaction or frozen window.
         if super::batch_worker::active_data_window().is_some()
             || super::staging::write_context::active_staging_writes().is_some()
         {
-            return self.ensure_exact_generation_root_inner(requested_refno, root, root_noun, force).await;
+            return self
+                .ensure_exact_generation_root_inner(
+                    requested_refno,
+                    root,
+                    root_noun,
+                    force,
+                    align_rooms,
+                )
+                .await;
         }
-        static FLIGHTS: std::sync::OnceLock<super::generation_flight::Flights<OnDemandModelResult>> = std::sync::OnceLock::new();
+        static FLIGHTS: std::sync::OnceLock<
+            super::generation_flight::Flights<OnDemandModelResult>,
+        > = std::sync::OnceLock::new();
         let version = generation_source_identity(root).await?;
         let memory_scope = super::model_read_route::memory_only_scope();
-        let key = format!("{}|{}|{}|{}|{}|{:?}", self.db_option.project_name,
-            self.db_option.mdb_name, root.to_pdms_str(), force, version, memory_scope);
+        let key = format!(
+            "{}|{}|{}|{}|{}|{:?}",
+            self.db_option.project_name,
+            self.db_option.mdb_name,
+            root.to_pdms_str(),
+            force,
+            version,
+            memory_scope
+        );
         let manager = self.clone();
         let noun = root_noun.to_string();
         let future = FLIGHTS.get_or_init(Default::default).run(key, async move {
-            let work = manager.ensure_exact_generation_root_inner(root, root, &noun, force);
+            let work =
+                manager.ensure_exact_generation_root_inner(root, root, &noun, force, align_rooms);
             match memory_scope {
                 Some(dbnum) => super::model_read_route::scope_memory_only(dbnum, work).await,
                 None => work.await,
             }
         });
-        let mut result = tokio::time::timeout(std::time::Duration::from_secs(110), future).await
-            .map_err(|_| ModelGenerationInProgress { root_refno: root.to_pdms_str() })??;
+        let mut result = tokio::time::timeout(std::time::Duration::from_secs(110), future)
+            .await
+            .map_err(|_| ModelGenerationInProgress {
+                root_refno: root.to_pdms_str(),
+            })??;
         // 两道后验失败都不是「正在后台生成」：生成已经完成，只是世界变了（源文件在生成期间前移）
         // 或判据说这根不算新。报成 `ModelGenerationInProgress` 会把这两种都藏在同一句 409 里
         // （2026-09-19 字典库会话位 0 那一桩就是这么被盖了一天）。
-        anyhow::ensure!(generation_source_identity(root).await? == version,
+        anyhow::ensure!(
+            generation_source_identity(root).await? == version,
             ModelStaleAfterGeneration {
                 root_refno: root.to_pdms_str(),
                 reason: "源文件版本在生成期间前移",
-            });
-        anyhow::ensure!(memory_root_current(root, SessionRule::NotBehind).await?,
+            }
+        );
+        let read_through = crate::options::data_face().is_read_through();
+        let durable_cache_allowed = !read_through && crate::options::store_mode().is_durable();
+        let receipt_or_durable_ok = match result.status {
+            OnDemandModelStatus::Generated => memory_root_current(root, SessionRule::NotBehind).await?,
+            _ if durable_cache_allowed => true,
+            _ => memory_root_current(root, SessionRule::NotBehind).await?,
+        };
+        anyhow::ensure!(
+            receipt_or_durable_ok,
             ModelStaleAfterGeneration {
                 root_refno: root.to_pdms_str(),
                 reason: "投影回执的模型目标核对不过，原因见日志 [模型目标核对]",
-            });
+            }
+        );
         result.requested_refno = requested_refno.to_pdms_str();
         Ok(result)
     }
@@ -419,6 +379,7 @@ impl AiosDBManager {
         root: RefnoEnum,
         root_noun: &str,
         force: bool,
+        align_rooms: bool,
     ) -> anyhow::Result<OnDemandModelResult> {
         crate::data_interface::model_rebuild::reject_ensure_during_rebuild(root).await?;
         let root_refno = root.to_pdms_str();
@@ -438,31 +399,42 @@ impl AiosDBManager {
         // `advance` 根回执留在 S（ADR-079 D3）——任何窗口落地后每个未触根都被判过期整根重算，E3D 每次登录写的 DBMDAT
         // 会话让这件事天天发生（GitHub #65）。读穿 / 只写内存形态问同一枚水位（D5）：听得到就按「没落后」判，
         // 水位行不在 / 没盖到 / 读不到就退回等值，不让任何库比从前更越权。
-        let cache_current = if memory_only || crate::options::data_face().is_read_through() {
-            let rule = match generation_root_cache_current(&root_refno).await {
-                Ok(true) => SessionRule::NotBehind,
-                Ok(false) => SessionRule::Exact,
+        let read_through = crate::options::data_face().is_read_through();
+        let durable_cache_allowed = !read_through && crate::options::store_mode().is_durable();
+        let cache_current = if memory_only || read_through {
+            let promised = match generation_root_cache_current(&root_refno).await {
+                Ok(hit) => Some(hit),
                 Err(error) => {
                     log::debug!(
                         "[按需生成] 生成根 {root_refno} 的库级承诺读不到，回执按等值判: {error:#}"
                     );
-                    SessionRule::Exact
+                    None
                 }
             };
-            memory_root_current(root, rule).await?
+            if durable_cache_allowed && promised == Some(true) {
+                true
+            } else {
+                let rule = if promised == Some(true) {
+                    SessionRule::NotBehind
+                } else {
+                    SessionRule::Exact
+                };
+                memory_root_current(root, rule).await?
+            }
         } else {
             generation_root_cache_current(&root_refno).await?
-                && memory_root_current(root, SessionRule::NotBehind).await?
+                && (durable_cache_allowed
+                    || memory_root_current(root, SessionRule::NotBehind).await?)
         };
         if !force && cache_current {
-            // 计数只问进程内投影（S4 之后 legacy「读 inst_relate 表数实例」那条路退役）。
-            let counts = memory_counts(&[root]);
+            let counts = counts_with_durable_fallback(&[root], durable_cache_allowed).await?;
             return Ok(describe(
                 requested_refno,
                 root,
                 root_noun,
                 cached_status(counts),
                 counts,
+                false,
             ));
         }
 
@@ -477,11 +449,24 @@ impl AiosDBManager {
         // 不再先落 durable pending 行再生成（ADR-072 D5）：`/model/ensure` 是任务之外按根串行的
         // 第二个写者（ADR-071 D5），生成完就地合块落库、盖根凭证；进程在生成中途崩溃，这一根
         // 的凭证没盖，下一次点它（或该库任务的规划器按凭证缺口）照常重生成——没有第二本账要收。
+        // 缓存命中已经在上面返回。只有真要生成时才对齐房间参照，避免每次
+        // `/model/generate` 都付一遍文件版本探针。范围请求会先对齐一次再把
+        // `align_rooms` 传 false，同一请求不重复探针。
+        if align_rooms {
+            align_room_reference_before_generate(root).await;
+        }
         generate_unit_model(self, &root_refno).await?;
 
         let counts = memory_counts(&[root]);
         let status = post_generation_status(counts);
-        Ok(describe(requested_refno, root, root_noun, status, counts))
+        Ok(describe(
+            requested_refno,
+            root,
+            root_noun,
+            status,
+            counts,
+            true,
+        ))
     }
 
     /// 确保一个树节点覆盖的**全部**生成根都与最新已应用数据一致。
@@ -571,7 +556,8 @@ impl AiosDBManager {
             // 根锁 / 库级锁，范围内有根正在生成就按「正在后台生成」回，不与它抢。
             // 连几何一起清（2026-10-22）：马上就重新生成，这片范围还在用的 `inst_geo` 行与 `.mesh`
             // 会被写回，旧键不留着占盘；单位几何与共享键的取舍见 `mesh_purge`。
-            self.clear_model_scope(requested_refno, &roots, ClearGeometry::Purge).await?;
+            self.clear_model_scope(requested_refno, &roots, ClearGeometry::Purge)
+                .await?;
         }
         if roots.is_empty() {
             return self.ensure_model_generated(requested_refno, force).await;
@@ -589,11 +575,14 @@ impl AiosDBManager {
             .map(|root| root.noun.clone())
             .unwrap_or_else(|| "SCOPE".to_owned());
         let mut tally = ScopeRootTally::default();
-        // 只写内存的库（plan 2026-09-06 §8 R2）：凭证与计数都只问进程内投影。
+        let mut rooms_aligned = false;
+        // 只写内存的库（plan 2026-09-06 §8 R2）：凭证与计数先看投影，RocksDB 介质下允许命中已落盘根。
         let memory_only = crate::data_interface::model_read_route::memory_only_scope().is_some();
+        let read_through = crate::options::data_face().is_read_through();
+        let durable_cache_allowed = !read_through && crate::options::store_mode().is_durable();
         let current_roots = if force {
             std::collections::HashSet::new()
-        } else if memory_only || crate::options::data_face().is_read_through() {
+        } else if memory_only || read_through {
             // 整批只借一次阻塞线程：一个作用域有几百个根，逐根 `spawn_blocking` 就是
             // 几百次调度往返，而每根要做的只是几次 stat。
             // 库级承诺盖到的根按「没落后」判，其余退回等值（ADR-089 D5）；水位读不到就是空集，全部等值。
@@ -605,11 +594,12 @@ impl AiosDBManager {
                 });
             let pinned = pinned_data_window();
             let candidates = root_refnos.clone();
-            tokio::task::spawn_blocking(move || {
+            let promised_for_blocking = promised.clone();
+            let mut hits = tokio::task::spawn_blocking(move || {
                 candidates
                     .into_iter()
                     .filter(|root| {
-                        let rule = if promised.contains(&root.to_pdms_str()) {
+                        let rule = if promised_for_blocking.contains(&root.to_pdms_str()) {
                             SessionRule::NotBehind
                         } else {
                             SessionRule::Exact
@@ -619,7 +609,11 @@ impl AiosDBManager {
                     .map(|root| root.to_pdms_str())
                     .collect::<std::collections::HashSet<_>>()
             })
-            .await?
+            .await?;
+            if durable_cache_allowed {
+                hits.extend(promised);
+            }
+            hits
         } else {
             generation_roots_cache_current(
                 &roots
@@ -637,37 +631,42 @@ impl AiosDBManager {
             // HTTP worker's 120 s budget even though all 212 credentials were
             // current. A current credential is the authoritative cache hit;
             // only misses need the generation path and its per-root counts.
-            // A durable credential survives restart, but /model/records serves the
-            // process projection. Rebuild a missing resident root before calling it cached.
+            // Under durable storage (RocksDB), a persisted root remains readable
+            // via durable fallback after restart even when evicted from kv-mem.
             let current = current_roots.contains(&root.root.to_pdms_str())
-                && match memory_root_current(root.root, SessionRule::NotBehind).await {
-                    Ok(current) => current,
-                    // 投影核对本身垮了（阻塞线程 join 失败等）不拦整片：照常进生成路径，
-                    // 生成里的同一道核对会再裁一次，真坏就记进 `failed_roots`。
-                    Err(error) => {
-                        log::warn!(
-                            "[按需生成] 生成根 {} 的投影核对失败，照常生成: {error:#}",
-                            root.root.to_pdms_str()
-                        );
-                        false
-                    }
-                };
+                && (durable_cache_allowed
+                    || match memory_root_current(root.root, SessionRule::NotBehind).await {
+                        Ok(current) => current,
+                        // 投影核对本身垮了（阻塞线程 join 失败等）不拦整片：照常进生成路径，
+                        // 生成里的同一道核对会再裁一次，真坏就记进 `failed_roots`。
+                        Err(error) => {
+                            log::warn!(
+                                "[按需生成] 生成根 {} 的投影核对失败，照常生成: {error:#}",
+                                root.root.to_pdms_str()
+                            );
+                            false
+                        }
+                    });
             if current {
                 tally.cached += 1;
                 continue;
             }
+            if !rooms_aligned {
+                align_room_reference_before_generate(root.root).await;
+                rooms_aligned = true;
+            }
             match self
-                .ensure_exact_generation_root(root.root, root.root, &root.noun, force)
+                .ensure_exact_generation_root(root.root, root.root, &root.noun, force, false)
                 .await
             {
-                Ok(result) => tally.settled(result.status),
+                Ok(result) => tally.settled(&result),
                 Err(error) => tally.failed(requested_refno, &root, error, force),
             }
         }
-        let (cached_root_count, generated_root_count, failed_roots) =
+        let (cached_root_count, generated_root_count, generated_root_refnos, failed_roots) =
             tally.into_counts(requested_refno, root_count)?;
 
-        let counts = memory_counts(&root_refnos);
+        let counts = counts_with_durable_fallback(&root_refnos, durable_cache_allowed).await?;
         let status = if counts.renderable == 0 {
             OnDemandModelStatus::NoRenderableGeometry
         } else if generated_root_count > 0 {
@@ -695,6 +694,7 @@ impl AiosDBManager {
             generation_roots,
             cached_root_count,
             generated_root_count,
+            generated_root_refnos,
             failed_root_count: failed_roots.len(),
             failed_roots,
         })
@@ -725,13 +725,17 @@ pub struct ModelStaleAfterGeneration {
 
 impl std::fmt::Display for ModelStaleAfterGeneration {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "生成根 {} 刚生成完就被判成不是最新：{}", self.root_refno, self.reason)
+        write!(
+            f,
+            "生成根 {} 刚生成完就被判成不是最新：{}",
+            self.root_refno, self.reason
+        )
     }
 }
 
 impl std::error::Error for ModelStaleAfterGeneration {}
 
-fn try_generation_root(
+pub(super) fn try_generation_root(
     root_refno: &str,
 ) -> Result<tokio::sync::OwnedMutexGuard<()>, ModelGenerationInProgress> {
     generation_root_lock(root_refno)
@@ -748,18 +752,21 @@ fn try_generation_root(
 struct ScopeRootTally {
     cached: usize,
     generated: usize,
+    generated_roots: Vec<String>,
     failed: Vec<ScopeRootFailure>,
     first_failure: Option<anyhow::Error>,
 }
 
 impl ScopeRootTally {
-    fn settled(&mut self, status: OnDemandModelStatus) {
-        match status {
+    fn settled(&mut self, result: &OnDemandModelResult) {
+        match result.status {
             OnDemandModelStatus::Generated => self.generated += 1,
             OnDemandModelStatus::AlreadyAvailable | OnDemandModelStatus::NoRenderableGeometry => {
                 self.cached += 1
             }
         }
+        self.generated_roots
+            .extend(result.generated_root_refnos.iter().cloned());
     }
 
     /// `forced`：这一轮是强制重生成，它刚把这片范围删过，这一根此刻没有模型。它不可重试的失败
@@ -801,12 +808,12 @@ impl ScopeRootTally {
 
     /// 全灭 = 整个请求失败：与旧的「首错中止」同一口径上抛首错（根锁冲突仍是 409、初始化门仍是 409、
     /// 上游故障仍是它自己的码），失败点名跟着错误日志走。部分失败 = 200 回执点名 `failed_roots`，
-    /// 客户端补齐。返回 `(命中, 生成, 失败点名)`。
+    /// 客户端补齐。返回 `(命中, 生成, 实际生成的根, 失败点名)`。
     fn into_counts(
         self,
         requested_refno: RefnoEnum,
         root_count: usize,
-    ) -> anyhow::Result<(usize, usize, Vec<ScopeRootFailure>)> {
+    ) -> anyhow::Result<(usize, usize, Vec<String>, Vec<ScopeRootFailure>)> {
         if root_count > 0 && self.failed.len() == root_count {
             return Err(self.first_failure.unwrap_or_else(|| {
                 anyhow::anyhow!(
@@ -815,7 +822,12 @@ impl ScopeRootTally {
                 )
             }));
         }
-        Ok((self.cached, self.generated, self.failed))
+        Ok((
+            self.cached,
+            self.generated,
+            self.generated_roots,
+            self.failed,
+        ))
     }
 }
 
@@ -848,6 +860,10 @@ pub(crate) fn root_failure_is_retryable(error: &anyhow::Error) -> bool {
                     }
                     _ => false,
                 }
+                || matches!(
+                    cause.downcast_ref::<e3d_io::DbElementError>(),
+                    Some(e3d_io::DbElementError::Open { .. })
+                )
         })
 }
 
@@ -888,12 +904,37 @@ fn post_generation_status(counts: InstanceCounts) -> OnDemandModelStatus {
     }
 }
 
+/// 真要生成之前对齐常驻房间参照（ADR-073 D12）。缓存命中不走这里。
+///
+/// 重建换了代号就立刻扫房间债，与原先 HTTP 入口的行为相同；没换代则不出声。
+async fn align_room_reference_before_generate(root: RefnoEnum) {
+    if !crate::options::room_membership() {
+        return;
+    }
+    let dbnum = crate::data_interface::generation_root::refno_to_e3d(root).dbno();
+    if dbnum == 0 {
+        return;
+    }
+    let refresh =
+        crate::fast_model::model_db_adapter::refresh_room_reference_before_task(dbnum).await;
+    if matches!(
+        refresh,
+        crate::fast_model::room_resident::RoomReferenceRefresh::Rebuilt {
+            generation_changed: true,
+            ..
+        }
+    ) {
+        crate::data_interface::room_recompute::trigger_immediate_debt_sweep();
+    }
+}
+
 fn describe(
     requested_refno: RefnoEnum,
     root: RefnoEnum,
     root_noun: &str,
     status: OnDemandModelStatus,
     counts: InstanceCounts,
+    produced: bool,
 ) -> OnDemandModelResult {
     OnDemandModelResult {
         requested_refno: requested_refno.to_pdms_str(),
@@ -907,6 +948,11 @@ fn describe(
         generation_roots: vec![root.to_pdms_str()],
         cached_root_count: usize::from(status != OnDemandModelStatus::Generated),
         generated_root_count: usize::from(status == OnDemandModelStatus::Generated),
+        generated_root_refnos: if produced {
+            vec![root.to_pdms_str()]
+        } else {
+            Vec::new()
+        },
         failed_root_count: 0,
         failed_roots: Vec::new(),
     }
@@ -943,16 +989,19 @@ fn memory_root_current_on_thread(root: RefnoEnum, pinned_window: bool, rule: Ses
             if pinned_window {
                 return true;
             }
-            receipt.model_target.as_ref().is_some_and(|target|
-                super::room_read_through::target_current_under(target, rule).unwrap_or_else(|error| {
-                    // 核对不了（文件 stat 不到、会话解不出）按过期处理，但要说出来：此前这一句被吞成
-                    // 「正在后台生成」，日志里一行不剩。
-                    println!(
-                        "[模型目标核对] 生成根 {} 的目标核对不了，按过期处理: {error:#}",
-                        root.to_pdms_str()
-                    );
-                    false
-                }))
+            receipt.model_target.as_ref().is_some_and(|target| {
+                super::room_read_through::target_current_under(target, rule).unwrap_or_else(
+                    |error| {
+                        // 核对不了（文件 stat 不到、会话解不出）按过期处理，但要说出来：此前这一句被吞成
+                        // 「正在后台生成」，日志里一行不剩。
+                        println!(
+                            "[模型目标核对] 生成根 {} 的目标核对不了，按过期处理: {error:#}",
+                            root.to_pdms_str()
+                        );
+                        false
+                    },
+                )
+            })
         })
 }
 
@@ -960,10 +1009,87 @@ async fn generation_source_identity(root: RefnoEnum) -> anyhow::Result<String> {
     tokio::task::spawn_blocking(move || {
         let native = super::generation_root::refno_to_e3d(root);
         let version = super::model_source::root_source_version(native)?;
-        let source = super::frozen_source::FrozenSource::capture(version.file)?;
-        source.commit_token_json()
-    }).await?
+        cached_commit_token(&version.file)
+    })
+    .await?
 }
+
+/// 提交令牌只取决于源文件。文件戳没变就直接交上回读的那一份，不再每次打开文件、
+/// 重算会话页摘要。戳变了（有人写进了新会话）立刻重捕，生成前后的比对仍然看得到。
+fn cached_commit_token(file: &std::path::Path) -> anyhow::Result<String> {
+    let meta = std::fs::metadata(file)
+        .with_context(|| format!("stat 冻结源 {} 失败", file.display()))?;
+    let stamp = (
+        meta.len(),
+        meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+    );
+    let mut cache = COMMIT_TOKENS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((cached_stamp, token)) = cache.get(file) {
+        if *cached_stamp == stamp {
+            return Ok(token.clone());
+        }
+    }
+    drop(cache);
+    let source = super::frozen_source::FrozenSource::capture(file)?;
+    let token = source.commit_token_json()?;
+    let mut cache = COMMIT_TOKENS
+        .get()
+        .expect("commit token cache")
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.insert(file.to_path_buf(), (stamp, token.clone()));
+    Ok(token)
+}
+
+static COMMIT_TOKENS: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<
+            std::path::PathBuf,
+            ((u64, std::time::SystemTime), String),
+        >,
+    >,
+> = std::sync::OnceLock::new();
+
+/// 冷读行数按「库水位 + 这根账本会话 + 账本遗忘世代」缓存。三格不变，库上的几何行就不会变；
+/// 任一格前进（整库追平、按需生成、删子树或清库）就重新数。
+async fn cached_durable_renderable_count(root: RefnoEnum) -> anyhow::Result<usize> {
+    let native = super::generation_root::refno_to_e3d(root);
+    let dbnum = native.dbno();
+    let model_sesno = crate::data_interface::dbnum_state::DbnumState::read(dbnum)
+        .await?
+        .map(|state| state.model_sesno)
+        .unwrap_or(0);
+    let ledger_sesno = crate::data_interface::model_root_ledger::entry(dbnum, root)
+        .map(|entry| entry.source_end_sesno)
+        .unwrap_or(0);
+    let forget_epoch = crate::data_interface::model_root_ledger::forget_epoch();
+    let key = (root.refno().0, model_sesno, ledger_sesno, forget_epoch);
+    if let Some(hit) = DURABLE_COUNTS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&key)
+        .copied()
+    {
+        return Ok(hit);
+    }
+    let count =
+        crate::fast_model::model_record_reader::durable_renderable_count(&SUL_DB, root).await?;
+    DURABLE_COUNTS
+        .get()
+        .expect("durable count cache")
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key, count);
+    Ok(count)
+}
+
+static DURABLE_COUNTS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<(u64, i32, i32, u64), usize>>,
+> = std::sync::OnceLock::new();
 
 fn memory_counts(roots: &[RefnoEnum]) -> InstanceCounts {
     let store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
@@ -987,6 +1113,50 @@ fn memory_counts(roots: &[RefnoEnum]) -> InstanceCounts {
         written: ids.len(),
         renderable: ids.len(),
     }
+}
+
+async fn counts_with_durable_fallback(
+    roots: &[RefnoEnum],
+    allow_durable: bool,
+) -> anyhow::Result<InstanceCounts> {
+    let store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
+    let mut ids = std::collections::HashSet::new();
+    let mut cold_roots = Vec::new();
+    let mut seen_cold = std::collections::HashSet::new();
+    for root in roots {
+        let Ok(parsed) = crate::fast_model::e3d_model_service::parse_refno(&root.to_pdms_str())
+        else {
+            continue;
+        };
+        if store
+            .receipt(
+                crate::fast_model::model_memory_store::ProjectionScope::Current,
+                parsed,
+            )
+            .is_some()
+        {
+            ids.extend(
+                store
+                    .records_of_root(
+                        crate::fast_model::model_memory_store::ProjectionScope::Current,
+                        parsed,
+                    )
+                    .into_iter()
+                    .map(|record| record.record_id),
+            );
+        } else if allow_durable && seen_cold.insert(*root) {
+            cold_roots.push(*root);
+        }
+    }
+    let mut durable_total = 0usize;
+    for root in cold_roots {
+        durable_total += cached_durable_renderable_count(root).await?;
+    }
+    let total = ids.len() + durable_total;
+    Ok(InstanceCounts {
+        written: total,
+        renderable: total,
+    })
 }
 
 /// 解析不出生成根的两种缘由。调用方（HTTP 层）据此分型：客户端对着容器该做的事
@@ -1057,12 +1227,127 @@ mod tests {
             generation_roots: vec!["16192/2".into()],
             cached_root_count: 0,
             generated_root_count: 1,
+            generated_root_refnos: Vec::new(),
             failed_root_count: 0,
             failed_roots: vec![],
         };
         let json = serde_json::to_string(&result).unwrap();
         let roundtrip: OnDemandModelResult = serde_json::from_str(&json).unwrap();
         assert_eq!(roundtrip, result);
+        assert!(
+            !json.contains("generated_root_refnos"),
+            "落盘名单不进响应 JSON: {json}"
+        );
+    }
+
+    /// 缓存命中不列入「本次生成」；真正生成过的根（包括画不出来的终局）才列入，
+    /// 供接口返回前只刷这一批。
+    #[test]
+    fn only_a_produced_root_is_listed_for_the_durable_flush() {
+        let cached = describe(
+            RefnoEnum::from("24384/1"),
+            RefnoEnum::from("24384/1"),
+            "EQUI",
+            OnDemandModelStatus::AlreadyAvailable,
+            InstanceCounts {
+                written: 4,
+                renderable: 4,
+            },
+            false,
+        );
+        assert!(cached.generated_root_refnos.is_empty());
+        let produced = describe(
+            RefnoEnum::from("24384/2"),
+            RefnoEnum::from("24384/2"),
+            "EQUI",
+            OnDemandModelStatus::Generated,
+            InstanceCounts {
+                written: 4,
+                renderable: 4,
+            },
+            true,
+        );
+        assert_eq!(produced.generated_root_refnos, vec!["24384/2".to_string()]);
+        assert!(
+            !serde_json::to_string(&produced)
+                .unwrap()
+                .contains("generated_root_refnos")
+        );
+    }
+
+    /// 房间参照刷新和落盘确认只挂在真正生成的路径上：缓存命中在对齐之前返回，
+    /// HTTP 入口不再无条件刷新，刷盘只吃 `generated_root_refnos`。
+    #[test]
+    fn a_cache_hit_skips_the_room_refresh_and_the_flush_names_only_produced_roots() {
+        let source = include_str!("on_demand_model.rs");
+        let inner = source
+            .split_once("async fn ensure_exact_generation_root_inner(")
+            .expect("inner")
+            .1;
+        let inner = &inner[..inner
+            .find("\n    pub async fn ensure_model_scope_generated(")
+            .expect("next method")];
+        let cache_return = inner
+            .find("cached_status(counts)")
+            .expect("cache hit returns before generation");
+        let align = inner
+            .find("align_room_reference_before_generate(root)")
+            .expect("a miss aligns the room reference");
+        let generate = inner
+            .find("generate_unit_model(")
+            .expect("generation");
+        assert!(
+            cache_return < align && align < generate,
+            "缓存命中必须在房间对齐之前返回，对齐必须早于生成"
+        );
+        let scope = source
+            .split_once("async fn regenerate_scope(")
+            .expect("scope")
+            .1;
+        let scope = &scope[..scope.find("\n    pub async fn ").unwrap_or(scope.len())];
+        let scope_align = scope
+            .find("align_room_reference_before_generate(root.root)")
+            .expect("scope aligns once");
+        let per_root = scope
+            .find("ensure_exact_generation_root(root.root, root.root, &root.noun, force, false)")
+            .expect("scope does not align again per root");
+        assert!(scope_align < per_root);
+
+        let handlers = include_str!("../web_service/handlers.rs");
+        let http = handlers
+            .split_once("pub async fn model_generate(")
+            .expect("http generate")
+            .1;
+        let http = &http[..http.find("\npub async fn ").expect("next handler")];
+        assert!(
+            !http.contains("refresh_room_reference_before_task"),
+            "缓存命中的 HTTP 入口不再先刷新房间参照"
+        );
+        assert!(
+            http.contains("flush_newly_generated_roots(&result.generated_root_refnos)"),
+            "只刷本次实际生成的根"
+        );
+        assert!(
+            !http.contains("flush_roots("),
+            "HTTP 入口不直接把 generation_roots 整表送去刷盘"
+        );
+        let identity = source
+            .split_once("async fn generation_source_identity(")
+            .expect("identity")
+            .1;
+        let identity = &identity[..identity.find("\nfn cached_commit_token(").expect("token cache")];
+        assert!(
+            identity.contains("cached_commit_token("),
+            "缓存命中的版本比对走文件戳缓存，不每次重开源文件"
+        );
+        let token = source
+            .split_once("fn cached_commit_token(")
+            .expect("token")
+            .1;
+        let token = &token[..token.find("\nstatic COMMIT_TOKENS").expect("cache")];
+        let stamp = token.find("cache.get(file)").expect("stamp hit");
+        let capture = token.find("FrozenSource::capture(").expect("recapture");
+        assert!(stamp < capture, "文件戳没变必须在重开文件之前返回");
     }
 
     #[tokio::test]
@@ -1092,16 +1377,42 @@ mod tests {
         let resolve_at = body
             .find("resolve_generation_roots_on(")
             .expect("delete must resolve every covered generation root");
+        let members_at = body.find("deleted_geometry_members_under_on(").expect(
+            "children deleted with the request have no pe_owner edge; only anc still finds them",
+        );
         let lock_at = body
-            .find("try_generation_root")
-            .expect("delete must reject roots with active generation");
+            .find("let _removal = projection_removal::remove_subtree(")
+            .expect(
+                "the removal entry rejects roots with active generation and its locks stay held",
+            );
         let delete_at = body
-            .find("delete_inst_relate_subtree(&[requested_refno], 300)")
-            .expect("delete scope must remain the requested refno subtree");
+            .find("delete_inst_relate_subtree(&cleanup, 300)")
+            .expect("cleanup must cover the requested refno and its deleted members");
+        let forget_at = body
+            .find("model_root_ledger::forget_root(")
+            .expect("deleted roots leave the process ledger");
 
         assert!(
-            collect_at < resolve_at && resolve_at < lock_at && lock_at < delete_at,
-            "scope discovery, root locking, and exact deletion must stay ordered: {body}"
+            collect_at < resolve_at
+                && resolve_at < members_at
+                && members_at < lock_at
+                && lock_at < delete_at
+                && delete_at < forget_at,
+            "scope discovery, root locking, and exact deletion must stay ordered; the tombstone drops the anc rows: {body}"
+        );
+        assert!(
+            body.contains("let mut cleanup = vec![requested_refno];")
+                && body.contains("cleanup.extend(deleted_members);"),
+            "the cleanup scope is the requested refno plus the deleted members found under it and its roots: {body}"
+        );
+        assert!(
+            body.contains("let member_scope = [roots.as_slice(), &[requested_refno]].concat();")
+                && body.contains("&member_scope,"),
+            "the tombstone drops every row under the roots, so deleted members are looked up under the roots too: {body}"
+        );
+        assert!(
+            body.contains("tombstone: TombstoneSink::Database"),
+            "摄入形态的墓碑直接写库: {body}"
         );
     }
 
@@ -1119,7 +1430,7 @@ mod tests {
             .expect("direct scope entry end exists")
             .0;
         let clear_at = scope
-            .find("self.clear_model_scope(requested_refno, &roots, ClearGeometry::Purge).await?")
+            .find("self.clear_model_scope(requested_refno, &roots, ClearGeometry::Purge)")
             .expect("force must clear the requested scope first, geometry included");
         let fallback_at = scope
             .find("ensure_model_generated(requested_refno, force)")
@@ -1136,8 +1447,8 @@ mod tests {
             .split_once("pub async fn clear_model_scope(")
             .expect("clear helper exists")
             .1
-            .split_once("async fn delete_projected_subtree(")
-            .expect("projected delete follows the clear helper")
+            .split_once("pub async fn delete_model_subtree(")
+            .expect("ingest delete follows the clear helpers")
             .0;
         assert!(clear.contains("memory_only_scope()"), "{clear}");
         assert!(clear.contains("is_read_through()"), "{clear}");
@@ -1145,61 +1456,56 @@ mod tests {
             clear.contains(".clear_projected_scope(requested_refno, roots, read_through)"),
             "memory-only / read-through clear the projection: {clear}"
         );
-        let projected_at = clear
-            .find(".delete_projected_subtree(requested_refno, spool_tombstone)")
-            .expect("memory-only / read-through clear the projection");
-        let root_locks_at = clear
-            .find("try_generation_root(root)")
-            .expect("投影删法之前先对范围内的生成根 try-lock，被占回 409（与摄入形态同一个函数）");
         assert!(
-            root_locks_at < projected_at,
-            "根锁必须在投影删除之前拿齐，否则会排队等完同库在飞的生成、再清掉别人刚发布的根: {clear}"
+            clear.contains("self.delete_model_subtree(requested_refno)"),
+            "{clear}"
         );
-        assert!(clear.contains("self.delete_model_subtree(requested_refno)"), "{clear}");
         assert!(
             !clear.contains("require_model_generation()"),
             "只写内存作用域不过初始化门，与同作用域下的生成路径同一口径: {clear}"
         );
 
+        let removal = include_str!("projection_removal.rs");
+        let database_sink = removal
+            .split_once("async fn write_database_tombstone(")
+            .expect("写库墓碑自成一个函数")
+            .1
+            .split_once("\n}")
+            .expect("写库墓碑函数有结尾")
+            .0;
+        assert_eq!(
+            removal.matches("SUL_DB").count(),
+            database_sink.matches("SUL_DB").count(),
+            "投影删法不碰 durable 权威库：删除入口只在摄入形态的写库墓碑里碰它: {removal}"
+        );
         let projected = source
-            .split_once("async fn delete_projected_subtree(")
-            .expect("projected delete exists")
+            .split_once("async fn clear_projected_scope(")
+            .expect("projection clear exists")
             .1
             .split_once("pub async fn delete_model_subtree(")
-            .expect("public delete follows the projected delete")
+            .expect("ingest delete follows the projection clear")
             .0;
-        for required in [
-            "lock_db_generation(root.dbno())",
-            "records_of_root(scope, root)",
-            "if spool_tombstone {",
-            "model_write_behind::publish",
-            "invalidate_receipt(scope, affected)",
-        ] {
-            assert!(projected.contains(required), "{required}: {projected}");
-        }
         assert!(
-            !projected.contains("SUL_DB"),
-            "投影删法不碰 durable 权威库: {projected}"
+            !projected.contains("TombstoneSink::Database"),
+            "「只写内存」/ 读透不写库墓碑: {projected}"
         );
     }
 
     /// 范围清理只有一份实现（2026-10-10 清理模型计划 G1）：`DELETE /model/subtree` 与 `force = true` 都从
-    /// `clear_model_scope` 进；投影那一路只有 `clear_projected_scope`（先 try-lock 再删），摄入形态的
-    /// `delete_model_subtree` 读透分支也转给它——此前那一支不先对生成根 try-lock，spec §4.5.1 写的
-    /// 「范围内有根正在生成回 409」在读透形态不成立。
+    /// `clear_model_scope` 进；三条删法都经删除入口 `projection_removal::remove_subtree`（先 try-lock 再删）。
+    /// 投影两路从 `clear_projected_scope` 进，摄入形态的 `delete_model_subtree` 自己进、读透分支转给
+    /// `clear_projected_scope`——此前那一支不先对生成根 try-lock，spec §4.5.1 写的「范围内有根正在生成
+    /// 回 409」在读透形态不成立。
     #[test]
     fn scope_cleanup_has_exactly_one_implementation() {
         let source = include_str!("on_demand_model.rs");
         let production = source.split_once("#[cfg(test)]").expect("tests follow").0;
         assert_eq!(
-            production.matches(".delete_projected_subtree(").count(),
-            1,
-            "投影删法只从 clear_projected_scope 进: {production}"
-        );
-        assert_eq!(
-            production.matches("try_generation_root(root)").count(),
+            production
+                .matches("projection_removal::remove_subtree(")
+                .count(),
             2,
-            "根锁只在 clear_projected_scope 与摄入形态的 delete_model_subtree 两处拿: {production}"
+            "删除入口只有两处调用：投影两路的 clear_projected_scope 与摄入形态的 delete_model_subtree: {production}"
         );
         let delete = production
             .split_once("pub async fn delete_model_subtree(")
@@ -1213,8 +1519,8 @@ mod tests {
             "读透分支转给 clear_projected_scope: {delete}"
         );
         assert!(
-            !delete.contains("delete_projected_subtree("),
-            "delete_model_subtree 不再自己删投影: {delete}"
+            !delete.contains("try_generation_root"),
+            "摄入形态的根锁也归删除入口，不再自己拿: {delete}"
         );
     }
 
@@ -1323,8 +1629,10 @@ mod tests {
                 written: 1,
                 renderable: 0,
             },
+            false,
         );
         assert!(!result.model_available);
+        assert!(result.generated_root_refnos.is_empty());
         assert_eq!(result.model_instance_count, 0);
         assert_eq!(result.generated_instance_count, 1);
     }
@@ -1407,6 +1715,20 @@ mod tests {
         assert!(!body.contains("ensure_model_generated(root.root"));
     }
 
+    fn sample_result(root: &str, status: OnDemandModelStatus, produced: bool) -> OnDemandModelResult {
+        describe(
+            RefnoEnum::from(root),
+            RefnoEnum::from(root),
+            "EQUI",
+            status,
+            InstanceCounts {
+                written: 1,
+                renderable: usize::from(status == OnDemandModelStatus::Generated),
+            },
+            produced,
+        )
+    }
+
     /// 测试用生成根都落在 dbnum 6911（`word0 < 0x2000` 时 dbnum 就是 `word0`），不与别的测试共用账本页。
     fn scope_root(id: u32, noun: &str) -> crate::data_interface::generation_root::GenerationRoot {
         crate::data_interface::generation_root::GenerationRoot {
@@ -1428,8 +1750,16 @@ mod tests {
     fn a_partially_failed_scope_still_answers_and_names_the_failed_roots() {
         let requested = RefnoEnum::from("6911/1");
         let mut tally = ScopeRootTally::default();
-        tally.settled(OnDemandModelStatus::Generated);
-        tally.settled(OnDemandModelStatus::NoRenderableGeometry);
+        tally.settled(&sample_result(
+            "6911/9",
+            OnDemandModelStatus::Generated,
+            true,
+        ));
+        tally.settled(&sample_result(
+            "6911/10",
+            OnDemandModelStatus::NoRenderableGeometry,
+            true,
+        ));
         tally.failed(
             requested,
             &scope_root(11, "BRAN"),
@@ -1442,10 +1772,11 @@ mod tests {
             in_progress("6911/12").context("生成根 6911/12"),
             false,
         );
-        let (cached, generated, failed) = tally
+        let (cached, generated, produced, failed) = tally
             .into_counts(requested, 4)
             .expect("部分失败仍回成功回执");
         assert_eq!((cached, generated), (1, 1));
+        assert_eq!(produced, vec!["6911/9".to_string(), "6911/10".to_string()]);
         assert_eq!(
             failed
                 .iter()
@@ -1485,11 +1816,18 @@ mod tests {
         );
 
         let mut cached = ScopeRootTally::default();
-        cached.settled(OnDemandModelStatus::AlreadyAvailable);
-        assert_eq!(cached.into_counts(requested, 1).unwrap(), (1, 0, vec![]));
+        cached.settled(&sample_result(
+            "6911/8",
+            OnDemandModelStatus::AlreadyAvailable,
+            false,
+        ));
+        assert_eq!(
+            cached.into_counts(requested, 1).unwrap(),
+            (1, 0, vec![], vec![])
+        );
         assert_eq!(
             ScopeRootTally::default().into_counts(requested, 0).unwrap(),
-            (0, 0, vec![])
+            (0, 0, vec![], vec![])
         );
     }
 
@@ -1568,12 +1906,22 @@ mod tests {
                 detail: "locked".into(),
             })
             .context("读目录库"),
+            anyhow::Error::new(e3d_io::DbElementError::Open {
+                file: "\\\\remote\\share\\ams1112_0001".into(),
+                detail: "source changed while opening frozen session".into(),
+            })
+            .context("钉依赖库会话"),
         ];
         for error in &retryable {
             assert!(root_failure_is_retryable(error), "{error:#}");
         }
         let terminal = [
             anyhow::anyhow!("几何坏了"),
+            anyhow::Error::new(e3d_io::DbElementError::DbTypeMismatch {
+                file: "x.db".into(),
+                expected: "DESI".into(),
+                actual: "CATA".into(),
+            }),
             anyhow::Error::new(DirectStoreError::DbNumberMismatch {
                 dbnum: 7004,
                 actual: 7005,

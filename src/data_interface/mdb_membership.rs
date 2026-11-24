@@ -48,6 +48,8 @@ pub const DESI_STYP: i64 = 1;
 /// Isometric element database.  It participates in the source model exactly
 /// like DESI; CATA remains catalogue-only and is deliberately excluded.
 pub const ISOD_STYP: i64 = 6;
+/// Catalogue database（`styp_name` 的 2）。
+pub const CATA_STYP: i64 = 2;
 
 /// SYST 库（dbno 8191）的 WORL：`24575/3`——`24575 = 8191 | 0x4000`，系统元素落在第 2 个 extent，
 /// 不是元素库那种 `primary_extent_ref / 0`。E3D 2.1 + 3.1 全部 14 个 `*sys` 库实测同一位置（2026-09-12）。
@@ -141,18 +143,55 @@ pub struct MdbMembership {
     /// 各 CURD 声明元素上取到的写权限证据（dbnum → [`DbAccess`]）。
     /// 缺席键 = 声明面没留证据，消费方按会话默认可写。
     access: BTreeMap<u32, DbAccess>,
+    /// `extra_element_dbnums` 补充成员（ADR-095），已绑到文件、STYP 按文件头定。与 `databases`
+    /// 分开放：声明口径（预览、缺件告警、`UpdateScope::declared_desi`）只看 CURD，模型面才合并两者。
+    extras: Vec<MdbDatabase>,
     /// Things that went wrong while resolving this list and that a person
     /// should see. They deliberately do not live only in `log::warn!`: the
     /// sandbox and plenty of deployments run `enable_log = false`, the logger
     /// is then never initialised, and not one of those lines ever appears.
     problems: Vec<String>,
+    /// CURD 里**没能落成成员**的声明数：`DB` 元素不在索引里、属性读不出、`DBNO` 解不出，或者 DBSET 展开时
+    /// 跳过了成员 / 可能少库（[`CurdExpansion::lost`]）。非零 = `databases` 不是 MDB 的全部成员，见
+    /// [`Self::declaration_complete`]。
+    undecoded: usize,
 }
 
 impl MdbMembership {
     #[cfg(test)]
-    pub(crate) fn test_with_databases(project: &str, mdb: &str, databases: Vec<MdbDatabase>) -> Self {
-        Self { mdb: mdb.into(), project: project.into(), databases, access: BTreeMap::new(), problems: Vec::new() }
+    pub(crate) fn test_with_databases(
+        project: &str,
+        mdb: &str,
+        databases: Vec<MdbDatabase>,
+    ) -> Self {
+        Self {
+            mdb: mdb.into(),
+            project: project.into(),
+            databases,
+            extras: Vec::new(),
+            access: BTreeMap::new(),
+            problems: Vec::new(),
+            undecoded: 0,
+        }
     }
+
+    /// 测试用：声明里有 `undecoded` 条没能落成成员（清单不全）。
+    #[cfg(test)]
+    pub(crate) fn test_with_undecoded(mut self, undecoded: usize) -> Self {
+        self.undecoded = undecoded;
+        self
+    }
+
+    /// `databases` 是不是 MDB 声明的**全部**成员。
+    ///
+    /// `false` = 声明里有条目没能落成成员（那几条只在 `[SYS 解析]` 的日志行里点了名），清单可能少库。
+    /// 这时「某个库号不在清单里」不等于「它不是 MDB 的成员」——拿不全的清单去判，会把读不出声明的库
+    /// 误当成 MDB 之外。消费者：模型生成判断引用是不是指到了 MDB 之外
+    /// （`e3d_model_service::mdb_member_dbnums`）。
+    pub fn declaration_complete(&self) -> bool {
+        self.undecoded == 0
+    }
+
     pub fn mdb(&self) -> &str {
         &self.mdb
     }
@@ -167,6 +206,16 @@ impl MdbMembership {
 
     pub fn problems(&self) -> &[String] {
         &self.problems
+    }
+
+    /// `extra_element_dbnums` 补充成员（ADR-095），按配置序。
+    pub fn extra_databases(&self) -> &[MdbDatabase] {
+        &self.extras
+    }
+
+    /// 模型面的成员：CURD 声明在前，补充成员在后。
+    pub fn model_databases(&self) -> impl Iterator<Item = &MdbDatabase> {
+        self.databases.iter().chain(self.extras.iter())
     }
 
     /// 该库 CURD 声明元素上的写权限证据。`None` = 声明面没留证据（或测试
@@ -335,7 +384,9 @@ pub fn resolve(db_option: &DbOption, project: &str, mdb: &str) -> anyhow::Result
     // 远程盘上这三段每一段都能卡——只给 bind_declared 打行的话，
     // 前一段静默照旧看不出停在哪（2026-10-15 JEU 现场的教训）。
     let closure_started = Instant::now();
-    report_sys_info(&format!("[mdb-bind] 闭包定位开始: project={project} mdb={mdb}"));
+    report_sys_info(&format!(
+        "[mdb-bind] 闭包定位开始: project={project} mdb={mdb}"
+    ));
     let closure = crate::data_interface::mdb_closure::resolve_for(db_option);
     let plan = closure.watch_dir_plan();
     report_sys_info(&format!(
@@ -355,10 +406,26 @@ pub fn resolve(db_option: &DbOption, project: &str, mdb: &str) -> anyhow::Result
         .map(|entry| (entry.project.clone(), entry.db_dirs.clone()))
         .collect();
     let declaration = crate::data_interface::mdb_closure::declaration(&own_dirs, project, mdb)?;
-    let bound = bind_declared(&declaration.databases, &projects, project)?;
-    let databases = bound.databases;
+    let extra = if aios_core::helper::to_e3d_name(mdb)
+        == aios_core::helper::to_e3d_name(&db_option.mdb_name)
+    {
+        crate::options::extra_element_dbnums()
+    } else {
+        Vec::new()
+    };
+    // 补充成员与声明一起绑：目录只枚举一遍，选主规则也是同一套。
+    let declared_len = declaration.databases.len();
+    let mut to_bind = declaration.databases.clone();
+    to_bind.extend(extra_member_declarations(&declaration.databases, &extra));
+    let bound = bind_declared(&to_bind, &projects, project)?;
+    let mut databases = bound.databases;
+    let (extras, extra_problems) = admit_extra_members(databases.split_off(declared_len), |path| {
+        crate::data_interface::db_file_header::DbFileHeader::read(path)
+            .map(|header| (header.dbnum, header.db_type))
+    });
     let mut problems = declaration.problems.clone();
     problems.extend(bound.problems);
+    problems.extend(extra_problems);
     for db in databases.iter().filter(|db| db.path.is_none()) {
         let reason = db
             .declared_project_code
@@ -383,9 +450,79 @@ pub fn resolve(db_option: &DbOption, project: &str, mdb: &str) -> anyhow::Result
         mdb: declaration.mdb.clone(),
         project: project.to_string(),
         databases,
+        extras,
         access: declaration.access.clone(),
         problems,
+        undecoded: declaration.undecoded,
     })
+}
+
+/// `extra_element_dbnums` 里 CURD 没声明的库，做成待绑定的声明：项目码留空（= 声明项目），
+/// STYP 暂记 0，绑定后由 [`admit_extra_members`] 按文件头定。已声明的号跳过——只增不减。
+fn extra_member_declarations(declared: &[MdbDatabase], extra: &[u32]) -> Vec<MdbDatabase> {
+    extra
+        .iter()
+        .filter(|dbnum| !declared.iter().any(|db| db.dbnum == **dbnum))
+        .map(|&dbnum| MdbDatabase {
+            dbnum,
+            styp: 0,
+            proj: 0,
+            declared_project_code: None,
+            name: format!("extra_element_dbnums/{dbnum}"),
+            path: None,
+            project: None,
+            shadowed: Vec::new(),
+        })
+        .collect()
+}
+
+/// 绑定后的补充成员按文件头收下：收 DESI / ISOD，以及它们引用、MDB 却没声明的 CATA
+///（251095 的管件 SPRE 指向 251049 /SP_LO），库号必须对得上。没文件、读不动、类型不对的
+/// 各记一条问题，不进成员——补充名单写错了要能被看见，而不是静默少一个库。
+fn admit_extra_members(
+    bound: Vec<MdbDatabase>,
+    mut header: impl FnMut(&Path) -> anyhow::Result<(i32, String)>,
+) -> (Vec<MdbDatabase>, Vec<String>) {
+    let mut admitted = Vec::new();
+    let mut problems = Vec::new();
+    for mut db in bound {
+        let Some(path) = db.path.clone() else {
+            problems.push(format!(
+                "extra_element_dbnums 的 dbnum {} 在声明项目的库目录里没有文件，不进成员",
+                db.dbnum
+            ));
+            continue;
+        };
+        match header(&path) {
+            Ok((dbnum, db_type)) if dbnum == db.dbnum as i32 => {
+                db.styp = match db_type.to_ascii_uppercase().as_str() {
+                    "DESI" => DESI_STYP,
+                    "ISOD" => ISOD_STYP,
+                    "CATA" => CATA_STYP,
+                    other => {
+                        problems.push(format!(
+                            "extra_element_dbnums 的 dbnum {} 是 {other} 库（{}），只收 DESI / ISOD / CATA，不进成员",
+                            db.dbnum,
+                            path.display()
+                        ));
+                        continue;
+                    }
+                };
+                admitted.push(db);
+            }
+            Ok((dbnum, _)) => problems.push(format!(
+                "extra_element_dbnums 的 dbnum {} 绑到的 {} 文件头写的是 dbnum {dbnum}，不进成员",
+                db.dbnum,
+                path.display()
+            )),
+            Err(error) => problems.push(format!(
+                "extra_element_dbnums 的 dbnum {} 读不动文件头（{}）：{error:#}，不进成员",
+                db.dbnum,
+                path.display()
+            )),
+        }
+    }
+    (admitted, problems)
 }
 
 /// `project`'s own database directories in `plan` — where its SYS file lives.
@@ -420,6 +557,9 @@ pub struct UnboundDeclaration {
     /// 到 [`MdbMembership::access_of`]。绑定只换文件归属，不换声明语义。
     pub access: BTreeMap<u32, DbAccess>,
     pub problems: Vec<String>,
+    /// CURD 里没能落成 `databases` 一员的声明数：解不出库号的 `DB`，加上 DBSET 展开时跳过的成员 /
+    /// 可能少的库（[`CurdExpansion::lost`]）。随声明一路带到 [`MdbMembership::declaration_complete`]。
+    pub undecoded: usize,
 }
 
 /// Find the SYS file among `own_dirs` that declares `mdb` and read the
@@ -439,13 +579,14 @@ pub(crate) fn read_unbound_declaration(
     for sys in sys_candidates(own_dirs) {
         tried.push(sys.display().to_string());
         match read_declaration(&sys, project, &wanted, &[]) {
-            Ok(Some((databases, expansion_problems, access))) => {
+            Ok(Some((databases, expansion_problems, access, undecoded))) => {
                 problems.extend(expansion_problems);
                 return Ok(UnboundDeclaration {
                     sys,
                     databases,
                     access,
                     problems,
+                    undecoded,
                 });
             }
             Ok(None) => {
@@ -697,6 +838,10 @@ struct CurdExpansion {
     dbset_entries: usize,
     /// Anything the walk had to skip or approximate; a person should see these.
     problems: Vec<String>,
+    /// `problems` 里**可能让清单少库**的那几种各记一笔：带 `DBCRITERIA` 的 DBSET（E3D 还会按条件补库）、
+    /// 没有 `DBF` 的 DBL、没有 `DBSTF` 的 DBSTL、类型不对或不在索引里的成员。同一个库出现两次只是重复，
+    /// 不算。非零 = `entries` 不是 E3D 打开这个 MDB 时的全部库。
+    lost: usize,
 }
 
 /// `MDB.CURD` as E3D opens it: what core.dll's `CURRFU` pseudo-attribute yields
@@ -764,6 +909,7 @@ fn expand_one_dbset<E: CurdElements>(
         return Ok(());
     }
     if elements.has_db_criteria(dbset)? {
+        out.lost += 1;
         out.problems.push(format!(
             "{chain} 带 DBCRITERIA 动态条件；本实现只展开 DBL/DBSTL 静态成员，E3D 还会把满足条件的库补进来，\
              该 DBSET 可能少库"
@@ -771,6 +917,7 @@ fn expand_one_dbset<E: CurdElements>(
     }
     for member in elements.member_refnos(dbset)? {
         let member_id = format!("{}/{}", member.get_0(), member.get_1());
+        // 下面四种「已跳过」各算一笔 `lost`：跳过的那个成员本来可能带进一个库。
         match elements.element_type(member)?.as_deref() {
             Some("DBL") => match elements.get_ref(member, "DBF")? {
                 Some(db) => {
@@ -781,9 +928,12 @@ fn expand_one_dbset<E: CurdElements>(
                         });
                     }
                 }
-                None => out.problems.push(format!(
-                    "{chain} 成员 DBL {member_id} 没有 DBF 引用，已跳过"
-                )),
+                None => {
+                    out.lost += 1;
+                    out.problems.push(format!(
+                        "{chain} 成员 DBL {member_id} 没有 DBF 引用，已跳过"
+                    ));
+                }
             },
             Some("DBSTL") => match elements.get_ref(member, "DBSTF")? {
                 Some(nested) => {
@@ -791,16 +941,25 @@ fn expand_one_dbset<E: CurdElements>(
                         format!("{chain} > DBSET {}/{}", nested.get_0(), nested.get_1());
                     expand_one_dbset(elements, nested, &nested_chain, seen_dbs, seen_dbsets, out)?;
                 }
-                None => out.problems.push(format!(
-                    "{chain} 成员 DBSTL {member_id} 没有 DBSTF 引用，已跳过"
-                )),
+                None => {
+                    out.lost += 1;
+                    out.problems.push(format!(
+                        "{chain} 成员 DBSTL {member_id} 没有 DBSTF 引用，已跳过"
+                    ));
+                }
             },
-            Some(other) => out.problems.push(format!(
-                "{chain} 成员 {member_id} 类型 {other} 不是 DBL/DBSTL，已跳过"
-            )),
-            None => out.problems.push(format!(
-                "{chain} 成员 {member_id} 不在最新会话索引中，已跳过"
-            )),
+            Some(other) => {
+                out.lost += 1;
+                out.problems.push(format!(
+                    "{chain} 成员 {member_id} 类型 {other} 不是 DBL/DBSTL，已跳过"
+                ));
+            }
+            None => {
+                out.lost += 1;
+                out.problems.push(format!(
+                    "{chain} 成员 {member_id} 不在最新会话索引中，已跳过"
+                ));
+            }
         }
     }
     Ok(())
@@ -808,13 +967,21 @@ fn expand_one_dbset<E: CurdElements>(
 
 /// `Ok(None)` when the file parses but holds no MDB of that name — the caller
 /// moves on to the next candidate rather than failing. `Ok(Some)` carries the
-/// databases plus the problems the CURD expansion had to report.
+/// databases plus the problems the CURD expansion had to report, and how many
+/// declarations did not make it into the list ([`UnboundDeclaration::undecoded`]).
 fn read_declaration(
     sys: &Path,
     project: &str,
     wanted: &str,
     projects: &[(String, DirInventory)],
-) -> anyhow::Result<Option<(Vec<MdbDatabase>, Vec<String>, BTreeMap<u32, DbAccess>)>> {
+) -> anyhow::Result<
+    Option<(
+        Vec<MdbDatabase>,
+        Vec<String>,
+        BTreeMap<u32, DbAccess>,
+        usize,
+    )>,
+> {
     // e3d-io 读法（parse_pdms_db 退役清单 §B5）：SYS 库按最新会话钉进 `DbSet`
     // （模板 `sysvir.dat`）；Global Project 的 MDB 在本地 SYS、DB 声明在同目录 GLB，
     // `DbSet` 经文件头索引按 refno 自带的 dbno 惰性补开后者。MDB 元素按 SYS 的固定结构
@@ -955,6 +1122,8 @@ fn read_declaration(
             root.get_1()
         )
     })?;
+    // DBSET 展开时可能少掉的库，与下面解不出库号的声明合起来就是「清单不全」的那一笔。
+    let lost_in_dbsets = expansion.lost;
     let mut problems = Vec::with_capacity(expansion.problems.len());
     for problem in expansion.problems {
         let message = format!(
@@ -1138,7 +1307,12 @@ fn read_declaration(
         skipped_databases,
         &counts_by_styp,
     ));
-    Ok(Some((databases, problems, access)))
+    Ok(Some((
+        databases,
+        problems,
+        access,
+        skipped_databases + lost_in_dbsets,
+    )))
 }
 
 /// Same-directory project administration files, keyed by the dbnum read from
@@ -1416,13 +1590,11 @@ impl SysDb {
         let mdb_noun = e3d_attlib::db1_hash("MDB");
         let mdbw_noun = e3d_attlib::db1_hash("MDBW");
         let mdbw = self.set.element(SYS_MDB_WORLD);
-        let mdbw_ok = mdbw
-            .exists()
-            .map_err(|error| anyhow::anyhow!("检查 SYS MDBW {SYS_MDB_WORLD} 是否存在失败: {error}"))?
-            && mdbw
-                .noun_hash()
-                .map_err(|error| anyhow::anyhow!("读 SYS MDBW {SYS_MDB_WORLD} 的 noun 失败: {error}"))?
-                == mdbw_noun;
+        let mdbw_ok = mdbw.exists().map_err(|error| {
+            anyhow::anyhow!("检查 SYS MDBW {SYS_MDB_WORLD} 是否存在失败: {error}")
+        })? && mdbw.noun_hash().map_err(|error| {
+            anyhow::anyhow!("读 SYS MDBW {SYS_MDB_WORLD} 的 noun 失败: {error}")
+        })? == mdbw_noun;
         if !mdbw_ok {
             report_sys_error(&format!(
                 "[SYS 解析] dbno={} 的 {SYS_MDB_WORLD} 不是 MDBW（格式假设被打破），回落到 Named 档全库扫描找 {name}",
@@ -1684,10 +1856,8 @@ impl DirInventory {
                     inventory.dirs_scanned += 1;
                     inventory.entries += entry_count;
                     for path in paths {
-                        let Some(parsed) = path
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .and_then(
+                        let Some(parsed) =
+                            path.file_name().and_then(|name| name.to_str()).and_then(
                                 crate::data_interface::extract_family::parse_extract_file_name,
                             )
                         else {
@@ -1707,7 +1877,10 @@ impl DirInventory {
                     ));
                 }
                 Err(error) => {
-                    let problem = format!("库目录 {}（项目 {project}）枚举失败：{error}", dir.display());
+                    let problem = format!(
+                        "库目录 {}（项目 {project}）枚举失败：{error}",
+                        dir.display()
+                    );
                     report_sys_error(&format!("[mdb-bind] {problem}"));
                     inventory.problems.push(problem);
                 }
@@ -1813,10 +1986,7 @@ fn locate_declared(
 /// 纯内存操作：目录枚举在 [`DirInventory::from_dirs`] 已经做完，这里只查索引。
 /// 排序口径不变——`leaves`/`masters` 各自排序、最高 extract 叶胜出、其余全进
 /// `rest`——与枚举先后无关，所以索引化不改动任何选主结果。
-fn pick_within_project(
-    inventory: &DirInventory,
-    dbnum: u32,
-) -> Option<(PathBuf, Vec<PathBuf>)> {
+fn pick_within_project(inventory: &DirInventory, dbnum: u32) -> Option<(PathBuf, Vec<PathBuf>)> {
     let mut masters: Vec<PathBuf> = Vec::new();
     let mut leaves: Vec<(u32, PathBuf)> = Vec::new();
     for (extract, path) in inventory.by_dbnum.get(&dbnum)? {
@@ -2314,6 +2484,63 @@ mod tests {
         );
     }
 
+    // ---- extra_element_dbnums 补充成员（ADR-095）----
+
+    #[test]
+    fn extra_members_skip_declared_dbnums() {
+        let declared = vec![db(8000, DESI_STYP, "*AMS/DESIGN", true)];
+        let extra = extra_member_declarations(&declared, &[8000, 251095]);
+        assert_eq!(
+            extra.iter().map(|db| db.dbnum).collect::<Vec<_>>(),
+            vec![251095]
+        );
+        assert!(extra[0].path.is_none() && extra[0].declared_project_code.is_none());
+    }
+
+    #[test]
+    fn extra_members_are_typed_by_file_header_and_only_design_or_catalogue_pass() {
+        let bound = vec![
+            db(251095, 0, "extra", true),
+            db(251137, 0, "extra", true),
+            db(7000, 0, "extra", true),
+            db(5200, 0, "extra", true),
+            db(9, 0, "extra", false),
+            db(10, 0, "extra", true),
+        ];
+        let (admitted, problems) = admit_extra_members(bound, |path| {
+            let name = path.to_string_lossy();
+            Ok(if name.contains("x251095") {
+                (251095, "DESI".to_string())
+            } else if name.contains("x251137") {
+                (251137, "isod".to_string())
+            } else if name.contains("x7000") {
+                (7000, "CATA".to_string())
+            } else if name.contains("x5200") {
+                (5200, "PROP".to_string())
+            } else {
+                (11, "DESI".to_string())
+            })
+        });
+        assert_eq!(
+            admitted
+                .iter()
+                .map(|db| (db.dbnum, db.styp))
+                .collect::<Vec<_>>(),
+            vec![(251095, DESI_STYP), (251137, ISOD_STYP), (7000, CATA_STYP)]
+        );
+        assert_eq!(problems.len(), 3, "{problems:#?}");
+        assert!(problems.iter().all(|p| p.contains("extra_element_dbnums")));
+    }
+
+    #[test]
+    fn model_databases_append_extras_after_the_declaration() {
+        let mut membership = membership();
+        membership.extras = vec![db(251095, DESI_STYP, "extra", true)];
+        assert_eq!(membership.databases().len(), 4, "声明口径不含补充成员");
+        let dbnums: Vec<u32> = membership.model_databases().map(|db| db.dbnum).collect();
+        assert_eq!(dbnums, vec![6002, 8000, 5100, 7323, 251095]);
+    }
+
     fn db(dbnum: u32, styp: i64, name: &str, on_disk: bool) -> MdbDatabase {
         MdbDatabase {
             dbnum,
@@ -2337,9 +2564,21 @@ mod tests {
                 db(5100, DICT_STYP, "*CNPESTD/DICT", true),
                 db(7323, DICT_STYP, "*MASTER/MDSDICT", false),
             ],
+            extras: Vec::new(),
             access: BTreeMap::new(),
             problems: Vec::new(),
+            undecoded: 0,
         }
+    }
+
+    /// 清单全不全只看「有没有声明没能落成成员」：声明了没绑到文件的库（`7323`）照样在清单里，不影响；
+    /// 有一条解不出来就不全了——这时不能拿「不在清单里」当「不是 MDB 的成员」。
+    #[test]
+    fn a_declaration_with_an_undecoded_entry_is_not_complete() {
+        let membership = membership();
+        assert!(membership.unresolved().any(|db| db.dbnum == 7323));
+        assert!(membership.declaration_complete());
+        assert!(!membership.test_with_undecoded(1).declaration_complete());
     }
 
     /// `mdb_scope` 阶段行只数元素库：字典库既不进 `dbnums` 也不进 `unbound`（与本期执行范围同一口径）；
@@ -2365,8 +2604,7 @@ mod tests {
             ],
         );
 
-        let refreshed =
-            rebind_phase_line(&after, Some(&before), RebindReason::SystRefresh, 4120);
+        let refreshed = rebind_phase_line(&after, Some(&before), RebindReason::SystRefresh, 4120);
         // 拆开写：下一条用例全仓数这一行的字面量，只许生产代码那一处。
         assert_eq!(
             refreshed,
@@ -2842,6 +3080,7 @@ mod tests {
         assert_eq!(refnos(&expansion), vec![r(2), r(1)]);
         assert_eq!(expansion.problems.len(), 1, "{:?}", expansion.problems);
         assert!(expansion.problems[0].contains("CURD[2] 24575/2"));
+        assert_eq!(expansion.lost, 0, "同一个库出现两次只是重复，清单没少库");
     }
 
     /// What E3D would do with these is fail or guess; here each is a reported
@@ -2869,6 +3108,8 @@ mod tests {
             assert!(problems.contains(required), "缺少 {required}:\n{problems}");
         }
         assert_eq!(expansion.problems.len(), 5, "{problems}");
+        // 这五种每一种都可能让清单少一个库：一处都不许漏记，否则「清单不全」就看不出来。
+        assert_eq!(expansion.lost, 5, "{problems}");
     }
 
     /// Entries that are neither DB nor DBSET — a missing element included —
@@ -2906,3 +3147,8 @@ mod tests {
 #[cfg(test)]
 #[path = "mdb_membership_sys_nav_tests.rs"]
 mod sys_nav_tests;
+
+/// `extra_element_dbnums` 补充成员的真库门（ADR-095）：只在装了 AMS 的机器上手动跑。
+#[cfg(test)]
+#[path = "mdb_membership_extra_live_tests.rs"]
+mod extra_live_tests;

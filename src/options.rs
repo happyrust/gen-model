@@ -85,6 +85,11 @@ pub struct DbOptionExt {
     #[serde(default)]
     pub auto_initialize_new_dbnums: Option<bool>,
 
+    /// 节点缺数据时，生成预检报出「要不要先解析保存」，人确认后经 `POST /api/v1/node/data-ingest`
+    /// 带出所属库整库入库（Spec 041、ADR-103）。代码缺省关，部署包生成的配置显式写开；只在落盘（摄入）形态下起作用。
+    #[serde(default)]
+    pub node_generate_data_ingest: Option<bool>,
+
     /// 数据增量批次消费（默认 `true`）。关闭时仍扫描、入队，但 worker 不领取批次。
     #[serde(default)]
     pub data_incremental: Option<bool>,
@@ -105,8 +110,8 @@ pub struct DbOptionExt {
 
     // `room_incremental`（房间增量阶段的开关）与 `room_resident_model`（常驻房间模型的开关）
     // 两个键随房间流程退役（ADR-073 D7；ADR-067 D9 作废）：房间归属随每个生成根算出、与模型行
-    // 同事务落库，没有独立的房间阶段可开关；常驻房间模型是那一步的算法输入，随 `spatial_compute`
-    // 一道门走。配置里再写这两个键会进「未知键」告警名单。
+    // 同事务落库，没有独立的房间阶段可开关；常驻房间模型是那一步的算法输入，只随编译期
+    // `project_hd` / `project_hh` 特性一道门走。配置里再写这两个键会进「未知键」告警名单。
     /// **已退役（2026-10-23）**：房间归属计算不再是开关，算得了房间的进程恒开（见 [`room_membership`]）。
     /// 键还留在结构里只为了老配置读得进、不进「未知键」告警；写了不生效，启动横幅点名
     /// （[`room_membership_notices`]）。与 `in_memory_db` 同一条先例。
@@ -169,6 +174,9 @@ pub struct DbOptionExt {
     /// 历史快照（`POST /model/history/generate` 造的 `Historical(*)` 作用域）最多同时留几格（没写 = 16；0 = 不限）。详见 [`model_historical_snapshots_max`]。
     #[serde(default)]
     pub model_historical_snapshots_max: Option<usize>,
+    /// 整库模型重排最多连着失败几次就停下等人（没写 = 3；0 = 不限）。详见 [`model_whole_library_retry_limit`]。
+    #[serde(default)]
+    pub model_whole_library_retry_limit: Option<usize>,
     /// 实时历史查询同时计算几个（1–64，没写 = 4）。详见 [`model_history_realtime_concurrency`]。
     #[serde(default)]
     pub model_history_realtime_concurrency: Option<i64>,
@@ -283,6 +291,14 @@ pub struct DbOptionExt {
     /// 详见 [`model_design_reference_cascade`]。
     #[serde(default)]
     pub model_design_reference_cascade: Option<bool>,
+
+    /// GPSET 规则组 `SCOSEL` 求值（分组节点 G3，**默认 false = 关**）。
+    ///
+    /// 开着时 `/tree/children?resolved=1`、`/model/generate`、`/model/records` 对规则组会
+    /// 额外回规则命中的成员（`ResolvedMember::Rule`，`via` 是 `null`）；关着时全部响应与
+    /// 引入前**逐字相同**。详见 [`group_scosel`]。
+    #[serde(default)]
+    pub group_scosel: Option<bool>,
 
     /// `[review_auth]`：三维校审接口的 JWT 鉴权。详见 [`ReviewAuthSection`]。
     #[serde(default)]
@@ -405,7 +421,10 @@ pub const DEFAULT_REVIEW_ATTACHMENTS_DIR: &str = "review_attachments";
 
 /// 空白串按「没配」处理：TOML 里留一对空引号是「我还没填」，不是「我要一个空值」。
 fn non_blank(value: Option<&String>) -> Option<&str> {
-    value.map(String::as_str).map(str::trim).filter(|value| !value.is_empty())
+    value
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
 }
 
 impl ReviewAuthSection {
@@ -464,7 +483,10 @@ pub fn platform_auth() -> PlatformAuthSection {
 
 /// `[review_attachments]` 的取值（没写就是一整段缺省）。
 pub fn review_attachments() -> ReviewAttachmentsSection {
-    load_ext_fields().review_attachments.clone().unwrap_or_default()
+    load_ext_fields()
+        .review_attachments
+        .clone()
+        .unwrap_or_default()
 }
 
 /// 环境变量名：明知校审数据活不过重启也要启用校审域。
@@ -562,6 +584,7 @@ impl From<DbOption> for DbOptionExt {
             data_batch_workers: None,
             startup_autorun: None,
             auto_initialize_new_dbnums: None,
+            node_generate_data_ingest: None,
             data_incremental: None,
             model_incremental: None,
             model_incremental_types: None,
@@ -580,6 +603,7 @@ impl From<DbOption> for DbOptionExt {
             model_element_cache_max_entries: None,
             model_generation_input_max_dbnums: None,
             model_historical_snapshots_max: None,
+            model_whole_library_retry_limit: None,
             model_history_realtime_concurrency: None,
             model_history_realtime_cache: None,
             model_history_query_timeout_secs: None,
@@ -604,6 +628,7 @@ impl From<DbOption> for DbOptionExt {
             model_structural_connection_cascade: None,
             model_cable_endpoint_cascade: None,
             model_design_reference_cascade: None,
+            group_scosel: None,
             review_auth: None,
             platform_auth: None,
             review_attachments: None,
@@ -646,6 +671,8 @@ struct DbOptionExtFields {
     #[serde(default)]
     auto_initialize_new_dbnums: Option<bool>,
     #[serde(default)]
+    node_generate_data_ingest: Option<bool>,
+    #[serde(default)]
     data_incremental: Option<bool>,
     #[serde(default)]
     model_incremental: Option<bool>,
@@ -653,6 +680,8 @@ struct DbOptionExtFields {
     model_incremental_types: Option<Vec<String>>,
     #[serde(default)]
     room_membership: Option<bool>,
+    #[serde(default)]
+    room_enabled: Option<bool>,
     #[serde(default)]
     spec_value_rules: Option<Vec<SpecValueRuleConfig>>,
     #[serde(default)]
@@ -663,6 +692,8 @@ struct DbOptionExtFields {
     project_search_paths: Option<Vec<String>>,
     #[serde(default)]
     watch_dbnums: Option<Vec<u32>>,
+    #[serde(default)]
+    extra_element_dbnums: Option<Vec<u32>>,
     #[serde(default)]
     block_file_identity_conflicts: Option<bool>,
     #[serde(default)]
@@ -683,6 +714,8 @@ struct DbOptionExtFields {
     model_generation_input_max_dbnums: Option<usize>,
     #[serde(default)]
     model_historical_snapshots_max: Option<usize>,
+    #[serde(default)]
+    model_whole_library_retry_limit: Option<usize>,
     #[serde(default)]
     model_history_realtime_concurrency: Option<i64>,
     #[serde(default)]
@@ -730,6 +763,8 @@ struct DbOptionExtFields {
     model_cable_endpoint_cascade: Option<bool>,
     #[serde(default)]
     model_design_reference_cascade: Option<bool>,
+    #[serde(default)]
+    group_scosel: Option<bool>,
     #[serde(default)]
     review_auth: Option<ReviewAuthSection>,
     #[serde(default)]
@@ -858,6 +893,10 @@ fn load_ext_fields() -> &'static DbOptionExtFields {
             // 表，谁就一定听得见，不依赖任何人记得去打印它。
             eprintln!("{notice}");
         }
+        if let Some(notice) = extra_element_dbnums_notice(fields.extra_element_dbnums.as_deref()) {
+            // 补充成员把 MDB 之外的库拉进范围，是非常规状态：和读坏配置同一处、同一条路出声。
+            eprintln!("{notice}");
+        }
         fields
     })
 }
@@ -965,7 +1004,11 @@ fn meshes_dir_notice_for(
 fn same_dir(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
+        // 夹具和配置里的 Windows 路径在 Linux 上不存在，按两种斜杠归一后的字面比较。
+        _ => {
+            crate::data_interface::project_paths::path_key(a)
+                == crate::data_interface::project_paths::path_key(b)
+        }
     }
 }
 
@@ -1002,6 +1045,7 @@ pub fn get_db_option_ext() -> DbOptionExt {
         data_batch_workers: ext.data_batch_workers,
         startup_autorun: ext.startup_autorun,
         auto_initialize_new_dbnums: ext.auto_initialize_new_dbnums,
+        node_generate_data_ingest: ext.node_generate_data_ingest,
         data_incremental: ext.data_incremental,
         model_incremental: ext.model_incremental,
         model_incremental_types: ext.model_incremental_types.clone(),
@@ -1020,6 +1064,7 @@ pub fn get_db_option_ext() -> DbOptionExt {
         model_element_cache_max_entries: ext.model_element_cache_max_entries,
         model_generation_input_max_dbnums: ext.model_generation_input_max_dbnums,
         model_historical_snapshots_max: ext.model_historical_snapshots_max,
+        model_whole_library_retry_limit: ext.model_whole_library_retry_limit,
         model_history_realtime_concurrency: ext.model_history_realtime_concurrency,
         model_history_realtime_cache: ext.model_history_realtime_cache,
         model_history_query_timeout_secs: ext.model_history_query_timeout_secs,
@@ -1044,6 +1089,7 @@ pub fn get_db_option_ext() -> DbOptionExt {
         model_structural_connection_cascade: ext.model_structural_connection_cascade,
         model_cable_endpoint_cascade: ext.model_cable_endpoint_cascade,
         model_design_reference_cascade: ext.model_design_reference_cascade,
+        group_scosel: ext.group_scosel,
         review_auth: ext.review_auth.clone(),
         platform_auth: ext.platform_auth.clone(),
         review_attachments: ext.review_attachments.clone(),
@@ -1222,6 +1268,36 @@ pub fn model_historical_snapshots_max() -> usize {
             .as_deref(),
         load_ext_fields().model_historical_snapshots_max,
         MODEL_HISTORICAL_SNAPSHOTS_MAX_DEFAULT,
+    )
+}
+
+/// 环境变量名：一次性覆盖 [`model_whole_library_retry_limit`]，不必改配置文件。
+pub const MODEL_WHOLE_LIBRARY_RETRY_LIMIT_ENV: &str = "AIOS_MODEL_WHOLE_LIBRARY_RETRY_LIMIT";
+/// [`model_whole_library_retry_limit`] 没写时的默认值：**3**（2026-11-11，用户定「连续几次失败后停下等人」，数字的理由见函数文档）。
+pub const MODEL_WHOLE_LIBRARY_RETRY_LIMIT_DEFAULT: usize = 3;
+
+/// 整库模型重排（起点 0 的 `ModelOnly`）最多**连着**失败几次就停下等人
+/// （`DbOption.toml` 的 `model_whole_library_retry_limit`，环境变量 [`MODEL_WHOLE_LIBRARY_RETRY_LIMIT_ENV`] 压过；
+/// 没写 = [`MODEL_WHOLE_LIBRARY_RETRY_LIMIT_DEFAULT`] = 3，**写 0 = 不限**）。
+///
+/// 模型水位从没盖过的库（`model_sesno <= 0`），稳态补偿每次重排都是**整库**——不是只重算上次没成的根。
+/// 这种任务败在还会重试的根上时不停跑（ADR-090 D1：按根退避重试），于是每等完一段退避就把整个库再算一遍：
+/// 7997 一遍约 8 分钟、6,772 根全部重写。没有这道上限时，同一错误要到那根被判死（连败 5 次）才停，约 40 分钟；
+/// 错误每次不一样的话永远停不下来，退避封顶后每 10 分钟整库重算一遍。
+///
+/// 为什么是 3：第 1 次失败可能只是一时的（库抖动、写冲突）；隔 30 s 再来的第 2 次盖得住「慢一点才恢复」；
+/// 第 3 次还败，就不是再等等能好的了，接着整库重算只是白烧——7997 上封顶约 24 分钟。它故意比「同错连败 5 次判死」
+/// 小：那条线管的是只重算欠账根的便宜重试，这一条管的是每次都重算全库的贵重试。
+///
+/// 到上限怎么停、怎么解除见 `batch_worker::ParkCause::WholeLibraryRetryLimit`；停法与数据批次失败、
+/// 失败根全部判死是同一套（同一本失败账），只是原因另记。
+pub fn model_whole_library_retry_limit() -> usize {
+    effective_count_limit(
+        std::env::var(MODEL_WHOLE_LIBRARY_RETRY_LIMIT_ENV)
+            .ok()
+            .as_deref(),
+        load_ext_fields().model_whole_library_retry_limit,
+        MODEL_WHOLE_LIBRARY_RETRY_LIMIT_DEFAULT,
     )
 }
 
@@ -1791,6 +1867,17 @@ pub fn watch_dbnums() -> Vec<u32> {
     normalise_watch_dbnums(load_ext_fields().watch_dbnums.as_deref())
 }
 
+/// 补充成员（`DbOption.toml` 的 `extra_element_dbnums`，**默认空**）：MDB 的 CURD 里没有、
+/// 但要和 MDB 声明的库一样追增量、建模型的设计库，以及它们引用、MDB 也没声明的目录库（CATA
+/// 只进模型面的目录定位，见 ADR-095 D7）。
+///
+/// 只增不减（ADR-095）：它只能往 [`crate::data_interface::update_scope::UpdateScope`] 的
+/// 放行集合里加库，不能把 MDB 声明的库挡掉——那是 issue #10 `manual_db_nums` 的老路。
+/// 去重保序口径与 [`watch_dbnums`] 相同。
+pub fn extra_element_dbnums() -> Vec<u32> {
+    normalise_watch_dbnums(load_ext_fields().extra_element_dbnums.as_deref())
+}
+
 /// `[rvm_check]`。没写这一段时每个路径都是 `None`，由调用方按可执行文件位置补。
 pub fn rvm_check_section() -> RvmCheckSection {
     load_ext_fields().rvm_check.clone().unwrap_or_default()
@@ -1806,6 +1893,23 @@ fn normalise_watch_dbnums(configured: Option<&[u32]>) -> Vec<u32> {
         }
     }
     normalised
+}
+
+/// `extra_element_dbnums` 非空时启动要说的那句话；空表或缺省不出声。
+fn extra_element_dbnums_notice(configured: Option<&[u32]>) -> Option<String> {
+    let dbnums = normalise_watch_dbnums(configured);
+    if dbnums.is_empty() {
+        return None;
+    }
+    let listed = dbnums
+        .iter()
+        .map(|dbnum| dbnum.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    Some(format!(
+        "⚠ 补充成员生效：DbOption.toml 的 extra_element_dbnums 把 {} 个 MDB 之外的库加进执行范围：{listed}",
+        dbnums.len()
+    ))
 }
 
 /// 跨项目 DICT/CATA 同 dbnum 的选主顺序。空列表不猜优先级：只有实际发生冲突时
@@ -2027,6 +2131,67 @@ fn effective_auto_initialize_new_dbnums(
         .unwrap_or(true)
 }
 
+pub const NODE_GENERATE_DATA_INGEST_ENV: &str = "AIOS_NODE_GENERATE_DATA_INGEST";
+
+/// 单测里摁住 [`node_generate_data_ingest`] 的进程内覆盖（0 = 按配置来），形状与理由同
+/// [`AutoInitializeNewDbnumsOverride`]。
+#[cfg(test)]
+static NODE_GENERATE_DATA_INGEST_OVERRIDE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(test)]
+static NODE_GENERATE_DATA_INGEST_OVERRIDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct NodeGenerateDataIngestOverride {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl NodeGenerateDataIngestOverride {
+    pub(crate) fn set(on: bool) -> Self {
+        let lock = NODE_GENERATE_DATA_INGEST_OVERRIDE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        NODE_GENERATE_DATA_INGEST_OVERRIDE
+            .store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::SeqCst);
+        Self { _lock: lock }
+    }
+}
+
+#[cfg(test)]
+impl Drop for NodeGenerateDataIngestOverride {
+    fn drop(&mut self) {
+        NODE_GENERATE_DATA_INGEST_OVERRIDE.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// 节点缺数据时能不能经人确认带出整库入库（Spec 041、ADR-103）。**环境变量 > 配置键 > 缺省关**。
+pub fn node_generate_data_ingest() -> bool {
+    #[cfg(test)]
+    match NODE_GENERATE_DATA_INGEST_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    effective_node_generate_data_ingest(
+        load_ext_fields().node_generate_data_ingest,
+        std::env::var(NODE_GENERATE_DATA_INGEST_ENV).ok().as_deref(),
+    )
+}
+
+/// 缺省**关**：现有测试、回放脚本、开发配置都不受影响；部署包生成的配置显式写开。环境变量两个方向
+/// 都压得过配置，认不出的值按没设处理。
+fn effective_node_generate_data_ingest(
+    configured: Option<bool>,
+    env_override: Option<&str>,
+) -> bool {
+    env_override
+        .and_then(parse_bool_flag)
+        .or(configured)
+        .unwrap_or(false)
+}
+
 /// 环境变量名：数据面读哪儿（ADR-053 direct 生成读 / ADR-058 D8）。
 ///
 /// 数据面**只有一条读路由**：`direct`（e3d-io 直接读库文件）。`db` 那一档——读 SurrealDB 的
@@ -2192,26 +2357,51 @@ fn normalise_model_incremental_types(configured: Option<&[String]>) -> Vec<Strin
     normalised
 }
 
-/// 临时只跑模型生成时关闭所有空间派生工作，不改 `DbOption.toml`。
+/// 旧环境变量名（`AIOS_SPATIAL_COMPUTE`）。**已退役**：空间树装载、同步、常驻房间模型与后置
+/// AABB 计算现已恒开，不再支持通过环境变量关闭；若外部环境仍设着它，只会在启动提示与横幅中被点名
+/// （[`retired_spatial_compute_notice`] / [`room_membership_notices`]），行为仍按开启执行。
 pub const SPATIAL_COMPUTE_ENV: &str = "AIOS_SPATIAL_COMPUTE";
 
-/// 是否执行空间树装载、同步和后置 AABB 阶段（默认开启）。
+/// 是否执行空间树装载、同步和后置 AABB 阶段（恒开）。
 ///
-/// 关闭只暂停派生数据计算；模型发布仍递增 spatial epoch，使下次重新开启时能发现
-/// 空间快照已经陈旧并从持久化指针重建。
+/// `AIOS_SPATIAL_COMPUTE` 已退役：即便外部启动脚本仍传入 `AIOS_SPATIAL_COMPUTE=0` / `false` / `off`，
+/// 本函数仍恒返回 `true`。
 pub fn spatial_compute() -> bool {
-    effective_spatial_compute(std::env::var(SPATIAL_COMPUTE_ENV).ok().as_deref())
+    true
 }
 
-fn effective_spatial_compute(env_override: Option<&str>) -> bool {
-    env_override.and_then(parse_bool_flag).unwrap_or(true)
+/// 环境变量 [`SPATIAL_COMPUTE_ENV`] 还设着时的一句启动点名；没设回 `None`。
+///
+/// 空间树与常驻房间计算现已恒开，设 `AIOS_SPATIAL_COMPUTE=0` 不再能关停它们；静默吃掉会让部署者
+/// 误以为自己关了空间计算与房间归属，因此必须在启动提示与横幅里点名「已退役、恒开运行」。
+pub fn retired_spatial_compute_notice() -> Option<String> {
+    retired_spatial_compute_notice_for(
+        std::env::var_os(SPATIAL_COMPUTE_ENV).as_deref(),
+        ROOM_HIERARCHY_COMPILED,
+    )
+}
+
+fn retired_spatial_compute_notice_for(
+    env_value: Option<&OsStr>,
+    hierarchy: bool,
+) -> Option<String> {
+    let value = env_value?;
+    let running = if hierarchy {
+        "按开启运行（空间树与常驻房间计算恒开）"
+    } else {
+        "空间树按开启运行（编译时没有 project_hd / project_hh 特性，常驻房间模型不建）"
+    };
+    Some(format!(
+        "⚠ 环境变量 {SPATIAL_COMPUTE_ENV} = {value:?} 已退役（空间树与常驻房间模型现已恒开、\
+         不再是开关，设了不生效）；{running}。请从环境中移除它"
+    ))
 }
 
 // `room_incremental()` 与 `room_resident_model()` 两个开关（各带一个 `AIOS_ROOM_*` 环境变量、
 // 前者还带单测覆盖守卫）曾在这里——ADR-033 三阶段的房间那一档、ADR-067 D9 的常驻模型开关。
 // 随房间流程退役（ADR-073 D7、源码钉 6）：房间归属随每个生成根算出、与模型行同事务落库，
 // 「房间阶段」没了，开关只剩一个永远不被问的布尔；常驻房间模型是逐根计算的算法输入，
-// 只随 `spatial_compute` 与 project_hd / project_hh 特性一道门走。
+// 只随编译期 `project_hd` / `project_hh` 特性一道门走。
 
 /// `DbOption.toml` 里 `spec_value_rules` 的一条：`{ value = 1, keywords = ["PIPE"] }`。
 ///
@@ -2247,7 +2437,9 @@ pub fn spec_value_rules() -> Vec<SpecValueRuleConfig> {
     effective_spec_value_rules(load_ext_fields().spec_value_rules.as_deref())
 }
 
-fn effective_spec_value_rules(configured: Option<&[SpecValueRuleConfig]>) -> Vec<SpecValueRuleConfig> {
+fn effective_spec_value_rules(
+    configured: Option<&[SpecValueRuleConfig]>,
+) -> Vec<SpecValueRuleConfig> {
     let rules: Vec<SpecValueRuleConfig> = configured
         .filter(|rules| !rules.is_empty())
         .map(|rules| rules.to_vec())
@@ -2334,9 +2526,15 @@ pub struct MbdTypeRuleConfig {
 /// RACK（`:SUPP` 支架看它属主的名字）；设备的 HVACEQUI / ELECEQUI（L71-74）这一版窗体都没有，按 EM4 设备；
 /// getmbdtype 没有土建分支（L80-90 整段注释掉），按窗体 markArchForm / markCivilForm 以 SITE 名含 ARCH 分。
 ///
-/// 决定（plant3d-web#103）：ELEC 站点的 BRAN 维持 `em4_pipe`，HVACEQUI / ELECEQUI 维持 `em4_equi`，不收窄成不可
-/// 标注。getmbdtype 给它们的 ELEC / HVACEQUI / ELECEQUI 对应 EM5（暖通）/ EM8（电气）窗体，那是 MBD 模块之外的
-/// 非目标；AMS 的 EM4 管道金样 `24383_99996` 就在 `/1RX-ELECBJ` 站点下，是真管道，收窄会把它拒掉。
+/// 这张表比 getmbdtype 宽（读代码）：getmbdtype 只把 SITE 名含 INST / PIPE 的站点里的 BRAN 当管道、EQUI 当设备；
+/// 暖通、电气站点的 BRAN 给 HVAC / ELEC（L40-43），暖通站点的设备给 HVACEQUI（L71-72），都归 MBD 模块之外的窗体；
+/// L73 的 ELECPIPE 先被 L69 的 PIPE 截走，电气站点的设备、以及名字里没有这几个关键字的站点都不给类型。这张表把这些
+/// 站点的 BRAN 照 EM4 管道标、设备照 EM4 设备标。2026-11-23 用户在 plant3d-web#151 正式决定**保持当前较宽的缺省表**：
+/// 未写项目配置时避免误伤非标准命名或无关键字站点下的工艺管/设备；各项目需要收窄（如 AMS 排除电缆桥架站点、
+/// 或按专业站点区分）时，统一通过项目配置 `DbOption.toml` 的 `[mbd_type_rules]` 整表替换（写了 `rules` 就整表替换
+/// 这张缺省表的规则）。另：AMS 的 EM4 管道金样 `24383_99996` 在电气站点下，是 10 根 `/ACP1000-Ventilated` FTUB
+/// 组成的通风电缆桥架，不是真管道（2026-11-12 核对）；AMS 电气站点下的 BRAN 都是电缆桥架，未收窄配置时照这张表
+/// 按 EM4 管道出图。
 pub fn default_mbd_type_rules() -> MbdTypeRulesConfig {
     let words = |items: &[&str]| {
         items
@@ -2454,17 +2652,19 @@ pub const ROOM_MEMBERSHIP_ENV: &str = "AIOS_ROOM_MEMBERSHIP";
 
 /// 本进程算不算房间归属（ADR-073 D1 的逐根房间归属）。
 ///
-/// **2026-10-23 起不再是开关**：只要这个进程算得了房间（[`room_membership_capable`]：空间计算开着、
-/// 编进了 `project_hd` / `project_hh`）就恒开——一个生成根算完几何，紧接着用常驻房间模型里的面板做点包含
+/// **2026-10-23 起不再是开关**：只要这个进程算得了房间（[`room_membership_capable`]：编译进了
+/// `project_hd` / `project_hh`）就恒开——一个生成根算完几何，紧接着用常驻房间模型里的面板做点包含
 /// 筛选、算出它每个构件属于哪些面板，边与模型行同一笔事务落库；判定点只有一处，任务开工冻房间计算器的
 /// [`crate::fast_model::model_db_adapter::frozen_room_calculator`]。输入不全（缺 DESI 文件、面板缺几何）
 /// 是 `Degraded`，照算（ADR-073 D8–D11）。
 ///
-/// 算不了的进程（`AIOS_SPATIAL_COMPUTE=0`，或编译时没有那两个特性）根本不建常驻房间模型（`Unsupported`），
+/// 算不了的进程（编译时没有 `project_hd` / `project_hh` 特性，或本站点在 `DbOption.toml` 里写了
+/// `room_enabled = false`，见 [`room_enabled_configured`]）根本不建常驻房间模型（没编特性记 `Unsupported`，
+/// 站点关了记 `Disabled`），
 /// 返回 `false`：`frozen_room_calculator` 给 `Ok(None)`，模型根照常落库、`model_sesno` 照常前移，只是不写
 /// 房间边；那段时间里 `model_sesno` 只承诺模型几何，`/health` 的 `room_membership=false` 是判据，启动横幅点名原因
 /// （[`room_membership_off_reason`]）。开着却算不了只会让每个任务都冻不出计算器、全部根按「房间算不出来」判死，
-/// 正是 0.1.25 那次全库瘫痪的形状，所以这两道门留着。
+/// 正是 0.1.25 那次全库瘫痪的形状，所以编译期特性这道门留着；`AIOS_SPATIAL_COMPUTE` 已退役，不再允许关闭空间计算。
 ///
 /// `DbOption.toml` 的 `room_membership` 键与环境变量 [`ROOM_MEMBERSHIP_ENV`]（2026-09-10 ~ 2026-10-22 的总开关）
 /// 已退役：还认得出来（老配置不进「未知键」告警）、写了不生效，只在启动横幅点名（[`room_membership_notices`]）。
@@ -2483,54 +2683,61 @@ pub fn room_membership() -> bool {
 /// 同一对）。
 const ROOM_HIERARCHY_COMPILED: bool = cfg!(any(feature = "project_hd", feature = "project_hh"));
 
-/// 这个进程有没有房间体制可用：空间计算开着（[`spatial_compute`]）、且编进了房间层级特性。两道门
-/// 与启动段 `prepare_room_resident_at_startup` 判 `Unsupported` 的那两道逐字对应。
+/// 这个进程有没有房间体制可用：编译时有没有编进房间层级特性（`project_hd` / `project_hh`），以及本站点
+/// 有没有关掉房间（[`room_enabled_configured`]）。`AIOS_SPATIAL_COMPUTE` 已退役，空间计算与常驻房间计算
+/// 对具备特性、没关房间的站点恒开。
 fn room_membership_capable() -> bool {
-    spatial_compute() && ROOM_HIERARCHY_COMPILED
+    ROOM_HIERARCHY_COMPILED && room_enabled_configured()
 }
 
-/// 本进程算不了房间时的原因（给横幅 / `/health` / 拒绝文案用）；算得了是 `None`。两道门与
-/// [`room_membership_capable`] 逐字对应。
-fn room_unavailable_reason_for(spatial: bool, hierarchy: bool) -> Option<String> {
-    if spatial && hierarchy {
-        return None;
+/// 本站点有没有房间：`DbOption.toml` 的 `room_enabled`，不写 = 有。工程里根本没有房间的现场写 `false`，
+/// 按「算不了房间」处理，与没编房间层级特性同一条路：常驻房间模型不建、不写房间边、启动不等房间初始化，
+/// 空间树照装。只能往关里拨：写 `true` 与不写一样，没编特性的进程照旧算不了。部署面板的设置页与
+/// 「创建站点」写的就是这个键。
+fn room_enabled_configured() -> bool {
+    load_ext_fields().room_enabled != Some(false)
+}
+
+/// 本进程算不了房间时的原因（给横幅 / `/health` / 拒绝文案用）；算得了是 `None`。
+/// 与 [`room_membership_capable`] 逐字对应：两道门都关时先说编译期那道。
+fn room_unavailable_reason_for(hierarchy: bool, site_rooms: bool) -> Option<String> {
+    if !hierarchy {
+        return Some("编译时没有 project_hd / project_hh 特性".to_string());
     }
-    Some(if spatial {
-        "编译时没有 project_hd / project_hh 特性".to_string()
-    } else {
-        format!("{SPATIAL_COMPUTE_ENV}=0")
-    })
+    (!site_rooms).then(|| "本站点关了房间：DbOption.toml 里 room_enabled = false".to_string())
 }
 
 /// [`room_membership`] 为 `false` 时给人看的那一句原因（`/health.features.room.reason`、整库房间重算跳过的
-/// 警告、`POST /rooms/rebuild` 的拒绝文案都用它）。单测用 [`RoomMembershipOverride`] 按关时两道门其实都开着，
+/// 警告、`POST /rooms/rebuild` 的拒绝文案都用它）。单测用 [`RoomMembershipOverride`] 按关时编译期特性其实开着，
 /// 那时只给一句没有括号的通用说法。
 pub fn room_membership_off_reason() -> String {
-    match room_unavailable_reason_for(spatial_compute(), ROOM_HIERARCHY_COMPILED) {
+    match room_unavailable_reason_for(ROOM_HIERARCHY_COMPILED, room_enabled_configured()) {
         Some(reason) => format!("本进程算不了房间（{reason}，常驻房间模型不建）"),
         None => "本进程算不了房间".to_string(),
     }
 }
 
-/// 启动横幅里关于房间归属要点名的几句；正常运行状态（算得了房间、没有退役键残留）一句不出。与
+/// 启动横幅里关于房间归属与空间计算要点名的几句；正常运行状态（算得了房间、没有退役键/环境变量残留）一句不出。与
 /// [`meshes_dir_notice`] / [`store_mode_notices`] 同一条纪律：写了却不生效的配置必须当场点名——老配置里那句
-/// `room_membership = false` 会让读配置的人得出「没算房间」的相反结论。
+/// `room_membership = false` 或启动环境里那句 `AIOS_SPATIAL_COMPUTE=0` 会让读配置的人得出「没算房间」的相反结论。
 pub fn room_membership_notices() -> Vec<String> {
     room_membership_notices_for(
         load_ext_fields().room_membership,
         std::env::var(ROOM_MEMBERSHIP_ENV).ok().as_deref(),
-        spatial_compute(),
+        std::env::var_os(SPATIAL_COMPUTE_ENV).as_deref(),
         ROOM_HIERARCHY_COMPILED,
+        room_enabled_configured(),
     )
 }
 
 fn room_membership_notices_for(
     configured: Option<bool>,
     env_override: Option<&str>,
-    spatial: bool,
+    spatial_env: Option<&OsStr>,
     hierarchy: bool,
+    site_rooms: bool,
 ) -> Vec<String> {
-    let unavailable = room_unavailable_reason_for(spatial, hierarchy);
+    let unavailable = room_unavailable_reason_for(hierarchy, site_rooms);
     let running = match &unavailable {
         None => "本进程算得了房间，按开跑".to_string(),
         Some(reason) => format!("本进程算不了房间（{reason}），按关跑"),
@@ -2547,6 +2754,9 @@ fn room_membership_notices_for(
             "⚠ 环境变量 {ROOM_MEMBERSHIP_ENV} = {raw:?} 已退役（2026-10-23 起房间归属恒开、不再是开关，\
              设了不生效）；{running}。请去掉它"
         ));
+    }
+    if let Some(notice) = retired_spatial_compute_notice_for(spatial_env, hierarchy) {
+        notices.push(notice);
     }
     if let Some(reason) = unavailable {
         notices.push(format!(
@@ -2939,6 +3149,62 @@ fn effective_default_off_switch(configured: Option<bool>, env_override: Option<&
         .and_then(parse_bool_flag)
         .or(configured)
         .unwrap_or(false)
+}
+
+/// 环境变量名：一次性打开 [`group_scosel`]，不必改配置文件。
+pub const GROUP_SCOSEL_ENV: &str = "AIOS_GROUP_SCOSEL";
+
+/// GPSET 规则组 `SCOSEL` 求值开不开（`DbOption.toml` 的 `group_scosel`，**默认 false**）。
+///
+/// 这是分组节点 G3 的灰度开关。APS 真库 29 个 GPSET **全部**是存储成员为 0 的规则组，
+/// 引入前点开是空白；开着时解析视图按 `SCOSEL` 求值追加命中成员（`ResolvedMember::Rule`，
+/// `via` 是 `null`），子树展开与生成根解析由现有机制自动继承。
+///
+/// 关着时全部响应与引入前**逐字相同**（契约快照 `tests/fixtures/group-contract/` 钉住）。
+/// 环境变量 [`GROUP_SCOSEL_ENV`] 压过配置，取值规则同 [`startup_autorun`]。
+pub fn group_scosel() -> bool {
+    #[cfg(test)]
+    match GROUP_SCOSEL_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    effective_default_off_switch(
+        load_ext_fields().group_scosel,
+        std::env::var(GROUP_SCOSEL_ENV).ok().as_deref(),
+    )
+}
+
+/// 单测里摁住 [`group_scosel`] 的进程内覆盖（0 = 按配置来）。形状与
+/// [`XgeometryGateOverride`] 一致，理由见那里：lib 测试是多线程进程，`std::env::set_var`
+/// 在 2024 edition 起是 unsafe 的。
+#[cfg(test)]
+static GROUP_SCOSEL_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(test)]
+static GROUP_SCOSEL_OVERRIDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct GroupScoselOverride {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl GroupScoselOverride {
+    pub(crate) fn set(on: bool) -> Self {
+        let lock = GROUP_SCOSEL_OVERRIDE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        GROUP_SCOSEL_OVERRIDE.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::SeqCst);
+        Self { _lock: lock }
+    }
+}
+
+#[cfg(test)]
+impl Drop for GroupScoselOverride {
+    fn drop(&mut self) {
+        GROUP_SCOSEL_OVERRIDE.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// 环境变量名：一次性关掉 [`model_element_cache`]，不必改配置文件。
@@ -3392,10 +3658,12 @@ mod tests {
         let fields = read_ext_fields(Some(path.into())).unwrap();
         assert_eq!(fields.e3d_version.as_deref(), Some("e3d210"));
         let (_dir, path) = write_probe_config("missing-key.toml", "startup_autorun = false\n");
-        assert!(read_ext_fields(Some(path.into()))
-            .unwrap()
-            .e3d_version
-            .is_none());
+        assert!(
+            read_ext_fields(Some(path.into()))
+                .unwrap()
+                .e3d_version
+                .is_none()
+        );
         let (_dir, path) = write_probe_config("bad.toml", "e3d_version = []\n");
         assert!(read_ext_fields(Some(path.into())).is_err());
     }
@@ -3470,6 +3738,29 @@ mod tests {
         );
     }
 
+    /// 补充成员缺省即空表、不出声；写了就去重保序，并且启动时必须出声。
+    #[test]
+    fn extra_element_dbnums_default_to_nothing_and_speak_when_set() {
+        assert!(extra_element_dbnums_notice(None).is_none());
+        assert!(extra_element_dbnums_notice(Some(&[])).is_none());
+        let notice =
+            extra_element_dbnums_notice(Some(&[251095, 251137, 251095])).expect("非空名单必须出声");
+        assert!(notice.contains("补充成员生效"), "{notice}");
+        assert!(notice.contains("251095,251137"), "{notice}");
+        assert!(notice.contains("2 个"), "{notice}");
+    }
+
+    /// 补充成员走扩展表反序列化：键名就是字段名。
+    #[test]
+    fn extra_element_dbnums_deserialize_from_the_config_key() {
+        let fields: DbOptionExtFields =
+            toml::from_str("extra_element_dbnums = [251095, 251137]").expect("合法配置");
+        assert_eq!(
+            fields.extra_element_dbnums.as_deref(),
+            Some(&[251095, 251137][..])
+        );
+    }
+
     #[test]
     fn rvm_check_section_deserializes_without_credentials() {
         let fields: DbOptionExtFields = toml::from_str(
@@ -3515,6 +3806,40 @@ mod tests {
         let fields: DbOptionExtFields =
             toml::from_str("auto_initialize_new_dbnums = true").unwrap();
         assert_eq!(fields.auto_initialize_new_dbnums, Some(true));
+    }
+
+    /// Spec 041：缺省关；配置键能开；环境变量两个方向都压过配置；认不出的环境变量值按没设。
+    #[test]
+    fn node_generate_data_ingest_is_off_unless_configured() {
+        assert!(!effective_node_generate_data_ingest(None, None));
+        assert!(!effective_node_generate_data_ingest(None, Some("typo")));
+        assert!(effective_node_generate_data_ingest(Some(true), None));
+        assert!(effective_node_generate_data_ingest(
+            Some(true),
+            Some("typo")
+        ));
+        assert!(effective_node_generate_data_ingest(None, Some("on")));
+        assert!(effective_node_generate_data_ingest(
+            Some(false),
+            Some("true")
+        ));
+        assert!(!effective_node_generate_data_ingest(
+            Some(true),
+            Some("off")
+        ));
+        let fields: DbOptionExtFields = toml::from_str("node_generate_data_ingest = true").unwrap();
+        assert_eq!(fields.node_generate_data_ingest, Some(true));
+        assert_eq!(DbOptionExtFields::default().node_generate_data_ingest, None);
+    }
+
+    #[test]
+    fn node_generate_data_ingest_override_pins_both_directions() {
+        {
+            let _on = NodeGenerateDataIngestOverride::set(true);
+            assert!(node_generate_data_ingest());
+        }
+        let _off = NodeGenerateDataIngestOverride::set(false);
+        assert!(!node_generate_data_ingest());
     }
 
     /// 环境变量压过配置，两个方向都要能压——只认「设了就是开」的话，配置里
@@ -3699,7 +4024,10 @@ mod tests {
         );
         // 环境变量没说，或说了但认不出：文件那一层说了算（向导持久化的选择）。
         assert_eq!(effective_store_mode(None, Some("mem")), StoreMode::Mem);
-        assert_eq!(effective_store_mode(Some("mem_"), Some("mem")), StoreMode::Mem);
+        assert_eq!(
+            effective_store_mode(Some("mem_"), Some("mem")),
+            StoreMode::Mem
+        );
         assert_eq!(
             effective_store_mode(None, Some("external")),
             StoreMode::RocksDb,
@@ -3752,7 +4080,11 @@ mod tests {
         assert_eq!(parse_store_mode(Some("kv-mem")), Some(StoreMode::Mem));
 
         let notices = store_mode_notices_for(Some("spawned-rocksdb"), None, None, None);
-        assert_eq!(notices.len(), 1, "退役写法必须出声，且只这一条：{notices:?}");
+        assert_eq!(
+            notices.len(),
+            1,
+            "退役写法必须出声，且只这一条：{notices:?}"
+        );
         let notice = &notices[0];
         assert!(notice.contains("spawned-rocksdb"), "{notice}");
         assert!(notice.contains("rocksdb"), "{notice}");
@@ -3811,7 +4143,10 @@ mod tests {
         // 环境变量压了文件的档：点名「两边不是同一档」并给出该去掉的环境变量。
         let notices = store_mode_notices_for(Some("mem"), Some("rocksdb"), None, None);
         assert_eq!(notices.len(), 1, "{notices:?}");
-        assert!(notices[0].contains(r#"store_mode = "rocksdb""#), "{notices:?}");
+        assert!(
+            notices[0].contains(r#"store_mode = "rocksdb""#),
+            "{notices:?}"
+        );
         assert!(notices[0].contains("两边不是同一档"), "{notices:?}");
         assert!(notices[0].contains("AIOS_STORE_MODE"), "{notices:?}");
         // 文件里那句认不出：当没设，但要出声。
@@ -3848,16 +4183,21 @@ mod tests {
         let notices = store_mode_notices_for(Some("rocksdb"), None, Some(true), None);
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert!(notices[0].contains("in_memory_db = true"), "{notices:?}");
-        assert!(notices[0].contains("rocksdb"), "要把实际跑的那档念出来：{notices:?}");
-        assert!(notices[0].contains("AIOS_STORE_MODE"), "要指路：{notices:?}");
+        assert!(
+            notices[0].contains("rocksdb"),
+            "要把实际跑的那档念出来：{notices:?}"
+        );
+        assert!(
+            notices[0].contains("AIOS_STORE_MODE"),
+            "要指路：{notices:?}"
+        );
         let notices = store_mode_notices_for(None, None, None, Some("1"));
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert!(notices[0].contains("AIOS_IN_MEMORY_DB"), "{notices:?}");
         assert!(notices[0].contains("AIOS_STORE_MODE"), "{notices:?}");
         // 几个过期来源同时在场：一条一条都要念，不许只挑一条。文件里那句
         // `store_mode = "rocksdb"` 是生效层（环境变量认不出、落给文件），不是过期来源。
-        let notices =
-            store_mode_notices_for(Some("memm"), Some("rocksdb"), Some(false), Some("0"));
+        let notices = store_mode_notices_for(Some("memm"), Some("rocksdb"), Some(false), Some("0"));
         assert_eq!(notices.len(), 3, "{notices:?}");
     }
 
@@ -4024,10 +4364,22 @@ mod tests {
     #[test]
     fn rebuild_on_generator_change_is_on_by_default_and_can_be_shut() {
         assert!(effective_model_rebuild_on_generator_change(None, None));
-        assert!(!effective_model_rebuild_on_generator_change(Some(false), None));
-        assert!(!effective_model_rebuild_on_generator_change(Some(true), Some("0")));
-        assert!(effective_model_rebuild_on_generator_change(Some(false), Some("on")));
-        assert!(!effective_model_rebuild_on_generator_change(Some(false), Some("maybe")));
+        assert!(!effective_model_rebuild_on_generator_change(
+            Some(false),
+            None
+        ));
+        assert!(!effective_model_rebuild_on_generator_change(
+            Some(true),
+            Some("0")
+        ));
+        assert!(effective_model_rebuild_on_generator_change(
+            Some(false),
+            Some("on")
+        ));
+        assert!(!effective_model_rebuild_on_generator_change(
+            Some(false),
+            Some("maybe")
+        ));
     }
 
     /// 刚体前移便宜路径**默认开**（ADR-066 D7，2026-10-14 翻默认，Issue #36），配置能关、环境变量
@@ -4074,17 +4426,19 @@ mod tests {
                 .any(|name| name == "model_unit_level_publish"),
             "新键要进配置读坏时的告警名单"
         );
-        assert_eq!(MODEL_UNIT_LEVEL_PUBLISH_ENV, "AIOS_MODEL_UNIT_LEVEL_PUBLISH");
+        assert_eq!(
+            MODEL_UNIT_LEVEL_PUBLISH_ENV,
+            "AIOS_MODEL_UNIT_LEVEL_PUBLISH"
+        );
     }
 
     /// 房间归属不再是开关（2026-10-23）：算得了房间的进程恒开，配置键与环境变量都不再参与裁决；
+    /// `AIOS_SPATIAL_COMPUTE` 也已退役，空间计算恒开，能力门只剩编译期 `project_hd` / `project_hh` 特性。
     /// 退役的键还得留在结构里，老配置才不会进「未知键」告警。
     #[test]
     fn room_membership_is_always_on_for_a_process_that_can_compute_rooms() {
-        assert_eq!(
-            room_membership_capable(),
-            ROOM_HIERARCHY_COMPILED && spatial_compute()
-        );
+        assert!(spatial_compute());
+        assert_eq!(room_membership_capable(), ROOM_HIERARCHY_COMPILED);
         assert!(
             ext_field_names()
                 .iter()
@@ -4093,46 +4447,85 @@ mod tests {
         );
     }
 
-    /// 算不了房间的进程（`AIOS_SPATIAL_COMPUTE=0` / 没编房间层级特性）常驻房间模型根本不建，原因要说得出来；
-    /// 算得了就没有原因。
+    /// 算不了房间的进程（没编房间层级特性 `project_hd` / `project_hh`）常驻房间模型根本不建，原因要说得出来；
+    /// 算得了就没有原因。`AIOS_SPATIAL_COMPUTE` 已退役，不再作为不可用原因出现。
     #[test]
     fn the_room_unavailable_reason_names_which_gate_is_shut() {
         assert_eq!(room_unavailable_reason_for(true, true), None);
-        let spatial_off = room_unavailable_reason_for(false, true).expect("空间计算关着要有原因");
-        assert!(spatial_off.contains("AIOS_SPATIAL_COMPUTE=0"), "{spatial_off}");
-        let no_feature = room_unavailable_reason_for(true, false).expect("没编特性要有原因");
+        let no_feature = room_unavailable_reason_for(false, true).expect("没编特性要有原因");
         assert!(no_feature.contains("project_hd"), "{no_feature}");
+        assert!(
+            !no_feature.contains("AIOS_SPATIAL_COMPUTE"),
+            "已退役变量不应再作为房间不可用原因: {no_feature}"
+        );
+        let site_off = room_unavailable_reason_for(true, false).expect("站点关了房间要有原因");
+        assert!(site_off.contains("room_enabled = false"), "{site_off}");
+        assert_eq!(
+            room_unavailable_reason_for(false, false),
+            Some(no_feature),
+            "两道门都关时先说编译期那道"
+        );
         assert!(room_membership_off_reason().starts_with("本进程算不了房间"));
     }
 
-    /// 横幅：正常运行不出声；退役的 `room_membership` 键 / `AIOS_ROOM_MEMBERSHIP` 还写着就逐条点名（连实际按哪档跑
-    /// 一起念出来）；算不了房间另点名原因。写了却不生效的配置不许被默默吠掉。
+    /// 横幅：正常运行不出声；退役的 `room_membership` 键 / `AIOS_ROOM_MEMBERSHIP` /
+    /// `AIOS_SPATIAL_COMPUTE` 还写着就逐条点名（连实际按哪档跑一起念出来）；算不了房间另点名原因。
+    /// 写了却不生效的配置不许被默默吞掉。
     #[test]
     fn the_retired_room_membership_switch_is_named_not_swallowed() {
-        assert!(room_membership_notices_for(None, None, true, true).is_empty());
+        assert!(room_membership_notices_for(None, None, None, true, true).is_empty());
         assert!(
-            room_membership_notices_for(None, Some("  "), true, true).is_empty(),
-            "空白的环境变量不算写了"
+            room_membership_notices_for(None, Some("  "), None, true, true).is_empty(),
+            "空白的 AIOS_ROOM_MEMBERSHIP 不算写了"
         );
 
-        let from_config = room_membership_notices_for(Some(false), None, true, true);
+        let from_config = room_membership_notices_for(Some(false), None, None, true, true);
         assert_eq!(from_config.len(), 1, "{from_config:?}");
-        assert!(from_config[0].contains("room_membership = false"), "{from_config:?}");
+        assert!(
+            from_config[0].contains("room_membership = false"),
+            "{from_config:?}"
+        );
         assert!(from_config[0].contains("已退役"), "{from_config:?}");
-        assert!(from_config[0].contains("按开跑"), "要把实际跑的那档念出来：{from_config:?}");
+        assert!(
+            from_config[0].contains("按开跑"),
+            "要把实际跑的那档念出来：{from_config:?}"
+        );
 
-        let from_env = room_membership_notices_for(None, Some("0"), true, true);
+        let from_env = room_membership_notices_for(None, Some("0"), None, true, true);
         assert_eq!(from_env.len(), 1, "{from_env:?}");
         assert!(from_env[0].contains("AIOS_ROOM_MEMBERSHIP"), "{from_env:?}");
 
-        let spatial_off = room_membership_notices_for(None, None, false, true);
-        assert_eq!(spatial_off.len(), 1, "{spatial_off:?}");
-        assert!(spatial_off[0].contains("AIOS_SPATIAL_COMPUTE=0"), "{spatial_off:?}");
+        let from_spatial_env =
+            room_membership_notices_for(None, None, Some(OsStr::new("0")), true, true);
+        assert_eq!(from_spatial_env.len(), 1, "{from_spatial_env:?}");
+        assert!(
+            from_spatial_env[0].contains("AIOS_SPATIAL_COMPUTE"),
+            "{from_spatial_env:?}"
+        );
+        assert!(
+            from_spatial_env[0].contains("已退役"),
+            "{from_spatial_env:?}"
+        );
+        assert!(
+            from_spatial_env[0].contains("按开启运行"),
+            "{from_spatial_env:?}"
+        );
 
-        let everything = room_membership_notices_for(Some(true), Some("1"), true, false);
-        assert_eq!(everything.len(), 3, "{everything:?}");
+        let everything = room_membership_notices_for(
+            Some(true),
+            Some("1"),
+            Some(OsStr::new("off")),
+            false,
+            true,
+        );
+        assert_eq!(everything.len(), 4, "{everything:?}");
         assert!(everything[0].contains("按关跑"), "{everything:?}");
-        assert!(everything[2].contains("project_hd"), "{everything:?}");
+        assert!(
+            everything[2].contains("AIOS_SPATIAL_COMPUTE")
+                && everything[2].contains("空间树按开启运行"),
+            "{everything:?}"
+        );
+        assert!(everything[3].contains("project_hd"), "{everything:?}");
     }
 
     /// 出厂模板（`scripts/templates/DbOption.factory.toml`，向导与本地发布的起点）不许再写退役的
@@ -4150,6 +4543,11 @@ mod tests {
         assert!(
             table.get("room_membership").is_none(),
             "出厂模板还写着退役的 room_membership（2026-10-23 起房间归属恒开）"
+        );
+        assert_eq!(
+            table.get("room_enabled").and_then(toml::Value::as_bool),
+            Some(true),
+            "出厂模板写站点的房间开关，值就是代码默认（有房间）"
         );
         let search_paths = table
             .get("project_search_paths")
@@ -4178,11 +4576,33 @@ mod tests {
                 .and_then(toml::Value::as_integer)
                 .unwrap_or_else(|| panic!("模板写了 {key}"));
             assert_eq!(
-                configured,
-                default as i64,
+                configured, default as i64,
                 "出厂模板的 {key} 与代码默认分叉了"
             );
         }
+    }
+
+    /// 工程里没有房间的站点在 `DbOption.toml` 写 `room_enabled = false`：走「算不了房间」那条路，横幅点名是
+    /// 站点配置关的、按关处理；退役键那句也念出实际按关跑。不写或写 `true` 的正常站点一句不出。
+    #[test]
+    fn a_site_that_turned_rooms_off_is_named_and_runs_without_rooms() {
+        let parsed: DbOptionExtFields =
+            toml::from_str("room_enabled = false\n").expect("room_enabled 是布尔");
+        assert_eq!(parsed.room_enabled, Some(false));
+        assert!(
+            ext_field_names().iter().any(|name| name == "room_enabled"),
+            "站点开关要进扩展字段名单"
+        );
+
+        assert!(room_membership_notices_for(None, None, None, true, true).is_empty());
+        let off = room_membership_notices_for(None, None, None, true, false);
+        assert_eq!(off.len(), 1, "{off:?}");
+        assert!(off[0].contains("room_enabled = false"), "{off:?}");
+        assert!(off[0].contains("按关处理"), "{off:?}");
+
+        let retired_too = room_membership_notices_for(Some(true), None, None, true, false);
+        assert_eq!(retired_too.len(), 2, "{retired_too:?}");
+        assert!(retired_too[0].contains("按关跑"), "{retired_too:?}");
     }
 
     /// 测试覆盖两个方向都得能摁住，且离开作用域即恢复「按配置来」。
@@ -4204,11 +4624,46 @@ mod tests {
     }
 
     #[test]
-    fn spatial_compute_defaults_on_and_can_be_disabled_for_model_only_runs() {
-        assert!(effective_spatial_compute(None));
-        assert!(effective_spatial_compute(Some("on")));
-        assert!(!effective_spatial_compute(Some("0")));
-        assert!(effective_spatial_compute(Some("invalid")));
+    fn spatial_compute_is_always_on_and_retired_env_is_named_not_swallowed() {
+        assert!(spatial_compute());
+        assert_eq!(retired_spatial_compute_notice_for(None, true), None);
+        assert_eq!(retired_spatial_compute_notice_for(None, false), None);
+
+        for raw in ["0", "false", "off", "1", ""] {
+            let notice = retired_spatial_compute_notice_for(Some(OsStr::new(raw)), true)
+                .expect("设着 AIOS_SPATIAL_COMPUTE 就要出声点名");
+            assert!(notice.contains(SPATIAL_COMPUTE_ENV), "{notice}");
+            assert!(notice.contains("已退役"), "{notice}");
+            assert!(notice.contains("恒开"), "{notice}");
+            assert!(notice.contains("按开启运行"), "{notice}");
+            assert!(
+                notice.contains(&format!("{:?}", OsStr::new(raw))),
+                "{notice}"
+            );
+            let banner_notices =
+                room_membership_notices_for(None, None, Some(OsStr::new(raw)), true, true);
+            assert_eq!(banner_notices, vec![notice]);
+        }
+
+        let no_feature = retired_spatial_compute_notice_for(Some(OsStr::new("0")), false)
+            .expect("没编特性也要点名退役环境变量");
+        assert!(no_feature.contains(SPATIAL_COMPUTE_ENV), "{no_feature}");
+        assert!(no_feature.contains("已退役"), "{no_feature}");
+        assert!(no_feature.contains("空间树按开启运行"), "{no_feature}");
+        assert!(no_feature.contains("project_hd"), "{no_feature}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn retired_spatial_compute_probe_reports_a_non_unicode_environment_value() {
+        use std::os::windows::ffi::OsStringExt;
+
+        let raw = OsString::from_wide(&[0xD800]);
+        let notice = retired_spatial_compute_notice_for(Some(raw.as_os_str()), true)
+            .expect("非 Unicode 环境变量也算已设置");
+        assert!(notice.contains(SPATIAL_COMPUTE_ENV), "{notice}");
+        assert!(notice.contains("已退役"), "{notice}");
+        assert!(notice.contains("按开启运行"), "{notice}");
     }
 
     /// 三个 P2 灰度开关（T2.2 XGEOMETRY 门、T2b significant 压过 point、T2c
@@ -4292,6 +4747,119 @@ mod tests {
         {
             let _off = DesignReferenceCascadeOverride::set(false);
             assert!(!model_design_reference_cascade());
+        }
+    }
+
+    /// VAL-WIRE-003 / VAL-WIRE-004：`group_scosel` 默认关，环境变量双向压过配置，拼错退回配置值。
+    ///
+    /// 配置侧「没写」这一格用 `effective_default_off_switch(None, None)` 断言，与
+    /// `DbOption.toml` 里写死的 `group_scosel = false` 同口径（那一行由 grep 钉住）。
+    #[test]
+    fn the_group_scosel_switch_is_off_by_default_and_the_environment_wins() {
+        assert!(!effective_default_off_switch(None, None));
+        assert!(effective_default_off_switch(None, Some("1")));
+        assert!(effective_default_off_switch(None, Some("true")));
+        assert!(effective_default_off_switch(None, Some("yes")));
+        assert!(effective_default_off_switch(None, Some("on")));
+        assert!(!effective_default_off_switch(Some(true), Some("0")));
+        assert!(!effective_default_off_switch(Some(true), Some("false")));
+        assert!(!effective_default_off_switch(Some(true), Some("no")));
+        assert!(!effective_default_off_switch(Some(true), Some("off")));
+        // 拼错的环境变量退回配置值（这里配置是 true）。
+        assert!(effective_default_off_switch(Some(true), Some("ture")));
+        assert!(!effective_default_off_switch(Some(false), Some("ture")));
+
+        // getter 本身在没有进程内覆盖时也必须是关（DbOption.toml 写 false）。
+        // 同一进程里别的测试可能已设环境变量，所以只在没有任何 AIOS_GROUP_SCOSEL 时断言。
+        //
+        // 「没有进程内覆盖」得自己保证：`handlers` / `group_membership` / `direct_tree` 里十几条用例会拿
+        // `GroupScoselOverride` 把取值函数摁成开，并行跑时这里恰好读到那个值就红（2026-11-11 全量库单测里
+        // 二十几次出一次）。拿同一把锁、不设覆盖：别人的守卫落下时先把覆盖清零再放锁，锁到手时取值函数
+        // 一定是「按配置来」。
+        let _nobody_overrides = GROUP_SCOSEL_OVERRIDE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if std::env::var(GROUP_SCOSEL_ENV).is_err() {
+            assert!(!group_scosel(), "没设环境变量、配置写 false 时必须默认关");
+        }
+    }
+
+    /// 进程内覆盖守卫必须**两个方向都真的压得住取值函数**，且离开作用域即回到「按配置来」。
+    ///
+    /// 为什么单独一条而不是塞进 `the_p2_switch_test_overrides_win_and_reset`：那条测的是
+    /// P2 灰度开关家族，`group_scosel` 是 M2 分组 G3 的开关，混在一起会让「谁的守卫漏了归零」
+    /// 定位不到人。这里同时钉住 `GROUP_SCOSEL_OVERRIDE` 落回 `0`——只断言「守卫内取值正确」
+    /// 的话，守卫 Drop 忘了清零也照样过，随后同进程里别的测试就会读到一个假的开/关。
+    ///
+    /// 不用 `std::env::set_var`：lib 测试是多线程进程，2024 edition 起它已是 unsafe，且会与
+    /// 并发读环境变量的用例互相踩（`parse_bool_flag` 那组测试同样刻意不改进程环境）。
+    #[test]
+    fn the_group_scosel_override_pins_both_branches_and_releases() {
+        // 「归零」要在没人拿着守卫的时候看：自己的守卫一落，别的用例随时会再设覆盖，不拿锁直接读就可能读到
+        // 别人的 1 / 2。拿同一把锁读——守卫忘了清零的话，无论最后落下的是谁的，这里读到的都不是 0。
+        let at_rest = || {
+            let _nobody_overrides = GROUP_SCOSEL_OVERRIDE_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            GROUP_SCOSEL_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        {
+            let _on = GroupScoselOverride::set(true);
+            assert!(group_scosel(), "守卫设开时取值函数必须回 true");
+        }
+        assert_eq!(
+            at_rest(),
+            0,
+            "守卫落下后必须回到「按配置来」，否则后续用例会读到一个假的开关值"
+        );
+        {
+            let _off = GroupScoselOverride::set(false);
+            assert!(!group_scosel(), "守卫设关时取值函数必须回 false");
+        }
+        assert_eq!(at_rest(), 0, "第二个守卫落下后同样必须归零");
+    }
+
+    /// VAL-WIRE-003 的配置文件那一半：仓库根 `DbOption.toml` 必须**生效地**写着 `group_scosel = false`。
+    ///
+    /// 只断言 getter 默认 false 不够——那由 `effective_default_off_switch(None, None)` 决定，
+    /// 与配置文件写没写、写的是什么无关。契约要的是「默认关」这件事落在配置文件里，
+    /// 否则运维打开这份文件时会以为这个开关不存在。逐行扫而不是 `toml::from_str`：
+    /// 本文件有大量注释段与历史遗留写法，同目录其它 `DbOption*.toml` 也未必都是合法 TOML，
+    /// 已有 `no_db_option_fixture_still_carries_a_store_mode_key` 就是逐行扫的先例。
+    ///
+    /// 出厂模板（`scripts/templates/DbOption.factory.toml`）允许不写这个键（缺键 = 代码默认 false，
+    /// 与模板起的现场不分叉）；但只要写了就必须是 false，不许与代码默认分叉（2026-09-15 的教训）。
+    #[test]
+    fn the_group_scosel_key_is_written_off_in_the_repository_configuration() {
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |relative: &str| {
+            std::fs::read_to_string(repo.join(relative))
+                .unwrap_or_else(|error| panic!("{relative} 必须可读：{error}"))
+        };
+        // 取生效行的值：跳过注释行，只认 `group_scosel` 后紧跟 `=` 的那一行。
+        let live_value = |text: &str| {
+            text.lines()
+                .map(str::trim_start)
+                .filter(|line| !line.starts_with('#'))
+                .find_map(|line| {
+                    let rest = line.strip_prefix("group_scosel")?;
+                    let rest = rest.trim_start().strip_prefix('=')?;
+                    Some(rest.trim().to_owned())
+                })
+        };
+
+        let root = read("DbOption.toml");
+        assert_eq!(
+            live_value(&root).as_deref(),
+            Some("false"),
+            "仓库根 DbOption.toml 必须生效地写着 group_scosel = false（默认关）"
+        );
+
+        if let Some(value) = live_value(&read("scripts/templates/DbOption.factory.toml")) {
+            assert_eq!(
+                value, "false",
+                "出厂模板若写了 group_scosel，就必须与代码默认（关）一致"
+            );
         }
     }
 
@@ -4730,10 +5298,13 @@ mod tests {
     fn a_retired_scope_cache_env_is_named_not_swallowed() {
         assert_eq!(retired_scope_cache_notice_for(None), None);
         for value in ["0", "300", ""] {
-            let notice = retired_scope_cache_notice_for(Some(OsStr::new(value)))
-                .expect("设着就要出声");
+            let notice =
+                retired_scope_cache_notice_for(Some(OsStr::new(value))).expect("设着就要出声");
             assert!(notice.contains(RETIRED_SCOPE_CACHE_SECS_ENV), "{notice}");
-            assert!(notice.contains(&format!("{value:?}")), "要念出原值: {notice}");
+            assert!(
+                notice.contains(&format!("{value:?}")),
+                "要念出原值: {notice}"
+            );
             assert!(notice.contains("ADR-085"), "{notice}");
         }
     }
@@ -4884,6 +5455,48 @@ mod tests {
     }
 
     #[test]
+    fn all_startup_paths_report_the_retired_spatial_compute_switch() {
+        let cli = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"));
+        let py = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/python/src/exec_api.rs"
+        ));
+        let store_notices = cli
+            .split_once("fn print_store_mode_notices_once()")
+            .expect("print_store_mode_notices_once 必须存在")
+            .1
+            .split_once("fn instance_lock_skip_reason(")
+            .expect("print_store_mode_notices_once 结束边界必须存在")
+            .0;
+        let banner = cli
+            .split_once("fn print_startup_complete_banner(")
+            .expect("print_startup_complete_banner 必须存在")
+            .1
+            .split_once("async fn connect_in_memory_store(")
+            .expect("print_startup_complete_banner 结束边界必须存在")
+            .0;
+        let full_init = py
+            .split_once("pub fn full_init(")
+            .expect("full_init 必须存在")
+            .1
+            .split_once("\n#[pyfunction]")
+            .expect("full_init 结束边界必须存在")
+            .0;
+        assert!(
+            store_notices.contains("retired_spatial_compute_notice"),
+            "print_store_mode_notices_once 必须在分臂前把退役 AIOS_SPATIAL_COMPUTE 打成有声告警"
+        );
+        assert!(
+            banner.contains("room_membership_notices"),
+            "启动横幅必须复述 room_membership_notices（含退役 AIOS_SPATIAL_COMPUTE 点名）"
+        );
+        assert!(
+            full_init.contains("retired_spatial_compute_notice"),
+            "full_init 不得把退役 AIOS_SPATIAL_COMPUTE 静默吃掉"
+        );
+    }
+
+    #[test]
     fn resolves_windows_asset_root_and_ignores_empty_value() {
         assert_eq!(
             meshes_dir_from_asset_root(Some(OsString::from(r"C:\Legacy Assets"))),
@@ -4933,7 +5546,11 @@ mod tests {
         .expect("被压掉要点名");
         assert!(notice.contains("meshes_path"), "{notice}");
         assert!(notice.contains("PLANT_ASSET_ROOT"), "{notice}");
-        assert!(notice.contains(r"D:\run\assets\meshes"), "{notice}");
+        let folded = notice.replace('\\', "/");
+        assert!(
+            folded.contains("D:/run/assets/meshes"),
+            "{notice}"
+        );
         assert_eq!(
             meshes_dir_notice_for(
                 Some(OsString::from(r"D:\run\assets")),
@@ -5063,7 +5680,10 @@ dir = "review_attachments"
             Some("http://123.57.182.243")
         );
         assert_eq!(
-            fields.review_attachments.expect("[review_attachments]").dir(),
+            fields
+                .review_attachments
+                .expect("[review_attachments]")
+                .dir(),
             "review_attachments"
         );
     }
@@ -5144,8 +5764,7 @@ dir = "review_attachments"
         assert_eq!(parse_bool_flag("ture"), None, "拼错不是放行");
         assert_eq!(parse_bool_flag("yes please"), None);
         assert_eq!(
-            REVIEW_ALLOW_EPHEMERAL_STORE_ENV,
-            "PLANT_REVIEW_ALLOW_EPHEMERAL_STORE",
+            REVIEW_ALLOW_EPHEMERAL_STORE_ENV, "PLANT_REVIEW_ALLOW_EPHEMERAL_STORE",
             "变量名进了 ADR-075 与启动横幅，改名要三处一起改"
         );
     }
@@ -5298,6 +5917,25 @@ dir = "review_attachments"
         assert_eq!(
             MODEL_HISTORICAL_SNAPSHOTS_MAX_ENV,
             "AIOS_MODEL_HISTORICAL_SNAPSHOTS_MAX"
+        );
+        // 整库重排的次数上限走同一条裁决：没写 = 3，环境变量压过配置，0 = 不限。
+        assert_eq!(MODEL_WHOLE_LIBRARY_RETRY_LIMIT_DEFAULT, 3);
+        assert_eq!(
+            MODEL_WHOLE_LIBRARY_RETRY_LIMIT_ENV,
+            "AIOS_MODEL_WHOLE_LIBRARY_RETRY_LIMIT"
+        );
+        assert_eq!(
+            effective_count_limit(None, None, MODEL_WHOLE_LIBRARY_RETRY_LIMIT_DEFAULT),
+            3
+        );
+        assert_eq!(
+            effective_count_limit(Some("5"), Some(2), MODEL_WHOLE_LIBRARY_RETRY_LIMIT_DEFAULT),
+            5
+        );
+        assert_eq!(
+            effective_count_limit(Some("0"), Some(2), MODEL_WHOLE_LIBRARY_RETRY_LIMIT_DEFAULT),
+            0,
+            "0 = 不限：整库重排败多少次都不因为次数停"
         );
     }
 }

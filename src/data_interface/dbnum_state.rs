@@ -1,9 +1,12 @@
 //! DbnumState — authoritative per-`dbnum` incremental state (see ADR-001).
 //!
 //! One row per `dbnum`, physically the existing `dbnum_watermark:{dbnum}` record,
-//! extended with file identity + scan-observation fields. `applied_sesno` is the
-//! ONLY authoritative watermark (advanced after a data batch fully persists);
-//! `file_latest_sesno` is a scan observation and must never substitute for it.
+//! extended with file identity + scan-observation fields. The row carries **two**
+//! watermarks with different write points (ADR-071 D4, ADR-076 D5): `applied_sesno`
+//! is written by the data window's tail transaction, `model_sesno` by the task-end
+//! commit (only when every root generated and serialized successfully and
+//! `T <= applied_sesno`). Neither may be substituted for the other, and
+//! `file_latest_sesno` is a scan observation that must never substitute for either.
 //!
 //! Read semantics (ADR-001 §兼容迁移):
 //! 1. Prefer an already-established `applied_sesno`.
@@ -13,21 +16,21 @@
 //!    missing or empty watermark table), establish each dbnum from the max
 //!    persisted `pe.sesno`. Fill-only, so reruns never overwrite established
 //!    watermarks.
-//! 4. Otherwise (only when a dedicated row is absent) fall back once to the max
-//!    `sesno` in `dbnum_info_table` for this `dbnum`.
+//!
+//! A `dbnum` without a dedicated row is uninitialized. The former fourth source, the
+//! max `sesno` of the per-Ref0 statistics table, retired together with that table
+//! (ADR-071 D6); startup drops it.
 //!
 //! After the state is established (a scan / advance writes `applied_sesno`), reads
 //! use `applied_sesno` directly and never re-mix other sources.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use aios_core::SUL_DB;
 use serde::{Deserialize, Serialize};
 
 /// Authoritative per-`dbnum` state table (extends the legacy watermark record).
 pub const WATERMARK_TABLE: &str = "dbnum_watermark";
-/// Legacy per-`ref_0` element-statistics table, used only for one-time migration.
-pub const INFO_TABLE: &str = "dbnum_info_table";
 
 /// Serializes scan-observation writes against an in-process fast DBNUM delete.
 /// Reads remain unrestricted; normal scans share the read side.
@@ -37,7 +40,7 @@ pub(crate) static DBNUM_STATE_WRITE_GATE: tokio::sync::RwLock<()> =
 /// 进程内水位镜像（共识 d-227：「内存里可以保持住水位，surreal 数据库相当于是一个落盘的
 /// 序列化方案。在比对时，我们都可以使用内存里的缓存。」）。
 ///
-/// 镜像里放的是**库里那一行的原样投影**（[`StateRow`] + `dbnum_info_table` 的旧水位），
+/// 镜像里放的是**库里那一行的原样投影**（[`StateRow`]），
 /// 不是解析完的 [`DbnumState`]：解析要看 `task_registry` 里「该库任务在跑」这类进程态，
 /// 它会在没有任何库写的情况下翻转，缓存解析结果就会把「初始化中」的判定钉死。事实缓存、
 /// 判定现算，判定永远跟着进程态走。
@@ -58,11 +61,10 @@ mod mirror {
     use std::sync::{Arc, LazyLock, Mutex};
     use tokio::sync::watch;
 
-    /// 一格：库里那一行 + info 表旧水位（`None` 行也缓存——未登记的库每轮扫描都会被问到）。
+    /// 一格：库里那一行（`None` 行也缓存——未登记的库每轮扫描都会被问到）。
     #[derive(Debug, Clone, Default)]
     pub(super) struct Facts {
         pub row: Option<StateRow>,
-        pub info_max: Option<i32>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -285,7 +287,6 @@ mod mirror {
 
 const INCREMENT_STATE_SCHEMA: &str = r#"
 DEFINE TABLE IF NOT EXISTS dbnum_watermark SCHEMALESS;
-DEFINE TABLE IF NOT EXISTS dbnum_info_table SCHEMALESS;
 DEFINE TABLE IF NOT EXISTS dbnum_write_state SCHEMALESS;
 -- 回退到水位（ADR-072 D2）按 dbnum 谓词删 `inst_info`，而这张表此前一条索引都没有：
 -- 量测里它是唯一一张落 `Iterate Table` 的模型面表（`docs/evidence/2026-09-10-rollback-predicate-index-measurement.md`
@@ -298,8 +299,6 @@ DEFINE TABLE IF NOT EXISTS model_scope_regen SCHEMALESS;
 "#;
 
 const CURRENT_DATABASE_WATERMARKS: &str = "SELECT dbnum, math::max(sesno) AS sesno FROM pe \
-     WHERE dbnum != NONE AND sesno != NONE GROUP BY dbnum;";
-const LEGACY_INFO_WATERMARKS: &str = "SELECT dbnum, math::max(sesno) AS sesno FROM dbnum_info_table \
      WHERE dbnum != NONE AND sesno != NONE GROUP BY dbnum;";
 
 /// File observation captured during a (read-only) scan.
@@ -403,8 +402,8 @@ pub struct DbnumState {
     /// 下一个任务欠一次（`room_recompute::DurableAlignment::owed`）。是模型水位的属性，不是第三枚水位（W3）。
     #[serde(default)]
     pub model_room_stray_generations: Vec<String>,
-    /// `true` when a watermark could be resolved from any source (record, legacy
-    /// field or info table). `false` means this `dbnum` has never been applied.
+    /// `true` when a watermark could be resolved from the dedicated row (`applied_sesno`
+    /// or the legacy `sesno` field). `false` means this `dbnum` has never been applied.
     pub initialized: bool,
 }
 
@@ -524,8 +523,8 @@ struct DatabaseWatermark {
 /// 存下来的那个时刻**只描述 `applied_sesno` 那一条保存**，所以只有生效水位确实
 /// 取自这一列时才许露出来。
 ///
-/// 生效水位可能来自旧的 `sesno` 字段或 `dbnum_info_table`（见模块头的读取顺序）——
-/// 那两条路解析出来的是另一个会话号，把这一列贴上去就是拿 A 的时刻标注 B。宁可
+/// 生效水位可能来自旧的 `sesno` 字段（见模块头的读取顺序）——
+/// 那条路解析出来的是另一个会话号，把这一列贴上去就是拿 A 的时刻标注 B。宁可
 /// 让界面走「应用时刻无记录」的降级，也不能摆一个对不上的时刻。
 fn applied_time_of(row: &StateRow, effective_applied: Option<i32>) -> Option<String> {
     if effective_applied.is_none() || effective_applied != row.applied_sesno {
@@ -548,9 +547,10 @@ fn model_time_of(row: &StateRow) -> Option<String> {
 
 /// A file-identity anomaly for one `dbnum` (see spec §文件异常).
 ///
-/// [`check_file_against_state`] decides `Rollback` / `PathMigrated` from a single
-/// observed file vs the stored state; `Duplicate` / `Missing` are constructed by
-/// the project scanner which aggregates all files per `dbnum`.
+/// [`check_file_against_state`] decides `NameChanged` / `Rollback` / `TypeChanged` /
+/// `PathMigrated` from a single observed file vs the stored state; `Duplicate` /
+/// `Missing` are constructed by the project scanner which aggregates all files per
+/// `dbnum`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FileAnomaly {
@@ -580,9 +580,15 @@ pub enum FileAnomaly {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         applied_sesno_time: Option<String>,
     },
-    /// Same `dbnum` and `db_type`, path changed, watermark did not regress:
-    /// a unique file was moved and the stored path may be auto-updated.
+    /// Same `dbnum` and `db_type`, path changed, watermark did not regress, and the
+    /// file kept its identity: only the directory changed, or a master moved to its own
+    /// extract leaf (`ams7355` → `ams7355_0001`, ADR-028). The stored path may be
+    /// auto-updated.
     PathMigrated { old_path: String, new_path: String },
+    /// 同一个 dbnum，现场文件名却不是登记的那一个（不是只换了目录，也不是母库换成它自己
+    /// 的 extract）。库的身份是 dbnum + 约定文件名，换了名就是另一份文件：跳过它——不入队、
+    /// 不清库、不改登记，连观察值也不写，等人处理。
+    NameChanged { old_path: String, new_path: String },
     /// Same dbnum was observed with a different database type. Never overwrite
     /// the stored identity automatically.
     TypeChanged {
@@ -624,6 +630,10 @@ impl FileAnomaly {
     pub fn block_reason(&self) -> Option<String> {
         match self {
             FileAnomaly::PathMigrated { .. } => None,
+            FileAnomaly::NameChanged { old_path, new_path } => Some(format!(
+                "文件名与登记不符（登记 {old_path} → 现场 {new_path}），已跳过该文件：库的身份是 \
+                 dbnum + 约定文件名，只有换目录、或母库换成它自己的 extract 才按迁移处理"
+            )),
             FileAnomaly::Rollback {
                 file_latest_sesno,
                 applied_sesno,
@@ -658,13 +668,22 @@ impl FileAnomaly {
         matches!(self, FileAnomaly::ForeignProject { .. })
     }
 
+    /// 观察到的根本不是登记的那份文件：归属不符，或文件名换了。这时连观察值都不许写——
+    /// 写进去的会话号、长度属于另一份文件，面板上看到的就是一个不存在的文件状态。
+    pub fn observed_another_file(&self) -> bool {
+        matches!(
+            self,
+            FileAnomaly::ForeignProject { .. } | FileAnomaly::NameChanged { .. }
+        )
+    }
+
     /// 哪些异常转「整库重建」（ADR-021）——**只有回退**。
     ///
     /// 回退的语义是清楚的：登记身份没变、文件本体被还原到更旧的会话，磁盘上
     /// 已经没有被丢弃的那段历史，重建动作（整库清空 + 按首次导入重新解析当前
     /// 文件）有唯一正确答案，因此默认自动执行、不阻断等人。其余阻断类异常动的
     /// 是「这个 dbnum 对应哪个文件」的根基（类型变更 / 同号多文件 / 归属不符 /
-    /// 文件缺失），自动清库等于替人拍板挑文件，照旧阻断；`PathMigrated` 本来
+    /// 文件缺失 / 文件名不符），自动清库等于替人拍板挑文件，照旧阻断；`PathMigrated` 本来
     /// 就不阻断，轮不到这里。
     ///
     /// 清库动作只发生在数据批次 worker 的执行体（扫描路径只分类 + 入队重建
@@ -722,57 +741,43 @@ impl ScanVerdict {
     }
 }
 
-/// Resolve the effective applied watermark from the three ordered sources.
+/// Resolve the effective applied watermark from the two ordered sources.
 ///
 /// Pure decision function (ADR-001 §兼容迁移). Priority:
-/// established `applied_sesno` > legacy `dbnum_watermark.sesno` > `dbnum_info_table`
-/// max. Returns `None` when nothing is known (uninitialized `dbnum`).
+/// established `applied_sesno` > legacy `dbnum_watermark.sesno`. Returns `None` when
+/// nothing is known (uninitialized `dbnum`).
 pub fn resolve_migrated_applied_sesno(
     existing_applied: Option<i32>,
     legacy_watermark_sesno: Option<i32>,
-    info_table_max_sesno: Option<i32>,
 ) -> Option<i32> {
-    existing_applied
-        .or(legacy_watermark_sesno)
-        .or(info_table_max_sesno)
+    existing_applied.or(legacy_watermark_sesno)
 }
 
-fn resolve_read_applied(
-    dedicated: Option<(Option<i32>, Option<i32>)>,
-    info_table_max_sesno: Option<i32>,
-) -> Option<i32> {
-    match dedicated {
-        Some((applied, legacy)) => resolve_migrated_applied_sesno(applied, legacy, None),
-        None => resolve_migrated_applied_sesno(None, None, info_table_max_sesno),
-    }
+/// No dedicated row means uninitialized: there is no fallback source left.
+fn resolve_read_applied(dedicated: Option<(Option<i32>, Option<i32>)>) -> Option<i32> {
+    dedicated.and_then(|(applied, legacy)| resolve_migrated_applied_sesno(applied, legacy))
 }
 
-/// A retained initialization is proof that legacy PE/info rows may be partial.
+/// A retained initialization is proof that the legacy PE-seeded `sesno` may be partial.
 /// Only an explicit applied watermark may be used until its attribute commit.
 fn resolve_initializing_applied(
     initializing: bool,
     dedicated: Option<(Option<i32>, Option<i32>)>,
-    info: Option<i32>,
 ) -> Option<i32> {
     if initializing {
         dedicated.and_then(|(applied, _)| applied)
     } else {
-        resolve_read_applied(dedicated, info)
+        resolve_read_applied(dedicated)
     }
 }
 
-fn resolve_dbnum_applied(
-    dbnum: u32,
-    dedicated: Option<(Option<i32>, Option<i32>)>,
-    info: Option<i32>,
-) -> Option<i32> {
+fn resolve_dbnum_applied(dbnum: u32, dedicated: Option<(Option<i32>, Option<i32>)>) -> Option<i32> {
     // 「这个库正在被写」的来源是任务注册表（ADR-071 S5，d-300），不再是发布 run：任务在跑时
-    // 只认专用水位行，不拿 `dbnum_info_table` 里半截基线的 max sesno 当应用水位。
+    // 只认专用行的 `applied_sesno`，不拿旧 `sesno` 列里半截基线的值当应用水位。
     resolve_initializing_applied(
         crate::data_interface::task_registry::TaskRegistry::global()
             .has_running_data_batch_for(dbnum),
         dedicated,
-        info,
     )
 }
 
@@ -790,7 +795,10 @@ fn render_legacy_applied_migration(protected: &[u32]) -> String {
 /// Classify one observed file for one `dbnum` against its stored state.
 ///
 /// Returns `Some(anomaly)` when there is something to report/handle, `None` when
-/// the file looks normal. Rollback takes precedence over a path change.
+/// the file looks normal. A file that is not the registered one (see
+/// `keeps_file_identity`) is `NameChanged` before anything else: its session numbers
+/// and type say nothing about the registered file. Otherwise rollback takes precedence
+/// over a path change.
 pub fn check_file_against_state(
     stored_db_type: Option<&str>,
     stored_path: Option<&str>,
@@ -799,6 +807,15 @@ pub fn check_file_against_state(
     observed_path: &str,
     observed_file_latest_sesno: i32,
 ) -> Option<FileAnomaly> {
+    if let Some(stored_path) = stored_path
+        && stored_path != observed_path
+        && !keeps_file_identity(stored_path, observed_path)
+    {
+        return Some(FileAnomaly::NameChanged {
+            old_path: stored_path.to_string(),
+            new_path: observed_path.to_string(),
+        });
+    }
     if observed_file_latest_sesno < applied_sesno {
         return Some(FileAnomaly::Rollback {
             file_latest_sesno: observed_file_latest_sesno,
@@ -823,6 +840,40 @@ pub fn check_file_against_state(
         }
     }
     None
+}
+
+/// 换了路径的文件还是不是登记的那个库。库的身份是 dbnum + 约定文件名：
+///
+/// - 文件名相同（不分大小写），只是目录变了——是；
+/// - 母库换成它自己的 extract（同前缀、同库号，`ams7355` → `ams7355_0001`，ADR-028
+///   选序号最高的叶子当工作文件）——是；
+/// - 其余（换前缀、换库号、`_0001` → `_0002`、extract 退回母库）——不是。
+///
+/// 两种路径分隔符都认：登记路径是 Windows 写法，判据在 Linux 构建上也要跑。
+fn keeps_file_identity(stored_path: &str, observed_path: &str) -> bool {
+    let file_name = |path: &str| {
+        path.rsplit(|c: char| c == '/' || c == '\\')
+            .next()
+            .unwrap_or(path)
+            .to_ascii_lowercase()
+    };
+    let (stored, observed) = (file_name(stored_path), file_name(observed_path));
+    if stored == observed {
+        return true;
+    }
+    use crate::data_interface::extract_family::parse_extract_file_name;
+    match (
+        parse_extract_file_name(&stored),
+        parse_extract_file_name(&observed),
+    ) {
+        (Some(master), Some(leaf)) => {
+            master.extract.is_none()
+                && leaf.extract.is_some()
+                && master.prefix == leaf.prefix
+                && master.dbnum == leaf.dbnum
+        }
+        _ => false,
+    }
 }
 
 /// Escape a string for safe embedding inside a single-quoted SurrealQL literal.
@@ -854,9 +905,8 @@ const SEED_MARKER: &str = "queue_control:watermark_seed";
 /// 重跑无损：回填是 `??` 填空，绝不覆盖已建立水位，代价只是该库升级后的
 /// 第一次启动多一次 pe 全表聚合（有日志提示）。
 ///
-/// 若不这样判，后果是：pe 源本要救的那类老库（`dbnum_info_table` 缺失或陈旧）
-/// 半途死一次后，下次启动切到 info 源，没播上的 dbnum 以 0 水位被
-/// `needs_initial_load` 判成首次导入，整库全量重解析。
+/// 若不这样判，后果是：半途死一次后下次启动就不再播种，没播上的 dbnum 没有专用行，
+/// 以 0 水位被 `needs_initial_load` 判成首次导入，整库全量重解析。
 fn should_seed_from_current_database(
     watermark_table_missing: bool,
     watermark_rows: usize,
@@ -866,10 +916,8 @@ fn should_seed_from_current_database(
 }
 
 /// 把播种候选分成「可以固化」与「按下不表」两拨。按下不表的只有**任务在飞**的库
-/// （`protected`）——半截基线的 info 表 max sesno 不能当应用水位。此前还按
-/// `count(pe) != sum(dbnum_info_table.count)` 扣一批「可疑库」，那是逐笔观测块时代的对账
-/// （两个数当时都是「pe 行数含墓碑」）；ADR-071 D6 之后 `count` 是活元素数、由任务收尾序列化，
-/// 拿它跟 pe 行数比不再成立，那道对账 2026-09-10 退役。
+/// （`protected`）——半截基线的 max sesno 不能当应用水位。此前还按 pe 行数与 Ref0 统计
+/// 的活元素数对账扣一批「可疑库」，那道对账 2026-09-10 退役，统计表本身 2026-11-07 也退役了。
 fn partition_seedable(
     watermarks: Vec<DatabaseWatermark>,
     suspect: &BTreeSet<u32>,
@@ -884,14 +932,6 @@ fn partition_seedable(
         }
     }
     (seedable, held_back)
-}
-
-fn migration_watermark_source(seed_from_current_database: bool) -> (&'static str, &'static str) {
-    if seed_from_current_database {
-        (CURRENT_DATABASE_WATERMARKS, "现有 PE 数据")
-    } else {
-        (LEGACY_INFO_WATERMARKS, "旧 DBNUM 统计")
-    }
 }
 
 /// 现有水位行数（表不存在时 SurrealDB 对 SELECT 返回空集，得 0）。
@@ -1145,9 +1185,9 @@ impl DbnumState {
     /// Table definitions are idempotent. When the watermark table is absent — or exists but
     /// holds no rows yet (a previous run died between table creation and seeding) — this is
     /// an in-place compatibility upgrade: the durable baseline comes from the maximum `sesno`
-    /// already persisted in `pe` for each `dbnum`. Watermark tables with established rows
-    /// keep their own established/legacy watermarks and use `dbnum_info_table` only as the
-    /// old fallback.
+    /// already persisted in `pe` for each `dbnum`. Once that seeding has completed (rows
+    /// present and the seed marker written), established/legacy watermarks stand on their
+    /// own and there is nothing left to backfill from.
     pub async fn ensure_increment_state_storage() -> anyhow::Result<usize> {
         let mut response = SUL_DB
             .query("INFO FOR DB;")
@@ -1190,24 +1230,28 @@ impl DbnumState {
             .check()
             .map_err(|e| anyhow::anyhow!("迁移旧 DBNUM 水位语句失败: {e}"))?;
 
-        let (source_sql, source_name) = migration_watermark_source(seed_from_current_database);
-        if seed_from_current_database {
-            // 这一步在大库上是 pe 全表聚合，可能长时间无输出；不喊一声的话，
-            // 现场很容易把首次兼容启动当成卡死。
-            let reason = if watermark_table_missing {
-                "水位表缺失"
-            } else if watermark_rows == 0 {
-                "水位表为空"
-            } else {
-                "播种完成标记缺失（上次播种中断，或首次升级到带标记的版本）"
-            };
-            println!(
-                "增量水位播种开始：{reason}，按{source_name}（每个 dbnum 的最大 sesno）建立基线，大库上可能耗时较长…"
-            );
+        if !seed_from_current_database {
+            // 播种早已完成：缺专用行的库就是未初始化，没有别的源可回填（Ref0 统计已退役）。
+            Self::invalidate_mirror();
+            println!("增量水位回填检查完成：播种早已完成，无需回填");
+            return Ok(0);
         }
+        let source_name = "现有 PE 数据";
+        // 这一步在大库上是 pe 全表聚合，可能长时间无输出；不喊一声的话，
+        // 现场很容易把首次兼容启动当成卡死。
+        let reason = if watermark_table_missing {
+            "水位表缺失"
+        } else if watermark_rows == 0 {
+            "水位表为空"
+        } else {
+            "播种完成标记缺失（上次播种中断，或首次升级到带标记的版本）"
+        };
+        println!(
+            "增量水位播种开始：{reason}，按{source_name}（每个 dbnum 的最大 sesno）建立基线，大库上可能耗时较长…"
+        );
         let seed_started = std::time::Instant::now();
         let mut response = SUL_DB
-            .query(source_sql)
+            .query(CURRENT_DATABASE_WATERMARKS)
             .await
             .map_err(|e| anyhow::anyhow!("读取{source_name}水位失败: {e}"))?
             .check()
@@ -1215,7 +1259,7 @@ impl DbnumState {
         let watermarks: Vec<DatabaseWatermark> = response
             .take(0)
             .map_err(|e| anyhow::anyhow!("解码{source_name}水位失败: {e}"))?;
-        // 任务在飞的库不播：半截基线的 max sesno 不是应用水位。这一道对 PE 源与旧 info 表源同样适用。
+        // 任务在飞的库不播：半截基线的 max sesno 不是应用水位。
         let protected: BTreeSet<u32> = protected.iter().copied().collect();
         let (watermarks, held_back) = partition_seedable(watermarks, &protected);
         if !held_back.is_empty() {
@@ -1246,12 +1290,10 @@ impl DbnumState {
                 .check()
                 .map_err(|e| anyhow::anyhow!("固化{source_name}水位语句失败: {e}"))?;
         }
-        if seed_from_current_database {
-            // 全部批次成功才落标记；写失败只提示不阻断——后果不过是下次启动
-            // 重跑一遍 fill-only 播种，幂等无损。
-            if let Err(error) = write_seed_marker(source_name, watermarks.len(), &held_back).await {
-                eprintln!("写播种完成标记失败（下次启动会重新播种一遍，幂等无损）: {error:#}");
-            }
+        // 全部批次成功才落标记；写失败只提示不阻断——后果不过是下次启动
+        // 重跑一遍 fill-only 播种，幂等无损。
+        if let Err(error) = write_seed_marker(source_name, watermarks.len(), &held_back).await {
+            eprintln!("写播种完成标记失败（下次启动会重新播种一遍，幂等无损）: {error:#}");
         }
         // 迁移 + 播种动了哪些行不逐个记账：整个镜像作废。
         Self::invalidate_mirror();
@@ -1280,8 +1322,8 @@ impl DbnumState {
     /// 启动统一水化段（ADR-071 D7 / S6）的第一步：把整张登记表从库读回来，**一次性**替换
     /// 进程内水位镜像，再把解析好的状态交给同一段里的后续步骤（模型投影水化、启动核对）。
     ///
-    /// 镜像里每格放的与 [`Self::read`] 按需装载时**一样**：`dbnum_watermark` 那一行的原样投影
-    /// + `dbnum_info_table` 的旧水位（兼容回退用）；两张表各一句聚合读，不逐库点读。
+    /// 镜像里每格放的与 [`Self::read`] 按需装载时**一样**：`dbnum_watermark` 那一行的原样投影；
+    /// 整表一句读，不逐库点读。
     /// 只许在没有写者的时刻调（`run_cli` 里排在任何 worker / watcher 之前）：整表替换不理会
     /// 装载途中的作废，写者一活跃就可能把刚作废的那一格盖回旧值。运行期要读全表用
     /// [`Self::list_registered`]。
@@ -1294,14 +1336,12 @@ impl DbnumState {
     ) -> anyhow::Result<Vec<DbnumState>> {
         let rows = Self::registered_rows_on(db).await?;
         if mirror::enabled() {
-            let info_max = Self::legacy_info_watermarks_on(db).await?;
             mirror::replace(rows.iter().filter_map(|row| {
                 row.dbnum.map(|dbnum| {
                     (
                         dbnum,
                         mirror::Facts {
                             row: Some(row.clone()),
-                            info_max: info_max.get(&dbnum).copied(),
                         },
                     )
                 })
@@ -1332,31 +1372,12 @@ impl DbnumState {
             .map_err(|e| anyhow::anyhow!("解码 DBNUM 注册表失败: {e}"))
     }
 
-    /// `dbnum_info_table` 里每个库的旧水位（`math::max(sesno)`），与 [`Self::read_row`] 第二句
-    /// 同一口径，只是一次聚合全表——水化时给每格镜像配上兼容回退用的 `info_max`。
-    async fn legacy_info_watermarks_on(
-        db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
-    ) -> anyhow::Result<BTreeMap<u32, i32>> {
-        let mut response = db
-            .query(LEGACY_INFO_WATERMARKS)
-            .await
-            .map_err(|e| anyhow::anyhow!("读取旧 DBNUM 水位失败: {e}"))?
-            .check()
-            .map_err(|e| anyhow::anyhow!("读取旧 DBNUM 水位语句失败: {e}"))?;
-        let rows: Vec<DatabaseWatermark> = response
-            .take(0)
-            .map_err(|e| anyhow::anyhow!("解码旧 DBNUM 水位失败: {e}"))?;
-        Ok(rows.into_iter().map(|row| (row.dbnum, row.sesno)).collect())
-    }
-
-    /// 登记表原样行 → 生效状态（与 [`Self::list_registered`] 一直以来的解析一致：这里没有
-    /// 逐库的 info 表回退，`initialized` 只看专用行）。
+    /// 登记表原样行 → 生效状态（`initialized` 只看专用行）。
     fn states_from_rows(rows: Vec<StateRow>) -> Vec<DbnumState> {
         rows.into_iter()
             .filter_map(|row| {
                 let dbnum = row.dbnum?;
-                let effective =
-                    resolve_dbnum_applied(dbnum, Some((row.applied_sesno, row.sesno)), None);
+                let effective = resolve_dbnum_applied(dbnum, Some((row.applied_sesno, row.sesno)));
                 let applied_sesno_time = applied_time_of(&row, effective);
                 let model_sesno_time = model_time_of(&row);
                 Some(DbnumState {
@@ -1388,20 +1409,18 @@ impl DbnumState {
             .collect()
     }
 
-    /// Read the raw stored row + info-table fallback for one `dbnum`.
-    async fn read_row(dbnum: u32) -> anyhow::Result<(Option<StateRow>, Option<i32>)> {
-        // `sesno != NONE`：info 行可能缺 sesno 字段（历史上事件对 sesno=0 的补链
-        // 伪元素写出过无 sesno 的行），混进聚合会让 math::max 整条报错，进而把
-        // 「读状态」变成扫描/执行的阻断点（2026-08-06 审计，1112 / 7999 实测）。
+    /// Read the raw stored row for one `dbnum` from `db`.
+    async fn read_row(
+        db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+        dbnum: u32,
+    ) -> anyhow::Result<Option<StateRow>> {
         let sql = format!(
             "SELECT dbnum, state_revision, owner_project, db_type, file_name, file_path, file_size, file_latest_sesno, \
              applied_sesno, applied_sesno_time, confirmed_empty_baseline_sesno, \
              {MODEL_WATERMARK_COLUMNS}, sesno \
-             FROM {WATERMARK_TABLE}:{dbnum};\
-             RETURN math::max((SELECT VALUE sesno FROM {INFO_TABLE} \
-             WHERE dbnum = {dbnum} AND sesno != NONE));"
+             FROM {WATERMARK_TABLE}:{dbnum};"
         );
-        let mut response = SUL_DB
+        let mut response = db
             .query(sql)
             .await
             .map_err(|e| anyhow::anyhow!("读取 DBNUM 状态失败 dbnum={dbnum}: {e}"))?
@@ -1410,32 +1429,26 @@ impl DbnumState {
         let rows: Vec<StateRow> = response
             .take(0)
             .map_err(|e| anyhow::anyhow!("解析 DBNUM 状态失败 dbnum={dbnum}: {e}"))?;
-        let info_max: Option<i32> = response
-            .take(1)
-            .map_err(|e| anyhow::anyhow!("解析旧 DBNUM 水位失败 dbnum={dbnum}: {e}"))?;
-        Ok((rows.into_iter().next(), info_max))
+        Ok(rows.into_iter().next())
     }
 
     /// 事实从哪来：镜像开着且命中 → 内存；否则读库，并在没有作废穿插时回填。
-    async fn facts_for(dbnum: u32) -> anyhow::Result<(Option<StateRow>, Option<i32>)> {
+    async fn facts_for(dbnum: u32) -> anyhow::Result<Option<StateRow>> {
         loop {
             match mirror::acquire(dbnum) {
-                mirror::Acquire::Disabled => return Self::read_row(dbnum).await,
-                mirror::Acquire::Hit(facts) => return Ok((facts.row, facts.info_max)),
+                mirror::Acquire::Disabled => return Self::read_row(&SUL_DB, dbnum).await,
+                mirror::Acquire::Hit(facts) => return Ok(facts.row),
                 mirror::Acquire::Wait(mut changed) => {
                     changed
                         .changed()
                         .await
                         .map_err(|_| anyhow::anyhow!("水位镜像 singleflight 通知通道关闭"))?;
                 }
-                mirror::Acquire::Load(ticket) => match Self::read_row(dbnum).await {
-                    Ok((row, info_max)) => {
-                        let facts = mirror::Facts {
-                            row: row.clone(),
-                            info_max,
-                        };
+                mirror::Acquire::Load(ticket) => match Self::read_row(&SUL_DB, dbnum).await {
+                    Ok(row) => {
+                        let facts = mirror::Facts { row: row.clone() };
                         if mirror::publish(ticket, facts) {
-                            return Ok((row, info_max));
+                            return Ok(row);
                         }
                         // 装载期间发生写入或清理：旧值既不入缓存，也不参与本次比较。
                     }
@@ -1506,23 +1519,30 @@ impl DbnumState {
     /// Read the effective state for one `dbnum` (with one-time migration applied
     /// in-memory). Returns `None` only when the `dbnum` has no record at all.
     pub async fn read(dbnum: u32) -> anyhow::Result<Option<DbnumState>> {
-        let (row, info_max) = Self::facts_for(dbnum).await?;
-        let Some(row) = row else {
-            // No dedicated record. Still surface a migrated watermark if the info
-            // table knows one (legacy full-parse before the watermark existed).
-            let applied = resolve_dbnum_applied(dbnum, None, info_max);
-            return Ok(applied.map(|applied| DbnumState {
-                dbnum,
-                applied_sesno: applied,
-                initialized: true,
-                ..Default::default()
-            }));
-        };
+        Ok(Self::facts_for(dbnum)
+            .await?
+            .map(|row| Self::state_of(dbnum, row)))
+    }
 
-        let applied = resolve_dbnum_applied(dbnum, Some((row.applied_sesno, row.sesno)), info_max);
+    /// 同 [`Self::read`]，读的是 `db`。生产 `SUL_DB` 照旧经水位镜像；别的连接（测试 / 暂存库）
+    /// 直读那个库，不读也不回填本进程的镜像——镜像只描述 `SUL_DB`。
+    pub(crate) async fn read_on(
+        db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+        dbnum: u32,
+    ) -> anyhow::Result<Option<DbnumState>> {
+        if std::ptr::eq(db, &*SUL_DB) {
+            return Self::read(dbnum).await;
+        }
+        Ok(Self::read_row(db, dbnum)
+            .await?
+            .map(|row| Self::state_of(dbnum, row)))
+    }
+
+    fn state_of(dbnum: u32, row: StateRow) -> DbnumState {
+        let applied = resolve_dbnum_applied(dbnum, Some((row.applied_sesno, row.sesno)));
         let applied_sesno_time = applied_time_of(&row, applied);
         let model_sesno_time = model_time_of(&row);
-        Ok(Some(DbnumState {
+        DbnumState {
             dbnum: row.dbnum.unwrap_or(dbnum),
             state_revision: row.state_revision.unwrap_or_default(),
             owner_project: row.owner_project.unwrap_or_default(),
@@ -1544,18 +1564,27 @@ impl DbnumState {
             model_room_generation: row.model_room_generation,
             model_room_stray_generations: row.model_room_stray_generations.unwrap_or_default(),
             initialized: applied.is_some(),
-        }))
+        }
     }
 
     /// Authoritative applied watermark for one `dbnum` (0 when uninitialized).
     ///
     /// Read-only: never writes, so it is safe to call from preview scanning.
     pub async fn applied_sesno(dbnum: u32) -> anyhow::Result<i32> {
-        let (row, info_max) = Self::facts_for(dbnum).await?;
-        Ok(
-            resolve_dbnum_applied(dbnum, row.map(|r| (r.applied_sesno, r.sesno)), info_max)
-                .unwrap_or(0),
-        )
+        let row = Self::facts_for(dbnum).await?;
+        Ok(resolve_dbnum_applied(dbnum, row.map(|r| (r.applied_sesno, r.sesno))).unwrap_or(0))
+    }
+
+    /// 同 [`Self::applied_sesno`]，读的是 `db`；镜像规则同 [`Self::read_on`]。
+    pub(crate) async fn applied_sesno_on(
+        db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+        dbnum: u32,
+    ) -> anyhow::Result<i32> {
+        if std::ptr::eq(db, &*SUL_DB) {
+            return Self::applied_sesno(dbnum).await;
+        }
+        let row = Self::read_row(db, dbnum).await?;
+        Ok(resolve_dbnum_applied(dbnum, row.map(|r| (r.applied_sesno, r.sesno))).unwrap_or(0))
     }
 
     /// 读登记身份并对一次观察下裁决（纯读，不写任何东西）。
@@ -1568,7 +1597,15 @@ impl DbnumState {
     /// 回退检不出来，`needs_initial_load` 还会判成「首次导入」——一次数据库抖动就能
     /// 让一个跑了很久的库被当成新库重新全量解析。各调用方自己决定是跳过还是失败。
     pub async fn classify_scan(obs: &FileObservation) -> anyhow::Result<ScanVerdict> {
-        let prior = Self::read(obs.dbnum).await?;
+        Self::classify_scan_on(&SUL_DB, obs).await
+    }
+
+    /// 同 [`Self::classify_scan`]，登记状态读自 `db`（镜像规则同 [`Self::read_on`]）。
+    pub(crate) async fn classify_scan_on(
+        db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+        obs: &FileObservation,
+    ) -> anyhow::Result<ScanVerdict> {
+        let prior = Self::read_on(db, obs.dbnum).await?;
 
         // 归属校验先于其余判据：登记行归别的项目时，后面那些「回退 / 类型变更」
         // 都是拿两个项目的文件在对比，结论没有意义（实测里 acpsys 就被判成了
@@ -1638,27 +1675,44 @@ impl DbnumState {
         obs: &FileObservation,
         verdict: &ScanVerdict,
     ) -> anyhow::Result<()> {
-        // 归属不符时**一个字都不写**。阻断路径本来也只写观察值，但那三个字段
-        // （file_size / file_latest_sesno / scanned_at）恰恰就是被写脏的那几个：
-        // 行还挂着 amssys 的身份，file_latest_sesno 却成了 zdjsys 的 52，
+        Self::record_observation_on(&SUL_DB, obs, verdict).await
+    }
+
+    /// 同 [`Self::record_observation`]，落进 `db`；本进程的镜像只在 `db` 是 `SUL_DB` 时作废。
+    pub(crate) async fn record_observation_on(
+        db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+        obs: &FileObservation,
+        verdict: &ScanVerdict,
+    ) -> anyhow::Result<()> {
+        // 归属不符、或文件名换了（观察到的是另一份文件）时**一个字都不写**。阻断路径本来
+        // 也只写观察值，但那三个字段（file_size / file_latest_sesno / scanned_at）恰恰就是
+        // 被写脏的那几个：行还挂着 amssys 的身份，file_latest_sesno 却成了 zdjsys 的 52，
         // 面板上看到的是一个不存在的文件状态。
-        if verdict
+        if let Some(anomaly) = verdict
             .anomaly
             .as_ref()
-            .is_some_and(FileAnomaly::is_foreign_project)
+            .filter(|anomaly| anomaly.observed_another_file())
         {
-            log::warn!(
-                "dbnum={} 的登记行不归项目 {} 所有，跳过落库（连观察值也不写）",
-                obs.dbnum,
-                obs.project
-            );
+            if anomaly.is_foreign_project() {
+                log::warn!(
+                    "dbnum={} 的登记行不归项目 {} 所有，跳过落库（连观察值也不写）",
+                    obs.dbnum,
+                    obs.project
+                );
+            } else {
+                log::warn!(
+                    "dbnum={} 现场文件 {} 不是登记的那份文件（文件名不符），跳过落库（连观察值也不写）",
+                    obs.dbnum,
+                    obs.file_path
+                );
+            }
             return Ok(());
         }
         let _write_guard = DBNUM_STATE_WRITE_GATE.read().await;
         if verdict.blocked() {
-            Self::record_blocked_observation(obs).await
+            Self::record_blocked_observation(db, obs).await
         } else {
-            Self::record_scan(obs).await
+            Self::record_scan(db, obs).await
         }
     }
 
@@ -1700,7 +1754,7 @@ impl DbnumState {
     /// 是故意的：生产代码里出现它，评审一眼就能看见。
     #[cfg(test)]
     pub(crate) async fn force_scan_identity_for_test(obs: &FileObservation) -> anyhow::Result<()> {
-        Self::record_scan(obs).await
+        Self::record_scan(&SUL_DB, obs).await
     }
 
     /// Persist a scan observation WITHOUT touching the applied watermark.
@@ -1714,7 +1768,10 @@ impl DbnumState {
     ///
     /// 私有：外面只能经 [`Self::record_observation`] 落库，由裁决决定走这条还是
     /// 只写观察值的那条。
-    async fn record_scan(obs: &FileObservation) -> anyhow::Result<()> {
+    async fn record_scan(
+        db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+        obs: &FileObservation,
+    ) -> anyhow::Result<()> {
         let modified_expr = obs
             .file_modified_at
             .as_deref()
@@ -1737,13 +1794,12 @@ impl DbnumState {
             file_size = obs.file_size,
             file_latest_sesno = obs.file_latest_sesno,
         );
-        SUL_DB
-            .query(sql)
+        db.query(sql)
             .await
             .map_err(|e| anyhow::anyhow!("记录扫描观察失败 dbnum={}: {}", obs.dbnum, e))?
             .check()
             .map_err(|e| anyhow::anyhow!("记录扫描观察语句失败 dbnum={}: {}", obs.dbnum, e))?;
-        Self::invalidate_mirrored(obs.dbnum);
+        Self::invalidate_mirrored_on(db, obs.dbnum);
         Ok(())
     }
 
@@ -1759,7 +1815,10 @@ impl DbnumState {
     /// 与 `record_scan` 一样，永不触碰 `applied_sesno`（ADR-001）。
     ///
     /// 私有：外面只能经 [`Self::record_observation`] 落库。
-    async fn record_blocked_observation(obs: &FileObservation) -> anyhow::Result<()> {
+    async fn record_blocked_observation(
+        db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+        obs: &FileObservation,
+    ) -> anyhow::Result<()> {
         let sql = format!(
             "UPSERT {WATERMARK_TABLE}:{dbnum} SET dbnum = {dbnum}, \
              file_size = {file_size}, file_latest_sesno = {file_latest_sesno}, \
@@ -1769,13 +1828,12 @@ impl DbnumState {
             file_size = obs.file_size,
             file_latest_sesno = obs.file_latest_sesno,
         );
-        SUL_DB
-            .query(sql)
+        db.query(sql)
             .await
             .map_err(|e| anyhow::anyhow!("记录阻断观察失败 dbnum={}: {}", obs.dbnum, e))?
             .check()
             .map_err(|e| anyhow::anyhow!("记录阻断观察语句失败 dbnum={}: {}", obs.dbnum, e))?;
-        Self::invalidate_mirrored(obs.dbnum);
+        Self::invalidate_mirrored_on(db, obs.dbnum);
         Ok(())
     }
 
@@ -1838,7 +1896,6 @@ mod tests {
                 applied_sesno: Some(sesno),
                 ..Default::default()
             }),
-            info_max: None,
         }
     }
 
@@ -1967,7 +2024,7 @@ mod tests {
     }
 
     /// ADR-071 D7 / S6：启动水化 = 反序列化。写库 →（进程重启）→ 水化 → 镜像里每格与库行
-    /// **逐字段**相等（含 info 表旧水位的兼容回退），之后的读命中镜像、不再回库——库里悄悄改了
+    /// **逐字段**相等，之后的读命中镜像、不再回库——库里悄悄改了
     /// 也读不到，直到写者作废那一格。
     #[tokio::test]
     async fn startup_hydration_mirrors_every_registered_row_field_by_field() {
@@ -1977,9 +2034,7 @@ mod tests {
         db.query(
             "CREATE dbnum_watermark:7997 SET dbnum=7997, db_type='DESI', file_name='ams7997', \
              owner_project='AMS', state_revision=9, applied_sesno=26, model_sesno=26;\
-             CREATE dbnum_watermark:8000 SET dbnum=8000, db_type='DESI', applied_sesno=12;\
-             CREATE dbnum_info_table SET dbnum=8000, sesno=11;\
-             CREATE dbnum_info_table SET dbnum=8000, sesno=15;",
+             CREATE dbnum_watermark:8000 SET dbnum=8000, db_type='DESI', applied_sesno=12;",
         )
         .await
         .unwrap()
@@ -2011,7 +2066,6 @@ mod tests {
         assert_eq!(row.state_revision, Some(9));
         assert_eq!(row.applied_sesno, Some(26));
         assert_eq!(row.model_sesno, Some(26));
-        assert_eq!(facts.info_max, None, "没有 info 行的库回退值就是 NONE");
 
         let facts = match super::mirror::acquire(8000) {
             super::mirror::Acquire::Hit(facts) => facts,
@@ -2020,11 +2074,6 @@ mod tests {
         let row = facts.row.expect("库里那一行原样在镜像里");
         assert_eq!(row.applied_sesno, Some(12));
         assert_eq!(row.model_sesno, None, "库里没写过的列是「未观察」，不是 0");
-        assert_eq!(
-            facts.info_max,
-            Some(15),
-            "info 表旧水位与 read_row 第二句同一口径：math::max(sesno)"
-        );
 
         // 不经写者作废的库改动，镜像看不见——这正是「比对读镜像」的含义；作废后才回库。
         db.query("UPDATE dbnum_watermark:7997 SET applied_sesno=27;")
@@ -2042,6 +2091,85 @@ mod tests {
             super::mirror::Acquire::Load(_)
         ));
         super::mirror::disable();
+    }
+
+    /// Q5：`read_on` / `applied_sesno_on` 读的是传进来的那个库。本进程镜像里同一格挂着别的值也
+    /// 不读它，读完镜像原样——镜像只描述 `SUL_DB`。
+    #[tokio::test]
+    async fn reads_on_another_connection_use_that_library_and_leave_the_mirror_alone() {
+        let _guard = MIRROR_TEST_GUARD.lock().unwrap();
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("read_on").await.unwrap();
+        db.query(
+            "CREATE dbnum_watermark:7997 SET dbnum=7997, db_type='DESI', file_name='ams7997', \
+             owner_project='AMS', state_revision=3, applied_sesno=26, model_sesno=20;",
+        )
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+        super::mirror::disable();
+        super::mirror::enable(mirror_identity("read-on"));
+        match super::mirror::acquire(7997) {
+            super::mirror::Acquire::Load(ticket) => {
+                assert!(super::mirror::publish(ticket, mirrored_facts(77)))
+            }
+            _ => panic!("first miss must load"),
+        }
+
+        let state = DbnumState::read_on(&db, 7997)
+            .await
+            .unwrap()
+            .expect("那个库里有这一行");
+        assert_eq!(state.applied_sesno, 26, "读的是库，不是镜像里的 77");
+        assert_eq!(state.model_sesno, 20);
+        assert_eq!(state.owner_project, "AMS");
+        assert!(state.initialized);
+        assert_eq!(DbnumState::applied_sesno_on(&db, 7997).await.unwrap(), 26);
+        assert!(DbnumState::read_on(&db, 8001).await.unwrap().is_none());
+        assert_eq!(DbnumState::applied_sesno_on(&db, 8001).await.unwrap(), 0);
+
+        match super::mirror::acquire(7997) {
+            super::mirror::Acquire::Hit(facts) => assert_eq!(fact_sesno(facts), 77),
+            _ => panic!("别的连接上的读不碰本进程镜像"),
+        }
+        super::mirror::disable();
+    }
+
+    /// Q5：扫描裁决与落库都走传进来的那个库——首次观察把文件身份登记进这个库，应用水位不动
+    /// （ADR-001）。
+    #[tokio::test]
+    async fn a_first_observation_on_another_connection_registers_in_that_library() {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("observe_on").await.unwrap();
+        let obs = FileObservation {
+            dbnum: 7998,
+            project: "AMS".into(),
+            db_type: "DESI".into(),
+            file_name: "ams7998".into(),
+            file_path: r"D:\ams\ams000\ams7998".into(),
+            file_size: 4096,
+            file_latest_sesno: 31,
+            file_modified_at: None,
+        };
+
+        let verdict = DbnumState::classify_scan_on(&db, &obs).await.unwrap();
+        assert!(verdict.prior.is_none(), "这个库里从未登记过");
+        assert!(verdict.anomaly.is_none(), "首次观察没有异常");
+        DbnumState::record_observation_on(&db, &obs, &verdict)
+            .await
+            .unwrap();
+
+        let state = DbnumState::read_on(&db, 7998)
+            .await
+            .unwrap()
+            .expect("观察落进了这个库");
+        assert_eq!(state.owner_project, "AMS");
+        assert_eq!(state.db_type, "DESI");
+        assert_eq!(state.file_path, r"D:\ams\ams000\ams7998");
+        assert_eq!(state.file_latest_sesno, 31);
+        assert_eq!(state.applied_sesno, 0, "观察不推进应用水位");
+        assert!(!state.initialized);
     }
 
     /// ADR-073 D2：库上只剩两枚水位，恢复阶段只有数据 → 模型 → 完成三档；房间归属随根生成，
@@ -2093,7 +2221,6 @@ mod tests {
     fn startup_schema_covers_every_increment_state_table() {
         for table in [
             WATERMARK_TABLE,
-            INFO_TABLE,
             crate::data_interface::write_state::WRITE_STATE_TABLE,
             "queue_control",
             crate::data_interface::model_scope_regen::SCOPE_REGEN_TABLE,
@@ -2101,6 +2228,12 @@ mod tests {
             assert!(
                 INCREMENT_STATE_SCHEMA.contains(&format!("IF NOT EXISTS {table} ")),
                 "missing startup definition for {table}"
+            );
+        }
+        for retired in ["dbnum_info_table", "dbnum_stats_state"] {
+            assert!(
+                !INCREMENT_STATE_SCHEMA.contains(retired),
+                "Ref0 统计已退役，启动只删表不建表: {retired}"
             );
         }
     }
@@ -2117,24 +2250,18 @@ mod tests {
 
         let missing = !database_has_table(&before, WATERMARK_TABLE);
         let existing = !database_has_table(&after, WATERMARK_TABLE);
-        let seed = should_seed_from_current_database(missing, 0, false);
-        let keep_legacy = should_seed_from_current_database(existing, 7, true);
-        assert!(migration_watermark_source(seed).0.contains("FROM pe"));
+        assert!(should_seed_from_current_database(missing, 0, false));
         assert!(
-            migration_watermark_source(seed)
-                .0
-                .contains("GROUP BY dbnum")
+            !should_seed_from_current_database(existing, 7, true),
+            "播种完成的库不再回填：没有第二个源"
         );
-        assert!(
-            migration_watermark_source(keep_legacy)
-                .0
-                .contains("FROM dbnum_info_table")
-        );
+        assert!(CURRENT_DATABASE_WATERMARKS.contains("FROM pe"));
+        assert!(CURRENT_DATABASE_WATERMARKS.contains("GROUP BY dbnum"));
     }
 
     /// 崩溃窗口：上一轮在建表之后、播种完成之前死掉。空表（一批都没写上）与
     /// 半途表（部分批次写上了，行数 > 0 但完成标记没落）都必须继续走 pe 源；
-    /// 只有「有行且标记在」的库才算播种完成、回到 info 源快路径。
+    /// 只有「有行且标记在」的库才算播种完成、不再播种。
     #[test]
     fn an_interrupted_seed_resumes_from_current_pe_data() {
         // 表缺失：无条件走 pe 源。
@@ -2143,7 +2270,7 @@ mod tests {
         assert!(should_seed_from_current_database(false, 0, false));
         // 部分批次写上了（行数 > 0）但完成标记缺失：继续补跑 pe 源。
         assert!(should_seed_from_current_database(false, 500, false));
-        // 有行且标记在：播种完成，走 info 源快路径。
+        // 有行且标记在：播种完成，不再播种。
         assert!(!should_seed_from_current_database(false, 1, true));
         assert!(!should_seed_from_current_database(false, 300, true));
         // 标记在但表被清空/重建：行数为 0 优先，重新播种（随后标记会被重写）。
@@ -2152,9 +2279,9 @@ mod tests {
         assert!(should_seed_from_current_database(true, 0, true));
     }
 
-    /// 播种只按下「任务在飞」的库（半截基线的 max sesno 不是应用水位）。此前还按
-    /// `count(pe) != sum(dbnum_info_table.count)` 扣一批「可疑库」并在比对失败时整轮不播——那道
-    /// 对账随 ADR-071 D6 退役（`count` 现在是任务收尾序列化的活元素数，与 pe 行数本就不必相等）。
+    /// 播种只按下「任务在飞」的库（半截基线的 max sesno 不是应用水位）。此前还按 pe 行数与
+    /// Ref0 统计对账扣一批「可疑库」并在比对失败时整轮不播——那道对账随 ADR-071 D6 退役，
+    /// 统计表本身后来也退役了。
     #[test]
     fn seeding_holds_back_only_in_flight_dbnums_and_no_longer_reconciles_pe_with_info() {
         let candidates = vec![
@@ -2202,58 +2329,40 @@ mod tests {
         ] {
             assert!(
                 !body.contains(retired),
-                "播种不再拿 dbnum_info_table 对账: {retired}"
+                "播种不再碰 Ref0 统计（对账与回填源都已退役）: {retired}"
             );
         }
     }
 
     #[test]
-    fn migration_prefers_established_applied_over_legacy_and_info() {
+    fn migration_prefers_established_applied_over_legacy() {
         // Already established → never re-mix other sources.
-        assert_eq!(
-            resolve_migrated_applied_sesno(Some(50), Some(99), Some(120)),
-            Some(50)
-        );
+        assert_eq!(resolve_migrated_applied_sesno(Some(50), Some(99)), Some(50));
     }
 
     #[test]
     fn migration_inherits_legacy_watermark_when_not_established() {
-        assert_eq!(
-            resolve_migrated_applied_sesno(None, Some(99), Some(120)),
-            Some(99)
-        );
-    }
-
-    #[test]
-    fn migration_falls_back_to_info_table_only_when_no_watermark() {
-        assert_eq!(
-            resolve_migrated_applied_sesno(None, None, Some(120)),
-            Some(120)
-        );
+        assert_eq!(resolve_migrated_applied_sesno(None, Some(99)), Some(99));
     }
 
     #[test]
     fn migration_none_when_all_sources_absent() {
-        assert_eq!(resolve_migrated_applied_sesno(None, None, None), None);
+        assert_eq!(resolve_migrated_applied_sesno(None, None), None);
     }
 
+    /// 没有专用行、或专用行两列都空的库就是未初始化：失败基线下一轮必须重新入队初始化，
+    /// 不得被任何旁路数据判成 up_to_date（BL-03；旧的 Ref0 统计回退源已退役）。
     #[test]
-    fn an_existing_failed_state_never_inherits_the_info_table_watermark() {
-        assert_eq!(resolve_read_applied(Some((None, None)), Some(120)), None);
-        assert_eq!(resolve_read_applied(None, Some(120)), Some(120));
-        assert_eq!(
-            resolve_read_applied(Some((None, Some(99))), Some(120)),
-            Some(99)
-        );
+    fn without_a_dedicated_watermark_a_dbnum_is_uninitialized() {
+        assert_eq!(resolve_read_applied(None), None);
+        assert_eq!(resolve_read_applied(Some((None, None))), None);
+        assert_eq!(resolve_read_applied(Some((None, Some(99)))), Some(99));
     }
 
     #[test]
     fn migration_preserves_zero_applied() {
         // An established applied_sesno of 0 is a real value, not "absent".
-        assert_eq!(
-            resolve_migrated_applied_sesno(Some(0), Some(99), Some(120)),
-            Some(0)
-        );
+        assert_eq!(resolve_migrated_applied_sesno(Some(0), Some(99)), Some(0));
     }
 
     /// `blocks()` 是阻断与否的唯一权威，自动路径与手动预览都读它，所以每一个变体
@@ -2271,6 +2380,10 @@ mod tests {
             FileAnomaly::PathMigrated {
                 old_path: "/old".into(),
                 new_path: "/new".into(),
+            },
+            FileAnomaly::NameChanged {
+                old_path: "/p/ams8000_0001".into(),
+                new_path: "/p/zdj8000_0001".into(),
             },
             FileAnomaly::TypeChanged {
                 stored_db_type: "DESI".into(),
@@ -2293,6 +2406,7 @@ mod tests {
                 FileAnomaly::PathMigrated { .. } => false,
                 // 其余几种都动了「这个 dbnum 对应哪个文件」这件事的根基。
                 FileAnomaly::Rollback { .. }
+                | FileAnomaly::NameChanged { .. }
                 | FileAnomaly::TypeChanged { .. }
                 | FileAnomaly::Duplicate { .. }
                 | FileAnomaly::Missing { .. }
@@ -2333,11 +2447,16 @@ mod tests {
                 stored_project: "AMS".into(),
                 observed_project: "ZDJ".into(),
             },
+            FileAnomaly::NameChanged {
+                old_path: "/p/ams8000_0001".into(),
+                new_path: "/p/ams8000_0002".into(),
+            },
         ];
         for anomaly in &cases {
             let expected = match anomaly {
                 FileAnomaly::Rollback { .. } => true,
                 FileAnomaly::PathMigrated { .. }
+                | FileAnomaly::NameChanged { .. }
                 | FileAnomaly::TypeChanged { .. }
                 | FileAnomaly::Duplicate { .. }
                 | FileAnomaly::Missing { .. }
@@ -2401,6 +2520,54 @@ mod tests {
                 old_path: "/old/path".to_string(),
                 new_path: "/new/path".to_string(),
             })
+        );
+    }
+
+    /// 身份是 dbnum + 约定文件名：只换目录、或母库换成它自己的 extract 才是迁移；文件名
+    /// 换了就是另一份文件，先于回退判 `NameChanged`——拿另一份文件的会话号判回退，会把一份
+    /// 不相干的文件清库重解析。
+    #[test]
+    fn a_renamed_file_is_another_file_not_a_migration() {
+        let check = |stored: &str, observed: &str, sesno: i32| {
+            check_file_against_state(Some("DESI"), Some(stored), 120, "DESI", observed, sesno)
+        };
+        let name_changed = |stored: &str, observed: &str| {
+            Some(FileAnomaly::NameChanged {
+                old_path: stored.to_string(),
+                new_path: observed.to_string(),
+            })
+        };
+
+        // 只换目录（文件名大小写不同也算同名）：迁移。
+        for (stored, observed) in [
+            (r"D:\ams000\AMS8000_0001", r"E:\moved\ams000\ams8000_0001"),
+            ("/p/ams000/ams8000_0001", "/q/ams000/ams8000_0001"),
+            // 母库 → 它自己的 extract（ADR-028）。
+            (r"D:\ams000\ams7355", r"D:\ams000\ams7355_0001"),
+        ] {
+            assert!(
+                matches!(
+                    check(stored, observed, 130),
+                    Some(FileAnomaly::PathMigrated { .. })
+                ),
+                "{stored} → {observed} 应是迁移"
+            );
+        }
+
+        // 换前缀、换序号、extract 退回母库、换库号、换系统库前缀：都是另一份文件。
+        for (stored, observed) in [
+            (r"D:\ams000\ams8000_0001", r"D:\ams000\zdj8000_0001"),
+            (r"D:\ams000\ams8000_0001", r"D:\ams000\ams8000_0002"),
+            (r"D:\ams000\ams7355_0001", r"D:\ams000\ams7355"),
+            (r"D:\ams000\ams8000_0001", r"D:\ams000\ams8001_0001"),
+            (r"D:\ams000\amssys", r"D:\ams000\zdjsys"),
+        ] {
+            assert_eq!(check(stored, observed, 130), name_changed(stored, observed));
+        }
+        // 先于回退：另一份文件的会话号再小，也不许转成整库重建。
+        assert_eq!(
+            check(r"D:\ams000\ams8000_0001", r"D:\ams000\zdj8000_0001", 80),
+            name_changed(r"D:\ams000\ams8000_0001", r"D:\ams000\zdj8000_0001")
         );
     }
 
@@ -2474,16 +2641,19 @@ mod tests {
             .expect("establish watermark");
 
         // 扫描到文件被移动且带来更新的会话：身份字段该更新，水位不该动。
-        DbnumState::record_scan(&FileObservation {
-            dbnum,
-            project: "TestProject".to_string(),
-            db_type: "DESI".to_string(),
-            file_name: "zz_t605.dbnum".to_string(),
-            file_path: r"D:\zz_t605\moved\desi_1".to_string(),
-            file_size: 4096,
-            file_latest_sesno: 60,
-            file_modified_at: None,
-        })
+        DbnumState::record_scan(
+            &SUL_DB,
+            &FileObservation {
+                dbnum,
+                project: "TestProject".to_string(),
+                db_type: "DESI".to_string(),
+                file_name: "zz_t605.dbnum".to_string(),
+                file_path: r"D:\zz_t605\moved\desi_1".to_string(),
+                file_size: 4096,
+                file_latest_sesno: 60,
+                file_modified_at: None,
+            },
+        )
         .await
         .expect("record moved-file scan");
 
@@ -2493,16 +2663,19 @@ mod tests {
             .expect("state exists");
 
         // 再扫到一个更旧的文件（回退观察）：观察值照实写，水位仍不得倒退。
-        DbnumState::record_scan(&FileObservation {
-            dbnum,
-            project: "TestProject".to_string(),
-            db_type: "DESI".to_string(),
-            file_name: "zz_t605.dbnum".to_string(),
-            file_path: r"D:\zz_t605\moved\desi_1".to_string(),
-            file_size: 2048,
-            file_latest_sesno: 10,
-            file_modified_at: None,
-        })
+        DbnumState::record_scan(
+            &SUL_DB,
+            &FileObservation {
+                dbnum,
+                project: "TestProject".to_string(),
+                db_type: "DESI".to_string(),
+                file_name: "zz_t605.dbnum".to_string(),
+                file_path: r"D:\zz_t605\moved\desi_1".to_string(),
+                file_size: 2048,
+                file_latest_sesno: 10,
+                file_modified_at: None,
+            },
+        )
         .await
         .expect("record rolled-back scan");
 
@@ -2574,16 +2747,19 @@ mod tests {
         DbnumState::advance_applied(dbnum, 50, None)
             .await
             .expect("establish watermark");
-        DbnumState::record_scan(&FileObservation {
-            dbnum,
-            project: "TestProject".to_string(),
-            db_type: "DESI".to_string(),
-            file_name: "zz_us2_0001".to_string(),
-            file_path: r"D:\zz_us2\ams000\zz_us2_0001".to_string(),
-            file_size: 4096,
-            file_latest_sesno: 60,
-            file_modified_at: None,
-        })
+        DbnumState::record_scan(
+            &SUL_DB,
+            &FileObservation {
+                dbnum,
+                project: "TestProject".to_string(),
+                db_type: "DESI".to_string(),
+                file_name: "zz_us2_0001".to_string(),
+                file_path: r"D:\zz_us2\ams000\zz_us2_0001".to_string(),
+                file_size: 4096,
+                file_latest_sesno: 60,
+                file_modified_at: None,
+            },
+        )
         .await
         .expect("record the registered identity");
 
@@ -2603,16 +2779,19 @@ mod tests {
         );
 
         // 阻断路径的落库。
-        DbnumState::record_blocked_observation(&FileObservation {
-            dbnum,
-            project: "TestProject".to_string(),
-            db_type: "CATA".to_string(),
-            file_name: "zz_us2_0001".to_string(),
-            file_path: observed_path.clone(),
-            file_size: 8192,
-            file_latest_sesno: 70,
-            file_modified_at: None,
-        })
+        DbnumState::record_blocked_observation(
+            &SUL_DB,
+            &FileObservation {
+                dbnum,
+                project: "TestProject".to_string(),
+                db_type: "CATA".to_string(),
+                file_name: "zz_us2_0001".to_string(),
+                file_path: observed_path.clone(),
+                file_size: 8192,
+                file_latest_sesno: 70,
+                file_modified_at: None,
+            },
+        )
         .await
         .expect("record blocked observation");
 
@@ -2682,6 +2861,10 @@ mod tests {
             },
             FileAnomaly::Missing {
                 path: "/gone".into(),
+            },
+            FileAnomaly::NameChanged {
+                old_path: "/p/ams8000_0001".into(),
+                new_path: "/p/zdj8000_0001".into(),
             },
         ];
         for anomaly in &cases {
@@ -2814,16 +2997,16 @@ mod initializing_watermark_tests {
         assert!(held[0]["applied_sesno"].is_null());
         assert_eq!(normal[0]["applied_sesno"], 12);
         assert_eq!(
-            resolve_initializing_applied(true, Some((None, Some(105))), Some(105)),
+            resolve_initializing_applied(true, Some((None, Some(105)))),
             None
         );
-        assert_eq!(resolve_initializing_applied(true, None, Some(105)), None);
+        assert_eq!(resolve_initializing_applied(true, None), None);
         assert_eq!(
-            resolve_initializing_applied(true, Some((Some(112), Some(105))), Some(105)),
+            resolve_initializing_applied(true, Some((Some(112), Some(105)))),
             Some(112)
         );
         assert_eq!(
-            resolve_initializing_applied(false, Some((None, Some(105))), None),
+            resolve_initializing_applied(false, Some((None, Some(105)))),
             Some(105)
         );
         let (seedable, held) = partition_seedable(

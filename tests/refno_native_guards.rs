@@ -56,18 +56,35 @@ fn function_body<'a>(source: &'a str, signature: &str) -> &'a str {
     &rest[..end]
 }
 
+/// 把源码里的空白全去掉，只留记号。护栏要的是「这条链式调用在不在」，不是「它写在一行里」——
+/// rustfmt 把 `self.reader.view()` 拆成三行之后，逐字匹配就红了（`direct_tree::is_current` 实测）。
+/// 去空白比对对 `self . reader . view ()` 与三行写法一视同仁，也不放松语义：链本身少一环照样红。
+fn without_space(source: &str) -> String {
+    source.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
 #[test]
 fn watcher_and_health_do_not_rebuild_or_require_an_element_skeleton() {
     let watcher = include_str!("../src/data_interface/increment_manager.rs");
     let sweep = function_body(watcher, "async fn sweep_watch_dirs(");
-    for forbidden in ["mdb_memory_store::", "scan_elements(", "refresh_cached(",
-        "reconcile_model_coverage_at_startup("] {
-        assert!(!sweep.contains(forbidden), "watcher reintroduced {forbidden}");
+    for forbidden in [
+        "mdb_memory_store::",
+        "scan_elements(",
+        "refresh_cached(",
+        "reconcile_model_coverage_at_startup(",
+    ] {
+        assert!(
+            !sweep.contains(forbidden),
+            "watcher reintroduced {forbidden}"
+        );
     }
     let handlers = include_str!("../src/web_service/handlers.rs");
     let health = function_body(handlers, "pub async fn health(");
     for forbidden in ["mdb_memory_store::", "skeleton_elements", ".get().await"] {
-        assert!(!health.contains(forbidden), "health reintroduced {forbidden}");
+        assert!(
+            !health.contains(forbidden),
+            "health reintroduced {forbidden}"
+        );
     }
     assert!(health.contains("mdb_route_directory::active("));
     // 缓存统计从共享读视图模块的观测口取，不经任何 provider 的 `.get().await`（那会开服务）。
@@ -75,11 +92,16 @@ fn watcher_and_health_do_not_rebuild_or_require_an_element_skeleton() {
     let web = include_str!("../src/web_service/mod.rs");
     let serve = function_body(web, "async fn serve_with_ready(");
     assert!(!serve.contains(".get().await"));
-    assert!(serve.find("bind_with_handoff(addr).await?").unwrap()
-        < serve.find("ready.send(())").unwrap());
+    assert!(
+        serve.find("bind_with_handoff(addr).await?").unwrap()
+            < serve.find("ready.send(())").unwrap()
+    );
     let core = function_body(LIB, "async fn run_read_through_core(");
-    assert!(core.find("start_configured(manager.clone()).await?").unwrap()
-        < core.find("startup_route_directory(&db_option)").unwrap());
+    assert!(
+        core.find("start_configured(manager.clone()).await?")
+            .unwrap()
+            < core.find("startup_route_directory(&db_option)").unwrap()
+    );
     // 新鲜度只经共享读视图比 Arc 身份：两个服务的 `is_current` 都不读文件头、不开库、不问骨架。
     for source in [ELEMENT_ATTRIBUTES, DIRECT_TREE] {
         let code = production(source);
@@ -89,10 +111,25 @@ fn watcher_and_health_do_not_rebuild_or_require_an_element_skeleton() {
             "fn is_current("
         };
         let current = function_body(&code, signature);
-        assert!(current.contains("self.reader.view()"));
-        assert!(current.contains("Arc::ptr_eq("));
-        for forbidden in ["DbFileHeader::read(", "ReadOnlyEngine::open(", "mdb_memory_store::"] {
-            assert!(!current.contains(forbidden), "is_current reintroduced {forbidden}");
+        // 去空白比对：链式调用被 rustfmt 拆成多行不该让护栏红（见 `without_space` 的说明）。
+        let flat = without_space(current);
+        assert!(
+            flat.contains("self.reader.view()"),
+            "is_current 不再经共享读视图比 Arc 身份：{signature}"
+        );
+        assert!(
+            flat.contains("Arc::ptr_eq("),
+            "is_current 不再比 Arc 身份：{signature}"
+        );
+        for forbidden in [
+            "DbFileHeader::read(",
+            "ReadOnlyEngine::open(",
+            "mdb_memory_store::",
+        ] {
+            assert!(
+                !current.contains(forbidden),
+                "is_current reintroduced {forbidden}"
+            );
         }
     }
 }
@@ -112,8 +149,14 @@ fn uda_catalogue_and_spool_do_not_depend_on_the_element_skeleton() {
     // 属性服务不自己追踪 DICT 文件；共享读视图不枚举字典。
     let attributes = production(ELEMENT_ATTRIBUTES);
     let current = function_body(&attributes, "fn is_current(");
-    assert!(current.contains("self.reader.view()"));
-    for forbidden in ["catalog", "DICT", "dictionary_paths(", "DbFileHeader::read("] {
+    // 去空白比对，理由同 `without_space`：链式调用换行不该让护栏红。
+    assert!(without_space(current).contains("self.reader.view()"));
+    for forbidden in [
+        "catalog",
+        "DICT",
+        "dictionary_paths(",
+        "DbFileHeader::read(",
+    ] {
         assert!(
             !current.contains(forbidden),
             "is_current must not fingerprint the dictionary: {forbidden}"
@@ -125,7 +168,10 @@ fn uda_catalogue_and_spool_do_not_depend_on_the_element_skeleton() {
     );
     let store = production(MDB_READ_STORE);
     let view = function_body(&store, "pub fn view(&self)");
-    assert!(view.contains("opened_sources()"), "freshness comes from already-open sources only");
+    assert!(
+        view.contains("opened_sources()"),
+        "freshness comes from already-open sources only"
+    );
     assert!(!store.contains("DICT_STYP") && !store.contains("dictionary_paths("));
     // 字典一次读取只取一次：渲染器合一（d-179）之后这一取在 `render` 里，`read` 与
     // `read_pinned` 都经它——逐个属性去问字典那条老路仍然不许回来。
@@ -332,19 +378,23 @@ fn section<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
 }
 
 /// lazy-startup L3（`docs/plans/2026-09-12-lazy-startup-dev-plan.md` §3.3）：启动链不再预热元素骨架。
-/// `run_cli` / `run_read_through_core` / `prepare_room_resident_at_startup` 三段里没有
-/// `mdb_memory_store::ensure(`、没有 `scan_elements(`；两条启动链都经 `startup_route_directory` 打
-/// 路由目录横幅（零元素 I/O + 核头），房间屏障的 dbnum 清单来自路由目录而不是元素表。
-/// 2 s 循环的 `refresh_if_stale` / `get` 是 L4 的活，这里不禁。
+/// `run_cli` / `run_read_through_core` / `prepare_and_settle_startup_rooms` /
+/// `prepare_room_resident_at_startup` 四段里没有 `mdb_memory_store::ensure(`、没有 `scan_elements(`、
+/// 没有 `MdbMemoryStore`。两条启动链都调用 `prepare_and_settle_startup_rooms`，该函数内部立刻调用
+/// `prepare_room_resident_at_startup(db_option).await`（去空白比对，换行不放行少一环的调用）。
+/// 两条启动链都经 `startup_route_directory` 打路由目录横幅（零元素 I/O + 核头），房间屏障的
+/// dbnum 清单来自路由目录而不是元素表。2 s 循环的 `refresh_if_stale` / `get` 是 L4 的活，这里不禁。
 #[test]
 fn startup_chain_does_not_prewarm_the_element_skeleton() {
     let code = LIB.replace("\r\n", "\n");
     let run_cli = function_body(&code, "pub async fn run_cli(");
     let core = function_body(&code, "async fn run_read_through_core(");
+    let settle = function_body(&code, "async fn prepare_and_settle_startup_rooms(");
     let rooms = function_body(&code, "async fn prepare_room_resident_at_startup(");
     for (name, body) in [
         ("run_cli", run_cli),
         ("run_read_through_core", core),
+        ("prepare_and_settle_startup_rooms", settle),
         ("prepare_room_resident_at_startup", rooms),
     ] {
         assert!(
@@ -359,7 +409,22 @@ fn startup_chain_does_not_prewarm_the_element_skeleton() {
     }
     assert!(run_cli.contains("startup_route_directory(&db_option)"));
     assert!(core.contains("startup_route_directory(&db_option)"));
-    assert!(core.contains("prepare_room_resident_at_startup(&db_option).await"));
+    // 收口调用可能被 rustfmt 拆行；去空白只忽略空白，参数与 `.await` 少一环仍然失败。
+    let run_cli_flat = without_space(run_cli);
+    let core_flat = without_space(core);
+    let settle_call = "prepare_and_settle_startup_rooms(&db_option,initialization,rooms_required).await";
+    assert!(
+        run_cli_flat.contains(settle_call),
+        "run_cli 必须调用 prepare_and_settle_startup_rooms(&db_option, initialization, rooms_required).await"
+    );
+    assert!(
+        core_flat.contains(settle_call),
+        "run_read_through_core 必须调用 prepare_and_settle_startup_rooms(&db_option, initialization, rooms_required).await"
+    );
+    assert!(
+        without_space(settle).contains("prepare_room_resident_at_startup(db_option).await"),
+        "prepare_and_settle_startup_rooms 必须调用 prepare_room_resident_at_startup(db_option).await"
+    );
 
     let directory = function_body(&code, "fn startup_route_directory(");
     assert!(directory.contains("MdbRouteDirectory::from_membership("));
@@ -426,7 +491,13 @@ fn the_two_second_loop_refreshes_by_dbnum() {
 
     let directory = production(ROUTE_DIRECTORY);
     let poll = function_body(&directory, "pub fn poll_generations(&self)");
-    for needle in ["FileIdentity::of(", "DbView::open(", ".walk_sessions()", ".observe_session(", "base_sesno"] {
+    for needle in [
+        "FileIdentity::of(",
+        "DbView::open(",
+        ".walk_sessions()",
+        ".observe_session(",
+        "base_sesno",
+    ] {
         assert!(poll.contains(needle), "poll_generations 要含 `{needle}`");
     }
     for needle in ["scan_elements(", "find_element(", "search_index("] {

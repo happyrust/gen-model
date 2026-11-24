@@ -1,0 +1,620 @@
+05:23:32 ---- ===== 第 1 步：开工 2026-11-20 05:23:32 =====
+05:23:33 OK   开工前：我要用的端口都空着  (要用：18741,18742,18743,18744,19341,8409,8422,9498,3500,8509,8522,9598,3600,8609,8622,9698,3700；占着的：没有)
+05:23:33 OK   开工前：没有人在做性能测量（measure.lock 不在）
+05:23:33 OK   开工前：安装根里还没有 stack.toml、没有 sites 文件夹（刚解出来，没配置过）
+05:23:33 OK   开工前：浏览器程序在  (C:\Program Files\Google\Chrome\Application\chrome.exe)
+05:23:33 ---- 别的安装这时在听的端口（只看不碰）：8010,8023,9099,3101,8600,8601
+05:23:34 ---- 面板代理：D:\work\plant-code\old\gen-model-042-t022\agent\deploy-dash-agent.exe（7320576 字节，sha256 548ABC73B5A2AA23）；安装根：D:\work\plant-code\old\gen-model-042-t022\sandbox
+05:23:34 ---- 安装包：{"schema":1,"name":"plant3d-web-offline-v0.2.11-backend-v0.1.48-20261119","version":"20261119","channel":"release","created_at":"2026-11-19T17:25:26+08:00","entry":{"script":"stack.ps1","version":"0.5.0","config":"stack.toml","default_config":"stack.default.toml","config_note":"包里只带 stack.default.toml；stack.toml 在第一次「开始」时照它生成，是用户自己的，不在包里"},"default_ports":{"database":8009,"backend":8022,"rs_server
+05:23:34 ---- 代理起来了：pid 54748
+05:23:35 FAIL 代理只听本机 127.0.0.1  (127.0.0.1 :18743)
+05:23:35 OK   令牌文件生成了
+05:23:36 OK   不带令牌读状态被拒绝（401）  (HTTP 401)
+05:23:36 OK   代理报的能力里有 sites.v1  (agent 0.1.5，backend 真实服务（stack），caps：status.long_poll status.summary logs logs.wait notices jobs jobs.output jobs.cancel queue dbnums rooms config config.project config.services services.versions services.push fs.probe refresh upgrade.v1 upgrade.skip_installed jobs.stop_single sites.v1)
+05:23:36 FAIL 还没配置：first_run 是 true，四个服务都停着  (first_run=True；database=stopped/pid0/:8009 backend=stopped/pid0/:8022 rs_server=disabled/pid0/:9098 frontend=disabled/pid0/:3100)
+05:23:36 OK   站点清单只有默认站点一条，状态不是已配置  (name= state=unconfigured default=True)
+05:23:36 ---- 这时问新建站点的缺省值：HTTP 200，can_create=True，ports=8109/8122/9198/3200，message=
+05:23:36 ---- 安装包带的缺省配置：工程  / 代号  / MDB ；端口 database=8009 backend=8022 rs_server=9098 frontend=3100；loopback_only=False；protect_ports=；project_name_locked=False
+05:23:36 FAIL E3D 根目录里读得出三个要用的工程，工程代号和预计的一样  (AvevaMarineSample=AMS AvevaPlantSample=APS ZDJ=ZDJ（根目录 D:/AVEVA/Projects/E3D3.1，共 7 个工程）)
+05:23:36 OK   AvevaMarineSample 的 MDB 清单里有要用的 ALL  (50 个，有 ALL：True；前几个：ACCOMAFT,ACCOMFWD,ACCOMMID,ALL,ALL1,ALL_ADMIN)
+05:23:36 OK   AvevaPlantSample 的 MDB 清单里有要用的 ALL  (5 个，有 ALL：True；前几个：ALL,ALLIMP,ENGINEERING,SCHEMATICS,SDNF)
+05:23:36 OK   ZDJ 的 MDB 清单里有要用的 MASTER  (12 个，有 ALL：False；前几个：BUILDING,CATS,DEMO,EQUI,HANGER,HVAC)
+05:23:41 ---- 无头浏览器起来了：pid 26464，调试端口 127.0.0.1:19341（127.0.0.1）
+05:23:41 ---- 第 1 步完：有不符
+05:24:48 ---- 第 1 步里有三条记成了 FAIL，查下来都是验收脚本自己的预期写错了，下面照实际情况重新核对：
+05:24:50 OK   复核：代理只听本机 127.0.0.1（原来那条把地址字符串当数组取了第一个字符，比错了）  (127.0.0.1 :18743)
+05:24:50 OK   复核：还没配置时 first_run 是 true，四个服务没有一个在跑（数据库、后端停着；还没有 stack.toml 时 rs-server 和网页标的是未启用。原来那条要求四个都标「停着」，写错了）  (database=stopped/enabled=True/pid0 backend=stopped/enabled=True/pid0 rs_server=disabled/enabled=False/pid0 frontend=disabled/enabled=False/pid0)
+05:24:50 OK   复核：E3D 根目录里读得出三个要用的工程（清单带的是工程的三字母代码；站点要填的数字工程代号是自己定的整数，原来那条拿这两样东西比了）  (全部工程：AvevaCatalogue=ACP AvevaMarineSample=AMS AvevaPlantSample=APS SCB=SCB TEST=TES YCYK-E3D=ACW ZDJ=ZDJ)
+05:24:50 ---- 三个站点要填的数字工程代号：A 1516（安装包缺省配置里样例工程的那个）、B 2101、C 2102，互不相同
+05:24:50 ---- 还没配置时面板建议的新站点端口：8109/8122/9198/3200；新站点的程序约占 931 MB，磁盘还剩 46.3 GB
+05:24:50 ---- 第 1 步复核完：全部相符
+05:25:01 ---- ===== 第 2 步：页面上做首次配置（站点 A = AvevaMarineSample，端口 8409/8422/9498/3500）=====
+05:25:50 ---- 页面：装页面小工具: 装好了
+05:25:50 OK   页面：刚装好还没配置：总览上有「开始配置」，侧栏没有站点这一层，顶栏没有站点下拉框  ({"hero":"未配置","button":"开始配置…","siteRows":0,"serviceRows":4})
+05:25:50 ---- 页面：清请求记录: 清了
+05:25:50 OK   页面：点「开始配置」：向导打开，是首次配置的表单，带着安装包的缺省值（端口 8009 那一组）  ({"mode":"first","title":"创建站点","button":"创建站点并启动","name":"","code":"","mdb":"ALL","root":"","ports":"8009/8022/9098/3100","loopback":"false"})
+05:25:50 OK   页面：填 E3D 根目录：读出里面的工程，要用的几个都在下拉框里  ({"count":7,"options":["AvevaMarineSample（AMS）","AvevaPlantSample（APS）","ZDJ（ZDJ）"],"msg":"✓ 找到 7 个 E3D 工程，可在「工程名称」右边下拉选"})
+05:25:50 OK   页面：从下拉框选工程 AvevaMarineSample：工程名填上，读出它的 MDB 清单  ({"name":"AvevaMarineSample","mdbs":50,"first":["ACCOMAFT","ACCOMFWD","ACCOMMID","ALL","ALL1","ALL_ADMIN"],"mdbField":"ALL","msg":"✓ AvevaMarineSample 里有 50 个 MDB，可在右边下拉选"})
+05:25:50 OK   页面：填工程代号、四个端口，访问范围选「只有本机」：表单上就是要提交的值  ({"name":"AvevaMarineSample","code":"1516","mdb":"ALL","ports":"8409/8422/9498/3500","loopback":"true","dbHost":"127.0.0.1","dbUser":"空","room":true})
+05:25:50 ---- 页面：清请求记录: 清了
+05:25:50 FAIL 页面：提交首次配置：依次写服务端口、工程参数、启动（三次写入，没有用「新建站点」那个接口），做完向导收起、回到总览  ({"writes":["PUT /v1/config/services -> 200","PUT /v1/config/project -> 202","POST /v1/jobs {kind=up} -> 202","POST /v1/refresh -> 202"],"msg":"4/4 正在启动目标服务器全栈服务…","view":"overview","site":""})
+05:25:50 OK   页面：站点 A 的四个服务都起来了，总览上列着四行  ({"api":["database=ok","backend=ok","rs_server=ok","frontend=ok"],"rows":["数据库 端口 8409 · PID 14852 正常 0.0% 136 MB 26 秒 2.1.4 20250317.45013fc9 · #b3ed7518 ","后端 端口 8422 · PID 24596 正常 0.1% 239 MB 20 秒 0.1.48 gab8d198·dirty · #92ad8908 · 2","rs-server 端口 9498 · PID 31852 正常 0.0% 21 MB 14 秒 0.2.0 #5e01d6c1 · 41.2 MB 重启","前端 端口 3500 · PID 6444 正常 0.0% 10 MB 7 秒 0.2.11 be2b5b92 · #6e9c6994 · 40.0 MB 重启"],"hero":"全部正常"})
+05:25:50 OK   页面：只有一个站点：侧栏当前服务器下面只有它一行、不标「默认」，顶栏没有站点下拉框  ({"siteRows":[{"site":"","name":"AvevaMarineSample","tag":"","word":"4/4","active":true}],"select":[]})
+05:25:50 OK   页面：首次配置这一段没有未捕获的脚本异常  (0 个未捕获异常)
+05:25:50 ---- 页面控制台：[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:<...>
+05:25:50 ---- 页面控制台：[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18743/v1/status
+05:25:50 ---- 页面控制台：[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18743/v1/status?summary=1
+05:25:50 ---- 页面控制台：[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18743/v1/logs?source=backend&after=0&max=1&wait=0
+05:25:50 ---- 页面控制台：[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18743/v1/info
+05:25:50 ---- 页面这一段（p1-first-config）：== 8/9 通过，1 项不符，退出码 1
+05:25:50 ---- 页面这一段用了 49 秒
+05:25:50 OK   A：四个服务都正常（接口）  (database=ok/pid14852/:8409 backend=ok/pid24596/:8422 rs_server=ok/pid31852/:9498 frontend=ok/pid6444/:3500)
+05:25:50 OK   A：first_run 变成 false  (first_run=False，stack.name=AvevaMarineSample)
+05:25:50 OK   A 的配置就是页面上填的：工程名、工程代号、MDB、四个端口、只听本机  (工程 AvevaMarineSample / 1516 / ALL；端口 8409/8422/9498/3500；loopback_only=True；e3d_root=D:/AVEVA/Projects/E3D3.1)
+05:25:50 OK   A 的工程名还是安装包带的样例名，按规矩还没锁（project_name_locked 不是 true）  (project_name_locked=False)
+05:25:50 ---- A 的受保护端口（这时）：
+05:25:52 OK   A 的端口 8409 只听本机  (127.0.0.1)
+05:25:53 OK   A 的端口 8422 只听本机  (127.0.0.1)
+05:25:54 OK   A 的端口 9498 只听本机  (127.0.0.1)
+05:25:56 OK   A 的端口 3500 只听本机  (127.0.0.1)
+05:25:56 OK   A：网页 http://127.0.0.1:3500/ 打得开  (HTTP 200，1271 字节)
+05:25:56 OK   站点清单：一条，是默认站点，已配置，端口是 A 的  (name=AvevaMarineSample state=configured default=True ports=8409/8422/9498/3500 version=20261119)
+05:25:56 OK   老路径不动登记表：没有生成 sites 文件夹  (sites\ 里：)
+05:25:56 ---- A 的任务表：#2 up done exit=0 ; #1 configure done exit=0
+05:25:56 ---- A 的关键文件：stack.toml=15D8BF467F01 work\backend\DbOption.toml=8334E092C7B9 work\rs-server\DbOption.toml=CDAE5F29BAD4
+05:25:56 ---- stack.toml 的节：[project] [database] [backend] [rs_server] [frontend] [listen] [init] [stack] [backend.config_set]
+05:25:56 ---- 第 2 步完：有不符
+05:26:45 ---- ===== 第 2b 步：复核页面提交；给 A 写受保护端口 =====
+05:26:45 ---- 页面：接着上一段：页面小工具: 还在
+05:26:45 OK   页面：复核「提交首次配置」：页面发的写请求依次是服务端口、工程参数、启动这三次，没有用「新建站点」的接口；另外的 POST /v1/refresh 只是让代理马上重新采一遍状态，不写配置（原来那条的预期里漏了它，所以记成了 FAIL）  ({"writes":["PUT /v1/config/services -> 200","PUT /v1/config/project -> 202","POST /v1/jobs {kind=up} -> 202"],"refresh":1,"requestsSeen":172})
+05:26:45 ---- 页面这一段（p1b-recheck）：== 1/1 通过，退出码 0
+05:26:46 ---- 往 A 的 stack.toml 末尾加了 [guard] protect_ports（27 个端口：8009,8022,9098,3100,8010,8023,9099,3101,8600,8601,8602,8109,8122,9198,3200,8209,8222,9298,3300,8309,8322,9398,3400,3103,3168,18222,18209）
+05:26:48 OK   A 的配置里读得到这份受保护名单（不用重启代理）  (读到 27 个：8009,8022,9098,3100,8010,8023,9099,3101,8600,8601,8602,8109,8122,9198,3200,8209,8222,9298,3300,8309,8322,9398,3400,3103,3168,18222,18209)
+05:26:48 OK   写名单前后 A 的四个服务照常、进程号没变  (database:14852 backend:24596 rs_server:31852 frontend:6444)
+05:26:48 OK   面板这时建议的新站点端口：避开了 A 的端口和 A 名单里别的安装的端口  (建议 8509/8522/9598/3600；can_create=True；loopback_only=False)
+05:26:48 ---- A 的关键文件（写完名单）：stack.toml=2C1AE0F91D55 work\backend\DbOption.toml=8334E092C7B9 work\rs-server\DbOption.toml=CDAE5F29BAD4
+05:26:48 ---- 第 2b 步完：全部相符
+05:33:07 ---- ===== 新建站点 B = AvevaPlantSample（代号 2101，MDB ALL），在页面上做；同时量已有站点受不受影响 =====
+05:33:08 OK   新建前 A（默认站点 AvevaMarineSample）：四个服务正常  (database:14852 backend:24596 rs_server:31852 frontend:6444；stack.toml=2C1AE0F91D55 work\backend\DbOption.toml=8334E092C7B9 work\rs-server\DbOption.toml=CDAE5F29BAD4；配置和程序文件 481 个)
+05:33:08 ---- 面板建议的端口：8509/8522/9598/3600；新站点的程序约占 931 MB，磁盘还剩 59.9 GB
+05:33:17 ---- 页面：装页面小工具: 装好了
+05:33:17 OK   页面：打开面板：侧栏列着已有的 1 个站点  ({"siteRows":[{"site":"","name":"AvevaMarineSample","tag":"","word":"4/4","active":true}],"select":[],"looking":"（默认站点）"})
+05:33:17 ---- 页面：清请求记录: 清了
+05:33:17 OK   页面：顶栏「创建站点」：这回是新建站点的表单，工程几栏空着（不带已有站点的值），端口是面板建议的一组，不和已有站点、别的安装重  ({"mode":"new","title":"新建站点","button":"新建站点并启动","name":"","root":"","code":"","mdb":"ALL","ports":"8509/8522/9598/3600","loopback":"false","nameMsg":"站点就用这个名字，建好以后不能改。","msg":"新站点的程序约占 931.0 MB，磁盘还剩 59.9 GB。"})
+05:33:17 OK   页面：填 E3D 根目录：读出里面的工程，要用的几个都在下拉框里  ({"count":7,"options":["AvevaMarineSample（AMS）","AvevaPlantSample（APS）","ZDJ（ZDJ）"],"msg":"✓ 找到 7 个 E3D 工程，可在「工程名称」右边下拉选"})
+05:33:17 FAIL 页面：从下拉框选工程 AvevaMarineSample：工程名填上，读出它的 MDB 清单  ({"name":"AvevaMarineSample","mdbs":50,"first":["ACCOMAFT","ACCOMFWD","ACCOMMID","ALL","ALL1","ALL_ADMIN"],"mdbField":"ALL","msg":"✓ AvevaMarineSample 里有 50 个 MDB，可在右边下拉选"})
+05:33:17 OK   页面：填工程代号 null，访问范围选「只有本机」，端口用面板建议的不改  ({"name":"AvevaMarineSample","code":"null","mdb":"ALL","ports":"8509/8522/9598/3600","loopback":"true","dbHost":"（空，用安装包缺省）","room":true})
+05:33:17 ---- 页面：清请求记录: 清了
+05:33:17 FAIL 页面：提交：页面先请面板只核对、不新建，核对过了弹确认框，写明文件夹、四个端口、只有本机能访问、已有的站点不受影响  ({"writes":[],"title":"请确认","body":[""],"okLabel":"确定","msg":"工程代号必须是整数"})
+05:33:17 OK   页面：新建 AvevaMarineSample 的前半段没有未捕获的脚本异常  (0 个未捕获异常)
+05:33:17 ---- 页面这一段（new-b-a）：== 5/7 通过，2 项不符，退出码 1
+05:33:17 OK   确认框开着、还没点确认：什么都没建（站点清单、登记表、sites 文件夹都和新建前一样）  (清单 1 条；登记表 (没有)；sites\ 里：（还没有这个文件夹）)
+05:34:44 ---- 上面 05:33 这一轮「新建站点 B」作废，是验收脚本自己的错：PowerShell 变量名不分大小写，脚本里的循环变量把要新建的站点盖成了 A（工程名 AvevaMarineSample、工程代号是空的），页面上填进去的就不对。
+05:34:44 ---- 那一轮里页面自己拦下了（「工程代号必须是整数」），一个写请求都没发，面板和磁盘上什么都没建；那两条 FAIL 不是程序的问题。脚本改好后下面重做这一步。
+05:34:50 ---- ===== 新建站点 B = AvevaPlantSample（代号 2101，MDB ALL），在页面上做；同时量已有站点受不受影响 =====
+05:34:51 OK   新建前 A（默认站点 AvevaMarineSample）：四个服务正常  (database:14852 backend:24596 rs_server:31852 frontend:6444；stack.toml=2C1AE0F91D55 work\backend\DbOption.toml=8334E092C7B9 work\rs-server\DbOption.toml=CDAE5F29BAD4；配置和程序文件 481 个)
+05:34:51 ---- 面板建议的端口：8509/8522/9598/3600；新站点的程序约占 931 MB，磁盘还剩 59 GB
+05:35:00 ---- 页面：装页面小工具: 装好了
+05:35:00 OK   页面：打开面板：侧栏列着已有的 1 个站点  ({"siteRows":[{"site":"","name":"AvevaMarineSample","tag":"","word":"4/4","active":true}],"select":[],"looking":"（默认站点）"})
+05:35:00 ---- 页面：清请求记录: 清了
+05:35:00 OK   页面：顶栏「创建站点」：这回是新建站点的表单，工程几栏空着（不带已有站点的值），端口是面板建议的一组，不和已有站点、别的安装重  ({"mode":"new","title":"新建站点","button":"新建站点并启动","name":"","root":"","code":"","mdb":"ALL","ports":"8509/8522/9598/3600","loopback":"false","nameMsg":"站点就用这个名字，建好以后不能改。","msg":"新站点的程序约占 931.0 MB，磁盘还剩 58.9 GB。"})
+05:35:00 OK   页面：填 E3D 根目录：读出里面的工程，要用的几个都在下拉框里  ({"count":7,"options":["AvevaMarineSample（AMS）","AvevaPlantSample（APS）","ZDJ（ZDJ）"],"msg":"✓ 找到 7 个 E3D 工程，可在「工程名称」右边下拉选"})
+05:35:00 OK   页面：从下拉框选工程 AvevaPlantSample：工程名填上，读出它的 MDB 清单  ({"name":"AvevaPlantSample","mdbs":5,"first":["ALL","ALLIMP","ENGINEERING","SCHEMATICS","SDNF"],"mdbField":"ALL","msg":"✓ AvevaPlantSample 里有 5 个 MDB，可在右边下拉选"})
+05:35:00 OK   页面：填工程代号 2101，访问范围选「只有本机」，端口用面板建议的不改  ({"name":"AvevaPlantSample","code":"2101","mdb":"ALL","ports":"8509/8522/9598/3600","loopback":"true","dbHost":"（空，用安装包缺省）","room":true})
+05:35:00 ---- 页面：清请求记录: 清了
+05:35:00 OK   页面：提交：页面先请面板只核对、不新建，核对过了弹确认框，写明文件夹、四个端口、只有本机能访问、已有的站点不受影响  ({"writes":["POST /v1/sites {check_only,start} -> 200"],"title":"在 127.0.0.1:18743 上新建站点「AvevaPlantSample」？","body":["文件夹：sites\\AvevaPlantSample","程序从现有安装里拷一份，约占 931.0 MB，磁盘还剩 58.9 GB","端口：数据库 8509 · 后端 8522 · rs-server 9598 · 前端 3600","访问范围：只有本机","建好后启动它的全套服务。已有的站点不受影响。"],"okLabel":"新建并启动","msg":""})
+05:35:00 OK   页面：新建 AvevaPlantSample 的前半段没有未捕获的脚本异常  (0 个未捕获异常)
+05:35:00 ---- 页面这一段（new-b-a）：== 7/7 通过，退出码 0
+05:35:00 OK   确认框开着、还没点确认：什么都没建（站点清单、登记表、sites 文件夹都和新建前一样）  (清单 1 条；登记表 (没有)；sites\ 里：（还没有这个文件夹）)
+05:35:48 ---- 页面：接着上一段：页面小工具: 还在
+05:35:48 OK   页面：点「新建并启动」：页面只再发一次新建请求，跟着任务显示进度，建好后向导收起、切到新站点 AvevaPlantSample  ({"writes":["POST /v1/sites {check_only,start} -> 200","POST /v1/sites {start} -> 202"],"progressSeen":["正在新建站点「AvevaPlantSample」：正在拷 安装和测试说明.md 0/476","正在新建站点「AvevaPlantSample」：正在拷 <...>.ttf 144/476"],"looking":"AvevaPlantSample","view":"overview","msg":""})
+05:35:48 OK   页面：新站点 AvevaPlantSample 的四个服务都起来了，总览上列的是它自己的四行（端口是它自己的）  ({"api":["database=ok","backend=ok","rs_server=ok","frontend=ok"],"ports":"8509/8522/9598/3600","rows":["数据库 端口 8509 · PID 16296 正常 0.2% 136 MB 34 秒 2.1.4 20250317.45013fc9 重启","后端 端口 8522 · PID 51432 正常 0.3% 154 MB 26 秒 0.1.48 重启","rs-server 端口 9598 · PID 30820 正常 0.0% 21 MB 17 秒 0.2 重启","前端 端口 3600 · PID 59060 正常 0.0% 10 MB 8 秒 0.2.11 重启"],"hero":"全部正常"})
+05:35:48 OK   页面：侧栏多出一行 AvevaPlantSample（当前），默认站点那行标着「默认」；顶栏出现站点下拉框，选中的是它  ({"siteRows":[{"site":"","name":"AvevaMarineSample","tag":"默认","word":"4/4","active":false},{"site":"AvevaPlantSample","name":"AvevaPlantSample","tag":"","word":"4/4","active":true}],"select":["AvevaMarineSample（默认）","AvevaPlantSample"],"selected":"AvevaPlantSample"})
+05:35:48 OK   页面：新建 AvevaPlantSample 的后半段没有未捕获的脚本异常  (0 个未捕获异常)
+05:35:48 ---- 页面这一段（new-b-b）：== 4/4 通过，退出码 0
+05:35:48 ---- 从打开向导到新站点四个服务正常，一共 57 秒（点确认之后 48 秒）
+05:35:48 OK   SC-2 站点清单只多出一条：AvevaPlantSample，已配置，不是默认站点  (AvevaMarineSample|configured|default=True|dir=|8409/8422/9498/3500 ; AvevaPlantSample|configured|default=False|dir=AvevaPlantSample|8509/8522/9598/3600)
+05:35:48 OK   新站点用的就是面板建议的那组端口  (8509/8522/9598/3600)
+05:35:48 OK   新站点有自己的文件夹 sites\AvevaPlantSample：自己的 stack.toml、拷过来的程序和两份 DbOption.toml，新建标记已经拿掉  (D:\work\plant-code\old\gen-model-042-t022\sandbox\sites\AvevaPlantSample；里面：安装和测试说明.md,开始.cmd,停止.cmd,状态.cmd,bin,concrt140.dll,config,data,deploy-dash-agent.exe,deploy-dash.exe,deploy-dash.real.toml,logs,msvcp140_1.dll,msvcp140_2.dll,msvcp140_atomic_wait.dll,msvcp140_codecvt_ids.dll,msvcp140.dll,README.txt,redist,release.json,resource,rs-server,run,schema,stack-dashboard.ps1,stack.cmd,stack.default.toml,stack.example.toml,stack.ps1,stack.toml,start-dashboard.cmd,start.cmd,status.cmd,stop.cmd,tmp,vcruntime140_1.dll,vcruntime140_threads.dll,vcruntime140.dll,web,work,www；stack.toml=E20093082990 work\backend\DbOption.toml=ED00E6EF277B work\rs-server\DbOption.toml=3938B7139428)
+05:35:48 OK   登记表 sites\sites.toml 里有这一条  (登记表 (没有) -> 602DB863DF84；sites\ 里：AvevaPlantSample,sites.toml)
+05:35:48 ---- 新建任务（记在默认站点的任务表里）：#3 create_site done exit=0：站点「AvevaPlantSample」建好了（文件夹 sites\AvevaPlantSample），启动任务已经提交给它
+05:35:49 OK   SC-1 A（默认站点 AvevaMarineSample）：stack.toml 和两份 DbOption.toml 的哈希没变  (stack.toml=2C1AE0F91D55 work\backend\DbOption.toml=8334E092C7B9 work\rs-server\DbOption.toml=CDAE5F29BAD4)
+05:35:49 OK   SC-1 A（默认站点 AvevaMarineSample）：配置和程序文件一个都没变（逐个比 sha256）  (481 个文件)
+05:35:49 OK   SC-1 A（默认站点 AvevaMarineSample）：四个服务一直正常，进程号没变  (database:14852 backend:24596 rs_server:31852 frontend:6444)
+05:35:49 OK   SC-1 新建期间每秒探一轮已有站点的网页、后端、状态接口：没有一次失败  (56 轮 × 3 个地址，失败 0 次，慢于 2 秒 0 次)
+05:35:49 OK   新站点 AvevaPlantSample：四个服务都正常（接口）  (database=ok/pid16296/:8509 backend=ok/pid51432/:8522 rs_server=ok/pid30820/:9598 frontend=ok/pid59060/:3600)
+05:35:49 OK   新站点的配置就是页面上填的：工程名、工程代号、MDB、只听本机；工程名一建好就是锁着的  (工程 AvevaPlantSample / 2101 / ALL；loopback_only=True；project_name_locked=True)
+05:35:49 OK   发现 2：新站点自己的受保护名单里有已有站点的端口、代理的端口，还有已有站点各自名单里的端口  (名单 32 个；已有站点的端口 4 个缺 0；已有站点名单里的 27 个缺 0；代理端口 18743 在：True)
+05:35:52 OK   新站点的端口 8509 只听本机  (127.0.0.1)
+05:35:53 OK   新站点的端口 8522 只听本机  (127.0.0.1)
+05:35:55 OK   新站点的端口 9598 只听本机  (127.0.0.1)
+05:35:56 OK   新站点的端口 3600 只听本机  (127.0.0.1)
+05:35:56 OK   AvevaPlantSample：网页 http://127.0.0.1:3600/ 打得开  (HTTP 200，1271 字节)
+05:35:56 ---- B 建完：全部相符
+05:36:07 ---- ===== 发现 1（接口）：用工程里没有的 MDB 新建 ZDJ =====
+05:36:07 ---- 这时面板建议的端口：8609/8622/9698/3700
+05:36:07 OK   只核对：ZDJ + MDB 写 ALL → 400 bad_request，写明这个工程里没有 ALL、列出有哪些  (HTTP 400 bad_request：ZDJ 的系统库里没有叫 ALL 的 MDB。那里有 12 个：BUILDING、CATS、DEMO、EQUI、HANGER、HVAC、IMPSAMPLE、MASTER、PIPE、PIPESTRESS、SAMPLE、STRUC)
+05:36:07 OK   真提交（不带只核对）：同样 400 bad_request，没有收成任务  (HTTP 400 bad_request：ZDJ 的系统库里没有叫 ALL 的 MDB。那里有 12 个：BUILDING、CATS、DEMO、EQUI、HANGER、HVAC、IMPSAMPLE、MASTER、PIPE、PIPESTRESS、SAMPLE、STRUC)
+05:36:07 OK   MDB 空着（按 ALL 算）只核对：同样 400 bad_request  (HTTP 400 bad_request：ZDJ 的系统库里没有叫 ALL 的 MDB。那里有 12 个：BUILDING、CATS、DEMO、EQUI、HANGER、HVAC、IMPSAMPLE、MASTER、PIPE、PIPESTRESS、SAMPLE、STRUC)
+05:36:07 OK   MDB 写成 master（大小写不同 / 带前导斜杠）只核对：通过（200），答出站点名和文件夹  (HTTP 200：site=ZDJ dir=ZDJ  )
+05:36:07 FAIL MDB 写成 /MASTER（大小写不同 / 带前导斜杠）只核对：通过（200），答出站点名和文件夹  (HTTP 400：site= dir= bad_request mdb 里不能有斜杠)
+05:36:07 OK   这几次之后什么都没建：站点清单、登记表、sites 文件夹、任务表都和之前一样  (清单 2 条；登记表 602DB863DF84；sites\ 里：AvevaPlantSample,sites.toml；任务 3 条)
+05:36:07 ---- 这一步完：有不符
+05:37:58 ---- 复核上一条 FAIL（MDB 写成 /MASTER）：脚本的预期写错了。[project] 的工程名、MDB、E3D 版本不许带斜杠是早就有的格式规矩（stackcfg::check_project，写「某某 里不能有斜杠」），按协议 6.12.1 的顺序排在「MDB 在不在工程里」之前；页面提交前也有同一条（「MDB 名称 不能包含斜杠」，页面巡检时再实测）。协议对 MDB 核对只说了不分大小写、空着按 ALL 算，没有说带前导斜杠也收。
+05:37:59 OK   （复核）MDB 写成 /MASTER 只核对：400 bad_request，说的是不能有斜杠（格式规矩，不是「工程里没有这个 MDB」）  (HTTP 400 bad_request：mdb 里不能有斜杠)
+05:37:59 OK   （复核）MDB 写成 /MASTER 真提交：同样 400，没有收成任务  (HTTP 400 bad_request：mdb 里不能有斜杠)
+05:37:59 OK   （复核）MDB 写成 Master（大小写混着）只核对：通过（200）  (HTTP 200：site=ZDJ dir=ZDJ  )
+05:37:59 OK   （复核）这几次之后什么都没建：站点清单、登记表、sites 文件夹、任务表都和之前一样  (清单 2 条；登记表 602DB863DF84；sites\ 里：AvevaPlantSample,sites.toml；任务 3 条)
+05:37:59 ---- 复核完：全部相符
+05:38:11 ---- ===== 新建站点 C = ZDJ（代号 2102，MDB MASTER），在页面上做；同时量已有站点受不受影响 =====
+05:38:15 OK   新建前 A（默认站点 AvevaMarineSample）：四个服务正常  (database:14852 backend:24596 rs_server:31852 frontend:6444；stack.toml=2C1AE0F91D55 work\backend\DbOption.toml=8334E092C7B9 work\rs-server\DbOption.toml=CDAE5F29BAD4；配置和程序文件 481 个)
+05:38:15 OK   新建前 「AvevaPlantSample」：四个服务正常  (database:16296 backend:51432 rs_server:30820 frontend:59060；stack.toml=E20093082990 work\backend\DbOption.toml=ED00E6EF277B work\rs-server\DbOption.toml=3938B7139428；配置和程序文件 480 个)
+05:38:15 ---- 面板建议的端口：8609/8622/9698/3700；新站点的程序约占 931 MB，磁盘还剩 55.2 GB
+05:38:27 ---- 页面：装页面小工具: 装好了
+05:38:27 OK   页面：打开面板：侧栏列着已有的 2 个站点  ({"siteRows":[{"site":"","name":"AvevaMarineSample","tag":"默认","word":"4/4","active":false},{"site":"AvevaPlantSample","name":"AvevaPlantSample","tag":"","word":"4/4","active":true}],"select":["AvevaMarineSample（默认）","AvevaPlantSample"],"looking":"AvevaPlantSample"})
+05:38:27 ---- 页面：清请求记录: 清了
+05:38:27 OK   页面：顶栏「创建站点」：这回是新建站点的表单，工程几栏空着（不带已有站点的值），端口是面板建议的一组，不和已有站点、别的安装重  ({"mode":"new","title":"新建站点","button":"新建站点并启动","name":"","root":"","code":"","mdb":"ALL","ports":"8609/8622/9698/3700","loopback":"false","nameMsg":"站点就用这个名字，建好以后不能改。","msg":"新站点的程序约占 931.0 MB，磁盘还剩 55.2 GB。"})
+05:38:27 OK   页面：填 E3D 根目录：读出里面的工程，要用的几个都在下拉框里  ({"count":7,"options":["AvevaMarineSample（AMS）","AvevaPlantSample（APS）","ZDJ（ZDJ）"],"msg":"✓ 找到 7 个 E3D 工程，可在「工程名称」右边下拉选"})
+05:38:27 OK   页面：从下拉框选工程 ZDJ：工程名填上，读出它的 MDB 清单（里面没有 ALL）  ({"name":"ZDJ","mdbs":12,"first":["BUILDING","CATS","DEMO","EQUI","HANGER","HVAC"],"mdbField":"ALL","msg":"ZDJ 的系统库里没有叫 ALL 的 MDB，请从右边下拉选"})
+05:38:27 OK   页面：填工程代号 2102，访问范围选「只有本机」，端口用面板建议的不改  ({"name":"ZDJ","code":"2102","mdb":"ALL","ports":"8609/8622/9698/3700","loopback":"true","dbHost":"（空，用安装包缺省）","room":true})
+05:38:27 ---- 页面：清请求记录: 清了
+05:38:27 OK   页面：MDB 留着 ALL 就提交（ZDJ 里没有这个 MDB）：页面拦下，一个写请求都没发（连只核对的那一次也没发），写明没有这个 MDB、请从下拉选  ({"writes":[],"fieldMsg":"✕ ZDJ 的系统库里没有叫 ALL 的 MDB，请从右边下拉选","msg":"ZDJ 的系统库里没有叫 ALL 的 MDB，请从右边下拉选","mdbField":"ALL"})
+05:38:27 OK   页面：从 MDB 下拉框选 MASTER：MDB 栏填上，提示换成有这个 MDB  ({"mdbField":"MASTER","fieldMsg":"✓ ZDJ 里有 12 个 MDB，可在右边下拉选"})
+05:38:27 ---- 页面：清请求记录: 清了
+05:38:27 OK   页面：提交：页面先请面板只核对、不新建，核对过了弹确认框，写明文件夹、四个端口、只有本机能访问、已有的站点不受影响  ({"writes":["POST /v1/sites {check_only,start} -> 200"],"title":"在 127.0.0.1:18743 上新建站点「ZDJ」？","body":["文件夹：sites\\ZDJ","程序从现有安装里拷一份，约占 931.0 MB，磁盘还剩 55.2 GB","端口：数据库 8609 · 后端 8622 · rs-server 9698 · 前端 3700","访问范围：只有本机","建好后启动它的全套服务。已有的站点不受影响。"],"okLabel":"新建并启动","msg":""})
+05:38:27 OK   页面：新建 ZDJ 的前半段没有未捕获的脚本异常  (0 个未捕获异常)
+05:38:27 ---- 页面这一段（new-c-a）：== 9/9 通过，退出码 0
+05:38:27 OK   确认框开着、还没点确认：什么都没建（站点清单、登记表、sites 文件夹都和新建前一样）  (清单 2 条；登记表 602DB863DF84；sites\ 里：AvevaPlantSample,sites.toml)
+05:39:30 ---- 页面：接着上一段：页面小工具: 还在
+05:39:30 OK   页面：点「新建并启动」：页面只再发一次新建请求，跟着任务显示进度，建好后向导收起、切到新站点 ZDJ  ({"writes":["POST /v1/sites {check_only,start} -> 200","POST /v1/sites {start} -> 202"],"progressSeen":["正在新建站点「ZDJ」… ","正在新建站点「ZDJ」：正在拷 安装和测试说明.md 0/476","正在新建站点「ZDJ」：正在拷 deploy-dash.real.toml 22/476","正在新建站点「ZDJ」：正在拷 web/pkg/rs-plant_bg.wasm.d.ts 150/476"],"looking":"ZDJ","view":"overview","msg":""})
+05:39:30 OK   页面：新站点 ZDJ 的四个服务都起来了，总览上列的是它自己的四行（端口是它自己的）  ({"api":["database=ok","backend=ok","rs_server=ok","frontend=ok"],"ports":"8609/8622/9698/3700","rows":["数据库 端口 8609 · PID 59648 正常 0.0% 136 MB 40 秒 2.1.4 20250317.45013fc9 重启","后端 端口 8622 · PID 38120 降级 找不到工程目录 0.3% 125 MB 31 秒 0.1.48 重启","rs-server 端口 9698 · PID 9416 正常 0.0% 20 MB 21 秒 0.2 重启","前端 端口 3700 · PID 52308 正常 0.0% 10 MB 9 秒 0.2.11 重启"],"hero":"启动中"})
+05:39:30 OK   页面：侧栏多出一行 ZDJ（当前），默认站点那行标着「默认」；顶栏出现站点下拉框，选中的是它  ({"siteRows":[{"site":"","name":"AvevaMarineSample","tag":"默认","word":"4/4","active":false},{"site":"AvevaPlantSample","name":"AvevaPlantSample","tag":"","word":"4/4","active":false},{"site":"ZDJ","name":"ZDJ","tag":"","word":"启动中","active":true}],"select":["AvevaMarineSample（默认）","AvevaPlantSample","ZDJ"],"selected":"ZDJ"})
+05:39:30 OK   页面：新建 ZDJ 的后半段没有未捕获的脚本异常  (0 个未捕获异常)
+05:39:30 ---- 页面这一段（new-c-b）：== 4/4 通过，退出码 0
+05:39:31 ---- 从打开向导到新站点四个服务正常，一共 76 秒（点确认之后 63 秒）
+05:39:31 OK   SC-2 站点清单只多出一条：ZDJ，已配置，不是默认站点  (AvevaMarineSample|configured|default=True|dir=|8409/8422/9498/3500 ; AvevaPlantSample|configured|default=False|dir=AvevaPlantSample|8509/8522/9598/3600 ; ZDJ|configured|default=False|dir=ZDJ|8609/8622/9698/3700)
+05:39:31 OK   新站点用的就是面板建议的那组端口  (8609/8622/9698/3700)
+05:39:31 OK   新站点有自己的文件夹 sites\ZDJ：自己的 stack.toml、拷过来的程序和两份 DbOption.toml，新建标记已经拿掉  (D:\work\plant-code\old\gen-model-042-t022\sandbox\sites\ZDJ；里面：安装和测试说明.md,开始.cmd,停止.cmd,状态.cmd,bin,concrt140.dll,config,data,deploy-dash-agent.exe,deploy-dash.exe,deploy-dash.real.toml,logs,msvcp140_1.dll,msvcp140_2.dll,msvcp140_atomic_wait.dll,msvcp140_codecvt_ids.dll,msvcp140.dll,README.txt,redist,release.json,resource,rs-server,run,schema,stack-dashboard.ps1,stack.cmd,stack.default.toml,stack.example.toml,stack.ps1,stack.toml,start-dashboard.cmd,start.cmd,status.cmd,stop.cmd,tmp,vcruntime140_1.dll,vcruntime140_threads.dll,vcruntime140.dll,web,work,www；stack.toml=EA27A82AE476 work\backend\DbOption.toml=69DC88258F27 work\rs-server\DbOption.toml=0B5B73AE399A)
+05:39:31 OK   登记表 sites\sites.toml 里有这一条  (登记表 602DB863DF84 -> 053FF7297135；sites\ 里：AvevaPlantSample,sites.toml,ZDJ)
+05:39:31 ---- 新建任务（记在默认站点的任务表里）：#4 create_site done exit=0：站点「ZDJ」建好了（文件夹 sites\ZDJ），启动任务已经提交给它
+05:39:32 OK   SC-1 A（默认站点 AvevaMarineSample）：stack.toml 和两份 DbOption.toml 的哈希没变  (stack.toml=2C1AE0F91D55 work\backend\DbOption.toml=8334E092C7B9 work\rs-server\DbOption.toml=CDAE5F29BAD4)
+05:39:32 OK   SC-1 A（默认站点 AvevaMarineSample）：配置和程序文件一个都没变（逐个比 sha256）  (481 个文件)
+05:39:32 OK   SC-1 A（默认站点 AvevaMarineSample）：四个服务一直正常，进程号没变  (database:14852 backend:24596 rs_server:31852 frontend:6444)
+05:39:33 OK   SC-1 「AvevaPlantSample」：stack.toml 和两份 DbOption.toml 的哈希没变  (stack.toml=E20093082990 work\backend\DbOption.toml=ED00E6EF277B work\rs-server\DbOption.toml=3938B7139428)
+05:39:33 OK   SC-1 「AvevaPlantSample」：配置和程序文件一个都没变（逐个比 sha256）  (480 个文件)
+05:39:33 OK   SC-1 「AvevaPlantSample」：四个服务一直正常，进程号没变  (database:16296 backend:51432 rs_server:30820 frontend:59060)
+05:39:33 OK   SC-1 新建期间每秒探一轮已有站点的网页、后端、状态接口：没有一次失败  (74 轮 × 6 个地址，失败 0 次，慢于 2 秒 0 次)
+05:39:33 OK   新站点 ZDJ：四个服务都正常（接口）  (database=ok/pid59648/:8609 backend=ok/pid38120/:8622 rs_server=ok/pid9416/:9698 frontend=ok/pid52308/:3700)
+05:39:33 OK   新站点的配置就是页面上填的：工程名、工程代号、MDB、只听本机；工程名一建好就是锁着的  (工程 ZDJ / 2102 / MASTER；loopback_only=True；project_name_locked=True)
+05:39:33 OK   发现 2：新站点自己的受保护名单里有已有站点的端口、代理的端口，还有已有站点各自名单里的端口  (名单 36 个；已有站点的端口 8 个缺 0；已有站点名单里的 32 个缺 0；代理端口 18743 在：True)
+05:39:37 OK   新站点的端口 8609 只听本机  (127.0.0.1)
+05:39:40 OK   新站点的端口 8622 只听本机  (127.0.0.1)
+05:39:43 OK   新站点的端口 9698 只听本机  (127.0.0.1)
+05:39:46 OK   新站点的端口 3700 只听本机  (127.0.0.1)
+05:39:46 OK   ZDJ：网页 http://127.0.0.1:3700/ 打得开  (HTTP 200，1271 字节)
+05:39:46 ---- C 建完：全部相符
+05:42:28 ---- 观察（不属于八条标准里的不符）：站点 C（ZDJ / MASTER）四个服务都在跑、面板接口都记 ok，但后端自己的健康检查是 degraded（degraded_sections=mdb_closure），页面总览的后端那一行显示「降级 找不到工程目录」。
+05:42:28 ---- 后端给的原因（05:40 读 GET http://127.0.0.1:8622/api/v1/health）：parse_errors.last_error 写的是「MDB /MASTER 声明的 11 个库…属于它（last_target=MAS），搜索根里没有 mas000 库目录（找过：D:\AVEVA\Projects\E3D3.1）」；core.failed_dbnums 列的是 7000、7001、7002、7003、7006、7008、7021、7026、7045、7046、7049 这 11 个。
+05:42:28 ---- 也就是 ZDJ 的 MASTER 引用了这台机器的 E3D 根目录下没有的 MAS 工程，是这个工程在这台机器上的数据情况；同一时刻 A（AvevaMarineSample）和 B（AvevaPlantSample）的后端健康检查都是 ok（mdb_closure_status=ok）。没有另装一套只配 ZDJ 的单站点来对照，「单站点下也是这样」是按后端给的原因推的，没有实测。
+05:42:28 ---- 新建 C 那一段页面记录里总览大字写着「启动中」：取的是四个服务刚变正常的那一刻，稳定下来页面怎么显示，留到页面巡检时实测再记。
+05:46:19 ---- ===== SC-4 拒绝而不是覆盖：同名、同代号、端口冲突、文件夹已在；接口和页面各走一遍；已有站点改配置也一样 =====
+05:46:19 ---- 面板建议的端口（没人用的一组）：8709/8722/9798/3800；用来试的新工程：AvevaCatalogue / 2103 / ALL
+05:46:22 OK   起步：三个站点都在跑，各自四个服务都正常  (AvevaMarineSample|configured|8409/8422/9498/3500 ; AvevaPlantSample|configured|8509/8522/9598/3600 ; ZDJ|configured|8609/8622/9698/3700)
+05:46:22 ---- -- 甲）接口：新建时的几种拒绝
+05:46:23 OK   用默认站点的工程名 AvevaMarineSample 再建一次（代号、端口都是没人用的）（只核对）：409 site_exists  (HTTP 409 site_exists：已经有叫「AvevaMarineSample」的站点（名字不分大小写）)
+05:46:23 OK   用默认站点的工程名 AvevaMarineSample 再建一次（代号、端口都是没人用的）（真提交）：409 site_exists  (HTTP 409 site_exists：已经有叫「AvevaMarineSample」的站点（名字不分大小写）)
+05:46:23 OK   用 AvevaPlantSample 的工程名、写成小写（avevaplantsample）再建（只核对）：409 site_exists  (HTTP 409 site_exists：已经有叫「AvevaPlantSample」的站点（名字不分大小写）)
+05:46:23 OK   用 AvevaPlantSample 的工程名、写成小写（avevaplantsample）再建（真提交）：409 site_exists  (HTTP 409 site_exists：已经有叫「AvevaPlantSample」的站点（名字不分大小写）)
+05:46:23 OK   用 ZDJ 的工程名、两头带空格再建（只核对）：409 site_exists  (HTTP 409 site_exists：已经有叫「ZDJ」的站点（名字不分大小写）)
+05:46:23 OK   用 ZDJ 的工程名、两头带空格再建（真提交）：409 site_exists  (HTTP 409 site_exists：已经有叫「ZDJ」的站点（名字不分大小写）)
+05:46:23 OK   新工程 AvevaCatalogue 用 AvevaPlantSample 的工程代号 2101（只核对）：409 site_code_taken  (HTTP 409 site_code_taken：工程代号 2101 已经被站点「AvevaPlantSample」用了)
+05:46:23 OK   新工程 AvevaCatalogue 用 AvevaPlantSample 的工程代号 2101（真提交）：409 site_code_taken  (HTTP 409 site_code_taken：工程代号 2101 已经被站点「AvevaPlantSample」用了)
+05:46:23 OK   新工程用默认站点的工程代号、前面多写一个 0（01516）（只核对）：409 site_code_taken  (HTTP 409 site_code_taken：工程代号 01516 已经被站点「AvevaMarineSample」用了)
+05:46:23 OK   新工程用默认站点的工程代号、前面多写一个 0（01516）（真提交）：409 site_code_taken  (HTTP 409 site_code_taken：工程代号 01516 已经被站点「AvevaMarineSample」用了)
+05:46:23 OK   新工程的 rs-server 端口填默认站点在用的 9498（发现 3 的写法：rs-server 两边空格）（只核对）：409 site_port_conflict  (HTTP 409 site_port_conflict：rs-server 端口 9498 已经是站点「AvevaMarineSample」的 rs-server 端口)
+05:46:23 OK   新工程的 rs-server 端口填默认站点在用的 9498（发现 3 的写法：rs-server 两边空格）（真提交）：409 site_port_conflict  (HTTP 409 site_port_conflict：rs-server 端口 9498 已经是站点「AvevaMarineSample」的 rs-server 端口)
+05:46:23 OK   新工程的数据库端口填 AvevaPlantSample 的后端端口 8522（跨服务也算）（只核对）：409 site_port_conflict  (HTTP 409 site_port_conflict：数据库端口 8522 已经是站点「AvevaPlantSample」的后端端口)
+05:46:23 OK   新工程的数据库端口填 AvevaPlantSample 的后端端口 8522（跨服务也算）（真提交）：409 site_port_conflict  (HTTP 409 site_port_conflict：数据库端口 8522 已经是站点「AvevaPlantSample」的后端端口)
+05:46:23 OK   新工程的前端端口填 ZDJ 的 rs-server 端口 9698（只核对）：409 site_port_conflict  (HTTP 409 site_port_conflict：前端端口 9698 已经是站点「ZDJ」的 rs-server 端口)
+05:46:23 OK   新工程的前端端口填 ZDJ 的 rs-server 端口 9698（真提交）：409 site_port_conflict  (HTTP 409 site_port_conflict：前端端口 9698 已经是站点「ZDJ」的 rs-server 端口)
+05:46:23 OK   新工程的后端端口填受保护名单里的 8009（这台机器上别的安装在用）（只核对）：409 site_port_conflict  (HTTP 409 site_port_conflict：后端端口 8009 在站点「AvevaMarineSample」的受保护端口名单里)
+05:46:23 OK   新工程的后端端口填受保护名单里的 8009（这台机器上别的安装在用）（真提交）：409 site_port_conflict  (HTTP 409 site_port_conflict：后端端口 8009 在站点「AvevaMarineSample」的受保护端口名单里)
+05:46:23 OK   新工程的前端端口填面板代理自己的 18743（只核对）：409 site_port_conflict  (HTTP 409 site_port_conflict：前端端口 18743 是代理自己在听的端口)
+05:46:23 OK   新工程的前端端口填面板代理自己的 18743（真提交）：409 site_port_conflict  (HTTP 409 site_port_conflict：前端端口 18743 是代理自己在听的端口)
+05:46:23 OK   新工程的后端端口填别的程序正在听的 19341（不在任何名单里）（只核对）：409 site_port_conflict  (HTTP 409 site_port_conflict：后端端口 19341 现在正被别的程序占着)
+05:46:23 OK   新工程的后端端口填别的程序正在听的 19341（不在任何名单里）（真提交）：409 site_port_conflict  (HTTP 409 site_port_conflict：后端端口 19341 现在正被别的程序占着)
+05:46:23 OK   两个端口同时撞（数据库填默认站点的 8409，前端填 AvevaPlantSample 的 3600）：两条都写出来（只核对）：409 site_port_conflict  (HTTP 409 site_port_conflict：数据库端口 8409 已经是站点「AvevaMarineSample」的数据库端口；前端端口 3600 已经是站点「AvevaPlantSample」的前端端口)
+05:46:23 OK   两个端口同时撞（数据库填默认站点的 8409，前端填 AvevaPlantSample 的 3600）：两条都写出来（真提交）：409 site_port_conflict  (HTTP 409 site_port_conflict：数据库端口 8409 已经是站点「AvevaMarineSample」的数据库端口；前端端口 3600 已经是站点「AvevaPlantSample」的前端端口)
+05:46:23 OK   同一组里两个服务填同一个端口（格式不合规矩，400）（只核对）：400 bad_request  (HTTP 400 bad_request：database 和 backend 的端口不能重复（8709）)
+05:46:23 OK   同一组里两个服务填同一个端口（格式不合规矩，400）（真提交）：400 bad_request  (HTTP 400 bad_request：database 和 backend 的端口不能重复（8709）)
+05:46:26 OK   这些拒绝（接口）之后：站点清单、登记表、sites 文件夹、安装根里的条目都和之前一样  (清单 AvevaMarineSample|configured|8409/8422/9498/3500 ; AvevaPlantSample|configured|8509/8522/9598/3600 ; ZDJ|configured|8609/8622/9698/3700；登记表 053FF7297135 -> 053FF7297135；sites\ 里：AvevaPlantSample,sites.toml,ZDJ)
+05:46:26 OK   这些拒绝（接口）之后：A（默认站点 AvevaMarineSample） 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=2C1AE0F91D55 work\backend\DbOption.toml=8334E092C7B9 work\rs-server\DbOption.toml=CDAE5F29BAD4；481 个文件)
+05:46:26 OK   这些拒绝（接口）之后：A（默认站点 AvevaMarineSample） 的四个服务状态和进程号没变  (database=ok/pid14852/:8409 backend=ok/pid24596/:8422 rs_server=ok/pid31852/:9498 frontend=ok/pid6444/:3500)
+05:46:26 OK   这些拒绝（接口）之后：A（默认站点 AvevaMarineSample） 的任务表没有多出任务  (4 -> 4 条)
+05:46:26 OK   这些拒绝（接口）之后：「AvevaPlantSample」 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=E20093082990 work\backend\DbOption.toml=ED00E6EF277B work\rs-server\DbOption.toml=3938B7139428；480 个文件)
+05:46:26 OK   这些拒绝（接口）之后：「AvevaPlantSample」 的四个服务状态和进程号没变  (database=ok/pid16296/:8509 backend=ok/pid51432/:8522 rs_server=ok/pid30820/:9598 frontend=ok/pid59060/:3600)
+05:46:26 OK   这些拒绝（接口）之后：「AvevaPlantSample」 的任务表没有多出任务  (1 -> 1 条)
+05:46:26 OK   这些拒绝（接口）之后：「ZDJ」 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=EA27A82AE476 work\backend\DbOption.toml=69DC88258F27 work\rs-server\DbOption.toml=0B5B73AE399A；480 个文件)
+05:46:26 OK   这些拒绝（接口）之后：「ZDJ」 的四个服务状态和进程号没变  (database=ok/pid59648/:8609 backend=ok/pid38120/:8622 rs_server=ok/pid9416/:9698 frontend=ok/pid52308/:3700)
+05:46:26 OK   这些拒绝（接口）之后：「ZDJ」 的任务表没有多出任务  (1 -> 1 条)
+05:46:26 OK   这些拒绝（接口）之后：sites 文件夹里没有出现 AvevaCatalogue  (sites\ 里：AvevaPlantSample,sites.toml,ZDJ)
+05:46:26 ---- -- 甲）续：sites 下已经有同名文件夹（没登记）时新建 AvevaCatalogue
+05:46:26 OK   sites\AvevaCatalogue 这个文件夹已经在（里面有别人的文件）时新建 AvevaCatalogue（只核对）：409 site_dir_exists  (HTTP 409 site_dir_exists：文件夹已经在了：sites\AvevaCatalogue。不复用、不覆盖：换个名字，或者先把它挪走)
+05:46:26 OK   sites\AvevaCatalogue 这个文件夹已经在（里面有别人的文件）时新建 AvevaCatalogue（真提交）：409 site_dir_exists  (HTTP 409 site_dir_exists：文件夹已经在了：sites\AvevaCatalogue。不复用、不覆盖：换个名字，或者先把它挪走)
+05:46:26 OK   那个已经在的文件夹没被动：里面还是原来那一个文件，内容没变；站点清单、登记表没变  (里面：keep.txt；清单 3 条；登记表 053FF7297135)
+05:46:26 OK   试完把我放的那个文件夹拿掉：sites 文件夹回到原样  (sites\ 里：AvevaPlantSample,sites.toml,ZDJ)
+05:46:26 ---- -- 乙）页面：向导里的几种拒绝
+05:46:44 ---- 页面：装页面小工具: 装好了
+05:46:44 OK   页面：打开面板：侧栏列着已有的 3 个站点  ({"siteRows":["AvevaMarineSample（默认） 4/4","AvevaPlantSample 4/4","ZDJ 4/4"],"looking":"ZDJ"})
+05:46:44 ---- 页面：清请求记录: 清了
+05:46:44 OK   页面：顶栏「创建站点」：新建站点的表单，端口是面板建议的一组（记下来，后面改过要改回）  ({"title":"新建站点","ports":"8709/8722/9798/3800"})
+05:46:44 OK   页面：填 E3D 根目录：读出里面的工程，要用的几个都在下拉框里  ({"count":7,"options":["AvevaCatalogue（ACP）","AvevaMarineSample（AMS）","AvevaPlantSample（APS）","ZDJ（ZDJ）"],"msg":"✓ 找到 7 个 E3D 工程，可在「工程名称」右边下拉选"})
+05:46:44 OK   页面：从下拉框选工程 AvevaCatalogue  ({"name":"AvevaCatalogue","mdbs":1,"mdbField":"ALL","msg":"✓ AvevaCatalogue 里有 1 个 MDB，可在右边下拉选"})
+05:46:44 OK   页面：填工程代号 2103，访问范围选「只有本机」，rs-server 端口改成默认站点 AvevaMarineSample 在用的 9498  ({"name":"AvevaCatalogue","code":"2103","mdb":"ALL","ports":"8709/8722/9498/3800","loopback":"true"})
+05:46:44 ---- 页面：清请求记录: 清了
+05:46:44 OK   页面：提交（rs-server 端口是 AvevaMarineSample 在用的 9498）：面板核对时就指出冲突（409），页面把它的话摆出来，不弹确认框、没有发新建请求  ({"writes":["POST /v1/sites {check_only,start} -> 409"],"msg":"没有新建：rs-server 端口 9498 已经是站点「AvevaMarineSample」的 rs-server 端口","confirmShown":false})
+05:46:44 OK   页面：rs-server 端口改回面板建议的  ({"ports":"8709/8722/9798/3800"})
+05:46:44 OK   页面：从下拉框选工程 AvevaMarineSample  ({"name":"AvevaMarineSample","mdbs":50,"mdbField":"ALL","msg":"✓ AvevaMarineSample 里有 50 个 MDB，可在右边下拉选"})
+05:46:44 ---- 页面：清请求记录: 清了
+05:46:44 OK   页面：提交（工程名选的是已经有站点的 AvevaMarineSample）：面板拒绝（409），说已经有这个名字的站点，不弹确认框、没有发新建请求  ({"writes":["POST /v1/sites {check_only,start} -> 409"],"msg":"没有新建：已经有叫「AvevaMarineSample」的站点（名字不分大小写）","confirmShown":false})
+05:46:44 OK   页面：从下拉框选工程 AvevaCatalogue  ({"name":"AvevaCatalogue","mdbs":1,"mdbField":"ALL","msg":"✓ AvevaCatalogue 里有 1 个 MDB，可在右边下拉选"})
+05:46:44 OK   页面：工程代号改成 AvevaPlantSample 在用的 2101  ({"name":"AvevaCatalogue","code":"2101"})
+05:46:44 ---- 页面：清请求记录: 清了
+05:46:44 OK   页面：提交（工程代号是 AvevaPlantSample 在用的 2101）：面板拒绝（409），说这个代号已经被用了，不弹确认框、没有发新建请求  ({"writes":["POST /v1/sites {check_only,start} -> 409"],"msg":"没有新建：工程代号 2101 已经被站点「AvevaPlantSample」用了","confirmShown":false})
+05:46:44 OK   页面：工程代号改回 2103，MDB 手写成 /ALL（带前导斜杠）  ({"mdbField":"/ALL","hint":"✓ AvevaCatalogue 里有 1 个 MDB，可在右边下拉选","pick":"ALL"})
+05:46:45 ---- 页面：清请求记录: 清了
+05:46:45 OK   页面：提交（MDB 带斜杠）：页面自己拦下，写明 MDB 名称不能包含斜杠，一个写请求都没发  ({"writes":[],"msg":"MDB 名称 不能包含斜杠"})
+05:46:45 ---- 页面：清请求记录: 清了
+05:46:45 OK   页面：点「取消」：向导关掉，没有发任何写请求；侧栏还是原来那 3 个站点  ({"wizardShown":false,"writes":[],"siteRows":["AvevaMarineSample","AvevaPlantSample","ZDJ"]})
+05:46:45 OK   页面：几种拒绝走下来没有未捕获的脚本异常  (0 个未捕获异常)
+05:46:45 ---- 页面这一段（reject）：== 16/16 通过，退出码 0
+05:46:47 OK   页面上这几种拒绝之后：站点清单、登记表、sites 文件夹、安装根里的条目都和之前一样  (清单 AvevaMarineSample|configured|8409/8422/9498/3500 ; AvevaPlantSample|configured|8509/8522/9598/3600 ; ZDJ|configured|8609/8622/9698/3700；登记表 053FF7297135 -> 053FF7297135；sites\ 里：AvevaPlantSample,sites.toml,ZDJ)
+05:46:47 OK   页面上这几种拒绝之后：A（默认站点 AvevaMarineSample） 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=2C1AE0F91D55 work\backend\DbOption.toml=8334E092C7B9 work\rs-server\DbOption.toml=CDAE5F29BAD4；481 个文件)
+05:46:47 OK   页面上这几种拒绝之后：A（默认站点 AvevaMarineSample） 的四个服务状态和进程号没变  (database=ok/pid14852/:8409 backend=ok/pid24596/:8422 rs_server=ok/pid31852/:9498 frontend=ok/pid6444/:3500)
+05:46:47 OK   页面上这几种拒绝之后：A（默认站点 AvevaMarineSample） 的任务表没有多出任务  (4 -> 4 条)
+05:46:47 OK   页面上这几种拒绝之后：「AvevaPlantSample」 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=E20093082990 work\backend\DbOption.toml=ED00E6EF277B work\rs-server\DbOption.toml=3938B7139428；480 个文件)
+05:46:47 OK   页面上这几种拒绝之后：「AvevaPlantSample」 的四个服务状态和进程号没变  (database=ok/pid16296/:8509 backend=ok/pid51432/:8522 rs_server=ok/pid30820/:9598 frontend=ok/pid59060/:3600)
+05:46:47 OK   页面上这几种拒绝之后：「AvevaPlantSample」 的任务表没有多出任务  (1 -> 1 条)
+05:46:47 OK   页面上这几种拒绝之后：「ZDJ」 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=EA27A82AE476 work\backend\DbOption.toml=69DC88258F27 work\rs-server\DbOption.toml=0B5B73AE399A；480 个文件)
+05:46:47 OK   页面上这几种拒绝之后：「ZDJ」 的四个服务状态和进程号没变  (database=ok/pid59648/:8609 backend=ok/pid38120/:8622 rs_server=ok/pid9416/:9698 frontend=ok/pid52308/:3700)
+05:46:47 OK   页面上这几种拒绝之后：「ZDJ」 的任务表没有多出任务  (1 -> 1 条)
+05:46:47 ---- -- 丙）已有站点改自己的配置：先停掉 AvevaPlantSample（服务在跑时不许改配置）
+05:46:47 OK   AvevaPlantSample 还在跑时改它的端口：不收（409 services_running）  (HTTP 409 services_running：有服务在运行：先全部停止，才能修改服务端口)
+05:47:23 OK   停 站点 AvevaPlantSample：down 任务做完，它的四个服务都停了  (HTTP 202，任务 2：done exit=0；database=stopped/pid0/:8509 backend=stopped/pid0/:8522 rs_server=stopped/pid0/:9598 frontend=stopped/pid0/:3600 )
+05:47:26 OK   停掉 AvevaPlantSample 之后：另外两个站点照常在跑，进程号没变  (AvevaMarineSample：database=ok/pid14852/:8409 backend=ok/pid24596/:8422 rs_server=ok/pid31852/:9498 frontend=ok/pid6444/:3500 ｜ AvevaPlantSample：database=stopped/pid0/:8509 backend=stopped/pid0/:8522 rs_server=stopped/pid0/:9598 frontend=stopped/pid0/:3600 ｜ ZDJ：database=ok/pid59648/:8609 backend=ok/pid38120/:8622 rs_server=ok/pid9416/:9698 frontend=ok/pid52308/:3700)
+05:47:26 OK   AvevaPlantSample 的 rs-server 端口改成默认站点在用的 9498：409 site_port_conflict  (HTTP 409 site_port_conflict：端口和别的站点冲突：rs-server 端口 9498 已经是站点「AvevaMarineSample」的 rs-server 端口。换别的端口再保存)
+05:47:26 OK   AvevaPlantSample 的数据库端口改成 ZDJ 的前端端口 3700：409 site_port_conflict  (HTTP 409 site_port_conflict：端口和别的站点冲突：数据库端口 3700 已经是站点「ZDJ」的前端端口。换别的端口再保存)
+05:47:26 OK   AvevaPlantSample 的前端端口改成它自己受保护名单里的 8009（新建时从默认站点那里并进来的）：400，不收  (HTTP 400 bad_request：frontend 端口 8009 在保护名单 protect_ports 里，不能占用)
+05:47:26 OK   AvevaPlantSample 的后端端口改成面板代理自己的 18743：不收  (HTTP 400 bad_request：backend 端口 18743 与代理监听端口冲突，不能占用)
+05:47:26 OK   AvevaPlantSample 改名成 AvevaCatalogue：409 site_name_readonly（建好以后名字不能改）  (HTTP 409 site_name_readonly：这个站点的工程名是「AvevaPlantSample」，建好之后不能改（站点的名字就是工程名）。要用别的工程，请新建一个站点)
+05:47:26 OK   AvevaPlantSample 的工程代号改成默认站点的 1516：409 site_code_taken  (HTTP 409 site_code_taken：工程代号 1516 已经被站点「AvevaMarineSample」用了。一台机器上各站点的工程代号不能重复)
+05:47:26 OK   AvevaPlantSample 的工程代号改成 ZDJ 的 2102：409 site_code_taken  (HTTP 409 site_code_taken：工程代号 2102 已经被站点「ZDJ」用了。一台机器上各站点的工程代号不能重复)
+05:47:29 OK   AvevaPlantSample 停着时这几次被拒的改动之后：站点清单、登记表、sites 文件夹、安装根里的条目都和之前一样  (清单 AvevaMarineSample|configured|8409/8422/9498/3500 ; AvevaPlantSample|configured|8509/8522/9598/3600 ; ZDJ|configured|8609/8622/9698/3700；登记表 053FF7297135 -> 053FF7297135；sites\ 里：AvevaPlantSample,sites.toml,ZDJ)
+05:47:29 OK   AvevaPlantSample 停着时这几次被拒的改动之后：A（默认站点 AvevaMarineSample） 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=2C1AE0F91D55 work\backend\DbOption.toml=8334E092C7B9 work\rs-server\DbOption.toml=CDAE5F29BAD4；481 个文件)
+05:47:29 OK   AvevaPlantSample 停着时这几次被拒的改动之后：A（默认站点 AvevaMarineSample） 的四个服务状态和进程号没变  (database=ok/pid14852/:8409 backend=ok/pid24596/:8422 rs_server=ok/pid31852/:9498 frontend=ok/pid6444/:3500)
+05:47:29 OK   AvevaPlantSample 停着时这几次被拒的改动之后：A（默认站点 AvevaMarineSample） 的任务表没有多出任务  (4 -> 4 条)
+05:47:30 OK   AvevaPlantSample 停着时这几次被拒的改动之后：「AvevaPlantSample」 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=E20093082990 work\backend\DbOption.toml=ED00E6EF277B work\rs-server\DbOption.toml=3938B7139428；480 个文件)
+05:47:30 OK   AvevaPlantSample 停着时这几次被拒的改动之后：「AvevaPlantSample」 的四个服务状态和进程号没变  (database=stopped/pid0/:8509 backend=stopped/pid0/:8522 rs_server=stopped/pid0/:9598 frontend=stopped/pid0/:3600)
+05:47:30 OK   AvevaPlantSample 停着时这几次被拒的改动之后：「AvevaPlantSample」 的任务表没有多出任务  (2 -> 2 条)
+05:47:30 OK   AvevaPlantSample 停着时这几次被拒的改动之后：「ZDJ」 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=EA27A82AE476 work\backend\DbOption.toml=69DC88258F27 work\rs-server\DbOption.toml=0B5B73AE399A；480 个文件)
+05:47:30 OK   AvevaPlantSample 停着时这几次被拒的改动之后：「ZDJ」 的四个服务状态和进程号没变  (database=ok/pid59648/:8609 backend=ok/pid38120/:8622 rs_server=ok/pid9416/:9698 frontend=ok/pid52308/:3700)
+05:47:30 OK   AvevaPlantSample 停着时这几次被拒的改动之后：「ZDJ」 的任务表没有多出任务  (1 -> 1 条)
+05:47:30 OK   AvevaPlantSample 的配置还是原来的：工程名、代号、四个端口  (工程 AvevaPlantSample / 2101；端口 8509/8522/9598/3600)
+05:47:30 ---- -- 把 AvevaPlantSample 起回来
+05:48:21 OK   起 站点 AvevaPlantSample：up 任务做完  (HTTP 202，任务 3：done exit=0，52 秒 )
+05:48:21 OK   起 站点 AvevaPlantSample：四个服务都正常  (database=ok/pid56228/:8509 backend=ok/pid58304/:8522 rs_server=ok/pid35624/:9598 frontend=ok/pid31800/:3600)
+05:48:24 OK   AvevaPlantSample 停了又起之后（和这一步开始时比）：站点清单、登记表、sites 文件夹、安装根里的条目都和之前一样  (清单 AvevaMarineSample|configured|8409/8422/9498/3500 ; AvevaPlantSample|configured|8509/8522/9598/3600 ; ZDJ|configured|8609/8622/9698/3700；登记表 053FF7297135 -> 053FF7297135；sites\ 里：AvevaPlantSample,sites.toml,ZDJ)
+05:48:24 OK   AvevaPlantSample 停了又起之后（和这一步开始时比）：A（默认站点 AvevaMarineSample） 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=2C1AE0F91D55 work\backend\DbOption.toml=8334E092C7B9 work\rs-server\DbOption.toml=CDAE5F29BAD4；481 个文件)
+05:48:24 OK   AvevaPlantSample 停了又起之后（和这一步开始时比）：A（默认站点 AvevaMarineSample） 的四个服务状态和进程号没变  (database=ok/pid14852/:8409 backend=ok/pid24596/:8422 rs_server=ok/pid31852/:9498 frontend=ok/pid6444/:3500)
+05:48:24 OK   AvevaPlantSample 停了又起之后（和这一步开始时比）：A（默认站点 AvevaMarineSample） 的任务表没有多出任务  (4 -> 4 条)
+05:48:24 OK   AvevaPlantSample 停了又起之后（和这一步开始时比）：「AvevaPlantSample」 的 stack.toml 和程序文件没变（两份 DbOption.toml 是启动时重新生成的，单列）  (之前 stack.toml=E20093082990 work\backend\DbOption.toml=ED00E6EF277B work\rs-server\DbOption.toml=3938B7139428；现在 stack.toml=E20093082990 work\backend\DbOption.toml=ED00E6EF277B work\rs-server\DbOption.toml=3938B7139428；480 个文件)
+05:48:24 OK   AvevaPlantSample 停了又起之后（和这一步开始时比）：「ZDJ」 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=EA27A82AE476 work\backend\DbOption.toml=69DC88258F27 work\rs-server\DbOption.toml=0B5B73AE399A；480 个文件)
+05:48:24 OK   AvevaPlantSample 停了又起之后（和这一步开始时比）：「ZDJ」 的四个服务状态和进程号没变  (database=ok/pid59648/:8609 backend=ok/pid38120/:8622 rs_server=ok/pid9416/:9698 frontend=ok/pid52308/:3700)
+05:48:24 OK   AvevaPlantSample 停了又起之后（和这一步开始时比）：「ZDJ」 的任务表没有多出任务  (1 -> 1 条)
+05:48:24 OK   AvevaPlantSample 起回来了：四个服务正常，端口还是原来的，网页打得开  (database=ok/pid56228/:8509 backend=ok/pid58304/:8522 rs_server=ok/pid35624/:9598 frontend=ok/pid31800/:3600)
+05:48:24 OK   AvevaPlantSample：网页 http://127.0.0.1:3600/ 打得开  (HTTP 200，1271 字节)
+05:48:24 ---- SC-4 这一步完：全部相符
+05:48:41 ---- 观察（措辞，不影响拒绝本身）：直接调接口时，几条 400 的话里服务名是英文键名——「database 和 backend 的端口不能重复（8709）」「frontend 端口 8009 在保护名单 protect_ports 里，不能占用」「backend 端口 18743 与代理监听端口冲突，不能占用」；409 的那几条（和别的站点冲突）用的是中文叫法（数据库端口、后端端口、rs-server 端口）。端口重复和受保护名单这两种，页面自己的校验（validateProjectAndPorts）会先拦、用中文叫法——这是读代码看到的，这次没有在设置页上实测。
+05:48:41 ---- 观察（页面提示，已在页面上实测）：新建向导里 MDB 手写成 /ALL 时，输入框下面的提示仍是「✓ AvevaCatalogue 里有 1 个 MDB，可在右边下拉选」、下拉框也对上了 ALL，但提交时页面写「MDB 名称 不能包含斜杠」、一个请求都不发。不会建错东西，只是提示和提交的说法前后不一。
+05:48:47 ---- ===== SC-3 同时运行：三个站点一起跑、各自启停互不影响；SC-2：各自的程序、日志、数据都在自己的文件夹里 =====
+05:48:50 OK   起步：三个站点都在跑，各自四个服务都正常（12 个服务进程）  (AvevaMarineSample：database:14852 backend:24596 rs_server:31852 frontend:6444 ｜ AvevaPlantSample：database:56228 backend:58304 rs_server:35624 frontend:31800 ｜ ZDJ：database:59648 backend:38120 rs_server:9416 frontend:52308)
+05:48:50 ---- -- 甲）三个站点同时在跑
+05:48:50 OK   A（默认站点 AvevaMarineSample）：网页 http://127.0.0.1:3500/ 打得开，经它转发到的是自己的后端（工程名、代号、后端端口都是它的）  (网页 HTTP 200；后端答：工程 AvevaMarineSample、代号 1516、听 127.0.0.1:8422、自检 ok)
+05:48:50 OK   「AvevaPlantSample」：网页 http://127.0.0.1:3600/ 打得开，经它转发到的是自己的后端（工程名、代号、后端端口都是它的）  (网页 HTTP 200；后端答：工程 AvevaPlantSample、代号 2101、听 127.0.0.1:8522、自检 ok)
+05:48:50 OK   「ZDJ」：网页 http://127.0.0.1:3700/ 打得开，经它转发到的是自己的后端（工程名、代号、后端端口都是它的）  (网页 HTTP 200；后端答：工程 ZDJ、代号 2102、听 127.0.0.1:8622、自检 degraded)
+05:48:52 OK   三个站点的 12 个端口都在听，而且都只听本机 127.0.0.1；面板代理的 18743 也只听本机  (8409:127.0.0.1 8422:127.0.0.1 9498:127.0.0.1 3500:127.0.0.1 8509:127.0.0.1 8522:127.0.0.1 9598:127.0.0.1 3600:127.0.0.1 8609:127.0.0.1 8622:127.0.0.1 9698:127.0.0.1 3700:127.0.0.1)
+05:48:52 ---- -- 乙）各站点的程序、日志、数据在不在自己的文件夹里
+05:48:53 OK   A（默认站点 AvevaMarineSample）：四个服务跑的是自己文件夹里的程序，日志写在自己文件夹的 logs 里  (文件夹 D:\work\plant-code\old\gen-model-042-t022\sandbox\；程序：database=bin\surreal.exe backend=bin\aios-database.exe rs_server=bin\rs-server.exe frontend=bin\nginx\nginx.exe)
+05:48:53 OK   A（默认站点 AvevaMarineSample）：数据写在自己文件夹的 data 里（数据库起来以后写过的文件），四个进程的命令行里没有别的站点的文件夹  (data 里 7 个文件是 05:25:23 之后写的)
+05:48:53 OK   「AvevaPlantSample」：四个服务跑的是自己文件夹里的程序，日志写在自己文件夹的 logs 里  (文件夹 D:\work\plant-code\old\gen-model-042-t022\sandbox\sites\AvevaPlantSample\；程序：database=bin\surreal.exe backend=bin\aios-database.exe rs_server=bin\rs-server.exe frontend=bin\nginx\nginx.exe)
+05:48:54 OK   「AvevaPlantSample」：数据写在自己文件夹的 data 里（数据库起来以后写过的文件），四个进程的命令行里没有别的站点的文件夹  (data 里 7 个文件是 05:47:45 之后写的)
+05:48:54 OK   「ZDJ」：四个服务跑的是自己文件夹里的程序，日志写在自己文件夹的 logs 里  (文件夹 D:\work\plant-code\old\gen-model-042-t022\sandbox\sites\ZDJ\；程序：database=bin\surreal.exe backend=bin\aios-database.exe rs_server=bin\rs-server.exe frontend=bin\nginx\nginx.exe)
+05:48:55 OK   「ZDJ」：数据写在自己文件夹的 data 里（数据库起来以后写过的文件），四个进程的命令行里没有别的站点的文件夹  (data 里 7 个文件是 05:38:50 之后写的)
+05:48:55 ---- -- 丙）停掉默认站点 A，另外两个照常
+05:49:28 OK   停 默认站点 AvevaMarineSample：down 任务做完，它的四个服务都停了  (HTTP 202，任务 5：done exit=0；database=stopped/pid0/:8409 backend=stopped/pid0/:8422 rs_server=stopped/pid0/:9498 frontend=stopped/pid0/:3500 )
+05:49:40 OK   停掉默认站点 AvevaMarineSample：它的四个服务停了、四个端口都不听了  (database=stopped/pid0/:8409 backend=stopped/pid0/:8422 rs_server=stopped/pid0/:9498 frontend=stopped/pid0/:3500；不听的端口：8409,8422,9498,3500)
+05:49:40 OK   停掉默认站点 AvevaMarineSample 之后：站点清单、登记表、sites 文件夹、安装根里的条目都和之前一样  (清单 AvevaMarineSample|configured|8409/8422/9498/3500 ; AvevaPlantSample|configured|8509/8522/9598/3600 ; ZDJ|configured|8609/8622/9698/3700；登记表 053FF7297135 -> 053FF7297135；sites\ 里：AvevaPlantSample,sites.toml,ZDJ)
+05:49:40 OK   停掉默认站点 AvevaMarineSample 之后：A（默认站点 AvevaMarineSample） 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=2C1AE0F91D55 work\backend\DbOption.toml=8334E092C7B9 work\rs-server\DbOption.toml=CDAE5F29BAD4；481 个文件)
+05:49:40 OK   停掉默认站点 AvevaMarineSample 之后：「AvevaPlantSample」 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=E20093082990 work\backend\DbOption.toml=ED00E6EF277B work\rs-server\DbOption.toml=3938B7139428；480 个文件)
+05:49:40 OK   停掉默认站点 AvevaMarineSample 之后：「AvevaPlantSample」 的四个服务状态和进程号没变  (database=ok/pid56228/:8509 backend=ok/pid58304/:8522 rs_server=ok/pid35624/:9598 frontend=ok/pid31800/:3600)
+05:49:40 OK   停掉默认站点 AvevaMarineSample 之后：「AvevaPlantSample」 的任务表没有多出任务  (3 -> 3 条)
+05:49:40 OK   停掉默认站点 AvevaMarineSample 之后：「ZDJ」 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=EA27A82AE476 work\backend\DbOption.toml=69DC88258F27 work\rs-server\DbOption.toml=0B5B73AE399A；480 个文件)
+05:49:40 OK   停掉默认站点 AvevaMarineSample 之后：「ZDJ」 的四个服务状态和进程号没变  (database=ok/pid59648/:8609 backend=ok/pid38120/:8622 rs_server=ok/pid9416/:9698 frontend=ok/pid52308/:3700)
+05:49:40 OK   停掉默认站点 AvevaMarineSample 之后：「ZDJ」 的任务表没有多出任务  (1 -> 1 条)
+05:49:40 OK   「AvevaPlantSample」：网页 http://127.0.0.1:3600/ 打得开，经它转发到的是自己的后端（工程名、代号、后端端口都是它的）  (网页 HTTP 200；后端答：工程 AvevaPlantSample、代号 2101、听 127.0.0.1:8522、自检 ok)
+05:49:40 OK   「ZDJ」：网页 http://127.0.0.1:3700/ 打得开，经它转发到的是自己的后端（工程名、代号、后端端口都是它的）  (网页 HTTP 200；后端答：工程 ZDJ、代号 2102、听 127.0.0.1:8622、自检 degraded)
+05:49:40 ---- -- AvevaMarineSample 停着时改它的端口（不带站点的旧接口）：撞别的站点、撞自己的受保护名单，都拒
+05:49:40 OK   AvevaMarineSample 的 rs-server 端口改成 AvevaPlantSample 在用的 9598：409 site_port_conflict  (HTTP 409 site_port_conflict：端口和别的站点冲突：rs-server 端口 9598 已经是站点「AvevaPlantSample」的 rs-server 端口。换别的端口再保存)
+05:49:40 OK   AvevaMarineSample 的后端端口改成它自己受保护名单里的 8022（别的安装在用）：400，不收  (HTTP 400 bad_request：backend 端口 8022 在保护名单 protect_ports 里，不能占用)
+05:49:43 OK   AvevaMarineSample 停着时这两次被拒的改动之后：站点清单、登记表、sites 文件夹、安装根里的条目都和之前一样  (清单 AvevaMarineSample|configured|8409/8422/9498/3500 ; AvevaPlantSample|configured|8509/8522/9598/3600 ; ZDJ|configured|8609/8622/9698/3700；登记表 053FF7297135 -> 053FF7297135；sites\ 里：AvevaPlantSample,sites.toml,ZDJ)
+05:49:43 OK   AvevaMarineSample 停着时这两次被拒的改动之后：A（默认站点 AvevaMarineSample） 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=2C1AE0F91D55 work\backend\DbOption.toml=8334E092C7B9 work\rs-server\DbOption.toml=CDAE5F29BAD4；481 个文件)
+05:49:43 OK   AvevaMarineSample 停着时这两次被拒的改动之后：A（默认站点 AvevaMarineSample） 的四个服务状态和进程号没变  (database=stopped/pid0/:8409 backend=stopped/pid0/:8422 rs_server=stopped/pid0/:9498 frontend=stopped/pid0/:3500)
+05:49:43 OK   AvevaMarineSample 停着时这两次被拒的改动之后：A（默认站点 AvevaMarineSample） 的任务表没有多出任务  (5 -> 5 条)
+05:49:43 OK   AvevaMarineSample 停着时这两次被拒的改动之后：「AvevaPlantSample」 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=E20093082990 work\backend\DbOption.toml=ED00E6EF277B work\rs-server\DbOption.toml=3938B7139428；480 个文件)
+05:49:43 OK   AvevaMarineSample 停着时这两次被拒的改动之后：「AvevaPlantSample」 的四个服务状态和进程号没变  (database=ok/pid56228/:8509 backend=ok/pid58304/:8522 rs_server=ok/pid35624/:9598 frontend=ok/pid31800/:3600)
+05:49:43 OK   AvevaMarineSample 停着时这两次被拒的改动之后：「AvevaPlantSample」 的任务表没有多出任务  (3 -> 3 条)
+05:49:43 OK   AvevaMarineSample 停着时这两次被拒的改动之后：「ZDJ」 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=EA27A82AE476 work\backend\DbOption.toml=69DC88258F27 work\rs-server\DbOption.toml=0B5B73AE399A；480 个文件)
+05:49:43 OK   AvevaMarineSample 停着时这两次被拒的改动之后：「ZDJ」 的四个服务状态和进程号没变  (database=ok/pid59648/:8609 backend=ok/pid38120/:8622 rs_server=ok/pid9416/:9698 frontend=ok/pid52308/:3700)
+05:49:43 OK   AvevaMarineSample 停着时这两次被拒的改动之后：「ZDJ」 的任务表没有多出任务  (1 -> 1 条)
+05:49:43 ---- -- 把 AvevaMarineSample 起回来
+05:50:39 OK   起 默认站点 AvevaMarineSample：up 任务做完  (HTTP 202，任务 6：done exit=0，57 秒 )
+05:50:39 OK   起 默认站点 AvevaMarineSample：四个服务都正常  (database=ok/pid59148/:8409 backend=ok/pid22124/:8422 rs_server=ok/pid28140/:9498 frontend=ok/pid29360/:3500)
+05:50:39 OK   AvevaMarineSample 停了又起的整个过程里，每秒探一轮另外两个站点的网页和后端：没有一次失败  (98 轮 × 4 个地址，失败 0 次，慢于 2 秒 0 次 )
+05:50:42 OK   AvevaMarineSample 停了又起之后（和这一步开始时比）：站点清单、登记表、sites 文件夹、安装根里的条目都和之前一样  (清单 AvevaMarineSample|configured|8409/8422/9498/3500 ; AvevaPlantSample|configured|8509/8522/9598/3600 ; ZDJ|configured|8609/8622/9698/3700；登记表 053FF7297135 -> 053FF7297135；sites\ 里：AvevaPlantSample,sites.toml,ZDJ)
+05:50:42 OK   AvevaMarineSample 停了又起之后（和这一步开始时比）：A（默认站点 AvevaMarineSample） 的 stack.toml 和程序文件没变（两份 DbOption.toml 是启动时重新生成的，单列）  (之前 stack.toml=2C1AE0F91D55 work\backend\DbOption.toml=8334E092C7B9 work\rs-server\DbOption.toml=CDAE5F29BAD4；现在 stack.toml=2C1AE0F91D55 work\backend\DbOption.toml=8334E092C7B9 work\rs-server\DbOption.toml=CDAE5F29BAD4；481 个文件)
+05:50:42 OK   AvevaMarineSample 停了又起之后（和这一步开始时比）：「AvevaPlantSample」 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=E20093082990 work\backend\DbOption.toml=ED00E6EF277B work\rs-server\DbOption.toml=3938B7139428；480 个文件)
+05:50:42 OK   AvevaMarineSample 停了又起之后（和这一步开始时比）：「AvevaPlantSample」 的四个服务状态和进程号没变  (database=ok/pid56228/:8509 backend=ok/pid58304/:8522 rs_server=ok/pid35624/:9598 frontend=ok/pid31800/:3600)
+05:50:42 OK   AvevaMarineSample 停了又起之后（和这一步开始时比）：「AvevaPlantSample」 的任务表没有多出任务  (3 -> 3 条)
+05:50:42 OK   AvevaMarineSample 停了又起之后（和这一步开始时比）：「ZDJ」 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=EA27A82AE476 work\backend\DbOption.toml=69DC88258F27 work\rs-server\DbOption.toml=0B5B73AE399A；480 个文件)
+05:50:42 OK   AvevaMarineSample 停了又起之后（和这一步开始时比）：「ZDJ」 的四个服务状态和进程号没变  (database=ok/pid59648/:8609 backend=ok/pid38120/:8622 rs_server=ok/pid9416/:9698 frontend=ok/pid52308/:3700)
+05:50:42 OK   AvevaMarineSample 停了又起之后（和这一步开始时比）：「ZDJ」 的任务表没有多出任务  (1 -> 1 条)
+05:50:42 OK   AvevaMarineSample 起回来了：三个站点又都在跑，端口都还是原来的  (AvevaMarineSample|configured|8409/8422/9498/3500 ; AvevaPlantSample|configured|8509/8522/9598/3600 ; ZDJ|configured|8609/8622/9698/3700)
+05:50:42 OK   A（默认站点 AvevaMarineSample）：网页 http://127.0.0.1:3500/ 打得开，经它转发到的是自己的后端（工程名、代号、后端端口都是它的）  (网页 HTTP 200；后端答：工程 AvevaMarineSample、代号 1516、听 127.0.0.1:8422、自检 ok)
+05:50:42 OK   「AvevaPlantSample」：网页 http://127.0.0.1:3600/ 打得开，经它转发到的是自己的后端（工程名、代号、后端端口都是它的）  (网页 HTTP 200；后端答：工程 AvevaPlantSample、代号 2101、听 127.0.0.1:8522、自检 ok)
+05:50:43 OK   「ZDJ」：网页 http://127.0.0.1:3700/ 打得开，经它转发到的是自己的后端（工程名、代号、后端端口都是它的）  (网页 HTTP 200；后端答：工程 ZDJ、代号 2102、听 127.0.0.1:8622、自检 degraded)
+05:50:43 ---- SC-3 这一步完：全部相符
+05:52:17 ---- ===== SC-8 重启后认得回来：停掉 C（A、B 在跑），重启面板代理，前后对比 =====
+05:52:20 OK   起步：三个站点都在跑，各自四个服务都正常  (AvevaMarineSample|configured|8409/8422/9498/3500 ; AvevaPlantSample|configured|8509/8522/9598/3600 ; ZDJ|configured|8609/8622/9698/3700)
+05:53:03 OK   停 站点 ZDJ：down 任务做完，它的四个服务都停了  (HTTP 202，任务 2：done exit=0；database=stopped/pid0/:8609 backend=stopped/pid0/:8622 rs_server=stopped/pid0/:9698 frontend=stopped/pid0/:3700 )
+05:53:06 OK   重启前：ZDJ 停着，另外两个站点在跑  (AvevaMarineSample：database=ok/pid59148/:8409 backend=ok/pid22124/:8422 rs_server=ok/pid28140/:9498 frontend=ok/pid29360/:3500 ｜ AvevaPlantSample：database=ok/pid56228/:8509 backend=ok/pid58304/:8522 rs_server=ok/pid35624/:9598 frontend=ok/pid31800/:3600 ｜ ZDJ：database=stopped/pid0/:8609 backend=stopped/pid0/:8622 rs_server=stopped/pid0/:9698 frontend=stopped/pid0/:3700)
+05:53:08 ---- 重启前：代理 pid 54748，版本 0.1.5；各站点最近一条任务：AvevaMarineSample #6 up done exit=0；AvevaPlantSample #3 up done exit=0；ZDJ #2 down done exit=0
+05:53:15 OK   停掉面板代理：18743 不听了，进程没了  (停掉的 pid 54748)
+05:53:30 OK   代理不在的这 15 秒：在跑的两个站点的 8 个服务进程都还在  (AvevaMarineSample：database:59148 backend:22124 rs_server:28140 frontend:29360 ｜ AvevaPlantSample：database:56228 backend:58304 rs_server:35624 frontend:31800)
+05:53:30 OK   代理不在时 AvevaMarineSample：网页 http://127.0.0.1:3500/ 打得开  (HTTP 200，1271 字节)
+05:53:30 OK   代理不在时 AvevaPlantSample：网页 http://127.0.0.1:3600/ 打得开  (HTTP 200，1271 字节)
+05:53:38 OK   代理不在时 ZDJ 的四个端口还是不听（没有东西被起起来）  (8609,8622,9698,3700)
+05:53:42 OK   代理重新起来：是个新进程，还是只听本机，令牌文件没换（原来的令牌照样能用），还认得多站点  (pid 54748 -> 16052；版本 0.1.5；起来后 2 秒三个站点的状态都采到了（代理一共停了 30 秒）)
+05:53:45 OK   面板代理重启之后：站点清单、登记表、sites 文件夹、安装根里的条目都和之前一样  (清单 AvevaMarineSample|configured|8409/8422/9498/3500 ; AvevaPlantSample|configured|8509/8522/9598/3600 ; ZDJ|configured|8609/8622/9698/3700；登记表 053FF7297135 -> 053FF7297135；sites\ 里：AvevaPlantSample,sites.toml,ZDJ)
+05:53:45 OK   面板代理重启之后：A（默认站点 AvevaMarineSample） 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=2C1AE0F91D55 work\backend\DbOption.toml=8334E092C7B9 work\rs-server\DbOption.toml=CDAE5F29BAD4；481 个文件)
+05:53:45 OK   面板代理重启之后：A（默认站点 AvevaMarineSample） 的四个服务状态和进程号没变  (database=ok/pid59148/:8409 backend=ok/pid22124/:8422 rs_server=ok/pid28140/:9498 frontend=ok/pid29360/:3500)
+05:53:45 OK   面板代理重启之后：「AvevaPlantSample」 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=E20093082990 work\backend\DbOption.toml=ED00E6EF277B work\rs-server\DbOption.toml=3938B7139428；480 个文件)
+05:53:45 OK   面板代理重启之后：「AvevaPlantSample」 的四个服务状态和进程号没变  (database=ok/pid56228/:8509 backend=ok/pid58304/:8522 rs_server=ok/pid35624/:9598 frontend=ok/pid31800/:3600)
+05:53:45 OK   面板代理重启之后：「ZDJ」 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=EA27A82AE476 work\backend\DbOption.toml=69DC88258F27 work\rs-server\DbOption.toml=0B5B73AE399A；480 个文件)
+05:53:45 OK   面板代理重启之后：「ZDJ」 的四个服务状态和进程号没变  (database=stopped/pid0/:8609 backend=stopped/pid0/:8622 rs_server=stopped/pid0/:9698 frontend=stopped/pid0/:3700)
+05:53:45 OK   面板代理重启之后：各站点的任务表里没有重启前没有的任务  (AvevaMarineSample：重启前 6 条，重启后 6 条，最近一条 #6 up done exit=0；AvevaPlantSample：重启前 3 条，重启后 3 条，最近一条 #3 up done exit=0；ZDJ：重启前 2 条，重启后 2 条，最近一条 #2 down done exit=0)
+05:54:18 OK   面板代理重启 30 秒之后（代理没有自己补做什么）：站点清单、登记表、sites 文件夹、安装根里的条目都和之前一样  (清单 AvevaMarineSample|configured|8409/8422/9498/3500 ; AvevaPlantSample|configured|8509/8522/9598/3600 ; ZDJ|configured|8609/8622/9698/3700；登记表 053FF7297135 -> 053FF7297135；sites\ 里：AvevaPlantSample,sites.toml,ZDJ)
+05:54:18 OK   面板代理重启 30 秒之后（代理没有自己补做什么）：A（默认站点 AvevaMarineSample） 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=2C1AE0F91D55 work\backend\DbOption.toml=8334E092C7B9 work\rs-server\DbOption.toml=CDAE5F29BAD4；481 个文件)
+05:54:18 OK   面板代理重启 30 秒之后（代理没有自己补做什么）：A（默认站点 AvevaMarineSample） 的四个服务状态和进程号没变  (database=ok/pid59148/:8409 backend=ok/pid22124/:8422 rs_server=ok/pid28140/:9498 frontend=ok/pid29360/:3500)
+05:54:18 OK   面板代理重启 30 秒之后（代理没有自己补做什么）：「AvevaPlantSample」 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=E20093082990 work\backend\DbOption.toml=ED00E6EF277B work\rs-server\DbOption.toml=3938B7139428；480 个文件)
+05:54:18 OK   面板代理重启 30 秒之后（代理没有自己补做什么）：「AvevaPlantSample」 的四个服务状态和进程号没变  (database=ok/pid56228/:8509 backend=ok/pid58304/:8522 rs_server=ok/pid35624/:9598 frontend=ok/pid31800/:3600)
+05:54:18 OK   面板代理重启 30 秒之后（代理没有自己补做什么）：「ZDJ」 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=EA27A82AE476 work\backend\DbOption.toml=69DC88258F27 work\rs-server\DbOption.toml=0B5B73AE399A；480 个文件)
+05:54:18 OK   面板代理重启 30 秒之后（代理没有自己补做什么）：「ZDJ」 的四个服务状态和进程号没变  (database=stopped/pid0/:8609 backend=stopped/pid0/:8622 rs_server=stopped/pid0/:9698 frontend=stopped/pid0/:3700)
+05:54:26 OK   面板代理重启 30 秒之后：还是没有新任务；ZDJ 还停着（没被自动起起来），另外两个还在跑（没被停掉）  (AvevaMarineSample：database=ok/pid59148/:8409 backend=ok/pid22124/:8422 rs_server=ok/pid28140/:9498 frontend=ok/pid29360/:3500 ｜ AvevaPlantSample：database=ok/pid56228/:8509 backend=ok/pid58304/:8522 rs_server=ok/pid35624/:9598 frontend=ok/pid31800/:3600 ｜ ZDJ：database=stopped/pid0/:8609 backend=stopped/pid0/:8622 rs_server=stopped/pid0/:9698 frontend=stopped/pid0/:3700)
+05:54:26 ---- -- 把 ZDJ 起回来（经重启后的代理）
+05:55:13 OK   起 站点 ZDJ：up 任务做完  (HTTP 202，任务 3：done exit=0，47 秒 )
+05:55:13 OK   起 站点 ZDJ：四个服务都正常  (database=ok/pid57896/:8609 backend=ok/pid36884/:8622 rs_server=ok/pid41700/:9698 frontend=ok/pid42004/:3700)
+05:55:16 OK   ZDJ 停了又起、代理重启之后（和这一步开始时比）：站点清单、登记表、sites 文件夹、安装根里的条目都和之前一样  (清单 AvevaMarineSample|configured|8409/8422/9498/3500 ; AvevaPlantSample|configured|8509/8522/9598/3600 ; ZDJ|configured|8609/8622/9698/3700；登记表 053FF7297135 -> 053FF7297135；sites\ 里：AvevaPlantSample,sites.toml,ZDJ)
+05:55:16 OK   ZDJ 停了又起、代理重启之后（和这一步开始时比）：A（默认站点 AvevaMarineSample） 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=2C1AE0F91D55 work\backend\DbOption.toml=8334E092C7B9 work\rs-server\DbOption.toml=CDAE5F29BAD4；481 个文件)
+05:55:16 OK   ZDJ 停了又起、代理重启之后（和这一步开始时比）：A（默认站点 AvevaMarineSample） 的四个服务状态和进程号没变  (database=ok/pid59148/:8409 backend=ok/pid22124/:8422 rs_server=ok/pid28140/:9498 frontend=ok/pid29360/:3500)
+05:55:16 OK   ZDJ 停了又起、代理重启之后（和这一步开始时比）：「AvevaPlantSample」 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=E20093082990 work\backend\DbOption.toml=ED00E6EF277B work\rs-server\DbOption.toml=3938B7139428；480 个文件)
+05:55:16 OK   ZDJ 停了又起、代理重启之后（和这一步开始时比）：「AvevaPlantSample」 的四个服务状态和进程号没变  (database=ok/pid56228/:8509 backend=ok/pid58304/:8522 rs_server=ok/pid35624/:9598 frontend=ok/pid31800/:3600)
+05:55:16 OK   ZDJ 停了又起、代理重启之后（和这一步开始时比）：「ZDJ」 的 stack.toml 和程序文件没变（两份 DbOption.toml 是启动时重新生成的，单列）  (之前 stack.toml=EA27A82AE476 work\backend\DbOption.toml=69DC88258F27 work\rs-server\DbOption.toml=0B5B73AE399A；现在 stack.toml=EA27A82AE476 work\backend\DbOption.toml=69DC88258F27 work\rs-server\DbOption.toml=0B5B73AE399A；480 个文件)
+05:55:16 OK   收尾：三个站点又都在跑  (AvevaMarineSample：database:59148 backend:22124 rs_server:28140 frontend:29360 ｜ AvevaPlantSample：database:56228 backend:58304 rs_server:35624 frontend:31800 ｜ ZDJ：database:57896 backend:36884 rs_server:41700 frontend:42004)
+05:55:16 OK   AvevaMarineSample：网页 http://127.0.0.1:3500/ 打得开  (HTTP 200，1271 字节)
+05:55:16 OK   AvevaPlantSample：网页 http://127.0.0.1:3600/ 打得开  (HTTP 200，1271 字节)
+05:55:16 OK   ZDJ：网页 http://127.0.0.1:3700/ 打得开  (HTTP 200，1271 字节)
+05:55:16 ---- SC-8 这一步完：全部相符
+05:55:42 ---- ===== 页面巡检：三个站点之间来回切，看总览、升级入口、设置页（只看不改） =====
+05:55:48 OK   起步：三个站点都在跑，各自四个服务都正常  (AvevaMarineSample|configured|8409/8422/9498/3500 ; AvevaPlantSample|configured|8509/8522/9598/3600 ; ZDJ|configured|8609/8622/9698/3700)
+05:55:48 OK   接口报的工程名锁：新建的两个站点建好就锁；默认站点的工程名还是发布包缺省配置里的样例名（AvevaMarineSample），按规则不算配置过，不锁  (AvevaMarineSample（默认站点）：没锁；AvevaPlantSample：锁着；ZDJ：锁着)
+05:56:20 ---- 页面：装页面小工具: 装好了
+05:56:20 OK   页面：打开面板：侧栏列着 3 个站点，默认站点那行标着「默认」；顶栏的站点下拉框里也是这几个  ({"sidebar":["AvevaMarineSample（默认） 4/4","AvevaPlantSample 4/4","ZDJ 4/4"],"select":["AvevaMarineSample（默认）","AvevaPlantSample","ZDJ"],"looking":"ZDJ"})
+05:56:20 ---- 页面：切到 AvevaPlantSample 之前清掉请求记录: 清了
+05:56:20 OK   页面：点侧栏那一行切到 AvevaPlantSample：总览列的是它自己的四行，端口是它自己的；侧栏和下拉框都指着它；切换没有发写请求  ({"looking":"AvevaPlantSample","hero":"全部正常 4/4","rows":["数据库 端口 8509 · PID 56228 正常 0.0% 138 MB 8 分钟 2.1.4 20250317.45013fc9 重启","后端 端口 8522 · PID 58304 正常 0.1% 133 MB 8 分钟 0.1.48 重启","rs-server 端口 9598 · PID 35624 正常 0.0% 20 MB 7 分钟 0.2 重启","前端 端口 3600 · PID 31800 正常 0.0% 10 MB 7 分钟 0.2.11 重启"],"sidebar":["AvevaMarineSample 4/4","▶AvevaPlantSample 4/4","ZDJ 4/4"],"select":"AvevaPlantSample","writes":[]})
+05:56:20 OK   页面：AvevaPlantSample（不是默认站点）：行菜单里的「版本与升级…」和服务卡片上的三个入口都是灰的，写明升级只对默认站点开放；对比服务器的下拉框也禁用；页面没有去读这个站点读不到的版本信息（没有 501）  ({"site":"AvevaPlantSample","menuItem":"灰=true","greyButtons":["btn-pkg-compare","btn-open-upgrade","btn-refresh-versions"],"why":"升级目前只对默认站点开放。这个站点用的是新建时拷过来的那份程序，暂时不能在这里升级。","answeredRequests":12,"got501":[]})
+05:56:20 OK   页面：AvevaPlantSample：点灰着的「版本推送…」，弹窗不打开，只给出原因；没有发写请求  ({"modal":"没开","tip":"升级目前只对默认站点开放。这个站点用的是新建时拷过来的那份程序，暂时不能在这里升级。","toast":"","writes":[]})
+05:56:20 OK   页面：AvevaPlantSample 的设置页：顶上写着是这个站点；工程名称只读、写明建好以后不能改；工程代号、四个端口是它自己的  ({"target":"当前面板 (127.0.0.1:18743) · 站点 AvevaPlantSample","name":"AvevaPlantSample","readOnly":true,"nameMsg":"站点的名字就是工程名，建好以后不能改。要用别的工程，请新建一个站点。","code":"2101","mdb":"ALL","ports":"8509/8522/9598/3600","loopback":"true","writes":[]})
+05:56:20 ---- 页面：切到 ZDJ 之前清掉请求记录: 清了
+05:56:20 ---- 页面：在顶栏的站点下拉框里选 ZDJ: 选了
+05:56:20 OK   页面：用顶栏下拉框切到 ZDJ：总览列的是它自己的四行，端口是它自己的；侧栏和下拉框都指着它；切换没有发写请求  ({"looking":"ZDJ","hero":"部分异常 4/4","rows":["数据库 端口 8609 · PID 57896 正常 0.0% 136 MB 1 分钟 2.1.4 20250317.45013fc9 重启","后端 端口 8622 · PID 36884 降级 找不到工程目录 0.1% 124 MB 1 分钟 0.1.48 重启","rs-server 端口 9698 · PID 41700 正常 0.0% 20 MB 1 分钟 0.2 重启","前端 端口 3700 · PID 42004 正常 0.0% 10 MB 1 分钟 0.2.11 重启"],"sidebar":["AvevaMarineSample 4/4","AvevaPlantSample 4/4","▶ZDJ 4/4"],"select":"ZDJ","writes":[]})
+05:56:20 OK   页面：ZDJ（不是默认站点）：行菜单里的「版本与升级…」和服务卡片上的三个入口都是灰的，写明升级只对默认站点开放；对比服务器的下拉框也禁用；页面没有去读这个站点读不到的版本信息（没有 501）  ({"site":"ZDJ","menuItem":"灰=true","greyButtons":["btn-pkg-compare","btn-open-upgrade","btn-refresh-versions"],"why":"升级目前只对默认站点开放。这个站点用的是新建时拷过来的那份程序，暂时不能在这里升级。","answeredRequests":12,"got501":[]})
+05:56:20 OK   页面：ZDJ：点灰着的「版本推送…」，弹窗不打开，只给出原因；没有发写请求  ({"modal":"没开","tip":"升级目前只对默认站点开放。这个站点用的是新建时拷过来的那份程序，暂时不能在这里升级。","toast":"","writes":[]})
+05:56:20 OK   页面：ZDJ 的设置页：顶上写着是这个站点；工程名称只读、写明建好以后不能改；工程代号、四个端口是它自己的  ({"target":"当前面板 (127.0.0.1:18743) · 站点 ZDJ","name":"ZDJ","readOnly":true,"nameMsg":"站点的名字就是工程名，建好以后不能改。要用别的工程，请新建一个站点。","code":"2102","mdb":"MASTER","ports":"8609/8622/9698/3700","loopback":"true","writes":[]})
+05:56:20 ---- 页面：切到 AvevaMarineSample（默认站点） 之前清掉请求记录: 清了
+05:56:20 OK   页面：点侧栏那一行切到 AvevaMarineSample（默认站点）：总览列的是它自己的四行，端口是它自己的；侧栏和下拉框都指着它；切换没有发写请求  ({"looking":"（默认站点）","hero":"全部正常 4/4","rows":["数据库 端口 8409 · PID 59148 正常 0.0% 139 MB 6 分钟 2.1.4 20250317.45013fc9 · #b3ed7518 ","后端 端口 8422 · PID 22124 正常 0.1% 152 MB 6 分钟 0.1.48 gab8d198·dirty · #92ad8908 · 2","rs-server 端口 9498 · PID 28140 正常 0.0% 20 MB 5 分钟 0.2.0 #5e01d6c1 · 41.2 MB 重启","前端 端口 3500 · PID 29360 正常 0.0% 10 MB 5 分钟 0.2.11 be2b5b92 · #6e9c6994 · 40.0 MB "],"sidebar":["▶AvevaMarineSample 4/4","AvevaPlantSample 4/4","ZDJ 4/4"],"select":"（默认）","writes":[]})
+05:56:20 OK   页面：AvevaMarineSample（默认站点）：行菜单里的「版本与升级…」和服务卡片上的三个升级入口都可用，对比服务器的下拉框没禁用  ({"menuItem":"可用","greyButtons":[]})
+05:56:20 OK   页面：AvevaMarineSample（默认站点）：升级弹窗打得开，里面写明换的是默认站点的程序、别的站点不跟着变（只打开看，不升级）  ({"modal":"开了","note":"升级换的是默认站点「AvevaMarineSample」的程序。这台服务器上别的站点各有一份自己的程序，不跟着变。","writes":[]})
+05:56:20 OK   页面：AvevaMarineSample（默认站点）：关掉升级弹窗；从打开到关掉页面没有发写请求  ({"modal":"关了","writes":[]})
+05:56:20 OK   页面：AvevaMarineSample 的设置页：顶上写着是这个站点；工程名称可以改（没锁）；工程代号、四个端口是它自己的  ({"target":"当前面板 (127.0.0.1:18743) · 站点 AvevaMarineSample","name":"AvevaMarineSample","readOnly":false,"nameMsg":"","code":"1516","mdb":"ALL","ports":"8409/8422/9498/3500","loopback":"true","writes":[]})
+05:56:20 OK   页面：几个站点巡下来没有未捕获的脚本异常  (0 个未捕获异常)
+05:56:20 ---- 页面这一段（tour）：== 15/15 通过，退出码 0
+05:56:20 OK   页面巡检这一段走完，每一条都相符  (退出码 0；截图在 out\shots\tour-*.png)
+05:56:23 OK   页面巡检之后（只看不改）：站点清单、登记表、sites 文件夹、安装根里的条目都和之前一样  (清单 AvevaMarineSample|configured|8409/8422/9498/3500 ; AvevaPlantSample|configured|8509/8522/9598/3600 ; ZDJ|configured|8609/8622/9698/3700；登记表 053FF7297135 -> 053FF7297135；sites\ 里：AvevaPlantSample,sites.toml,ZDJ)
+05:56:23 OK   页面巡检之后（只看不改）：A（默认站点 AvevaMarineSample） 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=2C1AE0F91D55 work\backend\DbOption.toml=8334E092C7B9 work\rs-server\DbOption.toml=CDAE5F29BAD4；481 个文件)
+05:56:23 OK   页面巡检之后（只看不改）：A（默认站点 AvevaMarineSample） 的四个服务状态和进程号没变  (database=ok/pid59148/:8409 backend=ok/pid22124/:8422 rs_server=ok/pid28140/:9498 frontend=ok/pid29360/:3500)
+05:56:23 OK   页面巡检之后（只看不改）：A（默认站点 AvevaMarineSample） 的任务表没有多出任务  (6 -> 6 条)
+05:56:23 OK   页面巡检之后（只看不改）：「AvevaPlantSample」 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=E20093082990 work\backend\DbOption.toml=ED00E6EF277B work\rs-server\DbOption.toml=3938B7139428；480 个文件)
+05:56:23 OK   页面巡检之后（只看不改）：「AvevaPlantSample」 的四个服务状态和进程号没变  (database=ok/pid56228/:8509 backend=ok/pid58304/:8522 rs_server=ok/pid35624/:9598 frontend=ok/pid31800/:3600)
+05:56:23 OK   页面巡检之后（只看不改）：「AvevaPlantSample」 的任务表没有多出任务  (3 -> 3 条)
+05:56:23 OK   页面巡检之后（只看不改）：「ZDJ」 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=EA27A82AE476 work\backend\DbOption.toml=69DC88258F27 work\rs-server\DbOption.toml=0B5B73AE399A；480 个文件)
+05:56:23 OK   页面巡检之后（只看不改）：「ZDJ」 的四个服务状态和进程号没变  (database=ok/pid57896/:8609 backend=ok/pid36884/:8622 rs_server=ok/pid41700/:9698 frontend=ok/pid42004/:3700)
+05:56:23 OK   页面巡检之后（只看不改）：「ZDJ」 的任务表没有多出任务  (3 -> 3 条)
+05:56:23 ---- 页面巡检这一步完：全部相符
+05:59:45 ---- ===== SC-6 旧版代理：新页面连安装包里自带的旧版代理（模拟模式，不碰任何真的安装），「创建站点」不发写请求 =====
+05:59:55 ---- 模拟用的根备好了：mock 根已备好（升级关）：D:\work\plant-code\old\gen-model-042-t022\old\mock
+05:59:58 FAIL 旧版代理起来了：是安装包里自带的那个程序，只听本机；能力表里没有多站点（sites.v1），不认得站点清单这个接口；它已经有一个配置好的站点  (pid 3428；程序 sandbox\deploy-dash-agent.exe（sha256 9ED31ABEAD4A，报版本 0.1.5；我编的新代理是 548ABC73B5A2，报版本 0.1.5）；模拟模式 mock=True；能力表 23 项：status.long_poll,status.summary,logs,logs.wait,notices,jobs,jobs.output,jobs.cancel,queue,dbnums,rooms,config,config.project,config.services,services.versions,services.push,fs.probe,refresh,upgrade.v1,upgrade.skip_installed,jobs.stop_single,debug.fault,debug.fixture；stack.first_run=True，站点名「plant-stack」；GET /v1/sites -> HTTP 404)
+06:00:05 OK   收尾：旧版代理和页面转发都停了，18744、18742 不再有东西在听  (页面转发 pid 0：没起过；旧版代理 pid 3428：停了)
+06:02:37 ---- 说明：上面 05:59:58 那行 FAIL 不是产品的问题，是这一步的准备没做对——安装包里自带的旧版代理用模拟模式刚起来时是「还没配置」（stack.first_run=True），而 SC-6 要验的是「已经配置过的旧代理」。脚本发现前提不成立就停下了，没有走到页面；起的旧代理已经停掉（18744 不再有东西在听）。那一行里其余几项是对的：程序是包里自带的那个（和我编的新代理不是同一个文件），只听本机，能力表里没有 sites.v1，GET /v1/sites 回 404。下面重做：起来以后先用它自带的模拟场景开关把它摆成「已配置、服务在跑」（我的脚本直接发给旧代理，不经页面转发，只换模拟数据），再打开页面。
+06:02:43 ---- ===== SC-6 旧版代理（重做）：新页面连安装包里自带的旧版代理（模拟模式，不碰任何真的安装），「创建站点」不发写请求 =====
+06:02:54 ---- 模拟用的根备好了：mock 根已备好（升级关）：D:\work\plant-code\old\gen-model-042-t022\old\mock
+06:02:58 OK   旧版代理起来了：是安装包里自带的那个程序，只听本机；能力表里没有多站点（sites.v1），不认得站点清单这个接口；摆成「已配置」之后它报自己已经有一个配置好的站点  (pid 28636；程序 sandbox\deploy-dash-agent.exe（sha256 9ED31ABEAD4A，报版本 0.1.5；我编的新代理是 548ABC73B5A2，报版本 0.1.5）；模拟模式 mock=True；能力表 23 项，里面没有 sites.v1：True；GET /v1/sites -> HTTP 404；刚起来 stack.first_run=True，模拟场景开关 running_healthy -> HTTP 200，之后 stack.first_run=False，站点名「plant-stack」，工程「AvevaMarineSample」，服务 database=ok backend=ok rs_server=ok frontend=ok)
+06:02:58 ---- 新页面取自我这个新代理（http://127.0.0.1:18743/，541 KB，sha256 BFCFFEFD93A5）；和工作副本里的 deploy-agent\src\dashboard.html 一字不差
+06:03:04 OK   页面转发起来了：127.0.0.1:18742 摆新页面，其余请求原样转给旧版代理；只听本机  (pid 16036)
+06:03:22 ---- 页面：装页面小工具: 装好了
+06:03:22 OK   页面：新页面连上旧版代理：照常显示它的服务状态；它不会管多站点，侧栏没有站点这一层，顶栏没有站点下拉框  ({"agent":"0.1.5","hasSitesCap":false,"siteRows":"没有（代理不报）","sidebarSiteRows":0,"dropdownOptions":0,"hero":"全部正常 4/4","serviceRows":4,"greyUpgradeButtons":[],"sitesRequests":[],"writes":[]})
+06:03:22 ---- 页面：点「创建站点」之前清掉请求记录: 清了
+06:03:22 OK   页面：在旧版代理上点「创建站点」：向导只说明「这台服务器已经有站点了」（它上面的代理还不能在同一台机器上管几个站点，所以不再写入），表单不显示，「创建站点并启动」不可用；没有发写请求  ({"title":"这台服务器已经有站点了","text":"127.0.0.1:18742 上已经有站点「plant-stack」。它上面的代理还不能在同一台机器上管几个站点（版本较旧）；从这里提交会改写现有站点，所以不再写入。把那台服务器升级到新版本以后，就能从这里再建站点。要改现有站点，请到「设置」页。要给另一台还没配置过的服务器做首次配置，把上面的「目标服务器」换成它，再点「连接并读取」。","button":"创建站点并启动：不可用（目标服务器已经有站点，不能从这里提交）","formFieldsShown":[],"toSettingsButton":true,"requests":["GET /v1/status -> 200","GET /v1/info -> 200","GET /v1/logs -> 200","GET /v1/logs -> 200","GET /v1/logs -> 200","GET /v1/status -> 200","GET /v1/logs -> 200","GET /v1/status -> 200","GET /v1/logs -> 200","GET /v1/logs -> 200","GET /v1/logs -> 200","GET /v1/status -> 0","GET /v1/logs -> 200"],"writes":[]})
+06:03:22 OK   页面：硬点那个不可用的「创建站点并启动」：只亮出原因，什么都没发出去，向导还是那句说明  ({"tip":"目标服务器已经有站点，不能从这里提交","writes":[],"refreshes":[],"requestsSinceClick":["GET /v1/status -> 200","GET /v1/info -> 200","GET /v1/logs -> 200","GET /v1/logs -> 200","GET /v1/logs -> 200","GET /v1/status -> 200","GET /v1/logs -> 200","GET /v1/status -> 200","GET /v1/logs -> 200","GET /v1/logs -> 200","GET /v1/logs -> 200","GET /v1/status -> 200","GET /v1/logs -> 200","GET /v1/logs -> 200","GET /v1/logs -> 200","GET /v1/logs -> 200","GET /v1/logs -> 0"]})
+06:03:22 OK   页面：旧版代理的设置页和以前一样：目标那一行不带站点，工程名称可以改（旧代理不报工程名锁）；没有发写请求  ({"target":"当前面板 (127.0.0.1:18742)","name":"AvevaMarineSample","readOnly":false,"nameMsg":"","ports":"5391/5392/5393/5394","writes":[]})
+06:03:22 OK   页面：连旧版代理这一段没有未捕获的脚本异常  (0 个未捕获异常)
+06:03:22 ---- 页面控制台：[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18742/v1/status
+06:03:22 ---- 页面控制台：[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:<...>
+06:03:22 ---- 页面控制台：[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18742/v1/status?summary=1
+06:03:22 ---- 页面控制台：[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18742/v1/logs?source=backend&after=0&max=1&wait=0
+06:03:22 ---- 页面控制台：[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18742/v1/info
+06:03:22 ---- 页面这一段（old）：== 5/5 通过，退出码 0
+06:03:22 OK   连旧版代理这一段页面走完，每一条都相符  (退出码 0；截图在 out\shots\old-*.png)
+06:03:23 OK   转发记录（页面从打开到走完发给旧版代理的每一个请求，由转发记下，不靠页面里的脚本）：一个写请求都没有  (共 60 个请求：GET 60 个，POST …/refresh 0 个（只是让代理重采一遍状态，不改配置），别的写请求 0 个)
+06:03:23 ---- 转发记录里的各种请求：GET /v1/logs -> 200 ×38；GET /v1/status -> 200 ×12；GET /v1/info -> 200 ×2；GET /v1/status -> 401 ×2；GET /v1/config -> 200 ×1；GET /v1/info -> 401 ×1；GET /v1/jobs -> 200 ×1；GET /v1/logs -> 401 ×1；GET /v1/services/versions -> 200 ×1；GET /v1/services/versions -> 401 ×1
+06:03:23 OK   旧版代理那边：根目录里的文件一个都没变，没有多出 sites 文件夹，任务表没有多出任务  (5 个文件（不算 run\、logs\）；任务 0 -> 0 条)
+06:03:29 OK   收尾：旧版代理和页面转发都停了，18744、18742 不再有东西在听  (页面转发 pid 16036：停了；旧版代理 pid 28636：停了)
+06:03:31 OK   连旧版代理这一步之后（我那三个站点）：站点清单、登记表、sites 文件夹、安装根里的条目都和之前一样  (清单 AvevaMarineSample|configured|8409/8422/9498/3500 ; AvevaPlantSample|configured|8509/8522/9598/3600 ; ZDJ|configured|8609/8622/9698/3700；登记表 053FF7297135 -> 053FF7297135；sites\ 里：AvevaPlantSample,sites.toml,ZDJ)
+06:03:31 OK   连旧版代理这一步之后（我那三个站点）：A（默认站点 AvevaMarineSample） 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=2C1AE0F91D55 work\backend\DbOption.toml=8334E092C7B9 work\rs-server\DbOption.toml=CDAE5F29BAD4；481 个文件)
+06:03:31 OK   连旧版代理这一步之后（我那三个站点）：A（默认站点 AvevaMarineSample） 的四个服务状态和进程号没变  (database=ok/pid59148/:8409 backend=ok/pid22124/:8422 rs_server=ok/pid28140/:9498 frontend=ok/pid29360/:3500)
+06:03:31 OK   连旧版代理这一步之后（我那三个站点）：A（默认站点 AvevaMarineSample） 的任务表没有多出任务  (6 -> 6 条)
+06:03:32 OK   连旧版代理这一步之后（我那三个站点）：「AvevaPlantSample」 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=E20093082990 work\backend\DbOption.toml=ED00E6EF277B work\rs-server\DbOption.toml=3938B7139428；480 个文件)
+06:03:32 OK   连旧版代理这一步之后（我那三个站点）：「AvevaPlantSample」 的四个服务状态和进程号没变  (database=ok/pid56228/:8509 backend=ok/pid58304/:8522 rs_server=ok/pid35624/:9598 frontend=ok/pid31800/:3600)
+06:03:32 OK   连旧版代理这一步之后（我那三个站点）：「AvevaPlantSample」 的任务表没有多出任务  (3 -> 3 条)
+06:03:32 OK   连旧版代理这一步之后（我那三个站点）：「ZDJ」 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=EA27A82AE476 work\backend\DbOption.toml=69DC88258F27 work\rs-server\DbOption.toml=0B5B73AE399A；480 个文件)
+06:03:32 OK   连旧版代理这一步之后（我那三个站点）：「ZDJ」 的四个服务状态和进程号没变  (database=ok/pid57896/:8609 backend=ok/pid36884/:8622 rs_server=ok/pid41700/:9698 frontend=ok/pid42004/:3700)
+06:03:32 OK   连旧版代理这一步之后（我那三个站点）：「ZDJ」 的任务表没有多出任务  (3 -> 3 条)
+06:03:32 ---- SC-6 这一步完：全部相符
+06:03:52 ---- ===== 三个站点现在的内存和磁盘占用（都起着、没有在生成模型；给安装文档的估算用） =====
+06:03:52 ---- A（默认站点 AvevaMarineSample） 内存：5 个进程，工作集共 333 MB、专用内存共 271 MB（aios-database×1 工作集 152 MB、专用 135 MB；nginx×2 工作集 20 MB、专用 4 MB；rs-server×1 工作集 20 MB、专用 9 MB；surreal×1 工作集 140 MB、专用 123 MB）；面板自己报的：database 140 MB、backend 152 MB、rs_server 20 MB、frontend 10 MB
+06:03:52 ---- A（默认站点 AvevaMarineSample） 磁盘：程序 675 MB，data 0.8 MB，logs 0.1 MB，work+tmp+run 104.6 MB，合计 780 MB
+06:03:52 ---- 「AvevaPlantSample」 内存：5 个进程，工作集共 313 MB、专用内存共 249 MB（aios-database×1 工作集 134 MB、专用 113 MB；nginx×2 工作集 21 MB、专用 4 MB；rs-server×1 工作集 20 MB、专用 9 MB；surreal×1 工作集 139 MB、专用 123 MB）；面板自己报的：database 139 MB、backend 134 MB、rs_server 20 MB、frontend 10 MB
+06:03:52 ---- 「AvevaPlantSample」 磁盘：程序 675 MB，data 0.4 MB，logs 0.1 MB，work+tmp+run 97.2 MB，合计 772 MB
+06:03:53 ---- 「ZDJ」 内存：5 个进程，工作集共 302 MB、专用内存共 239 MB（aios-database×1 工作集 125 MB、专用 105 MB；nginx×2 工作集 20 MB、专用 4 MB；rs-server×1 工作集 20 MB、专用 9 MB；surreal×1 工作集 137 MB、专用 121 MB）；面板自己报的：database 137 MB、backend 125 MB、rs_server 20 MB、frontend 10 MB
+06:03:53 ---- 「ZDJ」 磁盘：程序 675 MB，data 0.3 MB，logs 0.1 MB，work+tmp+run 96.9 MB，合计 772 MB
+06:03:56 ---- 三个站点合计：工作集 948 MB、专用内存 759 MB；面板代理自己 工作集 62 MB、专用 55 MB；整个沙盒文件夹 2325.6 MB；机器内存共 63.1 GB，现在空闲 33.7 GB
+06:12:32 ---- SC-5 这一步正式跑之前先试跑了两遍（06:08、06:11，结果只写在 out\probe-t10.log，不进本记录），为的是核对脚本自己有没有写错。
+06:12:32 ---- 第一遍里有一条不符，是我的预期写错了：我原先以为模拟模式下不加强制的 down 会把服务停掉；其实模拟的「服务在跑」场景带着一个正在忙的后端，新旧两个程序都以退出码 6 结束、什么都不停（和真的 stack 一样的规矩），两边的表现本来就一致。
+06:12:32 ---- 第二遍把这一段改成「不加强制的停被挡住、加强制的停才停、停着改端口、再起」，全部相符。下面是正式的一遍。
+06:12:33 ---- ===== SC-5 老路径不变：不带站点的老接口说的是默认站点；新旧两个程序（模拟模式）对老接口的应答对着比 =====
+06:12:36 OK   甲：三个站点都在的时候，不带站点的老接口（/v1/status、/v1/config、/v1/jobs）说的是默认站点：工程名、工程代号、四个端口都是它的，任务表是它的（首次配置、启动、两次新建站点、停、起）  (/v1/status：工程 AvevaMarineSample，端口 8409/8422/9498/3500；/v1/config：工程 AvevaMarineSample，代号 1516，端口 8409/8422/9498/3500；/v1/jobs：6 条（configure,up,create_site,create_site,down,up）)
+06:12:36 OK   甲：用默认站点的名字带站点去读，和不带站点的老接口读到的是同一个站点（工程名、四个服务的状态、进程号、端口都一样）  (HTTP 200；database=ok/pid59148/:8409 backend=ok/pid22124/:8422 rs_server=ok/pid28140/:9498 frontend=ok/pid29360/:3500)
+06:12:36 OK   甲：别的站点要带站点名才读得到（它自己的工程名、端口、任务表），老接口里没有它的东西  (/v1/sites/AvevaPlantSample/status：工程 AvevaPlantSample，端口 8509/8522/9598/3600；它的任务表：up,down,up)
+06:12:48 OK   乙：新旧两个程序都用模拟模式起来了，都只听本机，摆成同一个场景（已配置、四个服务在跑）；旧代理的能力新代理一项不少  (旧：pid 37076，127.0.0.1:18744，能力 23 项；新：pid 27484，127.0.0.1:18741，能力 24 项，多出：sites.v1；服务 旧 database=ok backend=ok rs_server=ok frontend=ok / 新 database=ok backend=ok rs_server=ok frontend=ok)
+06:12:48 OK   乙：GET /v1/ping —— 新旧状态码一样、错误码一样，旧代理应答里的字段新代理都有  (旧 HTTP 200、3 个字段；新 HTTP 200、3 个字段)
+06:12:48 OK   乙：GET /v1/info —— 新旧状态码一样、错误码一样，旧代理应答里的字段新代理都有  (旧 HTTP 200、13 个字段；新 HTTP 200、13 个字段)
+06:12:48 OK   乙：GET /v1/status —— 新旧状态码一样、错误码一样，旧代理应答里的字段新代理都有  (旧 HTTP 200、123 个字段；新 HTTP 200、151 个字段；新代理多出的字段：jobs_summary.done_24h,jobs_summary.done_24h.failed,jobs_summary.done_24h.ok,jobs_summary.recent,jobs_summary.recent[].at,jobs_summary.recent[].dbnum,jobs_summary.recent[].end_sesno,jobs_summary.recent[].intent,jobs_summary.recent[].ms,jobs_summary.recent[].note 等 28 个)
+06:12:48 OK   乙：GET /v1/status?summary=1 —— 新旧状态码一样、错误码一样，旧代理应答里的字段新代理都有  (旧 HTTP 200、20 个字段；新 HTTP 200、20 个字段)
+06:12:48 OK   乙：GET /v1/config —— 新旧状态码一样、错误码一样，旧代理应答里的字段新代理都有  (旧 HTTP 200、37 个字段；新 HTTP 200、37 个字段)
+06:12:48 OK   乙：GET /v1/jobs —— 新旧状态码一样、错误码一样，旧代理应答里的字段新代理都有  (旧 HTTP 200、27 个字段；新 HTTP 200、27 个字段)
+06:12:48 OK   乙：GET /v1/services/versions —— 新旧状态码一样、错误码一样，旧代理应答里的字段新代理都有  (旧 HTTP 200、26 个字段；新 HTTP 200、26 个字段)
+06:12:48 OK   乙：GET /v1/logs?source=backend —— 新旧状态码一样、错误码一样，旧代理应答里的字段新代理都有  (旧 HTTP 200、17 个字段；新 HTTP 200、17 个字段)
+06:12:48 ---- 乙：改端口的请求用的是旧代理自己报的那组端口（5391/5392/5393/5394，模拟数据，值不变）
+06:12:48 OK   乙：服务在跑时 PUT /v1/config/services —— 新旧状态码一样、错误码一样，旧代理应答里的字段新代理都有  (旧 HTTP 409、5 个字段；新 HTTP 409、5 个字段；错误码 旧 services_running / 新 services_running)
+06:12:48 OK   乙：POST /v1/jobs 一个不认得的任务种类 —— 新旧状态码一样、错误码一样，旧代理应答里的字段新代理都有  (旧 HTTP 400、5 个字段；新 HTTP 400、5 个字段；错误码 旧 bad_request / 新 bad_request)
+06:12:48 OK   乙：该拒绝的两个写请求（服务在跑时改端口、不认得的任务种类）新旧两边都拒绝，状态码和错误码一样  (改端口：旧 HTTP 409 services_running / 新 HTTP 409 services_running；不认得的任务：旧 HTTP 400 bad_request / 新 HTTP 400 bad_request)
+06:12:49 OK   乙：POST /v1/jobs down（不加强制；收下时的应答） —— 新旧状态码一样、错误码一样，旧代理应答里的字段新代理都有  (旧 HTTP 202、27 个字段；新 HTTP 202、27 个字段)
+06:12:49 OK   乙：GET /v1/jobs/<编号>（不加强制的 down 做完以后） —— 新旧状态码一样、错误码一样，旧代理应答里的字段新代理都有  (旧 HTTP 200、26 个字段；新 HTTP 200、26 个字段)
+06:12:51 OK   乙：后端正忙时不加强制的 down：新旧两边都收下、都以退出码 6 结束（后端正在忙，什么都没停），四个服务都还在跑  (旧：HTTP 202，任务 down done exit=6，database=ok backend=ok rs_server=ok frontend=ok；新：HTTP 202，任务 down done exit=6，database=ok backend=ok rs_server=ok frontend=ok)
+06:12:58 OK   乙：POST /v1/jobs down（加强制；收下时的应答） —— 新旧状态码一样、错误码一样，旧代理应答里的字段新代理都有  (旧 HTTP 202、27 个字段；新 HTTP 202、27 个字段)
+06:12:58 OK   乙：GET /v1/jobs/<编号>（加强制的 down 做完以后） —— 新旧状态码一样、错误码一样，旧代理应答里的字段新代理都有  (旧 HTTP 200、26 个字段；新 HTTP 200、26 个字段)
+06:12:58 OK   乙：加强制的 down：新旧两边都收下、都做完，四个服务都停了  (旧：HTTP 202，任务 down done exit=0，database=stopped backend=stopped rs_server=stopped frontend=stopped；新：HTTP 202，任务 down done exit=0，database=stopped backend=stopped rs_server=stopped frontend=stopped)
+06:12:58 OK   乙：服务停着时 PUT /v1/config/services（端口值不变） —— 新旧状态码一样、错误码一样，旧代理应答里的字段新代理都有  (旧 HTTP 200、3 个字段；新 HTTP 200、3 个字段)
+06:12:58 OK   乙：服务停着时改端口（值不变）：新旧两边都收下  (旧 HTTP 200  / 新 HTTP 200 )
+06:12:58 OK   乙：改过以后 GET /v1/config —— 新旧状态码一样、错误码一样，旧代理应答里的字段新代理都有  (旧 HTTP 200、37 个字段；新 HTTP 200、37 个字段)
+06:13:16 OK   乙：POST /v1/jobs up（收下时的应答） —— 新旧状态码一样、错误码一样，旧代理应答里的字段新代理都有  (旧 HTTP 202、26 个字段；新 HTTP 202、26 个字段)
+06:13:16 OK   乙：GET /v1/jobs/<编号>（up 做完以后） —— 新旧状态码一样、错误码一样，旧代理应答里的字段新代理都有  (旧 HTTP 200、25 个字段；新 HTTP 200、25 个字段)
+06:13:16 OK   乙：停着的时候 up：新旧两边都收下、都做完，四个服务都正常  (旧：HTTP 202，任务 up done exit=0，database=ok backend=ok rs_server=ok frontend=ok；新：HTTP 202，任务 up done exit=0，database=ok backend=ok rs_server=ok frontend=ok)
+06:13:16 OK   乙：启停以后 GET /v1/jobs —— 新旧状态码一样、错误码一样，旧代理应答里的字段新代理都有  (旧 HTTP 200、27 个字段；新 HTTP 200、27 个字段)
+06:13:16 OK   乙：启停以后 GET /v1/status —— 新旧状态码一样、错误码一样，旧代理应答里的字段新代理都有  (旧 HTTP 200、117 个字段；新 HTTP 200、137 个字段；新代理多出的字段：jobs_summary.done_24h,jobs_summary.done_24h.failed,jobs_summary.done_24h.ok,jobs_summary.recent,jobs_summary.recent[].at,jobs_summary.recent[].dbnum,jobs_summary.recent[].end_sesno,jobs_summary.recent[].intent,jobs_summary.recent[].ms,jobs_summary.recent[].note 等 20 个)
+06:13:16 ---- 乙（记一笔）：新代理多出来的站点清单接口 GET /v1/sites：旧 HTTP 404，新 HTTP 200（1 条）
+06:13:22 OK   收尾：两个模拟代理都停了，18744、18741 不再有东西在听  (旧版代理（包里自带） pid 37076：停了；新代理（我编的） pid 27484：停了)
+06:13:25 OK   SC-5 这一步之后（我那三个站点）：站点清单、登记表、sites 文件夹、安装根里的条目都和之前一样  (清单 AvevaMarineSample|configured|8409/8422/9498/3500 ; AvevaPlantSample|configured|8509/8522/9598/3600 ; ZDJ|configured|8609/8622/9698/3700；登记表 053FF7297135 -> 053FF7297135；sites\ 里：AvevaPlantSample,sites.toml,ZDJ)
+06:13:25 OK   SC-5 这一步之后（我那三个站点）：A（默认站点 AvevaMarineSample） 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=2C1AE0F91D55 work\backend\DbOption.toml=8334E092C7B9 work\rs-server\DbOption.toml=CDAE5F29BAD4；481 个文件)
+06:13:25 OK   SC-5 这一步之后（我那三个站点）：A（默认站点 AvevaMarineSample） 的四个服务状态和进程号没变  (database=ok/pid59148/:8409 backend=ok/pid22124/:8422 rs_server=ok/pid28140/:9498 frontend=ok/pid29360/:3500)
+06:13:25 OK   SC-5 这一步之后（我那三个站点）：A（默认站点 AvevaMarineSample） 的任务表没有多出任务  (6 -> 6 条)
+06:13:25 OK   SC-5 这一步之后（我那三个站点）：「AvevaPlantSample」 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=E20093082990 work\backend\DbOption.toml=ED00E6EF277B work\rs-server\DbOption.toml=3938B7139428；480 个文件)
+06:13:25 OK   SC-5 这一步之后（我那三个站点）：「AvevaPlantSample」 的四个服务状态和进程号没变  (database=ok/pid56228/:8509 backend=ok/pid58304/:8522 rs_server=ok/pid35624/:9598 frontend=ok/pid31800/:3600)
+06:13:25 OK   SC-5 这一步之后（我那三个站点）：「AvevaPlantSample」 的任务表没有多出任务  (3 -> 3 条)
+06:13:25 OK   SC-5 这一步之后（我那三个站点）：「ZDJ」 的三份配置和配置、程序文件一个都没变（逐个比 sha256）  (stack.toml=EA27A82AE476 work\backend\DbOption.toml=69DC88258F27 work\rs-server\DbOption.toml=0B5B73AE399A；480 个文件)
+06:13:25 OK   SC-5 这一步之后（我那三个站点）：「ZDJ」 的四个服务状态和进程号没变  (database=ok/pid57896/:8609 backend=ok/pid36884/:8622 rs_server=ok/pid41700/:9698 frontend=ok/pid42004/:3700)
+06:13:25 OK   SC-5 这一步之后（我那三个站点）：「ZDJ」 的任务表没有多出任务  (3 -> 3 条)
+06:13:25 ---- SC-5 这一步完：全部相符
+06:13:53 ---- ===== 收尾：经面板停掉三个站点，停面板代理和无头浏览器，核对端口都空了（这一步不删文件） =====
+06:14:52 ---- 收尾前：站点清单 AvevaMarineSample|configured|8409/8422/9498/3500 ; AvevaPlantSample|configured|8509/8522/9598/3600 ; ZDJ|configured|8609/8622/9698/3700；登记表 053FF7297135；程序文件在我这个文件夹里、正在跑的进程：aios-database.exe×3、chrome.exe×8、deploy-dash-agent.exe×1、nginx.exe×6、rs-server.exe×3、surreal.exe×3，共 24 个
+06:14:52 ---- 收尾前 A（默认站点 AvevaMarineSample）：stack.toml=2C1AE0F91D55 work\backend\DbOption.toml=8334E092C7B9 work\rs-server\DbOption.toml=CDAE5F29BAD4；481 个文件；任务表 6 条；database=ok/pid59148/:8409 backend=ok/pid22124/:8422 rs_server=ok/pid28140/:9498 frontend=ok/pid29360/:3500
+06:14:52 ---- 收尾前 「AvevaPlantSample」：stack.toml=E20093082990 work\backend\DbOption.toml=ED00E6EF277B work\rs-server\DbOption.toml=3938B7139428；480 个文件；任务表 3 条；database=ok/pid56228/:8509 backend=ok/pid58304/:8522 rs_server=ok/pid35624/:9598 frontend=ok/pid31800/:3600
+06:14:52 ---- 收尾前 「ZDJ」：stack.toml=EA27A82AE476 work\backend\DbOption.toml=69DC88258F27 work\rs-server\DbOption.toml=0B5B73AE399A；480 个文件；任务表 3 条；database=ok/pid57896/:8609 backend=ok/pid36884/:8622 rs_server=ok/pid41700/:9698 frontend=ok/pid42004/:3700
+06:15:37 OK   停 「ZDJ」：down 任务做完，它的四个服务都停了  (HTTP 202，任务 4：done exit=0；database=stopped/pid0/:8609 backend=stopped/pid0/:8622 rs_server=stopped/pid0/:9698 frontend=stopped/pid0/:3700 )
+06:16:11 OK   停 「AvevaPlantSample」：down 任务做完，它的四个服务都停了  (HTTP 202，任务 4：done exit=0；database=stopped/pid0/:8509 backend=stopped/pid0/:8522 rs_server=stopped/pid0/:9598 frontend=stopped/pid0/:3600 )
+06:16:44 OK   停 A（默认站点 AvevaMarineSample）：down 任务做完，它的四个服务都停了  (HTTP 202，任务 7：done exit=0；database=stopped/pid0/:8409 backend=stopped/pid0/:8422 rs_server=stopped/pid0/:9498 frontend=stopped/pid0/:3500 )
+06:16:49 OK   停了以后：登记表、sites 文件夹、安装根里的条目都没变，三个站点都还在清单里  (清单 AvevaMarineSample|configured|8409/8422/9498/3500 ; AvevaPlantSample|configured|8509/8522/9598/3600 ; ZDJ|configured|8609/8622/9698/3700；登记表 053FF7297135 -> 053FF7297135；sites\ 里：AvevaPlantSample,sites.toml,ZDJ)
+06:16:49 OK   停了以后：A（默认站点 AvevaMarineSample） 的三份配置和配置、程序文件一个都没变（逐个比 sha256），四个服务都是停的，任务表只多了这一条停的任务  (stack.toml=2C1AE0F91D55 work\backend\DbOption.toml=8334E092C7B9 work\rs-server\DbOption.toml=CDAE5F29BAD4；481 个文件；任务 6 -> 7 条；database=stopped/pid0/:8409 backend=stopped/pid0/:8422 rs_server=stopped/pid0/:9498 frontend=stopped/pid0/:3500)
+06:16:49 OK   停了以后：「AvevaPlantSample」 的三份配置和配置、程序文件一个都没变（逐个比 sha256），四个服务都是停的，任务表只多了这一条停的任务  (stack.toml=E20093082990 work\backend\DbOption.toml=ED00E6EF277B work\rs-server\DbOption.toml=3938B7139428；480 个文件；任务 3 -> 4 条；database=stopped/pid0/:8509 backend=stopped/pid0/:8522 rs_server=stopped/pid0/:9598 frontend=stopped/pid0/:3600)
+06:16:49 OK   停了以后：「ZDJ」 的三份配置和配置、程序文件一个都没变（逐个比 sha256），四个服务都是停的，任务表只多了这一条停的任务  (stack.toml=EA27A82AE476 work\backend\DbOption.toml=69DC88258F27 work\rs-server\DbOption.toml=0B5B73AE399A；480 个文件；任务 3 -> 4 条；database=stopped/pid0/:8609 backend=stopped/pid0/:8622 rs_server=stopped/pid0/:9698 frontend=stopped/pid0/:3700)
+06:17:09 OK   停了以后：三个站点的 12 个服务端口都没有东西在听，原来那 12 个服务进程都不在了  (端口 8409,8422,9498,3500,8509,8522,9598,3600,8609,8622,9698,3700；原来的进程号 59148,22124,28140,29360,56228,58304,35624,31800,57896,36884,41700,42004)
+06:17:16 OK   收尾：面板代理停了，无头浏览器退了  (面板代理 pid 16052；浏览器 8 个进程)
+06:17:40 OK   收尾：我用过的 17 个端口都没有东西在听  (端口 18741,18742,18743,18744,19341,8409,8422,9498,3500,8509,8522,9598,3600,8609,8622,9698,3700)
+06:17:40 OK   收尾：程序文件在我这个验收文件夹里的进程一个都没有了，用我那份资料夹起的浏览器也都退了  (收尾前：aios-database.exe×3、chrome.exe×8、deploy-dash-agent.exe×1、nginx.exe×6、rs-server.exe×3、surreal.exe×3，共 24 个；现在：没有)
+06:18:10 ---- 这台机器上别的安装用的端口里正在听的：收尾前 3101,8010,8023,8600,8601,9099；收尾后 3101,8010,8023,8600,8601,9099；前后一样
+06:18:10 ---- 收尾这一步完：全部相符；这一步没有删任何文件
+06:19:08 ---- ===== 写库的锁（前面的阶段留给真机验收的那一条）：三个站点各用各的锁文件（只读核对） =====
+06:19:08 OK   三个站点的配置（stack.toml、包里的缺省配置、两份生成的 DbOption.toml）里都没有另指锁目录（AIOS_WRITER_LOCK_DIR），用的是机器级的缺省目录  (另指了的：都没有)
+06:19:08 ---- 缺省锁目录 %LOCALAPPDATA%\gen-model\writer-locks 里现在有 135 个文件（这台机器上所有安装共用这个目录）
+06:19:08 ---- 其中正被别的后端持着、读不了的 1 个（别的安装的，没动）；持有者的运行目录在我这个验收文件夹里的 3 个
+06:19:08 ----   我的锁文件 AvevaPlantSample-aabf8e929e0771178012ddd67b7ae91f.writer.lock（最后写入 05:47:54）：endpoint=127.0.0.1:8509 namespace=2101 database=AvevaPlantSample holder=gen-model project=AvevaPlantSample run_dir=D:\work\plant-code\old\gen-model-042-t022\sandbox\sites\AvevaPlantSample\work\backend pid=58304 started_at=2026-11-20T05:47:54.851129900+08:00
+06:19:08 ----   我的锁文件 AvevaMarineSample-173ede8fa9f879906d0d460a39da8b2b.writer.lock（最后写入 05:50:09）：endpoint=127.0.0.1:8409 namespace=1516 database=AvevaMarineSample holder=gen-model project=AvevaMarineSample run_dir=D:\work\plant-code\old\gen-model-042-t022\sandbox\work\backend pid=22124 started_at=2026-11-20T05:50:09.185466700+08:00
+06:19:08 ----   我的锁文件 ZDJ-a758b37afa02952c7a2663662bb7ff6e.writer.lock（最后写入 05:54:46）：endpoint=127.0.0.1:8609 namespace=2102 database=ZDJ holder=gen-model project=ZDJ run_dir=D:\work\plant-code\old\gen-model-042-t022\sandbox\sites\ZDJ\work\backend pid=36884 started_at=2026-11-20T05:54:46.848955100+08:00
+06:19:08 OK   我这三个站点的后端各留下一个自己的锁文件，文件名三个都不一样（锁按「数据库地址和端口 + 命名空间 + 工程名」认，三个站点的数据库端口和工程名都不同）  (锁文件：AvevaPlantSample-aabf8e929e0771178012ddd67b7ae91f.writer.lock、AvevaMarineSample-173ede8fa9f879906d0d460a39da8b2b.writer.lock、ZDJ-a758b37afa02952c7a2663662bb7ff6e.writer.lock)
+06:25:39 ---- ===== 补验：默认站点的工程名不再是样例名以后就锁上（接口、设置页），再改名被拒绝 =====
+06:25:47 ---- 面板代理重新起来了（pid 62324，127.0.0.1:18743），无头浏览器也起来了；三个站点的服务都不起
+06:25:50 OK   补验的起点：三个站点都停着；默认站点的工程名还是包里缺省配置带的样例名，接口报它的工程名没锁  (包里的样例名 AvevaMarineSample；默认站点工程 AvevaMarineSample / 代号 1516；project_name_locked=False；清单 AvevaMarineSample|configured|8409/8422/9498/3500 ; AvevaPlantSample|configured|8509/8522/9598/3600 ; ZDJ|configured|8609/8622/9698/3700)
+06:25:51 ---- 换上的工程：TEST（代号 TES，MDB COMP）；E3D 根目录里认得出的工程 7 个，我的三个站点用着 AvevaMarineSample、AvevaPlantSample、ZDJ（代号 1516、2101、2102）
+06:25:51 FAIL 默认站点（工程名还是样例名、没锁）换工程：请求被收下（202），configure 任务跑完了  (HTTP 400 bad_request；任务 （没有）)
+06:25:51 ---- 补验中途停下：换工程的请求没被收下（code 要是整数），后面的核对做不了（81 行）
+06:26:23 OK   补验做完：面板代理和无头浏览器又停了，我用过的 17 个端口都没有东西在听，程序文件在我这个文件夹里的进程一个都没有  (面板代理 pid 62324；浏览器 10 个进程；还在听的端口：没有；还在的进程：没有)
+06:26:23 ---- 补验这一步完：有不符或中途停下
+06:28:09 ---- 上面 06:25:51 那条 FAIL 是我的脚本自己的错，不是被验的东西有问题：/v1/e3d/projects 里每个工程的 code 是三位字母的工程代码（TEST 是 TES），不是配置里那个整数的工程代号；我把它当成工程代号填进了请求，代理按规矩回 400（code 要是整数）。第 1 步里那条「工程代号和预计的一样」的 FAIL 是同一个误会。
+06:28:09 ---- 这次被拒绝的请求什么都没写：下面重做时的起点核对会再对一遍默认站点的工程名和锁的状态。那一轮里起的面板代理和无头浏览器已经停了（上面 06:26:23 那条）。
+06:28:09 ---- 改法：工程按名字挑，工程代号用一个没被占用的整数（2103）。下面重做。
+06:28:13 ---- ===== 补验（重做）：默认站点的工程名不再是样例名以后就锁上（接口、设置页），再改名被拒绝 =====
+06:28:21 ---- 面板代理重新起来了（pid 55080，127.0.0.1:18743），无头浏览器也起来了；三个站点的服务都不起
+06:28:25 OK   补验的起点：三个站点都停着；默认站点的工程名还是包里缺省配置带的样例名，接口报它的工程名没锁  (包里的样例名 AvevaMarineSample；默认站点工程 AvevaMarineSample / 代号 1516；project_name_locked=False；三份配置 stack.toml=2C1AE0F91D55 work\backend\DbOption.toml=8334E092C7B9 work\rs-server\DbOption.toml=CDAE5F29BAD4；清单 AvevaMarineSample|configured|8409/8422/9498/3500 ; AvevaPlantSample|configured|8509/8522/9598/3600 ; ZDJ|configured|8609/8622/9698/3700)
+06:28:25 ---- 换上的工程：TEST（E3D 里的三位工程代码 TES；工程代号用没被占用的 2103；MDB COMP）。E3D 根目录里认得出的工程 7 个，我的三个站点用着 AvevaMarineSample、AvevaPlantSample、ZDJ（工程代号 1516、2101、2102）
+06:28:29 OK   默认站点（工程名还是样例名、没锁）换工程：请求被收下（202），configure 任务跑完了  (HTTP 202 ；任务 #8 configure done exit=0)
+06:28:30 OK   换了以后：默认站点的工程名、工程代号是新的，站点清单里默认站点的名字跟着变了；接口报它的工程名锁上了（project_name_locked）  (工程 TEST / 代号 2103；清单里默认站点叫 TEST（等了 1 秒）；project_name_locked=True；stack.toml 2C1AE0F91D55 -> F7A0DB33D29D)
+06:28:33 OK   换了以后：登记表和 sites 文件夹里的条目没变  (登记表 053FF7297135 -> 053FF7297135；sites\ 里：AvevaPlantSample,sites.toml,ZDJ)
+06:28:33 OK   换了以后：「AvevaPlantSample」 的三份配置和配置、程序文件一个都没变（逐个比 sha256），任务表没有多出任务  (stack.toml=E20093082990 work\backend\DbOption.toml=ED00E6EF277B work\rs-server\DbOption.toml=3938B7139428；480 个文件；任务 4 -> 4 条)
+06:28:33 OK   换了以后：「ZDJ」 的三份配置和配置、程序文件一个都没变（逐个比 sha256），任务表没有多出任务  (stack.toml=EA27A82AE476 work\backend\DbOption.toml=69DC88258F27 work\rs-server\DbOption.toml=0B5B73AE399A；480 个文件；任务 4 -> 4 条)
+06:28:33 ---- 默认站点自己变了的文件（配置和程序文件里）：stack.toml,stack.toml.bak,work\backend\DbOption.toml,work\rs-server\DbOption.toml；之前 stack.toml=2C1AE0F91D55 work\backend\DbOption.toml=8334E092C7B9 work\rs-server\DbOption.toml=CDAE5F29BAD4；现在 stack.toml=F7A0DB33D29D work\backend\DbOption.toml=9F31F16F3F05 work\rs-server\DbOption.toml=A60F80E7742D；文件 481 -> 481 个；四个服务 database=stopped/pid0/:8409 backend=stopped/pid0/:8422 rs_server=stopped/pid0/:9498 frontend=stopped/pid0/:3500
+06:28:33 OK   锁上以后再换名字：被拒绝，409 site_name_readonly；stack.toml 一个字节没变，任务表没有多出任务  (改回 AvevaMarineSample → HTTP 409 site_name_readonly；换成 SCB → HTTP 409 site_name_readonly；stack.toml F7A0DB33D29D -> F7A0DB33D29D；任务 8 -> 8 条)
+06:28:33 ---- 拒绝时给的说明：这个站点的工程名是「TEST」，建好之后不能改（站点的名字就是工程名）。要用别的工程，请新建一个站点
+06:28:38 ---- 名字原样带回来再保存一次（锁的只是名字）：HTTP 202 ；任务 #9 configure done exit=0
+06:28:46 ---- 页面：装页面小工具: 装好了
+06:28:46 OK   页面：打开面板：侧栏列着 3 个站点，默认站点那一行现在叫 TEST、标着「默认」  ({"sidebar":["TEST（默认） 已停止","AvevaPlantSample 0/4","ZDJ 0/4"],"select":["TEST（默认）","AvevaPlantSample","ZDJ"],"looking":"（默认站点）"})
+06:28:46 OK   页面：默认站点（工程名现在是 TEST，不再是样例名）的设置页：工程名称只读，写明建好以后不能改；工程代号是换上的那个工程的，四个端口没变；页面没有发写请求  ({"target":"当前面板 (127.0.0.1:18743) · 站点 TEST","name":"TEST","readOnly":true,"nameMsg":"站点的名字就是工程名，建好以后不能改。要用别的工程，请新建一个站点。","code":"2103","mdb":"COMP","ports":"8409/8422/9498/3500","writes":[]})
+06:28:46 OK   页面：这一段没有未捕获的脚本异常  (0 个未捕获异常)
+06:28:46 ---- 页面这一段（lock）：== 3/3 通过，退出码 0
+06:28:46 OK   设置页这一段走完，每一条都相符  (退出码 0；截图 out\shots\lock-config.png)
+06:29:13 OK   补验做完：面板代理和无头浏览器又停了，我用过的 17 个端口都没有东西在听，程序文件在我这个文件夹里的进程一个都没有  (面板代理 pid 55080；浏览器 10 个进程；还在听的端口：没有；还在的进程：没有)
+06:29:13 ---- 补验这一步完：全部相符
+06:31:36 ---- ===== 清理：删掉我这份沙盒 =====
+06:31:38 OK   清理前：我用过的 17 个端口都没有东西在听，程序文件在我这个文件夹里的进程一个都没有  (还在听的端口：没有；还在的进程：没有)
+06:31:39 ---- 要删：安装根 sandbox\（三个站点）：D:\work\plant-code\old\gen-model-042-t022\sandbox，2529 个文件，2327.6 MB；里面的链接（重解析点）0 个
+06:31:39 ---- 要删：模拟根 old\（旧版代理、新版代理的模拟环境）：D:\work\plant-code\old\gen-model-042-t022\old，55 个文件，0.6 MB；里面的链接（重解析点）0 个
+06:31:39 ---- 要删：无头浏览器的 profile（存着面板令牌）：D:\work\plant-code\old\gen-model-042-t022\out\chrome-profile，645 个文件，156.5 MB；里面的链接（重解析点）0 个
+06:31:39 ---- 默认站点 stack.toml 里各节的 name：[project] name = TEST；[stack] name = AvevaMarineSample
+06:31:39 ---- 机器级锁目录 %LOCALAPPDATA%\gen-model\writer-locks 里共 135 个锁文件；run_dir 在我这个文件夹里的 3 个：AvevaMarineSample-173ede8fa9f879906d0d460a39da8b2b.writer.lock、AvevaPlantSample-aabf8e929e0771178012ddd67b7ae91f.writer.lock、ZDJ-a758b37afa02952c7a2663662bb7ff6e.writer.lock
+06:31:39 OK   留下的文件（out\ 里的记录、脚本、输出，不含截图）里没有令牌、口令、账号的明文  (用来搜的值：口令 1 个、令牌 3 个、账号 1 个（值不打印）；搜了 83 个文件；没有命中)
+06:31:39 OK   我那几个后端留下的写者锁文件删掉了，锁目录里别人的锁文件一个都没少  (删了 3 个；锁目录 135 -> 132 个；别人的 132 个里少了 0 个)
+06:31:40 OK   删掉 安装根 sandbox\（三个站点）  (D:\work\plant-code\old\gen-model-042-t022\sandbox；原来 2529 个文件 2327.6 MB)
+06:31:40 OK   删掉 模拟根 old\（旧版代理、新版代理的模拟环境）  (D:\work\plant-code\old\gen-model-042-t022\old；原来 55 个文件 0.6 MB)
+06:31:41 OK   删掉 无头浏览器的 profile（存着面板令牌）  (D:\work\plant-code\old\gen-model-042-t022\out\chrome-profile；原来 645 个文件 156.5 MB)
+06:31:41 OK   清理后：我这个文件夹里只剩 agent 和 out，没有令牌文件  (剩下：agent、out；out\ 112 个文件 4 MB；agent\ 2 个文件 7 MB；令牌文件 0 个)
+06:31:42 OK   清理后：我用过的端口还是都空着，没有我的进程  (这台机器上别的安装在听的端口（只看不碰）：3101,8010,8023,8600,8601,9099)
+06:31:42 ---- 清理完：三个文件夹原来合计 2484.7 MB；D 盘空闲 31.6 GB -> 34 GB（这台机器上别的事也在用盘，这个数只作参考）；全部相符
+06:33:14 ---- 截图里删掉了五张设置页的（tour-13-config、tour-23-config、tour-33-config、old-03-config、lock-config）：设置页最上面那一屏带着数据库账号那一格，账号不留在文件里。这五处的证据以上面记录里从页面上读出来的值为准（工程名称只读与否、说明文字、工程代号、端口）。其余 25 张截图留在 out\shots。

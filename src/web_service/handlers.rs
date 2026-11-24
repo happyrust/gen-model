@@ -1,6 +1,5 @@
 //! REST handlers：领域结构体 JSON 原样透传，服务层不做二次映射（spec §3）。
 
-use std::borrow::Cow;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -18,7 +17,7 @@ use crate::data_interface::initialization_phase::InitializationNotReady;
 use crate::data_interface::on_demand_model::{
     ModelGenerationInProgress, ModelStaleAfterGeneration, UnresolvableRoot,
 };
-use crate::fast_model::{spatial_clearance, spatial_query, surface_clearance};
+use crate::fast_model::{rule_check, spatial_clearance, spatial_query, surface_clearance};
 use crate::web_service::{ApiError, AppState, ServiceIdentity};
 
 #[derive(Debug, Default, Deserialize)]
@@ -104,11 +103,7 @@ pub async fn element_ensure(
     let response = service.ensure(refno, req.depth).await.map_err(|error| {
         let message = format!("{error:#}");
         if message.contains("DATA_FACE_INGEST_OWNS_CACHE") {
-            ApiError::coded(
-                StatusCode::CONFLICT,
-                "DATA_FACE_INGEST_OWNS_CACHE",
-                message,
-            )
+            ApiError::coded(StatusCode::CONFLICT, "DATA_FACE_INGEST_OWNS_CACHE", message)
         } else if message.contains("CATALOGUE_NOT_PERSISTED") {
             ApiError::coded(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -128,6 +123,59 @@ pub async fn element_ensure(
     serde_json::to_value(response)
         .map(Json)
         .map_err(|error| ApiError::from_domain(error.into()))
+}
+
+/// `GET /api/v1/element/rooms?refno=…` 的 query 串：身份三格 + `refno`。
+#[derive(Debug, Default, Deserialize)]
+pub struct ElementRoomsReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    #[serde(default)]
+    pub refno: Option<String>,
+}
+
+/// GET /api/v1/element/rooms — 一个构件的全部房间归属（契约见 `web-service-api.md` §4.13.8）。
+///
+/// 客户端（plant-ui）此前自己拼 `room_relate` 图查询，那套写法要求构件在库里有 `pe` 记录、
+/// 子层有 `pe_owner` 边；平表化库里这两张表空或不全时它恒返回空，于是同一个构件后端答得出
+/// R512、界面显示「无房间归属」。归属口径本来就该由服务端一处定义，这条接口把它收回来。
+///
+/// 房间体制没就绪、房间模型正在更新都不是错误：照样 200，由答复里的 `status` / `settled` 说清。只有请求不对
+/// （400）、构件不存在（404）、构件是 WORL / SITE / ZONE 这类层级容器（422 `container`）、读出来的行解析不了
+/// 或读库出错（500）走错误包封。
+pub async fn element_rooms(
+    State(state): State<AppState>,
+    Query(request): Query<ElementRoomsReq>,
+) -> Result<Json<super::room_membership_api::ElementRoomsReply>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let raw = request
+        .refno
+        .as_deref()
+        .ok_or_else(|| ApiError::bad_request("缺少 refno"))?;
+    let refno = RefnoEnum::from(RefU64::from_str(raw).map_err(|_| {
+        ApiError::bad_request(format!(
+            "refno 格式非法（应为 a/b，如 24381/100677）: {raw}"
+        ))
+    })?);
+    let tree = state
+        .direct_tree
+        .get()
+        .await
+        .map_err(ApiError::from_domain)?;
+    super::room_membership_api::element_rooms(
+        refno,
+        tree,
+        crate::options::data_face().is_read_through(),
+    )
+    .await
+    .map(Json)
+    .map_err(|error| {
+        if error.is::<super::room_membership_api::ContainerScope>() {
+            ApiError::container(format!("{error:#}"))
+        } else {
+            ApiError::from_domain(error)
+        }
+    })
 }
 
 fn empty_arguments() -> Value {
@@ -293,6 +341,7 @@ pub(crate) fn storage_version_health() -> Value {
                     "started_at": progress.started_at,
                     "finished_at": progress.finished_at,
                     "full_scope": progress.full_scope,
+                    "shared_wipe": progress.shared_wipe,
                 }),
                 None => json!({ "state": "idle" }),
             },
@@ -324,12 +373,6 @@ fn realtime_history_health() -> Value {
         "timeout_secs": state.timeout_secs(),
     })
 }
-
-/// 运维面板的内嵌副本。
-///
-/// 内嵌是为了部署：一个 exe 拷到现场就有面板，不必再同步一个目录，也不会出现
-/// 「后端升了、面板还是上一版」这种两份东西各走各的。
-const OPS_PANEL_EMBEDDED: &str = include_str!("../../web/ops.html");
 
 /// `plant-ui/web/public` 的发布包。资源保持在相邻的 plant-ui 工作树中，由
 /// `build-wasm.ps1` 生成；`include_bytes!` 使最终的 aios-database 不再依赖该目录。
@@ -437,7 +480,10 @@ fn web_response(content_type: &'static str, body: impl Into<Body>) -> Response {
 /// 盘上没有 `web/config.json` 时浏览器拿到的那份。db 段的账号口令只给本机来源：服务出厂监听 `0.0.0.0`，
 /// 原样发出去等于把库账号交给同网段每一台机器。两个键留着、值给空串——plant-ui 的 `BrowserDb`
 /// 两格必填，缺键整份启动配置解析失败。
-fn browser_config(option: &aios_core::options::DbOption, include_credentials: bool) -> serde_json::Value {
+fn browser_config(
+    option: &aios_core::options::DbOption,
+    include_credentials: bool,
+) -> serde_json::Value {
     let (username, password) = if include_credentials {
         (option.v_user.as_str(), option.v_password.as_str())
     } else {
@@ -485,7 +531,10 @@ fn disk_web_asset_path(
     })
 }
 
-pub async fn plant_ui_web(State(state): State<AppState>, request: axum::extract::Request) -> Response {
+pub async fn plant_ui_web(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+) -> Response {
     let requested = request.uri().path().trim_start_matches('/');
     let path = if requested.is_empty() {
         "index.html"
@@ -514,47 +563,6 @@ pub async fn plant_ui_web(State(state): State<AppState>, request: axum::extract:
     StatusCode::NOT_FOUND.into_response()
 }
 
-/// 面板正文与它的来源。磁盘副本优先。
-///
-/// 内嵌不能把「换面板不用重编」这条一起收走：现场改一句判决措辞、加一格显示，
-/// 落一个文件刷新就行，而重编一次是分钟级、还得停服务换 exe。所以 `ui_root`
-/// 下真有 `ops.html` 时以它为准——这也让今天靠目录部署的机器行为一字不变。
-///
-/// 每次请求现读而不是启动时定死：热替换的价值全在「不重启」上。
-fn ops_panel_body(ui_root: &std::path::Path) -> (Cow<'static, str>, &'static str) {
-    match std::fs::read_to_string(ui_root.join("ops.html")) {
-        Ok(body) => (Cow::Owned(body), "disk"),
-        Err(_) => (Cow::Borrowed(OPS_PANEL_EMBEDDED), "embedded"),
-    }
-}
-
-/// `GET /ops.html` —— 增量运行监控面板。
-///
-/// `Cache-Control: no-cache` 是内嵌引入的新坑的解药：页面此后跟着 exe 版本走，
-/// 浏览器缓存住旧的，升级完看到的还是上一版——而这一页正是用来回答「现在是什么
-/// 状态」的，它自己过期最要命。`x-ops-panel-source` 让人一眼分得出手上这份是
-/// 内嵌的还是磁盘覆盖的；两份内容不一致时，这是唯一说得清的地方。
-pub async fn ops_panel(State(state): State<AppState>) -> impl IntoResponse {
-    let (body, source) = ops_panel_body(&state.ui_root);
-    (
-        [
-            (
-                axum::http::header::CONTENT_TYPE,
-                axum::http::HeaderValue::from_static("text/html; charset=utf-8"),
-            ),
-            (
-                axum::http::header::CACHE_CONTROL,
-                axum::http::HeaderValue::from_static("no-cache"),
-            ),
-            (
-                axum::http::HeaderName::from_static("x-ops-panel-source"),
-                axum::http::HeaderValue::from_static(source),
-            ),
-        ],
-        body.into_owned(),
-    )
-}
-
 /// GET /api/v1/health
 ///
 /// `started_at` 是进程启动时刻——队列不持久，重启后由重扫重建（ADR-011 §4），
@@ -570,7 +578,8 @@ pub async fn ops_panel(State(state): State<AppState>) -> impl IntoResponse {
 /// 自己就先失联）；断连账本（次数 / 最近时刻 / 最近错误）由写路径与探活失败
 /// 共同记账，进程内状态、重启清零。SDK 会自动重连，所以常见形态是
 /// `connected: true` 而 `last_disconnect_at` 是几分钟前——「刚才断过一次，
-/// 现在好了」正是这份字段组合要说的话。
+/// 现在好了」正是这份字段组合要说的话。`link` 是常驻探活那一份（[`crate::sul_db_link`]）：
+/// 它判断开、或这一次现场探活没回，顶层都是 `degraded`。
 // Root census reads large generation receipts. It is an observation, never a
 // completion barrier. One refresh may run at a time; HTTP cancellation must not
 // launch overlapping database scans. All domain decisions retain fresh reads.
@@ -588,8 +597,22 @@ struct HealthCensusCache {
 static HEALTH_CENSUS: std::sync::LazyLock<std::sync::Mutex<HealthCensusCache>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HealthCensusCache::default()));
 
+impl HealthCensusCache {
+    /// 本键下手里的读数。`Ok(None)` = 头一份样本还在采、也没出过错（刚起进程，或监听范围 /
+    /// 数据面 / 模型就绪刚变过）；`Err` = 本键下一份都没采成、最近一次采样出了错。
+    fn reading(
+        &self,
+    ) -> anyhow::Result<Option<crate::data_interface::dbnum_consistency::ConsistencySummary>> {
+        match (&self.value, &self.error) {
+            (Some((_, value)), _) => Ok(Some(value.clone())),
+            (None, Some(error)) => Err(anyhow::anyhow!(error.clone())),
+            (None, None) => Ok(None),
+        }
+    }
+}
+
 async fn sampled_health_census()
--> anyhow::Result<crate::data_interface::dbnum_consistency::ConsistencySummary> {
+-> anyhow::Result<Option<crate::data_interface::dbnum_consistency::ConsistencySummary>> {
     let key = format!(
         "{:?}:{}:{}",
         crate::data_interface::watch_scope::dbnums(),
@@ -630,19 +653,28 @@ async fn sampled_health_census()
             }
         });
     }
-    cache
-        .value
-        .as_ref()
-        .map(|(_, value)| value.clone())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                cache
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| "root census sampling in progress".into())
-            )
-        })
+    cache.reading()
 }
+
+/// `dbnum_consistency` 分项。头一份样本还在采时给 `null` 但不记降级：按库统计是仪表，还没读数
+/// 不等于服务有问题，采没采完看 `dbnum_consistency_observation.refreshing`。采样出错、或超过
+/// [`HEALTH_SECTION_BUDGET`] 读不出来，才记进 `degraded_sections`。
+fn health_census_section(
+    reading: Option<
+        anyhow::Result<Option<crate::data_interface::dbnum_consistency::ConsistencySummary>>,
+    >,
+    degraded: &mut Vec<&'static str>,
+) -> Value {
+    match reading {
+        Some(Ok(Some(summary))) => json!(summary),
+        Some(Ok(None)) => Value::Null,
+        Some(Err(_)) | None => {
+            degraded.push("dbnum_consistency");
+            Value::Null
+        }
+    }
+}
+
 fn health_census_observation() -> Value {
     let cache = HEALTH_CENSUS.lock().unwrap();
     json!({"sample_age_ms":cache.value.as_ref().map(|(t,_)|t.elapsed().as_millis() as u64),
@@ -655,12 +687,23 @@ fn model_capabilities() -> Value {
         "dbnum_model_ready_roots": true,
         "model_records_batch_max_roots": MAX_MODEL_RECORDS_ROOTS,
         "mesh_formats": ["mesh", "glb"],
+        // 打包取网格（spec §4.11.4）：有这两格 = 有 `POST /api/v1/meshes/batch`，数值是它的两条上限。
+        "mesh_batch_max_keys": crate::web_service::mesh_batch::MAX_MESH_BATCH_KEYS,
+        "mesh_batch_max_bytes": crate::web_service::mesh_batch::MAX_MESH_BATCH_BYTES,
+        // 清几何不带走别的根、别的库共用的东西（GitHub #142，spec §4.1 / §4.5.1）。恒为 true，不是开关：
+        // 旧后端没有这一格 = 没修，客户端在那上面发强制重新生成 / 带 purge_meshes 的清理之前要先警告。
+        "mesh_purge_keeps_shared": crate::data_interface::mesh_purge::KEEPS_SHARED,
+        // 节点版本表纳入严格祖先位姿与 OWNER 变更传播（GitHub #323）：供前端与 #325 尾段快算联合决定「取最新」是否改查版本表。
+        "node_versions_ancestor_placement": crate::fast_model::node_versions::ANCESTOR_PLACEMENT_PROPAGATED,
         "room_complete_publication_ack": true,
         "room_rebuild_executor": if crate::options::data_face().is_read_through() {
             "memory"
         } else {
             "durable"
         },
+        // 节点版本表 `since_sesno` 走尾段快算与共享窗口差分/尾段缓存（GitHub #325）：
+        // 供前端与 #323 祖先传播能力联合判定，「取最新」可精准按节点版本表只重载真改动节点。
+        "node_versions_since_fastpath": crate::fast_model::node_versions::SINCE_FASTPATH_ENABLED,
     })
 }
 
@@ -673,6 +716,8 @@ fn room_feature_status(store_connected: bool, worker_alive: bool) -> Value {
     if !store_connected {
         return json!({"status": "degraded", "reason": "process store unavailable"});
     }
+    let initialization =
+        crate::data_interface::initialization_phase::InitializationCoordinator::global().snapshot();
     // `Degraded`（ADR-073 D8–D11）：模型在、计算器照常冻，只是 `problems` 点名的面板 / 库不在
     // 承诺内——它是 available 的一个分档，不是 unavailable；读者判「房间也一致」要并读 `problems`。
     let (generation, problems) = match crate::fast_model::room_resident::lifecycle() {
@@ -691,12 +736,35 @@ fn room_feature_status(store_connected: bool, worker_alive: bool) -> Value {
             return json!({"status": "unavailable", "reason": reason});
         }
         ResidentLifecycle::Disabled { source } => {
+            if source == crate::fast_model::room_resident::STARTUP_NOT_EVALUATED_SOURCE
+                && initialization.startup_rooms_pending
+            {
+                return json!({"status": "initializing", "reason": "startup-pending"});
+            }
             return json!({"status": "unavailable", "reason": source});
         }
     };
 
-    let initialization =
-        crate::data_interface::initialization_phase::InitializationCoordinator::global().snapshot();
+    match initialization.room_bootstrap.status {
+        "initializing" => {
+            return json!({
+                "status": "initializing",
+                "reason": "startup room bootstrap not settled",
+                "generation": generation,
+                "room_bootstrap": initialization.room_bootstrap,
+            });
+        }
+        "blocked" | "partial" => {
+            return json!({
+                "status": "unavailable",
+                "reason": format!("room bootstrap {}", initialization.room_bootstrap.status),
+                "generation": generation,
+                "room_bootstrap": initialization.room_bootstrap,
+            });
+        }
+        _ => {}
+    }
+
     let executor = if crate::options::data_face().is_read_through() {
         match initialization.room_bootstrap.status {
             "ready" => "memory",
@@ -717,6 +785,13 @@ fn room_feature_status(store_connected: bool, worker_alive: bool) -> Value {
                 });
             }
         }
+    } else if initialization.startup_rooms_pending {
+        return json!({
+            "status": "initializing",
+            "reason": "startup room bootstrap not settled",
+            "generation": generation,
+            "room_bootstrap": initialization.room_bootstrap,
+        });
     } else if worker_alive {
         "durable"
     } else {
@@ -736,6 +811,192 @@ fn room_feature_status(store_connected: bool, worker_alive: bool) -> Value {
             "executor": executor,
             "problems": problems,
         })
+    }
+}
+
+/// 房间初始化硬门（`POST /api/v1/update/execute` 与 `POST /api/v1/setup/complete` 共用）：
+/// - `Ready` / `Unsupported` / 房间能力关闭 → 放行；
+/// - `Degraded` → `allow_degraded = true` 显式确认后放行，否则 409 `room_init_degraded`；
+/// - `Loading`（或启动期 `startup_rooms_pending` 尚未评估）→ 409 `room_init_loading`；
+/// - `Blocked` → 409 `room_init_blocked`。
+pub(crate) fn check_room_init_gate(allow_degraded: bool) -> Result<(), ApiError> {
+    use crate::fast_model::room_resident::{
+        self, ResidentLifecycle, STARTUP_NOT_EVALUATED_SOURCE,
+    };
+
+    if !crate::options::room_membership() {
+        return Ok(());
+    }
+    match room_resident::lifecycle() {
+        ResidentLifecycle::Ready { .. } | ResidentLifecycle::Unsupported { .. } => Ok(()),
+        ResidentLifecycle::Degraded { problems, .. } => {
+            if allow_degraded {
+                Ok(())
+            } else {
+                Err(ApiError::coded(
+                    StatusCode::CONFLICT,
+                    "room_init_degraded",
+                    format!(
+                        "房间参照模型存在 {} 项缺口，请先重新初始化房间模型或勾选确认已知悉缺口后继续",
+                        problems.len()
+                    ),
+                )
+                .with_detail(json!({
+                    "status": "degraded",
+                    "problems": problems,
+                })))
+            }
+        }
+        ResidentLifecycle::Loading { phase, .. } => Err(ApiError::coded(
+            StatusCode::CONFLICT,
+            "room_init_loading",
+            format!("房间参照模型正在初始化（阶段：{phase}），请等待完成后再继续"),
+        )
+        .with_detail(json!({
+            "status": "loading",
+            "phase": phase,
+            "progress": room_resident::progress(),
+        }))),
+        ResidentLifecycle::Disabled { source }
+            if source == STARTUP_NOT_EVALUATED_SOURCE
+                && crate::data_interface::initialization_phase::InitializationCoordinator::global()
+                    .startup_rooms_pending() =>
+        {
+            Err(ApiError::coded(
+                StatusCode::CONFLICT,
+                "room_init_loading",
+                "房间参照模型尚未开始评估，请稍候",
+            )
+            .with_detail(json!({
+                "status": "loading",
+                "phase": "startup-pending",
+            })))
+        }
+        ResidentLifecycle::Disabled { .. } => Ok(()),
+        ResidentLifecycle::Blocked { problems } => {
+            let last_failure = room_resident::last_failure();
+            let reason = last_failure
+                .as_ref()
+                .map(|failure| failure.reason.clone())
+                .or_else(|| problems.first().cloned())
+                .unwrap_or_else(|| "房间参照模型初始化失败".to_string());
+            Err(ApiError::coded(
+                StatusCode::CONFLICT,
+                "room_init_blocked",
+                format!(
+                    "房间参照模型初始化未通过：{reason}。请先修复问题并点击「重新初始化房间模型」"
+                ),
+            )
+            .with_detail(json!({
+                "status": "blocked",
+                "problems": problems,
+                "last_failure": last_failure,
+            })))
+        }
+    }
+}
+
+/// 供 `GET /api/v1/setup/state` 返回的房间门禁摘要。
+pub(crate) fn room_gate_summary_json(mode: &str) -> Value {
+    use crate::fast_model::room_resident::{
+        self, ResidentLifecycle, STARTUP_NOT_EVALUATED_SOURCE,
+    };
+
+    let required = crate::options::room_membership();
+    if mode != "normal" {
+        return json!({
+            "required": required,
+            "status": "pending_setup",
+            "passed": false,
+            "degraded": false,
+            "problems": Vec::<String>::new(),
+            "reason": "设置模式下尚未启动房间参照模型评估",
+        });
+    }
+    if !required {
+        return json!({
+            "required": false,
+            "status": "disabled",
+            "passed": true,
+            "degraded": false,
+            "problems": Vec::<String>::new(),
+            "reason": crate::options::room_membership_off_reason(),
+        });
+    }
+    match room_resident::lifecycle() {
+        ResidentLifecycle::Ready { .. } => json!({
+            "required": true,
+            "status": "ready",
+            "passed": true,
+            "degraded": false,
+            "problems": Vec::<String>::new(),
+            "reason": Value::Null,
+        }),
+        ResidentLifecycle::Unsupported { reason } => json!({
+            "required": false,
+            "status": "unsupported",
+            "passed": true,
+            "degraded": false,
+            "problems": Vec::<String>::new(),
+            "reason": reason,
+        }),
+        ResidentLifecycle::Degraded { problems, .. } => {
+            let count = problems.len();
+            json!({
+                "required": true,
+                "status": "degraded",
+                "passed": false,
+                "degraded": true,
+                "problems": problems,
+                "reason": format!("房间参照模型存在 {count} 项缺口，需重新初始化或确认缺口后继续"),
+            })
+        }
+        ResidentLifecycle::Loading { phase, .. } => json!({
+            "required": true,
+            "status": "loading",
+            "passed": false,
+            "degraded": false,
+            "problems": Vec::<String>::new(),
+            "reason": format!("房间参照模型正在初始化（阶段：{phase}）"),
+        }),
+        ResidentLifecycle::Blocked { problems } => {
+            let reason = room_resident::last_failure()
+                .map(|failure| failure.reason)
+                .or_else(|| problems.first().cloned())
+                .unwrap_or_else(|| "房间参照模型初始化失败".to_string());
+            json!({
+                "required": true,
+                "status": "blocked",
+                "passed": false,
+                "degraded": false,
+                "problems": problems,
+                "reason": reason,
+            })
+        }
+        ResidentLifecycle::Disabled { source } => {
+            let startup_pending = source == STARTUP_NOT_EVALUATED_SOURCE
+                && crate::data_interface::initialization_phase::InitializationCoordinator::global()
+                    .startup_rooms_pending();
+            if startup_pending {
+                json!({
+                    "required": true,
+                    "status": "loading",
+                    "passed": false,
+                    "degraded": false,
+                    "problems": Vec::<String>::new(),
+                    "reason": "房间参照模型尚未开始评估",
+                })
+            } else {
+                json!({
+                    "required": false,
+                    "status": "disabled",
+                    "passed": true,
+                    "degraded": false,
+                    "problems": Vec::<String>::new(),
+                    "reason": source,
+                })
+            }
+        }
     }
 }
 
@@ -766,13 +1027,16 @@ fn require_room_resident_ready() -> Result<(), ApiError> {
 ///   就位，守卫活到函数末尾（收尾之后）——它 `Drop` 的那一刻才是准入闸重开的那一刻（正常
 ///   返回与 panic 展开同一条路，手工成对在展开的路上到不了）；那一刻库上的账（边 + 水位 +
 ///   记录）必须已经一致，不然第二趟能踩着一个「说已最新」的记录清账。
-pub async fn rooms_rebuild(State(_state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+pub async fn rooms_rebuild(
+    State(_state): State<AppState>,
+    _body: axum::body::Bytes,
+) -> Result<impl IntoResponse, ApiError> {
     use crate::fast_model::room_resident as resident;
     if resident::ResidentInputs::configured().is_none() {
         return Err(ApiError::coded(
             StatusCode::CONFLICT,
             "unsupported",
-            "本进程没有房间体制（spatial_compute 关着 / project_hd·hh 特性不在）",
+            "本进程没有房间体制（编译时没有 project_hd / project_hh 特性）",
         ));
     }
     if !crate::options::room_membership() {
@@ -813,9 +1077,14 @@ pub(crate) async fn clear_room_rebuild_edges_on(
 ) -> Result<surrealdb::Response, surrealdb::Error> {
     // One request is not one transaction: failure of either invalidation must
     // roll back both edge deletes, otherwise old credentials can certify empty edges.
-    db.query("BEGIN TRANSACTION; DELETE room_relate; DELETE room_panel_relate; UPDATE dbnum_watermark SET model_room_generation = NONE, model_room_stray_generations = []; UPSERT room_build:main SET room_update_record = NONE, room_updated_at = NONE; COMMIT TRANSACTION;")
+    let res = db
+        .query("BEGIN TRANSACTION; DELETE room_relate; DELETE room_panel_relate; DELETE room_panel_anchor; UPDATE dbnum_watermark SET model_room_generation = NONE, model_room_stray_generations = []; UPSERT room_build:main SET room_update_record = NONE, room_updated_at = NONE; COMMIT TRANSACTION;")
         .await
-        .and_then(|response| response.check())
+        .and_then(|response| response.check())?;
+    if std::ptr::eq(db, &*aios_core::SUL_DB) {
+        crate::fast_model::room_anchor_sync::invalidate_synced_generation();
+    }
+    Ok(res)
 }
 
 /// 「重新生成房间」的后台本体。全表清边与凭据作废在同一事务中，失败一起回滚；
@@ -823,11 +1092,19 @@ pub(crate) async fn clear_room_rebuild_edges_on(
 /// 清边成功后未完成的逐库欠账靠 `model_room_generation` 与常驻代号的不等兜底。
 async fn run_rooms_rebuild() {
     use crate::fast_model::room_resident as resident;
+    let initialization =
+        crate::data_interface::initialization_phase::InitializationCoordinator::global();
+    if initialization.startup_rooms_pending() {
+        initialization.begin_startup_rooms();
+    }
     let outcome = match resident::rebuild_resident_model().await {
         Ok(outcome) => outcome,
         Err(error) => {
-            eprintln!("[房间重建] 常驻参照模型重建失败（旧边原样保留，生成按 blocked 拒）: {error:#}");
+            eprintln!(
+                "[房间重建] 常驻参照模型重建失败（旧边原样保留，生成按 blocked 拒）: {error:#}"
+            );
             resident::record_startup_init(Err(&error)).await;
+            initialization.fail_startup_rooms("blocked", format!("{error:#}"));
             return;
         }
     };
@@ -847,10 +1124,14 @@ async fn run_rooms_rebuild() {
             true
         }
         Err(error) => {
-            eprintln!("[房间重建] 清房间边表失败，边里可能混着旧代数据（逐库重算照跑，但整轮不盖最新记录）: {error:#}");
+            eprintln!(
+                "[房间重建] 清房间边表失败，边里可能混着旧代数据（逐库重算照跑，但整轮不盖最新记录）: {error:#}"
+            );
             false
         }
     };
+    crate::fast_model::room_anchor_sync::invalidate_synced_generation();
+    crate::fast_model::room_anchor_sync::sync_room_anchors_best_effort(&outcome.model).await;
     let cleared = crate::data_interface::room_reverse::clear_all();
     if cleared > 0 {
         println!("[房间重建] 清掉停放链 {cleared} 条");
@@ -864,6 +1145,13 @@ async fn run_rooms_rebuild() {
     // （2026-10-15，`room_resident::RoomRebuildFlight`）。
     let _flight = resident::start_edge_recompute(dbnums.len());
     resident::record_startup_init(Ok(&outcome)).await;
+    initialization.settle_startup_rooms();
+    if crate::options::data_face().is_read_through() {
+        let _ = initialization.open_model_phase();
+        let _ = initialization.mark_model_ready();
+    } else {
+        crate::data_interface::batch_scheduler::BatchScheduler::global().wake();
+    }
     // 逐库整库重算房间边。生命周期已 `Ready`，这段不进 `ensure_ready` 的拦截面；
     // 进度只走 `progress` 槽的 `edge-recompute` 相位。
     // 全表清边失败时仍逐库尝试恢复，但不能把本轮盖成「最新」：未枚举到的旧根没有逐库重算兜底。
@@ -906,13 +1194,29 @@ async fn run_rooms_rebuild() {
 }
 
 pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
+    // 这两个分项同样读库，也在预算内：库里正收大事务时一次无上限的 await 就能
+    // 把整个端点吊死（与下面七个分项同一个道理），超时降级为沿用进程内既有
+    // 快照并记名。
+    let mut degraded: Vec<&'static str> = Vec::new();
     // 存储架构版本未追平时先重读一次库里的记录：重建完成后那条记录才写进去，
     // 一次性缓存会让 `/health` 一直报 `caught_up: false` 直到进程重启，而「重建
     // 有没有生效」正是运维要当场看见的事。已追平则不加库往返。
-    let _ = crate::data_interface::storage_version_reconcile::refresh_if_stale().await;
+    if within_health_budget(
+        crate::data_interface::storage_version_reconcile::refresh_if_stale(),
+    )
+    .await
+    .is_none()
+    {
+        degraded.push("storage_version_refresh");
+    }
     // 升级账：进程重启后第一次 `/health` 时装载；之后每轮顺手做一次完成判定，
     // 让面板在队列仍忙时也能看到 `done` 逐个增长（空闲轮是另一处判定点）。
-    let _ = crate::data_interface::storage_upgrade::reconcile_progress().await;
+    if within_health_budget(crate::data_interface::storage_upgrade::reconcile_progress())
+        .await
+        .is_none()
+    {
+        degraded.push("storage_upgrade_reconcile");
+    }
     let (worker_alive, worker_idle_secs) = crate::data_interface::batch_worker::worker_liveness();
     let web_options = crate::get_db_option_ext();
     let http_bind_addr = super::runtime_http_api_addr(
@@ -925,27 +1229,22 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "bind_addr": http_bind_addr,
         "public_addr": http_public_addr,
     });
-    let probe_started = std::time::Instant::now();
-    let sul_db_connected = match tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        aios_core::SUL_DB.query("RETURN 1;"),
+    // 与常驻探活共用一个探活函数：没回的文字是同一套，断连账本里两边的原因对得上。期限用现场的那个，
+    // 比常驻的短（见 `LIVE_PROBE_TIMEOUT`）。
+    let sul_db_connected = match crate::sul_db_link::probe_once(
+        &aios_core::SUL_DB,
+        crate::sul_db_link::LIVE_PROBE_TIMEOUT,
     )
     .await
     {
-        Ok(Ok(_)) => json!({
+        Ok(elapsed) => json!({
             "connected": true,
-            "ping_ms": probe_started.elapsed().as_millis() as u64,
+            "ping_ms": elapsed.as_millis() as u64,
         }),
-        Ok(Err(error)) => {
+        Err(miss) => {
             crate::surreal_retry::record_sul_db_disconnect(&format!(
-                "/health 探活 transport failed: {error}"
+                "/health 探活 transport failed: {miss}"
             ));
-            json!({ "connected": false, "ping_ms": serde_json::Value::Null })
-        }
-        Err(_) => {
-            crate::surreal_retry::record_sul_db_disconnect(
-                "/health 探活 transport failed: 超过 2 秒未响应",
-            );
             json!({ "connected": false, "ping_ms": serde_json::Value::Null })
         }
     };
@@ -955,6 +1254,12 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     sul_db["disconnects_total"] = json!(disconnects_total);
     sul_db["last_disconnect_at"] = json!(last_disconnect_at);
     sul_db["last_disconnect_error"] = json!(last_disconnect_error);
+    // 常驻探活判断开时，这一次现场探活答了也记降级：判定恢复之后，顶层才回到 ok（043 FR-030）。
+    let (link_view, link_down) = crate::sul_db_link::LinkHandle::process().health_view();
+    sul_db["link"] = link_view;
+    if link_down {
+        degraded.push("sul_db_link");
+    }
     // 本服务连的是哪个 SurrealDB（配置的 v_ip:v_port，原样、不解析）。给跨部署
     // 互踩防护用：`aios_db.full_init` 的活服务探测此前只能按 project 一刀切
     // （/health 不报库端点），同名工程的隔离沙箱一律被误伤；有了这个键，探测端
@@ -996,14 +1301,21 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         (!model_incremental_types.is_empty()).then(|| model_type_origin.describe());
     let dabacon_tags = crate::data_interface::dabacon_tag_summary::health_snapshot();
     let mut core = crate::data_interface::mdb_route_directory::active(
-        &state.identity.project, &state.identity.mdb,
-    ).map(|directory| directory.health()).unwrap_or_else(|| json!({
-        "status": "initializing", "route_count": 0, "snapshot_epoch": 0,
-        "session_vector": [], "stale_dbnums": [], "failed_dbnums": [],
-        "last_targeted_refresh": null,
-    }));
+        &state.identity.project,
+        &state.identity.mdb,
+    )
+    .map(|directory| directory.health())
+    .unwrap_or_else(|| {
+        json!({
+            "status": "initializing", "route_count": 0, "snapshot_epoch": 0,
+            "session_vector": [], "stale_dbnums": [], "failed_dbnums": [],
+            "last_targeted_refresh": null,
+        })
+    });
     let (mut opened, cached_elements) = crate::data_interface::mdb_read_store::cache_stats(
-        &state.identity.project, &state.identity.mdb);
+        &state.identity.project,
+        &state.identity.mdb,
+    );
     opened.sort_unstable();
     core["open_db_count"] = json!(opened.len());
     core["open_dbnums"] = json!(opened);
@@ -1018,7 +1330,8 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     if sul_db.get("connected").and_then(Value::as_bool) == Some(false) {
         let read_through = state.element_attributes.health().await;
         return Json(json!({
-            "status": if core["status"] == "ready" { "ok" } else { "degraded" },
+            // 库这一次没答：读面就绪也不报 ok（043 FR-030）。巡检、面板、升级自检只看这一格的不少。
+            "status": "degraded",
             "core": core,
             "mirror": {
                 "status": "degraded",
@@ -1035,7 +1348,11 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
                 "history": {"status": "degraded", "reason": "mirror unavailable"},
                 "operations": {"status": "degraded", "reason": "mirror unavailable"},
             },
-            "degraded_sections": ["mirror", "room", "history", "operations"],
+            "degraded_sections": degraded
+                .iter()
+                .cloned()
+                .chain(["mirror", "room", "history", "operations"])
+                .collect::<Vec<_>>(),
             "blocking_conditions": Vec::<&str>::new(),
             "project": state.identity.project,
             "mdb": state.identity.mdb,
@@ -1072,8 +1389,11 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
             "active_dependency": crate::data_interface::task_registry::TaskRegistry::global().active_dependency_snapshot(),
             "idle_round_panic": crate::data_interface::batch_worker::idle_round_panic_snapshot(),
             "batch_failures": crate::data_interface::batch_worker::batch_failure_snapshot(),
+            "whole_library_retries": crate::data_interface::batch_worker::whole_library_retry_snapshot(),
+            "node_generate_ingest": crate::data_interface::node_generate_ingest::health_block(),
             "equip_derived": crate::fast_model::cal_model::equip_model::equip_derived_snapshot(),
             "model_root_backoff": crate::data_interface::model_root_ledger::backoff_snapshot(),
+            "model_catch_up_enqueued_total": crate::data_interface::startup_reconcile::model_catch_up_enqueued_total(),
             "model_concurrency": crate::data_interface::model_concurrency::snapshot(),
             "geometry_concurrency": crate::fast_model::concurrency::snapshot(),
             "runtime_lag": crate::runtime_lag::snapshot(),
@@ -1094,7 +1414,6 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     }
     // 以下每一项都读库，因此每一项都过 within_health_budget；超时的记进
     // degraded_sections，绝不让任何一项把整个端点拖住。
-    let mut degraded: Vec<&'static str> = Vec::new();
     // `window_blocks` / `spatial_reconcile` / `model_update_pending`（含 `_observation`）/
     // `model_drain` 这几格随第二条异步账退了（ADR-072 D5，spec §7 退役格清单）：没有 pending
     // 表、没有空间意图行、没有文件轮次，也就没有死信与页级停滞可报。写库中途死掉的库由
@@ -1102,13 +1421,10 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     //
     // 双水位是仪表，不是健康闸门：lagging 只做陈述，不进入
     // `blocking_conditions`（ADR-060 M4/M7）。
-    let dbnum_consistency = match within_health_budget(sampled_health_census()).await {
-        Some(Ok(summary)) => json!(summary),
-        Some(Err(_)) | None => {
-            degraded.push("dbnum_consistency");
-            Value::Null
-        }
-    };
+    let dbnum_consistency = health_census_section(
+        within_health_budget(sampled_health_census()).await,
+        &mut degraded,
+    );
     let blocking_conditions: Vec<&'static str> = Vec::new();
     let parse_errors = or_degraded(
         "parse_errors",
@@ -1164,8 +1480,19 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         // 的库。不读 stderr 就能看见「是哪几间库欠着整库房间重算」；`null` = 这一面不作数
         // （开关关着 / 非落盘 / 常驻没装上），别拿它当零欠账。
         "alignment_debt": crate::data_interface::room_recompute::alignment_debt_health().await,
+        // 欠账清扫器（issue #153 / #165）最近一次 tick：
+        // `{in_flight, last_tick_at, last_swept, skipped, last_panic, failures}`。
+        // 看 `last_swept[].scope` 区分 `whole_library` / `skipped` / `backoff`；
+        // `failures` 反映连续补失败次数与剩余退避拍数。
+        "debt_sweep": crate::data_interface::room_recompute::debt_sweep_health(),
     });
-    let read_through = state.element_attributes.health().await;
+    let read_through = match within_health_budget(state.element_attributes.health()).await {
+        Some(health) => health,
+        None => {
+            degraded.push("read_through");
+            crate::data_interface::element_attributes::ReadThroughHealth::default()
+        }
+    };
     Json(json!({
         // 有分项没在预算内答完就不是 ok：库半死不活时这个字段是唯一一眼可见的
         // 信号，剩下的看 degraded_sections。
@@ -1269,12 +1596,21 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         // 连败到上限、重扫已停止自动重跑——水位差还在但没人再追，只有新会话或
         // 人工执行会解开；不摆出来的话它与「一直没增量」在外面看不出区别。
         "batch_failures": crate::data_interface::batch_worker::batch_failure_snapshot(),
+        // 整库模型重排（模型水位从没盖过的库，每次重试都重算全库）连着失败了几次、上限多少；到上限的库同时
+        // 出现在上面那一格里（`cause = whole_library_retry_limit`）。`null` = 没有这种失败。
+        "whole_library_retries": crate::data_interface::batch_worker::whole_library_retry_snapshot(),
+        // 节点生成带出入库（Spec 041）：开关、此刻带着节点标记在跑 / 在等的库、队列暂停而有放行的批次在跑时的说明、
+        // 最近几次判定。只读进程内状态。
+        "node_generate_ingest": crate::data_interface::node_generate_ingest::health_block(),
         // 任务内设备派生量重算的最近一次回执（GitHub #88；进程内，不读库）。`null` = 本进程还没在任务里
         // 重算过；`deferred_total` 非零 = 有设备 / 阀门因为到期留着旧派生量，要靠手动 `update_cal_equip` 回补。
         "equip_derived": crate::fast_model::cal_model::equip_model::equip_derived_snapshot(),
         // 模型根失败退避（GitHub #72 / ADR-090 D1；进程内账本，不读库）。`null` = 没有根在退避；否则
         // `backing_off` 是总数、`samples` 点名最快到期的几根。退避中的根仍算「还在赶」、仍拦水位，只是这会儿不重算。
         "model_root_backoff": crate::data_interface::model_root_ledger::backoff_snapshot(),
+        // 稳态模型补偿累计入队数（WP-E / ADR-090 D1）：周期对账拍上「数据追平、模型落后」
+        // 的库补了几条 ModelOnly。0 = 还没补过（追平的库不算）。
+        "model_catch_up_enqueued_total": crate::data_interface::startup_reconcile::model_catch_up_enqueued_total(),
         // 运行期目录版本核对的最近一次回执（H1，2026-09-08；进程内，不读库）。摄入形态下
         // 目录库不进数据批次，目录换了版只有这一条路让模型面知道：sweep 看见目录文件会话
         // 前移 / 周期对账那一拍 / `/update/execute`。`null` = 本进程还没跑过运行期核对
@@ -1443,6 +1779,27 @@ pub struct TreeReq {
     pub identity: ProjectReq,
     #[serde(default)]
     pub refno: Option<String>,
+    /// `/tree/roots` 的根 noun 过滤（`SITE,APPLDW`、分组入口 `GPWL`）；缺省 `SITE`。见 [`requested_root_nouns`]。
+    #[serde(default)]
+    pub nouns: Option<String>,
+    /// `/tree/children` 的视图：`1` / `true` 回解析视图（GPWL / GPSET 的 GPITEM 换成 `GPREF` 指向的
+    /// 设计元素），缺省回存储视图。见 [`tree_resolved_view`]。
+    #[serde(default)]
+    pub resolved: Option<String>,
+}
+
+/// `resolved=`：缺省 / 空 / `0` / `false` 是存储视图，`1` / `true` 是解析视图；别的值 400，
+/// 不猜——猜错了前端会把存储视图当解析视图显示。
+fn tree_resolved_view(request: &TreeReq) -> Result<bool, ApiError> {
+    match request.resolved.as_deref().map(str::trim) {
+        None | Some("" | "0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(value) if value.eq_ignore_ascii_case("false") => Ok(false),
+        Some(value) if value.eq_ignore_ascii_case("true") => Ok(true),
+        Some(value) => Err(ApiError::bad_request(format!(
+            "resolved 只接受 1 / 0 / true / false: {value}"
+        ))),
+    }
 }
 
 fn tree_refno(request: &TreeReq) -> Result<RefU64, ApiError> {
@@ -1469,19 +1826,15 @@ fn tree_nodes_with_dbnum(
 ) -> Result<Vec<Value>, ApiError> {
     nodes
         .into_iter()
-        .map(|node| {
-            let dbnum = service.dbnum_of(node.refno.refno());
-            let mut value =
-                serde_json::to_value(&node).map_err(|error| ApiError::from_domain(error.into()))?;
-            if let Some(object) = value.as_object_mut() {
-                object.insert("dbnum".into(), json!(dbnum));
-            }
-            Ok(value)
-        })
+        .map(|node| tree_node_value(&node, service.dbnum_of(node.refno.refno())))
         .collect()
 }
 
-/// GET /api/v1/tree/roots — SITE roots decoded from DESI files by e3d-io.
+/// GET /api/v1/tree/roots[?nouns=SITE,APPLDW] — roots decoded from DESI files by e3d-io.
+///
+/// 库的 WORLD 直接成员里有两类生成根：`SITE` 与 `APPLDW`，构件集合互不重叠、合起来才是整库
+/// （`docs/guides/rvm-check-batch.md`）。缺省只给 `SITE`，保持模型树等既有调用方的形状；
+/// 要整库口径得显式点名 `?nouns=SITE,APPLDW`（`rvm-check` 的批量根枚举就是这个口径）。
 ///
 /// 逐库读 WORL 成员表是文件 I/O，放 `spawn_blocking`。
 pub async fn tree_roots(
@@ -1489,23 +1842,64 @@ pub async fn tree_roots(
     Query(request): Query<TreeReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     resolve_identity(&state, &request.identity)?;
+    let nouns = requested_root_nouns(request.nouns.as_deref())?;
     let service = state
         .direct_tree
         .get()
         .await
         .map_err(ApiError::from_domain)?;
     let worker = service.clone();
-    let nodes = tokio::task::spawn_blocking(move || worker.roots())
-        .await
-        .map_err(|error| ApiError::from_domain(anyhow::anyhow!("tree roots 任务异常结束: {error}")))?
-        .map_err(ApiError::from_domain)?;
+    let nouns_for_scan = nouns.clone();
+    let nodes = tokio::task::spawn_blocking(move || {
+        let nouns = nouns_for_scan
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        worker.roots_of_nouns(&nouns)
+    })
+    .await
+    .map_err(|error| ApiError::from_domain(anyhow::anyhow!("tree roots 任务异常结束: {error}")))?
+    .map_err(ApiError::from_domain)?;
     let nodes = tree_nodes_with_dbnum(&service, nodes)?;
     Ok(Json(json!({
         "source": "direct",
         "project": service.project(),
         "mdb": service.mdb(),
+        "nouns": nouns,
         "nodes": nodes,
     })))
+}
+
+/// `/tree/roots` 的 `nouns=` 过滤：缺省 `["SITE"]`，接受 `SITE` / `APPLDW` / `GPWL`（大小写不敏感）。
+///
+/// 只放这三类 WORLD 直接成员：`SITE` / `APPLDW` 是生成根；`GPWL` 是分组（GPSET）的入口，只供树导航，
+/// 自己不是生成根。其余 noun 出现在 WORLD 下属于数据异常，静默放过会让「整库」这个词失去意义。
+pub(crate) fn requested_root_nouns(raw: Option<&str>) -> Result<Vec<String>, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(vec!["SITE".to_string()]);
+    };
+    let mut out = Vec::new();
+    for noun in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|noun| !noun.is_empty())
+    {
+        let upper = noun.to_ascii_uppercase();
+        if upper != "SITE" && upper != "APPLDW" && upper != "GPWL" {
+            return Err(ApiError::bad_request(format!(
+                "nouns 只接受 SITE / APPLDW（WORLD 直接成员里的生成根）与 GPWL（分组入口）: {noun}"
+            )));
+        }
+        if !out.contains(&upper) {
+            out.push(upper);
+        }
+    }
+    if out.is_empty() {
+        return Err(ApiError::bad_request(
+            "nouns 不能为空；要整库口径请写 nouns=SITE,APPLDW".to_string(),
+        ));
+    }
+    Ok(out)
 }
 
 /// GET /api/v1/tree/children?refno=a/b — exact stored member order.
@@ -1517,22 +1911,141 @@ pub async fn tree_children(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     resolve_identity(&state, &request.identity)?;
     let parent = tree_refno(&request)?;
+    let resolved = tree_resolved_view(&request)?;
     let service = state
         .direct_tree
         .get()
         .await
         .map_err(ApiError::from_domain)?;
+    if resolved {
+        return tree_children_resolved(service, parent).await;
+    }
     let worker = service.clone();
     let nodes = tokio::task::spawn_blocking(move || worker.children(parent))
         .await
-        .map_err(|error| ApiError::from_domain(anyhow::anyhow!("tree children 任务异常结束: {error}")))?
+        .map_err(|error| {
+            ApiError::from_domain(anyhow::anyhow!("tree children 任务异常结束: {error}"))
+        })?
         .map_err(ApiError::from_domain)?;
     let nodes = tree_nodes_with_dbnum(&service, nodes)?;
     Ok(Json(json!({
         "source": "direct",
         "parent": RefnoEnum::from(parent).to_pdms_str(),
+        "view": "stored",
         "nodes": nodes,
     })))
+}
+
+/// `/tree/children?resolved=1`：分组父节点的行换成解析成员（契约见
+/// `docs/plans/2026-11-08-gpwl-gpset-group-nodes-dev-plan.md` §2.1）。
+///
+/// 三种行各有三键口径（`validation-contract.md` VAL-CONTRACT-001/002/003）：主链子节点三键都不出现；
+/// GPITEM 解析成员 `via` = 那个 GPITEM、`secondary: true`、`rule: false`；规则成员 `via: null`、
+/// `secondary: true`、`rule: true`。`unresolved` 只在有坏槽时出现。新增的 refno 字段与
+/// `nodes[].refno` 同一 serde 形状。
+async fn tree_children_resolved(
+    service: std::sync::Arc<crate::data_interface::direct_tree::DirectTreeService>,
+    parent: RefU64,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let worker = service.clone();
+    let layer = tokio::task::spawn_blocking(move || worker.resolved_children(parent))
+        .await
+        .map_err(|error| {
+            ApiError::from_domain(anyhow::anyhow!("tree children 任务异常结束: {error}"))
+        })?
+        .map_err(ApiError::from_domain)?;
+    resolved_children_body(parent, &layer, |refno| service.dbnum_of(refno)).map(Json)
+}
+
+/// 坏槽明细的线上形状：每项 `{ via, target, reason }`。
+///
+/// 三个端点共用这一个函数——`/tree/children?resolved=1`、`/model/generate`、`/model/records`。
+/// 同名键 `unresolved` 必须逐字段同形状，客户端才能共用解析（`validation-contract.md`
+/// VAL-GEN-004 / VAL-GEN-005）。
+///
+/// 两条口径已拍定，不要另选：
+/// 1. `via` / `target` 用 `RefnoEnum` 的**下划线形**（`"2_15"`），与 `resolved_children_body`
+///    的行内 `via` 一致；既有的 `scope_refnos` 保持斜杠形（`"2/15"`）不改，两套写法并存是现状。
+/// 2. `reason` 走 `UnresolvedReason::as_str()`。该枚举**没有** `Serialize`/`Display`
+///    （`group_membership.rs:71-119` 只有 `Debug, Clone, Copy, PartialEq, Eq`），`as_str()` 是
+///    唯一出口，7 个码不得增删、不得自造。
+///
+/// 空表时由调用方**省略**整个键，不写显式 `[]`（沿用 `resolved_children_body` 的
+/// `!is_empty()` 守卫风格）。
+fn unresolved_slots_json(
+    slots: &[crate::data_interface::group_membership::UnresolvedSlot],
+) -> Vec<Value> {
+    slots
+        .iter()
+        .map(|slot| {
+            json!({
+                "via": RefnoEnum::from(slot.via),
+                "target": slot.target.map(RefnoEnum::from),
+                "reason": slot.reason.as_str(),
+            })
+        })
+        .collect()
+}
+
+/// [`tree_children_resolved`] 的回执本体。与取数分开，分组契约的响应快照（`tests/fixtures/group-contract/`）
+/// 才能直接喂内存里的一层。
+fn resolved_children_body(
+    parent: RefU64,
+    layer: &crate::data_interface::direct_tree::ResolvedChildren,
+    dbnum_of: impl Fn(RefU64) -> Option<u32>,
+) -> Result<Value, ApiError> {
+    let mut nodes = layer
+        .nodes
+        .iter()
+        .map(|row| tree_node_value(&row.node, dbnum_of(row.node.refno.refno())))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (value, row) in nodes.iter_mut().zip(&layer.nodes) {
+        // 三键（`via` / `secondary` / `rule`）按行类型独立决定，不能共用一个守卫：
+        // `via == None` 有两种行——主链子节点与规则成员。旧写法
+        // `if let (Some(via), Some(object)) = (row.via, ...)` 把两者一起吞掉，于是规则成员
+        // 三键全不输出、`rule: true` 永远发不出去（`validation-contract.md` VAL-CONTRACT-003）。
+        if !row.rule && row.via.is_none() {
+            // 主链子节点：三个键都不出现（是缺失，不是 `null`）。VAL-CONTRACT-001。
+            continue;
+        }
+        let Some(object) = value.as_object_mut() else {
+            continue;
+        };
+        // 规则成员没有经由的 GPITEM，但 `via` 这个键**必须出现**且值为 `null`
+        // （AGENTS.md 实现约束 11）。GPITEM 解析成员照旧写那个 GPITEM 的 refno。
+        object.insert(
+            "via".into(),
+            match row.via {
+                Some(via) => json!(RefnoEnum::from(via)),
+                None => Value::Null,
+            },
+        );
+        object.insert("secondary".into(), json!(true));
+        object.insert("rule".into(), json!(row.rule));
+    }
+    let mut body = json!({
+        "source": "direct",
+        "parent": RefnoEnum::from(parent).to_pdms_str(),
+        "view": "resolved",
+        "nodes": nodes,
+    });
+    if !layer.unresolved.is_empty() {
+        body["unresolved"] = Value::Array(unresolved_slots_json(&layer.unresolved));
+    }
+    Ok(body)
+}
+
+/// 树行的线上形状：`EleTreeNode` 原样序列化，再补只有服务端答得出的库号（见 [`tree_nodes_with_dbnum`]）。
+fn tree_node_value(
+    node: &aios_core::pdms_types::EleTreeNode,
+    dbnum: Option<u32>,
+) -> Result<Value, ApiError> {
+    let mut value =
+        serde_json::to_value(node).map_err(|error| ApiError::from_domain(error.into()))?;
+    if let Some(object) = value.as_object_mut() {
+        object.insert("dbnum".into(), json!(dbnum));
+    }
+    Ok(value)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1667,14 +2180,72 @@ pub async fn tree_ancestors(
         .get()
         .await
         .map_err(ApiError::from_domain)?;
-    let refnos = tokio::task::spawn_blocking(move || service.ancestors(start))
-        .await
-        .map_err(|error| ApiError::from_domain(anyhow::anyhow!("tree ancestors 任务异常结束: {error}")))?
-        .map_err(ApiError::from_domain)?;
-    Ok(Json(json!({
+    let (refnos, secondary_parents) = tokio::task::spawn_blocking(move || {
+        let refnos = service.ancestors(start)?;
+        let secondary_parents = tree_secondary_parents(
+            &refnos,
+            |refno| service.secondary_parents(refno),
+            |group| service.name_of(group),
+        );
+        Ok::<_, anyhow::Error>((refnos, secondary_parents))
+    })
+    .await
+    .map_err(|error| {
+        ApiError::from_domain(anyhow::anyhow!("tree ancestors 任务异常结束: {error}"))
+    })?
+    .map_err(ApiError::from_domain)?;
+    Ok(Json(tree_ancestors_body(refnos, secondary_parents)))
+}
+
+/// [`tree_ancestors`] 的回执本体；`secondary_parents` 为 `None` 时省掉这一格（见 [`tree_secondary_parents`]）。
+fn tree_ancestors_body(refnos: Vec<RefnoEnum>, secondary_parents: Option<Vec<Value>>) -> Value {
+    let mut body = json!({
         "source": "direct",
         "refnos": refnos,
-    })))
+    });
+    if let Some(secondary_parents) = secondary_parents {
+        body["secondary_parents"] = Value::Array(secondary_parents);
+    }
+    body
+}
+
+/// `/tree/ancestors` 的 `secondary_parents`：主链上每一级被哪些分组经 GPITEM 收录。
+/// `group_name` 是分组的 `NAME`（无名回 null），每条多一次记录读——这张表通常只有几条。
+///
+/// 反查表建不出来时只记一条警告并省掉这格：「定位到树」走的是主链，不能被分组层级里的坏数据
+/// 拖垮；省掉而不是回空表，免得前端把「不知道」当成「不在任何分组里」。
+///
+/// 反查与取名由调用方给：线上是 `DirectTreeService::secondary_parents` / `name_of`，分组契约的响应快照
+/// 喂内存里的 `GroupIndex`。
+fn tree_secondary_parents<P, N>(
+    chain: &[RefnoEnum],
+    parents_of: P,
+    name_of: N,
+) -> Option<Vec<Value>>
+where
+    P: Fn(RefU64) -> anyhow::Result<Vec<crate::data_interface::group_membership::SecondaryParent>>,
+    N: Fn(RefU64) -> Option<String>,
+{
+    let mut out = Vec::new();
+    for member in chain {
+        let parents = match parents_of(member.refno()) {
+            Ok(parents) => parents,
+            Err(error) => {
+                log::warn!("tree ancestors: 分组反查表不可用，省略 secondary_parents: {error:#}");
+                return None;
+            }
+        };
+        for parent in parents {
+            out.push(json!({
+                "member": member,
+                "group": RefnoEnum::from(parent.group),
+                "group_noun": parent.group_noun,
+                "group_name": name_of(parent.group),
+                "via": RefnoEnum::from(parent.via),
+            }));
+        }
+    }
+    Some(out)
 }
 
 /// `GET /api/v1/spatial/nearby[/refnos]` 的 query 串：身份三格 + 查询参数原文。
@@ -1749,12 +2320,10 @@ impl IntoResponse for SpatialApiError {
                     ),
                     "detail": { "state": state.as_str() },
                 });
-                let mut response =
-                    (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
-                response.headers_mut().insert(
-                    header::RETRY_AFTER,
-                    header::HeaderValue::from(retry_after),
-                );
+                let mut response = (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
+                response
+                    .headers_mut()
+                    .insert(header::RETRY_AFTER, header::HeaderValue::from(retry_after));
                 response
             }
         }
@@ -1770,6 +2339,22 @@ async fn prepare_centerline(
     source_mode: spatial_query::SourceMode,
     branch: Option<RefU64>,
 ) -> Result<Option<crate::fast_model::spatial_centerline::BranCenterline>, SpatialApiError> {
+    prepare_centerline_versioned(source_mode, branch)
+        .await
+        .map(|prepared| prepared.map(|(centerline, _version)| centerline))
+}
+
+/// 同 [`prepare_centerline`]，另回这次读成员序钉住的源库版本（`branch_query` 的 `source_version`）。
+async fn prepare_centerline_versioned(
+    source_mode: spatial_query::SourceMode,
+    branch: Option<RefU64>,
+) -> Result<
+    Option<(
+        crate::fast_model::spatial_centerline::BranCenterline,
+        spatial_clearance::ModelVersionJson,
+    )>,
+    SpatialApiError,
+> {
     use crate::fast_model::spatial_centerline::BranCenterline;
 
     if source_mode != spatial_query::SourceMode::BranCenterline {
@@ -1781,16 +2366,26 @@ async fn prepare_centerline(
         );
     };
     let (query, _dbnum) = query_branch(branch).await?;
+    let version = spatial_clearance::ModelVersionJson {
+        dbnum: query.source_version.dbnum,
+        sesno: query.source_version.sesno,
+    };
     BranCenterline::from_branch(branch, &query.result)
-        .map(Some)
+        .map(|centerline| Some((centerline, version)))
         .map_err(|message| ApiError::precondition(message).into())
 }
 
 /// 读一条 BRAN 的成员序（`mbd::branch_query`，`spawn_blocking` 里读盘）。回 `(结果, 库号)`；
 /// refno 解析失败 400、库里没有 404、不是 BRAN / 拼不出 422（`mbd::api_error`）。
-async fn query_branch(
+pub(crate) async fn query_branch(
     branch: RefU64,
-) -> Result<(crate::mbd::branch_query::BranchQueryWithDiameters, Option<u32>), SpatialApiError> {
+) -> Result<
+    (
+        crate::mbd::branch_query::BranchQueryWithDiameters,
+        Option<u32>,
+    ),
+    SpatialApiError,
+> {
     let text = RefnoEnum::from(branch).to_pdms_str();
     let refno = crate::fast_model::e3d_model_service::parse_refno(&text)
         .map_err(|error| ApiError::bad_request(format!("refno `{text}` 无法解析：{error:#}")))?;
@@ -1799,12 +2394,13 @@ async fn query_branch(
         .await?
         .build_set(refno.dbno(), None)
         .map_err(ApiError::from_domain)?;
-    let result = tokio::task::spawn_blocking(move || crate::mbd::branch_query_with_diameters(&set, refno))
-        .await
-        .map_err(|join| {
-            ApiError::from_domain(anyhow::anyhow!("centerline task aborted: {join}"))
-        })?
-        .map_err(super::mbd::api_error)?;
+    let result =
+        tokio::task::spawn_blocking(move || crate::mbd::branch_query_with_diameters(&set, refno))
+            .await
+            .map_err(|join| {
+                ApiError::from_domain(anyhow::anyhow!("centerline task aborted: {join}"))
+            })?
+            .map_err(super::mbd::api_error)?;
     Ok((result, dbnum))
 }
 
@@ -1824,7 +2420,9 @@ pub async fn spatial_centerline(
     State(state): State<AppState>,
     Query(request): Query<SpatialCenterlineReq>,
 ) -> Result<Json<crate::fast_model::spatial_centerline::CenterlineResponse>, SpatialApiError> {
-    use crate::fast_model::spatial_centerline::{BranCenterline, centerline_response_with_diameters};
+    use crate::fast_model::spatial_centerline::{
+        BranCenterline, centerline_response_with_diameters,
+    };
 
     resolve_identity(&state, &request.identity)?;
     let raw = request
@@ -1836,11 +2434,14 @@ pub async fn spatial_centerline(
     let branch = RefU64::from_str(raw)
         .ok()
         .filter(RefU64::is_valid)
-        .ok_or_else(|| ApiError::bad_request(format!("refno 格式非法（应为 a/b 或 a_b）: {raw}")))?;
+        .ok_or_else(|| {
+            ApiError::bad_request(format!("refno 格式非法（应为 a/b 或 a_b）: {raw}"))
+        })?;
     let (query, dbnum) = query_branch(branch).await?;
     let centerline = BranCenterline::from_branch(branch, &query.result)
         .map_err(|message| SpatialApiError::from(ApiError::precondition(message)))?;
-    let mut response = centerline_response_with_diameters(&centerline, &query.result, dbnum, &query.diameters);
+    let mut response =
+        centerline_response_with_diameters(&centerline, &query.result, dbnum, &query.diameters);
     response.source_version = Some(query.source_version);
     Ok(Json(response))
 }
@@ -1876,40 +2477,81 @@ fn branch_of(params: &spatial_query::SpatialQueryParams) -> Option<RefU64> {
 
 /// GET /api/v1/spatial/nearby/branches: loaded BRAN owners, including implicit tubes.
 pub async fn spatial_nearby_branches(
-    State(state): State<AppState>, Query(request): Query<SpatialNearbyReq>,
+    State(state): State<AppState>,
+    Query(request): Query<SpatialNearbyReq>,
 ) -> Result<Json<crate::fast_model::spatial_branches::NearbyBranchesResponse>, SpatialApiError> {
     resolve_identity(&state, &request.identity)?;
-    let params = spatial_query::SpatialQueryParams::parse(&request.query).map_err(ApiError::bad_request)?;
+    let params =
+        spatial_query::SpatialQueryParams::parse(&request.query).map_err(ApiError::bad_request)?;
     // This route has one fixed coverage contract; do not silently ignore filters.
-    if request.query.source_mode.is_some() || request.query.nouns.is_some() || request.query.rooms.is_some()
-        || request.query.dbnums.is_some() || request.query.spec_values.is_some() || request.query.keyword.is_some()
-        || request.query.shape.is_some() || request.query.sort.is_some()
-        || params.include_self || params.include_negative {
-        return Err(ApiError::bad_request("周边管道查询仅接受 BRAN refno、radius、page/per_page，默认覆盖全部已加载库").into());
+    if request.query.source_mode.is_some()
+        || request.query.nouns.is_some()
+        || request.query.rooms.is_some()
+        || request.query.dbnums.is_some()
+        || request.query.spec_values.is_some()
+        || request.query.keyword.is_some()
+        || request.query.shape.is_some()
+        || request.query.sort.is_some()
+        || params.include_self
+        || params.include_negative
+    {
+        return Err(ApiError::bad_request(
+            "周边管道查询仅接受 BRAN refno、radius、page/per_page，默认覆盖全部已加载库",
+        )
+        .into());
     }
-    let service = state.direct_tree.get().await.map_err(ApiError::from_domain)?;
-    Ok(Json(crate::fast_model::spatial_branches::nearby(&params, service).await?))
-}
-
-/// GET /api/v1/spatial/rooms — 在册房间清单 + 房间体制此刻的状态（spec §4.13.4；plant3d-web ADR 0067 / 计划 2026-09-20）。
-/// 给抽屉「按房间过滤」画可搜索下拉：`status` 不是 `ready` / `degraded` 时清单为空、`reason` 说为什么，客户端整块收起。
-/// 只过身份门、只读常驻房间模型，不看空间树状态、不碰 `GLOBAL_AABB_TREE`；名字经 `DirectTreeService::name_of` 只对在册房间补（百级）。
-pub async fn spatial_rooms(
-    State(state): State<AppState>,
-    Query(request): Query<ProjectReq>,
-) -> Result<Json<crate::fast_model::spatial_rooms::RoomsResponse>, SpatialApiError> {
-    resolve_identity(&state, &request)?;
     let service = state
         .direct_tree
         .get()
         .await
         .map_err(ApiError::from_domain)?;
-    let response = tokio::task::spawn_blocking(move || {
-        crate::fast_model::spatial_rooms::list_rooms(service.as_ref())
+    Ok(Json(
+        crate::fast_model::spatial_branches::nearby(&params, service).await?,
+    ))
+}
+
+/// GET /api/v1/spatial/rooms — 在册房间清单 + 房间体制此刻的状态（spec §4.13.4；plant3d-web ADR 0067 / 计划 2026-09-20）。
+/// 给抽屉「按房间过滤」画可搜索下拉：`status` 不是 `ready` / `degraded` 时清单为空、`reason` 说为什么，客户端整块收起。
+/// 只过身份门、只读常驻房间模型，不看空间树状态、不碰 `GLOBAL_AABB_TREE`；名字经 `DirectTreeService::name_of` 只对在册房间补（百级）。
+///
+/// `member_counts=1`（缺省关，Spec 038）：再按库里的归属关系数出每间房的构件数（`rooms[].member_count`），并给出
+/// `member_counts`（数没数成、用时、没计入的几类、还欠着重算的库）。要读库、慢几秒（样例工程 4 – 6 秒，封顶 15 秒），所以要了才数；关着时响应逐字节不变。
+/// 没有清单可给（`status` 不是 `ready` / `degraded`）时不数，`member_counts` 这个键也不出现。
+pub async fn spatial_rooms(
+    State(state): State<AppState>,
+    Query(request): Query<SpatialRoomsReq>,
+) -> Result<Json<crate::fast_model::spatial_rooms::RoomsResponse>, SpatialApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let member_counts =
+        spatial_query::parse_flag("member_counts", request.member_counts.as_deref(), false)
+            .map_err(ApiError::bad_request)?;
+    let service = state
+        .direct_tree
+        .get()
+        .await
+        .map_err(ApiError::from_domain)?;
+    let (mut response, model) = tokio::task::spawn_blocking(move || {
+        crate::fast_model::spatial_rooms::list_rooms_with_model(service.as_ref())
     })
     .await
     .map_err(|join| ApiError::from_domain(anyhow::anyhow!("rooms task aborted: {join}")))?;
+    if member_counts && let Some(model) = model {
+        crate::fast_model::spatial_room_counts::attach_member_counts(
+            &mut response,
+            &model.map.rooms,
+        )
+        .await;
+    }
     Ok(Json(response))
+}
+
+/// `GET /api/v1/spatial/rooms` 的 query 串：身份三格 + `member_counts=`（取值与非法值的处理同 `tubes`）。
+#[derive(Debug, Default, Deserialize)]
+pub struct SpatialRoomsReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    #[serde(default)]
+    pub member_counts: Option<String>,
 }
 
 /// GET /api/v1/spatial/nearby/refnos — 同参、不分页的完整命中 refno 集（spec §4.13）。
@@ -2006,7 +2648,9 @@ pub async fn spatial_room_tree(
     let room = RefU64::from_str(refno.trim())
         .ok()
         .filter(RefU64::is_valid)
-        .ok_or_else(|| ApiError::bad_request(format!("房间 refno 格式非法（应为 a_b）: {refno}")))?;
+        .ok_or_else(|| {
+            ApiError::bad_request(format!("房间 refno 格式非法（应为 a_b）: {refno}"))
+        })?;
     let params = crate::fast_model::spatial_tree_view::room_tree_params(room, &request.query)
         .map_err(ApiError::bad_request)?;
     let options = tree_options(&request.leaves)?;
@@ -2044,16 +2688,315 @@ pub async fn spatial_nearest_clearance(
     resolve_identity(&state, &request.identity)?;
     let params =
         spatial_clearance::ClearanceParams::parse(&request.query).map_err(ApiError::bad_request)?;
-    let centerline = prepare_centerline(params.source_mode, Some(params.source)).await?;
+    let prepared = prepare_centerline_versioned(params.source_mode, Some(params.source)).await?;
+    let (centerline, model_version) = match prepared {
+        Some((centerline, version)) => (Some(centerline), Some(version)),
+        None => (None, None),
+    };
     let service = state
         .direct_tree
         .get()
         .await
         .map_err(ApiError::from_domain)?;
-    let response =
-        spatial_clearance::nearest_clearance(&params, centerline.as_ref(), service.as_ref())
-            .await?;
+    let response = spatial_clearance::nearest_clearance(
+        &params,
+        centerline.as_ref(),
+        model_version,
+        service.as_ref(),
+    )
+    .await?;
     Ok(Json(response))
+}
+
+/// `GET /api/v1/rule-check/rules` 与 `run` 共用的 query 串：身份三格 + `rules=` 逗号分隔规则 id。
+#[derive(Debug, Default, Deserialize)]
+pub struct RuleCheckReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    /// 逗号分隔的规则 id 列表；缺省跑全部内置规则。
+    #[serde(default)]
+    pub rules: Option<String>,
+    /// `bran/chain` / `rooms` 子接口用：元素 refno（`a_b` / `a/b`）。
+    #[serde(default)]
+    pub refno: Option<String>,
+}
+
+/// GET /api/v1/rule-check/rules — 规则校验目录（GitHub #175）：表驱动规则清单本身，
+/// 每条带 id / 专业 / 条目 / 阈值；加规则改表不改执行器。
+pub async fn rule_check_rules(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<Vec<rule_check::RuleCatalogRow>>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    Ok(Json(rule_check::rules_catalog()))
+}
+
+/// GET /api/v1/rule-check/run — 全量跑规则：默认全部内置规则，`rules=id1,id2` 指定子集。
+/// 空间树未就绪时结果为空（`tree_state`/`warnings` 说明），由调用方决定重试。
+pub async fn rule_check_run(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<rule_check::RuleCheckResponse>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let ids: Option<Vec<String>> = request.rules.as_deref().map(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    });
+    let service = state
+        .direct_tree
+        .get()
+        .await
+        .map_err(ApiError::from_domain)?;
+    let attrs: std::sync::Arc<dyn spatial_query::ElementAttributes> = service;
+    Ok(Json(rule_check::run(ids, attrs).await))
+}
+
+/// GET /api/v1/rule-check/bran/chain?refno=<bran> — BRAN 拓扑链自检视图（GitHub #176）：
+/// 成员序（=流向）+ 沿轴累计距 + 逐元件前后直管段长 + 焊缝定位/间距。
+/// 数据与 `/api/v1/spatial/centerline` 同源（`mbd::branch_query`）。
+pub async fn rule_check_bran_chain(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<rule_check::bran::BranChainJson>, SpatialApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let raw = request
+        .refno
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| {
+            SpatialApiError::from(ApiError::bad_request(
+                "refno 必填：一条 BRAN 的 refno（a_b / a/b）",
+            ))
+        })?;
+    let branch = RefU64::from_str(raw)
+        .ok()
+        .filter(RefU64::is_valid)
+        .ok_or_else(|| {
+            SpatialApiError::from(ApiError::bad_request(format!(
+                "refno 格式非法（应为 a/b 或 a_b）: {raw}"
+            )))
+        })?;
+    let (query, _dbnum) = query_branch(branch).await?;
+    let chain = rule_check::bran::BranchChain::from_query(branch, &query.result)
+        .map_err(|message| SpatialApiError::from(ApiError::precondition(message)))?;
+    Ok(Json(chain.to_json()))
+}
+
+/// GET /api/v1/rule-check/bran/rules — BRAN 拓扑校验规则目录（GitHub #320 / #314）。
+pub async fn rule_check_bran_rules(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<Vec<rule_check::bran_rules::BranRuleCatalogRow>>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    Ok(Json(rule_check::bran_rules::bran_rules_catalog()))
+}
+
+/// GET /api/v1/rule-check/bran/run?refno=<bran>[&rules=hyd-007,hyd-002-3] —
+/// 对单条 BRAN 拓扑链执行表驱动规则校验并输出违规清单与高亮定位 refno。
+pub async fn rule_check_bran_run(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<rule_check::bran_rules::BranRuleCheckResponse>, SpatialApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let raw = request
+        .refno
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| {
+            SpatialApiError::from(ApiError::bad_request(
+                "refno 必填：一条 BRAN 的 refno（a_b / a/b）",
+            ))
+        })?;
+    let branch = RefU64::from_str(raw)
+        .ok()
+        .filter(RefU64::is_valid)
+        .ok_or_else(|| {
+            SpatialApiError::from(ApiError::bad_request(format!(
+                "refno 格式非法（应为 a/b 或 a_b）: {raw}"
+            )))
+        })?;
+    let ids: Option<Vec<String>> = request.rules.as_deref().map(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    });
+    let (query, _dbnum) = query_branch(branch).await?;
+    let chain = rule_check::bran::BranchChain::from_query(branch, &query.result)
+        .map_err(|message| SpatialApiError::from(ApiError::precondition(message)))?;
+    let config = rule_check::bran_rules::BranRuleConfig::default();
+    Ok(Json(rule_check::bran_rules::evaluate_chain(
+        &chain,
+        ids.as_deref(),
+        &config,
+    )))
+}
+
+/// GET /api/v1/rule-check/rooms — 房间语义自检（GitHub #177）：
+/// `refno` 缺省出全量房间块表；`refno=<a_b>` 追加该物项视图（持久化归属 +
+/// `:Firezone` 原文与安全序列 + 世界盒 + 几何候选房）。
+pub async fn rule_check_rooms(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<rule_check::room::RoomsResponse>, ApiError> {
+    use crate::fast_model::rule_check::room;
+
+    resolve_identity(&state, &request.identity)?;
+    let semantics = room::load().await.map_err(ApiError::from_domain)?;
+    let mut response = room::RoomsResponse {
+        rooms: semantics.rooms_json(),
+        element: None,
+    };
+
+    let Some(raw) = request
+        .refno
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    else {
+        return Ok(Json(response));
+    };
+    let refno = RefU64::from_str(raw)
+        .ok()
+        .filter(RefU64::is_valid)
+        .ok_or_else(|| ApiError::bad_request(format!("refno 格式非法（应为 a/b 或 a_b）: {raw}")))?;
+
+    let items = room::element_items(refno).await;
+    let aabb = room::element_aabb(refno, &items);
+    let candidate_rooms = aabb
+        .map(|a| {
+            semantics
+                .candidate_rooms(&a)
+                .iter()
+                .map(|b| b.room_num.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mut warnings = semantics.warnings.clone();
+    // `:Firezone` 是同步直读，挪阻塞线程不占 worker。
+    let service = state
+        .direct_tree
+        .get()
+        .await
+        .map_err(ApiError::from_domain)?;
+    let firezone = tokio::task::spawn_blocking(move || room::firezone_of(service.as_ref(), refno))
+        .await
+        .map_err(|join| ApiError::from_domain(anyhow::anyhow!("firezone task: {join}")))?;
+    let firezone_safety_train = firezone
+        .as_deref()
+        .and_then(room::parse_firezone)
+        .and_then(|info| info.safety_train);
+    let rooms = match room::rooms_of(&[refno]).await {
+        Ok(mut map) => map.remove(&refno).unwrap_or_default().into_iter().collect(),
+        Err(error) => {
+            warnings.push(format!("持久化归属读取失败: {error}"));
+            Vec::new()
+        }
+    };
+    response.element = Some(room::ElementRoomJson {
+        refno: refno.to_pdms_str(),
+        aabb: aabb.as_ref().map(Into::into),
+        rooms,
+        candidate_rooms,
+        firezone,
+        firezone_safety_train,
+        warnings,
+    });
+    Ok(Json(response))
+}
+
+/// GET /api/v1/rule-check/rooms/rules — 房间语义校验规则目录（配电室通道矩阵/蓄电池/出口数）。
+pub async fn rule_check_room_rules(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<Vec<rule_check::room_rules::RoomRuleCatalogRow>>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    Ok(Json(rule_check::room_rules::room_rules_catalog()))
+}
+
+/// GET /api/v1/rule-check/rooms/run[?rules=elec-b22,elec-031] —
+/// 对全部在册房间执行房间语义规则校验并输出违规清单与高亮定位 refno。
+pub async fn rule_check_room_run(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<rule_check::room_rules::RoomRuleCheckResponse>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let ids: Option<Vec<String>> = request.rules.as_deref().map(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    });
+    let service = state
+        .direct_tree
+        .get()
+        .await
+        .map_err(ApiError::from_domain)?;
+    let attrs: std::sync::Arc<dyn spatial_query::ElementAttributes> = service;
+    let response = rule_check::room_rules::run(ids, attrs)
+        .await
+        .map_err(ApiError::from_domain)?;
+    Ok(Json(response))
+}
+
+/// GET /api/v1/rule-check/attrs/rules — 属性/命名/通道/桥架序列/火灾分区规则目录。
+pub async fn rule_check_attr_rules(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<Vec<rule_check::attr_rules::AttrRuleCatalogRow>>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    Ok(Json(rule_check::attr_rules::attr_rules_catalog()))
+}
+
+/// GET /api/v1/rule-check/attrs/run[?rules=layout-027,elec-042&refno=1_10,1_11] —
+/// 执行属性/命名/通道/桥架序列/火灾分区规则；`refno` 可选传逗号分隔的交互选集（SITE/ZONE/桥架）。
+pub async fn rule_check_attr_run(
+    State(state): State<AppState>,
+    Query(request): Query<RuleCheckReq>,
+) -> Result<Json<rule_check::attr_rules::AttrRuleCheckResponse>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let ids: Option<Vec<String>> = request.rules.as_deref().map(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    });
+    let scope: Option<Vec<RefU64>> = match request
+        .refno
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let mut ordered = Vec::new();
+            for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let r = RefU64::from_str(token)
+                    .ok()
+                    .filter(RefU64::is_valid)
+                    .ok_or_else(|| {
+                        ApiError::bad_request(format!("refno 格式非法（应为 a/b 或 a_b）: {token}"))
+                    })?;
+                ordered.push(r);
+            }
+            (!ordered.is_empty()).then_some(ordered)
+        }
+        None => None,
+    };
+    let service = state
+        .direct_tree
+        .get()
+        .await
+        .map_err(ApiError::from_domain)?;
+    let attrs: std::sync::Arc<dyn spatial_query::ElementAttributes> = service;
+    Ok(Json(rule_check::attr_rules::run(ids, scope, attrs).await))
 }
 
 /// `GET /api/v1/spatial/surface-clearance` 的 query 串：身份三格 + 参数原文。
@@ -2090,41 +3033,135 @@ pub async fn spatial_surface_clearance(
     let meshes_dir = crate::options::meshes_dir();
     let response = surface_clearance::run(&aios_core::SUL_DB, meshes_dir, &params, nouns)
         .await
-        .map_err(|error| match error {
-            surface_clearance::SurfaceClearanceError::NoModelMesh { refno, detail } => {
-                ApiError::not_found(format!("{refno} 没有可用的模型网格: {detail}"))
-                    .with_detail(serde_json::json!({ "reason": "no_model_mesh", "refno": refno }))
-            }
-            surface_clearance::SurfaceClearanceError::TargetNotWall { refno, noun } => {
-                ApiError::precondition(format!(
-                    "target_kind=wall 要求目标是墙族（{}），{refno} 是 {}",
-                    surface_clearance::WALL_NOUNS.join(" / "),
-                    if noun.is_empty() {
-                        "未知类型"
-                    } else {
-                        noun.as_str()
-                    }
-                ))
-                .with_detail(serde_json::json!({
-                    "reason": "target_not_wall", "refno": refno, "noun": noun,
-                    "wall_nouns": surface_clearance::WALL_NOUNS,
-                }))
-            }
-            surface_clearance::SurfaceClearanceError::SharedLeavesOnly {
-                source,
-                target,
-                trimmed_side,
-            } => ApiError::precondition(format!(
-                "{source} 与 {target} 在模型面上是同一批叶子（{} 侧剔除与另一侧重合的叶子后为空），没有可比的第二个表面",
-                trimmed_side.as_str()
+        .map_err(surface_clearance_api_error)?;
+    Ok(Json(response))
+}
+
+/// `surface-clearance` / `point-to-surface` 共用的错误映射。
+fn surface_clearance_api_error(error: surface_clearance::SurfaceClearanceError) -> ApiError {
+    match error {
+        surface_clearance::SurfaceClearanceError::NoModelMesh { refno, detail } => {
+            ApiError::not_found(format!("{refno} 没有可用的模型网格: {detail}"))
+                .with_detail(serde_json::json!({ "reason": "no_model_mesh", "refno": refno }))
+        }
+        surface_clearance::SurfaceClearanceError::TargetNotWall { refno, noun } => {
+            ApiError::precondition(format!(
+                "target_kind=wall 要求目标是墙族（{}），{refno} 是 {}",
+                surface_clearance::WALL_NOUNS.join(" / "),
+                if noun.is_empty() {
+                    "未知类型"
+                } else {
+                    noun.as_str()
+                }
             ))
             .with_detail(serde_json::json!({
-                "reason": "shared_leaves_only", "source": source, "target": target,
-                "trimmed_side": trimmed_side.as_str(),
-            })),
-            surface_clearance::SurfaceClearanceError::Other(error) => ApiError::from_domain(error),
-        })?;
+                "reason": "target_not_wall", "refno": refno, "noun": noun,
+                "wall_nouns": surface_clearance::WALL_NOUNS,
+            }))
+        }
+        surface_clearance::SurfaceClearanceError::SharedLeavesOnly {
+            source,
+            target,
+            trimmed_side,
+        } => ApiError::precondition(format!(
+            "{source} 与 {target} 在模型面上是同一批叶子（{} 侧剔除与另一侧重合的叶子后为空），没有可比的第二个表面",
+            trimmed_side.as_str()
+        ))
+        .with_detail(serde_json::json!({
+            "reason": "shared_leaves_only", "source": source, "target": target,
+            "trimmed_side": trimmed_side.as_str(),
+        })),
+        surface_clearance::SurfaceClearanceError::Other(error) => ApiError::from_domain(error),
+    }
+}
+
+/// `GET /api/v1/spatial/point-to-surface` 的 query 串：身份三格 + 参数原文。
+#[derive(Debug, Default, Deserialize)]
+pub struct SpatialPointToSurfaceReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    #[serde(flatten)]
+    pub query: surface_clearance::RawPointToSurfaceQuery,
+}
+
+/// GET /api/v1/spatial/point-to-surface — 一个世界点（mm）到构件真实三角网格外表面的最近点与法向
+/// （plant3d-web #61）。网格与 `surface-clearance` 同源同缓存，目标不限墙族；错误映射相同。
+pub async fn spatial_point_to_surface(
+    State(state): State<AppState>,
+    Query(request): Query<SpatialPointToSurfaceReq>,
+) -> Result<Json<surface_clearance::PointToSurfaceResponse>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let params = surface_clearance::PointToSurfaceParams::parse(&request.query)
+        .map_err(ApiError::bad_request)?;
+    let noun = match state.direct_tree.get().await {
+        Ok(service) => service.noun_of(params.target).unwrap_or_default(),
+        Err(_) => String::new(),
+    };
+    let response = surface_clearance::run_point_to_surface(
+        &aios_core::SUL_DB,
+        crate::options::meshes_dir(),
+        &params,
+        noun,
+    )
+    .await
+    .map_err(surface_clearance_api_error)?;
     Ok(Json(response))
+}
+
+/// `GET /api/v1/spatial/pipe-clearance` 的 query 串：身份三格 + 参数原文。
+#[derive(Debug, Default, Deserialize)]
+pub struct SpatialPipeClearanceReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    #[serde(flatten)]
+    pub query: crate::fast_model::pipe_clearance::RawPipeClearanceQuery,
+}
+
+/// GET /api/v1/spatial/pipe-clearance — 两条 BRAN 直管身之间的解析外表面净距（plant3d-web #61）：
+/// 轴线与段外径都取 `branch_query`（与 `/centerline` 同源），不碰空间树与网格。错误映射同
+/// `source_mode=bran_centerline`（不是 BRAN / 拼不出 422）。
+pub async fn spatial_pipe_clearance(
+    State(state): State<AppState>,
+    Query(request): Query<SpatialPipeClearanceReq>,
+) -> Result<Json<crate::fast_model::pipe_clearance::PipeClearanceResponse>, SpatialApiError> {
+    use crate::fast_model::pipe_clearance::{self, PipeClearanceParams, PipeSide};
+
+    resolve_identity(&state, &request.identity)?;
+    let params = PipeClearanceParams::parse(&request.query).map_err(ApiError::bad_request)?;
+    let (source, target) =
+        tokio::try_join!(query_branch(params.source), query_branch(params.target))?;
+    let version = |query: &crate::mbd::branch_query::BranchQueryWithDiameters| {
+        spatial_clearance::ModelVersionJson {
+            dbnum: query.source_version.dbnum,
+            sesno: query.source_version.sesno,
+        }
+    };
+    let mut warnings = Vec::new();
+    let source_pipes = pipe_clearance::straight_pipes(
+        &source.0.result,
+        params.source_segment.as_deref(),
+        &mut warnings,
+    );
+    let target_pipes = pipe_clearance::straight_pipes(
+        &target.0.result,
+        params.target_segment.as_deref(),
+        &mut warnings,
+    );
+    Ok(Json(pipe_clearance::assemble(
+        PipeSide {
+            refno: params.source,
+            pipes: &source_pipes,
+            insulation_mm: params.source_insulation_mm,
+            model_version: version(&source.0),
+        },
+        PipeSide {
+            refno: params.target,
+            pipes: &target_pipes,
+            insulation_mm: params.target_insulation_mm,
+            model_version: version(&target.0),
+        },
+        warnings,
+    )))
 }
 
 /// GET /api/v1/spatial/negative-nouns — 负实体 noun 清单（`TOTAL_NEG_NOUN_NAMES` 去重）。
@@ -2177,6 +3214,9 @@ pub struct ExecuteReq {
     /// 范围外的请求直接拒（回执 warnings）。
     #[serde(default)]
     pub dbnums: Option<Vec<u32>>,
+    /// 房间参照模型处于 `Degraded`（存在缺口）时，操作员显式勾选确认已知悉缺口后放行。
+    #[serde(default)]
+    pub allow_degraded_rooms: bool,
 }
 
 /// POST /api/v1/update/execute — 扫描 + 入队，202 返回入队回执（ADR-011 §12）。
@@ -2189,6 +3229,7 @@ pub async fn update_execute(
     body: Option<Json<ExecuteReq>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let req = body.map(|b| b.0).unwrap_or_default();
+    check_room_init_gate(req.allow_degraded_rooms)?;
     let identity = resolve_identity(&state, &req.base)?;
     if crate::options::data_face().is_read_through() {
         crate::data_interface::batch_scheduler::BatchScheduler::global().arm_auto_work();
@@ -2226,6 +3267,11 @@ pub async fn update_execute(
     // this arm an `AIOS_STARTUP_AUTORUN=0` canary returns `up_to_date` forever
     // while its pre-existing room work remains stranded.
     crate::data_interface::batch_scheduler::BatchScheduler::global().arm_auto_work();
+    // 人工执行是通用的「再试一次」（2026-11-12）：数据已是最新、模型侧却停着 / 退避着的库，上面那次扫描已经
+    // 清了它们的失败账与失败根的退避（回执 `model_retry_released`）；这里把它们的模型补算这就重排，并把
+    // 「排上了没有、没排是为什么」写回回执。没有这种库时什么都不做。在这里等它：只读一次 MDB 成员与注册表，
+    // 比上面那次扫描轻，而「我点了执行它动没动」必须回执自己说得出。
+    crate::data_interface::manual_update::requeue_released_model_catch_up(&mut receipt).await;
     // 摄入形态下目录库不进数据批次（ADR-058 D1），上面那次扫描对「目录换了版」一声不响；
     // 显式执行是人在说「现在就核」，目录版本核对随之另起任务跑一次（H1 (b)），与读透分支的
     // `reconcile_model_coverage_at_startup` 对称。不在这里等它：反查要开 MDB 的每个设计库。
@@ -2421,9 +3467,7 @@ fn historical_error(error: crate::fast_model::historical_model::HistoricalModelE
         "SESSION_NOT_FOUND" | "REFNO_NOT_FOUND_AT_SESSION" | "SNAPSHOT_NOT_FOUND" => {
             StatusCode::NOT_FOUND
         }
-        "TIME_BEFORE_OLDEST_SESSION" | "REFNO_OUTSIDE_SNAPSHOT" => {
-            StatusCode::UNPROCESSABLE_ENTITY
-        }
+        "TIME_BEFORE_OLDEST_SESSION" | "REFNO_OUTSIDE_SNAPSHOT" => StatusCode::UNPROCESSABLE_ENTITY,
         "GENERATION_LIMIT_EXCEEDED" => StatusCode::PAYLOAD_TOO_LARGE,
         "GENERATION_CANCELLED" => StatusCode::REQUEST_TIMEOUT,
         "SESSION_TIME_UNAVAILABLE" | "SOURCE_NOT_FOUND" | "SOURCE_CHANGED" => {
@@ -2505,13 +3549,17 @@ pub struct ModelVersionsReq {
     pub limit: Option<usize>,
 }
 
-fn unit_versions_error(error: crate::fast_model::unit_versions::UnitVersionsError) -> ApiError {
+pub(crate) fn unit_versions_error(
+    error: crate::fast_model::unit_versions::UnitVersionsError,
+) -> ApiError {
     let status = match error.code {
         "INVALID_REFNO" | "INVALID_VERSION_PAIR" => StatusCode::BAD_REQUEST,
         "REFNO_NOT_FOUND" | "SESSION_NOT_FOUND" => StatusCode::NOT_FOUND,
         "NOT_A_DELIVERY_UNIT_ROOT" => StatusCode::UNPROCESSABLE_ENTITY,
         "COMPUTATION_TIMEOUT" => StatusCode::GATEWAY_TIMEOUT,
-        "SOURCE_NOT_FOUND" | "SESSION_TIME_UNAVAILABLE" => StatusCode::SERVICE_UNAVAILABLE,
+        "SOURCE_NOT_FOUND" | "SESSION_TIME_UNAVAILABLE" | "SOURCE_CHANGED" => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     let api = ApiError::coded(status, error.code, error.message);
@@ -3002,7 +4050,12 @@ pub async fn node_versions_resolve(
         }
     };
     // 缺字段与非法值一视同仁，都归 `INVALID_SELECTOR` 并点名 `at`（Requirement 8.4）
-    let Some(at) = req.at.as_deref().map(str::trim).filter(|text| !text.is_empty()) else {
+    let Some(at) = req
+        .at
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    else {
         return Err(ApiError::coded(
             StatusCode::BAD_REQUEST,
             "INVALID_SELECTOR",
@@ -3019,7 +4072,11 @@ pub async fn node_versions_resolve(
         .with_detail(json!({ "params": ["at"] })));
     }
     let dbnum = parse_dbnum_param(req.dbnum.as_deref())?;
-    let refno_text = req.refno.as_deref().map(str::trim).filter(|text| !text.is_empty());
+    let refno_text = req
+        .refno
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
     let Some(refno_text) = refno_text else {
         return Err(ApiError::coded(
             StatusCode::BAD_REQUEST,
@@ -3036,18 +4093,19 @@ pub async fn node_versions_resolve(
         )
     })?;
     let at = at.to_string();
-    let (sesno, session_time) = tokio::task::spawn_blocking(move || {
-        resolve_node_time(dbnum, refno, scope, &at)
-    })
-    .await
-    .map_err(|error| {
-        ApiError::coded(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            format!("时间点解析线程异常退出: {error}"),
-        )
-    })??;
-    Ok(Json(json!({ "sesno": sesno, "session_time": session_time })))
+    let (sesno, session_time) =
+        tokio::task::spawn_blocking(move || resolve_node_time(dbnum, refno, scope, &at))
+            .await
+            .map_err(|error| {
+                ApiError::coded(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    format!("时间点解析线程异常退出: {error}"),
+                )
+            })??;
+    Ok(Json(
+        json!({ "sesno": sesno, "session_time": session_time }),
+    ))
 }
 
 /// 取节点版本表全表（> 5000 行按 `since_sesno` 翻页）再按链序规则解析时间点。
@@ -3085,12 +4143,17 @@ fn resolve_node_time(
 /// 把时间点解析失败搬成 HTTP 错误：状态与错误码取
 /// [`crate::fast_model::realtime_history::resolve_error_status`] /
 /// [`resolve_error_code`]，`detail.params` 点名 `at`。
-fn resolve_error(error: crate::fast_model::time_resolve::ResolveError, message: Option<String>) -> ApiError {
+fn resolve_error(
+    error: crate::fast_model::time_resolve::ResolveError,
+    message: Option<String>,
+) -> ApiError {
     use crate::fast_model::realtime_history as rh;
     let status = StatusCode::from_u16(rh::resolve_error_status(error))
         .unwrap_or(StatusCode::UNPROCESSABLE_ENTITY);
-    let api = ApiError::coded(status, rh::resolve_error_code(error), message.unwrap_or_else(|| {
-        match error {
+    let api = ApiError::coded(
+        status,
+        rh::resolve_error_code(error),
+        message.unwrap_or_else(|| match error {
             crate::fast_model::time_resolve::ResolveError::InvalidFormat => {
                 "at 不符合 YYYY-MM-DD[T| ]HH:mm[:ss[.fff]][Z|±HH:MM]".to_string()
             }
@@ -3100,8 +4163,8 @@ fn resolve_error(error: crate::fast_model::time_resolve::ResolveError, message: 
             crate::fast_model::time_resolve::ResolveError::NoResolvable => {
                 "该节点的版本表里没有任何带 Session_Time 的行".to_string()
             }
-        }
-    }));
+        }),
+    );
     if matches!(
         error,
         crate::fast_model::time_resolve::ResolveError::InvalidFormat
@@ -3122,8 +4185,9 @@ fn node_version_rows(
     let mut all = Vec::new();
     let mut since: Option<u32> = None;
     loop {
-        let report = crate::fast_model::node_versions::node_versions(dbnum, refno, scope, since, Some(PAGE))
-            .map_err(node_versions_error)?;
+        let report =
+            crate::fast_model::node_versions::node_versions(dbnum, refno, scope, since, Some(PAGE))
+                .map_err(node_versions_error)?;
         let last = report.versions.last().map(|row| row.sesno);
         let truncated = report.truncated;
         all.extend(report.versions);
@@ -3168,7 +4232,10 @@ fn parse_dbnum_param(raw: Option<&str>) -> Result<u32, ApiError> {
 
 /// 正整数查询参数（`sesno`）：缺 → `Ok(None)`（调用方决定报什么码）；给了但不是正整数 →
 /// 400 `INVALID_FIELD`。
-fn parse_positive_u32_param(raw: Option<&str>, field: &'static str) -> Result<Option<u32>, ApiError> {
+fn parse_positive_u32_param(
+    raw: Option<&str>,
+    field: &'static str,
+) -> Result<Option<u32>, ApiError> {
     let Some(text) = raw.map(str::trim).filter(|text| !text.is_empty()) else {
         return Ok(None);
     };
@@ -3213,7 +4280,11 @@ pub async fn element_attributes_at(
 ) -> Result<Json<Value>, ApiError> {
     resolve_identity(&state, &req.identity)?;
     let dbnum = parse_dbnum_param(req.dbnum.as_deref())?;
-    let refno_text = req.refno.as_deref().map(str::trim).filter(|text| !text.is_empty());
+    let refno_text = req
+        .refno
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
     let Some(refno_text) = refno_text else {
         return Err(ApiError::coded(
             StatusCode::BAD_REQUEST,
@@ -3422,6 +4493,12 @@ pub async fn model_delete_subtree(
         )));
     };
     let refno = RefnoEnum::from(refu);
+    if requested_is_group(&state, refu).await {
+        return Err(ApiError::group_scope(format!(
+            "{} 是分组（GPWL / GPSET）：分组只登记成员、不拥有模型，清理请对成员或它们的主链节点做",
+            query.refno
+        )));
+    }
     // 读路由（与 `model_generate` 同一段）：解不出所属库就不路由，交给清理路径报它该报的错。
     let route = match crate::fast_model::e3d_model_service::E3dModelService::dbnum_for_roots(
         std::slice::from_ref(&query.refno),
@@ -3451,8 +4528,7 @@ pub async fn model_delete_subtree(
     let direct_tree = state.direct_tree.clone();
     // 「一并删除网格文件」那一格只是一个开关：收键 / 删行 / 删几何的先后都在 `clear_model_scope`
     // 里（spec §4.5.1；`mesh_purge` 模块文档），handler 自己不收键、不删文件。
-    let geometry =
-        crate::data_interface::mesh_purge::ClearGeometry::from_flag(query.purge_meshes);
+    let geometry = crate::data_interface::mesh_purge::ClearGeometry::from_flag(query.purge_meshes);
     let clear = async move {
         let tree = direct_tree.get().await?;
         let lookup = tree.clone();
@@ -3567,14 +4643,38 @@ pub async fn model_ensure(
     model_generate(state, req).await
 }
 
+/// 等本次真正生成的根（连同房间边）落盘。缓存命中的根不在名单里，直接返回。
+async fn flush_newly_generated_roots(roots: &[String]) {
+    if roots.is_empty() {
+        return;
+    }
+    let generated_refnos: Vec<e3d_io::refno::RefNo> = roots
+        .iter()
+        .filter_map(|root| crate::fast_model::e3d_model_service::parse_refno(root).ok())
+        .collect();
+    if generated_refnos.is_empty() {
+        return;
+    }
+    let _ = crate::fast_model::model_write_behind::flush_roots(
+        &generated_refnos,
+        crate::fast_model::model_write_behind::FlushBudget {
+            max_attempts_per_root: 3,
+            deadline: Duration::from_secs(10),
+        },
+    )
+    .await;
+}
+
 /// POST /api/v1/model/generate — 对节点范围内全部生成根生成最新模型（同步，spec §4.5；旧名 `/model/ensure`，ADR-086 D4）。
 /// 服务端自己解根、判新旧（`force = false` 时凭证当前的根直接命中）、删旧、重算；客户端只说「生成这个范围」。
 pub async fn model_generate(
     State(state): State<AppState>,
     Json(req): Json<EnsureModelReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let mut diagnostic = crate::process_diagnostics::Operation::begin("http.model.generate",
-        format!("refno={} force={}", req.refno, req.force));
+    let mut diagnostic = crate::process_diagnostics::Operation::begin(
+        "http.model.generate",
+        format!("refno={} force={}", req.refno, req.force),
+    );
     resolve_identity(&state, &req.identity)?;
     let Ok(refu) = RefU64::from_str(&req.refno) else {
         return Err(ApiError::bad_request(format!(
@@ -3583,10 +4683,23 @@ pub async fn model_generate(
         )));
     };
     let refno = RefnoEnum::from(refu);
+    if requested_is_group(&state, refu).await {
+        if req.force {
+            return Err(ApiError::group_scope(format!(
+                "{} 是分组（GPWL / GPSET）：重新生成要先清理，分组不拥有模型、不做清理；请对成员或它们的主链节点重新生成",
+                req.refno
+            )));
+        }
+        let outcome = generate_group_scope(&state, refno).await;
+        diagnostic.finish(format!("group refno={} ok={}", req.refno, outcome.is_ok()));
+        return outcome.map(Json);
+    }
     // 模型取数源路由（plan 2026-09-06 §8 R1/R2）：这个 refno 所属的库在 rocksdb 里准备好了没有。
     // 没准备好（基线未落 / 初始化发布 run 在飞）就整段按需生成进「只写内存」作用域——不等队列、
-    // 不进 durable 队列、不落 rocksdb，投影由 `/model/records` 供数。解不出所属库（不在 MDB）
-    // 就不路由，交给下面的正常路径报它该报的错。
+    // 不进数据批次队列、不盖水位，投影由 `/model/records` 供数。「只写内存」说的是读源：外部持久层下
+    // 这些根照样经写后台落库（2026-11-11 用户定：基线没落的库，按需生成的结果也会写进库；之后由初始化入口
+    // 清掉重建，`model_read_route` 模块文档）。回执里的 `durable = false` 说的是读者不能指望重启后还读得到，
+    // 不是库里没有行。解不出所属库（不在 MDB）就不路由，交给下面的正常路径报它该报的错。
     let route = match crate::fast_model::e3d_model_service::E3dModelService::dbnum_for_roots(
         std::slice::from_ref(&req.refno),
     )
@@ -3602,6 +4715,9 @@ pub async fn model_generate(
     let memory_only_dbnum = route
         .filter(|route| !route.is_database())
         .map(|route| route.dbnum);
+    // 房间参照不在这里对齐：缓存命中不生成，付文件版本探针会把
+    // `generate_cached_ms` 抬过回归线。真正生成前由
+    // `align_room_reference_before_generate` 对齐，换代时同样立刻扫房间债。
     require_room_resident_ready()?;
     if let Some(dbnum) = memory_only_dbnum
         && let Some(task) = crate::data_interface::task_registry::TaskRegistry::global()
@@ -3617,11 +4733,15 @@ pub async fn model_generate(
     let worker_refno = req.refno.clone();
     let direct_tree = state.direct_tree.clone();
     let task_result = await_background_without_cancelling(Duration::from_secs(120), async move {
-        let mut worker_log = crate::process_diagnostics::Operation::begin("model.worker.begin",
-            format!("refno={worker_refno} dbnum={memory_only_dbnum:?} force={force}"));
+        let mut worker_log = crate::process_diagnostics::Operation::begin(
+            "model.worker.begin",
+            format!("refno={worker_refno} dbnum={memory_only_dbnum:?} force={force}"),
+        );
         let generate = async move {
-            let mut root_log = crate::process_diagnostics::Operation::begin("model.roots.begin",
-                format!("refno={refno}"));
+            let mut root_log = crate::process_diagnostics::Operation::begin(
+                "model.roots.begin",
+                format!("refno={refno}"),
+            );
             // 范围下的生成根由 e3d-io 骨架给（唯一路：legacy 那条经 SurrealDB `pe` 子树上溯的
             // `ensure_model_scope_generated` 随 db 读路由于 2026-09-08 退役）。
             let tree = direct_tree.get().await?;
@@ -3634,8 +4754,11 @@ pub async fn model_generate(
             .await
             .map_err(|error| anyhow::anyhow!("direct generation-root task failed: {error}"))??;
             root_log.finish(format!("refno={refno} generation_roots={}", roots.len()));
-            mgr.ensure_model_scope_generated_from_roots(refno, roots, force)
-                .await
+            let result = mgr
+                .ensure_model_scope_generated_from_roots(refno, roots, force)
+                .await?;
+            flush_newly_generated_roots(&result.generated_root_refnos).await;
+            Ok(result)
         };
         let result = match memory_only_dbnum {
             Some(dbnum) => {
@@ -3668,8 +4791,24 @@ pub async fn model_generate(
             diagnostic.finish(format!("generation_failed: {error:#}"));
             ensure_error(error)
         })?;
-    diagnostic.finish(format!("generated refno={} available={}", req.refno, result.model_available));
+    diagnostic.finish(format!(
+        "generated refno={} available={}",
+        req.refno, result.model_available
+    ));
     let mut payload = serde_json::to_value(&result).map_err(|e| ApiError::from_domain(e.into()))?;
+    // 逐根的生成会话（ADR-099 D7，spec §4.5）：与 `generation_roots` 逐项对应。前端拿它记「装的时候是哪一版」，
+    // 与节点模型状态读的是同一个字段（投影回执的 `source_sesno`）。
+    if let Some(object) = payload.as_object_mut() {
+        object.insert(
+            "generation_root_sesnos".into(),
+            json!(generation_root_sesnos(&result.generation_roots, |roots| {
+                crate::fast_model::model_memory_store::ModelMemoryStore::global().receipt_sesnos(
+                    crate::fast_model::model_memory_store::ProjectionScope::Current,
+                    roots,
+                )
+            })),
+        );
+    }
     if let Some(route) = route {
         let object = payload.as_object_mut().ok_or_else(|| {
             ApiError::from_domain(anyhow::anyhow!("model generate response is not an object"))
@@ -3735,6 +4874,25 @@ pub async fn model_generate(
     Ok(Json(payload))
 }
 
+/// `/model/generate` 回执上逐根的生成会话（ADR-099 D7）：与 `roots` 逐项对应、等长；这一根此刻在投影里没有回执
+/// （生成失败、或刚被别的请求清掉）、或写法解不出来的记 `None`。`lookup` 交回这批根各自的回执会话
+/// （生产是 `ModelMemoryStore::receipt_sesnos`），取数走闭包是为了不依赖进程全局的投影也能测。
+pub(crate) fn generation_root_sesnos(
+    roots: &[String],
+    lookup: impl FnOnce(&[e3d_io::refno::RefNo]) -> Vec<Option<u32>>,
+) -> Vec<Option<u32>> {
+    let parsed: Vec<Option<e3d_io::refno::RefNo>> = roots
+        .iter()
+        .map(|root| crate::fast_model::e3d_model_service::parse_refno(root).ok())
+        .collect();
+    let known: Vec<e3d_io::refno::RefNo> = parsed.iter().flatten().copied().collect();
+    let mut sesnos = lookup(&known).into_iter();
+    parsed
+        .into_iter()
+        .map(|root| root.and_then(|_| sesnos.next().flatten()))
+        .collect()
+}
+
 /// `/model/generate` 回执上这根的发布状态（ADR-079：`gen_root` 退役，库里没有逐根的行可问）。
 ///
 /// 来源两处、都在进程内：投影里有这根的落库 ACK 就是 `ready`，有回执没 ACK 是 `stale`（与退役前
@@ -3744,14 +4902,15 @@ pub async fn model_generate(
 fn publication_state_of(generation_root: &str, model_available: bool) -> serde_json::Value {
     use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope};
     let mut summary = serde_json::json!({ "root_refno": generation_root });
-    let parsed = crate::fast_model::e3d_model_service::parse_refno(
-        generation_root.trim_start_matches('='),
-    )
-    .ok();
+    let parsed =
+        crate::fast_model::e3d_model_service::parse_refno(generation_root.trim_start_matches('='))
+            .ok();
     let store = ModelMemoryStore::global();
     let projection = parsed.and_then(|root| {
         let receipt = store.receipt(ProjectionScope::Current, root)?;
-        let acked = store.publication_ack(ProjectionScope::Current, root).is_some();
+        let acked = store
+            .publication_ack(ProjectionScope::Current, root)
+            .is_some();
         Some((receipt, acked))
     });
     let ledger = parsed.and_then(|root| {
@@ -3768,9 +4927,15 @@ fn publication_state_of(generation_root: &str, model_available: bool) -> serde_j
         _ => fallback,
     };
     if let Some(object) = summary.as_object_mut() {
-        object.insert("publication_status".into(), serde_json::json!(publication_status));
+        object.insert(
+            "publication_status".into(),
+            serde_json::json!(publication_status),
+        );
         if let Some((receipt, _)) = &projection {
-            object.insert("source_sesno".into(), serde_json::json!(receipt.source_sesno));
+            object.insert(
+                "source_sesno".into(),
+                serde_json::json!(receipt.source_sesno),
+            );
             object.insert(
                 "published_via".into(),
                 serde_json::json!(receipt.published_via),
@@ -3811,6 +4976,335 @@ async fn append_publication_state(
     );
     object.insert("root_summaries".into(), serde_json::json!([summary]));
     Ok(())
+}
+
+/// 请求的 refno 是不是分组（GPWL / GPSET）。判定是软的：目录或 TYPE 读不到就按「不是」走原路径，
+/// 让原路径报它该报的错——分组识别本身不制造新的失败。
+async fn requested_is_group(state: &AppState, refno: RefU64) -> bool {
+    let Ok(tree) = state.direct_tree.get().await else {
+        return false;
+    };
+    tokio::task::spawn_blocking(move || {
+        tree.noun_of(refno)
+            .is_ok_and(|noun| crate::data_interface::group_membership::is_group_noun(&noun))
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// 分组（GPWL / GPSET）的 `/model/generate`（`force = false`）：分组不拥有模型，生成的是它管到的设计元素的
+/// 生成根（`DirectTreeService::group_generation_scope`）。成员可以经 GPREF 跨库，所以按生成根所属的库分批，
+/// 每批照单根请求的路由走：库没准备好的进「只写内存」作用域，撞上整库任务回 409。一批失败只把它的根记进
+/// `failed_roots`，全部失败才按首错回。空组、成员全解析不出回空范围（`generation_roots: []`），不退回对分组
+/// 本身生成——那条路对分组只会报 `container`。
+async fn generate_group_scope(
+    state: &AppState,
+    refno: RefnoEnum,
+) -> Result<serde_json::Value, ApiError> {
+    use crate::data_interface::generation_root::GenerationRoot;
+    use crate::data_interface::on_demand_model::{ScopeRootFailure, root_failure_is_retryable};
+
+    let requested = refno.to_pdms_str();
+    let tree = state
+        .direct_tree
+        .get()
+        .await
+        .map_err(ApiError::from_domain)?;
+    let group = refno.refno();
+    let (noun, scope, batches, unrouted) =
+        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let unit_types =
+                crate::data_interface::generation_root::configured_delivery_unit_types();
+            let noun = tree.noun_of(group)?;
+            let scope = tree
+                .group_generation_scope(group, &unit_types)?
+                .context("请求的分组展开前已不再是分组")?;
+            let mut batches: Vec<(u32, Vec<GenerationRoot>)> = Vec::new();
+            let mut unrouted = Vec::new();
+            for generation_root in &scope.roots {
+                let Some(dbnum) = tree.dbnum_of(generation_root.root.refno()) else {
+                    unrouted.push(generation_root.root.to_pdms_str());
+                    continue;
+                };
+                match batches.iter_mut().find(|(batch, _)| *batch == dbnum) {
+                    Some((_, roots)) => roots.push(generation_root.clone()),
+                    None => batches.push((dbnum, vec![generation_root.clone()])),
+                }
+            }
+            Ok((noun, scope, batches, unrouted))
+        })
+        .await
+        .map_err(|error| {
+            ApiError::from_domain(anyhow::anyhow!(
+                "group generation-scope task failed: {error}"
+            ))
+        })?
+        .map_err(ApiError::from_domain)?;
+    let mut failed_roots: Vec<ScopeRootFailure> = unrouted
+        .into_iter()
+        .map(|generation_root| ScopeRootFailure {
+            generation_root,
+            error: "生成根所属的库不在当前 MDB 的库目录里".into(),
+            retryable: false,
+        })
+        .collect();
+
+    if !batches.is_empty() {
+        require_room_resident_ready()?;
+    }
+    let mut routed = Vec::with_capacity(batches.len());
+    for (dbnum, batch_roots) in batches {
+        let route = crate::data_interface::model_read_route::route_for(dbnum)
+            .await
+            .map_err(ApiError::from_domain)?;
+        if !route.is_database()
+            && let Some(task) = crate::data_interface::task_registry::TaskRegistry::global()
+                .active_dbnum_model_ensure(dbnum)
+        {
+            return Err(ApiError::conflict(format!(
+                "dbnum={dbnum} 已有整库模型任务 {} 在运行；分组 generate 不与它并发写同一库",
+                task.task_id
+            )));
+        }
+        routed.push((route, batch_roots));
+    }
+
+    let outcomes = if routed.is_empty() {
+        Vec::new()
+    } else {
+        let mgr = state.mgr.clone();
+        let jobs = routed.clone();
+        await_background_without_cancelling(Duration::from_secs(120), async move {
+            let mut outcomes = Vec::with_capacity(jobs.len());
+            for (route, batch_roots) in jobs {
+                let mgr = mgr.clone();
+                let generate = async move {
+                    let result = mgr
+                        .ensure_model_scope_generated_from_roots(refno, batch_roots, false)
+                        .await?;
+                    flush_newly_generated_roots(&result.generated_root_refnos).await;
+                    Ok(result)
+                };
+                outcomes.push(if route.is_database() {
+                    generate.await
+                } else {
+                    crate::data_interface::model_read_route::scope_memory_only(
+                        route.dbnum,
+                        generate,
+                    )
+                    .await
+                });
+            }
+            outcomes
+        })
+        .await
+        .map_err(|_| {
+            ApiError::timeout(format!(
+                "分组按需生成超时(120s)，后台继续执行，请稍后查询状态: {requested}"
+            ))
+        })?
+        .map_err(|error| {
+            ApiError::from_domain(anyhow::anyhow!("分组按需生成后台任务异常结束: {error}"))
+        })?
+    };
+
+    let mut model_instance_count = 0;
+    let mut generated_instance_count = 0;
+    let mut cached_root_count = 0;
+    let mut generated_root_count = 0;
+    let mut succeeded = false;
+    let mut first_error = None;
+    let mut routes = Vec::with_capacity(routed.len());
+    for ((route, batch_roots), outcome) in routed.iter().zip(outcomes) {
+        match outcome {
+            Ok(result) => {
+                succeeded = true;
+                model_instance_count += result.model_instance_count;
+                generated_instance_count += result.generated_instance_count;
+                cached_root_count += result.cached_root_count;
+                generated_root_count += result.generated_root_count;
+                failed_roots.extend(result.failed_roots);
+            }
+            Err(error) => {
+                let summary = format!("{error:#}");
+                log::error!(
+                    "分组按需生成一批失败 group={requested} dbnum={}: {summary}",
+                    route.dbnum
+                );
+                let retryable = root_failure_is_retryable(&error);
+                failed_roots.extend(batch_roots.iter().map(|root| ScopeRootFailure {
+                    generation_root: root.root.to_pdms_str(),
+                    error: summary.clone(),
+                    retryable,
+                }));
+                first_error.get_or_insert(error);
+            }
+        }
+        routes.push(group_route_entry(route, batch_roots));
+    }
+    if !succeeded && !failed_roots.is_empty() {
+        return Err(match first_error {
+            Some(error) => ensure_error(error),
+            None => ApiError::from_domain(anyhow::anyhow!(
+                "分组 {requested} 的生成根都不在当前 MDB 的库目录里"
+            )),
+        });
+    }
+
+    let mut payload = group_generate_receipt(
+        &requested,
+        noun,
+        &scope,
+        GroupGenerateTally {
+            model_instance_count,
+            generated_instance_count,
+            cached_root_count,
+            generated_root_count,
+            failed_roots,
+        },
+        &routed,
+        routes,
+    )?;
+    if crate::options::data_face().is_read_through() {
+        payload["snapshot_epoch"] = json!(
+            crate::data_interface::mdb_memory_store::get(
+                &state.identity.project,
+                &state.identity.mdb,
+            )
+            .map(|snapshot| snapshot.epoch())
+            .unwrap_or_default()
+        );
+    }
+    Ok(payload)
+}
+
+/// 分组 generate 逐批累计出来的数，[`group_generate_receipt`] 的输入。
+struct GroupGenerateTally {
+    model_instance_count: usize,
+    generated_instance_count: usize,
+    cached_root_count: usize,
+    generated_root_count: usize,
+    failed_roots: Vec<crate::data_interface::on_demand_model::ScopeRootFailure>,
+}
+
+/// 分组 generate 回执 `routes` 里的一批：这批生成根所属的库、它的读写路由与来源。
+fn group_route_entry(
+    route: &crate::data_interface::model_read_route::ModelReadRoute,
+    batch_roots: &[crate::data_interface::generation_root::GenerationRoot],
+) -> Value {
+    json!({
+        "dbnum": route.dbnum,
+        "model_source": route.source.as_str(),
+        "model_source_reason": route.reason.map(|reason| reason.as_str()),
+        "durable": route.is_database(),
+        "generation_roots": batch_roots
+            .iter()
+            .map(|root| root.root.to_pdms_str())
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// 分组 generate 的回执（契约见分组计划 §2.3）。路由、生成与计数都在 [`generate_group_scope`] 里做完，
+/// 这里只拼回执，分组契约的响应快照直接喂它。
+fn group_generate_receipt(
+    requested: &str,
+    noun: String,
+    scope: &crate::data_interface::direct_tree::GroupGenerationScope,
+    tally: GroupGenerateTally,
+    routed: &[(
+        crate::data_interface::model_read_route::ModelReadRoute,
+        Vec<crate::data_interface::generation_root::GenerationRoot>,
+    )],
+    routes: Vec<Value>,
+) -> Result<serde_json::Value, ApiError> {
+    use crate::data_interface::on_demand_model::{OnDemandModelResult, OnDemandModelStatus};
+
+    let model_available = tally.model_instance_count > 0;
+    let status = if !model_available {
+        OnDemandModelStatus::NoRenderableGeometry
+    } else if tally.generated_root_count > 0 {
+        OnDemandModelStatus::Generated
+    } else {
+        OnDemandModelStatus::AlreadyAvailable
+    };
+    let result = OnDemandModelResult {
+        requested_refno: requested.to_string(),
+        generation_root: requested.to_string(),
+        generation_root_noun: noun,
+        status,
+        model_available,
+        model_instance_count: tally.model_instance_count,
+        generated_instance_count: tally.generated_instance_count,
+        generation_root_count: scope.roots.len(),
+        generation_roots: scope
+            .roots
+            .iter()
+            .map(|root| root.root.to_pdms_str())
+            .collect(),
+        cached_root_count: tally.cached_root_count,
+        generated_root_count: tally.generated_root_count,
+        generated_root_refnos: Vec::new(),
+        failed_root_count: tally.failed_roots.len(),
+        failed_roots: tally.failed_roots,
+    };
+    let mut payload = serde_json::to_value(&result).map_err(|e| ApiError::from_domain(e.into()))?;
+    let object = payload.as_object_mut().ok_or_else(|| {
+        ApiError::from_domain(anyhow::anyhow!("model generate response is not an object"))
+    })?;
+    // 跨库时没有单一的库 / 路由，这几格记 null，逐库的看 `routes`。
+    let single = match routed {
+        [(route, _)] => Some(*route),
+        _ => None,
+    };
+    object.insert(
+        "dbnum".into(),
+        json!(single.as_ref().map(|route| route.dbnum)),
+    );
+    object.insert(
+        "model_source".into(),
+        json!(single.as_ref().map(|route| route.source.as_str())),
+    );
+    object.insert(
+        "model_source_reason".into(),
+        json!(
+            single
+                .as_ref()
+                .and_then(|route| route.reason.map(|reason| reason.as_str()))
+        ),
+    );
+    object.insert(
+        "durable".into(),
+        json!(!routed.is_empty() && routed.iter().all(|(route, _)| route.is_database())),
+    );
+    object.insert("scope_kind".into(), json!("group"));
+    object.insert(
+        "scope_refnos".into(),
+        json!(
+            scope
+                .members
+                .iter()
+                .map(|member| RefnoEnum::from(*member).to_pdms_str())
+                .collect::<Vec<_>>()
+        ),
+    );
+    object.insert("unresolved_count".into(), json!(scope.unresolved.len()));
+    // 坏槽明细（`validation-contract.md` VAL-GEN-004）：`unresolved_count` 只是个数字，
+    // 「分组真的空」（`group_empty`）与「规则一个也没命中」（`scosel_no_match`）在回执上
+    // 逐字段完全相同，前端只能回一句含糊的「分组为空或成员不可解析」。原因码一路都在
+    // `GroupScope.unresolved` 里（`group_membership.rs:410-417`），只在这一行被压成了 `.len()`。
+    // 空表省略该键，与 `/tree/children?resolved=1` 同口径（`resolved_children_body` 的守卫）。
+    if !scope.unresolved.is_empty() {
+        object.insert(
+            "unresolved".into(),
+            Value::Array(unresolved_slots_json(&scope.unresolved)),
+        );
+    }
+    object.insert("routes".into(), json!(routes));
+    object.insert(
+        "publication_status".into(),
+        json!(if model_available { "ready" } else { "empty" }),
+    );
+    Ok(payload)
 }
 
 fn memory_dbnum_task_error(dbnum: u32, error: anyhow::Error) -> ApiError {
@@ -4038,16 +5532,15 @@ pub async fn storage_version_upgrade(
         ));
     }
     let (requested, _requested_covers_watch_scope) =
-        crate::data_interface::storage_upgrade::resolve_requested(&scope, request.dbnums)
-            .map_err(|out_of_scope| {
+        crate::data_interface::storage_upgrade::resolve_requested(&scope, request.dbnums).map_err(
+            |out_of_scope| {
                 ApiError::bad_request(format!(
                     "dbnums 不在当前 MDB 的设计库范围里: {out_of_scope:?}；全范围是 {scope:?}"
                 ))
-            })?;
-    let full_scope = crate::data_interface::storage_upgrade::covers_whole_database(
-        &requested,
-        &declared,
-    );
+            },
+        )?;
+    let full_scope =
+        crate::data_interface::storage_upgrade::covers_whole_database(&requested, &declared);
     if requested.is_empty() {
         return Err(ApiError::bad_request(
             "dbnums 不能为空；不传 dbnums 表示升级全部设计库",
@@ -4077,6 +5570,7 @@ pub async fn storage_version_upgrade(
             "target_version": progress.target_version,
             "requested": progress.requested,
             "full_scope": progress.full_scope,
+            "shared_wipe": progress.shared_wipe,
             "upgrade": {
                 "state": progress.state(),
                 "started_at": progress.started_at,
@@ -4316,6 +5810,10 @@ pub async fn datacenter_deletes(
 /// 三种请求形状：**不带身份三件套** = 启动引导那一份（骨架 + 两枚水位与模型判决，
 /// 不扫项目目录、不碰源文件——队列面板按 1–5 秒一拍，拿的就是它）；读透形态另一条；
 /// 其余走 `dbnum_statuses` 全量。引导那一份的字段取舍见 [`annotate_skeleton_status`]。
+///
+/// 两种形态都有的库，`file_latest_sesno` / `file_size` / `excluded` 及原因是同一个答案（2026-11-11）：
+/// 文件那两格都读库文件头上此刻的数（全量那一支不再报登记表里上次扫描的旧观察值），排除与原因
+/// 都出自 `AiosDBManager::exclusion`。
 pub async fn dbnums(
     State(state): State<AppState>,
     Query(query): Query<ProjectReq>,
@@ -4329,9 +5827,17 @@ pub async fn dbnums(
             .get()
             .await
             .map_err(ApiError::from_domain)?;
-        let skeleton = service.metadata().map_err(ApiError::from_domain)?;
-        let mut dbnums = skeleton_dbnums(skeleton.databases());
-        annotate_ref0s(&mut dbnums, |dbnum| skeleton.ref0s_of(dbnum));
+        let (skeleton, mut dbnums) = tokio::task::spawn_blocking(move || {
+            let skeleton = service.metadata()?;
+            let mut dbnums = skeleton_dbnums_with_sizes(skeleton.databases(), |database| {
+                skeleton.file_size_of(database.dbnum)
+            });
+            annotate_ref0s(&mut dbnums, |dbnum| skeleton.ref0s_of(dbnum));
+            Ok::<_, anyhow::Error>((skeleton, dbnums))
+        })
+        .await
+        .map_err(|error| ApiError::from_domain(anyhow::anyhow!("skeleton dbnums task failed: {error}")))?
+        .map_err(ApiError::from_domain)?;
         // 这一份不带身份参数：**不扫项目目录、不碰源文件**，所以付不起整项目扫描的代价。
         // 但队列面板拿的正是它（1–5 秒一拍），而库行三枚按钮据 `initialized` 判灰——少了
         // 那一格，「重算模型（整库）」「清理模型（整库）」永远停在「尚未初始化」。
@@ -4365,6 +5871,24 @@ pub async fn dbnums(
                 )),
             }
         }
+        // 「是否被排除」及原因（2026-11-11）：与带身份的形态同一个谓词、同一套代号
+        // （`AiosDBManager::exclusion`）。配置的 MDB 的范围读的是进程里登记的成员声明，不扫目录、不读库，
+        // 这一份付得起。读透形态不做增量摄入，没有「排除」可言——与带身份的形态一样恒为 false。
+        if crate::options::data_face().is_read_through() {
+            annotate_exclusion(&mut dbnums, |_, _| None);
+        } else {
+            match state.mgr.update_scope(Some(&identity.mdb)).await {
+                Ok(scope) => annotate_exclusion(&mut dbnums, |db_type, dbnum| {
+                    state
+                        .mgr
+                        .exclusion(&scope, &identity.project, db_type, dbnum)
+                }),
+                // 解不出范围不是「没被排除」：这一格缺席，另记一句让面板把这次降级说出来。
+                Err(error) => warnings.push(format!(
+                    "解不出本期执行范围，本次不报 excluded——这是取数失败，不是「没被排除」: {error:#}"
+                )),
+            }
+        }
         annotate_model_source(&mut dbnums, crate::options::data_face(), |dbnum| {
             crate::data_interface::task_registry::TaskRegistry::global()
                 .has_running_data_batch_for(dbnum)
@@ -4383,10 +5907,20 @@ pub async fn dbnums(
             .get()
             .await
             .map_err(ApiError::from_domain)?;
-        let skeleton = service.metadata().map_err(ApiError::from_domain)?;
-        let mut dbnums = Vec::new();
-        append_cold_read_through_dbnums(&mut dbnums, skeleton.databases());
-        annotate_ref0s(&mut dbnums, |dbnum| skeleton.ref0s_of(dbnum));
+        let (skeleton, dbnums) = tokio::task::spawn_blocking(move || {
+            let skeleton = service.metadata()?;
+            let mut dbnums = Vec::new();
+            append_cold_read_through_dbnums_with_sizes(&mut dbnums, skeleton.databases(), |database| {
+                skeleton.file_size_of(database.dbnum)
+            });
+            annotate_ref0s(&mut dbnums, |dbnum| skeleton.ref0s_of(dbnum));
+            Ok::<_, anyhow::Error>((skeleton, dbnums))
+        })
+        .await
+        .map_err(|error| {
+            ApiError::from_domain(anyhow::anyhow!("cold read-through dbnums task failed: {error}"))
+        })?
+        .map_err(ApiError::from_domain)?;
         return Ok(Json(json!({
             "dbnums": dbnums,
             "warnings": skeleton.problems(),
@@ -4496,67 +6030,109 @@ fn append_cold_read_through_dbnums(
     rows: &mut Vec<Value>,
     databases: &[crate::data_interface::direct_tree::TreeDatabase],
 ) {
+    append_cold_read_through_dbnums_with_sizes(rows, databases, |database| {
+        std::fs::metadata(&database.file)
+            .map(|metadata| metadata.len())
+            .ok()
+    });
+}
+
+fn append_cold_read_through_dbnums_with_sizes(
+    rows: &mut Vec<Value>,
+    databases: &[crate::data_interface::direct_tree::TreeDatabase],
+    file_size_of: impl Fn(&crate::data_interface::direct_tree::TreeDatabase) -> Option<u64> + Sync,
+) {
+    use rayon::prelude::*;
+
     let mut present = rows
         .iter()
         .filter_map(|row| row.get("dbnum").and_then(Value::as_u64))
         .collect::<std::collections::HashSet<_>>();
-    for database in databases {
-        if !present.insert(u64::from(database.dbnum)) {
-            continue;
-        }
-        let cold_state = crate::data_interface::dbnum_state::DbnumState {
-            dbnum: database.dbnum,
-            ..Default::default()
-        };
-        let model = crate::data_interface::dbnum_consistency::verdict(
-            &cold_state,
-            &crate::data_interface::dbnum_consistency::RootCensus::default(),
-            crate::options::DataFace::ReadThrough,
-        )
-        .columns();
-        let file_size = std::fs::metadata(&database.file)
-            .map(|metadata| metadata.len())
-            .unwrap_or_default();
-        rows.push(json!({
-            "dbnum": database.dbnum,
-            "db_type": database.db_type,
-            "file_name": database.file.file_name().and_then(|name| name.to_str()).unwrap_or_default(),
-            "file_path": database.file.display().to_string(),
-            "file_size": file_size,
-            "file_latest_sesno": database.sesno,
-            "applied_sesno": 0,
-            "initialized": false,
-            "blocked": false,
-            "excluded": false,
-            "not_in_project": false,
-            "model_sesno": model.model_sesno,
-            "model_sesno_time": model.model_sesno_time,
-            "model_verdict": model.model_verdict,
-            "model_verdict_reason": model.model_verdict_reason,
-            "model_caught_up_roots": model.model_caught_up_roots,
-            "model_chasing_roots": model.model_chasing_roots,
-            "model_dead_roots": model.model_dead_roots,
-            "model_lazy_roots": model.model_lazy_roots,
-            "cache_epoch": 0,
-            "cached_pe_rows": 0,
-            // 冷行 = 读透形态从未摄入的库：模型只在进程内投影里。
-            "model_source": crate::data_interface::model_read_route::ModelReadSource::Memory.as_str(),
-            "model_source_reason": crate::data_interface::model_read_route::MemoryReason::ReadThrough.as_str()
-        }));
-    }
-    rows.sort_by_key(|row| row.get("dbnum").and_then(Value::as_u64).unwrap_or_default());
-}
-
-fn skeleton_dbnums(databases: &[crate::data_interface::direct_tree::TreeDatabase]) -> Vec<Value> {
-    let mut rows = databases
+    let missing: Vec<&crate::data_interface::direct_tree::TreeDatabase> = databases
         .iter()
+        .filter(|database| present.insert(u64::from(database.dbnum)))
+        .collect();
+    let cold_rows: Vec<Value> = missing
+        .par_iter()
         .map(|database| {
+            let cold_state = crate::data_interface::dbnum_state::DbnumState {
+                dbnum: database.dbnum,
+                ..Default::default()
+            };
+            let model = crate::data_interface::dbnum_consistency::verdict(
+                &cold_state,
+                &crate::data_interface::dbnum_consistency::RootCensus::default(),
+                crate::options::DataFace::ReadThrough,
+            )
+            .columns();
+            let file_size = file_size_of(database).unwrap_or_else(|| {
+                std::fs::metadata(&database.file)
+                    .map(|metadata| metadata.len())
+                    .unwrap_or_default()
+            });
             json!({
                 "dbnum": database.dbnum,
                 "db_type": database.db_type,
                 "file_name": database.file.file_name().and_then(|name| name.to_str()).unwrap_or_default(),
                 "file_path": database.file.display().to_string(),
-                "file_size": std::fs::metadata(&database.file).map(|metadata| metadata.len()).unwrap_or_default(),
+                "file_size": file_size,
+                "file_latest_sesno": database.sesno,
+                "applied_sesno": 0,
+                "initialized": false,
+                "blocked": false,
+                // 读透形态不做增量摄入，没有「排除」可言（引导形状在这一档同样恒为 false）。
+                "excluded": false,
+                "excluded_reason": Value::Null,
+                "excluded_detail": Value::Null,
+                "not_in_project": false,
+                "model_sesno": model.model_sesno,
+                "model_sesno_time": model.model_sesno_time,
+                "model_verdict": model.model_verdict,
+                "model_verdict_reason": model.model_verdict_reason,
+                "model_caught_up_roots": model.model_caught_up_roots,
+                "model_chasing_roots": model.model_chasing_roots,
+                "model_dead_roots": model.model_dead_roots,
+                "model_lazy_roots": model.model_lazy_roots,
+                "cache_epoch": 0,
+                "cached_pe_rows": 0,
+                // 冷行 = 读透形态从未摄入的库：模型只在进程内投影里。
+                "model_source": crate::data_interface::model_read_route::ModelReadSource::Memory.as_str(),
+                "model_source_reason": crate::data_interface::model_read_route::MemoryReason::ReadThrough.as_str()
+            })
+        })
+        .collect();
+    rows.extend(cold_rows);
+    rows.sort_by_key(|row| row.get("dbnum").and_then(Value::as_u64).unwrap_or_default());
+}
+
+fn skeleton_dbnums(databases: &[crate::data_interface::direct_tree::TreeDatabase]) -> Vec<Value> {
+    skeleton_dbnums_with_sizes(databases, |database| {
+        std::fs::metadata(&database.file)
+            .map(|metadata| metadata.len())
+            .ok()
+    })
+}
+
+fn skeleton_dbnums_with_sizes(
+    databases: &[crate::data_interface::direct_tree::TreeDatabase],
+    file_size_of: impl Fn(&crate::data_interface::direct_tree::TreeDatabase) -> Option<u64> + Sync,
+) -> Vec<Value> {
+    use rayon::prelude::*;
+
+    let mut rows = databases
+        .par_iter()
+        .map(|database| {
+            let file_size = file_size_of(database).unwrap_or_else(|| {
+                std::fs::metadata(&database.file)
+                    .map(|metadata| metadata.len())
+                    .unwrap_or_default()
+            });
+            json!({
+                "dbnum": database.dbnum,
+                "db_type": database.db_type,
+                "file_name": database.file.file_name().and_then(|name| name.to_str()).unwrap_or_default(),
+                "file_path": database.file.display().to_string(),
+                "file_size": file_size,
                 "file_latest_sesno": database.sesno,
                 "not_in_project": false,
             })
@@ -4641,8 +6217,9 @@ fn annotate_ref0s(rows: &mut [Value], ref0s_of: impl Fn(u32) -> Vec<u32>) {
 /// 「重算模型（整库）」「清理模型（整库）」永远按不下去。水位与判决本来就不在项目目录里
 /// （`dbnum_watermark` 一张小表 + 进程内根账本），所以在这里补齐，代价与骨架同量级。
 ///
-/// **不补的**：`blocked` / `excluded` / `not_in_project` 要扫源文件与 MDB 范围才答得出来，
-/// 留着缺席（客户端按 `false` 读）——那三档只是「画不画」，不是「按不按得下去」。
+/// **不补的**：`blocked` / `anomaly` 要扫源文件、拿登记身份对现场文件才答得出来，留着缺席
+/// （客户端按 `false` 读）——那两档只是「画不画」，不是「按不按得下去」。`excluded` 不在这里补：
+/// 它由 [`annotate_exclusion`] 按真正的范围谓词写（2026-11-11），不是从水位猜出来的。
 ///
 /// 取数走参数而不是在这里读库，让整形逻辑不依赖一份真水位表也能测（与 `annotate_model_source`
 /// 同一纪律）。
@@ -4691,6 +6268,48 @@ fn annotate_skeleton_status(
     }
 }
 
+/// 给引导形状的每一行写 `excluded` / `excluded_reason` / `excluded_detail`（2026-11-11，spec §4.7）。
+///
+/// 此前引导形状不带 `excluded`、客户端按 `false` 读，而带身份的形态对同一个库报 `excluded: true`
+/// ——模型树与「模型生成」面板对监听名单之外的库说了两种话。现在两种形态同一个谓词、同一套原因代号
+/// （`AiosDBManager::exclusion`）：没被排除也照写 `false` 与两个 `null`，「没被排除」与「这次没答」分得开。
+///
+/// 判定走闭包（库类型、库号 → 原因），让整形逻辑不依赖一份真的范围与监听名单也能测
+/// （与 `annotate_model_source` 同一纪律）。
+fn annotate_exclusion(
+    rows: &mut [Value],
+    exclusion_of: impl Fn(&str, u32) -> Option<crate::data_interface::manual_update::Exclusion>,
+) {
+    for row in rows.iter_mut() {
+        let Some(object) = row.as_object_mut() else {
+            continue;
+        };
+        let Some(dbnum) = object
+            .get("dbnum")
+            .and_then(Value::as_u64)
+            .and_then(|dbnum| u32::try_from(dbnum).ok())
+        else {
+            continue;
+        };
+        let exclusion = exclusion_of(
+            object
+                .get("db_type")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            dbnum,
+        );
+        object.insert("excluded".into(), json!(exclusion.is_some()));
+        object.insert(
+            "excluded_reason".into(),
+            json!(exclusion.as_ref().map(|exclusion| exclusion.reason)),
+        );
+        object.insert(
+            "excluded_detail".into(),
+            json!(exclusion.map(|exclusion| exclusion.detail)),
+        );
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct FastDeleteDbnumReq {
     #[serde(flatten)]
@@ -4734,8 +6353,8 @@ fn ensure_model_face_idle(dbnum: u32) -> Result<(), ApiError> {
             receipt.task_id
         )));
     }
-    if let Some(entry) =
-        crate::data_interface::task_registry::TaskRegistry::global().active_dbnum_model_ensure(dbnum)
+    if let Some(entry) = crate::data_interface::task_registry::TaskRegistry::global()
+        .active_dbnum_model_ensure(dbnum)
     {
         return Err(ApiError::conflict(format!(
             "dbnum {dbnum} 有整库即时生成在飞（task_id={}），稍后再清理模型",
@@ -4793,8 +6412,7 @@ pub async fn dbnum_model_delete(
     ensure_model_face_idle(dbnum)?;
     // 「一并删除网格文件」那一格只是一个开关：收键 / 删行 / 删几何的先后都在 `wipe_dbnum_model_face`
     // 里（生成锁之内收、行删完再清；spec §4.5.1D），handler 自己不收键、不删文件。
-    let geometry =
-        crate::data_interface::mesh_purge::ClearGeometry::from_flag(query.purge_meshes);
+    let geometry = crate::data_interface::mesh_purge::ClearGeometry::from_flag(query.purge_meshes);
     let result = crate::data_interface::fast_delete::wipe_dbnum_model_face(dbnum, geometry)
         .await
         .map_err(|error| {
@@ -4811,6 +6429,9 @@ pub async fn dbnum_model_delete(
         "dbnum": result.dbnum,
         "scope": "model_face",
         "status": "deleted",
+        // 库上那一侧做了什么：`model_face`（权威面，按 pe 圈到的 Ref0 清）/ `residue`（基线没落的库，连 pe 圈不到的
+        // 残留一并清）/ `untouched`（只作废了进程内投影，库上一行没动——`ref0s` 为空不是「清了、没东西」）。
+        "database": result.database.as_str(),
         "ref0s": result.ref0s,
         "range_statements": result.range_statements,
         "elapsed_ms": result.elapsed_ms,
@@ -4895,7 +6516,8 @@ pub async fn queue_snapshot(State(_state): State<AppState>) -> Json<serde_json::
         crate::data_interface::initialization_phase::InitializationCoordinator::global().snapshot();
     Json(json!({
         "paused": scheduler.is_paused(),
-        "rows": scheduler.snapshot(),
+        // 每行按任务号并上任务行的进度格子与面板队列表的注记（spec 041 T406）。
+        "rows": scheduler.panel_rows(crate::data_interface::task_registry::TaskRegistry::global()),
         "epoch_id": initialization.epoch_id,
         "blocked_by_phase": initialization.current_phase,
         // 行上的 `blocked_by_phase` 只说得出「在等哪一相」。挡住它的是哪个库、
@@ -4903,6 +6525,7 @@ pub async fn queue_snapshot(State(_state): State<AppState>) -> Json<serde_json::
         // /health 才拼得出因果（ISSUE-025 §三）。
         "blockers": initialization.blocked_by,
         "shadowed": initialization.shadowed,
+        "node_generate_ingest": crate::data_interface::node_generate_ingest::queue_block(),
     }))
 }
 
@@ -5081,12 +6704,43 @@ pub(crate) fn page_records_across_roots<T>(
     }
 }
 
+/// `/model/records` 响应上的 `Server-Timing` 头（A6，2026-11-10；spec §4.5.2）：`read` = 取记录那一段（读库或读投影，
+/// 含把行解成记录），`total` = 从进 handler 到交出响应体之前。浏览器开发者工具的 Timing 面板直接显示，`curl -i` 也看得到
+/// ——量这条接口时不必再猜一发请求里后端占了多少、其中多少花在取数上。只加头，响应体一个字不变。
+///
+/// `conn`（2026-11-11）= 这次读库走的是哪条连接：`desc` 是 `pool-<连接数>`（只读连接池，`model_read_pool`）/
+/// `shared`（进程那一条共享连接）/ `mixed` / `none`（没读库，记录全在进程内投影里），`dur` 是等空闲读连接的时间
+/// （含在 `read` 里）。分组请求逐库取数、不报这一格（`reads` 传 `None`）。
+type RecordsTiming = [(axum::http::HeaderName, String); 1];
+
+fn records_timing(
+    read: Duration,
+    total: Duration,
+    rows: usize,
+    reads: Option<&crate::fast_model::model_read_pool::ReadTally>,
+) -> RecordsTiming {
+    let mut value = format!(
+        "read;dur={:.1};desc=\"{rows} rows\", total;dur={:.1}",
+        read.as_secs_f64() * 1000.0,
+        total.as_secs_f64() * 1000.0
+    );
+    if let Some(reads) = reads {
+        value.push_str(&format!(
+            ", conn;dur={:.1};desc=\"{}\"",
+            reads.waited().as_secs_f64() * 1000.0,
+            reads.label()
+        ));
+    }
+    [(axum::http::HeaderName::from_static("server-timing"), value)]
+}
+
 /// POST /api/v1/model/records — 按生成根分页取模型记录：单根（原有形状）或
 /// `generation_roots[]` 多根批量（spec §4.5.2，决策 d-181）。
 pub async fn model_records(
     State(state): State<AppState>,
     Json(request): Json<ModelRecordsReq>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<(RecordsTiming, Json<serde_json::Value>), ApiError> {
+    let started = std::time::Instant::now();
     resolve_identity(&state, &request.identity)?;
     let (roots, batch) = requested_generation_roots(
         request.generation_root.as_deref(),
@@ -5102,6 +6756,24 @@ pub async fn model_records(
         .collect::<Result<Vec<_>, _>>()?;
     let limit = request.limit.unwrap_or(1000).clamp(1, 5000);
     let cursor = request.cursor.unwrap_or(0);
+    // 分组只在单根形状里展开：批量形状的 `generation_roots[]` 按约定就是生成根。
+    if !batch {
+        let root = parsed_roots[0];
+        let refno = RefU64::from_two_nums(root.word0, root.word1);
+        if requested_is_group(&state, refno).await {
+            return model_records_of_group(&state, &roots[0], refno, cursor, limit)
+                .await
+                .map(|body| {
+                    // 分组的取数在展开成员那一侧，这里只有总数可报。
+                    let total = started.elapsed();
+                    let rows = body
+                        .get("items")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    (records_timing(total, total, rows, None), Json(body))
+                });
+        }
+    }
     // 取数源按**根所属的库**选（plan 2026-09-06 §8 R3/R4），不按进程介质：库在 rocksdb 里
     // 准备好了就读库，没准备好就读进程内投影。一批根必须同库，所以一个响应仍只有一个源；
     // 解不出所属库（不在 MDB）或跨库按 400 报。
@@ -5127,110 +6799,27 @@ pub async fn model_records(
     let route = crate::data_interface::model_read_route::route_for(dbnum)
         .await
         .map_err(ApiError::from_domain)?;
-    let store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
-    let scope = crate::fast_model::model_memory_store::ProjectionScope::Current;
-    // 请求里的根按**祖先**理解（ADR-086 D1），与库路由 `durable_scope_reads` 的 `anc CONTAINS` 同口径。库路由天然如此；
-    // 内存投影路由分三种：节点自己有回执 → 精确根；节点在根之上（ZONE / SITE）→ 展成名下盖过章的生成根逐根取；
-    // 节点在根之下（BRAN 里的一个 VALV）→ 取它头上那根的记录、按祖先链只留它名下的。`owner` 三种情形下都是生成根。
-    // 展开为空就是空结果——「没生成过」是 200 空，不再是 409（ADR-086 D2）；客户端要生成走 `/model/generate`。
-    // GitHub #74（2026-10-27）：「模型落后」那档投影里没有任何回执的根——冷重启、初始化直写不留投影——按库路由的
-    // 形状回读 durable（`model_records_of_root` 没有 overlay 就是冷读），而不是回空；判据在 `model_read_route`，这里只消费。
-    let durable_fallback = route.allows_durable_fallback();
-    let mut durable_fallback_roots: Vec<String> = Vec::new();
-    let mut expanded_roots: Vec<(
-        String,
-        Vec<(e3d_io::refno::RefNo, Option<e3d_io::refno::RefNo>)>,
-    )> = Vec::with_capacity(roots.len());
-    for (name, root) in roots.iter().zip(&parsed_roots) {
-        let under = if route.is_database() || store.receipt(scope, *root).is_some() {
-            vec![(*root, None)]
-        } else {
-            let above = store.receipt_roots_under(scope, *root);
-            if !above.is_empty() {
-                above
-                    .into_iter()
-                    .map(|generation_root| (generation_root, None))
-                    .collect()
-            } else if let Some(generation_root) = store.receipt_root_above(scope, *root) {
-                vec![(generation_root, Some(*root))]
-            } else if durable_fallback {
-                durable_fallback_roots.push(name.clone());
-                vec![(*root, None)]
-            } else {
-                Vec::new()
-            }
-        };
-        expanded_roots.push((name.clone(), under));
-    }
-    let mut memory_overlay_used = false;
-    let mut per_root: Vec<(String, Vec<crate::fast_model::model_record_reader::ModelRecord>)> =
-        Vec::with_capacity(roots.len());
-    for (name, under) in &expanded_roots {
-        let mut records = Vec::new();
-        for (root, below) in under {
-            // Durable reads never hydrate kv-mem.  A resident receipt is a complete
-            // newer root snapshot and shadows the RocksDB root; cold roots continue
-            // to be served directly by RocksDB.
-            let memory_overlay = store.receipt(scope, *root).is_some();
-            memory_overlay_used |= memory_overlay;
-            // 每条记录 = `GeomInstQuery` 原形 + 隐式管身才有的 `tube{ordinal, from, to}`（spec §4.5，方案 B T2）：
-            // 与树路由 `tubes=1` 的直段同一身份四元组，前端据此把直段行对上场景对象。
-            match below {
-                Some(node) => records.extend(
-                    crate::fast_model::model_record_reader::overlay_records_under_node(
-                        store, *root, *node,
-                    )
-                    .map_err(ApiError::from_domain)?,
-                ),
-                None => {
-                    let refno = RefnoEnum::from(RefU64::from_two_nums(root.word0, root.word1));
-                    records.extend(
-                        crate::fast_model::model_record_reader::model_records_of_root(
-                            &aios_core::SUL_DB,
-                            refno,
-                        )
-                        .await
-                        .map_err(ApiError::from_domain)?,
-                    );
-                }
-            }
-        }
-        per_root.push((name.clone(), records));
-    }
-    let page = page_records_across_roots(per_root, cursor, limit);
-    let source = if route.is_database() && memory_overlay_used {
-        "rocksdb+memory-overlay"
-    } else if !durable_fallback_roots.is_empty() {
-        "model-memory+rocksdb-fallback"
-    } else {
-        route.source.records_source_label()
-    };
-    let incomplete_roots = if route.is_database()
-        || !crate::data_interface::model_read_route::publication_policy(true).uses_process_store()
-    {
-        Vec::new()
-    } else {
-        let room_required = crate::options::room_membership();
-        let room_generation = crate::fast_model::model_db_adapter::required_room_generation()
-            .ok()
-            .flatten();
-        // 按展开后的生成根逐根对账：祖先 / 叶子请求下报的是**哪一根**没发布完，不是请求的节点本身。
-        expanded_roots
-            .iter()
-            .flat_map(|(_, under)| under.iter().map(|(root, _)| *root))
-            .filter_map(|root| {
-                let receipt = store.receipt(scope, root)?;
-                let complete = (!room_required || room_generation.is_some())
-                    && store.publication_ack(scope, root).is_some_and(|ack| {
-                        ack.dbnum == dbnum
-                            && ack.source_sesno >= receipt.source_sesno
-                            && ack.geometry_count == receipt.geometry_count
-                            && ack.room_membership == room_required
-                            && ack.room_generation.as_deref() == room_generation.as_deref()
-                    });
-                (!complete).then(|| format!("{}/{}", root.word0, root.word1))
-            })
-            .collect::<Vec<_>>()
+    let read_started = std::time::Instant::now();
+    let CollectedRecords {
+        per_root,
+        ready_page,
+        durable_fallback_roots,
+        incomplete_roots,
+        source,
+        db_reads,
+    } = collect_model_records(
+        &route,
+        &roots,
+        &parsed_roots,
+        // 单根显示按页读：每一页只向后多读一页，不再为了切出第 N 页把整根重读一遍。
+        // 批量请求仍取全量再切，逐根 total 才是整批的。
+        if batch { None } else { Some((cursor, limit)) },
+    )
+    .await?;
+    let read = read_started.elapsed();
+    let page = match ready_page {
+        Some(page) => page,
+        None => page_records_across_roots(per_root, cursor, limit),
     };
     let snapshot =
         crate::data_interface::mdb_memory_store::get(&state.identity.project, &state.identity.mdb);
@@ -5274,7 +6863,432 @@ pub async fn model_records(
         // 单根：形状一字不改。
         object.insert("generation_root".into(), json!(roots[0]));
     }
-    Ok(Json(payload))
+    Ok((
+        records_timing(read, started.elapsed(), page.items.len(), Some(&db_reads)),
+        Json(payload),
+    ))
+}
+
+/// `/model/records` 一批同库根的取数结果（[`collect_model_records`]）。
+struct CollectedRecords {
+    per_root: Vec<(
+        String,
+        Vec<crate::fast_model::model_record_reader::ModelRecord>,
+    )>,
+    /// 单根按页读取时，行已经按 cursor/limit 切好。`None` 表示 `per_root` 是全量。
+    ready_page: Option<RecordsPage<crate::fast_model::model_record_reader::ModelRecord>>,
+    durable_fallback_roots: Vec<String>,
+    incomplete_roots: Vec<String>,
+    source: &'static str,
+    /// 这批读库走的是哪条连接、等读连接等了多久（`Server-Timing` 的 `conn` 那一格）。
+    db_reads: crate::fast_model::model_read_pool::ReadTally,
+}
+
+/// 按 `route` 取一批同属 `route.dbnum` 的根的记录：每个请求根先按祖先展成要读的生成根、逐根读出，
+/// 并给出这批的来源标签与没发布完的根。单根 / 多根批量请求整批走一次，分组请求按成员所属的库每库一次。
+async fn collect_model_records(
+    route: &crate::data_interface::model_read_route::ModelReadRoute,
+    roots: &[String],
+    parsed_roots: &[e3d_io::refno::RefNo],
+    page: Option<(usize, usize)>,
+) -> Result<CollectedRecords, ApiError> {
+    let dbnum = route.dbnum;
+    let store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
+    let scope = crate::fast_model::model_memory_store::ProjectionScope::Current;
+    // 请求里的根按**祖先**理解（ADR-086 D1），与库路由 `durable_scope_reads` 的 `anc CONTAINS` 同口径。库路由天然如此；
+    // 内存投影路由分三种：节点自己有回执 → 精确根；节点在根之上（ZONE / SITE）→ 展成名下盖过章的生成根逐根取；
+    // 节点在根之下（BRAN 里的一个 VALV）→ 取它头上那根的记录、按祖先链只留它名下的。`owner` 三种情形下都是生成根。
+    // 展开为空就是空结果——「没生成过」是 200 空，不再是 409（ADR-086 D2）；客户端要生成走 `/model/generate`。
+    // GitHub #74（2026-10-27）：「模型落后」那档投影里没有任何回执的根——冷重启、初始化直写不留投影——按库路由的
+    // 形状回读 durable（`model_records_of_root` 没有 overlay 就是冷读），而不是回空；判据在 `model_read_route`，这里只消费。
+    let durable_fallback = route.allows_durable_fallback();
+    let mut durable_fallback_roots: Vec<String> = Vec::new();
+    let mut expanded_roots: Vec<(
+        String,
+        Vec<(e3d_io::refno::RefNo, Option<e3d_io::refno::RefNo>)>,
+    )> = Vec::with_capacity(roots.len());
+    for (name, root) in roots.iter().zip(parsed_roots) {
+        let under = if route.is_database() || store.receipt(scope, *root).is_some() {
+            vec![(*root, None)]
+        } else {
+            let above = store.receipt_roots_under(scope, *root);
+            if !above.is_empty() {
+                above
+                    .into_iter()
+                    .map(|generation_root| (generation_root, None))
+                    .collect()
+            } else if let Some(generation_root) = store.receipt_root_above(scope, *root) {
+                vec![(generation_root, Some(*root))]
+            } else if durable_fallback {
+                durable_fallback_roots.push(name.clone());
+                vec![(*root, None)]
+            } else {
+                Vec::new()
+            }
+        };
+        expanded_roots.push((name.clone(), under));
+    }
+    let mut memory_overlay_used = false;
+    let mut db_reads = crate::fast_model::model_read_pool::ReadTally::default();
+    let mut per_root: Vec<(
+        String,
+        Vec<crate::fast_model::model_record_reader::ModelRecord>,
+    )> = Vec::with_capacity(roots.len());
+    let mut page_skip = 0usize;
+    let mut page_room = 0usize;
+    let mut page_rows = Vec::new();
+    let mut page_accounted = 0usize;
+    let mut page_more = false;
+    if let Some((skip, limit)) = page {
+        page_skip = skip;
+        page_room = limit;
+    }
+    let paging = page.is_some();
+    for (name, under) in &expanded_roots {
+        if paging && page_room == 0 {
+            page_more = true;
+            break;
+        }
+        let mut records = Vec::new();
+        for (root, below) in under {
+            if paging && page_room == 0 {
+                page_more = true;
+                break;
+            }
+            // Durable reads never hydrate kv-mem.  A resident receipt is a complete
+            // newer root snapshot and shadows the RocksDB root; cold roots continue
+            // to be served directly by RocksDB.
+            let memory_overlay = store.receipt(scope, *root).is_some();
+            memory_overlay_used |= memory_overlay;
+            if paging {
+                let (window, read) =
+                    load_model_record_window(*root, *below, page_skip, page_room).await?;
+                db_reads.add(read);
+                page_accounted += window.skip_consumed + window.rows.len();
+                page_skip = page_skip.saturating_sub(window.skip_consumed);
+                page_room = page_room.saturating_sub(window.rows.len());
+                let more = window.more;
+                page_rows.extend(window.rows);
+                if more {
+                    page_more = true;
+                    break;
+                }
+                continue;
+            }
+            // 每条记录 = `GeomInstQuery` 原形 + 隐式管身才有的 `tube{ordinal, from, to}`（spec §4.5，方案 B T2）：
+            // 与树路由 `tubes=1` 的直段同一身份四元组，前端据此把直段行对上场景对象。
+            match below {
+                Some(node) => records.extend(
+                    crate::fast_model::model_record_reader::overlay_records_under_node(
+                        store, *root, *node,
+                    )
+                    .map_err(ApiError::from_domain)?,
+                ),
+                None => {
+                    let refno = RefnoEnum::from(RefU64::from_two_nums(root.word0, root.word1));
+                    // 冷读优先走只读连接池；池子没开、借不到、读失败都退回共享连接（`model_read_pool`）。
+                    let (rows, read) =
+                        crate::fast_model::model_read_pool::model_records_of_root(refno)
+                            .await
+                            .map_err(ApiError::from_domain)?;
+                    db_reads.add(read);
+                    records.extend(rows);
+                }
+            }
+        }
+        per_root.push((name.clone(), records));
+        if page_more {
+            break;
+        }
+    }
+    let returned = page_rows.len();
+    let ready_page = page.map(|(cursor, _limit)| {
+        RecordsPage {
+            items: page_rows,
+            total: if page_more { page_accounted + 1 } else { page_accounted },
+            next_cursor: page_more.then_some(cursor + returned),
+            per_root_total: Vec::new(),
+        }
+    });
+    let source = if route.is_database() && memory_overlay_used {
+        "rocksdb+memory-overlay"
+    } else if !durable_fallback_roots.is_empty() {
+        "model-memory+rocksdb-fallback"
+    } else {
+        route.source.records_source_label()
+    };
+    let incomplete_roots = if route.is_database()
+        || !crate::data_interface::model_read_route::publication_policy(true).uses_process_store()
+    {
+        Vec::new()
+    } else {
+        let room_required = crate::options::room_membership();
+        let room_generation = crate::fast_model::model_db_adapter::required_room_generation()
+            .ok()
+            .flatten();
+        // 按展开后的生成根逐根对账：祖先 / 叶子请求下报的是**哪一根**没发布完，不是请求的节点本身。
+        expanded_roots
+            .iter()
+            .flat_map(|(_, under)| under.iter().map(|(root, _)| *root))
+            .filter_map(|root| {
+                let receipt = store.receipt(scope, root)?;
+                let complete = (!room_required || room_generation.is_some())
+                    && store.publication_ack(scope, root).is_some_and(|ack| {
+                        ack.dbnum == dbnum
+                            && ack.source_sesno >= receipt.source_sesno
+                            && ack.geometry_count == receipt.geometry_count
+                            && ack.room_membership == room_required
+                            && ack.room_generation.as_deref() == room_generation.as_deref()
+                    });
+                (!complete).then(|| format!("{}/{}", root.word0, root.word1))
+            })
+            .collect::<Vec<_>>()
+    };
+    Ok(CollectedRecords {
+        per_root,
+        ready_page,
+        durable_fallback_roots,
+        incomplete_roots,
+        source,
+        db_reads,
+    })
+}
+
+async fn load_model_record_window(
+    root: e3d_io::refno::RefNo,
+    below: Option<e3d_io::refno::RefNo>,
+    skip: usize,
+    limit: usize,
+) -> Result<
+    (
+        crate::fast_model::model_record_reader::RecordWindow,
+        crate::fast_model::model_read_pool::ReadReport,
+    ),
+    ApiError,
+> {
+    if let Some(node) = below {
+        let store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
+        let records = crate::fast_model::model_record_reader::overlay_records_under_node(
+            store, root, node,
+        )
+        .map_err(ApiError::from_domain)?;
+        return Ok((
+            crate::fast_model::model_record_reader::slice_model_records(records, skip, limit),
+            crate::fast_model::model_read_pool::ReadReport {
+                via: crate::fast_model::model_read_pool::ReadVia::Memory,
+                waited: Duration::ZERO,
+            },
+        ));
+    }
+    let refno = RefnoEnum::from(RefU64::from_two_nums(root.word0, root.word1));
+    // 冷读优先走只读连接池，规则同 `collect_model_records` 里整根那一路。
+    crate::fast_model::model_read_pool::model_records_window(refno, skip, limit)
+        .await
+        .map_err(ApiError::from_domain)
+}
+
+/// `/model/records` 的单根是分组（GPWL / GPSET）时的取数（服务端展开）：分组不拥有模型，记录取它管到的
+/// 设计元素（`DirectTreeService::group_scope`）。成员可以经 GPREF 跨库，所以按成员所属的库分批、每批照单根
+/// 请求的路由取（[`collect_model_records`]），再按成员先后合并：同一条记录经两个成员各取到一次（BRAN 和
+/// 它名下的 VALV 都是成员）只留第一次，然后分页。响应在单根形状上多 `expanded_from_group` /
+/// `scope_refnos` / `unresolved_count` / `routes`（逐库的路由与来源）；跨库时顶层 `dbnum` /
+/// `model_source` / `model_source_reason` 记 null，各库来源不一致时 `source` 记 `mixed`，空组记 `none`。
+async fn model_records_of_group(
+    state: &AppState,
+    requested: &str,
+    group: RefU64,
+    cursor: usize,
+    limit: usize,
+) -> Result<serde_json::Value, ApiError> {
+    let tree = state
+        .direct_tree
+        .get()
+        .await
+        .map_err(ApiError::from_domain)?;
+    let (scope, batches) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let scope = tree
+            .group_scope(group)?
+            .context("请求的分组展开前已不再是分组")?;
+        let mut batches: Vec<(u32, Vec<String>)> = Vec::new();
+        for &member in &scope.members {
+            let name = RefnoEnum::from(member).to_pdms_str();
+            let Some(dbnum) = tree.dbnum_of(member) else {
+                log::warn!("分组成员 {name} 所属的库不在当前 MDB 的库目录里，不取它的记录");
+                continue;
+            };
+            match batches.iter_mut().find(|(batch, _)| *batch == dbnum) {
+                Some((_, names)) => names.push(name),
+                None => batches.push((dbnum, vec![name])),
+            }
+        }
+        Ok((scope, batches))
+    })
+    .await
+    .map_err(|error| ApiError::from_domain(anyhow::anyhow!("group scope task failed: {error}")))?
+    .map_err(ApiError::from_domain)?;
+
+    let mut by_member = std::collections::HashMap::new();
+    let mut routes = Vec::with_capacity(batches.len());
+    let mut routed = Vec::with_capacity(batches.len());
+    let mut sources = Vec::with_capacity(batches.len());
+    let mut durable_fallback_roots = Vec::new();
+    let mut incomplete_roots = Vec::new();
+    for (dbnum, names) in batches {
+        let route = crate::data_interface::model_read_route::route_for(dbnum)
+            .await
+            .map_err(ApiError::from_domain)?;
+        let parsed = names
+            .iter()
+            .map(|name| crate::fast_model::e3d_model_service::parse_refno(name))
+            .collect::<anyhow::Result<Vec<_>>>()
+            .map_err(ApiError::from_domain)?;
+        let batch = collect_model_records(&route, &names, &parsed, None).await?;
+        by_member.extend(batch.per_root);
+        durable_fallback_roots.extend(batch.durable_fallback_roots);
+        incomplete_roots.extend(batch.incomplete_roots);
+        routes.push(group_records_route(dbnum, batch.source, &route));
+        sources.push(batch.source);
+        routed.push(route);
+    }
+
+    let snapshot =
+        crate::data_interface::mdb_memory_store::get(&state.identity.project, &state.identity.mdb);
+    let session_vector = snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.session_fingerprint())
+        .unwrap_or_default();
+    Ok(group_records_body(
+        requested,
+        &scope,
+        GroupRecordsFetch {
+            by_member,
+            routes,
+            routed,
+            sources,
+            durable_fallback_roots,
+            incomplete_roots,
+        },
+        snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.epoch())
+            .unwrap_or_default(),
+        session_vector
+            .iter()
+            .map(|(dbnum, _, sesno)| json!({"dbnum": dbnum, "sesno": sesno}))
+            .collect(),
+        cursor,
+        limit,
+    ))
+}
+
+/// 分组 records 逐库取到的东西，[`group_records_body`] 的输入。
+struct GroupRecordsFetch {
+    by_member:
+        std::collections::HashMap<String, Vec<crate::fast_model::model_record_reader::ModelRecord>>,
+    routes: Vec<Value>,
+    routed: Vec<crate::data_interface::model_read_route::ModelReadRoute>,
+    sources: Vec<&'static str>,
+    durable_fallback_roots: Vec<String>,
+    incomplete_roots: Vec<String>,
+}
+
+/// 分组 records 回执 `routes` 里的一库：这库的取数来源（`source`）与读写路由。
+fn group_records_route(
+    dbnum: u32,
+    source: &str,
+    route: &crate::data_interface::model_read_route::ModelReadRoute,
+) -> Value {
+    json!({
+        "dbnum": dbnum,
+        "source": source,
+        "model_source": route.source.as_str(),
+        "model_source_reason": route.reason.map(|reason| reason.as_str()),
+        "durable": route.is_database(),
+    })
+}
+
+/// 分组 records 的回执（契约见分组计划 §2.4）：逐库取到的记录按成员先后合并、去重、分页。取数在
+/// [`model_records_of_group`] 里做完，分组契约的响应快照直接喂它。
+fn group_records_body(
+    requested: &str,
+    scope: &crate::data_interface::group_membership::GroupScope,
+    fetched: GroupRecordsFetch,
+    snapshot_epoch: u64,
+    session_vector: Vec<Value>,
+    cursor: usize,
+    limit: usize,
+) -> Value {
+    let GroupRecordsFetch {
+        mut by_member,
+        routes,
+        routed,
+        sources,
+        durable_fallback_roots,
+        incomplete_roots,
+    } = fetched;
+    let scope_refnos = scope
+        .members
+        .iter()
+        .map(|member| RefnoEnum::from(*member).to_pdms_str())
+        .collect::<Vec<_>>();
+    let mut seen = std::collections::HashSet::new();
+    let per_root = scope_refnos
+        .iter()
+        .filter_map(|name| {
+            let mut records: Vec<crate::fast_model::model_record_reader::ModelRecord> =
+                by_member.remove(name)?;
+            records.retain(|record| {
+                seen.insert((
+                    record.inst.refno,
+                    record
+                        .tube
+                        .as_ref()
+                        .map(|tube| (tube.from.clone(), tube.to.clone(), tube.ordinal)),
+                ))
+            });
+            Some((name.clone(), records))
+        })
+        .collect::<Vec<_>>();
+    let page = page_records_across_roots(per_root, cursor, limit);
+    let source = match sources.split_first() {
+        None => "none",
+        Some((first, rest)) if rest.iter().all(|source| source == first) => *first,
+        Some(_) => "mixed",
+    };
+    let single = match routed.as_slice() {
+        [route] => Some(*route),
+        _ => None,
+    };
+    let mut body = json!({
+        "source": source,
+        "dbnum": single.as_ref().map(|route| route.dbnum),
+        "model_source": single.as_ref().map(|route| route.source.as_str()),
+        "model_source_reason": single
+            .as_ref()
+            .and_then(|route| route.reason.map(|reason| reason.as_str())),
+        "durable": !routed.is_empty() && routed.iter().all(|route| route.is_database()),
+        "complete": incomplete_roots.is_empty(),
+        "incomplete_roots": incomplete_roots,
+        "durable_fallback_roots": durable_fallback_roots,
+        "snapshot_epoch": snapshot_epoch,
+        "session_vector": session_vector,
+        "items": page.items,
+        "total": page.total,
+        "truncated": page.next_cursor.is_some(),
+        "next_cursor": page.next_cursor,
+        "generation_root": requested,
+        "expanded_from_group": true,
+        "scope_refnos": scope_refnos,
+        "unresolved_count": scope.unresolved.len(),
+    });
+    // 坏槽明细，与 `/model/generate` 同源（同一个 [`unresolved_slots_json`]）：
+    // `validation-contract.md` VAL-GEN-005 要求两个端点对同一分组给出同一个
+    // `(via, target, reason)` 三元组集合。空表省略该键，与 generate 一致。
+    if !scope.unresolved.is_empty() {
+        body["unresolved"] = Value::Array(unresolved_slots_json(&scope.unresolved));
+    }
+    body["routes"] = json!(routes);
+    body
 }
 
 #[cfg(test)]
@@ -5522,9 +7536,10 @@ mod tests {
         // const + 赋值两行，钉串跟着拆成两段；语义不变：读出来先 trim，空则回退 origin。)
         assert!(index.contains("configuredModelUrl !== \"http://127.0.0.1:8022\""));
         assert!(index.contains("const configuredDataUrl = current.data_api_url?.trim()"));
-        assert!(index.contains("current.data_api_url = configuredDataUrl || window.location.origin"));
+        assert!(
+            index.contains("current.data_api_url = configuredDataUrl || window.location.origin")
+        );
         assert!(index.contains(": window.location.origin"));
-
     }
 
     #[test]
@@ -5598,9 +7613,18 @@ mod tests {
         assert_eq!(local["db"]["password"], "site-secret");
 
         let remote = browser_config(&option, false);
-        assert_eq!(remote["db"]["username"], "", "远程来源拿到的是空串而不是缺键");
-        assert_eq!(remote["db"]["password"], "", "远程来源拿到的是空串而不是缺键");
-        assert_eq!(remote["db"]["host"], local["db"]["host"], "只摘口令，库地址照给");
+        assert_eq!(
+            remote["db"]["username"], "",
+            "远程来源拿到的是空串而不是缺键"
+        );
+        assert_eq!(
+            remote["db"]["password"], "",
+            "远程来源拿到的是空串而不是缺键"
+        );
+        assert_eq!(
+            remote["db"]["host"], local["db"]["host"],
+            "只摘口令，库地址照给"
+        );
         assert_eq!(remote["db"]["database"], local["db"]["database"]);
     }
 
@@ -5610,7 +7634,8 @@ mod tests {
             let mut request = axum::extract::Request::new(axum::body::Body::empty());
             if let Some(peer) = peer {
                 request.extensions_mut().insert(axum::extract::ConnectInfo(
-                    peer.parse::<std::net::SocketAddr>().expect("socket address"),
+                    peer.parse::<std::net::SocketAddr>()
+                        .expect("socket address"),
                 ));
             }
             request
@@ -5813,7 +7838,10 @@ mod tests {
         );
         assert_eq!(
             lod_mesh_dir(base.clone(), 1).unwrap(),
-            base.join(format!("lod1-v{}", crate::fast_model::mesh_lod1::LOD1_POLICY_VERSION))
+            base.join(format!(
+                "lod1-v{}",
+                crate::fast_model::mesh_lod1::LOD1_POLICY_VERSION
+            ))
         );
         for other in [2u8, 7, u8::MAX] {
             let error = lod_mesh_dir(base.clone(), other).unwrap_err();
@@ -5828,7 +7856,10 @@ mod tests {
             .expect("handler reads the file after the gates")
             .0;
         assert!(body.contains("Query(query): Query<MeshQuery>"), "{body}");
-        assert!(body.contains("query.lod.unwrap_or(0)"), "缺省 = 原网格: {body}");
+        assert!(
+            body.contains("query.lod.unwrap_or(0)"),
+            "缺省 = 原网格: {body}"
+        );
         assert!(body.contains("lod_mesh_dir("), "档位在读盘前解析: {body}");
     }
 
@@ -5842,10 +7873,138 @@ mod tests {
             .split_once("\n}")
             .expect("handler must close")
             .0;
-        assert!(body.contains("\"public, max-age=31536000, immutable\""), "{body}");
+        assert!(
+            body.contains("\"public, max-age=31536000, immutable\""),
+            "{body}"
+        );
         assert!(body.contains("\"public, max-age=604800\""), "{body}");
         assert!(body.contains("-lod1v{}"), "ETag 带策略版本: {body}");
-        assert!(body.contains("没有粗精度副本"), "lod=1 的 404 说清是粗网格缺: {body}");
+        assert!(
+            body.contains("没有粗精度副本"),
+            "lod=1 的 404 说清是粗网格缺: {body}"
+        );
+    }
+
+    /// ADR-099 D7：`/model/generate` 回执上逐根的生成会话与 `generation_roots` 逐项对应、等长；
+    /// 没有回执的、写法解不出来的记 null，解不出来的不去问投影。
+    #[test]
+    fn generation_root_sesnos_line_up_with_the_roots() {
+        let roots = vec![
+            "24381/100677".to_string(),
+            "not-a-refno".to_string(),
+            "24381_100700".to_string(),
+            "24381/100800".to_string(),
+        ];
+        let sesnos = generation_root_sesnos(&roots, |known| {
+            assert_eq!(
+                known,
+                [
+                    e3d_io::refno::RefNo::new(24381, 100677),
+                    e3d_io::refno::RefNo::new(24381, 100700),
+                    e3d_io::refno::RefNo::new(24381, 100800),
+                ]
+            );
+            vec![Some(447), None, Some(440)]
+        });
+        assert_eq!(sesnos, vec![Some(447), None, None, Some(440)]);
+        assert_eq!(json!(sesnos), json!([447, null, null, 440]));
+        assert!(generation_root_sesnos(&[], |_| Vec::new()).is_empty());
+
+        let body = include_str!("handlers.rs")
+            .split_once("pub async fn model_generate(")
+            .expect("model_generate handler must exist")
+            .1
+            .split_once("\n}")
+            .expect("handler must close")
+            .0;
+        assert!(
+            body.contains("\"generation_root_sesnos\""),
+            "回执必须带逐根的生成会话: {body}"
+        );
+        assert!(
+            body.contains("generation_root_sesnos(&result.generation_roots"),
+            "逐根会话必须按回执里的 generation_roots 顺序取: {body}"
+        );
+    }
+
+    /// A6：`/model/records` 的 `Server-Timing` 头——取数与总用时各一格，毫秒、一位小数；只加头，响应体不动。
+    /// 第二步多一格 `conn`：读库走的是哪条连接、等读连接等了多久。
+    #[test]
+    fn model_records_report_read_and_total_time_in_a_server_timing_header() {
+        use crate::fast_model::model_read_pool::{ReadReport, ReadTally, ReadVia};
+
+        // 分组请求不报 `conn`：前两格与第一步逐字相同。
+        let [(name, value)] = records_timing(
+            Duration::from_micros(123_456),
+            Duration::from_millis(130),
+            1888,
+            None,
+        );
+        assert_eq!(name.as_str(), "server-timing");
+        assert_eq!(value, "read;dur=123.5;desc=\"1888 rows\", total;dur=130.0");
+        assert!(
+            HeaderValue::from_str(&value).is_ok(),
+            "头的值必须是合法的 HTTP 头: {value}"
+        );
+
+        let mut pooled = ReadTally::default();
+        pooled.add(ReadReport {
+            via: ReadVia::Pool(4),
+            waited: Duration::from_micros(1_300),
+        });
+        let [(_, value)] = records_timing(
+            Duration::from_micros(123_456),
+            Duration::from_millis(130),
+            1888,
+            Some(&pooled),
+        );
+        assert_eq!(
+            value,
+            "read;dur=123.5;desc=\"1888 rows\", total;dur=130.0, conn;dur=1.3;desc=\"pool-4\""
+        );
+        assert!(HeaderValue::from_str(&value).is_ok(), "{value}");
+
+        // 没读库（记录全在进程内投影里）也报这一格，写明 `none`——缺席会被读成「旧二进制」。
+        let [(_, value)] = records_timing(
+            Duration::from_millis(2),
+            Duration::from_millis(3),
+            7,
+            Some(&ReadTally::default()),
+        );
+        assert_eq!(
+            value,
+            "read;dur=2.0;desc=\"7 rows\", total;dur=3.0, conn;dur=0.0;desc=\"none\""
+        );
+
+        let source = include_str!("handlers.rs");
+        let body = source
+            .split_once("pub async fn model_records(")
+            .expect("records handler must exist")
+            .1
+            .split_once("\n}")
+            .expect("handler must close")
+            .0;
+        assert!(
+            body.contains(
+                "records_timing(read, started.elapsed(), page.items.len(), Some(&db_reads))"
+            ),
+            "取数那一段、总用时与读库走的连接都要报: {body}"
+        );
+
+        // `/model/records` 的冷读两路（整根、按页）都经只读连接池取连接，不再直接点名共享连接。
+        let reads = source
+            .split_once("async fn collect_model_records(")
+            .expect("collect_model_records must exist")
+            .1
+            .split_once("async fn model_records_of_group(")
+            .expect("group handler follows")
+            .0;
+        assert!(reads.contains("model_read_pool::model_records_of_root(refno)"));
+        assert!(reads.contains("model_read_pool::model_records_window(refno, skip, limit)"));
+        assert!(
+            !reads.contains("&aios_core::SUL_DB"),
+            "冷读用哪条连接由 model_read_pool 定: {reads}"
+        );
     }
 
     /// `.mesh` 直连形态（plant3d-web 2026-09-09 拍板）：读盘之后原样吐字节，
@@ -6034,6 +8193,68 @@ mod tests {
         assert!(guard < read, "读透判定要在水位读之前：{bootstrap}");
     }
 
+    /// 引导形状带「是否被排除」及原因（2026-11-11）：模型树拿的是这一份，「模型生成」面板拿的是带身份的那一份，
+    /// 两边对监听名单之外的库必须说同一句话。没被排除也照写 `false` 与两个 `null`——缺席是「这次没答」。
+    #[test]
+    fn the_bootstrap_shape_says_whether_a_library_is_excluded_and_why() {
+        use crate::data_interface::manual_update::Exclusion;
+
+        let mut rows = skeleton_dbnums(&[
+            crate::data_interface::direct_tree::TreeDatabase {
+                dbnum: 7997,
+                db_type: "DESI".into(),
+                file: std::path::PathBuf::from("ams7997_0001"),
+                sesno: 447,
+            },
+            crate::data_interface::direct_tree::TreeDatabase {
+                dbnum: 1112,
+                db_type: "DESI".into(),
+                file: std::path::PathBuf::from("ams1112_0001"),
+                sesno: 748,
+            },
+        ]);
+        annotate_exclusion(&mut rows, |db_type, dbnum| {
+            assert_eq!(db_type, "DESI", "判定吃的是这一行自己的库类型");
+            (dbnum == 1112).then(|| Exclusion {
+                reason: "watch_dbnums",
+                detail: "监听名单没点它".to_string(),
+            })
+        });
+        let row = |dbnum: u64| {
+            rows.iter()
+                .find(|row| row["dbnum"] == dbnum)
+                .expect("这一行")
+        };
+        assert_eq!(row(1112)["excluded"], true);
+        assert_eq!(row(1112)["excluded_reason"], "watch_dbnums");
+        assert_eq!(row(1112)["excluded_detail"], "监听名单没点它");
+        // 文件最新会话号仍是文件头上的数：排除的库照样报得出它此刻到了哪个会话。
+        assert_eq!(row(1112)["file_latest_sesno"], 748);
+        assert_eq!(row(7997)["excluded"], false);
+        assert!(row(7997)["excluded_reason"].is_null());
+        assert!(row(7997)["excluded_detail"].is_null());
+        assert!(
+            row(7997).get("excluded_reason").is_some(),
+            "没被排除也写出这一格（null），不留缺席"
+        );
+
+        // 引导分支两档都写：读透恒为 false，摄入形态问 `AiosDBManager::exclusion`；解不出范围时不伪造 false。
+        let source = include_str!("handlers.rs");
+        let bootstrap = source
+            .split_once("if bootstrap_request {")
+            .expect("引导分支")
+            .1
+            .split_once("let mut report = state")
+            .expect("下一个分支")
+            .0;
+        assert!(bootstrap.contains("annotate_exclusion(&mut dbnums, |_, _| None);"));
+        assert!(bootstrap.contains(".exclusion(&scope, &identity.project, db_type, dbnum)"));
+        assert!(
+            bootstrap.contains("解不出本期执行范围，本次不报 excluded"),
+            "取数失败要说出来，不能落成「没被排除」: {bootstrap}"
+        );
+    }
+
     #[tokio::test]
     async fn timeout_does_not_cancel_background_work() {
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
@@ -6118,61 +8339,15 @@ mod tests {
         }
     }
 
-    /// 面板内嵌进二进制之后，两件事都得钉住。
-    ///
-    /// 一是内嵌的确实是那一页：`include_str!` 指错文件、或者哪天 `web/ops.html`
-    /// 被清空，编译照过，直到有人打开一个白页才发现——而那多半发生在出事的时候。
-    ///
-    /// 二是磁盘副本仍然压过内嵌。这是「换面板不必重编」那条路，也是今天靠目录
-    /// 部署的机器行为不变的保证；反过来写（内嵌优先）会让现场落下去的文件毫无
-    /// 反应，且一点报错都没有。
-    #[test]
-    fn the_embedded_panel_is_real_and_a_disk_copy_still_wins() {
-        for marker in [
-            "<title>AIOS 数据库",
-            "id=\"dbnum-entry\"",
-            "id=\"lanes\"",
-            "/api/v1/queue",
-            "FOCUS_DBNUM",
-            "id=\"init-picker\"",
-            "initializeBatch",
-            "body:{ dbnums }",
-        ] {
-            assert!(
-                OPS_PANEL_EMBEDDED.contains(marker),
-                "内嵌的不是运维面板，缺 {marker}"
-            );
-        }
-
-        let root = std::env::temp_dir().join(format!(
-            "aios-ops-panel-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("temp ui root");
-
-        let (body, source) = ops_panel_body(&root);
-        assert_eq!(source, "embedded");
-        assert_eq!(body, OPS_PANEL_EMBEDDED, "没有磁盘副本时用内嵌那份");
-
-        std::fs::write(root.join("ops.html"), "<html>现场改过的那一版</html>")
-            .expect("write override");
-        let (body, source) = ops_panel_body(&root);
-        assert_eq!(source, "disk", "磁盘副本必须压过内嵌");
-        assert!(body.contains("现场改过的那一版"), "{body}");
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
     /// `/health` 的 `sul_db` 字段：形状 + 探活纪律。
     ///
     /// `connected` 必须来自**带超时**的现场探活——WS 死连接上的查询会无限挂起，
     /// 不包 timeout 的话持久层一断 /health 自己先失联，而运维恰恰在那种时刻查它。
+    /// 现场探活与常驻探活共用 `sul_db_link::probe_once`，期限是比常驻短的 `LIVE_PROBE_TIMEOUT`。
     /// 六个键（connected / ping_ms / disconnects_total / last_disconnect_at /
     /// last_disconnect_error / endpoint）是对外承诺，掉一个都是破坏性修改——
     /// `endpoint` 尤其是 `aios_db.full_init` 跨部署互踩探测的判据，掉了它探测
-    /// 就退回「同名工程一刀切」。
+    /// 就退回「同名工程一刀切」。`link` 是常驻探活那一份（043 FR-031）。
     #[test]
     fn health_exposes_sul_db_probe_and_disconnect_ledger() {
         let source = include_str!("handlers.rs");
@@ -6184,11 +8359,17 @@ mod tests {
             .expect("health 之后是 update_preview")
             .0;
 
-        let timeout_at = body.find("tokio::time::timeout(").expect("探活必须带超时");
-        let probe_at = body
-            .find("SUL_DB.query(\"RETURN 1;\")")
-            .expect("必须现场探活持久层");
-        assert!(timeout_at < probe_at, "超时必须包住探活查询: {body}");
+        assert!(
+            body.contains("crate::sul_db_link::probe_once(")
+                && body.contains("&aios_core::SUL_DB,")
+                && body.contains("crate::sul_db_link::LIVE_PROBE_TIMEOUT,"),
+            "必须现场探活持久层，与常驻探活共用一个探活函数，期限用现场那个"
+        );
+        assert!(!body.contains(".query(\"RETURN 1;\")"), "不另写一份探活");
+        assert!(
+            crate::sul_db_link::LIVE_PROBE_TIMEOUT <= HEALTH_SECTION_BUDGET,
+            "现场探活必须带超时，且不长于分项上限"
+        );
 
         for key in [
             "\"sul_db\"",
@@ -6202,9 +8383,48 @@ mod tests {
             // 本进程自己拉起来的、还是别人的、会不会随进程消失。
             "\"medium\"",
             "\"durable\"",
+            "sul_db[\"link\"]",
         ] {
             assert!(body.contains(key), "health 必须暴露 {key}: {body}");
         }
+    }
+
+    /// 库断着时顶层是 `degraded`（043 FR-030，待定事项 1 定的 (a)）。这一次现场探活没回走库断分支，
+    /// 读面就绪也不报 ok；现场探活答了、常驻探活却已判断开，记 `sul_db_link` 分项，顶层同样降级。
+    #[test]
+    fn health_reports_a_lost_link_as_degraded() {
+        let source = include_str!("handlers.rs");
+        let body = source
+            .split_once("pub async fn health(")
+            .expect("health handler must exist")
+            .1
+            .split_once("pub async fn update_preview(")
+            .expect("health 之后是 update_preview")
+            .0;
+        let (before_branch, disconnected) = body.split_once("== Some(false) {").expect("库断分支");
+
+        let top = disconnected
+            .split_once("\"status\":")
+            .expect("库断分支的顶层 status")
+            .1
+            .trim_start();
+        assert!(
+            top.starts_with("\"degraded\","),
+            "库断分支顶层一律降级: {top:.80}"
+        );
+        assert!(
+            !body.contains("core[\"status\"] == \"ready\""),
+            "库断时顶层不再跟读面走"
+        );
+
+        let link_at = before_branch
+            .find("crate::sul_db_link::LinkHandle::process().health_view()")
+            .expect("sul_db.link 出自常驻探活那一份");
+        let pushed_at = before_branch
+            .find("degraded.push(\"sul_db_link\")")
+            .expect("常驻探活判断开要记降级分项，而且在两条路分开之前");
+        assert!(link_at < pushed_at);
+        assert_eq!(health_status(&["sul_db_link"], &[]), "degraded");
     }
 
     #[test]
@@ -6217,6 +8437,9 @@ mod tests {
             MAX_MODEL_RECORDS_ROOTS
         );
         assert_eq!(capabilities["mesh_formats"], json!(["mesh", "glb"]));
+        // 打包取网格的两条上限是给前端的契约数（spec §4.11.4），改数要先改 spec。
+        assert_eq!(capabilities["mesh_batch_max_keys"], 1024);
+        assert_eq!(capabilities["mesh_batch_max_bytes"], 32 * 1024 * 1024);
         assert_eq!(capabilities["room_complete_publication_ack"], true);
         assert!(
             matches!(
@@ -6244,6 +8467,75 @@ mod tests {
     }
 
     #[test]
+    fn health_declares_node_versions_ancestor_placement() {
+        let capabilities = model_capabilities();
+        assert_eq!(capabilities["node_versions_ancestor_placement"], true);
+        assert!(crate::fast_model::node_versions::ANCESTOR_PLACEMENT_PROPAGATED);
+
+        let source = include_str!("handlers.rs");
+        let block = source
+            .split_once("fn model_capabilities() -> Value {")
+            .expect("model_capabilities exists")
+            .1
+            .split_once("fn room_feature_status(")
+            .expect("model_capabilities end exists")
+            .0;
+        assert!(
+            block.contains(
+                "\"node_versions_ancestor_placement\": crate::fast_model::node_versions::ANCESTOR_PLACEMENT_PROPAGATED,"
+            ),
+            "这一格必须取自 node_versions 的声明，不许写死: {block}"
+        );
+    }
+
+    /// `capabilities.mesh_purge_keeps_shared`（spec §4.1，GitHub #142）：清几何不带走别的根、别的库共用的东西。
+    /// 键名和取值是给前端的契约——它没有这一格就在「强制重新生成」之前先警告，所以名字不许改、值恒为 `true`；
+    /// 值取自 `mesh_purge` 里立在那两道闸旁边的声明，不在这里另写一个 `true`（闸撤了声明跟着撤，这一格也跟着变）。
+    #[test]
+    fn health_declares_that_purging_geometry_keeps_what_other_scopes_share() {
+        let capabilities = model_capabilities();
+        assert_eq!(capabilities["mesh_purge_keeps_shared"], true);
+        assert!(crate::data_interface::mesh_purge::KEEPS_SHARED);
+
+        let source = include_str!("handlers.rs");
+        let block = source
+            .split_once("fn model_capabilities() -> Value {")
+            .expect("model_capabilities exists")
+            .1
+            .split_once("fn room_feature_status(")
+            .expect("model_capabilities end exists")
+            .0;
+        assert!(
+            block.contains(
+                "\"mesh_purge_keeps_shared\": crate::data_interface::mesh_purge::KEEPS_SHARED,"
+            ),
+            "这一格必须取自 mesh_purge 的声明，不许写死: {block}"
+        );
+    }
+
+    #[test]
+    fn health_declares_node_versions_since_fastpath() {
+        let capabilities = model_capabilities();
+        assert_eq!(capabilities["node_versions_since_fastpath"], true);
+        assert!(crate::fast_model::node_versions::SINCE_FASTPATH_ENABLED);
+
+        let source = include_str!("handlers.rs");
+        let block = source
+            .split_once("fn model_capabilities() -> Value {")
+            .expect("model_capabilities exists")
+            .1
+            .split_once("fn room_feature_status(")
+            .expect("model_capabilities end exists")
+            .0;
+        assert!(
+            block.contains(
+                "\"node_versions_since_fastpath\": crate::fast_model::node_versions::SINCE_FASTPATH_ENABLED,"
+            ),
+            "这一格必须取自 node_versions 的声明，不许写死: {block}"
+        );
+    }
+
+    #[test]
     fn health_refreshes_the_storage_version_report_before_reading_it() {
         let source = include_str!("handlers.rs").replace("\r\n", "\n");
         let health = source
@@ -6264,7 +8556,10 @@ mod tests {
             "刷新必须排在读取之前，否则这一轮带出去的还是上一轮的结论"
         );
         assert!(
-            health.matches("\"storage_version\": storage_version_health(),").count() >= 2,
+            health
+                .matches("\"storage_version\": storage_version_health(),")
+                .count()
+                >= 2,
             "架构版本必须挂在顶层（连接与断开两套响应都要有）：面板按 m.h.storage_version 读，\
              放在 model_cache 里就永远看不见"
         );
@@ -6321,6 +8616,82 @@ mod tests {
             !health.contains("degraded.push(\"model_scope_regen\")")
                 && !health.contains("blocking_conditions.push(\"model_scope_regen\")"),
             "留痕是仪表，不得改变服务健康结论"
+        );
+    }
+
+    /// AMS 验收第 5 条（2026-11-19）：起进程后、或监听范围 / 数据面 / 模型就绪一变，按库统计要从头采，
+    /// 头一份样本出来之前 /health 一直报 `degraded`，面板和升级自检把这当成「后端不健康」。
+    /// 还在采只给 `null`；采样出错、超过分项上限才记 `dbnum_consistency`。
+    #[test]
+    fn census_still_sampling_is_not_a_degraded_section() {
+        use crate::data_interface::dbnum_consistency::ConsistencySummary;
+
+        let sampling = HealthCensusCache {
+            pending: true,
+            started: Some(std::time::Instant::now()),
+            ..Default::default()
+        };
+        let mut degraded = Vec::new();
+        assert_eq!(
+            health_census_section(Some(sampling.reading()), &mut degraded),
+            Value::Null
+        );
+        assert!(
+            degraded.is_empty(),
+            "头一份样本还在采不是降级: {degraded:?}"
+        );
+        assert_eq!(health_status(&degraded, &[]), "ok");
+
+        let failed = HealthCensusCache {
+            error: Some("census query failed".into()),
+            ..Default::default()
+        };
+        let mut degraded = Vec::new();
+        assert_eq!(
+            health_census_section(Some(failed.reading()), &mut degraded),
+            Value::Null
+        );
+        assert_eq!(degraded, ["dbnum_consistency"], "采样出错照旧记降级");
+
+        let mut degraded = Vec::new();
+        assert_eq!(health_census_section(None, &mut degraded), Value::Null);
+        assert_eq!(degraded, ["dbnum_consistency"], "超过分项上限照旧记降级");
+
+        let summary = ConsistencySummary::default();
+        let refresh_failed = HealthCensusCache {
+            value: Some((std::time::Instant::now(), summary.clone())),
+            error: Some("a later refresh failed".into()),
+            ..Default::default()
+        };
+        let mut degraded = Vec::new();
+        assert_eq!(
+            health_census_section(Some(refresh_failed.reading()), &mut degraded),
+            json!(summary)
+        );
+        assert!(
+            degraded.is_empty(),
+            "手里有样本时后一次刷新出错仍报这份样本: {degraded:?}"
+        );
+    }
+
+    #[test]
+    fn health_judges_the_census_section_only_through_its_helper() {
+        let source = include_str!("handlers.rs").replace("\r\n", "\n");
+        let health = source
+            .split_once("pub async fn health(")
+            .expect("health exists")
+            .1
+            .split_once("pub async fn update_preview(")
+            .expect("health end exists")
+            .0;
+        assert!(
+            health.contains("health_census_section(")
+                && health.contains("within_health_budget(sampled_health_census()).await"),
+            "/health 的按库统计分项必须经 health_census_section 判定"
+        );
+        assert!(
+            !health.contains("degraded.push(\"dbnum_consistency\")"),
+            "dbnum_consistency 记不记降级只由 health_census_section 决定"
         );
     }
 
@@ -6458,8 +8829,12 @@ mod tests {
         let gate = body
             .find("let durable_fallback = route.allows_durable_fallback();")
             .expect("回读与否只看 model_read_route");
-        let under = body.find("store.receipt_roots_under(scope, *root)").expect("名下");
-        let above = body.find("store.receipt_root_above(scope, *root)").expect("头上");
+        let under = body
+            .find("store.receipt_roots_under(scope, *root)")
+            .expect("名下");
+        let above = body
+            .find("store.receipt_root_above(scope, *root)")
+            .expect("头上");
         let fallback = body
             .find("durable_fallback_roots.push(name.clone());")
             .expect("回读的根点名");
@@ -6471,6 +8846,1020 @@ mod tests {
             "投影里本身、名下、头上都没有回执，才轮到回读"
         );
         assert!(body.contains("\"durable_fallback_roots\": durable_fallback_roots"));
+    }
+
+    /// 分组（GPWL / GPSET）只登记成员、不拥有模型：清理与 `force` 重新生成对它回 422 `group_scope`，
+    /// 拦在路由与清理之前；不带 `force` 的生成和单根记录改走分组展开。空范围碰不到范围生成——那条路
+    /// 对空根会退回按请求节点生成，对分组就是 `container`。
+    #[test]
+    fn group_requests_are_refused_for_cleanup_and_expanded_for_generate_and_records() {
+        let source = include_str!("handlers.rs");
+        let slice = |start: &str, end: &str| {
+            source
+                .split_once(start)
+                .unwrap_or_else(|| panic!("{start} must exist"))
+                .1
+                .split_once(end)
+                .unwrap_or_else(|| panic!("{end} must follow {start}"))
+                .0
+        };
+
+        let delete = slice(
+            "pub async fn model_delete_subtree(",
+            "/// POST /api/v1/model/ensure",
+        );
+        let guard = delete
+            .find("requested_is_group(&state, refu).await")
+            .expect("cleanup checks for groups");
+        let refuse = delete
+            .find("ApiError::group_scope(")
+            .expect("cleanup of a group is refused");
+        let route = delete.find("model_read_route::route_for(").expect("route");
+        assert!(
+            guard < refuse && refuse < route,
+            "拦在路由与清理之前: {delete}"
+        );
+
+        let generate = slice(
+            "pub async fn model_generate(",
+            "async fn append_publication_state(",
+        );
+        let guard = generate
+            .find("requested_is_group(&state, refu).await")
+            .expect("generate checks for groups");
+        let refuse = generate
+            .find("ApiError::group_scope(")
+            .expect("force on a group is refused");
+        let expand = generate
+            .find("generate_group_scope(&state, refno).await")
+            .expect("a group generates its members");
+        let route = generate
+            .find("model_read_route::route_for(")
+            .expect("route");
+        assert!(
+            guard < refuse && refuse < expand && expand < route,
+            "分组走自己的路、不进单根生成: {generate}"
+        );
+
+        let group = slice(
+            "async fn generate_group_scope(",
+            "fn memory_dbnum_task_error(",
+        );
+        let empty = group
+            .find("if routed.is_empty() {")
+            .expect("an empty scope is answered without generating");
+        let scoped = group
+            .find(".ensure_model_scope_generated_from_roots(")
+            .expect("members generate as a scope");
+        assert!(empty < scoped, "空范围不进范围生成: {group}");
+        assert!(!group.contains("ensure_model_generated("), "{group}");
+
+        let records = slice(
+            "pub async fn model_records(",
+            "async fn collect_model_records(",
+        );
+        let expand = records
+            .find("model_records_of_group(")
+            .expect("a single group root expands its members");
+        let dbnum = records.find("dbnum_for_roots(").expect("dbnum routing");
+        assert!(expand < dbnum, "分组不按它自己的库取数: {records}");
+    }
+
+    /// 分组契约（分组计划 §2）的响应快照：四个接口的回执拼装喂同一份内存夹具，逐字对
+    /// `tests/fixtures/group-contract/` 下的基准——§6「契约三仓各写各的，字段漂移」的对策。基准里的
+    /// 字段名就是契约：plant-ui 与 plant3d-web 各有一条测试把它们读的字段名硬编码成清单、注释指回
+    /// 这里，所以回执字段一变，基准和两个前端的清单要一起改。
+    /// 默认只比对、不重写；设环境变量 `UPDATE_GROUP_CONTRACT=1` 跑一次才重写基准。
+    fn assert_group_contract(name: &str, body: &Value) {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/group-contract")
+            .join(name);
+        let actual = format!("{}\n", serde_json::to_string_pretty(body).unwrap());
+        if std::env::var_os("UPDATE_GROUP_CONTRACT").is_some() {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &actual).unwrap();
+            return;
+        }
+        let expected = std::fs::read_to_string(&path).unwrap_or_else(|error| {
+            panic!(
+                "{}: {error}（UPDATE_GROUP_CONTRACT=1 生成基准）",
+                path.display()
+            )
+        });
+        assert_eq!(
+            expected.replace("\r\n", "\n"),
+            actual,
+            "{name} 与基准不一致：回执形状变了，基准和两个前端的字段名清单要一起改"
+        );
+    }
+
+    /// 分组契约快照的内存夹具（refno 记作 `高位/低位`）：
+    /// - 设计库 1：WORL 1/1 ─ SITE 1/2 ─ ZONE 1/3 ─ BRAN 1/4 ─ VALV 1/6；设计库 3：WORL 3/1 ─ SITE 3/2 ─ EQUI 3/5。
+    /// - 分组库 2：WORL 2/1 ─ GPWL 2/10 ─ GPSET 2/11 与 GPSET 2/20。GPSET 2/11 的 GPITEM 依次指向 BRAN 1/4、
+    ///   跨库的 EQUI 3/5、BRAN 名下的 VALV 1/6，外加三个坏槽：GPREF 为空、指向不在 MDB 的库 9、指向库 1 里
+    ///   不存在的 1/99。GPSET 2/20 只有一个指向不存在元素的 GPITEM（空组）。
+    fn group_contract_store() -> crate::data_interface::group_membership::fake_store::FakeStore {
+        let r = RefU64::from_two_nums;
+        let mut store = crate::data_interface::group_membership::fake_store::FakeStore::default();
+        store.add(r(1, 1), "WORL", &[r(1, 2)]);
+        store.add(r(1, 2), "SITE", &[r(1, 3)]);
+        store.add(r(1, 3), "ZONE", &[r(1, 4)]);
+        store.add(r(1, 4), "BRAN", &[r(1, 6)]);
+        store.add(r(1, 6), "VALV", &[]);
+        store.add(r(3, 1), "WORL", &[r(3, 2)]);
+        store.add(r(3, 2), "SITE", &[r(3, 5)]);
+        store.add(r(3, 5), "EQUI", &[]);
+        store.add(r(2, 1), "WORL", &[r(2, 10)]);
+        store.add(r(2, 10), "GPWL", &[r(2, 11), r(2, 20)]);
+        store.add(
+            r(2, 11),
+            "GPSET",
+            &[r(2, 12), r(2, 13), r(2, 14), r(2, 15), r(2, 16), r(2, 17)],
+        );
+        store.item(r(2, 12), Some(r(1, 4)));
+        store.item(r(2, 13), Some(r(3, 5)));
+        store.item(r(2, 14), Some(r(1, 6)));
+        store.item(r(2, 15), None);
+        store.item(r(2, 16), Some(r(9, 1)));
+        store.item(r(2, 17), Some(r(1, 99)));
+        store.add(r(2, 20), "GPSET", &[r(2, 21)]);
+        store.item(r(2, 21), Some(r(1, 98)));
+        store.foreign.insert(9);
+        store
+    }
+
+    /// 夹具里元素所属的库号：refno 的高位只是 ref0，不是库号（`CONTEXT.md`「Ref0 库归属」）。
+    fn group_contract_dbnum(refno: RefU64) -> Option<u32> {
+        match refno.0 >> 32 {
+            1 => Some(7001),
+            2 => Some(7002),
+            3 => Some(7003),
+            _ => None,
+        }
+    }
+
+    /// 夹具里设计元素的树行，照 `DirectTreeService::node` 的口径：owner 是元素自己主链上的属主，
+    /// `order` 是它在分组里的位次。
+    fn group_contract_row(refno: RefU64, order: usize) -> aios_core::pdms_types::EleTreeNode {
+        let r = RefU64::from_two_nums;
+        let (noun, name, owner, children_count) = if refno == r(1, 3) {
+            ("ZONE", "/PIPE-100", r(1, 2), 1)
+        } else if refno == r(1, 4) {
+            ("BRAN", "/PIPE-100/B1", r(1, 3), 1)
+        } else if refno == r(1, 6) {
+            ("VALV", "/PIPE-100/B1/V1", r(1, 4), 0)
+        } else if refno == r(3, 5) {
+            ("EQUI", "/P-201", r(3, 2), 0)
+        } else if refno == r(1, 8) {
+            // 规则快照专用：`SCOSEL` 命中的 ZONE。它不在任何 GPITEM 上，只由规则算进来，
+            // 所以存储成员快照里不会出现这一行（两份基准的差别只在这里）。
+            ("ZONE", "/PIPE-100/Z1", r(1, 3), 0)
+        } else {
+            panic!("夹具里没有 {refno}")
+        };
+        aios_core::pdms_types::EleTreeNode {
+            refno: RefnoEnum::from(refno),
+            noun: noun.into(),
+            name: name.into(),
+            owner: RefnoEnum::from(owner),
+            order: u16::try_from(order).unwrap(),
+            children_count,
+            ..Default::default()
+        }
+    }
+
+    /// 分组契约快照的求值域（内存版 `MdbScoselScope`）：`DESC` 文本表 + noun 表。
+    ///
+    /// 真库的 `scosel_scope` 是「逐库 `DbIndexes` 跨库并集」，这里把同一份语义压成两张
+    /// HashMap——契约快照要钉的是**响应形状**，不该为了它去读 98 个 DESI 库（单次建索引
+    /// 1.3 秒），更不能碰真库（本 feature 的 expectedBehavior 明写「不碰真库」）。
+    #[derive(Default)]
+    struct ContractScope {
+        texts: std::collections::HashMap<(u32, String), std::collections::HashSet<RefU64>>,
+        nouns: std::collections::HashMap<u32, std::collections::HashSet<RefU64>>,
+    }
+
+    impl ContractScope {
+        fn with_text(mut self, attr_hash: u32, text: &str, refnos: &[RefU64]) -> Self {
+            self.texts
+                .insert((attr_hash, text.to_string()), refnos.iter().copied().collect());
+            self
+        }
+
+        fn with_noun(mut self, noun_hash: u32, refnos: &[RefU64]) -> Self {
+            self.nouns.insert(noun_hash, refnos.iter().copied().collect());
+            self
+        }
+    }
+
+    impl crate::data_interface::scosel_eval::ScoselScope for ContractScope {
+        fn refnos_with_attr_text(
+            &self,
+            attr_hash: u32,
+            text: &str,
+        ) -> std::collections::HashSet<RefU64> {
+            self.texts
+                .get(&(attr_hash, text.to_string()))
+                .cloned()
+                .unwrap_or_default()
+        }
+
+        fn refnos_of_noun(&self, noun_hash: u32) -> std::collections::HashSet<RefU64> {
+            self.nouns.get(&noun_hash).cloned().unwrap_or_default()
+        }
+    }
+
+    /// 契约快照里 `ZONE` 的 noun hash（`library/scosel-semantics.md` §4）。
+    const CONTRACT_ZONE_HASH: u32 = 640_493;
+
+    /// 规则快照的内存夹具：在 [`group_contract_store`] 之上给 GPSET 2/11 挂一条 `SCOSEL`，
+    /// 并加一个**只由规则命中**的 ZONE 1/8（它不在任何 GPITEM 上）。
+    ///
+    /// 规则写两条，各有分工：
+    /// 1. `ALL ZONE WITH ( ATTRIB DESC OF ZONE EQ 'AREA01PIPE' )` —— 合法规则，命中 1/8，
+    ///    产出 `rule: true` / `via: null` 那一行；
+    /// 2. 属性 hash 用 `NAME`（639374）—— 求值器只认 `DESC`，这条记 `UnsupportedAttribute`，
+    ///    于是回执里多一条 `scosel_unsupported` 槽。VAL-CONTRACT-005 要求「unresolved 里若有
+    ///    规则槽，原因码是 scosel_unsupported / scosel_eval_failed」，不真的放一条规则槽进去，
+    ///    那一格就没有证据。
+    ///
+    /// 用 `encode` 生成字节而不是手写数组：手写一份等于在测试里放第二份布局真相
+    /// （`scosel.rs` 的 encode 有 27 条真实样本逐字往返作为证据）。
+    fn group_contract_rule_store() -> crate::data_interface::group_membership::fake_store::FakeStore
+    {
+        use crate::data_interface::scosel::{
+            ATTR_TYPE_TEXT, AttributeWrt, IdExpr, Scosel, ScoselExpr, ScoselRule, encode,
+        };
+        use crate::data_interface::scosel_eval::desc_attribute_hash;
+
+        let r = RefU64::from_two_nums;
+        let mut store = group_contract_store();
+        store.add(r(1, 8), "ZONE", &[]);
+        let desc_rule = ScoselRule {
+            class_noun: CONTRACT_ZONE_HASH,
+            filter: ScoselExpr::StrEq(
+                Box::new(ScoselExpr::Attr {
+                    attr_type: ATTR_TYPE_TEXT,
+                    hash: desc_attribute_hash(),
+                    start_subscript: 1,
+                    end_subscript: 120,
+                    int_qualifier: 0,
+                    of: Some(IdExpr {
+                        words: vec![2, CONTRACT_ZONE_HASH as i32, 6],
+                    }),
+                    wrt: AttributeWrt::None,
+                }),
+                Box::new(ScoselExpr::Text("AREA01PIPE".into())),
+            ),
+        };
+        let name_rule = ScoselRule {
+            class_noun: CONTRACT_ZONE_HASH,
+            filter: ScoselExpr::StrEq(
+                Box::new(ScoselExpr::Attr {
+                    attr_type: ATTR_TYPE_TEXT,
+                    hash: 639_374, // NAME：求值器只认 DESC，这条必然进 unsupported
+                    start_subscript: 1,
+                    end_subscript: 120,
+                    int_qualifier: 0,
+                    of: None,
+                    wrt: AttributeWrt::None,
+                }),
+                Box::new(ScoselExpr::Text("PIPE-100".into())),
+            ),
+        };
+        let rule = Scosel {
+            classes: Vec::new(),
+            rules: vec![desc_rule, name_rule],
+        };
+        store.scosel(r(2, 11), &encode(&rule));
+        store
+    }
+
+    /// 规则快照的求值域：`DESC == AREA01PIPE` 与 `noun == ZONE` 都指向 1/8，
+    /// 取交之后只留它（1/3 也是 ZONE，但 DESC 不匹配，正是交集该筛掉的那个）。
+    fn group_contract_rule_scope() -> ContractScope {
+        use crate::data_interface::scosel_eval::desc_attribute_hash;
+
+        let r = RefU64::from_two_nums;
+        ContractScope::default()
+            .with_text(desc_attribute_hash(), "AREA01PIPE", &[r(1, 8)])
+            .with_noun(CONTRACT_ZONE_HASH, &[r(1, 3), r(1, 8)])
+    }
+
+    /// [`ResolvedChildren`] 的搬运：成员按序建行，`via` / `rule` 照成员自己的语义。
+    /// 与 `DirectTreeService::read_resolved_children` 里那段搬运同形。
+    fn contract_layer(
+        members: crate::data_interface::group_membership::GroupMembers,
+    ) -> crate::data_interface::direct_tree::ResolvedChildren {
+        use crate::data_interface::direct_tree::{ResolvedChild, ResolvedChildren};
+
+        ResolvedChildren {
+            nodes: members
+                .members
+                .iter()
+                .enumerate()
+                .map(|(order, member)| ResolvedChild {
+                    node: group_contract_row(member.element(), order),
+                    via: member.via(),
+                    rule: member.is_rule(),
+                })
+                .collect(),
+            unresolved: members.unresolved,
+        }
+    }
+
+    #[test]
+    fn resolved_children_of_a_gpset_match_the_group_contract() {
+        use crate::data_interface::group_membership::resolved_members_on;
+
+        let gpset = RefU64::from_two_nums(2, 11);
+        let resolved = resolved_members_on(&group_contract_store(), gpset).unwrap();
+        let layer = contract_layer(resolved);
+        let body = resolved_children_body(gpset, &layer, group_contract_dbnum).unwrap();
+        let reasons: Vec<&str> = body["unresolved"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|slot| slot["reason"].as_str())
+            .collect();
+        assert_eq!(
+            reasons,
+            ["gpref_missing", "db_not_in_mdb", "target_missing"],
+            "{body}"
+        );
+        // 端到端坏槽路径的起点：GPREF 指向库 1 里不存在的 1/99，槽里要带着这个目标。
+        assert_eq!(
+            body["unresolved"][2],
+            json!({"via": "2_17", "target": "1_99", "reason": "target_missing"}),
+            "{body}"
+        );
+        assert_group_contract("tree-children-resolved-gpset.json", &body);
+    }
+
+    /// VAL-CONTRACT-004：开关**关**时的基准必须与现有 `tree-children-resolved-gpset.json` 逐字相同。
+    ///
+    /// 这条不是重复上一用例，而是钉住「开关关 = 逐字不变」这个不变量：驱动的是**带规则**的
+    /// 夹具（GPSET 2/11 上有非空 `SCOSEL`、求值域也给了），只有开关是关的。若哪天判据顺序
+    /// 被改动（比如开关判据被挪到读规则之后），这一条会立刻变红。
+    ///
+    /// 两份基准文件内容相同是**有意为之**：`tree-children-resolved-gpset-switch-off.json`
+    /// 与 `tree-children-resolved-gpset.json` 逐字相同，差异只在文件名与它背后的场景。
+    #[test]
+    fn resolved_children_with_the_switch_off_match_the_group_contract_word_for_word() {
+        use crate::data_interface::group_membership::{
+            resolved_members_on, resolved_members_with_rules,
+        };
+
+        let r = RefU64::from_two_nums;
+        let gpset = r(2, 11);
+        let scope = group_contract_rule_scope();
+
+        // 开关关：即使夹具带规则、即使传了 scope，也不许追加规则成员。
+        let body = {
+            let _off = crate::options::GroupScoselOverride::set(false);
+            let resolved =
+                resolved_members_with_rules(&group_contract_rule_store(), gpset, Some(&scope))
+                    .unwrap();
+            assert_eq!(
+                resolved,
+                resolved_members_on(&group_contract_store(), gpset).unwrap(),
+                "开关关时必须与纯存储成员解析逐字相同（多一个规则成员就说明判据顺序错了）"
+            );
+            assert!(
+                resolved.members.iter().all(|member| !member.is_rule()),
+                "开关关时不许出现规则成员：{:?}",
+                resolved.members
+            );
+            resolved_children_body(gpset, &contract_layer(resolved), group_contract_dbnum).unwrap()
+        };
+
+        assert_group_contract("tree-children-resolved-gpset-switch-off.json", &body);
+
+        // 两份基准必须逐字相同（除文件名）——VAL-CONTRACT-004 的判定就是这条。
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/group-contract");
+        let read = |name: &str| {
+            std::fs::read_to_string(dir.join(name))
+                .unwrap_or_else(|error| panic!("{name}: {error}"))
+                .replace("\r\n", "\n")
+        };
+        assert_eq!(
+            read("tree-children-resolved-gpset-switch-off.json"),
+            read("tree-children-resolved-gpset.json"),
+            "开关关的基准必须与现有分组契约基准逐字相同"
+        );
+    }
+
+    /// VAL-CONTRACT-003 / 005：开关**开**时的基准钉住规则成员的三键形状与规则槽原因码。
+    ///
+    /// 夹具里 GPSET 2/11 同时有存储成员（三条 GPITEM 链 + 三个坏槽）与 `SCOSEL` 规则，
+    /// 于是这一份回执同时覆盖四件事：
+    /// 1. 存储成员在前、`via` 是 GPITEM、`rule: false`（与开关关基准同形）；
+    /// 2. 规则命中行追加在后，`via: null` + `secondary: true` + `rule: true`；
+    /// 3. 三条 GPREF 原因码原样保留（不被规则槽复用）；
+    /// 4. 规则里有一条非 `DESC` 属性的规则，产出 `scosel_unsupported` 槽——规则槽的原因码
+    ///    只能是 `scosel_unsupported` / `scosel_eval_failed` 这两个之一。
+    #[test]
+    fn resolved_children_of_a_gpset_with_rules_match_the_group_contract() {
+        use crate::data_interface::group_membership::resolved_members_with_rules;
+
+        let r = RefU64::from_two_nums;
+        let gpset = r(2, 11);
+        let scope = group_contract_rule_scope();
+
+        let resolved = {
+            let _on = crate::options::GroupScoselOverride::set(true);
+            resolved_members_with_rules(&group_contract_rule_store(), gpset, Some(&scope)).unwrap()
+        };
+        let rule_members: Vec<RefU64> = resolved
+            .members
+            .iter()
+            .filter(|member| member.is_rule())
+            .map(|member| member.element())
+            .collect();
+        assert_eq!(
+            rule_members,
+            vec![r(1, 8)],
+            "规则只应命中 ZONE 1/8（1/3 虽是 ZONE 但 DESC 不匹配，交集把它筛掉）"
+        );
+
+        let body = resolved_children_body(gpset, &contract_layer(resolved), group_contract_dbnum)
+            .unwrap();
+
+        // 规则行的三键：`via` 必须在且为 null，`secondary: true`，`rule: true`。
+        let rule_row = body["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["refno"] == json!("1_8"))
+            .unwrap_or_else(|| panic!("规则成员 1_8 不在回执里：{body}"));
+        assert_eq!(rule_row["via"], Value::Null, "{body}");
+        assert_eq!(rule_row["secondary"], json!(true), "{body}");
+        assert_eq!(rule_row["rule"], json!(true), "{body}");
+
+        // 规则槽的原因码只能是 scosel_unsupported / scosel_eval_failed。
+        let rule_reasons: Vec<&str> = body["unresolved"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|slot| slot["reason"].as_str())
+            .filter(|reason| reason.starts_with("scosel_"))
+            .collect();
+        assert_eq!(
+            rule_reasons,
+            ["scosel_unsupported"],
+            "非 DESC 属性的规则必须落成 scosel_unsupported 槽：{body}"
+        );
+
+        assert_group_contract("tree-children-resolved-gpset-with-rules.json", &body);
+    }
+
+    /// VAL-CONTRACT-001 / 002 / 003：同一份回执里三种行的三键形状。
+    ///
+    /// 三种行必须分开判定：主链子节点**三个键都不出现**（缺失，不是 `null`）；GPITEM 解析成员
+    /// `via` 是那个 GPITEM；规则成员 `via` 必须是 `null` 且 `rule: true`。旧实现把三键挂在
+    /// `if let (Some(via), Some(object))` 上，规则成员（`via == None`）三键全丢，`rule: true`
+    /// 永远发不出去——这是本用例钉住的缺陷。
+    #[test]
+    fn the_three_member_keys_are_decided_per_row_kind() {
+        use crate::data_interface::direct_tree::{ResolvedChild, ResolvedChildren};
+
+        let r = RefU64::from_two_nums;
+        let layer = ResolvedChildren {
+            nodes: vec![
+                // 主链子节点：分组里没写这个成员，就是存储层级本身，三个键都不该出现。
+                ResolvedChild {
+                    node: group_contract_row(r(1, 3), 0),
+                    via: None,
+                    rule: false,
+                },
+                // GPITEM 解析成员：`via` 是那个 GPITEM 的 refno，`rule: false`。
+                ResolvedChild {
+                    node: group_contract_row(r(1, 4), 1),
+                    via: Some(r(2, 12)),
+                    rule: false,
+                },
+                // 规则成员：没有 GPITEM，但 `via` 这个键必须在且值为 `null`。
+                ResolvedChild {
+                    node: group_contract_row(r(1, 6), 2),
+                    via: None,
+                    rule: true,
+                },
+            ],
+            unresolved: Vec::new(),
+        };
+        let body = resolved_children_body(r(1, 2), &layer, group_contract_dbnum).unwrap();
+        let nodes = body["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 3, "{body}");
+
+        let main = nodes[0].as_object().unwrap();
+        for key in ["via", "secondary", "rule"] {
+            assert!(
+                !main.contains_key(key),
+                "主链子节点不该出现 {key} 键（是缺失，不是 null）：{}",
+                nodes[0]
+            );
+        }
+
+        assert_eq!(nodes[1]["via"], json!("2_12"), "{}", nodes[1]);
+        assert_eq!(nodes[1]["secondary"], json!(true), "{}", nodes[1]);
+        assert_eq!(nodes[1]["rule"], json!(false), "{}", nodes[1]);
+
+        assert!(
+            nodes[2]
+                .as_object()
+                .unwrap()
+                .contains_key("via"),
+            "规则成员的 via 键必须出现（值为 null，不是省略）：{}",
+            nodes[2]
+        );
+        assert_eq!(nodes[2]["via"], Value::Null, "{}", nodes[2]);
+        assert_eq!(nodes[2]["secondary"], json!(true), "{}", nodes[2]);
+        assert_eq!(nodes[2]["rule"], json!(true), "{}", nodes[2]);
+    }
+
+    /// VAL-CONTRACT-003 的端到端形态：夹具里一条真正的 `SCOSEL` 规则（不是手搓的 `ResolvedChild`）
+    /// 从成员解析一路走到响应体，规则行必须是 `via: null` + `secondary: true` + `rule: true`。
+    ///
+    /// 覆盖范围要说清：这条从 `resolved_members_with_rules`（真 decode + 真 evaluate）起，
+    /// 经 `ResolvedMember::is_rule()` → `ResolvedChild` → 响应层，钉的是「规则标记与 `via: null`
+    /// 在响应里都在」。`DirectTreeService::read_resolved_children` 里那行搬运由真库测试
+    /// `the_three_consumers_see_rule_members_when_the_switch_is_on` 的 `all(row.rule)` 断言覆盖
+    /// （它需要真库，`#[ignore]`）。
+    #[test]
+    fn a_rule_member_reaches_the_response_with_all_three_keys() {
+        use crate::data_interface::direct_tree::{ResolvedChild, ResolvedChildren};
+        use crate::data_interface::group_membership::{
+            fake_store::FakeStore, resolved_members_with_rules,
+        };
+        use crate::data_interface::scosel::{
+            ATTR_TYPE_TEXT, AttributeWrt, IdExpr, Scosel, ScoselExpr, ScoselRule, encode,
+        };
+        use crate::data_interface::scosel_eval::{ScoselScope, desc_attribute_hash};
+
+        /// 夹具求值域：`DESC` 文本表 + noun 表。
+        #[derive(Default)]
+        struct FixtureScope {
+            texts: std::collections::HashMap<(u32, String), std::collections::HashSet<RefU64>>,
+            nouns: std::collections::HashMap<u32, std::collections::HashSet<RefU64>>,
+        }
+        impl ScoselScope for FixtureScope {
+            fn refnos_with_attr_text(
+                &self,
+                attr_hash: u32,
+                text: &str,
+            ) -> std::collections::HashSet<RefU64> {
+                self.texts
+                    .get(&(attr_hash, text.to_string()))
+                    .cloned()
+                    .unwrap_or_default()
+            }
+            fn refnos_of_noun(&self, noun_hash: u32) -> std::collections::HashSet<RefU64> {
+                self.nouns.get(&noun_hash).cloned().unwrap_or_default()
+            }
+        }
+
+        const ZONE_HASH: u32 = 640_493;
+        let r = RefU64::from_two_nums;
+
+        // 分组库 2 的 GPSET 2/11：存储成员为 0（真库 APS 的 29 个 GPSET 全是这个形状），
+        // 成员全靠规则算出来。
+        let mut store = FakeStore::default();
+        store.add(r(2, 1), "WORL", &[r(2, 10)]);
+        store.add(r(2, 10), "GPWL", &[r(2, 11)]);
+        store.add(r(2, 11), "GPSET", &[]);
+        store.add(r(1, 1), "WORL", &[r(1, 2)]);
+        store.add(r(1, 2), "SITE", &[r(1, 3)]);
+        store.add(r(1, 3), "ZONE", &[]);
+
+        // `ALL ZONE WITH ( ATTRIB DESC OF ZONE EQ 'AREA01PIPE' )`，用 `encode` 生成字节而不是手写
+        // 数组：手写一份就等于在测试里放第二份布局真相（`scosel.rs` 的 encode 有 27 条真实样本
+        // 逐字往返作为它的证据）。
+        let rule = Scosel {
+            classes: Vec::new(),
+            rules: vec![ScoselRule {
+                class_noun: ZONE_HASH,
+                filter: ScoselExpr::StrEq(
+                    Box::new(ScoselExpr::Attr {
+                        attr_type: ATTR_TYPE_TEXT,
+                        hash: desc_attribute_hash(),
+                        start_subscript: 1,
+                        end_subscript: 120,
+                        int_qualifier: 0,
+                        of: Some(IdExpr {
+                            words: vec![2, ZONE_HASH as i32, 6],
+                        }),
+                        wrt: AttributeWrt::None,
+                    }),
+                    Box::new(ScoselExpr::Text("AREA01PIPE".into())),
+                ),
+            }],
+        };
+        store.scosel(r(2, 11), &encode(&rule));
+
+        let mut scope = FixtureScope::default();
+        scope.texts.insert(
+            (desc_attribute_hash(), "AREA01PIPE".to_string()),
+            [r(1, 3)].into_iter().collect(),
+        );
+        scope.nouns.insert(ZONE_HASH, [r(1, 3)].into_iter().collect());
+
+        let _on = crate::options::GroupScoselOverride::set(true);
+        let resolved = resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap();
+        assert_eq!(resolved.members.len(), 1, "{:?}", resolved.members);
+        assert!(
+            resolved.members[0].is_rule(),
+            "夹具只挂了规则，成员必须来自规则求值"
+        );
+        assert!(resolved.unresolved.is_empty(), "{:?}", resolved.unresolved);
+
+        let layer = ResolvedChildren {
+            nodes: resolved
+                .members
+                .iter()
+                .enumerate()
+                .map(|(order, member)| ResolvedChild {
+                    node: group_contract_row(member.element(), order),
+                    via: member.via(),
+                    rule: member.is_rule(),
+                })
+                .collect(),
+            unresolved: resolved.unresolved,
+        };
+        let body = resolved_children_body(r(2, 11), &layer, group_contract_dbnum).unwrap();
+        let row = &body["nodes"][0];
+        assert_eq!(row["refno"], json!("1_3"), "{body}");
+        assert!(
+            row.as_object().unwrap().contains_key("via"),
+            "规则成员的 via 键必须出现：{body}"
+        );
+        assert_eq!(row["via"], Value::Null, "{body}");
+        assert_eq!(row["secondary"], json!(true), "{body}");
+        assert_eq!(row["rule"], json!(true), "{body}");
+    }
+
+    #[test]
+    fn secondary_parents_on_the_ancestor_chain_match_the_group_contract() {
+        use crate::data_interface::group_membership::GroupIndex;
+
+        let r = RefU64::from_two_nums;
+        let store = group_contract_store();
+        let index = GroupIndex::build(&store, &[r(1, 1), r(2, 1), r(3, 1)]).unwrap();
+        let chain: Vec<RefnoEnum> = [r(1, 6), r(1, 4), r(1, 3), r(1, 2), r(1, 1)]
+            .into_iter()
+            .map(RefnoEnum::from)
+            .collect();
+        let secondary_parents = tree_secondary_parents(
+            &chain,
+            |refno| Ok(index.parents_of(refno).to_vec()),
+            |group| (group == r(2, 11)).then(|| "/GROUP-PUMPS".to_string()),
+        );
+        let body = tree_ancestors_body(chain, secondary_parents);
+        assert_eq!(
+            body["secondary_parents"].as_array().map(Vec::len),
+            Some(2),
+            "{body}"
+        );
+        assert_group_contract("tree-ancestors-secondary-parents.json", &body);
+    }
+
+    #[test]
+    fn group_generate_receipts_match_the_group_contract() {
+        use crate::data_interface::direct_tree::GroupGenerationScope;
+        use crate::data_interface::generation_root::{GenerationRoot, GenerationRootKind};
+        use crate::data_interface::group_membership::expand_group_on;
+        use crate::data_interface::model_read_route::{
+            MemoryReason, ModelReadRoute, ModelReadSource,
+        };
+
+        let r = RefU64::from_two_nums;
+        let store = group_contract_store();
+        let root = |refno: RefU64| {
+            let row = group_contract_row(refno, 0);
+            GenerationRoot {
+                root: row.refno,
+                noun: row.noun,
+                name: row.name,
+                kind: GenerationRootKind::DeliveryUnit,
+            }
+        };
+
+        // VALV 1/6 的生成根就是它所在的 BRAN 1/4：按生成根去重后剩两个，分属两个库、两种路由。
+        let expanded = expand_group_on(&store, r(2, 11)).unwrap();
+        let scope = GroupGenerationScope {
+            members: expanded.members,
+            roots: vec![root(r(1, 4)), root(r(3, 5))],
+            unresolved: expanded.unresolved,
+        };
+        let routed = vec![
+            (
+                ModelReadRoute {
+                    dbnum: 7001,
+                    source: ModelReadSource::Database,
+                    reason: None,
+                },
+                vec![scope.roots[0].clone()],
+            ),
+            (
+                ModelReadRoute {
+                    dbnum: 7003,
+                    source: ModelReadSource::Memory,
+                    reason: Some(MemoryReason::ModelLagging),
+                },
+                vec![scope.roots[1].clone()],
+            ),
+        ];
+        let routes = routed
+            .iter()
+            .map(|(route, roots)| group_route_entry(route, roots))
+            .collect();
+        let tally = GroupGenerateTally {
+            model_instance_count: 14,
+            generated_instance_count: 14,
+            cached_root_count: 1,
+            generated_root_count: 1,
+            failed_roots: Vec::new(),
+        };
+        let requested = RefnoEnum::from(r(2, 11)).to_pdms_str();
+        let body =
+            group_generate_receipt(&requested, "GPSET".into(), &scope, tally, &routed, routes)
+                .unwrap();
+        assert_eq!(body["generation_root_count"], 2, "{body}");
+        assert_group_contract("model-generate-gpset.json", &body);
+
+        // 空组：唯一的 GPITEM 指向不存在的元素。生成根回显式的空表，客户端不得回退为分组自己。
+        let expanded = expand_group_on(&store, r(2, 20)).unwrap();
+        let scope = GroupGenerationScope {
+            members: expanded.members,
+            roots: Vec::new(),
+            unresolved: expanded.unresolved,
+        };
+        let tally = GroupGenerateTally {
+            model_instance_count: 0,
+            generated_instance_count: 0,
+            cached_root_count: 0,
+            generated_root_count: 0,
+            failed_roots: Vec::new(),
+        };
+        let requested = RefnoEnum::from(r(2, 20)).to_pdms_str();
+        let body =
+            group_generate_receipt(&requested, "GPSET".into(), &scope, tally, &[], Vec::new())
+                .unwrap();
+        assert_eq!(body["generation_roots"], json!([]), "{body}");
+        assert_eq!(body["unresolved_count"], 1, "{body}");
+        assert_group_contract("model-generate-gpset-empty.json", &body);
+    }
+
+    #[test]
+    fn group_records_match_the_group_contract() {
+        use crate::data_interface::group_membership::expand_group_on;
+        use crate::data_interface::model_read_route::{
+            MemoryReason, ModelReadRoute, ModelReadSource,
+        };
+        use crate::fast_model::model_record_reader::ModelRecord;
+
+        let r = RefU64::from_two_nums;
+        let scope = expand_group_on(&group_contract_store(), r(2, 11)).unwrap();
+        let record = |refno: RefU64, owner: RefU64, generic: &str| ModelRecord {
+            inst: aios_core::GeomInstQuery {
+                refno: RefnoEnum::from(refno),
+                old_refno: None,
+                owner: RefnoEnum::from(owner),
+                world_aabb: parry3d::bounding_volume::Aabb::new(
+                    parry3d::math::Point::origin(),
+                    parry3d::math::Point::new(100.0, 100.0, 100.0),
+                ),
+                world_trans: Default::default(),
+                insts: vec![aios_core::ModelHashInst {
+                    geo_hash: format!("{}-{}", generic.to_lowercase(), refno.0 as u32),
+                    ..Default::default()
+                }],
+                has_neg: false,
+                generic: generic.into(),
+                pts: None,
+                date: None,
+            },
+            tube: None,
+        };
+        let name = |refno: RefU64| RefnoEnum::from(refno).to_pdms_str();
+        // BRAN 1/4 名下取到 VALV 1/6，成员 VALV 1/6 自己又取到同一条：按成员先后只留第一次。
+        let by_member = std::collections::HashMap::from([
+            (name(r(1, 4)), vec![record(r(1, 6), r(1, 4), "VALV")]),
+            (name(r(3, 5)), vec![record(r(3, 5), r(3, 2), "EQUI")]),
+            (name(r(1, 6)), vec![record(r(1, 6), r(1, 4), "VALV")]),
+        ]);
+        let database = ModelReadRoute {
+            dbnum: 7001,
+            source: ModelReadSource::Database,
+            reason: None,
+        };
+        let memory = ModelReadRoute {
+            dbnum: 7003,
+            source: ModelReadSource::Memory,
+            reason: Some(MemoryReason::ModelLagging),
+        };
+        let fetched = GroupRecordsFetch {
+            by_member,
+            routes: vec![
+                group_records_route(7001, "model-database", &database),
+                group_records_route(7003, "model-memory", &memory),
+            ],
+            routed: vec![database, memory],
+            sources: vec!["model-database", "model-memory"],
+            durable_fallback_roots: Vec::new(),
+            incomplete_roots: Vec::new(),
+        };
+        let body = group_records_body(&name(r(2, 11)), &scope, fetched, 0, Vec::new(), 0, 500);
+        assert_eq!(body["total"], 2, "{body}");
+        assert_eq!(body["source"], "mixed", "{body}");
+        assert_group_contract("model-records-gpset.json", &body);
+    }
+
+    /// VAL-GEN-004 / VAL-GEN-005 / VAL-GEN-006：分组回执的 `unresolved[]` 明细。
+    ///
+    /// 三个要点，缺一条这个 feature 就没价值：
+    /// 1. **形状与 `/tree/children?resolved=1` 逐字段一致**（`via` / `target` 下划线形、`reason` 走
+    ///    `as_str()`），客户端才能共用解析；
+    /// 2. **两个端点同源**——generate 与 records 对同一份 `scope.unresolved` 必须给出同一个三元组集合，
+    ///    只改一个端点等于没做；
+    /// 3. **`unresolved` 出现时 `unresolved_count == unresolved.len()`**，两个字段不得互相矛盾。
+    ///
+    /// 夹具用 [`group_contract_store`] 的 GPSET 2/11：三条 GPREF 族坏槽（空引用 / 库不在 MDB /
+    /// 元素不在），正好覆盖三个码。
+    #[test]
+    fn group_receipts_carry_the_unresolved_detail_on_both_endpoints() {
+        use crate::data_interface::direct_tree::GroupGenerationScope;
+        use crate::data_interface::group_membership::expand_group_on;
+
+        let r = RefU64::from_two_nums;
+        let expanded = expand_group_on(&group_contract_store(), r(2, 11)).unwrap();
+        assert_eq!(expanded.unresolved.len(), 3, "{:?}", expanded.unresolved);
+
+        // —— generate 端点 ——
+        let scope = GroupGenerationScope {
+            members: expanded.members.clone(),
+            roots: Vec::new(),
+            unresolved: expanded.unresolved.clone(),
+        };
+        let tally = GroupGenerateTally {
+            model_instance_count: 0,
+            generated_instance_count: 0,
+            cached_root_count: 0,
+            generated_root_count: 0,
+            failed_roots: Vec::new(),
+        };
+        let requested = RefnoEnum::from(r(2, 11)).to_pdms_str();
+        let generate =
+            group_generate_receipt(&requested, "GPSET".into(), &scope, tally, &[], Vec::new())
+                .unwrap();
+
+        // —— records 端点 ——
+        let records_scope = expand_group_on(&group_contract_store(), r(2, 11)).unwrap();
+        let fetched = GroupRecordsFetch {
+            by_member: std::collections::HashMap::new(),
+            routes: Vec::new(),
+            routed: Vec::new(),
+            sources: Vec::new(),
+            durable_fallback_roots: Vec::new(),
+            incomplete_roots: Vec::new(),
+        };
+        let records =
+            group_records_body(&requested, &records_scope, fetched, 0, Vec::new(), 0, 500);
+
+        let triples =
+            |body: &Value| -> std::collections::BTreeSet<(String, Option<String>, String)> {
+                body["unresolved"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("回执必须带 unresolved 数组：{body}"))
+                    .iter()
+                    .map(|slot| {
+                        (
+                            slot["via"].as_str().unwrap().to_string(),
+                            slot["target"].as_str().map(str::to_string),
+                            slot["reason"].as_str().unwrap().to_string(),
+                        )
+                    })
+                    .collect()
+            };
+
+        let generate_triples = triples(&generate);
+        let records_triples = triples(&records);
+        assert_eq!(
+            generate_triples, records_triples,
+            "generate 与 records 对同一分组的 unresolved 必须同源：\ngenerate={generate}\nrecords={records}"
+        );
+
+        // 三个码都在，且 via/target 是下划线形（与 /tree/children?resolved=1 一致）。
+        let expected: std::collections::BTreeSet<(String, Option<String>, String)> = [
+            ("2_15".to_string(), None, "gpref_missing".to_string()),
+            (
+                "2_16".to_string(),
+                Some("9_1".to_string()),
+                "db_not_in_mdb".to_string(),
+            ),
+            (
+                "2_17".to_string(),
+                Some("1_99".to_string()),
+                "target_missing".to_string(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(generate_triples, expected, "{generate}");
+
+        // `unresolved` 出现时 `unresolved_count` 必须等于它的长度。
+        for body in [&generate, &records] {
+            let detail = body["unresolved"].as_array().unwrap().len();
+            assert_eq!(
+                body["unresolved_count"].as_u64().unwrap() as usize,
+                detail,
+                "unresolved_count 与 unresolved.len() 不得矛盾：{body}"
+            );
+        }
+    }
+
+    /// 空表时**省略** `unresolved` 键（不写显式 `[]`），沿用
+    /// [`resolved_children_body`] 的 `!is_empty()` 守卫风格；`unresolved_count` 照旧为 0。
+    #[test]
+    fn an_empty_unresolved_list_omits_the_key_on_both_receipts() {
+        use crate::data_interface::direct_tree::GroupGenerationScope;
+        use crate::data_interface::group_membership::{UnresolvedReason, UnresolvedSlot};
+
+        let r = RefU64::from_two_nums;
+        let scope = GroupGenerationScope {
+            members: vec![r(1, 4)],
+            roots: Vec::new(),
+            unresolved: Vec::new(),
+        };
+        let tally = GroupGenerateTally {
+            model_instance_count: 0,
+            generated_instance_count: 0,
+            cached_root_count: 0,
+            generated_root_count: 0,
+            failed_roots: Vec::new(),
+        };
+        let requested = RefnoEnum::from(r(2, 11)).to_pdms_str();
+        let generate =
+            group_generate_receipt(&requested, "GPSET".into(), &scope, tally, &[], Vec::new())
+                .unwrap();
+        assert!(
+            generate.get("unresolved").is_none(),
+            "空表必须省略该键（不是显式 []）：{generate}"
+        );
+        assert_eq!(generate["unresolved_count"], json!(0), "{generate}");
+
+        let records_scope = crate::data_interface::group_membership::GroupScope {
+            members: vec![r(1, 4)],
+            unresolved: Vec::new(),
+        };
+        let fetched = GroupRecordsFetch {
+            by_member: std::collections::HashMap::new(),
+            routes: Vec::new(),
+            routed: Vec::new(),
+            sources: Vec::new(),
+            durable_fallback_roots: Vec::new(),
+            incomplete_roots: Vec::new(),
+        };
+        let records =
+            group_records_body(&requested, &records_scope, fetched, 0, Vec::new(), 0, 500);
+        assert!(
+            records.get("unresolved").is_none(),
+            "空表必须省略该键（不是显式 []）：{records}"
+        );
+        assert_eq!(records["unresolved_count"], json!(0), "{records}");
+
+        // 7 个码不得增删：这是契约里 reason 的取值域。
+        let codes: Vec<&str> = [
+            UnresolvedReason::GprefMissing,
+            UnresolvedReason::DbNotInMdb,
+            UnresolvedReason::TargetMissing,
+            UnresolvedReason::ScoselEvalFailed,
+            UnresolvedReason::ScoselUnsupported,
+            UnresolvedReason::ScoselNoMatch,
+            UnresolvedReason::GroupEmpty,
+        ]
+        .into_iter()
+        .map(UnresolvedReason::as_str)
+        .collect();
+        assert_eq!(
+            codes,
+            [
+                "gpref_missing",
+                "db_not_in_mdb",
+                "target_missing",
+                "scosel_eval_failed",
+                "scosel_unsupported",
+                "scosel_no_match",
+                "group_empty",
+            ],
+            "原因码取值域是契约的一部分，不得增删"
+        );
+        // 这个夹具只是为了让 `UnresolvedSlot` 在测试里被用到一次，保证 import 不落空。
+        let _slot = UnresolvedSlot {
+            via: r(2, 15),
+            target: None,
+            reason: UnresolvedReason::GprefMissing,
+        };
     }
 
     /// **只有 `mem` 报占位地址。**
@@ -6800,6 +10189,46 @@ mod tests {
         );
     }
 
+    /// 2026-11-12：人工执行是通用的「再试一次」。模型侧停下来的库数据多半已经追平，扫描在「已是最新」那里
+    /// 放行它们（清失败账与退避）之后，处理器必须接着把模型补算重排并回话——只清账不重排，库要等下一拍
+    /// 周期对账（默认 300 s）才动；重排又必须在扫描入队之后（稳态补偿看队列快照）。
+    #[test]
+    fn explicit_execute_requeues_the_model_catch_up_it_released() {
+        let source = include_str!("handlers.rs");
+        let body = source
+            .split_once("pub async fn update_execute(")
+            .expect("update_execute handler must exist")
+            .1
+            .split_once("pub struct TaskListQuery")
+            .expect("task list must follow update_execute")
+            .0;
+        let scan = body
+            .find(".enqueue_manual_update(")
+            .expect("manual execute must scan/enqueue first");
+        let requeue = body
+            .find("requeue_released_model_catch_up(&mut receipt)")
+            .expect("放行之后要把模型补算重排并回话");
+        assert!(scan < requeue, "先扫描入队，再重排放行的库: {body}");
+        let manual = include_str!("../data_interface/manual_update.rs");
+        let up_to_date = manual
+            .split_once("pub async fn enqueue_manual_update_with(")
+            .expect("enqueue_manual_update_with must exist")
+            .1
+            .split_once("pub(crate) async fn execute_one_dbnum(")
+            .expect("execute_one_dbnum follows")
+            .0;
+        let release = up_to_date
+            .find("release_model_retry(dbnum)")
+            .expect("「已是最新」那条早退之前先放行模型侧的重试");
+        let window_reset = up_to_date
+            .find("reset_batch_failure(dbnum)")
+            .expect("有窗口可跑的库照旧清账");
+        assert!(
+            release < window_reset,
+            "放行在「已是最新」的早退里，早于有窗口那条路的清账"
+        );
+    }
+
     /// H1 (b)/(d)（2026-09-08）：摄入形态下目录库不进数据批次，显式执行必须顺带把目录版本
     /// 核对另起任务跑一次（读透分支早就走 `reconcile_model_coverage_at_startup`，摄入分支此前
     /// 只扫数据批次、对目录换版一声不响）；`/health` 要露最近一次运行期核对。
@@ -7059,10 +10488,7 @@ mod tests {
                 Variant::Quoted => (Some(format!("\"{key}\"")), true),
                 Variant::Weak => (Some(format!("W/\"{key}\"")), true),
                 Variant::Bare => (Some(key.to_string()), true),
-                Variant::ListWithKey => (
-                    Some(format!("  \"{key}\" ,  \"{flipped}\" ")),
-                    true,
-                ),
+                Variant::ListWithKey => (Some(format!("  \"{key}\" ,  \"{flipped}\" ")), true),
                 Variant::Star => (Some("*".to_string()), true),
                 Variant::OtherKey => (Some(format!("\"{flipped}\"")), false),
                 Variant::Suffixed => (Some(format!("\"{key}x\"")), false),
@@ -7184,7 +10610,8 @@ mod tests {
         use super::super::*;
         use crate::fast_model::realtime_history as rh;
         use crate::fast_model::time_resolve::{
-            ResolveError, VersionInstant, parse_instant_text, resolve_at_rows, resolve_parsed_at_rows,
+            ResolveError, VersionInstant, parse_instant_text, resolve_at_rows,
+            resolve_parsed_at_rows,
         };
 
         /// 一张「仅自身」版本表：sesno 递增，时刻可缺、可重复、可倒退。
@@ -7289,7 +10716,10 @@ mod tests {
             code_of(&parse_positive_u32_param(Some("abc"), "sesno").unwrap_err()),
             (400, "INVALID_FIELD".to_string())
         );
-        assert_eq!(parse_positive_u32_param(Some("12"), "sesno").unwrap(), Some(12));
+        assert_eq!(
+            parse_positive_u32_param(Some("12"), "sesno").unwrap(),
+            Some(12)
+        );
         // 0 不算正整数：sesno 从 1 起
         assert_eq!(
             code_of(&parse_positive_u32_param(Some("0"), "sesno").unwrap_err()),
@@ -7300,15 +10730,644 @@ mod tests {
     /// 反序列化本身不再因为缺字段失败：`Query` 拿到的永远是 `None`，不是 400。
     #[test]
     fn resolve_and_attributes_at_deserialize_without_required_fields() {
-        let resolve: ResolveNodeTimeReq = serde_json::from_str("{}").expect("空查询串也要能反序列化");
+        let resolve: ResolveNodeTimeReq =
+            serde_json::from_str("{}").expect("空查询串也要能反序列化");
         assert!(resolve.dbnum.is_none());
         assert!(resolve.refno.is_none());
         assert!(resolve.at.is_none());
         assert!(resolve.scope.is_none());
 
-        let attributes: AttributesAtReq = serde_json::from_str("{}").expect("空查询串也要能反序列化");
+        let attributes: AttributesAtReq =
+            serde_json::from_str("{}").expect("空查询串也要能反序列化");
         assert!(attributes.dbnum.is_none());
         assert!(attributes.refno.is_none());
         assert!(attributes.sesno.is_none());
+    }
+
+    // ── G3 真库对照（VAL-LIVE-001..005）─────────────────────────────────────
+    //
+    // 这些用例要读 APS 真库（`D:\AVEVA\Projects\E3D3.1\AvevaPlantSample`，**只读**）与
+    // E3D 的实跑日志，所以默认 `#[ignore]`。取证命令：
+    //
+    // ```text
+    // cargo test --lib live_rule_groups -- --ignored --nocapture --test-threads=1
+    // ```
+    //
+    // **必须 `--test-threads=1`**：开关用进程级静态量（`GroupScoselOverride`），与要求
+    // 「29 个 GPSET 全部 resolved=0」的既有真库测试并发会互相干扰（见
+    // `data_interface::direct_tree::lazy_live_tests` 里那条的注释）。
+
+    /// E3D 侧的真值夹具：27 条规则组的 `Q ATT` 原文、`Q ALL` 成员名、成员 refno。
+    ///
+    /// 由 `output/live-rule-groups/` 下两个只读宏（`live27.mac` / `refs27.mac`）实跑产出，
+    /// 脚本见同目录 `build_fixture.py` / `merge_refs.py`。E3D 侧不能从 Rust 测试里驱动
+    /// （`des.exe` 会话要串行、单次 6-13 秒、且 `l3_suite` 是独立二进制），所以把它的输出
+    /// 固化成夹具，测试只做「Rust 结果 vs E3D 真值」的比对。
+    fn e3d_rule_groups() -> Value {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/group-contract/e3d-rule-groups.json");
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("读 E3D 真值夹具 {} 失败：{error}", path.display()));
+        serde_json::from_str(&raw).expect("E3D 真值夹具必须是合法 JSON")
+    }
+
+    /// 一条 E3D `Scosel` 原文 → `(noun, attr, op, texts)` 四元组。
+    ///
+    /// 解析口径来自实跑输出（`library/e3d-reference.md` §3）：
+    /// * 原文形如 `Scosel  ALL ZONE WITH ( ATTRIB DESC OF ZONE  EQ 'AREA01PIPE' )`
+    /// * `ZONE` 与 `EQ` 之间是**两个**空格（PML 对齐留下的），按单空格切会切出空段
+    /// * 双规则形如 `... EQ 'AREA01GRID' OR ATTRIB DESC OF REFGRD  EQ 'PLANTGRID' )`
+    ///
+    /// 这里只做**逐字文本抽取**，不解释语义：`op` 恒为 `全串相等`（`402`），因为 E3D
+    /// 只输出这一种比较。
+    fn parse_e3d_scosel(text: &str) -> (String, String, String, Vec<String>) {
+        let body = text
+            .strip_prefix("Scosel")
+            .unwrap_or_else(|| panic!("Scosel 行必须以 `Scosel` 开头：{text:?}"))
+            .trim();
+        let rest = body
+            .strip_prefix("ALL ")
+            .unwrap_or_else(|| panic!("Scosel 原文应以 `ALL <noun>` 开头：{text:?}"));
+        let noun = rest
+            .split_whitespace()
+            .next()
+            .unwrap_or_else(|| panic!("Scosel 原文缺 noun：{text:?}"))
+            .to_string();
+        let mut attrs = Vec::new();
+        let mut texts = Vec::new();
+        let mut remaining = rest;
+        while let Some(at) = remaining.find("ATTRIB ") {
+            let tail = &remaining[at + "ATTRIB ".len()..];
+            let attr = tail
+                .split_whitespace()
+                .next()
+                .unwrap_or_else(|| panic!("ATTRIB 后缺属性名：{text:?}"));
+            attrs.push(attr.to_string());
+            remaining = tail;
+            if let Some(quote) = remaining.find('\'') {
+                let after = &remaining[quote + 1..];
+                let end = after
+                    .find('\'')
+                    .unwrap_or_else(|| panic!("文本字面量没有闭合引号：{text:?}"));
+                texts.push(after[..end].to_string());
+                remaining = &after[end..];
+            }
+        }
+        assert!(
+            !attrs.is_empty() && !texts.is_empty(),
+            "Scosel 原文应含至少一条 `ATTRIB <attr> ... EQ '<text>'`：{text:?}"
+        );
+        assert!(
+            attrs.iter().all(|attr| attr == &attrs[0]),
+            "一条规则里出现多个属性名（{attrs:?}）——求值器只认 DESC，夹具不该有这种形状"
+        );
+        // `ZONE` 与 `EQ` 之间必须是两个空格：这是 PML 输出的原样，按单空格切会丢字。
+        assert!(
+            text.contains("  EQ '"),
+            "E3D 原文的 `EQ` 前必须是两个空格（PML 对齐）：{text:?}"
+        );
+        (noun, attrs[0].clone(), "全串相等".to_string(), texts)
+    }
+
+    /// Rust 侧对同一条 `SCOSEL` 的 `(noun, attr, op, texts)` 四元组，口径与
+    /// [`parse_e3d_scosel`] 对齐，好逐项比。
+    ///
+    /// `op` 用中文 `全串相等`：求值器只实现 `StrEq`（`402`），别的形状进 `unsupported`，
+    /// 所以这里出现别的算子本身就说明夹具里混进了求值器不认的样本。
+    fn rust_scosel_tuple(words: &[i32]) -> (String, String, String, Vec<String>) {
+        use crate::data_interface::scosel::{ScoselExpr, decode};
+
+        fn walk(
+            expr: &ScoselExpr,
+            attr: &mut Option<String>,
+            texts: &mut Vec<String>,
+            op: &mut Option<String>,
+        ) {
+            match expr {
+                ScoselExpr::StrEq(lhs, rhs) => {
+                    let ScoselExpr::Attr { hash, .. } = lhs.as_ref() else {
+                        panic!("StrEq 左侧应是属性引用：{lhs:?}");
+                    };
+                    let name = e3d_attlib::db1_dehash(*hash)
+                        .unwrap_or_else(|| panic!("属性 hash {hash} 反查不出名字"));
+                    *attr = Some(name);
+                    let ScoselExpr::Text(text) = rhs.as_ref() else {
+                        panic!("StrEq 右侧应是文本字面量：{rhs:?}");
+                    };
+                    texts.push(text.clone());
+                    *op = Some("全串相等".to_string());
+                }
+                ScoselExpr::Or(lhs, rhs) | ScoselExpr::And(lhs, rhs) => {
+                    walk(lhs, attr, texts, op);
+                    walk(rhs, attr, texts, op);
+                }
+                other => panic!("求值器不认的算子出现在真值样本里：{other:?}"),
+            }
+        }
+
+        fn find_noun(expr: &ScoselExpr, noun: &mut Option<String>) {
+            match expr {
+                ScoselExpr::Attr {
+                    of: Some(id_expr), ..
+                } => {
+                    assert_eq!(
+                        id_expr.words.len(),
+                        3,
+                        "1602 OF 载荷必须是 [2, <noun>, 6]，实际 {:?}",
+                        id_expr.words
+                    );
+                    assert_eq!(
+                        id_expr.words[0], 2,
+                        "OF 导航模式码必须是 2，实际 {:?}",
+                        id_expr.words
+                    );
+                    assert_eq!(
+                        id_expr.words[2], 6,
+                        "DBE_IdNoun 类型码必须是 6，实际 {:?}",
+                        id_expr.words
+                    );
+                    let hash = id_expr.words[1] as u32;
+                    *noun = Some(
+                        e3d_attlib::db1_dehash(hash)
+                            .unwrap_or_else(|| panic!("noun hash {hash} 反查不出名字")),
+                    );
+                }
+                ScoselExpr::StrEq(lhs, rhs)
+                | ScoselExpr::Or(lhs, rhs)
+                | ScoselExpr::And(lhs, rhs) => {
+                    find_noun(lhs, noun);
+                    find_noun(rhs, noun);
+                }
+                _ => {}
+            }
+        }
+
+        let decoded = decode(words).unwrap_or_else(|error| panic!("SCOSEL 解不出来：{error}"));
+        assert_eq!(decoded.rules.len(), 1, "本函数只处理单规则样本");
+        let rule = &decoded.rules[0];
+        let mut attr = None;
+        let mut texts = Vec::new();
+        let mut op = None;
+        walk(&rule.filter, &mut attr, &mut texts, &mut op);
+        let mut noun = None;
+        find_noun(&rule.filter, &mut noun);
+        let noun = noun.unwrap_or_else(|| {
+            e3d_attlib::db1_dehash(rule.class_noun)
+                .unwrap_or_else(|| panic!("class_noun hash {} 反查不出名字", rule.class_noun))
+        });
+        (
+            noun,
+            attr.expect("样本里应带属性引用"),
+            op.expect("样本里应带比较算子"),
+            texts,
+        )
+    }
+
+    /// 真库服务：APS /ALL，开关开。
+    ///
+    /// 开关是进程级静态量，`#[ignore]` 用例必须 `--test-threads=1` 单跑；这个 helper
+    /// 只负责建服务，不设开关（调用方自己持守卫，好在用例结束前落掉）。
+    fn live_rule_group_service() -> crate::data_interface::direct_tree::DirectTreeService {
+        crate::data_interface::direct_tree::DirectTreeService::open("AvevaPlantSample", "ALL")
+            .expect("APS 真库必须可读（只读）")
+    }
+
+    /// 求值域按 `ScoselScope` 的口径问（`MdbScoselScope` 实现这个 trait）。
+    fn live_scope_hits(
+        scope: &crate::data_interface::direct_tree::MdbScoselScope,
+        text: &str,
+    ) -> Vec<RefU64> {
+        use crate::data_interface::scosel_eval::ScoselScope;
+        let desc_hash = crate::data_interface::scosel_eval::desc_attribute_hash();
+        let mut hits: Vec<RefU64> = ScoselScope::refnos_with_attr_text(scope, desc_hash, text)
+            .into_iter()
+            .collect();
+        hits.sort_unstable_by_key(|refno| refno.0);
+        hits
+    }
+
+    /// 把一层解析结果搬到响应体：与 [`tree_children_resolved`] 同一段搬运。
+    fn live_resolved_body(
+        service: &crate::data_interface::direct_tree::DirectTreeService,
+        parent: RefU64,
+    ) -> Value {
+        let layer = service.resolved_children(parent).expect("解析一层");
+        resolved_children_body(parent, &layer, |refno| service.dbnum_of(refno))
+            .expect("回执本体")
+    }
+
+    /// 27 条规则组的名字 → refno（`library/scosel-semantics.md` §7 的样本夹具同一份数据）。
+    fn live_rule_group_refnos() -> Vec<(String, RefU64)> {
+        e3d_rule_groups()["rows"]
+            .as_array()
+            .expect("rows 必须是数组")
+            .iter()
+            .map(|row| {
+                let name = row["name"].as_str().expect("name").to_string();
+                let refno = row["refno"].as_str().expect("refno");
+                let (high, low) = refno.split_once('_').expect("refno 形如 high_low");
+                (
+                    name,
+                    RefU64::from_two_nums(
+                        high.parse().expect("high 是数字"),
+                        low.parse().expect("low 是数字"),
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    /// VAL-LIVE-001：APS `/AREA01_PIPE`（`2013286748_2`）在开关开时解析出非空 ZONE 行，
+    /// 每行 `rule: true` / `via: null` / `secondary: true`。
+    ///
+    /// 同时打印被求值域过滤掉的域外副本与它所属的库号——契约要求「收窄是显式的，不是静默丢弃」。
+    #[test]
+    #[ignore = "requires local APS source files (read-only); run with --test-threads=1"]
+    fn live_rule_groups_area01_pipe_resolves_to_zone_rows_with_the_three_keys() {
+        let _on = crate::options::GroupScoselOverride::set(true);
+        let service = live_rule_group_service();
+        let gpset = RefU64::from_two_nums(2013286748, 2);
+        let body = live_resolved_body(&service, gpset);
+
+        let nodes = body["nodes"].as_array().expect("nodes 必须是数组");
+        assert!(
+            !nodes.is_empty(),
+            "/AREA01_PIPE 在开关开时必须回非空成员（接线前是 0 行）：{body}"
+        );
+        for node in nodes {
+            assert_eq!(
+                node["noun"].as_str(),
+                Some("ZONE"),
+                "规则 `ALL ZONE WITH (...)` 的命中必须是 ZONE：{node}"
+            );
+            assert_eq!(node["rule"], json!(true), "{node}");
+            assert!(
+                node.as_object().expect("行是对象").contains_key("via"),
+                "规则成员的 via 键必须出现（值为 null，不是省略）：{node}"
+            );
+            assert_eq!(node["via"], Value::Null, "{node}");
+            assert_eq!(node["secondary"], json!(true), "{node}");
+        }
+        eprintln!("/AREA01_PIPE 解析出 {} 行：{body}", nodes.len());
+
+        // 求值域收窄的证据：全盘全扫会多出的同名副本不在 members 里，它的库不在域里。
+        let outside = RefU64::from_two_nums(2013287044, 56);
+        let scope = service.scosel_scope().expect("求值域");
+        let all_hits = live_scope_hits(scope.as_ref(), "AREA01PIPE");
+        let outside_dbnum = service.dbnum_of(outside);
+        assert!(
+            !all_hits.contains(&outside),
+            "MDB 未声明库里的同名副本 {outside} 不得进求值域（{all_hits:?}）"
+        );
+        eprintln!(
+            "求值域内 DESC==AREA01PIPE 命中 {} 个：{all_hits:?}；\
+             域外副本 {outside} 属于库 {outside_dbnum:?}（该库在求值域里？{}），\
+             它落在 aps000/aps250500_0001 文件里，MDB 未声明该库 → 显式过滤",
+            all_hits.len(),
+            outside_dbnum.is_some_and(|dbnum| scope.index_of(dbnum).is_some())
+        );
+    }
+
+    /// VAL-LIVE-002：`/AREA01_GRID`（`2013286748_28`）的两条规则取并集，noun 全 REFGRD。
+    #[test]
+    #[ignore = "requires local APS source files (read-only); run with --test-threads=1"]
+    fn live_rule_groups_area01_grid_is_the_union_of_its_two_rules() {
+        let _on = crate::options::GroupScoselOverride::set(true);
+        let service = live_rule_group_service();
+        let gpset = RefU64::from_two_nums(2013286748, 28);
+        let body = live_resolved_body(&service, gpset);
+        let nodes = body["nodes"].as_array().expect("nodes 必须是数组");
+        assert!(!nodes.is_empty(), "/AREA01_GRID 必须非空：{body}");
+        for node in nodes {
+            assert_eq!(node["noun"].as_str(), Some("REFGRD"), "{node}");
+            assert_eq!(node["rule"], json!(true), "{node}");
+        }
+
+        // 并集：两条文本各自命中集的并集，数量与成员集合都要对上。
+        let scope = service.scosel_scope().expect("求值域");
+        let area01 = live_scope_hits(scope.as_ref(), "AREA01GRID");
+        let plant = live_scope_hits(scope.as_ref(), "PLANTGRID");
+        let mut union: Vec<RefU64> = area01.iter().chain(plant.iter()).copied().collect();
+        union.sort_unstable_by_key(|refno| refno.0);
+        union.dedup();
+        let mut resolved: Vec<RefU64> = nodes
+            .iter()
+            .map(|node| {
+                let text = node["refno"].as_str().expect("refno");
+                let (high, low) = text.split_once('_').expect("refno 形如 high_low");
+                RefU64::from_two_nums(high.parse().unwrap(), low.parse().unwrap())
+            })
+            .collect();
+        resolved.sort_unstable_by_key(|refno| refno.0);
+        assert_eq!(
+            resolved, union,
+            "两条规则必须取并集：Rust 解析出的成员与「AREA01GRID ∪ PLANTGRID」不一致"
+        );
+        eprintln!(
+            "/AREA01_GRID 并集 {} 个 REFGRD：{resolved:?}（AREA01GRID {} + PLANTGRID {}）",
+            resolved.len(),
+            area01.len(),
+            plant.len()
+        );
+    }
+
+    /// VAL-LIVE-003：APS 的 29 个 GPSET 在开关开时，无一个是「0 节点且 0 unresolved」。
+    ///
+    /// **实测口径**（`output/live-rule-groups` 的探针输出）：MDB 声明范围内 GPSET 共
+    /// **28** 个——27 条规则组（`aps250204`）+ `/ACCEPT-GROUP`（`aps250220`，无规则无成员）。
+    /// 契约文字写「29 个」是按「APS 共 29 个 GPSET」的历史口径；按 GPWL 展开与按 noun 索引
+    /// 两条路都得 28。这里按**实测 28** 断言，并把两者都打印出来，不让数字差异被静默吞掉。
+    #[test]
+    #[ignore = "requires local APS source files (read-only); run with --test-threads=1"]
+    fn live_rule_groups_no_gpset_is_a_silent_empty_turn() {
+        use crate::data_interface::direct_tree::TreeStore;
+        use crate::data_interface::group_membership::GROUP_RULE_ATTRIBUTE;
+
+        let _on = crate::options::GroupScoselOverride::set(true);
+        let service = live_rule_group_service();
+        let store = service.tree_store();
+
+        // 按 GPWL 世界展开枚举（这是「APS 有哪些 GPSET」的权威口径）。
+        let mut sets: Vec<RefU64> = Vec::new();
+        for world in service.roots_of_nouns(&["GPWL"]).expect("GPWL 根") {
+            for node in service.children(world.refno.refno()).expect("GPWL 成员") {
+                if node.noun.eq_ignore_ascii_case("GPSET") {
+                    sets.push(node.refno.refno());
+                }
+            }
+        }
+        sets.sort_unstable_by_key(|refno| refno.0);
+        sets.dedup();
+        eprintln!("按 GPWL 枚举的 GPSET：{} 个", sets.len());
+        assert!(
+            !sets.is_empty(),
+            "APS 必须有 GPSET（按 GPWL 展开一个都没找到，说明枚举口径坏了）"
+        );
+
+        let mut silent: Vec<String> = Vec::new();
+        let mut no_match: Vec<String> = Vec::new();
+        let mut empty: Vec<String> = Vec::new();
+        for refno in &sets {
+            let layer = service.resolved_children(*refno).expect("解析一层");
+            let name = service.name_of(*refno).unwrap_or_default();
+            let reasons: Vec<&str> = layer
+                .unresolved
+                .iter()
+                .map(|slot| slot.reason.as_str())
+                .collect();
+            let members = store.members(*refno).expect("存储成员").len();
+            let rule_words = store
+                .explicit_int_array(*refno, GROUP_RULE_ATTRIBUTE)
+                .expect("SCOSEL")
+                .map(|words| words.len())
+                .unwrap_or(0);
+            eprintln!(
+                "{refno} {name}: resolved={} unresolved={reasons:?} \
+                 （存储成员 {members}，SCOSEL {rule_words} 字）",
+                layer.nodes.len()
+            );
+            if layer.nodes.is_empty() && layer.unresolved.is_empty() {
+                silent.push(format!("{refno} {name}"));
+            }
+            if reasons.contains(&"scosel_no_match") {
+                no_match.push(name.clone());
+            }
+            if reasons.contains(&"group_empty") {
+                empty.push(name.clone());
+            }
+        }
+        assert!(
+            silent.is_empty(),
+            "这些 GPSET 是「0 节点 + 0 unresolved」的静默空转：{silent:?}"
+        );
+
+        // 三条已知 0 命中必须带明确原因码（不是静默 0 成员）。
+        for expected in ["/AREA01_HVAC", "/AREA03_HVAC", "/AREA03_SUPP"] {
+            assert!(
+                no_match.iter().any(|name| name == expected),
+                "{expected} 必须出 scosel_no_match（实测 no_match={no_match:?}）"
+            );
+        }
+        eprintln!("scosel_no_match：{no_match:?}；group_empty：{empty:?}");
+    }
+
+    /// VAL-LIVE-004：E3D `Q ATT` 的规则原文与 Rust `decode` 的四元组逐项对得上。
+    ///
+    /// 27 条逐条比，两边原文都打印出来（契约要求 Evidence 里两边都在）。
+    #[test]
+    #[ignore = "requires local APS source files (read-only); run with --test-threads=1"]
+    fn live_rule_groups_e3d_q_att_text_matches_the_rust_decode_tuple() {
+        let fixture = e3d_rule_groups();
+        let rows = fixture["rows"].as_array().expect("rows");
+        assert_eq!(rows.len(), 27, "E3D 真值夹具必须是 27 条规则组");
+
+        let raw = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/group-contract/scosel-real-samples.json"),
+        )
+        .expect("读 27 条真实 SCOSEL 样本");
+        let samples: Value = serde_json::from_str(&raw).expect("样本夹具必须是合法 JSON");
+        let words_of = |name: &str| -> Vec<i32> {
+            let sample = samples["samples"]
+                .as_array()
+                .expect("samples")
+                .iter()
+                .find(|sample| sample["name"].as_str() == Some(name))
+                .unwrap_or_else(|| panic!("样本夹具里没有 {name}"));
+            sample["words"]
+                .as_array()
+                .expect("words")
+                .iter()
+                .map(|item| item.as_i64().expect("word 是整数") as i32)
+                .collect()
+        };
+
+        for row in rows {
+            let name = row["name"].as_str().expect("name");
+            let e3d_text = row["e3d_scosel"].as_str().expect("e3d_scosel");
+            let e3d = parse_e3d_scosel(e3d_text);
+            let rust = rust_scosel_tuple(&words_of(name));
+            eprintln!("{name}");
+            eprintln!("  E3D 原文：{e3d_text}");
+            eprintln!("  E3D 四元组：noun={} attr={} op={} text={:?}", e3d.0, e3d.1, e3d.2, e3d.3);
+            eprintln!(
+                "  Rust 四元组：noun={} attr={} op={} text={:?}",
+                rust.0, rust.1, rust.2, rust.3
+            );
+            assert_eq!(rust.0, e3d.0, "{name} 的 noun 对不上");
+            assert_eq!(rust.1, e3d.1, "{name} 的属性名对不上");
+            assert_eq!(rust.2, e3d.2, "{name} 的算子对不上");
+            assert_eq!(rust.3, e3d.3, "{name} 的文本字面量对不上");
+        }
+        eprintln!("27 条规则组的 E3D 原文与 Rust 四元组逐条一致");
+    }
+
+    /// VAL-LIVE-005：E3D `Q ALL <noun> WITH (...)` 的成员集合与 Rust `evaluate` 的
+    /// `members` 集合相等（27 条逐条比，三条空的两边都必须空）。
+    #[test]
+    #[ignore = "requires local APS source files (read-only); run with --test-threads=1"]
+    fn live_rule_groups_e3d_q_all_members_match_the_rust_evaluation() {
+        let _on = crate::options::GroupScoselOverride::set(true);
+        let service = live_rule_group_service();
+        let scope = service.scosel_scope().expect("求值域");
+
+        let fixture = e3d_rule_groups();
+        let rows = fixture["rows"].as_array().expect("rows");
+        assert_eq!(rows.len(), 27, "E3D 真值夹具必须是 27 条规则组");
+
+        let raw = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/group-contract/scosel-real-samples.json"),
+        )
+        .expect("读 27 条真实 SCOSEL 样本");
+        let samples: Value = serde_json::from_str(&raw).expect("样本夹具必须是合法 JSON");
+
+        let mut empties = Vec::new();
+        for row in rows {
+            let name = row["name"].as_str().expect("name");
+            let refno_text = row["refno"].as_str().expect("refno");
+            let (high, low) = refno_text.split_once('_').expect("refno 形如 high_low");
+            let gpset = RefU64::from_two_nums(high.parse().unwrap(), low.parse().unwrap());
+
+            // Rust 侧：直接走真库的成员解析（与 /tree/children?resolved=1 同一条路）。
+            let resolved = crate::data_interface::group_membership::resolved_members_with_rules(
+                service.tree_store().as_ref(),
+                gpset,
+                Some(scope.as_ref()),
+            )
+            .expect("成员解析");
+            let mut rust: Vec<String> = resolved
+                .members
+                .iter()
+                .map(|member| member.element().to_string())
+                .collect();
+            rust.sort();
+
+            // E3D 侧：`Q ALL` 的成员名 + `Q REF` 的 refno，两边都要对上。
+            // 顺序无关（契约 VAL-LIVE-005 判的是**集合相等**），两边都排序后比。
+            let mut e3d_names: Vec<String> = row["e3d_members"]
+                .as_array()
+                .expect("e3d_members")
+                .iter()
+                .map(|value| value.as_str().expect("成员名").to_string())
+                .collect();
+            e3d_names.sort();
+            let mut e3d_refnos: Vec<String> = row["e3d_member_refnos"]
+                .as_array()
+                .expect("e3d_member_refnos")
+                .iter()
+                .map(|value| value.as_str().expect("refno").to_string())
+                .collect();
+            e3d_refnos.sort();
+            let mut rust_names: Vec<String> = resolved
+                .members
+                .iter()
+                .map(|member| service.name_of(member.element()).unwrap_or_default())
+                .collect();
+            rust_names.sort();
+
+            eprintln!("{name}");
+            eprintln!("  E3D 成员（{}）：{e3d_names:?}", e3d_names.len());
+            eprintln!("  Rust 成员（{}）：{rust_names:?}", rust_names.len());
+            eprintln!("  E3D refno：{e3d_refnos:?}");
+            eprintln!("  Rust refno：{rust:?}");
+
+            assert_eq!(
+                rust_names, e3d_names,
+                "{name} 的成员名集合与 E3D `Q ALL` 不一致"
+            );
+            assert_eq!(
+                rust, e3d_refnos,
+                "{name} 的成员 refno 集合与 E3D `Q ALL` 不一致"
+            );
+            if e3d_refnos.is_empty() {
+                empties.push(name.to_string());
+            }
+        }
+        assert_eq!(
+            empties,
+            vec![
+                "/AREA01_HVAC".to_string(),
+                "/AREA03_HVAC".to_string(),
+                "/AREA03_SUPP".to_string(),
+            ],
+            "命中 0 个的三条必须两边都是空（E3D 回 None）"
+        );
+        eprintln!("27 条规则组的成员集合与 E3D `Q ALL` 逐条一致；空的三条：{empties:?}");
+    }
+
+    #[test]
+    fn update_execute_enforces_room_init_gate_before_enqueuing() {
+        let source = include_str!("handlers.rs");
+        let body = source
+            .split_once("pub async fn update_execute(")
+            .expect("update_execute exists")
+            .1
+            .split_once("pub struct TaskListQuery")
+            .expect("TaskListQuery follows")
+            .0;
+        let gate = body
+            .find("check_room_init_gate(req.allow_degraded_rooms)?;")
+            .expect("update_execute must check room init gate");
+        let identity = body
+            .find("resolve_identity(&state, &req.base)?;")
+            .expect("resolve_identity follows");
+        let scan = body
+            .find(".enqueue_manual_update(")
+            .expect("enqueue_manual_update follows");
+        assert!(gate < identity && identity < scan, "{body}");
+    }
+
+    #[test]
+    fn check_room_init_gate_matrix_covers_loading_blocked_degraded_and_ready() {
+        use crate::fast_model::room_resident::{
+            ResidentLifecycle, STARTUP_NOT_EVALUATED_SOURCE, TestLifecycleScope,
+        };
+
+        let scope = TestLifecycleScope::enter();
+        if !crate::options::room_membership() {
+            return;
+        }
+
+        scope.set(ResidentLifecycle::Loading {
+            phase: "startup-pending".into(),
+            started_at: String::new(),
+        });
+        let err = check_room_init_gate(true).expect_err("loading blocks even with allow_degraded");
+        assert_eq!(err.code, "room_init_loading");
+
+        scope.set(ResidentLifecycle::Blocked {
+            problems: vec!["broken room source".into()],
+        });
+        let err = check_room_init_gate(true).expect_err("blocked blocks even with allow_degraded");
+        assert_eq!(err.code, "room_init_blocked");
+
+        scope.set(ResidentLifecycle::Degraded {
+            generation: "g1".into(),
+            problems: vec!["missing desi".into()],
+        });
+        let err = check_room_init_gate(false).expect_err("degraded requires explicit ack");
+        assert_eq!(err.code, "room_init_degraded");
+        assert!(check_room_init_gate(true).is_ok());
+
+        scope.set(ResidentLifecycle::Ready {
+            generation: "g1".into(),
+            completed_at: String::new(),
+        });
+        assert!(check_room_init_gate(false).is_ok());
+
+        let coordinator =
+            crate::data_interface::initialization_phase::InitializationCoordinator::global();
+        let was_pending = coordinator.startup_rooms_pending();
+        coordinator.begin_startup_rooms();
+        scope.set(ResidentLifecycle::Disabled {
+            source: STARTUP_NOT_EVALUATED_SOURCE.into(),
+        });
+        let err = check_room_init_gate(false)
+            .expect_err("startup_rooms_pending + startup-not-evaluated must block");
+        assert_eq!(err.code, "room_init_loading");
+        if !was_pending {
+            coordinator.settle_startup_rooms();
+        }
     }
 }

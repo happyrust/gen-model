@@ -202,7 +202,8 @@ impl ElementAttributeService {
         let schema = reader.schema.clone();
         let store = reader.view()?;
         let snapshot_epoch = store.epoch;
-        let catalog = super::uda_catalog_provider::UdaCatalogProvider::shared(&membership, schema.clone());
+        let catalog =
+            super::uda_catalog_provider::UdaCatalogProvider::shared(&membership, schema.clone());
         let spool = Arc::new(MirrorSpool::for_process(&option.surreal_ns, project, mdb)?);
         let (backup_tx, backup_rx) = mpsc::channel(BACKUP_QUEUE_CAPACITY);
         Ok((
@@ -356,8 +357,7 @@ impl ElementAttributeService {
             .flat_map(|definition| [Some(definition.key), definition.old_key])
             .flatten()
             .collect::<HashSet<_>>();
-        catalog
-            .materialize_for_element(&mut snapshot.extraction, &snapshot.explicit_attributes);
+        catalog.materialize_for_element(&mut snapshot.extraction, &snapshot.explicit_attributes);
 
         let noun = snapshot
             .extraction
@@ -865,12 +865,50 @@ pub struct ElementAttributeProvider {
     reload: Arc<Mutex<()>>,
 }
 
+type ElementAttributeSlotWeak = std::sync::Weak<RwLock<Option<Arc<ElementAttributeService>>>>;
+
+fn registered_attribute_slots() -> &'static std::sync::Mutex<Vec<ElementAttributeSlotWeak>> {
+    static SLOTS: std::sync::OnceLock<std::sync::Mutex<Vec<ElementAttributeSlotWeak>>> =
+        std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+static ATTR_INVALIDATION_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub async fn invalidate_all() -> usize {
+    ATTR_INVALIDATION_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let slots: Vec<Arc<RwLock<Option<Arc<ElementAttributeService>>>>> = {
+        let mut guard = registered_attribute_slots()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|weak| weak.strong_count() > 0);
+        guard.iter().filter_map(|weak| weak.upgrade()).collect()
+    };
+    let mut cleared = 0usize;
+    for slot in slots {
+        let old = slot.write().await.take();
+        if old.is_some() {
+            cleared += 1;
+        }
+        drop(old);
+    }
+    cleared
+}
+
 impl ElementAttributeProvider {
     pub fn new(project: impl Into<String>, mdb: impl Into<String>) -> Self {
+        let service = Arc::new(RwLock::new(None));
+        {
+            let mut slots = registered_attribute_slots()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slots.retain(|weak| weak.strong_count() > 0);
+            slots.push(Arc::downgrade(&service));
+        }
         Self {
             project: project.into(),
             mdb: mdb.into(),
-            service: Arc::new(RwLock::new(None)),
+            service,
             reload: Arc::new(Mutex::new(())),
         }
     }
@@ -895,6 +933,9 @@ impl ElementAttributeProvider {
                 return Ok(service);
             }
         }
+        let stale = self.service.write().await.take();
+        drop(stale);
+        let gen_before = ATTR_INVALIDATION_GEN.load(std::sync::atomic::Ordering::Acquire);
         let project = self.project.clone();
         let mdb = self.mdb.clone();
         let (service, rx) =
@@ -902,12 +943,19 @@ impl ElementAttributeProvider {
                 .await
                 .context("element attribute service initialization task failed")??;
         let service = Arc::new(service);
-        tokio::spawn(ElementAttributeService::run_backup_worker(
-            service.stats.clone(),
-            service.spool.clone(),
-            rx,
-        ));
-        *self.service.write().await = Some(service.clone());
+        // 代际在写锁里再比对，变了就不入槽。回放任务也只在入槽成功后启动：
+        // offer_backup 先把镜像事务写入进程级 spool 目录，再往这个通道丢一个唤醒；
+        // worker 只拿着统计、spool 路径和 rx，不拿库文件句柄。代际已变时丢掉 rx，
+        // 不留下脱离槽位的后台任务；目录里的任务由下一次成功入槽的 worker 整目录重放。
+        let mut slot = self.service.write().await;
+        if ATTR_INVALIDATION_GEN.load(std::sync::atomic::Ordering::Acquire) == gen_before {
+            tokio::spawn(ElementAttributeService::run_backup_worker(
+                service.stats.clone(),
+                service.spool.clone(),
+                rx,
+            ));
+            *slot = Some(service.clone());
+        }
         Ok(service)
     }
 
@@ -919,8 +967,16 @@ impl ElementAttributeProvider {
     }
 
     pub async fn cache_stats(&self) -> (Vec<i32>, usize) {
-        self.service.read().await.as_ref().map(|service|
-            (service.store.opened_dbnums(), service.store.cached_elements()))
+        self.service
+            .read()
+            .await
+            .as_ref()
+            .map(|service| {
+                (
+                    service.store.opened_dbnums(),
+                    service.store.cached_elements(),
+                )
+            })
             .unwrap_or_default()
     }
 
@@ -1255,7 +1311,10 @@ mod tests {
             .expect("render's doc follows read_pinned")
             .0;
         assert!(pinned.contains("self.render(snapshot, false)"), "{pinned}");
-        assert!(pinned.contains("return Ok(None);"), "不存在 → None，不是错误");
+        assert!(
+            pinned.contains("return Ok(None);"),
+            "不存在 → None，不是错误"
+        );
         for forbidden in ["offer_backup", "spool", "SUL_DB", "store.element_snapshot"] {
             assert!(
                 !pinned.contains(forbidden),
@@ -1377,12 +1436,44 @@ mod tests {
         let nulref = DescriptorValue::RefNo(e3d_io::refno::RefNo::new(0, 0));
         let empty_word = DescriptorValue::Word { raw: 0, text: None };
         let cases = [
-            ("HEADW", DescriptorValue::Real(0.0), "real", "0", "type-default", false, true),
-            ("BSTA", DescriptorValue::Int(0), "int", "0", "type-default", false, true),
-            ("TSFBR", DescriptorValue::Bool(false), "bool", "false", "type-default", false, true),
+            (
+                "HEADW",
+                DescriptorValue::Real(0.0),
+                "real",
+                "0",
+                "type-default",
+                false,
+                true,
+            ),
+            (
+                "BSTA",
+                DescriptorValue::Int(0),
+                "int",
+                "0",
+                "type-default",
+                false,
+                true,
+            ),
+            (
+                "TSFBR",
+                DescriptorValue::Bool(false),
+                "bool",
+                "false",
+                "type-default",
+                false,
+                true,
+            ),
             ("ORRF", nulref, "ref", "0/0", "type-default", false, true),
             ("HDMT", empty_word, "word", "unset", "unset", true, false),
-            ("DESC", DescriptorValue::Unset, "unset", "unset", "unset", true, false),
+            (
+                "DESC",
+                DescriptorValue::Unset,
+                "unset",
+                "unset",
+                "unset",
+                true,
+                false,
+            ),
         ];
         for (name, value, value_type, display, origin, is_unset, editable) in cases {
             let row = render_attribute(&valued(name, CatalogDefault, value))
@@ -1431,7 +1522,12 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(
-            (width.origin, width.display.as_str(), width.is_unset, width.editable),
+            (
+                width.origin,
+                width.display.as_str(),
+                width.is_unset,
+                width.editable
+            ),
             ("derived", "0", false, false)
         );
         let inco = render_attribute(&valued(
@@ -1569,7 +1665,9 @@ mod tests {
             status_and_value("NAME"),
             (CatalogDefault, Some(DescriptorValue::Unset))
         );
-        assert!(is_unnamed_placeholder(extraction.find_attribute("NAME").unwrap()));
+        assert!(is_unnamed_placeholder(
+            extraction.find_attribute("NAME").unwrap()
+        ));
         assert_eq!(
             status_and_value("HBOR"),
             (Decoded, Some(DescriptorValue::Real(15.0)))
@@ -1970,7 +2068,10 @@ mod tests {
                 tty.page.len(),
                 missing_from_panel.len(),
                 unrendered.len(),
-                unrendered.iter().filter(|name| answer(name) == "ZZE").count(),
+                unrendered
+                    .iter()
+                    .filter(|name| answer(name) == "ZZE")
+                    .count(),
                 with_a_real_value.len(),
                 response.diagnostics.undecoded.len(),
                 response.diagnostics.shape_conflicts.len(),
@@ -1981,7 +2082,10 @@ mod tests {
                 response.complete,
             );
             for (name, display, _) in defaulted {
-                println!("TTY_ANSWER {refno}\t{name}\t{}\t面板={display}", answer(name));
+                println!(
+                    "TTY_ANSWER {refno}\t{name}\t{}\t面板={display}",
+                    answer(name)
+                );
             }
             for name in unrendered {
                 println!("TTY_ANSWER {refno}\t{name}\t{}\t面板=(不画)", answer(name));
@@ -2257,7 +2361,8 @@ mod tests {
         assert_eq!(response.dbnum, tree.dbnum_of(branch).unwrap() as i32);
         let after_attributes = e3d_io::read_stats::snapshot();
         assert_eq!(
-            after_attributes.database_opens, after_tree.database_opens,
+            after_attributes.database_opens,
+            after_tree.database_opens,
             "attribute service reopened an already-open database: {}",
             after_attributes.summary()
         );
@@ -2293,5 +2398,162 @@ mod tests {
             after_attributes.database_opens,
             stats.summary()
         );
+    }
+
+    #[tokio::test]
+    async fn element_attribute_provider_drops_stale_service_when_is_current_false_and_invalidate_all_clears_slot() {
+        use crate::data_interface::direct_store::DirectSchema;
+        use crate::data_interface::mdb_membership::MdbDatabase;
+        use crate::data_interface::mdb_route_directory::MdbRouteDirectory;
+
+        let _invalidate_all_tests =
+            crate::data_interface::mdb_read_store::invalidate_all_test_guard();
+        let _remove_test_provider = crate::data_interface::mdb_read_store::RemoveTestProvider::new(
+            "attr-provider-drop-test",
+            "ALL",
+        );
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dbnum = 9221_u32;
+        const WORDS_PER_PAGE: u32 = 64;
+        const PAGE_BYTES: usize = WORDS_PER_PAGE as usize * 4;
+        let db_path = tmp.path().join(format!("tst{dbnum}_0001"));
+        {
+            let put = |page: &mut [u8], off: usize, val: u32| {
+                page[off..off + 4].copy_from_slice(&val.to_be_bytes());
+            };
+            let word0 = (dbnum & 0x1FFF) | (1 << 13) | ((dbnum & 0x3E000) << 13);
+            let mut pages = vec![vec![0_u8; PAGE_BYTES]; 4];
+            put(&mut pages[0], 0x04, 2);
+            put(&mut pages[0], 0x08, dbnum);
+            put(&mut pages[0], 0x20, e3d_attlib::db1_hash("DESI"));
+            put(&mut pages[0], 0x28, 1);
+            put(&mut pages[0], 0x2C, 1);
+            put(&mut pages[0], 0x30, 1);
+            put(&mut pages[0], 0x34, WORDS_PER_PAGE);
+            put(&mut pages[0], 0x38, word0);
+            put(&mut pages[1], 0x00, 3);
+            put(&mut pages[1], 0x04, u32::MAX);
+            put(&mut pages[1], 0x0C, 10);
+            put(&mut pages[1], 0x1C, 2);
+            put(&mut pages[1], 0x20, 1);
+            put(&mut pages[2], 0x00, 5);
+            for (index, value) in [13_387_743_u32, 0, 2, 2, 0, 53].into_iter().enumerate() {
+                put(&mut pages[2], (index + 1) * 4, value);
+            }
+            for (index, value) in [word0, 42_u32, 3, (20_u32 << 12) | 1].into_iter().enumerate() {
+                put(&mut pages[2], (7 + index) * 4, value);
+            }
+            put(&mut pages[3], 0x00, 7);
+            for (index, value) in [11_u32, word0, 42, 0x000A_AA01, 0, 0, 0, 0, 0, 0, 0]
+                .into_iter()
+                .enumerate()
+            {
+                put(&mut pages[3], 40 + index * 4, value);
+            }
+            std::fs::write(&db_path, pages.concat()).expect("write synthetic db");
+        }
+
+        let pack = e3d_io::schema::SchemaPack::open_version(
+            e3d_io::bundled_schema_root(),
+            "e3d31",
+        )
+        .expect("bundled schema pack");
+        let templates = pack
+            .attlib()
+            .expect("attlib")
+            .parent()
+            .expect("template dir")
+            .to_path_buf();
+        let schema = Arc::new(DirectSchema::open(&templates).expect("schema opens"));
+        let dbs = vec![MdbDatabase {
+            dbnum,
+            styp: 1,
+            proj: 0,
+            declared_project_code: None,
+            name: format!("/TST/D{dbnum}"),
+            path: Some(db_path.clone()),
+            project: Some("attr-provider-drop-test".into()),
+            shadowed: Vec::new(),
+        }];
+        let directory = MdbRouteDirectory::from_databases(
+            "attr-provider-drop-test",
+            "ALL",
+            &dbs,
+            &templates,
+        );
+        let membership = Arc::new(MdbMembership::test_with_databases(
+            "attr-provider-drop-test",
+            "ALL",
+            dbs,
+        ));
+        let reader = MdbReadProvider::install_for_tests(
+            "attr-provider-drop-test",
+            "ALL",
+            membership.clone(),
+            schema.clone(),
+            directory,
+        )
+        .expect("install test provider");
+        let store = reader.view().expect("view");
+        let word0 = (dbnum & 0x1FFF) | (1 << 13) | ((dbnum & 0x3E000) << 13);
+        let refno = RefU64::from_two_nums(word0, 42);
+        store.element(refno).expect("element").parsed().expect("warm open");
+        assert_eq!(store.opened_dbnums(), vec![9221]);
+
+        let catalog = super::super::uda_catalog_provider::UdaCatalogProvider::shared(&membership, schema);
+        let spool = Arc::new(MirrorSpool::open(tmp.path().join("spool"), 1024 * 1024).expect("spool"));
+        let (backup_tx, _backup_rx) = mpsc::channel(4);
+        let snapshot_epoch = store.epoch;
+        let svc = Arc::new(ElementAttributeService {
+            project: "attr-provider-drop-test".into(),
+            mdb: "/ALL".into(),
+            store,
+            reader: reader.clone(),
+            catalog: catalog.clone(),
+            membership: membership.clone(),
+            backup_tx: backup_tx.clone(),
+            spool: spool.clone(),
+            stats: Arc::new(QueueStats::default()),
+            snapshot_epoch,
+        });
+        let provider = ElementAttributeProvider::new("attr-provider-drop-test", "ALL");
+        *provider.service.write().await = Some(svc.clone());
+        let weak_svc = Arc::downgrade(&svc);
+        drop(svc);
+        assert_eq!(weak_svc.strong_count(), 1);
+
+        std::fs::remove_file(&db_path).expect("remove db file to simulate share disconnect");
+        assert!(
+            !weak_svc.upgrade().unwrap().is_current().unwrap_or(false),
+            "removed file makes is_current() false"
+        );
+
+        let mut provider = provider;
+        provider.project = "nonexistent-share-offline-project".into();
+        let err = provider.get().await.err().expect("open must fail when file/project unavailable");
+        let _ = err;
+        assert!(provider.service.read().await.is_none(), "stale attribute service slot must be cleared on failed open");
+        assert_eq!(weak_svc.strong_count(), 0, "stale ElementAttributeService (and its DbSet File handles) must be dropped immediately");
+        let _ = crate::data_interface::mdb_read_store::invalidate_all();
+
+        let store2 = reader.view().expect("view2");
+        let svc2 = Arc::new(ElementAttributeService {
+            project: "attr-provider-drop-test".into(),
+            mdb: "/ALL".into(),
+            store: store2,
+            reader: reader.clone(),
+            catalog,
+            membership,
+            backup_tx,
+            spool,
+            stats: Arc::new(QueueStats::default()),
+            snapshot_epoch,
+        });
+        *provider.service.write().await = Some(svc2.clone());
+        let weak_svc2 = Arc::downgrade(&svc2);
+        drop(svc2);
+        assert!(invalidate_all().await >= 1);
+        assert!(provider.service.read().await.is_none());
+        assert_eq!(weak_svc2.strong_count(), 0);
     }
 }

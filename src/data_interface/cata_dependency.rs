@@ -29,7 +29,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use aios_core::{NamedAttrMap, NamedAttrValue, RefU64, SUL_DB};
+use aios_core::options::DbOption;
+use aios_core::{NamedAttrMap, NamedAttrValue, RefU64, SUL_DB, get_db_option};
 use anyhow::Context;
 use surrealdb::{Surreal, engine::any::Any};
 
@@ -146,13 +147,25 @@ pub async fn resolve_dependency_rows(
     design_dbnum: u32,
     seeds: &BTreeSet<RefU64>,
 ) -> anyhow::Result<CataDependencyRows> {
+    resolve_dependency_rows_on(&SUL_DB, get_db_option(), project, design_dbnum, seeds).await
+}
+
+/// 同 [`resolve_dependency_rows`]：locator 的文件身份从 `db` 读、目录根按 `option` 解析，
+/// 闭包里的解析失败也记到 `db`。
+pub async fn resolve_dependency_rows_on(
+    db: &Surreal<Any>,
+    option: &DbOption,
+    project: &str,
+    design_dbnum: u32,
+    seeds: &BTreeSet<RefU64>,
+) -> anyhow::Result<CataDependencyRows> {
     if seeds.is_empty() {
         return Ok(CataDependencyRows::default());
     }
-    let locator = InMemoryCataLocator::build_for_project(project)
+    let locator = InMemoryCataLocator::build_for_project_on(db, option, project)
         .await
         .context("build CATA locator for dependency closure")?;
-    resolve_dependency_rows_with(&locator, design_dbnum, seeds).await
+    resolve_rows_with_config(db, &locator, closure_config(Some(design_dbnum)), seeds).await
 }
 
 /// 同 [`resolve_dependency_rows`]，定位器由调用方给：闭包路径只有这一条，对拍 oracle
@@ -163,7 +176,7 @@ pub async fn resolve_dependency_rows_with<L: CataDbLocator>(
     design_dbnum: u32,
     seeds: &BTreeSet<RefU64>,
 ) -> anyhow::Result<CataDependencyRows> {
-    resolve_rows_with_config(locator, closure_config(Some(design_dbnum)), seeds).await
+    resolve_rows_with_config(&SUL_DB, locator, closure_config(Some(design_dbnum)), seeds).await
 }
 
 /// 惰性兜底（`cata_closure::ensure_cata_refnos_parsed`）走的**同一条**闭包路：seed 已经是目录侧 refno，
@@ -173,10 +186,11 @@ pub async fn resolve_catalogue_rows_with<L: CataDbLocator>(
     locator: &L,
     seeds: &BTreeSet<RefU64>,
 ) -> anyhow::Result<CataDependencyRows> {
-    resolve_rows_with_config(locator, closure_config(None), seeds).await
+    resolve_rows_with_config(&SUL_DB, locator, closure_config(None), seeds).await
 }
 
 async fn resolve_rows_with_config<L: CataDbLocator>(
+    db: &Surreal<Any>,
     locator: &L,
     config: CataClosureConfig,
     seeds: &BTreeSet<RefU64>,
@@ -184,7 +198,9 @@ async fn resolve_rows_with_config<L: CataDbLocator>(
     if seeds.is_empty() {
         return Ok(CataDependencyRows::default());
     }
-    let mut resolver = CataClosureResolver::new(locator, config).with_retain_attmaps(true);
+    let mut resolver = CataClosureResolver::new(locator, config)
+        .with_retain_attmaps(true)
+        .with_db(db);
     resolver.seed(seeds.iter().copied());
     let resolve_started = std::time::Instant::now();
     let manifest = resolver
@@ -382,14 +398,16 @@ pub async fn refresh_moved_catalogues(
     dbnums: impl IntoIterator<Item = u32>,
     uda_keys: &UdaKeyMap,
 ) -> anyhow::Result<Vec<CatalogueRefresh>> {
-    refresh_moved_catalogues_on(&SUL_DB, project, dbnums, uda_keys).await
+    refresh_moved_catalogues_on(&SUL_DB, get_db_option(), project, dbnums, uda_keys).await
 }
 
 /// 同 [`refresh_moved_catalogues`]，目标库由调用方给：本地优先化的结构化 sink 在 backup lane 上
 /// 落 CATA 依赖行时用它（`docs/plans/2026-09-09-local-first-data-window-plan.md` §2.3）；
-/// 文件侧的差分 / 闭包解析不变，只有读写库的那几口改打 `db`。
+/// 文件侧的差分不变。读写库的那几口、locator 的文件身份与闭包的解析失败都走 `db`，目录根按
+/// `option` 解析。
 pub async fn refresh_moved_catalogues_on(
     db: &Surreal<Any>,
+    option: &DbOption,
     project: &str,
     dbnums: impl IntoIterator<Item = u32>,
     uda_keys: &UdaKeyMap,
@@ -398,7 +416,7 @@ pub async fn refresh_moved_catalogues_on(
     if dbnums.is_empty() {
         return Ok(Vec::new());
     }
-    let locator = InMemoryCataLocator::build_for_project(project)
+    let locator = InMemoryCataLocator::build_for_project_on(db, option, project)
         .await
         .context("build CATA locator for dependency refresh")?;
     let mut out = Vec::new();
@@ -477,7 +495,8 @@ pub async fn refresh_moved_catalogues_on(
                 cfg.cata_db_types = ["CATA".to_string()].into_iter().collect();
                 cfg
             })
-            .with_retain_attmaps(true);
+            .with_retain_attmaps(true)
+            .with_db(db);
             resolver.seed(seeds.iter().copied());
             let manifest = resolver
                 .resolve()
@@ -645,7 +664,7 @@ pub async fn refresh_dependency_rows_of_moved_catalogues(
 ) -> CatalogueDependencyRefreshReport {
     let started = std::time::Instant::now();
     let mut report = CatalogueDependencyRefreshReport::default();
-    let dbnums = match dependency_state_dbnums().await {
+    let dbnums = match dependency_state_dbnums_on(&SUL_DB).await {
         Ok(dbnums) => dbnums,
         Err(error) => {
             report
@@ -679,8 +698,8 @@ pub async fn refresh_dependency_rows_of_moved_catalogues(
 }
 
 /// 有依赖状态行的目录库（升序去重）。`dbnum` 缺格的行跳过——它没法对到文件。
-async fn dependency_state_dbnums() -> anyhow::Result<Vec<u32>> {
-    let mut response = SUL_DB
+async fn dependency_state_dbnums_on(db: &Surreal<Any>) -> anyhow::Result<Vec<u32>> {
+    let mut response = db
         .query("SELECT VALUE dbnum FROM cata_dependency_state;")
         .await?
         .check()?;
@@ -770,7 +789,11 @@ fn render_one_catalogue<'a>(
             dependency: true,
         })
         .collect::<Vec<_>>();
-    let (transactions, _) = render_item_transactions(&items, dbnum as i32, mode)?;
+    let (transactions, report) = render_item_transactions(&items, dbnum as i32, mode)?;
+    // 目录里一个属主名下上万个成员是常态（MDS 支吊架的 `CATE`、船体型材的 `SECT`）：它的成员边分笔写，说一声。
+    if let Some(notice) = report.split_notice(dbnum) {
+        println!("[cata_dependency] {notice}");
+    }
     Ok(transactions)
 }
 
@@ -889,21 +912,28 @@ pub async fn persist_resolved_rows(
     project: &str,
     rows: &CataDependencyRows,
 ) -> anyhow::Result<CataDependencyReport> {
-    persist_resolved_rows_on(&SUL_DB, project, rows).await
+    persist_resolved_rows_on(&SUL_DB, get_db_option(), project, rows).await
 }
 
 /// 同 [`persist_resolved_rows`]，目标库由调用方给（结构化 sink 在 backup lane 上落本窗的
-/// CATA 依赖行走这里；语句与判据一行不差）。
+/// CATA 依赖行走这里；语句与判据一行不差）。前移刷新建 locator 时目录根按 `option` 解析。
 pub async fn persist_resolved_rows_on(
     db: &Surreal<Any>,
+    option: &DbOption,
     project: &str,
     rows: &CataDependencyRows,
 ) -> anyhow::Result<CataDependencyReport> {
     let uda_keys = UdaKeyMap::load_on(db).await?;
     // D7：本批碰到的目录库，文件比已入库依赖行的版本新的，先把被改的依赖行 Replace 刷新——
     // 排在 Fresh 之前，否则新闭包里「已有行赢」会把旧版本留下。
-    let refreshed =
-        refresh_moved_catalogues_on(db, project, rows.by_dbnum.keys().copied(), &uda_keys).await?;
+    let refreshed = refresh_moved_catalogues_on(
+        db,
+        option,
+        project,
+        rows.by_dbnum.keys().copied(),
+        &uda_keys,
+    )
+    .await?;
     let mut report = land_dependency_rows_on(db, rows, &uda_keys).await?;
     report.refreshed = refreshed;
     Ok(report)
@@ -1144,6 +1174,18 @@ pub fn describe_seeds(seeds: &BTreeSet<RefU64>) -> String {
         .join(", ")
 }
 
+/// D6 的两份记忆都是进程级的：碰它们的单测串行跑，别互相清账。整库重初始化清库也会清这里的
+/// 记忆，别的模块里跑它的单测也拿这一把。
+#[cfg(test)]
+static MEMO_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn memo_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    MEMO_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1283,7 +1325,7 @@ mod tests {
             "{sql}"
         );
         assert!(!sql.contains("DELETE"), "Fresh 只插:\n{sql}");
-        // pe 统计不再逐笔记账（ADR-071 D6）：写事务里没有观测块，`count` 由该库任务收尾从目标索引序列化。
+        // Ref0 统计已退役（ADR-071 D6）：写事务里没有观测块。
         assert!(
             !sql.contains("dbnum_stats_state") && !sql.contains("dbnum_info_table"),
             "写事务不得再带逐笔统计观测:\n{sql}"
@@ -1353,11 +1395,11 @@ mod tests {
             "重跑不翻倍（已有行赢）"
         );
         assert_eq!(response.take::<Option<i64>>(2).unwrap(), Some(184));
-        // 统计不再随写事务逐笔记账（ADR-071 D6）：这里没有任务收尾，info 表就该一行都没有。
+        // Ref0 统计已退役（ADR-071 D6）：写事务不会把统计表写出来。
         assert_eq!(
             response.take::<Option<i64>>(3).unwrap(),
             None,
-            "写事务不再动 dbnum_info_table，统计由任务收尾序列化"
+            "写事务不再动 dbnum_info_table（Ref0 统计已退役）"
         );
     }
 
@@ -1383,7 +1425,7 @@ mod tests {
             .expect("apply_one 还在")
             .1;
         assert!(
-            pipeline.contains("cata_dependency::resolve_dependency_rows("),
+            pipeline.contains("cata_dependency::resolve_dependency_rows_on("),
             "数据窗口 apply_one 必须在 Task 侧解 CATA 依赖闭包"
         );
         let sink = include_str!("window_landing/mod.rs");
@@ -1393,11 +1435,11 @@ mod tests {
             "落库入口必须用同一个写入口把窗口产物里的 CATA 依赖行落库"
         );
         let baseline = include_str!("../versioned_db/baseline_ingest.rs");
+        let compact: String = baseline.split_whitespace().collect::<Vec<_>>().join("");
         assert!(
-            baseline.contains("cata_dependency::resolve_dependency_rows(")
-                && baseline.contains("cata_dependency::render_dependency_transactions_unpersisted(")
-                && baseline.contains(".send_async(WriteJob::new(")
-                && baseline.contains("sql.clone(),"),
+            compact.contains("cata_dependency::resolve_dependency_rows_on(")
+                && compact.contains("cata_dependency::render_dependency_transactions_unpersisted(")
+                && compact.contains(".send_async(WriteJob::new(sql.clone(),"),
             "基线必须经同一条属性 lane 入库 CATA 依赖（单写者不变，ADR-077 D2）"
         );
         let publish = include_str!("model_refresh.rs");
@@ -1486,15 +1528,6 @@ mod tests {
         );
     }
 
-    /// D6 的两份记忆都是进程级的：碰它们的单测串行跑，别互相清账。
-    static MEMO_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn memo_test_guard() -> std::sync::MutexGuard<'static, ()> {
-        MEMO_TESTS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     /// 一个目录库的 `n` 个依赖行（同一 sesno——一次 resolve 里同库同版本）。
     fn catalogue_rows(dbnum: u32, sesno: u32, count: u64) -> CataDependencyRows {
         let mut rows = CataDependencyRows::default();
@@ -1503,8 +1536,10 @@ mod tests {
             let mut att = NamedAttrMap::default();
             att.map
                 .insert("REFNO".into(), NamedAttrValue::RefU64Type(refno));
-            att.map
-                .insert("OWNER".into(), NamedAttrValue::RefU64Type(refu(dbnum as u64, 10)));
+            att.map.insert(
+                "OWNER".into(),
+                NamedAttrValue::RefU64Type(refu(dbnum as u64, 10)),
+            );
             att.map
                 .insert("TYPE".into(), NamedAttrValue::StringType("SCOM".into()));
             att.map.insert(
@@ -1548,14 +1583,18 @@ mod tests {
         let uda_keys = UdaKeyMap::empty();
         let rows = catalogue_rows(5052, 184, 2);
 
-        let first = land_dependency_rows_on(&db, &rows, &uda_keys).await.unwrap();
+        let first = land_dependency_rows_on(&db, &rows, &uda_keys)
+            .await
+            .unwrap();
         assert_eq!(first.elements, 2);
         assert_eq!(first.skipped_persisted, 0, "第一次谁都不认识");
         assert_eq!(first.transactions, 1);
         assert!(first.sql_bytes > 0);
         assert_eq!(dependency_facts(&db, 5052).await, (2, 2));
 
-        let second = land_dependency_rows_on(&db, &rows, &uda_keys).await.unwrap();
+        let second = land_dependency_rows_on(&db, &rows, &uda_keys)
+            .await
+            .unwrap();
         assert_eq!(second.elements, 2, "闭包账不摘：这一批仍然依赖这 2 行");
         assert_eq!(second.skipped_persisted, 2);
         assert_eq!(second.transactions, 0, "一笔事务都不发");
@@ -1568,7 +1607,9 @@ mod tests {
 
         // 目录文件前移 = 新 sesno：memo 认不出，整库照常重发。
         let moved = catalogue_rows(5052, 185, 2);
-        let third = land_dependency_rows_on(&db, &moved, &uda_keys).await.unwrap();
+        let third = land_dependency_rows_on(&db, &moved, &uda_keys)
+            .await
+            .unwrap();
         assert_eq!(third.skipped_persisted, 0, "换了 sesno 就不是同一版");
         assert_eq!(third.transactions, 1);
     }
@@ -1598,7 +1639,9 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        let retried = land_dependency_rows_on(&db, &rows, &uda_keys).await.unwrap();
+        let retried = land_dependency_rows_on(&db, &rows, &uda_keys)
+            .await
+            .unwrap();
         assert_eq!(
             retried.skipped_persisted, 0,
             "上一次是失败的，这两行一个都不许被记成已落库"
@@ -1611,7 +1654,9 @@ mod tests {
             .split_once("async fn land_dependency_rows_on(")
             .expect("落库那一段还在")
             .1;
-        let executed = body.find("pe_batch::execute_on(db, sql)").expect("执行那一句");
+        let executed = body
+            .find("pe_batch::execute_on(db, sql)")
+            .expect("执行那一句");
         let remembered = body
             .find("remember_persisted_rows(*dbnum, batch)")
             .expect("记忆那一句");
@@ -1655,7 +1700,10 @@ mod tests {
         .unwrap();
         assert_eq!(left.skipped, 2);
         assert_eq!(
-            left.by_dbnum.iter().map(|(dbnum, _)| *dbnum).collect::<Vec<_>>(),
+            left.by_dbnum
+                .iter()
+                .map(|(dbnum, _)| *dbnum)
+                .collect::<Vec<_>>(),
             vec![7002],
             "摘光的库整个不出现：不渲事务，也不发状态行"
         );
@@ -1721,8 +1769,8 @@ mod tests {
             "整库删除之后必须整份忘掉: {delete}"
         );
         assert!(
-            delete.contains(".clear_dbnum(dbnum)"),
-            "整库删除之后投影里那个库也得清: {delete}"
+            delete.contains("projection_removal::clear_dbnum(dbnum,"),
+            "整库删除之后投影里那个库也得清（走删除入口）: {delete}"
         );
     }
 
@@ -1935,7 +1983,8 @@ mod tests {
             // 是 `};`。现在这两行仍然相邻（startup_reconcile.rs:648-649），但后面还有
             // `generator_stale_dbnums`，所以带 `};` 的整段对不上。判据改成两者都在、且
             // dependency_refresh 在 cascade 之后：要钉的是两个出口都带上这份账，不是它是不是最后一格。
-            if probe == "        catalogue_cascade,\n        catalogue_dependency_refresh,\n    };" {
+            if probe == "        catalogue_cascade,\n        catalogue_dependency_refresh,\n    };"
+            {
                 let cascade = both
                     .find("        catalogue_cascade,\n")
                     .expect("运行期出口要带上目录级联那一格");
@@ -1966,7 +2015,7 @@ mod tests {
             .1;
         let body = &body[..body.find("\n}\n").expect("函数体收尾")];
         assert!(
-            body.contains("dependency_state_dbnums().await"),
+            body.contains("dependency_state_dbnums_on(&SUL_DB).await"),
             "候选来自 cata_dependency_state"
         );
         assert!(
@@ -2320,5 +2369,595 @@ mod tests {
             second_account.cache_misses,
             second.account.resolve_ms,
         );
+    }
+
+    /// 前移刷新的候选名单从调用方给的库读：升序去重，缺 `dbnum` 的行跳过。
+    #[tokio::test]
+    async fn dependency_state_candidates_come_from_the_given_database() {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("dep").use_db("state_candidates").await.unwrap();
+        db.query(
+            "CREATE cata_dependency_state:7002 SET dbnum = 7002, sesno = 5; \
+             CREATE cata_dependency_state:again SET dbnum = 7002, sesno = 6; \
+             CREATE cata_dependency_state:7001 SET dbnum = 7001, sesno = 3; \
+             CREATE cata_dependency_state:orphan SET sesno = 1;",
+        )
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+        assert_eq!(
+            dependency_state_dbnums_on(&db).await.unwrap(),
+            vec![7001, 7002]
+        );
+    }
+
+    /// 闭包定位读调用方给的库：任务库里一个文件都没登记，seed 全记 missing，而不是去读本进程
+    /// 的库（单测里它没连，读了就是错误）。
+    #[test]
+    fn dependency_rows_resolve_against_the_given_database() {
+        use crate::data_interface::watch_scope;
+        // 建 locator 的收尾会 flush_on 进程级解析失败账本，和 parse_error 的测试共用一把锁。
+        crate::data_interface::parse_error::with_ledger_locked(async {
+            // 监听限定域是进程级的，跟着 DbOption.toml 的 watch_dbnums 走；开着时依赖清单为空，
+            // build_for_project_on 直接报错。这条测的是读哪个库，先压成空表，收尾还原成未解析。
+            let _watch = watch_scope::test_guard();
+            watch_scope::set_dbnums_for_tests(Vec::new(), watch_scope::Origin::Config);
+            let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+            db.use_ns("dep").use_db("rows_on").await.unwrap();
+            // 空搜索根：目录兜底不碰任何真实项目目录。
+            let mut option = DbOption::default();
+            option.project_path = String::new();
+            option.project_name = format!("Q5DepRowsOn{}", std::process::id());
+            option.mdb_name = format!("Q5DEPROWSON-{}", std::process::id());
+            option.project_dirs = None;
+            let seeds = BTreeSet::from([refu(7600, 1), refu(7600, 2)]);
+
+            let rows = resolve_dependency_rows_on(&db, &option, &option.project_name, 1112, &seeds)
+                .await
+                .expect("空任务库解出来是全 missing，不是错误");
+            assert_eq!(rows.manifest.missing, seeds.len());
+            assert!(rows.manifest.by_dbnum.is_empty());
+            watch_scope::clear_for_tests();
+        });
+    }
+
+    /// 前移刷新的 locator 建在调用方给的库上、不进进程级缓存。建在本进程库上的话，单测里没连就
+    /// 报错，被别的测试连上了就按工程名写进缓存——两种都过不了这条。
+    #[test]
+    fn refreshing_moved_catalogues_builds_its_locator_on_the_given_database() {
+        use crate::data_interface::{cata_closure, watch_scope};
+        // 账本锁与监听限定域的处理同上一条：建 locator 要 flush 账本，watch_dbnums 开着时会直接报错。
+        crate::data_interface::parse_error::with_ledger_locked(async {
+            let _watch = watch_scope::test_guard();
+            watch_scope::set_dbnums_for_tests(Vec::new(), watch_scope::Origin::Config);
+            let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+            db.use_ns("dep").use_db("refresh_on").await.unwrap();
+            let mut option = DbOption::default();
+            option.project_path = String::new();
+            option.project_name = format!("Q5DepRefreshOn{}", std::process::id());
+            option.mdb_name = format!("Q5DEPREFRESHON-{}", std::process::id());
+            option.project_dirs = None;
+
+            let refreshed = refresh_moved_catalogues_on(
+                &db,
+                &option,
+                &option.project_name,
+                [7600],
+                &UdaKeyMap::empty(),
+            )
+            .await
+            .expect("空任务库上没入过依赖行，什么都不刷，不是错误");
+            assert!(refreshed.is_empty());
+            assert!(
+                !cata_closure::project_locator_cached(&option.project_name).await,
+                "任务库上建的 locator 不得写进进程级缓存"
+            );
+            watch_scope::clear_for_tests();
+        });
+    }
+
+    /// 一个属主在库里的成员边：条数，与指定槽位上的那个成员。
+    async fn owner_edges_in_db(
+        db: &Surreal<Any>,
+        owner: RefU64,
+        slot: usize,
+    ) -> (i64, Option<String>) {
+        #[derive(serde::Deserialize)]
+        struct Count {
+            n: i64,
+        }
+        let mut response = db
+            .query(format!(
+                "SELECT count() AS n FROM pe_owner:[pe:{owner}, NONE]..=[pe:{owner}, ..] GROUP ALL;\n\
+                 SELECT VALUE in FROM pe_owner:[pe:{owner}, {slot}];"
+            ))
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let count: Vec<Count> = response.take(0).unwrap();
+        let at_slot: Vec<surrealdb::sql::Thing> = response.take(1).unwrap();
+        (
+            count.first().map_or(0, |row| row.n),
+            at_slot.first().map(ToString::to_string),
+        )
+    }
+
+    /// gen-model #155：依赖闭包沿属主链带进来的目录属主，名下的成员比一笔事务装得下的还多（MDS 支吊架目录
+    /// 7320 的 `CATE /ATTA-FT03` 有 10,920 个 `SCOM`，闭包只用到其中几个，属主却带着整份成员表）。此前这一库的行
+    /// 渲不出来——`CATA 依赖闭包失败: single element 15512_5547 exceeds the data transaction limits`——设计库的
+    /// 初始化跟着失败、挂起。现在照进程的上限落得进去：属主的行在、边一条不少、状态行与记忆照常。
+    #[tokio::test]
+    async fn a_catalogue_owner_with_more_members_than_one_transaction_holds_still_lands() {
+        const MEMBERS: u64 = 5_200;
+        let limits = crate::data_interface::tx_limits::data_tx_limits();
+        if limits.max_write_rows >= MEMBERS {
+            eprintln!(
+                "skip: 这份配置把一笔事务的写行上限调到了 {}，{MEMBERS} 个成员的属主一笔就装得下",
+                limits.max_write_rows
+            );
+            return;
+        }
+        let _guard = memo_test_guard();
+        forget_persisted_catalogue_rows(ForgetScope::Everything);
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("dep").use_db("oversize_owner").await.unwrap();
+        let uda_keys = UdaKeyMap::empty();
+
+        let catalogue_element = |refno: RefU64, noun: &str, name: &str, children: Vec<RefU64>| {
+            let mut att = NamedAttrMap::default();
+            att.map
+                .insert("REFNO".into(), NamedAttrValue::RefU64Type(refno));
+            att.map
+                .insert("TYPE".into(), NamedAttrValue::StringType(noun.into()));
+            att.map
+                .insert("NAME".into(), NamedAttrValue::StringType(name.into()));
+            att.map
+                .insert("DBNUM".into(), NamedAttrValue::IntegerType(7320));
+            element_from_attmap(refno, att, children)
+        };
+        let cate = refu(15512, 5547);
+        let members: Vec<RefU64> = (0..MEMBERS).map(|n| refu(15512, 100_000 + n)).collect();
+        let mut rows = CataDependencyRows::default();
+        rows.by_dbnum.insert(
+            7320,
+            vec![
+                (
+                    14,
+                    catalogue_element(cate, "CATE", "/ATTA-FT03", members.clone()),
+                ),
+                (14, catalogue_element(members[0], "SCOM", "/FT03-1", vec![])),
+                (14, catalogue_element(members[1], "SCOM", "/FT03-2", vec![])),
+            ],
+        );
+
+        let report = land_dependency_rows_on(&db, &rows, &uda_keys)
+            .await
+            .expect("成员再多也只是多写几笔，不是这一库落不了的理由");
+        assert_eq!(report.elements, 3);
+        assert!(
+            report.transactions >= 3,
+            "属主的边至少分两笔，加上别的元素：{} 笔",
+            report.transactions
+        );
+        assert_eq!(dependency_facts(&db, 7320).await, (3, 3));
+        let last = MEMBERS as usize - 1;
+        assert_eq!(
+            owner_edges_in_db(&db, cate, last).await,
+            (MEMBERS as i64, Some(members[last].to_pe_key())),
+            "边一条不少，最后一个槽位上是最后一个成员"
+        );
+        assert_eq!(
+            owner_edges_in_db(&db, cate, 0).await.1,
+            Some(members[0].to_pe_key())
+        );
+
+        // 记忆照常：再落一次一笔事务都不发。
+        let again = land_dependency_rows_on(&db, &rows, &uda_keys)
+            .await
+            .unwrap();
+        assert_eq!((again.skipped_persisted, again.transactions), (3, 0));
+    }
+
+    /// 扫文件建的定位器（生产是 MDB 路由目录，这里只读文件）：工程目录 + 同一 Projects 根下的
+    /// `AvevaCatalogue\acp000`；同号多份时工程目录下那份赢。与 [`live_ams_fixture`] 同一种建法。
+    /// 语料或模板不在本机 → `None`。
+    fn live_project_locator(
+        project_dir: &std::path::Path,
+    ) -> Option<(
+        std::sync::Arc<e3d_model::db_discovery::DirectoryDbResolver>,
+        FileLocator,
+        std::path::PathBuf,
+    )> {
+        use std::path::Path;
+
+        use e3d_model::db_discovery::DirectoryDbResolver;
+
+        use crate::data_interface::direct_store::DirectSchema;
+
+        if !project_dir.is_dir() {
+            return None;
+        }
+        let schema = DirectSchema::open_from_env().ok()?;
+        let template_dir = schema.template_dir().to_path_buf();
+        let mut dirs = vec![project_dir.to_path_buf()];
+        if let Some(projects) = project_dir.parent().and_then(Path::parent) {
+            let acp = projects.join("AvevaCatalogue").join("acp000");
+            if acp.is_dir() && acp != project_dir {
+                dirs.push(acp);
+            }
+        }
+        let resolver = std::sync::Arc::new(DirectoryDbResolver::scan(&dirs, &template_dir).ok()?);
+        let mut dbs: HashMap<u32, (String, std::path::PathBuf)> = HashMap::new();
+        for db in resolver.discovered() {
+            if db.ext_no > 1 {
+                continue;
+            }
+            let in_project = db.file.starts_with(project_dir);
+            match dbs.get(&db.dbno) {
+                Some((_, existing)) if existing.starts_with(project_dir) && !in_project => {}
+                _ => {
+                    dbs.insert(db.dbno, (db.db_type.clone(), db.file.clone()));
+                }
+            }
+        }
+        let project = project_dir
+            .parent()
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Some((resolver, FileLocator { project, dbs }, template_dir))
+    }
+
+    /// 一本设计库（文件最新会话）全库元素的目录 seed——基线收尾就是拿全库元素取的 seed
+    /// （`baseline_ingest`：每块 `seeds_from_elements`）。返回 `(dbnum, seeds, 读到的元素数, 读不出的元素数)`。
+    fn live_library_seeds(
+        resolver: &std::sync::Arc<e3d_model::db_discovery::DirectoryDbResolver>,
+        template_dir: &std::path::Path,
+        file: &std::path::Path,
+    ) -> anyhow::Result<(u32, BTreeSet<RefU64>, usize, usize)> {
+        use std::sync::Arc;
+
+        use e3d_io::db_element::{DbFilePin, DbFileResolver, DbSet, template_file_for};
+        use e3d_io::engine::{ReadOnlyEngine, ScanTier};
+        use e3d_model::db_discovery::DirectoryDbResolver;
+
+        use crate::data_interface::e3d_collector::read_ele_data;
+
+        struct Shared(Arc<DirectoryDbResolver>);
+        impl DbFileResolver for Shared {
+            fn resolve(&self, dbno: u32) -> Option<DbFilePin> {
+                self.0.resolve(dbno)
+            }
+        }
+        let failed = |what: &str, error: &dyn std::fmt::Display| {
+            anyhow::anyhow!("{what} {}: {error}", file.display())
+        };
+        let set = Arc::new(
+            DbSet::with_attlib_file_and_resolver(
+                template_dir.join("attlib.dat"),
+                Box::new(Shared(resolver.clone())),
+            )
+            .map_err(|error| failed("attlib", &error))?,
+        );
+        let dbnum = set
+            .add_db(DbFilePin {
+                file: file.to_path_buf(),
+                template: template_file_for(template_dir, "DESI")
+                    .map_err(|error| failed("DESI template", &error))?,
+                db_type: Some("DESI".into()),
+                sesno: None,
+            })
+            .map_err(|error| failed("pin", &error))?;
+        let mut engine = ReadOnlyEngine::open(file).map_err(|error| failed("open", &error))?;
+        let refnos: Vec<e3d_io::refno::RefNo> = engine
+            .scan_elements(ScanTier::Header)
+            .map_err(|error| failed("scan", &error))?
+            .filter_map(|scanned| scanned.ok())
+            .map(|scanned| scanned.refno)
+            .collect();
+        drop(engine);
+        let mut seeds = BTreeSet::new();
+        let (mut read, mut unreadable) = (0usize, 0usize);
+        for refno in refnos {
+            match read_ele_data(&set, RefU64::from_two_nums(refno.word0, refno.word1)) {
+                Ok(Some(element)) => {
+                    read += 1;
+                    seeds.extend(seeds_from_attmap(element.att_map()));
+                }
+                Ok(None) => {}
+                Err(_) => unreadable += 1,
+            }
+        }
+        Ok((dbnum, seeds, read, unreadable))
+    }
+
+    /// 闭包里名下成员最多的那个元素：`(refno, noun, 成员数)`。
+    fn widest_owner(rows: &CataDependencyRows) -> Option<(RefU64, String, usize)> {
+        rows.by_dbnum
+            .values()
+            .flatten()
+            .map(|(_, element)| {
+                (
+                    element.refno,
+                    element.att_map().get_type(),
+                    element.children.iter().count(),
+                )
+            })
+            .max_by_key(|(_, _, members)| *members)
+    }
+
+    /// 真库（gen-model #155；语料或模板不在本机就跳过）：APS 支撑库 250104 的 CATA 依赖闭包照缺省上限落库。
+    ///
+    /// 这本库的支撑件指着 MDS 支吊架目录 7320；闭包沿属主链把 `CATE /ATTA-FT03`（15512/5547）带进来，它名下
+    /// 10,920 个 `SCOM`。此前这一步渲不出来（`single element 15512_5547 exceeds the data transaction limits`），
+    /// 整库初始化挂起。走的是生产同一条路，只有定位器换成扫文件的、库换成内存库：全库元素 → `seeds_from_attmap`
+    /// → 闭包（`resolve_rows_with_config`）→ `render_dependency_transactions`（`Fresh`、缺省上限）。
+    ///
+    /// 这一条随整套跑，只到「渲得出来、每一笔都在上限以内、边一条不少」为止——当初失败的就是渲这一步。
+    /// 把渲出来的事务真落进库的是下面手动的那一条（十几万条边落内存库，调试版要两分钟）。
+    #[test]
+    fn live_aps250104_dependency_closure_renders_under_the_default_limits() {
+        live_aps250104_dependency_closure(false);
+    }
+
+    /// 同上，再把渲出来的事务逐笔落进内存库、回读核对：闭包里的行一行不少，成员最多的那个属主的边一条不少。
+    #[test]
+    #[ignore = "manual live: lands ~130k member edges on an in-memory database (about two minutes in a debug build)"]
+    fn live_aps250104_dependency_closure_lands_on_a_database() {
+        live_aps250104_dependency_closure(true);
+    }
+
+    fn live_aps250104_dependency_closure(land: bool) {
+        let file =
+            std::path::PathBuf::from(std::env::var("AIOS_155_DESIGN_FILE").unwrap_or_else(|_| {
+                r"D:\AVEVA\Projects\E3D3.1\AvevaPlantSample\aps000\aps250104_0001".into()
+            }));
+        let Some((resolver, locator, template_dir)) = file
+            .parent()
+            .filter(|_| file.is_file())
+            .and_then(live_project_locator)
+        else {
+            eprintln!("skip: 语料或 E3D 模板不在本机（{}）", file.display());
+            return;
+        };
+        // 闭包解析会动进程级的解析失败账本：与 parse_error 的测试共用一把锁。
+        crate::data_interface::parse_error::with_ledger_locked(async {
+            let started = std::time::Instant::now();
+            let (design_dbnum, seeds, read, unreadable) =
+                live_library_seeds(&resolver, &template_dir, &file).expect("读设计库");
+            assert_eq!(unreadable, 0, "设计库里有读不出的元素");
+            assert!(!seeds.is_empty(), "{read} 个元素一个目录引用都没有？");
+            let seeds_ms = started.elapsed().as_millis();
+
+            let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+            db.use_ns("dep").use_db("live_250104").await.unwrap();
+            let rows =
+                resolve_rows_with_config(&db, &locator, closure_config(Some(design_dbnum)), &seeds)
+                    .await
+                    .expect("resolve the dependency closure");
+            let (widest, noun, members) = widest_owner(&rows).expect("闭包不空");
+            let limits = crate::data_interface::tx_limits::DataTxLimits::default();
+            assert!(
+                members as u64 > limits.max_write_rows,
+                "前提：这本库的闭包里有一个成员数超过缺省写行上限的属主；现在最多的是 {noun} {widest}：{members}"
+            );
+            // 属主带的是整份成员表：闭包里一共多少条成员边，其中指着闭包里的行的有多少。
+            let in_closure: std::collections::HashSet<RefU64> = rows
+                .by_dbnum
+                .values()
+                .flatten()
+                .map(|(_, element)| element.refno)
+                .collect();
+            let (mut member_edges, mut edges_to_closure_rows, mut oversize_owners) =
+                (0usize, 0usize, 0usize);
+            for (_, element) in rows.by_dbnum.values().flatten() {
+                let count = element.children.iter().count();
+                member_edges += count;
+                edges_to_closure_rows += element
+                    .children
+                    .iter()
+                    .filter(|child| in_closure.contains(*child))
+                    .count();
+                oversize_owners += usize::from(count as u64 + 2 > limits.max_write_rows);
+            }
+
+            let render_started = std::time::Instant::now();
+            let rendered = render_dependency_transactions(&rows, &UdaKeyMap::empty(), WriteMode::Fresh)
+                .expect("成员再多也渲得出来——此前就是这一步报 single element … exceeds the data transaction limits");
+            let render_ms = render_started.elapsed().as_millis();
+            let transactions: Vec<&String> =
+                rendered.iter().flat_map(|(_, sqls)| sqls.iter()).collect();
+            let largest = transactions.iter().map(|sql| sql.len()).max().unwrap_or(0);
+            assert!(
+                largest <= limits.max_bytes,
+                "最大的一笔事务 {largest} 字节，超过上限 {}",
+                limits.max_bytes
+            );
+            // 写行数逐笔数要把十几兆正文再解析一遍；数最大的三笔（行数上限由 `element_batch` 的单测逐笔钉着）。
+            let mut by_size = transactions.clone();
+            by_size.sort_by_key(|sql| std::cmp::Reverse(sql.len()));
+            for sql in by_size.iter().take(3) {
+                let rows_in_tx =
+                    crate::data_interface::staging::replay_safe::estimate_write_rows(sql).unwrap();
+                assert!(
+                    rows_in_tx <= limits.max_write_rows,
+                    "一笔事务 {rows_in_tx} 行，超过上限"
+                );
+            }
+            // 边一条不少：全部成员边都渲出来了，成员最多的那个属主的也齐。
+            let rendered_edges: usize = transactions
+                .iter()
+                .map(|sql| sql.matches("{ id: pe_owner:[").count())
+                .sum();
+            assert_eq!(rendered_edges, member_edges, "渲出来的成员边条数");
+            let of_widest = format!("{{ id: pe_owner:[pe:{widest}, ");
+            assert_eq!(
+                transactions
+                    .iter()
+                    .map(|sql| sql.matches(&of_widest).count())
+                    .sum::<usize>(),
+                members,
+                "{noun} {widest} 的成员边一条不少"
+            );
+
+            let mut land_ms = 0u128;
+            if land {
+                let land_started = std::time::Instant::now();
+                for sql in &transactions {
+                    crate::data_interface::pe_batch::execute_on(&db, sql)
+                        .await
+                        .unwrap_or_else(|error| panic!("落库失败：{error:#}"));
+                }
+                let (ids, _) = dependency_facts(&db, design_dbnum).await;
+                assert_eq!(ids, rows.elements(), "闭包里的行一行不少地进了库");
+                let (edges, last) = owner_edges_in_db(&db, widest, members - 1).await;
+                assert_eq!(
+                    edges as usize, members,
+                    "{noun} {widest} 在库里的成员边一条不少"
+                );
+                assert!(last.is_some(), "最后一个槽位上有成员");
+                land_ms = land_started.elapsed().as_millis();
+            }
+            println!(
+                "[#155 真库] {}：元素 {read}，seed {}，闭包 {} 行 / {} 库（缺失 {}）；自己就超过一笔事务上限的属主 {oversize_owners} 个，\
+                 成员最多的 {noun} {widest}：{members} 个成员；成员边一共 {member_edges} 条，其中指着闭包里的行的 {edges_to_closure_rows} 条；\
+                 {} 笔事务，最大一笔 {largest} 字节；读库取 seed {seeds_ms} ms，闭包 {} ms，渲 {render_ms} ms，落库 {land_ms} ms（{}）",
+                file.file_name().unwrap().to_string_lossy(),
+                seeds.len(),
+                rows.elements(),
+                rows.by_dbnum.len(),
+                rows.manifest.missing,
+                transactions.len(),
+                rows.account.resolve_ms,
+                if land {
+                    "内存库"
+                } else {
+                    "这一条不落库"
+                },
+            );
+        });
+    }
+
+    /// 普查（手动，gen-model #155）：一个工程目录下的每一本设计库，它的 CATA 依赖闭包里有没有「自己就超过
+    /// 一笔事务上限」的属主——有的话，这本库在修之前的后端上初始化必失败（`CATA 依赖闭包失败: single element …`）。
+    ///
+    /// 工程目录：`AIOS_155_PROJECT_DIRS`（分号分开），缺省 AvevaMarineSample 与 AvevaPlantSample 两个样例工程。
+    /// `AIOS_155_ONLY`（逗号分开的 dbnum）只看其中几本。只打印，不断言。
+    #[test]
+    #[ignore = "manual census: walks every design library of the sample projects"]
+    fn live_census_design_libraries_whose_dependency_closure_holds_an_oversize_owner() {
+        let dirs = std::env::var("AIOS_155_PROJECT_DIRS").unwrap_or_else(|_| {
+            r"D:\AVEVA\Projects\E3D3.1\AvevaMarineSample\ams000;D:\AVEVA\Projects\E3D3.1\AvevaPlantSample\aps000"
+                .into()
+        });
+        let only: Option<BTreeSet<u32>> = std::env::var("AIOS_155_ONLY").ok().map(|list| {
+            list.split(',')
+                .filter_map(|dbnum| dbnum.trim().parse().ok())
+                .collect()
+        });
+        let limits = crate::data_interface::tx_limits::DataTxLimits::default();
+        crate::data_interface::parse_error::with_ledger_locked(async {
+            let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+            db.use_ns("dep").use_db("census_155").await.unwrap();
+            for dir in dirs.split(';').filter(|dir| !dir.trim().is_empty()) {
+                let project_dir = std::path::PathBuf::from(dir.trim());
+                let Some((resolver, locator, template_dir)) = live_project_locator(&project_dir)
+                else {
+                    println!("[#155 普查] 跳过 {}：目录或模板不在", project_dir.display());
+                    continue;
+                };
+                let mut design: Vec<(u32, std::path::PathBuf)> = locator
+                    .dbs
+                    .iter()
+                    .filter(|(dbnum, (db_type, file))| {
+                        db_type == "DESI"
+                            && file.starts_with(&project_dir)
+                            && only.as_ref().is_none_or(|only| only.contains(*dbnum))
+                    })
+                    .map(|(dbnum, (_, file))| (*dbnum, file.clone()))
+                    .collect();
+                design.sort();
+                println!(
+                    "[#155 普查] {}：{} 本设计库",
+                    project_dir.display(),
+                    design.len()
+                );
+                let started = std::time::Instant::now();
+                let (mut walked, mut with_closure, mut blocked) = (0usize, 0usize, Vec::new());
+                let mut widest_seen: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+                for (dbnum, file) in design {
+                    let (design_dbnum, seeds, read, unreadable) =
+                        match live_library_seeds(&resolver, &template_dir, &file) {
+                            Ok(found) => found,
+                            Err(error) => {
+                                println!("[#155 普查]   {dbnum}：读不了（{error:#}）");
+                                continue;
+                            }
+                        };
+                    walked += 1;
+                    if seeds.is_empty() {
+                        continue;
+                    }
+                    let rows = match resolve_rows_with_config(
+                        &db,
+                        &locator,
+                        closure_config(Some(design_dbnum)),
+                        &seeds,
+                    )
+                    .await
+                    {
+                        Ok(rows) => rows,
+                        Err(error) => {
+                            println!("[#155 普查]   {dbnum}：闭包解不出（{error:#}）");
+                            continue;
+                        }
+                    };
+                    with_closure += 1;
+                    // 一个属主自己的行 = 自己的 pe / noun 两行 + 一名成员一条边：过不过得了一笔事务的上限。
+                    let oversize: Vec<(RefU64, String, usize)> = rows
+                        .by_dbnum
+                        .values()
+                        .flatten()
+                        .map(|(_, element)| {
+                            (
+                                element.refno,
+                                element.att_map().get_type(),
+                                element.children.iter().count(),
+                            )
+                        })
+                        .filter(|(_, _, members)| *members as u64 + 2 > limits.max_write_rows)
+                        .collect();
+                    if let Some((_, noun, members)) = widest_owner(&rows) {
+                        let entry = widest_seen.entry(noun).or_default();
+                        entry.0 = entry.0.max(members);
+                        entry.1 += 1;
+                    }
+                    if oversize.is_empty() {
+                        continue;
+                    }
+                    let detail: Vec<String> = oversize
+                        .iter()
+                        .map(|(refno, noun, members)| format!("{noun} {refno}（{members} 个成员）"))
+                        .collect();
+                    println!(
+                        "[#155 普查]   {dbnum}（{}，元素 {read}，读不出 {unreadable}，seed {}，闭包 {} 行）：超限的属主 {}",
+                        file.file_name().unwrap().to_string_lossy(),
+                        seeds.len(),
+                        rows.elements(),
+                        detail.join("、")
+                    );
+                    blocked.push(dbnum);
+                }
+                println!(
+                    "[#155 普查] {}：走了 {walked} 本，有目录依赖的 {with_closure} 本；闭包里有超限属主的 {} 本 {blocked:?}；\
+                     各库闭包里成员最多的属主按 noun（最大成员数, 库数）{widest_seen:?}；{:.0} 秒",
+                    project_dir.display(),
+                    blocked.len(),
+                    started.elapsed().as_secs_f64()
+                );
+            }
+        });
     }
 }

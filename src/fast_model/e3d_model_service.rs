@@ -56,6 +56,10 @@ mod orientation_increment_regression_tests;
 #[path = "orientation_source_diff_fixture.rs"]
 mod orientation_source_diff_fixture;
 
+#[cfg(test)]
+#[path = "unit_publish_cascade_target_tests.rs"]
+mod unit_publish_cascade_target_tests;
+
 /// 刚体前移执行体（ADR-066 B6）一轮的结果：哪些根走成便宜路（`completed`），哪些是「回执已在 T」
 /// 的窗口重放（`replayed`——投影一字未动、按已完成计，见 [`republish_gate`]），哪些回退整根重算
 /// （`fallbacks`，带原因）。回退永远正确、只是不省。用 pdms `a/b` 串标识根，方便与 `UnitTask` 对齐。
@@ -87,6 +91,45 @@ pub struct UnitPublishReport {
     pub replayed: Vec<String>,
     pub fallbacks: Vec<(String, String)>,
     pub receipt_only: Vec<String>,
+}
+
+/// 刚体前移与单元增量共用的「根名 + 本窗基线」。
+trait RepublishNamed {
+    fn republish_root(&self) -> &str;
+    fn republish_baseline(&self) -> u32;
+}
+
+impl RepublishNamed for RigidMotionUnit {
+    fn republish_root(&self) -> &str {
+        &self.root_refno
+    }
+    fn republish_baseline(&self) -> u32 {
+        self.source_start_sesno
+    }
+}
+
+impl RepublishNamed for UnitPublishUnit {
+    fn republish_root(&self) -> &str {
+        &self.root_refno
+    }
+    fn republish_baseline(&self) -> u32 {
+        self.source_start_sesno
+    }
+}
+
+fn republish_specs<'a>(
+    units: impl Iterator<Item = (&'a str, u32)>,
+    target_sesno: u32,
+) -> Vec<crate::fast_model::durable_root_hydrate::RepublishRoot> {
+    units
+        .filter_map(|(root_refno, baseline_sesno)| {
+            Some(crate::fast_model::durable_root_hydrate::RepublishRoot {
+                root: parse_refno(root_refno).ok()?,
+                baseline_sesno,
+                target_sesno,
+            })
+        })
+        .collect()
 }
 
 /// 单元级发布执行体一次吃的一根。`source_start_sesno` 是 `plan_update(S→T)` 的窗口基线 S：局部清单只对
@@ -204,6 +247,8 @@ pub(crate) struct CachedWindowInputs {
     /// `None` 入缓存，由 [`E3dModelService::bind_window_input_dependencies`] 补上；没补上的，执行体只复用
     /// 计划、不复用集合。
     dependency_sessions: Option<(DependencySessions, DependencySessions)>,
+    /// 预开对等库（非 `CATA`、非本库且 `pin.sesno` 为 `None` 的 live 成员库，如对等 `DESI`）在开库那刻的会话快照。
+    peer_sessions: Option<(PeerSessions, PeerSessions)>,
 }
 
 impl CachedWindowInputs {
@@ -219,6 +264,7 @@ impl CachedWindowInputs {
             target_set,
             target_index,
             dependency_sessions: None,
+            peer_sessions: None,
         }
     }
 
@@ -232,21 +278,29 @@ impl CachedWindowInputs {
                 base.dependency_sessions.clone(),
                 target.dependency_sessions.clone(),
             )),
+            peer_sessions: Some((base.peer_sessions.clone(), target.peer_sessions.clone())),
         }
     }
 
     fn generation_inputs(&self) -> Option<(GenerationInput, GenerationInput)> {
         let (base_sessions, target_sessions) = self.dependency_sessions.as_ref()?;
+        let (base_peers, target_peers) = self
+            .peer_sessions
+            .as_ref()
+            .map(|(b, t)| (b.clone(), t.clone()))
+            .unwrap_or_else(|| (empty_peer_sessions(), empty_peer_sessions()));
         Some((
             GenerationInput {
                 set: self.base_set.clone(),
                 index: self.base_index.clone(),
                 dependency_sessions: base_sessions.clone(),
+                peer_sessions: base_peers,
             },
             GenerationInput {
                 set: self.target_set.clone(),
                 index: self.target_index.clone(),
                 dependency_sessions: target_sessions.clone(),
+                peer_sessions: target_peers,
             },
         ))
     }
@@ -408,6 +462,17 @@ impl WindowPlanCache {
         target: &Arc<DbSet>,
         sessions: &DependencySessions,
     ) -> Option<Arc<WindowPlanSets>> {
+        self.bind_dependencies_with_peers(key, base, target, sessions, None)
+    }
+
+    fn bind_dependencies_with_peers(
+        &mut self,
+        key: &WindowPlanKey,
+        base: &Arc<DbSet>,
+        target: &Arc<DbSet>,
+        sessions: &DependencySessions,
+        peer_sessions: Option<PeerSessions>,
+    ) -> Option<Arc<WindowPlanSets>> {
         let cached = self.entries.get_mut(key)?;
         let inputs = cached.sets.inputs.as_ref()?;
         if !Arc::ptr_eq(&inputs.base_set, base) || !Arc::ptr_eq(&inputs.target_set, target) {
@@ -416,8 +481,30 @@ impl WindowPlanCache {
         let mut bound = WindowPlanSets::clone(&cached.sets);
         if let Some(inputs) = bound.inputs.as_mut() {
             inputs.dependency_sessions = Some((sessions.clone(), sessions.clone()));
+            if let Some(peers) = peer_sessions {
+                inputs.peer_sessions = Some((peers.clone(), peers));
+            }
         }
         Some(std::mem::replace(&mut cached.sets, Arc::new(bound)))
+    }
+
+    fn remove_key(&mut self, key: &WindowPlanKey) -> Option<Arc<WindowPlanSets>> {
+        self.entries.remove(key).map(|cached| cached.sets)
+    }
+
+    fn forget_where(
+        &mut self,
+        mut predicate: impl FnMut(&WindowPlanSets) -> bool,
+    ) -> Vec<Arc<WindowPlanSets>> {
+        let matching: Vec<WindowPlanKey> = self
+            .entries
+            .iter()
+            .filter_map(|(key, cached)| predicate(&cached.sets).then(|| key.clone()))
+            .collect();
+        matching
+            .into_iter()
+            .filter_map(|key| self.entries.remove(&key).map(|cached| cached.sets))
+            .collect()
     }
 }
 
@@ -493,10 +580,23 @@ impl E3dModelService {
         target: &Arc<DbSet>,
     ) {
         let key = WindowPlanKey::new(dbnum, file, base_sesno, target_sesno);
+        let peer_snapshot: BTreeMap<u32, u32> = self
+            .peer_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter_map(|(&(target_db, peer_db), &sesno)| (target_db == dbnum).then_some((peer_db, sesno)))
+            .collect();
         let replaced = window_plan_cache()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .bind_dependencies(&key, base, target, &self.dependency_sessions);
+            .bind_dependencies_with_peers(
+                &key,
+                base,
+                target,
+                &self.dependency_sessions,
+                Some(Arc::new(peer_snapshot)),
+            );
         drop(replaced);
     }
 }
@@ -855,22 +955,34 @@ impl<'a> UnitDeltaProducer<'a> {
         // `window_plan_sets` 里同时写入，不会再出现「键是 B、输入是 A」。两端集合只在绑着打开它们的
         // 那张依赖会话表时复用（省掉 `generation_input` 的单库槽位乒乓逐出），否则只复用计划。
         let source_file = service.source_file(dbnum)?.to_path_buf();
-        let cached = cached_window_plan_sets(dbnum, &source_file, base_sesno, target_sesno);
+        let mut cached = cached_window_plan_sets(dbnum, &source_file, base_sesno, target_sesno);
         if let Some(plan) = &cached
             && let Some((base, target)) = plan
                 .inputs
                 .as_ref()
                 .and_then(CachedWindowInputs::generation_inputs)
         {
-            return Ok(Self {
-                service,
-                dbnum,
-                base_sesno,
-                target_sesno,
-                base,
-                target,
-                plan: plan.clone(),
-            });
+            if generation_input_still_current(service, &base)
+                && generation_input_still_current(service, &target)
+            {
+                return Ok(Self {
+                    service,
+                    dbnum,
+                    base_sesno,
+                    target_sesno,
+                    base,
+                    target,
+                    plan: plan.clone(),
+                });
+            }
+            // 所绑目录库等依赖会话已在磁盘前移：丢弃陈旧窗口缓存，重新打开两端 DbSet 并重算计划。
+            let stale_key = WindowPlanKey::new(dbnum, &source_file, base_sesno, target_sesno);
+            let evicted = window_plan_cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove_key(&stale_key);
+            drop(evicted);
+            cached = None;
         }
         let base = generation_input(service, dbnum, base_sesno)?;
         let target = generation_input(service, dbnum, target_sesno)?;
@@ -893,13 +1005,19 @@ impl<'a> UnitDeltaProducer<'a> {
                 pin.file.display()
             )
         })?;
+        let uda_catalog = target.set.uda_catalog().map(Arc::as_ref);
         let plan = if crate::options::model_skip_metadata_only_changes() {
             plan_update_with(
                 &base.set,
                 &target.set,
                 &window,
                 PlanLimits::default(),
-                crate::data_interface::window_root_plan::change_metadata_tier,
+                |diff| {
+                    crate::data_interface::window_root_plan::change_metadata_tier_with_uda(
+                        diff,
+                        uda_catalog,
+                    )
+                },
             )
         } else {
             plan_update(&base.set, &target.set, &window)
@@ -966,17 +1084,26 @@ impl<'a> UnitDeltaProducer<'a> {
             self.target_sesno,
             &self.target.dependency_sessions,
         )?;
-        let Some(published_target) = old_receipt.model_target.as_ref() else {
+        let published_target = if let Some(published) = old_receipt.model_target.clone() {
+            published
+        } else if old_receipt.published_via == crate::fast_model::durable_root_hydrate::HYDRATED_VIA
+        {
+            self.service.model_target(
+                self.dbnum,
+                old_receipt.source_sesno,
+                &self.target.dependency_sessions,
+            )?
+        } else {
             bail!(
                 "cached receipt of root {root} carries no model target; cannot prove a partial \
                  delta covers the whole root"
             );
         };
         anyhow::ensure!(
-            same_target_outside_the_design_window(published_target, &model_target),
+            same_target_outside_the_design_window(&published_target, &model_target),
             "immutable target of root {root} changed outside the design window (catalogue / \
              template / generator / tessellation); a partial DESI delta cannot cover it: {}",
-            describe_target_difference(published_target, &model_target)
+            describe_target_difference(&published_target, &model_target)
         );
 
         let subplan = restrict_plan_to_root(
@@ -988,6 +1115,9 @@ impl<'a> UnitDeltaProducer<'a> {
         // 选根比 `plan_update` 看得更远（结构连接 / 电缆端点 / 设计引用级联、目录级联、带过来的
         // 未完成生成）：那些根这一窗没有一个自己的单元变了，几何却可能变了。子计划为空默认就不是
         // 「没变」，是局部清单覆盖不到的理由——空 delta 盖一个 T 章正是 Q4 那种静默缺件。
+        // 子计划**不空**的级联目标根同样覆盖不到（级联要它重算的那一件不在子计划里），那一种这里看不出来，
+        // 由规划器挡：它不给级联目标根带单元级提示（`WindowRootSources::unit_publish_cascade_targets`，
+        // GitHub #144），所以走不到这里。
         //
         // 唯一的例外（D10）：规划器判这根**只被 `no_model` 候选碰到**（闭包直接命中、非级联、S 端安定、
         // 名下候选全是两票门放行的），且这里对账本复核也成立——那空子计划读作「DESI 侧没有一件几何要变」，
@@ -1036,10 +1166,10 @@ impl<'a> UnitDeltaProducer<'a> {
             &self.target.dependency_sessions,
         )?;
         anyhow::ensure!(
-            same_target_outside_the_design_window(published_target, &model_target),
+            same_target_outside_the_design_window(&published_target, &model_target),
             "immutable target of root {root} changed outside the design window during generation \
              (a catalogue dependency first read in this window); a partial DESI delta cannot record it: {}",
-            describe_target_difference(published_target, &model_target)
+            describe_target_difference(&published_target, &model_target)
         );
         removals_trace_back_to_the_plan(&sets, &outcome.removals)?;
         let mut tube_segments = outcome
@@ -1344,6 +1474,13 @@ struct ProjectDbFile {
 
 type ProjectDbFiles = Arc<HashMap<(String, u32), ProjectDbFile>>;
 type DependencySessions = Arc<std::sync::Mutex<BTreeMap<(u32, u32), u32>>>;
+type PeerSessions = Arc<BTreeMap<u32, u32>>;
+
+fn empty_peer_sessions() -> PeerSessions {
+    Arc::new(BTreeMap::new())
+}
+/// 当前 MDB 的成员库号全集（[`mdb_member_dbnums`]）。`None` = 说不出全集，一律按不知道处理。
+type MdbMemberDbnums = Option<Arc<BTreeSet<u32>>>;
 
 fn project_db_key(project: &str, dbnum: u32) -> (String, u32) {
     (project.trim().to_ascii_lowercase(), dbnum)
@@ -1545,7 +1682,8 @@ fn spawn_generation_worker(
             crate::fast_model::mesh_lod1::lod1_enabled().then(CatalogueMeshCache::default);
         while let Some((slot, root)) = queue.claim() {
             // 崩溃留痕点得出这条线正在算哪一根（GitHub #78）。
-            let _working_on = crate::process_diagnostics::CurrentRoot::enter(root.word0, root.word1);
+            let _working_on =
+                crate::process_diagnostics::CurrentRoot::enter(root.word0, root.word1);
             // Bake here, not on the consumer: triangulation, the SHA-256 and
             // the mesh file write are the rest of this root's CPU cost, and
             // doing them here is what lets the `Manifold` die on this thread
@@ -1556,7 +1694,10 @@ fn spawn_generation_worker(
             let evaluate_micros = started.elapsed().as_micros();
             let mut outcome =
                 evaluated.and_then(|snapshot| bake_snapshot(snapshot, &mesh_dir, rooms.as_deref()));
-            let bake_micros = started.elapsed().as_micros().saturating_sub(evaluate_micros);
+            let bake_micros = started
+                .elapsed()
+                .as_micros()
+                .saturating_sub(evaluate_micros);
             // 粗网格（`AIOS_MESH_LOD1`）单独记时：它是 L0 之外的显示增强，不许混进 `bake=` 那一栏——
             // 那一栏是用来定位长尾的。稳态下这里只按盘分拣，几乎不花时间。
             let lod1_started = std::time::Instant::now();
@@ -1643,6 +1784,9 @@ struct GenerationInput {
     set: Arc<DbSet>,
     index: Arc<SourceIndex>,
     dependency_sessions: DependencySessions,
+    /// `build_set` 预开的对等 live 库（非 `CATA`、非本库、`pin.sesno = None`，例如跨库 `COMPRE` 指向的对等 `DESI`）
+    /// 在打开那一刻的会话号快照；与 `dependency_sessions`（懒开 `CATA`、进回执目录水位）分开，避免污染回执语义。
+    peer_sessions: PeerSessions,
 }
 
 type GenerationInputKey = (u32, u32, String);
@@ -1731,6 +1875,23 @@ impl<V: Clone> DbnumLru<V> {
             .collect()
     }
 
+    /// 摘掉单条过期缓存（例如它打开的目录依赖库已前移），不计入按上限的逐出数。
+    fn remove_key(&mut self, key: &GenerationInputKey) -> Option<V> {
+        self.entries.remove(key).map(|(value, _)| value)
+    }
+
+    /// 按值条件摘掉所有过期条目（例如目录库前移后逐出所有打开过该目录库的 `GenerationInput`）。
+    fn forget_where(&mut self, mut predicate: impl FnMut(&V) -> bool) -> Vec<V> {
+        let keys: Vec<GenerationInputKey> = self
+            .entries
+            .iter()
+            .filter_map(|(key, (value, _))| predicate(value).then(|| key.clone()))
+            .collect();
+        keys.into_iter()
+            .filter_map(|key| self.entries.remove(&key).map(|(value, _)| value))
+            .collect()
+    }
+
     fn dbnum_count(&self) -> usize {
         self.entries
             .keys()
@@ -1774,11 +1935,12 @@ fn build_generation_input(
 ) -> anyhow::Result<GenerationInput> {
     let pin = service.pin(dbnum)?;
     let index = Arc::new(scan_index(&pin.file, Some(source_sesno))?);
-    let set = service.build_set(dbnum, Some(source_sesno))?;
+    let (set, peer_sessions) = service.build_set_with_peers(dbnum, Some(source_sesno))?;
     Ok(GenerationInput {
         set,
         index,
         dependency_sessions: service.dependency_sessions.clone(),
+        peer_sessions,
     })
 }
 
@@ -1788,6 +1950,109 @@ static HISTORICAL_INPUT_CACHE: OnceLock<HistoricalInputLru<GenerationInput>> = O
 
 fn historical_input_cache() -> &'static HistoricalInputLru<GenerationInput> {
     HISTORICAL_INPUT_CACHE.get_or_init(HistoricalInputLru::with_configured_capacity)
+}
+
+/// 核对一份缓存 `GenerationInput` 通过 `E3dDbResolver` 懒开过的依赖库（CATA 等）
+/// 是否都还停在打开那刻的会话号上。先拷贝小表再放锁，绝不持锁做文件 I/O。
+fn dependency_sessions_match_current<F>(
+    dependency_sessions: &DependencySessions,
+    mut latest_session_of: F,
+) -> bool
+where
+    F: FnMut(u32, u32) -> Option<u32>,
+{
+    let snapshot: Vec<((u32, u32), u32)> = dependency_sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .map(|(&pair, &sesno)| (pair, sesno))
+        .collect();
+    snapshot
+        .into_iter()
+        .all(|((target_dbnum, dep_dbnum), opened_sesno)| {
+            latest_session_of(target_dbnum, dep_dbnum) == Some(opened_sesno)
+        })
+}
+
+/// 活服务（非冻结初始化快照）命中缓存 `GenerationInput` 时核对依赖库是否前移：
+/// `latest_source_version_of_file` 自带 `FileStamp` 缓存，文件未动时零盘读；一旦目录库
+/// 在 Paragon 等外部工具里保存了新会话，立即判过期并重建 `DbSet`，防止设计库会话不变时
+/// 复用旧 `DbSet` 里的陈旧目录句柄与元素缓存静默产出旧几何。
+fn dependency_sessions_still_current(
+    service: &E3dModelService,
+    dependency_sessions: &DependencySessions,
+) -> bool {
+    if !service.frozen_file_digests.is_empty() {
+        return true;
+    }
+    dependency_sessions_match_current(dependency_sessions, |target_dbnum, dep_dbnum| {
+        let selected = service.dependency_file(target_dbnum, dep_dbnum)?;
+        crate::data_interface::model_source::latest_source_version_of_file(
+            dep_dbnum,
+            &selected.db_type,
+            &selected.path,
+        )
+        .ok()
+        .map(|version| version.sesno)
+    })
+}
+
+/// 核对一份缓存 `GenerationInput` 预开过的对等 live 库（对等 `DESI` / `DICT` 等）是否仍停在打开那刻的会话号上。
+fn peer_sessions_match_current<F>(
+    peer_sessions: &BTreeMap<u32, u32>,
+    mut latest_session_of: F,
+) -> bool
+where
+    F: FnMut(u32) -> Option<u32>,
+{
+    peer_sessions
+        .iter()
+        .all(|(&peer_dbnum, &opened_sesno)| latest_session_of(peer_dbnum) == Some(opened_sesno))
+}
+
+/// 活服务（非整套冻结初始化快照）命中缓存 `GenerationInput` 时核对预开对等库（如跨库 `COMPRE` 指向的
+/// 对等管道 `DESI` 库）是否前移：`latest_source_version_of_file` 自带 `FileStamp` 缓存，文件未动时零盘读；
+/// 一旦对等库前移（例如 `250132` 删除/改规格并跨库交接 `250104` 重算），立即判过期并重建 `DbSet`，
+/// 避免本库会话不变时静默复用旧对等库句柄产出陈旧几何。
+fn peer_sessions_still_current(
+    service: &E3dModelService,
+    peer_sessions: &BTreeMap<u32, u32>,
+) -> bool {
+    if !service.frozen_file_digests.is_empty() || peer_sessions.is_empty() {
+        return true;
+    }
+    peer_sessions_match_current(peer_sessions, |peer_dbnum| {
+        let pin = service
+            .pins
+            .iter()
+            .find(|pin| pin.dbnum == peer_dbnum as i32 && pin.sesno.is_none())?;
+        crate::data_interface::model_source::latest_source_version_of_file(
+            peer_dbnum,
+            &pin.db_type,
+            &pin.file,
+        )
+        .ok()
+        .map(|version| version.sesno)
+    })
+}
+
+fn generation_input_still_current(service: &E3dModelService, input: &GenerationInput) -> bool {
+    dependency_sessions_still_current(service, &input.dependency_sessions)
+        && peer_sessions_still_current(service, &input.peer_sessions)
+}
+
+fn dependency_sessions_reference_any(
+    dependency_sessions: &DependencySessions,
+    dbnums: &BTreeSet<u32>,
+) -> bool {
+    if dbnums.is_empty() {
+        return false;
+    }
+    dependency_sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .keys()
+        .any(|(_, dep_dbnum)| dbnums.contains(dep_dbnum))
 }
 
 fn historical_input(
@@ -1801,12 +2066,19 @@ fn historical_input(
         source_sesno,
         generation_input_identity(service, dbnum),
     );
+    let value = historical_input_cache()
+        .get_or_build(key.clone(), || build_generation_input(service, dbnum, source_sesno))?;
+    if generation_input_still_current(service, &value) {
+        return Ok(value);
+    }
+    historical_input_cache().forget_key(&key);
     historical_input_cache()
         .get_or_build(key, || build_generation_input(service, dbnum, source_sesno))
 }
 
 /// 历史输入缓存此刻的条数与容量（`/health.model_cache.realtime_history.input_cache`）。
-pub(crate) fn historical_input_stats() -> crate::fast_model::historical_input::HistoricalInputStats {
+pub(crate) fn historical_input_stats() -> crate::fast_model::historical_input::HistoricalInputStats
+{
     historical_input_cache().stats()
 }
 
@@ -1826,7 +2098,18 @@ fn generation_input(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get_touch(&key)
     {
-        return Ok(value);
+        if generation_input_still_current(service, &value) {
+            return Ok(value);
+        }
+        let stale = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove_key(&key);
+        drop(stale);
+        drop(value);
+        log::info!(
+            "dbnum={dbnum} sesno={source_sesno} 生成输入缓存的依赖库或对等库会话已前移，丢弃陈旧 DbSet 重建"
+        );
     }
     let input = build_generation_input(service, dbnum, source_sesno)?;
     // 按库数上限（ADR-084，`model_generation_input_max_dbnums`，0 = 不限）：被替 / 被逐的那几份在锁外 drop。
@@ -1956,6 +2239,118 @@ pub(crate) fn forget_generation_input(dbnum: u32) -> usize {
     removed.len()
 }
 
+/// 目录库前移后，主动逐出所有在其 `dependency_sessions` 里打开过这些目录库的
+/// `GENERATION_INPUT_CACHE` / `HISTORICAL_INPUT_CACHE` / `WINDOW_PLAN_CACHE` 条目。
+/// 被逐出的 `DbSet` 一律在缓存锁外 drop，释放旧目录句柄与元素缓存。
+pub(crate) fn forget_generation_inputs_for_catalogues(stale_catalogues: &[u32]) -> usize {
+    if stale_catalogues.is_empty() {
+        return 0;
+    }
+    let stale: BTreeSet<u32> = stale_catalogues.iter().copied().collect();
+    let mut dropped_total = 0usize;
+    if let Some(cache) = GENERATION_INPUT_CACHE.get() {
+        let removed: Vec<GenerationInput> = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forget_where(|input| {
+                dependency_sessions_reference_any(&input.dependency_sessions, &stale)
+            });
+        dropped_total += removed.len();
+        drop(removed);
+    }
+    if let Some(cache) = HISTORICAL_INPUT_CACHE.get() {
+        dropped_total += cache.forget_where(|input| {
+            dependency_sessions_reference_any(&input.dependency_sessions, &stale)
+        });
+    }
+    if let Some(cache) = WINDOW_PLAN_CACHE.get() {
+        let removed: Vec<Arc<WindowPlanSets>> = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forget_where(|sets| {
+                sets.inputs
+                    .as_ref()
+                    .and_then(|inputs| inputs.dependency_sessions.as_ref())
+                    .is_some_and(|(base, target)| {
+                        dependency_sessions_reference_any(base, &stale)
+                            || dependency_sessions_reference_any(target, &stale)
+                    })
+            });
+        dropped_total += removed.len();
+        drop(removed);
+    }
+    dropped_total
+}
+
+/// 对等设计库（例如被支撑的管道库 `250132`）前移并触发跨库交接后，主动逐出所有在其 `peer_sessions` 里
+/// 预开过该库的 `GENERATION_INPUT_CACHE` / `HISTORICAL_INPUT_CACHE` / `WINDOW_PLAN_CACHE` 条目。
+/// 被逐出的 `DbSet` 一律在缓存锁外 drop，释放旧对等库句柄与元素缓存。
+pub(crate) fn forget_generation_inputs_for_peer_db(peer_dbnum: u32) -> usize {
+    let mut dropped_total = 0usize;
+    if let Some(cache) = GENERATION_INPUT_CACHE.get() {
+        let removed: Vec<GenerationInput> = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forget_where(|input| input.peer_sessions.contains_key(&peer_dbnum));
+        dropped_total += removed.len();
+        drop(removed);
+    }
+    if let Some(cache) = HISTORICAL_INPUT_CACHE.get() {
+        dropped_total +=
+            cache.forget_where(|input| input.peer_sessions.contains_key(&peer_dbnum));
+    }
+    if let Some(cache) = WINDOW_PLAN_CACHE.get() {
+        let removed: Vec<Arc<WindowPlanSets>> = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forget_where(|sets| {
+                sets.inputs
+                    .as_ref()
+                    .and_then(|inputs| inputs.peer_sessions.as_ref())
+                    .is_some_and(|(base, target)| {
+                        base.contains_key(&peer_dbnum) || target.contains_key(&peer_dbnum)
+                    })
+            });
+        dropped_total += removed.len();
+        drop(removed);
+    }
+    dropped_total
+}
+
+/// 释放模型生成输入缓存与窗口计划缓存里持有的 `DbSet`（共享盘失联 / 重挂时调用，
+/// 避免 Windows SMB2 客户端把已断开的文件句柄钉在内核缓存里导致重连后读到陈旧会话）。
+pub fn forget_all_cached_db_handles() -> usize {
+    let mut dropped_total = 0usize;
+    if let Some(cache) = GENERATION_INPUT_CACHE.get() {
+        let removed: Vec<GenerationInput> = {
+            let mut guard = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.entries.drain().map(|(_, (value, _))| value).collect()
+        };
+        dropped_total += removed.len();
+        drop(removed);
+    }
+    if let Some(cache) = HISTORICAL_INPUT_CACHE.get() {
+        dropped_total += cache.clear();
+    }
+    if let Some(cache) = WINDOW_PLAN_CACHE.get() {
+        let removed: Vec<Arc<WindowPlanSets>> = {
+            let mut guard = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .entries
+                .drain()
+                .map(|(_, cached)| cached.sets)
+                .collect()
+        };
+        dropped_total += removed.len();
+        drop(removed);
+    }
+    dropped_total
+}
+
 fn db_generation_lock(dbnum: u32) -> Arc<Mutex<()>> {
     DB_GENERATION_LOCKS
         .get_or_init(dashmap::DashMap::new)
@@ -1998,7 +2393,12 @@ pub struct E3dModelService {
     pins: Vec<DbPin>,
     locator: InMemoryCataLocator,
     project_files: ProjectDbFiles,
+    /// 当前 MDB 的成员库号全集，`build_set` 交给 [`E3dDbResolver`] 判断引用是不是指到了 MDB 之外。
+    /// 与 `locator` 分开记：`locator` 只有绑到文件的库，初始化时还会换成冻结的依赖清单，
+    /// 拿它当成员清单会把「是成员但没读到」误判成「不在 MDB 里」。
+    mdb_dbnums: MdbMemberDbnums,
     dependency_sessions: DependencySessions,
+    peer_sessions: DependencySessions,
     mesh_dir: PathBuf,
     /// Digest of the durable file-generation token for a file update round.
     /// It prevents a replaced file at the same path/dbnum/session from reusing
@@ -2021,6 +2421,7 @@ mod initialization_target_tests;
 struct E3dDbResolver {
     locator: InMemoryCataLocator,
     project_files: ProjectDbFiles,
+    mdb_dbnums: MdbMemberDbnums,
     target_dbnum: u32,
     preferred_project: Option<String>,
     template_dir: PathBuf,
@@ -2057,6 +2458,23 @@ impl DbFileResolver for E3dDbResolver {
             db_type: Some(selected.db_type),
             sesno: Some(sesno),
         })
+    }
+
+    /// 判据：**当前 MDB 的成员清单读全了，而这个库号不在里面**（[`mdb_member_dbnums`]）。E3D 用这个 MDB
+    /// 打开时同样读不到它，指过去的引用在 E3D 里是 `Unknown Ref`；e3d-model 据此把那一件记成目录链断、
+    /// 不记失败（e3d-model #45）。
+    ///
+    /// 判断不了的一律答 `false`，引用照旧报「库没注册」：
+    ///
+    /// - 成员清单说不全（`mdb_dbnums` 是 `None`：声明里有没解出来的条目，或者这只 service 不是从 MDB 建的）；
+    /// - 库是成员，只是这边没读到——声明了没绑到文件、库类型认不出、文件打不开、初始化冻结的依赖清单里
+    ///   没有它。都是部署 / 配置问题，不能悄悄少画；
+    /// - 定位器认得的库号——给得出文件就谈不上读不到。
+    fn outside_mdb(&self, dbno: u32) -> bool {
+        self.mdb_dbnums
+            .as_ref()
+            .is_some_and(|members| !members.contains(&dbno))
+            && !self.locator.contains_dbnum(dbno)
     }
 }
 
@@ -2102,10 +2520,18 @@ impl E3dModelService {
     /// not stop a never-parsed project from generating.
     pub async fn from_current() -> anyhow::Result<Self> {
         let option = aios_core::get_db_option();
-        let (pins, locator, project_files) = current_mdb_source_inventory()?;
+        let (pins, locator, project_files, mdb_dbnums, uda, schema) =
+            tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                let (pins, locator, project_files, mdb_dbnums) = current_mdb_source_inventory()?;
+                let uda = current_uda_catalog();
+                let schema = DirectSchema::open_from_env()?;
+                Ok((pins, locator, project_files, mdb_dbnums, uda, schema))
+            })
+            .await
+            .context("E3dModelService::from_current blocking task failed")??;
         Ok(Self {
-            uda: current_uda_catalog(),
-            schema: DirectSchema::open_from_env()?,
+            uda,
+            schema,
             // CATA identity stays with the project-aware locator (see `build_set`
             // and `model_target`); the pins carry the design-side files only, as
             // the watermark pins did before.
@@ -2115,7 +2541,9 @@ impl E3dModelService {
                 .collect(),
             locator,
             project_files,
+            mdb_dbnums,
             dependency_sessions: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            peer_sessions: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             mesh_dir: crate::options::meshes_dir_for(option),
             generation_identity: None,
             frozen_file_digests: BTreeMap::new(),
@@ -2130,28 +2558,43 @@ impl E3dModelService {
         Self::from_frozen_sources(std::slice::from_ref(source), false).await
     }
 
-    /// Initialization pins the entire resolver inventory before the manifest
-    /// becomes active. A dependency can never fall back to a later session.
-    pub async fn from_initialization_sources(
+    fn apply_frozen_source_pin(
+        service: &mut Self,
         source: &crate::data_interface::frozen_source::FrozenSource,
+    ) -> anyhow::Result<()> {
+        let pin = service
+            .pins
+            .iter_mut()
+            .find(|pin| pin.dbnum == source.dbnum())
+            .with_context(|| format!("current MDB has no DESI dbnum {}", source.dbnum()))?;
+        anyhow::ensure!(
+            pin.db_type.eq_ignore_ascii_case(source.db_type()),
+            "frozen source type {} differs from MDB pin {}",
+            source.db_type(),
+            pin.db_type
+        );
+        pin.file = source.path().to_path_buf();
+        pin.sesno = Some(source.target_sesno());
+        Ok(())
+    }
+
+    fn apply_initialization_dependencies(
+        mut service: Self,
+        source: &crate::data_interface::frozen_source::FrozenSource,
+        source_token: &str,
         dependencies: &[String],
+        verified_map: &HashMap<String, (crate::data_interface::frozen_source::FrozenSource, String)>,
     ) -> anyhow::Result<Self> {
-        use crate::data_interface::frozen_source::FrozenSource;
-        let mut service = Self::from_frozen_source(source).await?;
         let mut files = HashMap::new();
-        let mut tokens = vec![source.commit_token_json()?];
+        let mut tokens = vec![source_token.to_string()];
         let target_dbnum = source.dbnum() as u32;
         for token in dependencies.iter().chain(tokens.clone().iter()) {
-            let frozen = FrozenSource::from_commit_token_json(token)?.reopen_verified()?;
-            // 摘要故意记 sha256(commit_token_json) 而不是现场身份（2026-10-24 起是冻结锚 `model_file_identity`，
-            // 此前是 `model_file_identity_digest` 路径 + 长度 + 修改时间 + 会话）：token 里全是冻结那一刻的值，同一份 token 之后重开、文件被 SAVEWORK
-            // 追加过也算得出同一个数（`initialization_target_tests::initialization_target_survives_append_…`），
-            // `room_resident` 的 room-input-cache 就靠它让没变的文件只付重开校验的钱。它与
-            // `room_read_through::target_current` 现场重算的公式对不上没关系：初始化的回执不进投影
-            // （ADR-077 D5），`target_current` 只会看到按需 / 批次那条路写的、按现场公式记的回执。
+            let (frozen, token_digest) = verified_map
+                .get(token)
+                .with_context(|| "verified initialization dependency missing")?;
             service.frozen_file_digests.insert(
                 (frozen.dbnum() as u32, frozen.target_sesno()),
-                hex::encode(Sha256::digest(frozen.commit_token_json()?.as_bytes())),
+                token_digest.clone(),
             );
             let project = service
                 .locator
@@ -2188,6 +2631,57 @@ impl E3dModelService {
         Ok(service)
     }
 
+    /// Initialization pins the entire resolver inventory before the manifest
+    /// becomes active. A dependency can never fall back to a later session.
+    pub async fn from_initialization_sources(
+        source: &crate::data_interface::frozen_source::FrozenSource,
+        dependencies: &[String],
+    ) -> anyhow::Result<Self> {
+        use crate::data_interface::frozen_source::FrozenSource;
+        let source_token = source.commit_token_json()?;
+        let mut unique_tokens = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for token in dependencies.iter().chain(std::iter::once(&source_token)) {
+            if seen.insert(token.clone()) {
+                unique_tokens.push(token.clone());
+            }
+        }
+        let verify_tasks = unique_tokens.into_iter().map(|token| {
+            crate::data_interface::increment_manager::remote_io(move || {
+                let frozen = FrozenSource::from_commit_token_json(&token)?.reopen_verified()?;
+                // 摘要故意记 sha256(commit_token_json) 而不是现场身份（2026-10-24 起是冻结锚 `model_file_identity`，
+                // 此前是 `model_file_identity_digest` 路径 + 长度 + 修改时间 + 会话）：token 里全是冻结那一刻的值，同一份 token 之后重开、文件被 SAVEWORK
+                // 追加过也算得出同一个数（`initialization_target_tests::initialization_target_survives_append_…`），
+                // `room_resident` 的 room-input-cache 就靠它让没变的文件只付重开校验的钱。它与
+                // `room_read_through::target_current` 现场重算的公式对不上没关系：初始化的回执不进投影
+                // （ADR-077 D5），`target_current` 只会看到按需 / 批次那条路写的、按现场公式记的回执。
+                let digest = hex::encode(Sha256::digest(frozen.commit_token_json()?.as_bytes()));
+                Ok::<_, anyhow::Error>((token, frozen, digest))
+            })
+        });
+        let (verified_list, mut service) = futures::future::try_join(
+            futures::future::try_join_all(verify_tasks),
+            Self::from_current(),
+        )
+        .await?;
+        let verified_map: HashMap<String, (FrozenSource, String)> = verified_list
+            .into_iter()
+            .map(|(token, frozen, digest)| (token, (frozen, digest)))
+            .collect();
+        let verified_source = verified_map
+            .get(&source_token)
+            .map(|(frozen, _)| frozen.clone())
+            .context("verified initialization source missing")?;
+        Self::apply_frozen_source_pin(&mut service, &verified_source)?;
+        Self::apply_initialization_dependencies(
+            service,
+            &verified_source,
+            &source_token,
+            dependencies,
+            &verified_map,
+        )
+    }
+
     pub fn initialization_target_hash(&self, dbnum: u32, session: u32) -> anyhow::Result<String> {
         let target = self.model_target(dbnum, session, &self.dependency_sessions)?;
         Ok(hex::encode(Sha256::digest(serde_json::to_vec(&Some(
@@ -2203,36 +2697,31 @@ impl E3dModelService {
         sources: &[crate::data_interface::frozen_source::FrozenSource],
         published_only: bool,
     ) -> anyhow::Result<Self> {
-        let sources = sources
-            .iter()
-            .map(|source| source.reopen_verified())
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let mut service = Self::from_current().await?;
+        let reopen_tasks = sources.iter().cloned().map(|source| {
+            crate::data_interface::increment_manager::remote_io(move || {
+                let verified = source.reopen_verified()?;
+                let token = verified.commit_token_json()?;
+                Ok::<_, anyhow::Error>((verified, token))
+            })
+        });
+        let (verified_pairs, mut service) = futures::future::try_join(
+            futures::future::try_join_all(reopen_tasks),
+            Self::from_current(),
+        )
+        .await?;
         if published_only {
-            let published = sources
+            let published = verified_pairs
                 .iter()
-                .map(|source| source.dbnum())
+                .map(|(source, _)| source.dbnum())
                 .collect::<std::collections::HashSet<_>>();
             service.pins.retain(|pin| {
                 !pin.db_type.eq_ignore_ascii_case("DESI") || published.contains(&pin.dbnum)
             });
         }
-        let mut tokens = Vec::with_capacity(sources.len());
-        for source in &sources {
-            let pin = service
-                .pins
-                .iter_mut()
-                .find(|pin| pin.dbnum == source.dbnum())
-                .with_context(|| format!("current MDB has no DESI dbnum {}", source.dbnum()))?;
-            anyhow::ensure!(
-                pin.db_type.eq_ignore_ascii_case(source.db_type()),
-                "frozen source type {} differs from MDB pin {}",
-                source.db_type(),
-                pin.db_type
-            );
-            pin.file = source.path().to_path_buf();
-            pin.sesno = Some(source.target_sesno());
-            tokens.push(source.commit_token_json()?);
+        let mut tokens = Vec::with_capacity(verified_pairs.len());
+        for (source, token) in &verified_pairs {
+            Self::apply_frozen_source_pin(&mut service, source)?;
+            tokens.push(token.clone());
         }
         tokens.sort_unstable();
         service.generation_identity =
@@ -2623,12 +3112,11 @@ impl E3dModelService {
                 // GitHub #74：初始化是冷根（没有回执、没有旧行），`incomplete_root_policy(false, false)` 的判决是
                 // `Publish`——幸存件照发，没算出来的那几件记在 `partial` 里点名。此前这里把整根当死信丢掉，
                 // 一只零长 SCTN 名下的 SJOI 就让同框好杆件一并消失（ams7330 四根 → 整库 lagging）。
-                let failure = crate::data_interface::mdb_route_directory::explain_unregistered_dbs(
-                    &format!(
+                let failure =
+                    crate::data_interface::mdb_route_directory::explain_unregistered_dbs(&format!(
                         "{root_failed} geometry element(s) failed: {:?}",
                         snapshot.report.failed
-                    ),
-                );
+                    ));
                 log::warn!(
                     "e3d-model root {root} publishing {} element(s) of an incomplete candidate at initialization; {root_failed} did not evaluate: {failure}",
                     snapshot.elements.len()
@@ -2664,6 +3152,31 @@ impl E3dModelService {
         Ok(projection)
     }
 
+    /// 持久介质下，把本窗口里内存投影还不完整的根从库上读回来，挂到当前线程。
+    /// 读穿 / mem 不武装，执行体保持原来的 `projection incomplete`。
+    async fn arm_durable_hydrate(
+        mesh_dir: &Path,
+        units: &[impl RepublishNamed],
+        _target_sesno: u32,
+    ) -> Option<crate::fast_model::durable_root_hydrate::HydrateGuard> {
+        if !crate::fast_model::durable_root_hydrate::enabled() {
+            return None;
+        }
+        let store = ModelMemoryStore::global();
+        let mut wanted = Vec::new();
+        for unit in units {
+            let Ok(root) = parse_refno(unit.republish_root()) else {
+                continue;
+            };
+            if store.root_projection_complete(ProjectionScope::Current, root, mesh_dir) {
+                continue;
+            }
+            wanted.push(root);
+        }
+        let images = crate::fast_model::durable_root_hydrate::load_for_republish(&wanted).await;
+        Some(crate::fast_model::durable_root_hydrate::HydrateGuard::arm(images))
+    }
+
     /// 刚体前移执行体（ADR-066 B6）的**存储半边**：把「只动摆放」的根从整根重算改成「投影记录左乘
     /// Δ + 前移回执到 T」，只左乘并提交进内存投影——**生成服务不碰数据库**（登记 / durable flush 由
     /// 调用方在 batch_worker 里做，见 `run_rigid_motion_units`）。**保守优先**：任一前置不满足就把这根
@@ -2690,6 +3203,7 @@ impl E3dModelService {
     ) -> anyhow::Result<RigidMotionReport> {
         let _generation_guard = db_generation_lock(dbnum).lock_owned().await;
         ensure_not_older_than_persisted(dbnum, target_sesno).await?;
+        let _hydrate = Self::arm_durable_hydrate(self.mesh_dir.as_path(), units, target_sesno).await;
         run_blocking(|| {
             self.republish_roots_by_rigid_motion_on(
                 ModelMemoryStore::global(),
@@ -2722,6 +3236,11 @@ impl E3dModelService {
         // `hydrate_published_dependencies` 已有的键不重开文件。
         let dependency_sessions: DependencySessions =
             Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        crate::fast_model::durable_root_hydrate::install_armed(
+            store,
+            mesh_dir,
+            &republish_specs(units.iter().map(|unit| (unit.root_refno.as_str(), unit.source_start_sesno)), target_sesno),
+        );
         for unit in units {
             let root_refno = &unit.root_refno;
             let anchors = unit.anchors.as_slice();
@@ -2734,14 +3253,23 @@ impl E3dModelService {
                     continue;
                 }
             };
-            // 前置：投影完整（记录数与回执相符、mesh 文件都在）且有旧回执可前移。
-            if !store.root_projection_complete(ProjectionScope::Current, root, mesh_dir) {
-                report
-                    .fallbacks
-                    .push((root_refno.clone(), "projection incomplete".into()));
+            if crate::data_interface::model_refresh::generation_failure_injected(root_refno) {
+                report.fallbacks.push((
+                    root_refno.clone(),
+                    "injected generation failure; falling back to regen".into(),
+                ));
                 continue;
             }
-            let Some(old_receipt) = store.receipt(ProjectionScope::Current, root) else {
+            // 前置：投影完整（记录数与回执相符、mesh 文件都在）且有旧回执可前移。
+            // 持久库上这根已落盘、内存里没有时，`install_armed` 已经尝试装回来；装不上就退回 regen。
+            if !store.root_projection_complete(ProjectionScope::Current, root, mesh_dir) {
+                report.fallbacks.push((
+                    root_refno.clone(),
+                    crate::fast_model::durable_root_hydrate::incomplete_reason(root),
+                ));
+                continue;
+            }
+            let Some(mut old_receipt) = store.receipt(ProjectionScope::Current, root) else {
                 report
                     .fallbacks
                     .push((root_refno.clone(), "no cached receipt".into()));
@@ -2771,11 +3299,20 @@ impl E3dModelService {
                 }
             }
             // 落款先算、先核（便宜，且不动任何记录）：pin@T 的目标与旧回执在设计窗之外逐格相同才往下走。
-            let model_target = match self
-                .hydrate_published_dependencies(&old_receipt, &dependency_sessions)
-                .and_then(|()| self.model_target(dbnum, target_sesno, &dependency_sessions))
-                .and_then(|current| rigid_motion_target_at(&old_receipt, current, target_sesno))
-            {
+            let model_target = match (|| -> anyhow::Result<_> {
+                self.hydrate_published_dependencies(&old_receipt, &dependency_sessions)?;
+                if old_receipt.model_target.is_none()
+                    && old_receipt.published_via == crate::fast_model::durable_root_hydrate::HYDRATED_VIA
+                {
+                    old_receipt.model_target = Some(self.model_target(
+                        dbnum,
+                        old_receipt.source_sesno,
+                        &dependency_sessions,
+                    )?);
+                }
+                let current = self.model_target(dbnum, target_sesno, &dependency_sessions)?;
+                rigid_motion_target_at(&old_receipt, current, target_sesno)
+            })() {
                 Ok(target) => target,
                 Err(error) => {
                     report
@@ -2859,6 +3396,7 @@ impl E3dModelService {
     ) -> anyhow::Result<UnitPublishReport> {
         let _generation_guard = db_generation_lock(dbnum).lock_owned().await;
         ensure_not_older_than_persisted(dbnum, target_sesno).await?;
+        let _hydrate = Self::arm_durable_hydrate(self.mesh_dir.as_path(), units, target_sesno).await;
         run_blocking(|| {
             republish_roots_by_unit_delta_on(
                 ModelMemoryStore::global(),
@@ -3148,7 +3686,11 @@ impl E3dModelService {
             pins,
             locator,
             project_files: Arc::new(HashMap::new()),
+            // 显式文件清单不是 MDB 的成员清单：清单里没有的库是「没给」，说不出它在不在 MDB 里，
+            // 引用到它照旧报错。
+            mdb_dbnums: None,
             dependency_sessions: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            peer_sessions: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             mesh_dir,
             generation_identity: None,
             frozen_file_digests: BTreeMap::new(),
@@ -3261,13 +3803,13 @@ impl E3dModelService {
                     published,
                     projection_complete: false,
                 };
-                publication.projection_complete =
-                    cached_root_target_matches(&publication, source_sesno)
-                        && store.root_projection_complete(
-                            ProjectionScope::Current,
-                            root,
-                            &self.mesh_dir,
-                        );
+                publication.projection_complete = memory_snapshots.is_none()
+                    && cached_root_target_matches(&publication, source_sesno)
+                    && store.root_projection_complete(
+                        ProjectionScope::Current,
+                        root,
+                        &self.mesh_dir,
+                    );
                 publication
             })
             .collect::<Vec<_>>();
@@ -3663,6 +4205,20 @@ impl E3dModelService {
         target_dbnum: u32,
         target_sesno: Option<u32>,
     ) -> anyhow::Result<Arc<DbSet>> {
+        self.build_set_with_peers(target_dbnum, target_sesno)
+            .map(|(set, _)| set)
+    }
+
+    fn build_set_with_peers(
+        &self,
+        target_dbnum: u32,
+        target_sesno: Option<u32>,
+    ) -> anyhow::Result<(Arc<DbSet>, PeerSessions)> {
+        // 只拒目标会话。其它 pin 不扫：DICT 哨兵可以合法带会话 0，当前 MDB pin 则是 None。
+        anyhow::ensure!(
+            target_sesno != Some(0),
+            "build_set 拒绝打开会话 0（dbnum={target_dbnum}）：E3D 文件会话从 1 起算，Some(0) 多半是未盖水位误传"
+        );
         let preferred_project = self
             .locator
             .file_of(target_dbnum)
@@ -3672,6 +4228,7 @@ impl E3dModelService {
             Box::new(E3dDbResolver {
                 locator: self.locator.clone(),
                 project_files: self.project_files.clone(),
+                mdb_dbnums: self.mdb_dbnums.clone(),
                 target_dbnum,
                 preferred_project,
                 template_dir: self.schema.template_dir().to_path_buf(),
@@ -3699,26 +4256,370 @@ impl E3dModelService {
             None => set,
         };
         let set = Arc::new(set);
-        for pin in &self.pins {
-            // CATA identity belongs to the project-aware locator.  Preloading a
-            // watermark path here can shadow the resolver with a same-dbnum file
-            // from another project (for example APS7600 vs ZDJ7600).
-            if pin.db_type.eq_ignore_ascii_case("CATA") {
-                continue;
+        // 先把 ~28 个成员 pin 解析成 `DbFilePin`（纯内存），再并发 `add_db`：
+        // `OpenDb::open` 的远端开库是大头且不碰共享态，`dbs` 写锁只罩住登记那一下。
+        // MDB 成员 dbnum 唯一，并发登记不存在「同号后写覆盖」的顺序问题。
+        // CATA identity belongs to the project-aware locator.  Preloading a
+        // watermark path here can shadow the resolver with a same-dbnum file
+        // from another project (for example APS7600 vs ZDJ7600).
+        let mut opened_peers: BTreeMap<u32, u32> = BTreeMap::new();
+        let pins_to_open = self
+            .pins
+            .iter()
+            .filter(|pin| !pin.db_type.eq_ignore_ascii_case("CATA"))
+            .map(|pin| {
+                let sesno = if pin.dbnum == target_dbnum as i32 {
+                    target_sesno
+                } else if pin.sesno.is_some() {
+                    pin.sesno
+                } else if pin.dbnum > 0 {
+                    let live = crate::data_interface::model_source::latest_source_version_of_file(
+                        pin.dbnum as u32,
+                        &pin.db_type,
+                        &pin.file,
+                    )
+                    .ok()
+                    .map(|version| version.sesno)
+                    .filter(|&s| s > 0);
+                    if let Some(s) = live {
+                        opened_peers.insert(pin.dbnum as u32, s);
+                    }
+                    live
+                } else {
+                    None
+                };
+                anyhow::Ok(DbFilePin {
+                    file: pin.file.clone(),
+                    template: template_file_for(self.schema.template_dir(), &pin.db_type)?,
+                    db_type: Some(pin.db_type.clone()),
+                    sesno,
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        // 开库走专用池（与 [`Self::build_topology_set`] 同一份），不占 rayon 全局池：
+        // 全局池上的 `into_par_iter` 会与生成、模型面其它 rayon 任务抢线程，一次窗口规划
+        // 把 ~28 个远端开库摊在全局池上，等于把整条流水线一起拖住（GitHub #159）。
+        use rayon::prelude::*;
+        shadowed_header_pool().install(|| {
+            pins_to_open
+                .into_par_iter()
+                .map(|pin| set.add_db(pin))
+                .collect::<Result<Vec<_>, _>>()
+        })?;
+        if !opened_peers.is_empty() {
+            let mut guard = self
+                .peer_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (&peer_dbnum, &sesno) in &opened_peers {
+                guard.insert((target_dbnum, peer_dbnum), sesno);
             }
-            let sesno = if pin.dbnum == target_dbnum as i32 {
-                target_sesno
-            } else {
-                pin.sesno
-            };
-            set.add_db(DbFilePin {
-                file: pin.file.clone(),
-                template: template_file_for(self.schema.template_dir(), &pin.db_type)?,
-                db_type: Some(pin.db_type.clone()),
-                sesno,
-            })?;
         }
+        Ok((set, Arc::new(opened_peers)))
+    }
+
+    /// Build one shared `DbSet` containing every pinned DESI database for
+    /// `room_topology::load_room_groups_from_files` so cache-missed files open
+    /// the DESI inputs once instead of reopening every MDB file per DESI.
+    pub(crate) fn build_topology_set(&self) -> anyhow::Result<Arc<DbSet>> {
+        let set = DbSet::with_attlib_file_and_resolver(
+            self.schema.template_dir().join("attlib.dat"),
+            Box::new(E3dDbResolver {
+                locator: self.locator.clone(),
+                project_files: self.project_files.clone(),
+                mdb_dbnums: self.mdb_dbnums.clone(),
+                target_dbnum: 0,
+                preferred_project: None,
+                template_dir: self.schema.template_dir().to_path_buf(),
+                sessions: self.dependency_sessions.clone(),
+            }),
+        )?;
+        let set = if crate::options::model_element_cache() {
+            set.with_element_cache_limit(crate::options::model_element_cache_max_entries())
+        } else {
+            set
+        };
+        let set = Arc::new(set);
+        let pins_to_open = self
+            .pins
+            .iter()
+            .filter(|pin| pin.db_type.eq_ignore_ascii_case("DESI"))
+            .map(|pin| {
+                anyhow::Ok(DbFilePin {
+                    file: pin.file.clone(),
+                    template: template_file_for(self.schema.template_dir(), &pin.db_type)?,
+                    db_type: Some(pin.db_type.clone()),
+                    sesno: pin.sesno,
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        use rayon::prelude::*;
+        shadowed_header_pool().install(|| {
+            pins_to_open
+                .into_par_iter()
+                .map(|pin| set.add_db(pin))
+                .collect::<Result<Vec<_>, _>>()
+        })?;
         Ok(set)
+    }
+}
+
+/// Lightweight hash planner for `room_resident::preload_panel_projection`:
+/// computes the exact same SHA-256 hash as
+/// [`E3dModelService::initialization_target_hash`] from frozen tokens and
+/// `DICT` identities without constructing `E3dModelService` or opening
+/// unrelated MDB files when `room-input-cache` hits.
+pub(crate) struct InitializationTargetPlanner {
+    base_pins: Vec<DbPin>,
+    base_locator: InMemoryCataLocator,
+    template_attlib_digest: String,
+    generator_fingerprint: String,
+    tessellation_profile: String,
+    cata_targets: BTreeMap<u32, ModelFileTarget>,
+    dict_targets: BTreeMap<u32, ModelFileTarget>,
+}
+
+impl InitializationTargetPlanner {
+    pub(crate) fn prepare(
+        model_target_tokens: &[String],
+        dict_identities: &HashMap<u32, String>,
+    ) -> anyhow::Result<Self> {
+        let option = aios_core::get_db_option();
+        let (pins, files, _, _, _) = build_base_mdb_sources_from_membership(option)?;
+        let base_pins: Vec<DbPin> = pins
+            .into_iter()
+            .filter(|pin| !pin.db_type.eq_ignore_ascii_case("CATA"))
+            .collect();
+        let base_locator = InMemoryCataLocator::from_parts(HashMap::new(), files);
+        let schema = DirectSchema::open_from_env()?;
+        Self::from_parts(
+            base_pins,
+            base_locator,
+            schema.template_dir(),
+            model_target_tokens,
+            dict_identities,
+        )
+    }
+
+    pub(crate) fn from_parts(
+        mut base_pins: Vec<DbPin>,
+        base_locator: InMemoryCataLocator,
+        template_dir: &Path,
+        model_target_tokens: &[String],
+        dict_identities: &HashMap<u32, String>,
+    ) -> anyhow::Result<Self> {
+        use crate::data_interface::frozen_source::FrozenSource;
+        let template_attlib_digest =
+            model_file_identity_digest(&template_dir.join("attlib.dat"), 0)?;
+        let generator_fingerprint =
+            crate::fast_model::generator_identity::generator_fingerprint().to_string();
+        let tessellation_profile = "e3d-default-v1".to_string();
+        let mut cata_targets = BTreeMap::new();
+        let mut zero_session_digests = HashMap::new();
+        for token in model_target_tokens {
+            let frozen = FrozenSource::from_commit_token_json(token)?;
+            let dbnum = frozen.dbnum() as u32;
+            let sesno = frozen.target_sesno();
+            let _ = base_locator
+                .file_of(dbnum)
+                .context("frozen dependency is no longer in MDB")?;
+            let token_digest = hex::encode(Sha256::digest(token.as_bytes()));
+            if sesno == 0 {
+                zero_session_digests.insert(dbnum, token_digest.clone());
+            }
+            if frozen.db_type().eq_ignore_ascii_case("CATA") {
+                cata_targets.insert(
+                    dbnum,
+                    ModelFileTarget {
+                        dbnum,
+                        db_type: frozen.db_type().to_string(),
+                        file: plain_file_path(frozen.path()),
+                        session: sesno,
+                        digest: token_digest,
+                    },
+                );
+            }
+            if let Some(pin) = base_pins.iter_mut().find(|p| p.dbnum == frozen.dbnum()) {
+                pin.file = frozen.path().to_path_buf();
+                pin.sesno = Some(sesno);
+            }
+        }
+        let mut dict_targets = BTreeMap::new();
+        for pin in base_pins
+            .iter()
+            .filter(|pin| pin.db_type.eq_ignore_ascii_case("DICT"))
+        {
+            let dbnum = pin.dbnum as u32;
+            let digest = if let Some(digest) = zero_session_digests.get(&dbnum) {
+                digest.clone()
+            } else if let Some(digest) = dict_identities.get(&dbnum) {
+                digest.clone()
+            } else {
+                crate::data_interface::frozen_source::model_file_identity(&pin.file, None)?
+            };
+            dict_targets.insert(
+                dbnum,
+                ModelFileTarget {
+                    dbnum,
+                    db_type: pin.db_type.clone(),
+                    file: plain_file_path(&pin.file),
+                    session: 0,
+                    digest,
+                },
+            );
+        }
+        Ok(Self {
+            base_pins,
+            base_locator,
+            template_attlib_digest,
+            generator_fingerprint,
+            tessellation_profile,
+            cata_targets,
+            dict_targets,
+        })
+    }
+
+    pub(crate) fn target_hash(
+        &self,
+        source: &crate::data_interface::frozen_source::FrozenSource,
+        source_token: &str,
+    ) -> anyhow::Result<String> {
+        let dbnum = source.dbnum() as u32;
+        let design_pin = self
+            .base_pins
+            .iter()
+            .find(|pin| pin.dbnum == source.dbnum())
+            .with_context(|| format!("current MDB has no source file for dbnum {dbnum}"))?;
+        anyhow::ensure!(
+            design_pin.db_type.eq_ignore_ascii_case(source.db_type()),
+            "frozen source type {} differs from MDB pin {}",
+            source.db_type(),
+            design_pin.db_type
+        );
+        let (project, _) = self
+            .base_locator
+            .file_of(dbnum)
+            .context("frozen dependency is no longer in MDB")?;
+        let design = ModelFileTarget {
+            dbnum,
+            db_type: design_pin.db_type.clone(),
+            file: plain_file_path(source.path()),
+            session: source.target_sesno(),
+            digest: hex::encode(Sha256::digest(source_token.as_bytes())),
+        };
+        let mut catalogue = self.cata_targets.clone();
+        for (dbnum, target) in &self.dict_targets {
+            catalogue.insert(*dbnum, target.clone());
+        }
+        let target = ModelTarget {
+            project,
+            design,
+            catalogue: catalogue.into_values().collect(),
+            template_attlib_digest: self.template_attlib_digest.clone(),
+            generator_fingerprint: self.generator_fingerprint.clone(),
+            tessellation_profile: self.tessellation_profile.clone(),
+        };
+        Ok(hex::encode(Sha256::digest(serde_json::to_vec(&Some(
+            target,
+        ))?)))
+    }
+}
+
+/// Shared round-level verified initialization inventory: verifies shared
+/// dependencies (`CATA`/`DICT`/non-DESI) once concurrently and lets each
+/// missing-cache room file construct an [`E3dModelService`] without reopening
+/// all dependencies per file.
+pub(crate) struct VerifiedInitializationInventory {
+    uda: Option<Arc<e3d_io::uda_catalog::UdaCatalog>>,
+    base_pins: Vec<DbPin>,
+    base_locator: InMemoryCataLocator,
+    mdb_dbnums: MdbMemberDbnums,
+    mesh_dir: PathBuf,
+    dependencies: Vec<String>,
+    verified_deps: HashMap<String, (crate::data_interface::frozen_source::FrozenSource, String)>,
+}
+
+impl VerifiedInitializationInventory {
+    pub(crate) async fn prepare(dependencies: &[String]) -> anyhow::Result<Self> {
+        use crate::data_interface::frozen_source::FrozenSource;
+        let mut unique_tokens = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for token in dependencies {
+            if seen.insert(token.clone()) {
+                unique_tokens.push(token.clone());
+            }
+        }
+        let verify_tasks = unique_tokens.into_iter().map(|token| {
+            crate::data_interface::increment_manager::remote_io(move || {
+                let frozen = FrozenSource::from_commit_token_json(&token)?.reopen_verified()?;
+                let digest = hex::encode(Sha256::digest(frozen.commit_token_json()?.as_bytes()));
+                Ok::<_, anyhow::Error>((token, frozen, digest))
+            })
+        });
+        let (verified_list, base_service) = futures::future::try_join(
+            futures::future::try_join_all(verify_tasks),
+            E3dModelService::from_current(),
+        )
+        .await?;
+        let verified_deps = verified_list
+            .into_iter()
+            .map(|(token, frozen, digest)| (token, (frozen, digest)))
+            .collect();
+        Ok(Self {
+            uda: base_service.uda,
+            base_pins: base_service.pins,
+            base_locator: base_service.locator,
+            mdb_dbnums: base_service.mdb_dbnums,
+            mesh_dir: base_service.mesh_dir,
+            dependencies: dependencies.to_vec(),
+            verified_deps,
+        })
+    }
+
+    pub(crate) async fn service_for_source(
+        &self,
+        source: &crate::data_interface::frozen_source::FrozenSource,
+    ) -> anyhow::Result<E3dModelService> {
+        let source_token = source.commit_token_json()?;
+        let verified_source = match self.verified_deps.get(&source_token) {
+            Some((verified, _)) => verified.clone(),
+            None => {
+                let owned = source.clone();
+                crate::data_interface::increment_manager::remote_io(move || owned.reopen_verified())
+                    .await?
+            }
+        };
+        let schema = tokio::task::spawn_blocking(DirectSchema::open_from_env)
+            .await
+            .context("DirectSchema::open_from_env task failed")??;
+        let mut service = E3dModelService {
+            schema,
+            pins: self.base_pins.clone(),
+            locator: self.base_locator.clone(),
+            project_files: Arc::new(HashMap::new()),
+            mdb_dbnums: self.mdb_dbnums.clone(),
+            dependency_sessions: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            peer_sessions: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            mesh_dir: self.mesh_dir.clone(),
+            generation_identity: None,
+            frozen_file_digests: BTreeMap::new(),
+            uda: self.uda.clone(),
+        };
+        E3dModelService::apply_frozen_source_pin(&mut service, &verified_source)?;
+        let mut verified_map = self.verified_deps.clone();
+        verified_map
+            .entry(source_token.clone())
+            .or_insert_with(|| {
+                let digest = hex::encode(Sha256::digest(source_token.as_bytes()));
+                (verified_source.clone(), digest)
+            });
+        E3dModelService::apply_initialization_dependencies(
+            service,
+            &verified_source,
+            &source_token,
+            &self.dependencies,
+            &verified_map,
+        )
     }
 }
 
@@ -3755,9 +4656,103 @@ fn current_uda_catalog() -> Option<Arc<e3d_io::uda_catalog::UdaCatalog>> {
     }
 }
 
-fn current_mdb_source_inventory()
--> anyhow::Result<(Vec<DbPin>, InMemoryCataLocator, ProjectDbFiles)> {
-    let option = aios_core::get_db_option();
+/// 当前 MDB 的成员库号全集，给 [`E3dDbResolver`] 判断「引用指到的库在不在 MDB 里」。
+///
+/// 成员 = CURD 声明的库——**有没有绑到文件都算**，声明了没文件是部署问题，不是「不在 MDB 里」——加上已收下的
+/// 补充成员（ADR-095），再加上 `extra_element_dbnums` 配置里写的每一个号：写了却没收下（没文件、类型不对）
+/// 同样是配置问题。
+///
+/// `None` = 说不出全集：声明里有条目没能落成成员（[`mdb_membership::MdbMembership::declaration_complete`]），
+/// 清单可能少库，「不在清单里」就不等于「不在 MDB 里」。这时一律按不知道处理，引用到解析不出的库照旧报错。
+fn mdb_member_dbnums(
+    membership: &mdb_membership::MdbMembership,
+    configured_extras: &[u32],
+) -> MdbMemberDbnums {
+    membership.declaration_complete().then(|| {
+        Arc::new(
+            membership
+                .model_databases()
+                .map(|db| db.dbnum)
+                .chain(configured_extras.iter().copied())
+                .collect(),
+        )
+    })
+}
+
+static SHADOWED_HEADER_CACHE: once_cell::sync::Lazy<
+    dashmap::DashMap<
+        PathBuf,
+        (
+            u64,
+            Option<std::time::SystemTime>,
+            Option<crate::data_interface::db_file_header::DbFileHeader>,
+        ),
+    >,
+> = once_cell::sync::Lazy::new(dashmap::DashMap::new);
+
+fn shadowed_header_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::env::var("AIOS_REMOTE_IO_PERMITS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(16)
+            .clamp(1, 32);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|index| format!("shadowed-hdr-{index}"))
+            .build()
+            .expect("build shadowed header thread pool")
+    })
+}
+
+fn read_shadowed_header_cached_with_hit(
+    shadowed: &Path,
+) -> (
+    Option<crate::data_interface::db_file_header::DbFileHeader>,
+    bool,
+) {
+    let Ok(meta) = std::fs::metadata(shadowed) else {
+        SHADOWED_HEADER_CACHE.remove(shadowed);
+        return (None, false);
+    };
+    let len = meta.len();
+    let modified = meta.modified().ok();
+    if let Some(hit) = SHADOWED_HEADER_CACHE.get(shadowed)
+        && hit.0 == len
+        && hit.1 == modified
+    {
+        return (hit.2.clone(), true);
+    }
+    let header = crate::data_interface::db_file_header::DbFileHeader::read(shadowed).ok();
+    SHADOWED_HEADER_CACHE.insert(shadowed.to_path_buf(), (len, modified, header.clone()));
+    (header, false)
+}
+
+fn read_shadowed_headers_parallel(
+    paths: &[PathBuf],
+) -> HashMap<PathBuf, Option<crate::data_interface::db_file_header::DbFileHeader>> {
+    if paths.is_empty() {
+        return HashMap::new();
+    }
+    use rayon::prelude::*;
+    shadowed_header_pool().install(|| {
+        paths
+            .par_iter()
+            .map(|path| (path.clone(), read_shadowed_header_cached_with_hit(path).0))
+            .collect()
+    })
+}
+
+fn build_base_mdb_sources_from_membership(
+    option: &aios_core::options::DbOption,
+) -> anyhow::Result<(
+    Vec<DbPin>,
+    HashMap<u32, (String, String, PathBuf)>,
+    HashMap<(String, u32), ProjectDbFile>,
+    MdbMemberDbnums,
+    Arc<mdb_membership::MdbMembership>,
+)> {
     let project = option.project_name.clone();
     let mdb = option.mdb_name.clone();
     let membership = mdb_membership::get(&project, &mdb)
@@ -3765,15 +4760,19 @@ fn current_mdb_source_inventory()
         .unwrap_or_else(|| {
             mdb_membership::resolve(option, &project, &mdb).map(std::sync::Arc::new)
         })?;
-    // 与上面成员清单的 `get()` 同一口径：拿最近一次权威解析（startup / SYST 刷新 /
-    // 重挂 / 兜底都会刷新 `latest` 缓存）的监控目录计划。这里不是重做时刻，
-    // `plan_watch_dirs` 会把搜索根真扫一遍——探针路径上每任务一次的远程 IO。
-    let watch_dirs = crate::data_interface::mdb_closure::latest_for(option).watch_dir_plan();
-    crate::data_interface::project_paths::record_watch_dir_owners(&watch_dirs);
+    // 成员清单与下面的文件清单出自同一份 membership：两边不会一个新一个旧。
+    let mdb_dbnums = mdb_member_dbnums(&membership, &crate::options::extra_element_dbnums());
+    if mdb_dbnums.is_none() {
+        log::warn!(
+            "MDB {mdb} 的声明没读全（有条目没能落成成员），分不出哪些库号不在 MDB 里：\
+             模型生成里引用到解析不出的库照旧一律报错"
+        );
+    }
     let mut files = HashMap::new();
     let mut project_files = HashMap::new();
     let mut pins = Vec::new();
-    for item in membership.databases() {
+    // 补充成员（ADR-095）与 CURD 声明同一口径进模型面：解根、钉文件、开库都认它。
+    for item in membership.model_databases() {
         let Some(path) = item.path.clone() else {
             continue;
         };
@@ -3788,27 +4787,6 @@ fn current_mdb_source_inventory()
                 project: source_project.clone(),
                 path: path.clone(),
             });
-        for shadowed in &item.shadowed {
-            let Ok(header) = crate::data_interface::db_file_header::DbFileHeader::read(shadowed)
-            else {
-                continue;
-            };
-            if header.dbnum != item.dbnum as i32 || !header.db_type.eq_ignore_ascii_case(db_type) {
-                continue;
-            }
-            let Some(shadowed_project) =
-                crate::data_interface::project_paths::project_of_path(shadowed)
-            else {
-                continue;
-            };
-            project_files
-                .entry(project_db_key(&shadowed_project, item.dbnum))
-                .or_insert_with(|| ProjectDbFile {
-                    db_type: header.db_type,
-                    project: shadowed_project,
-                    path: shadowed.clone(),
-                });
-        }
         files.insert(
             item.dbnum,
             (db_type.to_string(), source_project, path.clone()),
@@ -3820,28 +4798,151 @@ fn current_mdb_source_inventory()
             sesno: None,
         });
     }
+    Ok((pins, files, project_files, mdb_dbnums, membership))
+}
+
+fn build_base_mdb_sources(
+    option: &aios_core::options::DbOption,
+) -> anyhow::Result<(
+    Vec<DbPin>,
+    HashMap<u32, (String, String, PathBuf)>,
+    HashMap<(String, u32), ProjectDbFile>,
+    MdbMemberDbnums,
+    Arc<mdb_membership::MdbMembership>,
+)> {
+    let watch_dirs = crate::data_interface::mdb_closure::latest_for(option).watch_dir_plan();
+    crate::data_interface::project_paths::record_watch_dir_owners(&watch_dirs);
+    build_base_mdb_sources_from_membership(option)
+}
+
+fn merge_shadowed_project_files(
+    project_files: &mut HashMap<(String, u32), ProjectDbFile>,
+    membership: &mdb_membership::MdbMembership,
+    shadowed_headers: &HashMap<PathBuf, Option<crate::data_interface::db_file_header::DbFileHeader>>,
+    mut project_of: impl FnMut(&Path) -> Option<String>,
+) {
+    for item in membership.model_databases() {
+        if item.path.is_none() {
+            continue;
+        }
+        let Some(db_type) = styp_name(item.styp) else {
+            continue;
+        };
+        for shadowed in &item.shadowed {
+            let Some(Some(header)) = shadowed_headers.get(shadowed) else {
+                continue;
+            };
+            if header.dbnum != item.dbnum as i32 || !header.db_type.eq_ignore_ascii_case(db_type) {
+                continue;
+            }
+            let Some(shadowed_project) = project_of(shadowed) else {
+                continue;
+            };
+            project_files
+                .entry(project_db_key(&shadowed_project, item.dbnum))
+                .or_insert_with(|| ProjectDbFile {
+                    db_type: header.db_type.clone(),
+                    project: shadowed_project,
+                    path: shadowed.clone(),
+                });
+        }
+    }
+}
+
+fn current_mdb_source_inventory() -> anyhow::Result<(
+    Vec<DbPin>,
+    InMemoryCataLocator,
+    ProjectDbFiles,
+    MdbMemberDbnums,
+)> {
+    let option = aios_core::get_db_option();
+    // 与下面成员清单的 `get()` 同一口径：拿最近一次权威解析（startup / SYST 刷新 /
+    // 重挂 / 兜底都会刷新 `latest` 缓存）的监控目录计划。这里不是重做时刻，
+    // `plan_watch_dirs` 会把搜索根真扫一遍——探针路径上每任务一次的远程 IO。
+    let watch_dirs = crate::data_interface::mdb_closure::latest_for(option).watch_dir_plan();
+    crate::data_interface::project_paths::record_watch_dir_owners(&watch_dirs);
+    let (pins, files, mut project_files, mdb_dbnums, membership) =
+        build_base_mdb_sources_from_membership(option)?;
+
+    let mut seen_shadowed = std::collections::HashSet::new();
+    let unique_shadowed: Vec<PathBuf> = membership
+        .model_databases()
+        .filter(|item| item.path.is_some() && styp_name(item.styp).is_some())
+        .flat_map(|item| item.shadowed.iter())
+        .filter(|path| seen_shadowed.insert((*path).clone()))
+        .cloned()
+        .collect();
+    let shadowed_headers = read_shadowed_headers_parallel(&unique_shadowed);
+    merge_shadowed_project_files(
+        &mut project_files,
+        &membership,
+        &shadowed_headers,
+        crate::data_interface::project_paths::project_of_path,
+    );
+
     Ok((
         pins,
         InMemoryCataLocator::from_parts(HashMap::new(), files),
         Arc::new(project_files),
+        mdb_dbnums,
     ))
 }
 
 pub(crate) fn current_mdb_sources() -> anyhow::Result<(Vec<DbPin>, InMemoryCataLocator)> {
-    let (pins, locator, _) = current_mdb_source_inventory()?;
-    Ok((pins, locator))
+    let (pins, files, _, _, _) = build_base_mdb_sources(aios_core::get_db_option())?;
+    Ok((pins, InMemoryCataLocator::from_parts(HashMap::new(), files)))
 }
 
 /// [`E3dModelService::design_sources`] 的纯核：MDB 的设计成员，各带生成此刻读的会话
 /// （`session` 即 `source_session`：钉住的照钉、没钉的问文件最新）；问不出的交 `None`，不中断。
 fn design_members(
     pins: &[DbPin],
-    mut session: impl FnMut(&DbPin) -> anyhow::Result<u32>,
+    session: impl Fn(&DbPin) -> anyhow::Result<u32> + Sync,
 ) -> Vec<(u32, PathBuf, Option<u32>)> {
-    pins.iter()
+    // 会话解析要逐成员开库文件问最新会话：远端共享上一轮实测 ~2s/成员串行。
+    // `par_iter` 的 collect 保持 pins 顺序，产物与串行版逐字一致。
+    //
+    // 问不出的成员交 `None`（调用方按「文件最新」自己开，开不了再记 `unreadable_dbs`），
+    // 但**必须点名**：过去这里 `.ok()` 把原因整个丢掉，现场只看得见「这个库没参与反查」，
+    // 看不出是文件被占、不在盘上还是会话头读挂（GitHub #159）。每个失败成员报一次，
+    // 同一库同一条原因只报一次（逐库循环里会反复进来）。
+    use rayon::prelude::*;
+    pins.par_iter()
         .filter(|pin| pin.db_type.eq_ignore_ascii_case("DESI"))
-        .map(|pin| (pin.dbnum as u32, pin.file.clone(), session(pin).ok()))
+        .map(|pin| {
+            let resolved = session(pin);
+            if let Err(error) = &resolved {
+                warn_design_member_session_once(pin.dbnum as u32, &pin.file, error);
+            }
+            (pin.dbnum as u32, pin.file.clone(), resolved.ok())
+        })
         .collect()
+}
+
+/// `design_members` 里某个成员问不出会话时的告警，按 `(dbnum, 文件)` 去重。
+///
+/// `log::warn!` + `eprintln!` 双打：只有 log 的话现场控制台看不见（与
+/// [`crate::data_interface::project_paths::warn_unattributed_once`] 同一条纪律）。
+fn warn_design_member_session_once(dbnum: u32, file: &Path, error: &anyhow::Error) {
+    static WARNED: OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    let warned = WARNED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let Ok(mut warned) = warned.lock() else {
+        return;
+    };
+    let key = format!(
+        "{dbnum}:{}",
+        crate::data_interface::project_paths::path_key(file)
+    );
+    if !warned.insert(key) {
+        return;
+    }
+    let msg = format!(
+        "警告：dbnum={dbnum} 的库文件问不出最新会话（{}）: {error:#}——这个库不参与本次反查，\
+         它的引用者可能被漏掉（同库同一条只报一次）",
+        file.display()
+    );
+    log::warn!("{msg}");
+    eprintln!("{msg}");
 }
 
 /// 目录文件的选法（GitHub #47）：生成读哪一份、MDB 声明的是哪一份。与 [`E3dDbResolver`] 同一张 locator、
@@ -3857,7 +4958,7 @@ pub(crate) struct CatalogueFileChoice {
 
 impl CatalogueFileChoice {
     pub(crate) fn current() -> anyhow::Result<Self> {
-        let (_, locator, project_files) = current_mdb_source_inventory()?;
+        let (_, locator, project_files, _) = current_mdb_source_inventory()?;
         Ok(Self {
             locator,
             project_files,
@@ -4023,13 +5124,8 @@ fn compute_snapshot_source(
         .into());
     }
     let mut cache = CatalogueMeshCache::default();
-    let snapshot = generate_snapshot_from_set_with_hooks(
-        &input.set,
-        &input.index,
-        root,
-        &mut cache,
-        hooks,
-    )?;
+    let snapshot =
+        generate_snapshot_from_set_with_hooks(&input.set, &input.index, root, &mut cache, hooks)?;
     if !snapshot.report.failed.is_empty()
         && matches!(failure_policy, GeometryFailurePolicy::Required)
     {
@@ -4412,6 +5508,16 @@ pub(crate) fn republish_roots_by_unit_delta_on(
     let mut report = UnitPublishReport::default();
     let mut commits = Vec::new();
     let mut landing = Vec::new();
+    crate::fast_model::durable_root_hydrate::install_armed(
+        store,
+        mesh_dir,
+        &republish_specs(
+            units
+                .iter()
+                .map(|unit| (unit.root_refno.as_str(), unit.source_start_sesno)),
+            target_sesno,
+        ),
+    );
     for unit in units {
         let root_refno = &unit.root_refno;
         let root = match parse_refno(root_refno) {
@@ -4423,12 +5529,20 @@ pub(crate) fn republish_roots_by_unit_delta_on(
                 continue;
             }
         };
+        if crate::data_interface::model_refresh::generation_failure_injected(root_refno) {
+            report.fallbacks.push((
+                root_refno.clone(),
+                "injected generation failure; falling back to regen".into(),
+            ));
+            continue;
+        }
         // 前置：投影完整（记录数与回执相符、mesh 文件都在）且有旧回执可对。残缺的根没有「S 上的
         // 全集」可叠——`IncompleteRoot::Discard` 在 `Partial` 下不成立（D2），由整根回退顶上（D8）。
         if !store.root_projection_complete(ProjectionScope::Current, root, mesh_dir) {
-            report
-                .fallbacks
-                .push((root_refno.clone(), "projection incomplete".into()));
+            report.fallbacks.push((
+                root_refno.clone(),
+                crate::fast_model::durable_root_hydrate::incomplete_reason(root),
+            ));
             continue;
         }
         let Some(old_receipt) = store.receipt(ProjectionScope::Current, root) else {
@@ -4984,48 +6098,6 @@ fn persisted_world_transform(
     }
 }
 
-/// Remove every projected e3d-model geometry owned by one generation root,
-/// and retire that root's overlay receipt in the same outcome.
-///
-/// Derived geometry (implied tubes) lives under the root's ancestor index, so
-/// it is dropped with the rest of the root. Shared content-addressed `.mesh`
-/// files are not deleted; the durable rows are removed by the caller's
-/// tombstone (`render_spooled_scope_deletion`).
-///
-/// Record removals still go through [`apply_geometry_delta`] so a durable
-/// write-behind sees the deletion. That commit does not replace the resident
-/// receipt. Leaving the receipt in place makes `/model/records` fail with
-/// `memory overlay root … is incomplete: receipt expects N, store has 0`.
-/// The second delete then finds no records and would return `deleted` while
-/// that receipt stays. Retiring the receipt even when the store is already
-/// empty closes that hole.
-pub async fn delete_persisted_geometry_root(root: RefNo) -> anyhow::Result<usize> {
-    let store = ModelMemoryStore::global();
-    let mut by_dbnum = BTreeMap::<u32, Vec<GeometryId>>::new();
-    for record in store.records_of_root(ProjectionScope::Current, root) {
-        by_dbnum
-            .entry(record.dbnum)
-            .or_default()
-            .push(record.geometry_id);
-    }
-
-    let mut removed = 0;
-    for (dbnum, geometry_ids) in by_dbnum {
-        removed += apply_geometry_delta(
-            dbnum,
-            0,
-            Vec::new(),
-            geometry_ids,
-            &BTreeMap::new(),
-            Path::new("."),
-        )
-        .await?
-        .removed;
-    }
-    store.retire_deleted_root(ProjectionScope::Current, root);
-    Ok(removed)
-}
-
 /// Full generation must never regress the projection. With the source pinned to
 /// the file's latest session this only trips when the file itself was rolled
 /// back or replaced, which is a file anomaly, not a window to skip.
@@ -5155,12 +6227,24 @@ pub(crate) fn f32_values<const N: usize>(values: [f32; N]) -> Value {
     Value::Array(values.into_iter().map(f32_value).collect())
 }
 
-pub(crate) fn transform_value(matrix: DMat4) -> Value {
+/// 一个 f64 变换落库的那份 f32 `Transform`：f64 里分解、各分量折成 f32。[`transform_value`] 把它写进库，
+/// 整库重算 / 从零初始化读回来的就是它；房间判定的「网格 → 世界」（`room_model::projected_mesh_to_world`）也从
+/// 它合成——烘焙时、投影记录、库行回读三条路的判定点靠这一处定义逐位相同。
+pub(crate) fn persisted_transform(matrix: DMat4) -> bevy_transform::components::Transform {
     let (scale, rotation, translation) = matrix.to_scale_rotation_translation();
+    bevy_transform::components::Transform {
+        translation: translation.as_vec3(),
+        rotation: rotation.as_quat(),
+        scale: scale.as_vec3(),
+    }
+}
+
+pub(crate) fn transform_value(matrix: DMat4) -> Value {
+    let transform = persisted_transform(matrix);
     json!({
-        "translation": f32_values([translation.x as f32, translation.y as f32, translation.z as f32]),
-        "rotation": f32_values([rotation.x as f32, rotation.y as f32, rotation.z as f32, rotation.w as f32]),
-        "scale": f32_values([scale.x as f32, scale.y as f32, scale.z as f32])
+        "translation": f32_values(transform.translation.to_array()),
+        "rotation": f32_values(transform.rotation.to_array()),
+        "scale": f32_values(transform.scale.to_array())
     })
 }
 
@@ -5173,6 +6257,84 @@ mod tests {
     use super::*;
     use crate::fast_model::model_memory_store::packed_refno;
     use std::collections::HashMap;
+
+    /// GitHub #159：`build_set` 的开库必须跑在专用池里，不占 rayon 全局池。
+    ///
+    /// 全局池上的 `into_par_iter` 会与生成、模型面其它 rayon 任务抢线程：一次窗口规划
+    /// 把 ~28 个远端开库摊在全局池上，整条流水线跟着被拖住。`build_topology_set` 早就
+    /// 在专用池里做了，`build_set` 漏了——两处必须同一个口径。
+    ///
+    /// 这条钉源码：真跑一次 `build_set` 要一整套 MDB 文件与 schema，代价远大于它证明的东西。
+    #[test]
+    fn build_set_opens_its_databases_on_the_dedicated_pool() {
+        let source = include_str!("e3d_model_service.rs");
+        let body = source
+            .split_once("pub(crate) fn build_set(")
+            .expect("build_set 未找到")
+            .1
+            .split_once("pub(crate) fn build_topology_set(")
+            .expect("build_set 之后应当是 build_topology_set")
+            .0;
+        let par_iter = body
+            .find("into_par_iter()")
+            .expect("开库仍是并发的");
+        let install = body
+            .find("shadowed_header_pool().install(")
+            .expect("开库必须包在专用池的 install 里");
+        assert!(
+            install < par_iter,
+            "专用池的 install 要在 into_par_iter 之前: {body}"
+        );
+        assert_eq!(
+            body.matches("shadowed_header_pool().install(").count(),
+            1,
+            "一处就够，重复包一层只是多一次上下文切换: {body}"
+        );
+    }
+
+    /// GitHub #159：成员问不出会话时不许只交 `None` 了事——现场看见的「这个库没参与反查」
+    /// 说不出原因。告警走 `warn_design_member_session_once`（`log::warn!` + `eprintln!` 双打，
+    /// 按 `(dbnum, 文件)` 去重）。
+    #[test]
+    fn an_unreadable_design_member_is_named_in_the_console() {
+        let source = include_str!("e3d_model_service.rs");
+        let body = source
+            .split_once("fn design_members(")
+            .expect("design_members 未找到")
+            .1
+            .split_once("/// `design_members` 里某个成员问不出会话时的告警")
+            .expect("design_members 边界")
+            .0;
+        assert!(
+            !body.contains("session(pin).ok()"),
+            "读失败不许被 .ok() 直接吞掉: {body}"
+        );
+        assert!(
+            body.contains("warn_design_member_session_once("),
+            "读失败要点名: {body}"
+        );
+        assert!(
+            body.contains("resolved.ok()"),
+            "仍然交 None 给调用方（反查按文件最新自己开）: {body}"
+        );
+
+        let warn = source
+            .split_once("fn warn_design_member_session_once(")
+            .expect("告警函数未找到")
+            .1
+            .split_once("\n}\n")
+            .expect("函数以 } 收口")
+            .0;
+        assert!(warn.contains("log::warn!"), "{warn}");
+        assert!(
+            warn.contains("eprintln!"),
+            "只有 log 的话现场控制台看不见: {warn}"
+        );
+        assert!(
+            warn.contains("path_key("),
+            "去重键要用字面归一的 path_key（Windows 大小写不敏感）: {warn}"
+        );
+    }
 
     /// ADR-084（内存控制计划 P3）：生成输入缓存按**库数**设上限——每库一条（同库换 sesno 替换、不算逐出），
     /// 超过上限时最久没被生成用到的库整份出，**命中也刷新**；0 = 不限；`forget_dbnum` 不计入逐出数；
@@ -5651,7 +6813,7 @@ mod tests {
             a.to_string_lossy().to_ascii_lowercase() == b.to_string_lossy().to_ascii_lowercase()
         };
         let option = aios_core::get_db_option();
-        let (pins, locator, project_files) = current_mdb_source_inventory()?;
+        let (pins, locator, project_files, _) = current_mdb_source_inventory()?;
         // 设计库按所在项目分组：生成时 `preferred_project` 就是它。
         let mut library_projects: BTreeMap<String, Vec<u32>> = BTreeMap::new();
         for pin in pins
@@ -6097,11 +7259,18 @@ mod tests {
                 record.mesh_to_world().to_cols_array(),
                 "「网格 → 世界」同一条公式: {shape}"
             );
-            assert_eq!(
-                record.mesh_to_world().to_cols_array(),
-                placed_once.to_cols_array(),
-                "本地摆放只乘一次（标准管身的已折进存下的世界变换）: {shape}"
-            );
+            // 「网格 → 世界」从落库的 f32 变换合成，与 f64 的摆放只比到 f32 精度。
+            for (got, want) in record
+                .mesh_to_world()
+                .to_cols_array()
+                .into_iter()
+                .zip(placed_once.to_cols_array())
+            {
+                assert!(
+                    (got - want).abs() <= 1e-3 * (1.0 + want.abs()),
+                    "本地摆放只乘一次（标准管身的已折进存下的世界变换）: {shape}"
+                );
+            }
         }
     }
 
@@ -10899,6 +12068,7 @@ mod tests {
                     path: contextual.clone(),
                 },
             )])),
+            mdb_dbnums: None,
             target_dbnum: 7015,
             preferred_project: Some("ACP".into()),
             template_dir: PathBuf::from(r"D:\templates"),
@@ -10909,6 +12079,134 @@ mod tests {
         assert_eq!(pin.sesno, Some(42));
         assert_eq!(pin.db_type.as_deref(), Some("CATA"));
         assert!(pin.template.ends_with("catvir.dat"));
+    }
+
+    /// e3d-model #45 的服务端一半：引用指到的库在不在 MDB 里，由 resolver 按成员清单答给 `DbSet`。
+    ///
+    /// 口径照 SLYK 那 15 只 NOZZ 摆：设计库 5107，目录库 4360 在 MDB 里且有文件，6009 声明了却没绑到文件，
+    /// 4350 不在成员清单里（那 15 只的 `CATR` 第二跳就落在它上面）。
+    ///
+    /// - 4350：清单读全了、里面没有它 → 在 MDB 之外，e3d-model 记目录链断；
+    /// - 6009：是成员、只是没读到 → 不算在外面，引用照旧报「库没注册」（部署问题，不能悄悄少画）；
+    /// - 清单说不全（`None`）→ 哪个号都不敢说在外面；
+    /// - 经 `DbSet` 问到的就是这个答案（e3d-model 只问 `DbSet::outside_mdb`），读元素的报错本身不变。
+    #[test]
+    fn a_db_outside_the_mdb_member_list_is_outside_and_a_member_without_a_file_is_not() {
+        let locator = || {
+            InMemoryCataLocator::from_parts(
+                HashMap::new(),
+                HashMap::from([
+                    (
+                        5107,
+                        (
+                            "DESI".into(),
+                            "SLYK".into(),
+                            PathBuf::from(r"D:\selected\SLYK\acw5107_0001"),
+                        ),
+                    ),
+                    (
+                        4360,
+                        (
+                            "CATA".into(),
+                            "SLYK".into(),
+                            PathBuf::from(r"D:\selected\SLYK\acw4360_0001"),
+                        ),
+                    ),
+                ]),
+            )
+        };
+        let resolver = |mdb_dbnums: MdbMemberDbnums| E3dDbResolver {
+            locator: locator(),
+            project_files: Arc::new(HashMap::new()),
+            mdb_dbnums,
+            target_dbnum: 5107,
+            preferred_project: Some("SLYK".into()),
+            template_dir: PathBuf::from(r"D:\templates"),
+            sessions: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+        };
+        let members = || Some(Arc::new(BTreeSet::from([4360, 5107, 6009])));
+
+        let known = resolver(members());
+        assert!(known.outside_mdb(4350), "成员清单里没有 4350");
+        assert!(
+            !known.outside_mdb(6009),
+            "6009 是成员、只是没绑到文件：部署问题，不许算成 MDB 之外"
+        );
+        assert!(!known.outside_mdb(4360), "成员，文件也在");
+        assert!(!known.outside_mdb(5107));
+
+        let unknown = resolver(None);
+        for dbnum in [4350, 4360, 5107, 6009] {
+            assert!(
+                !unknown.outside_mdb(dbnum),
+                "成员清单说不全时 {dbnum} 不许算成 MDB 之外"
+            );
+        }
+
+        // 定位器认得的库号，哪怕成员清单里漏了它，也不算在外面：给得出文件就谈不上读不到。
+        let stale = resolver(Some(Arc::new(BTreeSet::from([5107]))));
+        assert!(!stale.outside_mdb(4360));
+        assert!(stale.outside_mdb(4350));
+
+        // e3d-model 问的是 `DbSet`：它把 resolver 的回答原样转述；读 4350 里的元素仍是「库没注册」。
+        let set = Arc::new(DbSet::with_resolver(
+            Arc::new(e3d_attlib::AttlibData::default()),
+            Box::new(known),
+        ));
+        assert!(set.outside_mdb(4350));
+        assert!(!set.outside_mdb(6009));
+        let error = set
+            .element(RefNo::new(20_734, 11_826))
+            .element_type()
+            .expect_err("4350 没有文件");
+        assert!(
+            matches!(
+                error,
+                e3d_io::db_element::DbElementError::DbNotRegistered { dbno: 4350 }
+            ),
+            "{error}"
+        );
+    }
+
+    /// 成员清单从 MDB 声明来：声明了没绑到文件的库照样是成员，`extra_element_dbnums` 里写的每一个号也是
+    /// （写了却没收下是配置问题）；声明里有条目没解出来，清单就说不全——交 `None`，不拿残缺的清单去判。
+    #[test]
+    fn the_member_list_keeps_unbound_declarations_and_refuses_an_incomplete_declaration() {
+        use crate::data_interface::mdb_membership::{
+            CATA_STYP, DESI_STYP, MdbDatabase, MdbMembership,
+        };
+        let db = |dbnum: u32, styp: i64, on_disk: bool| MdbDatabase {
+            dbnum,
+            styp,
+            proj: 0,
+            declared_project_code: None,
+            name: format!("*SLYK/{dbnum}"),
+            path: on_disk.then(|| PathBuf::from(format!(r"D:\selected\SLYK\acw{dbnum}_0001"))),
+            project: on_disk.then(|| "SLYK".to_string()),
+            shadowed: Vec::new(),
+        };
+        let membership = MdbMembership::test_with_databases(
+            "SLYK",
+            "/SLYK",
+            vec![
+                db(5107, DESI_STYP, true),
+                db(4360, CATA_STYP, true),
+                db(6009, CATA_STYP, false),
+            ],
+        );
+        let members = mdb_member_dbnums(&membership, &[251_049]).expect("声明读全了");
+        assert_eq!(
+            members.iter().copied().collect::<Vec<_>>(),
+            vec![4360, 5107, 6009, 251_049],
+            "声明了没文件的 6009、配置里写的 251049 都是成员"
+        );
+        assert!(!members.contains(&4350));
+
+        assert_eq!(
+            mdb_member_dbnums(&membership.test_with_undecoded(1), &[]),
+            None,
+            "声明里有一条没解出来：清单不全，不给"
+        );
     }
 
     /// GitHub #47：目录版本核对问「这个设计库读哪一份目录文件」，答案必须与 resolver 逐字相同——
@@ -10979,15 +12277,38 @@ mod tests {
             pin(7351, "CATA", None),
             pin(8002, "DESI", None),
         ];
-        let mut asked = Vec::new();
+        let asked = std::sync::Mutex::new(Vec::new());
+        let failures = std::sync::Mutex::new(Vec::new());
         let members = design_members(&pins, |pin| {
-            asked.push(pin.dbnum);
+            asked
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(pin.dbnum);
             match (pin.sesno, pin.dbnum) {
                 (Some(sesno), _) => Ok(sesno),
                 (None, 8000) => Ok(42),
-                (None, dbnum) => anyhow::bail!("dbnum {dbnum} 的库文件被占用"),
+                (None, dbnum) => {
+                    failures
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(dbnum);
+                    anyhow::bail!("dbnum {dbnum} 的库文件被占用")
+                }
             }
         });
+        // GitHub #159：失败要被点名，不能只交一个 `None` 了事——现场看见的「这个库没参与反查」
+        // 说不出原因。真正的告警在 `warn_design_member_session_once` 里（这里只钉它被调到）。
+        assert_eq!(
+            failures
+                .into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            vec![8002],
+            "只有问不出的那一个成员记失败"
+        );
+        let mut asked = asked
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        asked.sort_unstable();
         assert_eq!(asked, vec![8000, 8001, 8002], "只问设计成员");
         assert_eq!(
             members,
@@ -11132,5 +12453,486 @@ mod tests {
             "the least recently used window goes first"
         );
         assert_eq!(cache.len(), WindowPlanCache::CAPACITY);
+    }
+
+    #[test]
+    fn shadowed_header_cache_hits_invalidates_and_preserves_deterministic_order() {
+        use crate::data_interface::mdb_membership::{
+            CATA_STYP, DESI_STYP, MdbDatabase, MdbMembership,
+        };
+        use std::io::Write;
+        use std::time::{Duration, SystemTime};
+
+        fn write_synth_db(
+            path: &Path,
+            dbnum: u32,
+            db_type: &str,
+            sesno: u32,
+            extra_pages: usize,
+            mtime: SystemTime,
+        ) {
+            const WORDS_PER_PAGE: usize = 64;
+            const PAGE_BYTES: usize = WORDS_PER_PAGE * 4;
+            let mut pages = vec![vec![0u8; PAGE_BYTES]; 4 + extra_pages];
+            let put = |page: &mut [u8], off: usize, v: u32| {
+                page[off..off + 4].copy_from_slice(&v.to_be_bytes());
+            };
+            put(&mut pages[0], 0x04, 2);
+            put(&mut pages[0], 0x08, dbnum);
+            put(&mut pages[0], 0x20, e3d_attlib::db1_hash(db_type));
+            put(&mut pages[0], 0x28, 1);
+            put(&mut pages[0], 0x2C, 1);
+            put(&mut pages[0], 0x30, 1);
+            put(&mut pages[0], 0x34, WORDS_PER_PAGE as u32);
+            put(&mut pages[0], 0x38, 1);
+
+            put(&mut pages[1], 0x00, 3);
+            put(&mut pages[1], 0x04, u32::MAX);
+            put(&mut pages[1], 0x0C, sesno);
+            put(&mut pages[1], 0x1C, 2);
+            put(&mut pages[1], 0x20, 1);
+
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            let mut file = std::fs::File::create(path).unwrap();
+            for page in &pages {
+                file.write_all(page).unwrap();
+            }
+            file.flush().unwrap();
+            file.set_modified(mtime).unwrap();
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut clock = SystemTime::now();
+        let primary_7000 = tmp.path().join("AMS").join("ams7000_0001");
+        let shadow_acp_first = tmp.path().join("ACP").join("acp7000_0001");
+        let shadow_acp_second = tmp.path().join("ACP").join("acp7000_0002");
+        let shadow_wrong_dbnum = tmp.path().join("ACP").join("acp7999_0001");
+        let shadow_wrong_type = tmp.path().join("SCB").join("scb7000_0001");
+        let shadow_bad = tmp.path().join("ACP").join("bad_shadow");
+        let primary_7001 = tmp.path().join("AMS").join("ams7001_0001");
+        let shadow_7001_scb = tmp.path().join("SCB").join("scb7001_0001");
+
+        write_synth_db(&primary_7000, 7000, "CATA", 10, 0, clock);
+        write_synth_db(&shadow_acp_first, 7000, "CATA", 12, 0, clock);
+        write_synth_db(&shadow_acp_second, 7000, "CATA", 11, 0, clock);
+        write_synth_db(&shadow_wrong_dbnum, 7999, "CATA", 5, 0, clock);
+        write_synth_db(&shadow_wrong_type, 7000, "DESI", 5, 0, clock);
+        std::fs::write(&shadow_bad, b"not-a-db").unwrap();
+        write_synth_db(&primary_7001, 7001, "DESI", 20, 0, clock);
+        write_synth_db(&shadow_7001_scb, 7001, "DESI", 21, 0, clock);
+
+        // First read -> miss; second read -> hit (including negative cache for invalid file).
+        let (hdr1, hit1) = read_shadowed_header_cached_with_hit(&shadow_acp_first);
+        assert!(!hit1);
+        let hdr1 = hdr1.expect("valid header");
+        assert_eq!(hdr1.dbnum, 7000);
+        assert_eq!(hdr1.db_type, "CATA");
+        assert_eq!(hdr1.latest_sesno(), 12);
+
+        let (hdr2, hit2) = read_shadowed_header_cached_with_hit(&shadow_acp_first);
+        assert!(hit2, "unchanged shadowed file must hit cache");
+        let hdr2 = hdr2.unwrap();
+        assert_eq!(
+            (hdr2.dbnum, hdr2.db_type.as_str(), hdr2.latest_sesno()),
+            (7000, "CATA", 12)
+        );
+
+        let (bad1, bad_hit1) = read_shadowed_header_cached_with_hit(&shadow_bad);
+        assert!(!bad_hit1);
+        assert!(bad1.is_none());
+        let (bad2, bad_hit2) = read_shadowed_header_cached_with_hit(&shadow_bad);
+        assert!(bad_hit2, "unchanged invalid shadowed file caches None");
+        assert!(bad2.is_none());
+
+        // Parallel read with duplicates resolves all entries accurately and preserves deterministic order.
+        let unique_paths = vec![
+            shadow_acp_first.clone(),
+            shadow_acp_second.clone(),
+            shadow_wrong_dbnum.clone(),
+            shadow_wrong_type.clone(),
+            shadow_bad.clone(),
+            shadow_7001_scb.clone(),
+        ];
+        let headers = read_shadowed_headers_parallel(&unique_paths);
+        assert_eq!(headers.len(), unique_paths.len());
+
+        let membership = MdbMembership::test_with_databases(
+            "AMS",
+            "/ALL",
+            vec![
+                MdbDatabase {
+                    dbnum: 7000,
+                    styp: CATA_STYP,
+                    proj: 0,
+                    declared_project_code: None,
+                    name: "*AMS/7000".into(),
+                    path: Some(primary_7000.clone()),
+                    project: Some("AMS".into()),
+                    shadowed: vec![
+                        shadow_wrong_dbnum.clone(),
+                        shadow_wrong_type.clone(),
+                        shadow_bad.clone(),
+                        shadow_acp_first.clone(),
+                        shadow_acp_second.clone(),
+                        shadow_acp_first.clone(),
+                    ],
+                },
+                MdbDatabase {
+                    dbnum: 7001,
+                    styp: DESI_STYP,
+                    proj: 0,
+                    declared_project_code: None,
+                    name: "*AMS/7001".into(),
+                    path: Some(primary_7001.clone()),
+                    project: Some("AMS".into()),
+                    shadowed: vec![shadow_7001_scb.clone()],
+                },
+            ],
+        );
+
+        let mut project_files = HashMap::from([
+            (
+                project_db_key("AMS", 7000),
+                ProjectDbFile {
+                    db_type: "CATA".into(),
+                    project: "AMS".into(),
+                    path: primary_7000.clone(),
+                },
+            ),
+            (
+                project_db_key("AMS", 7001),
+                ProjectDbFile {
+                    db_type: "DESI".into(),
+                    project: "AMS".into(),
+                    path: primary_7001.clone(),
+                },
+            ),
+        ]);
+        merge_shadowed_project_files(&mut project_files, &membership, &headers, |p| {
+            let s = p.to_string_lossy();
+            if s.contains("ACP") {
+                Some("ACP".into())
+            } else if s.contains("SCB") {
+                Some("SCB".into())
+            } else if s.contains("AMS") {
+                Some("AMS".into())
+            } else {
+                None
+            }
+        });
+        assert_eq!(
+            project_files.get(&project_db_key("ACP", 7000)),
+            Some(&ProjectDbFile {
+                db_type: "CATA".into(),
+                project: "ACP".into(),
+                path: shadow_acp_first.clone(),
+            }),
+            "first matching shadowed file in item.shadowed order must win"
+        );
+        assert!(
+            project_files.get(&project_db_key("SCB", 7000)).is_none(),
+            "shadowed file with mismatched db_type must be ignored"
+        );
+        assert_eq!(
+            project_files.get(&project_db_key("SCB", 7001)),
+            Some(&ProjectDbFile {
+                db_type: "DESI".into(),
+                project: "SCB".into(),
+                path: shadow_7001_scb.clone(),
+            })
+        );
+
+        // Invalidation when len changes.
+        clock += Duration::from_secs(2);
+        write_synth_db(&shadow_acp_first, 7000, "CATA", 13, 1, clock);
+        let (hdr3, hit3) = read_shadowed_header_cached_with_hit(&shadow_acp_first);
+        assert!(!hit3, "len change must invalidate shadowed header cache");
+        assert_eq!(hdr3.unwrap().latest_sesno(), 13);
+        assert!(read_shadowed_header_cached_with_hit(&shadow_acp_first).1);
+
+        // Invalidation when only modified time changes (same len).
+        clock += Duration::from_secs(2);
+        write_synth_db(&shadow_acp_first, 7000, "DESI", 14, 1, clock);
+        let (hdr4, hit4) = read_shadowed_header_cached_with_hit(&shadow_acp_first);
+        assert!(!hit4, "mtime change must invalidate shadowed header cache");
+        let hdr4 = hdr4.unwrap();
+        assert_eq!(hdr4.db_type, "DESI");
+        assert_eq!(hdr4.latest_sesno(), 14);
+        assert!(read_shadowed_header_cached_with_hit(&shadow_acp_first).1);
+
+        // Deleting file removes stale cache entry.
+        std::fs::remove_file(&shadow_acp_first).unwrap();
+        let (hdr5, hit5) = read_shadowed_header_cached_with_hit(&shadow_acp_first);
+        assert!(!hit5);
+        assert!(hdr5.is_none());
+        assert!(SHADOWED_HEADER_CACHE.get(&shadow_acp_first).is_none());
+
+        for path in unique_paths {
+            SHADOWED_HEADER_CACHE.remove(&path);
+        }
+    }
+
+    #[test]
+    fn initialization_target_planner_matches_service_hash_and_invalidates_on_dependency_change() {
+        use crate::data_interface::frozen_source::FrozenSource;
+
+        let pack = e3d_io::schema::SchemaPack::open_version(
+            &e3d_io::bundled_schema_root(),
+            "e3d31",
+        )
+        .expect("bundled e3d31 schema");
+        let template_dir = pack
+            .attlib()
+            .expect("bundled attlib")
+            .parent()
+            .expect("template dir")
+            .to_path_buf();
+        let schema = DirectSchema::open(&template_dir).expect("open bundled template dir");
+
+        let desi_source = FrozenSource::synthetic(r"C:\fixture\ams7997_0001", 7997, "DESI", 74);
+        let desi_token = desi_source.commit_token_json().unwrap();
+        let cata_source = FrozenSource::synthetic(r"C:\fixture\ams7000_0001", 7000, "CATA", 12);
+        let cata_token = cata_source.commit_token_json().unwrap();
+        // sesno=0 exercises deterministic token digest in both `model_target` and planner
+        // without requiring a physical dabacon DICT file on disk.
+        let dict_source = FrozenSource::synthetic(r"C:\fixture\ams5100_0001", 5100, "DICT", 0);
+        let dict_token = dict_source.commit_token_json().unwrap();
+
+        let files = HashMap::from([
+            (
+                7997,
+                (
+                    "DESI".to_string(),
+                    "AMS".to_string(),
+                    desi_source.path().to_path_buf(),
+                ),
+            ),
+            (
+                7000,
+                (
+                    "CATA".to_string(),
+                    "AMS".to_string(),
+                    cata_source.path().to_path_buf(),
+                ),
+            ),
+            (
+                5100,
+                (
+                    "DICT".to_string(),
+                    "AMS".to_string(),
+                    dict_source.path().to_path_buf(),
+                ),
+            ),
+        ]);
+        let base_pins = vec![
+            DbPin {
+                dbnum: 7997,
+                db_type: "DESI".into(),
+                file: desi_source.path().to_path_buf(),
+                sesno: None,
+            },
+            DbPin {
+                dbnum: 5100,
+                db_type: "DICT".into(),
+                file: dict_source.path().to_path_buf(),
+                sesno: None,
+            },
+        ];
+
+        let dependencies = vec![cata_token.clone(), dict_token.clone()];
+        let mut verified_map = HashMap::new();
+        for (token, frozen) in [
+            (&desi_token, &desi_source),
+            (&cata_token, &cata_source),
+            (&dict_token, &dict_source),
+        ] {
+            let digest = hex::encode(Sha256::digest(frozen.commit_token_json().unwrap().as_bytes()));
+            verified_map.insert(token.clone(), (frozen.clone(), digest));
+        }
+        let mut service = E3dModelService {
+            schema,
+            pins: base_pins.clone(),
+            locator: InMemoryCataLocator::from_parts(HashMap::new(), files.clone()),
+            project_files: Arc::new(HashMap::new()),
+            mdb_dbnums: None,
+            dependency_sessions: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            peer_sessions: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            mesh_dir: std::env::temp_dir(),
+            generation_identity: None,
+            frozen_file_digests: BTreeMap::new(),
+            uda: None,
+        };
+        E3dModelService::apply_frozen_source_pin(&mut service, &desi_source).unwrap();
+        let service = E3dModelService::apply_initialization_dependencies(
+            service,
+            &desi_source,
+            &desi_token,
+            &dependencies,
+            &verified_map,
+        )
+        .unwrap();
+        let service_hash = service.initialization_target_hash(7997, 74).unwrap();
+
+        let planner = InitializationTargetPlanner::from_parts(
+            base_pins.clone(),
+            InMemoryCataLocator::from_parts(HashMap::new(), files.clone()),
+            &template_dir,
+            &dependencies,
+            &HashMap::new(),
+        )
+        .unwrap();
+        let planner_hash = planner.target_hash(&desi_source, &desi_token).unwrap();
+        assert_eq!(
+            planner_hash, service_hash,
+            "lightweight planner must match E3dModelService::initialization_target_hash bit-for-bit"
+        );
+
+        let cata_v2 = FrozenSource::synthetic(r"C:\fixture\ams7000_0001", 7000, "CATA", 13);
+        let cata_v2_token = cata_v2.commit_token_json().unwrap();
+        let planner_cata_v2 = InitializationTargetPlanner::from_parts(
+            base_pins.clone(),
+            InMemoryCataLocator::from_parts(HashMap::new(), files.clone()),
+            &template_dir,
+            &[cata_v2_token, dict_token],
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_ne!(
+            planner_cata_v2.target_hash(&desi_source, &desi_token).unwrap(),
+            service_hash,
+            "CATA dependency change must invalidate initialization_target_hash"
+        );
+
+        let planner_dict_v2 = InitializationTargetPlanner::from_parts(
+            base_pins,
+            InMemoryCataLocator::from_parts(HashMap::new(), files),
+            &template_dir,
+            &[cata_token],
+            &HashMap::from([(5100, "dict-identity-v2".to_string())]),
+        )
+        .unwrap();
+        assert_ne!(
+            planner_dict_v2.target_hash(&desi_source, &desi_token).unwrap(),
+            service_hash,
+            "DICT identity change must invalidate initialization_target_hash"
+        );
+    }
+
+    #[test]
+    fn dependency_sessions_match_current_detects_moved_or_unreadable_catalogue() {
+        let sessions: DependencySessions = Arc::new(std::sync::Mutex::new(BTreeMap::from([
+            ((8000, 5052), 192),
+            ((8000, 7000), 274),
+        ])));
+        assert!(dependency_sessions_match_current(
+            &sessions,
+            |target, dep| match (target, dep) {
+                (8000, 5052) => Some(192),
+                (8000, 7000) => Some(274),
+                _ => None,
+            }
+        ));
+        assert!(
+            !dependency_sessions_match_current(&sessions, |target, dep| match (target, dep) {
+                (8000, 5052) => Some(193),
+                (8000, 7000) => Some(274),
+                _ => None,
+            }),
+            "CATA 5052 前移 192->193 必须把缓存 DbSet 判过期"
+        );
+        assert!(
+            !dependency_sessions_match_current(&sessions, |target, dep| match (target, dep) {
+                (8000, 5052) => None,
+                (8000, 7000) => Some(274),
+                _ => None,
+            }),
+            "依赖目录库不可读时不能继续复用旧缓存"
+        );
+        let empty: DependencySessions = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        assert!(dependency_sessions_match_current(&empty, |_, _| None));
+    }
+
+    #[test]
+    fn dbnum_lru_remove_key_and_forget_where_evict_stale_catalogue_entries_only() {
+        let mut lru: DbnumLru<DependencySessions> = DbnumLru::new();
+        let deps_8000: DependencySessions =
+            Arc::new(std::sync::Mutex::new(BTreeMap::from([((8000, 5052), 192)])));
+        let deps_7998: DependencySessions =
+            Arc::new(std::sync::Mutex::new(BTreeMap::from([((7998, 7000), 274)])));
+        let key_8000 = (8000, 1174, "ams8000_0001".to_string());
+        let key_7998 = (7998, 661, "ams7998_0001".to_string());
+        lru.insert(key_8000.clone(), deps_8000, 0);
+        lru.insert(key_7998.clone(), deps_7998, 0);
+
+        let stale = BTreeSet::from([5052]);
+        let evicted = lru.forget_where(|deps| dependency_sessions_reference_any(deps, &stale));
+        assert_eq!(evicted.len(), 1);
+        assert!(lru.get_touch(&key_8000).is_none(), "引用 5052 的 8000 缓存应被逐出");
+        assert!(lru.get_touch(&key_7998).is_some(), "未引用 5052 的 7998 缓存应保留");
+
+        assert!(lru.remove_key(&key_7998).is_some());
+        assert!(lru.remove_key(&key_7998).is_none());
+        assert_eq!(lru.dbnum_count(), 0);
+    }
+
+    #[test]
+    fn peer_sessions_match_current_detects_moved_or_unreadable_peer_desi() {
+        let peers = BTreeMap::from([(250132, 41), (250110, 36)]);
+        assert!(peer_sessions_match_current(&peers, |peer| match peer {
+            250132 => Some(41),
+            250110 => Some(36),
+            _ => None,
+        }));
+        assert!(
+            !peer_sessions_match_current(&peers, |peer| match peer {
+                250132 => Some(42),
+                250110 => Some(36),
+                _ => None,
+            }),
+            "对等管道库 250132 前移 41->42 必须把支撑库 250104 缓存 DbSet 判过期"
+        );
+        assert!(
+            !peer_sessions_match_current(&peers, |peer| match peer {
+                250132 => None,
+                250110 => Some(36),
+                _ => None,
+            }),
+            "对等设计库不可读时不能继续复用旧缓存"
+        );
+        assert!(peer_sessions_match_current(&BTreeMap::new(), |_| None));
+    }
+
+    #[test]
+    fn dbnum_lru_forget_where_evicts_entries_referencing_moved_peer_desi() {
+        let mut lru: DbnumLru<PeerSessions> = DbnumLru::new();
+        let peers_250104: PeerSessions = Arc::new(BTreeMap::from([(250132, 41)]));
+        let peers_250102: PeerSessions = Arc::new(BTreeMap::from([(250110, 36)]));
+        let key_250104 = (250104, 15, "aps250104_0001".to_string());
+        let key_250102 = (250102, 16, "aps250102_0001".to_string());
+        lru.insert(key_250104.clone(), peers_250104, 0);
+        lru.insert(key_250102.clone(), peers_250102, 0);
+
+        let evicted = lru.forget_where(|peers| peers.contains_key(&250132));
+        assert_eq!(evicted.len(), 1);
+        assert!(
+            lru.get_touch(&key_250104).is_none(),
+            "预开过 250132 的 250104 缓存应被逐出"
+        );
+        assert!(
+            lru.get_touch(&key_250102).is_some(),
+            "未预开 250132 的 250102 缓存应保留"
+        );
+    }
+
+    #[test]
+    fn generate_refs_never_discards_fresh_memory_snapshots_as_cached() {
+        let source = service_source();
+        let body = generate_refs_body(&source);
+        assert!(
+            body.contains("publication.projection_complete = memory_snapshots.is_none()"),
+            "persist_memory_batch 交付的现算 memory_snapshots 不得因同会话 ModelTarget 相等而被 cached 分支静默丢弃"
+        );
     }
 }

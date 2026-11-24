@@ -120,6 +120,9 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
     "dbnum_model_ready_roots": true,
     "model_records_batch_max_roots": 64,
     "mesh_formats": ["mesh", "glb"],
+    "mesh_batch_max_keys": 1024,
+    "mesh_batch_max_bytes": 33554432,
+    "mesh_purge_keeps_shared": true,
     "room_complete_publication_ack": true,
     "room_rebuild_executor": "memory"
   },
@@ -165,6 +168,12 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
   格式与实际路由同源公布。`room_complete_publication_ack=true` 表示 ready 根已包含 process-store
   模型行/房间边/数据库回执的完整确认；`room_rebuild_executor` 在读透形态为 `memory`，摄入形态为
   `durable`。
+  `mesh_purge_keeps_shared`（2026-11-11，GitHub #142）恒为 `true`，不是开关：这个后端清几何时不带走别的根、别的库
+  共用的东西——「重新生成模型」（`force=true`）的先删、带 `purge_meshes` 的清理模型 / 整库清理、存储架构升级清库，都不删
+  标准图元与管身按形状共用的 `inst_geo` 行，也不删还有 `geo_relate` / `tubi_relate` 边指着的 `inst_geo` 行及其 `.mesh`
+  （两道闸见 §4.5.1）。**旧后端没有这个键 = 没修**：在那样的后端上做上面任何一件事，会把别的根、别的库挂在同一行几何上的
+  `geo_relate` / `tubi_relate` 行一起删掉，而且不报错（冷读、重启之后那些支管没有管身）。客户端在发强制重新生成、
+  带 `purge_meshes` 的清理之前应当先看这一格，没有就先警告。
 - `dabacon_tags`：启动时对项目目录全部主数据库做的一次只读聚合。`latest` 按数据库
   统计最新 session tag，`history` 汇总全部保留 session；`issues` 最多 20 条，
   `issues_truncated` 说明其余数量。启动先登记 pending，实际文件扫描放进后台，
@@ -188,6 +197,21 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
 - `gen_spatial_tree` 字段已于 2026-08-07 退役：空间/房间计算恒开启，界面不再需要
   「房间增量没开」的降级文案（历史语义见 ADR-011 §8）。
 - `queue_paused`：随 §4.8 的暂停接口变化；重启后按持久化标志恢复。
+- `node_generate_ingest`（2026-11-19，Spec 041，ADR-103）：节点缺数据、经人确认带出的整库入库此刻的样子。只读进程内的
+  队列、阶段协调器与任务登记表，不碰库。老后端没有这一格。
+  `{ enabled, applicable, queue_paused, released, active, blockers, running_under_pause, note, recent }`：
+    - `enabled`：开关 `node_generate_data_ingest`（`DbOption.toml` 顶层键；环境变量 `AIOS_NODE_GENERATE_DATA_INGEST` 两个方向都压过它），
+      代码缺省关；一键部署按 `stack.toml` 的 `[init] on_node_generate` 写这一键，安装包缺省开（`stack smoke` 核对两边一致）。
+      `applicable = false` = 读透形态（数据直接读库文件、不入库），开关不起作用。
+    - `released`：此刻带着节点来源标记的队列行（在跑的、排着的）：`[{dbnum, task_id, state, phase, refno, requested_at,
+      blocked_by_phase, waiting_on}]`。`refno` / `requested_at` 是哪个节点、什么时候要的；`waiting_on` 是随它带出、还在队里的
+      系统库批次 `[{dbnum, task_id, state}]`。`blockers` 只在 `released` 非空时取，与 `initialization.blockers` 同一份。
+    - `active`：同一批库按库一条的摘要，与 `GET /api/v1/queue` 的同名块同一个构造（§4.8）。
+    - `running_under_pause`：队列暂停着、有放行的行在跑。这时 `note` 写「队列暂停中：节点带出的批次照样在跑，其余批次等恢复」，
+      其余时候 `note = null`——「暂停却在跑」不是故障。放行标记只在内存里：后端重启后不再放行，那一行按暂停照旧排着。
+    - `recent`：最近 8 次判定（生成预检与新接口都记，新的在前）：`[{dbnum, refno, at, via, verdict, action, reason, task_id,
+      task_state}]`，`via` = `precheck`（§4.5.3）| `ingest`（§4.5.4）；`task_state` 是那条任务此刻的状态，任务行已被挤掉时为 `null`。
+      开关关着、读透形态时没有判定，不记。只在进程内，重启清空。
 - `initialization`：ADR-025 的当前 epoch、严格数据阶段、数据/模型门、逐阶段计数、
   blocker 与被项目优先级遮蔽的 DICT/CATA。`data_ready=false` 时模型写保持待处理。
 - `initialization.room_bootstrap`：算得了房间的进程（`room_membership=true`；2026-10-23 起不再是开关）的 kv-mem 冷启动屏障，状态为
@@ -211,7 +235,8 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
 - `geom_errors`：数据库 `geom_error` 的当前错误摘要。除 `bool_pos` / `bool_neg` 布尔降级外，
   `primitive` 表示基本体缺失/非法 BREP 或 NaN 变换；记录以 `(kind, target)` 唯一，
   `noun` 保存元素类型，`last_error` 保存包含尺寸的原始失败，成功生成后按类别自动销账。
-- `degraded_sections` 仍只表示 health 子查询失败或超过统一 2 秒预算。
+- `degraded_sections` 表示 health 子查询失败或超过统一 2 秒预算；另有一项 `sul_db_link`（2026-11-20，Spec 043）：
+  常驻探活已判断库连接断了（见下面的 `sul_db.link`）。
 - `ref0_affiliation_conflicts`：locator 构建时发现的冲突 Ref0 数量；非零时只阻断命中这些
   Ref0 的工作，不代表整个项目停止服务。
 - `sul_db.endpoint`（2026-08-12 新增）：本服务连接的 SurrealDB 端点（配置的
@@ -219,6 +244,22 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
   「同名工程、不同库」的隔离沙箱与真共享一个库的部署——老版本服务端没有该键时，
   探测端退回只按 `project` 保守判。`sul_db` 其余五键（connected / ping_ms /
   disconnects_total / last_disconnect_at / last_disconnect_error）语义不变。
+- `sul_db.link`（2026-11-20，Spec 043，ADR-104）：后端常驻探活对库连接的判断，写入 lane 与派发门认的也是这一份。
+  `{ state, since, misses, last_ok_at, settled, probe_ms }`。每 5 秒发一次 `RETURN 1;`、4 秒为限，连续 3 次没回判断开，
+  一次回来判恢复。只在进程里，重启从 `unknown` 起。
+    - `state`：`unknown`（刚起、还没探到）| `up` | `down`。库在进程里（mem 形态）恒为 `up`。
+    - `since`：进入这个状态的时刻。`down` 是这一串没回的第一次，`up` 是第一次探到或恢复的那一次；`unknown` 为 `null`。
+    - `misses`：连续没回的次数，回来一次清零；没到 3 次时状态不变。
+    - `last_ok_at`：最近一次探活回来的时刻，从没回来过为 `null`。
+    - `settled`：连着、且离最近一次「断开 → 恢复」已过 180 秒；进程起来第一次探到就是 `true`，`down` /
+      `unknown` 恒为 `false`。派发门等的就是它：没落定一条不出队。
+    - `probe_ms`（T004 加）：常驻探活自己的耗时，只给人看、不进判定。`{ count, p50, p99, max, last, missed }`：
+      前五样取最近回了的至多 720 次（约一小时），毫秒、一位小数，一次都没回过时 `count` 为 0、其余为 `null`；
+      `missed` 是进程起来以来没回的次数。库在进程里（mem 形态）不探活，`count`、`missed` 恒为 0。
+- 顶层 `status`（2026-11-20，Spec 043 FR-030）：库连接断了一律 `degraded`——这一次现场探活没回
+  （`sul_db.connected=false`；2 秒为限，比常驻探活的短），或常驻探活已判断开（`sul_db.link.state=down`，
+  记 `sul_db_link`）。还没探到、恢复后还没落定都不降级。此前现场探活没回时顶层跟着 `core` 走，读面就绪就报 `ok`；
+  改口径时核过，plant3d-web、plant-ui 都不读顶层。
 
 ### 4.2 `POST /api/v1/update/preview` — 手动更新预览
 - 映射：`AiosDBManager::preview_manual_update(project)`（只读，可能刷新扫描观察字段，故用 POST）。
@@ -299,6 +340,7 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
   "blocked": [{ "dbnum": 8004, "reason": "库类型变更（登记 DESI → 现场 SYST），已阻断" }],
   "shadowed": [],
   "up_to_date": 2,
+  "model_retry_released": [],
   "unselected": [],
   "warnings": ["dbnum=8003: 检测到文件回退（file_latest_sesno=812 < applied_sesno=1005），已按整库重建入队：worker 执行时将清空该库数据并按首次导入重新解析当前文件"]
 }
@@ -307,6 +349,31 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
 - 语义：手动触发**不插队**（ADR-011 §6）——对已在队里的库只是并入会话（`merged`），
   它剩下的唯一新意义是「别等下一个 30s 轮询」。阻断与排除的库压根不入队（`blocked`）。
   `sync_live=true` 时同样可用（422 已退役）。
+- 库连接没落定时（2026-11-20，Spec 043 FR-022）：入队照旧，但派发门关着（§4.8「派发门」），这次排上的行不会
+  马上出队。回执 `warnings` 里多一句在等什么：「库连接已断（自 HH:MM:SS），恢复后开工」/「库连接刚恢复，
+  HH:MM:SS 落定后开工」/「库连接还没探到，连上后开工」，与节点确认回执那句同一个来源。这次一行都没排上
+  （`enqueued`、`merged`、`already_covered` 都空）时不说。
+- **人工执行是通用的「再试一次」（2026-11-12，用户定）**：数据已是最新的库（算在 `up_to_date` 里）若模型侧欠着重试——
+  停在失败账上（§4.8.1，多半是 `model_only` / `whole_library_retry_limit`）、整库重排的次数在数、或有失败的根还在退避期——
+  本次执行把这三样清掉，并当场按稳态补偿的同一判据把它的模型补算重新排队，不等下一拍周期对账（默认 300 s）。
+  清的只是**重试资格**：不碰数据、不碰模型，已放弃（判死）的根不动，没被勾选的库（`unselected`）不清。
+  此前「已是最新」在清账之前就早退，模型侧停下来的库人工执行解不开，只能整库重排、保存新会话或重启。
+  - 回执 `model_retry_released[]` 逐库列出清了什么：`{ dbnum, cause, streak, parked, whole_library_failed_runs, backoff_cleared_roots }`
+    ——`cause` 是清掉的失败账的原因（`data_batch` / `model_only` / `whole_library_retry_limit`；`null` = 这个库没停，清的只是次数或退避），
+    `streak` / `parked` 是清账前 `/health.batch_failures.<dbnum>` 的那两格，`whole_library_failed_runs` 是清账前
+    `/health.whole_library_retries.<dbnum>.failed_runs`，`backoff_cleared_roots` 是清掉退避、这就可以重算的失败根数（连败数不动：
+    再败，退避接着上一档翻倍，同错连败照样数到判死线）。没有这种库时为 `[]`，行为与此前完全一致。
+  - `warnings` 里每个放行的库一句，说清模型补算排上了没有：「模型补算已重新排队（task …：会话 M → N）」（模型水位从没盖过的库是
+    「整库重排到会话 N」），或「这次没有另排模型补算：<原因>」——模型水位已追平、队列里已经有这个库的任务（最常见：它的任务
+    正在排 / 在跑）、不在监听范围内、不在当前 MDB 的 DESI 成员里、取不到文件最新会话等；没另排时同一句里指到
+    `/api/v1/tasks` 与 `/api/v1/health`，并点名「要从头重算全库」的那条路 `POST /api/v1/dbnums/{dbnum}/model/rebuild`。
+  - 清的不是病因：原因没修好，它会照原样再停一次。整库重排到上限的库清账后次数从头数，即至多再自动重排
+    `model_whole_library_retry_limit` 次（缺省 3）。
+  ```json
+  "model_retry_released": [{ "dbnum": 7997, "cause": "whole_library_retry_limit", "streak": 1, "parked": true,
+                             "whole_library_failed_runs": 3, "backoff_cleared_roots": 4 }],
+  "warnings": ["dbnum=7997: 数据已是最新；人工执行是显式重试，已清：失败账（原因 whole_library_retry_limit，同右端连败 1 次，自动重跑已停）、整库重排连败 3 次的计数、4 根失败根的退避。模型补算已重新排队（task db-20261112-101500-000041：模型水位从没盖过，整库重排到会话 1139）。清的是重试资格不是病因——原因没修好，它会照原样再停一次"]
+  ```
 - 回退默认整库重建（ADR-021，2026-08-13，取代 2026-08-12 的 watermark_realign 档位）：
   判定为**回退**的库不进 `blocked`——按首次导入形状（窗口 `1..file_latest`）入队并经
   `warnings` 报告（样例见上）。入队本身**不删任何数据**；worker 出队后在冻结点复核，
@@ -359,7 +426,11 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
 - 单元的几何前后（2026-10-24）：`result.units[]` 每条可带 `geometry_before` / `geometry_after`（形状
   `{"records": 9, "aabb": [min_x, min_y, min_z, max_x, max_y, max_z]}`：这根名下模型行数与全部行的并集世界包围盒，一行都没有就没有 `aabb`）
   与 `geometry_diff`（`{"moved": 1, "added": 0, "removed": 0, "sample": ["24384_23262"]}`：前后按构件 refno 对，位置或盒任一分量
-  差过 0.5 mm 算「动了」，`sample` 至多 8 个——先动的、再多的、再少的，各按 refno 排；三数全零时 `sample` 缺席）。读法与
+  差过 0.5 mm 算「动了」，`sample` 至多 8 个——先动的、再多的、再少的，各按 refno 排；三数全零时 `sample` 缺席。一个构件名下
+  有几条行时——隐式管身挂在支管的 refno 下，一根支管几段就几条——逐条配对：条数变了、或有一条在另一边配不上，才算这个构件
+  动了，样本里是支管自己；条与条读回来的先后不算（GitHub #75：库上冷读按槽位排、投影按记录 id 排，同一组管身两条读路给的顺序
+  不同。此前取「并集盒 + 读到的第一条的平移」，「前」读库、「后」读投影的那一批里没动的支管会被数成 `moved=1`，
+  不是第一条的那段在并集盒里面变了又数不出来））。读法与
   `/model/records` 同一条（进程投影里有回执以它为准，没有再读库）：「前」= 开工那一刻进程对外答的样子、「后」= 收尾那一刻；
   冷重启后第一批的「前」是库上的行。回执不带逐条记录。三格同生共死：缺席 = 没拍（读透形态 / 一批超过 64 根 / 这根读失败）；
   `records = 0` = 拍了、这根一条模型行都没有。
@@ -394,6 +465,20 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
   不把完整根数组塞进每次任务 JSON；完整集合由 §4.5.1C 按 `task_id` 查询。
 - 这类任务与投影一样只活在进程内。终态根快照短期、有界保留，服务重启后旧 task id 与快照
   同时返回 404。
+- 入库进度（2026-11-19，Spec 041 FR-060 – FR-065，ADR-103 决策 5）：整库解析保存的数据批次（初始化 / 首次导入 / 整库重建，
+  不论是节点带出的还是按库执行带出的）在跑时多两组数，每秒从写者那边抄一次、收尾时再抄最后一次：
+    - `data_progress = {"done": 61234, "total": 80210, "unit": "elements"}`：数据段**已写进库**的元素数 / 设计文件索引里
+      要写的元素总数。数的是写成的，不是解析出来、还在队里等的。`total = null` = 索引还没读完，只报已写多少。
+      一次初始化里只有叶子文件那一条基线流计数；父层补缺那一趟不计，那一段只有步骤名。
+    - `units_done` / `total_units` / `units_failed`：模型段完成的根数（成 + 败）/ 总根数 / 其中失败的。`units_failed`
+      是新格子；前两格沿用原来的。模型段开工前三格都不出现。
+    - `dependency_write_progress = {"done": 7, "total": 68, "unit": "transactions"}`（2026-11-20，Spec 043 FR-041）：目录依赖一段
+      （`current_stage = dependency_closure`）已写成的事务笔数 / 渲完时定下的总笔数。总数定下之前整格不写，一笔都不用写时
+      也不写；不算进 `data_progress`；父层补缺那一趟不计。
+  数只增不减，总数只在头一次出现时写，分子封顶在分母；失败时停在那一刻的数，收尾时模型段三格按逐根回执清单对齐。
+  只报数量，百分比由客户端算。`data_progress` 与 `units_failed` 只有这一路写；增量窗口与别的 kind 的 `units_done` /
+  `total_units` 照旧。缺席的格子不序列化（老后端也是这样），客户端只写步骤名（`current_stage`）与已用时间。
+  `GET /api/v1/queue` 的行按任务号并上同样的格子（§4.8）。
 
 ### 4.4.1 `GET /api/v1/tasks/{id}/changes` — 一批的元素级变化清单（2026-10-24）
 
@@ -435,14 +520,29 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
 > `/model/ensure` 处均同时适用于 `/model/generate`。
 - HTTP 层从 e3d-io direct tree 枚举请求子树的生成根，再交给同一模型执行层。
 - 每根所属库先经 `model_read_route::route_for(dbnum)`；读源与发布目标分开判：
-  ingest 中尚未完成的 durable 库使用 `ProjectionOnly`，read-through 的 spawned/embedded
-  kv-mem 使用 `ProcessStore{durable:false}`，会把模型行与可选房间边逐根同事务写入本进程 store
-  （逐根回执不落库，记进进程内的生成根账本，ADR-079）。
+  ingest 中尚未完成的 durable 库使用 `ProjectionOnly`（就绪只看进程内投影，不走同步的逐根发布事务），
+  read-through 的 spawned/embedded kv-mem 使用 `ProcessStore{durable:false}`，会把模型行与可选房间边逐根同事务
+  写入本进程 store（逐根回执不落库，记进进程内的生成根账本，ADR-079）。
+- **基线没落的库，按需生成的结果也会写进库**（2026-11-11 用户定；此前这里写的是「只留投影」，与现在的代码对不上）：
+  持久层是外部那台库（`store_mode = rocksdb`）时，`ProjectionOnly` 只管「就绪以投影为准」，每个发布的根照样登记进
+  写后台、随后整根一笔落库（模型行，算得了房间的进程里连同房间边）；不盖水位、不等初始化，读者也不读它们
+  （基线没落的库不回读库，§4.12）。代价与去处：
+  - 初始化入口先把这个库的模型面清掉再建（`pe` 圈不到的行按残留行自己的 id 圈 Ref0、按位解码核对归属；清的时候
+    又落进来的再清一遍，最多三遍）——初始化直写是 `INSERT IGNORE`，不清旧行会赢。先清后建不丢东西：初始化把每一根
+    都重新生成，其间投影照常供数；
+  - 两条清理接口认得它们：§4.5.1D 的整库模型清理在这种库上连它们一并清（`database = "residue"`），
+    `DELETE /dbnums/{dbnum}/data` 在 `pe` 删光之后补一刀（`model_residue_rows`）；§4.5.1 的子树清理与 `force=true`
+    的先删在内存路由下仍只清投影，库上那几根留到重生成时被整根先删后插换掉；
+  - 回执里的 `durable = false` 说的是读者不能指望重启后还读得到，不是库里没有行。
 - 请求：`{ "refno": "24381/100677" }`，可选 `"force": true`。
 - 响应 200：`OnDemandModelResult` 原样，含 `generation_root`、`model_instance_count`（画得出来的实例数）与 `generated_instance_count`（生成写出的实例数，含画不出来的）。`status` 三种：
   - `AlreadyAvailable` — 已经有画得出来的实例，没跑生成；
   - `Generated` — 这次跑了生成，拿到了画得出来的实例；
   - `NoRenderableGeometry` — 这次跑了生成，但没有一条画得出来（`model_available` 为 false）。两种形态都归这里：写出了实例却全都画不出来，以及**一条都没写出**（无子件的 BRAN、纯作层级用的 STRU，`generated_instance_count` 为 0）。这是数据的终局不是失败，所以走 200 而不是 5xx：底下的几何不修好，重发只会把同样的生成再跑一遍。
+- 逐根的生成会话（2026-11-10，ADR-099）：回执多一格 `generation_root_sesnos`，与 `generation_roots` **逐项对应、等长**——
+  这一根在本进程投影里的回执是按哪个会话生成的（`RootReceipt.source_sesno`）；这一根此刻没有回执（生成失败、
+  或刚被别的请求清掉）记 `null`。命中缓存没重新生成的根给的是它原来的生成会话。前端拿它记「装的时候是哪一版」，
+  与 §4.5.3 的 `generated_at` 同一个来源。分组回执（见下）不带这一格。
 - 两档等待，**分开读**（都不回 `202`）：
   - **逐根飞行等待 110 秒**（`src/data_interface/on_demand_model.rs:397-398`）：等一根的生成超过 110 秒即映射为
     `ModelGenerationInProgress` → **`409 conflict`**；那一根的生成照跑、不取消。多根范围里它按下文「逐根记错」进
@@ -485,6 +585,7 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
     对子节点逐个 generate（ADR-0009）。
   - `404 not_found` — 依赖查询成功，并确认库里没有这个 refno；只有该情形允许负缓存。
   - `422 precondition` — 构件在、不是粗层级容器，但子树里与向上都找不到任何合法生成根（`on_demand_model.rs:992-1040`）。
+  - `422 group_scope` — `refno` 是分组（`GPWL` / `GPSET`）且请求了 `force=true`：重新生成要先清理，分组只登记成员、不拥有模型、不做清理；请对成员或它们的主链节点重新生成（`handlers.rs::model_generate`）。
   - `503 ref0_affiliation_unavailable` — refno 合法，但当前缺少 `Ref0 → dbnum` 库归属；客户端不得按 404 负缓存，可稍后重试。
   - `409 ref0_affiliation_conflict` — 同一 Ref0 同时出现在多个 `dbnum`；需先纠正项目文件。
   - `503 model_dependency_unavailable` — SurrealDB 查询、项目文件读取或 locator 暂时失败；
@@ -495,10 +596,47 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
   不取消后台生成；本端点不回 `202`。实测 AMS 8000 的 SUPPO 与风管 BRAN 冷生成要 99–104s，贴着这条线，
   客户端自身超时不能设得比它更短。
 
+**分组回执（`refno` 是 GPWL / GPSET 时）**
+
+分组（`GPWL` / `GPSET`）不拥有模型，请求它时服务端展开成员、按成员的生成根逐个生成（`force=true` 直接回 `422 group_scope`）。回执在
+`OnDemandModelResult` 之外多这五格（`handlers::group_generate_receipt`；另带 `dbnum` / `model_source` / `model_source_reason` / `durable` / `publication_status`，跨库时前三格为 `null`、`durable` 仅在非空且全部库均为 `database` 时为 `true`）：
+
+| 格 | 形状 | 说明 |
+|---|---|---|
+| `scope_kind` | `"group"` | 这一份是分组回执 |
+| `scope_refnos` | `["24381/100677", …]` | 展开到的设计元素，**斜杠形**，按前序、去重 |
+| `unresolved_count` | 整数 | 展开时坏槽的条数 |
+| `unresolved` | `[{via, target, reason}]` | 坏槽明细；**空表时这一格不出现**（不是 `[]`） |
+| `routes` | `[{dbnum, model_source, model_source_reason, durable, generation_roots}]` | 逐库路由明细（`handlers::group_route_entry`）；每项列出该库的读源（`"database"` \| `"memory"`）、`model_source_reason`、`durable` 与本批涵盖的 `generation_roots`（斜杠形）；空组为 `[]` |
+
+`unresolved[]` 每项的字段与 §4.10 的 `/tree/children?resolved=1` **逐字段同形**，客户端共用一份解析：
+
+- `via` — 字符串，**下划线形**（`"24381_100677"`）。GPREF 族坏槽是那个 GPITEM；规则族坏槽（`scosel_*`）
+  与空分组（`group_empty`）没有经由的 GPITEM，此时它记分组自己的 refno。
+- `target` — 字符串（下划线形）或 `null`。GPREF 族坏槽是它指向的元素（`gpref_missing` 时为 `null`）。
+- `reason` — 原因码，取值域**只有这 7 个**（`UnresolvedReason::as_str()`），不得增删：
+  - GPREF 族（引用链断）：`gpref_missing`（GPITEM 没写 GPREF 或空引用）、`db_not_in_mdb`（目标库不在本 MDB）、
+    `target_missing`（库在、元素不在）；
+  - 规则族（`SCOSEL`）：`scosel_eval_failed`（规则字节解不出，整条没参与求值）、`scosel_unsupported`
+    （规则解出来了但有形状求值器认不出；已算出的合法成员**仍然返回**）、`scosel_no_match`
+    （规则完整解出、无认不出的形状，但**一个成员都没命中**）；
+  - 空分组：`group_empty`（分组既没有存储成员、也没有规则）。
+
+**为什么要有这一格**：`unresolved_count` 只是个数字，`group_empty`（分组真的空）与 `scosel_no_match`
+（规则一个也没命中）在只有计数时**逐字段完全相同**（`status` / `generation_roots` /
+`generation_root_count` / `scope_refnos` / `unresolved_count` / `dbnum` / `routes` 全一样），
+前端只能回一句含糊的「分组为空或成员不可解析」。有了 `reason` 才能分流文案。
+
+**开关关时（`group_scosel = false`，默认）**：规则组不追加规则成员、也不产生规则族坏槽，分组本身又
+没有存储成员，所以 `unresolved` 这一格自然不出现；`unresolved_count` 与改动前逐字相同，其余字段一字不改。
+若某个分组在开关关时确有 GPREF 族坏槽（有 GPITEM 但引用链断），`unresolved` 会出现——那是数据事实，
+不是开关带来的行为变化。
+
 ### 4.5.1 `DELETE /api/v1/model/subtree` — 清理指定 refno 的模型子树（plant-ui 右键「清理模型」）
 
 - 查询参数：`refno=24381%2F100677&confirm=24381%2F100677`；`confirm` 必须与
   `refno` 原文完全一致，否则返回 `400 bad_request`。身份三件套（`project` / `mdb` / `namespace`）同 §4.5。
+- **分组拒绝（`422 group_scope`）**：`refno` 是分组（`GPWL` / `GPSET`）时返回 `422 group_scope`——分组只登记成员、不拥有模型，不做子树清理；清理请对成员或它们的主链节点做（`handlers.rs::model_subtree_clear`）。
 - **与 §4.5 `force=true` 的「先删」是同一份实现**（2026-10-10 定，`AiosDBManager::clear_model_scope`）：
   入口先按 `model_read_route::route_for(dbnum)` 路由，与 `/model/generate` 同一段——
   - `Database`（摄入形态、已追平的库）：库 + 投影 + 账本一起清，过初始化门；
@@ -517,10 +655,16 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
   产物行删完之后，连这片范围引用过的内容寻址几何一起清：库里的 `inst_geo` 行（摄入形态）与盘上的 `.mesh`
   （三种形态）——这一档此前承诺的「不删 `inst_geo`、不删磁盘 `.mesh`」只对不勾这一格的调用成立。收键 /
   删行 / 删几何的先后都在 `AiosDBManager::clear_model_scope` 里（HTTP 层只传开关）：键集在删行之前收
-  （`inst_relate` 的 `booled_id` 与 `insts_flat.geo_hash`，摄入形态另收库上那一份；`tubi_relate.out` 的管身单位圆柱按段数全项目共用、重生成写回的还是同一个键，**不收不删**），
+  （`inst_relate` 的 `booled_id` 与 `insts_flat.geo_hash`，摄入形态另收库上那一份；`tubi_relate.out` 的管身单位圆柱按段数全项目共用、重生成写回的还是同一个键，**不收不删**；
+  **标准图元（BOX / CYLI 一类）的键同理不收不删**——全库的 BOX 共用一行 `inst_geo`，圆柱用的就是管身那一套键；投影里只收烘焙实体的记录，
+  库上模型面写的、带 `out` 的 `inst_relate` 行不交出 `geo_hash`，2026-11-11，GitHub #142），
   收不动整趟中止、一行不删（错误按 §4.5 的分型：库查询失败 `503`、其余 `500`）；几何在行之后删。
   网格是内容寻址的，同一个键可能被范围外的模型复用，**不做跨范围引用计数**（2026-10-22 定）：别处还在
-  用的那份随这次没了，等那片范围自己重新生成时写回；这片范围重生成后还在用的行与文件由生成写回。
+  用的那份随这次没了，等那片范围自己重新生成时写回；这片范围重生成后还在用的行与文件由生成写回。这句话说的是烘焙网格
+  （一件一份的成品网格，库上没有 `inst_geo` 行）。**库上还有 `geo_relate` / `tubi_relate` 边指着的 `inst_geo` 行不删，它的 `.mesh` 也留着**
+  （2026-11-11，GitHub #142）：这两张表是 `out` 指着 `inst_geo` 的边，SurrealDB 删节点会把它身上的边一起删掉——删了就是把别的根、
+  别的库的 `geo_relate` / `tubi_relate` 行一起删了，而且不报错。留下的键只进日志（「别处还在用留下 N 个」），不进回执。
+  带着这两道闸的后端在 `/health` 的 `capabilities` 里声明 `mesh_purge_keeps_shared=true`（§4.1）；没有这一格的旧后端仍会连带删。
   **单位几何 `1` / `2` / `3`（`BOXI_GEO_HASH` / `TUBI_GEO_HASH` / 单位球）永不删**：全项目所有管段共用，而且没有
   生成路径会把文件写回来。回执多四格 `mesh_files_removed` / `mesh_files_absent`（本来就不在盘上）/
   `mesh_files_failed`（字符集非法或删除失败，逐条 `log::warn!`）/ `inst_geo_removed`（发出删除的行数，按键数计；
@@ -588,8 +732,9 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
 
 同库并发 POST 在 `TaskRegistry` 的同一把锁内按 `(kind, dbnum)` get-or-create，只能有一个
 创建者启动 worker；其余请求返回同一个 task id、固定分母和当前状态。worker 自身运行在
-`scope_memory_only`，但该作用域只禁止写 durable 权威库，不再等价于“不写任何数据库”；
-read-through kv-mem 会复用逐根 process-store 事务。所有未 ready 根一次交给
+`scope_memory_only`：读源在内存、不等初始化队列、不盖水位，但它不等价于“不写任何数据库”——
+read-through kv-mem 会复用逐根 process-store 事务；ingest + 外部持久层下每个发布的根照样经写后台落库
+（§4.5「基线没落的库，按需生成的结果也会写进库」，2026-11-11）。所有未 ready 根一次交给
 `ModelRefreshPolicy::generate_roots_report_from_frozen_source`，不进入数据批次队列、不调用
 rebuild、不推进应用/模型水位。
 
@@ -644,27 +789,60 @@ rebuild、不推进应用/模型水位。
   但不收这一格（它删的是数据面行，网格由重解析自己收拾）：带了 `purge_meshes=true` 回 `400 bad_request`，不静默忽略。
 - `watch_scope` 之外 `400`，与 §4.5.1A 同一判据。
 - 闸门（任一不满足则 `409 conflict`、一行不删）：队列快照里该库有行；该库有在飞整库重建（§4.5.1A）或整库即时生成（§4.5.1B）；该库生成锁拿不到（有按需生成在飞）。
-- 删什么：`RANGE_TABLES` 去掉 `pe` / `ref_rev` 的表按 Ref0 区间删（`inst_relate` / `tubi_relate` / `room_relate` / `room_panel_relate` / `geo_relate` / `inst_info` / `aabb` / `trans`；`aabb:<mesh id>` 共享盒不在区间内），再按 `in.dbnum` 删房间两边。不碰 `pe`、noun 表、`ref_rev`、`dbnum_info_table`、`dbnum_stats_state`、交付台账、目录 memo。
+- 删什么：`RANGE_TABLES` 去掉 `pe` / `ref_rev` 的表按 Ref0 区间删（`inst_relate` / `tubi_relate` / `room_relate` / `room_panel_relate` / `geo_relate` / `inst_info` / `aabb` / `trans` / `pe_ptset`；`aabb:<mesh id>` 共享盒不在区间内），再按 `in.dbnum` 删房间两边。不碰 `pe`、noun 表、`ref_rev`、交付台账、目录 memo。
+  - **复合键的两张边表另删（2026-11-12，GitHub #147）**：上面那条区间是字符串 id 的区间 `<表>:<ref0>_0..<ref0>_9999999999`，
+    而管身边 `tubi_relate` 的 id 是 `[pe:⟨分支⟩, 槽位]`、几何边 `geo_relate` 的 id 是 `[inst_info:⟨键⟩, inst_geo:⟨网格⟩]`，都不在里面。
+    此前在已初始化的库上（`database = "model_face"`）这条接口回 `deleted`，库里这个库的管身行一行没少（清完的核对用同一段区间去数，
+    也数不到），而且清完到重建之间读路径照样读得到它们——模型水位归零后读路由是 `memory` / `model_lagging`，这一档允许按根回读库
+    （§4.5 的回读）。现在两档（`model_face` / `residue`）都另按两种圈法删管身行：按 `dbnum` 列，和按本库 Ref0 的复合键区间
+    `tubi_relate:[pe:<ref0>_0, NONE]..=[pe:<ref0>_9999999999, ..]`；几何边按 `geo_relate:[inst_info:<ref0>_0, NONE]..=[inst_info:<ref0>_9999999999, ..]` 删
+    （登记成图边的几何边本来会随 `inst_info` 顶点被带走，历史上普通 `INSERT` 写的不会）。
+  - **管身行连同它指着的盒与变换一起删**：隐式管身没有 refno，它的 `aabb` / `trans` 行按身份（分支、起止构件、序号）的 SHA-256 做键，
+    不在任何 Ref0 区间里，只有顺着管身行上的指针才找得到；而模型行的插入一律 `INSERT IGNORE`。只删行的话，重建出来的同一段管身
+    沿用旧盒、旧变换。所以每种圈法是三句：先顺着指针删盒、删变换，再删行（与按根重算时的分支重置同一条纪律）。
+  - **清完的核对**逐处数：每张表在每个 Ref0 上的字符串区间、两张复合键边表的区间、`tubi_relate WHERE dbnum = N`、房间两边；
+    哪一处不为零就 `500`，报错点名是哪张表的哪一段（`model face wipe incomplete: `<表与范围>` still has N rows`），水位那半句已经发出去了
+    不回滚——再清一遍是幂等的。
 - 水位：只把模型半边归零（`model_sesno = 0` 及 `model_sesno_time` / `model_settled_at` / `model_lazy_roots` / `model_dead_roots` / `model_roots_observed_at = NONE`），与回退重建那一句的模型半边逐字相同；`state_revision` 加一。数据水位不动。
-- 路由：`route_for(dbnum)` 不是 `Database` 时不写库，只作废进程内投影、生成根账本并标空间树脏；读透另对该库投影里每个根渲一条 spool 墓碑。水位行在读透下不写。
+- 路由（回执 `database` 一格说库上那一侧做了什么）：
+  - `model_face`：`route_for(dbnum)` 是 `Database`，照上面两条清库上的模型面；
+  - `residue`（2026-11-11，GitHub #146）：读路由是 `Memory`、理由是基线没落（`data_watermark_unestablished`），而且持久层是
+    外部那台库。这种库没有已收尾的快照，库里的模型行只可能是残留——按需生成经写后台落的（§4.5）、初始化中途留下的——
+    而且本库 `pe` 圈不到它们。此前这一档回 `status = deleted`、`ref0s = []`，库上一行没删。现在范围另从残留行自己的 id
+    圈（`inst_relate` 取 id、`tubi_relate` 取 `in`）、逐个按位解码核对确实属于本库，与 `pe` 圈到的合在一起清，管身边照上面
+    「复合键的两张边表另删」那一条删（2026-11-12 起两档共用，连同盒与变换），模型水位那半句照发。解到别的库的 Ref0 上就拒绝、
+    一行不删（这些行的 `dbnum` 列与 id 对不上，先人工核对）。清之前同样先摘写后台、攥着生成锁；
+  - `untouched`：其余——读透，或 `Memory` 路由的另外几档（任务在飞被闸门挡在前面；模型落后 / 水位缺席或倒挂时库里那份
+    是已收尾任务落过的旧快照，不归这条清理管）。不写库，只作废进程内投影、生成根账本并标空间树脏；读透另对该库投影里
+    每个根渲一条 spool 墓碑。这一档 `ref0s` 为空、`range_statements` 为 0 不是「清了、没东西」，是根本不动库。
+    水位行在读透下不写。
 - **`purge_meshes=true`（2026-10-22，库行「清理模型（整库）」的确认框那一格，默认勾上）**：连
-  **这个库引用过的**几何一起清——`Database` 路由删 `inst_geo` 行 + `.mesh`，其余路由只删投影指向的 `.mesh`——
+  **这个库引用过的**几何一起清——库上有行要清的两档（`model_face` / `residue`）删 `inst_geo` 行 + `.mesh`，`untouched` 只删投影指向的 `.mesh`——
   与 §4.5.1 那一格同一份实现（`mesh_purge`），先后都在 `fast_delete::wipe_dbnum_model_face` 里：闸门 → 生成锁
   → 收键（`inst_geo` 不按 Ref0 寻址，行一删掉就再也收不出来；收不动整趟中止、一行不删）→ 按 Ref0 区间删行
   → 删几何（反过来会先把模型还要用的几何删掉、而产物还在）。范围是整个库，比子树那一档更容易撞上共享网格
   （同一个内容寻址键被别的库复用），不做跨范围引用计数：别的库还在用的那份随这次没了，等它自己重生成时写回。
-  单位几何 `1` / `2` / `3` 与管身单位圆柱（`tubi_relate.out`）永不删。回执多四格 `mesh_files_removed` / `mesh_files_absent` /
+  单位几何 `1` / `2` / `3`、管身单位圆柱（`tubi_relate.out`）与标准图元的键永不删；别的库还有边指着的 `inst_geo` 行连同它的 `.mesh` 也不删
+  （§4.5.1，2026-11-11）。回执多四格 `mesh_files_removed` / `mesh_files_absent` /
   `mesh_files_failed` / `inst_geo_removed`，口径同 §4.5.1；不勾时这四格不出现。
 - 成功 `200`：
 
 ```json
-{"dbnum":8000,"scope":"model_face","status":"deleted","ref0s":["24381"],"range_statements":10,"elapsed_ms":40,"model_source_after":"memory"}
+{"dbnum":8000,"scope":"model_face","status":"deleted","database":"model_face","ref0s":["24381"],"range_statements":18,"elapsed_ms":40,"model_source_after":"memory"}
+```
+
+`range_statements` 是这一趟发出去的删除语句数：一个 Ref0 时 18 句 = 管身三句组两组（按列、按区间）6 + 几何边区间 1 + 九张表的字符串区间 9
++ 房间两句 2；每多一个 Ref0 多 13 句。基线没落的库（`database = "residue"`）：`ref0s` 是 `pe` 圈到的与残留行自己圈出来的合在一起；
+只作废了投影的那一档是 `"database":"untouched","ref0s":[],"range_statements":0`。
+
+```json
+{"dbnum":7997,"scope":"model_face","status":"deleted","database":"residue","ref0s":["16189","24381"],"range_statements":31,"elapsed_ms":310,"model_source_after":"memory"}
 ```
 
 勾了 `purge_meshes` 时同一次回执多四格（数字是这一趟的账，与 `elapsed_ms` 同口径）：
 
 ```json
-{"dbnum":8000,"scope":"model_face","status":"deleted","ref0s":["24381"],"range_statements":10,"elapsed_ms":40,"model_source_after":"memory",
+{"dbnum":8000,"scope":"model_face","status":"deleted","database":"model_face","ref0s":["24381"],"range_statements":18,"elapsed_ms":40,"model_source_after":"memory",
  "mesh_files_removed":389,"mesh_files_absent":0,"mesh_files_failed":0,"inst_geo_removed":389}
 ```
 
@@ -747,6 +925,25 @@ rebuild、不推进应用/模型水位。
   生成根）。名下一条都没有 → **`200` 空数组**；`409 conflict` 只剩该库正被整库任务占用。`not_generated:` 退役——
   「没生成过」在读接口上不是错误，要生成走 §4.5 `/model/generate`。
 
+**分组回执（`generation_root` 是 GPWL / GPSET 时）**
+
+分组不拥有模型，记录取它管到的设计元素（服务端展开）。回执在单根形状上多这五格
+（`handlers::group_records_body`），与 §4.5 的分组回执**同源同形**：
+
+| 格 | 形状 | 说明 |
+|---|---|---|
+| `expanded_from_group` | `true` | 这一份是分组展开后的记录页 |
+| `scope_refnos` | `["24381/100677", …]` | 展开到的设计元素，**斜杠形**，按前序、去重 |
+| `unresolved_count` | 整数 | 展开时坏槽的条数 |
+| `unresolved` | `[{via, target, reason}]` | 坏槽明细；**空表时这一格不出现**（不是 `[]`） |
+| `routes` | `[{dbnum, source, model_source, model_source_reason, durable}]` | 逐库取数来源（如 `"model-database"` / `"model-memory"`）与读写路由明细（`handlers::group_records_route`）；空组为 `[]` |
+
+`unresolved[]` 每项的字段、`via`/`target` 的下划线形、`reason` 的 7 个取值域、
+「空表省略该键」与「开关关时逐字不变」的口径，与 §4.5 的分组回执**完全一致**（同一份
+`handlers::unresolved_slots_json`），两个端点对同一分组给出的 `(via, target, reason)`
+三元组集合必须相等（`validation-contract.md` VAL-GEN-005）。分组跨库时顶层 `dbnum` /
+`model_source` / `model_source_reason` 记 `null`（各库 `source` 不同时顶层 `source` 记 `"mixed"`，逐库明细看 `routes[]`；`durable` 仅在非空且全部库均为 `database` 时为 `true`）；空组 `source` 记 `"none"`。
+
 **多根批量（已实现，2026-09-09）**
 
 动机：整库入口一根一次 `records` 是瓶颈（plant3d-web 母计划 §8.9：200 根预算 269 s，单次 0.5 s–4 min 长尾），
@@ -772,6 +969,25 @@ plant-ui 的单根调用零影响。
   **不再整批 409 `not_generated`**。
 - 单响应体积：64 根 × 每根几百条，靠分页（`limit` ≤ 5000）兜住，不另设上限。
 - 不动的：单根请求 / 响应形状一字不改；`/model/ensure` 不变；不新开 `model/records/batch` 端点（B 案已否）。
+- `Server-Timing` 响应头（2026-11-10）：`read;dur=<毫秒>;desc="<条数> rows", total;dur=<毫秒>`。`read` 是取记录那一段
+  （读库或读投影，含把行解成记录），`total` 是从进 handler 到交出响应体之前，都不含序列化与传输。浏览器开发者工具的
+  Timing 面板直接显示。只加头，响应体不变。
+  2026-11-11 起多一格 `conn;dur=<毫秒>;desc="<连接>"`：这次读库走的是哪条连接——`pool-<连接数>`（只读连接池，见下一条）/
+  `shared`（进程那一条共享连接）/ `mixed`（两条都走过，多半是读连接上失败后重读）/ `none`（没读库，记录全在进程内投影
+  里）；`dur` 是等空闲读连接的时间，已含在 `read` 里。分组请求（单根是 GPWL / GPSET）逐库取数，不报这一格。
+- 库路由的冷读走只读连接池（2026-11-11，`fast_model::model_read_pool`）：后端到数据库原本只有一条连接，而数据库把同一条
+  连接上的请求放在同一个任务里轮着算，前端并发几路到了库这一头仍是一句一句地算（实测一条连接上 6 句同时发与依次发一样
+  慢，6 条连接各发一句快 4.2–4.6 倍）。现在另开几条连接专给本接口的冷读用，一条连接同一时刻只借给一个读，所以库里同时
+  在算的冷读语句数不超过连接数。连接数由环境变量 `AIOS_MODEL_READ_CONNECTIONS` 给：缺省 `4`，上限 `16`，`0` = 不开
+  （一切照旧走共享连接，回退用）；只在持久层是外部那台库（`store_mode = rocksdb`）时开，第一次有冷读时才建。读连接只发
+  `SELECT`；增量批次的写入仍全部走共享连接。读连接开不出来、借不到（等 30 秒）、读失败时，这次读照旧在共享连接上重做，
+  连着失败 3 次整池收掉、60 秒后重开。回的内容与共享连接上读的逐字相同（同一句 SQL，只换了连接）。8 万件的 SITE
+  （ams7333 `23717/2`，531 个 ZONE、79,409 行，6 个 ZONE 同时在途）直连库实测：一条连接 7.9 s，4 条 2.4–2.8 s，6 条
+  1.6–1.7 s；多开连接不抬库的内存（1–6 条量下来工作集都在 ±6 MB 内）。
+- 库路由的冷读先读行上的扁平副本（2026-11-10）：`inst_relate` 行的包围盒与世界变换取 `aabb_d` / `world_trans_d`，没有副本
+  的行（老行）再解引用 `aabb.d` / `world_trans.d`；游标谓词排在「有几何」的谓词之前。回的内容逐条不变，只是每行少四次
+  点查。环境变量 `AIOS_MODEL_RECORDS_FLAT_READ=0` 退回旧写法（给前后对比和回退用）。实测与依据见
+  `output/model-load-20261110/a6-measure/`。
 - 实现说明：所属库逐根解（`dbnum_for_roots`，跨库 400）→ 一次 `route_for(dbnum)` → 内存形态先按 receipt 收齐缺的根
   再决定 409 → 逐根取记录（库形态 `model_record_reader::records_of_root`，内存形态投影 → `GeomInstQuery`）→
   `page_records_across_roots` 平铺切页（单根 = 一根的特例，切页与原来逐字相同）。单测：
@@ -780,6 +996,305 @@ plant-ui 的单根调用零影响。
   **未 live**：本机在跑的 `:9099` 是 0.1.21 出厂包，没有这段代码；起新构建后
   `curl -X POST :8022/api/v1/model/records -d '{"generation_roots":["24381/145018","24381/145052"],"limit":5}'`
   应回 `generation_roots` + `roots[]` + 平铺 `items`，单根请求回执与之前逐字段相同。
+
+### 4.5.3 `GET /api/v1/node/model-status` — 节点模型状态与生成预检（只读、不落库，ADR-099，2026-11-10）
+
+- 为什么有它：前端显示一个节点（含 SITE / ZONE）之前和之后，要知道三件事——这个节点下的模型**生成过没有**、
+  **是不是最新**、**要生成的话有多少**。此前只能拼：库一级看 `/dbnums`，节点一级看 `node/versions`，生成过没有
+  只能整库枚举 `dbnums/{dbnum}/model/roots`（15–40 秒）。这条路一次回答，并且未初始化的库也答得出。
+- 它是**按需算的派生量**：从水位行、库文件的会话链、进程内的回执与账本、任务登记表现算；不建表、不写任何东西、
+  不进任何放行判据（生成、增量规划、水位都不读它）。只读 `GET`。
+- 实现在 `fast_model::node_model_status`（判定）与 `web_service::node_model_status`（HTTP）。
+
+**请求**
+
+`GET /api/v1/node/model-status?refno=24381/535`
+
+| 参数 | 要求 |
+|---|---|
+| `refno` | 必填。`a/b` 或 `a_b`。任意节点：SITE、ZONE、生成单元的根、生成单元里面的构件 |
+| 身份字段 | 可省，同 §3 |
+
+不需要 `dbnum`：所属的库由服务端从 `refno` 解出，回在 `dbnum` 里。
+
+**响应 200**
+
+```json
+{ "refno": "24381/535", "noun": "SITE", "dbnum": 7997, "unit_root": null,
+  "verdict": "partial", "verdict_reason": null,
+  "library": {
+    "file_latest_sesno": 447, "file_latest_time": "2026-11-09T10:12:00+08:00",
+    "applied_sesno": 0, "model_sesno": 0, "model_sesno_time": null, "initialized": false,
+    "model_verdict": "not_judged", "model_verdict_reason": "data_watermark_unestablished",
+    "model_source": "memory", "model_source_reason": "data_watermark_unestablished",
+    "data_batch_running": false, "model_task_running": false, "in_watch_scope": true },
+  "units": { "total": 12, "generated": 5, "missing": 7, "failed": 0, "lagging": 0, "exact": true },
+  "generated_at": { "sesno_min": 447, "sesno_max": 447,
+                    "time_min": "2026-11-09T10:12:00+08:00", "time_max": "2026-11-09T10:12:00+08:00",
+                    "basis": "own_generation" },
+  "changes": null,
+  "precheck": { "units_to_generate": 7, "needs_confirm": false, "confirm_threshold_units": 20 },
+  "data_ingest": { "enabled": true, "libraries": [ {
+    "dbnum": 7997, "verdict": "missing", "missing_reason": "never_ingested", "checked": 0, "missing": 0, "truncated": false,
+    "action": "would_enqueue", "intent": "first_import", "task_id": null, "prerequisites": [],
+    "released_under_pause": false, "reason": null,
+    "message": "这个库没有入库数据，可以先解析保存（首次导入，整库）",
+    "applied_sesno": 0, "file_latest_sesno": 447, "last_failure": null } ] },
+  "cached": false, "elapsed_ms": 41 }
+```
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `refno` / `noun` / `dbnum` | string / string / number | 请求的节点（`a/b`）、它的类型、所属的库 |
+| `unit_root` | string \| null | 请求的节点在某个生成单元**之内**（BRAN 里的一个 VALV）时，是那个单元的根；此时下面的数字说的都是这一个单元。其余情形 `null` |
+| `verdict` | string | 总判定，七个值之一，见下表 |
+| `verdict_reason` | string \| null | 判定的原因码，见下表；没有可说的为 `null` |
+| `library` | object | 所属库的事实，见下 |
+| `units` | object | 子树里生成单元的计数，见下 |
+| `generated_at` | object \| null | 已生成的那部分对应到哪些会话；`units.generated = 0` 时为 `null` |
+| `changes` | object \| null | 生成之后到库文件最新之间，这个节点下变了什么；不需要比（没有已生成的单元，或它们都已对应到库文件最新）时为 `null` |
+| `precheck` | object | 生成预检 |
+| `data_ingest` | object | 节点缺数据时要不要先解析保存（2026-11-19，Spec 041），见下；老后端没有这一块 |
+| `cached` | bool | 这一次没有做文件侧的计算（根清单与差分都命中了进程内缓存） |
+| `elapsed_ms` | number | 服务端用时 |
+| `warnings` | string[] | 至多 20 条；空时不出现 |
+
+`library`（数值与 `GET /api/v1/dbnums` 那一行同源、同义，§4.7）：
+
+| 字段 | 说明 |
+|---|---|
+| `file_latest_sesno` / `file_latest_time` | 库文件最新会话与它的保存时刻（时刻读不出为 `null`）。读的是库文件头上此刻的数，与 `GET /api/v1/dbnums` 两种形态的 `file_latest_sesno` 是同一个数（§4.7「两种形态的一致性」；2026-11-11 之前全量形态报的是登记表里上次扫描的旧观察值，对被排除的库会偏小） |
+| `applied_sesno` | 数据水位。读透形态与未初始化的库是 0 |
+| `model_sesno` / `model_sesno_time` | 模型水位与它对应的保存时刻。0 = 从没追平过 |
+| `initialized` | 这个库有没有建立过数据水位 |
+| `model_verdict` / `model_verdict_reason` | 库级判决 `in_sync` / `lagging` / `not_judged`，与 `/dbnums` 同一个函数算出 |
+| `model_source` / `model_source_reason` | 这个库的模型从哪读：`database` / `memory`，及落在 `memory` 的原因（§4.12） |
+| `data_batch_running` | 这个库此刻有数据批次任务在跑 |
+| `model_task_running` | 这个库此刻有整库模型任务在跑（`dbnums/{dbnum}/model/ensure`、整库重建） |
+| `in_watch_scope` | 这个库在不在本进程的监听范围里。不在的库 `update/execute` 会拒绝 |
+
+`units`（「生成单元」= `/model/generate` 对这个节点会枚举出的生成根，同一段遍历）：
+
+| 字段 | 说明 |
+|---|---|
+| `total` | 子树里（库文件最新会话上）的生成单元数。恒有 `total = generated + missing + failed` |
+| `generated` | 有模型的单元数。判据见「一个单元算不算已生成」 |
+| `missing` | 没有模型的单元数 |
+| `failed` | 最近一次生成失败、还没重新成功的单元数（含已放弃的）。它们的旧模型不可信，不算已生成 |
+| `lagging` | 已生成的单元里，生成之后被改到了的个数（`lagging ≤ generated`）。判据见「落后」 |
+| `exact` | `lagging` 与 `missing` 是不是精确的。`false` 的三种情形见「落后」末尾 |
+
+`generated_at`：
+
+| 字段 | 说明 |
+|---|---|
+| `sesno_min` / `sesno_max` | 已生成的单元各自对应到的会话里，最小的和最大的 |
+| `time_min` / `time_max` | 这两个会话的保存时刻；读不出为 `null` |
+| `basis` | `library_watermark`：全部靠库的模型水位担保（已初始化的库的常态，两个号都等于 `library.model_sesno`）；`own_generation`：全部是本进程按需生成的（未初始化的库）；`mixed`：两种都有 |
+
+`changes`（比的是从 `from_sesno` 到 `to_sesno` 的**净**差分；数字与 `GET /api/v1/node/diff-summary?a=<from>&b=<to>&scope=subtree`
+对同一个节点的回执相同，§4.15.6）：
+
+| 字段 | 说明 |
+|---|---|
+| `from_sesno` | 比较的起点：已生成的单元对应到的会话里最早的那个（就是 `generated_at.sesno_min`） |
+| `to_sesno` | 比较的终点：`library.file_latest_sesno` |
+| `units_changed` | 这一段里有几何变化的交付单元数（含新增的、被删的），等于 `diff-summary` 的 `units.changed` |
+| `units_added` / `units_removed` | 其中新增的、被删的单元数 |
+| `elements` | 元素级计数 `{added, deleted, modified, noop}`，等于 `diff-summary` 的 `elements`。`noop` = 记录改了但不影响几何 |
+| `unattributed` | 有不属于任何生成单元的构件发生了几何变化（例如 ZONE 自己挪了位置），这类变化算不到某个单元头上 |
+
+`precheck`：
+
+| 字段 | 说明 |
+|---|---|
+| `units_to_generate` | 对这个节点发一次不带 `force` 的 `/model/generate` 至少要生成的单元数：`missing + failed` |
+| `needs_confirm` | 要不要先让人确认：`阈值 > 0 且 units_to_generate > 阈值` |
+| `confirm_threshold_units` | 阈值。与 §4.15.6 是同一个（环境变量 `MODEL_HISTORY_CONFIRM_UNITS`，缺省 20，0 = 从不要求确认） |
+
+`data_ingest`（2026-11-19，Spec 041，ADR-103）：节点所在的库里有没有这个节点的入库数据；缺的话，人确认之后能不能经
+§4.5.4 排一次整库入库。只读：不入队，不动水位、失败账、队列与暂停标志；查询失败报「没查成」，不让预检本身失败。
+前端只在 `action = would_enqueue` 时问人（「先解析保存 / 直接生成 / 取消」），人选「先解析保存」才调 §4.5.4；
+`/model/generate` 照常生成显示，不等入库。老后端没有这一块：客户端按「不问、只生成模型」处理。
+
+| 字段 | 说明 |
+|---|---|
+| `enabled` | 开关 `node_generate_data_ingest`（§4.1 `node_generate_ingest.enabled`） |
+| `libraries` | 现在恒为一条：节点所在的库。形状见下表，§4.5.4 的回执同一个形状 |
+
+`libraries[]`：
+
+| 字段 | 说明 |
+|---|---|
+| `dbnum` | 库号 |
+| `verdict` | `present`（行都在；只是版本旧也算在）/ `missing` / `unknown`（没查成：读水位或点查失败、5 秒内没有结果；不当有，也不当没有）/ `not_applicable`（读透形态，不入库）/ `disabled`（开关关着） |
+| `missing_reason` | `missing` 时：`never_ingested`（没有数据版本；或有数据版本、库里却一行 `pe` 都没有——按首次导入排）/ `node_rows_missing`（入过库，但选中节点或生成根在库里查不到 `pe` 行——按增量排）；其余为 `null` |
+| `checked` / `missing` / `truncated` | 点查了几个记录号（选中节点 + 生成根，去重后最多 2000 个）、缺几个、有没有因为上限没查全。没点查时（从没入库、没查成、不适用、关着）为 0 / 0 / `false` |
+| `action` | 见下表 |
+| `intent` | `first_import` / `incremental` / `reinitialize`（落到的那条批次是整库重建——重启恢复、回退检出或人工重新解析排的；并进去的也按整库重建跑）；不用排时为 `null` |
+| `task_id` | 在跑 / 排着 / 会并入的那条任务；§4.5.4 排上后是新排或并入的那条 |
+| `prerequisites` | §4.5.4 随这次带出或并入的系统库批次 `[{dbnum, task_id}]`；预检里恒为 `[]` |
+| `released_under_pause` | 队列暂停中、这个库的行带着节点标记被放行 |
+| `reason` | `action = not_enqueued` 时的原因码，见下表；其余为 `null` |
+| `message` | 给人看的一句话，前端状态条原样显示 |
+| `applied_sesno` | 读到的库内数据版本；没读成为 `null` |
+| `file_latest_sesno` | 库文件最新会话，与 `library.file_latest_sesno` 是同一个数 |
+| `last_failure` | 失败账上这个库的那一页 `{reason, at, cause, streak, parked}`：`cause` 与 `/health.batch_failures.<dbnum>.cause` 同一个词，`parked` = 按巡检的规矩此刻已停自动重跑；没有失败为 `null` |
+
+| `action` | 何时 |
+|---|---|
+| `would_enqueue` | 只在预检里：缺数据，各道只读检查都过了，人确认后 §4.5.4 会去排 |
+| `enqueued` | 只在 §4.5.4：排上了（新排一行，或并入这个库被暂停 / 挂起挡着的排队行） |
+| `already_queued` / `already_running` | 这个库已有批次排着 / 在跑，不再排一条；`task_id` 指向它 |
+| `not_enqueued` | 缺数据却排不了，原因见 `reason` |
+| `none` | 不用排：数据在、没查成、读透形态、开关关着 |
+
+只读检查的顺序固定，有结论就停：判定 → 这个库的队列行（在跑的 → `already_running`；排着、并且带着节点标记或没被暂停 /
+挂起挡着的 → `already_queued`；被挡着的记下，入队时并进去）→ 失败账（已停自动重跑）→「已是最新却缺行」→ 房间初始化门
+（不放宽）→ 执行范围 → 增量开关。失败账每次都窥一眼，带出 `last_failure`，不改它。
+
+`reason`（逐一可辨。前八个预检与 §4.5.4 都可能有；后七个要到扫描工程目录、入队时才知道，只在 §4.5.4 的回执里）：
+
+| 值 | 含义 |
+|---|---|
+| `parked_after_failures` | 这个库的入库此前连续失败、已停自动重跑。这里不重试、不清失败账；修好原因后在部署面板按库执行 |
+| `up_to_date_rows_missing` | 库内数据版本已是文件最新，却缺这个节点的行。要补得由人发起重新解析，这里不自动清库重建 |
+| `room_init_loading` / `room_init_degraded` / `room_init_blocked` | 房间参照模型正在初始化（等它完成后再排）/ 有缺口（没人确认之前不入队）/ 初始化受阻 |
+| `out_of_scope` / `scope_unresolved` | 这个库不在本期执行范围内 / 解不出本期执行范围。范围与扫描入队同一个谓词：MDB 没声明、`watch_dbnums` 监听限定、`--debug-dbnum` 调试限定、别的项目的库都算；`message` 里带是哪一道门（与 §4.7 的 `excluded_detail` 同一句，都经 `AiosDBManager::exclusion`）。被限定划掉的库不报 `no_candidate_file`（2026-11-20，T603） |
+| `data_incremental_off` | 数据增量消费已关（`data_incremental = false`），排了也不会跑 |
+| `no_candidate_file` / `duplicate_files` | 工程目录里没找到这个库的文件 / 这个库号对应了不止一个文件 |
+| `file_identity_blocked` / `file_rolled_back` / `file_unreadable` | 库文件身份异常 / 库文件回退了（这里不自动清库重建，请人工处理）/ 库文件读不开 |
+| `watermark_unreadable` | 这个库的入库状态（水位、扫描观察、有没有数据）读写失败 |
+| `prerequisite_blocked` | 前置的系统库过不去，这次一行都不排；`message` 里点名是哪个库、为什么 |
+
+**总判定**（`verdict`，从上到下第一条成立的为准）：
+
+| 值 | 含义 | 何时 | `verdict_reason` |
+|---|---|---|---|
+| `unknown` | 未知 | 判不了：两枚水位失配或读不到（库里那份不可信） | `watermarks_inconsistent` / `model_watermark_unavailable` |
+| `updating` | 更新中 | 这个库此刻正在被写：`data_batch_running` 或 `model_task_running` | `data_batch_running` / `model_task_running` |
+| `unknown` | 未知 | 判不了：要比的那一段差分算不出来（会话不在链上、超时） | `changes_unreadable` |
+| `empty` | 没有生成单元 | `units.total = 0`：这个节点下没有任何会产出模型的东西，不需要生成 | `null` |
+| `not_generated` | 未生成 | `units.generated = 0` | `null` |
+| `partial` | 部分生成 | `0 < units.generated < units.total` | `null` |
+| `lagging` | 落后 | 全部生成过，但生成之后这个节点下有影响模型的改动 | `units_changed`（`units.lagging > 0`）/ `other_changes`（只有归不到单元上的变化或被删的单元） |
+| `latest` | 最新 | 全部生成过，生成之后这个节点下没有影响模型的改动 | `null` |
+
+`unknown` 与 `updating` 时其余字段照常给出、按读到的事实计数，只是不下「最新 / 落后」的结论。
+
+**一个单元算不算已生成**（与 `/model/records` 读得到读不到是同一套依据）：
+
+1. 进程内账本里这个单元最近一次生成失败、还没重新成功 → `failed`。
+2. 进程内投影里有它的回执 → `generated`，对应到的会话是回执的生成会话。
+3. 库里的整库模型读得到（`model_source = database`，或 `memory` 且原因是 `model_lagging` / `initialization_publishing`，
+   并且 `model_sesno > 0`），而这个单元在 `model_sesno` 那个会话上已经存在 → `generated`，对应到 `model_sesno`。
+   模型水位的意思就是「到这个会话为止每个生成单元都已生成并落库」（ADR-079）。回执比水位旧的单元也对应到水位：
+   它没被之后的批次碰过，那份模型到水位仍然有效。
+4. 其余 → `missing`。包括：未初始化的库里本进程没生成过的单元；模型水位之后才新建、还没人生成的单元。
+
+后端重启后回执和账本都是空的：已初始化的库仍按第 3 条答；未初始化的库回到全部 `missing`——它们的模型本来就只在
+进程内存里，重启即失。
+
+**落后**（用户 2026-11-10 定的口径）：只有生成之后**真的有会话改到了这个节点下面的构件**——网格变、位置变、新增、
+删除——才算落后。E3D 登录产生的记账会话、只改名字或描述的修改都不算。所以库文件比模型水位新，不等于节点落后。
+
+- 算法：对每个已生成的单元，取它对应到的会话 V；V 等于库文件最新就不用比。否则做一次 V → 库文件最新的净差分
+  （与 `node/diff-summary` 同一份计算，影响判定用的是生成那条路自己的那把尺子），落在某个单元名下的几何变化把那个
+  单元记为 `lagging`。
+- 净差分：先改后改回、净结果没变的不算。
+- 这把尺子只看**节点子树里的记录**。两类情形它看不到，要等下一次数据批次由增量规划器裁决：上级节点挪了位置
+  （查 ZONE 时 SITE 动了）；跨节点的级联（连接对端、电缆端点、设计引用）。
+- `units.exact = false`：归不到单元上的变化被截断（`diff-summary` 每组最多列 500 行）；已生成的单元对应到 4 个以上
+  不同的会话（只比最早和最近的几段，其余按最早那一段算，可能多报）；或者要比的那一段差分算不出来
+  （`verdict_reason = changes_unreadable`，此时 `changes` 为 `null`）。
+- 「生成单元」比「交付单元」宽：交付单元（BRAN / HANG / SUPPO / EQUI 等）之外，不在任何交付单元下、自己有模型的构件
+  也各成一个生成单元（结构件多半如此）。`units.*` 数的是生成单元；`changes.units_changed` 数的是交付单元（与
+  `diff-summary` 同口径）。后一类生成单元**内部**的改动算不到它头上，记在 `changes.unattributed`，节点照样判 `lagging`
+  （`verdict_reason = other_changes`）。本机实测：1112 的 SITE `9304/2` 有 18 个生成单元、0 个交付单元；7999 的
+  `24383/80211` 是 3362 对 910；7333 的 `23717/2` 是 12433 对 12433。
+
+**与别的接口的关系**
+
+- `latest` **不保证** `/model/generate` 会跳过：它在库水位落后于库文件、或后端重启过时会把根整根重算一遍
+  （§4.5，ADR-089）。所以不要拿 generate 去「刷新到最新」。已初始化的库追到最新走 `POST /api/v1/update/execute`
+  （只重算被改到的根，并推进水位）；未初始化的库才对节点发不带 `force` 的 generate。
+- `node/versions?since_sesno=<model_sesno>` 没有非 `noop` 的行 ⇒ 这里一定不是 `lagging`。反过来不一定：那张表逐会话
+  算，先改后改回会各记一行，这里按净差分不算。
+- 分组（GPWL / GPSET）不展开：对分组问会回 `empty`。要看成员请逐个问。
+- 范围强制重生成（右键「重新生成模型」）进行到一半时不单列 `updating`，按当时读到的计数回（通常是 `partial`）。
+
+**错误**（信封同 §3，码沿用 §4.15 那一族）
+
+| HTTP | code | 场景 |
+|---|---|---|
+| 400 | `INVALID_REFNO` | `refno` 缺失或解不出 |
+| 404 | `REFNO_NOT_FOUND` | 库文件最新会话上没有这个元素；或它解出的库不在当前 MDB、不是设计库 |
+| 503 | `SOURCE_NOT_FOUND` | 库文件打不开，或水位读不到（数据库暂时不可用） |
+| 500 | `internal` | 其余 |
+
+**缓存与代价**
+
+- 进程内缓存两类**只由库文件决定**的中间结果：子树的生成单元清单；一段会话之间的净差分。键里带库文件指纹
+  （路径 + 长度 + 修改时刻），文件一动就失效；各最多 256 项，满了整体清空；重启即失。
+- 水位、回执、账本、任务登记每次现读，不缓存——它们变了，下一次请求就看得到。
+- 库文件已经追平（`model_sesno = file_latest_sesno`）时不做差分。
+
+### 4.5.4 `POST /api/v1/node/data-ingest` — 人确认后带出节点所属库整库入库（2026-11-19，Spec 041，ADR-103）
+
+- 为什么有它：在模型树上生成一个节点的模型时，它所在的库若还没解析进数据库（或缺这个节点的行），生成走「只写内存」的路，
+  库里没有 `pe` / 属性 / 属主边。§4.5.3 的 `data_ingest` 报 `would_enqueue` 时前端先问人，人选「先解析保存」才调这一条，
+  把**整个库**排进数据批次队列（ADR-011 那一条）；模型照常经 §4.5 生成显示，不等入库。
+- 排的是整库，走人工执行（§4.3）同一份扫描与入队：同一套门（执行范围、文件身份、房间初始化、系统库先行），结果与按库初始化
+  相同。与人工入口不同的五处：不清失败账、不放开模型重试、已停自动重跑的库不重试、文件回退不清库（只报
+  `file_rolled_back`）、按库给结构化回执；目标库或任何一个前置系统库过不去，就一行不排。
+- 队列暂停（§4.8）时只放行这个库带节点标记的行，以及阶段早于它的系统库行，别的行照旧不出队；持久化的暂停标志不改，
+  做完队列仍是暂停。标记只在内存里：后端重启后不再放行，这一行按暂停照旧排着；再确认一次会重新打上。
+- 只有这一条排节点来源的入库。节点生成（§4.5）本身不判、不排、回执不变；显示查询、整库模型接口、启动续跑、增量与
+  初始化内部的生成也都不排。
+
+**请求**
+
+`POST /api/v1/node/data-ingest`，JSON 体：`{ "refno": "24381/535" }`
+
+| 字段 | 要求 |
+|---|---|
+| `refno` | 必填。`a/b` 或 `a_b`，任意节点（同 §4.5.3）。只带一个节点，所属的库由服务端解出 |
+| 身份字段 | 可省，同 §3。执行范围按这里的 MDB 判 |
+
+**响应 200**：开关关着、读透形态、排不了、已在排 / 在跑，都回 200，结论在 `data_ingest.libraries[0]`（形状同 §4.5.3 的
+`data_ingest`）：
+
+```json
+{ "refno": "24381/535", "dbnum": 7997,
+  "data_ingest": { "enabled": true, "libraries": [ {
+    "dbnum": 7997, "verdict": "missing", "missing_reason": "never_ingested", "checked": 0, "missing": 0, "truncated": false,
+    "action": "enqueued", "intent": "first_import", "task_id": "db-20261119-153012-a1b2",
+    "prerequisites": [ { "dbnum": 8191, "task_id": "db-20261119-153012-c3d4" } ],
+    "released_under_pause": true, "reason": null,
+    "message": "这个库没有入库数据，已排入库（首次导入，整库，任务 db-20261119-153012-a1b2）；一并带出前置库 8191（任务 db-20261119-153012-c3d4）；队列暂停中，节点带出的这几批照样放行，其余批次仍等恢复",
+    "applied_sesno": 0, "file_latest_sesno": 447, "last_failure": null } ] } }
+```
+
+- 判定与只读检查和 §4.5.3 同一份、同一顺序；走到「可以排」才扫描入队，排上报 `enqueued`。这里不会出现 `would_enqueue`。
+- `enqueued` 时 `task_id` 是新排的一行，或并入的那一行（被暂停 / 挂起挡着、没带标记的排队行：并进去并打上标记）。区间已被
+  在跑 / 排着的批次覆盖时报 `already_queued` / `already_running`。`intent` 照落到的那一行报：并进整库重建的报 `reinitialize`。
+- `prerequisites` 是这次一并带出或并入的系统库批次（第一次入库时系统库先行，ADR-025）。
+- 扫描之后才知道的门（找不到文件、同号多文件、文件身份、回退、读不开、入库状态读写、前置系统库）只在这里出现。
+- 不重复：同一库已有在排 / 在跑的行时不再排，回执指向那条任务；连着点几次也只有一条。
+- 进度看 §4.4 的任务行（`data_progress`、`units_done` / `total_units` / `units_failed`）或 §4.8 的队列快照；
+  `/health.node_generate_ingest`（§4.1）列出此刻带着节点标记的库与最近几次判定。
+
+**错误**（信封同 §3；与 §4.5.3 同一套解析与映射）
+
+| HTTP | code | 场景 |
+|---|---|---|
+| 400 | `INVALID_REFNO` | `refno` 缺失、为空或解不出 |
+| 404 | `REFNO_NOT_FOUND` | 库文件最新会话上没有这个元素；或它解出的库不在当前 MDB、不是设计库 |
+| 503 | `SOURCE_NOT_FOUND` | 直读树或库文件打不开 |
+| 500 | `internal` | 其余 |
+
+请求体不是 JSON（或没带 `Content-Type: application/json`）时由框架直接回 4xx，不带信封。旧后端没有这条路由（裸 404）：
+客户端按「排不了」处理，模型照常生成。
 
 ### 4.6 `GET /api/v1/update/pending-units` — 待重试模型单元（已退役，ADR-072 D5）
 
@@ -807,9 +1322,23 @@ plant-ui 的单根调用零影响。
   （`model_sesno` / `model_verdict` / 四格根数）与 `model_source`。回执多一格
   `"summary": true` 与 `snapshot_epoch`。队列面板按 1–5 秒一拍，拿的就是这一份；库行
   「重算模型（整库）」「清理模型（整库）」据 `initialized` 判灰，所以那一格**必须**在。
-  不补的是 `blocked` / `excluded` / `not_in_project` / `anomaly` / `write_state` /
-  `room_alignment` / `cached_pe_rows`——它们要扫源文件与 MDB 范围才答得出来，缺席时
-  客户端按 `false` / 不画处理。要全量就带上身份三件套（本项目全量实测约 50 s）。
+  2026-11-11 起还带 `excluded` / `excluded_reason` / `excluded_detail`（与全量形态同一个谓词、同一套代号，
+  见下「两种形态的一致性」）；`not_in_project` 恒为 `false`（这一份只列有文件的库）。
+  不补的是 `blocked` / `anomaly` / `write_state` / `room_alignment` / `cached_pe_rows`
+  ——它们要扫源文件、拿登记身份对现场文件才答得出来，缺席时客户端按 `false` / 不画处理。
+  要全量就带上身份三件套（本项目全量实测约 50 s；监听名单收窄到 5 个库的现场 2026-11-11 实测约 5 s）。
+- **两种形态的一致性**（2026-11-11）：同一个库在两种形态里都有行时，下面这些格是同一个答案——
+  - `file_latest_sesno` / `file_size`：**库文件头上此刻的数**。引导形状读模型树骨架钉的会话；全量形态读 MDB 成员
+    绑定的那份文件的头（`model_source::latest_source_version_of_file`，与 §4.5.3 节点模型状态的
+    `library.file_latest_sesno` 同一个函数），不是成员的库（目录库、系统库、补充名单里的库）取这一趟扫描读到的头，
+    都拿不到才退回登记表里上次扫描的观察值并在 `warnings` 里说明。此前全量形态一律报登记表里的观察值：被监听名单
+    排除的库不再被扫，那个数就停在排除之前（现场 1112 / 7999 / 7333 报 739 / 219 / 1724，文件已到 748 / 236 / 1732）。
+  - `db_type` / `file_name` / `file_path`：登记行没有文件身份时（只被房间盖章一类的写入碰过、从没被扫描登记过的库）
+    取 MDB 成员绑定的那份文件，于是这些行在全量形态里同样带模型判决与 `room_alignment`。
+  - `applied_sesno` / `initialized` / `model_*` / `model_source*`：同一趟水位读（本来就一致）。
+  - `excluded` / `excluded_reason` / `excluded_detail`：见下面 `excluded` 那一条。
+  全量形态独有的行（不在当前 MDB 里的登记行、目录库、系统库）不受影响。MDB 声明了、成员绑定里有文件、却因为被排除
+  而没被扫到也没登记过的库，全量形态现在按「排除」报并带上身份与文件最新会话号，不再报成 `not_in_project`。
 - 响应：`{ "dbnums": [...], "warnings": [...] }`，每行：
 
 ```json
@@ -828,7 +1357,7 @@ plant-ui 的单根调用零影响。
   "room_alignment": { "generation": "efd4ebe1…", "resident_generation": "efd4ebe1…",
                       "current": true },
   "anomaly": { "kind": "rollback", "file_latest_sesno": 812, "applied_sesno": 1005 },
-  "blocked": false, "excluded": false }
+  "blocked": false, "excluded": false, "excluded_reason": null, "excluded_detail": null }
 ```
 
 - `write_state`（2026-09-10，ADR-072 D1）：**这个库有没有一次没写完的任务**。它不回答
@@ -900,9 +1429,22 @@ plant-ui 的单根调用零影响。
   不清库、不改登记、连观察值也不写，`old_path` / `new_path` 随 `anomaly` 带出。它先于回退判——不拿另一份
   文件的会话号去判回退、转整库重建。
 - `blocked`：阻断的库压根不入队，队列面板没有它们的行——这里是「这个库的水位为
-  什么一直不动」的唯一出处。`excluded`：不在本期执行范围，即**当前 MDB 没有声明
-  这个 DESI**（2026-08-06 起范围只由 MDB 定，`manual_db_nums` 一类手写名单不再参与），
-  与阻断不是一回事，界面上不许合成一行。
+  什么一直不动」的唯一出处。`excluded`：不在本期执行范围（增量摄入不处理它），与阻断不是一回事，界面上不许合成一行。
+  判定只有一处（`increment_manager::in_scope_with`，两种形态都经 `AiosDBManager::exclusion` 问它）。
+  `excluded_reason`（2026-11-11）说是哪一道门，没被排除时为 `null`：
+
+  | `excluded_reason` | 含义 |
+  |---|---|
+  | `watch_dbnums` | 监听名单没点这个库（`DbOption.toml` 的 `watch_dbnums` 或启动参数 `--watch-dbnum`）。名单是人为收窄的范围：库在 MDB 里、文件也在，只是这个进程不摄入它 |
+  | `debug_dbnum` | 启动参数 `--debug-dbnum` 的调试限定没点这个库 |
+  | `not_declared_by_mdb` | 当前 MDB 没声明这个设计库，`extra_element_dbnums` 补充名单里也没有（2026-08-06 起范围由 MDB 定，`manual_db_nums` 一类手写名单不参与） |
+  | `db_type_not_ingested` | 这种库类型不参与增量摄入；登记行没有类型、成员绑定里也找不到它时也落在这一档 |
+  | `foreign_project` | 别的项目的库（库号只在项目内唯一，本库按库号做键） |
+
+  几道门同时关着时报排在前面的那一道（次序同上表前三行，与跳过日志的分发点 `increment_manager::skip_reason`
+  相同）。`excluded_detail` 是同一件事说给人听的一句，与跳过日志是同一句，监听名单的内容与来源（配置文件还是命令行）
+  都在里面。被排除的库照样报得出 `file_latest_sesno`（文件此刻到了哪个会话）与两枚水位（它上次被摄入时停在哪）：
+  「落后多少」算得出来，只是这个进程不会去追。读透形态不做增量摄入，两种形态下 `excluded` 恒为 `false`。
 - `rollback` 的库在下一轮扫描/执行时按首次导入入队（窗口 `1..file_latest`），由 worker
   冻结点复核后整库清空重建，不再长期停留在 `blocked: true`；其余五种异常照旧阻断：`name_changed`（跳过该文件）/ `type_changed` / `duplicate` /
   `missing` / `foreign_project`（`FileAnomaly::blocks()` = 除 `path_migrated` 外全阻断，`dbnum_state.rs:627-629`；回退在查 `blocks()`
@@ -1032,7 +1574,7 @@ plant3d-web 的 `/api/room/*` 与 `/api/room-tree/*` 属于另一套旧后端，
 
 | HTTP | `code` | 何时 |
 |---|---|---|
-| 409 | `unsupported` | 本进程没有房间体制（`spatial_compute` 关着 / `project_hd`·`project_hh` 特性不在） |
+| 409 | `unsupported` | 本进程没有房间体制（编译时没有 `project_hd`·`project_hh` 特性） |
 | 409 | `unsupported` | 房间归属被关（「{原因}，没有可重建的参照模型」） |
 | 409 | `updating` | 房间参照模型正在装载或重建中（`try_begin_rebuild` 拿不到），「等它翻篇再试」 |
 
@@ -1062,6 +1604,13 @@ plant3d-web 的 `/api/room/*` 与 `/api/room-tree/*` 属于另一套旧后端，
   `queue_control:main`（与水位同库，不进队列表），**活过重启**：重启后 worker 起跑
   前恢复它，队列重建完成也不开吃，直到 `resume`。
 - `POST /queue/resume` → `{ "paused": false }`：恢复出队并立即唤醒 worker。
+- 暂停的一个例外（2026-11-19，Spec 041，ADR-011 文末修订、ADR-103 决策 3）：人在节点上确认「先解析保存」（§4.5.4）排进来
+  的库，它的排队行带着节点来源标记，暂停时照样出队；阶段早于某条带标记排队行的行（随它带出的系统库）也放行。别的行
+  照旧不出队，持久化的暂停标志不改，做完仍是暂停。标记只在内存里，重启后不再放行。被放行的排队行带 `pause_release`（见下）。
+- 派发门（2026-11-20，Spec 043 FR-020 – FR-022，ADR-104）：库连接不是「连着并已落定」（§4.1 `sul_db.link` 的
+  `state = up` 且 `settled = true`）时一条也不出队。排着的行留在队里、不进失败账，行上写 `waiting_on_link`（见下）；
+  落定后照常出队。暂停先于派发门：暂停挡着的行只算暂停，不写 `waiting_on_link`；暂停时照样出队的那几行（上一条）
+  同样要等库连接。在跑的那条不归派发门管，它遇到断开怎么收尾见 ADR-104。库在进程里（mem 形态）时这道门不关。
 - 没有单条取消：队列是派生态，从队里移掉一行不会推水位，下一轮轮询照样把它发现
   回来——那是个会自己撤销的按钮（ADR-011 §9）。
 
@@ -1097,26 +1646,83 @@ plant3d-web 的 `/api/room/*` 与 `/api/room-tree/*` 属于另一套旧后端，
 ] }
 ```
 
+2026-11-19 起（Spec 041），`rows[]` 每行按 `task_id` 并上任务行的几格与面板队列表要的注记；`QueueRow` 本身不加字段
+（日志与别的读者还是原来的形状）。缺席的格子不写（不写 `null`）：
+
+| 字段 | 说明 |
+|---|---|
+| `stage` / `started_at` | 任务行的 `current_stage` / `started_at`（§4.4） |
+| `data_progress` / `units_done` / `total_units` / `units_failed` | 任务行的入库进度（§4.4「入库进度」）；排着的行没有 |
+| `source` | 这一行是怎么来的：`node_generate`（节点带出，优先；带到整库重建行上也写它）/ `manual` / `rollback`（整库重建行是谁排的，同 `reinit_trigger`）/ `rescan`（重扫发现、还没有真实触发并进来，面板写「巡检」）/ `trigger`（真实触发：保存事件、人工执行、余量续跑） |
+| `origin` / `origin_refno` | 行上有节点来源时：`origin = "node_generate"`，`origin_refno` 是带出它的节点（`a/b`） |
+| `pause_release` | 队列暂停时这一排队行照样出队的缘由：`node_generate`（自己带着节点来源）/ `prerequisite`（阶段早于某条带标记的行）。没暂停、在跑的行都没有 |
+| `waiting_on` | 被阶段闸挡着时在等的库号：队里阶段比它早、还排着或在跑的库（挂起的不算，它们不会自己往前走），加上协调器记着的、挡在它之前的库（失败 / 停放）；没被挡时不写 |
+| `dependency_write_progress` | 任务行的目录依赖写入进度（2026-11-20，Spec 043，§4.4「入库进度」）；排着的行没有 |
+| `waiting_on_link` | 派发门因库连接关着时这一排队行在等什么（2026-11-20，Spec 043 FR-021）：`{reason, since, until}`。`reason` = `unknown`（进程刚起、探活还没回过）/ `down`（断着，`since` 是判断开那一串里第一次没回的时刻）/ `settling`（恢复了、还没落定，`since` 是恢复的时刻，`until` 是落定放行的时刻）；没有时刻的那一格不写。在跑的、挂起的、暂停挡着的行都没有 |
+
+顶层多一块 `node_generate_ingest = { "active": [...] }`：此刻带着节点来源标记的库，每库一条
+`{dbnum, task_id, origin_refno, requested_at, state, prerequisites: {total, done, failed, running_dbnum}}`。`state` =
+`running` / `waiting_prerequisites`（被阶段闸挡着，或带出的系统库还没跑完）/ `queued`；`prerequisites` 按带出时记下的系统库
+任务号逐个查任务行：成了（含 `partial`）算 `done`，败了算 `failed`，在跑的报 `running_dbnum`，任务行已经不在的按做完算。
+与 `/health.node_generate_ingest.active`（§4.1）同一个构造。老后端没有这些格子，也没有这一块。
+
 ### 4.8.1 `/health.batch_failures` — 数据批次连败账（进程内）
 
 出处：`src/data_interface/batch_worker.rs:47-51`、`:412-434`、`:548-573`；`/health` 在 `handlers.rs:1000` / `:1189` 带出。
 
 - 数据批次**不自动重试**：`DATA_BATCH_PARK_AFTER = 1`（`batch_worker.rs:51`），失败一次即 park。新会话（文件右端 `end_sesno` 前进）、
   人工执行（`POST /api/v1/update/execute`）或重启进程（账本在进程内）才清账；清账不治病因，先修 §4.8.2 里那句 `reason`。
-- 账为空时整格为 `null`；否则按 dbnum（字符串键）一项：
+- **停法只有这一套，进来的原因有三种**（`cause`，`batch_worker::ParkCause`）：
+  - `data_batch`：数据窗口没收口；
+  - `model_only`：`ModelOnly` 失败，且没有一根还会按退避重试——失败的根都已判死（同一错误连败 5 次），或败在没有逐根的账可托付的地方。
+    有根还在按退避重试的 `ModelOnly` **不进这本账**（ADR-090 D1）；
+  - `whole_library_retry_limit`：**整库重排到次数上限**（2026-11-11）。模型水位从没盖过的库，稳态补偿每次重排都是整库
+    （起点 0 的 `ModelOnly`，7997 一遍约 8 分钟）；败在还会重试的根上时照上一条不停跑，但连着失败到
+    `model_whole_library_retry_limit`（`DbOption.toml`；环境变量 `AIOS_MODEL_WHOLE_LIBRARY_RETRY_LIMIT` 压过；缺省 **3**，`0` = 不限）
+    就停下等人。没到上限时的次数在 `/health.whole_library_retries`（下）。
+  - 三种谁先到谁算。缺省上限 3 小于判死线 5，所以从没盖过水位的库上先到的是第三种；盖过水位的库重试只重算欠账的根，
+    不数第三种。
+- 解除按原因给（`unblock`）。三种原因现在是同样三条路——新会话、人工执行、重启——差别只在人工那一条的措辞：
+  `data_batch` 的库还有窗口可跑，`update/execute` 清账并重跑窗口；后两种的库数据多半已经追平，`update/execute` 在「已是最新」
+  那里同样清账、清失败根的退避，并当场重排模型补算（**2026-11-12 起**，回执 `model_retry_released`，§4.3；此前它在清账之前
+  早退，这两种原因的人工那一条只有整库重排），措辞是「修好原因后 POST /api/v1/update/execute（显式重试：清账、清失败根的退避，
+  模型补算立即重排，从头再数；不成仍会停下。要把全库从头重算一遍用 POST /api/v1/dbnums/{dbnum}/model/rebuild）」。
+  `model/rebuild` 仍可用：它从头重算全库，排的任务不过 park 那道闸；成了账就清，不成仍停着。
+- 账为空时整格为 `null`；否则按 dbnum（字符串键）一项（这里的每一项都是「已经停了」的库）：
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `streak` | number | 同右端连续失败次数；成功 / 右端前进 / 人工执行清零 |
 | **`parked`** | bool | `streak >= DATA_BATCH_PARK_AFTER`（`:430-434`）：不再自动重跑，等清账 |
+| **`cause`** | string | `data_batch` / `model_only` / `whole_library_retry_limit`（见上） |
+| `unblock` | array | 这种原因的三条解除路 |
 | `end_sesno` | number | 失败那批的窗口右端；不前进 = 没人往这个库里存新会话 |
-| `reason` | string | 最近一次失败的一句话（`warnings.last()` 口径，`batch_failure_log.rs:16-24`；全文看 §4.8.2 的 `batch_failure` 记录） |
+| `reason` | string | 最近一次失败的一句话。只跑模型的任务（`cause` 是 `model_only` / `whole_library_retry_limit` 的那两种）里有没生成成的根时，是它们的摘要：「N 根没生成成：根（noun）：错误原话；…；另有 K 根」——点名前三根，错误原话压成一行、截 200 字，与上一根同一句的写「同上」（2026-11-12 起，GitHub #154；此前根还在按退避重试的失败，这里是告警里不相干的最后一条或兜底话）。其余——带数据窗口的任务、没有失败的根——是 `warnings.last()`（`batch_failure_log.rs:16-24`）。全文看 §4.8.2 的 `batch_failure` 记录。到上限停的库，这一句写明「整库模型重排已连续失败 N 次，到上限」、最近一次败在哪（就是上面那句摘要）、怎么解除 |
 | `first_at` / `last_at` | string | 本轮连败首次 / 最近一次失败时刻；右端前进时 `first_at` 重置（`:465-492`；时间格式未核） |
 
 ```json
 "batch_failures": {
-  "7997": { "streak": 1, "parked": true, "end_sesno": 92, "reason": "读取增量数据失败: …",
+  "7997": { "streak": 1, "parked": true, "cause": "data_batch",
+            "unblock": ["文件长出新会话（右端 sesno 前进）", "POST /api/v1/update/execute（显式重试，立即清零）", "重启进程（账本在进程内）"],
+            "end_sesno": 92, "reason": "读取增量数据失败: …",
             "first_at": "2026-10-27T10:15:00+08:00", "last_at": "2026-10-27T10:15:00+08:00" }
+}
+```
+
+`/health.whole_library_retries` — 整库重排连败的次数（进程内；没有这种失败时为 `null`）。与 `batch_failures` 分两格：那一格只列已经停了的库，
+这一格是「还在自动重试、第几次了」；`capped` 为真的库同时也在那一格里。两格同生共死：清账、右端前进一起清。
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `failed_runs` | number | 同右端连着失败了几次整库重排（成了 / 右端前进 / 清账归零） |
+| `limit` | number | 记这一次时生效的上限；`0` = 不限 |
+| `capped` | bool | 到没到上限（到了就停，见 `batch_failures.<dbnum>.cause`） |
+| `end_sesno` / `reason` / `first_at` / `last_at` | | 同 `batch_failures` |
+
+```json
+"whole_library_retries": {
+  "7997": { "failed_runs": 2, "limit": 3, "capped": false, "end_sesno": 1139, "reason": "3 根生成失败 …",
+            "first_at": "2026-11-11T19:00:00+08:00", "last_at": "2026-11-11T19:09:00+08:00" }
 }
 ```
 
@@ -1155,12 +1761,14 @@ plant3d-web 的 `/api/room/*` 与 `/api/room-tree/*` 属于另一套旧后端，
 | `save_time` | string \| null | 窗口右端那次保存在 E3D 里的时刻（回答「这批对应我哪次 SAVEWORK」） |
 | `file_path` | string \| null | |
 | `died_at` | string \| null | 死在哪一步（`TaskEntry::current_stage`） |
-| `reason` / `reason_from` | string | 权威失败原因及其来源 |
+| `reason` / `reason_from` | string | 权威失败原因及其来源。来源依次是：`result.batch.message`（数据批次自己的原话）；`result.units（没生成成的根）`（没有数据批次的消息、单元清单里有失败的根时：根摘要，形状同 §4.8.1 的 `reason`；2026-11-12 起，GitHub #154）；`warnings.last()（…）`；三样都没有才是 `无` |
 | `warnings` | array | **不截断** |
 | `streak` | number \| null | 同右端连败第几次；数据窗口已收口、失败只在模型侧时为 `null` |
 | `max_attempts` | number | `DATA_BATCH_PARK_AFTER`（= 1） |
 | **`parked`** | bool | `streak >= max_attempts`；`streak` 为 `null` 时为 `false` |
+| `park_cause` | string \| null | 这次失败让这个库停了时是哪种原因：`data_batch` / `model_only` / `whole_library_retry_limit`（§4.8.1）；没停为 `null` |
 | `auto_retry_left` | number \| null | `max_attempts - streak`（不小于 0）；`streak` 为 `null` 时为 `null` |
+| `whole_library_failed_runs` / `whole_library_retry_limit` | number \| null | 整库模型重排败在还会重试的根上时：同右端连续第几次、上限多少（`0` = 不限）。没到上限的那几次 `parked = false`；到上限的那一次 `parked = true`、`park_cause = whole_library_retry_limit`。别的失败两格都是 `null` |
 | `elapsed_ms` | number | |
 | `staging` | array | 该 dbnum 名下还挂着的暂存窗口，与 `/health` 的 `staging_windows` 同形；空 = 记录时已无窗口，非空 = 残留 |
 | `steps` | array | 每阶段一行 `{name, at, ms, ok}`；空 = 从没报过阶段；字段缺席 = 老版本记录 |
@@ -1174,18 +1782,19 @@ plant3d-web 的 `/api/room/*` 与 `/api/room-tree/*` 属于另一套旧后端，
 | `at` | string | RFC3339 |
 | `dbnum` / `db_type` / `project` / `phase` | | |
 | `streak` / `max_attempts` | number | |
+| `cause` | string | 为什么停的：`data_batch` / `model_only` / `whole_library_retry_limit`（§4.8.1） |
 | `end_sesno` | number | 它不前进，就说明没人往这个库里存新会话 |
 | `file_path` | string \| null | |
-| `last_reason` | string | `warnings.last()` 口径；权威那句在同 dbnum 的 `batch_failure` 记录里 |
+| `last_reason` | string | 失败账上的那一句（同 §4.8.1 的 `reason`：只跑模型的任务有失败的根时是根摘要，其余是 `warnings.last()`）；权威那句在同 dbnum 的 `batch_failure` 记录里 |
 | `first_at` / `last_at` | string | |
 | `auto_retry` | bool | 恒 `false` |
-| `unblock` | array | 三条解法：「文件长出新会话（右端 sesno 前进）」/「POST /api/v1/update/execute（显式重试，立即清零）」/「重启进程（账本在进程内）」 |
+| `unblock` | array | 三条解法，按 `cause` 给。`data_batch`：「文件长出新会话（右端 sesno 前进）」/「POST /api/v1/update/execute（显式重试，立即清零）」/「重启进程（账本在进程内）」；`model_only` 与 `whole_library_retry_limit`：人工那一条是「修好原因后 POST /api/v1/update/execute（显式重试：清账、清失败根的退避，模型补算立即重排，从头再数；不成仍会停下。要把全库从头重算一遍用 POST /api/v1/dbnums/{dbnum}/model/rebuild）」（2026-11-12 起；此前的记录里这一条是整库重排） |
 | `unblock_note` | string | 「三条路清的是重试账不是病因；先修 batch_failure 记录里那句 reason，否则解开后仍会再 park 一次。」 |
 
 ```json
 { "records": [
     { "event": "batch_park", "at": "2026-10-27T10:15:01+08:00", "dbnum": 7997, "db_type": "DESI", "project": "HD",
-      "phase": "design", "streak": 1, "max_attempts": 1, "end_sesno": 92, "file_path": "...",
+      "phase": "design", "streak": 1, "max_attempts": 1, "cause": "data_batch", "end_sesno": 92, "file_path": "...",
       "last_reason": "读取增量数据失败: …", "first_at": "...", "last_at": "...", "auto_retry": false,
       "unblock": ["文件长出新会话（右端 sesno 前进）", "POST /api/v1/update/execute（显式重试，立即清零）", "重启进程（账本在进程内）"],
       "unblock_note": "三条路清的是重试账不是病因；先修 batch_failure 记录里那句 reason，否则解开后仍会再 park 一次。" },
@@ -1204,6 +1813,17 @@ plant3d-web 的 `/api/room/*` 与 `/api/room-tree/*` 属于另一套旧后端，
   首次导入重新解析，端点没有剩余职责（服役期间无对外消费者，plant-ui 未接入）。
 - 调用该路径现在返回 404。手工兜底保留同家族的 `DELETE /dbnums/{dbnum}/data`
   （整库快删），操作契约（暂停队列 → 等该库空闲 → 精确 confirm）不变。
+  回执（`FastDeleteDbnumResult`：`dbnum` / `ref0s` / `pe_rows` / `noun_tables` / `range_statements` / `elapsed_ms`）
+  2026-11-11 起多一格 `model_residue_rows`（GitHub #146）：整库快删的范围取自本库 `pe` 行，`pe` 从来没圈到过的模型行
+  ——按需生成对基线没落的库落的（§4.5）、初始化中途留下的——它够不着，此前回成功、那些行原样留着。现在 `pe` 删光之后
+  补一刀：范围从残留行自己的 id 圈、逐个按位解码核对确实属于本库（解到别的库就报错、不删），这一格是清掉的行数
+  （`inst_relate` + `tubi_relate`，按 `dbnum` 列数）；没有残留为 `0`，不多发一句写库。
+  **2026-11-12 起整库清库在删任何东西之前先清复合键的两张边表**（整库快删、回退重建、人工重新解析、升级清库同一条路，
+  `fast_delete::wipe_dbnum_rows_on`）：本库的管身行按 `dbnum` 列与按 Ref0 的复合键区间两种圈法删，每种三句——先顺着管身行上的
+  指针删它的盒与变换，再删行；几何边按复合键区间删（语句与 §4.5.1D 那一栏相同）。原因：隐式管身的 `aabb` / `trans` 行按身份的
+  SHA-256 做键，不在任何 Ref0 区间里；此前清库删 `pe` 顶点时管身边跟着顶点没了，盒与变换留在库里，随后的初始化一律
+  `INSERT IGNORE`，新盒写不进去——回退重建之后，身份没变、几何变了的管身停在回退之前的位置，直到那根分支下一次被重算。
+  所以这一格 `model_residue_rows` 里从此不会再有管身行（它们在前面就删了），只剩 `pe` 圈不到的 `inst_relate`。
 - **`DELETE /dbnums/{dbnum}/data/above/{watermark}`（按水位删残留）随「恢复即整库
   重初始化」退役**（2026-09-10，决策 d-747）：削库一律改走
   `POST /dbnums/{dbnum}/data/reinitialize`——它排一条整库重建批次，清库在 worker
@@ -1217,13 +1837,22 @@ plant3d-web 的 `/api/room/*` 与 `/api/room-tree/*` 属于另一套旧后端，
   读透形态（`data_face = read-through`）下 SurrealDB 里根本没有元素行，树只能从文件解。
   四条端点都只读，可选 `?project=&mdb=&namespace=`——给了就必须与本进程身份一致，
   否则 422 `identity_mismatch`（§3）。`?refno=` 收 `a/b` 与 `a_b` 两种写法。
-- `GET /tree/roots` → `{ "source": "direct", "project": "…", "mdb": "/ALL", "nodes": [...] }`：
-  每个 DESI/ISOD 库 WORL 下的 SITE 平铺。**没有单一 WORL 根**——一个 MDB 挂多个库、
-  每库一棵，客户端要单根就自己合成一个虚拟根。
-- `GET /tree/children?refno=a/b` → `{ "source", "parent": "a/b", "nodes": [...] }`：直接成员，
+- `GET /tree/roots[?nouns=SITE,APPLDW,GPWL]` → `{ "source": "direct", "project": "…", "mdb": "/ALL", "nouns": ["SITE", …], "nodes": [...] }`：
+  每个 DESI/ISOD 库 WORL 下的直接成员平铺。可选 `?nouns=`（逗号分隔、大小写不敏感、自动去重），
+  仅接受 `SITE` / `APPLDW`（WORLD 直接成员里的生成根）与 `GPWL`（分组入口，只供树导航、自身不是生成根），
+  缺省 `["SITE"]`，响应通过 `nouns` 原样回显生效列表；传空串或未知 noun 回 `400 bad_request`。
+  **没有单一 WORL 根**——一个 MDB 挂多个库、每库一棵，客户端要单根就自己合成一个虚拟根。
+- `GET /tree/children?refno=a/b` → `{ "source": "direct", "parent": "a/b", "view": "stored", "nodes": [...] }`：直接成员，
+  未传 `resolved=1` / `resolved=true` 时默认返回存储视图（`"view": "stored"`），
   按元素记录里成员表的存储顺序，服务端不截断（要分页的自己截）。
-- `GET /tree/ancestors?refno=a/b` → `{ "source", "refnos": ["a_b", …] }`：自己在前，
+- `GET /tree/ancestors?refno=a/b` → `{ "source": "direct", "refnos": ["a_b", …], "secondary_parents": [...] }`：自己在前，
   沿 OWNER 向上到库顶。
+  - `secondary_parents`（数组）：主链 `refnos` 上每一级被哪些分组经 `GPITEM` 显式收录，每项形状
+    `{ "member": "a_b", "group": "g_b", "group_noun": "GPSET", "group_name": "/..." | null, "via": "i_b" }`
+    （`member` / `group` / `via` 均为 `RefnoEnum` 下划线形，`group_name` 无名时为 `null`；只收有 `via` 的显式 GPITEM 成员，
+    不含无 `via` 的 `SCOSEL` 规则成员；开关 `group_scosel` 开着时嵌套规则组仍会继续向下展开以索引其内显式成员）。
+    反查表（`GroupIndex`）建不出来时**省略整个 `secondary_parents` 键**（不回 `[]`），避免前端把「反查不可用」误判为「不在任何分组里」，
+    且不阻断主链定位。
 - `children` / `ancestors` 的 `refno` 不在本 MDB 时回 **404 `not_found`**：既包括库里索引不到
   这个 refno，也包括其 Ref0 在定位器里反查不到任何 dbnum（`1/1` 这类）——后者是确定性的
   「不在这个 MDB」，与前者同码，客户端可负缓存（2026-09-08 前这一种误回 500 `internal`）。
@@ -1240,6 +1869,14 @@ plant3d-web 的 `/api/room/*` 与 `/api/room-tree/*` 属于另一套旧后端，
   兼容），而是 handler 在 JSON 层外包一格。它必须由服务端给：refno 的前半段是 Ref0
   不是库号（`CONTEXT.md`「Ref0 库归属」），而浏览器端的几何缓存、可见性、选中全按
   库号分桶。Ref0 不在本 MDB 骨架里时为 `null`——那是「答不出」，不是 0 号库。
+- `GET /tree/children?refno=a/b&resolved=1` → 解析视图（`"view": "resolved"`）：`GPWL` / `GPSET`
+  的 `GPITEM` 换成 `GPREF` 指向的设计元素，规则组的 `SCOSEL` 命中成员也一并回出（开关
+  `group_scosel` 开着时）。行上按类型多出 `via` / `secondary` / `rule` 三格：主链子节点三格都不出现；
+  `GPITEM` 解析成员是「那个 GPITEM 的 refno + `secondary: true` + `rule: false`」；规则成员是
+  「`via: null`（键必须出现）+ `secondary: true` + `rule: true`」。
+  展开时解析不出的坏槽在顶层 `unresolved` 数组里，每项 `{ via, target, reason }`（`via` / `target`
+  **下划线形**，`reason` 是 7 个原因码之一），**空表时整个键不出现**。这一格与 §4.5 / §4.5.2 分组回执的
+  `unresolved[]` 逐字段同形，同一个 `handlers::unresolved_slots_json`。
 - `GET /search?query=&limit=&cursor=` → `{ "source": "snapshot", "epoch", "session_vector",
   "items": [{ "name", "refno": "a/b", "dbnum", "noun" }], "total", "truncated", "next_cursor" }`：
   NAME 子串、大小写不敏感、全库扫描；`limit` 默认 100、夹在 `1..=500`；`query` 为空 400。
@@ -1247,6 +1884,53 @@ plant3d-web 的 `/api/room/*` 与 `/api/room-tree/*` 属于另一套旧后端，
   搜「PIPE」在大库上命中几万条，对全集解会把搜索拖成秒级。读不出来给空串而不是
   `null`：plant-ui 那边 `noun: String` 带 `serde(default)`，缺省可以，`null` 会让整页
   反序列化失败。
+
+### 4.10.1 `POST /api/v1/group/write` — 分组写侧异步任务（GPWL / GPSET / GPITEM / SCOSEL）
+
+把一批分组变更（建 `GPWL` / `GPSET`、加显式成员 `GPITEM` 写 `GPREF`、写规则 `SCOSEL`）登记为后台异步任务落盘（`web_service::group_write::group_write_start` → `data_interface::group_write_task::run` → `vendor/e3d-io` `Transaction`）。
+
+- **请求体**（`GroupWriteReq`）：
+  - 可选身份三件套（`project` / `mdb` / `namespace`，平铺在顶层；不一致回 `422 identity_mismatch`）；
+  - `ops`（必填、非空数组；空数组回 `400 bad_request`）：按 `kind`（`snake_case`）区分 4 种操作：
+
+| `kind` | 字段 | 语义 |
+|---|---|---|
+| `create_world` | `world`: refno、`name`: string | 在 `WORL` 下新建 `GPWL` |
+| `create_set` | `gpwl`: container、`name`: string | 在 `GPWL` 下新建 `GPSET`（落在父 `GPWL` 所在库） |
+| `add_member` | `gpset`: container、`target`: refno、`at`?: `MemberPosition` | 新建 `GPITEM` 并写 `GPREF` 隐式槽（`word_offset=11`）指向 `target`（可跨库，`target` 排除 `GPWL`/`GPSET`/`GPITEM`/`WORL`/`MNUM`）；同一 `target` 已在本组时幂等跳过 |
+| `set_rules` | `gpset`: container、`scosel`: `i32[]` | 写入 `SCOSEL`（type-20 二进制 hunk；写前经 `scosel::decode` 校验，空/截断/畸形/未支持 opcode 回 `invalid_scosel`；底层 `e3d-io` `[]` 写 len=0 hunk，不是删除属性） |
+
+  - **refno 语法**：推荐 PDMS 形式 `"a/b"`（如 `"24381/100677"`，也接受 `"a_b"` / `"a:b"`；格式非法回 `400 bad_request`）。
+  - **容器引用语法（`gpwl` / `gpset`）**：
+    - `"existing:<refno>"` — 引用库里已有的 `GPWL` / `GPSET`；
+    - `"in_batch:<N>"` — 引用本批 `ops[N]`（0-based，必须排在当前 op 之前）的 `create_world` / `create_set` 产物。
+  - **成员位置（`at`，缺省 `{ "kind": "last" }`）**：`{ "kind": "last" }` | `{ "kind": "first" }` | `{ "kind": "after", "anchor": "<gpitem_refno>" }` | `{ "kind": "before", "anchor": "<gpitem_refno>" }`。`anchor` 必须是成员表里已有的 `GPITEM` refno（不能是 `target`，也不能是本批新建的 `GPITEM`；存在性由 `e3d-io` 在执行期检查）。
+- **并发与受理**：
+  - 进程级单飞：同一时刻只允许一个 `kind = "group_write"` 任务处于 `running`，并发发起返回 **`409 conflict`**（`"已有一批分组写在进行"`）；
+  - 校验请求体通过并受理后立即返回 **`202 Accepted`**：`{ "task_id": "group-write-..." }`；进度与结果通过 `GET /api/v1/tasks/{task_id}`（§4.4，`kind = "group_write"`，阶段 `"validating"` → `"writing"` → `"done"`）查询。
+- **两阶段校验与任务结果（`GroupWriteReport`）**：
+  - **阶段 0（写前全量只读校验，`validate_ops`）**：基于 `DirectTreeService` 钉住的 `TreeStore` 视图逐条校验容器 noun、target 存在性、target noun（排除 `GPWL`/`GPSET`/`GPITEM`/`WORL`/`MNUM`）、本批重复及 `SetRules` 的 `scosel::decode` 合法性。任一条被拒即整批拒绝、**一条都不写**，任务终态 `state = "failed"`，`result = { "error": "写前校验拒绝整批（N 条不通过，一条都没写）：ops[i]=<reason>, ..." }`。拒绝原因码（`RejectReason::as_str()`）：`target_missing`、`db_not_in_mdb`、`not_a_group`、`duplicate_member`、`not_an_element`、`invalid_scosel`。
+  - **阶段 1/2（按库顺序执行，`plan_stages` → `group_exec::execute`）**：每个库开一个独立 `Transaction` 顺序提交；跨库无两阶段回滚，某个库出错即停在当前库并记入 `errors`。`errors` 为空时任务终态 `state = "succeeded"`，非空时为 `state = "partial"`。任务 `result` 为 `GroupWriteReport`：
+
+```json
+{
+  "committed": [250204],
+  "created": [[0, "2013286748/100"], [1, "2013286748/101"]],
+  "added": [[2, "2013286748/102", true]],
+  "rules_set": [[3, "2013286748/101"]],
+  "skipped": [[4, "already_member"]],
+  "errors": []
+}
+```
+
+| 字段 | 形状 | 说明 |
+|---|---|---|
+| `committed` | `u32[]` | 已成功提交的库号（按提交顺序） |
+| `created` | `[usize, string][]` | `(原批次 ops 下标, 新建容器 refno 的 a/b 串)` |
+| `added` | `[usize, string, bool][]` | `(原批次 ops 下标, GPITEM refno 的 a/b 串, inserted)`；`inserted = false` 表示目标早已在组里 |
+| `rules_set` | `[usize, string][]`（可选） | `(原批次 ops 下标, 写入规则的 GPSET refno 的 a/b 串)`；空时省略（`skip_serializing_if = "Vec::is_empty"`）以保持向后兼容 |
+| `skipped` | `[usize, string][]` | `(原批次 ops 下标, 原因码)`；当前原因码为 `"already_member"` |
+| `errors` | `[usize \| null, u32, string][]` | `(出错 op 下标或 null, 库号, 错误文本)`；开库 / 提交级错误下标为 `null` |
 
 ### 4.11 `GET /api/v1/meshes/{geo_hash}.mesh | {geo_hash}.glb` — 网格的两种线上形态
 - 同一个路由、同一道门、同一次读盘，按后缀选输出形态（`web_service::handlers::mesh_glb`）：
@@ -1409,6 +2093,103 @@ gen-model-v1 读透形态只存烘好的网格；PLINE 是目录 `SPRF.PSTR`（P
 - 幂等：再跑一次全是 `reused` / `known_skipped`，耗时只剩枚举与 L0 求值。同一账也进生成报表
   （`E3dPersistReport.lod1_*`）与逐根日志 `model root generated: … lod1={ms}`。
 
+### 4.11.4 `POST /api/v1/meshes/batch` — 一次取一批网格（`.mesh` 原样字节，2026-11-10）
+
+- 为什么有它：一个节点常有上千种网格，逐个 `GET`（§4.11）在浏览器里就是上千次请求——本机实测 1486 种网格
+  要 1.42 秒；生产的 nginx 只有 HTTP/1.1、同一主机 6 条连接，会更慢。这条路一次请求带一批键，响应是一段
+  二进制流，一个键一帧。**§4.11 的单个路由不变**：两条路读同一份文件、过同一道字符集门。
+- 只给**原网格**（§4.11 的 `lod=0`）的 `.mesh` 形态。粗网格（`?lod=1`）和 `.glb` 仍然只走 §4.11。
+- 实现在 `web_service::mesh_batch`。
+
+**请求**
+
+`Content-Type: application/json`，体：
+
+```json
+{ "keys": ["e3d_baked_v2_6f0c…", "1", "2"] }
+```
+
+| 字段 | 要求 |
+|---|---|
+| `keys` | 必填。`1..=1024` 条；每条 `[0-9A-Za-z_]{1,128}`（与 §4.11 的 `geo_hash` 是同一道门）；不许重复 |
+| `lod` | 可省。只接受 `0`，其他值 400——这条路不给粗网格，不能让 `lod=1` 被悄悄当成原网格 |
+
+其余字段忽略。不需要 `project` / `mdb`：网格键是内容寻址的，和 §4.11 一样不过身份门。
+
+**响应 200**
+
+`Content-Type: application/octet-stream`、`Cache-Control: no-store`，分块传输（没有 `Content-Length`）。
+体由一个流头、N 帧、一个流尾依次拼成，**整数一律小端**：
+
+| 段 | 长度 | 内容 |
+|---|---|---|
+| 流头 | 4 | 魔数，ASCII `PMB1`（`50 4D 42 31`）；末位是格式版本 |
+| | 4 | `u32` 帧数 N，等于请求里 `keys` 的条数 |
+| 帧 × N | 见下 | 第 i 帧对应 `keys[i]`，顺序与请求一致 |
+| 流尾 | 4 | 魔数，ASCII `PMBE`（`50 4D 42 45`） |
+| | 4 | `u32` 帧数 N，与流头相同 |
+
+一帧：
+
+| 相对帧首的偏移 | 长度 | 内容 |
+|---|---|---|
+| 0 | 1 | `u8` 状态，见下表 |
+| 1 | 1 | `u8` 键的字节数 `key_len`（1..=128） |
+| 2 | 2 | `u16` 保留，恒为 0 |
+| 4 | 4 | `u32` 内容字节数 `payload_len`（状态不是 0 时为 0） |
+| 8 | `key_len` | 键，ASCII，与 `keys[i]` 逐字节相同 |
+| | 0..7 | `00` 补齐到 8 的倍数 |
+| | `payload_len` | 内容 |
+| | 0..7 | `00` 补齐到 8 的倍数 |
+
+帧长 = `8 + ceil8(key_len) + ceil8(payload_len)`，`ceil8(n)` 是不小于 n 的最小的 8 的倍数。流头也是 8 字节，
+所以**每一帧、每一段内容相对响应体起点的偏移都是 8 的倍数**：整段收完再拆的话，可以直接在整块缓冲上
+按偏移建 `Float32Array` / `Uint32Array` 视图，不必先把每个网格拷出来。边收边拆的话，一帧有多长在收到它的
+前 8 个字节时就确定了。
+
+状态：
+
+| 值 | 含义 | 客户端怎么办 |
+|---|---|---|
+| 0 | 有。内容是这个键 `.mesh` 的原样字节，与 `GET /api/v1/meshes/{键}.mesh` 的响应体逐字节相同 | 解析；内容寻址，可以按键长期缓存 |
+| 1 | 没有这个文件 | 同 §4.11 的 404，可负缓存 |
+| 2 | 文件在，但这一次没读出来（I/O 错误，原因在服务端日志里） | 稍后重发，或对这个键走 §4.11 |
+| 3 | 没读：这一批的内容总量到了上限 | 把这一帧起的所有键再发一次 |
+| 其他 | 保留 | 当成这个键这次没拿到，走 §4.11 |
+
+**上限**
+
+- 个数：一次最多 1024 个键。超了整次 400，一个都不读。
+- 总字节：一次响应里状态为 0 的内容字节数之和不超过 32 MiB（33 554 432；帧头和补齐不计）。服务端按请求
+  顺序逐键累计：某个键的文件加上去会超、而此前已经给出过内容，那么**这一帧和它之后的所有帧**都是状态 3。
+  由此有两条保证：第 0 帧永远不是 3（单个网格再大也取得到）；3 一旦出现就一直到末尾，不会夹在中间。
+  现有网格的中位数是 5 KB、最大 2.3 MB，256 个键一批通常是几 MB，正常用法碰不到这条线。
+- 这两个数在 `/health` 的 `capabilities` 里：`mesh_batch_max_keys`、`mesh_batch_max_bytes`（§4.1）。
+  没有这两格的后端就没有这条路由。
+
+**完整性**
+
+响应体必须以流尾（`PMBE` + N）结束。没有流尾 = 中途断了（连接断开，或服务端异常）：已经收全的帧可用，
+其余的键重发。
+
+**错误**（都在发出任何响应体之前）
+
+| HTTP | code | 场景 |
+|---|---|---|
+| 400 | `bad_request` | 体不是 JSON 或形状不对；`keys` 缺失、为空、超过 1024 条、有重复、有键不合字符集；`lod` 不是 0。形状同 §3 |
+| 405 | — | **没有这条路由的旧后端**：路径落到 §4.11 的 `GET /api/v1/meshes/{file}` 上，方法不对，回 405（`Allow` 里只有 `GET`、`HEAD`，没有响应体）。客户端见 405（或经代理变成的 404）就退回逐个 `GET` |
+| 413 | `payload_too_large` | 请求体超过 2 MiB（框架的缺省上限）。1024 个键的合法请求不到 140 KB。形状同 §3 |
+
+有了这条路由之后，`GET /api/v1/meshes/batch`（方法不对）回 405，此前是 400；`batch` 不带后缀，本来就不是
+合法的单个网格路径。
+
+**服务端的做法**
+
+- 网格目录和 §4.11 是同一个解析口（`options::meshes_dir()`），键过了 `is_valid_geo_hash` 才拼路径。
+- 读盘限并发：一次请求同时在读的文件不超过 16 个，全进程这条路由同时在读的不超过 32 个。响应按请求顺序
+  流出，先读完的靠后的帧在队里等前面的。
+- 建议的用法：一批 256 个键上下，3–4 批并发。
+
 ### 4.12 模型取数源路由（`model_source`）——未初始化的库由 API 供数，已初始化的以 rocksdb 为准
 
 出处：`docs/plans/2026-09-06-rocksdb-batch-write-and-cata-dependency-plan.md` §8（共识 d-29）；
@@ -1443,13 +2224,16 @@ gen-model-v1 读透形态只存烘好的网格；PLINE 是目录 `SPRF.PSTR`（P
   fail closed 到内存读源（「缺席不是相等」，`:222-259`），报 `model_watermark_unavailable`。
 - **按根回读 durable 只给 `model_lagging`**（`ModelReadRoute::allows_durable_fallback`，`:124-130`，GitHub #74，2026-10-27）：
   数据到了 T、模型水位停在 S < T 时，库里那份是 S 时刻整库落过的完整旧快照，投影里没有回执的根（冷重启、初始化直写
-  不留投影）读它比读空集对。其余五档不许：读透的库从来不是权威；基线没落库里没有行；任务在飞时行可能写到一半；
+  不留投影）读它比读空集对。其余五档不许：读透的库从来不是权威；基线没落的库里没有已收尾的行（有也只是按需生成先写下的、
+  没有水位作保，§4.5）；任务在飞时行可能写到一半；
   水位缺席 / 倒挂说明库行不可信。
-- **`memory` 库上的 `POST /model/generate`（旧名 `/model/ensure`）**：不等初始化队列、不进 durable 队列。ingest 的临时
-  memory 路由只写进程内投影；read-through 则把同一候选投影逐根事务发布到 spawned/embedded
+- **`memory` 库上的 `POST /model/generate`（旧名 `/model/ensure`）**：不等初始化队列、自己不进数据批次队列、不盖水位；
+  库里缺这个节点的数据时，入库只在人确认之后经 §4.5.4 排（整库，2026-11-19，Spec 041，ADR-103）。ingest 的
+  内存路由以进程内投影为准；持久层是外部那台库时，每个发布的根另由写后台整根落库（2026-11-11 用户定：基线没落的库，
+  按需生成的结果也会写进库，§4.5；内嵌 kv-mem 下只有投影）。read-through 则把同一候选投影逐根事务发布到 spawned/embedded
   kv-mem（仍不落 rocksdb），连同房间边（逐根回执不落库，ADR-079）。回执多四格：
-  `dbnum`、`model_source`、`model_source_reason`、`durable`（`false` = 这批行活不过进程重启，
-  不是“没有写 process store”）；`publication_status` 取 `ready` / `empty`。
+  `dbnum`、`model_source`、`model_source_reason`、`durable`（`false` = 读者不能指望这批行活过进程重启——重启后投影是空的，
+  基线没落的库又不回读库；它不是“没有写 process store”，也不是“库里没有行”）；`publication_status` 取 `ready` / `empty`。
 - **`memory` 库上的 `POST /model/records`**：从进程内投影回，`source = "model-memory"`；请求的根按祖先理解，
   投影里它名下盖过章的生成根逐根取；一根都没有回 `200` 空数组（ADR-086，2026-10-09 起；此前是 409
   `not_generated:`，客户端先 ensure 再查的顺序已随 plant-ui ADR-0030 取消）。
@@ -1496,7 +2280,7 @@ gen-model-v1 读透形态只存烘好的网格；PLINE 是目录 `SPRF.PSTR`（P
   `degraded_blocked`）。`handlers::SpatialApiError` 仍单独成型，但理由只剩退避时长与统一信封那个固定的 2 秒不同
   （`detail` 与 `Retry-After` 自 2026-09-13 起统一信封也带得动，见 §3 的 `dependency_*`）——客户端按 `code` 分型重试，
   不要当 500。`ReadyEmpty` 放行、直接回空结果
-  （`spatial_state: "ready_empty"`）；`AIOS_SPATIAL_COMPUTE=0` 的进程恒回 503。
+  （`spatial_state: "ready_empty"`）；`AIOS_SPATIAL_COMPUTE` 已退役，空间树恒开装载。
 
 `GET /spatial/nearby` 的 query 参数（全部按字串收、服务端自己解；错误直接是 400 `bad_request`，`message` 直说哪一格错）：
 
@@ -1758,18 +2542,60 @@ query 参数（`?project=&mdb=&namespace=` 身份门同 §4.10）：
 
 ```json
 { "status": "ready | degraded | initializing | disabled | unsupported | failed",
-  "reason": "本进程算不了房间（AIOS_SPATIAL_COMPUTE=0，常驻房间模型不建）：服务端算不出房间归属",
+  "reason": "本进程算不了房间（编译时没有 project_hd / project_hh 特性，常驻房间模型不建）：服务端算不出房间归属",
   "definition_version": "…",
-  "rooms": [{ "refno": "17496_8516", "room_num": "A101", "name": "/A101-RM", "dbnum": 17496, "panel_count": 6 }] }
+  "rooms": [{ "refno": "17496_8516", "room_num": "A101", "name": "/A101-RM", "dbnum": 17496, "panel_count": 6,
+              "panel_refnos": ["17496_8520", "…"] }] }
 ```
 
-- `status` 由「本进程算不算得了房间」（`AIOS_SPATIAL_COMPUTE` 与 hd·hh 特性；`room_membership` 2026-10-23 起不再是开关）与常驻房间模型的生命周期折出：算不了 → `disabled`；`Loading` →
+- `status` 由「本进程算不算得了房间」（编译期 `project_hd`·`project_hh` 特性；`room_membership` 2026-10-23 起不再是开关，`AIOS_SPATIAL_COMPUTE` 已退役恒开）与常驻房间模型的生命周期折出：算不了 → `disabled`；`Loading` →
   `initializing`；`Unsupported` → `unsupported`；`Blocked` → `failed`；`Ready` → `ready`；`Degraded` → `degraded`（仍给清单，`reason`
   是 problems 首句——Degraded 的模型照常算房间，ADR-073 D10）。非 `ready` / `degraded` 时 `rooms` 为空、`definition_version` 为 `null`；
   `reason` 没有就不出现。客户端据此整块收起房间过滤并写原因。
 - `rooms` 只列**在册**房间（名字含 `room_key_word` 且房间号过项目命名校验的 FRMW / SBFR），按 `room_num`、refno 排；`name` 是房间元素
-  的 `NAME`（`DirectTreeService::name_of`，百级），`dbnum` 答不出为 `null`，`panel_count` 是它名下在册面板数。
+  的 `NAME`（`DirectTreeService::name_of`，百级），`dbnum` 答不出为 `null`，`panel_count` 是它名下在册面板数，`panel_refnos` 是这些
+  面板的 `a_b` 列表（前端房间视图用它构建房间体、截断直管；这一格代码里一直有，2026-11-19 补进本文的示例）。
 - 与 `nearby?rooms=` 的关系：那里的 422 `rooms_unavailable` 的 `detail.status` 就是这里的 `status`；那里的 400「不是在册房间」指的就是不在这份清单里。
+
+**`member_counts=1`——随清单给出每间房的归属构件数（2026-11-19；Spec 038，ADR-102；实现 `fast_model::spatial_room_counts` +
+`spatial_rooms::list_rooms_with_model`）**
+
+部署监控面板的「房间」页要逐间核对房间计算的结果。`member_counts=1`（`true/yes/on` 亦可；非法值 400，与 `tubes` 同一个解析）打开后，
+服务端按这份清单所依据的那一代房间模型的面板，从库里的归属关系（`room_relate`，面板 → 构件）现数每间房的构件数。要读库：
+样例工程（215 间、63,634 条关系）数一遍 4 – 5 秒，所以要了才数；不落库、不缓存（ADR-102 D1）。
+
+- **缺省关**：不带 `member_counts=` 的响应与不认识这个参数的旧版**逐字节相同**（下面两处新键都不出现），不读库，1 – 2 毫秒。
+  前端画下拉框不要带。
+- **响应**（只在带了开关、且有清单可给时出现）：`rooms[]` 每项多一格 `member_count`，顶层多一个 `member_counts`：
+
+  ```json
+  { "status": "ready",
+    "definition_version": "…",
+    "member_counts": { "status": "ready | unknown | failed", "reason": "…", "elapsed_ms": 4480,
+                       "excluded": { "tube_units": 1520, "negative": 0, "own_panels": 0, "missing": 0 },
+                       "owed_dbnums": [7997, 8000] },
+    "rooms": [{ "refno": "17496_8516", "room_num": "A101", "name": "/A101-RM", "dbnum": 17496, "panel_count": 6,
+                "panel_refnos": ["17496_8520", "…"], "member_count": 123 }] }
+  ```
+
+- **口径**（与 §4.13.6 房间树上那间房的 `count` 同一个）：一间房名下各面板的成员按 refno 去重后的个数，**不含管道分支（BRAN）本身，
+  直管段也不算**；负实体、这间房自己的面板不计。同一个成员挂在同一间房的两块面板上只算一次，挂在两间房上两间各算一次。
+  所以它**不等于** `room_relate` 的条数（样例：逐间去重后的成员合计 63,472，构件数合计 61,952，差的 1,520 全是 BRAN）。
+  没有面板的房间是确定的 0（§4.13.6 对这类房间回 404）。样例工程上树能打开的 205 间逐间相等。
+- **`excluded`**（只在 `member_counts.status = ready` 时出现）：没计入的四类各有多少（逐房去重后的合计）——`tube_units` 管道分支容器
+  （`spatial_tree_view::TUBE_UNIT_NOUNS`，与房间树同一个常量）、`negative` 负实体（`spatial_query::is_negative_noun`）、`own_panels`
+  这间房自己的面板、`missing` 关系还在而成员记录已读不出 noun 的。一个成员在一间房里只落进一类，所以
+  「`rooms[].member_count` 之和 + 四项之和」= 逐房去重后的成员总数，可以对账。
+- **数不出时不给 0**：`member_counts.status` 为 `unknown`（读透形态，归属关系不落库）或 `failed`（读库出错、超过 15 秒、或关系里有
+  解析不了的记录号——宁可整次不给也不少算）时，清单照给，每间房的 `member_count` 是 `null`，`reason` 是一句固定的话（库的报错
+  原文只进日志），`excluded` 不出现。`reason` 只在 `status` 不是 `ready` 时出现。清单里有、这次计数没覆盖到的房间同样是 `null`。
+- **`owed_dbnums`**：期望集内还欠着整库房间重算的库（升序去重），与 `/health` 点名欠账是同一份判法
+  （`room_recompute::owed_dbnums_in_scope`）；这些库的归属关系不是当前这一代，构件数可能不全。**恒出现**；评估不出来是 `null`，
+  不是 `[]`——调用方不要把 `null` 当成没有欠账。
+- **用时与封顶**：先读欠账的库，剩下的时间数构件数，两步合计不超过 15 秒；`elapsed_ms` 是两步合计的实际用时。
+- **只读**：不拿房间串行权、不拿库任务的独占权、不动任何水位；生成模型期间可以读，数的是读取那一刻的关系。
+- **没有清单时**（`status` 不是 `ready` / `degraded`）不数，`member_counts` 这个键不出现。
+- **调用方怎么认旧后端**：旧版忽略不认识的参数，回的是没有 `member_counts` 键的 200——据此判定「这个后端不给构件数」，不要比版本号。
 
 #### 4.13.5 `GET /api/v1/spatial/nearby/tree` — 同参的一次查询折成房间层级树（2026-09-20）
 
@@ -1922,6 +2748,58 @@ query 参数（`?project=&mdb=&namespace=` 身份门同 §4.10）：
 503 `spatial_not_ready`（上文，唯一带 `Retry-After` 与非空 `detail` 的一档；`centerline` 不碰树、没有这一档）；其余暂时故障
 （`DirectTreeService` 取不到、MBD 服务不可用等）按 §3 统一信封 500。
 > 三维校审域（`/api/review/*`、`/api/users/*`、`/api/auth/*`、`/files/review_attachments/*`；plant3d-web 写死的契约路径，不在 `/api/v1` 下，响应沿用旧端 `{success,…}` 信封而非 §3 的 `ApiError`）另见 `docs/specs/review-api.md`（自 plant-model-gen `:3100` 移植，`docs/plans/2026-09-12-review-backend-port-plan.md` Q10）。
+
+#### 4.13.8 `GET /api/v1/element/rooms` — 一个构件的房间归属：自身 ∪ 全部后代，带房间体制状态与完备性（2026-11-20）
+
+出处：spec 045（`specs/045-element-room-membership/`）；实现 `web_service::room_membership_api::element_rooms` + `handlers::element_rooms`。
+plant-ui「房间」页签与「查看所属房间」在服务供数下只问这一条，不再自己拼 `room_relate` 图查询（那套写法依赖 `pe` / `pe_owner`，
+平表化库里恒为空）。路径不在 `/spatial/` 下，但状态词表、`source` 取值与 §4.13.4 同一份，所以放在这里。只过身份门，只读。
+
+请求：`?refno=24384/23934`（`a/b` 或 `a_b`）+ 身份三格。
+
+```json
+{ "refno": "24384_23934",
+  "caliber": "self_and_descendants",
+  "source": "durable | memory",
+  "status": "ready | degraded | initializing | disabled | unsupported | failed",
+  "reason": "…",
+  "settled": true,
+  "settled_reason": "…",
+  "memberships": [
+    { "room": "24381_34978", "room_num": "R321", "room_code": "1RX-R321", "panel": "24381_34980",
+      "inside_count": 8, "center_dist": 2586.29, "via_member": true } ] }
+```
+
+- **口径 `caliber`**：构件自身 ∪ 它的全部后代（落盘形态按 `inst_relate.anc CONTAINS`，读透形态按投影记录的祖先链 `ancestors`，
+  后代分属几个生成根时逐根算），每间房保留最强一条边（`inside_count` 降序 → `center_dist` 升序，平局保自身边），
+  按强度排序，首条即主归属。按房间 refno 归并：同房号的两间房各占一行。恒出现，目前只有这一个取值。
+  口径为什么是全部后代：房间边挂在有几何的叶子件上，BRAN 自己没有 `inst_relate` 行，只算直接子层时 PIPE 一件都
+  找不到（AMS 上 4 个 PIPE 全答空，它们的管件在 2–9 间房里）。
+- **`status` / `reason`**：与 §4.13.4 同一处折出（`spatial_rooms::rooms_availability`）。非 `ready` / `degraded` 时不读边：
+  `memberships` 为 `[]`、`settled` 为 `null`。这不是错误，照样 200。`reason` 只在 `status` 不是 `ready` 时出现。
+- **`settled`**：这份归属算完没有，**恒出现**。`true`：算完，空列表就是「不在任何房间」；`false`：还没算完——所在生成单元
+  还没按最新数据生成（或生成失败待重试）、所在库欠整库房间重算（与 §4.13.4 `owed_dbnums` 同一份判法），读透形态下房间模型正在按
+  新数据更新、或房间作业（整库重算、快照落盘）占着空间串行锁 3 秒内等不到（点查不陪长作业排队，答 `false`
+  让调用方重试）；`null`：判不了——构件不在任何生成单元里、生成凭证或欠账读不到。后代分属几个生成根时（PIPE 下的几条
+  BRAN）每一根都算完才是 `true`，有一根没算完就是 `false`、否则有一根判不了就是 `null`，`settled_reason` 点名是哪一根。
+  `settled_reason` 只在 `settled` 不是 `true` 时出现。调用方只有在 `settled = true` 时才能把空列表说成「不在任何房间」。
+  `settled = true` 时 `memberships` 不早于判定所依据的那次生成：服务端先判 `settled` 再读边（spec 045 FR-013），生成恰好落在
+  一次请求中途时，答复只会偏保守（`false`，或生成后的边），不会是生成前的边配 `true`。
+  `settled` 不是 `true` 时，落盘形态的 `memberships` 照样是读取那一刻的边——可能不全（有的根还没生成），也可能已过时
+  （待重新生成的根上挂的还是上一次生成的边）；读透形态这时是 `[]`。调用方可以先画出来，但要标明不是结论、不标
+  主归属（spec 045 FR-110）。
+- **每一格**：`room` 是房间 FRMW 的 `a_b`，面板不在册、或共用墙按房号也挑不出唯一一间时为 `null`；`room_code` 是
+  `{房间名首段}-{归一化房号}`（与 `fn::room_code` 同构，房间名与 §4.13.4 的 `name` 同源），算不出为 `null`；`inside_count`（0–8）/
+  `center_dist` 是那条边上的值，老边没有时为 `null`，**不补 0**；`via_member` 表示这条来自某个后代而不是构件自己。
+- **错误**（§3 信封）：400 `bad_request`（缺 `refno` 或解析不了）；404 `not_found`（构件在本 MDB 里不存在）；422 `container`
+  （构件是 WORL / SITE / ZONE 这类层级容器：全部后代太多，不在这里答，`message` 告诉用户去房间页签按房间看；与生成接口
+  拒绝容器同一个码）；500 `internal`（读出来的边或登记行有一格解析不了——整次失败并点名那条记录，不返回缺行的
+  列表；读库出错）。
+- **性能目标**：落盘形态 BRAN / PIPE 级构件一次查询在 AMS 上 p95 ≤ 50 ms（spec 045 FR-011；后代查询走 `idx_inst_relate_anc`）。
+- **调用方怎么认旧后端**（不要比版本号）：没有这条路由（0.1.49 及以前的正式版）→ 404 / 405 且包体**不是**错误信封；
+  只在测试站点上跑过的草稿构建 → 200 但**没有 `caliber`**（那一版不摊平边数组、按房号归并，会漏房间，不该照画）；
+  `caliber` 是 `self_and_direct_members` → 只到直接子层的旧口径（PIPE 这一层会漏房间），同样不该照画；带信封的
+  404 `not_found` 是「构件不存在」，不是没有路由。
 
 ### 4.14 `GET /api/v1/datacenter/deletes` — 交付删除记录（`datacenter_delete`）只读分页（2026-09-23，plant-ui #1）
 
@@ -2430,7 +3308,7 @@ A 时不存在 → `kind: "created"`；B 时不存在 → `"deleted"`；两头�
   不再产生新行）。`room_recalc`（曾是队列跑空时收的一轮房间收敛）随房间流程退役
   （§4.7.2，ADR-073 D1，`task_registry.rs:32-34`）：不再产生新行，`GET /tasks?kind=room_recalc` 恒回空列表。
   **现行 kind**（`src/data_interface/task_registry.rs:19-31`）：`data_batch`、`model_rebuild`（人工触发的指定 dbnum 全量模型重建，§4.5.1A）、
-  `dbnum_model_ensure`（读透 / memory-routed 库的整库即时生成，只写进程内投影、不进 durable 队列，§4.5.1B）、
+  `dbnum_model_ensure`（读透 / memory-routed 库的整库即时生成，以进程内投影为准、不进数据批次队列，§4.5.1B）、
   `model_history`（只读源会话重建进专用历史 kv-mem，§4.15.7）、`room_rebuild`（「重新生成房间」，§4.4 / §4.7.3；
   它不是退役的 `room_recalc`）；各自的状态见所在节。
 - TaskId 由 `new_task_id(prefix)` 生成，格式 `{prefix}-{yyyyMMdd-HHmmss}-{6位进程内序号}`（`task_registry.rs:394-401`；原文写的

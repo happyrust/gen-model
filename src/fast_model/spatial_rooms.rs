@@ -59,28 +59,28 @@ pub fn rooms_availability() -> RoomsAvailability {
             model: None,
         };
     }
-    if !crate::options::spatial_compute() {
-        return RoomsAvailability {
-            status: STATUS_DISABLED,
-            reason: Some(format!(
-                "{}=0：空间派生计算关闭，房间模型不装载",
-                crate::options::SPATIAL_COMPUTE_ENV
-            )),
-            model: None,
-        };
-    }
     let (status, reason) = match room_resident::lifecycle() {
-        ResidentLifecycle::Disabled { source } => (STATUS_DISABLED, Some(format!("房间模型未启用：{source}"))),
-        ResidentLifecycle::Loading { phase, .. } => {
-            (STATUS_INITIALIZING, Some(format!("房间模型正在装载（{phase}），稍后重试")))
+        ResidentLifecycle::Disabled { source } => {
+            (STATUS_DISABLED, Some(format!("房间模型未启用：{source}")))
         }
+        ResidentLifecycle::Loading { phase, .. } => (
+            STATUS_INITIALIZING,
+            Some(format!("房间模型正在装载（{phase}），稍后重试")),
+        ),
         ResidentLifecycle::Unsupported { reason } => (STATUS_UNSUPPORTED, Some(reason)),
         ResidentLifecycle::Blocked { problems } => (
             STATUS_FAILED,
-            Some(problems.first().cloned().unwrap_or_else(|| "房间模型被阻断".to_string())),
+            Some(
+                problems
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "房间模型被阻断".to_string()),
+            ),
         ),
         ResidentLifecycle::Ready { .. } => (STATUS_READY, None),
-        ResidentLifecycle::Degraded { problems, .. } => (STATUS_DEGRADED, problems.first().cloned()),
+        ResidentLifecycle::Degraded { problems, .. } => {
+            (STATUS_DEGRADED, problems.first().cloned())
+        }
     };
     if status != STATUS_READY && status != STATUS_DEGRADED {
         return RoomsAvailability {
@@ -116,6 +116,45 @@ pub struct RoomListItem {
     pub panel_count: usize,
     /// 在册边界面板的 `a_b` 列表（供前端房间视图构建 RoomSolid 截断直管与绘制半透明房间体）。
     pub panel_refnos: Vec<String>,
+    /// 归属构件数，只在请求带 `member_counts=1` 时出现（外层 `None` = 没要，键不出现）；要了但这次数不出来为
+    /// `null`（内层 `None`），不是 0。口径见 [`crate::fast_model::spatial_room_counts`]。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub member_count: Option<Option<u64>>,
+}
+
+/// `member_counts.status` 的字面值。
+pub const MEMBER_COUNTS_READY: &str = "ready";
+pub const MEMBER_COUNTS_UNKNOWN: &str = "unknown";
+pub const MEMBER_COUNTS_FAILED: &str = "failed";
+
+/// `member_counts=1` 时随清单给出的「这次构件数是怎么数的」。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MemberCounts {
+    /// [`MEMBER_COUNTS_READY`]：每间房都有数；[`MEMBER_COUNTS_UNKNOWN`]：这种形态下数不出（读透，关系不落库）；
+    /// [`MEMBER_COUNTS_FAILED`]：这次读库出错或超时。后两种下每间房的 `member_count` 都是 `null`。
+    pub status: &'static str,
+    /// 只在 `status` 不是 `ready` 时出现。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub elapsed_ms: u64,
+    /// 没计入构件数的几类成员各有多少（逐房去重后的合计）；只在 `ready` 时出现。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub excluded: Option<MemberCountsExcluded>,
+    /// 期望集内还欠着整库重算的库（这些库的归属关系不是当前代，构件数可能不全）；评估不出来为 `null`，不是 `[]`。
+    pub owed_dbnums: Option<Vec<u32>>,
+}
+
+/// 不计入构件数的四类（Spec 038 D1），一个成员在一间房里只落进一类。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct MemberCountsExcluded {
+    /// 管道分支容器（`spatial_tree_view::TUBE_UNIT_NOUNS`）：在房间树上是一层分组，不是命中。
+    pub tube_units: u64,
+    /// 负实体（`spatial_query::is_negative_noun`）。
+    pub negative: u64,
+    /// 这间房自己的边界面板。
+    pub own_panels: u64,
+    /// 关系还在、成员记录已经读不出（没有 noun）的。
+    pub missing: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -125,6 +164,9 @@ pub struct RoomsResponse {
     pub reason: Option<String>,
     /// 常驻房间模型这一代的代号（`ResidentRoomModel::input_version`）；模型不在为 `null`。
     pub definition_version: Option<String>,
+    /// 只在请求带 `member_counts=1` 且有清单可数时出现；不带时响应与没有这个字段之前逐字节相同。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub member_counts: Option<MemberCounts>,
     pub rooms: Vec<RoomListItem>,
 }
 
@@ -143,31 +185,55 @@ pub fn room_list_items(
                 name: attrs.name_of(refno),
                 dbnum: attrs.dbnum_of(refno),
                 panel_count: room.panels.len(),
-                panel_refnos: room.panels.iter().map(|panel| panel.refno().to_string()).collect(),
+                panel_refnos: room
+                    .panels
+                    .iter()
+                    .map(|panel| panel.refno().to_string())
+                    .collect(),
+                member_count: None,
             }
         })
         .collect::<Vec<_>>();
-    items.sort_by(|a, b| a.room_num.cmp(&b.room_num).then_with(|| a.refno.cmp(&b.refno)));
+    items.sort_by(|a, b| {
+        a.room_num
+            .cmp(&b.room_num)
+            .then_with(|| a.refno.cmp(&b.refno))
+    });
     items
 }
 
 /// `GET /api/v1/spatial/rooms`。
 pub fn list_rooms(attrs: &dyn ElementAttributes) -> RoomsResponse {
+    list_rooms_with_model(attrs).0
+}
+
+/// 清单，连同它所依据的那一代常驻模型（没有清单可给时为 `None`）。
+///
+/// `member_counts=1` 要按**这份清单自己的**面板去数构件数：再取一次模型可能已经换代，数出来的就不是清单上这几间房的。
+pub(crate) fn list_rooms_with_model(
+    attrs: &dyn ElementAttributes,
+) -> (RoomsResponse, Option<Arc<ResidentRoomModel>>) {
     let availability = rooms_availability();
     let Some(model) = availability.model else {
-        return RoomsResponse {
-            status: availability.status,
-            reason: availability.reason,
-            definition_version: None,
-            rooms: Vec::new(),
-        };
+        return (
+            RoomsResponse {
+                status: availability.status,
+                reason: availability.reason,
+                definition_version: None,
+                member_counts: None,
+                rooms: Vec::new(),
+            },
+            None,
+        );
     };
-    RoomsResponse {
+    let response = RoomsResponse {
         status: availability.status,
         reason: availability.reason,
         definition_version: Some(model.input_version()),
+        member_counts: None,
         rooms: room_list_items(&model.map.rooms, attrs),
-    }
+    };
+    (response, Some(model))
 }
 
 /// 请求里点到的一间在册房间。
@@ -209,7 +275,10 @@ impl RoomScope {
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
         if self.library_alignment_current == Some(false) {
-            out.push("房间归属不是当前代：所在库的房间边还没对齐到当前房间模型，结果可能过期".to_string());
+            out.push(
+                "房间归属不是当前代：所在库的房间边还没对齐到当前房间模型，结果可能过期"
+                    .to_string(),
+            );
         }
         out
     }
@@ -263,7 +332,12 @@ fn select_rooms(
     let mut rooms = Vec::with_capacity(requested.len());
     let mut panels: PanelRooms = HashMap::new();
     for refno in requested {
-        let Some(room) = model.map.rooms.iter().find(|room| room.room.refno() == *refno) else {
+        let Some(room) = model
+            .map
+            .rooms
+            .iter()
+            .find(|room| room.room.refno() == *refno)
+        else {
             return Err(SpatialQueryError::BadRequest(format!(
                 "rooms 里的 {} 不是在册房间（名字不含房间关键词或房间号不合规），可先 GET /api/v1/spatial/rooms 看清单",
                 RefnoEnum::from(*refno).to_pdms_str()
@@ -303,9 +377,15 @@ fn resolve_members_in_memory(
         .iter()
         .map(|refno| refno.0 as i64)
         .collect::<BTreeSet<i64>>();
-    let records =
-        crate::fast_model::model_memory_store::ModelMemoryStore::global().room_records_for_members(&packed);
-    members_from_records(model, crate::options::meshes_dir(), panels, candidates, &records)
+    let records = crate::fast_model::model_memory_store::ModelMemoryStore::global()
+        .room_records_for_members(&packed);
+    members_from_records(
+        model,
+        crate::options::meshes_dir(),
+        panels,
+        candidates,
+        &records,
+    )
 }
 
 /// 纯算法部分：`records` 是候选的投影记录（可以不全——没有记录的候选计入 `unresolved`），`panels` 是所选房间的面板
@@ -323,7 +403,10 @@ pub(crate) fn members_from_records(
         .map(|record| record.source_refno)
         .map(|source| crate::data_interface::generation_root::refno_from_e3d(source).refno())
         .collect::<HashSet<_>>();
-    let mut unresolved = candidates.iter().filter(|refno| !present.contains(refno)).count();
+    let mut unresolved = candidates
+        .iter()
+        .filter(|refno| !present.contains(refno))
+        .count();
     if records.is_empty() {
         return Ok(Members {
             set: HashSet::new(),
@@ -342,7 +425,10 @@ pub(crate) fn members_from_records(
                     Ok(mut some) => edges.append(&mut some),
                     Err(_) => {
                         failed.insert(
-                            crate::data_interface::generation_root::refno_from_e3d(record.source_refno).refno(),
+                            crate::data_interface::generation_root::refno_from_e3d(
+                                record.source_refno,
+                            )
+                            .refno(),
                         );
                     }
                 }
@@ -370,11 +456,15 @@ pub(crate) fn members_from_records(
     })
 }
 
-fn parse_record_id(id: &str) -> Option<RefU64> {
-    id.trim_matches(|c| c == '⟨' || c == '⟩' || c == '`').parse::<RefU64>().ok()
+pub(crate) fn parse_record_id(id: &str) -> Option<RefU64> {
+    id.trim_matches(|c| c == '⟨' || c == '⟩' || c == '`')
+        .parse::<RefU64>()
+        .ok()
 }
 
-/// 摄入 / 落盘形态：`room_relate` 边里 `in ∈ 所选面板` 的 `out`，连同 `in` 一起取，好知道每个成员挂在哪几间房下。
+/// 「这批面板名下还作数的归属边」的取数语句：每行一条边（`panel` / `member`，`with_noun` 时再带成员的 `noun`）。
+/// 按房间过滤（[`resolve_members_durable`]）与按房间数构件数（`spatial_room_counts`）共用这一份，
+/// 「哪些边作数」只在这里写一遍；`with_noun = false` 时的文本与抽出来之前逐字相同（单测钉住）。
 ///
 /// **必须滤掉 `out.deleted = true`**：构件被删后 `pe` 行还在（`deleted` 置位）、`room_relate`
 /// 边也还在，不滤就会把已删构件算成房间成员。真库实测两块跨房面板各多算 98 个成员
@@ -382,6 +472,30 @@ fn parse_record_id(id: &str) -> Option<RefU64> {
 ///
 /// 写成 `out.deleted != true` 而不是 `!out.deleted`：老边的 `deleted` 字段是 NONE，
 /// `!NONE` 在 mem 引擎上不是 true，会误杀正常边。
+pub(crate) fn panel_member_rows_sql(panel_keys: &[String], with_noun: bool) -> String {
+    let noun = if with_noun { ", out.noun AS noun" } else { "" };
+    // 每个面板走一次图遍历，再 `array::flatten` 拼成一批，**不要**写成
+    // `FROM room_relate WHERE in IN [...]`：后者是全表扫，真库两块面板实测
+    // 1102ms，图遍历形态只要 213ms（5.2 倍），行数完全一致（3828）。
+    //
+    // 每个面板的子查询要各自先 `array::flatten` 一层：`RETURN` 的顶层会自动扁平化，
+    // 但数组字面量内部不会，不套这一层拿到的就是「数组的数组」。
+    // 数组字面量里也不能用 `UNION ALL`（SurrealDB 报 parse error）。
+    let per_panel = panel_keys
+        .iter()
+        .map(|key| {
+            format!(
+                "array::flatten([(SELECT record::id(in) AS panel, record::id(out) AS member{noun} \
+                 FROM {key}->room_relate WHERE out.deleted != true)])"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("RETURN array::flatten([{per_panel}]);")
+}
+
+/// 摄入 / 落盘形态：`room_relate` 边里 `in ∈ 所选面板` 的 `out`，连同 `in` 一起取，好知道每个成员挂在哪几间房下。
+/// 取数语句（含「滤掉已删构件」「走图遍历」两条口径）在 [`panel_member_rows_sql`]。
 async fn resolve_members_durable(panels: &PanelRooms) -> anyhow::Result<Members> {
     if panels.is_empty() {
         return Ok(Members {
@@ -390,26 +504,12 @@ async fn resolve_members_durable(panels: &PanelRooms) -> anyhow::Result<Members>
             unresolved: 0,
         });
     }
-    let mut keys = panels.keys().map(|panel| panel.to_pe_key()).collect::<Vec<_>>();
+    let mut keys = panels
+        .keys()
+        .map(|panel| panel.to_pe_key())
+        .collect::<Vec<_>>();
     keys.sort();
-    // 每个面板走一次图遍历，再 `array::flatten` 拼成一批，**不要**写成
-    // `FROM room_relate WHERE in IN [...]`：后者是全表扫，真库两块面板实测
-    // 1102ms，图遍历形态只要 213ms（5.2 倍），行数完全一致（3828）。
-    //
-    // 每个面板的子查询要各自先 `array::flatten` 一层：`RETURN` 的顶层会自动扁平化，
-    // 但数组字面量内部不会，不套这一层拿到的就是「数组的数组」。
-    // 数组字面量里也不能用 `UNION ALL`（SurrealDB 报 parse error）。
-    let per_panel = keys
-        .iter()
-        .map(|key| {
-            format!(
-                "array::flatten([(SELECT record::id(in) AS panel, record::id(out) AS member \
-                 FROM {key}->room_relate WHERE out.deleted != true)])"
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql = format!("RETURN array::flatten([{per_panel}]);");
+    let sql = panel_member_rows_sql(&keys, false);
     #[derive(serde::Deserialize)]
     struct Row {
         panel: String,
@@ -424,8 +524,8 @@ async fn resolve_members_durable(panels: &PanelRooms) -> anyhow::Result<Members>
             continue;
         };
         set.insert(member);
-        let Some(room_indices) = parse_record_id(&row.panel)
-            .and_then(|panel| panels.get(&RefnoEnum::from(panel)))
+        let Some(room_indices) =
+            parse_record_id(&row.panel).and_then(|panel| panels.get(&RefnoEnum::from(panel)))
         else {
             continue;
         };
@@ -484,7 +584,12 @@ pub async fn resolve_tree_room_scope(
     }
     let availability = rooms_availability();
     let mut scope = if let Some(model) = availability.model {
-        let rooms = model.map.rooms.iter().map(|room| room.room.refno()).collect();
+        let rooms = model
+            .map
+            .rooms
+            .iter()
+            .map(|room| room.room.refno())
+            .collect();
         resolve_room_scope(&rooms, candidates, attrs).await?
     } else {
         RoomScope {
@@ -549,7 +654,9 @@ pub async fn resolve_room_scope(
             resolve_members_in_memory(model, &panels_for_task, &candidates)
         })
         .await
-        .map_err(|join| SpatialQueryError::Internal(anyhow::anyhow!("room scope task aborted: {join}")))?
+        .map_err(|join| {
+            SpatialQueryError::Internal(anyhow::anyhow!("room scope task aborted: {join}"))
+        })?
         .map_err(SpatialQueryError::Internal)?;
         return Ok(RoomScope {
             rooms,
@@ -589,7 +696,12 @@ pub fn room_scope_from_members(
     let first_room = (!rooms.is_empty()).then_some(0usize);
     let members = members.into_iter().collect::<HashSet<_>>();
     let member_rooms = first_room
-        .map(|index| members.iter().map(|member| (*member, vec![index])).collect())
+        .map(|index| {
+            members
+                .iter()
+                .map(|member| (*member, vec![index]))
+                .collect()
+        })
         .unwrap_or_default();
     RoomScope {
         rooms,
@@ -679,7 +791,10 @@ mod tests {
         };
         let items = room_list_items(&rooms(), &attrs);
         assert_eq!(
-            items.iter().map(|item| item.room_num.as_str()).collect::<Vec<_>>(),
+            items
+                .iter()
+                .map(|item| item.room_num.as_str())
+                .collect::<Vec<_>>(),
             ["A101", "A101", "B202"]
         );
         assert_eq!(items[0].refno, refno(1).to_string());
@@ -687,8 +802,16 @@ mod tests {
         assert_eq!(items[0].dbnum, Some(4_000_000_013));
         assert_eq!(items[0].panel_count, 1);
         assert_eq!(items[0].panel_refnos, vec![refno(10).to_string()]);
-        assert_eq!(items[1].refno, refno(3).to_string(), "同房间号按 refno 兜底");
-        assert_eq!((items[1].name.as_deref(), items[1].dbnum), (None, None), "答不出就是 null");
+        assert_eq!(
+            items[1].refno,
+            refno(3).to_string(),
+            "同房间号按 refno 兜底"
+        );
+        assert_eq!(
+            (items[1].name.as_deref(), items[1].dbnum),
+            (None, None),
+            "答不出就是 null"
+        );
         assert_eq!(items[2].panel_count, 2);
     }
 
@@ -707,18 +830,32 @@ mod tests {
             &[],
             Arc::<crate::fast_model::room_resident::MeshCache>::default(),
         );
-        let (picked, panels) =
-            select_rooms(&model, &BTreeSet::from([refno(1), refno(2)])).expect("both rooms are registered");
+        let (picked, panels) = select_rooms(&model, &BTreeSet::from([refno(1), refno(2)]))
+            .expect("both rooms are registered");
         assert_eq!(
-            picked.iter().map(|room| room.room_num.as_str()).collect::<Vec<_>>(),
+            picked
+                .iter()
+                .map(|room| room.room_num.as_str())
+                .collect::<Vec<_>>(),
             ["A101", "B202"],
             "按请求里的 refno 序（BTreeSet）"
         );
         assert_eq!(panels.len(), 3);
-        assert_eq!(panels[&RefnoEnum::from(refno(10))], vec![0], "A101 的面板指回第 0 间");
-        assert_eq!(panels[&RefnoEnum::from(refno(21))], vec![1], "B202 的面板指回第 1 间");
-        let error = select_rooms(&model, &BTreeSet::from([refno(99)])).expect_err("unregistered room");
-        assert!(matches!(error, SpatialQueryError::BadRequest(message) if message.contains("不是在册房间")));
+        assert_eq!(
+            panels[&RefnoEnum::from(refno(10))],
+            vec![0],
+            "A101 的面板指回第 0 间"
+        );
+        assert_eq!(
+            panels[&RefnoEnum::from(refno(21))],
+            vec![1],
+            "B202 的面板指回第 1 间"
+        );
+        let error =
+            select_rooms(&model, &BTreeSet::from([refno(99)])).expect_err("unregistered room");
+        assert!(
+            matches!(error, SpatialQueryError::BadRequest(message) if message.contains("不是在册房间"))
+        );
     }
 
     /// 「判不出归属」是常态，不出警告；只有代次过期才提示。条数照旧进 `room_status`。
@@ -741,7 +878,11 @@ mod tests {
         scope.library_alignment_current = Some(false);
         assert_eq!(scope.warnings().len(), 1, "代次过期仍要提示");
         let status = scope.status_json();
-        assert_eq!((status.matched, status.unresolved), (2, 3), "条数仍如实上报");
+        assert_eq!(
+            (status.matched, status.unresolved),
+            (2, 3),
+            "条数仍如实上报"
+        );
         assert_eq!(status.rooms[0].room_num, "A101");
         scope.library_alignment_current = Some(true);
         assert!(scope.warnings().is_empty());
@@ -825,8 +966,15 @@ mod tests {
         )
         .expect("room calculation");
         assert_eq!(members.set, HashSet::from([refno(30)]));
-        assert_eq!(members.rooms_of, HashMap::from([(refno(30), vec![0])]), "成员经面板指回它所属的房间下标");
-        assert_eq!(members.unresolved, 1, "只有 32 没有记录；重复给的 30 有记录、不算（调用方本就先去重）");
+        assert_eq!(
+            members.rooms_of,
+            HashMap::from([(refno(30), vec![0])]),
+            "成员经面板指回它所属的房间下标"
+        );
+        assert_eq!(
+            members.unresolved, 1,
+            "只有 32 没有记录；重复给的 30 有记录、不算（调用方本就先去重）"
+        );
 
         // 另一间房的面板集：同一批记录一个都不命中。
         let other = members_from_records(
@@ -887,27 +1035,12 @@ mod tests {
     ///
     /// 用源码钉而不是夹具：`resolve_members_durable` 硬编码 `SUL_DB`，没法在 `mem://`
     /// 上搭一套等价夹具；而这条查询的口径就是它的全部内容，钉住文本足够。
+    ///
+    /// 2026-11-19（Spec 038）：取数语句抽成 `panel_member_rows_sql`，给「按房间数构件数」共用。三条断言原样
+    /// 跟着语句走（切的是语句所在的函数），另钉 `resolve_members_durable` 只经它取数、不自己再拼一份。
     #[test]
     fn durable_members_filter_soft_deleted_parts() {
-        let source = include_str!("spatial_rooms.rs");
-        // 切到下一个 `\nasync fn ` / `\nfn ` / `\n/// ` 之前，避免被函数体内第一个 `}` 截断。
-        let body = source
-            .split_once("async fn resolve_members_durable(")
-            .expect("resolve_members_durable 必须存在")
-            .1;
-        let end = ["\nasync fn ", "\nfn ", "\n/// "]
-            .iter()
-            .filter_map(|marker| body.find(marker))
-            .min()
-            .expect("函数之后必须还有别的内容");
-        let body = &body[..end];
-        // 只看代码，不看注释：注释里会提到被否决的写法。
-        let code: String = body
-            .lines()
-            .map(|line| line.trim_start())
-            .filter(|line| !line.starts_with("//"))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let (code, body) = top_level_fn("fn panel_member_rows_sql(");
         assert!(
             code.contains("out.deleted != true"),
             "落盘形态必须滤掉已删构件（写成 != true 而不是 !out.deleted：\
@@ -920,6 +1053,144 @@ mod tests {
         assert!(
             code.contains("->room_relate"),
             "必须走图遍历（{{panel}}->room_relate），它才吃索引:\n{body}"
+        );
+
+        let (caller, caller_body) = top_level_fn("async fn resolve_members_durable(");
+        assert!(
+            caller.contains("panel_member_rows_sql(&keys, false)"),
+            "resolve_members_durable 必须经 panel_member_rows_sql 取数（上面三条钉的是它）:\n{caller_body}"
+        );
+        assert!(
+            !caller.contains("room_relate") && !caller.contains("SELECT"),
+            "resolve_members_durable 不许自己再拼一份取数语句:\n{caller_body}"
+        );
+    }
+
+    /// 生产段里一个顶层函数：返回（去掉注释行的代码，原文）。从 `marker` 切到下一个顶层条目
+    /// （`\nasync fn ` / `\nfn ` / `\npub` / `\n/// `）之前，避免被函数体内第一个 `}` 截断。
+    fn top_level_fn(marker: &str) -> (String, &'static str) {
+        let source = include_str!("spatial_rooms.rs");
+        let body = source
+            .split_once(marker)
+            .unwrap_or_else(|| panic!("{marker} 必须存在"))
+            .1;
+        let end = ["\nasync fn ", "\nfn ", "\npub", "\n/// "]
+            .iter()
+            .filter_map(|next| body.find(next))
+            .min()
+            .expect("函数之后必须还有别的内容");
+        let body = &body[..end];
+        // 只看代码，不看注释：注释里会提到被否决的写法。
+        let code = body
+            .lines()
+            .map(|line| line.trim_start())
+            .filter(|line| !line.starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        (code, body)
+    }
+
+    /// 抽出来之前 `resolve_members_durable` 发给库的语句逐字抄在这里：不带 noun 时必须与它一字不差，
+    /// 带 noun 时只多 `, out.noun AS noun` 一列。
+    #[test]
+    fn panel_member_rows_sql_without_noun_is_the_statement_the_room_filter_always_sent() {
+        let keys = vec!["pe:24381_855".to_string(), "pe:24381_35186".to_string()];
+        assert_eq!(
+            panel_member_rows_sql(&keys, false),
+            "RETURN array::flatten([\
+             array::flatten([(SELECT record::id(in) AS panel, record::id(out) AS member \
+             FROM pe:24381_855->room_relate WHERE out.deleted != true)]), \
+             array::flatten([(SELECT record::id(in) AS panel, record::id(out) AS member \
+             FROM pe:24381_35186->room_relate WHERE out.deleted != true)])]);"
+        );
+        assert_eq!(
+            panel_member_rows_sql(&keys[..1], true),
+            "RETURN array::flatten([\
+             array::flatten([(SELECT record::id(in) AS panel, record::id(out) AS member, out.noun AS noun \
+             FROM pe:24381_855->room_relate WHERE out.deleted != true)])]);"
+        );
+    }
+
+    /// 不带 `member_counts` 的响应必须与加字段之前逐字节相同：两个新键都不出现，其余键的次序与写法不动。
+    #[test]
+    fn list_without_member_counts_serializes_exactly_as_before_the_fields_existed() {
+        let attrs = TableAttrs {
+            dbnums: HashMap::from([(refno(1), 4_000_000_013)]),
+            names: HashMap::from([(refno(1), "/A101-RM".to_string())]),
+        };
+        let response = RoomsResponse {
+            status: STATUS_READY,
+            reason: None,
+            definition_version: Some("gen-1".into()),
+            member_counts: None,
+            rooms: room_list_items(&rooms()[1..2], &attrs),
+        };
+        let json = serde_json::to_string(&response).expect("serializes");
+        assert_eq!(
+            json,
+            format!(
+                r#"{{"status":"ready","definition_version":"gen-1","rooms":[{{"refno":"{room}","room_num":"A101","name":"/A101-RM","dbnum":4000000013,"panel_count":1,"panel_refnos":["{panel}"]}}]}}"#,
+                room = refno(1),
+                panel = refno(10),
+            )
+        );
+        assert!(
+            !json.contains("member_count"),
+            "没要构件数时 member_count / member_counts 两个键都不许出现: {json}"
+        );
+    }
+
+    /// 要了构件数：数得出是数，数不出是 `null`——不是 0，也不是缺键。
+    #[test]
+    fn member_count_serializes_as_a_number_or_null_once_asked_for() {
+        let mut items = room_list_items(&rooms(), &TableAttrs::default());
+        items[0].member_count = Some(Some(7));
+        items[1].member_count = Some(None);
+        let json = serde_json::to_value(&items).expect("serializes");
+        assert_eq!(json[0]["member_count"], serde_json::json!(7));
+        let unknown = json[1].as_object().expect("object");
+        assert!(
+            unknown.contains_key("member_count") && unknown["member_count"].is_null(),
+            "要了但数不出是 null: {json}"
+        );
+        assert!(
+            !json[2]
+                .as_object()
+                .expect("object")
+                .contains_key("member_count"),
+            "没要就没有这个键: {json}"
+        );
+    }
+
+    #[test]
+    fn member_counts_block_serializes_reason_and_excluded_only_when_they_apply() {
+        let ready = MemberCounts {
+            status: MEMBER_COUNTS_READY,
+            reason: None,
+            elapsed_ms: 12,
+            excluded: Some(MemberCountsExcluded {
+                tube_units: 3,
+                negative: 0,
+                own_panels: 1,
+                missing: 2,
+            }),
+            owed_dbnums: Some(Vec::new()),
+        };
+        assert_eq!(
+            serde_json::to_string(&ready).expect("serializes"),
+            r#"{"status":"ready","elapsed_ms":12,"excluded":{"tube_units":3,"negative":0,"own_panels":1,"missing":2},"owed_dbnums":[]}"#
+        );
+        let failed = MemberCounts {
+            status: MEMBER_COUNTS_FAILED,
+            reason: Some("读归属关系超时".into()),
+            elapsed_ms: 15_000,
+            excluded: None,
+            owed_dbnums: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&failed).expect("serializes"),
+            r#"{"status":"failed","reason":"读归属关系超时","elapsed_ms":15000,"owed_dbnums":null}"#,
+            "欠账的库评估不出是 null，不是 []；没数成就没有 excluded（不拿 0 充数）"
         );
     }
 }

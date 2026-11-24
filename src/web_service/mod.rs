@@ -9,8 +9,15 @@
 pub mod events;
 pub(crate) mod handlers;
 mod rvm_check;
+/// 一次取一批网格（`POST /api/v1/meshes/batch`，spec §4.11.4）：一个键一帧的二进制流。
+pub(crate) mod mesh_batch;
+/// 节点模型状态与生成预检（`GET /api/v1/node/model-status`，spec §4.5.3，ADR-099）：只读、不落库。
+pub(crate) mod node_model_status;
+pub use node_model_status::node_model_status_for_manager;
 /// 显示用粗网格回填（ADR-096）：`/api/v1/mesh-lod1/backfill`。
 mod mesh_lod1;
+/// 分组写侧（GPWL / GPSET / GPITEM）：`/api/v1/group/write`。
+mod group_write;
 /// MBD 管道尺寸标注端点（`/api/mbd/v2/pipe/{refno}`，前端契约路径，不在 `/api/v1` 下）。
 pub mod mbd;
 pub mod mesh_glb;
@@ -21,8 +28,14 @@ pub mod ptset;
 /// 三维校审域（`/api/review/*`、`/api/users/*`、`/api/auth/*`），自 plant-model-gen 移植；
 /// 契约路径由 plant3d-web 写死，不在 `/api/v1` 下（`docs/plans/2026-09-12-review-backend-port-plan.md`）。
 pub mod review;
-/// 配置向导（`/setup.html` + `/api/v1/setup/*`）与「设置模式」最小启动臂。
+/// 构件 → 房间归属（`GET /api/v1/element/rooms`）：把归属口径收到服务端一处，
+/// 客户端不再自己拼 `room_relate` 图查询。
+pub(crate) mod room_membership_api;
+/// 配置向导接口（`/api/v1/setup/*`）与「设置模式」最小启动臂。
 pub mod setup;
+/// 异地协同控制面（`/api/v1/collab/*`，Spec 046）。没有 `collab_relay` 时这些路径整组不存在。
+#[cfg(feature = "collab_relay")]
+pub mod collab;
 mod ws;
 
 use std::path::{Path, PathBuf};
@@ -146,8 +159,7 @@ pub struct AppState {
     /// 启动时资源目录是否存在（spec §4.1 的 `static_assets`）。缺失不是故障：
     /// `/assets` 返回 404，REST/WS 照常，这个旗子让 `/health` 能把降级说出来。
     pub static_assets: bool,
-    /// 前端静态根。`/ops.html` 每次请求都在这里找一次磁盘副本，找不到才用内嵌的
-    /// ——所以存的是目录而不是启动时定死的结论，热替换才谈得上「不重启」。
+    /// 前端静态根（磁盘副本优先的那个目录）。
     pub ui_root: PathBuf,
     /// 运行期模型资源根。浏览器包里的 `/assets` 请求仍优先从这里取，以便模型网格
     /// 与站点配置无需重编服务即可更新。
@@ -218,6 +230,12 @@ impl ApiError {
         Self::coded(StatusCode::UNPROCESSABLE_ENTITY, "container", message)
     }
 
+    /// 分组（GPWL / GPSET）只登记成员、不拥有模型：清理和 `force` 重新生成（先清后生成）都不对它做——
+    /// 清掉的会是别处主链拥有的模型。客户端拿到这条该把操作改对成员或它们的主链节点做。
+    pub fn group_scope(message: impl Into<String>) -> Self {
+        Self::coded(StatusCode::UNPROCESSABLE_ENTITY, "group_scope", message)
+    }
+
     /// 请求本身没错，是数据的前置条件不满足。
     pub fn precondition(message: impl Into<String>) -> Self {
         Self::coded(StatusCode::UNPROCESSABLE_ENTITY, "precondition", message)
@@ -270,14 +288,7 @@ impl ApiError {
             .is_some()
         {
             Self::service_unavailable("overlay_rejected", message)
-        } else if matches!(
-            error.downcast_ref::<crate::data_interface::direct_store::DirectStoreError>(),
-            Some(
-                crate::data_interface::direct_store::DirectStoreError::NoSuchElement { .. }
-                    | crate::data_interface::direct_store::DirectStoreError::DbNotInMdb { .. }
-                    | crate::data_interface::direct_store::DirectStoreError::InvalidRefNo { .. }
-            )
-        ) {
+        } else if is_missing_element(&error) {
             Self::not_found(message)
         } else if let Some(classified) = error
             .downcast_ref::<crate::data_interface::direct_store::DirectStoreError>()
@@ -296,6 +307,19 @@ impl ApiError {
             Self::coded(StatusCode::INTERNAL_SERVER_ERROR, "internal", message)
         }
     }
+}
+
+/// 「这个元素在本 MDB 里不存在」的三种领域错误（[`ApiError::from_domain`] 据此回 404）。单列出来是给要在业务里
+/// 先分这一类的调用方用（房间归属判 `settled` 时：不存在要上抛 404，别的解不出才折成 `null`），免得再抄一份清单。
+pub(crate) fn is_missing_element(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<crate::data_interface::direct_store::DirectStoreError>(),
+        Some(
+            crate::data_interface::direct_store::DirectStoreError::NoSuchElement { .. }
+                | crate::data_interface::direct_store::DirectStoreError::DbNotInMdb { .. }
+                | crate::data_interface::direct_store::DirectStoreError::InvalidRefNo { .. }
+        )
+    )
 }
 
 /// 跨库依赖取不到时，把「等一等就有」和「等不来」分开。
@@ -362,10 +386,11 @@ fn dependency_unavailable(
 
 /// 这几个 503 是「等一等再来」，值得给客户端一个退避时长；别的 503 是「现在不行」，
 /// 不承诺什么时候行，给了反而像承诺。
-const RETRY_AFTER_CODES: [&str; 3] = [
+const RETRY_AFTER_CODES: [&str; 4] = [
     "overlay_rejected",
     "dependency_db_initializing",
     "dependency_db_unreadable",
+    "SOURCE_CHANGED",
 ];
 
 /// 浏览器端要读的响应头（实时历史几何 + 忙拒绝）。
@@ -543,18 +568,10 @@ async fn serve_with_ready(
     ));
     // 周边管道查询的直管段索引：就绪后在后台读一遍库，之后定时重读（`spatial_tube_index`）。
     crate::fast_model::spatial_tube_index::ensure_started();
-
-    // 面板有两份，说清这一次用的是哪一份。两份不一致时人只会相信屏幕上那一份，
-    // 而它到底从哪儿来，只有这里和响应头 `x-ops-panel-source` 讲得出。
-    let panel = ui_root.join("ops.html");
-    if panel.is_file() {
-        println!("运维面板：{}（磁盘副本，优先于内嵌版）", panel.display());
-    } else {
-        println!(
-            "运维面板：内嵌副本（http://{public_addr}/ops.html；在 {} 放一份即可覆盖，不必重编）",
-            panel.display()
-        );
-    }
+    // 房间欠账清扫器（issue #153）：就绪后按 tick 补「没新会话就一直不更新」的那批库。
+    // 放在这里而不是 `main`：它要用常驻参照（`frozen_room_calculator`）与任务锁，
+    // 两者都在 `AppState` 就绪之后才有意义。非落盘形态下它自己会跳（`owed_dbnums_in_scope` 回 `None`）。
+    crate::data_interface::room_recompute::ensure_debt_sweep_started();
 
     let app = Router::new()
         .route("/api/v1/health", get(handlers::health))
@@ -568,6 +585,8 @@ async fn serve_with_ready(
         .route("/api/v1/rvm-check/runs", post(rvm_check::start_run))
         .route("/api/v1/rvm-check/runs/{id}", get(rvm_check::get_run))
         .route("/api/v1/mesh-lod1/backfill", post(mesh_lod1::backfill_start))
+        // 分组写侧（GPWL / GPSET / GPITEM）：一批 op 后台落库，202 回 `task_id`，进度看 `/tasks/{id}`。
+        .route("/api/v1/group/write", post(group_write::group_write_start))
         .route(
             "/api/v1/mesh-lod1/backfill/{id}",
             get(mesh_lod1::backfill_get),
@@ -575,6 +594,17 @@ async fn serve_with_ready(
         .route(
             "/api/v1/rvm-check/runs/{id}/files/{name}",
             get(rvm_check::get_file),
+        )
+        // 库里的比对结果（`rvm_check_run` / `rvm_check_mismatch`，页面与批量命令都写）。
+        .route("/api/v1/rvm-check/history", get(rvm_check::history))
+        .route("/api/v1/rvm-check/rollup", get(rvm_check::rollup))
+        .route("/api/v1/rvm-check/mismatches", get(rvm_check::mismatches))
+        .route("/api/v1/rvm-check/reasons", get(rvm_check::reasons))
+        // 构件级结果（`rvm_check_element`）：一个带几何的构件一行，记录 id 由 refno 得出。
+        .route("/api/v1/rvm-check/elements", get(rvm_check::elements))
+        .route(
+            "/api/v1/rvm-check/element-grades",
+            get(rvm_check::element_grades),
         )
         .route(
             "/api/v1/tasks/{id}/changes",
@@ -647,6 +677,17 @@ async fn serve_with_ready(
             "/api/v1/node/versions/resolve",
             get(handlers::node_versions_resolve),
         )
+        // 节点模型状态与生成预检（spec §4.5.3，ADR-099）：生成过没有、是不是最新、要生成多少。按需算的派生量——
+        // 只读 GET，不建表、不写任何东西，后端没有任何判据读它的输出。
+        .route(
+            "/api/v1/node/model-status",
+            get(node_model_status::node_model_status),
+        )
+        // 人确认后带出节点所属库（Spec 041，ADR-103）：与生成预检同一份判定与只读检查，走到底才扫描入队。
+        .route(
+            "/api/v1/node/data-ingest",
+            post(node_model_status::node_data_ingest),
+        )
         // 构件属性时点查询（Requirement 6.13）：与 `model/history/query tool=attributes` 同一个
         // 渲染器，但不经快照回执。
         .route(
@@ -673,6 +714,10 @@ async fn serve_with_ready(
             get(handlers::dbnum_model_roots),
         )
         .route("/api/v1/query", post(handlers::query))
+        // 构件 → 房间归属（spec §4.13.8）。归属口径（强度排序、子层聚合、面板在册与否）收到服务端一处：
+        // 客户端自己拼 `room_relate` 图查询要靠 `pe` 记录和 `pe_owner` 边，平表化库里这两张表空或
+        // 不全时恒得空，同一个构件后端答得出、界面显示「无房间归属」。
+        .route("/api/v1/element/rooms", get(handlers::element_rooms))
         .route("/api/v1/search", get(handlers::search))
         .route("/api/v1/tree/roots", get(handlers::tree_roots))
         .route("/api/v1/tree/children", get(handlers::tree_children))
@@ -712,9 +757,55 @@ async fn serve_with_ready(
             "/api/v1/spatial/surface-clearance",
             get(handlers::spatial_surface_clearance),
         )
+        .route(
+            "/api/v1/spatial/point-to-surface",
+            get(handlers::spatial_point_to_surface),
+        )
+        .route(
+            "/api/v1/spatial/pipe-clearance",
+            get(handlers::spatial_pipe_clearance),
+        )
+        // 规则校验（GitHub #175）：表驱动规则的批量净距评测；`rules` 只出目录，`run` 跑评测。
+        .route("/api/v1/rule-check/rules", get(handlers::rule_check_rules))
+        .route("/api/v1/rule-check/run", get(handlers::rule_check_run))
+        // BRAN 拓扑链自检视图（GitHub #176）与 BRAN 规则评测（GitHub #320 / #314）。
+        .route(
+            "/api/v1/rule-check/bran/chain",
+            get(handlers::rule_check_bran_chain),
+        )
+        .route(
+            "/api/v1/rule-check/bran/rules",
+            get(handlers::rule_check_bran_rules),
+        )
+        .route(
+            "/api/v1/rule-check/bran/run",
+            get(handlers::rule_check_bran_run),
+        )
+        // 房间语义自检（GitHub #177）与房间语义规则评测（GitHub #250–#273）。
+        .route("/api/v1/rule-check/rooms", get(handlers::rule_check_rooms))
+        .route(
+            "/api/v1/rule-check/rooms/rules",
+            get(handlers::rule_check_room_rules),
+        )
+        .route(
+            "/api/v1/rule-check/rooms/run",
+            get(handlers::rule_check_room_run),
+        )
+        // 属性/命名/通道/桥架序列/火灾分区规则评测（GitHub #191–#284）。
+        .route(
+            "/api/v1/rule-check/attrs/rules",
+            get(handlers::rule_check_attr_rules),
+        )
+        .route(
+            "/api/v1/rule-check/attrs/run",
+            get(handlers::rule_check_attr_run),
+        )
         // 单位网格的 GLB 形态。与下面 `/assets` 的 ServeDir 是同一份 `.mesh` 的两种口径：
         // 那条给 plant-ui（原生读 rkyv），这条给浏览器（只认 glTF）。
         .route("/api/v1/meshes/{file}", get(handlers::mesh_glb))
+        // 一次取一批网格（spec §4.11.4）：请求带一组键，响应是一个键一帧的二进制流。静态段 `batch`
+        // 压过上面的 `{file}`；单个路由照旧（`batch` 不带后缀，本来就不是合法的单个网格路径）。
+        .route("/api/v1/meshes/batch", post(mesh_batch::meshes_batch))
         // 交付删除记录（`datacenter_delete`，plant-ui #1）的对外口：只读分页、每行附 `published`，
         // 不带 `instance_code`、不删行（spec §4.14；鉴权同本组其余 `/api/v1` 路由）。
         .route(
@@ -758,6 +849,7 @@ async fn serve_with_ready(
         // 全标注类型的统一端点（plant3d-web#103 M7）：任意元素按 `[mbd_type_rules]` 判型、取归属对象，
         // 管道与 `/pipe` 同一份图元；同样不在 /api/v1 下。
         .route("/api/mbd/v2/object/{refno}", get(mbd::mbd_v2_object))
+        .route("/api/mbd/v2/objects", post(mbd::mbd_v2_objects))
         // 三维校审域：同样是 plant3d-web 写死的契约路径（reviewApi.ts），响应沿用旧端
         // `{success,…}` 信封而不是本服务的 ApiError；路由清单与鉴权在 `web_service::review` 内。
         // 必须在 `.layer(...)` 之前合入，CORS / trace 才会覆盖到它。
@@ -772,19 +864,14 @@ async fn serve_with_ready(
             ),
             review::db::ReviewPersistence::Refused(refusal) => review::db::refusal_router(refusal),
         })
-        // 显式路由压过下面的 ServeDir 兜底：磁盘上没有这个文件时也要有面板，
-        // 而它自己会先去 ServeDir 同一个目录里找一次，所以有文件时结果不变。
-        .route("/ops.html", get(handlers::ops_panel))
-        // 首页过首跑闸：哨兵 `.first-run-pending` 在场时 302 到 /setup.html，
-        // 不在场时原样交给 plant-ui 静态兜底（向导完成删哨兵，无需重启即恢复）。
-        .route("/", get(setup::root_gate))
-        // 完整 plant-ui WASM 包编译进当前服务；同路径的磁盘副本仍优先，便于现场替换
-        // 配置、网格和前端包。API 路由都在 fallback 之前注册，不会被静态处理吞掉。
+        // 首页及完整 plant-ui WASM 包均由 plant_ui_web 提供；磁盘副本仍优先。
+        // API 路由都在 fallback 之前注册，不会被静态处理吞掉。
+        .route("/", get(handlers::plant_ui_web))
         .fallback(get(handlers::plant_ui_web))
         .layer(build_cors(cors_origins))
         .layer(TraceLayer::new_for_http())
         .with_state(state);
-    // setup 面（配置读写 / 探测 / 重启 / /setup.html）带自己的小状态，正常模式在这里
+    // setup API（`/api/v1/setup/*`：配置读写 / 探测 / 重启）带自己的小状态，正常模式在这里
     // 合进来；设置模式（lib.rs 最小启动臂）单独用它成军。回环闸在 handler 内按对端判。
     let bound_port = addr
         .parse::<std::net::SocketAddr>()
@@ -795,6 +882,17 @@ async fn serve_with_ready(
         ui_root.clone(),
         bound_port,
     )));
+    // 协同控制面只在正常启动臂上挂。设置模式不起中继、也不挂这组路由。
+    #[cfg(feature = "collab_relay")]
+    let app = {
+        let ctx = collab::CollabCtx::from_process();
+        crate::relay::paths::set_active(ctx.paths.clone());
+        crate::relay::resume::spawn(crate::relay::resume::ResumeHooks {
+            paths: ctx.paths.clone(),
+            project_roots: std::sync::Arc::clone(&ctx.project_roots),
+        });
+        app.merge(collab::router(ctx))
+    };
 
     // 交接窗口内重试绑定：restart 口的父进程还有零点几秒才交出端口。
     if let Some(ready) = ready {
@@ -1199,15 +1297,23 @@ mod tests {
             .split_once("\nfn resolve_asset_root")
             .expect("router must end before asset resolution")
             .0;
+        // `nearby/branches` 按路径与 handler 两段断言，不钉 `.route(...)` 的单行形态：
+        // rustfmt 会把这条折成三行，钉形态会让「只是重排缩进」也报红。
+        assert!(
+            serve.contains("\"/api/v1/spatial/nearby/branches\"")
+                && serve.contains("get(handlers::spatial_nearby_branches)"),
+            "missing spatial GET route: nearby/branches"
+        );
         for route in [
             ".route(\"/api/v1/spatial/nearby\", get(handlers::spatial_nearby))",
-            ".route(\"/api/v1/spatial/nearby/branches\", get(handlers::spatial_nearby_branches))",
             "\"/api/v1/spatial/nearby/refnos\",\n            get(handlers::spatial_nearby_refnos)",
             "\"/api/v1/spatial/nearby/tree\",\n            get(handlers::spatial_nearby_tree)",
             "\"/api/v1/spatial/negative-nouns\",\n            get(handlers::spatial_negative_nouns)",
             "\"/api/v1/spatial/nearest-clearance\",\n            get(handlers::spatial_nearest_clearance)",
             "\"/api/v1/spatial/centerline\",\n            get(handlers::spatial_centerline)",
             "\"/api/v1/spatial/surface-clearance\",\n            get(handlers::spatial_surface_clearance)",
+            "\"/api/v1/spatial/point-to-surface\",\n            get(handlers::spatial_point_to_surface)",
+            "\"/api/v1/spatial/pipe-clearance\",\n            get(handlers::spatial_pipe_clearance)",
             ".route(\"/api/v1/spatial/rooms\", get(handlers::spatial_rooms))",
             "\"/api/v1/spatial/rooms/{refno}/tree\",\n            get(handlers::spatial_room_tree)",
         ] {
@@ -1266,6 +1372,30 @@ mod tests {
         }
     }
 
+    /// 节点模型状态是按需算的派生量（ADR-099）：只此一条、只读 GET——没有写它的路由，库里也没有给它的表。
+    #[test]
+    fn node_model_status_is_a_single_read_only_get() {
+        let source = include_str!("mod.rs");
+        let serve = source
+            .split_once("async fn serve_with_ready(")
+            .expect("serve must exist")
+            .1
+            .split_once("\nfn resolve_asset_root")
+            .expect("router must end before asset resolution")
+            .0;
+        assert!(
+            serve.contains(
+                "\"/api/v1/node/model-status\",\n            get(node_model_status::node_model_status),"
+            ),
+            "node model status must be a plain GET: {serve}"
+        );
+        assert_eq!(
+            serve.matches("/api/v1/node/model-status").count(),
+            1,
+            "exactly one node model status route"
+        );
+    }
+
     /// ADR-073：按水位删除会制造无法证明完整性的局部状态，只保留只读预览。
     #[test]
     fn residue_preview_route_has_no_delete_method() {
@@ -1310,6 +1440,27 @@ mod tests {
             serve.contains(".route(\"/api/v1/meshes/{file}\", get(handlers::mesh_glb))"),
             "missing mesh GLB GET route: {serve}"
         );
+    }
+
+    /// 打包取网格是单个路由旁边的一条 POST（spec §4.11.4）：单个路由一个字不动，
+    /// 旧后端没有这一条时同一路径落到上面的 GET 上回 405，前端据此退回逐个取。
+    #[test]
+    fn mesh_batch_is_a_post_route_beside_the_single_mesh_get() {
+        let source = include_str!("mod.rs");
+        let serve = source
+            .split_once("async fn serve_with_ready(")
+            .expect("serve must exist")
+            .1
+            .split_once("\nfn resolve_asset_root")
+            .expect("router must end before asset resolution")
+            .0;
+        let single = serve
+            .find(".route(\"/api/v1/meshes/{file}\", get(handlers::mesh_glb))")
+            .expect("单个网格的 GET 路由必须还在");
+        let batch = serve
+            .find(".route(\"/api/v1/meshes/batch\", post(mesh_batch::meshes_batch))")
+            .expect("missing mesh batch POST route");
+        assert!(single < batch, "打包路由挂在单个路由之后: {serve}");
     }
 
     #[test]
@@ -1670,6 +1821,42 @@ mod tests {
         assert_eq!(
             response.headers().get(axum::http::header::RETRY_AFTER),
             Some(&HeaderValue::from_static("2"))
+        );
+    }
+
+    /// #321：版本表打开冻结会话时遇 E3D 正在写文件，必须回 503 `SOURCE_CHANGED` + `Retry-After`，
+    /// 不得误报 404 `SESSION_NOT_FOUND`；真缺会话照旧 404 且不给 `Retry-After`。
+    #[test]
+    fn version_table_source_changed_maps_to_retryable_503_while_missing_session_stays_404() {
+        let changing = handlers::unit_versions_error(
+            crate::fast_model::unit_versions::UnitVersionsError::new(
+                "SOURCE_CHANGED",
+                "打开 dbnum 8000 会话 1200 时库文件正在写入，请稍后重试",
+            ),
+        );
+        assert_eq!(changing.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(changing.code, "SOURCE_CHANGED");
+        let changing_resp = changing.into_response();
+        assert_eq!(changing_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            changing_resp.headers().get(axum::http::header::RETRY_AFTER),
+            Some(&HeaderValue::from_static("2"))
+        );
+
+        let missing = handlers::unit_versions_error(
+            crate::fast_model::unit_versions::UnitVersionsError::new(
+                "SESSION_NOT_FOUND",
+                "以会话 9999 打开 dbnum 8000 失败: session 9999 not found",
+            ),
+        );
+        assert_eq!(missing.status, StatusCode::NOT_FOUND);
+        let missing_resp = missing.into_response();
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+        assert!(
+            missing_resp
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .is_none()
         );
     }
 

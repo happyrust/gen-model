@@ -18,6 +18,8 @@
   `INSERT IGNORE`，模型面从此零 UPDATE（ADR-060 D4 已加实施注记）。
 - **不动** ADR-001 / ADR-021（`applied_sesno` 只承诺数据、须有数据支撑）、ADR-025 §7、ADR-054、ADR-057（e3d-model 纯函数；
   本 ADR 没有改 vendor crate）、ADR-060 D2（共享网格只增不删）、ADR-060（模型水位）。
+- **被引用** ADR-103（2026-11-19）：节点缺数据、人确认后带出的整库入库走本文的首次导入写法与「CATA 按 DESI 依赖入库」，不新增写法。
+  已实施：`POST /api/v1/node/data-ingest` 经人工执行同一份扫描入队，写库走现有的整库初始化（见 ADR-103「实施记录」）。
 - 证据：`docs/plans/2026-09-06-rocksdb-batch-write-and-cata-dependency-plan.md` §1（写口清单）、§9（实施记录，含 D2 修正的现场）；
   `src/test/fork_surreal_compat.rs` 双引擎用例（`dual_array_delete_*` / `dual_insert_ignore_*` / `dual_multi_target_update_*` /
   `dual_delete_then_insert_ignore_block_*` / `dual_pe_rows_replace_in_place_and_keep_their_edges`）。
@@ -44,6 +46,12 @@ plant-ui 对它要么等、要么拿到错误。
 - 两档：`Fresh`（基线 / 父层补缺：不删，只插，已有行赢）与 `Replace`（增量 / 依赖行版本前移）。
 - 切块上限 `data_interface::tx_limits`：2 MiB / 5000 写行 / 1000 元素（`DbOption.toml` `data_tx_max_bytes` /
   `data_tx_max_write_rows` / `data_tx_elements`），超限劈半；每笔事务带 pe 统计观测（`dbnum_stats::transaction`）。
+  - **2026-11-12 补（GitHub #155）**：劈到只剩一个元素还超限时，不再报
+    `single element … exceeds the data transaction limits`（那会让所在的库整库进不来），而是把这个元素的成员边
+    （`pe_owner`，一名成员一行）分几笔写：头块带它自己的全部行（`Replace` 的删除块在内）与装得下的前一段边，续块只有边、
+    照槽位顺序排在头块之后（`element_batch::append_oversize_element`）。这是事务之间唯一的先后依赖；执行口都照顺序逐笔
+    执行。上限定的是怎么切，不是什么数据收不进来。起因：D5 的依赖闭包把属主链整条带进来，每个属主带着完整的成员表——
+    MDS 支吊架目录的一个 `CATE` 名下 10,920 个 `SCOM`，APS 支撑库 250104 的初始化就死在它上面。
 - **控制面单行**（`dbnum_watermark`、`gen_root`、`model_update_pending`、`increment_update_attempt`、`dbnum_info_table` /
   `dbnum_stats_state`、`spatial_epoch`、`model_publish_*`、`root_dependency`、`side_effect_pending`、`datacenter_version`、
   `cata_dependency_state`）是状态机，保留 UPSERT / UPDATE 点写，但只许出现在尾事务 / 回执块，绝不逐元素。

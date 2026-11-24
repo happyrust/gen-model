@@ -1,0 +1,24 @@
+-- 登记: D3-sbfi-delp-move（CT-D3 / CT-A3；真实 /GW-HOLE-GW 下修改 SBFI.DELP 偏移，跨两层级联宿主 GWALL 开孔布尔）
+-- 语义: 不动宿主 GWALL 与中间父级 CMPF，仅修改 /AIOS-SUITE-T5-CMPF-C1-SB1 的 Delposition（DELP E 0 N 0 U 0 -> DELP E 0 N 0 U 300）；
+--   注：实测 SBFI 无 POS 属性、通过 DELP 控制局部偏移，与 D3-cmpf-sbfi-move 对照验证真实开孔件移位级联。
+-- expected_net: modified | restore 搭档: ida_gaps/sbfi_move_restore.mac | 前置: ida_gaps/setup_p2.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-T5-SBFI-MOVE-APPLY-ALIVE
+/AIOS-SUITE-T5-CMPF-GW1
+Q REF
+Q NAME
+/AIOS-SUITE-T5-CMPF-C1
+Q REF
+Q NAME
+Q POS
+/AIOS-SUITE-T5-CMPF-C1-SB1
+Q REF
+Q NAME
+Q DELP
+Q POS WRT /*
+DELP E 0 N 0 U 300
+Q DELP
+Q POS WRT /*
+SAVEWORK 'AIOS suite T5 ida_gaps/sbfi_move apply: SBFI-1 DELP U 0 -> 300'
+$P SUITE-T5-SBFI-MOVE-APPLY-DONE
+ALPHA LOG END

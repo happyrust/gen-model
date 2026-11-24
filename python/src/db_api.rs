@@ -15,17 +15,89 @@ use serde_json::json;
 use tokio::sync::OnceCell;
 
 use aios_core::SUL_DB;
+use aios_database::data_interface::direct_tree::{DirectTreeProvider, DirectTreeService};
+use aios_database::data_interface::element_attributes::{
+    ElementAttributeProvider, ElementAttributeService,
+};
 use aios_database::data_interface::tidb_manager::AiosDBManager;
 
 use crate::{anyhow_to_py, ensure_connected, pythonized, runtime};
 
 static MANAGER: OnceCell<Arc<AiosDBManager>> = OnceCell::const_new();
+static DIRECT_TREE: OnceCell<DirectTreeProvider> = OnceCell::const_new();
+static ELEMENT_ATTRIBUTES: OnceCell<ElementAttributeProvider> = OnceCell::const_new();
 
 /// 进程级唯一的 manager（首次调用构造：监控目录解析 + 头扫描，之后复用）。
 pub(crate) async fn manager() -> anyhow::Result<&'static Arc<AiosDBManager>> {
     MANAGER
         .get_or_try_init(|| async { Ok(Arc::new(AiosDBManager::init_form_config().await?)) })
         .await
+}
+
+pub(crate) fn current_identity() -> (String, String) {
+    let option = aios_core::get_db_option();
+    (
+        option.project_name.trim().to_owned(),
+        aios_core::helper::to_e3d_name(option.mdb_name.trim()).into_owned(),
+    )
+}
+
+/// 进程级复用的直连树服务（e3d-io 底座；每次 `.get()` 会校验文件头是否前移并按需重载）。
+pub(crate) async fn direct_tree() -> anyhow::Result<Arc<DirectTreeService>> {
+    let provider = DIRECT_TREE
+        .get_or_try_init(|| async {
+            let (project, mdb) = current_identity();
+            anyhow::Ok(DirectTreeProvider::new(project, mdb))
+        })
+        .await?;
+    provider.get().await
+}
+
+/// 进程级复用的直读属性服务（与 web 服务 `AppState.element_attributes` 同源）。
+pub(crate) async fn element_attributes() -> anyhow::Result<Arc<ElementAttributeService>> {
+    let provider = ELEMENT_ATTRIBUTES
+        .get_or_try_init(|| async {
+            let (project, mdb) = current_identity();
+            anyhow::Ok(ElementAttributeProvider::new(project, mdb))
+        })
+        .await?;
+    provider.get().await
+}
+
+/// 读透属性备份队列健康快照（与 `AppState.element_attributes.health()` 同源）。
+pub(crate) async fn element_attributes_health()
+-> aios_database::data_interface::element_attributes::ReadThroughHealth {
+    match ELEMENT_ATTRIBUTES.get() {
+        Some(provider) => provider.health().await,
+        None => Default::default(),
+    }
+}
+
+/// 读透形态人工执行后刷新已打开的属性缓存（与 `/update/execute` 读透分支刷
+/// `AppState.element_attributes` 同源）。本进程还没打开过属性服务时返回 `None`：没有缓存可刷，
+/// 不为此新开一份。
+pub(crate) async fn refresh_element_attributes_if_open()
+-> Option<anyhow::Result<aios_database::data_interface::element_attributes::EnsureReceipt>> {
+    let provider = ELEMENT_ATTRIBUTES.get()?;
+    Some(provider.refresh_cached().await)
+}
+
+/// 读取当前 `(project, mdb)` 在 `MdbMemoryStore` 中已预热快照的 `(snapshot_epoch, session_vector)`。
+pub(crate) fn mdb_snapshot_epoch_and_vector() -> (u64, Vec<serde_json::Value>) {
+    let (project, mdb) = current_identity();
+    let snapshot = aios_database::data_interface::mdb_memory_store::get(&project, &mdb);
+    let session_vector = snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.session_fingerprint())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(dbnum, _, sesno)| json!({ "dbnum": dbnum, "sesno": sesno }))
+        .collect();
+    let epoch = snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.epoch())
+        .unwrap_or_default();
+    (epoch, session_vector)
 }
 
 /// refno 输入宽容两种形态：`a/b`（web 形态）与 `a_b`（record id 形态）。

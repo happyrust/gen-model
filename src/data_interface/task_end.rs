@@ -1,19 +1,19 @@
-//! 任务收尾的一笔控制面事务（ADR-071 D3 / D6，计划 v3 S2）。
+//! 任务收尾的一笔控制面事务（ADR-071 D3，计划 v3 S2）。
 //!
 //! 一个 dbnum 任务在自己的目标 `T` 上把数据、模型两段跑完之后（房间归属随根算、随模型块
-//! 同事务落边，ADR-073 D1，收尾没有房间段），把「这一版的承诺」**一次**写进库：模型水位、
-//! 每个 Ref0 的元素统计、`state_revision`。事实全部来自任务自己手里的内存结果——一条都不
-//! 回查库，这正是它替掉的三处的代价所在：
+//! 同事务落边，ADR-073 D1，收尾没有房间段），把「这一版的承诺」**一次**写进库：数据水位
+//! （初始化并进来的那一半）、模型水位、写入标记 `finished`、`state_revision`。事实全部来自任务
+//! 自己手里的内存结果——一条都不回查库，这正是它替掉的两处的代价所在：
 //!
 //! | 换掉的 | 它原来的代价 |
 //! |---|---|
 //! | `model_watermark::complete_model_task_on` → `read_model_watermark_probe` | 每次 10 条语句、两趟 `gen_root` 全库扫（7997 实测 avg 5.5 s） |
 //! | `room_completion::PreparedRoomResult::commit_on` 的水位半边 | 房间提交与水位耦在一笔 CAS 里，房间先于模型盖章（d-73） |
-//! | `dbnum_stats` 的逐笔 ±1 观测块 | 每笔元素写都带 `$before_` / `$after_` 读回与一次 UPSERT |
 //!
-//! **谁负责什么**：本模块只负责「把任务交上来的事实写成一笔事务」。事实对不对是调用方的事
-//! ——尤其 [`TaskEnd::info`]，它是**目标索引的全量快照**，只有当任务确实把那一版的数据全部
-//! 落库了才能给；给了就按绝对值覆盖（ADR-071 D6：统计从内存序列化，不再逐笔加减）。
+//! Ref0 统计（`dbnum_info_table`，ADR-071 D6）已退役：RefNo 归哪个 dbnum 由
+//! `refno_route::refno_dbnum` 直接算出，收尾不再序列化任何按 Ref0 的计数。
+//!
+//! **谁负责什么**：本模块只负责「把任务交上来的事实写成一笔事务」。事实对不对是调用方的事。
 //!
 //! 水位那一句仍留着 ADR-060 的三条纪律：单调 `math::max`、时刻子句排在赋值之前、
 //! `WHERE (applied_sesno ?: 0) >= T` 是数据水位的第二道闸（M2）。闸挡下来不是错误，
@@ -24,12 +24,12 @@ use std::collections::BTreeMap;
 use anyhow::Context;
 use surrealdb::{Surreal, engine::any::Any};
 
-use super::dbnum_state::{DbnumState, INFO_TABLE, WATERMARK_TABLE, escape_surql_str};
+use super::dbnum_state::{DbnumState, WATERMARK_TABLE, escape_surql_str};
 
 /// 本任务模型阶段的结果。房间归属开关开启时，`all_roots_ok` 里的「成功」含该根的房间
 /// 归属；开关关闭时模型根不计算房间，几何持久化成功即可参与模型水位收尾。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct TaskModelOutcome {
+pub struct TaskModelOutcome {
     /// 这一版要生成的根全部落库成功；失败时保持模型水位。
     pub all_roots_ok: bool,
     /// 永久放弃的根数（写进 `model_dead_roots`，供 `/dbnums` 观测）。
@@ -47,7 +47,7 @@ pub(crate) struct TaskModelOutcome {
 
 /// 收尾那一笔对 `dbnum_watermark.model_room_generation` 的处置（ADR-073 D14）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) enum RoomGenerationStamp {
+pub enum RoomGenerationStamp {
     /// 本任务说不了「整库的房间边对齐到哪一代」（普通增量窗口只重算被触到的根）：那一格原样。
     #[default]
     Untouched,
@@ -55,24 +55,6 @@ pub(crate) enum RoomGenerationStamp {
     Cleared,
     /// 整库的房间边对齐到这一代常驻模型（初始化 / 整库重排 / 本任务跑过整库房间重算），随 `model_sesno` 同盖。
     Aligned(String),
-}
-
-/// 目标索引里一个 Ref0 的元素统计（`count` = 该 Ref0 在 `T` 上的**活**元素数）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Ref0Stats {
-    pub ref0: u32,
-    pub count: i64,
-    pub max_ref1: u32,
-    pub sesno: i32,
-}
-
-/// 目标索引的 Ref0 全量快照。库标识跟着快照走——它们只有统计块用得上。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Ref0Snapshot {
-    pub file_name: String,
-    pub db_type: String,
-    /// 空 = 该库在 `T` 上没有活元素（现有行全部清零）。
-    pub rows: Vec<Ref0Stats>,
 }
 
 /// 本任务数据阶段的结果（ADR-077 D7）：初始化把 `applied_sesno` 的推进并进收尾这一笔，
@@ -84,6 +66,11 @@ pub(crate) struct TaskDataOutcome {
 }
 
 /// 一个 dbnum 任务收尾时要落的全部控制面事实。
+///
+/// 这一笔恒带 `dbnum_write_state:{dbnum} SET status = 'finished'`（ADR-072 D1 / W2）——全库唯一
+/// 写得出 `finished` 的地方，所以任务中途不许落这一笔，否则会把还在写模型的任务提前宣告写完。
+/// 任务以 `Partial` 收尾（模型失败但没崩）也照落：`finished` 说的是「本任务的写库结束了」，
+/// 欠什么由两水位回答。
 #[derive(Debug, Clone)]
 pub(crate) struct TaskEnd {
     pub dbnum: u32,
@@ -97,20 +84,13 @@ pub(crate) struct TaskEnd {
     pub target_time: Option<String>,
     /// `None` = 本任务没跑模型（纯数据批次），模型水位与根观测都不动。
     pub model: Option<TaskModelOutcome>,
-    /// `None` = 本任务没有权威的目标索引快照（例如 ModelOnly 任务一个元素都没动），
-    /// 此时 `dbnum_info_table` 一行都不碰。
-    pub info: Option<Ref0Snapshot>,
-    /// 这一笔是不是本任务的**收尾**那一笔（ADR-072 D1 / W2）。
+    /// 本任务模型规划的左端（`model_plan_base_sesno` 的返回值，ADR-092 D1）。
     ///
-    /// 为真时事务里多一句 `dbnum_write_state:{dbnum} SET status = 'finished'`——全库唯一
-    /// 写得出 `finished` 的地方。计划 §5 R1 原写着「`TaskEnd` 不需要新字段」，那是按
-    /// 「一个任务只调一次 `commit_task_end_on`」估的；实际执行体调两次（数据批次应用之后
-    /// 先落一笔 Ref0 统计，模型跑完再落收尾那一笔），没有这一格，中途那一笔就会
-    /// 把还在写模型的任务提前宣告写完。
-    ///
-    /// 任务以 `Partial` 收尾（模型失败但没崩）也要为真：`finished` 说的是「本任务
-    /// 的写库结束了」，欠什么由两水位回答。
-    pub closes_task: bool,
+    /// 连续性闸（ADR-092 D2）：只有 `model_base_sesno ≤ 库上当前 model_sesno`（`NONE`
+    /// 视为 0）时才盖模型水位、生成器落款与目录章，否则拒盖、任务 Partial
+    /// （`model_watermark_discontinuous`），数据水位照盖。`None` 与 ≤0 等价于
+    /// 「从 0 起算」——初始化 / 整库重排 / 纯数据批的旧路径逐位不变。
+    pub model_base_sesno: Option<i32>,
 }
 
 impl TaskEnd {
@@ -125,14 +105,16 @@ impl TaskEnd {
 pub(crate) struct TaskEndReceipt {
     /// 盖上的模型水位；未跑模型、模型失败或前置水位不足时为 None。
     pub model_sesno: Option<i32>,
-    /// 写了几个 Ref0 的统计；`None` = 本次没有权威快照，没动 info 表。
-    pub info_rows: Option<usize>,
     /// 兼容字段名：数据或模型前置水位不足，整条水位更新被挡下。
     pub blocked_by_data: bool,
+    /// ADR-092 D2：连续性闸拒盖——本任务的模型左端越过了库上当前 `model_sesno`，
+    /// 模型水位、生成器落款、目录章都没盖（数据水位照盖）。为真时 `model_sesno`
+    /// 是本笔读到的现值而不是目标值，补救走启动核对 / 稳态补偿。
+    pub model_watermark_discontinuous: bool,
 }
 
-/// 一笔事务的字节上限：Ref0 数量本就是几十到几百量级，超了说明调用方给错了快照，
-/// 宁可当场喊出来，也不静默拆成两笔——拆开就不是一个原子的统计快照了。
+/// 一笔事务的字节上限：收尾只有几句定长语句加目录落款，正常远低于上限；超了说明调用方
+/// 给错了事实，宁可当场喊出来，也不静默拆成两笔——拆开就不是一笔原子的收尾了。
 fn max_tail_bytes() -> usize {
     super::tx_limits::data_tx_limits().max_bytes
 }
@@ -150,22 +132,45 @@ fn render_watermark_update(end: &TaskEnd) -> String {
     if let Some(model) = &end.model {
         if end.model_stamps() {
             stamps = true;
+            // ADR-092 D1/D2 连续性闸：本任务模型左端越过库上当前模型水位时拒盖
+            // （`model_base_sesno <= (model_sesno ?: 0)`，NONE 视为 0）。≤0 与没带
+            // 左端的旧路径恒真，渲染出的 SQL 与从前逐位相同。判据落在 SET 表达式里
+            // ——同一笔事务内读判改写，不是「读后写两笔」。
+            let base = end.model_base_sesno.unwrap_or(0).max(0);
+            let gate = |field: &str, expr: String| -> String {
+                if base > 0 {
+                    format!(
+                        "{field} = IF {base} <= (model_sesno ?: 0) THEN {expr} ELSE {field} END"
+                    )
+                } else {
+                    format!("{field} = {expr}")
+                }
+            };
             if let Some(time) = end.target_time.as_deref() {
-                sets.push(format!(
-                    "model_sesno_time = IF {target_sesno} >= (model_sesno ?: 0) \
-                     THEN '{}' ELSE model_sesno_time END",
-                    escape_surql_str(time)
+                sets.push(gate(
+                    "model_sesno_time",
+                    format!(
+                        "IF {target_sesno} >= (model_sesno ?: 0) \
+                         THEN '{}' ELSE model_sesno_time END",
+                        escape_surql_str(time)
+                    ),
                 ));
             }
-            sets.push(format!(
-                "model_sesno = math::max([model_sesno ?: 0, {target_sesno}])"
+            sets.push(gate(
+                "model_sesno",
+                format!("math::max([model_sesno ?: 0, {target_sesno}])"),
             ));
-            sets.push("model_settled_at = time::now()".to_owned());
+            sets.push(gate("model_settled_at", "time::now()".to_owned()));
             // GitHub #73：库级生成器落款随 `model_sesno` 同一笔盖——「这个库的几何是哪一版 e3d-model 算的」。
             // 启动 / `update/execute` 拿它与本进程的指纹比，不一致整库重排（`generator_reconcile`）。
-            sets.push(format!(
-                "model_generator = '{}'",
-                escape_surql_str(crate::fast_model::generator_identity::generator_fingerprint())
+            sets.push(gate(
+                "model_generator",
+                format!(
+                    "'{}'",
+                    escape_surql_str(
+                        crate::fast_model::generator_identity::generator_fingerprint()
+                    )
+                ),
             ));
             // 数据库架构版本（`storage_version:current`）**不在这里写**：它是整库一条记录，
             // 只在全新空库初始化完成或全部库升级完成时由 `storage_upgrade` 写。
@@ -175,7 +180,10 @@ fn render_watermark_update(end: &TaskEnd) -> String {
                 .as_ref()
                 .filter(|stamps| !stamps.is_empty())
             {
-                sets.push(render_catalogue_stamp_merge(stamps));
+                sets.push(gate(
+                    "model_catalogue_sessions",
+                    catalogue_stamp_merge_expr(stamps),
+                ));
             }
             // 盖章（`Aligned`）/ 清空（`Cleared`）都把「盖章之后按另一代写过根」那一格一并清掉（ADR-073 F3 落库）：
             // 整库 / 定向盖到这一代 = 库上每条边都与这一代一致，此前记的另几代已被覆盖；关着开关这一格也没有意义。
@@ -183,15 +191,15 @@ fn render_watermark_update(end: &TaskEnd) -> String {
             match &model.room_generation {
                 RoomGenerationStamp::Untouched => {}
                 RoomGenerationStamp::Cleared => {
-                    sets.push("model_room_generation = NONE".to_owned());
-                    sets.push("model_room_stray_generations = []".to_owned());
+                    sets.push(gate("model_room_generation", "NONE".to_owned()));
+                    sets.push(gate("model_room_stray_generations", "[]".to_owned()));
                 }
                 RoomGenerationStamp::Aligned(generation) => {
-                    sets.push(format!(
-                        "model_room_generation = '{}'",
-                        escape_surql_str(generation)
+                    sets.push(gate(
+                        "model_room_generation",
+                        format!("'{}'", escape_surql_str(generation)),
                     ));
-                    sets.push("model_room_stray_generations = []".to_owned());
+                    sets.push(gate("model_room_stray_generations", "[]".to_owned()));
                 }
             }
         }
@@ -211,15 +219,14 @@ fn render_watermark_update(end: &TaskEnd) -> String {
         String::new()
     };
     format!(
-        "UPDATE {WATERMARK_TABLE}:{dbnum} SET {}{guard} RETURN id;",
+        "UPDATE {WATERMARK_TABLE}:{dbnum} SET {}{guard} RETURN id, model_sesno;",
         sets.join(", ")
     )
 }
 
-/// 库级目录落款那一句（ADR-079）：`model_catalogue_sessions` 是 `[{ dbnum, session }, …]`，
-/// 合并写——先把点名的目录从旧数组里摘掉，再把新落款并进去；没点名的目录原样保留。
-/// 行上没有这一列（旧行）时从空数组起。
-pub(crate) fn render_catalogue_stamp_merge(stamps: &BTreeMap<u32, u32>) -> String {
+/// `model_catalogue_sessions` 的合并表达式（不含 `field = ` 前缀）：连续性闸（ADR-092 D2）
+/// 把它包进 `IF` 时需要右值本身，[`render_catalogue_stamp_merge`] 则是整句。
+fn catalogue_stamp_merge_expr(stamps: &BTreeMap<u32, u32>) -> String {
     let dbnums = stamps
         .keys()
         .map(u32::to_string)
@@ -231,40 +238,23 @@ pub(crate) fn render_catalogue_stamp_merge(stamps: &BTreeMap<u32, u32>) -> Strin
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "model_catalogue_sessions = array::concat(\
+        "array::concat(\
          (model_catalogue_sessions ?? []).filter(|$stamp| $stamp.dbnum NOT IN [{dbnums}]), \
          [{entries}])"
     )
 }
 
-/// Ref0 统计块：先把本库现有行清零（历史 Ref0 留行不留数，供清理发现），
-/// 再按快照逐个绝对覆盖。
-fn render_info_snapshot(dbnum: u32, snapshot: &Ref0Snapshot) -> String {
-    let file_name = escape_surql_str(&snapshot.file_name);
-    let db_type = escape_surql_str(&snapshot.db_type);
-    let mut sql = format!("UPDATE {INFO_TABLE} SET count = 0 WHERE dbnum = {dbnum};\n");
-    for row in &snapshot.rows {
-        let Ref0Stats {
-            ref0,
-            count,
-            max_ref1,
-            sesno,
-        } = *row;
-        sql.push_str(&format!(
-            "LET $old_{ref0} = (SELECT * FROM ONLY {INFO_TABLE}:{ref0});\n\
-             IF $old_{ref0}.dbnum != NONE AND $old_{ref0}.dbnum != {dbnum} \
-             {{ THROW 'PE statistics Ref0 ownership conflict'; }};\n\
-             UPSERT {INFO_TABLE}:{ref0} MERGE {{ dbnum: {dbnum}, count: {count}, \
-             sesno: math::max([$old_{ref0}.sesno ?? 0, {sesno}]), \
-             max_ref1: math::max([$old_{ref0}.max_ref1 ?? 0, {max_ref1}]), \
-             file_name: '{file_name}', db_type: '{db_type}', updated_at: time::now() }};\n"
-        ));
-    }
-    sql
+/// 库级目录落款那一句（ADR-079）：`model_catalogue_sessions` 是 `[{ dbnum, session }, …]`，
+/// 合并写——先把点名的目录从旧数组里摘掉，再把新落款并进去；没点名的目录原样保留。
+/// 行上没有这一列（旧行）时从空数组起。
+pub(crate) fn render_catalogue_stamp_merge(stamps: &BTreeMap<u32, u32>) -> String {
+    format!(
+        "model_catalogue_sessions = {}",
+        catalogue_stamp_merge_expr(stamps)
+    )
 }
 
-/// 整笔收尾事务。统计块排在水位之前：统计描述的是**已经落库的数据**，与水位那一句的
-/// 数据水位闸各管各的（闸挡下水位时统计照旧成立）。
+/// 整笔收尾事务。
 ///
 /// 写入标记那一句排在水位**之前**（ADR-072 D1）：它与两水位同生同死，但不带数据水位闸
 /// ——闸挡下水位说的是「这一版没盖成」，而本任务的写库确实结束了。位置也有讲究：
@@ -289,18 +279,9 @@ pub(crate) fn render_task_end_tail(end: &TaskEnd) -> String {
             format!("{advance}\n{empty}\n")
         })
         .unwrap_or_default();
-    let info = end
-        .info
-        .as_ref()
-        .map(|snapshot| render_info_snapshot(end.dbnum, snapshot))
-        .unwrap_or_default();
-    let finished = if end.closes_task {
-        format!("{}\n", super::write_state::render_mark_finished(end.dbnum))
-    } else {
-        String::new()
-    };
+    let finished = super::write_state::render_mark_finished(end.dbnum);
     format!(
-        "BEGIN TRANSACTION;\n{data}{info}{finished}{}\nCOMMIT TRANSACTION;",
+        "BEGIN TRANSACTION;\n{data}{finished}\n{}\nCOMMIT TRANSACTION;",
         render_watermark_update(end)
     )
 }
@@ -310,15 +291,22 @@ pub(crate) async fn commit_task_end_on(
     db: &Surreal<Any>,
     end: &TaskEnd,
 ) -> anyhow::Result<TaskEndReceipt> {
-    let stamped = commit_task_end_via(end, |sql| async move { db.query(sql).await }).await?;
+    let touched_model_sesno =
+        commit_task_end_via(end, |sql| async move { db.query(sql).await }).await?;
 
     DbnumState::invalidate_mirrored_on(db, end.dbnum);
 
+    let stamped = touched_model_sesno.is_some();
     let wanted_stamp = end.model_stamps();
+    let observed_model_sesno = touched_model_sesno.unwrap_or(0);
+    // ADR-092 D2：连续性闸拒盖时水位句照样碰到行（数据闸已过），但 `model_sesno`
+    // 留在现值没到目标——回执如实报，任务由调用方判 Partial。
+    let discontinuous = stamped && wanted_stamp && observed_model_sesno < end.target_sesno;
     // 库上 `model_room_generation` 真盖上 / 真清空之后，告诉投影这一代（d-149 补丁 2026-09-22）：按根数限额逐出
     // 时，ACK 房间代号是本进程写过的 stray 代号、又不是库上这一代的根是 F3 的证据、不进候选；盖到这一代之后
     // 同代的 ACK 才放行。`Untouched` 不说话——普通增量窗口替不了整库。
-    if stamped && wanted_stamp {
+    // 连续性闸拒盖（D2）时房间落款与水位的 SET 全被同一个 IF 拦下，不算「真盖上」，也不许通知。
+    if stamped && wanted_stamp && !discontinuous {
         match end.model.as_ref().map(|model| &model.room_generation) {
             Some(RoomGenerationStamp::Aligned(generation)) => {
                 crate::fast_model::model_memory_store::ModelMemoryStore::global()
@@ -332,20 +320,20 @@ pub(crate) async fn commit_task_end_on(
         }
     }
     Ok(TaskEndReceipt {
-        model_sesno: (stamped && wanted_stamp).then_some(end.target_sesno),
-        info_rows: end.info.as_ref().map(|snapshot| snapshot.rows.len()),
+        model_sesno: (stamped && wanted_stamp).then_some(observed_model_sesno),
         blocked_by_data: wanted_stamp && !stamped,
+        model_watermark_discontinuous: discontinuous,
     })
 }
 
 /// 收尾那一笔的发送与回执解读，`run` 是「把这段 SQL 发出去」（生产是 `db.query`；钉用它注入一次冲突）。
-/// 回 `stamped`：水位那一句有没有碰到行（数据水位闸挡下时为假）。
+/// 回水位那一句碰到的行上的 `model_sesno`（`NONE` 归一成 0；数据水位闸挡下 → `None`）。
 ///
 /// 与刷盘那一笔同一个冲突重试（ADR-073 D13 收口总表第 10 行，2026-09-19 晚）：收尾是一笔 `BEGIN … COMMIT`，
 /// 与 write-behind 刷盘的 stray epilogue 同写水位行，两台引擎（surrealkv / rocksdb）都是**谁后提交谁输**、
 /// 输的那一笔整笔零提交；这里的语句都是绝对值的 UPSERT / UPDATE，重发安全。只有「read or write conflict」
 /// 那句才重试（16 次、25 ms 起指数退避），`THROW` / 语法错照旧第一次就报。
-async fn commit_task_end_via<F, Fut>(end: &TaskEnd, mut run: F) -> anyhow::Result<bool>
+async fn commit_task_end_via<F, Fut>(end: &TaskEnd, mut run: F) -> anyhow::Result<Option<i32>>
 where
     F: FnMut(String) -> Fut,
     Fut: std::future::Future<Output = surrealdb::Result<surrealdb::Response>>,
@@ -353,12 +341,8 @@ where
     let sql = render_task_end_tail(end);
     anyhow::ensure!(
         sql.len() <= max_tail_bytes(),
-        "任务收尾事务超出字节上限（dbnum={} Ref0={}）：{} > {}",
+        "任务收尾事务超出字节上限（dbnum={}）：{} > {}",
         end.dbnum,
-        end.info
-            .as_ref()
-            .map(|snapshot| snapshot.rows.len())
-            .unwrap_or_default(),
         sql.len(),
         max_tail_bytes()
     );
@@ -366,6 +350,7 @@ where
     struct Touched {
         #[allow(dead_code)]
         id: surrealdb::sql::Thing,
+        model_sesno: Option<i32>,
     }
     let dbnum = end.dbnum;
     crate::surreal_retry::retry_surreal_write_operation(
@@ -390,11 +375,16 @@ where
                             .join("; ")
                     );
                 }
-                // 统计块在前，水位那一句是最后一条带回执的语句。
+                // 数据水位与写入标记在前，水位那一句是最后一条带回执的语句；`RETURN id, model_sesno`
+                // 把落笔后行上的模型水位带回来——连续性闸拒盖时它还是旧值（ADR-092 D2）。
                 let touched: Vec<Touched> = response
                     .take(index)
                     .with_context(|| format!("decode task end watermark write of dbnum {dbnum}"))?;
-                Ok::<bool, anyhow::Error>(!touched.is_empty())
+                Ok::<Option<i32>, anyhow::Error>(
+                    touched
+                        .first()
+                        .map(|touched| touched.model_sesno.unwrap_or(0)),
+                )
             }
         },
     )
@@ -417,17 +407,7 @@ mod tests {
                 catalogue_sessions: None,
                 room_generation: RoomGenerationStamp::Untouched,
             }),
-            info: Some(Ref0Snapshot {
-                file_name: "ams".to_owned(),
-                db_type: "DESI".to_owned(),
-                rows: vec![Ref0Stats {
-                    ref0: 24384,
-                    count: 3,
-                    max_ref1: 9,
-                    sesno: 26,
-                }],
-            }),
-            closes_task: true,
+            model_base_sesno: None,
         }
     }
 
@@ -444,6 +424,7 @@ mod tests {
         state_revision: Option<u64>,
         model_dead_roots: Option<u32>,
         model_roots_observed_at: Option<i32>,
+        model_generator: Option<String>,
     }
 
     async fn watermark(db: &Surreal<Any>, dbnum: u32) -> WatermarkRow {
@@ -455,26 +436,6 @@ mod tests {
             .take::<Option<WatermarkRow>>(0)
             .unwrap()
             .expect("watermark row")
-    }
-
-    #[derive(Debug, serde::Deserialize)]
-    struct InfoRow {
-        dbnum: Option<u32>,
-        count: Option<i64>,
-        max_ref1: Option<u32>,
-        sesno: Option<i32>,
-        file_name: Option<String>,
-        db_type: Option<String>,
-    }
-
-    async fn info(db: &Surreal<Any>, ref0: u32) -> Option<InfoRow> {
-        db.query(format!("SELECT * FROM ONLY {INFO_TABLE}:{ref0};"))
-            .await
-            .unwrap()
-            .check()
-            .unwrap()
-            .take::<Option<InfoRow>>(0)
-            .unwrap()
     }
 
     #[test]
@@ -499,7 +460,10 @@ mod tests {
             "room_required_input",
             "room_result_version",
         ] {
-            assert!(!sql.contains(retired), "收尾没有房间那一枚可盖（{retired}）：{sql}");
+            assert!(
+                !sql.contains(retired),
+                "收尾没有房间那一枚可盖（{retired}）：{sql}"
+            );
         }
         assert!(
             !sql.contains("model_room_generation"),
@@ -544,18 +508,6 @@ mod tests {
             marker < watermark,
             "水位必须是事务最后一条（回执按下标取它）：{sql}"
         );
-    }
-
-    /// 中途那一笔（数据批次应用之后的 Ref0 统计）不许宣告写完——模型还没写。
-    #[test]
-    fn a_mid_task_tail_leaves_the_write_marker_alone() {
-        let mut end = end();
-        end.closes_task = false;
-        end.model = None;
-        let sql = render_task_end_tail(&end);
-        assert!(!sql.contains("dbnum_write_state"), "{sql}");
-        assert!(!sql.contains("finished"), "{sql}");
-        assert!(sql.contains(INFO_TABLE), "统计照落：{sql}");
     }
 
     /// 模型失败（没崩、走到了收尾）照样收标记：`finished` 说的是「本任务的写库
@@ -617,40 +569,39 @@ mod tests {
     fn a_tail_that_stamps_nothing_only_advances_the_revision_and_drops_the_data_gate() {
         let mut end = end();
         end.model = None;
-        end.info = None;
         let sql = render_task_end_tail(&end);
         assert!(
             sql.contains("state_revision = (state_revision ?? 0) + 1"),
             "{sql}"
         );
         assert!(!sql.contains("WHERE (applied_sesno"), "{sql}");
-        assert!(!sql.contains(INFO_TABLE), "没有快照就不碰 info 表：{sql}");
+    }
+
+    /// Ref0 统计已退役：收尾一句都不再写 `dbnum_info_table` / `dbnum_stats_state`。
+    #[test]
+    fn the_tail_writes_no_ref0_statistics() {
+        let mut initialization = end();
+        initialization.data = Some(TaskDataOutcome::default());
+        for end in [end(), initialization] {
+            let sql = render_task_end_tail(&end);
+            for retired in [
+                "dbnum_info_table",
+                "dbnum_stats_state",
+                "ownership conflict",
+            ] {
+                assert!(
+                    !sql.contains(retired),
+                    "收尾不再写 Ref0 统计（{retired}）：{sql}"
+                );
+            }
+        }
     }
 
     #[test]
-    fn the_snapshot_zeroes_this_dbnum_first_and_refuses_a_ref0_owned_by_another_dbnum() {
-        let sql = render_task_end_tail(&end());
-        let zero = sql
-            .find("UPDATE dbnum_info_table SET count = 0 WHERE dbnum = 8000;")
-            .expect("zeroing statement");
-        let upsert = sql
-            .find("UPSERT dbnum_info_table:24384 MERGE")
-            .expect("ref0 upsert");
-        assert!(zero < upsert, "{sql}");
-        assert!(
-            sql.contains("THROW 'PE statistics Ref0 ownership conflict'"),
-            "{sql}"
-        );
-        assert!(sql.contains("count: 3"), "统计按绝对值覆盖：{sql}");
-    }
-
-    #[test]
-    fn single_quotes_in_the_file_name_cannot_escape_the_literal() {
+    fn single_quotes_in_the_target_time_cannot_escape_the_literal() {
         let mut end = end();
-        end.info.as_mut().expect("snapshot").file_name = "a'; THROW 'x".to_owned();
         end.target_time = Some("t'; THROW 'y".to_owned());
         let sql = render_task_end_tail(&end);
-        assert!(sql.contains("file_name: 'a\\'; THROW \\'x'"), "{sql}");
         assert!(sql.contains("THEN 't\\'; THROW \\'y'"), "{sql}");
     }
 
@@ -728,7 +679,6 @@ mod tests {
             ..end()
         };
         empty_end.model = None;
-        empty_end.info = None;
         empty_end.data = Some(TaskDataOutcome {
             confirmed_empty: true,
         });
@@ -794,15 +744,22 @@ mod tests {
         });
         let sql = render_task_end_tail(&stamped);
         assert!(
-            sql.contains("$stamp.dbnum NOT IN [7000]") && sql.contains("{ dbnum: 7000, session: 12 }"),
+            sql.contains("$stamp.dbnum NOT IN [7000]")
+                && sql.contains("{ dbnum: 7000, session: 12 }"),
             "{sql}"
         );
         commit_task_end_on(&db, &stamped).await.unwrap();
         assert_eq!(
             stamps(&db).await,
             vec![
-                Stamp { dbnum: 5052, session: 180 },
-                Stamp { dbnum: 7000, session: 12 },
+                Stamp {
+                    dbnum: 5052,
+                    session: 180
+                },
+                Stamp {
+                    dbnum: 7000,
+                    session: 12
+                },
             ]
         );
 
@@ -841,9 +798,18 @@ mod tests {
         assert_eq!(
             stamps(&db).await,
             vec![
-                Stamp { dbnum: 5052, session: 180 },
-                Stamp { dbnum: 7000, session: 12 },
-                Stamp { dbnum: 9000, session: 1 },
+                Stamp {
+                    dbnum: 5052,
+                    session: 180
+                },
+                Stamp {
+                    dbnum: 7000,
+                    session: 12
+                },
+                Stamp {
+                    dbnum: 9000,
+                    session: 1
+                },
             ]
         );
 
@@ -853,16 +819,17 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        // Ref0 统计快照是 8000 的（`end()` 夹具），换库要摘掉，否则撞 Ref0 归属守卫。
         let fresh = TaskEnd {
             dbnum: 8001,
-            info: None,
             ..stamped.clone()
         };
         commit_task_end_on(&db, &fresh).await.unwrap();
         assert_eq!(
             stamps_of(&db, 8001).await,
-            vec![Stamp { dbnum: 7000, session: 12 }]
+            vec![Stamp {
+                dbnum: 7000,
+                session: 12
+            }]
         );
     }
 
@@ -1012,7 +979,7 @@ mod tests {
         })
         .await
         .expect("the tail must retry past the conflict instead of failing the task");
-        assert!(stamped, "重发那一笔碰到了水位行");
+        assert_eq!(stamped, Some(26), "重发那一笔碰到了水位行并读回盖上的水位");
         assert_eq!(attempts.load(SeqCst), 2, "输一次、重发一次");
 
         #[derive(Debug, serde::Deserialize)]
@@ -1082,17 +1049,23 @@ mod tests {
         );
     }
 
+    /// 模型水位、`state_revision`、写入标记 `finished` 同一笔落。
     #[tokio::test]
     async fn a_whole_task_tail_lands_three_facts_in_one_write() {
         let db = database().await;
-        db.query(
-            "CREATE dbnum_watermark:8000 SET dbnum=8000, applied_sesno=26, state_revision=4;
-             CREATE dbnum_info_table:24384 SET dbnum=8000, count=99, max_ref1=1, sesno=3;
-             CREATE dbnum_info_table:24390 SET dbnum=8000, count=7;",
+        db.query("CREATE dbnum_watermark:8000 SET dbnum=8000, applied_sesno=26, state_revision=4;")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        super::super::write_state::mark_writing_on(
+            &db,
+            8000,
+            0,
+            26,
+            super::super::write_state::WriteIntent::Initialize,
         )
         .await
-        .unwrap()
-        .check()
         .unwrap();
 
         let receipt = commit_task_end_on(&db, &end()).await.unwrap();
@@ -1100,8 +1073,8 @@ mod tests {
             receipt,
             TaskEndReceipt {
                 model_sesno: Some(26),
-                info_rows: Some(1),
                 blocked_by_data: false,
+                model_watermark_discontinuous: false,
             }
         );
 
@@ -1113,13 +1086,128 @@ mod tests {
         );
         assert_eq!(row.state_revision, Some(5));
 
-        let touched = info(&db, 24384).await.expect("ref0 row");
-        assert_eq!(touched.count, Some(3), "绝对覆盖，不是 99 上加减");
-        assert_eq!(touched.max_ref1, Some(9));
-        assert_eq!(touched.sesno, Some(26));
-        assert_eq!(touched.file_name.as_deref(), Some("ams"));
-        let vanished = info(&db, 24390).await.expect("historical ref0 row");
-        assert_eq!(vanished.count, Some(0), "快照里没有的 Ref0 清零留行");
+        let status: Option<String> = db
+            .query("SELECT VALUE status FROM ONLY dbnum_write_state:8000;")
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert_eq!(
+            status.as_deref(),
+            Some("finished"),
+            "写入标记与水位同一笔关上"
+        );
+    }
+
+    /// ADR-092 D2 连续性闸：模型左端越过库上当前 `model_sesno` 时，水位 / 落款 / 目录章
+    /// 全部条件化拒盖；根观测与 `applied_sesno` 数据闸原样。左端 ≤ 0 与没带左端（`None`）
+    /// 的旧路径渲染出的 SQL 逐位不变。
+    #[test]
+    fn a_task_whose_model_base_overruns_the_watermark_gets_every_stamp_gated() {
+        let mut overrun = end();
+        overrun.model_base_sesno = Some(30);
+        let sql = render_task_end_tail(&overrun);
+        let gate = "30 <= (model_sesno ?: 0)";
+        assert!(
+            sql.contains(&format!(
+                "model_sesno = IF {gate} THEN math::max([model_sesno ?: 0, 26]) ELSE model_sesno END"
+            )),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(&format!("model_sesno_time = IF {gate} THEN IF 26 >=")),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(&format!("model_settled_at = IF {gate} THEN time::now()")),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(&format!("model_generator = IF {gate} THEN '")),
+            "{sql}"
+        );
+        // 数据水位闸照旧、观测照常落、回执把行上的 model_sesno 带回来。
+        assert!(sql.contains("WHERE (applied_sesno ?: 0) >= 26"), "{sql}");
+        assert!(sql.contains("model_dead_roots = 0"), "{sql}");
+        assert!(sql.contains("model_roots_observed_at = 26"), "{sql}");
+        assert!(sql.contains("RETURN id, model_sesno"), "{sql}");
+
+        // 左端为 0 与没带左端：闸恒真，SQL 与旧版逐位相同。
+        for base in [None, Some(0)] {
+            let mut end = end();
+            end.model_base_sesno = base;
+            let sql = render_task_end_tail(&end);
+            assert!(
+                sql.contains("model_sesno = math::max([model_sesno ?: 0, 26])"),
+                "base={base:?}: {sql}"
+            );
+            assert!(!sql.contains("IF 0 <="), "base={base:?}: {sql}");
+        }
+    }
+
+    /// ADR-092 D2/D3 端到端：左端 30 越过库上 20 → 水位与落款都没盖，回执报
+    /// `model_watermark_discontinuous` 且 `model_sesno` 是读到的现值；左端 20 贴住
+    /// 库上 20 → 正常盖到 26；`model_sesno` 为 `NONE` 的行按 0 判。
+    #[tokio::test]
+    async fn the_continuity_gate_refuses_a_skip_stamp_but_lets_contiguous_ones_through() {
+        let db = database().await;
+        db.query("CREATE dbnum_watermark:8000 SET dbnum=8000, applied_sesno=26, model_sesno=20;")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+
+        // 跳盖：本任务计划从左端 30 起算，库上模型水位才到 20——中间一段没人算过，拒盖。
+        let mut skipping = end();
+        skipping.model_base_sesno = Some(30);
+        let receipt = commit_task_end_on(&db, &skipping).await.unwrap();
+        assert!(receipt.model_watermark_discontinuous, "{receipt:?}");
+        assert_eq!(receipt.model_sesno, Some(20), "回执带读到的现值");
+        let row = watermark(&db, 8000).await;
+        assert_eq!(row.model_sesno, Some(20), "水位原地");
+        assert_eq!(row.model_generator, None, "落款随水位一起没盖");
+        assert_eq!(row.model_roots_observed_at, Some(26), "观测照常落");
+
+        // 连续：左端贴住库上水位（追平窗），正常盖到目标。
+        let mut contiguous = end();
+        contiguous.model_base_sesno = Some(20);
+        let receipt = commit_task_end_on(&db, &contiguous).await.unwrap();
+        assert!(!receipt.model_watermark_discontinuous, "{receipt:?}");
+        assert_eq!(receipt.model_sesno, Some(26));
+        assert_eq!(watermark(&db, 8000).await.model_sesno, Some(26));
+
+        // `NONE` 视 0：左端 0 / 没带的任务照常盖。
+        db.query("CREATE dbnum_watermark:8001 SET dbnum=8001, applied_sesno=26;")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let mut zero_based = TaskEnd {
+            dbnum: 8001,
+            model_base_sesno: Some(0),
+            ..end()
+        };
+        let receipt = commit_task_end_on(&db, &zero_based).await.unwrap();
+        assert_eq!(receipt.model_sesno, Some(26));
+        assert_eq!(watermark(&db, 8001).await.model_sesno, Some(26));
+
+        // 「左端越过库上水位」与「欠没欠」分开判：水位拨回 10、左端 15 → 拒盖；
+        // 左端改成 10 贴住库上水位 → 闸放行，正常盖到 26。
+        db.query("UPDATE dbnum_watermark:8001 SET model_sesno = 10;")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        zero_based.model_base_sesno = Some(15);
+        let receipt = commit_task_end_on(&db, &zero_based).await.unwrap();
+        assert!(receipt.model_watermark_discontinuous, "{receipt:?}");
+        assert_eq!(watermark(&db, 8001).await.model_sesno, Some(10));
+        zero_based.model_base_sesno = Some(10);
+        let receipt = commit_task_end_on(&db, &zero_based).await.unwrap();
+        assert!(!receipt.model_watermark_discontinuous, "{receipt:?}");
+        assert_eq!(watermark(&db, 8001).await.model_sesno, Some(26));
     }
 
     /// GitHub #73：库级生成器落款随 `model_sesno` 同一笔盖，写的就是本进程的指纹（逐字相同，启动核对直接比）；
@@ -1134,7 +1222,10 @@ mod tests {
         );
         let stamp = sql.find("model_sesno = math::max").expect("model stamp");
         let generator = sql.find("model_generator = '").expect("generator stamp");
-        assert!(stamp < generator, "落款跟在水位之后、同一句 UPDATE 里: {sql}");
+        assert!(
+            stamp < generator,
+            "落款跟在水位之后、同一句 UPDATE 里: {sql}"
+        );
 
         let mut failed = end();
         failed.model.as_mut().expect("model outcome").all_roots_ok = false;
@@ -1142,11 +1233,10 @@ mod tests {
         assert!(!sql.contains("model_generator"), "模型没成不盖落款: {sql}");
     }
 
-    /// ADR-076 D5（增量路计划 S2）：增量任务收尾只有这一笔——`model_sesno`、写入标记 `finished`、
-    /// Ref0 统计落在**同一个** `state_revision` 上；中途那笔 Ref0 事务并进来之后，`state_revision`
-    /// 一个任务只前进一格。
+    /// ADR-076 D5（增量路计划 S2）：增量任务收尾只有这一笔——`model_sesno` 与写入标记 `finished`
+    /// 落在**同一个** `state_revision` 上，`state_revision` 一个任务只前进一格。
     #[tokio::test]
-    async fn model_sesno_finished_and_ref0_land_in_one_state_revision() {
+    async fn model_sesno_and_finished_land_in_one_state_revision() {
         let db = database().await;
         super::super::write_state::mark_writing_on(
             &db,
@@ -1165,11 +1255,14 @@ mod tests {
 
         let receipt = commit_task_end_on(&db, &end()).await.unwrap();
         assert_eq!(receipt.model_sesno, Some(26));
-        assert_eq!(receipt.info_rows, Some(1));
 
         let row = watermark(&db, 8000).await;
         assert_eq!(row.model_sesno, Some(26), "模型水位盖上");
-        assert_eq!(row.state_revision, Some(8), "一个任务只前进一格 state_revision");
+        assert_eq!(
+            row.state_revision,
+            Some(8),
+            "一个任务只前进一格 state_revision"
+        );
         let status: Option<String> = db
             .query("SELECT VALUE status FROM ONLY dbnum_write_state:8000;")
             .await
@@ -1179,15 +1272,10 @@ mod tests {
             .take(0)
             .unwrap();
         assert_eq!(status.as_deref(), Some("finished"), "写入标记同一笔收");
-        assert_eq!(
-            info(&db, 24384).await.expect("ref0 row").count,
-            Some(3),
-            "Ref0 统计同一笔落"
-        );
     }
 
     #[tokio::test]
-    async fn the_data_gate_holds_back_the_model_watermark_but_not_the_statistics() {
+    async fn the_data_gate_holds_back_the_model_watermark() {
         let db = database().await;
         db.query("CREATE dbnum_watermark:8000 SET dbnum=8000, applied_sesno=12, model_sesno=12;")
             .await
@@ -1202,11 +1290,6 @@ mod tests {
         let row = watermark(&db, 8000).await;
         assert_eq!(row.model_sesno, Some(12), "水位一格都没动");
         assert_eq!(row.state_revision, None);
-        assert_eq!(
-            info(&db, 24384).await.expect("ref0 row").count,
-            Some(3),
-            "统计描述的是已落库的数据，不受水位闸管"
-        );
     }
 
     /// 模型失败（含某根房间算不出来，ADR-073 D2）：模型水位不动、根观测照记、
@@ -1232,8 +1315,8 @@ mod tests {
             receipt,
             TaskEndReceipt {
                 model_sesno: None,
-                info_rows: Some(1),
                 blocked_by_data: false,
+                model_watermark_discontinuous: false,
             }
         );
 
@@ -1242,79 +1325,12 @@ mod tests {
         assert_eq!(row.model_dead_roots, Some(1), "观测照记");
         assert_eq!(row.model_roots_observed_at, Some(26));
         assert_eq!(row.state_revision, Some(1));
-        assert_eq!(
-            info(&db, 24384).await.expect("ref0 row").count,
-            Some(3),
-            "统计描述的是已落库的数据，与模型成败无关"
-        );
     }
 
     #[tokio::test]
-    async fn a_brand_new_ref0_row_is_created_from_the_snapshot() {
-        // 基线 Fresh 的常态：`dbnum_info_table` 里这个 Ref0 还没有行，
-        // `SELECT * FROM ONLY …` 读到 NONE，归属检查放行，UPSERT 建行。
-        let db = database().await;
-        db.query("CREATE dbnum_watermark:8000 SET dbnum=8000, applied_sesno=26;")
-            .await
-            .unwrap()
-            .check()
-            .unwrap();
-        assert!(info(&db, 24384).await.is_none(), "前提：表里没有这一行");
-
-        let receipt = commit_task_end_on(&db, &end()).await.unwrap();
-        assert_eq!(receipt.info_rows, Some(1));
-        assert_eq!(receipt.model_sesno, Some(26));
-
-        let created = info(&db, 24384).await.expect("ref0 row created");
-        assert_eq!(created.dbnum, Some(8000));
-        assert_eq!(created.count, Some(3));
-        assert_eq!(created.max_ref1, Some(9));
-        assert_eq!(created.sesno, Some(26));
-        assert_eq!(created.file_name.as_deref(), Some("ams"));
-        assert_eq!(created.db_type.as_deref(), Some("DESI"));
-    }
-
-    #[tokio::test]
-    async fn an_empty_snapshot_zeroes_every_ref0_of_this_dbnum_and_leaves_other_dbnums_alone() {
-        let db = database().await;
-        db.query(
-            "CREATE dbnum_watermark:8000 SET dbnum=8000, applied_sesno=26;
-             CREATE dbnum_info_table:24384 SET dbnum=8000, count=99, max_ref1=1, sesno=3;
-             CREATE dbnum_info_table:24390 SET dbnum=8000, count=7;
-             CREATE dbnum_info_table:16192 SET dbnum=7997, count=5;",
-        )
-        .await
-        .unwrap()
-        .check()
-        .unwrap();
-
-        let mut end = end();
-        end.info = Some(Ref0Snapshot {
-            file_name: "ams".to_owned(),
-            db_type: "DESI".to_owned(),
-            rows: Vec::new(),
-        });
-        let receipt = commit_task_end_on(&db, &end).await.unwrap();
-        assert_eq!(
-            receipt.info_rows,
-            Some(0),
-            "空快照是权威快照，不是「没快照」"
-        );
-        assert_eq!(receipt.model_sesno, Some(26));
-
-        assert_eq!(info(&db, 24384).await.expect("row kept").count, Some(0));
-        assert_eq!(info(&db, 24390).await.expect("row kept").count, Some(0));
-        assert_eq!(
-            info(&db, 16192).await.expect("other dbnum").count,
-            Some(5),
-            "别库的统计一格没动"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_model_only_tail_without_a_snapshot_is_a_single_statement_that_still_stamps() {
-        // `info: None` 时整笔只剩水位那一条语句——`num_statements() - 1` 的取值路径
-        // 落在下标 0 上，也得取得到回执。
+    async fn a_model_only_tail_is_the_marker_and_the_watermark_and_still_stamps() {
+        // 没有数据水位那一半时整笔只剩写入标记与水位两句——`num_statements() - 1` 的取值路径
+        // 也得取得到回执。
         let db = database().await;
         db.query("CREATE dbnum_watermark:8000 SET dbnum=8000, applied_sesno=26, model_sesno=20;")
             .await
@@ -1322,8 +1338,7 @@ mod tests {
             .check()
             .unwrap();
 
-        let mut end = end();
-        end.info = None;
+        let end = end();
         let sql = render_task_end_tail(&end);
         // 2026-10-28：`model_generator` 那一格是 `;` 分隔的 capability 清单（`route-…;catalogue-…;…`），
         // 裸数 `';'` 会被它带偏（实测 23 个）。判据改成「语句分隔符」——`;` 后面紧跟换行或串尾。
@@ -1351,38 +1366,11 @@ mod tests {
             receipt,
             TaskEndReceipt {
                 model_sesno: Some(26),
-                info_rows: None,
                 blocked_by_data: false,
+                model_watermark_discontinuous: false,
             }
         );
         let row = watermark(&db, 8000).await;
         assert_eq!(row.model_sesno, Some(26));
-        assert!(info(&db, 24384).await.is_none(), "没有快照就不碰 info 表");
-    }
-
-    #[tokio::test]
-    async fn a_ref0_owned_by_another_dbnum_aborts_the_whole_tail() {
-        let db = database().await;
-        db.query(
-            "CREATE dbnum_watermark:8000 SET dbnum=8000, applied_sesno=26;
-             CREATE dbnum_info_table:24384 SET dbnum=7997, count=5;",
-        )
-        .await
-        .unwrap()
-        .check()
-        .unwrap();
-
-        let error = commit_task_end_on(&db, &end()).await.unwrap_err();
-        assert!(
-            format!("{error:#}").contains("Ref0 ownership conflict"),
-            "{error:#}"
-        );
-        let row = watermark(&db, 8000).await;
-        assert_eq!(row.model_sesno, None, "整笔回滚，水位没动");
-        assert_eq!(
-            info(&db, 24384).await.expect("ref0 row").count,
-            Some(5),
-            "别库的统计一格没改"
-        );
     }
 }

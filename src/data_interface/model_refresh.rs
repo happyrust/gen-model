@@ -79,6 +79,20 @@ pub(crate) fn test_hook_var(name: &str) -> Option<String> {
 /// `AIOS_ALLOW_TEST_HOOKS=1` 才生效（见 [`test_hook_var`]）。
 /// L2 回放拉起的是普通服务进程，`cfg(test)` 在那边是关的，所以和
 /// `AIOS_TEST_DELAY_BEFORE_FROZEN_VERIFY` 一样走环境变量。
+/// 这根是不是被 `AIOS_TEST_FAIL_ROOTS` 点名。便宜路（刚体前移 / 单元增量）也要让开：
+/// 冷根从库里装回来之后如果照样前移，失败注入就打不中生成器，水位会被推过失败窗。
+pub(crate) fn generation_failure_injected(root: &str) -> bool {
+    root_named_in_fail_hook(test_hook_var("AIOS_TEST_FAIL_ROOTS").as_deref(), root)
+}
+
+pub(crate) fn root_named_in_fail_hook(spec: Option<&str>, root: &str) -> bool {
+    spec.is_some_and(|spec| {
+        spec.split(',')
+            .map(str::trim)
+            .any(|name| !name.is_empty() && name == root)
+    })
+}
+
 fn injected_generation_failures(roots: &[String]) -> Vec<RootGenerationFailure> {
     let Some(spec) = test_hook_var("AIOS_TEST_FAIL_ROOTS") else {
         return Vec::new();
@@ -144,7 +158,8 @@ impl ModelRefreshPolicy {
     /// `collect_window` + `plan_update` 半边做选根与凭证前移。`execute_plan` 半边原写
     /// 「单元级落库，D3 已否，届时摘除」——★0917 作废：ADR-080（单元级发布）把 `execute_plan`
     /// 转正为生产执行体，`e3d_model_service::UnitDeltaProducer::produce` 逐根切子计划喂它、
-    /// 产出 `UnitDelta` 以 `Partial` 提交叠在根回执之下（开关 `model_unit_level_publish`，默认关）。
+    /// 产出 `UnitDelta` 以 `Partial` 提交叠在根回执之下（开关 `model_unit_level_publish`，2026-10-14 起默认开，
+    /// ADR-080 D9 追记）。
     /// 本方法仍是整窗一口气生成 + 落库的旧形态，生产不调；在那之前不删。
     #[allow(dead_code)]
     pub(crate) async fn apply_window(
@@ -251,7 +266,8 @@ impl ModelRefreshPolicy {
                 .iter()
                 .map(|failure| failure.root.as_str())
                 .collect::<std::collections::HashSet<_>>();
-            roots.iter()
+            roots
+                .iter()
                 .filter(|root| !failed.contains(root.as_str()))
                 .cloned()
                 .collect()
@@ -262,9 +278,11 @@ impl ModelRefreshPolicy {
             generate_roots.as_slice()
         };
         let dbnum = E3dModelService::dbnum_for_roots(roots).await?;
-        // memory 读源作用域（plan 2026-09-06 §8 R2）不碰 durable 权威库，也不等 ingest
-        // 初始化写者；发布目标另判：ingest fallback 只留投影，read-through 的 kv-mem
+        // memory 读源作用域（plan 2026-09-06 §8 R2）不等 ingest 初始化写者，也不把库当权威；发布目标另判：
+        // ingest fallback 不走同步的逐根发布、就绪只看投影（`ProjectionOnly`），read-through 的 kv-mem
         // 是本进程正式 process store，仍走逐根模型行 + 房间边 + 回执事务。
+        // 注意 `ProjectionOnly` 不等于库里没有行：外部持久层下，下面 `generate_and_persist_roots` 里的
+        // `ModelWriteBehind::publish` 照样把每个根登记进写后台、随后落库（2026-11-11 用户定：允许）。
         let memory_only = crate::data_interface::model_read_route::memory_only_for(dbnum);
         let publication_policy =
             crate::data_interface::model_read_route::publication_policy(memory_only);
@@ -289,8 +307,13 @@ impl ModelRefreshPolicy {
         crate::data_interface::batch_worker::set_active_task_stage("model_generate");
         // ADR-071 D1：没有初始化 run、不等 ACK、不等别的写者——同一 dbnum 只有本任务一个写者，
         // 生成完就地把行写进库。冻结源在手（任务窗口内）就钉它那一版文件，否则取文件最新。
-        let mut diagnostic = crate::process_diagnostics::Operation::begin("model.source.begin",
-            format!("dbnum={dbnum} roots={roots:?} frozen={}", explicit_source.is_some()));
+        let mut diagnostic = crate::process_diagnostics::Operation::begin(
+            "model.source.begin",
+            format!(
+                "dbnum={dbnum} roots={roots:?} frozen={}",
+                explicit_source.is_some()
+            ),
+        );
         let service = match explicit_source {
             Some(source) => {
                 anyhow::ensure!(
@@ -312,10 +335,19 @@ impl ModelRefreshPolicy {
                 None => E3dModelService::from_current().await?,
             },
         };
-        diagnostic.stage("model.geometry.begin", format!("dbnum={dbnum} roots={roots:?}"));
+        diagnostic.stage(
+            "model.geometry.begin",
+            format!("dbnum={dbnum} roots={roots:?}"),
+        );
         let persisted = service
-            .generate_and_persist_roots(dbnum, roots_for_generate, failure_policy, task_rooms.clone())
-            .await.map_err(|error| {
+            .generate_and_persist_roots(
+                dbnum,
+                roots_for_generate,
+                failure_policy,
+                task_rooms.clone(),
+            )
+            .await
+            .map_err(|error| {
                 diagnostic.finish(format!("geometry_failed dbnum={dbnum}: {error:#}"));
                 error
             })?;
@@ -323,8 +355,18 @@ impl ModelRefreshPolicy {
         // 常态里（2026-09-18 的 HBOR 探针：E3D 与本引擎同样不画，但只有 E3D 那边报得出来）。
         // 点名账非空时就挂在同一行上——查的人本来就在看它。
         let tubes_not_drawn = persisted.tubes_not_drawn.clone();
-        diagnostic.stage("model.geometry.done", format!("dbnum={dbnum} failed={} failures={:?}{}", persisted.failed, persisted.failed_roots,
-            tubes_not_drawn.as_deref().map(|line| format!(" {line}")).unwrap_or_default()));
+        diagnostic.stage(
+            "model.geometry.done",
+            format!(
+                "dbnum={dbnum} failed={} failures={:?}{}",
+                persisted.failed,
+                persisted.failed_roots,
+                tubes_not_drawn
+                    .as_deref()
+                    .map(|line| format!(" {line}"))
+                    .unwrap_or_default()
+            ),
+        );
         let generation_failures = persisted
             .failed_roots
             .iter()
@@ -504,8 +546,8 @@ impl ModelRefreshPolicy {
                         continue;
                     }
                 }
-                // ingest 初始化在飞时仍只留投影；read-through 的 kv-mem 是正式 process store，
-                // 必须继续走逐根模型行 + 房间边 + 回执事务。
+                // ingest 的内存路由不走这里的同步逐根发布（就绪只看投影；外部持久层下行由写后台另行落库）；
+                // read-through 的 kv-mem 是正式 process store，必须继续走逐根模型行 + 房间边 + 回执事务。
                 if !publication_policy.uses_process_store() {
                     continue;
                 }
@@ -622,11 +664,20 @@ impl ModelRefreshPolicy {
             report.commits = commits;
             report.max_transaction_bytes = max_transaction_bytes;
             report.tubes_not_drawn = tubes_not_drawn;
-            diagnostic.finish(format!("dbnum={dbnum} completed={:?} failures={:?} rows={} commits={} room_edges={}",
-                report.completed, report.failures, report.rows_upserted, report.commits, report.room_edges_written));
+            diagnostic.finish(format!(
+                "dbnum={dbnum} completed={:?} failures={:?} rows={} commits={} room_edges={}",
+                report.completed,
+                report.failures,
+                report.rows_upserted,
+                report.commits,
+                report.room_edges_written
+            ));
             Ok(report)
         } else {
-            diagnostic.finish(format!("dbnum={dbnum} geometry_failed={} roots={roots:?}", persisted.failed));
+            diagnostic.finish(format!(
+                "dbnum={dbnum} geometry_failed={} roots={roots:?}",
+                persisted.failed
+            ));
             Ok(TargetedGenerationReport {
                 completed: Vec::new(),
                 failures: roots
@@ -791,6 +842,17 @@ impl ModelRefreshPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_fail_root_hook_matches_trimmed_names_and_ignores_a_blank_list() {
+        assert!(!root_named_in_fail_hook(None, "24384/24776"));
+        assert!(!root_named_in_fail_hook(Some(""), "24384/24776"));
+        assert!(!root_named_in_fail_hook(Some("24384/23257"), "24384/24776"));
+        assert!(root_named_in_fail_hook(
+            Some(" 24384/23257, 24384/24776 "),
+            "24384/24776"
+        ));
+    }
 
     #[test]
     fn a_failed_root_does_not_erase_successful_peers_from_the_report() {

@@ -30,7 +30,7 @@ use std::time::Instant;
 use aios_core::{NamedAttrMap, RefU64};
 use dashmap::DashMap;
 use e3d_io::record::element::ParsedElement;
-use e3d_io::record::explicit::ExplicitAttribute;
+use e3d_io::record::explicit::{ExplicitAttribute, ExplicitValue};
 use e3d_io::record::template::TemplateProvider;
 use e3d_io::schema::MANIFEST_FILE;
 use e3d_io::{E3dVersion, ReadOnlyEngine, SchemaPack};
@@ -531,7 +531,8 @@ impl DirectSchema {
              template_dir={} attlib={} validated_templates={template_validation} \
              elapsed_ms={elapsed_ms}",
             self.template_dir.display(),
-            self.template_dir.join("attlib.dat").display()
+            crate::data_interface::project_paths::logical_join(&self.template_dir, "attlib.dat")
+                .display()
         )
     }
 
@@ -549,6 +550,23 @@ impl DirectSchema {
     /// 清单、重载 attlib，还要打几行 `[E3D schema]` 日志。只要路径的调用方在热路径上
     /// （`model_target` 身份核对是逐根跑的），那份加载就是纯浪费。
     ///
+    /// 进程级共享单例：与 [`template_dir_from_env`] 同一论证——env / DbOption 进程内不变，
+    /// 但 [`Self::open_from_env`] 每次都真开一遍 pack + attlib（~60ms；回放实测一窗 9 次）。
+    /// 热路径调用方拿共享的 `Arc`，探针与测试钩仍走 [`Self::open_from_env`]——它们要的是
+    /// 「此刻 env 下真开一遍」，给共享单例反而测不到重载。首调失败把错误信息钉住，之后照旧报。
+    pub fn shared() -> anyhow::Result<Arc<Self>> {
+        static SHARED: std::sync::OnceLock<Result<Arc<DirectSchema>, String>> =
+            std::sync::OnceLock::new();
+        match SHARED.get_or_init(|| {
+            Self::open_from_env()
+                .map(Arc::new)
+                .map_err(|error| format!("{error:#}"))
+        }) {
+            Ok(schema) => Ok(Arc::clone(schema)),
+            Err(message) => anyhow::bail!("{message}"),
+        }
+    }
+
     /// 缓存是安全的：解析只依赖 DbOption 的 `e3d_version`、[`SCHEMA_ROOT_ENV`]、
     /// [`TEMPLATE_DIR_ENV`] 与项目路径，四者在一个进程里都不变——设置模式改完配置是
     /// **重启**进程，不是就地重解。
@@ -850,6 +868,53 @@ impl DirectStore {
             extraction,
             explicit_attributes: parsed.explicit_attributes,
         })
+    }
+
+    /// 读一个元素的显式 int 数组属性（按属性名），没写就 `None`。
+    ///
+    /// 与 [`Self::element_snapshot`] 同一把会话锁：`SCOSEL` 在真库里是 type-20 hunk，
+    /// 解析后经 `resolve_hunks` 换成 `IntArray`；`RawWords` 也照收，交给 `scosel::decode` 报
+    /// 错；若属性存在但不是数组类型（如文本/引用），返回 `Err(DirectStoreError::Extract)`，
+    /// 绝不伪装成空数组而被上层的 `words.is_empty()` 短路吞掉。
+    pub fn explicit_int_array(
+        &self,
+        refno: RefU64,
+        attr: &str,
+    ) -> Result<Option<Vec<i32>>, DirectStoreError> {
+        let dbnum = self.dbnum_of(refno)?;
+        if self.pinned(dbnum).is_none() {
+            self.pin_from_locator(dbnum)?;
+        }
+        let hash = e3d_attlib::db1_hash(attr);
+        let session = self.session_of(dbnum)?;
+        let mut session = session
+            .lock()
+            .map_err(|_| DirectStoreError::Poisoned { slot: "session" })?;
+        let mut parsed = self.parse(&mut session, dbnum, refno)?;
+        session
+            .engine
+            .resolve_hunks(&mut parsed)
+            .map_err(|error| DirectStoreError::Extract {
+                refno: refno.to_string(),
+                detail: error.to_string(),
+            })?;
+        parsed
+            .explicit_attributes
+            .iter()
+            .find(|attribute| attribute.hash == hash)
+            .map(|attribute| match &attribute.value {
+                ExplicitValue::IntArray(words) => Ok(words.clone()),
+                ExplicitValue::RawWords(words) => {
+                    Ok(words.iter().map(|word| *word as i32).collect())
+                }
+                // 属性存在但不是数组：显式报错让上层记 `ScoselEvalFailed`，不交空数组以免被
+                // `words.is_empty()` 当成「空规则组」吞掉。
+                other => Err(DirectStoreError::Extract {
+                    refno: refno.to_string(),
+                    detail: format!("属性 {attr} 存在但不是整数数组（实际为 {other:?}）"),
+                }),
+            })
+            .transpose()
     }
 
     /// 一个元素的直接成员，**按记录里存的原序**。
@@ -1345,16 +1410,32 @@ mod tests {
     fn declared_missing_file_is_not_an_outside_mdb_reference() {
         struct Missing;
         impl CataDbLocator for Missing {
-            fn dbnum_of_ref0(&self, _: u32) -> Option<u32> { None }
-            fn contains_dbnum(&self, dbnum: u32) -> bool { dbnum == 8000 }
-            fn db_type_of(&self, _: u32) -> Option<String> { Some("DESI".into()) }
-            fn file_of(&self, _: u32) -> Option<(String, PathBuf)> { None }
+            fn dbnum_of_ref0(&self, _: u32) -> Option<u32> {
+                None
+            }
+            fn contains_dbnum(&self, dbnum: u32) -> bool {
+                dbnum == 8000
+            }
+            fn db_type_of(&self, _: u32) -> Option<String> {
+                Some("DESI".into())
+            }
+            fn file_of(&self, _: u32) -> Option<(String, PathBuf)> {
+                None
+            }
         }
-        let schema = Arc::new(DirectSchema { attlib: e3d_attlib::AttlibData::default(), template_dir: "unused".into(), version: None, catalog_files: None });
+        let schema = Arc::new(DirectSchema {
+            attlib: e3d_attlib::AttlibData::default(),
+            template_dir: "unused".into(),
+            version: None,
+            catalog_files: None,
+        });
         let store = DirectStore::new(schema, Arc::new(Missing));
         let reference = RefU64::from_two_nums(24384, 42);
         assert_eq!(store.dbnum_of(reference).unwrap(), 8000);
-        assert!(matches!(store.attrs(reference), Err(DirectStoreError::NoFileForDbnum { dbnum: 8000 })));
+        assert!(matches!(
+            store.attrs(reference),
+            Err(DirectStoreError::NoFileForDbnum { dbnum: 8000 })
+        ));
     }
 
     fn store_without_files() -> DirectStore {

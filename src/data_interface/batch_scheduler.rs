@@ -2,8 +2,8 @@
 //!
 //! 合并 / 冻结 / FIFO 的**判定**只有一份，在 [`batch_queue`]；本模块负责把那份
 //! 纯逻辑接到进程状态上：队列行与 [`TaskRegistry`] 任务行一一对应、入队唤醒
-//! 消费者、暂停只挡出队。手动触发与 `async_watch` 自动发现两条路径都只调
-//! [`BatchScheduler::enqueue`]，除此再无第二个入口。
+//! 消费者、暂停只挡出队、库连接没落定时一条不出（派发门，Spec 043）。手动触发与
+//! `async_watch` 自动发现两条路径都只调 [`BatchScheduler::enqueue`]，除此再无第二个入口。
 //!
 //! 队列不持久（ADR-011 §4）：durable 语义在水位与 `model_update_pending` 表上，
 //! 重启后由 `init_watcher` 重扫水位把队列重建出来。
@@ -20,6 +20,7 @@ use tokio::sync::Notify;
 use crate::data_interface::batch_queue::{self, BatchIntent, BatchState, DataBatch, Enqueued};
 use crate::data_interface::initialization_phase::{DataPhase, InitializationCoordinator};
 use crate::data_interface::task_registry::{TaskRegistry, TaskState};
+use crate::sul_db_link::{LinkHandle, LinkWait};
 
 /// Serializes queue claiming with manifest/epoch activation. Lock order is
 /// activation gate -> scheduler queue -> initialization coordinator.
@@ -120,6 +121,117 @@ struct RowMeta {
     regen_roots: Vec<RegenRoot>,
     /// 见 [`DiscoveredBatch::catalogue_stamps`]；并入时同库取较新会话。
     catalogue_stamps: BTreeMap<u32, u32>,
+    /// 见 [`NodeOrigin`]。并入时保留，截断窗口的余量行从运行行继承。
+    node_origin: Option<NodeOrigin>,
+    /// 重扫发现的行（入队时 `hold`），还没有真实触发并进来过。只给面板的来源一格用（[`RowNotes`]）：
+    /// `held` 在空闲消化时会被放掉，放掉之后它仍然是巡检排出来的。
+    rescan: bool,
+}
+
+/// 人确认后从节点带出的入库批次（Spec 041）：哪个节点、什么时候要的，以及这次一并带出的前置库批次。
+///
+/// 带着它的排队行在队列暂停时照样出队，阶段早于它的行一起放行（[`PauseExemptions`]）；任务详情里写成
+/// `origin`（FR-032）。队列行结构不动，标记只活在调度器的行元数据里：队列不持久，重启后重扫排出的行没有它。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NodeOrigin {
+    pub refno: String,
+    pub requested_at: String,
+    /// 这次一并带出的前置库（元数据、元件库）批次：库号与任务号。
+    pub prerequisites: Vec<(u32, String)>,
+}
+
+impl NodeOrigin {
+    fn detail(&self) -> serde_json::Value {
+        serde_json::json!({
+            "kind": "node_generate",
+            "refno": self.refno,
+            "requested_at": self.requested_at,
+        })
+    }
+}
+
+/// 数据批次任务行的详情。每次重写都整份覆盖，所以节点来源要跟着一起写。
+fn batch_detail(
+    intent: &str,
+    model_start_sesno: Option<i32>,
+    frozen_target_sesno: i32,
+    reinit_trigger: Option<&str>,
+    origin: Option<&NodeOrigin>,
+) -> serde_json::Value {
+    let mut detail = serde_json::json!({
+        "intent": intent,
+        "model_start_sesno": model_start_sesno,
+        "frozen_target_sesno": frozen_target_sesno,
+        "stages": ["data", "generation", "publication", "spatial", "rooms"],
+    });
+    // 重建行多一格「谁排的」（契约 C4）：面板据它把「人点的重新解析」与
+    // 「回退检出的重建」分开写，两件事措辞不同。
+    if let Some(trigger) = reinit_trigger {
+        detail["reinit_trigger"] = serde_json::Value::String(trigger.to_owned());
+    }
+    if let Some(origin) = origin {
+        detail["origin"] = origin.detail();
+    }
+    detail
+}
+
+/// 队列暂停时可以出队的行（Spec 041）：带节点来源标记的排队行，以及阶段早于某条带标记排队行的行
+/// （它的前置库要先跑完，设计库行才过得了阶段闸）。
+#[derive(Debug, Default)]
+struct PauseExemptions {
+    tagged: BTreeSet<u32>,
+    latest_tagged_phase: Option<DataPhase>,
+}
+
+impl PauseExemptions {
+    fn of(state: &QueueState) -> Self {
+        let tagged: BTreeSet<u32> = state
+            .meta
+            .iter()
+            .filter(|((_, running), meta)| !*running && meta.node_origin.is_some())
+            .map(|((dbnum, _), _)| *dbnum)
+            .collect();
+        let latest_tagged_phase = state
+            .queue
+            .iter()
+            .filter(|b| b.state == BatchState::Queued && tagged.contains(&b.dbnum))
+            .map(|b| b.phase)
+            .max();
+        Self {
+            tagged,
+            latest_tagged_phase,
+        }
+    }
+
+    fn admits(&self, batch: &DataBatch) -> bool {
+        self.tagged.contains(&batch.dbnum)
+            || self
+                .latest_tagged_phase
+                .is_some_and(|phase| batch.phase < phase)
+    }
+}
+
+/// 派发门的裁定（Spec 043 FR-020，ADR-104）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DispatchGate {
+    /// 照常派发；暂停中只派放行的行（规则在 [`batch_queue`]）。
+    Open,
+    /// 暂停着，没有放行的行：照旧不出队，用不着看库连接。
+    Paused,
+    /// 库连接不是「连着并已落定」：一条不出，行留在队里、不进失败账。041 放行的节点批次一样挡。
+    Link(LinkWait),
+}
+
+/// 派发门：先判暂停，再判库连接。`released` 是暂停中有没有行照样放行（[`PauseExemptions`]），
+/// `link` 是库连接在等什么（[`LinkHandle::wait_reason`]，连着并已落定是 `None`）。
+fn dispatch_gate(paused: bool, released: bool, link: Option<LinkWait>) -> DispatchGate {
+    if paused && !released {
+        return DispatchGate::Paused;
+    }
+    match link {
+        Some(wait) => DispatchGate::Link(wait),
+        None => DispatchGate::Open,
+    }
 }
 
 /// 冻结出队后交给 worker 的一份快照。
@@ -276,10 +388,32 @@ pub struct ManualEnqueueReceipt {
     pub shadowed: Vec<ShadowedCandidate>,
     /// 水位已覆盖文件、无事可做的 dbnum 数。
     pub up_to_date: usize,
+    /// 数据已是最新（算在 `up_to_date` 里）、模型侧却欠着的库里，这次被放行重试的那些
+    /// （2026-11-12：人工执行是通用的「再试一次」）。清的是失败账与失败根的退避；模型补算随本次执行重新排队，
+    /// 排没排上看 `/tasks` 与 `/health.model_catch_up_enqueued_total`。没有这种库时为空。
+    #[serde(default)]
+    pub model_retry_released: Vec<ModelRetryReleased>,
     /// 本次请求带了 `dbnums` 子集（ADR-020）而**没被勾选**的库：不扫描、不入队、
     /// 水位不动，等下一次执行。全范围请求时恒为空。
     pub unselected: Vec<u32>,
     pub warnings: Vec<String>,
+}
+
+/// 人工执行对一个「数据已是最新」的库放行的那一笔（[`ManualEnqueueReceipt::model_retry_released`]）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ModelRetryReleased {
+    pub dbnum: u32,
+    /// 清掉的失败账是哪种原因让它停的：`data_batch` / `model_only` / `whole_library_retry_limit`
+    /// （`/health.batch_failures.<dbnum>.cause` 同一个词）。`null` = 这个库没停，清的只是整库重排的次数或失败根的退避。
+    pub cause: Option<&'static str>,
+    /// 清账前同右端连续失败几次（失败账上没有它为 0）。
+    pub streak: u32,
+    /// 清账前是不是已经停了自动重跑（`/health.batch_failures.<dbnum>.parked`）。
+    pub parked: bool,
+    /// 清账前整库重排连败几次（没有在数为 0）。
+    pub whole_library_failed_runs: u32,
+    /// 清掉退避、这就可以重算的失败根数（还在赶、退避期没过的那些）。
+    pub backoff_cleared_roots: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -334,6 +468,10 @@ pub struct BatchScheduler {
     auto_work_armed: AtomicBool,
     /// 入队 / 恢复时唤醒 worker。
     notify: Notify,
+    /// 库连接状态（Spec 043）：派发门只在「连着并已落定」时开。生产是进程那一份，取的那一刻起探活。
+    link: LinkHandle,
+    /// 派发门此刻是不是因库连接关着，只为关上、打开各写一行日志。
+    link_gate_closed: AtomicBool,
 }
 
 #[derive(Default)]
@@ -392,6 +530,8 @@ impl BatchScheduler {
                 crate::data_interface::watch_scope::active(),
             )),
             notify: Notify::new(),
+            link: LinkHandle::process(),
+            link_gate_closed: AtomicBool::new(false),
         })
     }
 
@@ -496,6 +636,7 @@ impl BatchScheduler {
             // 运行行的 task_id 供对账。其余判定此刻必有排队行，真没有才是队列失步。
             // 这里持着锁，panic 会把锁毒掉、连累看门狗与面板，所以失步也只退回
             // 空回执并告警。
+            let rewrites_detail = queued_row.is_some();
             let info = match queued_row {
                 None => {
                     let task_id = if outcome == Enqueued::AlreadyCovered {
@@ -557,6 +698,9 @@ impl BatchScheduler {
                                     &mut meta.catalogue_stamps,
                                     &found.catalogue_stamps,
                                 );
+                                if !hold {
+                                    meta.rescan = false;
+                                }
                             }
                             if outcome == Enqueued::Merged {
                                 registry.replace_queued_range(
@@ -619,6 +763,8 @@ impl BatchScheduler {
                                     frozen_source_token: None,
                                     regen_roots: found.regen_roots.clone(),
                                     catalogue_stamps: found.catalogue_stamps.clone(),
+                                    node_origin: None,
+                                    rescan: hold,
                                 },
                             );
                             // 新行的窗口从水位 + 1 起：同库上一条没收口的失败批次（水位没推进）必然被它重新覆盖，
@@ -642,21 +788,27 @@ impl BatchScheduler {
                     }
                 }
             };
-            EnqueueOutcome { outcome, info }
+            let origin = [false, true]
+                .into_iter()
+                .filter_map(|running| state.meta.get(&(found.dbnum, running)))
+                .find(|meta| meta.task_id == info.task_id)
+                .and_then(|meta| meta.node_origin.clone());
+            (EnqueueOutcome { outcome, info }, origin, rewrites_detail)
         };
-        if !outcome.info.task_id.is_empty() {
-            let mut detail = serde_json::json!({
-                "intent": outcome.info.intent,
-                "model_start_sesno": outcome.info.model_start_sesno,
-                "frozen_target_sesno": outcome.info.end_sesno,
-                "stages": ["data", "generation", "publication", "spatial", "rooms"],
-            });
-            // 重建行多一格「谁排的」（契约 C4）：面板据它把「人点的重新解析」与
-            // 「回退检出的重建」分开写，两件事措辞不同。
-            if let Some(trigger) = outcome.info.reinit_trigger {
-                detail["reinit_trigger"] = serde_json::Value::String(trigger.to_owned());
-            }
-            registry.set_detail(&outcome.info.task_id, detail);
+        let (outcome, origin, rewrites_detail) = outcome;
+        // 详情只按排队行重写。没有排队行时回执指向在跑的那条（或为空），它的详情不拿这次触发的意图去改写：
+        // 重建行的 `intent` / `reinit_trigger` 会被一次迟到的普通保存冲掉，冻结后的右端也会被改低。
+        if rewrites_detail && !outcome.info.task_id.is_empty() {
+            registry.set_detail(
+                &outcome.info.task_id,
+                batch_detail(
+                    outcome.info.intent,
+                    outcome.info.model_start_sesno,
+                    outcome.info.end_sesno,
+                    outcome.info.reinit_trigger,
+                    origin.as_ref(),
+                ),
+            );
         }
         // 阶段闸的当下裁定跟着入队一起记。入队成功不等于会被执行：屏障是按
         // **阶段**关的，别的项目的一处身份歧义就能让本行永远停在 queued，而回执里
@@ -667,8 +819,11 @@ impl BatchScheduler {
             crate::data_interface::debug_scope::TracePoint::Enqueue,
             found.dbnum,
             || {
-                let phase_admits =
-                    InitializationCoordinator::global().allows(found.phase, found.epoch_id);
+                let phase_admits = InitializationCoordinator::global().allows_dbnum(
+                    found.phase,
+                    found.epoch_id,
+                    Some(found.dbnum),
+                );
                 let snapshot = InitializationCoordinator::global().snapshot();
                 serde_json::json!({
                     "origin": "scheduler",
@@ -705,7 +860,8 @@ impl BatchScheduler {
     ///
     /// 规则在 [`batch_queue::freeze_next_concurrent`]：同 dbnum 恒串行、独占批次
     /// 保住 FIFO 位置。`is_exclusive` 由调用方（batch_worker）按 db_type / 基线 /
-    /// 应急直写判定，队列层不掺业务口径。
+    /// 应急直写判定，队列层不掺业务口径。暂停时只放 [`PauseExemptions`] 认的行。
+    /// 暂停之后再过派发门（[`dispatch_gate`]，Spec 043）：库连接不是「连着并已落定」就一条不出。
     pub fn next_dispatch(
         &self,
         registry: &TaskRegistry,
@@ -715,15 +871,34 @@ impl BatchScheduler {
         let _activation = epoch_activation_guard();
         let mut state = self.queue();
         let paused = self.paused.load(Ordering::SeqCst);
-        let index = match batch_queue::freeze_next_concurrent(
+        let exemptions = if paused {
+            PauseExemptions::of(&state)
+        } else {
+            PauseExemptions::default()
+        };
+        // 门关着时行留在队里、不进失败账；worker 在 `wait_for_work` 里等库连接落定。
+        match dispatch_gate(paused, !exemptions.tagged.is_empty(), self.link.wait_reason()) {
+            DispatchGate::Link(wait) => {
+                self.note_link_gate(Some(wait), &state.queue);
+                return DispatchOutcome::Idle;
+            }
+            DispatchGate::Open => self.note_link_gate(None, &state.queue),
+            DispatchGate::Paused => {}
+        }
+        let index = match batch_queue::freeze_next_with_pause_exemptions(
             &mut state.queue,
             paused,
             in_flight_empty,
             &is_exclusive,
             |batch| {
                 batch.epoch_id == 0
-                    || InitializationCoordinator::global().allows(batch.phase, batch.epoch_id)
+                    || InitializationCoordinator::global().allows_dbnum(
+                        batch.phase,
+                        batch.epoch_id,
+                        Some(batch.dbnum),
+                    )
             },
+            |batch| exemptions.admits(batch),
         ) {
             batch_queue::NextDispatch::Freeze(index) => index,
             batch_queue::NextDispatch::HeadNeedsExclusive => {
@@ -962,6 +1137,71 @@ impl BatchScheduler {
         }
     }
 
+    /// 给这个库排着的行打上节点来源标记（Spec 041），返回那条任务号；这个库没有排着的行时返回 `None`。
+    ///
+    /// 不新增行；已有标记的不覆盖（留第一次要的节点与时刻）。详情跟着重写出 `origin`，再唤醒 worker：
+    /// 它空闲时 30 秒才自己醒一次（`IDLE_WAKE`），暂停中的放行等不起。
+    pub fn tag_node_origin(
+        &self,
+        registry: &TaskRegistry,
+        dbnum: u32,
+        origin: NodeOrigin,
+    ) -> Option<String> {
+        let (task_id, detail) = {
+            let mut state = self.queue();
+            let row = state
+                .queue
+                .iter()
+                .find(|b| b.dbnum == dbnum && b.state == BatchState::Queued)
+                .cloned()?;
+            let meta = state.meta.get_mut(&(dbnum, false))?;
+            let origin = meta.node_origin.get_or_insert(origin).clone();
+            let detail = batch_detail(
+                row.intent.as_str(),
+                row.model_start_sesno,
+                row.end_sesno,
+                reinit_trigger(row.intent, row.reinit_requested),
+                Some(&origin),
+            );
+            (meta.task_id.clone(), detail)
+        };
+        registry.set_detail(&task_id, detail);
+        self.notify.notify_one();
+        Some(task_id)
+    }
+
+    /// 截断窗口的余量排回队列之后，把运行行的节点来源标记带给它：同一次带出的续跑，暂停时一样放行。
+    pub fn inherit_node_origin(&self, registry: &TaskRegistry, dbnum: u32) {
+        let origin = self.node_origin_of(dbnum, true);
+        if let Some(origin) = origin {
+            self.tag_node_origin(registry, dbnum, origin);
+        }
+    }
+
+    /// 这一行的节点来源标记（给队列快照的读者与 `/health` 用）。
+    pub fn node_origin_of(&self, dbnum: u32, running: bool) -> Option<NodeOrigin> {
+        self.queue()
+            .meta
+            .get(&(dbnum, running))
+            .and_then(|meta| meta.node_origin.clone())
+    }
+
+    /// 队列暂停中、有带节点来源标记的行排着：worker 据此在暂停时也做阶段重扫，否则系统库那一步跑完后
+    /// 初始化停在「等重扫」，设计库行过不了阶段闸。
+    pub fn node_rows_wait_under_pause(&self) -> bool {
+        if !self.is_paused() {
+            return false;
+        }
+        let state = self.queue();
+        state.queue.iter().any(|b| {
+            b.state == BatchState::Queued
+                && state
+                    .meta
+                    .get(&(b.dbnum, false))
+                    .is_some_and(|meta| meta.node_origin.is_some())
+        })
+    }
+
     /// 唤醒 worker 消化一轮（不入队任何东西）。
     ///
     /// 给绕过队列、直接改 `model_update_pending` 表的入口用（如死信人工复活）：
@@ -1060,8 +1300,53 @@ impl BatchScheduler {
     }
 
     /// 等新工作（入队 / 恢复）或超时。超时兜底轮询：唤醒丢失也只是晚一拍。
+    ///
+    /// 库连接没落定时派发门关着（Spec 043 FR-020），这里同时等它落定：一落定就醒，不等兜底那一拍。
     pub async fn wait_for_work(&self, timeout: Duration) {
-        let _ = tokio::time::timeout(timeout, self.notify.notified()).await;
+        let _ = tokio::time::timeout(timeout, async {
+            if self.link.is_settled() {
+                self.notify.notified().await;
+            } else {
+                tokio::select! {
+                    () = self.notify.notified() => {}
+                    () = self.link.until_settled() => {}
+                }
+            }
+        })
+        .await;
+    }
+
+    /// 派发门此刻因库连接在等什么；连着并已落定是 `None`。入队回执据它补一句（Spec 043 FR-022）。
+    pub fn link_wait(&self) -> Option<LinkWait> {
+        self.link.wait_reason()
+    }
+
+    /// 一次性排空的调用方（命令行探针、Python 绑定）排空之前先等派发门：进程刚起时探活还没回过，
+    /// 不等就一条不出。落定了返回 `None`；等满 `limit` 还没落定，返回在等什么。
+    pub async fn wait_for_link(&self, limit: Duration) -> Option<LinkWait> {
+        let _ = tokio::time::timeout(limit, self.link.until_settled()).await;
+        self.link.wait_reason()
+    }
+
+    /// 派发门因库连接关上、打开各写一行日志，只在变化时写。有行排着才算关上：空队列关不关没人在等。
+    fn note_link_gate(&self, wait: Option<LinkWait>, queue: &[DataBatch]) {
+        let Some(wait) = wait else {
+            if self.link_gate_closed.swap(false, Ordering::SeqCst) {
+                let message = "派发门打开：库连接已落定，排着的行照常出队";
+                log::info!("{message}");
+                println!("{message}");
+            }
+            return;
+        };
+        let waiting = queue
+            .iter()
+            .filter(|b| b.state == BatchState::Queued && !b.held)
+            .count();
+        if waiting > 0 && !self.link_gate_closed.swap(true, Ordering::SeqCst) {
+            let message = format!("派发门关着：{wait}；排着的 {waiting} 条留在队里，不记失败");
+            log::warn!("{message}");
+            println!("{message}");
+        }
     }
 
     /// 队列快照（含运行中行），按队列序。
@@ -1084,7 +1369,11 @@ impl BatchScheduler {
                     phase: b.phase.as_str(),
                     epoch_id: b.epoch_id,
                     blocked_by_phase: (b.epoch_id != 0
-                        && !InitializationCoordinator::global().allows(b.phase, b.epoch_id))
+                        && !InitializationCoordinator::global().allows_dbnum(
+                            b.phase,
+                            b.epoch_id,
+                            Some(b.dbnum),
+                        ))
                     .then(|| {
                         InitializationCoordinator::global()
                             .snapshot()
@@ -1107,6 +1396,173 @@ impl BatchScheduler {
             })
             .collect()
     }
+
+    /// `GET /api/v1/queue` 的行（spec 041 T406）：[`Self::snapshot`] 的每一行按任务号并上任务行的进度格子
+    /// 与面板队列表的几格注记（[`RowNotes`]）。[`QueueRow`] 本身不加字段：日志与别的读者还是原来的形状。
+    pub fn panel_rows(&self, registry: &TaskRegistry) -> Vec<serde_json::Value> {
+        let notes = self.row_notes();
+        self.snapshot()
+            .iter()
+            .map(|row| {
+                panel_row(
+                    row,
+                    registry.get(&row.task_id).as_ref(),
+                    notes.get(&row.task_id),
+                )
+            })
+            .collect()
+    }
+
+    fn row_notes(&self) -> BTreeMap<String, RowNotes> {
+        let paused = self.is_paused();
+        let link = self.link.wait_reason();
+        let state = self.queue();
+        let exemptions = paused.then(|| PauseExemptions::of(&state));
+        let coordinator = InitializationCoordinator::global();
+        let mut blockers = None;
+        let mut notes = BTreeMap::new();
+        for b in &state.queue {
+            let running = b.state == BatchState::Running;
+            let Some(meta) = state.meta.get(&(b.dbnum, running)) else {
+                continue;
+            };
+            let blocked = b.epoch_id != 0
+                && !coordinator.allows_dbnum(b.phase, b.epoch_id, Some(b.dbnum));
+            let waiting_on = if blocked {
+                let blockers = blockers.get_or_insert_with(|| coordinator.snapshot().blocked_by);
+                waiting_on(&state.queue, b, blockers)
+            } else {
+                Vec::new()
+            };
+            let pause_release = exemptions
+                .as_ref()
+                .filter(|exemptions| !running && exemptions.admits(b))
+                .map(|exemptions| {
+                    if exemptions.tagged.contains(&b.dbnum) {
+                        "node_generate"
+                    } else {
+                        "prerequisite"
+                    }
+                });
+            let waiting_on_link = if running || b.held {
+                None
+            } else {
+                match dispatch_gate(paused, pause_release.is_some(), link) {
+                    DispatchGate::Link(wait) => Some(wait),
+                    DispatchGate::Open | DispatchGate::Paused => None,
+                }
+            };
+            notes.insert(
+                meta.task_id.clone(),
+                RowNotes {
+                    source: row_source(meta, b),
+                    origin_refno: meta.node_origin.as_ref().map(|origin| origin.refno.clone()),
+                    pause_release,
+                    waiting_on,
+                    waiting_on_link,
+                },
+            );
+        }
+        notes
+    }
+}
+
+/// 面板队列表在 [`QueueRow`] 之外要的几格（spec 041 §6），按任务号并进队列快照的行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RowNotes {
+    /// `node_generate` / `manual` / `rollback` / `rescan` / `trigger`，见 [`row_source`]。
+    source: &'static str,
+    /// 带出这一库的节点（行上有 [`NodeOrigin`] 时）。
+    origin_refno: Option<String>,
+    /// 队列暂停时这一排队行照样出队的缘由：`node_generate`（自己带着节点来源）/ `prerequisite`（阶段早于某条
+    /// 带标记的行）。没暂停、在跑的行都没有。
+    pause_release: Option<&'static str>,
+    /// 被阶段闸挡着时在等的库号（[`waiting_on`]）；没被挡是空。
+    waiting_on: Vec<u32>,
+    /// 派发门因库连接关着时这一排队行在等什么（Spec 043 FR-021）。在跑的、挂起的、暂停挡着的都没有。
+    waiting_on_link: Option<LinkWait>,
+}
+
+/// 这一行是怎么来的。节点带出优先（带出到重建行上也写节点），其次是重建行的「谁排的」，再是重扫发现、
+/// 还没有真实触发并进来的（面板写「巡检」），其余都是真实触发（保存事件 / 人工执行 / 余量续跑）。
+fn row_source(meta: &RowMeta, batch: &DataBatch) -> &'static str {
+    if meta.node_origin.is_some() {
+        "node_generate"
+    } else if let Some(trigger) = reinit_trigger(batch.intent, batch.reinit_requested) {
+        trigger
+    } else if meta.rescan {
+        "rescan"
+    } else {
+        "trigger"
+    }
+}
+
+/// 一条被阶段闸挡着的行在等谁：队里阶段比它早、还排着或在跑的库（挂起的不算，它们不会自己往前走），
+/// 加上协调器记着的、挡在它之前的库（失败 / 停放，[`InitializationCoordinator`] 快照的 `blocked_by`）。
+fn waiting_on(
+    queue: &[DataBatch],
+    row: &DataBatch,
+    blockers: &[crate::data_interface::initialization_phase::PhaseBlocker],
+) -> Vec<u32> {
+    let mut dbnums = queue
+        .iter()
+        .filter(|other| other.phase < row.phase && !other.held)
+        .map(|other| other.dbnum)
+        .chain(
+            blockers
+                .iter()
+                .filter(|blocker| blocker.phase < row.phase)
+                .filter_map(|blocker| blocker.dbnum),
+        )
+        .collect::<Vec<_>>();
+    dbnums.sort_unstable();
+    dbnums.dedup();
+    dbnums
+}
+
+/// 队列快照的一行并上任务行的格子与注记。缺席的格子不写（不写 `null`），与任务行自己的序列化同一口径。
+fn panel_row(
+    row: &QueueRow,
+    task: Option<&crate::data_interface::task_registry::TaskEntry>,
+    notes: Option<&RowNotes>,
+) -> serde_json::Value {
+    let mut value = serde_json::to_value(row).unwrap_or_default();
+    if let Some(task) = task {
+        let cells = [
+            ("stage", serde_json::json!(task.current_stage)),
+            ("started_at", serde_json::json!(task.started_at)),
+            ("data_progress", serde_json::json!(task.data_progress)),
+            (
+                "dependency_write_progress",
+                serde_json::json!(task.dependency_write_progress),
+            ),
+            ("units_done", serde_json::json!(task.units_done)),
+            ("total_units", serde_json::json!(task.total_units)),
+            ("units_failed", serde_json::json!(task.units_failed)),
+        ];
+        for (key, cell) in cells {
+            if !cell.is_null() {
+                value[key] = cell;
+            }
+        }
+    }
+    if let Some(notes) = notes {
+        value["source"] = serde_json::json!(notes.source);
+        if let Some(refno) = &notes.origin_refno {
+            value["origin"] = serde_json::json!("node_generate");
+            value["origin_refno"] = serde_json::json!(refno);
+        }
+        if let Some(release) = notes.pause_release {
+            value["pause_release"] = serde_json::json!(release);
+        }
+        if !notes.waiting_on.is_empty() {
+            value["waiting_on"] = serde_json::json!(notes.waiting_on);
+        }
+        if let Some(wait) = &notes.waiting_on_link {
+            value["waiting_on_link"] = wait.view();
+        }
+    }
+    value
 }
 
 /// 一个 dbnum 此刻在数据面上的处境。
@@ -1334,6 +1790,25 @@ mod tests {
         assert_eq!((rows[1].start_sesno, rows[1].end_sesno), (0, 0));
     }
 
+    /// 在跑的那条已经盖住、又没有排队行的触发：回执指向在跑的任务，但不改写它的详情——重建行的 `intent`
+    /// 与 `reinit_trigger` 不被一次迟到的普通保存冲成 `apply_window`。
+    #[test]
+    fn a_trigger_covered_by_the_running_row_leaves_its_detail_alone() {
+        let (scheduler, registry) = fresh();
+        let rebuild = scheduler.enqueue_live(&registry, &reinit_found(7997, 42, 50));
+        scheduler.freeze_next(&registry).expect("running row");
+        let detail = |task_id: &str| registry.get(task_id).and_then(|t| t.detail).expect("任务详情");
+        let before = detail(&rebuild.info.task_id);
+        assert_eq!(before["intent"], "reinitialize");
+
+        let covered = scheduler.enqueue_live(&registry, &found(7997, 42, 50));
+        assert_eq!(covered.outcome, Enqueued::AlreadyCovered);
+        assert_eq!(covered.info.task_id, rebuild.info.task_id, "回执照旧指向在跑的那条");
+        let after = detail(&rebuild.info.task_id);
+        assert_eq!(after, before);
+        assert_eq!(after["reinit_trigger"], "rollback");
+    }
+
     #[test]
     fn only_data_write_phase_is_visible_to_database_bandwidth_peers() {
         let (scheduler, registry) = fresh();
@@ -1372,9 +1847,18 @@ mod tests {
                 // `batch_queue` 的纯规则测试与本模块末尾几条单独覆盖。
                 auto_work_armed: AtomicBool::new(true),
                 notify: Notify::new(),
+                link: LinkHandle::steady(),
+                link_gate_closed: AtomicBool::new(false),
             },
             TaskRegistry::default(),
         )
+    }
+
+    /// 库连接由测试手动翻（Spec 043 派发门）。
+    fn fresh_on(link: LinkHandle) -> (BatchScheduler, TaskRegistry) {
+        let (mut scheduler, registry) = fresh();
+        scheduler.link = link;
+        (scheduler, registry)
     }
 
     #[test]
@@ -1709,6 +2193,160 @@ mod tests {
         assert!(scheduler.freeze_next(&registry).is_some());
     }
 
+    /// Spec 043 T404：派发门先判暂停，再判库连接；暂停中放行的行（041）一样等库连接。
+    #[test]
+    fn the_dispatch_gate_checks_pause_before_the_link() {
+        let now = chrono::Local::now();
+        let waits = [
+            LinkWait::Unknown,
+            LinkWait::Down { since: Some(now) },
+            LinkWait::Settling {
+                since: now,
+                until: now,
+            },
+        ];
+        for wait in waits {
+            assert_eq!(
+                dispatch_gate(true, false, Some(wait)),
+                DispatchGate::Paused,
+                "暂停先判"
+            );
+            assert_eq!(
+                dispatch_gate(true, true, Some(wait)),
+                DispatchGate::Link(wait),
+                "暂停中放行的行一样等库连接"
+            );
+            assert_eq!(dispatch_gate(false, false, Some(wait)), DispatchGate::Link(wait));
+        }
+        assert_eq!(dispatch_gate(true, false, None), DispatchGate::Paused);
+        assert_eq!(dispatch_gate(true, true, None), DispatchGate::Open);
+        assert_eq!(dispatch_gate(false, false, None), DispatchGate::Open);
+    }
+
+    /// Spec 043 T404：派发处先读暂停，再过派发门，最后才交给 `batch_queue` 挑行；门里也是先暂停后库连接。
+    #[test]
+    fn next_dispatch_reads_pause_then_the_gate_then_picks() {
+        let source = include_str!("batch_scheduler.rs");
+        let body = source
+            .split_once("    pub fn next_dispatch(")
+            .expect("next_dispatch 必须存在")
+            .1
+            .split_once("\n    }\n")
+            .expect("next_dispatch 的结尾")
+            .0;
+        let pause = body.find("self.paused.load(").expect("读暂停");
+        let gate = body.find("dispatch_gate(paused,").expect("派发门");
+        let pick = body
+            .find("batch_queue::freeze_next_with_pause_exemptions(")
+            .expect("挑行");
+        assert!(pause < gate && gate < pick, "{body}");
+        let gate_fn = source
+            .split_once("fn dispatch_gate(")
+            .expect("派发门判定")
+            .1
+            .split_once("\n}\n")
+            .expect("判定的结尾")
+            .0;
+        let paused_first = gate_fn.find("if paused").expect("先判暂停");
+        let link_next = gate_fn.find("match link").expect("再判库连接");
+        assert!(paused_first < link_next, "{gate_fn}");
+    }
+
+    /// Spec 043 US2：库连接没落定时排着的行不出队、留在队里、不进失败，快照写明在等什么；落定了照常出队。
+    #[tokio::test(start_paused = true)]
+    async fn queued_rows_wait_for_the_link_to_settle() {
+        let settle = crate::sul_db_link::SETTLE;
+        let (link, manual) = LinkHandle::manual(settle);
+        let (scheduler, registry) = fresh_on(link);
+        let queued = scheduler.enqueue_live(&registry, &found(7997, 0, 92));
+        let waiting = |scheduler: &BatchScheduler| {
+            panel_row_of(&scheduler.panel_rows(&registry), 7997)["waiting_on_link"].clone()
+        };
+
+        assert!(scheduler.freeze_next(&registry).is_none(), "还没探到：不出队");
+        assert_eq!(waiting(&scheduler), serde_json::json!({ "reason": "unknown" }));
+
+        manual.down();
+        assert!(scheduler.freeze_next(&registry).is_none(), "断着：不出队");
+        assert_eq!(waiting(&scheduler)["reason"], "down");
+        assert!(waiting(&scheduler)["since"].is_string());
+        assert_eq!(scheduler.snapshot()[0].state, "queued", "行留在队里");
+        assert_eq!(
+            registry.get(&queued.info.task_id).unwrap().state,
+            TaskState::Queued,
+            "不进失败"
+        );
+
+        manual.recovered();
+        assert!(
+            scheduler.freeze_next(&registry).is_none(),
+            "刚恢复、没落定：不出队"
+        );
+        assert_eq!(waiting(&scheduler)["reason"], "settling");
+        assert!(waiting(&scheduler)["until"].is_string());
+
+        tokio::time::advance(settle).await;
+        assert!(waiting(&scheduler).is_null(), "落定了就不写");
+        let job = scheduler.freeze_next(&registry).expect("落定后照常出队");
+        assert_eq!(job.task_id, queued.info.task_id);
+    }
+
+    /// Spec 043 US2 场景 4：暂停照旧优先——暂停挡着的行只算暂停、不写等库连接；041 放行的节点批次一样等库连接。
+    #[test]
+    fn under_pause_released_rows_still_wait_for_the_link() {
+        let (link, manual) = LinkHandle::manual(crate::sul_db_link::SETTLE);
+        let (scheduler, registry) = fresh_on(link);
+        scheduler.enqueue_live(&registry, &found(8000, 0, 40));
+        scheduler.enqueue_live(&registry, &found(7997, 0, 92));
+        scheduler.tag_node_origin(&registry, 7997, node_origin("24381/535"));
+        scheduler.pause();
+        manual.down();
+
+        assert!(scheduler.freeze_next(&registry).is_none(), "放行的行也等库连接");
+        let rows = scheduler.panel_rows(&registry);
+        assert_eq!(panel_row_of(&rows, 7997)["pause_release"], "node_generate");
+        assert_eq!(panel_row_of(&rows, 7997)["waiting_on_link"]["reason"], "down");
+        assert!(
+            panel_row_of(&rows, 8000).get("waiting_on_link").is_none(),
+            "暂停挡着的行只算暂停"
+        );
+
+        manual.up();
+        assert_eq!(scheduler.freeze_next(&registry).map(|job| job.dbnum), Some(7997));
+        assert!(scheduler.freeze_next(&registry).is_none(), "8000 等恢复");
+    }
+
+    async fn let_tasks_run() {
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Spec 043 FR-020：库连接没落定时 worker 等活也等它落定，一落定就醒，不等兜底超时。
+    #[tokio::test(start_paused = true)]
+    async fn the_worker_wakes_when_the_link_settles() {
+        let settle = crate::sul_db_link::SETTLE;
+        let (link, manual) = LinkHandle::manual(settle);
+        let (scheduler, _registry) = fresh_on(link);
+        let scheduler = std::sync::Arc::new(scheduler);
+        manual.down();
+        let waiter = tokio::spawn({
+            let scheduler = scheduler.clone();
+            async move { scheduler.wait_for_work(Duration::from_secs(3600)).await }
+        });
+        let_tasks_run().await;
+        assert!(!waiter.is_finished(), "断着：等");
+
+        manual.recovered();
+        tokio::time::advance(settle - Duration::from_secs(1)).await;
+        let_tasks_run().await;
+        assert!(!waiter.is_finished(), "落定之前不醒");
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let_tasks_run().await;
+        assert!(waiter.is_finished(), "一落定就醒");
+    }
+
     #[test]
     fn positions_count_queued_rows_only() {
         let (scheduler, registry) = fresh();
@@ -1777,5 +2415,304 @@ mod tests {
             entry.end_sesno_time.is_some(),
             "右端 15 与发现的右端一致，时刻照贴"
         );
+    }
+
+    fn node_origin(refno: &str) -> NodeOrigin {
+        NodeOrigin {
+            refno: refno.into(),
+            requested_at: "2026-11-19T15:00:00+08:00".into(),
+            prerequisites: vec![(1112, "db-prerequisite".into())],
+        }
+    }
+
+    fn origin_in_detail(registry: &TaskRegistry, task_id: &str) -> serde_json::Value {
+        registry
+            .get(task_id)
+            .and_then(|entry| entry.detail)
+            .map(|detail| detail["origin"].clone())
+            .unwrap_or_default()
+    }
+
+    /// Spec 041：标记打在这个库排着的行上，详情写出来源；第二次打不覆盖第一次；并入保留标记，详情重写时照带。
+    #[test]
+    fn a_node_tag_lands_on_the_queued_row_and_survives_a_merge() {
+        let (scheduler, registry) = fresh();
+        assert_eq!(
+            scheduler.tag_node_origin(&registry, 7997, node_origin("24381/535")),
+            None,
+            "没有排着的行就不打"
+        );
+        let first = scheduler.enqueue_live(&registry, &found(7997, 0, 92));
+        assert_eq!(origin_in_detail(&registry, &first.info.task_id), serde_json::Value::Null);
+        assert_eq!(
+            scheduler.tag_node_origin(&registry, 7997, node_origin("24381/535")),
+            Some(first.info.task_id.clone())
+        );
+        assert_eq!(
+            origin_in_detail(&registry, &first.info.task_id),
+            serde_json::json!({
+                "kind": "node_generate",
+                "refno": "24381/535",
+                "requested_at": "2026-11-19T15:00:00+08:00",
+            })
+        );
+        let detail = registry.get(&first.info.task_id).unwrap().detail.unwrap();
+        assert_eq!(detail["intent"], "apply_window", "详情其余几格照旧");
+        assert_eq!(detail["frozen_target_sesno"], 92);
+
+        scheduler.tag_node_origin(&registry, 7997, node_origin("24381/999"));
+        assert_eq!(
+            scheduler.node_origin_of(7997, false).map(|origin| origin.refno),
+            Some("24381/535".to_owned()),
+            "留第一次要的节点"
+        );
+
+        let merged = scheduler.enqueue_live(&registry, &found(7997, 0, 95));
+        assert_eq!(merged.outcome, Enqueued::Merged);
+        assert_eq!(merged.info.task_id, first.info.task_id);
+        assert!(scheduler.node_origin_of(7997, false).is_some(), "并入保留标记");
+        assert_eq!(
+            origin_in_detail(&registry, &first.info.task_id)["refno"],
+            "24381/535",
+            "并入重写详情时来源一起写出"
+        );
+        assert_eq!(
+            registry.get(&first.info.task_id).unwrap().detail.unwrap()["frozen_target_sesno"],
+            95
+        );
+    }
+
+    /// Spec 041：暂停时只放带标记的行与阶段早于它的行；同阶段没标记的等恢复。
+    #[test]
+    fn under_pause_only_tagged_rows_and_their_earlier_phases_dispatch() {
+        let (scheduler, registry) = fresh();
+        let catalogue = DiscoveredBatch {
+            db_type: "CATA".into(),
+            phase: DataPhase::Catalogue,
+            ..found(1112, 0, 7)
+        };
+        scheduler.enqueue_live(&registry, &catalogue);
+        scheduler.enqueue_live(&registry, &found(8000, 0, 40));
+        scheduler.enqueue_live(&registry, &found(7997, 0, 92));
+        scheduler.pause();
+        assert!(scheduler.freeze_next(&registry).is_none(), "没有标记：一条不出队");
+        assert!(!scheduler.node_rows_wait_under_pause());
+
+        scheduler.tag_node_origin(&registry, 7997, node_origin("24381/535"));
+        assert!(scheduler.node_rows_wait_under_pause());
+        assert_eq!(
+            scheduler.freeze_next(&registry).map(|job| job.dbnum),
+            Some(1112),
+            "阶段早于带标记行的元件库先走"
+        );
+        scheduler.finish(1112);
+        assert_eq!(
+            scheduler.freeze_next(&registry).map(|job| job.dbnum),
+            Some(7997),
+            "带标记的 7997 出队，排在它前面的 8000 不动"
+        );
+        assert!(scheduler.freeze_next(&registry).is_none(), "8000 等恢复");
+        assert!(
+            !scheduler.node_rows_wait_under_pause(),
+            "带标记的行已在跑，不算在等"
+        );
+        assert_eq!(
+            scheduler.node_origin_of(7997, true).map(|origin| origin.refno),
+            Some("24381/535".to_owned()),
+            "标记随冻结带到运行行"
+        );
+
+        scheduler.resume();
+        assert_eq!(scheduler.freeze_next(&registry).map(|job| job.dbnum), Some(8000));
+    }
+
+    /// Spec 041：截断窗口补排的余量行从运行行继承标记，详情一并写出来源。
+    #[test]
+    fn the_window_remainder_inherits_the_running_rows_tag() {
+        let (scheduler, registry) = fresh();
+        scheduler.enqueue_live(&registry, &found(7997, 0, 92));
+        scheduler.tag_node_origin(&registry, 7997, node_origin("24381/535"));
+        scheduler.freeze_next(&registry).expect("running row");
+
+        scheduler.inherit_node_origin(&registry, 7997);
+        assert!(
+            scheduler.snapshot().iter().all(|row| row.state == "running"),
+            "没有余量行就不打"
+        );
+
+        // 这一段只提交到 50，余量 51..=92 排在运行行后面。
+        scheduler.record_frozen_end(&registry, 7997, 50, None);
+        let remainder = scheduler.enqueue_live(&registry, &found(7997, 50, 92));
+        assert_eq!(remainder.outcome, Enqueued::BehindRunning);
+        assert!(scheduler.node_origin_of(7997, false).is_none());
+        scheduler.inherit_node_origin(&registry, 7997);
+        assert_eq!(
+            scheduler.node_origin_of(7997, false).map(|origin| origin.refno),
+            Some("24381/535".to_owned())
+        );
+        assert_eq!(
+            origin_in_detail(&registry, &remainder.info.task_id)["kind"],
+            "node_generate"
+        );
+    }
+
+    fn panel_row_of(rows: &[serde_json::Value], dbnum: u32) -> serde_json::Value {
+        rows.iter()
+            .find(|row| row["dbnum"] == dbnum)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Spec 041 §6：队列表的「来源」一格。重扫发现的写巡检，真实触发并进来之后改写触发；重建行写谁排的；
+    /// 节点带出优先，并写出节点号。
+    #[test]
+    fn queue_rows_say_where_they_came_from() {
+        let (scheduler, registry) = fresh();
+        scheduler.enqueue(&registry, &found(8001, 0, 5), true);
+        scheduler.enqueue(&registry, &found(8002, 0, 5), true);
+        scheduler.enqueue_live(&registry, &found(8002, 0, 6));
+        scheduler.enqueue_live(&registry, &found(8003, 0, 5));
+        scheduler.enqueue_live(
+            &registry,
+            &DiscoveredBatch {
+                reinit_requested: true,
+                ..reinit_found(8004, 3, 5)
+            },
+        );
+        scheduler.enqueue_live(&registry, &reinit_found(8005, 3, 5));
+        scheduler.enqueue_live(&registry, &found(7997, 0, 92));
+        scheduler.tag_node_origin(&registry, 7997, node_origin("24381/535"));
+
+        let rows = scheduler.panel_rows(&registry);
+        assert_eq!(rows.len(), 6, "8002 的两次并成一行");
+        let source = |dbnum: u32| panel_row_of(&rows, dbnum)["source"].clone();
+        assert_eq!(source(8001), "rescan");
+        assert_eq!(panel_row_of(&rows, 8001)["state"], "held");
+        assert_eq!(source(8002), "trigger", "真实触发并进重扫行之后不再是巡检");
+        assert_eq!(source(8003), "trigger");
+        assert_eq!(source(8004), "manual");
+        assert_eq!(source(8005), "rollback");
+        assert_eq!(source(7997), "node_generate");
+        assert_eq!(panel_row_of(&rows, 7997)["origin"], "node_generate");
+        assert_eq!(panel_row_of(&rows, 7997)["origin_refno"], "24381/535");
+        assert!(panel_row_of(&rows, 8003).get("origin").is_none());
+    }
+
+    /// Spec 041 S13：暂停时放行的排队行写明缘由——带标记的是节点带出，阶段早于它的是前置库；其余什么都不写
+    /// （面板写「暂停中」）。没暂停就没有放行一说。
+    #[test]
+    fn under_pause_released_rows_say_why() {
+        let (scheduler, registry) = fresh();
+        let catalogue = DiscoveredBatch {
+            db_type: "CATA".into(),
+            phase: DataPhase::Catalogue,
+            ..found(1112, 0, 7)
+        };
+        scheduler.enqueue_live(&registry, &catalogue);
+        scheduler.enqueue_live(&registry, &found(8000, 0, 40));
+        scheduler.enqueue_live(&registry, &found(7997, 0, 92));
+        scheduler.tag_node_origin(&registry, 7997, node_origin("24381/535"));
+        let rows = scheduler.panel_rows(&registry);
+        assert!(rows.iter().all(|row| row.get("pause_release").is_none()));
+
+        scheduler.pause();
+        let rows = scheduler.panel_rows(&registry);
+        assert_eq!(panel_row_of(&rows, 1112)["pause_release"], "prerequisite");
+        assert_eq!(panel_row_of(&rows, 7997)["pause_release"], "node_generate");
+        assert!(panel_row_of(&rows, 8000).get("pause_release").is_none());
+    }
+
+    /// Spec 041 §6：被阶段闸挡着的行在等谁——队里阶段更早、会自己往前走的行，加上协调器记着的更早阶段的
+    /// 失败库；同阶段的、挂起的、没有库号的扫描期阻断都不算。
+    #[test]
+    fn a_blocked_row_names_what_it_waits_for() {
+        use crate::data_interface::initialization_phase::PhaseBlocker;
+        let batch = |dbnum: u32, phase: DataPhase, held: bool| DataBatch {
+            dbnum,
+            phase,
+            epoch_id: 3,
+            db_type: "DESI".into(),
+            intent: BatchIntent::ApplyWindow,
+            model_start_sesno: None,
+            start_sesno: 1,
+            end_sesno: 2,
+            previous_observed_sesno: 0,
+            state: BatchState::Queued,
+            held,
+            reinit_requested: false,
+        };
+        let queue = vec![
+            batch(8191, DataPhase::Meta, false),
+            batch(1112, DataPhase::Catalogue, false),
+            batch(1113, DataPhase::Catalogue, true),
+            batch(8000, DataPhase::Design, false),
+            batch(7997, DataPhase::Design, false),
+        ];
+        let failed = PhaseBlocker {
+            dbnum: Some(1114),
+            ..PhaseBlocker::new(DataPhase::Catalogue, "dbnum=1114 失败")
+        };
+        let scan = PhaseBlocker::new(DataPhase::Catalogue, "目录不可读");
+        assert_eq!(
+            waiting_on(&queue, &queue[4], &[failed.clone(), scan]),
+            vec![1112, 1114, 8191]
+        );
+        assert_eq!(waiting_on(&queue, &queue[1], &[failed]), vec![8191]);
+        assert!(waiting_on(&queue, &queue[0], &[]).is_empty());
+    }
+
+    /// Spec 041 T406：在跑的行并上任务行的进度格子；排着的行没有这些格子（不写 `null`），来源照写。
+    /// Spec 043 起多一格目录依赖。
+    #[test]
+    fn panel_rows_carry_the_task_progress_cells() {
+        let (scheduler, registry) = fresh();
+        scheduler.enqueue_live(&registry, &found(7997, 0, 92));
+        scheduler.enqueue_live(&registry, &found(8000, 0, 40));
+        let job = scheduler.freeze_next(&registry).expect("running row");
+        registry.set_stage(&job.task_id, "ingest_and_generate");
+        registry.set_data_progress(&job.task_id, 1200, Some(5000));
+        registry.set_dependency_write_progress(&job.task_id, 7, 68);
+        registry.set_unit_totals(&job.task_id, 40);
+        registry.set_units_done(&job.task_id, 12);
+        registry.set_units_failed(&job.task_id, 1);
+
+        let rows = scheduler.panel_rows(&registry);
+        assert_eq!(rows.len(), 2);
+        let running = panel_row_of(&rows, job.dbnum);
+        assert_eq!(running["state"], "running");
+        assert_eq!(running["task_id"], job.task_id.as_str());
+        assert_eq!(running["stage"], "ingest_and_generate");
+        assert!(running["started_at"].is_string(), "{running}");
+        assert_eq!(
+            running["data_progress"],
+            serde_json::json!({ "done": 1200, "total": 5000, "unit": "elements" })
+        );
+        assert_eq!(
+            running["dependency_write_progress"],
+            serde_json::json!({ "done": 7, "total": 68, "unit": "transactions" })
+        );
+        assert_eq!(running["units_done"], 12);
+        assert_eq!(running["total_units"], 40);
+        assert_eq!(running["units_failed"], 1);
+        assert_eq!(running["source"], "trigger");
+
+        let queued = panel_row_of(&rows, if job.dbnum == 7997 { 8000 } else { 7997 });
+        assert_eq!(queued["state"], "queued");
+        assert_eq!(queued["source"], "trigger");
+        for absent in [
+            "stage",
+            "started_at",
+            "data_progress",
+            "dependency_write_progress",
+            "units_done",
+            "total_units",
+            "units_failed",
+            "origin",
+            "pause_release",
+            "waiting_on",
+            "waiting_on_link",
+        ] {
+            assert!(queued.get(absent).is_none(), "{absent}: {queued}");
+        }
     }
 }

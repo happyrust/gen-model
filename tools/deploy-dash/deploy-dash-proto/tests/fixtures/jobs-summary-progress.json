@@ -1,0 +1,25 @@
+{
+  "paused": true, "running": 1, "queued": 2, "held": 1,
+  "rows": [
+    { "dbnum": 7997, "state": "running", "intent": "初始化", "phase": "design", "since": "2026-11-19T15:46:26+08:00", "task_id": "db-20261119-154532-000000",
+      "db_type": "DESI", "start_sesno": 1, "end_sesno": 448, "source": "node_generate", "origin_refno": "24381/535", "pause_release": "node_generate",
+      "prerequisites": { "total": 5, "done": 5, "failed": 0 },
+      "progress": { "stage": "ingest_and_generate", "started_at": "2026-11-19T15:46:26+08:00", "data_done": 127564, "data_total": 170086,
+        "units_done": 4131, "units_total": 6772, "units_failed": 2 } },
+    { "dbnum": 7333, "state": "queued", "intent": "增量", "phase": "catalog", "since": "2026-11-19T15:45:26+08:00", "task_id": "",
+      "db_type": "CATA", "start_sesno": 112, "end_sesno": 115, "source": "rescan" },
+    { "dbnum": 8000, "state": "queued", "intent": "补模型", "phase": "design", "since": "2026-11-19T15:47:33+08:00", "task_id": "",
+      "db_type": "DESI", "model_start_sesno": 39, "end_sesno": 39, "source": "manual" },
+    { "dbnum": 7998, "state": "held", "intent": "增量", "phase": "design", "since": "2026-11-19T15:49:08+08:00", "task_id": "",
+      "db_type": "DESI", "start_sesno": 88, "end_sesno": 90, "source": "rescan", "waiting_on": [7333] }
+  ],
+  "failures_24h": [ { "at": "2026-11-19T14:02:00+08:00", "dbnum": 8000, "message": "2 根元素生成失败" } ],
+  "upgrade": null,
+  "recent": [
+    { "dbnum": 7997, "ok": true, "intent": "增量", "start_sesno": 447, "end_sesno": 448, "at": "2026-11-19T15:31:00+08:00", "ms": 12600,
+      "note": "新增 1 · 修改 1 · 模型 2 根" },
+    { "dbnum": 8000, "ok": false, "intent": "补模型", "end_sesno": 39, "at": "2026-11-19T14:02:00+08:00", "ms": 5000,
+      "note": "2 根元素生成失败" }
+  ],
+  "done_24h": { "ok": 18, "failed": 1 }
+}

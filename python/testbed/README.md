@@ -50,8 +50,8 @@ cd python
 ## ams8000 空间树启动初始化 + 增量回放（spatial_tree_8000.py）
 
 用真实 ams8000 数据测三件事：**增量部署下空间树的启动初始化裁决**（快照新鲜
-reused / 缺失 rebuilt / 库侧 epoch 漂移 rebuilt / 携带待重放意图 replayed /
-字节损坏 rebuilt——每种现场一个新进程，因为 `full_init` 每进程只能一次）；
+reused / 缺失 rebuilt / 库侧 epoch 漂移 rebuilt / 字节损坏 rebuilt——每种现场一个新进程，
+因为 `full_init` 每进程只能一次；原「携带待重放意图 replayed」随 ADR-072 D5 退役）；
 **逐会话窗口的增量回放**（以 issue-019 夹具的 db8000 sesno-24 快照为基线，拿
 真实文件逐窗 `apply_file`，sesno 25/26 是已知的两次真实删除，每窗做**值级**
 树校验——`spatial.tree_dump()` 与库指针值逐条双向比对，之后再重启断言

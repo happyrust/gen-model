@@ -6,8 +6,9 @@
 //! `DbSet@S` / `DbSet@T` 上枚举出的 `roots_S` / `roots_T`）与**进程内的生成根账本**
 //! （[`crate::data_interface::model_root_ledger`]：上一窗失败、还欠着的根）。
 //! 一行 `pe` 都不读——从未跑过数据增量、`pe` 零行的库对一个窗口也能选根（N7）。
-//! 一行 `gen_root` 也不读（ADR-079）：`S` 是这个库的模型水位 `model_sesno`，「S 时刻每个根都
-//! 已发布」正是那枚水位承诺的东西，所以 `roots_S` 就是 `DbSet@S` 上枚举出的根集本身。
+//! 一行 `gen_root` 也不读（ADR-079）：`S` 是这扇窗的**模型左端**——数据窗左端与库上
+//! `model_sesno` 取小（ADR-092 D1，`increment_pipeline::model_plan_base_sesno`）；「S 时刻
+//! 每个根都已发布」正是模型水位承诺的东西，所以 `roots_S` 就是 `DbSet@S` 上枚举出的根集本身。
 //!
 //! 候选根 = `roots_S ∪ roots_T`；`touched` = 其中落在闭包里的那些（闭包按祖先封闭，
 //! 「根不在闭包里」＝「它子树里没有任何一件受影响的东西」）。四个去向（D9）：
@@ -46,8 +47,8 @@ use e3d_io::db_element::DbSet;
 use e3d_io::refno::RefNo;
 use e3d_model::element_diff::ElementDiff;
 use e3d_model::increment::{
-    AffectedClosure, NoModelTier, PlanLimits, UpdatePlan, collect_window, plan_update,
-    plan_update_with,
+    AffectedClosure, IncrementReport, NoModelTier, PlanLimits, UpdatePlan, collect_window,
+    plan_update, plan_update_with,
 };
 use e3d_model::ledger::{ChangeKind, ChangeLedger, Disposition};
 
@@ -70,7 +71,7 @@ mod recorded_matrix_tests;
 /// 候选数占索引键数的比例超过它就不信闭包、全部持久根按过期重排（ADR-056 实施约束 5、审核 P1-1）。
 pub const CREDENTIAL_ADVANCE_CANDIDATE_RATIO: f64 = 0.30;
 
-/// `roots_S` 的元素：窗口左端 `S`（= 这个库的模型水位）上的一个生成根，由 `DbSet@S` 枚举。
+/// `roots_S` 的元素：窗口左端 `S`（= 这个库的模型左端，ADR-092 D1）上的一个生成根，由 `DbSet@S` 枚举。
 ///
 /// 名字里的「已持久化」说的是模型面的承诺：`model_sesno = S` 意味着 S 时刻的每个根都已生成
 /// 并落库（ADR-060 D4 / ADR-079）。库里不再有逐根的行可读（`gen_root` 退役）。
@@ -339,6 +340,42 @@ pub fn delete_coverage_gap_warning(
     )
 }
 
+/// 窗口规划那一行回执里 e3d-model 账的**计划半**（GitHub #75）。
+///
+/// [`IncrementReport::totals_line`] 把计划账与 `execute_plan` 的执行账印在同一行：
+/// `… units regen= remove= derived= | regenerated= skipped= failed= | derived regen= retired= failed= tubes + -`。
+/// gen-model 生产只消费 `collect_window → plan_update`、按根重算，从不跑 `execute_plan`（e3d-model `increment`
+/// 模块文档「生产定位」一节），后半段在这里**恒为 0**。整行照印，回执上读出来就是「计划重算 1 条派生、执行 0 条、
+/// 管身 +0 −0」——BRAN 只改 `HPOS` 那一窗（ams7997 385→387）正是 `derived=1 | … derived regen=0 … tubes +0 -0`，
+/// 而那一根其实照常生成了（单元回执 `status=generated`、几何 0 动 0 增 0 减）。
+///
+/// 这里只印规划器真算过的那一半，字段与顺序照 `totals_line` 的前半段；执行结果看单元回执
+/// （`kind` / `status` / `geometry_diff`），不在这一行。
+pub(crate) fn plan_totals_line(report: &IncrementReport) -> String {
+    format!(
+        "window {}→{}: candidates={} (+{} ~{} -{}) rolled_up={} unchanged={} no_model={} \
+         (metadata_only={} unread_attribute={} cache_stamp={}) unresolved={} cascades={} units regen={} \
+         remove={} derived={}",
+        report.base_sesno,
+        report.target_sesno,
+        report.candidates,
+        report.inserted,
+        report.modified,
+        report.deleted,
+        report.rolled_up,
+        report.unchanged,
+        report.no_model.values().sum::<usize>(),
+        report.metadata_only,
+        report.unread_attribute,
+        report.cache_stamp,
+        report.unresolved.len(),
+        report.cascades.len(),
+        report.units_to_regenerate,
+        report.units_to_remove,
+        report.derived_to_regenerate,
+    )
+}
+
 /// 「这一窗对这个元素的改动一个字都不碰模型」（e3d-model `plan_update_with` 的谓词，2026-09-08；
 /// 2026-09-15 S6 起回答带档）。
 ///
@@ -360,6 +397,16 @@ pub fn delete_coverage_gap_warning(
 /// 就是这形状）。与 e3d-model 的 `is_placement_only` 是两个问题：那个问「除了摆放还动了别的没有」，
 /// 这个问「动的全是不影响模型的属性吗」。
 pub(crate) fn change_metadata_tier(diff: &ElementDiff) -> Option<NoModelTier> {
+    change_metadata_tier_with_uda(diff, None)
+}
+
+/// [`change_metadata_tier`] 的带 UDA 字典版（GitHub #331）：在原有四条结构门与两票基础上，
+/// 经 [`crate::data_interface::model_impact::metadata_only_tier_with_uda`] 放行字典明确定义为
+/// 非数值型的 `:Name` UDA（如 `TEXT`/`WORD`/`LOG`/`REF`）；数值型 UDA（如 `:HXYsize`）与未知 UDA 照旧保守拒放。
+pub(crate) fn change_metadata_tier_with_uda(
+    diff: &ElementDiff,
+    uda_catalog: Option<&e3d_io::uda_catalog::UdaCatalog>,
+) -> Option<NoModelTier> {
     if diff.type_changed.is_some()
         || diff.owner_changed.is_some()
         || diff.members.is_some()
@@ -367,8 +414,9 @@ pub(crate) fn change_metadata_tier(diff: &ElementDiff) -> Option<NoModelTier> {
     {
         return None;
     }
-    crate::data_interface::model_impact::metadata_only_tier(
+    crate::data_interface::model_impact::metadata_only_tier_with_uda(
         diff.attributes.iter().map(String::as_str),
+        uda_catalog,
     )
 }
 
@@ -394,7 +442,15 @@ pub(crate) fn change_is_metadata_only(diff: &ElementDiff) -> bool {
 /// `None`（门没放行）不归这里管——那样的候选本就该做种子。戳的名单只有 e3d-model 那一份
 /// （[`crate::data_interface::model_impact::attribute_is_cache_stamp`]），这里不点名。
 pub(crate) fn metadata_only_change_seeds_no_root(diff: &ElementDiff) -> bool {
-    match change_metadata_tier(diff) {
+    metadata_only_change_seeds_no_root_with_uda(diff, None)
+}
+
+/// [`metadata_only_change_seeds_no_root`] 的带 UDA 字典版（GitHub #331）。
+pub(crate) fn metadata_only_change_seeds_no_root_with_uda(
+    diff: &ElementDiff,
+    uda_catalog: Option<&e3d_io::uda_catalog::UdaCatalog>,
+) -> bool {
+    match change_metadata_tier_with_uda(diff, uda_catalog) {
         Some(NoModelTier::MetadataOnly) | Some(NoModelTier::UnreadAttribute) => !diff
             .attributes
             .iter()
@@ -628,6 +684,10 @@ pub(crate) struct WindowSourceTimings {
     pub changes: Duration,
     pub rigid: Duration,
     pub cascades: Duration,
+    /// 三条级联各自的墙钟（它们在 scoped 线程里并行，`cascades` 只是最慢那条的下界）。
+    pub cascade_structural: Duration,
+    pub cascade_cable: Duration,
+    pub cascade_design_ref: Duration,
     pub removed: Duration,
     pub cache: Duration,
     /// `roots_S` 怎么来的（`cached` / `full`）、`roots_T` 怎么来的（`incremental` / `incremental+parity` /
@@ -636,6 +696,12 @@ pub(crate) struct WindowSourceTimings {
     pub roots_t_mode: &'static str,
     /// 对拍用的那一遍全枚举（只在 `incremental+parity` / `parity-mismatch` 时非零），已计在 `roots_t` 里；减掉它就是增量枚举本身的费用。
     pub parity: Duration,
+    /// 三条级联里**问不出会话 / 开不了库**的成员数（GitHub #159）。此前这些失败被 `.ok()` 吞掉，
+    /// 现场只看得见「这次反查没找到引用者」，看不出是几个库根本没参与。这一格随耗时行一起进
+    /// stdout 与回执 warnings，让「反查没跑全」在数字上可见。
+    pub unreadable_members: usize,
+    /// 三条级联里因此判不了、整窗退化的**库**数（同一库多个成员只算一次）。
+    pub unreadable_dbs: usize,
 }
 
 impl WindowSourceTimings {
@@ -643,7 +709,8 @@ impl WindowSourceTimings {
     pub(crate) fn line(&self) -> String {
         format!(
             "ledger={}ms closure={}ms xgeom={}ms index_S={}ms roots_S={}ms[{}] index_T={}ms roots_T={}ms[{} parity={}ms] \
-             nested={}ms changes={}ms rigid={}ms cascades={}ms removed={}ms cache={}ms",
+             nested={}ms changes={}ms rigid={}ms cascades={}ms(s={} c={} d={}) removed={}ms cache={}ms \
+             unreadable=[m{} d{}]",
             self.ledger.as_millis(),
             self.closure.as_millis(),
             self.xgeometry.as_millis(),
@@ -658,8 +725,13 @@ impl WindowSourceTimings {
             self.changes.as_millis(),
             self.rigid.as_millis(),
             self.cascades.as_millis(),
+            self.cascade_structural.as_millis(),
+            self.cascade_cable.as_millis(),
+            self.cascade_design_ref.as_millis(),
             self.removed.as_millis(),
             self.cache.as_millis(),
+            self.unreadable_members,
+            self.unreadable_dbs,
         )
     }
 }
@@ -705,7 +777,9 @@ pub struct WindowRootSources {
     /// `touched`；开关 `model_cable_endpoint_cascade` 关着时是 `CableEndpointCascade::off()`（零 I/O）。
     pub cable_endpoint: crate::data_interface::cable_endpoint::CableEndpointCascade,
     /// 设计侧通用一跳反查（换源计划 P4）：变更元素到 **MDB 每个设计库**的每张 kind-16 反向表点查
-    /// 引用者，`POSREF` 的引用者上卷成根由 [`Self::impact`] 并进 `touched`，其余属性只记账；
+    /// 引用者，`POSREF` 的引用者上卷成根由 [`Self::impact`] 并进 `touched`；`COMPRE` 的引用者（支撑件）只在
+    /// 被引用件的 `LSTU` / `HSTU` 两端取值不同时才算——同库的一样上卷，别的库里的随计划交给跨库交接
+    /// （[`Self::cross_db_cascade_elements`]，GitHub #143）；其余属性只记账。
     /// 反查判不了时把原因交给 [`WindowImpact::cascade_degraded`]（放弃凭证前移）。开关
     /// `model_design_reference_cascade` 关着时是 `DesignReferenceCascade::off()`（零 I/O）。
     pub design_reference: crate::data_interface::reverse_reference::DesignReferenceCascade,
@@ -837,6 +911,20 @@ fn owner_chain_in_set(set: &Arc<DbSet>, refno: RefNo) -> anyhow::Result<Vec<Refn
 ///   它们自己没有挂在自己 refno 上的记录，挪它 = 属主网格变；core 侧对应 `EVALAT` 规则 J（`HOLC` 孔洞 → 自身类别 4）
 ///   与规则 S（`POPF` 点 → `FNDEQP` 所属几何件类别 4）。
 ///
+/// Core3D `change/EVALAT`（`0x1022C679`，GitHub #330）在进 `UPGRPH` 之前直接强制 `cls = 4`
+/// （整件重建、禁走刚体便宜路）且未被 `P23`（`0x1022EAEE`）与属主消费规则覆盖的名词：
+/// - 入口 13 类中除 P23（`HRGATE`/`RAIL`/`KICKPL`/`HRPOST`）与开孔（`WLOPEN`/`BPOPEN`）之外：
+///   `FLRLAY`、`STRTWR`、`AIDLIN`、`AIDARC`、`AIDCIR`、`AIDPOI`、`AIDTEX`（并含承载辅助图形的组容器 `AIDGRO`）；
+/// - 中部显式强制 `cls = 4` 的多面体 `POHE`（`636109`）及同族现代多面体 `POLYHE`。
+const EVALAT_FORCE_REBUILD_NOUNS: [&str; 10] = [
+    "POHE", "POLYHE", "FLRLAY", "STRTWR", "AIDGRO", "AIDLIN", "AIDARC", "AIDCIR", "AIDPOI",
+    "AIDTEX",
+];
+
+fn is_evalat_force_rebuild_noun(noun: &str) -> bool {
+    EVALAT_FORCE_REBUILD_NOUNS.contains(&noun)
+}
+
 /// 返回 `Err(reason)` 时 reason 原样进 `CandidateKind::Anchor { rigid }`，回执 `transform_fallback_reason` 带出。
 fn anchor_noun_exclusion(refno: RefNo, noun: &str) -> Result<(), String> {
     let noun = noun.trim().to_ascii_uppercase();
@@ -848,6 +936,11 @@ fn anchor_noun_exclusion(refno: RefNo, noun: &str) -> Result<(), String> {
     if e3d_model::category::is_placement_derived(&noun) {
         return Err(format!(
             "anchor {refno} is a placement-derived noun ({noun}); core UPGRPH rebuilds it on POS/ORI (P23, 0x1022EAEE)"
+        ));
+    }
+    if is_evalat_force_rebuild_noun(&noun) {
+        return Err(format!(
+            "anchor {refno} is a core EVALAT force-rebuild noun ({noun}); core EVALAT forces cls=4 on POS/ORI (0x1022C679, #330)"
         ));
     }
     let category = e3d_model::category::classify(&noun);
@@ -944,13 +1037,16 @@ fn anchor_lineage_exclusion(
     Ok(())
 }
 
-/// e3d-model `elmodl::SBFI_DESP_MIN`：墙名下的刀凑得齐这么多项 `DESP` 才开洞（`collect_host_fixings` /
-/// `collect_host_sleeves` 同一道门）。
+/// e3d-model `elmodl::SBFI_DESP_MIN`：墙名下的刀凑得齐这么多项 `DESP` 才开洞（`elmodl::carries_host_cut` 那道门）。
 const HOST_CUTTER_DESP_MIN: usize = 10;
 
-/// 宿主墙与它开洞用的刀：`(刀 noun, 宿主 noun)`。宿主的网格扣的是刀的**世界体**（e3d-model `elmodl.rs`：
-/// WALL → `collect_host_fixings` → `fixing_world_cutter`，GWALL → `collect_host_sleeves` → `sleeve_world_cutter`），
-/// 两边的收刀都是「沿成员往下钻，遇到刀 noun 就停」。
+/// 宿主墙与它开洞用的刀：`(刀 noun, 宿主 noun)`。GWALL 的网格扣的是 SBFI 的**世界体**（e3d-model `elmodl.rs` 的
+/// `HOST_CUTTERS` 那张表：GWALL 收 SBFI → `sleeve_world_cutter`），收刀是 `collect_host_cutters`：「沿成员往下钻，
+/// 遇到刀 noun 就停」。弧墙 WALL 名下 datum 树里的 FIXING 自 e3d-model #64 起按目录负体开洞
+/// （`collect_wall_fixing_negatives`），不在那张表里；这里照 `DESP` 留着 `(FIXING, WALL)` 一行只会多判不刚，datum
+/// 树里的件另由 `WALL_DATUM_NOUNS` 那条一律判不刚。这里管的是刚性前推那条路（挪刀不挪墙就不许前推）；走重建那条路时
+/// 「刀要重建 → 墙一并重建」由 e3d-model 的 `increment::host_cutter_walls_of`（GWALL）与 `datum_fixing_host_of`
+/// （弧墙）管（gen-model #150）。
 const HOST_CUTTERS: [(&str, &str); 2] = [("FIXING", "WALL"), ("SBFI", "GWALL")];
 
 /// 墙 datum 的两级：没有 POS/ORI，标架由属主现算。
@@ -1108,7 +1204,7 @@ fn anchor_subtree_exclusion(
         {
             return Err(format!(
                 "anchor {refno} moves host cutter {cutter_noun} {cutter} but not its host cutter owner {host_noun} {host}; \
-                 the host cuts its hole from the cutter's world solid (e3d-model collect_host_fixings / collect_host_sleeves)"
+                 the host cuts its hole from the cutter's world solid (e3d-model collect_host_cutters)"
             ));
         }
     }
@@ -1465,6 +1561,7 @@ impl WindowRootSources {
         // GitHub #76：放行的候选里，变了的属性**不带戳**的那些不做祖先闭包的种子（`metadata_only_change_seeds_no_root`）
         // ——它所在的根不再因它进 `regen`，按 `advance` 走。带戳的照旧做种子（2026-09-17 那条前置不碰）。
         let unseeded = std::cell::RefCell::new(BTreeSet::<(u32, u32)>::new());
+        let uda_catalog = target.uda_catalog().map(Arc::as_ref);
         let plan = if crate::options::model_skip_metadata_only_changes() {
             plan_update_with(
                 base,
@@ -1472,13 +1569,13 @@ impl WindowRootSources {
                 &window,
                 PlanLimits::default(),
                 |diff: &ElementDiff| {
-                    let tier = change_metadata_tier(diff);
+                    let tier = change_metadata_tier_with_uda(diff, uda_catalog);
                     if let (Some(tier), Some(key)) = (
                         tier,
                         crate::data_interface::task_change_list::parse_refno_key(&diff.refno),
                     ) {
                         tiers.borrow_mut().insert(key, tier);
-                        if metadata_only_change_seeds_no_root(diff) {
+                        if metadata_only_change_seeds_no_root_with_uda(diff, uda_catalog) {
                             unseeded.borrow_mut().insert(key);
                         }
                     }
@@ -1646,53 +1743,145 @@ impl WindowRootSources {
             RigidMotionSources::default()
         };
         timings.rigid = lap(&mut tick);
-        // C2：结构连接正向级联。开关关 = 一次文件读都不发生（`off()`），touched 一字不改。
-        let structural_connection = if crate::options::model_structural_connection_cascade() {
-            crate::data_interface::structural_connection::StructuralConnectionCascade::collect(
-                &plan,
-                base,
-                target,
+        // C2/C8/P4 三条级联互不依赖、只读同一份窗口现场：串行时每条都按 design_dbs
+        // 逐库开文件反查，远端共享上一轮实测合计 ~27s。scoped 线程并行跑；开关关的
+        // 照旧 `off()`，一次文件读都不发生，touched 一字不改。
+        let structural_on = crate::options::model_structural_connection_cascade();
+        let cable_on = crate::options::model_cable_endpoint_cascade();
+        let design_on = crate::options::model_design_reference_cascade();
+        let (
+            (structural_connection, structural_ms),
+            (mut cable_endpoint, mut cable_ms),
+            (design_reference, design_ref_ms),
+        ) = std::thread::scope(|scope| {
+                let structural = structural_on.then(|| {
+                    scope.spawn(|| {
+                        let started = Instant::now();
+                        let cascade =
+                            crate::data_interface::structural_connection::StructuralConnectionCascade::collect(
+                                &plan,
+                                base,
+                                target,
+                                &index.owners,
+                                &roots_t,
+                            );
+                        (cascade, started.elapsed())
+                    })
+                });
+                let cable = cable_on.then(|| {
+                    scope.spawn(|| {
+                        let started = Instant::now();
+                        let cascade =
+                            crate::data_interface::cable_endpoint::CableEndpointCascade::collect(
+                                &plan,
+                                file,
+                                target_sesno,
+                                &index.owners,
+                                &roots_t,
+                            )
+                            .with_foreign_members(
+                                &plan,
+                                &index.owners,
+                                &roots_t,
+                                index.dbnum,
+                                design_dbs,
+                            );
+                        (cascade, started.elapsed())
+                    })
+                });
+                let design = design_on.then(|| {
+                    scope.spawn(|| {
+                        let started = Instant::now();
+                        let cascade =
+                            crate::data_interface::reverse_reference::DesignReferenceCascade::collect(
+                                &plan,
+                                index.dbnum,
+                                file,
+                                target_sesno,
+                                design_dbs,
+                                &index.owners,
+                                &roots_t,
+                                base,
+                                target,
+                            );
+                        (cascade, started.elapsed())
+                    })
+                });
+                // 开关关 = 对应 handle 为 None，直接 off()，不占线程。
+                let (structural_connection, structural_ms) = match structural {
+                    Some(handle) => handle.join().expect("结构连接级联线程 panic"),
+                    None => (
+                        crate::data_interface::structural_connection::StructuralConnectionCascade::off(),
+                        Duration::ZERO,
+                    ),
+                };
+                let (cable_endpoint, cable_ms) = match cable {
+                    Some(handle) => handle.join().expect("电缆端点级联线程 panic"),
+                    None => (
+                        crate::data_interface::cable_endpoint::CableEndpointCascade::off(),
+                        Duration::ZERO,
+                    ),
+                };
+                let (design_reference, design_ref_ms) = match design {
+                    Some(handle) => handle.join().expect("设计引用级联线程 panic"),
+                    None => (
+                        crate::data_interface::reverse_reference::DesignReferenceCascade::off(),
+                        Duration::ZERO,
+                    ),
+                };
+                (
+                    (structural_connection, structural_ms),
+                    (cable_endpoint, cable_ms),
+                    (design_reference, design_ref_ms),
+                )
+            });
+        // GitHub #333：设计引用级联（如 POSREF）命中的同库下游 CWBRAN / EQUI 不在窗口账本里，
+        // 但其路由节点（RNODE 等）或端点（ELCONN）世界坐标已随参照件漂移，需二次传播给电缆级联。
+        if cable_on && design_on && !design_reference.referrer_roots.is_empty() {
+            let secondary = crate::data_interface::cable_endpoint::secondary_sources_from_roots(
+                &design_reference.referrer_roots,
                 &index.owners,
                 &roots_t,
-            )
-        } else {
-            crate::data_interface::structural_connection::StructuralConnectionCascade::off()
-        };
-        // C8：电缆端点 / 路由反向级联。开关关 = 不开引擎、不查表（`off()`），touched 一字不改。
-        // 本库的引用者并进 touched；MDB 其余设计成员表里的引用者（跨库版，GitHub #35）只记下来，
-        // 随计划交给跨库交接（`cross_db_handoff`）。
-        let cable_endpoint = if crate::options::model_cable_endpoint_cascade() {
-            crate::data_interface::cable_endpoint::CableEndpointCascade::collect(
-                &plan,
-                file,
-                target_sesno,
-                &index.owners,
-                &roots_t,
-            )
-            .with_foreign_members(
-                &plan,
-                &index.owners,
-                &roots_t,
-                index.dbnum,
-                design_dbs,
-            )
-        } else {
-            crate::data_interface::cable_endpoint::CableEndpointCascade::off()
-        };
-        // P4：设计侧通用一跳。开关关 = 一个成员库都不开（`off()`），touched 一字不改。
-        let design_reference = if crate::options::model_design_reference_cascade() {
-            crate::data_interface::reverse_reference::DesignReferenceCascade::collect(
-                &plan,
-                index.dbnum,
-                file,
-                target_sesno,
-                design_dbs,
-                &index.owners,
-                &roots_t,
-            )
-        } else {
-            crate::data_interface::reverse_reference::DesignReferenceCascade::off()
-        };
+            );
+            if !secondary.is_empty() {
+                let started = Instant::now();
+                let extra = crate::data_interface::cable_endpoint::CableEndpointCascade::from_sources(
+                    &secondary,
+                    file,
+                    target_sesno,
+                    &index.owners,
+                    &roots_t,
+                )
+                .with_foreign_members_for_sources(
+                    &secondary,
+                    &index.owners,
+                    index.dbnum,
+                    design_dbs,
+                );
+                cable_endpoint.absorb(extra);
+                cable_ms += started.elapsed();
+            }
+        }
+        timings.cascade_structural = structural_ms;
+        timings.cascade_cable = cable_ms;
+        timings.cascade_design_ref = design_ref_ms;
+        // GitHub #159：把「几个成员问不出会话 / 开不了库」变成两个可见的数。
+        //
+        // `unreadable_members` 直接数 `design_dbs` 里 `sesno: None` 的那些——那是
+        // `design_members` 当场问不出会话的成员（文件不在、被占、会话头读挂），
+        // 过去被 `.ok()` 吞掉，现场只看得见「这次反查没找到引用者」。再并上两条级联
+        // 自己记下的读不动源，覆盖它们各自额外遇到的开库失败。
+        //
+        // `unreadable_dbs` 是 P4 判不了、整窗退化的库数（`unreadable_dbs` 是它的点名表）。
+        // 这两格与 `cascade_degraded` 是两件事：那一位说「整窗退化了」，这两格说
+        // 「退化是因为几个成员读不动」。
+        {
+            let unresolved_members = design_dbs.iter().filter(|db| db.sesno.is_none()).count();
+            timings.unreadable_members = unresolved_members
+                + structural_connection.unreadable_sources
+                + cable_endpoint.query_failures;
+            timings.unreadable_dbs = design_reference.unreadable_dbs.len();
+        }
         timings.cascades = lap(&mut tick);
         // 覆盖账（计划 D3）：被删单元的 S 端属主链在这里取——两端 `DbSet` 都在手，之后只剩纯比对。
         let removed_units = collect_removed_units(&plan, base);
@@ -1821,6 +2010,41 @@ impl WindowRootSources {
             out.extend(self.design_reference.referrer_roots.iter().copied());
         }
         out
+    }
+
+    /// 单元级发布要避开的 regen 根（GitHub #144）：`plan.regen` 里是三条级联目标的那些（[`Self::cascaded_roots`]），
+    /// 按 `regen` 的顺序给 `a/b`。
+    ///
+    /// 级联把一根并进 `regen` 的理由——对端 / 被引用者变了、它名下另一件的几何要跟——在这根自己的 DESI 差分里
+    /// 看不见。这根自己这一窗若也有改动，`plan_update(S→T)` 切给它的子计划不空，执行体（`UnitDeltaProducer::produce`）
+    /// 只重建子计划里那几件，被牵连的那一件留在旧几何上；子计划为空时执行体本来就回退整根重算，那条路不靠这张
+    /// 名单。所以这种根不带单元级提示、整根重算——与刚体前移的 `expanded`（[`Self::rigid_motion`]，ADR-066 D1
+    /// 规则 5）、D10 的条件 3（[`classify_no_model_only_roots`]）是同一条规则的第三处。
+    ///
+    /// 只认**开着**的级联：关着的那条没读过边，目标集是空的。C2 默认关（GitHub #34），只有 C2 认得的依赖
+    /// （`FIXING ↔ STWALL`、`SCOJ` / `SUBJ` 关节、跨库的结构连接）在缺省配置下不在这张名单里——那一半这条规则罩不住。
+    /// 「带目录正体的 `PJOI` 与它 `CREF` 的梁」「不成单元却给梁出刀的关节（没有目录正体、只有负体）与被它切的梁」
+    /// 原先也在那一半里；2026-11-12 起 e3d-model `plan_update` 自己的关节级联接上了这两种，对端由它在单元这一层
+    /// 点名，不再靠这条规则，也不靠 C2。
+    pub(crate) fn unit_publish_cascade_targets(&self, plan: &WindowRootPlan) -> Vec<String> {
+        let cascaded = self.cascaded_roots();
+        plan.regen
+            .iter()
+            .filter(|root| cascaded.contains(&root.root))
+            .map(|root| root.root.to_pdms_str())
+            .collect()
+    }
+
+    /// 三条级联命中、却落在**别的设计库**里的元素——跨库交接的输入（GitHub #34 前置 2 / #35 / #143）：C2 的跨库对端、
+    /// C8 的跨库引用者、P4 里带条件那一类触发了的跨库引用者（被支撑的管件换了规格，别的库里经 `COMPRE` 指着它的
+    /// 支撑件）。关着的级联那一份是空的。
+    pub(crate) fn cross_db_cascade_elements(&self) -> impl Iterator<Item = e3d_io::RefNo> + '_ {
+        self.structural_connection
+            .far_end_cross_db
+            .iter()
+            .map(|far_end| far_end.target)
+            .chain(self.cable_endpoint.foreign_referrer_elements())
+            .chain(self.design_reference.handoff_referrer_elements())
     }
 
     /// D10 的前置（用户 2026-09-17 拍板「级联关着 ⇒ D10 不分桶」，安全优先）：三条级联 C2 / C8 / P4 **都开着**
@@ -2136,6 +2360,33 @@ fn no_model_only_summary_line(
     )
 }
 
+/// warnings 里那一行「级联目标根整根重算」的账（GitHub #144）；名单空时调用方不出这一行。
+fn unit_publish_cascade_target_summary_line(
+    dbnum: u32,
+    targets: &[String],
+    regen: usize,
+) -> String {
+    const SHOWN: usize = 6;
+    let shown = targets
+        .iter()
+        .take(SHOWN)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = targets.len().saturating_sub(SHOWN);
+    format!(
+        "dbnum={dbnum}: unit-level publish (model_unit_level_publish) — cascade-target roots={} of \
+         regen={regen} [{shown}]{}; a cascade (C2 / C8 / P4) pulled them in for a reason their own DESI \
+         delta cannot see, so they carry no unit-level hint and are regenerated whole",
+        targets.len(),
+        if more > 0 {
+            format!(" (+{more} more)")
+        } else {
+            String::new()
+        },
+    )
+}
+
 /// DESI 窗口 S→T 的模型计划，输入全部来自文件与进程内账本（P2-1 / ADR-079）。
 ///
 /// 非 DESI 库返回空计划：CATA 窗口仍走 `build_cata_cascade_plan`（`ref_rev` 反查，P2-3），
@@ -2156,8 +2407,18 @@ pub(crate) async fn build_model_update_plan_from_window(
     let planned = tokio::task::spawn_blocking(move || {
         let mut tick = Instant::now();
         let file = service.source_file(dbnum)?.to_path_buf();
-        let base = service.build_set(dbnum, Some(base_sesno))?;
-        let target = service.build_set(dbnum, Some(target_sesno))?;
+        // 两端 `DbSet` 互不依赖：各自要把 MDB 全部 pin 逐个远端开库，串行 ~23s。
+        // scoped 双线程并行，产物与串行一致。
+        let (base, target) = std::thread::scope(|scope| {
+            let base_handle = scope.spawn(|| service.build_set(dbnum, Some(base_sesno)));
+            let target_handle = scope.spawn(|| service.build_set(dbnum, Some(target_sesno)));
+            (
+                base_handle.join().expect("base DbSet 构建线程 panic"),
+                target_handle.join().expect("target DbSet 构建线程 panic"),
+            )
+        });
+        let base = base?;
+        let target = target?;
         let sets_ms = lap(&mut tick);
         // P4 逐库并集的输入：一张反向表只答它自己那个库的引用者，跨库引用者只有逐个开
         // MDB 的设计成员才找得到。C8 的跨库版（电缆端点，GitHub #35）用同一份名单。两个开关都关着时
@@ -2246,6 +2507,7 @@ pub(crate) async fn build_model_update_plan_from_window(
         );
     }
     let change_list_ms = lap(&mut tick);
+    // 只带 e3d-model 账的计划半（`plan_totals_line`，GitHub #75）：执行半是 `execute_plan` 的，生产不跑它，恒为 0。
     let mut warnings = vec![format!(
         "dbnum={dbnum}: window {base_sesno}→{target_sesno} roots_T={} roots_S={} touched={} \
          regen={} delete={} advance={} lazy={} | {}",
@@ -2256,7 +2518,7 @@ pub(crate) async fn build_model_update_plan_from_window(
         plan.delete.len(),
         plan.advance.len(),
         plan.lazy.len(),
-        sources.plan.report.totals_line()
+        plan_totals_line(&sources.plan.report)
     )];
     // 覆盖账（计划 D3，2026-09-18）：账本说要删的单元，自身或 S 端属主链上得有一级落在 `delete`
     // 或 `regen` 里，否则它的旧行这一窗没人清——09-15 S5 那窗 `remove=1` / `delete=0` 就并排在
@@ -2282,7 +2544,9 @@ pub(crate) async fn build_model_update_plan_from_window(
              attributes with dictionary DCHC=0 that the generator never reads (or only the CACHID / \
              SPAMAP stamps) and were not rolled up (metadata_only={} on NAME/DESC/PURP/FUNC/LCHKDA, \
              unread_attribute={} on the wider S6 tier, cache_stamp={} on the stamp-only Q6 tier); \
-             ledger and closure seeds unchanged (model_skip_metadata_only_changes)",
+             ledger unchanged; a candidate whose changed attributes carry no CACHID / SPAMAP stamp \
+             does not seed the ancestor closure (its root advances instead of regenerating, GitHub #76), \
+             a stamped one still does (model_skip_metadata_only_changes)",
             sources.plan.report.metadata_only,
             sources.plan.report.unread_attribute,
             sources.plan.report.cache_stamp
@@ -2292,8 +2556,8 @@ pub(crate) async fn build_model_update_plan_from_window(
         warnings.push(format!(
             "dbnum={dbnum}: unread-attribute gate — {} modified candidate(s) touched at least one \
              attribute outside the old list that the dictionary rates DCHC=0 and no generator \
-             reads by name, and were not rolled up; ledger and closure seeds unchanged \
-             (model_skip_metadata_only_changes)",
+             reads by name, and were not rolled up; ledger unchanged, closure seeding as stated on \
+             the metadata-only gate line (model_skip_metadata_only_changes)",
             sources.plan.report.unread_attribute
         ));
     }
@@ -2353,6 +2617,22 @@ pub(crate) async fn build_model_update_plan_from_window(
     } else {
         Vec::new()
     };
+    // GitHub #144：级联（C2 / C8 / P4）的目标根不带单元级提示、整根重算。它自己这一窗若也有改动，切给它的子计划
+    // 不空，执行体只重建点名的那几件，级联要它重算的那一件不在其中。名单随计划走，`collect_unit_tasks` 据此不给
+    // 这些根提示；基线没带就不算。选根一个字不改（实施约束 6）。
+    let unit_publish_cascade_target_roots = if unit_publish_base_sesno.is_some() {
+        let targets = sources.unit_publish_cascade_targets(&plan);
+        if !targets.is_empty() {
+            warnings.push(unit_publish_cascade_target_summary_line(
+                dbnum,
+                &targets,
+                plan.regen.len(),
+            ));
+        }
+        targets
+    } else {
+        Vec::new()
+    };
     let mut out =
         plan.into_model_update_plan(dbnum, db_type, target_sesno as i32, roots_s.len(), warnings);
     // The queue consumer still speaks in delivery-unit summaries.  The window
@@ -2365,15 +2645,12 @@ pub(crate) async fn build_model_update_plan_from_window(
     out.transform_units = transform_units;
     out.unit_publish_base_sesno = unit_publish_base_sesno;
     out.unit_publish_no_model_only_roots = unit_publish_no_model_only_roots;
-    // 跨库交接（GitHub #34 前置 2 / #35）：结构连接的跨库对端与电缆端点的跨库引用者随计划走，执行体在本窗落地之后
-    // 交给那个库的任务（`cross_db_handoff::hand_off`）。规划器自己不排工——预览与执行共用这一份计划。
+    out.unit_publish_cascade_target_roots = unit_publish_cascade_target_roots;
+    // 跨库交接（GitHub #34 前置 2 / #35 / #143）：结构连接的跨库对端、电缆端点的跨库引用者、被支撑的管件换了规格时
+    // 别的库里的支撑件随计划走，执行体在本窗落地之后交给那个库的任务（`cross_db_handoff::hand_off`）。规划器自己
+    // 不排工——预览与执行共用这一份计划。
     out.cross_db_elements = crate::data_interface::cross_db_handoff::elements_by_dbnum(
-        sources
-            .structural_connection
-            .far_end_cross_db
-            .iter()
-            .map(|far_end| far_end.target)
-            .chain(sources.cable_endpoint.foreign_referrer_elements()),
+        sources.cross_db_cascade_elements(),
     );
     // 面板自身的变化（d-819 / ADR-073 D13）：本窗变更集碰到房间定义族（PANE / FRMW / SBFR / CWALL /
     // CFLOOR）→ 给本库排一条 `RoomOnly`——任务在本批根刷盘之后用现有几何重算本库全部根的两张
@@ -2462,6 +2739,9 @@ pub(crate) async fn build_effective_model_update_plan(
     }
     if db_type.eq_ignore_ascii_case("CATA") {
         crate::data_interface::model_update_plan::build_model_update_plan(
+            &aios_core::SUL_DB,
+            aios_core::get_db_option(),
+            crate::options::data_face(),
             dbnum,
             target_sesno as i32,
             db_type,
@@ -2808,6 +3088,25 @@ mod tests {
             cache_stamp: 0,
             index_keys: 1000,
         }
+    }
+
+    /// GitHub #159：窗口规划的耗时行要带「几个成员读不动」这两个数。它们此前根本不存在——
+    /// 成员问不出会话被 `.ok()` 吞掉，现场只看得见「这次反查没找到引用者」，看不出
+    /// 是几个库根本没参与。这一行同时进 stdout 与 `out.warnings`，所以两个计数要在这里。
+    #[test]
+    fn the_timing_line_names_how_many_members_could_not_be_read() {
+        let clean = WindowSourceTimings::default();
+        assert!(clean.line().ends_with("unreadable=[m0 d0]"), "{}", clean.line());
+
+        let degraded = WindowSourceTimings {
+            unreadable_members: 3,
+            unreadable_dbs: 2,
+            ..WindowSourceTimings::default()
+        };
+        let line = degraded.line();
+        assert!(line.ends_with("unreadable=[m3 d2]"), "{line}");
+        assert!(line.contains("cache="), "旧字段一个都不能丢: {line}");
+        assert!(line.contains("cascades="), "旧字段一个都不能丢: {line}");
     }
 
     #[test]
@@ -3955,7 +4254,10 @@ mod tests {
         let out = p4_off.rigid_motion(&roots_s, &settled, &impact);
         assert!(out.transform.is_empty(), "{:?}", out.transform);
         assert_eq!(
-            out.rejected.iter().map(|(root, _)| *root).collect::<Vec<_>>(),
+            out.rejected
+                .iter()
+                .map(|(root, _)| *root)
+                .collect::<Vec<_>>(),
             vec![r(10), r(20)]
         );
         assert!(
@@ -3965,6 +4267,178 @@ mod tests {
             "{:?}",
             out.rejected
         );
+    }
+
+    /// GitHub #144：单元级发布要避开的根 = `plan.regen` 里三条级联（C2 / C8 / P4）的目标，按 `regen` 的顺序；
+    /// 只认开着的级联。名单是 `regen` 的子集加提示，不是另一个去向。
+    #[test]
+    fn unit_publish_cascade_targets_are_the_regen_roots_some_open_cascade_points_at() {
+        let roots_s = vec![
+            persisted(10, "FRMW"),
+            persisted(20, "FRMW"),
+            persisted(30, "FRMW"),
+        ];
+        let roots_t = vec![
+            root(10, "FRMW", GenerationRootKind::Normal),
+            root(20, "FRMW", GenerationRootKind::Normal),
+            root(30, "FRMW", GenerationRootKind::Normal),
+        ];
+        // 闭包直接命中 10 与 20；30 没被碰到。
+        let make_sources = || WindowRootSources {
+            base_sesno: 1,
+            target_sesno: 2,
+            roots_s: roots_s.clone(),
+            roots_t: roots_t.clone(),
+            plan: UpdatePlan {
+                regenerate: BTreeSet::new(),
+                remove: BTreeSet::new(),
+                regenerate_derived: BTreeSet::new(),
+                derived_stale: BTreeSet::new(),
+                ledger: ChangeLedger::new(),
+                full_rebuild: None,
+                report: Default::default(),
+            },
+            closure: AffectedClosure {
+                refnos: BTreeSet::from([(24384, 10), (24384, 20)]),
+                unreadable: Vec::new(),
+            },
+            index_keys: 100,
+            xgeometry_observed: 0,
+            xgeometry_unreadable: 0,
+            nested_roots: 0,
+            duplicate_coverage_elements: 0,
+            structural_connection: Default::default(),
+            cable_endpoint: Default::default(),
+            design_reference: Default::default(),
+            changes: Default::default(),
+            timings: Default::default(),
+            rigid: Default::default(),
+            removed_units: Vec::new(),
+        };
+        let targets_of = |sources: &WindowRootSources| {
+            let impact = sources.impact(&roots_s);
+            let plan = plan_window_roots(&sources.roots_t, &roots_s, &impact);
+            sources.unit_publish_cascade_targets(&plan)
+        };
+
+        // 没有级联命中：名单空。
+        assert!(targets_of(&make_sources()).is_empty());
+
+        // 三条级联各点一根已在 regen 里的：都点名，按 regen 的顺序。
+        for label in ["C2", "C8", "P4"] {
+            let mut sources = make_sources();
+            match label {
+                "C2" => {
+                    sources.structural_connection.enabled = true;
+                    sources.structural_connection.far_end_roots.insert(r(20));
+                }
+                "C8" => {
+                    sources.cable_endpoint.enabled = true;
+                    sources.cable_endpoint.referrer_roots.insert(r(20));
+                }
+                "P4" => {
+                    sources.design_reference.enabled = true;
+                    sources.design_reference.referrer_roots.insert(r(20));
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                targets_of(&sources),
+                vec![r(20).to_pdms_str()],
+                "{label}: 根 20 既被直接命中、又是级联目标"
+            );
+        }
+
+        // 级联把没被直接命中的 30 拉进 regen：它也是目标，照样点名（子计划为空时执行体本来就回退整根，
+        // 点不点名结果一样；点名让「级联目标根一律整根重算」这句话不带例外）。
+        let mut sources = make_sources();
+        sources.structural_connection.enabled = true;
+        sources.structural_connection.far_end_roots.insert(r(30));
+        sources.design_reference.enabled = true;
+        sources.design_reference.referrer_roots.insert(r(10));
+        assert_eq!(
+            targets_of(&sources),
+            vec![r(10).to_pdms_str(), r(30).to_pdms_str()],
+            "按 regen（= roots_T）的顺序"
+        );
+
+        // 关着的级联不算：目标集里即使有东西也不点名（生产上关着的级联目标集本来就是空的）。
+        let mut sources = make_sources();
+        sources.structural_connection.enabled = false;
+        sources.structural_connection.far_end_roots.insert(r(20));
+        assert!(
+            targets_of(&sources).is_empty(),
+            "C2 关着：只有它认得的依赖不在名单里，这条规则罩不住"
+        );
+    }
+
+    /// 跨库交接的输入里有 P4 带条件那一类的跨库引用者（GitHub #143）：被支撑的管件换了规格，别的设计库里经 `COMPRE`
+    /// 指着它的支撑件随计划点名，与 C2 的跨库对端、C8 的跨库引用者走同一份名单；规划器只放进计划、不排工。
+    #[test]
+    fn cross_db_cascade_elements_carry_the_supports_a_changed_component_hands_off() {
+        let make_sources = || WindowRootSources {
+            base_sesno: 1,
+            target_sesno: 2,
+            roots_s: Vec::new(),
+            roots_t: Vec::new(),
+            plan: UpdatePlan {
+                regenerate: BTreeSet::new(),
+                remove: BTreeSet::new(),
+                regenerate_derived: BTreeSet::new(),
+                derived_stale: BTreeSet::new(),
+                ledger: ChangeLedger::new(),
+                full_rebuild: None,
+                report: Default::default(),
+            },
+            closure: AffectedClosure {
+                refnos: BTreeSet::new(),
+                unreadable: Vec::new(),
+            },
+            index_keys: 0,
+            xgeometry_observed: 0,
+            xgeometry_unreadable: 0,
+            nested_roots: 0,
+            duplicate_coverage_elements: 0,
+            structural_connection: Default::default(),
+            cable_endpoint: Default::default(),
+            design_reference: Default::default(),
+            changes: Default::default(),
+            timings: Default::default(),
+            rigid: Default::default(),
+            removed_units: Vec::new(),
+        };
+        assert_eq!(make_sources().cross_db_cascade_elements().count(), 0);
+
+        // 24385 是库 8001 的 word0；本窗的库是 8000（24384）。
+        let support = e3d_io::RefNo::new(24385, 7);
+        let mut sources = make_sources();
+        sources.design_reference.enabled = true;
+        sources.design_reference.handoff_referrers = vec![support];
+        assert_eq!(
+            crate::data_interface::cross_db_handoff::elements_by_dbnum(
+                sources.cross_db_cascade_elements()
+            ),
+            BTreeMap::from([(8001, vec![support.to_string()])])
+        );
+
+        let planner = include_str!("window_root_plan.rs").replace("\r\n", "\n");
+        let planner = planner
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .expect("planner production half")
+            .0;
+        assert!(
+            planner.contains(
+                "out.cross_db_elements = crate::data_interface::cross_db_handoff::elements_by_dbnum(\n        sources.cross_db_cascade_elements(),\n    );"
+            ),
+            "规划器把三条级联的跨库元素原样放进计划"
+        );
+        for producer in [
+            ".far_end_cross_db",
+            ".chain(self.cable_endpoint.foreign_referrer_elements())",
+            ".chain(self.design_reference.handoff_referrer_elements())",
+        ] {
+            assert!(planner.contains(producer), "{producer}");
+        }
     }
 
     /// ADR-080 实施约束 9 的守卫：`model_unit_level_publish` 关着时行为必须**逐位**等于今天——计划上没有基线、
@@ -4082,6 +4556,7 @@ mod tests {
             42,
             None,
             &named,
+            &[],
         );
         assert_eq!(off.len(), 1);
         assert!(
@@ -4095,6 +4570,7 @@ mod tests {
             42,
             Some(41),
             &named,
+            &[],
         );
         assert!(
             matches!(
@@ -4105,6 +4581,53 @@ mod tests {
                 })
             ),
             "基线 Some 才带提示——这条守卫不是空转"
+        );
+        // GitHub #144：级联目标根的名单同样只在基线在时算、只赋值一次、原样搬进计划；提示那一处在基线的
+        // map 之下、先按名单把这根的基线摘掉。行为也核一遍：名单上的根基线在也不带提示。
+        assert!(
+            build.contains(
+                "let unit_publish_cascade_target_roots = if unit_publish_base_sesno.is_some() {"
+            ) && build.contains("sources.unit_publish_cascade_targets(&plan)"),
+            "级联目标根的名单只在基线在时、从三条级联的目标集算"
+        );
+        assert!(
+            build.contains(
+                "out.unit_publish_cascade_target_roots = unit_publish_cascade_target_roots;"
+            ),
+            "名单原样搬进计划"
+        );
+        assert_eq!(
+            planner
+                .matches(".unit_publish_cascade_target_roots =")
+                .count(),
+            1,
+            "级联目标根的名单只在搬进计划时赋一次"
+        );
+        // 按去掉空白的文本钉（这一句怎么折行由 rustfmt 定）：先把名单上的根的基线摘掉，再到那一处构造提示。
+        let squeezed: String = hints.split_whitespace().collect();
+        let withhold = squeezed
+            .find("unit_publish_base_sesno.filter(|_|")
+            .expect("级联目标根按「没有基线」算");
+        assert!(
+            squeezed.contains("!cascade_target_roots.iter().any(|root|root==&unit.root_refno)"),
+            "摘基线看的是计划带来的级联目标根名单"
+        );
+        let construct = squeezed
+            .find("unit_publish:unit_publish_base_sesno.map(|source_start_sesno|UnitPublishHint{")
+            .expect("构造提示的那一处");
+        assert!(withhold < construct, "摘基线在构造提示之前");
+        let withheld = crate::data_interface::manual_update::collect_unit_tasks(
+            std::slice::from_ref(&unit),
+            &[],
+            7997,
+            42,
+            Some(41),
+            &[],
+            &named,
+        );
+        assert!(
+            withheld[0].unit_publish.is_none(),
+            "级联目标名单上的根，基线在也不带提示"
         );
 
         // ③ 分流：按提示分桶，桶空不叫执行体；执行体的生产调用点只有一处。
@@ -4414,6 +4937,95 @@ mod tests {
             false,
         );
         assert!(off.transform.is_empty() && off.rejected.is_empty());
+    }
+
+    /// GitHub #330：Core3D `change/EVALAT`（`0x1022C679`）在进 `UPGRPH` 前强制 `cls=4` 的名词
+    /// （`POHE` / `POLYHE` / `FLRLAY` / `STRTWR` / `AIDGRO` / `AIDLIN` / `AIDARC` / `AIDCIR` / `AIDPOI` / `AIDTEX`）
+    /// 必须被 `anchor_noun_exclusion` 拒绝、不得走刚体便宜路；非 P23 正向对照 `HANDRA` 照旧放行。
+    #[test]
+    fn evalat_force_rebuild_nouns_never_qualify_for_rigid_motion_while_handra_passes() {
+        use crate::data_interface::rigid_motion::{
+            CandidateKind, WindowCandidate, classify_transform_roots,
+        };
+        let refno = RefNo::new(24384, 9);
+        for noun in EVALAT_FORCE_REBUILD_NOUNS {
+            let reason = anchor_noun_exclusion(refno, noun).expect_err(noun);
+            assert!(
+                reason.contains("EVALAT") && reason.contains("0x1022C679") && reason.contains(noun),
+                "{noun}: {reason}"
+            );
+            let lower = format!(" {} ", noun.to_ascii_lowercase());
+            assert!(anchor_noun_exclusion(refno, &lower).is_err(), "{lower}");
+        }
+        assert_eq!(anchor_noun_exclusion(refno, "HANDRA"), Ok(()));
+
+        // 覆盖 #330 全部四类真机漏拦截形状（POHE@EQUI、POLYHE@EQUI、STRTWR@STRU、AIDGRO 自身）
+        // 与 HANDRA 正向对照：前四类全部进 rejected -> regen，HANDRA 进 transform。
+        let anchor = |id: u32, noun: &str, chain_t: &[u32]| WindowCandidate {
+            refno: r(id),
+            kind: CandidateKind::Anchor {
+                delta: glam::DMat4::from_translation(glam::DVec3::new(500.0, 0.0, 0.0)),
+                rigid: anchor_noun_exclusion(RefNo::new(24384, id), noun),
+            },
+            chain_t: chain_t.iter().map(|n| r(*n)).collect(),
+            chain_s: Vec::new(),
+        };
+        let roots = vec![
+            root(10, "EQUI", GenerationRootKind::DeliveryUnit),
+            root(20, "EQUI", GenerationRootKind::DeliveryUnit),
+            root(30, "STRU", GenerationRootKind::DeliveryUnit),
+            root(31, "STRTWR", GenerationRootKind::DeliveryUnit),
+            root(40, "AIDGRO", GenerationRootKind::DeliveryUnit),
+            root(50, "HANDRA", GenerationRootKind::DeliveryUnit),
+        ];
+        let root_ancestors = BTreeMap::from([
+            (r(10), vec![r(1)]),
+            (r(20), vec![r(1)]),
+            (r(30), vec![r(1)]),
+            (r(31), vec![r(30), r(1)]),
+            (r(40), vec![r(1)]),
+            (r(50), vec![r(1)]),
+        ]);
+        let all: BTreeSet<RefnoEnum> = [10u32, 20, 30, 31, 40, 50].into_iter().map(r).collect();
+        let out = classify_transform_roots(
+            &roots,
+            &root_ancestors,
+            &all,
+            &all,
+            &BTreeSet::new(),
+            None,
+            &[
+                anchor(11, "POHE", &[10, 1]),
+                anchor(21, "POLYHE", &[20, 1]),
+                anchor(31, "STRTWR", &[30, 1]),
+                anchor(40, "AIDGRO", &[1]),
+                anchor(50, "HANDRA", &[1]),
+            ],
+            true,
+        );
+        assert_eq!(
+            out.transform.keys().copied().collect::<Vec<_>>(),
+            vec![r(50)],
+            "正向对照 HANDRA 必须保留在 transform 中，其余四类 #330 名词全部退回 regen"
+        );
+        let rejected: BTreeMap<RefnoEnum, String> = out.rejected.iter().cloned().collect();
+        assert_eq!(
+            rejected.keys().copied().collect::<Vec<_>>(),
+            vec![r(10), r(20), r(30), r(31), r(40)]
+        );
+        for (root_id, expected_noun) in [
+            (10, "POHE"),
+            (20, "POLYHE"),
+            (30, "STRTWR"),
+            (31, "STRTWR"),
+            (40, "AIDGRO"),
+        ] {
+            let reason = &rejected[&r(root_id)];
+            assert!(
+                reason.contains("0x1022C679") && reason.contains(expected_noun),
+                "root {root_id}: {reason}"
+            );
+        }
     }
 
     /// 合成一条 T 端谱系 `(refno, noun)`（自下而上、不含自身）。
@@ -4758,8 +5370,8 @@ mod tests {
     ///
     /// - aps250110：GENSEC 的 `JOIS` / `JOIE` 关节 FIXING 挂在**别的**框架下，挪梁所在的那个框架——梁端头的负体取自
     ///   不动的 FIXING（e3d-model `elmodl::collect_joint_negatives`），左乘 Δ 的刀口是错的；
-    /// - ams1112：带 `DESP` 的 FIXING 在 WALL 下（`collect_host_fixings` → `fixing_world_cutter` 在墙上开洞）、SBFI 在
-    ///   GWALL 下（`collect_host_sleeves` → `sleeve_world_cutter`）——挪刀不挪墙，墙上的洞停在原处。
+    /// - ams1112：带 `DESP` 的 FIXING 在 WALL 下（e3d-model #64 起按目录负体在墙上开洞，`collect_wall_fixing_negatives`）、
+    ///   SBFI 在 GWALL 下（`collect_host_cutters` → `sleeve_world_cutter`）——挪刀不挪墙，墙上的洞停在原处。
     ///
     /// 三种形状都必须判 `rigid: Err`，原因分别带 `structural connection` 与 `host cutter owner`；顺带数出语料里这种框架 /
     /// 刀有多少个。
@@ -5357,7 +5969,10 @@ mod tests {
             .iter()
             .copied()
         {
-            assert!(!metadata_only_change_seeds_no_root(&diff(&[stamp])), "{stamp}");
+            assert!(
+                !metadata_only_change_seeds_no_root(&diff(&[stamp])),
+                "{stamp}"
+            );
             assert!(
                 !metadata_only_change_seeds_no_root(&diff(&["NAME", stamp])),
                 "{stamp}"
@@ -5390,6 +6005,70 @@ mod tests {
         let mut opaque = diff(&["NAME"]);
         opaque.opaque = true;
         assert!(!metadata_only_change_seeds_no_root(&opaque));
+    }
+
+    /// GitHub #75：窗口规划那一行只印 e3d-model 账的**计划半**。样本是 ams7997 385→387（BRAN `24381/145764` 只改
+    /// `HPOS`）那一窗规划器真给出的数：1 条候选上卷、1 条 `no_model`、0 个单元、1 条派生容器。`totals_line` 的后半段
+    /// （`regenerated` / `derived regen` / `tubes`）是 `execute_plan` 的执行账，生产不跑它，印出来恒为 0，读起来就是
+    /// 「计划重算 1 条派生、执行 0 条」。
+    #[test]
+    fn the_window_plan_line_carries_the_plan_half_of_the_increment_account_only() {
+        let report = IncrementReport {
+            base_sesno: 385,
+            target_sesno: 387,
+            candidates: 2,
+            modified: 2,
+            rolled_up: 1,
+            no_model: BTreeMap::from([("DBMDAT".to_string(), 1)]),
+            derived_to_regenerate: 1,
+            ..Default::default()
+        };
+        let line = plan_totals_line(&report);
+        assert_eq!(
+            line,
+            "window 385→387: candidates=2 (+0 ~2 -0) rolled_up=1 unchanged=0 no_model=1 \
+             (metadata_only=0 unread_attribute=0 cache_stamp=0) unresolved=0 cascades=0 units regen=0 \
+             remove=0 derived=1"
+        );
+        // 计划半与 e3d-model 那一行的前半段逐字相同：两边说的是同一本账，只是这里不带没跑过的那一半。
+        let full = report.totals_line();
+        assert!(
+            full.starts_with(&line),
+            "计划半要与 totals_line 的前半段逐字相同:\n{line}\n{full}"
+        );
+        let execution_half = &full[line.len()..];
+        for field in ["regenerated=", "skipped=", "derived regen=", "retired=", "tubes +"] {
+            assert!(
+                execution_half.contains(field),
+                "e3d-model 那一行的后半段应当还是执行账（{field}）: {execution_half}"
+            );
+            assert!(!line.contains(field), "计划那一行不带执行账 {field}: {line}");
+        }
+    }
+
+    /// GitHub #75 的接线：生产的窗口计划（`build_model_update_plan_from_window`）拼回执用的是
+    /// [`plan_totals_line`]，不直接调 `IncrementReport::totals_line`。
+    #[test]
+    fn the_production_window_plan_does_not_print_the_unexecuted_account() {
+        let source = include_str!("window_root_plan.rs").replace("\r\n", "\n");
+        let body = source
+            .split_once(concat!(
+                "pub(crate) async fn ",
+                "build_model_update_plan_from_window("
+            ))
+            .expect("窗口计划入口")
+            .1
+            .split_once(concat!("pub(crate) fn ", "carry_unsettled_generation("))
+            .expect("carry_unsettled_generation 紧随其后")
+            .0;
+        assert!(
+            body.contains(concat!("plan_totals_", "line(&sources.plan.report)")),
+            "窗口计划那一行要用计划半"
+        );
+        assert!(
+            !body.contains(concat!(".totals_", "line()")),
+            "生产的窗口计划不许再印 execute_plan 的执行账（恒为 0）"
+        );
     }
 
     /// 档位是**整个元素**的一句话（S6）：全落老名单才算老档，有一个靠新档过关这一笔就记进
@@ -5459,8 +6138,8 @@ mod tests {
             .find(concat!("plan_update_", "with("))
             .expect("开着走 plan_update_with");
         let predicate = gate
-            .find(concat!("change_metadata_", "tier(diff)"))
-            .expect("谓词必须是本文件的 change_metadata_tier");
+            .find(concat!("change_metadata_", "tier_with_uda(diff, uda_catalog)"))
+            .expect("谓词必须是本文件的 change_metadata_tier_with_uda");
         let off = gate
             .find(concat!("plan_update(", "base, target, &window)"))
             .expect("关着逐位走 plan_update");
@@ -5484,7 +6163,7 @@ mod tests {
             .expect("owner_chain_t follows predicate")
             .0;
         assert!(
-            predicate_body.contains(concat!("model_impact::metadata_", "only_tier(")),
+            predicate_body.contains(concat!("model_impact::metadata_", "only_tier_with_uda(")),
             "属性名单与分档只有 model_impact 那一份"
         );
         for structural in ["type_changed", "owner_changed", "members", "opaque"] {
@@ -6263,6 +6942,148 @@ mod tests {
         assert!(
             out.window_planned,
             "窗口规划器的计划必须自报家门，否则 apply_one 还会去跑那条会炸的复核"
+        );
+    }
+
+    /// 真库门共用的那一段：在 `file` 的 S / T 两端各钉一个 `DbSet`，跑一遍 `collect` + 分桶，回
+    /// `(sources, 计划)`。`roots_S` 取 base 端枚举（S 时刻每个根都已发布）。
+    fn live_window_plan(
+        file: &std::path::Path,
+        base_sesno: u32,
+        target_sesno: u32,
+    ) -> (WindowRootSources, WindowRootPlan) {
+        use e3d_io::db_element::{DbFilePin, template_file_for};
+
+        use crate::data_interface::direct_store::DirectSchema;
+        use crate::data_interface::generation_root::resolve_delivery_unit_types;
+
+        let schema = DirectSchema::open_from_env().expect("E3D template directory");
+        let open = |sesno: u32| -> Arc<DbSet> {
+            let set = Arc::new(
+                DbSet::with_attlib_file(schema.template_dir().join("attlib.dat")).expect("attlib"),
+            );
+            set.add_db(DbFilePin {
+                file: file.to_path_buf(),
+                template: template_file_for(schema.template_dir(), "DESI").expect("DESI template"),
+                db_type: Some("DESI".into()),
+                sesno: Some(sesno),
+            })
+            .expect("pin DESI");
+            set
+        };
+        let unit_types = resolve_delivery_unit_types(&[]);
+        let (base, target) = (open(base_sesno), open(target_sesno));
+        let sources = WindowRootSources::collect(
+            file,
+            base_sesno,
+            target_sesno,
+            &base,
+            &target,
+            &unit_types,
+            &[],
+        )
+        .unwrap_or_else(|error| panic!("collect {base_sesno}→{target_sesno}: {error:#}"));
+        let roots_s = sources.roots_s.clone();
+        let impact = sources.impact(&roots_s);
+        let plan = plan_window_roots(&sources.roots_t, &roots_s, &impact);
+        (sources, plan)
+    }
+
+    /// **GitHub #76 的真库门**（`#[ignore]`，手动）：2026-10-27 那一轮增量夹具的 `data` 例留在 ams7998 里的两窗——
+    /// 547 把 EQUI `24382/1074`（`/AIOS-INC-DATA-EQ`）改名、549 改回，各带一个只动 `DBMDAT` 的尾会话。只改 `NAME` 的候选
+    /// 门放行、不带戳，不做闭包种子：两窗都一根不重算，这台 EQUI 留在 `advance`。修之前它是 `touched=1 regen=1`。
+    ///
+    /// 只读文件：`AIOS_INCREMENT_FIXTURE_7998_FILE`（默认 ams7998_0001）+ E3D 模板目录。
+    #[test]
+    #[ignore = "manual live: needs the real ams7998 DESI file and the E3D template directory"]
+    fn live_ams7998_a_name_only_change_regenerates_no_root() {
+        let file = std::path::PathBuf::from(
+            std::env::var("AIOS_INCREMENT_FIXTURE_7998_FILE").unwrap_or_else(|_| {
+                r"D:\AVEVA\Projects\E3D3.1\AvevaMarineSample\ams000\ams7998_0001".into()
+            }),
+        );
+        let renamed = RefnoEnum::from(RefU64::from_two_nums(24382, 1074));
+        for (base_sesno, target_sesno) in [(546, 548), (548, 550)] {
+            let (sources, plan) = live_window_plan(&file, base_sesno, target_sesno);
+            println!(
+                "ams7998 {base_sesno}→{target_sesno}: regen={:?} delete={} advance={} lazy={} degraded={:?} | {}",
+                plan.regen
+                    .iter()
+                    .map(|root| root.root.to_pdms_str())
+                    .collect::<Vec<_>>(),
+                plan.delete.len(),
+                plan.advance.len(),
+                plan.lazy.len(),
+                plan.degraded,
+                plan_totals_line(&sources.plan.report)
+            );
+            assert_eq!(plan.degraded, None);
+            assert_eq!(
+                sources.plan.report.candidates, 2,
+                "这一窗是 EQUI 改 NAME + DBMDAT 改 DBMVAL 两条"
+            );
+            assert_eq!(
+                sources.plan.report.metadata_only, 1,
+                "EQUI 只改 NAME：老名单档、门放行（元数据门关着的话这条门不成立）"
+            );
+            assert!(
+                plan.regen.is_empty(),
+                "只改 NAME 不该让任何根重算: {:?}",
+                plan.regen
+            );
+            assert!(plan.delete.is_empty());
+            assert!(
+                plan.advance.contains(&renamed),
+                "改名的那台 EQUI 是已发布的根，这一窗按 advance 走"
+            );
+        }
+    }
+
+    /// **GitHub #75 的真库门**（`#[ignore]`，手动）：ams7997 385→387——2026-10-26 23:13 那一次 SAVEWORK，BRAN
+    /// `24381/145764` 只把 `HPOS` 的 U 从 450 改到 950（连带 `CACHID`），紧跟一个只动 `DBMDAT` 的尾会话。
+    /// 规划器的账：这条 BRAN 上卷、不出单元、记 1 条派生容器，根进 `regen`；回执那一行只有计划半。
+    /// （执行结果是另一回事：管身落在已存的管件点之间，这一窗几何一条都不变，E3D 的 RVM 也不变。）
+    ///
+    /// 只读文件：`AIOS_HPOS_ONLY_7997_FILE`（默认 ams7997_0001）+ E3D 模板目录。
+    #[test]
+    #[ignore = "manual live: needs the real ams7997 DESI file and the E3D template directory"]
+    fn live_ams7997_385_to_387_a_bran_hpos_only_change_plans_one_derived_container() {
+        let file = std::path::PathBuf::from(std::env::var("AIOS_HPOS_ONLY_7997_FILE").unwrap_or_else(
+            |_| r"D:\AVEVA\Projects\E3D3.1\AvevaMarineSample\ams000\ams7997_0001".into(),
+        ));
+        let (sources, plan) = live_window_plan(&file, 385, 387);
+        let line = plan_totals_line(&sources.plan.report);
+        println!(
+            "ams7997 385→387: regen={:?} delete={} advance={} lazy={} degraded={:?} | {line}",
+            plan.regen
+                .iter()
+                .map(|root| format!("{} {}", root.root.to_pdms_str(), root.noun))
+                .collect::<Vec<_>>(),
+            plan.delete.len(),
+            plan.advance.len(),
+            plan.lazy.len(),
+            plan.degraded,
+        );
+        for entry in sources.plan.ledger.entries() {
+            println!("  ledger: {} {} {:?}", entry.refno, entry.noun, entry.kind);
+        }
+        assert_eq!(plan.degraded, None);
+        assert_eq!(
+            plan.regen
+                .iter()
+                .map(|root| format!("{} {}", root.root.to_pdms_str(), root.noun))
+                .collect::<Vec<_>>(),
+            vec!["24381/145764 BRAN".to_string()],
+            "只有改了 HPOS 的那条 BRAN 进 regen"
+        );
+        assert_eq!(sources.plan.report.units_to_regenerate, 0);
+        assert_eq!(sources.plan.report.derived_to_regenerate, 1);
+        assert_eq!(
+            line,
+            "window 385→387: candidates=2 (+0 ~2 -0) rolled_up=1 unchanged=0 no_model=1 \
+             (metadata_only=0 unread_attribute=0 cache_stamp=0) unresolved=0 cascades=0 units regen=0 \
+             remove=0 derived=1",
+            "回执那一行只印计划半（没跑过的执行账不在里面）"
         );
     }
 

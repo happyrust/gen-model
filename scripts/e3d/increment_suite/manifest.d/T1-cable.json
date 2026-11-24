@@ -1,0 +1,166 @@
+{
+  "version": 1,
+  "owner": "T1",
+  "topic": "cable-route",
+  "copy": "aps",
+  "mdb": "/ALL",
+  "sites": [],
+  "setup": null,
+  "teardown": null,
+  "description": "电缆经过的路由节点变了，电缆要跟着重算（联动分类表第 13 / 14 行，规则 E）。直接改生产元素（桥架库 250182 的一个路由节点），成对还原、写绝对值。",
+  "corpus": {
+    "/CWAY-AREA01-POWER_B7-RNODE-003": "RNODE =2013286726/310（250182），TAKE 型，ZDIS 10460，世界位置 W 310540 N 305750 U 105600；上一级是 RTFEAT 1 of CWBRAN /CWAY-AREA01-POWER_B7",
+    "/CWAY-AREA01-POWER_B7": "CWBRAN =2013286726/288；CLIST 四根电缆：/CBLP-LTG-101-01A、-01B、-01C、-01D",
+    "/ZONE-CABLES-AREA01": "ZONE =2013286726/197（**电缆和桥架在同一个库 250182**，不同的根），9 根电缆",
+    "电缆的两头": "ELCONN，在电气库里：/LT-103-B2-POWER =2013286696/4（250152），/LTG-101-01D-POWER =2013286700/33、/LTG-101-01C-POWER =2013286700/44（250156）"
+  },
+  "cases": [
+    {
+      "id": "D6-cable-rnode-move",
+      "situation": "电缆经过的桥架节点沿桥架挪了 500 mm，电缆自己没被动过",
+      "change_types": [
+        "CT-D6",
+        "CT-A4"
+      ],
+      "cascade_row": 13,
+      "name_case": null,
+      "tickets": [
+        "e3d-model#40",
+        "gen-model#35"
+      ],
+      "apply": "cable/rnode_move_apply.mac",
+      "restore": "cable/rnode_move_restore.mac",
+      "db": 250182,
+      "touches_production": [
+        "/CWAY-AREA01-POWER_B7-RNODE-003"
+      ],
+      "expected_net": "modified",
+      "expect": {
+        "sessions": {
+          "250182": "有新会话"
+        },
+        "changed": [
+          "/CWAY-AREA01-POWER_B7-RNODE-003：ZDIS 10460 → 10960"
+        ],
+        "rebuild": [
+          "/CBLP-LTG-101-01B（经过这个节点的电缆；同库、另一个根，经规则 E 级联）",
+          "节点所在的桥架分支（按现行规则它自己重不重算都行）"
+        ],
+        "rebuild_may": [
+          "/CBLP-LTG-101-01A、-01C、-01D（同一条桥架分支上的别的电缆：被一起带进来算超集，可以）"
+        ],
+        "remove": [],
+        "untouched": [
+          "/ZONE-CABLES-AREA01 下不经过这条分支的另外 5 根电缆",
+          "别的库：没有任务"
+        ],
+        "geometry": "以 E3D 为准：/CBLP-LTG-101-01B 的拐点跟着节点走（世界系包围盒 x 向长了 439.12），其余 8 根不变",
+        "geometry_e3d": "E3D 实测：电缆区 9 根里正好 1 根变了——/CBLP-LTG-101-01B；还原之后 9 根逐件相同。",
+        "why": "core EVALAT 规则 E（GATREF：路由节点变了，路过的电缆重算）；现行实现 src/data_interface/cable_endpoint.rs（变了的 HATTA / TATTA / RATTA / RNODE 直接触发，经 EXTGEO 的 STAREF / ENDREF 反查电缆），开关 model_cable_endpoint_cascade 现在默认开。联动分类表第 13、14 行写着语料里「只动路由、电缆不动」的自然窗口是 0——这两对宏就是造这种窗口的。"
+      },
+      "status": "verified",
+      "known_gap": null,
+      "evidence": "T1/20261112-060649-cable-rnode",
+      "layers": {
+        "tty": "pass（250182：14→15 apply，15→16 还原）",
+        "rvm_truth": "pass（2026-11-21 t5-cable-40-verify）：/ZONE-CABLES-AREA01 全区 9 根电缆基线/改后/还原三态 E3D 3.1 RVM L1–L4 对拍 9/9 全过（L3 平移 0.000 mm / AABB ≤ 0.026 mm，L4 表面 p95 ≤ 0.044 mm / Hausdorff ≤ 0.099 mm）",
+        "plan": "pass（2026-11-21 t5-cable-40-verify，主线 96a8c4d57）：规则 E 电缆端点级联精准命中 /CBLP-LTG-101-01B（2013286726/355）与 /CBLP-LTG-101-01C（2013286726/340，空体），所属 CWBRAN 2013286726/288 走单元级发布 kind=unit（moved=1/0/0，2013286726_310），其余 15 个根全部 advance",
+        "full_gen": "pass（2026-11-21 t5-cable-40-verify，含 e3d-model#40 @ 059915b）：/ZONE-CABLES-AREA01 全区 9 根三态 E3D 3.1 RVM L1–L4 全过（/CBLP-LTG-101-01B 改后 p95=0.0391 mm / Hausdorff=0.0988 mm，从修前 0.594 mm 收敛至 0.1 mm 内）",
+        "replay": "pass（2026-11-21 t5-cable-40-verify 实跑通过，主线 96a8c4d57，真实 E3D 3.1 APS 250182 归档 14→15 apply / 15→16 restore）：18 根里精准 regen=3（CWBRAN 288 kind=unit + 电缆 355/340 kind=regen）、advance=15，/CBLP-LTG-101-01B 几何差 moved=1/0/0，还原 9 根与基线逐行相等，链尾整库重建对拍通过",
+        "l3": "没跑（等隔离后端）"
+      },
+      "replay": {
+        "case": "t5-cable-40-verify",
+        "main": "pass（2026-11-21 t5-cable-40-verify 实跑通过，主线 96a8c4d57）：14→15 apply / 15→16 restore 均命中规则 E（CWBRAN 288 kind=unit + /CBLP-LTG-101-01B moved=1/0/0，其余 15 根 advance），三态全区 9 根 RVM L1–L4 9/9 PASS（p95 ≤ 0.044 mm / Hausdorff ≤ 0.099 mm），还原逐行相等且链尾整库重建对拍通过"
+      }
+    },
+    {
+      "id": "D6-cable-rnode-offs",
+      "situation": "电缆经过的桥架节点改成偏移型并给了偏移（XOFF 200、ZOFF 100），电缆自己没被动过",
+      "change_types": [
+        "CT-D6",
+        "CT-A4"
+      ],
+      "cascade_row": 13,
+      "name_case": null,
+      "tickets": [
+        "e3d-model#40",
+        "gen-model#35"
+      ],
+      "apply": "cable/rnode_offs_apply.mac",
+      "restore": "cable/rnode_offs_restore.mac",
+      "db": 250182,
+      "touches_production": [
+        "/CWAY-AREA01-POWER_B7-RNODE-003"
+      ],
+      "expected_net": "modified",
+      "expect": {
+        "sessions": {
+          "250182": "有新会话"
+        },
+        "changed": [
+          "/CWAY-AREA01-POWER_B7-RNODE-003：RNTYPE TAKE → OFFS，XOFF 0 → 200，ZOFF 0 → 100"
+        ],
+        "rebuild": [
+          "/CBLP-LTG-101-01B（经过这个节点的电缆；同库、另一个根，经规则 E 级联）",
+          "节点所在的桥架分支（按现行规则它自己重不重算都行）"
+        ],
+        "rebuild_may": [
+          "/CBLP-LTG-101-01A、-01C、-01D（同一条桥架分支上的别的电缆：被一起带进来算超集，可以）"
+        ],
+        "remove": [],
+        "untouched": [
+          "/ZONE-CABLES-AREA01 下不经过这条分支的另外 5 根电缆",
+          "别的库：没有任务"
+        ],
+        "geometry": "以 E3D 为准：/CBLP-LTG-101-01B 跟着偏移后的节点走（世界系 y -199.94、z +99.93），其余 8 根不变",
+        "geometry_e3d": "E3D 实测：电缆区 9 根里正好 1 根变了——/CBLP-LTG-101-01B；还原之后 9 根逐件相同。",
+        "why": "core EVALAT 规则 E（GATREF：路由节点变了，路过的电缆重算）；现行实现 src/data_interface/cable_endpoint.rs（变了的 HATTA / TATTA / RATTA / RNODE 直接触发，经 EXTGEO 的 STAREF / ENDREF 反查电缆），开关 model_cable_endpoint_cascade 现在默认开。联动分类表第 13、14 行写着语料里「只动路由、电缆不动」的自然窗口是 0——这两对宏就是造这种窗口的。"
+      },
+      "status": "verified",
+      "known_gap": null,
+      "fixed_by": "e3d-model#40（e3d-model@059915b，cable_anchor + extgeo_world_polyline 接入 OFFS 路由节点偏移，已合入主线并关单）",
+      "was_known_gap": "几何缺口，和增量无关（全量生成也错），已有票 e3d-model#40：电缆穿过 OFFS 型节点时节点的偏移还没接进电缆路由，/CBLP-LTG-101-01B 整根生成不出来。增量这一半（电缆该被点名重算）不受影响，等回放层验。",
+      "evidence": "T1/20261112-060649-cable-rnode",
+      "layers": {
+        "tty": "pass（250182：16→17 apply，17→18 还原）",
+        "rvm_truth": "pass（2026-11-21 t5-cable-40-verify）：/ZONE-CABLES-AREA01 全区 9 根电缆基线/改后/还原三态 E3D 3.1 RVM L1–L4 对拍 9/9 全过（L3 平移 0.000 mm / AABB ≤ 0.027 mm，L4 表面 p95 ≤ 0.044 mm / Hausdorff ≤ 0.094 mm）",
+        "plan": "pass（2026-11-21 t5-cable-40-verify，主线 96a8c4d57）：规则 E 电缆端点级联精准命中 /CBLP-LTG-101-01B（2013286726/355）与 /CBLP-LTG-101-01C（2013286726/340，空体），所属 CWBRAN 2013286726/288 走单元级发布 kind=unit（moved=1/0/0，2013286726_310），其余 15 个根全部 advance",
+        "full_gen": "pass（2026-11-21 t5-cable-40-verify，含 e3d-model#40 @ 059915b）：/CBLP-LTG-101-01B 穿过 OFFS 节点（XOFF=200, ZOFF=100）正常出体，/ZONE-CABLES-AREA01 全区 9 根三态 E3D 3.1 RVM L1–L4 9/9 全过（/CBLP-LTG-101-01B 改后 AABB 差 0.0270 mm、p95=0.0391 mm / Hausdorff=0.0938 mm）",
+        "replay": "pass（2026-11-21 t5-cable-40-verify 实跑通过，主线 96a8c4d57，真实 E3D 3.1 APS 250182 归档 16→17 apply / 17→18 restore）：18 根里精准 regen=3（CWBRAN 288 kind=unit + 电缆 355/340 kind=regen）、advance=15，/CBLP-LTG-101-01B 几何差 moved=1/0/0，还原 9 根与基线逐行相等，链尾整库重建对拍通过",
+        "l3": "没跑（等隔离后端）"
+      },
+      "replay": {
+        "case": "t5-cable-40-verify",
+        "main": "pass（2026-11-21 t5-cable-40-verify 实跑通过，主线 96a8c4d57）：16→17 apply / 17→18 restore 均命中规则 E（CWBRAN 288 kind=unit + /CBLP-LTG-101-01B moved=1/0/0，其余 15 根 advance），三态全区 9 根 RVM L1–L4 9/9 PASS（p95 ≤ 0.044 mm / Hausdorff ≤ 0.094 mm），还原逐行相等且链尾整库重建对拍通过",
+        "fixed": "e3d-model#40（e3d-model@059915b，已合入主线并关单）"
+      }
+    }
+  ],
+  "chains": [],
+  "probes": [
+    {
+      "macro": "cable/probe_aps_cable.mac",
+      "no_savework": true,
+      "purpose": "只读探针（带 ONERROR CONTINUE）：节点在不在、什么型；经过这条桥架分支的是哪几根电缆（CWBRAN 的 CLIST）、它们在哪个 ZONE、两头接在谁身上；节点改成 OFFS 再写回的写法。"
+    }
+  ],
+  "not_encoded": [
+    {
+      "id": "D6-cable-endpoint-move",
+      "why": "电缆端点所在的设备 / 接线件挪了（规则 F）。端点 ELCONN 在电气库 250152 / 250156，这两本库在私有副本里还没登记成可写——requests/T1-04。宏的写法已经清楚：挪 /LTG-101-01D（或它名下的 ELCONN），接在它上面的 /CBLP-LTG-101-01D、-01C 该重算（跨库：电气库 → 250182）。"
+    }
+  ],
+  "verified_syntax": {
+    "note": "2026-11-12 在 APS 私有副本里实测",
+    "list": [
+      "Q CLIST 要在 CWBRAN 上问（RNODE 上是 unset，RTFEAT 没有这个属性）；!!CE.CLIST 是引用数组，可以 !!CE = !cl[$!i] 逐个走过去",
+      "RNODE 的 ZDIS（沿桥架的距离）、RNTYPE（TAKE / OFFS）、XOFF / YOFF / ZOFF 都可以直接赋值；RNTYPE TAKE 加偏移写回 0 就是还原",
+      "电缆的 Q STAREF / Q ENDREF 给出两头的 ELCONN；!!CE = !!CE.STAREF 可以走过去"
+    ]
+  },
+  "full_gen": {
+    "plan": "agents/T1/geom/plan.json（cable-01 … cable-09）与 2026-11-21 t5-cable-40-verify（APS 250182 sesno 14..18）",
+    "result": "e3d-model#40（059915b）合入主线后，5 个时刻（基线 / move apply & restore / offs apply & restore）全区 9 根电缆 E3D 3.1 RVM L1–L4 对拍 9/9 全过（p95 ≤ 0.044 mm / Hausdorff ≤ 0.099 mm），原 OFFS 生成失败与 0.594 mm 偏差均已闭环"
+  }
+}

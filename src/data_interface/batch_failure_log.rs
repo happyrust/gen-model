@@ -17,7 +17,7 @@
 //!
 //! | | 记什么 | 活多久 |
 //! |---|---|---|
-//! | `/health` 的 `batch_failures` | 连败次数与最近一句 `warnings.last()` | 进程内 |
+//! | `/health` 的 `batch_failures` | 连败次数与最近一句（只跑模型的任务有没生成成的根时是根摘要，其余是 `warnings.last()`） | 进程内 |
 //! | `logs/queue-stalls-*.jsonl` | 队列**姿态**（谁在等、被哪道门挡着） | 落盘 |
 //! | 本模块 | 批次**为什么**失败：原话、出处、死在哪一步、分步账、全部告警 | 落盘 |
 //!
@@ -26,6 +26,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use chrono::{DateTime, Local};
 use serde_json::{Value, json};
@@ -67,6 +68,12 @@ pub struct BatchFailure<'a> {
     pub warnings: &'a [String],
     /// 同右端连败第几次；数据窗口收口了（失败只在模型侧）时为 `None`。
     pub streak: Option<u32>,
+    /// 这次失败让这个库停了自动重跑时，是哪一种原因（`batch_worker::ParkCause::as_str`：`data_batch` /
+    /// `model_only` / `whole_library_retry_limit`）；没停为 `None`。
+    pub park_cause: Option<&'a str>,
+    /// 整库模型重排（起点 0 的 `ModelOnly`）败在还会重试的根上时：这是同右端连续第几次、上限多少（`0` = 不限）。
+    /// 到了上限这一次就停（`park_cause = whole_library_retry_limit`）。别的失败为 `None`。
+    pub whole_library_run: Option<(u32, usize)>,
     pub elapsed_ms: u128,
     /// 落记录这一刻，该 dbnum 名下还挂着的暂存窗口（`staging::lifecycle::
     /// resource_snapshots_for` 的原样输出，与 `/health` 的 `staging_windows` 同形）。
@@ -104,11 +111,13 @@ pub struct BatchPark<'a> {
     pub phase: &'a str,
     pub streak: u32,
     pub max_attempts: u32,
+    /// 为什么停的。解除路径按它给：数据批次失败与模型侧停下来（判死停、整库重排到上限）人工那一条不同。
+    pub cause: crate::data_interface::batch_worker::ParkCause,
     /// 连败期间观察到的窗口右端。它不前进，就说明没人往这个库里存新会话。
     pub end_sesno: i32,
     pub file_path: Option<&'a str>,
-    /// 账本里记的最近一句失败原因（`warnings.last()` 口径，权威那句在同 dbnum
-    /// 的 `batch_failure` 记录里）。
+    /// 账本里记的最近一句失败原因（`batch_worker::ledger_failure_sentence`：只跑模型的任务有没生成成的根时
+    /// 是它们的摘要，其余是 `warnings.last()`；权威那句在同 dbnum 的 `batch_failure` 记录里）。
     pub last_reason: &'a str,
     pub first_at: &'a str,
     pub last_at: &'a str,
@@ -147,6 +156,7 @@ fn to_park_record(park: &BatchPark<'_>, now: DateTime<Local>) -> Value {
         "phase": park.phase,
         "streak": park.streak,
         "max_attempts": park.max_attempts,
+        "cause": park.cause.as_str(),
         "end_sesno": park.end_sesno,
         "file_path": park.file_path,
         "last_reason": park.last_reason,
@@ -154,13 +164,10 @@ fn to_park_record(park: &BatchPark<'_>, now: DateTime<Local>) -> Value {
         "last_at": park.last_at,
         // 解除路径写进记录本身，而不是只留在文档里：读这个文件的人多半是被叫来
         // 救火的，他手上只有这一个文件。三条路清的都是**重试账**，不是病因——
-        // 确定性失败解开之后照样会再走一遍这五次。
+        // 确定性失败解开之后照样会再走一遍这五次。哪三条按 `cause` 给：人工那一条都是 `update/execute`
+        // （2026-11-12 起它对数据已追平的库也清账、重排模型补算），模型侧停下来的库另点名整库重排。
         "auto_retry": false,
-        "unblock": [
-            "文件长出新会话（右端 sesno 前进）",
-            "POST /api/v1/update/execute（显式重试，立即清零）",
-            "重启进程（账本在进程内）",
-        ],
+        "unblock": park.cause.unblock(),
         "unblock_note": "三条路清的是重试账不是病因；先修 batch_failure 记录里那句 reason，否则解开后仍会再 park 一次。",
     })
 }
@@ -304,9 +311,13 @@ fn to_record(failure: &BatchFailure<'_>, now: DateTime<Local>) -> Value {
         "streak": failure.streak,
         "max_attempts": max_attempts,
         "parked": parked,
+        "park_cause": failure.park_cause,
         "auto_retry_left": failure
             .streak
             .map(|streak| max_attempts.saturating_sub(streak)),
+        // 整库模型重排的次数账：第几次 / 上限（0 = 不限）。不是这种失败时两格都是 null。
+        "whole_library_failed_runs": failure.whole_library_run.map(|(runs, _)| runs),
+        "whole_library_retry_limit": failure.whole_library_run.map(|(_, limit)| limit),
         "elapsed_ms": failure.elapsed_ms,
         "staging": failure.staging,
         "steps": failure.steps,
@@ -321,12 +332,18 @@ fn daily_path(directory: &Path, now: DateTime<Local>) -> PathBuf {
     ))
 }
 
+/// 失败与 park 两条常在同一时刻从两个线程追加进同一个文件。`writeln!` 会把一条记录拆成许多次小写，
+/// 两边交错就成了两行残句、读侧双双跳过（[`read_one`]），所以整行先拼好，在锁里一次写完。
 fn append_json_line(path: &Path, record: &Value) -> std::io::Result<()> {
+    static ONE_WRITER: Mutex<()> = Mutex::new(());
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let mut line = record.to_string();
+    line.push('\n');
+    let _one_writer = ONE_WRITER.lock().unwrap_or_else(PoisonError::into_inner);
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(file, "{record}")?;
+    file.write_all(line.as_bytes())?;
     file.flush()
 }
 
@@ -511,6 +528,8 @@ mod tests {
             reason_from: "result.batch.message",
             warnings: &[],
             streak: Some(1),
+            park_cause: Some("data_batch"),
+            whole_library_run: None,
             elapsed_ms: 3449,
             staging: &[],
             steps: &[],
@@ -577,6 +596,7 @@ mod tests {
                 phase: "meta",
                 streak: 5,
                 max_attempts: 5,
+                cause: crate::data_interface::batch_worker::ParkCause::DataBatch,
                 end_sesno: 37,
                 file_path: Some(r"D:\release\9001\project\JEU\JEU000\jeusys"),
                 last_reason: "读取增量数据失败: boom",
@@ -590,7 +610,14 @@ mod tests {
         assert_eq!(record["streak"], 5);
         assert_eq!(record["end_sesno"], 37, "右端不前进正是 park 成立的前提");
         assert_eq!(record["auto_retry"], false);
+        assert_eq!(record["cause"], "data_batch");
         assert_eq!(record["unblock"].as_array().map(Vec::len), Some(3));
+        assert!(
+            record["unblock"]
+                .to_string()
+                .contains("POST /api/v1/update/execute"),
+            "数据批次失败的库还有窗口可跑，人工执行会清账重跑: {record}"
+        );
         // 解除 ≠ 修好：三条路清的都是重试账。不写这句，park 一解人就以为好了。
         assert!(
             record["unblock_note"]
@@ -598,6 +625,76 @@ mod tests {
                 .is_some_and(|note| note.contains("不是病因")),
             "{record}"
         );
+    }
+
+    /// 模型侧停下来的库（失败根全部判死、整库重排到上限）：记录自己说得出是哪种原因停的；人工那一条与数据批次
+    /// 失败同一条——`update/execute` 是通用的「再试一次」，对数据已追平的库也清账、重排模型补算（2026-11-12；
+    /// 此前它在「已是最新」早退、清不到账）——另点名整库重排。
+    #[test]
+    fn a_model_side_park_names_its_cause_and_points_at_the_manual_retry_and_the_rebuild() {
+        use crate::data_interface::batch_worker::ParkCause;
+        for (cause, word) in [
+            (ParkCause::ModelOnly, "model_only"),
+            (
+                ParkCause::WholeLibraryRetryLimit,
+                "whole_library_retry_limit",
+            ),
+        ] {
+            let record = to_park_record(
+                &BatchPark {
+                    dbnum: 7997,
+                    db_type: "DESI",
+                    project: "AMS",
+                    phase: "design",
+                    streak: 1,
+                    max_attempts: 1,
+                    cause,
+                    end_sesno: 1139,
+                    file_path: None,
+                    last_reason: "dbnum=7997 整库模型重排已连续失败 3 次，到上限（3，…）",
+                    first_at: "2026-11-11T19:00:00+08:00",
+                    last_at: "2026-11-11T19:24:00+08:00",
+                },
+                Local::now(),
+            );
+            assert_eq!(record["cause"], word);
+            let unblock = record["unblock"].to_string();
+            assert!(
+                unblock.contains("POST /api/v1/update/execute")
+                    && unblock.contains("/model/rebuild"),
+                "{record}"
+            );
+            assert_eq!(record["unblock"].as_array().map(Vec::len), Some(3));
+        }
+    }
+
+    /// 失败记录带着整库重排的次数账：没到上限的那几次 `parked = false`、看得出是第几次 / 上限；
+    /// 到上限的那一次 `parked = true`、`park_cause = whole_library_retry_limit`。别的失败这两格是 null。
+    #[test]
+    fn a_failure_record_carries_the_whole_library_retry_count() {
+        let mut second = failure("t", 7997, "3 根生成失败");
+        second.streak = None;
+        second.park_cause = None;
+        second.whole_library_run = Some((2, 3));
+        let record = to_record(&second, Local::now());
+        assert_eq!(record["parked"], false, "没到上限：还会自动重排");
+        assert!(record["park_cause"].is_null());
+        assert_eq!(record["whole_library_failed_runs"], 2);
+        assert_eq!(record["whole_library_retry_limit"], 3);
+
+        let mut third = failure("t", 7997, "3 根生成失败");
+        third.streak = Some(1);
+        third.park_cause = Some("whole_library_retry_limit");
+        third.whole_library_run = Some((3, 3));
+        let record = to_record(&third, Local::now());
+        assert_eq!(record["parked"], true, "到上限：停下等人");
+        assert_eq!(record["park_cause"], "whole_library_retry_limit");
+        assert_eq!(record["whole_library_failed_runs"], 3);
+
+        let plain = to_record(&failure("t", 8191, "boom"), Local::now());
+        assert_eq!(plain["park_cause"], "data_batch");
+        assert!(plain["whole_library_failed_runs"].is_null());
+        assert!(plain["whole_library_retry_limit"].is_null());
     }
 
     /// 控制台截断到三条，文件一条都不许少：净窗口的口径标注常常是判断收集口径的
@@ -849,6 +946,48 @@ mod tests {
         let read = read_recent(&dir, &[], None, None, 0);
         assert_eq!(read["records"].as_array().map(Vec::len), Some(1));
         assert_eq!(read["records"][0]["reason"], "完整的");
+
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// 失败与 park 常在同一时刻从两个线程落进同一个文件：每一条都得整行读得回来，一条不少。
+    #[test]
+    fn concurrent_appends_do_not_tear_each_other() {
+        const WRITERS: u32 = 8;
+        const EACH: u32 = 50;
+        let dir = fixture("concurrent");
+        let now = Local::now();
+        let path = daily_path(&dir, now);
+        let warnings = (0..32)
+            .map(|i| format!("告警 {i}：{}", "长".repeat(64)))
+            .collect::<Vec<_>>();
+        let start = std::sync::Barrier::new(WRITERS as usize);
+        std::thread::scope(|scope| {
+            for writer in 0..WRITERS {
+                let (path, warnings, start) = (&path, &warnings, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for _ in 0..EACH {
+                        let mut one = failure("t", 8000 + writer, "并发追加");
+                        one.warnings = warnings;
+                        append_json_line(path, &to_record(&one, now)).expect("append");
+                    }
+                });
+            }
+        });
+
+        let bytes = fs::read(&path).expect("read");
+        let text = String::from_utf8_lossy(&bytes);
+        let torn = text
+            .lines()
+            .filter(|line| serde_json::from_str::<Value>(line).is_err())
+            .count();
+        assert_eq!(torn, 0, "写串成了残句");
+        let read = read_recent(&dir, &[], None, None, 0);
+        assert_eq!(
+            read["records"].as_array().map(Vec::len),
+            Some((WRITERS * EACH) as usize)
+        );
 
         fs::remove_dir_all(&dir).expect("cleanup");
     }

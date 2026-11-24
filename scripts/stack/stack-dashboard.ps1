@@ -1,0 +1,202 @@
+﻿param(
+    [Parameter(Mandatory = $true)][string]$Root,
+    [switch]$RestartAgent,
+    [switch]$NoAuth,
+    [switch]$NoOpen
+)
+$ErrorActionPreference = 'Stop'
+$rootPath = [System.IO.Path]::GetFullPath($Root).TrimEnd('\')
+$normRoot = $rootPath.ToLowerInvariant()
+
+$exe = ''
+foreach ($rel in @('deploy-dash-agent.exe', 'agent\deploy-dash-agent.exe', 'tools\deploy-dash-agent.exe', 'bin\deploy-dash-agent.exe')) {
+    $cand = Join-Path $rootPath $rel
+    if (Test-Path -LiteralPath $cand -PathType Leaf) {
+        $exe = $cand
+        break
+    }
+}
+if (-not $exe) {
+    $realToml = Join-Path $rootPath 'deploy-dash.real.toml'
+    if (-not (Test-Path -LiteralPath $realToml -PathType Leaf)) {
+        throw "deploy-dash-agent.exe not found under $rootPath"
+    }
+    throw "deploy-dash-agent.exe not found under $rootPath"
+}
+
+function Format-HostPort([string]$h, [int]$p) {
+    $clean = $h.Trim().TrimStart('[').TrimEnd(']')
+    if ($clean.Contains(':')) { return "[{0}]:{1}" -f $clean, $p }
+    return "{0}:{1}" -f $clean, $p
+}
+
+$cfgPath = Join-Path $rootPath 'run\gui\agent.toml'
+$bindHost = '127.0.0.1'
+$port = 8600
+if (Test-Path -LiteralPath $cfgPath -PathType Leaf) {
+    $txt = [System.IO.File]::ReadAllText($cfgPath, [System.Text.Encoding]::UTF8)
+    if ($txt -match '(?m)^\s*listen\s*=\s*"([^"]+)"') {
+        $lp = $Matches[1].Trim()
+        if ($lp -match '^(?:\[([^\]]+)\]|([^:]+)):(\d+)$') {
+            $bindHost = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
+            $port = [int]$Matches[3]
+        }
+    }
+}
+$cleanBind = $bindHost.Trim().TrimStart('[').TrimEnd(']')
+$connHost = if ($cleanBind -eq '0.0.0.0') {
+    '127.0.0.1'
+} elseif ($cleanBind -eq '::') {
+    '::1'
+} else {
+    $cleanBind
+}
+
+$tokPath = Join-Path $rootPath 'run\gui\agent.token'
+function Read-AgentToken {
+    if (Test-Path -LiteralPath $tokPath -PathType Leaf) {
+        return ([System.IO.File]::ReadAllText($tokPath, [System.Text.Encoding]::UTF8)).Trim()
+    }
+    return ''
+}
+
+function Get-LocalHttp([string]$url, [string]$bearer = '') {
+    $req = [System.Net.HttpWebRequest]::Create($url)
+    $req.Method = 'GET'
+    $req.Proxy = $null
+    $req.Timeout = 1500
+    if ($bearer) {
+        $req.Headers['Authorization'] = "Bearer $bearer"
+    }
+    $resp = $req.GetResponse()
+    try {
+        $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+        try { return $sr.ReadToEnd() } finally { $sr.Dispose() }
+    } finally { $resp.Close() }
+}
+
+function Stop-AgentForThisRoot {
+    Write-Host '[pre] Stopping existing deploy-dash-agent for this root...'
+    $exeNorm = ([System.IO.Path]::GetFullPath($exe)).ToLowerInvariant()
+    foreach ($p in @(Get-Process -Name 'deploy-dash-agent' -ErrorAction SilentlyContinue)) {
+        try {
+            $pPath = if ($p.Path) { ([System.IO.Path]::GetFullPath($p.Path)).ToLowerInvariant() } else { '' }
+            if ($pPath -eq $exeNorm -or $pPath.StartsWith($normRoot + '\')) {
+                Write-Host ("  Stopping {0} (PID {1})..." -f $p.ProcessName, $p.Id)
+                Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            }
+        } catch {}
+    }
+    for ($w = 0; $w -lt 15; $w++) {
+        try {
+            $l = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $port)
+            $l.Start(); $l.Stop()
+            break
+        } catch {
+            Start-Sleep -Milliseconds 200
+        }
+    }
+}
+
+if ($RestartAgent) {
+    Stop-AgentForThisRoot
+}
+
+function Get-ListeningPortSet {
+    $set = New-Object 'System.Collections.Generic.HashSet[int]'
+    foreach ($ep in [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()) {
+        [void]$set.Add([int]$ep.Port)
+    }
+    return $set
+}
+
+$listening = Get-ListeningPortSet
+$existingTok = Read-AgentToken
+
+function Test-AgentPort([int]$p) {
+    if (-not $listening.Contains($p)) {
+        try {
+            $bindIp = if ($connHost -eq '::1') { [System.Net.IPAddress]::IPv6Loopback } else { [System.Net.IPAddress]::Loopback }
+            $l = New-Object System.Net.Sockets.TcpListener($bindIp, $p)
+            $l.Start(); $l.Stop()
+            return 'free'
+        } catch {
+            return 'busy'
+        }
+    }
+    $hp = Format-HostPort $connHost $p
+    try {
+        $pingRaw = Get-LocalHttp ("http://{0}/v1/ping" -f $hp)
+        $ping = $pingRaw | ConvertFrom-Json
+        if ($ping.agent -ne 'deploy-dash-agent') { return 'other' }
+    } catch {
+        return 'other'
+    }
+    try {
+        $body = Get-LocalHttp ("http://{0}/v1/info" -f $hp) $existingTok
+        $j = $body | ConvertFrom-Json
+        $rNorm = ([string]$j.root).TrimEnd('\').ToLowerInvariant()
+        if ($rNorm -eq $normRoot) { return 'same' }
+        return 'other'
+    } catch {
+        return 'other'
+    }
+}
+
+$state = Test-AgentPort $port
+if ($state -ne 'same') {
+    if ($state -ne 'free') {
+        $picked = 0
+        for ($cand = 8600; $cand -le 8650; $cand++) {
+            $st = Test-AgentPort $cand
+            if ($st -eq 'same') { $port = $cand; $state = 'same'; $picked = $cand; break }
+            if ($st -eq 'free' -and $picked -eq 0) { $picked = $cand; break }
+        }
+        if ($state -ne 'same') {
+            if ($picked -eq 0) { throw 'No free TCP port in 8600..8650 for deploy-dash-agent' }
+            $port = $picked
+        }
+    }
+    if ($state -ne 'same') {
+        $logDir = Join-Path $rootPath 'logs\gui'
+        [void][System.IO.Directory]::CreateDirectory($logDir)
+        $outLog = Join-Path $logDir 'agent-launcher.out.log'
+        $errLog = Join-Path $logDir 'agent-launcher.err.log'
+        $listenArg = Format-HostPort $cleanBind $port
+        $argList = @('--root', $rootPath, '--listen', $listenArg)
+        if ($NoAuth) { $argList += '--no-auth' }
+        Start-Process -FilePath $exe -WorkingDirectory $rootPath `
+            -ArgumentList $argList `
+            -WindowStyle Hidden -RedirectStandardOutput $outLog -RedirectStandardError $errLog | Out-Null
+
+        $hp = Format-HostPort $connHost $port
+        $ready = $false
+        for ($i = 0; $i -lt 75; $i++) {
+            try {
+                $null = Get-LocalHttp ("http://{0}/v1/ping" -f $hp)
+                $ready = $true
+                break
+            } catch { }
+            Start-Sleep -Milliseconds 200
+        }
+        if (-not $ready) {
+            $errTxt = if (Test-Path -LiteralPath $errLog) { Get-Content -LiteralPath $errLog -Raw -ErrorAction SilentlyContinue } else { '' }
+            throw ("deploy-dash-agent failed to start on port {0}. {1}" -f $port, $errTxt)
+        }
+    }
+}
+
+$hpFinal = Format-HostPort $connHost $port
+$url = "http://{0}/" -f $hpFinal
+$tok = Read-AgentToken
+Write-Host '============================================================'
+Write-Host '  AIOS Deploy Control Panel (Web Dashboard)'
+Write-Host ("  Root:  {0}" -f $rootPath)
+Write-Host ("  URL:   {0}" -f $url)
+if ($tok) { Write-Host '  Auth:  run\gui\agent.token (auto-injected into local browser)' }
+Write-Host '  CLI:   stack.cmd up / down / status'
+Write-Host '============================================================'
+$launchUrl = if ($tok) { "{0}#token={1}" -f $url, [uri]::EscapeDataString($tok) } else { $url }
+if (-not $NoOpen) {
+    Start-Process $launchUrl | Out-Null
+}

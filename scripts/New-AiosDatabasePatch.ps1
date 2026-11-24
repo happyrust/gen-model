@@ -16,6 +16,13 @@
     Double-clicking the generated EXE patches aios-database.exe beside it.
     The service must be stopped first because Windows locks a running image.
 
+.PARAMETER BuildId
+    Build ID baked into the new aios-database.exe when -NewExe is not given.
+    Defaults to the build.rs shape <Cargo version>+g<12-char commit>.<Unix seconds>[.dirty].
+    The deploy dashboard (local package compare, path compare, single-service upgrade)
+    only recognizes this shape; a patched backend with any other build ID shows there as
+    an unknown version. A warning is printed when the new EXE reports another shape.
+
 .EXAMPLE
     .\scripts\New-AiosDatabasePatch.ps1 `
       -PreviousExe .\releases\ams-local-0.1.21\aios-database.exe
@@ -106,6 +113,25 @@ function Get-TargetDirectory([string]$Root) {
     }
 }
 
+# 与 build.rs 缺省同形：<版本>+g<提交 12 位>.<构建 Unix 秒>[.dirty]，dirty 不算未跟踪文件。
+function Get-DefaultBuildId([string]$Root, [string]$Version, [long]$Epoch) {
+    $savedPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $commit = ((& git -C $Root rev-parse --short=12 HEAD 2>$null) -join '').Trim()
+        $commitExit = $LASTEXITCODE
+        $status = @(& git -C $Root status --porcelain --untracked-files=no 2>$null)
+        $statusExit = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $savedPreference
+    }
+    if ($commitExit -ne 0 -or -not $commit) { throw '无法读取 git 提交，不能生成可追溯的构建号' }
+    if ($statusExit -ne 0) { throw '无法读取 git 工作树状态，不能判断构建是否 dirty' }
+    $dirtySuffix = if ($status.Count -gt 0) { '.dirty' } else { '' }
+    return "$Version+g$commit.$Epoch$dirtySuffix"
+}
+
 function ConvertTo-FileToken([string]$Value) {
     $token = ($Value -replace '[^A-Za-z0-9._-]', '_').Trim('_')
     if ($token.Length -gt 64) { $token = $token.Substring(0, 64) }
@@ -136,12 +162,15 @@ try {
             '(?m)^\s*version\s*=\s*"([^"]+)"'
         ).Groups[1].Value
         if (-not $cargoVersion) { throw 'Cargo.toml 中没有读到 aios-database 版本' }
+        $buildEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
         if (-not $BuildId) {
-            $BuildId = "$cargoVersion+patch.$((Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss'))"
+            $BuildId = Get-DefaultBuildId $RepoRoot $cargoVersion $buildEpoch
         }
         $previousBuildId = $env:AIOS_BUILD_ID
+        $previousBuildEpoch = $env:AIOS_BUILD_EPOCH
         try {
             $env:AIOS_BUILD_ID = $BuildId
+            $env:AIOS_BUILD_EPOCH = [string]$buildEpoch
             Push-Location $RepoRoot
             try {
                 & cargo build --release --locked --features http_api --bin aios-database
@@ -154,12 +183,17 @@ try {
         finally {
             if ($null -eq $previousBuildId) { Remove-Item Env:AIOS_BUILD_ID -ErrorAction SilentlyContinue }
             else { $env:AIOS_BUILD_ID = $previousBuildId }
+            if ($null -eq $previousBuildEpoch) { Remove-Item Env:AIOS_BUILD_EPOCH -ErrorAction SilentlyContinue }
+            else { $env:AIOS_BUILD_EPOCH = $previousBuildEpoch }
         }
         $targetDir = Get-TargetDirectory $RepoRoot
         $NewExe = Join-Path $targetDir 'release\aios-database.exe'
     }
     $NewExe = Resolve-ExistingFile $NewExe '新版 aios-database.exe'
     $newInfo = Get-AiosBuildInfo $NewExe
+    if ($newInfo.build_id -notmatch '^\d+\.\d+\.\d+\+g[0-9a-f]+(\.[0-9]+)*(\.dirty)?$') {
+        Write-Warning "新版构建号 $($newInfo.build_id) 不是 <版本>+g<提交>.<Unix秒>[.dirty] 形状：打完补丁后部署面板认不出这个后端（对比本地包显示「未识别版本号」，路径对比与线上版本显示「未知版本」）"
+    }
 
     $oldHash = (Get-FileHash -LiteralPath $PreviousExe -Algorithm SHA256).Hash.ToLowerInvariant()
     $newHash = (Get-FileHash -LiteralPath $NewExe -Algorithm SHA256).Hash.ToLowerInvariant()

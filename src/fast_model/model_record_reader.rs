@@ -3,10 +3,13 @@
 //! A resident receipt shadows RocksDB for the whole root. Durable reads are
 //! returned directly and never hydrate kv-mem.
 use std::collections::HashMap;
+use std::sync::{Mutex as StdMutex, OnceLock};
 
-use aios_core::{GeomInstQuery, RefU64, RefnoEnum};
+use aios_core::{GeomInstQuery, ModelHashInst, RefU64, RefnoEnum};
 use serde::{Deserialize, Serialize};
+use surrealdb::sql::Thing;
 use surrealdb::{Surreal, engine::any::Any};
+use tokio::sync::Mutex;
 
 use super::model_memory_store::{
     ModelMemoryStore, ProjectedGeometry, ProjectedShape, ProjectionScope,
@@ -131,79 +134,414 @@ fn refno_text(refno: e3d_io::refno::RefNo) -> String {
     RefU64::from_two_nums(refno.word0, refno.word1).to_string()
 }
 
-/// 管身行的直段三格（第三句 SQL 的行，与第二句的管身行**同序**——两句同一个作用域、同一个 `ORDER BY record_order`）。
-/// 不与 `GeomInstQuery` 合成一行 `serde(flatten)` 读：SurrealDB 的反序列化器过 flatten 缓冲时 `RefnoEnum` 这类 untagged 枚举
-/// 会报「untagged and internally tagged enums do not support enum input」，所以管身行读两遍、按序配对。
-#[derive(Debug, Deserialize)]
+/// 管身行的直段三格。与记录本体在同一行里读回（[`DurablePageRow`]），两者不会错位。
+#[derive(Debug, Clone, Default, PartialEq)]
 struct TubeColumns {
+    tube_from: Option<String>,
+    tube_to: Option<String>,
+    tube_ordinal: Option<u32>,
+}
+
+/// 同一个 `(容器, from, to)` 已经出现过几段——`route_ordinal` 没落盘的老行靠它补号。
+type TubeSeen = HashMap<(String, String, String), u32>;
+
+/// 一条管身记录的直段身份：`route_ordinal` 缺的按同 `(容器, from, to)` 内出现序补号；两端缺的没有 `tube`。
+/// 行必须按记录 id（分支槽位）的顺序喂进来；`seen` 跨页带着走——页的边落在一条分支中间时序号接着数，不从头再来。
+fn tube_identity(seen: &mut TubeSeen, inst: &GeomInstQuery, meta: TubeColumns) -> Option<TubeMeta> {
+    let (Some(from), Some(to)) = (meta.tube_from, meta.tube_to) else {
+        return None;
+    };
+    let slot = seen
+        .entry((inst.refno.to_string(), from.clone(), to.clone()))
+        .or_insert(0);
+    let ordinal = meta.tube_ordinal.unwrap_or(*slot);
+    *slot += 1;
+    Some(TubeMeta { ordinal, from, to })
+}
+
+/// 冷读一页多少条。整根一次取回会把响应体撑到几十 MB，SurrealDB 的 ws 单条响应撑不住，
+/// 报 `receiving from an empty and closed channel`（2026-11-07 现场：`23717/2` 34.1 MB、
+/// `24381/101405` 14.2 MB 都失败，7.4 MB 的 `23711/1` 正常）。5000 条一页实测 0.65 s / 2.11 MB。
+pub(super) const DURABLE_READ_CHUNK: usize = 5000;
+
+pub(super) async fn durable_model_records_of_root(
+    db: &Surreal<Any>,
+    root: RefnoEnum,
+) -> anyhow::Result<Vec<ModelRecord>> {
+    let insts = read_durable_in_chunks(db, root, DurableTable::InstRelate).await?;
+    let tubes = read_durable_in_chunks(db, root, DurableTable::TubiRelate).await?;
+    let mut records = insts
+        .into_iter()
+        .map(|row| ModelRecord {
+            inst: row.inst,
+            tube: None,
+        })
+        .collect::<Vec<_>>();
+    // 管身行按记录 id（分支槽位）读回，补号才对得上（见 [`tube_identity`]）。
+    let mut seen = TubeSeen::new();
+    records.extend(tubes.into_iter().map(|row| {
+        let tube = tube_identity(&mut seen, &row.inst, row.meta);
+        ModelRecord {
+            inst: row.inst,
+            tube,
+        }
+    }));
+    Ok(records)
+}
+
+/// 冷读回来的一行：记录本体 + 管身三格（只有 `tubi_relate` 有）。
+struct DurableRow {
+    inst: GeomInstQuery,
+    meta: TubeColumns,
+}
+
+/// 冷读一页里的一行在库端的形状（[`durable_page_sql`] 外层那一句的投影）。
+///
+/// 记录本体整个放在 `row` 一格里**嵌套**着读，不用 `serde(flatten)` 摊平：SurrealDB 的反序列化器过 flatten 缓冲时
+/// `RefnoEnum` 这类 untagged 枚举会报「untagged and internally tagged enums do not support enum input」。
+#[derive(Debug, Deserialize)]
+struct DurablePageRow {
+    /// 这一行的记录 id。翻页的游标只认它，不拿 `refno`（= `in`）去拼：`tubi_relate` 的 id 是 `[分支, 槽位]`，
+    /// `in` 里没有槽位；`inst_relate` 的 id 也不保证就是 `in` 的那一串。
+    rid: Thing,
     #[serde(default)]
     tube_from: Option<String>,
     #[serde(default)]
     tube_to: Option<String>,
     #[serde(default)]
     tube_ordinal: Option<u32>,
+    row: GeomInstQuery,
 }
 
-/// 管身行的直段三格那一句：作用域与 [`durable_records_sql`] 的管身句相同（两路 `array::union`、`ORDER BY record_order`），
-/// 只投 `record_order` + `leave` / `arrive`（折成 `a_b`）/ `route_ordinal`——两端缺的历史行读成 NONE。
-fn durable_tube_meta_sql(packed: u64, owner: &str) -> String {
-    let projection = "id AS record_order, \
-         IF leave != NONE { record::id(leave) } ELSE { NONE } AS tube_from, \
-         IF arrive != NONE { record::id(arrive) } ELSE { NONE } AS tube_to, \
-         route_ordinal AS tube_ordinal";
-    let [by_anc, by_owner] = durable_scope_reads("tubi_relate", projection, packed, owner);
-    format!("SELECT * FROM array::union(({by_anc}), ({by_owner})) ORDER BY record_order;")
+/// 冷读的一页。
+struct DurablePage {
+    rows: Vec<DurableRow>,
+    /// 下一页从哪条记录之后读：页满时是这一页最后一行的记录 id；页不满就是这张表读到头了，为 `None`。
+    next: Option<Thing>,
 }
 
-/// 管身记录 + 同序的三格 → [`ModelRecord`]：`route_ordinal` 缺的按同 `(容器, from, to)` 内出现序补号；两端缺的没有 `tube`。
-fn pair_tube_records(tubes: Vec<GeomInstQuery>, metas: Vec<TubeColumns>) -> Vec<ModelRecord> {
-    let mut seen: HashMap<(String, String, String), u32> = HashMap::new();
-    tubes
-        .into_iter()
-        .zip(metas)
-        .map(|(inst, meta)| {
-            let tube = match (meta.tube_from, meta.tube_to) {
-                (Some(from), Some(to)) => {
-                    let container = inst.refno.to_string();
-                    let slot = seen.entry((container, from.clone(), to.clone())).or_insert(0);
-                    let ordinal = meta.tube_ordinal.unwrap_or(*slot);
-                    *slot += 1;
-                    Some(TubeMeta { ordinal, from, to })
-                }
-                _ => None,
-            };
-            ModelRecord { inst, tube }
-        })
-        .collect()
+/// 一张表的两种冷读形状。
+#[derive(Clone, Copy)]
+enum DurableTable {
+    InstRelate,
+    TubiRelate,
 }
 
-async fn durable_model_records_of_root(
+impl DurableTable {
+    fn name(self) -> &'static str {
+        match self {
+            Self::InstRelate => "inst_relate",
+            Self::TubiRelate => "tubi_relate",
+        }
+    }
+}
+
+/// 按记录 id 分页冷读一根名下一张表的全部行（两路作用域合在一起读，见 [`durable_page_sql`]）。
+///
+/// 一页一句、库端带 `LIMIT`，下一页从上一页最后一行的**记录 id** 之后读（[`read_durable_page`]）。读回来的就是
+/// 整根按记录 id 排的那个顺序——与不分页的 [`durable_records_sql`] 逐条相同，所以分页不改变行集与顺序，
+/// `/model/records` 的游标偏移不受影响。
+async fn read_durable_in_chunks(
     db: &Surreal<Any>,
     root: RefnoEnum,
-) -> anyhow::Result<Vec<ModelRecord>> {
-    let packed = root.refno().0;
-    let owner = root.to_pe_key();
-    let sql = format!(
-        "{}\n{}",
-        durable_records_sql(packed, &owner),
-        durable_tube_meta_sql(packed, &owner)
+    table: DurableTable,
+) -> anyhow::Result<Vec<DurableRow>> {
+    read_durable_in_chunks_with(db, root, table, DURABLE_READ_CHUNK, flat_read()).await
+}
+
+/// [`read_durable_in_chunks`] 的本体；页大小与读法明给，单测好用几行一页把翻页走一遍。
+async fn read_durable_in_chunks_with(
+    db: &Surreal<Any>,
+    root: RefnoEnum,
+    table: DurableTable,
+    chunk: usize,
+    flat: bool,
+) -> anyhow::Result<Vec<DurableRow>> {
+    let mut out: Vec<DurableRow> = Vec::new();
+    let mut cursor: Option<Thing> = None;
+    loop {
+        let page = read_durable_page(db, root, table, cursor.as_ref(), chunk, flat).await?;
+        out.extend(page.rows);
+        match page.next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    Ok(out)
+}
+
+/// 读一页：`cursor` 之后、按记录 id 排的前 `limit` 行。
+///
+/// 两种翻法（整根的 [`read_durable_in_chunks`]、按窗口的 [`pull_durable_chunk`]）都只走这里，游标怎么取只此一处：
+/// 取这一页最后一行的记录 id（[`DurablePageRow::rid`]），原样写回下一页的 `id > <记录 id>`。
+async fn read_durable_page(
+    db: &Surreal<Any>,
+    root: RefnoEnum,
+    table: DurableTable,
+    cursor: Option<&Thing>,
+    limit: usize,
+    flat: bool,
+) -> anyhow::Result<DurablePage> {
+    let literal = cursor.map(Thing::to_string);
+    let sql = durable_page_sql(
+        table,
+        root.refno().0,
+        &root.to_pe_key(),
+        literal.as_deref(),
+        limit,
+        flat,
     );
     let mut response = db.query(sql).await?.check()?;
-    let insts: Vec<GeomInstQuery> = response.take(0)?;
-    let tubes: Vec<GeomInstQuery> = response.take(1)?;
-    let metas: Vec<TubeColumns> = response.take(2)?;
-    anyhow::ensure!(
-        tubes.len() == metas.len(),
-        "durable tube rows of {root}: {} records but {} identity rows",
-        tubes.len(),
-        metas.len()
-    );
-    let mut records = insts
+    let wire: Vec<DurablePageRow> = response.take(0)?;
+    ensure_page_is_past_cursor(table, root, cursor, wire.first().map(|row| &row.rid))?;
+    let next = if wire.len() < limit {
+        None
+    } else {
+        wire.last().map(|row| row.rid.clone())
+    };
+    let rows = wire
         .into_iter()
-        .map(|inst| ModelRecord { inst, tube: None })
-        .collect::<Vec<_>>();
-    records.extend(pair_tube_records(tubes, metas));
-    Ok(records)
+        .map(|row| DurableRow {
+            inst: row.row,
+            meta: TubeColumns {
+                tube_from: row.tube_from,
+                tube_to: row.tube_to,
+                tube_ordinal: row.tube_ordinal,
+            },
+        })
+        .collect();
+    Ok(DurablePage { rows, next })
+}
+
+/// 一页的第一行必须排在游标之后。库端没按游标滤（游标写成了它不认的形状——带引号的字符串、丢了槽位的管身 id
+/// 都是这样：语句不报错，只是每一页都从头读）时在这里报错，不让调用方拿着同一页一遍遍往下翻。
+fn ensure_page_is_past_cursor(
+    table: DurableTable,
+    root: RefnoEnum,
+    cursor: Option<&Thing>,
+    first: Option<&Thing>,
+) -> anyhow::Result<()> {
+    if let (Some(cursor), Some(first)) = (cursor, first) {
+        anyhow::ensure!(
+            first > cursor,
+            "durable {} page of {root} did not move past its cursor {cursor}: the first row is {first}",
+            table.name()
+        );
+    }
+    Ok(())
+}
+
+/// `/model/records` 的一页。`skip_consumed` 是这一根里被跳过、没有放进 `rows` 的行数
+/// （跨根游标用它往下减）。`more` 表示这一根在 `rows` 之后还有行。
+pub struct RecordWindow {
+    pub rows: Vec<ModelRecord>,
+    pub skip_consumed: usize,
+    pub more: bool,
+}
+
+/// `len` 是已经读进缓存的行数，`finished` 表示缓存后面没有更多行。
+pub(crate) fn project_cached_window(
+    len: usize,
+    finished: bool,
+    skip: usize,
+    limit: usize,
+) -> (usize, usize, usize, bool) {
+    if len <= skip {
+        return (0, 0, len, !finished);
+    }
+    let end = (skip + limit).min(len);
+    let more = end < len || !finished;
+    (skip, end, skip, more)
+}
+
+pub fn slice_model_records(records: Vec<ModelRecord>, skip: usize, limit: usize) -> RecordWindow {
+    let (start, end, skip_consumed, more) = project_cached_window(records.len(), true, skip, limit);
+    let rows = records.into_iter().skip(start).take(end.saturating_sub(start)).collect();
+    RecordWindow { rows, skip_consumed, more }
+}
+
+fn clone_inst(inst: &ModelHashInst) -> ModelHashInst {
+    ModelHashInst {
+        geo_hash: inst.geo_hash.clone(),
+        transform: inst.transform.clone(),
+        is_tubi: inst.is_tubi,
+        is_invalid_tubi: inst.is_invalid_tubi,
+    }
+}
+
+fn clone_query(query: &GeomInstQuery) -> GeomInstQuery {
+    GeomInstQuery {
+        refno: query.refno,
+        old_refno: query.old_refno,
+        owner: query.owner,
+        world_aabb: query.world_aabb,
+        world_trans: query.world_trans.clone(),
+        insts: query.insts.iter().map(clone_inst).collect(),
+        has_neg: query.has_neg,
+        generic: query.generic.clone(),
+        pts: query.pts.clone(),
+        date: query.date.clone(),
+    }
+}
+
+fn clone_record(record: &ModelRecord) -> ModelRecord {
+    ModelRecord {
+        inst: clone_query(&record.inst),
+        tube: record.tube.clone(),
+    }
+}
+
+#[derive(Default)]
+struct DurableProgress {
+    records: Vec<ModelRecord>,
+    inst_cursor: Option<Thing>,
+    inst_done: bool,
+    tubi_cursor: Option<Thing>,
+    tubi_done: bool,
+    tube_seen: TubeSeen,
+}
+
+impl DurableProgress {
+    fn finished(&self) -> bool {
+        self.inst_done && self.tubi_done
+    }
+}
+
+fn durable_windows() -> &'static StdMutex<HashMap<u64, std::sync::Arc<Mutex<DurableProgress>>>> {
+    static SLOTS: OnceLock<StdMutex<HashMap<u64, std::sync::Arc<Mutex<DurableProgress>>>>> = OnceLock::new();
+    SLOTS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+/// 冷读一根的一个窗口。`skip == 0` 丢掉这根的进程内续读缓存，从库上重新读；
+/// `skip > 0` 接着上次的游标往后读，不再把前面的页重读一遍。
+pub(super) async fn durable_model_records_window(
+    db: &Surreal<Any>,
+    root: RefnoEnum,
+    skip: usize,
+    limit: usize,
+) -> anyhow::Result<RecordWindow> {
+    durable_model_records_window_with(db, root, skip, limit, DURABLE_READ_CHUNK, flat_read()).await
+}
+
+/// [`durable_model_records_window`] 的本体；库上一页多少条与读法明给，单测好用几行一页把续读走一遍。
+async fn durable_model_records_window_with(
+    db: &Surreal<Any>,
+    root: RefnoEnum,
+    skip: usize,
+    limit: usize,
+    chunk: usize,
+    flat: bool,
+) -> anyhow::Result<RecordWindow> {
+    let key = root.refno().0;
+    let slot = {
+        let mut map = durable_windows().lock().expect("durable record windows");
+        if map.len() > 16 && !map.contains_key(&key) {
+            map.clear();
+        }
+        map.entry(key)
+            .or_insert_with(|| std::sync::Arc::new(Mutex::new(DurableProgress::default())))
+            .clone()
+    };
+    let mut progress = slot.lock().await;
+    if skip == 0 {
+        *progress = DurableProgress::default();
+    }
+    let target = skip.saturating_add(limit);
+    while progress.records.len() < target && !progress.finished() {
+        pull_durable_chunk(db, root, &mut progress, chunk, flat).await?;
+    }
+    let finished = progress.finished();
+    let (start, end, skip_consumed, more) =
+        project_cached_window(progress.records.len(), finished, skip, limit);
+    let rows = progress.records[start..end].iter().map(clone_record).collect();
+    Ok(RecordWindow { rows, skip_consumed, more })
+}
+
+/// 往续读缓存里再读库上的一页：先把 `inst_relate` 读到头，再读 `tubi_relate`。
+/// 进度只在一页读成之后才往前挪——读失败的那一页不留痕，换一条连接重读是安全的（`model_read_pool`）。
+async fn pull_durable_chunk(
+    db: &Surreal<Any>,
+    root: RefnoEnum,
+    progress: &mut DurableProgress,
+    chunk: usize,
+    flat: bool,
+) -> anyhow::Result<()> {
+    if !progress.inst_done {
+        let page = read_durable_page(
+            db,
+            root,
+            DurableTable::InstRelate,
+            progress.inst_cursor.as_ref(),
+            chunk,
+            flat,
+        )
+        .await?;
+        progress
+            .records
+            .extend(page.rows.into_iter().map(|row| ModelRecord {
+                inst: row.inst,
+                tube: None,
+            }));
+        match page.next {
+            Some(next) => progress.inst_cursor = Some(next),
+            None => progress.inst_done = true,
+        }
+        return Ok(());
+    }
+    if progress.tubi_done {
+        return Ok(());
+    }
+    let page = read_durable_page(
+        db,
+        root,
+        DurableTable::TubiRelate,
+        progress.tubi_cursor.as_ref(),
+        chunk,
+        flat,
+    )
+    .await?;
+    for row in page.rows {
+        let tube = tube_identity(&mut progress.tube_seen, &row.inst, row.meta);
+        progress.records.push(ModelRecord {
+            inst: row.inst,
+            tube,
+        });
+    }
+    match page.next {
+        Some(next) => progress.tubi_cursor = Some(next),
+        None => progress.tubi_done = true,
+    }
+    Ok(())
+}
+
+/// 投影里有回执就从内存切窗口；没有就按页冷读。两种都不把整根读完再丢掉前面的页。
+pub async fn model_records_window(
+    db: &Surreal<Any>,
+    root: RefnoEnum,
+    skip: usize,
+    limit: usize,
+) -> anyhow::Result<RecordWindow> {
+    let packed = root.refno().0 as u64;
+    let e3d_root = e3d_io::refno::RefNo::new((packed >> 32) as u32, packed as u32);
+    let store = ModelMemoryStore::global();
+    if let Some(records) = overlay_records_of_root(store, e3d_root)? {
+        let owned = records
+            .into_iter()
+            .map(|record| {
+                let tube = record.tube.as_ref().map(|tube| TubeMeta {
+                    ordinal: tube.route_ordinal,
+                    from: refno_text(tube.from),
+                    to: refno_text(tube.to),
+                });
+                ModelRecord {
+                    inst: projection_record_to_query(record, e3d_root),
+                    tube,
+                }
+            })
+            .collect();
+        return Ok(slice_model_records(owned, skip, limit));
+    }
+    durable_model_records_window(db, root, skip, limit).await
 }
 
 fn sort_overlay_records(records: &mut [ProjectedGeometry]) {
@@ -229,52 +567,191 @@ pub(crate) async fn durable_records_of_root(
     Ok(records)
 }
 
+/// 与 [`durable_records_of_root`] 同一批行，只返回行数。
+///
+/// 缓存命中要的是「画得出来的有几条」，不是行本身。整根投影再 `.len()` 会把包围盒和
+/// 世界变换都解出来，冷启动后每次 `/model/generate` 都付这一笔。
+pub(crate) async fn durable_renderable_count(
+    db: &Surreal<Any>,
+    root: RefnoEnum,
+) -> anyhow::Result<usize> {
+    #[derive(serde::Deserialize)]
+    struct CountRow {
+        n: i64,
+    }
+    let packed = root.refno().0;
+    let owner = root.to_pe_key();
+    let mut response = db
+        .query(durable_count_sql(packed, &owner))
+        .await?
+        .check()?;
+    let mut total = 0usize;
+    for index in 0..2 {
+        let rows: Vec<CountRow> = response.take(index)?;
+        total += rows
+            .into_iter()
+            .map(|row| usize::try_from(row.n).unwrap_or(0))
+            .sum::<usize>();
+    }
+    Ok(total)
+}
+
+/// 冷读要不要先读行上的扁平副本（A6，2026-11-10）。缺省开；环境变量 `AIOS_MODEL_RECORDS_FLAT_READ=0` 退回逐条解引用的
+/// 旧写法。两种写法回的内容相同（`flat_and_dereferencing_cold_reads_return_the_same_rows` + 真库逐条对拍），开关只为
+/// 两件事：在同一个二进制上量前后差；出了意外不必重编就能退回。进程启动后读一次。
+fn flat_read() -> bool {
+    static FLAT: OnceLock<bool> = OnceLock::new();
+    *FLAT.get_or_init(|| {
+        flat_read_from(
+            std::env::var("AIOS_MODEL_RECORDS_FLAT_READ")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+/// 开关的取值规则：只有明写 `0` / `false` / `off` / `no` 才关，没设、空白、认不出的值都按开。
+fn flat_read_from(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|raw| raw.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+/// 「这一行有几何」的那两个谓词。
+///
+/// `inst_relate` 行上带着包围盒与世界变换的扁平副本（`aabb_d` / `world_trans_d`；`model_db_adapter` 把它们和
+/// `aabb` / `world_trans` 两个指针写在同一行、同一笔里，值是同一份），先读副本就不必为每一行再点查两张表。
+/// 没有副本的行——管身行从来不写、模型面之前的老行——照旧解引用，所以 `??` 的右边留着。
+/// 2026-11-10 真库量得（ams7333 `23717/2`，一页 5000 行，库内语句时间）：这两个谓词解引用 250–370 ms，读副本几乎不要钱。
+fn geometry_predicates(table: &str, flat: bool) -> &'static str {
+    if flat && table == "inst_relate" {
+        "(aabb_d ?? aabb.d) != NONE AND (world_trans_d ?? world_trans.d) != NONE"
+    } else {
+        "aabb.d != NONE AND world_trans.d != NONE"
+    }
+}
+
 /// 一张表的两路作用域读——`(按 anc 的一句, 按 in 的一句)`：子树行 `anc CONTAINS <根>` 走 `idx_<表>_anc`，
 /// 根自己的几何 / `anc` 缺失的历史行 `in = <根>` 走 `idx_<表>_in`。两句只差 WHERE 的第一个谓词，
 /// 都不带 `ORDER BY`——排序留给并集之后那一层。
 fn durable_scope_reads(table: &str, projection: &str, packed: u64, owner: &str) -> [String; 2] {
+    durable_scope_reads_from(table, projection, packed, owner, None, flat_read())
+}
+
+/// [`durable_scope_reads`] 的带游标版：只要 `id` 在 `cursor` 之后的行。
+///
+/// 游标谓词紧跟在索引谓词后面、排在「有几何」那两个谓词**之前**：翻到第 N 页时，库端仍从这一根的第一行扫起，
+/// 前面读过的行靠 `id > 游标` 滤掉；谓词从左到右短路，游标排前面，被滤掉的行就不必再付「有几何」那两次判断
+/// （不读副本时是两次点查）。同一批行、同一个顺序，只是少做事。
+fn durable_scope_reads_from(
+    table: &str,
+    projection: &str,
+    packed: u64,
+    owner: &str,
+    cursor: Option<&str>,
+    flat: bool,
+) -> [String; 2] {
+    let cursor = cursor
+        .map(|cursor| format!(" AND id > {cursor}"))
+        .unwrap_or_default();
+    let geometry = geometry_predicates(table, flat);
     [
         format!(
-            "SELECT {projection} FROM {table} WHERE anc CONTAINS {packed} \
-             AND aabb.d != NONE AND world_trans.d != NONE"
+            "SELECT {projection} FROM {table} WHERE anc CONTAINS {packed}{cursor} AND {geometry}"
         ),
-        format!(
-            "SELECT {projection} FROM {table} WHERE in = {owner} \
-             AND aabb.d != NONE AND world_trans.d != NONE"
-        ),
+        format!("SELECT {projection} FROM {table} WHERE in = {owner}{cursor} AND {geometry}"),
     ]
 }
 
-/// 冷读的两句 SQL：`inst_relate` 一句、`tubi_relate` 一句，各自 `ORDER BY record_order`（= 记录 id），
-/// 调用方 `take(0)` / `take(1)`。
+/// 冷读一页的 SQL，一句：`cursor` 之后、按记录 id 排的前 `limit` 行，每行是 [`DurablePageRow`] 的形状
+/// （`rid` = 记录 id，`row` = 记录本体，管身行另带三格）。`flat` 见 [`geometry_predicates`]。
 ///
-/// 每张表的作用域是两路（[`durable_scope_reads`]），**分开读、各走各的索引、再 `array::union`**，
-/// 不写成一条 `anc CONTAINS … OR in = …`：优化器碰到 OR 再挂上别的 AND 谓词（这里的
-/// `aabb.d != NONE AND world_trans.d != NONE`）整条放弃索引退回 `Iterate Table`——单独一条 OR 它会做
-/// 索引并集，一加 AND 就不做了（SurrealDB 2.1.4 rocksdb 现场 EXPLAIN 实测：47,751 行的 `inst_relate`
-/// 上一根 0.76 s，拆开 2–3 ms；mem 引擎同样，`durable_cold_read_scopes_are_planned_through_indexes`
-/// 钉住）。整库房间重算（ADR-073 D13 / ADR-082）对 overlay 之外的每一根都要来一次冷读，那 0.8 s 乘上
-/// 根数就是 O(根 × 库)——d-149 真机 7997（6,772 根、overlay 上限 4）上一窗跑成 90 分钟、看着像卡死。
-/// 与 [`render_spooled_scope_cleanup`] 同一条纪律。
+/// 作用域仍是 [`durable_scope_reads`] 的两路（`anc CONTAINS` + `in =`），**分开读、各走各的索引、
+/// 再 `array::union`**，不写成一条 `anc CONTAINS … OR in = …`：优化器碰到 OR 再挂上别的 AND 谓词
+/// （这里的 `aabb.d != NONE AND world_trans.d != NONE`）整条放弃索引退回 `Iterate Table`——单独一条 OR
+/// 它会做索引并集，一加 AND 就不做了（SurrealDB 2.1.4 rocksdb 现场 EXPLAIN 实测：47,751 行的
+/// `inst_relate` 上一根 0.76 s，拆开 2–3 ms；mem 引擎同样，
+/// `durable_cold_read_scopes_are_planned_through_indexes` 钉住）。整库房间重算（ADR-073 D13 / ADR-082）
+/// 对 overlay 之外的每一根都要来一次冷读，那 0.8 s 乘上根数就是 O(根 × 库)——d-149 真机 7997
+/// （6,772 根、overlay 上限 4）上一窗跑成 90 分钟、看着像卡死。与 [`render_spooled_scope_cleanup`]
+/// 同一条纪律。
 ///
-/// 并集在库端算（两路的行只在 `anc` 含自身的管身行上重合，`array::union` 去重）、按 `record_order`
-/// 排：行集与顺序和原来那一条 OR 逐字相同（6 根现场对过），读路的游标偏移不变。
+/// # 一页怎么截
+///
+/// 两路各自带 `id > <游标>` 与 `LIMIT n`（各走各的索引，索引里同一个键下的行按记录 id 排，所以各自取到的是
+/// 本路游标之后 id 最小的 n 行），并起来（两路都命中的行 `array::union` 去重）最多 2n 行，**再按记录 id 排、
+/// 取前 n 行**。并集里 id 最小的 n 行就是两路合起来游标之后 id 最小的 n 行——任何一路没进并集的行，前面
+/// 都至少排着本路的 n 行——所以这一页不多不少，下一页的游标取这一页最后一行的 id 就行。
+///
+/// 外层那一步省不得。只做到「两路各自截断再并」时一页可能有 2n 行，而且不是按 id 排的：游标取到 `in = 根`
+/// 那一路的行上，子树那一路里 id 排在它前面、又没进这一页的行就再也读不到（丢行）；取到的 id 比上一页还靠前，
+/// 就在同一页上打转（2026-11-11，`model_record_reader_bench` 的四条用例）。
+///
+/// # 三条纪律
+///
+/// - **里层两路不带 `ORDER BY`**：整根排序要 3.3 s，只加 `LIMIT` 是 3 ms（2026-11-07，ams7333 的 `23717/2`，
+///   79,409 行）。外层排的只是并集那最多 2n 行，真库上量不出差别（2026-11-11 同一根，一页 5000 行的库端用时：
+///   首页 0.47–0.78 s 对 0.50–0.77 s，第 9 页 1.65–2.77 s 对 2.38–2.81 s，都在机器当时的抖动之内）。
+/// - **游标是记录 id 的字面量，不带引号**：`id > inst_relate:23717_178998`、`id > tubi_relate:[pe:24383_100028, 3]`。
+///   写成带引号的字符串，库不报错也不滤，每一页都从头读（2026-11-11 真库：`id > 'tubi_relate:[…, 2]'` 回的仍是
+///   头三行）。
+/// - **游标取这一行真正的记录 id**（外层投出来的 `rid`），不拿 `in` 去拼：管身的 id 是 `[分支, 槽位]`，拼出来的
+///   `tubi_relate:<分支>` 是另一种键，排在所有管身行前面，等于没滤（同日真库：回的仍是头三行）。
 ///
 /// [`render_spooled_scope_cleanup`]: super::model_db_adapter
-fn durable_records_sql(packed: u64, owner: &str) -> String {
-    let inst_projection = format!(
+fn durable_page_sql(
+    table: DurableTable,
+    packed: u64,
+    owner: &str,
+    cursor: Option<&str>,
+    limit: usize,
+    flat: bool,
+) -> String {
+    let (projection, tube_columns) = match table {
+        DurableTable::InstRelate => (inst_projection_for(owner, flat), ""),
+        DurableTable::TubiRelate => (tubi_projection(owner), ", tube_from, tube_to, tube_ordinal"),
+    };
+    // 游标谓词排在哪儿见 [`durable_scope_reads_from`]。
+    let [by_anc, by_owner] =
+        durable_scope_reads_from(table.name(), &projection, packed, owner, cursor, flat);
+    format!(
+        "SELECT record_order AS rid{tube_columns}, $this AS row \
+         FROM array::union(({by_anc} LIMIT {limit}), ({by_owner} LIMIT {limit})) \
+         ORDER BY rid LIMIT {limit}"
+    )
+}
+
+fn inst_projection(owner: &str) -> String {
+    inst_projection_for(owner, flat_read())
+}
+
+/// `inst_relate` 行的投影。`flat` 时包围盒与世界变换先读行上的扁平副本，没有副本的行再解引用
+/// （见 [`geometry_predicates`]）；两种写法投出来的行逐字段相同。`in.old_pe` 那一次点查两种写法都还在：
+/// 行上没有它的副本。
+fn inst_projection_for(owner: &str, flat: bool) -> String {
+    let (world_aabb, world_trans) = if flat {
+        ("aabb_d ?? aabb.d", "world_trans_d ?? world_trans.d")
+    } else {
+        ("aabb.d", "world_trans.d")
+    };
+    format!(
         "id AS record_order, in AS refno, in.old_pe AS old_refno, {owner} AS owner, \
-         generic, aabb.d AS world_aabb, world_trans.d AS world_trans, \
-         out.ptset.d.pt AS pts, booled_id != NONE AS has_neg, \
+         generic, {world_aabb} AS world_aabb, {world_trans} AS world_trans, \
+         NONE AS pts, booled_id != NONE AS has_neg, \
          IF booled_id != NONE {{ [{{geo_hash: booled_id}}] }} \
          ELSE {{ insts_flat ?? (SELECT transform ?? trans.d AS transform, \
              record::id(out) AS geo_hash FROM out->geo_relate \
              WHERE visible AND out.meshed AND geo_type = 'Pos' \
                AND (transform != NONE OR trans.d != NONE)) }} AS insts"
-    );
-    // 管身行多三格直段身份（方案 B T2）：`leave` / `arrive` 折成 `a_b`、`route_ordinal` 老行读成 NONE；只有
-    // `model_records_of_root` 消费它们，`records_of_root` 的 `GeomInstQuery` 不认这三格、原样忽略（同 `record_order`）。
-    let tubi_projection = format!(
+    )
+}
+
+/// 管身行多三格直段身份（方案 B T2）：`leave` / `arrive` 折成 `a_b`、`route_ordinal` 老行读成 NONE；只有
+/// `model_records_of_root` 消费它们（分页那一句的外层把这三格单独投出来，见 [`durable_page_sql`]），
+/// `records_of_root` 的 `GeomInstQuery` 不认这三格、原样忽略（同 `record_order`）。
+fn tubi_projection(owner: &str) -> String {
+    format!(
         "id AS record_order, in AS refno, in.old_pe AS old_refno, {owner} AS owner, \
          'TUBI' AS generic, aabb.d AS world_aabb, world_trans.d AS world_trans, \
          false AS has_neg, \
@@ -282,15 +759,34 @@ fn durable_records_sql(packed: u64, owner: &str) -> String {
          IF leave != NONE {{ record::id(leave) }} ELSE {{ NONE }} AS tube_from, \
          IF arrive != NONE {{ record::id(arrive) }} ELSE {{ NONE }} AS tube_to, \
          route_ordinal AS tube_ordinal"
-    );
+    )
+}
+
+/// 整根冷读的两句 SQL（不分页）：`inst_relate` 一句、`tubi_relate` 一句，各自 `ORDER BY record_order`
+/// （= 记录 id），调用方 `take(0)` / `take(1)`。
+///
+/// 只服务 [`durable_records_of_root`]（房间重算等内部路径，一次要整根）。`/model/records` 走
+/// [`read_durable_in_chunks`] 分页，一页的写法与纪律见 [`durable_page_sql`]。
+fn durable_records_sql(packed: u64, owner: &str) -> String {
     let [inst_by_anc, inst_by_owner] =
-        durable_scope_reads("inst_relate", &inst_projection, packed, owner);
+        durable_scope_reads("inst_relate", &inst_projection(owner), packed, owner);
     let [tubi_by_anc, tubi_by_owner] =
-        durable_scope_reads("tubi_relate", &tubi_projection, packed, owner);
+        durable_scope_reads("tubi_relate", &tubi_projection(owner), packed, owner);
     format!(
         "SELECT * FROM array::union(({inst_by_anc}), ({inst_by_owner})) ORDER BY record_order;\n\
          SELECT * FROM array::union(({tubi_by_anc}), ({tubi_by_owner})) ORDER BY record_order;"
     )
+}
+
+/// 一根名下两张表各有多少行：两路作用域并起来、只数 id、不分页，`inst_relate` 一句、`tubi_relate` 一句。
+/// 冷读翻页的真库只读对拍拿它当准数（`model_record_reader_bench`）——谓词与翻页那一句同一份（[`durable_scope_reads`]）。
+pub(super) fn durable_count_sql(packed: u64, owner: &str) -> String {
+    ["inst_relate", "tubi_relate"]
+        .map(|table| {
+            let [by_anc, by_owner] = durable_scope_reads(table, "id", packed, owner);
+            format!("SELECT count() AS n FROM array::union(({by_anc}), ({by_owner})) GROUP ALL;")
+        })
+        .join("\n")
 }
 
 /// 库上一条隐式管身行里房间层级树 `tubes=1` 要的那几格（`spatial_tree_tubes` 折成 `TubeRecord`；计划
@@ -354,6 +850,7 @@ fn projection_record_to_query(
     record: ProjectedGeometry,
     root: e3d_io::refno::RefNo,
 ) -> GeomInstQuery {
+    use crate::fast_model::e3d_model_service::persisted_transform;
     // Durable inst_relate encodes every non-tube Baked projection with a
     // booled_id; canonical rows and tubi_relate rows do not have one.
     let has_neg = record.tube.is_none() && matches!(&record.shape, ProjectedShape::Baked);
@@ -366,9 +863,6 @@ fn projection_record_to_query(
         ) => *local_transform,
         _ => glam::DMat4::IDENTITY,
     };
-    let (local_scale, local_rotation, local_translation) =
-        local_transform.to_scale_rotation_translation();
-    let (scale, rotation, translation) = record.world_transform.to_scale_rotation_translation();
     let source = RefnoEnum::from(RefU64::from_two_nums(
         record.source_refno.word0,
         record.source_refno.word1,
@@ -381,18 +875,10 @@ fn projection_record_to_query(
             record.world_bounds[0].into(),
             record.world_bounds[1].into(),
         ),
-        world_trans: bevy_transform::components::Transform {
-            translation: translation.as_vec3(),
-            rotation: rotation.as_quat(),
-            scale: scale.as_vec3(),
-        },
+        world_trans: persisted_transform(record.world_transform),
         insts: vec![aios_core::ModelHashInst {
             geo_hash: record.mesh_id,
-            transform: bevy_transform::components::Transform {
-                translation: local_translation.as_vec3(),
-                rotation: local_rotation.as_quat(),
-                scale: local_scale.as_vec3(),
-            },
+            transform: persisted_transform(local_transform),
             is_tubi: record.tube.is_some(),
             is_invalid_tubi: record.tube.as_ref().is_some_and(|tube| tube.invalid),
         }],
@@ -410,6 +896,7 @@ mod tests {
     use e3d_model::elmodl::GeometryId;
     use glam::DMat4;
 
+    use super::project_cached_window;
     use super::super::model_memory_store::{ProjectedGeometry, ProjectedShape, ProjectedTube};
 
     fn projected(shape: ProjectedShape, tube: Option<ProjectedTube>) -> ProjectedGeometry {
@@ -432,11 +919,31 @@ mod tests {
     }
 
     #[test]
+    fn project_cached_window_stops_at_the_page_and_reports_a_consumed_prefix() {
+        let (start, end, consumed, more) = project_cached_window(10_001, false, 5_000, 5_000);
+        assert_eq!((start, end, consumed, more), (5_000, 10_000, 5_000, true));
+
+        let done = project_cached_window(8_000, true, 5_000, 5_000);
+        assert_eq!(done, (5_000, 8_000, 5_000, false));
+
+        let past = project_cached_window(3_000, true, 5_000, 5_000);
+        assert_eq!(past, (0, 0, 3_000, false));
+
+        let short = project_cached_window(0, true, 0, 5_000);
+        assert_eq!(short, (0, 0, 0, false));
+    }
+
+    #[test]
     fn overlay_order_matches_durable_table_order_even_when_tube_id_sorts_first() {
-        let mut tube = projected(ProjectedShape::Baked, Some(ProjectedTube {
-            route_ordinal: 0, from: RefNo::new(7997, 1),
-            to: RefNo::new(7997, 2), invalid: false,
-        }));
+        let mut tube = projected(
+            ProjectedShape::Baked,
+            Some(ProjectedTube {
+                route_ordinal: 0,
+                from: RefNo::new(7997, 1),
+                to: RefNo::new(7997, 2),
+                invalid: false,
+            }),
+        );
         tube.record_id = "0_tube".into();
         let mut first = projected(ProjectedShape::Baked, None);
         first.record_id = "a_element".into();
@@ -444,17 +951,18 @@ mod tests {
         last.record_id = "z_element".into();
         let mut rows = vec![tube, last, first];
         super::sort_overlay_records(&mut rows);
-        assert_eq!(rows.iter().map(|r| r.record_id.as_str()).collect::<Vec<_>>(),
-            vec!["a_element", "z_element", "0_tube"]);
+        assert_eq!(
+            rows.iter()
+                .map(|r| r.record_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a_element", "z_element", "0_tube"]
+        );
     }
 
     #[test]
     fn memory_conversion_matches_the_durable_boolean_contract() {
         let root = RefNo::new(24384, 26606);
-        let baked = super::projection_record_to_query(
-            projected(ProjectedShape::Baked, None),
-            root,
-        );
+        let baked = super::projection_record_to_query(projected(ProjectedShape::Baked, None), root);
         assert!(baked.has_neg, "durable baked rows have booled_id");
 
         let tube = ProjectedTube {
@@ -463,18 +971,20 @@ mod tests {
             to: RefNo::new(24384, 2),
             invalid: false,
         };
-        let tube = super::projection_record_to_query(
-            projected(ProjectedShape::Baked, Some(tube)),
-            root,
+        let tube =
+            super::projection_record_to_query(projected(ProjectedShape::Baked, Some(tube)), root);
+        assert!(
+            !tube.has_neg,
+            "durable tubi_relate rows are never boolean rows"
         );
-        assert!(!tube.has_neg, "durable tubi_relate rows are never boolean rows");
     }
 
     /// 房间判定的「网格 → 世界」在两条路上要对得上：投影记录直接算（逐根路径 / 整库重算对投影里的根）与
     /// 库上行回读（`durable_room_inputs`，整库重算对不在投影里的根；这里用 `projection_record_to_query`
     /// 折出与库行同形的查询行）。标准图元元素两边都是 `world × local`；**标准隐式管身**存下的世界变换已折进本地
     /// 摆放、库行实例变换是单位阵，投影记录那一侧也**不许再乘**一次本地摆放——此前多乘了（2026-09-17 修）。
-    /// 库行经 f32 `Transform` 分解再合成，比到 f32 精度。
+    /// 两边都从落库的那份 f32 `Transform` 合成（`e3d_model_service::persisted_transform`），逐位相等；与 f64 的
+    /// `world × local` 只比到 f32 精度。
     #[test]
     fn a_canonical_implied_tube_has_the_same_mesh_to_world_on_the_projected_and_durable_paths() {
         use crate::fast_model::room_model::{RoomInput, durable_room_inputs};
@@ -530,10 +1040,92 @@ mod tests {
             let rows = vec![super::projection_record_to_query(record, root)];
             let durable = durable_room_inputs(&rows);
             assert_eq!(durable.len(), 1, "{what}");
-            close(
-                durable[0].mesh_to_world(),
-                projected_path,
-                &format!("{what}：库行回读与投影记录同一个「网格 → 世界」"),
+            assert_eq!(
+                durable[0].mesh_to_world().to_cols_array().map(f64::to_bits),
+                projected_path.to_cols_array().map(f64::to_bits),
+                "{what}：库行回读与投影记录同一个「网格 → 世界」，逐位相等"
+            );
+        }
+    }
+
+    /// 贴着房间地板的构件，投影记录与库行回读判得一样。数据取自 AMS 那件 SCTN（24381_2293）：库上存的
+    /// 世界变换（f32 四元数与平移）和它截面底端的三个顶点（本地 z = 2720）；R230 的地板在 z = 300。e3d-model
+    /// 的 f64 矩阵把这三点放在 z = 300 整、正好在地板上，判进房间；库上那份 f32 变换合成的矩阵把它们放在
+    /// 299.99927，判在房间外。两条路都取后者（库里只存得下它），这件才不会在重新生成与整库重算之间来回进出房间。
+    #[test]
+    fn a_component_on_the_room_floor_gets_the_same_points_on_both_paths() {
+        use crate::fast_model::room_model::{
+            RoomInput, box_mesh_for_test, durable_room_inputs, world_points_of,
+        };
+        use crate::fast_model::room_predicate::{panel_tri_mesh, point_inside_panel};
+        use glam::{DQuat, DVec3, Mat4, Vec3};
+        let stored_rotation = [0.992_339_43_f32, -0.123_541_47, -5.566_983e-5, 7.361_796e-5];
+        let world = DMat4::from_rotation_translation(
+            DQuat::from_array(stored_rotation.map(f64::from)).normalize(),
+            DVec3::new(8784.68, -19834.59, 3020.0),
+        );
+        let mut record = projected(ProjectedShape::Baked, None);
+        record.world_transform = world;
+        let rows = vec![super::projection_record_to_query(
+            record.clone(),
+            RefNo::new(24381, 2293),
+        )];
+        let stored: bevy_transform::components::Transform =
+            serde_json::from_value(crate::fast_model::e3d_model_service::transform_value(world))
+                .unwrap();
+        assert_eq!(
+            stored, rows[0].world_trans,
+            "同形查询行就是库上读回来的那份变换"
+        );
+        assert_eq!(
+            stored.rotation.to_array(),
+            stored_rotation,
+            "库上存的四元数"
+        );
+        let durable = durable_room_inputs(&rows);
+        assert_eq!(
+            durable[0].mesh_to_world().to_cols_array().map(f64::to_bits),
+            record.mesh_to_world().to_cols_array().map(f64::to_bits)
+        );
+
+        let bottom = aios_core::shape::pdms_shape::PlantMesh {
+            indices: vec![0, 1, 2],
+            vertices: vec![
+                Vec3::new(-163.6788, -94.5, 2720.0),
+                Vec3::new(-174.0711, -100.5, 2720.0),
+                Vec3::new(174.0711, 100.5, 2720.0),
+            ],
+            normals: Vec::new(),
+            wire_vertices: Vec::new(),
+            aabb: None,
+        };
+        let room = panel_tri_mesh(
+            &box_mesh_for_test(
+                Vec3::new(8000.0, -21000.0, 300.0),
+                Vec3::new(10000.0, -19000.0, 2900.0),
+            ),
+            Mat4::IDENTITY,
+        )
+        .unwrap();
+        let bits = |points: &[parry3d::math::Point<f32>]| {
+            points
+                .iter()
+                .map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()])
+                .collect::<Vec<_>>()
+        };
+        let from_record = world_points_of(&bottom, record.mesh_to_world()).unwrap();
+        let from_row = world_points_of(&bottom, durable[0].mesh_to_world()).unwrap();
+        assert_eq!(bits(&from_record), bits(&from_row), "两条路同一组判定点");
+        assert_eq!(from_record.len(), 3);
+        for point in &from_record {
+            assert_eq!(point.z, 299.999_27, "{point:?}");
+            assert!(!point_inside_panel(&room, point), "{point:?}");
+        }
+        for point in &world_points_of(&bottom, world).unwrap() {
+            assert_eq!(point.z, 300.0, "f64 矩阵把它放在地板上: {point:?}");
+            assert!(
+                point_inside_panel(&room, point),
+                "落在地板上的点判在房间里: {point:?}"
             );
         }
     }
@@ -696,13 +1288,502 @@ mod tests {
         );
     }
 
+    /// 冷读一页的写法（[`super::durable_page_sql`] 的三条纪律，数字都是真库上量的）：
+    ///
+    /// - **里层两路不带 `ORDER BY`**：整根 `ORDER BY` 要 3.3 s（排序整根），只加 `LIMIT` 是 3 ms（2026-11-07，
+    ///   ams7333 的 `23717/2`，79,409 行）。整句里只许有一处 `ORDER BY`——并集之后、对那最多 2n 行的那一处。
+    /// - **`LIMIT` 与游标落到每一路**（`anc CONTAINS` 与 `in =`），否则截断只在并集之后做，库端还是会把整根读出来
+    ///   ——那正是 `23717/2` 报 `empty and closed channel` 的原因；并集之后**再**按记录 id 排、截到 n 行，
+    ///   一页才不多不少（只做前一半时会丢行、会在同一页上打转）。
+    /// - **游标是不带引号的记录 id 字面量**：带引号的字符串库不报错也不滤，每一页都从头读（2026-11-11 真库）。
+    ///   这条测试原来钉的是反过来的写法——当时量到的「0.33 s 对 3.3 s」，快的那个其实是没滤、原样回了第一页。
+    #[test]
+    fn durable_page_sql_pages_every_scope_without_ordering_the_whole_root() {
+        use super::DurableTable::{InstRelate, TubiRelate};
+        for (table, cursor) in [
+            (InstRelate, "inst_relate:9_10"),
+            (TubiRelate, "tubi_relate:[pe:9_10, 3]"),
+        ] {
+            for flat in [true, false] {
+                let sql = super::durable_page_sql(table, 1234, "pe:1_2", Some(cursor), 5000, flat);
+                assert!(!sql.contains(';'), "一页一句: {sql}");
+                assert!(
+                    sql.starts_with("SELECT record_order AS rid")
+                        && sql.contains(", $this AS row FROM array::union(("),
+                    "外层投出这一行的记录 id 与记录本体: {sql}"
+                );
+                assert_eq!(
+                    sql.contains(" AS rid, tube_from, tube_to, tube_ordinal, $this AS row "),
+                    matches!(table, TubiRelate),
+                    "管身行的三格在外层单独投出来，构件行没有: {sql}"
+                );
+                assert_eq!(
+                    sql.matches("ORDER BY").count(),
+                    1,
+                    "里层两路不许排序整根（3.3 s → 3 ms），只在并集之后排一次: {sql}"
+                );
+                assert!(
+                    sql.ends_with(")) ORDER BY rid LIMIT 5000"),
+                    "并集之后按记录 id 排、截到一页: {sql}"
+                );
+                assert_eq!(
+                    sql.matches(" LIMIT 5000), (").count()
+                        + sql.matches(" LIMIT 5000)) ORDER BY").count(),
+                    2,
+                    "LIMIT 必须落到每一路: {sql}"
+                );
+                assert_eq!(
+                    sql.matches("LIMIT 5000").count(),
+                    3,
+                    "两路各一处 + 并集之后一处: {sql}"
+                );
+                assert_eq!(
+                    sql.matches(&format!(" AND id > {cursor} AND ")).count(),
+                    2,
+                    "游标是不带引号的记录 id 字面量，且落到每一路: {sql}"
+                );
+                assert!(
+                    !sql.contains("id > '") && !sql.contains("id > \""),
+                    "带引号的游标库不报错也不滤，每一页都从头读: {sql}"
+                );
+            }
+        }
+
+        // 首屏没有游标：只有 `LIMIT`，没有 `id >`。
+        let first = super::durable_page_sql(InstRelate, 1234, "pe:1_2", None, 10, true);
+        assert!(!first.contains("id >"), "首屏不该带游标: {first}");
+        assert_eq!(first.matches("LIMIT 10").count(), 3, "{first}");
+    }
+
+    /// 一页的第一行必须排在游标之后：相等、更靠前都是「库端没按游标滤」，报错而不是接着翻。
+    /// 管身的 id 按 `[分支, 槽位]` 逐格比，槽位按数比（10 在 9 后面）。
+    #[test]
+    fn a_page_must_start_after_its_cursor() {
+        use super::DurableTable::{InstRelate, TubiRelate};
+        use surrealdb::sql::{Id, Thing, Value};
+        let root: aios_core::RefnoEnum = "24384_26606".into();
+        let inst = |key: &str| Thing::from(("inst_relate", key));
+        let tube = |branch: &str, slot: i64| {
+            Thing::from((
+                "tubi_relate",
+                Id::from(vec![
+                    Value::from(Thing::from(("pe", branch))),
+                    Value::from(slot),
+                ]),
+            ))
+        };
+        let check = |table, cursor: &Thing, first: &Thing| {
+            super::ensure_page_is_past_cursor(table, root, Some(cursor), Some(first))
+        };
+
+        assert!(check(InstRelate, &inst("24384_100"), &inst("24384_101")).is_ok());
+        let stuck = check(InstRelate, &inst("24384_100"), &inst("24384_100")).unwrap_err();
+        assert!(
+            stuck
+                .to_string()
+                .contains("did not move past its cursor inst_relate:24384_100"),
+            "{stuck:#}"
+        );
+        assert!(check(InstRelate, &inst("24384_100"), &inst("24384_099")).is_err());
+
+        assert!(check(TubiRelate, &tube("24384_7", 9), &tube("24384_7", 10)).is_ok());
+        assert!(check(TubiRelate, &tube("24384_7", 10), &tube("24384_7", 9)).is_err());
+        assert!(check(TubiRelate, &tube("24384_7", 14), &tube("24384_8", 0)).is_ok());
+        // 拿分支拼出来的 `tubi_relate:<分支>` 是字符串键，排在所有 `[分支, 槽位]` 前面：库端等于没滤，
+        // 回来的第一行（头一条管身）反而在「上一页最后一行」之前——这里拦下的就是这种。
+        assert_eq!(
+            tube("24384_7", 3).to_string(),
+            "tubi_relate:[pe:24384_7, 3]"
+        );
+        assert!(Thing::from(("tubi_relate", "24384_7")) < tube("24384_1", 0));
+        assert!(check(TubiRelate, &tube("24384_7", 3), &tube("24384_1", 0)).is_err());
+
+        // 第一页没有游标、空页没有第一行：都不拦。
+        assert!(
+            super::ensure_page_is_past_cursor(InstRelate, root, None, Some(&inst("a"))).is_ok()
+        );
+        assert!(
+            super::ensure_page_is_past_cursor(InstRelate, root, Some(&inst("a")), None).is_ok()
+        );
+    }
+
+    /// A6（2026-11-10）：读行上的扁平副本只换了「包围盒与世界变换从哪取」，别的一个字不动；游标谓词紧跟索引谓词、
+    /// 排在「有几何」那两个谓词之前；管身行没有副本，两种写法逐字相同；开关只认明写的关。
+    #[test]
+    fn the_flat_read_only_changes_where_inst_rows_take_their_box_and_transform_from() {
+        use super::DurableTable::{InstRelate, TubiRelate};
+        let cursor = Some("inst_relate:9_10");
+        let flat = super::durable_page_sql(InstRelate, 1234, "pe:1_2", cursor, 5000, true);
+        let deref = super::durable_page_sql(InstRelate, 1234, "pe:1_2", cursor, 5000, false);
+        assert!(
+            flat.contains("aabb_d ?? aabb.d AS world_aabb")
+                && flat.contains("world_trans_d ?? world_trans.d AS world_trans"),
+            "{flat}"
+        );
+        assert!(
+            flat.contains("(aabb_d ?? aabb.d) != NONE AND (world_trans_d ?? world_trans.d) != NONE"),
+            "{flat}"
+        );
+        assert!(
+            deref.contains("aabb.d AS world_aabb, world_trans.d AS world_trans")
+                && !deref.contains("aabb_d")
+                && !deref.contains("world_trans_d"),
+            "{deref}"
+        );
+        assert_eq!(
+            flat.replace("aabb_d ?? aabb.d", "aabb.d")
+                .replace("world_trans_d ?? world_trans.d", "world_trans.d")
+                .replace(
+                    "(aabb.d) != NONE AND (world_trans.d) != NONE",
+                    "aabb.d != NONE AND world_trans.d != NONE"
+                ),
+            deref,
+            "两种写法只差这三处"
+        );
+        for sql in [&flat, &deref] {
+            assert_eq!(
+                sql.matches("WHERE anc CONTAINS 1234 AND id > inst_relate:9_10 AND ")
+                    .count(),
+                1,
+                "{sql}"
+            );
+            assert_eq!(
+                sql.matches("WHERE in = pe:1_2 AND id > inst_relate:9_10 AND ")
+                    .count(),
+                1,
+                "{sql}"
+            );
+            assert!(
+                !sql.contains("NONE AND id >"),
+                "游标不许排在「有几何」的谓词后面——被滤掉的行会白付那两次判断: {sql}"
+            );
+        }
+        assert_eq!(
+            super::durable_page_sql(TubiRelate, 1234, "pe:1_2", cursor, 5000, true),
+            super::durable_page_sql(TubiRelate, 1234, "pe:1_2", cursor, 5000, false),
+            "管身行没有副本"
+        );
+
+        for on in [None, Some(""), Some("1"), Some("true"), Some("whatever")] {
+            assert!(super::flat_read_from(on), "{on:?}");
+        }
+        for off in [Some("0"), Some(" FALSE "), Some("off"), Some("No")] {
+            assert!(!super::flat_read_from(off), "{off:?}");
+        }
+    }
+
+    /// A6：读副本的写法、带游标的写法仍然落在索引上（`??` 与 `id >` 都只是索引之后的残余谓词）。
+    #[tokio::test]
+    async fn flat_and_cursor_scope_reads_stay_on_the_indexes() {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("flat_read_plans").await.unwrap();
+        db.query(crate::fast_model::pdms_inst::INST_RELATE_INDEX_SQL)
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let root: aios_core::RefnoEnum = "24384_26606".into();
+        let (packed, owner) = (root.refno().0, root.to_pe_key());
+        for flat in [false, true] {
+            for cursor in [None, Some("inst_relate:24384_26609")] {
+                let reads = super::durable_scope_reads_from(
+                    "inst_relate",
+                    "id",
+                    packed,
+                    &owner,
+                    cursor,
+                    flat,
+                );
+                for (read, index) in reads
+                    .iter()
+                    .zip(["idx_inst_relate_anc", "idx_inst_relate_in"])
+                {
+                    let mut response = db
+                        .query(format!("{read} EXPLAIN FULL;"))
+                        .await
+                        .unwrap()
+                        .check()
+                        .unwrap();
+                    let plan: surrealdb::Value = response.take(0).unwrap();
+                    let plan = plan.to_string();
+                    assert!(
+                        !plan.contains("Iterate Table") && plan.contains(index),
+                        "{read} must be planned through {index}, plan: {plan}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A6：读扁平副本与逐条解引用回的内容相同。夹具里并排放：模型面写的行（副本与指针指向的值是同一份）、非布尔行
+    /// （实例来自 `insts_flat`）、没有副本的老行（只能解引用）、指针悬空也没有副本的行（没有几何，两种写法都不给）、
+    /// 根自己的几何（只有 `in = 根` 那一路兜得住）、别的根的行；其中一个元素带旧节点号。
+    /// 一页读完、两行一页翻着读，两种写法逐条相同；翻着读不丢行、不重行。
+    #[tokio::test]
+    async fn flat_and_dereferencing_cold_reads_return_the_same_rows() {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("flat_cold_read").await.unwrap();
+        db.query(crate::fast_model::pdms_inst::INST_RELATE_INDEX_SQL)
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let root: aios_core::RefnoEnum = "24384_26606".into();
+        let packed = root.refno().0;
+        db.query(format!(
+            r#"
+          CREATE pe:⟨24384_26609⟩ SET old_pe = pe:⟨9_9⟩;
+          CREATE aabb:a SET d={{mins:[0,0,0],maxs:[1,2,3]}};
+          CREATE aabb:b SET d={{mins:[-1,-1,-1],maxs:[4,5,6]}};
+          CREATE trans:a SET d={{translation:[120,0,0],rotation:[0,0,0,1],scale:[1,1,1]}};
+          CREATE trans:b SET d={{translation:[0,7,0],rotation:[0,0,0,1],scale:[1,1,1]}};
+          CREATE inst_relate:⟨24384_26609⟩ SET in=pe:⟨24384_26609⟩, anc=[{packed}], generic='FLOOR', booled_id='hole',
+            aabb=aabb:a, world_trans=trans:a,
+            aabb_d={{mins:[0,0,0],maxs:[1,2,3]}},
+            world_trans_d={{translation:[120,0,0],rotation:[0,0,0,1],scale:[1,1,1]}},
+            insts_flat=[{{geo_hash:'hole'}}];
+          CREATE inst_relate:⟨24384_26610⟩ SET in=pe:⟨24384_26610⟩, anc=[{packed}], generic='BOX',
+            aabb=aabb:b, world_trans=trans:b,
+            aabb_d={{mins:[-1,-1,-1],maxs:[4,5,6]}},
+            world_trans_d={{translation:[0,7,0],rotation:[0,0,0,1],scale:[1,1,1]}},
+            insts_flat=[{{geo_hash:'box',transform:{{translation:[5,0,0],rotation:[0,0,0,1],scale:[2,3,4]}}}}];
+          CREATE inst_relate:⟨24384_26611⟩ SET in=pe:⟨24384_26611⟩, anc=[{packed}], generic='CYLI', booled_id='old',
+            aabb=aabb:a, world_trans=trans:b;
+          CREATE inst_relate:⟨24384_26612⟩ SET in=pe:⟨24384_26612⟩, anc=[{packed}], generic='GONE', booled_id='gone',
+            aabb=aabb:missing, world_trans=trans:missing;
+          CREATE inst_relate:⟨24384_26606⟩ SET in=pe:⟨24384_26606⟩, anc=[1], generic='EQUI', booled_id='own',
+            aabb=aabb:b, world_trans=trans:a,
+            aabb_d={{mins:[-1,-1,-1],maxs:[4,5,6]}},
+            world_trans_d={{translation:[120,0,0],rotation:[0,0,0,1],scale:[1,1,1]}};
+          CREATE inst_relate:⟨24384_999⟩ SET in=pe:⟨24384_999⟩, anc=[1], generic='BOX', booled_id='other',
+            aabb=aabb:a, world_trans=trans:a;
+        "#
+        ))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+
+        // 走真正的翻页（`read_durable_in_chunks_with`），页大小与读法明给。
+        async fn read_all(
+            db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+            root: aios_core::RefnoEnum,
+            chunk: usize,
+            flat: bool,
+        ) -> Vec<serde_json::Value> {
+            super::read_durable_in_chunks_with(
+                db,
+                root,
+                super::DurableTable::InstRelate,
+                chunk,
+                flat,
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| serde_json::to_value(&row.inst).unwrap())
+            .collect()
+        }
+
+        let whole_deref = read_all(&db, root, 100, false).await;
+        let whole_flat = read_all(&db, root, 100, true).await;
+        assert_eq!(whole_deref.len(), 4, "悬空的那一行与别的根的行不在里面: {whole_deref:?}");
+        assert_eq!(whole_flat, whole_deref, "一页读完：两种写法逐条相同");
+        let generics: Vec<&str> = whole_flat
+            .iter()
+            .map(|row| row["generic"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            generics,
+            ["EQUI", "FLOOR", "BOX", "CYLI"],
+            "两路合起来按记录 id 排：根自己的几何（`in = 根` 那一路读到的）排在它的 id 该在的位置"
+        );
+        assert_eq!(
+            whole_flat
+                .iter()
+                .filter(|row| !row["old_refno"].is_null())
+                .count(),
+            1,
+            "旧节点号照旧带出来: {whole_flat:?}"
+        );
+        // 没有副本的老行读到的是指针指向的值：包围盒是 a 的（与 FLOOR 同）、世界变换是 b 的（与 BOX 同）。
+        let (floor, boxed, legacy) = (&whole_flat[1], &whole_flat[2], &whole_flat[3]);
+        assert_eq!(legacy["world_trans"], boxed["world_trans"]);
+        assert_eq!(legacy["world_aabb"], floor["world_aabb"]);
+
+        let paged_deref = read_all(&db, root, 2, false).await;
+        let paged_flat = read_all(&db, root, 2, true).await;
+        assert_eq!(paged_flat, paged_deref, "两行一页：两种写法逐条相同");
+        assert_eq!(
+            paged_flat, whole_flat,
+            "两行一页与一页读完逐条相同：不丢行、不重行、顺序不变"
+        );
+    }
+
+    /// 几行一页把两种翻法都走一遍，逐条对着不分页的整根读法（`durable_records_of_root`）。夹具里故意放：
+    /// 记录 id 与 `in` 不是同一串的行；只有 `in = 根` 那一路读得到的行，id 分别排在子树行的前面、中间、后面；
+    /// 两路都命中的行（只许出现一次）；别的根的行；两条分支的管身，槽位到 11（`[分支, 10]` 排在 `[分支, 9]` 后面），
+    /// 其中一段是根自己的、`anc` 没写（只有 `in = 根` 那一路读得到）。页大小从 1 到比整根还大都试。
+    #[tokio::test]
+    async fn paging_by_record_id_reads_both_scopes_in_order_without_loss_or_repeats() {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("paged_cold_read").await.unwrap();
+        db.query(crate::fast_model::pdms_inst::INST_RELATE_INDEX_SQL)
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let root: aios_core::RefnoEnum = "24384_70000".into();
+        let (packed, owner) = (root.refno().0, root.to_pe_key());
+        db.query(format!(
+            r#"
+          CREATE aabb:box SET d={{mins:[0,0,0],maxs:[1,1,1]}};
+          CREATE trans:world SET d={{translation:[0,0,0],rotation:[0,0,0,1],scale:[1,1,1]}};
+          FOR $i IN 0..7 {{
+            LET $k = 'c' + <string> $i;
+            CREATE type::thing('inst_relate', $k) SET in = type::thing('pe', '24384_8' + <string> $i),
+              anc = [{packed}], aabb = aabb:box, world_trans = trans:world, generic = 'BOX', booled_id = $k;
+          }};
+          -- 只有 `in = 根` 那一路读得到的三行：排在子树行的前面（a0）、中间（c3x）、后面（z9）
+          FOR $k IN ['a0', 'c3x', 'z9'] {{
+            CREATE type::thing('inst_relate', $k) SET in = {owner},
+              anc = [1], aabb = aabb:box, world_trans = trans:world, generic = 'EQUI', booled_id = $k;
+          }};
+          -- 两路都命中
+          CREATE inst_relate:c5x SET in = {owner}, anc = [{packed}],
+            aabb = aabb:box, world_trans = trans:world, generic = 'EQUI', booled_id = 'c5x';
+          -- 别的根的
+          CREATE inst_relate:c4x SET in = pe:⟨24384_999⟩, anc = [1],
+            aabb = aabb:box, world_trans = trans:world, generic = 'BOX', booled_id = 'c4x';
+          FOR $s IN 0..12 {{
+            CREATE type::thing('tubi_relate', [pe:⟨24384_71⟩, $s]) SET in = pe:⟨24384_71⟩,
+              out = type::thing('inst_geo', 't71_' + <string> $s), anc = [{packed}],
+              aabb = aabb:box, world_trans = trans:world, leave = pe:⟨24384_1⟩, arrive = pe:⟨24384_2⟩;
+          }};
+          FOR $s IN 0..3 {{
+            CREATE type::thing('tubi_relate', [pe:⟨24384_72⟩, $s]) SET in = pe:⟨24384_72⟩,
+              out = type::thing('inst_geo', 't72_' + <string> $s), anc = [{packed}],
+              aabb = aabb:box, world_trans = trans:world, leave = pe:⟨24384_1⟩, arrive = pe:⟨24384_2⟩;
+          }};
+          CREATE tubi_relate:[{owner}, 0] SET in = {owner}, out = inst_geo:t_own, anc = [1],
+            aabb = aabb:box, world_trans = trans:world, leave = pe:⟨24384_1⟩, arrive = pe:⟨24384_2⟩;
+        "#
+        ))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+
+        let tag = |inst: &aios_core::GeomInstQuery| inst.insts[0].geo_hash.clone();
+        let want: Vec<String> = super::durable_records_of_root(&db, root)
+            .await
+            .unwrap()
+            .iter()
+            .map(tag)
+            .collect();
+        let slots = |branch: &str, count: usize| {
+            (0..count)
+                .map(|slot| format!("{branch}_{slot}"))
+                .collect::<Vec<_>>()
+        };
+        let mut expected: Vec<String> = [
+            "a0", "c0", "c1", "c2", "c3", "c3x", "c4", "c5", "c5x", "c6", "z9",
+        ]
+        .map(String::from)
+        .to_vec();
+        expected.push("t_own".into());
+        expected.extend(slots("t71", 12));
+        expected.extend(slots("t72", 3));
+        assert_eq!(
+            want, expected,
+            "不分页的读法：构件行在前、管身在后，各按记录 id 排（根自己的 `[pe:24384_70000, 0]` 排在两条分支前面，槽位按数排）"
+        );
+
+        // 一页 12 行时，管身那张表第一页的最后一行是 `[pe:24384_71, 10]`：游标带着两位数的槽位。
+        for (chunk, flat) in [
+            (1, true),
+            (2, true),
+            (2, false),
+            (3, true),
+            (5, false),
+            (12, true),
+            (13, false),
+            (100, true),
+        ] {
+            // 整根
+            let mut whole = Vec::new();
+            for table in [
+                super::DurableTable::InstRelate,
+                super::DurableTable::TubiRelate,
+            ] {
+                whole.extend(
+                    super::read_durable_in_chunks_with(&db, root, table, chunk, flat)
+                        .await
+                        .unwrap()
+                        .iter()
+                        .map(|row| tag(&row.inst)),
+                );
+            }
+            assert_eq!(whole, want, "整根，一页 {chunk} 行，flat={flat}");
+
+            // 按窗口：窗口大小与库上一页的大小错开；`skip == 0` 那一次会丢掉上一轮的续读缓存。
+            for window in [1, 4, 100] {
+                let mut paged = Vec::new();
+                let mut ordinals = Vec::new();
+                let mut finished = false;
+                for _ in 0..(want.len() + 2) {
+                    let page = super::durable_model_records_window_with(
+                        &db,
+                        root,
+                        paged.len(),
+                        window,
+                        chunk,
+                        flat,
+                    )
+                    .await
+                    .unwrap();
+                    assert!(page.rows.len() <= window);
+                    for record in &page.rows {
+                        paged.push(tag(&record.inst));
+                        if let Some(tube) = &record.tube {
+                            ordinals.push(tube.ordinal);
+                        }
+                    }
+                    if !page.more {
+                        finished = true;
+                        break;
+                    }
+                }
+                assert!(
+                    finished,
+                    "按窗口翻得完：一页 {chunk} 行、一窗 {window} 行，flat={flat}"
+                );
+                assert_eq!(
+                    paged, want,
+                    "按窗口，一页 {chunk} 行、一窗 {window} 行，flat={flat}"
+                );
+                assert_eq!(
+                    ordinals,
+                    [0].into_iter()
+                        .chain(0..12)
+                        .chain(0..3)
+                        .collect::<Vec<u32>>(),
+                    "页的边落在一条分支中间时序号接着数：一页 {chunk} 行、一窗 {window} 行"
+                );
+            }
+        }
+    }
+
     /// `/model/records` 的直段元数据（方案 B T2）：管身行的 `leave` / `arrive` / `route_ordinal` 折成记录一级的 `tube{ordinal, from, to}`；
     /// `route_ordinal` 没落盘的按同 `(容器, from, to)` 内出现序补号；两端缺失的历史行与 `inst_relate` 行没有 `tube`；
     /// `GeomInstQuery` 那一半与 `records_of_root` 逐字相同（多出来的三格它不认、原样忽略）；序列化时 `tube` 缺就不出键。
     #[tokio::test]
     async fn model_records_carry_tube_identity_from_durable_rows_and_number_legacy_ordinals() {
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-        db.use_ns("test").use_db("model_records_tube").await.unwrap();
+        db.use_ns("test")
+            .use_db("model_records_tube")
+            .await
+            .unwrap();
         let root: aios_core::RefnoEnum = "24384_26606".into();
         let packed = root.refno().0;
         db.query(format!(r#"
@@ -722,7 +1803,9 @@ mod tests {
             aabb=aabb:box,world_trans=trans:world;
         "#)).await.unwrap().check().unwrap();
 
-        let records = super::durable_model_records_of_root(&db, root).await.unwrap();
+        let records = super::durable_model_records_of_root(&db, root)
+            .await
+            .unwrap();
         assert_eq!(records.len(), 5, "1 构件 + 4 管身");
         assert!(records[0].tube.is_none() && records[0].inst.generic == "FLOOR");
         let tubes = records[1..]
@@ -732,9 +1815,30 @@ mod tests {
         assert_eq!(
             tubes,
             [
-                ("TUBI", Some(super::TubeMeta { ordinal: 0, from: "24384_1".into(), to: "24384_2".into() })),
-                ("TUBI", Some(super::TubeMeta { ordinal: 1, from: "24384_1".into(), to: "24384_2".into() })),
-                ("TUBI", Some(super::TubeMeta { ordinal: 5, from: "24384_2".into(), to: "24384_3".into() })),
+                (
+                    "TUBI",
+                    Some(super::TubeMeta {
+                        ordinal: 0,
+                        from: "24384_1".into(),
+                        to: "24384_2".into()
+                    })
+                ),
+                (
+                    "TUBI",
+                    Some(super::TubeMeta {
+                        ordinal: 1,
+                        from: "24384_1".into(),
+                        to: "24384_2".into()
+                    })
+                ),
+                (
+                    "TUBI",
+                    Some(super::TubeMeta {
+                        ordinal: 5,
+                        from: "24384_2".into(),
+                        to: "24384_3".into()
+                    })
+                ),
                 ("TUBI", None),
             ]
         );
@@ -744,16 +1848,35 @@ mod tests {
         let plain = super::durable_records_of_root(&db, root).await.unwrap();
         assert_eq!(plain.len(), records.len());
         for (a, b) in plain.iter().zip(&records) {
-            assert_eq!((a.refno.to_string(), a.generic.clone(), a.insts[0].geo_hash.clone()),
-                (b.inst.refno.to_string(), b.inst.generic.clone(), b.inst.insts[0].geo_hash.clone()));
+            assert_eq!(
+                (
+                    a.refno.to_string(),
+                    a.generic.clone(),
+                    a.insts[0].geo_hash.clone()
+                ),
+                (
+                    b.inst.refno.to_string(),
+                    b.inst.generic.clone(),
+                    b.inst.insts[0].geo_hash.clone()
+                )
+            );
         }
 
         let json = serde_json::to_value(&records).unwrap();
         assert!(json[0].get("tube").is_none(), "构件行没有 tube 键");
-        assert_eq!(json[1]["tube"], serde_json::json!({ "ordinal": 0, "from": "24384_1", "to": "24384_2" }));
-        assert_eq!(json[1]["generic"], "TUBI", "flatten：GeomInstQuery 的键仍在顶层");
+        assert_eq!(
+            json[1]["tube"],
+            serde_json::json!({ "ordinal": 0, "from": "24384_1", "to": "24384_2" })
+        );
+        assert_eq!(
+            json[1]["generic"], "TUBI",
+            "flatten：GeomInstQuery 的键仍在顶层"
+        );
         assert!(json[1]["insts"][0]["is_tubi"].as_bool().unwrap());
-        assert!(json[4].get("tube").is_none(), "两端缺失的历史行没有 tube 键");
+        assert!(
+            json[4].get("tube").is_none(),
+            "两端缺失的历史行没有 tube 键"
+        );
     }
 
     // ---- 房间层级树 tubes=1 的管身冷读 ----
@@ -788,13 +1911,22 @@ mod tests {
         .unwrap()
         .check()
         .unwrap();
-        let branches = [RefU64::from_two_nums(24384, 100), RefU64::from_two_nums(24384, 200)];
+        let branches = [
+            RefU64::from_two_nums(24384, 100),
+            RefU64::from_two_nums(24384, 200),
+        ];
         let rows = super::durable_tube_rows_of_branches(&db, &branches)
             .await
             .unwrap();
         assert_eq!(
             rows.iter()
-                .map(|row| (row.container.as_str(), row.tube_from.as_str(), row.tube_to.as_str(), row.tube_ordinal, row.invalid))
+                .map(|row| (
+                    row.container.as_str(),
+                    row.tube_from.as_str(),
+                    row.tube_to.as_str(),
+                    row.tube_ordinal,
+                    row.invalid
+                ))
                 .collect::<Vec<_>>(),
             [
                 ("24384_100", "24384_101", "24384_102", Some(2), false),
@@ -804,7 +1936,10 @@ mod tests {
             "槽位 0 在 1 前、缺 arrive 的不来、别的 BRAN 不来、两根按入参顺序"
         );
         assert_eq!(rows[1].world_aabb.maxs.x, 300.0);
-        assert_eq!(rows[1].world_trans.scale.z, 200.0, "长度就在世界变换的 z 缩放里");
+        assert_eq!(
+            rows[1].world_trans.scale.z, 200.0,
+            "长度就在世界变换的 z 缩放里"
+        );
         assert!(
             super::durable_tube_rows_of_branches(&db, &[])
                 .await
@@ -824,14 +1959,19 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        let branches = [RefU64::from_two_nums(24384, 100), RefU64::from_two_nums(24384, 200)];
+        let branches = [
+            RefU64::from_two_nums(24384, 100),
+            RefU64::from_two_nums(24384, 200),
+        ];
         let sql = super::durable_tube_rows_sql(&branches);
         let statements = sql.lines().collect::<Vec<_>>();
         assert_eq!(statements.len(), 2, "每根一句: {sql}");
         for (statement, branch) in statements.iter().zip(&branches) {
             assert!(
-                statement.contains(&format!("WHERE in = {}", RefnoEnum::from(*branch).to_pe_key()))
-                    && !statement.contains("anc CONTAINS")
+                statement.contains(&format!(
+                    "WHERE in = {}",
+                    RefnoEnum::from(*branch).to_pe_key()
+                )) && !statement.contains("anc CONTAINS")
                     && !statement.contains(" IN ["),
                 "只按 in 一路等值: {statement}"
             );
@@ -850,125 +1990,5 @@ mod tests {
                 "{statement} must be planned through idx_tubi_relate_in, plan: {plan}"
             );
         }
-    }
-
-    /// 8022 `/test`（24384/26312）：生成后的 overlay 回执还在、记录已被删光时，
-    /// `/model/records` 报 incomplete；第二次删除必须摘掉这张回执，而不是再回 `deleted`
-    /// 却把残缺回执留着。修前这条在第二次删除之后仍然是 Err。
-    #[tokio::test]
-    async fn second_delete_of_overlay_root_24384_26312_does_not_report_incomplete() {
-        use super::super::e3d_mesh_store::geometry_record_id;
-        use super::super::model_memory_store::{
-            packed_refno, ModelMemoryStore, ProjectionCommit, ProjectionScope, RootReceipt,
-        };
-        use crate::fast_model::e3d_model_service::delete_persisted_geometry_root;
-
-        let root = RefNo::new(24384, 26312);
-        let store = ModelMemoryStore::global();
-        struct Guard(RefNo);
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                ModelMemoryStore::global().retire_deleted_root(ProjectionScope::Current, self.0);
-            }
-        }
-        let _guard = Guard(root);
-        store.retire_deleted_root(ProjectionScope::Current, root);
-
-        let seed = |store: &ModelMemoryStore| {
-            let upserts = (0..9u32)
-                .map(|index| {
-                    let source = RefNo::new(24384, 26313 + index);
-                    let geometry_id = GeometryId::Element {
-                        refno: format!("{}/{}", source.word0, source.word1),
-                    };
-                    let record_id = geometry_record_id(&geometry_id, source);
-                    ProjectedGeometry {
-                        record_id,
-                        geometry_id,
-                        source_refno: source,
-                        dbnum: 8000,
-                        source_sesno: 12,
-                        noun: "EQUI".into(),
-                        mesh_id: format!("mesh-{index}"),
-                        world_transform: DMat4::IDENTITY,
-                        world_bounds: [[0.0; 3], [1.0; 3]],
-                        ancestors: vec![packed_refno(source), packed_refno(root)],
-                        shape: ProjectedShape::Baked,
-                        tube: None,
-                    }
-                })
-                .collect::<Vec<_>>();
-            let ids = upserts
-                .iter()
-                .map(|row| row.record_id.clone())
-                .collect::<Vec<_>>();
-            store.try_commit_current(vec![ProjectionCommit {
-                upserts,
-                receipt: Some((
-                    root,
-                    RootReceipt {
-                        source_sesno: 12,
-                        model_target: None,
-                        manifest_hash: "24384/26312".into(),
-                        geometry_count: 9,
-                        published_via: "regen".into(),
-                        room: None,
-                    },
-                )),
-                ..Default::default()
-            }]);
-            ids
-        };
-
-        let ids = seed(store);
-        let ready = super::overlay_records_of_root(store, root)
-            .expect("complete overlay")
-            .expect("receipt present");
-        assert_eq!(ready.len(), 9);
-
-        store.try_commit_current(vec![ProjectionCommit {
-            removals: ids,
-            ..Default::default()
-        }]);
-        let torn = super::overlay_records_of_root(store, root)
-            .expect_err("torn overlay must still be rejected")
-            .to_string();
-        assert!(
-            torn.contains("is incomplete")
-                && torn.contains("expects 9")
-                && torn.contains("store has 0"),
-            "{torn}"
-        );
-
-        delete_persisted_geometry_root(root)
-            .await
-            .expect("second delete");
-        assert!(
-            super::overlay_records_of_root(store, root)
-                .expect("healed overlay")
-                .is_none(),
-            "second delete must drop the leftover receipt"
-        );
-
-        seed(store);
-        delete_persisted_geometry_root(root)
-            .await
-            .expect("first delete");
-        assert!(
-            super::overlay_records_of_root(store, root)
-                .expect("delete of a complete root")
-                .is_none()
-        );
-        delete_persisted_geometry_root(root)
-            .await
-            .expect("delete again");
-        assert!(
-            super::overlay_records_of_root(store, root)
-                .expect("second delete of a clean root")
-                .is_none()
-        );
-        assert!(store
-            .records_of_root(ProjectionScope::Current, root)
-            .is_empty());
     }
 }

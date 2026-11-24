@@ -1,16 +1,18 @@
 //! `GET /api/mbd/v2/pipe/{refno}` —— MBD 管道尺寸标注（`.planning/2026-09-06-plant-mbd-pipe-dimension` Phase 2，D6）；
-//! `GET /api/mbd/v2/object/{refno}` —— 全标注类型的统一端点（plant3d-web#103 M7，见 [`mbd_v2_object`]）。
+//! `GET /api/mbd/v2/object/{refno}` —— 全标注类型的统一端点（plant3d-web#103 M7，见 [`mbd_v2_object`]）；
+//! `POST /api/mbd/v2/objects` —— 全标注类型批量端点（见 [`mbd_v2_objects`]）。
 //!
 //! 路径故意不在 `/api/v1` 下：它是 `old/plant3d-web` `src/api/mbdV2Api.ts` 早已写死的契约路径，
 //! 前端用 `?mbd_refno=<refno>&mbdBackendPort=<本服务端口>` 直接打过来，本仓零前端改动即可首发（D7）。
 //!
 //! 状态语义（D6）：
 //! - `200` + `MbdV2PipeData`：可解的 BRAN，哪怕零尺寸也 200——抑制原因在 `issues` 里，前端尺寸面板按
-//!   `rule_id / object_refno / isoline_idx` 定位；不用 422 把诊断吞掉。
+//!   `rule_id / object_refno / isoline_idx` 定位；不用 422 把诊断吞掉。空支管（库里一个成员都没有）也是 200：
+//!   零图元 + 求解器的 `data.empty_branch`（`mbd::branch_query` 模块文档「空支管」）。
 //! - `400 bad_request`：refno 写法不对（接受 `24383/99996`、`24383_99996`、带 `=` 前缀）。
 //! - `404 not_found`：refno 在所钉会话里不存在。
 //! - `422 precondition`：不是派生隐式管身的路由容器（HVAC 下的 BRAN、PIPE、ZONE…），或整条 BRAN
-//!   建不起成员结点视图（根错误，`detail.issues` 带定位）。
+//!   建不起成员结点视图（根错误，`detail.issues` 带定位：成员都因缺几何被跳过、或连 Head 都建不起来）。
 //! - `500 internal`：读库出错。
 //!
 //! 数据时点：目标库按 ADR-054 取**文件最新会话**（每次请求新开 `DbSet`）；`E3dModelService` 本身
@@ -193,4 +195,223 @@ fn not_annotatable(error: ObjectQueryError) -> ApiError {
     };
     ApiError::coded(StatusCode::UNPROCESSABLE_ENTITY, "not_annotatable", message)
         .with_detail(detail)
+}
+
+/// 批量端点单次请求的最大对象数（与前端 `MBD_BATCH_MAX_SIZE` 保持一致）。
+pub const MBD_BATCH_MAX_SIZE: usize = 128;
+
+/// `POST /api/mbd/v2/objects` 请求体。
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct MbdBatchObjectsRequest {
+    #[serde(default)]
+    pub refnos: Vec<String>,
+}
+
+/// `POST /api/mbd/v2/objects` 单条结果项（与请求 `refnos` 保序一一对应）。
+#[derive(Debug, serde::Serialize)]
+pub struct MbdBatchObjectItem {
+    pub refno: String,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<plant_mbd::MbdV2PipeData>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<serde_json::Value>,
+}
+
+impl MbdBatchObjectItem {
+    fn from_ok(refno: String, data: plant_mbd::MbdV2PipeData) -> Self {
+        Self {
+            refno,
+            ok: true,
+            data: Some(data),
+            status: None,
+            code: None,
+            message: None,
+            detail: None,
+        }
+    }
+
+    fn from_api_error(refno: String, err: ApiError) -> Self {
+        Self {
+            refno,
+            ok: false,
+            data: None,
+            status: Some(err.status.as_u16()),
+            code: Some(err.code),
+            message: Some(err.message),
+            detail: err.detail,
+        }
+    }
+}
+
+/// `POST /api/mbd/v2/objects` 响应体。
+#[derive(Debug, serde::Serialize)]
+pub struct MbdBatchObjectsResponse {
+    pub items: Vec<MbdBatchObjectItem>,
+}
+
+/// 将 [`BranchQueryError`] 转为统一 [`ApiError`]（含 `RootError` 的 `issues` 详情）。
+fn branch_error_to_api_error(error: BranchQueryError) -> ApiError {
+    match error {
+        BranchQueryError::NotFound { refno } => {
+            ApiError::not_found(format!("refno {refno} 在所钉会话里不存在"))
+        }
+        error @ (BranchQueryError::NotRouteContainer { .. }
+        | BranchQueryError::NotPipeRoute { .. }) => ApiError::precondition(error.to_string()),
+        BranchQueryError::RootError { refno, issues } => {
+            let message = format!(
+                "BRAN {refno} 建不起可信的成员结点视图：{}",
+                issues
+                    .iter()
+                    .filter(|issue| issue.severity == plant_mbd::IssueSeverity::Error)
+                    .map(|issue| issue.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join("；")
+            );
+            ApiError::coded(StatusCode::UNPROCESSABLE_ENTITY, "precondition", message).with_detail(
+                serde_json::json!({
+                    "branch_refno": crate::mbd::wire_refno(refno),
+                    "issues": issues,
+                }),
+            )
+        }
+        error @ BranchQueryError::Solver { .. } => ApiError::precondition(error.to_string()),
+        BranchQueryError::Db(error) => ApiError::from_domain(error.into()),
+        error @ BranchQueryError::SourceChanged { .. } => {
+            ApiError::precondition(error.to_string())
+        }
+    }
+}
+
+/// 将 [`ObjectQueryError`] 转为统一 [`ApiError`]。
+fn object_error_to_api_error(error: ObjectQueryError) -> ApiError {
+    match error {
+        ObjectQueryError::NotFound { refno } => {
+            ApiError::not_found(format!("refno {refno} 在所钉会话里不存在"))
+        }
+        error @ ObjectQueryError::NotAnnotatable { .. } => not_annotatable(error),
+        ObjectQueryError::Pipe(error) => branch_error_to_api_error(error),
+        error @ (ObjectQueryError::Solver { .. } | ObjectQueryError::SourceChanged { .. }) => {
+            ApiError::precondition(error.to_string())
+        }
+        ObjectQueryError::Db(error) => ApiError::from_domain(error.into()),
+        ObjectQueryError::Internal(message) => ApiError::from_domain(anyhow::anyhow!(message)),
+    }
+}
+
+/// POST /api/mbd/v2/objects —— 批量按对象取 MBD V2 数据（单次上限 [`MBD_BATCH_MAX_SIZE`] 条）。
+/// 同库号的对象在单次批量请求内复用同一个 [`DbSet`]，逐条独立返回成功数据或错误信封。
+pub async fn mbd_v2_objects(
+    State(_state): State<AppState>,
+    Json(req): Json<MbdBatchObjectsRequest>,
+) -> Result<Response, ApiError> {
+    if req.refnos.len() > MBD_BATCH_MAX_SIZE {
+        return Err(ApiError::bad_request(format!(
+            "批量请求对象数 {} 超过上限 {}",
+            req.refnos.len(),
+            MBD_BATCH_MAX_SIZE
+        )));
+    }
+    if req.refnos.is_empty() {
+        return Ok(Json(MbdBatchObjectsResponse { items: Vec::new() }).into_response());
+    }
+    let service = service().await?;
+    let items = tokio::task::spawn_blocking(move || {
+        let mut sets: std::collections::HashMap<u32, Arc<DbSet>> = std::collections::HashMap::new();
+        let mut out = Vec::with_capacity(req.refnos.len());
+        for raw in req.refnos {
+            let trimmed = raw.trim().to_string();
+            let parsed = match parse_refno(&trimmed) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    out.push(MbdBatchObjectItem::from_api_error(
+                        raw,
+                        ApiError::bad_request(format!("refno `{trimmed}` 无法解析：{error:#}")),
+                    ));
+                    continue;
+                }
+            };
+            let dbno = parsed.dbno();
+            let set = if let Some(existing) = sets.get(&dbno) {
+                existing.clone()
+            } else {
+                match service.build_set(dbno, None) {
+                    Ok(built) => {
+                        sets.insert(dbno, built.clone());
+                        built
+                    }
+                    Err(error) => {
+                        out.push(MbdBatchObjectItem::from_api_error(
+                            raw,
+                            ApiError::from_domain(error),
+                        ));
+                        continue;
+                    }
+                }
+            };
+            match layout_object_refno(&set, parsed, &trimmed) {
+                Ok(data) => out.push(MbdBatchObjectItem::from_ok(raw, data)),
+                Err(error) => {
+                    out.push(MbdBatchObjectItem::from_api_error(raw, object_error_to_api_error(error)));
+                }
+            }
+        }
+        out
+    })
+    .await
+    .map_err(|join| {
+        ApiError::from_domain(anyhow::anyhow!("mbd batch objects task aborted: {join}"))
+    })?;
+    Ok(Json(MbdBatchObjectsResponse { items }).into_response())
+}
+
+/// 与 [`mbd_v2_objects`] 对应的无 `AppState` 主体（供集成测试直接喂 `DbSet`）。
+pub async fn respond_objects(
+    set: Arc<DbSet>,
+    refnos: Vec<String>,
+) -> Result<Response, ApiError> {
+    if refnos.len() > MBD_BATCH_MAX_SIZE {
+        return Err(ApiError::bad_request(format!(
+            "批量请求对象数 {} 超过上限 {}",
+            refnos.len(),
+            MBD_BATCH_MAX_SIZE
+        )));
+    }
+    if refnos.is_empty() {
+        return Ok(Json(MbdBatchObjectsResponse { items: Vec::new() }).into_response());
+    }
+    let items = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::with_capacity(refnos.len());
+        for raw in refnos {
+            let trimmed = raw.trim().to_string();
+            let parsed = match parse_refno(&trimmed) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    out.push(MbdBatchObjectItem::from_api_error(
+                        raw,
+                        ApiError::bad_request(format!("refno `{trimmed}` 无法解析：{error:#}")),
+                    ));
+                    continue;
+                }
+            };
+            match layout_object_refno(&set, parsed, &trimmed) {
+                Ok(data) => out.push(MbdBatchObjectItem::from_ok(raw, data)),
+                Err(error) => {
+                    out.push(MbdBatchObjectItem::from_api_error(raw, object_error_to_api_error(error)));
+                }
+            }
+        }
+        out
+    })
+    .await
+    .map_err(|join| {
+        ApiError::from_domain(anyhow::anyhow!("mbd batch objects task aborted: {join}"))
+    })?;
+    Ok(Json(MbdBatchObjectsResponse { items }).into_response())
 }

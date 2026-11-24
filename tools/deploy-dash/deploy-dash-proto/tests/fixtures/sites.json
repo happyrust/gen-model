@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "agent_version": "0.1.0",
+  "sites": [
+    { "name": "示例一期", "is_default": true, "state": "configured", "dir": "", "ports": { "database": 8009, "backend": 8022, "rs_server": 9098, "frontend": 3100 }, "version": "0.1.49", "services": { "enabled": 4, "ok": 4 } },
+    { "name": "示例 二期:扩建", "is_default": false, "state": "configured", "dir": "示例 二期_扩建", "ports": { "database": 8109, "backend": 8122, "rs_server": 9198, "frontend": 3200 }, "version": "0.1.48", "services": { "enabled": 3, "ok": 0 } },
+    { "name": "OLD-1", "is_default": false, "state": "missing", "dir": "OLD-1", "ports": null, "version": "", "services": null }
+  ]
+}

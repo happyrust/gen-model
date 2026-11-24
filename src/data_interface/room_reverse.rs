@@ -17,7 +17,9 @@
 //!   别的库命中的元素连同祖先链进 [`AffectedRoots::foreign`]，由调用方停放给那个库、它的下一个任务折根
 //!   （根清单在那个库的 `DbSet@T` 上，这里枚举不了；祖先链在这里就带上——管身的来源是 BRAN 那种容器，
 //!   `inst_relate` 里没有它的行，那个库回库也取不到）。`cross_library` 是这些元素的总数。
-//! - 面板本身不是成员（`noun == PANE` 剔掉，与 `calculate_edges` 同口径）。
+//! - 房间面板本身不是成员：剔掉计算器的房间面板集（`MemoryRoomCalculator::room_panels`，即 `RoomPanelMap::all_panels`），
+//!   与 `edges_for_record` 同口径。不属于任何房间的 `PANE`（甲板、舱壁一类结构板）照样是成员候选——按 `noun` 一律
+//!   剔掉会让新建 / 挪动的房间漏掉本库进来的结构板，直到整库重算才补上。
 //!
 //! 不写树、不写库、不重算几何：这里只回答「谁」。
 //!
@@ -26,7 +28,7 @@
 //! 它们，成功后清槽（[`clear`]）。进程内、重启即丢——丢了是**多算不漏算**：③ 电平型触发（库上代号 ≠ 常驻代号）
 //! 兜底整库。要不要落库等 live 看到重启后整库的频率再定。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{PoisonError, RwLock};
 use std::time::Instant;
 
@@ -56,7 +58,7 @@ pub(crate) enum ReverseLookup {
 pub(crate) struct AffectedRoots {
     /// 本库命中的根（e3d-io `RefNo`，去重、按打包 refno 序）。
     pub roots: Vec<RefNo>,
-    /// 树上命中的真实元素（去重、`PANE` 已剔、含跨库的）。
+    /// 树上命中的真实元素（去重、房间面板已剔、含跨库的）。
     pub tree_hits: usize,
     /// 命中的隐式管身来源元素（投影 + 库行，按来源去重、含跨库的）。
     pub tube_hits: usize,
@@ -125,12 +127,18 @@ impl AffectedRoots {
 /// **进来的成员**按盒问空间——只问 `recalc` 的新盒（[`PanelDelta::query_boxes`]）。旧盒不再问：它此前答的「离开的」由成员那一路
 /// 答得更准；在途还没落库的根（`/model/ensure` 并发生成、边还在 write-behind 队列里）若与挪走的面板有关，随它自己那一台
 /// 计算器落库、由 ③ 兜底——不为它多扫一遍旧盒。
+///
+/// `room_panels` 是这次重算用的那台计算器的房间面板集（[`MemoryRoomCalculator::room_panels`]）：树上只剔它们，
+/// 与重算时 `edges_for_record` 跳过的是同一组。
+///
+/// [`MemoryRoomCalculator::room_panels`]: crate::fast_model::room_model::MemoryRoomCalculator::room_panels
 pub(crate) async fn affected_roots(
     db: &Surreal<Any>,
     store: &ModelMemoryStore,
     dbnum: u32,
     delta: &PanelDelta,
     library_roots: &[RefNo],
+    room_panels: &HashSet<RefnoEnum>,
 ) -> anyhow::Result<ReverseLookup> {
     if let Err(error) = ensure_spatial_ready() {
         return Ok(ReverseLookup::TreeUnavailable(format!("{error:#}")));
@@ -151,8 +159,9 @@ pub(crate) async fn affected_roots(
     let tree_hits = if boxes.is_empty() {
         BTreeSet::new()
     } else {
+        let room_panels = packed_panels(room_panels);
         let tree = GLOBAL_AABB_TREE.read().await;
-        tree_element_hits(&tree, &boxes)
+        tree_element_hits(&tree, &boxes, &room_panels)
     };
     let mut lookup = resolve(
         db,
@@ -171,15 +180,29 @@ pub(crate) async fn affected_roots(
     Ok(lookup)
 }
 
-/// 树上与任一查询盒相交的真实元素（打包 refno），`PANE` 剔掉。
-pub(crate) fn tree_element_hits(tree: &AccelerationTree, boxes: &[Aabb]) -> BTreeSet<i64> {
+/// 房间面板集打包成树上条目的同一种 refno（[`packed_refno`]，会话引用只取 refno 部分）。
+fn packed_panels(room_panels: &HashSet<RefnoEnum>) -> BTreeSet<i64> {
+    room_panels
+        .iter()
+        .map(|panel| packed_refno(refno_to_e3d(*panel)))
+        .collect()
+}
+
+/// 树上与任一查询盒相交的真实元素（打包 refno），房间面板（`room_panels`，[`packed_panels`] 的结果）剔掉。
+/// 只看集合、不看 `noun`：不属于任何房间的 `PANE` 是结构板，是成员。
+pub(crate) fn tree_element_hits(
+    tree: &AccelerationTree,
+    boxes: &[Aabb],
+    room_panels: &BTreeSet<i64>,
+) -> BTreeSet<i64> {
     let mut hits = BTreeSet::new();
     for aabb in boxes {
         for entry in tree.locate_intersecting_bounds(aabb) {
-            if entry.noun.eq_ignore_ascii_case("PANE") {
+            let source = entry.refno.0 as i64;
+            if room_panels.contains(&source) {
                 continue;
             }
-            hits.insert(entry.refno.0 as i64);
+            hits.insert(source);
         }
     }
     hits
@@ -516,6 +539,38 @@ pub(crate) fn clear_consumed(dbnum: u32, consumed: &[RoomRoots]) -> (usize, usiz
     (before - left, left)
 }
 
+/// 整库房间重算盖章（代号 `stamped_gen`）成功后清理已被本代覆盖的停放记录：
+/// 去掉开工前快照 `before` 中已处理的元素，同时撤掉终点恰为 `stamped_gen` 的段；
+/// 重算期间并发停入的更晚代（`to_generation != stamped_gen`）完整保留。
+pub(crate) fn clear_covered_by_stamp(
+    dbnum: u32,
+    before: &[RoomRoots],
+    stamped_gen: &str,
+) -> (usize, usize) {
+    let mut slots = parked_write();
+    let Some(slot) = slots.get_mut(&dbnum) else {
+        return (0, 0);
+    };
+    let initial = slot.len();
+    slot.retain(|parked| parked.to_generation != stamped_gen);
+    for entry in before {
+        if let Some(parked) = slot.iter_mut().find(|parked| {
+            parked.from_generation == entry.from_generation
+                && parked.to_generation == entry.to_generation
+        }) {
+            parked
+                .elements
+                .retain(|element, _| !entry.elements.contains_key(element));
+        }
+    }
+    slot.retain(|parked| !parked.elements.is_empty());
+    let left = slot.len();
+    if left == 0 {
+        slots.remove(&dbnum);
+    }
+    (initial - left, left)
+}
+
 /// 消费停放物（U3 b 档）：链上各段的元素（带祖先链）与本库 `DbSet@T` 的根清单求交，得要重算的根（去重、按打包
 /// refno 序）。折不出根的元素进第二个返回值（连同停放方带来的祖先链）——那一段的答案对不上本库此刻的根清单（元素 /
 /// 根已删、停放方没取到祖先链、根在生成范围之外），调用方再按 M2 / M2-S 分类，说不了的才退整库；不静默丢。不回库：
@@ -719,20 +774,23 @@ mod tests {
         );
     }
 
-    /// 树上取候选：与任一盒相交的都算、去重；面板（`PANE`）不是成员，剔掉。
+    /// 树上取候选：与任一盒相交的都算、去重；只剔房间面板集里的——不属于任何房间的 `PANE`（结构板）
+    /// 与 `edges_for_record` 同口径是成员，照样进候选。面板集走 [`packed_panels`]，与 `affected_roots` 同一条打包路径。
     #[test]
-    fn tree_candidates_exclude_panels_and_deduplicate_across_boxes() {
+    fn tree_candidates_exclude_only_room_panels_and_deduplicate_across_boxes() {
         let tree = AccelerationTree::load(vec![
             RStarBoundingBox::new(aabb(0.0, 1.0), refno(24381, 10), "BOX".into()),
             RStarBoundingBox::new(aabb(0.5, 1.5), refno(24381, 11), "CYLI".into()),
             RStarBoundingBox::new(aabb(0.0, 2.0), refno(24381, 7), "PANE".into()),
+            RStarBoundingBox::new(aabb(0.2, 0.8), refno(24381, 8), "PANE".into()),
             RStarBoundingBox::new(aabb(10.0, 11.0), refno(24381, 12), "BOX".into()),
         ]);
-        let hits = tree_element_hits(&tree, &[aabb(0.0, 1.0), aabb(1.2, 1.4)]);
+        let room_panels = packed_panels(&HashSet::from([refno(24381, 7), refno(24381, 99)]));
+        let hits = tree_element_hits(&tree, &[aabb(0.0, 1.0), aabb(1.2, 1.4)], &room_panels);
         assert_eq!(
             hits,
-            BTreeSet::from([packed(24381, 10), packed(24381, 11)]),
-            "两个盒都命中 11 只算一次；PANE 与远处的 12 不进"
+            BTreeSet::from([packed(24381, 8), packed(24381, 10), packed(24381, 11)]),
+            "两个盒都命中 11 只算一次；房间面板 7 与远处的 12 不进，结构板 8 进"
         );
     }
 
@@ -1236,5 +1294,24 @@ mod tests {
             predicate,
             "(aabb.d.mins[0] <= 4 AND aabb.d.maxs[0] >= 1 AND aabb.d.mins[1] <= 5 AND aabb.d.maxs[1] >= 2 AND aabb.d.mins[2] <= 6 AND aabb.d.maxs[2] >= 3)"
         );
+    }
+
+    #[test]
+    fn clear_covered_by_stamp_drops_before_and_stamped_gen_but_keeps_newer_parked_segments() {
+        let db = 9_004;
+        clear(db);
+        park(db, parked("g1", "g2", 7_998, &[(24_387, 1)]));
+        let before = pending(db);
+        // 整库重算期间并发并入 g1->g2 新元素、以及更晚一代 g2->g3：
+        park(db, parked("g1", "g2", 7_998, &[(24_387, 2)]));
+        park(db, parked("g2", "g3", 7_998, &[(24_387, 3)]));
+
+        let (removed, left) = clear_covered_by_stamp(db, &before, "g2");
+        assert_eq!((removed, left), (1, 1));
+        let remaining = pending(db);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].from_generation, "g2");
+        assert_eq!(remaining[0].to_generation, "g3");
+        clear(db);
     }
 }

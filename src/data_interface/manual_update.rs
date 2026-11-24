@@ -56,6 +56,7 @@ use crate::data_interface::db_file_header::DbBasicInfo;
 use crate::data_interface::batch_scheduler::{
     ManualEnqueueOptions, ManualEnqueueReceipt, ShadowedCandidate,
 };
+use crate::data_interface::batch_worker::TaskEnv;
 use crate::data_interface::dbnum_state::{
     DbnumState, FileAnomaly, FileObservation, check_file_against_state, escape_surql_str,
 };
@@ -72,6 +73,9 @@ use crate::data_interface::model_impact::{
 };
 use crate::data_interface::model_type_scope;
 use crate::data_interface::model_update_plan::{ModelUpdatePlan, ModelWorkAction, ModelWorkItem};
+use crate::data_interface::node_generate_ingest::{
+    NodeEnqueueLedger, NodeEnqueueOutcome, Reason as IngestReason,
+};
 use crate::data_interface::project_paths::resolve_project_root;
 use crate::data_interface::rigid_motion::{TransformAnchorWire, TransformUnit};
 use crate::data_interface::sesno_range::{COLD_START_DB_TYPES, SesnoRangeResolver};
@@ -116,7 +120,7 @@ pub fn configured_delivery_unit_types() -> Vec<String> {
 /// 而水位记录被删、数据还在的情形仍由 cold start 兜住。
 ///
 /// `has_any_data` 是 ADR-021 补上的**数据支撑**维度：`applied_sesno > 0` 而库里连一行
-/// pe 都没有时，水位在撒谎（典型来源是 `dbnum_info_table` 播种回填了另一段历史的统计，
+/// pe 都没有时，水位在撒谎（历史来源是已退役的 Ref0 统计表播种回填了另一段历史的统计，
 /// 2026-08-13 现场 7350 / 7353 / 7741 实测）——增量窗口只会从 `applied + 1` 往后接，
 /// `1..applied` 永远缺失且无人发现，唯一正确的处置是按首次导入重建。
 ///
@@ -129,6 +133,207 @@ pub(crate) fn has_data_backing(
     confirmed_empty_baseline_sesno: Option<i32>,
 ) -> bool {
     has_any_data || confirmed_empty_baseline_sesno == Some(applied_sesno)
+}
+
+/// 「数据已是最新」的库上，人工执行仍是显式的重试指令（2026-11-12，用户定：`update/execute` 是通用的「再试一次」）。
+///
+/// 此前 `enqueue_manual_update_with` 只在「有窗口可跑」那条路上清失败账（`reset_batch_failure`），「已是最新」在它
+/// 之前就早退了。可模型侧停下来的库——失败的根全部判死（`ParkCause::ModelOnly`）、整库重排到次数上限
+/// （`ParkCause::WholeLibraryRetryLimit`）——数据恰恰多半已经追平：人点了执行，回执说「已是最新」，库还停着，
+/// 解除只能靠整库重排、保存新会话或重启。
+///
+/// 清两样，都只是**重试资格**，不碰数据也不碰模型：
+/// - 失败账上这个库的那一页连同整库重排的次数（`batch_worker::release_batch_failure`）：停跑立即解除，次数从头再数；
+/// - 生成根账本上还在退避的根的等待（`model_root_ledger::clear_backoff`）：这就可以重算，连败数不动。不清的话，
+///   放行后排的那条补算会把还在退避的根原样跳过、记一次失败，白白用掉一次机会。
+///
+/// 已放弃（判死）的根不动：账上停着的库，它们还落在补算窗口里，下一条任务照样重算；没停的库（水位已经盖过它们）
+/// 不因为人点一次执行就翻回「还在赶」。
+///
+/// 两样都没有（绝大多数库）回 `None`，回执照旧只数 `up_to_date`。重排模型补算不在这里做：这时扫描还没完、本次的
+/// 数据窗口也还没入队——调用方（`update/execute`）在入队之后调 [`requeue_released_model_catch_up`]。
+pub(crate) fn release_model_retry(
+    dbnum: u32,
+) -> Option<crate::data_interface::batch_scheduler::ModelRetryReleased> {
+    let failure = crate::data_interface::batch_worker::release_batch_failure(dbnum);
+    let backoff_cleared_roots = crate::data_interface::model_root_ledger::clear_backoff(dbnum);
+    if failure.is_none() && backoff_cleared_roots == 0 {
+        return None;
+    }
+    Some(crate::data_interface::batch_scheduler::ModelRetryReleased {
+        dbnum,
+        cause: failure
+            .and_then(|failure| failure.cause)
+            .map(|cause| cause.as_str()),
+        streak: failure.map_or(0, |failure| failure.streak),
+        parked: failure.is_some_and(|failure| failure.parked),
+        whole_library_failed_runs: failure.map_or(0, |failure| failure.whole_library_failed_runs),
+        backoff_cleared_roots,
+    })
+}
+
+/// 放行之后给人看的那一句（回执 `warnings`）：清了什么、模型补算排上了没有、没排是为什么。
+/// `outcome` 是稳态补偿对这个库的去向（[`requeue_released_model_catch_up`]）。
+pub(crate) fn model_retry_notice(
+    released: &crate::data_interface::batch_scheduler::ModelRetryReleased,
+    outcome: Option<&crate::data_interface::startup_reconcile::CatchUpOutcome>,
+) -> String {
+    use crate::data_interface::startup_reconcile::CatchUpOutcome;
+    let dbnum = released.dbnum;
+    let mut cleared = Vec::new();
+    if let Some(cause) = released.cause {
+        cleared.push(format!(
+            "失败账（原因 {cause}，同右端连败 {} 次{}）",
+            released.streak,
+            if released.parked {
+                "，自动重跑已停"
+            } else {
+                ""
+            }
+        ));
+    }
+    if released.whole_library_failed_runs > 0 {
+        cleared.push(format!(
+            "整库重排连败 {} 次的计数",
+            released.whole_library_failed_runs
+        ));
+    }
+    if released.backoff_cleared_roots > 0 {
+        cleared.push(format!("{} 根失败根的退避", released.backoff_cleared_roots));
+    }
+    let next = match outcome {
+        Some(CatchUpOutcome::Enqueued {
+            task_id,
+            model_sesno,
+            applied_sesno,
+        }) if *model_sesno <= 0 => format!(
+            "模型补算已重新排队（task {task_id}：模型水位从没盖过，整库重排到会话 {applied_sesno}）"
+        ),
+        Some(CatchUpOutcome::Enqueued {
+            task_id,
+            model_sesno,
+            applied_sesno,
+        }) => format!("模型补算已重新排队（task {task_id}：会话 {model_sesno} → {applied_sesno}）"),
+        // 没另排不等于没人管：最常见的是这个库已经有任务在排 / 在跑。所以只说事实和去哪儿看，整库重排只作为
+        // 「要从头重算」时的那条路点名，不当成这一格的处方。
+        Some(CatchUpOutcome::Skipped(reason)) => format!(
+            "这次没有另排模型补算：{reason}（这个库的任务与水位看 /api/v1/tasks 与 /api/v1/health；\
+             要把全库从头重算一遍用 POST /api/v1/dbnums/{dbnum}/model/rebuild）"
+        ),
+        None => "模型补算留给下一拍周期对账".to_owned(),
+    };
+    format!(
+        "dbnum={dbnum}: 数据已是最新；人工执行是显式重试，已清：{}。{next}。\
+         清的是重试资格不是病因——原因没修好，它会照原样再停一次",
+        cleared.join("、")
+    )
+}
+
+/// 人工执行放行了模型侧的重试之后（[`release_model_retry`]），把这些库的模型补算这就重排，并把去向写回回执。
+///
+/// 重排用的是稳态补偿自己那一拍（`startup_reconcile::reconcile_model_catch_up_for`）：同一枚水位判据、同一个入队
+/// 形状、同样的节流闸，只看放行的这几个库——别的库照旧等周期对账。不重排的话，放行的库要等下一拍（默认 300 s）
+/// 才动，人看到的还是「我点了执行它不动」。没有放行的库时什么都不做。
+///
+/// 必须在本次扫描入队之后调：稳态补偿看的是队列快照，这个库已经有任务在排 / 在跑时不该再叠一条。
+pub(crate) async fn requeue_released_model_catch_up(
+    receipt: &mut crate::data_interface::batch_scheduler::ManualEnqueueReceipt,
+) {
+    if receipt.model_retry_released.is_empty() {
+        return;
+    }
+    let released: std::collections::BTreeSet<u32> = receipt
+        .model_retry_released
+        .iter()
+        .map(|released| released.dbnum)
+        .collect();
+    let outcomes =
+        crate::data_interface::startup_reconcile::reconcile_model_catch_up_for(Some(&released))
+            .await;
+    let notices: Vec<String> = receipt
+        .model_retry_released
+        .iter()
+        .map(|released| model_retry_notice(released, outcomes.get(&released.dbnum)))
+        .collect();
+    receipt.warnings.extend(notices);
+}
+
+/// 谁发起的这次扫描入队。人工执行（部署面板的执行 / 重新解析）是显式的重试指令；节点来源（Spec 041：节点生成缺数据、
+/// 人确认后带出所属库）不是：
+/// - 不清失败账、不放模型侧的重试，失败账上已停自动重跑的库照旧跳过；
+/// - 回退不改写成整库重建（不自动清库），记下就跳过；
+/// - 逐库的「没排」记进账本，目标库或任何前置库排不了，就在开新的一轮之前整次早退、一行都不排。
+enum EnqueueSource<'a> {
+    Manual,
+    Node(&'a mut NodeEnqueueLedger),
+}
+
+impl EnqueueSource<'_> {
+    fn is_manual(&self) -> bool {
+        matches!(self, Self::Manual)
+    }
+
+    fn refuse(&mut self, dbnum: u32, reason: IngestReason, detail: impl Into<String>) {
+        if let Self::Node(ledger) = self {
+            ledger.refuse(dbnum, reason, detail);
+        }
+    }
+
+    /// 只对目标库算数（已是最新、配置为仅记录并跳过）。
+    fn skip(&mut self, dbnum: u32, reason: IngestReason, detail: impl Into<String>) {
+        if let Self::Node(ledger) = self {
+            ledger.skip(dbnum, reason, detail);
+        }
+    }
+
+    /// 整次排不了，记在目标库名下（工程目录、执行范围、扫描阶段的阻断）。
+    fn refuse_all(&mut self, reason: IngestReason, detail: impl Into<String>) {
+        if let Self::Node(ledger) = self {
+            let target = ledger.target();
+            ledger.refuse(target, reason, detail);
+        }
+    }
+
+    /// 节点来源：失败账上已停自动重跑的库照旧跳过。跳过了返回 `true`。
+    fn skips_parked(&mut self, dbnum: u32, file_latest_sesno: i32) -> bool {
+        let Self::Node(ledger) = self else {
+            return false;
+        };
+        match crate::data_interface::batch_worker::peek_batch_failure(dbnum, file_latest_sesno) {
+            Some(failure) if failure.parked => {
+                ledger.refuse_parked(dbnum, failure);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn enqueues_nothing(
+        &self,
+        to_enqueue: &[crate::data_interface::batch_scheduler::DiscoveredBatch],
+    ) -> bool {
+        match self {
+            Self::Manual => false,
+            Self::Node(ledger) => {
+                ledger.enqueues_nothing(to_enqueue.iter().map(|found| found.dbnum))
+            }
+        }
+    }
+
+    /// 节点来源：这次带出的库都排上之后（活动闸内、没有 `.await`），给目标库排着的行打标记——队列暂停时它与
+    /// 它的前置库照样出队。人工执行不打。
+    fn tag_target(
+        &self,
+        scheduler: &crate::data_interface::batch_scheduler::BatchScheduler,
+        registry: &crate::data_interface::task_registry::TaskRegistry,
+        receipt: &ManualEnqueueReceipt,
+    ) {
+        if let Self::Node(ledger) = self
+            && let Some(origin) = ledger.origin_for(receipt)
+        {
+            scheduler.tag_node_origin(registry, ledger.target(), origin);
+        }
+    }
 }
 
 /// 冻结点「要不要清库」的三格裁决（ADR-021 §3 + 2026-09-10 重新计算契约 C2）。
@@ -184,7 +389,15 @@ fn needs_initial_load(
 /// `pub(crate)`：worker 的冻结点开窗预判（`batch_worker::batch_reroutes_to_initial_load`）
 /// 与执行体路由必须用同一个探针，否则「开不开暂存窗口」与「走不走基线」会各判各的。
 pub(crate) async fn dbnum_has_any_pe_row(dbnum: u32) -> anyhow::Result<bool> {
-    let mut response = SUL_DB
+    dbnum_has_any_pe_row_on(&SUL_DB, dbnum).await
+}
+
+/// 同 [`dbnum_has_any_pe_row`]，探的是 `db` 那个库。
+pub(crate) async fn dbnum_has_any_pe_row_on(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+    dbnum: u32,
+) -> anyhow::Result<bool> {
+    let mut response = db
         .query(format!(
             "SELECT VALUE record::id(id) FROM pe WHERE dbnum = {dbnum} LIMIT 1;"
         ))
@@ -939,7 +1152,7 @@ pub fn build_owner_overlay(
 //
 // Pure core only. The persist path (increment_pipeline) will call
 // [`extract_reverse_ref_edges`] per changed element and store each
-// `referenced → referrer` edge; [`resolve_unit_rollup`] then loads that index
+// `referenced → referrer` edge; [`resolve_unit_rollup_on`] then loads that index
 // into `OwnershipSnapshot::ref_reversal` so [`build_unit_rollup`] cascades a
 // shared-catalogue/spec or connection change to every referrer's delivery unit.
 // SurrealQL emit + query are the remaining DB wiring (need a live Surreal/E3D).
@@ -1450,22 +1663,38 @@ async fn fetch_ref_rev_edges_on(
 ///
 /// 那一档不维护 `ref_rev`（`increment_pipeline` 跳过 `maintain_reverse_index`），查出来的
 /// 空集与「这个元素真的没有引用者」长得一模一样——而后者会让引用它的根静默不重生成。
-/// 报错让调用方走既有的退化路：`resolve_unit_rollup` 置 `cascade_deferred`、
+/// 报错让调用方走既有的退化路：`resolve_unit_rollup_on` 置 `cascade_deferred`、
 /// `expand_live_reverse_cascade` 让那条工作项失败，两条都是看得见的。
+///
+/// `face` 必须是 `db` 那个库的形态：形态决定它维不维护 `ref_rev`。
 async fn fetch_ref_rev_edges(
+    face: crate::options::DataFace,
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
     seeds: &HashSet<RefnoEnum>,
 ) -> anyhow::Result<Vec<(RefnoEnum, RefnoEnum)>> {
     anyhow::ensure!(
-        !crate::options::data_face().is_read_through(),
+        !face.is_read_through(),
         "ref_rev 在读透形态下不维护（ADR-063），不能当反向查询的源；反查请走文件引用表"
     );
-    fetch_ref_rev_edges_on(&SUL_DB, seeds).await
+    fetch_ref_rev_edges_on(db, seeds).await
 }
 
 pub(crate) async fn load_ref_reversal(
     seeds: &HashSet<RefnoEnum>,
 ) -> anyhow::Result<HashMap<RefnoEnum, Vec<RefnoEnum>>> {
-    Ok(assemble_ref_reversal(&fetch_ref_rev_edges(seeds).await?))
+    load_ref_reversal_on(&SUL_DB, crate::options::data_face(), seeds).await
+}
+
+/// 同 [`load_ref_reversal`]，反查读的是 `db` 那个库，形态取 `data_face`——
+/// 形态决定那个库维不维护 `ref_rev`（ADR-063 D3）。
+pub(crate) async fn load_ref_reversal_on(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+    data_face: crate::options::DataFace,
+    seeds: &HashSet<RefnoEnum>,
+) -> anyhow::Result<HashMap<RefnoEnum, Vec<RefnoEnum>>> {
+    Ok(assemble_ref_reversal(
+        &fetch_ref_rev_edges(data_face, db, seeds).await?,
+    ))
 }
 
 /// Catalogue/spec reference chains (`TABITE→SPCO→SCOM→BRAN`) are only a few hops
@@ -1553,14 +1782,17 @@ where
 /// A single-hop load would silently stop [`build_unit_rollup`]'s cascade walk at
 /// the first catalogue intermediate, because that intermediate is not itself a
 /// changed element and so would have no entry in the map (ADR-003 B3).
-pub(crate) async fn load_ref_reversal_closure(
+/// 逐跳反查读的是 `db` 那个库，形态取 `data_face`。
+pub(crate) async fn load_ref_reversal_closure_on(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+    data_face: crate::options::DataFace,
     seeds: &HashSet<RefnoEnum>,
 ) -> anyhow::Result<(HashMap<RefnoEnum, Vec<RefnoEnum>>, bool)> {
     collect_ref_reversal_closure_with_limit(
         seeds,
         MAX_REVERSE_CASCADE_REFERRERS,
         Some(MAX_REVERSE_CASCADE_HOPS),
-        |frontier| async move { fetch_ref_rev_edges(&frontier).await },
+        |frontier| async move { fetch_ref_rev_edges(data_face, db, &frontier).await },
     )
     .await
 }
@@ -1649,15 +1881,24 @@ async fn fetch_base_graph_nodes_on(
 }
 
 async fn fetch_base_graph_nodes(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
     frontier: HashSet<RefnoEnum>,
 ) -> anyhow::Result<Vec<(RefnoEnum, OwnerNode)>> {
-    fetch_base_graph_nodes_on(&SUL_DB, frontier).await
+    fetch_base_graph_nodes_on(db, frontier).await
 }
 
 pub(crate) async fn load_base_graph(
     seeds: HashSet<RefnoEnum>,
 ) -> anyhow::Result<HashMap<RefnoEnum, OwnerNode>> {
-    collect_base_graph(seeds, fetch_base_graph_nodes).await
+    collect_base_graph(seeds, |frontier| fetch_base_graph_nodes(&SUL_DB, frontier)).await
+}
+
+/// 同 [`load_base_graph`]，走的是 `db` 那个库的 PE/OWNER 图。
+pub(crate) async fn load_base_graph_on(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+    seeds: HashSet<RefnoEnum>,
+) -> anyhow::Result<HashMap<RefnoEnum, OwnerNode>> {
+    collect_base_graph(seeds, |frontier| fetch_base_graph_nodes(db, frontier)).await
 }
 
 /// Delivery-unit accumulator (internal to [`build_unit_rollup`]).
@@ -1927,7 +2168,7 @@ pub fn build_unit_rollup(
 /// Read-only: loads the pre-update PE/OWNER chains from Surreal, overlays the
 /// window's OWNER coverage graph, then runs the pure [`build_unit_rollup`]. The
 /// reverse index is loaded as a TRANSITIVE closure
-/// ([`load_ref_reversal_closure`]) because the rollup walks it hop by hop.
+/// ([`load_ref_reversal_closure_on`]) because the rollup walks it hop by hop.
 #[derive(Debug, Default)]
 pub(crate) struct ResolvedUnitRollup {
     pub units: Vec<DeliveryUnitSummary>,
@@ -1944,7 +2185,11 @@ pub(crate) struct ResolvedUnitRollup {
 /// `gate_candidates` 是要过 XGEOMETRY 门的那批 refno（位姿目标与删除目标）——它们**不在**
 /// `details` 里（`details` 已被 `mask_details_to_regen` 掩成只剩 Regen 类），所以必须单独
 /// 传进来，否则它们的 owner 链根本不会被加载进快照。
-pub(crate) async fn resolve_unit_rollup(
+/// 反查闭包与属主图都读 `db` 那个库；`data_face` 是那个库的形态
+/// （形态决定它维不维护 `ref_rev`，ADR-063 D3）。
+pub(crate) async fn resolve_unit_rollup_on(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+    data_face: crate::options::DataFace,
     dbnum: u32,
     range_eles: &BTreeMap<u32, Vec<EleOperationData>>,
     details: &[NetChangeDetail],
@@ -1956,7 +2201,7 @@ pub(crate) async fn resolve_unit_rollup(
 
     let change_refnos: HashSet<RefnoEnum> = details.iter().map(|d| d.refno).collect();
     let (ref_reversal, cascade_deferred, mut lookup_warnings) =
-        match load_ref_reversal_closure(&change_refnos).await {
+        match load_ref_reversal_closure_on(db, data_face, &change_refnos).await {
             Ok((ref_reversal, truncated)) => {
                 let warnings = truncated
                     .then(|| {
@@ -1981,6 +2226,7 @@ pub(crate) async fn resolve_unit_rollup(
 
     let (units, no_generation, mut warnings, xgeometry_gated) =
         resolve_unit_rollup_with_ref_reversal(
+            db,
             dbnum,
             range_eles,
             details,
@@ -1998,7 +2244,9 @@ pub(crate) async fn resolve_unit_rollup(
     })
 }
 
+/// 反查闭包已经由调用方算好时的下半段。属主图读 `db` 那个库。
 async fn resolve_unit_rollup_with_ref_reversal(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
     dbnum: u32,
     range_eles: &BTreeMap<u32, Vec<EleOperationData>>,
     details: &[NetChangeDetail],
@@ -2026,7 +2274,7 @@ async fn resolve_unit_rollup_with_ref_reversal(
     seeds.extend(gate_candidates.iter().copied());
 
     let snap = OwnershipSnapshot {
-        base: load_base_graph(seeds).await.map_err(|error| {
+        base: load_base_graph_on(db, seeds).await.map_err(|error| {
             anyhow::anyhow!("dbnum={dbnum}: owner graph load failed: {error:#}")
         })?,
         overlay,
@@ -2078,13 +2326,15 @@ async fn resolve_report_rollups(
 /// DICT / …). Exclusion set on purpose: a row with a missing db_type keeps the
 /// conservative design-side treatment, so a legacy watermark record can only
 /// over-regenerate, never drop a cascade root.
-async fn load_non_design_dbnums() -> anyhow::Result<HashSet<u32>> {
+async fn load_non_design_dbnums_on(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+) -> anyhow::Result<HashSet<u32>> {
     #[derive(Deserialize)]
     struct Row {
         dbnum: Option<u32>,
     }
     let table = crate::data_interface::dbnum_state::WATERMARK_TABLE;
-    let mut response = SUL_DB
+    let mut response = db
         .query(format!(
             "SELECT dbnum FROM {table} WHERE db_type != NONE AND db_type != '' \
              AND db_type != 'DESI';"
@@ -2115,12 +2365,6 @@ pub(crate) fn referrer_is_design(dbnum: Option<u32>, non_design_dbnums: &HashSet
 ///
 /// 查不到记录、或记录上没有这个字段的引用者不出现在返回值里，由
 /// [`referrer_is_design`] 按「未知 → 保守保留」处理。
-async fn load_referrer_dbnums(
-    referrers: &HashSet<RefnoEnum>,
-) -> anyhow::Result<HashMap<RefnoEnum, u32>> {
-    load_referrer_dbnums_on(&SUL_DB, referrers).await
-}
-
 async fn load_referrer_dbnums_on(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
     referrers: &HashSet<RefnoEnum>,
@@ -2174,6 +2418,7 @@ async fn load_referrer_dbnums_on(
 /// would otherwise be mistaken for a normal-granularity root and enqueue
 /// junk regen work that fails forever.
 pub(crate) async fn expand_live_reverse_cascade(
+    env: TaskEnv<'_>,
     seed: RefnoEnum,
 ) -> anyhow::Result<Vec<crate::data_interface::generation_root::GenerationRoot>> {
     use crate::data_interface::generation_root::{
@@ -2181,29 +2426,29 @@ pub(crate) async fn expand_live_reverse_cascade(
     };
 
     let unit_types = configured_delivery_unit_types();
-    let non_design_dbnums = load_non_design_dbnums().await?;
+    let non_design_dbnums = load_non_design_dbnums_on(env.db).await?;
     let (reversal, _) = collect_ref_reversal_closure_with_limit(
         &HashSet::from([seed]),
         usize::MAX,
         None,
-        |frontier| async move { fetch_ref_rev_edges(&frontier).await },
+        |frontier| async move { fetch_ref_rev_edges(env.data_face, env.db, &frontier).await },
     )
     .await?;
     let referrers = reversal.values().flatten().copied().collect::<HashSet<_>>();
-    let graph = load_base_graph(referrers.clone()).await?;
-    let referrer_dbnums = load_referrer_dbnums(&referrers).await?;
+    let graph = load_base_graph_on(env.db, referrers.clone()).await?;
+    let referrer_dbnums = load_referrer_dbnums_on(env.db, &referrers).await?;
     let mut unresolved: Vec<String> = Vec::new();
     let mut roots = BTreeMap::new();
 
-    for referrer in referrers {
-        let dbnum = referrer_dbnums.get(&referrer).copied();
+    for referrer in &referrers {
+        let dbnum = referrer_dbnums.get(referrer).copied();
         if dbnum.is_none() {
             unresolved.push(referrer.to_pdms_str());
         }
         if !referrer_is_design(dbnum, &non_design_dbnums) {
             continue;
         }
-        if let Some(root) = resolve_element_generation_root(referrer, &unit_types, |candidate| {
+        if let Some(root) = resolve_element_generation_root(*referrer, &unit_types, |candidate| {
             graph.get(&candidate).map(|node| GenerationNode {
                 owner: node.owner,
                 noun: node.noun.clone(),
@@ -2221,6 +2466,19 @@ pub(crate) async fn expand_live_reverse_cascade(
             "反向级联：{} 个引用者查不到所属库号（pe.dbnum 缺失），已按设计侧保守保留；样例: {}",
             unresolved.len(),
             skip_samples(&unresolved)
+        );
+        log::warn!("{message}");
+        println!("{message}");
+    }
+    // T-P-5（ADR-063 CATA `ref_rev` 收口）：一个引用者都反查不到时，`ref_rev` 里没有这个目录件的
+    // 入边——要么它真的没人引用，要么这张引用表是空的 / 没建索引 / 没被解析过。后两种会让级联
+    // **静默漏算**（设计实例该重算却没排），而上面那条告警只在「查得到引用者、查不到库号」时
+    // 才响。所以空集必须单独说出来，不能与「确实没人引用」混成同一个静默返回。
+    if referrers.is_empty() {
+        let message = format!(
+            "反向级联：目录件 {} 在 ref_rev 里没有任何入边，本次不展开任何设计根\
+             （若这是空索引 / 未解析的库，级联会漏算，请核对 ref_rev）",
+            seed.to_pdms_str()
         );
         log::warn!("{message}");
         println!("{message}");
@@ -2314,6 +2572,11 @@ pub struct DataBatchResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_advance:
         Option<crate::data_interface::window_root_plan::CredentialAdvanceReceipt>,
+    /// 本窗模型规划的左端（`model_plan_base_sesno` 的返回值，ADR-092 D1）：收尾的
+    /// 连续性闸拿它与库上 `model_sesno` 比，越线拒盖。只在窗口路径上有；ModelOnly
+    /// 等无窗批次是 `None`，任务侧回退到入队声明的 `model_start_sesno`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_base_sesno: Option<i32>,
 }
 
 impl DataBatchResult {
@@ -2504,9 +2767,10 @@ pub struct UnitTask {
     pub transform: Option<TransformUnit>,
     /// 单元级发布（ADR-080 D9）的提示：这个根是本窗规划出来的 regen 根，`source_start_sesno` 是本窗
     /// `plan_update(S→T)` 的基线 S——执行体的幂等闸拿它对回执，生产方拿它切子计划，两处必须是同一个 S。
-    /// `None` = 照旧整根重算：开关关着、规划退化、或这根不是本窗产物（级联 / 恢复 / 目录名单来的根，
-    /// 它们的回执不在本窗的 S 上，局部清单对不上）。与 `transform` 同时在时 **transform 优先、unit 兜底**
-    /// （实施约束 7）。
+    /// `None` = 照旧整根重算：开关关着、规划退化、这根不是本窗产物（目录级联 / 恢复 / 目录名单来的根，
+    /// 它们的回执不在本窗的 S 上，局部清单对不上），或这根是本窗某条级联（C2 / C8 / P4）的目标
+    /// （`ModelUpdatePlan::unit_publish_cascade_target_roots`，GitHub #144：级联要它重算的那一件不在
+    /// `plan_update` 切给它的子计划里）。与 `transform` 同时在时 **transform 优先、unit 兜底**（实施约束 7）。
     pub unit_publish: Option<UnitPublishHint>,
 }
 
@@ -2529,6 +2793,9 @@ pub struct UnitPublishHint {
 /// 每个新单元都带单元级发布提示（ADR-080 D9），`None` 时一个都不带、与今天逐位相同。
 /// `no_model_only_roots` 是计划上的 `unit_publish_no_model_only_roots`（`a/b`）：名单上的根提示里
 /// `no_model_only = true`（D10）；基线为 `None` 时名单不看。
+/// `cascade_target_roots` 是计划上的 `unit_publish_cascade_target_roots`（`a/b`，GitHub #144）：名单上的根
+/// **不带**单元级提示、整根重算——级联（C2 / C8 / P4）把它拉进来的理由在它自己的子计划里看不见，带着提示
+/// 执行体只会重建子计划点名的那几件。
 pub fn collect_unit_tasks(
     units: &[DeliveryUnitSummary],
     transform_units: &[TransformUnit],
@@ -2536,6 +2803,7 @@ pub fn collect_unit_tasks(
     end_sesno: i32,
     unit_publish_base_sesno: Option<u32>,
     no_model_only_roots: &[String],
+    cascade_target_roots: &[String],
 ) -> Vec<UnitTask> {
     let mut seen: HashSet<&str> = HashSet::new();
     let mut tasks = Vec::new();
@@ -2544,6 +2812,12 @@ pub fn collect_unit_tasks(
         if !unit.will_generate || root_deleted || !seen.insert(unit.root_refno.as_str()) {
             continue;
         }
+        // GitHub #144：级联目标根这一格按「没有基线」算——不带单元级提示，整根重算。
+        let unit_publish_base_sesno = unit_publish_base_sesno.filter(|_| {
+            !cascade_target_roots
+                .iter()
+                .any(|root| root == &unit.root_refno)
+        });
         tasks.push(UnitTask {
             dbnum,
             root_refno: unit.root_refno.clone(),
@@ -2870,6 +3144,11 @@ pub struct DbnumStatus {
     /// （ADR-0013 之后范围由 MDB 定）。与阻断不是一回事，界面上不许合成一行
     /// （QUEUE-FIELD-MAP §3）。
     pub excluded: bool,
+    /// 为什么被排除（[`Exclusion::reason`] 的代号）；没被排除时是 `null`。`/dbnums` 两种形态
+    /// 同一个谓词、同一套代号（2026-11-11）。
+    pub excluded_reason: Option<&'static str>,
+    /// 同一件事说给人听的那一句（与跳过日志、回执 `warnings` 里的是同一句）。
+    pub excluded_detail: Option<String>,
     /// 当前 MDB **声明了**这个库，但当前项目目录里没有它的文件。
     ///
     /// 它与 `excluded` 恰好是相反的意思，而队列面板此前只有那两档——于是同一个库
@@ -2945,6 +3224,84 @@ impl From<crate::data_interface::write_state::WriteState> for WriteStateColumns 
 pub struct DbnumStatusReport {
     pub dbnums: Vec<DbnumStatus>,
     pub warnings: Vec<String>,
+}
+
+/// 一个库被排除在本期执行范围之外的原因（`/dbnums` 的 `excluded_reason` / `excluded_detail`，spec §4.7）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Exclusion {
+    /// 代号，五选一：
+    ///
+    /// - `watch_dbnums`：监听名单（`DbOption.toml` 的 `watch_dbnums` / `serve --watch-dbnum`）没点它；
+    /// - `debug_dbnum`：`--debug-dbnum` 调试限定没点它；
+    /// - `not_declared_by_mdb`：当前 MDB 没声明这个设计库，`extra_element_dbnums` 补充名单里也没有；
+    /// - `db_type_not_ingested`：这种库类型不参与增量摄入（登记行没有类型也落在这一档）；
+    /// - `foreign_project`：别的项目的库（库号只在项目内唯一，本库按库号做键）。
+    pub reason: &'static str,
+    /// 说给人听的那一句：与跳过日志同一个出处（[`skip_reason`]），名单与它的来源都在里面。
+    ///
+    /// [`skip_reason`]: crate::data_interface::increment_manager::skip_reason
+    pub detail: String,
+}
+
+/// 已知 [`in_scope_with`] 判了「不进」，说出是哪一道门。
+///
+/// 次序与跳过日志的唯一分发点 `increment_manager::skip_reason` 相同——监听限定 → 调试限定 → MDB 范围——
+/// 所以面板上的原因与日志里的那一句不会各说各的。三道都放行还被挡，只剩 `in_scope_with` 开头那两道跨项目过滤。
+fn exclusion_of(scope: &UpdateScope, db_type: &str, dbnum: u32) -> Exclusion {
+    use crate::data_interface::increment_manager::{
+        debug_scope_admits, skip_reason, watch_scope_admits,
+    };
+    // 监听 / 调试限定只收窄 watcher 自己扫出来的活，对按库号点名的不设限范围不生效（同 `in_scope_with`）。
+    let gated = !scope.is_unrestricted();
+    let reason = if gated && !watch_scope_admits(db_type, dbnum) {
+        "watch_dbnums"
+    } else if gated && !debug_scope_admits(db_type, dbnum) {
+        "debug_dbnum"
+    } else if scope.admits(db_type, dbnum) {
+        "foreign_project"
+    } else if matches!(db_type, "DESI" | "ISOD") {
+        "not_declared_by_mdb"
+    } else {
+        "db_type_not_ingested"
+    };
+    let detail = if reason == "foreign_project" {
+        format!(
+            "别的项目的库，不进本库的数据域: 类型={db_type}, 编号={dbnum}\
+             （库号只在项目内唯一，本库的状态层按库号做键）"
+        )
+    } else {
+        skip_reason(scope, db_type, dbnum)
+    };
+    Exclusion { reason, detail }
+}
+
+/// 当前 MDB 的一个元素库此刻的文件事实：成员绑定的那份文件，和它文件头上的最新会话号。
+///
+/// `/dbnums` 带身份的形态拿它盖掉登记表里「上次扫描看到的」那几格（[`AiosDBManager::dbnum_statuses`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LiveMemberFile {
+    db_type: String,
+    file_name: String,
+    file_path: String,
+    file_size: u64,
+    file_latest_sesno: i32,
+}
+
+/// `/dbnums` 一个登记行报哪个 `(file_latest_sesno, file_size)`：**文件此刻的，不是登记表里上次扫描看到的**。
+///
+/// 1. 当前 MDB 的成员：成员绑定的那份文件此刻的头——引导形状、节点模型状态读的也是它；
+/// 2. 不是成员的库（目录库、系统库、补充名单里的库）：这一趟刚扫到的那份（`scanned`，只在恰好扫到一份时给）；
+/// 3. 都没有（被排除又不是成员、文件够不着）：才退回登记表里的观察值 `stored`。
+fn reported_file_facts(
+    live: Option<&LiveMemberFile>,
+    scanned: Option<(i32, u64)>,
+    stored: (i32, u64),
+) -> (i32, u64) {
+    match (live, scanned) {
+        (Some(live), _) => (live.file_latest_sesno, live.file_size),
+        (None, Some(scanned)) => scanned,
+        (None, None) => stored,
+    }
 }
 
 /// A candidate DB file discovered during the project scan.
@@ -3277,6 +3634,156 @@ fn sys_metadata_candidates<'a>(
     ordered.into_iter().map(|(_, cand)| cand).collect()
 }
 
+static CANDIDATE_HEADER_CACHE: Lazy<
+    DashMap<PathBuf, (u64, Option<std::time::SystemTime>, Option<DbBasicInfo>)>,
+> = Lazy::new(DashMap::new);
+
+static CANDIDATE_SESNO_CACHE: Lazy<
+    DashMap<PathBuf, (u64, Option<std::time::SystemTime>, u32)>,
+> = Lazy::new(DashMap::new);
+
+struct CandidateHeaderProbe {
+    file_size: u64,
+    stamp: Option<(u64, Option<std::time::SystemTime>)>,
+    file_modified_at: Option<String>,
+    info: Option<DbBasicInfo>,
+    warning: Option<String>,
+    cache_hit: bool,
+}
+
+fn read_candidate_header_cached(path: &std::path::Path) -> CandidateHeaderProbe {
+    let metadata = path.metadata().ok();
+    if metadata.as_ref().is_some_and(|meta| meta.len() < 60) {
+        CANDIDATE_HEADER_CACHE.remove(path);
+        return CandidateHeaderProbe {
+            file_size: 0,
+            stamp: None,
+            file_modified_at: None,
+            info: None,
+            warning: None,
+            cache_hit: false,
+        };
+    }
+    let stamp = metadata
+        .as_ref()
+        .map(|meta| (meta.len(), meta.modified().ok()));
+    if let Some((len, modified)) = stamp
+        && let Some(hit) = CANDIDATE_HEADER_CACHE.get(path)
+        && hit.0 == len
+        && hit.1 == modified
+    {
+        let file_modified_at = metadata.as_ref().and_then(file_modified_rfc3339);
+        return match &hit.2 {
+            Some(info) => CandidateHeaderProbe {
+                file_size: len,
+                stamp,
+                file_modified_at,
+                info: Some(info.clone()),
+                warning: None,
+                cache_hit: true,
+            },
+            None => CandidateHeaderProbe {
+                file_size: 0,
+                stamp: None,
+                file_modified_at: None,
+                info: None,
+                warning: Some(format!(
+                    "跳过头 60 字节不是 dabacon 描述符页的文件 {}",
+                    path.display()
+                )),
+                cache_hit: true,
+            },
+        };
+    }
+
+    let mut header = [0u8; 60];
+    let header_result = std::fs::File::open(path).and_then(|mut file| {
+        file.read_exact(&mut header)?;
+        Ok(())
+    });
+    if let Err(error) = header_result {
+        CANDIDATE_HEADER_CACHE.remove(path);
+        return CandidateHeaderProbe {
+            file_size: 0,
+            stamp: None,
+            file_modified_at: None,
+            info: None,
+            warning: Some(format!(
+                "跳过无法读取数据库头的文件 {}: {error}",
+                path.display()
+            )),
+            cache_hit: false,
+        };
+    }
+    let Some(info) = DbBasicInfo::from_header_bytes(&header) else {
+        if let Some((len, modified)) = stamp {
+            CANDIDATE_HEADER_CACHE.insert(path.to_path_buf(), (len, modified, None));
+        } else {
+            CANDIDATE_HEADER_CACHE.remove(path);
+        }
+        return CandidateHeaderProbe {
+            file_size: 0,
+            stamp: None,
+            file_modified_at: None,
+            info: None,
+            warning: Some(format!(
+                "跳过头 60 字节不是 dabacon 描述符页的文件 {}",
+                path.display()
+            )),
+            cache_hit: false,
+        };
+    };
+    let file_size = metadata.as_ref().map(|m| m.len()).unwrap_or_default();
+    let file_modified_at = metadata.as_ref().and_then(file_modified_rfc3339);
+    if let Some((len, modified)) = stamp {
+        CANDIDATE_HEADER_CACHE.insert(path.to_path_buf(), (len, modified, Some(info.clone())));
+    }
+    CandidateHeaderProbe {
+        file_size,
+        stamp,
+        file_modified_at,
+        info: Some(info),
+        warning: None,
+        cache_hit: false,
+    }
+}
+
+fn read_candidate_sesno_cached(
+    path: &std::path::Path,
+    hint_stamp: Option<(u64, Option<std::time::SystemTime>)>,
+) -> Result<(u32, bool), String> {
+    let stamp = hint_stamp.or_else(|| {
+        path.metadata()
+            .ok()
+            .map(|meta| (meta.len(), meta.modified().ok()))
+    });
+    if let Some((len, modified)) = stamp
+        && let Some(hit) = CANDIDATE_SESNO_CACHE.get(path)
+        && hit.0 == len
+        && hit.1 == modified
+    {
+        return Ok((hit.2, true));
+    }
+    let fresh_stamp = path
+        .metadata()
+        .ok()
+        .map(|meta| (meta.len(), meta.modified().ok()))
+        .or(stamp);
+    let sesno = match crate::data_interface::db_file_header::latest_sesno(path) {
+        Ok(sesno) => sesno,
+        Err(error) => {
+            CANDIDATE_SESNO_CACHE.remove(path);
+            return Err(format!("{error}"));
+        }
+    };
+    if let Some((len, modified)) = fresh_stamp {
+        CANDIDATE_SESNO_CACHE.insert(path.to_path_buf(), (len, modified, sesno));
+    } else {
+        CANDIDATE_SESNO_CACHE.remove(path);
+    }
+    Ok((sesno, false))
+}
+
 impl AiosDBManager {
     /// Idempotently establish the current-file baseline for one project dbnum.
     ///
@@ -3310,7 +3817,8 @@ impl AiosDBManager {
         // Direct initializers do not run the automatic watcher's sweep. Install
         // the same full Catalogue/identity manifests first; watch_dbnums only
         // chooses DESI work and must not remove dependencies of that work.
-        self.prepare_dependency_manifests_for_initialization()?;
+        self.prepare_dependency_manifests_for_initialization()
+            .await?;
         let project_dir = resolve_project_root(&self.db_option, project)
             .ok_or_else(|| anyhow::anyhow!("无法解析项目目录: {project}"))?;
         let mut warnings = Vec::new();
@@ -3318,15 +3826,17 @@ impl AiosDBManager {
         // 按 dbnum 点名的入口不设范围门：调用方已经自己决定了要哪个库，
         // 再套一层 MDB 门只会把点名挡掉；`watch_dbnums` / `--debug-dbnum` 两道监听门
         // 同理不生效（`in_scope_with` 对 unrestricted 放行）。
-        let mut scanned = self.scan_project_candidates(
-            project,
-            &project_dir,
-            &UpdateScope::unrestricted(),
-            &mut warnings,
-            // 不设限的点名入口没有「范围外」一说，这份清单必然为空。
-            &mut Vec::new(),
-            &mut duplicate_paths,
-        );
+        let mut scanned = self
+            .scan_project_candidates(
+                project,
+                &project_dir,
+                &UpdateScope::unrestricted(),
+                &mut warnings,
+                // 不设限的点名入口没有「范围外」一说，这份清单必然为空。
+                &mut Vec::new(),
+                &mut duplicate_paths,
+            )
+            .await;
         let candidates = scanned.shift_remove(&dbnum).ok_or_else(|| {
             // 门都不设了还找不到，只剩三种成因：目录里没这个文件、它属于别的项目
             // （跨项目过滤，数据域不是口味）、文件头读不出来（在 warnings 里）。把现场
@@ -3398,14 +3908,16 @@ impl AiosDBManager {
             .ok_or_else(|| anyhow::anyhow!("无法解析项目目录: {project}"))?;
         let mut warnings = Vec::new();
         let mut duplicate_paths = BTreeMap::new();
-        let candidates = self.scan_project_candidates(
-            project,
-            &project_dir,
-            &UpdateScope::unrestricted(),
-            &mut warnings,
-            &mut Vec::new(),
-            &mut duplicate_paths,
-        );
+        let candidates = self
+            .scan_project_candidates(
+                project,
+                &project_dir,
+                &UpdateScope::unrestricted(),
+                &mut warnings,
+                &mut Vec::new(),
+                &mut duplicate_paths,
+            )
+            .await;
         let mut outcomes = Vec::new();
         for cand in sys_metadata_candidates(candidates.values().flatten()) {
             let applied = DbnumState::applied_sesno(cand.db_num).await?;
@@ -3472,8 +3984,74 @@ impl AiosDBManager {
         file_latest_sesno: i32,
         model: crate::data_interface::dbnum_initialize::ModelHalf,
     ) -> anyhow::Result<crate::data_interface::dbnum_initialize::InitializationOutcome> {
+        self.initialize_dbnum_baseline_in(
+            TaskEnv::process(),
+            project,
+            dbnum,
+            file_name,
+            file_path,
+            extract_parent,
+            db_type,
+            file_latest_sesno,
+            model,
+        )
+        .await
+    }
+
+    /// 同 [`Self::initialize_dbnum_baseline`]：身份门、水位、计数、半截基线清理与幂等收口读写
+    /// `env.db`，初始化收 `env.db` 与 `env.db_option`；初始化前清模型面
+    /// （`clear_model_face_before_initial`）仍走本进程的库。
+    ///
+    /// 整段与库连接竞速（ADR-104 决定 3，[`bounded_by_link`]）：断开时丢下内层直接失败，写入标记仍是
+    /// writing。读写库都在内层里，外壳不加别的。
+    ///
+    /// [`bounded_by_link`]: crate::data_interface::dbnum_initialize::bounded_by_link
+    pub(crate) async fn initialize_dbnum_baseline_in(
+        &self,
+        env: TaskEnv<'_>,
+        project: &str,
+        dbnum: u32,
+        file_name: &str,
+        file_path: &std::path::Path,
+        extract_parent: Option<&std::path::Path>,
+        db_type: &str,
+        file_latest_sesno: i32,
+        model: crate::data_interface::dbnum_initialize::ModelHalf,
+    ) -> anyhow::Result<crate::data_interface::dbnum_initialize::InitializationOutcome> {
+        crate::data_interface::dbnum_initialize::bounded_by_link(
+            &crate::sul_db_link::LinkHandle::process(),
+            dbnum,
+            self.initialize_dbnum_baseline_unbounded_in(
+                env,
+                project,
+                dbnum,
+                file_name,
+                file_path,
+                extract_parent,
+                db_type,
+                file_latest_sesno,
+                model,
+            ),
+        )
+        .await
+    }
+
+    /// [`Self::initialize_dbnum_baseline_in`] 的内层，只由外壳调：这里的读写库不认库连接，断开时靠外壳截断。
+    async fn initialize_dbnum_baseline_unbounded_in(
+        &self,
+        env: TaskEnv<'_>,
+        project: &str,
+        dbnum: u32,
+        file_name: &str,
+        file_path: &std::path::Path,
+        extract_parent: Option<&std::path::Path>,
+        db_type: &str,
+        file_latest_sesno: i32,
+        model: crate::data_interface::dbnum_initialize::ModelHalf,
+    ) -> anyhow::Result<crate::data_interface::dbnum_initialize::InitializationOutcome> {
         use crate::data_interface::dbnum_initialize::{
-            InitializationOutcome, InitializationRequest, baseline_counts, initialize,
+            InitializationOutcome, InitializationRequest, ModelHalf, baseline_counts_on,
+            clear_model_face_before_initial, initialize,
         };
 
         // 基线也要留下文件身份（file_path / db_type / file_name / 观察值）：
@@ -3484,7 +4062,8 @@ impl AiosDBManager {
         // 都定位不到（2026-08-13）。身份裁决仍是基线的硬门：阻断异常不得借
         // 基线覆盖旧身份，回退必须经共享队列进入 worker 冻结点复核和清库。
         match self
-            .scan_and_check_file(
+            .scan_and_check_file_on(
+                env.db,
                 project,
                 file_path,
                 file_name,
@@ -3504,11 +4083,12 @@ impl AiosDBManager {
             ),
         }
 
-        let applied_sesno = DbnumState::applied_sesno(dbnum).await?;
-        let (mut count, root_count) = baseline_counts(dbnum).await?;
+        let applied_sesno = DbnumState::applied_sesno_on(env.db, dbnum).await?;
+        let (mut count, root_count) = baseline_counts_on(env.db, dbnum).await?;
         if baseline_has_uncommitted_rows(count, applied_sesno) {
             // 半截基线只有一种清法（ADR-071 S5，d-300）：没有「预备中的初始化 run」可认领它。
-            let wiped = crate::data_interface::fast_delete::wipe_dbnum_for_reinit(dbnum).await?;
+            let wiped =
+                crate::data_interface::fast_delete::wipe_dbnum_for_reinit_on(env.db, dbnum).await?;
             println!(
                 "dbnum={dbnum} 清理未提交基线残留 PE={}，从水位 0 重新解析",
                 wiped.pe_rows
@@ -3518,10 +4098,21 @@ impl AiosDBManager {
         // 与增量收口同一把尺子：水位落在 `file_latest_sesno` 上，就存那一条保存的写入时刻。
         let target_time = session_time_rfc3339(project, file_path, file_latest_sesno);
         if baseline_needs_full_parse(count, applied_sesno) {
+            // `Initial` 直写只插不删：模型面还有本库的行就先清，清不干净不开工（T-D-6；只数 `pe` 看不见它们）。
+            // `Skip` 不写模型面，不清。
+            if model == ModelHalf::Generate {
+                let cleared = clear_model_face_before_initial(dbnum).await?;
+                if cleared > 0 {
+                    println!(
+                        "dbnum={dbnum} 初始化前清掉模型面残留 {cleared} 行（Initial 直写只插不删）"
+                    );
+                }
+            }
             // 解析 ∥ 生成 ∥ 两条写入 lane → 核对 → 一笔收尾（applied + model + 写入标记）。
             // 失败先清库再 Err；核对不过 Err 不清库（下一轮按半截基线清）。
             return initialize(
-                &self.db_option,
+                env.db,
+                env.db_option,
                 InitializationRequest {
                     project,
                     dbnum,
@@ -3538,7 +4129,8 @@ impl AiosDBManager {
         }
         // 已有行、水位也在——只有规格工具重复点名一个已建基线的库才走到这里：不重解析、不动模型，
         // 只把这一版的水位与空基线凭据再收口一次（单调 `math::max`，幂等）。
-        crate::data_interface::increment_tail::finalize_baseline(
+        crate::data_interface::increment_tail::finalize_baseline_on(
+            env.db,
             dbnum,
             file_latest_sesno,
             target_time.as_deref(),
@@ -3582,8 +4174,9 @@ impl AiosDBManager {
         let scope = self.update_scope(mdb).await?;
 
         warnings.extend(scope.warning().map(str::to_owned));
-        let (by_dbnum, shadowed, phase_blockers) =
-            self.scan_initialization_candidates(project, &scope, &mut warnings);
+        let (by_dbnum, shadowed, phase_blockers) = self
+            .scan_initialization_candidates(project, &scope, &mut warnings)
+            .await;
         warnings.extend(
             phase_blockers
                 .iter()
@@ -3706,22 +4299,33 @@ impl AiosDBManager {
         let Some(project_dir) = resolve_project_root(&self.db_option, project) else {
             anyhow::bail!("无法解析项目目录: {project}");
         };
-        if !project_dir.exists() {
+        let exists_dir = project_dir.clone();
+        let project_exists =
+            crate::data_interface::increment_manager::remote_io(move || exists_dir.exists())
+                .await;
+        if !project_exists {
             anyhow::bail!("项目目录不存在: {}", project_dir.display());
         }
         let scope = self.update_scope(mdb).await?;
         report.warnings.extend(scope.warning().map(str::to_owned));
+        // 当前 MDB 里各元素库此刻的文件事实（2026-11-11）。登记表里的 `file_latest_sesno` / `file_size` 是
+        // 「上次扫描看到的」：被监听名单排除的库不再被扫，那两格就停在排除之前——现场 1112 / 7999 / 7333
+        // 登记的是 739 / 219 / 1724，文件已经到 748 / 236 / 1732，于是本形态与引导形状对同一个库报两个数。
+        // 下面逐行改报文件头上此刻的数，与引导形状、节点模型状态同一个出处。
+        let live_files = self.live_member_files(&scope, &mut report.warnings).await;
 
         let mut duplicate_paths = BTreeMap::new();
-        let by_dbnum = self.scan_project_candidates(
-            project,
-            &project_dir,
-            &scope,
-            &mut report.warnings,
-            // 状态报告保持只读：范围外 CATA 不在这里落库（预览/入队两条路径会做）。
-            &mut Vec::new(),
-            &mut duplicate_paths,
-        );
+        let by_dbnum = self
+            .scan_project_candidates(
+                project,
+                &project_dir,
+                &scope,
+                &mut report.warnings,
+                // 状态报告保持只读：范围外 CATA 不在这里落库（预览/入队两条路径会做）。
+                &mut Vec::new(),
+                &mut duplicate_paths,
+            )
+            .await;
         let registered = DbnumState::list_registered().await?;
         let registered_dbnums: HashSet<u32> = registered.iter().map(|s| s.dbnum).collect();
         // durable 侧的房间就绪承诺（ADR-073 D14）与盖章之后按另一代写过根的那一格（F3 落库）：与两枚水位同一行读回，
@@ -3748,7 +4352,18 @@ impl AiosDBManager {
         );
 
         for state in registered {
-            let excluded = !self.in_scope(&scope, project, &state.db_type, state.dbnum);
+            let live = live_files.get(&state.dbnum);
+            // 登记行可以没有文件身份：只被房间盖章一类的写入碰过、从没被扫描登记过的库（现场 9 个，都是
+            // 监听名单之外的 MDB 成员）。成员绑定里有它的文件，身份就取自那里——否则这一行类型是空的，
+            // 既报不出文件，也会因为「类型不对」被说成另一种排除。
+            let from_member =
+                live.filter(|_| state.db_type.is_empty() && state.file_path.is_empty());
+            let db_type = match from_member {
+                Some(live) => live.db_type.clone(),
+                None => state.db_type.clone(),
+            };
+            let exclusion = self.exclusion(&scope, project, &db_type, state.dbnum);
+            let excluded = exclusion.is_some();
             let stored_path = state.file_path.replace('/', "\\").to_ascii_lowercase();
             let in_this_project =
                 !state.file_path.is_empty() && stored_path.starts_with(&project_prefix);
@@ -3785,18 +4400,38 @@ impl AiosDBManager {
                 None
             };
             let blocked = anomaly.as_ref().is_some_and(FileAnomaly::blocks);
+            // 文件最新会话号与大小报此刻的，不报登记表里上次扫描看到的（[`reported_file_facts`]）。
+            let scanned = by_dbnum
+                .get(&state.dbnum)
+                .filter(|candidates| candidates.len() == 1)
+                .map(|candidates| (candidates[0].file_latest_sesno, candidates[0].file_size));
+            let (file_latest_sesno, file_size) = reported_file_facts(
+                live,
+                scanned,
+                (state.file_latest_sesno, state.file_size),
+            );
+            let (file_name, file_path) = match from_member {
+                Some(live) => (live.file_name.clone(), live.file_path.clone()),
+                None => (state.file_name, state.file_path),
+            };
+            let (excluded_reason, excluded_detail) = match exclusion {
+                Some(exclusion) => (Some(exclusion.reason), Some(exclusion.detail)),
+                None => (None, None),
+            };
             report.dbnums.push(DbnumStatus {
                 dbnum: state.dbnum,
-                db_type: state.db_type,
-                file_name: state.file_name,
-                file_path: state.file_path,
-                file_size: state.file_size,
-                file_latest_sesno: state.file_latest_sesno,
+                db_type,
+                file_name,
+                file_path,
+                file_size,
+                file_latest_sesno,
                 applied_sesno: state.applied_sesno,
                 initialized: state.initialized,
                 anomaly,
                 blocked,
                 excluded,
+                excluded_reason,
+                excluded_detail,
                 not_in_project: false,
                 model: None,
                 write_state: None,
@@ -3829,6 +4464,8 @@ impl AiosDBManager {
                 anomaly,
                 blocked,
                 excluded: false,
+                excluded_reason: None,
+                excluded_detail: None,
                 not_in_project: false,
                 model: None,
                 write_state: None,
@@ -3841,6 +4478,26 @@ impl AiosDBManager {
         // 「不在 MDB 声明的名单里」，而那正好是相反的意思。
         for dbnum in scope.declared_desi() {
             if registered_dbnums.contains(&dbnum) || by_dbnum.contains_key(&dbnum) {
+                continue;
+            }
+            // 成员绑定里有它的文件、这一趟却没扫到，而且范围判定把它挡在外面：它是被监听 / 调试限定挡在扫描
+            // 之外的，不是「项目目录里没有这个文件」。照引导形状给出身份与文件最新会话号，标成排除并说明原因
+            // ——说成「够不着」就和引导形状讲反了。范围内却没扫到的仍按「够不着」报，那一档的含义不变。
+            if let Some(live) = live_files.get(&dbnum)
+                && let Some(exclusion) = self.exclusion(&scope, project, &live.db_type, dbnum)
+            {
+                report.dbnums.push(DbnumStatus {
+                    dbnum,
+                    db_type: live.db_type.clone(),
+                    file_name: live.file_name.clone(),
+                    file_path: live.file_path.clone(),
+                    file_size: live.file_size,
+                    file_latest_sesno: live.file_latest_sesno,
+                    excluded: true,
+                    excluded_reason: Some(exclusion.reason),
+                    excluded_detail: Some(exclusion.detail),
+                    ..Default::default()
+                });
                 continue;
             }
             report.dbnums.push(DbnumStatus {
@@ -3944,6 +4601,111 @@ impl AiosDBManager {
         in_scope_with(&self.db_option, scope, project, db_type, dbnum)
     }
 
+    /// 这个库为什么不进本期执行范围；进范围的回 `None`。
+    ///
+    /// 进不进仍只由 [`Self::in_scope`] 一个谓词定，这里只在它判了「不进」之后补上原因
+    /// （[`exclusion_of`]）。`/dbnums` 的两种形态都从这里取 `excluded` 与原因（2026-11-11）：
+    /// 带身份的那种在 [`Self::dbnum_statuses`] 里逐行取，引导形状在 handler 里对骨架的每个库取。
+    pub(crate) fn exclusion(
+        &self,
+        scope: &UpdateScope,
+        project: &str,
+        db_type: &str,
+        dbnum: u32,
+    ) -> Option<Exclusion> {
+        (!self.in_scope(scope, project, db_type, dbnum))
+            .then(|| exclusion_of(scope, db_type, dbnum))
+    }
+
+    /// 当前 MDB 各元素库此刻的文件事实，按库号。
+    ///
+    /// 文件取进程里登记的成员绑定（`current_mdb_sources`），最新会话号读文件头
+    /// （`model_source::latest_source_version_of_file`，按文件长度 + 修改时刻记忆，文件没动就不重读）
+    /// ——节点模型状态用的是同一个函数，引导形状读的是同一份文件的同一个头，所以三处是同一个数。
+    ///
+    /// 只在 `scope` 就是配置的那个 MDB 时才答：别的 MDB 的成员绑定不在进程里，拿这一份去答就是张冠李戴。
+    /// 读不到不是错：告警记一笔，这一趟那些行照旧报登记表里的观察值。
+    async fn live_member_files(
+        &self,
+        scope: &UpdateScope,
+        warnings: &mut Vec<String>,
+    ) -> HashMap<u32, LiveMemberFile> {
+        let configured = self.db_option.mdb_name.trim();
+        if configured.is_empty()
+            || scope.mdb() != aios_core::helper::to_e3d_name(configured).as_ref()
+        {
+            return HashMap::new();
+        }
+        let pins = match tokio::task::spawn_blocking(
+            crate::fast_model::e3d_model_service::current_mdb_sources,
+        )
+        .await
+        {
+            Ok(Ok((pins, _))) => pins,
+            Ok(Err(error)) => {
+                warnings.push(format!(
+                    "读不到当前 MDB 的成员文件清单，本次 file_latest_sesno 报的是登记表里上次扫描的观察值: {error:#}"
+                ));
+                return HashMap::new();
+            }
+            Err(error) => {
+                warnings.push(format!(
+                    "读取当前 MDB 的成员文件清单任务异常，本次 file_latest_sesno 报的是登记表里上次扫描的观察值: {error}"
+                ));
+                return HashMap::new();
+            }
+        };
+        let handles = pins
+            .into_iter()
+            .filter(|pin| crate::data_interface::model_source::is_element_db(&pin.db_type))
+            .filter_map(|pin| u32::try_from(pin.dbnum).ok().map(|dbnum| (dbnum, pin)))
+            .map(|(dbnum, pin)| {
+                crate::data_interface::increment_manager::remote_io(move || {
+                    let version = crate::data_interface::model_source::latest_source_version_of_file(
+                        dbnum,
+                        &pin.db_type,
+                        &pin.file,
+                    );
+                    let file_size = if version.is_ok() {
+                        std::fs::metadata(&pin.file)
+                            .map(|metadata| metadata.len())
+                            .unwrap_or_default()
+                    } else {
+                        0
+                    };
+                    (dbnum, pin, version, file_size)
+                })
+            })
+            .collect::<Vec<_>>();
+        let results = futures::future::join_all(handles).await;
+        let mut files = HashMap::new();
+        for (dbnum, pin, version, file_size) in results {
+            match version {
+                Ok(version) => {
+                    files.insert(
+                        dbnum,
+                        LiveMemberFile {
+                            db_type: pin.db_type.to_ascii_uppercase(),
+                            file_name: pin
+                                .file
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or_default()
+                                .to_owned(),
+                            file_path: pin.file.display().to_string(),
+                            file_size,
+                            file_latest_sesno: i32::try_from(version.sesno).unwrap_or(i32::MAX),
+                        },
+                    );
+                }
+                Err(error) => warnings.push(format!(
+                    "dbnum={dbnum}: 读不到库文件的最新会话，file_latest_sesno 报的是登记表里上次扫描的观察值: {error:#}"
+                )),
+            }
+        }
+        files
+    }
+
     /// 本期执行范围。
     ///
     /// **`None`（请求压根没带 mdb）才回落到配置**，那是旧客户端的兼容路径。
@@ -3978,7 +4740,7 @@ impl AiosDBManager {
     /// Build one complete manual/preview initialization manifest across every
     /// included project, then resolve DICT/CATA naked-dbnum ownership before
     /// any caller writes observations or enqueues rows.
-    fn scan_initialization_candidates(
+    async fn scan_initialization_candidates(
         &self,
         requested_project: &str,
         scope: &UpdateScope,
@@ -3996,44 +4758,61 @@ impl AiosDBManager {
         {
             projects.insert(0, requested_project.to_string());
         }
-        let mut by_dbnum: IndexMap<u32, Vec<FileCandidate>> = IndexMap::new();
-        let mut blockers = Vec::new();
-        for candidate_project in projects {
+        let project_scans = futures::future::join_all(projects.into_iter().map(|candidate_project| async move {
+            let mut local_warnings = Vec::new();
+            let mut local_blockers = Vec::new();
             let Some(candidate_dir) = resolve_project_root(&self.db_option, &candidate_project)
             else {
-                let message = format!("无法解析闭包项目目录（不在 MDB 闭包里或未定位）: {candidate_project}");
-                warnings.push(message.clone());
-                blockers.push(
+                let message =
+                    format!("无法解析闭包项目目录（不在 MDB 闭包里或未定位）: {candidate_project}");
+                local_warnings.push(message.clone());
+                local_blockers.push(
                     crate::data_interface::initialization_phase::PhaseBlocker::new(
                         crate::data_interface::initialization_phase::DataPhase::Meta,
                         message,
                     )
-                    .with_project(candidate_project.clone()),
+                    .with_project(candidate_project),
                 );
-                continue;
+                return (local_warnings, local_blockers, IndexMap::new());
             };
-            if !candidate_dir.exists() {
+            let check_dir = candidate_dir.clone();
+            let dir_exists = crate::data_interface::increment_manager::remote_io(move || {
+                check_dir.exists()
+            })
+            .await;
+            if !dir_exists {
                 let message = format!("闭包项目目录不存在: {}", candidate_dir.display());
-                warnings.push(message.clone());
-                blockers.push(
+                local_warnings.push(message.clone());
+                local_blockers.push(
                     crate::data_interface::initialization_phase::PhaseBlocker::new(
                         crate::data_interface::initialization_phase::DataPhase::Meta,
                         message,
                     )
-                    .with_project(candidate_project.clone()),
+                    .with_project(candidate_project),
                 );
-                continue;
+                return (local_warnings, local_blockers, IndexMap::new());
             }
             let mut ignored_out_of_scope = Vec::new();
             let mut project_duplicates = BTreeMap::new();
-            let scanned = self.scan_project_candidates(
-                &candidate_project,
-                &candidate_dir,
-                scope,
-                warnings,
-                &mut ignored_out_of_scope,
-                &mut project_duplicates,
-            );
+            let scanned = self
+                .scan_project_candidates(
+                    &candidate_project,
+                    &candidate_dir,
+                    scope,
+                    &mut local_warnings,
+                    &mut ignored_out_of_scope,
+                    &mut project_duplicates,
+                )
+                .await;
+            (local_warnings, local_blockers, scanned)
+        }))
+        .await;
+
+        let mut by_dbnum: IndexMap<u32, Vec<FileCandidate>> = IndexMap::new();
+        let mut blockers = Vec::new();
+        for (local_warnings, local_blockers, scanned) in project_scans {
+            warnings.extend(local_warnings);
+            blockers.extend(local_blockers);
             for (dbnum, candidates) in scanned {
                 by_dbnum.entry(dbnum).or_default().extend(candidates);
             }
@@ -4126,7 +4905,7 @@ impl AiosDBManager {
     /// （`cata_closure::load_dbnum_files_from_watermark` 的契约）。全新库上手动
     /// 引导（SYS meta 第一遍）往往是唯一跑过的扫描，这里不交出观察记录，
     /// 按需 CATA 就永远解不出依赖（parsed=0），BRAN/HANG 的目录几何生成不出来。
-    fn scan_project_candidates(
+    async fn scan_project_candidates(
         &self,
         project: &str,
         project_dir: &std::path::Path,
@@ -4147,104 +4926,165 @@ impl AiosDBManager {
             return by_dbnum;
         }
 
-        for entry in dirs
-            .iter()
-            .flat_map(|dir| WalkDir::new(dir).max_depth(INGEST_MAX_DEPTH))
-        {
-            let dir_entry = match entry {
-                Ok(e) => e,
-                Err(e) => {
-                    warnings.push(format!("遍历目录失败: {e}"));
+        // 目录枚举挪到 blocking 池（跳过目录与非候选库文件名后再并发读头）。
+        let (walk_warnings, candidate_entries) = match tokio::task::spawn_blocking(move || {
+            let mut walk_warnings = Vec::new();
+            let mut entries = Vec::new();
+            for entry in dirs
+                .iter()
+                .flat_map(|dir| WalkDir::new(dir).max_depth(INGEST_MAX_DEPTH))
+            {
+                let dir_entry = match entry {
+                    Ok(e) => e,
+                    Err(e) => {
+                        walk_warnings.push(format!("遍历目录失败: {e}"));
+                        continue;
+                    }
+                };
+                let file_type = dir_entry.file_type();
+                let path = dir_entry.path();
+                if file_type.is_dir() || (file_type.is_symlink() && path.is_dir()) {
                     continue;
                 }
-            };
-            let path = dir_entry.path();
-            // 黑名单 + AVEVA 库命名白名单合成的同一个谓词，三条自动路径共用它。
-            if path.is_dir() || !is_candidate_db_file(path) {
+                if !is_candidate_db_file(path) {
+                    continue;
+                }
+                let Some(file_name) = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_owned)
+                else {
+                    continue;
+                };
+                entries.push((path.to_path_buf(), file_name));
+            }
+            (walk_warnings, entries)
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(error) => {
+                warnings.push(format!("目录枚举线程异常退出: {error}"));
+                return by_dbnum;
+            }
+        };
+        warnings.extend(walk_warnings);
+
+        // 第一趟并发（remote_io）：metadata + 60 字节基础头；仅对范围内或 CATA 文件再读最新会话号。
+        let header_handles = candidate_entries
+            .into_iter()
+            .map(|(path, file_name)| {
+                crate::data_interface::increment_manager::remote_io(move || {
+                    let probe = read_candidate_header_cached(&path);
+                    (
+                        path,
+                        file_name,
+                        probe.file_size,
+                        probe.stamp,
+                        probe.file_modified_at,
+                        probe.info,
+                        probe.warning,
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        let header_results = futures::future::join_all(header_handles).await;
+
+        struct ScannedHeaderEntry {
+            path: PathBuf,
+            file_name: String,
+            file_size: u64,
+            stamp: Option<(u64, Option<std::time::SystemTime>)>,
+            file_modified_at: Option<String>,
+            db_type: String,
+            db_no: u32,
+            in_scope: bool,
+        }
+
+        let mut need_sesno = Vec::new();
+        for (path, file_name, file_size, stamp, file_modified_at, info, warn) in header_results {
+            if let Some(w) = warn {
+                warnings.push(w);
                 continue;
             }
-
-            let file_name = match path.file_name().and_then(|s| s.to_str()) {
-                Some(name) => name.to_string(),
-                None => continue,
+            let Some(DbBasicInfo { db_type, db_no, .. }) = info else {
+                continue;
             };
-
-            let metadata = path.metadata().ok();
-            if metadata.as_ref().is_some_and(|meta| meta.len() < 60) {
-                // Definitely not a PDMS database. Avoid both the legacy parser's
-                // short-read panic and noisy warnings for tiny config/data files.
+            let in_scope = self.in_scope(scope, project, &db_type, db_no);
+            if !in_scope && !db_type.eq_ignore_ascii_case("CATA") {
                 continue;
             }
-            let mut header = [0u8; 60];
-            let header_result = std::fs::File::open(path).and_then(|mut file| {
-                file.read_exact(&mut header)?;
-                Ok(())
+            need_sesno.push(ScannedHeaderEntry {
+                path,
+                file_name,
+                file_size,
+                stamp,
+                file_modified_at,
+                db_type,
+                db_no,
+                in_scope,
             });
-            if let Err(error) = header_result {
-                warnings.push(format!(
-                    "跳过无法读取数据库头的文件 {}: {error}",
-                    path.display()
-                ));
-                continue;
-            }
-            let Some(DbBasicInfo { db_type, db_no, .. }) = DbBasicInfo::from_header_bytes(&header)
-            else {
-                warnings.push(format!(
-                    "跳过头 60 字节不是 dabacon 描述符页的文件 {}",
-                    path.display()
-                ));
-                continue;
-            };
-            if !self.in_scope(scope, project, &db_type, db_no) {
+        }
+
+        // 第二趟并发（remote_io）：只为入围库与范围外 CATA 读最新会话号。
+        let sesno_handles = need_sesno
+            .into_iter()
+            .map(|entry| {
+                crate::data_interface::increment_manager::remote_io(move || {
+                    let sesno = read_candidate_sesno_cached(&entry.path, entry.stamp)
+                        .map(|(sesno, _)| sesno);
+                    (entry, sesno)
+                })
+            })
+            .collect::<Vec<_>>();
+        let sesno_results = futures::future::join_all(sesno_handles).await;
+
+        for (entry, sesno_res) in sesno_results {
+            if !entry.in_scope {
                 // 范围外 CATA：先收齐全部候选，扫描完成后再复用 watcher 的同项目
                 // duplicate_dbnums 权威判定。不能在这里首见取一，否则第二份同号
                 // 文件会被静默抹掉，手动路径反而登记任意一份。
-                if db_type.eq_ignore_ascii_case("CATA") {
-                    match crate::data_interface::db_file_header::latest_sesno(path) {
-                        Ok(sesno) => out_of_scope_cata.push(FileCandidate {
-                            project: project.to_string(),
-                            path: path.to_path_buf(),
-                            file_name: file_name.clone(),
-                            db_type: db_type.clone(),
-                            db_num: db_no,
-                            file_latest_sesno: sesno as i32,
-                            file_size: metadata.as_ref().map(|m| m.len()).unwrap_or_default(),
-                            file_modified_at: metadata.as_ref().and_then(file_modified_rfc3339),
-                            frozen: None,
-                            extract_parent: None,
-                        }),
-                        Err(error) => warnings.push(format!(
-                            "跳过无法读取最新会话的目录库文件 {}: {error}",
-                            path.display()
-                        )),
-                    }
+                match sesno_res {
+                    Ok(sesno) => out_of_scope_cata.push(FileCandidate {
+                        project: project.to_string(),
+                        path: entry.path,
+                        file_name: entry.file_name,
+                        db_type: entry.db_type,
+                        db_num: entry.db_no,
+                        file_latest_sesno: sesno as i32,
+                        file_size: entry.file_size,
+                        file_modified_at: entry.file_modified_at,
+                        frozen: None,
+                        extract_parent: None,
+                    }),
+                    Err(error) => warnings.push(format!(
+                        "跳过无法读取最新会话的目录库文件 {}: {error}",
+                        entry.path.display()
+                    )),
                 }
                 continue;
             }
 
-            let file_latest_sesno = match crate::data_interface::db_file_header::latest_sesno(path)
-            {
+            let file_latest_sesno = match sesno_res {
                 Ok(sesno) => sesno as i32,
                 Err(error) => {
                     warnings.push(format!(
                         "跳过无法读取最新会话的数据库文件 {}: {error}",
-                        path.display()
+                        entry.path.display()
                     ));
                     continue;
                 }
             };
-            let file_size = metadata.as_ref().map(|m| m.len()).unwrap_or_default();
-            let file_modified_at = metadata.as_ref().and_then(file_modified_rfc3339);
 
-            by_dbnum.entry(db_no).or_default().push(FileCandidate {
+            by_dbnum.entry(entry.db_no).or_default().push(FileCandidate {
                 project: project.to_string(),
-                path: path.to_path_buf(),
-                file_name,
-                db_type,
-                db_num: db_no,
+                path: entry.path,
+                file_name: entry.file_name,
+                db_type: entry.db_type,
+                db_num: entry.db_no,
                 file_latest_sesno,
-                file_size,
-                file_modified_at,
+                file_size: entry.file_size,
+                file_modified_at: entry.file_modified_at,
                 frozen: None,
                 extract_parent: None,
             });
@@ -4275,8 +5115,11 @@ impl AiosDBManager {
     /// 范围外 CATA 的观察落库（`scan_project_candidates` 的 `out_of_scope_cata`
     /// 出参）。先复用 watcher 的 [`duplicate_dbnums`] 权威判定；同号多文件整组
     /// 阻断且任何一份都不触及 observation，唯一候选才进入统一扫描裁决。
+    ///
+    /// `db` 是这次数据任务的库：旧 locator 的作废只作用于那个库的进程内缓存。
     async fn record_out_of_scope_cata(
         &self,
+        db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
         project: &str,
         files: &[FileCandidate],
         duplicate_paths: &BTreeMap<u32, Vec<String>>,
@@ -4294,7 +5137,8 @@ impl AiosDBManager {
                             cand.db_num
                         ));
                     }
-                    crate::data_interface::cata_closure::invalidate_project_locator(project).await;
+                    crate::data_interface::cata_closure::invalidate_project_locator_on(db, project)
+                        .await;
                     warnings.push(format!(
                         "dbnum={}: 范围外 CATA 同号多文件，整组阻断且未登记任何观察值: {}",
                         cand.db_num,
@@ -4552,6 +5396,42 @@ impl AiosDBManager {
         selected_dbnums: Option<&[u32]>,
         options: ManualEnqueueOptions,
     ) -> ManualEnqueueReceipt {
+        self.enqueue_from_scan(project, mdb, selected_dbnums, options, EnqueueSource::Manual)
+            .await
+    }
+
+    /// 节点生成缺数据、人确认后带出所属库（Spec 041，`POST /api/v1/node/data-ingest`）。与人工执行同一份扫描与
+    /// 入队，只点名这一个库，前置库按子集规则一起带出；来源不同的几处见 [`EnqueueSource`]。调用方只在只读检查
+    /// 走到 `would_enqueue` 时才来，也不做人工执行之后那几件事（模型补算重排、目录与生成器对账）。
+    pub(crate) async fn enqueue_node_generation_ingest(
+        &self,
+        project: &str,
+        mdb: &str,
+        dbnum: u32,
+        origin: crate::data_interface::batch_scheduler::NodeOrigin,
+    ) -> NodeEnqueueOutcome {
+        let mut ledger = NodeEnqueueLedger::new(dbnum).with_origin(origin);
+        let receipt = self
+            .enqueue_from_scan(
+                project,
+                Some(mdb),
+                Some(std::slice::from_ref(&dbnum)),
+                ManualEnqueueOptions::default(),
+                EnqueueSource::Node(&mut ledger),
+            )
+            .await;
+        ledger.into_outcome(&receipt)
+    }
+
+    /// 扫描工程目录、逐库裁决、在活动闸里开 epoch 入队。人工执行与节点来源共用，差别只在 `source` 分叉的几处。
+    async fn enqueue_from_scan(
+        &self,
+        project: &str,
+        mdb: Option<&str>,
+        selected_dbnums: Option<&[u32]>,
+        options: ManualEnqueueOptions,
+        mut source: EnqueueSource<'_>,
+    ) -> ManualEnqueueReceipt {
         use crate::data_interface::batch_queue::{BatchIntent, Enqueued};
         use crate::data_interface::batch_scheduler::{
             BatchScheduler, BlockedDbnum, DiscoveredBatch,
@@ -4583,15 +5463,15 @@ impl AiosDBManager {
             return receipt;
         }
         let Some(project_dir) = resolve_project_root(&self.db_option, project) else {
-            receipt
-                .warnings
-                .push(format!("无法解析项目目录: {project}"));
+            let warning = format!("无法解析项目目录: {project}");
+            source.refuse_all(IngestReason::NoCandidateFile, &warning);
+            receipt.warnings.push(warning);
             return receipt;
         };
         if !project_dir.exists() {
-            receipt
-                .warnings
-                .push(format!("项目目录不存在: {}", project_dir.display()));
+            let warning = format!("项目目录不存在: {}", project_dir.display());
+            source.refuse_all(IngestReason::NoCandidateFile, &warning);
+            receipt.warnings.push(warning);
             return receipt;
         }
 
@@ -4600,6 +5480,7 @@ impl AiosDBManager {
         let scope = match self.update_scope(mdb).await {
             Ok(scope) => scope,
             Err(error) => {
+                source.refuse_all(IngestReason::ScopeUnresolved, format!("{error:#}"));
                 receipt
                     .warnings
                     .push(format!("无法确定本期执行范围，未入队任何批次: {error:#}"));
@@ -4611,14 +5492,21 @@ impl AiosDBManager {
         // 不报的话人只能假定它跟预览那次一样。
         receipt.mdb = scope.mdb().to_owned();
 
-        let (by_dbnum, shadowed, manifest_blockers) =
-            self.scan_initialization_candidates(project, &scope, &mut receipt.warnings);
+        let (by_dbnum, shadowed, manifest_blockers) = self
+            .scan_initialization_candidates(project, &scope, &mut receipt.warnings)
+            .await;
         receipt.shadowed = shadowed;
         receipt.warnings.extend(
             manifest_blockers
                 .iter()
                 .map(|blocker| format!("{} 阶段阻断: {}", blocker.phase.as_str(), blocker.message)),
         );
+        for blocker in &manifest_blockers {
+            source.refuse_all(
+                IngestReason::PrerequisiteBlocked,
+                format!("{} 阶段阻断: {}", blocker.phase.as_str(), blocker.message),
+            );
+        }
         receipt.scanned = by_dbnum.len();
         let block_file_identity_conflicts = crate::options::block_file_identity_conflicts();
 
@@ -4630,11 +5518,23 @@ impl AiosDBManager {
         if let Some(selection) = &selection {
             for &dbnum in selection {
                 if !scope.admits("DESI", dbnum) {
+                    source.refuse(
+                        dbnum,
+                        IngestReason::OutOfScope,
+                        exclusion_of(&scope, "DESI", dbnum).detail,
+                    );
                     receipt.warnings.push(format!(
                         "dbnum={dbnum}: 不在当前 MDB 声明的执行范围内，已拒绝\
                          （ADR-020：勾选是范围内的子集选择，不是第二条范围门）"
                     ));
                 } else if !by_dbnum.contains_key(&dbnum) {
+                    // 扫描只收进范围的文件：被监听 / 调试限定划掉的库也落到这里，那不是「没有文件」。
+                    match self.exclusion(&scope, project, "DESI", dbnum) {
+                        Some(exclusion) => {
+                            source.refuse(dbnum, IngestReason::OutOfScope, exclusion.detail)
+                        }
+                        None => source.refuse(dbnum, IngestReason::NoCandidateFile, ""),
+                    }
                     receipt.warnings.push(format!(
                         "dbnum={dbnum}: 在执行范围内，但本次扫描没有找到它的候选文件，\
                          没有可入队的批次"
@@ -4689,6 +5589,7 @@ impl AiosDBManager {
                 .block_reason()
                 .expect("同号多文件是阻断类异常");
                 if block_file_identity_conflicts {
+                    source.refuse(dbnum, IngestReason::DuplicateFiles, &reason);
                     receipt.blocked.push(BlockedDbnum { dbnum, reason });
                     phase_blockers.push(
                         crate::data_interface::initialization_phase::PhaseBlocker::new(
@@ -4704,6 +5605,7 @@ impl AiosDBManager {
                     receipt.warnings.push(format!(
                         "dbnum={dbnum}: {reason}；当前配置为仅记录并跳过，不阻断其余库初始化"
                     ));
+                    source.skip(dbnum, IngestReason::DuplicateFiles, reason);
                 }
                 continue;
             }
@@ -4729,6 +5631,11 @@ impl AiosDBManager {
                     receipt
                         .warnings
                         .push(format!("dbnum={dbnum}: 读取水位失败，本次跳过: {error:#}"));
+                    source.refuse(
+                        dbnum,
+                        IngestReason::WatermarkUnreadable,
+                        format!("读取水位失败: {error:#}"),
+                    );
                     phase_blockers.push(
                         crate::data_interface::initialization_phase::PhaseBlocker::new(
                             crate::data_interface::initialization_phase::DataPhase::of_db_type(
@@ -4750,6 +5657,11 @@ impl AiosDBManager {
                 receipt
                     .warnings
                     .push(format!("dbnum={dbnum}: 记录扫描观察失败: {error:#}"));
+                source.refuse(
+                    dbnum,
+                    IngestReason::WatermarkUnreadable,
+                    format!("记录扫描观察失败: {error:#}"),
+                );
                 phase_blockers.push(
                     crate::data_interface::initialization_phase::PhaseBlocker::new(
                         crate::data_interface::initialization_phase::DataPhase::of_db_type(
@@ -4788,6 +5700,7 @@ impl AiosDBManager {
                     .is_some_and(FileAnomaly::requires_reinit)
                 {
                     if block_file_identity_conflicts {
+                        source.refuse(dbnum, IngestReason::FileIdentityBlocked, &reason);
                         receipt.blocked.push(BlockedDbnum { dbnum, reason });
                         phase_blockers.push(
                             crate::data_interface::initialization_phase::PhaseBlocker::new(
@@ -4804,7 +5717,19 @@ impl AiosDBManager {
                             "dbnum={dbnum}: {reason}；当前配置为仅记录并跳过，不阻断其余库初始化"
                         ));
                         manifest_lenient_excluded.insert(dbnum);
+                        source.skip(dbnum, IngestReason::FileIdentityBlocked, reason);
                     }
+                    continue;
+                }
+                if !source.is_manual() {
+                    source.refuse(
+                        dbnum,
+                        IngestReason::FileRolledBack,
+                        format!(
+                            "文件最新会话 {} < 库内数据版本 {applied}",
+                            cand.file_latest_sesno
+                        ),
+                    );
                     continue;
                 }
                 receipt.warnings.push(format!(
@@ -4818,6 +5743,7 @@ impl AiosDBManager {
             if intent == BatchIntent::ApplyWindow && cand.file_latest_sesno == applied {
                 if applied == 0 {
                     receipt.up_to_date += 1;
+                    source.skip(dbnum, IngestReason::UpToDateRowsMissing, "文件与库内数据版本都是 0");
                     continue;
                 }
                 match dbnum_has_any_pe_row(dbnum).await {
@@ -4829,6 +5755,20 @@ impl AiosDBManager {
                         ) =>
                     {
                         receipt.up_to_date += 1;
+                        // 人工执行是显式的重试指令，「已是最新」也不例外（2026-11-12）：模型侧停下来的库
+                        // 数据多半正是追平的，此前在这里早退、清不到账，人点了执行它照样不动。清的只是重试资格
+                        // （失败账、整库重排的次数、失败根的退避），见 `release_model_retry`；模型补算的重排在
+                        // 入队之后由调用方做。没有这种账的库回 `None`，回执照旧。
+                        if source.is_manual() {
+                            receipt
+                                .model_retry_released
+                                .extend(release_model_retry(dbnum));
+                        }
+                        source.skip(
+                            dbnum,
+                            IngestReason::UpToDateRowsMissing,
+                            format!("数据版本 {applied}"),
+                        );
                         continue;
                     }
                     Ok(_) => {
@@ -4841,9 +5781,17 @@ impl AiosDBManager {
                         receipt.warnings.push(format!(
                             "dbnum={dbnum}: 读取数据支撑失败，本次未入队: {error:#}"
                         ));
+                        source.refuse(
+                            dbnum,
+                            IngestReason::WatermarkUnreadable,
+                            format!("读取数据支撑失败: {error:#}"),
+                        );
                         continue;
                     }
                 }
+            }
+            if source.skips_parked(dbnum, cand.file_latest_sesno) {
+                continue;
             }
             // 从未解析（applied=0）与增量窗口在这里不分家：worker 执行体里的
             // `needs_initial_load` 会把基线接管过去，两条路径同口径。
@@ -4861,7 +5809,9 @@ impl AiosDBManager {
             // `BatchFailureLedger`），连败到上限被 park 的库立即恢复重试资格——
             // 否则回执说「已入队」，跑完失败后重扫又把它按回 park，人只会看到
             // 「我点了执行它还是不动」。
-            crate::data_interface::batch_worker::reset_batch_failure(dbnum);
+            if source.is_manual() {
+                crate::data_interface::batch_worker::reset_batch_failure(dbnum);
+            }
             to_enqueue.push(DiscoveredBatch {
                 project: cand.project.clone(),
                 dbnum,
@@ -4889,6 +5839,9 @@ impl AiosDBManager {
             manifest_phases.push(
                 crate::data_interface::initialization_phase::DataPhase::of_db_type(&cand.db_type),
             );
+        }
+        if source.enqueues_nothing(&to_enqueue) {
+            return receipt;
         }
         let manifest_totals = by_dbnum
             .iter()
@@ -4946,11 +5899,22 @@ impl AiosDBManager {
                     Enqueued::AlreadyCovered => receipt.already_covered.push(dbnum),
                 }
             }
+            source.tag_target(scheduler, registry, &receipt);
             // 启动 / 周期重扫排下、本次没勾到的行：盖成本轮 epoch，别让它们等下一次重扫。
             crate::data_interface::batch_scheduler::adopt_stale_rows_into(
                 "update-execute",
                 epoch_id,
             );
+        }
+        // 派发门因库连接关着时，这次排上的行不会马上动（Spec 043 FR-022）：回执说清在等什么。节点来源的
+        // 这句在它自己的回执里，不重复。
+        if source.is_manual()
+            && !(receipt.enqueued.is_empty()
+                && receipt.merged.is_empty()
+                && receipt.already_covered.is_empty())
+            && let Some(wait) = scheduler.link_wait()
+        {
+            receipt.warnings.push(wait.to_string());
         }
         scheduler.wake();
         receipt
@@ -4989,6 +5953,7 @@ impl AiosDBManager {
 
     pub(crate) async fn execute_one_dbnum(
         &self,
+        env: TaskEnv<'_>,
         project: &str,
         cand: &FileCandidate,
         previous_observed_sesno: i32,
@@ -5029,6 +5994,7 @@ impl AiosDBManager {
                     modified_elements: 0,
                     deleted_elements: 0,
                     credential_advance: None,
+                    model_base_sesno: None,
                 }),
                 Vec::new(),
             )
@@ -5043,7 +6009,7 @@ impl AiosDBManager {
         // 故障就把没应用的窗口伪装成已完成——水位不动、无人重试、面板全绿。
         // Skipped 只留给判得出结论的主动裁决（阻断异常、排除）。
         Self::stage(dbnum, "identity_check", "复核文件身份与水位");
-        let verdict = match DbnumState::classify_scan(&obs).await {
+        let verdict = match DbnumState::classify_scan_on(env.db, &obs).await {
             Ok(verdict) => verdict,
             Err(error) => {
                 return (
@@ -5064,16 +6030,31 @@ impl AiosDBManager {
                         modified_elements: 0,
                         deleted_elements: 0,
                         credential_advance: None,
+                        model_base_sesno: None,
                     }),
                     Vec::new(),
                 );
             }
         };
         println!("dbnum={dbnum} 阶段完成: 文件身份复核");
-        if let Err(e) = DbnumState::record_observation(&obs, &verdict).await {
+        if let Err(e) = DbnumState::record_observation_on(env.db, &obs, &verdict).await {
             warnings.push(format!("dbnum={dbnum}: 记录扫描观察失败: {e}"));
         }
         let mut applied = verdict.applied_sesno();
+        // 这一窗的模型左端（ADR-058 D4 修订 / ADR-079）：模型水位落后于数据水位时，
+        // 模型规划必须从 `model_sesno` 起算。判据与发现行、启动核对同一处
+        // （`startup_reconcile::startup_model_recovery_plan`），不另立一套。
+        // 下面 `apply_map` 把它交给 `apply_with_precollected`，由 `apply_one` 与数据窗
+        // 左端取 min。见 `docs/specs/incr-gen-audit-aux/t-a-7-steady-state-model-gap.md`。
+        let model_floor = crate::data_interface::startup_reconcile::startup_model_recovery_plan(
+            applied,
+            verdict
+                .prior
+                .as_ref()
+                .map(|state| state.model_sesno)
+                .unwrap_or(0),
+        )
+        .map(|recovery| recovery.model_start_sesno);
         let mut reinitialized = false;
         // 回退默认整库重建（ADR-021）：执行侧以冻结点的**新鲜裁决**为准（入队
         // 与执行之间文件可能被换掉，这里是最后一道复核），仍判回退才允许破坏
@@ -5106,7 +6087,14 @@ impl AiosDBManager {
                 "wipe_reinit",
                 &format!("{reason}，按 ADR-021 整库清空重建"),
             );
-            match crate::data_interface::fast_delete::wipe_dbnum_for_reinit(dbnum).await {
+            let purge_geometry =
+                crate::data_interface::storage_upgrade::purges_geometry_on(env.db, dbnum).await;
+            let wiped = if purge_geometry {
+                crate::data_interface::fast_delete::wipe_dbnum_for_upgrade_on(env.db, dbnum).await
+            } else {
+                crate::data_interface::fast_delete::wipe_dbnum_for_reinit_on(env.db, dbnum).await
+            };
+            match wiped {
                 Ok(report) => {
                     let note = format!(
                         "dbnum={dbnum} {reason}：已整库清空 {} 行 PE（含派生行、统计与队列残留，\
@@ -5129,9 +6117,13 @@ impl AiosDBManager {
                             start_sesno_time: None,
                             end_sesno_time: None,
                             status: BatchStatus::Failed,
-                            message: Some(format!(
-                                "{reason}；整库清空失败（水位未动，下一轮幂等重放）: {error:#}"
-                            )),
+                            message: Some(if purge_geometry {
+                                format!("{reason}；升级清库失败: {error:#}")
+                            } else {
+                                format!(
+                                    "{reason}；整库清空失败（水位未动，下一轮幂等重放）: {error:#}"
+                                )
+                            }),
                             merged_sesnos: Vec::new(),
                             merged_sesno_times: Vec::new(),
                             changed_elements: 0,
@@ -5139,6 +6131,7 @@ impl AiosDBManager {
                             modified_elements: 0,
                             deleted_elements: 0,
                             credential_advance: None,
+                            model_base_sesno: None,
                         }),
                         Vec::new(),
                     );
@@ -5169,6 +6162,7 @@ impl AiosDBManager {
                     modified_elements: 0,
                     deleted_elements: 0,
                     credential_advance: None,
+                    model_base_sesno: None,
                 }),
                 Vec::new(),
             );
@@ -5179,7 +6173,7 @@ impl AiosDBManager {
         // 才付这一次存在性查询；读失败必须 Failed，不许猜（吞成「没有」会整库
         // 重建一个正常大库，吞成「有」会让缺口继续静默）。
         let has_any_data = if applied > 0 && cand.file_latest_sesno >= applied {
-            match dbnum_has_any_pe_row(dbnum).await {
+            match dbnum_has_any_pe_row_on(env.db, dbnum).await {
                 Ok(has_any_data) => has_any_data,
                 Err(error) => {
                     return (
@@ -5200,6 +6194,7 @@ impl AiosDBManager {
                             modified_elements: 0,
                             deleted_elements: 0,
                             credential_advance: None,
+                            model_base_sesno: None,
                         }),
                         Vec::new(),
                     );
@@ -5237,11 +6232,16 @@ impl AiosDBManager {
             })
         });
         if initial_load {
-            Self::stage(dbnum, "initial_load", "首次按需初始化（全量基线 + 整库模型，双 lane 直写）");
+            Self::stage(
+                dbnum,
+                "initial_load",
+                "首次按需初始化（全量基线 + 整库模型，双 lane 直写）",
+            );
             // ADR-077：属性面与模型面在 `dbnum_initialize` 里并发直写、收尾一笔盖两枚水位并收写入标记。
             // 模型单元的回执与「任务已收尾」经 `initialization` 交回 batch body，本函数不再回传 UnitTask。
             return match self
-                .initialize_dbnum_baseline(
+                .initialize_dbnum_baseline_in(
+                    env,
                     project,
                     dbnum,
                     &cand.file_name,
@@ -5265,7 +6265,9 @@ impl AiosDBManager {
                         Some(_) => format!(
                             "首次按需初始化完成：解析 {count} 个元素、整库模型 {generated} 根已直写（失败 {failed}），水位与写入标记一笔收口"
                         ),
-                        None => format!("首次按需初始化完成：解析 {count} 个元素、建立增量水位（本库无模型半边）"),
+                        None => format!(
+                            "首次按需初始化完成：解析 {count} 个元素、建立增量水位（本库无模型半边）"
+                        ),
                     };
                     warnings.extend(outcome.warnings.iter().cloned());
                     *initialization = Some(outcome);
@@ -5289,6 +6291,7 @@ impl AiosDBManager {
                             modified_elements: 0,
                             deleted_elements: 0,
                             credential_advance: None,
+                            model_base_sesno: None,
                         }),
                         Vec::new(),
                     )
@@ -5311,6 +6314,7 @@ impl AiosDBManager {
                         modified_elements: 0,
                         deleted_elements: 0,
                         credential_advance: None,
+                        model_base_sesno: None,
                     }),
                     Vec::new(),
                 ),
@@ -5353,6 +6357,7 @@ impl AiosDBManager {
                         modified_elements: 0,
                         deleted_elements: 0,
                         credential_advance: None,
+                        model_base_sesno: None,
                     }),
                     Vec::new(),
                 );
@@ -5404,6 +6409,14 @@ impl AiosDBManager {
             modified_elements: 0,
             deleted_elements: 0,
             credential_advance: None,
+            // 这一窗的模型左端随批次带下去（ADR-092 D1）——与 `apply_one` 内部对
+            // 同一对输入算出的 `base_sesno` 逐位相同；收尾的连续性闸靠它判该不该盖。
+            model_base_sesno: Some(
+                crate::data_interface::increment_pipeline::model_plan_base_sesno(
+                    *plan.range.start(),
+                    model_floor,
+                ) as i32,
+            ),
         };
 
         Self::stage(
@@ -5479,13 +6492,14 @@ impl AiosDBManager {
                 plan.basic_info.clone(),
                 plan.range.clone(),
                 cand.db_type.clone(),
+                model_floor,
             ),
         );
         let mut precollected = IndexMap::new();
         precollected.insert(cand.path.clone(), (plan.range.clone(), collected));
         Self::stage(dbnum, "stage_apply", "增量收集完成，开始暂存应用");
         let incr = IncrementPipeline::new()
-            .apply_with_precollected(apply_map, precollected)
+            .apply_with_precollected_in(env, apply_map, precollected)
             .await;
         println!("dbnum={dbnum} 阶段完成: 暂存应用返回");
         warnings.extend(incr.warnings.iter().map(|w| format!("dbnum={dbnum}: {w}")));
@@ -5531,6 +6545,7 @@ impl AiosDBManager {
                     success.end_sesno,
                     success.model_plan.unit_publish_base_sesno,
                     &success.model_plan.unit_publish_no_model_only_roots,
+                    &success.model_plan.unit_publish_cascade_target_roots,
                 );
                 // 计划里 `RegenRoot` 之外的工作项（删除清理 / 位姿 / 级联 / 根生成后补刷 AABB）
                 // 随返回值交给任务就地执行（ADR-072 D5）——尾事务不再把它们写成 pending 行。
@@ -6074,7 +7089,7 @@ mod tests {
             "执行体不得绕过 collect_window 直调回放收集——那会造出第二个口径决定点"
         );
         assert!(
-            body.contains("apply_with_precollected("),
+            body.contains("apply_with_precollected_in("),
             "收集结果必须交给 apply_with_precollected，否则 pipeline 会把同一文件重新解析一遍"
         );
     }
@@ -6116,7 +7131,7 @@ mod tests {
     fn baseline_consumes_all_three_scan_gate_outcomes_before_data_work() {
         let source = include_str!("manual_update.rs");
         let body = source
-            .split_once("pub(crate) async fn initialize_dbnum_baseline(")
+            .split_once("pub(crate) async fn initialize_dbnum_baseline_in(")
             .expect("initialize_dbnum_baseline 必须存在")
             .1
             .split_once("pub async fn preview_manual_update(")
@@ -6132,7 +7147,9 @@ mod tests {
         let applied = body
             .find("DbnumState::applied_sesno")
             .expect("裁决后才读水位");
-        let counts = body.find("baseline_counts(dbnum)").expect("基线计数");
+        let counts = body
+            .find("baseline_counts_on(env.db, dbnum)")
+            .expect("基线计数");
         assert!(
             scan < proceed
                 && proceed < applied
@@ -6140,6 +7157,99 @@ mod tests {
                 && reinit < applied
                 && applied < counts,
             "顺序必须是 scan gate 三态 -> 水位/计数/解析: {body}"
+        );
+    }
+
+    /// T-D-6：`Initial` 直写只插不删，整库生成那条路在直写之前先清模型面（只数 `pe` 会把「`pe` 为 0、
+    /// 模型面还留着 legacy 行」当成空库）；`Skip` 不写模型面，不清。
+    #[test]
+    fn the_baseline_clears_the_model_face_before_an_initial_write() {
+        let source = include_str!("manual_update.rs");
+        let body = source
+            .split_once("pub(crate) async fn initialize_dbnum_baseline_in(")
+            .expect("initialize_dbnum_baseline 必须存在")
+            .1
+            .split_once("pub async fn preview_manual_update(")
+            .expect("preview follows baseline")
+            .0;
+        let full_parse = body
+            .find("if baseline_needs_full_parse(count, applied_sesno)")
+            .expect("全量解析分支");
+        let generate = body
+            .find("if model == ModelHalf::Generate")
+            .expect("只有整库生成那条路直写模型面");
+        let clear = body
+            .find("clear_model_face_before_initial(dbnum)")
+            .expect("直写前清模型面");
+        let initialize = body.find("return initialize(").expect("初始化");
+        assert!(
+            full_parse < generate && generate < clear && clear < initialize,
+            "顺序必须是 全量解析分支 -> 整库生成才清 -> 清模型面 -> 直写: {body}"
+        );
+    }
+
+    /// ADR-104 决定 3：整库初始化整段与库连接竞速。外壳只有一处 `.await`，就是 `bounded_by_link` 包着内层
+    /// 那一处；内层只由外壳调。外壳里多一处读写库、或别处绕过外壳直调内层，断库时又会挂到库回来。
+    #[test]
+    fn the_whole_initialization_races_the_link() {
+        let source = include_str!("manual_update.rs");
+        let shell: String = source
+            .split_once("pub(crate) async fn initialize_dbnum_baseline_in(")
+            .expect("外壳")
+            .1
+            .split_once("async fn initialize_dbnum_baseline_unbounded_in(")
+            .expect("内层紧跟外壳")
+            .0
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let inner_call = ["self.", "initialize_dbnum_baseline_unbounded_in("].concat();
+        let bound = shell
+            .find("dbnum_initialize::bounded_by_link(")
+            .expect("外壳走 bounded_by_link");
+        let call = shell.find(&inner_call).expect("外壳调内层");
+        let wait = shell.find(".await").expect("等有界外壳");
+        assert!(bound < call && call < wait, "内层必须包在 bounded_by_link 里: {shell}");
+        assert_eq!(shell.matches(".await").count(), 1, "外壳只等这一处: {shell}");
+        assert!(
+            shell.contains("LinkHandle::process()"),
+            "认的是进程那一份库连接: {shell}"
+        );
+        assert_eq!(
+            source.matches(&inner_call).count(),
+            1,
+            "内层只由外壳调"
+        );
+    }
+
+    /// Spec 043 FR-022：人工执行的回执在派发门因库连接关着时说一句在等什么（文字出自 `LinkWait`，与节点
+    /// 确认那句同源），说在入队之后；节点来源在它自己的回执里说。
+    #[test]
+    fn the_manual_receipt_says_what_the_dispatch_gate_waits_for() {
+        let body = include_str!("manual_update.rs")
+            .split_once("async fn enqueue_from_scan(")
+            .expect("enqueue_from_scan")
+            .1
+            .split_once("pub(crate) async fn execute_one_dbnum(")
+            .expect("execute_one_dbnum follows")
+            .0;
+        let enqueue = body
+            .rfind("scheduler.enqueue(registry, &found")
+            .expect("入队");
+        let manual = body
+            .rfind("if source.is_manual()")
+            .expect("只在人工执行的回执里说");
+        let wait = body
+            .find("scheduler.link_wait()")
+            .expect("回执说库连接在等什么");
+        let push = body
+            .find("receipt.warnings.push(wait.to_string())")
+            .expect("说进回执");
+        assert!(
+            enqueue < manual && manual < wait && !body[manual..wait].contains(';') && wait < push,
+            "入队之后、只对人工执行说: {}",
+            &body[manual..]
         );
     }
 
@@ -6442,6 +7552,91 @@ mod tests {
             !report.contains("should_process_database"),
             "MDB 声明过的库不许再被第二道手写名单筛一遍: {report}"
         );
+    }
+
+    /// `/dbnums` 的 `excluded_reason`：同一句「不参与」背后是哪一道门，面板要分得开——issue #10 就是
+    /// 「被监听名单划掉」与「MDB 里没这个库」长得一样。次序与跳过日志的分发点相同，原因句就是日志那一句。
+    #[test]
+    fn an_excluded_library_names_the_gate_that_kept_it_out() {
+        let _lease = watch_scope::test_guard();
+        let scope = UpdateScope::for_tests("/ALL", &[1112, 7997]);
+
+        // 监听名单只点了 7997：MDB 声明的 1112 是被名单挡掉的，不是 MDB 没声明。
+        watch_scope::set_dbnums_for_tests(vec![7997], watch_scope::Origin::Config);
+        let watched_out = exclusion_of(&scope, "DESI", 1112);
+        assert_eq!(watched_out.reason, "watch_dbnums");
+        assert!(
+            watched_out.detail.contains(watch_scope::WATCH_CONFIG_KEY)
+                && watched_out.detail.contains("7997")
+                && watched_out.detail.contains("DbOption.toml"),
+            "原因句要带上名单和它的来源: {}",
+            watched_out.detail
+        );
+        assert_eq!(
+            watched_out.detail,
+            crate::data_interface::increment_manager::skip_reason(&scope, "DESI", 1112),
+            "与跳过日志同一句"
+        );
+        // 没有类型的登记行（只被房间盖章碰过）同样先撞上监听名单。
+        assert_eq!(exclusion_of(&scope, "", 5052).reason, "watch_dbnums");
+
+        // 没有监听名单时，剩下的是 MDB 范围那一道。
+        watch_scope::set_dbnums_for_tests(Vec::new(), watch_scope::Origin::Config);
+        let undeclared = exclusion_of(&scope, "DESI", 8000);
+        assert_eq!(undeclared.reason, "not_declared_by_mdb");
+        assert!(undeclared.detail.contains("/ALL"), "{}", undeclared.detail);
+        assert_eq!(exclusion_of(&scope, "CATA", 7000).reason, "db_type_not_ingested");
+        assert_eq!(exclusion_of(&scope, "", 5052).reason, "db_type_not_ingested");
+        // 三道门都放行还被挡在外面，只剩跨项目那两道过滤。
+        let foreign = exclusion_of(&scope, "DESI", 7997);
+        assert_eq!(foreign.reason, "foreign_project");
+        assert!(foreign.detail.contains("7997"), "{}", foreign.detail);
+        watch_scope::clear_for_tests();
+
+        // 两种形态取 `excluded` 与原因走的是同一个入口，带身份的那种把登记表里的旧观察值换成文件头上的数。
+        let source = include_str!("manual_update.rs");
+        let report = source
+            .split_once("pub async fn dbnum_statuses(")
+            .expect("dbnum_statuses 必须存在")
+            .1
+            .split_once("\n    /// 这个库进不进本期执行范围")
+            .expect("函数体到下一个条目为止")
+            .0;
+        assert!(
+            report.contains("self.exclusion(&scope, project, &db_type, state.dbnum)"),
+            "登记行的排除与原因取自同一个入口: {report}"
+        );
+        assert!(
+            report.contains("self.live_member_files(&scope, &mut report.warnings)")
+                && report.contains("reported_file_facts("),
+            "文件最新会话号报文件此刻的头，不报登记表里的旧观察值: {report}"
+        );
+    }
+
+    /// `/dbnums` 带身份的形态报的 `file_latest_sesno` 是文件此刻的头，不是登记表里上次扫描看到的。
+    ///
+    /// 2026-11-11 现场：1112 被监听名单排除后不再被扫，登记表停在 739，文件已经到 748——引导形状报 748，
+    /// 这一形态报 739，「模型生成」面板和模型树对同一个库说了两个数。
+    #[test]
+    fn a_registered_row_reports_the_file_as_it_is_now_not_as_last_scanned() {
+        let member = LiveMemberFile {
+            db_type: "DESI".to_owned(),
+            file_name: "ams1112_0001".to_owned(),
+            file_path: "D:/proj/ams1112_0001".to_owned(),
+            file_size: 21_344_256,
+            file_latest_sesno: 748,
+        };
+        let stored = (739, 20_938_752);
+        // 当前 MDB 的成员：认成员绑定那份文件此刻的头，哪怕这一趟也扫到了它。
+        assert_eq!(reported_file_facts(Some(&member), None, stored), (748, 21_344_256));
+        assert_eq!(
+            reported_file_facts(Some(&member), Some((747, 21_000_000)), stored),
+            (748, 21_344_256)
+        );
+        // 不是成员、但这一趟扫到了（目录库、系统库、补充名单里的库）：认刚扫到的。
+        assert_eq!(reported_file_facts(None, Some((27, 4_096)), (25, 2_048)), (27, 4_096));
+        // 两头都没有：只剩登记表里的观察值可报。
+        assert_eq!(reported_file_facts(None, None, stored), stored);
     }
 
     /// `/dbnums` 每行的 `write_state` 格（ADR-072 D1，spec §4.7）：有标记行时六个字段整格出，
@@ -6782,16 +7977,16 @@ mod tests {
             .0;
 
         let classify = body
-            .find("DbnumState::classify_scan(")
+            .find("DbnumState::classify_scan_on(")
             .expect("executor must re-classify at the freeze point");
         let gate = body
             .find("FileAnomaly::requires_reinit")
             .expect("executor must gate the wipe on the reinit predicate");
         let wipe = body
-            .find("wipe_dbnum_for_reinit(")
+            .find("wipe_dbnum_for_reinit_on(")
             .expect("executor must wipe through the shared fast_delete routine");
         let backing = body
-            .find("dbnum_has_any_pe_row(")
+            .find("dbnum_has_any_pe_row_on(")
             .expect("executor must probe data backing before routing");
         let route = body
             .find("needs_initial_load(")
@@ -6809,7 +8004,7 @@ mod tests {
             .split_once("pub(crate) async fn execute_one_dbnum(")
             .expect("execute_one_dbnum must exist")
             .1;
-        let wipe = body.find("wipe_dbnum_for_reinit(").expect("wipe");
+        let wipe = body.find("wipe_dbnum_for_reinit_on(").expect("wipe");
         let empty = body
             .find("reinitialized && cand.file_latest_sesno == 0")
             .expect("zero-session exit");
@@ -6824,6 +8019,182 @@ mod tests {
         assert!(body[empty..baseline].contains("status: BatchStatus::Applied"));
     }
 
+    /// 2026-11-12（用户定：人工执行是通用的「再试一次」）：数据已是最新的库上，人工执行清的是模型侧的重试资格
+    /// ——失败账那一页、整库重排的次数、失败根的退避——清完稳态补偿那三道闸里它管的两道就开了；已放弃的根不动，
+    /// 没有这种账的库什么都不发生（回 `None`，回执照旧只数 `up_to_date`）。
+    #[test]
+    fn a_manual_execute_on_an_up_to_date_library_releases_its_model_side_retry() {
+        use crate::data_interface::batch_scheduler::ModelRetryReleased;
+        use crate::data_interface::batch_worker::{
+            ParkCause, batch_failure_parked, reset_batch_failure,
+        };
+        use crate::data_interface::model_root_ledger as ledger;
+        use crate::data_interface::startup_reconcile::{
+            all_chasing_backing_off, steady_catch_up_plan,
+        };
+        use std::time::Instant;
+        // 两本账都是进程全局的：用自己的 dbnum。
+        let dbnum = 996_401;
+        let untouched = 996_402;
+        for dbnum in [dbnum, untouched] {
+            reset_batch_failure(dbnum);
+            ledger::forget_dbnum(dbnum);
+        }
+        // 数据追平在 1139、模型水位停在 1130：稳态补偿该排一条补算，除非被闸挡住。
+        let catch_up_enqueues = |dbnum: u32| {
+            steady_catch_up_plan(
+                1139,
+                1130,
+                1139,
+                false,
+                all_chasing_backing_off(dbnum, 1139, Instant::now()),
+                batch_failure_parked(dbnum, 1139).is_some(),
+            )
+            .is_some()
+        };
+
+        assert_eq!(release_model_retry(dbnum), None, "没有账的库：什么都不发生");
+        assert!(catch_up_enqueues(dbnum));
+
+        // 停着（失败的根全部判死那一种），另有两根还在赶、退避期没过，一根已放弃。
+        let root = |id: u32| ledger::parse_root(&format!("24384/{id}")).expect("refno");
+        for dbnum in [dbnum, untouched] {
+            ParkCause::ModelOnly.record_for_tests(dbnum, 1139, "2 根生成失败（都已判死）");
+            ledger::record_failed(dbnum, root(1), "BRAN", 1139, "boom");
+            ledger::record_transient_failure(
+                dbnum,
+                root(2),
+                "EQUI",
+                1139,
+                "write-behind exhausted",
+            );
+            for _ in 0..ledger::DEAD_ROOT_STREAK {
+                ledger::record_failed(dbnum, root(3), "BRAN", 1139, "dead");
+            }
+            assert!(
+                !catch_up_enqueues(dbnum),
+                "停着、欠账根全在退避：稳态补偿不排"
+            );
+        }
+
+        assert_eq!(
+            release_model_retry(dbnum),
+            Some(ModelRetryReleased {
+                dbnum,
+                cause: Some("model_only"),
+                streak: 1,
+                parked: true,
+                whole_library_failed_runs: 0,
+                backoff_cleared_roots: 2,
+            })
+        );
+        assert!(catch_up_enqueues(dbnum), "放行之后稳态补偿这就能排");
+        assert!(
+            ledger::entry(dbnum, root(3)).is_some_and(|entry| entry.is_refused()),
+            "已放弃的根不动"
+        );
+        assert_eq!(
+            ledger::chasing_roots(dbnum).len(),
+            2,
+            "还在赶的根仍在赶：清的是等多久，不是失败本身"
+        );
+        assert_eq!(
+            release_model_retry(dbnum),
+            None,
+            "清过了，再点一次没有可清的"
+        );
+
+        // 没被这次执行点到的库原样停着。
+        assert!(!catch_up_enqueues(untouched));
+        assert!(batch_failure_parked(untouched, 1139).is_some());
+
+        // 没停、只是失败根在退避的库：也放行（cause 为空）。
+        reset_batch_failure(untouched);
+        assert_eq!(
+            release_model_retry(untouched),
+            Some(ModelRetryReleased {
+                dbnum: untouched,
+                cause: None,
+                streak: 0,
+                parked: false,
+                whole_library_failed_runs: 0,
+                backoff_cleared_roots: 2,
+            })
+        );
+        for dbnum in [dbnum, untouched] {
+            reset_batch_failure(dbnum);
+            ledger::forget_dbnum(dbnum);
+        }
+    }
+
+    /// 放行之后回执里那一句要说全三件事：清了什么、模型补算排上了没有（哪条任务、补哪一段）、没排是为什么
+    /// 以及这时该用哪条路；并提醒清的不是病因。
+    #[test]
+    fn the_release_notice_says_what_was_cleared_and_whether_the_catch_up_was_requeued() {
+        use crate::data_interface::batch_scheduler::ModelRetryReleased;
+        use crate::data_interface::startup_reconcile::CatchUpOutcome;
+        let capped = ModelRetryReleased {
+            dbnum: 7997,
+            cause: Some("whole_library_retry_limit"),
+            streak: 1,
+            parked: true,
+            whole_library_failed_runs: 3,
+            backoff_cleared_roots: 4,
+        };
+        let whole = model_retry_notice(
+            &capped,
+            Some(&CatchUpOutcome::Enqueued {
+                task_id: "task-1".to_owned(),
+                model_sesno: 0,
+                applied_sesno: 1139,
+            }),
+        );
+        assert!(
+            whole.starts_with("dbnum=7997: 数据已是最新；人工执行是显式重试，已清：失败账（原因 whole_library_retry_limit，同右端连败 1 次，自动重跑已停）、整库重排连败 3 次的计数、4 根失败根的退避。")
+                && whole.contains("模型补算已重新排队（task task-1：模型水位从没盖过，整库重排到会话 1139）")
+                && whole.contains("清的是重试资格不是病因"),
+            "{whole}"
+        );
+
+        let backoff_only = ModelRetryReleased {
+            dbnum: 7998,
+            backoff_cleared_roots: 1,
+            ..Default::default()
+        };
+        let window = model_retry_notice(
+            &backoff_only,
+            Some(&CatchUpOutcome::Enqueued {
+                task_id: "task-2".to_owned(),
+                model_sesno: 1130,
+                applied_sesno: 1139,
+            }),
+        );
+        assert!(
+            window.contains(
+                "已清：1 根失败根的退避。模型补算已重新排队（task task-2：会话 1130 → 1139）"
+            ) && !window.contains("失败账")
+                && !window.contains("整库重排连败"),
+            "{window}"
+        );
+
+        let skipped = model_retry_notice(
+            &capped,
+            Some(&CatchUpOutcome::Skipped(
+                "不在监听范围内，稳态补偿不管它".to_owned(),
+            )),
+        );
+        assert!(
+            skipped.contains("这次没有另排模型补算：不在监听范围内，稳态补偿不管它（")
+                && skipped.contains("/api/v1/tasks")
+                && skipped.contains("POST /api/v1/dbnums/7997/model/rebuild）。清的是重试资格"),
+            "{skipped}"
+        );
+        assert!(
+            model_retry_notice(&capped, None).contains("模型补算留给下一拍周期对账"),
+            "没有去向（不该发生）也要有话说"
+        );
+    }
+
     /// ADR-021 顺序钉的另一半：扫描路径只分类 + 入队，破坏性清库不得回流——
     /// `startup_autorun = false` 与队列暂停对清库是真闸门的前提，就是它只存在
     /// 于 worker 执行体。
@@ -6833,7 +8204,8 @@ mod tests {
         // 但任何扫描路径出现对它的调用就是破坏性动作越过了队列闸门。
         let scan_side = include_str!("increment_manager.rs");
         assert!(
-            !scan_side.contains("wipe_dbnum_for_reinit("),
+            !scan_side.contains("wipe_dbnum_for_reinit(")
+                && !scan_side.contains("wipe_dbnum_for_reinit_on("),
             "自动扫描路径（sweep/watch）不得调用整库清空"
         );
         let source = include_str!("manual_update.rs");
@@ -6845,7 +8217,8 @@ mod tests {
             .expect("execute_one_dbnum follows enqueue_manual_update")
             .0;
         assert!(
-            !enqueue_body.contains("wipe_dbnum_for_reinit("),
+            !enqueue_body.contains("wipe_dbnum_for_reinit(")
+                && !enqueue_body.contains("wipe_dbnum_for_reinit_on("),
             "手动入队路径不得清库（清库归 worker 执行体）: {enqueue_body}"
         );
     }
@@ -6913,14 +8286,57 @@ mod tests {
             .find("reinit_wipe_decision(")
             .expect("冻结点必须经三格裁决");
         let wipe = execute_body
-            .find("wipe_dbnum_for_reinit(")
+            .find("wipe_dbnum_for_reinit_on(")
             .expect("清库仍在执行体");
         assert!(decision < wipe, "先裁决再清库: {execute_body}");
         assert_eq!(
-            execute_body.matches("wipe_dbnum_for_reinit(").count(),
+            execute_body.matches("wipe_dbnum_for_reinit_on(").count(),
             1,
             "执行体里清库只有一处调用"
         );
+    }
+
+    /// Spec 041 P2：节点来源与人工执行同一份扫描与入队，只在几处分叉。回退记下就跳过，在改写成整库重建之前；
+    /// 模型侧的重试只对人工放、失败账只对人工清；停自动重跑的库在定窗口之前跳过；目标库或任何前置库排不了，
+    /// 在活动闸之前整次早退（一行都不排、不开新的一轮）。
+    #[test]
+    fn a_node_enqueue_shares_the_manual_scan_and_branches_only_where_it_must() {
+        let source = include_str!("manual_update.rs");
+        let body = source
+            .split_once(concat!("async fn enqueue_", "from_scan("))
+            .expect("人工执行与节点来源共用的扫描入队体")
+            .1
+            .split_once("pub(crate) async fn execute_one_dbnum(")
+            .expect("execute_one_dbnum follows")
+            .0;
+        let at = |needle: &str| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("扫描入队体里缺 {needle}"))
+        };
+        let rolled_back = at("IngestReason::FileRolledBack");
+        let rebuild = body
+            .rfind("intent = BatchIntent::Reinitialize;")
+            .expect("人工执行的回退照旧转整库重建");
+        assert!(rolled_back < rebuild, "节点来源的回退在改写成整库重建之前跳过");
+
+        let release = at("release_model_retry(dbnum)");
+        assert!(
+            body[..release].rfind("if source.is_manual()") > body[..release].rfind("has_data_backing("),
+            "「已是最新」里只对人工放模型侧的重试"
+        );
+        let parked = at("source.skips_parked(dbnum, cand.file_latest_sesno)");
+        let window = at("window_times_rfc3339(");
+        let reset = at("reset_batch_failure(dbnum)");
+        assert!(parked < window && window < reset, "停自动重跑的库在定窗口之前跳过");
+        assert!(body[window..reset].contains("if source.is_manual()"), "失败账只对人工清");
+
+        let early = at("source.enqueues_nothing(&to_enqueue)");
+        let gate = at("epoch_activation_guard();");
+        assert!(
+            body.rfind("to_enqueue.push(DiscoveredBatch {").unwrap() < early && early < gate,
+            "全排或不排的早退在收集完之后、活动闸之前"
+        );
+        assert!(body[early..gate].contains("return receipt;"));
     }
 
     /// 2026-09-14 ams7997 冷初始化那 5 分钟（`/health` 一答话就 POST execute，14 条行盖着
@@ -7142,7 +8558,7 @@ mod tests {
     #[test]
     fn on_demand_baseline_ingests_exactly_the_named_file() {
         let shell = include_str!("manual_update.rs")
-            .split_once("pub(crate) async fn initialize_dbnum_baseline(")
+            .split_once("pub(crate) async fn initialize_dbnum_baseline_in(")
             .expect("initialize_dbnum_baseline 必须存在")
             .1
             .split_once("pub async fn preview_manual_update(")
@@ -7154,7 +8570,9 @@ mod tests {
             "薄壳不自己摄入：解析归 dbnum_initialize 的数据半边: {shell}"
         );
         assert!(
-            shell.contains("file_path,") && shell.contains("file_latest_sesno,") && shell.contains("initialize("),
+            shell.contains("file_path,")
+                && shell.contains("file_latest_sesno,")
+                && shell.contains("initialize("),
             "薄壳把点名的文件与本轮复核过的 file_latest_sesno 原样交给编排: {shell}"
         );
         assert!(
@@ -7193,7 +8611,7 @@ mod tests {
             .unwrap()
             .0;
         assert!(
-            parent.contains("&parent,") && parent.contains("None,"),
+            parent.contains("&parent,") && parent.contains("None"),
             "父层补缺摄入母库文件、目标会话取母库最新: {parent}"
         );
     }
@@ -7208,7 +8626,7 @@ mod tests {
         assert!(!baseline_needs_full_parse(34_653, 83));
         // `pe_count == info_count` 那道对账随 ADR-071 D6 退役：基线分支不许再读 dbnum_info_table。
         let baseline = include_str!("manual_update.rs")
-            .split_once("pub(crate) async fn initialize_dbnum_baseline(")
+            .split_once("pub(crate) async fn initialize_dbnum_baseline_in(")
             .expect("initialize_dbnum_baseline")
             .1
             .split_once("pub async fn preview_manual_update(")
@@ -7235,7 +8653,7 @@ mod tests {
             .find("// 已有行、水位也在")
             .expect("idempotent tail");
         assert!(
-            !full_parse[..idempotent].contains("finalize_baseline("),
+            !full_parse[..idempotent].contains("finalize_baseline"),
             "全量解析那条路的 applied 由 dbnum_initialize 的收尾一笔盖"
         );
     }
@@ -7250,9 +8668,8 @@ mod tests {
     /// * **全删**而不是只删高于文件水位的行——留幸存行就要求「幸存行与新文件
     ///   同一段历史」，文件被换成另一段历史时基线完整性校验会把库卡在半修状态
     ///   （2026-08-12 的缝合式对齐正是被这一点淘汰的）；
-    /// * `applied_sesno` 必须是「写 0」而不是删行，且 `dbnum_info_table` 同批
-    ///   清空：行没了或统计还在，读侧迁移/启动播种会把旧水位捞回来
-    ///   （2026-08-04 播种审计第 5 条），首次导入分支就永远轮不到；
+    /// * `applied_sesno` 必须是「写 0」而不是删行：行没了，读侧迁移/启动播种会把
+    ///   旧水位捞回来（2026-08-04 播种审计第 5 条），首次导入分支就永远轮不到；
     /// * 身份字段留在原地，下一轮 classify 才认得这个库（不会误判成首次登记或
     ///   路径迁移）；
     /// * epoch 不递增的话，清库删掉 room_relate / inst_relate 行之后崩溃重启，
@@ -7269,19 +8686,11 @@ mod tests {
 
         let dbnum = 999_999_021u32;
         let ref0 = 4_000_000_021u64;
-        // `dbnum_info_table` 的 id 必须是纯数字 Ref0（`fast_delete::resolve_ref0_ranges`
-        // 逐字校验，见 `fast_delete.rs:156`），所以不能写成
-        // `CREATE dbnum_info_table SET ...`——那样 SurrealDB 会生成随机字符串 id
-        // （`c1eulircy6b5zg40vaov` 这种），整库清理在解析范围时当场 bail。
-        // 取一个不与真库冲突的数字段（真库现用 9304 / 13292 / 14194 …）。
-        let info_id = 9_999_999_021u64;
         let cleanup = format!(
             "DELETE pe:{ref0}_1; DELETE pe:{ref0}_2; \
              DELETE ZZWM:{ref0}_1; DELETE ZZWM:{ref0}_2; \
              DELETE inst_relate:{ref0}_2; \
-             DELETE dbnum_watermark:{dbnum}; \
-             DELETE dbnum_info_table:{info_id}; \
-             DELETE dbnum_info_table WHERE dbnum = {dbnum};"
+             DELETE dbnum_watermark:{dbnum};"
         );
         SUL_DB
             .query(&cleanup)
@@ -7291,8 +8700,8 @@ mod tests {
             .expect("valid pre-clean");
 
         // 库侧状态停在会话 60：sesno=40 的幸存元素 + sesno=60 的「未来」元素
-        // （文件回卷到 50 之后它就是幽灵），幽灵挂着 inst_relate 派生行，统计行记着
-        // 旧水位——realign 之后它们必须全部出清。
+        // （文件回卷到 50 之后它就是幽灵），幽灵挂着 inst_relate 派生行——realign 之后
+        // 它们必须全部出清。
         SUL_DB
             .query(format!(
                 "CREATE pe:{ref0}_1 SET dbnum = {dbnum}, sesno = 40, noun = 'ZZWM', \
@@ -7300,8 +8709,7 @@ mod tests {
                  CREATE pe:{ref0}_2 SET dbnum = {dbnum}, sesno = 60, noun = 'ZZWM', \
                  name = '/zz-realign-ghost'; \
                  CREATE ZZWM:{ref0}_2 SET dbnum = {dbnum}; \
-                 CREATE inst_relate:{ref0}_2 SET dbnum = {dbnum}; \
-                 CREATE dbnum_info_table:{info_id} SET dbnum = {dbnum}, sesno = 40, count = 1;"
+                 CREATE inst_relate:{ref0}_2 SET dbnum = {dbnum};"
             ))
             .await
             .expect("seed fixture")
@@ -7339,20 +8747,13 @@ mod tests {
         let mut response = SUL_DB
             .query(format!(
                 "RETURN [record::exists(pe:{ref0}_1), record::exists(pe:{ref0}_2), \
-                 record::exists(inst_relate:{ref0}_2), record::exists(ZZWM:{ref0}_2)]; \
-                 SELECT count() AS count FROM dbnum_info_table \
-                 WHERE dbnum = {dbnum} GROUP ALL;"
+                 record::exists(inst_relate:{ref0}_2), record::exists(ZZWM:{ref0}_2)];"
             ))
             .await
             .expect("inspect state after wipe")
             .check()
             .expect("valid inspection");
         let exists: Vec<bool> = response.take(0).expect("existence flags");
-        #[derive(serde::Deserialize)]
-        struct CountRow {
-            count: usize,
-        }
-        let info: Vec<CountRow> = response.take(1).expect("info count");
 
         let state = DbnumState::read(dbnum)
             .await
@@ -7371,11 +8772,6 @@ mod tests {
             exists,
             vec![false, false, false, false],
             "整库清空：pe（幸存行也不留）/ 派生行 / noun 行必须全部物理消失"
-        );
-        assert_eq!(
-            info.first().map(|row| row.count).unwrap_or_default(),
-            0,
-            "dbnum_info_table 必须同批清空，否则启动播种会把旧水位灌回来"
         );
         assert_eq!(
             state.applied_sesno, 0,
@@ -8102,7 +9498,7 @@ mod tests {
         assert!(unit.will_generate);
 
         // 一次分支重生成即可同时重算弯头与相邻管段——生成任务只有一个。
-        let tasks = collect_unit_tasks(&units, &[], 1, 42, None, &[]);
+        let tasks = collect_unit_tasks(&units, &[], 1, 42, None, &[], &[]);
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].root_refno, r(5).to_pdms_str());
     }
@@ -8781,7 +10177,7 @@ mod tests {
             .expect("apply_one 还在")
             .1;
         let guarded = pipeline
-            .find("if crate::options::data_face().is_read_through() {")
+            .find("if env.data_face.is_read_through() {")
             .expect("反向索引渲染必须先问形态（ADR-063 D2）");
         let rendered = pipeline
             .find("build_reverse_index_statements(&range_eles)")
@@ -8970,6 +10366,7 @@ mod tests {
             modified_elements: 0,
             deleted_elements: 0,
             credential_advance: None,
+            model_base_sesno: None,
         }
     }
 
@@ -9001,18 +10398,14 @@ mod tests {
         });
         let json = serde_json::to_value(&degraded).unwrap();
         assert_eq!(
-            json["credential_advance"]["degraded"],
-            "candidates_ratio_above_threshold",
+            json["credential_advance"]["degraded"], "candidates_ratio_above_threshold",
             "{json}"
         );
 
         // 缺席形态：整键不出现，而不是 null。
         let absent = batch(7997, BatchStatus::Applied);
         let json = serde_json::to_value(&absent).unwrap();
-        assert!(
-            json.get("credential_advance").is_none(),
-            "整键缺席：{json}"
-        );
+        assert!(json.get("credential_advance").is_none(), "整键缺席：{json}");
     }
 
     /// 凭证前移的账只从成功结果搬：失败早退（`failed_window_result`）恒为 `None`。
@@ -9179,7 +10572,7 @@ mod tests {
             .split_once("pub(crate) async fn execute_one_dbnum(")
             .expect("execute_one_dbnum 必须存在")
             .1
-            .split_once("match DbnumState::classify_scan(&obs).await")
+            .split_once("match DbnumState::classify_scan_on(env.db, &obs).await")
             .expect("执行侧必须复核扫描裁决")
             .1
             .split_once("DbnumState::record_observation")
@@ -9333,7 +10726,7 @@ mod tests {
         assert_eq!(unit.deleted, 1);
         assert_eq!(unit.added, 1);
 
-        let tasks = collect_unit_tasks(&units, &[], 1, 42, None, &[]);
+        let tasks = collect_unit_tasks(&units, &[], 1, 42, None, &[], &[]);
         assert_eq!(tasks.len(), 1, "same root dedupes to one generation task");
         assert_eq!(tasks[0].root_refno, root_key);
         assert_eq!(tasks[0].source_end_sesno, 42);
@@ -9344,7 +10737,7 @@ mod tests {
             &[change(20, NetOp::Added, false)],
             &default_unit_types(),
         );
-        assert!(collect_unit_tasks(&units, &[], 1, 42, None, &[]).is_empty());
+        assert!(collect_unit_tasks(&units, &[], 1, 42, None, &[], &[]).is_empty());
 
         // Issue #18: deleting the delivery root itself is handled by DeleteCleanup. The preview
         // rollup may still mark the old BRAN model-affecting, but it no longer exists post-save.
@@ -9359,7 +10752,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            collect_unit_tasks(&[deleted_root], &[], 1, 42, None, &[]).is_empty(),
+            collect_unit_tasks(&[deleted_root], &[], 1, 42, None, &[], &[]).is_empty(),
             "a deleted delivery root must not be regenerated"
         );
     }
@@ -9389,7 +10782,15 @@ mod tests {
                 delta: crate::data_interface::rigid_motion::MatrixWire([0.0; 16]),
             }],
         }];
-        let tasks = collect_unit_tasks(&[equi.clone(), bran.clone()], &hint, 7997, 42, None, &[]);
+        let tasks = collect_unit_tasks(
+            &[equi.clone(), bran.clone()],
+            &hint,
+            7997,
+            42,
+            None,
+            &[],
+            &[],
+        );
         let equi_task = tasks
             .iter()
             .find(|t| t.root_refno == r(5).to_pdms_str())
@@ -9423,6 +10824,7 @@ mod tests {
             42,
             Some(41),
             &[r(6).to_pdms_str()],
+            &[],
         );
         assert_eq!(tasks.len(), 2);
         for task in &tasks {
@@ -9447,10 +10849,67 @@ mod tests {
         );
         // 基线为 None 时名单不看：一个都不带提示。
         assert!(
-            collect_unit_tasks(&[equi, bran], &hint, 7997, 42, None, &[r(6).to_pdms_str()])
-                .iter()
-                .all(|task| task.unit_publish.is_none()),
+            collect_unit_tasks(
+                &[equi.clone(), bran.clone()],
+                &hint,
+                7997,
+                42,
+                None,
+                &[r(6).to_pdms_str()],
+                &[]
+            )
+            .iter()
+            .all(|task| task.unit_publish.is_none()),
             "没有基线就没有单元级提示，名单上的根也不例外"
+        );
+
+        // GitHub #144：计划点名的级联目标根不带单元级提示（整根重算），别的根照旧；transform 提示不受影响，
+        // D10 名单上的根若同时被点名成级联目标，也不带（规划器不会同时点两张名单，这里钉的是谁说了算）。
+        let tasks = collect_unit_tasks(
+            &[equi.clone(), bran.clone()],
+            &hint,
+            7997,
+            42,
+            Some(41),
+            &[],
+            &[r(6).to_pdms_str()],
+        );
+        let of = |n: u64| {
+            tasks
+                .iter()
+                .find(|task| task.root_refno == r(n).to_pdms_str())
+                .expect("task present")
+        };
+        assert_eq!(
+            of(6).unit_publish,
+            None,
+            "级联目标根不带单元级提示：切给它的子计划里没有级联要它重算的那一件"
+        );
+        assert_eq!(
+            of(5).unit_publish,
+            Some(UnitPublishHint {
+                source_start_sesno: 41,
+                no_model_only: false,
+            }),
+            "名单之外的根照旧带基线 S"
+        );
+        assert!(of(5).transform.is_some(), "transform 提示不看这张名单");
+        let both = collect_unit_tasks(
+            &[equi, bran],
+            &hint,
+            7997,
+            42,
+            Some(41),
+            &[r(6).to_pdms_str()],
+            &[r(6).to_pdms_str()],
+        );
+        assert!(
+            both.iter()
+                .find(|task| task.root_refno == r(6).to_pdms_str())
+                .expect("task present")
+                .unit_publish
+                .is_none(),
+            "两张名单都点了它：级联目标说了算，整根重算"
         );
     }
 
@@ -9661,6 +11120,7 @@ mod tests {
                 ),
                 // 预览不拦执行，它把裁决原样报进 DTO 让界面显示。
                 "blocked",
+                ("classify_scan(", "record_observation("),
             ),
             (
                 "enqueue_manual_update",
@@ -9669,6 +11129,7 @@ mod tests {
                     concat!("pub(crate) async fn ", "execute_one_dbnum("),
                 ),
                 "block_reason()",
+                ("classify_scan(", "record_observation("),
             ),
             (
                 "execute_one_dbnum",
@@ -9677,27 +11138,303 @@ mod tests {
                     concat!("fn ", "fill_change_summary("),
                 ),
                 "block_reason()",
+                // 执行体走任务给的库。
+                ("classify_scan_on(", "record_observation_on("),
             ),
         ];
 
-        for (name, body, gate) in cases {
+        for (name, body, gate, (classify, record)) in cases {
             assert!(
-                body.contains("classify_scan("),
+                body.contains(classify),
                 "{name}: 必须用共用裁决，不得自己拼 check_file_against_state"
             );
             assert!(
                 body.contains(gate),
                 "{name}: 拿到裁决还得真的去拦，否则阻断类异常照常放行"
             );
-            let classify_at = body.find("classify_scan(").expect("已在上面断言过存在");
+            let classify_at = body.find(classify).expect("已在上面断言过存在");
             let record_at = body
-                .find("record_observation(")
+                .find(record)
                 .unwrap_or_else(|| panic!("{name}: 仍应落一次扫描观察"));
             assert!(
                 classify_at < record_at,
                 "{name}: 必须先裁决再落库——落库会按 dbnum 覆盖 db_type/file_path，\
                  而它们正是判据本身"
             );
+        }
+    }
+
+    async fn mem_db(label: &str) -> surrealdb::Surreal<surrealdb::engine::any::Any> {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("manual_update").use_db(label).await.unwrap();
+        db
+    }
+
+    async fn seed(db: &surrealdb::Surreal<surrealdb::engine::any::Any>, sql: &str) {
+        db.query(sql).await.unwrap().check().unwrap();
+    }
+
+    /// 指向 `db` 的任务环境：数据面形态由用例给，配置取默认值。
+    fn mem_env(
+        db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+        data_face: crate::options::DataFace,
+    ) -> TaskEnv<'_> {
+        use crate::fast_model::model_db_adapter::{PersistMedium, PersistTarget};
+        static DB_OPTION: std::sync::OnceLock<aios_core::options::DbOption> =
+            std::sync::OnceLock::new();
+        TaskEnv {
+            db,
+            store_mode: crate::options::StoreMode::Mem,
+            data_face,
+            persist: PersistTarget::new(db, PersistMedium::Mem),
+            db_option: DB_OPTION.get_or_init(Default::default),
+        }
+    }
+
+    /// 数据支撑探针探的是给它的库：有行的库号为真，没有行的库号为假。
+    #[tokio::test]
+    async fn the_backing_probe_reads_the_given_database() {
+        let db = mem_db("backing_probe").await;
+        let row = RefnoEnum::from("7/1").to_pe_key();
+        seed(&db, &format!("CREATE {row} SET dbnum = 7;")).await;
+
+        assert!(dbnum_has_any_pe_row_on(&db, 7).await.unwrap());
+        assert!(!dbnum_has_any_pe_row_on(&db, 8).await.unwrap());
+    }
+
+    /// 非设计库号取自给它的库的水位登记：只算登记了非 `DESI` 类型的库，缺类型或空类型按设计侧。
+    #[tokio::test]
+    async fn non_design_dbnums_come_from_the_given_database() {
+        let db = mem_db("non_design").await;
+        seed(
+            &db,
+            "CREATE dbnum_watermark:1 SET dbnum = 1, db_type = 'DESI';
+             CREATE dbnum_watermark:2 SET dbnum = 2, db_type = 'CATA';
+             CREATE dbnum_watermark:3 SET dbnum = 3, db_type = '';
+             CREATE dbnum_watermark:4 SET dbnum = 4;
+             CREATE dbnum_watermark:5 SET dbnum = 5, db_type = 'SYST';",
+        )
+        .await;
+
+        assert_eq!(
+            load_non_design_dbnums_on(&db).await.unwrap(),
+            HashSet::from([2, 5])
+        );
+    }
+
+    /// 反向级联的引用边、拓扑与引用者库号都读任务给的库：目录库里的 SPCO 只穿过、不成根，
+    /// 设计库里经它引用到种子的 EQUI 成为生成根。
+    #[tokio::test]
+    async fn the_live_cascade_walks_the_task_database() {
+        let db = mem_db("cascade").await;
+        let [scom, spco, zone, equi] = ["100/1", "100/2", "200/1", "200/2"].map(RefnoEnum::from);
+        let [scom_key, spco_key, zone_key, equi_key] =
+            [scom, spco, zone, equi].map(|refno| refno.to_pe_key());
+        seed(
+            &db,
+            &format!(
+                "CREATE dbnum_watermark:100 SET dbnum = 100, db_type = 'CATA';
+                 CREATE dbnum_watermark:200 SET dbnum = 200, db_type = 'DESI';
+                 CREATE {scom_key} SET dbnum = 100, noun = 'SCOM', name = '/S1';
+                 CREATE {spco_key} SET dbnum = 100, noun = 'SPCO', name = '/P1';
+                 CREATE {zone_key} SET dbnum = 200, noun = 'ZONE', name = '/Z1';
+                 CREATE {equi_key} SET dbnum = 200, noun = 'EQUI', name = '/E1', owner = {zone_key};
+                 RELATE {spco_key}->ref_rev->{scom_key};
+                 RELATE {equi_key}->ref_rev->{spco_key};"
+            ),
+        )
+        .await;
+
+        let env = mem_env(&db, crate::options::DataFace::Ingest);
+        let roots = expand_live_reverse_cascade(env, scom).await.unwrap();
+
+        assert_eq!(
+            roots.iter().map(|root| root.root).collect::<Vec<_>>(),
+            vec![equi]
+        );
+    }
+
+    /// 读透形态取自任务环境：那一档不维护 `ref_rev`，级联必须报错而不是返回空集（ADR-063）。
+    #[tokio::test]
+    async fn the_live_cascade_refuses_a_read_through_task() {
+        let db = mem_db("cascade_read_through").await;
+        let env = mem_env(&db, crate::options::DataFace::ReadThrough);
+
+        let error = expand_live_reverse_cascade(env, RefnoEnum::from("100/1"))
+            .await
+            .expect_err("读透形态下级联必须报错");
+
+        assert!(format!("{error:#}").contains("ADR-063"), "{error:#}");
+    }
+
+    /// 基线的身份门读写任务给的库：那里登记的已应用水位比文件新，就裁成回退重建、在读计数之前拒绝
+    /// （本进程的库在单测里没连，读它只会得到「身份异常阻断」）。
+    #[tokio::test]
+    async fn the_baseline_identity_gate_reads_the_task_database() {
+        let db = mem_db("baseline_gate").await;
+        seed(
+            &db,
+            "CREATE dbnum_watermark:7997 SET dbnum = 7997, owner_project = 'AMS', \
+             db_type = 'DESI', file_name = 'ams7997', file_path = 'ams7997', file_size = 0, \
+             file_latest_sesno = 26, applied_sesno = 26, state_revision = 3;",
+        )
+        .await;
+        let mgr = crate::data_interface::increment_manager::offline_manager_for_tests();
+
+        let error = mgr
+            .initialize_dbnum_baseline_in(
+                mem_env(&db, crate::options::DataFace::Ingest),
+                "AMS",
+                7997,
+                "ams7997",
+                std::path::Path::new("ams7997"),
+                None,
+                "DESI",
+                12,
+                crate::data_interface::dbnum_initialize::ModelHalf::Skip,
+            )
+            .await
+            .expect_err("文件会话比已应用水位旧，基线必须拒绝");
+
+        assert!(format!("{error:#}").contains("回退重建"), "{error:#}");
+    }
+
+    #[test]
+    fn candidate_header_and_sesno_caches_hit_preserve_warnings_and_invalidate_on_stamp_change() {
+        use std::io::Write;
+        use std::time::{Duration, SystemTime};
+
+        fn write_synth_db(
+            path: &std::path::Path,
+            dbnum: u32,
+            db_type: &str,
+            sesno: u32,
+            extra_pages: usize,
+            mtime: SystemTime,
+        ) {
+            const WORDS_PER_PAGE: usize = 64;
+            const PAGE_BYTES: usize = WORDS_PER_PAGE * 4;
+            let mut pages = vec![vec![0u8; PAGE_BYTES]; 4 + extra_pages];
+            let put = |page: &mut [u8], off: usize, v: u32| {
+                page[off..off + 4].copy_from_slice(&v.to_be_bytes());
+            };
+            put(&mut pages[0], 0x04, 2);
+            put(&mut pages[0], 0x08, dbnum);
+            put(&mut pages[0], 0x20, e3d_attlib::db1_hash(db_type));
+            put(&mut pages[0], 0x28, 1);
+            put(&mut pages[0], 0x2C, 1);
+            put(&mut pages[0], 0x30, 1);
+            put(&mut pages[0], 0x34, WORDS_PER_PAGE as u32);
+            put(&mut pages[0], 0x38, 1);
+
+            put(&mut pages[1], 0x00, 3);
+            put(&mut pages[1], 0x04, u32::MAX);
+            put(&mut pages[1], 0x0C, sesno);
+            put(&mut pages[1], 0x1C, 2);
+            put(&mut pages[1], 0x20, 1);
+
+            let mut file = std::fs::File::create(path).unwrap();
+            for page in &pages {
+                file.write_all(page).unwrap();
+            }
+            file.flush().unwrap();
+            file.set_modified(mtime).unwrap();
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut clock = SystemTime::now();
+        let db_path = tmp.path().join("ams8000_0001");
+        let bad60_path = tmp.path().join("ams8001_0001");
+        let short_path = tmp.path().join("ams8002_0001");
+        let missing_path = tmp.path().join("ams8003_0001");
+
+        write_synth_db(&db_path, 8000, "DESI", 7, 0, clock);
+        {
+            let mut bad = std::fs::File::create(&bad60_path).unwrap();
+            bad.write_all(&[0xFFu8; 64]).unwrap();
+            bad.flush().unwrap();
+            bad.set_modified(clock).unwrap();
+        }
+        std::fs::write(&short_path, b"short").unwrap();
+
+        // Header cache: miss -> hit, preserving exact metadata & info.
+        let p1 = read_candidate_header_cached(&db_path);
+        assert!(!p1.cache_hit);
+        assert!(p1.warning.is_none());
+        assert_eq!(p1.file_size, 1024);
+        assert_eq!(
+            p1.info.as_ref().map(|i| (i.db_type.as_str(), i.db_no)),
+            Some(("DESI", 8000))
+        );
+        let p2 = read_candidate_header_cached(&db_path);
+        assert!(p2.cache_hit, "unchanged header must hit cache");
+        assert_eq!(p2.info, p1.info);
+        assert_eq!(p2.file_size, p1.file_size);
+
+        // Non-dabacon >= 60B file: caches None and preserves exact warning message.
+        let bad1 = read_candidate_header_cached(&bad60_path);
+        assert!(!bad1.cache_hit);
+        assert!(bad1.info.is_none());
+        let expected_bad_warn = format!(
+            "跳过头 60 字节不是 dabacon 描述符页的文件 {}",
+            bad60_path.display()
+        );
+        assert_eq!(bad1.warning.as_deref(), Some(expected_bad_warn.as_str()));
+        let bad2 = read_candidate_header_cached(&bad60_path);
+        assert!(bad2.cache_hit, "non-dabacon file caches None");
+        assert_eq!(bad2.warning.as_deref(), Some(expected_bad_warn.as_str()));
+
+        // Short (<60B) file & missing file preserve existing behavior without poisoning cache.
+        let short_probe = read_candidate_header_cached(&short_path);
+        assert!(short_probe.info.is_none() && short_probe.warning.is_none());
+        let miss_probe = read_candidate_header_cached(&missing_path);
+        assert!(
+            miss_probe
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.starts_with("跳过无法读取数据库头的文件"))
+        );
+
+        // Sesno cache: miss -> hit (both with hint_stamp and metadata lookup).
+        assert_eq!(read_candidate_sesno_cached(&db_path, p1.stamp), Ok((7, false)));
+        assert_eq!(read_candidate_sesno_cached(&db_path, p1.stamp), Ok((7, true)));
+        assert_eq!(read_candidate_sesno_cached(&db_path, None), Ok((7, true)));
+
+        // Length + mtime change (E3D append) invalidates both header and sesno caches.
+        clock += Duration::from_secs(2);
+        write_synth_db(&db_path, 8000, "DESI", 8, 1, clock);
+        let p3 = read_candidate_header_cached(&db_path);
+        assert!(!p3.cache_hit, "len change must invalidate header cache");
+        assert_eq!(p3.file_size, 1280);
+        assert_eq!(read_candidate_sesno_cached(&db_path, p3.stamp), Ok((8, false)));
+        assert_eq!(read_candidate_sesno_cached(&db_path, p3.stamp), Ok((8, true)));
+
+        // Same-length mtime-only change invalidates both caches cleanly.
+        clock += Duration::from_secs(2);
+        write_synth_db(&db_path, 8000, "ISOD", 9, 1, clock);
+        let p4 = read_candidate_header_cached(&db_path);
+        assert!(!p4.cache_hit, "mtime change must invalidate header cache");
+        assert_eq!(
+            p4.info.as_ref().map(|i| (i.db_type.as_str(), i.db_no)),
+            Some(("ISOD", 8000))
+        );
+        assert_eq!(read_candidate_sesno_cached(&db_path, p4.stamp), Ok((9, false)));
+        assert_eq!(read_candidate_sesno_cached(&db_path, p4.stamp), Ok((9, true)));
+
+        // Truncating/corrupting file invalidates sesno cache and cleans up stale entry.
+        clock += Duration::from_secs(2);
+        {
+            let mut bad = std::fs::File::create(&db_path).unwrap();
+            bad.write_all(&[0xFFu8; 64]).unwrap();
+            bad.flush().unwrap();
+            bad.set_modified(clock).unwrap();
+        }
+        assert!(read_candidate_sesno_cached(&db_path, None).is_err());
+        assert!(CANDIDATE_SESNO_CACHE.get(&db_path).is_none());
+
+        for path in [&db_path, &bad60_path, &short_path, &missing_path] {
+            CANDIDATE_HEADER_CACHE.remove(path);
+            CANDIDATE_SESNO_CACHE.remove(path);
         }
     }
 }
@@ -10174,9 +11911,10 @@ mod live_tests {
             consumers.len()
         );
 
-        let roots = expand_live_reverse_cascade(RefnoEnum::from("23274/295504"))
-            .await
-            .expect("expand shared-SPCO cascade");
+        let roots =
+            expand_live_reverse_cascade(TaskEnv::process(), RefnoEnum::from("23274/295504"))
+                .await
+                .expect("expand shared-SPCO cascade");
         println!(
             "shared SPCO generation roots = {:?}",
             roots

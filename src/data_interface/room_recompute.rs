@@ -254,63 +254,70 @@ pub(crate) async fn durable_alignment(
 ///
 /// `None` = 这一面不作数：开关关着（冻不出计算器）、非落盘形态（水位行活不过重启）、常驻参照没装上、
 /// 或水位列表读不出来——不作数与「零欠账」是两回事，JSON 里它是 `null`，不是空数组。
-pub(crate) async fn alignment_debt_health() -> Option<serde_json::Value> {
-    if !crate::options::store_mode().is_durable() {
-        return None;
-    }
-    let rooms = match crate::fast_model::model_db_adapter::frozen_room_calculator() {
-        Ok(Some(rooms)) => rooms,
-        Ok(None) | Err(_) => return None,
-    };
-    let resident = rooms.resident_generation();
-    let expected: Option<std::collections::BTreeSet<u32>> = rooms
-        .expected_dbnums()
-        .map(|dbnums| dbnums.iter().copied().collect());
-    let states = crate::data_interface::dbnum_state::DbnumState::list_registered()
-        .await
-        .ok()?;
+///
+/// 欠账清扫器（[`sweep_room_alignment_debt`]）的名单源就是这里的 `owed_dbnums`：它要的是
+/// 「期望集内还欠着的库」那一段，不是给人看的那份 JSON。所以单独给一个函数，避免从 JSON 反解。
+/// 房间欠账评估快照（期望集内 / 期望集外共用同一份判法）：
+/// [`owed_dbnums_in_scope`] 与 [`alignment_debt_health`] 共用这一个评估入口，
+/// 保证清扫器真正会补的名单与 `/health.room_build.alignment_debt` 点名的名单永不分叉。
+#[derive(Debug, Clone)]
+struct AlignmentDebtSnapshot {
+    resident: String,
+    expected: Option<BTreeSet<u32>>,
+    owed_in_scope: Vec<OwedLibraryDebt>,
+    owed_outside_scope: Vec<OwedLibraryDebt>,
+}
+
+#[derive(Debug, Clone)]
+struct OwedLibraryDebt {
+    dbnum: u32,
+    alignment: DurableAlignment,
+    reason: String,
+}
+
+fn evaluate_alignment_debt(
+    resident: &str,
+    expected: Option<BTreeSet<u32>>,
+    states: Vec<crate::data_interface::dbnum_state::DbnumState>,
+    mut stray_written_here: impl FnMut(u32) -> Vec<String>,
+) -> AlignmentDebtSnapshot {
     // 评估集 = 注册水位行 ∪ 期望集：触发侧 `durable_alignment(job.dbnum)` 对**水位行还没建**的库
     // 照样判欠（行缺 = 从没对齐过），这面不能因为它没注册就失声——否则「期望集内、库上一行都没有」
     // 这种第一类欠账从此隐身（2026-10-17 副本库实测：期望集 29 库零水位行，注册行全在集外）。
-    let mut registered_dbnums = std::collections::BTreeSet::new();
-    let mut owed_dbnums = Vec::new();
+    let mut registered_dbnums = BTreeSet::new();
+    let mut owed_in_scope = Vec::new();
     let mut owed_outside_scope = Vec::new();
-    let mut push_owed = |state_dbnum: u32,
-                         alignment: DurableAlignment,
-                         owed_dbnums: &mut Vec<serde_json::Value>,
-                         owed_outside_scope: &mut Vec<serde_json::Value>| {
+    let mut push_owed = |state_dbnum: u32, alignment: DurableAlignment| {
         if let Some(reason) = alignment.owed() {
-            let entry = serde_json::json!({
-                "dbnum": state_dbnum,
-                "library_generation": alignment.library,
-                "stray_generations": alignment.stray,
-                "owed": reason,
-                // 「为什么欠」的最近一次留底：进程内账本（`LAST_RECOMPUTE`），重启清零——
-                // `null` = 本进程以来这库还没跑过整库重算，不是没有原因的意思。
-                "last_attempt": recompute_attempt_for(state_dbnum),
-            });
+            let entry = OwedLibraryDebt {
+                dbnum: state_dbnum,
+                alignment,
+                reason,
+            };
             match &expected {
-                Some(scope) if !scope.contains(&state_dbnum) => {
-                    owed_outside_scope.push(entry)
-                }
-                _ => owed_dbnums.push(entry),
+                Some(scope) if !scope.contains(&state_dbnum) => owed_outside_scope.push(entry),
+                _ => owed_in_scope.push(entry),
             }
         }
     };
     for state in states {
         registered_dbnums.insert(state.dbnum);
+        // Meta 库（SYST/DICT/COMM/MISC/GLB/GLOB）没有模型半边、也没有房间边，判它们「欠一次整库
+        // 重算」是假欠账：`owed_dbnums` / `owed_outside_scope` 会长期挂着这些库，运维看不出真正
+        // 欠账的是哪几个设计库（2026-11-17 现场 17 个 Meta 库全在 outside_scope）。判据与
+        // `batch_worker::room_half_applies` / `model_coverage::meta_library_is_vacuously_current` 同一处。
+        if crate::data_interface::initialization_phase::DataPhase::of_db_type(&state.db_type)
+            == crate::data_interface::initialization_phase::DataPhase::Meta
+        {
+            continue;
+        }
         let alignment = DurableAlignment {
-            library: state.model_room_generation.clone(),
+            library: state.model_room_generation,
             resident: resident.to_owned(),
-            stray: state.model_room_stray_generations.clone(),
-            stray_written_here: ModelMemoryStore::global().stray_generations_written(state.dbnum),
+            stray: state.model_room_stray_generations,
+            stray_written_here: stray_written_here(state.dbnum),
         };
-        push_owed(
-            state.dbnum,
-            alignment,
-            &mut owed_dbnums,
-            &mut owed_outside_scope,
-        );
+        push_owed(state.dbnum, alignment);
     }
     // 期望集内、水位行还没建的库：与 `durable_alignment` 读空行同一判法——`library: None` → 欠一次。
     if let Some(scope) = &expected {
@@ -322,19 +329,97 @@ pub(crate) async fn alignment_debt_health() -> Option<serde_json::Value> {
                 library: None,
                 resident: resident.to_owned(),
                 stray: Vec::new(),
-                stray_written_here: ModelMemoryStore::global().stray_generations_written(dbnum),
+                stray_written_here: stray_written_here(dbnum),
             };
-            push_owed(
-                dbnum,
-                alignment,
-                &mut owed_dbnums,
-                &mut owed_outside_scope,
-            );
+            push_owed(dbnum, alignment);
         }
     }
+    AlignmentDebtSnapshot {
+        resident: resident.to_owned(),
+        expected,
+        owed_in_scope,
+        owed_outside_scope,
+    }
+}
+
+async fn collect_alignment_debt() -> Option<AlignmentDebtSnapshot> {
+    if !crate::options::store_mode().is_durable() {
+        return None;
+    }
+    let rooms = match crate::fast_model::model_db_adapter::frozen_room_calculator() {
+        Ok(Some(rooms)) => rooms,
+        Ok(None) | Err(_) => return None,
+    };
+    let resident = rooms.resident_generation().to_owned();
+    let expected: Option<BTreeSet<u32>> = rooms
+        .expected_dbnums()
+        .map(|dbnums| dbnums.iter().copied().collect());
+    // 水位列表走 Surreal；共享盘或库抖动时这一读会挂住，把 /health 和欠账清扫一起拖死。
+    // 两秒封顶，超时和读失败都不当成「零欠账」，并写明是哪一种。
+    let states = match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        crate::data_interface::dbnum_state::DbnumState::list_registered(),
+    )
+    .await
+    {
+        Ok(Ok(states)) => states,
+        Ok(Err(error)) => {
+            log::warn!(
+                "房间欠账评估读已注册水位列表失败，这一轮不点名欠账: {error:#}"
+            );
+            return None;
+        }
+        Err(elapsed) => {
+            log::warn!(
+                "房间欠账评估读已注册水位列表超时（2 秒），这一轮不点名欠账: {elapsed}"
+            );
+            return None;
+        }
+    };
+    let store = ModelMemoryStore::global();
+    Some(evaluate_alignment_debt(&resident, expected, states, |dbnum| {
+        store.stray_generations_written(dbnum)
+    }))
+}
+
+pub(crate) async fn owed_dbnums_in_scope() -> Option<Vec<u32>> {
+    Some(
+        collect_alignment_debt()
+            .await?
+            .owed_in_scope
+            .into_iter()
+            .map(|entry| entry.dbnum)
+            .collect(),
+    )
+}
+
+pub(crate) async fn alignment_debt_health() -> Option<serde_json::Value> {
+    let snapshot = collect_alignment_debt().await?;
+    let render_entry = |item: OwedLibraryDebt| {
+        serde_json::json!({
+            "dbnum": item.dbnum,
+            "library_generation": item.alignment.library,
+            "stray_generations": item.alignment.stray,
+            "owed": item.reason,
+            // 「为什么欠」的最近一次留底：进程内账本（`LAST_RECOMPUTE`），重启清零——
+            // `null` = 本进程以来这库还没跑过整库重算，不是没有原因的意思。
+            "last_attempt": recompute_attempt_for(item.dbnum),
+        })
+    };
+    let owed_dbnums: Vec<serde_json::Value> = snapshot
+        .owed_in_scope
+        .into_iter()
+        .map(render_entry)
+        .collect();
+    let owed_outside_scope: Vec<serde_json::Value> = snapshot
+        .owed_outside_scope
+        .into_iter()
+        .map(render_entry)
+        .collect();
     Some(serde_json::json!({
-        "resident_generation": resident,
-        "expected_dbnums": expected
+        "resident_generation": snapshot.resident,
+        "expected_dbnums": snapshot
+            .expected
             .map(|scope| scope.into_iter().collect::<Vec<_>>()),
         "owed_dbnums": owed_dbnums,
         "owed_outside_scope": owed_outside_scope,
@@ -861,8 +946,10 @@ pub(crate) fn plan_startup_room_check(
     if current_generation.trim().is_empty() || record.generation != current_generation {
         return StartupRoomCheckPlan::NeedsFullInit;
     }
-    let state_by_dbnum: std::collections::BTreeMap<u32, &crate::data_interface::dbnum_state::DbnumState> =
-        states.iter().map(|s| (s.dbnum, s)).collect();
+    let state_by_dbnum: std::collections::BTreeMap<
+        u32,
+        &crate::data_interface::dbnum_state::DbnumState,
+    > = states.iter().map(|s| (s.dbnum, s)).collect();
     let mut outdated_dbnums = Vec::new();
     for &dbnum in room_dbnums {
         let Some(state) = state_by_dbnum.get(&dbnum).copied() else {
@@ -905,8 +992,10 @@ pub(crate) fn build_latest_room_update_record(
     generation: &str,
     now_rfc3339: &str,
 ) -> crate::fast_model::room_resident::RoomUpdateRecord {
-    let state_by_dbnum: std::collections::BTreeMap<u32, &crate::data_interface::dbnum_state::DbnumState> =
-        states.iter().map(|s| (s.dbnum, s)).collect();
+    let state_by_dbnum: std::collections::BTreeMap<
+        u32,
+        &crate::data_interface::dbnum_state::DbnumState,
+    > = states.iter().map(|s| (s.dbnum, s)).collect();
     let mut room_dbnum_sesnos = std::collections::BTreeMap::new();
     let mut latest_ts = now_rfc3339.to_string();
     let mut latest_dt = chrono::DateTime::parse_from_rfc3339(now_rfc3339).ok();
@@ -955,6 +1044,102 @@ pub(crate) fn startup_full_init_targets(
         .copied()
         .chain(expected_dbnums.iter().copied())
         .collect()
+}
+
+/// 「重新初始化房间模型」（`POST /api/v1/rooms/rebuild`）的逐库清单。
+///
+/// 清边是全表删除（`clear_room_rebuild_edges_on` 那一笔把三张房间表整表清空），所以**凡是库上
+/// 可能有房间边的库，都必须进这一趟的重算**。只拿 MDB 声明的 DESI 库号（`expected_dbnums`）
+/// 会漏掉一批：副本库、只经读透注册过的库、别的会话生成过模型的库——它们的边被删掉以后再也
+/// 没人补，`/health.room_build.alignment_debt.owed_outside_scope` 里会一直挂着，而清扫器
+/// 只补 `owed_in_scope`（2026-11-17 实测）。
+///
+/// 五路来源各有不可替代性：
+/// - `expected_dbnums`：MDB 声明的设计库，本次初始化枚举到的全集（哪怕库上一行都没有）；
+/// - `resident_room_dbnums`：常驻参照模型此刻含房的库（面板来源在哪些文件里）；
+/// - `registered`：`dbnum_watermark` 里有行的库 `(dbnum, db_type)`——凡初始化过的库都在这。
+///   **Meta 库（SYST/DICT/COMM/MISC/GLB/GLOB）在这一路被剔掉**：它们没有模型半边
+///   （`batch_worker::room_half_applies` 同一个判据），本来就没有房间边可算，拉进来只会让
+///   根清单为空、整轮判失败（2026-11-17 现场 17 个 Meta 库）；
+/// - `model_row_dbnums`：`inst_relate` / `tubi_relate` 里有行的库——「已经生成过模型」的持久证据，
+///   不依赖声明也不依赖进程内投影；
+/// - `previous_record_dbnums`：上一笔 `room_update_record` 记过的含房库，防止「边刚被清、模型行
+///   也刚好被清」的库从账面上消失。
+///
+/// **不看 `watch_scope`**（与 [`startup_full_init_targets`] 同一条口径：限定域只是增量监测的范围）。
+pub(crate) fn room_rebuild_targets(
+    expected_dbnums: &[u32],
+    resident_room_dbnums: &BTreeSet<u32>,
+    registered: &[(u32, String)],
+    model_row_dbnums: &[u32],
+    previous_record_dbnums: &[u32],
+) -> BTreeSet<u32> {
+    expected_dbnums
+        .iter()
+        .copied()
+        .chain(resident_room_dbnums.iter().copied())
+        .chain(
+            registered
+                .iter()
+                .filter(|(_, db_type)| {
+                    crate::data_interface::initialization_phase::DataPhase::of_db_type(db_type)
+                        != crate::data_interface::initialization_phase::DataPhase::Meta
+                })
+                .map(|(dbnum, _)| *dbnum),
+        )
+        .chain(model_row_dbnums.iter().copied())
+        .chain(previous_record_dbnums.iter().copied())
+        .filter(|dbnum| *dbnum > 0)
+        .collect()
+}
+
+/// 库上有模型行（`inst_relate` / `tubi_relate`）的 dbnum 清单。
+///
+/// 这是「这个库已经生成过模型」的持久证据：不读 MDB 声明、不读进程内投影，冷重启后照样有。
+/// 「重新初始化房间模型」拿它兜住那些不在 MDB 声明里的库——否则全表清边之后它们的房间边
+/// 永远补不回来（[`room_rebuild_targets`] 的注释里那一类）。
+///
+/// 两句 `GROUP BY` 各走 `idx_inst_relate_dbnum` / `idx_tubi_relate_dbnum`。只在重建入口跑一次，
+/// 不进 `/health`。读失败返回 `Err`：调用方降级为「这一路不作数」并打日志，**不**静默当空集——
+/// 空集会让那些库从目标清单里消失，正是这个函数要防的事。
+pub(crate) async fn dbnums_with_model_rows() -> anyhow::Result<Vec<u32>> {
+    dbnums_with_model_rows_on(&aios_core::SUL_DB).await
+}
+
+/// 同 [`dbnums_with_model_rows`]，读的是 `db`（隔离测试入口）。
+///
+/// 照 `dbnum_state::CURRENT_DATABASE_WATERMARKS` 的同一写法：`GROUP BY dbnum` 取一行一库，
+/// 再按字段解码——`SELECT VALUE ... GROUP BY` 的返回形状随版本变，不赌它。
+pub(crate) async fn dbnums_with_model_rows_on(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+) -> anyhow::Result<Vec<u32>> {
+    #[derive(serde::Deserialize)]
+    struct DbnumRow {
+        dbnum: u32,
+    }
+    let mut response = db
+        .query(
+            "SELECT dbnum FROM inst_relate WHERE dbnum != NONE GROUP BY dbnum; \
+             SELECT dbnum FROM tubi_relate WHERE dbnum != NONE GROUP BY dbnum;",
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("枚举模型行所属库失败: {e}"))?
+        .check()
+        .map_err(|e| anyhow::anyhow!("枚举模型行所属库语句失败: {e}"))?;
+    let insts: Vec<DbnumRow> = response
+        .take(0)
+        .map_err(|e| anyhow::anyhow!("解码 inst_relate 库号失败: {e}"))?;
+    let tubis: Vec<DbnumRow> = response
+        .take(1)
+        .map_err(|e| anyhow::anyhow!("解码 tubi_relate 库号失败: {e}"))?;
+    let mut seen = BTreeSet::new();
+    let mut dbnums = Vec::new();
+    for row in insts.into_iter().chain(tubis) {
+        if seen.insert(row.dbnum) {
+            dbnums.push(row.dbnum);
+        }
+    }
+    Ok(dbnums)
 }
 
 /// 增量监测这一轮**没看**的库（不在 `watch_dbnums` 监听范围内被跳过）在水位记录里的留白。
@@ -1122,7 +1307,9 @@ pub(crate) async fn refresh_room_update_record_with_model(
     let states = match crate::data_interface::dbnum_state::DbnumState::list_registered().await {
         Ok(states) => states,
         Err(error) => {
-            eprintln!("[房间启动检查] 读取 dbnum_watermark 列表失败，无法刷新房间更新时间记录: {error:#}");
+            eprintln!(
+                "[房间启动检查] 读取 dbnum_watermark 列表失败，无法刷新房间更新时间记录: {error:#}"
+            );
             return false;
         }
     };
@@ -1210,9 +1397,9 @@ async fn unresolved_elements_are_ignorable(
         .map(crate::data_interface::generation_root::refno_from_e3d)
         .collect();
     stuck.iter().all(|r| {
-        unresolved_ancestors
-            .get(r)
-            .is_some_and(|chain| !chain.is_empty() && chain.iter().all(|lvl| !gone_anc_set.contains(lvl)))
+        unresolved_ancestors.get(r).is_some_and(|chain| {
+            !chain.is_empty() && chain.iter().all(|lvl| !gone_anc_set.contains(lvl))
+        })
     })
 }
 
@@ -1307,6 +1494,7 @@ async fn apply_targeted_room_update_for_dbnum(
                         dbnum,
                         delta,
                         &library_roots,
+                        rooms.room_panels(),
                     )
                     .await
                 {
@@ -1317,6 +1505,8 @@ async fn apply_targeted_room_update_for_dbnum(
                         foreign_dbnums,
                         |dbnum| recompute_dbnum_room_edges_now(dbnum, "startup_alignment"),
                         || async {
+                            let _task =
+                                crate::data_interface::batch_worker::lock_dbnum_task(dbnum).await;
                             if unresolved_elements_are_ignorable(
                                 dbnum,
                                 target_sesno,
@@ -1362,7 +1552,7 @@ async fn apply_targeted_room_update_for_dbnum(
                                     }
                                 }
                             }
-                            recompute_dbnum_room_edges_now(dbnum, "startup_alignment").await
+                            recompute_dbnum_room_edges_now_locked(dbnum, "startup_alignment").await
                         },
                     ).await;
                 }
@@ -1373,13 +1563,16 @@ async fn apply_targeted_room_update_for_dbnum(
     // No complete reverse lookup: recomputing only the defining library cannot
     // prove that members in other MDB libraries are current. Do not use watch scope.
     let targets = startup_room_fallback_targets(
-        dbnum, &outcome.expected_dbnums(), &outcome.model.room_dbnums(),
+        dbnum,
+        &outcome.expected_dbnums(),
+        &outcome.model.room_dbnums(),
     );
     startup_room_update_after_foreign(
         targets,
         |dbnum| recompute_dbnum_room_edges_now(dbnum, "startup_alignment"),
         || async { true },
-    ).await
+    )
+    .await
 }
 
 /// 启动时的房间初始化与基于时间戳的增量检测入口（在常驻房间模型就绪后调用）：
@@ -1393,17 +1586,17 @@ async fn apply_targeted_room_update_for_dbnum(
 pub(crate) async fn check_and_init_rooms_at_startup(
     outcome: &crate::fast_model::room_resident::StartupInitOutcome,
 ) {
-    let existing_record =
-        match crate::fast_model::room_resident::read_room_update_record_on(&aios_core::SUL_DB).await
-        {
-            Ok(record) => record,
-            Err(error) => {
-                eprintln!(
-                    "[房间启动检查] 读取 room_build:main.room_update_record 失败: {error:#}"
-                );
-                None
-            }
-        };
+    let existing_record = match crate::fast_model::room_resident::read_room_update_record_on(
+        &aios_core::SUL_DB,
+    )
+    .await
+    {
+        Ok(record) => record,
+        Err(error) => {
+            eprintln!("[房间启动检查] 读取 room_build:main.room_update_record 失败: {error:#}");
+            None
+        }
+    };
     let states = match crate::data_interface::dbnum_state::DbnumState::list_registered().await {
         Ok(states) => states,
         Err(error) => {
@@ -1482,7 +1675,9 @@ pub(crate) async fn check_and_init_rooms_at_startup(
                     unchecked.insert(dbnum);
                     continue;
                 }
-                match detect_room_window_hits_on(&aios_core::SUL_DB, dbnum, from_sesno, to_sesno).await {
+                match detect_room_window_hits_on(&aios_core::SUL_DB, dbnum, from_sesno, to_sesno)
+                    .await
+                {
                     Ok(Some(detection)) => {
                         let window_delta = build_panel_delta_from_window_hits(
                             &outcome.model,
@@ -1513,11 +1708,8 @@ pub(crate) async fn check_and_init_rooms_at_startup(
                         eprintln!(
                             "[房间启动检查] dbnum={dbnum} 检查窗口房间数据失败（{error:#}），保守执行房间增量更新"
                         );
-                        let fallback_delta = build_panel_delta_from_window_hits(
-                            &outcome.model,
-                            dbnum,
-                            &[],
-                        );
+                        let fallback_delta =
+                            build_panel_delta_from_window_hits(&outcome.model, dbnum, &[]);
                         if !apply_targeted_room_update_for_dbnum(
                             dbnum,
                             outcome,
@@ -1563,45 +1755,818 @@ pub(crate) async fn check_and_init_rooms_at_startup(
 /// `recompute_dbnum_room_edges`）；算齐整库才盖 `model_room_generation`，
 /// 算不齐 / 失败只记日志——欠账留着，下一个任务按 D14 兜底再算。
 ///
+/// 串行化契约：进入前按库拿 [`batch_worker::lock_dbnum_task`]（清扫器在外面已经用
+/// `try_lock_dbnum_task` 试过锁，走 [`recompute_dbnum_room_edges_now_locked`]），
+/// 避免 `startup_alignment` / `startup_full_init` / `POST /rooms/rebuild` 与欠账清扫器
+/// 或数据批次对同一个库并发重写房间边。
+///
 /// 这一轮在任务表里占一行 `room_rebuild`（计划 2026-10-24 W6）：此前它只在 stdout 有一句
 /// 「整库房间重算完成」，增量记录页对启动对齐 / 「重新生成房间」一无所知。`trigger` 是谁叫的
 /// （`startup_alignment` / `startup_full_init` / `rooms_rebuild`）；终态按「盖上对齐代号没有」定，
 /// `result.detail` 是留底账本（[`note_recompute_attempt`]）里与 stderr 同文的那一句。
 pub(crate) async fn recompute_dbnum_room_edges_now(dbnum: u32, trigger: &'static str) -> bool {
-    use crate::data_interface::task_registry::{TaskRegistry, TaskState};
-    let registry = TaskRegistry::global();
-    let task_id = TaskRegistry::new_task_id("room");
+    let _task = crate::data_interface::batch_worker::lock_dbnum_task(dbnum).await;
+    recompute_dbnum_room_edges_now_locked(dbnum, trigger).await
+}
+
+/// 调用方已持有 `dbnum` 的 `lock_dbnum_task` 时使用的整库房间重算入口（登记任务表 + 重算）。
+async fn recompute_dbnum_room_edges_now_locked(dbnum: u32, trigger: &'static str) -> bool {
     let project = aios_core::get_db_option().project_name.clone();
-    let started_at = chrono::Local::now().to_rfc3339();
-    registry.insert_running_room_rebuild(
-        &task_id,
+    let outcome = recompute_dbnum_room_edges_untracked(dbnum).await;
+    record_room_rebuild_task(
+        crate::data_interface::task_registry::TaskRegistry::global(),
         &project,
         dbnum,
-        serde_json::json!({ "scope": "dbnum_full", "trigger": trigger }),
+        trigger,
+        &outcome,
     );
-    let stamped = recompute_dbnum_room_edges_now_inner(dbnum).await;
-    // 留底账本里比开工时刻新的那一笔才是这一轮的；没有（房间算不了、整轮跳过）就说没有。
-    let attempt = recompute_attempt_for(dbnum).filter(|attempt| attempt.at >= started_at);
-    let detail = attempt.as_ref().map(|attempt| attempt.detail.clone()).unwrap_or_else(|| {
-        format!("整库房间重算跳过：{}", crate::options::room_membership_off_reason())
-    });
+    outcome.stamped
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DebtSweepScope {
+    WholeLibrary,
+    Targeted,
+}
+
+impl DebtSweepScope {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::WholeLibrary => "whole_library",
+            Self::Targeted => "targeted",
+        }
+    }
+
+    fn task_scope(self) -> &'static str {
+        match self {
+            Self::WholeLibrary => "dbnum_full",
+            Self::Targeted => "dbnum_targeted",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LibraryRoomRecomputeOutcome {
+    stamped: bool,
+    detail: String,
+    scope: DebtSweepScope,
+    recomputed_roots: Option<usize>,
+    elapsed_ms: Option<u128>,
+}
+
+impl LibraryRoomRecomputeOutcome {
+    fn whole_library(stamped: bool, detail: String) -> Self {
+        Self {
+            stamped,
+            detail,
+            scope: DebtSweepScope::WholeLibrary,
+            recomputed_roots: None,
+            elapsed_ms: None,
+        }
+    }
+
+    fn targeted(
+        stamped: bool,
+        detail: String,
+        recomputed_roots: Option<usize>,
+        elapsed_ms: Option<u128>,
+    ) -> Self {
+        Self {
+            stamped,
+            detail,
+            scope: DebtSweepScope::Targeted,
+            recomputed_roots,
+            elapsed_ms,
+        }
+    }
+}
+
+fn record_room_rebuild_task(
+    registry: &crate::data_interface::task_registry::TaskRegistry,
+    project: &str,
+    dbnum: u32,
+    trigger: &'static str,
+    outcome: &LibraryRoomRecomputeOutcome,
+) {
+    use crate::data_interface::task_registry::{TaskRegistry, TaskState};
+    let task_id = TaskRegistry::new_task_id("room");
+    registry.insert_running_room_rebuild(
+        &task_id,
+        project,
+        dbnum,
+        serde_json::json!({ "scope": outcome.scope.task_scope(), "trigger": trigger }),
+    );
     registry.finish(
         &task_id,
-        if stamped { TaskState::Succeeded } else { TaskState::Failed },
+        if outcome.stamped {
+            TaskState::Succeeded
+        } else {
+            TaskState::Failed
+        },
         serde_json::json!({
-            "status": if stamped { "success" } else { "failed" },
-            "stamped": stamped,
+            "status": if outcome.stamped { "success" } else { "failed" },
+            "stamped": outcome.stamped,
+            "scope": outcome.scope.as_str(),
             "trigger": trigger,
-            "detail": detail,
+            "detail": outcome.detail,
         }),
     );
-    stamped
+}
+
+/// 执行单库整库房间重算并返回成败与一句话结果，**不写任务表**（由调用方决定是否登记或去重）。
+async fn recompute_dbnum_room_edges_untracked(dbnum: u32) -> LibraryRoomRecomputeOutcome {
+    let started_at = chrono::Local::now().to_rfc3339();
+    let stamped = recompute_dbnum_room_edges_now_inner(dbnum).await;
+    // 留底账本里比开工时刻新的那一笔才是这一轮的；没有（房间算不了、整轮跳过）就说没有。
+    let detail = recompute_attempt_for(dbnum)
+        .filter(|attempt| attempt.at >= started_at)
+        .map(|attempt| attempt.detail)
+        .unwrap_or_else(|| {
+            format!(
+                "整库房间重算跳过：{}",
+                crate::options::room_membership_off_reason()
+            )
+        });
+    LibraryRoomRecomputeOutcome::whole_library(stamped, detail)
+}
+
+/// 盖章（`Aligned`）并清空「按别代写过」的杂记，同时同步两层进程镜像（`DbnumState` 与逐出镜像）。
+/// 整库重算与欠账清扫定向重算共用这一个落库入口。
+async fn stamp_dbnum_room_generation(dbnum: u32, generation: &str, scope_label: &str) -> bool {
+    match aios_core::SUL_DB
+        .query(format!(
+            "UPSERT dbnum_watermark:{dbnum} SET dbnum = {dbnum}, model_room_generation = '{}', model_room_stray_generations = [];",
+            crate::data_interface::dbnum_state::escape_surql_str(generation)
+        ))
+        .await
+        .and_then(|response| response.check())
+    {
+        Ok(_) => {
+            crate::data_interface::dbnum_state::DbnumState::invalidate_mirrored(dbnum);
+            crate::fast_model::model_memory_store::ModelMemoryStore::global()
+                .note_room_generation_stamped(dbnum, Some(generation));
+            true
+        }
+        Err(error) => {
+            eprintln!(
+                "dbnum={dbnum} 房间边已{scope_label}重算，但对齐代号没盖上（下个任务会再欠一次）: {error:#}"
+            );
+            note_recompute_attempt(
+                dbnum,
+                false,
+                format!("房间边已{scope_label}重算，但对齐代号没盖上: {error:#}"),
+            );
+            false
+        }
+    }
+}
+
+/// 覆盖面判定的纯函数：`expected` 是 `DbSet@T` 上的全部生成根（`None` = 枚举不出来，按不全处理），
+/// `covered` 是这一轮算过的根（投影里有回执的 + 点名回读库的）。返回没覆盖到的根（按 `expected` 序）；
+/// `None` 表示覆盖面未知。空 `Some` = 整库。
+pub(crate) fn room_recompute_uncovered(
+    expected: Option<&[RefNo]>,
+    covered: &[RefNo],
+) -> Option<Vec<RefNo>> {
+    let covered: std::collections::HashSet<RefNo> = covered.iter().copied().collect();
+    expected.map(|expected| {
+        expected
+            .iter()
+            .copied()
+            .filter(|root| !covered.contains(root))
+            .collect()
+    })
+}
+
+/// 折不出根的元素按「在 `DbSet@T` 上还在不在」分两半（审核 M2，2026-09-19）：`gone` 是 `window_root_plan::missing_at_target`
+/// 答的「已不存在」的那几个。返回 `(stuck, ignored)`——还在 T 上却折不出根的（反查不可信，调用方退整库）、已不存在的
+/// （没有边要维护，忽略）。两半都保持 `candidates` 的顺序、去重。
+pub(crate) fn split_unresolved_by_existence(
+    candidates: &[aios_core::RefnoEnum],
+    gone: &[RefNo],
+) -> (Vec<aios_core::RefnoEnum>, Vec<aios_core::RefnoEnum>) {
+    let gone: std::collections::HashSet<aios_core::RefnoEnum> = gone
+        .iter()
+        .map(|refno| crate::data_interface::generation_root::refno_from_e3d(*refno))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut stuck = Vec::new();
+    let mut ignored = Vec::new();
+    for refno in candidates {
+        if !seen.insert(*refno) {
+            continue;
+        }
+        if gone.contains(refno) {
+            ignored.push(*refno);
+        } else {
+            stuck.push(*refno);
+        }
+    }
+    (stuck, ignored)
+}
+
+/// 还在 `DbSet@T` 上却折不出根的元素再分一层（M2-S，2026-09-19）：`ancestors` 是反查 / 停放时随元素带来的祖先链
+/// （自身之外，近 → 远；`room_reverse::AffectedRoots::unresolved_ancestors` / `fold_parked` 的第二个返回值），`gone_ancestors`
+/// 是这些链上已不在 T 上的那几级。链非空且每一级都还在 = 这条链是现行的，它的根本就不在根清单里（`model_type_scope`
+/// 之外 / 历史遗留几何）——整库也不算它，忽略；链空（没取到）/ 有一级已不在 T 上（改过属主，链陈旧）= 说不了它现在归
+/// 哪个根，仍卡住、调用方退整库。两半都保持 `stuck` 的顺序。返回 `(still_stuck, out_of_scope)`。
+pub(crate) fn split_stuck_by_ancestry(
+    stuck: &[aios_core::RefnoEnum],
+    ancestors: &std::collections::BTreeMap<aios_core::RefnoEnum, Vec<aios_core::RefnoEnum>>,
+    gone_ancestors: &[RefNo],
+) -> (Vec<aios_core::RefnoEnum>, Vec<aios_core::RefnoEnum>) {
+    let gone: std::collections::HashSet<aios_core::RefnoEnum> = gone_ancestors
+        .iter()
+        .map(|refno| crate::data_interface::generation_root::refno_from_e3d(*refno))
+        .collect();
+    let mut still_stuck = Vec::new();
+    let mut out_of_scope = Vec::new();
+    for refno in stuck {
+        match ancestors.get(refno) {
+            Some(chain) if !chain.is_empty() && chain.iter().all(|level| !gone.contains(level)) => {
+                out_of_scope.push(*refno)
+            }
+            _ => still_stuck.push(*refno),
+        }
+    }
+    (still_stuck, out_of_scope)
+}
+
+/// 共享定向房间重算执行体（[`recompute_targeted_for_library`]）的结果。
+#[derive(Debug)]
+pub(crate) enum TargetedRecomputeOutcome {
+    /// 定向算齐并完成了链上 ACK 对齐；调用方负责盖 `model_room_generation` 与清消费过的停放段。
+    Succeeded {
+        generation: String,
+        recomputed: usize,
+        roots: usize,
+        room_edges: usize,
+        elapsed_ms: u128,
+    },
+    /// 这一路定不了（计算器代号对不上 / 根清单枚举不出 / 树不就绪 / 仍有卡住的折不出根元素 / 覆盖面对不上），调用方退整库。
+    FallbackToWholeLibrary { warning: String },
+    /// 反查读库失败 / 写库或回读库失败 / 有算不出的根（按 D2 记失败，不盖章）。
+    Failed {
+        warnings: Vec<String>,
+        failed_roots: Vec<(RefNo, String)>,
+    },
+}
+
+/// 共享的定向房间重算执行体（方案 S，issue #153）：任务路径（`batch_worker::run_targeted_room_recompute`）与
+/// 跨库欠账清扫器（[`recompute_dbnum_room_edges_for_debt_sweep`]）共用这同一套「反查 → 折停放 → 分类折不出根 →
+/// 停放他库命中 → `recompute_dbnum_room_edges(RootScope::Targeted)` → 覆盖面校验 → 链上 ACK 对齐」流程。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn recompute_targeted_for_library(
+    target: crate::fast_model::model_db_adapter::PersistTarget<'_>,
+    dbnum: u32,
+    target_sesno: u32,
+    reason: &str,
+    swaps: &[PanelSwap],
+    parked: &[RoomRoots],
+    stale_roots: &[RefNo],
+    expected_generation: Option<&str>,
+    rooms: &crate::fast_model::room_model::MemoryRoomCalculator,
+) -> TargetedRecomputeOutcome {
+    use crate::data_interface::room_reverse::{
+        AffectedRoots, ReverseLookup, affected_roots, fold_parked, park_foreign_hits,
+    };
+    use crate::fast_model::model_db_adapter::{
+        RootScope, align_room_acks_along_chain, recompute_dbnum_room_edges,
+        render_panel_delta_statements, render_recalc_panel_topology_statements,
+    };
+    // 一台计算器、一段欠账：准入链的终点必须就是这台的代号。
+    if expected_generation != Some(rooms.resident_generation()) {
+        return TargetedRecomputeOutcome::FallbackToWholeLibrary {
+            warning: format!(
+                "dbnum={dbnum} 定向房间重算的准入链终点 {} 不是本轮冻的计算器代号 {}（对齐与冻计算器之间常驻又换了代），定不了，退整库",
+                expected_generation
+                    .map(|generation| generation.chars().take(12).collect::<String>())
+                    .unwrap_or_else(|| "（无）".to_string()),
+                rooms.resident_generation().chars().take(12).collect::<String>()
+            ),
+        };
+    }
+    // 折根要靶着本库的根清单；枚举不出来这一路定不了。
+    let library_roots =
+        match crate::data_interface::window_root_plan::library_target_roots(dbnum, target_sesno)
+            .await
+        {
+            Ok(roots) => roots,
+            Err(error) => {
+                return TargetedRecomputeOutcome::FallbackToWholeLibrary {
+                    warning: format!(
+                        "dbnum={dbnum} 定向房间重算枚举不出 DbSet@{target_sesno} 的根清单，退整库: {error:#}"
+                    ),
+                };
+            }
+        };
+    let store = ModelMemoryStore::global();
+    // 换代段：每一段各反查一次（各自的新盒 + 库上名下的成员），根并起来；别的库的命中按段留着，成功后按段停放。没有换代段
+    // （欠账全在停放链上）就没有这一路。
+    let mut affected = AffectedRoots::default();
+    let mut foreign_by_swap = Vec::with_capacity(swaps.len());
+    for swap in swaps {
+        let segment = match affected_roots(
+            target.db(),
+            store,
+            dbnum,
+            &swap.panels,
+            &library_roots,
+            rooms.room_panels(),
+        )
+        .await
+        {
+            Ok(ReverseLookup::Resolved(affected)) => affected,
+            Ok(ReverseLookup::TreeUnavailable(state)) => {
+                return TargetedRecomputeOutcome::FallbackToWholeLibrary {
+                    warning: format!(
+                        "dbnum={dbnum} 定向房间重算的反查用不了空间树（{state}），退整库"
+                    ),
+                };
+            }
+            Err(error) => {
+                return TargetedRecomputeOutcome::Failed {
+                    warnings: vec![format!(
+                        "dbnum={dbnum} 定向房间重算的反查读库失败（触发：{reason}），这一版 model_sesno 不盖: {error:#}"
+                    )],
+                    failed_roots: Vec::new(),
+                };
+            }
+        };
+        affected.roots.extend(segment.roots.iter().copied());
+        affected.tree_hits += segment.tree_hits;
+        affected.tube_hits += segment.tube_hits;
+        affected.member_hits += segment.member_hits;
+        affected.cross_library += segment.cross_library;
+        affected.durable_tube_ms += segment.durable_tube_ms;
+        affected.durable_ancestor_lookups += segment.durable_ancestor_lookups;
+        affected.durable_ancestor_ms += segment.durable_ancestor_ms;
+        affected.durable_member_lookups += segment.durable_member_lookups;
+        affected.durable_member_ms += segment.durable_member_ms;
+        affected
+            .unresolved
+            .extend(segment.unresolved.iter().copied());
+        for (refno, anc) in &segment.unresolved_ancestors {
+            affected
+                .unresolved_ancestors
+                .entry(*refno)
+                .or_insert_with(|| anc.clone());
+        }
+        for (owner, elements) in &segment.foreign {
+            affected.foreign.entry(*owner).or_default().extend(
+                elements
+                    .iter()
+                    .map(|(element, anc)| (*element, anc.clone())),
+            );
+        }
+        foreign_by_swap.push(segment.foreign);
+    }
+    // 停放链（U3 b 档）：别的库停放给本库的元素连同祖先链，与本库此刻的根清单求交。
+    let (parked_roots, parked_unresolved) = fold_parked(parked, &library_roots);
+    let unresolved: Vec<aios_core::RefnoEnum> = affected
+        .unresolved
+        .iter()
+        .chain(parked_unresolved.iter().map(|(refno, _)| refno))
+        .copied()
+        .collect();
+    let mut unresolved_ancestors = affected.unresolved_ancestors.clone();
+    for (refno, anc) in &parked_unresolved {
+        unresolved_ancestors
+            .entry(*refno)
+            .or_insert_with(|| anc.clone());
+    }
+    if !unresolved.is_empty() {
+        let gone = match crate::data_interface::window_root_plan::missing_at_target(
+            dbnum,
+            target_sesno,
+            unresolved
+                .iter()
+                .map(|refno| crate::data_interface::generation_root::refno_to_e3d(*refno))
+                .collect(),
+        )
+        .await
+        {
+            Ok(gone) => gone,
+            Err(error) => {
+                return TargetedRecomputeOutcome::FallbackToWholeLibrary {
+                    warning: format!(
+                        "dbnum={dbnum} 定向房间重算有 {} 个元素折不出根、又查不出它们在 DbSet@{target_sesno} 上还在不在，退整库: {error:#}",
+                        unresolved.len()
+                    ),
+                };
+            }
+        };
+        let (stuck, ignored) = split_unresolved_by_existence(&unresolved, &gone);
+        if !ignored.is_empty() {
+            println!(
+                "dbnum={dbnum} 定向房间重算：{} 个命中的元素在 DbSet@{target_sesno} 上已不存在（本窗删掉的，树 / 库上的残留），没有边要维护，忽略；例如 {}",
+                ignored.len(),
+                ignored
+                    .iter()
+                    .take(5)
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("、")
+            );
+        }
+        if !stuck.is_empty() {
+            let mut seen = BTreeSet::new();
+            let ancestor_refnos: Vec<RefNo> = stuck
+                .iter()
+                .flat_map(|refno| unresolved_ancestors.get(refno).into_iter().flatten())
+                .filter(|level| seen.insert(**level))
+                .map(|level| crate::data_interface::generation_root::refno_to_e3d(*level))
+                .collect();
+            let gone_ancestors = match crate::data_interface::window_root_plan::missing_at_target(
+                dbnum,
+                target_sesno,
+                ancestor_refnos,
+            )
+            .await
+            {
+                Ok(gone) => gone,
+                Err(error) => {
+                    return TargetedRecomputeOutcome::FallbackToWholeLibrary {
+                        warning: format!(
+                            "dbnum={dbnum} 定向房间重算有 {} 个元素还在 DbSet@{target_sesno} 上却折不出根、又查不出它们的祖先还在不在，退整库: {error:#}",
+                            stuck.len()
+                        ),
+                    };
+                }
+            };
+            let (still_stuck, out_of_scope) =
+                split_stuck_by_ancestry(&stuck, &unresolved_ancestors, &gone_ancestors);
+            if !out_of_scope.is_empty() {
+                println!(
+                    "dbnum={dbnum} 定向房间重算：{} 个命中的元素还在 DbSet@{target_sesno} 上、祖先链每一级也都在，却没有一级是本库的生成根（生成范围之外 / 历史遗留几何），整库也不算它，忽略；例如 {}",
+                    out_of_scope.len(),
+                    out_of_scope
+                        .iter()
+                        .take(5)
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("、")
+                );
+            }
+            if !still_stuck.is_empty() {
+                return TargetedRecomputeOutcome::FallbackToWholeLibrary {
+                    warning: format!(
+                        "dbnum={dbnum} 定向房间重算有 {} 个元素还在 DbSet@{target_sesno} 上却折不出本库的根、祖先链空或有一级已不在 T 上（反查命中 {} 个、停放链 {} 个；例如 {}），反查不完整，退整库",
+                        still_stuck.len(),
+                        affected.unresolved.len(),
+                        parked_unresolved.len(),
+                        still_stuck
+                            .iter()
+                            .take(5)
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join("、")
+                    ),
+                };
+            }
+        }
+    }
+    let parked_elements: usize = parked.iter().map(|entry| entry.elements.len()).sum();
+    // 停放（U3 b 档）在反查完成、分类过关这一刻就做（F1，2026-09-19），不等结论。
+    for (swap, foreign) in swaps.iter().zip(&foreign_by_swap) {
+        for line in park_foreign_hits(dbnum, &swap.from_generation, &swap.to_generation, foreign) {
+            println!("dbnum={dbnum} 定向房间重算：{line}");
+        }
+    }
+    let mut roots: Vec<RefNo> = affected
+        .roots
+        .iter()
+        .chain(parked_roots.iter())
+        .chain(stale_roots.iter())
+        .copied()
+        .collect();
+    roots.sort_by_key(|root| packed_refno(*root));
+    roots.dedup();
+    let mut panel_statements = swaps
+        .iter()
+        .map(|swap| render_panel_delta_statements(&swap.panels))
+        .collect::<String>();
+    panel_statements.push_str(&render_recalc_panel_topology_statements(
+        rooms,
+        swaps
+            .iter()
+            .flat_map(|swap| swap.panels.recalc.iter().map(|entry| entry.panel)),
+    ));
+    match recompute_dbnum_room_edges(
+        target,
+        store,
+        dbnum,
+        rooms,
+        None,
+        RootScope::Targeted {
+            roots: &roots,
+            panel_statements: &panel_statements,
+        },
+    )
+    .await
+    {
+        Ok(report) => {
+            println!(
+                "dbnum={dbnum} 定向房间重算完成（触发：{reason}；计算器 {}（本轮冻的）；换代段 {} 段 {}；反查 {}（{}）；停放链 {} 段 {} 个元素 → {} 根；ACK 代号不在链上点名 {} 根）：根 {}/{} 重算（投影里 {}、回读库 {}：读回几何 {} 条、{}ms）、面板级语句 {}、成员边 {}、事务 {}（最大 {} B）、ACK 对齐 {}、算不出 {}，耗时 {}ms",
+                rooms
+                    .resident_generation()
+                    .chars()
+                    .take(12)
+                    .collect::<String>(),
+                swaps.len(),
+                if !swaps.is_empty() {
+                    swaps
+                        .iter()
+                        .map(|swap| swap.summary())
+                        .collect::<Vec<_>>()
+                        .join("、")
+                } else if parked.is_empty() {
+                    "无（库上已与常驻同代，欠账只有点名的根——空段定向）".to_string()
+                } else {
+                    "无（欠账全在停放链上）".to_string()
+                },
+                affected.summary(),
+                affected.durable_timing(),
+                parked.len(),
+                parked_elements,
+                parked_roots.len(),
+                stale_roots.len(),
+                report.recomputed,
+                report.roots,
+                report.projected_roots,
+                report.durable_roots,
+                report.durable_records,
+                report.durable_read_ms,
+                report.panel_statements,
+                report.room_edges,
+                report.commits,
+                report.max_transaction_bytes,
+                report.acks_refreshed,
+                report.failed.len(),
+                report.elapsed_ms
+            );
+            if !report.failed.is_empty() {
+                return TargetedRecomputeOutcome::Failed {
+                    warnings: Vec::new(),
+                    failed_roots: report.failed,
+                };
+            }
+            let generation = rooms.resident_generation().to_string();
+            match room_recompute_uncovered(Some(&roots), &report.covered_roots) {
+                Some(uncovered) if uncovered.is_empty() => {
+                    let on_chain: BTreeSet<String> = swaps
+                        .iter()
+                        .flat_map(|swap| [&swap.from_generation, &swap.to_generation])
+                        .chain(
+                            parked
+                                .iter()
+                                .flat_map(|entry| [&entry.from_generation, &entry.to_generation]),
+                        )
+                        .chain(std::iter::once(&generation))
+                        .cloned()
+                        .collect();
+                    let aligned = align_room_acks_along_chain(store, dbnum, &on_chain, &generation);
+                    if aligned > 0 {
+                        println!(
+                            "dbnum={dbnum} 定向房间重算：链上 {} 代、没命中的 {aligned} 根 ACK 房间代号一并对齐到 {}（边没变，与库上那一格同一句话）",
+                            on_chain.len(),
+                            generation.chars().take(12).collect::<String>()
+                        );
+                    }
+                    TargetedRecomputeOutcome::Succeeded {
+                        generation,
+                        recomputed: report.recomputed,
+                        roots: report.roots,
+                        room_edges: report.room_edges,
+                        elapsed_ms: report.elapsed_ms,
+                    }
+                }
+                _ => TargetedRecomputeOutcome::FallbackToWholeLibrary {
+                    warning: format!(
+                        "dbnum={dbnum} 定向房间重算覆盖到 {} 根、命中 {} 根对不上，退整库补齐",
+                        report.covered_roots.len(),
+                        roots.len()
+                    ),
+                },
+            }
+        }
+        Err(error) => TargetedRecomputeOutcome::Failed {
+            warnings: vec![format!(
+                "dbnum={dbnum} 定向房间重算写库 / 回读库失败（触发：{reason}；已提交的事务照样有效、下一次触发重来），这一版 model_sesno 不盖: {error:#}"
+            )],
+            failed_roots: Vec::new(),
+        },
+    }
+}
+
+/// 欠账清扫器（#153 方案 S）的准入纯函数：复用任务侧 [`scope_for_task`] 准入链与 `unaccounted_stray_generations`
+/// 护栏——链能接通且没有重启前遗留的未记账 stray 代号时走 `Targeted`，否则退 `WholeLibrary`。
+fn plan_debt_sweep_scope(
+    alignment: &DurableAlignment,
+    swaps: &[PanelSwap],
+    parked: &[RoomRoots],
+    acked: &[AckedRoot],
+) -> RoomRecomputeScope {
+    let scope = scope_for_task(
+        alignment.library.as_deref(),
+        Some(alignment.resident.as_str()),
+        swaps,
+        parked,
+        acked,
+    );
+    if let RoomRecomputeScope::Targeted {
+        swaps: used_swaps,
+        parked: used_parked,
+        generation,
+        ..
+    } = &scope
+    {
+        let mut on_chain: BTreeSet<&str> = BTreeSet::from([generation.as_str()]);
+        on_chain.extend(alignment.library.as_deref());
+        for swap in used_swaps {
+            on_chain.insert(swap.from_generation.as_str());
+            on_chain.insert(swap.to_generation.as_str());
+        }
+        for entry in used_parked {
+            on_chain.insert(entry.from_generation.as_str());
+            on_chain.insert(entry.to_generation.as_str());
+        }
+        if !alignment.unaccounted_stray_generations(&on_chain).is_empty() {
+            return RoomRecomputeScope::WholeLibrary;
+        }
+    }
+    scope
+}
+
+/// 欠账清扫器（#153 方案 S）对单个欠账库的执行体：有模型行的库优先按准入链走定向重算
+/// （[`recompute_targeted_for_library`]），定不了或链断时退整库（[`recompute_dbnum_room_edges_untracked`]）；
+/// 没有任何模型行的空库直接走整库 0ms 快速盖章。
+async fn recompute_dbnum_room_edges_for_debt_sweep(dbnum: u32) -> LibraryRoomRecomputeOutcome {
+    use crate::fast_model::model_db_adapter::PersistTarget;
+    let rooms = match crate::fast_model::model_db_adapter::frozen_room_calculator() {
+        Ok(Some(rooms)) => rooms,
+        Ok(None) => {
+            let detail = format!(
+                "整库房间重算跳过：{}",
+                crate::options::room_membership_off_reason()
+            );
+            println!("dbnum={dbnum} {detail}");
+            return LibraryRoomRecomputeOutcome::whole_library(false, detail);
+        }
+        Err(error) => {
+            eprintln!("dbnum={dbnum} 欠账清扫冻不出计算器: {error:#}");
+            let detail = format!("冻不出计算器: {error:#}");
+            note_recompute_attempt(dbnum, false, detail.clone());
+            return LibraryRoomRecomputeOutcome::whole_library(false, detail);
+        }
+    };
+    let state = match crate::data_interface::dbnum_state::DbnumState::read(dbnum).await {
+        Ok(state) => state,
+        Err(error) => {
+            eprintln!("dbnum={dbnum} 读不出水位行，欠账清扫跳过（欠账仍在）: {error:#}");
+            let detail = format!("读不出水位行: {error:#}");
+            note_recompute_attempt(dbnum, false, detail.clone());
+            return LibraryRoomRecomputeOutcome::whole_library(false, detail);
+        }
+    };
+    let store = ModelMemoryStore::global();
+    let has_projected = store
+        .roots(ProjectionScope::Current)
+        .into_iter()
+        .any(|root| root.dbno() == dbnum);
+    let has_durable = match aios_core::SUL_DB
+        .query(format!(
+            "SELECT VALUE record::id(id) FROM inst_relate WHERE dbnum = {dbnum} LIMIT 1; \
+             SELECT VALUE record::id(id) FROM tubi_relate WHERE dbnum = {dbnum} LIMIT 1;"
+        ))
+        .await
+        .and_then(|r| r.check())
+    {
+        Ok(mut resp) => {
+            let insts: Vec<String> = resp.take(0).unwrap_or_default();
+            let tubis: Vec<String> = resp.take(1).unwrap_or_default();
+            !insts.is_empty() || !tubis.is_empty()
+        }
+        Err(_) => true,
+    };
+    if !has_projected && !has_durable {
+        return recompute_dbnum_room_edges_untracked(dbnum).await;
+    }
+    let (target_sesno, library, stray) = match state {
+        Some(state) => (
+            state.file_latest_sesno.max(state.applied_sesno).max(0) as u32,
+            state.model_room_generation,
+            state.model_room_stray_generations,
+        ),
+        None => (0, None, Vec::new()),
+    };
+    let alignment = DurableAlignment {
+        library,
+        resident: rooms.resident_generation().to_owned(),
+        stray,
+        stray_written_here: store.stray_generations_written(dbnum),
+    };
+    let swaps = swaps_for_task(Some(&alignment));
+    let parked = parked_for_task(dbnum, Some(&alignment));
+    let acked = acked_roots_for_task(dbnum, Some(&alignment));
+    match plan_debt_sweep_scope(&alignment, &swaps, &parked, &acked) {
+        RoomRecomputeScope::Targeted {
+            swaps: used_swaps,
+            parked: used_parked,
+            stale_roots,
+            generation,
+        } => {
+            match recompute_targeted_for_library(
+                PersistTarget::process(),
+                dbnum,
+                target_sesno,
+                "欠账清扫（debt_sweep）",
+                &used_swaps,
+                &used_parked,
+                &stale_roots,
+                Some(&generation),
+                &rooms,
+            )
+            .await
+            {
+                TargetedRecomputeOutcome::Succeeded {
+                    generation,
+                    recomputed,
+                    roots,
+                    room_edges,
+                    elapsed_ms,
+                } => {
+                    let stamped = stamp_dbnum_room_generation(dbnum, &generation, "定向").await;
+                    if stamped {
+                        let (consumed, left) =
+                            crate::data_interface::room_reverse::clear_consumed(dbnum, &used_parked);
+                        if consumed > 0 || left > 0 {
+                            println!(
+                                "dbnum={dbnum} 欠账清扫定向重算盖章后清理消费过的停放记录 {consumed} 段（并发新停 {left} 段保留）"
+                            );
+                        }
+                        let detail = format!(
+                            "定向重算完成并盖章：根 {recomputed}/{roots}、成员边 {room_edges}，耗时 {elapsed_ms}ms"
+                        );
+                        note_recompute_attempt(dbnum, true, detail.clone());
+                        LibraryRoomRecomputeOutcome::targeted(
+                            true,
+                            detail,
+                            Some(recomputed),
+                            Some(elapsed_ms),
+                        )
+                    } else {
+                        let detail = recompute_attempt_for(dbnum)
+                            .map(|attempt| attempt.detail)
+                            .unwrap_or_else(|| "房间边已定向重算，但对齐代号没盖上".to_string());
+                        LibraryRoomRecomputeOutcome::targeted(
+                            false,
+                            detail,
+                            Some(recomputed),
+                            Some(elapsed_ms),
+                        )
+                    }
+                }
+                TargetedRecomputeOutcome::FallbackToWholeLibrary { warning } => {
+                    eprintln!("dbnum={dbnum} 欠账清扫定向定不了，退整库: {warning}");
+                    recompute_dbnum_room_edges_untracked(dbnum).await
+                }
+                TargetedRecomputeOutcome::Failed {
+                    warnings,
+                    failed_roots,
+                } => {
+                    let detail = if !failed_roots.is_empty() {
+                        let sample = failed_roots
+                            .iter()
+                            .take(3)
+                            .map(|(root, err)| format!("{root}: {err}"))
+                            .collect::<Vec<_>>()
+                            .join("；");
+                        format!(
+                            "定向重算有 {} 根失败（例如 {}）：对齐代号不盖",
+                            failed_roots.len(),
+                            sample
+                        )
+                    } else if !warnings.is_empty() {
+                        warnings.join("；")
+                    } else {
+                        "定向重算失败：对齐代号不盖".to_string()
+                    };
+                    eprintln!("dbnum={dbnum} 欠账清扫{detail}");
+                    note_recompute_attempt(dbnum, false, detail.clone());
+                    LibraryRoomRecomputeOutcome::targeted(false, detail, None, None)
+                }
+            }
+        }
+        RoomRecomputeScope::WholeLibrary => recompute_dbnum_room_edges_untracked(dbnum).await,
+    }
 }
 
 async fn recompute_dbnum_room_edges_now_inner(dbnum: u32) -> bool {
     use crate::fast_model::model_db_adapter::{
         PersistTarget, RootScope, recompute_dbnum_room_edges,
     };
+    let parked_before = crate::data_interface::room_reverse::pending(dbnum);
     let rooms = match crate::fast_model::model_db_adapter::frozen_room_calculator() {
         Ok(Some(rooms)) => rooms,
         Ok(None) => {
@@ -1650,15 +2615,13 @@ async fn recompute_dbnum_room_edges_now_inner(dbnum: u32) -> bool {
         Err(_) => true,
     };
     let roots = if !has_projected && !has_durable {
+        // 库上确实没有任何模型行（投影没有、持久层也没有）：本来就没有边要算，空清单是如实。
         Vec::new()
     } else {
         // 覆盖面分母 = 文件侧 DbSet@T ∪ 持久层 pe 的同口径并集（issue #56）：部署包不带
         // E3D 工程文件的纯数据节点上文件侧枚举必败，持久清单是唯一拿得到的根集。
-        match crate::data_interface::window_root_plan::library_target_roots(
-            dbnum,
-            target_sesno,
-        )
-        .await
+        match crate::data_interface::window_root_plan::library_target_roots(dbnum, target_sesno)
+            .await
         {
             Ok(roots) => roots,
             Err(error) => {
@@ -1668,6 +2631,15 @@ async fn recompute_dbnum_room_edges_now_inner(dbnum: u32) -> bool {
             }
         }
     };
+    // 库上有模型行（投影或持久层），根清单却一根都折不出来：这不是「算齐了」，是「不知道要算什么」。
+    // 空清单会让下面的覆盖面自证 `roots.iter().all(..)` 恒真、把没算的库盖成「已对齐到这一代」，
+    // 而「重新初始化房间模型」刚把它的边整表删过——那批边就永久消失了（2026-11-17）。
+    if roots.is_empty() && (has_projected || has_durable) {
+        let detail = "库上有模型行，但文件侧与 pe 侧都折不出根清单（覆盖面未知），本轮不盖章";
+        eprintln!("dbnum={dbnum} 整库房间重算跳过：{detail}");
+        note_recompute_attempt(dbnum, false, detail.to_string());
+        return false;
+    }
     match recompute_dbnum_room_edges(
         PersistTarget::process(),
         store,
@@ -1694,38 +2666,20 @@ async fn recompute_dbnum_room_edges_now_inner(dbnum: u32) -> bool {
             // 整库零根算齐同样是「对齐到这一代」的真话，StateRow 全 Option 字段容忍稀疏行；
             // `dbnum` 字段必须一起写——登记表按行内 `dbnum` 列认库，光有 record id 的行会被
             // `states_from_rows` 滤掉、等于没注册（同一实测暴露的第二环）。
-            let stamped = match aios_core::SUL_DB
-                .query(format!(
-                    "UPSERT dbnum_watermark:{dbnum} SET dbnum = {dbnum}, model_room_generation = '{}', model_room_stray_generations = [];",
-                    crate::data_interface::dbnum_state::escape_surql_str(
-                        rooms.resident_generation()
-                    )
-                ))
-                .await
-                .and_then(|response| response.check())
-            {
-                Ok(_) => {
-                    // 盖章直查 SUL_DB、绕过了 DbnumState 的写者：库上确认成功后
-                    // 作废这一格的进程镜像，免得后续读还拿盖章前的旧代号判欠。
-                    crate::data_interface::dbnum_state::DbnumState::invalidate_mirrored(dbnum);
-                    // 同一格的第二个镜像：按根数限额逐出的候选判据（`stamped_room_generations`，
-                    // `ack_is_stray_room_evidence`）。不同步 = 镜像里还留着**上一**代，那一代的 ACK 被当成
-                    // 「库上已经是这一代」放行逐出，而它是「那几根的边是另一代算的」的唯一证据（ADR-073 F3，
-                    // 2026-10-15）。
-                    crate::fast_model::model_memory_store::ModelMemoryStore::global()
-                        .note_room_generation_stamped(dbnum, Some(rooms.resident_generation()));
-                    true
-                }
-                Err(error) => {
-                    eprintln!("dbnum={dbnum} 房间边已整库重算，但对齐代号没盖上（下个任务会再欠一次）: {error:#}");
-                    note_recompute_attempt(
-                        dbnum,
-                        false,
-                        format!("房间边已整库重算，但对齐代号没盖上: {error:#}"),
+            let stamped =
+                stamp_dbnum_room_generation(dbnum, rooms.resident_generation(), "整库").await;
+            if stamped {
+                let (cleared, _) = crate::data_interface::room_reverse::clear_covered_by_stamp(
+                    dbnum,
+                    &parked_before,
+                    rooms.resident_generation(),
+                );
+                if cleared > 0 {
+                    println!(
+                        "dbnum={dbnum} 整库房间重算盖章后清理已被覆盖的停放记录 {cleared} 段"
                     );
-                    false
                 }
-            };
+            }
             println!(
                 "dbnum={dbnum} 整库房间重算完成：根 {}、成员边 {}、算不出 {}，耗时 {}ms",
                 report.recomputed,
@@ -1782,11 +2736,1376 @@ async fn recompute_dbnum_room_edges_now_inner(dbnum: u32) -> bool {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 房间欠账清扫器（issue #153）
+//
+// 票面症状：房间的墙板在一个库（A）里改了，别的库（B）里成员的房间归属要等 B 下一次有任务才更新；
+// B 没有新会话时，库上的旧房间边一直留着。
+//
+// 根因不是「发现不了」——两层证据今天都有：
+//   * 电平型：A 的常驻重建让 `input_version` 变，**全 MDB** 每个库的 `model_room_generation`
+//     都不再等于此刻常驻代号，每个库同时进入欠账态；
+//   * 边沿型：A 的定向重算把 B 命中的元素连同祖先链停进 B 的停放槽（`room_reverse::park`）。
+// 两层都只在「目标库有任务」时才被读（`parked_for_task` / `durable_alignment`）。B 没新会话 →
+// 没任务 → 没人读 → 旧边留着。
+//
+// 所以缺的是**一个不依赖会话的驱动**：周期性地看「谁还欠着」，逐个补。这就是这个清扫器。
+// ---------------------------------------------------------------------------
+
+/// 清扫器每 tick 之间的间隔（秒）。缺省 60 s；`AIOS_ROOM_DEBT_SWEEP_SECS` 可覆盖。
+fn debt_sweep_interval() -> std::time::Duration {
+    debt_sweep_interval_from(std::env::var("AIOS_ROOM_DEBT_SWEEP_SECS").ok().as_deref())
+}
+
+fn debt_sweep_interval_from(raw: Option<&str>) -> std::time::Duration {
+    let secs = raw
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .unwrap_or(60);
+    std::time::Duration::from_secs(secs)
+}
+
+/// 每个 tick 最多补几个库。缺省 2；`AIOS_ROOM_DEBT_SWEEP_DBNUMS_PER_TICK` 可覆盖。
+///
+/// 一次面板变化最坏 N 个库同时欠账（N = 期望集大小）。每 tick 2 个 = 不把整机 CPU 占满，
+/// 同时 29 库约 15 分钟收敛——足够把「陈旧」压到分钟级，又不至于和正常任务抢资源。
+fn debt_sweep_dbnums_per_tick() -> usize {
+    debt_sweep_dbnums_per_tick_from(
+        std::env::var("AIOS_ROOM_DEBT_SWEEP_DBNUMS_PER_TICK")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn debt_sweep_dbnums_per_tick_from(raw: Option<&str>) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|count| *count > 0)
+        .unwrap_or(2)
+}
+
+/// 连续补失败的退避上限（跳过的拍数）：连续失败 1 次后只靠轮转游标往后排（跳过 0 拍，
+/// 若没有别的欠账库则下一拍可再试）；第 2 次起跳过 1 → 2 → 4 → 8 → 10 拍。
+const DEBT_SWEEP_MAX_SKIP_TICKS: u32 = 10;
+
+/// 单库在清扫器里的连续失败与退避状态（进程内，补齐或从欠账名单消失即清零）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DebtSweepLibraryFailure {
+    /// 连续补失败次数（≥ 1）。
+    failures: u32,
+    /// 最近一次失败时对应的欠账原因（`DurableAlignment::owed()`）。
+    owed_reason: String,
+    /// 最近一次失败的一句话原因（`LibraryRoomRecomputeOutcome::detail`）。
+    last_detail: String,
+    /// 下一次允许清扫器再试的拍号（`tick_seq >= retry_at_tick` 放行）。
+    retry_at_tick: u64,
+}
+
+impl DebtSweepLibraryFailure {
+    /// 第 `failures` 次失败后要**跳过**几个后续 tick。
+    fn skip_ticks(failures: u32) -> u32 {
+        if failures <= 1 {
+            0
+        } else {
+            let shift = (failures - 2).min(4);
+            (1u32 << shift).min(DEBT_SWEEP_MAX_SKIP_TICKS)
+        }
+    }
+
+    /// 距离下一次允许重试还要跳过几个即将到来的 tick（在 `tick_seq` 刚跑完时看，下一拍是 `tick_seq + 1`）。
+    fn remaining_skip_ticks(&self, next_tick_seq: u64) -> u64 {
+        self.retry_at_tick.saturating_sub(next_tick_seq)
+    }
+}
+
+/// 清扫器跨拍状态：轮转游标 + 单库失败退避与任务表去重账。
+#[derive(Debug, Default)]
+struct DebtSweepState {
+    tick_seq: u64,
+    /// 上一拍最后一个真正动手重算的库号；下一拍从排在它后面的库绕一圈取。
+    last_cursor_dbnum: Option<u32>,
+    failures: std::collections::BTreeMap<u32, DebtSweepLibraryFailure>,
+}
+
+impl DebtSweepState {
+    /// 按 dbnum 升序去重后，从 `last_cursor_dbnum` 之后绕一圈排列本拍候选顺序。
+    fn ordered_candidates(&self, owed: impl IntoIterator<Item = u32>) -> Vec<u32> {
+        let sorted: Vec<u32> = owed
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let Some(cursor) = self.last_cursor_dbnum else {
+            return sorted;
+        };
+        let split = sorted.partition_point(|&dbnum| dbnum <= cursor);
+        let mut rotated = Vec::with_capacity(sorted.len());
+        rotated.extend_from_slice(&sorted[split..]);
+        rotated.extend_from_slice(&sorted[..split]);
+        rotated
+    }
+
+    /// 记下一次重算结果，返回「本次是否需要往任务表写一行 `room_rebuild`」以及当前连续失败次数。
+    ///
+    /// 去重口径（仅针对 `debt_sweep` 来源，不改启动对齐与手工 `POST /rooms/rebuild`）：
+    /// - 第一次失败写任务行；
+    /// - 同一个库在同一个欠账状态且失败原因不变时，后续重算失败只累加计数与退避、不追新任务行；
+    /// - 欠账状态或失败原因变化时，再写一行反映新状况；
+    /// - 恢复成功盖章时清掉失败账，并写一行成功任务行。
+    fn record_attempt(
+        &mut self,
+        dbnum: u32,
+        owed_reason: &str,
+        outcome: &LibraryRoomRecomputeOutcome,
+        tick_seq: u64,
+    ) -> (bool, u32) {
+        if outcome.stamped {
+            self.failures.remove(&dbnum);
+            return (true, 0);
+        }
+        match self.failures.get_mut(&dbnum) {
+            Some(prev) => {
+                let same_failure =
+                    prev.owed_reason == owed_reason && prev.last_detail == outcome.detail;
+                prev.failures = prev.failures.saturating_add(1);
+                prev.owed_reason = owed_reason.to_owned();
+                prev.last_detail = outcome.detail.clone();
+                let skip = DebtSweepLibraryFailure::skip_ticks(prev.failures);
+                prev.retry_at_tick = tick_seq.saturating_add(1).saturating_add(u64::from(skip));
+                (!same_failure, prev.failures)
+            }
+            None => {
+                let skip = DebtSweepLibraryFailure::skip_ticks(1);
+                self.failures.insert(
+                    dbnum,
+                    DebtSweepLibraryFailure {
+                        failures: 1,
+                        owed_reason: owed_reason.to_owned(),
+                        last_detail: outcome.detail.clone(),
+                        retry_at_tick: tick_seq.saturating_add(1).saturating_add(u64::from(skip)),
+                    },
+                );
+                (true, 1)
+            }
+        }
+    }
+
+    fn failures_health(&self) -> serde_json::Value {
+        let next_tick_seq = self.tick_seq.saturating_add(1);
+        let mut map = serde_json::Map::new();
+        for (&dbnum, entry) in &self.failures {
+            map.insert(
+                dbnum.to_string(),
+                serde_json::json!({
+                    "consecutive_failures": entry.failures,
+                    "backoff_remaining_ticks": entry.remaining_skip_ticks(next_tick_seq),
+                    "owed": entry.owed_reason,
+                    "last_detail": entry.last_detail,
+                }),
+            );
+        }
+        serde_json::Value::Object(map)
+    }
+}
+
+static DEBT_SWEEP_STATE: std::sync::LazyLock<std::sync::Mutex<DebtSweepState>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(DebtSweepState::default()));
+
+/// 一个 tick 的核心调度逻辑（参数化依赖，单测可直接喂假重算与独立任务表）：
+/// 1. 清理已不再欠账的库的失败退避账；
+/// 2. 按上一拍游标绕一圈排候选顺序；
+/// 3. 退避冷却中或 `try_lock_dbnum_task` 拿不到的库跳过且**不占 `limit` 名额**；
+/// 4. 真正动手重算的库计入 `limit`，游标推进到最后一个重算的库，任务表按连续同因失败去重。
+async fn sweep_candidates_with<F, Fut>(
+    state: &std::sync::Mutex<DebtSweepState>,
+    registry: &crate::data_interface::task_registry::TaskRegistry,
+    project: &str,
+    owed: Option<Vec<(u32, String)>>,
+    limit: usize,
+    recompute: F,
+) -> SweepOutcome
+where
+    F: FnMut(u32) -> Fut,
+    Fut: std::future::Future<Output = LibraryRoomRecomputeOutcome>,
+{
+    sweep_candidates_prioritized(state, registry, project, owed, limit, |_| false, recompute).await
+}
+
+/// 同 [`sweep_candidates_with`]，另按 `has_parked` 把 `room_reverse` 已有跨库停放命中的库提到本拍最前
+/// （组内仍保持轮转顺序）；本拍用满名额后若还有未冷却的候选，`continue_immediately` 置真，免等整拍间隔。
+async fn sweep_candidates_prioritized<F, Fut>(
+    state: &std::sync::Mutex<DebtSweepState>,
+    registry: &crate::data_interface::task_registry::TaskRegistry,
+    project: &str,
+    owed: Option<Vec<(u32, String)>>,
+    limit: usize,
+    has_parked: impl Fn(u32) -> bool,
+    mut recompute: F,
+) -> SweepOutcome
+where
+    F: FnMut(u32) -> Fut,
+    Fut: std::future::Future<Output = LibraryRoomRecomputeOutcome>,
+{
+    let Some(owed) = owed else {
+        return SweepOutcome::skipped("不作数（开关关着 / 非落盘 / 常驻参照没装上）");
+    };
+    let owed_reasons: std::collections::BTreeMap<u32, String> = owed.into_iter().collect();
+    if owed_reasons.is_empty() {
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .failures
+            .clear();
+        return SweepOutcome::skipped("零欠账");
+    }
+
+    let (tick_seq, ordered, cooling) = {
+        let mut guard = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.tick_seq = guard.tick_seq.saturating_add(1);
+        let tick_seq = guard.tick_seq;
+        guard
+            .failures
+            .retain(|dbnum, _| owed_reasons.contains_key(dbnum));
+        let ordered = guard.ordered_candidates(owed_reasons.keys().copied());
+        let mut cooling = std::collections::BTreeMap::new();
+        for &dbnum in &ordered {
+            if let Some(entry) = guard.failures.get(&dbnum) {
+                if tick_seq < entry.retry_at_tick {
+                    let remaining_inclusive = entry.retry_at_tick - tick_seq;
+                    cooling.insert(dbnum, (entry.failures, remaining_inclusive));
+                }
+            }
+        }
+        (tick_seq, ordered, cooling)
+    };
+    let (mut ordered, rest): (Vec<u32>, Vec<u32>) =
+        ordered.into_iter().partition(|&dbnum| has_parked(dbnum));
+    ordered.extend(rest);
+
+    let mut swept = Vec::new();
+    let mut attempted = 0usize;
+    let mut last_attempted_dbnum = None;
+    let mut processed = 0usize;
+
+    for &dbnum in &ordered {
+        if attempted >= limit {
+            break;
+        }
+        processed += 1;
+        if let Some(&(failures, remaining_ticks)) = cooling.get(&dbnum) {
+            swept.push(serde_json::json!({
+                "dbnum": dbnum,
+                "scope": "backoff",
+                "consecutive_failures": failures,
+                "backoff_remaining_ticks": remaining_ticks,
+                "verdict": format!("连续失败 {failures} 次，退避冷却还剩 {remaining_ticks} 拍"),
+            }));
+            continue;
+        }
+        // 有任务在飞的库跳过且不占每拍名额：那个任务自己会按任务路径处理，两边不抢。
+        let Ok(_guard) = crate::data_interface::batch_worker::try_lock_dbnum_task(dbnum) else {
+            swept.push(serde_json::json!({
+                "dbnum": dbnum,
+                "scope": "skipped",
+                "verdict": "这个库有任务在飞，交给它自己",
+            }));
+            continue;
+        };
+
+        attempted += 1;
+        last_attempted_dbnum = Some(dbnum);
+        let outcome = recompute(dbnum).await;
+        let owed_reason = owed_reasons
+            .get(&dbnum)
+            .map(String::as_str)
+            .unwrap_or_default();
+        let (should_log_task, consecutive_failures) = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_attempt(dbnum, owed_reason, &outcome, tick_seq);
+        if should_log_task {
+            record_room_rebuild_task(registry, project, dbnum, "debt_sweep", &outcome);
+        }
+        let mut entry = serde_json::json!({
+            "dbnum": dbnum,
+            "scope": outcome.scope.as_str(),
+            "consecutive_failures": consecutive_failures,
+            "task_logged": should_log_task,
+            "verdict": if outcome.stamped { "盖上了" } else { "没盖上（欠账仍在）" },
+        });
+        if let Some(recomputed_roots) = outcome.recomputed_roots {
+            entry["recomputed_roots"] = serde_json::json!(recomputed_roots);
+        }
+        if let Some(elapsed_ms) = outcome.elapsed_ms {
+            entry["elapsed_ms"] = serde_json::json!(elapsed_ms);
+        }
+        swept.push(entry);
+    }
+
+    if let Some(cursor) = last_attempted_dbnum {
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last_cursor_dbnum = Some(cursor);
+    }
+    let continue_immediately = attempted > 0
+        && ordered[processed..]
+            .iter()
+            .any(|dbnum| !cooling.contains_key(dbnum));
+
+    SweepOutcome {
+        skipped_reason: None,
+        swept,
+        continue_immediately,
+    }
+}
+
+fn sweep_guard_skip_reason(paused: bool, edge_recompute_in_flight: bool) -> Option<&'static str> {
+    if paused {
+        return Some("队列处于暂停状态");
+    }
+    if edge_recompute_in_flight {
+        return Some("整库房间重建在飞");
+    }
+    None
+}
+
+/// 一个 tick 做的事：取欠账名单 → 逐个库补 → 记下这一 tick 的结果。
+///
+/// 门（与既有各条同源，不新造判据）：
+/// * 队列暂停或整库重建 `edge_recompute_in_flight` 时让位跳过；
+/// * `collect_alignment_debt()` 回 `None` = 这一面不作数（开关关着 / 非落盘 / 常驻参照没装上），直接跳过；
+/// * 单库的 `try_lock_dbnum_task` 拿不到 = 那个库有任务在飞，跳过它且不占每拍名额。
+///
+/// 单库失败不中断整轮：记进 `note_recompute_attempt`，按指数退避 + 轮转推进，连续同因失败不刷任务表。
+/// 有跨库停放命中的库排在本拍最前，有模型行的库优先沿准入链走定向重算（#153 方案 S），链断或定不了时退整库。
+async fn sweep_once() -> SweepOutcome {
+    if let Some(reason) = sweep_guard_skip_reason(
+        crate::data_interface::batch_scheduler::BatchScheduler::global().is_paused(),
+        crate::fast_model::room_resident::progress().edge_recompute_in_flight,
+    ) {
+        return SweepOutcome::skipped(reason);
+    }
+    let owed = collect_alignment_debt().await.map(|snapshot| {
+        snapshot
+            .owed_in_scope
+            .into_iter()
+            .map(|item| (item.dbnum, item.reason))
+            .collect()
+    });
+    let limit = debt_sweep_dbnums_per_tick();
+    let project = aios_core::get_db_option().project_name.clone();
+    sweep_candidates_prioritized(
+        &DEBT_SWEEP_STATE,
+        crate::data_interface::task_registry::TaskRegistry::global(),
+        &project,
+        owed,
+        limit,
+        |dbnum| !crate::data_interface::room_reverse::pending(dbnum).is_empty(),
+        recompute_dbnum_room_edges_for_debt_sweep,
+    )
+    .await
+}
+
+/// 一次 tick 的结果，给 `/health.room_build.debt_sweep.last_swept` 用。
+///
+/// 这是验收的唯一读数面：不能只看「边变了」，要看「是清扫器变的、走的是哪种范围」。
+struct SweepOutcome {
+    skipped_reason: Option<&'static str>,
+    swept: Vec<serde_json::Value>,
+    continue_immediately: bool,
+}
+
+impl SweepOutcome {
+    fn skipped(reason: &'static str) -> Self {
+        Self {
+            skipped_reason: Some(reason),
+            swept: Vec::new(),
+            continue_immediately: false,
+        }
+    }
+}
+
+fn default_debt_sweep_book() -> serde_json::Value {
+    serde_json::json!({
+        "in_flight": false,
+        "last_tick_at": serde_json::Value::Null,
+        "last_swept": [],
+        "skipped": "还没跑过",
+        "last_panic": serde_json::Value::Null,
+        "failures": {},
+    })
+}
+
+/// 最近一次 tick 的留底（进程内，重启清零）。
+static LAST_SWEEP: std::sync::LazyLock<std::sync::Mutex<serde_json::Value>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(default_debt_sweep_book()));
+
+/// 单拍 `in_flight` 守卫：开工立起，正常返回与 panic 展开都由 `Drop` 复位成 `false`，
+/// 防止单拍 panic 后 `/health.room_build.debt_sweep.in_flight` 永远卡在 `true`。
+struct DebtSweepFlightGuard<'a> {
+    book: &'a std::sync::Mutex<serde_json::Value>,
+}
+
+impl<'a> DebtSweepFlightGuard<'a> {
+    fn enter(book: &'a std::sync::Mutex<serde_json::Value>) -> Self {
+        book.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)["in_flight"] =
+            serde_json::json!(true);
+        Self { book }
+    }
+}
+
+impl Drop for DebtSweepFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.book
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)["in_flight"] =
+            serde_json::json!(false);
+    }
+}
+
+/// 执行一拍并把结果或 panic 留痕写进 `book`（接住 unwind，单拍炸掉不带走整个清扫循环）。
+/// 返回这一拍是否要求立即续扫（panic 时为 `false`，回到正常节拍）。
+async fn run_sweep_tick_in(
+    book: &std::sync::Mutex<serde_json::Value>,
+    state: &std::sync::Mutex<DebtSweepState>,
+    work: impl std::future::Future<Output = SweepOutcome>,
+) -> bool {
+    use futures::FutureExt as _;
+    let outcome = {
+        let _flight = DebtSweepFlightGuard::enter(book);
+        std::panic::AssertUnwindSafe(work).catch_unwind().await
+    };
+    let now = chrono::Local::now().to_rfc3339();
+    let failures = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .failures_health();
+    let mut slot = book
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    slot["in_flight"] = serde_json::json!(false);
+    slot["last_tick_at"] = serde_json::json!(now);
+    slot["failures"] = failures;
+    match outcome {
+        Ok(outcome) => {
+            slot["last_swept"] = serde_json::json!(outcome.swept);
+            slot["skipped"] = match outcome.skipped_reason {
+                Some(reason) => serde_json::json!(reason),
+                None => serde_json::Value::Null,
+            };
+            outcome.continue_immediately
+        }
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<&'static str>()
+                .map(|text| (*text).to_owned())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "panic 载荷不是字符串，详见 stderr".to_owned());
+            log::error!("[房间欠账清扫] 单拍执行发生 panic，已接住并等待下一拍继续: {message}");
+            eprintln!("[房间欠账清扫] 单拍执行发生 panic，已接住并等待下一拍继续: {message}");
+            slot["last_swept"] = serde_json::json!([]);
+            slot["skipped"] = serde_json::json!(format!("单拍 panic：{message}"));
+            slot["last_panic"] = serde_json::json!({
+                "at": now,
+                "message": message,
+            });
+            false
+        }
+    }
+}
+
+static DEBT_SWEEP_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+/// `/health.room_build.debt_sweep` 那一格。
+pub(crate) fn debt_sweep_health() -> serde_json::Value {
+    let failures = DEBT_SWEEP_STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .failures_health();
+    let mut book = LAST_SWEEP
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    book["failures"] = failures;
+    book
+}
+
+/// 模型任务结束或常驻换代后立即唤醒跨库欠账清扫器，免等 60s 周期轮询。
+pub(crate) fn trigger_immediate_debt_sweep() {
+    if !crate::options::room_membership()
+        || !crate::options::store_mode().is_durable()
+        || crate::fast_model::room_resident::current_for_calculation().is_err()
+    {
+        return;
+    }
+    if tokio::runtime::Handle::try_current().is_ok() {
+        ensure_debt_sweep_started();
+    }
+    DEBT_SWEEP_NOTIFY.notify_one();
+}
+
+/// 起清扫器（只起一次）。形状照 `native_runtime` 的 `OnceLock` 那套。
+pub(crate) fn ensure_debt_sweep_started() {
+    static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    STARTED.get_or_init(|| {
+        tokio::spawn(async {
+            let mut immediate_followup = false;
+            loop {
+                if immediate_followup {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                } else {
+                    tokio::select! {
+                        _ = tokio::time::sleep(debt_sweep_interval()) => {}
+                        _ = DEBT_SWEEP_NOTIFY.notified() => {}
+                    }
+                }
+                immediate_followup =
+                    run_sweep_tick_in(&LAST_SWEEP, &DEBT_SWEEP_STATE, sweep_once()).await;
+            }
+        });
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fast_model::room_resident::PanelDelta;
     use e3d_model::ledger::{ChangeKind, LedgerEntry};
+
+    /// 「重新初始化房间模型」的逐库清单：五路来源各自都要贡献，去重后按库号升序。
+    ///
+    /// 只拿 MDB 声明（`expected_dbnums`）会漏掉「已经生成过模型、但不在声明里」的库——清边是全表删除，
+    /// 那些库的边被删掉后再也没人补（2026-11-17 实测）。
+    #[test]
+    fn room_rebuild_targets_is_the_union_of_every_source_that_can_own_room_edges() {
+        let expected = vec![8000u32, 8001];
+        let resident: BTreeSet<u32> = [8001u32, 8002].into_iter().collect();
+        let registered = vec![(8002u32, "DESI".to_string()), (8003u32, "DESI".to_string())];
+        let model_rows = vec![8003u32, 9001];
+        let previous = vec![9001u32, 9002];
+
+        let targets = room_rebuild_targets(&expected, &resident, &registered, &model_rows, &previous);
+
+        assert_eq!(
+            targets.into_iter().collect::<Vec<u32>>(),
+            vec![8000, 8001, 8002, 8003, 9001, 9002],
+            "五路并集、去重、升序；集外库（9001 / 9002）必须在内"
+        );
+    }
+
+    /// 每一路单独都能把库带进来——少任何一路，那一类库就会在清边之后永久失联。
+    #[test]
+    fn room_rebuild_targets_admits_each_source_on_its_own() {
+        let empty: BTreeSet<u32> = BTreeSet::new();
+        let only = |targets: BTreeSet<u32>, dbnum: u32| {
+            assert_eq!(
+                targets.into_iter().collect::<Vec<u32>>(),
+                vec![dbnum],
+                "这一路单独也要把库带进来"
+            );
+        };
+        only(room_rebuild_targets(&[7001], &empty, &[], &[], &[]), 7001);
+        only(
+            room_rebuild_targets(&[], &BTreeSet::from([7002u32]), &[], &[], &[]),
+            7002,
+        );
+        only(
+            room_rebuild_targets(&[], &empty, &[(7003, "DESI".to_string())], &[], &[]),
+            7003,
+        );
+        only(room_rebuild_targets(&[], &empty, &[], &[7004], &[]), 7004);
+        only(room_rebuild_targets(&[], &empty, &[], &[], &[7005]), 7005);
+    }
+
+    /// 五路都空就是空集；`0` 不是合法库号，不许混进清单。
+    #[test]
+    fn room_rebuild_targets_drops_the_empty_and_invalid_dbnum() {
+        let empty: BTreeSet<u32> = BTreeSet::new();
+        assert!(room_rebuild_targets(&[], &empty, &[], &[], &[]).is_empty());
+        assert_eq!(
+            room_rebuild_targets(
+                &[0, 7006],
+                &BTreeSet::from([0u32]),
+                &[(0, "DESI".to_string())],
+                &[7006],
+                &[0]
+            )
+            .into_iter()
+            .collect::<Vec<u32>>(),
+            vec![7006]
+        );
+    }
+
+    /// Meta 库（SYST/DICT/COMM/MISC/GLB/GLOB）没有模型半边、也没有房间边，不许进重建清单。
+    ///
+    /// 2026-11-17 现场：29 个期望集之外另有 17 个库挂着欠账，全是 Meta 库。把它们拉进逐库重算，
+    /// 根清单必为空 → 命中「空清单不盖章」的拦截 → 整轮 `all_ok` 永假、`room_update_record`
+    /// 永远写不进去。这一格必须靠 `db_type` 剔掉，而不是靠根清单为空来兜。
+    #[test]
+    fn room_rebuild_targets_skips_meta_libraries_from_the_watermark_route() {
+        let empty: BTreeSet<u32> = BTreeSet::new();
+        let registered = vec![
+            (5100u32, "DICT".to_string()),
+            (8189, "MISC".to_string()),
+            (8190, "COMM".to_string()),
+            (8191, "SYST".to_string()),
+            (9001, "GLB".to_string()),
+            (8000, "DESI".to_string()),
+        ];
+        assert_eq!(
+            room_rebuild_targets(&[], &empty, &registered, &[], &[])
+                .into_iter()
+                .collect::<Vec<u32>>(),
+            vec![8000],
+            "水位这一路只收有模型半边的库"
+        );
+        // 别的路点名 Meta 库时照样收（它们是真的有边/有记录，不该被这一格吞掉）。
+        assert_eq!(
+            room_rebuild_targets(&[8191], &empty, &registered, &[], &[])
+                .into_iter()
+                .collect::<Vec<u32>>(),
+            vec![8000, 8191]
+        );
+    }
+
+    /// 「已经生成过模型」的持久证据按库去重、两张表取并集、空库行（`dbnum = NONE`）不算。
+    ///
+    /// 这一路是「重新初始化房间模型」兜住集外库的唯一依据：它读错形状就等于那些库的边被
+    /// 全表清掉后再也补不回来。
+    #[tokio::test]
+    async fn dbnums_with_model_rows_unions_both_tables_and_skips_empty_rows() {
+        let db = surrealdb::engine::any::connect("mem://")
+            .await
+            .expect("isolated mem database");
+        db.use_ns("room_recompute").use_db("model_rows").await.expect("fixture ns/db");
+        db.query(
+            "CREATE inst_relate:a SET dbnum = 8000; \
+             CREATE inst_relate:b SET dbnum = 8000; \
+             CREATE inst_relate:c SET dbnum = 8001; \
+             CREATE inst_relate:empty SET dbnum = NONE; \
+             CREATE tubi_relate:t SET dbnum = 8001; \
+             CREATE tubi_relate:u SET dbnum = 9002;",
+        )
+        .await
+        .expect("fixture transport")
+        .check()
+        .expect("fixture statements");
+
+        let dbnums = dbnums_with_model_rows_on(&db).await.expect("enumeration succeeds");
+        assert_eq!(
+            dbnums,
+            vec![8000, 8001, 9002],
+            "两张表取并集、按库去重、升序；dbnum 为 NONE 的行不算"
+        );
+    }
+
+    /// 清扫器的两个旋钮：缺省 60 s / 2 库；覆盖值（含首尾空白）；非法值（0、负数、非数字、空串）退回缺省。
+    ///
+    /// 纯函数接收 `Option<&str>`，不在多线程 `cargo test` 里 `set_var` / `remove_var` 改进程环境变量。
+    #[test]
+    fn debt_sweep_knobs_default_and_override() {
+        assert_eq!(debt_sweep_interval_from(None), std::time::Duration::from_secs(60));
+        assert_eq!(debt_sweep_dbnums_per_tick_from(None), 2);
+
+        assert_eq!(
+            debt_sweep_interval_from(Some(" 15 ")),
+            std::time::Duration::from_secs(15)
+        );
+        assert_eq!(debt_sweep_dbnums_per_tick_from(Some(" 5 ")), 5);
+
+        // 0 与非数字都退回缺省：0 会让清扫器空转或一轮不干活，不能照抄。
+        for bad in ["", "   ", "0", "-3", "abc"] {
+            assert_eq!(
+                debt_sweep_interval_from(Some(bad)),
+                std::time::Duration::from_secs(60),
+                "bad interval={bad:?}"
+            );
+            assert_eq!(
+                debt_sweep_dbnums_per_tick_from(Some(bad)),
+                2,
+                "bad per_tick={bad:?}"
+            );
+        }
+    }
+
+    /// `debt_sweep_health()` 在没跑过时是「还没跑过」，不是「零欠账」——两者不能混。
+    #[test]
+    fn debt_sweep_health_reports_never_ran() {
+        let health = debt_sweep_health();
+        assert_eq!(health["in_flight"], serde_json::json!(false));
+        assert_eq!(health["last_tick_at"], serde_json::Value::Null);
+        assert_eq!(health["last_swept"], serde_json::json!([]));
+        assert_eq!(health["skipped"], serde_json::json!("还没跑过"));
+        assert_eq!(health["last_panic"], serde_json::Value::Null);
+        assert_eq!(health["failures"], serde_json::json!({}));
+    }
+
+    /// 问题 1a：排在前面的库持续补不上时，轮转 + 退避保证后面的欠账好库下一拍就能被扫到。
+    #[tokio::test]
+    async fn debt_sweep_reaches_trailing_libraries_when_leading_ones_keep_failing() {
+        use crate::data_interface::task_registry::TaskRegistry;
+
+        let state = std::sync::Mutex::new(DebtSweepState::default());
+        let registry = TaskRegistry::default();
+        let mut owed = vec![
+            (8880, "欠一次整库重算".to_string()),
+            (8881, "欠一次整库重算".to_string()),
+            (8882, "欠一次整库重算".to_string()),
+            (8883, "欠一次整库重算".to_string()),
+        ];
+
+        // 第 1 拍（limit = 2）：尝试 8880、8881，两者持续失败。
+        let tick1 = sweep_candidates_with(&state, &registry, "P", Some(owed.clone()), 2, |dbnum| async move {
+            LibraryRoomRecomputeOutcome::whole_library(
+                dbnum >= 8882,
+                format!("dbnum={dbnum} 根清单取不出"),
+            )
+        })
+        .await;
+        let attempted1: Vec<u32> = tick1
+            .swept
+            .iter()
+            .filter(|item| item["scope"] == "whole_library")
+            .map(|item| item["dbnum"].as_u64().unwrap() as u32)
+            .collect();
+        assert_eq!(attempted1, vec![8880, 8881]);
+
+        // 第 2 拍（limit = 2）：8880、8881 仍排在欠账名单最前面，但因轮转游标（指在 8881）且处于退避期，
+        // 8882、8883 立刻轮到并补齐。
+        let tick2 = sweep_candidates_with(&state, &registry, "P", Some(owed.clone()), 2, |dbnum| async move {
+            LibraryRoomRecomputeOutcome::whole_library(
+                dbnum >= 8882,
+                if dbnum >= 8882 {
+                    "整库重算完成并盖章".to_string()
+                } else {
+                    format!("dbnum={dbnum} 根清单取不出")
+                },
+            )
+        })
+        .await;
+        let attempted2: Vec<(u32, String)> = tick2
+            .swept
+            .iter()
+            .filter(|item| item["scope"] == "whole_library")
+            .map(|item| {
+                (
+                    item["dbnum"].as_u64().unwrap() as u32,
+                    item["verdict"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            attempted2,
+            vec![
+                (8882, "盖上了".to_string()),
+                (8883, "盖上了".to_string()),
+            ],
+            "前排坏库不得饿死后排好库: {:?}",
+            tick2.swept
+        );
+
+        // 8882、8883 已盖章退场，再跑一拍验证 8880、8881 退避到期（1 拍冷却已过）后仍会重试，不是永久放弃。
+        owed.retain(|(dbnum, _)| *dbnum < 8882);
+        let tick3 = sweep_candidates_with(&state, &registry, "P", Some(owed), 2, |dbnum| async move {
+            LibraryRoomRecomputeOutcome::whole_library(
+                false,
+                format!("dbnum={dbnum} 根清单取不出"),
+            )
+        })
+        .await;
+        let attempted3: Vec<u32> = tick3
+            .swept
+            .iter()
+            .filter(|item| item["scope"] == "whole_library")
+            .map(|item| item["dbnum"].as_u64().unwrap() as u32)
+            .collect();
+        assert_eq!(attempted3, vec![8880, 8881], "退避到期后坏库照常重试");
+    }
+
+    /// 问题 1b：有任务在飞（`try_lock_dbnum_task` 拿不到）被跳过的库不占每拍的 `limit` 名额。
+    #[tokio::test]
+    async fn debt_sweep_skipped_in_flight_libraries_do_not_consume_tick_limit() {
+        use crate::data_interface::task_registry::TaskRegistry;
+
+        let _held_a = crate::data_interface::batch_worker::lock_dbnum_task(8884).await;
+        let _held_b = crate::data_interface::batch_worker::lock_dbnum_task(8885).await;
+
+        let state = std::sync::Mutex::new(DebtSweepState::default());
+        let registry = TaskRegistry::default();
+        let owed = vec![
+            (8884, "欠一次".to_string()),
+            (8885, "欠一次".to_string()),
+            (8890, "欠一次".to_string()),
+            (8891, "欠一次".to_string()),
+            (8892, "欠一次".to_string()),
+        ];
+
+        let outcome = sweep_candidates_with(&state, &registry, "P", Some(owed), 2, |_dbnum| async {
+            LibraryRoomRecomputeOutcome::whole_library(true, "整库重算完成并盖章".to_string())
+        })
+        .await;
+
+        let skipped: Vec<u32> = outcome
+            .swept
+            .iter()
+            .filter(|item| item["scope"] == "skipped")
+            .map(|item| item["dbnum"].as_u64().unwrap() as u32)
+            .collect();
+        let whole_lib: Vec<u32> = outcome
+            .swept
+            .iter()
+            .filter(|item| item["scope"] == "whole_library")
+            .map(|item| item["dbnum"].as_u64().unwrap() as u32)
+            .collect();
+        assert_eq!(skipped, vec![8884, 8885], "被锁住的库记 skipped");
+        assert_eq!(
+            whole_lib,
+            vec![8890, 8891],
+            "跳过的库不占名额，真正重算满 2 个才停"
+        );
+    }
+
+    /// 问题 2：持续同因失败不刷爆任务表——只在首次失败、原因/欠账状态变化、或恢复成功时写任务行，
+    /// 同时失败次数与退避状态如实反映在 health 的 `failures` 里。
+    #[tokio::test]
+    async fn debt_sweep_deduplicates_repeated_identical_failures_in_task_registry_and_exposes_health() {
+        use crate::data_interface::task_registry::{
+            TASK_KIND_ROOM_REBUILD, TaskRegistry, TaskState,
+        };
+
+        let state = std::sync::Mutex::new(DebtSweepState::default());
+        let registry = TaskRegistry::default();
+        let book = std::sync::Mutex::new(default_debt_sweep_book());
+
+        // 拍 1：首次失败 -> 写 1 条失败任务行，首次失败仅轮转不额外跳过拍（remaining = 0）。
+        run_sweep_tick_in(
+            &book,
+            &state,
+            sweep_candidates_with(
+                &state,
+                &registry,
+                "P",
+                Some(vec![(6920, "代号 g0 ≠ g1".to_string())]),
+                2,
+                |_| async {
+                    LibraryRoomRecomputeOutcome::whole_library(
+                        false,
+                        "读不出水位行: timeout".to_string(),
+                    )
+                },
+            ),
+        )
+        .await;
+        assert_eq!(registry.list(None, Some(TASK_KIND_ROOM_REBUILD), 50).len(), 1);
+        {
+            let snap = book.lock().unwrap().clone();
+            assert_eq!(snap["failures"]["6920"]["consecutive_failures"], 1);
+            assert_eq!(snap["failures"]["6920"]["backoff_remaining_ticks"], 0);
+        }
+
+        // 拍 2：再次尝试仍是同一欠账+同一失败原因 -> 不新增任务行，失败次数涨到 2，接下来跳过 1 拍（拍 3 冷却）。
+        run_sweep_tick_in(
+            &book,
+            &state,
+            sweep_candidates_with(
+                &state,
+                &registry,
+                "P",
+                Some(vec![(6920, "代号 g0 ≠ g1".to_string())]),
+                2,
+                |_| async {
+                    LibraryRoomRecomputeOutcome::whole_library(
+                        false,
+                        "读不出水位行: timeout".to_string(),
+                    )
+                },
+            ),
+        )
+        .await;
+        assert_eq!(
+            registry.list(None, Some(TASK_KIND_ROOM_REBUILD), 50).len(),
+            1,
+            "同一欠账状态下同样原因连续失败不得重复写任务行"
+        );
+        {
+            let snap = book.lock().unwrap().clone();
+            assert_eq!(snap["failures"]["6920"]["consecutive_failures"], 2);
+            assert_eq!(snap["failures"]["6920"]["backoff_remaining_ticks"], 1);
+        }
+
+        // 拍 3 跳过冷却，拍 4 到期重试且失败原因变了 -> 写第 2 条失败任务行，失败次数涨到 3，接下来跳过 2 拍（拍 5、6）。
+        for _ in 0..2 {
+            run_sweep_tick_in(
+                &book,
+                &state,
+                sweep_candidates_with(
+                    &state,
+                    &registry,
+                    "P",
+                    Some(vec![(6920, "代号 g0 ≠ g1".to_string())]),
+                    2,
+                    |_| async {
+                        LibraryRoomRecomputeOutcome::whole_library(
+                            false,
+                            "根清单取不出: missing file".to_string(),
+                        )
+                    },
+                ),
+            )
+            .await;
+        }
+        assert_eq!(
+            registry.list(None, Some(TASK_KIND_ROOM_REBUILD), 50).len(),
+            2,
+            "失败原因变化时要补记一条新任务行"
+        );
+        {
+            let snap = book.lock().unwrap().clone();
+            assert_eq!(snap["failures"]["6920"]["consecutive_failures"], 3);
+            assert_eq!(snap["failures"]["6920"]["backoff_remaining_ticks"], 2);
+        }
+
+        // 拍 5、6 跳过冷却，拍 7 重试恢复成功 -> 写第 3 条（成功）任务行，且清空 failures 账。
+        for _ in 0..3 {
+            run_sweep_tick_in(
+                &book,
+                &state,
+                sweep_candidates_with(
+                    &state,
+                    &registry,
+                    "P",
+                    Some(vec![(6920, "代号 g0 ≠ g1".to_string())]),
+                    2,
+                    |_| async {
+                        LibraryRoomRecomputeOutcome::whole_library(
+                            true,
+                            "整库重算完成并盖章：根 3、成员边 5".to_string(),
+                        )
+                    },
+                ),
+            )
+            .await;
+        }
+        let rows = registry.list(None, Some(TASK_KIND_ROOM_REBUILD), 50);
+        assert_eq!(rows.len(), 3, "恢复成功时写成功任务行");
+        assert_eq!(rows[0].state, TaskState::Succeeded);
+        let snap = book.lock().unwrap().clone();
+        assert_eq!(snap["failures"], serde_json::json!({}), "恢复后失败退避账清零");
+    }
+
+    /// 问题 3：单拍 panic 后 `in_flight` 由守卫复位成 `false`，留痕进 health，且下一拍照常执行。
+    #[tokio::test]
+    async fn debt_sweep_recovers_after_single_tick_panic_and_resets_in_flight() {
+        use crate::data_interface::task_registry::TaskRegistry;
+
+        let book = std::sync::Mutex::new(default_debt_sweep_book());
+        let state = std::sync::Mutex::new(DebtSweepState::default());
+        let registry = TaskRegistry::default();
+
+        // 第一拍在异步体内先确认 in_flight 已被守卫置为 true，随后触发 panic。
+        run_sweep_tick_in(&book, &state, async {
+            assert_eq!(
+                book.lock().unwrap()["in_flight"],
+                serde_json::json!(true),
+                "进入单拍时守卫应立起 in_flight"
+            );
+            panic!("模拟单拍意外炸掉");
+        })
+        .await;
+
+        let after_panic = book.lock().unwrap().clone();
+        assert_eq!(
+            after_panic["in_flight"],
+            serde_json::json!(false),
+            "panic 展开后守卫必须复位 in_flight"
+        );
+        assert!(
+            after_panic["skipped"]
+                .as_str()
+                .is_some_and(|s| s.contains("模拟单拍意外炸掉")),
+            "skipped 留痕: {after_panic}"
+        );
+        assert_eq!(
+            after_panic["last_panic"]["message"],
+            serde_json::json!("模拟单拍意外炸掉")
+        );
+
+        // 第二拍照常继续补账，last_swept 正常更新，last_panic 历史留痕保留备查。
+        run_sweep_tick_in(
+            &book,
+            &state,
+            sweep_candidates_with(
+                &state,
+                &registry,
+                "P",
+                Some(vec![(6921, "欠一次".to_string())]),
+                2,
+                |_| async {
+                    LibraryRoomRecomputeOutcome::whole_library(
+                        true,
+                        "整库重算完成并盖章".to_string(),
+                    )
+                },
+            ),
+        )
+        .await;
+
+        let after_next = book.lock().unwrap().clone();
+        assert_eq!(after_next["in_flight"], serde_json::json!(false));
+        assert_eq!(after_next["skipped"], serde_json::Value::Null);
+        assert_eq!(after_next["last_swept"][0]["dbnum"], serde_json::json!(6921));
+        assert_eq!(
+            after_next["last_swept"][0]["verdict"],
+            serde_json::json!("盖上了")
+        );
+        assert_eq!(
+            after_next["last_panic"]["message"],
+            serde_json::json!("模拟单拍意外炸掉"),
+            "曾发生过的 panic 在 last_panic 留痕不静默抹掉"
+        );
+    }
+
+    /// 顺手第 1 项与第 4 项：共用欠账评估纯函数行为一致，且整库重算入口统一串行拿 `lock_dbnum_task`。
+    #[test]
+    fn evaluate_alignment_debt_splits_scope_and_recompute_locks_dbnum_task() {
+        use crate::data_interface::dbnum_state::DbnumState;
+
+        let snapshot = evaluate_alignment_debt(
+            "gen-now",
+            Some(BTreeSet::from([7001, 7002, 7003])),
+            vec![
+                // 已对齐：不欠
+                DbnumState {
+                    dbnum: 7001,
+                    model_room_generation: Some("gen-now".into()),
+                    ..Default::default()
+                },
+                // 代号旧：期望集内欠
+                DbnumState {
+                    dbnum: 7002,
+                    model_room_generation: Some("gen-old".into()),
+                    ..Default::default()
+                },
+                // 期望集外代号旧：进 outside_scope
+                DbnumState {
+                    dbnum: 7999,
+                    model_room_generation: Some("gen-old".into()),
+                    ..Default::default()
+                },
+            ],
+            |_| Vec::new(),
+        );
+        // 7003 在期望集内且缺水位行，也必须被点进 owed_in_scope。
+        let in_scope: Vec<u32> = snapshot.owed_in_scope.iter().map(|d| d.dbnum).collect();
+        let outside: Vec<u32> = snapshot.owed_outside_scope.iter().map(|d| d.dbnum).collect();
+        assert_eq!(in_scope, vec![7002, 7003]);
+        assert_eq!(outside, vec![7999]);
+
+        let source = include_str!("room_recompute.rs");
+        let entry_body = function_body(
+            source,
+            "pub(crate) async fn recompute_dbnum_room_edges_now(",
+        );
+        assert!(
+            entry_body.contains("lock_dbnum_task(dbnum).await"),
+            "startup_alignment / startup_full_init / rooms_rebuild 共用的整库重算入口必须持库任务锁: {entry_body}"
+        );
+        let targeted_startup = source
+            .split_once("async fn apply_targeted_room_update_for_dbnum(")
+            .expect("startup targeted updater")
+            .1
+            .split_once("pub(crate) async fn check_and_init_rooms_at_startup(")
+            .expect("end of startup targeted updater")
+            .0;
+        let lock_pos = targeted_startup
+            .find("lock_dbnum_task(dbnum).await")
+            .expect("启动针对性房间增量写本库前也要持库任务锁");
+        let write_pos = targeted_startup
+            .find("recompute_dbnum_room_edges(")
+            .expect("targeted write");
+        assert!(lock_pos < write_pos);
+    }
+
+    /// Meta 库（SYST/DICT/COMM/MISC/GLB/GLOB）没有模型半边、也没有房间边：不许被点名欠账。
+    ///
+    /// 2026-11-17 现场：29 个期望集之外还挂着 17 个库，全是 DICT / MISC / COMM / SYST，
+    /// `owed_outside_scope` 被这些假欠账占满，真正欠账的设计库看不出来。
+    #[test]
+    fn evaluate_alignment_debt_never_owes_for_meta_libraries() {
+        use crate::data_interface::dbnum_state::DbnumState;
+
+        let meta = |dbnum: u32, db_type: &str| DbnumState {
+            dbnum,
+            db_type: db_type.to_string(),
+            model_room_generation: None,
+            ..Default::default()
+        };
+        let snapshot = evaluate_alignment_debt(
+            "gen-now",
+            Some(BTreeSet::from([8000])),
+            vec![
+                meta(5100, "DICT"),
+                meta(8189, "MISC"),
+                meta(8190, "COMM"),
+                meta(8191, "SYST"),
+                // 设计库代号旧：照常欠
+                DbnumState {
+                    dbnum: 8000,
+                    db_type: "DESI".into(),
+                    model_room_generation: Some("gen-old".into()),
+                    ..Default::default()
+                },
+            ],
+            |_| Vec::new(),
+        );
+        let in_scope: Vec<u32> = snapshot.owed_in_scope.iter().map(|d| d.dbnum).collect();
+        let outside: Vec<u32> = snapshot.owed_outside_scope.iter().map(|d| d.dbnum).collect();
+        assert_eq!(in_scope, vec![8000], "设计库照常点名");
+        assert!(
+            outside.is_empty(),
+            "Meta 库没有房间边可算，不许进欠账名单: {outside:?}"
+        );
+    }
+
+    #[test]
+    fn debt_sweep_guards_skip_when_paused_or_edge_recompute_in_flight() {
+        assert_eq!(sweep_guard_skip_reason(false, false), None);
+        assert_eq!(sweep_guard_skip_reason(true, false), Some("队列处于暂停状态"));
+        assert_eq!(
+            sweep_guard_skip_reason(false, true),
+            Some("整库房间重建在飞")
+        );
+        assert_eq!(
+            sweep_guard_skip_reason(true, true),
+            Some("队列处于暂停状态")
+        );
+        // 在未装常驻模型的纯单测进程内调用不会污染 LAST_SWEEP。
+        trigger_immediate_debt_sweep();
+        assert_eq!(debt_sweep_health()["skipped"], serde_json::json!("还没跑过"));
+    }
+
+    #[tokio::test]
+    async fn debt_sweep_prioritizes_parked_hits_and_continues_while_candidates_remain() {
+        use crate::data_interface::task_registry::TaskRegistry;
+
+        let registry = TaskRegistry::default();
+        // dbnum 段与 `debt_sweep_skipped_in_flight_libraries_do_not_consume_tick_limit`（8884/8885/
+        // 8890–8892）错开：两条测试并行跑时都会对库加 `try_lock_dbnum_task`，共用一个库号就会
+        // 互相把对方当成「有任务在飞」而跳过（2026-11-17 实测）。
+        let owed: Vec<(u32, String)> = [8900, 8901, 8902, 8903]
+            .into_iter()
+            .map(|dbnum| (dbnum, "欠一次整库重算".to_string()))
+            .collect();
+
+        // 8903 有跨库停放命中：排到本拍最前；名额用满后还有未冷却候选 → 立即续扫。
+        let state = std::sync::Mutex::new(DebtSweepState::default());
+        let tick = sweep_candidates_prioritized(
+            &state,
+            &registry,
+            "P",
+            Some(owed.clone()),
+            2,
+            |dbnum| dbnum == 8903,
+            |dbnum| async move {
+                LibraryRoomRecomputeOutcome::whole_library(
+                    false,
+                    format!("dbnum={dbnum} 根清单取不出"),
+                )
+            },
+        )
+        .await;
+        let attempted: Vec<u32> = tick
+            .swept
+            .iter()
+            .filter(|item| item["scope"] == "whole_library")
+            .map(|item| item["dbnum"].as_u64().unwrap() as u32)
+            .collect();
+        assert_eq!(attempted, vec![8903, 8900]);
+        assert!(tick.continue_immediately);
+
+        // 名单一拍扫完：没有剩余候选，不立即空转。
+        let state = std::sync::Mutex::new(DebtSweepState::default());
+        let tick = sweep_candidates_prioritized(
+            &state,
+            &registry,
+            "P",
+            Some(owed[..2].to_vec()),
+            2,
+            |_| false,
+            |_dbnum| async {
+                LibraryRoomRecomputeOutcome::whole_library(true, "整库重算完成并盖章".to_string())
+            },
+        )
+        .await;
+        assert!(!tick.continue_immediately);
+    }
+
+    /// 方案 S（issue #153）：清扫器准入纯函数复用 `scope_for_task`（停放优先、换代段次之、ACK 过期点名）
+    /// 与 `unaccounted_stray_generations` 护栏（重启前未记账 stray 代号退整库）。
+    #[test]
+    fn debt_sweep_plans_targeted_from_parked_and_swaps_and_falls_back_on_broken_chain_or_unaccounted_stray()
+    {
+        let swap_g1_g2 = PanelSwap {
+            from_generation: "g1".to_string(),
+            to_generation: "g2".to_string(),
+            panels: moved_panel(),
+        };
+        let parked_g1_g2 = parked("g1", "g2", 7998, &[40600]);
+        let alignment = DurableAlignment {
+            library: Some("g1".to_string()),
+            resident: "g2".to_string(),
+            stray: Vec::new(),
+            stray_written_here: Vec::new(),
+        };
+
+        // 停放段与换代段同在时停放优先（免重复反查）。
+        match plan_debt_sweep_scope(&alignment, &[swap_g1_g2.clone()], &[parked_g1_g2.clone()], &[])
+        {
+            RoomRecomputeScope::Targeted {
+                swaps,
+                parked,
+                stale_roots,
+                generation,
+            } => {
+                assert!(swaps.is_empty(), "同两代停放段优先于换代段");
+                assert_eq!(parked.len(), 1);
+                assert!(stale_roots.is_empty());
+                assert_eq!(generation, "g2");
+            }
+            other => panic!("有停放段应走 Targeted: {other:?}"),
+        }
+
+        // 无停放段但换代段账本接得通 → 走换代段定向（典型：未被命中的其它已建库）。
+        match plan_debt_sweep_scope(&alignment, &[swap_g1_g2.clone()], &[], &[]) {
+            RoomRecomputeScope::Targeted {
+                swaps,
+                parked,
+                generation,
+                ..
+            } => {
+                assert_eq!(swaps.len(), 1);
+                assert!(parked.is_empty());
+                assert_eq!(generation, "g2");
+            }
+            other => panic!("账本接得通应走 Targeted: {other:?}"),
+        }
+
+        // 重启后账本与停放槽全空 → 退整库。
+        assert_eq!(
+            plan_debt_sweep_scope(&alignment, &[], &[], &[]),
+            RoomRecomputeScope::WholeLibrary
+        );
+
+        // 重启前遗留的未记账 stray 代号（既不在链上、也不是本进程写的）→ 退整库。
+        let stray_alignment = DurableAlignment {
+            library: Some("g1".to_string()),
+            resident: "g2".to_string(),
+            stray: vec!["g-pre-restart".to_string()],
+            stray_written_here: Vec::new(),
+        };
+        assert_eq!(
+            plan_debt_sweep_scope(&stray_alignment, &[swap_g1_g2], &[parked_g1_g2], &[]),
+            RoomRecomputeScope::WholeLibrary
+        );
+    }
+
+    /// 方案 S（issue #153）：清扫器定向结果在 `/health.room_build.debt_sweep.last_swept` 报
+    /// `scope: "targeted"`、重算根数与耗时，在任务表 `room_rebuild` 记 `scope: "dbnum_targeted"`。
+    #[tokio::test]
+    async fn debt_sweep_records_targeted_scope_roots_and_task_payload() {
+        use crate::data_interface::task_registry::{TASK_KIND_ROOM_REBUILD, TaskRegistry};
+
+        let state = std::sync::Mutex::new(DebtSweepState::default());
+        let registry = TaskRegistry::default();
+        let owed = vec![(8910, "代号 g1 ≠ g2".to_string())];
+
+        let outcome = sweep_candidates_prioritized(
+            &state,
+            &registry,
+            "P",
+            Some(owed),
+            2,
+            |dbnum| dbnum == 8910,
+            |_dbnum| async {
+                LibraryRoomRecomputeOutcome::targeted(
+                    true,
+                    "定向重算完成并盖章：根 1/1、成员边 0，耗时 12ms".to_string(),
+                    Some(1),
+                    Some(12),
+                )
+            },
+        )
+        .await;
+
+        assert_eq!(outcome.swept.len(), 1);
+        assert_eq!(outcome.swept[0]["dbnum"], serde_json::json!(8910));
+        assert_eq!(outcome.swept[0]["scope"], serde_json::json!("targeted"));
+        assert_eq!(outcome.swept[0]["recomputed_roots"], serde_json::json!(1));
+        assert_eq!(outcome.swept[0]["elapsed_ms"], serde_json::json!(12));
+        assert_eq!(outcome.swept[0]["verdict"], serde_json::json!("盖上了"));
+
+        let tasks = registry.list(None, Some(TASK_KIND_ROOM_REBUILD), 10);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(
+            tasks[0].detail.as_ref().and_then(|d| d.get("scope")),
+            Some(&serde_json::json!("dbnum_targeted"))
+        );
+        assert_eq!(
+            tasks[0]
+                .result
+                .as_ref()
+                .and_then(|r| r.get("scope")),
+            Some(&serde_json::json!("targeted"))
+        );
+    }
+
+    /// 方案 S 源码钉（issue #153）：`sweep_once` 走 `recompute_dbnum_room_edges_for_debt_sweep`；
+    /// 该入口先按 `plan_debt_sweep_scope` 判准入，定向走共享的 `recompute_targeted_for_library`，
+    /// 成功盖章后只清消费过的停放段（`clear_consumed`），定不了退 `recompute_dbnum_room_edges_untracked`。
+    #[test]
+    fn debt_sweep_targeted_execution_shares_core_and_clears_only_consumed_parked_after_stamp() {
+        let source = include_str!("room_recompute.rs");
+        let sweep = function_body(source, "async fn sweep_once() -> SweepOutcome {");
+        assert!(
+            sweep.contains("recompute_dbnum_room_edges_for_debt_sweep"),
+            "sweep_once 必须接入方案 S 的定向优先执行体: {sweep}"
+        );
+        let body = function_body(
+            source,
+            "async fn recompute_dbnum_room_edges_for_debt_sweep(dbnum: u32) -> LibraryRoomRecomputeOutcome {",
+        );
+        let plan = body
+            .find("plan_debt_sweep_scope(&alignment, &swaps, &parked, &acked)")
+            .expect("先按共用准入纯函数判范围");
+        let targeted = body
+            .find("recompute_targeted_for_library(")
+            .expect("定向调用共享核心");
+        let stamp = body
+            .find("stamp_dbnum_room_generation(dbnum, &generation, \"定向\")")
+            .expect("定向成功后盖章");
+        let clear = body
+            .find("room_reverse::clear_consumed(dbnum, &used_parked)")
+            .expect("盖章后只清消费过的停放段");
+        let fallback = body
+            .find("TargetedRecomputeOutcome::FallbackToWholeLibrary")
+            .expect("定不了退整库分支");
+        assert!(
+            plan < targeted && targeted < stamp && stamp < clear && clear < fallback,
+            "准入 → 定向核心 → 盖章 → 只清消费过的停放段 → 定不了退整库，顺序不能乱: {body}"
+        );
+        assert!(
+            body[fallback..].contains("recompute_dbnum_room_edges_untracked(dbnum)"),
+            "FallbackToWholeLibrary 必须退整库兜底"
+        );
+        assert!(
+            !body.contains("room_reverse::clear("),
+            "定向路径不许整槽清停放物（并发新停进来的要留着）"
+        );
+    }
 
     fn entry(noun: &str, kind: ChangeKind, id: u32) -> LedgerEntry {
         LedgerEntry {
@@ -2899,7 +5218,10 @@ mod tests {
                 && dispatch.contains("parked,")
                 && dispatch.contains("stale_roots,")
                 && dispatch.contains("None =>")
-                && dispatch.matches("run_room_only_recompute(job, ").count() == 2,
+                && dispatch
+                    .matches("run_room_only_recompute(env, job, ")
+                    .count()
+                    == 2,
             "定向定不了（None）退整库；整库直接整库；点名的根（F3）随范围交给定向那一路: {dispatch}"
         );
         // H1（2026-09-19）：定向那一路拿的是本任务开工冻的那台（`task_rooms`）与准入链的终点代号；没冻出（`None`）
@@ -2949,11 +5271,23 @@ mod tests {
             1,
             "执行体里按段清只此一处"
         );
-        let targeted = function_body(worker, "async fn run_targeted_room_recompute(");
+        let targeted_wrapper = function_body(worker, "async fn run_targeted_room_recompute(");
+        assert!(
+            targeted_wrapper.contains("recompute_targeted_for_library(")
+                && targeted_wrapper.contains("Some(RoomRecomputeVerdict::Targeted(generation))")
+                && targeted_wrapper.contains("TargetedRecomputeOutcome::FallbackToWholeLibrary")
+                && targeted_wrapper.contains("settle_room_recompute_failures("),
+            "任务侧薄壳必须委托共享的 recompute_targeted_for_library 并保持失败/回退语义: {targeted_wrapper}"
+        );
+        let recompute_src = include_str!("room_recompute.rs");
+        let targeted = function_body(
+            recompute_src,
+            "pub(crate) async fn recompute_targeted_for_library(",
+        );
         // H1（2026-09-19）：定向路**不**新冻——用传进来的那台；入口先对准入链终点与它的代号，不等退整库。
         assert!(
             !targeted.contains("frozen_room_calculator()"),
-            "定向路复用本任务开工冻的计算器，不在收尾新冻「此刻这一代」: {targeted}"
+            "定向路复用调用方冻的计算器，不在收尾新冻「此刻这一代」: {targeted}"
         );
         let guard = targeted
             .find("if expected_generation != Some(rooms.resident_generation()) {")
@@ -2961,7 +5295,7 @@ mod tests {
         assert!(
             guard
                 < targeted
-                    .find("library_generation_roots(dbnum, target_sesno)")
+                    .find("window_root_plan::library_target_roots(dbnum, target_sesno)")
                     .expect("先枚举根清单"),
             "代号对不上在枚举根清单之前就退整库: {targeted}"
         );
@@ -2971,7 +5305,7 @@ mod tests {
         );
         // 停放（U3 b 档；F1 2026-09-19 改在反查完成就停）：折不出根的分类过关之后、`recompute_dbnum_room_edges(` 之前，
         // **不以结论为条件**——反查已经完整，本库算没算齐不改变别的库欠什么；此前等结论定为 `Targeted` 才停，`Failed`
-        // 一次就把 B 库的欠账连同证据（第一笔已删的成员边）一起丢了。树不就绪 / 反查读库失败 / 仍卡住的 `return None`
+        // 一次就把 B 库的欠账连同证据（第一笔已删的成员边）一起丢了。树不就绪 / 反查读库失败 / 仍卡住的回退
         // 都在它之前，反查说不了完整时到不了停放。
         let park = targeted
             .find("park_foreign_hits(")
@@ -2995,8 +5329,8 @@ mod tests {
             "只此一处停放"
         );
         assert!(
-            targeted.contains("Some(RoomRecomputeVerdict::Targeted(generation))"),
-            "定向的结论"
+            targeted.contains("TargetedRecomputeOutcome::Succeeded {"),
+            "定向成功结论"
         );
         assert!(
             !function_body(worker, "async fn run_room_only_recompute(")
@@ -3004,11 +5338,22 @@ mod tests {
             "整库那一路不停放：反查没跑、说不了别的库欠什么"
         );
         let enumerate = targeted
-            .find("library_generation_roots(dbnum, target_sesno)")
+            .find("window_root_plan::library_target_roots(dbnum, target_sesno)")
             .expect("先枚举 DbSet@T 的根清单（折根的靶子）");
         let lookup = targeted
-            .find("affected_roots(target.db(), store, dbnum, &swap.panels, &library_roots)")
+            .find("affected_roots(")
             .expect("自己那一段：反查命中的根");
+        let lookup_call: String = targeted[lookup..]
+            .split_once(".await")
+            .expect("反查是一句 await")
+            .0
+            .split_whitespace()
+            .collect();
+        assert_eq!(
+            lookup_call,
+            "affected_roots(target.db(),store,dbnum,&swap.panels,&library_roots,rooms.room_panels(),)",
+            "反查拿本段的面板变化、本库的根清单，剔的是这台计算器的房间面板（与重算同口径）: {targeted}"
+        );
         let parked = targeted
             .find("fold_parked(parked, &library_roots)")
             .expect("停放链：折成本库的根（U3 b 档）");
@@ -3044,7 +5389,7 @@ mod tests {
             .find("align_room_acks_along_chain(store, dbnum, &on_chain, &generation)")
             .expect("盖章时对齐链上的 ACK（F3）");
         let verdict_at = targeted
-            .find("Some(RoomRecomputeVerdict::Targeted(generation))")
+            .find("TargetedRecomputeOutcome::Succeeded {")
             .expect("定向的结论");
         assert!(
             stamped < aligned && aligned < verdict_at,
@@ -3097,23 +5442,25 @@ mod tests {
                 .find(marker)
                 .unwrap_or_else(|| panic!("{fallback}: {targeted}"));
             let rest = &targeted[at..];
-            let ret = rest.find("return None;").expect("退整库");
+            let ret = rest
+                .find("return TargetedRecomputeOutcome::FallbackToWholeLibrary {")
+                .expect("退整库");
             assert!(
                 ret < rest
                     .find("recompute_dbnum_room_edges(")
                     .unwrap_or(usize::MAX),
-                "{fallback} → 在重算之前就退整库（return None）: {rest}"
+                "{fallback} → 在重算之前就退整库（FallbackToWholeLibrary）: {rest}"
             );
         }
         assert!(
-            targeted.contains("settle_room_recompute_failures(")
+            targeted_wrapper.contains("settle_room_recompute_failures(")
                 && function_body(worker, "async fn run_room_only_recompute(")
                     .contains("settle_room_recompute_failures("),
             "算不出的根两路同一处置"
         );
         assert!(
             targeted.contains("let generation = rooms.resident_generation().to_string();")
-                && targeted.contains("Some(RoomRecomputeVerdict::Targeted(generation))"),
+                && targeted_wrapper.contains("Some(RoomRecomputeVerdict::Targeted(generation))"),
             "定向的结论带着重算那台计算器的代号: {targeted}"
         );
         let verdict = function_body(worker, "    fn library_generation(&self) -> Option<&str> {");
@@ -3364,9 +5711,7 @@ mod tests {
     #[test]
     fn window_hits_build_targeted_panel_delta_for_registered_and_removed_panels() {
         use crate::fast_model::room_model::{RoomPanelMap, RoomPanels};
-        use crate::fast_model::room_resident::{
-            ResidentForm, ResidentManifest, ResidentRoomModel,
-        };
+        use crate::fast_model::room_resident::{ResidentForm, ResidentManifest, ResidentRoomModel};
         use crate::fast_model::room_topology::RoomGroup;
         use std::sync::Arc;
 
@@ -3443,7 +5788,11 @@ mod tests {
     fn an_unchecked_library_keeps_its_previous_sesno_in_the_record() {
         let mut record = crate::fast_model::room_resident::RoomUpdateRecord {
             room_updated_at: "2026-10-15T22:00:00+08:00".into(),
-            room_dbnum_sesnos: std::collections::BTreeMap::from([(7997, 401), (8000, 77), (8210, 12)]),
+            room_dbnum_sesnos: std::collections::BTreeMap::from([
+                (7997, 401),
+                (8000, 77),
+                (8210, 12),
+            ]),
             generation: "g9".into(),
         };
         let previous = crate::fast_model::room_resident::RoomUpdateRecord {
@@ -3460,7 +5809,10 @@ mod tests {
             record.room_dbnum_sesnos[&8210], 0,
             "上一笔没有基线：写 0，不替它说看过最新"
         );
-        assert_eq!(record.room_dbnum_sesnos[&8000], 77, "看过的库照旧写当前水位");
+        assert_eq!(
+            record.room_dbnum_sesnos[&8000], 77,
+            "看过的库照旧写当前水位"
+        );
         assert_eq!(
             record.room_updated_at, "2026-10-15T22:00:00+08:00",
             "整体时间戳照旧推进"

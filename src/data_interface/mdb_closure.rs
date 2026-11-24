@@ -50,6 +50,9 @@ pub struct MdbDeclaration {
     pub access: std::collections::BTreeMap<u32, super::mdb_membership::DbAccess>,
     /// 读 SYS 时该让人看见的事（DBSET 展开问题、跳过的候选）。
     pub problems: Vec<String>,
+    /// CURD 里没能落成成员的声明数（`UnboundDeclaration::undecoded`）。非零 = `databases` 不是 MDB 的
+    /// 全部成员，见 `MdbMembership::declaration_complete`。
+    pub undecoded: usize,
 }
 
 impl MdbDeclaration {
@@ -163,6 +166,7 @@ pub fn reload_declaration(
         databases: read.databases,
         access: read.access,
         problems: read.problems,
+        undecoded: read.undecoded,
     }))
 }
 
@@ -189,6 +193,7 @@ pub fn seed_declaration(project: &str, mdb: &str, entries: &[(Option<&str>, u32,
         databases,
         access: Default::default(),
         problems: Vec::new(),
+        undecoded: 0,
     });
 }
 
@@ -612,7 +617,11 @@ impl ClosurePlan {
                 self.unresolved.len(),
                 self.unresolved
                     .iter()
-                    .map(|unresolved| format!("{}({} 库)", unresolved.code, unresolved.dbnums.len()))
+                    .map(|unresolved| format!(
+                        "{}({} 库)",
+                        unresolved.code,
+                        unresolved.dbnums.len()
+                    ))
                     .collect::<Vec<_>>()
                     .join("、")
             )
@@ -712,7 +721,7 @@ pub fn search_roots(db_option: &DbOption) -> Vec<PathBuf> {
 /// 先写的在前——顺序即优先级。
 ///
 /// 这里**只看字面、不碰文件系统**。根可能是掉线的 UNC：`path_identity` 走 `canonicalize`，
-/// 会在调用方线程上阻塞到 OS 自己放弃（2026-09-16 用现场服务器 `\\10.181.11.245\PDM` 实测 21 s），
+/// 会在调用方线程上阻塞到 OS 自己放弃（2026-09-16 用现场服务器 `\\<文件服务器>\<共享>` 实测 21 s），
 /// 把 [`scan_roots`] 每根独立线程 + 15 s 的上限整个绕过——启动、重扫、向导「看闭包」每个掉线根
 /// 都要多等一个 OS 超时，而且报出来的是 OS 的 error 53 而不是「扫描 15 s 未答」。
 /// 代价是联接 / 符号链接与它的目标、8.3 短名这类「字面不同、实为一处」的写法不再合并：
@@ -953,17 +962,28 @@ mod tests {
         assert_eq!(main.dbnums, vec![8000, 7999]);
         assert_eq!(identities(&main.db_dirs), identities(&[ams]));
 
-        let acp_project = plan.projects.iter().find(|p| p.codes == ["ACP"]).expect("ACP");
+        let acp_project = plan
+            .projects
+            .iter()
+            .find(|p| p.codes == ["ACP"])
+            .expect("ACP");
         assert_eq!(acp_project.name, "AvevaCatalogue");
         assert_eq!(acp_project.dbnums, vec![7001, 7009, 7015]);
         assert_eq!(identities(&acp_project.db_dirs), identities(&[acp]));
 
-        let scb_project = plan.projects.iter().find(|p| p.codes == ["SCB"]).expect("SCB");
+        let scb_project = plan
+            .projects
+            .iter()
+            .find(|p| p.codes == ["SCB"])
+            .expect("SCB");
         assert_eq!(scb_project.dbnums, vec![6003]);
         assert_eq!(identities(&scb_project.db_dirs), identities(&[scb]));
         assert!(plan.unresolved.is_empty());
         assert!(!plan.is_degraded());
-        assert_eq!(plan.project_names(), vec!["Marine", "AvevaCatalogue", "SCB"]);
+        assert_eq!(
+            plan.project_names(),
+            vec!["Marine", "AvevaCatalogue", "SCB"]
+        );
     }
 
     /// 定位器全空 → `unresolved = [{code: "ACP", dbnums: [...]}]`，原因点名找过的根，且不拒绝。
@@ -973,7 +993,11 @@ mod tests {
         fixture.dir("Main/mai000");
         let declaration = declaration(
             "unresolved-Main",
-            &[(Some("ACP"), 7001, "/A"), (Some("ACP"), 7002, "/B"), (Some("ZDJ"), 7600, "/Z")],
+            &[
+                (Some("ACP"), 7001, "/A"),
+                (Some("ACP"), 7002, "/B"),
+                (Some("ZDJ"), 7600, "/Z"),
+            ],
         );
         let scans = scan_roots(&[fixture.root.clone()], DEFAULT_ROOT_SCAN_TIMEOUT);
         let main = locate_project_folder(&scans, "Main");
@@ -984,8 +1008,16 @@ mod tests {
         assert_eq!(plan.unresolved[0].code, "ACP");
         assert_eq!(plan.unresolved[0].dbnums, vec![7001, 7002]);
         assert_eq!(plan.unresolved[0].names, vec!["/A", "/B"]);
-        assert!(plan.unresolved[0].reason.contains("acp000"), "{}", plan.unresolved[0].reason);
-        assert!(plan.unresolved[0].reason.contains(&fixture.root.display().to_string()));
+        assert!(
+            plan.unresolved[0].reason.contains("acp000"),
+            "{}",
+            plan.unresolved[0].reason
+        );
+        assert!(
+            plan.unresolved[0]
+                .reason
+                .contains(&fixture.root.display().to_string())
+        );
         assert!(plan.is_degraded());
         let watch = plan.watch_dir_plan();
         assert_eq!(watch.problems().len(), 2, "{:?}", watch.problems());
@@ -1003,14 +1035,21 @@ mod tests {
         let amx = fixture.dir("Marine/amx000");
         let declaration = declaration(
             "merge-Marine",
-            &[(None, 8000, "/D"), (Some("AMS"), 8001, "/E"), (Some("AMX"), 8002, "/F")],
+            &[
+                (None, 8000, "/D"),
+                (Some("AMS"), 8001, "/E"),
+                (Some("AMX"), 8002, "/F"),
+            ],
         );
         let scans = scan_roots(&[fixture.root.clone()], DEFAULT_ROOT_SCAN_TIMEOUT);
         let main = locate_project_folder(&scans, "Marine");
         let plan = ClosurePlan::build("Marine", "ALL", scans, main, Ok(declaration));
         assert_eq!(plan.projects.len(), 1, "{:?}", plan.projects);
         assert_eq!(plan.projects[0].dbnums, vec![8000, 8001, 8002]);
-        assert_eq!(identities(&plan.projects[0].db_dirs), identities(&[ams, amx]));
+        assert_eq!(
+            identities(&plan.projects[0].db_dirs),
+            identities(&[ams, amx])
+        );
         assert_eq!(plan.watch_dir_plan().dirs().len(), 2);
     }
 
@@ -1020,14 +1059,29 @@ mod tests {
         let fixture = Fixture::new("no-main");
         fixture.dir("AvevaCatalogue/acp000");
         seed_declaration("Ghost-no-main", "ALL", &[(Some("ACP"), 7001, "/A")]);
-        let plan = resolve(&[fixture.root.clone()], "Ghost-no-main", "ALL", DEFAULT_ROOT_SCAN_TIMEOUT);
+        let plan = resolve(
+            &[fixture.root.clone()],
+            "Ghost-no-main",
+            "ALL",
+            DEFAULT_ROOT_SCAN_TIMEOUT,
+        );
         assert!(plan.main.is_none());
-        assert!(plan.problems.iter().any(|p| p.contains("主项目 \"Ghost-no-main\"")), "{:?}", plan.problems);
+        assert!(
+            plan.problems
+                .iter()
+                .any(|p| p.contains("主项目 \"Ghost-no-main\"")),
+            "{:?}",
+            plan.problems
+        );
         assert_eq!(plan.projects.len(), 1);
         assert_eq!(plan.projects[0].codes, vec!["ACP"]);
         assert!(plan.is_degraded());
         let watch = plan.watch_dir_plan();
-        assert!(watch.problems().iter().any(|p| p.contains("Ghost-no-main")), "{:?}", watch.problems());
+        assert!(
+            watch.problems().iter().any(|p| p.contains("Ghost-no-main")),
+            "{:?}",
+            watch.problems()
+        );
     }
 
     /// ADR-085 D2：先读后换。SYST 落库后重读 SYS 失败（目录里压根没有 SYS）时，手里那份声明原样留着；
@@ -1039,11 +1093,18 @@ mod tests {
         let fixture = Fixture::new("reload-no-sys");
         let empty = fixture.dir("Marine/ams000");
 
-        let error = reload_declaration(&[empty], project, "ALL").expect_err("目录里没有 SYS，必须报错");
-        assert!(error.to_string().contains("/ALL"), "错误要点名是哪个 MDB：{error:#}");
+        let error =
+            reload_declaration(&[empty], project, "ALL").expect_err("目录里没有 SYS，必须报错");
+        assert!(
+            error.to_string().contains("/ALL"),
+            "错误要点名是哪个 MDB：{error:#}"
+        );
 
         let kept = cached_declaration(project, "ALL").expect("旧声明必须还在");
-        assert_eq!(kept.databases.iter().map(|db| db.dbnum).collect::<Vec<_>>(), [8000]);
+        assert_eq!(
+            kept.databases.iter().map(|db| db.dbnum).collect::<Vec<_>>(),
+            [8000]
+        );
         forget_declaration(project, "ALL");
     }
 
@@ -1053,7 +1114,12 @@ mod tests {
         let fixture = Fixture::new("main-by-code");
         let dir = fixture.dir("SomeFolder/qzx000");
         seed_declaration("qzx", "ALL", &[(None, 8000, "/D")]);
-        let plan = resolve(&[fixture.root.clone()], "qzx", "ALL", DEFAULT_ROOT_SCAN_TIMEOUT);
+        let plan = resolve(
+            &[fixture.root.clone()],
+            "qzx",
+            "ALL",
+            DEFAULT_ROOT_SCAN_TIMEOUT,
+        );
         let main = &plan.projects[plan.main.expect("按码定位到")];
         assert_eq!(identities(&main.db_dirs), identities(&[dir]));
         assert_eq!(main.name, "qzx");
@@ -1068,7 +1134,11 @@ mod tests {
         fixture.dir("Cat/acp000");
         let declaration = declaration(
             "banner-Marine",
-            &[(None, 8000, "/D"), (Some("ACP"), 7001, "/A"), (Some("SCB"), 6003, "/S")],
+            &[
+                (None, 8000, "/D"),
+                (Some("ACP"), 7001, "/A"),
+                (Some("SCB"), 6003, "/S"),
+            ],
         );
         let scans = scan_roots(&[fixture.root.clone()], DEFAULT_ROOT_SCAN_TIMEOUT);
         let main = locate_project_folder(&scans, "Marine");
@@ -1101,14 +1171,14 @@ mod tests {
             r"d:\aveva\projects\e3d3.1",
             r#""\\nas01\PDM""#,
             "//nas01/pdm/",
-            r"\\10.181.11.245\PDM\PDM000",
+            r"\\fileserver\PDM\PDM000",
         ]);
         assert_eq!(
             roots,
             vec![
                 PathBuf::from(r"D:\AVEVA\Projects\E3D3.1"),
                 PathBuf::from(r"\\nas01\PDM"),
-                PathBuf::from(r"\\10.181.11.245\PDM\PDM000"),
+                PathBuf::from(r"\\fileserver\PDM\PDM000"),
             ]
         );
     }
@@ -1225,6 +1295,9 @@ mod tests {
         assert!(Arc::ptr_eq(&plan, &cached), "命中的必须就是写进去的那份");
 
         option.project_name = "Other".to_string();
-        assert!(cached_plan_for(&option).is_none(), "key 不符不命中、也不现算");
+        assert!(
+            cached_plan_for(&option).is_none(),
+            "key 不符不命中、也不现算"
+        );
     }
 }

@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "agent_version": "0.1.5",
+  "root": "D:\\AVEVA\\Projects\\E3D3.1",
+  "projects": [
+    { "name": "AvevaMarineSample", "code": "AMS" },
+    { "name": "AvevaPlantSample", "code": "APS" },
+    { "name": "示例 工程", "code": "TES" }
+  ]
+}

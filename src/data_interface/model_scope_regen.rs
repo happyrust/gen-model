@@ -189,7 +189,7 @@ const TIME_COLUMNS: &str = "IF started_at = NONE THEN NONE ELSE type::string(sta
      AS started_at, \
      IF updated_at = NONE THEN NONE ELSE type::string(updated_at) END AS updated_at";
 
-pub(crate) async fn load_all_on(db: &Surreal<Any>) -> anyhow::Result<Vec<PendingScope>> {
+pub async fn load_all_on(db: &Surreal<Any>) -> anyhow::Result<Vec<PendingScope>> {
     let mut response = db
         .query(format!(
             "SELECT refno, dbnum, run_id, root_count, failures, last_error, {TIME_COLUMNS} \
@@ -357,7 +357,7 @@ async fn finish_when_durable(run: ScopeRun, roots: Vec<RefNo>) {
 
 /// 「清理模型」显式清掉 `requested` 之后：被它覆盖的留痕（同一节点，或祖先链上有它）一并撤掉——用户要
 /// 这片范围没有模型，续跑不能把它生成回来。正在跑的那一轮不动，由它自己收口。
-pub(crate) async fn discard_covered_by(requested: RefnoEnum, tree: Arc<DirectTreeService>) {
+pub async fn discard_covered_by(requested: RefnoEnum, tree: Arc<DirectTreeService>) {
     let candidates = registry()
         .values()
         .filter(|scope| !scope.in_flight)
@@ -406,7 +406,7 @@ pub(crate) async fn discard_covered_by(requested: RefnoEnum, tree: Arc<DirectTre
 }
 
 /// 读回的行进登记表；本进程已有一轮认领了同一范围的，以它为准。
-fn install_loaded(rows: Vec<PendingScope>) {
+pub fn install_loaded(rows: Vec<PendingScope>) {
     let mut registry = registry();
     for row in rows {
         registry.entry(row.refno.clone()).or_insert(PendingScope {

@@ -20,9 +20,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
+use aios_core::options::DbOption;
 use chrono::Local;
 use futures::FutureExt;
 use serde::Serialize;
+use surrealdb::{Surreal, engine::any::Any};
 
 use crate::data_interface::batch_scheduler::{BatchScheduler, DispatchOutcome, FrozenBatch};
 use crate::data_interface::manual_update::{
@@ -141,6 +143,13 @@ pub(crate) fn active_data_window() -> Option<(u32, i32)> {
         .ok()
 }
 
+/// 当前数据任务的任务号；任务之外是 `None`。入库进度的采样器按它把数抄进哪一行（`ingest_progress`）。
+pub(crate) fn active_task_id() -> Option<String> {
+    ACTIVE_DATA_TASK
+        .try_with(|context| context.task_id.clone())
+        .ok()
+}
+
 /// Exact source generation captured for the active task. Model
 /// generation uses this instead of reopening the latest session independently.
 pub(crate) fn active_frozen_source()
@@ -245,6 +254,33 @@ fn stage_label(stage: &str) -> &str {
 /// 稳态 DESI 直写并发（D10-B），`apply_one` 的 `finalize_attempt` 与提交后空间
 /// 收敛必须改在这把锁下一次一个。
 pub(crate) static DATA_COMMIT_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// 按库的「任务在飞」锁：`execute_frozen_batch` 从写入标记到收尾一直攥着它。
+///
+/// 生成锁只在单次发布调用里持有，任务两次发布之间（等 durable、算房间、收尾那一笔）是空的；整库模型
+/// 清理（`fast_delete::wipe_dbnum_model_face`）再试这一把，拿不到就回 busy，不切进任务中间。按需删除
+/// 不碰它，仍只按单次发布调用排队；升级清库只在任务自己的重建阶段里跑（锁在调用方手里），也不碰它。
+static DBNUM_TASK_LOCKS: std::sync::OnceLock<dashmap::DashMap<u32, Arc<tokio::sync::Mutex<()>>>> =
+    std::sync::OnceLock::new();
+
+fn dbnum_task_lock(dbnum: u32) -> Arc<tokio::sync::Mutex<()>> {
+    DBNUM_TASK_LOCKS
+        .get_or_init(dashmap::DashMap::new)
+        .entry(dbnum)
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+pub(crate) async fn lock_dbnum_task(dbnum: u32) -> tokio::sync::OwnedMutexGuard<()> {
+    dbnum_task_lock(dbnum).lock_owned().await
+}
+
+/// 拿不到就立刻返回，不等。整库模型清理用它：有任务在飞就 409，一行不删。
+pub(crate) fn try_lock_dbnum_task(
+    dbnum: u32,
+) -> Result<tokio::sync::OwnedMutexGuard<()>, tokio::sync::TryLockError> {
+    dbnum_task_lock(dbnum).try_lock_owned()
+}
 
 /// 配置的会话预算（`AIOS_INCREMENT_WINDOW_MAX_SESSIONS`，缺省 / 0 = 整段一次应用）。
 ///
@@ -409,11 +445,75 @@ pub fn idle_round_panic_snapshot() -> Option<serde_json::Value> {
     }))
 }
 
+/// 一个库为什么停了自动重跑。**停法只有一套**——记进 [`BatchFailureLedger`]、挂本库的阶段阻断、重扫与稳态补偿
+/// 都不再排它——这里只记是哪一种原因把它送进来的，好让人知道该修什么、用哪条路解除。三种原因谁先到谁算。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParkCause {
+    /// 数据窗口没收口（或带数据窗口的任务没跑到数据步）。
+    DataBatch,
+    /// `ModelOnly` 失败，而且没有一根还会按退避重试：失败的根都已判死（同错连败
+    /// `model_root_ledger::DEAD_ROOT_STREAK` 次），或败在没有逐根的账可托付的地方（冻结重扫、规划、收尾那一笔）。
+    /// 见 [`data_failure_booking`]。
+    ModelOnly,
+    /// 整库重排（起点 0 的 `ModelOnly`）连着失败到了 `options::model_whole_library_retry_limit`（缺省 3）。
+    /// 败在还会重试的根上本来不停跑，但这种库每次重试都把全库重算一遍，所以另设这道次数上限
+    /// （[`note_whole_library_failure`] / [`capped_booking`]）。
+    WholeLibraryRetryLimit,
+}
+
+impl ParkCause {
+    /// `/health.batch_failures.<dbnum>.cause` 与失败日志 `park_cause` 用的那个词。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DataBatch => "data_batch",
+            Self::ModelOnly => "model_only",
+            Self::WholeLibraryRetryLimit => "whole_library_retry_limit",
+        }
+    }
+
+    /// 怎么解除。三种原因清的都是同一本账，「人工」那一条现在也是同一条：`POST /api/v1/update/execute` 是通用的
+    /// 「再试一次」（2026-11-12）。数据窗口失败的库还有窗口可跑，它清账并重跑窗口；模型侧停下来的库数据多半已经
+    /// 追平——它在「已是最新」早退之前同样清账、清失败根的退避（`manual_update::release_model_retry`），模型补算随
+    /// 这次执行重新排队（`startup_reconcile::reconcile_model_catch_up`）。此前那条早退在清账之前，模型侧停下来的库
+    /// 人工执行解不开，只能整库重排；整库重排（`model_full_rebuild_enabled` 缺省开着）仍然可用——它从头重算全库，
+    /// 排的任务不过 park 那道闸，成了就清账。
+    pub fn unblock(self) -> [&'static str; 3] {
+        match self {
+            Self::DataBatch => [
+                "文件长出新会话（右端 sesno 前进）",
+                "POST /api/v1/update/execute（显式重试，立即清零）",
+                "重启进程（账本在进程内）",
+            ],
+            Self::ModelOnly | Self::WholeLibraryRetryLimit => [
+                "修好原因后 POST /api/v1/update/execute（显式重试：清账、清失败根的退避，模型补算立即重排，从头再数；不成仍会停下。要把全库从头重算一遍用 POST /api/v1/dbnums/{dbnum}/model/rebuild）",
+                "文件长出新会话（右端 sesno 前进；旧账作废，从头再数）",
+                "重启进程（账本在进程内；启动核对会再排，从头再数）",
+            ],
+        }
+    }
+
+    /// 测试用：往进程全局的失败账里直接记一笔这种原因的失败（生产路径是 `note_batch_failure`，它还要写日志）。
+    /// 写成带缩进的关联函数而不是顶格的 `#[cfg(test)]` 自由函数：本文件有源码钉按第一个顶格的
+    /// `#[cfg(test)]` 切「生产代码」。
+    #[cfg(test)]
+    pub(crate) fn record_for_tests(self, dbnum: u32, end_sesno: i32, reason: &str) -> u32 {
+        batch_failure_ledger().record_caused(
+            dbnum,
+            end_sesno,
+            reason,
+            "2026-11-12T05:30:00+08:00",
+            self,
+        )
+    }
+}
+
 /// 数据批次连续失败账本里的一个 dbnum。
 #[derive(Debug, Clone)]
 struct BatchFailureEntry {
     /// 连续失败次数（成功 / 右端前进 / 人工执行清零）。
     streak: u32,
+    /// 最近一次失败是哪一种原因记进来的。
+    cause: ParkCause,
     /// 连败期间观察到的窗口右端。右端前进 = 有人保存了新会话，旧账作废。
     end_sesno: i32,
     last_reason: String,
@@ -433,9 +533,40 @@ impl BatchFailureEntry {
     }
 }
 
+/// 整库重排连败账里的一个 dbnum（[`BatchFailureLedger::whole_library`]）：还没到停跑那一步的计数。
+#[derive(Debug, Clone)]
+struct WholeLibraryRetryEntry {
+    /// 同右端连着失败了几次整库重排（成了 / 右端前进 / 清账归零）。
+    failed_runs: u32,
+    /// 记这一次时生效的上限（`0` = 不限）。存下来是为了 `/health` 摆得出「第几次 / 上限」而不必再读配置。
+    limit: usize,
+    end_sesno: i32,
+    last_reason: String,
+    first_at: String,
+    last_at: String,
+}
+
+/// 记完一次整库重排失败之后的结果（[`note_whole_library_failure`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WholeLibraryRun {
+    /// 同右端连续第几次。
+    pub failed_runs: u32,
+    /// 上限（`options::model_whole_library_retry_limit`）；`0` = 不限。
+    pub limit: usize,
+}
+
+impl WholeLibraryRun {
+    /// 到没到上限。`limit == 0` 永远不到。
+    pub(crate) fn capped(&self) -> bool {
+        self.limit > 0 && self.failed_runs as usize >= self.limit
+    }
+}
+
 /// 重扫问「这个库还自动重跑吗」时的回答。
 pub(crate) struct ParkedVerdict {
     pub streak: u32,
+    /// 为什么停的（[`ParkCause`]）。
+    pub cause: ParkCause,
     /// 本轮是不是这次 park 的**第一次**报出。只有它为真时才该落盘，见
     /// [`BatchFailureEntry::park_announced`]。
     pub first_notice: bool,
@@ -447,23 +578,43 @@ pub(crate) struct ParkedVerdict {
 
 /// 数据批次失败账本（进程内，dbnum → 失败详情）。
 ///
-/// 批次失败后 `mark_failed` 只把当前 epoch 拉 Blocked，而周期对账重扫
+/// 批次失败后 `mark_failed` 只给当前 epoch 挂一条阻断（只挡肇事库，ADR-094 D1），而周期对账重扫
 /// （`AIOS_WATCH_RECONCILE_SECS`，默认 300s）会装新 epoch，把水位没动的库重新入队。
 /// 数据批次不自动重试：同一 dbnum 在窗口右端没有前进时，第一次失败
 /// （[`DATA_BATCH_PARK_AFTER`]）就停，失败原因写入 `logs/batch-failures-*.jsonl`。
 /// 重扫侧不再自动入队（park），改记 manifest blocker，让阶段可见地不就绪。
 /// 复活：文件长出新会话（右端前进，[`Self::parked_streak`] 顺带清账）或人工执行
-/// （POST /update/execute → [`reset_batch_failure`]）。成功一次即清零。重启即清零。
+/// （POST /update/execute：有窗口可跑的库 → [`reset_batch_failure`]；数据已是最新的库 →
+/// [`release_batch_failure`]，2026-11-12 起）。成功一次即清零。重启即清零。
+///
+/// 账里另有一栏 [`Self::whole_library`]：整库重排（起点 0 的 `ModelOnly`）败在还会重试的根上时**不** park，
+/// 只在这一栏记次数；连着记到上限才转成上面那种 park（原因记 [`ParkCause::WholeLibraryRetryLimit`]）。两栏同生共死：
+/// 清账（成功、人工执行）与右端前进都一起清——停法、解除都只有一套。
 ///
 /// [`DATA_BATCH_PARK_AFTER`]: DATA_BATCH_PARK_AFTER
 #[derive(Default)]
 struct BatchFailureLedger {
     entries: std::collections::HashMap<u32, BatchFailureEntry>,
+    /// 整库重排连败的次数（没到上限、还没 park 的那一段）。
+    whole_library: std::collections::HashMap<u32, WholeLibraryRetryEntry>,
 }
 
 impl BatchFailureLedger {
     /// 记一次失败，返回该 dbnum 连续第几次。右端比上次前进的按新一轮从 1 数起。
+    #[cfg(test)]
     fn record(&mut self, dbnum: u32, end_sesno: i32, reason: &str, now: &str) -> u32 {
+        self.record_caused(dbnum, end_sesno, reason, now, ParkCause::DataBatch)
+    }
+
+    /// [`Self::record`] 的本体，带上这次是哪种原因。
+    fn record_caused(
+        &mut self,
+        dbnum: u32,
+        end_sesno: i32,
+        reason: &str,
+        now: &str,
+        cause: ParkCause,
+    ) -> u32 {
         let entry = self
             .entries
             .entry(dbnum)
@@ -478,6 +629,7 @@ impl BatchFailureLedger {
             })
             .or_insert_with(|| BatchFailureEntry {
                 streak: 0,
+                cause,
                 end_sesno,
                 last_reason: String::new(),
                 first_at: now.to_string(),
@@ -485,14 +637,54 @@ impl BatchFailureLedger {
                 park_announced: false,
             });
         entry.streak += 1;
+        entry.cause = cause;
         entry.end_sesno = end_sesno;
         entry.last_reason = reason.to_string();
         entry.last_at = now.to_string();
         entry.streak
     }
 
+    /// 记一次整库重排失败（败在还会重试的根上、没 park 的那种），返回同右端连续第几次。
+    /// 右端比上次前进的按新一轮从 1 数起——与 [`Self::record_caused`] 同一条规矩。
+    fn record_whole_library_failure(
+        &mut self,
+        dbnum: u32,
+        end_sesno: i32,
+        reason: &str,
+        now: &str,
+        limit: usize,
+    ) -> WholeLibraryRun {
+        let entry = self
+            .whole_library
+            .entry(dbnum)
+            .and_modify(|entry| {
+                if end_sesno > entry.end_sesno {
+                    entry.failed_runs = 0;
+                    entry.first_at = now.to_string();
+                }
+            })
+            .or_insert_with(|| WholeLibraryRetryEntry {
+                failed_runs: 0,
+                limit,
+                end_sesno,
+                last_reason: String::new(),
+                first_at: now.to_string(),
+                last_at: now.to_string(),
+            });
+        entry.failed_runs += 1;
+        entry.limit = limit;
+        entry.end_sesno = end_sesno;
+        entry.last_reason = reason.to_string();
+        entry.last_at = now.to_string();
+        WholeLibraryRun {
+            failed_runs: entry.failed_runs,
+            limit,
+        }
+    }
+
     fn clear(&mut self, dbnum: u32) {
         self.entries.remove(&dbnum);
+        self.whole_library.remove(&dbnum);
     }
 
     /// 该 dbnum 在这个观察右端下是否已停跑自动重试。
@@ -503,7 +695,7 @@ impl BatchFailureLedger {
     fn parked_streak(&mut self, dbnum: u32, file_latest_sesno: i32) -> Option<ParkedVerdict> {
         let entry = self.entries.get_mut(&dbnum)?;
         if file_latest_sesno > entry.end_sesno {
-            self.entries.remove(&dbnum);
+            self.clear(dbnum);
             return None;
         }
         if !entry.parked() {
@@ -512,10 +704,25 @@ impl BatchFailureLedger {
         let first_notice = !std::mem::replace(&mut entry.park_announced, true);
         Some(ParkedVerdict {
             streak: entry.streak,
+            cause: entry.cause,
             first_notice,
             end_sesno: entry.end_sesno,
             last_reason: entry.last_reason.clone(),
             first_at: entry.first_at.clone(),
+            last_at: entry.last_at.clone(),
+        })
+    }
+
+    /// [`Self::parked_streak`] 的只读形态：同一条规矩（文件右端前进了的旧账不算停），但不清账、
+    /// 不动「首次告知」。账上有这个库就回这一页。
+    fn peek(&self, dbnum: u32, file_latest_sesno: i32) -> Option<BatchFailurePeek> {
+        let entry = self.entries.get(&dbnum)?;
+        Some(BatchFailurePeek {
+            parked: file_latest_sesno <= entry.end_sesno && entry.parked(),
+            streak: entry.streak,
+            cause: entry.cause,
+            end_sesno: entry.end_sesno,
+            last_reason: entry.last_reason.clone(),
             last_at: entry.last_at.clone(),
         })
     }
@@ -540,46 +747,149 @@ pub(crate) fn batch_failure_parked(dbnum: u32, file_latest_sesno: i32) -> Option
     batch_failure_ledger().parked_streak(dbnum, file_latest_sesno)
 }
 
+/// 失败账上一个库的那一页，只读地看（[`peek_batch_failure`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BatchFailurePeek {
+    /// 按巡检的规矩算，此刻是不是已停自动重跑（失败之后文件又有新会话的不算）。
+    pub parked: bool,
+    pub streak: u32,
+    pub cause: ParkCause,
+    pub end_sesno: i32,
+    pub last_reason: String,
+    pub last_at: String,
+}
+
+/// [`batch_failure_parked`] 的只读窥视（Spec 041 的生成预检与节点入库接口用）：判法相同，账与「首次告知」
+/// 都不动——预检每点一次节点就问一次，不能替巡检把账清了、把那句「不再自动重跑」先报掉。
+pub(crate) fn peek_batch_failure(dbnum: u32, file_latest_sesno: i32) -> Option<BatchFailurePeek> {
+    batch_failure_ledger().peek(dbnum, file_latest_sesno)
+}
+
 /// 人工执行是显式的重试指令：清掉该库的连败账，park 立即解除。
 pub(crate) fn reset_batch_failure(dbnum: u32) {
     batch_failure_ledger().clear(dbnum);
 }
 
-/// `/health` 用：从没失败过是 `null`，否则逐 dbnum 一本账。
-pub fn batch_failure_snapshot() -> Option<serde_json::Value> {
-    let ledger = batch_failure_ledger();
-    if ledger.entries.is_empty() {
-        return None;
-    }
-    Some(serde_json::Value::Object(
-        ledger
-            .entries
-            .iter()
-            .map(|(dbnum, entry)| {
-                (
-                    dbnum.to_string(),
-                    serde_json::json!({
-                        "streak": entry.streak,
-                        "parked": entry.parked(),
-                        "end_sesno": entry.end_sesno,
-                        "reason": entry.last_reason,
-                        "first_at": entry.first_at,
-                        "last_at": entry.last_at,
-                    }),
-                )
-            })
-            .collect(),
-    ))
+/// [`release_batch_failure`] 清掉的那一页：清之前账上记着什么。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReleasedBatchFailure {
+    /// 失败账上有这个库时，它是哪种原因记进来的；只有整库重排的次数在数时为 `None`。
+    pub cause: Option<ParkCause>,
+    /// 同右端连续失败几次（失败账上没有它为 0）。
+    pub streak: u32,
+    /// 清之前是不是已经停了自动重跑。
+    pub parked: bool,
+    /// 整库重排连败几次（没有在数为 0）。
+    pub whole_library_failed_runs: u32,
 }
 
-/// 这次批次终态要不要把当前 epoch 的数据阶段标记失败（`mark_failed` → Blocked）。
+/// [`reset_batch_failure`] 的带回执形态：清掉该库的连败账与整库重排的次数，并说清之前账上有什么；
+/// 两栏都没有它时什么都不做、回 `None`。
+///
+/// 给「数据已是最新」的库用（`manual_update::release_model_retry`，2026-11-12）：模型侧停下来的库数据多半已经
+/// 追平，人工执行此前在「已是最新」那里早退、清不到账——现在人工执行是通用的「再试一次」，早退之前先过这里。
+/// 有数据窗口可跑的库照旧走 [`reset_batch_failure`]（不需要回执：它的批次自己会出现在入队回执里）。
+pub(crate) fn release_batch_failure(dbnum: u32) -> Option<ReleasedBatchFailure> {
+    let mut ledger = batch_failure_ledger();
+    let entry = ledger
+        .entries
+        .get(&dbnum)
+        .map(|entry| (entry.cause, entry.streak, entry.parked()));
+    let whole_library_failed_runs = ledger
+        .whole_library
+        .get(&dbnum)
+        .map(|entry| entry.failed_runs);
+    if entry.is_none() && whole_library_failed_runs.is_none() {
+        return None;
+    }
+    ledger.clear(dbnum);
+    Some(ReleasedBatchFailure {
+        cause: entry.map(|(cause, _, _)| cause),
+        streak: entry.map_or(0, |(_, streak, _)| streak),
+        parked: entry.is_some_and(|(_, _, parked)| parked),
+        whole_library_failed_runs: whole_library_failed_runs.unwrap_or(0),
+    })
+}
+
+/// `/health` 用：从没失败过是 `null`，否则逐 dbnum 一本账。
+pub fn batch_failure_snapshot() -> Option<serde_json::Value> {
+    batch_failure_ledger().failure_snapshot()
+}
+
+/// `/health.whole_library_retries` 用：整库重排连败的次数，逐 dbnum 一项；没有就是 `null`。
+///
+/// 与 [`batch_failure_snapshot`] 分两格：那一格里的每一项都是「已经停了」的库（面板按它列失败），
+/// 这一格是「还在自动重试、第几次了」——`capped` 为真的那些同时也在那一格里。
+pub fn whole_library_retry_snapshot() -> Option<serde_json::Value> {
+    batch_failure_ledger().whole_library_snapshot()
+}
+
+impl BatchFailureLedger {
+    fn failure_snapshot(&self) -> Option<serde_json::Value> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        Some(serde_json::Value::Object(
+            self.entries
+                .iter()
+                .map(|(dbnum, entry)| {
+                    (
+                        dbnum.to_string(),
+                        serde_json::json!({
+                            "streak": entry.streak,
+                            "parked": entry.parked(),
+                            "cause": entry.cause.as_str(),
+                            "unblock": entry.cause.unblock(),
+                            "end_sesno": entry.end_sesno,
+                            "reason": entry.last_reason,
+                            "first_at": entry.first_at,
+                            "last_at": entry.last_at,
+                        }),
+                    )
+                })
+                .collect(),
+        ))
+    }
+
+    fn whole_library_snapshot(&self) -> Option<serde_json::Value> {
+        if self.whole_library.is_empty() {
+            return None;
+        }
+        Some(serde_json::Value::Object(
+            self.whole_library
+                .iter()
+                .map(|(dbnum, entry)| {
+                    let run = WholeLibraryRun {
+                        failed_runs: entry.failed_runs,
+                        limit: entry.limit,
+                    };
+                    (
+                        dbnum.to_string(),
+                        serde_json::json!({
+                            "failed_runs": entry.failed_runs,
+                            "limit": entry.limit,
+                            "capped": run.capped(),
+                            "end_sesno": entry.end_sesno,
+                            "reason": entry.last_reason,
+                            "first_at": entry.first_at,
+                            "last_at": entry.last_at,
+                        }),
+                    )
+                })
+                .collect(),
+        ))
+    }
+}
+
+/// 这次批次终态要不要给当前 epoch 的数据阶段挂失败阻断（`mark_failed`，阻断只挡本库：
+/// [`data_batch_failure_blocker`]）并记一次数据批次连败。
 ///
 /// 判据是**数据窗口本身**，不是任务终态标签：`Partial` 的定义是「有成功也有失败」，
 /// 数据批次 Failed + 某个交付单元成功同样折成 Partial——那种 Partial 数据没收口，
 /// 必须照旧阻断。反过来，数据 Applied 而模型/副作用失败的 Partial，失败都已落在
 /// 进程内的生成根账本里（按根退避重试、同错连败判死，`model_sesno` 不盖），
-/// 再把数据阶段拉 Blocked 只会让同阶段其余库连坐一个对账周期，数据侧却没有任何
-/// 要重放的东西。
+/// 再给它挂数据阶段阻断只会让这个库按数据失败停跑、`data_ready` 一直为假，数据侧却
+/// 没有任何要重放的东西。
 ///
 /// - `Some(Failed)`：水位没推进，阻断。
 /// - `Some(Applied | Skipped)`：数据侧已收口 / 有意跳过（异常由入队与冻结点
@@ -593,20 +903,173 @@ fn batch_failure_blocks_data_phase(state: TaskState, batch_status: Option<BatchS
     }
 }
 
+/// 一个任务落终态之后，数据批次连败账（park 的判据，[`BatchFailureLedger`]）怎么动。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DataFailureBooking {
+    /// 数据窗口没收口：挂数据阶段阻断、记一次连败（[`DATA_BATCH_PARK_AFTER`] 次即 park）。
+    Record,
+    /// `ModelOnly` 败在还会重试的根上：不挂阻断、不记连败，也不清账——它没碰数据窗口，这个库若还挂着
+    /// 更早的数据批次失败，那笔账并没有因此解决。
+    Untouched,
+    /// 数据窗口收口了（或任务整个成了）：连败账清零。
+    Clear,
+}
+
+/// [`DataFailureBooking`] 的判据（GitHub #72 / ADR-090 D1：模型根失败按根退避重试，**不** park）。
+///
+/// `ModelOnly` 没有数据窗口，回执恒 `batch: None`。只按 [`batch_failure_blocks_data_phase`] 判的话，
+/// 它那格「没跑到数据步，保守阻断」会把「模型半边跑了、有根没生成成」也接走：一根失败，整库记进数据批次
+/// 连败账、第一次就 park，稳态补偿（`startup_reconcile::reconcile_model_catch_up`）从此被 park 那道闸挡住
+/// ——失败根的退避到了期也没人重排，同错连败判死（ISSUE-029）永远数不到，模型水位停在原地直到有新会话
+/// 或人工执行。2026-11-07 的 `model/rebuild` 注入一根失败就是这样停住的。
+///
+/// 所以 `ModelOnly` 另看 `retriable_root_failures`（[`retriable_root_failures`]）：本任务没生成成、
+/// 且生成根账本上**还在赶**的根数。只要有一根，重试节奏就有人管——它的退避没到期，稳态补偿不排；到期了
+/// 排一条，再败退避翻倍，同错连败到线判死——数据账原样不动。
+///
+/// 一根都没有时照旧走保守那一格，两种情形：
+/// - 没有逐根的账可托付的失败：冻结重扫、规划、前置动作、收尾那一笔（单元清单为空或全成）；
+/// - 失败的根都已判死。判死的根不在「还在赶」里、也不退避，而它只要还落在这一窗里，下一条 `ModelOnly`
+///   照样重算它、照样失败——不停跑的话稳态补偿每个对账周期空转一遍。判死就是「重试多少次都一样」的
+///   终态：停下来，等新会话或人工执行。
+fn data_failure_booking(
+    intent: crate::data_interface::batch_queue::BatchIntent,
+    state: TaskState,
+    batch_status: Option<BatchStatus>,
+    retriable_root_failures: usize,
+) -> DataFailureBooking {
+    if !matches!(state, TaskState::Failed | TaskState::Partial) {
+        return DataFailureBooking::Clear;
+    }
+    if intent == crate::data_interface::batch_queue::BatchIntent::ModelOnly
+        && batch_status.is_none()
+        && retriable_root_failures > 0
+    {
+        return DataFailureBooking::Untouched;
+    }
+    if batch_failure_blocks_data_phase(state, batch_status) {
+        DataFailureBooking::Record
+    } else {
+        DataFailureBooking::Clear
+    }
+}
+
+/// 单元清单里没生成成、且生成根账本上还在赶的根数（[`data_failure_booking`] 的输入）。
+///
+/// 「还在赶」= 账本上是 `Failed`：生成报错、刷盘放弃都在任务里记过一次，退避中没重算的原样留着，
+/// 它们都带着 `retry_at`，到期由稳态补偿重排。判死的（`Refused`）、账本上没有的（根号解析不出来，
+/// `mark_generation_failed` 只记日志）不算——没有人会按退避再试它们。
+fn retriable_root_failures(units: &[ModelUnitResult]) -> usize {
+    use crate::data_interface::model_root_ledger as ledger;
+    units
+        .iter()
+        .filter(|unit| unit.status != UnitGenStatus::Generated)
+        .filter(|unit| {
+            ledger::parse_root(&unit.root_refno)
+                .and_then(|root| ledger::entry(unit.dbnum, root))
+                .is_some_and(|entry| entry.is_chasing())
+        })
+        .count()
+}
+
+/// 整库重排的次数上限，接在 [`data_failure_booking`] 后面（2026-11-11，用户定「连续几次失败后停下等人」）。
+///
+/// 模型水位从没盖过的库，稳态补偿每次重排都是整库（起点 0）。这种任务败在还会重试的根上时判 `Untouched`
+/// ——不停跑、按根退避重试——于是每等完一段退避就把整个库再算一遍（7997 一遍约 8 分钟）。`run` 是这次失败记账
+/// 之后的结果（[`note_whole_library_failure`]，只在「整库重排 + `Untouched`」时才有）：到了上限就改判 `Record`，
+/// 原因记 [`ParkCause::WholeLibraryRetryLimit`]，走的还是数据批次失败那一套停法；没到上限、不是整库重排的，原样不动。
+///
+/// 与「失败的根全部判死后停」（[`ParkCause::ModelOnly`]）是同一套停法的两种原因，谁先到谁算：缺省上限 3 比判死线
+/// （同错连败 5 次）小，所以从没盖过水位的库上先到的是这一条；盖过水位的库重试只重算欠账的根，不是整库重排，
+/// 不数这一条，仍由判死线管。
+///
+/// 第二格是 `Record` 时该记的原因；别的去向用不到它。
+fn capped_booking(
+    booking: DataFailureBooking,
+    intent: crate::data_interface::batch_queue::BatchIntent,
+    run: Option<&WholeLibraryRun>,
+) -> (DataFailureBooking, ParkCause) {
+    if booking == DataFailureBooking::Untouched && run.is_some_and(WholeLibraryRun::capped) {
+        return (
+            DataFailureBooking::Record,
+            ParkCause::WholeLibraryRetryLimit,
+        );
+    }
+    let cause = if intent == crate::data_interface::batch_queue::BatchIntent::ModelOnly {
+        ParkCause::ModelOnly
+    } else {
+        ParkCause::DataBatch
+    };
+    (booking, cause)
+}
+
+/// 整库重排到上限时记进失败账的那句话：是什么、为什么停、最近一次败在哪、怎么解除。
+/// 这句话会出现在 `/health.batch_failures.<dbnum>.reason`、阶段阻断与 `logs/batch-failures-*.jsonl` 里。
+/// 「最近一次败在哪」由 [`ledger_failure_sentence`] 给：哪几个根、各自的错误原话（GitHub #154）。
+fn whole_library_cap_message(dbnum: u32, run: WholeLibraryRun, last_failure: &str) -> String {
+    format!(
+        "dbnum={dbnum} 整库模型重排已连续失败 {} 次，到上限（{}，配置 model_whole_library_retry_limit），不再自动重排：\
+         这个库的模型水位从没盖过，每次重试都要把全库重算一遍。最近一次：{last_failure}。\
+         解除：修好原因后 POST /api/v1/update/execute（再试一次，从头再数）或 POST /api/v1/dbnums/{dbnum}/model/rebuild\
+         （人工整库重排，成了账就清）；保存新会话或重启服务也会从头再数",
+        run.failed_runs, run.limit
+    )
+}
+
+/// 记一次整库重排失败（败在还会重试的根上的那种），回这是同右端连续第几次、上限是多少。
+/// 上限读 `options::model_whole_library_retry_limit`（缺省 3，0 = 不限）。
+fn note_whole_library_failure(dbnum: u32, end_sesno: i32, reason: &str) -> WholeLibraryRun {
+    note_whole_library_failure_with_limit(
+        dbnum,
+        end_sesno,
+        reason,
+        crate::options::model_whole_library_retry_limit(),
+    )
+}
+
+/// [`note_whole_library_failure`] 的本体；上限明给，单测不必碰配置。
+fn note_whole_library_failure_with_limit(
+    dbnum: u32,
+    end_sesno: i32,
+    reason: &str,
+    limit: usize,
+) -> WholeLibraryRun {
+    batch_failure_ledger().record_whole_library_failure(
+        dbnum,
+        end_sesno,
+        reason,
+        &Local::now().to_rfc3339(),
+        limit,
+    )
+}
+
 /// 记一次数据侧失败。第一次就停自动重跑，并写到控制台。
 ///
 /// 停跑是有代价的（该库的水位差在下一个新会话或人工执行之前不再有人追），
 /// 所以必须在控制台与 `/health` 都看得见。持久那份是 `logs/batch-failures-*.jsonl`
 /// （`batch_failure_log`），它带着这里返回的次数；`parked` 与 `auto_retry_left` 按
 /// [`DATA_BATCH_PARK_AFTER`] 填。永久的 `window_block` 终态行随 `staging/attempts.rs` 一起退了
-/// （ADR-072 D5）。
-async fn note_batch_failure(dbnum: u32, end_sesno: i32, reason: &str) -> u32 {
-    let streak =
-        batch_failure_ledger().record(dbnum, end_sesno, reason, &Local::now().to_rfc3339());
-    let message = format!(
-        "dbnum={dbnum} 数据批次失败已记入失败日志（同右端第 {streak} 次，右端 {end_sesno} 未前进，上限 {DATA_BATCH_PARK_AFTER}），\
-         重扫不再自动重跑该库；保存新会话或人工执行即恢复，账本见 /health 的 batch_failures"
+/// （ADR-072 D5）。`cause` 是这次为什么停（[`ParkCause`]），决定控制台上那句「怎么解除」。
+async fn note_batch_failure(dbnum: u32, end_sesno: i32, reason: &str, cause: ParkCause) -> u32 {
+    let streak = batch_failure_ledger().record_caused(
+        dbnum,
+        end_sesno,
+        reason,
+        &Local::now().to_rfc3339(),
+        cause,
     );
+    let message = match cause {
+        ParkCause::DataBatch => format!(
+            "dbnum={dbnum} 数据批次失败已记入失败日志（同右端第 {streak} 次，右端 {end_sesno} 未前进，上限 {DATA_BATCH_PARK_AFTER}），\
+             重扫不再自动重跑该库；保存新会话或人工执行即恢复，账本见 /health 的 batch_failures"
+        ),
+        ParkCause::ModelOnly | ParkCause::WholeLibraryRetryLimit => format!(
+            "dbnum={dbnum} 模型任务失败已记入失败日志（原因 {}，同右端第 {streak} 次，右端 {end_sesno} 未前进），\
+             重扫不再自动重跑该库；解除：{}；账本见 /health 的 batch_failures",
+            cause.as_str(),
+            cause.unblock().join("；")
+        ),
+    };
     log::error!("{message}");
     eprintln!("{message}");
     streak
@@ -647,7 +1110,7 @@ pub struct DataBatchTaskResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_caught_up_at: Option<String>,
     /// 初始化双 lane 编排（ADR-077）已在任务内直写模型、一笔收尾并收了写入标记：
-    /// 执行体的收尾段（Ref0 统计、模型水位、写入标记兜底）跳过。不进回执。
+    /// 执行体的收尾段（模型水位、写入标记兜底）跳过。不进回执。
     #[serde(skip)]
     pub initialization_closed_task: bool,
     /// 本任务要在本批根刷盘之后、收尾之前用现有几何重算房间边（`RoomOnly`，d-819 / ADR-073 D13）：
@@ -754,6 +1217,13 @@ async fn run_batch_worker(mgr: Arc<AiosDBManager>) {
                         "空闲轮 panic，已隔离，worker 继续（同因第 {streak}/{cap} 轮）: {reason}"
                     )
                 };
+                log::error!("{msg}");
+                eprintln!("{msg}");
+            }
+        } else if scheduler.node_rows_wait_under_pause() {
+            // 暂停中只放节点带出的行（Spec 041）：换阶段要靠这一轮重扫，空闲轮其余的活照旧不做。
+            if let Err(reason) = isolate_panic(rescan_for_phase_or_scope(&mgr)).await {
+                let msg = format!("暂停中为节点带出的行做阶段重扫时 panic，已隔离，worker 继续: {reason}");
                 log::error!("{msg}");
                 eprintln!("{msg}");
             }
@@ -916,6 +1386,24 @@ fn batch_needs_exclusive_lane(_db_type: &str, _start_sesno: i32) -> bool {
     true
 }
 
+/// 数据批次失败挂到协调器上的阶段阻断（ADR-094 D1）：肇事者明确，只挡它自己那个库——同一轮清单里
+/// 同相的兄弟库照常出队，`data_ready` 照样为假直到它解决。失败收口（[`run_one_batch`]）与 panic 隔离壳
+/// （[`run_one_batch_isolated`]）共用这一条，别在两处各拼一份：拼成 `.with_dbnum(..)` 就是挡整相，
+/// 一个库的批次失败会把协调器拉成 `Blocked`，别的库的数据行要等下一次发现轮（文件事件或周期重扫）
+/// 重装清单才出得了队。
+pub(crate) fn data_batch_failure_blocker(
+    phase: crate::data_interface::initialization_phase::DataPhase,
+    dbnum: u32,
+    project: &str,
+    task_id: &str,
+    message: impl Into<String>,
+) -> crate::data_interface::initialization_phase::PhaseBlocker {
+    crate::data_interface::initialization_phase::PhaseBlocker::new(phase, message)
+        .scoped_to(dbnum)
+        .with_project(project)
+        .with_task(task_id)
+}
+
 /// [`run_one_batch`] 的隔离壳：一个批次 panic 只丢这一个批次。
 ///
 /// 没有这层壳，panic 会一路展开出 worker 任务：[`WorkerLiveGuard`] 放倒存活旗，
@@ -937,6 +1425,7 @@ async fn run_one_batch_isolated(
     let phase = job.phase;
     let epoch_id = job.epoch_id;
     let end_sesno = job.end_sesno;
+    let intent = job.intent;
     let Err(reason) = isolate_panic(run_one_batch(mgr, registry, scheduler, job)).await else {
         // 正常返回的那条路 `run_one_batch` 自己已经收过口了，别再 finish 一次
         // ——那会把它写好的终态结果覆盖掉。
@@ -953,15 +1442,13 @@ async fn run_one_batch_isolated(
     // 一条不存在的记录，比不给更费人时间——原因就在 message 里。
     crate::data_interface::initialization_phase::InitializationCoordinator::global().mark_failed(
         epoch_id,
-        crate::data_interface::initialization_phase::PhaseBlocker::new(phase, message.clone())
-            .with_dbnum(dbnum)
-            .with_project(project.clone())
-            .with_task(task_id.clone()),
+        data_batch_failure_blocker(phase, dbnum, &project, &task_id, message.clone()),
     );
     // panic = 数据窗口没收口，与普通 Failed 记同一本连败账（park 判定见
     // `BatchFailureLedger`）。右端用入队快照——冻结重扫后的真值这里已经拿不到，
-    // 偏小只会让「新会话解 park」更容易成立，方向保守。
-    note_batch_failure(dbnum, end_sesno, &message).await;
+    // 偏小只会让「新会话解 park」更容易成立，方向保守。原因按任务种类记（`ModelOnly` 的解除路与数据批次不同）。
+    let (_, park_cause) = capped_booking(DataFailureBooking::Record, intent, None);
+    note_batch_failure(dbnum, end_sesno, &message, park_cause).await;
     scheduler.finish(dbnum);
     registry.finish(
         &task_id,
@@ -1013,9 +1500,9 @@ fn data_end_is_injected(spec: &str, dbnum: u32, end_sesno: i32) -> bool {
 /// 生产保护与 `AIOS_TEST_FAIL_DATA_ENDS` 同一道闸（`model_refresh::test_hook_var`）；L2 拉起的服务进程里 `cfg(test)`
 /// 是关的，所以走环境变量。毫秒或右端解析失败、毫秒为 0 都直接返回。
 async fn delay_before_registry_finish(dbnum: u32, end_sesno: i32) {
-    let Some(spec) =
-        crate::data_interface::model_refresh::test_hook_var("AIOS_TEST_DELAY_BEFORE_REGISTRY_FINISH")
-    else {
+    let Some(spec) = crate::data_interface::model_refresh::test_hook_var(
+        "AIOS_TEST_DELAY_BEFORE_REGISTRY_FINISH",
+    ) else {
         return;
     };
     let Some((target, millis)) = spec.rsplit_once(':') else {
@@ -1088,9 +1575,7 @@ async fn run_one_batch(
     // 算出来立刻回写，否则面板显示的区间比实际应用的窄，紧接着排在后面那条的
     // 左端（running_end + 1）也建在一个过时的数上。
     let mut observed_end_sesno = job.end_sesno;
-    let result = if let Some(reason) =
-        injected_data_batch_failure(job.dbnum, observed_end_sesno)
-    {
+    let result = if let Some(reason) = injected_data_batch_failure(job.dbnum, observed_end_sesno) {
         // 解析前失败：`batch` 留空，后面按「没跑到数据步」记进连败账，水位不推。
         DataBatchTaskResult {
             project: job.project.clone(),
@@ -1207,7 +1692,16 @@ async fn run_one_batch(
                     } else {
                         "data_parse"
                     });
-                    execute_frozen_batch(mgr, registry, &job, cand, &progress, &mut warnings).await
+                    execute_frozen_batch(
+                        TaskEnv::process(),
+                        mgr,
+                        registry,
+                        &job,
+                        cand,
+                        &progress,
+                        &mut warnings,
+                    )
+                    .await
                 }
                 Err(error) => {
                     let replacement = schedule_frozen_source_replacement(
@@ -1265,33 +1759,79 @@ async fn run_one_batch(
     };
     let batch_status = result.batch.as_ref().map(|batch| batch.status.clone());
     let mut failure_streak = None;
-    if matches!(state, TaskState::Failed | TaskState::Partial)
-        && batch_failure_blocks_data_phase(state, batch_status)
-    {
-        let message = result
-            .warnings
-            .last()
-            .cloned()
-            .unwrap_or_else(|| format!("dbnum={} 数据批次未完整收口", job.dbnum));
-        // `reason_ref` 指向本函数尾巴上那条 `batch_failure` 记录——两者同一个
-        // task_id，且这个分支的条件是 `record` 那个分支的子集，不会指空。
-        crate::data_interface::initialization_phase::InitializationCoordinator::global()
-            .mark_failed(
-                job.epoch_id,
-                crate::data_interface::initialization_phase::PhaseBlocker::new(
-                    job.phase,
-                    message.clone(),
-                )
-                .with_dbnum(job.dbnum)
-                .with_project(job.project.clone())
-                .with_task(task_id.clone())
-                .with_failure_record(task_id.clone()),
+    let retriable = retriable_root_failures(&result.units);
+    let booking = data_failure_booking(job.intent, state, batch_status, retriable);
+    // 失败账上记的那句「这一次败在哪」：只跑模型的任务先看本任务的单元清单（GitHub #154——哪个根、什么错
+    // 只在那里），没有失败的根才取告警的最后一条；带数据窗口的任务照旧只取告警的最后一条。
+    let last_failure =
+        ledger_failure_sentence(job.dbnum, job.intent, &result.units, &result.warnings);
+    // 整库重排的次数上限（[`capped_booking`]）：败在还会重试的根上本来不停跑，但从没盖过模型水位的库每次重试都是
+    // 整库重算——连着败到上限就改走下面 `Record` 那一臂停下等人。停法只有一套，这里只多记一栏次数。
+    let whole_library_run = (booking == DataFailureBooking::Untouched
+        && whole_library_model_only(&job))
+    .then(|| note_whole_library_failure(job.dbnum, observed_end_sesno, &last_failure));
+    let (booking, park_cause) = capped_booking(booking, job.intent, whole_library_run.as_ref());
+    match booking {
+        DataFailureBooking::Record => {
+            let message = match whole_library_run {
+                Some(run) if park_cause == ParkCause::WholeLibraryRetryLimit => {
+                    whole_library_cap_message(job.dbnum, run, &last_failure)
+                }
+                _ => last_failure,
+            };
+            // `reason_ref` 指向本函数尾巴上那条 `batch_failure` 记录——两者同一个
+            // task_id，且这个分支的条件是 `record` 那个分支的子集，不会指空。
+            crate::data_interface::initialization_phase::InitializationCoordinator::global()
+                .mark_failed(
+                    job.epoch_id,
+                    data_batch_failure_blocker(
+                        job.phase,
+                        job.dbnum,
+                        &job.project,
+                        &task_id,
+                        message.clone(),
+                    )
+                    .with_failure_record(task_id.clone()),
+                );
+            failure_streak =
+                Some(note_batch_failure(job.dbnum, observed_end_sesno, &message, park_cause).await);
+        }
+        DataFailureBooking::Untouched => {
+            // `ModelOnly` 败在还会重试的根上（GitHub #72 / ADR-090 D1）：数据批次连败账原样不动，退避到期由
+            // 稳态补偿重排。这里只把去向说出来——不说的话，日志里看到的只有一条 partial。
+            let unfinished = result
+                .units
+                .iter()
+                .filter(|unit| unit.status != UnitGenStatus::Generated)
+                .count();
+            println!(
+                "[增量] dbnum={} ModelOnly 有 {unfinished} 根没生成成，其中 {retriable} 根还在按退避重试：\
+                 不记数据批次连败账、不停跑（ADR-090 D1）；退避 30 s 起逐次翻倍、10 min 封顶，到期由稳态补偿重排，\
+                 同一错误连败 {} 次判死",
+                job.dbnum,
+                crate::data_interface::model_root_ledger::DEAD_ROOT_STREAK
             );
-        failure_streak = Some(note_batch_failure(job.dbnum, observed_end_sesno, &message).await);
-    } else {
-        // 数据窗口收口了（Applied / UpToDate / 模型侧才有失败的 Partial）：
-        // 连败账清零。模型失败另有进程内的生成根账本：按根退避重试、同错连败判死（ADR-090 D1 / ISSUE-029）。
-        batch_failure_ledger().clear(job.dbnum);
+            if let Some(run) = whole_library_run {
+                println!(
+                    "[增量] dbnum={} 这是整库重排（模型水位从没盖过，每次重试都重算全库）：连续第 {} 次失败，{}",
+                    job.dbnum,
+                    run.failed_runs,
+                    if run.limit == 0 {
+                        "次数上限关着（model_whole_library_retry_limit = 0）".to_string()
+                    } else {
+                        format!(
+                            "到 {} 次就停下等人（model_whole_library_retry_limit）",
+                            run.limit
+                        )
+                    }
+                );
+            }
+        }
+        DataFailureBooking::Clear => {
+            // 数据窗口收口了（Applied / UpToDate / 模型侧才有失败的 Partial）：
+            // 连败账清零。模型失败另有进程内的生成根账本：按根退避重试、同错连败判死（ADR-090 D1 / ISSUE-029）。
+            batch_failure_ledger().clear(job.dbnum);
+        }
     }
     let result_json = serde_json::to_value(&result).unwrap_or_default();
     // 测试钩（只在设了 `AIOS_TEST_DELAY_BEFORE_REGISTRY_FINISH` 时生效）：收尾那一笔已落、注册表仍 Running 的窗口
@@ -1350,9 +1890,13 @@ async fn run_one_batch(
             .batch
             .as_ref()
             .and_then(|batch| batch.message.as_deref());
-        for line in
-            render_failure_reason_lines(job.dbnum, &task_id, batch_message, &result.warnings)
-        {
+        for line in render_failure_reason_lines(
+            job.dbnum,
+            &task_id,
+            batch_message,
+            &result.units,
+            &result.warnings,
+        ) {
             println!("{line}");
         }
         // 控制台那份会被下一轮冷启动的阶段日志冲掉，回执活不过重启。同一句话
@@ -1360,7 +1904,7 @@ async fn run_one_batch(
         // `current_stage` 与分步账从注册表同一次取：`finish` 不清前者（终态那一格
         // 就是死在哪一步），且刚把最后一步结算进了后者——这一刻的账本就是这次
         // 执行的全部脚印（ISSUE-025 §一）。
-        let (reason, reason_from) = failure_reason(batch_message, &result.warnings);
+        let (reason, reason_from) = failure_reason(batch_message, &result.units, &result.warnings);
         let entry = registry.get(&task_id);
         let died_at = entry.as_ref().and_then(|entry| entry.current_stage.clone());
         let (steps, steps_dropped) = entry
@@ -1391,6 +1935,8 @@ async fn run_one_batch(
                 reason_from,
                 warnings: &result.warnings,
                 streak: failure_streak,
+                park_cause: failure_streak.map(|_| park_cause.as_str()),
+                whole_library_run: whole_library_run.map(|run| (run.failed_runs, run.limit)),
                 elapsed_ms: started.elapsed().as_millis(),
                 staging: &staging,
                 steps: &steps,
@@ -1425,6 +1971,35 @@ pub(crate) fn parse_explicit_flag(value: Option<&std::ffi::OsStr>) -> ExplicitFl
     }
 }
 
+/// 一次数据任务读写库所用的环境：库句柄、存储形态与数据面形态、模型落库目标、配置。
+///
+/// 任务从入口起只读这一份，不再自己去取全局 `SUL_DB`、`options::store_mode()` / `data_face()` 与全局
+/// `DbOption`。生产走 [`TaskEnv::process`]。落库目标单独带着：生产那一份必须是
+/// [`PersistTarget::process`]，换成 `PersistTarget::new` 会连带关掉落库后的空间树收敛与生成根账本。
+///
+/// [`PersistTarget::process`]: crate::fast_model::model_db_adapter::PersistTarget::process
+#[derive(Clone, Copy)]
+pub(crate) struct TaskEnv<'a> {
+    pub(crate) db: &'a Surreal<Any>,
+    pub(crate) store_mode: crate::options::StoreMode,
+    pub(crate) data_face: crate::options::DataFace,
+    pub(crate) persist: crate::fast_model::model_db_adapter::PersistTarget<'a>,
+    pub(crate) db_option: &'static DbOption,
+}
+
+impl TaskEnv<'static> {
+    /// 本进程配置的那一份：全局 `SUL_DB`、本进程的存储形态与数据面、全局 `DbOption`。
+    pub(crate) fn process() -> Self {
+        Self {
+            db: &aios_core::SUL_DB,
+            store_mode: crate::options::store_mode(),
+            data_face: crate::options::data_face(),
+            persist: crate::fast_model::model_db_adapter::PersistTarget::process(),
+            db_option: aios_core::get_db_option(),
+        }
+    }
+}
+
 /// 本次任务写在写入标记上的 `(intent, S)`（ADR-072 §4.1）。
 ///
 /// S 是**本任务的起点**，也就是崩溃后要退回去的那一版：
@@ -1455,6 +2030,7 @@ fn write_marker_window(
 }
 
 async fn execute_frozen_batch(
+    env: TaskEnv<'_>,
     mgr: &Arc<AiosDBManager>,
     registry: &'static TaskRegistry,
     job: &FrozenBatch,
@@ -1466,7 +2042,7 @@ async fn execute_frozen_batch(
     // this already-frozen batch in place so the ordinary Reinitialize path
     // performs the wipe at the destructive-action boundary.
     let mut effective_job = job.clone();
-    match crate::data_interface::write_state::load(job.dbnum).await {
+    match crate::data_interface::write_state::load_on(env.db, job.dbnum).await {
         Ok(Some(marker)) if marker.is_writing() => {
             effective_job.intent =
                 crate::data_interface::write_state::recovery_batch_intent(marker.intent);
@@ -1504,9 +2080,9 @@ async fn execute_frozen_batch(
         && job.intent != crate::data_interface::batch_queue::BatchIntent::ModelOnly
     {
         use crate::data_interface::increment_pipeline::{
-            FinalizePreflight, desi_finalize_preflight,
+            FinalizePreflight, desi_finalize_preflight_on,
         };
-        match desi_finalize_preflight().await {
+        match desi_finalize_preflight_on(env.db).await {
             FinalizePreflight::Ready => {}
             FinalizePreflight::Missing(reason) => {
                 let message = format!(
@@ -1553,8 +2129,11 @@ async fn execute_frozen_batch(
     // 一律改成 Reinitialize，并由普通整库重建路径在破坏性边界清库。这里覆盖成本次标记，
     // 随后的任何写入仍受 W1 保护。
     let (write_intent, write_start_sesno) = write_marker_window(job);
+    // 持到函数返回：写入标记、执行体、durable 栅栏、收尾那一笔都要在它里面。
+    let _task_in_flight = lock_dbnum_task(job.dbnum).await;
     registry.set_stage(&job.task_id, "write_marker");
-    if let Err(error) = crate::data_interface::write_state::mark_writing(
+    if let Err(error) = crate::data_interface::write_state::mark_writing_on(
+        env.db,
         job.dbnum,
         write_start_sesno,
         file_latest_sesno,
@@ -1574,22 +2153,17 @@ async fn execute_frozen_batch(
         .frozen
         .as_ref()
         .and_then(|source| source.commit_token_json().ok());
-    // Ref0 统计快照要用的文件身份（ADR-071 D6）：数据批次应用到哪一版，就按那一版的索引数活元素。
-    let snapshot_source = crate::data_interface::ref0_snapshot::SnapshotSource {
-        frozen: cand.frozen.clone(),
-        path: cand.path.clone(),
-        file_name: cand.file_name.clone(),
-        db_type: cand.db_type.clone(),
-    };
+    // 执行体里初始化断库停下（不清库的出口）会让这个数多一，收尾据此不发那几笔（T308）。
+    let link_lost_stops_before = crate::versioned_db::baseline_ingest::link_lost_stops(job.dbnum);
     let body_started = std::time::Instant::now();
     // 房间段要的源身份：本任务冻住的那份文件世代（`cand` 随后被移进执行体，这里留一份）。
     // 整库完成收据那一路随 publish / model_complete 一起退了（ADR-072 D4）：
     // 「这一版的根全 OK」由任务手里的单元清单回答，不回问库。
     let frozen_source = cand.frozen.clone();
     let mut result = if job.intent == crate::data_interface::batch_queue::BatchIntent::ModelOnly {
-        execute_model_only_body(mgr, registry, job, cand, progress, warnings).await
+        execute_model_only_body(env, mgr, registry, job, cand, progress, warnings).await
     } else {
-        execute_frozen_batch_body(mgr, registry, job, cand, progress, warnings).await
+        execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings).await
     };
     let body_ms = body_started.elapsed().as_millis();
 
@@ -1621,49 +2195,17 @@ async fn execute_frozen_batch(
         ));
     }
 
-    // Ref0 统计快照（ADR-071 D6）：数据批次一应用到 `committed_end_sesno`，就按那一版的目标索引
-    // `DbSet@end` 数每个 Ref0 的活元素，经 `task_end` 那一笔按绝对值覆盖 `dbnum_info_table`——
-    // `count` 从此只有这一个写者（逐笔 ±1 观测块已退）。库类型不限（CATA / SYST 的统计也在这张表里），
-    // 与模型 / 房间无关：模型失败不该让统计停在上一版，所以收尾那一笔不管模型成败都带着它。
-    // 快照在这里取、在内存里等到收尾那一笔一起落（ADR-076 D5：中途那一笔已并进收尾，一个任务只写
-    // 一次 `task_end`）。ModelOnly 不动数据行，不做。取不到只留痕、标 Partial：数据行与水位不受影响，
-    // 这一版的统计等下一次该库任务再序列化。
-    // 初始化双 lane 编排（ADR-077 D7）已经在自己那一笔里写了 Ref0 统计、两枚水位与写入标记：
+    // 初始化双 lane 编排（ADR-077 D7）已经在自己那一笔里写了两枚水位与写入标记：
     // 这里的收尾（栅栏、收尾一笔、标记兜底）全部跳过，别在收过的标记后面再写库。
     let initialization_closed_task = result.initialization_closed_task;
-    let mut ref0_snapshot: Option<crate::data_interface::task_end::Ref0Snapshot> = None;
-    if !initialization_closed_task
-        && job.intent != crate::data_interface::batch_queue::BatchIntent::ModelOnly
-        && let Some(committed_end_sesno) = committed_end_sesno
-        && committed_end_sesno > 0
-    {
-        registry.set_stage(&job.task_id, "ref0_snapshot");
-        let source = snapshot_source.clone();
-        let snapshot = tokio::task::spawn_blocking(move || {
-            crate::data_interface::ref0_snapshot::snapshot_at(&source, committed_end_sesno as u32)
-        })
-        .await
-        .map_err(|error| anyhow::anyhow!("Ref0 统计快照任务异常: {error}"))
-        .and_then(|snapshot| snapshot);
-        match snapshot {
-            Ok(snapshot) => {
-                println!(
-                    "Ref0 统计已按会话 {committed_end_sesno} 的索引序列化 dbnum={} Ref0={}（随收尾那一笔落库）",
-                    job.dbnum,
-                    snapshot.rows.len()
-                );
-                ref0_snapshot = Some(snapshot);
-            }
-            Err(error) => {
-                result.status = ManualUpdateStatus::Partial;
-                result.warnings.push(format!(
-                    "Ref0 统计快照未取到（数据行与水位不受影响，下次任务再序列化） dbnum={} \
-                     sesno={committed_end_sesno}: {error:#}",
-                    job.dbnum
-                ));
-            }
-        }
-    }
+    // 断库停下的批次（ADR-104 决定 3，T308）：初始化走了不清库的出口，写入标记要留 writing、库回来以后
+    // 整库重来。收尾一笔与标记兜底都不发，库此刻已经回来也不发：发了就把标记收成 finished，重启时启动
+    // 回退看不到这个库（043g / 043m 实测）。
+    let stopped_on_link_loss = link_loss_stopped_batch(
+        initialization_closed_task,
+        link_lost_stops_before,
+        crate::versioned_db::baseline_ingest::link_lost_stops(job.dbnum),
+    );
 
     let work_round_complete =
         if job.intent == crate::data_interface::batch_queue::BatchIntent::ModelOnly {
@@ -1685,9 +2227,11 @@ async fn execute_frozen_batch(
     // 落不下去（收尾事务本身失败）由函数末尾那一笔兜底。
     // 初始化双 lane 编排自己那一笔已经收了（ADR-077 D7）。
     let mut write_marker_closed = initialization_closed_task;
+    // 有意留 writing（断库停下，或收尾那一笔断库没发出去）：兜底那一笔也不发。
+    let mut marker_left_writing = stopped_on_link_loss;
 
     // 模型收尾（ADR-076 D2 / D5 / D6；增量路计划 D1–D3）：本任务单元清单里的根**全部拿到 durable
-    // ACK**，`model_sesno` 才随写入标记 `finished`、Ref0 统计在同一笔里盖上——任务说完了，库里就有。
+    // ACK**，`model_sesno` 才随写入标记 `finished` 在同一笔里盖上——任务说完了，库里就有。
     // 栅栏按根不按库：同库别的根（`/model/ensure` 按需生成的）不是本任务的账；非持久档的根从不登记
     // write-behind，栅栏立刻放行，两档走同一段代码。刷不进去有预算（[`DURABLE_FLUSH_BUDGET`]）：
     // Retryable 用尽 / 判死 → 放弃那些根、逐出投影、单元记 Failed、账本记失败（ADR-079），任务
@@ -1740,6 +2284,7 @@ async fn execute_frozen_batch(
                 registry.set_stage(&job.task_id, "rooms");
                 Some(
                     run_room_recompute(
+                        env,
                         job,
                         &request,
                         task_rooms.as_ref(),
@@ -1785,7 +2330,7 @@ async fn execute_frozen_batch(
     if result.units.iter().any(|unit| unit.rooms_before.is_some()) {
         registry.set_stage(&job.task_id, "rooms_after");
     }
-    snapshot_rooms_after(&mut result.units).await;
+    snapshot_rooms_after(env, &mut result.units).await;
 
     // 设备派生量（`cal_equi` 的 world transform、`nearest_relate` 的最近楼板）跟房间「后」同一个理由放在
     // 栅栏之后：子件 aabb 随模型行由 write-behind 刷盘，`run_unit_worklist` 收尾那一刻库上还是旧值。按全部
@@ -1795,47 +2340,82 @@ async fn execute_frozen_batch(
         refresh_equip_derived(registry, job, &mut result).await;
     }
 
-    // 收尾那一笔（ADR-076 D5；增量路计划 D4）：`model_sesno` + 写入标记 `finished` + Ref0 统计，
+    // 收尾那一笔（ADR-076 D5；增量路计划 D4）：`model_sesno` + 写入标记 `finished`，
     // 一个写者、一笔事务。`applied_sesno` 不在这里——它由数据尾事务在模型阶段之前盖（ADR-056 D1 /
     // ADR-025 §7），`requeue_window_remainder` 与凭证前移都读它。这一窗没追平（截断窗口，余量还在
     // 队列里）、非 DESI、或模型没跑时 `model` 为 `None`，没全成时 `all_roots_ok: false`：这一笔只收
-    // 标记、落统计、记根观测，水位那一格原地。ModelOnly 与 `mem` 档走的也是这一段。
-    if !initialization_closed_task {
+    // 标记、记根观测，水位那一格原地。ModelOnly 与 `mem` 档走的也是这一段。
+    //
+    // 这几笔（收尾一笔、标记兜底、双水位判决读）都和「断开」竞速，断着就不发（T308）。
+    let link = crate::sul_db_link::LinkHandle::process();
+    if stopped_on_link_loss {
         registry.set_stage(&job.task_id, "task_end");
-        let ref0_rows = ref0_snapshot.as_ref().map(|snapshot| snapshot.rows.len());
-        match crate::data_interface::task_end::commit_task_end_on(
-            &aios_core::SUL_DB,
-            &crate::data_interface::task_end::TaskEnd {
-                dbnum: job.dbnum,
-                target_sesno: file_latest_sesno,
-                data: None,
-                target_time: end_time,
-                model: model_outcome,
-                info: ref0_snapshot,
-                closes_task: true,
-            },
+        let why = result
+            .batch
+            .as_ref()
+            .and_then(|batch| batch.message.clone())
+            .unwrap_or_else(|| format!("dbnum={} 初始化断库停下", job.dbnum));
+        result
+            .warnings
+            .push(format!("收尾那一笔不发，写入标记留 writing：{why}"));
+    } else if !initialization_closed_task {
+        registry.set_stage(&job.task_id, "task_end");
+        // ADR-092 D1：本任务的模型左端——窗口批取 `execute_one_dbnum` 随批次带回的计划
+        // 基线（数据窗左端与 `model_sesno` 取小），ModelOnly 等无窗批回退到入队声明的
+        // `model_start_sesno`；都没带时按 0（闸恒真，旧路径逐位不变）。
+        let model_base_sesno = result
+            .batch
+            .as_ref()
+            .and_then(|batch| batch.model_base_sesno)
+            .or(job.model_start_sesno);
+        match crate::sul_db_link::on_link(
+            &link,
+            &format!("dbnum={} 收尾那一笔", job.dbnum),
+            crate::data_interface::task_end::commit_task_end_on(
+                env.db,
+                &crate::data_interface::task_end::TaskEnd {
+                    dbnum: job.dbnum,
+                    target_sesno: file_latest_sesno,
+                    data: None,
+                    target_time: end_time,
+                    model: model_outcome,
+                    model_base_sesno,
+                },
+            ),
         )
         .await
         {
             Ok(receipt) => {
                 write_marker_closed = true;
-                if let Some(rows) = ref0_rows {
-                    println!(
-                        "Ref0 统计已随收尾那一笔落库 dbnum={} Ref0={rows}",
-                        job.dbnum
-                    );
-                }
                 if receipt.blocked_by_data {
                     result.warnings.push(format!(
                         "模型水位被数据水位闸挡下（applied_sesno < {file_latest_sesno}），这一版 model_sesno 未盖 dbnum={}",
                         job.dbnum
                     ));
                 }
+                // ADR-092 D3：模型左端越过库上模型水位时拒绝盖章——数据水位照盖，
+                // 任务判 Partial，欠账靠启动核对 / 稳态补偿（WP-E）补上，不许跳盖。
+                if receipt.model_watermark_discontinuous {
+                    result.status = ManualUpdateStatus::Partial;
+                    result.warnings.push(format!(
+                        "model_watermark_discontinuous：任务模型左端 {model_base_sesno:?} \
+                         越过库上 model_sesno={:?}，模型水位与落款未盖 dbnum={}",
+                        receipt.model_sesno, job.dbnum
+                    ));
+                }
+            }
+            Err(error) if crate::sul_db_link::is_link_lost(&error) => {
+                marker_left_writing = true;
+                result.status = status_after_link_lost_task_end(result.status);
+                result.warnings.push(format!(
+                    "任务收尾那一笔没发出去，写入标记留 writing（下一次开工整库重来） dbnum={}: {error:#}",
+                    job.dbnum
+                ));
             }
             Err(error) => {
                 result.status = ManualUpdateStatus::Partial;
                 result.warnings.push(format!(
-                    "任务收尾那一笔未落（模型水位、Ref0 统计随之未落，下次任务再序列化） dbnum={}: {error:#}",
+                    "任务收尾那一笔未落（模型水位随之未盖） dbnum={}: {error:#}",
                     job.dbnum
                 ));
             }
@@ -1849,23 +2429,34 @@ async fn execute_frozen_batch(
     // 库里留下 `writing`，下一次启动把一个数据完全一致的库整个退回 S 重跑。
     //
     // 上面收尾那一笔盖上了就不再来一次；它是唯一带水位的那一笔，这里这一笔只收标记
-    // （`model` / `info` 全 None → 水位那一句只前进 `state_revision`）。
+    // （`model` 为 None → 水位那一句只前进 `state_revision`）。
+    //
+    // 标记有意留 writing 的不收（T308）：这一批断库停下，或收尾那一笔断库没发出去——库回来以后整库
+    // 重来（ADR-104 决定 3），收成 finished 反倒让重启时的启动回退看不到这个库。
     if !write_marker_closed
-        && let Err(error) = crate::data_interface::task_end::commit_task_end_on(
-            &aios_core::SUL_DB,
-            &crate::data_interface::task_end::TaskEnd {
-                dbnum: job.dbnum,
-                target_sesno: file_latest_sesno,
-                data: None,
-                target_time: None,
-                model: None,
-                info: None,
-                closes_task: true,
-            },
+        && !marker_left_writing
+        && let Err(error) = crate::sul_db_link::on_link(
+            &link,
+            &format!("dbnum={} 写入标记兜底", job.dbnum),
+            crate::data_interface::task_end::commit_task_end_on(
+                env.db,
+                &crate::data_interface::task_end::TaskEnd {
+                    dbnum: job.dbnum,
+                    target_sesno: file_latest_sesno,
+                    data: None,
+                    target_time: None,
+                    model: None,
+                    model_base_sesno: None,
+                },
+            ),
         )
         .await
     {
-        result.status = ManualUpdateStatus::Partial;
+        result.status = if crate::sul_db_link::is_link_lost(&error) {
+            status_after_link_lost_task_end(result.status)
+        } else {
+            ManualUpdateStatus::Partial
+        };
         result.warnings.push(format!(
             "写入标记未收口 dbnum={}（下一次启动会把这个库退回水位 {write_start_sesno} 重跑）: {error:#}",
             job.dbnum
@@ -1874,12 +2465,21 @@ async fn execute_frozen_batch(
 
     // 最终任务回执的双水位判决：水位读**镜像**（收尾那一笔落库后作废过那一格），根普查用
     // 本任务的单元清单——任务不回问库自己刚写的东西（ADR-071 D1；`verdict_for` 的整表普查
-    // 随 ADR-072 出了任务）。它只是观测：读失败不改变批次成败。
-    if job.db_type.eq_ignore_ascii_case("DESI") {
-        match crate::data_interface::dbnum_state::DbnumState::read(job.dbnum).await {
+    // 随 ADR-072 出了任务）。它只是观测：读失败不改变批次成败。标记有意留 writing 的不读：这个库要整库重来。
+    if job.db_type.eq_ignore_ascii_case("DESI") && !marker_left_writing {
+        match crate::sul_db_link::on_link(
+            &link,
+            &format!("dbnum={} 双水位判决读", job.dbnum),
+            crate::data_interface::dbnum_state::DbnumState::read_on(env.db, job.dbnum),
+        )
+        .await
+        {
             Ok(Some(state)) => {
-                let verdict =
-                    crate::data_interface::dbnum_consistency::task_verdict(&state, &result.units);
+                let verdict = crate::data_interface::dbnum_consistency::task_verdict(
+                    &state,
+                    &result.units,
+                    env.data_face,
+                );
                 result.model_verdict = Some(verdict.as_str().to_owned());
                 result.model_caught_up_at = verdict.caught_up_at().map(str::to_owned);
             }
@@ -1901,7 +2501,34 @@ async fn execute_frozen_batch(
         result.units.len(),
         result.warnings.len()
     );
+    for line in batch_warning_lines(job.dbnum, &result.warnings) {
+        println!("{line}");
+    }
+    drop(_task_in_flight);
+    if job.db_type.eq_ignore_ascii_case("DESI") {
+        crate::data_interface::room_recompute::trigger_immediate_debt_sweep();
+    }
     result
+}
+
+/// 一个批次跟在汇总行后面上运行日志的告警原文条数上限；多的只报个数，全文在任务回执里。
+const BATCH_WARNINGS_LOGGED: usize = 5;
+
+/// 汇总行只有告警条数，原文本来只进任务回执；这几行把原文也打上运行日志。行首写明 `[WARN]`：
+/// 面板按行首级别归类，原文里带「失败」也还是警告。
+fn batch_warning_lines(dbnum: u32, warnings: &[String]) -> Vec<String> {
+    let mut lines: Vec<String> = warnings
+        .iter()
+        .take(BATCH_WARNINGS_LOGGED)
+        .map(|warning| format!("[WARN] 数据批次告警 dbnum={dbnum}: {warning}"))
+        .collect();
+    if warnings.len() > BATCH_WARNINGS_LOGGED {
+        lines.push(format!(
+            "[WARN] 数据批次告警 dbnum={dbnum}: 另有 {} 条，见任务回执",
+            warnings.len() - BATCH_WARNINGS_LOGGED
+        ));
+    }
+    lines
 }
 
 /// ADR-076 增量路计划 D2：任务等本批根刷盘的预算。每根 [`MAX_ATTEMPTS`] 次，与数据批次的
@@ -1920,9 +2547,7 @@ fn generated_roots(units: &[ModelUnitResult]) -> Vec<e3d_io::refno::RefNo> {
     units
         .iter()
         .filter(|unit| unit.status == UnitGenStatus::Generated)
-        .filter_map(|unit| {
-            crate::fast_model::e3d_model_service::parse_refno(&unit.root_refno).ok()
-        })
+        .filter_map(|unit| crate::fast_model::e3d_model_service::parse_refno(&unit.root_refno).ok())
         .collect()
 }
 
@@ -1963,7 +2588,7 @@ async fn await_units_durable(
 /// 刷盘时重算落库（`[model-write-behind] … room_recomputed`），整根重算的边也随模型行在刷盘那一笔里落；收尾那一刻
 /// 库上还是旧边——L2 回放链 `ams8000-equi-room-cross` 732 窗的回执把 R224 → R124 的跨房位移报成「房间没变」，
 /// 734 窗的 `rooms_before` 才看到换房。
-async fn snapshot_rooms_after(units: &mut [ModelUnitResult]) {
+async fn snapshot_rooms_after(env: TaskEnv<'_>, units: &mut [ModelUnitResult]) {
     let roots: Vec<String> = units
         .iter()
         .filter(|unit| unit.rooms_before.is_some())
@@ -1973,7 +2598,24 @@ async fn snapshot_rooms_after(units: &mut [ModelUnitResult]) {
         return;
     }
     let started = Instant::now();
-    let rooms_after = crate::data_interface::unit_room_snapshot::snapshot(&roots).await;
+    // 门与「前」快照同一套判据（同一批任务必须用同一份形态）：空表 / 根数上限 / 房间归属开关 /
+    // 读透形态。读失败回空表、不拦批次，与判定的口径一致。
+    let gated = crate::data_interface::unit_room_snapshot::gate_skips(
+        &roots,
+        crate::options::room_membership(),
+        env.data_face,
+    );
+    let rooms_after = if gated {
+        std::collections::HashMap::new()
+    } else {
+        match crate::data_interface::unit_room_snapshot::snapshot_on(env.db, &roots).await {
+            Ok(map) => map,
+            Err(error) => {
+                log::warn!("单元房间快照读失败，回执里不带房间前后: {error:#}");
+                std::collections::HashMap::new()
+            }
+        }
+    };
     let mut missing = 0usize;
     for unit in units.iter_mut().filter(|unit| unit.rooms_before.is_some()) {
         unit.rooms_after = rooms_after.get(&unit.root_refno).cloned();
@@ -2061,7 +2703,11 @@ async fn refresh_equip_derived(
             println!(
                 "[设备派生量] 根={} 口径={} 重算 {} 台 / 重连 {} 台 / 挂楼板 {} / 阀门 {}（挂 {}）/ 楼板牵连 边 {} 空间 {}{} / 失败 {} / 到期未算 {}{} {elapsed_ms}ms",
                 roots.len(),
-                if scope.library_scale { "整库" } else { "逐根" },
+                if scope.library_scale {
+                    "整库"
+                } else {
+                    "逐根"
+                },
                 outcome.refreshed,
                 outcome.relinked,
                 outcome.floors_linked,
@@ -2134,7 +2780,9 @@ async fn delay_before_equip_derived(dbnum: u32) {
     };
     let which = which.trim();
     if (which == "*" || which.parse::<u32>().ok() == Some(dbnum)) && millis > 0 {
-        println!("[测试钩] dbnum {dbnum} 设备派生量前按 AIOS_TEST_DELAY_EQUIP_DERIVED 等 {millis} ms");
+        println!(
+            "[测试钩] dbnum {dbnum} 设备派生量前按 AIOS_TEST_DELAY_EQUIP_DERIVED 等 {millis} ms"
+        );
         tokio::time::sleep(Duration::from_millis(millis)).await;
     }
 }
@@ -2272,77 +2920,9 @@ impl RoomRecomputeVerdict {
     }
 }
 
-/// 覆盖面判定的纯函数：`expected` 是 `DbSet@T` 上的全部生成根（`None` = 枚举不出来，按不全处理），
-/// `covered` 是这一轮算过的根（投影里有回执的 + 点名回读库的）。返回没覆盖到的根（按 `expected` 序）；
-/// `None` 表示覆盖面未知。空 `Some` = 整库。
-fn room_recompute_uncovered(
-    expected: Option<&[e3d_io::refno::RefNo]>,
-    covered: &[e3d_io::refno::RefNo],
-) -> Option<Vec<e3d_io::refno::RefNo>> {
-    let covered: std::collections::HashSet<e3d_io::refno::RefNo> =
-        covered.iter().copied().collect();
-    expected.map(|expected| {
-        expected
-            .iter()
-            .copied()
-            .filter(|root| !covered.contains(root))
-            .collect()
-    })
-}
-
-/// 折不出根的元素按「在 `DbSet@T` 上还在不在」分两半（审核 M2，2026-09-19）：`gone` 是 `window_root_plan::missing_at_target`
-/// 答的「已不存在」的那几个。返回 `(stuck, ignored)`——还在 T 上却折不出根的（反查不可信，调用方退整库）、已不存在的
-/// （没有边要维护，忽略）。两半都保持 `candidates` 的顺序、去重。
-fn split_unresolved_by_existence(
-    candidates: &[aios_core::RefnoEnum],
-    gone: &[e3d_io::refno::RefNo],
-) -> (Vec<aios_core::RefnoEnum>, Vec<aios_core::RefnoEnum>) {
-    let gone: std::collections::HashSet<aios_core::RefnoEnum> = gone
-        .iter()
-        .map(|refno| crate::data_interface::generation_root::refno_from_e3d(*refno))
-        .collect();
-    let mut seen = std::collections::HashSet::new();
-    let mut stuck = Vec::new();
-    let mut ignored = Vec::new();
-    for refno in candidates {
-        if !seen.insert(*refno) {
-            continue;
-        }
-        if gone.contains(refno) {
-            ignored.push(*refno);
-        } else {
-            stuck.push(*refno);
-        }
-    }
-    (stuck, ignored)
-}
-
-/// 还在 `DbSet@T` 上却折不出根的元素再分一层（M2-S，2026-09-19）：`ancestors` 是反查 / 停放时随元素带来的祖先链
-/// （自身之外，近 → 远；`room_reverse::AffectedRoots::unresolved_ancestors` / `fold_parked` 的第二个返回值），`gone_ancestors`
-/// 是这些链上已不在 T 上的那几级。链非空且每一级都还在 = 这条链是现行的，它的根本就不在根清单里（`model_type_scope`
-/// 之外 / 历史遗留几何）——整库也不算它，忽略；链空（没取到）/ 有一级已不在 T 上（改过属主，链陈旧）= 说不了它现在归
-/// 哪个根，仍卡住、调用方退整库。两半都保持 `stuck` 的顺序。返回 `(still_stuck, out_of_scope)`。
-fn split_stuck_by_ancestry(
-    stuck: &[aios_core::RefnoEnum],
-    ancestors: &std::collections::BTreeMap<aios_core::RefnoEnum, Vec<aios_core::RefnoEnum>>,
-    gone_ancestors: &[e3d_io::refno::RefNo],
-) -> (Vec<aios_core::RefnoEnum>, Vec<aios_core::RefnoEnum>) {
-    let gone: std::collections::HashSet<aios_core::RefnoEnum> = gone_ancestors
-        .iter()
-        .map(|refno| crate::data_interface::generation_root::refno_from_e3d(*refno))
-        .collect();
-    let mut still_stuck = Vec::new();
-    let mut out_of_scope = Vec::new();
-    for refno in stuck {
-        match ancestors.get(refno) {
-            Some(chain) if !chain.is_empty() && chain.iter().all(|level| !gone.contains(level)) => {
-                out_of_scope.push(*refno)
-            }
-            _ => still_stuck.push(*refno),
-        }
-    }
-    (still_stuck, out_of_scope)
-}
+use crate::data_interface::room_recompute::{
+    room_recompute_uncovered, split_stuck_by_ancestry, split_unresolved_by_existence,
+};
 
 /// 本库全部生成根（e3d-io `RefNo`）：覆盖面自证的对照物，也是回读库上几何的靶子
 /// （不在投影里的根从这里点名）。`window_root_plan::library_target_roots` 的文件侧
@@ -2352,11 +2932,8 @@ async fn library_generation_roots(
     dbnum: u32,
     target_sesno: i32,
 ) -> anyhow::Result<Vec<e3d_io::refno::RefNo>> {
-    crate::data_interface::window_root_plan::library_target_roots(
-        dbnum,
-        target_sesno.max(0) as u32,
-    )
-    .await
+    crate::data_interface::window_root_plan::library_target_roots(dbnum, target_sesno.max(0) as u32)
+        .await
 }
 
 /// 整库房间边重算（`RoomOnly`，d-819 / ADR-073 D13）的执行体那一步：冻一台计算器，先枚举本库 `DbSet@T`
@@ -2372,13 +2949,14 @@ async fn library_generation_roots(
 ///
 /// [`recompute_dbnum_room_edges`]: crate::fast_model::model_db_adapter::recompute_dbnum_room_edges
 async fn run_room_only_recompute(
+    env: TaskEnv<'_>,
     job: &FrozenBatch,
     reason: &str,
     result: &mut DataBatchTaskResult,
     target_sesno: i32,
 ) -> RoomRecomputeVerdict {
     use crate::fast_model::model_db_adapter::{
-        PersistTarget, RootScope, frozen_room_calculator, recompute_dbnum_room_edges,
+        RootScope, frozen_room_calculator, recompute_dbnum_room_edges,
     };
     let dbnum = job.dbnum;
     let rooms = match frozen_room_calculator() {
@@ -2411,7 +2989,7 @@ async fn run_room_only_recompute(
     };
     let store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
     match recompute_dbnum_room_edges(
-        PersistTarget::process(),
+        env.persist,
         store,
         dbnum,
         &rooms,
@@ -2534,6 +3112,7 @@ fn settle_room_recompute_failures(
 /// `task_rooms` 是本任务开工冻的那台计算器（`DataBatchTaskResult::room_calculator`，H1 2026-09-19）：定向那一路
 /// 用它算、盖它的代号——准入链的终点就是它；整库那一路不用它，照旧收尾新冻此刻这一代。
 async fn run_room_recompute(
+    env: TaskEnv<'_>,
     job: &FrozenBatch,
     request: &crate::data_interface::room_recompute::RoomRecomputeRequest,
     task_rooms: Option<&std::sync::Arc<crate::fast_model::room_model::MemoryRoomCalculator>>,
@@ -2543,7 +3122,7 @@ async fn run_room_recompute(
     use crate::data_interface::room_recompute::RoomRecomputeScope;
     let verdict = match &request.scope {
         RoomRecomputeScope::WholeLibrary => {
-            run_room_only_recompute(job, &request.reason, result, target_sesno).await
+            run_room_only_recompute(env, job, &request.reason, result, target_sesno).await
         }
         RoomRecomputeScope::Targeted {
             swaps,
@@ -2554,6 +3133,7 @@ async fn run_room_recompute(
             let targeted = match task_rooms {
                 Some(rooms) => {
                     run_targeted_room_recompute(
+                        env,
                         job,
                         &request.reason,
                         swaps,
@@ -2578,7 +3158,7 @@ async fn run_room_recompute(
                 Some(verdict) => verdict,
                 None => {
                     let reason = format!("{}；定向反查定不了，退整库", request.reason);
-                    run_room_only_recompute(job, &reason, result, target_sesno).await
+                    run_room_only_recompute(env, job, &reason, result, target_sesno).await
                 }
             }
         }
@@ -2640,6 +3220,7 @@ async fn run_room_recompute(
 /// 各段都反查过、没命中就是边没变——与库上那一格说的是同一句话，`model_db_adapter::align_room_acks_along_chain` 把它们的代号
 /// 对齐到链尾。此后本库「ACK ≠ 库上代号」只剩一种含义：盖章之后另一代写的；下一个任务凭它点名、读侧凭它一票否决。
 async fn run_targeted_room_recompute(
+    env: TaskEnv<'_>,
     job: &FrozenBatch,
     reason: &str,
     swaps: &[crate::data_interface::room_recompute::PanelSwap],
@@ -2650,339 +3231,46 @@ async fn run_targeted_room_recompute(
     result: &mut DataBatchTaskResult,
     target_sesno: i32,
 ) -> Option<RoomRecomputeVerdict> {
-    use crate::data_interface::room_reverse::{
-        AffectedRoots, ReverseLookup, affected_roots, fold_parked, park_foreign_hits,
-    };
-    use crate::fast_model::model_db_adapter::{
-        PersistTarget, RootScope, align_room_acks_along_chain, recompute_dbnum_room_edges,
-        render_panel_delta_statements, render_recalc_panel_topology_statements,
+    use crate::data_interface::room_recompute::{
+        TargetedRecomputeOutcome, recompute_targeted_for_library,
     };
     let dbnum = job.dbnum;
-    // 一台计算器、一段欠账：准入链的终点必须就是这台的代号。
-    if expected_generation != Some(rooms.resident_generation()) {
-        result.warnings.push(format!(
-            "dbnum={dbnum} 定向房间重算的准入链终点 {} 不是本任务冻的计算器代号 {}（对齐与冻计算器之间常驻又换了代），定不了，退整库",
-            expected_generation
-                .map(|generation| generation.chars().take(12).collect::<String>())
-                .unwrap_or_else(|| "（无）".to_string()),
-            rooms.resident_generation().chars().take(12).collect::<String>()
-        ));
-        return None;
-    }
-    // 折根要靶着本库的根清单；枚举不出来这一路定不了。
-    let library_roots = match library_generation_roots(dbnum, target_sesno).await {
-        Ok(roots) => roots,
-        Err(error) => {
-            result.warnings.push(format!(
-                "dbnum={dbnum} 定向房间重算枚举不出 DbSet@{target_sesno} 的根清单，退整库: {error:#}"
-            ));
-            return None;
-        }
-    };
-    let target = PersistTarget::process();
-    let store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
-    // 换代段：每一段各反查一次（各自的新盒 + 库上名下的成员），根并起来；别的库的命中按段留着，成功后按段停放。没有换代段
-    // （欠账全在停放链上）就没有这一路。
-    let mut affected = AffectedRoots::default();
-    let mut foreign_by_swap = Vec::with_capacity(swaps.len());
-    for swap in swaps {
-        let segment = match affected_roots(target.db(), store, dbnum, &swap.panels, &library_roots)
-            .await
-        {
-            Ok(ReverseLookup::Resolved(affected)) => affected,
-            Ok(ReverseLookup::TreeUnavailable(state)) => {
-                result.warnings.push(format!(
-                    "dbnum={dbnum} 定向房间重算的反查用不了空间树（{state}），退整库"
-                ));
-                return None;
-            }
-            Err(error) => {
-                result.status = ManualUpdateStatus::Partial;
-                result.warnings.push(format!(
-                        "dbnum={dbnum} 定向房间重算的反查读库失败（触发：{reason}），这一版 model_sesno 不盖: {error:#}"
-                    ));
-                return Some(RoomRecomputeVerdict::Failed);
-            }
-        };
-        affected.roots.extend(segment.roots.iter().copied());
-        affected.tree_hits += segment.tree_hits;
-        affected.tube_hits += segment.tube_hits;
-        affected.member_hits += segment.member_hits;
-        affected.cross_library += segment.cross_library;
-        affected.durable_tube_ms += segment.durable_tube_ms;
-        affected.durable_ancestor_lookups += segment.durable_ancestor_lookups;
-        affected.durable_ancestor_ms += segment.durable_ancestor_ms;
-        affected.durable_member_lookups += segment.durable_member_lookups;
-        affected.durable_member_ms += segment.durable_member_ms;
-        affected
-            .unresolved
-            .extend(segment.unresolved.iter().copied());
-        for (refno, anc) in &segment.unresolved_ancestors {
-            affected
-                .unresolved_ancestors
-                .entry(*refno)
-                .or_insert_with(|| anc.clone());
-        }
-        for (owner, elements) in &segment.foreign {
-            affected.foreign.entry(*owner).or_default().extend(
-                elements
-                    .iter()
-                    .map(|(element, anc)| (*element, anc.clone())),
-            );
-        }
-        foreign_by_swap.push(segment.foreign);
-    }
-    // 停放链（U3 b 档）：别的库停放给本库的元素连同祖先链，与本库此刻的根清单求交。
-    let (parked_roots, parked_unresolved) = fold_parked(parked, &library_roots);
-    // 折不出根的元素（反查命中的 + 停放链上的）分三类（审核 M2 / M2-S，2026-09-19）：在 `DbSet@T` 上已经没了的——本窗删掉的，
-    // 树 / 库上的残留还没刷掉——没有边要维护（对账删除那一半清），忽略；还在 T 上、祖先链每一级也都在却没有一级是根清单里的
-    // ——链是现行的、它的根本就不在生成范围（`model_type_scope` 之外 / 历史遗留几何），整库也不算它，忽略；还在 T 上而链空 /
-    // 链上有一级已不在（改过属主、链陈旧）——说不了它现在归哪个根，反查不可信——退整库。此前任一元素折不出根就整库，
-    // 本窗刚删的根的残留元素、范围之外的历史几何把每一次定向都拉回整库。
-    let unresolved: Vec<aios_core::RefnoEnum> = affected
-        .unresolved
-        .iter()
-        .chain(parked_unresolved.iter().map(|(refno, _)| refno))
-        .copied()
-        .collect();
-    let mut unresolved_ancestors = affected.unresolved_ancestors.clone();
-    for (refno, anc) in &parked_unresolved {
-        unresolved_ancestors
-            .entry(*refno)
-            .or_insert_with(|| anc.clone());
-    }
-    if !unresolved.is_empty() {
-        let gone = match crate::data_interface::window_root_plan::missing_at_target(
-            dbnum,
-            target_sesno.max(0) as u32,
-            unresolved
-                .iter()
-                .map(|refno| crate::data_interface::generation_root::refno_to_e3d(*refno))
-                .collect(),
-        )
-        .await
-        {
-            Ok(gone) => gone,
-            Err(error) => {
-                result.warnings.push(format!(
-                    "dbnum={dbnum} 定向房间重算有 {} 个元素折不出根、又查不出它们在 DbSet@{target_sesno} 上还在不在，退整库: {error:#}",
-                    unresolved.len()
-                ));
-                return None;
-            }
-        };
-        let (stuck, ignored) = split_unresolved_by_existence(&unresolved, &gone);
-        if !ignored.is_empty() {
-            println!(
-                "dbnum={dbnum} 定向房间重算：{} 个命中的元素在 DbSet@{target_sesno} 上已不存在（本窗删掉的，树 / 库上的残留），没有边要维护，忽略；例如 {}",
-                ignored.len(),
-                ignored
-                    .iter()
-                    .take(5)
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("、")
-            );
-        }
-        if !stuck.is_empty() {
-            // M2-S：还在 T 上的再问一层——它祖先链上的每一级还在不在。都在 = 链现行、根本就不在生成范围，忽略；
-            // 链空 / 有一级不在 = 链陈旧，说不了，退整库。
-            let mut seen = std::collections::BTreeSet::new();
-            let ancestor_refnos: Vec<e3d_io::refno::RefNo> = stuck
-                .iter()
-                .flat_map(|refno| unresolved_ancestors.get(refno).into_iter().flatten())
-                .filter(|level| seen.insert(**level))
-                .map(|level| crate::data_interface::generation_root::refno_to_e3d(*level))
-                .collect();
-            let gone_ancestors = match crate::data_interface::window_root_plan::missing_at_target(
-                dbnum,
-                target_sesno.max(0) as u32,
-                ancestor_refnos,
-            )
-            .await
-            {
-                Ok(gone) => gone,
-                Err(error) => {
-                    result.warnings.push(format!(
-                        "dbnum={dbnum} 定向房间重算有 {} 个元素还在 DbSet@{target_sesno} 上却折不出根、又查不出它们的祖先还在不在，退整库: {error:#}",
-                        stuck.len()
-                    ));
-                    return None;
-                }
-            };
-            let (still_stuck, out_of_scope) =
-                split_stuck_by_ancestry(&stuck, &unresolved_ancestors, &gone_ancestors);
-            if !out_of_scope.is_empty() {
-                println!(
-                    "dbnum={dbnum} 定向房间重算：{} 个命中的元素还在 DbSet@{target_sesno} 上、祖先链每一级也都在，却没有一级是本库的生成根（生成范围之外 / 历史遗留几何），整库也不算它，忽略；例如 {}",
-                    out_of_scope.len(),
-                    out_of_scope
-                        .iter()
-                        .take(5)
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join("、")
-                );
-            }
-            if !still_stuck.is_empty() {
-                result.warnings.push(format!(
-                    "dbnum={dbnum} 定向房间重算有 {} 个元素还在 DbSet@{target_sesno} 上却折不出本库的根、祖先链空或有一级已不在 T 上（反查命中 {} 个、停放链 {} 个；例如 {}），反查不完整，退整库",
-                    still_stuck.len(),
-                    affected.unresolved.len(),
-                    parked_unresolved.len(),
-                    still_stuck
-                        .iter()
-                        .take(5)
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join("、")
-                ));
-                return None;
-            }
-        }
-    }
-    let parked_elements: usize = parked.iter().map(|entry| entry.elements.len()).sum();
-    // 停放（U3 b 档）在**反查完成、分类过关**这一刻就做（F1，2026-09-19）——不再等结论定为 `Targeted`：每一段反查里别的库
-    // 的命中连同**那一段**换代（`from → to`）进那个库的槽，由它的下一个任务消费（按段停，那个库从它库上那一代起才接得上）。
-    // 反查本身已经完整，本库下面算没算齐、覆盖面对不对得上、退不退整库都不改变别的库欠什么；而等结论的话 `Failed`
-    // 不停放，B 库下一任务沿账本重走同一段时，不在册面板名下 B 成员的边已被本库那一笔面板级语句删掉——证据没了、
-    // 停放也没做，那些成员该落到别的房间就没人算。同 `from → to` 再停一次是并集（重试幂等）。停放链上的元素都是
-    // 本库的，没有要转停的。
-    for (swap, foreign) in swaps.iter().zip(&foreign_by_swap) {
-        for line in park_foreign_hits(dbnum, &swap.from_generation, &swap.to_generation, foreign) {
-            println!("dbnum={dbnum} 定向房间重算：{line}");
-        }
-    }
-    // 三路的根并起来（去重、按打包 refno 序）：各段反查命中的 + 停放链折出的 + 准入时点名的 ACK 代号不在链上的（F3）。
-    let mut roots: Vec<e3d_io::refno::RefNo> = affected
-        .roots
-        .iter()
-        .chain(parked_roots.iter())
-        .chain(stale_roots.iter())
-        .copied()
-        .collect();
-    roots.sort_by_key(|root| crate::fast_model::model_memory_store::packed_refno(*root));
-    roots.dedup();
-    // 面板级语句按链序拼：改号是逐段接力的（A→B 再 B→C），顺序反了第二句就找不到第一句改出来的号。末尾再补链上
-    // 每一块要反查的面板**自己的** `room_panel_relate`（F2：命中的是成员的根，面板自己的根多半不在集合里；按本任务
-    // 计算器的在册视图渲，多段点到同一块只渲一次）。整串进最后一笔事务（F1）。
-    let mut panel_statements = swaps
-        .iter()
-        .map(|swap| render_panel_delta_statements(&swap.panels))
-        .collect::<String>();
-    panel_statements.push_str(&render_recalc_panel_topology_statements(
-        rooms,
-        swaps
-            .iter()
-            .flat_map(|swap| swap.panels.recalc.iter().map(|entry| entry.panel)),
-    ));
-    match recompute_dbnum_room_edges(
-        target,
-        store,
+    match recompute_targeted_for_library(
+        env.persist,
         dbnum,
+        target_sesno.max(0) as u32,
+        reason,
+        swaps,
+        parked,
+        stale_roots,
+        expected_generation,
         rooms,
-        None,
-        RootScope::Targeted {
-            roots: &roots,
-            panel_statements: &panel_statements,
-        },
     )
     .await
     {
-        Ok(report) => {
-            println!(
-                "dbnum={dbnum} 定向房间重算完成（触发：{reason}；计算器 {}（本任务开工冻的）；换代段 {} 段 {}；反查 {}（{}）；停放链 {} 段 {} 个元素 → {} 根；ACK 代号不在链上点名 {} 根）：根 {}/{} 重算（投影里 {}、回读库 {}：读回几何 {} 条、{}ms）、面板级语句 {}、成员边 {}、事务 {}（最大 {} B）、ACK 对齐 {}、算不出 {}，耗时 {}ms",
-                rooms
-                    .resident_generation()
-                    .chars()
-                    .take(12)
-                    .collect::<String>(),
-                swaps.len(),
-                if !swaps.is_empty() {
-                    swaps
-                        .iter()
-                        .map(|swap| swap.summary())
-                        .collect::<Vec<_>>()
-                        .join("、")
-                } else if parked.is_empty() {
-                    "无（库上已与常驻同代，欠账只有点名的根——空段定向）".to_string()
-                } else {
-                    "无（欠账全在停放链上）".to_string()
-                },
-                affected.summary(),
-                affected.durable_timing(),
-                parked.len(),
-                parked_elements,
-                parked_roots.len(),
-                stale_roots.len(),
-                report.recomputed,
-                report.roots,
-                report.projected_roots,
-                report.durable_roots,
-                report.durable_records,
-                report.durable_read_ms,
-                report.panel_statements,
-                report.room_edges,
-                report.commits,
-                report.max_transaction_bytes,
-                report.acks_refreshed,
-                report.failed.len(),
-                report.elapsed_ms
-            );
-            if !report.failed.is_empty() {
-                return Some(settle_room_recompute_failures(
+        TargetedRecomputeOutcome::Succeeded { generation, .. } => {
+            Some(RoomRecomputeVerdict::Targeted(generation))
+        }
+        TargetedRecomputeOutcome::FallbackToWholeLibrary { warning } => {
+            result.warnings.push(warning);
+            None
+        }
+        TargetedRecomputeOutcome::Failed {
+            warnings,
+            failed_roots,
+        } => {
+            result.warnings.extend(warnings);
+            if !failed_roots.is_empty() {
+                Some(settle_room_recompute_failures(
                     dbnum,
                     "定向",
-                    &report.failed,
+                    &failed_roots,
                     result,
-                ));
+                ))
+            } else {
+                result.status = ManualUpdateStatus::Partial;
+                Some(RoomRecomputeVerdict::Failed)
             }
-            // 命中的每一根都要在回执里（点名的根按清单逐根走，对不上本不该出现）；出现了就不敢盖，退整库补齐。
-            // 盖的是重算那台计算器的代号（审核 P2-3）——就是本任务开工冻的那台、准入链的终点（入口处对过）。
-            // 别的库的命中在反查完成那一刻已经停放过（上面），这里只盖章。
-            let generation = rooms.resident_generation().to_string();
-            match room_recompute_uncovered(Some(&roots), &report.covered_roots) {
-                Some(uncovered) if uncovered.is_empty() => {
-                    // 盖章的那一刻，投影里 ACK 代号在链上任一代、没被命中的根一并对齐到链尾（F3）：它那一代到这一代之间
-                    // 面板动了什么各段都反查过，没命中就是边没变——与库上那一格是同一句话。此后本库「ACK ≠ 库上代号」只剩
-                    // 「盖章之后另一代写的」一种含义，下一个任务凭它点名、读侧凭它一票否决。
-                    let on_chain: std::collections::BTreeSet<String> = swaps
-                        .iter()
-                        .flat_map(|swap| [&swap.from_generation, &swap.to_generation])
-                        .chain(
-                            parked
-                                .iter()
-                                .flat_map(|entry| [&entry.from_generation, &entry.to_generation]),
-                        )
-                        .chain(std::iter::once(&generation))
-                        .cloned()
-                        .collect();
-                    let aligned = align_room_acks_along_chain(store, dbnum, &on_chain, &generation);
-                    if aligned > 0 {
-                        println!(
-                            "dbnum={dbnum} 定向房间重算：链上 {} 代、没命中的 {aligned} 根 ACK 房间代号一并对齐到 {}（边没变，与库上那一格同一句话）",
-                            on_chain.len(),
-                            generation.chars().take(12).collect::<String>()
-                        );
-                    }
-                    Some(RoomRecomputeVerdict::Targeted(generation))
-                }
-                _ => {
-                    result.warnings.push(format!(
-                        "dbnum={dbnum} 定向房间重算覆盖到 {} 根、命中 {} 根对不上，退整库补齐",
-                        report.covered_roots.len(),
-                        roots.len()
-                    ));
-                    None
-                }
-            }
-        }
-        Err(error) => {
-            result.status = ManualUpdateStatus::Partial;
-            result.warnings.push(format!(
-                "dbnum={dbnum} 定向房间重算写库 / 回读库失败（触发：{reason}；已提交的事务照样有效、下一次触发重来），这一版 model_sesno 不盖: {error:#}"
-            ));
-            Some(RoomRecomputeVerdict::Failed)
         }
     }
 }
@@ -3191,6 +3479,7 @@ fn task_catalogue_stamps(
 }
 
 async fn execute_model_only_body(
+    env: TaskEnv<'_>,
     mgr: &Arc<AiosDBManager>,
     registry: &'static TaskRegistry,
     job: &FrozenBatch,
@@ -3277,7 +3566,7 @@ async fn execute_model_only_body(
         .work_items
         .into_iter()
         .partition(|item| item.action == ModelWorkAction::RegenRoot);
-    let (derived_units, side_failures) = run_model_side_actions(mgr, &side_actions).await;
+    let (derived_units, side_failures) = run_model_side_actions(env, mgr, &side_actions).await;
     if !side_failures.is_empty() {
         warnings.push(format!(
             "模型恢复前置动作失败: {}",
@@ -3298,6 +3587,7 @@ async fn execute_model_only_body(
         worklist.extend(derived_units);
         let worklist = merge_unit_worklist(worklist);
         run_unit_worklist(
+            env,
             mgr,
             registry,
             &job.task_id,
@@ -3429,6 +3719,7 @@ fn unit_task_from_derived_root(
 /// 返回 `(级联展开出来的交付单元, 失败原因)`。一条失败不拦别的条——都是幂等动作，
 /// 调用方按「有没有失败」决定本批的模型生成让不让位。
 async fn run_model_side_actions(
+    env: TaskEnv<'_>,
     mgr: &AiosDBManager,
     items: &[ModelWorkItem],
 ) -> (Vec<UnitTask>, Vec<String>) {
@@ -3481,7 +3772,8 @@ async fn run_model_side_actions(
                     .await
             }
             ModelWorkAction::CascadeExpand => {
-                match crate::data_interface::manual_update::expand_live_reverse_cascade(refno).await
+                match crate::data_interface::manual_update::expand_live_reverse_cascade(env, refno)
+                    .await
                 {
                     Ok(roots) => {
                         derived.extend(roots.into_iter().map(|root| {
@@ -3653,6 +3945,27 @@ fn model_half_awaits_durable(initialization_closed_task: bool, db_type: &str) ->
     !initialization_closed_task && db_type.eq_ignore_ascii_case("DESI")
 }
 
+/// 这一批是不是断库停下的（T308）：执行体前后各读一次不清库出口的计数（[`link_lost_stops`]），多了就是。
+/// 初始化编排自己收过任务的不算——它那一笔已经写了标记，这里本来就不收尾。
+///
+/// [`link_lost_stops`]: crate::versioned_db::baseline_ingest::link_lost_stops
+fn link_loss_stopped_batch(
+    initialization_closed_task: bool,
+    stops_before: u64,
+    stops_after: u64,
+) -> bool {
+    !initialization_closed_task && stops_after > stops_before
+}
+
+/// 收尾那一笔（或兜底那一笔）断库没发出去时的任务状态：已经失败的仍是失败（停库的任务要报 failed），
+/// 别的照旧降为 Partial。
+fn status_after_link_lost_task_end(status: ManualUpdateStatus) -> ManualUpdateStatus {
+    match status {
+        ManualUpdateStatus::Failed => ManualUpdateStatus::Failed,
+        _ => ManualUpdateStatus::Partial,
+    }
+}
+
 /// 截断窗口的余量批次（ADR-017 拆窗）。
 ///
 /// 身份字段全部取自冻结批次，左端取刚提交的水位——右端由执行侧按预算再算一次，
@@ -3701,6 +4014,8 @@ fn requeue_window_remainder(
     if let Some(token) = frozen_source_token {
         BatchScheduler::global().record_frozen_source(job.dbnum, false, token);
     }
+    // 节点带出的批次（Spec 041）：余量是同一次的续跑，队列暂停时也得接着跑完。
+    BatchScheduler::global().inherit_node_origin(registry, job.dbnum);
     println!(
         "dbnum={} 截断窗口余量已排队：sesno {}..={}（task {}）",
         job.dbnum, outcome.info.start_sesno, outcome.info.end_sesno, outcome.info.task_id
@@ -3741,6 +4056,7 @@ fn failed_window_result(
             modified_elements: 0,
             deleted_elements: 0,
             credential_advance: None,
+            model_base_sesno: None,
         }),
         units: Vec::new(),
         warnings: std::mem::take(warnings),
@@ -3753,7 +4069,22 @@ fn failed_window_result(
     }
 }
 
+/// 初始化收尾：任务行的总数 / 完成 / 失败按逐根回执清单对齐。只能对齐、不能逐个加一：初始化跑的时候
+/// 采样器已经把完成数抄进了任务行（`ingest_progress`），再加就是两遍。
+fn align_initialization_units(registry: &TaskRegistry, task_id: &str, units: &[ModelUnitResult]) {
+    let failed = units
+        .iter()
+        .filter(|unit| unit.status == UnitGenStatus::Failed)
+        .count();
+    registry.set_unit_totals(task_id, units.len() as u32);
+    registry.set_units_done(task_id, units.len() as u32);
+    if failed > 0 {
+        registry.set_units_failed(task_id, failed as u32);
+    }
+}
+
 async fn execute_frozen_batch_body(
+    env: TaskEnv<'_>,
     mgr: &Arc<AiosDBManager>,
     registry: &'static TaskRegistry,
     job: &FrozenBatch,
@@ -3771,6 +4102,7 @@ async fn execute_frozen_batch_body(
         let _data_write = crate::data_interface::batch_scheduler::BatchScheduler::global()
             .begin_data_write(job.dbnum);
         mgr.execute_one_dbnum(
+            env,
             &job.project,
             &cand,
             job.previous_observed_sesno,
@@ -3865,7 +4197,7 @@ async fn execute_frozen_batch_body(
     // 原先排进补偿队列的 SYST 派生作业是空转，随非空间补偿队列一起删掉（ADR-071 D9，d-300）。
     if applied && job.db_type == "SYST" {
         registry.set_stage(&job.task_id, "mdb_reload");
-        let option = aios_core::get_db_option();
+        let option = env.db_option;
         let reloaded = tokio::task::spawn_blocking(move || {
             crate::data_interface::mdb_membership::reload_declaration_and_rebind(
                 option,
@@ -3903,7 +4235,7 @@ async fn execute_frozen_batch_body(
     registry.set_stage(&job.task_id, "side_actions");
     let mut derived_units = Vec::new();
     if !defer_model_phase {
-        let (derived, failures) = run_model_side_actions(mgr, &side_actions).await;
+        let (derived, failures) = run_model_side_actions(env, mgr, &side_actions).await;
         derived_units = derived;
         if !failures.is_empty() {
             warnings.push(format!(
@@ -3951,6 +4283,7 @@ async fn execute_frozen_batch_body(
         new_units.extend(derived_units);
         let worklist = merge_unit_worklist(new_units);
         run_unit_worklist(
+            env,
             mgr,
             registry,
             &job.task_id,
@@ -3965,13 +4298,10 @@ async fn execute_frozen_batch_body(
         (Vec::new(), true)
     };
     // 初始化的模型单元已经在编排里直写完成：逐根回执并进本任务的单元清单（面板 / 判决 / 聚合状态
-    // 都从这份清单读），总数按它对齐。
+    // 都从这份清单读），三个数按它对齐。
     let initialization_closed_task = initialization.is_some();
     if let Some(init) = initialization.take() {
-        registry.set_unit_totals(&job.task_id, init.units.len() as u32);
-        for _ in &init.units {
-            registry.bump_units_done(&job.task_id);
-        }
+        align_initialization_units(registry, &job.task_id, &init.units);
         units.extend(init.units);
     }
 
@@ -3994,15 +4324,6 @@ async fn execute_frozen_batch_body(
         settlement_failed = true;
     }
     side_effect_failed |= settlement_failed;
-
-    // 异地同步发布（与旧自动路径对齐：数据批次成功才发布该文件）。
-    #[cfg(feature = "mqtt")]
-    if applied {
-        // 报真正应用到的会话号，与紧邻的 SYST 派生入账同口径；`job.end_sesno`
-        // 是入队时的预期上界，冻结重扫之后可能已经不是它了。
-        let end_sesno = batch.as_ref().map_or(job.end_sesno, |b| b.end_sesno);
-        publish_sync(mgr, job, end_sesno).await;
-    }
 
     // 整库房间重算的接力（`RoomOnly`，d-819 / ADR-073 D13）：规划器排了 `RoomOnly` 工作项（本窗碰了
     // 房间定义族），或开工前对齐换了房间代号。真跑在执行体收尾段——本批根刷盘之后（那时本库没有
@@ -4176,16 +4497,17 @@ async fn run_single_unit(
 ///
 /// [`persist_roots_batched`]: crate::fast_model::model_db_adapter::persist_roots_batched
 async fn persist_republished_roots(
+    env: TaskEnv<'_>,
     dbnum: u32,
     roots: &[String],
     rooms: Option<&crate::fast_model::room_model::MemoryRoomCalculator>,
 ) -> anyhow::Result<std::collections::HashMap<String, String>> {
-    use crate::fast_model::model_db_adapter::{PersistTarget, persist_roots_batched};
+    use crate::fast_model::model_db_adapter::persist_roots_batched;
     let refnos = roots
         .iter()
         .map(|root| crate::fast_model::e3d_model_service::parse_refno(root))
         .collect::<anyhow::Result<Vec<_>>>()?;
-    if crate::options::store_mode().is_durable() {
+    if env.store_mode.is_durable() {
         // Completed roots already crossed the ModelWriteBehind::publish seam,
         // while replayed roots skipped publish at the idempotence gate; ensure
         // any unacknowledged landed root is tracked by write-behind before the
@@ -4195,7 +4517,7 @@ async fn persist_republished_roots(
         return Ok(std::collections::HashMap::new());
     }
     let batched = persist_roots_batched(
-        PersistTarget::process(),
+        env.persist,
         crate::fast_model::model_memory_store::ModelMemoryStore::global(),
         dbnum,
         &refnos,
@@ -4216,6 +4538,7 @@ async fn persist_republished_roots(
 /// 是否有落库失败)`。执行体本身保守：任一前置不满足就把那根放进回退，所以这里不再判断、
 /// 只按它的分派落结果。
 async fn run_rigid_motion_units(
+    env: TaskEnv<'_>,
     transform_tasks: Vec<crate::data_interface::manual_update::UnitTask>,
     registry: &'static TaskRegistry,
     task_id: &str,
@@ -4268,8 +4591,7 @@ async fn run_rigid_motion_units(
     for ((dbnum, sesno), group) in by_window {
         // 便宜路只支持「投影记录左乘 Δ 后按 regen 同款合块落库」这一种发布模式。读透+durable
         // 直落 / 内存库一律回退整根重算（回退永远正确）。
-        let supported = (!crate::options::data_face().is_read_through()
-            || !crate::options::store_mode().is_durable())
+        let supported = (!env.data_face.is_read_through() || !env.store_mode.is_durable())
             && !crate::data_interface::model_read_route::memory_only_for(dbnum);
         if !supported {
             for mut task in group {
@@ -4339,20 +4661,21 @@ async fn run_rigid_motion_units(
             .filter(|root| completed.contains(root) || replayed.contains(root))
             .collect();
         let mut persist_failures =
-            match persist_republished_roots(dbnum, &landed_roots, task_rooms.as_deref()).await {
-            Ok(failures) => failures,
-            Err(error) => {
-                warnings.push(format!(
-                    "dbnum={dbnum} 刚体前移根落库报错，本组 {} 个单元回退整根重算: {error:#}",
-                    landed_roots.len()
-                ));
-                settlement_failed = true;
-                landed_roots
-                    .iter()
-                    .map(|root| (root.clone(), format!("persist error: {error:#}")))
-                    .collect()
-            }
-        };
+            match persist_republished_roots(env, dbnum, &landed_roots, task_rooms.as_deref()).await
+            {
+                Ok(failures) => failures,
+                Err(error) => {
+                    warnings.push(format!(
+                        "dbnum={dbnum} 刚体前移根落库报错，本组 {} 个单元回退整根重算: {error:#}",
+                        landed_roots.len()
+                    ));
+                    settlement_failed = true;
+                    landed_roots
+                        .iter()
+                        .map(|root| (root.clone(), format!("persist error: {error:#}")))
+                        .collect()
+                }
+            };
         for mut task in group {
             // 重放（回执已在 T）的根按完成计：投影一字未动，但落库 / 回执照做。
             let replay = replayed.contains(&task.root_refno);
@@ -4429,6 +4752,7 @@ async fn run_rigid_motion_units(
 /// 分派落结果。同一根的 transform 提示已在这之前被刚体路消费或清掉（实施约束 7：transform 优先、
 /// unit 兜底），所以到这里的单元只剩「单元级还是整根」一个问题。
 async fn run_unit_publish_units(
+    env: TaskEnv<'_>,
     unit_tasks: Vec<crate::data_interface::manual_update::UnitTask>,
     registry: &'static TaskRegistry,
     task_id: &str,
@@ -4485,8 +4809,7 @@ async fn run_unit_publish_units(
     for ((dbnum, base_sesno, sesno), group) in by_window {
         // 与刚体路同一条准入：便宜路只支持「改内存投影后按 regen 同款合块落库」这一种发布模式。
         // 读透+durable 直落 / 内存库一律回退整根重算（回退永远正确）。
-        let supported = (!crate::options::data_face().is_read_through()
-            || !crate::options::store_mode().is_durable())
+        let supported = (!env.data_face.is_read_through() || !env.store_mode.is_durable())
             && !crate::data_interface::model_read_route::memory_only_for(dbnum);
         if !supported {
             for mut task in group {
@@ -4501,14 +4824,14 @@ async fn run_unit_publish_units(
         }
         let units: Vec<crate::fast_model::e3d_model_service::UnitPublishUnit> = group
             .iter()
-            .map(|task| crate::fast_model::e3d_model_service::UnitPublishUnit {
-                root_refno: task.root_refno.clone(),
-                source_start_sesno: base_sesno,
-                // D10：规划器点名「只被 no_model 候选碰到」的根，空子计划许只推回执。
-                no_model_only: task
-                    .unit_publish
-                    .is_some_and(|hint| hint.no_model_only),
-            })
+            .map(
+                |task| crate::fast_model::e3d_model_service::UnitPublishUnit {
+                    root_refno: task.root_refno.clone(),
+                    source_start_sesno: base_sesno,
+                    // D10：规划器点名「只被 no_model 候选碰到」的根，空子计划许只推回执。
+                    no_model_only: task.unit_publish.is_some_and(|hint| hint.no_model_only),
+                },
+            )
             .collect();
         let started = std::time::Instant::now();
         let (completed, replayed, mut fallbacks, receipt_only): (
@@ -4563,20 +4886,21 @@ async fn run_unit_publish_units(
             .filter(|root| completed.contains(root) || replayed.contains(root))
             .collect();
         let mut persist_failures =
-            match persist_republished_roots(dbnum, &landed_roots, task_rooms.as_deref()).await {
-            Ok(failures) => failures,
-            Err(error) => {
-                warnings.push(format!(
-                    "dbnum={dbnum} 单元级发布根落库报错，本组 {} 个单元回退整根重算: {error:#}",
-                    landed_roots.len()
-                ));
-                settlement_failed = true;
-                landed_roots
-                    .iter()
-                    .map(|root| (root.clone(), format!("persist error: {error:#}")))
-                    .collect()
-            }
-        };
+            match persist_republished_roots(env, dbnum, &landed_roots, task_rooms.as_deref()).await
+            {
+                Ok(failures) => failures,
+                Err(error) => {
+                    warnings.push(format!(
+                        "dbnum={dbnum} 单元级发布根落库报错，本组 {} 个单元回退整根重算: {error:#}",
+                        landed_roots.len()
+                    ));
+                    settlement_failed = true;
+                    landed_roots
+                        .iter()
+                        .map(|root| (root.clone(), format!("persist error: {error:#}")))
+                        .collect()
+                }
+            };
         for mut task in group {
             let replay = replayed.contains(&task.root_refno);
             if completed.contains(&task.root_refno) || replay {
@@ -4663,6 +4987,7 @@ async fn run_unit_publish_units(
 /// 账本记同一句原因，不白跑几何等到 flush 才判死（此前 flush 冻不出计算器时每根记
 /// `room calculator unavailable for this task`，与这里同一句）。
 async fn run_unit_worklist(
+    env: TaskEnv<'_>,
     mgr: &Arc<AiosDBManager>,
     registry: &'static TaskRegistry,
     task_id: &str,
@@ -4737,7 +5062,9 @@ async fn run_unit_worklist(
     let (deferred, worklist) = split_backing_off_units(worklist, Instant::now());
     if let (Some(dbnum), Some((_, soonest))) = (
         dbnum,
-        deferred.iter().min_by_key(|(_, deferral)| deferral.remaining),
+        deferred
+            .iter()
+            .min_by_key(|(_, deferral)| deferral.remaining),
     ) {
         println!(
             "模型根退避 dbnum={dbnum} 本轮不重算 {} 根（最快 {}s 后到期；失败根逐次翻倍退避，30 s 起、10 min 封顶）",
@@ -4785,11 +5112,36 @@ async fn run_unit_worklist(
         .map(|task| task.root_refno.clone())
         .collect();
     let snapshot_started = Instant::now();
-    let rooms_before = crate::data_interface::unit_room_snapshot::snapshot(&snapshot_roots).await;
+    // 门（空表 / 根数上限 / 房间归属开关 / 读透形态）是 `unit_room_snapshot::gate_skips` 的判据，
+    // 与「后」快照同一套；走 `_on` 版不再经过包装层，判定由这里显式调。
+    let snapshot_gated = crate::data_interface::unit_room_snapshot::gate_skips(
+        &snapshot_roots,
+        crate::options::room_membership(),
+        env.data_face,
+    );
+    let rooms_before = if snapshot_gated {
+        std::collections::HashMap::new()
+    } else {
+        match crate::data_interface::unit_room_snapshot::snapshot_on(env.db, &snapshot_roots).await
+        {
+            Ok(map) => map,
+            Err(error) => {
+                log::warn!("单元房间快照读失败，回执里不带房间前后: {error:#}");
+                std::collections::HashMap::new()
+            }
+        }
+    };
     let rooms_before_ms = snapshot_started.elapsed().as_millis();
     // 几何的「前」同一处拍（计划 2026-10-24 W4）：整根重算先删行再写行，过了这一行就问不到了。
-    let geometry_before =
-        crate::data_interface::unit_geometry_snapshot::snapshot(&snapshot_roots).await;
+    let geometry_gated = crate::data_interface::unit_geometry_snapshot::gate_skips(
+        &snapshot_roots,
+        env.data_face,
+    );
+    let geometry_before = if geometry_gated {
+        std::collections::HashMap::new()
+    } else {
+        crate::data_interface::unit_geometry_snapshot::snapshot_on(env.db, &snapshot_roots).await
+    };
     // 两次快照的账要自己出声（#66：第一版按构件扫 `room_relate` 整表，60 根一窗前后共 29 分钟藏在「数据应用+模型生成」里）。
     println!(
         "[单元快照] 开工前 根={} 房间 {}ms（拍到 {} 根） 几何 {}ms（拍到 {} 根）",
@@ -4809,6 +5161,7 @@ async fn run_unit_worklist(
         std::collections::HashMap::new();
     if !transform_tasks.is_empty() {
         let (mut transform_results, requeue, transform_settlement_failed) = run_rigid_motion_units(
+            env,
             transform_tasks,
             registry,
             task_id,
@@ -4833,6 +5186,7 @@ async fn run_unit_worklist(
         std::collections::HashMap::new();
     if !unit_tasks.is_empty() {
         let (mut unit_results, requeue, unit_settlement_failed) = run_unit_publish_units(
+            env,
             unit_tasks,
             registry,
             task_id,
@@ -5055,10 +5409,12 @@ async fn run_unit_worklist(
         }
     }
     // 几何的「后」照旧在这里拍：`unit_geometry_snapshot` 先问投影，投影里就是这进程刚算好的「后」。
+    // 门不必重判：能走到这里说明「前」拍到了，同一个 `snapshot_roots` 已经过门。
     let after_started = Instant::now();
     if !geometry_before.is_empty() {
         let geometry_after =
-            crate::data_interface::unit_geometry_snapshot::snapshot(&snapshot_roots).await;
+            crate::data_interface::unit_geometry_snapshot::snapshot_on(env.db, &snapshot_roots)
+                .await;
         for result in &mut results {
             let before = geometry_before.get(&result.root_refno);
             let after = geometry_after.get(&result.root_refno);
@@ -5158,9 +5514,11 @@ fn render_batch_steps_line(dbnum: u32, task_id: &str, steps: &[TaskStep], droppe
 /// 「死在收集增量这一步」说得清清楚楚，却唯独缺了「为什么」，而收集口有十几个各
 /// 自具名的硬失败出口，光靠阶段行分不出是哪一个。
 ///
-/// 三条纪律：
+/// 四条纪律：
 /// - `batch` 缺席（冻结重扫就失败、批次压根没建起来）时回落到 warnings，不许空手
-///   而归；并且**报出这一句是从哪儿来的**——两个来源的权威性不一样。
+///   而归；并且**报出这一句是从哪儿来的**——几个来源的权威性不一样。
+/// - `batch` 缺席而单元清单里有没生成成的根（只跑模型的任务就是这个形状）时，原因是
+///   那几个根和它们的错误原话（[`failed_roots_summary`]，GitHub #154），排在 warnings 前面。
 /// - warnings 截断并报剩余条数：净窗口的口径标注一条就一百多字，整串打出来会把
 ///   上方的阶段行冲掉，而阶段行正是判断死在哪一步的依据。
 /// - 只在非成功终态调用，成功批次一行都不加。
@@ -5168,11 +5526,12 @@ fn render_failure_reason_lines(
     dbnum: u32,
     task_id: &str,
     batch_message: Option<&str>,
+    units: &[ModelUnitResult],
     warnings: &[String],
 ) -> Vec<String> {
     const SHOWN: usize = 3;
     let head = format!("[增量] 失败原因 task={task_id} dbnum={dbnum}");
-    let (reason, from) = failure_reason(batch_message, warnings);
+    let (reason, from) = failure_reason(batch_message, units, warnings);
 
     let mut out = vec![format!("{head} 来源={from} {reason}")];
     for warning in warnings.iter().take(SHOWN) {
@@ -5191,20 +5550,121 @@ fn render_failure_reason_lines(
 /// 控制台行与落盘记录必须念同一句：两处各自挑一次来源，就会出现「屏幕上说 A、
 /// 文件里说 B」，而这两句的权威性本来就不一样——`batch.message` 是收集/写回口
 /// 自己抛的原话，`warnings.last()` 在硬失败路径上很可能只是一条口径标注。
-fn failure_reason(batch_message: Option<&str>, warnings: &[String]) -> (String, &'static str) {
-    match batch_message {
-        Some(message) => (message.to_string(), "result.batch.message"),
-        None => match warnings.last() {
-            Some(warning) => (
-                warning.clone(),
-                "warnings.last()（本批没有 batch，多半是冻结重扫阶段就失败了）",
-            ),
-            None => (
-                "本批既无回执消息也无告警——这是引擎缺陷，请带走 logs/ 整个目录".to_string(),
-                "无",
-            ),
-        },
+///
+/// 来源依次是：数据批次自己的原话；没生成成的根（[`failed_roots_summary`]）；告警的最后一条。
+/// 第二个来源是 GitHub #154 补的：只跑模型的任务没有数据批次，根失败、还在按退避重试时告警里也没有
+/// 这件事（判死那一次才写）。此前这种失败的原因取到的是告警里不相干的最后一条——现场是别的根的「未产管」
+/// 标注——告警是空的时候落到最后那句兜底话上，一次原因明明白白的失败被说成了引擎缺陷。兜底话只留给三样
+/// 都没有的时候。
+fn failure_reason(
+    batch_message: Option<&str>,
+    units: &[ModelUnitResult],
+    warnings: &[String],
+) -> (String, &'static str) {
+    if let Some(message) = batch_message {
+        return (message.to_string(), "result.batch.message");
     }
+    if let Some(roots) = failed_roots_summary(units) {
+        return (roots, "result.units（没生成成的根）");
+    }
+    match warnings.last() {
+        Some(warning) => (
+            warning.clone(),
+            "warnings.last()（本批没有 batch，多半是冻结重扫阶段就失败了）",
+        ),
+        None => (
+            "本批既无回执消息、也没有没生成成的根、也无告警——这是引擎缺陷，请带走 logs/ 整个目录"
+                .to_string(),
+            "无",
+        ),
+    }
+}
+
+/// [`failed_roots_summary`] 里点名几根；多的只报个数。
+const FAILED_ROOTS_SHOWN: usize = 3;
+/// [`failed_roots_summary`] 里每根的错误原话最多留几个字；全文在任务回执的单元清单里。
+const FAILED_ROOT_ERROR_CHARS: usize = 200;
+
+/// 没生成成的根的一句话摘要（GitHub #154）：一共几根，前 [`FAILED_ROOTS_SHOWN`] 根各是谁（根、noun）、
+/// 各自的错误原话；一根失败的都没有回 `None`。
+///
+/// 只跑模型的任务，「为什么败」只在单元清单里：没有数据批次的消息，根失败、还在按退避重试时告警里也没有
+/// 这件事（判死那一次才写）——告警里有的是别的根的生成标注。不从这里取，停下来的那句话与控制台那一行说的
+/// 就是告警里不相干的最后一条，告警是空的时候是兜底话、是「引擎缺陷」。
+///
+/// 错误原话取单元自己的 `message`——生成器报的错、`durable flush: …`、退避中没重算的那句（带着上次的错）——
+/// 换行压成空格（控制台那一行不许被撑成几行），截到 [`FAILED_ROOT_ERROR_CHARS`] 字、截过的补一个「…」。
+/// 与上一根同一句的写「同上」：冻不出房间计算器那种失败，每一根都是同一句话。
+fn failed_roots_summary(units: &[ModelUnitResult]) -> Option<String> {
+    let failed = units
+        .iter()
+        .filter(|unit| unit.status != UnitGenStatus::Generated);
+    let total = failed.clone().count();
+    if total == 0 {
+        return None;
+    }
+    let mut previous: Option<&str> = None;
+    let mut named = Vec::with_capacity(FAILED_ROOTS_SHOWN);
+    for unit in failed.take(FAILED_ROOTS_SHOWN) {
+        let error = unit
+            .message
+            .as_deref()
+            .map(str::trim)
+            .filter(|message| !message.is_empty());
+        let said = match error {
+            None => "没有留下错误信息".to_string(),
+            Some(error) if previous == Some(error) => "同上".to_string(),
+            Some(error) => {
+                let one_line = error.split_whitespace().collect::<Vec<_>>().join(" ");
+                let mut clipped = one_line
+                    .chars()
+                    .take(FAILED_ROOT_ERROR_CHARS)
+                    .collect::<String>();
+                if one_line.chars().nth(FAILED_ROOT_ERROR_CHARS).is_some() {
+                    clipped.push('…');
+                }
+                clipped
+            }
+        };
+        previous = error;
+        let noun = unit.noun.trim();
+        named.push(if noun.is_empty() {
+            format!("{}：{said}", unit.root_refno)
+        } else {
+            format!("{}（{noun}）：{said}", unit.root_refno)
+        });
+    }
+    let mut summary = format!("{total} 根没生成成：{}", named.join("；"));
+    if total > FAILED_ROOTS_SHOWN {
+        summary.push_str(&format!("；另有 {} 根", total - FAILED_ROOTS_SHOWN));
+    }
+    Some(summary)
+}
+
+/// 失败账上记的那句「这一次败在哪」：`/health.batch_failures.<dbnum>.reason`、阶段阻断、整库重排次数账
+/// （`/health.whole_library_retries.<dbnum>.reason`）用它，到上限停下时它接在 [`whole_library_cap_message`]
+/// 的「最近一次」后面。
+///
+/// 只跑模型的任务（`ModelOnly`）先说没生成成的根（[`failed_roots_summary`]，GitHub #154）：这种任务停下来
+/// 只有两种原因——失败的根都已判死、整库重排到次数上限——都是根的事，而告警的最后一条说的不一定是根
+/// （判死的根各有一条告警，但别的根的生成标注、收尾那一笔与双水位判决的告警都可以排在它们后面；还在按退避
+/// 重试的根一条都没有）。一根失败的都没有（败在规划、收尾那一笔）才取告警的最后一条。
+///
+/// 带数据窗口的任务不看单元清单，照旧取告警的最后一条：它记进失败账是因为数据窗口没收口，口径不变。
+/// 两样都没有用兜底话。权威的那句原话与它的出处在同一个任务的 `batch_failure` 落盘记录里
+/// （[`failure_reason`]）。
+fn ledger_failure_sentence(
+    dbnum: u32,
+    intent: crate::data_interface::batch_queue::BatchIntent,
+    units: &[ModelUnitResult],
+    warnings: &[String],
+) -> String {
+    let roots = (intent == crate::data_interface::batch_queue::BatchIntent::ModelOnly)
+        .then(|| failed_roots_summary(units))
+        .flatten();
+    roots
+        .or_else(|| warnings.last().cloned())
+        .unwrap_or_else(|| format!("dbnum={dbnum} 数据批次未完整收口"))
 }
 
 /// 生成根列表的日志渲染：多到刷屏时只留前若干个。
@@ -5225,13 +5685,9 @@ fn render_roots(roots: &[String]) -> String {
     }
 }
 
-/// 队列跑空后的收尾轮：范围重扫、认领迟到的批次、启动补房间段、空间树落盘、模型门（ADR-011 §8）。
-///
-/// 积压补偿 / 模型 pending 消化 / 文件轮次补发布这几段随第二条异步账退了（ADR-072 D5）：
-/// 模型与房间工作都随各自的 dbnum 任务同步做完，这里没有「积压」可消化。
-async fn idle_round(mgr: &Arc<AiosDBManager>, _registry: &'static TaskRegistry) {
-    let initialization =
-        crate::data_interface::initialization_phase::InitializationCoordinator::global();
+/// 阶段 / 范围刷新重扫：空闲轮的第一步；队列暂停而有节点带出的行在等时（Spec 041），主循环也调它——
+/// 初始化换阶段之后状态是「等重扫」，不重扫下一阶段的行就过不了阶段闸。
+async fn rescan_for_phase_or_scope(mgr: &Arc<AiosDBManager>) {
     // 范围可能刚变宽（见 [`SCOPE_DIRTY`]）：先把新进范围的库找出来入队，它们没有
     // 自己的文件事件，错过这一轮就要等下次重启。入队会唤醒本 worker，下一圈就消费。
     let phase_rescan =
@@ -5271,6 +5727,16 @@ async fn idle_round(mgr: &Arc<AiosDBManager>, _registry: &'static TaskRegistry) 
             }
         }
     }
+}
+
+/// 队列跑空后的收尾轮：范围重扫、认领迟到的批次、启动补房间段、空间树落盘、模型门（ADR-011 §8）。
+///
+/// 积压补偿 / 模型 pending 消化 / 文件轮次补发布这几段随第二条异步账退了（ADR-072 D5）：
+/// 模型与房间工作都随各自的 dbnum 任务同步做完，这里没有「积压」可消化。
+async fn idle_round(mgr: &Arc<AiosDBManager>, _registry: &'static TaskRegistry) {
+    let initialization =
+        crate::data_interface::initialization_phase::InitializationCoordinator::global();
+    rescan_for_phase_or_scope(mgr).await;
 
     // 第二条异步账（模型 pending 积压 / 死信 / 文件轮次补发布 / 空间 pending）随 ADR-072 D5
     // 退了：模型与房间工作都随各自的 dbnum 任务同步做完，空闲轮没有「积压」可消化。
@@ -5564,29 +6030,94 @@ fn assert_refresh_candidate_snapshot_contract() {
     assert!(body.contains("frozen: Some(frozen)"));
 }
 
-/// 数据批次成功后的异地同步发布（与旧 `execute_incr_update` 成功路径对齐）。
-#[cfg(feature = "mqtt")]
-async fn publish_sync(mgr: &Arc<AiosDBManager>, job: &FrozenBatch, _end_sesno: i32) {
-    use crate::data_interface::sync_publisher::SyncPublisher;
-
-    let publisher = SyncPublisher::new(mgr.mqtt_client.clone());
-    let outcome = publisher.publish_file(&job.path, job.dbnum).await;
-    for error in &outcome.errors {
-        println!("SyncPublisher 错误: {error}");
-    }
-    if !outcome.published.is_empty() || !outcome.skipped.is_empty() {
-        println!(
-            "SyncPublisher(batch dbnum={}): published={}, skipped={}",
-            job.dbnum,
-            outcome.published.len(),
-            outcome.skipped.len()
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 汇总行后面跟告警原文：行首 `[WARN]`，最多 [`BATCH_WARNINGS_LOGGED`] 条，多的报个数；没告警不出行。
+    #[test]
+    fn batch_warnings_are_spelled_out_after_the_summary_line() {
+        assert!(batch_warning_lines(5101, &[]).is_empty());
+        assert_eq!(
+            batch_warning_lines(5101, &["写入标记未收口 dbnum=5101".to_owned()]),
+            ["[WARN] 数据批次告警 dbnum=5101: 写入标记未收口 dbnum=5101"]
+        );
+        let many: Vec<String> = (1..=7).map(|n| format!("第 {n} 条")).collect();
+        let lines = batch_warning_lines(5101, &many);
+        assert_eq!(lines.len(), BATCH_WARNINGS_LOGGED + 1);
+        assert!(lines.iter().all(|line| line.starts_with("[WARN] ")));
+        assert_eq!(
+            lines[BATCH_WARNINGS_LOGGED],
+            "[WARN] 数据批次告警 dbnum=5101: 另有 2 条，见任务回执"
+        );
+
+        let batch = include_str!("batch_worker.rs")
+            .split_once("async fn execute_frozen_batch(")
+            .expect("execute_frozen_batch")
+            .1
+            .split_once("\nfn batch_warning_lines(")
+            .expect("helper follows")
+            .0;
+        let summary = batch.find("数据批次 阶段耗时").expect("summary line");
+        let spelled = batch
+            .find("batch_warning_lines(job.dbnum, &result.warnings)")
+            .expect("批次收尾要把告警原文打出来");
+        assert!(summary < spelled, "原文跟在汇总行后面");
+    }
+
+    /// 初始化收尾只对齐、不加一：采样器跑着时已经抄进任务行的完成数不会再被算一遍（spec 041 T405）。
+    #[test]
+    fn closing_an_initialization_aligns_the_unit_counts_instead_of_adding() {
+        let unit = |status| ModelUnitResult {
+            dbnum: 7997,
+            root_refno: "24384/3".into(),
+            noun: "EQUI".into(),
+            status,
+            attempts: 1,
+            message: None,
+            old_owner: None,
+            new_owner: None,
+            kind: crate::data_interface::manual_update::UnitKind::Regen,
+            transform_fallback_reason: None,
+            unit_fallback_reason: None,
+            rooms_before: None,
+            rooms_after: None,
+            geometry_before: None,
+            geometry_after: None,
+            geometry_diff: None,
+        };
+        let registry = TaskRegistry::default();
+        registry.insert_queued_batch("T-init", "P", 7997, "DESI", 1, None, 2, None);
+        registry.set_unit_totals("T-init", 3);
+        registry.set_units_done("T-init", 3);
+        registry.set_units_failed("T-init", 1);
+        // 收尾段本窗工作单是空的（`run_unit_worklist` 开头那句）：分母不被打回 0。
+        registry.set_unit_totals("T-init", 0);
+        let entry = registry.get("T-init").expect("task row");
+        assert_eq!((entry.total_units, entry.units_done), (Some(3), Some(3)));
+
+        let units = [
+            unit(UnitGenStatus::Generated),
+            unit(UnitGenStatus::Failed),
+            unit(UnitGenStatus::Generated),
+        ];
+        align_initialization_units(&registry, "T-init", &units);
+
+        let entry = registry.get("T-init").expect("task row");
+        assert_eq!(
+            (entry.total_units, entry.units_done, entry.units_failed),
+            (Some(3), Some(3), Some(1))
+        );
+
+        let fresh = TaskRegistry::default();
+        fresh.insert_queued_batch("T-quiet", "P", 7997, "DESI", 1, None, 2, None);
+        align_initialization_units(&fresh, "T-quiet", &units[..1]);
+        let entry = fresh.get("T-quiet").expect("task row");
+        assert_eq!(
+            (entry.total_units, entry.units_done, entry.units_failed),
+            (Some(1), Some(1), None)
+        );
+    }
 
     /// 完成屏障批次侧：三件事同时成立才算这一轮跑完了。任何一件不成立都不发布——
     /// 这正是 F-C 的起点，不是缺陷。
@@ -5683,8 +6214,7 @@ mod tests {
             data: None,
             target_time: None,
             model: Some(outcome),
-            info: None,
-            closes_task: true,
+            model_base_sesno: None,
         });
         assert!(
             sql.contains("model_sesno = math::max([model_sesno ?: 0, 26])"),
@@ -5718,7 +6248,7 @@ mod tests {
     }
 
     /// ADR-076 D2 / D5（增量路计划 S2）：持久档不再把水位交给 write-behind 代盖——任务先等自己那批根
-    /// 的 durable ACK，再在收尾那一笔里连 `finished`、Ref0 统计一起盖 `model_sesno`。持久 / 非持久
+    /// 的 durable ACK，再在收尾那一笔里连 `finished` 一起盖 `model_sesno`。持久 / 非持久
     /// 的二分消失：非持久档的根从不登记，栅栏立刻放行，两档同一段代码。
     #[test]
     fn the_task_stamps_model_sesno_only_after_its_roots_are_durable() {
@@ -5749,12 +6279,10 @@ mod tests {
             closing.contains("commit_task_end_on("),
             "等完才是收尾那一笔: {closing}"
         );
-        for fact in ["closes_task: true", "info: ref0_snapshot", "model: model_outcome"] {
-            assert!(
-                closing.contains(fact),
-                "收尾一笔 = model_sesno + finished + Ref0，少了 `{fact}`: {closing}"
-            );
-        }
+        assert!(
+            closing.contains("model: model_outcome"),
+            "收尾一笔 = model_sesno + finished，少了 `model: model_outcome`: {closing}"
+        );
         for retired in [
             "enqueue_model_watermark_write_behind",
             "request_settlement",
@@ -5844,8 +6372,8 @@ mod tests {
         );
     }
 
-    /// ADR-076 D5（增量路计划 D4）：一个任务只调一次 `commit_task_end_on`——中途那笔 Ref0 统计已并进
-    /// 收尾。兜底那一笔（W1）只在收尾失败时才走，是同一件事的重试，不是第二个写点。
+    /// ADR-076 D5（增量路计划 D4）：一个任务只调一次 `commit_task_end_on`，没有中途那一笔。
+    /// 兜底那一笔（W1）只在收尾失败时才走，是同一件事的重试，不是第二个写点。
     #[test]
     fn commit_task_end_is_called_once_per_task() {
         let source = include_str!("batch_worker.rs");
@@ -5873,10 +6401,14 @@ mod tests {
             fallback.contains("if !write_marker_closed"),
             "兜底只在收尾那一笔没落时才走: {fallback}"
         );
+        let mid_task = before
+            .split_once("registry.set_stage(&job.task_id, \"task_end\")")
+            .expect("task_end stage")
+            .0;
         assert_eq!(
-            body.matches("closes_task: false").count(),
+            mid_task.matches("commit_task_end_on(").count(),
             0,
-            "中途那一笔已并进收尾，不许再有不收标记的写点: {body}"
+            "收尾这一笔恒宣告写完，task_end 阶段之前不许有写点: {mid_task}"
         );
     }
 
@@ -5933,8 +6465,7 @@ mod tests {
     /// 增量路计划 D3：判死的根记进 `dead_roots`、对应单元记 Failed 带 `durable flush:`，收尾那一笔
     /// 不盖 `model_sesno` 但照收标记；预算用尽的同样放弃、同样不盖，但不算死。全 ACK 才盖。
     #[test]
-    fn an_abandoned_root_leaves_the_task_partial_the_watermark_unstamped_and_the_marker_finished()
-    {
+    fn an_abandoned_root_leaves_the_task_partial_the_watermark_unstamped_and_the_marker_finished() {
         use crate::data_interface::task_end::{
             RoomGenerationStamp, TaskEnd, TaskModelOutcome, render_task_end_tail,
         };
@@ -5970,8 +6501,7 @@ mod tests {
             data: None,
             target_time: None,
             model: Some(outcome),
-            info: None,
-            closes_task: true,
+            model_base_sesno: None,
         });
         assert!(!sql.contains("model_sesno = math::max"), "水位不盖: {sql}");
         assert!(sql.contains("status = 'finished'"), "标记照收: {sql}");
@@ -6227,13 +6757,20 @@ mod tests {
             (Vec::new(), Vec::new())
         );
 
-        // 源码钉：定向路先问 `missing_at_target` 再判，只有 `stuck` 非空才 `return None` 退整库；问不出来（读文件失败）
+        // 源码钉：定向路先问 `missing_at_target` 再判，只有 `stuck` 非空才退整库；问不出来（读文件失败）
         // 也退整库——不把「不知道」当「不在」。
-        let targeted = include_str!("batch_worker.rs")
-            .split_once("async fn run_targeted_room_recompute(")
-            .expect("定向执行体")
+        let targeted = include_str!("room_recompute.rs")
+            .split_once("pub(crate) async fn recompute_targeted_for_library(")
+            .expect("共享定向执行体")
             .1
-            .split_once("\n}\n")
+            .split_once("\n}\r\n")
+            .or_else(|| {
+                include_str!("room_recompute.rs")
+                    .split_once("pub(crate) async fn recompute_targeted_for_library(")
+                    .expect("共享定向执行体")
+                    .1
+                    .split_once("\n}\n")
+            })
             .expect("end")
             .0;
         let ask = targeted
@@ -6295,11 +6832,18 @@ mod tests {
             (Vec::new(), Vec::new())
         );
 
-        let targeted = include_str!("batch_worker.rs")
-            .split_once("async fn run_targeted_room_recompute(")
-            .expect("定向执行体")
+        let targeted = include_str!("room_recompute.rs")
+            .split_once("pub(crate) async fn recompute_targeted_for_library(")
+            .expect("共享定向执行体")
             .1
-            .split_once("\n}\n")
+            .split_once("\n}\r\n")
+            .or_else(|| {
+                include_str!("room_recompute.rs")
+                    .split_once("pub(crate) async fn recompute_targeted_for_library(")
+                    .expect("共享定向执行体")
+                    .1
+                    .split_once("\n}\n")
+            })
             .expect("end")
             .0;
         let stuck_gate = targeted
@@ -6321,11 +6865,13 @@ mod tests {
             "拦 → 问祖先 → 分 → 只拦说不了的 → 重算，顺序不能乱: {targeted}"
         );
         assert!(
-            targeted[still_gate..recompute].contains("return None;"),
+            targeted[still_gate..recompute]
+                .contains("return TargetedRecomputeOutcome::FallbackToWholeLibrary {"),
             "说不了的才退整库"
         );
         assert!(
-            !targeted[stuck_gate..still_gate].contains("return None;")
+            !targeted[stuck_gate..still_gate]
+                .contains("return TargetedRecomputeOutcome::FallbackToWholeLibrary {")
                 || targeted[stuck_gate..still_gate].contains("又查不出它们的祖先还在不在"),
             "stuck 非空本身不再退整库——只有问不出来（读文件失败）才退: {targeted}"
         );
@@ -6456,7 +7002,10 @@ mod tests {
             unit_publish: None,
         };
         let (newer, _) = split_backing_off_units(vec![task("24384/7", 727)], Instant::now());
-        assert!(newer.is_empty(), "窗口右端前进 = 数据又变了，退避中也立刻重算");
+        assert!(
+            newer.is_empty(),
+            "窗口右端前进 = 数据又变了，退避中也立刻重算"
+        );
         let (deferred, due) = split_backing_off_units(
             vec![task("24384/7", 726), task("24384/8", 726)],
             Instant::now(),
@@ -6464,7 +7013,9 @@ mod tests {
         assert_eq!(deferred.len(), 1);
         assert_eq!(deferred[0].0.root_refno, "24384/7");
         assert_eq!(
-            due.iter().map(|task| task.root_refno.as_str()).collect::<Vec<_>>(),
+            due.iter()
+                .map(|task| task.root_refno.as_str())
+                .collect::<Vec<_>>(),
             vec!["24384/8"]
         );
         let message = backoff_message(&deferred[0].1);
@@ -6487,7 +7038,7 @@ mod tests {
             .find("split_backing_off_units(worklist")
             .expect("退避挑拣");
         let snapshot = worklist
-            .find("unit_room_snapshot::snapshot(")
+            .find("unit_room_snapshot::snapshot_on(")
             .expect("房间「前」");
         assert!(split < snapshot, "退避的根不拍快照、不进生成器");
         assert!(
@@ -6555,7 +7106,8 @@ mod tests {
     #[test]
     fn only_the_roots_own_generation_errors_count_towards_the_death_line() {
         use crate::data_interface::model_root_ledger as ledger;
-        let dbnum = 994_101;
+        // 与 `backing_off_roots_skip_generation…` 共用 994_101 时两个并发测试互清账本（flake）。
+        let dbnum = 994_102;
         ledger::forget_dbnum(dbnum);
         for _ in 0..ledger::DEAD_ROOT_STREAK * 2 {
             mark_generation_failed(
@@ -6753,7 +7305,7 @@ mod tests {
             .expect("executor boundary")
             .0;
         let body_call = executor
-            .find("execute_frozen_batch_body(mgr, registry, job, cand, progress, warnings).await")
+            .find("execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings).await")
             .expect("执行体调用");
         let tail = &executor[body_call..];
         let applied_only = tail
@@ -6897,13 +7449,13 @@ mod tests {
             body.find(needle)
                 .unwrap_or_else(|| panic!("缺 {needle}\n{body}"))
         };
-        let recovery_read = at("write_state::load(job.dbnum).await");
+        let recovery_read = at("write_state::load_on(env.db, job.dbnum).await");
         let recovery_intent = at("write_state::recovery_batch_intent(marker.intent)");
-        let mark = at("write_state::mark_writing(");
+        let mark = at("write_state::mark_writing_on(");
         let body_call =
-            at("execute_frozen_batch_body(mgr, registry, job, cand, progress, warnings)");
+            at("execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings)");
         let model_only =
-            at("execute_model_only_body(mgr, registry, job, cand, progress, warnings)");
+            at("execute_model_only_body(env, mgr, registry, job, cand, progress, warnings)");
         assert!(
             recovery_read < recovery_intent && recovery_intent < mark,
             "先裁决整库恢复、再落标记: {body}"
@@ -6924,15 +7476,9 @@ mod tests {
         );
         // 收口只有两处：正常收尾那一笔，和函数末尾的兜底那一笔（W1）。
         assert_eq!(
-            body.matches("closes_task: true").count(),
+            body.matches("commit_task_end_on(").count(),
             2,
-            "收口写点恰好两处（收尾 + 兜底）: {body}"
-        );
-        // 中途那一笔（Ref0 统计）已并进收尾（ADR-076 D5）：不再有不收标记的写点。
-        assert_eq!(
-            body.matches("closes_task: false").count(),
-            0,
-            "一个任务只写一次 task_end: {body}"
+            "收口写点恰好两处（收尾 + 兜底），一个任务只写一次 task_end: {body}"
         );
     }
 
@@ -7099,10 +7645,7 @@ mod tests {
         assert!(ledger.parked_streak(7997, 1035).is_some());
 
         ledger.clear(7997);
-        assert!(
-            ledger.parked_streak(7997, 1035).is_none(),
-            "人工执行清零"
-        );
+        assert!(ledger.parked_streak(7997, 1035).is_none(), "人工执行清零");
     }
 
     /// 数据失败钩只命中点名的 `(dbnum, 右端)`。别的库即使会话号碰巧相同也不该被误伤。
@@ -7178,6 +7721,33 @@ mod tests {
         );
     }
 
+    /// Spec 041：窥视与巡检同一条规矩，但账与「首次告知」都不动。
+    #[test]
+    fn peeking_at_the_failure_ledger_changes_nothing() {
+        let mut ledger = BatchFailureLedger::default();
+        assert!(ledger.peek(7997, 1034).is_none());
+        for _ in 0..DATA_BATCH_PARK_AFTER {
+            ledger.record(7997, 1034, "injected failure", "t");
+        }
+
+        for _ in 0..3 {
+            let peek = ledger.peek(7997, 1034).expect("账上有这个库");
+            assert!(peek.parked);
+            assert_eq!(peek.last_reason, "injected failure");
+            assert_eq!(peek.cause, ParkCause::DataBatch);
+        }
+        let newer = ledger.peek(7997, 1040).expect("右端前进也还是那一页");
+        assert!(!newer.parked, "失败之后文件又有新会话的不算停");
+        assert!(
+            ledger.peek(7997, 1034).is_some(),
+            "窥视不清账（巡检的 parked_streak 在右端前进时才清）"
+        );
+        assert!(
+            ledger.parked_streak(7997, 1034).expect("park").first_notice,
+            "窥视不消耗「首次告知」"
+        );
+    }
+
     /// 失败中途右端前进过一次：record 自己也要把旧账作废重数，
     /// 不能把新窗口的第一次失败接在旧窗口的次数后面。
     #[test]
@@ -7233,6 +7803,598 @@ mod tests {
         // 没跑到数据步（冻结重扫失败、收口预检失败）：保守阻断。
         assert!(batch_failure_blocks_data_phase(Failed, None));
         assert!(batch_failure_blocks_data_phase(Partial, None));
+    }
+
+    /// GitHub #72 / ADR-090 D1：模型根失败按根退避重试，不 park。`ModelOnly` 的回执恒 `batch: None`，
+    /// 只按上一条的判据会把「有根没生成成」当成「没跑到数据步」记进数据批次连败账、第一次就停跑——
+    /// 2026-11-07 `model/rebuild` 注入一根失败（成功 953 / 失败 1）就是这样停住的，稳态补偿从此被 park 闸
+    /// 挡着，那根再没人重试。只要失败的根里还有一根在按退避重试，数据账就原样不动（不记、也不清）；
+    /// 一根可重试的都没有（没有逐根的账、或失败根都已判死）才照旧停跑。
+    #[test]
+    fn a_model_only_task_with_retriable_root_failures_leaves_the_data_failure_ledger_alone() {
+        use crate::data_interface::batch_queue::BatchIntent::{
+            ApplyWindow, ModelOnly, Reinitialize,
+        };
+        use DataFailureBooking::{Clear, Record, Untouched};
+        use TaskState::*;
+
+        // 现场那个形状：整库重排里一根失败、它还在赶，任务 partial。
+        assert_eq!(data_failure_booking(ModelOnly, Partial, None, 1), Untouched);
+        // 好几根都还在赶（房间计算器冻不出、整批都在退避）也一样。
+        assert_eq!(
+            data_failure_booking(ModelOnly, Partial, None, 954),
+            Untouched
+        );
+
+        // 一根可重试的都没有，照旧记连败、停跑：冻结重扫 / 规划 / 前置动作失败、根全成了却败在
+        // 收尾那一笔（没有逐根的账可托付）；失败的根都已判死（再排一条也只是把它们重算、重败一遍）。
+        assert_eq!(data_failure_booking(ModelOnly, Failed, None, 0), Record);
+        assert_eq!(data_failure_booking(ModelOnly, Partial, None, 0), Record);
+        // 写入标记没落（`failed_window_result`：带一个 Failed 的 batch），有没有可重试的根都是数据失败。
+        assert_eq!(
+            data_failure_booking(ModelOnly, Failed, Some(BatchStatus::Failed), 0),
+            Record
+        );
+        assert_eq!(
+            data_failure_booking(ModelOnly, Partial, Some(BatchStatus::Failed), 3),
+            Record
+        );
+
+        // 带数据窗口的任务不走这条例外：没跑到数据步就是数据失败，哪怕单元清单里有还在赶的根。
+        assert_eq!(data_failure_booking(ApplyWindow, Partial, None, 1), Record);
+        assert_eq!(data_failure_booking(Reinitialize, Failed, None, 0), Record);
+        // 数据 Applied、模型侧失败的窗口批：数据窗口收口了，清账（上一条测试的口径，不变）。
+        assert_eq!(
+            data_failure_booking(ApplyWindow, Partial, Some(BatchStatus::Applied), 1),
+            Clear
+        );
+        // 成了的任务清账，`ModelOnly` 也一样（原有行为）。
+        assert_eq!(data_failure_booking(ModelOnly, Succeeded, None, 0), Clear);
+        assert_eq!(
+            data_failure_booking(ApplyWindow, Succeeded, Some(BatchStatus::Applied), 0),
+            Clear
+        );
+    }
+
+    /// 「可重试的失败根」= 单元没生成成、且生成根账本上还在赶。生成报错与不算这根自己的错的失败
+    /// （刷盘、房间）都算；退避中没重算的那根账本原样留着，也算；判死的不算——它不退避、不进「还在赶」，
+    /// 再排多少条 `ModelOnly` 都一样；生成成了的、账本上没有的（根号解析不出来）不算。
+    #[test]
+    fn retriable_root_failures_are_the_failed_units_the_ledger_is_still_chasing() {
+        use crate::data_interface::model_root_ledger as ledger;
+        // 账本是进程全局的：用自己的 dbnum，别和别的测试互清。
+        let dbnum = 994_201;
+        ledger::forget_dbnum(dbnum);
+        let on = |root: &str, status: UnitGenStatus| ModelUnitResult {
+            dbnum,
+            ..unit(root, status)
+        };
+
+        mark_generation_failed(
+            dbnum,
+            "24384/7",
+            "EQUI",
+            1139,
+            "manifold boolean failed",
+            FailureEvidence::RootFault,
+        );
+        mark_generation_failed(
+            dbnum,
+            "24384/8",
+            "BRAN",
+            1139,
+            "write-behind exhausted",
+            FailureEvidence::Circumstance,
+        );
+        for _ in 0..ledger::DEAD_ROOT_STREAK {
+            mark_generation_failed(
+                dbnum,
+                "24384/9",
+                "BRAN",
+                1139,
+                "db 7004 会话 3 的索引里没有 15196/40431",
+                FailureEvidence::RootFault,
+            );
+        }
+        ledger::record_generated_str(dbnum, "24384/10", "EQUI", 1139);
+
+        let units = [
+            on("24384/7", UnitGenStatus::Failed),
+            on("24384/8", UnitGenStatus::Failed),
+            on("24384/9", UnitGenStatus::Failed),
+            on("24384/10", UnitGenStatus::Generated),
+            on("not-a-refno", UnitGenStatus::Failed),
+        ];
+        assert_eq!(
+            retriable_root_failures(&units),
+            2,
+            "7 与 8 还在赶；9 已判死；10 成了；解析不出的不在账本里"
+        );
+        assert_eq!(
+            retriable_root_failures(&units[2..]),
+            0,
+            "只剩判死的根：没有人会按退避再试它，这种 ModelOnly 照旧停跑"
+        );
+        // 退避中、这一轮没重算的根：单元记失败、账本那一条原样留着——它仍然算可重试。
+        let now = Instant::now();
+        let root = ledger::parse_root("24384/7").unwrap();
+        assert!(ledger::deferral(dbnum, root, 1139, now).is_some());
+        assert_eq!(retriable_root_failures(&units[..1]), 1);
+
+        // 判据接上去：有可重试的根 → 数据账不动；只剩判死的根 → 记连败停跑。
+        use crate::data_interface::batch_queue::BatchIntent::ModelOnly;
+        assert_eq!(
+            data_failure_booking(
+                ModelOnly,
+                TaskState::Partial,
+                None,
+                retriable_root_failures(&units)
+            ),
+            DataFailureBooking::Untouched
+        );
+        assert_eq!(
+            data_failure_booking(
+                ModelOnly,
+                TaskState::Partial,
+                None,
+                retriable_root_failures(&units[2..])
+            ),
+            DataFailureBooking::Record
+        );
+        ledger::forget_dbnum(dbnum);
+    }
+
+    /// 上面的判据只有接在 `run_one_batch` 的收口上才算数：三种去向由它分派，可重试的根数取自
+    /// 本任务的单元清单；`Untouched` 那一臂里既不许挂数据阶段阻断、也不许动连败账。
+    #[test]
+    fn run_one_batch_books_data_failures_through_the_booking_verdict() {
+        let source = include_str!("batch_worker.rs");
+        let body = source
+            .split_once("async fn run_one_batch(")
+            .expect("run_one_batch 必须存在")
+            .1
+            .split_once("pub(crate) enum ExplicitFlag")
+            .expect("run_one_batch 之后是 ExplicitFlag")
+            .0;
+        assert!(
+            body.contains("let retriable = retriable_root_failures(&result.units);")
+                && body.contains(
+                    "let booking = data_failure_booking(job.intent, state, batch_status, retriable);"
+                ),
+            "连败账的去向必须由 data_failure_booking 判，可重试的根数取自本任务的单元清单: {body}"
+        );
+        // 整库重排的次数上限接在它后面：只在「整库重排 + 败在可重试的根上」时记一次，到没到上限由
+        // capped_booking 改判；分派的是改判之后的去向。
+        let verdict = body
+            .split_once("let booking = data_failure_booking(")
+            .expect("先判去向")
+            .1
+            .split_once("match booking {")
+            .expect("再按（过了上限那一道的）去向分派")
+            .0;
+        assert!(
+            verdict.contains("booking == DataFailureBooking::Untouched")
+                && verdict.contains("&& whole_library_model_only(&job))")
+                && verdict.contains(
+                    ".then(|| note_whole_library_failure(job.dbnum, observed_end_sesno, &last_failure));"
+                )
+                && verdict.contains(
+                    "let (booking, park_cause) = capped_booking(booking, job.intent, whole_library_run.as_ref());"
+                ),
+            "整库重排的次数只在 Untouched 的整库 ModelOnly 上记，去向经 capped_booking 改判: {verdict}"
+        );
+        let untouched = body
+            .split_once("DataFailureBooking::Untouched => {")
+            .expect("Untouched 那一臂")
+            .1
+            .split_once("DataFailureBooking::Clear => {")
+            .expect("Untouched 之后是 Clear")
+            .0;
+        for forbidden in [
+            "mark_failed(",
+            "note_batch_failure(",
+            "batch_failure_ledger()",
+        ] {
+            assert!(
+                !untouched.contains(forbidden),
+                "败在可重试的根上的 ModelOnly 不许出现 `{forbidden}`: {untouched}"
+            );
+        }
+    }
+
+    /// 整库重排的次数上限（2026-11-11 用户定：连续几次失败后停下等人）。模型水位从没盖过的库，稳态补偿每次
+    /// 重排都是整库；败在还会重试的根上本来不停跑。到上限前去向还是 `Untouched`（照常重试），到上限改判
+    /// `Record`（停跑，原因另记）；上限 0 = 不限；不是整库重排的任务、别的去向都不受这一道影响。
+    #[test]
+    fn a_whole_library_rebuild_keeps_retrying_below_the_limit_and_parks_at_it() {
+        use crate::data_interface::batch_queue::BatchIntent::{ApplyWindow, ModelOnly};
+        use DataFailureBooking::{Clear, Record, Untouched};
+        let run = |failed_runs, limit| WholeLibraryRun { failed_runs, limit };
+        let booking = |booking, intent, run: Option<WholeLibraryRun>| {
+            capped_booking(booking, intent, run.as_ref())
+        };
+
+        // 缺省上限 3：第 1、2 次照常重试，第 3 次停。
+        assert_eq!(crate::options::MODEL_WHOLE_LIBRARY_RETRY_LIMIT_DEFAULT, 3);
+        assert_eq!(booking(Untouched, ModelOnly, Some(run(1, 3))).0, Untouched);
+        assert_eq!(booking(Untouched, ModelOnly, Some(run(2, 3))).0, Untouched);
+        assert_eq!(
+            booking(Untouched, ModelOnly, Some(run(3, 3))),
+            (Record, ParkCause::WholeLibraryRetryLimit)
+        );
+        assert_eq!(
+            booking(Untouched, ModelOnly, Some(run(4, 3))),
+            (Record, ParkCause::WholeLibraryRetryLimit),
+            "停着的时候人工重排又败一次：仍停着"
+        );
+        // 上限 1 = 第一次就停；上限 0 = 不限。
+        assert_eq!(booking(Untouched, ModelOnly, Some(run(1, 1))).0, Record);
+        assert_eq!(booking(Untouched, ModelOnly, Some(run(99, 0))).0, Untouched);
+        assert!(!run(99, 0).capped() && run(3, 3).capped() && !run(2, 3).capped());
+
+        // 不是整库重排（盖过水位的库只重算欠账的根，不记这一栏）：照 ADR-090 D1 不停跑，仍由判死线管。
+        assert_eq!(booking(Untouched, ModelOnly, None).0, Untouched);
+        // 别的去向不被这一道改写；停跑的原因按任务种类记。
+        assert_eq!(
+            booking(Record, ModelOnly, None),
+            (Record, ParkCause::ModelOnly),
+            "失败的根全部判死 / 没有逐根的账可托付：0001 的停法，原因记 model_only"
+        );
+        assert_eq!(
+            booking(Record, ApplyWindow, None),
+            (Record, ParkCause::DataBatch)
+        );
+        assert_eq!(booking(Clear, ModelOnly, None).0, Clear);
+
+        // 三种原因各有自己的词；人工那一条都是 `update/execute`（通用的「再试一次」），模型侧停下来的库另点名整库重排。
+        assert_eq!(ParkCause::DataBatch.as_str(), "data_batch");
+        assert_eq!(ParkCause::ModelOnly.as_str(), "model_only");
+        assert_eq!(
+            ParkCause::WholeLibraryRetryLimit.as_str(),
+            "whole_library_retry_limit"
+        );
+        assert!(
+            ParkCause::DataBatch
+                .unblock()
+                .join("")
+                .contains("update/execute")
+        );
+        for cause in [ParkCause::ModelOnly, ParkCause::WholeLibraryRetryLimit] {
+            let unblock = cause.unblock().join("");
+            assert!(
+                unblock.contains("POST /api/v1/update/execute")
+                    && unblock.contains("/model/rebuild"),
+                "{unblock}"
+            );
+        }
+    }
+
+    /// 次数账本身：同右端连着数；右端前进（有人存了新会话）从 1 重数；清账归零。到上限转成 park 之后与数据批次
+    /// 失败是同一本账——右端前进一起作废、清账一起清；`/health` 两格都看得出是到上限停的。
+    #[test]
+    fn the_whole_library_retry_count_lives_and_dies_with_the_failure_ledger() {
+        let mut ledger = BatchFailureLedger::default();
+        let fail = |ledger: &mut BatchFailureLedger, end_sesno: i32| {
+            ledger.record_whole_library_failure(7997, end_sesno, "3 根生成失败", "t", 3)
+        };
+
+        assert_eq!(
+            fail(&mut ledger, 1139),
+            WholeLibraryRun {
+                failed_runs: 1,
+                limit: 3
+            }
+        );
+        assert!(
+            ledger.parked_streak(7997, 1139).is_none() && ledger.failure_snapshot().is_none(),
+            "没到上限：没停，稳态补偿照常重排"
+        );
+        let second = fail(&mut ledger, 1139);
+        assert!(second.failed_runs == 2 && !second.capped());
+        let waiting = ledger.whole_library_snapshot().expect("次数账");
+        assert_eq!(waiting["7997"]["failed_runs"], 2);
+        assert_eq!(waiting["7997"]["limit"], 3);
+        assert_eq!(waiting["7997"]["capped"], false);
+
+        let third = fail(&mut ledger, 1139);
+        assert!(third.failed_runs == 3 && third.capped(), "第 3 次到上限");
+        // 到上限：记进同一本失败账，原因另记。
+        ledger.record_caused(
+            7997,
+            1139,
+            "整库模型重排已连续失败 3 次",
+            "t",
+            ParkCause::WholeLibraryRetryLimit,
+        );
+        let parked = ledger.parked_streak(7997, 1139).expect("到上限：停下等人");
+        assert_eq!(parked.cause, ParkCause::WholeLibraryRetryLimit);
+        assert_eq!((parked.streak, parked.end_sesno), (1, 1139));
+        let health = ledger
+            .failure_snapshot()
+            .expect("停着的库在 batch_failures 里");
+        assert_eq!(health["7997"]["cause"], "whole_library_retry_limit");
+        assert_eq!(health["7997"]["parked"], true);
+        assert!(
+            health["7997"]["unblock"]
+                .to_string()
+                .contains("/model/rebuild"),
+            "{health}"
+        );
+        let retries = ledger.whole_library_snapshot().expect("次数账");
+        assert_eq!(retries["7997"]["failed_runs"], 3);
+        assert_eq!(retries["7997"]["capped"], true);
+        assert_eq!(retries["7997"]["end_sesno"], 1139);
+        assert!(ledger.parked_streak(8000, 1139).is_none(), "别的库不受影响");
+
+        // 解除一：清账（人工整库重排成了 / 人工执行）——两栏一起清，再败从 1 数起。
+        ledger.clear(7997);
+        assert!(ledger.parked_streak(7997, 1139).is_none());
+        assert!(ledger.failure_snapshot().is_none() && ledger.whole_library_snapshot().is_none());
+        assert_eq!(
+            fail(&mut ledger, 1139).failed_runs,
+            1,
+            "解除后能再跑，次数从头数"
+        );
+
+        // 解除二：右端前进（有人存了新会话）。停着时，重扫那一问顺带把两栏一起作废……
+        fail(&mut ledger, 1139);
+        assert!(fail(&mut ledger, 1139).capped());
+        ledger.record_caused(7997, 1139, "到上限", "t", ParkCause::WholeLibraryRetryLimit);
+        assert!(ledger.parked_streak(7997, 1139).is_some());
+        assert!(
+            ledger.parked_streak(7997, 1140).is_none(),
+            "右端前进：旧账作废"
+        );
+        assert!(
+            ledger.whole_library_snapshot().is_none(),
+            "次数那一栏一起作废"
+        );
+        // ……还没停着时（次数没到上限），下一次记数自己从 1 重数。
+        fail(&mut ledger, 1140);
+        assert_eq!(fail(&mut ledger, 1140).failed_runs, 2);
+        assert_eq!(
+            fail(&mut ledger, 1141).failed_runs,
+            1,
+            "右端前进的失败按新一轮从 1 数"
+        );
+    }
+
+    /// 一次整库重排败在还会重试的根上之后，`run_one_batch` 收口时做的那几步（记一次、过上限、到上限就记进失败账）。
+    async fn settle_whole_library_failure(
+        dbnum: u32,
+        end_sesno: i32,
+        limit: usize,
+    ) -> DataFailureBooking {
+        let run = note_whole_library_failure_with_limit(dbnum, end_sesno, "3 根生成失败", limit);
+        let (booking, cause) = capped_booking(
+            DataFailureBooking::Untouched,
+            crate::data_interface::batch_queue::BatchIntent::ModelOnly,
+            Some(&run),
+        );
+        if booking == DataFailureBooking::Record {
+            let message = whole_library_cap_message(dbnum, run, "3 根生成失败");
+            note_batch_failure(dbnum, end_sesno, &message, cause).await;
+        }
+        booking
+    }
+
+    /// 上限接到稳态补偿的入队判定上，三段：到上限前照常重试、到上限停、解除后能再跑。
+    /// 库 996_301 的模型水位从没盖过（`model_sesno = 0`）、数据追平在 1139：稳态补偿排的是整库重排（起点 0）。
+    /// 退避那道闸不在这条测试里（当它已到期）；停不停只看失败账。
+    #[tokio::test]
+    async fn the_steady_catch_up_stops_at_the_whole_library_retry_limit_and_runs_again_once_released()
+     {
+        use crate::data_interface::startup_reconcile::steady_catch_up_plan;
+        use DataFailureBooking::{Record, Untouched};
+        // 失败账是进程全局的：用自己的 dbnum，别和别的测试互清。
+        let dbnum = 996_301;
+        reset_batch_failure(dbnum);
+        let key = dbnum.to_string();
+        let enqueues = |file_latest: i32| {
+            steady_catch_up_plan(
+                file_latest,
+                0,
+                file_latest,
+                false,
+                false,
+                batch_failure_parked(dbnum, file_latest).is_some(),
+            )
+            .map(|plan| plan.model_start_sesno)
+        };
+
+        assert_eq!(enqueues(1139), Some(0), "没失败过：排整库重排（起点 0）");
+
+        // 到上限前照常重试。
+        assert_eq!(
+            settle_whole_library_failure(dbnum, 1139, 3).await,
+            Untouched
+        );
+        assert_eq!(enqueues(1139), Some(0), "第 1 次失败后照常重排");
+        assert_eq!(
+            settle_whole_library_failure(dbnum, 1139, 3).await,
+            Untouched
+        );
+        assert_eq!(enqueues(1139), Some(0), "第 2 次失败后照常重排");
+        assert!(
+            batch_failure_snapshot().is_none_or(|health| health.get(key.as_str()).is_none()),
+            "没到上限：不在「已经停了」那一格里"
+        );
+        let retries = whole_library_retry_snapshot().expect("次数账");
+        assert_eq!(retries[key.as_str()]["failed_runs"], 2);
+        assert_eq!(retries[key.as_str()]["capped"], false);
+
+        // 到上限停。
+        assert_eq!(settle_whole_library_failure(dbnum, 1139, 3).await, Record);
+        assert_eq!(enqueues(1139), None, "第 3 次失败：到上限，不再排");
+        assert_eq!(enqueues(1139), None, "下一个对账周期再问，还是不排");
+        let health = batch_failure_snapshot().expect("停着");
+        let entry = &health[key.as_str()];
+        assert_eq!(entry["cause"], "whole_library_retry_limit");
+        assert_eq!(entry["parked"], true);
+        let reason = entry["reason"].as_str().expect("reason");
+        assert!(
+            reason.contains("整库模型重排已连续失败 3 次")
+                && reason.contains("model_whole_library_retry_limit")
+                && reason.contains(&format!("POST /api/v1/dbnums/{dbnum}/model/rebuild")),
+            "停下来的那句话要说清是到上限停的、怎么解除: {reason}"
+        );
+        let retries = whole_library_retry_snapshot().expect("次数账");
+        assert_eq!(retries[key.as_str()]["failed_runs"], 3);
+        assert_eq!(retries[key.as_str()]["capped"], true);
+
+        // 解除后能再跑（一）：清账——人工整库重排成了走的是 `Clear` 那一臂；人工执行对数据已追平的库走
+        // release_batch_failure（下一条测试），清的是同一页，这里用 reset_batch_failure 代它。
+        reset_batch_failure(dbnum);
+        assert_eq!(enqueues(1139), Some(0), "清账后稳态补偿又排");
+        assert_eq!(
+            settle_whole_library_failure(dbnum, 1139, 3).await,
+            Untouched,
+            "次数从头数：这是第 1 次"
+        );
+
+        // 解除后能再跑（二）：再败到上限，这回有人存了新会话（右端到 1140）；数据窗口应用完，稳态补偿照常排。
+        assert_eq!(
+            settle_whole_library_failure(dbnum, 1139, 3).await,
+            Untouched
+        );
+        assert_eq!(settle_whole_library_failure(dbnum, 1139, 3).await, Record);
+        assert_eq!(enqueues(1139), None);
+        assert_eq!(enqueues(1140), Some(0), "右端前进：旧账作废");
+        assert_eq!(
+            settle_whole_library_failure(dbnum, 1140, 3).await,
+            Untouched,
+            "新一轮从 1 数"
+        );
+
+        // 上限 0 = 不限：败多少次都不因为次数停。
+        reset_batch_failure(dbnum);
+        for _ in 0..8 {
+            assert_eq!(
+                settle_whole_library_failure(dbnum, 1140, 0).await,
+                Untouched
+            );
+        }
+        assert_eq!(enqueues(1140), Some(0));
+        reset_batch_failure(dbnum);
+    }
+
+    /// 人工执行对「数据已是最新」的库清账（2026-11-12）：清的是失败账那一页连同整库重排的次数，并说得出清之前
+    /// 账上有什么（回执要用）；两栏都没有它时什么都不做。三种模型侧的情形各走一遍：次数在数还没停、到上限停了、
+    /// 失败的根全部判死停了。
+    #[tokio::test]
+    async fn releasing_a_library_clears_both_columns_and_says_what_was_there() {
+        use DataFailureBooking::{Record, Untouched};
+        // 失败账是进程全局的：用自己的 dbnum。
+        let dbnum = 996_302;
+        let key = dbnum.to_string();
+        reset_batch_failure(dbnum);
+        assert_eq!(release_batch_failure(dbnum), None, "账上没有它：什么都不做");
+
+        // 整库重排败了一次，还没到上限：没停，只有次数那一栏。
+        assert_eq!(
+            settle_whole_library_failure(dbnum, 1139, 3).await,
+            Untouched
+        );
+        assert_eq!(
+            release_batch_failure(dbnum),
+            Some(ReleasedBatchFailure {
+                cause: None,
+                streak: 0,
+                parked: false,
+                whole_library_failed_runs: 1,
+            })
+        );
+        assert!(
+            whole_library_retry_snapshot().is_none_or(|runs| runs.get(key.as_str()).is_none()),
+            "次数清了"
+        );
+
+        // 到上限停了：两栏都在，一起清；清完那道闸就开了，次数从头数。
+        for _ in 0..2 {
+            assert_eq!(
+                settle_whole_library_failure(dbnum, 1139, 3).await,
+                Untouched
+            );
+        }
+        assert_eq!(settle_whole_library_failure(dbnum, 1139, 3).await, Record);
+        assert_eq!(
+            release_batch_failure(dbnum),
+            Some(ReleasedBatchFailure {
+                cause: Some(ParkCause::WholeLibraryRetryLimit),
+                streak: 1,
+                parked: true,
+                whole_library_failed_runs: 3,
+            })
+        );
+        assert!(batch_failure_parked(dbnum, 1139).is_none(), "停跑解除");
+        assert!(
+            batch_failure_snapshot().is_none_or(|health| health.get(key.as_str()).is_none()),
+            "/health.batch_failures 里没有它了"
+        );
+        assert_eq!(release_batch_failure(dbnum), None, "清过了，再清没有");
+        assert_eq!(
+            settle_whole_library_failure(dbnum, 1139, 3).await,
+            Untouched,
+            "次数从头数：这是第 1 次"
+        );
+        reset_batch_failure(dbnum);
+
+        // 失败的根全部判死停的那一种：没有次数那一栏。
+        ParkCause::ModelOnly.record_for_tests(dbnum, 1139, "2 根生成失败（都已判死）");
+        assert!(batch_failure_parked(dbnum, 1139).is_some());
+        assert_eq!(
+            release_batch_failure(dbnum),
+            Some(ReleasedBatchFailure {
+                cause: Some(ParkCause::ModelOnly),
+                streak: 1,
+                parked: true,
+                whole_library_failed_runs: 0,
+            })
+        );
+        assert!(batch_failure_parked(dbnum, 1139).is_none());
+    }
+
+    /// ADR-094 D1：数据批次失败的阻断只挡肇事库。失败收口与 panic 隔离壳两处都得经
+    /// [`data_batch_failure_blocker`] 出去——手拼一条 `PhaseBlocker::new(..).with_dbnum(..)` 就是挡整相
+    /// （那一条挂上协调器之后的行为钉在 `initialization_phase` 的
+    /// `a_failed_data_batch_blocks_only_its_own_dbnum`）。
+    #[test]
+    fn both_data_batch_failure_exits_raise_the_dbnum_scoped_blocker() {
+        use crate::data_interface::initialization_phase::DataPhase;
+        let blocker = data_batch_failure_blocker(DataPhase::Design, 7997, "AMS", "task-1", "boom");
+        assert!(!blocker.blocks_whole_phase(), "只挡本库");
+        assert_eq!(blocker.dbnum, Some(7997));
+        assert!(blocker.blocks(DataPhase::Design, Some(7997)));
+        assert!(!blocker.blocks(DataPhase::Design, Some(8000)));
+
+        let source = include_str!("batch_worker.rs");
+        let isolated = source
+            .split_once("async fn run_one_batch_isolated(")
+            .expect("run_one_batch_isolated 必须存在")
+            .1
+            .split_once("fn injected_data_batch_failure(")
+            .expect("隔离壳之后是 injected_data_batch_failure")
+            .0;
+        let settled = source
+            .split_once("async fn run_one_batch(")
+            .expect("run_one_batch 必须存在")
+            .1
+            .split_once("pub(crate) enum ExplicitFlag")
+            .expect("run_one_batch 之后是 ExplicitFlag")
+            .0;
+        for (name, body) in [
+            ("run_one_batch_isolated", isolated),
+            ("run_one_batch", settled),
+        ] {
+            assert!(
+                body.contains("data_batch_failure_blocker("),
+                "{name} 的失败阻断要经 data_batch_failure_blocker: {body}"
+            );
+            assert!(
+                !body.contains("PhaseBlocker::new("),
+                "{name} 不许手拼阶段阻断: {body}"
+            );
+        }
     }
 
     /// 稳态增量只有直写一条路径（ADR-056 P1）。`/health.increment_mode` 那一格曾为监控
@@ -7315,7 +8477,7 @@ mod tests {
         // 直写路径的模型前置与补刷就地执行（ADR-072 D5）：计划随 `execute_one_dbnum` 交回，
         // 不再写 pending 行再由本任务领回来。
         assert!(
-            body.contains("run_model_side_actions(mgr, &side_actions)")
+            body.contains("run_model_side_actions(env, mgr, &side_actions)")
                 && body.contains("refresh_post_regen_aabbs_for(&side_actions)"),
             "模型前置 / 补刷必须就地执行任务手里的计划: {body}"
         );
@@ -7426,9 +8588,7 @@ mod tests {
         let unit = body
             .find("run_unit_publish_units(")
             .expect("unit-level publish stage");
-        let regen = body
-            .find("generate_roots_report(")
-            .expect("regen stage");
+        let regen = body.find("generate_roots_report(").expect("regen stage");
         assert!(
             transform < unit && unit < regen,
             "顺序必须是 transform → unit → regen（实施约束 7）"
@@ -7461,7 +8621,9 @@ mod tests {
             "回退的单元清掉提示再交回整根重算"
         );
         assert!(
-            stage.contains("persist_republished_roots(dbnum, &landed_roots, task_rooms.as_deref())"),
+            stage.contains(
+                "persist_republished_roots(env, dbnum, &landed_roots, task_rooms.as_deref())"
+            ),
             "落库与刚体路同一条，且共用本任务那台房间计算器"
         );
         assert!(
@@ -7554,7 +8716,9 @@ mod tests {
         );
         assert_eq!(
             cheap_paths
-                .matches("persist_republished_roots(dbnum, &landed_roots, task_rooms.as_deref())")
+                .matches(
+                    "persist_republished_roots(env, dbnum, &landed_roots, task_rooms.as_deref())"
+                )
                 .count(),
             2,
             "刚体前移与单元级发布两处落库都把本任务那一台房间计算器传给 persist_republished_roots: {cheap_paths}"
@@ -7578,7 +8742,7 @@ mod tests {
             .expect("worklist end")
             .0;
         assert_eq!(
-            worklist.matches("unit_room_snapshot::snapshot(").count(),
+            worklist.matches("unit_room_snapshot::snapshot_on(").count(),
             1,
             "单元工作单里只拍房间的「前」"
         );
@@ -7595,7 +8759,7 @@ mod tests {
             .expect("栅栏");
         let recompute = body.find("run_room_recompute(").expect("房间重算");
         let after = body
-            .find("snapshot_rooms_after(&mut result.units)")
+            .find("snapshot_rooms_after(env, &mut result.units)")
             .expect("刷盘后拍「后」");
         let task_end = body.find("commit_task_end_on(").expect("收尾那一笔");
         assert!(
@@ -7637,7 +8801,7 @@ mod tests {
             .find("registry.set_stage(&job.task_id, \"rooms_after\")")
             .expect("拍「后」有自己的阶段名");
         let rooms_after = body
-            .find("snapshot_rooms_after(&mut result.units)")
+            .find("snapshot_rooms_after(env, &mut result.units)")
             .expect("拍「后」");
         let equip = body
             .find("refresh_equip_derived(registry, job, &mut result)")
@@ -7736,10 +8900,10 @@ mod tests {
             "冻结点路由追踪只剩 direct 一个值: {executor}"
         );
         let preflight = executor
-            .find("desi_finalize_preflight()")
+            .find("desi_finalize_preflight_on(env.db)")
             .expect("DESI 收口预检仍在执行入口");
         let body = executor
-            .find("execute_frozen_batch_body(mgr, registry, job, cand, progress, warnings).await")
+            .find("execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings).await")
             .expect("执行体调用");
         assert!(preflight < body, "预检必须先于执行体: {executor}");
     }
@@ -7851,6 +9015,7 @@ mod tests {
                  窗口终点 37 与快照冻结会话 36 不一致",
             ),
             &[],
+            &[],
         );
         assert_eq!(lines.len(), 1);
         assert!(
@@ -7865,15 +9030,270 @@ mod tests {
             8191,
             "t",
             None,
+            &[],
             &["冻结批次重扫失败: 文件身份与冻结 token 不一致".to_string()],
         );
         assert!(fallback[0].contains("warnings.last()"), "{:?}", fallback[0]);
         assert!(fallback[0].contains("文件身份"), "{:?}", fallback[0]);
 
         // 一条都没有仍要留一行：静默失败比错误的原因更难查。
-        let empty = render_failure_reason_lines(8191, "t", None, &[]);
+        let empty = render_failure_reason_lines(8191, "t", None, &[], &[]);
         assert_eq!(empty.len(), 1);
         assert!(empty[0].contains("引擎缺陷"), "{:?}", empty[0]);
+    }
+
+    /// GitHub #154：只跑模型的任务没有数据批次的消息，根失败、还在按退避重试时告警里也没有这件事——
+    /// 「为什么败」只在单元清单里。摘要点名前三根（根、noun、错误原话），多的报个数；同一句错误不重复抄；
+    /// 一根失败的都没有就没有摘要。
+    #[test]
+    fn failed_roots_are_summarised_by_root_and_error() {
+        let failed = |root: &str, noun: &str, message: Option<&str>| ModelUnitResult {
+            noun: noun.into(),
+            message: message.map(str::to_string),
+            ..unit(root, UnitGenStatus::Failed)
+        };
+
+        assert_eq!(failed_roots_summary(&[]), None);
+        assert_eq!(
+            failed_roots_summary(&[unit("24384/1", UnitGenStatus::Generated)]),
+            None,
+            "都生成成了：没有摘要"
+        );
+
+        // 现场那个形状：整库重排里一根失败，其余都成了。
+        let one = [
+            unit("24384/1", UnitGenStatus::Generated),
+            failed("24384/7", "EQUI", Some("manifold boolean failed")),
+            unit("24384/9", UnitGenStatus::Generated),
+        ];
+        assert_eq!(
+            failed_roots_summary(&one).as_deref(),
+            Some("1 根没生成成：24384/7（EQUI）：manifold boolean failed")
+        );
+
+        // 多了：点名前三根，其余报个数；与上一根同一句错误的不重复抄。
+        let many = [
+            failed("24384/7", "EQUI", Some("房间计算器冻不出")),
+            failed("24384/8", "BRAN", Some("房间计算器冻不出")),
+            failed("24384/9", "BRAN", Some("write-behind exhausted")),
+            failed("24384/10", "PANE", Some("房间计算器冻不出")),
+            failed("24384/11", "PANE", Some("房间计算器冻不出")),
+        ];
+        assert_eq!(
+            failed_roots_summary(&many).as_deref(),
+            Some(
+                "5 根没生成成：24384/7（EQUI）：房间计算器冻不出；24384/8（BRAN）：同上；\
+                 24384/9（BRAN）：write-behind exhausted；另有 2 根"
+            )
+        );
+        assert!(
+            !failed_roots_summary(&many[..3]).unwrap().contains("另有"),
+            "正好三根时不该冒出「另有 0 根」"
+        );
+
+        // 错误原话太长就截断并留记号；换行压成一行（控制台那一行不许被撑成几行）；没有 noun、没留下错误的
+        // 也说得出来。
+        let long = "e".repeat(FAILED_ROOT_ERROR_CHARS + 50);
+        let odd = [
+            failed("24384/7", "", Some(long.as_str())),
+            failed("24384/8", "BRAN", Some("第一行\n  第二行")),
+            failed("24384/9", "BRAN", None),
+        ];
+        let summary = failed_roots_summary(&odd).unwrap();
+        assert!(
+            summary.contains(&format!(
+                "24384/7：{}…；",
+                "e".repeat(FAILED_ROOT_ERROR_CHARS)
+            )),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("24384/8（BRAN）：第一行 第二行；"),
+            "{summary}"
+        );
+        assert!(
+            summary.ends_with("24384/9（BRAN）：没有留下错误信息"),
+            "{summary}"
+        );
+        assert!(!summary.contains('\n'), "{summary}");
+    }
+
+    /// GitHub #154：只跑模型的任务根失败时，控制台的失败原因行说的是哪个根、什么错，出处写明是单元清单；
+    /// 「引擎缺陷」那一句只留给真的什么都没有的时候。落盘记录与控制台念同一句（同一个函数）。
+    #[test]
+    fn a_model_only_failure_names_the_failed_roots_instead_of_blaming_the_engine() {
+        // 回放用例 `t4-whole-library-retry-limit` 第三次失败的形状：测试钩让指定的根必败，别的根都成了，
+        // 告警是空的——此前这一行是「来源=无 … 引擎缺陷」。
+        let units = [
+            unit("24384/1", UnitGenStatus::Generated),
+            ModelUnitResult {
+                message: Some("AIOS_TEST_FAIL_ROOTS".into()),
+                ..unit("24384/7", UnitGenStatus::Failed)
+            },
+        ];
+        let lines = render_failure_reason_lines(7997, "t", None, &units, &[]);
+        assert_eq!(
+            lines,
+            vec![
+                "[增量] 失败原因 task=t dbnum=7997 来源=result.units（没生成成的根） \
+                 1 根没生成成：24384/7（EQUI）：AIOS_TEST_FAIL_ROOTS"
+                    .to_string()
+            ]
+        );
+
+        // 同一条用例前两次失败的形状：回执里带着别的根的生成标注（现场是几十条「未产管」）。此前原因行取的是
+        // 其中最后一条——把一条管段标注说成了失败原因。有失败的根时它不抢这一句，照旧列在伴随告警里。
+        let noted = ["dbnum=7997: 未产管=1（misaligned=1：24384/22593#0）".to_string()];
+        let lines = render_failure_reason_lines(7997, "t", None, &units, &noted);
+        assert!(
+            lines[0].contains("来源=result.units") && lines[0].contains("24384/7（EQUI）"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].contains("伴随告警") && lines[1].contains("未产管=1"),
+            "{lines:?}"
+        );
+
+        // 数据批次自己的原话仍排第一；单元都成了的失败照旧取告警的最后一条。
+        let (reason, from) = failure_reason(Some("读取增量数据失败: boom"), &units, &noted);
+        assert_eq!(
+            (reason.as_str(), from),
+            ("读取增量数据失败: boom", "result.batch.message")
+        );
+        let (reason, from) = failure_reason(None, &units[..1], &noted);
+        assert!(
+            from.starts_with("warnings.last()") && reason.contains("未产管=1"),
+            "{reason} / {from}"
+        );
+        let (reason, from) = failure_reason(None, &units, &[]);
+        assert_eq!(
+            (reason.as_str(), from),
+            (
+                "1 根没生成成：24384/7（EQUI）：AIOS_TEST_FAIL_ROOTS",
+                "result.units（没生成成的根）"
+            )
+        );
+    }
+
+    /// GitHub #154：整库重排连败到上限停下时，失败账上的那句话（`/health.batch_failures.<dbnum>.reason`、
+    /// 阶段阻断、落盘记录）要带出最近一次败在哪个根、什么错——此前「最近一次」后面恒是兜底话
+    /// 「数据批次未完整收口」。没到上限的那几次，次数账（`/health.whole_library_retries`）的那一句同样点名。
+    #[tokio::test]
+    async fn the_whole_library_stop_says_which_root_failed_and_why() {
+        use crate::data_interface::batch_queue::BatchIntent::ModelOnly;
+        // 失败账是进程全局的：用自己的 dbnum，别和别的测试互清。
+        let dbnum = 996_311;
+        reset_batch_failure(dbnum);
+        let key = dbnum.to_string();
+        let units = [
+            unit("24384/1", UnitGenStatus::Generated),
+            ModelUnitResult {
+                dbnum,
+                noun: "BRAN".into(),
+                message: Some("db 7004 会话 3 的索引里没有 15196/40431".into()),
+                ..unit("24384/7", UnitGenStatus::Failed)
+            },
+        ];
+        // 只跑模型的任务：根失败、还在按退避重试，告警是空的。
+        let sentence = ledger_failure_sentence(dbnum, ModelOnly, &units, &[]);
+        assert_eq!(
+            sentence,
+            "1 根没生成成：24384/7（BRAN）：db 7004 会话 3 的索引里没有 15196/40431"
+        );
+
+        for failed_runs in 1..=2 {
+            let run = note_whole_library_failure_with_limit(dbnum, 1139, &sentence, 3);
+            assert!(run.failed_runs == failed_runs && !run.capped());
+        }
+        let retries = whole_library_retry_snapshot().expect("次数账");
+        assert_eq!(
+            retries[key.as_str()]["reason"],
+            sentence.as_str(),
+            "还在自动重试的那几次也点名"
+        );
+
+        let run = note_whole_library_failure_with_limit(dbnum, 1139, &sentence, 3);
+        let (booking, cause) = capped_booking(DataFailureBooking::Untouched, ModelOnly, Some(&run));
+        assert_eq!(
+            (booking, cause),
+            (
+                DataFailureBooking::Record,
+                ParkCause::WholeLibraryRetryLimit
+            )
+        );
+        let message = whole_library_cap_message(dbnum, run, &sentence);
+        note_batch_failure(dbnum, 1139, &message, cause).await;
+
+        let health = batch_failure_snapshot().expect("停着");
+        let reason = health[key.as_str()]["reason"].as_str().expect("reason");
+        assert!(
+            reason.contains(
+                "最近一次：1 根没生成成：24384/7（BRAN）：db 7004 会话 3 的索引里没有 15196/40431。解除："
+            ),
+            "停下来的那句话要带出哪个根、什么错: {reason}"
+        );
+        assert!(!reason.contains("数据批次未完整收口"), "{reason}");
+        reset_batch_failure(dbnum);
+
+        // 有失败的根时，排在后面的不相干告警不抢这一句。
+        let noted = ["读取批次终态的双水位判决失败（不影响已提交数据）: timeout".to_string()];
+        assert_eq!(
+            ledger_failure_sentence(dbnum, ModelOnly, &units, &noted),
+            sentence
+        );
+        // 一根失败的都没有（败在规划、收尾那一笔）：照旧取告警的最后一条；两样都没有才是兜底话。
+        let planning = ["模型恢复规划失败: boom".to_string()];
+        assert_eq!(
+            ledger_failure_sentence(dbnum, ModelOnly, &units[..1], &planning),
+            "模型恢复规划失败: boom"
+        );
+        assert_eq!(
+            ledger_failure_sentence(dbnum, ModelOnly, &[], &[]),
+            format!("dbnum={dbnum} 数据批次未完整收口")
+        );
+        // 带数据窗口的任务记进失败账是因为数据窗口没收口：不看单元清单，口径与此前逐字相同。
+        use crate::data_interface::batch_queue::BatchIntent::ApplyWindow;
+        let data = ["读取增量数据失败: boom".to_string()];
+        assert_eq!(
+            ledger_failure_sentence(dbnum, ApplyWindow, &units, &data),
+            "读取增量数据失败: boom"
+        );
+        assert_eq!(
+            ledger_failure_sentence(dbnum, ApplyWindow, &units, &[]),
+            format!("dbnum={dbnum} 数据批次未完整收口")
+        );
+    }
+
+    /// 上面三条只有接在 `run_one_batch` 的收口上才算数：失败账的那句话、控制台的原因行、落盘记录，三处都把
+    /// 本任务的单元清单递进去。
+    #[test]
+    fn run_one_batch_hands_the_unit_list_to_all_three_failure_sentences() {
+        let source = include_str!("batch_worker.rs");
+        let body = source
+            .split_once("async fn run_one_batch(")
+            .expect("run_one_batch 必须存在")
+            .1
+            .split_once("pub(crate) enum ExplicitFlag")
+            .expect("run_one_batch 之后是 ExplicitFlag")
+            .0;
+        assert!(
+            body.contains(
+                "ledger_failure_sentence(job.dbnum, job.intent, &result.units, &result.warnings);"
+            ),
+            "失败账上那句话先看单元清单: {body}"
+        );
+        let console = body
+            .split_once("for line in render_failure_reason_lines(")
+            .expect("控制台的原因行")
+            .1
+            .split_once(") {")
+            .expect("实参表有结尾")
+            .0;
+        assert!(console.contains("&result.units,"), "{console}");
+        assert!(
+            body.contains("failure_reason(batch_message, &result.units, &result.warnings);"),
+            "落盘记录与控制台念同一句: {body}"
+        );
     }
 
     /// 告警截断：净窗口口径标注一条上百字，整串打出来会把上方的阶段行冲掉，
@@ -7881,7 +9301,7 @@ mod tests {
     #[test]
     fn accompanying_warnings_are_truncated_but_still_report_the_rest() {
         let warnings = (0..5).map(|i| format!("w{i}")).collect::<Vec<_>>();
-        let lines = render_failure_reason_lines(8191, "t", Some("boom"), &warnings);
+        let lines = render_failure_reason_lines(8191, "t", Some("boom"), &[], &warnings);
         assert_eq!(lines.len(), 1 + 3 + 1, "原因 1 行 + 前 3 条 + 剩余提示");
         assert!(lines.last().unwrap().contains("另有 2 条"), "{lines:?}");
         assert!(
@@ -7889,7 +9309,7 @@ mod tests {
             "截断了就得指出去哪儿取全: {lines:?}"
         );
 
-        let exact = render_failure_reason_lines(8191, "t", Some("boom"), &warnings[..3]);
+        let exact = render_failure_reason_lines(8191, "t", Some("boom"), &[], &warnings[..3]);
         assert_eq!(exact.len(), 4, "正好三条时不该冒出「另有 0 条」");
     }
 
@@ -7993,6 +9413,51 @@ mod tests {
             body.contains("idle_panic_ledger().clear_streak()"),
             "停跑必须带复活路径，否则一次确定性 panic 就是永久停摆: {body}"
         );
+    }
+
+    /// Spec 041：队列暂停时节点带出的行也要走得动。换阶段靠重扫，主循环在「暂停且有带标记的行在等」时
+    /// 调与空闲轮同一个重扫函数（重扫只写一份）；截断窗口的余量行继承标记。
+    #[test]
+    fn node_rows_keep_moving_under_pause() {
+        let source = include_str!("batch_worker.rs");
+        let main_loop = source
+            .split_once("async fn run_batch_worker(")
+            .expect("run_batch_worker 必须存在")
+            .1
+            .split_once("/// 跑一个可能 panic 的阶段")
+            .expect("worker 主循环之后是 isolate_panic")
+            .0;
+        assert!(
+            main_loop.contains("} else if scheduler.node_rows_wait_under_pause() {")
+                && main_loop.contains("isolate_panic(rescan_for_phase_or_scope(&mgr))"),
+            "暂停且有带标记的行在等时也要做阶段重扫: {main_loop}"
+        );
+
+        let idle = source
+            .split_once("async fn idle_round(")
+            .expect("idle round")
+            .1
+            .split_once("/// 一个空闲轮消化完这一页之后的处置")
+            .expect("idle round boundary")
+            .0;
+        assert!(idle.contains("rescan_for_phase_or_scope(mgr).await;"), "空闲轮第一步");
+        assert!(
+            !idle.contains("take_rescan_requested"),
+            "重扫只在共用函数里写一份: {idle}"
+        );
+
+        let requeue = source
+            .split_once("fn requeue_window_remainder(")
+            .expect("余量回排")
+            .1
+            .split_once("\nfn failed_window_result(")
+            .expect("余量回排之后是 failed_window_result")
+            .0;
+        let enqueue = requeue.find(".enqueue(registry, &found, false)").expect("余量入队");
+        let inherit = requeue
+            .find("inherit_node_origin(registry, job.dbnum)")
+            .expect("余量行继承标记");
+        assert!(enqueue < inherit, "先排回余量，再把标记带给它");
     }
 
     /// 空闲轮消化失败时不能自我唤醒——那会把持续性故障变成热循环。
@@ -8111,10 +9576,10 @@ mod tests {
             .0;
 
         let preflight_at = body
-            .find("desi_finalize_preflight(")
+            .find("desi_finalize_preflight_on(")
             .expect("DESI 批次执行前必须预检收口硬前置");
         let execute_at = body
-            .find("execute_frozen_batch_body(mgr, registry, job, cand, progress, warnings).await")
+            .find("execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings).await")
             .expect("执行体调用必须存在");
         assert!(preflight_at < execute_at, "预检必须先于执行体");
 
@@ -8201,5 +9666,504 @@ mod tests {
             "累计数是给人看的账，不能被复活抹掉"
         );
         assert_eq!(ledger.last_at.as_deref(), Some("t"));
+    }
+
+    /// 任务在飞锁的接线：`execute_frozen_batch` 在写入标记之前拿锁、持到函数返回。清理撞上它回 busy 的
+    /// 行为由 `projection_removal_contract` 钉着；整条任务这里跑不起来，只钉「任务确实拿了这把锁、在写库之前」。
+    #[test]
+    fn the_task_takes_its_in_flight_lock_before_the_write_marker() {
+        let source = include_str!("batch_worker.rs");
+        let (_, task) = source
+            .split_once("async fn execute_frozen_batch(")
+            .expect("execute_frozen_batch");
+        let lock = task
+            .find("let _task_in_flight = lock_dbnum_task(job.dbnum).await;")
+            .expect("任务在飞锁");
+        let marker = task
+            .find("write_state::mark_writing_on(")
+            .expect("写入标记");
+        assert!(lock < marker, "任务在飞锁要在写入标记之前拿");
+    }
+
+    /// GitHub #170：模型水位为 0、数据水位 > 0（含整库重排连败到上限停下之后）来了新会话时，
+    /// 数据批次的模型窗口必须从数据水位起算，不得去打开库文件里不存在的会话 0；数据批次收口后
+    /// 由连续性闸保持 `model_sesno = 0`、不清成 `data_batch` 停跑，整库重排交回稳态补偿。
+    #[tokio::test]
+    async fn a_new_session_after_the_whole_library_retry_limit_plans_from_the_data_watermark_not_session_zero()
+     {
+        use crate::data_interface::batch_queue::BatchIntent;
+        use crate::data_interface::generation_root::resolve_delivery_unit_types;
+        use crate::data_interface::increment_pipeline::model_plan_base_sesno;
+        use crate::data_interface::startup_reconcile::{
+            startup_model_recovery_plan, steady_catch_up_plan,
+        };
+        use crate::data_interface::table_parity::{fresh_mem_db, init_schema_on};
+        use crate::data_interface::task_end::{
+            RoomGenerationStamp, TaskEnd, TaskModelOutcome, commit_task_end_on,
+        };
+        use crate::data_interface::window_root_plan::{
+            PersistedRoot, WindowRootSources, plan_window_roots,
+        };
+        use DataFailureBooking::{Clear, Record, Untouched};
+        use e3d_attlib::db1_hash;
+        use e3d_io::db_element::{DbFilePin, DbSet};
+        use e3d_io::record::descriptor::DescriptorValue;
+        use e3d_io::record::template::TemplateProvider;
+        use e3d_io::record::text::TextFormat;
+        use e3d_io::refno::RefNo;
+        use e3d_io::write::record::pack_offset;
+        use e3d_io::write::{ElementWrite, RecordDraft, SessionRequest, write_element_session};
+
+        const SOURCE_DB: u32 = 8000;
+        const PAGE_WORDS: usize = 1024;
+        const PAGE_BYTES: usize = PAGE_WORDS * 4;
+        let source_ref = |n: u32| RefNo::new(SOURCE_DB | (1 << 13), n);
+        let put = |page: &mut [u8], offset: usize, value: u32| {
+            page[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+        };
+        let binaries = e3d_io::bundled_schema_root().join("e3d31/binaries");
+        assert!(
+            binaries.join("attlib.dat").is_file() && binaries.join("desvir.dat").is_file(),
+            "缺少随仓 schema 二进制：{}",
+            binaries.display()
+        );
+        let mut provider =
+            TemplateProvider::open(binaries.join("desvir.dat"), Some(db1_hash("DESI")))
+                .expect("DESI 模板");
+        let seed_draft = |provider: &mut TemplateProvider,
+                          n: u32,
+                          noun: &str,
+                          owner: RefNo,
+                          pos: [f64; 3],
+                          size: Option<[f64; 3]>| {
+            let template = provider.template_for(db1_hash(noun)).unwrap().unwrap();
+            let mut draft = RecordDraft::from_template(source_ref(n), owner, template).unwrap();
+            for (name, value) in [
+                ("POS", DescriptorValue::RealArray(pos.to_vec())),
+                ("ORI", DescriptorValue::RealArray(vec![0.; 3])),
+            ] {
+                draft
+                    .set_attribute(template, db1_hash(name), &value, TextFormat::Detect)
+                    .unwrap();
+            }
+            if let Some(size) = size {
+                for (name, value) in ["XLEN", "YLEN", "ZLEN"].into_iter().zip(size) {
+                    draft
+                        .set_attribute(
+                            template,
+                            db1_hash(name),
+                            &DescriptorValue::Real(value),
+                            TextFormat::Detect,
+                        )
+                        .unwrap();
+                }
+            }
+            draft
+        };
+
+        // 造一份会话链从 1 到 2 的真实 dabacon DESI 文件（没有会话 0）。
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_file = dir.path().join("ams8000_0001");
+        let mut parent = seed_draft(&mut provider, 10, "EQUI", RefNo::new(0, 0), [100.; 3], None);
+        parent.push_member(source_ref(11));
+        let child = seed_draft(
+            &mut provider,
+            11,
+            "BOX",
+            source_ref(10),
+            [20., 0., 0.],
+            Some([40., 20., 10.]),
+        );
+        let mut drafts = vec![parent, child];
+        for n in [20, 30, 40, 50, 60, 70] {
+            drafts.push(seed_draft(
+                &mut provider,
+                n,
+                "EQUI",
+                RefNo::new(0, 0),
+                [0.; 3],
+                None,
+            ));
+        }
+        let count = drafts.len();
+        let mut pages = vec![vec![0u8; PAGE_BYTES]; 3 + count];
+        for (offset, value) in [
+            (0x08, SOURCE_DB),
+            (0x20, db1_hash("DESI")),
+            (0x28, 1),
+            (0x2c, 1),
+            (0x30, 1),
+            (0x34, PAGE_WORDS as u32),
+            (0x38, source_ref(10).word0),
+            (0x3c, source_ref(10).word1),
+            (0x154, 1),
+        ] {
+            put(&mut pages[0], offset, value);
+        }
+        for (offset, value) in [
+            (0, 3),
+            (4, u32::MAX),
+            (0x0c, 1),
+            (0x10, u32::MAX),
+            (0x14, (pages.len() - 1) as u32),
+            (0x18, 1),
+            (0x1c, 2),
+            (0x20, 1),
+        ] {
+            put(&mut pages[1], offset, value);
+        }
+        let free = PAGE_WORDS - 7 - count * 4;
+        for (i, value) in [5, 13_387_743, 0, 2, 2, 0, free as u32]
+            .into_iter()
+            .enumerate()
+        {
+            put(&mut pages[2], i * 4, value);
+        }
+        for (i, draft) in drafts.into_iter().enumerate() {
+            let page = 3 + i;
+            put(&mut pages[page], 0, 7);
+            let placed = draft.encode(page as u32, 10, 1);
+            pages[page][40..40 + placed.bytes.len()].copy_from_slice(&placed.bytes);
+            for (j, value) in [
+                placed.refno.word0,
+                placed.refno.word1,
+                page as u32,
+                pack_offset(10, 1),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                put(&mut pages[2], (7 + i * 4 + j) * 4, value);
+            }
+        }
+        std::fs::write(&db_file, pages.concat()).expect("write session 1");
+
+        // 1. 数据水位 = 1、模型水位 = 0，整库重排连败 3 次后停下。
+        let ledger_dbnum = 996_170;
+        reset_batch_failure(ledger_dbnum);
+        assert_eq!(
+            settle_whole_library_failure(ledger_dbnum, 1, 3).await,
+            Untouched
+        );
+        assert_eq!(
+            settle_whole_library_failure(ledger_dbnum, 1, 3).await,
+            Untouched
+        );
+        assert_eq!(
+            settle_whole_library_failure(ledger_dbnum, 1, 3).await,
+            Record
+        );
+        let parked = batch_failure_parked(ledger_dbnum, 1).expect("整库重排到上限应停跑");
+        assert_eq!(parked.cause, ParkCause::WholeLibraryRetryLimit);
+        assert!(
+            steady_catch_up_plan(1, 0, 1, false, false, true).is_none(),
+            "停下之后同一右端不再自动重排"
+        );
+
+        // 2. 推入新会话 2（EQUI 10 位移）。
+        let mut engine = e3d_io::ReadOnlyEngine::open(&db_file).expect("open session 1");
+        let element = engine
+            .find_element(source_ref(10))
+            .expect("read index")
+            .expect("EQUI 10 exists");
+        let mut updated = RecordDraft::from_record_bytes(&element.raw_bytes).expect("decode EQUI");
+        let equi_template = provider.template_for(db1_hash("EQUI")).unwrap().unwrap();
+        updated
+            .set_attribute(
+                equi_template,
+                db1_hash("POS"),
+                &DescriptorValue::RealArray(vec![250., 100., 100.]),
+                TextFormat::Detect,
+            )
+            .expect("update POS");
+        drop(engine);
+        let commit = write_element_session(
+            &db_file,
+            &SessionRequest {
+                user: "issue170",
+                comment: "new session after whole-library retry limit",
+                clock: None,
+            },
+            &[ElementWrite::Update(updated)],
+            &[],
+        )
+        .expect("commit session 2");
+        assert_eq!((commit.previous.sesno, commit.written.sesno), (1, 2));
+
+        // 右端前进到 2：旧停跑账作废，进入 2..=2 的数据批次。
+        assert!(
+            batch_failure_parked(ledger_dbnum, 2).is_none(),
+            "新会话推进右端后旧停跑账应清零"
+        );
+        let applied_sesno = 1;
+        let model_sesno = 0;
+        let requested_start = 2;
+        let target_sesno = 2u32;
+        let model_floor = startup_model_recovery_plan(applied_sesno, model_sesno)
+            .map(|recovery| recovery.model_start_sesno);
+        assert_eq!(model_floor, Some(0));
+
+        let base_sesno = model_plan_base_sesno(requested_start, model_floor);
+        let open_at = |sesno: u32| -> anyhow::Result<std::sync::Arc<DbSet>> {
+            let set = std::sync::Arc::new(DbSet::with_attlib_file(binaries.join("attlib.dat"))?);
+            set.add_db(DbFilePin {
+                file: db_file.clone(),
+                template: binaries.join("desvir.dat"),
+                db_type: Some("DESI".into()),
+                sesno: Some(sesno),
+            })?;
+            Ok(set)
+        };
+        let base = open_at(base_sesno)
+            .expect("模型水位为 0、数据水位 > 0 时，数据批次不得去打开不存在的会话 0");
+        let target = open_at(target_sesno).expect("打开新会话 2");
+        let unit_types = resolve_delivery_unit_types(&[]);
+        let sources = WindowRootSources::collect(
+            &db_file,
+            base_sesno,
+            target_sesno,
+            &base,
+            &target,
+            &unit_types,
+            &[],
+        )
+        .expect("从数据水位 1 到新会话 2 的窗口规划应成功");
+        assert_eq!(base_sesno, 1, "窗口左端应取数据水位 1");
+        let roots_s: Vec<PersistedRoot> = sources.roots_s.clone();
+        let impact = sources.impact(&roots_s);
+        let plan = plan_window_roots(&sources.roots_t, &roots_s, &impact);
+        assert_eq!(
+            plan.regen.len(),
+            1,
+            "本窗改动的 EQUI 正常选根: {:?}",
+            plan.regen
+        );
+
+        // 3. 数据批次落库后收尾：连续性闸拒盖 model_sesno（仍为 0），任务 Partial 但数据已 Applied，
+        //    不记 data_batch 失败，稳态补偿接着排起点 0 的整库 ModelOnly。
+        let db = fresh_mem_db("issue170", "after_whole_library_cap")
+            .await
+            .expect("mem db");
+        init_schema_on(&db).await.expect("schema");
+        db.query(
+            "CREATE dbnum_watermark:8000 SET dbnum = 8000, applied_sesno = 2, model_sesno = 0;",
+        )
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+        let receipt = commit_task_end_on(
+            &db,
+            &TaskEnd {
+                dbnum: SOURCE_DB,
+                target_sesno: target_sesno as i32,
+                data: None,
+                target_time: None,
+                model: Some(TaskModelOutcome {
+                    all_roots_ok: true,
+                    dead_roots: 0,
+                    catalogue_sessions: None,
+                    room_generation: RoomGenerationStamp::Untouched,
+                }),
+                model_base_sesno: Some(base_sesno as i32),
+            },
+        )
+        .await
+        .expect("commit task end");
+        assert!(
+            receipt.model_watermark_discontinuous,
+            "模型水位为 0 时仅跑 1→2 增量窗不得跳盖 model_sesno: {receipt:?}"
+        );
+        assert_eq!(receipt.model_sesno, Some(0));
+        assert_eq!(
+            data_failure_booking(
+                BatchIntent::ApplyWindow,
+                TaskState::Partial,
+                Some(BatchStatus::Applied),
+                0,
+            ),
+            Clear,
+            "数据已 Applied 的连续性闸 Partial 不记 data_batch 停跑"
+        );
+        assert_eq!(
+            steady_catch_up_plan(
+                2,
+                0,
+                2,
+                false,
+                false,
+                batch_failure_parked(ledger_dbnum, 2).is_some(),
+            )
+            .map(|recovery| recovery.model_start_sesno),
+            Some(0),
+            "数据批次完成后稳态补偿继续排起点 0 的整库重排"
+        );
+        reset_batch_failure(ledger_dbnum);
+    }
+
+    /// T308（ADR-104 决定 3）：断着时收尾那一笔不发，写入标记留 writing，已经失败的任务仍报失败；
+    /// 执行体里断库停下过的批次，库已经回来也认作断库停下；连着时照旧收成 finished。
+    #[tokio::test]
+    async fn a_task_end_on_a_lost_link_is_not_sent_and_the_marker_stays_writing() {
+        use crate::data_interface::table_parity::{fresh_mem_db, init_schema_on};
+        use crate::data_interface::task_end::{TaskEnd, commit_task_end_on};
+        use crate::data_interface::write_state::{WriteIntent, load_on, mark_writing_on};
+        use crate::sul_db_link::{LinkHandle, LinkLost, is_link_lost, on_link};
+        use crate::versioned_db::baseline_ingest::{link_lost_stops, stop_without_wipe};
+
+        const DBNUM: u32 = 70_308;
+        let db = fresh_mem_db("t308", "link_loss_task_end")
+            .await
+            .expect("mem db");
+        init_schema_on(&db).await.expect("schema");
+        db.query(
+            "CREATE dbnum_watermark:70308 SET dbnum = 70308, applied_sesno = 0, model_sesno = 0;",
+        )
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+        mark_writing_on(&db, DBNUM, 0, 5, WriteIntent::Initialize)
+            .await
+            .expect("mark writing");
+        let end = TaskEnd {
+            dbnum: DBNUM,
+            target_sesno: 5,
+            data: None,
+            target_time: None,
+            model: None,
+            model_base_sesno: None,
+        };
+
+        let (link, manual) = LinkHandle::manual(std::time::Duration::ZERO);
+        manual.down();
+        let error = on_link(&link, "收尾那一笔", commit_task_end_on(&db, &end))
+            .await
+            .expect_err("断着时不发收尾那一笔");
+        assert!(is_link_lost(&error), "{error:#}");
+        let state = load_on(&db, DBNUM).await.expect("load write state");
+        assert!(
+            state.is_some_and(|state| state.is_writing()),
+            "断着时写入标记仍是 writing"
+        );
+        assert_eq!(
+            status_after_link_lost_task_end(ManualUpdateStatus::Failed),
+            ManualUpdateStatus::Failed,
+            "停库的任务要报失败"
+        );
+        assert_eq!(
+            status_after_link_lost_task_end(ManualUpdateStatus::Success),
+            ManualUpdateStatus::Partial
+        );
+
+        let lost = LinkLost::from_status(&link.current(), "element batch");
+        let before = link_lost_stops(DBNUM);
+        let _ = stop_without_wipe("初始化", "ams70308_0001", DBNUM, lost, "");
+        let after = link_lost_stops(DBNUM);
+        manual.recovered();
+        assert!(
+            link_loss_stopped_batch(false, before, after),
+            "执行体里断库停下过：库已经回来也不收尾"
+        );
+        assert!(
+            !link_loss_stopped_batch(true, before, after),
+            "初始化编排自己收过任务的不算"
+        );
+        assert!(
+            !link_loss_stopped_batch(false, after, after),
+            "没停下过照旧收尾"
+        );
+
+        on_link(&link, "收尾那一笔", commit_task_end_on(&db, &end))
+            .await
+            .expect("连着时照旧发收尾那一笔");
+        let state = load_on(&db, DBNUM).await.expect("load write state");
+        assert!(
+            state.is_some_and(|state| !state.is_writing()),
+            "连着时收成 finished"
+        );
+    }
+
+    /// T308 源码钉：收尾那几笔（收尾一笔、标记兜底、双水位判决读）各自包在 `on_link` 里；断库停下的批次在
+    /// 收尾一笔之前就分走；收尾一笔断库没发出去的那一臂把标记记成有意留 writing，兜底与判决读都认它。
+    #[test]
+    fn the_task_end_writes_race_the_link_and_a_link_loss_stop_skips_them() {
+        let source = include_str!("batch_worker.rs");
+        let body = source
+            .split_once("async fn execute_frozen_batch(")
+            .expect("execute_frozen_batch exists")
+            .1
+            .split_once("async fn execute_model_only_body(")
+            .expect("execute_frozen_batch end")
+            .0;
+        assert!(
+            body.contains("let mut marker_left_writing = stopped_on_link_loss;"),
+            "断库停下的批次一开始就有意留 writing"
+        );
+        assert!(
+            body.find("if stopped_on_link_loss {") < body.find("commit_task_end_on("),
+            "先分走断库停下的批次，再收尾"
+        );
+        let (stopped, rest) = body
+            .split_once("if stopped_on_link_loss {")
+            .expect("断库停下的批次单独一支")
+            .1
+            .split_once("} else if !initialization_closed_task {")
+            .expect("其余照旧收尾");
+        assert!(
+            !stopped.contains("commit_task_end_on("),
+            "断库停下的批次不发收尾那一笔: {stopped}"
+        );
+        let closing = rest
+            .split_once("drop(_task_in_flight);")
+            .expect("收尾之后放任务锁")
+            .0;
+        let calls: Vec<usize> = closing
+            .match_indices("commit_task_end_on(")
+            .chain(closing.match_indices("DbnumState::read_on(env.db, job.dbnum)"))
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(calls.len(), 3, "收尾一笔、兜底、判决读各一处: {closing}");
+        for at in calls {
+            let wrapper = closing[..at]
+                .rfind("on_link(")
+                .expect("这一笔包在 on_link 里");
+            assert!(
+                !closing[wrapper..at].contains(';'),
+                "这一笔要直接包在 on_link 里: {}",
+                &closing[wrapper..at]
+            );
+        }
+        let lost_arm = closing
+            .split_once("Err(error) if crate::sul_db_link::is_link_lost(&error) =>")
+            .expect("收尾那一笔断库单独一臂")
+            .1
+            .split_once("Err(error) =>")
+            .expect("别的错误照旧")
+            .0;
+        assert!(
+            lost_arm.contains("marker_left_writing = true;"),
+            "{lost_arm}"
+        );
+        assert!(
+            lost_arm.contains("status_after_link_lost_task_end(result.status)"),
+            "{lost_arm}"
+        );
+        let fallback = closing
+            .split_once("// ── 写入标记的兜底收口")
+            .expect("W1 marker")
+            .1;
+        let gate = fallback
+            .split_once("commit_task_end_on(")
+            .expect("兜底那一笔")
+            .0;
+        assert!(
+            gate.contains("if !write_marker_closed") && gate.contains("&& !marker_left_writing"),
+            "有意留 writing 的不兜底: {gate}"
+        );
+        assert!(
+            fallback.contains("eq_ignore_ascii_case(\"DESI\") && !marker_left_writing"),
+            "有意留 writing 的不读判决: {fallback}"
+        );
     }
 }

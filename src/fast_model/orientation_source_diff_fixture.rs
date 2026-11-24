@@ -983,6 +983,126 @@ fn synthetic_orientation_source_production_executor_republishes_then_replays() {
     );
 }
 
+/// 内存投影是空的（初始化直写库 / 持久缓存命中不装内存 / 冷重启）时，执行体从调用方
+/// 武装的持久镜像装回这一根，再走刚体前移。回读失败、回执对不上基线、以及没武装（mem）
+/// 都退回 regen，原因彼此分得开。
+#[test]
+fn a_cold_durable_image_takes_transform_and_bad_images_fall_back() {
+    use crate::fast_model::durable_root_hydrate::{self, HydrateGuard};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = create_source(dir.path());
+    save(&path, [0., 0., 90.], None);
+    let (base, target) = (pin(&path, BASE), pin(&path, BASE + 1));
+    let (sources, persisted) = collected(&path, &base, &target);
+    let impact = sources.impact(&persisted);
+    let settled: BTreeSet<_> = persisted.iter().map(|root| root.refno).collect();
+    let rigid = sources.rigid_motion(&persisted, &settled, &impact);
+    let root_e3d = source_ref(10);
+    let root = refno_from_e3d(root_e3d);
+    let anchors = rigid
+        .transform
+        .get(&root)
+        .expect("pure ORI window must classify the unit root as a transform")
+        .clone();
+    let service = E3dModelService::from_source_files(
+        vec![crate::data_interface::direct_store::DbPin {
+            dbnum: SOURCE_DB as i32,
+            db_type: "DESI".into(),
+            file: path.clone(),
+            sesno: None,
+        }],
+        crate::data_interface::cata_closure::InMemoryCataLocator::from_parts(
+            HashMap::new(),
+            HashMap::new(),
+        ),
+        dir.path().to_path_buf(),
+    )
+    .unwrap();
+    let units = vec![RigidMotionUnit {
+        root_refno: root.to_pdms_str(),
+        source_start_sesno: BASE,
+        anchors,
+    }];
+    let initial = regenerate(&base, &path, BASE, dir.path(), 10);
+    let oracle = regenerate(&target, &path, BASE + 1, dir.path(), 10);
+
+    let fresh = || ModelMemoryStore::default();
+    let run = |store: &ModelMemoryStore| {
+        service
+            .republish_roots_by_rigid_motion_on(&store, SOURCE_DB, BASE + 1, &units, |commits| {
+                store.try_commit_current(commits);
+                Ok(())
+            })
+            .unwrap()
+    };
+
+    let store = fresh();
+    let cold = run(&store);
+    assert_eq!(
+        cold.fallbacks,
+        vec![(root.to_pdms_str(), "projection incomplete".to_string())],
+        "mem / 未武装不得回读: {cold:?}"
+    );
+    assert!(cold.completed.is_empty(), "{cold:?}");
+
+    let store = fresh();
+    let _guard = HydrateGuard::arm(HashMap::from([(
+        root_e3d,
+        Err("durable hydrate failed: closed".into()),
+    )]));
+    let failed = run(&store);
+    drop(_guard);
+    assert_eq!(
+        failed.fallbacks,
+        vec![(
+            root.to_pdms_str(),
+            "durable hydrate failed: closed".to_string()
+        )],
+        "{failed:?}"
+    );
+
+    let mut ahead = initial.clone();
+    for record in &mut ahead {
+        record.source_sesno = 99;
+    }
+    let mismatched = durable_root_hydrate::image_from_records(ahead, 0).unwrap();
+    assert_eq!(mismatched.receipt.source_sesno, 99);
+    let store = fresh();
+    let _guard = HydrateGuard::arm(HashMap::from([(root_e3d, Ok(mismatched))]));
+    let mismatch = run(&store);
+    drop(_guard);
+    let reason = &mismatch.fallbacks[0].1;
+    assert!(
+        reason.starts_with("durable receipt mismatch:"),
+        "{mismatch:?}"
+    );
+    assert!(reason.contains("sesno 99"), "{reason}");
+    assert!(store.receipt(ProjectionScope::Current, root_e3d).is_none());
+
+    let image = durable_root_hydrate::image_from_records(
+        initial,
+        fresh().commit_epoch(root_e3d.dbno()),
+    )
+    .unwrap();
+    assert_eq!(image.receipt.published_via, durable_root_hydrate::HYDRATED_VIA);
+    let store = fresh();
+    let _guard = HydrateGuard::arm(HashMap::from([(root_e3d, Ok(image))]));
+    let report = run(&store);
+    drop(_guard);
+    assert_eq!(report.completed, vec![root.to_pdms_str()], "{report:?}");
+    assert!(report.fallbacks.is_empty(), "{report:?}");
+    let moved = store.records_of_root(ProjectionScope::Current, root_e3d);
+    assert_eq!(moved.len(), oracle.len());
+    close(&moved[0], &oracle[0]);
+    let receipt = store
+        .receipt(ProjectionScope::Current, root_e3d)
+        .expect("hydrated root publishes a transform receipt");
+    assert_eq!(receipt.source_sesno, BASE + 1);
+    assert_eq!(receipt.published_via, "transform");
+    assert!(receipt.model_target.is_some());
+}
+
 // 窗口计划缓存按「文件」分域：同号跨项目副本（MDB 路由目录允许）的同一会话窗是两份
 // 不同的输入。A 规划完，B 的同号同窗键上必须查不到 A；B 也走生产规划器，两份计划各归各的
 // 键；执行体命中 B 的键时读到的是 B 自己的计划与 B 自己的输入。

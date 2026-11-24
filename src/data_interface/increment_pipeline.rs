@@ -15,6 +15,7 @@ use aios_core::{RefnoEnum, SUL_DB, clear_all_caches_batch};
 use anyhow::Context as _;
 use indexmap::IndexMap;
 
+use crate::data_interface::batch_worker::TaskEnv;
 use crate::data_interface::db_file_header::DbFileHeader;
 use crate::data_interface::e3d_collector::RetiredTypeRow;
 use crate::data_interface::ele_ops::{
@@ -141,6 +142,29 @@ pub struct IncrResult {
     pub errors: Vec<IncrFileError>,
     /// Non-fatal side-channel issues (MySQL skipped here; datacenter warnings, etc.).
     pub warnings: Vec<String>,
+}
+
+/// 这一窗模型规划的左端：`min(数据窗左端, 模型水位)`（ADR-058 D4 修订 / ADR-079）。
+///
+/// 数据窗左端来自「数据面已应用到哪」（`requested_start - 1`），模型左端来自「模型面已
+/// 发布到哪」（`model_floor`，调用方按 `startup_reconcile::startup_model_recovery_plan`
+/// 同一判据算出）。两者不一致时模型必须从更早的那个起算。
+///
+/// **为什么模型水位已盖章时要从它起算**：从数据窗左端起算的话，S→T 之间没做完的根不在
+/// 这一窗的计划里，收尾的连续性闸（ADR-092 D2：本任务模型左端 ≤ 库上 `model_sesno` 才盖）
+/// 只能拒盖 `model_sesno`，欠账要等 `ModelOnly` 补；从模型水位起算，这一窗就把欠账一并
+/// 补齐并盖章。详见 `docs/specs/incr-gen-audit-aux/t-a-7-steady-state-model-gap.md` 第三节。
+///
+/// `None` / `<= 0` / 不小于数据左端时一律沿用数据窗左端：`0` 是「模型从没盖过章」哨兵，
+/// dabacon 库文件没有会话 0（会话从 1 起），传 `0` 会让 `DbSet@0` 打开失败并把数据批次
+/// 停跑；回 `data_floor` 同时让收尾连续性闸（ADR-092 D2）按 `data_floor > 0` 拒盖
+/// `model_sesno`，整库重排仍归 `ModelOnly`（#170）。
+pub(crate) fn model_plan_base_sesno(requested_start: i32, model_floor: Option<i32>) -> u32 {
+    let data_floor = requested_start.saturating_sub(1) as u32;
+    match model_floor {
+        Some(floor) if floor > 0 && (floor as u32) < data_floor => floor as u32,
+        _ => data_floor,
+    }
 }
 
 impl IncrResult {
@@ -565,7 +589,7 @@ fn ensure_unique_terminal_operations(
 /// 加载阶段验证这个最终硬依赖。缺失或探针本身失败都阻止启动，避免服务看似健康、
 /// 第一个 DESI 窗口却在收口阶段确定性失败。
 pub async fn selfcheck_surreal_functions() -> anyhow::Result<()> {
-    match desi_finalize_preflight().await {
+    match desi_finalize_preflight_on(&SUL_DB).await {
         FinalizePreflight::Ready => Ok(()),
         FinalizePreflight::Missing(reason) | FinalizePreflight::Unverified(reason) => {
             anyhow::bail!(
@@ -604,9 +628,11 @@ pub enum FinalizePreflight {
 /// `fn::anc_u64`）现在会被正确拒绝，而不是等到含搬迁的窗口在写回里无限重试。
 /// （`fn::find_ancestor_type` 曾同为硬前置，P3 退役 `zone_refno` 后离开收口链，
 /// 探针随之收窄。）
-pub async fn desi_finalize_preflight() -> FinalizePreflight {
+pub(crate) async fn desi_finalize_preflight_on(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+) -> FinalizePreflight {
     const PROBE: &str = "RETURN fn::anc_u64(type::thing('pe','__finalize_preflight__'));";
-    match aios_core::SUL_DB.query(PROBE).await {
+    match db.query(PROBE).await {
         Err(error) => FinalizePreflight::Unverified(format!("探针查询未送达持久层（{error}）")),
         Ok(response) => match response.check() {
             Ok(_) => FinalizePreflight::Ready,
@@ -975,7 +1001,12 @@ impl IncrementPipeline {
         &self,
         increment_ranges_map: IndexMap<PathBuf, (DbFileHeader, RangeInclusive<i32>, String)>,
     ) -> IncrResult {
-        self.apply_with_precollected(increment_ranges_map, IndexMap::new())
+        // 没有调用方声明模型左端时一律按数据窗左端起算（旧口径），与加这一维之前逐位相同。
+        let with_floor = increment_ranges_map
+            .into_iter()
+            .map(|(path, (header, range, db_type))| (path, (header, range, db_type, None)))
+            .collect();
+        self.apply_with_precollected(with_floor, IndexMap::new())
             .await
     }
 
@@ -989,14 +1020,37 @@ impl IncrementPipeline {
     ///
     /// 交入的结果**仅在恰好覆盖本次要应用的区间时**才被采信：崩溃重放走的是持久化
     /// 的固定区间，可能与 `requested_range` 不同，那种情况永远重新收集。
+    ///
+    /// 元组第四项是**模型左端**（`Option<i32>`）：`Some(s)` 表示这一窗的模型规划要从
+    /// `s` 起算而不是从数据窗左端起算（ADR-058 D4 修订：左端是模型水位）。`None` 沿用
+    /// 数据窗左端——旧口径，也是「模型已追平」时的正常值。见
+    /// `docs/specs/incr-gen-audit-aux/t-a-7-steady-state-model-gap.md` 第三节。
     pub async fn apply_with_precollected(
         &self,
-        increment_ranges_map: IndexMap<PathBuf, (DbFileHeader, RangeInclusive<i32>, String)>,
+        increment_ranges_map: IndexMap<
+            PathBuf,
+            (DbFileHeader, RangeInclusive<i32>, String, Option<i32>),
+        >,
+        precollected: IndexMap<PathBuf, (RangeInclusive<i32>, CollectedWindow)>,
+    ) -> IncrResult {
+        self.apply_with_precollected_in(TaskEnv::process(), increment_ranges_map, precollected)
+            .await
+    }
+
+    /// [`Self::apply_with_precollected`] 在给定任务环境里的版本：落库、收口、工程名与
+    /// 读透判断都取自 `env`。
+    pub(crate) async fn apply_with_precollected_in(
+        &self,
+        env: TaskEnv<'_>,
+        increment_ranges_map: IndexMap<
+            PathBuf,
+            (DbFileHeader, RangeInclusive<i32>, String, Option<i32>),
+        >,
         mut precollected: IndexMap<PathBuf, (RangeInclusive<i32>, CollectedWindow)>,
     ) -> IncrResult {
         let mut result = IncrResult::default();
 
-        for (path, (basic_info, sesno_range, db_type)) in increment_ranges_map {
+        for (path, (basic_info, sesno_range, db_type, model_floor)) in increment_ranges_map {
             let file_name = path
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -1012,7 +1066,15 @@ impl IncrementPipeline {
             let handed_in = precollected.shift_remove(&path);
 
             let (outcome, warnings) = self
-                .apply_one(&path, &basic_info, sesno_range, &db_type, handed_in)
+                .apply_one(
+                    env,
+                    &path,
+                    &basic_info,
+                    sesno_range,
+                    &db_type,
+                    handed_in,
+                    model_floor,
+                )
                 .await;
             result.warnings.extend(warnings);
             match outcome {
@@ -1031,11 +1093,13 @@ impl IncrementPipeline {
 
     async fn apply_one(
         &self,
+        env: TaskEnv<'_>,
         path: &PathBuf,
         basic_info: &DbFileHeader,
         requested_range: RangeInclusive<i32>,
         db_type: &str,
         precollected: Option<(RangeInclusive<i32>, CollectedWindow)>,
+        model_floor: Option<i32>,
     ) -> (anyhow::Result<IncrFileSuccess>, Vec<String>) {
         let mut warnings = Vec::new();
         let outcome = async {
@@ -1067,7 +1131,7 @@ impl IncrementPipeline {
         // Direct DESI uses the same file-pinned S→T root planner as the
         // live e3d-model parity test.  Other modes retain the established
         // CATA temporarily keeps its isolated ref_rev cascade planner.
-        let base_sesno = requested_range.start().saturating_sub(1) as u32;
+        let base_sesno = model_plan_base_sesno(*requested_range.start(), model_floor);
         let mut model_plan = StageTimings::measure(
             &mut timings.plan,
             crate::data_interface::window_root_plan::build_effective_model_update_plan(
@@ -1140,11 +1204,11 @@ impl IncrementPipeline {
             if seeds.is_empty() {
                 None
             } else {
-                let project = aios_core::get_db_option().project_name.clone();
+                let project = env.db_option.project_name.clone();
                 let rows = StageTimings::measure(
                     &mut timings.cata_dependency,
-                    crate::data_interface::cata_dependency::resolve_dependency_rows(
-                        &project, dbnum, &seeds,
+                    crate::data_interface::cata_dependency::resolve_dependency_rows_on(
+                        env.db, env.db_option, &project, dbnum, &seeds,
                     ),
                 )
                 .await?;
@@ -1188,7 +1252,7 @@ impl IncrementPipeline {
         //
         // 跳过之后**不许**有人把「索引没维护」读成「没有引用者」：`fetch_ref_rev_edges`
         // 在同一形态下直接报错，调用方走既有的 `cascade_deferred` 退化路（见 ADR-063 D3）。
-        let reverse_index_statements = if crate::options::data_face().is_read_through() {
+        let reverse_index_statements = if env.data_face.is_read_through() {
             Vec::new()
         } else {
             crate::data_interface::manual_update::build_reverse_index_statements(&range_eles)
@@ -1212,7 +1276,7 @@ impl IncrementPipeline {
         // 灌了 fn::find_ancestor_types。
         let mut window_statements = StageTimings::measure(
             &mut timings.datacenter,
-            Self::datacenter_statements(&range_eles, db_type, dbnum, &session_time_of),
+            Self::datacenter_statements(env.db, &range_eles, db_type, dbnum, &session_time_of),
         )
         .await?;
         // OWNER 搬迁的定点 anc 重算先于水位提交、失败即拦住水位
@@ -1221,7 +1285,7 @@ impl IncrementPipeline {
         // refno 复用（窗口内换了 noun）的旧 noun 表行不再单独排进尾事务：它随元素块的删除块
         // 一起清（`element_batch::items_from_changes` 的 `old_noun`，plan 2026-09-06 §3 D2）。
 
-        let project = aios_core::get_db_option().project_name.clone();
+        let project = env.db_option.project_name.clone();
         let from_sesno = u32::try_from(start_sesno.saturating_sub(1))?;
         let target_sesno = u32::try_from(end_sesno)?;
         // 本窗的结构行（pe / ATT_ / CATA 依赖 / `ref_rev` / 随窗语句）先在内存里装成一份窗口产物，
@@ -1244,7 +1308,8 @@ impl IncrementPipeline {
         let landing = StageTimings::measure(
             &mut timings.persist,
             crate::data_interface::window_landing::land_increment_window(
-                &aios_core::SUL_DB,
+                env.db,
+                env.db_option,
                 u64::from(target_sesno),
                 &artifact,
             ),
@@ -1288,6 +1353,7 @@ impl IncrementPipeline {
         StageTimings::measure(
             &mut timings.finalize,
             crate::data_interface::increment_tail::finalize_attempt(
+                env.db,
                 dbnum,
                 end_sesno,
                 end_sesno_time.as_deref(),
@@ -1341,7 +1407,7 @@ impl IncrementPipeline {
     /// refno 不会出现在任何 anc 里——对它们渲染出的每条 UPDATE 都是收口事务里
     /// 的一次空转子查询扫描（目录重组一次搬上千元素时把收口拖慢一个量级）；
     /// 且这些语句对 `fn::anc_u64` 的硬依赖只受 DESI 批次预检
-    /// （[`desi_finalize_preflight`]）保护，非 DESI 窗口渲染它们等于把
+    /// （[`desi_finalize_preflight_on`]）保护，非 DESI 窗口渲染它们等于把
     /// 「函数缺失不炸」押在「空集不求值」这个引擎细节上。
     fn anc_repair_statements_for_window(
         range_eles: &BTreeMap<u32, Vec<EleOperationData>>,
@@ -1525,6 +1591,9 @@ impl IncrementPipeline {
             "增量主数据落库完成，共 {} 条（批量先删后插，{} 笔事务，最大一笔 {} 字节，墓碑 {}；仅最新状态，不写历史）",
             report.elements, report.transactions, report.max_transaction_bytes, report.tombstones
         );
+        if let Some(notice) = report.split_notice(dbnum as u32) {
+            println!("{notice}");
+        }
         let mut warnings = Vec::new();
         warnings.extend(uda_keys.misses_warning(dbnum as u32));
         warnings.extend(report.warning(dbnum as u32));
@@ -1934,9 +2003,10 @@ impl IncrementPipeline {
         Ok(statements)
     }
 
-    /// 窗口前持久态的 pe 点查（noun + owner + name），显式 `SUL_DB` 不经读路由——
+    /// 窗口前持久态的 pe 点查（noun + owner + name），显式句柄（生产即 `SUL_DB`）不经读路由——
     /// 与锁域解析同一纪律；软删行仍在场，Deleted 分支读到的正是删除前的归属与位号。
     async fn load_pe_chain_view_from_persistent(
+        db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
         refnos: Vec<RefU64>,
     ) -> anyhow::Result<HashMap<RefU64, PeChainView>> {
         #[derive(serde::Deserialize)]
@@ -1956,7 +2026,7 @@ impl IncrementPipeline {
                 .map(|refno| refno.to_pe_key())
                 .collect::<Vec<_>>()
                 .join(",");
-            let mut response = SUL_DB
+            let mut response = db
                 .query(format!(
                     "SELECT id, noun, owner, name FROM [{keys}] WHERE record::exists(id);"
                 ))
@@ -1979,12 +2049,6 @@ impl IncrementPipeline {
 
     /// 最新 issue #1 的插入门：只记录已经发布到中台的交付单元。`datacenter_version` 与事件表
     /// 使用同一个 refno 值作 ID，因此对窗口内变更 refno 做一轮分块显式点查即可。
-    async fn load_published_datacenter_refnos(
-        refnos: Vec<RefU64>,
-    ) -> anyhow::Result<HashSet<RefU64>> {
-        Self::load_published_datacenter_refnos_on(&SUL_DB, refnos).await
-    }
-
     async fn load_published_datacenter_refnos_on(
         db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
         refnos: Vec<RefU64>,
@@ -2029,6 +2093,7 @@ impl IncrementPipeline {
     /// unmoved so the window replays and the idempotent updates converge
     /// (`increment_tail::FinalizeRender` has the full argument).
     async fn datacenter_statements<S>(
+        db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
         data: &BTreeMap<u32, Vec<EleOperationData>>,
         db_type: &str,
         dbnum: u32,
@@ -2050,14 +2115,15 @@ impl IncrementPipeline {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
-        let published_refnos = Self::load_published_datacenter_refnos(changed_refnos).await?;
+        let published_refnos =
+            Self::load_published_datacenter_refnos_on(db, changed_refnos).await?;
         Self::resolve_datacenter_statements_with(
             data,
             &delivery_unit_types,
             dbnum,
             session_time,
             &published_refnos,
-            Self::load_pe_chain_view_from_persistent,
+            |refnos| Self::load_pe_chain_view_from_persistent(db, refnos),
         )
         .await
     }
@@ -2071,7 +2137,8 @@ impl IncrementPipeline {
         db_type: &str,
         dbnum: u32,
     ) -> anyhow::Result<usize> {
-        let statements = Self::datacenter_statements(data, db_type, dbnum, |_| None).await?;
+        let statements =
+            Self::datacenter_statements(&SUL_DB, data, db_type, dbnum, |_| None).await?;
         Ok(count_datacenter_delete_statements(&statements))
     }
 
@@ -2107,6 +2174,43 @@ impl IncrementPipeline {
 #[cfg(test)]
 mod cache_tests {
     use super::*;
+
+    /// 水位跳盖的堵口：模型左端比数据窗左端早时，模型规划必须从模型左端起算。
+    ///
+    /// 收尾那句是 `model_sesno = math::max([model_sesno ?: 0, T])`（`task_end.rs:161`），
+    /// 没有「本任务模型左端 ≤ 当前模型水位」的连续性闸。模型若从数据窗左端起算，S→T
+    /// 之间没做完的根就会被这一窗的成功收尾盖过去，欠账从此在库上不可见。
+    #[test]
+    fn the_model_plan_starts_from_the_model_watermark_when_it_trails_the_data_window() {
+        // 数据窗 26..=40（左端 25），模型水位 20 —— 模型落后，必须从 20 起算。
+        assert_eq!(model_plan_base_sesno(26, Some(20)), 20);
+        // 模型水位 25 恰好等于数据左端：不必提前，也提前不了。
+        assert_eq!(model_plan_base_sesno(26, Some(25)), 25);
+        // 模型水位比数据左端新（不该发生，但不能因此往回走）。
+        assert_eq!(model_plan_base_sesno(26, Some(30)), 25);
+    }
+
+    /// 旧口径逐位不变：没有声明模型左端、或模型从没追平（0 之外没有可用值）时，
+    /// 一律沿用数据窗左端。
+    #[test]
+    fn a_window_without_a_model_floor_keeps_the_data_window_left_edge() {
+        assert_eq!(model_plan_base_sesno(26, None), 25);
+        // 负数（脏数据）不得当成「从 0 起算」把整库重排拖进来。
+        assert_eq!(model_plan_base_sesno(26, Some(-1)), 25);
+        // 首个会话：数据窗 1..=40 → 左端 0，`saturating_sub` 不越界。
+        assert_eq!(model_plan_base_sesno(1, None), 0);
+        assert_eq!(model_plan_base_sesno(1, Some(0)), 0);
+    }
+
+    /// 从没盖过模型水位的库（`model_sesno = 0`）只是哨兵，dabacon 文件里没有会话 0（#170）：
+    /// 数据批次的模型窗口必须沿用数据左端 `requested_start - 1`，整库重排留给收尾连续性闸
+    /// 拒盖后的 `ModelOnly`。
+    #[test]
+    fn a_never_stamped_library_keeps_the_data_window_left_edge_not_session_zero() {
+        assert_eq!(model_plan_base_sesno(2, Some(0)), 1);
+        assert_eq!(model_plan_base_sesno(120, Some(0)), 119);
+        assert_eq!(model_plan_base_sesno(726, Some(0)), 725);
+    }
 
     /// 失效集必须在「元素 + 属主」之外并入计划层算出的生成根（ADR-010 残余）：
     /// `QUERY_DEEP_CHILDREN_REFNOS` 按子树根为键，漏掉根键的失效等于同根下一次
@@ -2163,11 +2267,12 @@ mod cache_tests {
         let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("缺 {needle}"));
         // CATA 闭包解析仍在 Task（plan 2026-09-06 §3 D6 (a)：解析失败拦水位的口径保留），
         // 行本身随窗口产物一起落。
-        let cata = at("cata_dependency::resolve_dependency_rows(");
+        let cata = at("cata_dependency::resolve_dependency_rows_on(");
         let invalidate = at("Self::invalidate_caches(&cache_refnos)");
         let reverse_index = at("build_reverse_index_statements(&range_eles)");
-        let datacenter =
-            at("Self::datacenter_statements(&range_eles, db_type, dbnum, &session_time_of)");
+        let datacenter = at(
+            "Self::datacenter_statements(env.db, &range_eles, db_type, dbnum, &session_time_of)",
+        );
         let artifact = at("IncrementWindowArtifact::from_window(");
         let landed = at("land_increment_window(");
         let recheck = at("reopen_verified()");
@@ -2373,7 +2478,7 @@ mod cache_tests {
     fn reverse_index_rides_the_window_artifact_without_a_compensation_queue() {
         let body = apply_one_body();
         let guarded = body
-            .find("if crate::options::data_face().is_read_through() {")
+            .find("if env.data_face.is_read_through() {")
             .expect("反向索引渲染必须先问形态（ADR-063 D2）");
         let rendered = body
             .find("build_reverse_index_statements(&range_eles)")
@@ -3700,6 +3805,83 @@ mod datacenter_tests {
                 .expect("load published"),
             HashSet::from([refu(3), refu(21)])
         );
+    }
+
+    /// 窗口前态点查读的是调用方给的那个库：行在就回 noun / owner / name（空名记 `None`），
+    /// 库里没有的 refno 不出现在结果里。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pre_window_chain_view_reads_the_library_it_is_given() {
+        let db = surrealdb::engine::any::connect("mem://")
+            .await
+            .expect("mem boots");
+        db.use_ns("datacenter_delete_gate")
+            .use_db("chain_view")
+            .await
+            .expect("use db");
+        db.query(format!(
+            "UPSERT {bran} SET noun = 'BRAN', owner = {zone}, name = '/B1';\
+             UPSERT {zone} SET noun = 'ZONE', name = '';",
+            bran = refu(3).to_pe_key(),
+            zone = refu(6).to_pe_key(),
+        ))
+        .await
+        .expect("seed transport")
+        .check()
+        .expect("seed pe rows");
+
+        let views = IncrementPipeline::load_pe_chain_view_from_persistent(
+            &db,
+            vec![refu(3), refu(6), refu(21)],
+        )
+        .await
+        .expect("load chain view");
+        assert_eq!(
+            views,
+            HashMap::from([
+                (
+                    refu(3),
+                    PeChainView {
+                        noun: Some("BRAN".to_string()),
+                        owner: Some(refu(6)),
+                        name: Some("/B1".to_string()),
+                    },
+                ),
+                (
+                    refu(6),
+                    PeChainView {
+                        noun: Some("ZONE".to_string()),
+                        owner: None,
+                        name: None,
+                    },
+                ),
+            ])
+        );
+    }
+
+    /// 收口预检探的是调用方给的那个库：没灌 `fn::anc_u64` 判缺失，灌上之后放行。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn finalize_preflight_probes_the_library_it_is_given() {
+        let verdict = |preflight: FinalizePreflight| match preflight {
+            FinalizePreflight::Ready => "ready".to_string(),
+            FinalizePreflight::Missing(reason) => format!("missing: {reason}"),
+            FinalizePreflight::Unverified(reason) => format!("unverified: {reason}"),
+        };
+        let db = surrealdb::engine::any::connect("mem://")
+            .await
+            .expect("mem boots");
+        db.use_ns("finalize_preflight")
+            .use_db("probe")
+            .await
+            .expect("use db");
+        let before = verdict(desi_finalize_preflight_on(&db).await);
+        assert!(before.starts_with("missing: "), "{before}");
+
+        db.query("DEFINE FUNCTION fn::anc_u64($refno: any) { RETURN []; };")
+            .await
+            .expect("define transport")
+            .check()
+            .expect("define fn::anc_u64");
+        assert_eq!(verdict(desi_finalize_preflight_on(&db).await), "ready");
     }
 
     /// 下属管件改名、`NAME` 从无到有、位号没变（只是 `NAME` 出现在别的改动里）：都不记。

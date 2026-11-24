@@ -98,7 +98,7 @@ http_api_addr = "0.0.0.0:9099"
 # 对外展示地址只生成日志/浏览器/分享链接，不参与 socket 绑定；留空从监听地址派生。
 http_public_addr = ""
 
-#消息队列（未使用，保留缺省）
+# 旧 mqtt 特性已退役。下面两键仍在 aios_core::DbOption 上（外部仓库），留着只为反序列化，不要再拿它们组网。
 mqtt_host = "127.0.0.1"
 mqtt_port = 1881
 
@@ -130,12 +130,15 @@ puhua_database_password = "root"
 
 replace_mesh = true
 room_key_word = ["-RM"]
+# 本站点有没有房间。工程里根本没有房间的写 false：常驻房间模型不建、不算房间归属、启动不等房间初始化，
+# 空间树照装。部署面板的设置页与「创建站点」改的就是这一行。
+room_enabled = true
 
 # 数据与模型增量缺省开启（与代码默认一致）。房间归属计算 2026-10-23 起不再是开关：算得了房间的进程
-#（AIOS_SPATIAL_COMPUTE 开着、编了 project_hd / project_hh，发布包都是）恒开——构件挪了位置，它所属生成根重算时
+#（编了 project_hd / project_hh，发布包都是；AIOS_SPATIAL_COMPUTE 已退役恒开）恒开——构件挪了位置，它所属生成根重算时
 # 顺带重算房间归属、与模型行同一笔事务落库。MDB 声明的设计库缺文件、在册面板缺几何只让房间降级
-#（/health 的 features.room = degraded），不拦模型（ADR-073 D8–D11）。退役的 room_membership 键 / AIOS_ROOM_MEMBERSHIP
-# 写了不生效、只在启动横幅被点名，模板里不再写。
+#（/health 的 features.room = degraded），不拦模型（ADR-073 D8–D11）。退役的 room_membership 键 / AIOS_ROOM_MEMBERSHIP /
+# AIOS_SPATIAL_COMPUTE 写了不生效、只在启动横幅被点名，模板里不再写。
 data_incremental = true
 model_incremental = true
 
@@ -161,6 +164,11 @@ model_unit_level_publish = true
 
 # 文件身份冲突只记录并跳过，不阻断其它库初始化。
 block_file_identity_conflicts = false
+
+# 节点缺数据时先解析保存（Spec 041，ADR-103）：在模型树节点上生成、节点所在的库没入过库（或缺它的行）时，前端先问人，
+# 选了「先解析保存」才经 POST /api/v1/node/data-ingest 把整库排进入库队列（队列暂停时只放行这一个库）。代码缺省关；
+# 一键部署（stack）按 stack.toml 的 [init] on_node_generate 写这一键，安装包缺省开。环境变量 AIOS_NODE_GENERATE_DATA_INGEST（1 / 0）压过本键。
+# node_generate_data_ingest = true
 
 model_concurrency_mode = "adaptive"
 model_regen_claim_page = 100

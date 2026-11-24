@@ -21,7 +21,8 @@ pub const TASK_KIND_DATA_BATCH: &str = "data_batch";
 pub const TASK_KIND_MODEL_DRAIN: &str = "model_drain";
 /// 人工触发的指定 dbnum 全量模型重建。
 pub const TASK_KIND_MODEL_REBUILD: &str = "model_rebuild";
-/// 读透 / memory-routed 库的整库即时生成；只写进程内投影，不进 durable 队列。
+/// 读透 / memory-routed 库的整库即时生成；以进程内投影为准，不进数据批次队列、不盖水位
+/// （外部持久层下产物照样经写后台落库，见 `model_read_route` 模块文档）。
 pub const TASK_KIND_DBNUM_MODEL_ENSURE: &str = "dbnum_model_ensure";
 /// A read-only source session rebuilt into the dedicated historical kv-mem.
 pub const TASK_KIND_MODEL_HISTORY: &str = "model_history";
@@ -33,6 +34,8 @@ pub const TASK_KIND_ROOM_REBUILD: &str = "room_rebuild";
 pub const TASK_KIND_RVM_CHECK: &str = "rvm_check";
 /// 显示用粗网格回填（ADR-096，`POST /api/v1/mesh-lod1/backfill`）：按库枚举交付单元根、只写 `lod1-v1/`。
 pub const TASK_KIND_MESH_LOD1_BACKFILL: &str = "mesh_lod1_backfill";
+/// 分组写侧（GPWL / GPSET / GPITEM）：把一批 `GroupWriteOp` 落到真库。
+pub const TASK_KIND_GROUP_WRITE: &str = "group_write";
 // 房间轮那一种 kind（`room_recalc`）随房间流程退役（ADR-073 D1 / W1）：房间归属随每个
 // 生成根在数据批次任务里算完写完，没有独立的房间任务行；`GET /tasks?kind=room_recalc`
 // 从此恒回空列表（spec §4.7.2）。
@@ -109,6 +112,16 @@ impl TaskState {
     }
 }
 
+/// 数据段的入库进度（spec 041 FR-060）：已确认写进库的条数 / 冻结点那一刻要写的条数。
+///
+/// `total = None` = 分母还没有（索引没读完），界面只写已存多少、不画百分比。`unit` 写明数的是什么。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct DataProgress {
+    pub done: u64,
+    pub total: Option<u64>,
+    pub unit: &'static str,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskEntry {
     pub task_id: String,
@@ -153,6 +166,16 @@ pub struct TaskEntry {
     pub units_done: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_units: Option<u32>,
+    /// `units_done` 里失败的那一部分（spec 041）：初始化的模型段边跑边报「成 / 败」。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub units_failed: Option<u32>,
+    /// 数据段的入库进度（spec 041）；只有整库解析保存那一路写。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_progress: Option<DataProgress>,
+    /// 目录依赖一段的写入进度（spec 043 FR-041）：已写成的事务笔数 / 渲完时定下的总笔数，单位 `transactions`。
+    /// 总数定下之前不写；不算进 [`Self::data_progress`]。闭包解析到哪了是另一组格子（`dependency_refnos_*`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dependency_write_progress: Option<DataProgress>,
     /// 该任务累计广播过的进度事件数（重连后前端用于对齐，见 spec §5.4）。
     pub events_seen: u64,
     /// 当前执行子阶段。数据批次使用稳定英文值，供 `/tasks` 与 `/health` 对账。
@@ -223,6 +246,9 @@ impl TaskEntry {
             end_sesno_time: None,
             units_done: None,
             total_units: None,
+            units_failed: None,
+            data_progress: None,
+            dependency_write_progress: None,
             events_seen: 0,
             current_stage: None,
             stage_started_at: None,
@@ -434,6 +460,9 @@ impl TaskRegistry {
             end_sesno_time,
             units_done: None,
             total_units: None,
+            units_failed: None,
+            data_progress: None,
+            dependency_write_progress: None,
             events_seen: 0,
             current_stage: None,
             stage_started_at: None,
@@ -489,6 +518,9 @@ impl TaskRegistry {
             end_sesno_time: None,
             units_done: Some(0),
             total_units: Some(total),
+            units_failed: None,
+            data_progress: None,
+            dependency_write_progress: None,
             events_seen: 0,
             current_stage: None,
             stage_started_at: None,
@@ -541,6 +573,9 @@ impl TaskRegistry {
             end_sesno_time: None,
             units_done: Some(0),
             total_units: Some(total),
+            units_failed: None,
+            data_progress: None,
+            dependency_write_progress: None,
             events_seen: 0,
             current_stage: Some("coverage_scan".to_string()),
             stage_started_at: Some(Local::now().to_rfc3339()),
@@ -649,6 +684,9 @@ impl TaskRegistry {
             end_sesno_time: None,
             units_done: Some(0),
             total_units: Some(total),
+            units_failed: None,
+            data_progress: None,
+            dependency_write_progress: None,
             events_seen: 0,
             current_stage: Some("generate".to_string()),
             stage_started_at: Some(now),
@@ -768,6 +806,65 @@ impl TaskRegistry {
         self.insert_entry(entry);
     }
 
+    /// 一次分组写侧（GPWL / GPSET / GPITEM）。一批可以跨库，所以 `dbnum` 留空，op 条数等请求形状
+    /// 记在 `detail` 里；进度只按阶段推进（`validating` → `writing` → `done`），不细到逐条 op——
+    /// 写侧是一个库一个事务，中途的条数没有对外意义。
+    pub fn insert_running_group_write(
+        &self,
+        task_id: &str,
+        project: &str,
+        request: serde_json::Value,
+    ) {
+        let now = Local::now().to_rfc3339();
+        let mut entry = TaskEntry::blank(task_id, TASK_KIND_GROUP_WRITE, project);
+        entry.state = TaskState::Running;
+        entry.started_at = Some(now.clone());
+        entry.current_stage = Some("validating".to_string());
+        entry.stage_started_at = Some(now);
+        entry.detail = Some(request);
+        self.insert_entry(entry);
+    }
+
+    /// 在**同一把注册表锁**内原子检查并登记运行中的 `group_write` 任务：
+    /// 若当前已有处于 `Running` 状态的 `group_write`，返回 `Err(running_task_id)`；
+    /// 否则登记新行并返回 `Ok(())`，消除「先查忙放锁、再插表」的 TOCTOU 竞态。
+    pub fn try_insert_running_group_write(
+        &self,
+        task_id: &str,
+        project: &str,
+        request: serde_json::Value,
+    ) -> Result<(), String> {
+        let mut inner = self.entries();
+        if let Some(running) = inner
+            .values()
+            .rev()
+            .find(|entry| entry.kind == TASK_KIND_GROUP_WRITE && entry.state == TaskState::Running)
+        {
+            return Err(running.task_id.clone());
+        }
+        if inner.len() >= MAX_TASKS {
+            Self::evict_one(&mut inner);
+        }
+        let now = Local::now().to_rfc3339();
+        let mut entry = TaskEntry::blank(task_id, TASK_KIND_GROUP_WRITE, project);
+        entry.state = TaskState::Running;
+        entry.started_at = Some(now.clone());
+        entry.current_stage = Some("validating".to_string());
+        entry.stage_started_at = Some(now);
+        entry.detail = Some(request);
+        if let Some(existing) = inner.get(&entry.task_id) {
+            log::error!(
+                "task_id 撞键 {}：既有行(kind={} state={} dbnum={:?})将被分组写行覆盖",
+                entry.task_id,
+                existing.kind,
+                existing.state.as_str(),
+                existing.dbnum,
+            );
+        }
+        inner.insert(entry.task_id.clone(), entry);
+        Ok(())
+    }
+
     pub fn set_dbnum(&self, task_id: &str, dbnum: u32, db_type: &str) {
         let mut inner = self.entries();
         if let Some(entry) = inner.get_mut(task_id) {
@@ -800,6 +897,9 @@ impl TaskRegistry {
             end_sesno_time: None,
             units_done: Some(0),
             total_units: Some(1),
+            units_failed: None,
+            data_progress: None,
+            dependency_write_progress: None,
             events_seen: 0,
             current_stage: Some("historical_generation".to_string()),
             stage_started_at: Some(now),
@@ -825,6 +925,51 @@ impl TaskRegistry {
         if let Some(entry) = inner.get_mut(task_id) {
             if entry.units_done != Some(done) {
                 entry.units_done = Some(done);
+                entry.stage_last_progress_at = Some(Local::now().to_rfc3339());
+                entry.events_seen = entry.events_seen.saturating_add(1);
+            }
+        }
+    }
+
+    pub fn set_units_failed(&self, task_id: &str, failed: u32) {
+        let mut inner = self.entries();
+        if let Some(entry) = inner.get_mut(task_id) {
+            if entry.units_failed != Some(failed) {
+                entry.units_failed = Some(failed);
+                entry.stage_last_progress_at = Some(Local::now().to_rfc3339());
+                entry.events_seen = entry.events_seen.saturating_add(1);
+            }
+        }
+    }
+
+    /// 数据段入库进度（`unit` 固定为 `elements`）。只增不减是写入方（`ingest_progress`）的纪律，这里照写。
+    pub fn set_data_progress(&self, task_id: &str, done: u64, total: Option<u64>) {
+        let progress = DataProgress {
+            done,
+            total,
+            unit: "elements",
+        };
+        let mut inner = self.entries();
+        if let Some(entry) = inner.get_mut(task_id) {
+            if entry.data_progress != Some(progress) {
+                entry.data_progress = Some(progress);
+                entry.stage_last_progress_at = Some(Local::now().to_rfc3339());
+                entry.events_seen = entry.events_seen.saturating_add(1);
+            }
+        }
+    }
+
+    /// 目录依赖一段的进度（`unit` 固定为 `transactions`，spec 043 FR-041）。只在总数定下后写，所以分母总在。
+    pub fn set_dependency_write_progress(&self, task_id: &str, done: u64, total: u64) {
+        let progress = DataProgress {
+            done,
+            total: Some(total),
+            unit: "transactions",
+        };
+        let mut inner = self.entries();
+        if let Some(entry) = inner.get_mut(task_id) {
+            if entry.dependency_write_progress != Some(progress) {
+                entry.dependency_write_progress = Some(progress);
                 entry.stage_last_progress_at = Some(Local::now().to_rfc3339());
                 entry.events_seen = entry.events_seen.saturating_add(1);
             }
@@ -965,12 +1110,19 @@ impl TaskRegistry {
         }
     }
 
-    /// 本批次的交付单元总数（阶段二进度分母）。
+    /// 本批次的交付单元总数（阶段二进度分母），不低于已完成数。传 0（本窗工作单 0 根）时已有的分母不动：
+    /// 初始化的模型半边已经把总数与完成数抄进来（`ingest_progress`）之后，收尾段那句不能改写分母（总数出现后不变，
+    /// FR-062）——模型半边半路停下（库连接断了）时完成数比总数少，按完成数改写就成了满格。
     pub fn set_unit_totals(&self, task_id: &str, total: u32) {
         let mut inner = self.entries();
         if let Some(entry) = inner.get_mut(task_id) {
-            entry.total_units = Some(total);
-            entry.units_done = Some(entry.units_done.unwrap_or(0));
+            let done = entry.units_done.unwrap_or(0);
+            let total = match entry.total_units {
+                Some(kept) if total == 0 => kept,
+                _ => total,
+            };
+            entry.total_units = Some(total.max(done));
+            entry.units_done = Some(done);
         }
     }
 
@@ -1242,6 +1394,9 @@ mod tests {
             end_sesno_time: None,
             units_done: None,
             total_units: None,
+            units_failed: None,
+            data_progress: None,
+            dependency_write_progress: None,
             events_seen: 0,
             current_stage: None,
             stage_started_at: None,
@@ -1290,6 +1445,54 @@ mod tests {
             "batch": { "dbnum": dbnum, "start_sesno": start, "end_sesno": end, "status": batch_status },
         }));
         registry.insert_entry(entry);
+    }
+
+    /// 进度两格（spec 041）：没写过就不出现在 JSON 里（非初始化的行一字不变）；写过之后
+    /// `data_progress` 带着单位，分母还没有时是 `null`——界面靠它决定画不画百分比。
+    #[test]
+    fn progress_cells_stay_absent_until_written() {
+        let registry = TaskRegistry::default();
+        queue_row(&registry, "db-1", 7, 1, 2);
+        let blank = serde_json::to_value(registry.get("db-1").unwrap()).unwrap();
+        assert!(blank.get("data_progress").is_none(), "{blank}");
+        assert!(blank.get("units_failed").is_none(), "{blank}");
+
+        registry.set_data_progress("db-1", 120, None);
+        let row = serde_json::to_value(registry.get("db-1").unwrap()).unwrap();
+        assert_eq!(
+            row["data_progress"],
+            serde_json::json!({ "done": 120, "total": null, "unit": "elements" })
+        );
+        registry.set_data_progress("db-1", 250, Some(1000));
+        registry.set_units_failed("db-1", 2);
+        let row = serde_json::to_value(registry.get("db-1").unwrap()).unwrap();
+        assert_eq!(
+            row["data_progress"],
+            serde_json::json!({ "done": 250, "total": 1000, "unit": "elements" })
+        );
+        assert_eq!(row["units_failed"], 2);
+        assert!(row.get("stage_last_progress_at").is_some(), "{row}");
+    }
+
+    /// 目录依赖一格（spec 043 FR-041）：没写过就不出现；写过之后单位是事务笔数、分母总在，数据那一格不动。
+    #[test]
+    fn the_dependency_cell_stays_apart_from_the_data_cell() {
+        let registry = TaskRegistry::default();
+        queue_row(&registry, "db-1", 7, 1, 2);
+        let blank = serde_json::to_value(registry.get("db-1").unwrap()).unwrap();
+        assert!(blank.get("dependency_write_progress").is_none(), "{blank}");
+
+        registry.set_data_progress("db-1", 1000, Some(1000));
+        registry.set_dependency_write_progress("db-1", 3, 68);
+        let row = serde_json::to_value(registry.get("db-1").unwrap()).unwrap();
+        assert_eq!(
+            row["dependency_write_progress"],
+            serde_json::json!({ "done": 3, "total": 68, "unit": "transactions" })
+        );
+        assert_eq!(
+            row["data_progress"],
+            serde_json::json!({ "done": 1000, "total": 1000, "unit": "elements" })
+        );
     }
 
     /// 补排链（计划 2026-10-24 W2），复现 2026-10-23 实测：E3D 还在写时 654→654 被提交前身份复核拦下，
@@ -1515,6 +1718,28 @@ mod tests {
             entry.stage_started_at.is_some(),
             "阶段起点要一起留下：它决定这一步走了多久"
         );
+    }
+
+    /// 043e：初始化的模型半边在 2,112 / 6,772 时断库停下，收尾段「本窗工作单 0 根」把分母改成了 2,112，
+    /// 面板显示模型 100%。
+    #[test]
+    fn an_empty_worklist_keeps_the_denominator_of_a_half_done_model_half() {
+        let registry = TaskRegistry::default();
+        queue_row(&registry, "batch", 7997, 1, 2);
+        registry.set_unit_totals("batch", 6_772);
+        registry.set_units_done("batch", 2_112);
+        registry.set_unit_totals("batch", 0);
+        let entry = registry.get("batch").expect("task row");
+        assert_eq!(
+            (entry.total_units, entry.units_done),
+            (Some(6_772), Some(2_112))
+        );
+
+        let fresh = TaskRegistry::default();
+        queue_row(&fresh, "quiet", 7997, 1, 2);
+        fresh.set_unit_totals("quiet", 0);
+        let entry = fresh.get("quiet").expect("task row");
+        assert_eq!((entry.total_units, entry.units_done), (Some(0), Some(0)));
     }
 
     /// 分步账（ISSUE-025 §一）：换阶段结算上一步，`finish` 按终态结算最后一步。
@@ -1853,6 +2078,56 @@ mod tests {
             })
             .collect::<std::collections::HashSet<_>>();
         assert_eq!(task_ids.len(), 1, "every caller must receive the winner");
+    }
+
+    #[test]
+    fn concurrent_group_write_admission_allows_at_most_one_running() {
+        let registry = std::sync::Arc::new(TaskRegistry::default());
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles = (0..8)
+            .map(|index| {
+                let registry = registry.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let id = format!("group-write-race-{index}");
+                    barrier.wait();
+                    (
+                        id.clone(),
+                        registry.try_insert_running_group_write(
+                            &id,
+                            "P",
+                            serde_json::json!({ "ops": 1 }),
+                        ),
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        let results: Vec<(String, Result<(), String>)> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("admission thread"))
+            .collect();
+        let winners: Vec<&str> = results
+            .iter()
+            .filter_map(|(id, res)| res.is_ok().then_some(id.as_str()))
+            .collect();
+        assert_eq!(winners.len(), 1, "并发抢锁必须且只能放行一条 group_write");
+        let winner = winners[0];
+        for (_, res) in &results {
+            if let Err(running_id) = res {
+                assert_eq!(running_id, winner, "被拒方看到的应是唯一获胜者");
+            }
+        }
+
+        // 收口后允许下一批进入。
+        registry.finish(winner, TaskState::Succeeded, serde_json::json!({}));
+        assert_eq!(
+            registry.try_insert_running_group_write(
+                "group-write-next",
+                "P",
+                serde_json::json!({ "ops": 2 }),
+            ),
+            Ok(())
+        );
     }
 
     #[test]

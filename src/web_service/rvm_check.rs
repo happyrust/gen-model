@@ -99,6 +99,7 @@ pub async fn preflight(
         password: req.password,
         e3d_mdb: req.e3d_mdb,
         refno: String::new(),
+        baseline_dir: None,
     })
     .map_err(ApiError::bad_request)?;
     let try_login = req.try_login;
@@ -124,6 +125,7 @@ pub async fn start_run(
         password: req.password,
         e3d_mdb: req.e3d_mdb.clone(),
         refno: req.refno.clone(),
+        baseline_dir: None,
     })
     .map_err(ApiError::bad_request)?;
     if rvm_check_busy(state.tasks) {
@@ -143,42 +145,149 @@ pub async fn start_run(
     );
     let tasks = state.tasks;
     let tree_provider = state.direct_tree.clone();
+    let project = state.identity.project.clone();
     let task_for_run = task_id.clone();
+    let started_at = chrono::Local::now().to_rfc3339();
     tokio::spawn(async move {
         let tree = match tree_provider.get().await {
             Ok(tree) => tree,
             Err(error) => {
-                finish_failed(
-                    tasks,
-                    &task_for_run,
-                    &spec.refno,
-                    format!("模型树还没准备好：{error:#}"),
-                );
+                let message = format!("模型树还没准备好：{error:#}");
+                finish_failed(tasks, &task_for_run, &spec.refno, message.clone());
+                store_failed_run(&task_for_run, &project, &spec, message, started_at).await;
                 return;
             }
         };
         let task_inside = task_for_run.clone();
-        let refno = spec.refno.clone();
+        let spec_inside = spec.clone();
         let joined = tokio::task::spawn_blocking(move || {
-            crate::rvm_check::execute(tree.as_ref(), tasks, &task_inside, &spec)
+            crate::rvm_check::execute(tree.as_ref(), tasks, &task_inside, &spec_inside)
         })
         .await;
         match joined {
-            Ok(report) => {
-                let state = task_state_for(&report);
-                let value = serde_json::to_value(&report)
+            Ok(outcome) => {
+                let state = task_state_for(&outcome.report);
+                let value = serde_json::to_value(&outcome.report)
                     .unwrap_or_else(|_| json!({"verdict": "fail", "message": "报告无法序列化"}));
                 tasks.finish(&task_for_run, state, value);
+                let facts = outcome.run_facts(&task_for_run, &project, &spec, Some(started_at));
+                store_run(facts).await;
             }
-            Err(error) => finish_failed(
-                tasks,
-                &task_for_run,
-                &refno,
-                format!("比对任务异常结束：{error}"),
-            ),
+            Err(error) => {
+                let message = format!("比对任务异常结束：{error}");
+                finish_failed(tasks, &task_for_run, &spec.refno, message.clone());
+                store_failed_run(&task_for_run, &project, &spec, message, started_at).await;
+            }
         }
     });
     Ok((StatusCode::ACCEPTED, Json(json!({ "task_id": task_id }))))
+}
+
+/// 落库。失败只记日志：任务结果已经在注册表与产物目录里，库里少一行不改变页面的结论。
+async fn store_run(facts: crate::rvm_check::store::RunFacts) {
+    let run_id = facts.run_id.clone();
+    match crate::rvm_check::store::persist_facts(&facts).await {
+        Ok(stored) => log::info!(
+            "[rvm-check.store] {run_id} 已入库：verdict={} 差异 {} 行（含记账共 {} 行），构件 {} 行（清掉陈旧 {} 行{}）",
+            facts.verdict,
+            stored.mismatch_total,
+            stored.rows,
+            stored.elements,
+            stored.stale_elements,
+            if stored.elements_superseded {
+                "；库里已有更晚的一次核对，构件行没有动"
+            } else {
+                ""
+            }
+        ),
+        Err(error) => log::warn!("[rvm-check.store] {run_id} 没有入库：{error:#}"),
+    }
+}
+
+/// 还没进 [`crate::rvm_check::execute`] 就失败的那两条路（模型树没好、任务线程异常）也要留一行。
+async fn store_failed_run(
+    task_id: &str,
+    project: &str,
+    spec: &crate::rvm_check::RunSpec,
+    message: String,
+    started_at: String,
+) {
+    let report = failed_report("resolve", &spec.refno, message, Default::default());
+    let outcome =
+        crate::rvm_check::ExecuteOutcome::failed(report, spec.tools.work_dir.join(task_id));
+    store_run(outcome.run_facts(task_id, project, spec, Some(started_at))).await;
+}
+
+/// 四个查询接口共用：应答体由 [`crate::rvm_check::store::answer_on`] 定，命令行 `rvm-check-query`
+/// 给的是同一份形状。
+async fn answer(query: crate::rvm_check::store::Query) -> Result<Json<Value>, ApiError> {
+    crate::rvm_check::store::answer(&query)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_domain)
+}
+
+/// `GET /api/v1/rvm-check/history?refno=&root_refno=&unit=&dbnum=&verdict=&status=&source=&batch_id=&scoped=&before=&limit=`：
+/// 库里的历次比对（一个根 / 单元一行），最新在前。`root_refno` 给上级 SITE / APPLDW，
+/// 取它自己那一行加它下面的全部单元。`scoped=true` 只看只核对了一块的运行，`false` 只看整单元
+/// （GitHub #130）；应答里局部运行带 `scope_kind` / `scope_refno`。
+pub async fn history(
+    State(state): State<AppState>,
+    axum::extract::Query(filter): axum::extract::Query<crate::rvm_check::store::RunFilter>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = &state;
+    answer(crate::rvm_check::store::Query::Runs(filter)).await
+}
+
+/// `GET /api/v1/rvm-check/rollup?batch_id=&dbnum=&root_refno=&scoped=&…`（条件同 `history`）：
+/// 批量结果按上级根汇总，每批每个根每种跑法一行：单元数、各终态个数、计数合计、没过的单元。
+/// 只核对了一块的运行另成 `mode = "scope"`，不进整单元那一行（GitHub #130）。
+pub async fn rollup(
+    State(state): State<AppState>,
+    axum::extract::Query(filter): axum::extract::Query<crate::rvm_check::store::RunFilter>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = &state;
+    answer(crate::rvm_check::store::Query::Rollup(filter)).await
+}
+
+/// `GET /api/v1/rvm-check/mismatches?run_id=&refno=&root_refno=&dbnum=&batch_id=&category=&reason_kind=&noun=&severity=&limit=&offset=`：
+/// 差异明细（每条带 `category` / `reason_kind` / `reason`）。
+pub async fn mismatches(
+    State(state): State<AppState>,
+    axum::extract::Query(filter): axum::extract::Query<crate::rvm_check::store::MismatchFilter>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = &state;
+    answer(crate::rvm_check::store::Query::Mismatches(filter)).await
+}
+
+/// `GET /api/v1/rvm-check/reasons?…`（条件同 `mismatches`）：按原因种类汇总的计数，多的在前。
+pub async fn reasons(
+    State(state): State<AppState>,
+    axum::extract::Query(filter): axum::extract::Query<crate::rvm_check::store::MismatchFilter>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = &state;
+    answer(crate::rvm_check::store::Query::Reasons(filter)).await
+}
+
+/// `GET /api/v1/rvm-check/elements?refno=&unit_refno=&root_refno=&dbnum=&batch_id=&run_id=&source=&noun=&grade=&severity=&passed=&kind_match=&derived=&refno_resolved=&limit=&offset=`：
+/// 构件级结果（`rvm_check_element`）：一个带几何的构件一行，通过的也有。`refno` 给构件自己的 refno，
+/// 取它那一行加记在它名下的派生件（隐式管身）。应答 `{count, more, rows}`，按记录 id 的顺序翻页。
+pub async fn elements(
+    State(state): State<AppState>,
+    axum::extract::Query(filter): axum::extract::Query<crate::rvm_check::store::ElementFilter>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = &state;
+    answer(crate::rvm_check::store::Query::Elements(filter)).await
+}
+
+/// `GET /api/v1/rvm-check/element-grades?…`（条件同 `elements`）：构件行按判档计数，按运行与单元分组；
+/// 每组的 `counts` 与 `rvm_check_run.counts` 同一个形状，可以直接对账。
+pub async fn element_grades(
+    State(state): State<AppState>,
+    axum::extract::Query(filter): axum::extract::Query<crate::rvm_check::store::ElementFilter>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = &state;
+    answer(crate::rvm_check::store::Query::ElementGrades(filter)).await
 }
 
 pub async fn get_run(

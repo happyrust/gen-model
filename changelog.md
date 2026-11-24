@@ -1,4 +1,921 @@
+## 2026-11-23 / 2026-11-24
+
+### 异地协同组网进部署面板；旧 mqtt 特性退役
+
+- **为什么**：多台服务器上工程代号相同的站点要经一台 mosquitto 互传库文件。仓库里原有的 `mqtt` 特性（`sync_publisher`、`mqtt_service`）线格式不同，已确认删掉，不再推荐打开。
+- **改**：
+  - 后端默认带 `collab_relay`：中继收发库文件，控制面是 `/api/v1/collab/*`（只收回环）。
+  - 部署代理转发这组接口、在站点上存组定义、在安装根托管 mosquitto。网页增加「异地协同」页（有 `collab.v1` 才出现入口）。
+  - 删掉 `mqtt` 特性、`src/mqtt_service/`、`src/data_interface/sync_publisher.rs`、只给旧路径用的 `src/data_interface/file_sync/`，以及 `AiosDBManager.mqtt_client`。`rumqttc` 仍给中继用，依赖保留。`aios_core` 上的 `mqtt_host` / `mqtt_port` 是外部仓库的字段，配置里还留着，本仓不再拿它们组网。
+  - 归档 `GET` / `HEAD /api/v1/collab/archives/{name}` 支持 HTTP `Range`（`Accept-Ranges: bytes`；命中回 `206 Partial Content`，范围不合法回 `416`）。`duplicate_location` 在 location 改回去之后消退，不再粘住。
+  - `scripts/stack/New-StackRelease.ps1` 去掉文件头重复的 UTF-8 BOM，收 mosquitto 时排除 `Uninstall.exe`。
+  - 异地协同拓扑与同步实况（Spec 047）：后端新增进程内在途进度登记 `src/relay/activity.rs`、CBA 克隆按块字节进度回调与回环只读接口 `GET /api/v1/collab/activity`（含发布台账、落盘记录与 `data_batch` 增量任务关联）；部署代理新增 `GET /v1/collab/activity` 转发、模拟数据与能力名 `collab.activity.v1`；网页新增 `j2-collab-topo.js` 与 `j3-collab-live.js`，完成组状态列表/拓扑切换、实时连线动效、五段进度、近 10 分钟时间轴及 4 步组网向导（含实时前置校验与拓扑预览）。
+- **实测**：已在云端独立双站沙盒完成 SC-1 至 SC-10 实测，待按需在跨主机生产网复核。记录：`specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24.md`、`specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24-round2.md`。第二轮 SC-1 正向 10/10（落盘 2.0–4.1 秒、入队 12.8–28.3 秒）、反向 1/1（落盘 1.6 秒、入队 28.5 秒），SC-6 为 200/200（485.5 秒，读错 0，`.incoming` / `.bak` 入队 0），SC-8 双站向导 8 秒收敛，SC-10 端口冲突回 409 `broker_port_taken`、代理重启 0.6 秒拉起 broker。沙盒在同一台云端主机上，双站加双代理，进程只听回环。SC-7、SC-9 以及 SC-10 的整包升级停起没有放进这轮步骤。
+
+## 0.1.53 — 2026-11-22
+
+### 两条线合成一版出整包：几何库逐顶点对 E3D 的一批修正（e3d-model #89、#90），加上房间线的 0.1.51、0.1.52
+
+- **为什么**：0.1.50 的整包之后两条线各自往前走：房间线出了 0.1.51、0.1.52 两版（下面两节；已在远端的 refactor 上，装在房间站点），编它们用的几何库是 `f030a0c`（只到 #89）；0.1.52 在 11-22 11:03 还出了离线整包（标签 `v0.1.52`），它的后端只编已提交的代码，不带 0.1.48、0.1.50 包里的规则检查接口、`/health` 的 `room_build.reinit` 回执和房间装载统计。本机这条线带着几何库 #90 的一批修正，还没有发出去。11-22 上午照本机这条线出过一个也叫 0.1.51 的整包，出完核对远端才看到撞号，而且它不带房间线的修正——那个包没有推送、没有打 tag、没有发出去，已作废。这一版把两条线合到一起重新出整包，版本号接着房间线往后排；在途的那三样照 0.1.50 的做法带着（在三只后端程序里查过 `rule-check/rules`、`reinit_receipt`、`room_load` 三处字样：0.1.50 与这一版都有，0.1.52 整包里没有）。几何库这一批修正的来由：0.1.50 时整库对 E3D 的体积判档已经只剩两组不是 exact，但把写出的面片逐个顶点去对 E3D 导出的 RVM，还有不少件多几个点或少几个点：这把尺子（AMS、APS 两个样例工程整库逐件、逐顶点比，容差 0.05 mm）刚立起来时，AMS 99,674 件里逐点完全一致的是 88,203 件，APS 22,729 件里是 19,538 件。多出来、少掉的点大多落在直棱中间或面当中，不改变形状，但面片的三角形划分跟着不一样。跟进单 #90 逐族查了这些差别，找得到规则、并且在不止一种几何上验证过的都改了。另有 #89：只挪墙（GWALL）上的组合件 CMPF 时，E3D 里它名下的套管 SBFI 不动，我们的套管和墙上的洞跟着漂了 300 mm（增量套件 `D3-cmpf-z-noop`）。
+- **改**：
+  - 合并：`831f8f8d1`（分支 `release/0.1.53`）把本机 refactor 的 `ad8b00cca` 与 origin/refactor 的 `db7cef932` 合到一起。两边已提交的内容没有冲突（都改过的只有 `docs/specs/web-service-api.md` 和 `src/web_service/handlers.rs`，自动合并）。本仓除合并外没有为这一版改代码，只升版本号；`python/aios_client.py` 的 `EXPECTED_SERVER_VERSION` 同步 0.1.53。出包之后 origin/refactor 又多了 3 个只改 `changelog.md` 的提交（到 `1d019cf1c`，记 0.1.52 出整包的事），也并进了这个分支（`0e14bafd2`）；后端源码没有变化，没有重编。
+  - 房间线并进来的（说明见下面 0.1.51、0.1.52 两节）：构件「查看所属房间」由后端答（`GET /api/v1/element/rooms`，口径是构件自身加全部后代）；父件连同子件一起删、同一生成根下一次删两棵子树时，子件的房间边一起清掉；重新生成与整库重算摆构件网格用的矩阵统一成同一份，贴着房间地面的构件两条路不再判出不同的房间。
+  - 几何库：e3d-model 本地 main `e891438` → `e42fc50`（35 个提交：#89 一个，#90 的 33 个经 `e42fc50` 一次合并）。房间线的两版已经带着 #89，对装着 0.1.51 / 0.1.52 的站点来说新增的是 #90。各自的取证、判据和没做的在几何库更新日志里各有一节：
+    - #89（`f030a0c`）：GWALL / FLOOR 上组合件 CMPF 名下的 SBFI 走板上附件的隐含坐标系，只挪 CMPF 时套管与墙上的洞不再跟着漂；SBFI 不再叠两次 ZDIR 旋转；ZDIR 与母件 Y 共线时照 E3D 改取母件的 Z。
+    - #90 贴着 GENSEC 的刀面（`54670e2`）：正对 −x 的竖直面也认，按原尺寸没有真压进去的都退。
+    - #90 目录件与负体（`9ea5b47`、`b263e86`、`209883e`、`c9c9991`）：被同组另一只负圆柱整只包住的负圆柱不送进布尔；目录 SLOO / SVER 图元的环照设计环的建法建；减完负体，布尔新造出来、卡在直棱中间或者面里的点收掉；套管的本体建成两节，接头那一圈顶点留着。
+    - #90 目录件的并法（`9f8e0f7`）：目录件各图元并成一只体，顶点照 E3D 的并法留。
+    - #90 型钢的端头、拐角与接缝：平头直段端头的补挤段贴着段身的端面并（`7e01ae3`）；折线型钢的拐角上留着逐段建体的接缝（`9d3eb87`）；并排的成员端面接缝上的顶点留着（`bd86611`）；带弧的接头，直段一侧留平头端面的接缝，弧伸进直段的那一截留的点收掉（`728711f`）；图元的顶点贴着面的一条真棱的，照 E3D 归一化裂边的做法留着（`ac59d3f`）；型钢存着的端向与轴只差浮点余量的算平头，不切（`ad35dce`）；等截面型钢的斜端不过布尔，挤出体两端的顶点直接落到端面上（`fea9376`）。
+    - 结果：逐点完全一致的件 AMS 88,203 → 93,999（共 99,674 件），APS 19,538 → 21,024（共 22,729 件）。整库的体积判档每一笔都重跑，一组没动。
+- **怎么用这一版**：装好后从头初始化，这一版的验证以这条路为准（见下面「验证」里整包验包那一条）。在已经生成过模型的站点上换这一版的后端，第一次启动时生成器指纹变了（几何库提交号与本仓版本号都在里面），已经生成过模型的库各整库重新生成一遍（`reason=model_generator_changed`）；增量同步暂停时它只排着不跑，在面板概览把「增量同步」开一下，跑完再关回去。出包前实测（临时目录，AvevaMarineSample 的三个库）：升级只走了「在 0.1.50 的包上原地覆盖本包」这一条——程序文件只变 4 个，不用迁移数据；打开增量同步 4 分 13 秒重算完（7,154 个根，失败 0；当时机器上还有别的任务在跑），55,339 件里 1,342 件换了新网格，构件没有增减，房间边 66,682 → 66,679；按安装说明第 9 节退回 0.1.50，模型记录与房间边都与升级前逐条相同。面板上单独升级后端、从后端换过 0.1.51 / 0.1.52 的站点换过来，这一版没有试；面板与代理没有变，上午那一轮量到的「重算任务排着时不勾强制的回滚被拒，被拒的那一次已经把前端和 rs-server 停掉」照旧写在安装说明里，没有重试。
+- **验证**（cargo 一律经构建锁、`--offline --locked`）：
+  - 几何库（`73e4903`，与合并后的 `e42fc50` 是同一棵目录树）：库单测 829 通过 / 0 失败 / 6 忽略；46 个集成测试目标 170 通过 / 0 失败 / 13 忽略；clippy 109 条。
+  - 后端发布构建通过（6 分 18 秒，依赖沿用同一工作树里上午编好的，只重编本仓这一个 crate）：构建号 `0.1.53+g831f8f8d1f9b.1795314890.dirty`，exe 243,464,704 字节，SHA-256 `a523641e…`；`--version` 自报 `aios-database 0.1.53 (built 2026-11-22 10:34:50 +08:00)`；程序里的依赖落款是 e3d-model `0.1.0@ge42fc508618d`、e3d-io `0.5.0@g6f87917a8eca`、e3d-attlib `0.1.0@g82c91d456f57`。
+  - 后端库单测 3592 通过 / 2 失败 / 171 忽略（0.1.50 是 3563 / 1 / 171）。与上午只有本地这条线的那一轮（3569 / 2 / 171）逐条比：一条不少，结果变了的没有，新增 23 条都通过，全部出自房间线（`web_service::room_membership_api` 17 条，`data_interface::helper`、`data_interface::room_read_through` 各 2 条，`fast_model::model_record_reader`、`fast_model::spatial_state` 各 1 条）。其中 `a_component_on_the_room_floor_gets_the_same_points_on_both_paths` 是 `c160e6ebd` 配的那条（拿 SCTN 真实数据比两条路的取点），在合并并铺回在途改动的树上通过。两条失败都是源码文字守卫，见已知问题。
+  - 拿这只发布版 exe 把 AMS、APS 两个样例工程各整库跑一遍，对 E3D 导出的 RVM 判档：AMS 54 个根全部退出码 0（pass 48、空根 6），名下有图元的 166,547 组里 exact 166,545、chord 1、film 1，off、只有一边有、种类不同都是 0；APS 39 个根（pass 30、空根 9），34,412 组全部 exact。逐根与 #90 定稿那一轮相同。
+  - 面片逐顶点对 E3D（容差 0.05 mm）：逐点完全一致的件 AMS 93,999（共 99,674）、APS 21,024（共 22,729），不完全一样的 5,675 与 1,705 件；与上午那一轮逐件比，没有一件由有差变一致、由一致变有差，或者读数变了。
+  - 与上午那一轮（同一版几何库的发布版 exe，只有本地这条线）逐文件比字节：写出的 RVM 93 个、`elements.json` 93 个全部逐字节相同（共比了 1,396,422,395 字节）——并进来的房间线没有动到生成出来的模型。
+  - 0.1.50 那只 exe 带着的在途功能没有少：从在途改动里取 10 个源文件的 116 条非测试字符串字面量，新 exe 与 0.1.50 的 exe 里都逐条找得到（上午那一轮是 11 个文件 120 条：少掉的是房间归属接口的在途草稿，它由房间线已提交的定稿取代）。
+  - 整包验包（本机临时目录，每套单独一组端口、只监听本机，AvevaMarineSample 的 7330、1112、7997 三个库；面板上的操作是照页面代码把同样的请求发给这套自己的面板代理；做完已停掉删除。以全新安装、从头初始化为主。过程与数字见出包目录的 `发布后验证记录-20261122.md`）：
+    - 全新安装，面板一次生成三个库：解出 476 个文件；面板建站 5 秒、启动 41 秒，后端自报 0.1.53、status ok，几何库 `0.1.0@ge42fc508618d`；`stack smoke` 空库 17 项过（2 项跳过）；面板「生成模型」一次选 7330、1112、7997，153 秒做完（364 + 18 + 6,772 个根，失败 0）；55,339 件，房间边 66,679 条（39,158 件、180 间房）；`stack smoke` 18 项过；重启一次之后房间边逐条相同、`stack smoke` 18 项过；两次启动的后端日志里 panic、ERROR、WARN 都是 0 条。
+    - 全新安装，命令行和面板混着用：面板建站 4 秒、启动 25 秒；增量同步关着时 `stack init 7330` 等了 6 分多钟没有动，打开后 17 秒做完（364 个根）；`stack init 1112` 13 秒（18 个根）；`stack init 7048` 照说明被拒；6 个节点按需生成都成（每次 `stack smoke` 19 项过）；面板「生成模型」7997 106 秒（6,772 个根），失败都是 0；之后 `stack smoke` 18 项过。这一套是先按需生成、后初始化 7997 的，房间边只有 59,314 条——已知问题里房间归属那一条就是从这里查出来的。
+    - 房间归属那一条的复现与补法（另两套全新安装，各走一遍，数字相同）：`stack init 7330`、`stack init 1112` 之后房间边 7,365 条；在 7997 的节点 `24381/178745` 上按需生成之后仍是 7,365 条；`stack init 7997` 之后 59,314 条，那 7,365 条全没了；后端日志里这一步记的是「初始化前清掉模型面残留 3 行」，看不出删了房间边。第一套上空等 60 秒、重启后端，都不变；第二套上查所属房间（`GET /api/v1/element/rooms`）：7330、1112 的 8 件答的都是 0 间（`status=ready`），7997 的 2 件照常。`stack rooms-rebuild`（1 分 23 秒、1 分 51 秒）之后 66,679 条，与干净地从头初始化的逐条相同，10 件查出来的房间与干净的那一套逐件相同；`stack smoke` 18 项过。
+    - 两套全新安装的模型逐件比：55,339 件里 32 件网格编号不同（30 对网格，19 对是同一组三角面换了顺序，11 对是个别三角面换了起始顶点），见已知问题里网格顺序那一条。
+    - 从 0.1.50 的包原地覆盖，再按安装说明第 9 节退回（升级只走了这一条）：程序文件只变 4 个，运行数据 20,647 个文件与 `stack.toml` 没动；`stack up` 约 1 分钟，不用迁移；打开增量同步 4 分 13 秒三个库重算完（7,154 个根，失败 0；当时机器上还有别的任务在跑）；与升级前逐件比，55,339 件里 1,342 件换了新网格、增减 0；`stack smoke` 18 项过；后端日志 panic、ERROR 0 条，WARN 6 条都是库 7997 的「未产管」数据告警，条数与上午那一轮、与 0.1.50 重算时相同。退回之后模型记录 55,339 件、房间边 66,682 条都与升级前逐条相同，`stack smoke` 18 项过，0.1.50 起来没有排重算。
+  - 房间边：从头初始化三个库得到 66,679 条（39,158 件、180 间房），与从 0.1.50 升级后整库重算出来的逐条相同，重启之后再取一条没变。比 0.1.50 的包从头生成的 66,682 条少 3 条、没有多出的：SCTN `24381/2293` → R230、PANE `24381/34815` → R363 就是下面 0.1.52 一节改掉的那两条；第三条是 STWALL `17496/105789` → R333（它仍在 R232 里）。拿 0.1.52 的后端从头初始化 7330、1112 两个库，房间边与这一版逐条相同（7,365 条），所以第三条在 0.1.52 就已经没有了，不是合并或几何库 #90 带来的；它该不该算进 R333 没有另外判。
+  - 没有做的：没有装到现场；本机另外三套已装环境没有换；面板上的操作没有在浏览器里点，网页里的模型没有打开看；升级按要求不再逐条验，只走了从 0.1.50 的包原地覆盖这一条，面板上单独升级后端、从后端换过 0.1.51 / 0.1.52 的站点换过来都没有试；数据只有样例工程这一档；后端带的在途改动没有单独验收。
+- **出包源码**：照 0.1.50 的做法在另开的工作树里出包（`gen-model-rel-0151`，分支 `release/0.1.53`，起点是上面的合并 `831f8f8d1`），把主检出里别人在途、未提交的改动中 0.1.50 那只 exe 已经带着的 68 个文件（房间重算、规则检查等；已跟踪 45 个、未跟踪 23 个）铺进去，只在这里升版本号、编译、跑单测。这 68 个里 61 个与 0.1.50 编入的逐字节相同；4 个（`src/data_interface/` 下的 `helper.rs`、`model_update_plan.rs`，`src/fast_model/` 下的 `e3d_model_service.rs`、`room_model.rs`）是在途改动与房间线已提交的改动三方合并的结果，没有冲突；3 个是手工合的（`src/web_service/` 下的 `handlers.rs` 与 `mod.rs`：房间归属接口取房间线已提交的定稿，在途的草稿不要了；`tests/fixtures/increment_cases.json`：在途的清单加上房间线新增的两项）。0.1.50 带着的房间归属接口草稿（`room_membership_api.rs`）换成了已提交的定稿，答复的格式跟着变了；包里的前端 0.2.11 没有用这个接口。`src/data_interface/manual_update.rs` 的在途改动仍然没带。清单（68 个文件，含大小与 SHA-256，另记没取的 2 个）和 60 个文本文件的差异全文放在出包目录的 `source-diff\`，另外 8 个是测试夹具，只记了校验值。这些在途改动不在本次提交里，由改它们的人各自提交；房间线那两版只换后端的程序是从干净的提交编的，不带它们。依赖都是干净的检出：几何库 main `e42fc50`；e3d-io `6f87917`、e3d-attlib `82c91d4`、plant-mbd `3dbf13a`、old-aios-core `4567fc0`（分支 `codex/libgm-snout-caliber`）与 0.1.50 相同。Manifold 内核连的还是 0.1.50 那一份 v3.5.2 静态库。
+- **离线包**：`plant3d-web-offline-v0.2.11-backend-v0.1.53-20261122.zip`（243,022,433 字节，SHA-256 `d721ccfe17e0064ea477a0dd896fde733f4506a19bafe4946fdb5be412753763`），在 `output\release-20261122-0153\`，旁边是校验文件、清单 `….release.json`、出包用的 `release-spec.json`、`source-diff\` 和 `发布后验证记录-20261122.md`。zip 里 476 个文件，自检通过，逐个与摆包目录对过大小和 CRC。只换了后端：与 0.1.50 的包逐文件比，477 个里 472 个相同，不同的是 `bin\aios-database.exe`（242,931,200 → 243,464,704 字节）、`安装和测试说明.md`、`README.txt`、`release.json` 和摆包标记；与房间线 20261122 出的 0.1.52 整包逐文件比，不同的也是这 5 个（那一只后端 242,228,736 字节）。数据库、rs-server 0.2.0、前端 0.2.11、plant-ui 0.1.14、`stack` 0.5.0、部署面板与代理 0.1.5 都是 0.1.50 包里的原文件。打包做了三遍，同一份打包脚本、同一只后端：第一遍（10:55，243,015,431 字节，SHA-256 开头 `829513f1`）拿去做了上面全部的验包；第二遍（12:08）把验包的结果写进说明（已知问题新增三条：网格顺序、面板建的站点 `stack init` 只排队、房间归属丢失；「换新一版」一节按实测改写）；第三遍（12:14，定稿）改正了说明里「0.1.52 没有出过整包」的说法——房间线在 11:03 出了 0.1.52 的整包，写说明时还不知道。定稿与第一遍逐文件比：477 个里 473 个相同，不同的只有两份说明、清单和摆包标记，程序文件一个没变，所以验包的结论对定稿的包同样成立。清单的 `supersedes` 里列了 0.1.52 整包和 0.1.50、0.1.48 等旧包：本包的后端含 0.1.52 的全部代码，另带它没有的规则检查接口、`/health` 的 `room_build.reinit` 回执、房间装载统计和几何库 #90。
+- **已知问题**：
+  - 库单测有 2 条不通过，都是源码文字守卫，程序行为不受影响，与这次带哪些在途文件、换哪一版几何库无关。一条是 0.1.50 已经记过的 `data_interface::cata_dependency::tests::all_three_write_points_persist_catalogue_dependencies`（`baseline_ingest.rs` 里那笔写入被 `0dea6fc57` 换了行）。另一条是 0.1.50 之后新出现的 `data_interface::model_impact::tests::the_generation_read_set_mirrors_e3d_model_and_the_model_side_modules`：它把「生成器读哪些属性」的名单文件（`generation_read_set.json`）与重扫源码的结果逐名对；0.1.50 之后的提交 `96a8c4d57`（#329）在 `structural_connection.rs` 里加了一张位姿属性名单（POS、ORI、BFORI），名单文件没有跟着重新生成，重扫多出这三个名字。POS、ORI 本来就在名单里；BFORI 不在，但「只改了不影响模型的属性就不重算」那道门只对字典判成不影响模型（DCHC = 0）的属性才查这份名单，BFORI 在字典里是 3，查不到它头上，所以哪些改动会触发重算与 0.1.50 相同。名单文件本身与 0.1.50 的一样，里面几何库那一半与新几何库逐名相同（206 个）。守卫该跟着重新生成名单（`output/gen_read_set.py`），留给做 #329 的人。
+  - Spec 043（库连接状态常驻探活、断库时的处理）出包时任务清单 45 项已完成、还有 2 项验收没做；这一版带的是出包时已提交的部分，出包时没有另外验收。
+  - 几何库与 E3D 仍对不上的：面片逐顶点比，AMS 还有 5,675 件、APS 1,705 件与 E3D 不完全一样。只是 E3D 多几个不改变形状的点的 AMS 4,488 件、APS 1,270 件（螺母 HNUT 占 3,344 / 880），只是我们多几个的 822 / 224 件，两边各多几个的 324 / 119 件，差在角点上的 41 / 92 件；逐族看过，没有发现形状做错的，成因与没有改的理由记在几何库更新日志与笔记（`docs/sjoi-frame-reverse-notes.md` §56）里。跟进单 #90 还开着。
+  - 同一批构件生成两遍，个别目录件的网格编号会不一样，形状相同：组成这一件的两块相邻的体在网格里前后顺序对调了，或者个别三角面换了起始顶点；三角面的集合、表面积、包围盒都相同，显示不受影响。网格编号是按顶点、法线、索引的排列顺序算的（`e3d_mesh_store.rs` 的 `baked_mesh_id`），顺序一变编号就变。出包前实测：两套全新安装各自从头初始化，55,339 件逐件比，有 32 件是这种情况（对应 30 对网格，逐对解开比过：19 对是同一组三角面换了排列顺序，11 对是个别三角面换了起始顶点）。把同一版几何库的五次生成放在一起（三次全新安装、两次升级后整库重算），出现过不同的一共 54 件，都在库 7997 的两个根下（24381/101405 下 31 件、24381/177373 下 23 件，抽看的几件是管线上的阀门和支吊架里的管夹），每一件只在两种编号之间变；再多生成几次，件数还可能增加。两次升级后重算出来的互相逐件相同，全新生成的每一次都和别的几次有出入。0.1.50 就是这样，不是这一版带来的，成因还没有查到。拿网格编号判断模型变没变时要知道这一点。
+  - 房间归属在一种操作顺序下会丢一部分，要知道怎么避开、怎么补。条件：一个库还没有初始化，就先在它的节点上按需生成过模型（界面里在节点上点「生成」做的就是这件事；出包前是用 `stack smoke -Node <节点> -Force` 试的），之后才初始化这个库，而房间面板正好放在这个库里。初始化开头要把按需生成留在这个库里的模型数据清掉（提交 `8c8899fad`，gen-model #146），清的时候把指向这个库里房间面板的房间归属记录也一起删了，其中有别的库的构件的；接下来的初始化只把这个库自己的构件重算回来，别的库的不补。样例工程 AvevaMarineSample 的 230 块房间面板都在库 7997。出包前实测：7330、1112 两个库初始化完有 7,365 条房间归属记录，在 7997 的一个节点上按需生成之后还是 7,365 条，再 `stack init 7997` 之后总数是 59,314 条——都是 7997 自己的，那 7,365 条全没了（完整的是 66,679 条）。这时查 7330、1112 的构件属于哪间房，后端答的是一间都不属于（抽查的 8 件都是这样，状态照样是 ready，不报错），7997 的构件照常；`stack init` 仍然报「房间归属自动计算已对齐」，`stack smoke` 照样通过；空等、重启后端都不会补回来。补的办法：跑一次 `stack rooms-rebuild`（两次实测 1 分 23 秒、1 分 51 秒），房间归属回到 66,679 条，与没有按需生成过、从头初始化出来的逐条相同，那 8 件构件查出来的房间也都回来了。避开的办法：全新安装后先把要用的库都初始化完，再到节点上按需生成；已经在没初始化的库上按需生成过的，等全部库初始化完再跑一次 `stack rooms-rebuild`。没有按需生成过就从头初始化的不受影响（实测面板「生成模型」一次选三个库，66,679 条齐全）。这段清理 0.1.50 的包里就有，不是这一版带来的；这一版没有改。
+  - 发布版与调试版写出的 RVM、`elements.json` 按字节比有零的正负号之差；要逐字节对拍得拿同一种构建比。
+  - 包里的部署面板与代理还是 11-19 编的 0.1.5：之后提交的面板改动（多站点、服务守护与开机自启、单服务升级的几处修正等）没有重编进来，要等面板定新版本号。
+  - 用部署面板建的站点，「增量同步」缺省是关的（后端的任务队列暂停着）。这时在命令行跑 `stack init <库号>`，任务只排进队列、不开始跑，命令一直等着（出包前实测：等了 6 分多钟没有动，打开「增量同步」后 17 秒做完）。要生成模型，用面板上的「生成模型」（它先临时恢复出队，生成完再暂停回去；实测增量同步关着时一次选三个库，7,154 个根 153 秒生成完），或者先在面板概览把「增量同步」打开再跑 `stack init`。按需生成单个节点（`stack smoke -Node <节点> -Force`）不受这个开关影响。部署面板与代理是 0.1.50 包里的原文件，这不是这一版的变化。
+
+### 0.1.50 之后已提交、随这一版发出去的后端改动
+
+0.1.50 的发布提交 `568130ed4` 之后分成两条线。origin/refactor 到出包时的 `db7cef932` 有 37 个提交，动了后端源码、Cargo 或 Python 客户端的 12 个，就是下面 0.1.51、0.1.52 两节讲的房间线；之后到 `1d019cf1c` 又多的 3 个只改更新日志。本机 refactor 到 `ad8b00cca` 有 104 个提交，动了后端程序源码的 7 个（其余在部署面板、脚本与文档里），各自的说明在它们的提交与文档里，这里只列出来：
+
+- 库连接状态（Spec 043，ADR-104）：`774478037` T302——外壳判断开后先给内层 5 秒走到自己的出口，数据阶段回执留住 lane 的账；`6affd6aa7`——模型半边被丢下时也放掉生成输入缓存；`62defd95d`、`dbffcc62a` T004——常驻探活记下自己的耗时（`/health` 的 `sul_db.link` 多一格 `probe_ms`），每次以 4 秒为限，`/health` 现场探活仍 2 秒；`1ed2f1097` T602——外壳丢下内层时，错误里写内层停在哪一步与进度；`0658902a8`——写入 lane 停收后数据半边不等解析线程收尾，断库回执留住 lane 的账。
+- 增量：`96a8c4d57`——容器 / 设备位姿变更沿 owners 展开子孙，补齐三路反向级联（#329）。
+
+## 0.1.52 — 2026-11-22
+
+### 房间取点矩阵的修复换到房间站点
+
+- **为什么**：房间站点在跑的 0.1.51 不带下面「2026-11-22」一节的修复。重新生成和整库重算对贴着房间地面的构件
+  判得不一样，站点上多出 2 条房间边。要上站点得重编一版后端，版本号跟着升，免得两只不同的程序都自报 0.1.51。
+- **改**：本仓只升版本号（`Cargo.toml` / `Cargo.lock` / `python/aios_client.py` 的 `EXPECTED_SERVER_VERSION`）。
+  - 和站点在跑的 `efc9367b2` 比，后端源码只多 `c160e6ebd` 一笔（`src/fast_model/` 下的 `e3d_model_service.rs`、
+    `room_model.rs`、`model_record_reader.rs`），其余是文档。依赖检出不变。
+  - 先只编后端程序换到房间站点；之后出了离线整包，见本节「离线整包」。
+- **升级时会看到的**：生成器指纹里有本仓版本号，升到这一版后第一次启动，已经生成过模型的库各整库重新生成一遍
+  （`reason=model_generator_changed`）。增量同步暂停时它只排着不跑，要把增量同步开一下、跑完再关回去。
+  房间站点上预期房间边正好少掉那 2 条，回到换 0.1.51 之前的样子。
+- **发布构建**：`252b4dce7` 经构建锁 `cargo build --release --locked --offline`，10 分 10 秒，退出码 0。exe 242 228 736 字节，
+  sha256 `3c79e203fab58366…`，构建号 `0.1.52+g252b4dce7a2a.1795282806`（工作树干净）。
+- **换站点**（11-22 01:50，脚本和日志在 `output\release-0152-rooms-20261122\`）：强制停、`data\surreal` 留底到
+  `upgrade-backup-0152-20261122`、换程序、起服务，停机 53 秒；旧程序留作 `aios-database.exe.0.1.51-gefc9367b273f.bak`。
+  起来后 7997、8000 按 `model_generator_changed` 排了整库重新生成；打开增量同步 208 秒跑完（失败 0），随后关回去。
+  `release.json` 里后端那 8 行同步成 0.1.52。
+- **核对**：模型 52 338 件逐件相同，网格集合不变。房间边 66 065 → 66 063，少的正是那 2 条
+  （SCTN `24381/2293` → R230、PANE `24381/34815` → R363），没有多出的；和换 0.1.51 之前那份（11-21 07:23 整库重算的结果）
+  逐条相同。这遍重新生成里 7997 有 6 451 个根的房间边随烘焙带来、23 个根在写库时用投影记录现算，8000 是 704 / 4，
+  两条改过的路都走到了。
+- **离线整包**（11-22 11:03 出包，`output\release-20261122-0152\`）：`plant3d-web-offline-v0.2.11-backend-v0.1.52-20261122.zip`，
+  242 454 523 字节，sha256 `0879f294033d035a…`，取代 20261120 的 0.1.50 包。做法是把上面那只干净编的 0.1.52 后端换进 0.1.50 包。
+  逐文件和 0.1.50 包比过：只有后端程序和说明、清单 5 个文件不同，其余组件、部署面板、stack 脚本都相同。
+  10:41 先出过一包（`d505fb7f…`，留在 `pass1\`，下面的验证用的就是它）。验证后只改说明重出：补上 0.1.48 包也带着下面这几样，
+  再加一条 30 秒轮询的已知问题（11:01 那包漏改最前面的「注意」，留在 `pass2\`；以 11:03 这包为准）。和验证用的那包只差
+  说明、清单和摆包标记，程序相同。
+- **比 0.1.48、0.1.50 包少的**：那两版的后端都是带着主检出里没提交的文件编的（0.1.50 是 69 个），这一版只编已提交的代码。
+  对三只程序查过字样：`rule-check/rules`、`reinit_receipt`、`room_load` 0.1.48、0.1.50 里有，0.1.52 里没有。所以这一版没有：
+  - 规则检查接口（`/api/v1/rule-check/*`，#175–#177）。
+  - `/health` 的 `room_build.reinit` 回执（Spec 036）。
+  - 房间装载统计。
+  - 另一条开发线上的几何库 #90、Spec 043 后续和 #329。
+  前三样 0.1.48、0.1.50 包都有，第四样两包都没有。现场在用前三样的留在 0.1.48 或 0.1.50。包里说明的「这一版没有什么」和「已知问题」
+  逐条写了。
+- **验证**（11-22 10:45–10:56，记录在 `output\release-20261122-0152\发布后验证记录-20261122.md`）。
+  - 做法：
+    - 整包全新解压。
+    - 样例工程用影子目录：7330、1112 单独复制，原工程不动。
+    - 照页面的请求建站、启动、生成模型。
+    - 用 `db_session_fixture replay-step` 一个会话一个会话地推库文件。
+  - 增量同步：
+    - 缺省是关的。关着时新会话排队不跑，概览显示「0 在跑 · 1 排队 · 已暂停出队」。
+    - 打开后 1 秒做完。
+    - 开着时 1112 推到 748、7330 推到 46，都跟上了，失败 0。
+    - 关上后停服务再起，开关仍是关的。
+  - 缺的功能：规则检查接口返回 404，`room_build` 里没有 `reinit`，和说明一致。
+  - 后端只用 30 秒一轮的轮询看库文件（0.1.48 起的缺省做法）。新会话最长要等 30 秒才排上队，连着存的会合成一批。
+  - 没测到：这几个会话只改了 1 个没有模型的元素，增量时的几何重算没有测到。
+  - 面板界面有三处不足，都是 0.1.50 起的面板原样，不是这一版引起的：
+    - 设计库页看不出哪个库落后。
+    - 任务记录不列后端的增量批次。
+    - 日志页把一行带「失败」二字的启动说明标成了错误。
+
+## 2026-11-22
+
+### 房间取点矩阵：重新生成、投影记录、整库重算三条路逐位相同
+
+- **为什么**：0.1.51 换到房间站点后多出 2 条房间边（SCTN `24381/2293` 进 R230、PANE `24381/34815` 进 R363），成因见下面
+  0.1.51 一节：重新生成（烘焙时算、投影记录现算）用几何库的 f64 世界矩阵摆构件网格，整库重算、从零初始化用库上存的
+  f32 变换重建矩阵；两件正好贴在房间地面上，几微米的差就让射线判定翻了。
+- **改**（`c160e6ebd`）：
+  - `e3d_model_service::persisted_transform`：一个 f64 变换落库的那份 f32 `Transform`（f64 里分解、各分量折成 f32）。
+    `transform_value` 改用它，写进库的内容不变。
+  - `room_model::projected_mesh_to_world`：世界变换和本地摆放先各自折成这份 `Transform`，再和库行回读
+    （`durable_room_inputs`）同一个乘法、同一个 `compute_matrix()`。`model_record_reader::projection_record_to_query`
+    也改用它。三条路对同一件几何取的点逐位相同。
+  - 面板一侧不动：常驻面板模型只从投影建，三条路本来就相同。
+  - 判定口径不变：贴在面上的点仍按射线奇偶一刀切，只是三条路喂进去的点现在一样。照这个改，那两件判为不属于
+    R230 / R363，和站点换 0.1.51 之前一样。
+- **单测**：
+  - 新增 `a_component_on_the_room_floor_gets_the_same_points_on_both_paths`：用 SCTN `24381/2293` 库里存的四元数、平移
+    和截面下端的一片三角，房间地面 z = 300。两条路取的点逐位相同，都落在 299.99927、判在外；按旧做法用 f64 矩阵落在
+    300、判在内。
+  - 标准图元 / 隐式管身的投影与库行两条路改成逐位相等；两条原先按 f64 矩阵逐位比的断言改为只比到 f32 精度。
+  - 房间和模型相关的 10 个模块 359 条全过（另 33 条本来标了忽略）。整套库单测 3 648 条：3 482 过、165 忽略、1 条失败。
+    失败的是 `cata_dependency` 的 `all_three_write_points_persist_catalogue_dependencies`，它抽查
+    `versioned_db/baseline_ingest.rs` 的源码文字，这次没动那个文件，与本改动无关。
+- **发布构建**（经构建锁，`cargo build --release --locked --offline`，12 分 46 秒）：构建号 `0.1.51+gc160e6ebd1e4.1795280864`
+  （工作树干净），exe 242,229,248 字节，SHA-256 `47a14a048e0fb64dea829c4b5d5c827fadeaa9e72b63dbcbc7694755e3f907c8`；
+  `--version` 自报 `aios-database 0.1.51 (built 2026-11-22 01:07:44 +08:00)`。
+- **回归**（隔离的房间后端 `backend-rooms`，盯 8000、7998；脚本和日志在 `output\rooms-matrix-fix-20261122\`）：
+  - 新加「重启对比」：跑着的后端留下的房间边、重启后的边、重启后立刻整库重算的边三份要逐条相同。重启后内存里没有投影，
+    整库重算全部读库行。回归集自己的整库重算对比测不到这一点：同一进程里两边用的都是投影。
+  - 对照（装着的 0.1.50）：房间边 4 567、面板边 234，三份一条不差。
+  - 换上这一版：生成器指纹变了，8000、7998 整库重新生成 995 个根，写了全部 4 567 条房间边（737 个根烘焙时算、
+    4 个根写库时用投影记录现算）。三份边逐条相同，也和对照组逐条相同。
+  - 回归集 run-11：12 个用例全过（237 项检查），24 次增量对整库重算都一条不差；G06 收尾后的整库重算对比也相同。
+  - 8000、7998 里没有正好贴在房间边界上、两种摆法会翻的构件（站点上那两件都在 7997），这轮回归只证明没带坏别的、
+    三条路一致；修前修后的差别靠上面那条真实数据单测。站点上那 2 条边要等换上这一版、重新生成后才会消失。
+  - 回归后后端换回原来的 0.1.50。它的库现在是 0.1.51 的落款，下次起会再整库重新生成一遍。
+- **上站点**：见上面 0.1.52 一节。上面这颗构建是没升版本号时编来做回归的，没有上站点。
+
+## 0.1.51 — 2026-11-21
+
+### 删构件时子件房间边残留的修复，重编后端换到房间站点
+
+- **为什么**：房间站点 `ams-rooms-e2e-20261120` 在跑的 `0.1.50+g421a07ee2788` 不带下面「2026-11-21」一节的修复
+  （父件连同子件一起删、同一生成根下一次删两棵子树时，子件的 `room_relate` 边留在库里）。要上站点得重编一版后端，
+  版本号跟着升，免得两只不同的程序都自报 0.1.50。
+- **改**：本仓只升版本号（`Cargo.toml` / `Cargo.lock` / `python/aios_client.py` 的 `EXPECTED_SERVER_VERSION`）。
+  - 和站点在跑的 `421a07ee2` 比，后端源码只多 `a9150270b`、`fedb84177` 两笔（`src/data_interface/` 下的 `helper.rs`、
+    `model_update_plan.rs`、`on_demand_model.rs`），其余是文档、套件用例和清单。
+  - 依赖都是干净检出，和站点那一版相同：e3d-model `f030a0c`、e3d-io `6f87917`、e3d-attlib `82c91d4`、
+    plant-mbd `3dbf13a`、old-aios-core `4567fc0`。
+  - 只编后端程序换到房间站点，不出离线整包。
+- **升级时会看到的**：生成器指纹里有本仓版本号，升到这一版后第一次启动，已经生成过模型的库各整库重新生成一遍
+  （`reason=model_generator_changed`）。增量同步暂停时它只排着不跑，要把增量同步开一下、跑完再关回去；排着的时候
+  后端答「正在忙」，在面板上单独升级、回滚后端要勾「若忙则强制停止」。
+  - 房间站点上是 7997、8000 两个库。它们的落款还是 0.1.50 包那版几何库（e3d-model `e891438`）：站点 11-21 早上
+    换上 `f030a0c` 那一版之后就排着同一遍重新生成（07:24 起来时排的），增量同步一直暂停着，没跑。
+- **发布构建**（经构建锁，`cargo build --release --locked`，21 分 22 秒）：构建号 `0.1.51+gefc9367b273f.1795277067`（工作树干净），
+  exe 242,276,352 字节，SHA-256 `bb97a5087f4a2e1f4fcc77ef03915ff8e656f8f5c66758590a1d7846fead0303`；`--version` 自报
+  `aios-database 0.1.51 (built 2026-11-22 00:04:27 +08:00)`。这一版只升版本号，库单测没有另跑。
+- **换到房间站点**（11-22 00:16，照 0.1.50 换装的做法；记录在 `output\ams-rooms-incr-20261121\report.md` 「上站点」一节）：
+  - 停机 80 秒。换之前的 `data\surreal`（24 个文件、810 MB）留底在站点的 `upgrade-backup-0151-20261122\`，旧程序留作
+    `bin\aios-database.exe.0.1.50-g421a07ee2788.bak`。后端自报 0.1.51、status ok，库版本 1 / 1，三个网页入口 200。
+  - 7997、8000 按 `model_generator_changed` 整库重排，开增量同步 229 秒跑完（6 772 + 954 个根，失败 0），再关回去。
+  - 与换之前逐件比：模型 52 338 件里 1 件换了网格（SBFI `24381/31126`，几何库 #89 点名的那件），没有增减。
+    房间边 66 063 → 66 065，少 0 多 2，都是包围盒只有几个角在房内的弱边：SCTN `24381/2293` 新进 R230（8 个角里 4 个；
+    它仍整件在 R320 里），PANE `24381/34815` 新进 R363（1 个角）。这两件和两块房间面板的网格都没变。
+  - 这 2 条不是本版或 #89 带来的（11-22 只读深查）。换之前那份边是 11-21 07:23 站点重启时整库重算的，换之后是
+    重新生成时算的。两条路判定相同，摆构件网格的矩阵不同：重新生成用几何库的 f64 世界矩阵
+    （`persisted_world_transform` 原样传 `world`），整库重算、从零初始化用库上存的 f32 四元数重建
+    （`durable_room_inputs` 的 `compute_matrix()`）。两件正好贴在房间地面上：SCTN 下端 z = 300 是 R230 的地面，
+    PANE 有个顶点在 R363 地面 z = −20 上、离墙几微米。点只差几微米，射线奇偶就翻了：存下的四元数重建出
+    `z_axis.z = -1.0000002`，SCTN 下端落在 299.99927，判在外；精确旋转是 −1，落在 300，判在内。重放脚本和结果见报告。
+    站点下次重启若走整库重算，这 2 条会再消失。11-22 照这个思路修了：重新生成那条路也用存下的 f32 变换重建矩阵，
+    配了一条用 SCTN 真实数据的单测（`c160e6ebd`，见上面「2026-11-22」一节）；站点还没换。
+  - 站点 `release.json` 里后端那 8 行改成 0.1.51，原件留在留底目录的 `files\`；后端那格的 `dirty` 照面板单独升级时的做法没动。
+
+## 2026-11-21
+
+### 父件连同子件一起删时，子件的房间边也清掉
+
+- **为什么**：E3D 把一根支管连同它的构件一起删掉时，数据窗口写入时已经拆掉了子件的 `pe_owner` 边，增量计划又把删除集收敛到
+  最顶端那一个；`delete_model_subtree` 沿 `pe_owner` 只走得到支管自己，构件的 `room_relate` 边就留在库里（几何按生成根、
+  按几何行的 `anc` 删，本来就干净）。房间增量验收里，A01-bran-copy 与 A01-bran-del-member 的还原腿比整库重算多出 36 条
+  和 16 条边，全是随支管一起删掉的构件。查过的接口（元素房间、房间列表成员数、房间树）都过滤已删元素，
+  用户眼下看不到，但残留只增不减，只有整库重算能清。
+- **改**：
+  - 按根删几何之前，先按 `inst_relate` / `tubi_relate` 的 `anc`（走 `idx_*_anc`）找出已软删、几何行还挂着的构件
+    （`helper::deleted_geometry_members_under_on`），和请求节点一起交给 `delete_inst_relate_subtree`，房间边随之清掉。
+    只收 `deleted = true` 的，同一窗口里挪走的活构件不动。
+  - 找的范围是请求节点加上覆盖它的生成根。墓碑按生成根整根删几何：同一窗口里同一根下有两棵被删的子树时
+    （比如没删的 STRU 下两个 FRMW 各带一块 PANE，两条清理都解到 STRU），第一条清理的墓碑会把第二棵的行一起删掉，
+    轮到第二条时按 `anc` 已经找不回它的子件。EQUI 下删 SUBE 不走这条路：EQUI 是交付单元，删成员是整根重生成。
+  - 没用 `pe.owner` 找：那一列没有索引，大库上会整表扫。
+- **套件同批**：`scripts/e3d/increment_suite/room/member_move_apply.mac` 把 EQ-RM 移进 R202 时高度保持 U 6580。原来写
+  U 1000，设备落在 R210 / R310，进不了 6430–6870 那层的 R202，用例期望的「R201 → R202」在几何上不可能。
+  `rvm-truth.json` 的位移随之从 `[8000, 0, -5580]` 改成 `[8000, 0, 0]`。
+- **验证**（cargo 一律经构建锁、`-Jobs 2`）：
+  - `cargo test --lib -- data_interface::helper data_interface::on_demand_model data_interface::model_update_plan`
+    58 过 / 0 失败 / 12 忽略（11 条要连真库或真工程、1 条是手动 SQL 探针），含 `mem://` 库上真跑的
+    `deleted_members_are_found_through_anc_after_owner_edges_are_gone`（两句 `anc` 读都钉了走索引）与
+    `deleted_members_under_the_generation_root_cover_sibling_subtrees`；`cargo check --lib` 通过；改动行 rustfmt 无差异。
+  - 在增量套件的 AMS 私有副本和单独起的后端上（不是正式站点）换修复版复测：A01-bran-copy、A01-bran-del-member、
+    G01-room-member、A02-equi-copy、A01-delete-box、A01-bran-add-member 六条、共 12 条腿，房间边逐条与整库重算一致。
+    那一版只按请求节点找。
+  - 范围扩到生成根之后，同一套环境补了两条用例（`scripts/e3d/increment_suite/room/sibling_*.mac`，已登记进
+    `suite-manifest.json`，挂在 INC-G01 下）：
+    - G06：没删的 STRU 下一次删掉两个 FRMW。只按请求节点找的那一版，还原后增量结果比整库重算多一条边
+      （4568 / 4567，第二块 PANE 在 R201 的边）；连根一起找之后两边都是 4567。
+    - G05：EQ-RM 下一次删掉两个 SUBE。走整根重生成，两版都与整库重算一致，留作对照。
+  - 连根一起找的这一版上，把上面六条和 G02–G04、C05-pipe-whole、G05、G06 共 12 条整套重跑：24 条腿的房间边
+    逐条与整库重算一致。
+
+### Spec 045 Phase 3：AMS 落盘站点真机跑完（T027–T033）
+
+- 站点换上 `0.1.50+g421a07ee2788` 后端和新网页包：14 个样本全部 MATCH（都是 `settled=true`），逐行核对 33 行 0 错 0 缺；
+  界面选中一步只发 1 次 `/element/rooms`、不新开 websocket；「还没算完」→ 生成 → 取回工作后页签换成房间列表（SC-006）；
+  读面对拍房间归属比了 187 个，全部一致。
+- 延迟以 70–140 次的大样本为准：p95 18–26 ms，达标。后端刚重启 1–4 分钟内是冷启动、不达标；脚本自己 14 个样本的
+  p95 就是最大值，不拿来判。稳态约 0.5% 的单个请求过 50 ms，没再查。逐条结果见 spec 045 任务清单 T027–T033，证据在
+  `docs/evidence/2026-11-21-element-room-membership/`（不进仓）。
+
+## 2026-11-20
+
+### 构件的房间归属由后端回答：`GET /api/v1/element/rooms`（Spec 045，接口文档 §4.13.8）
+
+- **为什么**：plant-ui「房间」页签与「查看所属房间」原来自己拼 `room_relate` 图查询，那套写法沿 `pe` / `pe_owner` 找子件，平表化库里恒为空——
+  复制粘贴出来的支管增量更新之后，房间边已经算好落库，页签里却还是没有房间。归属规则应由算房间的一方回答（宪章 II：一条规则一处实现）。
+- **改**：新端点按「自身 ∪ 全部后代」回答一个构件属于哪些房间（`web_service::room_membership_api`，`caliber = self_and_descendants`）：
+  - 落盘形态读 `room_relate` 与 `inst_relate.anc CONTAINS 构件`（全部后代，走 `idx_inst_relate_anc`），读透形态复用常驻房间模型
+    （`room_read_through::lookup_with_members`，后代分属几个生成根时逐根现算再合并）；每间房按房间 refno 归并、留最强一条边，平局保自身边；
+    共用墙的面板按房号挑房间，挑不出唯一一间时 `room` 为 `null`。
+  - 面板 → 房间按面板走图（`array::flatten(([..])<-room_panel_relate)`），不写 `WHERE out IN [..]`：谓词形式拿不到边索引、整表扫，
+    边表上只有 `(in, out)` 复合索引时还会静默回 0 行（代码审核 #334 第 3 条）。
+  - 为什么是全部后代：房间边挂在有几何的叶子件上，BRAN 自己没有 `inst_relate` 行；只到直接子层时选 PIPE 一件都找不到（AMS 落盘站点上
+    4 个 PIPE 全答空，它们的管件在 2–9 间房里），读透形态选 PIPE 还会一直答「房间模型未就绪」。WORL / SITE / ZONE 这类
+    层级容器的后代是整库级，回 422 `container`（与生成接口拒绝容器同一个判法与错误码），请用户按房间查看。
+  - 答复恒带 `caliber`、`status`（与 `/spatial/rooms` 同一处折出）与 `settled`（这份归属算完没有：所在生成单元的生成凭证 + 所在库的房间欠账，
+    后代分属几个生成根时每一根都算完才算完；读透形态下房间模型正在更新时为 `false`）。房间体制没就绪时照样 200 并写明原因，不回 409。
+  - 老边没有 `inside_count` / `center_dist` 时给 `null`，不补 0；读出来的边有一格解析不了，整次 500 并点名那条边，不返回缺行的列表。
+  - 落盘形态先判 `settled` 再读边（spec 045 FR-013）：生成凭证与整库房间对齐都在对应写入提交之后才记，两者并发读时，生成恰好落在两次读之间
+    会把生成前的边（新粘贴的构件就是空表）配上 `settled: true`。
+  - `settled` 不是 `true` 时，落盘形态的 `memberships` 照样是读取那一刻的边（可能不全或已过时），读透形态这时是空表；调用方可以
+    先画、但要标明不是结论（spec 045 FR-110；接口行为没变，只写进文档）。
+  - 房间名取 `DirectTreeService::name_of`，与 `/spatial/rooms` 同源；「构件不存在」的判法单抽成 `web_service::is_missing_element`，
+    404 分型与这里共用。
+- **调用方怎么认旧后端**：没有这条路由 → 404 / 405 且不是错误信封；只在测试站点上跑过的草稿构建 → 200 但没有 `caliber`，不该照画；
+  `caliber` 是 `self_and_direct_members` 的是只到直接子层的测试构建，PIPE 这一层会漏房间，同样不该照画。
+- **验证**（cargo 一律经构建锁、`-Jobs 2`）：
+  - 后端：`cargo test --lib -- web_service::room_membership_api data_interface::room_read_through fast_model::spatial_rooms`
+    41 过 / 0 失败 / 0 忽略（并入 0.1.50 之后的合并结果上跑；含 `mem://` 库上真跑的 `durable_edges_reach_every_room_of_descendants`：库里一条 `pe` 记录都没有，
+    PIPE 照样拿到两条分支的五间房；以及钉「先判后读」的 `durable_settled_is_judged_before_edges_are_read`）；`cargo check` 通过；
+    改动行 rustfmt 无差异。
+  - 同一批改动的 plant-ui（分支 `work/element-rooms-client-master`）：`cargo test -p rs-plant -p plant-ui -p plant-ui-data`
+    607 过 / 0 失败 / 16 忽略（忽略的都是要本机库或模型目录的手动探针；库供数老边那条在内；还没算完时带行的画法由三条
+    无头渲染测试钉住；「重试」只重问归属、不再重开房间 X-Ray 由一条源码形状测试钉住，spec 045 FR-111；房间详情的
+    成员遇老边照样列出由一条单测钉住，FR-112）；`cargo check`（native 与 wasm32）通过。
+  - 没做：AMS 落盘站点实测（spec 045 Phase 3，T027–T033：编发布构建、换后端、逐个构件对账、界面测），要另批。
+
+### 读透形态的房间点查不再陪长作业干等（Spec 045 代码审核，#334 第 1 条）
+
+- **为什么**：读透形态下 `/element/rooms` 与 `e3d.room.lookup` 现算归属要取空间串行锁，原来无限期排队：整库房间重算、快照落盘
+  这些长作业持锁时，plant-ui「房间」页签停在「查询中」，客户端 15 秒到点后变成「查询失败」。持锁期间还按生成根各建一台
+  `MemoryRoomCalculator`，每台都要按常驻模型填整套面板索引，PIPE 下分支越多持锁越久。
+- **改**：
+  - 点查等锁最多 3 秒（`room_read_through::LOOKUP_SERIAL_WAIT`），等不到按「还没算完」答：`/element/rooms` 回 `settled: false`
+    加原因、界面给「重试」，`e3d.room.lookup` 回 `UPDATING`。长作业照旧排队取锁，只有只读点查改用 `lock_spatial_serial_within`。
+  - 一次点查只建一台计算器、逐根复用；算完即放锁，之后核对输入有没有变的几步不持锁。计算本身仍在锁内：网格文件
+    可能在算的时候被写方清掉。
+  - `/health.spatial_serial.waiting` 的退账改在 `Drop` 里：等超时、或请求半路断开（取锁的 future 被丢）都不再让计数只增不减。
+- **plant-ui 同批**（#334 第 5 条）：库供数按模型树上的类型先拒 WORL / SITE / ZONE，库里缺 `pe` 行时不再先对整个站点跑后代查询。
+- **验证**（cargo 一律经构建锁、`-Jobs 2`）：后端 `cargo test --lib -- web_service::room_membership_api data_interface::room_read_through
+  fast_model::spatial_rooms fast_model::spatial_state` 51 过 / 0 失败 / 0 忽略（含在真锁上跑的 `a_bounded_wait_gives_up_while_the_lock_is_held`）、
+  `cargo check` 通过；plant-ui `cargo test -p rs-plant -p plant-ui -p plant-ui-data` 608 过 / 0 失败 / 16 忽略、wasm32 `cargo check` 通过。
+
+## 0.1.50 — 2026-11-20
+### 增量规划刚体便宜路：补齐 Core3D `EVALAT`（`0x1022C679`）强制重建排除名词 `POHE` / `POLYHE` / `FLRLAY` / `STRTWR` / `AID*`（GitHub #330）
+
+- **为什么**：Core3D `change/EVALAT`（`0x1022C679`）在进入 `UPGRPH` 的 `P23` 名单之前，另对入口 13 类（除 `P23` 与属主消费开孔外的 `FLRLAY`、`STRTWR`、`AIDLIN`/`AIDARC`/`AIDCIR`/`AIDPOI`/`AIDTEX` 及其组容器 `AIDGRO`）及中部多面体 `POHE`（`636109`，及同族现代多面体 `POLYHE`）强制走 `cls=4` 整件重建、禁走刚体便宜路。此前 `window_root_plan.rs::anchor_noun_exclusion` 未覆盖这批名词，`0.1.46` 实机已在 `D2-pohe-move`、`D2-polyhe-move`、`D2-strtwr-move`、`D2-aidgro-move` 四例上复现误走 `kind=transform`（GitHub #330）。
+- **改**：
+  - `src/data_interface/window_root_plan.rs`：新增 `EVALAT_FORCE_REBUILD_NOUNS`（`POHE`、`POLYHE`、`FLRLAY`、`STRTWR`、`AIDGRO`、`AIDLIN`、`AIDARC`、`AIDCIR`、`AIDPOI`、`AIDTEX`）与 `is_evalat_force_rebuild_noun`，在 `anchor_noun_exclusion` 中拒绝其走刚体前移（回执理由带 `0x1022C679, #330`）；保留非 P23 正向对照 `HANDRA` 走 `transform` 与既有 `PLOPEN`/`WLOPEN`/`BPOPEN` 属主消费口径；新增单测 `evalat_force_rebuild_nouns_never_qualify_for_rigid_motion_while_handra_passes`。
+- **验证**：
+  - L0 单测：`window_root_plan::tests::`（非 live）→ **50 passed / 0 failed**（0.02s）；
+  - L2 实测（隔离程序 `aios-database-330.exe` + `increment_replay-nondesi.exe` + `shadow-ams-nondesi`，`AIOS_REPLAY_STRICT_KEYS=1`）：
+    - `t5-330-p2-pohe-verify`（`D2-pohe-move` + `D2-pohe-vertex-move` + **5 态 E3D 3.1 RVM `02/04/06/08/10`**）：**PASS**（358.9s；`1175/1178` `POHE` 平移精准走 `regen`、`aabb_shift=[±500,0,0]`，全 5 态 RVM 对拍通过，还原逐行相等）；
+    - `t5-330-p3-polyhe-verify`（`D2-polyhe-move`，`1203→1204→1207`）：**PASS**（216.1s；`POLYHE` 平移精准走 `regen`、`aabb_shift=[±500,0,0]`，还原与 `1203` 逐行相等）；
+    - `t5-330-p4-strtwr-aidgro-verify`（`D2-strtwr-move` + `D2-aidgro-move` + `D2-handra-move` + `1198` teardown）：**PASS**（311.2s；`STRTWR` 与 `AIDGRO` 均在规划层命中 `transform=0` + `0x1022C679, #330` 并走 `regen`，正向对照 `HANDRA` 保持 `transform=2 (anchors=2) rejected=0` 不误杀）。
+
+### 增量规划级联：设计引用（`POSREF`）命中的下游 `CWBRAN` / `EQUI` 二次传播至电缆端点/路由级联（GitHub #333）
+
+- **为什么**：`window_root_plan.rs` 此前将 `DesignReferenceCascade`（`POSREF` 等）与 `CableEndpointCascade`（规则 E `CWBRAN` 路由 / 规则 F `EQUI/ELCONN` 端点）完全并行执行且互不传递结果。当用户仅移动上游桥架路径点 `POINTR`（如 `D9-cwbran-rpath-move` 的 `PR-SRC2 24384/33605 +300 U`）时，`DesignReferenceCascade` 通过 `POSREF` 准确命中下游 `RN-DST2` 所属 `CWBRAN-DST (24384/33611)`，但该下游 `CWBRAN` 不在窗口账本里、未进入 `CableEndpointCascade`，导致经 `EXTGEO.ENDREF → RN-DST2` 挂在 `CWBRAN-DST` 上的跨区电缆 `CABLE (24384/33618)` 漏重建（GitHub #333）。
+- **改**：
+  - `src/data_interface/cable_endpoint.rs`：新增纯函数 `secondary_sources_from_roots`（从 `DesignReferenceCascade::referrer_roots` 提取落到 `CWBRAN` 的 `Rule::Route` 二次源与落到 `EQUI`/`ELCONN` 的 `Rule::Endpoint` 二次源并沿 `owners` 展开子孙覆盖 `ELCONN`）、`with_foreign_members_for_sources` 及 `CableEndpointCascade::absorb`；新增 2 项单测；
+  - `src/data_interface/window_root_plan.rs`：`std::thread::scope` 汇合三路级联后，当 `cable_on && design_on && !design_reference.referrer_roots.is_empty()` 且提取到二次源时补跑一次 `CableEndpointCascade::from_sources`（含跨库交接）并 `absorb` 合并进 `cable_endpoint`；无 `CWBRAN`/`EQUI` 命中时零 I/O。
+- **验证**：
+  - L0 单测：`cable_endpoint::tests::` + `window_root_plan::tests::` → 非 live **62 passed / 0 failed**（0.02s）+ 真库 live **4/4 passed**（`live_zdj7200`、`live_aps`、`live_ams8000`、`live_existing_windows`），合计 **66 passed / 0 failed**；
+  - L2 实测（`increment_replay-nondesi.exe` + `shadow-ams-nondesi`，`AIOS_REPLAY_STRICT_KEYS=1`）：
+    - `t5-d9-cwbran-verify`（`D9-cwbran-rpath-move`，`1174→1180`）：修前主线 `aios-database-e3d89.exe` 在 `1175` 复现红（`touched=2`，漏 `24384/33618`）；修后 `aios-database-d9-333.exe` **PASS**（265.1s，`1175` 与 `1178` 均 `touched=3` 拉齐 `24384/33602`、`24384/33611`、`24384/33618` 走 `regen`，4 个记账尾会话 `unit_count=0`，还原后与 `1174` 逐行相等）；
+    - `t5-d9-w2-merged-verify`（`W2-cwbran-roundtrip-merged`，`1174→1180` 并窗净抵消）：**PASS**（145.7s）；
+    - `t5-329-d10-verify`（`D10-zone-move-cable-posref`，`#329`）：**PASS**（144.5s，零回归）。
+
+### L2 增量回放框架：支持非 DESI 伙伴库（`Companion::non_desi`）演进与 `hold_primary` 完整目录级联/行对拍/RVM 断言
+
+- **为什么**：此前 `tests/increment_replay` 将全部 `companions` 无条件并入 `watch_dbnums` 并在 `init` 等待 DESI 三水位，导致无法在 L2 回放中驱动非 DESI 目录库（如 CATA `db5052`）推进以验收 `CT-C1`（目录真变化）、`CT-C4`（非 DESI 孤立目录变更）与 `CT-W2`（目录并窗净抵消）；同时 `hold_primary` 分支未串起目录对账（`expect_catalogue_stamp_only` / `expect_catalogue_out_of_scope_behind`）、级联任务（`companion_tasks`）、行对拍（`records_equal_to_step`）与 E3D RVM 表面对拍。
+- **改**：
+  - `tests/increment_replay/case.rs`：`Companion` 新增 `non_desi: bool`（默认 `false`）；`watch_list` 跳过 `non_desi` 伙伴库；`check_companions` 禁止 `expect_in_sync` 点名 `non_desi` 伙伴库，允许 `hold_primary` 步上的 `companion_tasks` 核对主库收到的目录级联任务；
+  - `tests/increment_replay/assertions.rs`：将 `assert_catalogue_reconcile` 与 `check_rvm_compare` 抽成共享函数供 `assert_step` 与 `hold_primary` 共用；
+  - `tests/increment_replay/main.rs`：`init` 跳过 `non_desi` 伙伴库的 DESI 三水位等待；将 `tasks_before` 与 `mark_log` 提至推伙伴库文件之前消除监听器抢跑竞态；`hold_primary` 分支串联目录对账、级联任务、行对拍、`rvm_compare` 与 `stash_after`；新增 2 项单测并同步 `cases_without_companions_keep_the_single_dbnum_shape` 兼容单库 `hold_primary` 用例。
+- **验证**：
+  - 离线单测：`increment_replay-nondesi.exe --skip replay_cases_land_in_sync_and_match_their_expectations` → **10 passed / 0 failed**（0.01s）；
+  - L2 实测（`AIOS_REPLAY_STRICT_KEYS=1` + `shadow-ams-nondesi`）：在主线 `aios-database-e3d89.exe` 上打通 `t5-nondesi-c4-verify`（PASS，111.8s）与 `t5-cata-c1-w2-merged`（PASS，116.6s），并在 `t5-cata-c1-verify` 捕获目录前移后 `GENERATION_INPUT_CACHE` 复用陈旧 `DbSet` 的实质缺陷；配合修复版 `aios-database-catacache.exe` 三链全绿：`t5-cata-c1-verify`（121.8s，三态 E3D 3.1 RVM L4 `p95 ≤ 0.004 mm / Hausdorff ≤ 0.016 mm`）、`t5-nondesi-c4-verify`（120.5s）、`t5-cata-c1-w2-merged`（123.5s）。
+
+## 未发布（分支 `fix/durable-hydrate-multi-root-epoch`，2026-11-21）
+
+### 修复同库多根批量回读自抬 `commit_epochs` 导致第 2+ 根必然误回退
+
+- **为什么**：冷缓存（整库初始化或重启后）下同一窗口命中的同一库多根（含嵌套根）进入刚体前移或单元级发布时，`durable_root_hydrate::load_on` 对所有根拍下同一个 `observed_epoch = E`；随后 `install_armed` 逐根调 `ModelMemoryStore::restore_root` 装入内存，第 1 根经 `state.insert` 抬高了该库的 `commit_epochs`，导致同批第 2 根及之后的所有根在比对 `commit_epochs != E` 时必然失败，误报 `durable hydrate failed: projection epoch changed while reading root ...` 并被迫退回 `unit` / `regen`。这正是 `ams8000-room-structure-chain@1925`（`24384/103786 + 103787`）与 `t4-room-panel-xdb@661`（`24382/1895 + 1896`）第 2 根在冷缓存首窗双双掉出 `transform` 的根因。
+- **改**：
+  - `src/fast_model/model_memory_store.rs`：`restore_root` 改为返回 `Option<u64>`（装入成功后返回推进后的当前库纪元，纪元不符返 `None`）。
+  - `src/fast_model/durable_root_hydrate.rs`：`install_armed` / `install_one` 按库记录 `(起点纪元, 本批推进后的当前纪元)`，同起点纪元的后续根接续比对新纪元；外部并发真实提交仍打破纪元并照旧拒绝陈旧镜像；补齐多根/嵌套根同库批量装入与并发提交拒旧 2 项单测。
+- **验证**：
+  - L0 单测：`cargo test --offline --lib -- durable_root_hydrate`（8 passed / 0 failed，0.47s）、`cargo test --offline --lib -- model_memory_store::tests::`（45 passed / 0 failed，1.56s）。
+  - L2 实测（隔离程序 `aios-database-hydratefix.exe` + `increment_replay-96a8c4d57.exe`）：
+    - `t4-room-panel-xdb`（PASS，237.7s）：`step → 661` 双嵌套根 `24382/1895` 与 `24382/1896` 均直接走成 `kind=transform` 零回退；
+    - `ams8000-room-structure-chain-both-transform`（PASS，646.5s）：`step → 1925` 双嵌套根 `24384/103786` 与 `24384/103787` 均直接走成 `kind=transform`（`units` 段耗时 `407ms → 318ms`），全 6 步及 `@1925`（236/236/4567）、`@1933`（236/236/4567）、`@1941`（234/234/4566）三处三张房间表均与全新初始化逐行相等。注：主工作区未跟踪用例 `tests/increment_replay/cases/ams8000-room-structure-chain.json` 的 `step 1925` 当初按旧 bug 行为写死了 `103787: "regen"`，合入本修复时需同步改为 `"transform"`。
+
+## 未发布（分支 `fix/room-debt-sweep-targeted-153`，2026-11-21）
+
+### 跨库房间欠账清扫器升级为定向重算（#153 方案 S）
+
+- **为什么**：`debt_sweep`（`b3919c13a`）解决了跨库房间成员在目标库无新会话时长期陈旧的问题，但每拍仍对欠账库执行整库重算（`whole_library`）；在 `D8-room-panel-xdb` 与 `D8-room-rename-xdb` 实测中，`7998` 已精准反查并停放 1 个跨库元素给 `8000`，清扫器却重算了 `8000` 全部 756 根（单步 20–30 秒）。
+- **改**：
+  - `src/data_interface/room_recompute.rs`：抽出与任务路径共用的定向重算核心 `recompute_targeted_for_library`、统一盖章入口 `stamp_dbnum_room_generation` 及清扫准入纯函数 `plan_debt_sweep_scope`（复用 `scope_for_task` 准入链与 `unaccounted_stray_generations` 护栏，停放段优先、换代段次之、链断或定不了自动退整库）；`sweep_once` 切至 `recompute_dbnum_room_edges_for_debt_sweep`，盖章成功后仅按快照清消费过的停放段（`clear_consumed`）；`/health.room_build.debt_sweep.last_swept` 如实报告 `scope: "targeted"` / `recomputed_roots` / `elapsed_ms`，任务表记 `scope: "dbnum_targeted"`；新增 3 项方案 S 单测与源码钉。
+  - `src/data_interface/batch_worker.rs`：`run_targeted_room_recompute` 瘦身为委托 `recompute_targeted_for_library` 的薄壳，同步更新 2 条源码钉。
+- **验证**：
+  - L0 单测：`cargo test --offline --lib -- room`（297 passed / 0 failed / 11 ignored，含 11 项 `debt_sweep_*` 与全部 `room_rebuild_regression_tests`）、`cargo test --offline --lib -- batch_worker::tests::`（83 passed / 0 failed）。
+  - L2 实测回放 + 双步三张房间表全新初始化逐行对拍（`AIOS_REPLAY_STRICT_KEYS=1`）：
+    - `t4-room-panel-xdb-fresh`（PASS，451.6s）：`dbnum=8000` 清扫由 `756 根 / 19,989 ms & 30,170 ms` 降至 `1 根 / 38 ms & 31 ms`（提速 526× / 973×），`@661`（236/236/4578）与 `@663`（236/236/4579）三表与全新初始化逐行相等；
+    - `t4-room-rename-xdb-fresh`（PASS，438.3s）：`dbnum=8000` 清扫由 `756 根 / 22,755 ms & 26,736 ms` 降至 `1 根 / 23 ms & 36 ms`（提速 989× / 743×），`@665`（235/235/4578）与 `@667`（236/236/4579）三表与全新初始化逐行相等；
+    - `ams8000-equi-room-cross`（PASS，315.3s）：单库跨房位移、953 根整库重建逐边对拍与预算门（ok 3 / warn 1 / fail 0）零回归。
+
+### 增量规划元数据门：接入 `UdaCatalog` 按 `UTYP` 放行非数值型 UDA 归入 `UnreadAttribute`，配合 `e3d-model` 顺序无关快筛清零 UDA 过度重建（GitHub #331）
+
+- **为什么**：Core3D `IDCHNG` 对所有 UDA 一律返回类别 0（不重画），而我方几何生成器里唯一读取 UDA 的通道是目录表达式 `ParamEnv::uda_number`（只对 `REAL`/`INT` 等数值型 UDA 如 `:HXYsize` 返回数，对 `TEXT`/`WORD`/`LOG`/`REF` 恒返 `None`）。此前 `change_metadata_tier` 未接入 UDA 字典，导致仅改非数值型 UDA（`A10-uda-text` `:EQNA`、`A10-uda-unset`、`A10-uda-member` `:MDSComment`、`A10-uda-zone-reset` `:G_ICS`/`:FABTARGET`）过不了元数据门、照旧做祖先闭包种子，触发整根或隐含管白算重建；另同窗清空 UDA 再按原值填回会改变显式流槽位顺序，触发 `e3d-model::element_diff` 误亮 `opaque` 致容器整棵子树保守级联（`W2-uda-all-back`、`W2-uda-zone-reset-merged`，GitHub #331）。
+- **改**：
+  - `src/data_interface/model_impact.rs`：新增 `uda_is_non_numeric_metadata` 与 `metadata_only_tier_with_uda`，对 `:Name` 形态且在 `UdaCatalog` 中全部同名定义均为非数值型（`TEXT`/`TEXTAR`/`WORD`/`WORDAR`/`LOG`/`REF`）的 UDA 放行归入 `NoModelTier::UnreadAttribute`；数值型 UDA（如 `:HXYsize`、`:WEIGHT`）、同名类型冲突、无字典、字典未定义及旧式 `UDA:<id>` 一律保持保守拒放；新增单测 `non_numeric_uda_passes_metadata_tier_while_numeric_and_unknown_stay_conservative`。
+  - `src/data_interface/window_root_plan.rs` & `src/fast_model/e3d_model_service.rs`：新增 `change_metadata_tier_with_uda` 与 `metadata_only_change_seeds_no_root_with_uda`，在窗口规划与单元差分生产两处统一接入 `target.uda_catalog()`，并同步更新源码接线守卫断言。
+  - 配套 `e3d-model` 修复（`fix/explicit-attr-order-331@d819cd5`）：`element_diff` 快筛改用按 `hash` 分桶的顺序无关比对 `explicit_attributes_equal_ignoring_order`，消除同窗 UDA 清空填回换位误亮 `opaque`。
+- **验证**：
+  - L0 单测：`e3d-model` `element_diff::tests::` **12 passed / 0 failed**；本仓 `window_root_plan::tests::`（非 live）**49 passed / 0 failed**、`model_impact::tests::` 新增非数值 UDA 门控单测通过（52 passed，仅余基线既有 `gen_read_set` 源码扫描漂移，与本改动无关）；
+  - L2 实测（真实 E3D 3.1 12 步 T3 UDA 会话归档 `replay-331/ams8000_0001.t3uda`，`1301→1324`，`increment_replay-rollup6.exe` 对照修前 `aios-database-rollup6.exe` vs 修后 `aios-database-331.exe`）：
+    - `t5-331-uda-split-verify`（`A10-uda-text` / `A10-uda-unset` / `A10-uda-member` / `A10-uda-zone-reset`，10 步 `1303→1323`）：修前在 `1303→1305` 复现红（`root_regen=1, unread_attribute=0`，`24384/33674` 误进交付）；修后 10 步全绿 **PASS**（384.78s，全步 `touched=0, regen=0, unread_attribute=1, cascades=0, unit_count=0`）；
+    - `t5-331-uda-merged-verify`（`W2-uda-all-back` `1303→1311` + `W2-uda-zone-reset-merged` `1317→1321`）：修前在 `1303→1311` 复现红（`cascades=1, regen=1, root_regen=1, unchanged=0`）；修后 3 窗全绿 **PASS**（174.99s，两端清空再填回并窗均 `unchanged=1, cascades=0, regen=0, root_regen=0, unit_count=0`）。
+
+### 跨库交接与模型输入缓存：追踪预开对等 live 设计库会话、禁止 `generate_refs` 丢弃现算快照，并在跨库交接前主动逐出缓存与作废旧回执（GitHub #337）
+
+- **为什么**：在 APS 双库同时监听（管道库 `250132` + 支撑库 `250104`）实测跨库 `COMPRE` 交接（`D11-compre-target-deleted`、`C3-compre-hstu-xdb`）时捕获两层叠加静默失效：当 `250132` 前移（如 `41→42` 删除被支撑支管）并交接 `250104@15` 重建 `/PS-01-00194` 时，① `build_set` 通过 `set.add_db` 预开的对等 live `DESI` 库未进 `dependency_sessions`，`GENERATION_INPUT_CACHE` 等三缓存命中时未核对其是否前移（且 `from_frozen_source` 因 `generation_identity.is_some()` 跳过核对），复用仍钉在 `250132@41` 的陈旧 `DbSet`；② 即使 `produce_slices` 现算出新的 `300 mm` 几何并装进 `memory_snapshots`，`persist_memory_batch → generate_refs` 因 `ModelTarget` 不含对等设计库、与 `ModelMemoryStore` 中 `250104@15` 旧回执逐位相等而误入 `cached` 短路，直接丢弃现算快照重盖旧章，导致输出几何差 `0/0/0`、与 E3D 3.1 RVM 偏差 `16.285 mm`（GitHub #337）。
+- **改**：
+  - `src/fast_model/e3d_model_service.rs`：为 `GenerationInput` 与 `CachedWindowInputs` 新增独立 `peer_sessions: Arc<BTreeMap<u32, u32>>`（不污染 `dependency_sessions` 与目录水位语义），`build_set_with_peers` 对每个预开 live 对等库（`pin.dbnum != target_dbnum && pin.sesno.is_none()`）经带 `FileStamp` 缓存的 `latest_source_version_of_file` 定格打开会话并记录；`generation_input` / `historical_input` / `UnitDeltaProducer::open` 命中时统一走 `generation_input_still_current`（仅整套冻结初始化 `!service.frozen_file_digests.is_empty()` 跳过）；新增 `forget_generation_inputs_for_peer_db`；`generate_refs` 仅在 `memory_snapshots.is_none()` 时允许 `cached` 短路；新增 3 项 L0 单测；
+  - `src/data_interface/cross_db_handoff.rs`：`hand_off_one` 入队 `ModelOnly` 前主动调用 `forget_generation_input(dbnum)`、`forget_generation_inputs_for_peer_db(source_dbnum)` 及 `ModelMemoryStore::invalidate_receipt(ProjectionScope::Current, root)`。
+- **验证**：
+  - L0 单测：`e3d_model_service::tests::` **78 passed / 0 failed**（0.07s）、`cross_db_handoff::tests::` **4 passed / 0 failed**（0.00s），合计 **82/82 PASS**；
+  - APS 双库 L2 + E3D 3.1 RVM 表面对拍（真实 E3D 3.1 23+22 步录制归档 + per-SUPPO `exportnp:` RVM 快照，隔离程序 `aios-database-peer332.exe` vs 修前 `aios-database-rollup6.exe`）：
+    - `t5-332-aps-xdb-handoff-verify`（**PASS**，254.64s）：修前在 `D11-compre-target-deleted`（`41→42`）复现红（`0/0/0`、RVM `L3 AABB 16.285 mm`）；修后 `D11-compre-target-deleted`（`moved=1/0/0, max_dz=+16.289 mm`，RVM `AABB max 0.028 mm / p95 0.039 mm`）、`S4-compre-target-recreated`（`250104` 15s 零任务 + RVM PASS）、`teardown`（还原逐行相等 + RVM PASS）及 `C3-compre-hstu-xdb` apply & restore（双根 `max_dz=±34.695 mm`，`/PS-01-00194` & `/PS-01-00195` RVM 全绿 + 还原逐行相等）全部 PASS；
+    - `t5-332-aps-null-verify`（**PASS**，254.60s）：`A2-anci-compre-null`、`A2-anci-compre-null-bore`、`A2-anci-compre-null-dn100` 3 例 + 5 态 E3D 3.1 RVM（`AABB ≤ 0.028 mm / p95 ≤ 0.039 mm`）全部 PASS。
+
+### 模型生成输入缓存：目录库前移后校验并逐出持有旧目录会话的 `DbSet`（消除设计库未变时目录级联复用旧几何的静默缺陷）
+
+- **为什么**：`e3d_model_service::GENERATION_INPUT_CACHE`（以及 `HISTORICAL_INPUT_CACHE`、`WINDOW_PLAN_CACHE`）此前仅以 `(dbnum, source_sesno, design_file_identity)` 为键，缓存命中后不核对 `GenerationInput.dependency_sessions` 里经 `E3dDbResolver` 懒开的 CATA 目录库是否已前移到新会话。当设计库停在同一 `sesno`、而目录库连续两次变化（或设计库经历过任意一次常规增量后再改目录）时，目录级联排出的 `ModelOnly` 任务会命中缓存里仍打开着旧目录会话的 `DbSet`（及其 `element_cache`），静默用旧目录参数重算并把新目录落款盖成「已追平」，导致模型永久停留在旧尺寸。L2 实测 `t5-cata-c1-verify`（Paragon `db5052` `191→192→193`、`db8000` 停在 `1174`）在 `192→193` 还原步复现了该缺陷：`24384/33563` 的 `world_aabb.mins[0]` 仍停在 `192` 的 `9336.26` 而未回到 `1174` 基线的 `9365.31`。
+- **改**：
+  - `src/fast_model/e3d_model_service.rs`：新增 `dependency_sessions_match_current` / `dependency_sessions_still_current` / `dependency_sessions_reference_any`、`DbnumLru::remove_key` / `forget_where`、`WindowPlanCache::remove_key` / `forget_where` 与 `forget_generation_inputs_for_catalogues`；`generation_input`、`historical_input` 与 `UnitDeltaProducer::open` 在活服务（非冻结初始化快照）命中缓存时复用带 `FileStamp` 缓存的 `latest_source_version_of_file` 校验全部已打开依赖库会话，发现任一依赖库前移或不可读即在锁外释放旧 `DbSet` 并重建；新增 2 项单测；
+  - `src/fast_model/historical_input.rs`：新增 `HistoricalInputLru::forget_key` / `forget_where`（锁外 drop `OnceCell`）及 1 项单测；
+  - `src/data_interface/model_coverage.rs`：`reconcile_catalogue_group` 发现 `!stale.is_empty()` 时在目录级联排工前主动调用 `forget_generation_inputs_for_catalogues(&stale)`，与命中时校验构成双层防护。
+- **验证**：
+  - L0 单测：`cargo test --offline --lib -- historical_input::tests:: dependency_sessions_match_current dbnum_lru_remove_key model_coverage::tests::` → **28 passed / 0 failed**（0.37s）；
+  - L2 实测（隔离程序 `aios-database-catacache.exe` + `increment_replay-nondesi.exe` + `shadow-ams-nondesi`，`AIOS_REPLAY_STRICT_KEYS=1`）：
+    - `t5-cata-c1-verify`（`CT-C1` `db5052 191→192→193`、`db8000` 零写入 + `c1-02/04/06` 三态 E3D 3.1 RVM 表面对拍）：由红转绿 **PASS**（121.8s；`192→193` 主动释放 1 份陈旧输入缓存，`24384/33561` 精准 `moved=1/0/0 max 位移 [0.0, 0.0, -50.0]`，9 行与 `1174` 逐行相等，三态 L4 表面误差均 `p95 ≤ 0.004 mm / Hausdorff ≤ 0.016 mm`）；
+    - `t5-nondesi-c4-verify`（`CT-C4` 孤立目录件）：**PASS**（120.5s，零回归）；
+    - `t5-cata-c1-w2-merged`（`CT-W2 + CT-C1` 并窗净抵消 + `c1-06` RVM）：**PASS**（123.5s，零回归）。
+
+### 几何库：写面片前把三角网格整理一遍，贴着的体并干净，夹着角的壁切穿，套管的洞取目录件的洞长；通用图元照剖分的网格写面片，切穿的孔留在板截面里（e3d-model #79、#84、#85、#86、#87）
+
+- **为什么**：0.1.49 之后，几何库照着 E3D 导出的 RVM 逐件对，又收了五张跟进单，都是生成的模型与 E3D 对不上的地方：写出的面片里细得只剩一条线的三角形成片出现（AMS 159 350 只、APS 94 580 只）；一组贴着的体并完还留着零厚的缝（梯子侧轨 `15240/2087`）；扣负体时相邻两把刀之间夹着角的薄壁切不穿（楼板 `24381/38154` 多出一道一头尖的壁）；斜穿墙的套管，洞与本体同长、穿不透墙（GWALL `17496/118542`）；没扣过负体的通用图元（GENPRI）写出来比 E3D 少三角形（aps250162 的 10、13、14 号）；另有三维负体碰到的板，切穿的孔没留在板截面里。修正都在几何库里，后端带着新几何库重编一版，现场才拿得到。
+- **改**：e3d-model 本地 main `ee984ad` → `e891438`（18 个提交，经 `06d96c9`、`e891438` 两次合并）。本仓没有为此改代码，只升版本号；`python/aios_client.py` 的 `EXPECTED_SERVER_VERSION` 同步 0.1.50。按落地先后六笔，各自的取证、判据和没做的在几何库更新日志里各有一节：
+  - #79（`10d2a61`）：另有三维负体碰到的板，切穿的孔也留在板截面里按原尺寸求交；外推只挪要推的那张面；归一化碰不到的薄块留着；贴着板、没压进去的刀面退回去。
+  - #84（`6509985`）：没扣过负体的通用图元照剖分出来的网格原样写面片，aps250162 的 10、13、14 号不再比 E3D 少三角形。
+  - #85 第二节（`f091bc6`）：写面片之前把三角网格整理一遍，细得只剩一条线的三角形 AMS 159 350 → 1 751 只、APS 94 580 → 8 481 只。只整理写出去的面片，体积、包围盒、判档用的仍是整理前的实体。
+  - #86 第二节（`d224d6a`）：并一组贴着的体，量留没留东西、找贴面时面再小也看，梯子侧轨 `15240/2087` 的零厚缝连同另外 6 件留的小缝收掉。
+  - #85 第一节（`d0bc2a5`）：扣设计层的负体，相邻两把刀之间夹着角的壁也切穿，楼板 `24381/38154` 上 E3D 没有的那道一头尖的壁收掉。
+  - #87 第二、三、四节（`0f0ab77`）：套管的洞取目录件的洞长；两把刀夹着的楔形料两张刀面都不让；夹着角的皮也吞；贴着型钢的刀面按型钢的类别退。
+- **升级时会看到的**：升到这一版后第一次启动，生成器指纹变了（几何库提交号与本仓版本号都在里面），已经生成过模型的库各整库重新生成一遍（`reason=model_generator_changed`）——YCYK 只有 5101 有模型（584 个根，0.1.49 那一趟 8.3 秒）。增量同步暂停时它只排着不跑：在面板概览把「增量同步」开一下，跑完再关回去；排着的时候后端答「正在忙」，这期间在面板上单独升级、回滚后端要勾「若忙则强制停止」（0.1.49 升级时实测如此，这一版没有在面板上重走）。重新生成出来的模型与 0.1.49 的不会逐字节相同：面片整理过，上面几处的形状也改了。
+- **验证**（cargo 一律经构建锁、`--offline --locked`）：
+  - 几何库（`c64f836`，与合并后的 `e891438` 是同一棵目录树）：库单测 790 通过 / 0 失败 / 6 忽略；45 个集成测试目标 168 通过 / 0 失败 / 13 忽略；clippy 105 条，与改动前一样多。
+  - 后端发布构建通过（19 分 07 秒）：构建号 `0.1.50+gb8b86e3e969a.1795182582.dirty`，exe 242,931,200 字节，SHA-256 `b7c33822…`；`--version` 自报 `aios-database 0.1.50 (built 2026-11-20 21:49:42 +08:00)`；程序里的依赖落款是 e3d-model `0.1.0@ge891438508c2`、e3d-io `0.5.0@g6f87917a8eca`、e3d-attlib `0.1.0@g82c91d456f57`。
+  - 后端库单测 3563 通过 / 1 失败 / 171 忽略（0.1.49 是 3510 / 0 / 171）。0.1.49 那一次跑过的 3681 条一条不少，新增 54 条（`sul_db_link` 22 条，其余在 `data_interface`、`versioned_db::baseline_ingest`、`web_service::handlers`）；结果变了的只有失败的那一条，是源码文字守卫，见已知问题。
+  - 拿这只发布版 exe 把 AMS、APS 两个样例工程各整库跑一遍，对 E3D 导出的 RVM 判档：AMS 54 个根全部退出码 0（pass 48、空根 6），名下有图元的 166,547 组里 exact 166,545、chord 1、film 1，off、只有一边有、种类不同都是 0；APS 39 个根（pass 30、空根 9），34,412 组全部 exact。逐根与 #87 定稿那一轮相同。
+  - 与 #87 定稿那一轮（调试版，后端 `a22c9fb57`；几何库是同一棵目录树）逐文件比字节：写出的 RVM 93 个里 78 个逐字节相同；15 个（AMS 10、APS 5）大小相同、共差 119 个单精度字，全部落在面片组记录的包围盒字段，全部是 0 的正负号（`+0` 与 `-0` 互换）——逐处拿同一条记录的矩阵与顶点重算，那一轴的极值都正好是 0，顶点里正零、负零都有。`elements.json` 93 个里 87 个相同，6 个（AMS 3、APS 3）各有 2 个元素的 `local_aabb_min[2]` 由 `0.0` 变成 `-0.0`。数值没有差：包围盒是拿 `f64::min` / `f64::max` 逐点折出来的，两个零相等时返回哪一个标准库不保证，调试版与发布版挑的不一样。
+  - 0.1.49 现场那只 exe 带着的在途功能没有少：从在途改动里取 11 个源文件的 120 条非测试字符串字面量，新 exe 与现场的 0.1.49 exe 里都逐条找得到。
+  - 没做的：没有在部署面板上走单独升级 / 回滚，没有把整包新装一遍，没有装到现场。
+- **出包源码**：这一次没有照 0.1.47 – 0.1.49 的做法编整棵工作树。主检出里别人在途、未提交的改动分成两类：0.1.49 那只 exe 已经带着的（房间归属、房间重算、规则检查等）照带——不带的话这些功能升级后会从现场消失——共 69 个文件：已跟踪 45 个（`src/` 36、`tests/` 9），未跟踪 24 个（`src/` 6、`tests/` 18）；0.1.49 出包之后才动过的 5 个文件（`src/data_interface/` 下 `structural_connection.rs`、`cable_endpoint.rs`、`reverse_reference.rs`、`manual_update.rs`、`dbnum_initialize.rs`）还没做完，用的是已提交的内容。做法是另开工作树 `gen-model-rel-0150`（分支 `release/0.1.50`，起点 refactor `b8b86e3e9`），把那 69 个文件原样拷进去，只在这里升版本号、编译、跑单测；清单（74 行，含大小与 SHA-256）和 61 个文本文件的差异全文放在出包目录的 `source-diff\`，另外 8 个是测试夹具，只记了校验值。这些在途改动不在本次提交里，由改它们的人各自提交。依赖都是干净的检出：几何库 main `e891438`；e3d-io `6f87917`、e3d-attlib `82c91d4` 与 0.1.49 相同；plant-mbd `3dbf13a`；old-aios-core `4567fc0`（分支 `codex/libgm-snout-caliber`）。Manifold 内核连的是调试版构建缓存里 11-16 从源码编的 v3.5.2 静态库（发布版的缓存是空的，现编要联网），与对拍用的程序连的是同一份。
+- **离线包**：`plant3d-web-offline-v0.2.11-backend-v0.1.50-20261120`（`output\release-20261120-0150\`；zip 242,768,053 字节，SHA-256 `586ad8ca40c8f3059d1dbfa519353c9c24461292900a0f39d6a3a2d12507a107`）。只换后端：摆包目录 477 个文件逐个与 0.1.48 包比校验值，472 个相同，不同的 5 个是 `bin\aios-database.exe`、`安装和测试说明.md`、`README.txt`、`release.json` 和摆包标记；zip 自检通过，包里 476 个文件的大小与 CRC 逐个对得上摆包目录。数据库、rs-server 0.2.0、前端 0.2.11、plant-ui 0.1.14、一键部署入口 0.5.0、部署面板与代理 0.1.5 都是 0.1.48 包里的原文件；0.1.49 没有出过整包。打包用的部署脚本取的是 0.1.48 包里那一份（`stack.ps1`、`stack-dashboard.ps1`、两份配置模板，安装说明模板取 `f64811cd3` 之前的），所以已提交的 041 P6（一键部署缺省开「节点缺数据时先解析保存」，`f64811cd3`）不在这个包里；部署面板与代理在 11-19 17:22 之后提交的改动（Spec 042 多站点、041 P5 的「增量任务」页、后端正忙时单独升级先问忙不忙等）也没有重编进来。
+- **已知问题**：
+  - 库单测有 1 条不通过：`data_interface::cata_dependency::tests::all_three_write_points_persist_catalogue_dependencies`。它是源码文字守卫，在 `src/versioned_db/baseline_ingest.rs` 里找 `.send_async(WriteJob::new(` 这串字；`0dea6fc57`（043 P5）给这笔写入加了 `.in_segment(segment)`，格式化后拆成三行，字面对不上了。被守卫的那笔写入还在，仍经同一条属性 lane 发。已提交的 refactor `b8b86e3e9` 上就是这样，与这次带哪些在途文件无关；守卫该跟着改，留给做 043 的人。
+  - Spec 043（库连接状态常驻探活、断库时的处理）还在进行中，这一版带的是出包时已提交的部分，出包时没有另外验收。
+  - 几何库与 E3D 仍对不上的记在几何库更新日志各节的「没有做的」里，例如楼板 `24381/38154` 上 E3D 留着的一道 7.8 微米厚的薄墙没有复现。跟进单 #85 第三节、#87 第一节与第六节、#88 第四节与第五节还开着。
+  - 发布版与调试版写出的 RVM、`elements.json` 按字节比有上面说的零的正负号之差；要逐字节对拍得拿同一种构建比。
+  - 部署面板与代理（11-19 编的 0.1.5）没有和后端 0.1.50 一起跑过。
+
+### 0.1.49 之后已提交、随这一版发出去的后端改动
+
+0.1.49 的发布提交 `1e63674ee` 之后 refactor 上有 80 个提交（其中两次合并），动了后端程序源码的 15 个。各自的说明在它们的提交与文档里，这里只列出来：
+
+- 节点入库（Spec 041）：`75d93592e` P4——数据任务行带入库进度（解析保存的已存 / 总数、模型的已完成 / 总数 / 失败），队列快照并上进度与来源（0.1.49 的 exe 已经带着这一笔的在途稿）；`f64811cd3` P6 里后端的那部分——端到端验收时把「不在执行范围」报对（部署缺省那部分在部署脚本里，这一版的离线包没带）。
+- 房间清单（Spec 038，ADR-102）：`f39833e33`——`GET /api/v1/spatial/rooms?member_counts=1` 可带每间房的归属构件数。
+- 库连接状态（Spec 043，ADR-104，进行中）：`f0116d08c` P1——库连接状态只有一份，来自常驻探活，连续 3 次没回判断开，一次回来判恢复，恢复后 180 秒才算落定；`5f5ab7b78` P2——库连接断了，写入 lane 不等期限就收尾；`9d9d91487` P3（一部分）——整库初始化与基线入库的失败出口不清库，直接报错；`1c1104619` P4（一部分）——库连接不是「连着并已落定」时一条不出队；`0dea6fc57` P5——入库进度单列「目录依赖 a / b 笔」；`e40f3035b` T308、`bd8d43a01` T506、`791430999` T103（库断着时 `/health` 顶层报 degraded，`sul_db` 多一格 `link`）、`1807cc8df` T302 与 T402。
+- 其他修正：`6595921a7`——`/health` 按库统计头一份样本还在采时不再报降级；`54844c62b`——非 DESI 库初始化不再记告警，批次汇总行后打出告警原文；`cda551507`——每日 JSONL 账整行拼好、在锁里一次写完，两条同时追加不再写串。
+
+## 0.1.49 — 2026-11-19
+
+### 几何库：轮廓自交的旧式 POHE 面改按截面口径挤薄板，整只多面体不再因为一张面拼不成壳而丢掉；5101 不再每次重启都整库重排
+
+- **为什么**：0.1.48 升级后 YCYK 的 5101 整库重新生成，78 个根里的多面体（POHE）报「面片拼不成封闭形体」（`NotManifold`），整只 POHE 丢掉——同一只里能拼成的面也跟着丢。只要有一个根没生成成，后端就不给这个库盖生成器落款，于是每次重启都在「生成器核对」里把 5101 整库重排一遍（`reason=model_generator_changed`）；增量同步暂停时，这条排着的任务又挡住「全部停止」「保存并重新部署」（后端答「后端正在忙… 库 5101（model_only，design）」）。0.1.47 的几何库有同样的缺口，只是不记日志，这批根在网页上显示的是更早一版的完整模型。
+- **改**：e3d-model `c90d6bf`（更新日志 `ee984ad`）——旧式 POHE 的一张面缝不成封闭薄板（外环自交或退化）时，不再让整只 POHE 失败，改按这张面自己的平面投影、正向填充（`FillRule::Positive`）取截面，沿面法向同侧挤 0.99 mm 成板，并留一条说明；能缝成的面照旧。外环自交形成的那一小块反向的耳朵（实测 573 mm²，占这张面 0.23%）在这个口径下不算实体。本仓没有为此改代码，只升版本号；`python/aios_client.py` 的 `EXPECTED_SERVER_VERSION` 同步 0.1.49。
+- **升级时会看到的**：升到这一版后第一次启动，生成器指纹变了（几何库提交号与本仓版本号都在里面），已经生成过模型的库各整库重新生成一遍——YCYK 只有 5101 有模型（584 个根）。增量同步暂停时它只排着不跑：在面板概览把「增量同步」开一下，跑完再关回去。这一趟全部成功后后端盖上落款，以后重启不再重排。从 0.1.48 升上来时，那条每次重启都排上的 5101 整库重排还在队列里，后端答「正在忙」：面板单独升级后端要勾「若忙则强制停止」。
+- **验证**（cargo 一律经构建锁、`--offline`）：
+  - 几何库：5101 整库跑一遍 visited 10300 / generated 8840 / skipped 352 / failed 0，POHE 88 只全部出体，156 张面走了新路径；根 21485/3102 由 36 成 2 败变成 38 全成；新单测 1 条，库单测 740 通过 / 0 失败 / 6 忽略。
+  - 后端：发布构建通过（构建号 `0.1.49+g8df956e00cee.1795086598.dirty`，exe SHA-256 `6dda1df9…`）；库单测 3510 通过 / 0 失败 / 171 忽略。
+  - 部署面板（AMS 单独装一套，面板 8601）：「对比本地包」认出新版本 0.1.49（当前 0.1.48）；路径对比、暂存、单独升级后端 0.1.48 → 0.1.49（37 秒）、回滚上一版（41 秒）、用重编的发布构建再升一次（38 秒）都通过。升级后首启 7997、8000 两库按生成器变更整库重排，6772 个根 113.7 秒、954 个根 20.7 秒，都是 0 失败；随后「全部停止」+「一键启动」，核对落后 0 库、排队 0 项。
+  - 现场（YCYK）：面板单独升级后端 0.1.48 → 0.1.49，32 秒，后端、rs-server、前端都自动起好。首启生成器核对只点 5101（核对 10 库，落后 1 库，排队 1 项）；开增量同步跑完 584 个根，0 失败，8.3 秒，后端内存峰值约 450 MB，跑完关回暂停。只读查库确认 5101 水位行的落款已是本版指纹（`…;aios-database:0.1.49;…`），以后重启不再重排。
+- **出包源码**：照 0.1.47 / 0.1.48 的做法编的是当时的工作树——refactor `8df956e00` 加上主检出里别人在途、未提交的改动，18:14:18 拷成快照、只在快照里升版本号；几何库 main `ee984ad`，e3d-io `6f87917`、e3d-attlib `82c91d4` 与 0.1.48 相同。比 0.1.48 出包（16:40 开编）多出的在途改动是 Spec 041 的后续（入库进度：数据、模型两段的完成数 / 总数与失败数，队列应答并上节点入库的来源与在等谁）：`src/data_interface/` 下 `mod.rs`、`e3d_collector.rs`、`batch_scheduler.rs`、`node_generate_ingest.rs`、`task_registry.rs`、`batch_worker.rs`、`dbnum_initialize.rs`、`persist_writer.rs` 与新文件 `ingest_progress.rs`，另有 `src/versioned_db/baseline_ingest.rs`、`src/web_service/handlers.rs`。这些改动不在本次提交里，由改它们的人各自提交。发布构建在同一快照上按 build.rs 的默认构建号重编过一次，原因见已知问题。
+- **已知问题**：
+  - 回落只在根 21485/3104 那两张面上量过；凡是 `NotManifold` 的旧式 POHE 面都会走这条回落，别的形状没有逐个对过 RVM。
+  - 外环首尾重复点的面，每张会多一条「多面体面 N 外环不足 3 个有效顶点，跳过」说明（原有行为）。
+  - 部署面板只认 build.rs 默认格式的构建号（`<版本>+g<提交 12 位>.<时间>[.dirty]`）。`New-LocalRelease.ps1` 新编时打的 `<版本>+release.<时间戳>.g<提交>`，面板「对比本地包」显示「未识别版本号」、服务端路径对比显示「未知版本」；后端自报不受影响。发版脚本已改用前一种，见下一节。
+  - 后端正忙时，面板单独升级后端（没勾「若忙则强制停止」）先停了 rs-server 与前端，到停后端才报忙，再把两者拉起来——两者白停一次。面板代理已改成先问忙不忙、忙就一个服务都不停（见下文「部署面板：后端正忙时单独升级、回滚…」），换上重编的代理后不再这样；忙时要升级仍得勾「若忙则强制停止」。
+
+### 发版、补丁脚本：新编后端的默认构建号改成部署面板认得的形状（不在后端程序里）
+
+- **为什么**：部署面板的网页（`extractExeMetaFromChunk`）与代理（`svc_upgrade.rs` 的 `extract_backend_build_id`）只从二进制里认 `<版本>+g<提交>.<数字>[.dirty]`。`scripts/New-LocalRelease.ps1` 新编时打的是 `<版本>+release.<UTC 时间戳>.g<提交>[.dirty]`，面板「对比本地包」显示「未识别版本号」，路径对比与升级后的线上版本显示「未知版本」。0.1.49 头一次照这个格式编就撞上了，重编了一次。补丁脚本 `scripts/New-AiosDatabasePatch.ps1` 自己编新版时打的 `<版本>+patch.<UTC 时间戳>` 也一样：打完补丁的后端在面板上是「未知版本」。
+- **改**：默认构建号改成与 build.rs 缺省同形的 `<版本>+g<提交 12 位>.<构建 Unix 秒>[.dirty]`，秒数就是传给 cargo 的 `AIOS_BUILD_EPOCH`；ZIP 文件名、PDB 归档目录、`release.json` 跟着用它，同一 Cargo 版本的后续包仍不会覆盖前一份。显式 `-BuildId` 或 `-SkipBuild` 沿用的构建号不是这个形状时，出包前给一条告警。补丁脚本自己编新版（不给 `-NewExe`）时也改成这个形状，同样把秒数作 `AIOS_BUILD_EPOCH` 传给 cargo；新版 EXE 自报的构建号（显式 `-BuildId` 或 `-NewExe` 给的现成 EXE）不是这个形状时告警。补丁文件名照旧取两边 EXE 自报的构建号。
+- **验证**：
+  - 发版脚本：从脚本里原样取出构建号那一段，在 Windows PowerShell 5.1 与 PowerShell 7.6.1 下各跑五种情形（默认、显式旧式、显式新式、`-SkipBuild` 沿用旧式 / 新式的真 EXE），生成的构建号与告警都符合预期，两边解析 0 错误；再拿面板网页源码里那条正则核对，新式全中、旧式全不中。没有整趟跑出包。
+  - 补丁脚本：生成构建号的函数从脚本里原样取出，在 5.1 与 7.6.1 下各跑一遍——本仓的默认构建号与 `git` 现状逐字相符、面板网页的正则认得；临时仓里干净时不带 `.dirty`，只多未跟踪文件也不带，改了已跟踪文件才带；不在 git 仓里报错。告警判断对旧式 `+patch.`、`+release.`、只有版本号三种都告警，对新式不告警。再拿两个真 EXE 当上一版和新版，把整个脚本跑到「两边 SHA-256 相同」那一步停下：`+release.` 那份告警，`+g` 那份不告警。没有真编一次补丁。
+- **没改**：当时部署面板本身仍只认这一种形状，已经按旧格式编出去的程序在面板上照旧是「未知版本」。后来面板也改成不挑形状，见下文「部署面板：认得旧发版、补丁脚本编出的后端构建号」。
+
+### 部署面板：后端正忙时单独升级、回滚，一个服务都不停就拒绝；被拒记退出码 6 和忙的原因（不在后端程序里）
+
+- **为什么**：单独升级或回滚后端（以及以后端为上游的数据库）时，代理先停前端、rs-server，到停后端那一步才问后端忙不忙；忙就报错，再把两者拉起来。YCYK 任务 26（没勾「若忙则强制停止」）19:36:10 停前端、19:36:17 停 rs-server、19:36:27 才报「✗ 后端正在忙：队列里排着、还没跑：库 5101（model_only，design）」，前端白停约 38 秒、rs-server 约 21 秒，升级一步没做。回滚更糟：停后端被拒就直接返回，前端、rs-server 留在停着。被拒的任务记成 `done`、退出码 1，`busy_reasons` 是空的，忙的原因只在 message 里。
+- **改**（代理 `tools/deploy-dash/deploy-agent/src/svc_upgrade.rs`、`jobs.rs`、`server.rs`，协议 `deploy-dash-proto/src/jobs.rs`）：
+  - 要停的服务里有后端、又没勾「若忙则强制停止」时，第一步先问本套在跑的后端忙不忙（和停后端那一步同样的问法，认领只读不落盘）；忙或问不到就一个服务都不停、直接拒绝。勾了强制照旧。停后端那一步自己的检查保留（问完到真去停后端之间要先停上游，后端可能又接了活）。
+  - 回滚中途停服务失败时，和升级一样把已经停了的上游按反序拉起来。
+  - 因后端忙被拒的单服务升级、回滚，和「全部停止」被拒一样记退出码 6，忙的原因写进 `busy_reasons`（任务详情显示「没收下的原因」）；状态仍是 `done`（协议里失败 = `done` + 非 0 退出码），HTTP 仍回 400。
+- **验证**（cargo 一律经构建锁、`--offline`）：
+  - `cargo test -p deploy-agent` 全过：库 195 过 / 1 忽略、http_api 34、upgrade_api 24。新单测两条：用假 stack.ps1 跑后端忙、后端没应答、勾了强制、不停后端的升级、回滚时后端停不下来；本机升级被拒在任务记录里和「全部停止」被拒一个样。
+  - AMS 那套（8601 临时换上新编的代理）：库 7997 排着时不勾强制升级后端，3 秒被拒「后端正在忙，一个服务都没停：队列里排着、还没跑：库 7997（model_only，design）…」，4 个服务的进程号和启动时间都没变，任务记录是「失败 · 退出码 6」、`busy_reasons` 就是这条队列项（任务 16）。7997 跑完、队列空了再点，2.6 秒问完，照常停前端、rs-server、后端 → 备份 → 替换 → 后端 5 秒起好 → 上游恢复，54 秒完成（任务 17；暂存的是和现装一样的 0.1.49，回滚备份槽事后还原成 0.1.48）。
+- **没改**：问过不忙、停上游的那几秒里后端又忙起来，仍由停后端那一步原有的检查拦下，和以前一样把上游拉回来、记退出码 1。没有加 `failed` 状态：加它得同时改协议、代理和网页。代理要重编、换上才生效：YCYK（8600）和 AMS（8601）上跑的还是旧代理。
+
+### 部署面板：日志级别先认行里写明的，说明文字里的「失败」和零计数不再算错误（不在后端程序里）
+
+- **为什么**：部署面板给日志行定级别是按字样猜的：行里有「失败」「错误」「ERROR」就算错误，零计数只认 `失败根=0` 这种连写。AMS 验收那套（0.1.49）的后端日志 23384 行里有 1908 行因此标成错误，逐类看过没有一行真出错：后端启动打点（`[startup] stage=… event=begin`）里写着失败了怎么办的 18 行，「分组重生成 N 个根完成（成功 N / 失败 0，…）」1876 行，「模型生成完成 … 失败=0（耗时 …）」7 行，「[设备派生量] … / 失败 0 / …」7 行——生成一次模型，日志页点「错误」就堆出上千行假错误，真错误反倒找不到。数据库日志里写明 `INFO` 的「Setting storage engine log level: warn」被标成警告。单服务升级、回滚、整包升级写进「任务」日志的行一律记成普通，「✗ 后端正在忙…」这种失败行也是。规则还有两份（面板 `events::guess_level`、代理 `LogLevel::guess`），已经对不上：代理那份不认零计数。
+- **改**：规则只留一份，在 `tools/deploy-dash/deploy-dash-proto/src/level.rs`：代理的 `LogLevel::guess` 调它，面板的 `events::guess_level` 用 `#[path]` 引同一个文件（不带代理编的面板也用它）。先看行首写明的级别，照写的算：前四个词里第一个不像时间戳的词是级别名，如 tracing 的 `2026-… INFO …`、`[WARN]`、nginx 的 `[notice]`；再看是不是后端启动打点 `[startup] stage=… event=begin|done|skip`，是就算普通（后端本来就用 `log::info!` 打）；然后带「✗」的算错误；最后才按原来的字样猜，字样后面跟着零计数的不算：`失败 0`、`失败=0（耗时…）`、`errors=0`、`告警=0:` 都认，`失败根=2`、`失败 1`、`0x80004005` 不算零。升级、回滚写进「任务」日志和代理日志的行也按这套规则定级别（原来写死普通）。
+- **验证**（cargo 一律经构建锁、`--offline`）：拿 AMS 那套的全部日志，用临时小程序把每行分别过新规则和改前面板那份，比两边的数：后端 9 个文件 23384 行，错误 1908 → 0，警告 26 → 24（少的两行是「告警=0:」）；数据库 194 行，警告 18 → 13（少的 5 行就是那条写明 INFO 的）；rs-server 379 行里 9 行错误不变（行里本来就写着 ERROR）；stack 日志 263 行不变；任务日志 304 行只有「[升级 后端] 1/4 ✗ 后端正在忙…」一行由普通变成错误。新单测 4 条；`cargo test -p deploy-dash-proto -p deploy-agent -p deploy-dash` 全过（协议 34、代理 255、面板 334，忽略 3），不带代理的面板（`--no-default-features`）`cargo check` 通过。
+- **没改**：仍然是猜的：没写明级别、也没有这些字样的真错误照旧算普通。「批次完成 告警=1」这类只给个数、不说告警什么的行照旧算警告。网页不用改，它只显示代理给的级别；代理、面板要重编、换上才生效。
+
+### 部署面板：单服务升级、回滚的弹窗边做边出步骤（不在后端程序里）
+
+- **为什么**：单独升级、回滚一个服务时，网页等升级接口返回（升级后端 40 秒上下）才把全部步骤一次贴进弹窗，每行标的是贴上去那一刻，时间都一样；这段时间弹窗里只有一行「步骤 2/2：执行服务端升级…」或「开始回滚…」，卡住了看不出卡在哪一步。被拒或失败时接口只回一句错误，前面做到哪一步看不到。代理其实是边做边把每一步写进这个任务的输出的（任务记录里各步时间都对），只是弹窗没去读。
+- **改**（只改网页 `tools/deploy-dash/web/build/g3-upgrade-exec.js`、`h-upgrade-progress.js`，重新生成 `deploy-agent/src/dashboard.html`）：发出升级、回滚请求的同时，每秒找代理为它开的任务（`note` 是 `svc_upgrade` / `svc_rollback`、编号比发请求前最新的任务大），读它的输出，新行马上贴进弹窗，时刻用代理记下的；请求返回后再读一遍补齐，失败时也先贴出已经做过的步骤再报错。进度条按「[升级 后端] 2/4 …」这类步骤行走到第几步，文字换成当前这一步。找不到任务（老代理、列不出任务）时照旧贴返回里的 `logs`，跟到一半的只补后面没贴的。
+- **验证**：临时脚本用假接口跑 5 种情形（逐行到、最后几行和返回同时到、后端忙被拒、老代理的任务没有 `note`、列任务 404），贴的行数、顺序、不重复都对。AMS 那套（8601 临时换上新编的面板，测完换回原来的）：一键启动后在弹窗里单独升级后端（暂存的是和现装一样的 0.1.49），点确定后 1 秒内出「1/4 要停后端：先问它忙不忙」，之后停前端、停 rs-server、停后端、备份、写入、启动后端、恢复 rs-server 和前端依次出来，时刻从 20:48:54 到 20:49:32，39 秒完成；弹窗 22 行 = 网页自己的 2 行 + 任务输出 20 行，没有重复。再回滚一次，45 秒，18 行 = 1 + 17，同样边做边出。测完全部停止，回滚备份槽和 `release.json` 换回测试前的。`node tools/deploy-dash/web/build/build.js --check` 通过。
+- **没改**：整包升级、整包回滚还是只等任务结束（在 AMS 上没法实测，没动）。代理跑 stack.ps1 的输出仍是一次调用结束后成批写进任务（如「已起：进程…」「✓ 后端 起好了」），所以「4/4 启动 后端 并等待健康检查」这一行会停 8～9 秒才有下一行。
+
+### 部署面板：置灰的按钮点了就说为什么；「对比本地包」摘要跟着升级、回滚变；升级、回滚的提示用中文服务名（不在后端程序里）
+
+- **为什么**：AMS 验收记下的三处小毛病。
+  - 置灰的按钮用 `aria-disabled` 停用（好让人停上去看原因），全页一个捕获阶段的点击处理把点击吞掉；原因写在悬停提示里，要停 0.35 秒才出，按下鼠标又收起。真实服务（stack）模式下运行中服务的「重启」就是这样：点了没有任何反应，`restartSingleService` 里给的提示也到不了。
+  - 「对比本地包」那行摘要是对比时写死的一句（「已识别 3 个服务：1 个有版本变化…」），升级、回滚之后不改，仍是升级前的结论。
+  - 单服务升级、回滚、暂存的确认框、进度和日志写的是服务代号：「推送并升级 backend？」「回滚 backend？」「升级完成: backend」，参数写成「force=false, auto_start=true」；服务列表里叫「后端」。
+- **改**（只改网页 `tools/deploy-dash/web/build/` 下 `c0-servers.js`、`c1-core.js`、`f-svc.js`、`g2-upgrade-cmp.js`、`g3-upgrade-exec.js`，重新生成 `deploy-agent/src/dashboard.html`）：
+  - 点置灰的按钮仍不执行，但马上把它的提示亮在按钮旁（`Tip.now`），全页置灰的按钮、菜单项都算。
+  - 「对比本地包」记下包里认出的各服务候选（`pkgCmpArts`），每次重新读到线上版本（升级、回滚、清空暂存之后都会读）就拿候选和线上重新比一遍、改写摘要：都一致写「已识别 N 个服务：都和线上一致」；有变化的服务若候选已经推送用掉、又没有暂存（如升级后又回滚），不再说「即可推送」，改说「要推送请重新「对比本地包」」。切换服务器或重新对比时清掉；有它时「对比服务器」的摘要让位（和原来有本地候选时一样）。
+  - 确认框、进度和日志里的服务名改用服务列表里的中文名（`upSvcName`；状态还没到时用版本列表里的），参数写成弹窗里两个勾选框的名字：「（替换后启动并校验：是，若忙则强制停止：否）」。
+- **验证**：
+  - 临时脚本拿假状态跑摘要和服务名 9 种情形（没对比过、刚对比、暂存后、升级后、回滚后、版本没读到；状态里有中文名、只在版本列表里、都没有），全对。
+  - AMS 那套（8601 临时换上新编的面板，测完换回原来的）：服务停着时点置灰的「全部停止…」「打开网页」，按钮上方马上出「已经都停了」「前端没在跑」；一键启动（39 秒）后点后端那行置灰的「重启」，马上出「当前后端（真实服务（stack））不支持单独停止或重启运行中的服务，请使用「全部停止…」」，没弹确认、没起任务。
+  - 同一套：拿末尾多 16 字节的 0.1.49 后端副本当本地包（版本号不变，免得整库重生成），对比 3 秒，摘要「已识别 1 个服务：1 个有版本变化（点击服务行标签或“版本推送”即可推送）」。从服务器路径暂存这份后升级后端：确认框「推送并升级 后端？」，日志「步骤 2/2：执行服务端升级 后端（替换后启动并校验：是，若忙则强制停止：否）…」…「升级完成：后端」，49 秒，摘要变成「已识别 1 个服务：都和线上一致」。再回滚：确认框「回滚 后端？」，进度「后端 回滚完成」，49 秒，摘要变成「已识别 1 个服务：1 个有版本变化（要推送请重新「对比本地包」）」。随后全部停止（18 秒）；回滚备份槽换回 0.1.48，`release.json` 与测试前一致，副本已删。
+  - `node tools/deploy-dash/web/build/build.js --check` 通过。
+- **没改**：置灰的按钮还是 `aria-disabled`（停上去仍能看原因），没有换成真正的 `disabled`。本地候选推送用掉后服务行上不再挂候选（原有行为），回滚后要再推这一版得重新对比。整包升级、整包回滚的提示文字没有逐条核对。
+
+### 部署面板：服务日志每 0.5 秒读一次，起服务时每行的时刻和写下的对得上；面板启动时补读的旧日志不再盖成同一个时刻（不在后端程序里）
+
+- **为什么**：数据库、后端、rs-server、前端的输出行自己不带时间，面板给每行盖的是读到它的时刻。读日志放在状态轮询的最后，前面要问各服务的健康检查和后端任务队列；后端起来的那十几秒里这些请求要等超时，一轮拖到 5～10 秒，这期间写下的行盖成同一个时刻。AMS 验收时后端一次启动的几百行都是 18:39:43.976，看不出各阶段的先后和耗时。面板（代理）重启时从每个日志文件末尾补读 64 KiB 旧日志，也全盖成启动那一刻（AMS 上一下 272 行都是 21:10:15.821）。
+- **改**：
+  - `tools/deploy-dash/deploy-dash/src/data/stack.rs`：读服务日志挪出状态轮询，单独一条线程每 0.5 秒读一次（`LogTailer` / `logs_loop`），新行盖读到的时刻；面板启动后头一遍补读的旧日志时间留空，之后才出现的文件（服务起了、重起了）从头读、盖读到的时刻。
+  - `tools/deploy-dash/deploy-agent/src/server.rs` 的 `push_log`：服务日志里时间空着的行不再补成「现在」（任务、stack、代理自己的日志照旧补）。
+  - 网页不用改：时间空着就不显示；「全部」视图按时间排序，这些行排在最前。
+- **验证**（cargo 一律经构建锁、`--offline`）：
+  - AMS 那套，一键启动时每 0.2 秒采样后端日志文件的大小，对照面板给后端行盖的时刻。后端是一行行写的，没有攒着整批写。
+  - 改前（原来的代理，任务 26）：后端 21:19:28 起，盖的时刻是 29.283、30.310、34.454、39.653、44.753……一轮 4～5 秒。
+  - 改后（8601 临时换上新编的代理，测完换回原来的；任务 27 全部停止、任务 28 一键启动）：后端 21:32:13 起，盖的时刻是 13.413、14.927、16.436、17.943、18.445、18.949、25.485、26.994、30.013、30.515，每批都在文件变大后 0.5 秒内。其中 18.445 那批 126 行，是后端 0.4 秒里写出来的（文件 7.7 KB → 23.5 KB）。
+  - 换上新代理时补读的后端 296 行、数据库 35 行时间都空着。网页上这些行没有时间，之后的行从「21:31:15.066」「21:32:13.413」起有时间。
+  - 新单测 1 条（补读不盖时间、新行盖读到的时刻、没写完的半行留到下次、服务重起后新文件从头读）。`cargo test -p deploy-dash --bin deploy-dash-agent` 156 过、忽略 1；`cargo test -p deploy-agent` 全过（库 213、忽略 1，http_api 34，sites_api 5，upgrade_api 24）。
+  - 测完全部停止（任务 29），AMS 回到测试前的停着的状态。
+- **没改**：
+  - 时刻仍是面板读到的时刻，不是服务写下的时刻，最多晚 0.5 秒左右；后端在半秒内写出的几百行照样是同一个时刻。要准到毫秒，得服务自己在每行带时间（后端的输出是 `println!`，没带）。
+  - 「批次 … 告警=1」只给个数、不说告警什么，根子在后端，本节没动。
+  - 代理和不带代理的面板都要重编、换上才生效。
+
+### 部署面板：认得旧发版、补丁脚本编出的后端构建号（不在后端程序里）
+
+- **为什么**：面板从后端 EXE 里读版本，读的是紧挨在 `e3d_model_build_id` 前面的构建号，网页（`extractExeMetaFromChunk`）和代理（`svc_upgrade.rs` 的 `extract_backend_build_id`）都只认 `+g…` 一种形状。发版、补丁脚本的默认构建号已经改成这个形状（见上文「发版、补丁脚本…」），可之前编出去的 `+release.<UTC 时间>.g<提交>[.dirty]`、`+patch.<UTC 时间>` 还在用：「对比本地包」显示「未识别版本号」，路径对比、暂存、升级后的线上版本是「未知版本」，升级日志是「准备从暂存版本  (e61bc35e)」。
+- **改**：
+  - 两处都改成认 `<版本>+<构建元数据>`，不挑元数据的形状（点分的若干段字母、数字、`-`，段不能空）。代理从构建号末尾往回认，版本只取最后三段；提交号取元数据里 `g` 打头、后面 7～40 位小写十六进制的那一段，`+patch.` 没有提交号就空着。
+  - 服务列表版本一格里，`release.<时间>.g<提交>[.dirty]` 和新式一样收成 `g<提交前 7 位>[·dirty]`（`compactServiceBuildTag`）。
+- **验证**（AMS 那套，拿 `incoming\` 下留着的两份 0.1.49 后端：头一次按旧发版脚本编的 e61bc35e、重编的 6dda1df9）：
+  - 网页：用「对比本地包」同一段代码（`analyzeLocalSingleFile`，按 2 MB 一块读整个 242 MB 的 EXE）分别跑改前、改后的源码。e61bc35e 改前是「未识别版本号」、构建号空；改后是 `0.1.49`、`0.1.49+release.20261119105018.g8df956e00cee.dirty`。6dda1df9 前后都是 `0.1.49+g8df956e00cee.1795086598.dirty`。
+  - 代理：8601 上对后端做路径对比（只对比不暂存）。原来的代理对 e61bc35e 给「检测到版本变化：0.1.49+g8df956e00cee.1795086598.dirty (6dda1df9) → 未知版本 (e61bc35e)」，候选的版本、构建号、提交号都空；临时换上重编的代理后，候选是 `0.1.49`、`0.1.49+release.20261119105018.g8df956e00cee.dirty`、提交 `8df956e00cee`，摘要里「未知版本」换成了这个构建号；对 6dda1df9 前后都是「已是最新」。代理发出的网页里是新的识别代码。测完 8601 换回原来的代理。
+  - 单测：代理新 1 条（五种认：新式、`+release.`、`+patch.`、隔 NUL、版本前面粘着数字；四种不认：没有 `+`、版本不到三段、元数据有空段、元数据空），网页新 2 条。`cargo test -p deploy-agent` 全过（库 214、忽略 1，http_api 34，sites_api 5，upgrade_api 24），`tests/web-unit.js` 全过，`build.js --write` 检查通过。
+- **没改**：
+  - 暂存、备份时已经写进 `staged.json`、`backup.json` 的「未知版本」不会自己变（这两处读的是当时记下的，不重新扫）；重新暂存一次、下一次升级再备份时才是新认出的。线上版本和路径对比每次重新扫，换上就对。
+  - 代理和不带代理的面板都要重编、换上才生效。
+
+## 0.1.48 — 2026-11-19
+
+### 节点入库（Spec 041）：生成预检多「数据」一块、新接口把节点所属库排进入库队列、队列暂停时只放行节点带出的库；站点房间开关 room_enabled
+
+- **为什么**：节点上「生成模型」只看模型面，库里有没有这个节点的数据没人管——节点在 E3D 里存在、库里却还没有它那一行时，生成要么空跑要么报错。另一方面，工程里有站点根本没有房间（纯土建、纯场地），却照样建常驻房间模型、启动还要等它，白付一份开销。
+- **改**：
+  - **041 P1**：生成预检多「数据」一块（库里有没有这个节点的数据、入队前检查的只读预演）。开关缺省关。规格、计划、任务清单与 ADR-103 一并入库。
+  - **041 P2**：新接口 `POST /api/v1/node/data-ingest`——人确认后把节点所属库排进入库队列，与人工执行同一份扫描入队，只在几处分叉。
+  - **041 P3**：队列暂停时只放行节点带出的库（队列行注记节点来源），`/health` 加 `node_generate_ingest` 块。
+  - **站点房间开关 `room_enabled`**：工程里没有房间的站点写 `false`，不建常驻房间模型、启动不等房间。
+  - **重挂轮健康闸**（`9ea67c27f`）：放行前对一遍监控清单，清单里缺的库目录不再被挡在外面。
+- **验证**：见各提交与 `docs/specs` 下 041 的验收记录。
+
+### MBD 管道尺寸标注求解的一批修正（并入本版）
+
+- 楼板的 `rooms` 只留归这块板的房间（#125，决定 #3 选 B，D-CIVIL-017）。
+- 求解器已点名「设备基准点离本体太远」时服务端不再补自己那条，阈值 5 m → 1 m（#121 / #122）。
+- EM4 支架按名字一个附件都找不到时，退到吊挂件 HREF 指着的附件（票 28）。
+- 土建楼板旁、建筑楼板旁的墙照 PML 不收 `/MDS` 站点与没有 SITE 的墙（票 32 两部分）。
+- 没有截面的墙被直接打开时照 PML 不标，回空包与一条说明。
+- 没有 SPRE 的 STWALL（E3D 里没有实体）不参与找墙，也不算板上的墙。
+- 焊口号 UDA `:ZD_WLDN` 也给 ATTA 与 KD 管件（PCOM）读，不只 WELD。
+- 管道交给求解器的 Head / Tail 折进世界系（原先是 BRAN 属主系的原值）。
+- 管道 WELD 的 DTXR 沿目录链读（SPRE → SPCO.DETA → SDTE.RTEX），不再按属性名读伪属性。
+- 空支管回 200 的空包而不是 422；空的支架数据包只留一条「为什么空」（plant3d-web#103）。
+- 设备原点离自身几何超过 5 m 时，在数据包里点名（warning 写明距离，图元不动）。
+
+### 部署面板与代理 0.1.4（不在后端程序里，随同一个离线包发）
+
+- 房间开关：设置页「后端 → 房间」可开关房间、改房间名称关键字；「创建站点」可勾本站点有没有房间。
+- 房间清单：网页「房间」页、`GET /v1/rooms`、各数据来源（Spec 038 P5 收尾）。
+- 重新初始化房间模型的面板部分：房间卡片显示阶段、回执与下一步，任务按回执判成败（Spec 036）。
+- 单服务升级弹窗三处修正：回滚后线上版本跟着状态刷新、本地文件时间按本机时区显示、rs-server 认提交号。
+- 单服务升级认 rs-server 版本标记，`release.json` 不留旧版本号，日志去掉 CLIXML。
+- 免令牌模式下写操作被拒（401）时给出提示；升级拉起的新代理不再继承 `--no-auth`。
+
+## 0.1.47 — 2026-11-18
+
+### 「重新初始化房间模型」改成先清干净、全部重新生成、再逐库重算：有回执，被打断后启动时补齐，期间不接生成任务（Spec 036 / ADR-101）
+
+- **为什么**：「重新初始化房间模型」（`POST /api/v1/rooms/rebuild`）原来是先建模型、再清库、再逐库重算，而「建模型」只要设计文件版本没变就逐层读缓存（进程内分组缓存、盘上 `<meshes_dir>/room-input-cache` 里的分组与面板几何工件、进程内网格缓存），一块面板也不重新生成——缓存里的条目一旦是错的，重新初始化和重启都纠正不了；清的也只有库里三张表、对齐代号和更新记录，盘上与进程内的缓存不清。做完没有回执：清了多少、生成了多少、哪些库没算成都看不到，0 间房照样显示「已就绪」。
+- **改**：
+  - 顺序改成先清、再全部重新生成、后逐库重算（`handlers::run_rooms_rebuild`；回执与启动补齐在新文件 `src/fast_model/room_reinit.rs`，装载策略在新文件 `src/fast_model/room_load.rs`）：占门并开回执（此刻回 202）→ 读库内三路清单来源 → 清盘上的房间输入缓存 → 库内清理（一笔事务）→ 作废进程内的房间缓存 → 不读任何缓存、从设计库文件把全部房间与面板重新生成并装上新模型 → 回填面板锚点 → 按五路并集定逐库清单 → 逐 dbnum 整库重算 → 全部库成功才写房间更新记录 → 回执收尾落库。装载仍走与启动同一条 `rebuild_resident_model`，只多带装载策略 `RoomLoadPolicy::Regenerate`（进程内分组缓存、盘上分组工件、面板的两种几何工件一律不读，生成之后照旧写回）；启动与任务开工前对齐用 `Reuse`，行为不变。房间的认定规则不变。
+  - 清理三处。库里（一笔事务，`handlers::clear_room_rebuild_edges_on`）：`room_relate` / `room_panel_relate` / `room_panel_anchor` 整表清空，`dbnum_watermark` 的 `model_room_generation` 与 `model_room_stray_generations`，`room_build:main` 的 `room_update_record` / `room_updated_at` 与遗留字段 `resident_reference`。盘上：`<meshes_dir>/room-input-cache` 里的全部条目（逐项删除并计数，目录留着，遇到链接只删链接）。进程内：分组缓存、已装上的房间模型与面板网格缓存、停放的反查链、面板锚点同步代号、更新记录与水位的镜像。不碰构件模型行、空间树、与构件模型共用的 `.mesh` 文件、队列与水位里和房间无关的字段。
+  - 回执：`/api/v1/health` 的 `room_build.reinit`（落库在 `room_build:main.reinit_receipt`）——清理之前三张表各多少行、多少个库带着对齐代号、删了多少个缓存文件；重新生成扫了几个库、候选 → 关键字命中 → 合规三个数、多少间房多少块面板；逐库重算的清单、成败与写入的关系数。进度看 `room_build.resident.progress`，阶段 `clear` → `source-snapshot` → `panel-generate` → `mesh-warm` → `edge-recompute`。202 只表示受理，回执 `state = succeeded` 才是整套做成；0 间房不算失败，回执的 `generate` 段与 `resident.funnel` / `resident.rule` 说得出为什么是 0。
+  - 失败语义（ADR-101）：库内清理那笔事务的提交是不可回头点。提交之前失败（清单来源有一路读不出来、盘上缓存有一项删不掉、清理事务没成）——中止，库与旧模型原样；提交之后失败——不回滚、也不拿旧数据顶上，回执点名原因，修好后再触发一次。
+  - 启动补齐：清理已提交而没有成功收尾的那一趟（进程被杀或中途失败），下一次启动在房间检查的第一步接着做完（任务行 `trigger = startup_full_init`），做成后回执改记 `completed_at_startup`。没有欠账回执时启动行为与之前相同。
+  - 期间独占：从占门到逐库重算结束（启动补齐在跑时同样），再次触发、同步生成 `POST /api/v1/model/generate`（含旧名 `/api/v1/model/ensure` 与按分组生成）、整库的两条异步入口 `POST /api/v1/dbnums/{dbnum}/model/rebuild` 与 `POST /api/v1/dbnums/{dbnum}/model/ensure` 都回 409 `updating`、不建任务，`message` 以 `RESIDENT_MODEL_UPDATING: ` 打头并带当前阶段与进度。此前生成的门只看常驻状态，逐库重算阶段不拦；整库两条入口不看「有一趟在做」（`Memory` 路由在建模型的几个阶段回 500 `internal`，逐库重算阶段照常受理）。
+  - 文档：`docs/specs/web-service-api.md` §4.1 / §4.5 / §4.5.1A / §4.5.1B / §4.7.3，ADR-101，`CONTEXT.md`。
+- **配套**（不在后端程序里，随同一个离线包发）：部署面板与代理 0.1.2——房间卡片显示阶段与进度、回执、0 间房时的漏斗与规则、失败或被中断时的下一步，「重新初始化」任务按这一趟的回执判成败，期间「生成所选库的模型」置灰、代理也不接生成请求；桌面面板另修两处显示——做成之后右上角的提示原来标题是「重新初始化房间模型没完成」、正文末尾带「（退出码 0）」，改为按成功提示，失败或被中断时不再带退出码；「生成模型」抽屉里的门禁提示太长时不换行、右边被截掉，改为自动换行。`scripts/stack/stack.ps1` 0.5.0——`rooms-rebuild` 按回执判成败、报阶段与结果。`python/aios_client.py` 的 `EXPECTED_SERVER_VERSION` 同步 0.1.47。
+- **升级时会看到的**：升到这一版后第一次启动，已经生成过模型的库（盖过模型水位的）各整库重新生成一遍（日志 `reason=model_generator_changed`）——生成器指纹里有本仓版本号（`fast_model::generator_identity`），每次升版本号都如此，不是这一版新加的行为。期间服务照常应答，房间模型不等它（实测启动后 30 秒内就绪），`/api/v1/health` 的 `initialization.model_ready` 要等它做完才为真。本机样例（两个库、7,726 个生成根）发布构建实测：从开工到两个库都收尾 203.4 秒——7997 库 6,772 个根 182.0 秒（其中生成 90.6 秒），8000 库 954 个根 21.2 秒，都是 0 失败；启动日志记的启动总耗时 3 分 36.8 秒。
+- **验证**（明细在 `docs/evidence/2026-11-18-spec036-room-reinit.md`，出包、升级试验与桌面点测在 §10；cargo 一律经构建锁、`--offline`，编的是当时的工作树——本功能加上别人在途未提交的改动）：
+  - 后端：发布构建通过；库单测 3,605 条，3,433 通过 / 1 失败 / 171 忽略——失败的是 `fast_model::root_attribute_backfill::tests::missing_probe_reports_rows_absent_from_pe`，在别人在途的回填改动里，升版本号之前就是这样，不是本功能。
+  - 部署面板与代理：`cargo test` 509 通过 / 0 失败 / 2 忽略；两个可执行文件的发布构建通过；网页单测 286 条全过，`dashboard.html` 与拼装结果逐字节一致。
+  - `stack.ps1` 脚本测试在 PowerShell 7.6.1 与 Windows PowerShell 5.1 下各 117 通过 / 0 失败 / 3 跳过；Python 客户端离线测试 19 条全过。
+  - 隔离环境端到端（29 个设计库、215 间房、230 块面板，有模型的库 2 个；开发构建）：正常各趟、失败注入、清理提交后杀进程再启动补齐、期间互斥，逐阶段的记录在 §4 – §9。
+  - 离线包 `plant3d-web-offline-v0.2.11-backend-v0.1.47-20261118-r4`（发布构建）在一套 0.1.46 的隔离环境上解压覆盖升级：数据、配置、运行目录原样保留，后端起来后自报 0.1.47。随后重新初始化四趟（桌面面板触发两趟、`stack.ps1 rooms-rebuild` 一趟、直接调接口一趟）都做成：215 间房、230 块面板全部重新生成，29 个库逐库重算全部成功，用时 30.0 – 35.1 秒；进行中再触发回 409 `updating`，桌面面板的「生成模型」抽屉同时给出门禁提示、做完自动撤掉；做成后桌面面板弹的是成功提示。
+- **已知问题**：
+  - 清理提交之后、补齐之前，房间数据是缺的（设计如此）：失败或被中断后要再触发一次，或等后端重启时自动补齐。
+  - 不读缓存之后，装上房间模型这一步从几十毫秒变成几秒（发布构建实测：读缓存 57 毫秒，不读缓存 3.6 – 4.4 秒，升级后的第一趟 7.2 秒）；整趟仍以逐库重算为主，随有模型的库的生成根数增长。本机样例（29 个设计库、215 间房、230 块面板，有模型的库 2 个、共 7,726 个生成根）发布构建四趟实测 30.0 – 35.1 秒；开发构建慢得多，当天各趟在 143 – 185 秒之间。
+  - 触发之前已经受理、还在跑的整库任务不会被停：逐库重算在那个库上等它结束再整库重写，这一趟相应变长。
+  - 不在重新初始化期间、只是房间模型还在装载（例如刚启动）时，进程内的整库生成入口回的是 500 `internal` 而不是 409——原有行为，本版没有改。
+
+## 0.1.46 — 2026-11-17
+
+### 房间重建清边后的补算面收全（五路并集）、空根清单不再盖章、Meta 库不再判房间欠账；窗口规划与房间收组换缓存/并行读
+
+- **为什么**：「重新初始化房间模型」（`POST /api/v1/rooms/rebuild`）清边是全表删除（三张房间表整表清空），补算却只按 MDB 声明的设计库号（`expected_dbnums`）走。副本库、只经读透注册过的库、别的会话生成过模型的库，边被删掉之后再没人补——`/health.room_build.alignment_debt.owed_outside_scope` 里长期挂着，而清扫器只补 `owed_in_scope`。同一现场还有两个次生问题：库上有模型行却折不出根清单时旧实现把空清单当算齐、盖了「已对齐」章，边永久消失；17 个 Meta 库（SYST/DICT/COMM/MISC/GLB/GLOB）没有模型半边，却长期占满 `owed_outside_scope`，把真正欠账的设计库淹掉。
+- **改**：
+  - `room_recompute::room_rebuild_targets`（新）：逐库重算清单改为五路并集——`expected_dbnums`（MDB 声明）∪ `resident_room_dbnums`（常驻含房）∪ `registered`（`dbnum_watermark` 注册水位）∪ `model_row_dbnums`（`inst_relate` / `tubi_relate` 有行）∪ `previous_record_dbnums`（上一笔 `room_update_record`）。Meta 库在 `registered` 这一路被剔掉，判据与 `batch_worker::room_half_applies` 同源。不看 `watch_scope`，与 `startup_full_init_targets` 同一口径。
+  - `evaluate_alignment_debt`：Meta 库跳过欠账判定（`DataPhase::of_db_type == Meta`），`owed_dbnums` / `owed_outside_scope` 不再被它们占满。
+  - `model_coverage`：`model_coverage_current` 先按水位登记的 `db_type` 判 Meta 早退，再碰 `latest_source_version`——顺序反了 Meta 库的源文件解析先炸（`watch_dbnums` 收窄到 SYST 时模型就绪门永不过）。
+  - 窗口规划：`scan_index_cached`（进程内索引缓存，键 = canonical 路径 + 文件戳 + sesno，6 格）与 `enumerate_from_seeds`；init 枚举出的根集顺手写进窗口规划的根集缓存，首个数据窗 `roots_S` 直接命中；上一窗 `index_T` 当本窗 `index_S` 复用。冻结源加进程内缓存版（按稳定文件身份 + 长度 + mtime 盖戳）。
+  - 房间收组：`room_groups_from_set` 并行读版（每 worker 自开同会话 `DbSet`，索引外成员回落共享 `set`）与 `room_groups_from_file_bounded` 有界收组（`noun_hash` 挑候选 + 成员图 ≤ `panel_depth` 层 BFS，7997 读集从 ~17 万全文件元素缩到候选锥）。小库仍走串行，元素数低于阈值不开并行分段。
+  - 面板工件子树内容签名：DFS 收子树后按每 refno 的 `(page_no, offset_words)` 定序摘要——位置即 E3D 逐元素版本戳；读面越出子树的根不给签名，退回版本键。
+  - 核心 C2/C3 一致性矩阵用例（`docs/specs/core3d-partial-update-test-cases.md`）落进 `model_update_plan`、`helper`、`batch_queue`、`increment_pipeline` 的测试模块。
+- **验证**：`cargo build --release --locked --bin aios-database` 过；`cargo test --lib` 3345 通过 / 0 失败 / 170 忽略。登记表 95 条 = `has` 91 / `todo` 1（INC-I03 真性能缺口）/ `corpus` 2 / `wontfix` 1，`partial` 清零（`docs/plans/2026-11-16-increment-test-completion-spec.md`）。
+- **测试隔离修复**（首轮全量跑出的三条红，都是并行串扰，与生产逻辑无关）：
+  - `model_gate_early_returns_for_meta_before_source_version` 取的是 `DataPhase::Meta` 字面量，而 `model_coverage_current` 里判相走 `meta_library_is_vacuously_current(&state.db_type)`——改判据取 `meta_library_is_vacuously_current(&state.db_type)`。
+  - `debt_sweep_prioritizes_parked_hits_and_continues_while_candidates_remain` 与 `debt_sweep_skipped_in_flight_libraries_do_not_consume_tick_limit` 共用 8890–8893 段库号，并行跑时互相把对方当成「有任务在飞」；后者挪到 8900–8903。
+  - `parallel_view_invalidation_updates_only_changed_dbnum_across_concurrent_callers` 没拿 `invalidate_all_test_guard()`，被同模块的 `invalidate_all_drops_opened_db_slots_across_providers` 在断言前清掉视图；补上同一把锁。
+- **已知问题**：库上确实没有任何模型行的设计库（例如只有 TEXT / ZONE 的库）重建时仍返回「根 0、成员边 0」——如实结果，不是缺陷；「有模型行却折不出根清单」现在记失败且不盖章，该库会在 `alignment_debt` 里持续点名，直到文件或持久层能枚举出根。
+
+## 2026-11-16
+
+### 房间初始化门禁分支并入 refactor，并在合并结果上重跑验收
+
+- **为什么**：`droid/implement-room-init-gate` 的 7 笔（启动房间模型初始化门禁与重建回写、模型生成后自动算房间、
+  锚点同步按代号去重与欠账清扫防饿死、持久模式下冷根按需装回、缓存命中跳过房间参照探针、stack 脚本与部署面板接入）
+  此前只在它自己的工作树里验收过。分叉点 `3cd73328b` 之后 refactor 又走了 31 笔，其中 `286c68011` 退役了
+  `AIOS_SPATIAL_COMPUTE`、`642e30a74`（#167）改了文件事件快道、`bad18ec04` 加了房间面板按冻结源预热，都挨着这条
+  分支改的地方——两边各自通过，不等于合起来通过。
+- **改**：
+  - `14b526a73` 合并：65 个文件（+6648 / -247），没有文本冲突，两边都改过的 17 个文件全部由 git 自动合成。
+  - `23eb10c02` 提示措辞对齐：分支写这些提示时 `AIOS_SPATIAL_COMPUTE` 还能关掉房间计算；合并之后 `unsupported`
+    只剩一个来源——这个后端编译时没带 `project_hd` / `project_hh` 特性。`stack.ps1` 的 init 提示与
+    `rooms-rebuild` 的 409 报错、`web/ops.html`、`web/setup.html` 改成「这个后端算不了房间」并带出后端给的原因，
+    徽标由「已关闭」改为「不支持」；两份 stack 测试与 deploy-dash `json.rs` 的样例同步。只改文案与断言，不改判定逻辑。
+  - `11a19f98f` 编译修复：`Json::is_null` 在 `bc2df737c` 被标成 `#[cfg(test)]`，分支的 `43d093c25` 却在
+    `RoomSnap::from_health` 里正式用它。`cargo test` 下两者都在，298 条全绿；`cargo build` 编面板和无界面代理时报
+    E0599。这个断口从分支并入 refactor 的那一笔（`65221fab2`）起就在，随这次合并进了 refactor；去掉那一行
+    `#[cfg(test)]`。测试全绿不等于程序编得出来——是单独去编这两个可执行文件时才撞见的。
+- **验证**（都在合并结果上跑，cargo 一律经构建锁、`--offline`）：
+  - 库单测 3325 通过 / 0 失败 / 165 忽略；`increment_cases_registry`、`model_impact`、`refno_native_api_contract`、
+    `refno_native_guards` 四个测试目标共 23 条全过。
+  - stack 脚本测试在 PowerShell 7.6.1 与 Windows PowerShell 5.1 下各 98 通过 / 0 失败 / 3 跳过（没给 `-Nginx` 的
+    三条）。
+  - deploy-dash：`cargo test` 298 通过 / 0 失败 / 1 忽略；面板与代理的正式构建通过；用现编的代理跑 `webcheck.ps1`
+    15 项、`webcheck-running.ps1` 5 项全过；`tools/deploy-dash/web/build/build.js --check` 确认 `dashboard.html` 与
+    拼装结果逐字节一致。
+  - 增量回放（`tests/increment_replay`）：仓内 9 个用例过 8 个，第 9 个见下。`ams8000-equi-room-cross` 与
+    `ams8000-equi-rotate-chain` 的 rebuild 对拍里，增量后与整库重建后的房间边逐边相等、模型行逐条相等；三个带预算门
+    的用例 0 fail。跨库房间两例 `t4-room-panel-xdb`、`t4-room-rename-xdb` 通过。
+  - 增量 vs 全新初始化的房间边比对（分支验收时用的那份脚本，未入库）：三个场景两边完全一致（`only_incr=0`、
+    `only_fresh=0`），条数与分支当时的基线相同——面板跨库 @661 `room_relate` 4578 / `room_panel_relate` 236 /
+    `room_panel_anchor` 236；改名只算房间 @665 4578 / 235 / 235；纯模型窗口加设备跨房间 @732 4331 / 232 / 232。
+- **验收里撞见、这次没有动的**：
+  - `t4-whole-library-retry-limit`（#170 的用例）偶发失败，报「任务 state=succeeded，期望 partial」。冷启动后 726 那一批
+    在服务启动期间跑；用例把重扫间隔调到 2 秒，重扫若落在「批次已开跑、数据水位还没盖」之间，会把 726 再发现一次，
+    `batch_queue::enqueue` 把排队中的启动模型恢复行（`model_only`）改写成 `726..=726` 的应用窗口行。那一行随后空跑
+    一遍落 `succeeded`，用例回头取「右端 726 最近一条终态任务」时取到的是它，而不是先前那条 `partial`。后果是多跑
+    一次空批次，整库重建照常排队执行。改写规则不在这次合并的改动里；用例取数的两个函数合并只改了查询参数
+    （`limit=20` → `limit=50&kind=data_batch`），取「最近一条终态」的做法没变。合并后的程序 4 跑 2 败；refactor 较早
+    的一版（`b94eff222`，不含这条分支，也不含 #167 及其后的提交）2 跑 2 过。两次失败恰是第一批最慢的两次
+    （4.6 s / 5.0 s，通过的五次 2.4–4.0 s），各阶段同比变慢，当时本机同时在编译或在跑另一套回放；但那两次对照
+    也是和别的验收并行跑的。样本太少，分不清是合并后更容易撞上，还是负载所致。修法两条待定：用例按等待时抓到的
+    那条任务判定；或 `enqueue` 在运行中的行已冻结到同一右端时按已覆盖处理。
+  - 回放自检 `cases_without_companions_keep_the_single_dbnum_shape` 是红的：`t4-whole-library-retry-limit` 没有伙伴库
+    却用了 `hold_primary`。自检只读用例文件，这次合并没有动自检，也没有动这个用例。
+  - `ams8000-equi-move-chain` 的「727 被 728 追上」一步用了 181.0 s（上限 240 s）：727 那一批失败后，接替它的
+    `727..=728` 任务排着队被 `blocked_by_phase:design` 挡住，等下一轮整面重扫换 epoch 才放行（缺省 300 秒一轮）。
+    按代码读，#167 之前文件事件快道的 `begin_discovery` 会顺手清掉这个阻断；没有拿 #167 之前的程序重跑对照。
+  - 预算门两处 WARN：`generate_cached_ms` 中位数 13.0 ms 与 11.5 ms，不到基线 50 ms 的一半，被判「可能是没干活」。
+    方向与分支的 `9e8d0c8a8`（缓存命中跳过房间参照探针与多余刷盘）一致，基线待确认后重录。
+  - `t4-room-panel-xdb` 的 661 一步有 1 个单元冷根装回失败（读根期间投影 epoch 变了），退回按单元重生成，结果
+    正确。分支此前三次同例运行各有 1 条同样的记录，合并没有改变它。
+
+## 2026-11-15
+
+### 基准目录的 sha256 清单生成与核对（GitHub #172 前半）
+
+- **为什么**：`rvm-check --baseline-dir` 按 `<tag>_<w0>_<w1>.rvm` 找基准，找不到就把那个根记成 `no-baseline`。整批里
+  少几个文件只表现为 fail 数不同，没有一句说「基准目录不完整」；更糟的是同名基准被换成另一轮导出的——比对照样跑，
+  差异表却已经不是同一个问题。
+- **改**：新增 `scripts/Update-BaselineManifest.ps1`。`-Mode Write` 生成 `<Dir>\sha256-manifest.txt`（与 `sha256sum`
+  兼容：64 位小写十六进制 + 两空格 + 相对路径，按名排序、只用 `\n`，跨平台可比），目录里没有 `.rvm` 时拒绝写空清单
+  ——空清单会让核对把「一个基准都没有」当成通过。`-Mode Verify` 逐份核对，三类问题分开点名：缺件、哈希不符、清单外
+  多出；多出文件默认算失败（回归要的是登记的那一批），`-AllowExtra` 放行。退出码 0 / 1，可直接挂进回归前置。
+- **验证**：在 `baselines\_flat\ams-20261107`（54 个基准）上生成并核对通过；失败路径（缺件 / 改内容 / 多出 /
+  `-AllowExtra`）逐个验过。不改任何业务代码。
+- **测试**：`scripts\tests\Run-BaselineManifestTests.ps1` 8 条（不依赖 Pester，与 `scripts\stack\tests` 同一套写法），
+  PowerShell 7.6.1 与 Windows PowerShell 5.1 各 8/8 通过。写测试时暴露出两个只在 5.1 下出现的问题：`throw` 经 `&`
+  调用会变成未捕获异常（退出码不是 1、文本不进重定向），改成直接写原生 stderr 再 `return 1`；测试侧 5.1 在 `Stop`
+  模式下把任何原生命令的 stderr 行当异常抛出，跑脚本本体那一段临时放宽 `$ErrorActionPreference`——同一个坑
+  `Check-LegacyPdmsIo.ps1` 里已记着。
+
+### 文件事件快道不再用局部清单替换活动 epoch（GitHub #167）
+
+- **为什么**：快道只核对本轮变了的那几份文件，却把它的 `blockers` / `shadowed` 整份装进协调器：`begin_discovery`
+  清空 `phases` / `blockers` / `shadowed` 之后 `install_manifest` 整份替换，上一轮整面重扫给**别的库**记的阻断与
+  遮蔽就此消失。`data_ready` 于是假绿，模型门跟着开——一个库的文件事件能让另一个库的阻断凭空不见。
+- **改**：`initialization_phase` 新增 `merge_blockers` / `merge_shadowed`（按 `(phase, dbnum, project, message)` 与
+  字符串去重后追加，重算 `blocked` 计数、当前相、`data_ready` 与状态；只往上收，不替人上弦），并把装清单 / 并入阻断 /
+  收养行三处复制粘贴的屏障算法抽成 `recompute_barrier`。`enqueue_discovered` 新增 `merge_into_active`：快道传 `true`
+  走 merge + `adopt_rows`，不换 epoch（换掉会让运行中任务的 `job.epoch_id` 对不上，它的 `mark_failed` 从此被静默
+  忽略）；快道也不再传空 `shadowed`，本轮被代表的父 / 别名照实记进清单。
+- **同一族的另一半**：`collect_dir_sweep_facts` / `catalogue_manifest_for_dirs` 改为上浮错误。枚举线程异常此前降级成
+  空候选，而空候选与「这些目录里确实一个库都没有」长得一模一样——重扫会据此装一份空清单、宣告 `data_ready`。
+  现在 `sweep_dirs` 枚举失败时不装清单、不换 epoch，只往活动 epoch 追加一条 Meta 阻断；子集补扫失败沿用上一轮抽取家族
+  判决、不刷新缓存；header 探针失败按空候选跳过。
+
+### `AIOS_WATCH_HOT_DIRS` 的告警按前缀去重，部分失效也说（GitHub #160）
+
+`poll_watch_dirs` 每 30s 跑一次，一条写错的前缀一天刷 2880 行。更难发现的是**部分**失效：三条写对、第四条拼错时
+`hot` 非空，一切照常工作，漏掉的那个目录一直在全量轮询里陪跑——不报错，只变慢。新增 `unmatched_prefixes` 挑出没命中的
+前缀，`warn_hot_dirs_once` 用 `path_key` 去重（Windows 大小写不敏感）、`log::warn!` + `eprintln!` 双打。
+
+### rvm-check 基准版本校验补齐：写入、比对、四处留痕（GitHub #169）
+
+- 导出基准时不写标记、生成即比对那条路不校验、算出来的一笔只印在 stderr 上滚过去就没了；`normalize_e3d_version` 还会把
+  `2` / `2024` 包成 `e3d2` / `e3d2024`，让一份本来同版本的基准被判成版本错配。
+- 兜底从 `other => Some(e3d{other})` 改成 `None`，白名单只留 `210|21|31|310|3`；`project_e3d_version` 不再
+  `.ok().flatten()` 吞掉配置读取错误；`read_marker` 在 JSON 版本归一失败时继续看 `PROVENANCE.txt`。
+- `note_baseline_version` 的第一个实参改成产物目录**根**并返回那一笔；`export_all` 每库会话成功后写标记（会话没起来就
+  不写）；`process_root` 的 fused 分支与读文件比对那条路各算一次 `baseline::check`。`RootRecord` / `Summary` /
+  `RunRow` / `RunFacts` 各加一格，`summary.txt` 把警告排在表前。
+
+### 窗口规划并发开库失败不再被静默吞掉（GitHub #159）
+
+`design_members` 把成员会话失败 `.ok()` 成 `None`，`build_set` 的开库跑在 rayon 全局池上（与生成抢线程），耗时行里也
+没有任何数字说得出「这次有几个库没参与」。新增 `WindowSourceTimings::unreadable_members` / `unreadable_dbs`，
+`line()` 末尾加 ` unreadable=[m{} d{}]`（stdout 与回执 warnings 同时可见）；`design_members` 先看 `Err` 再 `ok()`，
+失败走 `warn_design_member_session_once`；`build_set` 的开库包进 `shadowed_header_pool().install(...)`。
+
+### e3d-model #63 / #65 五笔既有修复落到 main，读取集同步
+
+`generation_read_set.json` 的 `e3d_model` 一半从 204 追到 206（`CFRA` / `PFRE`），与 e3d-model
+`data/attribute-read-set.json` 逐名相等；并集条数不变（207）——这两个名字早已由 `gen_model` 那一半（反查级联）进
+`names`。配套的 vendor 提交见 e3d-model `changelog.md`。
+
+## 2026-11-12
+
+### 一个元素名下的成员比一笔事务装得下的还多：成员边分几笔写，不再让整库初始化失败（GitHub #155）
+
+- **为什么**：APS 支撑库 250104 首次按需初始化失败、库被挂起：`CATA 依赖闭包失败: single element 15512_5547 exceeds the data transaction limits: PE statistics batch exceeds write-row limit`。`15512/5547` 是 MDS 支吊架目录 7320 里的 `CATE /ATTA-FT03`，名下 10,920 个 `SCOM`。数据面一个元素的行 = 自己的 `pe` 行 + noun 行（+ UDA 行）+ **名下每个成员一条 `pe_owner` 边**；依赖闭包把用到的目录件的属主链整条带进来，每个属主带着自己完整的成员表——这本库的闭包一共 1,532 行，成员边却有 167,377 条（其中指着闭包里的行的只有 1,528 条），自己就超过缺省上限（5000 写行）的属主有 12 个。切块是「超限就把块按元素劈半」，劈到只剩一个元素还超限就报错，于是整库进不来。文案里的「statistics」是逐笔观测块还在时留下的叫法（ADR-071 D6 已退），数的一直是正文自己的行——不是统计写法有问题，是这个元素的成员边本来就这么多。上限是产品缺省值，配置里没有人调小过；把 `data_tx_max_write_rows` 调大能绕过去，但没有上界——语料里最大的属主（AMS 型材目录 5052 的两个 `SECT`，各两万四千个成员）光成员边就约 2.0 MB，贴着 2 MiB 的字节上限，再多几百个成员连字节那个键也得跟着调。
+- **改**：切块上限定的是**怎么切**，不是什么数据收不进来。`element_batch`：劈到只剩一个元素还超限时把它的成员边切出去（`append_oversize_element`）——**头块**带它自己的全部行（`Replace` 的删除块在内，含子槽位的整段区间删）和装得下的前一段边，**续块**是余下的边照槽位顺序一段一笔，只有一条 `INSERT RELATION IGNORE`；每一笔都在上限以内。续块排在头块之后，是事务之间唯一的先后依赖：`Replace` 的头块先把旧槽位整段删掉，续块才往里插（不能让每笔续块各删各的一段——成员换了位置时新槽位的边会撞上还没删的旧槽位那一条，`unique_pe_owner (in, out)`）；执行口（`land_increment_window`、`persist_latest_main_data`、`cata_dependency` 的落库与前移刷新、`window_repair`、基线那条 lane 的单写者）都照返回的顺序逐笔执行，重放从头再来终态相同；`Fresh` 只插不删，没有这个依赖。光数成员边就知道放不下的块不再渲出来解析一遍才发现（`certainly_exceeds`），分笔写的那几笔行数按构造就知道、不解析正文数行（`pe_batch::transaction_with_known_rows`）。`pe_batch`：`transaction_with_limits`（`render_item_transactions_with_limits` 的三个上限现在都照参数走，此前字节 / 行两项不看参数、读进程配置——生产传的就是进程配置，结果相同）；超限的错误带类型 `ExceedsTxLimits`，文案写实际大小与上限、不再叫 statistics。四个出口（增量窗口、窗口产物落库、基线、CATA 依赖行）在有元素分笔写时各打一句日志（`ElementBatchReport::split_notice`）。真切不动的照旧报错、点名元素：没有成员的元素或墓碑自己的那几行就超限。顺带：`reverse_reference.rs` 里 `DESIGN_CASCADE_TARGET_READS` 上「外径决定支撑件整件沿 z 的平移」那句订正（E3D 实测下沿跟着管底走、上沿另算，形状也变；见 #143 的验证评论）。
+- **验证**：`element_batch` 新增 5 条——照真数据的样子（10,920 个成员、缺省上限：头块 4,998 条边、续块 5,000 + 922，前后的元素照常成块，边一条不少、顺序不变）；头块 / 续块的布局（两种模式；`Replace` 的区间删只在头块出现一次、先删后插；窗口形态下前置块照旧排最前）；字节上限同样照切；切不动的三种；内存库里带着 `unique_pe_owner` 落库——基线落完成员表逐条相同，`Replace` 换一份成员表（砍一截、其余全部换位置、再添几个）中途断掉再从头重放两遍，收敛到新表。`pe_batch` 1 条（错误类型、文案、行数由调用方给的形态）。`cata_dependency` 2 条随整套跑：合成的 5,200 成员属主经 `land_dependency_rows_on` 落库（边一条不少、状态行与记忆照常）；真库 `live_aps250104_dependency_closure_renders_under_the_default_limits`（语料不在本机就跳过）——250104 全库元素取 seed 82 个 → 闭包 1,532 行 / 4 库（与失败那次后端日志里的数相同）→ 照缺省上限渲出 85 笔事务，最大一笔 445,159 字节，167,377 条边一条不少。手动两条：`live_aps250104_dependency_closure_lands_on_a_database`（把那 85 笔真落进内存库回读核对，调试版两分钟）、普查 `live_census_design_libraries_whose_dependency_closure_holds_an_oversize_owner`——AMS 样例工程 290 本设计库（145 本有目录依赖）**一本都没有**超限属主；APS 98 本（60 本有目录依赖）里 **4 本**有：250102、250104、250564、250566，都是指着 MDS 支吊架目录的支撑库，修之前这四本在缺省配置下进不来。
+- **取舍**：票里的两条路——「单独开一笔更大的事务」保得住一个元素一笔事务，但行的上限要放开、字节的上限迟早也要放开（语料里最大的属主光边就约 2.0 MB，贴着 2 MiB），没有上界，`/health` 报的上限也不再是真的；「分几笔写」每一笔都守上限，代价是头块落定到最后一笔续块之间这个元素的成员表不全——与一窗分多笔事务落库是同一种中间态，水位推进之前没有人把它当终态。选后者。
+- **没动**：依赖行照旧带属主的整份成员表（这本库 99% 的成员边指着库里没有的 `pe` 行）——要不要只写在场成员的边是另一个决定，没有替人拿；读透形态（`read_through` → `pe_batch::batches`）遇到这种元素仍报错，那条路失败只记警告、目录件也不走它；`pe_batch` 为数行把每笔事务的正文解析一遍的开销（调试版约一秒一兆）只在分笔写这条路上绕开了。没有上真机；回放用例 `t1-compre-hstu-xdb` 由协调者并入后安排。
+
+### 增量的关节级联接上主关节（`PJOI`）：改主关节带上被它削的梁柱，改梁带上主关节，挪 `PNOD` 带上它名下的主关节
+
+- **为什么**：增量里「关节变了带上梁、梁变了带上关节」这条级联在 e3d-model 的 `plan_update` 里（`increment::joint_consumer_of` / `joint_fixings_of`），只认 `FIXING ↔ GENSEC` 与带目录正体的 `SJOI ↔ SCTN`。主关节与它们是同一种依赖却不在表里：梁建模时从 `JOIS` / `JOIE` 指的主关节取目录负体（aps7166 的端板 `/Endplates-Column-JOINT` 用一只 `NSEX` 把被接的柱削短 10～25 mm，E3D 导出的 7 根柱同样短这么多）；主关节的原点在梁是 `SCTN` 且认领它时挪到梁 `JLIN` 那条线上，目录件经 `APAR` / `ADES` 读 `CREF` 的梁；站位读 `PNOD` 的 `NPOS`。只改主关节，被它削的梁柱停在旧刀口；只改梁，主关节停在旧位置；只挪 `PNOD`（`NPOS` 不是 `POS` / `ORI`，上面又没有模型单元）什么都不重建。e3d-model #43 之后是目录构件的主关节从 1215 只变成 2270 只（2140 只有认领它的梁）。结构连接级联（C2，默认关）开着也不是解法：同根那一半会变成整根重算，`PNOD` 那一种 C2 读不到边。
+- **改**：改动在 e3d-model（`src/increment.rs`，随 vendor 更新进来）——`joint_beam_noun` 加 `PJOI → SCTN`；`joint_fixings_of` 经新谓词 `beam_feeds_joint` 让 `SCTN` 与 `GENSEC` 收它们认领的、带目录正体的主关节；`implicit_frame_host_of` 把 `FRMW` / `SBFR` 名下、带着目录正体主关节的 `PNOD` 算作现算标架宿主。都在单元这一层点名，只多重建对端那一件，不靠 C2、没有开关。本仓库没有改生产代码：`fast_model::unit_publish_cascade_target_tests` 里原先钉着这个缺口的真库测试改钉接上之后的样子，`window_root_plan` / `structural_connection` 的说明、`CONTEXT.md` 联动那一段、联动清单 #12 跟着改。
+- **验证**：新增一条随整套跑的真库测试 `live_aps7166_a_primary_joint_and_the_column_it_cuts_are_planned_together`（aps7166 文件最新会话、假定窗、C2 关；语料不在本机就跳过）：23 对「带目录正体的主关节 + 认领它的 `SCTN`」逐对走三种窗——只改主关节，柱被点名、柱的根在 regen 里、子计划里有这根柱；只改柱，主关节被点名；只改 `PNOD`，主关节与柱都被点名；23 根柱里建模时扣过负体、且这只主关节交出过刀的 7 根（就是 E3D 取证的那 7 根）；改一根没有主关节认领的型钢，一只主关节都不点名。手动的四本库测试改名 `live_a_catalogue_joint_and_the_beam_it_cuts_are_planned_together`（原 `…are_not_planned_together`）：ams7999 / ams251183 / aps7200 / aps7166 全部成对走一遍，同根关节变 1,852 对、同根梁变 1,646 对、跨根 22 对，对端全部由 `plan_update` 点名，「对端留在旧几何上」的 0 对（接上之前这些全是）。库单测整套 3175 过 / 0 败 / 153 忽略（接上之前 3174 / 0 / 152）。e3d-model 自己的库单测 531 过 / 0 败 / 5 忽略。
+- **代价**（量法 `live_measure_what_the_primary_joint_cascade_adds_on_natural_windows`，只读真库文件）：13 本库整条会话链 2,524 窗（另 7 个候选超两万的导入窗跳过），计划重建合计 66,511 件。正式后端监听的五本库（7997 / 7998 / 8000 / 251095 / 251137，2,248 窗）与 ams7999（230 窗）命中 0 窗——回放套件钉的单元数不受影响。命中的 11 窗里 9 窗是建库 / 导入（`PNOD` 与主关节一起新建，主关节本来就是候选，不多算）；真正多带出来的只有 2 窗 24 件：aps7324 1361→1362（8 只 `PNOD` 变了 → 8 只主关节 → 8 根梁）、aps7350 206→207（8 只主关节变了 → 8 根梁）。这 24 件在窗口两端各建一次，建模结果都没变——是多算，不是此前漏算；自然会话里没有找到一窗因为这个缺口算错的几何。另在 aps7166 的 23 个「只改主关节」假定窗上对过 C2 两态：关着时柱的根走单元级发布、只重建点名的几件，开着时柱的根成了级联目标、整根重算（23 个都是）——结果一样，粒度不同。
+- **没动**：不成模型单元的关节（没有目录正体、只有负体）单独改了，吃它负体的梁不重建——`FIXING` / `SJOI` 一样，关节级联只从「要重建或已删除的单元」出发；`SCOJ` / `PCOJ` / `SUBJ`；关节的 `CREF` 指到别的设计库仍只记一条 note（跨库只有 C2 管）；梁不认领的主关节反向找不到。没有上真机。
+
+### 不成模型单元的关节给梁出刀：它变了，认领它的型钢跟着重建（上一节「没动」的第一条）
+
+- **为什么**：没有目录正体、只有负体的 `SJOI` / `PJOI` 不是模型单元，型钢建模时却照样从 `JOIS` / `JOIE` 指的它那里取刀（e3d-model `elmodl::collect_joint_negatives` 不问关节画不画）——`/MDS/FT54A~D` 的端关节那一族：关节是空的，杆照切。关节级联只从「要重建或已删除的单元」出发，这种关节的改动在计划里一件都不点名。根这一层有一条兜底（候选所在的根照样进 regen，子计划为空就回退整根重算），所以关节与型钢同根、这根这一窗又只有这一处改动时结果是对的；**同根另有改动**（子计划不空，单元级发布只重建点名的几件）或型钢在别的根里，型钢停在旧刀口。更正上一节的一句话：`FIXING` 在 noun 层恒为模型单元，不存在「不成单元的 FIXING」；不成单元的只有 `SJOI` / `PJOI`。
+- **改**：改动在 e3d-model（`src/increment.rs`，随 vendor 更新进来）——一条从**候选**出发的腿 `loose_joint_consumer_of`（noun 是 SJOI / PJOI → 有出刀的几何源 → 自己不成单元 → 有梁认领），上卷与子树遍历顺路记下经过的这种关节，不多扫一遍候选；现算标架的两条宿主判据也认它（挪 `PNOD`、改 `SNOD`、宿主型钢挪了）；关节从成单元变成不成单元时进重建集、由执行侧擦掉旧几何；修改候选是 `PNOD` 时只有 `NPOS` 变了才算名下关节的站位变了。本仓生产代码不改；`window_root_plan` / `structural_connection` 的注释、`CONTEXT.md`、联动清单 #12 改口：这种关节不再是「只有 C2 认得的依赖」。
+- **验证**：新增随整套跑的真库测试 `live_aps7324_a_joint_without_a_body_and_the_section_it_cuts_are_planned_together`（aps7324 文件最新会话、假定窗、C2 关；语料不在本机就跳过）——型钢两端不成单元、`CREF` 回指的关节 97 只，带 `SPRE` 的在型钢账上 24 只「刀扣在梁上」、2 只「有几何源、没有负体」；给型钢出刀的 24 对（PJOI 21、SJOI 3，关节与型钢全在同一个根里）逐对走四种窗：只改关节、同根另有一根型钢一起改、只挪节点，型钢都被点名且在子计划里；只改型钢不点名关节。没有几何源的 8 对：改关节不带出型钢。同一窗 C2 开着时型钢的根成了级联目标、整根重算（24 个都是）。库单测整套 **3176 过 / 0 败 / 157 忽略**。
+- **代价**（手动量法 `live_measure_what_the_bodiless_joint_cascade_adds_on_natural_windows`，只读真库文件）：17 本库整条会话链 2,557 窗（另 7 个候选超两万的导入窗跳过），计划重建合计 83,779 件；这条腿在真实历史里**一根梁都没有多带出来**（上一节量主关节的那 13 本 2,524 窗，计划重建 66,511 件，与接上之前逐库相同），没有一只关节失去目录正体，没有跨库的。`plan_update` 合计 220 秒（同一批窗另一次跑是 259 秒，机器上别的编译在抢，两次差的是噪声）。收窄 `PNOD` 之前量过一遍：aps7324 / aps7329 / aps7350 各有一窗白带出 52 根型钢（64 只 `PNOD` 只被改写了一格不进站位的属性），两端各建一次都没变——所以收窄。
+- **顺带量的**（给 #34 的决策材料，手动）：`live_measure_what_the_receipt_only_bucket_does_with_all_three_cascades_on`——三条级联都开时 D10 点名多少根只推回执、点名的根两端整根各生成一次有没有判错的。
+- **新发现、没修**（手动普查 `live_census_units_whose_cutters_land_on_another_unit` / `live_measure_host_walls_left_on_old_holes_on_natural_windows`）：墙向自己名下的套管 / 开孔件收刀（`WALL` ← 带 `DESP` 的 `FIXING`、`GWALL` ← `SBFI`），这些件自己成单元，只改它时墙不被点名——ams1112 取样 120 对里 120 对如此，墙建模时都确实扣过负体；这本库的真实历史（68 窗）里没有一窗单独改过套管。另开票（#150，同日修掉，见下一节；那条量法随之改成 `live_measure_what_the_host_cutter_cascades_add_on_natural_windows`）。
+- **没动**：`SCOJ` / `PCOJ` / `SUBJ`；跨库（只在回执里点名，仍只有 C2 管）；梁不认领的关节（语料 0 只）；路由节点、详图式扶手立柱「从画变成不画」同样没人擦。没有上真机。
+
+### 宿主向名下另一件单元取刀：墙上的套管 / 开孔件、型钢成员链上的配件与关节变了，宿主跟着重建（GitHub #150 / #156；上一节「新发现、没修」的那一条）
+
+- **为什么**：有两类宿主建模时向自己名下**另一件模型单元**取刀——墙照名下带 `DESP` 的开孔件开洞（`WALL` ← `FIXING`、`GWALL` ← `SBFI`）；型钢向自己成员链上的件取刀（直属 `FITT`、`CMFI` 下的 `SBFI`、`SNOD` 下的目录 `SJOI`：管道支撑的角钢端板把螺栓孔打在挂着它的立杆上）。增量里只改那一件，改动上卷到它自己为止，宿主不被 `plan_update` 点名；件与宿主总在同一个根里，根照样进 regen，子计划不空时走单元级发布（ADR-080）只重建点了名的件，宿主的洞 / 孔停在旧尺寸、旧位置。墙这一类是上一节普查出来的（#150）；型钢这一类是这次普查邻居时数出来的，其中 `SNOD → SJOI` 一支另有人在 E3D 真机上实测到并开了 #156（换一只关节的规格，E3D 里立杆的面片跟着变，规划只点名关节与被接的横杆）。
+- **改**：改动在 e3d-model（`src/elmodl.rs` / `src/increment.rs`，随 vendor 更新进来）——取刀的名单与建模共用一份（`HOST_CUTTERS` + `collect_host_cutters`、`member_chain_sources`），`plan_update` 多两条腿 `host_cutter_walls_of` / `member_chain_host_of`：计划集里要重建或已删除的单元，窗口两端各问一次「谁向它取刀」，宿主在 target 端还在就一并重建，级联账记一条；带出来的宿主不再往外级联。两条腿排在关节级联之后，所以改被关节接着的梁（关节被反向带出来）也带得出挂着关节的型钢，与 GENSEC 那边「梁 → `FIXING` → 宿主」对称。gen-model 自己只有测试、量法、文档与几处注释：`window_root_plan.rs` 的注释与刚性判不过时的那句原因跟着 e3d-model 改了函数名（`collect_host_cutters`）；没有新开关、没有新配置项、不动库表。
+- **验证**：新增两条随整套跑的真库测试（假定窗、C2 关；语料不在本机就跳过）。`live_ams1112_a_wall_sleeve_and_the_wall_it_holes_are_planned_together`：ams1112 最新会话，墙照它开洞的 `FIXING` 190 只、`SBFI` 137 只，两类各取 16 对——只改一只件，件与墙都被点名、墙的根在 regen 里、子计划里有这面墙；同一面墙上两只一起改（各 15 对）照样；每类头 3 面墙建模确认扣过负体；带不起 `DESP` 的 `FIXING` 16 只不拉墙。`live_aps_a_section_fitting_and_the_section_it_cuts_are_planned_together`：aps7324 / aps7200，建模账上真向型钢交出刀的件 `FITT` 14 对、`SBFI` 2 对、`SJOI` 16 对——只改这一只，件与型钢都被点名、型钢在子计划里；同根另一根型钢一起改照样；只改被 `SJOI` 接着的那根梁，梁、关节、挂着关节的型钢三件都被点名（14 对）；名下一只带几何源的件都没有的型钢不被点名。手动普查 `live_census_units_whose_cutters_land_on_another_unit` 翻成修好之后的口径：墙四类取样 192 对，改件不点名墙的 0 对；型钢六类取样 302 对，没被点名的 52 对里宿主建模时扣过负体的 0 对。库单测整套 3195 passed / 0 failed / 160 ignored。
+- **代价**（手动量法 `live_measure_what_the_host_cutter_cascades_add_on_natural_windows`，只读真库文件，取代上一节的 `live_measure_host_walls_left_on_old_holes_on_natural_windows`）：23 本库整条会话链 2,638 窗（另 10 个候选超两万的导入窗跳过），计划重建合计 93,347 件。墙那条腿一面墙都没有带出来（真实历史里没有一窗单独改过开孔件）；型钢那条腿带出 22 根、分在 2 窗（aps7200 3→4 的 18 根、aps7324 1361→1362 的 4 根），两端各建一次形状都没变——是多算，不是错算。正式后端监听的五本库（2,248 窗）与 ams7999（230 窗）两条腿都是 0 窗，回放套件钉的单元数不受影响。
+- **门比建模宽**：型钢那条腿只问「这只件有没有出刀的几何源」（`elmodl::has_cut_source`：模板里有设计负体，或目录件带负体集），不过 NAPP 门、不求值，与「不成单元的关节」那条腿同一个口径。所以刀全被 NAPP 挡下的件（aps7200 的法兰端板 `SJOI`：刀只切被接的梁、不切挂着它的柱）、有负体集却一把刀都不出的件（ams7997 的 `FITT` 1,073 只）动了也会带出型钢，多建一根、结果相同。反方向「建模真取到刀而门说没有源」由 e3d-model 的真库测试逐只核对为 0。
+- **没动**：另一件单元名下、直属 `CMPF` 里更深处的负体（结构上同型，23 本库普查 0 例，没接）；跨库不涉及（件与宿主是属主关系，必在同一本库）。E3D 回放套件的清单 `scripts/e3d/increment_suite/manifest.d/T2-joint2.json` 不是这次的文件，没有动：并入之后 `D5-sjoi-spre` 与 `D5-sjoi-beam` 两条的期望要各多一件宿主立杆。没有上真机。
+- **并入 e3d-model main 时（2026-11-14，在 e3d-model #64 之后）**：弧墙 `WALL` ← `FIXING` 那一行没有进 `HOST_CUTTERS`，`fixing_world_cutter` 删了——#64 已把弧墙 datum 树里的 `FIXING` 改成按目录负体开洞（`collect_wall_fixing_negatives`；ams1112 的套管目录件 `/W-HOLE-W` 自带负体集，洞照旧由 `DESP` 定尺寸），件要重建或已删除时由 `datum_fixing_host_of` 的 WALL 分支带墙（门是 `has_cut_source`）。表里只剩 `GWALL` ← `SBFI`。上面那条 ams1112 测试的 `WALL` 一类改由这条腿接住；`window_root_plan.rs` 刚性前推的排除表照旧留着 `(FIXING, WALL)`（只会多判不刚；datum 树里的件另有 WALL datum 那条一律不刚），只改了注释。
+
+### 人工执行是通用的「再试一次」：数据已是最新的库，`update/execute` 也清模型侧的失败账并重排模型补算
+
+- **为什么**：`POST /api/v1/update/execute` 只在「有窗口可跑」那条路上清失败账（`manual_update` 里 `reset_batch_failure` 那一句），「已是最新」在它之前就早退了。可模型侧停下来的库——失败的根全部判死（`model_only`）、整库重排到次数上限（`whole_library_retry_limit`）——数据恰恰多半已经追平：人点了执行，回执说「已是最新」，库还停着，解除只能靠 `POST /api/v1/dbnums/{dbnum}/model/rebuild`、保存新会话或重启。已发的 #72 评论里那句「保存新会话或人工执行即恢复」对这种库不成立。用户定：改，人工执行就是通用的「再试一次」。
+- **改**：`enqueue_manual_update_with` 在「已是最新」的早退里先过 `manual_update::release_model_retry`——清失败账上这个库的那一页连同整库重排的次数（`batch_worker::release_batch_failure`，带回执的 `reset_batch_failure`），清生成根账本上还没过完的退避（`model_root_ledger::clear_backoff`：只清「等到什么时候」，连败的两个数不动，再败接着上一档翻倍、同错连败照样数到判死线）。清的只是重试资格：不碰数据、不碰模型，已放弃的根不动，没被勾选的库不清，没有这种账的库什么都不发生。`update_execute` 处理器在扫描入队之后调 `manual_update::requeue_released_model_catch_up`：只对放行的这几个库当场跑一次稳态补偿（`startup_reconcile::reconcile_model_catch_up_for(Some(名单))`，与周期对账那一拍同一枚水位判据、同一个入队形状，不另写入队路），把「排上了没有、没排是为什么」写回回执。稳态补偿的判据拆出带原因的 `steady_catch_up_verdict`（`steady_catch_up_plan` 是它的 `.ok()`，判据仍只有一份）。
+- **回执与文案**：回执多一格 `model_retry_released[]`（`{dbnum, cause, streak, parked, whole_library_failed_runs, backoff_cleared_roots}`），`warnings` 里每个放行的库一句（清了什么；模型补算已重新排队 task … / 这次没有另排：原因）。`/health.batch_failures.<dbnum>.unblock`、失败日志 `batch_park.unblock`、到上限停的那句 `reason` 里，模型侧两种原因的人工那一条从「整库重排」改成「`POST /api/v1/update/execute`（显式重试：清账、清失败根的退避，模型补算立即重排，从头再数）」，整库重排作为「从头重算全库」的那条路仍点名。规格 `docs/specs/web-service-api.md` §4.3 / §4.8.1 / §4.8.2、ADR-090 D1 的解除一段、`CONTEXT.md`「退避期」「稳态补偿」同步。
+- **取舍**：① 清账后整库重排的次数从头数（至多再自动重排 `model_whole_library_retry_limit` 次），与「保存新会话」「重启」两条路同一口径，没有另造「只放一次」的计数；② 已放弃的根不复活——账上停着的库它们还落在补算窗口里，下一条任务照样重算；没停的库不因为人点一次执行就翻回「还在赶」；③ 只重排放行的库，别的库照旧等周期对账，没有把「人工执行」扩成「全范围模型补算」；④ 不在监听范围 / 不在当前 MDB 的库稳态补偿本来就不管，账照清，回执如实说「这次没有排模型补算」并点名整库重排。
+- **验证**：新增单测 `batch_worker::…::releasing_a_library_clears_both_columns_and_says_what_was_there`、`model_root_ledger::…::clearing_the_backoff_lets_failed_roots_run_now_without_forgetting_their_streaks`、`manual_update::…::a_manual_execute_on_an_up_to_date_library_releases_its_model_side_retry`、`…::the_release_notice_says_what_was_cleared_and_whether_the_catch_up_was_requeued`，`startup_reconcile` 的入队真值表补「不排时是哪一格挡的」；源码钉 `handlers::…::explicit_execute_requeues_the_model_catch_up_it_released`（先扫描入队再重排；放行在「已是最新」的早退里）。原先钉着「模型侧的解除办法里不许出现 `update/execute`」的两条断言改成「必须同时点名人工执行与整库重排」。没有上真机。
+
+### 整库模型重排连败到上限停下时，说明里带出是哪个根、什么错；控制台的原因行不再把它说成「引擎缺陷」（GitHub #154）
+
+- **为什么**：一个库的模型水位从没盖过，整库重排里有根生成失败，连败到上限（缺省 3）停下等人——停得对，但「为什么败」没说出来。`/health.batch_failures.<dbnum>.reason` 里「最近一次：」后面是兜底话「数据批次未完整收口」；控制台与落盘记录上第三次失败是「来源=无 本批既无回执消息也无告警——这是引擎缺陷，请带走 logs/ 整个目录」。两处是同一个原因：两句话都只认数据批次的消息与 `warnings` 的最后一条，而只跑模型的任务没有数据批次，根失败、还在按退避重试时 `warnings` 里也没有这件事（判死那一次才写）——哪个根、什么错只在任务回执的单元清单里。回放那次留下的落盘记录里还看得到另一半：前两次失败的回执带着别的根的生成标注（42 条、34 条「未产管」），原因取的是其中最后一条——把一条管段标注记成了失败原因，出处还写着「本批没有 batch，多半是冻结重扫阶段就失败了」；第三次回执没有告警，才落到「引擎缺陷」上。停下之后 `/health.model_root_backoff` 里也找不到它（票里看到的是空的；那一格只列退避期没过的根），现场只能去翻回执，而回执活不过重启。
+- **改**（代码都在 `batch_worker.rs`）：新增 `failed_roots_summary`，从本任务的单元清单里取没生成成的根——一共几根，前三根各是谁（根、noun）、各自的错误原话（压成一行、截 200 字；与上一根同一句的写「同上」），多的报个数。两处都把它排在 `warnings` 前面：① 失败账上的那句（`ledger_failure_sentence`，只对只跑模型的任务）：`/health.batch_failures.<dbnum>.reason`、阶段阻断、到上限那句的「最近一次」、整库重排次数账 `/health.whole_library_retries.<dbnum>.reason` 念的都是它；② 控制台的失败原因行与 `logs/batch-failures-*.jsonl` 的 `reason` / `reason_from`（`failure_reason`，出处记 `result.units（没生成成的根）`）——数据批次自己的原话仍排第一，「引擎缺陷」那一句只留给三样都没有的时候。
+- **现在的样子**：`…不再自动重排：这个库的模型水位从没盖过，每次重试都要把全库重算一遍。最近一次：1 根没生成成：24384/7（BRAN）：db 7004 会话 3 的索引里没有 15196/40431。解除：…`；控制台 `[增量] 失败原因 task=… dbnum=… 来源=result.units（没生成成的根） 1 根没生成成：24384/7（BRAN）：…`。
+- **连带变了的一句**：失败的根全部判死停下的库（`cause: model_only`）也是只跑模型的任务，失败账上的那句从「告警的最后一条」变成同一种根摘要。此前那一条可以是某一根判死的告警（「生成根 … 同一错误连败 N 次已判死：旧模型已撤掉 …」），也可以是排在它后面的收尾那一笔、双水位判决的告警；现在恒是「几根、前三根各是谁、什么错」。判死的那几条告警原样留在任务回执与落盘记录的 `warnings` 里，控制台照旧列在「伴随告警」。
+- **取舍**：① 只跑模型的任务有失败的根时取根摘要、不取 `warnings` 的最后一条——停下来的原因是根，而最后一条告警说的不一定是根；② 带数据窗口的任务在失败账上的那句不看单元清单，仍是 `warnings` 的最后一条，与此前逐字相同（它记进失败账是因为数据窗口没收口）；③ 只改了给人看的句子，没有给 `/health` 加结构化的格子——回放的健康断言只会比相等，而测试钩填的错误原话是固定的，`whole_library_retries.<dbnum>.reason` 整句（`1 根没生成成：<根>（<noun>）：AIOS_TEST_FAIL_ROOTS`）可以直接比相等，用例要钉「是哪个根」不必另加一格；④ 摘要只看单元清单、不查生成根账本，所以不标每一根是「已判死」还是「还在重试」：`cause` 是 `model_only` 时没有一根还在按退避重试（已判死，或账本上没有这一根），是 `whole_library_retry_limit` 时至少有一根还在重试。
+- **验证**：新增单测 `batch_worker::…::failed_roots_are_summarised_by_root_and_error`、`…::a_model_only_failure_names_the_failed_roots_instead_of_blaming_the_engine`、`…::the_whole_library_stop_says_which_root_failed_and_why`（三次记账到上限，读的是 `/health` 那两格用的快照；带数据窗口的任务那句逐字不变也钉在这里）、源码钉 `…::run_one_batch_hands_the_unit_list_to_all_three_failure_sentences`；规格 `docs/specs/web-service-api.md` §4.8.1 / §4.8.2 里 `reason`、`reason_from`、`last_reason` 三行同步。没有上真机：回放用例 `t4-whole-library-retry-limit` 停下之后读 `/health` 与服务日志即可对。
+
+### 整库模型清理清得掉管身行了：复合键的两张边表另按 id 区间删，管身的盒与变换跟着行一起删（GitHub #147）
+
+- **为什么**：`DELETE /api/v1/dbnums/{dbnum}/model` 在已初始化的库上按本库 Ref0 逐表做字符串 id 的区间删（`<表>:<ref0>_0..<ref0>_9999999999`）。管身边 `tubi_relate` 的 id 是复合键 `[pe:⟨分支⟩, 槽位]`，不在这条区间里；它的 `in` 是 `pe`，模型清理又不删 `pe`，边不会跟着顶点走。清完的核对用同一段区间去数，也数不到。结果是接口回 `deleted`，库里这个库的管身行一行没少。清完到重建之间读路径照样读得到它们：模型水位归零后读路由是内存、理由「模型落后」，这一档允许按根回读库，而管身的盒与变换按身份哈希做键、不在任何 Ref0 区间里，指针解得开——按根回读、房间层级树的管身冷读、管身空间索引三条路都读得到。几何边 `geo_relate` 的 id 同样是复合键（`[inst_info:⟨键⟩, inst_geo:⟨网格⟩]`）：登记成图边的会随 `inst_info` 顶点被带走，历史上普通 `INSERT` 写的不会，核对同样数不到。
+- **先证了再修**：把单测 `wiping_the_model_face_on_mem_zeroes_eight_tables_and_keeps_pe` 的夹具换成生产的写法（`INSERT RELATION`、复合键、盒与变换按 64 位十六进制做键，另放普通 `INSERT` 写的非边行与老的字符串 id 行）。修之前它是红的：8000 的 4 条管身行只删掉老 id 那一条、盒与变换 4 条全在、非边的几何边留下；新加的 `after_the_model_face_wipe_no_read_path_still_finds_the_tubes` 也是红的——清理回成功之后管身冷读仍读到 8000 的两段。此前那条单测造的是 `CREATE tubi_relate:24381_20 …`（与 `pe` 同形的字符串 id），所以一直过。
+- **改**（`src/data_interface/fast_delete.rs`）：两个入口（已初始化的库、基线没落的库）共用的那一半多一栏 `composite_deletes`，排在字符串区间之前执行——管身行按两种圈法删：按 `dbnum` 列，和按本库 Ref0 的复合键区间（`tube_range_of`，写法同 `owner_range_of`）；几何边按 `geo_edge_range_of` 的区间删。**每种圈法三句：先顺着管身行上的指针删盒、删变换，再删行**——管身的 `aabb` / `trans` 按身份做键，插入一律 `INSERT IGNORE`，只删行的话重建出来的同一段管身沿用旧盒、旧变换（`model_db_adapter::render_tube_branch_resets` 文档里的同一条纪律）。#146 给基线没落那一档单加的 `DELETE tubi_relate WHERE dbnum = N`（只删行）并进这一栏，那一档也因此带上了删盒与变换。核对拆成 `verify_model_face_gone_on`：逐处数（字符串区间、两张复合键边表的区间、`tubi_relate WHERE dbnum = N`、房间两边），哪一处不为零就报错并点名是哪张表的哪一段。整库清库（回退重建 / 删库）的三段语句不取这一栏，逐字不变。
+- **验证**：上面两条测试转绿；新增 `the_verify_step_names_a_tube_row_or_a_geometry_edge_left_behind`（故意各留一行管身行 / 几何边，核对报「不干净」并点名；别的库的行不算）、`the_model_face_wipe_renders_the_composite_keyed_edges_and_the_tubes_boxes`（渲染出的语句与顺序）、`a_tube_republished_after_the_model_face_wipe_gets_its_new_box`（用生产的写入渲染器发布一段管身 → 整库模型清理 → 再发布同一段、世界盒变了，读回来是新盒）；基线没落那一档的两条既有测试补上「管身的盒与变换跟着走、别的库的不动」。回执的 `range_statements` 跟着变多（一个 Ref0 时 18 句）。规格 `docs/specs/web-service-api.md` §4.5.1D 同步。没有在真库副本上做。
+- **没动**：整库重建的清库（回退重建 / 人工重新解析 / 升级）同样会把管身的盒与变换留在库里——管身边跟着 `pe` 顶点走了，没人顺着指针删——随后的初始化是 `INSERT IGNORE`。这是修这张票时查出来的另一处，单独一笔。此前已经被旧清理留在库里、分支又已不存在的管身行不会自己消失：对那个库再做一次整库模型清理（按 `dbnum` 列删）才清得掉。
+
+### 整库重建的清库也带走管身的盒与变换：回退重建之后，身份没变的管身不再沿用旧盒（修 #147 时查出）
+
+- **为什么**：隐式管身没有 refno，它的 `aabb` / `trans` 行按身份（分支、起止构件、序号）的 SHA-256 做键，不在任何 Ref0 区间里，只有顺着管身行上的指针才找得到。整库清库（回退重建 / 人工重新解析 / 升级清库 / 整库删除，都走 `fast_delete::wipe_dbnum_rows_on`）按本库 Ref0 的字符串区间逐表删；删 `pe` 顶点时登记成图边的管身行跟着顶点没了，没有人在它们消失之前顺着指针删盒与变换。随后的初始化一律 `INSERT IGNORE`，同一个键已经有行，新盒、新变换写不进去。回退重建之后，身份没变、几何变了的管身——两版之间改过走向的管线——停在回退之前的位置，直到那根分支下一次被重算。文件没变的重建前后几何相同，看不出来。
+- **先证了再修**：`the_whole_library_wipe_takes_the_tubes_boxes_before_the_vertices_go`（清库之后：4 条管身行剩普通 `INSERT` 写的那条非边行，盒与变换 4 条全在，非边的几何边也在）与 `a_tube_republished_after_a_whole_library_wipe_gets_its_new_box`（用生产的写入渲染器发布一段管身、世界盒 x 上界 100 → 整库重建的清库 → 再发布同一段、x 上界 777，读回来是 100）修之前都是红的。
+- **改**：`wipe_dbnum_rows_on` 在删任何东西之前先发一段——整库模型清理的同一栏 `composite_deletes`（管身行按 `dbnum` 列与按 Ref0 的复合键区间两种圈法，各三句：删盒、删变换、删行；几何边按复合键区间）。必须排在 `pe` 顶点被删之前。`RestartInitializationData`（重启初始化数据，不清模型面）不发这一段；`render_delete_phases` 渲出的三段语句逐字不变。
+- **顺带**：整库删除自己就删得到 `pe` 圈不到的管身行了，#146 在它后面补的那一刀（`model_residue_rows`）只会再数到 `inst_relate`。既有测试 `the_fast_delete_follow_up_clears_model_rows_the_pe_ranges_never_reached` 的两个数跟着改（残留 2 → 1）。规格 `docs/specs/web-service-api.md` 整库快删一节同步。没有在真库上做过一次真的回退重建。
+
+### `rvm-check`：`--projects-dir` 与配置的 `project_path` 不是同一个目录时出声、留痕（GitHub #145）
+
+- **为什么**：`--projects-dir` 读起来像「换一套项目目录来核对」，实际只换了一部分——预检、E3D 导出基准的会话、生成时找被引用的库（`<项目>/<码>000`）用它；枚举根、模型树、根所在的设计库文件由 `DirectTreeService::open(项目名, MDB)` 按配置的 `project_path`（加 `project_search_paths`）找，不看它。两处指向内容不同的两份项目数据时，一次核对里根的设计库来自一份、基准和被引用的库来自另一份，比出来的差异照常判档、照常入库，启动时和结果里都没有提示（2026-11-09 踩过一次：一个根多出 1 件 0.384 mm 的差异，先被当成模型回归查）。
+- **改**：`rvm_check::prepare` 里把显式给的目录与配置的第一顺位搜索根按字面归一后比较（`config::project_dir_mismatch_of`，归一沿用搜索根去重的 `normalize_path_input` + `path_key`：首尾空白与引号、斜杠方向、大小写、末尾分隔符，不碰文件系统），不一致就在 `RunSpec.project_dir_mismatch` 里记下两个目录。批量入口（`batch::run`）开跑之前在 stderr 告警一次，子进程不重复；`summary.json` 多一格 `project_dir_mismatch`、`summary.txt` 表前多一句、每根的 `run.json` 多同一格、入库的 `rvm_check_run` 行多同一格。页面单节点核对走同一段准备：预检的 `notes`、报告的 `warnings`（不管停在哪一步）里是同一句，入库的运行行带同一格。`--projects-dir` 的帮助文本与指南 `docs/guides/rvm-check-batch.md` 写清它管什么、不管什么。
+- **不拒绝运行**：只比字面，同一份数据的两种写法（一边网络路径、一边本地路径，联接与它的目标）也会被当成不一致；拒绝会误伤这种部署。给的目录是配置里排在后面的搜索根时告警里多说一句（项目若正是在那个根下找到的，两边读的是同一份）。
+- **一致或没给时**：不出声，上面几处都没有这一格——`summary.json` / `run.json` / 入库的行与改动前逐字段相同。
+- **验证**：`config::…::an_explicit_projects_dir_is_compared_literally_with_the_configured_project_path`（不一致告警、同一目录的不同写法不告警、没给不比、留痕的形状）、`batch::…::a_batch_run_with_mismatched_project_dirs_leaves_a_trace_in_every_product`、`store::…::a_run_row_carries_the_project_dir_mismatch_only_when_there_is_one`、`rvm_check::…::a_projects_dir_other_than_the_configured_one_rides_the_spec_into_the_stored_run`。没有真跑一次不一致的批量。
+- **没动**：让 `--projects-dir` 真正进到根枚举（要扩 `MdbReadProvider` 与闭包缓存的键，或另加指定配置文件的参数），票面列为要维护者先定的事；`--project-name` / `--mdb` 那一族同类的不一致（票面第 8 条）。
+
+### 发布包范围生成中段 `0xC0000409` 同偏移连崩的根因查清：整机可提交内存用尽时的分配失败；崩溃笔记多记整机余量（GitHub #78）
+
+- **根因**：2026-10-16 / 10-19 发布包的八次 `0xC0000409`（两个构建各一个偏移）不是某一段生成代码的缺陷，也不是栈溢出。留着 stderr 的七轮，结尾都是 `memory allocation of N bytes failed`（N 在 1.6–3.8 MB）；每一次崩溃前后 3 分钟内，Windows 都诊断出整机「虚拟内存不足」（提交量 87.3–87.5 GB / 上限 87.6 GB）。占着内存的主要是同一台机器上并行的编译器、浏览器和 IDE 代理进程：后端自己最多 5.8 GB，只在一次崩溃时排第一，有两次崩的是几乎空闲的进程；同一时段数据库服务以同样的方式退出。「每次同一个偏移」是分配失败这一种 abort 在一个构建里的固定位置，不指向出事时在跑的代码。证据、演示与「下次再崩怎么查」在 `docs/analysis/2026-11-12-issue78-crash-root-cause.md`。
+- **改**：`process_diagnostics` 的崩溃笔记多三格 `sys_commit_free_mb` / `sys_commit_limit_mb` / `sys_phys_free_mb`（整机还能提交多少、提交上限、空闲物理内存；一次 `GlobalMemoryStatusEx`，不分配内存）。有了它，一条笔记自己分得清三种情形：整机见底而本进程不大（被别的进程牵连）、整机见底且本进程占得最多（自己的占用）、整机还宽裕（一次离谱的申请）。笔记写满 640 字节时照样收行，截断不落在一个汉字中间——原先写满了没有换行，下一条会接在后面。`SIGABRT` 那条笔记的说明改准：C 运行库的 `abort()` 除了本机 C/C++ 代码，Rust 展开途中再 panic 也走到这里。新脚本 `scripts/Get-CrashEvidence.ps1`（只读）把系统事件日志里的应用崩溃、同一时刻的「虚拟内存不足」诊断（当时整机提交量与占用最多的进程）、`crash-notes.log`、崩溃那一轮 stderr 的结尾按时间对到一起。
+- **验证**：`process_diagnostics::tests::a_crash_note_says_how_much_memory_the_machine_had_left`、`…::an_overlong_crash_note_still_ends_its_line_on_a_character_boundary` 随整套跑。`…::each_way_of_aborting_looks_the_same_from_outside` 是手动演示（真的弄死四个子进程，不随整套跑），本机跑过：两处不同的分配失败、直接 `abort()`、展开途中再 panic，退出码都是 `0xC0000409`；事件日志里前两个偏移相同，第三个是另一个偏移，第四个落在 ucrtbase.dll；崩溃笔记前两个是 `alloc_failed`、第四个是 `abort`、第三个没有。对照的 `…::a_stack_overflow_does_not_look_like_an_abort`（同样手动）：栈溢出的退出码是 `0xC00000FD`，偏移落在把栈用完的函数里，笔记是 `stack_overflow`——带上整机余量之后，这条在溢出线程剩下的那点栈上照样写得出来。脚本在本机对 60 天的事件日志跑过：22 次后端与单测程序的崩溃里 15 次与整机内存不足同时。
+- **没做**：那两个构建的二进制与符号文件已不在，当时的偏移解不到函数名和行号（解出来也只是标准库里 abort 的那条指令）。没有在正式进程上复现——那要把整机内存耗尽。分配失败时的调用栈没有进笔记；显式 `process::abort()` 仍然不留笔记。范围生成的持久断点（票面第 3 问）没有动。从 IDE / 代理的终端起的进程崩了系统不记事件、不留转储（继承来的错误模式），取证时发现，没有改。
+
+## 2026-11-11
+
+### 清几何不再删别的范围还挂着的共用几何行（GitHub #142，查 #76 时查出）
+
+- **为什么**：「重新生成模型」的先删、带 `purge_meshes` 的清理模型 / 整库清理、升级清库，在删完本范围产物行之后对范围引用过的每个网格键发 `DELETE inst_geo:⟨键⟩`（2026-10-22，#60）。键里有标准图元的键，而标准图元的 `inst_geo` 行按形状全库共用（所有 BOX 一行，圆柱按段数一行，隐式管身用的也是同一套圆柱键）；`geo_relate` / `tubi_relate` 是 `out` 指着 `inst_geo` 的边，SurrealDB 删节点会把它身上的边一起删掉、不报错。重生成任意一台带 BOX 的设备，全库别的 BOX 的 `geo_relate` 行就没了；带 CYLI 的，同键的管身 `tubi_relate` 行也没了（冷读、重启之后那些支管没有管身）。#76「只改 NAME 再改回，恢复后多一条 `Pos`」的另一半就是它：夹具逐根 `force` 建基线，每灌一根把别的根的 `Pos` 删一遍，增量重算只是把该有的行写了回来。回放复现（未修的二进制）：7998 会话 542 上 `geo_relate` 7 → 1；7997 会话 385 上对一个螺栓小件 `force` 重生成，`tubi_relate` 4635 → 1745、`geo_relate` 15531 → 11686。
+- **改**：`data_interface::mesh_purge` 两道。① 标准图元的键不进删除集：投影里只收烘焙实体的非管身记录，库上 `inst_relate` 里模型面写的、带 `out` 的行不再交出 `insts_flat.geo_hash`（与「管身单位圆柱永不删」同一条理由）。② `delete_inst_geo_rows` 只删没有 `geo_relate` / `tubi_relate` 入边的行，留下的键连 `.mesh` 一起留，日志点名（`MeshPurgeReport::in_use_kept`）；这一道不看键是怎么进删除集的。规格 §4.5.1 / §4.5.1D 同步。
+- **验证**：`cargo test --lib -- mesh_purge` 15 条通过，其中新增 6 条 `mem://` 用例（行由 `render_records` 写）：`deleting_an_inst_geo_row_takes_every_edge_that_points_at_it`（引擎连带删边，根因的记录）、`purging_one_scope_leaves_the_rows_other_scopes_hang_on_shared_primitive_meshes`（收键 → 删本范围行 → 清几何，另两片范围的行一条不少）、`an_inst_geo_row_with_edges_still_pointing_at_it_is_kept_with_its_mesh_file`（共用键硬塞进删除集也删不掉、文件还在）、两个收集口的口径三条。修后二进制的回放：7998 上同一步 `geo_relate` 7 → 7，夹具 `geometry` 例名下的模型面载荷基线与恢复后相同；7997 上同一步 `tubi_relate` 4635、`geo_relate` 15531 都不变，再强制重生成一根支管自己，它的管身行照旧写回。真机没有验。
+- **没动**：烘焙网格照旧按 #60 D1 的口径清（不做跨范围引用计数）；HTTP 回执的四格；`delete_model_subtree` / 整库清理的锁序与「收键 → 删库行 → 删几何」；已经被带走的行不会自己回来（没被窗口碰到的根不写行），要补得整库重建或逐根重新生成。
+
+### `/health` 的能力清单多一格 `mesh_purge_keeps_shared`（GitHub #142）
+
+- **为什么**：上一条修的是「清几何连带删别人的行」，可客户端分不出一台后端修没修。前端在加「落后节点一键更新」，点了可能走强制重新生成；在没修的后端上，那一下会把别的根、别的库挂在同一行几何上的 `geo_relate` / `tubi_relate` 行一起删掉。
+- **改**：`capabilities` 多一格布尔量 `mesh_purge_keeps_shared`，恒为 `true`，和 `mesh_batch_max_keys` 放在一起；值取自 `mesh_purge::KEEPS_SHARED`——立在那两道闸旁边的一句声明，不是开关，HTTP 层不另写一个 `true`。规格 §4.1 写明含义与「旧后端没有这个键 = 没修」，§4.5.1 加一句指回它。
+- **验证**：`mesh_purge::tests::the_keeps_shared_declaration_stands_on_both_gates`（声明与两道闸同在，撤了哪一道这一条就红）、`handlers::tests::health_declares_that_purging_geometry_keeps_what_other_scopes_share`（键名、取值、取值来自声明而不是写死）通过；库单测整套（在隔离工作树里跑的）3121 过，红的 3 条与这次无关（两条是主工作区别人未提交改动里的旧冲突，一条是那棵工作树缺 `vendor\shared`）。
+- **没动**：别的能力格；清几何的行为（上一条）。
+
+### 窗口规划那一行回执只印计划半；元数据门两行不再说「闭包种子不变」（GitHub #75 / #76）
+
+- **为什么**：回执里 `window S→T roots_T=… | …` 那一行的后半段是 e3d-model `IncrementReport::totals_line()`，它把计划账和 `execute_plan` 的执行账印在同一行；gen-model 生产从不跑 `execute_plan`，执行账恒为 0。碰上 `derived=1` 读起来就是「计划重算 1 条派生、执行 0 条、管身 +0 −0」——#75 正文引的就是这一行，而那一根其实照常生成了。另外 `78e3d00b2` 之后不带戳的元数据候选不再做闭包种子，回执里却还写着 `ledger and closure seeds unchanged`。
+- **改**：`window_root_plan` 新加 `plan_totals_line`（字段和顺序照 `totals_line` 的前半段），`build_model_update_plan_from_window` 改用它；元数据门 / 不读属性门两行文案改成实话。只改回执文字。
+- **验证**：单测 `the_window_plan_line_carries_the_plan_half_of_the_increment_account_only`、`the_production_window_plan_does_not_print_the_unexecuted_account` 通过；两条 `#[ignore]` 真库门（`live_ams7997_385_to_387_a_bran_hpos_only_change_plans_one_derived_container`、`live_ams7998_a_name_only_change_regenerates_no_root`）在本机语料上通过。改之前的回放：ams7997 385→387（BRAN 只改 HPOS）任务 `succeeded`、单元 `kind=unit status=generated`、几何 0 动，当晚的 0.1.44 二进制重放同一窗也是 `succeeded`——票上的 `partial` 离线复现不出来；ams7998 546→548 / 548→550（只改 NAME）`touched=0 regen=0`、单元 0 个。
+- **没动**：几何、影响判定、任务状态的算法；e3d-model（`totals_line` 仍给离线工具用）。
+
+### 单元回执的 `geometry_diff` 不再看管身读回来的先后（GitHub #75）
+
+- **为什么**：`unit_geometry_snapshot` 按构件 refno 对前后两份快照，一个构件名下有几条行时（隐式管身都挂在支管的 refno 下）取「并集盒 + 读到的第一条的平移」。两条读路给管身的顺序不同：库上冷读按 `tubi_relate:[pe, 槽位]` 排，投影覆盖按投影记录 id（字符串）排。「前」读库、「后」读投影的那一批——冷重启后的第一批、根被逐出投影之后的一批——里，同一组管身的「第一条」换了一根，没动的支管被数成 `moved=1`、样本是支管自己。回放 ams7997 的 385→387（`24381/145764` 只改 HPOS，四段管身一段没动，`/model/records` 前后是同一组行）就是这样：冷重启后回执写 `{moved 1, sample ["24381_145764"]}`。反过来也漏报：不是第一条的那段管身变了、并集盒又没变时数成没动。#75 要的是「回执和结果一致」。
+- **改**：`RootGeometry::members` 从「每个构件一格」改成「每个构件名下的每一条行」；`diff` 用新加的 `same_rows` 逐条配对——条数相同，且「后」的每一条都能在「前」里配到一条还没被配走、九个分量都在 0.5 mm 容差内的——不按位置对。条数变了算这个构件动了。只有一条行的构件判法与原来逐位相同（差是 NaN 的分量照旧不算动）。回执的形状、`geometry_before` / `geometry_after` 的概要（行数 + 并集盒）不变。
+- **验证**：`cargo test --lib -- unit_geometry_snapshot` 4 条通过，新增 2 条，数据取自这根支管的真实行：`the_diff_does_not_depend_on_the_order_a_branch_s_tubes_are_read_in`（库序与投影序、带容差内的抖动，双向都是空差异；改之前这一条数成 `moved=1`）、`a_tube_that_really_moved_is_counted_whichever_row_it_is`（第三段缩短而并集盒不变、换序、少一段、多一段，都数在支管头上）。回放：同一个二进制上冷重启后重放 385→387，回执 `{moved 0, added 0, removed 0}`。
+- **没动**：`sort_overlay_records` 的顺序（它的注释说与库上一致，对管身其实不一致；`/model/records` 分页中途这根被逐出投影时游标可能错位，没有复现，另记）；容差；样本上限。
+
+### 只改 `COMPRE` 的支撑件不再被元数据门放行（GitHub #132）
+
+- **为什么**：支撑件（`ANCI` 一族）的管外径是 e3d-io 的目录求值替生成器读出来的——`ATTRIB POD` 在设计件自己没有 `LSTU` 时经它的 `COMPRE` 找到被支撑的构件，再走那只构件的 `LSTU` / `HSTU` 到管子的目录件取外径（e3d-io `03414fd`）。读 `COMPRE` 的是设计件自己，而字典判它 DCHC = 0、读取集合那一票又只收 e3d-model 与本仓模型面两半的扫描：只改 `COMPRE` 的候选两票都拿得到，被元数据门放行，支撑件停在旧外径上。护栏 `the_e3d_io_catalogue_evaluation_reads_are_documented_but_not_a_vote` 从那个提交起一直是红的。
+- **改**：e3d-io 目录求值那一侧仍然整侧不投票（它 DCHC = 0 的名字里九个只读在目录行或目录件上，`PURP` 还是老五个元数据名之一），它在**设计元素**上读的名字逐个点名进票：`output/gen_read_set.py` 新增 `E3D_IO_DESIGN_SIDE_READS = ["COMPRE"]`，产物 `generation_read_set.json` 多一格 `e3d_io_catalogue_eval.design_side_names` 并进判决用的 `names`（202 → 203）；`model_impact.rs` 读这一格，镜像护栏的并集改成三半，e3d-io 那条护栏从「DCHC = 0 的名字恰好九个」改成「恰好是目录侧九个加设计侧点名的那几个，设计侧的必须在票里」，并把 `COMPRE` 归设计侧的依据钉在 e3d-io 的源码形状上。读取集合里 DCHC = 0 的成员 18 → 19，元数据门放行数 3941 − 18 → 3941 − 19。
+- **验证**：`data_interface::model_impact` 改之前 50 过 2 败（原护栏加新测试 `a_support_whose_component_reference_alone_changed_is_not_let_through_the_metadata_gate`），改之后 52 过 0 败。APS 样例工程 98 个设计库整条会话链 533 窗里没有一窗在已有元素上改过 `COMPRE`，现有窗口的结果不变。没有上真机。
+- **没动**：被指的构件 `LSTU` / `HSTU` 变了、或管子目录件的外径变了，支撑件仍不跟着重算——设计侧一跳反查查得到 `COMPRE` 的引用者但只为 `POSREF` 上卷，而且真库里 234 条 `COMPRE` 边有 224 条两端不在同一个设计库（探针 `live_probe_component_reference_edges_and_what_the_design_cascade_does_with_them`），另开票。
+
+### 结构连接级联（C2）复核：关节 ↔ 梁两个方向的真库测试与重算范围的量法（GitHub #34）
+
+- **为什么**：e3d-model 把 SCTN / GENSEC 的关节负体接齐之后（11-10 主关节朝向照 Core3D 现算，48 根杆的切口跟着变），「关节变了，被它切的梁要不要重算」成了正确性问题；ADR-090 D2 给 C2 翻缺省定了一道语料门。原有真库测试只有两窗、都是关节那一端单独改。
+- **改**（只加测试，不动生产代码）：`structural_connection::tests::live` 加假定源一条（五本库钉死会话，5,110 条会级联的边逐条假定持属性端单独改，关节 → 梁、梁 → 关节两个方向）、梁端单独改的自然窗口一条（`aps250209_0001` 15→16 / 16→17）、手动量法一条（逐窗两态对拍，量开着多出多少根）。
+- **验证**：`data_interface::structural_connection` 15 过 0 败 1 忽略。量法 2026-11-11 本机：20 个库 130 个真库窗口开着没有一窗多出根；单条边假定单独改时最多多出 3 根。语料门还差的两条与读代码发现的一处（级联目标根走单元级发布只重建点名单元）记在 `docs/plans/2026-10-14-structural-connection-cascade-default-on-checklist.md` §9。
+- **没动**：`model_structural_connection_cascade` 的缺省值。
+
+### 级联目标根不走单元级发布，整根重算（GitHub #144）
+
+- **为什么**：窗口规划器的三条级联（结构连接 C2 / 电缆端点 C8 / 设计引用 P4）把「对端 / 引用者」所在的生成根并进 `regen`，只到根。根怎么重算由单元级发布定：规划器给本窗每个 regen 根都带单元级提示，执行体从 `plan_update(S→T)` 给它切子计划，空才回退整根，不空就只重建点名的那几件。级联目标根自己这一窗若也有改动，子计划不空，而级联要它重算的那一件不在里面——`plan_update` 不认识这条跨元素的依赖。刚体前移（ADR-066 D1 规则 5）与只推回执（ADR-080 D10 条件 3）都有「级联目标根不走便宜路」，局部重建这一档没有。
+- **改**：计划多一格 `ModelUpdatePlan::unit_publish_cascade_target_roots`（`#[serde(default)]`，旧恢复记录读成空名单）；规划器由 `WindowRootSources::unit_publish_cascade_targets` 点名（`plan.regen` ∩ `cascaded_roots()`，只在单元级发布的基线在时算），`warnings` 多一行 `cascade-target roots=N of regen=M […]`；`collect_unit_tasks` 多一个参数，名单上的根不带单元级提示、整根重算。选根一个字没动。ADR-080 实施约束 13、`CONTEXT.md`「单元级发布」词条同步。
+- **验证**：新测试文件 `src/fast_model/unit_publish_cascade_target_tests.rs`。纯内存两条走生产同一段（规划器选根 → 工作单带提示 → 执行体切子计划）：改之前 1 过 1 败（红在「子计划不空、被牵连的那件不在其中，任务却带着单元级提示」），改之后 2 过。真库假定源（`#[ignore]`；ams7999 / ams251183 里带目录正体的 `PJOI` 与它 `CREF` 的梁，把一端当成一窗仅有的候选喂给 e3d-model 真的 `plan_update_with`）：同根的 1,071 对两个方向、跨根的 3 对，`plan_update` 都不点名对端，对端所在的根子计划不空；C2 开着时这些根是级联目标，改之前任务仍带提示（每类抽 60 对时 240 / 240），改之后 0。真库真实窗口（`#[ignore]`；电缆 / 桥架库 5 本，每一步加整条链一窗，33 窗）：级联目标根 9 个改之前都带提示、改之后都不带，其余 40 个根两态逐字相同。全量库单测 3116 过 / 2 败 / 148 忽略（两条败的在 `fast_model::concurrency` 与 `model_record_reader`，改之前就红）。没有上真机。
+- **代价**（量法 `live_measure_what_regenerating_cascade_targets_whole_costs`，只读真库文件）：量 C2 用的那 20 个库各取会话链最后 12 步共 130 窗，缺省配置（C2 关，C8 / P4 开）下「子计划不空的级联目标根」只有 6 个，全是当窗新建的电缆根——没有旧回执，本来就整根重算，**真正从局部重建改成整根重算的根是 0**。C2 也开着的话另有 47 个根，其中 11 个本来就过不了小根门，真正改道 36 个：名下 39,672 个元素，原本只重建 2,292 个单元。
+- **罩不住的**：这条规则只认**开着**的级联。C2 默认关时，「带目录正体的 `PJOI` 与同根的梁」这一形状（ams7999 894 对、ams251183 177 对）不是任何级联的目标，规则不拦——测试如实钉着这一半。真库上还看到两件事：这两本库里带目录正体的 `PJOI` 不给梁出刀（1,071 根梁的账上没有一把它的刀），要跟着变的是反方向（关节原点沿梁轴投到梁端，这一句是读代码）；量过的真实窗口（上面 130 窗、ams7999 整条会话链 235 窗、电缆 / `POSREF` 库 122 窗）里，按两种找法——结构连接一端被点名、对端单元没被点名的两端各建一次（64 处）；改道的根两端整根各生成一次（20 根）——没有找到一件因为这个洞算错的几何。
+
+### 被支撑的管件换了规格，经 `COMPRE` 指着它的支撑件跟着重算（GitHub #143）
+
+- **为什么**：支撑件（`ANCI` 一族）的管外径读的不是自己的属性——e3d-io 目录求值经它的 `COMPRE` 找到被支撑的构件，取那只构件的 `LSTU`（弯头、三通一类）或 `HSTU`（`BRAN`）走到管子的目录件。#132 管住了「支撑件自己的 `COMPRE` 变了」；反方向——被指的构件换了规格——没有人管：设计侧一跳反查（P4）查得到 `COMPRE` 的引用者，却只为 `POSREF` 上卷，引用者在别的设计库时只计数；启动目录复核的反查从变动的目录件走到引用它的管件为止，不再走到指着管件的支撑件。APS 样例工程 234 条 `COMPRE` 边里 224 条两端不在同一个设计库（支撑库指着管道库）；AMS 一条都没有。
+- **改**：`reverse_reference` 新增带条件的名单 `DESIGN_CASCADE_TARGET_READS = [("COMPRE", ["LSTU", "HSTU"])]`——引用者读的是被引用件身上的格，只有这几格在窗口两端取值不同才算（两端各读一遍、逐格比；读不出来按变了算），被引用件只挪位置 / 改名不触发。同库的引用者上卷成根并进 `touched`（于是也在级联目标集里：刚体前移、D10、#144 的规则照旧适用）；别的库里的引用者点名进 `DesignReferenceCascade::handoff_referrers`，规划器把它与 C2 的跨库对端、C8 的跨库引用者一起放进计划的 `cross_db_elements`（`WindowRootSources::cross_db_cascade_elements`），窗口落地之后由现成的跨库交接给那个库排一条只带根名单的 `ModelOnly`。启动目录复核（`expand_reverse_cascade`）的设计侧多走一跳：经 `LSTU` / `HSTU` 表命中的设计件，再到带 `COMPRE` 表的设计库里问一次谁指着它（`ReverseCascade::dependent_referrers`）。反查超点查预算的窗（一窗的变更元素 × 全部成员库的反向表超过 20 万次——成批换规格就是这种窗）整窗照旧判不了、本库已发布的根全部重算，但 `COMPRE` 表改成整张走一遍（`walk_target_read_tables`，成本只跟表的大小有关、不占点查预算），别的库里的支撑件照常点名交接——那个库没有谁替它们兜底。没有新开关，挂在 `model_design_reference_cascade`（默认开）下；窗口里点查一次不多发（P4 本来就查全部反向表）。回执里 `design-reference cascade on` 那一行多 `target_reads=[COMPRE→LSTU|HSTU:N changed/M unchanged]` 与「K 个引用者在别的设计库里…交给跨库交接」两段。
+- **验证**：新增单测 9 条（`data_interface::reverse_reference` 8 条、`window_root_plan` 1 条）：被指构件那两格变了，同库支撑件的根进 `regen`；没变，支撑件的根留在 `advance`；支撑件在别的库，点名交接、按库分组；同一个被引用件两端只读一遍；没有两端可比的调用方只记账；两端比对的口径；名单与 e3d-io 在 `COMPRE` 目标上的读点钉在一起（源码形状）；目录件 → 管件 → 支撑件的再一跳（APS 真文件，不在本机就跳过）；规划器把交接名单原样放进计划。库单测整套 3171 过 / 0 败 / 152 忽略（改之前 3162 / 0 / 151）。两条手动真库测试（`#[ignore]`）：`live_probe_component_reference_edges_and_what_the_design_cascade_does_with_them`——APS 98 个设计库 234 条边，假定被指的构件都换了规格，触发 202 条、不触发 32 条（被指的是桥架，两格都没有），同库上卷 10 个根，跨库点名 192 只支撑件、在各自的库折成 168 个 `SUPPO` 根，折不出根的 0 只；同一个会话读两遍一条都不触发。`live_measure_what_the_component_reference_cascade_adds_on_natural_windows`——被支撑构件所在的 10 个库整条会话链 57 窗：变更元素被 `COMPRE` 指着的 7 窗 97 条边，那两格真变了的 26 条（2 窗），交接过去 26 只支撑件、22 个根；另 71 条不触发；同库多拉 0 根。没有上真机。
+- **没动**：被指构件所在的库不在监听范围就没有窗口，支撑件不跟（C2 / C8 的跨库同一限制）；反查判不了的窗（超点查预算 / 成员库打不开，上面 57 窗里 8 窗）本库已发布的根照旧全部重算，但别的库里的支撑件点不出来、不交接；`POSREF` 的跨库引用者仍只计数；`/health` 的形状、执行体、三条级联的开关。
+
+## 2026-11-08
+
+### 投影删除只有一个入口：锁序、受影响根闭包、退役与作废（ADR-097）
+
+- **为什么**：进程内投影里的删除原先有三条路（投影 / 读透、摄入、整库清理），各写各的锁序和收尾。摄入删内层根时不作废外层根的回执，之后读外层根报 `receipt expects 7, store has 3`；锁序靠源码文本守卫钉，改名就红、真弄反了却测不出；存储的删除方法对整个 crate 公开。
+- **改**：新增删除入口 `data_interface::projection_removal`：`remove_subtree` 收投影两路与摄入删除，`clear_dbnum` 收整库清理的投影那一半（整库快删、整库模型清理、回退重建、升级清库）。锁序定在入口里（锁根排序 try-lock → 按 dbnum 升序拿按库生成锁 → 结算、写墓碑、改投影），先持久后投影；受影响根由 `subtree_closure` 在一把读锁里分成被删根（退役）和外层根（作废），`retire_roots` 一把写锁收尾。摄入那路补上按库生成锁与外层根作废，`delete_persisted_geometry_root` 删除。存储的 `retire_roots`、`clear_dbnum` 要入口才造得出的凭证 `RemovalAuthority`；只在测试里用的 7 个存储方法收进 `#[cfg(test)]`，2 个没人调用的删掉。ADR-082 加一条指向追记，`CONTEXT.md` 补「删除入口」「受影响根」「退役 / 作废」。
+- **验证**：`cargo +nightly test --lib` 2910 通过、0 失败、128 忽略，含入口层的锁行为测试（根锁被占即回「正在生成」、同库生成锁被占时挂起）、`deleting_an_inner_root_keeps_the_outer_root_readable`（外层根残缺的复现，已转绿）、`the_subtree_closure_matches_the_per_root_scan`（与旧的逐根扫描逐一比对）、`an_upgrade_wipe_is_refused_while_the_dbnum_is_generating`；各阶段与上一阶段逐条对比，见 `.planning/2026-11-08-projection-store-root-only/task_plan.md` §8。只跑了 `--lib`：集成测试要替换运行中服务占着的产物，本机跑不了，待停机窗口补跑。
+- **没动**：ADR-082 的逐出判据与时机；回执 / ACK 写入接口与外部对 `receipt()` 的读法（第二期）；房间代号簿记留在存储；`generation_root_lock` / `db_generation_lock` 的实现与粒度；整库清理的锁序与「收键 → 删库行 → 删几何」（仍在 `fast_delete`，后者仍按源码先后守卫钉）。
+
 ## 2026-11-07
+
+### Ref0 统计整体退役：dbnum 归属由 refno 算出（ADR-071 D6 追记）
+
+- **为什么**：refno → dbnum 的规则已经确定（`refno_route::refno_dbnum`），一个库的 Ref0 段从 `pe` 行 id 前缀就能圈出，应用水位只认 `dbnum_watermark`。`dbnum_info_table` / `dbnum_stats_state` 没有读者，却让每个任务收尾多一次走目标索引的 Ref0 快照（阻塞式文件索引遍历）、镜像水化多一次聚合。
+- **改**：删除 `data_interface::ref0_snapshot`、`data_interface::dbnum_stats`、`bin/rebuild_dbnum_stats`；`TaskEnd` 去掉 `info`，收尾一笔只写水位与写入标记；`batch_worker` 去掉 `ref0_snapshot` 阶段；`fast_delete` 只从 `pe` 前缀圈 Ref0，清库不再点名统计行；`dbnum_state` 单库读一条查询、镜像水化少一次聚合，已播种的库缺专用水位行即未初始化（不再从统计回填）；启动 `retire_publish_run_tables` 整表删掉两张统计表，`INCREMENT_STATE_SCHEMA` 不再定义它们；`table_parity::CONTROL_PLANE_TABLES` 收成三张。初始化前清模型面只从 `pe` 圈 Ref0：`pe` 为空而模型面仍有残留时拒绝 `Initial` 直写（T-D-6，先人工清）。`scripts/Test-AmsDbnumIntegrity.ps1` 去掉 pe / 统计对账（表退役后它会恒报 mismatch），只查 pe 有行与 `applied == file_latest`。Python 侧 `sync.baseline` 文档、`test_net_window_ab.py` 的镜像清库与终态签名同步。文档：`CONTEXT.md`、runbook、`web-service-api.md`、ADR-039 作废、ADR-071 D6 追记、`pe-statistics-explicit-maintenance.md` 加退役横幅。
+- **验证**：`cargo +nightly test --lib` 2899 通过、0 失败、127 忽略，含新增 / 改写的 `ref0_ranges_come_from_pe_prefixes_not_from_the_dbnum`、`without_a_dedicated_watermark_a_dbnum_is_uninitialized`、`the_tail_writes_no_ref0_statistics` 与 T-D-6 两条（清得掉就直写、圈不到 Ref0 就拒绝）。集成测试与 bin 本机没编：`cargo check --all-targets` 要替换运行中服务正在用的 `aios-database.exe` 构建产物（os error 5）；这两处只改了一句断言文案与一段文档注释，全 workspace 已无被删项的引用。
+- **没动**：`closes_task`（生产恒为 true，去留另议）；`fast_delete` 没加 refno 硬校验（`pe.dbnum` 按批 / 文件盖，不逐元素解码），规则只在测试里用；`.github/context-cold.md` 是 SigMap 生成物，未手改；历史计划 / 审计 / 发布说明不动。
+
+### 模型水位连续性闸落地：越线拒盖、任务 Partial（ADR-092 D2）
+
+- **为什么**：`model_sesno = math::max` 没有「本任务模型左端 ≤ 库上当前水位」的闸——一窗计划若从左端 30 起算而库上模型水位才 20，中间 (20,30] 没人算过的根会被这一窗的成功收尾直接盖过去，欠账在库上从此不可见（跳盖）。做法 a（`model_plan_base_sesno` 随 `model_floor` 进规划）把工作树里先落了，闸本身是 WP-C。
+- **改**：`TaskEnd` 新增 `model_base_sesno`（窗口批由 `execute_one_dbnum` 算出、随 `DataBatchResult` 带给收尾；无窗批回退 `job.model_start_sesno`；初始化 / 整库重排为 0）。`task_end` 的水位句把所有模型落款格包成 `field = IF {base} <= (model_sesno ?: 0) THEN … ELSE field END`（同一笔事务内读判改写，ADR-092 实施约束 2 的条件表达式形态）；`base ≤ 0` 与未带左端的旧路径 SQL 逐位不变。水位句改 `RETURN id, model_sesno`，回执新增 `model_watermark_discontinuous`；拒盖时模型水位 / 生成器落款 / 目录章 / 房间代号全不盖，`applied_sesno` 与根观测照常落，任务判 `Partial` 并在 warnings 带 `model_watermark_discontinuous` 理由与两端值。`window_root_plan.rs` 模块文档「S 是模型水位」改口为「S 是模型左端」。
+- **验证**：`task_end.rs` 新渲染级单测（左端 30 全格条件化、`None`/`0` 逐位不变）与 in-memory 端到端（左端 30 越过库上 20 拒盖且落款未盖、左端 20 贴住放行、`NONE` 视 0、拨低水位重判）。
+- **没动**：`DATA_BATCH_PARK_AFTER`；`DEAD_ROOT_STREAK`；生成根账本不落库。L2 `ams8000-equi-fail-inject` 跳盖用例随 WP-F；稳态补偿（欠账无人排）是 WP-E，见收口计划。
+
+### 稳态模型补偿：周期对账拍补排 ModelOnly（WP-E / ADR-090 D1）
+
+- **为什么**：`startup_model_recovery_plan` 只在启动核对和手动路上跑——「数据追平、模型落后」的库若之后没有新会话、没重启，没有任何一拍会去排它，欠账只在 `/dbnums` 上挂着。
+- **改**：`startup_reconcile::reconcile_model_catch_up` 挂在周期对账那一拍（`increment_manager` 的 `reconcile` 分支、`sweep_watch_dirs` 之后）：范围 = 监听域 ∩ 当前 MDB 的 DESI 成员，稳态判据 `applied_sesno == file_latest_sesno`（文件回退等数据面裁决），水位判据复用 `startup_model_recovery_plan`，入队形状与启动核对逐位相同（`intent=ModelOnly`、左端 `model_sesno`、右端 `applied`、文件名取库上登记值）。三条节流闸任一命中不排：队列已有该库行（任何状态）、欠账根全在退避期（按 `model_root_ledger::deferral(dbnum, root, applied)` 逐根核，空欠账集不算）、数据批次 park。判定抽成纯函数 `steady_catch_up_plan`（水位三格 + 三条事实），真值表单测与生产同一条判据。`/health` 新增 `model_catch_up_enqueued_total`。
+- **验证**：`startup_reconcile` 新增真值表单测（稳态落后排 / 追平不排 / 非稳态不排 / 三条闸各自挡 / 没盖过整库重排）；8/8 通过。
+- **没动**：启动核对路径逐位不变；补偿任务与正常批次共用同一入队口，`AlreadyCovered` 合并仍生效。
 
 ### 显示用粗网格按 L0 键预生成、按盘分拣、可回填（ADR-096）
 
@@ -478,6 +1395,17 @@
   `a_remount_tick_gates_the_replan_behind_plan_health`（闸在重解析之前且有早退）、
   `the_task_probe_reads_the_cached_watch_dir_plan`（探针只读 `latest_for`）。
 - **计划**：`docs/plans/2026-10-15-watch-root-scan-healthy-skip-plan.md`。
+
+## 0.1.45 — 2026-11-13
+
+### 房间欠账清扫器（#153）：没新会话的库也按 tick 补跨库房间陈旧；跨仓 `is_current` 护栏改去空白比对
+
+- **为什么**：房间定义（`FRMW` / `PANE`）在库 A、房里的设备在库 B 是常态（AMS 样例工程就是这样分的）。库 A 的地板轮廓挪走之后，A 这一窗正常做完、房间拓扑按新位置重建，A 还把 B 命中的元素连同祖先链停进了 B 的停放槽；但库 B 没有新会话、没有任务，没人读那个槽，库上 `room_relate` 边一直指着已经不在这间房里的设备。发现机制其实两层都有——电平型（A 的常驻重建让 `input_version` 变，全 MDB 每个库的 `model_room_generation` 同时不再等于常驻代号）与边沿型（`room_reverse::park` 的停放槽）——两层都只在「目标库有任务」时才被读，缺的只是**一个不依赖会话的驱动**。
+- **改**：新增周期清扫器（`src/data_interface/room_recompute.rs` 的 `sweep_once` / `ensure_debt_sweep_started`，在 `web_service::serve_with_ready` 里起一次）。每个 tick 从新加的 `owed_dbnums_in_scope() -> Option<Vec<u32>>` 取「期望集内还欠着的库」，逐个跑既有的 `recompute_dbnum_room_edges_now(dbnum, "debt_sweep")`。名单函数与 `alignment_debt_health` 同一判法（含「期望集内、水位行还没建」那一类），但只回名单，不从 JSON 反解。门与既有各条同源、不新造判据：名单回 `None`（开关关着 / 非落盘 / 常驻参照没装上）跳过；单库 `try_lock_dbnum_task` 拿不到 = 那个库有任务在飞，跳过它交给任务路径。旋钮 `AIOS_ROOM_DEBT_SWEEP_SECS`（缺省 60）、`AIOS_ROOM_DEBT_SWEEP_DBNUMS_PER_TICK`（缺省 2），0 与非数字退回缺省；29 库规模约 15 分钟收敛。走的是电平型持久水位行那一路，**不读进程内停放槽**——进程重启后停放物没了照样补得回来。
+- **读数面**：`/health.room_build.debt_sweep` = `{in_flight, last_tick_at, last_swept, skipped}`；`last_swept[].scope` 区分「整库补的」与「有任务在飞、交给它自己」，`skipped` 是整轮跳过时的原因。没跑过（`"还没跑过"`）≠ 零欠账，两者不混。
+- **验证**：新增 `debt_sweep_knobs_default_and_override`（缺省 / 覆盖 / 0 / 非数字四个边界）、`debt_sweep_health_reports_never_ran`；`cargo test --offline room_recompute::` 21 过 / 0 败。全量 `cargo test --offline --all-targets` 3484 过 / 0 败。回放 `t4-room-panel-xdb` / `t4-room-rename-xdb` 待跑（这一版只有单测）。
+- **没做**：同步语义没做到——票面要求的「那一窗做完之后受影响成员不管在哪个库就是新的」仍需方案 S（抽 `recompute_targeted_for_library` 共用，让 A 的定向重算直接跨库重算，而不是停放）。这一版先把「一直陈旧」压到「最多一个 tick 周期」，票保持开启。
+- **顺带修**：`tests/refno_native_guards.rs` 里 `is_current` 的两处断言改成去空白比对。`direct_tree::is_current` 早被 rustfmt 拆成 `self.reader` / `.view()` / `.is_ok_and(...)` 三行（`f888e9dc2` 起），逐字匹配 `"self.reader.view()"` 从那时起就红，护栏没跟上。语义没放松：链里少一环照样红。
 
 ## 0.1.44 — 2026-10-26
 
@@ -4119,7 +5047,7 @@
 
 ### 修：搜索根去重与闭包 key 改用字面 `path_key`，掉线 UNC 不再绕过扫描线程的 15 s 上限（ADR-078 追记）
 
-- 起因：用现场服务器 `\\10.181.11.245\PDM`（445 不通）实测 `POST /api/v1/setup/probe/mdb`：wall **21,083 ms**，
+- 起因：用现场服务器 `\\<文件服务器>\<共享>`（445 不通）实测 `POST /api/v1/setup/probe/mdb`：wall **21,083 ms**，
   可 `roots[1].scan_ms = 0`、problem 报的是 OS 的 `os error 53` 而不是「扫描 15 s 未答」——等的不是扫描线程，
   是线程起来**之前**调用方就对每个根调了 `project_paths::path_identity` → `std::fs::canonicalize`，它在掉线 UNC
   上把调用方线程阻塞到 OS 自己放弃（PowerShell `[IO.Directory]::Exists` 同一路径同样 21 s）。三处：

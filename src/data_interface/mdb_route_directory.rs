@@ -35,14 +35,20 @@ use super::cata_closure::CataDbLocator;
 static ACTIVE_DIRECTORY: RwLock<Option<Arc<MdbRouteDirectory>>> = RwLock::new(None);
 
 pub fn register_active(directory: Arc<MdbRouteDirectory>) {
-    *ACTIVE_DIRECTORY.write().unwrap_or_else(PoisonError::into_inner) = Some(directory);
+    *ACTIVE_DIRECTORY
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = Some(directory);
 }
 
 pub fn active(project: &str, mdb: &str) -> Option<Arc<MdbRouteDirectory>> {
-    ACTIVE_DIRECTORY.read().unwrap_or_else(PoisonError::into_inner)
+    ACTIVE_DIRECTORY
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
         .as_ref()
-        .filter(|directory| directory.project() == project
-            && directory.mdb().trim_start_matches('/') == mdb.trim_start_matches('/'))
+        .filter(|directory| {
+            directory.project() == project
+                && directory.mdb().trim_start_matches('/') == mdb.trim_start_matches('/')
+        })
         .cloned()
 }
 
@@ -152,6 +158,22 @@ fn is_dependency_route_type(db_type: &str) -> bool {
     DEPENDENCY_ROUTE_TYPES
         .iter()
         .any(|wanted| wanted.eq_ignore_ascii_case(db_type))
+}
+
+fn dependency_header_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::env::var("AIOS_REMOTE_IO_PERMITS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(16)
+            .clamp(1, 32);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|index| format!("dep-dir-hdr-{index}"))
+            .build()
+            .expect("build dependency header thread pool")
+    })
 }
 
 fn project_db_key(project: &str, dbnum: u32) -> (String, u32) {
@@ -375,11 +397,13 @@ impl Clone for MdbRouteDirectory {
 
 impl MdbRouteDirectory {
     /// 从已解析的 MDB 成员清单造目录。零元素 I/O；`template_dir` 只参与拼模板路径。
+    /// 补充成员（`extra_element_dbnums`，ADR-095）排在 CURD 声明之后，与声明的库同样路由。
     pub fn from_membership(membership: &MdbMembership, template_dir: impl Into<PathBuf>) -> Self {
+        let databases: Vec<MdbDatabase> = membership.model_databases().cloned().collect();
         Self::from_databases(
             membership.project(),
             membership.mdb(),
-            membership.databases(),
+            &databases,
             template_dir,
         )
     }
@@ -488,36 +512,70 @@ impl MdbRouteDirectory {
     /// 目录遍历口径照 `InMemoryCataLocator::build_from_dir_matching`（深度 8、跳过 `back`/`backup`），
     /// 只是不再逐库扫 ref0。
     pub fn add_dependency_dir(&mut self, project: &str, root_dir: &Path) -> DependencyScan {
-        let mut discovered: Vec<(DbBasicInfo, PathBuf)> = Vec::new();
-        for entry in walkdir::WalkDir::new(root_dir)
-            .max_depth(8)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            if !entry.file_type().is_file() {
-                continue;
+        use rayon::prelude::*;
+
+        let scan_dirs = match super::project_paths::collect_db_dirs_in(root_dir) {
+            Ok(dirs) if !dirs.is_empty() => dirs,
+            _ => vec![root_dir.to_path_buf()],
+        };
+        let mut candidate_paths: Vec<PathBuf> = Vec::new();
+        for dir in scan_dirs {
+            for entry in walkdir::WalkDir::new(&dir)
+                .max_depth(1)
+                .into_iter()
+                .filter_map(Result::ok)
+            {
+                let file_type = entry.file_type();
+                let path = entry.path();
+                if file_type.is_dir() || (file_type.is_symlink() && path.is_dir()) {
+                    continue;
+                }
+                if !file_type.is_file() && !path.is_file() {
+                    continue;
+                }
+                if path.components().any(|component| {
+                    matches!(
+                        component
+                            .as_os_str()
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            .as_str(),
+                        "back" | "backup"
+                    )
+                }) {
+                    continue;
+                }
+                if !super::increment_manager::is_candidate_db_file(path) {
+                    continue;
+                }
+                candidate_paths.push(path.to_path_buf());
             }
-            let path = entry.path();
-            if path.components().any(|component| {
-                matches!(
-                    component
-                        .as_os_str()
-                        .to_string_lossy()
-                        .to_ascii_lowercase()
-                        .as_str(),
-                    "back" | "backup"
-                )
-            }) {
-                continue;
-            }
-            let Some(header) = DbBasicInfo::read(path) else {
-                continue;
-            };
-            if header.db_no == 0 || !is_dependency_route_type(&header.db_type) {
-                continue;
-            }
-            discovered.push((header, path.to_path_buf()));
         }
+        let discovered: Vec<(DbBasicInfo, PathBuf)> = if candidate_paths.len() <= 1 {
+            candidate_paths
+                .into_iter()
+                .filter_map(|path| {
+                    let header = DbBasicInfo::read(&path)?;
+                    if header.db_no == 0 || !is_dependency_route_type(&header.db_type) {
+                        return None;
+                    }
+                    Some((header, path))
+                })
+                .collect()
+        } else {
+            dependency_header_pool().install(|| {
+                candidate_paths
+                    .into_par_iter()
+                    .filter_map(|path| {
+                        let header = DbBasicInfo::read(&path)?;
+                        if header.db_no == 0 || !is_dependency_route_type(&header.db_type) {
+                            return None;
+                        }
+                        Some((header, path))
+                    })
+                    .collect()
+            })
+        };
         let collapsed = super::extract_family::collapse_extract_families(
             discovered
                 .iter()
@@ -679,7 +737,15 @@ impl MdbRouteDirectory {
                 Ok(identity) => identity,
                 Err(error) => {
                     if state.unreadable.insert(route.dbnum) {
-                        crate::process_diagnostics::event(0, "increment.file.failed", &format!("dbnum={} path={} error={error}", route.dbnum, route.path.display()));
+                        crate::process_diagnostics::event(
+                            0,
+                            "increment.file.failed",
+                            &format!(
+                                "dbnum={} path={} error={error}",
+                                route.dbnum,
+                                route.path.display()
+                            ),
+                        );
                         log::warn!(
                             "[route-poll] dbnum {} 的文件 {} stat 不到，本轮跳过：{error}",
                             route.dbnum,
@@ -697,48 +763,79 @@ impl MdbRouteDirectory {
                     let observed = (|| -> anyhow::Result<_> {
                         let mut view = e3d_io::session::DbView::open(&route.path)?;
                         let chain = view.walk_sessions()?;
-                        let latest = chain.first().ok_or_else(|| anyhow::anyhow!("empty session chain"))?;
-                        let crossed = previous.is_some_and(|old| chain.windows(2).any(|pair| {
-                            pair[0].sesno > old.latest_sesno && pair[0].tail.as_ref().is_some_and(|tail|
-                                tail.base_sesno != 0 && tail.base_sesno < pair[1].sesno)
-                        }));
-                        Ok((latest.sesno, latest.tail.as_ref().map(|tail| tail.base_sesno), crossed))
+                        let latest = chain
+                            .first()
+                            .ok_or_else(|| anyhow::anyhow!("empty session chain"))?;
+                        let crossed = previous.is_some_and(|old| {
+                            chain.windows(2).any(|pair| {
+                                pair[0].sesno > old.latest_sesno
+                                    && pair[0].tail.as_ref().is_some_and(|tail| {
+                                        tail.base_sesno != 0 && tail.base_sesno < pair[1].sesno
+                                    })
+                            })
+                        });
+                        Ok((
+                            latest.sesno,
+                            latest.tail.as_ref().map(|tail| tail.base_sesno),
+                            crossed,
+                        ))
                     })();
                     if read_started.elapsed() >= std::time::Duration::from_millis(250) {
-                        println!("[route-poll] slow-session dbnum={} elapsed_ms={} initial={} ok={} path={}",
-                            route.dbnum, read_started.elapsed().as_millis(), previous.is_none(),
-                            observed.is_ok(), route.path.display());
+                        println!(
+                            "[route-poll] slow-session dbnum={} elapsed_ms={} initial={} ok={} path={}",
+                            route.dbnum,
+                            read_started.elapsed().as_millis(),
+                            previous.is_none(),
+                            observed.is_ok(),
+                            route.path.display()
+                        );
                     }
                     match observed {
                         Ok(value) => value,
                         Err(error) => {
                             if state.unreadable.insert(route.dbnum) {
-                                crate::process_diagnostics::event(0, "increment.file.failed", &format!("dbnum={} session error={error:#}", route.dbnum));
+                                crate::process_diagnostics::event(
+                                    0,
+                                    "increment.file.failed",
+                                    &format!("dbnum={} session error={error:#}", route.dbnum),
+                                );
                             }
-                            log::warn!("[route-poll] dbnum {} session read failed: {error:#}", route.dbnum);
+                            log::warn!(
+                                "[route-poll] dbnum {} session read failed: {error:#}",
+                                route.dbnum
+                            );
                             continue;
                         }
                     }
                 }
             };
             if state.unreadable.remove(&route.dbnum) {
-                crate::process_diagnostics::event(0, "increment.file.recovered", &format!("dbnum={} path={}", route.dbnum, route.path.display()));
+                crate::process_diagnostics::event(
+                    0,
+                    "increment.file.recovered",
+                    &format!("dbnum={} path={}", route.dbnum, route.path.display()),
+                );
                 log::info!(
                     "[route-poll] dbnum {} 的文件 {} 又能读了",
                     route.dbnum,
                     route.path.display()
                 );
             }
-            if let Observation::Changed { from, to, kind } =
-                state.ledger.observe_session(route.dbnum, super::db_generation::Observed::new(identity, latest_sesno, base_sesno))
-            {
+            if let Observation::Changed { from, to, kind } = state.ledger.observe_session(
+                route.dbnum,
+                super::db_generation::Observed::new(identity, latest_sesno, base_sesno),
+            ) {
                 changes.push(RouteRefresh {
                     dbnum: route.dbnum,
                     db_type: route.db_type.clone(),
                     path: route.path.clone(),
                     from,
                     to,
-                    kind: if crossed_backtrack { super::db_generation::GenerationChange::RolledBack } else { kind },
+                    kind: if crossed_backtrack {
+                        super::db_generation::GenerationChange::RolledBack
+                    } else {
+                        kind
+                    },
                 });
             }
         }
@@ -767,10 +864,18 @@ impl MdbRouteDirectory {
     /// Process-local observation only; no filesystem access on a health request.
     pub fn health(&self) -> serde_json::Value {
         let state = self.poll_state();
-        let failed: BTreeSet<_> = state.unreadable.iter().copied()
-            .chain(self.declared_without_file.keys().copied()).collect();
-        let stale: Vec<_> = state.unreadable.iter().copied()
-            .filter(|dbnum| state.ledger.get(*dbnum).is_some()).collect();
+        let failed: BTreeSet<_> = state
+            .unreadable
+            .iter()
+            .copied()
+            .chain(self.declared_without_file.keys().copied())
+            .collect();
+        let stale: Vec<_> = state
+            .unreadable
+            .iter()
+            .copied()
+            .filter(|dbnum| state.ledger.get(*dbnum).is_some())
+            .collect();
         serde_json::json!({
             "status": if failed.is_empty() { "ready" } else { "degraded" },
             "route_count": self.len(),
@@ -1371,6 +1476,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn dependency_dir_scans_only_db_subdirs_and_filters_non_candidate_files() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("acp");
+        let db_dir = root.join("acp000");
+        let pic_dir = root.join("amspic");
+        let mac_dir = root.join("amsmac");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&pic_dir).unwrap();
+        std::fs::create_dir_all(&mac_dir).unwrap();
+
+        let valid_cata = write_fake_db(&db_dir, "acp7100_0001", 7_100, "CATA");
+        // Valid E3D header bytes, but non-candidate copy filename: must be rejected before open.
+        let _copy_cata = write_fake_db(&db_dir, "acp7100_0001 copy", 7_100, "CATA");
+        let valid_prop = write_fake_db(&db_dir, "acp7200_0001", 7_200, "PROP");
+        // Inside non-*000 dirs: must not be walked at all.
+        let _in_pic = write_fake_db(&pic_dir, "acp7300_0001", 7_300, "CATA");
+        let _in_mac = write_fake_db(&mac_dir, "acp7400_0001", 7_400, "CATA");
+
+        let mut directory = MdbRouteDirectory::from_databases("ams", "ALL", &[], TEMPLATE_DIR);
+        let scan = directory.add_dependency_dir("acp", &root);
+        assert_eq!(
+            scan,
+            DependencyScan {
+                candidates: 2,
+                added_routes: 2,
+                duplicate_keys: 0,
+            },
+            "{scan:?}"
+        );
+        assert_eq!(directory.route_dbno(7_100).unwrap().path, valid_cata);
+        assert_eq!(directory.route_dbno(7_200).unwrap().path, valid_prop);
+        assert!(matches!(
+            directory.route_dbno(7_300),
+            Err(RouteError::DbNotInMdb { .. })
+        ));
+        assert!(matches!(
+            directory.route_dbno(7_400),
+            Err(RouteError::DbNotInMdb { .. })
+        ));
+    }
+
     // ---- 会话世代：四页合成库（描述符 + 会话页 + 索引叶 + 记录），照 refno_native_stage0.rs 的写法 ----
 
     const WORDS_PER_PAGE: u32 = 64;
@@ -1450,8 +1597,12 @@ mod tests {
     fn poll_detects_backtrack_between_two_observations() {
         let tmp = tempfile::tempdir().unwrap();
         let path = write_session_db(tmp.path(), "ams8000_0001", 8000, "DESI", 242, 0);
-        let directory = MdbRouteDirectory::from_databases("ams", "ALL",
-            &[declared(8000, 1, "/AMS/DESI", path.to_str())], TEMPLATE_DIR);
+        let directory = MdbRouteDirectory::from_databases(
+            "ams",
+            "ALL",
+            &[declared(8000, 1, "/AMS/DESI", path.to_str())],
+            TEMPLATE_DIR,
+        );
         assert!(directory.poll_generations().is_empty());
         // 244 is an ordinary save on 243, but 243 rolled back to 239 from 242.
         let full_pages = |sesno| {
@@ -1695,15 +1846,25 @@ mod tests {
                 shadowed: Vec::new(),
             },
         ];
-        let directory = MdbRouteDirectory::from_databases("AvevaMarineSample", "ALL", &databases, "T");
+        let directory =
+            MdbRouteDirectory::from_databases("AvevaMarineSample", "ALL", &databases, "T");
         let foreign = directory.route_dbno(7_001).unwrap_err().to_string();
-        assert!(foreign.contains("项目 ACP") && foreign.contains("acp000"), "{foreign}");
+        assert!(
+            foreign.contains("项目 ACP") && foreign.contains("acp000"),
+            "{foreign}"
+        );
         assert!(foreign.contains("project_search_paths"), "{foreign}");
         let own = directory.route_dbno(8_100).unwrap_err().to_string();
-        assert!(own.contains("本项目") && !own.contains("project_search_paths"), "{own}");
+        assert!(
+            own.contains("本项目") && !own.contains("project_search_paths"),
+            "{own}"
+        );
 
         let grouped = directory.declared_without_file_by_project();
-        assert_eq!(grouped.get(&Some("ACP".to_string())), Some(&vec![7_001, 7_009]));
+        assert_eq!(
+            grouped.get(&Some("ACP".to_string())),
+            Some(&vec![7_001, 7_009])
+        );
         assert_eq!(grouped.get(&None), Some(&vec![8_100]));
     }
 
@@ -1725,12 +1886,25 @@ mod tests {
         let raw = "14 geometry element(s) failed: [(17496/156982, \"db 7001 没注册进这个 DbSet，resolver 也给不出它的文件\"), (17496/156983, \"db 7001 没注册进这个 DbSet，resolver 也给不出它的文件\")]";
         let explained = explain_unregistered_dbs_with(raw, &directory);
         assert!(explained.starts_with(raw), "{explained}");
-        assert!(explained.contains("dbnum 7001：MDB /ALL 声明了 dbnum 7001"), "{explained}");
+        assert!(
+            explained.contains("dbnum 7001：MDB /ALL 声明了 dbnum 7001"),
+            "{explained}"
+        );
         assert!(explained.contains("项目 ACP"), "{explained}");
-        assert_eq!(explained.matches("项目 ACP").count(), 1, "同一个库号只解释一次");
-        assert_eq!(explain_unregistered_dbs_with("nothing to see", &directory), "nothing to see");
+        assert_eq!(
+            explained.matches("项目 ACP").count(),
+            1,
+            "同一个库号只解释一次"
+        );
+        assert_eq!(
+            explain_unregistered_dbs_with("nothing to see", &directory),
+            "nothing to see"
+        );
         let not_in_mdb = explain_unregistered_dbs_with("db 9999 没注册进这个 DbSet", &directory);
-        assert!(not_in_mdb.contains("不在 MDB /ALL 的声明里"), "{not_in_mdb}");
+        assert!(
+            not_in_mdb.contains("不在 MDB /ALL 的声明里"),
+            "{not_in_mdb}"
+        );
 
         // GitHub #46：依赖目录扫描补上的路由（MDB 没声明）也要说清——它有路由，但生成不读它。
         let mut directory = directory;

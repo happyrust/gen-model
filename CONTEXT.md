@@ -62,6 +62,50 @@ _Avoid_: 单元根、unit root
 `datacenter_delete` 是“曾发生过删除或改名”的事件表。主键只取 refno 值：`datacenter_delete:⟨ref0_ref1⟩`，不把 `pe` 记录链接或 `name` 放进 ID；写入用 `INSERT IGNORE`，同一 refno 只保留首次事件，重放与后续再改名均忽略。写前批量点查同 ID 的 `datacenter_version`，只有已经发布到中台的 refno 才记录。字段 `refno / name（首次事件的老位号）/ type（单元 noun）/ zone_refno（沿 owner 链最近的 ZONE，链断为 NONE）/ dbnum / sesno / sesno_time / reason（deleted | renamed）`。两种来源、都只看交付单元**自身**：被删（S 侧墓碑上的位号）、`NAME` 改了（改前的位号）；下属管件的增删改名不记。写者只有增量的随窗语句（`increment_pipeline::render_datacenter_delete_insert_ignore`）；本仓不消费也不删除，后续处理交给第三方。不进 `fast_delete::RANGE_TABLES`：回退 / 重初始化 / 删库都不清。预览回执 `DbnumPreview.datacenter_delete_rows` 只计本窗口实际符合发布存在性门的尝试写入数。对外只有一条**只读**口 `GET /api/v1/datacenter/deletes`（spec §4.14，`datacenter_delete_reader`）：分页、按 ZONE / dbnum / reason / sesno 起点 / 时间范围（`sesno_time`，`[from, to)`）筛，每行附 `published` 和版本状态（新写事件正常恒为已发布），不带 `instance_code`。来源 plant-ui #1，计划 `docs/plans/2026-09-22-datacenter-delete-records-dev-plan.md`。
 _Avoid_: 删除标记、`datacent_delete`（issue 原文的笔误）、把它当 `datacenter_version` 的 Delete 状态（那条照旧并存，消费端按 `instance_code` 去重）
 
+**提资 (Datacenter Submission)**：
+把最小交付单元的数据交给数据中台的动作，由 rs-server 执行、plant-ui 发起。需求文字里的「发布」「预发布」「二次发布」说的都是它。
+_Avoid_: 发布（本文件里的「发布」专指模型记录落地，见「单元级发布」「模型发布策略」）、预发布、推送
+
+**提资版本记录 (Submission Version Record)**：
+`datacenter_version` 的一行，记一个提资过的单元：实例编码、状态、上一次提资时的基准。rs-server 在提资成功时写；本仓的增量只改它的状态（`Modify` / `Delete`），其余只读。
+_Avoid_: 版本表、单元版本表（那是从会话链按需算的模型版本，ADR-081）、发布记录
+
+**提资基准 (Submission Baseline)**：
+名称口径缺省拿来和当前状态比的那个会话，代表上一次提资时的内容。取提资版本记录上的「提资时的会话号」（rs-server 在提资成功时记下）；旧记录没有这个数时，退回用记录上已有的那个会话号；两个都没有的单元按已修改处理。
+_Avoid_: 发布水位、基线（单说时指测试的金基线或文档的基线提交）、第一次提资时的状态
+
+**refno 口径 (Refno-keyed Identity)**：
+把参考号当作构件唯一身份的认法：参考号相同才是同一个构件，删掉后同名重建算「旧的删除、新的新增」。增量处理、任务回执、模型落库和现有接口都按它，不因名称口径而改。
+_Avoid_: 参考号过滤、旧口径
+
+**名称口径 (Name-keyed Identity)**：
+把 E3D 里存的 `NAME` 当作构件身份的认法：同一个库里名称整串相同（带前导斜杠、只去首尾空白、区分大小写）就是同一个构件，不看参考号。它是对同一份数据的另一种读法，按需算出、不落库；结果只有新增、删除、修改、未修改四类，另标是否换号。它只覆盖有真实名字的最小交付单元；没有真实名字的单元不在结果里，提资对它们照旧判断。ADR-098，方案 `docs/plans/2026-11-10-name-keyed-increment-dev-plan.md`。
+_Avoid_: 按名称过滤（它不筛掉任何数据）、名称增量、后处理表、跨库配对
+
+**真实名字 (Real Name)**：
+设计人员起的名称：`NAME` 非空，并且不是自动命名。有真实名字的元素叫有名构件。
+_Avoid_: 有效名称、非空名称（自动命名的名称也非空）
+
+**有名构件 (Named Element)**：
+`NAME` 非空、且不属于自动命名的元素。名称口径只给有名构件出行；没有名字的和自动命名的元素不出行。
+_Avoid_: 具名元素、命名构件
+
+**自动命名 (Auto-generated Name)**：
+以配置的前缀开头的名称，缺省是 `/Copy-of-` 和 `/Copy-(数字)-of-`：E3D 复制元素时带出来的，不是设计人员起的。名称口径把自动命名的元素当作没有名字。
+_Avoid_: 复制件（rs-server 的说法，按「名字里含 Copy-of」判，范围不同）、缺省名（rs-server 指「类型 序号」这种显示名）、临时名
+
+**名下 (Under a Name)**：
+一个有名构件名下的东西，是它自己加上挂在它下面、没有真实名字的成员（无名的和自动命名的）。这些成员的增、删、改算作这个有名构件的修改；只是换了参考号、内容和顺序都没变的不算。这叫上卷到名下。
+_Avoid_: 忽略无名成员、上卷（单说时指沿属主链折到生成根，与上卷到名下是两回事）
+
+**换号 (Renumbering)**：
+名称口径下，同一个名称前后对应的参考号不同：删掉后同名重建，或复制一份改回原名再删掉原件。它是标注，不是类别，换号的构件可以是未修改，也可以是修改。
+_Avoid_: 仅参考号变化（需求表的说法，还包含「内容没变」；换号本身不含这层意思）、refno 漂移
+
+**接替 (Succession)**：
+已提资的单元让出了名称，同一个库里又有新单元用上这个名称，新单元接替旧单元。名称让出来有两种来法：旧单元被删掉；或者旧单元先改了名（同库不能重名，想让复制件用回原名，得先把原件删掉或改名）。两种都算接替：旧参考号的那条交付删除记录（原因是删除或改名）标为「已被接替」，提资不再为它推送删除，提资版本记录转到新参考号。
+_Avoid_: 顶替、覆盖、`superseded`（任务回执的 `supersedes` / `superseded_by` 指补排任务之间的替代）
+
 **正常颗粒 (Normal Granularity)**：
 生成根的另一种：当变化元素**没有** MDU 祖先时采用的默认口径，等同于自动 watch 路径长期使用的 significant owner 口径（而非「整个 ZONE 兜底」，也非「跳过」）。
 _Avoid_: 常规颗粒、默认颗粒、ZONE 兜底
@@ -119,7 +163,7 @@ _Avoid_: 几何影响、is_geometry_update
 _Avoid_: 便宜路径（泛指时）、只刷世界矩阵（老 PE 规划器 `update_world_transforms` 的做法，不动 CAS / 投影 / 落款）、局部发布
 
 **单元级发布 (Unit-Level Publish)**：
-拿到一个要重算的生成根之后，只重建 `plan_update(S→T)` 点名的那几件单元（单元 = 投影里的一条记录，键 `GeometryId`，与 `manifest_hash` 的去重键同一个），以局部清单（`Partial`，见「局部清单」）叠在同一份**根级**回执之下发布，其余记录原地不动（ADR-080）。它是 ADR-056 D3「根级整根重算」的第二个例外（第一个是 ADR-066 刚体前移），三条路的优先序定死为 transform 优先、unit 兜底、整根重算保底；闸（回执 vs 计划基线）/ 管段完整性门 / 设计窗之外的目标变化 / 生产方任一条不成就回退整根 regen，回退永远正确、只是不省。core 的对应物是 `css/SEGREP`（单图元重建）而不是 `add/REPELE`（整件重画）——「模型影响」里 `Regen` 一档在 core 交互路本就分这两级，本词条把我方的 `Regen` 也拆成整根 / 单元两档；选根一个字不改，它只改「拿到一根之后在根内做什么」。只被 `no_model` 候选碰到的根（本窗名下没有一件几何要变）发一份空 `Partial` 只推回执（D10）。2026-10-01 量完（GitHub #37）：前两门过（全语料 2,480 根 DIFF 0），第三门**整窗不过**——逐根单元路只要整根路的 30%，但生产方每窗要再算一遍计划、逼出一端 `DbSet` 重建，969 窗里 910 窗反而更慢；定为不翻，先让生产方复用规划器那一份（ADR-080 追记 2026-10-01）。开关 `model_unit_level_publish` **默认开**（2026-10-14 翻，Issue #50），`false` 显式关；环境变量 `AIOS_MODEL_UNIT_LEVEL_PUBLISH=0` 可一键关回。D10 另要三条级联同开。
+拿到一个要重算的生成根之后，只重建 `plan_update(S→T)` 点名的那几件单元（单元 = 投影里的一条记录，键 `GeometryId`，与 `manifest_hash` 的去重键同一个），以局部清单（`Partial`，见「局部清单」）叠在同一份**根级**回执之下发布，其余记录原地不动（ADR-080）。它是 ADR-056 D3「根级整根重算」的第二个例外（第一个是 ADR-066 刚体前移），三条路的优先序定死为 transform 优先、unit 兜底、整根重算保底；闸（回执 vs 计划基线）/ 管段完整性门 / 设计窗之外的目标变化 / 生产方任一条不成就回退整根 regen，回退永远正确、只是不省。core 的对应物是 `css/SEGREP`（单图元重建）而不是 `add/REPELE`（整件重画）——「模型影响」里 `Regen` 一档在 core 交互路本就分这两级，本词条把我方的 `Regen` 也拆成整根 / 单元两档；选根一个字不改，它只改「拿到一根之后在根内做什么」。只被 `no_model` 候选碰到的根（本窗名下没有一件几何要变）发一份空 `Partial` 只推回执（D10）。级联（结构连接 C2 / 电缆端点 C8 / 设计引用 P4）的目标根不带单元级提示、整根重算（2026-11-11，GitHub #144，ADR-080 实施约束 13）：级联要它重算的那一件不在 `plan_update` 切给它的子计划里；只认开着的级联，C2 默认关时只有它认得的依赖（`FIXING ↔ STWALL`、`SCOJ` / `SUBJ` 关节、跨库的结构连接）罩不住——「带目录正体的 `PJOI` ↔ 梁」「不成单元却给梁出刀的关节 → 梁」2026-11-12 起由 e3d-model 的关节级联在单元这一层接住，不在此列。2026-10-01 量完（GitHub #37）：前两门过（全语料 2,480 根 DIFF 0），第三门**整窗不过**——逐根单元路只要整根路的 30%，但生产方每窗要再算一遍计划、逼出一端 `DbSet` 重建，969 窗里 910 窗反而更慢；定为不翻，先让生产方复用规划器那一份（ADR-080 追记 2026-10-01）。开关 `model_unit_level_publish` **默认开**（2026-10-14 翻，Issue #50），`false` 显式关；环境变量 `AIOS_MODEL_UNIT_LEVEL_PUBLISH=0` 可一键关回。D10 另要三条级联同开。
 **2026-10-14 性能优化落地**（分支 `feat/issues-36-50-34`，提交 `e47f748e`）：① 窗口计划缓存——规划器（`WindowRootSources::collect`）与执行体（`UnitDeltaProducer::open`）对同一窗共享 `Arc<WindowPlanSets>`，消除重复 `plan_update` 的 300.5s 开销；② 按根大小设门——根的 `geometry_count < 10` 时单元路开销大于收益，直接回退整根 regen。A6/A7 验证指南见 `docs/evidence/2026-10-14-issue-50-a6-a7-verification-guide.md`。
 _Avoid_: 局部生成（当指 ADR-066「局部生成、整根 upsert」时）、单元级回执、单元级 CAS（回执与 CAS 仍是根级，ADR-080 D5）、增量发布（泛指时）
 
@@ -176,7 +220,7 @@ _Avoid_: 行数校验、pe 计数、数据存在性（泛指时）
 _Avoid_: 空库标记、零行豁免、空水位
 
 **幽灵水位 (Ghost Watermark)**：
-`applied_sesno > 0`、该 `dbnum` 在 `pe` 里零行且没有匹配空基线凭据的状态——应用水位声称落库过，库里却没有数据支撑（多由 `dbnum_info_table` 播种回填或历史解析中断留下）。处置是路由到首次导入重建基线，不从水位往后接增量；它不是文件异常，不进 `FileAnomaly`，扫描阶段也不删任何数据。
+`applied_sesno > 0`、该 `dbnum` 在 `pe` 里零行且没有匹配空基线凭据的状态——应用水位声称落库过，库里却没有数据支撑（多由已退役的 Ref0 统计播种回填或历史解析中断留下）。处置是路由到首次导入重建基线，不从水位往后接增量；它不是文件异常，不进 `FileAnomaly`，扫描阶段也不删任何数据。
 _Avoid_: 假水位、虚水位、水位漂移
 
 **模型水位失去支撑 (Unbacked Model Watermark)**——旧章（retired，ADR-079；2026-09-15）：
@@ -289,6 +333,26 @@ _Avoid_: 解析管线、增量管线（泛指时）、数据增量（当与模�
 模型面在持久层里属于自己的记录——产物行（`inst_relate` / `inst_info` / `tubi_relate`）、模型水位与库级目录落款（水位行上那两格）——与设计数据本身无关；逐根的完成凭证 / 发布版本随 `gen_root` 退役（ADR-079），只活在进程内的生成根账本与投影回执里。它和随之而来的副作用（发布、排队、派生面通告）不属于模型面的纯函数部分。
 _Avoid_: 模型元数据、gen_root 表（已退役）、模型缓存
 
+**模型左端 / 数据左端 (Model Left Edge / Data Left Edge)**：
+一窗规划的两个起点：数据左端是数据面已应用到的会话（`applied_sesno`，窗从它的下一会话起），模型左端是模型面已发布到的会话（`model_sesno`）。两者相等是常态；模型落后时模型规划必须从模型左端起算，收尾只在本任务模型左端不高于当前模型水位时盖章（ADR-092）。
+_Avoid_: 基线会话（泛指时）、S（不说明是哪一面时）、起点会话
+
+**水位跳盖 (Watermark Skip-Stamp)**：
+模型水位被一次成功收尾从 S 直接推到 T'，而 S→T 之间有根没做完、又没被任何落库的名单记住——欠账从此在库上不可见。只发生在跨窗；由「规划左端取 min + 收尾连续性闸」堵住（ADR-092）。
+_Avoid_: 水位越级、水位跳跃、漏盖、水位虚进（那是「没做就盖」，单窗内的事）
+
+**退避期 (Backoff Window)**：
+一个生成失败的根在下一次允许重试之前的冷却时段，按根指数增长（30 s 起、翻倍、10 min 封顶），只活在进程内账本里；退避期内的根不并进 regen、不触发稳态补偿，判死线不变（ADR-090 D1）。人工执行对数据已是最新的库清掉还没过完的退避期（连败数不动），见「稳态补偿」。
+_Avoid_: 重试间隔（泛指时）、park（那是数据面的一次即停）、冷却（泛指时）
+
+**稳态补偿 (Steady-State Catch-Up)**：
+没有新会话、没有重启、没有人工执行时，周期对账那一拍对监听域内每个 DESI 库比一次两枚水位，模型落后就排一条 `ModelOnly` 的那条路；与启动核对同一判据（`startup_model_recovery_plan`），受退避期节流，一拍一库最多一条。人工执行（`update/execute`）对数据已是最新的库不排数据窗口，但清它模型侧的重试资格（失败账、整库重排的次数、退避期）并当场只对这几个库跑这一拍（2026-11-12）。
+_Avoid_: idle 重试、后台补算、定时重建、周期重排
+
+**语料门 (Corpus Gate)**：
+翻一个默认开关之前必须先过的那条真语料用例：在真实库文件上证明新行为正确（与整库重建逐条相等）且净收益为正。门没过，默认值不动（ADR-080 D9 ③、ADR-090 D2）。
+_Avoid_: 验收用例（泛指时）、灰度、开关前置（泛指时）
+
 ## 模型生成执行（Model Generation Execution）
 
 **dbnum 任务 (Dbnum Task)**：
@@ -296,7 +360,7 @@ _Avoid_: 模型元数据、gen_root 表（已退役）、模型缓存
 _Avoid_: 数据批次（当指含模型与房间的整个执行体时）、模型 drain、pending 任务、模型积压
 
 **任务内序列化 (In-Task Serialization)**：
-dbnum 任务在结束前把本任务在内存里算出的数据行、模型行、可选的房间边与两枚水位**同步**写进 SurrealDB，写库期间由写入标记标出；库里的这份是内存结果的落盘副本，不是计算输入、不是调度中枢，任务内不回读库，任务与库之间没有队列（ADR-071 / ADR-072）。`room_membership=true` 时每根的 `room_relate` / `room_panel_relate` 变更与模型行同块同事务；关闭时该段为空，模型行仍按同一路径提交（合块可跨根、一根不拆）。数据水位在数据尾事务写，模型水位在任务收尾的一笔事务写，写入标记的 `finished` 与 Ref0 统计与它同一笔（一个任务只写一次 `task_end`；持久档下这一笔排在本批根的 RocksDB ACK 之后，ADR-076 D5——write-behind 只刷根，不盖水位）。刷盘预算用尽 / 判死的根：放弃、逐出投影、生成根账本记 `failed`（ADR-079），任务 `Partial`、标记照收、模型水位不盖，由下一次该库任务 / 启动核对按水位缺口排 `ModelOnly`（ADR-076 D6 修订 / D8）。
+dbnum 任务在结束前把本任务在内存里算出的数据行、模型行、可选的房间边与两枚水位**同步**写进 SurrealDB，写库期间由写入标记标出；库里的这份是内存结果的落盘副本，不是计算输入、不是调度中枢，任务内不回读库，任务与库之间没有队列（ADR-071 / ADR-072）。`room_membership=true` 时每根的 `room_relate` / `room_panel_relate` 变更与模型行同块同事务；关闭时该段为空，模型行仍按同一路径提交（合块可跨根、一根不拆）。数据水位在数据尾事务写，模型水位在任务收尾的一笔事务写，写入标记的 `finished` 与它同一笔（一个任务只写一次 `task_end`；持久档下这一笔排在本批根的 RocksDB ACK 之后，ADR-076 D5——write-behind 只刷根，不盖水位）。刷盘预算用尽 / 判死的根：放弃、逐出投影、生成根账本记 `failed`（ADR-079），任务 `Partial`、标记照收、模型水位不盖，由下一次该库任务 / 启动核对按水位缺口排 `ModelOnly`（ADR-076 D6 修订 / D8）。
 _Avoid_: 异步备份、backup lane、发布队列、发布 run、ACK、收口、per-root CAS、发布阶段、文件轮次、房间水位、任务末房间段
 
 **落盘写者 (Persist Writer)**：
@@ -308,7 +372,7 @@ _Avoid_: 写者队列、后台写库（它不跨任务）、write-behind（那�
 _Avoid_: 多写者（指同一面）、并发写者（泛指时）、写者数配置
 
 **初始化双 lane (Dual-lane Initialization)**：
-初始化 dbnum 任务的现行形态（`data_interface::dbnum_initialize`，ADR-077）：解析（e3d-io 流式 → 元素批）与生成（`produce_slices` 并行生产者 → 切片 → 渲成 `Initial` 行 + 房间边 + `UPSERT` 回执）并发进行，各走一条写入 lane 直写 RocksDB；模型根从文件枚举（不读 `pe`）、不进模型投影、不登记 write-behind；两 lane 排空、属性面计数核对之后，收尾**一笔**盖 `applied_sesno` + `model_sesno` + 写入标记 `finished` + Ref0 统计（`task_end::TaskEnd::data`）。失败两档：lane 失败（解析器 / 闭包出错、任一写者有失败事务）→ 两 lane 排空 → 整库清 → Err；单根死信 / 模型半边自己的错 → 属性照落、`Partial`、`model_sesno` 不盖。增量路不在其内。
+初始化 dbnum 任务的现行形态（`data_interface::dbnum_initialize`，ADR-077）：解析（e3d-io 流式 → 元素批）与生成（`produce_slices` 并行生产者 → 切片 → 渲成 `Initial` 行 + 房间边 + `UPSERT` 回执）并发进行，各走一条写入 lane 直写 RocksDB；模型根从文件枚举（不读 `pe`）、不进模型投影、不登记 write-behind；两 lane 排空、属性面计数核对之后，收尾**一笔**盖 `applied_sesno` + `model_sesno` + 写入标记 `finished`（`task_end::TaskEnd::data`）。失败两档：lane 失败（解析器 / 闭包出错、任一写者有失败事务）→ 两 lane 排空 → 整库清 → Err；单根死信 / 模型半边自己的错 → 属性照落、`Partial`、`model_sesno` 不盖。增量路不在其内。
 _Avoid_: 基线 + 全量生成根（旧形态：数据先落、读 `pe` 枚举根、再交任务生成）、初始化走投影、先推 applied 再生成、`BaselineOutcome::units`
 
 **写入标记 (Write Marker)**：
@@ -332,7 +396,7 @@ _Avoid_: 本地账本（那是生成根账本）、缓存（泛指时）、第�
 _Avoid_: 模型恢复批次、退化窗口任务、全库过期入队、model drain 页、房间任务、`rooms/rebuild` 对外口
 
 **联动更新 (Cascade Update)**：
-元素 A 变了、**A 自己以外**的模型也必须跟着重算的那些边。全仓一共十一类（容器位姿→子树、删除→子孙、改挂→新旧两根、CATA→引用它的 DESI、连接/邻居、派生几何单元、房间定义→该库全部根的房间归属、空间树/AABB，加上明确不做的 UDA 依赖递归与 XRPNTR、以及在案未做的 `graphicsBehaviour` 中间祖先）。房间那一类的现行形态（ADR-073 D1，d-819）：构件自己的归属随它的根一起算、不是联动边；面板 / 房间节点的增、删、改名、换属主出现在本窗变更集里时，给该库排一条内部 `RoomOnly`，用已有几何对该库全部根重算归属——不重建结构触发账本、不另设待办行。**唯一索引是 `docs/2026-09-04_model-cascade-update-inventory.md` §1 那张表**——新增或改动任何一条联动边，先改那张表。它不是「一次变更要重算多少东西」（那是扇出），也不是「谁是生成根」（那是上卷）。core 侧的对应物是 `change/EVALAT` 那张 noun × 属性 → 目标的规则表（`docs/evidence/2026-09-06-ida-core3d-change-evalat-cascade.md`）：owner 链上卷那一半我们全有，**引用类联动（结构连接 `CREF`↔`JOIS`/`JOIE`、孔洞反向引用）在 direct 文件窗口路径上缺**，真库普查坐实其中结构连接是洞（清单 #12，对齐计划 `docs/plans/2026-09-06-core3d-cascade-parity-dev-plan.md` C2）；0907 结构连接那一半已接线——`src/data_interface/structural_connection.rs` 从变更元素正向读、核对回指、把对端的生成根并进 `touched`（开关 `model_structural_connection_cascade` 默认关；会级联的跨库对端记进 `far_end_cross_db`、本窗不上卷，计划带着它交给**跨库交接**——窗口落地之后在对端库的文件最新会话上折根、给那个库排一条只带名单的 `ModelOnly`，与目录级联同一条路，`src/data_interface/cross_db_handoff.rs`，#34）——同库 FIXING ↔ GENSEC 关节另由 e3d-model `plan_update` 自己的关节级联接住（`joint_consumer_of` / `joint_fixings_of`，09-27 起），开关关着也重算；孔洞那一半 core 自己也只看 owner 子树成员（`DFIND` 是 dabacon 成员导航，`EVALAT` 自己没有反向引用调用），整根重生成构造性覆盖、不接；core 侧仅剩的反向尾巴是电缆两条——`CWBRAN` 的 `CLIST`、`EQUI`/`ELCONN` 的 `ELCXRF` 都是伪属性、底下是引用表反向查 `STAREF`/`ENDREF` 指向的 `CABLE`（0907 C6，证据 §8.6），同日 C8 同库版接线——`src/data_interface/cable_endpoint.rs` 到 T 端文件自带的 `STAREF` / `ENDREF` 反向表点查引用者、把电缆的生成根并进 `touched`；2026-10-01 跨库版：同一批键到 MDB 其余设计成员各自的同名表点查，别的库里的电缆同样交给跨库交接（#35）；2026-10-17 随 `e3d-model` 电缆 `EXTGEO` 路由几何对拍收敛、桥架附着点（`HATTA`/`TATTA`/`RATTA`/`RNODE`）与子路径输入（`RPATH`/`POINTR`）上卷补齐及 30 窗真库两态对拍全绿，开关 `model_cable_endpoint_cascade` **默认开**（代码默认、`DbOption.toml` 与出厂模板三处同为 `true`，见 `docs/plans/2026-10-17-cable-endpoint-cascade-default-on-checklist.md`）。设计→设计引用那一类（级联查询换源计划 P4，`reverse_reference::DesignReferenceCascade`）：变更元素到 MDB 每个设计库自带的 kind-16 反向表点查引用者，几何真读的只有 `POSREF`（电缆桥架成员的位置参照），它的引用者上卷成根并进 `touched`，其余属性只记账；开关 `model_design_reference_cascade` **2026-09-30 起默认开**（GitHub #32：31 个带 `POSREF` 表的设计库各自答得出、93 个真库窗口两态逐字相同、ams8000 九个钉死窗口桶位两态逐字相同），判不了时整窗已持久化的根重算并在回执点名；代码默认、`DbOption.toml` 与出厂模板三处同为 `true`。
+元素 A 变了、**A 自己以外**的模型也必须跟着重算的那些边。全仓一共十一类（容器位姿→子树、删除→子孙、改挂→新旧两根、CATA→引用它的 DESI、连接/邻居、派生几何单元、房间定义→该库全部根的房间归属、空间树/AABB，加上明确不做的 UDA 依赖递归与 XRPNTR、以及在案未做的 `graphicsBehaviour` 中间祖先）。房间那一类的现行形态（ADR-073 D1，d-819）：构件自己的归属随它的根一起算、不是联动边；面板 / 房间节点的增、删、改名、换属主出现在本窗变更集里时，给该库排一条内部 `RoomOnly`，用已有几何对该库全部根重算归属——不重建结构触发账本、不另设待办行。**唯一索引是 `docs/2026-09-04_model-cascade-update-inventory.md` §1 那张表**——新增或改动任何一条联动边，先改那张表。它不是「一次变更要重算多少东西」（那是扇出），也不是「谁是生成根」（那是上卷）。core 侧的对应物是 `change/EVALAT` 那张 noun × 属性 → 目标的规则表（`docs/evidence/2026-09-06-ida-core3d-change-evalat-cascade.md`）：owner 链上卷那一半我们全有，**引用类联动（结构连接 `CREF`↔`JOIS`/`JOIE`、孔洞反向引用）在 direct 文件窗口路径上缺**，真库普查坐实其中结构连接是洞（清单 #12，对齐计划 `docs/plans/2026-09-06-core3d-cascade-parity-dev-plan.md` C2）；0907 结构连接那一半已接线——`src/data_interface/structural_connection.rs` 从变更元素正向读、核对回指、把对端的生成根并进 `touched`（开关 `model_structural_connection_cascade` 默认关；会级联的跨库对端记进 `far_end_cross_db`、本窗不上卷，计划带着它交给**跨库交接**——窗口落地之后在对端库的文件最新会话上折根、给那个库排一条只带名单的 `ModelOnly`，与目录级联同一条路，`src/data_interface/cross_db_handoff.rs`，#34）——同库 FIXING ↔ GENSEC 关节另由 e3d-model `plan_update` 自己的关节级联接住（`joint_consumer_of` / `joint_fixings_of`，09-27 起），开关关着也重算；带目录正体的 SJOI ↔ SCTN（10-23 起）与带目录正体的主关节 `PJOI` ↔ 认领它的 SCTN（2026-11-12 起，连同「PNOD 挪了 → 它名下的主关节」）走同一条腿，在单元这一层点名、不靠 C2；不成模型单元却给梁出刀的关节（没有目录正体、只有负体的 SJOI / PJOI）同日接上——它自己、它模板里的负体或它的站位（PNOD / SNOD / 宿主）变了，认领它的型钢一并重建；宿主向名下**另一件模型单元**取刀的两类也在同日接上（GitHub #150 / #156，清单 #17）——墙照名下的开孔件开洞（`GWALL` ← `SBFI` 照 `DESP`；弧墙 `WALL` datum 树里的 `FIXING` 自 e3d-model #64 起按目录负体），型钢向成员链上的件取刀（直属 `FITT`、`CMFI` 下的 `SBFI`、`SNOD` 下的目录 `SJOI`：关节的螺栓孔打在挂着它的立杆上）；件要重建或已删除时宿主一并重建（`host_cutter_walls_of`、弧墙走 `datum_fixing_host_of` / `member_chain_host_of`，排在关节级联之后，所以改被关节接着的梁也带得出宿主），件与宿主总在同一个根里，补的只是单元这一层的点名；孔洞那一半 core 自己也只看 owner 子树成员（`DFIND` 是 dabacon 成员导航，`EVALAT` 自己没有反向引用调用），整根重生成构造性覆盖、不接；core 侧仅剩的反向尾巴是电缆两条——`CWBRAN` 的 `CLIST`、`EQUI`/`ELCONN` 的 `ELCXRF` 都是伪属性、底下是引用表反向查 `STAREF`/`ENDREF` 指向的 `CABLE`（0907 C6，证据 §8.6），同日 C8 同库版接线——`src/data_interface/cable_endpoint.rs` 到 T 端文件自带的 `STAREF` / `ENDREF` 反向表点查引用者、把电缆的生成根并进 `touched`；2026-10-01 跨库版：同一批键到 MDB 其余设计成员各自的同名表点查，别的库里的电缆同样交给跨库交接（#35）；2026-10-17 随 `e3d-model` 电缆 `EXTGEO` 路由几何对拍收敛、桥架附着点（`HATTA`/`TATTA`/`RATTA`/`RNODE`）与子路径输入（`RPATH`/`POINTR`）上卷补齐及 30 窗真库两态对拍全绿，开关 `model_cable_endpoint_cascade` **默认开**（代码默认、`DbOption.toml` 与出厂模板三处同为 `true`，见 `docs/plans/2026-10-17-cable-endpoint-cascade-default-on-checklist.md`）。设计→设计引用那一类（级联查询换源计划 P4，`reverse_reference::DesignReferenceCascade`）：变更元素到 MDB 每个设计库自带的 kind-16 反向表点查引用者，几何真读的有两条：`POSREF`（电缆桥架成员的位置参照），它的引用者上卷成根并进 `touched`；`COMPRE`（支撑件的管外径取自被支撑构件的 `LSTU` / `HSTU`，GitHub #143，2026-11-11），只在被引用件这两格窗口两端取值不同时它的引用者才重算——同库的上卷成根，别的库里的随计划交给跨库交接（反查超点查预算的窗，这一类的反向表整张走一遍，交接照常），启动目录复核的设计侧也为它多走一跳；其余属性只记账；开关 `model_design_reference_cascade` **2026-09-30 起默认开**（GitHub #32：31 个带 `POSREF` 表的设计库各自答得出、93 个真库窗口两态逐字相同、ams8000 九个钉死窗口桶位两态逐字相同），判不了时整窗已持久化的根重算并在回执点名；代码默认、`DbOption.toml` 与出厂模板三处同为 `true`。
 _Avoid_: 级联（泛指时）、扇出、反查、依赖传播
 
 **跨库交接 (Cross-db Handoff)**：
@@ -407,6 +471,18 @@ _Avoid_: 每窗收尾无条件释放（改默认行为，ADR-082 §不做）、�
 `POST /model/history/generate` 造的每一格 `Historical(<snapshot_key>)` 作用域（一个单元子树在某一会话的完整投影 + `HistoricalModelStore` 里的一份回执）最多同时留几格（`model_historical_snapshots_max`，环境变量 `AIOS_MODEL_HISTORICAL_SNAPSHOTS_MAX` 压过；**没写 = 16**，**写 0 = 不限**；内存控制计划 P4 / D4，2026-09-22）。此前只有显式 `DELETE` 或同 key 重生成才丢，没条数上限、没 TTL，`overlay_footprint` 只数 `Current`、`/health` 看不见这几格。设了之后 `generate` 发布第 N+1 格时按**最近一次 generate** 的先后把最旧的那格连回执一起丢（`HistoricalModelStore::publish_capped` → `drop_snapshot`，与 `DELETE` 同一条路），刚发布的永远留，同 key 重生成只刷新序号、不算新格、不顶别人；被顶掉的格再 `query` 是既有的 `SNAPSHOT_NOT_FOUND`（前端重新 `generate` 即可）。按条数不按字节、不做 TTL（d-149 口径）。现值 `/health.model_cache.historical`：回执表的 `snapshots / max_snapshots / evicted_total`（显式 `DELETE` 不计入）+ 投影里每格的 `records / approx_bytes`（`ModelMemoryStore::historical_footprint`，与 overlay 同一把尺）。
 _Avoid_: 快照 TTL、快照落库、把它当成 overlay 根数上限的一部分（那道只数 `Current`）
 
+**删除入口 (Projection Removal Entry)**：
+进程内投影里删东西的唯一入口 `data_interface::projection_removal`（ADR-097）：按子树删走 `remove_subtree`（投影两路与摄入删除），整库清理的投影那一半走 `clear_dbnum`。锁序定在入口里——锁根排序去重后逐个 try-lock，被占就回「正在生成」；再按 dbnum 升序拿按库生成锁；拿齐才结算、写墓碑、改投影，先持久后投影。存储的退役 / 整库清理方法要一张只有入口造得出来的凭证 `RemovalAuthority`，绕过入口编译不过。
+_Avoid_: 逐出（ADR-082 的缓存态收回，不走入口）、`delete_persisted_geometry_root`（已删）、把整库清理的锁序当成入口的（那一套仍在 `fast_delete`）
+
+**受影响根 (Affected Roots)**：
+一次删除碰到的常驻根（有回执或已作废）。在一把读锁里按子树根在每条被删记录祖先链里的位置分成两类（`ModelMemoryStore::subtree_closure`）：**被删根**是子树根及其以下、整根落在删除范围里的根，常驻的子树根自己没有记录也算；**外层根**是删除范围头上、与被删记录共有记录的根。
+_Avoid_: 扫全部根找共享记录（旧投影那路的做法）、只处理被删根本身（旧摄入那路，外层根回执因此残缺）
+
+**退役 / 作废 (Retire / Invalidate)**：
+删除收尾的两种回执语义，在同一把写锁里做（`retire_roots`）。**退役**给被删根：回执、记录、作废标记、点集、包围盒、提交序号一起摘，记录已经没了也摘回执，这根从 `roots()` 里消失。**作废**给外层根：只摘回执与 ACK、记成作废，剩下的记录照旧可显示，下一次 `/model/ensure` 整根重新发布。非删除场景（`model_refresh`、`model_dbnum_ensure`）的作废走公开的 `invalidate_receipt`，不经删除入口。
+_Avoid_: 把作废叫删除（记录还在）、把退役叫逐出（逐出不记成模型删除，库里那份不动）
+
 **几何 CPU 执行域 (Geometry CPU Domain)**：
 几何计算跑的那个私有线程池（线程数 = 几何并发闸额度，**不是**全局 Rayon 池——那个被 `room_model` / `db_model` 的 `par_iter` 共用，宽度不归闸管，接进来就是第二套并发口径）。唯一入口 `run_gated_cpu`，只收**同步闭包**：闭包里写不出 `.await`，「攥着许可去 await 另一个过闸子任务」这条会死锁的写法在类型层就不成立。等库、等锁一律留在 async 侧，不占额度。fan-out 宽度只来自 `resident_workers(件数) = min(额度, 件数)` 个**常驻 worker 从共享队列动态领取**，不是静态均分（几何负载长尾，一块里摆两个重 BRAN 就把其余 worker 空在那儿），也不是「每件一个 task 挤信号量」。
 _Avoid_: 线程池（泛指时）、rayon 池、spawn_gated_leaf（已退役）、静态均分
@@ -434,7 +510,7 @@ _Avoid_: 会话回放（`collect_changes`，已删）、拿第二套解析器当
 _Avoid_: 暂存写回、journal 重放、应急直写（它已是唯一路径）、direct 模式（那是数据面读路由的名字——2026-09-04 起不设 `AIOS_DATA_READ_MODE` 即 direct、只有显式 `=db` 才退回 legacy，见 ADR-053 / ADR-058 D8——与这条写回路径不是一回事）、逐元素 UPSERT（2026-09-06 起不是它的写法）
 
 **元素批 (Element Batch)**：
-rocksdb 形态下元素数据行（`pe` / `<NOUN>` / `ATT_UDA` / `pe_owner` 边）**唯一**的写法（`data_interface::element_batch`，plan 2026-09-06 §3 D1/D2，共识 d-29）：一块 = 前置块（Add / 墓碑自己的旧出向边）之后，「按 id 批量删边（id 区间）→ `ATT_UDA` → noun 行，再每表一条 `INSERT IGNORE`（边表 `INSERT RELATION IGNORE`）」。**`pe` 行不删**——它是图顶点，删它会级联删掉 `pe_owner` / `ref_rev` / `tubi_relate` 这些别的块、别的窗口、模型面挂在它身上的边——改为一块一条批量 `INSERT INTO pe [..] ON DUPLICATE KEY UPDATE <gen_sur_json 全部字段>` 原地整行替换。两档：`Fresh`（基线 / 父层补缺，只插、已有行赢）与 `Replace`（增量 / 依赖行版本前移）。切块上限 `tx_limits`（2 MiB / 5000 行 / 1000 元素，`DbOption` 三键可调），每笔事务带 pe 统计观测。控制面单行（水位、队列、统计、`datacenter_version`、`cata_dependency_state`）不在此列，仍是尾事务 / 回执块里的点写。
+rocksdb 形态下元素数据行（`pe` / `<NOUN>` / `ATT_UDA` / `pe_owner` 边）**唯一**的写法（`data_interface::element_batch`，plan 2026-09-06 §3 D1/D2，共识 d-29）：一块 = 前置块（Add / 墓碑自己的旧出向边）之后，「按 id 批量删边（id 区间）→ `ATT_UDA` → noun 行，再每表一条 `INSERT IGNORE`（边表 `INSERT RELATION IGNORE`）」。**`pe` 行不删**——它是图顶点，删它会级联删掉 `pe_owner` / `ref_rev` / `tubi_relate` 这些别的块、别的窗口、模型面挂在它身上的边——改为一块一条批量 `INSERT INTO pe [..] ON DUPLICATE KEY UPDATE <gen_sur_json 全部字段>` 原地整行替换。两档：`Fresh`（基线 / 父层补缺，只插、已有行赢）与 `Replace`（增量 / 依赖行版本前移）。切块上限 `tx_limits`（2 MiB / 5000 行 / 1000 元素，`DbOption` 三键可调）。控制面单行（水位、队列、`datacenter_version`、`cata_dependency_state`）不在此列，仍是尾事务 / 回执块里的点写。
 _Avoid_: 逐元素 UPSERT / UPDATE、`ATT_<noun>`（属性表名就是 noun 本身）、删 `pe` 行、`PEJson / AttJson / PERelateJson`（已退役的按表消息）
 
 **墓碑 (Tombstone)**：
@@ -444,6 +520,21 @@ _Avoid_: 软删（当指「只翻 pe.deleted、别的行不动」的旧写法时
 **模型凭证前移 (Credential Advance)**——ADR-079 起只剩回执：
 窗口选根的 `advance` 去向：两端都是根、e3d-model `plan_update(S→T)` 判定**未被触到**、又不在生成根账本的欠账里的根，什么都不做——不重生成、不动几何 / manifest，「这份几何到 T 仍有效」由任务收尾盖到 T 的 `model_sesno` 一并承诺；库里没有任何一行要为它改（2026-09-15 之前是一条 `UPDATE gen_root SET source_end_sesno = T`，随表退役）。护栏不变：候选数超过索引键数的 30%，或 `plan_update` 报 `unresolved` 非空，即整窗不信闭包、`roots_S ∩ roots_T` 全部进 regen，回执记 `credential_advance_degraded`。回执那一格（`DataBatchResult.credential_advance = { requested, advanced, degraded }`）字段名与形状不动——跨仓契约——只是它现在是**账**（这一窗省掉了多少根的重生成），不是一次写库。
 _Avoid_: 凭证刷新、水位前移、跳过生成、与模型水位混用、把它当成还会写库的动作
+
+**双水位 (Two Watermarks)**：
+同一个 `dbnum_watermark:{dbnum}` 行上并排的两枚水位，各写各的时点，**不是一笔事务同时盖三枚**：**应用水位** `applied_sesno` 在数据窗口的尾事务写下（数据面承诺：数据已经落库到这一版），**模型水位** `model_sesno` 由该 dbnum 任务收尾那一笔写下，且只在全部根生成并序列化成功、`T <= applied_sesno` 时才推（模型面承诺）。两枚的判据不同：数据侧看「写回成功」，模型侧看「所有根都成」。第三枚「房间水位」`room_sesno` 已退役（ADR-073），房间归属不是独立阶段，它随模型根一起写、一起承诺。
+一致性判决是等值而非不等式：`applied_sesno > 0 && model_sesno == applied_sesno && 无未安定根` 才算最新一致；`model_sesno < applied_sesno` 是常态（还在赶），不是告警。
+_Avoid_: 三枚水位、三水位同笔、生成水位、把 `applied_sesno` 当模型追平判据、把两枚水位当同一件事
+
+**切片删 (Slice Delete)**：
+按**回执谓词整片删**、而不是按「本次重生成的实例键」删：模型面刷新一根时，先以该根这次发布的回执为条件把旧行整片删掉（`DELETE … WHERE root = …`），再 `INSERT IGNORE` 重插新行。被删元素不必出现在本次生成结果里——它已经不在目标索引里了，回执谓词天然覆盖。这条取代了旧写法「只删本次重算到的键、被删元素靠 `deleted=true` 墓碑过滤、因而永远进不了删除集」（ADR-088）。
+同根的 legacy 带几何指针行按**键**替换、**不跟随指针**去删它指向的共享网格（ADR-088）：指针可能被别的根共用，跟着删就是互踩。
+_Avoid_: 按实例键删、靠 owner 重生成顺带清理、跟随几何指针删、`replace_exist` 的旧语义（它已不是增量写路）
+
+**生成根账本 (Generation Root Ledger)**：
+`model_root_ledger`——**进程内**的逐根三态记账（`Generated` / `Failed{error}` / `Refused{error}`），不是持久表。它回答「这一窗哪些根没成、为什么」，`census(dbnum)` / `census_all()` 给按 dbnum 的计数，`chasing_entries(dbnum)` 列失败根与 `last_error`。**持久事实只有模型水位**（ADR-079）：库里没有逐根凭证行，重启后「这个库欠到哪」只由 `model_sesno` 一个说法；账本是仪表，进程重启即清零，欠账范围从水位重新推出。它参与 `root_credential_covers` 的根级半边判定，但**没有任何代码路径可以等它、轮询它、或以它为条件放行另一条链**。
+四格分类（已追平 / 还在赶 / 已放弃 / 没生成过）里前三格来自它，第四格「没生成过」是懒生成、账本里根本没有这一行。
+_Avoid_: 持久队列、待重试表、`gen_root`（表已退役）、把账本当崩溃恢复依据、把「没生成过」也算进账本
 
 **窗口阻断 (Window Block)**：
 稳态增量窗口**数据侧**确定性失败的终态（收集器报错、写回被持久层确定性拒绝）：该 `dbnum` 的水位停止推进、告警常驻，直到源数据或持久层修复后按同一区间重放。模型生成失败**不阻断数据窗口**（ADR-056 D1）：根级失败只留痕、不排队（ADR-065 D4），数据水位照常推进。房间归属开启时算不出会让该根成为模型失败；房间开关关闭时不运行计算，因此不产生这类失败。
@@ -570,6 +661,10 @@ _Avoid_: 索引建表、index-first
 构件与房间的从属关系，经面板物化为两类边：`room_relate`（面板→构件，带 `inside_count`/`center_dist` 排序字段）与 `room_panel_relate`（房间→面板）。材料表 surql 经 `fn::room_code` / `fn::room_num_of` 消费；是可事后重建的派生数据。写者只有生成路径：每根模型算完紧接着算它的归属，边与该根的模型行同事务落库（见「逐根房间归属」，ADR-073 D1）。两张表的定义与 `fn::room_code`（hd / hh 两版）/ `fn::room_relate_of` / `fn::room_num_of` / `get_room_nodes.surql` 一律不动（ADR-073 D4）。
 _Avoid_: 房间关系、房间隶属
 
+**归属构件数 (Room Member Count)**：
+一间在册房间名下各面板在库里记着的成员（`room_relate` 的面板→构件边）按 refno 去重后的个数，**不含管道分支（BRAN）本身、直管段也不算**，负实体与这间房自己的面板不计（Spec 038，ADR-102）。它是按需算的派生读：`GET /api/v1/spatial/rooms?member_counts=1` 才数，不落库、不缓存，数的是读取那一刻的边；部署面板「房间」页的「构件数」一列就是它。**与房间树同一个数**：前端房间树（`rooms/{refno}/tree`）上那间房的 `count` 是另一条路现算的（空间树里落在房间盒内的候选过滤后去重，管道分支是一层分组、不算命中），两者口径相同——样例工程树能打开的 205 间逐间相等；没有面板的房间树回 404，这里是确定的 0。**不是关系条数**：同一个成员挂在同一间房的两块面板上只算一次、挂在两间房上各算一次，再去掉不计的四类（管道分支、负实体、自己的面板、成员记录已读不出的；各自的合计在响应的 `member_counts.excluded`），所以它不大于 `room_relate` 里这间房的边数（样例：63,634 条边 → 逐间去重后 63,472 → 构件数合计 61,952，差的 1,520 全是 BRAN）。**数不出是未知不是 0**：读透形态（边不落库）、读库出错或超过 15 秒时每间房是 `null`，界面写「未知」；有库还欠着「整库房间重算」时数可能不全，随响应点名（`owed_dbnums`，评估不出来是 `null`，不是空表）。口径与字段见 `docs/specs/web-service-api.md` §4.13.4。
+_Avoid_: 房间成员数（分不清含不含管道分支）、把它当 `room_relate` 的条数、把 `null` 当 0、把它存进库或缓存、拿它当房间就绪的判据（那是「房间代号」与水位的事）
+
 **逐根房间归属 (Per-root Room Membership)**：
 房间归属的现行算法形态（ADR-073 D1 / D2）：一个生成根的完成 = 生成最终几何 → 用当前候选面板做点包含筛选、算出该根下每个构件属于哪些面板 → 模型行与 `room_relate` / `room_panel_relate` 边在同一笔事务写入。房间不是独立阶段：没有房间目标、房间轮、发布 / 结果目录、常驻模型换代（ADR-067 那种按轮换代；开工前把常驻模型对齐到此刻文件版本见「任务开工前对齐」）、结构触发账本与房间水位；任务末没有整库房间段。某根的归属算不出来或写不进去 = 该根本轮未完成（非安定、凭证不前移、`model_sesno` 不越过），不排队、不自动重试。面板自身的变化（FRMW/SBFR 改名命中关键字、PANE 换属主 / 改几何、CWALL/CFLOOR 搬迁）逐根路径点不着：按 d-819 由本窗变更集触发（窗口规划器看 e3d-model 账本里的房间定义族 noun，只按 noun 判），给该库排一条内部 `RoomOnly`（见「整库房间重算」），任务在本批根刷盘之后用已有几何对该库全部根重算归属并重写两张边，不重生成几何（ADR-073 2026-09-16 D13，已落地）。硬验收沿用 ADR-010 §9：一组增量收敛后的两张边与同一份数据从零初始化的结果逐边相等。**「模型计算之后」落在 bake 那一刻**（ADR-073 D1 2026-09-17 追记 B）：整根重生成的生成 worker 在 `e3d_model_service::bake_element` 里、网格还在手上时按元素算（`edges_for_record`），判定点取自就要写盘的那份网格经 `room_model::world_points_of`——与 flush 回读 `.mesh` 是同一个函数、数值一个不差；边按根收拢进 `RootReceipt.room`（代号 + 构件集 + 边）随投影落盘，flush 的 `room_stage` 过三道闸（代号相等、构件集相等、计算器在）只渲染，否则回读现算——两条路语句逐字相同；算不出 = 该件几何 `Err` → 这一根成死信不发布（D2 前移）。回执 `room_carried / room_recomputed` 说边是带来的还是现算的。刚体路 / 单元路 / 初始化 lane / `/model/ensure` / D13 整库重算仍走 flush 现算。
 _Avoid_: 房间增量（流程含义，已退役）、房间任务、房间阶段、房间收尾、房间刷新、房间同步
@@ -591,8 +686,16 @@ _Avoid_: resident generation（指文件 composite 时）、房间版本、房�
 _Avoid_: 房间任务、房间阶段、`rooms/rebuild`、RoomRecalcPanel（ADR-010 那种逐面板目标行，已退役）、房间队列、把 `PartialCoverage` 当失败、把回读库的几何当投影记录（它只活在整库重算这一步，不进投影、不发布）、把停放槽当账本（它是进程内的提示，正确性由 ③ 兜）、给管身范围查询加回库过滤
 
 **模型发布策略 (Model Publication Policy)**：
-与“模型从哪里读”正交的写目标判决。`ProjectionOnly` 只用于 ingest 库尚未就绪时的临时内存投影，避免与 durable dbnum 单写者竞争；read-through 的 `mem` 档虽然读取源也是 memory，却是本进程正式的 `ProcessStore{durable:false}`，模型行、可选房间边与数据库根回执仍逐根同事务写入，只是不跨重启保存。不得再把 `scope_memory_only` 解释成“不写任何数据库”。
-_Avoid_: 模型读路由（那只回答读取源）、把 kv-mem process store 叫持久库、memory-only 等于 projection-only
+与“模型从哪里读”正交的判决：这一轮产物的就绪以什么为准、走不走同步的逐根发布事务。`ProjectionOnly` 用于 ingest 库尚未就绪时的内存路由——只以进程内投影为准，不走同步逐根发布、不等落库的 ACK；read-through 的 `mem` 档虽然读取源也是 memory，却是本进程正式的 `ProcessStore{durable:false}`，模型行、可选房间边与数据库根回执仍逐根同事务写入，只是不跨重启保存。不得再把 `scope_memory_only` 解释成“不写任何数据库”，也不得把 `ProjectionOnly` 解释成“库里没有行”：外部持久层（`store_mode = rocksdb`）下每个发布的根照样登记进写后台、随后整根落库（见下一条）。
+_Avoid_: 模型读路由（那只回答读取源）、把 kv-mem process store 叫持久库、memory-only 等于 projection-only、`ProjectionOnly` 等于不落库、「这时数据库有唯一写者」（与现在的代码对不上：写后台登记不看读路由）
+
+**基线未落库的按需产物 (On-demand Rows Before The Baseline)**：
+基线还没落（`applied_sesno <= 0`）的库上，按需生成（`POST /model/generate`、整库即时生成）的结果除了进程内投影，在外部持久层下**也会写进库**：写后台登记不看读路由，每个发布的根随后整根一笔落库（模型行，算得了房间的进程里连同房间边）。2026-11-11 用户定：保留这个行为，文档照实写（此前的文档说「只留投影、不落 rocksdb」）。这些行不盖水位、读者不读（基线没落的库不回读库），`pe` 圈不到——所以有三处专门接它们：初始化入口先清后建（`dbnum_initialize::clear_model_face_before_initial_on`：按残留行自己的 id 圈 Ref0、按位解码核对归属，清的时候又落进来的再清一遍；`Initial` 是 `INSERT IGNORE`，不清旧行会赢）；整库模型清理在这种库上连它们一并清（`DELETE /dbnums/{dbnum}/model`，回执 `database = "residue"`）；整库删除在 `pe` 删光之后补一刀（`DELETE /dbnums/{dbnum}/data`，回执 `model_residue_rows`）。先清后建不丢东西：行是从文件算的，初始化把每一根都重新生成，其间投影照常供数。回执里的 `durable = false` 说的是读者不能指望重启后还读得到，不是库里没有行。
+_Avoid_: 把这些行当已发布的模型（没有水位为它们作保）、按 `pe` 圈它们（`pe` 一行都没有）、为了「只写内存」这个名字去拦写后台（用户定了不拦）、初始化时保留它们（`INSERT IGNORE` 下旧行会赢、已不存在的构件的行会一直留着）
+
+**节点带出入库 (Node-triggered Library Ingest)**：
+在模型树节点上生成模型时，节点所在的库没入过库（或缺这个节点的 `pe` 行），经人确认后把**整个库**排进数据批次队列入库（Spec 041，ADR-103）。只有一个入口 `POST /api/v1/node/data-ingest`；「缺不缺」只有一份判定，生成预检（`GET /api/v1/node/model-status` 的 `data_ingest` 一块）与它共用，预检只读，报 `would_enqueue` 时前端才问。走人工执行同一份扫描入队（同一套门、系统库先行，结果与按库初始化相同），与人工入口不同的五处：不清失败账、不放开模型重试、已停自动重跑的库不重试、文件回退不清库、按库给结构化回执。排上的行带**节点来源标记**（来源节点、请求时刻，只在内存）：队列暂停时只放行带标记的行与阶段早于它的系统库行，持久化的暂停标志不改；重启后标记没了、不再放行。节点生成本身不判、不排、不等入库。开关 `node_generate_data_ingest`（代码缺省关；一键部署按 `stack.toml` 的 `[init] on_node_generate` 写，安装包缺省开）。
+_Avoid_: 节点生成自动入库（要人确认）、只存选中的一片（排的是整库）、把放行说成恢复队列（暂停标志不变，别的库照旧等）、把节点来源标记当持久状态
 
 **完整根发布确认 (Root Publication ACK)**：
 当前进程内对“候选几何已经完整发布”的确认：源会话、几何条数、房间开关、resident generation 与介质必须匹配。`RootReceipt` 只证明几何候选投影存在；模型行/房间边/process-store 回执事务成功后才写 ACK。几何重生成、删除、源换代或 resident 换代先使旧 ACK 失效。ACK 不落控制面、不推进水位、进程退出即丢，因此不是第三枚房间水位。
@@ -665,6 +768,27 @@ _Avoid_: 宏日志（泛指时）、输出文件
 **双侧对拍 (Dual-side Parity)**：
 同一属性在 E3D 会话内查询到的源头真值与增量落库后库侧值的比对。抓「解析层把值写歪」一类只有拿到源头真值才能发现的缺陷。
 _Avoid_: 数据校验（泛指时）、一致性检查（泛指时）
+
+**覆盖四格 (Four-cell Coverage)**：
+判一种变更类型是否「已覆盖」的四个格子：① 场景宏对在 E3D TTY 跑通、会话推进；② E3D 前后两份 RVM 符合预期变化（纯元数据类的预期就是「RVM 不变」），restore 回到 before；③ gen-model 增量结果对 E3D after-RVM，AABB ≤ 1 mm；④ 双侧对拍。四格全满才算覆盖，缺哪格就记哪格的缺口。
+_Avoid_: 覆盖率（泛指时）、「测过了」
+
+**run-owned 对象 (Run-owned Object)**：
+测试运行自己建出来、也由它自己删掉的元素（宏对的 setup / apply 腿新建，restore 腿删除）。只有它们可以在真实工程里原地改（跑前备份）；工程里既有的对象只在隔离副本上改。
+_Avoid_: 测试数据、临时元素
+
+**净窗口 (Net Window)**：
+gen-model 消费一个库的会话区间 (S, T] 时看到的两端净差，由「净窗口收集器」给出。同窗内建了又删、对同一属性写两次这类中间步骤看不见，是设计如此；对应 E3D 的 GETWORK / 跨会话对比路径，不是会话内的事件流。
+_Avoid_: 事件流、逐次变化（指窗口内容时）
+
+**变更类型 (Change Type)**：
+一次存盘在 E3D 侧能落下的变化种类，分五族：结构 `CT-S`、属性 `CT-A`、目录 / 跨库 `CT-C`、派生 / 级联 `CT-D`、会话 / 窗口 `CT-W`，总表见 `docs/specs/incr-gen-audit-aux/increment-change-types.md`。登记表的 `change_types` 字段引用这些编号；`CT-` 前缀用来和 INC 登记号区分（`CT-A3` 是位姿变化，`INC-A03` 是 HVAC 案例）。和 L3 账本的 `ChangeKind`（gen-model 内部的 8 类）不是一回事。
+_Avoid_: 增量类型、变化分类（与 `ChangeKind` 混用时）
+
+**执行资产 (Execution Asset)**：
+挂在 INC 案例下、真正去 E3D 里跑的东西：增量套件用例（`suite:`，`scripts/e3d/increment_suite/suite-manifest.json`）和原地宏对（`inplace:`，P79–P85）。INC 登记表是唯一的案例目录，资产只是它的执行载体；套件用例 ID 的前缀是登记表建立前的旧编号，不代表 INC 归属，归属看登记表的 `assets` 和清单的 `registration`。
+_Avoid_: 用例（指 INC 案例时）、案例（指套件用例时）
+
 # 严格初始化阶段（Strict Initialization Phase）
 
 初始化不是一条链，是**两条并行链**：模型面在文件身份解析完成后即可开工，数据面走
@@ -820,3 +944,65 @@ _Avoid_: 校审开关 / 功能开关（它不是配置项，是介质派生的�
 环境变量 `PLANT_REVIEW_ALLOW_EPHEMERAL_STORE=1`：在 `mem` 档下**显式**放行校审域，只给演示 / 联调 / 走查——数据随进程消失，启动横幅每次都继续喊「活不过重启」（`ephemeral_override=true`）。对 `rocksdb` 无意义（不会把它标成「放行来的」）。plant3d-web 开发者用出厂 `mem` 起 gen-model 时校审面表现为 `mock-disabled`，是预期行为，不是故障（d-398 边界）。
 
 _Avoid_: 写进出厂配置或发布包（d-398 明令）、当成「`mem` 下也持久」的办法（要那个得另立决策，不得靠松闸实现）、`AIOS_STORE_MODE`（那是换介质，不是放行）。
+
+## 分组二级层级（Group Secondary Hierarchy）
+
+**分组二级层级 (Group Secondary Hierarchy)**：
+E3D 的现代分组结构 `WORL → GPWL（Group World）→ GPSET（Group Set）→ GPITEM / SCOSEL`：通过次级收录把任意设计元素（可跨库）归进逻辑分组，**不改变目标元素的主 `OWNER` 与几何**，也不拥有模型（`DELETE /model/subtree` 与 `POST /model/generate force=true` 对分组回 `422 group_scope`；增量侧属 `no_model` 零重建）。与传统 `GROU`（`primaryList=false`、走 `GADD`/`GREM` 次级列表；`Core3D.dll` `DB_PseudoOldGroupSEXPND` 仅递归展开 `GROU`/`GPSET`、不含 `GPWL`）是两套独立机制。
+_Avoid_: 把分组当主层级容器、把 `GPWL` 当生成根、对分组用 `add_reference_member`（那是 `GROU` 的路）
+
+**`GPREF` / `GPRFTY`**：
+`GPITEM` 指向目标设计元素的隐式引用槽（`desvir.dat` wide `word_offset=11`、2 字、type 16），支持跨库引用。E3D 命令行 `SITEM`（`Core3D.dll` `DB_PseudoGroupSITEM::getAtt`/`putAtt`）与 `GPREF` 读写同一个隐式槽；只写显式流会让 E3D 与读侧读不到值而静默变空。`GPRFTY` 由 E3D 用来区分引用目标是否为隐含管身 `TUBI`（`TUBI` 与管件共享 refno）。失效或越出当前 MDB 的 `GPREF` 在 E3D 侧经 `isValid()` 静默跳过，在 gen-model 读侧显式记入 `unresolved[]`（`gpref_missing` / `db_not_in_mdb` / `target_missing`）。
+_Avoid_: 把 `GPREF` 当显式流属性、把 `SITEM` 当独立于 `GPREF` 的第二个存储属性
+
+**`SCOSEL` 规则成员 (SCOSEL Rule Membership)**：
+`GPSET` 上存储动态分组规则的 type-20 int 数组 hunk：容器层含版本头 `100016`、`100009` class 段（`100007 <noun_hash>` 是 `ALL <NOUN>` 而非属性 hash）与可选 `100015` 过滤表达式段；表达式层是标准**纯后缀栈机**（`core.dll` `DBE_Attribute::constructFromIntArray` 一次消费 `106` 整段 12 字，`118` 为 UTF-32 码点数组，`402` 为区分大小写且不裁剪尾空格的全串相等）。求值域是当前 MDB 声明范围（`MdbScoselScope`，含所有有文件的元素库，不是全盘全扫也不是仅单库）；展开顺序为存储成员（`GPITEM`）在前、规则成员在后，保序去重（与 `Core3D.dll` `DB_PseudoGroupSMEMB`/`SEXPND` 同口径）。
+_Avoid_: 把 `100007` 当属性 hash、把 `402` 当 `startswith` 或大小写不敏感比较、把 `120` 误认为独立 opcode（在 12 字 `DBE_Attribute` 中它是 `DESC` 的 `end_subscript`）
+
+**`group_scosel` 开关**：
+控制规则成员求值的配置开关（`DbOption.toml` `group_scosel`，默认 `false`，环境变量 `AIOS_GROUP_SCOSEL` 可覆盖）。关着时不读 `SCOSEL`、不建 `MdbScoselScope`、不产出 `rule: true` 行及 `scosel_*` / `group_empty` 坏槽，与 M2 既有契约快照（GPITEM 行带 `"rule": false`，纯规则组 `nodes: []`）逐字相同；开着时才求值并追加规则成员与规则族坏槽（`scosel_eval_failed` / `scosel_unsupported` / `scosel_no_match` / `group_empty`）。
+_Avoid_: 声称「开关关着时 `rule` 键完全不出现」（GPITEM 行在 M2 快照里本就带 `"rule": false`）
+
+**解析视图 (`resolved`)**：
+`GET /api/v1/tree/children?refno=<分组>&resolved=1` 返回的分组展开视图（默认视图为 `"view": "stored"`，直接返回原始成员表）。解析视图把 `GPITEM` 替换成其 `GPREF` 指向的设计元素并在开关开时追加 `SCOSEL` 命中成员，按三键矩阵区分行类型：主链子节点三键不出现；GPITEM 显式成员 `via: <GPITEM>, secondary: true, rule: false`；规则成员 `via: null, secondary: true, rule: true`（`via` 键必须出现）。解析失败的槽位汇总在顶层 `unresolved[]`（空表省略该键），与 `/model/generate` 和 `/model/records` 的分组回执同形。
+_Avoid_: 在规则成员上省略 `via` 键、拿 `via` 渲染规则族/空组坏槽（它们的 `via` 填分组自身 refno）
+
+**二级父节点 (`secondary_parents`)**：
+`GET /api/v1/tree/ancestors` 附带的反查列表：主链 `refnos` 上各级元素被哪些分组经 `GPITEM` 显式收录，每项为 `{ member, group, group_noun, group_name, via }`（由 `GroupIndex` 反查生成）。仅收录有 `via` 的显式 `GPITEM` 成员，不含无 `via` 的 `SCOSEL` 规则成员；反查表不可用时省略整个 `secondary_parents` 键（不回 `[]`），不阻断主链定位。
+_Avoid_: 把 `secondary_parents` 当主 `OWNER` 链、反查失败时回空数组 `[]` 掩盖故障
+
+## 异地协同（Collaborative Networking）
+
+> 面向「多台服务器上的同工程站点互相同步 E3D 库文件」这件事的词汇；规格见 `specs/046-collab-networking/`，口径见 `docs/adr/ADR-105`。
+
+**协同组 (Collab Group)**：
+部署面板层的概念：一个工程代号（`project_code`）+ 若干成员站点 + 一台 broker 主机，由组标识 `group_id` 识别。组定义（成员、各自的 location 与自有库、broker 在哪）落在每个成员站点的 `run/gui/collab.json`，不含任何密钥，任何一台都能还原。MQTT 主题、broker 账号都按组隔离（`Sync/E3d/<group_id>`、`collab-<group_id>`）。一个站点同一时刻最多属于一个组；后端只知道自己是哪个组的哪个成员，不知道组里还有谁（靠对账清单发现）。
+_Avoid_: 环境卡 / 协同环境（plant-web-server 协同包的旧概念，一站一张、各自激活）、协同网（泛指时）、项目组。
+
+**成员站点 (Member Site)**：
+加入了某个协同组的部署站点（规范 042 的站点，站点名即工程名）。它的后端带一份成员配置 `work/backend/relay/relay.toml`：组标识、`location`、自有库号、broker 地址与账号、共享密钥、对外下载基址。`location` 是它在组内的名字，组内不分大小写唯一，进消息、主题和 MQTT client id。
+_Avoid_: 节点（泛指时）、站（不说是哪个组的成员时）、把 `location` 当地理位置（它只是组内名字）。
+
+**中继 (Relay)**：
+成员站点后端里负责收发库文件的那一组常驻任务（`src/relay/`，特性 `collab_relay`）：检测本站自有库的新会话 → 压成 CBA → 在组主题上广播；收到对端广播或对账清单 → 下载、校验、落盘外库副本。它不解析库、不写模型库；落盘后由后端现有的文件监视排增量。控制面 `/api/v1/collab/*` 只收回环，由部署代理转发；激活意图存在 `state.json`，人停的不自恢复。
+_Avoid_: 同步服务 / 同步模块（泛指时）、旧 `mqtt` 特性（`sync_publisher`、`mqtt_service` 已退役，线格式与中继不同）、把中继当成增量入队的一环（它只落文件）。
+
+**自有库 (Owned Database)**：
+在一个协同组里归某个成员独占写的库号，列在它的 `location_dbs` 里。只有它的设计人员能在 E3D 里改这些库，只有它的中继会广播这些库；别的成员的中继收到这些库号的消息照收，但从不改写本站自己的自有库。同一库号在全组只能属于一个成员（重叠时预检报 `dbnums_overlap`）；没有自有库的成员只收不发。
+_Avoid_: 本地库、主库、源库（泛指时）、`manual_db_nums`（那是生成范围，不是写权归属）。
+
+**外库副本 (Foreign Copy)**：
+本站手里属于别的成员的自有库的文件。只由中继落盘（校验 hash 与会话号 → 旧版本改名 `.bak.s<旧会话号>` → 新文件上位），缺省设只读，防止本站有人改了不属于本站的库；本站改过的会在下次落盘时被源站版本覆盖（旧文件进 `.bak`）。一个库从外库改成自有库时，只读属性要人工清掉。
+_Avoid_: 镜像库、缓存库、只读库（只读是它的属性，不是定义）。
+
+**对账清单 (Manifest)**：
+每个成员以 retain 消息发在 `Sync/E3d/<group_id>/manifest/<location>` 上的一份自述：我是谁、我的自有库各到哪个会话号、各自的 CBA 下载地址（带令牌）、我手里每个库的水位。激活后首轮、每次广播后、水位推进后、以及每 `manifest_interval_secs`（缺省 300 秒）发一次。收到对端清单就对账：落后或缺的入收件箱补齐（新成员首次全量就是这么来的），同时算出对端视图（滞后、冲突）。增量走广播消息，清单只做补课与对账。
+_Avoid_: 心跳（它带内容、要对账）、快照（不含文件内容）、目录（泛指时）。
+
+**拓扑视图 (Topology View)**：
+部署面板「异地协同」组状态页的图形视图（规格见 `specs/047-collab-topology-live/`），与列表视图切换并记住用户选择。上方画 broker（控制面 MQTT 星形实线），下方按服务器机器框分组画各成员站点及成员间直连的 CBA 下载数据面虚线箭头，标注滞后与死信红线，点选连线显示详情与重试/推送入口。自动布局最多支持 8 个成员、4 台机器。
+_Avoid_: 监控大屏、架构图（它是按实时组定义和状态自动生成的交互视图）。
+
+**同步实况 (Live Sync Activity)**：
+拓扑视图打开且页面可见时，面板每 2 秒轮询各成员 `GET /v1/collab/activity` 拼出的实时同步画面（规格见 `specs/047-collab-topology-live/`）：涵盖广播、CBA 下载字节进度、校验、落盘到对端自动增量五段进度、元素变更数、节点活动行及近 10 分钟时间轴；老后端或老代理未报 `collab.activity.v1` 时自动降级到 `inbox` + `status`。
+_Avoid_: 实时推送（当前为轮询 + 事件重放，非 SSE/WebSocket）。

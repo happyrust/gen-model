@@ -1413,9 +1413,7 @@ async fn terminal_production_batches_replay_statistics_before_watermark() {
         assert_eq!(watermark(&db).await, Some(BASE_SESNO));
         assert_eq!(write_state_status(&db).await.as_deref(), Some("writing"));
     }
-    // pe 统计不再随写事务逐笔记账（ADR-071 D6）：终态批次重放两遍，`dbnum_info_table` 一行都不动
-    // ——`count` 由该库任务在数据批次应用之后从目标索引序列化（`ref0_snapshot` → `task_end`），
-    // 这条只跑数据面语句的对拍看不到它。
+    // Ref0 统计已退役（ADR-071 D6）：终态批次重放两遍，`dbnum_info_table` 一行都不出现。
     let mut response = db
         .query("SELECT count() AS n FROM pe GROUP ALL; SELECT count() AS n FROM dbnum_info_table GROUP ALL;")
         .await
@@ -1506,8 +1504,7 @@ async fn run_step(db: &Surreal<Any>, step: &Step) {
                         catalogue_sessions: None,
                         room_generation: Default::default(),
                     }),
-                    info: None,
-                    closes_task: true,
+                    model_base_sesno: None,
                 },
             )
             .await
@@ -2024,7 +2021,7 @@ fn initialization_steps(f: &Fixture) -> Vec<Step> {
 // ───────────────────────────── 源码钉（ADR-072 W2，计划 R1 验收）─────────────────────────────
 
 /// 数据尾事务**不写** `finished`、也不再删旧恢复记录 `increment_update_attempt`；`finished`
-/// 全库只有任务收尾那一笔写得出、而且恰好一句（`closes_task = false` 的中途那一笔一个字都没有）。
+/// 全库只有任务收尾那一笔写得出、而且恰好一句。
 #[test]
 fn the_data_tail_never_writes_finished_and_the_task_end_writes_it_exactly_once() {
     let render = crate::data_interface::increment_tail::render_finalize_tail(
@@ -2071,7 +2068,7 @@ fn the_data_tail_never_writes_finished_and_the_task_end_writes_it_exactly_once()
         );
     }
 
-    let mut end = crate::data_interface::task_end::TaskEnd {
+    let end = crate::data_interface::task_end::TaskEnd {
         dbnum: DBNUM,
         target_sesno: END_SESNO,
         data: None,
@@ -2082,8 +2079,7 @@ fn the_data_tail_never_writes_finished_and_the_task_end_writes_it_exactly_once()
             catalogue_sessions: None,
             room_generation: Default::default(),
         }),
-        info: None,
-        closes_task: true,
+        model_base_sesno: None,
     };
     let closing = crate::data_interface::task_end::render_task_end_tail(&end);
     assert_eq!(
@@ -2096,12 +2092,5 @@ fn the_data_tail_never_writes_finished_and_the_task_end_writes_it_exactly_once()
             "UPDATE {WRITE_STATE_TABLE}:{DBNUM} SET status = 'finished'"
         )),
         "{closing}"
-    );
-    end.closes_task = false;
-    let midway = crate::data_interface::task_end::render_task_end_tail(&end);
-    assert_eq!(
-        midway.matches("finished").count(),
-        0,
-        "中途那一笔（数据批次之后先落 Ref0 统计）一个 finished 都不许有: {midway}"
     );
 }
