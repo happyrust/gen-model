@@ -29,8 +29,8 @@ $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 Set-Location $repo
 
-$features = 'ws,gen_model,manifold,project_hd'
-$featuresHttp = 'ws,gen_model,manifold,project_hd,http_api'
+$features = 'ws,gen_model,manifold,project_hd,collab_relay'
+$featuresHttp = 'ws,gen_model,manifold,project_hd,http_api,collab_relay'
 $results = [System.Collections.Generic.List[object]]::new()
 
 function Invoke-Gate {

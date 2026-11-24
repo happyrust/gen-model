@@ -426,7 +426,7 @@ function openServiceWeb(svc, switchLog = false) {
   window.open(url, '_blank', 'noopener,noreferrer');
 }
 
-const VIEWS = ['overview', 'queue', 'dbnums', 'rooms', 'config', 'jobs'];
+const VIEWS = ['overview', 'queue', 'dbnums', 'rooms', 'collab', 'config', 'jobs'];
 function switchView(name) {
   if (!VIEWS.includes(name)) name = 'overview';
   curView = name;
@@ -438,6 +438,7 @@ function switchView(name) {
   });
   if (name === 'dbnums') loadDbnums();
   if (name === 'rooms') enterRooms();
+  if (name === 'collab') enterCollab();
   if (name === 'config') loadConfig();
   if (name === 'jobs') loadJobs();
   if (name === 'overview' && logFollow) { const v = byId('log-view'); v.scrollTop = v.scrollHeight; }

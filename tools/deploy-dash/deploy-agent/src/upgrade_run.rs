@@ -86,6 +86,10 @@ pub trait Env {
     fn mock_fail_step(&self) -> Option<&str> {
         None
     }
+    /// 换文件前停掉本机的协同 broker，不改它「想不想跑」。没在跑就什么都不做。
+    fn quiesce_broker(&self) {}
+    /// 文件落定之后：上次是要跑着的，就再拉起。
+    fn resume_broker(&self) {}
 }
 
 /// 检查的结论。
@@ -302,6 +306,8 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
     }
 
     // ── 4. 换文件 ──
+    // broker 跟服务不是一路，但换文件会换到 bin\mosquitto：先停进程，换完再按 desired 拉起。
+    env.quiesce_broker();
     let swap: Result<u32, String> = if p.kind == proto::JobKindName::Rollback {
         do_rollback(p, env, &mut lines)
     } else {
@@ -311,6 +317,7 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
         Ok(n) => n,
         Err(msg) => {
             if p.kind == proto::JobKindName::Rollback {
+                env.resume_broker();
                 let _ = applied.append(JournalLine { op: apply::op::ABORTED.into(), why: msg.clone(), ..Default::default() });
                 if services_running {
                     let _ = restart_and_check(p, env, &mut lines);
@@ -328,6 +335,7 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
             }
             // 换文件中途失败：先换回
             let (restored, errs) = apply::rollback(&p.root, &applied);
+            env.resume_broker();
             if let Err(e) = applied.append(JournalLine { op: apply::op::ROLLBACK_BEGIN.into(), why: msg.clone(), ..Default::default() }) {
                 say(env, &mut lines, format!("写日志失败（rollback_begin）：{e}"));
             }
@@ -372,6 +380,7 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
         say(env, &mut lines, format!("写日志失败（swapped）：{e}"));
     }
     say(env, &mut lines, format!("文件换完：新增 {added}、替换 {replaced}、删除 {deleted}"));
+    env.resume_broker();
 
     // ── 5. 起 ──
     if needs_stop && services_running {
@@ -605,7 +614,9 @@ fn rollback_and_report(
 ) -> Outcome {
     env.line(&why);
     lines.push(why.clone());
+    env.quiesce_broker();
     let (restored, errs) = apply::rollback(&p.root, &applied);
+    env.resume_broker();
     let _ = applied.append(JournalLine { op: apply::op::ROLLBACK_BEGIN.into(), why: why.clone(), ..Default::default() });
     let restore_ok = errs.is_empty();
     let mut recover_ok = restore_ok;
@@ -857,7 +868,8 @@ pub fn recover(root: &Path, env: &dyn Env) -> Vec<proto::UpgradeReport> {
         let kind = applied.kind();
         let first = lines.first().cloned().unwrap_or_default();
         if kind == proto::JobKindName::Rollback.as_str() {
-            // 换回做到一半：接着做完，不往回走
+            // 换回做到一半：接着做完，不往回走。先停 broker，免得换文件时 exe 被占着。
+            env.quiesce_broker();
             let (restored, errs) = if let Some(prev) = apply::last_committed_upgrade(root) {
                 let res = apply::rollback(root, &prev);
                 if res.1.is_empty() {
@@ -867,6 +879,7 @@ pub fn recover(root: &Path, env: &dyn Env) -> Vec<proto::UpgradeReport> {
             } else {
                 apply::rollback(root, &applied)
             };
+            env.resume_broker();
             let ok = errs.is_empty();
             let _ = applied.append(JournalLine { op: apply::op::ROLLED_BACK.into(), ok, ..Default::default() });
             let msg = format!(
@@ -889,8 +902,10 @@ pub fn recover(root: &Path, env: &dyn Env) -> Vec<proto::UpgradeReport> {
             out.push(report);
             continue;
         }
-        // 升级做到一半：换回、恢复服务
+        // 升级做到一半：换回、恢复服务。broker 同样先停再按 desired 拉起。
+        env.quiesce_broker();
         let (restored, errs) = apply::rollback(root, &applied);
+        env.resume_broker();
         let _ = applied.append(JournalLine { op: apply::op::ROLLBACK_BEGIN.into(), why: "代理中途退出".into(), ..Default::default() });
         let restore_ok = errs.is_empty();
         let mut recover_ok = restore_ok;

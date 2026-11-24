@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "agent_version": "0.1.6",
+  "site": "SCB",
+  "data": {
+    "configured": true,
+    "active": false,
+    "intent": "never",
+    "group_id": "scb-main",
+    "location": "site-a"
+  }
+}

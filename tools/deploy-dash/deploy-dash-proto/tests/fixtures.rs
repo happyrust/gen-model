@@ -21,7 +21,7 @@ fn round_trip<T: DeserializeOwned + Serialize>(name: &str) -> T {
 }
 
 /// 端点 → 夹具。新增端点时在这里加一行，`every_fixture_is_covered` 会盯着。
-const COVERED: [&str; 43] = [
+const COVERED: [&str; 51] = [
     "ping.json",
     "info.json",
     "status.json",
@@ -68,6 +68,15 @@ const COVERED: [&str; 43] = [
     "site-new-defaults.json",
     // 服务守护（规范 045）
     "watchdog.json",
+    // 异地协同（规范 046、047）
+    "collab-forward.json",
+    "collab-activity.json",
+    "collab-group.json",
+    "collab-group-put.json",
+    "broker-status.json",
+    "broker-start.json",
+    "broker-account-put.json",
+    "broker-account-delete.json",
 ];
 
 #[test]
@@ -117,6 +126,14 @@ fn fixture_constants_match_the_files() {
         ("site-create-accepted.json", f::SITE_CREATE_ACCEPTED),
         ("site-new-defaults.json", f::SITE_NEW_DEFAULTS),
         ("watchdog.json", f::WATCHDOG),
+        ("collab-forward.json", f::COLLAB_FORWARD),
+        ("collab-activity.json", f::COLLAB_ACTIVITY),
+        ("collab-group.json", f::COLLAB_GROUP),
+        ("collab-group-put.json", f::COLLAB_GROUP_PUT),
+        ("broker-status.json", f::BROKER_STATUS),
+        ("broker-start.json", f::BROKER_START),
+        ("broker-account-put.json", f::BROKER_ACCOUNT_PUT),
+        ("broker-account-delete.json", f::BROKER_ACCOUNT_DELETE),
     ];
     assert_eq!(pairs.len(), COVERED.len());
     for (name, text) in pairs {
@@ -556,6 +573,11 @@ fn site_list() {
         assert_eq!(decode::<SiteState>(&format!("\"{text}\"")).unwrap(), state);
     }
     assert_eq!((CAP_SITES, paths::SITES, site_error_code::SITE_NOT_FOUND), ("sites.v1", "/v1/sites", "site_not_found"));
+    // 工程代号是后加的：老夹具不带这个键，读成空串；空串写回去也不多这个键
+    assert!(first.code.is_empty() && !encode(first).contains("\"code\""));
+    let mut coded = first.clone();
+    coded.code = "SCB".into();
+    assert!(encode(&coded).contains("\"code\":\"SCB\""));
 }
 
 /// 新建站点：请求、`202`、向导的缺省值。口令不进调试输出；可选项没写就不出现；任务类型是新加的一种。
@@ -762,5 +784,63 @@ fn watchdog_request_bodies() {
     assert_eq!(r.service, SvcName::Unknown, "不认识的服务名读成 Unknown，代理回 400");
     let missing: Result<WatchdogResumeRequest, String> = decode("{}");
     assert!(missing.is_err());
+}
+
+/// 异地协同（规范 046、047）：能力名、路径、错误码、组定义、实况和 broker 账。口令不进调试输出。
+#[test]
+fn collab_and_broker_names_and_fixtures() {
+    assert_eq!((CAP_COLLAB, CAP_COLLAB_ACTIVITY, CAP_BROKER), ("collab.v1", "collab.activity.v1", "broker.v1"));
+    assert_eq!(COLLAB_ACTIVITY, "/v1/collab/activity");
+    assert_eq!(paths::COLLAB_ACTIVITY, COLLAB_ACTIVITY);
+    assert_eq!(
+        (paths::COLLAB_STATUS, paths::COLLAB_CONFIG, paths::COLLAB_GROUP, paths::BROKER_STATUS, paths::BROKER_ACCOUNTS),
+        ("/v1/collab/status", "/v1/collab/config", "/v1/collab/group", "/v1/broker/status", "/v1/broker/accounts")
+    );
+    assert_eq!(
+        (error_code::COLLAB_UNSUPPORTED, error_code::BROKER_NOT_INSTALLED, error_code::BROKER_PORT_TAKEN),
+        ("collab_unsupported", "broker_not_installed", "broker_port_taken")
+    );
+    assert!(is_ident("scb-main") && is_ident("A") && !is_ident("") && !is_ident("a/b") && !is_ident("-x") && !is_ident(&"a".repeat(33)));
+
+    let env: CollabForward<serde_json::Value> = round_trip("collab-forward.json");
+    assert_eq!((env.schema, env.site.as_str(), env.data["group_id"].as_str()), (SCHEMA, "SCB", Some("scb-main")));
+    let bare: CollabForward<serde_json::Value> = decode(r#"{"schema":1,"agent_version":"0.1.6","data":{}}"#).unwrap();
+    assert!(bare.site.is_empty(), "老应答没写 site 时读成空串");
+
+    let act: CollabForward<serde_json::Value> = round_trip("collab-activity.json");
+    assert_eq!(act.data["location"].as_str(), Some("ding-scb"));
+    assert_eq!(act.data["queued"].as_u64(), Some(0));
+    assert_eq!(act.data["in_flight"]["stage"].as_str(), Some("download"));
+    assert_eq!((act.data["in_flight"]["bytes_done"].as_u64(), act.data["in_flight"]["bytes_total"].as_u64()), (Some(2_604_000), Some(4_200_000)));
+    assert_eq!(act.data["published"][0]["diff"]["modified"].as_u64(), Some(12));
+    assert_eq!(act.data["landed"][0]["outcome"].as_str(), Some("landed"));
+    assert_eq!(act.data["landed"][0]["increment"]["state"].as_str(), Some("queued"));
+    assert!(act.data["landed"][0]["error"].is_null() && act.data["landed"][0]["next_retry_at"].is_null());
+
+    let group: CollabGroup = round_trip("collab-group.json");
+    assert_eq!((group.group_id.as_str(), group.rev, group.members.len()), ("scb-main", 3, 2));
+    assert_eq!(group.members[0].location_dbs, vec![6000, 6001]);
+    assert!(!encode(&group).contains("password") && !encode(&group).contains("shared_secret"));
+
+    let put: PutGroupRequest = round_trip("collab-group-put.json");
+    assert_eq!((put.expect_rev, put.group.rev), (Some(2), 3));
+    let no_rev: PutGroupRequest = decode(r#"{"group":{"group_id":"g","project_code":"P","rev":1}}"#).unwrap();
+    assert_eq!(no_rev.expect_rev, None);
+
+    let st: BrokerStatus = round_trip("broker-status.json");
+    assert!(st.installed && st.running && st.port_owner.is_none() && st.last_error.is_none());
+    assert_eq!((st.version.as_str(), st.accounts[0].username.as_str(), st.firewall.rule_name.as_str()), ("2.1.2", "collab-scb-main", "AiosCollabBroker-1883"));
+    let down: BrokerStatus = decode(r#"{"schema":1,"agent_version":"0.1.6"}"#).unwrap();
+    assert!(!down.installed && down.pid.is_none() && down.accounts.is_empty());
+
+    let start: BrokerStartRequest = round_trip("broker-start.json");
+    assert_eq!((start.port, start.bind.as_deref()), (Some(1883), Some("0.0.0.0")));
+    assert_eq!(decode::<BrokerStartRequest>("{}").unwrap(), BrokerStartRequest::default());
+
+    let account: PutBrokerAccountRequest = round_trip("broker-account-put.json");
+    let shown = format!("{account:?}");
+    assert!(!shown.contains(&account.password) && shown.contains("password: \"***\""), "{shown}");
+    let del: DeleteBrokerAccountRequest = round_trip("broker-account-delete.json");
+    assert_eq!(del.group_id, "scb-main");
 }
 

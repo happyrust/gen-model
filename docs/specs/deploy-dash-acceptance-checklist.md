@@ -403,3 +403,25 @@ K-12.2 的合格标准：
 **还要运行才能做的**：
 
 - 「真机」条目：要碰真服务器，等你定范围。
+
+## 20. 异地协同（Spec 046）
+
+单机证据（2026-11-24）：网页走查 `specs/046-collab-networking/acceptance/ui-walkthrough-2026-11-24.md`（截图 `acceptance/collab-*-2026-11-24.png`；浏览器内存和存储里没有秘密），真实代理加 Mosquitto `specs/046-collab-networking/acceptance/e2e-real-2026-11-24.md`（审计、日志、broker 文件里没有明文秘密）。
+
+云端双站证据（2026-11-24）：同一台云端主机上的独立沙盒，双站加双代理，进程只听回环。第一轮 `specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24.md`；修复 HTTP Range 与 `duplicate_location` 粘滞之后的第二轮 `specs/046-collab-networking/acceptance/cloud-two-site-2026-11-24-round2.md`。对应 `specs/046-collab-networking/tasks/todo.md` 的 T321–T325，成功标准编号见该规范第 10 节。跨两台物理机的生产网尚未复核；要做的话按这两份记录的同一步骤看网络层。
+
+真实 E3D TTY（2026-11-24）：`specs/046-collab-networking/acceptance/cloud-tty-sync-2026-11-24.md`（真实 E3D TTY 增改删全链路同步与对端自动增量一致）。
+
+| 任务 | 成功标准 | 云端双站实测 |
+|---|---|---|
+| T321 沙盒搭建 | — | 通过。两套站点加一个 Mosquitto 2.1.2，同工程、不同 location、不同自有库。两份报告都沿用这套沙盒。 |
+| T322 同步与增量 | SC-1 | 第一轮 0/10：归档接口未处理 HTTP Range，落盘 0 次。第二轮通过：A→B 10/10，落盘 2.0–4.1 秒，入队 12.8–28.3 秒；B→A 1/1，落盘 1.6 秒，入队 28.5 秒。 |
+| T323 四种配错 | SC-2 | 通过。库号重叠、location 重名、口令错、共享密钥不一致，doctor 对应项为 `fail`。第一轮 `duplicate_location` 改回后仍粘住；第二轮改回约 1 秒消退。 |
+| 下载令牌 | SC-3 | 通过。不带令牌 403，错令牌 403，合法令牌 200，路径里的 `..` 为 404。见第一轮报告。 |
+| T325 重启与停止 | SC-4 | 通过。`intent = active` 时重启后端，1.1 秒回到 `active=true` 且订阅已连接；停止后再重启，观察 40 秒仍是 `active=false`。见第一轮报告。 |
+| 秘密不外泄 | SC-5 | 通过。第一轮 77 个文本文件 0 命中。第二轮沙盒文本 0 命中；日志、审计、收件箱里的 `?t=` / `&t=` 为 0。 |
+| T324 写回撞读 | SC-6 | 第一轮落盘 0 次，压测没有条件。第二轮通过：200/200 落盘，485.5 秒，读文件报错 0，`.incoming` / `.bak` 入队 0。 |
+| 向导收敛 | SC-8 | 通过。从下发到首次收敛 8 秒（小于 120 秒）。这次是同一台主机上的双站（`peers.total=1`），不是规范里写的两台服务器、三个成员。见第一轮报告。 |
+| broker 托管 | SC-10 | 第二轮通过这两项：端口被占时启动回 409 `broker_port_taken`；代理重启后 0.6 秒把 broker 拉回 `running`。整包升级停起已于 2026-11-24 在本机临时安装根实测通过，记录 `specs/046-collab-networking/acceptance/sc10-upgrade-broker-2026-11-24.md`：`desired=running` 时升级前先停 broker、换完约 0.4 秒拉起（旧 PID 46908，新 PID 44000，版本 2.1.2，无文件占用错误）；`desired=stopped` 时换完保持停止。 |
+
+SC-7、SC-9、SC-11、SC-12 两份报告都记为本次未测。

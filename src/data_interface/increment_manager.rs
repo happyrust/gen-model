@@ -156,21 +156,15 @@ fn park_blocker_before_enqueue(
     .with_project(found.project.clone())
 }
 
-/// 不连任何外部服务的管理器，给 `_on` 系列在 mem:// 上做行为测试。MQTT 客户端没有事件循环，
-/// 发布会失败：要发 MQTT 的路径不能拿它测。
+/// 不连任何外部服务的管理器，给 `_on` 系列在 mem:// 上做行为测试。
 #[cfg(test)]
 pub(crate) fn offline_manager_for_tests() -> AiosDBManager {
-    let (mqtt_client, _event_loop) = rumqttc::AsyncClient::new(
-        rumqttc::MqttOptions::new("gen-model-offline-test", "127.0.0.1", 1883),
-        1,
-    );
     AiosDBManager {
         projects: Vec::new(),
         needed_parse_files: None,
         project_path: String::new(),
         db_option: Default::default(),
         watcher: Default::default(),
-        mqtt_client: std::sync::Arc::new(mqtt_client),
         rtree: None,
     }
 }
@@ -1719,7 +1713,7 @@ mod tests {
         );
 
         let verdict = mgr
-            .sweep_changed_files_on(&db, &scope, &verdicts, "test-dirty", 4, fetched, false)
+            .sweep_changed_files_on(&db, &scope, &verdicts, "test-dirty", 4, fetched)
             .await
             .unwrap();
         assert!(
@@ -1749,8 +1743,7 @@ mod tests {
                     modified_ms: None,
                     info: super::try_parse_db_basic_info(&main_sys_advanced),
                     sesno: Some(Ok(11)),
-                }],
-                false,
+                }]
             )
             .await
             .unwrap();
@@ -1788,8 +1781,7 @@ mod tests {
                         info: super::try_parse_db_basic_info(&main_sys_advanced),
                         sesno: Some(Ok(11)),
                     },
-                ],
-                false,
+                ]
             )
             .await
             .unwrap();
@@ -1890,8 +1882,7 @@ mod tests {
                 &verdicts,
                 "test-533646-regression",
                 2,
-                fetched,
-                false,
+                fetched
             )
             .await
             .unwrap();
@@ -2004,7 +1995,7 @@ mod tests {
         let scope = UpdateScope::for_tests("/ALL", &[7998]);
         let verdicts = super::CachedExtractVerdicts::default();
         let verdict = mgr
-            .sweep_changed_files_on(&db, &scope, &verdicts, "test-dir-no-escalate", 2, fetched, false)
+            .sweep_changed_files_on(&db, &scope, &verdicts, "test-dir-no-escalate", 2, fetched)
             .await
             .unwrap();
         assert!(
@@ -2025,8 +2016,7 @@ mod tests {
                 &verdicts,
                 "test-deleted-still-escalates",
                 1,
-                vec![missing_fetched],
-                false,
+                vec![missing_fetched]
             )
             .await
             .unwrap();
@@ -2126,8 +2116,7 @@ mod tests {
                     modified_ms: None,
                     info: super::try_parse_db_basic_info(&desi_path),
                     sesno: Some(Ok(2)),
-                }],
-                false,
+                }]
             )
             .await
             .unwrap();
@@ -2482,8 +2471,7 @@ mod tests {
                     modified_ms: None,
                     info: super::try_parse_db_basic_info(&comm_grown),
                     sesno: Some(Ok(1)),
-                }],
-                false,
+                }]
             )
             .await
             .unwrap();
@@ -2509,8 +2497,7 @@ mod tests {
                     modified_ms: None,
                     info: super::try_parse_db_basic_info(&comm_grown),
                     sesno: Some(Ok(1)),
-                }],
-                false,
+                }]
             )
             .await
             .unwrap();
@@ -2533,8 +2520,7 @@ mod tests {
                     modified_ms: None,
                     info: super::try_parse_db_basic_info(&comm_grown),
                     sesno: Some(Ok(2)),
-                }],
-                false,
+                }]
             )
             .await
             .unwrap();
@@ -2764,7 +2750,7 @@ mod tests {
             .check()
             .expect("valid fixture");
 
-        mgr.sweep_watch_dirs("live-startup-ghost", false)
+        mgr.sweep_watch_dirs("live-startup-ghost")
             .await
             .expect("startup sweep");
         let row = BatchScheduler::global()
@@ -2889,7 +2875,7 @@ mod tests {
         // 现场 DbOption 漂移——缺省 2026-09-10 已翻成 true，这一拍靠的就是这个覆盖。
         {
             let _default_off = crate::options::AutoInitializeNewDbnumsOverride::set(false);
-            mgr.sweep_watch_dirs("live-startup-never-parsed-default", false)
+            mgr.sweep_watch_dirs("live-startup-never-parsed-default")
                 .await
                 .expect("default startup sweep");
             assert!(
@@ -2904,7 +2890,7 @@ mod tests {
         // 第二拍：开关打开（serve --auto-initialize-new-dbnums 的形状）——重扫自动
         // 发现并走全量基线。
         let _auto_init = crate::options::AutoInitializeNewDbnumsOverride::set(true);
-        mgr.sweep_watch_dirs("live-startup-never-parsed", false)
+        mgr.sweep_watch_dirs("live-startup-never-parsed")
             .await
             .expect("startup sweep");
         let row = BatchScheduler::global()
@@ -3177,7 +3163,7 @@ mod tests {
         let _auto_init = crate::options::AutoInitializeNewDbnumsOverride::set(true);
         // 模拟生产缺省 startup_autorun=true：重扫排出来的行不挂起。
         BatchScheduler::global().arm_auto_work();
-        mgr.sweep_watch_dirs("live-startup-new-beside-applied", false)
+        mgr.sweep_watch_dirs("live-startup-new-beside-applied")
             .await
             .expect("startup sweep");
 
@@ -3319,7 +3305,7 @@ mod tests {
             )
             .expect("rebind without the target dbnum");
 
-            mgr.sweep_watch_dirs("live-scope-refresh-undeclared", false)
+            mgr.sweep_watch_dirs("live-scope-refresh-undeclared")
                 .await
                 .expect("sweep while undeclared");
             assert!(
@@ -3418,6 +3404,9 @@ mod tests {
         assert!(should_exclude_file(Path::new("system.sys")));
         assert!(should_exclude_file(Path::new("temp.tmp")));
         assert!(should_exclude_file(Path::new("backup.bak")));
+        assert!(should_exclude_file(Path::new("ams7334_0001.incoming")));
+        assert!(should_exclude_file(Path::new("ams7334_0001.bak.s12")));
+        assert!(should_exclude_file(Path::new("ams7334_0001.bak.1700000000")));
         assert!(should_exclude_file(Path::new("debug.log")));
         assert!(should_exclude_file(Path::new("cache.cache")));
 
@@ -3557,7 +3546,7 @@ mod tests {
             .expect("async_watch 未找到")
             .1;
         assert!(watch.contains("is_candidate_db_file("));
-        assert!(watch.contains("self.sweep_watch_dirs(\"watch\", false).await"));
+        assert!(watch.contains("self.sweep_watch_dirs(\"watch\").await"));
         assert!(
             !watch.contains("scan_db_headers(&filtered_paths)"),
             "watcher 事件不得重新长出一条局部清单消费路径"
@@ -4386,6 +4375,39 @@ mod tests {
         assert_eq!(drained.paths, BTreeSet::from([db_file]));
     }
 
+    /// 落盘窗口里的库文件先不入队。路径用 verbatim 前缀加大写，和监视器给出的原路径不是同一种写法。
+    #[cfg(feature = "collab_relay")]
+    #[test]
+    fn native_watch_skips_a_file_while_its_landing_window_is_open() {
+        use notify::{
+            Event, EventKind,
+            event::{MetadataKind, ModifyKind},
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("ams8000_0001");
+        let raw = file.to_string_lossy().replace('/', "\\");
+        let begun = PathBuf::from(format!(r"\\?\{}", raw.to_ascii_uppercase()));
+        let guard = crate::relay::landing::WindowGuard::open(&begun);
+        assert!(crate::relay::landing::is_active(&file));
+
+        let (signal_tx, mut signal_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let notes = std::sync::Mutex::new(super::WatchPendingNotes::default());
+        let event = Event::new(EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)))
+            .add_path(file.clone());
+        super::handle_native_watch_event(Ok(event), &notes, &signal_tx, None);
+        assert!(notes.lock().unwrap().paths.is_empty(), "落盘窗口内不入队");
+        assert!(signal_rx.try_recv().is_err());
+
+        drop(guard);
+        assert!(!crate::relay::landing::is_active(&file));
+        let event = Event::new(EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)))
+            .add_path(file.clone());
+        super::handle_native_watch_event(Ok(event), &notes, &signal_tx, None);
+        let drained = super::drain_watch_signals_and_notes(&mut signal_rx, &notes);
+        assert_eq!(drained.paths, std::collections::BTreeSet::from([file]));
+    }
+
     #[test]
     fn drain_watch_signals_and_notes_preserves_subsequent_notifications() {
         let (signal_tx, mut signal_rx) = tokio::sync::mpsc::channel::<()>(1);
@@ -4761,6 +4783,16 @@ fn should_exclude_file(file_path: &std::path::Path) -> bool {
                     log::debug!("排除文件（系统文件）: {:?}", file_path);
                     return true;
                 }
+            }
+
+            // 中继落盘的临时文件：`.incoming` 与 `.bak.*`（`name.bak.s12` 的扩展名不是 bak，
+            // 上面的扩展名黑名单挡不住）。正式库文件没有这些后缀。
+            if name_lower.ends_with(".incoming")
+                || name_lower.ends_with(".bak")
+                || name_lower.contains(".bak.")
+            {
+                log::debug!("排除文件（中继落盘临时文件）: {:?}", file_path);
+                return true;
             }
 
             // 排除以点开头的隐藏文件（Unix风格）
@@ -5296,6 +5328,26 @@ fn is_watched_dir_path(path: &Path, watched_dir_keys: &HashSet<String>) -> bool 
     watched_dir_keys.contains(&crate::data_interface::project_paths::path_key(path))
 }
 
+/// 收包正在把这个库 rename 上位。监视先别入队，等窗口结束后的事件或轮询再拾取。
+fn landing_window_blocks(path: &Path) -> bool {
+    #[cfg(feature = "collab_relay")]
+    {
+        if crate::relay::landing::is_active(path) {
+            log::debug!(
+                "[watch] 落盘窗口进行中，跳过本次文件事件: {}",
+                path.display()
+            );
+            return true;
+        }
+        return false;
+    }
+    #[cfg(not(feature = "collab_relay"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 fn handle_native_watch_event(
     res: notify::Result<notify::Event>,
     notes: &std::sync::Mutex<WatchPendingNotes>,
@@ -5329,6 +5381,7 @@ fn handle_native_watch_event(
             && !watched_guard
                 .as_ref()
                 .is_some_and(|keys| is_watched_dir_path(path, keys))
+            && !landing_window_blocks(path)
     });
     let Some(first) = candidates.next() else {
         return;
@@ -6955,13 +7008,10 @@ impl AiosDBManager {
     ///
     /// 只负责启动那一次性的目录准备，重扫本身见 [`Self::sweep_watch_dirs`]。
     pub async fn init_watcher(&self) -> anyhow::Result<()> {
-        // 创建存档与压缩临时目录（SyncPublisher 依赖 assets/temp）；
-        // 还要 assets/meshes——worker 消费本次入队的批次时就可能开始写网格，
+        // assets/meshes——worker 消费本次入队的批次时就可能开始写网格，
         // 而调用方 `lib.rs` 建这个目录的那行排在 `init_watcher()` 之后。
-        fs::create_dir_all("assets/archives")?;
-        fs::create_dir_all("assets/temp")?;
         fs::create_dir_all("assets/meshes")?;
-        self.sweep_watch_dirs("init", true).await
+        self.sweep_watch_dirs("init").await
     }
 
     /// SYS meta 落库之后再重扫一次监控目录。
@@ -6971,14 +7021,12 @@ impl AiosDBManager {
     /// ——那些**刚刚进入范围**的设计库自己并没有文件变更事件，不重扫就得等下次重启
     /// 才会被发现。
     pub async fn resweep_for_scope_change(&self) -> anyhow::Result<()> {
-        self.sweep_watch_dirs("scope-refresh", false).await
+        self.sweep_watch_dirs("scope-refresh").await
     }
 
     /// 重扫监控目录并入队：解范围 → 遍历 → F6 → 发现 → 入队。
     ///
-    /// `ensure_archives` 只有启动那一次为真：`SyncPublisher::ensure_archive` 会把整个
-    /// 库文件重压一遍，重扫时再压一遍纯属白烧 CPU。
-    async fn sweep_watch_dirs(&self, origin: &str, ensure_archives: bool) -> anyhow::Result<()> {
+    async fn sweep_watch_dirs(&self, origin: &str) -> anyhow::Result<()> {
         if crate::options::data_face().is_read_through() {
             // File events remain useful to the model/cache side, but this
             // routine is the ingest discovery path.  Never manufacture data
@@ -6987,9 +7035,7 @@ impl AiosDBManager {
                 .mark_data_ready_without_manifest();
             // run_read_through_core owns generation polling and targeted model refresh.
             // A filesystem notification must not start a second MDB-wide refresh.
-            log::info!(
-                "[{origin}] read-through data face: skipped ingest sweep (ensure_archives={ensure_archives})"
-            );
+            log::info!("[{origin}] read-through data face: skipped ingest sweep");
             return Ok(());
         }
         // Direct readers check their source identities on demand. Ingest discovery
@@ -7007,7 +7053,7 @@ impl AiosDBManager {
             log::error!("{msg}");
             eprintln!("{msg}");
         }
-        self.sweep_dirs(origin, ensure_archives, watch_dirs, SweepSurface::Full)
+        self.sweep_dirs(origin, watch_dirs, SweepSurface::Full)
             .await
     }
 
@@ -7023,7 +7069,6 @@ impl AiosDBManager {
     async fn sweep_dirs(
         &self,
         origin: &str,
-        ensure_archives: bool,
         watch_dirs: Vec<PathBuf>,
         surface: SweepSurface,
     ) -> anyhow::Result<()> {
@@ -7669,15 +7714,6 @@ impl AiosDBManager {
                     continue;
                 }
 
-                // 只有开启MQTT功能时，才需要初始化压缩数据包用于异地同步
-                #[cfg(feature = "mqtt")]
-                if ensure_archives {
-                    use crate::data_interface::sync_publisher::SyncPublisher;
-                    if let Err(e) = SyncPublisher::ensure_archive(&path.to_path_buf()).await {
-                        eprintln!("初始化存档失败 {:?}: {}", file_name, e);
-                    }
-                }
-
                 // 回退：按首次导入形状入队重建批次，绕过 discover_batch——那道门
                 // 的「水位已覆盖」早退（file_latest <= applied）对回退恒成立，而
                 // 这里的依据是 F6 裁决，不是水位比对。
@@ -7955,7 +7991,6 @@ impl AiosDBManager {
         &self,
         origin: &str,
         changed: &BTreeSet<PathBuf>,
-        ensure_archives: bool,
     ) -> anyhow::Result<DirtySweepVerdict> {
         let watched_dir_keys = watched_dir_key_set(&self.watch_dirs());
         // 黑名单 + AVEVA 库命名白名单，与整扫、watcher 回调共用同一谓词——事件
@@ -8116,7 +8151,6 @@ impl AiosDBManager {
             origin,
             changed.len(),
             fetched,
-            ensure_archives,
         )
         .await
     }
@@ -8129,7 +8163,6 @@ impl AiosDBManager {
         origin: &str,
         changed_len: usize,
         fetched: Vec<FetchedChangedFile>,
-        ensure_archives: bool,
     ) -> anyhow::Result<DirtySweepVerdict> {
         use crate::data_interface::dbnum_state::DbnumState;
         use crate::data_interface::initialization_phase::{DataPhase, PhaseBlocker};
@@ -8680,15 +8713,6 @@ impl AiosDBManager {
                     .with_project(project.clone()),
                 );
                 continue;
-            }
-
-            // 只有开启MQTT功能时，才需要初始化压缩数据包用于异地同步
-            #[cfg(feature = "mqtt")]
-            if ensure_archives {
-                use crate::data_interface::sync_publisher::SyncPublisher;
-                if let Err(e) = SyncPublisher::ensure_archive(&path.to_path_buf()).await {
-                    eprintln!("初始化存档失败 {:?}: {}", file_name, e);
-                }
             }
 
             // 回退：按首次导入形状入队重建批次，绕过 discover_batch（同整扫）。
@@ -9564,7 +9588,6 @@ impl AiosDBManager {
         if let Err(error) = self
             .sweep_dirs(
                 "share-remount",
-                false,
                 added_dirs,
                 SweepSurface::RemountedSubset,
             )
@@ -9796,7 +9819,9 @@ impl AiosDBManager {
                 // 预过滤：只留候选库文件（黑名单 + AVEVA 库命名白名单，
                 // 与启动重扫、重复 dbnum 复查、手动扫描共用 `is_candidate_db_file`）。
                 // 它只看文件名、不碰文件，放在锁内是安全的。
-                let mut candidates = event.paths.iter().filter(|path| is_candidate_db_file(path));
+                let mut candidates = event.paths
+                    .iter()
+                    .filter(|path| is_candidate_db_file(path) && !landing_window_blocks(path));
                 let Some(first) = candidates.next() else {
                     return;
                 };
@@ -9939,13 +9964,7 @@ impl AiosDBManager {
             );
         }
 
-        // 创建必要的目录结构
-        create_dir_all("assets/archives")
-            .await
-            .map_err(|e| notify::Error::io(e))?;
-        create_dir_all("assets/temp")
-            .await
-            .map_err(|e| notify::Error::io(e))?;
+        // 网格目录要在看门狗起来之前就在。
         create_dir_all("assets/meshes")
             .await
             .map_err(|e| notify::Error::io(e))?;
@@ -10064,7 +10083,7 @@ impl AiosDBManager {
                         log::error!("{msg}");
                         eprintln!("{msg}");
                     }
-                    if let Err(error) = self.sweep_watch_dirs("reconcile", false).await {
+                    if let Err(error) = self.sweep_watch_dirs("reconcile").await {
                         // 失败不退避不计数：下一拍就是重试。
                         let msg = format!("[reconcile] 周期对账重扫失败，等下一拍重试: {error:#}");
                         log::warn!("{msg}");
@@ -10109,11 +10128,11 @@ impl AiosDBManager {
             );
             crate::data_interface::batch_scheduler::BatchScheduler::global().arm_auto_work();
             crate::data_interface::initialization_phase::InitializationCoordinator::global().arm();
-            match self.sweep_changed_files("watch", &dirty, false).await {
+            match self.sweep_changed_files("watch", &dirty).await {
                 Ok(DirtySweepVerdict::Done) => {}
                 Ok(DirtySweepVerdict::Escalate(reason)) => {
                     println!("[watch] 快道升格为整面重扫: {reason}");
-                    if let Err(error) = self.sweep_watch_dirs("watch", false).await {
+                    if let Err(error) = self.sweep_watch_dirs("watch").await {
                         let message = format!(
                             "[watch] 完整清单重扫失败，等待下一次事件或对账重试: {error:#}"
                         );
