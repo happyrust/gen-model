@@ -145,20 +145,7 @@
             "等系统库"
           <dd>
             "设计库用到的系统库还在队里，等它跑完自动放行"
-# #view-tabs
-<nav aria-label="页面" class="seg-tabs" id="view-tabs">
-  <button class="seg-btn" data-view="overview">
-    "概览与日志"
-  <button aria-current="page" class="active seg-btn" data-view="queue">
-    "增量任务"
-    <span id="q-tab-badge" class="hidden tab-badge">  （藏着，里面不记）
-  <button class="seg-btn" data-view="dbnums">
-    "设计库"
-  <button class="seg-btn" data-view="rooms">
-    "房间"
-  <button class="seg-btn" data-view="collab" id="tab-collab">
-    "异地协同"
-  <button class="seg-btn" data-view="config">
-    "设置"
-  <button class="seg-btn" data-view="jobs">
-    "任务记录"
+# #view-tabs [data-view=queue]
+<button aria-current="page" class="active seg-btn" data-view="queue">
+  "增量任务"
+  <span id="q-tab-badge" class="hidden tab-badge">  （藏着，里面不记）
