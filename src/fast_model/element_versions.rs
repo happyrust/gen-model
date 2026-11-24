@@ -233,6 +233,24 @@ pub fn slice_table(
     })
 }
 
+/// 进程内复用的 `(template_dir, Arc<AttlibData>)`：避免每次 `node_versions` / `element_versions`
+/// 请求在 `SessionSets::open` 里重复 `DirectSchema::open_from_env()` + 重新解析 `attlib.dat`（#325）。
+fn shared_session_schema() -> Result<(PathBuf, Arc<e3d_attlib::AttlibData>), UnitVersionsError> {
+    static SHARED: OnceLock<Result<(PathBuf, Arc<e3d_attlib::AttlibData>), String>> =
+        OnceLock::new();
+    match SHARED.get_or_init(|| {
+        let schema = DirectSchema::shared().map_err(|e| format!("{e:#}"))?;
+        let template_dir = schema.template_dir().to_path_buf();
+        let attlib_path = template_dir.join("attlib.dat");
+        let attlib = e3d_attlib::AttlibData::parse_file(&attlib_path)
+            .map_err(|e| format!("解析 attlib {} 失败: {e}", attlib_path.display()))?;
+        Ok((template_dir, Arc::new(attlib)))
+    }) {
+        Ok((dir, attlib)) => Ok((dir.clone(), Arc::clone(attlib))),
+        Err(message) => Err(UnitVersionsError::new("SOURCE_NOT_FOUND", message)),
+    }
+}
+
 /// 会话钉死的单库 `DbSet`，按需建、只留最近两端。
 ///
 /// 与 `unit_versions::PinnedSets` 同形（那份是模块私有的，且该文件此刻另有会话在改，不动它）；
@@ -265,23 +283,15 @@ impl SessionSets {
         let (file, db_type) = service
             .source_pin(dbnum)
             .map_err(|e| UnitVersionsError::new("SOURCE_NOT_FOUND", format!("{e:#}")))?;
-        let schema = DirectSchema::open_from_env()
-            .map_err(|e| UnitVersionsError::new("SOURCE_NOT_FOUND", format!("{e:#}")))?;
-        let attlib_path = schema.template_dir().join("attlib.dat");
-        let attlib = e3d_attlib::AttlibData::parse_file(&attlib_path).map_err(|e| {
-            UnitVersionsError::new(
-                "SOURCE_NOT_FOUND",
-                format!("解析 attlib {} 失败: {e}", attlib_path.display()),
-            )
-        })?;
-        let template = template_file_for(schema.template_dir(), &db_type).map_err(|e| {
+        let (template_dir, attlib) = shared_session_schema()?;
+        let template = template_file_for(&template_dir, &db_type).map_err(|e| {
             UnitVersionsError::new(
                 "SOURCE_NOT_FOUND",
                 format!("库类型 {db_type} 找不到模板: {e}"),
             )
         })?;
         Ok(Self {
-            attlib: Arc::new(attlib),
+            attlib,
             file,
             template,
             db_type,

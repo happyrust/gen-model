@@ -52,6 +52,13 @@ const CACHE_CAPACITY: usize = 64;
 const MAX_OWNER_DEPTH: usize = 64;
 /// 回执里最多带几条告警，其余折成一句计数。
 const MAX_WARNINGS: usize = 20;
+/// #325：`since_sesno` 查询只计算尾段窗口并复用进程内窗口差分与尾段缓存。
+/// 供 `/health.capabilities.node_versions_since_fastpath` 声明，前端与 `#323` 祖先传播联合判定。
+pub const SINCE_FASTPATH_ENABLED: bool = true;
+/// 进程内尾段版本表缓存上限（`(dbnum, refno, scope, since_sesno, 指纹)`）；满了整体清空。
+const TAIL_CACHE_CAPACITY: usize = 128;
+/// 进程内跨节点共享的窗口索引差分缓存上限（`(dbnum, base, target, 指纹)`）；满了整体清空。
+const WINDOW_DIFF_CACHE_CAPACITY: usize = 512;
 
 /// 节点版本表的一行：同一个会话上，范围内折出来的一档影响 + 动了几个单元 + 节点自身那一格。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -135,16 +142,136 @@ pub struct NodeVersionsReport {
 }
 
 type CacheKey = (u32, (u32, u32), DiffScope, String);
+type TailCacheKey = (u32, (u32, u32), DiffScope, u32, String);
+type WindowDiffCacheKey = (u32, u32, u32, String);
 
 static TABLE_CACHE: OnceLock<Mutex<HashMap<CacheKey, Arc<NodeVersionTable>>>> = OnceLock::new();
+static TAIL_CACHE: OnceLock<Mutex<HashMap<TailCacheKey, Arc<NodeVersionTable>>>> = OnceLock::new();
+static WINDOW_DIFF_CACHE: OnceLock<Mutex<HashMap<WindowDiffCacheKey, Arc<Vec<IndexCandidate>>>>> =
+    OnceLock::new();
 
 fn cache() -> &'static Mutex<HashMap<CacheKey, Arc<NodeVersionTable>>> {
     TABLE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 测试 / 运维：清掉进程内的节点版本表缓存。
+fn tail_cache() -> &'static Mutex<HashMap<TailCacheKey, Arc<NodeVersionTable>>> {
+    TAIL_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn window_diff_cache() -> &'static Mutex<HashMap<WindowDiffCacheKey, Arc<Vec<IndexCandidate>>>> {
+    WINDOW_DIFF_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct CachedChanges(Arc<Vec<IndexCandidate>>);
+
+impl std::ops::Deref for CachedChanges {
+    type Target = [IndexCandidate];
+
+    fn deref(&self) -> &[IndexCandidate] {
+        &self.0
+    }
+}
+
+impl<'a> IntoIterator for &'a CachedChanges {
+    type Item = &'a IndexCandidate;
+    type IntoIter = std::slice::Iter<'a, IndexCandidate>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+struct CachedWindowDiff {
+    changes: CachedChanges,
+}
+
+struct CachedWindow {
+    diff: CachedWindowDiff,
+}
+
+fn cached_window(
+    dbnum: u32,
+    fingerprint: &str,
+    source_file: &Path,
+    base: u32,
+    current: u32,
+) -> Result<CachedWindow, UnitVersionsError> {
+    let key: WindowDiffCacheKey = (dbnum, base, current, fingerprint.to_owned());
+    if let Some(changes) = window_diff_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .cloned()
+    {
+        return Ok(CachedWindow {
+            diff: CachedWindowDiff {
+                changes: CachedChanges(changes),
+            },
+        });
+    }
+    let window = e3d_model::increment::collect_window(source_file, base, current).map_err(|e| {
+        UnitVersionsError::new(
+            "INDEX_DIFF_FAILED",
+            format!(
+                "e3d-io 索引差分 {base}→{current} 失败（{}）：{e}",
+                source_file.display()
+            ),
+        )
+    })?;
+    let changes = Arc::new(window.diff.changes);
+    {
+        let mut guard = window_diff_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= WINDOW_DIFF_CACHE_CAPACITY {
+            guard.clear();
+        }
+        guard.insert(key, changes.clone());
+    }
+    Ok(CachedWindow {
+        diff: CachedWindowDiff {
+            changes: CachedChanges(changes),
+        },
+    })
+}
+
+/// 按可选 `since_sesno` 决定窗口扫描的起始位置与初始基会话（纯函数）：
+/// - `None`：从链头（位置 0、无基会话）全链扫描；
+/// - `Some(since)`：校验 `since` 在链上后直接跳到 `since` 之后的尾段窗口（#325）。
+pub(crate) fn resolve_tail_start(
+    chain_index: &HashMap<u32, usize>,
+    since_sesno: Option<u32>,
+    dbnum: u32,
+) -> Result<(usize, Option<u32>), UnitVersionsError> {
+    match since_sesno {
+        None => Ok((0, None)),
+        Some(since) => {
+            let position = *chain_index.get(&since).ok_or_else(|| {
+                UnitVersionsError::new(
+                    "SESSION_NOT_FOUND",
+                    format!("since_sesno {since} 不在 dbnum {dbnum} 的会话链上"),
+                )
+            })?;
+            Ok((position + 1, Some(since)))
+        }
+    }
+}
+
+/// 测试 / 运维：清掉进程内的节点版本表、尾段表与窗口差分缓存。
 pub fn forget_all_tables() {
     if let Some(cache) = TABLE_CACHE.get() {
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+    if let Some(cache) = TAIL_CACHE.get() {
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+    if let Some(cache) = WINDOW_DIFF_CACHE.get() {
         cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -158,7 +285,8 @@ fn refno_text(refno: RefNo) -> String {
 
 /// 入口：算（或从缓存取）某节点在某范围下的版本表并按 `since_sesno` / `limit` 切成回执。
 ///
-/// 同步、重 I/O（整条链的索引差分 + 逐候选 owner 上溯），调用方负责 `spawn_blocking`。
+/// 同步、重 I/O（调用方负责 `spawn_blocking`）。带 `since_sesno` 时走尾段快算（#325）：
+/// 仅差分 `since_sesno` 之后的窗口，并复用跨节点共享的窗口差分缓存与尾段结果缓存。
 pub fn node_versions(
     dbnum: u32,
     refno: RefNo,
@@ -184,7 +312,7 @@ pub fn node_versions(
         .to_path_buf();
     let fingerprint = source_fingerprint(&source_file)
         .map_err(|e| UnitVersionsError::new("SOURCE_NOT_FOUND", format!("{e:#}")))?;
-    let key: CacheKey = (dbnum, (refno.word0, refno.word1), scope, fingerprint);
+    let key: CacheKey = (dbnum, (refno.word0, refno.word1), scope, fingerprint.clone());
     if let Some(table) = cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -193,7 +321,51 @@ pub fn node_versions(
     {
         return slice_table(&table, since_sesno, limit, true);
     }
-    let table = Arc::new(compute_table(&service, &source_file, dbnum, refno, scope)?);
+    if let Some(since) = since_sesno {
+        let tail_key: TailCacheKey = (
+            dbnum,
+            (refno.word0, refno.word1),
+            scope,
+            since,
+            fingerprint.clone(),
+        );
+        if let Some(table) = tail_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&tail_key)
+            .cloned()
+        {
+            return slice_table(&table, Some(since), limit, true);
+        }
+        let table = Arc::new(compute_table(
+            &service,
+            &source_file,
+            &fingerprint,
+            dbnum,
+            refno,
+            scope,
+            Some(since),
+        )?);
+        {
+            let mut guard = tail_cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.len() >= TAIL_CACHE_CAPACITY {
+                guard.clear();
+            }
+            guard.insert(tail_key, table.clone());
+        }
+        return slice_table(&table, Some(since), limit, false);
+    }
+    let table = Arc::new(compute_table(
+        &service,
+        &source_file,
+        &fingerprint,
+        dbnum,
+        refno,
+        scope,
+        None,
+    )?);
     {
         let mut guard = cache()
             .lock()
@@ -203,7 +375,7 @@ pub fn node_versions(
         }
         guard.insert(key, table.clone());
     }
-    slice_table(&table, since_sesno, limit, false)
+    slice_table(&table, None, limit, false)
 }
 
 /// 把 `since_sesno` / `limit` 切在全表上（纯函数，回执形状在这里定）。口径与单元表 / 构件表一致：
@@ -352,9 +524,11 @@ fn ascend(
 fn compute_table(
     service: &E3dModelService,
     source_file: &Path,
+    fingerprint: &str,
     dbnum: u32,
     node: RefNo,
     scope: DiffScope,
+    since_sesno: Option<u32>,
 ) -> Result<NodeVersionTable, UnitVersionsError> {
     let started = Instant::now();
     let chain: Vec<(u32, Option<String>)> = session_chain(source_file)
@@ -368,6 +542,12 @@ fn compute_table(
             format!("{} 的会话链是空的", source_file.display()),
         )
     })?;
+    let chain_index: HashMap<u32, usize> = chain
+        .iter()
+        .enumerate()
+        .map(|(position, (sesno, _))| (*sesno, position))
+        .collect();
+    let (start_position, mut previous) = resolve_tail_start(&chain_index, since_sesno, dbnum)?;
     let unit_types = configured_delivery_unit_types();
     let mut sets = SessionSets::open(service, dbnum)?;
     let mut warnings: Vec<String> = Vec::new();
@@ -380,7 +560,6 @@ fn compute_table(
     let mut last_alive: Option<u32> = None;
     let mut versions: Vec<NodeVersion> = Vec::new();
     let mut chain_positions: Vec<usize> = Vec::new();
-    let mut previous: Option<u32> = None;
 
     let read_noun = |set: &Arc<DbSet>| -> Result<String, UnitVersionsError> {
         set.element(node).element_type().map_err(|e| {
@@ -391,7 +570,7 @@ fn compute_table(
         })
     };
 
-    for (position, (sesno, session_time)) in chain.iter().enumerate() {
+    for (position, (sesno, session_time)) in chain.iter().enumerate().skip(start_position) {
         let current = *sesno;
         if started.elapsed() > COMPUTE_BUDGET {
             return Err(UnitVersionsError::new(
@@ -461,16 +640,7 @@ fn compute_table(
             }
             Some(base) => {
                 let diff_started = Instant::now();
-                let window = e3d_model::increment::collect_window(source_file, base, current)
-                    .map_err(|e| {
-                        UnitVersionsError::new(
-                            "INDEX_DIFF_FAILED",
-                            format!(
-                                "e3d-io 索引差分 {base}→{current} 失败（{}）：{e}",
-                                source_file.display()
-                            ),
-                        )
-                    })?;
+                let window = cached_window(dbnum, fingerprint, source_file, base, current)?;
                 stats.index_diff_ms += diff_started.elapsed().as_millis();
                 if window.diff.changes.is_empty() {
                     previous = Some(current);
@@ -593,6 +763,9 @@ fn compute_table(
                                 if noun.is_none() {
                                     noun = read_noun(&base_set).ok();
                                 }
+                                if last_alive.is_none() {
+                                    last_alive = Some(base);
+                                }
                             }
                             changes.push(unit_root, OperationImpact::Regen);
                         }
@@ -659,6 +832,18 @@ fn compute_table(
                 )
             })?;
             if !exists {
+                // 尾段里没见到这个节点且最新会话也不存在：可能是 since_sesno 之前已删的历史节点，退回全链核实保持 100% 同口径
+                if since_sesno.is_some() {
+                    return compute_table(
+                        service,
+                        source_file,
+                        fingerprint,
+                        dbnum,
+                        node,
+                        scope,
+                        None,
+                    );
+                }
                 return Err(UnitVersionsError::new(
                     "REFNO_NOT_FOUND",
                     format!("dbnum {dbnum} 的整条会话链上都没有 {}", refno_text(node)),
@@ -684,11 +869,6 @@ fn compute_table(
         }
     }
 
-    let chain_index = chain
-        .iter()
-        .enumerate()
-        .map(|(position, (sesno, _))| (*sesno, position))
-        .collect();
     stats.sets_built = sets.built;
     stats.set_build_ms = sets.build_time.as_millis();
     let total = warnings.len();
@@ -845,6 +1025,165 @@ mod tests {
 
         let missing = slice_table(&table, Some(6), None, false).expect_err("6 不在链上");
         assert_eq!(missing.code, "SESSION_NOT_FOUND");
+    }
+
+    #[test]
+    fn resolve_tail_start_skips_prefix_and_rejects_unknown_session() {
+        let chain_index: HashMap<u32, usize> = [(1, 0), (5, 1), (7, 2), (12, 3)].into_iter().collect();
+        assert_eq!(resolve_tail_start(&chain_index, None, 8000).unwrap(), (0, None));
+        assert_eq!(resolve_tail_start(&chain_index, Some(1), 8000).unwrap(), (1, Some(1)));
+        assert_eq!(resolve_tail_start(&chain_index, Some(7), 8000).unwrap(), (3, Some(7)));
+        // 已在链尾时跳过全部窗口（0 窗需要差分）
+        assert_eq!(resolve_tail_start(&chain_index, Some(12), 8000).unwrap(), (4, Some(12)));
+        let err = resolve_tail_start(&chain_index, Some(6), 8000).expect_err("不在链上");
+        assert_eq!(err.code, "SESSION_NOT_FOUND");
+    }
+
+    #[test]
+    fn tail_only_table_slices_identically_to_full_table_for_since_sesno() {
+        let chain = [1, 5, 7, 9, 12];
+        let full = table(
+            vec![
+                (1, UnitVersionImpact::Delivery, 3),
+                (7, UnitVersionImpact::Mesh, 1),
+                (12, UnitVersionImpact::Placement, 2),
+            ],
+            &chain,
+        );
+        // 尾段表只算了 since_sesno=5 之后的窗口（7 与 12），但保留完整 chain_index 与真实链位置
+        let tail_only = table(
+            vec![
+                (7, UnitVersionImpact::Mesh, 1),
+                (12, UnitVersionImpact::Placement, 2),
+            ],
+            &chain,
+        );
+
+        let from_full = slice_table(&full, Some(5), None, false).expect("full slice");
+        let from_tail = slice_table(&tail_only, Some(5), None, false).expect("tail slice");
+        assert_eq!(from_tail.versions, from_full.versions);
+        assert_eq!(from_tail.truncated, from_full.truncated);
+        assert_eq!(from_tail.file_latest_sesno, from_full.file_latest_sesno);
+        assert!(SINCE_FASTPATH_ENABLED);
+    }
+
+    #[test]
+    fn forget_all_tables_clears_full_tail_and_window_diff_caches() {
+        let sample = Arc::new(table(vec![(7, UnitVersionImpact::Mesh, 1)], &[1, 7]));
+        cache().lock().unwrap().insert(
+            (8000, (24384, 1), DiffScope::Subtree, "fp".to_owned()),
+            sample.clone(),
+        );
+        tail_cache().lock().unwrap().insert(
+            (8000, (24384, 1), DiffScope::Subtree, 1, "fp".to_owned()),
+            sample,
+        );
+        window_diff_cache().lock().unwrap().insert(
+            (8000, 1, 7, "fp".to_owned()),
+            Arc::new(Vec::new()),
+        );
+        forget_all_tables();
+        assert!(cache().lock().unwrap().is_empty());
+        assert!(tail_cache().lock().unwrap().is_empty());
+        assert!(window_diff_cache().lock().unwrap().is_empty());
+    }
+
+    /// 真库实测对拍（#325）：在配置的真实 E3D 工程库上对比「全链扫描 + slice_table」与
+    /// 「since_sesno 尾段快算」，断言 versions / noun / unit_root / unit_noun / truncated
+    /// 逐字段完全一致，并输出实测冷算与缓存命中耗时。
+    #[tokio::test]
+    #[ignore = "manual live: needs the configured MDB project directory"]
+    async fn live_probe_node_versions_tail_fastpath_parity_on_a_real_database()
+    -> anyhow::Result<()> {
+        let node = crate::fast_model::e3d_model_service::parse_refno(
+            &std::env::var("AIOS_NODE_VERSIONS_PROBE_ROOT")
+                .unwrap_or_else(|_| "24384/26547".into()),
+        )?;
+        let dbnum = std::env::var("AIOS_NODE_VERSIONS_PROBE_DBNUM")
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or(8000);
+        let service = E3dModelService::from_current().await?;
+        let file = service.source_file(dbnum)?.to_path_buf();
+        let fingerprint = source_fingerprint(&file)?;
+        let chain = session_chain(&file)?;
+        anyhow::ensure!(chain.len() >= 2, "chain too short: {}", chain.len());
+        let latest = chain.last().unwrap().sesno;
+        let tail_span = std::env::var("AIOS_NODE_VERSIONS_PROBE_TAIL")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(5);
+        let since_idx = chain.len().saturating_sub(tail_span + 1);
+        let since_sesno = chain[since_idx].sesno;
+
+        forget_all_tables();
+        let t_full = Instant::now();
+        let full_table =
+            compute_table(&service, &file, &fingerprint, dbnum, node, DiffScope::Subtree, None)?;
+        let full_ms = t_full.elapsed().as_millis();
+        let from_full = slice_table(&full_table, Some(since_sesno), None, false)?;
+
+        forget_all_tables();
+        let t_tail_cold = Instant::now();
+        let tail_table = compute_table(
+            &service,
+            &file,
+            &fingerprint,
+            dbnum,
+            node,
+            DiffScope::Subtree,
+            Some(since_sesno),
+        )?;
+        let tail_cold_ms = t_tail_cold.elapsed().as_millis();
+        let from_tail = slice_table(&tail_table, Some(since_sesno), None, false)?;
+
+        // 保留 WINDOW_DIFF_CACHE，模拟同库第 2 个节点查询同一尾段窗口
+        let t_tail_warm_diff = Instant::now();
+        let tail_table_warm = compute_table(
+            &service,
+            &file,
+            &fingerprint,
+            dbnum,
+            node,
+            DiffScope::Subtree,
+            Some(since_sesno),
+        )?;
+        let tail_warm_diff_ms = t_tail_warm_diff.elapsed().as_millis();
+        let from_tail_warm = slice_table(&tail_table_warm, Some(since_sesno), None, false)?;
+
+        // 链尾 0 窗差分快道
+        let t_at_latest = Instant::now();
+        let latest_table = compute_table(
+            &service,
+            &file,
+            &fingerprint,
+            dbnum,
+            node,
+            DiffScope::Subtree,
+            Some(latest),
+        )?;
+        let at_latest_ms = t_at_latest.elapsed().as_millis();
+        let from_latest = slice_table(&latest_table, Some(latest), None, false)?;
+
+        println!(
+            "live parity dbnum={dbnum} node={} sessions={} since={since_sesno} latest={latest} tail_windows={}",
+            refno_text(node),
+            chain.len(),
+            chain.len() - 1 - since_idx,
+        );
+        println!(
+            "  full_ms={full_ms} tail_cold_ms={tail_cold_ms} tail_warm_diff_ms={tail_warm_diff_ms} at_latest_ms={at_latest_ms} tail_versions={}",
+            from_tail.versions.len(),
+        );
+        assert_eq!(from_tail.versions, from_full.versions);
+        assert_eq!(from_tail.noun, from_full.noun);
+        assert_eq!(from_tail.unit_root, from_full.unit_root);
+        assert_eq!(from_tail.unit_noun, from_full.unit_noun);
+        assert_eq!(from_tail.file_latest_sesno, from_full.file_latest_sesno);
+        assert_eq!(from_tail.truncated, from_full.truncated);
+        assert_eq!(from_tail_warm.versions, from_full.versions);
+        assert!(from_latest.versions.is_empty());
+        Ok(())
     }
 
     #[test]
