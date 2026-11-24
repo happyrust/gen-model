@@ -269,6 +269,36 @@ impl MbdTypeRules {
     pub fn excludes_support(&self, root_name: Option<&str>) -> bool {
         host::name_contains_any(root_name, &self.support_exclude_keywords)
     }
+
+    /// 规则表的确定性指纹（FNV-1a 64-bit），用于 MBD 内存缓存键隔离不同规则配置。
+    pub fn fingerprint(&self) -> u64 {
+        fn feed_bytes(hash: &mut u64, bytes: &[u8]) {
+            for &byte in bytes {
+                *hash ^= u64::from(byte);
+                *hash = hash.wrapping_mul(0x100000001b3);
+            }
+            *hash ^= 0xff;
+            *hash = hash.wrapping_mul(0x100000001b3);
+        }
+        fn feed_list(hash: &mut u64, items: &[String]) {
+            feed_bytes(hash, &(items.len() as u64).to_le_bytes());
+            for item in items {
+                feed_bytes(hash, item.as_bytes());
+            }
+        }
+        let mut hash: u64 = 0xcbf29ce484222325;
+        feed_list(&mut hash, &self.support_zone_keywords);
+        feed_list(&mut hash, &self.support_zone_purposes);
+        feed_list(&mut hash, &self.support_exclude_keywords);
+        feed_bytes(&mut hash, &(self.rules.len() as u64).to_le_bytes());
+        for rule in &self.rules {
+            feed_bytes(&mut hash, rule.kind.wire_name().as_bytes());
+            feed_bytes(&mut hash, rule.annotation_type.wire_name().as_bytes());
+            feed_list(&mut hash, &rule.site_keywords);
+            feed_list(&mut hash, &rule.zone_keywords);
+        }
+        hash
+    }
 }
 
 fn typed_rules(configured: &[MbdTypeRuleConfig], warnings: &mut Vec<String>) -> Vec<TypeRule> {
@@ -1027,6 +1057,29 @@ pub fn layout_object_refno(
     layout_classified(set, &classified, input_refno)
 }
 
+/// 带缓存的 [`layout_classified`]：命中且依赖库会话未推进时直接复用，否则现算并入缓存。
+pub fn layout_classified_cached(
+    set: &Arc<DbSet>,
+    classified: &Classified,
+    input_refno: &str,
+    rules_fingerprint: u64,
+    cache: &super::cache::MbdPackageCache,
+) -> Result<MbdV2PipeData, ObjectQueryError> {
+    let key = super::cache::MbdCacheKey {
+        subject_refno: classified.subject_refno,
+        annotation_type: classified.annotation_type,
+        rules_fingerprint,
+    };
+    if let Some(hit) = cache.get_if_fresh(&key, input_refno, |dbnum, sesno| {
+        super::cache::MbdPackageCache::db_is_fresh(set, dbnum, sesno)
+    }) {
+        return Ok(hit);
+    }
+    let data = layout_classified(set, classified, input_refno)?;
+    cache.insert(key, data.clone());
+    Ok(data)
+}
+
 /// 按判型结果出 V2 数据包；`input_refno` 原样回填，`branch_refno` / `subject.refno` 是归属对象的 `w0_w1`。
 pub fn layout_classified(
     set: &Arc<DbSet>,
@@ -1155,8 +1208,8 @@ pub fn support_empty_package_issue(data: &MbdV2PipeData, inventory: String) -> O
 pub const RULE_CIVIL_WALL_WITHOUT_SOLID: &str = "adapter.civil_wall_without_solid";
 
 /// 没有截面（`SPRE` 没设）的 STWALL / WALL 作为土建归属对象（[`wall_without_solid`]）：不交求解器，回一个空包——信封
-/// 与求解器的非管道包同样写（`annotation_type`、`subject`、`meta.layout_mode` = 标注类型、`meta.coverage` 声明了但
-/// 是空的），带一条 Info 说明为什么不标。
+/// 与求解器的土建包同样写（`annotation_type`、`subject`、`meta.layout_mode` = 标注类型、`meta.coverage` 声明本版本
+/// 土建求解器已实现的产出类别），带一条 Info 说明为什么不标。
 ///
 /// 交给求解器的话，墙面是 [`super::civil_faces::civil_shape_of`] 在这种墙上退回的 DESP 矩形，会按一堵凭空的墙标出
 /// 厚度、标高与局部坐标系（AMS 的模板墙 15201/379 原先出 35 个图元）；PML 土建窗体在这种墙上什么都不画。建筑窗体本来
@@ -1174,7 +1227,12 @@ fn wall_without_solid_package(
         geometry_space: GeometrySpace::SourceMm,
         source_to_design: Some(SOURCE_TO_DESIGN_MM_TO_M),
         layout_mode: Some(classified.annotation_type.wire_name().to_string()),
-        coverage: Some(Vec::new()),
+        coverage: Some(
+            plant_mbd::civil::CIVIL_KINDS
+                .iter()
+                .map(|kind| (*kind).to_string())
+                .collect(),
+        ),
         ..MbdV2Meta::default()
     };
     data.issues.push(MbdV2Issue {

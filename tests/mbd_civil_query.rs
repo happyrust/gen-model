@@ -1218,7 +1218,11 @@ fn a_wall_without_a_section_opened_directly_is_an_empty_package() {
         );
         assert_eq!(data.branch_refno, input);
         assert_eq!(data.meta.layout_mode.as_deref(), Some("civil"));
-        assert_eq!(data.meta.coverage.as_deref(), Some(&[][..]));
+        let expected_coverage: Vec<String> = plant_mbd::civil::CIVIL_KINDS
+            .iter()
+            .map(|kind| (*kind).to_string())
+            .collect();
+        assert_eq!(data.meta.coverage.as_deref(), Some(expected_coverage.as_slice()));
         assert_eq!(data.meta.source_to_design, Some(SOURCE_TO_DESIGN_MM_TO_M));
         assert!(data.meta.source_version.is_some());
     }
