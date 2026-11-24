@@ -33,6 +33,9 @@ pub mod review;
 pub(crate) mod room_membership_api;
 /// 配置向导接口（`/api/v1/setup/*`）与「设置模式」最小启动臂。
 pub mod setup;
+/// 异地协同控制面（`/api/v1/collab/*`，Spec 046）。没有 `collab_relay` 时这些路径整组不存在。
+#[cfg(feature = "collab_relay")]
+pub mod collab;
 mod ws;
 
 use std::path::{Path, PathBuf};
@@ -878,6 +881,17 @@ async fn serve_with_ready(
         ui_root.clone(),
         bound_port,
     )));
+    // 协同控制面只在正常启动臂上挂。设置模式不起中继、也不挂这组路由。
+    #[cfg(feature = "collab_relay")]
+    let app = {
+        let ctx = collab::CollabCtx::from_process();
+        crate::relay::paths::set_active(ctx.paths.clone());
+        crate::relay::resume::spawn(crate::relay::resume::ResumeHooks {
+            paths: ctx.paths.clone(),
+            project_roots: std::sync::Arc::clone(&ctx.project_roots),
+        });
+        app.merge(collab::router(ctx))
+    };
 
     // 交接窗口内重试绑定：restart 口的父进程还有零点几秒才交出端口。
     if let Some(ready) = ready {

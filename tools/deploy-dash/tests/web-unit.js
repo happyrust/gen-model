@@ -2765,6 +2765,8 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
   eq('sitePath ping 没有带站点的写法', sp('/v1/ping', 'PLANT-B'), '/v1/ping');
   eq('sitePath 站点清单没有带站点的写法', sp('/v1/sites', 'PLANT-B'), '/v1/sites');
   eq('sitePath 新建站点的缺省值没有带站点的写法', sp('/v1/sites/new-defaults', 'PLANT-B'), '/v1/sites/new-defaults');
+  eq('sitePath 登录没有带站点的写法', sp('/v1/auth/login', 'PLANT-B'), '/v1/auth/login');
+  eq('sitePath broker 没有带站点的写法', sp('/v1/broker/status?port=1883', 'PLANT-B'), '/v1/broker/status?port=1883');
   eq('sitePath 已经带着站点的路径不再套一层', sp('/v1/sites/A/status?since=3', 'PLANT-B'), '/v1/sites/A/status?since=3');
   eq('sitePath 只是名字以 ping、sites 开头的接口照样改写', sp('/v1/pingx', 'B') + ' ' + sp('/v1/sitesx/1', 'B'), '/v1/sites/B/pingx /v1/sites/B/sitesx/1');
   eq('sitePath 升级那一组也改写（漏写 site 的会被代理拒绝，不会悄悄落到默认站点上）', sp('/v1/upgrade/inventory', 'B') + ' ' + sp('/v1/services/versions', 'B'),
@@ -4082,6 +4084,645 @@ eq('openServiceWeb rs_server 停止：不打开窗口并提示原因', opened.le
     await w.resumeWatchdog('rs_server');
     eq('守护 回话前切了服务器：不说也不刷新', calls.join(' / ') + ' | ' + toasts.length, 'POST /v1/watchdog/resume | 0');
   });
+}
+
+// ── 异地协同（规范 046）：校验、成员匹配、下发编排、密钥只在内存 ──
+{
+  const src = read('j-collab.js');
+  const cx = vm.createContext({
+    Uint8Array, Date, Number, String, Object, Array, Math, JSON, Promise, encodeURIComponent, URL, Map, Set,
+    crypto: globalThis.crypto
+  });
+  vm.runInContext(grab(read('c1-core.js'), 'esc'), cx);
+  const names = [
+    'collabIdOk', 'collabFitId', 'collabCodeKey', 'collabHost', 'collabServerId', 'collabMemberKey', 'collabSiteArg', 'collabApiBase',
+    'defaultLocation', 'brokerHostFor', 'collabAdvertiseFor', 'collabAdvertiseOk', 'collabBrokerHostOk', 'collabDbList', 'collabMemberName',
+    'validateCollabPlan', 'collabEntryVisible', 'collabCandidateSite', 'collabCandidates', 'collabGroupSig', 'mergeGroups',
+    'collabDefaultGroupId', 'collabBrokerReady', 'collabBrokerChoices', 'collabMemberBlock', 'collabGroupIdConflict',
+    'collabRevFor', 'collabPlanRev', 'collabUsername', 'collabBuildGroup', 'collabStripSecrets', 'collabHasSecretKey', 'collabMemberBody',
+    'collabHex', 'collabGenerateSecrets', 'collabMemberByKey', 'planSteps', 'collabRetryPlan', 'collabRemoveSteps', 'collabDissolveSteps',
+    'collabBroadcastSteps', 'collabWithoutMember', 'convergence', 'collabRelayWord', 'collabConnWord', 'collabLagSummary',
+    'collabLagText', 'collabAccountNeedsStart', 'collabApplyPrior',
+    'collabUnwrap', 'collabGroupOf', 'collabErrMessage', 'collabClassifyBackend', 'collabActivateUncertain', 'collabOpLabel',
+    'collabPill', 'collabBtn', 'collabProgressHtml', 'collabDoctorHtml',
+    'collabPollDue', 'collabDissolveMatch', 'collabSameMember', 'collabStepRequest', 'collabCoverRequest',
+    'collabPollActivate', 'collabExecStep', 'collabRunSteps', 'collabRunDeploy', 'collabPrecheck'
+  ];
+  for (const name of names) vm.runInContext(grab(src, name), cx);
+
+  const member = (over) => Object.assign({
+    origin: 'http://10.0.0.5:8600', base: 'http://10.0.0.5:8600', site: 'A', siteKey: 'A',
+    location: 'site-a', location_dbs: [6000], code: 'SCB', broker_host: '10.0.0.8', advertise_base: 'http://10.0.0.5:8022'
+  }, over || {});
+  const basePlan = (over) => Object.assign({
+    group_id: 'scb-main', project_code: 'SCB', broker: { origin: 'http://10.0.0.8:8600', base: 'http://10.0.0.8:8600', port: 1883 },
+    members: [
+      member(),
+      member({ origin: 'http://10.0.0.6:8600', base: 'http://10.0.0.6:8600', site: 'B', siteKey: 'B', location: 'site-b', location_dbs: [7000], advertise_base: 'http://10.0.0.6:8022', code: 'scb' })
+    ]
+  }, over || {});
+  const rulesOf = (plan) => cx.validateCollabPlan(plan).errors.map(e => e.rule);
+  const has = (plan, rule) => rulesOf(plan).indexOf(rule) >= 0;
+
+  eq('协同校验 一份合法计划通过', cx.validateCollabPlan(basePlan()).ok, true);
+  eq('协同校验 合法计划没有错误', rulesOf(basePlan()).join(','), '');
+  eq('协同校验 组标识不合法', has(basePlan({ group_id: '带空格' }), 'group_id'), true);
+  eq('协同校验 组标识合法时不报这一条', has(basePlan(), 'group_id'), false);
+  eq('协同校验 只有一个成员', has(basePlan({ members: [member()] }), 'member_count'), true);
+  eq('协同校验 两个成员不报人数', has(basePlan(), 'member_count'), false);
+  eq('协同校验 location 不合法', has(basePlan({ members: [member({ location: '1' }), member({ origin: 'http://10.0.0.6:8600', site: 'B', siteKey: 'B', location: 'ok', location_dbs: [7000], advertise_base: 'http://10.0.0.6:8022' })] }), 'location') === false && has(basePlan({ members: [member({ location: '' }), member({ origin: 'http://10.0.0.6:8600', site: 'B', siteKey: 'B', location: 'site-b', location_dbs: [7000], advertise_base: 'http://10.0.0.6:8022' })] }), 'location'), true);
+  eq('协同校验 location 重名不分大小写', has(basePlan({ members: [member({ location: 'site-a' }), member({ origin: 'http://10.0.0.6:8600', site: 'B', siteKey: 'B', location: 'Site-A', location_dbs: [7000], advertise_base: 'http://10.0.0.6:8022' })] }), 'location_dup'), true);
+  eq('协同校验 location 不同不报重名', has(basePlan(), 'location_dup'), false);
+  const overlap = cx.validateCollabPlan(basePlan({ members: [member({ location_dbs: [6000, 6001] }), member({ origin: 'http://10.0.0.6:8600', site: 'B', siteKey: 'B', location: 'site-b', location_dbs: [6001, 7000], advertise_base: 'http://10.0.0.6:8022' })] }));
+  const overlapErr = overlap.errors.filter(e => e.rule === 'db_overlap')[0];
+  eq('协同校验 库号重叠点名两个成员和库号', !overlap.ok && overlapErr && overlapErr.dbnums.join(',') === '6001' && /site-a/.test(overlapErr.message) && /site-b/.test(overlapErr.message), true);
+  eq('协同校验 库号不重叠不报', has(basePlan(), 'db_overlap'), false);
+  eq('协同校验 同一成员库号重复', has(basePlan({ members: [member({ location_dbs: [6000, 6000] }), member({ origin: 'http://10.0.0.6:8600', site: 'B', siteKey: 'B', location: 'site-b', location_dbs: [7000], advertise_base: 'http://10.0.0.6:8022' })] }), 'db_dup'), true);
+  eq('协同校验 库号不重复不报', has(basePlan(), 'db_dup'), false);
+  eq('协同校验 库号超出范围', has(basePlan({ members: [member({ location_dbs: [0] }), member({ origin: 'http://10.0.0.6:8600', site: 'B', siteKey: 'B', location: 'site-b', location_dbs: [7000], advertise_base: 'http://10.0.0.6:8022' })] }), 'db_range'), true);
+  eq('协同校验 全组都没有自有库', has(basePlan({ members: [member({ location_dbs: [] }), member({ origin: 'http://10.0.0.6:8600', site: 'B', siteKey: 'B', location: 'site-b', location_dbs: [], advertise_base: 'http://10.0.0.6:8022' })] }), 'no_owned'), true);
+  eq('协同校验 一个成员只收不发可以', has(basePlan({ members: [member({ location_dbs: [] }), member({ origin: 'http://10.0.0.6:8600', site: 'B', siteKey: 'B', location: 'site-b', location_dbs: [7000], advertise_base: 'http://10.0.0.6:8022' })] }), 'no_owned'), false);
+  eq('协同校验 工程代号不一致', has(basePlan({ members: [member({ code: 'SCB' }), member({ origin: 'http://10.0.0.6:8600', site: 'B', siteKey: 'B', location: 'site-b', location_dbs: [7000], advertise_base: 'http://10.0.0.6:8022', code: 'OTHER' })] }), 'code_mismatch'), true);
+  eq('协同校验 工程代号只是大小写不同可以通过', has(basePlan(), 'code_mismatch'), false);
+  eq('协同校验 同一台服务器对外地址相同', has(basePlan({ members: [member({ site: 'A', advertise_base: 'http://10.0.0.5:8022' }), member({ origin: 'http://10.0.0.5:8600', site: 'B', siteKey: 'B', location: 'site-b', location_dbs: [7000], advertise_base: 'http://10.0.0.5:8022' })] }), 'advertise_dup'), true);
+  eq('协同校验 同一台服务器对外地址不同可以通过', has(basePlan({ members: [member({ advertise_base: 'http://10.0.0.5:8022' }), member({ origin: 'http://10.0.0.5:8600', site: 'B', siteKey: 'B', location: 'site-b', location_dbs: [7000], advertise_base: 'http://10.0.0.5:8122' })] }), 'advertise_dup'), false);
+  eq('协同校验 对外地址带路径不行', has(basePlan({ members: [member({ advertise_base: 'http://10.0.0.5:8022/api' }), member({ origin: 'http://10.0.0.6:8600', site: 'B', siteKey: 'B', location: 'site-b', location_dbs: [7000], advertise_base: 'http://10.0.0.6:8022' })] }), 'advertise_bad'), true);
+  eq('协同校验 中继主机名带协议不行', has(basePlan({ members: [member({ broker_host: 'mqtt://10.0.0.8' }), member({ origin: 'http://10.0.0.6:8600', site: 'B', siteKey: 'B', location: 'site-b', location_dbs: [7000], advertise_base: 'http://10.0.0.6:8022' })] }), 'broker_host'), true);
+
+  eq('协同 location 缺省：主机名和站点名，非标识字符换成连字符', cx.defaultLocation({ name: '', origin: 'http://10.0.0.5:8600' }, 'SCB'), '10-0-0-5-SCB');
+  eq('协同 location 缺省：别名里的非标识字符丢掉后还能留下站点名', cx.defaultLocation({ name: '机房甲', origin: 'http://10.0.0.5:8600' }, 'SCB'), 'SCB');
+  eq('协同 location 缺省截到 32', cx.defaultLocation('abcdefghij', 'klmnopqrstuvwxyz0123456789').length, 32);
+  eq('协同 location 缺省结果合标识格式', cx.collabIdOk(cx.defaultLocation('abcdefghij', 'klmnopqrstuvwxyz0123456789')), true);
+  eq('协同 成员和中继在同一台服务器上用回环地址', cx.brokerHostFor(member(), { origin: 'http://10.0.0.5:8600', host: '10.0.0.5' }), '127.0.0.1');
+  eq('协同 成员和中继不在同一台时用中继的主机名', cx.brokerHostFor(member(), { origin: 'http://10.0.0.8:8600', host: '10.0.0.8' }), '10.0.0.8');
+  eq('协同 对外地址用成员自己的主机和后端端口', cx.collabAdvertiseFor({ origin: 'http://10.0.0.5:8600', backendPort: 8022 }), 'http://10.0.0.5:8022');
+
+  const oldAndNew = cx.collabCandidates([
+    { origin: 'http://old', base: 'http://old', name: '旧', caps: ['sites.v1'], sites: [{ name: 'A', code: 'SCB', backend: 'up' }] },
+    { origin: 'http://new', base: 'http://new', name: '新', caps: ['collab.v1', 'broker.v1'], sites: [{ name: 'B', code: ' scb ', backend: 'up', is_default: true, siteKey: '' }] },
+    { origin: 'http://other', base: 'http://other', name: '乙', caps: ['collab.v1'], sites: [{ name: 'C', code: '', backend: 'up' }] }
+  ]);
+  eq('协同 老代理没有 collab.v1 时不进候选', oldAndNew.skipped, 1);
+  eq('协同 入口：一台都没有能力就不显示', cx.collabEntryVisible([{ caps: ['sites.v1'] }, { caps: [] }]), false);
+  eq('协同 入口：有一台报 collab.v1 就显示', oldAndNew.visible, true);
+  eq('协同 按工程代号归并，大小写和空白不计，空代号丢掉', oldAndNew.projects.length === 1 && oldAndNew.projects[0].key === 'scb' && oldAndNew.projects[0].sites.length === 1 && oldAndNew.projects[0].sites[0].site === 'B', true);
+  eq('协同 后端不支持时列得出来但不能勾', cx.collabMemberBlock({ backend: 'unsupported', configGroupId: '' }, 'scb'), '后端版本不支持异地协同');
+  eq('协同 后端没在跑不能勾', cx.collabMemberBlock({ backend: 'down' }, 'scb'), '后端没在跑');
+  eq('协同 已经属于别的组不能勾', cx.collabMemberBlock({ backend: 'up', configGroupId: 'other-group' }, 'scb'), '已经属于别的组（other-group）');
+  eq('协同 同一组（大小写不同）可以勾', cx.collabMemberBlock({ backend: 'up', configGroupId: 'SCB' }, 'scb'), '');
+  eq('协同 中继没装不能选', cx.collabBrokerChoices([{ caps: ['broker.v1'], broker: { installed: false } }])[0].selectable, false);
+  eq('协同 中继没报能力的服务器不出现', cx.collabBrokerChoices([{ caps: ['collab.v1'], broker: { installed: true } }]).length, 0);
+  eq('协同 端口被别的进程占着预检不过', cx.collabBrokerReady({ installed: true, running: false, port_owner: { pid: 9, name: 'other.exe' } }).ok, false);
+  eq('协同 中继已装且端口空着预检通过', cx.collabBrokerReady({ installed: true, running: true, port_owner: null }).ok, true);
+  eq('协同 本组标识和别的工程撞了', cx.collabGroupIdConflict('scb', 'SCB', [{ group_id: 'SCB', project_code: 'OTHER' }]).conflict, true);
+  eq('协同 本组标识就是这个工程的，不撞', cx.collabGroupIdConflict('scb', 'SCB', [{ group_id: 'scb', project_code: 'scb' }]).conflict, false);
+
+  const groups = [
+    { group_id: 'scb-main', project_code: 'SCB', rev: 2, updated_at: '2026-11-23T09:00:00Z', members: [{ server: 'http://a', site: 'A' }] },
+    { group_id: 'SCB-MAIN', project_code: 'SCB', rev: 4, updated_at: '2026-11-23T10:00:00Z', members: [{ server: 'http://a', site: 'A' }, { server: 'http://b', site: 'B' }] },
+    { group_id: 'scb-main', project_code: 'SCB', rev: 4, updated_at: '2026-11-23T08:00:00Z', members: [{ server: 'http://a', site: 'A' }] }
+  ];
+  const merged = cx.mergeGroups(groups);
+  eq('协同 组定义按 rev 取最大的一份', merged.buckets.length === 1 && merged.buckets[0].maxRev === 4 && merged.buckets[0].latest.updated_at === '2026-11-23T10:00:00Z', true);
+  eq('协同 组定义 rev 落后或同 rev 内容不同算不一致', merged.inconsistent && merged.buckets[0].behind.length === 2, true);
+  const same = cx.mergeGroups([
+    { group_id: 'scb-main', project_code: 'SCB', rev: 3, members: [{ server: 'http://a', site: 'A', location: 'a', location_dbs: [1] }] },
+    { group_id: 'scb-main', project_code: 'SCB', rev: 3, members: [{ server: 'http://a', site: 'A', location: 'a', location_dbs: [1] }] }
+  ]);
+  eq('协同 组定义 rev 和内容都一样不算不一致', same.inconsistent, false);
+  const split = cx.mergeGroups([
+    { group_id: 'one', project_code: 'SCB', rev: 1, members: [] },
+    { group_id: 'two', project_code: 'SCB', rev: 9, members: [] }
+  ]);
+  eq('协同 同一工程出现两个组标识算不一致', split.inconsistent && split.buckets.length === 2, true);
+
+  const ops = (plan) => cx.planSteps(plan).map(s => s.op + (s.member ? '@' + s.member : '')).join(' ');
+  const keyA = cx.collabMemberKey(basePlan().members[0]);
+  const keyB = cx.collabMemberKey(basePlan().members[1]);
+  eq('协同 下发顺序：先账号再启动中继，然后每个成员配置、组定义、探测、激活，最后收敛',
+    ops(basePlan()),
+    ['broker.account', 'broker.start', 'config@' + keyA, 'group@' + keyA, 'test-broker@' + keyA, 'activate@' + keyA, 'config@' + keyB, 'group@' + keyB, 'test-broker@' + keyB, 'activate@' + keyB, 'converge'].join(' '));
+  eq('协同 中继步骤在成员步骤之前', cx.planSteps(basePlan()).filter(s => s.phase === 'member').every(s => s.wave > 0) && cx.planSteps(basePlan())[0].wave === 0, true);
+  const retryB = ops(Object.assign(basePlan(), { mode: 'retry', failure: { phase: 'member', member: keyB, op: 'activate' } }));
+  eq('协同 只重试失败成员、从失败的那一步起', retryB, 'activate@' + keyB + ' converge');
+  eq('协同 重试失败成员不带上别人', retryB.indexOf(keyA) < 0, true);
+  eq('协同 中继失败后重试从失败的那一步继续，成功后再做成员',
+    ops(Object.assign(basePlan(), { mode: 'retry', failure: { phase: 'broker', op: 'broker.start' }, continueMembers: true })).startsWith('broker.start config@'), true);
+  eq('协同 轮换只改账号和各成员配置、激活，不改组定义、不重启中继',
+    ops(Object.assign(basePlan(), { mode: 'rotate' })),
+    ['broker.account', 'config@' + keyA, 'activate@' + keyA, 'config@' + keyB, 'activate@' + keyB, 'converge'].join(' '));
+  const addPlan = basePlan({ mode: 'add', secrets: { shared_secret: 'x', broker_password: 'y' }, members: [Object.assign(member(), { existing: true }), member({ origin: 'http://10.0.0.6:8600', site: 'B', siteKey: 'B', location: 'site-b', location_dbs: [7000], advertise_base: 'http://10.0.0.6:8022', existing: false })] });
+  eq('协同 加成员且密钥还在：老成员只改组定义，新成员走全套，不动中继',
+    ops(addPlan),
+    ['group@' + keyA, 'config@' + keyB, 'group@' + keyB, 'test-broker@' + keyB, 'activate@' + keyB, 'converge'].join(' '));
+
+  const removed = cx.collabRemoveSteps(basePlan(), keyB).map(s => s.op + '@' + s.member + '#' + s.wave).join(' ');
+  eq('协同 移出成员：先停再删配置再删组定义，然后给其余成员改组定义', removed, 'stop@' + keyB + '#0 delete-config@' + keyB + '#0 delete-group@' + keyB + '#0 group@' + keyA + '#1');
+  const gone = cx.collabWithoutMember(basePlan(), keyB);
+  eq('协同 移出后的组定义不再包含该成员，rev 加一', cx.collabBuildGroup(gone, { rev: gone.plannedRev }, 't').members.length === 1 && gone.plannedRev === 1, true);
+  eq('协同 解散：每个成员停止并删除，最后删中继账号', cx.collabDissolveSteps(basePlan()).map(s => s.op).join(','), 'stop,delete-config,delete-group,stop,delete-config,delete-group,broker.delete-account');
+  eq('协同 解散确认要和组标识一模一样', cx.collabDissolveMatch(' scb-main ', 'scb-main') && !cx.collabDissolveMatch('SCB-MAIN', 'scb-main'), true);
+  eq('协同 覆盖落后成员时带上它自己的旧 rev', cx.collabCoverRequest({ origin: 'http://a', site: 'A', siteKey: 'A', base: 'http://a', group: { rev: 2 } }, { rev: 4, group_id: 'scb-main' }).body.expect_rev, 2);
+
+  const secret = 'SENTINEL-SECRET-VALUE';
+  const built = cx.collabBuildGroup(Object.assign(basePlan(), { secrets: { shared_secret: secret, broker_password: secret }, members: basePlan().members.map(m => Object.assign({}, m, { password: secret })) }), { rev: 3 }, '2026-11-23T00:00:00Z');
+  eq('协同 组定义里没有秘密字段', cx.collabHasSecretKey(built), false);
+  eq('协同 组定义里搜不到哨兵秘密', JSON.stringify(built).indexOf(secret) < 0, true);
+  const cfgBody = cx.collabMemberBody(basePlan(), basePlan().members[0], { shared_secret: secret, broker_password: secret }, true);
+  eq('协同 预检配置带 check_only 和两个秘密', cfgBody.check_only === true && cfgBody.shared_secret === secret && cfgBody.broker.password === secret, true);
+  eq('协同 下发请求里的组定义会剥掉嵌进来的秘密', cx.collabHasSecretKey(cx.collabStepRequest({ op: 'group', member: keyA }, Object.assign(basePlan(), { plannedRev: 2, groupDoc: { rev: 2, password: secret, nested: { token: secret } } }), {}).body.group), false);
+
+  let n = 0;
+  const gen = cx.collabGenerateSecrets(buf => { for (let i = 0; i < buf.length; i++) buf[i] = (n++ + i) & 0xff; });
+  eq('协同 共享密钥是 32 字节的十六进制（64 个字符）', /^[0-9a-f]{64}$/.test(gen.shared_secret), true);
+  eq('协同 中继口令是 24 字节的十六进制（48 个字符）', /^[0-9a-f]{48}$/.test(gen.broker_password), true);
+  eq('协同 两个秘密不相同', gen.shared_secret !== gen.broker_password, true);
+  eq('协同 页面隐藏时轮询放慢到每 6 拍一次', cx.collabPollDue(false, 1) === true && cx.collabPollDue(true, 1) === false && cx.collabPollDue(true, 6) === true, true);
+  eq('协同 收敛：两条连接都连上、对端数是成员数减一、没有警告', cx.convergence(
+    [{ location: 'a', publisher: { state: 'connected' }, subscriber: { state: 'connected' } }, { location: 'b', publisher: { state: 'connected' }, subscriber: { state: 'connected' } }],
+    [{ total: 1, warnings: [] }, { total: 1, warnings: [] }], 2).ok, true);
+  eq('协同 收敛：有警告不算齐', cx.convergence(
+    [{ publisher: { state: 'connected' }, subscriber: { state: 'connected' } }, { publisher: { state: 'connected' }, subscriber: { state: 'connected' } }],
+    [{ total: 1, warnings: [{ kind: 'dbnums_overlap' }] }, { total: 1, warnings: [] }], 2).ok, false);
+  eq('协同 收敛：有一条没连上不算齐', cx.convergence(
+    [{ publisher: { state: 'disconnected' }, subscriber: { state: 'connected' } }, { publisher: { state: 'connected' }, subscriber: { state: 'connected' } }],
+    [{ total: 1, warnings: [] }, { total: 1, warnings: [] }], 2).ok, false);
+  eq('协同 后端 501 视为不支持', cx.collabClassifyBackend({ status: 501, code: 'collab_unsupported' }), 'unsupported');
+  eq('协同 后端没在跑', cx.collabClassifyBackend({ status: 409, code: 'backend_down' }), 'down');
+  eq('协同 激活超时或 502 改为看状态', cx.collabActivateUncertain({ status: 502, message: '超时' }) && cx.collabActivateUncertain({ timeout: true }), true);
+  const nullLag = cx.collabLagSummary({ items: [{ behind_count: 1, lag: [{ db: 1, lag: null }] }] });
+  eq('协同 水位缺一边时 lag 为 null 不当成 0', nullLag.maxLag, null);
+  eq('协同 落后库数仍计入', nullLag.behind, 1);
+  eq('协同 lag 为 null 时界面用破折号', cx.collabLagText({ items: [{ behind_count: 1, lag: [{ lag: null }] }] }), '1 / —');
+  eq('协同 聚合最大滞后时跳过 null', cx.collabLagSummary({ items: [{ behind_count: 2, lag: [{ lag: null }, { lag: 4 }, { lag: 1 }] }] }).maxLag, 4);
+  eq('协同 有效滞后 0 仍显示 0', cx.collabLagSummary({ items: [{ behind_count: 0, lag: [{ lag: 0 }] }] }).maxLag, 0);
+  eq('协同 非有限滞后不参与最大滞后', cx.collabLagSummary({ items: [{ behind_count: 1, lag: [{ lag: Infinity }, { lag: null }] }] }).maxLag, null);
+  eq('协同 没有滞后条目时最大滞后仍是 0', cx.collabLagText({ items: [{ behind_count: 0, lag: [] }] }), '0 / 0');
+  eq('协同 轮换账号没重载时需要补启动', cx.collabAccountNeedsStart({ reloaded: false }) === true && cx.collabAccountNeedsStart({ reloaded: true }) === false && cx.collabAccountNeedsStart({ running: false }) === true, true);
+  const okChecks = [];
+  for (let i = 0; i < 19; i++) okChecks.push({ id: 'c' + i, status: 'ok', message: '正常' });
+  cx.collabDoctor = { key: 'k', loading: false, checks: okChecks, error: '', latency_ms: 37 };
+  const docOk = cx.collabDoctorHtml();
+  eq('协同 预检全部通过时展开行有绿色摘要', docOk.indexOf('全部 19 项预检通过') >= 0 && docOk.indexOf('37') >= 0 && docOk.indexOf('collab-check') < 0, true);
+  cx.collabDoctor = { key: 'k', loading: false, checks: [{ id: 'x', status: 'fail', message: '连不上 broker' }, { id: 'y', status: 'ok', message: '正常' }], error: '' };
+  const docBad = cx.collabDoctorHtml();
+  eq('协同 预检有失败项时仍只列失败', docBad.indexOf('连不上 broker') >= 0 && docBad.indexOf('正常') < 0, true);
+  eq('协同页源码不打日志', /console\./.test(src), false);
+  const stores = [...src.matchAll(/localStorage\.(?:getItem|setItem)\(\s*'([^']+)'/g)].map(m => m[1]);
+  eq('协同页只把视图选择写进浏览器', stores.join(','), 'aios_collab_status_view,aios_collab_status_view');
+
+  const markup = read('b-body.html');
+  eq('异地协同 页签排在「房间」后面', /data-view="rooms"[^\n]*\n\s*<button class="seg-btn hidden" id="tab-collab" data-view="collab" onclick="switchView\('collab'\)">异地协同<\/button>/.test(markup), true);
+  eq('异地协同 切页认得这一页', /const VIEWS = \[[^\]]*'collab'/.test(read('c3-actions.js')), true);
+
+  asyncCases.push(async () => {
+    const plan = basePlan({ plannedRev: 2, secrets: { shared_secret: secret, broker_password: secret }, activated_at: {} });
+    const calls = [];
+    const io = {
+      activateWaitMs: 0,
+      activateGapMs: 0,
+      sleep: async () => {},
+      call: async (req) => {
+        calls.push({ op: req.op, method: req.method, member: req.member || '', path: req.path, body: req.body });
+        if (req.op === 'activate' && req.member === keyB) throw new Error('激活失败');
+        if (req.op === 'activate') return { data: { activated_at: req.member + '-t0' } };
+        if (req.op === 'test-broker') return { data: { reachable: true, subscribe_ok: true, message: '已连接' } };
+        return { data: {} };
+      }
+    };
+    const first = await cx.collabRunDeploy(plan, io);
+    eq('协同 下发：一个成员激活失败，其余照常，中继只做一遍', first.ok, false);
+    eq('协同 下发：失败成员停在激活', first.members[keyB].failedOp, 'activate');
+    eq('协同 下发：成功成员记下激活时刻', first.activated_at[keyA], keyA + '-t0');
+    eq('协同 下发：失败成员没有激活时刻', first.activated_at[keyB] || '', '');
+    const memberCalls = (key) => calls.filter(c => c.member === key).map(c => c.op).join(',');
+    eq('协同 下发：失败成员没能走到激活之后', memberCalls(keyB), 'config,group,test-broker,activate');
+    eq('协同 下发：另一个成员四步都做了', memberCalls(keyA), 'config,group,test-broker,activate');
+    eq('协同 下发：组定义请求里没有哨兵秘密', calls.filter(c => c.op === 'group').every(c => JSON.stringify(c.body).indexOf(secret) < 0), true);
+    eq('协同 下发：成员配置请求里有哨兵秘密（要交给代理）', calls.filter(c => c.op === 'config').every(c => c.body && c.body.shared_secret === secret), true);
+    const beforeA = first.activated_at[keyA];
+    calls.length = 0;
+    const retry = cx.collabRetryPlan(plan, first);
+    retry.secrets = plan.secrets;
+    io.call = async (req) => {
+      calls.push({ op: req.op, member: req.member || '', method: req.method, body: req.body });
+      if (req.op === 'group-get') return { group: { rev: 2 } };
+      if (req.op === 'activate') return { data: { activated_at: 'b-new' } };
+      return { data: {} };
+    };
+    const second = await cx.collabRunDeploy(retry, io);
+    eq('协同 重试只打到失败的那一台', calls.every(c => !c.member || c.member === keyB), true);
+    eq('协同 重试从激活开始，组定义已经是这一轮的 rev 就不再写', calls.map(c => c.op).join(','), 'activate');
+    eq('协同 重试后其他成员的激活时刻不变', second.activated_at[keyA] === beforeA && first.activated_at[keyA] === beforeA, true);
+    eq('协同 重试把失败成员的激活时刻补上', second.activated_at[keyB], 'b-new');
+
+    calls.length = 0;
+    io.call = async (req) => {
+      calls.push(req.op);
+      if (req.op === 'broker.account') throw new Error('账号没写成');
+      return {};
+    };
+    const brokerFail = await cx.collabRunDeploy(plan, io);
+    eq('协同 中继账号失败时一个成员都不动', brokerFail.stopped === true && calls.join(',') === 'broker.account', true);
+    const brokerRetry = cx.collabRetryPlan(plan, brokerFail);
+    eq('协同 中继失败的重试计划从失败步骤继续并带着成员', brokerRetry.failure.op === 'broker.account' && brokerRetry.continueMembers === true, true);
+
+    calls.length = 0;
+    let statusOnce = 0;
+    io.call = async (req) => {
+      calls.push(req.op + (req.member ? '@' + req.member : ''));
+      if (req.op === 'activate') {
+        const err = new Error('超时');
+        err.status = 502;
+        throw err;
+      }
+      if (req.op === 'status') {
+        statusOnce += 1;
+        return { data: { active: true, activated_at: 'polled' } };
+      }
+      if (req.op === 'test-broker') return { data: { reachable: true, subscribe_ok: true } };
+      return { data: {} };
+    };
+    const polled = await cx.collabRunDeploy(basePlan({ plannedRev: 1, secrets: plan.secrets, members: [member(), member({ origin: 'http://10.0.0.6:8600', site: 'B', siteKey: 'B', location: 'site-b', location_dbs: [7000], advertise_base: 'http://10.0.0.6:8022' })] }), io);
+    eq('协同 激活返回 502 后改看 status，连上了就算成功', polled.ok === true && polled.activated_at[keyA] === 'polled' && statusOnce >= 1, true);
+
+    calls.length = 0;
+    const pre = await cx.collabPrecheck(plan, plan.secrets, async (req) => {
+      calls.push(req);
+      if (req.op === 'broker.status') return { installed: true, running: false, port_owner: { pid: 3, name: 'nginx' } };
+      if (req.body && req.body.check_only) {
+        const err = new Error('库号重叠');
+        err.status = 400;
+        throw err;
+      }
+      return { data: {} };
+    });
+    eq('协同 预检：中继端口被占、成员校验失败都不能下发', pre.ok, false);
+    eq('协同 预检请求是 check_only', calls.filter(c => c.op === 'config').every(c => c.body && c.body.check_only === true), true);
+
+    calls.length = 0;
+    io.call = async (req) => {
+      calls.push({ op: req.op, method: req.method, body: req.body });
+      if (req.op === 'group-get') return { group: { rev: 1 } };
+      return { data: {} };
+    };
+    const retryGroup = Object.assign(basePlan(), { mode: 'retry', plannedRev: 2, failure: { phase: 'member', member: keyA, op: 'group' }, secrets: plan.secrets, revSame: true });
+    await cx.collabRunSteps(cx.planSteps(retryGroup), retryGroup, io);
+    const groupPut = calls.filter(c => c.op === 'group')[0];
+    eq('协同 重试写组定义前先读，旧 rev 对不上就用读到的 expect_rev，rev 不加号', groupPut && groupPut.body.expect_rev === 1 && groupPut.body.group.rev === 2, true);
+
+    eq('协同 重试成功后先前激活的成员步骤还在', second.steps.some(s => s.member === keyA && s.op === 'activate' && s.ok), true);
+    cx.collabBusy = false;
+    cx.collabSecrets = plan.secrets;
+    cx.collabConverge = null;
+    cx.collabSnap = null;
+    cx.collabLive = '';
+    cx.collabDraft = { _plan: plan };
+    cx.collabResult = second;
+    const progress = cx.collabProgressHtml();
+    const rowA = (progress.split('data-member="' + keyA + '"')[1] || '').split('</tr>')[0];
+    eq('协同 重试后先前成员仍显示完成', rowA.indexOf('未开始') < 0 && rowA.indexOf('完成') >= 0, true);
+    cx.collabResult = {
+      ok: true,
+      steps: [{ op: 'activate', phase: 'member', member: keyB, ok: true }],
+      members: { [keyA]: { ok: true, message: '' }, [keyB]: { ok: true, message: '' } },
+      activated_at: { [keyA]: 't0', [keyB]: 't1' },
+      brokerError: null
+    };
+    const onlyAt = cx.collabProgressHtml();
+    const rowAt = (onlyAt.split('data-member="' + keyA + '"')[1] || '').split('</tr>')[0];
+    eq('协同 只有激活时刻、本轮没有步骤时显示已激活', rowAt.indexOf('未开始') < 0 && rowAt.indexOf('已激活') >= 0, true);
+
+    calls.length = 0;
+    const rotatePlan = Object.assign(basePlan(), { mode: 'rotate', secrets: plan.secrets, broker: Object.assign({}, basePlan().broker, { port: 18873 }) });
+    io.call = async (req) => {
+      calls.push({ op: req.op, path: req.path, port: req.body && req.body.port });
+      if (req.op === 'broker.account') return { reloaded: false, created: false };
+      if (req.op === 'broker.start') return { running: true };
+      if (req.op === 'activate') return { data: { activated_at: 'rot' } };
+      return { data: {} };
+    };
+    const rotated = await cx.collabRunDeploy(rotatePlan, io);
+    const brokerOps = calls.filter(c => c.op === 'broker.account' || c.op === 'broker.start').map(c => c.op);
+    eq('协同 轮换时中继已停会再发 broker.start', rotated.ok === true && brokerOps.join(',') === 'broker.account,broker.start', true);
+    eq('协同 轮换补启动用的是向导端口', calls.filter(c => c.op === 'broker.start')[0].port, 18873);
+    calls.length = 0;
+    io.call = async (req) => {
+      calls.push(req.op);
+      if (req.op === 'broker.account') return { reloaded: true };
+      if (req.op === 'activate') return { data: { activated_at: 'rot' } };
+      return { data: {} };
+    };
+    await cx.collabRunDeploy(Object.assign(basePlan(), { mode: 'rotate', secrets: plan.secrets }), io);
+    eq('协同 轮换时中继已重载就不再启动', calls.indexOf('broker.start') < 0, true);
+
+    calls.length = 0;
+    const prePort = await cx.collabPrecheck(basePlan({ broker: { origin: 'http://10.0.0.8:8600', base: 'http://10.0.0.8:8600', port: 18873 } }), plan.secrets, async (req) => {
+      calls.push(req);
+      if (req.op === 'broker.status') return { installed: true, running: false, port_owner: null };
+      return { data: {} };
+    });
+    eq('协同 预检向导端口写进 broker status 查询', calls.filter(c => c.op === 'broker.status')[0].path, '/v1/broker/status?port=18873');
+    eq('协同 目标端口空闲时预检可以通过', prePort.ok, true);
+  });
+}
+
+// ── 异地协同拓扑（规范 047）：布局、连线、边状态 ──
+{
+  const src = read('j2-collab-topo.js');
+  const tx = vm.createContext({ URL: URL, Math: Math, String: String, Number: Number, Array: Array });
+  for (const name of ['topoLayout', 'topoEdges', 'topoEdgeState']) vm.runInContext(grab(src, name), tx);
+  const hit = (a, b) => a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+  const inside = (a, b) => a.x >= b.x - 0.01 && a.y >= b.y - 0.01 && a.x + a.w <= b.x + b.w + 0.01 && a.y + a.h <= b.y + b.h + 0.01;
+  const fitReport = (layout) => {
+    const canvas = { x: 0, y: 0, w: layout.width, h: layout.height };
+    const nodes = layout.nodes || [];
+    const machines = layout.machines || [];
+    if (!inside(layout.broker, canvas)) return 'broker 超出画布';
+    for (let i = 0; i < nodes.length; i++) {
+      if (!inside(nodes[i], canvas)) return '节点超出画布 ' + nodes[i].key;
+      const home = machines.filter(m => m.key === nodes[i].machineKey)[0];
+      if (!home) return '节点没有机器 ' + nodes[i].key;
+      if (!inside(nodes[i], home)) return '节点不在机器框内 ' + nodes[i].key;
+      for (let j = i + 1; j < nodes.length; j++) if (hit(nodes[i], nodes[j])) return '节点重叠 ' + nodes[i].key + ' ' + nodes[j].key;
+    }
+    for (let i = 0; i < machines.length; i++) {
+      if (!inside(machines[i], canvas)) return '机器超出画布 ' + machines[i].key;
+      if (hit(machines[i], layout.broker)) return '机器压住 broker ' + machines[i].key;
+      for (let j = i + 1; j < machines.length; j++) if (hit(machines[i], machines[j])) return '机器重叠 ' + machines[i].key;
+    }
+    return '';
+  };
+  const overMembers = [];
+  for (let i = 0; i < 9; i++) overMembers.push({ server: 'http://10.0.0.1:8600', location: 'm' + i, location_dbs: [i + 1] });
+  const overN = tx.topoLayout({ broker: { port: 1883 }, members: overMembers }, { width: 836 });
+  eq('拓扑 成员超过 8 个', overN.overflow, true);
+  eq('拓扑 超限写出人数', overN.memberCount, 9);
+  eq('拓扑 超限原因', overN.reason, '成员超过 8 个或机器超过 4 台，请改看列表视图');
+  const overM = [];
+  for (let i = 0; i < 5; i++) overM.push({ server: 'http://10.0.0.' + (i + 1) + ':8600', location: 's' + i, location_dbs: [i + 1] });
+  const overMachines = tx.topoLayout({ members: overM }, { width: 836 });
+  eq('拓扑 机器超过 4 台', overMachines.overflow, true);
+  eq('拓扑 超限写出机器数', overMachines.machineCount, 5);
+  const bigMembers = [];
+  for (let m = 0; m < 4; m++) {
+    for (let k = 0; k < 2; k++) {
+      bigMembers.push({
+        server: 'http://10.0.0.' + (m + 1) + ':8600',
+        site: 'S' + m,
+        location: 'l' + m + k,
+        location_dbs: [1000 + m * 10 + k],
+        broker_host: '10.9.9.9',
+        advertise_base: 'http://10.0.0.' + (m + 1) + ':8022'
+      });
+    }
+  }
+  const big = tx.topoLayout({ broker: { host: '10.9.9.9', port: 1883 }, members: bigMembers }, { width: 836 });
+  eq('拓扑 8 成员 4 机器不超限', big.overflow, false);
+  eq('拓扑 8 成员都有卡片', big.nodes.length, 8);
+  eq('拓扑 4 台机器各一个框', big.machines.length, 4);
+  eq('拓扑 8 成员 4 机器无重叠且都在框内', fitReport(big), '');
+  eq('拓扑 broker 在顶部居中', Math.abs((big.broker.x + big.broker.w / 2) - big.width / 2) <= 1 && big.broker.y < big.nodes[0].y, true);
+  const grouped = tx.topoLayout({
+    broker: { port: 1883 },
+    members: [
+      { server: 'HTTP://10.0.0.5:8600', location: 'a', location_dbs: [1] },
+      { origin: 'http://10.0.0.5:8600/', location: 'b', location_dbs: [2] },
+      { server: 'http://10.0.0.6:8600', location: 'c', location_dbs: [] }
+    ]
+  }, { width: 836 });
+  eq('拓扑 同一台机器归进一个框', grouped.machines.length, 2);
+  eq('拓扑 机器框包住同机成员', grouped.machines.filter(m => m.members.length === 2).length, 1);
+  const quiet = {
+    broker: { port: 1883 },
+    members: [
+      { server: 'http://10.0.0.1:8600', location: 'aa', location_dbs: [1], broker_host: '10.1.1.1' },
+      { server: 'http://10.0.0.2:8600', location: 'bb', location_dbs: [], broker_host: '10.1.1.1' }
+    ]
+  };
+  const quietEdges = tx.topoEdges(quiet, tx.topoLayout(quiet, { width: 836 }));
+  const quietDl = quietEdges.filter(e => e.kind === 'download');
+  eq('拓扑 只收不发没有出边', quietDl.length === 1 && quietDl[0].key === 'dl:aa->bb', true);
+  quietDl[0].dbs.push(99);
+  eq('拓扑 下载库号是副本', quiet.members[0].location_dbs.length, 1);
+  eq('拓扑 每个成员一条 MQTT', quietEdges.filter(e => e.kind === 'mqtt').map(e => e.key).sort().join(','), 'mqtt:aa,mqtt:bb');
+  eq('拓扑 MQTT 标签是主机和端口', quietEdges.filter(e => e.key === 'mqtt:aa')[0].label, '10.1.1.1:1883');
+  const net = {
+    broker: { port: 1883 },
+    members: [
+      { server: 'http://10.0.0.1:8600', location: 'aa', location_dbs: [6000, 6001], broker_host: '10.9.9.9' },
+      { server: 'http://10.0.0.2:8600', location: 'mm', location_dbs: [8000], broker_host: '10.9.9.9' },
+      { server: 'http://10.0.0.3:8600', location: 'zz', location_dbs: [7000], broker_host: '10.9.9.9' }
+    ]
+  };
+  const netLayout = tx.topoLayout(net, { width: 836 });
+  const netEdges = tx.topoEdges(net, netLayout);
+  const go = netEdges.filter(e => e.key === 'dl:aa->mm')[0];
+  const back = netEdges.filter(e => e.key === 'dl:mm->aa')[0];
+  const cross = netEdges.filter(e => e.key === 'dl:aa->zz')[0];
+  const crossBack = netEdges.filter(e => e.key === 'dl:zz->aa')[0];
+  const mid = netLayout.nodes.filter(n => n.location === 'mm')[0];
+  eq('拓扑 相邻双向边上下错开', !!(go && back && go.points.length === 2 && back.points.length === 2 && go.points[0][1] !== back.points[0][1]), true);
+  eq('拓扑 跨节点走底部折线', !!(cross && cross.points.length >= 4 && cross.points[1][1] > mid.y + mid.h && cross.points[2][1] > mid.y + mid.h), true);
+  eq('拓扑 双向折线错开', !!(cross && crossBack && cross.points[1][1] !== crossBack.points[1][1]), true);
+  eq('拓扑 空组不抛', tx.topoLayout(null).overflow, false);
+  eq('拓扑 超限没有连线', tx.topoEdges(net, { overflow: true }).length, 0);
+  eq('拓扑 空状态', tx.topoEdgeState(null, null).length, 0);
+  const marked = tx.topoEdgeState([
+    { key: 'dl:a->b', kind: 'download', from: 'a', to: 'b', dbs: [1], points: [[0, 0], [1, 1]] },
+    { key: 'dl:b->a', kind: 'download', from: 'b', to: 'a', dbs: [2], points: [[1, 1], [0, 0]] },
+    { key: 'mqtt:a', kind: 'mqtt', from: 'a', to: 'broker', label: 'h:1883', points: [[0, 0], [1, 1]] },
+    { key: 'mqtt:b', kind: 'mqtt', from: 'b', to: 'broker', label: 'h:1883', points: [[0, 0], [1, 1]] }
+  ], [
+    {
+      location: 'a',
+      status: { publisher: { state: 'connected' }, subscriber: { state: 'connected' } },
+      peers: { items: [{ location: 'b', behind_count: 1, lag: [{ dbnum: 1, status: 'behind' }, { dbnum: 2, status: 'synced' }] }] },
+      inbox: { items: [] }
+    },
+    {
+      location: 'b',
+      status: { publisher: { state: 'disconnected', last_error: '连接断开' }, subscriber: { state: 'connected' } },
+      peers: { items: [] },
+      inbox: { items: [{ id: 'd1', location: 'a', state: 'dead', dbnum: 6000, last_error: '403 token', declared_sesno: 12 }] }
+    }
+  ]);
+  const deadEdge = marked.filter(e => e.key === 'dl:a->b')[0];
+  const okEdge = marked.filter(e => e.key === 'dl:b->a')[0];
+  eq('拓扑 收方死信把下载边标红', deadEdge.state === 'bad' && deadEdge.deadCount === 1 && deadEdge.deadItems[0].id === 'd1' && deadEdge.reason.indexOf('403 token') >= 0, true);
+  eq('拓扑 死信边仍记下滞后', deadEdge.lagCount, 1);
+  eq('拓扑 没有死信也没有滞后是通的', okEdge.state, 'ok');
+  eq('拓扑 发布订阅都连上', marked.filter(e => e.key === 'mqtt:a')[0].state, 'ok');
+  eq('拓扑 连接断开是坏的', marked.filter(e => e.key === 'mqtt:b')[0].state, 'bad');
+  const lagged = tx.topoEdgeState([
+    { key: 'dl:a->b', kind: 'download', from: 'a', to: 'b' }
+  ], [
+    { location: 'a', peers: { items: [{ location: 'b', lag: [{ dbnum: 7, status: 'never_received' }] }] }, inbox: { items: [] } },
+    { location: 'b', inbox: { items: [] }, peers: { items: [] } }
+  ]);
+  eq('拓扑 从未收到算滞后', lagged[0].state === 'warn' && lagged[0].lagCount === 1, true);
+  const wrongBox = tx.topoEdgeState([
+    { key: 'dl:a->b', kind: 'download', from: 'a', to: 'b' }
+  ], [
+    { location: 'a', inbox: { items: [{ id: 'x', from: 'b', state: 'dead', last_error: 'nope' }] }, peers: { items: [] } },
+    { location: 'b', inbox: { items: [{ id: 'y', from: 'zzz', state: 'dead', last_error: 'other' }] } }
+  ]);
+  eq('拓扑 不是这条边的死信不算', wrongBox[0].state, 'ok');
+  const aliased = tx.topoEdgeState([
+    { key: 'dl:a->b', kind: 'download', from: 'a', to: 'b' }
+  ], [
+    { location: 'b', inbox: { items: [{ id: 'z', from: 'a', state: 'dead', last_error: 'token' }] } }
+  ]);
+  eq('拓扑 死信可以用 from 指来源', aliased[0].state === 'bad' && aliased[0].deadItems[0].id === 'z', true);
+  eq('拓扑 没有快照的边是空闲', tx.topoEdgeState([{ key: 'dl:a->b', kind: 'download', from: 'a', to: 'b' }], [])[0].state, 'idle');
+}
+
+// ── 异地协同拓扑实况（规范 047 M3 + M4）：livePollMs / liveFallback / liveMerge / liveEvents / 4步向导 ──
+{
+  const src = read('j3-collab-live.js');
+  const lx = vm.createContext({ Date: Date, Math: Math, String: String, Number: Number, Object: Object, Array: Array, isNaN: isNaN });
+  for (const name of ['livePollMs', 'liveFallback', 'liveMerge', 'liveEvents', 'collabGuideModel', 'collabStepTipHtml']) vm.runInContext(grab(src, name), lx);
+  vm.runInContext(grab(read('c1-core.js'), 'esc'), lx);
+
+  // SC-7：轮询频率与可见性
+  eq('实况轮询 拓扑视图且可见时每 2 秒一次', lx.livePollMs({ hidden: false, viewMode: 'topo', stage: 'status', paused: false }), 2000);
+  eq('实况轮询 列表视图且可见时每 10 秒一次', lx.livePollMs({ hidden: false, viewMode: 'list', stage: 'status', paused: false }), 10000);
+  eq('实况轮询 页面不可见时请求为 0', lx.livePollMs({ hidden: true, viewMode: 'topo', stage: 'status', paused: false }), 0);
+  eq('实况轮询 手动暂停时请求为 0', lx.livePollMs({ hidden: false, viewMode: 'topo', stage: 'status', paused: true }), 0);
+  eq('实况轮询 不在组状态页时为 0', lx.livePollMs({ hidden: false, viewMode: 'topo', stage: 'members', paused: false }), 0);
+  eq('实况轮询 位置参数签名兼容', lx.livePollMs(false, 'topo', false) + '|' + lx.livePollMs(true, 'topo', false), '2000|0');
+
+  // SC-5 & SC-6：老后端或老代理降级，且错误文本剥掉 URL 查询串
+  const fbOldCap = lx.liveFallback({
+    location: 'ding-scb',
+    status: { inbox: { pending: 2 } },
+    inbox: {
+      items: [
+        { id: 'in-1', location: 'yi-scb', file_name: 'scb6000_0001', declared_sesno: 113, state: 'running', attempts: 0, updated_at: '2026-11-24T07:52:05Z' },
+        { id: 'in-2', location: 'yi-scb', file_name: 'scb7000_0001', declared_sesno: 35, state: 'dead', attempts: 3, last_error: 'fail http://10.0.0.12:8022/a.cba?e=99&t=SENTINEL_SECRET', updated_at: '2026-11-24T07:50:00Z' }
+      ]
+    }
+  }, ['collab.v1']);
+  eq('实况降级 标记 degraded 且给出说明', fbOldCap.degraded === true && /collab\.activity\.v1/.test(fbOldCap.reason), true);
+  eq('实况降级 从 running 行提取在途下载且无百分比', fbOldCap.in_flight && fbOldCap.in_flight.dbnum === 6000 && fbOldCap.in_flight.sesno === 113 && fbOldCap.in_flight.bytes_total === null, true);
+  eq('实况降级 错误文本去掉查询串不漏哨兵秘密', fbOldCap.landed.length === 1 && fbOldCap.landed[0].error.indexOf('SENTINEL_SECRET') < 0 && fbOldCap.landed[0].error.indexOf('t=') < 0, true);
+
+  // SC-1 / SC-2 / SC-3 / SC-4：实况合并、五段进度、阶段与百分比单调不回退、增量任务关联与并发合并
+  const nowMs = Date.parse('2026-11-24T07:52:08Z');
+  const group = {
+    group_id: 'scb-main',
+    project_code: 'SCB',
+    members: [
+      { location: 'yi-scb', site: 'SCB', server: 'http://10.0.0.12:8600', location_dbs: [6000] },
+      { location: 'ding-scb', site: 'SCB', server: 'http://10.0.0.19:8600', location_dbs: [7000] },
+      { location: 'ding-scb-check', site: 'SCB-校对', server: 'http://10.0.0.19:8600', location_dbs: [] }
+    ]
+  };
+  const snap1 = [
+    {
+      location: 'yi-scb',
+      caps: ['collab.v1', 'collab.activity.v1'],
+      activity: {
+        generated_at: '2026-11-24T07:52:08Z',
+        location: 'yi-scb',
+        queued: 0,
+        in_flight: null,
+        published: [
+          { at: '2026-11-24T07:52:06Z', file_name: 'scb6000_0001', dbnum: 6000, sesno_from: 112, sesno_to: 113, cba_bytes: 4200000, diff: { inserted: 3, deleted: 0, modified: 12 }, status: 'ok' }
+        ],
+        landed: [
+          { inbox_id: 'u-7000', from: 'ding-scb', file_name: 'scb7000_0001', dbnum: 7000, sesno: 35, received_at: '2026-11-24T07:51:40Z', finished_at: '2026-11-24T07:51:45Z', outcome: 'landed', error: null, next_retry_at: null, increment: { state: 'running', task_id: 't-inc-7000' } }
+        ]
+      }
+    },
+    {
+      location: 'ding-scb',
+      caps: ['collab.v1', 'collab.activity.v1'],
+      activity: {
+        generated_at: '2026-11-24T07:52:08Z',
+        location: 'ding-scb',
+        queued: 0,
+        in_flight: {
+          inbox_id: 'u-6000-a', from: 'yi-scb', file_name: 'scb6000_0001', dbnum: 6000, sesno: 113,
+          stage: 'download', started_at: '2026-11-24T07:52:06Z', attempt: 1, bytes_done: 2604000, bytes_total: 4200000
+        },
+        published: [
+          { at: '2026-11-24T07:51:39Z', file_name: 'scb7000_0001', dbnum: 7000, sesno_from: 34, sesno_to: 35, cba_bytes: 800000, diff: { inserted: 1, deleted: 0, modified: 2 }, status: 'ok' }
+        ],
+        landed: []
+      }
+    },
+    {
+      location: 'ding-scb-check',
+      caps: ['collab.v1', 'collab.activity.v1'],
+      activity: {
+        generated_at: '2026-11-24T07:52:08Z',
+        location: 'ding-scb-check',
+        queued: 0,
+        in_flight: {
+          inbox_id: 'u-6000-b', from: 'yi-scb', file_name: 'scb6000_0001', dbnum: 6000, sesno: 113,
+          stage: 'swap', started_at: '2026-11-24T07:52:06Z', attempt: 1, bytes_done: 4200000, bytes_total: 4200000
+        },
+        published: [],
+        landed: []
+      }
+    }
+  ];
+  const m1 = lx.liveMerge(group, snap1, nowMs, null);
+  eq('实况合并 识别正在同步的 6000·s113 与已落盘的 7000·s35', m1.items.length === 2 && m1.items[0].code === '6000·s113' && m1.items[0].state === 'running', true);
+  eq('实况合并 下载百分比算成 62%', m1.edgeLive['dl:yi-scb->ding-scb'].percent === 62 && /6000·s113 62%/.test(m1.edgeLive['dl:yi-scb->ding-scb'].chip), true);
+  eq('实况合并 落盘阶段显示落盘中且停止虚线流动', m1.edgeLive['dl:yi-scb->ding-scb-check'].liveState === 'landing' && m1.edgeLive['dl:yi-scb->ding-scb-check'].flowing === false, true);
+  eq('实况合并 刚发布的 MQTT 线带紫点广播', m1.edgeLive['mqtt:yi-scb'].liveState === 'broadcast' && m1.edgeLive['mqtt:yi-scb'].flying === true, true);
+  eq('实况合并 增量状态写入节点活动行并保留 task_id', m1.nodeLive['yi-scb'].state === 'publish' && m1.items[1].receivers.filter(r => r.to === 'yi-scb')[0].increment.task_id === 't-inc-7000', true);
+  eq('实况合并 10 分钟时间轴固定 20 格', m1.timeline.length, 20);
+
+  // SC-2：即使下一拍网络乱序报了更早的 stage 或更小的 bytes_done，合并结果也不回退
+  const snapRegress = JSON.parse(JSON.stringify(snap1));
+  snapRegress[1].activity.in_flight.stage = 'judge';
+  snapRegress[1].activity.in_flight.bytes_done = 1000000;
+  const m2 = lx.liveMerge(group, snapRegress, nowMs + 2000, m1);
+  const recDing = m2.items[0].receivers.filter(r => r.to === 'ding-scb')[0];
+  eq('实况合并 阶段与百分比单调不回退', recDing.stage === 'download' && recDing.percent === 62, true);
+
+  // SC-2：小文件没抓到在途、直接在下一拍出现在 landed 时，liveEvents 自动补齐四步重放
+  const fastPrev = [{ location: 'ding-scb', activity: { in_flight: null, landed: [] } }];
+  const fastNext = [{
+    location: 'ding-scb',
+    activity: {
+      in_flight: null,
+      landed: [{ inbox_id: 'fast-1', from: 'yi-scb', dbnum: 6001, sesno: 9, outcome: 'landed', finished_at: '2026-11-24T07:52:10Z' }]
+    }
+  }];
+  const evs = lx.liveEvents(fastPrev, fastNext, nowMs + 2000);
+  eq('实况事件 小文件未抓到在途时补齐四步重放', evs.map(e => e.stage).join(','), 'publish,broadcast,download,landed');
+  eq('实况事件 补齐的四步时间偏移单调递增', evs.every((e, idx) => e.synthetic === true && (idx === 0 || e.offsetMs > evs[idx - 1].offsetMs)), true);
+
+  // SC-9：CSS 包含 prefers-reduced-motion 与 .ct-reduced-motion 禁用动画
+  const css = read('a2-extra.css');
+  eq('减少动态效果 CSS 禁用流动与闪烁动画', /@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*animation:\s*none/.test(css) && /\.ct-reduced-motion[\s\S]*animation:\s*none/.test(css), true);
+
+  // M4：4 步向导步骤条与第 2 步前置校验
+  const jCollab = read('j-collab.js');
+  const wx = vm.createContext({ Date, Number, String, Object, Array, Math, JSON, URL, Map, Set });
+  vm.runInContext(grab(read('c1-core.js'), 'esc'), wx);
+  for (const fn of ['collabIdOk', 'collabCodeKey', 'collabStepsHtml']) vm.runInContext(grab(jCollab, fn), wx);
+  wx.collabStage = 'members';
+  const stepsHtml = wx.collabStepsHtml();
+  eq('4步向导 步骤条合并为 4 步', (stepsHtml.match(/<li /g) || []).length === 4 && /成员与 broker/.test(stepsHtml) && /分库与地址/.test(stepsHtml) && /预检/.test(stepsHtml) && /下发并激活/.test(stepsHtml), true);
+
+  // 5 步快速组网教学向导与步骤内嵌提示
+  const gEmpty = lx.collabGuideModel([], [], 0);
+  eq('组网教学向导 固定 5 步且缺服务器时第 1 步提示待添加', gEmpty.steps.length === 5 && gEmpty.current.tone === 'warn' && gEmpty.current.act === 'guide-import', true);
+  const gReady = lx.collabGuideModel(
+    [
+      { origin: 'http://10.0.0.12:8600', caps: ['collab.v1', 'broker.v1'], broker: { installed: true, running: true } },
+      { origin: 'http://10.0.0.19:8600', caps: ['collab.v1'] }
+    ],
+    [{ key: 'ams', code: 'AMS', sites: [{ backend: 'up' }, { backend: 'up' }], group: null }],
+    1
+  );
+  eq('组网教学向导 有可组网工程时第 2 步提供一键开启向导动作', gReady.current.tone === 'ok' && gReady.current.act === 'guide-start-wizard' && gReady.current.targetKey === 'ams', true);
+  eq('组网教学向导 向导内嵌填写提示覆盖第 1 至第 4 步', /第 1 步怎么选/.test(lx.collabStepTipHtml('members')) && /第 2 步怎么填/.test(lx.collabStepTipHtml('assign')) && /第 3 步做什么/.test(lx.collabStepTipHtml('precheck')) && /第 4 步说明/.test(lx.collabStepTipHtml('progress')), true);
 }
 
 // 设计库表头排序：按库号、类型、名称、文件大小、模型升/降序排，相同值按库号升序稳定兜底

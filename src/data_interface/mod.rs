@@ -107,8 +107,8 @@ pub mod element_attributes;
 /// 文件观察登记：监控目录、文件名→全路径、文件头缓存（替代 old-pdms-io `PdmsWatcher` 的状态部分）。
 pub mod db_file_registry;
 
-/// 库文件分发：`.cba` 归档压缩与远端增量 clone（自 old-pdms-io `sync` 搬入）。
-pub mod file_sync;
+// `file_sync`（`.cba` 压缩与远端 clone）2026-11-23 随 feature `mqtt` 退役。
+// 现存的归档与 clone 在 `crate::relay::cba`。
 
 pub mod dbnum_state;
 
@@ -167,7 +167,7 @@ pub(crate) mod projection_removal;
 
 pub(crate) mod on_demand_db;
 
-pub mod sync_publisher;
+// `sync_publisher` 2026-11-23 随 feature `mqtt` 退役。
 
 pub mod helper;
 
